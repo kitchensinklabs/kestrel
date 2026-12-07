@@ -38,9 +38,9 @@ jobs:
           python3 tests/tamper_sweep.py
       - name: Cross-check no_std embedded targets (ARM Cortex-M4/M33 & RISC-V ESP32-P4)
         run: |
-          cargo check -p kestrel-core -p kestrel-hal --target thumbv7em-none-eabihf
-          cargo check -p kestrel-core -p kestrel-hal --target thumbv8m.main-none-eabihf
-          cargo check -p kestrel-core -p kestrel-hal --target riscv32imac-unknown-none-elf
+          cargo check -p kestrel-core -p kestrel-hal -p kestrel-node --target thumbv7em-none-eabihf
+          cargo check -p kestrel-core -p kestrel-hal -p kestrel-node --target thumbv8m.main-none-eabihf
+          cargo check -p kestrel-core -p kestrel-hal -p kestrel-node --target riscv32imac-unknown-none-elf
 
   license-and-advisory-gate:
     runs-on: ubuntu-latest

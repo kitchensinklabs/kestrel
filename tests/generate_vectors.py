@@ -50,6 +50,13 @@ from kestrel_ref import (  # noqa: E402
     should_emit_error_or_ack,
 )
 from kestrel_ref.crypto import verify_beacon  # noqa: E402
+from kestrel_ref.platform import (  # noqa: E402
+    CompanionHandshake,
+    build_signed_ota_manifest,
+    kenc_open,
+    kenc_seal,
+    verify_signed_ota,
+)
 from kestrel_ref.wire import (  # noqa: E402
     DIR_INIT_TO_RESP,
     DOMAIN_DM_DATA,
@@ -531,6 +538,74 @@ def gen_06_replay_and_routing() -> dict:
     }
 
 
+def gen_07_kenc_and_ota() -> dict:
+    dek = blake2s_256(b"vec-kenc-dek")
+    nonce = blake2s_256(b"vec-kenc-nonce")[:12]
+    pt = b"kestrel-secret-state-v1"
+    env = kenc_seal(dek, "identity.cbor", nonce, pt)
+    assert kenc_open(dek, "identity.cbor", env) == pt
+
+    signer = NodeIdentity.from_seeds(blake2s_256(b"vec-ota-rel-ed"), blake2s_256(b"vec-ota-rel-x"))
+    image = b"KESTREL_FW_IMAGE_ESP32P4_v1.0.0" * 4
+    ota_env = build_signed_ota_manifest(
+        signer=signer,
+        target_board_id=0x3204_0001,
+        firmware_version="1.0.0",
+        security_version=5,
+        image=image,
+    )
+    verify_signed_ota(ota_env, [signer.ed_pub], 0x3204_0001, 5, image)
+    return {
+        "suite": "07_kenc_and_ota",
+        "dek_hex": hx(dek),
+        "nonce_hex": hx(nonce),
+        "filename": "identity.cbor",
+        "plaintext_hex": hx(pt),
+        "expected_kenc_envelope_hex": hx(env),
+        "ota_signer_ed_seed_hex": hx(signer.ed_priv),
+        "ota_signer_x_seed_hex": hx(signer.x_priv),
+        "expected_ota_signer_ed_pub_hex": hx(signer.ed_pub),
+        "board_id": 0x3204_0001,
+        "firmware_version": "1.0.0",
+        "security_version": 5,
+        "image_hex": hx(image),
+        "expected_ota_envelope_hex": hx(ota_env),
+    }
+
+
+def gen_08_companion_noise_xx() -> dict:
+    s_cli = blake2s_256(b"vec-comp-cli-s")
+    e_cli = blake2s_256(b"vec-comp-cli-e")
+    s_node = blake2s_256(b"vec-comp-node-s")
+    e_node = blake2s_256(b"vec-comp-node-e")
+
+    h_cli = CompanionHandshake(s_cli, e_cli, initiator=True)
+    h_node = CompanionHandshake(s_node, e_node, initiator=False)
+    m1 = h_cli.write_msg1(b"cli-hi")
+    assert h_node.read_msg1(m1) == b"cli-hi"
+    m2 = h_node.write_msg2(b"node-hi")
+    assert h_cli.read_msg2(m2) == b"node-hi"
+    m3, s_c = h_cli.write_msg3(b"cli-auth")
+    pt3, s_n = h_node.read_msg3(m3)
+    assert pt3 == b"cli-auth" and s_c.sas_code == s_n.sas_code
+    api_ct = s_c.encrypt_message(b"get_status")
+    assert s_n.decrypt_message(api_ct) == b"get_status"
+
+    return {
+        "suite": "08_companion_noise_xx",
+        "s_cli_hex": hx(s_cli),
+        "e_cli_hex": hx(e_cli),
+        "s_node_hex": hx(s_node),
+        "e_node_hex": hx(e_node),
+        "expected_msg1_hex": hx(m1),
+        "expected_msg2_hex": hx(m2),
+        "expected_msg3_hex": hx(m3),
+        "expected_handshake_hash_hex": hx(s_c.handshake_hash),
+        "expected_sas_code": s_c.sas_code,
+        "expected_api_ct_hex": hx(api_ct),
+    }
+
+
 def main() -> None:
     out_dir = ROOT / "tests" / "vectors"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -541,6 +616,8 @@ def main() -> None:
         gen_04_noise_ik_and_ratchet(),
         gen_05_sender_key_groups(),
         gen_06_replay_and_routing(),
+        gen_07_kenc_and_ota(),
+        gen_08_companion_noise_xx(),
     ]
     for s in suites:
         path = out_dir / f"{s['suite']}.json"

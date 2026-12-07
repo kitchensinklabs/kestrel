@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+[package]
+name = "kestrel-hal-std"
+description = "Linux/POSIX and simulated RF HAL implementation for Kestrel (OS CSPRNG, KENC file storage, clock)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+kestrel-core = { path = "../kestrel-core" }
+kestrel-hal = { path = "../kestrel-hal" }

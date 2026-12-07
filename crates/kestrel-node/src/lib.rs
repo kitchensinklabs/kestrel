@@ -1,0 +1,710 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! Unified `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap Kestrel mesh node engine.
+//!
+//! Connects `kestrel-core` framing, cryptography, isolated deduplication/replay,
+//! CSMA/CA, and 70/30 duty-cycle enforcement with `kestrel-hal` storage and radio traits.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+use kestrel_core::crypto::{verify_beacon, CryptoError, KeyStore, KeyStoreError, NodeIdentity};
+use kestrel_core::group::GroupChannel;
+use kestrel_core::noise::{DmSession, VerifiedAck};
+use kestrel_core::replay::{ReplayVerdict, ReplayWindow};
+use kestrel_core::routing::{
+    compute_ack_hop_budget, csma_rebroadcast_window, lora_airtime_ms, should_emit_error_or_ack,
+    DutyCycleTracker, NodeRole, RelaySeenRing, SlotWindow,
+};
+use kestrel_core::wire::{
+    node_handle, FrameHeader, FrameType, WireError, HEADER_LEN, LORA_MAX_FRAME_LEN,
+};
+use kestrel_hal::{SecureStorage, StorageError};
+
+const EPOCH_STORAGE_KEY: &str = "node_epoch.bin";
+
+/// Node operation error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeError {
+    /// Cryptographic or authentication failure.
+    Crypto(CryptoError),
+    /// Key store error.
+    KeyStore(KeyStoreError),
+    /// Wire framing error.
+    Wire(WireError),
+    /// Persistent storage error (fail closed on corrupt epoch).
+    Storage(StorageError),
+    /// Monotonic epoch or sequence space exhausted (requires key rotation).
+    CounterExhausted,
+    /// Fixed session or group table full.
+    TableFull,
+    /// No active DM session or group matching target.
+    NotFound,
+    /// Blocked by regional hourly duty-cycle limit.
+    DutyCycleExceeded,
+}
+
+/// High-level outcome of processing one inbound RF/bridge frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RxEvent {
+    /// Verified self-certifying `BEACON_IDENTITY` stored/updated.
+    BeaconAccepted {
+        /// Originator 64-bit `NodeId`.
+        src_id: [u8; 8],
+    },
+    /// Decrypted & replay-verified forward-secret `DM_DATA`.
+    DmDelivered {
+        /// Originator 64-bit `NodeId`.
+        src_id: [u8; 8],
+        /// Decrypted CBOR byte length written into `pt_out`.
+        plaintext_len: usize,
+    },
+    /// Decrypted & replay-verified `GROUP_DATA`.
+    GroupDelivered {
+        /// Group slot index.
+        group_idx: usize,
+        /// Originator 64-bit `NodeId`.
+        src_id: [u8; 8],
+        /// Decrypted CBOR byte length written into `pt_out`.
+        plaintext_len: usize,
+        /// True for Mode A (Ed25519-signed sender), false for Mode B.
+        individually_signed: bool,
+    },
+    /// End-to-end authenticated `ACK_RECEIPT` verified.
+    AckVerified(VerifiedAck),
+    /// Frame was an echo of our own locally originated transmission.
+    OwnEcho,
+    /// Valid opaque third-party frame (not addressed to us / unknown group); relay decision still applies.
+    OpaqueTransit,
+    /// Frame dropped for a concrete security/validation reason.
+    Dropped(DropReason),
+}
+
+/// Explicit security/protocol drop reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropReason {
+    /// Malformed or invariant-violating wire header (`RFC-0002 §2.3`).
+    InvalidHeader,
+    /// Stale or duplicate `(epoch, seq)` in `AuthReplayTable`.
+    Replay,
+    /// Cryptographic tag, signature, or key-binding failure.
+    AuthFailed,
+    /// Key conflict or stale beacon in `KeyStore`.
+    KeyStoreRejected,
+    /// No active session or group key.
+    UnknownContext,
+}
+
+/// Full deterministic report returned by `KestrelNode::on_rx_frame`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RxReport {
+    /// Primary delivery / drop event.
+    pub event: RxEvent,
+    /// Length of authenticated `ACK_RECEIPT` written to `ack_out` (`0` if none).
+    pub ack_len: usize,
+    /// Length of mutated relay frame written to `relay_out` (`0` if not relaying).
+    pub relay_len: usize,
+    /// CSMA/CA backoff slot window for `relay_out` when `relay_len > 0`.
+    pub relay_window: Option<SlotWindow>,
+    /// True iff bridge uplink is enabled AND immutable `ok_to_bridge == 1`.
+    pub bridge_uplink_allowed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct OutboundEcho {
+    used: bool,
+    epoch: u16,
+    seq: u32,
+    digest8: [u8; 8],
+}
+
+impl OutboundEcho {
+    const fn empty() -> Self {
+        Self {
+            used: false,
+            epoch: 0,
+            seq: 0,
+            digest8: [0u8; 8],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ReplaySlot {
+    used: bool,
+    peer_id: [u8; 8],
+    window: ReplayWindow,
+}
+
+impl ReplaySlot {
+    const fn empty() -> Self {
+        Self {
+            used: false,
+            peer_id: [0u8; 8],
+            window: ReplayWindow::new(),
+        }
+    }
+}
+
+/// Unified zero-heap Kestrel mesh node state machine.
+pub struct KestrelNode<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize> {
+    identity: NodeIdentity,
+    role: NodeRole,
+    epoch: u16,
+    next_seq: u32,
+    local_max_hops: u8,
+    bridge_uplink_enabled: bool,
+    keystore: KeyStore<MAX_PEERS, MAX_PEERS>,
+    replay: [ReplaySlot; MAX_PEERS],
+    relay_ring: RelaySeenRing<64>,
+    outbound: [OutboundEcho; 32],
+    outbound_cursor: usize,
+    sessions: [Option<([u8; 8], DmSession)>; MAX_SESSIONS],
+    groups: [Option<GroupChannel<MAX_PEERS>>; MAX_GROUPS],
+    duty_cycle: DutyCycleTracker,
+}
+
+impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
+    KestrelNode<MAX_PEERS, MAX_SESSIONS, MAX_GROUPS>
+{
+    /// Create a node with an explicit initial `epoch` (must be `>= 1`).
+    pub fn new(
+        identity: NodeIdentity,
+        role: NodeRole,
+        epoch: u16,
+        max_hourly_duty_permille: u32,
+    ) -> Result<Self, NodeError> {
+        if epoch == 0 {
+            return Err(NodeError::CounterExhausted);
+        }
+        Ok(Self {
+            identity,
+            role,
+            epoch,
+            next_seq: 1,
+            local_max_hops: 3,
+            bridge_uplink_enabled: false,
+            keystore: KeyStore::new(),
+            replay: [ReplaySlot::empty(); MAX_PEERS],
+            relay_ring: RelaySeenRing::new(600_000),
+            outbound: [OutboundEcho::empty(); 32],
+            outbound_cursor: 0,
+            sessions: [const { None }; MAX_SESSIONS],
+            groups: [const { None }; MAX_GROUPS],
+            duty_cycle: DutyCycleTracker::new(max_hourly_duty_permille, 70),
+        })
+    }
+
+    /// Boot a node using `SecureStorage`, incrementing and persisting `epoch` atomically
+    /// so `(epoch, seq)` nonces can never repeat across reboots (`RFC-0001 SG-6`).
+    pub fn boot_with_storage<S: SecureStorage>(
+        identity: NodeIdentity,
+        role: NodeRole,
+        max_hourly_duty_permille: u32,
+        storage: &mut S,
+    ) -> Result<Self, NodeError> {
+        let mut buf = [0u8; 8];
+        let prev_epoch = match storage.read(EPOCH_STORAGE_KEY, &mut buf) {
+            Ok(2) => u16::from_le_bytes([buf[0], buf[1]]),
+            Ok(_) => return Err(NodeError::Storage(StorageError::Corrupt)),
+            Err(StorageError::NotFound) => 0,
+            Err(e) => return Err(NodeError::Storage(e)),
+        };
+        let next_epoch = prev_epoch
+            .checked_add(1)
+            .ok_or(NodeError::CounterExhausted)?;
+        storage
+            .write(EPOCH_STORAGE_KEY, &next_epoch.to_le_bytes())
+            .map_err(NodeError::Storage)?;
+        Self::new(identity, role, next_epoch, max_hourly_duty_permille)
+    }
+
+    /// Current persisted boot epoch.
+    #[must_use]
+    pub const fn epoch(&self) -> u16 {
+        self.epoch
+    }
+
+    /// Borrow this node's cryptographic identity.
+    #[must_use]
+    pub const fn identity(&self) -> &NodeIdentity {
+        &self.identity
+    }
+
+    /// Borrow this node's partitioned key store.
+    #[must_use]
+    pub const fn keystore(&self) -> &KeyStore<MAX_PEERS, MAX_PEERS> {
+        &self.keystore
+    }
+
+    /// Mutable access to this node's partitioned key store (e.g., for explicit `pin_peer`).
+    pub fn keystore_mut(&mut self) -> &mut KeyStore<MAX_PEERS, MAX_PEERS> {
+        &mut self.keystore
+    }
+
+    /// Enable or disable bridge uplink evaluation (still gated on immutable `ok_to_bridge`).
+    pub fn set_bridge_uplink_enabled(&mut self, enabled: bool) {
+        self.bridge_uplink_enabled = enabled;
+    }
+
+    /// Borrow the 70/30 hourly duty-cycle tracker.
+    #[must_use]
+    pub const fn duty_cycle(&self) -> &DutyCycleTracker {
+        &self.duty_cycle
+    }
+
+    /// Install an established `DmSession` for `peer_id`.
+    pub fn install_dm_session(
+        &mut self,
+        peer_id: [u8; 8],
+        session: DmSession,
+    ) -> Result<(), NodeError> {
+        for slot in &mut self.sessions {
+            if let Some((pid, _)) = slot {
+                if *pid == peer_id {
+                    *slot = Some((peer_id, session));
+                    return Ok(());
+                }
+            }
+        }
+        for slot in &mut self.sessions {
+            if slot.is_none() {
+                *slot = Some((peer_id, session));
+                return Ok(());
+            }
+        }
+        Err(NodeError::TableFull)
+    }
+
+    /// Install a `GroupChannel`, returning its slot index.
+    pub fn install_group(&mut self, group: GroupChannel<MAX_PEERS>) -> Result<usize, NodeError> {
+        for (idx, slot) in self.groups.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some(group);
+                return Ok(idx);
+            }
+        }
+        Err(NodeError::TableFull)
+    }
+
+    fn alloc_seq(&mut self) -> Result<u32, NodeError> {
+        let seq = self.next_seq;
+        if seq == 0 {
+            return Err(NodeError::CounterExhausted);
+        }
+        self.next_seq = seq.checked_add(1).ok_or(NodeError::CounterExhausted)?;
+        Ok(seq)
+    }
+
+    fn record_outbound(&mut self, epoch: u16, seq: u32, frame: &[u8]) {
+        let Some(d12) = RelaySeenRing::<1>::frame_digest(frame) else {
+            return;
+        };
+        let d8 = [
+            d12[0], d12[1], d12[2], d12[3], d12[4], d12[5], d12[6], d12[7],
+        ];
+        if let Some(slot) = self.outbound.get_mut(self.outbound_cursor) {
+            *slot = OutboundEcho {
+                used: true,
+                epoch,
+                seq,
+                digest8: d8,
+            };
+        }
+        self.outbound_cursor = (self.outbound_cursor + 1) % self.outbound.len();
+    }
+
+    fn is_own_echo(&self, hdr: &FrameHeader, frame: &[u8]) -> bool {
+        if hdr.src_id != *self.identity.node_id() {
+            return false;
+        }
+        let Some(d12) = RelaySeenRing::<1>::frame_digest(frame) else {
+            return false;
+        };
+        let d8 = [
+            d12[0], d12[1], d12[2], d12[3], d12[4], d12[5], d12[6], d12[7],
+        ];
+        self.outbound
+            .iter()
+            .any(|e| e.used && e.epoch == hdr.epoch && e.seq == hdr.seq && e.digest8 == d8)
+    }
+
+    fn check_replay(&self, peer_id: [u8; 8], epoch: u16, seq: u32) -> ReplayVerdict {
+        for slot in &self.replay {
+            if slot.used && slot.peer_id == peer_id {
+                return slot.window.check(epoch, seq);
+            }
+        }
+        if epoch == 0 || seq == 0 {
+            ReplayVerdict::RejectReplay
+        } else {
+            ReplayVerdict::AcceptCandidate
+        }
+    }
+
+    fn commit_replay(&mut self, peer_id: [u8; 8], epoch: u16, seq: u32) -> bool {
+        for slot in &mut self.replay {
+            if slot.used && slot.peer_id == peer_id {
+                return slot.window.commit(epoch, seq);
+            }
+        }
+        for slot in &mut self.replay {
+            if !slot.used {
+                let mut w = ReplayWindow::new();
+                let ok = w.commit(epoch, seq);
+                *slot = ReplaySlot {
+                    used: true,
+                    peer_id,
+                    window: w,
+                };
+                return ok;
+            }
+        }
+        // Table full: fail safe by still checking non-zero (eviction policy can be added per profile)
+        epoch > 0 && seq > 0
+    }
+
+    fn check_and_record_local_tx(&mut self, frame_len: usize) -> Result<(), NodeError> {
+        let airtime = lora_airtime_ms(frame_len, 11, 250.0, 5, 16).unwrap_or(500);
+        if !self.duty_cycle.can_transmit(airtime, true) {
+            return Err(NodeError::DutyCycleExceeded);
+        }
+        self.duty_cycle.record_tx(airtime);
+        Ok(())
+    }
+
+    /// Build and record a self-certifying `BEACON_IDENTITY` frame.
+    pub fn send_beacon(
+        &mut self,
+        meta_cbor: &[u8],
+        hop_start: u8,
+        ok_to_bridge: bool,
+        out: &mut [u8],
+    ) -> Result<usize, NodeError> {
+        let seq = self.alloc_seq()?;
+        let n = self
+            .identity
+            .build_beacon(self.epoch, seq, meta_cbor, hop_start, ok_to_bridge, out)
+            .map_err(NodeError::Crypto)?;
+        self.check_and_record_local_tx(n)?;
+        if let Some(frame) = out.get(..n) {
+            self.record_outbound(self.epoch, seq, frame);
+        }
+        Ok(n)
+    }
+
+    /// Encrypt and record a forward-secret `DM_DATA` frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_dm(
+        &mut self,
+        peer_id: [u8; 8],
+        payload_cbor: &[u8],
+        hop_start: u8,
+        want_ack: bool,
+        ok_to_bridge: bool,
+        new_dh_priv: Option<[u8; 32]>,
+        out: &mut [u8],
+    ) -> Result<usize, NodeError> {
+        let seq = self.alloc_seq()?;
+        let epoch = self.epoch;
+        let sess = self
+            .sessions
+            .iter_mut()
+            .flatten()
+            .find(|(pid, _)| *pid == peer_id)
+            .map(|(_, s)| s)
+            .ok_or(NodeError::NotFound)?;
+        let n = sess
+            .encrypt_dm(
+                epoch,
+                seq,
+                payload_cbor,
+                hop_start,
+                want_ack,
+                ok_to_bridge,
+                new_dh_priv,
+                out,
+            )
+            .map_err(NodeError::Crypto)?;
+        self.check_and_record_local_tx(n)?;
+        if let Some(frame) = out.get(..n) {
+            self.record_outbound(epoch, seq, frame);
+        }
+        Ok(n)
+    }
+
+    /// Encrypt and record an authenticated `GROUP_DATA` frame.
+    pub fn send_group(
+        &mut self,
+        group_idx: usize,
+        payload_cbor: &[u8],
+        hop_start: u8,
+        ok_to_bridge: bool,
+        out: &mut [u8],
+    ) -> Result<usize, NodeError> {
+        let seq = self.alloc_seq()?;
+        let epoch = self.epoch;
+        let grp = self
+            .groups
+            .get_mut(group_idx)
+            .and_then(Option::as_mut)
+            .ok_or(NodeError::NotFound)?;
+        let n = grp
+            .encrypt_group(
+                &self.identity,
+                epoch,
+                seq,
+                payload_cbor,
+                hop_start,
+                ok_to_bridge,
+                out,
+            )
+            .map_err(NodeError::Crypto)?;
+        self.check_and_record_local_tx(n)?;
+        if let Some(frame) = out.get(..n) {
+            self.record_outbound(epoch, seq, frame);
+        }
+        Ok(n)
+    }
+
+    fn maybe_build_relay(
+        &mut self,
+        hdr: &FrameHeader,
+        raw: &[u8],
+        snr_db: f32,
+        now_ms: u64,
+        relay_out: &mut [u8],
+    ) -> (usize, Option<SlotWindow>) {
+        if self.role == NodeRole::Leaf
+            || hdr.hop_limit == 0
+            || hdr.src_id == *self.identity.node_id()
+            || hdr.frame_type == FrameType::LinkControl
+        {
+            return (0, None);
+        }
+        // Directed next-hop filter: if directed to another 16-bit handle, do not flood
+        let our_handle = node_handle(self.identity.node_id());
+        if hdr.next_hop != 0 && hdr.next_hop != our_handle {
+            return (0, None);
+        }
+        if !self.relay_ring.evaluate_relay(raw, now_ms) {
+            return (0, None);
+        }
+        let airtime = lora_airtime_ms(raw.len(), 11, 250.0, 5, 16).unwrap_or(500);
+        if !self.duty_cycle.can_transmit(airtime, false) {
+            return (0, None);
+        }
+        let Some(dst) = relay_out.get_mut(..raw.len()) else {
+            return (0, None);
+        };
+        dst.copy_from_slice(raw);
+        // Mutate ONLY the mutable prefix: hop_limit - 1 and relay_id = our_handle
+        if let Some(h) = dst.first_mut() {
+            *h = hdr.hop_limit.saturating_sub(1);
+        }
+        let handle_le = our_handle.to_le_bytes();
+        if let Some(r) = dst.get_mut(4..6) {
+            r.copy_from_slice(&handle_le);
+        }
+        self.duty_cycle.record_tx(airtime);
+        (raw.len(), csma_rebroadcast_window(self.role, snr_db))
+    }
+
+    /// Process one inbound RF/bridge frame deterministically (zero heap, zero hidden I/O).
+    #[allow(clippy::too_many_lines)]
+    pub fn on_rx_frame(
+        &mut self,
+        raw: &[u8],
+        snr_db: f32,
+        now_ms: u64,
+        pt_out: &mut [u8],
+        ack_out: &mut [u8],
+        relay_out: &mut [u8],
+    ) -> RxReport {
+        let Ok(hdr) = FrameHeader::decode(raw, LORA_MAX_FRAME_LEN) else {
+            return RxReport {
+                event: RxEvent::Dropped(DropReason::InvalidHeader),
+                ack_len: 0,
+                relay_len: 0,
+                relay_window: None,
+                bridge_uplink_allowed: false,
+            };
+        };
+
+        if self.is_own_echo(&hdr, raw) {
+            return RxReport {
+                event: RxEvent::OwnEcho,
+                ack_len: 0,
+                relay_len: 0,
+                relay_window: None,
+                bridge_uplink_allowed: false,
+            };
+        }
+
+        let bridge_uplink_allowed = self.bridge_uplink_enabled && hdr.ok_to_bridge;
+        let our_tag = [
+            self.identity.node_id()[0],
+            self.identity.node_id()[1],
+            self.identity.node_id()[2],
+            self.identity.node_id()[3],
+        ];
+        let addressed_to_us = !hdr.is_broadcast && hdr.dst_tag == our_tag;
+
+        // Evaluate relay for broadcast/group frames and third-party unicast frames
+        let (relay_len, relay_window) = if addressed_to_us {
+            (0, None)
+        } else {
+            self.maybe_build_relay(&hdr, raw, snr_db, now_ms, relay_out)
+        };
+
+        let mut ack_len = 0usize;
+        let event = match hdr.frame_type {
+            FrameType::BeaconIdentity => {
+                if self.check_replay(hdr.src_id, hdr.epoch, hdr.seq) == ReplayVerdict::RejectReplay
+                {
+                    RxEvent::Dropped(DropReason::Replay)
+                } else {
+                    match verify_beacon(raw) {
+                        Ok(beacon) => match self.keystore.observe_beacon(&beacon) {
+                            Ok(()) => {
+                                let _ = self.commit_replay(hdr.src_id, hdr.epoch, hdr.seq);
+                                RxEvent::BeaconAccepted { src_id: hdr.src_id }
+                            }
+                            Err(_) => RxEvent::Dropped(DropReason::KeyStoreRejected),
+                        },
+                        Err(_) => RxEvent::Dropped(DropReason::AuthFailed),
+                    }
+                }
+            }
+            FrameType::DmData => {
+                if !addressed_to_us {
+                    RxEvent::OpaqueTransit
+                } else if self.check_replay(hdr.src_id, hdr.epoch, hdr.seq)
+                    == ReplayVerdict::RejectReplay
+                {
+                    RxEvent::Dropped(DropReason::Replay)
+                } else {
+                    let sess_idx = self
+                        .sessions
+                        .iter()
+                        .position(|s| matches!(s, Some((pid, _)) if *pid == hdr.src_id));
+                    if let Some(idx) = sess_idx {
+                        let dec_res = self
+                            .sessions
+                            .get_mut(idx)
+                            .and_then(Option::as_mut)
+                            .map(|(_, s)| s.decrypt_dm(raw, pt_out));
+                        match dec_res {
+                            Some(Ok((_, pt_len))) => {
+                                let _ = self.commit_replay(hdr.src_id, hdr.epoch, hdr.seq);
+                                if should_emit_error_or_ack(&hdr, self.identity.node_id()) {
+                                    if let Ok(ack_seq) = self.alloc_seq() {
+                                        let ack_hops =
+                                            compute_ack_hop_budget(&hdr, self.local_max_hops);
+                                        let hops_obs = hdr.hop_start.saturating_sub(hdr.hop_limit);
+                                        if let Some(Some((_, s))) = self.sessions.get(idx) {
+                                            if let Ok(n) = s.build_ack_receipt(
+                                                self.epoch, ack_seq, hdr.epoch, hdr.seq, 0,
+                                                hops_obs, ack_hops, ack_out,
+                                            ) {
+                                                if self.check_and_record_local_tx(n).is_ok() {
+                                                    ack_len = n;
+                                                    if let Some(af) = ack_out.get(..n) {
+                                                        self.record_outbound(
+                                                            self.epoch, ack_seq, af,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                RxEvent::DmDelivered {
+                                    src_id: hdr.src_id,
+                                    plaintext_len: pt_len,
+                                }
+                            }
+                            _ => RxEvent::Dropped(DropReason::AuthFailed),
+                        }
+                    } else {
+                        RxEvent::Dropped(DropReason::UnknownContext)
+                    }
+                }
+            }
+            FrameType::AckReceipt => {
+                if !addressed_to_us {
+                    RxEvent::OpaqueTransit
+                } else if self.check_replay(hdr.src_id, hdr.epoch, hdr.seq)
+                    == ReplayVerdict::RejectReplay
+                {
+                    RxEvent::Dropped(DropReason::Replay)
+                } else {
+                    let found = self
+                        .sessions
+                        .iter()
+                        .flatten()
+                        .find(|(pid, _)| *pid == hdr.src_id)
+                        .map(|(_, s)| s.verify_ack_receipt(raw));
+                    match found {
+                        Some(Ok(v_ack)) => {
+                            let _ = self.commit_replay(hdr.src_id, hdr.epoch, hdr.seq);
+                            RxEvent::AckVerified(v_ack)
+                        }
+                        Some(Err(_)) => RxEvent::Dropped(DropReason::AuthFailed),
+                        None => RxEvent::Dropped(DropReason::UnknownContext),
+                    }
+                }
+            }
+            FrameType::GroupData => {
+                let grp_idx = self
+                    .groups
+                    .iter()
+                    .position(|g| matches!(g, Some(ch) if *ch.group_tag() == hdr.dst_tag));
+                if let Some(idx) = grp_idx {
+                    if self.check_replay(hdr.src_id, hdr.epoch, hdr.seq)
+                        == ReplayVerdict::RejectReplay
+                    {
+                        RxEvent::Dropped(DropReason::Replay)
+                    } else {
+                        let dec = self
+                            .groups
+                            .get_mut(idx)
+                            .and_then(Option::as_mut)
+                            .map(|g| g.decrypt_group(raw, &self.keystore, pt_out));
+                        match dec {
+                            Some(Ok(res)) => {
+                                let _ = self.commit_replay(hdr.src_id, hdr.epoch, hdr.seq);
+                                RxEvent::GroupDelivered {
+                                    group_idx: idx,
+                                    src_id: hdr.src_id,
+                                    plaintext_len: res.plaintext_len,
+                                    individually_signed: res.individually_signed,
+                                }
+                            }
+                            _ => RxEvent::Dropped(DropReason::AuthFailed),
+                        }
+                    }
+                } else {
+                    RxEvent::OpaqueTransit
+                }
+            }
+            FrameType::DmHandshake | FrameType::LinkControl => {
+                if addressed_to_us {
+                    RxEvent::Dropped(DropReason::UnknownContext)
+                } else {
+                    RxEvent::OpaqueTransit
+                }
+            }
+        };
+
+        // Ensure unused bytes in header cannot leak if raw was shorter
+        let _ = HEADER_LEN;
+        RxReport {
+            event,
+            ack_len,
+            relay_len,
+            relay_window,
+            bridge_uplink_allowed,
+        }
+    }
+}

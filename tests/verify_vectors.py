@@ -53,6 +53,13 @@ from kestrel_ref import (  # noqa: E402
     should_emit_error_or_ack,
 )
 from kestrel_ref.crypto import verify_beacon, x25519_dh  # noqa: E402
+from kestrel_ref.platform import (  # noqa: E402
+    CompanionHandshake,
+    build_signed_ota_manifest,
+    kenc_open,
+    kenc_seal,
+    verify_signed_ota,
+)
 from kestrel_ref.wire import DIR_INIT_TO_RESP, DOMAIN_DM_DATA  # noqa: E402
 
 
@@ -431,6 +438,68 @@ def verify_06(data: dict) -> int:
     return passed
 
 
+def verify_07(data: dict) -> int:
+    passed = 0
+    dek = bytes.fromhex(data["dek_hex"])
+    nonce = bytes.fromhex(data["nonce_hex"])
+    pt = bytes.fromhex(data["plaintext_hex"])
+    env = kenc_seal(dek, data["filename"], nonce, pt)
+    check(env.hex() == data["expected_kenc_envelope_hex"], "kenc envelope")
+    check(kenc_open(dek, data["filename"], env) == pt, "kenc open")
+    try:
+        kenc_open(dek, "peers.cbor", env)
+        raise AssertionError("kenc cross-file swap must fail")
+    except CryptoError as err:
+        check(err.code == "AuthFailed", "kenc swap auth error")
+    passed += 1
+
+    signer = NodeIdentity.from_seeds(
+        bytes.fromhex(data["ota_signer_ed_seed_hex"]),
+        bytes.fromhex(data["ota_signer_x_seed_hex"]),
+    )
+    check(signer.ed_pub.hex() == data["expected_ota_signer_ed_pub_hex"], "ota signer pub")
+    image = bytes.fromhex(data["image_hex"])
+    ota_env = build_signed_ota_manifest(
+        signer, data["board_id"], data["firmware_version"], data["security_version"], image
+    )
+    check(ota_env.hex() == data["expected_ota_envelope_hex"], "ota envelope")
+    verify_signed_ota(ota_env, [signer.ed_pub], data["board_id"], data["security_version"], image)
+    # Anti-rollback & wrong board ID & tampered image MUST fail
+    try:
+        verify_signed_ota(ota_env, [signer.ed_pub], data["board_id"], data["security_version"] + 1, image)
+        raise AssertionError("rollback must fail")
+    except CryptoError as err:
+        check(err.code == "ReplayOrMissingSkippedKey", "rollback code")
+    try:
+        verify_signed_ota(ota_env, [signer.ed_pub], data["board_id"] + 1, data["security_version"], image)
+        raise AssertionError("wrong board must fail")
+    except CryptoError as err:
+        check(err.code == "AddressMismatch", "board mismatch")
+    passed += 1
+    return passed
+
+
+def verify_08(data: dict) -> int:
+    h_cli = CompanionHandshake(bytes.fromhex(data["s_cli_hex"]), bytes.fromhex(data["e_cli_hex"]), True)
+    h_node = CompanionHandshake(bytes.fromhex(data["s_node_hex"]), bytes.fromhex(data["e_node_hex"]), False)
+    m1 = h_cli.write_msg1(b"cli-hi")
+    check(m1.hex() == data["expected_msg1_hex"], "xx msg1")
+    check(h_node.read_msg1(m1) == b"cli-hi", "xx read1")
+    m2 = h_node.write_msg2(b"node-hi")
+    check(m2.hex() == data["expected_msg2_hex"], "xx msg2")
+    check(h_cli.read_msg2(m2) == b"node-hi", "xx read2")
+    m3, s_c = h_cli.write_msg3(b"cli-auth")
+    check(m3.hex() == data["expected_msg3_hex"], "xx msg3")
+    pt3, s_n = h_node.read_msg3(m3)
+    check(pt3 == b"cli-auth", "xx read3")
+    check(s_c.handshake_hash.hex() == data["expected_handshake_hash_hex"], "xx h")
+    check(s_c.sas_code == data["expected_sas_code"] == s_n.sas_code, "xx sas")
+    ct = s_c.encrypt_message(b"get_status")
+    check(ct.hex() == data["expected_api_ct_hex"], "xx api ct")
+    check(s_n.decrypt_message(ct) == b"get_status", "xx api dec")
+    return 1
+
+
 HANDLERS = {
     "01_wire_headers": verify_01,
     "02_deterministic_cbor": verify_02,
@@ -438,6 +507,8 @@ HANDLERS = {
     "04_noise_ik_and_ratchet": verify_04,
     "05_sender_key_groups": verify_05,
     "06_replay_and_routing": verify_06,
+    "07_kenc_and_ota": verify_07,
+    "08_companion_noise_xx": verify_08,
 }
 
 

@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+[package]
+name = "kestrel-node"
+description = "Unified zero-heap no_std Kestrel mesh node state machine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+kestrel-core = { path = "../kestrel-core" }
+kestrel-hal = { path = "../kestrel-hal" }
+
+[dev-dependencies]
+kestrel-hal-std = { path = "../kestrel-hal-std" }

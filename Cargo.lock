@@ -222,6 +222,23 @@ name = "kestrel-hal"
 version = "0.1.0"
 
 [[package]]
+name = "kestrel-hal-std"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+ "kestrel-hal",
+]
+
+[[package]]
+name = "kestrel-node"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+ "kestrel-hal",
+ "kestrel-hal-std",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"

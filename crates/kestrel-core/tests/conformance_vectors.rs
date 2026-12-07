@@ -16,17 +16,20 @@ use std::fs;
 use std::path::PathBuf;
 
 use kestrel_core::cbor::{validate_deterministic_cbor, CborError, CborWriter};
+use kestrel_core::companion::CompanionHandshake;
 use kestrel_core::crypto::{
     blake2s_256, derive_group_tag, verify_beacon, x25519_dh, CryptoError, KeyStore, KeyStoreError,
     NodeIdentity, APP_PORT_ADMIN, APP_PORT_SENDER_KEY_DIST, APP_PORT_TEXT,
 };
 use kestrel_core::group::{GroupChannel, GroupMode};
 use kestrel_core::noise::{build_nonce, NoiseHandshake};
+use kestrel_core::ota::{sign_ota_manifest, verify_ota_image, verify_ota_manifest};
 use kestrel_core::replay::{ReplayVerdict, ReplayWindow};
 use kestrel_core::routing::{
     compute_ack_hop_budget, csma_rebroadcast_window, csma_tx_cw, lora_airtime_ms,
     should_emit_error_or_ack, DutyCycleTracker, NodeRole, RelaySeenRing,
 };
+use kestrel_core::storage::{kenc_open, kenc_seal};
 use kestrel_core::wire::{
     immutable_header_slice, node_handle, FrameHeader, WireError, LORA_MAX_FRAME_LEN,
 };
@@ -647,4 +650,156 @@ fn vec_06_replay_and_routing() {
     dc.record_tx(252_000);
     assert!(!dc.can_transmit(100, false));
     assert!(dc.can_transmit(100, true));
+}
+
+#[test]
+fn vec_07_kenc_and_ota() {
+    let data = load_vector("07_kenc_and_ota.json");
+    let dek: [u8; 32] = hex_to_arr(data["dek_hex"].as_str().unwrap());
+    let nonce: [u8; 12] = hex_to_arr(data["nonce_hex"].as_str().unwrap());
+    let fname = data["filename"].as_str().unwrap();
+    let pt = hex::decode(data["plaintext_hex"].as_str().unwrap()).unwrap();
+
+    let mut env = [0u8; 256];
+    let n = kenc_seal(&dek, fname, &nonce, &pt, &mut env).unwrap();
+    assert_eq!(
+        hex::encode(&env[..n]),
+        data["expected_kenc_envelope_hex"].as_str().unwrap()
+    );
+
+    let mut dec = [0u8; 256];
+    let dec_len = kenc_open(&dek, fname, &env[..n], &mut dec).unwrap();
+    assert_eq!(&dec[..dec_len], pt.as_slice());
+    assert_eq!(
+        kenc_open(&dek, "peers.cbor", &env[..n], &mut dec),
+        Err(CryptoError::AuthFailed)
+    );
+
+    // Signed OTA manifest byte-for-byte match + anti-rollback + board mismatch + image digest
+    let signer = NodeIdentity::from_seeds(
+        hex_to_arr(data["ota_signer_ed_seed_hex"].as_str().unwrap()),
+        hex_to_arr(data["ota_signer_x_seed_hex"].as_str().unwrap()),
+    )
+    .unwrap();
+    assert_eq!(
+        hex::encode(signer.ed_pub()),
+        data["expected_ota_signer_ed_pub_hex"].as_str().unwrap()
+    );
+
+    let image = hex::decode(data["image_hex"].as_str().unwrap()).unwrap();
+    let board_id = data["board_id"].as_u64().unwrap() as u32;
+    let sec_ver = data["security_version"].as_u64().unwrap() as u32;
+    let fw_ver = data["firmware_version"].as_str().unwrap();
+
+    let mut m_cbor = [0u8; 128];
+    let mut w = CborWriter::new(&mut m_cbor);
+    w.write_map_header(5).unwrap();
+    w.write_uint(0).unwrap();
+    w.write_uint(u64::from(board_id)).unwrap();
+    w.write_uint(1).unwrap();
+    w.write_tstr(fw_ver).unwrap();
+    w.write_uint(2).unwrap();
+    w.write_uint(u64::from(sec_ver)).unwrap();
+    w.write_uint(3).unwrap();
+    w.write_uint(image.len() as u64).unwrap();
+    w.write_uint(4).unwrap();
+    w.write_bstr(&blake2s_256(&image)).unwrap();
+    let mc_len = w.len();
+
+    let mut ota_env = [0u8; 256];
+    let ota_len = sign_ota_manifest(&signer, &m_cbor[..mc_len], &mut ota_env).unwrap();
+    assert_eq!(
+        hex::encode(&ota_env[..ota_len]),
+        data["expected_ota_envelope_hex"].as_str().unwrap()
+    );
+
+    let manifest =
+        verify_ota_manifest(&ota_env[..ota_len], &[*signer.ed_pub()], board_id, sec_ver).unwrap();
+    assert_eq!(verify_ota_image(&manifest, &image), Ok(()));
+    assert_eq!(
+        verify_ota_manifest(
+            &ota_env[..ota_len],
+            &[*signer.ed_pub()],
+            board_id,
+            sec_ver + 1
+        ),
+        Err(CryptoError::ReplayOrMissingSkippedKey)
+    );
+    assert_eq!(
+        verify_ota_manifest(
+            &ota_env[..ota_len],
+            &[*signer.ed_pub()],
+            board_id + 1,
+            sec_ver
+        ),
+        Err(CryptoError::AddressMismatch)
+    );
+    let mut bad_img = image.clone();
+    bad_img[0] ^= 0xFF;
+    assert_eq!(
+        verify_ota_image(&manifest, &bad_img),
+        Err(CryptoError::AuthFailed)
+    );
+}
+
+#[test]
+fn vec_08_companion_noise_xx() {
+    let data = load_vector("08_companion_noise_xx.json");
+    let mut h_cli = CompanionHandshake::new(
+        hex_to_arr(data["s_cli_hex"].as_str().unwrap()),
+        hex_to_arr(data["e_cli_hex"].as_str().unwrap()),
+        true,
+    )
+    .unwrap();
+    let mut h_node = CompanionHandshake::new(
+        hex_to_arr(data["s_node_hex"].as_str().unwrap()),
+        hex_to_arr(data["e_node_hex"].as_str().unwrap()),
+        false,
+    )
+    .unwrap();
+
+    let mut buf = [0u8; 256];
+    let mut pt = [0u8; 128];
+
+    let m1_len = h_cli.write_msg1(b"cli-hi", &mut buf).unwrap();
+    assert_eq!(
+        hex::encode(&buf[..m1_len]),
+        data["expected_msg1_hex"].as_str().unwrap()
+    );
+    let p1 = h_node.read_msg1(&buf[..m1_len], &mut pt).unwrap();
+    assert_eq!(&pt[..p1], b"cli-hi");
+
+    let m2_len = h_node.write_msg2(b"node-hi", &mut buf).unwrap();
+    assert_eq!(
+        hex::encode(&buf[..m2_len]),
+        data["expected_msg2_hex"].as_str().unwrap()
+    );
+    let p2 = h_cli.read_msg2(&buf[..m2_len], &mut pt).unwrap();
+    assert_eq!(&pt[..p2], b"node-hi");
+
+    let (m3_len, mut s_cli) = h_cli.write_msg3(b"cli-auth", &mut buf).unwrap();
+    assert_eq!(
+        hex::encode(&buf[..m3_len]),
+        data["expected_msg3_hex"].as_str().unwrap()
+    );
+    let (p3, mut s_node) = h_node.read_msg3(&buf[..m3_len], &mut pt).unwrap();
+    assert_eq!(&pt[..p3], b"cli-auth");
+
+    assert_eq!(
+        hex::encode(s_cli.handshake_hash()),
+        data["expected_handshake_hash_hex"].as_str().unwrap()
+    );
+    assert_eq!(
+        u64::from(s_cli.sas_code()),
+        data["expected_sas_code"].as_u64().unwrap()
+    );
+    assert_eq!(s_cli.sas_code(), s_node.sas_code());
+
+    let ct_len = s_cli.encrypt_message(b"get_status", &mut buf).unwrap();
+    assert_eq!(
+        hex::encode(&buf[..ct_len]),
+        data["expected_api_ct_hex"].as_str().unwrap()
+    );
+    let api_len = s_node.decrypt_message(&buf[..ct_len], &mut pt).unwrap();
+    assert_eq!(&pt[..api_len], b"get_status");
 }

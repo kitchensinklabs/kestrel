@@ -5,6 +5,8 @@ resolver = "2"
 members = [
     "crates/kestrel-core",
     "crates/kestrel-hal",
+    "crates/kestrel-node",
+    "crates/kestrel-hal-std",
     "crates/kestrel-ffi",
 ]
 

@@ -9,9 +9,12 @@
 #![forbid(unsafe_code)]
 
 pub mod cbor;
+pub mod companion;
 pub mod crypto;
 pub mod group;
 pub mod noise;
+pub mod ota;
 pub mod replay;
 pub mod routing;
+pub mod storage;
 pub mod wire;
