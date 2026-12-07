@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+"""Strict Kestrel v1 conformance and adversarial vector runner."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "reference"))
+
+from kestrel_ref import (  # noqa: E402
+    APP_PORT_ADMIN,
+    APP_PORT_POSITION,
+    APP_PORT_SENDER_KEY_DIST,
+    APP_PORT_TEXT,
+    CborError,
+    CryptoError,
+    DutyCycleTracker,
+    FrameHeader,
+    FrameType,
+    GroupChannel,
+    GroupMode,
+    HEADER_LEN,
+    KeyStore,
+    KeyStoreError,
+    NextHopTable,
+    NodeIdentity,
+    NodeRole,
+    NoiseHandshake,
+    OpaqueRateLimiter,
+    OutboundEchoRing,
+    RelaySeenRing,
+    ReplayVerdict,
+    ReplayWindow,
+    TxQueue,
+    WireError,
+    blake2s_256,
+    build_aad_unicast,
+    build_nonce,
+    cbor_decode,
+    cbor_encode,
+    compute_ack_hop_budget,
+    csma_rebroadcast_window,
+    csma_tx_cw,
+    derive_group_tag,
+    immutable_header_slice,
+    lora_airtime_ms,
+    node_handle,
+    should_emit_error_or_ack,
+)
+from kestrel_ref.crypto import verify_beacon, x25519_dh  # noqa: E402
+from kestrel_ref.wire import DIR_INIT_TO_RESP, DOMAIN_DM_DATA  # noqa: E402
+
+
+def check(cond: bool, msg: str) -> None:
+    if not cond:
+        raise AssertionError(msg)
+
+
+def verify_01(data: dict) -> int:
+    passed = 0
+    for v in data["valid_headers"]:
+        raw = bytes.fromhex(v["encoded_hex"])
+        hdr = FrameHeader.decode(raw)
+        check(hdr.encode().hex() == v["encoded_hex"], f"{v['name']}: re-encode mismatch")
+        check(immutable_header_slice(raw).hex() == v["expected_immutable_aad_prefix_hex"], f"{v['name']}: aad prefix")
+        check(int(hdr.frame_type) == v["expected_frame_type"], f"{v['name']}: frame_type")
+        check(hdr.hop_limit == v["expected_hop_limit"], f"{v['name']}: hop_limit")
+        check(hdr.hop_start == v["expected_hop_start"], f"{v['name']}: hop_start")
+        check(hdr.want_ack == v["expected_want_ack"], f"{v['name']}: want_ack")
+        check(hdr.ok_to_bridge == v["expected_ok_to_bridge"], f"{v['name']}: ok_to_bridge")
+        check(hdr.epoch == v["expected_epoch"], f"{v['name']}: epoch")
+        check(hdr.seq == v["expected_seq"], f"{v['name']}: seq")
+        if "expected_nonce_hex" in v:
+            nonce = build_nonce(DOMAIN_DM_DATA, DIR_INIT_TO_RESP, hdr.epoch, hdr.seq)
+            check(nonce.hex() == v["expected_nonce_hex"], f"{v['name']}: nonce")
+            aad = build_aad_unicast(raw, bytes.fromhex(v["full_dst_hex"]))
+            check(aad.hex() == v["expected_full_aad_hex"], f"{v['name']}: full aad")
+        passed += 1
+
+    for v in data["node_handles"]:
+        h = node_handle(bytes.fromhex(v["node_id_hex"]))
+        check(h == v["expected_handle"], f"{v['name']}: handle mismatch")
+        passed += 1
+
+    for v in data["invalid_headers"]:
+        try:
+            FrameHeader.decode(bytes.fromhex(v["frame_hex"]))
+        except WireError as err:
+            check(err.code == v["expected_error"], f"{v['name']}: got {err.code}, want {v['expected_error']}")
+            passed += 1
+        else:
+            raise AssertionError(f"{v['name']}: expected WireError({v['expected_error']})")
+    return passed
+
+
+def verify_02(data: dict) -> int:
+    passed = 0
+    for v in data["valid_items"]:
+        raw = bytes.fromhex(v["expected_hex"])
+        dec = cbor_decode(raw)
+        check(cbor_encode(dec).hex() == v["expected_hex"], f"{v['name']}: canonical re-encode mismatch")
+        check(dec[0] == v["expected_app_port"], f"{v['name']}: app_port")
+        if dec[0] == APP_PORT_TEXT:
+            check(dec[1] == v["expected_text"], f"{v['name']}: text")
+            check(dec[3] == v["expected_timestamp"], f"{v['name']}: timestamp")
+        elif dec[0] == APP_PORT_POSITION:
+            check(dec[1][0] == v["expected_lat_e7"], f"{v['name']}: lat")
+            check(dec[1][1] == v["expected_lon_e7"], f"{v['name']}: lon")
+            check(dec[1][2] == v["expected_alt_m"], f"{v['name']}: alt")
+        passed += 1
+
+    for v in data["invalid_items"]:
+        try:
+            cbor_decode(bytes.fromhex(v["raw_hex"]))
+        except CborError as err:
+            check(err.code == v["expected_error"], f"{v['name']}: got {err.code}, want {v['expected_error']}")
+            passed += 1
+        else:
+            raise AssertionError(f"{v['name']}: expected CborError({v['expected_error']})")
+    return passed
+
+
+def verify_03(data: dict) -> int:
+    passed = 0
+    a = data["alice"]
+    alice = NodeIdentity.from_seeds(bytes.fromhex(a["ed_seed_hex"]), bytes.fromhex(a["x_seed_hex"]))
+    check(alice.ed_pub.hex() == a["expected_ed_pub_hex"], "alice ed_pub")
+    check(alice.x_pub.hex() == a["expected_x_pub_hex"], "alice x_pub")
+    check(alice.node_id.hex() == a["expected_node_id_hex"], "alice node_id")
+    passed += 1
+
+    b = data["bob"]
+    bob = NodeIdentity.from_seeds(bytes.fromhex(b["ed_seed_hex"]), bytes.fromhex(b["x_seed_hex"]))
+    check(bob.ed_pub.hex() == b["expected_ed_pub_hex"], "bob ed_pub")
+    check(bob.x_pub.hex() == b["expected_x_pub_hex"], "bob x_pub")
+    check(bob.node_id.hex() == b["expected_node_id_hex"], "bob node_id")
+    passed += 1
+
+    vb = data["valid_beacon"]
+    raw = bytes.fromhex(vb["frame_hex"])
+    check(len(raw) == vb["expected_len"], "beacon len")
+    dec = verify_beacon(raw)
+    check(dec.header.src_id.hex() == vb["expected_src_id_hex"], "beacon src_id")
+    check(dec.meta[0] == vb["expected_name"], "beacon name")
+    passed += 1
+
+    for inv in data["invalid_beacons"]:
+        try:
+            verify_beacon(bytes.fromhex(inv["frame_hex"]))
+        except CryptoError as err:
+            check(err.code == inv["expected_error"], f"{inv['name']}: got {err.code}, want {inv['expected_error']}")
+            passed += 1
+        else:
+            raise AssertionError(f"{inv['name']}: expected CryptoError")
+
+    # Verify KeyStore Pinned non-eviction & duplicate-key rejection
+    ks = KeyStore(max_pinned=2, max_observed=2)
+    ks.pin_peer(bob.node_id, bob.ed_pub, bob.x_pub)
+    ks.observe_beacon(dec)
+    try:
+        ks.observe_beacon(dec)  # Stale replay of same (epoch, seq)
+        raise AssertionError("stale beacon must fail")
+    except KeyStoreError as err:
+        check(err.code == "StaleBeacon", "stale beacon error")
+    for i in range(5):
+        s = NodeIdentity.from_seeds(blake2s_256(f"s-ed-{i}".encode()), blake2s_256(f"s-x-{i}".encode()))
+        ks.observe_beacon(verify_beacon(s.build_beacon(1, 1, {0: f"S{i}"})))
+    check(ks.get(bob.node_id) is not None and ks.get(bob.node_id).pinned, "pinned peer must survive flood")
+    passed += 1
+    return passed
+
+
+def verify_04(data: dict) -> int:
+    passed = 0
+    alice = NodeIdentity.from_seeds(bytes.fromhex(data["alice_ed_seed_hex"]), bytes.fromhex(data["alice_x_seed_hex"]))
+    bob = NodeIdentity.from_seeds(bytes.fromhex(data["bob_ed_seed_hex"]), bytes.fromhex(data["bob_x_seed_hex"]))
+    e_a = bytes.fromhex(data["e_alice_hex"])
+    e_b = bytes.fromhex(data["e_bob_hex"])
+    dh_a2 = bytes.fromhex(data["dh_alice_2_hex"])
+    psk = bytes.fromhex(data["psk_hex"])
+
+    # RFC 7748 §6.1 low-order X25519 rejection
+    for bad_hex in (
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+    ):
+        try:
+            x25519_dh(alice.x_priv, bytes.fromhex(bad_hex))
+            raise AssertionError(f"low-order X25519 {bad_hex} must fail")
+        except CryptoError:
+            pass
+    passed += 1
+
+    # Noise_IK exact transcript + ratchet + out-of-order + DH ratchet + ACK_RECEIPT
+    ik = data["noise_ik"]
+    hs_a = NoiseHandshake(alice, bob.node_id, bob.ed_pub, bob.x_pub, True, e_a)
+    hs_b = NoiseHandshake(bob, alice.node_id, alice.ed_pub, alice.x_pub, False, e_b)
+    m1 = hs_a.write_msg1(b"init-hello")
+    check(m1.hex() == ik["expected_msg1_hex"], "noise_ik msg1")
+    check(hs_b.read_msg1(m1) == b"init-hello", "noise_ik read msg1")
+    m2, sb = hs_b.write_msg2(b"resp-ready")
+    check(m2.hex() == ik["expected_msg2_hex"], "noise_ik msg2")
+    pt2, sa = hs_a.read_msg2(m2)
+    check(pt2 == b"resp-ready", "noise_ik read msg2")
+    check(sa.handshake_hash.hex() == ik["expected_handshake_hash_hex"], "noise_ik h")
+    check(sa.sas_code == ik["expected_sas_code"] == sb.sas_code, "noise_ik sas")
+    passed += 1
+
+    f1 = sa.encrypt_dm(1, 1, cbor_encode({0: APP_PORT_TEXT, 1: "First DM"}))
+    f2 = sa.encrypt_dm(1, 2, cbor_encode({0: APP_PORT_TEXT, 1: "Second DM (arrives early)"}))
+    check(f1.hex() == ik["expected_dm1_hex"], "dm1 bytes")
+    check(f2.hex() == ik["expected_dm2_hex"], "dm2 bytes")
+
+    # Tampered immutable flag must fail Poly1305 and NOT mutate session state
+    tampered = bytearray(f2)
+    tampered[7] ^= 0x08  # flip want_ack
+    try:
+        sb.decrypt_dm(bytes(tampered))
+        raise AssertionError("tampered DM immutable flag must fail AEAD")
+    except CryptoError as err:
+        check(err.code == "AuthFailed", "tampered DM auth error")
+
+    # Out-of-order delivery still works cleanly after failed tamper
+    _, d2 = sb.decrypt_dm(f2)
+    _, d1 = sb.decrypt_dm(f1)
+    check(cbor_decode(d1)[1] == "First DM" and cbor_decode(d2)[1] == "Second DM (arrives early)", "ooo decrypt")
+    passed += 1
+
+    # DH ratchet step
+    f3 = sa.encrypt_dm(1, 3, cbor_encode({0: APP_PORT_TEXT, 1: "Post-DH-ratchet DM"}), new_dh_priv=dh_a2)
+    check(f3.hex() == ik["expected_dm3_dh_ratchet_hex"], "dm3 dh ratchet")
+    _, d3 = sb.decrypt_dm(f3)
+    check(cbor_decode(d3)[1] == "Post-DH-ratchet DM", "dm3 decrypt")
+    passed += 1
+
+    # ACK_RECEIPT verification & tamper rejection
+    ack = sb.build_ack_receipt(1, 1, 1, 3, 0, 2, 2)
+    check(ack.hex() == ik["expected_ack_receipt_hex"], "ack bytes")
+    _, ep, sq, st, hops = sa.verify_ack_receipt(ack)
+    check(sq == ik["expected_ack_acked_seq"] and (ep, st, hops) == (1, 0, 2), "ack fields")
+    bad_ack = bytearray(ack)
+    bad_ack[-1] ^= 0x01
+    try:
+        sa.verify_ack_receipt(bytes(bad_ack))
+        raise AssertionError("tampered ACK must fail")
+    except CryptoError as err:
+        check(err.code == "AuthFailed", "bad ack auth error")
+    passed += 1
+
+    # Noise_IKpsk2
+    ikpsk = data["noise_ikpsk2"]
+    ha_p = NoiseHandshake(alice, bob.node_id, bob.ed_pub, bob.x_pub, True, e_a, psk=psk)
+    hb_p = NoiseHandshake(bob, alice.node_id, alice.ed_pub, alice.x_pub, False, e_b, psk=psk)
+    pm1 = ha_p.write_msg1(b"pq-init")
+    check(pm1.hex() == ikpsk["expected_msg1_hex"], "ikpsk2 msg1")
+    check(hb_p.read_msg1(pm1) == b"pq-init", "ikpsk2 read msg1")
+    pm2, sb_p = hb_p.write_msg2(b"pq-resp")
+    check(pm2.hex() == ikpsk["expected_msg2_hex"], "ikpsk2 msg2")
+    ppt2, sa_p = ha_p.read_msg2(pm2)
+    check(ppt2 == b"pq-resp" and sa_p.sas_code == ikpsk["expected_sas_code"] == sb_p.sas_code, "ikpsk2 sas")
+    passed += 1
+    return passed
+
+
+def verify_05(data: dict) -> int:
+    passed = 0
+    alice = NodeIdentity.from_seeds(bytes.fromhex(data["alice_ed_seed_hex"]), bytes.fromhex(data["alice_x_seed_hex"]))
+    bob = NodeIdentity.from_seeds(bytes.fromhex(data["bob_ed_seed_hex"]), bytes.fromhex(data["bob_x_seed_hex"]))
+    gid = bytes.fromhex(data["group_id_hex"])
+    other_gid = bytes.fromhex(data["other_group_id_hex"])
+    chain = bytes.fromhex(data["alice_chain_hex"])
+
+    check(derive_group_tag(gid).hex() == data["expected_group_tag_hex"], "group tag")
+    ks = KeyStore()
+    ks.pin_peer(alice.node_id, alice.ed_pub, alice.x_pub)
+    ks.pin_peer(bob.node_id, bob.ed_pub, bob.x_pub)
+
+    # Mode A valid round-trip
+    gtx = GroupChannel(gid, GroupMode.SIGNED_SENDER_KEYS)
+    grx = GroupChannel(gid, GroupMode.SIGNED_SENDER_KEYS)
+    gtx.set_sender_chain(alice.node_id, chain)
+    grx.set_sender_chain(alice.node_id, chain)
+    fa = gtx.encrypt_group(alice, 1, 1, {0: APP_PORT_TEXT, 1: "Team check-in"})
+    check(fa.hex() == data["expected_mode_a_frame_hex"], "mode a frame")
+    check(len(fa) == data["expected_mode_a_len"], "mode a len")
+    _, dec, signed = grx.decrypt_group(fa, ks)
+    check(signed is True and dec[1] == "Team check-in", "mode a decrypt")
+    passed += 1
+
+    # Adversary A3 intra-group spoofing MUST fail Ed25519 verification
+    grx_a3 = GroupChannel(gid, GroupMode.SIGNED_SENDER_KEYS)
+    grx_a3.set_sender_chain(alice.node_id, chain)
+    try:
+        grx_a3.decrypt_group(bytes.fromhex(data["forged_by_member_b_frame_hex"]), ks)
+        raise AssertionError("intra-group spoofing must fail")
+    except CryptoError as err:
+        check(err.code == "InvalidSignature", f"expected InvalidSignature, got {err.code}")
+    passed += 1
+
+    # Cross-group transplant MUST fail even if dst_tag is rewritten to other_group's tag
+    sym_secret = bytes.fromhex(data["sym_secret_hex"])
+    sym_tx = GroupChannel(other_gid, GroupMode.SYMMETRIC_GROUP, group_secret=sym_secret)
+    sym_rx = GroupChannel(other_gid, GroupMode.SYMMETRIC_GROUP, group_secret=sym_secret)
+    fsym = sym_tx.encrypt_group(alice, 2, 5, {0: APP_PORT_TEXT, 1: "Sensor 42"})
+    check(fsym.hex() == data["expected_mode_b_frame_hex"], "mode b frame")
+    _, dsym, ssym = sym_rx.decrypt_group(fsym, ks)
+    check(ssym is False and dsym[1] == "Sensor 42", "mode b decrypt")
+
+    # Transplant fsym into a different group_id sharing the exact same secret
+    third_gid = blake2s_256(b"vec-group-gamma")
+    sym_other = GroupChannel(third_gid, GroupMode.SYMMETRIC_GROUP, group_secret=sym_secret)
+    transplanted = bytearray(fsym)
+    transplanted[16:20] = sym_other.group_tag
+    try:
+        sym_other.decrypt_group(bytes(transplanted), ks)
+        raise AssertionError("cross-group transplant must fail")
+    except CryptoError as err:
+        check(err.code == "AuthFailed", "transplant auth failure")
+    passed += 1
+
+    # DM-only ports forbidden in groups
+    for port in data["expected_dm_only_ports"]:
+        try:
+            sym_tx.encrypt_group(alice, 2, 6, {0: port, 1: b"x"})
+            raise AssertionError(f"port {port} must be rejected in group")
+        except CryptoError as err:
+            check(err.code == "DmOnlyPortForbiddenInGroup", "dm-only port check")
+    passed += 1
+    return passed
+
+
+def verify_06(data: dict) -> int:
+    passed = 0
+    gen = bytes.fromhex(data["genuine_hop3_hex"])
+    ecl = bytes.fromhex(data["eclipse_hop0_hex"])
+    garb = bytes.fromhex(data["forged_garbage_hex"])
+
+    check(RelaySeenRing.frame_digest(gen).hex() == data["expected_genuine_digest_hex"], "genuine digest")
+    check(RelaySeenRing.frame_digest(garb).hex() == data["expected_forged_digest_hex"], "forged digest")
+    check(RelaySeenRing.frame_digest(gen) == RelaySeenRing.frame_digest(ecl), "mutable hop must not change digest")
+
+    # Anti-eclipse & forged-header non-suppression
+    r1 = RelaySeenRing()
+    check(r1.evaluate_relay(garb, 1000) is False, "garbage hop=0 not relayed")
+    check(r1.evaluate_relay(gen, 1005) is True, "genuine frame not suppressed by forged garbage")
+    r2 = RelaySeenRing()
+    check(r2.evaluate_relay(ecl, 1000) is False, "eclipse hop=0 not relayed")
+    check(r2.evaluate_relay(gen, 1005) is True, "hop upgrade allowed once")
+    check(r2.evaluate_relay(gen, 1010) is False, "subsequent duplicate suppressed")
+    passed += 1
+
+    # ReplayWindow sliding bitmap & epoch rules
+    rw = ReplayWindow()
+    check(rw.check(0, 1) == ReplayVerdict.REJECT_REPLAY, "epoch 0")
+    check(rw.check(1, 0) == ReplayVerdict.REJECT_REPLAY, "seq 0")
+    check(rw.commit(1, 10) is True, "commit 1,10")
+    check(rw.commit(1, 10) is False, "dup 1,10")
+    check(rw.commit(1, 5) is True, "ooo 1,5")
+    check(rw.commit(1, 5) is False, "dup 1,5")
+    check(rw.commit(1, 100) is True, "advance 1,100")
+    check(rw.commit(1, 36) is False, "64 behind rejected")
+    check(rw.commit(1, 37) is True, "63 behind accepted")
+    check(rw.commit(2, 1) is True, "epoch 2 accepted")
+    check(rw.commit(1, 200) is False, "old epoch rejected")
+    passed += 1
+
+    # Opaque rate limiter, OutboundEchoRing, NextHopTable, zero-amplification
+    rl = OpaqueRateLimiter(window_ms=10_000, per_src_limit=2, global_limit=3)
+    s1, s2 = b"\x01" * 8, b"\x02" * 8
+    check(rl.allow(s1, 100) and rl.allow(s1, 200) and not rl.allow(s1, 300), "per-src cap")
+    check(rl.allow(s2, 400) and not rl.allow(s2, 500), "global cap")
+
+    echo = OutboundEchoRing(capacity=4)
+    echo.record(1, 1, gen)
+    check(echo.is_own_echo(gen, FrameHeader.decode(gen).src_id) is True, "own echo")
+    check(echo.is_own_echo(garb, FrameHeader.decode(garb).src_id) is False, "forged echo rejected")
+
+    nh = NextHopTable(ttl_ms=1000, max_failures=2)
+    check(nh.learn_from_authenticated_ack(s2, 0x1234, 100, neighbor_is_leaf=True) is False, "leaf rejected")
+    check(nh.learn_from_authenticated_ack(s2, 0x1234, 100, neighbor_is_leaf=False) is True, "route learned")
+    check(nh.get_next_hop(s2, 500) == 0x1234, "route active")
+    check(nh.get_next_hop(s2, 1200) == 0, "route TTL expired")
+
+    # Zero-amplification & bounded ACK hop budget
+    hdr_gen = FrameHeader.decode(gen)
+    check(should_emit_error_or_ack(hdr_gen, b"\x99" * 8) is True, "unicast want_ack ok")
+    check(should_emit_error_or_ack(hdr_gen, hdr_gen.src_id) is False, "self-ack forbidden")
+    check(compute_ack_hop_budget(FrameHeader.decode(ecl), local_max_hops=5) == 3, "ack bounded by hop_start")
+    passed += 1
+
+    # CSMA/CA NaN safety & role separation
+    ce = data["csma_expected"]
+    check(csma_tx_cw(math.nan) == ce["tx_cw_nan"], "tx_cw_nan")
+    check(csma_tx_cw(-50.0) == ce["tx_cw_neg"], "tx_cw_neg")
+    check(csma_tx_cw(250.0) == ce["tx_cw_over100"], "tx_cw_over100")
+    bb = list(csma_rebroadcast_window(NodeRole.ROUTER_BACKBONE, -20.0))
+    cl = list(csma_rebroadcast_window(NodeRole.CLIENT, 10.0))
+    fl = list(csma_rebroadcast_window(NodeRole.ROUTER_FILL, -20.0))
+    cl_nan = list(csma_rebroadcast_window(NodeRole.CLIENT, math.nan))
+    check(bb == ce["backbone_snr_m20"], "backbone window")
+    check(cl == ce["client_snr_10"], "client window")
+    check(fl == ce["fill_snr_m20"], "fill window")
+    check(cl_nan == ce["client_snr_nan"], "client nan window")
+    check(fl[0] > cl[1], "ROUTER_FILL strictly after worst-case CLIENT")
+    check(csma_rebroadcast_window(NodeRole.LEAF, 0.0) is None, "LEAF never relays")
+    passed += 1
+
+    # Airtime, TX queue reservation, & 70/30 duty-cycle reservation
+    ae = data["airtime_expected"]
+    check(lora_airtime_ms(60) == ae["sf11_bw250_60b_ms"], "airtime 60b")
+    check(lora_airtime_ms(255) == ae["sf11_bw250_255b_ms"], "airtime 255b")
+
+    q = TxQueue(total_cap=16, local_reserved=4)
+    for i in range(12):
+        check(q.enqueue(b"r", is_local=False) is True, f"relay slot {i}")
+    check(q.enqueue(b"r", is_local=False) is False, "13th relay blocked")
+    for i in range(4):
+        check(q.enqueue(b"l", is_local=True) is True, f"reserved local slot {i}")
+
+    dc = DutyCycleTracker(max_hourly_duty_pct=10.0, relay_share=0.70)
+    dc.record_tx(dc.relay_budget_ms)
+    check(dc.can_transmit(100, is_local=False) is False, "relay capped at 70%")
+    check(dc.can_transmit(100, is_local=True) is True, "local retains 30% headroom")
+    passed += 1
+    return passed
+
+
+HANDLERS = {
+    "01_wire_headers": verify_01,
+    "02_deterministic_cbor": verify_02,
+    "03_identity_beacons": verify_03,
+    "04_noise_ik_and_ratchet": verify_04,
+    "05_sender_key_groups": verify_05,
+    "06_replay_and_routing": verify_06,
+}
+
+
+def run_all(vector_dir: Path) -> int:
+    files = sorted(vector_dir.glob("*.json"))
+    check(len(files) == len(HANDLERS), f"Expected {len(HANDLERS)} vector files, found {len(files)}")
+    total = 0
+    for f in files:
+        data = json.loads(f.read_text(encoding="utf-8"))
+        suite = data["suite"]
+        check(suite in HANDLERS, f"No handler for suite {suite}")
+        n = HANDLERS[suite](data)
+        total += n
+    return total
+
+
+def main() -> None:
+    vec_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "tests" / "vectors"
+    total = run_all(vec_dir)
+    print(f"KESTREL_VECTORS_OK: {total} checks passed across {len(HANDLERS)} suites, 0 failed")
+
+
+if __name__ == "__main__":
+    main()

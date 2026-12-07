@@ -1,0 +1,40 @@
+{
+  "alice": {
+    "ed_seed_hex": "4b7e604fd782e222febe1c8e4a430e393b6522bebc92b03218aa9d989d0f3178",
+    "expected_ed_pub_hex": "869847d73b845bdc4f41a28705c9cdef4b6f7d919e329726d7936ff22bfd6ea6",
+    "expected_node_id_hex": "223e598e8b47c422",
+    "expected_x_pub_hex": "975ae24da4992d88caed0daa07cb192e973608a447a1dec5cf5c29c36c01d526",
+    "x_seed_hex": "cd402eae2931eb7ec4d5e70b992d864d14ff044e8f1f34afc72ec77c30633144"
+  },
+  "bob": {
+    "ed_seed_hex": "04b2e80c6f0c886757fb77e3e1c1649affd8e54c9c7ad65fa2a52d11ae291f6b",
+    "expected_ed_pub_hex": "606a309e39e87281e59d4d358faab13397abcc97af7268123baa3b4a0f3e08c7",
+    "expected_node_id_hex": "9b85140c916b71b2",
+    "expected_x_pub_hex": "44ce24da3405404af64be47144c1d738fbec713ae869520f4c02a345c639443e",
+    "x_seed_hex": "3b29b4b3cf39e5f340865b26b66759a3cb28dd10d9bd7e577f45363201aa25e3"
+  },
+  "invalid_beacons": [
+    {
+      "expected_error": "InvalidSignature",
+      "frame_hex": "0300000000001333223e598e8b47c422ffffffff010001000000869847d73b845bdc4f41a28705c9cdef4b6f7d919e329726d7936ff22bfd6ea6975ae24da4992d88caed0daa07cb192e973608a447a1dec5cf5c29c36c01d526a20065416c69636501018721f7ff632275636d00b223e2cc135d63bf00bdedef6ef5c98fcfd7e03ad7d5bc9f18f1e1966342b8c1801f0740bc6313740ebf6ed2eefa8bf88099b94d570b",
+      "name": "tampered_immutable_flags"
+    },
+    {
+      "expected_error": "NodeIdMismatch",
+      "frame_hex": "0300000000001323233e598e8b47c422ffffffff010001000000869847d73b845bdc4f41a28705c9cdef4b6f7d919e329726d7936ff22bfd6ea6975ae24da4992d88caed0daa07cb192e973608a447a1dec5cf5c29c36c01d526a20065416c69636501018721f7ff632275636d00b223e2cc135d63bf00bdedef6ef5c98fcfd7e03ad7d5bc9f18f1e1966342b8c1801f0740bc6313740ebf6ed2eefa8bf88099b94d570b",
+      "name": "mismatched_src_id"
+    },
+    {
+      "expected_error": "WeakX25519Key",
+      "frame_hex": "0300000000001323223e598e8b47c422ffffffff010002000000869847d73b845bdc4f41a28705c9cdef4b6f7d919e329726d7936ff22bfd6ea60000000000000000000000000000000000000000000000000000000000000000a1006442616458f25aafa19f5369434628e0c0898ad8dbe5f65a78b8aa554e4ecf6e4b5123cd1297a77acf176b5a232a107eb88a9234fc0ef163ecaa714b56677f0ea3e1581102",
+      "name": "low_order_x25519_pub"
+    }
+  ],
+  "suite": "03_identity_beacons",
+  "valid_beacon": {
+    "expected_len": 164,
+    "expected_name": "Alice",
+    "expected_src_id_hex": "223e598e8b47c422",
+    "frame_hex": "0300000000001323223e598e8b47c422ffffffff010001000000869847d73b845bdc4f41a28705c9cdef4b6f7d919e329726d7936ff22bfd6ea6975ae24da4992d88caed0daa07cb192e973608a447a1dec5cf5c29c36c01d526a20065416c69636501018721f7ff632275636d00b223e2cc135d63bf00bdedef6ef5c98fcfd7e03ad7d5bc9f18f1e1966342b8c1801f0740bc6313740ebf6ed2eefa8bf88099b94d570b"
+  }
+}

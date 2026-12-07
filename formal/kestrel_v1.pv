@@ -1,0 +1,218 @@
+(* SPDX-License-Identifier: Apache-2.0 OR MIT *)
+(*
+ * Kestrel v1 Symbolic Security Model (ProVerif)
+ *
+ * Models RFC-0003:
+ *  1. Noise_IK_25519_ChaChaPoly_BLAKE2s handshake with identity-bound prologue
+ *  2. Directional symmetric chain ratchet + DH ratchet (PCS)
+ *  3. Domain-separated authenticated ACK_RECEIPT
+ *  4. Mode A Ed25519-Signed Sender-Key group messaging under Adversary A3
+ *     (compromised group member holding the sender's symmetric chain key)
+ *
+ * Run with: proverif formal/kestrel_v1.pv
+ *)
+
+free c : channel.
+
+(* --- Cryptographic Types & Primitives --- *)
+type scalar.
+type point.
+type key.
+type sign_priv.
+type sign_pub.
+type node_id.
+
+(* Diffie-Hellman (X25519) *)
+const G : point.
+fun smul(scalar, point) : point.
+equation forall a : scalar, b : scalar;
+    smul(a, smul(b, G)) = smul(b, smul(a, G)).
+
+(* Ed25519 Signatures *)
+fun spk(sign_priv) : sign_pub.
+fun sign(bitstring, sign_priv) : bitstring.
+reduc forall m : bitstring, sk : sign_priv;
+    verify(m, sign(m, sk), spk(sk)) = true.
+
+(* BLAKE2s-256 & Domain-Separated HKDF *)
+fun h(bitstring) : bitstring.
+fun nodeid_of(sign_pub) : node_id.
+fun kdf_rk(bitstring, bitstring) : key.
+fun kdf_ck_i2r(bitstring, bitstring) : key.
+fun kdf_ck_r2i(bitstring, bitstring) : key.
+fun kdf_ack_i2r(bitstring, bitstring) : key.
+fun kdf_ack_r2i(bitstring, bitstring) : key.
+fun kdf_mk(key) : key.
+fun kdf_ck_next(key) : key.
+fun kdf_dh_rk(key, point) : key.
+fun kdf_dh_ck(key, point) : key.
+fun kdf_grp_mk(key, bitstring) : key.
+fun kdf_mix(bitstring, point) : bitstring.
+
+(* ChaCha20-Poly1305 AEAD with Explicit AAD *)
+fun aead_enc(bitstring, key, bitstring) : bitstring.
+reduc forall m : bitstring, k : key, aad : bitstring;
+    aead_dec(aead_enc(m, k, aad), k, aad) = m.
+
+(* --- Secrets & Security Events --- *)
+free secret_dm_msg : bitstring [private].
+free secret_pcs_msg : bitstring [private].
+free secret_grp_msg : bitstring [private].
+free group_id : bitstring.
+
+event SendDM(node_id, node_id, bitstring).
+event RecvDM(node_id, node_id, bitstring).
+event SendAck(node_id, node_id, bitstring).
+event AcceptAck(node_id, node_id, bitstring).
+event SendGroupMsg(node_id, bitstring, bitstring).
+event RecvGroupMsg(node_id, bitstring, bitstring).
+
+(* --- Security Queries --- *)
+
+(* Q1: Secrecy & Forward Secrecy of DM payload even after Phase 1 static-key compromise *)
+query attacker(secret_dm_msg).
+
+(* Q2: Post-Compromise Security of post-DH-ratchet message *)
+query attacker(secret_pcs_msg).
+
+(* Q3: Mutual DM Authentication (injective correspondence) *)
+query a : node_id, b : node_id, m : bitstring;
+    inj-event(RecvDM(a, b, m)) ==> inj-event(SendDM(a, b, m)).
+
+(* Q4: ACK_RECEIPT Unforgeability (relays cannot forge delivery receipts) *)
+query a : node_id, b : node_id, tag : bitstring;
+    inj-event(AcceptAck(a, b, tag)) ==> inj-event(SendAck(b, a, tag)).
+
+(* Q5: Mode A Sender-Key Non-Forgeability under Adversary A3 (group chain key leaked!) *)
+query a : node_id, g : bitstring, m : bitstring;
+    inj-event(RecvGroupMsg(a, g, m)) ==> inj-event(SendGroupMsg(a, g, m)).
+
+(* --- Protocol Roles --- *)
+
+let Initiator(
+    ikA : sign_priv, skA : scalar,
+    pkB_sign : sign_pub, pkB_dh : point,
+    grp_ckA : key
+) =
+    let idA = nodeid_of(spk(ikA)) in
+    let idB = nodeid_of(pkB_sign) in
+    let pkA_dh = smul(skA, G) in
+    let prologue = (idA, idB, spk(ikA), pkB_sign) in
+
+    (* Noise_IK msg1: e, es, s, ss *)
+    new eA : scalar;
+    let epA = smul(eA, G) in
+    let es = smul(eA, pkB_dh) in
+    let ss = smul(skA, pkB_dh) in
+    let ck1 = kdf_mix(kdf_mix(h((prologue, pkB_dh, epA)), es), ss) in
+    let msg1_ct = aead_enc((pkA_dh, prologue), kdf_mk(kdf_rk(ck1, h((prologue, epA)))), h((prologue, epA))) in
+    out(c, (epA, msg1_ct));
+
+    (* Noise_IK msg2: e, ee, se *)
+    in(c, (epB : point, msg2_ct : bitstring));
+    let ee = smul(eA, epB) in
+    let se = smul(skA, epB) in
+    let ck2 = kdf_mix(kdf_mix(ck1, ee), se) in
+    let hs_h = h((prologue, epA, epB)) in
+    let (=prologue) = aead_dec(msg2_ct, kdf_mk(kdf_rk(ck2, hs_h)), hs_h) in
+
+    (* Post-handshake domain-separated split *)
+    let rk0 = kdf_rk(ck2, hs_h) in
+    let ck_send0 = kdf_ck_i2r(ck2, hs_h) in
+    let ack_recv = kdf_ack_r2i(ck2, hs_h) in
+
+    (* Send forward-secret DM #1 *)
+    let mk1 = kdf_mk(ck_send0) in
+    let aad1 = (idA, idB, hs_h) in
+    event SendDM(idA, idB, secret_dm_msg);
+    out(c, aead_enc(secret_dm_msg, mk1, aad1));
+
+    (* Receive authenticated ACK_RECEIPT *)
+    in(c, ack_ct : bitstring);
+    let ack_tag = aead_dec(ack_ct, ack_recv, (idB, idA)) in
+    event AcceptAck(idA, idB, ack_tag);
+
+    (* DH Ratchet step (Post-Compromise Security) *)
+    new dhA2 : scalar;
+    let dhA2_pub = smul(dhA2, G) in
+    let dh_sec = smul(dhA2, epB) in
+    let ck_pcs = kdf_dh_ck(rk0, dh_sec) in
+    let mk_pcs = kdf_mk(ck_pcs) in
+    out(c, (dhA2_pub, aead_enc(secret_pcs_msg, mk_pcs, (idA, idB, dhA2_pub))));
+
+    (* Mode A Signed Sender-Key Group broadcast *)
+    new seq_g : bitstring;
+    let gmk = kdf_grp_mk(grp_ckA, seq_g) in
+    let g_aad = (idA, group_id, seq_g) in
+    let g_ct = aead_enc(secret_grp_msg, gmk, g_aad) in
+    let g_sig = sign((g_aad, g_ct), ikA) in
+    event SendGroupMsg(idA, group_id, secret_grp_msg);
+    out(c, (seq_g, g_ct, g_sig)).
+
+let Responder(
+    ikB : sign_priv, skB : scalar,
+    pkA_sign : sign_pub, pkA_dh : point,
+    grp_ckA : key
+) =
+    let idA = nodeid_of(pkA_sign) in
+    let idB = nodeid_of(spk(ikB)) in
+    let pkB_dh = smul(skB, G) in
+    let prologue = (idA, idB, pkA_sign, spk(ikB)) in
+
+    in(c, (epA : point, msg1_ct : bitstring));
+    let es = smul(skB, epA) in
+    let ss = smul(skB, pkA_dh) in
+    let ck1 = kdf_mix(kdf_mix(h((prologue, pkB_dh, epA)), es), ss) in
+    let (=pkA_dh, =prologue) = aead_dec(msg1_ct, kdf_mk(kdf_rk(ck1, h((prologue, epA)))), h((prologue, epA))) in
+
+    new eB : scalar;
+    let epB = smul(eB, G) in
+    let ee = smul(eB, epA) in
+    let se = smul(eB, pkA_dh) in
+    let ck2 = kdf_mix(kdf_mix(ck1, ee), se) in
+    let hs_h = h((prologue, epA, epB)) in
+    out(c, (epB, aead_enc(prologue, kdf_mk(kdf_rk(ck2, hs_h)), hs_h)));
+
+    let rk0 = kdf_rk(ck2, hs_h) in
+    let ck_recv0 = kdf_ck_i2r(ck2, hs_h) in
+    let ack_send = kdf_ack_r2i(ck2, hs_h) in
+
+    in(c, dm1_ct : bitstring);
+    let m1 = aead_dec(dm1_ct, kdf_mk(ck_recv0), (idA, idB, hs_h)) in
+    event RecvDM(idA, idB, m1);
+
+    new ack_id : bitstring;
+    event SendAck(idB, idA, ack_id);
+    out(c, aead_enc(ack_id, ack_send, (idB, idA)));
+
+    in(c, (dhA2_pub : point, pcs_ct : bitstring));
+    let dh_sec = smul(eB, dhA2_pub) in
+    let ck_pcs = kdf_dh_ck(rk0, dh_sec) in
+    let m_pcs = aead_dec(pcs_ct, kdf_mk(ck_pcs), (idA, idB, dhA2_pub)) in
+    0.
+
+let GroupReceiver(pkA_sign : sign_pub, grp_ckA : key) =
+    let idA = nodeid_of(pkA_sign) in
+    in(c, (seq_g : bitstring, g_ct : bitstring, g_sig : bitstring));
+    let g_aad = (idA, group_id, seq_g) in
+    if verify((g_aad, g_ct), g_sig, pkA_sign) = true then
+        let gmk = kdf_grp_mk(grp_ckA, seq_g) in
+        let m = aead_dec(g_ct, gmk, g_aad) in
+        event RecvGroupMsg(idA, group_id, m).
+
+process
+    new ikA : sign_priv;
+    new skA : scalar;
+    new ikB : sign_priv;
+    new skB : scalar;
+    new grp_ckA : key;
+    (* Publish public keys *)
+    out(c, (spk(ikA), smul(skA, G), spk(ikB), smul(skB, G)));
+    (* Adversary A3: leak Alice's symmetric group chain key to model a compromised group member! *)
+    out(c, grp_ckA);
+    (
+        (!Initiator(ikA, skA, spk(ikB), smul(skB, G), grp_ckA))
+      | (!Responder(ikB, skB, spk(ikA), smul(skA, G), grp_ckA))
+      | (!GroupReceiver(spk(ikA), grp_ckA))
+      | (phase 1; out(c, (skA, skB))) (* Forward Secrecy test: reveal long-term DH keys in Phase 1 *)
+    )

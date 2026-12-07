@@ -1,0 +1,33 @@
+{
+  "airtime_expected": {
+    "sf11_bw250_255b_ms": 2157,
+    "sf11_bw250_60b_ms": 682
+  },
+  "csma_expected": {
+    "backbone_snr_m20": [
+      0,
+      5
+    ],
+    "client_snr_10": [
+      16,
+      271
+    ],
+    "client_snr_nan": [
+      16,
+      23
+    ],
+    "fill_snr_m20": [
+      272,
+      279
+    ],
+    "tx_cw_nan": 8,
+    "tx_cw_neg": 3,
+    "tx_cw_over100": 8
+  },
+  "eclipse_hop0_hex": "000000000000128b1020304050607080a1b2c3d4010001000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "expected_forged_digest_hex": "d98cf21b7cc343bf44667e6c",
+  "expected_genuine_digest_hex": "cc9dd613bc871f1f7dd8ec27",
+  "forged_garbage_hex": "000000000000128b1020304050607080a1b2c3d401000100000055aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "genuine_hop3_hex": "030000000000128b1020304050607080a1b2c3d4010001000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "suite": "06_replay_and_routing"
+}

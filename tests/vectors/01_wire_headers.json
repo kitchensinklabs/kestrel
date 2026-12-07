@@ -1,0 +1,123 @@
+{
+  "invalid_headers": [
+    {
+      "expected_error": "InvalidLength",
+      "frame_hex": "030034120000128b0102030405060708aabbccdd07002a0000",
+      "name": "truncated_25_bytes"
+    },
+    {
+      "expected_error": "InvalidLength",
+      "frame_hex": "030034120000128b0102030405060708aabbccdd07002a0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "name": "oversize_256_bytes"
+    },
+    {
+      "expected_error": "InvalidHopCounts",
+      "frame_hex": "040034120000128b0102030405060708aabbccdd07002a000000",
+      "name": "hop_limit_gt_hop_start"
+    },
+    {
+      "expected_error": "ReservedBitsSet",
+      "frame_hex": "130034120000128b0102030405060708aabbccdd07002a000000",
+      "name": "reserved_hop_high_nibble"
+    },
+    {
+      "expected_error": "ReservedBitsSet",
+      "frame_hex": "030434120000128b0102030405060708aabbccdd07002a000000",
+      "name": "reserved_transit_bits"
+    },
+    {
+      "expected_error": "UnsupportedVersion",
+      "frame_hex": "030034120000228b0102030405060708aabbccdd07002a000000",
+      "name": "unsupported_version_2"
+    },
+    {
+      "expected_error": "UnknownFrameType",
+      "frame_hex": "030034120000168b0102030405060708aabbccdd07002a000000",
+      "name": "unknown_frame_type_6"
+    },
+    {
+      "expected_error": "InvalidSourceId",
+      "frame_hex": "030034120000128b0000000000000000aabbccdd07002a000000",
+      "name": "zero_src_id"
+    },
+    {
+      "expected_error": "ZeroReplayCounter",
+      "frame_hex": "030034120000128b0102030405060708aabbccdd00002a000000",
+      "name": "zero_epoch"
+    },
+    {
+      "expected_error": "ZeroReplayCounter",
+      "frame_hex": "030034120000128b0102030405060708aabbccdd070000000000",
+      "name": "zero_seq"
+    },
+    {
+      "expected_error": "InvalidFieldCombination",
+      "frame_hex": "030034120000148b0102030405060708aabbccdd07002a000000",
+      "name": "ack_receipt_with_want_ack"
+    },
+    {
+      "expected_error": "InvalidFieldCombination",
+      "frame_hex": "03003412000012ab0102030405060708aabbccdd07002a000000",
+      "name": "broadcast_dm_data"
+    },
+    {
+      "expected_error": "InvalidFieldCombination",
+      "frame_hex": "01004200000015c1abcdef012345678901020304050063000000",
+      "name": "multihop_link_control"
+    }
+  ],
+  "node_handles": [
+    {
+      "expected_handle": 1,
+      "name": "zero_low_bytes_remapped_to_one",
+      "node_id_hex": "0000112233445566"
+    },
+    {
+      "expected_handle": 4660,
+      "name": "little_endian_handle",
+      "node_id_hex": "341256789abcdef0"
+    }
+  ],
+  "suite": "01_wire_headers",
+  "valid_headers": [
+    {
+      "encoded_hex": "030034120000128b0102030405060708aabbccdd07002a000000",
+      "expected_epoch": 7,
+      "expected_frame_type": 2,
+      "expected_full_aad_hex": "6b65737472656c2d76312d756e69128b0102030405060708aabbccdd07002a000000aabbccdd11223344",
+      "expected_hop_limit": 3,
+      "expected_hop_start": 3,
+      "expected_immutable_aad_prefix_hex": "128b0102030405060708aabbccdd07002a000000",
+      "expected_nonce_hex": "0100010007002a0000000000",
+      "expected_ok_to_bridge": false,
+      "expected_seq": 42,
+      "expected_want_ack": true,
+      "full_dst_hex": "aabbccdd11223344",
+      "name": "dm_data_unicast"
+    },
+    {
+      "encoded_hex": "02010000785610731122334455667788deadbeef010001000000",
+      "expected_epoch": 1,
+      "expected_frame_type": 0,
+      "expected_hop_limit": 2,
+      "expected_hop_start": 3,
+      "expected_immutable_aad_prefix_hex": "10731122334455667788deadbeef010001000000",
+      "expected_ok_to_bridge": true,
+      "expected_seq": 1,
+      "expected_want_ack": false,
+      "name": "group_data_via_bridge"
+    },
+    {
+      "encoded_hex": "00004200000015c0abcdef012345678901020304050063000000",
+      "expected_epoch": 5,
+      "expected_frame_type": 5,
+      "expected_hop_limit": 0,
+      "expected_hop_start": 0,
+      "expected_immutable_aad_prefix_hex": "15c0abcdef012345678901020304050063000000",
+      "expected_ok_to_bridge": false,
+      "expected_seq": 99,
+      "expected_want_ack": false,
+      "name": "link_control_zero_hop"
+    }
+  ]
+}

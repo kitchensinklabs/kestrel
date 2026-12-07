@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+name: Kestrel CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: >
+            thumbv7em-none-eabihf
+            thumbv8m.main-none-eabihf
+            riscv32imac-unknown-none-elf
+      - name: Verify SPDX license headers
+        run: |
+          missing=$(find crates -name '*.rs' -exec grep -L 'SPDX-License-Identifier: Apache-2.0 OR MIT' {} +)
+          if [ -n "$missing" ]; then
+            echo "Missing SPDX header in: $missing"
+            exit 1
+          fi
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy (zero warnings, no panic/unwrap/index)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Host unit tests
+        run: cargo test --workspace
+      - name: Python reference vectors & tamper sweep
+        run: |
+          python3 -m pip install --quiet cryptography
+          python3 tests/verify_vectors.py
+          python3 tests/tamper_sweep.py
+      - name: Cross-check no_std embedded targets (ARM Cortex-M4/M33 & RISC-V ESP32-P4)
+        run: |
+          cargo check -p kestrel-core -p kestrel-hal --target thumbv7em-none-eabihf
+          cargo check -p kestrel-core -p kestrel-hal --target thumbv8m.main-none-eabihf
+          cargo check -p kestrel-core -p kestrel-hal --target riscv32imac-unknown-none-elf
+
+  license-and-advisory-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2

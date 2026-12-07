@@ -1,0 +1,138 @@
+# RFC-0003: Cryptography, Identity, Noise Handshakes, Ratcheting & Group Channels
+
+- **Status:** Draft v0.1
+- **License:** `Apache-2.0 OR MIT` / `CC-BY-4.0`
+- **Normative References:** RFC 7748 (X25519), RFC 8032 (Ed25519), RFC 7693 (BLAKE2s), RFC 5869 (HKDF), RFC 8439 (ChaCha20-Poly1305), Noise Protocol Framework Rev. 34
+
+---
+
+## 1. Cryptographic Primitives & Key-Separation Rules
+
+Every primitive in Kestrel v1 is constant-time in pure software across ARM Cortex-M and RISC-V (ESP32-P4) without requiring AES hardware instructions:
+
+| Role | Primitive | Parameters |
+|---|---|---|
+| **AEAD** | `ChaCha20-Poly1305` (RFC 8439) | 256-bit key, 96-bit nonce, 128-bit tag (never truncated) |
+| **Key Agreement** | `X25519` (RFC 7748) | Mandatory §6.1 all-zero output check + low-order pubkey rejection |
+| **Signatures** | `Ed25519` (RFC 8032) | Strict canonical $R$/$S$ encoding, small-order point rejection |
+| **Hash & KDF** | `BLAKE2s-256` (RFC 7693) & `HKDF-BLAKE2s` (RFC 5869) | 256-bit output; explicit ASCII domain labels on every derivation |
+| **Noise Suite** | `Noise_IK_25519_ChaChaPoly_BLAKE2s` (+ optional `IKpsk2` / `XX`) | Noise Rev. 34 §12 |
+
+### Mandatory Cryptographic Invariants
+1. **Strict Key Separation:** A node MUST maintain independent Ed25519 (`ik_priv`, `ik_pub`) and X25519 (`sk_priv`, `sk_pub`) keypairs. Keys MUST NEVER be reused across signing and DH, nor across AEAD encryption and receipt/control keys.
+2. **RFC 7748 §6.1 Low-Order Rejection:** Every X25519 scalar multiplication MUST check in constant time that the 32-byte shared secret is non-zero; any all-zero output or low-order peer public key MUST abort immediately and zeroize buffers.
+3. **Fail-Closed Entropy:** Key generation and ephemeral draws MUST come directly from the platform hardware TRNG (or OS CSPRNG on Linux). Silent fallback to weak PRNGs (`rand()`, timestamps) is forbidden (`RFC-0005 §1`).
+4. **Guaranteed Secret Zeroization:** All private keys, DH outputs, chain keys, message keys, and plaintext buffers MUST be zeroized with a compiler-barrier wipe (`zeroize` crate) on drop and on every error path.
+
+---
+
+## 2. Node Identity, Self-Certifying Beacons & Key Store Trust Model
+
+### 2.1 Cryptographic `NodeId` Derivation
+```text
+NodeId = BLAKE2s-256("kestrel-v1-nodeid" || ik_pub)[0..8]
+```
+If the 8-byte result equals `0x00*8` or `0xFF*8`, the node MUST discard the keypair and generate a new Ed25519 keypair. Because `NodeId` is derived from a cryptographic hash (64-bit collision/preimage space), forging an identity matching an existing `NodeId` is computationally infeasible.
+
+### 2.2 Self-Certifying `BEACON_IDENTITY` (`frame_type = 0x3`)
+Payload layout (154..255 bytes total on LoRa):
+```text
+ed25519_pub (32 B) || x25519_pub (32 B) || meta_cbor (0..101 B) || ed25519_sig (64 B)
+```
+Where `ed25519_sig` signs:
+```text
+sig_msg = "kestrel-v1-beacon" || frame[6..26] || ed25519_pub || x25519_pub || meta_cbor
+```
+
+**Mandatory Receiver Verification Pipeline:**
+1. Reject if `BLAKE2s-256("kestrel-v1-nodeid" || ed25519_pub)[0..8] != frame.src_id`.
+2. Reject if `x25519_pub` is all-zero or a known Curve25519 low-order point.
+3. Verify `ed25519_sig` over `sig_msg` using `ed25519_pub`; reject on failure.
+4. Validate `meta_cbor` under strict Deterministic CBOR rules (`RFC-0002 §4`).
+5. Reject if `(frame.epoch, frame.seq)` is not strictly newer than the last accepted beacon for `src_id`.
+6. Reject if `ed25519_pub` or `x25519_pub` duplicates any key already stored for a *different* `NodeId` (blocks cloned-key / Sybil attacks).
+
+### 2.3 Key Store Partitioning (No Self-Verification Lockout)
+The peer key store MUST maintain two strictly separated partitions:
+1. **`Pinned` Partition (Non-Evictable):** Populated **only** by explicit user/application actions (QR scan, out-of-band SAS confirmation, pre-provisioned fleet roster, or persisted verified store). Network packets can NEVER promote a peer into `Pinned` or evict a `Pinned` entry.
+2. **`Observed` Partition (Fixed-Size LRU, e.g., 64–128 slots):** Populated by verified `BEACON_IDENTITY` frames. If a new beacon for an existing `NodeId` carries a different `ed25519_pub` or `x25519_pub`, it MUST be rejected and surfaced as a `KeyConflict` security event. Eviction uses LRU within `Observed` only and NEVER blocks `Pinned` insertions.
+
+---
+
+## 3. Direct Messaging: Noise Handshake & Double-Style Ratchet
+
+### 3.1 Handshake (`frame_type = 0x1`, `DM_HANDSHAKE`)
+- **Known Recipient Static Key (normal case, 1-RTT):** `Noise_IK_25519_ChaChaPoly_BLAKE2s` (or `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` when an optional 32-byte out-of-band PSK is configured for symmetric post-quantum confidentiality).
+- **Unknown Static Key (fallback, 1.5-RTT):** `Noise_XX_25519_ChaChaPoly_BLAKE2s`.
+- **Mandatory Handshake Prologue (Identity & Transcript Binding):**
+  ```text
+  prologue = "kestrel-v1-dm-hs" || init_node_id (8 B) || resp_node_id (8 B)
+             || init_ik_pub (32 B) || resp_ik_pub (32 B)
+  ```
+- **LoRa Fit Check (`Noise_IK`):**
+  - `msg1`: `26 B header + 32 B e + 48 B enc(s) + 16 B tag + payload` = `122 + payload` (up to **133 B** initial message in 1 LoRa frame).
+  - `msg2`: `26 B header + 32 B e + 16 B tag + payload` = `74 + payload` (up to **181 B** reply in 1 LoRa frame).
+- **Handshake Rate Limit / DoS Protection:** Unauthenticated `DM_HANDSHAKE` frames trigger X25519 work. Nodes MUST apply a per-source and global token bucket (e.g., max 4 handshakes/sec global, 1 per 10s per unknown `src_id`) and drop `DM_HANDSHAKE` when the sender's `NodeId` is unknown and `allow_unknown_dm_handshakes == false`.
+
+### 3.2 Post-Handshake Key Schedule & Directional Separation
+Upon handshake completion with final Noise chaining key `ck_hs` and handshake hash `h`:
+```text
+root_key     = HKDF-Expand(ck_hs, "kestrel-v1-rk"  || h, 32)
+ck_i2r       = HKDF-Expand(ck_hs, "kestrel-v1-i2r" || h, 32)
+ck_r2i       = HKDF-Expand(ck_hs, "kestrel-v1-r2i" || h, 32)
+ack_key_i2r  = HKDF-Expand(ck_hs, "kestrel-v1-ack-i2r" || h, 32)
+ack_key_r2i  = HKDF-Expand(ck_hs, "kestrel-v1-ack-r2i" || h, 32)
+sas_bytes    = HKDF-Expand(ck_hs, "kestrel-v1-sas" || h, 4)
+```
+Zeroize `ck_hs` immediately after split. Note that `DM_DATA` keys (`ck_*`) and `ACK_RECEIPT` keys (`ack_key_*`) are cryptographically separated.
+
+### 3.3 Symmetric Chain Ratchet & Periodic DH Ratchet (`frame_type = 0x2`, `DM_DATA`)
+Every `DM_DATA` body begins with a compact `ratchet_hdr` (covered by AEAD AAD):
+- **Standard symmetric step (2 bytes):** `flags (1 B: bit 0 = HAS_DH_PUB=0)` || `dh_gen (1 B: current DH generation mod 256)`.
+- **DH ratchet step (34 bytes, sent periodically e.g. every 32 messages or 24 h):** `flags (1 B: bit 0 = HAS_DH_PUB=1)` || `dh_gen (1 B)` || `new_ephemeral_x25519_pub (32 B)`.
+
+For each message sent on a directional chain `ck`:
+```text
+mk  = HKDF-Expand(ck, "kestrel-v1-mk", 32)
+ck' = HKDF-Expand(ck, "kestrel-v1-ck", 32)
+```
+The sender replaces `ck := ck'`, encrypts the frame with `ChaCha20-Poly1305(mk, nonce, AAD, plaintext)`, and immediately zeroizes `mk`. On a DH ratchet step, `root_key` is mixed with `X25519(dh_priv, peer_dh_pub)` (with mandatory all-zero check) via `HKDF-Extract` to derive fresh `(root_key', ck_send', ck_recv')`, providing **Post-Compromise Security (PCS)**.
+
+**Out-of-Order Tolerance (Bounded Static Storage):** Each active peer session stores up to `MAX_SKIPPED_KEYS = 16` skipped `(epoch, seq, mk)` entries in a fixed static ring buffer, evicted after `SKIP_TTL = 15 min` or capacity (with `zeroize` on eviction). Receivers MUST reject packets requiring more than `MAX_SKIP_ADVANCE = 32` ratchet steps in a single jump (CPU-burn protection).
+
+### 3.4 Out-of-Band Key Verification (SAS — Zero Offline Brute-Force Surface)
+Unlike hash-over-the-air verification protocols where a short numeric code can be brute-forced offline by an eavesdropper, Kestrel derives its **Short Authentication String (SAS)** directly from the authenticated Noise handshake hash `h`:
+```text
+sas_code = u32::from_le_bytes(sas_bytes) % 1_000_000   // 6-digit decimal (000000..999999)
+```
+Users compare `sas_code` visually/verbally (or scan a QR code containing `NodeId || ik_pub || sk_pub`). Because no hash of the SAS is ever transmitted over the air, passive or active attackers gain zero offline guessing advantage. Confirming the SAS promotes the peer into the `Pinned` partition.
+
+---
+
+## 4. Authenticated End-to-End Receipts (`frame_type = 0x4`, `ACK_RECEIPT`)
+
+When a unicast frame has `imm_flags.want_ack == 1` (and is not itself an `ACK_RECEIPT`), the recipient MAY reply with `ACK_RECEIPT`:
+- Encrypted with `ChaCha20-Poly1305(ack_key_dir, nonce, AAD, ack_plaintext)` using the peer's directional `ack_key_*` (derived during the Noise handshake).
+- `ack_plaintext` (10 bytes): `acked_epoch (u16 LE)` || `acked_seq (u32 LE)` || `status_code (u8: 0=OK, 1=REJECTED_POLICY, 2=RATE_LIMITED)` || `hops_observed (u8)` || `reserved (u16 = 0)`.
+- **Security Guarantee:** Only the genuine destination holding `ack_key_dir` can forge an `ACK_RECEIPT`. Relays cannot spoof delivery receipts, and `want_ack` MUST be `0` on `ACK_RECEIPT` (preventing ACK-to-ACK loops).
+
+---
+
+## 5. Authenticated Group Channels (`frame_type = 0x0`, `GROUP_DATA`)
+
+Kestrel provides two explicit group security modes, configured per group via its 256-bit random `group_id`:
+
+### 5.1 Mode A: Ed25519-Signed Sender Keys (Default — Mitigates Adversary A3)
+- Every member $A$ generates a random 32-byte `sender_chain_key_A` and distributes `(group_id, sender_epoch, sender_chain_key_A, chain_seq)` to other group members over their **authenticated forward-secret DM sessions** (`app_port = 3`, `SenderKeyDist`).
+- For each `GROUP_DATA` packet:
+  1. Derive `mk = HKDF-Expand(sender_chain_key_A, "kestrel-v1-grp-mk" || epoch || seq, 32)` and advance `sender_chain_key_A' = HKDF-Expand(sender_chain_key_A, "kestrel-v1-grp-ck", 32)`.
+  2. Encrypt payload: `ct || tag(16) = ChaCha20-Poly1305(mk, nonce, AAD_grp, plaintext)`.
+  3. Sign ciphertext + immutable header with $A$'s Ed25519 identity key: `sig(64) = Ed25519.Sign(ik_priv_A, "kestrel-v1-grp-sig" || frame[6..26] || group_id || ct || tag)`.
+  4. Wire body: `ct || tag(16) || sig(64)`. (Overhead on LoRa: `26 + 16 + 64 = 106 B` -> **149 bytes** of encrypted CBOR payload.)
+- **Receiver checks (order matters):** Verify `sig` under $A$'s known `ik_pub` first (or AEAD tag first to reject non-members quickly, then **mandate** valid `sig` under $A$'s `ik_pub` before delivering). No other member of the group can forge a message from $A$.
+- **Member Revocation / Rotation:** Removing a member requires rotating `group_id` (or distributing a fresh `sender_chain_key` only to remaining members over their DMs).
+
+### 5.2 Mode B: Symmetric Group Key (Explicit Opt-In for Trusted Closed Teams Only)
+- For bandwidth-critical sensor/telemetry groups where every member is mutually trusted (no A3 intra-group threat) and full 213-byte LoRa payloads are required:
+  - Per-sender key derived as `k_sender = HKDF-Expand(group_secret, "kestrel-v1-symgrp" || group_id || src_id, 32)` (preventing cross-sender nonce collisions even under a shared group secret).
+  - **Hard Guard:** `group_secret` MUST be a high-entropy 256-bit key (no 1-byte or well-known default PSKs exist in Kestrel). Mode B groups MUST NEVER accept `Admin` (`app_port = 4`) or `SenderKeyDist` (`app_port = 3`), and UI/API layers MUST mark Mode B messages as `group_authenticated_only` (not individually signed).

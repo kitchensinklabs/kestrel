@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+[package]
+name = "kestrel-ffi"
+description = "C11 ABI bindings over kestrel-core for ESP-IDF, Zephyr, and host integration"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+kestrel-core = { path = "../kestrel-core" }

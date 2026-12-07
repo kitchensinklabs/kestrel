@@ -1,0 +1,91 @@
+# RFC-0004: Link Layer, Authenticated Routing, Anti-Replay & Congestion Control
+
+- **Status:** Draft v0.1
+- **License:** `Apache-2.0 OR MIT` / `CC-BY-4.0`
+- **Normative References:** Semtech AN1200.13, ETSI EN 300 220, FCC Part 15.247
+
+---
+
+## 1. Isolated Deduplication & Persistent Anti-Replay Architecture
+
+A central design requirement of Kestrel (`RFC-0001 SG-6 / SG-7`) is that **unauthenticated packets MUST NEVER poison or evict authenticated state**. Every node therefore maintains **three strictly isolated tables** (all fixed-size, zero-heap):
+
+| Table | Keyed On | Updated When | Capacity (Min) | Persistence | Purpose |
+|---|---|---|---:|---|---|
+| **1. `AuthReplayTable`** | `src_id (8 B)` -> `(max_epoch, max_seq, u64 bitmap)` | **ONLY after AEAD / Ed25519 verification succeeds** | 64–128 peers | **Persisted** (periodic + on epoch advance) | Cryptographic anti-replay across cache pressure and reboots. |
+| **2. `RelaySeenRing`** | `BLAKE2s-256(frame[6..26] \|\| body_prefix)[0..12]` | After strict header validation (`RFC-0002 §2.3`) | 256 entries (TTL 10 min) | RAM only | Prevents relay loops and duplicate rebroadcasts without trusting unverified headers. |
+| **3. `OutboundEchoRing`** | `(our_epoch, our_seq)` + `frame_hash[0..8]` | Only when this node originates a TX | 32 entries (TTL 10 min) | RAM only | Detects overheard echoes of our own frames; immune to RX floods. |
+
+### 1.1 `AuthReplayTable` Sliding-Window Rules (RFC 6479 Style)
+For each peer `src_id`, track `(max_epoch: u16, max_seq: u32, window: u64)` where bit `0` represents `max_seq` and bit `k` (`1..63`) represents `max_seq - k`:
+1. If `frame.epoch < max_epoch` -> **DROP (Replay)**.
+2. If `frame.epoch > max_epoch`:
+   - Check authenticity **first** (never advance state on invalid MAC/sig!).
+   - Once verified: set `max_epoch = frame.epoch`, `max_seq = frame.seq`, `window = 1`.
+3. If `frame.epoch == max_epoch`:
+   - If `frame.seq > max_seq`: verify auth first, then shift `window` left by `delta = frame.seq - max_seq` (zeroing if `delta >= 64`), set bit `0`, and update `max_seq = frame.seq`.
+   - If `frame.seq <= max_seq`: compute `diff = max_seq - frame.seq`. If `diff >= 64` or `((window >> diff) & 1) == 1` -> **DROP (Replay)** *before* application delivery. Otherwise verify auth and set bit `diff`.
+
+### 1.2 Why `RelaySeenRing` Hashes Header + Body Prefix
+Keying relay deduplication solely on `(src_id, seq)` lets an unauthenticated attacker inject a fake `hop_limit = 0` frame with a predicted `(src_id, seq)` to suppress a genuine frame. Keying `RelaySeenRing` on a **12-byte digest of `frame[6..26] || body[0..min(32, body.len())]`** ensures:
+- A forged garbage frame with the same `(src_id, seq)` produces a completely different digest and **cannot suppress** the genuine encrypted frame.
+- Two copies of the *exact same* encrypted frame with different mutable `hop_limit`/`relay_id` values produce the **same digest** and are cleanly deduplicated!
+- **Upgraded-Hop Handling:** Each `RelaySeenRing` entry records `(digest, best_hop_limit, relayed: bool)`. If a copy arrives with `hop_limit > best_hop_limit` AND `relayed == false` (e.g., an attacker previously raced the same ciphertext with `hop_limit = 0`), the node updates `best_hop_limit` and permits **one** relay (`relayed = true`), defeating keyless `hop_limit = 0` ciphertext-eclipse attacks!
+
+---
+
+## 2. Routing Architecture: Managed Flooding + Authenticated Next-Hop
+
+### 2.1 Node Roles
+- `LEAF` (no relaying; minimal airtime and battery).
+- `CLIENT` (standard SNR-weighted managed flood + directed next-hop relay; cancels pending relay on overheard duplicate).
+- `ROUTER_BACKBONE` (elevated site; early contention window; does not cancel on client duplicates; strictly rate-limited opaque relay).
+- `ROUTER_FILL` (late contention window strictly after worst-case `CLIENT` window; fills dead zones only when no client relayed).
+
+### 2.2 Opaque (Blind) Relay Admission & Rate Limiting
+Relays MUST forward valid frames for groups/DMs they cannot decrypt (end-to-end confidentiality), subject to **mandatory abuse controls**:
+1. Frame MUST pass all strict header invariants in `RFC-0002 §2.3` (`hop_limit > 0`, `hop_limit <= hop_start`, valid version/type, non-zero `epoch`/`seq`, valid `src_id`).
+2. `frame_type == LINK_CONTROL` is **NEVER** relayed.
+3. If `next_hop != 0x0000` and `next_hop != our_handle`:
+   - Unless `transit_flags & FALLBACK_FLOOD != 0`, do **NOT** immediately flood; optionally hold in a low-priority late fallback slot only if configured as `ROUTER_FILL`.
+4. **Per-Source & Global Opaque Token Buckets:** Every relay enforces a fixed-size opaque rate limiter (e.g., max 4 opaque frames / 10s per `src_id`, max 20 opaque frames / 10s global) *inside* the relay admission path — never bypassed for `hop_limit == hop_start` or any role.
+5. **Relaying Mutation:** When relaying, the node decrements `hop_limit` by `1`, writes `our_handle` (`u16 LE`, non-zero) into `relay_id`, and leaves `frame[6..]` byte-for-byte untouched.
+
+### 2.3 Authenticated Next-Hop Learning (Zero Route Poisoning)
+Unlike unauthenticated routing schemes, Kestrel nodes learn and update `NextHopTable` (fixed capacity, e.g., 64 entries) **ONLY** from:
+1. An **authenticated `ACK_RECEIPT`** (`frame_type = 0x4`) that passed `ChaCha20-Poly1305` verification under `ack_key_dir`, recording `frame.relay_id` (if non-zero and uniquely matched to a fresh 1-hop `NeighborTable` entry with `role != LEAF`).
+2. An **authenticated 1-hop `LINK_CONTROL`** neighbor probe (`hop_start == 0, hop_limit == 0`).
+3. **Never** from unauthenticated traceroutes, broadcast packets, or unverified headers.
+
+**Route Decay & Bounded Pending Retransmissions:**
+- Every learned `next_hop` has a mandatory TTL (`ROUTE_TTL = 30 min`) and failure counter (`MAX_FAILURES = 2`). After 2 failed directed retries, the sender clears the learned `next_hop` and sends retry #3 as a managed flood (`next_hop = 0x0000`, `transit_flags |= FALLBACK_FLOOD`).
+- **Bounded Pending Queue:** Locally originated reliable sends have a dedicated static queue (`MAX_LOCAL_PENDING = 8`); intermediate directed retries (if enabled) are capped to `MAX_RELAY_PENDING = 4` so transit traffic can NEVER exhaust packet buffers.
+
+### 2.4 Zero-Amplification Protocol Rules
+1. **No Broadcast NAKs / Errors:** Broadcast frames (`imm_flags.is_broadcast == 1`) MUST NEVER elicit an `ACK_RECEIPT`, error packet, or automatic beacon reply.
+2. **ACK Hop Budget Bound:** An `ACK_RECEIPT`'s `hop_start` and `hop_limit` MUST be set to `min(req.hop_start - req.hop_limit, local_max_hops)` (never exceeding `req.hop_start`, which is authenticated in AEAD AAD!). If `req.hop_start == req.hop_limit`, the ACK is sent direct (`0` hops).
+3. **Duplicate Re-ACK Throttling:** If an authenticated `want_ack` packet is received again as a duplicate within `REACK_COOLDOWN = 4s`, suppress the redundant ACK; if re-received after `REACK_COOLDOWN`, emit at most 2 additional `ACK_RECEIPT`s per `(src_id, epoch, seq)`.
+4. **No Keyless Implicit-ACK Cancellation for Unicast DMs:** Hearing an unverified echo of `(src_id, epoch, seq)` on the air MAY mark "heard by at least one relay" in UI telemetry, but MUST NOT cancel reliable retries for a `want_ack` DM — only a cryptographically verified `ACK_RECEIPT` cancels DM retransmissions.
+
+---
+
+## 3. MAC, Contention Window, Airtime & Duty-Cycle Enforcement
+
+### 3.1 Safe, NaN-Proof Clamped Contention Window Math
+All CSMA/CA backoff calculations MUST use integer or NaN-safe clamped arithmetic (`CW_MIN = 3`, `CW_MAX = 8`):
+- **SNR clamping:** `snr_clamped = if snr.is_finite() { snr.clamp(-20.0, 10.0) } else { -20.0 }` (distant/weak receivers get smaller `cw` and relay first).
+- **Channel utilization clamping:** `util_clamped = if util.is_finite() { util.clamp(0.0, 100.0) } else { 100.0 }`.
+- **Shift safety:** `cw` is strictly bounded to `[CW_MIN, CW_MAX]` (`3..=8`) before computing `1u32 << cw` (impossible to overflow or divide by zero).
+- **Role Tier Separation:**
+  - `ROUTER_BACKBONE`: `[0, 2 * cw)` slots.
+  - `CLIENT`: `[2 * CW_MAX, 2 * CW_MAX + 2^cw)` slots.
+  - `ROUTER_FILL`: `[2 * CW_MAX + 2^CW_MAX, 2 * CW_MAX + 2^CW_MAX + 2^cw)` slots (strictly after worst-case `CLIENT`).
+- **Duplicate Relay Cancellation:** A `CLIENT` cancels its queued relay only if it overhears a duplicate matching the exact 12-byte `RelaySeenRing` digest with `hop_limit <= queued_hop_limit` from a distinct `relay_id` (requiring >= 2 distinct `relay_id`s on sparse meshes where configured).
+
+### 3.2 Airtime Accounting, Priority Queuing & Duty-Cycle Reservation
+- **Log All Valid-PHY Airtime:** Every received LoRa frame (including rejected/malformed frames) MUST be accounted in `channel_util_pct` immediately upon PHY RX completion so malformed-header floods cannot hide channel congestion.
+- **Reserved Local Origination Headroom:**
+  1. **TX Queue Partitioning (`TX_QUEUE_CAP = 16`):** At least **4 slots** are strictly reserved for locally originated frames (`is_local == true`); relayed traffic may use at most 12 slots and can never evict a local packet.
+  2. **Duty-Cycle Sub-Budgeting:** In duty-cycle-regulated regions (e.g., ETSI EU_868 1% / 10%), relayed traffic is capped at **70% of the hourly TX duty-cycle budget**, permanently preserving **30%** for locally originated messages, emergency alerts, and `ACK_RECEIPT`s.
+  3. **Accurate Ring Indexing:** Hourly TX duty-cycle windows use a 60-minute ring buffer indexed cleanly from `(current_minute + 1) % 60` when calculating quiet-time recovery.
+- **LBT / Preamble-Hold Bound:** Continuous preamble-hold deferral MUST be bounded per TX attempt (e.g., max 2 consecutive preamble holds per slot) so periodic low-duty-cycle preamble bursts cannot permanently starve transmission.

@@ -1,0 +1,77 @@
+{
+  "invalid_items": [
+    {
+      "expected_error": "NonMinimalInteger",
+      "name": "non_minimal_uint_5",
+      "raw_hex": "1805"
+    },
+    {
+      "expected_error": "NonMinimalInteger",
+      "name": "non_minimal_uint16_255",
+      "raw_hex": "1900ff"
+    },
+    {
+      "expected_error": "IndefiniteLengthForbidden",
+      "name": "indefinite_map",
+      "raw_hex": "bfff"
+    },
+    {
+      "expected_error": "IndefiniteLengthForbidden",
+      "name": "indefinite_array",
+      "raw_hex": "9fff"
+    },
+    {
+      "expected_error": "UnsortedMapKeys",
+      "name": "unsorted_map_keys",
+      "raw_hex": "a201020001"
+    },
+    {
+      "expected_error": "DuplicateMapKey",
+      "name": "duplicate_map_keys",
+      "raw_hex": "a200010002"
+    },
+    {
+      "expected_error": "NonUintMapKey",
+      "name": "non_uint_map_key",
+      "raw_hex": "a1616101"
+    },
+    {
+      "expected_error": "InvalidUtf8",
+      "name": "invalid_utf8_text",
+      "raw_hex": "62c328"
+    },
+    {
+      "expected_error": "TrailingBytes",
+      "name": "trailing_byte",
+      "raw_hex": "0000"
+    },
+    {
+      "expected_error": "DepthExceeded",
+      "name": "depth_5_exceeds_limit",
+      "raw_hex": "818181818100"
+    },
+    {
+      "expected_error": "Truncated",
+      "name": "truncated_bstr",
+      "raw_hex": "450102"
+    }
+  ],
+  "suite": "02_deterministic_cbor",
+  "valid_items": [
+    {
+      "expected_app_port": 0,
+      "expected_hex": "a30000016e48656c6c6f204b65737472656c21031a6935dcc0",
+      "expected_text": "Hello Kestrel!",
+      "expected_timestamp": 1765137600,
+      "name": "text_payload"
+    },
+    {
+      "expected_alt_m": 16,
+      "expected_app_port": 1,
+      "expected_hex": "a2000101a4001a1683fe08013a48f7b7cf0210031832",
+      "expected_lat_e7": 377749000,
+      "expected_lon_e7": -1224194000,
+      "name": "position_payload_sf"
+    }
+  ]
+}

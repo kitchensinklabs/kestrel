@@ -1,0 +1,72 @@
+# RFC-0001: Threat Model, Security Goals, and Non-Goals
+
+- **Status:** Draft v0.1
+- **License:** `Apache-2.0 OR MIT` / `CC-BY-4.0`
+
+---
+
+## 1. Purpose
+
+This document defines the adversary classes, trust boundaries, formal security guarantees, and explicit non-goals of the Kestrel mesh protocol and reference firmware. Every mechanism in `RFC-0002` through `RFC-0005` MUST trace back to a threat or constraint documented here.
+
+---
+
+## 2. System Model & Operational Constraints
+
+Kestrel operates across heterogeneous transports with a strict lowest-common-denominator physical profile:
+
+| Profile | Max Frame Size (MTU) | Typical Bandwidth | Target Hardware |
+|---|---:|---|---|
+| **LoRa Sub-GHz / 2.4 GHz (Primary)** | 255 bytes | 0.3 – 22 kbps | ESP32-S3, ESP32-P4, nRF54L/nRF52840, STM32WL, RP2350 |
+| **BLE / Serial / USB Companion** | 512 – 2048 bytes | 50 – 1000 kbps | Mobile / desktop companion apps |
+| **IP / UDP / TLS Bridge** | 1280 bytes | >= 1 Mbps | Linux / POSIX gateways, WiFi/Ethernet nodes |
+
+Constrained MCU budgets targeted by `kestrel-core`:
+- **RAM:** <= 16 KiB static working set for core protocol state (zero heap allocation on packet paths).
+- **Flash:** <= 96 KiB for `kestrel-core` + cryptographic primitives.
+- **Radio Duty Cycle:** Legal compliance down to 1%–10% hourly TX caps (e.g., ETSI EN 300 220 sub-bands).
+
+---
+
+## 3. Adversary Model
+
+Kestrel assumes a Dolev-Yao network adversary operating across five distinct surfaces:
+
+| Adversary Class | Capabilities |
+|---|---|
+| **A1 — Passive RF / Bridge Eavesdropper** | Records all over-the-air frames and IP/bridge traffic indefinitely; performs traffic analysis and retains ciphertexts for future key compromise ("harvest now, decrypt later"). |
+| **A2 — Active RF / Relay Adversary** | Injects arbitrary malformed frames, replays captured frames immediately or after node reboots, tampers with cleartext routing headers, floods garbage traffic, sends spoofed beacons/Sybil identities, and attempts selective jamming or preamble/CAD starvation. |
+| **A3 — Compromised Group Member** | Holds valid group membership credentials for Group $G$, observes all Group $G$ traffic, and attempts to impersonate another member of $G$, poison routing state, or pivot into direct messages or remote administration. |
+| **A4 — Adjacent Local-Link Attacker (BLE / LAN / Browser)** | Within Bluetooth range of a node, on the same WiFi/Ethernet LAN, or serving a hostile webpage to a user's browser on the same LAN. Attempts pairing downgrades, cross-origin drive-by takeover, unauthenticated API access, or malicious OTA flashing. |
+| **A5 — Physical Capture Adversary** | Steals a powered-off or locked node and attempts external/internal flash dump, SWD/JTAG readout, or offline brute-force against stored credentials. *(Hardware glitching/invasive decapping is mitigated to the limit of target silicon — e.g., ESP32-S3/P4 Flash Encryption + Secure Boot v2, nRF54L KMU/CRACEN, RP2350 OTP — and explicitly documented per target in `RFC-0005`.)* |
+
+---
+
+## 4. Security Goals (Normative Requirements)
+
+1. **SG-1 — End-to-End Confidentiality & Integrity:** Every data and control payload MUST be protected by a 128-bit AEAD (`ChaCha20-Poly1305`, RFC 8439). Plaintext channel or DM transmission is prohibited.
+2. **SG-2 — Immutable Header Authentication:** Every immutable header field (`version`, `frame_type`, `hop_start`, `want_ack`, `ok_to_bridge`, `is_broadcast`, `qos_class`, `src_id`, `dst_tag`, `epoch`, `seq`) plus implicit full-width `dst_id`/`group_id` MUST be authenticated in AEAD AAD. Relays MUST NOT be able to forge `hop_start`, `want_ack`, `ok_to_bridge`, or transplant packets across groups/recipients.
+3. **SG-3 — Per-Sender Attribution Inside Groups:** Holding a shared group secret MUST NOT allow impersonating another group member. Group messages MUST authenticate individual senders via per-sender ratcheted keys bound to the sender's Ed25519 identity key.
+4. **SG-4 — Forward Secrecy (FS) & Post-Compromise Security (PCS) for Direct Messages:** Direct messages MUST use ephemeral-key handshakes (`Noise_IK` / `Noise_XX`) with symmetric chain ratcheting per message and periodic DH ratcheting. Compromise of a long-term static key MUST NOT decrypt previously completed ratcheted sessions.
+5. **SG-5 — Cryptographic Self-Certifying Identity:** Node identities (`NodeId`, 64-bit) MUST be derived via cryptographic hash (`BLAKE2s-256`) of the node's Ed25519 public key. First-contact identity beacons MUST be self-signed, binding `NodeId`, Ed25519 key, and X25519 static key atomically.
+6. **SG-6 — Persistent Anti-Replay:** Receivers MUST reject replayed frames both within an active session and across node reboots via persisted monotonic `epoch` counters and per-peer sliding replay windows.
+7. **SG-7 — Zero-Amplification & Routing Resilience:**
+   - Broadcast packets MUST NEVER elicit unicast error/NAK replies.
+   - No unauthenticated frame may evict authenticated deduplication records, outbound echo tracking, or pinned peer keys.
+   - Next-hop routes MUST be learned only from cryptographically authenticated frames and MUST expire automatically.
+   - Relayed traffic MUST NOT starve locally originated transmissions (reserved TX queue slots and duty-cycle sub-budget).
+8. **SG-8 — Authenticated Companion, Bridge, & OTA Boundaries:**
+   - Local companion links (BLE, USB, TCP, WebSocket) MUST authenticate via a Noise session (no unauthenticated admin endpoints, no wildcard CORS, no BLE JustWorks downgrade).
+   - IP/MQTT bridges MUST require TLS 1.2/1.3 with CA certificate verification and MUST forward only end-to-end encrypted envelopes where `ok_to_bridge == 1`.
+   - Firmware updates MUST verify an Ed25519 signature over a versioned manifest before flashing.
+
+---
+
+## 5. Explicit Non-Goals (Balanced High-Assurance Profile)
+
+To keep per-packet wire overhead practical on 255-byte LoRa frames (~42 bytes total header + 16-byte AEAD tag, leaving 213 bytes of encrypted payload):
+
+1. **Full RF Metadata Anonymity / Mixnet Routing:** Intermediate blind relays read cleartext `src_id`, `dst_tag`, `epoch`, `seq`, `hop_limit`, `next_hop`, and `relay_id`. Passive RF observers (A1) can perform link-layer traffic analysis and timing correlation. *(A future Privacy Profile using ephemeral link-layer blinded tokens can layer cleanly via `version_type` without changing v1 core invariants.)*
+2. **Protection Against Broadband Physical-Layer Jamming:** Continuous RF jamming or physical destruction of spectrum cannot be defeated cryptographically; Kestrel mitigates *protocol-level* low-duty-cycle amplification and LBT/duty-cycle starvation only.
+3. **Post-Quantum Key Exchange in v1 LoRa Profile:** ML-KEM-768 ciphertexts (1088 bytes) exceed single-frame LoRa MTUs by >4x. Kestrel v1 uses Curve25519/Ed25519 with optional pre-shared symmetric key (PSK) mixing in Noise handshakes (`Noise_IKpsk2` / `Noise_XXpsk3`) to provide symmetric quantum resistance against harvest-now-decrypt-later (A1) for high-assurance deployments.
+4. **Backward Compatibility With Legacy Mesh Protocols:** Kestrel v1 is intentionally non-derivative and wire-incompatible with existing unauthenticated mesh stacks.
