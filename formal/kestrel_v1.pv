@@ -12,6 +12,9 @@
  * Run with: proverif formal/kestrel_v1.pv
  *)
 
+set preciseActions = true.
+set reconstructTrace = false.
+
 free c : channel.
 free sync_done : channel [private].
 const done_sig : bitstring.
@@ -49,7 +52,10 @@ fun kdf_ck_next(key) : key.
 fun kdf_dh_rk(key, point) : key.
 fun kdf_dh_ck(key, point) : key.
 fun kdf_grp_mk(key, bitstring) : key.
-fun kdf_mix(bitstring, point) : bitstring.
+fun kdf_es(bitstring, point) : bitstring.
+fun kdf_ss(bitstring, point) : bitstring.
+fun kdf_ee(bitstring, point) : bitstring.
+fun kdf_se(bitstring, point) : bitstring.
 
 (* ChaCha20-Poly1305 AEAD with Explicit AAD *)
 fun aead_enc(bitstring, key, bitstring) : bitstring.
@@ -107,7 +113,7 @@ let Initiator(
     let epA = smul(eA, G) in
     let es = smul(eA, pkB_dh) in
     let ss = smul(skA, pkB_dh) in
-    let ck1 = kdf_mix(kdf_mix(h((prologue, pkB_dh, epA)), es), ss) in
+    let ck1 = kdf_ss(kdf_es(h((prologue, pkB_dh, epA)), es), ss) in
     let msg1_ct = aead_enc((pkA_dh, prologue), kdf_mk(kdf_rk(ck1, h((prologue, epA)))), h((prologue, epA))) in
     out(c, (epA, msg1_ct));
 
@@ -115,7 +121,7 @@ let Initiator(
     in(c, (epB : point, msg2_ct : bitstring));
     let ee = smul(eA, epB) in
     let se = smul(skA, epB) in
-    let ck2 = kdf_mix(kdf_mix(ck1, ee), se) in
+    let ck2 = kdf_se(kdf_ee(ck1, ee), se) in
     let hs_h = h((prologue, epA, epB)) in
     let (=prologue) = aead_dec(msg2_ct, kdf_mk(kdf_rk(ck2, hs_h)), hs_h) in
 
@@ -167,14 +173,14 @@ let Responder(
     in(c, (epA : point, msg1_ct : bitstring));
     let es = smul(skB, epA) in
     let ss = smul(skB, pkA_dh) in
-    let ck1 = kdf_mix(kdf_mix(h((prologue, pkB_dh, epA)), es), ss) in
+    let ck1 = kdf_ss(kdf_es(h((prologue, pkB_dh, epA)), es), ss) in
     let (=pkA_dh, =prologue) = aead_dec(msg1_ct, kdf_mk(kdf_rk(ck1, h((prologue, epA)))), h((prologue, epA))) in
 
     new eB : scalar;
     let epB = smul(eB, G) in
     let ee = smul(eB, epA) in
     let se = smul(eB, pkA_dh) in
-    let ck2 = kdf_mix(kdf_mix(ck1, ee), se) in
+    let ck2 = kdf_se(kdf_ee(ck1, ee), se) in
     let hs_h = h((prologue, epA, epB)) in
     out(c, (epB, aead_enc(prologue, kdf_mk(kdf_rk(ck2, hs_h)), hs_h)));
 

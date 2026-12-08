@@ -104,7 +104,23 @@ struct UsbJtagConsole<'d> {
 
 impl SerialConsole for UsbJtagConsole<'_> {
     fn write_str(&mut self, s: &str) {
-        let _ = self.usb.write(s.as_bytes());
+        // Non-blocking bounded write so ESP32-S3 NEVER stalls on battery power or after a cold
+        // power cycle when no USB host terminal is draining the 64-byte USB-Serial/JTAG TX FIFO.
+        for &b in s.as_bytes() {
+            let mut spins = 0u32;
+            loop {
+                match self.usb.write_byte_nb(b) {
+                    Ok(()) => break,
+                    Err(_) => {
+                        spins += 1;
+                        if spins > 4_000 {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = self.usb.flush_tx_nb();
     }
 
     fn try_read_byte(&mut self) -> Option<u8> {
