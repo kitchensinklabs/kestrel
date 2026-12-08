@@ -78,6 +78,28 @@ int main(void) {
         assert(pt[i] == 0);
     }
 
-    printf("KESTREL_C11_FFI_OK: header, cbor, beacon, node_id, kenc, and tamper checks passed\n");
+    /* 5. Mode A SenderKeyDist (app_port = 3) encode + decode + fail-closed zero key */
+    uint8_t gid[32];
+    uint8_t ckey[32];
+    memset(gid, 0x5A, sizeof(gid));
+    memset(ckey, 0xA5, sizeof(ckey));
+    uint8_t skd_buf[96];
+    size_t skd_len = 0;
+    assert(kestrel_encode_sender_key_dist(gid, 9, ckey, 42, skd_buf, sizeof(skd_buf), &skd_len) == KESTREL_OK);
+    assert(skd_len > 64 && skd_len <= sizeof(skd_buf));
+
+    uint8_t gid_out[32] = {0};
+    uint8_t ckey_out[32] = {0};
+    uint16_t ep_out = 0;
+    uint32_t seq_out = 0;
+    assert(kestrel_decode_sender_key_dist(skd_buf, skd_len, gid_out, &ep_out, ckey_out, &seq_out) == KESTREL_OK);
+    assert(memcmp(gid, gid_out, 32) == 0);
+    assert(memcmp(ckey, ckey_out, 32) == 0);
+    assert(ep_out == 9 && seq_out == 42);
+
+    uint8_t zero_key[32] = {0};
+    assert(kestrel_encode_sender_key_dist(gid, 9, zero_key, 1, skd_buf, sizeof(skd_buf), &skd_len) == KESTREL_ERR_INVALID_WIRE);
+
+    printf("KESTREL_C11_FFI_OK: header, cbor, beacon, node_id, kenc, skd, and tamper checks passed\n");
     return 0;
 }

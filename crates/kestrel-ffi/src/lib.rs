@@ -18,6 +18,7 @@ use core::str;
 
 use kestrel_core::cbor::validate_deterministic_cbor;
 use kestrel_core::crypto::{derive_node_id, verify_beacon, CryptoError, NodeIdentity};
+use kestrel_core::group::SenderKeyDist;
 use kestrel_core::ota::{verify_ota_image, verify_ota_manifest, OtaManifest};
 use kestrel_core::storage::{kenc_open, kenc_seal};
 use kestrel_core::wire::{FrameHeader, LORA_MAX_FRAME_LEN};
@@ -367,6 +368,84 @@ pub unsafe extern "C" fn kestrel_verify_ota_image(
     };
     match verify_ota_image(&manifest, img_slice) {
         Ok(()) => KESTREL_OK,
+        Err(e) => map_crypto_err(e),
+    }
+}
+
+/// Encode an RFC-0003 §5.1 Mode A `SenderKeyDist` (`app_port = 3`, DM-only) CBOR payload.
+///
+/// # Safety
+/// `group_id_32` (32B), `chain_key_32` (32B), `out` (`out_cap` bytes), and `out_len` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_encode_sender_key_dist(
+    group_id_32: *const u8,
+    sender_epoch: u16,
+    chain_key_32: *const u8,
+    chain_seq: u32,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if group_id_32.is_null() || chain_key_32.is_null() || out.is_null() || out_len.is_null() {
+        return KESTREL_ERR_NULL_OR_LEN;
+    }
+    let mut group_id = [0u8; 32];
+    let mut chain_key = [0u8; 32];
+    // SAFETY: Non-null pointers checked above.
+    group_id.copy_from_slice(unsafe { slice::from_raw_parts(group_id_32, 32) });
+    chain_key.copy_from_slice(unsafe { slice::from_raw_parts(chain_key_32, 32) });
+    let out_slice = unsafe { slice::from_raw_parts_mut(out, out_cap) };
+    let dist = SenderKeyDist {
+        group_id,
+        sender_epoch,
+        chain_key,
+        chain_seq,
+    };
+    match dist.encode_cbor(out_slice) {
+        Ok(n) => {
+            // SAFETY: Non-null checked above.
+            unsafe { *out_len = n };
+            KESTREL_OK
+        }
+        Err(e) => map_crypto_err(e),
+    }
+}
+
+/// Decode and validate a Deterministic CBOR `SenderKeyDist` (`app_port = 3`) payload.
+///
+/// # Safety
+/// `cbor` (`cbor_len` bytes), `group_id_out_32` (32B), `sender_epoch_out`,
+/// `chain_key_out_32` (32B), and `chain_seq_out` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_decode_sender_key_dist(
+    cbor: *const u8,
+    cbor_len: usize,
+    group_id_out_32: *mut u8,
+    sender_epoch_out: *mut u16,
+    chain_key_out_32: *mut u8,
+    chain_seq_out: *mut u32,
+) -> i32 {
+    if cbor.is_null()
+        || cbor_len == 0
+        || group_id_out_32.is_null()
+        || sender_epoch_out.is_null()
+        || chain_key_out_32.is_null()
+        || chain_seq_out.is_null()
+    {
+        return KESTREL_ERR_NULL_OR_LEN;
+    }
+    // SAFETY: All pointers verified non-null above.
+    let slice_in = unsafe { slice::from_raw_parts(cbor, cbor_len) };
+    match SenderKeyDist::decode_cbor(slice_in) {
+        Ok(dist) => {
+            unsafe {
+                slice::from_raw_parts_mut(group_id_out_32, 32).copy_from_slice(&dist.group_id);
+                *sender_epoch_out = dist.sender_epoch;
+                slice::from_raw_parts_mut(chain_key_out_32, 32).copy_from_slice(&dist.chain_key);
+                *chain_seq_out = dist.chain_seq;
+            }
+            KESTREL_OK
+        }
         Err(e) => map_crypto_err(e),
     }
 }

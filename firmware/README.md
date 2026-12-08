@@ -55,7 +55,11 @@ espflash flash --chip esp32p4 target/riscv32imafc-unknown-none-elf/release/kestr
 | `beacon` | Broadcast signed `BEACON_IDENTITY` frame |
 | `role <client\|backbone\|leaf>` | Switch forwarding role live |
 | `dm_init <16hex>` | Initiate `Noise_IK` handshake to a beacon-verified peer and display 6-digit SAS |
-| `dm <16hex> <text>` | Send forward-secret `DM_DATA` with `want_ack=true` |
+| `dm <16hex> <text>` | Send forward-secret `DM_DATA` with `want_ack=true` (uses ACK-learned `NextHopTable` handle when present) |
+| `skd <16hex>` | Distribute own Mode A Sender Chain key to `<16hex>` over forward-secret DM (`app_port = 3`, `RFC-0003 §5.1`) |
+| `rekey` | Rotate own Mode A Sender Chain key with hardware TRNG (member revocation / PCS; follow with `skd <peer>`) |
+| `routes` | Print active authenticated ACK-learned route count in `NextHopTable` (`RFC-0004 §2.3`) |
+| `save_replay` | Persist `AuthReplayTable` peer `(epoch, seq, bitmap)` windows into `KENC` v1 NOR flash (`RFC-0004 §1`) |
 | `group <text>` | Broadcast Mode A Ed25519-signed sender-key `GROUP_DATA` |
 | `relayed <on\|off>` | Bench-only filter ignoring direct 0-hop frames to verify true 2-hop RF relaying |
 | `txpwr <dbm>` | Adjust SX1262 TX power (`-9..=14 dBm`) |

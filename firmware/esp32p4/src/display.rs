@@ -305,15 +305,6 @@ impl<'d> Rm69a10Display<'d> {
         let dpi = bus
             .dpi(dpi_cfg, &[fb0, fb1])
             .map_err(|_| "mipi_dsi_dpi_start")?;
-        // Switch Synopsys DSI Host to Non-Burst with Sync Pulses (vid_mode_type = 0):
-        // in Burst mode (type=2), 2-lane 1000 Mbps drains 1136-byte RGB565 scanlines faster
-        // than the 60 MHz DPI clock fills the host FIFO, causing DPI_BUFF_PLD_UNDER (0x80000)
-        // and lower-half horizontal skew. Non-Burst mode paces pixels cleanly (INT_ST1 = 0x0).
-        unsafe {
-            let vid_mode_cfg = 0x500A_0038 as *mut u32;
-            let v = core::ptr::read_volatile(vid_mode_cfg);
-            core::ptr::write_volatile(vid_mode_cfg, v & !0x3);
-        }
         Ok(Self { dpi: Some(dpi) })
     }
 }

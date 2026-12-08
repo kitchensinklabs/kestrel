@@ -918,6 +918,24 @@ impl<
                     text
                 );
             }
+            RxEvent::SenderKeyInstalled {
+                group_idx,
+                src_id: _,
+                sender_epoch,
+            } => {
+                self.set_headline("SENDER KEY RX");
+                self.set_last_msg(src_str);
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL SKD_RX] from={} grp={} sender_epoch={} hops={} rssi={} snr={:.2}",
+                    src_str,
+                    group_idx,
+                    sender_epoch,
+                    hops_taken,
+                    rssi_dbm,
+                    snr_db
+                );
+            }
             RxEvent::GroupDelivered {
                 group_idx,
                 src_id: _,
@@ -1041,6 +1059,15 @@ impl<
         let msg = body.get(1..).unwrap_or(&[]);
 
         if stage == HS_STAGE_MSG1 {
+            // RFC-0003 §3.1: enforce handshake X25519 DoS rate limiter.
+            if !self.node.allow_handshake(hdr.src_id, now) {
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL DROP] reason=HandshakeRateLimit src={}",
+                    src_str
+                );
+                return;
+            }
             // Reject relayed/replayed duplicate DM_HS_MSG1 with identical (src, epoch, seq)
             // so a mesh relay copy cannot overwrite the newly established responder session!
             if self.last_hs_src == hdr.src_id
@@ -1513,17 +1540,27 @@ impl<
                     return;
                 };
                 let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-                match self.node.send_dm(
+                let nh_before = self.node.next_hop_for(peer_id, now).unwrap_or(0);
+                match self.node.send_dm_directed(
                     peer_id,
                     cbor.get(..cbor_len).unwrap_or(&[]),
                     3,
                     true,
                     false,
                     None,
+                    now,
+                    false,
                     &mut frame,
                 ) {
                     Ok(n) => {
                         if let Some(f) = frame.get(..n) {
+                            let _ = writeln!(
+                                ConsoleWriter(&mut self.console),
+                                "[KESTREL DM_TX] to={} next_hop=0x{:04x} len={}",
+                                peer_hex,
+                                nh_before,
+                                n
+                            );
                             self.enqueue_tx(f, now, "DM_DATA");
                         }
                     }
@@ -1535,6 +1572,68 @@ impl<
                         );
                     }
                 }
+            }
+            "skd" => {
+                let Some(peer_id) = parse_hex_8(rest) else {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] usage: skd <peer16hex>"
+                    );
+                    return;
+                };
+                let mut frame = [0u8; LORA_MAX_FRAME_LEN];
+                match self
+                    .node
+                    .build_sender_key_dist_dm(0, peer_id, 3, true, false, now, &mut frame)
+                {
+                    Ok(n) => {
+                        if let Some(f) = frame.get(..n) {
+                            self.enqueue_tx(f, now, "SKD_DM");
+                            self.set_headline("SKD TX (DM)");
+                            self.set_last_msg(rest);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL ERR] skd={:?}",
+                            e
+                        );
+                    }
+                }
+            }
+            "rekey" => {
+                let mut new_key = [0u8; 32];
+                if self.rng.fill_bytes(&mut new_key).is_ok()
+                    && self.node.rotate_own_sender_key(0, new_key).is_ok()
+                {
+                    new_key.fill(0);
+                    self.set_headline("GROUP KEY ROTATED");
+                    self.set_last_msg("Run skd <peer> to distribute");
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL REKEY] grp=0 rotated=true (send 'skd <peer16hex>' over DM to distribute)"
+                    );
+                }
+            }
+            "routes" => {
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL ROUTES] active_next_hops={}",
+                    self.node.active_route_count(now)
+                );
+            }
+            "save_replay" => {
+                let ok = if self.storage_ok {
+                    self.node.save_replay_table(&mut self.storage).is_ok()
+                } else {
+                    false
+                };
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL REPLAY_SAVE] persisted={}",
+                    ok
+                );
             }
             "group" => {
                 let mut cbor = [0u8; 128];

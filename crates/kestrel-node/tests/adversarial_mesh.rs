@@ -900,3 +900,314 @@ fn deterministic_10k_fuzz_wire_cbor_kenc_ota_admin_bridge() {
         let _ = bridge.prepare_downlink(slice, iter * 10, &mut dl_out);
     }
 }
+
+#[test]
+#[allow(clippy::similar_names)]
+fn phase10_sender_key_dist_next_hop_rate_limit_and_persisted_replay() {
+    use kestrel_core::noise::DmSession;
+    use kestrel_core::wire::TRANSIT_FALLBACK_FLOOD;
+
+    fn pair_dm(
+        init_id: &NodeIdentity,
+        resp_id: &NodeIdentity,
+        init_eph: [u8; 32],
+        resp_eph: [u8; 32],
+    ) -> (DmSession, DmSession) {
+        let mut hs_i = NoiseHandshake::new(
+            init_id,
+            *resp_id.node_id(),
+            *resp_id.ed_pub(),
+            *resp_id.x_pub(),
+            true,
+            init_eph,
+            None,
+        )
+        .unwrap();
+        let mut hs_r = NoiseHandshake::new(
+            resp_id,
+            *init_id.node_id(),
+            *init_id.ed_pub(),
+            *init_id.x_pub(),
+            false,
+            resp_eph,
+            None,
+        )
+        .unwrap();
+        let mut m1 = [0u8; 160];
+        let mut m2 = [0u8; 160];
+        let mut pt = [0u8; 64];
+        let m1_len = hs_i.write_msg1(&[], &mut m1).unwrap();
+        hs_r.read_msg1(&m1[..m1_len], &mut pt).unwrap();
+        let (m2_len, s_resp) = hs_r.write_msg2(&[], &mut m2).unwrap();
+        let (_, s_init) = hs_i.read_msg2(&m2[..m2_len], &mut pt).unwrap();
+        (s_init, s_resp)
+    }
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let replay_dir = std::env::temp_dir().join(format!("kestrel_phase10_replay_{stamp}"));
+    let _ = std::fs::remove_dir_all(&replay_dir);
+    let mut store_bob = KencFileStorage::open(&replay_dir, [0x88; 32]).unwrap();
+
+    let alice_id = NodeIdentity::from_seeds([0xA1; 32], [0xA2; 32]).unwrap();
+    let bob_id = NodeIdentity::from_seeds([0xB1; 32], [0xB2; 32]).unwrap();
+    let carol_id = NodeIdentity::from_seeds([0xC1; 32], [0xC2; 32]).unwrap();
+    let relay_id = NodeIdentity::from_seeds([0xD1; 32], [0xD2; 32]).unwrap();
+    let alt_relay_id = NodeIdentity::from_seeds([0xE1; 32], [0xE2; 32]).unwrap();
+
+    let mut alice = KestrelNode::<16, 8, 2>::new(alice_id, NodeRole::Client, 1, 1000).unwrap();
+    let mut bob =
+        KestrelNode::<16, 8, 2>::boot_with_storage(bob_id, NodeRole::Client, 1000, &mut store_bob)
+            .unwrap();
+    let mut carol = KestrelNode::<16, 8, 2>::new(carol_id, NodeRole::Client, 1, 1000).unwrap();
+    let mut relay =
+        KestrelNode::<16, 8, 2>::new(relay_id, NodeRole::RouterBackbone, 1, 1000).unwrap();
+    let mut alt_relay =
+        KestrelNode::<16, 8, 2>::new(alt_relay_id, NodeRole::RouterBackbone, 1, 1000).unwrap();
+
+    // Exchange beacons so Alice, Bob, and Carol trust each other's Ed25519 keys
+    let mut frame = [0u8; 255];
+    let mut pt = [0u8; 255];
+    let mut ack = [0u8; 255];
+    let mut rly = [0u8; 255];
+    let nb = alice.send_beacon(&[], 3, false, &mut frame).unwrap();
+    let _ = bob.on_rx_frame(&frame[..nb], 8.0, 100, &mut pt, &mut ack, &mut rly);
+    let _ = carol.on_rx_frame(&frame[..nb], 8.0, 100, &mut pt, &mut ack, &mut rly);
+
+    // Pair Alice <-> Bob and Alice <-> Carol over Noise_IK
+    let (s_ab, s_ba) = pair_dm(alice.identity(), bob.identity(), [0x11; 32], [0x22; 32]);
+    let (s_ac, s_ca) = pair_dm(alice.identity(), carol.identity(), [0x33; 32], [0x44; 32]);
+    alice
+        .install_dm_session(*bob.identity().node_id(), s_ab)
+        .unwrap();
+    bob.install_dm_session(*alice.identity().node_id(), s_ba)
+        .unwrap();
+    alice
+        .install_dm_session(*carol.identity().node_id(), s_ac)
+        .unwrap();
+    carol
+        .install_dm_session(*alice.identity().node_id(), s_ca)
+        .unwrap();
+
+    // Install Mode A group on all three nodes WITHOUT pre-sharing Alice's sender chain key
+    let gid = [0x99; 32];
+    let mut ga: GroupChannel<16> =
+        GroupChannel::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    ga.set_sender_chain(*alice.identity().node_id(), [0x51; 32])
+        .unwrap();
+    alice.install_group(ga).unwrap();
+    bob.install_group(GroupChannel::new(gid, GroupMode::SignedSenderKeys, None).unwrap())
+        .unwrap();
+    carol
+        .install_group(GroupChannel::new(gid, GroupMode::SignedSenderKeys, None).unwrap())
+        .unwrap();
+
+    // 1. Alice distributes Mode A SenderKeyDist over authenticated DM (relayed via `relay`) to Bob & Carol
+    let skd_b_len = alice
+        .build_sender_key_dist_dm(
+            0,
+            *bob.identity().node_id(),
+            3,
+            true,
+            false,
+            1_000,
+            &mut frame,
+        )
+        .unwrap();
+    let r_rep = relay.on_rx_frame(&frame[..skd_b_len], 5.0, 1_010, &mut pt, &mut ack, &mut rly);
+    assert!(r_rep.relay_len > 0);
+    let mut rly_copy = [0u8; 255];
+    rly_copy[..r_rep.relay_len].copy_from_slice(&rly[..r_rep.relay_len]);
+
+    let b_rep = bob.on_rx_frame(
+        &rly_copy[..r_rep.relay_len],
+        5.0,
+        1_020,
+        &mut pt,
+        &mut ack,
+        &mut rly,
+    );
+    assert_eq!(
+        b_rep.event,
+        RxEvent::SenderKeyInstalled {
+            group_idx: 0,
+            src_id: *alice.identity().node_id(),
+            sender_epoch: 1,
+        }
+    );
+    assert!(b_rep.ack_len > 0);
+
+    // Relay forwards Bob's authenticated ACK_RECEIPT back to Alice -> Alice learns NextHopTable!
+    let mut ack_copy = [0u8; 255];
+    ack_copy[..b_rep.ack_len].copy_from_slice(&ack[..b_rep.ack_len]);
+    let r_ack = relay.on_rx_frame(
+        &ack_copy[..b_rep.ack_len],
+        5.0,
+        1_030,
+        &mut pt,
+        &mut ack,
+        &mut rly,
+    );
+    assert!(r_ack.relay_len > 0);
+    rly_copy[..r_ack.relay_len].copy_from_slice(&rly[..r_ack.relay_len]);
+    let a_ack = alice.on_rx_frame(
+        &rly_copy[..r_ack.relay_len],
+        5.0,
+        1_040,
+        &mut pt,
+        &mut ack,
+        &mut rly,
+    );
+    assert!(matches!(a_ack.event, RxEvent::AckVerified(_)));
+    let relay_handle = node_handle(relay.identity().node_id());
+    assert_eq!(
+        alice.next_hop_for(*bob.identity().node_id(), 1_050),
+        Some(relay_handle)
+    );
+
+    // Also distribute initial sender key to Carol
+    let skd_c_len = alice
+        .build_sender_key_dist_dm(
+            0,
+            *carol.identity().node_id(),
+            3,
+            false,
+            false,
+            1_060,
+            &mut frame,
+        )
+        .unwrap();
+    let c_rep = carol.on_rx_frame(&frame[..skd_c_len], 5.0, 1_070, &mut pt, &mut ack, &mut rly);
+    assert!(matches!(c_rep.event, RxEvent::SenderKeyInstalled { .. }));
+
+    // Both Bob and Carol decrypt Alice's Mode A GroupData
+    let text1 = text_cbor("before-revoke");
+    let g1_len = alice.send_group(0, &text1, 3, false, &mut frame).unwrap();
+    let bg1 = bob.on_rx_frame(&frame[..g1_len], 6.0, 1_100, &mut pt, &mut ack, &mut rly);
+    assert!(matches!(
+        bg1.event,
+        RxEvent::GroupDelivered {
+            individually_signed: true,
+            ..
+        }
+    ));
+    let cg1 = carol.on_rx_frame(&frame[..g1_len], 6.0, 1_100, &mut pt, &mut ack, &mut rly);
+    assert!(matches!(
+        cg1.event,
+        RxEvent::GroupDelivered {
+            individually_signed: true,
+            ..
+        }
+    ));
+
+    // 2. Member revocation: Alice rotates sender chain key & distributes ONLY to Bob (NOT Carol)
+    alice.rotate_own_sender_key(0, [0x77; 32]).unwrap();
+    let skd_b2 = alice
+        .build_sender_key_dist_dm(
+            0,
+            *bob.identity().node_id(),
+            3,
+            false,
+            false,
+            1_200,
+            &mut frame,
+        )
+        .unwrap();
+    // Verify Alice's DM used the ACK-learned directed next_hop!
+    let skd_hdr = FrameHeader::decode(&frame[..skd_b2], 255).unwrap();
+    assert_eq!(skd_hdr.next_hop, relay_handle);
+    // Unrelated alt_relay MUST NOT flood a frame directed to `relay_handle`!
+    let r2_drop = alt_relay.on_rx_frame(&frame[..skd_b2], 5.0, 1_205, &mut pt, &mut ack, &mut rly);
+    assert_eq!(r2_drop.relay_len, 0);
+
+    let b_skd2 = bob.on_rx_frame(&frame[..skd_b2], 6.0, 1_210, &mut pt, &mut ack, &mut rly);
+    assert!(matches!(b_skd2.event, RxEvent::SenderKeyInstalled { .. }));
+
+    // Alice sends post-revocation Mode A group message -> Bob decrypts, revoked Carol FAILS!
+    let text2 = text_cbor("post-revoke");
+    let g2_len = alice.send_group(0, &text2, 3, false, &mut frame).unwrap();
+    let bg2 = bob.on_rx_frame(&frame[..g2_len], 6.0, 1_220, &mut pt, &mut ack, &mut rly);
+    assert!(matches!(
+        bg2.event,
+        RxEvent::GroupDelivered {
+            individually_signed: true,
+            ..
+        }
+    ));
+    let cg2 = carol.on_rx_frame(&frame[..g2_len], 6.0, 1_220, &mut pt, &mut ack, &mut rly);
+    assert_eq!(cg2.event, RxEvent::Dropped(DropReason::AuthFailed));
+
+    // 3. 2-failure directed route fallback sets TRANSIT_FALLBACK_FLOOD so alt_relay forwards
+    assert!(!alice.record_directed_failure(*bob.identity().node_id()));
+    assert!(alice.record_directed_failure(*bob.identity().node_id()));
+    assert_eq!(alice.next_hop_for(*bob.identity().node_id(), 1_250), None);
+    let fb_len = alice
+        .send_dm_directed(
+            *bob.identity().node_id(),
+            &text_cbor("fallback-flood"),
+            3,
+            false,
+            false,
+            None,
+            1_260,
+            true,
+            &mut frame,
+        )
+        .unwrap();
+    let fb_hdr = FrameHeader::decode(&frame[..fb_len], 255).unwrap();
+    assert_eq!(fb_hdr.next_hop, 0);
+    assert_ne!(fb_hdr.transit_flags & TRANSIT_FALLBACK_FLOOD, 0);
+    let r2_fwd = alt_relay.on_rx_frame(&frame[..fb_len], 5.0, 1_270, &mut pt, &mut ack, &mut rly);
+    assert!(r2_fwd.relay_len > 0);
+
+    // 4. Opaque relay per-source rate limit caps flooding source at 4 frames / 10s
+    let mut flood_ok = 0usize;
+    for s in 1u32..=6 {
+        let m = text_cbor("flood");
+        let n = alice.send_group(0, &m, 3, false, &mut frame).unwrap();
+        let rep = alt_relay.on_rx_frame(
+            &frame[..n],
+            5.0,
+            2_000 + u64::from(s) * 10,
+            &mut pt,
+            &mut ack,
+            &mut rly,
+        );
+        if rep.relay_len > 0 {
+            flood_ok += 1;
+        }
+    }
+    // alt_relay already forwarded 1 frame from Alice at t=1270, so only 3 more fit in the 10s window (4 total)
+    assert_eq!(flood_ok, 3);
+
+    // 5. Persisted AuthReplayTable in KENC v1 rejects pre-reboot replays after Bob reboots!
+    bob.save_replay_table(&mut store_bob).unwrap();
+    let bob_id_reboot = NodeIdentity::from_seeds([0xB1; 32], [0xB2; 32]).unwrap();
+    let mut bob_rebooted = KestrelNode::<16, 8, 2>::boot_with_storage(
+        bob_id_reboot,
+        NodeRole::Client,
+        1000,
+        &mut store_bob,
+    )
+    .unwrap();
+    assert_eq!(bob_rebooted.epoch(), 2);
+    // Replaying Alice's pre-reboot beacon (epoch=1, seq=1) after Bob rebooted MUST be dropped as Replay!
+    let mut old_beacon = [0u8; 255];
+    let ob_len = alice
+        .identity()
+        .build_beacon(1, 1, &[], 3, false, &mut old_beacon)
+        .unwrap();
+    let b_old = bob_rebooted.on_rx_frame(
+        &old_beacon[..ob_len],
+        6.0,
+        5_010,
+        &mut pt,
+        &mut ack,
+        &mut rly,
+    );
+    assert_eq!(b_old.event, RxEvent::Dropped(DropReason::Replay));
+
+    let _ = std::fs::remove_dir_all(&replay_dir);
+}

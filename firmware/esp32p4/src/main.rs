@@ -331,24 +331,6 @@ fn main() -> ! {
         false
     };
 
-    let (am_display, dsi_status) = if has_gt9895_0x5d && psram_ok {
-        // SAFETY: PSRAM is exclusively owned here and verified >= 2 * FB_ALIGNED_STRIDE inside init().
-        match unsafe {
-            display::Rm69a10Display::init(
-                peripherals.MIPI_DSI,
-                peripherals.VDMA_CH0,
-                psram_ptr,
-                psram_len,
-                rom_delay_ms,
-            )
-        } {
-            Ok(d) => (d, "ok"),
-            Err(e) => (display::Rm69a10Display::disabled(), e),
-        }
-    } else {
-        (display::Rm69a10Display::disabled(), "skipped")
-    };
-
     {
         use core::fmt::Write as _;
         struct UartFmt<'a, 'b>(&'a mut EspUartConsole<'b>);
@@ -360,13 +342,12 @@ fn main() -> ! {
         }
         let _ = writeln!(
             UartFmt(&mut console),
-            "[KESTREL P4 PROBE] panel={} i2c_0x5d={} i2c_0x68={} psram_mb={} psram_ok={} dsi={}",
+            "[KESTREL P4 PROBE] panel={} i2c_0x5d={} i2c_0x68={} psram_mb={} psram_ok={}",
             panel_name,
             has_gt9895_0x5d,
             has_hi8561_0x68,
             psram_len / (1024 * 1024),
-            psram_ok,
-            dsi_status
+            psram_ok
         );
     }
 
@@ -412,6 +393,9 @@ fn main() -> ! {
         tx_timeout_ms: 8_000,
     };
 
+    // Open KENC flash and complete the boot-epoch NOR sector erase BEFORE starting
+    // MIPI-DSI VDMA scanout so the ~70 ms flash erase cannot stall DW-GDMA mid-scanline
+    // and introduce a permanent horizontal pixel-stream phase offset.
     let flash = EspRawFlash(FlashStorage::new(peripherals.FLASH));
     let storage = KencFlashStorage::open(
         flash,
@@ -431,9 +415,31 @@ fn main() -> ! {
         rng,
         clock,
         led,
-        am_display,
+        display::Rm69a10Display::disabled(),
         storage,
     );
+
+    // Start 2-lane 1000 Mbps Non-Burst MIPI-DSI AMOLED scanout after KENC flash boot completes.
+    let am_display = if has_gt9895_0x5d && psram_ok {
+        // SAFETY: PSRAM is exclusively owned here and verified >= 2 * FB_ALIGNED_STRIDE inside init().
+        match unsafe {
+            display::Rm69a10Display::init(
+                peripherals.MIPI_DSI,
+                peripherals.VDMA_CH0,
+                psram_ptr,
+                psram_len,
+                rom_delay_ms,
+            )
+        } {
+            Ok(d) => d,
+            Err(_) => display::Rm69a10Display::disabled(),
+        }
+    } else {
+        display::Rm69a10Display::disabled()
+    };
+    *app.display_mut() = am_display;
+    app.set_brightness_pct(100);
+    app.poll();
 
     const BRIGHTNESS_STEPS: [(u8, u8); 3] = [(100, 0xFF), (55, 0x8C), (20, 0x34)];
     let mut brightness_idx: usize = 0;

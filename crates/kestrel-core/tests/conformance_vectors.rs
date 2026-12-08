@@ -697,6 +697,36 @@ fn vec_05_sender_key_groups() {
         &pt[..res_ok.plaintext_len],
         encode_text_cbor("in-window").as_slice()
     );
+
+    // RFC-0003 §5.1 SenderKeyDist (app_port = 3) Deterministic CBOR round-trip & validation
+    let dist = kestrel_core::group::SenderKeyDist {
+        group_id: gid,
+        sender_epoch: 42,
+        chain_key: chain,
+        chain_seq: 7,
+    };
+    let mut dist_buf = [0u8; kestrel_core::group::MAX_SENDER_KEY_DIST_CBOR_LEN];
+    let dist_len = dist.encode_cbor(&mut dist_buf).unwrap();
+    let decoded = kestrel_core::group::SenderKeyDist::decode_cbor(&dist_buf[..dist_len]).unwrap();
+    assert_eq!(decoded.group_id, gid);
+    assert_eq!(decoded.sender_epoch, 42);
+    assert_eq!(decoded.chain_key, chain);
+    assert_eq!(decoded.chain_seq, 7);
+    let bad_dist = kestrel_core::group::SenderKeyDist {
+        group_id: gid,
+        sender_epoch: 0,
+        chain_key: chain,
+        chain_seq: 1,
+    };
+    assert_eq!(
+        bad_dist.encode_cbor(&mut dist_buf),
+        Err(CryptoError::InvalidMetadata)
+    );
+    // SenderKeyDist (app_port = 3) MUST be rejected inside GROUP_DATA
+    assert_eq!(
+        rtx.encrypt_group(&alice, 1, seq, &dist_buf[..dist_len], 3, false, &mut out),
+        Err(CryptoError::DmOnlyPortForbiddenInGroup)
+    );
 }
 
 #[test]

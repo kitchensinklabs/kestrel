@@ -77,3 +77,21 @@ All three hardware nodes were upgraded with `KencFlashStorage` (crash-safe A/B p
    - Live 3-board RF testing revealed that a single dropped LoRa `GROUP_DATA` frame (half-duplex collision) or a routine same-epoch re-beacon could desynchronize a peer's Mode A sender chain key.
    - Added `MAX_SENDER_RATCHET_SKIP = 32` bounded forward lookahead inside `GroupChannel::decrypt_group` — executed strictly *after* Ed25519 signature verification (zero unauthenticated DoS surface, strict forward secrecy preserved, no chain mutation on failure) — plus epoch-bound peer chain tracking and widened boot-beacon jitter in `kestrel-bench-app`.
    - Live 3-board RF verification confirmed automatic 1-step ratchet recovery across a missed `GROUP_DATA` frame (`T3-S3 -> P4 & T-Deck`, `mode=A-Ed25519`, RSSI `-22` to `-31 dBm`, SNR `+10.50 dB`) and full 3-board Mode A delivery (`T-Deck -> P4 & T3-S3`).
+
+---
+
+## Phase 10: Zero-Trust `SenderKeyDist`, ACK-Learned `NextHopTable`, DoS Limiters & `KENC` Replay Persistence
+
+1. **T-Display-P4 Boot-Order & Underrun Phase Lock (`firmware/esp32p4`):**
+   - Moved `KENC` flash open & boot-epoch NOR sector erase *ahead* of `Rm69a10Display::init()`, started `DsiDpi` directly in Non-Burst Sync Pulses (`vid_mode_type = 0`), set `fifo_underrun_discard_vcnt = 0`, and added automatic `DSI_BRG` + VDMA stream phase resynchronization on underrun inside `DsiDpi::commit()`, eliminating horizontal pixel-stream wraparound permanently (including across runtime `KENC` flash writes).
+2. **Production RFC-0003 §5.1 Mode A `SenderKeyDist` (`app_port = 3`) & Member Revocation:**
+   - Implemented Deterministic CBOR `SenderKeyDist` in `kestrel-core::group` and C11 FFI (`kestrel_encode_sender_key_dist` / `kestrel_decode_sender_key_dist`, passing `cc -std=c11 -Wall -Wextra -Werror`), with automatic DM-only installation (`RxEvent::SenderKeyInstalled`) and hardware-TRNG rotation (`rotate_own_sender_key`) in `kestrel-node`.
+   - **Live 3-Board RF Proof (`906.875 MHz`, SF9, BW 250 kHz):**
+     - `T-Display-P4` (RISC-V) ↔ `T3-S3` (Xtensa) established `Noise_IK` DM with matching **`SAS = 901318`**.
+     - `T-Display-P4` ran hardware-TRNG `rekey` and distributed its fresh Mode A chain key **only** to `T3-S3` over a 2-hop blind-relayed `SKD_DM` (`124 B`) through `T-Deck` -> `T3-S3` logged `[KESTREL SKD_RX] from=cbff8051a73113ec grp=0 sender_epoch=77 hops=1` and returned an authenticated `ACK_RECEIPT` (`52 B`).
+     - Post-rekey Mode A `GROUP_DATA` (`136 B`, `"Phase 10 rekey verified!"`) was decrypted and Ed25519-verified by `T3-S3` (`mode=A-Ed25519`, `-26 dBm / +10.75 dB`), while revoked `T-Deck` dropped decryption with `reason=AuthFailed` (still blindly relaying ciphertext).
+3. **Authenticated `NextHopTable` (`RFC-0004 §2.3`) & DoS Rate Limiters (`RFC-0004 §2.2`, `RFC-0003 §3.1`):**
+   - Upon verifying `T3-S3`'s relayed `ACK_RECEIPT`, `T-Display-P4` learned `T-Deck`'s 16-bit handle **`0xefe1`** in `NextHopTable` (`active_next_hops=1`) and transmitted its subsequent 2-hop DM directed (`[KESTREL DM_TX] to=2be498e8d701046d next_hop=0xefe1 len=72`), decrypted by `T3-S3` (`hops=1`, `"Directed via NextHop!"`).
+   - Added fixed-size zero-heap `OpaqueRelayLimiter` (4/10s per-source, 20/10s global) inside relay admission and `HandshakeRateLimiter` (4/s global, 1/10s per unknown source) on `DM_HANDSHAKE`.
+4. **Persisted `AuthReplayTable` in `KENC` v1 Flash (`RFC-0004 §1`):**
+   - Implemented panic-free `save_replay_table` / `load_replay_table` (`replay_tbl.bin` inside `KENC` v1 AEAD storage), automatically restored inside `KestrelNode::boot_with_storage` and live-verified on ESP32-P4 (`[KESTREL REPLAY_SAVE] persisted=true`).

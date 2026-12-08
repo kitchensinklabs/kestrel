@@ -33,6 +33,22 @@ impl ReplayWindow {
         }
     }
 
+    /// Restore a persisted replay window from `(max_epoch, max_seq, bitmap)` stored in `KENC` v1.
+    #[must_use]
+    pub const fn from_raw(max_epoch: u16, max_seq: u32, bitmap: u64) -> Self {
+        Self {
+            max_epoch,
+            max_seq,
+            bitmap,
+        }
+    }
+
+    /// Export `(max_epoch, max_seq, bitmap)` for crash-safe persistence inside `KENC` v1 storage.
+    #[must_use]
+    pub const fn raw_parts(&self) -> (u16, u32, u64) {
+        (self.max_epoch, self.max_seq, self.bitmap)
+    }
+
     /// Read-only check prior to AEAD/signature verification (never mutates state).
     #[must_use]
     pub const fn check(&self, epoch: u16, seq: u32) -> ReplayVerdict {

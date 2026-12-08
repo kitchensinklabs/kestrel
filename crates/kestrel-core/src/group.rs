@@ -7,7 +7,7 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::cbor::{validate_deterministic_cbor, CborReader};
+use crate::cbor::{validate_deterministic_cbor, CborReader, CborWriter};
 use crate::crypto::{
     aead_decrypt, aead_encrypt_in_place, derive_group_tag, hkdf_expand_32, CryptoError, KeyStore,
     NodeIdentity, APP_PORT_ADMIN, APP_PORT_SENDER_KEY_DIST,
@@ -95,6 +95,115 @@ fn check_group_allowed_port(cbor_payload: &[u8]) -> Result<(), CryptoError> {
     Ok(())
 }
 
+/// Maximum encoded length of a `SenderKeyDist` (`app_port = 3`) Deterministic CBOR payload.
+pub const MAX_SENDER_KEY_DIST_CBOR_LEN: usize = 96;
+
+/// RFC-0003 §5.1 Mode A Sender Key Distribution payload (`app_port = 3`, DM-only).
+///
+/// Carried strictly inside an authenticated, forward-secret `DM_DATA` frame —
+/// never permitted inside `GROUP_DATA` (`check_group_allowed_port` rejects `app_port = 3`).
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct SenderKeyDist {
+    /// 256-bit group identifier.
+    #[zeroize(skip)]
+    pub group_id: [u8; 32],
+    /// Sender's monotonic boot epoch when this chain key was generated (`>= 1`).
+    #[zeroize(skip)]
+    pub sender_epoch: u16,
+    /// 256-bit Mode A sender chain key.
+    pub chain_key: [u8; 32],
+    /// Current sender chain sequence number.
+    #[zeroize(skip)]
+    pub chain_seq: u32,
+}
+
+impl SenderKeyDist {
+    /// Encode as RFC-0002 §4 Deterministic CBOR (`{0: 3, 1: group_id, 2: sender_epoch, 3: chain_key, 4: chain_seq}`).
+    pub fn encode_cbor(&self, out: &mut [u8]) -> Result<usize, CryptoError> {
+        if self.sender_epoch == 0 || self.chain_key.iter().all(|&b| b == 0) {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let mut w = CborWriter::new(out);
+        w.write_map_header(5)
+            .map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(0).map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(APP_PORT_SENDER_KEY_DIST)
+            .map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(1).map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_bstr(&self.group_id)
+            .map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(2).map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(u64::from(self.sender_epoch))
+            .map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(3).map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_bstr(&self.chain_key)
+            .map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(4).map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(u64::from(self.chain_seq))
+            .map_err(|_| CryptoError::FrameTooLarge)?;
+        Ok(w.len())
+    }
+
+    /// Decode and strictly validate a Deterministic CBOR `SenderKeyDist` payload (`app_port = 3`).
+    pub fn decode_cbor(cbor: &[u8]) -> Result<Self, CryptoError> {
+        validate_deterministic_cbor(cbor).map_err(|_| CryptoError::InvalidMetadata)?;
+        if cbor.first().copied() != Some(0xA5) {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let rest = cbor.get(1..).ok_or(CryptoError::InvalidMetadata)?;
+        let mut r = CborReader::new(rest);
+
+        if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 0
+            || r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != APP_PORT_SENDER_KEY_DIST
+        {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 1 {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let gid_slice = r.read_bytes().map_err(|_| CryptoError::InvalidMetadata)?;
+        if gid_slice.len() != 32 {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let mut group_id = [0u8; 32];
+        group_id.copy_from_slice(gid_slice);
+
+        if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 2 {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let ep_u64 = r.read_uint().map_err(|_| CryptoError::InvalidMetadata)?;
+        let sender_epoch = u16::try_from(ep_u64).map_err(|_| CryptoError::InvalidMetadata)?;
+        if sender_epoch == 0 {
+            return Err(CryptoError::InvalidMetadata);
+        }
+
+        if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 3 {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let ck_slice = r.read_bytes().map_err(|_| CryptoError::InvalidMetadata)?;
+        if ck_slice.len() != 32 || ck_slice.iter().all(|&b| b == 0) {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let mut chain_key = [0u8; 32];
+        chain_key.copy_from_slice(ck_slice);
+
+        if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 4 {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let seq_u64 = r.read_uint().map_err(|_| CryptoError::InvalidMetadata)?;
+        let chain_seq = u32::try_from(seq_u64).map_err(|_| CryptoError::InvalidMetadata)?;
+
+        r.finish().map_err(|_| CryptoError::InvalidMetadata)?;
+
+        Ok(Self {
+            group_id,
+            sender_epoch,
+            chain_key,
+            chain_seq,
+        })
+    }
+}
+
 /// Decrypted group payload result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecryptedGroupFrame {
@@ -138,10 +247,43 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
         })
     }
 
+    /// Full 256-bit group identifier.
+    #[must_use]
+    pub const fn group_id(&self) -> &[u8; 32] {
+        &self.group_id
+    }
+
+    /// Configured authentication mode (Mode A `SignedSenderKeys` or Mode B `SymmetricGroup`).
+    #[must_use]
+    pub const fn mode(&self) -> GroupMode {
+        self.mode
+    }
+
     /// 32-bit wire routing tag for this group.
     #[must_use]
     pub const fn group_tag(&self) -> &[u8; 4] {
         &self.group_tag
+    }
+
+    /// Read a copy of an installed member's current 32-byte Sender Chain key.
+    #[must_use]
+    pub fn sender_chain(&self, sender_id: &[u8; 8]) -> Option<[u8; 32]> {
+        self.chains
+            .iter()
+            .find(|slot| slot.used && slot.sender_id == *sender_id)
+            .map(|slot| slot.chain_key)
+    }
+
+    /// Rotate a sender's chain key to a fresh high-entropy 32-byte secret (rejects all-zero key).
+    pub fn rotate_sender_chain(
+        &mut self,
+        sender_id: [u8; 8],
+        new_chain_key: [u8; 32],
+    ) -> Result<(), CryptoError> {
+        if new_chain_key.iter().all(|&b| b == 0) {
+            return Err(CryptoError::InvalidKeyLength);
+        }
+        self.set_sender_chain(sender_id, new_chain_key)
     }
 
     /// Install or update a member's 32-byte Sender Chain key.

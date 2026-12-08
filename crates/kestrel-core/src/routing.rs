@@ -365,6 +365,343 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
     }
 }
 
+/// RFC-0004 §2.3 learned route expiry TTL (30 minutes).
+pub const ROUTE_TTL_MS: u64 = 30 * 60 * 1000;
+/// RFC-0004 §2.3 maximum consecutive directed failures before clearing route & flooding.
+pub const ROUTE_MAX_FAILURES: u8 = 2;
+
+#[derive(Clone, Copy)]
+struct NextHopEntry {
+    used: bool,
+    dest_id: [u8; 8],
+    next_hop: u16,
+    learned_ms: u64,
+    failures: u8,
+}
+
+impl NextHopEntry {
+    const fn empty() -> Self {
+        Self {
+            used: false,
+            dest_id: [0u8; 8],
+            next_hop: 0,
+            learned_ms: 0,
+            failures: 0,
+        }
+    }
+}
+
+/// RFC-0004 §2.3 authenticated `NextHopTable` learned strictly from verified `ACK_RECEIPT`s
+/// or authenticated 1-hop `LINK_CONTROL` probes — never from unverified headers or broadcasts.
+#[derive(Clone)]
+pub struct NextHopTable<const CAP: usize> {
+    entries: [NextHopEntry; CAP],
+    ttl_ms: u64,
+}
+
+impl<const CAP: usize> NextHopTable<CAP> {
+    /// Create an empty `NextHopTable` with `ttl_ms` route expiry (default [`ROUTE_TTL_MS`]).
+    #[must_use]
+    pub const fn new(ttl_ms: u64) -> Self {
+        Self {
+            entries: [NextHopEntry::empty(); CAP],
+            ttl_ms,
+        }
+    }
+
+    /// Learn or refresh an authenticated next-hop 16-bit relay handle for `dest_id`.
+    /// Ignores `relay_handle == 0` (0-hop direct delivery).
+    pub fn learn(&mut self, dest_id: [u8; 8], relay_handle: u16, now_ms: u64) {
+        if relay_handle == 0 || CAP == 0 {
+            return;
+        }
+        for slot in &mut self.entries {
+            if slot.used && slot.dest_id == dest_id {
+                slot.next_hop = relay_handle;
+                slot.learned_ms = now_ms;
+                slot.failures = 0;
+                return;
+            }
+        }
+        for slot in &mut self.entries {
+            if !slot.used {
+                *slot = NextHopEntry {
+                    used: true,
+                    dest_id,
+                    next_hop: relay_handle,
+                    learned_ms: now_ms,
+                    failures: 0,
+                };
+                return;
+            }
+        }
+        // Evict oldest entry (LRU by learned_ms)
+        let mut oldest_idx = 0usize;
+        let mut oldest_ms = u64::MAX;
+        for (i, slot) in self.entries.iter().enumerate() {
+            if slot.learned_ms < oldest_ms {
+                oldest_ms = slot.learned_ms;
+                oldest_idx = i;
+            }
+        }
+        if let Some(slot) = self.entries.get_mut(oldest_idx) {
+            *slot = NextHopEntry {
+                used: true,
+                dest_id,
+                next_hop: relay_handle,
+                learned_ms: now_ms,
+                failures: 0,
+            };
+        }
+    }
+
+    /// Look up a fresh, healthy next-hop handle for `dest_id`.
+    #[must_use]
+    pub fn lookup(&self, dest_id: [u8; 8], now_ms: u64) -> Option<u16> {
+        for slot in &self.entries {
+            if slot.used && slot.dest_id == dest_id {
+                if slot.failures >= ROUTE_MAX_FAILURES {
+                    return None;
+                }
+                if now_ms.saturating_sub(slot.learned_ms) >= self.ttl_ms {
+                    return None;
+                }
+                return Some(slot.next_hop);
+            }
+        }
+        None
+    }
+
+    /// Record a directed delivery failure for `dest_id`.
+    /// Returns `true` when `failures` reaches [`ROUTE_MAX_FAILURES`] and the route is cleared
+    /// (signaling the caller to emit retry #3 as a managed flood with `TRANSIT_FALLBACK_FLOOD`).
+    pub fn record_failure(&mut self, dest_id: [u8; 8]) -> bool {
+        for slot in &mut self.entries {
+            if slot.used && slot.dest_id == dest_id {
+                slot.failures = slot.failures.saturating_add(1);
+                if slot.failures >= ROUTE_MAX_FAILURES {
+                    *slot = NextHopEntry::empty();
+                    return true;
+                }
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Clear any cached route for `dest_id`.
+    pub fn clear(&mut self, dest_id: [u8; 8]) {
+        for slot in &mut self.entries {
+            if slot.used && slot.dest_id == dest_id {
+                *slot = NextHopEntry::empty();
+                return;
+            }
+        }
+    }
+
+    /// Count currently valid, unexpired learned routes.
+    #[must_use]
+    pub fn active_count(&self, now_ms: u64) -> usize {
+        self.entries
+            .iter()
+            .filter(|s| {
+                s.used
+                    && s.failures < ROUTE_MAX_FAILURES
+                    && now_ms.saturating_sub(s.learned_ms) < self.ttl_ms
+            })
+            .count()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RateBucket {
+    used: bool,
+    src_id: [u8; 8],
+    window_start_ms: u64,
+    count: u16,
+}
+
+impl RateBucket {
+    const fn empty() -> Self {
+        Self {
+            used: false,
+            src_id: [0u8; 8],
+            window_start_ms: 0,
+            count: 0,
+        }
+    }
+}
+
+/// RFC-0004 §2.2 fixed-size per-source and global opaque/blind relay token bucket.
+///
+/// Default RFC parameters: max `4` frames / `10s` per `src_id`, max `20` frames / `10s` global.
+#[derive(Clone)]
+pub struct OpaqueRelayLimiter<const MAX_SOURCES: usize> {
+    window_ms: u64,
+    max_per_source: u16,
+    max_global: u16,
+    global_window_start_ms: u64,
+    global_count: u16,
+    sources: [RateBucket; MAX_SOURCES],
+}
+
+impl<const MAX_SOURCES: usize> OpaqueRelayLimiter<MAX_SOURCES> {
+    /// Construct a limiter with custom window and per-source / global caps.
+    #[must_use]
+    pub const fn new(window_ms: u64, max_per_source: u16, max_global: u16) -> Self {
+        Self {
+            window_ms,
+            max_per_source,
+            max_global,
+            global_window_start_ms: 0,
+            global_count: 0,
+            sources: [RateBucket::empty(); MAX_SOURCES],
+        }
+    }
+
+    /// Default RFC-0004 §2.2 limits: `4` opaque relays / `10s` per source, `20` / `10s` global.
+    #[must_use]
+    pub const fn rfc_default() -> Self {
+        Self::new(10_000, 4, 20)
+    }
+
+    /// Evaluate and consume 1 relay token for `src_id` at `now_ms`.
+    pub fn allow(&mut self, src_id: [u8; 8], now_ms: u64) -> bool {
+        if self.global_count == 0
+            || now_ms.saturating_sub(self.global_window_start_ms) >= self.window_ms
+        {
+            self.global_window_start_ms = now_ms;
+            self.global_count = 0;
+        }
+        if self.global_count >= self.max_global {
+            return false;
+        }
+        if MAX_SOURCES == 0 {
+            self.global_count = self.global_count.saturating_add(1);
+            return true;
+        }
+
+        // Look for existing source bucket
+        for slot in &mut self.sources {
+            if slot.used && slot.src_id == src_id {
+                if now_ms.saturating_sub(slot.window_start_ms) >= self.window_ms {
+                    slot.window_start_ms = now_ms;
+                    slot.count = 0;
+                }
+                if slot.count >= self.max_per_source {
+                    return false;
+                }
+                slot.count = slot.count.saturating_add(1);
+                self.global_count = self.global_count.saturating_add(1);
+                return true;
+            }
+        }
+
+        // Allocate empty slot or evict oldest window
+        let mut target_idx = 0usize;
+        let mut found_empty = false;
+        let mut oldest_ms = u64::MAX;
+        for (i, slot) in self.sources.iter().enumerate() {
+            if !slot.used {
+                target_idx = i;
+                found_empty = true;
+                break;
+            }
+            if slot.window_start_ms < oldest_ms {
+                oldest_ms = slot.window_start_ms;
+                target_idx = i;
+            }
+        }
+        let _ = found_empty;
+        if let Some(slot) = self.sources.get_mut(target_idx) {
+            *slot = RateBucket {
+                used: true,
+                src_id,
+                window_start_ms: now_ms,
+                count: 1,
+            };
+        }
+        self.global_count = self.global_count.saturating_add(1);
+        true
+    }
+}
+
+/// RFC-0003 §3.1 `DM_HANDSHAKE` X25519 DoS rate limiter.
+///
+/// Enforces max `4` handshakes/sec globally and max `1` per `10s` per unknown `src_id`.
+#[derive(Clone)]
+pub struct HandshakeRateLimiter<const MAX_SOURCES: usize> {
+    global_window_ms: u64,
+    max_global: u16,
+    unknown_src_window_ms: u64,
+    global_window_start_ms: u64,
+    global_count: u16,
+    unknown_sources: [RateBucket; MAX_SOURCES],
+}
+
+impl<const MAX_SOURCES: usize> HandshakeRateLimiter<MAX_SOURCES> {
+    /// Default RFC-0003 §3.1 limits: `4` handshakes / `1s` global, `1` / `10s` per unknown `src_id`.
+    #[must_use]
+    pub const fn rfc_default() -> Self {
+        Self {
+            global_window_ms: 1_000,
+            max_global: 4,
+            unknown_src_window_ms: 10_000,
+            global_window_start_ms: 0,
+            global_count: 0,
+            unknown_sources: [RateBucket::empty(); MAX_SOURCES],
+        }
+    }
+
+    /// Evaluate and consume 1 handshake admission token for `src_id`.
+    pub fn allow(&mut self, src_id: [u8; 8], is_known_peer: bool, now_ms: u64) -> bool {
+        if self.global_count == 0
+            || now_ms.saturating_sub(self.global_window_start_ms) >= self.global_window_ms
+        {
+            self.global_window_start_ms = now_ms;
+            self.global_count = 0;
+        }
+        if self.global_count >= self.max_global {
+            return false;
+        }
+        if !is_known_peer && MAX_SOURCES > 0 {
+            for slot in &mut self.unknown_sources {
+                if slot.used && slot.src_id == src_id {
+                    if now_ms.saturating_sub(slot.window_start_ms) < self.unknown_src_window_ms {
+                        return false;
+                    }
+                    slot.window_start_ms = now_ms;
+                    slot.count = 1;
+                    self.global_count = self.global_count.saturating_add(1);
+                    return true;
+                }
+            }
+            let mut target_idx = 0usize;
+            let mut oldest_ms = u64::MAX;
+            for (i, slot) in self.unknown_sources.iter().enumerate() {
+                if !slot.used {
+                    target_idx = i;
+                    break;
+                }
+                if slot.window_start_ms < oldest_ms {
+                    oldest_ms = slot.window_start_ms;
+                    target_idx = i;
+                }
+            }
+            if let Some(slot) = self.unknown_sources.get_mut(target_idx) {
+                *slot = RateBucket {
+                    used: true,
+                    src_id,
+                    window_start_ms: now_ms,
+                    count: 1,
+                };
+            }
+        }
+        self.global_count = self.global_count.saturating_add(1);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,5 +724,54 @@ mod tests {
         dc.record_tx(dc.relay_budget_ms);
         assert!(!dc.can_transmit(100, false));
         assert!(dc.can_transmit(100, true));
+    }
+
+    #[test]
+    fn next_hop_table_ttl_and_two_failure_fallback() {
+        let mut nh = NextHopTable::<4>::new(ROUTE_TTL_MS);
+        let dest = [0xAA; 8];
+        nh.learn(dest, 0, 1_000); // 0-hop direct ignored
+        assert_eq!(nh.lookup(dest, 1_000), None);
+        nh.learn(dest, 0x1234, 1_000);
+        assert_eq!(nh.lookup(dest, 2_000), Some(0x1234));
+        assert_eq!(nh.active_count(2_000), 1);
+        // Failure #1 keeps route; failure #2 clears route and requests FALLBACK_FLOOD
+        assert!(!nh.record_failure(dest));
+        assert_eq!(nh.lookup(dest, 2_000), Some(0x1234));
+        assert!(nh.record_failure(dest));
+        assert_eq!(nh.lookup(dest, 2_000), None);
+        // TTL expiration
+        nh.learn(dest, 0x5678, 10_000);
+        assert_eq!(nh.lookup(dest, 10_000 + ROUTE_TTL_MS - 1), Some(0x5678));
+        assert_eq!(nh.lookup(dest, 10_000 + ROUTE_TTL_MS), None);
+    }
+
+    #[test]
+    fn opaque_relay_and_handshake_limiters_bound_abuse() {
+        let mut rl = OpaqueRelayLimiter::<8>::rfc_default();
+        let src_a = [1u8; 8];
+        for _ in 0..4 {
+            assert!(rl.allow(src_a, 1_000));
+        }
+        // 5th packet from same source within 10s rejected
+        assert!(!rl.allow(src_a, 2_000));
+        // Distinct sources allowed up to global cap of 20
+        for s in 2u8..=5 {
+            for _ in 0..4 {
+                assert!(rl.allow([s; 8], 2_000));
+            }
+        }
+        assert!(!rl.allow([9u8; 8], 2_000)); // 21st global rejected
+                                             // Window resets cleanly after 10s
+        assert!(rl.allow(src_a, 12_000));
+
+        let mut hs = HandshakeRateLimiter::<8>::rfc_default();
+        assert!(hs.allow([0xBB; 8], false, 5_000));
+        assert!(!hs.allow([0xBB; 8], false, 5_050)); // unknown peer throttled for 10s
+        assert!(hs.allow([0xCC; 8], true, 5_100));
+        assert!(hs.allow([0xCC; 8], true, 5_200));
+        assert!(hs.allow([0xCC; 8], true, 5_300));
+        assert!(!hs.allow([0xDD; 8], true, 5_400)); // 5th within 1s global cap rejected
+        assert!(hs.allow([0xBB; 8], false, 16_000)); // both windows expired
     }
 }

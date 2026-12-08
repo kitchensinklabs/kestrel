@@ -12,19 +12,24 @@ pub mod admin;
 pub mod bridge;
 
 use kestrel_core::crypto::{verify_beacon, CryptoError, KeyStore, KeyStoreError, NodeIdentity};
-use kestrel_core::group::GroupChannel;
+use kestrel_core::group::{GroupChannel, GroupMode, SenderKeyDist, MAX_SENDER_KEY_DIST_CBOR_LEN};
 use kestrel_core::noise::{DmSession, VerifiedAck};
 use kestrel_core::replay::{ReplayVerdict, ReplayWindow};
 use kestrel_core::routing::{
     compute_ack_hop_budget, csma_rebroadcast_window, lora_airtime_ms, should_emit_error_or_ack,
-    DutyCycleTracker, NodeRole, RelaySeenRing, SlotWindow,
+    DutyCycleTracker, HandshakeRateLimiter, NextHopTable, NodeRole, OpaqueRelayLimiter,
+    RelaySeenRing, SlotWindow, ROUTE_TTL_MS,
 };
 use kestrel_core::wire::{
     node_handle, FrameHeader, FrameType, WireError, HEADER_LEN, LORA_MAX_FRAME_LEN,
+    TRANSIT_FALLBACK_FLOOD,
 };
 use kestrel_hal::{SecureStorage, StorageError};
 
 const EPOCH_STORAGE_KEY: &str = "node_epoch.bin";
+const REPLAY_STORAGE_KEY: &str = "replay_tbl.bin";
+const REPLAY_BLOB_MAGIC: [u8; 4] = *b"KRPL";
+const REPLAY_ENTRY_BYTES: usize = 22;
 
 /// Node operation error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +66,15 @@ pub enum RxEvent {
         src_id: [u8; 8],
         /// Decrypted CBOR byte length written into `pt_out`.
         plaintext_len: usize,
+    },
+    /// Mode A `SenderKeyDist` (`app_port = 3`) received over forward-secret DM and auto-installed.
+    SenderKeyInstalled {
+        /// Installed group slot index.
+        group_idx: usize,
+        /// Originator 64-bit `NodeId` whose Mode A sender chain was updated.
+        src_id: [u8; 8],
+        /// Sender boot epoch bound to the distributed chain key.
+        sender_epoch: u16,
     },
     /// Decrypted & replay-verified `GROUP_DATA`.
     GroupDelivered {
@@ -160,6 +174,9 @@ pub struct KestrelNode<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const 
     keystore: KeyStore<MAX_PEERS, MAX_PEERS>,
     replay: [ReplaySlot; MAX_PEERS],
     relay_ring: RelaySeenRing<64>,
+    next_hops: NextHopTable<MAX_PEERS>,
+    opaque_limiter: OpaqueRelayLimiter<MAX_PEERS>,
+    hs_limiter: HandshakeRateLimiter<MAX_PEERS>,
     outbound: [OutboundEcho; 32],
     outbound_cursor: usize,
     sessions: [Option<([u8; 8], DmSession)>; MAX_SESSIONS],
@@ -190,6 +207,9 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             keystore: KeyStore::new(),
             replay: [ReplaySlot::empty(); MAX_PEERS],
             relay_ring: RelaySeenRing::new(600_000),
+            next_hops: NextHopTable::new(ROUTE_TTL_MS),
+            opaque_limiter: OpaqueRelayLimiter::rfc_default(),
+            hs_limiter: HandshakeRateLimiter::rfc_default(),
             outbound: [OutboundEcho::empty(); 32],
             outbound_cursor: 0,
             sessions: [const { None }; MAX_SESSIONS],
@@ -219,7 +239,122 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         storage
             .write(EPOCH_STORAGE_KEY, &next_epoch.to_le_bytes())
             .map_err(NodeError::Storage)?;
-        Self::new(identity, role, next_epoch, max_hourly_duty_permille)
+        let mut node = Self::new(identity, role, next_epoch, max_hourly_duty_permille)?;
+        match node.load_replay_table(storage) {
+            Ok(_) | Err(NodeError::Storage(StorageError::NotFound)) => {}
+            Err(e) => return Err(e),
+        }
+        Ok(node)
+    }
+
+    /// Persist `AuthReplayTable` peer `(max_epoch, max_seq, bitmap)` entries into `KENC` v1 storage
+    /// so pre-reboot replay protection survives power cycles (`RFC-0004 §1`).
+    pub fn save_replay_table<S: SecureStorage>(&self, storage: &mut S) -> Result<(), NodeError> {
+        // Cap serialized peers to 64 (1,414 bytes, safely within a 4 KiB flash slot).
+        let mut buf = [0u8; 6 + 64 * REPLAY_ENTRY_BYTES];
+        if let Some(hdr) = buf.get_mut(0..4) {
+            hdr.copy_from_slice(&REPLAY_BLOB_MAGIC);
+        }
+        let mut count: u16 = 0;
+        let mut offset = 6usize;
+        for slot in &self.replay {
+            if !slot.used {
+                continue;
+            }
+            if usize::from(count) >= 64 || offset + REPLAY_ENTRY_BYTES > buf.len() {
+                break;
+            }
+            let (ep, seq, bm) = slot.window.raw_parts();
+            if ep == 0 {
+                continue;
+            }
+            if let Some(entry) = buf.get_mut(offset..offset + REPLAY_ENTRY_BYTES) {
+                if let Some(s) = entry.get_mut(0..8) {
+                    s.copy_from_slice(&slot.peer_id);
+                }
+                if let Some(s) = entry.get_mut(8..10) {
+                    s.copy_from_slice(&ep.to_le_bytes());
+                }
+                if let Some(s) = entry.get_mut(10..14) {
+                    s.copy_from_slice(&seq.to_le_bytes());
+                }
+                if let Some(s) = entry.get_mut(14..22) {
+                    s.copy_from_slice(&bm.to_le_bytes());
+                }
+            }
+            offset += REPLAY_ENTRY_BYTES;
+            count = count.saturating_add(1);
+        }
+        if let Some(cnt) = buf.get_mut(4..6) {
+            cnt.copy_from_slice(&count.to_le_bytes());
+        }
+        storage
+            .write(REPLAY_STORAGE_KEY, buf.get(..offset).unwrap_or(&[]))
+            .map_err(NodeError::Storage)
+    }
+
+    /// Restore persisted `AuthReplayTable` peer entries from `KENC` v1 storage (`RFC-0004 §1`).
+    pub fn load_replay_table<S: SecureStorage>(
+        &mut self,
+        storage: &mut S,
+    ) -> Result<usize, NodeError> {
+        let mut buf = [0u8; 6 + 64 * REPLAY_ENTRY_BYTES];
+        let n = storage
+            .read(REPLAY_STORAGE_KEY, &mut buf)
+            .map_err(NodeError::Storage)?;
+        if n < 6 || buf.get(0..4) != Some(&REPLAY_BLOB_MAGIC[..]) {
+            return Err(NodeError::Storage(StorageError::Corrupt));
+        }
+        let count_bytes: [u8; 2] = buf
+            .get(4..6)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+        let count = usize::from(u16::from_le_bytes(count_bytes));
+        let expected_len = 6 + count * REPLAY_ENTRY_BYTES;
+        if n != expected_len || count > 64 {
+            return Err(NodeError::Storage(StorageError::Corrupt));
+        }
+        let mut restored = 0usize;
+        for i in 0..count {
+            let base = 6 + i * REPLAY_ENTRY_BYTES;
+            let entry = buf
+                .get(base..base + REPLAY_ENTRY_BYTES)
+                .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+            let peer_id: [u8; 8] = entry
+                .get(0..8)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+            let ep_b: [u8; 2] = entry
+                .get(8..10)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+            let seq_b: [u8; 4] = entry
+                .get(10..14)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+            let bm_b: [u8; 8] = entry
+                .get(14..22)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+            let ep = u16::from_le_bytes(ep_b);
+            let seq = u32::from_le_bytes(seq_b);
+            let bm = u64::from_le_bytes(bm_b);
+            if ep == 0 {
+                continue;
+            }
+            for slot in &mut self.replay {
+                if !slot.used || slot.peer_id == peer_id {
+                    *slot = ReplaySlot {
+                        used: true,
+                        peer_id,
+                        window: ReplayWindow::from_raw(ep, seq, bm),
+                    };
+                    restored += 1;
+                    break;
+                }
+            }
+        }
+        Ok(restored)
     }
 
     /// Current node forwarding role.
@@ -265,6 +400,30 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
     #[must_use]
     pub const fn duty_cycle(&self) -> &DutyCycleTracker {
         &self.duty_cycle
+    }
+
+    /// Look up an authenticated ACK-learned 16-bit next-hop handle for `dest_id`.
+    #[must_use]
+    pub fn next_hop_for(&self, dest_id: [u8; 8], now_ms: u64) -> Option<u16> {
+        self.next_hops.lookup(dest_id, now_ms)
+    }
+
+    /// Record a directed delivery failure for `dest_id`. Returns `true` when the route
+    /// hits `ROUTE_MAX_FAILURES` and is cleared so the caller should send a `FALLBACK_FLOOD`.
+    pub fn record_directed_failure(&mut self, dest_id: [u8; 8]) -> bool {
+        self.next_hops.record_failure(dest_id)
+    }
+
+    /// Count active, unexpired learned routes in `NextHopTable`.
+    #[must_use]
+    pub fn active_route_count(&self, now_ms: u64) -> usize {
+        self.next_hops.active_count(now_ms)
+    }
+
+    /// RFC-0003 §3.1 `DM_HANDSHAKE` X25519 DoS rate-limit gate.
+    pub fn allow_handshake(&mut self, src_id: [u8; 8], now_ms: u64) -> bool {
+        let is_known = self.keystore.get(&src_id).is_some();
+        self.hs_limiter.allow(src_id, is_known, now_ms)
     }
 
     /// Install an established `DmSession` for `peer_id`.
@@ -434,8 +593,42 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         new_dh_priv: Option<[u8; 32]>,
         out: &mut [u8],
     ) -> Result<usize, NodeError> {
+        self.send_dm_directed(
+            peer_id,
+            payload_cbor,
+            hop_start,
+            want_ack,
+            ok_to_bridge,
+            new_dh_priv,
+            0,
+            false,
+            out,
+        )
+    }
+
+    /// Encrypt and record a forward-secret `DM_DATA` frame, populating the mutable `next_hop`
+    /// field from `NextHopTable` when a fresh ACK-learned route exists (`RFC-0004 §2.3`),
+    /// or marking `TRANSIT_FALLBACK_FLOOD` when `force_fallback_flood == true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_dm_directed(
+        &mut self,
+        peer_id: [u8; 8],
+        payload_cbor: &[u8],
+        hop_start: u8,
+        want_ack: bool,
+        ok_to_bridge: bool,
+        new_dh_priv: Option<[u8; 32]>,
+        now_ms: u64,
+        force_fallback_flood: bool,
+        out: &mut [u8],
+    ) -> Result<usize, NodeError> {
         let seq = self.alloc_seq()?;
         let epoch = self.epoch;
+        let learned_nh = if !force_fallback_flood && now_ms > 0 {
+            self.next_hops.lookup(peer_id, now_ms)
+        } else {
+            None
+        };
         let sess = self
             .sessions
             .iter_mut()
@@ -455,11 +648,95 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 out,
             )
             .map_err(NodeError::Crypto)?;
+        // Mutate ONLY the mutable routing prefix (bytes 1..4, outside AEAD AAD).
+        if force_fallback_flood {
+            if let Some(tf) = out.get_mut(1) {
+                *tf |= TRANSIT_FALLBACK_FLOOD;
+            }
+            if let Some(nh_slice) = out.get_mut(2..4) {
+                nh_slice.copy_from_slice(&0u16.to_le_bytes());
+            }
+        } else if let Some(nh) = learned_nh {
+            if let Some(nh_slice) = out.get_mut(2..4) {
+                nh_slice.copy_from_slice(&nh.to_le_bytes());
+            }
+        }
         self.check_and_record_local_tx(n)?;
         if let Some(frame) = out.get(..n) {
             self.record_outbound(epoch, seq, frame);
         }
         Ok(n)
+    }
+
+    /// Rotate this node's Mode A sender chain key for `group_idx` (member revocation / PCS).
+    /// Callers should follow by sending [`Self::build_sender_key_dist_dm`] to each authorized peer.
+    pub fn rotate_own_sender_key(
+        &mut self,
+        group_idx: usize,
+        new_chain_key: [u8; 32],
+    ) -> Result<(), NodeError> {
+        let own_id = *self.identity.node_id();
+        let grp = self
+            .groups
+            .get_mut(group_idx)
+            .and_then(Option::as_mut)
+            .ok_or(NodeError::NotFound)?;
+        if grp.mode() != GroupMode::SignedSenderKeys {
+            return Err(NodeError::Crypto(CryptoError::GroupMismatch));
+        }
+        grp.rotate_sender_chain(own_id, new_chain_key)
+            .map_err(NodeError::Crypto)
+    }
+
+    /// Distribute this node's current Mode A Sender Chain key for `group_idx` to `peer_id`
+    /// strictly inside an authenticated, forward-secret `DM_DATA` frame (`RFC-0003 §5.1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_sender_key_dist_dm(
+        &mut self,
+        group_idx: usize,
+        peer_id: [u8; 8],
+        hop_start: u8,
+        want_ack: bool,
+        ok_to_bridge: bool,
+        now_ms: u64,
+        out: &mut [u8],
+    ) -> Result<usize, NodeError> {
+        let own_id = *self.identity.node_id();
+        let (group_id, chain_key) = {
+            let grp = self
+                .groups
+                .get(group_idx)
+                .and_then(Option::as_ref)
+                .ok_or(NodeError::NotFound)?;
+            if grp.mode() != GroupMode::SignedSenderKeys {
+                return Err(NodeError::Crypto(CryptoError::GroupMismatch));
+            }
+            let ck = grp
+                .sender_chain(&own_id)
+                .ok_or(NodeError::Crypto(CryptoError::MissingSenderChain))?;
+            (*grp.group_id(), ck)
+        };
+        let dist = SenderKeyDist {
+            group_id,
+            sender_epoch: self.epoch,
+            chain_key,
+            chain_seq: self.next_seq,
+        };
+        let mut cbor = [0u8; MAX_SENDER_KEY_DIST_CBOR_LEN];
+        let cbor_len = dist.encode_cbor(&mut cbor).map_err(NodeError::Crypto)?;
+        let res = self.send_dm_directed(
+            peer_id,
+            cbor.get(..cbor_len).unwrap_or(&[]),
+            hop_start,
+            want_ack,
+            ok_to_bridge,
+            None,
+            now_ms,
+            false,
+            out,
+        );
+        cbor.fill(0);
+        res
     }
 
     /// Encrypt and record an authenticated `GROUP_DATA` frame.
@@ -511,9 +788,17 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         {
             return (0, None);
         }
-        // Directed next-hop filter: if directed to another 16-bit handle, do not flood
+        // Directed next-hop filter (RFC-0004 §2.2 #3): if directed to another 16-bit handle
+        // without TRANSIT_FALLBACK_FLOOD, do not immediately flood.
         let our_handle = node_handle(self.identity.node_id());
-        if hdr.next_hop != 0 && hdr.next_hop != our_handle {
+        if hdr.next_hop != 0
+            && hdr.next_hop != our_handle
+            && (hdr.transit_flags & TRANSIT_FALLBACK_FLOOD) == 0
+        {
+            return (0, None);
+        }
+        // RFC-0004 §2.2 #4: per-source and global opaque relay token buckets inside relay admission.
+        if !self.opaque_limiter.allow(hdr.src_id, now_ms) {
             return (0, None);
         }
         if !self.relay_ring.evaluate_relay(raw, now_ms) {
@@ -648,9 +933,48 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                         }
                                     }
                                 }
-                                RxEvent::DmDelivered {
-                                    src_id: hdr.src_id,
-                                    plaintext_len: pt_len,
+                                // Auto-install Mode A SenderKeyDist (app_port = 3) when delivered over DM (RFC-0003 §5.1).
+                                let mut break_event_skd = None;
+                                if let Some(pt_slice) = pt_out.get(..pt_len) {
+                                    if let Ok(dist) = SenderKeyDist::decode_cbor(pt_slice) {
+                                        let mut installed_grp = None;
+                                        for (g_idx, g_opt) in self.groups.iter_mut().enumerate() {
+                                            if let Some(grp) = g_opt {
+                                                if grp.mode() == GroupMode::SignedSenderKeys
+                                                    && *grp.group_id() == dist.group_id
+                                                {
+                                                    if grp
+                                                        .set_sender_chain(
+                                                            hdr.src_id,
+                                                            dist.chain_key,
+                                                        )
+                                                        .is_ok()
+                                                    {
+                                                        installed_grp = Some(g_idx);
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if let Some(g_idx) = installed_grp {
+                                            if let Some(w) = pt_out.get_mut(..pt_len) {
+                                                w.fill(0);
+                                            }
+                                            break_event_skd = Some((g_idx, dist.sender_epoch));
+                                        }
+                                    }
+                                }
+                                if let Some((g_idx, sender_epoch)) = break_event_skd {
+                                    RxEvent::SenderKeyInstalled {
+                                        group_idx: g_idx,
+                                        src_id: hdr.src_id,
+                                        sender_epoch,
+                                    }
+                                } else {
+                                    RxEvent::DmDelivered {
+                                        src_id: hdr.src_id,
+                                        plaintext_len: pt_len,
+                                    }
                                 }
                             }
                             _ => RxEvent::Dropped(DropReason::AuthFailed),
@@ -677,6 +1001,10 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                     match found {
                         Some(Ok(v_ack)) => {
                             let _ = self.commit_replay(hdr.src_id, hdr.epoch, hdr.seq);
+                            // RFC-0004 §2.3: learn next_hop ONLY from cryptographically verified ACK_RECEIPT.
+                            if hdr.relay_id != 0 {
+                                self.next_hops.learn(hdr.src_id, hdr.relay_id, now_ms);
+                            }
                             RxEvent::AckVerified(v_ack)
                         }
                         Some(Err(_)) => RxEvent::Dropped(DropReason::AuthFailed),

@@ -101,6 +101,27 @@ int32_t kestrel_verify_ota_image(
     const uint8_t *expected_digest_32
 );
 
+/** Encode an RFC-0003 §5.1 Mode A SenderKeyDist (app_port=3, DM-only) CBOR payload. */
+int32_t kestrel_encode_sender_key_dist(
+    const uint8_t *group_id_32,
+    uint16_t sender_epoch,
+    const uint8_t *chain_key_32,
+    uint32_t chain_seq,
+    uint8_t *out,
+    size_t out_cap,
+    size_t *out_len
+);
+
+/** Decode and strictly validate a Deterministic CBOR SenderKeyDist (app_port=3) payload. */
+int32_t kestrel_decode_sender_key_dist(
+    const uint8_t *cbor,
+    size_t cbor_len,
+    uint8_t *group_id_out_32,
+    uint16_t *sender_epoch_out,
+    uint8_t *chain_key_out_32,
+    uint32_t *chain_seq_out
+);
+
 #ifdef __cplusplus
 }
 #endif
