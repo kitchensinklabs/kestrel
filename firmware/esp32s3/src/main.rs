@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! Kestrel v1 bare-metal `#![no_std]` firmware for ESP32-S3 SX1262 boards:
+//! - `--features tdeck`: **LilyGO T-Deck** (`POWERON=10`, shared SPI2 `SCK=40, MISO=38, MOSI=41`,
+//!   SX1262 `CS=9, RST=17, DIO1=45, BUSY=13`, ST7789V 320x240 TFT `CS=12, DC=11, BL=42`, `SD_CS=39`)
+//! - `--features t3s3`: **LilyGO TLora T3-S3 V1.x** (SPI2 `SCK=5, MISO=3, MOSI=6`,
+//!   SX1262 `CS=7, RST=8, DIO1=33, BUSY=34`, SSD1306 128x64 OLED I2C0 `SDA=18, SCL=17`,
+//!   onboard green status LED `GPIO37`, `SD_CS=13`)
+
+#![no_std]
+#![no_main]
+
+mod display;
+
+use core::cell::RefCell;
+
+use esp_backtrace as _;
+use esp_hal::{
+    delay::Delay,
+    gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
+    rng::Rng,
+    spi::{
+        master::{Config as SpiConfig, Spi},
+        Mode as SpiMode,
+    },
+    time::{Instant, Rate},
+    usb::usb_serial_jtag::UsbSerialJtag,
+    Blocking,
+};
+use kestrel_bench_app::{BenchApp, SerialConsole, StatusLed};
+use kestrel_core::routing::NodeRole;
+use kestrel_hal::{CryptoRng, MonotonicClock, RadioError, RngError};
+use kestrel_radio_sx126x::{Sx126xBus, Sx126xHardwareConfig, Sx126xVariant, TcxoVoltage};
+
+esp_bootloader_esp_idf::esp_app_desc!();
+
+struct SharedSpiSx1262Bus<'a, 'd> {
+    spi: &'a RefCell<Spi<'d, Blocking>>,
+    cs: Output<'d>,
+    rst: Output<'d>,
+    busy: Input<'d>,
+    dio1: Input<'d>,
+    delay: Delay,
+}
+
+impl Sx126xBus for SharedSpiSx1262Bus<'_, '_> {
+    fn spi_transfer_in_place(&mut self, buf: &mut [u8]) -> Result<(), RadioError> {
+        let mut spi = self.spi.borrow_mut();
+        self.cs.set_low();
+        let res = spi.transfer(buf);
+        self.cs.set_high();
+        res.map_err(|_| RadioError::HardwareFault)
+    }
+
+    fn set_reset_low(&mut self, low: bool) -> Result<(), RadioError> {
+        if low {
+            self.rst.set_low();
+        } else {
+            self.rst.set_high();
+        }
+        Ok(())
+    }
+
+    fn is_busy(&mut self) -> Result<bool, RadioError> {
+        Ok(self.busy.is_high())
+    }
+
+    fn is_dio1_high(&mut self) -> Result<bool, RadioError> {
+        Ok(self.dio1.is_high())
+    }
+
+    fn delay_ms(&mut self, ms: u32) {
+        self.delay.delay_millis(ms);
+    }
+}
+
+struct UsbJtagConsole<'d> {
+    usb: UsbSerialJtag<'d, Blocking>,
+}
+
+impl SerialConsole for UsbJtagConsole<'_> {
+    fn write_str(&mut self, s: &str) {
+        let _ = self.usb.write(s.as_bytes());
+    }
+
+    fn try_read_byte(&mut self) -> Option<u8> {
+        self.usb.read_byte().ok()
+    }
+}
+
+struct EspHwRng {
+    rng: Rng,
+}
+
+impl CryptoRng for EspHwRng {
+    fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
+        self.rng.read(dest);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "t3s3")]
+struct GpioLed<'d> {
+    pin: Output<'d>,
+}
+
+#[cfg(feature = "t3s3")]
+impl StatusLed for GpioLed<'_> {
+    fn set(&mut self, on: bool) {
+        if on {
+            self.pin.set_high();
+        } else {
+            self.pin.set_low();
+        }
+    }
+}
+
+#[cfg(all(feature = "tdeck", not(feature = "t3s3")))]
+struct NoopLed;
+
+#[cfg(all(feature = "tdeck", not(feature = "t3s3")))]
+impl StatusLed for NoopLed {
+    fn set(&mut self, _on: bool) {}
+}
+
+struct EspClock {
+    start: Instant,
+}
+
+impl MonotonicClock for EspClock {
+    fn now_ms(&self) -> u64 {
+        self.start.elapsed().as_millis()
+    }
+}
+
+#[esp_hal::main]
+fn main() -> ! {
+    let peripherals = esp_hal::init(esp_hal::Config::default());
+    let delay = Delay::new();
+    let clock = EspClock {
+        start: Instant::now(),
+    };
+    let rng = EspHwRng { rng: Rng::new() };
+    let mut console = UsbJtagConsole {
+        usb: UsbSerialJtag::new(peripherals.USB_DEVICE),
+    };
+
+    delay.delay_millis(250);
+
+    let hw_cfg = Sx126xHardwareConfig {
+        variant: Sx126xVariant::Sx1262,
+        tcxo_voltage: Some(TcxoVoltage::V1_8),
+        tcxo_delay_ms: 5,
+        use_dcdc: true,
+        dio2_rf_switch: true,
+        cad_before_tx: false,
+        tx_timeout_ms: 8_000,
+    };
+
+    #[cfg(feature = "t3s3")]
+    {
+        use esp_hal::i2c::master::{Config as I2cConfig, I2c};
+        console
+            .write_str("\r\n[KESTREL] Starting LilyGO T3-S3 V1.x (ESP32-S3 Xtensa + OLED)...\r\n");
+        let _sd_cs = Output::new(peripherals.GPIO13, Level::High, OutputConfig::default());
+        let led = GpioLed {
+            pin: Output::new(peripherals.GPIO37, Level::Low, OutputConfig::default()),
+        };
+
+        let i2c = I2c::new(
+            peripherals.I2C0,
+            I2cConfig::default().with_frequency(Rate::from_khz(400)),
+        )
+        .expect("I2C0 init")
+        .with_sda(peripherals.GPIO18)
+        .with_scl(peripherals.GPIO17);
+        let oled = display::oled::Ssd1306Oled::init(i2c);
+
+        let spi = RefCell::new(
+            Spi::new(
+                peripherals.SPI2,
+                SpiConfig::default()
+                    .with_frequency(Rate::from_mhz(4))
+                    .with_mode(SpiMode::_0),
+            )
+            .expect("SPI2 init")
+            .with_sck(peripherals.GPIO5)
+            .with_miso(peripherals.GPIO3)
+            .with_mosi(peripherals.GPIO6),
+        );
+
+        let cs = Output::new(peripherals.GPIO7, Level::High, OutputConfig::default());
+        let rst = Output::new(peripherals.GPIO8, Level::High, OutputConfig::default());
+        let busy = Input::new(
+            peripherals.GPIO34,
+            InputConfig::default().with_pull(Pull::None),
+        );
+        let dio1 = Input::new(
+            peripherals.GPIO33,
+            InputConfig::default().with_pull(Pull::None),
+        );
+
+        let bus = SharedSpiSx1262Bus {
+            spi: &spi,
+            cs,
+            rst,
+            busy,
+            dio1,
+            delay,
+        };
+
+        let mut app = BenchApp::init_with_display(
+            "t3-s3",
+            NodeRole::Client,
+            bus,
+            hw_cfg,
+            console,
+            rng,
+            clock,
+            led,
+            oled,
+        );
+
+        loop {
+            app.poll();
+            delay.delay_millis(2);
+        }
+    }
+
+    #[cfg(all(feature = "tdeck", not(feature = "t3s3")))]
+    {
+        console.write_str(
+            "\r\n[KESTREL] Starting LilyGO T-Deck (ESP32-S3 Xtensa + ST7789 TFT)...\r\n",
+        );
+        // CRITICAL: BOARD_POWERON (GPIO10) must be HIGH to power SX1262 & TFT!
+        let _pwr = Output::new(peripherals.GPIO10, Level::High, OutputConfig::default());
+        let _sd_cs = Output::new(peripherals.GPIO39, Level::High, OutputConfig::default());
+        let tft_cs = Output::new(peripherals.GPIO12, Level::High, OutputConfig::default());
+        let tft_dc = Output::new(peripherals.GPIO11, Level::Low, OutputConfig::default());
+        let tft_bl = Output::new(peripherals.GPIO42, Level::Low, OutputConfig::default());
+        let radio_cs = Output::new(peripherals.GPIO9, Level::High, OutputConfig::default());
+        delay.delay_millis(60);
+
+        // Shared SPI2 @ 8 MHz (valid for both SX1262 <= 16 MHz and ST7789V <= 40 MHz)
+        let spi = RefCell::new(
+            Spi::new(
+                peripherals.SPI2,
+                SpiConfig::default()
+                    .with_frequency(Rate::from_mhz(8))
+                    .with_mode(SpiMode::_0),
+            )
+            .expect("SPI2 init")
+            .with_sck(peripherals.GPIO40)
+            .with_miso(peripherals.GPIO38)
+            .with_mosi(peripherals.GPIO41),
+        );
+
+        let tft = display::tft::St7789Tft::init(&spi, tft_cs, tft_dc, tft_bl, &delay);
+
+        let rst = Output::new(peripherals.GPIO17, Level::High, OutputConfig::default());
+        let busy = Input::new(
+            peripherals.GPIO13,
+            InputConfig::default().with_pull(Pull::None),
+        );
+        let dio1 = Input::new(
+            peripherals.GPIO45,
+            InputConfig::default().with_pull(Pull::None),
+        );
+
+        let bus = SharedSpiSx1262Bus {
+            spi: &spi,
+            cs: radio_cs,
+            rst,
+            busy,
+            dio1,
+            delay,
+        };
+
+        let mut app = BenchApp::init_with_display(
+            "t-deck",
+            NodeRole::RouterBackbone,
+            bus,
+            hw_cfg,
+            console,
+            rng,
+            clock,
+            NoopLed,
+            tft,
+        );
+
+        loop {
+            app.poll();
+            delay.delay_millis(2);
+        }
+    }
+}

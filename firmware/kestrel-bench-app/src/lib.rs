@@ -1,0 +1,1280 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! Shared `#![no_std]` `#![forbid(unsafe_code)]` interactive Kestrel v1 RF bench application.
+//!
+//! Runs identically across Xtensa (ESP32-S3) and RISC-V (ESP32-P4) boards over
+//! any [`Sx126xBus`], [`SerialConsole`], [`CryptoRng`], and [`MonotonicClock`].
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::fmt::{self, Write};
+
+use kestrel_core::cbor::{CborReader, CborWriter};
+use kestrel_core::crypto::{hkdf_expand_32, NodeIdentity};
+use kestrel_core::group::{GroupChannel, GroupMode};
+use kestrel_core::noise::NoiseHandshake;
+use kestrel_core::routing::NodeRole;
+use kestrel_core::wire::{FrameHeader, FrameType, HEADER_LEN, LORA_MAX_FRAME_LEN};
+use kestrel_hal::{CryptoRng, LoRaConfig, MonotonicClock, PacketRadio, RadioError};
+use kestrel_node::{KestrelNode, RxEvent};
+use kestrel_radio_sx126x::{Sx126xBus, Sx126xHardwareConfig, Sx126xRadio};
+
+/// Default US 915 MHz bench LoRa configuration (safe low bench TX power).
+pub const BENCH_LORA_CONFIG: LoRaConfig = LoRaConfig {
+    frequency_hz: 906_875_000,
+    bandwidth_khz: 250.0,
+    spreading_factor: 9,
+    coding_rate_denom: 5,
+    sync_word_16: 0x5464,
+    preamble_syms: 16,
+    tx_power_dbm: 8,
+};
+
+/// Shared 32-byte bench group identifier (Mode A: Ed25519-Signed Sender Keys).
+const BENCH_GROUP_ID: [u8; 32] = *b"KESTREL-V1-HARDWARE-BENCH-GROUP1";
+
+/// Bench-only root seed used to derive each beacon-verified member's Mode A sender chain key.
+const BENCH_GROUP_MASTER: [u8; 32] = *b"KESTREL-BENCH-SENDER-CHAIN-ROOT1";
+
+const HS_STAGE_MSG1: u8 = 0x01;
+const HS_STAGE_MSG2: u8 = 0x02;
+
+const MAX_PENDING_TX: usize = 6;
+const CMD_BUF_LEN: usize = 192;
+
+/// Non-blocking serial console abstraction (USB-Serial/JTAG or UART0).
+pub trait SerialConsole {
+    /// Write UTF-8 string bytes to the console.
+    fn write_str(&mut self, s: &str);
+    /// Non-blocking single-byte read from host serial.
+    fn try_read_byte(&mut self) -> Option<u8>;
+}
+
+/// Board status LED / visual indicator abstraction.
+pub trait StatusLed {
+    /// Turn status LED on (`true`) or off (`false`).
+    fn set(&mut self, on: bool);
+}
+
+/// Snapshot of live Kestrel node state pushed to attached OLED/TFT displays.
+#[derive(Clone, Copy)]
+pub struct DisplayState {
+    /// Board display name (e.g. `"T3-S3"` or `"T-DECK"`).
+    pub board: &'static str,
+    /// Node forwarding role string (`"client"`, `"backbone"`, `"leaf"`).
+    pub role: &'static str,
+    /// 16-char lowercase hex NodeId.
+    pub node_id_hex: [u8; 16],
+    /// Whether SX1262 initialized cleanly.
+    pub radio_ok: bool,
+    /// Carrier frequency in Hz.
+    pub freq_hz: u32,
+    /// Spreading factor.
+    pub sf: u8,
+    /// 16-bit Kestrel sync word.
+    pub sync_word: u16,
+    /// Total TX packets.
+    pub tx_count: u32,
+    /// Total RX packets.
+    pub rx_count: u32,
+    /// Total relayed frames.
+    pub relay_count: u32,
+    /// Total PHY CRC errors.
+    pub crc_errors: u32,
+    /// Last received RSSI in dBm.
+    pub last_rssi: i16,
+    /// Last received SNR * 10 (e.g. `112` = `+11.2 dB`).
+    pub last_snr_tenths: i16,
+    /// Most recent 6-digit Noise_IK SAS code (`Some(sas)` once DM established).
+    pub last_sas: Option<u32>,
+    /// Short single-line status headline (`32` ASCII bytes).
+    pub headline: [u8; 32],
+    /// Valid byte count in `headline`.
+    pub headline_len: usize,
+    /// Last received plaintext/event message (`48` ASCII bytes).
+    pub last_msg: [u8; 48],
+    /// Valid byte count in `last_msg`.
+    pub last_msg_len: usize,
+}
+
+/// Optional board display sink (OLED or TFT).
+pub trait DisplaySink {
+    /// Render an updated Kestrel telemetry snapshot onto the screen.
+    fn render(&mut self, state: &DisplayState);
+}
+
+/// No-op display implementation for headless boards.
+pub struct NoopDisplay;
+
+impl DisplaySink for NoopDisplay {
+    fn render(&mut self, _state: &DisplayState) {}
+}
+
+struct ConsoleWriter<'a, C: SerialConsole>(&'a mut C);
+
+impl<C: SerialConsole> Write for ConsoleWriter<'_, C> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0.write_str(s);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PendingTx {
+    used: bool,
+    send_at_ms: u64,
+    len: usize,
+    tag: &'static str,
+    buf: [u8; LORA_MAX_FRAME_LEN],
+}
+
+impl PendingTx {
+    const fn empty() -> Self {
+        Self {
+            used: false,
+            send_at_ms: 0,
+            len: 0,
+            tag: "",
+            buf: [0u8; LORA_MAX_FRAME_LEN],
+        }
+    }
+}
+
+struct PendingHandshake {
+    peer_id: [u8; 8],
+    hs: NoiseHandshake,
+}
+
+/// Interactive Kestrel v1 RF hardware bench controller.
+pub struct BenchApp<
+    B: Sx126xBus,
+    C: SerialConsole,
+    G: CryptoRng,
+    T: MonotonicClock,
+    L: StatusLed,
+    D: DisplaySink = NoopDisplay,
+> {
+    board_name: &'static str,
+    radio: Sx126xRadio<B>,
+    console: C,
+    rng: G,
+    clock: T,
+    led: L,
+    display: D,
+    lora_cfg: LoRaConfig,
+    node: KestrelNode<16, 8, 2>,
+    pending_hs: Option<PendingHandshake>,
+    tx_queue: [PendingTx; MAX_PENDING_TX],
+    cmd_buf: [u8; CMD_BUF_LEN],
+    cmd_len: usize,
+    require_relayed: bool,
+    boot_beacon_sent: bool,
+    boot_ms: u64,
+    led_activity_until_ms: u64,
+    silicon_ver: [u8; 6],
+    radio_ready: bool,
+    relay_count: u32,
+    last_rssi: i16,
+    last_snr_tenths: i16,
+    last_sas: Option<u32>,
+    headline: [u8; 32],
+    headline_len: usize,
+    last_msg: [u8; 48],
+    last_msg_len: usize,
+    last_hs_src: [u8; 8],
+    last_hs_epoch: u16,
+    last_hs_seq: u32,
+    display_dirty: bool,
+    last_display_ms: u64,
+}
+
+impl<B: Sx126xBus, C: SerialConsole, G: CryptoRng, T: MonotonicClock, L: StatusLed>
+    BenchApp<B, C, G, T, L, NoopDisplay>
+{
+    /// Initialize a headless bench application without an attached display.
+    #[allow(clippy::too_many_arguments)]
+    pub fn init(
+        board_name: &'static str,
+        initial_role: NodeRole,
+        bus: B,
+        hw_cfg: Sx126xHardwareConfig,
+        console: C,
+        rng: G,
+        clock: T,
+        led: L,
+    ) -> Self {
+        Self::init_with_display(
+            board_name,
+            initial_role,
+            bus,
+            hw_cfg,
+            console,
+            rng,
+            clock,
+            led,
+            NoopDisplay,
+        )
+    }
+}
+
+impl<
+        B: Sx126xBus,
+        C: SerialConsole,
+        G: CryptoRng,
+        T: MonotonicClock,
+        L: StatusLed,
+        D: DisplaySink,
+    > BenchApp<B, C, G, T, L, D>
+{
+    /// Initialize hardware TRNG identity, SX126x radio, status LED, display, and Kestrel node engine.
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_with_display(
+        board_name: &'static str,
+        initial_role: NodeRole,
+        bus: B,
+        hw_cfg: Sx126xHardwareConfig,
+        mut console: C,
+        mut rng: G,
+        clock: T,
+        mut led: L,
+        display: D,
+    ) -> Self {
+        let mut ed_seed = [0u8; 32];
+        let mut x_seed = [0u8; 32];
+        let _ = rng.fill_bytes(&mut ed_seed);
+        let _ = rng.fill_bytes(&mut x_seed);
+        // Hardware TRNG identity; fallback seed only if RNG reported error (never expected on ESP32)
+        let identity = NodeIdentity::from_seeds(ed_seed, x_seed).unwrap_or_else(|_| {
+            NodeIdentity::from_seeds([0x4B; 32], [0x53; 32]).unwrap_or_else(|_| unreachable!())
+        });
+
+        let mut node = match KestrelNode::<16, 8, 2>::new(identity, initial_role, 1, 1000) {
+            Ok(n) => n,
+            Err(_) => unreachable!(),
+        };
+
+        // Install Mode A (Ed25519-Signed Sender Keys) bench group + own sender chain.
+        if let Ok(mut grp) =
+            GroupChannel::<16>::new(BENCH_GROUP_ID, GroupMode::SignedSenderKeys, None)
+        {
+            let own_id = *node.identity().node_id();
+            let own_chain = derive_bench_sender_chain(&own_id);
+            let _ = grp.set_sender_chain(own_id, own_chain);
+            let _ = node.install_group(grp);
+        }
+
+        let mut radio = Sx126xRadio::new(bus, hw_cfg);
+        let lora_cfg = BENCH_LORA_CONFIG;
+        let mut silicon_ver = [b'?'; 6];
+        let radio_ready = match radio.configure(&lora_cfg) {
+            Ok(()) => {
+                if let Ok(v) = radio.read_silicon_version() {
+                    silicon_ver = v;
+                }
+                true
+            }
+            Err(_) => {
+                let _ = writeln!(
+                    ConsoleWriter(&mut console),
+                    "[KESTREL ERROR] board={} sx1262_init_failed",
+                    board_name
+                );
+                false
+            }
+        };
+
+        let boot_ms = clock.now_ms();
+        // Welcome boot indicator pulse: 3 crisp flashes if radio initialized cleanly.
+        if radio_ready {
+            for _ in 0..3 {
+                led.set(true);
+                radio.bus_mut().delay_ms(70);
+                led.set(false);
+                radio.bus_mut().delay_ms(70);
+            }
+        } else {
+            led.set(true);
+        }
+        let mut app = Self {
+            board_name,
+            radio,
+            console,
+            rng,
+            clock,
+            led,
+            display,
+            lora_cfg,
+            node,
+            pending_hs: None,
+            tx_queue: [PendingTx::empty(); MAX_PENDING_TX],
+            cmd_buf: [0u8; CMD_BUF_LEN],
+            cmd_len: 0,
+            require_relayed: false,
+            boot_beacon_sent: false,
+            boot_ms,
+            led_activity_until_ms: boot_ms.saturating_add(400),
+            silicon_ver,
+            radio_ready,
+            relay_count: 0,
+            last_rssi: 0,
+            last_snr_tenths: 0,
+            last_sas: None,
+            headline: [0u8; 32],
+            headline_len: 0,
+            last_msg: [0u8; 48],
+            last_msg_len: 0,
+            last_hs_src: [0u8; 8],
+            last_hs_epoch: 0,
+            last_hs_seq: 0,
+            display_dirty: true,
+            last_display_ms: 0,
+        };
+        app.set_headline(if radio_ready {
+            "SX1262 READY"
+        } else {
+            "RADIO FAULT"
+        });
+        app.set_last_msg("Listening 906.875MHz");
+        app.print_boot_banner();
+        app.flush_display(boot_ms);
+        app
+    }
+
+    fn set_headline(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        let n = bytes.len().min(self.headline.len());
+        if let (Some(src), Some(dst)) = (bytes.get(..n), self.headline.get_mut(..n)) {
+            dst.copy_from_slice(src);
+        }
+        self.headline_len = n;
+        self.display_dirty = true;
+    }
+
+    fn set_last_msg(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        let n = bytes.len().min(self.last_msg.len());
+        if let (Some(src), Some(dst)) = (bytes.get(..n), self.last_msg.get_mut(..n)) {
+            dst.copy_from_slice(src);
+        }
+        self.last_msg_len = n;
+        self.display_dirty = true;
+    }
+
+    fn flush_display(&mut self, now: u64) {
+        let mut nid_hex = [0u8; 16];
+        encode_hex_8(self.node.identity().node_id(), &mut nid_hex);
+        let state = DisplayState {
+            board: self.board_name,
+            role: role_name(self.node.role()),
+            node_id_hex: nid_hex,
+            radio_ok: self.radio_ready,
+            freq_hz: self.lora_cfg.frequency_hz,
+            sf: self.lora_cfg.spreading_factor,
+            sync_word: self.lora_cfg.sync_word_16,
+            tx_count: self.radio.tx_count(),
+            rx_count: self.radio.rx_count(),
+            relay_count: self.relay_count,
+            crc_errors: self.radio.rx_crc_errors(),
+            last_rssi: self.last_rssi,
+            last_snr_tenths: self.last_snr_tenths,
+            last_sas: self.last_sas,
+            headline: self.headline,
+            headline_len: self.headline_len,
+            last_msg: self.last_msg,
+            last_msg_len: self.last_msg_len,
+        };
+        self.display.render(&state);
+        self.display_dirty = false;
+        self.last_display_ms = now;
+    }
+
+    fn print_boot_banner(&mut self) {
+        let nid = *self.node.identity().node_id();
+        let mut hex = [0u8; 16];
+        encode_hex_8(&nid, &mut hex);
+        let hex_str = core::str::from_utf8(&hex).unwrap_or("0000000000000000");
+        let sil_str = core::str::from_utf8(&self.silicon_ver).unwrap_or("??????");
+        let role_str = role_name(self.node.role());
+        let dev_err = if self.radio_ready {
+            self.radio.device_errors().unwrap_or(0xFFFF)
+        } else {
+            0xFFFF
+        };
+        let _ = writeln!(
+            ConsoleWriter(&mut self.console),
+            "[KESTREL BOOT] board={} node_id={} role={} radio_ok={} silicon={} dev_err=0x{:04x} freq={} bw=250 sf={} cr=4/{} sync=0x{:04x} txpwr={}",
+            self.board_name,
+            hex_str,
+            role_str,
+            self.radio_ready,
+            sil_str,
+            dev_err,
+            self.lora_cfg.frequency_hz,
+            self.lora_cfg.spreading_factor,
+            self.lora_cfg.coding_rate_denom,
+            self.lora_cfg.sync_word_16,
+            self.lora_cfg.tx_power_dbm
+        );
+    }
+
+    /// Single non-blocking iteration of the main event loop.
+    pub fn poll(&mut self) {
+        let now = self.clock.now_ms();
+
+        // Update status LED: solid during RF TX/RX activity, gentle heartbeat when idle,
+        // rapid warning blink if radio_ready == false.
+        let led_on = if !self.radio_ready {
+            (now % 240) < 120
+        } else if now < self.led_activity_until_ms {
+            true
+        } else {
+            (now % 1_500) < 90
+        };
+        self.led.set(led_on);
+
+        // Send initial signed beacon 1.5s + jitter after boot.
+        if self.radio_ready && !self.boot_beacon_sent {
+            let jitter = u64::from(self.node.identity().node_id()[0]) * 4;
+            if now.saturating_sub(self.boot_ms) >= 1_500 + jitter {
+                self.boot_beacon_sent = true;
+                self.queue_beacon(now);
+            }
+        }
+
+        // 1. Poll SX1262 RX
+        if self.radio_ready {
+            let mut rx_buf = [0u8; LORA_MAX_FRAME_LEN];
+            match self.radio.try_receive(&mut rx_buf) {
+                Ok(Some((len, meta))) => {
+                    if let Some(frame) = rx_buf.get(..len) {
+                        self.handle_rx_frame(frame, meta.rssi_dbm, meta.snr_db, now);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL RADIO_ERR] rx={:?}",
+                        e
+                    );
+                    let _ = self.radio.enter_continuous_rx();
+                }
+            }
+        }
+
+        // 2. Drain scheduled TX queue
+        self.drain_tx_queue(now);
+
+        // 3. Poll serial console input
+        while let Some(b) = self.console.try_read_byte() {
+            if b == b'\r' || b == b'\n' {
+                if self.cmd_len > 0 {
+                    let mut line_copy = [0u8; CMD_BUF_LEN];
+                    let n = self.cmd_len;
+                    if let (Some(src), Some(dst)) = (self.cmd_buf.get(..n), line_copy.get_mut(..n))
+                    {
+                        dst.copy_from_slice(src);
+                    }
+                    self.cmd_len = 0;
+                    if let Ok(line) = core::str::from_utf8(line_copy.get(..n).unwrap_or(&[])) {
+                        self.handle_command(line.trim(), now);
+                    }
+                }
+            } else if self.cmd_len < CMD_BUF_LEN {
+                if let Some(slot) = self.cmd_buf.get_mut(self.cmd_len) {
+                    *slot = b;
+                    self.cmd_len += 1;
+                }
+            }
+        }
+
+        // 4. Refresh attached OLED/TFT display when state changes (rate-limited to 150ms)
+        if self.display_dirty && now.saturating_sub(self.last_display_ms) >= 150 {
+            self.flush_display(now);
+        }
+    }
+
+    fn enqueue_tx(&mut self, frame: &[u8], send_at_ms: u64, tag: &'static str) {
+        if frame.is_empty() || frame.len() > LORA_MAX_FRAME_LEN {
+            return;
+        }
+        for slot in &mut self.tx_queue {
+            if !slot.used {
+                slot.used = true;
+                slot.send_at_ms = send_at_ms;
+                slot.len = frame.len();
+                slot.tag = tag;
+                if let Some(dst) = slot.buf.get_mut(..frame.len()) {
+                    dst.copy_from_slice(frame);
+                }
+                return;
+            }
+        }
+        let _ = writeln!(
+            ConsoleWriter(&mut self.console),
+            "[KESTREL WARN] tx_queue_full dropped={}",
+            tag
+        );
+    }
+
+    fn drain_tx_queue(&mut self, now: u64) {
+        if !self.radio_ready {
+            return;
+        }
+        let mut ready_idx = None;
+        for (i, slot) in self.tx_queue.iter().enumerate() {
+            if slot.used && now >= slot.send_at_ms {
+                ready_idx = Some(i);
+                break;
+            }
+        }
+        if let Some(idx) = ready_idx {
+            let mut copy = [0u8; LORA_MAX_FRAME_LEN];
+            let (len, tag) = if let Some(slot) = self.tx_queue.get_mut(idx) {
+                let len = slot.len;
+                let tag = slot.tag;
+                if let (Some(src), Some(dst)) = (slot.buf.get(..len), copy.get_mut(..len)) {
+                    dst.copy_from_slice(src);
+                }
+                slot.used = false;
+                (len, tag)
+            } else {
+                return;
+            };
+            if let Some(frame) = copy.get(..len) {
+                self.led.set(true);
+                match self.radio.transmit(frame) {
+                    Ok(()) => {
+                        self.led_activity_until_ms = self.clock.now_ms().saturating_add(220);
+                        if tag == "RELAY" {
+                            self.relay_count = self.relay_count.saturating_add(1);
+                            self.set_headline("BLIND RELAY TX");
+                        } else {
+                            self.display_dirty = true;
+                        }
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL TX] tag={} len={} tx_total={}",
+                            tag,
+                            len,
+                            self.radio.tx_count()
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL TX_ERR] tag={} err={:?}",
+                            tag,
+                            e
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_rx_frame(&mut self, frame: &[u8], rssi_dbm: i16, snr_db: f32, now: u64) {
+        self.led_activity_until_ms = now.saturating_add(280);
+        self.led.set(true);
+        self.last_rssi = rssi_dbm;
+        self.last_snr_tenths = (snr_db * 10.0) as i16;
+        self.display_dirty = true;
+        let Ok(hdr) = FrameHeader::decode(frame, LORA_MAX_FRAME_LEN) else {
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL DROP] reason=InvalidHeader len={} rssi={} snr={:.2}",
+                frame.len(),
+                rssi_dbm,
+                snr_db
+            );
+            return;
+        };
+
+        let hops_taken = hdr.hop_start.saturating_sub(hdr.hop_limit);
+        let mut src_hex = [0u8; 16];
+        encode_hex_8(&hdr.src_id, &mut src_hex);
+        let src_str = core::str::from_utf8(&src_hex).unwrap_or("?");
+
+        // Bench-only 2-hop relay test filter: drop direct 0-hop packets locally.
+        if self.require_relayed && hops_taken == 0 {
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL FILTER] ignored_direct_0hop type={:?} src={} rssi={} snr={:.2}",
+                hdr.frame_type,
+                src_str,
+                rssi_dbm,
+                snr_db
+            );
+            return;
+        }
+
+        // Intercept addressed Noise_IK handshake frames before general KestrelNode dispatch.
+        let own_id = *self.node.identity().node_id();
+        let our_tag = [own_id[0], own_id[1], own_id[2], own_id[3]];
+        if hdr.frame_type == FrameType::DmHandshake && !hdr.is_broadcast && hdr.dst_tag == our_tag {
+            self.handle_dm_handshake(&hdr, frame, rssi_dbm, snr_db, hops_taken, now);
+            return;
+        }
+
+        let mut pt_out = [0u8; LORA_MAX_FRAME_LEN];
+        let mut ack_out = [0u8; LORA_MAX_FRAME_LEN];
+        let mut relay_out = [0u8; LORA_MAX_FRAME_LEN];
+        let report = self.node.on_rx_frame(
+            frame,
+            snr_db,
+            now,
+            &mut pt_out,
+            &mut ack_out,
+            &mut relay_out,
+        );
+
+        match report.event {
+            RxEvent::BeaconAccepted { src_id } => {
+                // Automatically install bench Mode A sender chain for verified peer.
+                if let Some(grp) = self.node.group_mut(0) {
+                    let chain = derive_bench_sender_chain(&src_id);
+                    let _ = grp.set_sender_chain(src_id, chain);
+                }
+                self.set_headline("BEACON VERIFIED");
+                self.set_last_msg(src_str);
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL BEACON] peer={} hops={} rssi={} snr={:.2}",
+                    src_str,
+                    hops_taken,
+                    rssi_dbm,
+                    snr_db
+                );
+            }
+            RxEvent::DmDelivered {
+                src_id: _,
+                plaintext_len,
+            } => {
+                let text = extract_text_from_cbor(pt_out.get(..plaintext_len).unwrap_or(&[]));
+                self.set_headline(if hops_taken > 0 {
+                    "DM RX (RELAYED)"
+                } else {
+                    "DM RX (DIRECT)"
+                });
+                self.set_last_msg(text);
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL DM_RX] from={} hops={} rssi={} snr={:.2} text={}",
+                    src_str,
+                    hops_taken,
+                    rssi_dbm,
+                    snr_db,
+                    text
+                );
+            }
+            RxEvent::GroupDelivered {
+                group_idx,
+                src_id: _,
+                plaintext_len,
+                individually_signed,
+            } => {
+                let text = extract_text_from_cbor(pt_out.get(..plaintext_len).unwrap_or(&[]));
+                self.set_headline("GROUP A-Ed25519");
+                self.set_last_msg(text);
+                let _ =
+                    writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL GROUP_RX] from={} grp={} mode={} hops={} rssi={} snr={:.2} text={}",
+                    src_str,
+                    group_idx,
+                    if individually_signed { "A-Ed25519" } else { "B-Sym" },
+                    hops_taken,
+                    rssi_dbm,
+                    snr_db,
+                    text
+                );
+            }
+            RxEvent::AckVerified(v_ack) => {
+                self.set_headline(if hops_taken > 0 {
+                    "ACK OK (RELAYED)"
+                } else {
+                    "ACK VERIFIED"
+                });
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL ACK_RX] from={} ack_epoch={} ack_seq={} hops_obs={} rx_hops={} rssi={} snr={:.2}",
+                    src_str,
+                    v_ack.acked_epoch,
+                    v_ack.acked_seq,
+                    v_ack.hops_observed,
+                    hops_taken,
+                    rssi_dbm,
+                    snr_db
+                );
+            }
+            RxEvent::OwnEcho => {
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL ECHO] suppressed type={:?} hops={}",
+                    hdr.frame_type,
+                    hops_taken
+                );
+            }
+            RxEvent::OpaqueTransit => {
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL TRANSIT] type={:?} src={} hops={} relay_len={} rssi={} snr={:.2}",
+                    hdr.frame_type,
+                    src_str,
+                    hops_taken,
+                    report.relay_len,
+                    rssi_dbm,
+                    snr_db
+                );
+            }
+            RxEvent::Dropped(reason) => {
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL DROP] reason={:?} type={:?} src={} hops={} rssi={} snr={:.2}",
+                    reason,
+                    hdr.frame_type,
+                    src_str,
+                    hops_taken,
+                    rssi_dbm,
+                    snr_db
+                );
+            }
+        }
+
+        if report.ack_len > 0 {
+            if let Some(af) = ack_out.get(..report.ack_len) {
+                // Space ACK reply past backbone relay window (~380 ms) to avoid RF collision.
+                self.enqueue_tx(af, now.saturating_add(420), "ACK_RECEIPT");
+            }
+        }
+
+        if report.relay_len > 0 {
+            let slot_ms = match report.relay_window {
+                Some(w) => u64::from(w.min_slots).saturating_mul(35).saturating_add(45),
+                None => 60,
+            };
+            let jitter = u64::from(own_id[7] & 0x0F) * 3;
+            if let Some(rf) = relay_out.get(..report.relay_len) {
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL RELAY_QUEUE] type={:?} src={} new_hop_limit={} delay_ms={}",
+                    hdr.frame_type,
+                    src_str,
+                    hdr.hop_limit.saturating_sub(1),
+                    slot_ms + jitter
+                );
+                self.enqueue_tx(rf, now.saturating_add(slot_ms + jitter), "RELAY");
+            }
+        }
+    }
+
+    fn handle_dm_handshake(
+        &mut self,
+        hdr: &FrameHeader,
+        frame: &[u8],
+        rssi_dbm: i16,
+        snr_db: f32,
+        hops_taken: u8,
+        now: u64,
+    ) {
+        let mut src_hex = [0u8; 16];
+        encode_hex_8(&hdr.src_id, &mut src_hex);
+        let src_str = core::str::from_utf8(&src_hex).unwrap_or("?");
+
+        let Some(body) = frame.get(HEADER_LEN..) else {
+            return;
+        };
+        let Some(&stage) = body.first() else {
+            return;
+        };
+        let msg = body.get(1..).unwrap_or(&[]);
+
+        if stage == HS_STAGE_MSG1 {
+            // Reject relayed/replayed duplicate DM_HS_MSG1 with identical (src, epoch, seq)
+            // so a mesh relay copy cannot overwrite the newly established responder session!
+            if self.last_hs_src == hdr.src_id
+                && self.last_hs_epoch == hdr.epoch
+                && self.last_hs_seq == hdr.seq
+            {
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL DROP] reason=Replay type=DmHandshake src={} hops={}",
+                    src_str,
+                    hops_taken
+                );
+                return;
+            }
+            let Some(peer) = self.node.keystore().get(&hdr.src_id).copied() else {
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL HS_ERR] unknown_peer={} (need_beacon_first)",
+                    src_str
+                );
+                return;
+            };
+            let mut e_priv = [0u8; 32];
+            if self.rng.fill_bytes(&mut e_priv).is_err() {
+                return;
+            }
+            let Ok(mut hs) = NoiseHandshake::new(
+                self.node.identity(),
+                peer.node_id,
+                peer.ed_pub,
+                peer.x_pub,
+                false,
+                e_priv,
+                None,
+            ) else {
+                return;
+            };
+            let mut pt = [0u8; 64];
+            if hs.read_msg1(msg, &mut pt).is_err() {
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL HS_ERR] msg1_verify_failed peer={}",
+                    src_str
+                );
+                return;
+            }
+            let mut msg2 = [0u8; 96];
+            let Ok((m2_len, session)) = hs.write_msg2(&[], &mut msg2) else {
+                return;
+            };
+            let sas = session.sas_code();
+            if self.node.install_dm_session(peer.node_id, session).is_err() {
+                return;
+            }
+            self.last_hs_src = hdr.src_id;
+            self.last_hs_epoch = hdr.epoch;
+            self.last_hs_seq = hdr.seq;
+            self.last_sas = Some(sas);
+            self.set_headline("NOISE_IK LINK UP");
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL DM_ESTABLISHED] peer={} role=responder sas={:06} hops={} rssi={} snr={:.2}",
+                src_str,
+                sas,
+                hops_taken,
+                rssi_dbm,
+                snr_db
+            );
+
+            // Frame and queue Msg2 reply
+            let Ok(seq) = self.node.alloc_wire_seq() else {
+                return;
+            };
+            let reply_hdr = FrameHeader {
+                hop_limit: 3,
+                transit_flags: 0,
+                next_hop: 0,
+                relay_id: 0,
+                frame_type: FrameType::DmHandshake,
+                hop_start: 3,
+                want_ack: false,
+                ok_to_bridge: false,
+                is_broadcast: false,
+                qos_class: 1,
+                src_id: *self.node.identity().node_id(),
+                dst_tag: [
+                    peer.node_id[0],
+                    peer.node_id[1],
+                    peer.node_id[2],
+                    peer.node_id[3],
+                ],
+                epoch: self.node.epoch(),
+                seq,
+            };
+            let total = HEADER_LEN + 1 + m2_len;
+            let mut out = [0u8; LORA_MAX_FRAME_LEN];
+            if reply_hdr.encode(&mut out).is_ok() {
+                if let Some(s) = out.get_mut(HEADER_LEN) {
+                    *s = HS_STAGE_MSG2;
+                }
+                if let (Some(src), Some(dst)) =
+                    (msg2.get(..m2_len), out.get_mut(HEADER_LEN + 1..total))
+                {
+                    dst.copy_from_slice(src);
+                }
+                if let Some(f) = out.get(..total) {
+                    self.node.record_outbound_frame(self.node.epoch(), seq, f);
+                    // Space Msg2 reply past backbone relay of Msg1 to prevent on-air collision.
+                    self.enqueue_tx(f, now.saturating_add(420), "DM_HS_MSG2");
+                }
+            }
+        } else if stage == HS_STAGE_MSG2 {
+            let Some(pending) = self.pending_hs.take() else {
+                return;
+            };
+            if pending.peer_id != hdr.src_id {
+                self.pending_hs = Some(pending);
+                return;
+            }
+            let mut pt = [0u8; 64];
+            match pending.hs.read_msg2(msg, &mut pt) {
+                Ok((_, session)) => {
+                    let sas = session.sas_code();
+                    let _ = self.node.install_dm_session(hdr.src_id, session);
+                    self.last_sas = Some(sas);
+                    self.set_headline("NOISE_IK LINK UP");
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL DM_ESTABLISHED] peer={} role=initiator sas={:06} hops={} rssi={} snr={:.2}",
+                        src_str,
+                        sas,
+                        hops_taken,
+                        rssi_dbm,
+                        snr_db
+                    );
+                }
+                Err(_) => {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL HS_ERR] msg2_verify_failed peer={}",
+                        src_str
+                    );
+                }
+            }
+        }
+    }
+
+    fn queue_beacon(&mut self, now: u64) {
+        let mut meta = [0u8; 48];
+        let meta_len = encode_text_cbor(0, self.board_name, &mut meta).unwrap_or(0);
+        let mut frame = [0u8; LORA_MAX_FRAME_LEN];
+        match self
+            .node
+            .send_beacon(meta.get(..meta_len).unwrap_or(&[]), 3, false, &mut frame)
+        {
+            Ok(n) => {
+                if let Some(f) = frame.get(..n) {
+                    self.enqueue_tx(f, now, "BEACON");
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL ERR] beacon={:?}",
+                    e
+                );
+            }
+        }
+    }
+
+    fn handle_command(&mut self, line: &str, now: u64) {
+        if line.is_empty() {
+            return;
+        }
+        let (cmd, rest) = split_first_word(line);
+        match cmd {
+            "help" => {
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL HELP] commands: info | beacon | role <client|backbone|leaf> | relayed <on|off> | txpwr <dbm> | dm_init <peer16hex> | dm <peer16hex> <text> | group <text>"
+                );
+            }
+            "info" => {
+                self.print_boot_banner();
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL STATS] tx={} rx={} crc_err={} require_relayed={} uptime_ms={}",
+                    self.radio.tx_count(),
+                    self.radio.rx_count(),
+                    self.radio.rx_crc_errors(),
+                    self.require_relayed,
+                    now
+                );
+            }
+            "beacon" => {
+                self.queue_beacon(now);
+            }
+            "role" => {
+                let new_role = match rest {
+                    "client" => Some(NodeRole::Client),
+                    "backbone" => Some(NodeRole::RouterBackbone),
+                    "leaf" => Some(NodeRole::Leaf),
+                    _ => None,
+                };
+                if let Some(r) = new_role {
+                    self.node.set_role(r);
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ROLE] role={}",
+                        role_name(r)
+                    );
+                } else {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] usage: role <client|backbone|leaf>"
+                    );
+                }
+            }
+            "relayed" => {
+                if rest == "on" {
+                    self.require_relayed = true;
+                } else if rest == "off" {
+                    self.require_relayed = false;
+                }
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL RELAYED_ONLY] enabled={}",
+                    self.require_relayed
+                );
+            }
+            "txpwr" => {
+                if let Ok(dbm) = rest.parse::<i8>() {
+                    self.lora_cfg.tx_power_dbm = dbm.clamp(-9, 14);
+                    let res = self.radio.configure(&self.lora_cfg);
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL TXPWR] dbm={} ok={}",
+                        self.lora_cfg.tx_power_dbm,
+                        res.is_ok()
+                    );
+                }
+            }
+            "dm_init" => {
+                let Some(peer_id) = parse_hex_8(rest) else {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] invalid_peer_hex"
+                    );
+                    return;
+                };
+                let Some(peer) = self.node.keystore().get(&peer_id).copied() else {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] peer_not_in_keystore (send beacon first)"
+                    );
+                    return;
+                };
+                let mut e_priv = [0u8; 32];
+                if self.rng.fill_bytes(&mut e_priv).is_err() {
+                    return;
+                }
+                let Ok(mut hs) = NoiseHandshake::new(
+                    self.node.identity(),
+                    peer.node_id,
+                    peer.ed_pub,
+                    peer.x_pub,
+                    true,
+                    e_priv,
+                    None,
+                ) else {
+                    return;
+                };
+                let mut msg1 = [0u8; 160];
+                let Ok(m1_len) = hs.write_msg1(&[], &mut msg1) else {
+                    return;
+                };
+                let Ok(seq) = self.node.alloc_wire_seq() else {
+                    return;
+                };
+                let hdr = FrameHeader {
+                    hop_limit: 3,
+                    transit_flags: 0,
+                    next_hop: 0,
+                    relay_id: 0,
+                    frame_type: FrameType::DmHandshake,
+                    hop_start: 3,
+                    want_ack: false,
+                    ok_to_bridge: false,
+                    is_broadcast: false,
+                    qos_class: 1,
+                    src_id: *self.node.identity().node_id(),
+                    dst_tag: [peer_id[0], peer_id[1], peer_id[2], peer_id[3]],
+                    epoch: self.node.epoch(),
+                    seq,
+                };
+                let total = HEADER_LEN + 1 + m1_len;
+                let mut frame = [0u8; LORA_MAX_FRAME_LEN];
+                if hdr.encode(&mut frame).is_ok() {
+                    if let Some(s) = frame.get_mut(HEADER_LEN) {
+                        *s = HS_STAGE_MSG1;
+                    }
+                    if let (Some(src), Some(dst)) =
+                        (msg1.get(..m1_len), frame.get_mut(HEADER_LEN + 1..total))
+                    {
+                        dst.copy_from_slice(src);
+                    }
+                    if let Some(f) = frame.get(..total) {
+                        self.node.record_outbound_frame(self.node.epoch(), seq, f);
+                        self.pending_hs = Some(PendingHandshake { peer_id, hs });
+                        self.enqueue_tx(f, now, "DM_HS_MSG1");
+                    }
+                }
+            }
+            "dm" => {
+                let (peer_hex, msg) = split_first_word(rest);
+                let Some(peer_id) = parse_hex_8(peer_hex) else {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] usage: dm <peer16hex> <text>"
+                    );
+                    return;
+                };
+                let mut cbor = [0u8; 160];
+                let Ok(cbor_len) = encode_text_cbor(1, msg, &mut cbor) else {
+                    return;
+                };
+                let mut frame = [0u8; LORA_MAX_FRAME_LEN];
+                match self.node.send_dm(
+                    peer_id,
+                    cbor.get(..cbor_len).unwrap_or(&[]),
+                    3,
+                    true,
+                    false,
+                    None,
+                    &mut frame,
+                ) {
+                    Ok(n) => {
+                        if let Some(f) = frame.get(..n) {
+                            self.enqueue_tx(f, now, "DM_DATA");
+                        }
+                    }
+                    Err(e) => {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL ERR] send_dm={:?}",
+                            e
+                        );
+                    }
+                }
+            }
+            "group" => {
+                let mut cbor = [0u8; 128];
+                let Ok(cbor_len) = encode_text_cbor(1, rest, &mut cbor) else {
+                    return;
+                };
+                let mut frame = [0u8; LORA_MAX_FRAME_LEN];
+                match self.node.send_group(
+                    0,
+                    cbor.get(..cbor_len).unwrap_or(&[]),
+                    3,
+                    false,
+                    &mut frame,
+                ) {
+                    Ok(n) => {
+                        if let Some(f) = frame.get(..n) {
+                            self.enqueue_tx(f, now, "GROUP_DATA");
+                        }
+                    }
+                    Err(e) => {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL ERR] send_group={:?}",
+                            e
+                        );
+                    }
+                }
+            }
+            _ => {
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL ERR] unknown_cmd={} (try 'help')",
+                    cmd
+                );
+            }
+        }
+    }
+}
+
+fn derive_bench_sender_chain(sender_id: &[u8; 8]) -> [u8; 32] {
+    hkdf_expand_32(&BENCH_GROUP_MASTER, &[b"bench-sender", sender_id])
+}
+
+fn role_name(role: NodeRole) -> &'static str {
+    match role {
+        NodeRole::Leaf => "leaf",
+        NodeRole::Client => "client",
+        NodeRole::RouterFill => "fill",
+        NodeRole::RouterBackbone => "backbone",
+    }
+}
+
+fn encode_text_cbor(app_port: u64, text: &str, out: &mut [u8]) -> Result<usize, RadioError> {
+    let mut w = CborWriter::new(out);
+    w.write_map_header(2)
+        .map_err(|_| RadioError::FrameTooLarge)?;
+    w.write_uint(0).map_err(|_| RadioError::FrameTooLarge)?;
+    w.write_uint(app_port)
+        .map_err(|_| RadioError::FrameTooLarge)?;
+    w.write_uint(1).map_err(|_| RadioError::FrameTooLarge)?;
+    w.write_tstr(text).map_err(|_| RadioError::FrameTooLarge)?;
+    Ok(w.len())
+}
+
+fn extract_text_from_cbor(buf: &[u8]) -> &str {
+    let Some(&head) = buf.first() else {
+        return "<empty>";
+    };
+    if (head >> 5) != 5 {
+        return "<cbor>";
+    }
+    let pairs = usize::from(head & 0x1F);
+    let Some(rest) = buf.get(1..) else {
+        return "<cbor>";
+    };
+    let mut r = CborReader::new(rest);
+    for _ in 0..pairs {
+        let Ok(k) = r.read_uint() else {
+            return "<cbor>";
+        };
+        if k == 1 {
+            return r.read_text().unwrap_or("<utf8>");
+        }
+        if r.read_uint().is_err() {
+            return "<cbor>";
+        }
+    }
+    "<empty>"
+}
+
+fn split_first_word(s: &str) -> (&str, &str) {
+    let trimmed = s.trim();
+    match trimmed.find(' ') {
+        Some(idx) => {
+            let a = trimmed.get(..idx).unwrap_or(trimmed);
+            let b = trimmed.get(idx + 1..).unwrap_or("").trim();
+            (a, b)
+        }
+        None => (trimmed, ""),
+    }
+}
+
+fn encode_hex_8(bytes: &[u8; 8], out: &mut [u8; 16]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(hi) = out.get_mut(i * 2) {
+            *hi = HEX[usize::from(b >> 4)];
+        }
+        if let Some(lo) = out.get_mut(i * 2 + 1) {
+            *lo = HEX[usize::from(b & 0x0F)];
+        }
+    }
+}
+
+fn parse_hex_8(s: &str) -> Option<[u8; 8]> {
+    let bytes = s.as_bytes();
+    if bytes.len() != 16 {
+        return None;
+    }
+    let mut out = [0u8; 8];
+    for i in 0..8 {
+        let hi = hex_nibble(*bytes.get(i * 2)?)?;
+        let lo = hex_nibble(*bytes.get(i * 2 + 1)?)?;
+        if let Some(dst) = out.get_mut(i) {
+            *dst = (hi << 4) | lo;
+        }
+    }
+    Some(out)
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}

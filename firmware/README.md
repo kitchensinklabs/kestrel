@@ -1,0 +1,61 @@
+<!-- SPDX-License-Identifier: Apache-2.0 OR MIT -->
+
+# Kestrel v1 Bare-Metal Rust Firmware (`firmware/`)
+
+Pure Rust `#![no_std]` hardware bench firmware built directly on `kestrel-core`,
+`kestrel-hal`, `kestrel-radio-sx126x`, and `kestrel-node` using `esp-hal 1.2`.
+
+## Directory Layout
+
+- `kestrel-bench-app/` — MCU-agnostic `#![no_std]` `#![forbid(unsafe_code)]` interactive Kestrel v1 bench engine (serial CLI, `BEACON_IDENTITY`, on-air `Noise_IK` handshake + SAS, `DM_DATA` + `ACK_RECEIPT`, Mode A Ed25519 `GROUP_DATA`, blind relay with CSMA/CA backoff, status LED & display sink traits).
+- `esp32s3/` — Bare-metal Xtensa LX7 firmware supporting:
+  - `--features t3s3` — **LilyGO TLora T3-S3 V1.x** (SX1262 + 128×64 SSD1306 I2C OLED + GPIO37 status LED)
+  - `--features tdeck` — **LilyGO T-Deck** (SX1262 + 320×240 ST7789V IPS TFT on shared SPI2)
+- `esp32p4/` — Bare-metal RISC-V (`riscv32imafc-unknown-none-elf`) firmware for **LilyGO T-Display-P4 V1** (XL9535 I2C GPIO expander + SX1262 + UART0 console).
+
+## Building & Flashing
+
+### ESP32-S3 (LilyGO T-Deck & T3-S3 V1.x)
+
+Requires the Espressif Xtensa Rust toolchain (`espup install --targets esp32s3`) and `espflash`:
+
+```bash
+source ~/export-esp.sh
+cd firmware/esp32s3
+
+# LilyGO T-Deck (RouterBackbone + ST7789V 320x240 TFT)
+cargo +esp build --release --features tdeck
+espflash flash --chip esp32s3 target/xtensa-esp32s3-none-elf/release/kestrel-fw-esp32s3
+
+# LilyGO TLora T3-S3 V1.x (Client + SSD1306 OLED + GPIO37 LED)
+cargo +esp build --release --no-default-features --features t3s3
+espflash flash --chip esp32s3 target/xtensa-esp32s3-none-elf/release/kestrel-fw-esp32s3
+```
+
+### ESP32-P4 (LilyGO T-Display-P4 V1)
+
+Uses standard stable Rust with `rustup target add riscv32imafc-unknown-none-elf`:
+
+```bash
+cd firmware/esp32p4
+cargo build --release
+espflash flash --chip esp32p4 target/riscv32imafc-unknown-none-elf/release/kestrel-fw-esp32p4
+```
+
+> **Note for ESP32-P4 Revision v1.0 (ECO2) Engineering Silicon:**  
+> Upstream `esp-hal 1.2` targets ESP32-P4 revision `>= v3.0` (ECO5). When targeting rev `v1.0` (ECO2) boards:
+> 1. Keep `ESP_HAL_CONFIG_MIN_CHIP_REVISION = "100"` in `.cargo/config.toml` and pass `--min-chip-rev 1.0` to `espflash`.
+> 2. Patch `esp-hal` (`clic.rs` MMIO `0x2080_0008` + `mintstatus` CSR `0x346` + `memory.x` RAM ceiling `0x4FF7_C000` below ECO2 L2 cache), `esp-sync` (`raw.rs` MMIO `0x2080_0008`), and `esp-rom-sys` (`rom-functions.x` referencing `esp32p4.rom.{ld,libgcc.ld,rvfp.ld}` instead of `eco5`).
+
+## Interactive Serial CLI (`115200 8N1`)
+
+| Command | Description |
+| :--- | :--- |
+| `info` | Print board info, `node_id`, role, silicon ID, `dev_err`, RF params, and TX/RX/CRC stats |
+| `beacon` | Broadcast signed `BEACON_IDENTITY` frame |
+| `role <client\|backbone\|leaf>` | Switch forwarding role live |
+| `dm_init <16hex>` | Initiate `Noise_IK` handshake to a beacon-verified peer and display 6-digit SAS |
+| `dm <16hex> <text>` | Send forward-secret `DM_DATA` with `want_ack=true` |
+| `group <text>` | Broadcast Mode A Ed25519-signed sender-key `GROUP_DATA` |
+| `relayed <on\|off>` | Bench-only filter ignoring direct 0-hop frames to verify true 2-hop RF relaying |
+| `txpwr <dbm>` | Adjust SX1262 TX power (`-9..=14 dBm`) |

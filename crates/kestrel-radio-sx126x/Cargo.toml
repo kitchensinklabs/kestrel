@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+[package]
+name = "kestrel-radio-sx126x"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-slate no_std Semtech SX1261/SX1262 LoRa packet radio driver for Kestrel"
+
+[lints]
+workspace = true
+
+[dependencies]
+kestrel-hal = { path = "../kestrel-hal" }

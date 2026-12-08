@@ -5,9 +5,15 @@ resolver = "2"
 members = [
     "crates/kestrel-core",
     "crates/kestrel-hal",
+    "crates/kestrel-radio-sx126x",
     "crates/kestrel-node",
     "crates/kestrel-hal-std",
     "crates/kestrel-ffi",
+]
+exclude = [
+    "firmware/kestrel-bench-app",
+    "firmware/esp32s3",
+    "firmware/esp32p4",
 ]
 
 [workspace.package]

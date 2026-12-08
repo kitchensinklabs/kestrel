@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+[build]
+target = "riscv32imafc-unknown-none-elf"
+
+[env]
+ESP_HAL_CONFIG_MIN_CHIP_REVISION = "100"
+
+[target.riscv32imafc-unknown-none-elf]
+rustflags = [
+    "-C", "force-frame-pointers",
+]

@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+[package]
+name = "kestrel-fw-esp32s3"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Kestrel v1 bare-metal Rust firmware for LilyGO T3-S3 V1.x and T-Deck (ESP32-S3 + SX1262)"
+
+[features]
+default = ["tdeck"]
+tdeck = []
+t3s3 = []
+
+[dependencies]
+esp-hal = { version = "1.2", features = ["esp32s3", "unstable"] }
+esp-bootloader-esp-idf = { version = "0.6", features = ["esp32s3"] }
+esp-backtrace = { version = "0.20", features = ["esp32s3", "panic-handler", "println"] }
+esp-println = { version = "0.18", default-features = false, features = ["esp32s3", "jtag-serial"] }
+kestrel-core = { path = "../../crates/kestrel-core" }
+kestrel-hal = { path = "../../crates/kestrel-hal" }
+kestrel-radio-sx126x = { path = "../../crates/kestrel-radio-sx126x" }
+kestrel-bench-app = { path = "../kestrel-bench-app" }
+
+[profile.dev]
+opt-level = "s"
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+lto = "fat"
+debug = 2

@@ -219,6 +219,17 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         Self::new(identity, role, next_epoch, max_hourly_duty_permille)
     }
 
+    /// Current node forwarding role.
+    #[must_use]
+    pub const fn role(&self) -> NodeRole {
+        self.role
+    }
+
+    /// Update node forwarding role (e.g., `Client` <-> `RouterBackbone`).
+    pub fn set_role(&mut self, role: NodeRole) {
+        self.role = role;
+    }
+
     /// Current persisted boot epoch.
     #[must_use]
     pub const fn epoch(&self) -> u16 {
@@ -285,6 +296,21 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             }
         }
         Err(NodeError::TableFull)
+    }
+
+    /// Mutably borrow an installed `GroupChannel` by slot index (e.g., to install a sender chain).
+    pub fn group_mut(&mut self, idx: usize) -> Option<&mut GroupChannel<MAX_PEERS>> {
+        self.groups.get_mut(idx).and_then(Option::as_mut)
+    }
+
+    /// Allocate the next monotonic wire sequence number for externally framed control/handshake TX.
+    pub fn alloc_wire_seq(&mut self) -> Result<u32, NodeError> {
+        self.alloc_seq()
+    }
+
+    /// Record an externally constructed outbound frame for own-echo suppression.
+    pub fn record_outbound_frame(&mut self, epoch: u16, seq: u32, frame: &[u8]) {
+        self.record_outbound(epoch, seq, frame);
     }
 
     fn alloc_seq(&mut self) -> Result<u32, NodeError> {

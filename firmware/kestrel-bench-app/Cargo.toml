@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+[package]
+name = "kestrel-bench-app"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Shared no_std interactive RF bench firmware core for Kestrel hardware validation"
+
+[dependencies]
+kestrel-core = { path = "../../crates/kestrel-core" }
+kestrel-hal = { path = "../../crates/kestrel-hal" }
+kestrel-node = { path = "../../crates/kestrel-node" }
+kestrel-radio-sx126x = { path = "../../crates/kestrel-radio-sx126x" }
