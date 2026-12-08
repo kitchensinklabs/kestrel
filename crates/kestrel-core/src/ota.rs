@@ -12,7 +12,7 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use subtle::ConstantTimeEq;
 
-use crate::cbor::{validate_deterministic_cbor, CborReader};
+use crate::cbor::{validate_deterministic_cbor, CborReader, CborWriter};
 use crate::crypto::{blake2s_256, CryptoError, NodeIdentity};
 
 /// Domain prefix signed by release authority over Deterministic CBOR manifest bytes.
@@ -33,6 +33,32 @@ pub struct OtaManifest<'a> {
     pub image_size: u32,
     /// Full-image `BLAKE2s-256` cryptographic digest.
     pub image_blake2s_256: [u8; 32],
+}
+
+/// Encode an [`OtaManifest`] as strict RFC-0002 §4 Deterministic CBOR (`{0..=4}`).
+pub fn encode_ota_manifest(
+    manifest: &OtaManifest<'_>,
+    out: &mut [u8],
+) -> Result<usize, CryptoError> {
+    let mut w = CborWriter::new(out);
+    w.write_map_header(5)
+        .map_err(|_| CryptoError::FrameTooLarge)?;
+    w.write_uint(0).map_err(|_| CryptoError::FrameTooLarge)?;
+    w.write_uint(u64::from(manifest.target_board_id))
+        .map_err(|_| CryptoError::FrameTooLarge)?;
+    w.write_uint(1).map_err(|_| CryptoError::FrameTooLarge)?;
+    w.write_tstr(manifest.firmware_version)
+        .map_err(|_| CryptoError::FrameTooLarge)?;
+    w.write_uint(2).map_err(|_| CryptoError::FrameTooLarge)?;
+    w.write_uint(u64::from(manifest.security_version))
+        .map_err(|_| CryptoError::FrameTooLarge)?;
+    w.write_uint(3).map_err(|_| CryptoError::FrameTooLarge)?;
+    w.write_uint(u64::from(manifest.image_size))
+        .map_err(|_| CryptoError::FrameTooLarge)?;
+    w.write_uint(4).map_err(|_| CryptoError::FrameTooLarge)?;
+    w.write_bstr(&manifest.image_blake2s_256)
+        .map_err(|_| CryptoError::FrameTooLarge)?;
+    Ok(w.len())
 }
 
 /// Sign a Deterministic CBOR OTA manifest (`manifest_cbor || ed25519_sig(64)`).

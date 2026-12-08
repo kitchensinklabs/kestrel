@@ -551,96 +551,173 @@ pub mod tft {
     fn render_dashboard<C: TftCanvas>(c: &mut C, s: &DisplayState) {
         c.fill_rect(0, 0, WIDTH, 30, COL_HEADER);
         c.fill_rect(0, 30, WIDTH, 2, COL_CYAN);
-        draw_text_2x(c, 8, 7, "KESTREL v1 // T-DECK", 25, COL_WHITE, COL_HEADER);
+        let hdr_title = match s.ui_page {
+            1 => "KESTREL // CHAT [2/3]",
+            2 => "KESTREL // PEERS [3/3]",
+            _ => "KESTREL // T-DECK [1/3]",
+        };
+        draw_text_2x(c, 8, 7, hdr_title, 25, COL_WHITE, COL_HEADER);
 
-        draw_card(
-            c,
-            6,
-            38,
-            WIDTH - 12,
-            64,
-            if s.radio_ok { COL_GREEN } else { COL_GOLD },
-            COL_CARD,
-        );
-        let mut l1 = LineBuf::<25>::new();
-        let _ = write!(
-            l1,
-            "{} EP:{} {}",
-            s.role,
-            s.epoch,
-            if s.radio_ok { "SX1262 OK" } else { "FAULT" }
-        );
-        draw_text_2x(
-            c,
-            14,
-            43,
-            l1.as_str(),
-            24,
-            if s.radio_ok { COL_GREEN } else { COL_GOLD },
-            COL_CARD,
-        );
-
-        let nid = core::str::from_utf8(&s.node_id_hex).unwrap_or("?");
-        let mut l2 = LineBuf::<25>::new();
-        let _ = write!(l2, "ID:{}", nid);
-        draw_text_2x(c, 14, 63, l2.as_str(), 24, COL_WHITE, COL_CARD);
-
-        let mut l3 = LineBuf::<25>::new();
-        let _ = write!(
-            l3,
-            "906.8M SF{} 0x{:04X} {}",
-            s.sf,
-            s.sync_word,
-            if s.persisted { "KENC" } else { "RAM" }
-        );
-        draw_text_2x(c, 14, 83, l3.as_str(), 24, COL_MUTED, COL_CARD);
-
-        draw_card(
-            c,
-            6,
-            108,
-            WIDTH - 12,
-            46,
-            if s.last_sas.is_some() {
-                COL_GOLD
+        if s.ui_page == 1 {
+            // PAGE 1: Live Rolling Chat Feed
+            draw_card(c, 6, 38, WIDTH - 12, 168, COL_CYAN, COL_CARD);
+            if s.chat_count == 0 {
+                draw_text_2x(c, 14, 72, "NO MESSAGES YET", 24, COL_MUTED, COL_CARD);
+                draw_text_2x(c, 14, 104, "TYPE BELOW + ENTER", 24, COL_WHITE, COL_CARD);
             } else {
-                COL_CYAN
-            },
-            COL_CARD,
-        );
-        let mut l4 = LineBuf::<25>::new();
-        let _ = write!(
-            l4,
-            "TX:{:<3} RX:{:<3} RLY:{:<3}",
-            s.tx_count, s.rx_count, s.relay_count
-        );
-        draw_text_2x(c, 14, 114, l4.as_str(), 24, COL_CYAN, COL_CARD);
-
-        let mut l5 = LineBuf::<25>::new();
-        if let Some(sas) = s.last_sas {
-            let _ = write!(l5, "SAS:{:06}  {}dBm", sas, s.last_rssi);
-            draw_text_2x(c, 14, 134, l5.as_str(), 24, COL_GOLD, COL_CARD);
+                for i in 0..s.chat_count.min(4) {
+                    let y0 = 44 + (i as u16) * 40;
+                    let entry = &s.chat_log[i];
+                    let tag_s = core::str::from_utf8(&entry.tag).unwrap_or("MSG ");
+                    let src_s = core::str::from_utf8(&entry.src_short).unwrap_or("????");
+                    let txt_s =
+                        core::str::from_utf8(entry.text.get(..entry.text_len).unwrap_or(&[]))
+                            .unwrap_or("");
+                    let col = if &entry.tag == b"DM  " {
+                        COL_GOLD
+                    } else if &entry.tag == b"TX  " {
+                        COL_GREEN
+                    } else {
+                        COL_CYAN
+                    };
+                    let mut top = LineBuf::<24>::new();
+                    let _ = write!(top, "{} {}", tag_s.trim(), src_s);
+                    draw_text_2x(c, 14, y0, top.as_str(), 24, col, COL_CARD);
+                    draw_text_2x(
+                        c,
+                        14,
+                        y0 + 18,
+                        txt_s.get(..txt_s.len().min(24)).unwrap_or(""),
+                        24,
+                        COL_WHITE,
+                        COL_CARD,
+                    );
+                }
+            }
+        } else if s.ui_page == 2 {
+            // PAGE 2: Verified KeyStore Peer Roster & NextHop Routes
+            draw_card(c, 6, 38, WIDTH - 12, 168, COL_GOLD, COL_CARD);
+            let mut sum = LineBuf::<24>::new();
+            let _ = write!(sum, "PEERS:{} ROUTES:{} KENC", s.peer_count, s.route_count);
+            draw_text_2x(c, 14, 44, sum.as_str(), 24, COL_GOLD, COL_CARD);
+            if s.peer_count == 0 {
+                draw_text_2x(c, 14, 92, "WAITING FOR BEACONS...", 24, COL_MUTED, COL_CARD);
+            } else {
+                for i in 0..s.peer_count.min(4) {
+                    let y0 = 68 + (i as u16) * 34;
+                    let p = &s.peer_list[i];
+                    let id_s = core::str::from_utf8(&p.id_hex).unwrap_or("?");
+                    let mut row = LineBuf::<24>::new();
+                    if p.next_hop != 0 {
+                        let _ = write!(row, "{} {:04X}", id_s.get(..12).unwrap_or("?"), p.next_hop);
+                    } else {
+                        let _ = write!(row, "{} EP{}", id_s.get(..12).unwrap_or("?"), p.epoch);
+                    }
+                    draw_text_2x(
+                        c,
+                        14,
+                        y0,
+                        row.as_str(),
+                        24,
+                        if p.next_hop != 0 {
+                            COL_GREEN
+                        } else {
+                            COL_WHITE
+                        },
+                        COL_CARD,
+                    );
+                }
+            }
         } else {
-            let _ = write!(
-                l5,
-                "RSSI:{}dBm SNR:{}.{}dB",
-                s.last_rssi,
-                s.last_snr_tenths / 10,
-                (s.last_snr_tenths % 10).abs()
+            // PAGE 0: Primary Telemetry Dashboard
+            draw_card(
+                c,
+                6,
+                38,
+                WIDTH - 12,
+                64,
+                if s.radio_ok { COL_GREEN } else { COL_GOLD },
+                COL_CARD,
             );
-            draw_text_2x(c, 14, 134, l5.as_str(), 24, COL_WHITE, COL_CARD);
+            let mut l1 = LineBuf::<25>::new();
+            let _ = write!(
+                l1,
+                "{} EP:{} {}",
+                s.role,
+                s.epoch,
+                if s.radio_ok { "SX1262 OK" } else { "FAULT" }
+            );
+            draw_text_2x(
+                c,
+                14,
+                43,
+                l1.as_str(),
+                24,
+                if s.radio_ok { COL_GREEN } else { COL_GOLD },
+                COL_CARD,
+            );
+
+            let nid = core::str::from_utf8(&s.node_id_hex).unwrap_or("?");
+            let mut l2 = LineBuf::<25>::new();
+            let _ = write!(l2, "ID:{}", nid);
+            draw_text_2x(c, 14, 63, l2.as_str(), 24, COL_WHITE, COL_CARD);
+
+            let mut l3 = LineBuf::<25>::new();
+            let _ = write!(
+                l3,
+                "906.8M SF{} 0x{:04X} P:{}",
+                s.sf, s.sync_word, s.peer_count
+            );
+            draw_text_2x(c, 14, 83, l3.as_str(), 24, COL_MUTED, COL_CARD);
+
+            draw_card(
+                c,
+                6,
+                108,
+                WIDTH - 12,
+                46,
+                if s.last_sas.is_some() {
+                    COL_GOLD
+                } else {
+                    COL_CYAN
+                },
+                COL_CARD,
+            );
+            let mut l4 = LineBuf::<25>::new();
+            let _ = write!(
+                l4,
+                "TX:{:<3} RX:{:<3} RLY:{:<3}",
+                s.tx_count, s.rx_count, s.relay_count
+            );
+            draw_text_2x(c, 14, 114, l4.as_str(), 24, COL_CYAN, COL_CARD);
+
+            let mut l5 = LineBuf::<25>::new();
+            if let Some(sas) = s.last_sas {
+                let _ = write!(l5, "SAS:{:06}  {}dBm", sas, s.last_rssi);
+                draw_text_2x(c, 14, 134, l5.as_str(), 24, COL_GOLD, COL_CARD);
+            } else {
+                let _ = write!(
+                    l5,
+                    "RSSI:{}dBm SNR:{}.{}dB",
+                    s.last_rssi,
+                    s.last_snr_tenths / 10,
+                    (s.last_snr_tenths % 10).abs()
+                );
+                draw_text_2x(c, 14, 134, l5.as_str(), 24, COL_WHITE, COL_CARD);
+            }
+
+            draw_card(c, 6, 160, WIDTH - 12, 46, COL_GREEN, COL_CARD);
+            let hl =
+                core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[])).unwrap_or("");
+            draw_text_2x(c, 14, 166, hl, 24, COL_GREEN, COL_CARD);
+
+            let msg =
+                core::str::from_utf8(s.last_msg.get(..s.last_msg_len).unwrap_or(&[])).unwrap_or("");
+            let line_a = msg.get(..msg.len().min(24)).unwrap_or("");
+            draw_text_2x(c, 14, 186, line_a, 24, COL_WHITE, COL_CARD);
         }
 
-        draw_card(c, 6, 160, WIDTH - 12, 46, COL_GREEN, COL_CARD);
-        let hl =
-            core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[])).unwrap_or("");
-        draw_text_2x(c, 14, 166, hl, 24, COL_GREEN, COL_CARD);
-
-        let msg =
-            core::str::from_utf8(s.last_msg.get(..s.last_msg_len).unwrap_or(&[])).unwrap_or("");
-        let line_a = msg.get(..msg.len().min(24)).unwrap_or("");
-        draw_text_2x(c, 14, 186, line_a, 24, COL_WHITE, COL_CARD);
-
+        // Bottom T-Deck Keyboard Compose Bar (always active on every page!)
         draw_card(c, 6, 211, WIDTH - 12, 25, COL_CYAN, COL_INPUT);
         let mut comp = LineBuf::<25>::new();
         if s.compose_len > 0 {

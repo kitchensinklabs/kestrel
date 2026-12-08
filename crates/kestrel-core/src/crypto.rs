@@ -873,4 +873,64 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
         }
         None
     }
+
+    /// Iterate over all non-evictable `Pinned` peer records.
+    pub fn pinned_iter(&self) -> impl Iterator<Item = &PeerRecord> {
+        self.pinned.iter().flatten()
+    }
+
+    /// Iterate over all LRU `Observed` peer records (oldest to newest).
+    pub fn observed_iter(&self) -> impl Iterator<Item = &PeerRecord> {
+        self.observed
+            .get(..self.observed_len)
+            .unwrap_or(&[])
+            .iter()
+            .flatten()
+    }
+
+    /// Restore a verified `Observed` peer record from authenticated `KENC` v1 storage (`RFC-0003 §2.3`).
+    ///
+    /// Re-verifies self-certifying `NodeId` binding, rejects low-order X25519 keys, and enforces
+    /// duplicate-key / conflict invariants so even corrupted storage can never weaken trust.
+    pub fn restore_observed(
+        &mut self,
+        node_id: [u8; 8],
+        ed_pub: [u8; 32],
+        x_pub: [u8; 32],
+        last_beacon_epoch: u16,
+        last_beacon_seq: u32,
+    ) -> Result<(), KeyStoreError> {
+        if derive_node_id(&ed_pub).map_err(|_| KeyStoreError::NodeIdMismatch)? != node_id {
+            return Err(KeyStoreError::NodeIdMismatch);
+        }
+        if is_low_order_x25519(&x_pub) {
+            return Err(KeyStoreError::WeakX25519Key);
+        }
+        self.check_duplicate_keys(node_id, &ed_pub, &x_pub)?;
+        if let Some(existing) = self.get(&node_id) {
+            if existing.ed_pub != ed_pub || existing.x_pub != x_pub {
+                return Err(KeyStoreError::KeyConflict);
+            }
+            return Ok(());
+        }
+        if MAX_OBSERVED == 0 {
+            return Ok(());
+        }
+        if self.observed_len >= MAX_OBSERVED {
+            self.observed.copy_within(1.., 0);
+            self.observed_len = MAX_OBSERVED - 1;
+        }
+        if let Some(slot) = self.observed.get_mut(self.observed_len) {
+            *slot = Some(PeerRecord {
+                node_id,
+                ed_pub,
+                x_pub,
+                pinned: false,
+                last_beacon_epoch,
+                last_beacon_seq,
+            });
+            self.observed_len += 1;
+        }
+        Ok(())
+    }
 }

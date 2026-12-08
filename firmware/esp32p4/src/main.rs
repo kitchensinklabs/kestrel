@@ -23,7 +23,7 @@ use esp_backtrace as _;
 use esp_hal::{
     clock::CpuClock,
     delay::Delay,
-    gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
+    gpio::{DriveMode, Input, InputConfig, Level, Output, OutputConfig, Pull},
     i2c::master::{Config as I2cConfig, I2c},
     psram::{Psram, PsramConfig, PsramTimingParams},
     rng::Rng,
@@ -278,13 +278,46 @@ fn main() -> ! {
     let mut console = EspUartConsole { uart };
     console.write_str("\r\n[KESTREL] Starting LilyGO T-Display-P4 V1 (ESP32-P4 RISC-V)...\r\n");
 
+    // Textbook I2C0 bus recovery (9 open-drain SCL clocks + STOP) before attaching I2C master:
+    // if the MCU warm-resets mid-GT9895/XL9535 read, the slave can hold SDA LOW until clocked out.
+    let (mut sda_pin, mut scl_pin) = (peripherals.GPIO7, peripherals.GPIO8);
+    {
+        let mut scl = Output::new(
+            scl_pin.reborrow(),
+            Level::High,
+            OutputConfig::default()
+                .with_drive_mode(DriveMode::OpenDrain)
+                .with_pull(Pull::Up),
+        );
+        let mut sda = Output::new(
+            sda_pin.reborrow(),
+            Level::High,
+            OutputConfig::default()
+                .with_drive_mode(DriveMode::OpenDrain)
+                .with_pull(Pull::Up),
+        );
+        let delay = Delay::new();
+        for _ in 0..9 {
+            scl.set_low();
+            delay.delay_micros(10);
+            scl.set_high();
+            delay.delay_micros(10);
+        }
+        sda.set_low();
+        delay.delay_micros(10);
+        scl.set_high();
+        delay.delay_micros(10);
+        sda.set_high();
+        delay.delay_micros(10);
+    }
+
     let i2c = I2c::new(
         peripherals.I2C0,
         I2cConfig::default().with_frequency(Rate::from_khz(100)),
     )
     .expect("I2C0 init")
-    .with_sda(peripherals.GPIO7)
-    .with_scl(peripherals.GPIO8);
+    .with_sda(sda_pin)
+    .with_scl(scl_pin);
 
     let mut xl9535 = match Xl9535::init(i2c) {
         Ok(x) => x,
@@ -462,6 +495,7 @@ fn main() -> ! {
                                 display::TouchAction::GroupPing => {
                                     app.send_group_text("P4 AMOLED touch ping!")
                                 }
+                                display::TouchAction::CyclePage => app.cycle_ui_page(),
                                 display::TouchAction::CycleBrightness => {
                                     brightness_idx = (brightness_idx + 1) % BRIGHTNESS_STEPS.len();
                                     let (pct, raw) = BRIGHTNESS_STEPS[brightness_idx];

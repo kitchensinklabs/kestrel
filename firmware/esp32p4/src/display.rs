@@ -40,13 +40,15 @@ const fn rgb565(r: u8, g: u8, b: u8) -> u16 {
     (((r as u16) & 0xF8) << 8) | (((g as u16) & 0xFC) << 3) | ((b as u16) >> 3)
 }
 
-/// Interactive touch button hit-test action for the bottom AMOLED bar (`y = 1090..1206`).
+/// Interactive touch button hit-test action for the bottom AMOLED bar (`y = 1080..1216`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TouchAction {
     /// Broadcast an immediate signed Ed25519 node beacon.
     Beacon,
     /// Broadcast a Mode A Ed25519-signed group ping.
     GroupPing,
+    /// Cycle multi-page UI view (`DASH -> CHAT -> PEERS -> DASH`).
+    CyclePage,
     /// Cycle AMOLED panel brightness (`100% -> 55% -> 20% -> 100%`).
     CycleBrightness,
 }
@@ -56,11 +58,13 @@ pub fn hit_test_touch(x: usize, y: usize) -> Option<TouchAction> {
     if !(1080..=1216).contains(&y) {
         return None;
     }
-    if (20..=194).contains(&x) {
+    if (20..=152).contains(&x) {
         Some(TouchAction::Beacon)
-    } else if (198..=370).contains(&x) {
+    } else if (154..=284).contains(&x) {
         Some(TouchAction::GroupPing)
-    } else if (374..=548).contains(&x) {
+    } else if (286..=416).contains(&x) {
+        Some(TouchAction::CyclePage)
+    } else if (418..=548).contains(&x) {
         Some(TouchAction::CycleBrightness)
     } else {
         None
@@ -402,132 +406,259 @@ impl DisplaySink for Rm69a10Display<'_> {
         // Top Header Card (inset safely inside rounded AMOLED bezel corners)
         fill_rect(fb, 24, 30, WIDTH - 48, 86, COL_HEADER);
         fill_rect(fb, 24, 116, WIDTH - 48, 4, COL_CYAN);
-        draw_text(fb, 44, 58, 4, "KESTREL v1 // P4", COL_WHITE, COL_HEADER);
-
-        // Card 1: Node Role, Persisted Epoch & Hardware Badges
-        draw_card(
-            fb,
-            24,
-            138,
-            WIDTH - 48,
-            124,
-            if s.radio_ok { COL_GREEN } else { COL_RED },
-        );
-        let mut l1 = LineBuf::<24>::new();
-        let _ = write!(l1, "ROLE:{}  EP:{}", s.role, s.epoch);
-        draw_text(
-            fb,
-            46,
-            158,
-            4,
-            l1.as_str(),
-            if s.radio_ok { COL_GREEN } else { COL_RED },
-            COL_CARD,
-        );
-        let mut l2 = LineBuf::<26>::new();
-        let _ = write!(
-            l2,
-            "{}  |  {}",
-            if s.radio_ok { "SX1262 OK" } else { "RF FAULT" },
-            if s.persisted {
-                "KENC FLASH"
-            } else {
-                "EPHEMERAL"
-            }
-        );
-        draw_text(fb, 46, 208, 3, l2.as_str(), COL_CYAN, COL_CARD);
-
-        // Card 2: Node Identity (BLAKE2s-64)
-        draw_card(fb, 24, 280, WIDTH - 48, 120, COL_CYAN);
-        draw_text(
-            fb,
-            46,
-            298,
-            3,
-            "NODE IDENTITY (BLAKE2S)",
-            COL_MUTED,
-            COL_CARD,
-        );
-        let nid = core::str::from_utf8(&s.node_id_hex).unwrap_or("?");
-        draw_text(fb, 46, 342, 4, nid, COL_WHITE, COL_CARD);
-
-        // Card 3: LoRa Radio PHY Profile
-        draw_card(fb, 24, 418, WIDTH - 48, 120, COL_CYAN);
-        draw_text(fb, 46, 436, 3, "LORA PHY PROFILE", COL_MUTED, COL_CARD);
-        let mut l3 = LineBuf::<28>::new();
-        let _ = write!(l3, "906.875M SF{} 0x{:04X}", s.sf, s.sync_word);
-        draw_text(fb, 46, 480, 4, l3.as_str(), COL_CYAN, COL_CARD);
-
-        // Card 4: RF Counters & Link Signal / Noise_IK SAS
-        draw_card(
-            fb,
-            24,
-            556,
-            WIDTH - 48,
-            192,
-            if s.last_sas.is_some() {
-                COL_GOLD
-            } else {
-                COL_CYAN
-            },
-        );
-        let mut l4 = LineBuf::<24>::new();
-        let _ = write!(l4, "TX:{:<4} RX:{:<4}", s.tx_count, s.rx_count);
-        draw_text(fb, 46, 578, 4, l4.as_str(), COL_CYAN, COL_CARD);
-
-        let mut l5 = LineBuf::<24>::new();
-        let _ = write!(l5, "RLY:{:<3} CRC:{:<3}", s.relay_count, s.crc_errors);
-        draw_text(fb, 46, 632, 4, l5.as_str(), COL_WHITE, COL_CARD);
-
-        let mut l6 = LineBuf::<24>::new();
-        if let Some(sas) = s.last_sas {
-            let _ = write!(l6, "SAS:{:06} {}dBm", sas, s.last_rssi);
-            draw_text(fb, 46, 690, 4, l6.as_str(), COL_GOLD, COL_CARD);
-        } else {
-            let _ = write!(
-                l6,
-                "RSSI:{} SNR:{}.{}",
-                s.last_rssi,
-                s.last_snr_tenths / 10,
-                (s.last_snr_tenths % 10).abs()
-            );
-            draw_text(fb, 46, 690, 4, l6.as_str(), COL_GREEN, COL_CARD);
-        }
-
-        // Card 5: Live Event & Last Verified Message
-        draw_card(fb, 24, 766, WIDTH - 48, 294, COL_GREEN);
-        let hl =
-            core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[])).unwrap_or("");
-        draw_text(fb, 46, 792, 4, hl, COL_GREEN, COL_CARD);
-
-        let msg =
-            core::str::from_utf8(s.last_msg.get(..s.last_msg_len).unwrap_or(&[])).unwrap_or("");
-        let line_a = msg.get(..msg.len().min(25)).unwrap_or("");
-        let line_b = if msg.len() > 25 {
-            msg.get(25..msg.len().min(48)).unwrap_or("")
-        } else {
-            ""
+        let page_title = match s.ui_page {
+            1 => "KESTREL // CHAT",
+            2 => "KESTREL // PEERS",
+            _ => "KESTREL v1 // P4",
         };
-        draw_text(fb, 46, 862, 3, line_a, COL_WHITE, COL_CARD);
-        if !line_b.is_empty() {
-            draw_text(fb, 46, 908, 3, line_b, COL_WHITE, COL_CARD);
-        }
-        draw_text(
-            fb,
-            46,
-            998,
-            3,
-            "NOISE_IK + MODE A ED25519",
-            COL_MUTED,
-            COL_CARD,
-        );
+        draw_text(fb, 44, 58, 4, page_title, COL_WHITE, COL_HEADER);
 
-        // Bottom Interactive Touch Action Bar (GT9895 @ I2C 0x5D)
-        draw_button(fb, 24, 1088, 166, 98, COL_GREEN, "BEACON");
-        draw_button(fb, 201, 1088, 166, 98, COL_CYAN, "PING");
-        let mut br_lbl = LineBuf::<10>::new();
-        let _ = write!(br_lbl, "BR:{}%", s.brightness_pct);
-        draw_button(fb, 378, 1088, 166, 98, COL_GOLD, br_lbl.as_str());
+        if s.ui_page == 1 {
+            // PAGE 1: Live Rolling Chat Feed (4 obsidian message cards)
+            draw_card(fb, 24, 138, WIDTH - 48, 88, COL_CYAN);
+            let mut hdr_l = LineBuf::<28>::new();
+            let _ = write!(
+                hdr_l,
+                "MSGS:{}  PEERS:{}  EP:{}",
+                s.chat_count, s.peer_count, s.epoch
+            );
+            draw_text(fb, 46, 168, 3, hdr_l.as_str(), COL_CYAN, COL_CARD);
+
+            if s.chat_count == 0 {
+                draw_card(fb, 24, 246, WIDTH - 48, 220, COL_MUTED);
+                draw_text(fb, 46, 288, 4, "NO MESSAGES YET", COL_MUTED, COL_CARD);
+                draw_text(
+                    fb,
+                    46,
+                    354,
+                    3,
+                    "TAP PING OR TYPE ON T-DECK",
+                    COL_WHITE,
+                    COL_CARD,
+                );
+            } else {
+                for i in 0..s.chat_count.min(4) {
+                    let y0 = 246 + i * 204;
+                    let entry = &s.chat_log[i];
+                    let tag_s = core::str::from_utf8(&entry.tag).unwrap_or("MSG ");
+                    let src_s = core::str::from_utf8(&entry.src_short).unwrap_or("????");
+                    let txt_s =
+                        core::str::from_utf8(entry.text.get(..entry.text_len).unwrap_or(&[]))
+                            .unwrap_or("");
+                    let accent = if &entry.tag == b"DM  " {
+                        COL_GOLD
+                    } else if &entry.tag == b"TX  " {
+                        COL_GREEN
+                    } else {
+                        COL_CYAN
+                    };
+                    draw_card(fb, 24, y0, WIDTH - 48, 184, accent);
+                    let mut meta = LineBuf::<24>::new();
+                    let _ = write!(meta, "[{}] FROM {}", tag_s.trim(), src_s);
+                    draw_text(fb, 46, y0 + 24, 3, meta.as_str(), accent, COL_CARD);
+                    let la = txt_s.get(..txt_s.len().min(20)).unwrap_or("");
+                    let lb = if txt_s.len() > 20 {
+                        txt_s.get(20..txt_s.len().min(28)).unwrap_or("")
+                    } else {
+                        ""
+                    };
+                    draw_text(fb, 46, y0 + 78, 4, la, COL_WHITE, COL_CARD);
+                    if !lb.is_empty() {
+                        draw_text(fb, 46, y0 + 126, 4, lb, COL_WHITE, COL_CARD);
+                    }
+                }
+            }
+        } else if s.ui_page == 2 {
+            // PAGE 2: Verified KeyStore Peer Roster & NextHopTable Routes
+            draw_card(fb, 24, 138, WIDTH - 48, 100, COL_GOLD);
+            let mut hdr_p = LineBuf::<28>::new();
+            let _ = write!(hdr_p, "PEERS:{}  ROUTES:{}", s.peer_count, s.route_count);
+            draw_text(fb, 46, 160, 4, hdr_p.as_str(), COL_GOLD, COL_CARD);
+            draw_text(
+                fb,
+                46,
+                204,
+                3,
+                if s.persisted {
+                    "KENC PEERS.BIN PERSISTED"
+                } else {
+                    "RAM KEYSTORE ONLY"
+                },
+                COL_CYAN,
+                COL_CARD,
+            );
+
+            if s.peer_count == 0 {
+                draw_card(fb, 24, 258, WIDTH - 48, 220, COL_MUTED);
+                draw_text(fb, 46, 300, 4, "NO PEERS YET", COL_MUTED, COL_CARD);
+                draw_text(
+                    fb,
+                    46,
+                    366,
+                    3,
+                    "WAITING FOR SIGNED BEACON",
+                    COL_WHITE,
+                    COL_CARD,
+                );
+            } else {
+                for i in 0..s.peer_count.min(5) {
+                    let y0 = 258 + i * 160;
+                    let p = &s.peer_list[i];
+                    let id_s = core::str::from_utf8(&p.id_hex).unwrap_or("?");
+                    let accent = if p.pinned {
+                        COL_GOLD
+                    } else if p.next_hop != 0 {
+                        COL_GREEN
+                    } else {
+                        COL_CYAN
+                    };
+                    draw_card(fb, 24, y0, WIDTH - 48, 142, accent);
+                    draw_text(fb, 46, y0 + 24, 4, id_s, COL_WHITE, COL_CARD);
+                    let mut pinfo = LineBuf::<28>::new();
+                    if p.next_hop != 0 {
+                        let _ = write!(
+                            pinfo,
+                            "EP:{:<3} NH:0x{:04X} {}",
+                            p.epoch,
+                            p.next_hop,
+                            if p.pinned { "PIN" } else { "OBS" }
+                        );
+                    } else {
+                        let _ = write!(
+                            pinfo,
+                            "EP:{:<3} DIRECT    {}",
+                            p.epoch,
+                            if p.pinned { "PIN" } else { "OBS" }
+                        );
+                    }
+                    draw_text(fb, 46, y0 + 84, 3, pinfo.as_str(), accent, COL_CARD);
+                }
+            }
+        } else {
+            // PAGE 0: Primary Telemetry Dashboard
+            draw_card(
+                fb,
+                24,
+                138,
+                WIDTH - 48,
+                124,
+                if s.radio_ok { COL_GREEN } else { COL_RED },
+            );
+            let mut l1 = LineBuf::<24>::new();
+            let _ = write!(l1, "ROLE:{}  EP:{}", s.role, s.epoch);
+            draw_text(
+                fb,
+                46,
+                158,
+                4,
+                l1.as_str(),
+                if s.radio_ok { COL_GREEN } else { COL_RED },
+                COL_CARD,
+            );
+            let mut l2 = LineBuf::<26>::new();
+            let _ = write!(
+                l2,
+                "{} | {} | P:{}",
+                if s.radio_ok { "SX1262 OK" } else { "RF FAULT" },
+                if s.persisted { "KENC" } else { "RAM" },
+                s.peer_count
+            );
+            draw_text(fb, 46, 208, 3, l2.as_str(), COL_CYAN, COL_CARD);
+
+            draw_card(fb, 24, 280, WIDTH - 48, 120, COL_CYAN);
+            draw_text(
+                fb,
+                46,
+                298,
+                3,
+                "NODE IDENTITY (BLAKE2S)",
+                COL_MUTED,
+                COL_CARD,
+            );
+            let nid = core::str::from_utf8(&s.node_id_hex).unwrap_or("?");
+            draw_text(fb, 46, 342, 4, nid, COL_WHITE, COL_CARD);
+
+            draw_card(fb, 24, 418, WIDTH - 48, 120, COL_CYAN);
+            draw_text(fb, 46, 436, 3, "LORA PHY PROFILE", COL_MUTED, COL_CARD);
+            let mut l3 = LineBuf::<28>::new();
+            let _ = write!(l3, "906.875M SF{} 0x{:04X}", s.sf, s.sync_word);
+            draw_text(fb, 46, 480, 4, l3.as_str(), COL_CYAN, COL_CARD);
+
+            draw_card(
+                fb,
+                24,
+                556,
+                WIDTH - 48,
+                192,
+                if s.last_sas.is_some() {
+                    COL_GOLD
+                } else {
+                    COL_CYAN
+                },
+            );
+            let mut l4 = LineBuf::<24>::new();
+            let _ = write!(l4, "TX:{:<4} RX:{:<4}", s.tx_count, s.rx_count);
+            draw_text(fb, 46, 578, 4, l4.as_str(), COL_CYAN, COL_CARD);
+
+            let mut l5 = LineBuf::<24>::new();
+            let _ = write!(l5, "RLY:{:<3} CRC:{:<3}", s.relay_count, s.crc_errors);
+            draw_text(fb, 46, 632, 4, l5.as_str(), COL_WHITE, COL_CARD);
+
+            let mut l6 = LineBuf::<24>::new();
+            if let Some(sas) = s.last_sas {
+                let _ = write!(l6, "SAS:{:06} {}dBm", sas, s.last_rssi);
+                draw_text(fb, 46, 690, 4, l6.as_str(), COL_GOLD, COL_CARD);
+            } else {
+                let _ = write!(
+                    l6,
+                    "RSSI:{} SNR:{}.{}",
+                    s.last_rssi,
+                    s.last_snr_tenths / 10,
+                    (s.last_snr_tenths % 10).abs()
+                );
+                draw_text(fb, 46, 690, 4, l6.as_str(), COL_GREEN, COL_CARD);
+            }
+
+            draw_card(fb, 24, 766, WIDTH - 48, 294, COL_GREEN);
+            let hl =
+                core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[])).unwrap_or("");
+            draw_text(fb, 46, 792, 4, hl, COL_GREEN, COL_CARD);
+
+            let msg =
+                core::str::from_utf8(s.last_msg.get(..s.last_msg_len).unwrap_or(&[])).unwrap_or("");
+            let line_a = msg.get(..msg.len().min(25)).unwrap_or("");
+            let line_b = if msg.len() > 25 {
+                msg.get(25..msg.len().min(48)).unwrap_or("")
+            } else {
+                ""
+            };
+            draw_text(fb, 46, 862, 3, line_a, COL_WHITE, COL_CARD);
+            if !line_b.is_empty() {
+                draw_text(fb, 46, 908, 3, line_b, COL_WHITE, COL_CARD);
+            }
+            draw_text(
+                fb,
+                46,
+                998,
+                3,
+                "NOISE_IK + MODE A ED25519",
+                COL_MUTED,
+                COL_CARD,
+            );
+        }
+
+        // Bottom 4-Button Interactive Touch Action Bar (GT9895 @ I2C 0x5D)
+        draw_button(fb, 24, 1088, 124, 98, COL_GREEN, "BCN");
+        draw_button(fb, 156, 1088, 124, 98, COL_CYAN, "PING");
+        let page_lbl = match s.ui_page {
+            1 => "CHAT",
+            2 => "PEER",
+            _ => "DASH",
+        };
+        draw_button(fb, 288, 1088, 124, 98, COL_WHITE, page_lbl);
+        let mut br_lbl = LineBuf::<8>::new();
+        let _ = write!(br_lbl, "BR{}", s.brightness_pct);
+        draw_button(fb, 420, 1088, 124, 98, COL_GOLD, br_lbl.as_str());
 
         dpi.commit();
         self.front_idx ^= 1;

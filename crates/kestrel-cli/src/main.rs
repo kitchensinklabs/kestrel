@@ -13,6 +13,11 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 use kestrel_core::companion::{CompanionHandshake, CompanionSession};
+use kestrel_core::crypto::{blake2s_256, NodeIdentity};
+use kestrel_core::ota::{
+    encode_ota_manifest, sign_ota_manifest, verify_ota_image, verify_ota_manifest, OtaManifest,
+    MAX_OTA_MANIFEST_LEN,
+};
 use kestrel_hal::CryptoRng;
 use kestrel_hal_std::OsCryptoRng;
 
@@ -261,8 +266,142 @@ fn default_key_path() -> PathBuf {
 
 fn print_usage() {
     eprintln!(
-        "Usage: kestrel-cli --port <serial_dev> [--key <path>] [--yes] <pair | status | cmd <args...>>"
+        "Usage:\n  \
+         kestrel-cli --port <serial_dev> [--key <path>] [--yes] <pair | status | cmd <args...>>\n  \
+         kestrel-cli ota-keygen <seed_out_path>\n  \
+         kestrel-cli ota-sign <seed_path> <board_id_u32> <fw_version> <sec_ver_u32> <image_path> <manifest_out>\n  \
+         kestrel-cli ota-verify <pub_hex_64> <board_id_u32> <min_sec_ver_u32> <manifest_path> <image_path>"
     );
+}
+
+fn run_ota_subcommand(subcmd: &str, rest: &[String]) -> Result<(), String> {
+    match subcmd {
+        "ota-keygen" => ota_keygen(rest),
+        "ota-sign" => ota_sign(rest),
+        "ota-verify" => ota_verify(rest),
+        _ => Err(format!("unknown OTA command: {subcmd}")),
+    }
+}
+
+fn ota_keygen(rest: &[String]) -> Result<(), String> {
+    let out_path = rest
+        .first()
+        .ok_or_else(|| "usage: ota-keygen <seed_out_path>".to_string())?;
+    let mut seed = [0u8; 32];
+    let mut rng = OsCryptoRng;
+    rng.fill_bytes(&mut seed)
+        .map_err(|_| "OS CSPRNG fault".to_string())?;
+    let id =
+        NodeIdentity::from_seeds(seed, [0x4B; 32]).map_err(|e| format!("keygen failed: {e:?}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(out_path)
+            .map_err(|e| format!("write {out_path}: {e}"))?;
+        f.write_all(&seed)
+            .map_err(|e| format!("write {out_path}: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(out_path, &seed).map_err(|e| format!("write {out_path}: {e}"))?;
+    }
+    println!(
+        "[kestrel-cli] OTA Ed25519 release seed saved to {out_path}\n[kestrel-cli] pinned_ed25519_pub={}",
+        encode_hex(id.ed_pub())
+    );
+    Ok(())
+}
+
+fn ota_sign(rest: &[String]) -> Result<(), String> {
+    let usage = || {
+        "usage: ota-sign <seed_path> <board_id> <fw_version> <sec_ver> <image> <manifest_out>"
+            .to_string()
+    };
+    let seed_path = rest.first().ok_or_else(usage)?;
+    let board_arg = rest.get(1).ok_or_else(usage)?;
+    let fw_ver = rest.get(2).ok_or_else(usage)?.as_str();
+    let sec_arg = rest.get(3).ok_or_else(usage)?;
+    let image_path = rest.get(4).ok_or_else(usage)?;
+    let out_path = rest.get(5).ok_or_else(usage)?;
+
+    let seed_bytes = fs::read(seed_path).map_err(|e| format!("read seed {seed_path}: {e}"))?;
+    let seed: [u8; 32] = seed_bytes
+        .try_into()
+        .map_err(|_| "OTA seed file must be exactly 32 bytes".to_string())?;
+    let board_id = parse_u32_auto(board_arg)?;
+    let sec_ver = parse_u32_auto(sec_arg)?;
+    let image = fs::read(image_path).map_err(|e| format!("read image {image_path}: {e}"))?;
+    let image_size =
+        u32::try_from(image.len()).map_err(|_| "firmware image exceeds u32 length".to_string())?;
+    let digest = blake2s_256(&image);
+
+    let authority =
+        NodeIdentity::from_seeds(seed, [0x4B; 32]).map_err(|e| format!("invalid seed: {e:?}"))?;
+    let manifest = OtaManifest {
+        target_board_id: board_id,
+        firmware_version: fw_ver,
+        security_version: sec_ver,
+        image_size,
+        image_blake2s_256: digest,
+    };
+    let mut cbor = [0u8; MAX_OTA_MANIFEST_LEN];
+    let cbor_len =
+        encode_ota_manifest(&manifest, &mut cbor).map_err(|e| format!("encode manifest: {e:?}"))?;
+    let mut envelope = [0u8; MAX_OTA_MANIFEST_LEN + 64];
+    let env_len = sign_ota_manifest(
+        &authority,
+        cbor.get(..cbor_len).unwrap_or(&[]),
+        &mut envelope,
+    )
+    .map_err(|e| format!("sign manifest: {e:?}"))?;
+    fs::write(out_path, envelope.get(..env_len).unwrap_or(&[]))
+        .map_err(|e| format!("write manifest {out_path}: {e}"))?;
+    println!(
+        "[kestrel-cli] signed OTA manifest ({env_len} B) -> {out_path} | board=0x{board_id:08x} ver={fw_ver} sec_ver={sec_ver} size={image_size} blake2s={}",
+        encode_hex(&digest)
+    );
+    Ok(())
+}
+
+fn ota_verify(rest: &[String]) -> Result<(), String> {
+    let usage =
+        || "usage: ota-verify <pub_hex_64> <board_id> <min_sec_ver> <manifest> <image>".to_string();
+    let pk_hex = rest.first().ok_or_else(usage)?;
+    let board_arg = rest.get(1).ok_or_else(usage)?;
+    let min_sec_arg = rest.get(2).ok_or_else(usage)?;
+    let man_path = rest.get(3).ok_or_else(usage)?;
+    let img_path = rest.get(4).ok_or_else(usage)?;
+
+    let pk_vec = decode_hex(pk_hex)?;
+    let pk: [u8; 32] = pk_vec
+        .try_into()
+        .map_err(|_| "public key hex must decode to 32 bytes".to_string())?;
+    let board_id = parse_u32_auto(board_arg)?;
+    let min_sec_ver = parse_u32_auto(min_sec_arg)?;
+    let signed = fs::read(man_path).map_err(|e| format!("read manifest: {e}"))?;
+    let image = fs::read(img_path).map_err(|e| format!("read image: {e}"))?;
+    let m = verify_ota_manifest(&signed, &[pk], board_id, min_sec_ver)
+        .map_err(|e| format!("manifest verification failed: {e:?}"))?;
+    verify_ota_image(&m, &image).map_err(|e| format!("image digest failed: {e:?}"))?;
+    println!(
+        "[kestrel-cli] OTA VERIFIED OK | board=0x{:08x} ver={} sec_ver={} size={}",
+        m.target_board_id, m.firmware_version, m.security_version, m.image_size
+    );
+    Ok(())
+}
+
+fn parse_u32_auto(s: &str) -> Result<u32, String> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).map_err(|e| format!("invalid hex u32 '{s}': {e}"))
+    } else {
+        s.parse::<u32>()
+            .map_err(|e| format!("invalid u32 '{s}': {e}"))
+    }
 }
 
 fn connect_with_boot_retry<R: BufRead, W: Write>(
@@ -309,6 +448,12 @@ fn run() -> Result<(), String> {
                 idx += 1;
             }
             _ => break,
+        }
+    }
+
+    if let Some(first) = args.get(idx).map(String::as_str) {
+        if matches!(first, "ota-keygen" | "ota-sign" | "ota-verify") {
+            return run_ota_subcommand(first, args.get(idx + 1..).unwrap_or(&[]));
         }
     }
 
@@ -460,5 +605,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ota_sign_and_verify_round_trip_and_rollback_guard() {
+        let dir = std::env::temp_dir().join(format!("kestrel_cli_ota_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let seed_p = dir.join("release.seed");
+        let img_p = dir.join("fw.bin");
+        let man_p = dir.join("fw.kmanifest");
+        let _ = fs::write(&img_p, b"KESTREL-V1-TEST-FIRMWARE-IMAGE-PAYLOAD");
+
+        assert!(run_ota_subcommand("ota-keygen", &[seed_p.display().to_string()]).is_ok());
+        let seed_bytes = fs::read(&seed_p).unwrap_or_default();
+        let mut seed_arr = [0u8; 32];
+        if seed_bytes.len() == 32 {
+            seed_arr.copy_from_slice(&seed_bytes);
+        }
+        let pub_hex = encode_hex(
+            NodeIdentity::from_seeds(seed_arr, [0x4B; 32])
+                .map_or([0u8; 32], |id| *id.ed_pub())
+                .as_slice(),
+        );
+
+        assert!(run_ota_subcommand(
+            "ota-sign",
+            &[
+                seed_p.display().to_string(),
+                "0x32040001".to_string(),
+                "1.2.0".to_string(),
+                "5".to_string(),
+                img_p.display().to_string(),
+                man_p.display().to_string(),
+            ]
+        )
+        .is_ok());
+
+        // Valid verify passes
+        assert!(run_ota_subcommand(
+            "ota-verify",
+            &[
+                pub_hex.clone(),
+                "0x32040001".to_string(),
+                "5".to_string(),
+                man_p.display().to_string(),
+                img_p.display().to_string(),
+            ]
+        )
+        .is_ok());
+
+        // Rollback (current floor 6 > manifest 5) MUST fail closed
+        assert!(run_ota_subcommand(
+            "ota-verify",
+            &[
+                pub_hex.clone(),
+                "0x32040001".to_string(),
+                "6".to_string(),
+                man_p.display().to_string(),
+                img_p.display().to_string(),
+            ]
+        )
+        .is_err());
+
+        // Wrong target board MUST fail closed
+        assert!(run_ota_subcommand(
+            "ota-verify",
+            &[
+                pub_hex,
+                "0x32030001".to_string(),
+                "1".to_string(),
+                man_p.display().to_string(),
+                img_p.display().to_string(),
+            ]
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

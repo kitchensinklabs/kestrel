@@ -295,6 +295,22 @@ fn main() -> ! {
             peripherals.GPIO0,
             InputConfig::default().with_pull(Pull::Up),
         );
+        let tb_left = Input::new(
+            peripherals.GPIO1,
+            InputConfig::default().with_pull(Pull::Up),
+        );
+        let tb_right = Input::new(
+            peripherals.GPIO2,
+            InputConfig::default().with_pull(Pull::Up),
+        );
+        let tb_up = Input::new(
+            peripherals.GPIO3,
+            InputConfig::default().with_pull(Pull::Up),
+        );
+        let tb_down = Input::new(
+            peripherals.GPIO15,
+            InputConfig::default().with_pull(Pull::Up),
+        );
         delay.delay_millis(120);
 
         // I2C0 for T-Deck physical keyboard coprocessor (`0x55`, SDA=GPIO18, SCL=GPIO8)
@@ -370,6 +386,14 @@ fn main() -> ! {
         let mut last_kb_poll = Instant::now();
         let mut tb_was_low = false;
         let mut last_tb_press = Instant::now();
+        let mut tb_nav_prev = (
+            tb_left.is_low(),
+            tb_right.is_low(),
+            tb_up.is_low(),
+            tb_down.is_low(),
+        );
+        let mut last_tb_nav = Instant::now();
+        let mut tdeck_page: u8 = 0;
 
         loop {
             app.poll();
@@ -420,6 +444,26 @@ fn main() -> ! {
                 app.trigger_beacon();
             }
             tb_was_low = tb_low;
+
+            // Trackball roll (GPIO1/2/3/15 Hall-effect pulses) cycles UI pages (DASH / CHAT / PEERS)
+            let nav_now = (
+                tb_left.is_low(),
+                tb_right.is_low(),
+                tb_up.is_low(),
+                tb_down.is_low(),
+            );
+            if nav_now != tb_nav_prev && last_tb_nav.elapsed().as_millis() >= 280 {
+                if nav_now.1 != tb_nav_prev.1 || nav_now.3 != tb_nav_prev.3 {
+                    tdeck_page = (tdeck_page + 1) % 3;
+                    app.set_ui_page(tdeck_page);
+                    last_tb_nav = Instant::now();
+                } else if nav_now.0 != tb_nav_prev.0 || nav_now.2 != tb_nav_prev.2 {
+                    tdeck_page = (tdeck_page + 2) % 3;
+                    app.set_ui_page(tdeck_page);
+                    last_tb_nav = Instant::now();
+                }
+            }
+            tb_nav_prev = nav_now;
 
             delay.delay_millis(2);
         }

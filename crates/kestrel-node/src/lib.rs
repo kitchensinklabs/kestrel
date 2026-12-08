@@ -31,8 +31,12 @@ use kestrel_hal::{SecureStorage, StorageError};
 
 const EPOCH_STORAGE_KEY: &str = "node_epoch.bin";
 const REPLAY_STORAGE_KEY: &str = "replay_tbl.bin";
+const PEERS_STORAGE_KEY: &str = "peers.bin";
 const REPLAY_BLOB_MAGIC: [u8; 4] = *b"KRPL";
 const REPLAY_ENTRY_BYTES: usize = 22;
+const PEERS_BLOB_MAGIC: [u8; 4] = *b"KPRS";
+/// Per-peer persisted layout: `flags(1) || node_id(8) || ed_pub(32) || x_pub(32) || epoch(2) || seq(4)`.
+const PEER_ENTRY_BYTES: usize = 79;
 
 /// Node operation error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,7 +262,121 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             Ok(_) | Err(NodeError::Storage(StorageError::NotFound)) => {}
             Err(e) => return Err(e),
         }
+        match node.load_keystore(storage) {
+            Ok(_) | Err(NodeError::Storage(StorageError::NotFound)) => {}
+            Err(e) => return Err(e),
+        }
         Ok(node)
+    }
+
+    /// Persist verified `KeyStore` entries (`Pinned` and `Observed`) into `KENC` v1 storage
+    /// so rebooted nodes recognize verified peers immediately at `t = 0 ms` (`RFC-0003 §2.3`).
+    pub fn save_keystore<S: SecureStorage>(&self, storage: &mut S) -> Result<(), NodeError> {
+        // Cap serialized peers to 16 (1,270 bytes, safely inside a 4 KiB flash slot).
+        let mut buf = [0u8; 6 + 16 * PEER_ENTRY_BYTES];
+        if let Some(hdr) = buf.get_mut(0..4) {
+            hdr.copy_from_slice(&PEERS_BLOB_MAGIC);
+        }
+        let mut count: u16 = 0;
+        let mut offset = 6usize;
+        for rec in self
+            .keystore
+            .pinned_iter()
+            .chain(self.keystore.observed_iter())
+        {
+            if usize::from(count) >= 16 || offset + PEER_ENTRY_BYTES > buf.len() {
+                break;
+            }
+            if let Some(entry) = buf.get_mut(offset..offset + PEER_ENTRY_BYTES) {
+                if let Some(f) = entry.first_mut() {
+                    *f = u8::from(rec.pinned);
+                }
+                if let Some(s) = entry.get_mut(1..9) {
+                    s.copy_from_slice(&rec.node_id);
+                }
+                if let Some(s) = entry.get_mut(9..41) {
+                    s.copy_from_slice(&rec.ed_pub);
+                }
+                if let Some(s) = entry.get_mut(41..73) {
+                    s.copy_from_slice(&rec.x_pub);
+                }
+                if let Some(s) = entry.get_mut(73..75) {
+                    s.copy_from_slice(&rec.last_beacon_epoch.to_le_bytes());
+                }
+                if let Some(s) = entry.get_mut(75..79) {
+                    s.copy_from_slice(&rec.last_beacon_seq.to_le_bytes());
+                }
+            }
+            offset += PEER_ENTRY_BYTES;
+            count = count.saturating_add(1);
+        }
+        if let Some(cnt) = buf.get_mut(4..6) {
+            cnt.copy_from_slice(&count.to_le_bytes());
+        }
+        storage
+            .write(PEERS_STORAGE_KEY, buf.get(..offset).unwrap_or(&[]))
+            .map_err(NodeError::Storage)
+    }
+
+    /// Restore verified `KeyStore` entries from `KENC` v1 storage, re-checking cryptographic bindings.
+    pub fn load_keystore<S: SecureStorage>(&mut self, storage: &mut S) -> Result<usize, NodeError> {
+        let mut buf = [0u8; 6 + 16 * PEER_ENTRY_BYTES];
+        let n = storage
+            .read(PEERS_STORAGE_KEY, &mut buf)
+            .map_err(NodeError::Storage)?;
+        if n < 6 || buf.get(0..4) != Some(&PEERS_BLOB_MAGIC[..]) {
+            return Err(NodeError::Storage(StorageError::Corrupt));
+        }
+        let cnt_b: [u8; 2] = buf
+            .get(4..6)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+        let count = usize::from(u16::from_le_bytes(cnt_b));
+        if count > 16 || n != 6 + count * PEER_ENTRY_BYTES {
+            return Err(NodeError::Storage(StorageError::Corrupt));
+        }
+        let mut restored = 0usize;
+        for i in 0..count {
+            let base = 6 + i * PEER_ENTRY_BYTES;
+            let entry = buf
+                .get(base..base + PEER_ENTRY_BYTES)
+                .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+            let flags = *entry
+                .first()
+                .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+            let node_id: [u8; 8] = entry
+                .get(1..9)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+            let ed_pub: [u8; 32] = entry
+                .get(9..41)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+            let x_pub: [u8; 32] = entry
+                .get(41..73)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+            let ep_b: [u8; 2] = entry
+                .get(73..75)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+            let seq_b: [u8; 4] = entry
+                .get(75..79)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+            let ep = u16::from_le_bytes(ep_b);
+            let seq = u32::from_le_bytes(seq_b);
+            let res = if (flags & 1) != 0 {
+                self.keystore.pin_peer(node_id, ed_pub, x_pub)
+            } else {
+                self.keystore
+                    .restore_observed(node_id, ed_pub, x_pub, ep, seq)
+            };
+            if res.is_ok() {
+                restored += 1;
+            }
+        }
+        Ok(restored)
     }
 
     /// Persist `AuthReplayTable` peer `(max_epoch, max_seq, bitmap)` entries into `KENC` v1 storage

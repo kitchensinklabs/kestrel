@@ -109,3 +109,21 @@ All three hardware nodes were upgraded with `KencFlashStorage` (crash-safe A/B p
    - **Live 3-Board RF Proof:** `T-Deck` transmitted `LINK_PROBE` (`91 B`) → both `T-Display-P4` (`-42 dBm / +10.25 dB`) and `T3-S3` (`-29 dBm / +10.75 dB`) verified `handle=0xefe1 role=2` and populated `NextHopTable` (`active_next_hops=1`), followed by simultaneous Mode A group delivery (`"Kestrel Phase 11 LIVE!"`) verified across all three captured screenshots.
 3. **Multi-Silicon Embedded CI Matrix (`CHARTER.md` Phase 4):**
    - Extended `.github/workflows/ci.yml` to verify `#![no_std]` cross-compilation of `kestrel-core`, `kestrel-hal`, `kestrel-radio-sx126x`, `kestrel-node`, `kestrel-ffi`, and `kestrel-bench-app` across **ARM Cortex-M4F (`thumbv7em-none-eabihf` — nRF52840 / STM32WL)**, **ARM Cortex-M33 (`thumbv8m.main-none-eabihf` — nRF54L / RP2350)**, and **RISC-V (`riscv32imac` / `riscv32imafc` — ESP32-P4)**.
+
+---
+
+## Phase 12: `KENC` Persisted `KeyStore`, Multi-Page Touch/Trackball UI, P4 I2C0 Bus Recovery & Signed OTA CLI
+
+1. **Zero-Wait Reboot `KeyStore` Persistence (`peers.bin` inside `KENC` v1 AEAD Flash):**
+   - Implemented panic-free `save_keystore` / `load_keystore` (`peers.bin`, magic `"KPRS"`, up to 16 peers × 79 B = 1,270 B) in `kestrel-node` with cryptographic identity re-verification (`derive_node_id`, non-low-order X25519 check) in `kestrel-core::crypto::KeyStore::restore_observed`, automatically loaded inside `KestrelNode::boot_with_storage()` and pre-seeding bench Mode A sender chains at `t = 0 ms`.
+   - Added textbook 9-clock open-drain `I2C0` bus recovery (`GPIO7 SDA` / `GPIO8 SCL`) before `I2c::new(...)` on `T-Display-P4` so warm RTS resets mid-GT9895/XL9535 read never leave `SDA` latched low.
+   - **Live Hardware Proof (Zero-Wait Reboot):**
+     - `T-Display-P4` persisted `peers=2` (`e1ef061c17321255` + `2be498e8d701046d`) into `KENC` flash (`gen=105`), executed an isolated hardware reset (`epoch=93, gen=107, peers=2`), and immediately decrypted `T-Deck`'s Mode A Ed25519 `GROUP_DATA` (`"ZERO WAIT REBOOT OK!"`, `rssi=-31 dBm, snr=+10.75 dB`) with **zero re-beacon** from `T-Deck` — while preserving zero-underrun MIPI-DSI alignment (`hi0=0x0 hi1=0x0 brg_raw=0x0 vid_mode=0xb702 vid_hline=1227`).
+2. **Multi-Page Interactive UI (`DASH` / `CHAT` / `PEERS`) on P4 Touchscreen & T-Deck Trackball:**
+   - Added rolling 4-entry `chat_log`, 6-entry `peer_list` with learned `NextHopTable` handles, and serial `page <0|1|2>` / `save_peers` commands in `kestrel-bench-app`.
+   - **T-Display-P4 (`568×1232`):** Upgraded bottom GT9895 capacitive touch bar to 4 buttons (`BCN` | `PING` | `DASH/CHAT/PEER` | `BR100`) with full-resolution `DASH`, `CHAT`, and `PEERS` views (verified visually via `fb_snap` on all 3 pages).
+   - **T-Deck (`320×240`):** Wired Hall-effect directional trackball (`GPIO1/2/3/15`, 280 ms debounce) to cycle `[1/3] DASH`, `[2/3] CHAT`, and `[3/3] PEERS` while keeping the live bottom I2C keyboard compose bar active on every page (verified visually via `fb_snap` on all 3 pages).
+   - **T3-S3 (`128×64`):** Verified live `fb_snap` OLED output showing Mode A group traffic alongside `P4` and `T-Deck`.
+3. **Signed OTA Release Tooling (`RFC-0005 §6`, `kestrel-cli`):**
+   - Added `encode_ota_manifest` in `kestrel-core::ota` and `ota-keygen` / `ota-sign` / `ota-verify` subcommands in `kestrel-cli` (panic-free, zero indexing).
+   - End-to-end verified signing and anti-rollback verification of the compiled `kestrel-fw-esp32p4` binary (`122 B` signed CBOR+Ed25519 manifest, `board=0x4b535034`, `ver=0.12.0`, `sec_ver=12`).

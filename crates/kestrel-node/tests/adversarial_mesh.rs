@@ -1390,3 +1390,56 @@ fn phase11_reliable_dm_queue_duplicate_relay_cancel_and_link_probe() {
         NodeRole::RouterBackbone
     ));
 }
+
+#[test]
+fn phase12_kenc_persisted_keystore_zero_wait_reboot() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("kestrel_p12_peers_{stamp}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = KencFileStorage::open(&dir, [0x4C; 32]).unwrap();
+
+    let alice_id = make_id("p12-alice");
+    let bob_id = make_id("p12-bob");
+    let mut alice = KestrelNode::<16, 8, 2>::new(alice_id, NodeRole::Client, 1, 1000).unwrap();
+    let mut bob =
+        KestrelNode::<16, 8, 2>::boot_with_storage(bob_id, NodeRole::Client, 1000, &mut store)
+            .unwrap();
+
+    // Alice sends beacon -> Bob verifies and persists KeyStore into KENC v1 `peers.bin`
+    let mut frame = [0u8; 255];
+    let mut pt = [0u8; 255];
+    let mut ack = [0u8; 255];
+    let mut rly = [0u8; 255];
+    let nb = alice.send_beacon(&[], 3, false, &mut frame).unwrap();
+    let rep = bob.on_rx_frame(&frame[..nb], 9.0, 100, &mut pt, &mut ack, &mut rly);
+    assert!(matches!(rep.event, RxEvent::BeaconAccepted { .. }));
+    bob.save_keystore(&mut store).unwrap();
+    drop(bob);
+
+    // Bob reboots from KENC storage -> MUST know Alice's Ed25519 key immediately at t=0ms!
+    let mut bob2 = KestrelNode::<16, 8, 2>::boot_with_storage(
+        make_id("p12-bob"),
+        NodeRole::Client,
+        1000,
+        &mut store,
+    )
+    .unwrap();
+    assert_eq!(bob2.epoch(), 2);
+    let rec = bob2
+        .keystore()
+        .get(alice.identity().node_id())
+        .expect("Alice MUST be restored from KENC peers.bin on boot");
+    assert_eq!(rec.ed_pub, *alice.identity().ed_pub());
+    assert_eq!(rec.x_pub, *alice.identity().x_pub());
+    assert_eq!(rec.last_beacon_epoch, 1);
+
+    // Alice sends a 1-hop LINK_CONTROL probe WITHOUT re-beaconing -> rebooted Bob verifies immediately!
+    let lp_len = alice.send_link_probe(&mut frame).unwrap();
+    let rep2 = bob2.on_rx_frame(&frame[..lp_len], 9.0, 200, &mut pt, &mut ack, &mut rly);
+    assert!(matches!(rep2.event, RxEvent::LinkProbeAccepted { .. }));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

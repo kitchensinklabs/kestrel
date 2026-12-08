@@ -71,6 +71,56 @@ pub trait StatusLed {
     fn set(&mut self, on: bool);
 }
 
+/// Single compact chat/event history entry for multi-page device UIs.
+#[derive(Clone, Copy)]
+pub struct ChatEntry {
+    /// 4-byte ASCII badge (e.g. `b"GRP "`, `b"DM  "`, `b"TX  "`, `b"SKD "`).
+    pub tag: [u8; 4],
+    /// 4-char uppercase hex short-ID of sender (or `b"SELF"`).
+    pub src_short: [u8; 4],
+    /// Message text payload (`28` ASCII bytes).
+    pub text: [u8; 28],
+    /// Valid byte count in `text`.
+    pub text_len: usize,
+}
+
+impl ChatEntry {
+    /// Empty placeholder entry.
+    pub const fn empty() -> Self {
+        Self {
+            tag: *b"    ",
+            src_short: *b"    ",
+            text: [0u8; 28],
+            text_len: 0,
+        }
+    }
+}
+
+/// Compact verified peer summary for multi-page `PEERS` screen.
+#[derive(Clone, Copy)]
+pub struct PeerSummary {
+    /// 16-char lowercase hex `NodeId`.
+    pub id_hex: [u8; 16],
+    /// Last verified beacon boot epoch.
+    pub epoch: u16,
+    /// Learned 16-bit `NextHopTable` relay handle (`0` = direct/unlearned).
+    pub next_hop: u16,
+    /// `true` if peer is in the non-evictable `Pinned` partition.
+    pub pinned: bool,
+}
+
+impl PeerSummary {
+    /// Empty placeholder peer slot.
+    pub const fn empty() -> Self {
+        Self {
+            id_hex: [b'0'; 16],
+            epoch: 0,
+            next_hop: 0,
+            pinned: false,
+        }
+    }
+}
+
 /// Snapshot of live Kestrel node state pushed to attached OLED/TFT displays.
 #[derive(Clone, Copy)]
 pub struct DisplayState {
@@ -120,6 +170,18 @@ pub struct DisplayState {
     pub compose_len: usize,
     /// Current display brightness percentage (`1..=100`, used by AMOLED/touch UIs).
     pub brightness_pct: u8,
+    /// Active UI page (`0 = DASH`, `1 = CHAT`, `2 = PEERS`).
+    pub ui_page: u8,
+    /// Rolling 4-entry chat/event log (newest last).
+    pub chat_log: [ChatEntry; 4],
+    /// Valid entries in `chat_log` (`0..=4`).
+    pub chat_count: usize,
+    /// Snapshot of verified peers from `KeyStore` (`0..=6`).
+    pub peer_list: [PeerSummary; 6],
+    /// Valid entries in `peer_list` (`0..=6`).
+    pub peer_count: usize,
+    /// Active learned routes in `NextHopTable`.
+    pub route_count: usize,
 }
 
 /// Optional board display sink (OLED or TFT).
@@ -215,6 +277,9 @@ pub struct BenchApp<
     compose: [u8; 32],
     compose_len: usize,
     brightness_pct: u8,
+    ui_page: u8,
+    chat_log: [ChatEntry; 4],
+    chat_count: usize,
     last_hs_src: [u8; 8],
     last_hs_epoch: u16,
     last_hs_seq: u32,
@@ -400,13 +465,30 @@ impl<
                 .unwrap_or_else(|_| unreachable!())
         };
 
-        // Install Mode A (Ed25519-Signed Sender Keys) bench group + own epoch-bound sender chain.
+        // Install Mode A (Ed25519-Signed Sender Keys) bench group + own epoch-bound sender chain
+        // + pre-seed any verified peers restored from KENC v1 `peers.bin` at t=0ms!
+        let mut peer_chain_epochs = [([0u8; 8], 0u16); 16];
         if let Ok(mut grp) =
             GroupChannel::<16>::new(BENCH_GROUP_ID, GroupMode::SignedSenderKeys, None)
         {
             let own_id = *node.identity().node_id();
             let own_chain = derive_bench_sender_chain(&own_id, node.epoch());
             let _ = grp.set_sender_chain(own_id, own_chain);
+            let mut idx = 0usize;
+            for rec in node
+                .keystore()
+                .pinned_iter()
+                .chain(node.keystore().observed_iter())
+            {
+                if rec.last_beacon_epoch > 0 {
+                    let chain = derive_bench_sender_chain(&rec.node_id, rec.last_beacon_epoch);
+                    let _ = grp.set_sender_chain(rec.node_id, chain);
+                    if let Some(slot) = peer_chain_epochs.get_mut(idx) {
+                        *slot = (rec.node_id, rec.last_beacon_epoch);
+                        idx += 1;
+                    }
+                }
+            }
             let _ = node.install_group(grp);
         }
 
@@ -486,10 +568,13 @@ impl<
             compose: [0u8; 32],
             compose_len: 0,
             brightness_pct: 100,
+            ui_page: 0,
+            chat_log: [ChatEntry::empty(); 4],
+            chat_count: 0,
             last_hs_src: [0u8; 8],
             last_hs_epoch: 0,
             last_hs_seq: 0,
-            peer_chain_epochs: [([0u8; 8], 0); 16],
+            peer_chain_epochs,
             display_dirty: true,
             last_display_ms: 0,
         };
@@ -524,9 +609,60 @@ impl<
         self.display_dirty = true;
     }
 
+    fn push_chat(&mut self, tag: [u8; 4], src_short: [u8; 4], text: &str) {
+        let mut entry = ChatEntry {
+            tag,
+            src_short,
+            text: [0u8; 28],
+            text_len: 0,
+        };
+        let bytes = text.as_bytes();
+        let n = bytes.len().min(entry.text.len());
+        if let (Some(src), Some(dst)) = (bytes.get(..n), entry.text.get_mut(..n)) {
+            dst.copy_from_slice(src);
+        }
+        entry.text_len = n;
+        if self.chat_count < self.chat_log.len() {
+            if let Some(slot) = self.chat_log.get_mut(self.chat_count) {
+                *slot = entry;
+            }
+            self.chat_count += 1;
+        } else {
+            self.chat_log.copy_within(1.., 0);
+            if let Some(last) = self.chat_log.last_mut() {
+                *last = entry;
+            }
+        }
+        self.display_dirty = true;
+    }
+
     fn flush_display(&mut self, now: u64) {
         let mut nid_hex = [0u8; 16];
         encode_hex_8(self.node.identity().node_id(), &mut nid_hex);
+        let mut peer_list = [PeerSummary::empty(); 6];
+        let mut peer_count = 0usize;
+        for rec in self
+            .node
+            .keystore()
+            .pinned_iter()
+            .chain(self.node.keystore().observed_iter())
+        {
+            if peer_count >= peer_list.len() {
+                break;
+            }
+            let mut ph = [0u8; 16];
+            encode_hex_8(&rec.node_id, &mut ph);
+            let nh = self.node.next_hop_for(rec.node_id, now).unwrap_or(0);
+            if let Some(slot) = peer_list.get_mut(peer_count) {
+                *slot = PeerSummary {
+                    id_hex: ph,
+                    epoch: rec.last_beacon_epoch,
+                    next_hop: nh,
+                    pinned: rec.pinned,
+                };
+                peer_count += 1;
+            }
+        }
         let state = DisplayState {
             board: self.board_name,
             role: role_name(self.node.role()),
@@ -551,6 +687,12 @@ impl<
             compose: self.compose,
             compose_len: self.compose_len,
             brightness_pct: self.brightness_pct,
+            ui_page: self.ui_page,
+            chat_log: self.chat_log,
+            chat_count: self.chat_count,
+            peer_list,
+            peer_count,
+            route_count: self.node.active_route_count(now),
         };
         self.display.render(&state);
         self.display_dirty = false;
@@ -571,12 +713,14 @@ impl<
         };
         let _ = writeln!(
             ConsoleWriter(&mut self.console),
-            "[KESTREL BOOT] board={} node_id={} epoch={} kenc_flash={} gen={} role={} radio_ok={} silicon={} dev_err=0x{:04x} freq={} bw=250 sf={} cr=4/{} sync=0x{:04x} txpwr={}",
+            "[KESTREL BOOT] board={} node_id={} epoch={} kenc_flash={} gen={} peers={} role={} radio_ok={} silicon={} dev_err=0x{:04x} freq={} bw=250 sf={} cr=4/{} sync=0x{:04x} txpwr={}",
             self.board_name,
             hex_str,
             self.node.epoch(),
             self.storage_ok,
             self.storage.generation(),
+            self.node.keystore().pinned_iter().count()
+                + self.node.keystore().observed_iter().count(),
             role_str,
             self.radio_ready,
             sil_str,
@@ -626,6 +770,7 @@ impl<
                     self.enqueue_tx(f, now, "GROUP_TX");
                     self.set_headline("GROUP TX");
                     self.set_last_msg(trimmed);
+                    self.push_chat(*b"TX  ", *b"SELF", trimmed);
                     self.flush_display(now);
                 }
             }
@@ -646,6 +791,20 @@ impl<
     pub fn set_brightness_pct(&mut self, pct: u8) {
         self.brightness_pct = pct.clamp(1, 100);
         self.display_dirty = true;
+    }
+
+    /// Cycle active UI screen page (`0 = DASH -> 1 = CHAT -> 2 = PEERS -> 0`).
+    pub fn cycle_ui_page(&mut self) {
+        let now = self.clock.now_ms();
+        self.ui_page = (self.ui_page + 1) % 3;
+        self.flush_display(now);
+    }
+
+    /// Set active UI screen page directly (`0 = DASH`, `1 = CHAT`, `2 = PEERS`).
+    pub fn set_ui_page(&mut self, page: u8) {
+        let now = self.clock.now_ms();
+        self.ui_page = page % 3;
+        self.flush_display(now);
     }
 
     /// Single non-blocking iteration of the main event loop.
@@ -926,6 +1085,9 @@ impl<
                         let chain = derive_bench_sender_chain(&src_id, hdr.epoch);
                         let _ = grp.set_sender_chain(src_id, chain);
                     }
+                    if self.storage_ok {
+                        let _ = self.node.save_keystore(&mut self.storage);
+                    }
                     self.set_headline("BEACON VERIFIED");
                     self.set_last_msg(src_str);
                 }
@@ -949,6 +1111,13 @@ impl<
                     "DM RX (DIRECT)"
                 });
                 self.set_last_msg(text);
+                let src4 = [
+                    src_hex[0].to_ascii_uppercase(),
+                    src_hex[1].to_ascii_uppercase(),
+                    src_hex[2].to_ascii_uppercase(),
+                    src_hex[3].to_ascii_uppercase(),
+                ];
+                self.push_chat(*b"DM  ", src4, text);
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL DM_RX] from={} hops={} rssi={} snr={:.2} text={}",
@@ -986,6 +1155,13 @@ impl<
                 let text = extract_text_from_cbor(pt_out.get(..plaintext_len).unwrap_or(&[]));
                 self.set_headline("GROUP A-Ed25519");
                 self.set_last_msg(text);
+                let src4 = [
+                    src_hex[0].to_ascii_uppercase(),
+                    src_hex[1].to_ascii_uppercase(),
+                    src_hex[2].to_ascii_uppercase(),
+                    src_hex[3].to_ascii_uppercase(),
+                ];
+                self.push_chat(*b"GRP ", src4, text);
                 let _ =
                     writeln!(
                     ConsoleWriter(&mut self.console),
@@ -1708,6 +1884,30 @@ impl<
                     ok
                 );
             }
+            "save_peers" => {
+                let ok = if self.storage_ok {
+                    self.node.save_keystore(&mut self.storage).is_ok()
+                } else {
+                    false
+                };
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL PEERS_SAVE] persisted={}",
+                    ok
+                );
+            }
+            "page" => {
+                if let Ok(p) = rest.parse::<u8>() {
+                    self.set_ui_page(p);
+                } else {
+                    self.cycle_ui_page();
+                }
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL PAGE] ui_page={}",
+                    self.ui_page
+                );
+            }
             "dsi_stat" => {
                 let console = &mut self.console;
                 self.display
@@ -1734,6 +1934,9 @@ impl<
                     Ok(n) => {
                         if let Some(f) = frame.get(..n) {
                             self.enqueue_tx(f, now, "GROUP_DATA");
+                            self.set_headline("GROUP TX");
+                            self.set_last_msg(rest);
+                            self.push_chat(*b"TX  ", *b"SELF", rest);
                         }
                     }
                     Err(e) => {
