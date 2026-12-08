@@ -416,3 +416,332 @@ fn stateful_adversarial_fuzz_2000_frames_preserves_invariants() {
     assert!(matches!(ok_rep.event, RxEvent::DmDelivered { .. }));
     assert!(ok_rep.ack_len > HEADER_LEN);
 }
+
+#[test]
+fn dm_only_admin_challenge_and_signed_ota_enforcement() {
+    use kestrel_core::crypto::{blake2s_256, CryptoError};
+    use kestrel_core::ota::{sign_ota_manifest, verify_ota_image};
+    use kestrel_hal::{CryptoRng, RngError, BOARD_ESP32_P4, BOARD_ESP32_S3};
+    use kestrel_node::admin::{
+        encode_admin_command, AdminCommand, AdminController, AdminError, AuthorizedAdminAction,
+        ADMIN_CHALLENGE_TTL_MS,
+    };
+
+    struct TestRng(u64);
+    impl CryptoRng for TestRng {
+        fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
+            for b in dest.iter_mut() {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                *b = (self.0 >> 32) as u8;
+            }
+            Ok(())
+        }
+    }
+
+    let mk_id =
+        |seed: u8| NodeIdentity::from_seeds([seed; 32], [seed.wrapping_add(1); 32]).unwrap();
+    let admin_id = mk_id(0xA1);
+    let non_admin_id = mk_id(0xB2);
+    let target_id = mk_id(0xC3);
+    let release_signer = mk_id(0xE9);
+
+    let mut target: KestrelNode<16, 4, 2> =
+        KestrelNode::new(target_id, NodeRole::Client, 1, 1000).unwrap();
+    target
+        .keystore_mut()
+        .pin_peer(*admin_id.node_id(), *admin_id.ed_pub(), *admin_id.x_pub())
+        .unwrap();
+    target
+        .keystore_mut()
+        .pin_peer(
+            *non_admin_id.node_id(),
+            *non_admin_id.ed_pub(),
+            *non_admin_id.x_pub(),
+        )
+        .unwrap();
+
+    let mut ctrl: AdminController<4, 2> = AdminController::new(true, BOARD_ESP32_S3.board_id, 5);
+    ctrl.add_admin_pubkey(*admin_id.ed_pub(), false).unwrap();
+    ctrl.add_ota_release_pubkey(*release_signer.ed_pub())
+        .unwrap();
+
+    // 1. Host-pinned admin allowlist refuses mesh mutations
+    assert_eq!(
+        ctrl.add_admin_pubkey(*non_admin_id.ed_pub(), true),
+        Err(AdminError::HostPinned)
+    );
+
+    let mut rng = TestRng(0xCAFE_BABE);
+    let mut cmd_buf = [0u8; 256];
+    let n = encode_admin_command(AdminCommand::GetStatus, &mut cmd_buf).unwrap();
+
+    // 2. GroupDelivered MUST be unconditionally rejected even from an admin NodeId
+    let grp_evt = RxEvent::GroupDelivered {
+        group_idx: 0,
+        src_id: *admin_id.node_id(),
+        plaintext_len: n,
+        individually_signed: true,
+    };
+    assert_eq!(
+        ctrl.authorize_rx(&grp_evt, &cmd_buf[..n], target.keystore(), &mut rng, 1_000),
+        Err(AdminError::GroupForbidden)
+    );
+
+    // 3. Non-admin DM MUST be rejected
+    let non_admin_evt = RxEvent::DmDelivered {
+        src_id: *non_admin_id.node_id(),
+        plaintext_len: n,
+    };
+    assert_eq!(
+        ctrl.authorize_rx(
+            &non_admin_evt,
+            &cmd_buf[..n],
+            target.keystore(),
+            &mut rng,
+            1_000
+        ),
+        Err(AdminError::Unauthorized)
+    );
+
+    // 4. Authorized admin DM GetStatus + SetRole succeed
+    let admin_evt = RxEvent::DmDelivered {
+        src_id: *admin_id.node_id(),
+        plaintext_len: n,
+    };
+    assert_eq!(
+        ctrl.authorize_rx(
+            &admin_evt,
+            &cmd_buf[..n],
+            target.keystore(),
+            &mut rng,
+            1_000
+        ),
+        Ok(AuthorizedAdminAction::GetStatus {
+            admin_id: *admin_id.node_id()
+        })
+    );
+
+    // 5. Destructive op without challenge fails closed
+    let n_rst = encode_admin_command(
+        AdminCommand::FactoryReset {
+            challenge: [0x11; 16],
+        },
+        &mut cmd_buf,
+    )
+    .unwrap();
+    assert_eq!(
+        ctrl.authorize_rx(
+            &admin_evt,
+            &cmd_buf[..n_rst],
+            target.keystore(),
+            &mut rng,
+            2_000
+        ),
+        Err(AdminError::InvalidChallenge)
+    );
+
+    // 6. Request challenge -> expired (>60s) fails and consumes it
+    let mut req_buf = [0u8; 32];
+    let n_req = encode_admin_command(AdminCommand::RequestChallenge, &mut req_buf).unwrap();
+    let AuthorizedAdminAction::ChallengeIssued { challenge: ch1, .. } = ctrl
+        .authorize_rx(
+            &admin_evt,
+            &req_buf[..n_req],
+            target.keystore(),
+            &mut rng,
+            5_000,
+        )
+        .unwrap()
+    else {
+        unreachable!();
+    };
+    let n_rotate =
+        encode_admin_command(AdminCommand::RotateKeys { challenge: ch1 }, &mut cmd_buf).unwrap();
+    assert_eq!(
+        ctrl.authorize_rx(
+            &admin_evt,
+            &cmd_buf[..n_rotate],
+            target.keystore(),
+            &mut rng,
+            5_000 + ADMIN_CHALLENGE_TTL_MS + 1
+        ),
+        Err(AdminError::InvalidChallenge)
+    );
+
+    // 7. Fresh challenge succeeds ONCE and fails on immediate replay (1-use enforcement)
+    let AuthorizedAdminAction::ChallengeIssued { challenge: ch2, .. } = ctrl
+        .authorize_rx(
+            &admin_evt,
+            &req_buf[..n_req],
+            target.keystore(),
+            &mut rng,
+            10_000,
+        )
+        .unwrap()
+    else {
+        unreachable!();
+    };
+    let n_rotate2 =
+        encode_admin_command(AdminCommand::RotateKeys { challenge: ch2 }, &mut cmd_buf).unwrap();
+    assert_eq!(
+        ctrl.authorize_rx(
+            &admin_evt,
+            &cmd_buf[..n_rotate2],
+            target.keystore(),
+            &mut rng,
+            20_000
+        ),
+        Ok(AuthorizedAdminAction::RotateKeys {
+            admin_id: *admin_id.node_id()
+        })
+    );
+    assert_eq!(
+        ctrl.authorize_rx(
+            &admin_evt,
+            &cmd_buf[..n_rotate2],
+            target.keystore(),
+            &mut rng,
+            20_001
+        ),
+        Err(AdminError::InvalidChallenge)
+    );
+
+    // 8. Signed OTA manifest: board mismatch, anti-rollback downgrade, and valid image
+    let fw_image = b"KESTREL-V1-TEST-FIRMWARE-IMAGE-BYTES";
+    let fw_digest = blake2s_256(fw_image);
+
+    let build_manifest = |board_id: u32, sec_ver: u32| -> Vec<u8> {
+        let mut buf = [0u8; 192];
+        let mut w = CborWriter::new(&mut buf);
+        w.write_map_header(5).unwrap();
+        w.write_uint(0).unwrap();
+        w.write_uint(u64::from(board_id)).unwrap();
+        w.write_uint(1).unwrap();
+        w.write_tstr("1.2.0").unwrap();
+        w.write_uint(2).unwrap();
+        w.write_uint(u64::from(sec_ver)).unwrap();
+        w.write_uint(3).unwrap();
+        w.write_uint(fw_image.len() as u64).unwrap();
+        w.write_uint(4).unwrap();
+        w.write_bstr(&fw_digest).unwrap();
+        let len = w.len();
+        buf[..len].to_vec()
+    };
+
+    // Wrong board ID (P4 image sent to S3 node) -> AddressMismatch
+    let wrong_board = build_manifest(BOARD_ESP32_P4.board_id, 6);
+    let mut env = [0u8; 256];
+    let env_len = sign_ota_manifest(&release_signer, &wrong_board, &mut env).unwrap();
+    let AuthorizedAdminAction::ChallengeIssued { challenge: ch3, .. } = ctrl
+        .authorize_rx(
+            &admin_evt,
+            &req_buf[..n_req],
+            target.keystore(),
+            &mut rng,
+            30_000,
+        )
+        .unwrap()
+    else {
+        unreachable!();
+    };
+    let n_ota = encode_admin_command(
+        AdminCommand::StageOta {
+            challenge: ch3,
+            signed_manifest: &env[..env_len],
+        },
+        &mut cmd_buf,
+    )
+    .unwrap();
+    assert_eq!(
+        ctrl.authorize_rx(
+            &admin_evt,
+            &cmd_buf[..n_ota],
+            target.keystore(),
+            &mut rng,
+            31_000
+        ),
+        Err(AdminError::OtaRejected(CryptoError::AddressMismatch))
+    );
+
+    // Anti-rollback downgrade (sec_ver 4 < current 5) -> ReplayOrMissingSkippedKey
+    let downgrade = build_manifest(BOARD_ESP32_S3.board_id, 4);
+    let env_len = sign_ota_manifest(&release_signer, &downgrade, &mut env).unwrap();
+    let AuthorizedAdminAction::ChallengeIssued { challenge: ch4, .. } = ctrl
+        .authorize_rx(
+            &admin_evt,
+            &req_buf[..n_req],
+            target.keystore(),
+            &mut rng,
+            40_000,
+        )
+        .unwrap()
+    else {
+        unreachable!();
+    };
+    let n_ota = encode_admin_command(
+        AdminCommand::StageOta {
+            challenge: ch4,
+            signed_manifest: &env[..env_len],
+        },
+        &mut cmd_buf,
+    )
+    .unwrap();
+    assert_eq!(
+        ctrl.authorize_rx(
+            &admin_evt,
+            &cmd_buf[..n_ota],
+            target.keystore(),
+            &mut rng,
+            41_000
+        ),
+        Err(AdminError::OtaRejected(
+            CryptoError::ReplayOrMissingSkippedKey
+        ))
+    );
+
+    // Valid board + monotonic sec_ver 6 + valid release signature -> StageOta + verify_ota_image OK!
+    let good = build_manifest(BOARD_ESP32_S3.board_id, 6);
+    let env_len = sign_ota_manifest(&release_signer, &good, &mut env).unwrap();
+    let AuthorizedAdminAction::ChallengeIssued { challenge: ch5, .. } = ctrl
+        .authorize_rx(
+            &admin_evt,
+            &req_buf[..n_req],
+            target.keystore(),
+            &mut rng,
+            50_000,
+        )
+        .unwrap()
+    else {
+        unreachable!();
+    };
+    let n_ota = encode_admin_command(
+        AdminCommand::StageOta {
+            challenge: ch5,
+            signed_manifest: &env[..env_len],
+        },
+        &mut cmd_buf,
+    )
+    .unwrap();
+    let AuthorizedAdminAction::StageOta { manifest, .. } = ctrl
+        .authorize_rx(
+            &admin_evt,
+            &cmd_buf[..n_ota],
+            target.keystore(),
+            &mut rng,
+            51_000,
+        )
+        .unwrap()
+    else {
+        unreachable!();
+    };
+    assert_eq!(manifest.firmware_version, "1.2.0");
+    assert_eq!(manifest.security_version, 6);
+    assert!(verify_ota_image(&manifest, fw_image).is_ok());
+    assert_eq!(
+        verify_ota_image(&manifest, b"TAMPERED-BYTES-SAME-LENGTH-123456789"),
+        Err(CryptoError::AuthFailed)
+    );
+}

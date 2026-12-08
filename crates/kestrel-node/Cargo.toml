@@ -14,6 +14,8 @@ workspace = true
 [dependencies]
 kestrel-core = { version = "0.1.0", path = "../kestrel-core" }
 kestrel-hal = { version = "0.1.0", path = "../kestrel-hal" }
+subtle = { version = "2.6", default-features = false }
+zeroize = { version = "1.8", default-features = false }
 
 [dev-dependencies]
 kestrel-hal-std = { version = "0.1.0", path = "../kestrel-hal-std" }

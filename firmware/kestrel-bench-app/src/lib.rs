@@ -8,6 +8,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod companion_srv;
+pub mod storage;
+
 use core::fmt::{self, Write};
 
 use kestrel_core::cbor::{CborReader, CborWriter};
@@ -16,9 +19,18 @@ use kestrel_core::group::{GroupChannel, GroupMode};
 use kestrel_core::noise::NoiseHandshake;
 use kestrel_core::routing::NodeRole;
 use kestrel_core::wire::{FrameHeader, FrameType, HEADER_LEN, LORA_MAX_FRAME_LEN};
-use kestrel_hal::{CryptoRng, LoRaConfig, MonotonicClock, PacketRadio, RadioError};
+use kestrel_hal::{CryptoRng, LoRaConfig, MonotonicClock, PacketRadio, RadioError, StorageError};
 use kestrel_node::{KestrelNode, RxEvent};
 use kestrel_radio_sx126x::{Sx126xBus, Sx126xHardwareConfig, Sx126xRadio};
+
+use crate::companion_srv::{
+    encode_hex, CompanionReply, CompanionServer, MAX_COMPANION_BYTES, MAX_COMPANION_HEX,
+};
+use crate::storage::{EphemeralStorage, PersistentStorage};
+
+const IDENTITY_STORAGE_KEY: &str = "identity.bin";
+const ROLE_STORAGE_KEY: &str = "role.bin";
+const COMPANION_CLIENT_STORAGE_KEY: &str = "companion_pub.bin";
 
 /// Default US 915 MHz bench LoRa configuration (safe low bench TX power).
 pub const BENCH_LORA_CONFIG: LoRaConfig = LoRaConfig {
@@ -41,7 +53,7 @@ const HS_STAGE_MSG1: u8 = 0x01;
 const HS_STAGE_MSG2: u8 = 0x02;
 
 const MAX_PENDING_TX: usize = 6;
-const CMD_BUF_LEN: usize = 192;
+const CMD_BUF_LEN: usize = 384;
 
 /// Non-blocking serial console abstraction (USB-Serial/JTAG or UART0).
 pub trait SerialConsole {
@@ -66,6 +78,10 @@ pub struct DisplayState {
     pub role: &'static str,
     /// 16-char lowercase hex NodeId.
     pub node_id_hex: [u8; 16],
+    /// Monotonic persisted boot epoch (`RFC-0004 §1.1`).
+    pub epoch: u16,
+    /// Whether `KENC` v1 flash persistence is active.
+    pub persisted: bool,
     /// Whether SX1262 initialized cleanly.
     pub radio_ok: bool,
     /// Carrier frequency in Hz.
@@ -154,6 +170,7 @@ pub struct BenchApp<
     T: MonotonicClock,
     L: StatusLed,
     D: DisplaySink = NoopDisplay,
+    S: PersistentStorage = EphemeralStorage,
 > {
     board_name: &'static str,
     radio: Sx126xRadio<B>,
@@ -162,8 +179,11 @@ pub struct BenchApp<
     clock: T,
     led: L,
     display: D,
+    storage: S,
+    storage_ok: bool,
     lora_cfg: LoRaConfig,
     node: KestrelNode<16, 8, 2>,
+    companion: CompanionServer,
     pending_hs: Option<PendingHandshake>,
     tx_queue: [PendingTx; MAX_PENDING_TX],
     cmd_buf: [u8; CMD_BUF_LEN],
@@ -190,9 +210,9 @@ pub struct BenchApp<
 }
 
 impl<B: Sx126xBus, C: SerialConsole, G: CryptoRng, T: MonotonicClock, L: StatusLed>
-    BenchApp<B, C, G, T, L, NoopDisplay>
+    BenchApp<B, C, G, T, L, NoopDisplay, EphemeralStorage>
 {
-    /// Initialize a headless bench application without an attached display.
+    /// Initialize a headless bench application without an attached display or flash persistence.
     #[allow(clippy::too_many_arguments)]
     pub fn init(
         board_name: &'static str,
@@ -204,7 +224,7 @@ impl<B: Sx126xBus, C: SerialConsole, G: CryptoRng, T: MonotonicClock, L: StatusL
         clock: T,
         led: L,
     ) -> Self {
-        Self::init_with_display(
+        Self::init_persistent(
             board_name,
             initial_role,
             bus,
@@ -214,6 +234,7 @@ impl<B: Sx126xBus, C: SerialConsole, G: CryptoRng, T: MonotonicClock, L: StatusL
             clock,
             led,
             NoopDisplay,
+            EphemeralStorage,
         )
     }
 }
@@ -225,13 +246,52 @@ impl<
         T: MonotonicClock,
         L: StatusLed,
         D: DisplaySink,
-    > BenchApp<B, C, G, T, L, D>
+    > BenchApp<B, C, G, T, L, D, EphemeralStorage>
 {
-    /// Initialize hardware TRNG identity, SX126x radio, status LED, display, and Kestrel node engine.
+    /// Initialize with a display sink and ephemeral (RAM-only) storage.
     #[allow(clippy::too_many_arguments)]
     pub fn init_with_display(
         board_name: &'static str,
         initial_role: NodeRole,
+        bus: B,
+        hw_cfg: Sx126xHardwareConfig,
+        console: C,
+        rng: G,
+        clock: T,
+        led: L,
+        display: D,
+    ) -> Self {
+        Self::init_persistent(
+            board_name,
+            initial_role,
+            bus,
+            hw_cfg,
+            console,
+            rng,
+            clock,
+            led,
+            display,
+            EphemeralStorage,
+        )
+    }
+}
+
+impl<
+        B: Sx126xBus,
+        C: SerialConsole,
+        G: CryptoRng,
+        T: MonotonicClock,
+        L: StatusLed,
+        D: DisplaySink,
+        S: PersistentStorage,
+    > BenchApp<B, C, G, T, L, D, S>
+{
+    /// Initialize hardware TRNG or persisted `KENC` v1 identity, monotonic boot epoch,
+    /// SX126x radio, status LED, display, and Kestrel node engine.
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_persistent(
+        board_name: &'static str,
+        default_role: NodeRole,
         bus: B,
         hw_cfg: Sx126xHardwareConfig,
         mut console: C,
@@ -239,19 +299,91 @@ impl<
         clock: T,
         mut led: L,
         display: D,
+        mut storage: S,
     ) -> Self {
-        let mut ed_seed = [0u8; 32];
-        let mut x_seed = [0u8; 32];
-        let _ = rng.fill_bytes(&mut ed_seed);
-        let _ = rng.fill_bytes(&mut x_seed);
-        // Hardware TRNG identity; fallback seed only if RNG reported error (never expected on ESP32)
+        let mut storage_ok = storage.is_persistent();
+
+        // 1. Load or generate + persist Ed25519 + X25519 identity seeds inside KENC v1 storage.
+        let mut id_buf = [0u8; 64];
+        let (ed_seed, x_seed) = match storage.read(IDENTITY_STORAGE_KEY, &mut id_buf) {
+            Ok(64) => {
+                let mut ed = [0u8; 32];
+                let mut xs = [0u8; 32];
+                ed.copy_from_slice(&id_buf[0..32]);
+                xs.copy_from_slice(&id_buf[32..64]);
+                id_buf.fill(0);
+                (ed, xs)
+            }
+            Ok(_) | Err(StorageError::Corrupt) => {
+                storage_ok = false;
+                let _ = writeln!(
+                    ConsoleWriter(&mut console),
+                    "[KESTREL STORAGE FAULT] identity.bin corrupt; falling back to ephemeral TRNG identity"
+                );
+                let mut ed = [0u8; 32];
+                let mut xs = [0u8; 32];
+                let _ = rng.fill_bytes(&mut ed);
+                let _ = rng.fill_bytes(&mut xs);
+                (ed, xs)
+            }
+            Err(StorageError::NotFound) | Err(StorageError::Io) => {
+                let mut ed = [0u8; 32];
+                let mut xs = [0u8; 32];
+                let _ = rng.fill_bytes(&mut ed);
+                let _ = rng.fill_bytes(&mut xs);
+                if storage.is_persistent() {
+                    id_buf[0..32].copy_from_slice(&ed);
+                    id_buf[32..64].copy_from_slice(&xs);
+                    if storage.write(IDENTITY_STORAGE_KEY, &id_buf).is_err() {
+                        storage_ok = false;
+                    }
+                    id_buf.fill(0);
+                }
+                (ed, xs)
+            }
+        };
+
         let identity = NodeIdentity::from_seeds(ed_seed, x_seed).unwrap_or_else(|_| {
             NodeIdentity::from_seeds([0x4B; 32], [0x53; 32]).unwrap_or_else(|_| unreachable!())
         });
 
-        let mut node = match KestrelNode::<16, 8, 2>::new(identity, initial_role, 1, 1000) {
-            Ok(n) => n,
-            Err(_) => unreachable!(),
+        // 2. Restore persisted role if present, else default board role.
+        let mut role_buf = [0u8; 4];
+        let active_role = match storage.read(ROLE_STORAGE_KEY, &mut role_buf) {
+            Ok(1) => match role_buf[0] {
+                0 => NodeRole::Leaf,
+                1 => NodeRole::Client,
+                2 => NodeRole::RouterBackbone,
+                3 => NodeRole::RouterFill,
+                _ => default_role,
+            },
+            _ => default_role,
+        };
+
+        // 3. Boot KestrelNode with monotonic epoch increment in KENC v1 storage (RFC-0004 §1.1).
+        let mut node = if storage_ok {
+            match KestrelNode::<16, 8, 2>::boot_with_storage(
+                identity,
+                active_role,
+                1000,
+                &mut storage,
+            ) {
+                Ok(n) => n,
+                Err(_) => {
+                    storage_ok = false;
+                    let _ = writeln!(
+                        ConsoleWriter(&mut console),
+                        "[KESTREL STORAGE FAULT] epoch persistence failed; booting ephemeral epoch=1"
+                    );
+                    let id2 = NodeIdentity::from_seeds(ed_seed, x_seed)
+                        .unwrap_or_else(|_| unreachable!());
+                    KestrelNode::<16, 8, 2>::new(id2, active_role, 1, 1000)
+                        .unwrap_or_else(|_| unreachable!())
+                }
+            }
+        } else {
+            KestrelNode::<16, 8, 2>::new(identity, active_role, 1, 1000)
+                .unwrap_or_else(|_| unreachable!())
         };
 
         // Install Mode A (Ed25519-Signed Sender Keys) bench group + own sender chain.
@@ -296,6 +428,14 @@ impl<
         } else {
             led.set(true);
         }
+        let companion_s_priv = hkdf_expand_32(&x_seed, &[b"kestrel-v1-companion-static"]);
+        let mut bonded_buf = [0u8; 32];
+        let bonded_client = match storage.read(COMPANION_CLIENT_STORAGE_KEY, &mut bonded_buf) {
+            Ok(32) => Some(bonded_buf),
+            _ => None,
+        };
+        let companion = CompanionServer::new(companion_s_priv, bonded_client);
+
         let mut app = Self {
             board_name,
             radio,
@@ -304,8 +444,11 @@ impl<
             clock,
             led,
             display,
+            storage,
+            storage_ok,
             lora_cfg,
             node,
+            companion,
             pending_hs: None,
             tx_queue: [PendingTx::empty(); MAX_PENDING_TX],
             cmd_buf: [0u8; CMD_BUF_LEN],
@@ -368,6 +511,8 @@ impl<
             board: self.board_name,
             role: role_name(self.node.role()),
             node_id_hex: nid_hex,
+            epoch: self.node.epoch(),
+            persisted: self.storage_ok,
             radio_ok: self.radio_ready,
             freq_hz: self.lora_cfg.frequency_hz,
             sf: self.lora_cfg.spreading_factor,
@@ -403,9 +548,12 @@ impl<
         };
         let _ = writeln!(
             ConsoleWriter(&mut self.console),
-            "[KESTREL BOOT] board={} node_id={} role={} radio_ok={} silicon={} dev_err=0x{:04x} freq={} bw=250 sf={} cr=4/{} sync=0x{:04x} txpwr={}",
+            "[KESTREL BOOT] board={} node_id={} epoch={} kenc_flash={} gen={} role={} radio_ok={} silicon={} dev_err=0x{:04x} freq={} bw=250 sf={} cr=4/{} sync=0x{:04x} txpwr={}",
             self.board_name,
             hex_str,
+            self.node.epoch(),
+            self.storage_ok,
+            self.storage.generation(),
             role_str,
             self.radio_ready,
             sil_str,
@@ -961,8 +1109,130 @@ impl<
         }
     }
 
+    fn handle_companion_line(&mut self, rest: &str, now: u64) {
+        match self.companion.handle_line(rest, &mut self.rng) {
+            CompanionReply::SendXx2 { buf, len } => {
+                let mut hex = [0u8; MAX_COMPANION_HEX];
+                if let Some(m2) = buf.get(..len) {
+                    if let Some(hlen) = encode_hex(m2, &mut hex) {
+                        if let Ok(s) = core::str::from_utf8(hex.get(..hlen).unwrap_or(&[])) {
+                            let _ = writeln!(ConsoleWriter(&mut self.console), "@KS XX2 {}", s);
+                        }
+                    }
+                }
+            }
+            CompanionReply::HandshakeComplete {
+                sas,
+                peer_static: _,
+                authorized,
+            } => {
+                self.last_sas = Some(sas);
+                self.set_headline(if authorized {
+                    "COMPANION LINK UP"
+                } else {
+                    "VERIFY PAIR SAS"
+                });
+                self.set_last_msg("Noise_XX USB session");
+                self.flush_display(now);
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "@KS SAS {:06} {}",
+                    sas,
+                    authorized
+                );
+            }
+            CompanionReply::Authorized { peer_static } => {
+                if self.storage_ok {
+                    let _ = self
+                        .storage
+                        .write(COMPANION_CLIENT_STORAGE_KEY, &peer_static);
+                }
+                self.set_headline("COMPANION BONDED");
+                self.flush_display(now);
+                let _ = writeln!(ConsoleWriter(&mut self.console), "@KS AUTH_OK");
+            }
+            CompanionReply::DecryptedCommand { buf, len } => {
+                let cmd_line = core::str::from_utf8(buf.get(..len).unwrap_or(&[]))
+                    .unwrap_or("")
+                    .trim();
+                let (cmd, arg) = split_first_word(cmd_line);
+                let mut reply_buf = FixedStr::<140>::new();
+                match cmd {
+                    "status" | "info" => {
+                        let mut nid_hex = [0u8; 16];
+                        encode_hex_8(self.node.identity().node_id(), &mut nid_hex);
+                        let nid = core::str::from_utf8(&nid_hex).unwrap_or("?");
+                        let _ = write!(
+                            reply_buf,
+                            "board={} id={} ep={} kenc={} role={} tx={} rx={} rly={}",
+                            self.board_name,
+                            nid,
+                            self.node.epoch(),
+                            self.storage_ok,
+                            role_name(self.node.role()),
+                            self.radio.tx_count(),
+                            self.radio.rx_count(),
+                            self.relay_count
+                        );
+                    }
+                    "beacon" => {
+                        self.queue_beacon(now);
+                        let _ = write!(reply_buf, "ok beacon_queued");
+                    }
+                    "group" if !arg.is_empty() => {
+                        let mut cbor = [0u8; 160];
+                        if let Ok(cbor_len) = encode_text_cbor(1, arg, &mut cbor) {
+                            let mut frame = [0u8; LORA_MAX_FRAME_LEN];
+                            if let Ok(n) = self.node.send_group(
+                                0,
+                                cbor.get(..cbor_len).unwrap_or(&[]),
+                                3,
+                                false,
+                                &mut frame,
+                            ) {
+                                if let Some(f) = frame.get(..n) {
+                                    self.enqueue_tx(f, now, "GROUP_TX");
+                                    let _ = write!(reply_buf, "ok group_queued len={}", n);
+                                }
+                            } else {
+                                let _ = write!(reply_buf, "err group_tx_failed");
+                            }
+                        }
+                    }
+                    _ => {
+                        let _ = write!(reply_buf, "err unknown_companion_cmd");
+                    }
+                }
+                let mut ct = [0u8; MAX_COMPANION_BYTES];
+                match self
+                    .companion
+                    .encrypt_reply(reply_buf.as_str().as_bytes(), &mut ct)
+                {
+                    Ok(ct_len) => {
+                        let mut hex = [0u8; MAX_COMPANION_HEX];
+                        if let Some(hlen) = encode_hex(ct.get(..ct_len).unwrap_or(&[]), &mut hex) {
+                            if let Ok(s) = core::str::from_utf8(hex.get(..hlen).unwrap_or(&[])) {
+                                let _ = writeln!(ConsoleWriter(&mut self.console), "@KS MSG {}", s);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR {}", e);
+                    }
+                }
+            }
+            CompanionReply::Error(reason) => {
+                let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR {}", reason);
+            }
+        }
+    }
+
     fn handle_command(&mut self, line: &str, now: u64) {
         if line.is_empty() {
+            return;
+        }
+        if let Some(ks_rest) = line.strip_prefix("@KS ") {
+            self.handle_companion_line(ks_rest, now);
             return;
         }
         let (cmd, rest) = split_first_word(line);
@@ -970,7 +1240,7 @@ impl<
             "help" => {
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL HELP] commands: info | beacon | role <client|backbone|leaf> | relayed <on|off> | txpwr <dbm> | dm_init <peer16hex> | dm <peer16hex> <text> | group <text>"
+                    "[KESTREL HELP] commands: info | beacon | role <client|backbone|leaf> | relayed <on|off> | txpwr <dbm> | dm_init <peer16hex> | dm <peer16hex> <text> | group <text> | factory_reset"
                 );
             }
             "info" => {
@@ -992,15 +1262,27 @@ impl<
                 let new_role = match rest {
                     "client" => Some(NodeRole::Client),
                     "backbone" => Some(NodeRole::RouterBackbone),
+                    "fill" => Some(NodeRole::RouterFill),
                     "leaf" => Some(NodeRole::Leaf),
                     _ => None,
                 };
                 if let Some(r) = new_role {
                     self.node.set_role(r);
+                    if self.storage_ok {
+                        let code = match r {
+                            NodeRole::Leaf => 0u8,
+                            NodeRole::Client => 1u8,
+                            NodeRole::RouterBackbone => 2u8,
+                            NodeRole::RouterFill => 3u8,
+                        };
+                        let _ = self.storage.write(ROLE_STORAGE_KEY, &[code]);
+                    }
+                    self.display_dirty = true;
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
-                        "[KESTREL ROLE] role={}",
-                        role_name(r)
+                        "[KESTREL ROLE] role={} persisted={}",
+                        role_name(r),
+                        self.storage_ok
                     );
                 } else {
                     let _ = writeln!(
@@ -1019,6 +1301,17 @@ impl<
                     ConsoleWriter(&mut self.console),
                     "[KESTREL RELAYED_ONLY] enabled={}",
                     self.require_relayed
+                );
+            }
+            "factory_reset" => {
+                let ok = self.storage.factory_reset().is_ok();
+                self.storage_ok = false;
+                self.set_headline("FACTORY RESET");
+                self.set_last_msg("Reboot to re-provision");
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL FACTORY_RESET] wiped={} (reboot device to generate new KENC identity)",
+                    ok
                 );
             }
             "txpwr" => {
@@ -1276,5 +1569,39 @@ const fn hex_nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+struct FixedStr<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> FixedStr<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(self.buf.get(..self.len).unwrap_or(&[])).unwrap_or("")
+    }
+}
+
+impl<const N: usize> Write for FixedStr<N> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        let rem = N.saturating_sub(self.len);
+        let take = bytes.len().min(rem);
+        if let (Some(src), Some(dst)) = (
+            bytes.get(..take),
+            self.buf.get_mut(self.len..self.len + take),
+        ) {
+            dst.copy_from_slice(src);
+            self.len += take;
+        }
+        Ok(())
     }
 }

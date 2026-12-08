@@ -1,0 +1,464 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! Zero-trust `Noise_XX_25519_ChaChaPoly_BLAKE2s` host companion CLI (`RFC-0005 §2`).
+//!
+//! Connects to any Kestrel v1 hardware node over USB-Serial/UART, executes a full
+//! 3-message `Noise_XX` handshake, displays the 6-digit out-of-band SAS pairing code,
+//! bonds/authorizes the session, and exchanges AEAD-encrypted companion commands.
+
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
+
+use kestrel_core::companion::{CompanionHandshake, CompanionSession};
+use kestrel_hal::CryptoRng;
+use kestrel_hal_std::OsCryptoRng;
+
+/// Encode bytes as lowercase hex string.
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let hi = usize::from(b >> 4);
+        let lo = usize::from(b & 0x0F);
+        if let (Some(&c1), Some(&c2)) = (HEX.get(hi), HEX.get(lo)) {
+            out.push(char::from(c1));
+            out.push(char::from(c2));
+        }
+    }
+    out
+}
+
+/// Decode hex string into bytes.
+fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
+    let b = hex.trim().as_bytes();
+    if b.len() % 2 != 0 {
+        return Err("odd hex length".to_string());
+    }
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for pair in b.chunks_exact(2) {
+        let hi = hex_nibble(*pair.first().ok_or_else(|| "eof".to_string())?)?;
+        let lo = hex_nibble(*pair.get(1).ok_or_else(|| "eof".to_string())?)?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn hex_nibble(c: u8) -> Result<u8, String> {
+    match c {
+        b'0'..=b'9' => Ok(c - b'0'),
+        b'a'..=b'f' => Ok(c - b'a' + 10),
+        b'A'..=b'F' => Ok(c - b'A' + 10),
+        _ => Err(format!("invalid hex byte 0x{c:02x}")),
+    }
+}
+
+/// Load or generate a persistent 32-byte host companion static X25519 private key.
+fn load_or_create_client_key(key_path: &PathBuf) -> Result<[u8; 32], String> {
+    if let Ok(bytes) = fs::read(key_path) {
+        if bytes.len() == 32 {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            return Ok(key);
+        }
+    }
+    let mut key = [0u8; 32];
+    let mut rng = OsCryptoRng;
+    rng.fill_bytes(&mut key)
+        .map_err(|_| "OS CSPRNG fault".to_string())?;
+    if let Some(parent) = key_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(key_path)
+            .map_err(|e| format!("failed to write client key: {e}"))?;
+        f.write_all(&key)
+            .map_err(|e| format!("failed to persist client key: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(key_path, &key).map_err(|e| format!("failed to persist client key: {e}"))?;
+    }
+    Ok(key)
+}
+
+/// Clear DTR and RTS modem control lines so CH343/CP2102 auto-reset bridges release MCU `EN`.
+#[cfg(unix)]
+fn clear_dtr_rts(file: &File) {
+    use std::os::fd::AsRawFd;
+    let bits: libc::c_int = libc::TIOCM_DTR | libc::TIOCM_RTS;
+    // SAFETY: `file` is a valid open descriptor and `bits` is a valid stack `c_int` pointer
+    // for the POSIX `TIOCMBIC` modem-bit clear ioctl.
+    let _ = unsafe { libc::ioctl(file.as_raw_fd(), libc::TIOCMBIC, &bits) };
+}
+
+#[cfg(not(unix))]
+fn clear_dtr_rts(_file: &File) {}
+
+/// Configure a Linux/POSIX serial TTY for 115200 8N1 raw I/O without HUPCL reset toggle.
+fn configure_serial_port(port: &str) -> Result<(), String> {
+    let status = Command::new("stty")
+        .args([
+            "-F", port, "115200", "cs8", "-cstopb", "-parenb", "raw", "-echo", "-hupcl", "min",
+            "0", "time", "10",
+        ])
+        .status()
+        .map_err(|e| format!("failed to invoke stty: {e}"))?;
+    if !status.success() {
+        return Err(format!("stty failed for {port}"));
+    }
+    Ok(())
+}
+
+/// Read lines until one begins with `@KS `, ignoring interleaved node RF log lines.
+fn read_ks_line<R: BufRead>(reader: &mut R) -> Result<String, String> {
+    let mut line = String::new();
+    for _ in 0..64 {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("serial read error: {e}"))?;
+        if n == 0 {
+            return Err("timeout waiting for @KS companion frame".to_string());
+        }
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("@KS ") {
+            return Ok(rest.to_string());
+        }
+    }
+    Err("exceeded line limit waiting for @KS frame".to_string())
+}
+
+/// Perform full `Noise_XX` handshake (`XX1 -> XX2 -> XX3`) over any paired reader/writer.
+fn establish_noise_xx<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    client_s_priv: [u8; 32],
+    auto_confirm_sas: bool,
+) -> Result<(CompanionSession, bool), String> {
+    let mut rng = OsCryptoRng;
+    let mut e_priv = [0u8; 32];
+    rng.fill_bytes(&mut e_priv)
+        .map_err(|_| "OS CSPRNG fault".to_string())?;
+
+    let mut hs = CompanionHandshake::new(client_s_priv, e_priv, true)
+        .map_err(|e| format!("handshake init failed: {e:?}"))?;
+
+    // 1. Send XX1
+    let mut m1 = [0u8; 64];
+    let m1_len = hs
+        .write_msg1(&[], &mut m1)
+        .map_err(|e| format!("write_msg1 failed: {e:?}"))?;
+    let m1_slice = m1.get(..m1_len).ok_or_else(|| "slice error".to_string())?;
+    writeln!(writer, "@KS XX1 {}", encode_hex(m1_slice))
+        .and_then(|()| writer.flush())
+        .map_err(|e| format!("write XX1 failed: {e}"))?;
+
+    // 2. Receive XX2
+    let xx2_line = read_ks_line(reader)?;
+    let xx2_hex = xx2_line
+        .strip_prefix("XX2 ")
+        .ok_or_else(|| format!("expected XX2, got: {xx2_line}"))?;
+    let xx2_bytes = decode_hex(xx2_hex)?;
+    let mut pt = [0u8; 64];
+    hs.read_msg2(&xx2_bytes, &mut pt)
+        .map_err(|e| format!("read_msg2 failed: {e:?}"))?;
+
+    // 3. Send XX3 and derive transport session + 6-digit SAS
+    let mut m3 = [0u8; 96];
+    let (m3_len, mut sess) = hs
+        .write_msg3(&[], &mut m3)
+        .map_err(|e| format!("write_msg3 failed: {e:?}"))?;
+    let m3_slice = m3.get(..m3_len).ok_or_else(|| "slice error".to_string())?;
+    writeln!(writer, "@KS XX3 {}", encode_hex(m3_slice))
+        .and_then(|()| writer.flush())
+        .map_err(|e| format!("write XX3 failed: {e}"))?;
+
+    // 4. Receive SAS status from node and cross-check 6-digit SAS match
+    let sas_line = read_ks_line(reader)?;
+    let sas_rest = sas_line
+        .strip_prefix("SAS ")
+        .ok_or_else(|| format!("expected SAS, got: {sas_line}"))?;
+    let mut parts = sas_rest.split_whitespace();
+    let node_sas_str = parts.next().ok_or_else(|| "missing SAS".to_string())?;
+    let already_auth = parts.next() == Some("true");
+    let node_sas = node_sas_str
+        .parse::<u32>()
+        .map_err(|_| "invalid SAS integer".to_string())?;
+    if node_sas != sess.sas_code() {
+        return Err(format!(
+            "SAS mismatch! client={:06} node={:06}",
+            sess.sas_code(),
+            node_sas
+        ));
+    }
+
+    if already_auth {
+        sess.set_authorized(true);
+        return Ok((sess, true));
+    }
+
+    if auto_confirm_sas {
+        writeln!(writer, "@KS AUTH {:06}", sess.sas_code())
+            .and_then(|()| writer.flush())
+            .map_err(|e| format!("write AUTH failed: {e}"))?;
+        let auth_resp = read_ks_line(reader)?;
+        if auth_resp != "AUTH_OK" {
+            return Err(format!("pairing rejected: {auth_resp}"));
+        }
+        sess.set_authorized(true);
+        return Ok((sess, false));
+    }
+
+    Ok((sess, false))
+}
+
+/// Send an encrypted command over an authorized `CompanionSession` and return decrypted response.
+fn send_encrypted_cmd<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    sess: &mut CompanionSession,
+    cmd: &str,
+) -> Result<String, String> {
+    let mut ct = [0u8; 256];
+    let ct_len = sess
+        .encrypt_message(cmd.as_bytes(), &mut ct)
+        .map_err(|e| format!("encrypt failed: {e:?}"))?;
+    let ct_slice = ct.get(..ct_len).ok_or_else(|| "slice error".to_string())?;
+    writeln!(writer, "@KS MSG {}", encode_hex(ct_slice))
+        .and_then(|()| writer.flush())
+        .map_err(|e| format!("write MSG failed: {e}"))?;
+
+    let resp_line = read_ks_line(reader)?;
+    let resp_hex = resp_line
+        .strip_prefix("MSG ")
+        .ok_or_else(|| format!("node error: {resp_line}"))?;
+    let resp_ct = decode_hex(resp_hex)?;
+    let mut pt = [0u8; 256];
+    let pt_len = sess
+        .decrypt_message(&resp_ct, &mut pt)
+        .map_err(|e| format!("decrypt failed: {e:?}"))?;
+    let pt_slice = pt.get(..pt_len).ok_or_else(|| "slice error".to_string())?;
+    String::from_utf8(pt_slice.to_vec()).map_err(|_| "non-UTF8 companion reply".to_string())
+}
+
+fn default_key_path() -> PathBuf {
+    if let Ok(home) = env::var("HOME") {
+        PathBuf::from(home).join(".config/kestrel/companion_key.bin")
+    } else {
+        PathBuf::from("/tmp/kestrel_companion_key.bin")
+    }
+}
+
+fn print_usage() {
+    eprintln!(
+        "Usage: kestrel-cli --port <serial_dev> [--key <path>] [--yes] <pair | status | cmd <args...>>"
+    );
+}
+
+fn connect_with_boot_retry<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    client_key: [u8; 32],
+    auto_confirm: bool,
+) -> Result<(CompanionSession, bool), String> {
+    if let Ok(res) = establish_noise_xx(reader, writer, client_key, auto_confirm) {
+        return Ok(res);
+    }
+    // USB-UART bridges (e.g. CH343 on T-Display-P4) pulse DTR/RTS on open;
+    // allow MCU boot (~1.4s), drain boot output, and retry Noise_XX handshake once.
+    std::thread::sleep(std::time::Duration::from_millis(1400));
+    let mut drain = String::new();
+    while reader.read_line(&mut drain).unwrap_or(0) > 0 {
+        drain.clear();
+    }
+    write!(writer, "\r\n").and_then(|()| writer.flush()).ok();
+    establish_noise_xx(reader, writer, client_key, auto_confirm)
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut port: Option<String> = None;
+    let mut key_path = default_key_path();
+    let mut auto_yes = false;
+    let mut idx = 0usize;
+
+    while let Some(arg) = args.get(idx) {
+        match arg.as_str() {
+            "--port" => {
+                port = args.get(idx + 1).cloned();
+                idx += 2;
+            }
+            "--key" => {
+                if let Some(p) = args.get(idx + 1) {
+                    key_path = PathBuf::from(p);
+                }
+                idx += 2;
+            }
+            "--yes" => {
+                auto_yes = true;
+                idx += 1;
+            }
+            _ => break,
+        }
+    }
+
+    let Some(port_path) = port else {
+        print_usage();
+        return Err("missing --port".to_string());
+    };
+    let Some(subcmd) = args.get(idx).map(String::as_str) else {
+        print_usage();
+        return Err("missing command".to_string());
+    };
+
+    let client_key = load_or_create_client_key(&key_path)?;
+    let port_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&port_path)
+        .map_err(|e| format!("open {port_path}: {e}"))?;
+    configure_serial_port(&port_path)?;
+    clear_dtr_rts(&port_file);
+    let mut write_file = port_file
+        .try_clone()
+        .map_err(|e| format!("clone {port_path}: {e}"))?;
+    let mut reader = BufReader::new(port_file);
+
+    // Flush any partial boot line on the remote UART.
+    write!(write_file, "\r\n")
+        .and_then(|()| write_file.flush())
+        .ok();
+
+    let (mut sess, was_bonded) = connect_with_boot_retry(
+        &mut reader,
+        &mut write_file,
+        client_key,
+        auto_yes || subcmd == "pair",
+    )?;
+    println!(
+        "[kestrel-cli] Noise_XX session UP | sas={:06} | bonded={} | node_static={}...",
+        sess.sas_code(),
+        was_bonded,
+        encode_hex(&sess.remote_static_pub()[..6])
+    );
+
+    if !sess.is_authorized() {
+        print!(
+            "Confirm 6-digit SAS {:06} matches device display [y/N]: ",
+            sess.sas_code()
+        );
+        let _ = io::stdout().flush();
+        let mut answer = String::new();
+        io::stdin()
+            .read_line(&mut answer)
+            .map_err(|e| format!("stdin read failed: {e}"))?;
+        if !answer.trim().eq_ignore_ascii_case("y") {
+            return Err("pairing aborted by user".to_string());
+        }
+        writeln!(write_file, "@KS AUTH {:06}", sess.sas_code())
+            .and_then(|()| write_file.flush())
+            .map_err(|e| format!("write AUTH failed: {e}"))?;
+        let auth_resp = read_ks_line(&mut reader)?;
+        if auth_resp != "AUTH_OK" {
+            return Err(format!("pairing rejected: {auth_resp}"));
+        }
+        sess.set_authorized(true);
+    }
+
+    let remote_cmd = match subcmd {
+        "pair" | "status" => "status".to_string(),
+        "cmd" => args.get(idx + 1..).map(|s| s.join(" ")).unwrap_or_default(),
+        other => return Err(format!("unknown subcommand: {other}")),
+    };
+
+    if remote_cmd.is_empty() {
+        return Err("empty command".to_string());
+    }
+    let reply = send_encrypted_cmd(&mut reader, &mut write_file, &mut sess, &remote_cmd)?;
+    println!("[kestrel-cli] (Noise_XX encrypted reply) {reply}");
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("[kestrel-cli] error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn noise_xx_framed_round_trip_and_sas_match() {
+        let cli_static = [0x11u8; 32];
+        let dev_static = [0x22u8; 32];
+        let dev_ephem = [0x33u8; 32];
+
+        // Simulate client XX1 -> node XX2 -> client XX3 -> encrypted MSG round-trip.
+        let mut client_hs = CompanionHandshake::new(cli_static, [0x44u8; 32], true).ok();
+        assert!(client_hs.is_some());
+        if let Some(mut chs) = client_hs.take() {
+            let mut m1 = [0u8; 64];
+            let m1_len = chs.write_msg1(&[], &mut m1).unwrap_or(0);
+            assert_eq!(m1_len, 32);
+
+            let mut node_hs = CompanionHandshake::new(dev_static, dev_ephem, false).ok();
+            assert!(node_hs.is_some());
+            if let Some(mut nhs) = node_hs.take() {
+                let mut pt = [0u8; 64];
+                assert!(nhs
+                    .read_msg1(m1.get(..m1_len).unwrap_or(&[]), &mut pt)
+                    .is_ok());
+                let mut m2 = [0u8; 128];
+                let m2_len = nhs.write_msg2(&[], &mut m2).unwrap_or(0);
+                assert!(m2_len >= 80);
+
+                assert!(chs
+                    .read_msg2(m2.get(..m2_len).unwrap_or(&[]), &mut pt)
+                    .is_ok());
+                let mut m3 = [0u8; 128];
+                let c_res = chs.write_msg3(&[], &mut m3).ok();
+                assert!(c_res.is_some());
+                if let Some((m3_len, mut c_sess)) = c_res {
+                    let n_res = nhs.read_msg3(m3.get(..m3_len).unwrap_or(&[]), &mut pt).ok();
+                    assert!(n_res.is_some());
+                    if let Some((_, mut n_sess)) = n_res {
+                        assert_eq!(c_sess.sas_code(), n_sess.sas_code());
+                        assert!(!n_sess.is_authorized());
+                        n_sess.set_authorized(true);
+                        c_sess.set_authorized(true);
+
+                        let mut ct = [0u8; 128];
+                        let ct_len = c_sess.encrypt_message(b"status", &mut ct).unwrap_or(0);
+                        let mut dec = [0u8; 128];
+                        let dec_len = n_sess
+                            .decrypt_message(ct.get(..ct_len).unwrap_or(&[]), &mut dec)
+                            .unwrap_or(0);
+                        assert_eq!(dec.get(..dec_len), Some(b"status".as_slice()));
+
+                        // Verify read_ks_line skips interleaved logs
+                        let sample = b"[KESTREL RX] noise\n@KS MSG deadbeef\n";
+                        let mut cur = Cursor::new(sample.as_slice());
+                        assert_eq!(read_ks_line(&mut cur), Ok("MSG deadbeef".to_string()));
+                    }
+                }
+            }
+        }
+    }
+}

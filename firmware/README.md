@@ -59,3 +59,19 @@ espflash flash --chip esp32p4 target/riscv32imafc-unknown-none-elf/release/kestr
 | `group <text>` | Broadcast Mode A Ed25519-signed sender-key `GROUP_DATA` |
 | `relayed <on\|off>` | Bench-only filter ignoring direct 0-hop frames to verify true 2-hop RF relaying |
 | `txpwr <dbm>` | Adjust SX1262 TX power (`-9..=14 dBm`) |
+| `factory_reset` | Erase `KENC` v1 flash sectors (`0x9000..0xC000`) so next boot provisions fresh keys |
+
+## Zero-Trust `Noise_XX` Companion CLI (`kestrel-cli`)
+
+All firmware images also run an RFC-0005 §2 `Noise_XX_25519_ChaChaPoly_BLAKE2s` companion server (`@KS` framed lines) over USB-Serial/UART that displays the 6-digit pairing SAS on attached OLED/TFT displays and persists bonded companion keys inside `KENC` v1 flash:
+
+```bash
+# Pair with a board (displays matching 6-digit SAS on host & device screen)
+cargo run -p kestrel-cli -- --port /dev/ttyACM1 pair
+
+# Reconnect automatically using bonded static key and fetch encrypted telemetry
+cargo run -p kestrel-cli -- --port /dev/ttyACM1 status
+
+# Transmit a Mode A Ed25519-signed LoRa group broadcast over the encrypted companion link
+cargo run -p kestrel-cli -- --port /dev/ttyACM1 cmd group "Hello via Noise_XX!"
+```

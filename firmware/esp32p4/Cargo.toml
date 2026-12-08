@@ -9,6 +9,7 @@ description = "Kestrel v1 bare-metal Rust firmware for LilyGO T-Display-P4 V1 (E
 
 [dependencies]
 esp-hal = { version = "1.2", features = ["esp32p4", "unstable"] }
+esp-storage = { version = "0.10", features = ["esp32p4"] }
 esp-bootloader-esp-idf = { version = "0.6", features = ["esp32p4"] }
 esp-backtrace = { version = "0.20", features = ["esp32p4", "panic-handler", "println"] }
 esp-println = { version = "0.18", default-features = false, features = ["esp32p4", "uart"] }

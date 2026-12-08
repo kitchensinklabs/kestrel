@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! Zero-heap `#![no_std]` `#![forbid(unsafe_code)]` RFC-0005 §2 `Noise_XX` companion
+//! server over ASCII hex-framed lines (`@KS <op> <hex>`).
+//!
+//! Coexists cleanly with human serial bench logs while enforcing full
+//! `Noise_XX_25519_ChaChaPoly_BLAKE2s` mutual authentication, 6-digit SAS pairing,
+//! and zero-trust rejection of any `@KS MSG` before authentication + authorization.
+
+use kestrel_core::companion::{CompanionHandshake, CompanionSession};
+use kestrel_hal::CryptoRng;
+
+/// Maximum plaintext/ciphertext payload size for a single companion frame.
+pub const MAX_COMPANION_BYTES: usize = 160;
+/// Maximum hex-encoded frame payload length.
+pub const MAX_COMPANION_HEX: usize = MAX_COMPANION_BYTES * 2;
+
+/// Outcome of processing a single `@KS ...` companion line.
+pub enum CompanionReply {
+    /// Reply with `@KS XX2 <hex>` (handshake step 2).
+    SendXx2 {
+        /// Raw Noise_XX msg2 bytes.
+        buf: [u8; 128],
+        /// Valid byte count in `buf`.
+        len: usize,
+    },
+    /// Handshake completed (`XX3` verified); emit `@KS SAS ...` and display SAS on screen.
+    HandshakeComplete {
+        /// 6-digit out-of-band pairing code (`000000..=999999`).
+        sas: u32,
+        /// Remote companion static X25519 public key.
+        peer_static: [u8; 32],
+        /// Whether this peer matched the bonded static key automatically.
+        authorized: bool,
+    },
+    /// Companion pairing approved (bonded static key ready to persist).
+    Authorized {
+        /// Newly bonded client static X25519 public key.
+        peer_static: [u8; 32],
+    },
+    /// Authenticated & decrypted companion API command ready for execution.
+    DecryptedCommand {
+        /// Plaintext UTF-8 command bytes.
+        buf: [u8; MAX_COMPANION_BYTES],
+        /// Valid byte count in `buf`.
+        len: usize,
+    },
+    /// Protocol or authorization error (`@KS ERR <reason>`).
+    Error(&'static str),
+}
+
+/// Stateful responder for one active `Noise_XX` companion link.
+pub struct CompanionServer {
+    static_priv: [u8; 32],
+    bonded_client: Option<[u8; 32]>,
+    pending: Option<CompanionHandshake>,
+    session: Option<CompanionSession>,
+}
+
+impl CompanionServer {
+    /// Create a companion responder with domain-separated static X25519 key and optional bonded client.
+    #[must_use]
+    pub const fn new(static_priv: [u8; 32], bonded_client: Option<[u8; 32]>) -> Self {
+        Self {
+            static_priv,
+            bonded_client,
+            pending: None,
+            session: None,
+        }
+    }
+
+    /// Active 6-digit SAS code if a companion session is up.
+    #[must_use]
+    pub fn active_sas(&self) -> Option<u32> {
+        self.session.as_ref().map(CompanionSession::sas_code)
+    }
+
+    /// Encrypt a response string over the active authorized `Noise_XX` session.
+    pub fn encrypt_reply(
+        &mut self,
+        plaintext: &[u8],
+        out: &mut [u8; MAX_COMPANION_BYTES],
+    ) -> Result<usize, &'static str> {
+        let Some(sess) = self.session.as_mut() else {
+            return Err("no_session");
+        };
+        if !sess.is_authorized() {
+            return Err("unauthorized");
+        }
+        sess.encrypt_message(plaintext, out)
+            .map_err(|_| "encrypt_failed")
+    }
+
+    /// Process a single `@KS <op> [arg]` companion protocol line.
+    pub fn handle_line<G: CryptoRng>(&mut self, rest: &str, rng: &mut G) -> CompanionReply {
+        let (op, arg) = split_first(rest);
+        match op {
+            "XX1" => {
+                // Start a fresh Noise_XX responder handshake.
+                self.session = None;
+                self.pending = None;
+                let mut raw = [0u8; 128];
+                let Some(m1_len) = decode_hex(arg, &mut raw) else {
+                    return CompanionReply::Error("bad_hex");
+                };
+                let mut e_priv = [0u8; 32];
+                if rng.fill_bytes(&mut e_priv).is_err() {
+                    return CompanionReply::Error("rng_fault");
+                }
+                let Ok(mut hs) = CompanionHandshake::new(self.static_priv, e_priv, false) else {
+                    return CompanionReply::Error("hs_init_failed");
+                };
+                let mut pt = [0u8; 64];
+                let Some(m1) = raw.get(..m1_len) else {
+                    return CompanionReply::Error("bad_len");
+                };
+                if hs.read_msg1(m1, &mut pt).is_err() {
+                    return CompanionReply::Error("xx1_failed");
+                }
+                let mut m2_buf = [0u8; 128];
+                let Ok(m2_len) = hs.write_msg2(&[], &mut m2_buf) else {
+                    return CompanionReply::Error("xx2_failed");
+                };
+                self.pending = Some(hs);
+                CompanionReply::SendXx2 {
+                    buf: m2_buf,
+                    len: m2_len,
+                }
+            }
+            "XX3" => {
+                let Some(hs) = self.pending.take() else {
+                    return CompanionReply::Error("no_handshake");
+                };
+                let mut raw = [0u8; 160];
+                let Some(m3_len) = decode_hex(arg, &mut raw) else {
+                    return CompanionReply::Error("bad_hex");
+                };
+                let Some(m3) = raw.get(..m3_len) else {
+                    return CompanionReply::Error("bad_len");
+                };
+                let mut pt = [0u8; 64];
+                let Ok((_, mut sess)) = hs.read_msg3(m3, &mut pt) else {
+                    return CompanionReply::Error("xx3_failed");
+                };
+                let peer_static = *sess.remote_static_pub();
+                let sas = sess.sas_code();
+                let auto_auth = self
+                    .bonded_client
+                    .map(|b| constant_time_eq_32(&b, &peer_static))
+                    .unwrap_or(false);
+                sess.set_authorized(auto_auth);
+                self.session = Some(sess);
+                CompanionReply::HandshakeComplete {
+                    sas,
+                    peer_static,
+                    authorized: auto_auth,
+                }
+            }
+            "AUTH" => {
+                // Confirm pairing for the current completed Noise_XX session by matching its 6-digit SAS.
+                let Some(sess) = self.session.as_mut() else {
+                    return CompanionReply::Error("no_session");
+                };
+                let Ok(presented_sas) = arg.parse::<u32>() else {
+                    return CompanionReply::Error("bad_sas");
+                };
+                if presented_sas != sess.sas_code() {
+                    return CompanionReply::Error("sas_mismatch");
+                }
+                sess.set_authorized(true);
+                let peer_static = *sess.remote_static_pub();
+                self.bonded_client = Some(peer_static);
+                CompanionReply::Authorized { peer_static }
+            }
+            "MSG" => {
+                let Some(sess) = self.session.as_mut() else {
+                    return CompanionReply::Error("unauthorized");
+                };
+                if !sess.is_authorized() {
+                    return CompanionReply::Error("unauthorized");
+                }
+                let mut ct = [0u8; MAX_COMPANION_BYTES];
+                let Some(ct_len) = decode_hex(arg, &mut ct) else {
+                    return CompanionReply::Error("bad_hex");
+                };
+                let Some(ct_slice) = ct.get(..ct_len) else {
+                    return CompanionReply::Error("bad_len");
+                };
+                let mut pt = [0u8; MAX_COMPANION_BYTES];
+                let Ok(pt_len) = sess.decrypt_message(ct_slice, &mut pt) else {
+                    return CompanionReply::Error("decrypt_failed");
+                };
+                CompanionReply::DecryptedCommand {
+                    buf: pt,
+                    len: pt_len,
+                }
+            }
+            _ => CompanionReply::Error("unknown_op"),
+        }
+    }
+}
+
+fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        if let (Some(&x), Some(&y)) = (a.get(i), b.get(i)) {
+            diff |= x ^ y;
+        }
+    }
+    diff == 0
+}
+
+fn split_first(s: &str) -> (&str, &str) {
+    let trimmed = s.trim();
+    match trimmed.find(' ') {
+        Some(idx) => (
+            trimmed.get(..idx).unwrap_or(""),
+            trimmed.get(idx + 1..).unwrap_or("").trim(),
+        ),
+        None => (trimmed, ""),
+    }
+}
+
+/// Encode `bytes` as lowercase hex into `out`, returning byte length written.
+pub fn encode_hex(bytes: &[u8], out: &mut [u8]) -> Option<usize> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let needed = bytes.len().checked_mul(2)?;
+    if needed > out.len() {
+        return None;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        *out.get_mut(i * 2)? = *HEX.get(usize::from(b >> 4))?;
+        *out.get_mut(i * 2 + 1)? = *HEX.get(usize::from(b & 0x0F))?;
+    }
+    Some(needed)
+}
+
+/// Decode lowercase/uppercase hex string into `out`, returning bytes written.
+pub fn decode_hex(hex: &str, out: &mut [u8]) -> Option<usize> {
+    let b = hex.as_bytes();
+    if b.len() % 2 != 0 {
+        return None;
+    }
+    let count = b.len() / 2;
+    if count > out.len() {
+        return None;
+    }
+    for i in 0..count {
+        let hi = hex_nibble(*b.get(i * 2)?)?;
+        let lo = hex_nibble(*b.get(i * 2 + 1)?)?;
+        *out.get_mut(i)? = (hi << 4) | lo;
+    }
+    Some(count)
+}
+
+fn hex_nibble(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}

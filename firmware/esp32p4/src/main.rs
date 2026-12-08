@@ -32,6 +32,7 @@ use esp_hal::{
     uart::{Config as UartConfig, Uart},
     Blocking,
 };
+use esp_storage::FlashStorage;
 
 static UPTIME_MS: AtomicU32 = AtomicU32::new(0);
 
@@ -42,10 +43,33 @@ fn rom_delay_ms(ms: u32) {
         UPTIME_MS.fetch_add(1, Ordering::Relaxed);
     }
 }
-use kestrel_bench_app::{BenchApp, SerialConsole, StatusLed};
+use kestrel_bench_app::storage::{KencFlashStorage, RawFlash, SECTOR_SIZE};
+use kestrel_bench_app::{BenchApp, NoopDisplay, SerialConsole, StatusLed};
 use kestrel_core::routing::NodeRole;
-use kestrel_hal::{CryptoRng, MonotonicClock, RadioError, RngError};
+use kestrel_hal::{CryptoRng, MonotonicClock, RadioError, RngError, StorageError};
 use kestrel_radio_sx126x::{Sx126xBus, Sx126xHardwareConfig, Sx126xVariant, TcxoVoltage};
+
+const KENC_SLOT_A_OFFSET: u32 = 0x9000;
+const KENC_SLOT_B_OFFSET: u32 = 0xA000;
+const KENC_DEK_OFFSET: u32 = 0xB000;
+
+struct EspRawFlash<'d>(FlashStorage<'d>);
+
+impl RawFlash for EspRawFlash<'_> {
+    fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), StorageError> {
+        self.0.read(offset, buf).map_err(|_| StorageError::Io)
+    }
+
+    fn erase_sector(&mut self, offset: u32) -> Result<(), StorageError> {
+        self.0
+            .erase(offset, offset.saturating_add(SECTOR_SIZE as u32))
+            .map_err(|_| StorageError::Io)
+    }
+
+    fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
+        self.0.write(offset, data).map_err(|_| StorageError::Io)
+    }
+}
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
@@ -270,7 +294,17 @@ fn main() -> ! {
         tx_timeout_ms: 8_000,
     };
 
-    let mut app = BenchApp::init(
+    let flash = EspRawFlash(FlashStorage::new(peripherals.FLASH));
+    let storage = KencFlashStorage::open(
+        flash,
+        EspHwRng { rng: Rng::new() },
+        KENC_SLOT_A_OFFSET,
+        KENC_SLOT_B_OFFSET,
+        KENC_DEK_OFFSET,
+    )
+    .expect("KENC flash open");
+
+    let mut app = BenchApp::init_persistent(
         "t-display-p4",
         NodeRole::Client,
         bus,
@@ -279,6 +313,8 @@ fn main() -> ! {
         rng,
         clock,
         led,
+        NoopDisplay,
+        storage,
     );
 
     loop {

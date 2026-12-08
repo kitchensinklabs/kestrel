@@ -9,6 +9,7 @@ members = [
     "crates/kestrel-node",
     "crates/kestrel-hal-std",
     "crates/kestrel-ffi",
+    "crates/kestrel-cli",
 ]
 exclude = [
     "firmware/kestrel-bench-app",

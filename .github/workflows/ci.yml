@@ -33,6 +33,16 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Host unit tests
         run: cargo test --workspace
+      - name: C11 FFI static library & ABI integration test
+        run: |
+          cargo build -p kestrel-ffi --release
+          cc -std=c11 -Wall -Wextra -Werror \
+            -Icrates/kestrel-ffi/include \
+            crates/kestrel-ffi/tests/c_abi_test.c \
+            target/release/libkestrel_ffi.a \
+            -lpthread -ldl -lm \
+            -o /tmp/kestrel_c_abi_test
+          /tmp/kestrel_c_abi_test
       - name: Python reference vectors & tamper sweep
         run: |
           python3 -m pip install --quiet cryptography
@@ -43,6 +53,8 @@ jobs:
           cargo check -p kestrel-core -p kestrel-hal -p kestrel-radio-sx126x -p kestrel-node --target thumbv7em-none-eabihf
           cargo check -p kestrel-core -p kestrel-hal -p kestrel-radio-sx126x -p kestrel-node --target thumbv8m.main-none-eabihf
           cargo check -p kestrel-core -p kestrel-hal -p kestrel-radio-sx126x -p kestrel-node --target riscv32imac-unknown-none-elf
+          cargo check -p kestrel-ffi --no-default-features --target thumbv7em-none-eabihf
+          cargo check -p kestrel-ffi --no-default-features --target riscv32imac-unknown-none-elf
 
   license-and-advisory-gate:
     runs-on: ubuntu-latest

@@ -227,9 +227,9 @@ pub mod oled {
             }
             self.fb.fill(0);
 
-            // Page 0: inverted title bar
+            // Page 0: inverted title bar with persisted boot epoch
             let mut l0 = LineBuf::<22>::new();
-            let _ = write!(l0, " KESTREL v1 [T3-S3]");
+            let _ = write!(l0, " KESTREL T3S3 EP:{}", s.epoch);
             self.draw_str_page(0, 0, l0.as_str(), true);
 
             // Page 1: Node ID
@@ -460,12 +460,13 @@ pub mod tft {
             self.fill_rect(0, 0, WIDTH, 34, COL_HEADER);
             self.draw_text_2x(10, 9, "KESTREL v1 // T-DECK", 24, COL_WHITE, COL_HEADER);
 
-            // Role & radio status
+            // Role, epoch & radio status
             let mut l1 = LineBuf::<25>::new();
             let _ = write!(
                 l1,
-                "ROLE:{}  {}",
+                "{} EP:{} {}",
                 s.role,
+                s.epoch,
                 if s.radio_ok { "SX1262 OK" } else { "FAULT" }
             );
             self.draw_text_2x(

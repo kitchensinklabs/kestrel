@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-//! Minimal C11 ABI boundary for C/C++ firmware integration (ESP-IDF / Zephyr).
-//! All unsafe pointer validation is confined strictly to this crate; `kestrel-core`
-//! remains `#![forbid(unsafe_code)]`.
+//! Minimal, zero-heap C11 ABI boundary for C/C++ firmware integration (ESP-IDF / Zephyr / POSIX).
+//!
+//! All `unsafe` raw-pointer validation is confined strictly to this crate;
+//! `kestrel-core` remains `#![forbid(unsafe_code)]`.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -13,23 +14,359 @@ fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
 }
 
 use core::slice;
+use core::str;
+
+use kestrel_core::cbor::validate_deterministic_cbor;
+use kestrel_core::crypto::{derive_node_id, verify_beacon, CryptoError, NodeIdentity};
+use kestrel_core::ota::{verify_ota_image, verify_ota_manifest, OtaManifest};
+use kestrel_core::storage::{kenc_open, kenc_seal};
 use kestrel_core::wire::{FrameHeader, LORA_MAX_FRAME_LEN};
 
-/// Return `0` if `frame[0..len]` is a structurally valid Kestrel v1 LoRa header,
-/// or a negative error code otherwise.
+/// FFI status code: operation succeeded.
+pub const KESTREL_OK: i32 = 0;
+/// FFI status code: null pointer or invalid buffer length.
+pub const KESTREL_ERR_NULL_OR_LEN: i32 = -1;
+/// FFI status code: invalid wire header, CBOR, or metadata format.
+pub const KESTREL_ERR_INVALID_WIRE: i32 = -2;
+/// FFI status code: cryptographic signature or AEAD authentication failure.
+pub const KESTREL_ERR_CRYPTO: i32 = -3;
+/// FFI status code: caller-provided output buffer is too small.
+pub const KESTREL_ERR_BUFFER_TOO_SMALL: i32 = -4;
+/// FFI status code: OTA manifest `target_board_id` does not match local board.
+pub const KESTREL_ERR_BOARD_MISMATCH: i32 = -5;
+/// FFI status code: OTA manifest `security_version` rollback rejected.
+pub const KESTREL_ERR_ROLLBACK: i32 = -6;
+
+fn map_crypto_err(e: CryptoError) -> i32 {
+    match e {
+        CryptoError::FrameTooLarge => KESTREL_ERR_BUFFER_TOO_SMALL,
+        CryptoError::AddressMismatch => KESTREL_ERR_BOARD_MISMATCH,
+        CryptoError::ReplayOrMissingSkippedKey => KESTREL_ERR_ROLLBACK,
+        CryptoError::InvalidMetadata | CryptoError::TruncatedFrame => KESTREL_ERR_INVALID_WIRE,
+        _ => KESTREL_ERR_CRYPTO,
+    }
+}
+
+/// Return `0` (`KESTREL_OK`) if `frame[0..len]` is a structurally valid Kestrel v1 LoRa header.
 ///
 /// # Safety
-/// If `frame` is non-null, it must point to a valid, readable byte buffer of at
-/// least `len` bytes for the duration of this call.
+/// If `frame` is non-null, it must point to a readable buffer of at least `len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn kestrel_validate_header(frame: *const u8, len: usize) -> i32 {
     if frame.is_null() || len == 0 || len > LORA_MAX_FRAME_LEN {
-        return -1;
+        return KESTREL_ERR_NULL_OR_LEN;
     }
     // SAFETY: Caller guarantees `frame` is valid for `len` bytes; null/length checked above.
     let bytes = unsafe { slice::from_raw_parts(frame, len) };
     match FrameHeader::decode(bytes, LORA_MAX_FRAME_LEN) {
-        Ok(_) => 0,
-        Err(_) => -2,
+        Ok(_) => KESTREL_OK,
+        Err(_) => KESTREL_ERR_INVALID_WIRE,
+    }
+}
+
+/// Return `0` (`KESTREL_OK`) if `buf[0..len]` is valid RFC 8949 Deterministic CBOR.
+///
+/// # Safety
+/// If `buf` is non-null, it must point to a readable buffer of at least `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_validate_cbor(buf: *const u8, len: usize) -> i32 {
+    if buf.is_null() || len == 0 {
+        return KESTREL_ERR_NULL_OR_LEN;
+    }
+    // SAFETY: Caller guarantees `buf` is valid for `len` bytes; null/length checked above.
+    let bytes = unsafe { slice::from_raw_parts(buf, len) };
+    match validate_deterministic_cbor(bytes) {
+        Ok(()) => KESTREL_OK,
+        Err(_) => KESTREL_ERR_INVALID_WIRE,
+    }
+}
+
+/// Derive a 64-bit self-certifying `NodeId` (`BLAKE2s-256(domain || ed_pub)[0..8]`).
+///
+/// # Safety
+/// `ed_pub` must point to 32 readable bytes and `node_id_out` must point to 8 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_derive_node_id(ed_pub: *const u8, node_id_out: *mut u8) -> i32 {
+    if ed_pub.is_null() || node_id_out.is_null() {
+        return KESTREL_ERR_NULL_OR_LEN;
+    }
+    // SAFETY: Caller guarantees non-null pointers of sizes 32 and 8 respectively.
+    let ed_slice = unsafe { slice::from_raw_parts(ed_pub, 32) };
+    let mut ed_arr = [0u8; 32];
+    ed_arr.copy_from_slice(ed_slice);
+    match derive_node_id(&ed_arr) {
+        Ok(nid) => {
+            // SAFETY: Caller guarantees `node_id_out` is writable for 8 bytes.
+            let out_slice = unsafe { slice::from_raw_parts_mut(node_id_out, 8) };
+            out_slice.copy_from_slice(&nid);
+            KESTREL_OK
+        }
+        Err(e) => map_crypto_err(e),
+    }
+}
+
+/// Build an Ed25519-signed `BEACON_IDENTITY` LoRa frame (`RFC-0003 §2.2`).
+///
+/// # Safety
+/// `ed_seed` and `x_seed` must point to 32 readable bytes each; if `meta_len > 0`, `meta` must
+/// point to `meta_len` readable bytes; `out` must be writable for `out_cap` bytes; `out_len` must
+/// be a valid writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_build_beacon(
+    ed_seed: *const u8,
+    x_seed: *const u8,
+    epoch: u16,
+    seq: u32,
+    meta: *const u8,
+    meta_len: usize,
+    hop_start: u8,
+    ok_to_bridge: bool,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if ed_seed.is_null()
+        || x_seed.is_null()
+        || out.is_null()
+        || out_len.is_null()
+        || (meta_len > 0 && meta.is_null())
+    {
+        return KESTREL_ERR_NULL_OR_LEN;
+    }
+    // SAFETY: Pointers checked non-null; lengths verified by caller contract.
+    let mut ed_arr = [0u8; 32];
+    ed_arr.copy_from_slice(unsafe { slice::from_raw_parts(ed_seed, 32) });
+    let mut x_arr = [0u8; 32];
+    x_arr.copy_from_slice(unsafe { slice::from_raw_parts(x_seed, 32) });
+    let meta_slice = if meta_len == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(meta, meta_len) }
+    };
+    let out_slice = unsafe { slice::from_raw_parts_mut(out, out_cap) };
+
+    let Ok(identity) = NodeIdentity::from_seeds(ed_arr, x_arr) else {
+        return KESTREL_ERR_CRYPTO;
+    };
+    match identity.build_beacon(epoch, seq, meta_slice, hop_start, ok_to_bridge, out_slice) {
+        Ok(written) => {
+            // SAFETY: `out_len` checked non-null above.
+            unsafe { *out_len = written };
+            KESTREL_OK
+        }
+        Err(e) => map_crypto_err(e),
+    }
+}
+
+/// Verify an incoming `BEACON_IDENTITY` frame (Ed25519 signature + self-certifying `NodeId` + CBOR).
+///
+/// # Safety
+/// `frame` must be readable for `len` bytes; `node_id_out` (8B), `ed_pub_out` (32B), and
+/// `x_pub_out` (32B) may be null if unneeded, or valid writable buffers of those sizes.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_verify_beacon(
+    frame: *const u8,
+    len: usize,
+    node_id_out: *mut u8,
+    ed_pub_out: *mut u8,
+    x_pub_out: *mut u8,
+) -> i32 {
+    if frame.is_null() || len == 0 || len > LORA_MAX_FRAME_LEN {
+        return KESTREL_ERR_NULL_OR_LEN;
+    }
+    // SAFETY: Caller guarantees `frame` is valid for `len` bytes.
+    let bytes = unsafe { slice::from_raw_parts(frame, len) };
+    match verify_beacon(bytes) {
+        Ok(vb) => {
+            if !node_id_out.is_null() {
+                // SAFETY: Non-null output buffer of 8 bytes per caller contract.
+                unsafe { slice::from_raw_parts_mut(node_id_out, 8) }
+                    .copy_from_slice(&vb.header.src_id);
+            }
+            if !ed_pub_out.is_null() {
+                // SAFETY: Non-null output buffer of 32 bytes per caller contract.
+                unsafe { slice::from_raw_parts_mut(ed_pub_out, 32) }.copy_from_slice(&vb.ed_pub);
+            }
+            if !x_pub_out.is_null() {
+                // SAFETY: Non-null output buffer of 32 bytes per caller contract.
+                unsafe { slice::from_raw_parts_mut(x_pub_out, 32) }.copy_from_slice(&vb.x_pub);
+            }
+            KESTREL_OK
+        }
+        Err(e) => map_crypto_err(e),
+    }
+}
+
+/// Seal plaintext into an RFC-0005 §4 `KENC` v1 authenticated at-rest file envelope.
+///
+/// # Safety
+/// `dek` (32B), `filename` (`filename_len` UTF-8 bytes), `nonce` (12B), `pt` (`pt_len` bytes),
+/// `out` (`out_cap` bytes), and `out_len` must be valid pointers per their respective lengths.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_kenc_seal(
+    dek: *const u8,
+    filename: *const u8,
+    filename_len: usize,
+    nonce: *const u8,
+    pt: *const u8,
+    pt_len: usize,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if dek.is_null()
+        || filename.is_null()
+        || nonce.is_null()
+        || out.is_null()
+        || out_len.is_null()
+        || (pt_len > 0 && pt.is_null())
+    {
+        return KESTREL_ERR_NULL_OR_LEN;
+    }
+    // SAFETY: All non-null pointers and lengths checked above.
+    let mut dek_arr = [0u8; 32];
+    dek_arr.copy_from_slice(unsafe { slice::from_raw_parts(dek, 32) });
+    let mut nonce_arr = [0u8; 12];
+    nonce_arr.copy_from_slice(unsafe { slice::from_raw_parts(nonce, 12) });
+    let fname_bytes = unsafe { slice::from_raw_parts(filename, filename_len) };
+    let Ok(fname_str) = str::from_utf8(fname_bytes) else {
+        return KESTREL_ERR_INVALID_WIRE;
+    };
+    let pt_slice = if pt_len == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(pt, pt_len) }
+    };
+    let out_slice = unsafe { slice::from_raw_parts_mut(out, out_cap) };
+
+    match kenc_seal(&dek_arr, fname_str, &nonce_arr, pt_slice, out_slice) {
+        Ok(written) => {
+            // SAFETY: `out_len` checked non-null above.
+            unsafe { *out_len = written };
+            KESTREL_OK
+        }
+        Err(e) => map_crypto_err(e),
+    }
+}
+
+/// Authenticate and decrypt an RFC-0005 §4 `KENC` v1 file envelope (zeroing `out` on failure).
+///
+/// # Safety
+/// `dek` (32B), `filename` (`filename_len` UTF-8 bytes), `envelope` (`env_len` bytes),
+/// `out` (`out_cap` bytes), and `out_len` must be valid pointers per their respective lengths.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_kenc_open(
+    dek: *const u8,
+    filename: *const u8,
+    filename_len: usize,
+    envelope: *const u8,
+    env_len: usize,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if dek.is_null()
+        || filename.is_null()
+        || envelope.is_null()
+        || out.is_null()
+        || out_len.is_null()
+    {
+        return KESTREL_ERR_NULL_OR_LEN;
+    }
+    // SAFETY: All non-null pointers checked above.
+    let mut dek_arr = [0u8; 32];
+    dek_arr.copy_from_slice(unsafe { slice::from_raw_parts(dek, 32) });
+    let fname_bytes = unsafe { slice::from_raw_parts(filename, filename_len) };
+    let Ok(fname_str) = str::from_utf8(fname_bytes) else {
+        return KESTREL_ERR_INVALID_WIRE;
+    };
+    let env_slice = unsafe { slice::from_raw_parts(envelope, env_len) };
+    let out_slice = unsafe { slice::from_raw_parts_mut(out, out_cap) };
+
+    match kenc_open(&dek_arr, fname_str, env_slice, out_slice) {
+        Ok(written) => {
+            // SAFETY: `out_len` checked non-null above.
+            unsafe { *out_len = written };
+            KESTREL_OK
+        }
+        Err(e) => map_crypto_err(e),
+    }
+}
+
+/// Verify an Ed25519-signed OTA manifest envelope against a pinned release key, board ID,
+/// and anti-rollback floor (`RFC-0005 §6`).
+///
+/// # Safety
+/// `signed_env` (`env_len` bytes) and `trusted_ed_pub` (32 bytes) must be valid readable pointers.
+/// `out_sec_ver`, `out_image_size`, and `out_digest_32` (32 bytes) may be null or valid writable pointers.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_verify_ota_manifest(
+    signed_env: *const u8,
+    env_len: usize,
+    trusted_ed_pub: *const u8,
+    local_board_id: u32,
+    current_security_version: u32,
+    out_sec_ver: *mut u32,
+    out_image_size: *mut u32,
+    out_digest_32: *mut u8,
+) -> i32 {
+    if signed_env.is_null() || trusted_ed_pub.is_null() || env_len == 0 {
+        return KESTREL_ERR_NULL_OR_LEN;
+    }
+    // SAFETY: Non-null pointers verified above.
+    let env_slice = unsafe { slice::from_raw_parts(signed_env, env_len) };
+    let mut pk = [0u8; 32];
+    pk.copy_from_slice(unsafe { slice::from_raw_parts(trusted_ed_pub, 32) });
+
+    match verify_ota_manifest(env_slice, &[pk], local_board_id, current_security_version) {
+        Ok(m) => {
+            if !out_sec_ver.is_null() {
+                // SAFETY: Checked non-null.
+                unsafe { *out_sec_ver = m.security_version };
+            }
+            if !out_image_size.is_null() {
+                // SAFETY: Checked non-null.
+                unsafe { *out_image_size = m.image_size };
+            }
+            if !out_digest_32.is_null() {
+                // SAFETY: Checked non-null; caller guarantees 32 writable bytes.
+                unsafe { slice::from_raw_parts_mut(out_digest_32, 32) }
+                    .copy_from_slice(&m.image_blake2s_256);
+            }
+            KESTREL_OK
+        }
+        Err(e) => map_crypto_err(e),
+    }
+}
+
+/// Verify a staged firmware image against an expected byte length and `BLAKE2s-256` digest
+/// in constant time (`RFC-0005 §6`).
+///
+/// # Safety
+/// `image` (`image_len` bytes) and `expected_digest_32` (32 bytes) must be valid readable pointers.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_verify_ota_image(
+    image: *const u8,
+    image_len: usize,
+    expected_image_size: u32,
+    expected_digest_32: *const u8,
+) -> i32 {
+    if image.is_null() || expected_digest_32.is_null() {
+        return KESTREL_ERR_NULL_OR_LEN;
+    }
+    // SAFETY: Non-null pointers verified above.
+    let img_slice = unsafe { slice::from_raw_parts(image, image_len) };
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(unsafe { slice::from_raw_parts(expected_digest_32, 32) });
+    let manifest = OtaManifest {
+        target_board_id: 0,
+        firmware_version: "",
+        security_version: 0,
+        image_size: expected_image_size,
+        image_blake2s_256: digest,
+    };
+    match verify_ota_image(&manifest, img_slice) {
+        Ok(()) => KESTREL_OK,
+        Err(e) => map_crypto_err(e),
     }
 }

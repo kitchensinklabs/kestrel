@@ -8,6 +8,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod admin;
+
 use kestrel_core::crypto::{verify_beacon, CryptoError, KeyStore, KeyStoreError, NodeIdentity};
 use kestrel_core::group::GroupChannel;
 use kestrel_core::noise::{DmSession, VerifiedAck};

@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+[package]
+name = "kestrel-cli"
+description = "Zero-trust Noise_XX host companion CLI for Kestrel v1 hardware nodes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+kestrel-core = { version = "0.1.0", path = "../kestrel-core" }
+kestrel-hal = { version = "0.1.0", path = "../kestrel-hal" }
+kestrel-hal-std = { version = "0.1.0", path = "../kestrel-hal-std" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

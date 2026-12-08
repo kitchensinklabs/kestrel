@@ -43,3 +43,15 @@ All three nodes passed hardware SX1262 silicon identification (`0x0320` = `"SX12
    - Live RF testing also caught a relayed duplicate of `DM_HS_MSG1` (`hops=1`) re-triggering responder session creation and overwriting the just-negotiated session. Adding `(src_id, epoch, seq)` duplicate suppression on `DM_HS_MSG1` eliminated the race cleanly.
 3. **ESP32-P4 Silicon Revision v1.0 (ECO2) vs v3.0 (ECO5) Notes (`firmware/esp32p4`):**
    - `esp-hal 1.2` defaults to ESP32-P4 rev v3.0+ (ECO5), which differs from rev v1.0 (ECO2) in three hardware interfaces: (a) CLIC `mintthresh` (`0x2080_0008` MMIO vs CSR `0x347`) and `mintstatus` (CSR `0x346` vs `0xFB1`), (b) L2 cache placement (`0x4FF8_0000..0x4FFC_0000` on ECO2 vs bottom of L2MEM on ECO5), and (c) Mask ROM symbol table (`esp32p4.rom.{ld,libgcc.ld,rvfp.ld}` vs `eco5`). See [`firmware/README.md`](../firmware/README.md) for exact build flags for both ECO2 and ECO5 silicon.
+
+## Phase 6: Reboot-Safe `KENC` v1 Flash Persistence & Live `Noise_XX` Companion Verification
+
+All three hardware nodes were upgraded with `KencFlashStorage` (crash-safe A/B ping-pong 4 KiB NOR flash slots at `0x9000` / `0xA000` with `BLAKE2s-256` integrity trailer and per-key `KENC` v1 `ChaCha20-Poly1305` AEAD envelopes) and the `@KS` `Noise_XX_25519_ChaChaPoly_BLAKE2s` companion server:
+
+| Verification Check | T3-S3 (ESP32-S3 Xtensa) | T-Deck (ESP32-S3 Xtensa) | T-Display-P4 (ESP32-P4 RISC-V) |
+| :--- | :--- | :--- | :--- |
+| **Persisted `NodeId` across hard resets & reflashes** | `2be498e8d701046d` (**PASS**) | `e1ef061c17321255` (**PASS**) | `cbff8051a73113ec` (**PASS**) |
+| **Monotonic `boot_epoch` (`RFC-0004 §1.1`)** | `4 -> 5 -> 6` (**PASS**) | `3 -> 4 -> 5` (**PASS**) | `6 -> 8 -> 12 -> 13` (**PASS**) |
+| **Live `kestrel-cli` `Noise_XX` pairing + 6-digit SAS** | `sas=836040` (**PASS**) | `sas=105673` (**PASS**) | `sas=598394` (**PASS**) |
+| **Bonded reconnect (`bonded=true` from `KENC` flash)** | `sas=923053` (**PASS**) | Verified (**PASS**) | `sas=975217` post-reset (**PASS**) |
+| **Encrypted `Noise_XX` companion -> live LoRa TX/relay** | Queued 141B Mode A group (**PASS**) | Relayed live (`rly=1`) (**PASS**) | Verified (`dev_err=0x0000`) (**PASS**) |
