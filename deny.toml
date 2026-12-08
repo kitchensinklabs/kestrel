@@ -15,10 +15,10 @@ allow = [
 ]
 
 [advisories]
-db-path = "~/.cargo/advisory-db"
-vulnerability = "deny"
-unmaintained = "warn"
+unmaintained = "workspace"
+unsound = "all"
 yanked = "deny"
+ignore = []
 
 [bans]
 multiple-versions = "warn"
