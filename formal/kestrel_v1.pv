@@ -14,6 +14,7 @@
 
 free c : channel.
 free sync_done : channel [private].
+const done_sig : bitstring.
 
 (* --- Cryptographic Types & Primitives --- *)
 type scalar.
@@ -150,7 +151,8 @@ let Initiator(
     let g_sig = sign((g_aad, g_ct), ikA) in
     event SendGroupMsg(idA, group_id, secret_grp_msg);
     out(c, (seq_g, g_ct, g_sig));
-    out(sync_done, ()).
+    out(sync_done, done_sig);
+    0.
 
 let Responder(
     ikB : sign_priv, skB : scalar,
@@ -201,7 +203,8 @@ let GroupReceiver(pkA_sign : sign_pub, grp_ckA : key) =
     if verify((g_aad, g_ct), g_sig, pkA_sign) = true then
         let gmk = kdf_grp_mk(grp_ckA, seq_g) in
         let m = aead_dec(g_ct, gmk, g_aad) in
-        event RecvGroupMsg(idA, group_id, m).
+        event RecvGroupMsg(idA, group_id, m);
+        0.
 
 process
     new ikA : sign_priv;
@@ -217,5 +220,5 @@ process
         Initiator(ikA, skA, spk(ikB), smul(skB, G), grp_ckA)
       | (!Responder(ikB, skB, spk(ikA), smul(skA, G), grp_ckA))
       | (!GroupReceiver(spk(ikA), grp_ckA))
-      | (in(sync_done, ()); phase 1; event Compromise; out(c, (skA, skB)))
+      | (in(sync_done, =done_sig); phase 1; event Compromise; out(c, (skA, skB)))
     )
