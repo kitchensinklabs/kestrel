@@ -19,10 +19,10 @@
 
 mod display;
 
-use core::sync::atomic::{AtomicU32, Ordering};
-
 use esp_backtrace as _;
 use esp_hal::{
+    clock::CpuClock,
+    delay::Delay,
     gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
     i2c::master::{Config as I2cConfig, I2c},
     psram::{Psram, PsramConfig, PsramTimingParams},
@@ -31,20 +31,15 @@ use esp_hal::{
         master::{Config as SpiConfig, Spi},
         Mode as SpiMode,
     },
-    time::Rate,
+    time::{Instant, Rate},
     uart::{Config as UartConfig, Uart},
     Blocking,
 };
 use esp_storage::FlashStorage;
 
-static UPTIME_MS: AtomicU32 = AtomicU32::new(0);
-
-/// Real wall-clock millisecond delay backed by ESP32-P4 Mask ROM `ets_delay_us`.
+/// True hardware-timer millisecond delay backed by ESP32-P4 SYSTIMER (`Instant`).
 fn rom_delay_ms(ms: u32) {
-    for _ in 0..ms {
-        esp_rom_sys::rom::ets_delay_us(1_000);
-        UPTIME_MS.fetch_add(1, Ordering::Relaxed);
-    }
+    Delay::new().delay_millis(ms);
 }
 use kestrel_bench_app::storage::{KencFlashStorage, RawFlash, SECTOR_SIZE};
 use kestrel_bench_app::{BenchApp, SerialConsole, StatusLed};
@@ -139,6 +134,26 @@ impl<'d> Xl9535<'d> {
     fn probe_i2c_addr(&mut self, addr: u8) -> bool {
         let mut dummy = [0u8; 1];
         self.i2c.read(addr, &mut dummy).is_ok() || self.i2c.write(addr, &[]).is_ok()
+    }
+
+    /// Poll GT9895 capacitive touch controller (`0x5D` on I2C0) for first finger `(x, y)`
+    /// scaled to the `568×1232` RM69A10 portrait coordinate space.
+    fn poll_gt9895_touch(&mut self) -> Option<(usize, usize)> {
+        const GT9895_ADDR: u8 = 0x5D;
+        const TOUCH_INFO_REG: [u8; 4] = [0x00, 0x01, 0x03, 0x08];
+        let mut buf = [0u8; 16];
+        self.i2c
+            .write_read(GT9895_ADDR, &TOUCH_INFO_REG, &mut buf)
+            .ok()?;
+        let fingers = buf[2];
+        if fingers == 0 || fingers > 10 {
+            return None;
+        }
+        let raw_x = u16::from_le_bytes([buf[10], buf[11]]) as usize;
+        let raw_y = u16::from_le_bytes([buf[12], buf[13]]) as usize;
+        let x = ((raw_x * display::WIDTH) / 1060).min(display::WIDTH - 1);
+        let y = ((raw_y * display::HEIGHT) / 2400).min(display::HEIGHT - 1);
+        Some((x, y))
     }
 
     fn set_radio_reset_low(&mut self, low: bool) -> Result<(), RadioError> {
@@ -241,13 +256,15 @@ struct EspClock;
 
 impl MonotonicClock for EspClock {
     fn now_ms(&self) -> u64 {
-        u64::from(UPTIME_MS.load(Ordering::Relaxed))
+        Instant::now().duration_since_epoch().as_millis()
     }
 }
 
 #[esp_hal::main]
 fn main() -> ! {
-    let peripherals = esp_hal::init(esp_hal::Config::default());
+    // Run CPU/MEM/SYS at 200 MHz (2x AXI/PSRAM/VDMA bus bandwidth vs default 100 MHz;
+    // safely within ESP32-P4 rev v1.0 ECO2 360 MHz silicon rating).
+    let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::_200MHz));
     let clock = EspClock;
     let rng = EspHwRng { rng: Rng::new() };
 
@@ -418,8 +435,42 @@ fn main() -> ! {
         storage,
     );
 
+    const BRIGHTNESS_STEPS: [(u8, u8); 3] = [(100, 0xFF), (55, 0x8C), (20, 0x34)];
+    let mut brightness_idx: usize = 0;
+    let mut touch_was_down = false;
+    let mut last_touch_poll_ms: u64 = 0;
+    let mut last_touch_action_ms: u64 = 0;
+
     loop {
         app.poll();
+        if has_gt9895_0x5d {
+            let now = Instant::now().duration_since_epoch().as_millis();
+            if now.saturating_sub(last_touch_poll_ms) >= 25 {
+                last_touch_poll_ms = now;
+                if let Some((tx, ty)) = app.bus_mut().xl9535.poll_gt9895_touch() {
+                    if !touch_was_down && now.saturating_sub(last_touch_action_ms) >= 300 {
+                        last_touch_action_ms = now;
+                        if let Some(action) = display::hit_test_touch(tx, ty) {
+                            match action {
+                                display::TouchAction::Beacon => app.trigger_beacon(),
+                                display::TouchAction::GroupPing => {
+                                    app.send_group_text("P4 AMOLED touch ping!")
+                                }
+                                display::TouchAction::CycleBrightness => {
+                                    brightness_idx = (brightness_idx + 1) % BRIGHTNESS_STEPS.len();
+                                    let (pct, raw) = BRIGHTNESS_STEPS[brightness_idx];
+                                    app.display_mut().set_brightness(raw);
+                                    app.set_brightness_pct(pct);
+                                }
+                            }
+                        }
+                    }
+                    touch_was_down = true;
+                } else {
+                    touch_was_down = false;
+                }
+            }
+        }
         rom_delay_ms(2);
     }
 }

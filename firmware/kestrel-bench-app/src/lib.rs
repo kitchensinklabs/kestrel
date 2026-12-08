@@ -112,6 +112,12 @@ pub struct DisplayState {
     pub last_msg: [u8; 48],
     /// Valid byte count in `last_msg`.
     pub last_msg_len: usize,
+    /// Optional interactive compose buffer (e.g. T-Deck keyboard input, `32` ASCII bytes).
+    pub compose: [u8; 32],
+    /// Valid byte count in `compose`.
+    pub compose_len: usize,
+    /// Current display brightness percentage (`1..=100`, used by AMOLED/touch UIs).
+    pub brightness_pct: u8,
 }
 
 /// Optional board display sink (OLED or TFT).
@@ -202,9 +208,13 @@ pub struct BenchApp<
     headline_len: usize,
     last_msg: [u8; 48],
     last_msg_len: usize,
+    compose: [u8; 32],
+    compose_len: usize,
+    brightness_pct: u8,
     last_hs_src: [u8; 8],
     last_hs_epoch: u16,
     last_hs_seq: u32,
+    peer_chain_epochs: [([u8; 8], u16); 16],
     display_dirty: bool,
     last_display_ms: u64,
 }
@@ -386,12 +396,12 @@ impl<
                 .unwrap_or_else(|_| unreachable!())
         };
 
-        // Install Mode A (Ed25519-Signed Sender Keys) bench group + own sender chain.
+        // Install Mode A (Ed25519-Signed Sender Keys) bench group + own epoch-bound sender chain.
         if let Ok(mut grp) =
             GroupChannel::<16>::new(BENCH_GROUP_ID, GroupMode::SignedSenderKeys, None)
         {
             let own_id = *node.identity().node_id();
-            let own_chain = derive_bench_sender_chain(&own_id);
+            let own_chain = derive_bench_sender_chain(&own_id, node.epoch());
             let _ = grp.set_sender_chain(own_id, own_chain);
             let _ = node.install_group(grp);
         }
@@ -467,9 +477,13 @@ impl<
             headline_len: 0,
             last_msg: [0u8; 48],
             last_msg_len: 0,
+            compose: [0u8; 32],
+            compose_len: 0,
+            brightness_pct: 100,
             last_hs_src: [0u8; 8],
             last_hs_epoch: 0,
             last_hs_seq: 0,
+            peer_chain_epochs: [([0u8; 8], 0); 16],
             display_dirty: true,
             last_display_ms: 0,
         };
@@ -528,6 +542,9 @@ impl<
             headline_len: self.headline_len,
             last_msg: self.last_msg,
             last_msg_len: self.last_msg_len,
+            compose: self.compose,
+            compose_len: self.compose_len,
+            brightness_pct: self.brightness_pct,
         };
         self.display.render(&state);
         self.display_dirty = false;
@@ -566,6 +583,65 @@ impl<
         );
     }
 
+    /// Mutable access to the underlying radio bus (e.g. for shared I2C touch/expander polling).
+    pub fn bus_mut(&mut self) -> &mut B {
+        self.radio.bus_mut()
+    }
+
+    /// Mutable access to the attached board display driver.
+    pub fn display_mut(&mut self) -> &mut D {
+        &mut self.display
+    }
+
+    /// Trigger an immediate signed Ed25519 node beacon (e.g. from touchscreen or trackball press).
+    pub fn trigger_beacon(&mut self) {
+        let now = self.clock.now_ms();
+        self.queue_beacon(now);
+        self.set_headline("BEACON TX");
+        self.set_last_msg("Signed Ed25519 beacon queued");
+        self.flush_display(now);
+    }
+
+    /// Send a Mode A Ed25519-signed group text broadcast from on-device input (keyboard/touch).
+    pub fn send_group_text(&mut self, msg: &str) {
+        let trimmed = msg.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let now = self.clock.now_ms();
+        let mut cbor = [0u8; 160];
+        if let Ok(cbor_len) = encode_text_cbor(1, trimmed, &mut cbor) {
+            let mut frame = [0u8; LORA_MAX_FRAME_LEN];
+            if let Ok(n) =
+                self.node
+                    .send_group(0, cbor.get(..cbor_len).unwrap_or(&[]), 3, false, &mut frame)
+            {
+                if let Some(f) = frame.get(..n) {
+                    self.enqueue_tx(f, now, "GROUP_TX");
+                    self.set_headline("GROUP TX");
+                    self.set_last_msg(trimmed);
+                    self.flush_display(now);
+                }
+            }
+        }
+    }
+
+    /// Update the live on-screen compose buffer (e.g. T-Deck keyboard typing).
+    pub fn set_compose_text(&mut self, text: &[u8]) {
+        let n = text.len().min(self.compose.len());
+        if let (Some(src), Some(dst)) = (text.get(..n), self.compose.get_mut(..n)) {
+            dst.copy_from_slice(src);
+        }
+        self.compose_len = n;
+        self.display_dirty = true;
+    }
+
+    /// Update the reported display brightness percentage and refresh the screen.
+    pub fn set_brightness_pct(&mut self, pct: u8) {
+        self.brightness_pct = pct.clamp(1, 100);
+        self.display_dirty = true;
+    }
+
     /// Single non-blocking iteration of the main event loop.
     pub fn poll(&mut self) {
         let now = self.clock.now_ms();
@@ -581,9 +657,10 @@ impl<
         };
         self.led.set(led_on);
 
-        // Send initial signed beacon 1.5s + jitter after boot.
+        // Send initial signed beacon 1.5s + spread jitter after boot to avoid simultaneous-boot collisions.
         if self.radio_ready && !self.boot_beacon_sent {
-            let jitter = u64::from(self.node.identity().node_id()[0]) * 4;
+            let nid = self.node.identity().node_id();
+            let jitter = u64::from(nid[0] ^ nid[7]) * 12;
             if now.saturating_sub(self.boot_ms) >= 1_500 + jitter {
                 self.boot_beacon_sent = true;
                 self.queue_beacon(now);
@@ -779,10 +856,35 @@ impl<
 
         match report.event {
             RxEvent::BeaconAccepted { src_id } => {
-                // Automatically install bench Mode A sender chain for verified peer.
-                if let Some(grp) = self.node.group_mut(0) {
-                    let chain = derive_bench_sender_chain(&src_id);
-                    let _ = grp.set_sender_chain(src_id, chain);
+                // Install or refresh the verified peer's Mode A sender chain ONLY when
+                // first seen or when the peer rebooted into a higher epoch — never overwrite
+                // an already-ratcheted active chain during the same boot epoch.
+                let mut should_install = false;
+                let mut matched = false;
+                for slot in &mut self.peer_chain_epochs {
+                    if slot.0 == src_id && slot.1 != 0 {
+                        matched = true;
+                        if hdr.epoch > slot.1 {
+                            slot.1 = hdr.epoch;
+                            should_install = true;
+                        }
+                        break;
+                    }
+                }
+                if !matched {
+                    for slot in &mut self.peer_chain_epochs {
+                        if slot.1 == 0 {
+                            *slot = (src_id, hdr.epoch);
+                            should_install = true;
+                            break;
+                        }
+                    }
+                }
+                if should_install {
+                    if let Some(grp) = self.node.group_mut(0) {
+                        let chain = derive_bench_sender_chain(&src_id, hdr.epoch);
+                        let _ = grp.set_sender_chain(src_id, chain);
+                    }
                 }
                 self.set_headline("BEACON VERIFIED");
                 self.set_last_msg(src_str);
@@ -1472,8 +1574,9 @@ impl<
     }
 }
 
-fn derive_bench_sender_chain(sender_id: &[u8; 8]) -> [u8; 32] {
-    hkdf_expand_32(&BENCH_GROUP_MASTER, &[b"bench-sender", sender_id])
+fn derive_bench_sender_chain(sender_id: &[u8; 8], epoch: u16) -> [u8; 32] {
+    let ep_le = epoch.to_le_bytes();
+    hkdf_expand_32(&BENCH_GROUP_MASTER, &[b"bench-sender", sender_id, &ep_le])
 }
 
 fn role_name(role: NodeRole) -> &'static str {

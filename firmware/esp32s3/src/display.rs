@@ -139,7 +139,8 @@ pub mod oled {
         pub fn init(mut i2c: I2c<'d, Blocking>) -> Self {
             const INIT_CMDS: &[u8] = &[
                 0xAE, // Display OFF
-                0xD5, 0x80, // Clock divide
+                0xD5,
+                0xF0, // Max oscillator freq, divide=1 (~140Hz: eliminates camera scan banding)
                 0xA8, 0x3F, // Multiplex 64
                 0xD3, 0x00, // Display offset 0
                 0x40, // Start line 0
@@ -149,8 +150,8 @@ pub mod oled {
                 0xC8, // COM scan dec
                 0xDA, 0x12, // COM pins
                 0x81, 0xCF, // Contrast
-                0xD9, 0xF1, // Pre-charge
-                0xDB, 0x40, // VCOMH deselect
+                0xD9, 0x22, // Balanced pre-charge for crisp high-refresh pixels
+                0xDB, 0x30, // VCOMH deselect
                 0xA4, // Resume RAM content
                 0xA6, // Normal display
                 0xAF, // Display ON
@@ -179,7 +180,8 @@ pub mod oled {
             if invert {
                 for x in 0..128 {
                     if let Some(p) = self.fb.get_mut(base + x) {
-                        *p = 0xFF;
+                        // Leave bit 7 clear as a crisp 1px gap under the inverted title bar.
+                        *p = 0x7F;
                     }
                 }
             }
@@ -191,11 +193,11 @@ pub mod oled {
                 let g = glyph_5x7(ch);
                 for (i, &col) in g.iter().enumerate() {
                     if let Some(p) = self.fb.get_mut(base + x + i) {
-                        *p = if invert { !col } else { col };
+                        *p = if invert { (!col) & 0x7F } else { col };
                     }
                 }
                 if let Some(p) = self.fb.get_mut(base + x + 5) {
-                    *p = if invert { 0xFF } else { 0x00 };
+                    *p = if invert { 0x7F } else { 0x00 };
                 }
                 x += 6;
             }
@@ -302,15 +304,20 @@ pub mod tft {
     const WIDTH: u16 = 320;
     const HEIGHT: u16 = 240;
 
-    // RGB565 dark-theme palette
-    const COL_BG: u16 = 0x0842; // deep slate
-    const COL_HEADER: u16 = 0x0A6B; // kestrel teal-navy
-    const COL_CARD: u16 = 0x10A4; // elevated card
-    const COL_WHITE: u16 = 0xFFFF;
-    const COL_CYAN: u16 = 0x57FF;
-    const COL_GREEN: u16 = 0x3F6A;
-    const COL_GOLD: u16 = 0xFEA0;
-    const COL_MUTED: u16 = 0x9CF3;
+    // RGB565 high-contrast dark obsidian palette (true deep neutral dark on ST7789V IPS)
+    const fn rgb565(r: u8, g: u8, b: u8) -> u16 {
+        (((r as u16) & 0xF8) << 8) | (((g as u16) & 0xFC) << 3) | ((b as u16) >> 3)
+    }
+    const COL_BG: u16 = rgb565(4, 6, 10);
+    const COL_HEADER: u16 = rgb565(8, 28, 46);
+    const COL_CARD: u16 = rgb565(12, 18, 26);
+    const COL_BORDER: u16 = rgb565(32, 62, 86);
+    const COL_INPUT: u16 = rgb565(10, 24, 34);
+    const COL_WHITE: u16 = rgb565(255, 255, 255);
+    const COL_CYAN: u16 = rgb565(56, 224, 255);
+    const COL_GREEN: u16 = rgb565(52, 232, 148);
+    const COL_GOLD: u16 = rgb565(255, 200, 56);
+    const COL_MUTED: u16 = rgb565(142, 166, 188);
 
     pub struct St7789Tft<'a, 'd> {
         spi: &'a RefCell<Spi<'d, Blocking>>,
@@ -452,15 +459,31 @@ pub mod tft {
                 self.draw_char_2x(x0 + (i as u16) * 12, y, ch, fg, bg);
             }
         }
+        fn draw_card(&mut self, x: u16, y: u16, w: u16, h: u16, accent: u16, fill: u16) {
+            self.fill_rect(x, y, w, h, COL_BORDER);
+            if w > 2 && h > 2 {
+                self.fill_rect(x + 1, y + 1, w - 2, h - 2, fill);
+                self.fill_rect(x + 1, y + 1, 3, h - 2, accent);
+            }
+        }
     }
 
     impl DisplaySink for St7789Tft<'_, '_> {
         fn render(&mut self, s: &DisplayState) {
-            // Top header bar
-            self.fill_rect(0, 0, WIDTH, 34, COL_HEADER);
-            self.draw_text_2x(10, 9, "KESTREL v1 // T-DECK", 24, COL_WHITE, COL_HEADER);
+            // Top header bar with crisp cyan bottom rule
+            self.fill_rect(0, 0, WIDTH, 30, COL_HEADER);
+            self.fill_rect(0, 30, WIDTH, 2, COL_CYAN);
+            self.draw_text_2x(8, 7, "KESTREL v1 // T-DECK", 25, COL_WHITE, COL_HEADER);
 
-            // Role, epoch & radio status
+            // Node status & identity card
+            self.draw_card(
+                6,
+                38,
+                WIDTH - 12,
+                64,
+                if s.radio_ok { COL_GREEN } else { COL_GOLD },
+                COL_CARD,
+            );
             let mut l1 = LineBuf::<25>::new();
             let _ = write!(
                 l1,
@@ -470,39 +493,54 @@ pub mod tft {
                 if s.radio_ok { "SX1262 OK" } else { "FAULT" }
             );
             self.draw_text_2x(
-                10,
-                44,
+                14,
+                43,
                 l1.as_str(),
-                25,
+                24,
                 if s.radio_ok { COL_GREEN } else { COL_GOLD },
-                COL_BG,
+                COL_CARD,
             );
 
-            // Node ID
             let nid = core::str::from_utf8(&s.node_id_hex).unwrap_or("?");
             let mut l2 = LineBuf::<25>::new();
-            let _ = write!(l2, "ID: {}", nid);
-            self.draw_text_2x(10, 68, l2.as_str(), 25, COL_WHITE, COL_BG);
+            let _ = write!(l2, "ID:{}", nid);
+            self.draw_text_2x(14, 63, l2.as_str(), 24, COL_WHITE, COL_CARD);
 
-            // RF parameters
             let mut l3 = LineBuf::<25>::new();
-            let _ = write!(l3, "RF: 906.875M SF{} 0x{:04X}", s.sf, s.sync_word);
-            self.draw_text_2x(10, 92, l3.as_str(), 25, COL_MUTED, COL_BG);
+            let _ = write!(
+                l3,
+                "906.8M SF{} 0x{:04X} {}",
+                s.sf,
+                s.sync_word,
+                if s.persisted { "KENC" } else { "RAM" }
+            );
+            self.draw_text_2x(14, 83, l3.as_str(), 24, COL_MUTED, COL_CARD);
 
-            // Telemetry card
-            self.fill_rect(6, 114, WIDTH - 12, 54, COL_CARD);
+            // RF telemetry & link signal / SAS card
+            self.draw_card(
+                6,
+                108,
+                WIDTH - 12,
+                46,
+                if s.last_sas.is_some() {
+                    COL_GOLD
+                } else {
+                    COL_CYAN
+                },
+                COL_CARD,
+            );
             let mut l4 = LineBuf::<25>::new();
             let _ = write!(
                 l4,
                 "TX:{:<3} RX:{:<3} RLY:{:<3}",
                 s.tx_count, s.rx_count, s.relay_count
             );
-            self.draw_text_2x(12, 122, l4.as_str(), 24, COL_CYAN, COL_CARD);
+            self.draw_text_2x(14, 114, l4.as_str(), 24, COL_CYAN, COL_CARD);
 
             let mut l5 = LineBuf::<25>::new();
             if let Some(sas) = s.last_sas {
                 let _ = write!(l5, "SAS:{:06}  {}dBm", sas, s.last_rssi);
-                self.draw_text_2x(12, 144, l5.as_str(), 24, COL_GOLD, COL_CARD);
+                self.draw_text_2x(14, 134, l5.as_str(), 24, COL_GOLD, COL_CARD);
             } else {
                 let _ = write!(
                     l5,
@@ -511,24 +549,33 @@ pub mod tft {
                     s.last_snr_tenths / 10,
                     (s.last_snr_tenths % 10).abs()
                 );
-                self.draw_text_2x(12, 144, l5.as_str(), 24, COL_WHITE, COL_CARD);
+                self.draw_text_2x(14, 134, l5.as_str(), 24, COL_WHITE, COL_CARD);
             }
 
-            // Event headline + last message
+            // Live event & last verified message card
+            self.draw_card(6, 160, WIDTH - 12, 46, COL_GREEN, COL_CARD);
             let hl =
                 core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[])).unwrap_or("");
-            self.draw_text_2x(10, 178, hl, 25, COL_GREEN, COL_BG);
+            self.draw_text_2x(14, 166, hl, 24, COL_GREEN, COL_CARD);
 
             let msg =
                 core::str::from_utf8(s.last_msg.get(..s.last_msg_len).unwrap_or(&[])).unwrap_or("");
-            let line_a = msg.get(..msg.len().min(25)).unwrap_or("");
-            let line_b = if msg.len() > 25 {
-                msg.get(25..msg.len().min(48)).unwrap_or("")
+            let line_a = msg.get(..msg.len().min(24)).unwrap_or("");
+            self.draw_text_2x(14, 186, line_a, 24, COL_WHITE, COL_CARD);
+
+            // Bottom T-Deck Keyboard Compose Bar
+            self.draw_card(6, 211, WIDTH - 12, 25, COL_CYAN, COL_INPUT);
+            let mut comp = LineBuf::<25>::new();
+            if s.compose_len > 0 {
+                let typed = core::str::from_utf8(s.compose.get(..s.compose_len).unwrap_or(&[]))
+                    .unwrap_or("");
+                let start = typed.len().saturating_sub(21);
+                let _ = write!(comp, "> {}_", typed.get(start..).unwrap_or(""));
+                self.draw_text_2x(14, 216, comp.as_str(), 24, COL_GOLD, COL_INPUT);
             } else {
-                ""
-            };
-            self.draw_text_2x(10, 200, line_a, 25, COL_WHITE, COL_BG);
-            self.draw_text_2x(10, 220, line_b, 25, COL_MUTED, COL_BG);
+                let _ = write!(comp, "> TYPE GROUP MSG + ENT");
+                self.draw_text_2x(14, 216, comp.as_str(), 24, COL_MUTED, COL_INPUT);
+            }
         }
     }
 }

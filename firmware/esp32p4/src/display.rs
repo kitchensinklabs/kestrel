@@ -24,20 +24,47 @@ pub const FB_BYTES: usize = WIDTH * HEIGHT * 2;
 /// 64-byte aligned stride between back and front framebuffers inside PSRAM.
 pub const FB_ALIGNED_STRIDE: usize = (FB_BYTES + 63) & !63;
 
-// Little-endian RGB565 palette for crisp high-contrast AMOLED rendering (true black bg).
-const COL_BG: u16 = rgb565(0, 0, 0);
-const COL_HEADER: u16 = rgb565(12, 42, 74);
-const COL_CARD: u16 = rgb565(16, 26, 40);
-const COL_BORDER: u16 = rgb565(0, 180, 220);
+// High-contrast AMOLED palette (true black canvas + obsidian cards + crisp neon accents).
+const COL_HEADER: u16 = rgb565(8, 22, 36);
+const COL_CARD: u16 = rgb565(10, 14, 20);
+const COL_BTN: u16 = rgb565(16, 28, 42);
+const COL_BORDER: u16 = rgb565(34, 58, 78);
 const COL_WHITE: u16 = rgb565(255, 255, 255);
-const COL_CYAN: u16 = rgb565(56, 210, 255);
-const COL_GREEN: u16 = rgb565(52, 225, 150);
-const COL_GOLD: u16 = rgb565(255, 200, 50);
-const COL_MUTED: u16 = rgb565(150, 175, 195);
-const COL_RED: u16 = rgb565(255, 90, 90);
+const COL_CYAN: u16 = rgb565(56, 220, 255);
+const COL_GREEN: u16 = rgb565(48, 235, 148);
+const COL_GOLD: u16 = rgb565(255, 200, 56);
+const COL_MUTED: u16 = rgb565(140, 162, 182);
+const COL_RED: u16 = rgb565(255, 84, 84);
 
 const fn rgb565(r: u8, g: u8, b: u8) -> u16 {
     (((r as u16) & 0xF8) << 8) | (((g as u16) & 0xFC) << 3) | ((b as u16) >> 3)
+}
+
+/// Interactive touch button hit-test action for the bottom AMOLED bar (`y = 1090..1206`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchAction {
+    /// Broadcast an immediate signed Ed25519 node beacon.
+    Beacon,
+    /// Broadcast a Mode A Ed25519-signed group ping.
+    GroupPing,
+    /// Cycle AMOLED panel brightness (`100% -> 55% -> 20% -> 100%`).
+    CycleBrightness,
+}
+
+/// Map a portrait panel coordinate `(x, y)` in `0..WIDTH × 0..HEIGHT` to an on-screen button.
+pub fn hit_test_touch(x: usize, y: usize) -> Option<TouchAction> {
+    if !(1080..=1216).contains(&y) {
+        return None;
+    }
+    if (20..=194).contains(&x) {
+        Some(TouchAction::Beacon)
+    } else if (198..=370).contains(&x) {
+        Some(TouchAction::GroupPing)
+    } else if (374..=548).contains(&x) {
+        Some(TouchAction::CycleBrightness)
+    } else {
+        None
+    }
 }
 
 /// Compact 5×7 ASCII bitmap glyphs (column-major, 5 columns × 7 rows).
@@ -102,6 +129,7 @@ fn glyph_5x7(c: u8) -> [u8; 5] {
         b'[' => [0x00, 0x7F, 0x41, 0x41, 0x00],
         b']' => [0x00, 0x41, 0x41, 0x7F, 0x00],
         b'_' => [0x40, 0x40, 0x40, 0x40, 0x40],
+        b'|' => [0x00, 0x00, 0x7F, 0x00, 0x00],
         _ => [0x00, 0x00, 0x00, 0x00, 0x00],
     }
 }
@@ -149,6 +177,26 @@ impl<'d> Rm69a10Display<'d> {
         Self { dpi: None }
     }
 
+    /// Update RM69A10 AMOLED brightness (`0..=255`) live during video-mode blanking via LP DCS `0x51`.
+    pub fn set_brightness(&mut self, level: u8) {
+        if self.dpi.is_none() {
+            return;
+        }
+        // SAFETY: `MIPI_DSI_HOST::CMD_PKT_STATUS` (0x500A_0074) and `GEN_HDR` (0x500A_006C)
+        // accept LP DCS short-write-1 (DT=0x15) packets while `VID_MODE_CFG.lp_cmd_en = 1`.
+        unsafe {
+            let cmd_st = 0x500A_0074 as *const u32;
+            let gen_hdr = 0x500A_006C as *mut u32;
+            for _ in 0..20_000u32 {
+                if (core::ptr::read_volatile(cmd_st) & (1 << 1)) == 0 {
+                    break;
+                }
+            }
+            let hdr: u32 = 0x15 | (0x51u32 << 8) | (u32::from(level) << 16);
+            core::ptr::write_volatile(gen_hdr, hdr);
+        }
+    }
+
     /// Initialize 2-lane 1000 Mbps MIPI-DSI, program RM69A10 AMOLED DCS init registers,
     /// and start continuous double-buffered RGB565 VDMA scanout from PSRAM.
     ///
@@ -166,6 +214,8 @@ impl<'d> Rm69a10Display<'d> {
             return Err("psram_too_small");
         }
 
+        // Use 20 MHz PHY PLL reference clock (`XTAL / 2` on ECO5; fixed `PLL_F20M` = 20 MHz on ECO2):
+        // this yields exact `M=50, N=1` → 1000.0 Mbps/lane on BOTH ESP32-P4 rev v1.0 (ECO2) and ECO5.
         let mut bus = MipiDsi::new(
             mipi_dsi,
             vdma_ch,
@@ -174,7 +224,7 @@ impl<'d> Rm69a10Display<'d> {
                 .with_lane_bit_rate_mbps(1000.0)
                 .with_phy_pll_refclk(MipiDsiPhyPllRefclkConfig::new(
                     MipiDsiPhyPllRefclkSclk::Xtal,
-                    0,
+                    1,
                 ))
                 .with_force_clock_lane_hs(false),
         )
@@ -183,6 +233,14 @@ impl<'d> Rm69a10Display<'d> {
         // RM69A10 AMOLED datasheet DCS command sequence (568×1232 RGB565)
         {
             let mut dbi = bus.dbi(0);
+            // Disable per-command BTA ack request (`MIPI_DSI_HOST::CMD_MODE_CFG` bit 1):
+            // RM69A10 does not return BTA ACKs on DCS writes; leaving `ack_rqst_en=1`
+            // stalls lane 0 in RX direction and blocks all subsequent commands & DPI video.
+            unsafe {
+                let cmd_mode_cfg = 0x500A_0068 as *mut u32;
+                let v = core::ptr::read_volatile(cmd_mode_cfg);
+                core::ptr::write_volatile(cmd_mode_cfg, v & !(1u32 << 1));
+            }
             let _ = dbi.write_cmd(0xFE, &[0xFD]);
             let _ = dbi.write_cmd(0x80, &[0xFC]);
             let _ = dbi.write_cmd(0xFE, &[0x00]);
@@ -193,14 +251,22 @@ impl<'d> Rm69a10Display<'d> {
             let _ = dbi.write_cmd(0x12, &[0x00]);
             let _ = dbi.write_cmd(0x35, &[0x00]);
             let _ = dbi.write_cmd(0x3A, &[0x75]); // 16-bit RGB565
-            let _ = dbi.write_cmd(0x51, &[0xE0]); // AMOLED brightness (~88%)
+            let _ = dbi.write_cmd(0x51, &[0x00]); // brightness 0 during sleep exit
             let _ = dbi.write_cmd(0x11, &[]); // SLPOUT
             delay_ms(120);
             let _ = dbi.write_cmd(0x29, &[]); // DISPON
+            delay_ms(40);
+            let _ = dbi.write_cmd(0x51, &[0xFF]); // full AMOLED brightness AFTER DISPON
             delay_ms(20);
+            for _ in 0..50_000u32 {
+                let st = unsafe { core::ptr::read_volatile(0x500A_0074 as *const u32) };
+                if (st & 0x05) == 0x05 {
+                    break;
+                }
+            }
         }
 
-        // Carve out two 64-byte-aligned PSRAM framebuffers and zero them to true AMOLED black.
+        // Carve out two 64-byte-aligned PSRAM framebuffers and pre-render header into fb0.
         let addr = psram_ptr as usize;
         let aligned0 = (addr + 63) & !63;
         let aligned1 = aligned0 + FB_ALIGNED_STRIDE;
@@ -214,6 +280,9 @@ impl<'d> Rm69a10Display<'d> {
             unsafe { core::slice::from_raw_parts_mut(aligned1 as *mut u8, FB_BYTES) };
         fb0.fill(0);
         fb1.fill(0);
+        fill_rect(fb0, 24, 30, WIDTH - 48, 86, COL_HEADER);
+        fill_rect(fb0, 24, 116, WIDTH - 48, 4, COL_CYAN);
+        draw_text(fb0, 44, 58, 4, "KESTREL v1 // P4", COL_WHITE, COL_HEADER);
 
         let dpi_cfg = DpiConfig {
             virtual_channel: 0,
@@ -236,6 +305,15 @@ impl<'d> Rm69a10Display<'d> {
         let dpi = bus
             .dpi(dpi_cfg, &[fb0, fb1])
             .map_err(|_| "mipi_dsi_dpi_start")?;
+        // Switch Synopsys DSI Host to Non-Burst with Sync Pulses (vid_mode_type = 0):
+        // in Burst mode (type=2), 2-lane 1000 Mbps drains 1136-byte RGB565 scanlines faster
+        // than the 60 MHz DPI clock fills the host FIFO, causing DPI_BUFF_PLD_UNDER (0x80000)
+        // and lower-half horizontal skew. Non-Burst mode paces pixels cleanly (INT_ST1 = 0x0).
+        unsafe {
+            let vid_mode_cfg = 0x500A_0038 as *mut u32;
+            let v = core::ptr::read_volatile(vid_mode_cfg);
+            core::ptr::write_volatile(vid_mode_cfg, v & !0x3);
+        }
         Ok(Self { dpi: Some(dpi) })
     }
 }
@@ -270,16 +348,27 @@ fn draw_text(fb: &mut [u8], x0: usize, y0: usize, scale: usize, text: &str, fg: 
                 fill_rect(fb, gx + col_idx * scale, y0 + row * scale, scale, scale, c);
             }
         }
-        // 1-column inter-character spacing
         fill_rect(fb, gx + 5 * scale, y0, scale, 7 * scale, bg);
     }
 }
 
-fn draw_card(fb: &mut [u8], x: usize, y: usize, w: usize, h: usize, border: u16) {
-    fill_rect(fb, x, y, w, h, border);
+fn draw_card(fb: &mut [u8], x: usize, y: usize, w: usize, h: usize, accent: u16) {
+    fill_rect(fb, x, y, w, h, COL_BORDER);
     if w > 4 && h > 4 {
         fill_rect(fb, x + 2, y + 2, w - 4, h - 4, COL_CARD);
+        fill_rect(fb, x + 2, y + 2, 6, h - 4, accent);
     }
+}
+
+fn draw_button(fb: &mut [u8], x: usize, y: usize, w: usize, h: usize, border: u16, label: &str) {
+    fill_rect(fb, x, y, w, h, border);
+    if w > 4 && h > 4 {
+        fill_rect(fb, x + 2, y + 2, w - 4, h - 4, COL_BTN);
+    }
+    let text_w = label.len() * 18;
+    let tx = x + w.saturating_sub(text_w) / 2;
+    let ty = y + h.saturating_sub(21) / 2;
+    draw_text(fb, tx, ty, 3, label, COL_WHITE, COL_BTN);
 }
 
 impl DisplaySink for Rm69a10Display<'_> {
@@ -289,31 +378,38 @@ impl DisplaySink for Rm69a10Display<'_> {
         };
         let fb = dpi.framebuffer_mut();
 
-        // Clear to true AMOLED black
+        // True obsidian-black AMOLED background
         fb.fill(0);
 
-        // Top header bar
-        fill_rect(fb, 0, 0, WIDTH, 108, COL_HEADER);
-        fill_rect(fb, 0, 108, WIDTH, 4, COL_BORDER);
-        draw_text(fb, 28, 34, 4, "KESTREL v1 // P4", COL_WHITE, COL_HEADER);
+        // Top Header Card (inset safely inside rounded AMOLED bezel corners)
+        fill_rect(fb, 24, 30, WIDTH - 48, 86, COL_HEADER);
+        fill_rect(fb, 24, 116, WIDTH - 48, 4, COL_CYAN);
+        draw_text(fb, 44, 58, 4, "KESTREL v1 // P4", COL_WHITE, COL_HEADER);
 
-        // Card 1: Status, Role, Epoch & KENC Flash
-        draw_card(fb, 20, 134, WIDTH - 40, 128, COL_BORDER);
+        // Card 1: Node Role, Persisted Epoch & Hardware Badges
+        draw_card(
+            fb,
+            24,
+            138,
+            WIDTH - 48,
+            124,
+            if s.radio_ok { COL_GREEN } else { COL_RED },
+        );
         let mut l1 = LineBuf::<24>::new();
-        let _ = write!(l1, "ROLE:{} EP:{}", s.role, s.epoch);
+        let _ = write!(l1, "ROLE:{}  EP:{}", s.role, s.epoch);
         draw_text(
             fb,
-            40,
-            156,
+            46,
+            158,
             4,
             l1.as_str(),
             if s.radio_ok { COL_GREEN } else { COL_RED },
             COL_CARD,
         );
-        let mut l2 = LineBuf::<24>::new();
+        let mut l2 = LineBuf::<26>::new();
         let _ = write!(
             l2,
-            "{}  {}",
+            "{}  |  {}",
             if s.radio_ok { "SX1262 OK" } else { "RF FAULT" },
             if s.persisted {
                 "KENC FLASH"
@@ -321,43 +417,54 @@ impl DisplaySink for Rm69a10Display<'_> {
                 "EPHEMERAL"
             }
         );
-        draw_text(fb, 40, 204, 3, l2.as_str(), COL_CYAN, COL_CARD);
+        draw_text(fb, 46, 208, 3, l2.as_str(), COL_CYAN, COL_CARD);
 
-        // Card 2: Node Identity
-        draw_card(fb, 20, 286, WIDTH - 40, 126, COL_MUTED);
+        // Card 2: Node Identity (BLAKE2s-64)
+        draw_card(fb, 24, 280, WIDTH - 48, 120, COL_CYAN);
         draw_text(
             fb,
-            40,
-            304,
+            46,
+            298,
             3,
             "NODE IDENTITY (BLAKE2S)",
             COL_MUTED,
             COL_CARD,
         );
         let nid = core::str::from_utf8(&s.node_id_hex).unwrap_or("?");
-        draw_text(fb, 40, 348, 4, nid, COL_WHITE, COL_CARD);
+        draw_text(fb, 46, 342, 4, nid, COL_WHITE, COL_CARD);
 
-        // Card 3: Radio PHY
-        draw_card(fb, 20, 436, WIDTH - 40, 126, COL_MUTED);
-        draw_text(fb, 40, 454, 3, "LORA PHY PROFILE", COL_MUTED, COL_CARD);
+        // Card 3: LoRa Radio PHY Profile
+        draw_card(fb, 24, 418, WIDTH - 48, 120, COL_CYAN);
+        draw_text(fb, 46, 436, 3, "LORA PHY PROFILE", COL_MUTED, COL_CARD);
         let mut l3 = LineBuf::<28>::new();
         let _ = write!(l3, "906.875M SF{} 0x{:04X}", s.sf, s.sync_word);
-        draw_text(fb, 40, 498, 4, l3.as_str(), COL_CYAN, COL_CARD);
+        draw_text(fb, 46, 480, 4, l3.as_str(), COL_CYAN, COL_CARD);
 
-        // Card 4: Packet Counters & Link Signal / SAS
-        draw_card(fb, 20, 586, WIDTH - 40, 196, COL_BORDER);
+        // Card 4: RF Counters & Link Signal / Noise_IK SAS
+        draw_card(
+            fb,
+            24,
+            556,
+            WIDTH - 48,
+            192,
+            if s.last_sas.is_some() {
+                COL_GOLD
+            } else {
+                COL_CYAN
+            },
+        );
         let mut l4 = LineBuf::<24>::new();
         let _ = write!(l4, "TX:{:<4} RX:{:<4}", s.tx_count, s.rx_count);
-        draw_text(fb, 40, 610, 4, l4.as_str(), COL_CYAN, COL_CARD);
+        draw_text(fb, 46, 578, 4, l4.as_str(), COL_CYAN, COL_CARD);
 
         let mut l5 = LineBuf::<24>::new();
         let _ = write!(l5, "RLY:{:<3} CRC:{:<3}", s.relay_count, s.crc_errors);
-        draw_text(fb, 40, 662, 4, l5.as_str(), COL_WHITE, COL_CARD);
+        draw_text(fb, 46, 632, 4, l5.as_str(), COL_WHITE, COL_CARD);
 
         let mut l6 = LineBuf::<24>::new();
         if let Some(sas) = s.last_sas {
             let _ = write!(l6, "SAS:{:06} {}dBm", sas, s.last_rssi);
-            draw_text(fb, 40, 718, 4, l6.as_str(), COL_GOLD, COL_CARD);
+            draw_text(fb, 46, 690, 4, l6.as_str(), COL_GOLD, COL_CARD);
         } else {
             let _ = write!(
                 l6,
@@ -366,47 +473,43 @@ impl DisplaySink for Rm69a10Display<'_> {
                 s.last_snr_tenths / 10,
                 (s.last_snr_tenths % 10).abs()
             );
-            draw_text(fb, 40, 718, 4, l6.as_str(), COL_GREEN, COL_CARD);
+            draw_text(fb, 46, 690, 4, l6.as_str(), COL_GREEN, COL_CARD);
         }
 
-        // Card 5: Live Event & Last Message
-        draw_card(fb, 20, 806, WIDTH - 40, 290, COL_GREEN);
+        // Card 5: Live Event & Last Verified Message
+        draw_card(fb, 24, 766, WIDTH - 48, 294, COL_GREEN);
         let hl =
             core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[])).unwrap_or("");
-        draw_text(fb, 40, 832, 4, hl, COL_GREEN, COL_CARD);
+        draw_text(fb, 46, 792, 4, hl, COL_GREEN, COL_CARD);
 
         let msg =
             core::str::from_utf8(s.last_msg.get(..s.last_msg_len).unwrap_or(&[])).unwrap_or("");
-        let line_a = msg.get(..msg.len().min(26)).unwrap_or("");
-        let line_b = if msg.len() > 26 {
-            msg.get(26..msg.len().min(48)).unwrap_or("")
+        let line_a = msg.get(..msg.len().min(25)).unwrap_or("");
+        let line_b = if msg.len() > 25 {
+            msg.get(25..msg.len().min(48)).unwrap_or("")
         } else {
             ""
         };
-        draw_text(fb, 40, 906, 3, line_a, COL_WHITE, COL_CARD);
+        draw_text(fb, 46, 862, 3, line_a, COL_WHITE, COL_CARD);
         if !line_b.is_empty() {
-            draw_text(fb, 40, 954, 3, line_b, COL_WHITE, COL_CARD);
+            draw_text(fb, 46, 908, 3, line_b, COL_WHITE, COL_CARD);
         }
         draw_text(
             fb,
-            40,
-            1028,
+            46,
+            998,
             3,
             "NOISE_IK + MODE A ED25519",
             COL_MUTED,
             COL_CARD,
         );
 
-        // Footer
-        draw_text(
-            fb,
-            40,
-            1148,
-            3,
-            "ESP32-P4 RISC-V  RM69A10 AMOLED",
-            COL_MUTED,
-            COL_BG,
-        );
+        // Bottom Interactive Touch Action Bar (GT9895 @ I2C 0x5D)
+        draw_button(fb, 24, 1088, 166, 98, COL_GREEN, "BEACON");
+        draw_button(fb, 201, 1088, 166, 98, COL_CYAN, "PING");
+        let mut br_lbl = LineBuf::<10>::new();
+        let _ = write!(br_lbl, "BR:{}%", s.brightness_pct);
+        draw_button(fb, 378, 1088, 166, 98, COL_GOLD, br_lbl.as_str());
 
         dpi.commit();
     }

@@ -14,7 +14,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Alice** | LilyGO TLora T3-S3 V1.x | ESP32-S3 (Xtensa LX7, rev v0.2) | Semtech SX1262 (`SPI2`, `CS=7`, `RST=8`, `BUSY=34`, `DIO1=33`, `TCXO 1.8V`) | SSD1306 128×64 I2C OLED (`SDA=18, SCL=17`) + Green LED (`GPIO37`) | `Client` | 273,808 B |
 | **Relay** | LilyGO T-Deck | ESP32-S3 (Xtensa LX7, rev v0.2) | Semtech SX1262 (`SPI2` shared, `PWR=10`, `CS=9`, `RST=17`, `BUSY=13`, `DIO1=45`, `TCXO 1.8V`) | ST7789V 320×240 Color IPS TFT (`CS=12`, `DC=11`, `BL=42`) | `RouterBackbone` | 265,312 B |
-| **Bob** | LilyGO T-Display-P4 V1 | ESP32-P4 (RISC-V `rv32imafc`, rev v1.0 / ECO2) | Semtech SX1262 (`SPI2`, `CS=24`, `BUSY=6`, XL9535 `0x20` `IO16=RST`, `IO17=DIO1`, `IO0=3V3_EN(low)`, `IO1=SKY13453(high)`, `TCXO 1.6V`) | Serial telemetry (MIPI-DSI deferred) | `Client` | 267,184 B |
+| **Bob** | LilyGO T-Display-P4 V1 | ESP32-P4 (RISC-V `rv32imafc`, rev v1.0 / ECO2) | Semtech SX1262 (`SPI2`, `CS=24`, `BUSY=6`, XL9535 `0x20` `IO16=RST`, `IO17=DIO1`, `IO0=3V3_EN(low)`, `IO1=SKY13453(high)`, `TCXO 1.6V`) | RM69A10 568×1232 MIPI-DSI AMOLED + GT9895 Touch (`0x5D`) | `Client` | 304,288 B |
 
 All three nodes passed hardware SX1262 silicon identification (`0x0320` = `"SX1261"`) and zero device error checks (`dev_err = 0x0000`) on boot.
 
@@ -55,4 +55,25 @@ All three hardware nodes were upgraded with `KencFlashStorage` (crash-safe A/B p
 | **Live `kestrel-cli` `Noise_XX` pairing + 6-digit SAS** | `sas=836040` (**PASS**) | `sas=105673` (**PASS**) | `sas=598394` (**PASS**) |
 | **Bonded reconnect (`bonded=true` from `KENC` flash)** | `sas=923053` (**PASS**) | Verified (**PASS**) | `sas=975217` post-reset (**PASS**) |
 | **Encrypted `Noise_XX` companion -> live LoRa TX/relay** | Queued 141B Mode A group (**PASS**) | Relayed live (`rly=1`) (**PASS**) | Verified (`dev_err=0x0000`) (**PASS**) |
-| **Live On-Board Display Dashboard** | 128×64 SSD1306 I2C OLED + GPIO37 LED (**PASS**) | 320×240 ST7789V SPI TFT (**PASS**) | 568×1232 **RM69A10 MIPI-DSI AMOLED** + 32 MB HEX PSRAM @ 125 MHz double-buffered VDMA (**PASS**) |
+| **Live On-Board Display Dashboard** | 128×64 SSD1306 I2C OLED (`0xD5=0xF0` ~140 Hz) + GPIO37 LED (**PASS**) | 320×240 ST7789V SPI TFT + I2C Keyboard (`0x55`) + Trackball (`GPIO0`) (**PASS**) | 568×1232 **RM69A10 MIPI-DSI AMOLED** + GT9895 Touch (`0x5D`) + 32 MB HEX PSRAM @ 125 MHz double-buffered VDMA (**PASS**) |
+
+---
+
+## Phase 9: Zero-Error MIPI-DSI AMOLED Bring-Up, On-Device Controls & Mode A Ratchet Recovery
+
+1. **ESP32-P4 RM69A10 `568×1232` MIPI-DSI Zero-Underrun Pipeline (`firmware/esp32p4`):**
+   - Verified on ESP32-P4 rev v1.0 (ECO2) silicon with **`MIPI_DSI_HOST::INT_ST0 = 0x0`, `INT_ST1 = 0x0`, `DSI_BRG::INT_RAW = 0x0`**, steady **50 Hz** VDMA frame cadence (`ch_st = 0x1`), and seamless recovery across ~70 ms `KENC` NOR flash erases.
+   - Root causes resolved via live MMIO telemetry:
+     - Cleared `CMD_MODE_CFG.ack_rqst_en` (`0x500A_0068` bit 1) before DCS writes so `DsiDbi` does not wedge Lane 0 waiting for BTA ACK.
+     - Switched init delays from Mask ROM `ets_delay_us` to hardware `SYSTIMER` and sequenced RM69A10 brightness `0x51=0x00 -> 0x11 SLPOUT (120 ms) -> 0x29 DISPON (40 ms) -> 0x51=0xFF`.
+     - Configured `MipiDsiPhyPllRefclkConfig::new(Xtal, 1)` (`M=50, N=1`) to run D-PHY at exact **1000 Mbps/lane** on ECO2's fixed 20 MHz `PLL_F20M` refclk (eliminating 50% vertical squish and `dpi_pld_wr_err`).
+     - Upgraded system clocks to `CpuClock::_200MHz` (`200 MHz` CPU/MEM/SYS) and switched Synopsys DSI Host (`0x500A_0038`) to **Non-Burst with Sync Pulses (`vid_mode_type = 0`)** at `60 MHz` DPI (`PLL_F240M / 4`), eliminating `DPI_BUFF_PLD_UNDER (0x80000)` bottom-half diagonal scanline skew.
+     - Fixed DW-GDMA interrupt masking (`write_with_zero` before `CH_EN=1`, `IOC_BLKTFR`, `ARLEN=15/AWLEN=15`, `blk_tfr_resumereq0()` + cache writeback on LLI underrun).
+2. **Interactive On-Device Controls & Display Refinements (All 3 Boards):**
+   - **T-Display-P4:** True-black AMOLED obsidian card UI with bezel-safe margins (`x=24..544`) and live **GT9895 capacitive touch** (`0x5D` I2C0) wired to 3 bottom touch buttons: `BEACON`, `PING` (Mode A Ed25519 group broadcast), and `BR` (live LP DCS `0x51` brightness cycling `100% -> 55% -> 20%`).
+   - **T-Deck:** Deep-obsidian ST7789V TFT layout with bordered cards, live bottom **Keyboard Compose Bar** (`0x55` I2C0 keyboard typing/backspace/Enter-to-send Mode A Ed25519 group broadcast), and **Trackball center click** (`GPIO0`) for immediate signed beacon.
+   - **T3-S3:** Raised SSD1306 oscillator/refresh from `0xD5, 0x80` to `0xD5, 0xF0` (~140+ Hz) to eliminate camera rolling-shutter scan banding, plus crisp 1 px inverted header separation.
+3. **Mode A Sender-Key Bounded Forward Ratchet Recovery (`crates/kestrel-core/src/group.rs`):**
+   - Live 3-board RF testing revealed that a single dropped LoRa `GROUP_DATA` frame (half-duplex collision) or a routine same-epoch re-beacon could desynchronize a peer's Mode A sender chain key.
+   - Added `MAX_SENDER_RATCHET_SKIP = 32` bounded forward lookahead inside `GroupChannel::decrypt_group` — executed strictly *after* Ed25519 signature verification (zero unauthenticated DoS surface, strict forward secrecy preserved, no chain mutation on failure) — plus epoch-bound peer chain tracking and widened boot-beacon jitter in `kestrel-bench-app`.
+   - Live 3-board RF verification confirmed automatic 1-step ratchet recovery across a missed `GROUP_DATA` frame (`T3-S3 -> P4 & T-Deck`, `mode=A-Ed25519`, RSSI `-22` to `-31 dBm`, SNR `+10.50 dB`) and full 3-board Mode A delivery (`T-Deck -> P4 & T3-S3`).

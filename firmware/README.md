@@ -9,9 +9,9 @@ Pure Rust `#![no_std]` hardware bench firmware built directly on `kestrel-core`,
 
 - `kestrel-bench-app/` — MCU-agnostic `#![no_std]` `#![forbid(unsafe_code)]` interactive Kestrel v1 bench engine (serial CLI, `BEACON_IDENTITY`, on-air `Noise_IK` handshake + SAS, `DM_DATA` + `ACK_RECEIPT`, Mode A Ed25519 `GROUP_DATA`, blind relay with CSMA/CA backoff, status LED & display sink traits).
 - `esp32s3/` — Bare-metal Xtensa LX7 firmware supporting:
-  - `--features t3s3` — **LilyGO TLora T3-S3 V1.x** (SX1262 + 128×64 SSD1306 I2C OLED + GPIO37 status LED)
-  - `--features tdeck` — **LilyGO T-Deck** (SX1262 + 320×240 ST7789V IPS TFT on shared SPI2)
-- `esp32p4/` — Bare-metal RISC-V (`riscv32imafc-unknown-none-elf`) firmware for **LilyGO T-Display-P4 V1** (XL9535 I2C GPIO expander + SX1262 + 32 MB HEX PSRAM @ 125 MHz + 2-lane 1000 Mbps **MIPI-DSI RM69A10 `568×1232` AMOLED** double-buffered VDMA dashboard + runtime I2C0 `0x5D`/`0x68` panel auto-detect + UART0 console).
+  - `--features t3s3` — **LilyGO TLora T3-S3 V1.x** (SX1262 + 128×64 SSD1306 I2C OLED @ ~140 Hz + GPIO37 status LED)
+  - `--features tdeck` — **LilyGO T-Deck** (SX1262 + 320×240 ST7789V IPS TFT on shared SPI2 + I2C Keyboard `0x55` live Mode A group composer + Trackball `GPIO0` beacon trigger)
+- `esp32p4/` — Bare-metal RISC-V (`riscv32imafc-unknown-none-elf`) firmware for **LilyGO T-Display-P4 V1** (XL9535 I2C GPIO expander + SX1262 + 32 MB HEX PSRAM @ 125 MHz + 2-lane 1000 Mbps Non-Burst **MIPI-DSI RM69A10 `568×1232` AMOLED** double-buffered VDMA dashboard + **GT9895 capacitive touch** `0x5D` buttons for `BEACON`/`PING`/live AMOLED brightness + runtime I2C0 `0x5D`/`0x68` panel auto-detect + UART0 console).
 
 ## Building & Flashing
 
@@ -45,7 +45,7 @@ espflash flash --chip esp32p4 target/riscv32imafc-unknown-none-elf/release/kestr
 > **Note for ESP32-P4 Revision v1.0 (ECO2) Engineering Silicon:**  
 > Upstream `esp-hal 1.2` targets ESP32-P4 revision `>= v3.0` (ECO5). When targeting rev `v1.0` (ECO2) boards:
 > 1. Keep `ESP_HAL_CONFIG_MIN_CHIP_REVISION = "100"` in `.cargo/config.toml` and pass `--min-chip-rev 1.0` to `espflash`.
-> 2. Patch `esp-hal` (`clic.rs` MMIO `0x2080_0008` + `mintstatus` CSR `0x346` + `memory.x` RAM ceiling `0x4FF7_C000` below ECO2 L2 cache), `esp-sync` (`raw.rs` MMIO `0x2080_0008`), and `esp-rom-sys` (`rom-functions.x` referencing `esp32p4.rom.{ld,libgcc.ld,rvfp.ld}` instead of `eco5`).
+> 2. Patch `esp-hal` (`clic.rs` MMIO `0x2080_0008` + `mintstatus` CSR `0x346` + `memory.x` RAM ceiling `0x4FF7_C000` below ECO2 L2 cache + `mipi_dsi/{dpi,vdma}.rs` DW-GDMA `write_with_zero` IRQ masking before `CH_EN=1`, `IOC_BLKTFR`, `ARLEN/AWLEN=15`, and `blk_tfr_resumereq0()` on LLI underrun), `esp-sync` (`raw.rs` MMIO `0x2080_0008`), and `esp-rom-sys` (`rom-functions.x` referencing `esp32p4.rom.{ld,libgcc.ld,rvfp.ld}` instead of `eco5`).
 
 ## Interactive Serial CLI (`115200 8N1`)
 

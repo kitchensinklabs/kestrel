@@ -20,6 +20,13 @@ use crate::wire::{
 const DOMAIN_GROUP_DATA: u16 = 0x0002;
 const DIR_GROUP_OR_LINK: u16 = 0x0000;
 
+/// Maximum bounded forward sender-chain ratchet lookahead on packet loss (`RFC-0003 §5`).
+///
+/// Only evaluated *after* strict Ed25519 signature verification succeeds in Mode A,
+/// preventing unauthenticated CPU exhaustion while allowing seamless recovery when
+/// LoRa half-duplex collisions drop up to 32 consecutive group frames.
+pub const MAX_SENDER_RATCHET_SKIP: usize = 32;
+
 /// Group authentication mode (`RFC-0003 §5`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupMode {
@@ -160,6 +167,14 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
             }
         }
         Err(CryptoError::MemberTableFull)
+    }
+
+    /// Check whether a Sender Chain key is installed for `sender_id`.
+    #[must_use]
+    pub fn has_sender_chain(&self, sender_id: [u8; 8]) -> bool {
+        self.chains
+            .iter()
+            .any(|slot| slot.used && slot.sender_id == sender_id)
     }
 
     fn find_chain_mut(&mut self, sender_id: [u8; 8]) -> Option<&mut SenderChain> {
@@ -348,12 +363,27 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
                     .ok_or(CryptoError::MissingSenderChain)?;
                 let ep_le = hdr.epoch.to_le_bytes();
                 let sq_le = hdr.seq.to_le_bytes();
-                let mut mk =
-                    hkdf_expand_32(&slot.chain_key, &[b"kestrel-v1-grp-mk", &ep_le, &sq_le]);
-                let dec = aead_decrypt(&mk, &nonce, &aad, ct, pt_out);
-                mk.zeroize();
-                let n = dec?;
-                slot.chain_key = hkdf_expand_32(&slot.chain_key, &[b"kestrel-v1-grp-ck"]);
+                // Bounded forward ratchet recovery for lost LoRa group frames.
+                // Safe against unauthenticated DoS because Ed25519 strict verification
+                // over (imm_hdr || group_id || ct) already succeeded above.
+                let mut candidate_ck = slot.chain_key;
+                let mut decrypted_len = None;
+                for step in 0..=MAX_SENDER_RATCHET_SKIP {
+                    let mut mk =
+                        hkdf_expand_32(&candidate_ck, &[b"kestrel-v1-grp-mk", &ep_le, &sq_le]);
+                    let dec = aead_decrypt(&mk, &nonce, &aad, ct, pt_out);
+                    mk.zeroize();
+                    if let Ok(n) = dec {
+                        slot.chain_key = hkdf_expand_32(&candidate_ck, &[b"kestrel-v1-grp-ck"]);
+                        decrypted_len = Some(n);
+                        break;
+                    }
+                    if step < MAX_SENDER_RATCHET_SKIP {
+                        candidate_ck = hkdf_expand_32(&candidate_ck, &[b"kestrel-v1-grp-ck"]);
+                    }
+                }
+                candidate_ck.zeroize();
+                let n = decrypted_len.ok_or(CryptoError::AuthFailed)?;
                 (n, true)
             }
             GroupMode::SymmetricGroup => {

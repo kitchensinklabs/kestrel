@@ -576,6 +576,127 @@ fn vec_05_sender_key_groups() {
             Err(CryptoError::DmOnlyPortForbiddenInGroup)
         );
     }
+
+    // Mode A bounded forward ratchet recovery across dropped LoRa frames (up to MAX_SENDER_RATCHET_SKIP)
+    let mut rtx: GroupChannel<8> =
+        GroupChannel::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    let mut rrx: GroupChannel<8> =
+        GroupChannel::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    rtx.set_sender_chain(*alice.node_id(), chain).unwrap();
+    rrx.set_sender_chain(*alice.node_id(), chain).unwrap();
+    assert!(rrx.has_sender_chain(*alice.node_id()));
+
+    // Drop 5 frames (seq 1..=5), deliver seq 6 -> must recover cleanly
+    let mut seq = 1u32;
+    for _ in 0..5 {
+        let _ = rtx
+            .encrypt_group(
+                &alice,
+                1,
+                seq,
+                &encode_text_cbor("lost"),
+                3,
+                false,
+                &mut out,
+            )
+            .unwrap();
+        seq += 1;
+    }
+    let n6 = rtx
+        .encrypt_group(
+            &alice,
+            1,
+            seq,
+            &encode_text_cbor("recovered-6"),
+            3,
+            false,
+            &mut out,
+        )
+        .unwrap();
+    let res6 = rrx.decrypt_group(&out[..n6], &ks, &mut pt).unwrap();
+    assert_eq!(
+        &pt[..res6.plaintext_len],
+        encode_text_cbor("recovered-6").as_slice()
+    );
+    seq += 1;
+
+    // Drop exact MAX_SENDER_RATCHET_SKIP (32) frames, deliver next -> must still recover
+    for _ in 0..kestrel_core::group::MAX_SENDER_RATCHET_SKIP {
+        let _ = rtx
+            .encrypt_group(
+                &alice,
+                1,
+                seq,
+                &encode_text_cbor("lost"),
+                3,
+                false,
+                &mut out,
+            )
+            .unwrap();
+        seq += 1;
+    }
+    let n_edge = rtx
+        .encrypt_group(
+            &alice,
+            1,
+            seq,
+            &encode_text_cbor("edge-32"),
+            3,
+            false,
+            &mut out,
+        )
+        .unwrap();
+    let res_edge = rrx.decrypt_group(&out[..n_edge], &ks, &mut pt).unwrap();
+    assert_eq!(
+        &pt[..res_edge.plaintext_len],
+        encode_text_cbor("edge-32").as_slice()
+    );
+    seq += 1;
+
+    // Exceeding MAX_SENDER_RATCHET_SKIP (33 dropped) must fail without corrupting chain_key
+    let mut n_valid = 0usize;
+    let mut saved_valid = [0u8; 255];
+    for i in 0..=kestrel_core::group::MAX_SENDER_RATCHET_SKIP {
+        let n = rtx
+            .encrypt_group(
+                &alice,
+                1,
+                seq,
+                &encode_text_cbor("in-window"),
+                3,
+                false,
+                &mut out,
+            )
+            .unwrap();
+        if i == 0 {
+            n_valid = n;
+            saved_valid[..n].copy_from_slice(&out[..n]);
+        }
+        seq += 1;
+    }
+    let n_too_far = rtx
+        .encrypt_group(
+            &alice,
+            1,
+            seq,
+            &encode_text_cbor("too-far"),
+            3,
+            false,
+            &mut out,
+        )
+        .unwrap();
+    assert_eq!(
+        rrx.decrypt_group(&out[..n_too_far], &ks, &mut pt),
+        Err(CryptoError::AuthFailed)
+    );
+    // Original chain_key was NOT corrupted by the failed out-of-window attempt:
+    let res_ok = rrx
+        .decrypt_group(&saved_valid[..n_valid], &ks, &mut pt)
+        .unwrap();
+    assert_eq!(
+        &pt[..res_ok.plaintext_len],
+        encode_text_cbor("in-window").as_slice()
+    );
 }
 
 #[test]

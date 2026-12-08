@@ -280,17 +280,31 @@ fn main() -> ! {
 
     #[cfg(all(feature = "tdeck", not(feature = "t3s3")))]
     {
+        use esp_hal::i2c::master::{Config as I2cConfig, I2c};
         console.write_str(
-            "\r\n[KESTREL] Starting LilyGO T-Deck (ESP32-S3 Xtensa + ST7789 TFT)...\r\n",
+            "\r\n[KESTREL] Starting LilyGO T-Deck (ESP32-S3 Xtensa + ST7789 TFT + KB)...\r\n",
         );
-        // CRITICAL: BOARD_POWERON (GPIO10) must be HIGH to power SX1262 & TFT!
+        // CRITICAL: BOARD_POWERON (GPIO10) must be HIGH to power SX1262, TFT & I2C keyboard!
         let _pwr = Output::new(peripherals.GPIO10, Level::High, OutputConfig::default());
         let _sd_cs = Output::new(peripherals.GPIO39, Level::High, OutputConfig::default());
         let tft_cs = Output::new(peripherals.GPIO12, Level::High, OutputConfig::default());
         let tft_dc = Output::new(peripherals.GPIO11, Level::Low, OutputConfig::default());
         let tft_bl = Output::new(peripherals.GPIO42, Level::Low, OutputConfig::default());
         let radio_cs = Output::new(peripherals.GPIO9, Level::High, OutputConfig::default());
-        delay.delay_millis(60);
+        let trackball_click = Input::new(
+            peripherals.GPIO0,
+            InputConfig::default().with_pull(Pull::Up),
+        );
+        delay.delay_millis(120);
+
+        // I2C0 for T-Deck physical keyboard coprocessor (`0x55`, SDA=GPIO18, SCL=GPIO8)
+        let mut kb_i2c = I2c::new(
+            peripherals.I2C0,
+            I2cConfig::default().with_frequency(Rate::from_khz(100)),
+        )
+        .expect("I2C0 init")
+        .with_sda(peripherals.GPIO18)
+        .with_scl(peripherals.GPIO8);
 
         // Shared SPI2 @ 8 MHz (valid for both SX1262 <= 16 MHz and ST7789V <= 40 MHz)
         let spi = RefCell::new(
@@ -350,8 +364,63 @@ fn main() -> ! {
             storage,
         );
 
+        const TDECK_KB_ADDR: u8 = 0x55;
+        let mut compose_buf = [0u8; 32];
+        let mut compose_len: usize = 0;
+        let mut last_kb_poll = Instant::now();
+        let mut tb_was_low = false;
+        let mut last_tb_press = Instant::now();
+
         loop {
             app.poll();
+
+            // Poll T-Deck I2C keyboard (`0x55`) every 35 ms (after coprocessor boot grace)
+            if last_kb_poll.elapsed().as_millis() >= 35 {
+                last_kb_poll = Instant::now();
+                let mut key = [0u8; 1];
+                if kb_i2c.read(TDECK_KB_ADDR, &mut key).is_ok() {
+                    let ch = key[0];
+                    match ch {
+                        0x00 => {}
+                        0x08 | 0x7F => {
+                            if compose_len > 0 {
+                                compose_len -= 1;
+                                app.set_compose_text(compose_buf.get(..compose_len).unwrap_or(&[]));
+                            }
+                        }
+                        0x0D | 0x0A => {
+                            if compose_len > 0 {
+                                if let Ok(msg) = core::str::from_utf8(
+                                    compose_buf.get(..compose_len).unwrap_or(&[]),
+                                ) {
+                                    app.send_group_text(msg);
+                                }
+                                compose_len = 0;
+                                app.set_compose_text(&[]);
+                            } else {
+                                app.trigger_beacon();
+                            }
+                        }
+                        0x20..=0x7E => {
+                            if let Some(dst) = compose_buf.get_mut(compose_len) {
+                                *dst = ch;
+                                compose_len += 1;
+                                app.set_compose_text(compose_buf.get(..compose_len).unwrap_or(&[]));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            // Trackball center click (GPIO0 active-LOW) triggers an immediate signed beacon
+            let tb_low = trackball_click.is_low();
+            if tb_low && !tb_was_low && last_tb_press.elapsed().as_millis() >= 350 {
+                last_tb_press = Instant::now();
+                app.trigger_beacon();
+            }
+            tb_was_low = tb_low;
+
             delay.delay_millis(2);
         }
     }

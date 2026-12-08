@@ -238,7 +238,7 @@ pub fn encode_hex(bytes: &[u8], out: &mut [u8]) -> Option<usize> {
 /// Decode lowercase/uppercase hex string into `out`, returning bytes written.
 pub fn decode_hex(hex: &str, out: &mut [u8]) -> Option<usize> {
     let b = hex.as_bytes();
-    if b.len() % 2 != 0 {
+    if (b.len() & 1) != 0 {
         return None;
     }
     let count = b.len() / 2;
