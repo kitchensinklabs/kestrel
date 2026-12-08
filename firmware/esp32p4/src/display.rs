@@ -560,12 +560,15 @@ impl DisplaySink for Rm69a10Display<'_> {
                         COL_CARD,
                     );
                     let mut pinfo = LineBuf::<28>::new();
+                    let pin_tag = if p.pinned { " [PIN]" } else { "" };
                     if let Some(sas) = p.dm_sas {
-                        let _ = write!(pinfo, "EP:{:<3} SAS:{:06} [DM]", p.epoch, sas);
+                        let _ = write!(pinfo, "EP:{:<2} SAS:{:06}{}", p.epoch, sas, pin_tag);
                     } else if p.next_hop != 0 {
-                        let _ = write!(pinfo, "EP:{:<3} NH:0x{:04X} NO DM", p.epoch, p.next_hop);
+                        let _ = write!(pinfo, "EP:{:<2} NH:{:04X}{}", p.epoch, p.next_hop, pin_tag);
+                    } else if p.pinned {
+                        let _ = write!(pinfo, "EP:{:<3} DIRECT [PIN]", p.epoch);
                     } else {
-                        let _ = write!(pinfo, "EP:{:<3} DIRECT    NO DM", p.epoch);
+                        let _ = write!(pinfo, "EP:{:<3} DIRECT  NO DM", p.epoch);
                     }
                     draw_text(fb, 46, y0 + 84, 3, pinfo.as_str(), accent, COL_CARD);
                 }

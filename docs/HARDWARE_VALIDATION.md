@@ -146,3 +146,21 @@ All three hardware nodes were upgraded with `KencFlashStorage` (crash-safe A/B p
 3. **Interactive `kestrel-cli` `Noise_XX` Chat & On-Device `ota-check` (`RFC-0005 §2, §6`):**
    - Added encrypted `@KS` companion commands `peers`, `tail`, `dm_init`, `dm`, and `ota_check` (`MAX_COMPANION_BYTES = 384`) plus `kestrel-cli --port <dev> chat` and `ota-check`.
    - Verified live over `Noise_XX` against physical `T-Deck`: accepted signed `0.13.0` (`sec_ver=13 >= 13`) manifest (`ok ota_verified board=0x4b535034 ver=0.13.0 sec_ver=13 size=5668972`), rejected rollback (`min_sec=14`), and executed live encrypted `chat` (`/status`, `/peers`, `/tail`, group broadcast).
+
+---
+
+## Phase 14: 2-Hop DM-Only Remote Admin RPCs, Peer Pinning (`[PIN]`) & Zero-Knowledge Opaque Bridge (`RFC-0005 §3, §5`)
+
+1. **Non-Evictable Peer Pinning (`KeyStore::promote_to_pinned`, `KENC` `peers.bin`):**
+   - Upgraded `KeyStore::restore_pinned` / `promote_to_pinned` in `kestrel-core` and `load_keystore` in `kestrel-node` to preserve `(last_beacon_epoch, last_beacon_seq)` across promotion and reboot.
+   - Added `pin <16hex>` (serial & encrypted `@KS` companion) and gold **`[PIN]`** badges on `T-Display-P4` and `T-Deck` `PEERS` screens, visually verified via lossless `fb_snap` (`p4_p14_peers_pin.png`, `tdeck_p14_peers_pin.png`) with zero MIPI-DSI underruns (`hi0=0x0 hi1=0x0 brg_raw=0x0 vid_mode=0xb702 vid_hline=1227`).
+2. **2-Hop DM-Only Remote Administration (`AdminController`, `app_port = 4`, `RFC-0005 §3`):**
+   - Wired constant-time `AdminController` (DM-only enforcement, 16-byte 1-use 60s hardware-TRNG challenges, `GetStatus`, `RequestChallenge`, `SetRole`, `RotateKeys`, `FactoryReset`, `StageOta`) into `kestrel-bench-app` with `1,350 ms` half-duplex reply spacing past backbone ACK relays.
+   - **Live 2-Hop RF Proof (`P4 -> T-Deck backbone -> T3-S3` with `relayed on`, `SAS = 006555`):**
+     - Unauthorized `admin_status` → denied (`[KESTREL ADMIN_DENY] err=Unauthorized`).
+     - Post-`admin_allow`: `admin_status` → executed on `T3-S3` (`hops=1`) and returned encrypted DM `ADMIN_OK t3-s3 ...` to `P4`.
+     - Destructive `admin_rekey` without challenge → denied (`err=InvalidChallenge`).
+     - `admin_chal` → `T3-S3` issued 16-byte TRNG nonce over DM → `admin_rekey` executed (`op=RotateKeys rotated=true`, saved to `KENC` `groups.bin`) and replied `ADMIN_OK rotated=true` → immediate replay of the same challenge nonce rejected (`err=InvalidChallenge`).
+3. **Zero-Knowledge Opaque Bridge Gateway (`OpaqueBridge`, `kestrel-cli bridge`, `RFC-0005 §5`):**
+   - Wired `bridge <on|off>`, `group_bridge <text>` (`ok_to_bridge = true`), `@KS BR_UP <hex>` uplink, and `@KS BR_DN <hex>` downlink into `kestrel-bench-app`, plus the key-less `kestrel-cli bridge <port_a> <port_b> [duration_secs]` host daemon.
+   - **Live Hardware Proof:** Non-consented `group` (`ok_to_bridge = false`) emitted zero `@KS BR_UP`; consented `group_bridge` emitted raw opaque ciphertext `@KS BR_UP`; downlink `@KS BR_DN` enforced `hop_limit=2` and `TRANSIT_VIA_BRIDGE (0x01)` with zero loop bounce and rejected broker echo with `err=OwnUplinkEcho`.

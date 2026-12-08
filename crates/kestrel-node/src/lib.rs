@@ -536,7 +536,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             let ep = u16::from_le_bytes(ep_b);
             let seq = u32::from_le_bytes(seq_b);
             let res = if (flags & 1) != 0 {
-                self.keystore.pin_peer(node_id, ed_pub, x_pub)
+                self.keystore
+                    .restore_pinned(node_id, ed_pub, x_pub, ep, seq)
             } else {
                 self.keystore
                     .restore_observed(node_id, ed_pub, x_pub, ep, seq)

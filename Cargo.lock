@@ -201,6 +201,7 @@ dependencies = [
  "kestrel-core",
  "kestrel-hal",
  "kestrel-hal-std",
+ "kestrel-node",
  "libc",
 ]
 

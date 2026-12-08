@@ -15,6 +15,7 @@ workspace = true
 kestrel-core = { version = "0.1.0", path = "../kestrel-core" }
 kestrel-hal = { version = "0.1.0", path = "../kestrel-hal" }
 kestrel-hal-std = { version = "0.1.0", path = "../kestrel-hal-std" }
+kestrel-node = { version = "0.1.0", path = "../kestrel-node" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

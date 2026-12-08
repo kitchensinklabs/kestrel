@@ -624,7 +624,13 @@ pub mod tft {
                     let mut row = LineBuf::<24>::new();
                     let pfx = if is_sel { ">" } else { " " };
                     if let Some(sas) = p.dm_sas {
-                        let _ = write!(row, "{}{} SAS:{:06}", pfx, id8, sas);
+                        if p.pinned {
+                            let _ = write!(row, "{}{} {:06} PIN", pfx, id8, sas);
+                        } else {
+                            let _ = write!(row, "{}{} SAS:{:06}", pfx, id8, sas);
+                        }
+                    } else if p.pinned {
+                        let _ = write!(row, "{}{} EP:{} [PIN]", pfx, id8, p.epoch);
                     } else if p.next_hop != 0 {
                         let _ = write!(row, "{}{} NH:{:04X}", pfx, id8, p.next_hop);
                     } else {
@@ -636,6 +642,8 @@ pub mod tft {
                         } else {
                             COL_GOLD
                         }
+                    } else if p.pinned {
+                        COL_GOLD
                     } else if p.dm_ready {
                         COL_GREEN
                     } else {

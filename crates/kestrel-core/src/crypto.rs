@@ -717,11 +717,25 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
     }
 
     /// Explicitly pin a peer (out-of-band / QR / SAS verified). Non-evictable.
+    /// Pin a peer explicitly (from out-of-band SAS/QR verification) with initial epoch/seq 0.
     pub fn pin_peer(
         &mut self,
         node_id: [u8; 8],
         ed_pub: [u8; 32],
         x_pub: [u8; 32],
+    ) -> Result<(), KeyStoreError> {
+        self.restore_pinned(node_id, ed_pub, x_pub, 0, 0)
+    }
+
+    /// Restore or pin a verified peer into the non-evictable `Pinned` partition while preserving
+    /// its last verified `(last_beacon_epoch, last_beacon_seq)` freshness markers (`RFC-0003 §2.3`).
+    pub fn restore_pinned(
+        &mut self,
+        node_id: [u8; 8],
+        ed_pub: [u8; 32],
+        x_pub: [u8; 32],
+        last_beacon_epoch: u16,
+        last_beacon_seq: u32,
     ) -> Result<(), KeyStoreError> {
         if derive_node_id(&ed_pub).map_err(|_| KeyStoreError::NodeIdMismatch)? != node_id {
             return Err(KeyStoreError::NodeIdMismatch);
@@ -731,14 +745,31 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
         }
         self.check_duplicate_keys(node_id, &ed_pub, &x_pub)?;
 
-        for slot in self.pinned.iter().flatten() {
+        for slot in self.pinned.iter_mut().flatten() {
             if slot.node_id == node_id {
                 if slot.ed_pub != ed_pub || slot.x_pub != x_pub {
                     return Err(KeyStoreError::KeyConflict);
                 }
+                if (last_beacon_epoch, last_beacon_seq)
+                    > (slot.last_beacon_epoch, slot.last_beacon_seq)
+                {
+                    slot.last_beacon_epoch = last_beacon_epoch;
+                    slot.last_beacon_seq = last_beacon_seq;
+                }
                 return Ok(());
             }
         }
+
+        // Preserve observed epoch/seq if upgrading an already-observed peer.
+        let (ep, seq) = self
+            .get(&node_id)
+            .map_or((last_beacon_epoch, last_beacon_seq), |r| {
+                if (r.last_beacon_epoch, r.last_beacon_seq) > (last_beacon_epoch, last_beacon_seq) {
+                    (r.last_beacon_epoch, r.last_beacon_seq)
+                } else {
+                    (last_beacon_epoch, last_beacon_seq)
+                }
+            });
 
         // Remove from observed if present
         self.remove_observed(node_id);
@@ -750,13 +781,33 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
                     ed_pub,
                     x_pub,
                     pinned: true,
-                    last_beacon_epoch: 0,
-                    last_beacon_seq: 0,
+                    last_beacon_epoch: ep,
+                    last_beacon_seq: seq,
                 });
                 return Ok(());
             }
         }
         Err(KeyStoreError::PinnedStoreFull)
+    }
+
+    /// Upgrade an existing verified `Observed` peer into the non-evictable `Pinned` partition
+    /// (e.g., after out-of-band 6-digit SAS confirmation). Returns `Ok(true)` if promoted/pinned,
+    /// `Ok(false)` if `node_id` is not in the keystore yet.
+    pub fn promote_to_pinned(&mut self, node_id: [u8; 8]) -> Result<bool, KeyStoreError> {
+        let Some(rec) = self.get(&node_id).copied() else {
+            return Ok(false);
+        };
+        if rec.pinned {
+            return Ok(true);
+        }
+        self.restore_pinned(
+            rec.node_id,
+            rec.ed_pub,
+            rec.x_pub,
+            rec.last_beacon_epoch,
+            rec.last_beacon_seq,
+        )?;
+        Ok(true)
     }
 
     fn remove_observed(&mut self, node_id: [u8; 8]) {

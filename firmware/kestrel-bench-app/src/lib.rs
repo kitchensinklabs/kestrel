@@ -21,6 +21,10 @@ use kestrel_core::ota::{verify_ota_manifest, MAX_OTA_MANIFEST_LEN};
 use kestrel_core::routing::{NodeRole, RelaySeenRing};
 use kestrel_core::wire::{FrameHeader, FrameType, HEADER_LEN, LORA_MAX_FRAME_LEN};
 use kestrel_hal::{CryptoRng, LoRaConfig, MonotonicClock, PacketRadio, RadioError, StorageError};
+use kestrel_node::admin::{
+    encode_admin_command, AdminCommand, AdminController, AuthorizedAdminAction, APP_PORT_ADMIN,
+};
+use kestrel_node::bridge::{OpaqueBridge, DEFAULT_BRIDGE_MAX_HOPS};
 use kestrel_node::{KestrelNode, RxEvent};
 use kestrel_radio_sx126x::{Sx126xBus, Sx126xHardwareConfig, Sx126xRadio};
 
@@ -303,6 +307,10 @@ pub struct BenchApp<
     last_hs_epoch: u16,
     last_hs_seq: u32,
     peer_chain_epochs: [([u8; 8], u16); 16],
+    admin_gate: AdminController<4, 2>,
+    last_admin_challenge: Option<([u8; 8], [u8; 16])>,
+    bridge: OpaqueBridge<32>,
+    bridge_enabled: bool,
     display_dirty: bool,
     last_display_ms: u64,
 }
@@ -615,6 +623,10 @@ impl<
             last_hs_epoch: 0,
             last_hs_seq: 0,
             peer_chain_epochs,
+            admin_gate: AdminController::new(true, 0x4B53_0001, 13),
+            last_admin_challenge: None,
+            bridge: OpaqueBridge::new(DEFAULT_BRIDGE_MAX_HOPS, 32, 10_000),
+            bridge_enabled: false,
             display_dirty: true,
             last_display_ms: 0,
         };
@@ -1288,32 +1300,51 @@ impl<
                 );
             }
             RxEvent::DmDelivered {
-                src_id: _,
+                src_id,
                 plaintext_len,
             } => {
-                let text = extract_text_from_cbor(pt_out.get(..plaintext_len).unwrap_or(&[]));
-                self.set_headline(if hops_taken > 0 {
-                    "DM RX (RELAYED)"
+                let pt = pt_out.get(..plaintext_len).unwrap_or(&[]);
+                if is_admin_cbor(pt) {
+                    self.handle_admin_dm(
+                        &report.event,
+                        pt,
+                        src_str,
+                        hops_taken,
+                        rssi_dbm,
+                        snr_db,
+                        now,
+                    );
                 } else {
-                    "DM RX (DIRECT)"
-                });
-                self.set_last_msg(text);
-                let src4 = [
-                    src_hex[0].to_ascii_uppercase(),
-                    src_hex[1].to_ascii_uppercase(),
-                    src_hex[2].to_ascii_uppercase(),
-                    src_hex[3].to_ascii_uppercase(),
-                ];
-                self.push_chat(*b"DM  ", src4, text);
-                let _ = writeln!(
-                    ConsoleWriter(&mut self.console),
-                    "[KESTREL DM_RX] from={} hops={} rssi={} snr={:.2} text={}",
-                    src_str,
-                    hops_taken,
-                    rssi_dbm,
-                    snr_db,
-                    text
-                );
+                    let text = extract_text_from_cbor(pt);
+                    if let Some(chal_hex) = text.strip_prefix("ADMIN_CHAL ") {
+                        let mut chal = [0u8; 16];
+                        if decode_hex(chal_hex.trim(), &mut chal) == Some(16) {
+                            self.last_admin_challenge = Some((src_id, chal));
+                        }
+                    }
+                    self.set_headline(if hops_taken > 0 {
+                        "DM RX (RELAYED)"
+                    } else {
+                        "DM RX (DIRECT)"
+                    });
+                    self.set_last_msg(text);
+                    let src4 = [
+                        src_hex[0].to_ascii_uppercase(),
+                        src_hex[1].to_ascii_uppercase(),
+                        src_hex[2].to_ascii_uppercase(),
+                        src_hex[3].to_ascii_uppercase(),
+                    ];
+                    self.push_chat(*b"DM  ", src4, text);
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL DM_RX] from={} hops={} rssi={} snr={:.2} text={}",
+                        src_str,
+                        hops_taken,
+                        rssi_dbm,
+                        snr_db,
+                        text
+                    );
+                }
             }
             RxEvent::SenderKeyInstalled {
                 group_idx,
@@ -1464,6 +1495,12 @@ impl<
                 );
                 self.enqueue_tx(rf, now.saturating_add(slot_ms + jitter), relay_tag);
             }
+        }
+
+        // RFC-0005 §5: Offer consented frames (`ok_to_bridge == true`, not already `VIA_BRIDGE`)
+        // to the zero-knowledge opaque bridge uplink without decrypting or modifying payload bytes.
+        if self.bridge_enabled {
+            self.maybe_emit_bridge_uplink(frame);
         }
     }
 
@@ -1846,6 +1883,33 @@ impl<
                     "ota_check" => {
                         self.handle_companion_ota_check(arg, &mut reply_buf);
                     }
+                    "pin" => {
+                        if let Some(pid) = parse_hex_8(arg) {
+                            match self.node.keystore_mut().promote_to_pinned(pid) {
+                                Ok(true) => {
+                                    let saved = if self.storage_ok {
+                                        self.node.save_keystore(&mut self.storage).is_ok()
+                                    } else {
+                                        false
+                                    };
+                                    self.display_dirty = true;
+                                    let _ = write!(
+                                        reply_buf,
+                                        "ok pinned peer={} persisted={}",
+                                        arg, saved
+                                    );
+                                }
+                                Ok(false) => {
+                                    let _ = write!(reply_buf, "err peer_not_found");
+                                }
+                                Err(e) => {
+                                    let _ = write!(reply_buf, "err pin_failed={:?}", e);
+                                }
+                            }
+                        } else {
+                            let _ = write!(reply_buf, "err usage_pin_16hex");
+                        }
+                    }
                     _ => {
                         let _ = write!(reply_buf, "err unknown_companion_cmd");
                     }
@@ -1879,7 +1943,11 @@ impl<
             return;
         }
         if let Some(ks_rest) = line.strip_prefix("@KS ") {
-            self.handle_companion_line(ks_rest, now);
+            if let Some(br_hex) = ks_rest.strip_prefix("BR_DN ") {
+                self.handle_bridge_downlink(br_hex.trim(), now);
+            } else {
+                self.handle_companion_line(ks_rest, now);
+            }
             return;
         }
         let (cmd, rest) = split_first_word(line);
@@ -2104,6 +2172,150 @@ impl<
                     "[KESTREL GROUPS_SAVE] persisted={}",
                     ok
                 );
+            }
+            "pin" => {
+                let Some(pid) = parse_hex_8(rest) else {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] usage: pin <peer16hex>"
+                    );
+                    return;
+                };
+                match self.node.keystore_mut().promote_to_pinned(pid) {
+                    Ok(true) => {
+                        let saved = if self.storage_ok {
+                            self.node.save_keystore(&mut self.storage).is_ok()
+                        } else {
+                            false
+                        };
+                        self.set_headline("PEER PINNED");
+                        self.set_last_msg(rest);
+                        self.flush_display(now);
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL PIN] peer={} pinned=true persisted={}",
+                            rest,
+                            saved
+                        );
+                    }
+                    Ok(false) => {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL ERR] pin peer_not_found={}",
+                            rest
+                        );
+                    }
+                    Err(e) => {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL ERR] pin={:?}",
+                            e
+                        );
+                    }
+                }
+            }
+            "admin_allow" => {
+                let Some(pid) = parse_hex_8(rest) else {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] usage: admin_allow <peer16hex>"
+                    );
+                    return;
+                };
+                let Some(peer) = self.node.keystore().get(&pid).copied() else {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] admin_allow peer_not_in_keystore"
+                    );
+                    return;
+                };
+                let _ = self.node.keystore_mut().promote_to_pinned(pid);
+                if self.storage_ok {
+                    let _ = self.node.save_keystore(&mut self.storage);
+                }
+                let ok = self.admin_gate.add_admin_pubkey(peer.ed_pub, false).is_ok();
+                self.flush_display(now);
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL ADMIN_ALLOW] peer={} ok={}",
+                    rest,
+                    ok
+                );
+            }
+            "admin_status" => {
+                if let Some(pid) = parse_hex_8(rest) {
+                    self.send_admin_dm_cmd(pid, AdminCommand::GetStatus, now);
+                }
+            }
+            "admin_chal" => {
+                if let Some(pid) = parse_hex_8(rest) {
+                    self.send_admin_dm_cmd(pid, AdminCommand::RequestChallenge, now);
+                }
+            }
+            "admin_role" => {
+                let (peer_hex, r_str) = split_first_word(rest);
+                let role = match r_str {
+                    "leaf" => Some(NodeRole::Leaf),
+                    "client" => Some(NodeRole::Client),
+                    "backbone" => Some(NodeRole::RouterBackbone),
+                    "fill" => Some(NodeRole::RouterFill),
+                    _ => None,
+                };
+                if let (Some(pid), Some(r)) = (parse_hex_8(peer_hex), role) {
+                    self.send_admin_dm_cmd(pid, AdminCommand::SetRole(r), now);
+                }
+            }
+            "admin_rekey" => {
+                if let Some(pid) = parse_hex_8(rest) {
+                    let challenge = match self.last_admin_challenge {
+                        Some((p, c)) if p == pid => c,
+                        _ => [0u8; 16],
+                    };
+                    self.send_admin_dm_cmd(pid, AdminCommand::RotateKeys { challenge }, now);
+                }
+            }
+            "bridge" => {
+                let en = rest == "on" || rest == "1" || rest == "true";
+                self.bridge_enabled = en;
+                self.node.set_bridge_uplink_enabled(en);
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL BRIDGE] enabled={}",
+                    self.bridge_enabled
+                );
+            }
+            "group_bridge" => {
+                let mut cbor = [0u8; 128];
+                let Ok(cbor_len) = encode_text_cbor(1, rest, &mut cbor) else {
+                    return;
+                };
+                let mut frame = [0u8; LORA_MAX_FRAME_LEN];
+                match self.node.send_group(
+                    0,
+                    cbor.get(..cbor_len).unwrap_or(&[]),
+                    3,
+                    true, // immutable ok_to_bridge = true consent!
+                    &mut frame,
+                ) {
+                    Ok(n) => {
+                        if let Some(f) = frame.get(..n) {
+                            self.enqueue_tx(f, now, "GROUP_BRIDGE");
+                            if self.bridge_enabled {
+                                self.maybe_emit_bridge_uplink(f);
+                            }
+                            self.set_headline("GROUP TX (BRIDGE)");
+                            self.set_last_msg(rest);
+                            self.push_chat(*b"TX  ", *b"SELF", rest);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL ERR] send_group_bridge={:?}",
+                            e
+                        );
+                    }
+                }
             }
             "target" => {
                 if rest.is_empty() || rest == "next" {
@@ -2355,6 +2567,303 @@ impl<
             }
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_admin_dm(
+        &mut self,
+        event: &RxEvent,
+        pt: &[u8],
+        src_str: &str,
+        hops_taken: u8,
+        rssi_dbm: i16,
+        snr_db: f32,
+        now: u64,
+    ) {
+        match self
+            .admin_gate
+            .authorize_rx(event, pt, self.node.keystore(), &mut self.rng, now)
+        {
+            Ok(AuthorizedAdminAction::GetStatus { admin_id }) => {
+                let mut reply = FixedStr::<96>::new();
+                let peers = self.node.keystore().pinned_iter().count()
+                    + self.node.keystore().observed_iter().count();
+                let _ = write!(
+                    reply,
+                    "ADMIN_OK {} ep={} role={} p={} tx={} rx={}",
+                    self.board_name,
+                    self.node.epoch(),
+                    role_name(self.node.role()),
+                    peers,
+                    self.radio.tx_count(),
+                    self.radio.rx_count()
+                );
+                self.send_dm_reply_delayed(
+                    admin_id,
+                    reply.as_str(),
+                    now.saturating_add(1_350),
+                    now,
+                );
+                self.set_headline("ADMIN STATUS RX");
+                self.set_last_msg(src_str);
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL ADMIN_EXEC] from={} op=GetStatus hops={} rssi={} snr={:.2}",
+                    src_str,
+                    hops_taken,
+                    rssi_dbm,
+                    snr_db
+                );
+            }
+            Ok(AuthorizedAdminAction::ChallengeIssued {
+                admin_id,
+                challenge,
+            }) => {
+                let mut chex = [0u8; 32];
+                let mut reply = FixedStr::<64>::new();
+                if encode_hex(&challenge, &mut chex) == Some(32) {
+                    let cs = core::str::from_utf8(&chex).unwrap_or("");
+                    let _ = write!(reply, "ADMIN_CHAL {}", cs);
+                    self.send_dm_reply_delayed(
+                        admin_id,
+                        reply.as_str(),
+                        now.saturating_add(1_350),
+                        now,
+                    );
+                }
+                self.set_headline("ADMIN CHAL TX");
+                self.set_last_msg(src_str);
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL ADMIN_EXEC] from={} op=RequestChallenge hops={} rssi={} snr={:.2}",
+                    src_str,
+                    hops_taken,
+                    rssi_dbm,
+                    snr_db
+                );
+            }
+            Ok(AuthorizedAdminAction::SetRole { admin_id, role }) => {
+                self.node.set_role(role);
+                if self.storage_ok {
+                    let code = match role {
+                        NodeRole::Leaf => 0u8,
+                        NodeRole::Client => 1u8,
+                        NodeRole::RouterBackbone => 2u8,
+                        NodeRole::RouterFill => 3u8,
+                    };
+                    let _ = self.storage.write(ROLE_STORAGE_KEY, &[code]);
+                }
+                let mut reply = FixedStr::<48>::new();
+                let _ = write!(reply, "ADMIN_OK role={}", role_name(role));
+                self.send_dm_reply_delayed(
+                    admin_id,
+                    reply.as_str(),
+                    now.saturating_add(1_350),
+                    now,
+                );
+                self.set_headline("ADMIN SET_ROLE");
+                self.set_last_msg(role_name(role));
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL ADMIN_EXEC] from={} op=SetRole role={} hops={} rssi={} snr={:.2}",
+                    src_str,
+                    role_name(role),
+                    hops_taken,
+                    rssi_dbm,
+                    snr_db
+                );
+            }
+            Ok(AuthorizedAdminAction::RotateKeys { admin_id }) => {
+                let mut new_key = [0u8; 32];
+                let rotated = self.rng.fill_bytes(&mut new_key).is_ok()
+                    && self.node.rotate_own_sender_key(0, new_key).is_ok();
+                new_key.fill(0);
+                if rotated && self.storage_ok {
+                    let _ = self.node.save_groups(&mut self.storage);
+                }
+                let mut reply = FixedStr::<48>::new();
+                let _ = write!(reply, "ADMIN_OK rotated={}", rotated);
+                self.send_dm_reply_delayed(
+                    admin_id,
+                    reply.as_str(),
+                    now.saturating_add(1_350),
+                    now,
+                );
+                self.set_headline("ADMIN REKEY OK");
+                self.set_last_msg(src_str);
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL ADMIN_EXEC] from={} op=RotateKeys rotated={} hops={}",
+                    src_str,
+                    rotated,
+                    hops_taken
+                );
+            }
+            Ok(AuthorizedAdminAction::FactoryReset { admin_id }) => {
+                self.send_dm_reply_delayed(
+                    admin_id,
+                    "ADMIN_OK reset_authorized",
+                    now.saturating_add(1_350),
+                    now,
+                );
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL ADMIN_EXEC] from={} op=FactoryReset",
+                    src_str
+                );
+            }
+            Ok(AuthorizedAdminAction::StageOta { admin_id, manifest }) => {
+                let mut reply = FixedStr::<64>::new();
+                let _ = write!(
+                    reply,
+                    "ADMIN_OK ota_staged ver={}",
+                    manifest.firmware_version
+                );
+                self.send_dm_reply_delayed(
+                    admin_id,
+                    reply.as_str(),
+                    now.saturating_add(1_350),
+                    now,
+                );
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL ADMIN_EXEC] from={} op=StageOta ver={}",
+                    src_str,
+                    manifest.firmware_version
+                );
+            }
+            Err(e) => {
+                self.set_headline("ADMIN DENIED");
+                self.set_last_msg(src_str);
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL ADMIN_DENY] from={} err={:?} hops={}",
+                    src_str,
+                    e,
+                    hops_taken
+                );
+            }
+        }
+    }
+
+    fn send_admin_dm_cmd(&mut self, peer_id: [u8; 8], cmd: AdminCommand<'_>, now: u64) {
+        let mut cbor = [0u8; 160];
+        let Ok(cbor_len) = encode_admin_command(cmd, &mut cbor) else {
+            return;
+        };
+        let mut frame = [0u8; LORA_MAX_FRAME_LEN];
+        match self.node.send_dm_directed(
+            peer_id,
+            cbor.get(..cbor_len).unwrap_or(&[]),
+            3,
+            true,
+            false,
+            None,
+            now,
+            false,
+            &mut frame,
+        ) {
+            Ok(n) => {
+                if let Some(f) = frame.get(..n) {
+                    self.enqueue_tx(f, now, "ADMIN_DM");
+                    self.set_headline("ADMIN DM TX");
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL ERR] admin_dm={:?}",
+                    e
+                );
+            }
+        }
+    }
+
+    fn send_dm_reply_delayed(&mut self, peer_id: [u8; 8], msg: &str, send_at: u64, now: u64) {
+        let mut cbor = [0u8; 160];
+        let Ok(cbor_len) = encode_text_cbor(1, msg, &mut cbor) else {
+            return;
+        };
+        let mut frame = [0u8; LORA_MAX_FRAME_LEN];
+        if let Ok(n) = self.node.send_dm_directed(
+            peer_id,
+            cbor.get(..cbor_len).unwrap_or(&[]),
+            3,
+            false,
+            false,
+            None,
+            now,
+            false,
+            &mut frame,
+        ) {
+            if let Some(f) = frame.get(..n) {
+                self.enqueue_tx(f, send_at, "ADMIN_REPLY");
+            }
+        }
+    }
+
+    fn maybe_emit_bridge_uplink(&mut self, frame: &[u8]) {
+        if self.bridge.prepare_uplink(frame).is_ok() {
+            let mut hex = [0u8; LORA_MAX_FRAME_LEN * 2];
+            if let Some(hlen) = encode_hex(frame, &mut hex) {
+                if let Ok(s) = core::str::from_utf8(hex.get(..hlen).unwrap_or(&[])) {
+                    let _ = writeln!(ConsoleWriter(&mut self.console), "@KS BR_UP {}", s);
+                }
+            }
+        }
+    }
+
+    fn handle_bridge_downlink(&mut self, hex_str: &str, now: u64) {
+        let mut raw = [0u8; LORA_MAX_FRAME_LEN];
+        let Some(raw_len) = decode_hex(hex_str, &mut raw) else {
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL BRIDGE_DN] ok=false err=InvalidHex"
+            );
+            return;
+        };
+        let mut dl = [0u8; LORA_MAX_FRAME_LEN];
+        match self
+            .bridge
+            .prepare_downlink(raw.get(..raw_len).unwrap_or(&[]), now, &mut dl)
+        {
+            Ok(dl_len) => {
+                if let Some(f) = dl.get(..dl_len) {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL BRIDGE_DN] ok=true len={} hop_limit={} flags=0x{:02x}",
+                        dl_len,
+                        f.first().copied().unwrap_or(0),
+                        f.get(1).copied().unwrap_or(0)
+                    );
+                    self.enqueue_tx(f, now, "BRIDGE_DN");
+                    // Also process locally so this gateway verifies E2E AAD + Ed25519 signature
+                    // (`TRANSIT_VIA_BRIDGE` is now set, preventing any uplink bounce!).
+                    self.handle_rx_frame(f, 0, 12.0, now);
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL BRIDGE_DN] ok=false err={:?}",
+                    e
+                );
+            }
+        }
+    }
+}
+
+fn is_admin_cbor(buf: &[u8]) -> bool {
+    let Some(&head) = buf.first() else {
+        return false;
+    };
+    if (head >> 5) != 5 {
+        return false;
+    }
+    let Some(rest) = buf.get(1..) else {
+        return false;
+    };
+    let mut r = CborReader::new(rest);
+    matches!((r.read_uint(), r.read_uint()), (Ok(0), Ok(APP_PORT_ADMIN)))
 }
 
 fn parse_u32_auto(s: &str) -> Option<u32> {

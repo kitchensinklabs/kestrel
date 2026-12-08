@@ -1630,3 +1630,60 @@ fn phase13_kenc_persisted_rekeyed_group_survives_reboot() {
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);
 }
+
+#[test]
+fn phase14_pin_upgrade_preserves_epoch_and_survives_kenc_reboot() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("kestrel_p14_pin_{stamp}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = KencFileStorage::open(&dir, [0x5E; 32]).unwrap();
+
+    let alice_id = make_id("p14-alice");
+    let bob_id = make_id("p14-bob");
+    let mut alice = KestrelNode::<16, 8, 2>::new(alice_id, NodeRole::Client, 7, 1000).unwrap();
+    let mut bob =
+        KestrelNode::<16, 8, 2>::boot_with_storage(bob_id, NodeRole::Client, 1000, &mut store)
+            .unwrap();
+
+    let mut frame = [0u8; 255];
+    let mut pt = [0u8; 255];
+    let mut ack = [0u8; 255];
+    let mut rly = [0u8; 255];
+    let nb = alice.send_beacon(&[], 3, false, &mut frame).unwrap();
+    assert!(matches!(
+        bob.on_rx_frame(&frame[..nb], 9.0, 100, &mut pt, &mut ack, &mut rly)
+            .event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+
+    // Promote observed Alice -> Pinned; verify pinned=true AND epoch=7 preserved!
+    assert_eq!(
+        bob.keystore_mut()
+            .promote_to_pinned(*alice.identity().node_id()),
+        Ok(true)
+    );
+    let pinned_rec = bob.keystore().get(alice.identity().node_id()).unwrap();
+    assert!(pinned_rec.pinned);
+    assert_eq!(pinned_rec.last_beacon_epoch, 7);
+    bob.save_keystore(&mut store).unwrap();
+    drop(bob);
+
+    // Cold reboot Bob -> Alice MUST still be pinned with epoch=7 intact!
+    let bob2 = KestrelNode::<16, 8, 2>::boot_with_storage(
+        make_id("p14-bob"),
+        NodeRole::Client,
+        1000,
+        &mut store,
+    )
+    .unwrap();
+    let restored = bob2.keystore().get(alice.identity().node_id()).unwrap();
+    assert!(restored.pinned);
+    assert_eq!(restored.last_beacon_epoch, 7);
+    assert_eq!(bob2.keystore().pinned_iter().count(), 1);
+    assert_eq!(bob2.keystore().observed_iter().count(), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

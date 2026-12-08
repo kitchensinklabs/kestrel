@@ -8,9 +8,10 @@
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
+use std::time::{Duration, Instant};
 
 use kestrel_core::companion::{CompanionHandshake, CompanionSession};
 use kestrel_core::crypto::{blake2s_256, NodeIdentity};
@@ -18,8 +19,10 @@ use kestrel_core::ota::{
     encode_ota_manifest, sign_ota_manifest, verify_ota_image, verify_ota_manifest, OtaManifest,
     MAX_OTA_MANIFEST_LEN,
 };
+use kestrel_core::wire::LORA_MAX_FRAME_LEN;
 use kestrel_hal::CryptoRng;
 use kestrel_hal_std::OsCryptoRng;
+use kestrel_node::bridge::{BridgeError, OpaqueBridge, DEFAULT_BRIDGE_MAX_HOPS};
 
 /// Encode bytes as lowercase hex string.
 fn encode_hex(bytes: &[u8]) -> String {
@@ -300,6 +303,8 @@ fn run_interactive_chat<R: BufRead, W: Write>(
             "beacon".to_string()
         } else if let Some(rest) = trimmed.strip_prefix("/pair ") {
             format!("dm_init {}", rest.trim())
+        } else if let Some(rest) = trimmed.strip_prefix("/pin ") {
+            format!("pin {}", rest.trim())
         } else if let Some(rest) = trimmed.strip_prefix("/dm ") {
             format!("dm {}", rest.trim())
         } else {
@@ -351,10 +356,165 @@ fn print_usage() {
     eprintln!(
         "Usage:\n  \
          kestrel-cli --port <serial_dev> [--key <path>] [--yes] <pair | status | chat | cmd <args...> | ota-check <pub_hex_64> <board_id> <min_sec_ver> <manifest>>\n  \
+         kestrel-cli bridge <port_a> <port_b> [duration_secs]\n  \
          kestrel-cli ota-keygen <seed_out_path>\n  \
          kestrel-cli ota-sign <seed_path> <board_id_u32> <fw_version> <sec_ver_u32> <image_path> <manifest_out>\n  \
          kestrel-cli ota-verify <pub_hex_64> <board_id_u32> <min_sec_ver_u32> <manifest_path> <image_path>"
     );
+}
+
+fn configure_serial_port_fast(port: &str) -> Result<(), String> {
+    let status = Command::new("stty")
+        .args([
+            "-F", port, "115200", "cs8", "-cstopb", "-parenb", "raw", "-echo", "-hupcl", "min",
+            "0", "time", "0",
+        ])
+        .status()
+        .map_err(|e| format!("failed to invoke stty: {e}"))?;
+    if !status.success() {
+        return Err(format!("stty failed for {port}"));
+    }
+    Ok(())
+}
+
+/// Pure zero-knowledge opaque bridge relay transform between two islands (`RFC-0005 §5`).
+fn bridge_relay_frame(
+    src_bridge: &mut OpaqueBridge<64>,
+    dst_bridge: &mut OpaqueBridge<64>,
+    raw_frame: &[u8],
+    now_ms: u64,
+    out: &mut [u8; LORA_MAX_FRAME_LEN],
+) -> Result<usize, BridgeError> {
+    src_bridge.prepare_uplink(raw_frame)?;
+    dst_bridge.prepare_downlink(raw_frame, now_ms, out)
+}
+
+fn poll_serial_lines(file: &mut File, acc: &mut String, lines_out: &mut Vec<String>) {
+    let mut tmp = [0u8; 512];
+    if let Ok(n) = file.read(&mut tmp) {
+        if n > 0 {
+            if let Some(chunk) = tmp.get(..n) {
+                acc.push_str(&String::from_utf8_lossy(chunk));
+                while let Some(pos) = acc.find('\n') {
+                    let line = acc.get(..pos).unwrap_or("").trim().to_string();
+                    acc.drain(..=pos);
+                    if !line.is_empty() {
+                        lines_out.push(line);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn forward_bridge_lines(
+    label: &str,
+    lines: &[String],
+    src_br: &mut OpaqueBridge<64>,
+    dst_br: &mut OpaqueBridge<64>,
+    dst_file: &mut File,
+    now_ms: u64,
+) -> (u64, u64) {
+    let mut forwarded = 0u64;
+    let mut dropped = 0u64;
+    for line in lines {
+        if let Some(hex) = line.strip_prefix("@KS BR_UP ") {
+            if let Ok(raw) = decode_hex(hex) {
+                let mut dl = [0u8; LORA_MAX_FRAME_LEN];
+                match bridge_relay_frame(src_br, dst_br, &raw, now_ms, &mut dl) {
+                    Ok(n) => {
+                        if let Some(f) = dl.get(..n) {
+                            let _ = writeln!(dst_file, "@KS BR_DN {}", encode_hex(f))
+                                .and_then(|()| dst_file.flush());
+                            forwarded += 1;
+                            println!(
+                                "[kestrel-bridge] {label} forwarded len={n} hop_limit={} flags=0x{:02x}",
+                                f.first().copied().unwrap_or(0),
+                                f.get(1).copied().unwrap_or(0)
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        dropped += 1;
+                        println!("[kestrel-bridge] {label} dropped err={e:?}");
+                    }
+                }
+            }
+        }
+    }
+    (forwarded, dropped)
+}
+
+fn run_bridge_daemon(rest: &[String]) -> Result<(), String> {
+    let usage = || "usage: kestrel-cli bridge <port_a> <port_b> [duration_secs]".to_string();
+    let port_a = rest.first().ok_or_else(usage)?;
+    let port_b = rest.get(1).ok_or_else(usage)?;
+    let max_secs: Option<u64> = match rest.get(2) {
+        Some(s) => Some(
+            s.parse::<u64>()
+                .map_err(|_| "invalid duration_secs".to_string())?,
+        ),
+        None => None,
+    };
+
+    let mut fa = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(port_a)
+        .map_err(|e| format!("open {port_a}: {e}"))?;
+    configure_serial_port_fast(port_a)?;
+    clear_dtr_rts(&fa);
+
+    let mut fb = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(port_b)
+        .map_err(|e| format!("open {port_b}: {e}"))?;
+    configure_serial_port_fast(port_b)?;
+    clear_dtr_rts(&fb);
+
+    let _ = write!(fa, "\r\nbridge on\r\n").and_then(|()| fa.flush());
+    let _ = write!(fb, "\r\nbridge on\r\n").and_then(|()| fb.flush());
+    println!(
+        "[kestrel-bridge] UP (zero-knowledge RFC-0005 §5) | A={port_a} <-> B={port_b} | max_hops={DEFAULT_BRIDGE_MAX_HOPS}"
+    );
+
+    let mut br_a = OpaqueBridge::<64>::new(DEFAULT_BRIDGE_MAX_HOPS, 64, 10_000);
+    let mut br_b = OpaqueBridge::<64>::new(DEFAULT_BRIDGE_MAX_HOPS, 64, 10_000);
+    let mut acc_a = String::new();
+    let mut acc_b = String::new();
+    let mut lines_a = Vec::new();
+    let mut lines_b = Vec::new();
+    let start = Instant::now();
+    let mut a_to_b: u64 = 0;
+    let mut b_to_a: u64 = 0;
+    let mut dropped: u64 = 0;
+
+    loop {
+        if let Some(limit) = max_secs {
+            if start.elapsed() >= Duration::from_secs(limit) {
+                break;
+            }
+        }
+        let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        lines_a.clear();
+        lines_b.clear();
+        poll_serial_lines(&mut fa, &mut acc_a, &mut lines_a);
+        poll_serial_lines(&mut fb, &mut acc_b, &mut lines_b);
+        let (sent_ab, drop_ab) =
+            forward_bridge_lines("A->B", &lines_a, &mut br_a, &mut br_b, &mut fb, now_ms);
+        let (sent_ba, drop_ba) =
+            forward_bridge_lines("B->A", &lines_b, &mut br_b, &mut br_a, &mut fa, now_ms);
+        a_to_b += sent_ab;
+        b_to_a += sent_ba;
+        dropped += drop_ab + drop_ba;
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let _ = write!(fa, "bridge off\r\n").and_then(|()| fa.flush());
+    let _ = write!(fb, "bridge off\r\n").and_then(|()| fb.flush());
+    println!("[kestrel-bridge] summary a_to_b={a_to_b} b_to_a={b_to_a} dropped={dropped}");
+    Ok(())
 }
 
 fn run_ota_subcommand(subcmd: &str, rest: &[String]) -> Result<(), String> {
@@ -563,6 +723,9 @@ fn run() -> Result<(), String> {
     }
 
     if let Some(first) = args.get(idx).map(String::as_str) {
+        if first == "bridge" {
+            return run_bridge_daemon(args.get(idx + 1..).unwrap_or(&[]));
+        }
         if matches!(first, "ota-keygen" | "ota-sign" | "ota-verify") {
             return run_ota_subcommand(first, args.get(idx + 1..).unwrap_or(&[]));
         }
@@ -794,5 +957,60 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opaque_bridge_forward_enforces_consent_and_via_bridge_loop_guard() {
+        use kestrel_core::wire::{FrameHeader, FrameType, TRANSIT_VIA_BRIDGE};
+
+        let mut br_a = OpaqueBridge::<64>::new(DEFAULT_BRIDGE_MAX_HOPS, 32, 10_000);
+        let mut br_b = OpaqueBridge::<64>::new(DEFAULT_BRIDGE_MAX_HOPS, 32, 10_000);
+
+        let mut raw_no_consent = [0u8; 40];
+        let hdr_no = FrameHeader {
+            hop_limit: 3,
+            transit_flags: 0,
+            next_hop: 0,
+            relay_id: 0,
+            frame_type: FrameType::GroupData,
+            hop_start: 3,
+            want_ack: false,
+            ok_to_bridge: false,
+            is_broadcast: true,
+            qos_class: 1,
+            src_id: [1u8; 8],
+            dst_tag: [2u8; 4],
+            epoch: 1,
+            seq: 1,
+        };
+        assert!(hdr_no.encode(&mut raw_no_consent).is_ok());
+        let mut out = [0u8; LORA_MAX_FRAME_LEN];
+        assert_eq!(
+            bridge_relay_frame(&mut br_a, &mut br_b, &raw_no_consent, 100, &mut out),
+            Err(BridgeError::NotBridgeable)
+        );
+
+        let mut raw_ok = [0u8; 40];
+        let mut hdr_ok = hdr_no;
+        hdr_ok.ok_to_bridge = true;
+        hdr_ok.seq = 2;
+        assert!(hdr_ok.encode(&mut raw_ok).is_ok());
+        let n = bridge_relay_frame(&mut br_a, &mut br_b, &raw_ok, 100, &mut out).unwrap_or(0);
+        assert_eq!(n, raw_ok.len());
+        assert_eq!(out.first().copied(), Some(DEFAULT_BRIDGE_MAX_HOPS));
+        assert_eq!(out.get(1).copied(), Some(TRANSIT_VIA_BRIDGE));
+
+        // Bouncing the already-bridged frame back MUST be rejected (`AlreadyBridged`)
+        let mut out2 = [0u8; LORA_MAX_FRAME_LEN];
+        assert_eq!(
+            bridge_relay_frame(
+                &mut br_b,
+                &mut br_a,
+                out.get(..n).unwrap_or(&[]),
+                110,
+                &mut out2
+            ),
+            Err(BridgeError::AlreadyBridged)
+        );
     }
 }

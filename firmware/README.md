@@ -63,6 +63,14 @@ espflash flash --chip esp32p4 target/riscv32imafc-unknown-none-elf/release/kestr
 | `save_replay` | Persist `AuthReplayTable` peer `(epoch, seq, bitmap)` windows into `KENC` v1 NOR flash (`RFC-0004 §1`) |
 | `save_peers` | Persist verified `KeyStore` peer identities & epochs (`peers.bin`) into `KENC` v1 NOR flash for zero-wait reboot recovery |
 | `save_groups` | Persist installed Mode A/B groups & rotated sender chains (`groups.bin`) into `KENC` v1 NOR flash |
+| `pin <16hex>` | Promote a verified peer to non-evictable `KeyStore::Pinned` (`[PIN]` badge, persisted in `peers.bin`) |
+| `admin_allow <16hex>` | Authorize a verified peer's Ed25519 key for DM-only remote administration (`RFC-0005 §3`) |
+| `admin_status <16hex>` | Query remote node status over `Noise_IK` DM (`app_port = 4`) |
+| `admin_chal <16hex>` | Request a 16-byte 1-use 60s hardware-TRNG admin challenge nonce over DM |
+| `admin_role <16hex> <role>` | Remotely update forwarding role (`leaf\|client\|backbone\|fill`) over DM |
+| `admin_rekey <16hex>` | Execute challenge-bound remote Mode A group key rotation over DM |
+| `bridge <on\|off>` | Toggle RFC-0005 §5 zero-knowledge opaque bridge (`@KS BR_UP` / `@KS BR_DN`) |
+| `group_bridge <text>` | Broadcast Mode A `GROUP_DATA` with immutable `ok_to_bridge = true` consent flag |
 | `target <none\|next\|16hex>` | Select active handheld messaging target (`GROUP` broadcast vs direct `Noise_IK` DM peer; also controlled via P4 touch / T-Deck trackball Up/Down) |
 | `page <0\|1\|2>` | Switch interactive on-device UI screen (`0 = DASH`, `1 = CHAT`, `2 = PEERS`; also toggled via P4 touch bar or T-Deck trackball Left/Right) |
 | `dsi_stat` | Print live display / MIPI-DSI hardware status registers (`INT_ST0/1`, `BRG::INT_RAW`, `VID_MODE_CFG`, `VID_HLINE`) |
@@ -86,8 +94,11 @@ cargo run -p kestrel-cli -- --port /dev/ttyACM1 status
 # Transmit a Mode A Ed25519-signed LoRa group broadcast over the encrypted companion link
 cargo run -p kestrel-cli -- --port /dev/ttyACM1 cmd group "Hello via Noise_XX!"
 
-# Open an interactive Noise_XX encrypted chat & telemetry session (/peers, /tail, /pair, /dm, group text)
+# Open an interactive Noise_XX encrypted chat & telemetry session (/peers, /tail, /pair, /pin, /dm, group text)
 cargo run -p kestrel-cli -- --port /dev/ttyACM1 chat
+
+# Run a zero-knowledge RFC-0005 §5 opaque bridge between two USB-attached Kestrel boards (holds zero keys)
+cargo run -p kestrel-cli -- bridge /dev/ttyACM0 /dev/ttyACM1
 
 # Generate an Ed25519 OTA release authority key, sign a firmware binary, verify locally, and verify ON-DEVICE over Noise_XX (`RFC-0005 §6`)
 cargo run -p kestrel-cli -- ota-keygen release.key
