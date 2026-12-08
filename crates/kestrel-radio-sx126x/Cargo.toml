@@ -13,4 +13,4 @@ description = "Clean-slate no_std Semtech SX1261/SX1262 LoRa packet radio driver
 workspace = true
 
 [dependencies]
-kestrel-hal = { path = "../kestrel-hal" }
+kestrel-hal = { version = "0.1.0", path = "../kestrel-hal" }

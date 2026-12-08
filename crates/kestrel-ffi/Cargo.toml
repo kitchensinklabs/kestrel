@@ -16,4 +16,4 @@ default = ["std"]
 std = []
 
 [dependencies]
-kestrel-core = { path = "../kestrel-core" }
+kestrel-core = { version = "0.1.0", path = "../kestrel-core" }

@@ -12,5 +12,5 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-kestrel-core = { path = "../kestrel-core" }
-kestrel-hal = { path = "../kestrel-hal" }
+kestrel-core = { version = "0.1.0", path = "../kestrel-core" }
+kestrel-hal = { version = "0.1.0", path = "../kestrel-hal" }

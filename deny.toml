@@ -6,19 +6,17 @@ confidence-threshold = 0.93
 allow = [
     "Apache-2.0",
     "MIT",
-    "BSD-2-Clause",
     "BSD-3-Clause",
-    "ISC",
-    "Zlib",
     "Unicode-3.0",
-    "CC0-1.0",
 ]
 
 [advisories]
 unmaintained = "workspace"
 unsound = "all"
 yanked = "deny"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "Only affects curve25519-dalek AVX-512 backend compiled on nightly; Kestrel builds on stable Rust and embedded ARM/RISC-V/Xtensa targets without AVX-512. Revisit when upgrading ed25519-dalek/x25519-dalek to 3.x." },
+]
 
 [bans]
 multiple-versions = "warn"
