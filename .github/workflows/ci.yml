@@ -76,7 +76,7 @@ jobs:
           sudo apt-get install -y -qq ocaml-nox
           curl -fsSL https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz -o /tmp/proverif.tar.gz
           tar -xzf /tmp/proverif.tar.gz -C /tmp
-          (cd /tmp/proverif2.05 && ./build)
+          (cd /tmp/proverif2.05 && ./build -nointeract)
           /tmp/proverif2.05/proverif formal/kestrel_v1.pv | tee /tmp/proverif.out
           true_count=$(grep -cE "^RESULT .* is true\.$" /tmp/proverif.out)
           echo "ProVerif verified $true_count/5 queries true"
