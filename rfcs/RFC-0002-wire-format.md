@@ -135,7 +135,7 @@ Decrypted application payloads (`GROUP_DATA`, `DM_DATA`) carry a compact **Deter
 
 ```text
 {
-  0: uint,   // app_port (0=Text, 1=Position, 2=Telemetry, 3=SenderKeyDist, 4=Admin, 5=FileChunk, 128..65535=Private)
+  0: uint,   // app_port (0=Text, 1=Position, 2=Telemetry, 3=SenderKeyDist, 4=Admin, 5=FileChunk, 6=GatewayEnvelope, 7=GatewayControl, 128..65535=Private)
   1: bstr / tstr / map, // payload body (schema defined by app_port)
   2: uint,   // OPTIONAL reply_to_seq (when replying to a prior message)
   3: uint,   // OPTIONAL timestamp_sec (UTC Unix seconds, coarse advisory)
@@ -156,3 +156,5 @@ Decrypted application payloads (`GROUP_DATA`, `DM_DATA`) carry a compact **Deter
 - **`app_port = 2` (`Telemetry`):** Key `1` is CBOR map `{ 0: batt_mv (opt uint), 1: uptime_s (opt uint), 2: ch_util_pct (opt uint), 3: tx_util_pct (opt uint) }`.
 - **`app_port = 3` (`SenderKeyDist`, DM-only):** Distributes the sender's ratcheted group Sender Key state over an authenticated forward-secret DM (`RFC-0003 §5`). MUST be rejected if received on `GROUP_DATA`.
 - **`app_port = 4` (`Admin`, DM-only):** Remote administration commands (`RFC-0005 §3`). MUST be rejected if received on `GROUP_DATA` or without an authorized admin identity key.
+- **`app_port = 6` (`GatewayEnvelope`):** Carries external-network payloads with mandatory provenance and non-downgrade `trust_tier` (`RFC-0006 §4.3`).
+- **`app_port = 7` (`GatewayControl`, DM-only):** Piconet gateway capability discovery and admin-challenge-authenticated bridge policy management (`RFC-0006 §4.4`). MUST be rejected if received on `GROUP_DATA`.
