@@ -147,6 +147,48 @@ int main(void) {
                ota_man, sizeof(ota_man), ota_pub, 0x4B535034u, 15u,
                NULL, NULL, NULL) == KESTREL_ERR_CRYPTO);
 
-    printf("KESTREL_C11_FFI_OK: header, cbor, beacon, node_id, kenc, skd, ota, and tamper checks passed\n");
+    /* RFC-0006 KS_PICONET_INFO 40-byte round-trip */
+    const uint8_t pic_nid[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    uint8_t pic_raw[KESTREL_PICONET_INFO_LEN] = {0};
+    uint8_t pic_nid_out[8] = {0};
+    uint16_t pic_roles = 0;
+    uint32_t pic_gw_mask = 0;
+    uint16_t pic_max_len = 0;
+    assert(kestrel_piconet_info_encode(pic_nid, 0x0015u, 0x0000000Au, 512u, pic_raw) == KESTREL_OK);
+    assert(kestrel_piconet_info_decode(
+               pic_raw, sizeof(pic_raw), pic_nid_out, &pic_roles, &pic_gw_mask, &pic_max_len)
+           == KESTREL_OK);
+    assert(memcmp(pic_nid, pic_nid_out, 8) == 0);
+    assert(pic_roles == 0x0015u && pic_gw_mask == 0x0000000Au && pic_max_len == 512u);
+
+    /* RFC-0006 GatewayEnvelope (app_port=6) valid + Axiom G1 forged trust_tier=0 rejection */
+    uint8_t gw_env[98] = {
+        0xA2, 0x00, 0x06, 0x01, 0xAF, 0x00, 0x00, 0x01, 0x01, 0x02, 0x66, 0x65, 0x78, 0x74,
+        0x2D, 0x6C, 0x66, 0x03, 0x00, 0x04, 0x68, 0x6B, 0x73, 0x2D, 0x62, 0x65, 0x6E, 0x63,
+        0x68, 0x05, 0x02, 0x06, 0x44, 0xDE, 0xAD, 0xBE, 0xEF, 0x07, 0x69, 0x61, 0x6C, 0x69,
+        0x63, 0x65, 0x2D, 0x65, 0x78, 0x74, 0x08, 0x48, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+        0x07, 0x08, 0x09, 0x00, 0x0A, 0x00, 0x0B, 0x00, 0x0C, 0x78, 0x19, 0x68, 0x65, 0x6C,
+        0x6C, 0x6F, 0x20, 0x66, 0x72, 0x6F, 0x6D, 0x20, 0x65, 0x78, 0x74, 0x65, 0x72, 0x6E,
+        0x61, 0x6C, 0x20, 0x72, 0x61, 0x64, 0x69, 0x6F, 0x0D, 0x38, 0x4D, 0x0E, 0x18, 0x55
+    };
+    const uint8_t exp_dkey[16] = {
+        0xC2, 0xBF, 0xF1, 0xBA, 0x0E, 0x83, 0x3C, 0x5C,
+        0x4A, 0xC0, 0x1A, 0x0F, 0x8C, 0x8D, 0x72, 0xA6
+    };
+    uint8_t src_fam = 0, dst_fam = 0, tier = 0, bhops = 0, pkind = 0;
+    uint8_t dkey_out[16] = {0};
+    assert(kestrel_gateway_envelope_validate(
+               gw_env, sizeof(gw_env), &src_fam, &dst_fam, &tier, &bhops, &pkind, dkey_out)
+           == KESTREL_OK);
+    assert(src_fam == 1u && dst_fam == 0u && tier == 2u && bhops == 0u && pkind == 0u);
+    assert(memcmp(dkey_out, exp_dkey, 16) == 0);
+
+    /* Mutate trust_tier from 2 -> 0 (byte 30): MUST fail Axiom G1 */
+    gw_env[30] = 0x00;
+    assert(kestrel_gateway_envelope_validate(
+               gw_env, sizeof(gw_env), NULL, NULL, NULL, NULL, NULL, NULL)
+           == KESTREL_ERR_INVALID_WIRE);
+
+    printf("KESTREL_C11_FFI_OK: header, cbor, beacon, node_id, kenc, skd, ota, piconet, gateway, and tamper checks passed\n");
     return 0;
 }

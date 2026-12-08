@@ -11,9 +11,11 @@
 pub mod cbor;
 pub mod companion;
 pub mod crypto;
+pub mod gateway;
 pub mod group;
 pub mod noise;
 pub mod ota;
+pub mod piconet;
 pub mod replay;
 pub mod routing;
 pub mod storage;

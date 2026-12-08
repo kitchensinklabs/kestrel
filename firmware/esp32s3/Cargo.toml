@@ -18,6 +18,17 @@ esp-storage = { version = "0.10", features = ["esp32s3"] }
 esp-bootloader-esp-idf = { version = "0.6", features = ["esp32s3"] }
 esp-backtrace = { version = "0.20", features = ["esp32s3", "panic-handler", "println"] }
 esp-println = { version = "0.18", default-features = false, features = ["esp32s3", "jtag-serial"] }
+esp-alloc = "0.11"
+esp-rtos = { version = "0.4", features = ["esp32s3", "embassy", "esp-radio", "esp-alloc"] }
+esp-radio = { version = "1.0.0-beta.1", features = ["esp32s3", "ble", "unstable"] }
+trouble-host = { version = "0.7", features = ["scan", "default-packet-pool-mtu-251"] }
+bt-hci = "0.9"
+embassy-executor = "0.10"
+embassy-time = "0.5"
+embassy-futures = "0.1"
+embassy-sync = "0.8"
+heapless = "0.9"
+static_cell = "2"
 kestrel-core = { path = "../../crates/kestrel-core" }
 kestrel-hal = { path = "../../crates/kestrel-hal" }
 kestrel-radio-sx126x = { path = "../../crates/kestrel-radio-sx126x" }
@@ -25,6 +36,9 @@ kestrel-bench-app = { path = "../kestrel-bench-app" }
 
 [profile.dev]
 opt-level = "s"
+
+[profile.dev.package.esp-radio]
+opt-level = 3
 
 [profile.release]
 opt-level = "s"

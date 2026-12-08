@@ -82,6 +82,7 @@ fn glyph_5x7(ch: u8) -> [u8; 5] {
         b']' => [0x00, 0x41, 0x41, 0x7F, 0x00],
         b'_' => [0x40, 0x40, 0x40, 0x40, 0x40],
         b'|' => [0x00, 0x00, 0x7F, 0x00, 0x00],
+        b'~' => [0x08, 0x04, 0x08, 0x10, 0x08],
         _ => [0x00, 0x00, 0x00, 0x00, 0x00],
     }
 }
@@ -328,9 +329,10 @@ pub mod oled {
             }
             self.fb.fill(0);
 
-            // Page 0: inverted title bar with persisted boot epoch
+            // Page 0: inverted title bar with persisted boot epoch + BLE status
             let mut l0 = LineBuf::<22>::new();
-            let _ = write!(l0, " KESTREL T3S3 EP:{}", s.epoch);
+            let ble_s = if s.ble_connected { "BLE" } else { "RF " };
+            let _ = write!(l0, " KESTREL {} EP:{}", ble_s, s.epoch);
             self.draw_str_page(0, 0, l0.as_str(), true);
 
             // Page 1: Node ID
@@ -573,9 +575,18 @@ pub mod tft {
                     let txt_s =
                         core::str::from_utf8(entry.text.get(..entry.text_len).unwrap_or(&[]))
                             .unwrap_or("");
-                    let col = if &entry.tag == b"DM  " {
+                    let col = if &entry.tag == b"DM  "
+                        || &entry.tag == b"BDM "
+                        || &entry.tag == b"GW~ "
+                        || &entry.tag == b"GW! "
+                    {
                         COL_GOLD
-                    } else if &entry.tag == b"TX  " || &entry.tag == b"DM> " {
+                    } else if &entry.tag == b"TX  "
+                        || &entry.tag == b"DM> "
+                        || &entry.tag == b"BTX "
+                        || &entry.tag == b"BDM>"
+                        || &entry.tag == b"GW+ "
+                    {
                         COL_GREEN
                     } else {
                         COL_CYAN
@@ -687,12 +698,21 @@ pub mod tft {
             draw_text_2x(c, 14, 63, l2.as_str(), 24, COL_WHITE, COL_CARD);
 
             let mut l3 = LineBuf::<25>::new();
+            let ble_tag = if s.ble_connected { "BLE:UP" } else { "BLE:--" };
             let _ = write!(
                 l3,
-                "906.8M SF{} 0x{:04X} P:{}",
-                s.sf, s.sync_word, s.peer_count
+                "906.8M SF{} P:{} {}",
+                s.sf, s.peer_count, ble_tag
             );
-            draw_text_2x(c, 14, 83, l3.as_str(), 24, COL_MUTED, COL_CARD);
+            draw_text_2x(
+                c,
+                14,
+                83,
+                l3.as_str(),
+                24,
+                if s.ble_connected { COL_CYAN } else { COL_MUTED },
+                COL_CARD,
+            );
 
             draw_card(
                 c,

@@ -188,6 +188,19 @@ impl<'a> CborReader<'a> {
         str::from_utf8(raw).map_err(|_| CborError::InvalidUtf8)
     }
 
+    /// Read a deterministic CBOR map header (`major == 5`), returning the number of key-value pairs.
+    pub fn read_map_len(&mut self) -> Result<usize, CborError> {
+        let (major, count_u64) = self.read_head()?;
+        if major != 5 {
+            return Err(CborError::UnsupportedType);
+        }
+        let count = usize::try_from(count_u64).map_err(|_| CborError::Truncated)?;
+        if count.saturating_mul(2) > self.remaining() {
+            return Err(CborError::Truncated);
+        }
+        Ok(count)
+    }
+
     /// Validate an entire CBOR item recursively (depth, canonical ints, sorted unique uint map keys, UTF-8).
     pub fn validate_item(&mut self, depth: u8) -> Result<(), CborError> {
         if depth > MAX_CBOR_DEPTH {

@@ -90,6 +90,151 @@ pub trait PacketRadio {
     fn try_receive(&mut self, buf: &mut [u8]) -> Result<Option<(usize, RxMeta)>, RadioError>;
 }
 
+/// Physical or logical transport family (`RFC-0006 §2.1`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportKind {
+    /// Sub-GHz / 2.4 GHz LoRa PHY (`255 B` MTU, duty-cycle tracked).
+    LoRa = 0,
+    /// Encrypted Kestrel-over-BLE piconet GATT link (`512 B` MTU, zero LoRa airtime).
+    BlePiconet = 1,
+    /// Wired USB-CDC / UART serial link (`512 B` MTU).
+    UsbSerial = 2,
+    /// CA-pinned TLS over TCP/IP link (`512 B` MTU).
+    TcpTls = 3,
+    /// Untrusted wireless co-processor link (e.g., ESP32-P4 <-> ESP32-C6 HCI/SDIO).
+    CoProcessorHci = 4,
+}
+
+/// Unique local interface handle (`0` = primary LoRa radio, `1..=7` = auxiliary links).
+pub type TransportId = u8;
+
+/// Primary LoRa radio `TransportId`.
+pub const TRANSPORT_ID_LORA: TransportId = 0;
+
+/// Primary BLE piconet `TransportId`.
+pub const TRANSPORT_ID_BLE_PICONET: TransportId = 1;
+
+/// Per-frame receive metadata across heterogeneous transports (`RFC-0006 §2.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkRxMeta {
+    /// Local transport interface that delivered this frame.
+    pub transport_id: TransportId,
+    /// Transport family discriminant.
+    pub kind: TransportKind,
+    /// Optional peer handle hint (e.g., BLE connection slot or `0` if unknown).
+    pub peer_handle_hint: u16,
+    /// Received signal strength in dBm (`0` for wired links).
+    pub rssi_dbm: i16,
+    /// Signal-to-noise ratio in tenths of dB (`0` for non-LoRa links).
+    pub snr_tenths: i16,
+}
+
+/// Multi-transport link error (`RFC-0006 §2.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkError {
+    /// Underlying radio or link medium is busy.
+    Busy,
+    /// Frame exceeds this transport's `max_frame_len()`.
+    FrameTooLarge,
+    /// Target peer is not currently connected on this transport.
+    PeerDisconnected,
+    /// Underlying hardware, HCI, or I/O fault.
+    IoFault,
+}
+
+/// Transport-agnostic Kestrel wire-frame link trait (`RFC-0006 §2.2`).
+pub trait LinkTransport {
+    /// Local interface handle (`0` = primary LoRa).
+    fn transport_id(&self) -> TransportId;
+    /// Physical/logical transport family.
+    fn kind(&self) -> TransportKind;
+    /// Maximum Kestrel wire frame byte length accepted on this link (`255` LoRa, `512` BLE/serial).
+    fn max_frame_len(&self) -> usize;
+    /// Whether transmissions on this transport count against regional RF duty-cycle budgets.
+    fn consumes_rf_duty_cycle(&self) -> bool;
+    /// Non-blocking receive of one complete Kestrel wire frame.
+    fn try_recv(&mut self, out: &mut [u8]) -> Result<Option<(usize, LinkRxMeta)>, LinkError>;
+    /// Transmit one complete Kestrel wire frame, optionally targeting a specific peer handle.
+    fn send(&mut self, peer_hint: Option<u16>, frame: &[u8]) -> Result<(), LinkError>;
+}
+
+/// Zero-overhead adapter exposing any `PacketRadio` as a `LinkTransport` (`LoRa`, `255 B` MTU).
+pub struct LoRaLinkAdapter<R: PacketRadio> {
+    radio: R,
+    transport_id: TransportId,
+}
+
+impl<R: PacketRadio> LoRaLinkAdapter<R> {
+    /// Wrap `radio` as a `LinkTransport` with `transport_id` (typically `TRANSPORT_ID_LORA`).
+    #[must_use]
+    pub const fn new(radio: R, transport_id: TransportId) -> Self {
+        Self {
+            radio,
+            transport_id,
+        }
+    }
+
+    /// Borrow the underlying `PacketRadio`.
+    #[must_use]
+    pub const fn radio(&self) -> &R {
+        &self.radio
+    }
+
+    /// Mutably borrow the underlying `PacketRadio`.
+    pub fn radio_mut(&mut self) -> &mut R {
+        &mut self.radio
+    }
+}
+
+impl<R: PacketRadio> LinkTransport for LoRaLinkAdapter<R> {
+    fn transport_id(&self) -> TransportId {
+        self.transport_id
+    }
+
+    fn kind(&self) -> TransportKind {
+        TransportKind::LoRa
+    }
+
+    fn max_frame_len(&self) -> usize {
+        255
+    }
+
+    fn consumes_rf_duty_cycle(&self) -> bool {
+        true
+    }
+
+    fn try_recv(&mut self, out: &mut [u8]) -> Result<Option<(usize, LinkRxMeta)>, LinkError> {
+        match self.radio.try_receive(out) {
+            Ok(Some((len, rx))) => Ok(Some((
+                len,
+                LinkRxMeta {
+                    transport_id: self.transport_id,
+                    kind: TransportKind::LoRa,
+                    peer_handle_hint: 0,
+                    rssi_dbm: rx.rssi_dbm,
+                    snr_tenths: (rx.snr_db * 10.0) as i16,
+                },
+            ))),
+            Ok(None) => Ok(None),
+            Err(RadioError::ChannelBusy) => Err(LinkError::Busy),
+            Err(RadioError::FrameTooLarge) => Err(LinkError::FrameTooLarge),
+            Err(RadioError::HardwareFault) => Err(LinkError::IoFault),
+        }
+    }
+
+    fn send(&mut self, _peer_hint: Option<u16>, frame: &[u8]) -> Result<(), LinkError> {
+        if frame.len() > 255 {
+            return Err(LinkError::FrameTooLarge);
+        }
+        self.radio.transmit(frame).map_err(|e| match e {
+            RadioError::ChannelBusy => LinkError::Busy,
+            RadioError::FrameTooLarge => LinkError::FrameTooLarge,
+            RadioError::HardwareFault => LinkError::IoFault,
+        })
+    }
+}
+
 /// A/B atomic OTA flash staging trait (`RFC-0005 §6`).
 pub trait OtaFlash {
     /// Erase inactive OTA partition prior to staging a verified manifest's image.

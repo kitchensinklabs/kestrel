@@ -27,6 +27,12 @@ pub const APP_PORT_TELEMETRY: u64 = 2;
 pub const APP_PORT_SENDER_KEY_DIST: u64 = 3;
 /// Core application port: DM-only remote administration (`RFC-0002 §4`).
 pub const APP_PORT_ADMIN: u64 = 4;
+/// Core application port: chunked file transfer (`RFC-0002 §4`).
+pub const APP_PORT_FILE_CHUNK: u64 = 5;
+/// Core application port: external-network `GatewayEnvelope` (`RFC-0006 §4.3`).
+pub const APP_PORT_GATEWAY_ENVELOPE: u64 = 6;
+/// Core application port: DM-only `GatewayControl` (`RFC-0006 §4.4`).
+pub const APP_PORT_GATEWAY_CONTROL: u64 = 7;
 
 /// Cryptographic and authentication error codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

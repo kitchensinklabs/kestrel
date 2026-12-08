@@ -21,6 +21,8 @@ extern "C" {
 #define KESTREL_ERR_ROLLBACK        (-6)
 
 #define KESTREL_LORA_MAX_FRAME_LEN  (255u)
+#define KESTREL_BLE_MAX_FRAME_LEN   (512u)
+#define KESTREL_PICONET_INFO_LEN    (40u)
 #define KESTREL_KENC_OVERHEAD       (34u)
 
 /** Validate a Kestrel v1 LoRa frame header (RFC-0002). */
@@ -120,6 +122,41 @@ int32_t kestrel_decode_sender_key_dist(
     uint16_t *sender_epoch_out,
     uint8_t *chain_key_out_32,
     uint32_t *chain_seq_out
+);
+
+/** Encode a 40-byte RFC-0006 §3.2 KS_PICONET_INFO BLE GATT discovery record. */
+int32_t kestrel_piconet_info_encode(
+    const uint8_t *node_id_8,
+    uint16_t role_flags,
+    uint32_t gw_family_mask,
+    uint16_t max_frame_len,
+    uint8_t *out_40
+);
+
+/** Decode and validate a 40-byte RFC-0006 §3.2 KS_PICONET_INFO BLE GATT discovery record. */
+int32_t kestrel_piconet_info_decode(
+    const uint8_t *raw_40,
+    size_t raw_len,
+    uint8_t *node_id_out_8,
+    uint16_t *role_flags_out,
+    uint32_t *gw_family_mask_out,
+    uint16_t *max_frame_len_out
+);
+
+/**
+ * Strictly validate an RFC-0006 §4.3 GatewayEnvelope (app_port=6) Deterministic CBOR payload,
+ * enforcing Axiom G1 (external trust_tier != 0) and Axiom G4 (bridge_hops <= 2).
+ * Optional output pointers may be NULL.
+ */
+int32_t kestrel_gateway_envelope_validate(
+    const uint8_t *cbor,
+    size_t cbor_len,
+    uint8_t *src_net_family_out,
+    uint8_t *dst_net_family_out,
+    uint8_t *trust_tier_out,
+    uint8_t *bridge_hops_out,
+    uint8_t *payload_kind_out,
+    uint8_t *dedup_key_out_16
 );
 
 #ifdef __cplusplus

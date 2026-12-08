@@ -500,6 +500,76 @@ def verify_08(data: dict) -> int:
     return 1
 
 
+def verify_09(data: dict) -> int:
+    import hashlib
+    import struct
+
+    passed = 0
+
+    def derive_uuid(label: bytes) -> str:
+        h = bytearray(hashlib.blake2s(label, digest_size=16).digest())
+        h[6] = (h[6] & 0x0F) | 0x40
+        h[8] = (h[8] & 0x3F) | 0x80
+        return bytes(h).hex()
+
+    # 1. Deterministic BLAKE2s-128 BLE GATT UUIDs (RFC-0006 §3.1)
+    uuids = data["uuids_hex"]
+    check(derive_uuid(b"kestrel-v1-ble-piconet-service") == uuids["service"], "ble svc uuid")
+    check(derive_uuid(b"kestrel-v1-ble-piconet-tx") == uuids["tx"], "ble tx uuid")
+    check(derive_uuid(b"kestrel-v1-ble-piconet-rx") == uuids["rx"], "ble rx uuid")
+    check(derive_uuid(b"kestrel-v1-ble-piconet-info") == uuids["info"], "ble info uuid")
+    passed += 1
+
+    # 2. KS_PICONET_INFO 40-byte wire layout (RFC-0006 §3.2)
+    pi = data["piconet_info"]
+    raw_info = (
+        struct.pack(
+            "<B8sHIH",
+            pi["proto_ver"],
+            bytes.fromhex(pi["node_id_hex"]),
+            pi["role_flags"],
+            pi["gw_family_mask"],
+            pi["max_frame_len"],
+        )
+        + b"\x00" * 23
+    )
+    check(raw_info.hex() == pi["expected_bytes_hex"], "piconet info 40B layout")
+    passed += 1
+
+    # 3. KS-BLE-1 multi-chunk framing at ATT_MTU=23 (20 B payload) (RFC-0006 §3.3)
+    bc = data["ble_chunks"]
+    frame = bytes.fromhex(bc["frame_hex"])
+    cap = bc["att_payload_cap"] - 4
+    rebuilt = bytearray()
+    for idx, ch_hex in enumerate(bc["expected_chunks_hex"]):
+        ch = bytes.fromhex(ch_hex)
+        flags, seq, lo = struct.unpack("<BBH", ch[:4])
+        check(seq == bc["msg_seq"], "ble chunk seq")
+        if idx == 0:
+            check((flags & 0x01) != 0 and lo == len(frame), "ble start hdr")
+        else:
+            check((flags & 0x01) == 0 and lo == len(rebuilt), "ble cont offset")
+        check(len(ch) - 4 <= cap, "ble chunk fits mtu")
+        rebuilt.extend(ch[4:])
+    check(bytes(rebuilt) == frame, "ble reassembled frame")
+    passed += 1
+
+    # 4. GatewayEnvelope (app_port=6) Deterministic CBOR + Axiom G1 & dedup key (RFC-0006 §4.3/5.2)
+    gw = data["gateway_envelope"]
+    raw_env = bytes.fromhex(gw["cbor_hex"])
+    decoded = cbor_decode(raw_env)
+    check(decoded[0] == 6, "gw app_port=6")
+    inner = decoded[1]
+    check(inner[1] == 1 and inner[5] == 2 and inner[9] == 0, "gw inner fields")
+    ph = hashlib.blake2s(inner[12].encode("utf-8"), digest_size=32).digest()
+    dkey = hashlib.blake2s(b"kestrel-v1-gw-dedup" + bytes([inner[1]]) + inner[8] + ph, digest_size=32).digest()[:16]
+    check(dkey.hex() == gw["expected_dedup_key_hex"], "gw dedup key")
+    forged = cbor_decode(bytes.fromhex(gw["forged_trust_tier_0_cbor_hex"]))
+    check(forged[1][1] != 0 and forged[1][5] == 0, "forged axiom g1 vector present")
+    passed += 1
+    return passed
+
+
 HANDLERS = {
     "01_wire_headers": verify_01,
     "02_deterministic_cbor": verify_02,
@@ -509,6 +579,7 @@ HANDLERS = {
     "06_replay_and_routing": verify_06,
     "07_kenc_and_ota": verify_07,
     "08_companion_noise_xx": verify_08,
+    "09_ble_piconet_and_gateway": verify_09,
 }
 
 

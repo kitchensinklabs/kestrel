@@ -954,3 +954,92 @@ fn vec_08_companion_noise_xx() {
     let api_len = s_node.decrypt_message(&buf[..ct_len], &mut pt).unwrap();
     assert_eq!(&pt[..api_len], b"get_status");
 }
+
+#[test]
+fn vec_09_ble_piconet_and_gateway() {
+    use kestrel_core::gateway::{GatewayEnvelope, GatewayError, TrustTier};
+    use kestrel_core::piconet::{
+        BleChannel, BleChunkFramer, BleChunkReassembler, PiconetInfoRecord, BLE_MAX_FRAME_LEN,
+        BLE_PICONET_INFO_UUID, BLE_PICONET_RX_UUID, BLE_PICONET_SERVICE_UUID, BLE_PICONET_TX_UUID,
+        PICONET_INFO_LEN,
+    };
+
+    let data = load_vector("09_ble_piconet_and_gateway.json");
+    let uuids = &data["uuids_hex"];
+    assert_eq!(
+        hex::encode(BLE_PICONET_SERVICE_UUID),
+        uuids["service"].as_str().unwrap()
+    );
+    assert_eq!(
+        hex::encode(BLE_PICONET_TX_UUID),
+        uuids["tx"].as_str().unwrap()
+    );
+    assert_eq!(
+        hex::encode(BLE_PICONET_RX_UUID),
+        uuids["rx"].as_str().unwrap()
+    );
+    assert_eq!(
+        hex::encode(BLE_PICONET_INFO_UUID),
+        uuids["info"].as_str().unwrap()
+    );
+
+    let pi = &data["piconet_info"];
+    let mut nid = [0u8; 8];
+    nid.copy_from_slice(&hex::decode(pi["node_id_hex"].as_str().unwrap()).unwrap());
+    let rec = PiconetInfoRecord {
+        proto_ver: pi["proto_ver"].as_u64().unwrap() as u8,
+        node_id: nid,
+        role_flags: pi["role_flags"].as_u64().unwrap() as u16,
+        gw_family_mask: pi["gw_family_mask"].as_u64().unwrap() as u32,
+        max_frame_len: pi["max_frame_len"].as_u64().unwrap() as u16,
+    };
+    let mut raw_info = [0u8; PICONET_INFO_LEN];
+    assert_eq!(rec.encode(&mut raw_info).unwrap(), PICONET_INFO_LEN);
+    assert_eq!(
+        hex::encode(raw_info),
+        pi["expected_bytes_hex"].as_str().unwrap()
+    );
+    assert_eq!(PiconetInfoRecord::decode(&raw_info).unwrap(), rec);
+
+    let bc = &data["ble_chunks"];
+    let frame = hex::decode(bc["frame_hex"].as_str().unwrap()).unwrap();
+    let mut framer = BleChunkFramer::new(
+        BleChannel::KestrelWire,
+        bc["msg_seq"].as_u64().unwrap() as u8,
+        &frame,
+        bc["att_payload_cap"].as_u64().unwrap() as usize,
+    )
+    .unwrap();
+    let expected_chunks = bc["expected_chunks_hex"].as_array().unwrap();
+    let mut rx = BleChunkReassembler::new();
+    let mut cbuf = [0u8; 64];
+    let mut out = [0u8; BLE_MAX_FRAME_LEN];
+    let mut done_len = 0usize;
+    for exp in expected_chunks {
+        let n = framer.next_chunk(&mut cbuf).unwrap().unwrap();
+        assert_eq!(hex::encode(&cbuf[..n]), exp.as_str().unwrap());
+        if let Some(done) = rx.push_chunk(&cbuf[..n], 1_000, &mut out).unwrap() {
+            done_len = done.len;
+        }
+    }
+    assert_eq!(framer.next_chunk(&mut cbuf).unwrap(), None);
+    assert_eq!(&out[..done_len], frame.as_slice());
+
+    let gw = &data["gateway_envelope"];
+    let env_raw = hex::decode(gw["cbor_hex"].as_str().unwrap()).unwrap();
+    let env = GatewayEnvelope::decode_cbor(&env_raw).unwrap();
+    assert_eq!(env.trust_tier, TrustTier::ExternalSharedSecret);
+    assert_eq!(
+        hex::encode(env.dedup_key()),
+        gw["expected_dedup_key_hex"].as_str().unwrap()
+    );
+    let mut re_enc = [0u8; 256];
+    let re_len = env.encode_cbor(&mut re_enc).unwrap();
+    assert_eq!(&re_enc[..re_len], env_raw.as_slice());
+
+    let forged_raw = hex::decode(gw["forged_trust_tier_0_cbor_hex"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        GatewayEnvelope::decode_cbor(&forged_raw),
+        Err(GatewayError::InvalidTrustTier)
+    );
+}

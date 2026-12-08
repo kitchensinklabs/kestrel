@@ -10,12 +10,17 @@
 #![no_std]
 #![no_main]
 
+mod ble_piconet;
 mod display;
 
 use core::cell::RefCell;
 
+use embassy_futures::join::join;
+use embassy_time::{Duration, Timer};
+use esp_alloc as _;
 use esp_backtrace as _;
 use esp_hal::{
+    clock::CpuClock,
     delay::Delay,
     gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
     rng::Rng,
@@ -24,15 +29,28 @@ use esp_hal::{
         Mode as SpiMode,
     },
     time::{Instant, Rate},
+    timer::timg::TimerGroup,
     usb::usb_serial_jtag::UsbSerialJtag,
     Blocking,
 };
+use esp_radio::ble::controller::BleConnector;
 use esp_storage::FlashStorage;
 use kestrel_bench_app::storage::{KencFlashStorage, RawFlash, SECTOR_SIZE};
 use kestrel_bench_app::{BenchApp, SerialConsole, StatusLed};
+use kestrel_core::piconet::{PiconetInfoRecord, KS_BLE_PROTO_VERSION};
+#[cfg(feature = "t3s3")]
+use kestrel_core::piconet::ROLE_FLAG_GATEWAY;
+#[cfg(all(feature = "tdeck", not(feature = "t3s3")))]
+use kestrel_core::piconet::{ROLE_FLAG_HANDHELD, ROLE_FLAG_ROUTER};
 use kestrel_core::routing::NodeRole;
+use kestrel_core::wire::LORA_MAX_FRAME_LEN;
 use kestrel_hal::{CryptoRng, MonotonicClock, RadioError, RngError, StorageError};
 use kestrel_radio_sx126x::{Sx126xBus, Sx126xHardwareConfig, Sx126xVariant, TcxoVoltage};
+use static_cell::StaticCell;
+
+use crate::ble_piconet::{
+    BleFramePkt, BleLinkEvent, BLE_EVENT_QUEUE, BLE_RX_QUEUE, BLE_TX_QUEUE,
+};
 
 const KENC_SLOT_A_OFFSET: u32 = 0x9000;
 const KENC_SLOT_B_OFFSET: u32 = 0xA000;
@@ -113,7 +131,7 @@ impl SerialConsole for UsbJtagConsole<'_> {
                     Ok(()) => break,
                     Err(_) => {
                         spins += 1;
-                        if spins > 4_000 {
+                        if spins > 120_000 {
                             return;
                         }
                     }
@@ -173,16 +191,128 @@ impl MonotonicClock for EspClock {
     }
 }
 
+static EXECUTOR: StaticCell<esp_rtos::embassy::Executor> = StaticCell::new();
+
+#[cfg(feature = "t3s3")]
+struct BoardPeripherals {
+    usb_device: esp_hal::peripherals::USB_DEVICE<'static>,
+    bt: esp_hal::peripherals::BT<'static>,
+    flash: esp_hal::peripherals::FLASH<'static>,
+    spi2: esp_hal::peripherals::SPI2<'static>,
+    i2c0: esp_hal::peripherals::I2C0<'static>,
+    gpio3: esp_hal::peripherals::GPIO3<'static>,
+    gpio5: esp_hal::peripherals::GPIO5<'static>,
+    gpio6: esp_hal::peripherals::GPIO6<'static>,
+    gpio7: esp_hal::peripherals::GPIO7<'static>,
+    gpio8: esp_hal::peripherals::GPIO8<'static>,
+    gpio13: esp_hal::peripherals::GPIO13<'static>,
+    gpio17: esp_hal::peripherals::GPIO17<'static>,
+    gpio18: esp_hal::peripherals::GPIO18<'static>,
+    gpio33: esp_hal::peripherals::GPIO33<'static>,
+    gpio34: esp_hal::peripherals::GPIO34<'static>,
+    gpio37: esp_hal::peripherals::GPIO37<'static>,
+}
+
+#[cfg(all(feature = "tdeck", not(feature = "t3s3")))]
+struct BoardPeripherals {
+    usb_device: esp_hal::peripherals::USB_DEVICE<'static>,
+    bt: esp_hal::peripherals::BT<'static>,
+    flash: esp_hal::peripherals::FLASH<'static>,
+    spi2: esp_hal::peripherals::SPI2<'static>,
+    i2c0: esp_hal::peripherals::I2C0<'static>,
+    gpio0: esp_hal::peripherals::GPIO0<'static>,
+    gpio1: esp_hal::peripherals::GPIO1<'static>,
+    gpio2: esp_hal::peripherals::GPIO2<'static>,
+    gpio3: esp_hal::peripherals::GPIO3<'static>,
+    gpio8: esp_hal::peripherals::GPIO8<'static>,
+    gpio9: esp_hal::peripherals::GPIO9<'static>,
+    gpio10: esp_hal::peripherals::GPIO10<'static>,
+    gpio11: esp_hal::peripherals::GPIO11<'static>,
+    gpio12: esp_hal::peripherals::GPIO12<'static>,
+    gpio13: esp_hal::peripherals::GPIO13<'static>,
+    gpio15: esp_hal::peripherals::GPIO15<'static>,
+    gpio17: esp_hal::peripherals::GPIO17<'static>,
+    gpio18: esp_hal::peripherals::GPIO18<'static>,
+    gpio38: esp_hal::peripherals::GPIO38<'static>,
+    gpio39: esp_hal::peripherals::GPIO39<'static>,
+    gpio40: esp_hal::peripherals::GPIO40<'static>,
+    gpio41: esp_hal::peripherals::GPIO41<'static>,
+    gpio42: esp_hal::peripherals::GPIO42<'static>,
+    gpio45: esp_hal::peripherals::GPIO45<'static>,
+}
+
 #[esp_hal::main]
 fn main() -> ! {
-    let peripherals = esp_hal::init(esp_hal::Config::default());
+    let peripherals =
+        esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
+    esp_alloc::heap_allocator!(size: 72 * 1024);
+
+    let timg0 = TimerGroup::new(peripherals.TIMG0);
+    esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+
+    #[cfg(feature = "t3s3")]
+    let hw = BoardPeripherals {
+        usb_device: peripherals.USB_DEVICE,
+        bt: peripherals.BT,
+        flash: peripherals.FLASH,
+        spi2: peripherals.SPI2,
+        i2c0: peripherals.I2C0,
+        gpio3: peripherals.GPIO3,
+        gpio5: peripherals.GPIO5,
+        gpio6: peripherals.GPIO6,
+        gpio7: peripherals.GPIO7,
+        gpio8: peripherals.GPIO8,
+        gpio13: peripherals.GPIO13,
+        gpio17: peripherals.GPIO17,
+        gpio18: peripherals.GPIO18,
+        gpio33: peripherals.GPIO33,
+        gpio34: peripherals.GPIO34,
+        gpio37: peripherals.GPIO37,
+    };
+
+    #[cfg(all(feature = "tdeck", not(feature = "t3s3")))]
+    let hw = BoardPeripherals {
+        usb_device: peripherals.USB_DEVICE,
+        bt: peripherals.BT,
+        flash: peripherals.FLASH,
+        spi2: peripherals.SPI2,
+        i2c0: peripherals.I2C0,
+        gpio0: peripherals.GPIO0,
+        gpio1: peripherals.GPIO1,
+        gpio2: peripherals.GPIO2,
+        gpio3: peripherals.GPIO3,
+        gpio8: peripherals.GPIO8,
+        gpio9: peripherals.GPIO9,
+        gpio10: peripherals.GPIO10,
+        gpio11: peripherals.GPIO11,
+        gpio12: peripherals.GPIO12,
+        gpio13: peripherals.GPIO13,
+        gpio15: peripherals.GPIO15,
+        gpio17: peripherals.GPIO17,
+        gpio18: peripherals.GPIO18,
+        gpio38: peripherals.GPIO38,
+        gpio39: peripherals.GPIO39,
+        gpio40: peripherals.GPIO40,
+        gpio41: peripherals.GPIO41,
+        gpio42: peripherals.GPIO42,
+        gpio45: peripherals.GPIO45,
+    };
+
+    let executor = EXECUTOR.init(esp_rtos::embassy::Executor::new());
+    executor.run(|spawner| {
+        spawner.spawn(kestrel_main(hw).expect("spawn kestrel_main"));
+    })
+}
+
+#[embassy_executor::task]
+async fn kestrel_main(hw: BoardPeripherals) {
     let delay = Delay::new();
     let clock = EspClock {
         start: Instant::now(),
     };
     let rng = EspHwRng { rng: Rng::new() };
     let mut console = UsbJtagConsole {
-        usb: UsbSerialJtag::new(peripherals.USB_DEVICE),
+        usb: UsbSerialJtag::new(hw.usb_device),
     };
 
     delay.delay_millis(250);
@@ -202,41 +332,41 @@ fn main() -> ! {
         use esp_hal::i2c::master::{Config as I2cConfig, I2c};
         console
             .write_str("\r\n[KESTREL] Starting LilyGO T3-S3 V1.x (ESP32-S3 Xtensa + OLED)...\r\n");
-        let _sd_cs = Output::new(peripherals.GPIO13, Level::High, OutputConfig::default());
+        let _sd_cs = Output::new(hw.gpio13, Level::High, OutputConfig::default());
         let led = GpioLed {
-            pin: Output::new(peripherals.GPIO37, Level::Low, OutputConfig::default()),
+            pin: Output::new(hw.gpio37, Level::Low, OutputConfig::default()),
         };
 
         let i2c = I2c::new(
-            peripherals.I2C0,
+            hw.i2c0,
             I2cConfig::default().with_frequency(Rate::from_khz(400)),
         )
         .expect("I2C0 init")
-        .with_sda(peripherals.GPIO18)
-        .with_scl(peripherals.GPIO17);
+        .with_sda(hw.gpio18)
+        .with_scl(hw.gpio17);
         let oled = display::oled::Ssd1306Oled::init(i2c);
 
         let spi = RefCell::new(
             Spi::new(
-                peripherals.SPI2,
+                hw.spi2,
                 SpiConfig::default()
                     .with_frequency(Rate::from_mhz(4))
                     .with_mode(SpiMode::_0),
             )
             .expect("SPI2 init")
-            .with_sck(peripherals.GPIO5)
-            .with_miso(peripherals.GPIO3)
-            .with_mosi(peripherals.GPIO6),
+            .with_sck(hw.gpio5)
+            .with_miso(hw.gpio3)
+            .with_mosi(hw.gpio6),
         );
 
-        let cs = Output::new(peripherals.GPIO7, Level::High, OutputConfig::default());
-        let rst = Output::new(peripherals.GPIO8, Level::High, OutputConfig::default());
+        let cs = Output::new(hw.gpio7, Level::High, OutputConfig::default());
+        let rst = Output::new(hw.gpio8, Level::High, OutputConfig::default());
         let busy = Input::new(
-            peripherals.GPIO34,
+            hw.gpio34,
             InputConfig::default().with_pull(Pull::None),
         );
         let dio1 = Input::new(
-            peripherals.GPIO33,
+            hw.gpio33,
             InputConfig::default().with_pull(Pull::None),
         );
 
@@ -249,7 +379,7 @@ fn main() -> ! {
             delay,
         };
 
-        let flash = EspRawFlash(FlashStorage::new(peripherals.FLASH));
+        let flash = EspRawFlash(FlashStorage::new(hw.flash));
         let storage = KencFlashStorage::open(
             flash,
             EspHwRng { rng: Rng::new() },
@@ -272,10 +402,52 @@ fn main() -> ! {
             storage,
         );
 
-        loop {
-            app.poll();
-            delay.delay_millis(2);
-        }
+        let local_info = PiconetInfoRecord {
+            proto_ver: KS_BLE_PROTO_VERSION,
+            node_id: app.node_id(),
+            role_flags: ROLE_FLAG_GATEWAY,
+            gw_family_mask: 0,
+            max_frame_len: LORA_MAX_FRAME_LEN as u16,
+        };
+        let bt_connector = BleConnector::new(hw.bt, Default::default())
+            .expect("BLE connector init");
+
+        let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info);
+        let app_fut = async {
+            let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
+            loop {
+                while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
+                    match evt {
+                        BleLinkEvent::Connected(info, rssi) => {
+                            app.set_ble_peer_connected(0, info, rssi);
+                        }
+                        BleLinkEvent::Disconnected => {
+                            app.set_ble_peer_disconnected(0);
+                        }
+                    }
+                }
+                while let Ok(pkt) = BLE_RX_QUEUE.try_receive() {
+                    if let Some(frame) = pkt.buf.get(..pkt.len) {
+                        app.on_ble_rx_frame(0, frame, pkt.rssi);
+                    }
+                }
+                app.poll();
+                while let Some(len) = app.pop_ble_tx_frame(&mut ble_tx_buf) {
+                    let mut pkt = BleFramePkt {
+                        buf: [0u8; LORA_MAX_FRAME_LEN],
+                        len,
+                        rssi: 0,
+                    };
+                    if let (Some(src), Some(dst)) = (ble_tx_buf.get(..len), pkt.buf.get_mut(..len))
+                    {
+                        dst.copy_from_slice(src);
+                        let _ = BLE_TX_QUEUE.try_send(pkt);
+                    }
+                }
+                Timer::after(Duration::from_millis(2)).await;
+            }
+        };
+        join(ble_fut, app_fut).await;
     }
 
     #[cfg(all(feature = "tdeck", not(feature = "t3s3")))]
@@ -285,66 +457,66 @@ fn main() -> ! {
             "\r\n[KESTREL] Starting LilyGO T-Deck (ESP32-S3 Xtensa + ST7789 TFT + KB)...\r\n",
         );
         // CRITICAL: BOARD_POWERON (GPIO10) must be HIGH to power SX1262, TFT & I2C keyboard!
-        let _pwr = Output::new(peripherals.GPIO10, Level::High, OutputConfig::default());
-        let _sd_cs = Output::new(peripherals.GPIO39, Level::High, OutputConfig::default());
-        let tft_cs = Output::new(peripherals.GPIO12, Level::High, OutputConfig::default());
-        let tft_dc = Output::new(peripherals.GPIO11, Level::Low, OutputConfig::default());
-        let tft_bl = Output::new(peripherals.GPIO42, Level::Low, OutputConfig::default());
-        let radio_cs = Output::new(peripherals.GPIO9, Level::High, OutputConfig::default());
+        let _pwr = Output::new(hw.gpio10, Level::High, OutputConfig::default());
+        let _sd_cs = Output::new(hw.gpio39, Level::High, OutputConfig::default());
+        let tft_cs = Output::new(hw.gpio12, Level::High, OutputConfig::default());
+        let tft_dc = Output::new(hw.gpio11, Level::Low, OutputConfig::default());
+        let tft_bl = Output::new(hw.gpio42, Level::Low, OutputConfig::default());
+        let radio_cs = Output::new(hw.gpio9, Level::High, OutputConfig::default());
         let trackball_click = Input::new(
-            peripherals.GPIO0,
+            hw.gpio0,
             InputConfig::default().with_pull(Pull::Up),
         );
         let tb_left = Input::new(
-            peripherals.GPIO1,
+            hw.gpio1,
             InputConfig::default().with_pull(Pull::Up),
         );
         let tb_right = Input::new(
-            peripherals.GPIO2,
+            hw.gpio2,
             InputConfig::default().with_pull(Pull::Up),
         );
         let tb_up = Input::new(
-            peripherals.GPIO3,
+            hw.gpio3,
             InputConfig::default().with_pull(Pull::Up),
         );
         let tb_down = Input::new(
-            peripherals.GPIO15,
+            hw.gpio15,
             InputConfig::default().with_pull(Pull::Up),
         );
         delay.delay_millis(120);
 
         // I2C0 for T-Deck physical keyboard coprocessor (`0x55`, SDA=GPIO18, SCL=GPIO8)
         let mut kb_i2c = I2c::new(
-            peripherals.I2C0,
+            hw.i2c0,
             I2cConfig::default().with_frequency(Rate::from_khz(100)),
         )
         .expect("I2C0 init")
-        .with_sda(peripherals.GPIO18)
-        .with_scl(peripherals.GPIO8);
+        .with_sda(hw.gpio18)
+        .with_scl(hw.gpio8);
 
         // Shared SPI2 @ 8 MHz (valid for both SX1262 <= 16 MHz and ST7789V <= 40 MHz)
         let spi = RefCell::new(
             Spi::new(
-                peripherals.SPI2,
+                hw.spi2,
                 SpiConfig::default()
                     .with_frequency(Rate::from_mhz(8))
                     .with_mode(SpiMode::_0),
             )
             .expect("SPI2 init")
-            .with_sck(peripherals.GPIO40)
-            .with_miso(peripherals.GPIO38)
-            .with_mosi(peripherals.GPIO41),
+            .with_sck(hw.gpio40)
+            .with_miso(hw.gpio38)
+            .with_mosi(hw.gpio41),
         );
 
         let tft = display::tft::St7789Tft::init(&spi, tft_cs, tft_dc, tft_bl, &delay);
 
-        let rst = Output::new(peripherals.GPIO17, Level::High, OutputConfig::default());
+        let rst = Output::new(hw.gpio17, Level::High, OutputConfig::default());
         let busy = Input::new(
-            peripherals.GPIO13,
+            hw.gpio13,
             InputConfig::default().with_pull(Pull::None),
         );
         let dio1 = Input::new(
-            peripherals.GPIO45,
+            hw.gpio45,
             InputConfig::default().with_pull(Pull::None),
         );
 
@@ -357,7 +529,7 @@ fn main() -> ! {
             delay,
         };
 
-        let flash = EspRawFlash(FlashStorage::new(peripherals.FLASH));
+        let flash = EspRawFlash(FlashStorage::new(hw.flash));
         let storage = KencFlashStorage::open(
             flash,
             EspHwRng { rng: Rng::new() },
@@ -380,6 +552,16 @@ fn main() -> ! {
             storage,
         );
 
+        let local_info = PiconetInfoRecord {
+            proto_ver: KS_BLE_PROTO_VERSION,
+            node_id: app.node_id(),
+            role_flags: ROLE_FLAG_HANDHELD | ROLE_FLAG_ROUTER,
+            gw_family_mask: 0,
+            max_frame_len: LORA_MAX_FRAME_LEN as u16,
+        };
+        let bt_connector = BleConnector::new(hw.bt, Default::default())
+            .expect("BLE connector init");
+
         const TDECK_KB_ADDR: u8 = 0x55;
         let mut compose_buf = [0u8; 32];
         let mut compose_len: usize = 0;
@@ -395,86 +577,122 @@ fn main() -> ! {
         let mut last_tb_nav = Instant::now();
         let mut tdeck_page: u8 = 0;
 
-        loop {
-            app.poll();
-
-            // Poll T-Deck I2C keyboard (`0x55`) every 35 ms (after coprocessor boot grace)
-            if last_kb_poll.elapsed().as_millis() >= 35 {
-                last_kb_poll = Instant::now();
-                let mut key = [0u8; 1];
-                if kb_i2c.read(TDECK_KB_ADDR, &mut key).is_ok() {
-                    let ch = key[0];
-                    match ch {
-                        0x00 => {}
-                        0x08 | 0x7F => {
-                            if compose_len > 0 {
-                                compose_len -= 1;
-                                app.set_compose_text(compose_buf.get(..compose_len).unwrap_or(&[]));
-                            }
+        let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info);
+        let app_fut = async {
+            let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
+            loop {
+                while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
+                    match evt {
+                        BleLinkEvent::Connected(info, rssi) => {
+                            app.set_ble_peer_connected(0, info, rssi);
                         }
-                        0x0D | 0x0A => {
-                            if compose_len > 0 {
-                                if let Ok(msg) = core::str::from_utf8(
-                                    compose_buf.get(..compose_len).unwrap_or(&[]),
-                                ) {
-                                    app.send_composed_message(msg);
-                                }
-                                compose_len = 0;
-                                app.set_compose_text(&[]);
-                            } else if app.selected_peer().is_some() {
-                                app.initiate_selected_dm();
-                            } else {
-                                app.trigger_beacon();
-                            }
+                        BleLinkEvent::Disconnected => {
+                            app.set_ble_peer_disconnected(0);
                         }
-                        0x20..=0x7E => {
-                            if let Some(dst) = compose_buf.get_mut(compose_len) {
-                                *dst = ch;
-                                compose_len += 1;
-                                app.set_compose_text(compose_buf.get(..compose_len).unwrap_or(&[]));
-                            }
-                        }
-                        _ => {}
                     }
                 }
-            }
-
-            // Trackball center click (GPIO0 active-LOW): pair selected peer on PEERS page, else beacon
-            let tb_low = trackball_click.is_low();
-            if tb_low && !tb_was_low && last_tb_press.elapsed().as_millis() >= 350 {
-                last_tb_press = Instant::now();
-                if app.ui_page() == 2 && app.selected_peer().is_some() {
-                    app.initiate_selected_dm();
-                } else {
-                    app.trigger_beacon();
+                while let Ok(pkt) = BLE_RX_QUEUE.try_receive() {
+                    if let Some(frame) = pkt.buf.get(..pkt.len) {
+                        app.on_ble_rx_frame(0, frame, pkt.rssi);
+                    }
                 }
-            }
-            tb_was_low = tb_low;
-
-            // Trackball roll: Left/Right cycles pages (DASH / CHAT / PEERS); Up/Down cycles DM target peer
-            let nav_now = (
-                tb_left.is_low(),
-                tb_right.is_low(),
-                tb_up.is_low(),
-                tb_down.is_low(),
-            );
-            if nav_now != tb_nav_prev && last_tb_nav.elapsed().as_millis() >= 280 {
-                if nav_now.1 != tb_nav_prev.1 {
-                    tdeck_page = (tdeck_page + 1) % 3;
-                    app.set_ui_page(tdeck_page);
-                    last_tb_nav = Instant::now();
-                } else if nav_now.0 != tb_nav_prev.0 {
-                    tdeck_page = (tdeck_page + 2) % 3;
-                    app.set_ui_page(tdeck_page);
-                    last_tb_nav = Instant::now();
-                } else if nav_now.2 != tb_nav_prev.2 || nav_now.3 != tb_nav_prev.3 {
-                    app.cycle_target_peer();
-                    last_tb_nav = Instant::now();
+                app.poll();
+                while let Some(len) = app.pop_ble_tx_frame(&mut ble_tx_buf) {
+                    let mut pkt = BleFramePkt {
+                        buf: [0u8; LORA_MAX_FRAME_LEN],
+                        len,
+                        rssi: 0,
+                    };
+                    if let (Some(src), Some(dst)) = (ble_tx_buf.get(..len), pkt.buf.get_mut(..len))
+                    {
+                        dst.copy_from_slice(src);
+                        let _ = BLE_TX_QUEUE.try_send(pkt);
+                    }
                 }
-            }
-            tb_nav_prev = nav_now;
 
-            delay.delay_millis(2);
-        }
+                // Poll T-Deck I2C keyboard (`0x55`) every 35 ms (after coprocessor boot grace)
+                if last_kb_poll.elapsed().as_millis() >= 35 {
+                    last_kb_poll = Instant::now();
+                    let mut key = [0u8; 1];
+                    if kb_i2c.read(TDECK_KB_ADDR, &mut key).is_ok() {
+                        let ch = key[0];
+                        match ch {
+                            0x00 => {}
+                            0x08 | 0x7F => {
+                                if compose_len > 0 {
+                                    compose_len -= 1;
+                                    app.set_compose_text(
+                                        compose_buf.get(..compose_len).unwrap_or(&[]),
+                                    );
+                                }
+                            }
+                            0x0D | 0x0A => {
+                                if compose_len > 0 {
+                                    if let Ok(msg) = core::str::from_utf8(
+                                        compose_buf.get(..compose_len).unwrap_or(&[]),
+                                    ) {
+                                        app.send_composed_message(msg);
+                                    }
+                                    compose_len = 0;
+                                    app.set_compose_text(&[]);
+                                } else if app.selected_peer().is_some() {
+                                    app.initiate_selected_dm();
+                                } else {
+                                    app.trigger_beacon();
+                                }
+                            }
+                            0x20..=0x7E => {
+                                if let Some(dst) = compose_buf.get_mut(compose_len) {
+                                    *dst = ch;
+                                    compose_len += 1;
+                                    app.set_compose_text(
+                                        compose_buf.get(..compose_len).unwrap_or(&[]),
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                // Trackball center click (GPIO0 active-LOW): pair selected peer on PEERS page, else beacon
+                let tb_low = trackball_click.is_low();
+                if tb_low && !tb_was_low && last_tb_press.elapsed().as_millis() >= 350 {
+                    last_tb_press = Instant::now();
+                    if app.ui_page() == 2 && app.selected_peer().is_some() {
+                        app.initiate_selected_dm();
+                    } else {
+                        app.trigger_beacon();
+                    }
+                }
+                tb_was_low = tb_low;
+
+                // Trackball roll: Left/Right cycles pages (DASH / CHAT / PEERS); Up/Down cycles DM target peer
+                let nav_now = (
+                    tb_left.is_low(),
+                    tb_right.is_low(),
+                    tb_up.is_low(),
+                    tb_down.is_low(),
+                );
+                if nav_now != tb_nav_prev && last_tb_nav.elapsed().as_millis() >= 280 {
+                    if nav_now.1 != tb_nav_prev.1 {
+                        tdeck_page = (tdeck_page + 1) % 3;
+                        app.set_ui_page(tdeck_page);
+                        last_tb_nav = Instant::now();
+                    } else if nav_now.0 != tb_nav_prev.0 {
+                        tdeck_page = (tdeck_page + 2) % 3;
+                        app.set_ui_page(tdeck_page);
+                        last_tb_nav = Instant::now();
+                    } else if nav_now.2 != tb_nav_prev.2 || nav_now.3 != tb_nav_prev.3 {
+                        app.cycle_target_peer();
+                        last_tb_nav = Instant::now();
+                    }
+                }
+                tb_nav_prev = nav_now;
+
+                Timer::after(Duration::from_millis(2)).await;
+            }
+        };
+        join(ble_fut, app_fut).await;
     }
 }

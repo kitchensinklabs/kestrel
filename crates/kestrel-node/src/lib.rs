@@ -10,6 +10,7 @@
 
 pub mod admin;
 pub mod bridge;
+pub mod piconet;
 
 use kestrel_core::crypto::{
     verify_beacon, verify_link_probe, CryptoError, KeyStore, KeyStoreError, NodeIdentity,

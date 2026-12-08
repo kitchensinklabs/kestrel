@@ -10,7 +10,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::cbor::{validate_deterministic_cbor, CborReader, CborWriter};
 use crate::crypto::{
     aead_decrypt, aead_encrypt_in_place, derive_group_tag, hkdf_expand_32, CryptoError, KeyStore,
-    NodeIdentity, APP_PORT_ADMIN, APP_PORT_SENDER_KEY_DIST,
+    NodeIdentity, APP_PORT_ADMIN, APP_PORT_GATEWAY_CONTROL, APP_PORT_SENDER_KEY_DIST,
 };
 use crate::noise::build_nonce;
 use crate::wire::{
@@ -86,7 +86,10 @@ fn check_group_allowed_port(cbor_payload: &[u8]) -> Result<(), CryptoError> {
     if let Ok(k0) = r.read_uint() {
         if k0 == 0 {
             if let Ok(port) = r.read_uint() {
-                if port == APP_PORT_ADMIN || port == APP_PORT_SENDER_KEY_DIST {
+                if port == APP_PORT_ADMIN
+                    || port == APP_PORT_SENDER_KEY_DIST
+                    || port == APP_PORT_GATEWAY_CONTROL
+                {
                     return Err(CryptoError::DmOnlyPortForbiddenInGroup);
                 }
             }

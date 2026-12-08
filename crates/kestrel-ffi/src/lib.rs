@@ -18,8 +18,10 @@ use core::str;
 
 use kestrel_core::cbor::validate_deterministic_cbor;
 use kestrel_core::crypto::{derive_node_id, verify_beacon, CryptoError, NodeIdentity};
+use kestrel_core::gateway::GatewayEnvelope;
 use kestrel_core::group::SenderKeyDist;
 use kestrel_core::ota::{verify_ota_image, verify_ota_manifest, OtaManifest};
+use kestrel_core::piconet::{PiconetInfoRecord, KS_BLE_PROTO_VERSION, PICONET_INFO_LEN};
 use kestrel_core::storage::{kenc_open, kenc_seal};
 use kestrel_core::wire::{FrameHeader, LORA_MAX_FRAME_LEN};
 
@@ -448,4 +450,124 @@ pub unsafe extern "C" fn kestrel_decode_sender_key_dist(
         }
         Err(e) => map_crypto_err(e),
     }
+}
+
+/// Encode a 40-byte RFC-0006 §3.2 `KS_PICONET_INFO` BLE GATT discovery record.
+///
+/// # Safety
+/// `node_id_8` (8 bytes) and `out_40` (40 bytes) must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_piconet_info_encode(
+    node_id_8: *const u8,
+    role_flags: u16,
+    gw_family_mask: u32,
+    max_frame_len: u16,
+    out_40: *mut u8,
+) -> i32 {
+    if node_id_8.is_null() || out_40.is_null() {
+        return KESTREL_ERR_NULL_OR_LEN;
+    }
+    let mut node_id = [0u8; 8];
+    // SAFETY: Non-null pointers checked above.
+    node_id.copy_from_slice(unsafe { slice::from_raw_parts(node_id_8, 8) });
+    let out_slice = unsafe { slice::from_raw_parts_mut(out_40, PICONET_INFO_LEN) };
+    let rec = PiconetInfoRecord {
+        proto_ver: KS_BLE_PROTO_VERSION,
+        node_id,
+        role_flags,
+        gw_family_mask,
+        max_frame_len,
+    };
+    match rec.encode(out_slice) {
+        Ok(_) => KESTREL_OK,
+        Err(_) => KESTREL_ERR_INVALID_WIRE,
+    }
+}
+
+/// Decode and validate a 40-byte RFC-0006 §3.2 `KS_PICONET_INFO` BLE GATT discovery record.
+///
+/// # Safety
+/// `raw_40` (`raw_len` bytes) must be valid; any non-null output pointer must be valid writable memory.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_piconet_info_decode(
+    raw_40: *const u8,
+    raw_len: usize,
+    node_id_out_8: *mut u8,
+    role_flags_out: *mut u16,
+    gw_family_mask_out: *mut u32,
+    max_frame_len_out: *mut u16,
+) -> i32 {
+    if raw_40.is_null() || raw_len != PICONET_INFO_LEN {
+        return KESTREL_ERR_NULL_OR_LEN;
+    }
+    // SAFETY: `raw_40` verified non-null and exact `PICONET_INFO_LEN`.
+    let raw_slice = unsafe { slice::from_raw_parts(raw_40, raw_len) };
+    let Ok(rec) = PiconetInfoRecord::decode(raw_slice) else {
+        return KESTREL_ERR_INVALID_WIRE;
+    };
+    // SAFETY: Each optional output pointer is checked non-null before writing.
+    unsafe {
+        if !node_id_out_8.is_null() {
+            slice::from_raw_parts_mut(node_id_out_8, 8).copy_from_slice(&rec.node_id);
+        }
+        if !role_flags_out.is_null() {
+            *role_flags_out = rec.role_flags;
+        }
+        if !gw_family_mask_out.is_null() {
+            *gw_family_mask_out = rec.gw_family_mask;
+        }
+        if !max_frame_len_out.is_null() {
+            *max_frame_len_out = rec.max_frame_len;
+        }
+    }
+    KESTREL_OK
+}
+
+/// Validate an RFC-0006 §4.3 `GatewayEnvelope` (`app_port = 6`) Deterministic CBOR payload,
+/// enforcing Axiom G1 (no spoofed `trust_tier == 0`) and Axiom G4 (`bridge_hops <= 2`).
+///
+/// # Safety
+/// `cbor` (`cbor_len` bytes) must be valid readable memory; optional output pointers may be null.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_gateway_envelope_validate(
+    cbor: *const u8,
+    cbor_len: usize,
+    src_net_family_out: *mut u8,
+    dst_net_family_out: *mut u8,
+    trust_tier_out: *mut u8,
+    bridge_hops_out: *mut u8,
+    payload_kind_out: *mut u8,
+    dedup_key_out_16: *mut u8,
+) -> i32 {
+    if cbor.is_null() || cbor_len == 0 {
+        return KESTREL_ERR_NULL_OR_LEN;
+    }
+    // SAFETY: `cbor` verified non-null for `cbor_len` bytes above.
+    let slice_in = unsafe { slice::from_raw_parts(cbor, cbor_len) };
+    let Ok(env) = GatewayEnvelope::decode_cbor(slice_in) else {
+        return KESTREL_ERR_INVALID_WIRE;
+    };
+    let dkey = env.dedup_key();
+    // SAFETY: Each optional output pointer is checked non-null before writing.
+    unsafe {
+        if !src_net_family_out.is_null() {
+            *src_net_family_out = env.src_net_family;
+        }
+        if !dst_net_family_out.is_null() {
+            *dst_net_family_out = env.dst_net_family;
+        }
+        if !trust_tier_out.is_null() {
+            *trust_tier_out = env.trust_tier as u8;
+        }
+        if !bridge_hops_out.is_null() {
+            *bridge_hops_out = env.bridge_hops;
+        }
+        if !payload_kind_out.is_null() {
+            *payload_kind_out = env.payload_kind as u8;
+        }
+        if !dedup_key_out_16.is_null() {
+            slice::from_raw_parts_mut(dedup_key_out_16, 16).copy_from_slice(&dkey);
+        }
+    }
+    KESTREL_OK
 }
