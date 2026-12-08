@@ -27,9 +27,15 @@ use kestrel_core::cbor::{validate_deterministic_cbor, CborReader, CborWriter};
 use kestrel_core::crypto::{CryptoError, KeyStore};
 use kestrel_core::ota::{verify_ota_manifest, OtaManifest, MAX_OTA_MANIFEST_LEN};
 use kestrel_core::routing::NodeRole;
-use kestrel_hal::CryptoRng;
+use kestrel_hal::{CryptoRng, SecureStorage, StorageError};
 
 use crate::RxEvent;
+
+/// `KENC` v1 storage key for persisted host-authorized admin keys and monotonic OTA floor.
+pub const ADMIN_STORAGE_KEY: &str = "admin.bin";
+const ADMIN_BLOB_MAGIC: [u8; 4] = *b"KADM";
+const MAX_PERSISTED_ADMINS: usize = 4;
+const MAX_ADMIN_BLOB_BYTES: usize = 9 + MAX_PERSISTED_ADMINS * 32;
 
 /// RFC-0002 / RFC-0005 `app_port` reserved for DM-only remote administration.
 pub const APP_PORT_ADMIN: u64 = 4;
@@ -412,6 +418,93 @@ impl<const MAX_ADMINS: usize, const MAX_OTA_KEYS: usize> AdminController<MAX_ADM
             matched |= pk.ct_eq(ed_pub).unwrap_u8();
         }
         matched == 1
+    }
+
+    /// Number of currently authorized admin Ed25519 public keys.
+    #[must_use]
+    pub fn admin_count(&self) -> usize {
+        self.admin_pubkeys.iter().flatten().count()
+    }
+
+    /// Current monotonic OTA anti-rollback security version floor (`RFC-0005 §6`).
+    #[must_use]
+    pub const fn current_security_version(&self) -> u32 {
+        self.current_security_version
+    }
+
+    /// Monotonically advance the OTA anti-rollback floor (`new_ver > current`).
+    /// Never downgrades. Returns `true` if the floor increased.
+    pub fn advance_security_version(&mut self, new_ver: u32) -> bool {
+        if new_ver > self.current_security_version {
+            self.current_security_version = new_ver;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Persist host-authorized admin Ed25519 keys and monotonic OTA security version floor
+    /// into `KENC` v1 storage (`admin.bin`) so authorization & anti-rollback survive power loss.
+    pub fn save_state<S: SecureStorage>(&self, storage: &mut S) -> Result<(), StorageError> {
+        let mut buf = [0u8; MAX_ADMIN_BLOB_BYTES];
+        if let Some(hdr) = buf.get_mut(0..4) {
+            hdr.copy_from_slice(&ADMIN_BLOB_MAGIC);
+        }
+        if let Some(sv) = buf.get_mut(4..8) {
+            sv.copy_from_slice(&self.current_security_version.to_le_bytes());
+        }
+        let mut count: u8 = 0;
+        let mut offset = 9usize;
+        for pk in self.admin_pubkeys.iter().flatten() {
+            if usize::from(count) >= MAX_PERSISTED_ADMINS || offset + 32 > buf.len() {
+                break;
+            }
+            if let Some(dst) = buf.get_mut(offset..offset + 32) {
+                dst.copy_from_slice(pk);
+            }
+            offset += 32;
+            count = count.saturating_add(1);
+        }
+        if let Some(c) = buf.get_mut(8) {
+            *c = count;
+        }
+        storage.write(ADMIN_STORAGE_KEY, buf.get(..offset).unwrap_or(&[]))
+    }
+
+    /// Restore host-authorized admin keys and monotonic OTA security version floor from `KENC` v1
+    /// storage (`admin.bin`). Never downgrades `current_security_version`.
+    pub fn load_state<S: SecureStorage>(&mut self, storage: &S) -> Result<usize, StorageError> {
+        let mut buf = [0u8; MAX_ADMIN_BLOB_BYTES];
+        let n = storage.read(ADMIN_STORAGE_KEY, &mut buf)?;
+        if n < 9 || buf.get(0..4) != Some(&ADMIN_BLOB_MAGIC[..]) {
+            return Err(StorageError::Corrupt);
+        }
+        let sv_bytes: [u8; 4] = buf
+            .get(4..8)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(StorageError::Corrupt)?;
+        let stored_sv = u32::from_le_bytes(sv_bytes);
+        let count = usize::from(*buf.get(8).ok_or(StorageError::Corrupt)?);
+        if count > MAX_PERSISTED_ADMINS || count > MAX_ADMINS || n != 9 + count * 32 {
+            return Err(StorageError::Corrupt);
+        }
+        // Monotonic floor ratchet: never downgrade below compiled/current floor.
+        let _ = self.advance_security_version(stored_sv);
+        let mut restored = 0usize;
+        for i in 0..count {
+            let base = 9 + i * 32;
+            let pk: [u8; 32] = buf
+                .get(base..base + 32)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(StorageError::Corrupt)?;
+            if pk.iter().all(|&b| b == 0) {
+                return Err(StorageError::Corrupt);
+            }
+            if self.add_admin_pubkey(pk, false).is_ok() {
+                restored += 1;
+            }
+        }
+        Ok(restored)
     }
 
     /// Authorize and dispatch an incoming mesh payload strictly enforcing:

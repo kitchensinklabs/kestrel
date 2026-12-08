@@ -100,6 +100,9 @@ cargo run -p kestrel-cli -- --port /dev/ttyACM1 chat
 # Run a zero-knowledge RFC-0005 §5 opaque bridge between two USB-attached Kestrel boards (holds zero keys)
 cargo run -p kestrel-cli -- bridge /dev/ttyACM0 /dev/ttyACM1
 
+# Watch live RF telemetry and topology across multiple USB-attached Kestrel boards
+cargo run -p kestrel-cli -- monitor /dev/ttyACM0 /dev/ttyACM1 /dev/ttyACM4
+
 # Generate an Ed25519 OTA release authority key, sign a firmware binary, verify locally, and verify ON-DEVICE over Noise_XX (`RFC-0005 §6`)
 cargo run -p kestrel-cli -- ota-keygen release.key
 cargo run -p kestrel-cli -- ota-sign release.key 0x4B535034 0.13.0 13 firmware.bin release.kmf

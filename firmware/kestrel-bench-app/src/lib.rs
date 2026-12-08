@@ -517,12 +517,28 @@ impl<
             .is_some_and(|g| g.group_id() == &BENCH_GROUP_ID);
         if has_persisted_bench_grp {
             if let Some(grp) = node.group_mut(0) {
-                if grp.sender_chain(&own_id).is_none() {
+                let own_needs_refresh = match grp.sender_chain(&own_id) {
+                    None => true,
+                    Some(cur) => {
+                        let start_ep = own_epoch.saturating_sub(32).max(1);
+                        (start_ep..own_epoch)
+                            .any(|ep| cur == derive_bench_sender_chain(&own_id, ep))
+                    }
+                };
+                if own_needs_refresh {
                     let _ =
                         grp.set_sender_chain(own_id, derive_bench_sender_chain(&own_id, own_epoch));
                 }
                 for &(pid, ep) in restored_peers.get(..restored_peer_cnt).unwrap_or(&[]) {
-                    if grp.sender_chain(&pid).is_none() {
+                    let peer_needs_refresh = match grp.sender_chain(&pid) {
+                        None => true,
+                        Some(cur) => {
+                            let start_ep = ep.saturating_sub(32).max(1);
+                            (start_ep..ep)
+                                .any(|old_ep| cur == derive_bench_sender_chain(&pid, old_ep))
+                        }
+                    };
+                    if peer_needs_refresh {
                         let _ = grp.set_sender_chain(pid, derive_bench_sender_chain(&pid, ep));
                     }
                 }
@@ -582,6 +598,11 @@ impl<
         };
         let companion = CompanionServer::new(companion_s_priv, bonded_client);
 
+        let mut admin_gate = AdminController::new(true, 0x4B53_0001, 13);
+        if storage_ok {
+            let _ = admin_gate.load_state(&storage);
+        }
+
         let mut app = Self {
             board_name,
             radio,
@@ -623,7 +644,7 @@ impl<
             last_hs_epoch: 0,
             last_hs_seq: 0,
             peer_chain_epochs,
-            admin_gate: AdminController::new(true, 0x4B53_0001, 13),
+            admin_gate,
             last_admin_challenge: None,
             bridge: OpaqueBridge::new(DEFAULT_BRIDGE_MAX_HOPS, 32, 10_000),
             bridge_enabled: false,
@@ -786,7 +807,7 @@ impl<
             .map_or(0, |g| g.sender_chains_iter().count());
         let _ = writeln!(
             ConsoleWriter(&mut self.console),
-            "[KESTREL BOOT] board={} node_id={} epoch={} kenc_flash={} gen={} peers={} grps={} role={} radio_ok={} silicon={} dev_err=0x{:04x} freq={} bw=250 sf={} cr=4/{} sync=0x{:04x} txpwr={}",
+            "[KESTREL BOOT] board={} node_id={} epoch={} kenc_flash={} gen={} peers={} grps={} admins={} sec_ver={} role={} radio_ok={} silicon={} dev_err=0x{:04x} freq={} bw=250 sf={} cr=4/{} sync=0x{:04x} txpwr={}",
             self.board_name,
             hex_str,
             self.node.epoch(),
@@ -795,6 +816,8 @@ impl<
             self.node.keystore().pinned_iter().count()
                 + self.node.keystore().observed_iter().count(),
             grp_chains,
+            self.admin_gate.admin_count(),
+            self.admin_gate.current_security_version(),
             role_str,
             self.radio_ready,
             sil_str,
@@ -1175,8 +1198,10 @@ impl<
     fn handle_rx_frame(&mut self, frame: &[u8], rssi_dbm: i16, snr_db: f32, now: u64) {
         self.led_activity_until_ms = now.saturating_add(280);
         self.led.set(true);
-        self.last_rssi = rssi_dbm;
-        self.last_snr_tenths = (snr_db * 10.0) as i16;
+        if rssi_dbm != 0 {
+            self.last_rssi = rssi_dbm;
+            self.last_snr_tenths = (snr_db * 10.0) as i16;
+        }
         self.display_dirty = true;
         let Ok(hdr) = FrameHeader::decode(frame, LORA_MAX_FRAME_LEN) else {
             let _ = writeln!(
@@ -1465,8 +1490,9 @@ impl<
 
         if report.ack_len > 0 {
             if let Some(af) = ack_out.get(..report.ack_len) {
-                // Space ACK reply past backbone relay window (~380 ms) to avoid RF collision.
-                self.enqueue_tx(af, now.saturating_add(420), "ACK_RECEIPT");
+                // Space ACK reply past backbone relay of a full SF9/BW250 frame (~550 ms)
+                // so direct 0-hop ACKs never collide with nearby RouterBackbone relays.
+                self.enqueue_tx(af, now.saturating_add(650), "ACK_RECEIPT");
             }
         }
 
@@ -1642,8 +1668,9 @@ impl<
                 }
                 if let Some(f) = out.get(..total) {
                     self.node.record_outbound_frame(self.node.epoch(), seq, f);
-                    // Space Msg2 reply past backbone relay of Msg1 to prevent on-air collision.
-                    self.enqueue_tx(f, now.saturating_add(420), "DM_HS_MSG2");
+                    // Space Msg2 reply past backbone relay of 123B Msg1 (~550 ms at SF9/BW250)
+                    // so direct 0-hop handshakes never collide with a nearby RouterBackbone relay.
+                    self.enqueue_tx(f, now.saturating_add(780), "DM_HS_MSG2");
                 }
             }
         } else if stage == HS_STAGE_MSG2 {
@@ -2234,12 +2261,18 @@ impl<
                     let _ = self.node.save_keystore(&mut self.storage);
                 }
                 let ok = self.admin_gate.add_admin_pubkey(peer.ed_pub, false).is_ok();
+                let saved = if ok && self.storage_ok {
+                    self.admin_gate.save_state(&mut self.storage).is_ok()
+                } else {
+                    false
+                };
                 self.flush_display(now);
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL ADMIN_ALLOW] peer={} ok={}",
+                    "[KESTREL ADMIN_ALLOW] peer={} ok={} persisted={}",
                     rest,
-                    ok
+                    ok,
+                    saved
                 );
             }
             "admin_status" => {
@@ -2600,7 +2633,7 @@ impl<
                 self.send_dm_reply_delayed(
                     admin_id,
                     reply.as_str(),
-                    now.saturating_add(1_350),
+                    now.saturating_add(1_600),
                     now,
                 );
                 self.set_headline("ADMIN STATUS RX");
@@ -2626,7 +2659,7 @@ impl<
                     self.send_dm_reply_delayed(
                         admin_id,
                         reply.as_str(),
-                        now.saturating_add(1_350),
+                        now.saturating_add(1_600),
                         now,
                     );
                 }
@@ -2657,7 +2690,7 @@ impl<
                 self.send_dm_reply_delayed(
                     admin_id,
                     reply.as_str(),
-                    now.saturating_add(1_350),
+                    now.saturating_add(1_600),
                     now,
                 );
                 self.set_headline("ADMIN SET_ROLE");
@@ -2685,7 +2718,7 @@ impl<
                 self.send_dm_reply_delayed(
                     admin_id,
                     reply.as_str(),
-                    now.saturating_add(1_350),
+                    now.saturating_add(1_600),
                     now,
                 );
                 self.set_headline("ADMIN REKEY OK");
@@ -2702,7 +2735,7 @@ impl<
                 self.send_dm_reply_delayed(
                     admin_id,
                     "ADMIN_OK reset_authorized",
-                    now.saturating_add(1_350),
+                    now.saturating_add(1_600),
                     now,
                 );
                 let _ = writeln!(
@@ -2721,7 +2754,7 @@ impl<
                 self.send_dm_reply_delayed(
                     admin_id,
                     reply.as_str(),
-                    now.saturating_add(1_350),
+                    now.saturating_add(1_600),
                     now,
                 );
                 let _ = writeln!(

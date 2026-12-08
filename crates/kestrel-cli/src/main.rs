@@ -357,6 +357,7 @@ fn print_usage() {
         "Usage:\n  \
          kestrel-cli --port <serial_dev> [--key <path>] [--yes] <pair | status | chat | cmd <args...> | ota-check <pub_hex_64> <board_id> <min_sec_ver> <manifest>>\n  \
          kestrel-cli bridge <port_a> <port_b> [duration_secs]\n  \
+         kestrel-cli monitor [--duration <secs>] <port1> [port2 ...]\n  \
          kestrel-cli ota-keygen <seed_out_path>\n  \
          kestrel-cli ota-sign <seed_path> <board_id_u32> <fw_version> <sec_ver_u32> <image_path> <manifest_out>\n  \
          kestrel-cli ota-verify <pub_hex_64> <board_id_u32> <min_sec_ver_u32> <manifest_path> <image_path>"
@@ -515,6 +516,174 @@ fn run_bridge_daemon(rest: &[String]) -> Result<(), String> {
     let _ = write!(fb, "bridge off\r\n").and_then(|()| fb.flush());
     println!("[kestrel-bridge] summary a_to_b={a_to_b} b_to_a={b_to_a} dropped={dropped}");
     Ok(())
+}
+
+#[derive(Default)]
+struct NodeMonitorState {
+    label: String,
+    node_id: String,
+    role: String,
+    epoch: String,
+    peers: String,
+    admins: String,
+    last_rssi: String,
+    last_snr: String,
+    last_sas: String,
+    events: u64,
+}
+
+fn extract_kv<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    for tok in line.split_whitespace() {
+        if let Some(val) = tok.strip_prefix(key) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn parse_monitor_line(st: &mut NodeMonitorState, line: &str) -> bool {
+    if !line.contains("[KESTREL") {
+        return false;
+    }
+    if line.contains("[KESTREL BOOT]") {
+        if let Some(v) = extract_kv(line, "board=") {
+            st.label = v.to_string();
+        }
+        if let Some(v) = extract_kv(line, "node_id=") {
+            st.node_id = v.to_string();
+        }
+        if let Some(v) = extract_kv(line, "role=") {
+            st.role = v.to_string();
+        }
+        if let Some(v) = extract_kv(line, "epoch=") {
+            st.epoch = v.to_string();
+        }
+        if let Some(v) = extract_kv(line, "peers=") {
+            st.peers = v.to_string();
+        }
+        if let Some(v) = extract_kv(line, "admins=") {
+            st.admins = v.to_string();
+        }
+    }
+    if let Some(v) = extract_kv(line, "rssi=") {
+        st.last_rssi = v.to_string();
+    }
+    if let Some(v) = extract_kv(line, "snr=") {
+        st.last_snr = v.to_string();
+    }
+    if let Some(v) = extract_kv(line, "sas=") {
+        st.last_sas = v.to_string();
+    }
+    st.events += 1;
+    true
+}
+
+fn run_monitor(rest: &[String]) -> Result<(), String> {
+    let mut duration_secs: Option<u64> = None;
+    let mut ports = Vec::new();
+    let mut i = 0usize;
+    while let Some(arg) = rest.get(i) {
+        if arg == "--duration" {
+            let val = rest
+                .get(i + 1)
+                .ok_or_else(|| "missing value for --duration".to_string())?;
+            duration_secs = Some(
+                val.parse::<u64>()
+                    .map_err(|_| "invalid --duration seconds".to_string())?,
+            );
+            i += 2;
+        } else {
+            ports.push(arg.clone());
+            i += 1;
+        }
+    }
+    if ports.is_empty() {
+        return Err(
+            "usage: kestrel-cli monitor [--duration <secs>] <port1> [port2 ...]".to_string(),
+        );
+    }
+
+    let mut nodes: Vec<(File, String, NodeMonitorState)> = Vec::with_capacity(ports.len());
+    for p in &ports {
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(p)
+            .map_err(|e| format!("open {p}: {e}"))?;
+        configure_serial_port_fast(p)?;
+        clear_dtr_rts(&f);
+        let short = p.rsplit('/').next().unwrap_or(p).to_string();
+        nodes.push((
+            f,
+            String::new(),
+            NodeMonitorState {
+                label: short,
+                ..NodeMonitorState::default()
+            },
+        ));
+    }
+
+    println!("[kestrel-monitor] watching {} node(s)...", nodes.len());
+    let start = Instant::now();
+    let mut info_queried = false;
+    let mut lines = Vec::new();
+
+    loop {
+        if let Some(limit) = duration_secs {
+            if start.elapsed() >= Duration::from_secs(limit) {
+                break;
+            }
+        }
+        if !info_queried && start.elapsed() >= Duration::from_millis(1800) {
+            for (f, _, _) in &mut nodes {
+                let _ = write!(f, "info\r\n").and_then(|()| f.flush());
+            }
+            info_queried = true;
+        }
+        for (f, acc, st) in &mut nodes {
+            lines.clear();
+            poll_serial_lines(f, acc, &mut lines);
+            for line in &lines {
+                if parse_monitor_line(st, line) {
+                    println!("[{}] {}", st.label, line);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    print_monitor_summary(&nodes);
+    Ok(())
+}
+
+fn or_dash(s: &str) -> &str {
+    if s.is_empty() {
+        "-"
+    } else {
+        s
+    }
+}
+
+fn print_monitor_summary(nodes: &[(File, String, NodeMonitorState)]) {
+    println!("\n=== KESTREL MESH MONITOR SUMMARY ===");
+    println!(
+        "{:<14} {:<16} {:<8} {:<4} {:<5} {:<6} {:<6} {:<6} {:<6}",
+        "BOARD", "NODE_ID", "ROLE", "EP", "PEERS", "ADMINS", "RSSI", "SNR", "EVENTS"
+    );
+    for (_, _, st) in nodes {
+        println!(
+            "{:<14} {:<16} {:<8} {:<4} {:<5} {:<6} {:<6} {:<6} {:<6}",
+            st.label,
+            or_dash(&st.node_id),
+            or_dash(&st.role),
+            or_dash(&st.epoch),
+            or_dash(&st.peers),
+            or_dash(&st.admins),
+            or_dash(&st.last_rssi),
+            or_dash(&st.last_snr),
+            st.events
+        );
+    }
 }
 
 fn run_ota_subcommand(subcmd: &str, rest: &[String]) -> Result<(), String> {
@@ -725,6 +894,9 @@ fn run() -> Result<(), String> {
     if let Some(first) = args.get(idx).map(String::as_str) {
         if first == "bridge" {
             return run_bridge_daemon(args.get(idx + 1..).unwrap_or(&[]));
+        }
+        if first == "monitor" {
+            return run_monitor(args.get(idx + 1..).unwrap_or(&[]));
         }
         if matches!(first, "ota-keygen" | "ota-sign" | "ota-verify") {
             return run_ota_subcommand(first, args.get(idx + 1..).unwrap_or(&[]));
@@ -1012,5 +1184,30 @@ mod tests {
             ),
             Err(BridgeError::AlreadyBridged)
         );
+    }
+
+    #[test]
+    fn monitor_parser_extracts_boot_rssi_and_sas_telemetry() {
+        let mut st = NodeMonitorState::default();
+        assert!(!parse_monitor_line(&mut st, "random noise"));
+        assert!(parse_monitor_line(
+            &mut st,
+            "[KESTREL BOOT] board=t-display-p4 node_id=cbff8051a73113ec epoch=99 kenc_flash=true gen=124 peers=2 grps=3 admins=1 sec_ver=13 role=client radio_ok=true"
+        ));
+        assert_eq!(st.label, "t-display-p4");
+        assert_eq!(st.node_id, "cbff8051a73113ec");
+        assert_eq!(st.epoch, "99");
+        assert_eq!(st.peers, "2");
+        assert_eq!(st.admins, "1");
+        assert_eq!(st.role, "client");
+
+        assert!(parse_monitor_line(
+            &mut st,
+            "[KESTREL DM_ESTABLISHED] peer=2be498e8d701046d role=initiator sas=006555 hops=0 rssi=-50 snr=11.00"
+        ));
+        assert_eq!(st.last_sas, "006555");
+        assert_eq!(st.last_rssi, "-50");
+        assert_eq!(st.last_snr, "11.00");
+        assert_eq!(st.events, 2);
     }
 }

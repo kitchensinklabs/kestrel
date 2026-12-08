@@ -23,7 +23,7 @@ jobs:
             riscv32imafc-unknown-none-elf
       - name: Verify SPDX license headers
         run: |
-          missing=$(find crates firmware -name '*.rs' -exec grep -L 'SPDX-License-Identifier: Apache-2.0 OR MIT' {} +)
+          missing=$(find crates firmware \( -name '*.rs' -o -name '*.c' -o -name '*.h' \) -exec grep -L 'SPDX-License-Identifier: Apache-2.0 OR MIT' {} +)
           if [ -n "$missing" ]; then
             echo "Missing SPDX header in: $missing"
             exit 1

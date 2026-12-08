@@ -164,3 +164,19 @@ All three hardware nodes were upgraded with `KencFlashStorage` (crash-safe A/B p
 3. **Zero-Knowledge Opaque Bridge Gateway (`OpaqueBridge`, `kestrel-cli bridge`, `RFC-0005 §5`):**
    - Wired `bridge <on|off>`, `group_bridge <text>` (`ok_to_bridge = true`), `@KS BR_UP <hex>` uplink, and `@KS BR_DN <hex>` downlink into `kestrel-bench-app`, plus the key-less `kestrel-cli bridge <port_a> <port_b> [duration_secs]` host daemon.
    - **Live Hardware Proof:** Non-consented `group` (`ok_to_bridge = false`) emitted zero `@KS BR_UP`; consented `group_bridge` emitted raw opaque ciphertext `@KS BR_UP`; downlink `@KS BR_DN` enforced `hop_limit=2` and `TRANSIT_VIA_BRIDGE (0x01)` with zero loop bounce and rejected broker echo with `err=OwnUplinkEcho`.
+
+---
+
+## Phase 15 (`v0.1.0-rc1`): Persisted `AdminController` (`admin.bin`), Live Multi-Node Monitor, Full C11 FFI & 12/12 On-Device Regression Suite
+
+1. **Persisted `AdminController` Allowlist & Monotonic OTA Floor (`admin.bin` in `KENC` v1 Flash):**
+   - Implemented panic-free `AdminController::save_state` / `load_state` (`admin.bin`, magic `KADM`) with upward-only monotonic `advance_security_version` in `kestrel-node::admin` and auto-loaded on boot in `kestrel-bench-app` (`admins=1 sec_ver=13`).
+   - **Live Hardware Proof:** `T3-S3` persisted `P4`'s Ed25519 admin key into `KENC` flash (`admin_allow ... persisted=true`), cold-rebooted (`epoch=69, admins=1, sec_ver=13`), and executed remote encrypted `admin_status` (`ADMIN_OK t3-s3 ...`) from `P4` with **zero re-authorization**.
+2. **Real-World Bugs Found & Fixed During Full On-Device Regression:**
+   - **Half-Duplex Backbone Collision Fix:** Direct 0-hop `DM_HS_MSG2` (`420 ms`) collided with a nearby `RouterBackbone` relaying 123-byte `DM_HS_MSG1` (~550 ms at SF9/BW250); tuned `DM_HS_MSG2` to `780 ms`, `ACK_RECEIPT` to `650 ms`, and `ADMIN_REPLY` to `1,600 ms` — verified clean direct `Noise_IK` (`SAS = 751728`) and persisted `admin_status` with `T-Deck` backbone actively relaying.
+   - **Unrekeyed Bench Chain Refresh in `groups.bin`:** When a node saved `groups.bin` (from receiving another peer's `SKD_DM`) and later rebooted into a higher epoch, its own unrekeyed default bench chain previously stayed pinned to the older epoch; boot now refreshes stale default bench chains while preserving hardware-TRNG rotated keys verbatim.
+   - **Bridge Downlink RSSI Guard:** Preserved real LoRa RF `RSSI`/`SNR` on displays when locally evaluating USB-downlinked `BRIDGE_DN` frames (`rssi_dbm == 0`).
+3. **Live Multi-Node Monitor (`kestrel-cli monitor`), Full C11 FFI Execution & 12/12 On-Device Pass:**
+   - Verified `kestrel-cli monitor --duration 6` simultaneously streaming live telemetry & topology table across all three USB-attached boards (`t-display-p4`, `t-deck`, `t3-s3`).
+   - Expanded `crates/kestrel-ffi/tests/c_abi_test.c` to cover **100% of every symbol in `kestrel.h`** (including `kestrel_verify_ota_manifest` + `kestrel_verify_ota_image` board/rollback/tamper checks), compiled & executed with `cc -std=c11 -Wall -Wextra -Werror`.
+   - **Full `v0.1.0-rc1` Verification:** **37/37** Rust workspace tests, **56/56** Python conformance vectors, **101/101** single-field tamper mutations, **100%** C11 FFI symbols, **5/5** ProVerif proofs, and **12/12** live on-device hardware regression checks passed (with `hi0=0x0 hi1=0x0 brg_raw=0x0 vid_mode=0xb702 vid_hline=1227` on P4).

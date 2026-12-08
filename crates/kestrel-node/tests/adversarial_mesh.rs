@@ -1687,3 +1687,37 @@ fn phase14_pin_upgrade_preserves_epoch_and_survives_kenc_reboot() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase15_kenc_persisted_admin_allowlist_and_monotonic_ota_floor() {
+    use kestrel_node::admin::AdminController;
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("kestrel_p15_admin_{stamp}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut store = KencFileStorage::open(&dir, [0x6D; 32]).unwrap();
+
+    let admin_id = make_id("p15-admin");
+    let mut gate1 = AdminController::<4, 2>::new(true, 0x4B53_5034, 13);
+    gate1.add_admin_pubkey(*admin_id.ed_pub(), false).unwrap();
+    assert!(gate1.advance_security_version(15));
+    assert!(!gate1.advance_security_version(14)); // monotonic: never downgrades!
+    gate1.save_state(&mut store).unwrap();
+
+    // Cold reboot with a lower compiled floor (13) -> MUST restore admin key AND ratchet floor to 15!
+    let mut gate2 = AdminController::<4, 2>::new(true, 0x4B53_5034, 13);
+    let restored = gate2.load_state(&store).unwrap();
+    assert_eq!(restored, 1);
+    assert!(gate2.is_admin_pubkey(admin_id.ed_pub()));
+    assert_eq!(gate2.current_security_version(), 15);
+
+    // Cold reboot with a higher compiled floor (20) -> MUST keep 20, never downgrade to stored 15!
+    let mut gate3 = AdminController::<4, 2>::new(true, 0x4B53_5034, 20);
+    assert_eq!(gate3.load_state(&store).unwrap(), 1);
+    assert_eq!(gate3.current_security_version(), 20);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
