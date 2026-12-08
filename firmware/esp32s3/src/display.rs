@@ -118,6 +118,105 @@ impl<const N: usize> Write for LineBuf<N> {
     }
 }
 
+/// Zero-heap streaming lossless RLE16 + Base64 framebuffer encoder (`[KESTREL FB_BEGIN W H RLE16_B64]`).
+struct Rle16B64Encoder<'a> {
+    emit: &'a mut dyn FnMut(&str),
+    raw_chunk: [u8; 48],
+    raw_len: usize,
+    cur_color: u16,
+    cur_run: u16,
+    has_run: bool,
+}
+
+impl<'a> Rle16B64Encoder<'a> {
+    fn new(width: usize, height: usize, emit: &'a mut dyn FnMut(&str)) -> Self {
+        let mut hdr = LineBuf::<64>::new();
+        let _ = writeln!(hdr, "[KESTREL FB_BEGIN {} {} RLE16_B64]", width, height);
+        emit(hdr.as_str());
+        Self {
+            emit,
+            raw_chunk: [0u8; 48],
+            raw_len: 0,
+            cur_color: 0,
+            cur_run: 0,
+            has_run: false,
+        }
+    }
+
+    fn flush_b64(&mut self) {
+        if self.raw_len == 0 {
+            return;
+        }
+        const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = [0u8; 72];
+        let mut o = 0usize;
+        let mut i = 0usize;
+        while i < self.raw_len {
+            let b0 = self.raw_chunk[i];
+            let has1 = i + 1 < self.raw_len;
+            let has2 = i + 2 < self.raw_len;
+            let b1 = if has1 { self.raw_chunk[i + 1] } else { 0 };
+            let b2 = if has2 { self.raw_chunk[i + 2] } else { 0 };
+            b64[o] = B64[usize::from(b0 >> 2)];
+            b64[o + 1] = B64[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))];
+            b64[o + 2] = if has1 {
+                B64[usize::from(((b1 & 0x0F) << 2) | (b2 >> 6))]
+            } else {
+                b'='
+            };
+            b64[o + 3] = if has2 {
+                B64[usize::from(b2 & 0x3F)]
+            } else {
+                b'='
+            };
+            o += 4;
+            i += 3;
+        }
+        b64[o] = b'\r';
+        b64[o + 1] = b'\n';
+        if let Ok(s) = core::str::from_utf8(b64.get(..o + 2).unwrap_or(&[])) {
+            (self.emit)(s);
+        }
+        self.raw_len = 0;
+    }
+
+    fn emit_run(&mut self, count: u16, color: u16) {
+        let cnt = count.to_le_bytes();
+        let col = color.to_le_bytes();
+        self.raw_chunk[self.raw_len] = cnt[0];
+        self.raw_chunk[self.raw_len + 1] = cnt[1];
+        self.raw_chunk[self.raw_len + 2] = col[0];
+        self.raw_chunk[self.raw_len + 3] = col[1];
+        self.raw_len += 4;
+        if self.raw_len == self.raw_chunk.len() {
+            self.flush_b64();
+        }
+    }
+
+    fn push_pixel(&mut self, color: u16) {
+        if self.has_run && self.cur_color == color && self.cur_run < u16::MAX {
+            self.cur_run += 1;
+        } else {
+            if self.has_run {
+                let (cnt, col) = (self.cur_run, self.cur_color);
+                self.emit_run(cnt, col);
+            }
+            self.cur_color = color;
+            self.cur_run = 1;
+            self.has_run = true;
+        }
+    }
+
+    fn finish(mut self) {
+        if self.has_run {
+            let (cnt, col) = (self.cur_run, self.cur_color);
+            self.emit_run(cnt, col);
+        }
+        self.flush_b64();
+        (self.emit)("[KESTREL FB_END]\r\n");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // LilyGO T3-S3 V1.x: 128x64 SSD1306 I2C OLED (SDA=GPIO18, SCL=GPIO17, 0x3C)
 // ---------------------------------------------------------------------------
@@ -288,6 +387,32 @@ pub mod oled {
 
             self.flush();
         }
+
+        fn dump_diagnostics(&mut self, include_fb: bool, emit: &mut dyn FnMut(&str)) {
+            let mut info = LineBuf::<96>::new();
+            let _ = writeln!(
+                info,
+                "[KESTREL DISP_STAT] board=t3-s3 panel=SSD1306_128x64 present={}",
+                self.present
+            );
+            emit(info.as_str());
+            if !include_fb || !self.present {
+                return;
+            }
+            const OLED_ON: u16 = ((64u16 & 0xF8) << 8) | ((196u16 & 0xFC) << 3) | (255u16 >> 3);
+            const OLED_OFF: u16 = ((6u16 & 0xF8) << 8) | ((10u16 & 0xFC) << 3) | (16u16 >> 3);
+            let mut enc = Rle16B64Encoder::new(128, 64, emit);
+            for y in 0..64usize {
+                let page = y / 8;
+                let bit = 1u8 << (y % 8);
+                let row_base = page * 128;
+                for x in 0..128usize {
+                    let on = (self.fb[row_base + x] & bit) != 0;
+                    enc.push_pixel(if on { OLED_ON } else { OLED_OFF });
+                }
+            }
+            enc.finish();
+        }
     }
 }
 
@@ -324,6 +449,210 @@ pub mod tft {
         cs: Output<'d>,
         dc: Output<'d>,
         _bl: Output<'d>,
+        last_state: Option<DisplayState>,
+    }
+
+    trait TftCanvas {
+        fn fill_rect(&mut self, x: u16, y: u16, w: u16, h: u16, color: u16);
+        fn draw_char_2x(&mut self, x: u16, y: u16, ch: u8, fg: u16, bg: u16);
+    }
+
+    struct BandCanvas {
+        y_start: u16,
+        y_end: u16,
+        pixels: [u16; 320 * 16],
+    }
+
+    impl BandCanvas {
+        fn new(y_start: u16) -> Self {
+            Self {
+                y_start,
+                y_end: (y_start + 16).min(HEIGHT),
+                pixels: [COL_BG; 320 * 16],
+            }
+        }
+    }
+
+    impl TftCanvas for BandCanvas {
+        fn fill_rect(&mut self, x: u16, y: u16, w: u16, h: u16, color: u16) {
+            if w == 0 || h == 0 || x >= WIDTH || y >= HEIGHT {
+                return;
+            }
+            let x1 = (x + w).min(WIDTH);
+            let y0 = y.max(self.y_start);
+            let y1 = (y + h).min(self.y_end);
+            if y0 >= y1 {
+                return;
+            }
+            for py in y0..y1 {
+                let row = usize::from(py - self.y_start) * usize::from(WIDTH);
+                for px in x..x1 {
+                    self.pixels[row + usize::from(px)] = color;
+                }
+            }
+        }
+
+        fn draw_char_2x(&mut self, x: u16, y: u16, ch: u8, fg: u16, bg: u16) {
+            if x + 12 > WIDTH || y + 16 > HEIGHT {
+                return;
+            }
+            if y + 16 <= self.y_start || y >= self.y_end {
+                return;
+            }
+            let g = glyph_5x7(ch);
+            for row in 0..8usize {
+                for col in 0..6usize {
+                    let on = if row < 7 && col < 5 {
+                        (g[col] & (1 << row)) != 0
+                    } else {
+                        false
+                    };
+                    let color = if on { fg } else { bg };
+                    for dy in 0..2usize {
+                        let py = y + (row * 2 + dy) as u16;
+                        if py < self.y_start || py >= self.y_end {
+                            continue;
+                        }
+                        let dst_row = usize::from(py - self.y_start) * usize::from(WIDTH);
+                        for dx in 0..2usize {
+                            let px = usize::from(x) + col * 2 + dx;
+                            self.pixels[dst_row + px] = color;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_text_2x<C: TftCanvas>(
+        c: &mut C,
+        x0: u16,
+        y: u16,
+        text: &str,
+        max_chars: usize,
+        fg: u16,
+        bg: u16,
+    ) {
+        let bytes = text.as_bytes();
+        for i in 0..max_chars {
+            let ch = bytes.get(i).copied().unwrap_or(b' ');
+            c.draw_char_2x(x0 + (i as u16) * 12, y, ch, fg, bg);
+        }
+    }
+
+    fn draw_card<C: TftCanvas>(c: &mut C, x: u16, y: u16, w: u16, h: u16, accent: u16, fill: u16) {
+        c.fill_rect(x, y, w, h, COL_BORDER);
+        if w > 2 && h > 2 {
+            c.fill_rect(x + 1, y + 1, w - 2, h - 2, fill);
+            c.fill_rect(x + 1, y + 1, 3, h - 2, accent);
+        }
+    }
+
+    fn render_dashboard<C: TftCanvas>(c: &mut C, s: &DisplayState) {
+        c.fill_rect(0, 0, WIDTH, 30, COL_HEADER);
+        c.fill_rect(0, 30, WIDTH, 2, COL_CYAN);
+        draw_text_2x(c, 8, 7, "KESTREL v1 // T-DECK", 25, COL_WHITE, COL_HEADER);
+
+        draw_card(
+            c,
+            6,
+            38,
+            WIDTH - 12,
+            64,
+            if s.radio_ok { COL_GREEN } else { COL_GOLD },
+            COL_CARD,
+        );
+        let mut l1 = LineBuf::<25>::new();
+        let _ = write!(
+            l1,
+            "{} EP:{} {}",
+            s.role,
+            s.epoch,
+            if s.radio_ok { "SX1262 OK" } else { "FAULT" }
+        );
+        draw_text_2x(
+            c,
+            14,
+            43,
+            l1.as_str(),
+            24,
+            if s.radio_ok { COL_GREEN } else { COL_GOLD },
+            COL_CARD,
+        );
+
+        let nid = core::str::from_utf8(&s.node_id_hex).unwrap_or("?");
+        let mut l2 = LineBuf::<25>::new();
+        let _ = write!(l2, "ID:{}", nid);
+        draw_text_2x(c, 14, 63, l2.as_str(), 24, COL_WHITE, COL_CARD);
+
+        let mut l3 = LineBuf::<25>::new();
+        let _ = write!(
+            l3,
+            "906.8M SF{} 0x{:04X} {}",
+            s.sf,
+            s.sync_word,
+            if s.persisted { "KENC" } else { "RAM" }
+        );
+        draw_text_2x(c, 14, 83, l3.as_str(), 24, COL_MUTED, COL_CARD);
+
+        draw_card(
+            c,
+            6,
+            108,
+            WIDTH - 12,
+            46,
+            if s.last_sas.is_some() {
+                COL_GOLD
+            } else {
+                COL_CYAN
+            },
+            COL_CARD,
+        );
+        let mut l4 = LineBuf::<25>::new();
+        let _ = write!(
+            l4,
+            "TX:{:<3} RX:{:<3} RLY:{:<3}",
+            s.tx_count, s.rx_count, s.relay_count
+        );
+        draw_text_2x(c, 14, 114, l4.as_str(), 24, COL_CYAN, COL_CARD);
+
+        let mut l5 = LineBuf::<25>::new();
+        if let Some(sas) = s.last_sas {
+            let _ = write!(l5, "SAS:{:06}  {}dBm", sas, s.last_rssi);
+            draw_text_2x(c, 14, 134, l5.as_str(), 24, COL_GOLD, COL_CARD);
+        } else {
+            let _ = write!(
+                l5,
+                "RSSI:{}dBm SNR:{}.{}dB",
+                s.last_rssi,
+                s.last_snr_tenths / 10,
+                (s.last_snr_tenths % 10).abs()
+            );
+            draw_text_2x(c, 14, 134, l5.as_str(), 24, COL_WHITE, COL_CARD);
+        }
+
+        draw_card(c, 6, 160, WIDTH - 12, 46, COL_GREEN, COL_CARD);
+        let hl =
+            core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[])).unwrap_or("");
+        draw_text_2x(c, 14, 166, hl, 24, COL_GREEN, COL_CARD);
+
+        let msg =
+            core::str::from_utf8(s.last_msg.get(..s.last_msg_len).unwrap_or(&[])).unwrap_or("");
+        let line_a = msg.get(..msg.len().min(24)).unwrap_or("");
+        draw_text_2x(c, 14, 186, line_a, 24, COL_WHITE, COL_CARD);
+
+        draw_card(c, 6, 211, WIDTH - 12, 25, COL_CYAN, COL_INPUT);
+        let mut comp = LineBuf::<25>::new();
+        if s.compose_len > 0 {
+            let typed =
+                core::str::from_utf8(s.compose.get(..s.compose_len).unwrap_or(&[])).unwrap_or("");
+            let start = typed.len().saturating_sub(21);
+            let _ = write!(comp, "> {}_", typed.get(start..).unwrap_or(""));
+            draw_text_2x(c, 14, 216, comp.as_str(), 24, COL_GOLD, COL_INPUT);
+        } else {
+            let _ = write!(comp, "> TYPE GROUP MSG + ENT");
+            draw_text_2x(c, 14, 216, comp.as_str(), 24, COL_MUTED, COL_INPUT);
+        }
     }
 
     impl<'a, 'd> St7789Tft<'a, 'd> {
@@ -340,6 +669,7 @@ pub mod tft {
                 cs,
                 dc,
                 _bl: bl,
+                last_state: None,
             };
             tft.write_cmd(0x01, &[]); // SWRESET
             delay.delay_millis(120);
@@ -443,139 +773,44 @@ pub mod tft {
             let _ = spi.write(&buf);
             self.cs.set_high();
         }
+    }
 
-        fn draw_text_2x(
-            &mut self,
-            x0: u16,
-            y: u16,
-            text: &str,
-            max_chars: usize,
-            fg: u16,
-            bg: u16,
-        ) {
-            let bytes = text.as_bytes();
-            for i in 0..max_chars {
-                let ch = bytes.get(i).copied().unwrap_or(b' ');
-                self.draw_char_2x(x0 + (i as u16) * 12, y, ch, fg, bg);
-            }
+    impl TftCanvas for St7789Tft<'_, '_> {
+        fn fill_rect(&mut self, x: u16, y: u16, w: u16, h: u16, color: u16) {
+            St7789Tft::fill_rect(self, x, y, w, h, color);
         }
-        fn draw_card(&mut self, x: u16, y: u16, w: u16, h: u16, accent: u16, fill: u16) {
-            self.fill_rect(x, y, w, h, COL_BORDER);
-            if w > 2 && h > 2 {
-                self.fill_rect(x + 1, y + 1, w - 2, h - 2, fill);
-                self.fill_rect(x + 1, y + 1, 3, h - 2, accent);
-            }
+
+        fn draw_char_2x(&mut self, x: u16, y: u16, ch: u8, fg: u16, bg: u16) {
+            St7789Tft::draw_char_2x(self, x, y, ch, fg, bg);
         }
     }
 
     impl DisplaySink for St7789Tft<'_, '_> {
         fn render(&mut self, s: &DisplayState) {
-            // Top header bar with crisp cyan bottom rule
-            self.fill_rect(0, 0, WIDTH, 30, COL_HEADER);
-            self.fill_rect(0, 30, WIDTH, 2, COL_CYAN);
-            self.draw_text_2x(8, 7, "KESTREL v1 // T-DECK", 25, COL_WHITE, COL_HEADER);
+            self.last_state = Some(*s);
+            render_dashboard(self, s);
+        }
 
-            // Node status & identity card
-            self.draw_card(
-                6,
-                38,
-                WIDTH - 12,
-                64,
-                if s.radio_ok { COL_GREEN } else { COL_GOLD },
-                COL_CARD,
-            );
-            let mut l1 = LineBuf::<25>::new();
-            let _ = write!(
-                l1,
-                "{} EP:{} {}",
-                s.role,
-                s.epoch,
-                if s.radio_ok { "SX1262 OK" } else { "FAULT" }
-            );
-            self.draw_text_2x(
-                14,
-                43,
-                l1.as_str(),
-                24,
-                if s.radio_ok { COL_GREEN } else { COL_GOLD },
-                COL_CARD,
-            );
-
-            let nid = core::str::from_utf8(&s.node_id_hex).unwrap_or("?");
-            let mut l2 = LineBuf::<25>::new();
-            let _ = write!(l2, "ID:{}", nid);
-            self.draw_text_2x(14, 63, l2.as_str(), 24, COL_WHITE, COL_CARD);
-
-            let mut l3 = LineBuf::<25>::new();
-            let _ = write!(
-                l3,
-                "906.8M SF{} 0x{:04X} {}",
-                s.sf,
-                s.sync_word,
-                if s.persisted { "KENC" } else { "RAM" }
-            );
-            self.draw_text_2x(14, 83, l3.as_str(), 24, COL_MUTED, COL_CARD);
-
-            // RF telemetry & link signal / SAS card
-            self.draw_card(
-                6,
-                108,
-                WIDTH - 12,
-                46,
-                if s.last_sas.is_some() {
-                    COL_GOLD
-                } else {
-                    COL_CYAN
-                },
-                COL_CARD,
-            );
-            let mut l4 = LineBuf::<25>::new();
-            let _ = write!(
-                l4,
-                "TX:{:<3} RX:{:<3} RLY:{:<3}",
-                s.tx_count, s.rx_count, s.relay_count
-            );
-            self.draw_text_2x(14, 114, l4.as_str(), 24, COL_CYAN, COL_CARD);
-
-            let mut l5 = LineBuf::<25>::new();
-            if let Some(sas) = s.last_sas {
-                let _ = write!(l5, "SAS:{:06}  {}dBm", sas, s.last_rssi);
-                self.draw_text_2x(14, 134, l5.as_str(), 24, COL_GOLD, COL_CARD);
-            } else {
-                let _ = write!(
-                    l5,
-                    "RSSI:{}dBm SNR:{}.{}dB",
-                    s.last_rssi,
-                    s.last_snr_tenths / 10,
-                    (s.last_snr_tenths % 10).abs()
-                );
-                self.draw_text_2x(14, 134, l5.as_str(), 24, COL_WHITE, COL_CARD);
+        fn dump_diagnostics(&mut self, include_fb: bool, emit: &mut dyn FnMut(&str)) {
+            emit("[KESTREL DISP_STAT] board=t-deck panel=ST7789V_320x240\r\n");
+            if !include_fb {
+                return;
             }
-
-            // Live event & last verified message card
-            self.draw_card(6, 160, WIDTH - 12, 46, COL_GREEN, COL_CARD);
-            let hl =
-                core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[])).unwrap_or("");
-            self.draw_text_2x(14, 166, hl, 24, COL_GREEN, COL_CARD);
-
-            let msg =
-                core::str::from_utf8(s.last_msg.get(..s.last_msg_len).unwrap_or(&[])).unwrap_or("");
-            let line_a = msg.get(..msg.len().min(24)).unwrap_or("");
-            self.draw_text_2x(14, 186, line_a, 24, COL_WHITE, COL_CARD);
-
-            // Bottom T-Deck Keyboard Compose Bar
-            self.draw_card(6, 211, WIDTH - 12, 25, COL_CYAN, COL_INPUT);
-            let mut comp = LineBuf::<25>::new();
-            if s.compose_len > 0 {
-                let typed = core::str::from_utf8(s.compose.get(..s.compose_len).unwrap_or(&[]))
-                    .unwrap_or("");
-                let start = typed.len().saturating_sub(21);
-                let _ = write!(comp, "> {}_", typed.get(start..).unwrap_or(""));
-                self.draw_text_2x(14, 216, comp.as_str(), 24, COL_GOLD, COL_INPUT);
-            } else {
-                let _ = write!(comp, "> TYPE GROUP MSG + ENT");
-                self.draw_text_2x(14, 216, comp.as_str(), 24, COL_MUTED, COL_INPUT);
+            let Some(state) = self.last_state else {
+                return;
+            };
+            let mut enc = Rle16B64Encoder::new(usize::from(WIDTH), usize::from(HEIGHT), emit);
+            let mut y = 0u16;
+            while y < HEIGHT {
+                let mut band = BandCanvas::new(y);
+                render_dashboard(&mut band, &state);
+                let rows = usize::from(band.y_end - band.y_start);
+                for &px in &band.pixels[..rows * usize::from(WIDTH)] {
+                    enc.push_pixel(px);
+                }
+                y += 16;
             }
+            enc.finish();
         }
     }
 }

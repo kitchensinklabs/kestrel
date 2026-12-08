@@ -11,14 +11,17 @@
 pub mod admin;
 pub mod bridge;
 
-use kestrel_core::crypto::{verify_beacon, CryptoError, KeyStore, KeyStoreError, NodeIdentity};
+use kestrel_core::crypto::{
+    verify_beacon, verify_link_probe, CryptoError, KeyStore, KeyStoreError, NodeIdentity,
+};
 use kestrel_core::group::{GroupChannel, GroupMode, SenderKeyDist, MAX_SENDER_KEY_DIST_CBOR_LEN};
 use kestrel_core::noise::{DmSession, VerifiedAck};
 use kestrel_core::replay::{ReplayVerdict, ReplayWindow};
 use kestrel_core::routing::{
     compute_ack_hop_budget, csma_rebroadcast_window, lora_airtime_ms, should_emit_error_or_ack,
     DutyCycleTracker, HandshakeRateLimiter, NextHopTable, NodeRole, OpaqueRelayLimiter,
-    RelaySeenRing, SlotWindow, ROUTE_TTL_MS,
+    RelaySeenRing, ReliableDmQueue, ReliableRetryTx, SlotWindow, MAX_LOCAL_PENDING_DM,
+    ROUTE_TTL_MS,
 };
 use kestrel_core::wire::{
     node_handle, FrameHeader, FrameType, WireError, HEADER_LEN, LORA_MAX_FRAME_LEN,
@@ -89,6 +92,15 @@ pub enum RxEvent {
     },
     /// End-to-end authenticated `ACK_RECEIPT` verified.
     AckVerified(VerifiedAck),
+    /// 1-hop Ed25519-authenticated `LINK_CONTROL` neighbor probe verified (`RFC-0004 §2.3 #2`).
+    LinkProbeAccepted {
+        /// Direct 1-hop neighbor `NodeId`.
+        src_id: [u8; 8],
+        /// Neighbor's 16-bit routing handle.
+        peer_handle: u16,
+        /// Neighbor's advertised role byte (`0=Leaf, 1=Client, 2=RouterBackbone, 3=RouterFill`).
+        peer_role_byte: u8,
+    },
     /// Frame was an echo of our own locally originated transmission.
     OwnEcho,
     /// Valid opaque third-party frame (not addressed to us / unknown group); relay decision still applies.
@@ -175,6 +187,7 @@ pub struct KestrelNode<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const 
     replay: [ReplaySlot; MAX_PEERS],
     relay_ring: RelaySeenRing<64>,
     next_hops: NextHopTable<MAX_PEERS>,
+    reliable_dm: ReliableDmQueue<MAX_LOCAL_PENDING_DM>,
     opaque_limiter: OpaqueRelayLimiter<MAX_PEERS>,
     hs_limiter: HandshakeRateLimiter<MAX_PEERS>,
     outbound: [OutboundEcho; 32],
@@ -208,6 +221,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             replay: [ReplaySlot::empty(); MAX_PEERS],
             relay_ring: RelaySeenRing::new(600_000),
             next_hops: NextHopTable::new(ROUTE_TTL_MS),
+            reliable_dm: ReliableDmQueue::new(),
             opaque_limiter: OpaqueRelayLimiter::rfc_default(),
             hs_limiter: HandshakeRateLimiter::rfc_default(),
             outbound: [OutboundEcho::empty(); 32],
@@ -424,6 +438,43 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
     pub fn allow_handshake(&mut self, src_id: [u8; 8], now_ms: u64) -> bool {
         let is_known = self.keystore.get(&src_id).is_some();
         self.hs_limiter.allow(src_id, is_known, now_ms)
+    }
+
+    /// Count currently unacknowledged reliable DMs waiting for an authenticated `ACK_RECEIPT`.
+    #[must_use]
+    pub fn pending_reliable_dm_count(&self) -> usize {
+        self.reliable_dm.pending_count()
+    }
+
+    /// Poll for a due reliable DM retry (`RFC-0004 §2.3`), automatically clearing `NextHopTable`
+    /// and setting `TRANSIT_FALLBACK_FLOOD` after 2 directed failures.
+    pub fn poll_reliable_dm_retry(
+        &mut self,
+        now_ms: u64,
+        out: &mut [u8],
+    ) -> Option<ReliableRetryTx> {
+        self.reliable_dm
+            .poll_due_retry(now_ms, &mut self.next_hops, out)
+    }
+
+    /// Build a 1-hop Ed25519-authenticated `LINK_CONTROL` neighbor probe (`RFC-0004 §2.3 #2`).
+    pub fn send_link_probe(&mut self, out: &mut [u8]) -> Result<usize, NodeError> {
+        let seq = self.alloc_seq()?;
+        let role_byte = match self.role {
+            NodeRole::Leaf => 0,
+            NodeRole::Client => 1,
+            NodeRole::RouterBackbone => 2,
+            NodeRole::RouterFill => 3,
+        };
+        let n = self
+            .identity
+            .build_link_probe(self.epoch, seq, role_byte, out)
+            .map_err(NodeError::Crypto)?;
+        self.check_and_record_local_tx(n)?;
+        if let Some(frame) = out.get(..n) {
+            self.record_outbound(self.epoch, seq, frame);
+        }
+        Ok(n)
     }
 
     /// Install an established `DmSession` for `peer_id`.
@@ -664,6 +715,11 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         self.check_and_record_local_tx(n)?;
         if let Some(frame) = out.get(..n) {
             self.record_outbound(epoch, seq, frame);
+            if want_ack && now_ms > 0 {
+                let _ = self
+                    .reliable_dm
+                    .track(peer_id, epoch, seq, frame, 4_000, now_ms);
+            }
         }
         Ok(n)
     }
@@ -1001,6 +1057,12 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                     match found {
                         Some(Ok(v_ack)) => {
                             let _ = self.commit_replay(hdr.src_id, hdr.epoch, hdr.seq);
+                            // Cancel pending reliable DM ONLY on cryptographically verified ACK (RFC-0004 §2.4).
+                            let _ = self.reliable_dm.acknowledge(
+                                hdr.src_id,
+                                v_ack.acked_epoch,
+                                v_ack.acked_seq,
+                            );
                             // RFC-0004 §2.3: learn next_hop ONLY from cryptographically verified ACK_RECEIPT.
                             if hdr.relay_id != 0 {
                                 self.next_hops.learn(hdr.src_id, hdr.relay_id, now_ms);
@@ -1045,7 +1107,33 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                     RxEvent::OpaqueTransit
                 }
             }
-            FrameType::DmHandshake | FrameType::LinkControl => {
+            FrameType::LinkControl => {
+                if self.check_replay(hdr.src_id, hdr.epoch, hdr.seq) == ReplayVerdict::RejectReplay
+                {
+                    RxEvent::Dropped(DropReason::Replay)
+                } else {
+                    match verify_link_probe(raw, &self.keystore) {
+                        Ok((_, peer_role_byte)) => {
+                            let _ = self.commit_replay(hdr.src_id, hdr.epoch, hdr.seq);
+                            let peer_handle = node_handle(&hdr.src_id);
+                            // RFC-0004 §2.3 #2: learn 1-hop non-Leaf neighbor into NextHopTable.
+                            if peer_role_byte != 0 {
+                                self.next_hops.learn(hdr.src_id, peer_handle, now_ms);
+                            }
+                            RxEvent::LinkProbeAccepted {
+                                src_id: hdr.src_id,
+                                peer_handle,
+                                peer_role_byte,
+                            }
+                        }
+                        Err(CryptoError::UnknownSenderIdentity) => {
+                            RxEvent::Dropped(DropReason::UnknownContext)
+                        }
+                        Err(_) => RxEvent::Dropped(DropReason::AuthFailed),
+                    }
+                }
+            }
+            FrameType::DmHandshake => {
                 if addressed_to_us {
                     RxEvent::Dropped(DropReason::UnknownContext)
                 } else {

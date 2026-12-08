@@ -17,7 +17,7 @@ use kestrel_core::cbor::{CborReader, CborWriter};
 use kestrel_core::crypto::{hkdf_expand_32, NodeIdentity};
 use kestrel_core::group::{GroupChannel, GroupMode};
 use kestrel_core::noise::NoiseHandshake;
-use kestrel_core::routing::NodeRole;
+use kestrel_core::routing::{NodeRole, RelaySeenRing};
 use kestrel_core::wire::{FrameHeader, FrameType, HEADER_LEN, LORA_MAX_FRAME_LEN};
 use kestrel_hal::{CryptoRng, LoRaConfig, MonotonicClock, PacketRadio, RadioError, StorageError};
 use kestrel_node::{KestrelNode, RxEvent};
@@ -54,6 +54,8 @@ const HS_STAGE_MSG2: u8 = 0x02;
 
 const MAX_PENDING_TX: usize = 6;
 const CMD_BUF_LEN: usize = 384;
+/// RFC-0004-compliant timer-driven discovery beacon interval (zero broadcast amplification).
+const PERIODIC_BEACON_INTERVAL_MS: u64 = 45_000;
 
 /// Non-blocking serial console abstraction (USB-Serial/JTAG or UART0).
 pub trait SerialConsole {
@@ -198,8 +200,7 @@ pub struct BenchApp<
     cmd_buf: [u8; CMD_BUF_LEN],
     cmd_len: usize,
     require_relayed: bool,
-    boot_beacon_sent: bool,
-    boot_ms: u64,
+    next_beacon_ms: u64,
     led_activity_until_ms: u64,
     silicon_ver: [u8; 6],
     radio_ready: bool,
@@ -430,6 +431,9 @@ impl<
         };
 
         let boot_ms = clock.now_ms();
+        let nid = *node.identity().node_id();
+        let boot_jitter = u64::from(nid[0] ^ nid[7]) * 12;
+        let initial_beacon_ms = boot_ms.saturating_add(1_500 + boot_jitter);
         // Welcome boot indicator pulse: 3 crisp flashes if radio initialized cleanly.
         if radio_ready {
             for _ in 0..3 {
@@ -467,8 +471,7 @@ impl<
             cmd_buf: [0u8; CMD_BUF_LEN],
             cmd_len: 0,
             require_relayed: false,
-            boot_beacon_sent: false,
-            boot_ms,
+            next_beacon_ms: initial_beacon_ms,
             led_activity_until_ms: boot_ms.saturating_add(400),
             silicon_ver,
             radio_ready,
@@ -660,14 +663,13 @@ impl<
         };
         self.led.set(led_on);
 
-        // Send initial signed beacon 1.5s + spread jitter after boot to avoid simultaneous-boot collisions.
-        if self.radio_ready && !self.boot_beacon_sent {
+        // Periodic timer-driven Ed25519 discovery beacon (boot + 1.5s, then every 45s + jitter)
+        // so newly booted or roaming peers automatically exchange keys with zero broadcast amplification.
+        if self.radio_ready && now >= self.next_beacon_ms {
             let nid = self.node.identity().node_id();
             let jitter = u64::from(nid[0] ^ nid[7]) * 12;
-            if now.saturating_sub(self.boot_ms) >= 1_500 + jitter {
-                self.boot_beacon_sent = true;
-                self.queue_beacon(now);
-            }
+            self.next_beacon_ms = now.saturating_add(PERIODIC_BEACON_INTERVAL_MS + jitter);
+            self.queue_beacon(now);
         }
 
         // 1. Poll SX1262 RX
@@ -691,7 +693,22 @@ impl<
             }
         }
 
-        // 2. Drain scheduled TX queue
+        // 2. Poll due reliable DM retries (RFC-0004 §2.3: 2 directed retries -> FALLBACK_FLOOD)
+        if self.radio_ready {
+            let mut retry_buf = [0u8; LORA_MAX_FRAME_LEN];
+            if let Some(retry) = self.node.poll_reliable_dm_retry(now, &mut retry_buf) {
+                if let Some(rf) = retry_buf.get(..retry.frame_len) {
+                    let tag = if retry.is_fallback_flood {
+                        "DM_FLOOD_RETRY"
+                    } else {
+                        "DM_RETRY"
+                    };
+                    self.enqueue_tx(rf, now, tag);
+                }
+            }
+        }
+
+        // 3. Drain scheduled TX queue
         self.drain_tx_queue(now);
 
         // 3. Poll serial console input
@@ -778,6 +795,9 @@ impl<
                         if tag == "RELAY" {
                             self.relay_count = self.relay_count.saturating_add(1);
                             self.set_headline("BLIND RELAY TX");
+                        } else if tag == "RELAY_LOCAL" {
+                            self.relay_count = self.relay_count.saturating_add(1);
+                            self.display_dirty = true;
                         } else {
                             self.display_dirty = true;
                         }
@@ -845,6 +865,24 @@ impl<
             return;
         }
 
+        // RFC-0004 §3.1: cancel any pending queued Client relay if a distinct neighbor already relayed it.
+        let our_role = self.node.role();
+        for slot in &mut self.tx_queue {
+            if slot.used && (slot.tag == "RELAY" || slot.tag == "RELAY_LOCAL") {
+                if let Some(q_frame) = slot.buf.get(..slot.len) {
+                    if RelaySeenRing::<1>::should_cancel_queued_relay(q_frame, frame, our_role) {
+                        slot.used = false;
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL RELAY_CANCEL] duplicate_overheard type={:?} src={}",
+                            hdr.frame_type,
+                            src_str
+                        );
+                    }
+                }
+            }
+        }
+
         let mut pt_out = [0u8; LORA_MAX_FRAME_LEN];
         let mut ack_out = [0u8; LORA_MAX_FRAME_LEN];
         let mut relay_out = [0u8; LORA_MAX_FRAME_LEN];
@@ -888,9 +926,9 @@ impl<
                         let chain = derive_bench_sender_chain(&src_id, hdr.epoch);
                         let _ = grp.set_sender_chain(src_id, chain);
                     }
+                    self.set_headline("BEACON VERIFIED");
+                    self.set_last_msg(src_str);
                 }
-                self.set_headline("BEACON VERIFIED");
-                self.set_last_msg(src_str);
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL BEACON] peer={} hops={} rssi={} snr={:.2}",
@@ -979,6 +1017,21 @@ impl<
                     snr_db
                 );
             }
+            RxEvent::LinkProbeAccepted {
+                src_id: _,
+                peer_handle,
+                peer_role_byte,
+            } => {
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL LINK_PROBE] peer={} handle=0x{:04x} role={} rssi={} snr={:.2}",
+                    src_str,
+                    peer_handle,
+                    peer_role_byte,
+                    rssi_dbm,
+                    snr_db
+                );
+            }
             RxEvent::OwnEcho => {
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
@@ -1026,6 +1079,14 @@ impl<
                 None => 60,
             };
             let jitter = u64::from(own_id[7] & 0x0F) * 3;
+            let relay_tag = if matches!(
+                report.event,
+                RxEvent::GroupDelivered { .. } | RxEvent::BeaconAccepted { .. }
+            ) {
+                "RELAY_LOCAL"
+            } else {
+                "RELAY"
+            };
             if let Some(rf) = relay_out.get(..report.relay_len) {
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
@@ -1035,7 +1096,7 @@ impl<
                     hdr.hop_limit.saturating_sub(1),
                     slot_ms + jitter
                 );
-                self.enqueue_tx(rf, now.saturating_add(slot_ms + jitter), "RELAY");
+                self.enqueue_tx(rf, now.saturating_add(slot_ms + jitter), relay_tag);
             }
         }
     }
@@ -1622,9 +1683,18 @@ impl<
             "routes" => {
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL ROUTES] active_next_hops={}",
-                    self.node.active_route_count(now)
+                    "[KESTREL ROUTES] active_next_hops={} pending_dms={}",
+                    self.node.active_route_count(now),
+                    self.node.pending_reliable_dm_count()
                 );
+            }
+            "link_probe" => {
+                let mut frame = [0u8; LORA_MAX_FRAME_LEN];
+                if let Ok(n) = self.node.send_link_probe(&mut frame) {
+                    if let Some(f) = frame.get(..n) {
+                        self.enqueue_tx(f, now, "LINK_PROBE");
+                    }
+                }
             }
             "save_replay" => {
                 let ok = if self.storage_ok {

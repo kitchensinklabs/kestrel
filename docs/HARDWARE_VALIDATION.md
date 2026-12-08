@@ -95,3 +95,17 @@ All three hardware nodes were upgraded with `KencFlashStorage` (crash-safe A/B p
    - Added fixed-size zero-heap `OpaqueRelayLimiter` (4/10s per-source, 20/10s global) inside relay admission and `HandshakeRateLimiter` (4/s global, 1/10s per unknown source) on `DM_HANDSHAKE`.
 4. **Persisted `AuthReplayTable` in `KENC` v1 Flash (`RFC-0004 §1`):**
    - Implemented panic-free `save_replay_table` / `load_replay_table` (`replay_tbl.bin` inside `KENC` v1 AEAD storage), automatically restored inside `KestrelNode::boot_with_storage` and live-verified on ESP32-P4 (`[KESTREL REPLAY_SAVE] persisted=true`).
+
+---
+
+## Phase 11: Reliable DM Queue, `LINK_CONTROL` 1-Hop Probes, Duplicate Relay Cancellation & All-Board `fb_snap`
+
+1. **720 Mbps Burst Mode P4 Alignment Lock & Cross-Board `fb_snap` Diagnostics:**
+   - Tuned ESP32-P4 RM69A10 MIPI-DSI to `720.0 Mbps/lane` (`M=36, N=1` on ECO2 20 MHz refclk) + `60.0 MHz` RGB565 in Burst with Sync Pulses (`vid_mode_type = 2`, exact `1.500×` ratio, `vid_hline = 1227`, `379 B` peak FIFO < 512 B). Live silicon telemetry verified **`hi0=0x0 hi1=0x0 brg_raw=0x0 vid_mode=0xb702 vid_hline=1227`**.
+   - Added lossless RLE16 + Base64 framebuffer snapshot capture (`fb_snap`) across **all three physical boards** (`T-Display-P4` `568×1232` PSRAM front buffer, `T-Deck` `320×240` zero-heap banded canvas, `T3-S3` `128×64` SSD1306 page buffer) and verified 100% pixel reconstruction on all three (`699,776/699,776`, `76,800/76,800`, `8,192/8,192`).
+   - Added RFC-0004-compliant timer-driven periodic discovery beacons (`45 s + jitter`, zero broadcast amplification) and non-clobbering `GROUP A-Ed25519` headlines so any rebooted board automatically rediscovers running peers without overwriting active chat messages.
+2. **RFC-0004 Reliable DM Retransmission, Duplicate Relay Cancellation & 1-Hop `LINK_CONTROL` Probes:**
+   - Implemented zero-heap `ReliableDmQueue<8>` (2 directed retries → automatic `NextHopTable` eviction + `TRANSIT_FALLBACK_FLOOD` on attempt #3; cancelled strictly by verified `ACK_RECEIPT`), `RelaySeenRing::should_cancel_queued_relay` (`Client`-only cancellation on distinct `relay_id`), and 91-byte Ed25519-authenticated 1-hop `LINK_CONTROL` probes (`hop_start=0, hop_limit=0`, never relayed).
+   - **Live 3-Board RF Proof:** `T-Deck` transmitted `LINK_PROBE` (`91 B`) → both `T-Display-P4` (`-42 dBm / +10.25 dB`) and `T3-S3` (`-29 dBm / +10.75 dB`) verified `handle=0xefe1 role=2` and populated `NextHopTable` (`active_next_hops=1`), followed by simultaneous Mode A group delivery (`"Kestrel Phase 11 LIVE!"`) verified across all three captured screenshots.
+3. **Multi-Silicon Embedded CI Matrix (`CHARTER.md` Phase 4):**
+   - Extended `.github/workflows/ci.yml` to verify `#![no_std]` cross-compilation of `kestrel-core`, `kestrel-hal`, `kestrel-radio-sx126x`, `kestrel-node`, `kestrel-ffi`, and `kestrel-bench-app` across **ARM Cortex-M4F (`thumbv7em-none-eabihf` — nRF52840 / STM32WL)**, **ARM Cortex-M33 (`thumbv8m.main-none-eabihf` — nRF54L / RP2350)**, and **RISC-V (`riscv32imac` / `riscv32imafc` — ESP32-P4)**.

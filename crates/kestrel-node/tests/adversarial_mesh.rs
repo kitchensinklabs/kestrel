@@ -1211,3 +1211,182 @@ fn phase10_sender_key_dist_next_hop_rate_limit_and_persisted_replay() {
 
     let _ = std::fs::remove_dir_all(&replay_dir);
 }
+
+#[test]
+fn phase11_reliable_dm_queue_duplicate_relay_cancel_and_link_probe() {
+    use kestrel_core::routing::RelaySeenRing;
+    use kestrel_core::wire::TRANSIT_FALLBACK_FLOOD;
+
+    let alice_id = make_id("p11-alice");
+    let bob_id = make_id("p11-bob");
+    let leaf_id = make_id("p11-leaf");
+    let mut alice = KestrelNode::<16, 8, 2>::new(alice_id, NodeRole::Client, 1, 1000).unwrap();
+    let mut bob = KestrelNode::<16, 8, 2>::new(bob_id, NodeRole::RouterBackbone, 1, 1000).unwrap();
+    let mut leaf = KestrelNode::<16, 8, 2>::new(leaf_id, NodeRole::Leaf, 1, 1000).unwrap();
+
+    let mut frame = [0u8; 255];
+    let mut pt = [0u8; 255];
+    let mut ack = [0u8; 255];
+    let mut rly = [0u8; 255];
+
+    // Exchange beacons so Alice knows Bob and Leaf
+    let nb = bob.send_beacon(&[], 3, false, &mut frame).unwrap();
+    let _ = alice.on_rx_frame(&frame[..nb], 8.0, 100, &mut pt, &mut ack, &mut rly);
+    let nl = leaf.send_beacon(&[], 3, false, &mut frame).unwrap();
+    let _ = alice.on_rx_frame(&frame[..nl], 8.0, 110, &mut pt, &mut ack, &mut rly);
+
+    // 1. Authenticated 1-hop LINK_CONTROL probe from RouterBackbone Bob -> accepted, never relayed, learns NextHop
+    let lp_b = bob.send_link_probe(&mut frame).unwrap();
+    assert_eq!(lp_b, 91);
+    let rep_b = alice.on_rx_frame(&frame[..lp_b], 9.0, 200, &mut pt, &mut ack, &mut rly);
+    assert_eq!(rep_b.relay_len, 0);
+    assert_eq!(
+        rep_b.event,
+        RxEvent::LinkProbeAccepted {
+            src_id: *bob.identity().node_id(),
+            peer_handle: node_handle(bob.identity().node_id()),
+            peer_role_byte: 2,
+        }
+    );
+    assert_eq!(
+        alice.next_hop_for(*bob.identity().node_id(), 210),
+        Some(node_handle(bob.identity().node_id()))
+    );
+    // Replay of exact same LINK_CONTROL probe rejected
+    let rep_dup = alice.on_rx_frame(&frame[..lp_b], 9.0, 220, &mut pt, &mut ack, &mut rly);
+    assert_eq!(rep_dup.event, RxEvent::Dropped(DropReason::Replay));
+
+    // Leaf LINK_CONTROL probe is authenticated & accepted, but MUST NOT populate NextHopTable
+    let lp_l = leaf.send_link_probe(&mut frame).unwrap();
+    let rep_l = alice.on_rx_frame(&frame[..lp_l], 9.0, 230, &mut pt, &mut ack, &mut rly);
+    assert!(matches!(
+        rep_l.event,
+        RxEvent::LinkProbeAccepted {
+            peer_role_byte: 0,
+            ..
+        }
+    ));
+    assert_eq!(alice.next_hop_for(*leaf.identity().node_id(), 240), None);
+
+    // 2. Reliable DM queue: 2 directed retries -> fallback flood on attempt 3; cancelled ONLY by verified ACK
+    let mut hs_i = NoiseHandshake::new(
+        alice.identity(),
+        *bob.identity().node_id(),
+        *bob.identity().ed_pub(),
+        *bob.identity().x_pub(),
+        true,
+        [0x31; 32],
+        None,
+    )
+    .unwrap();
+    let mut hs_r = NoiseHandshake::new(
+        bob.identity(),
+        *alice.identity().node_id(),
+        *alice.identity().ed_pub(),
+        *alice.identity().x_pub(),
+        false,
+        [0x32; 32],
+        None,
+    )
+    .unwrap();
+    let mut m1 = [0u8; 160];
+    let mut m2 = [0u8; 160];
+    let m1_len = hs_i.write_msg1(&[], &mut m1).unwrap();
+    hs_r.read_msg1(&m1[..m1_len], &mut pt).unwrap();
+    let (m2_len, s_resp) = hs_r.write_msg2(&[], &mut m2).unwrap();
+    let (_, s_init) = hs_i.read_msg2(&m2[..m2_len], &mut pt).unwrap();
+    alice
+        .install_dm_session(*bob.identity().node_id(), s_init)
+        .unwrap();
+    bob.install_dm_session(*alice.identity().node_id(), s_resp)
+        .unwrap();
+
+    let dm_len = alice
+        .send_dm_directed(
+            *bob.identity().node_id(),
+            &text_cbor("reliable-check"),
+            3,
+            true,
+            false,
+            None,
+            1_000,
+            false,
+            &mut frame,
+        )
+        .unwrap();
+    assert_eq!(alice.pending_reliable_dm_count(), 1);
+    let mut retry_out = [0u8; 255];
+    assert!(alice
+        .poll_reliable_dm_retry(4_999, &mut retry_out)
+        .is_none());
+    // Retry #2 (still directed, 1st failure)
+    let r2 = alice.poll_reliable_dm_retry(5_000, &mut retry_out).unwrap();
+    assert_eq!(r2.attempt, 2);
+    assert!(!r2.is_fallback_flood);
+    // Retry #3 (2nd failure clears NextHopTable and forces TRANSIT_FALLBACK_FLOOD!)
+    let r3 = alice.poll_reliable_dm_retry(9_000, &mut retry_out).unwrap();
+    assert_eq!(r3.attempt, 3);
+    assert!(r3.is_fallback_flood);
+    let r3_hdr = FrameHeader::decode(&retry_out[..r3.frame_len], 255).unwrap();
+    assert_eq!(r3_hdr.next_hop, 0);
+    assert_ne!(r3_hdr.transit_flags & TRANSIT_FALLBACK_FLOOD, 0);
+    assert_eq!(alice.pending_reliable_dm_count(), 0);
+    assert_eq!(alice.next_hop_for(*bob.identity().node_id(), 9_010), None);
+
+    // Verified ACK cancels a new reliable DM immediately
+    let ack_dm_len = alice
+        .send_dm_directed(
+            *bob.identity().node_id(),
+            &text_cbor("ack-cancels"),
+            3,
+            true,
+            false,
+            None,
+            10_000,
+            false,
+            &mut frame,
+        )
+        .unwrap();
+    assert_eq!(alice.pending_reliable_dm_count(), 1);
+    let b_dm2 = bob.on_rx_frame(
+        &frame[..ack_dm_len],
+        8.0,
+        10_010,
+        &mut pt,
+        &mut ack,
+        &mut rly,
+    );
+    assert!(b_dm2.ack_len > 0);
+    let a_ack = alice.on_rx_frame(
+        &ack[..b_dm2.ack_len],
+        8.0,
+        10_020,
+        &mut pt,
+        &mut rly,
+        &mut frame,
+    );
+    assert!(matches!(a_ack.event, RxEvent::AckVerified(_)));
+    assert_eq!(alice.pending_reliable_dm_count(), 0);
+
+    // 3. RFC-0004 §3.1 Duplicate Relay Cancellation (Client cancels on distinct relay_id; Backbone does not)
+    let _ = dm_len;
+    let b_len = bob.send_beacon(&[], 3, false, &mut frame).unwrap();
+    let mut queued = [0u8; 255];
+    let mut overheard = [0u8; 255];
+    queued[..b_len].copy_from_slice(&frame[..b_len]);
+    overheard[..b_len].copy_from_slice(&frame[..b_len]);
+    queued[0] = 2; // hop_limit = 2
+    queued[4..6].copy_from_slice(&0x1111u16.to_le_bytes());
+    overheard[0] = 2; // hop_limit <= queued
+    overheard[4..6].copy_from_slice(&0x2222u16.to_le_bytes()); // distinct relay_id
+    assert!(RelaySeenRing::<1>::should_cancel_queued_relay(
+        &queued[..b_len],
+        &overheard[..b_len],
+        NodeRole::Client
+    ));
+    assert!(!RelaySeenRing::<1>::should_cancel_queued_relay(
+        &queued[..b_len],
+        &overheard[..b_len],
+        NodeRole::RouterBackbone
+    ));
+}

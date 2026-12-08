@@ -475,6 +475,60 @@ impl NodeIdentity {
         }
         Ok(total)
     }
+
+    /// Build a 1-hop Ed25519-authenticated `LINK_CONTROL` neighbor probe (`RFC-0004 §2.3 #2`).
+    ///
+    /// Strictly non-routable (`hop_start = 0, hop_limit = 0`), total wire length = `91` bytes.
+    pub fn build_link_probe(
+        &self,
+        epoch: u16,
+        seq: u32,
+        role_byte: u8,
+        out: &mut [u8],
+    ) -> Result<usize, CryptoError> {
+        let total = HEADER_LEN + 1 + 64;
+        if total > LORA_MAX_FRAME_LEN || total > out.len() {
+            return Err(CryptoError::FrameTooLarge);
+        }
+        let hdr = FrameHeader {
+            hop_limit: 0,
+            transit_flags: 0,
+            next_hop: 0,
+            relay_id: 0,
+            frame_type: FrameType::LinkControl,
+            hop_start: 0,
+            want_ack: false,
+            ok_to_bridge: false,
+            is_broadcast: true,
+            qos_class: 0,
+            src_id: self.node_id,
+            dst_tag: [0xFF; 4],
+            epoch,
+            seq,
+        };
+        hdr.encode(out).map_err(|_| CryptoError::FrameTooLarge)?;
+
+        let imm = immutable_header_slice(out).map_err(|_| CryptoError::TruncatedFrame)?;
+        let mut sig_buf = [0u8; 15 + 20 + 1];
+        if let Some(s) = sig_buf.get_mut(0..15) {
+            s.copy_from_slice(b"kestrel-v1-link");
+        }
+        if let Some(s) = sig_buf.get_mut(15..35) {
+            s.copy_from_slice(imm);
+        }
+        if let Some(b) = sig_buf.get_mut(35) {
+            *b = role_byte;
+        }
+        let sig = self.sign(&sig_buf);
+
+        if let Some(b) = out.get_mut(HEADER_LEN) {
+            *b = role_byte;
+        }
+        if let Some(dst) = out.get_mut(HEADER_LEN + 1..total) {
+            dst.copy_from_slice(&sig);
+        }
+        Ok(total)
+    }
 }
 
 /// Verified `BEACON_IDENTITY` contents.
@@ -560,6 +614,48 @@ pub fn verify_beacon(frame: &[u8]) -> Result<VerifiedBeacon<'_>, CryptoError> {
         x_pub,
         meta_cbor,
     })
+}
+
+/// Strictly verify a 1-hop Ed25519-authenticated `LINK_CONTROL` neighbor probe (`RFC-0004 §2.3 #2`).
+///
+/// Rejects any multi-hop header (`hop_start != 0 || hop_limit != 0`), unknown sender, or invalid signature.
+pub fn verify_link_probe<const P: usize, const O: usize>(
+    frame: &[u8],
+    keystore: &KeyStore<P, O>,
+) -> Result<(FrameHeader, u8), CryptoError> {
+    let hdr =
+        FrameHeader::decode(frame, LORA_MAX_FRAME_LEN).map_err(|_| CryptoError::TruncatedFrame)?;
+    if hdr.frame_type != FrameType::LinkControl || hdr.hop_start != 0 || hdr.hop_limit != 0 {
+        return Err(CryptoError::WrongFrameType);
+    }
+    let body = frame.get(HEADER_LEN..).ok_or(CryptoError::TruncatedFrame)?;
+    if body.len() != 65 {
+        return Err(CryptoError::TruncatedFrame);
+    }
+    let role_byte = *body.first().ok_or(CryptoError::TruncatedFrame)?;
+    let mut sig_bytes = [0u8; 64];
+    sig_bytes.copy_from_slice(body.get(1..65).ok_or(CryptoError::TruncatedFrame)?);
+
+    let peer = keystore
+        .get(&hdr.src_id)
+        .ok_or(CryptoError::UnknownSenderIdentity)?;
+    let vk = VerifyingKey::from_bytes(&peer.ed_pub).map_err(|_| CryptoError::InvalidSignature)?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    let imm = immutable_header_slice(frame).map_err(|_| CryptoError::TruncatedFrame)?;
+
+    let mut sig_buf = [0u8; 15 + 20 + 1];
+    if let Some(s) = sig_buf.get_mut(0..15) {
+        s.copy_from_slice(b"kestrel-v1-link");
+    }
+    if let Some(s) = sig_buf.get_mut(15..35) {
+        s.copy_from_slice(imm);
+    }
+    if let Some(b) = sig_buf.get_mut(35) {
+        *b = role_byte;
+    }
+    vk.verify_strict(&sig_buf, &sig)
+        .map_err(|_| CryptoError::InvalidSignature)?;
+    Ok((hdr, role_byte))
 }
 
 /// Stored peer identity record.

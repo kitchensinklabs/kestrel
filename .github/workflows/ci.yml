@@ -20,6 +20,7 @@ jobs:
             thumbv7em-none-eabihf
             thumbv8m.main-none-eabihf
             riscv32imac-unknown-none-elf
+            riscv32imafc-unknown-none-elf
       - name: Verify SPDX license headers
         run: |
           missing=$(find crates firmware -name '*.rs' -exec grep -L 'SPDX-License-Identifier: Apache-2.0 OR MIT' {} +)
@@ -48,13 +49,15 @@ jobs:
           python3 -m pip install --quiet cryptography
           python3 tests/verify_vectors.py
           python3 tests/tamper_sweep.py
-      - name: Cross-check no_std embedded targets (ARM Cortex-M4/M33 & RISC-V ESP32-P4)
+      - name: Cross-check no_std embedded targets (nRF52840/STM32WL, nRF54L/RP2350, ESP32-P4)
         run: |
           cargo check -p kestrel-core -p kestrel-hal -p kestrel-radio-sx126x -p kestrel-node --target thumbv7em-none-eabihf
           cargo check -p kestrel-core -p kestrel-hal -p kestrel-radio-sx126x -p kestrel-node --target thumbv8m.main-none-eabihf
           cargo check -p kestrel-core -p kestrel-hal -p kestrel-radio-sx126x -p kestrel-node --target riscv32imac-unknown-none-elf
+          cargo check -p kestrel-core -p kestrel-hal -p kestrel-radio-sx126x -p kestrel-node --target riscv32imafc-unknown-none-elf
           cargo check -p kestrel-ffi --no-default-features --target thumbv7em-none-eabihf
           cargo check -p kestrel-ffi --no-default-features --target riscv32imac-unknown-none-elf
+          (cd firmware/kestrel-bench-app && cargo clippy --all-targets -- -D warnings && cargo check --target thumbv7em-none-eabihf && cargo check --target thumbv8m.main-none-eabihf && cargo check --target riscv32imafc-unknown-none-elf)
 
   license-and-advisory-gate:
     runs-on: ubuntu-latest

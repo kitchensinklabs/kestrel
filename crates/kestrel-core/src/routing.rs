@@ -6,6 +6,7 @@
 use crate::crypto::blake2s_256_parts;
 use crate::wire::{
     immutable_header_slice, FrameHeader, FrameType, HEADER_LEN, LORA_MAX_FRAME_LEN, LORA_MAX_HOPS,
+    TRANSIT_FALLBACK_FLOOD,
 };
 
 /// Minimum CSMA/CA contention-window exponent (`2^3 = 8` slots).
@@ -363,6 +364,38 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
         }
         can_relay
     }
+
+    /// RFC-0004 §3.1 Duplicate Relay Cancellation check.
+    ///
+    /// A `Client` cancels a queued relay only if an overheard frame carries the exact same
+    /// 12-byte body-hashed digest, `overheard.hop_limit <= queued.hop_limit`, and a distinct
+    /// non-zero `relay_id`. `RouterBackbone` never cancels on client duplicates.
+    #[must_use]
+    pub fn should_cancel_queued_relay(
+        queued_frame: &[u8],
+        overheard_frame: &[u8],
+        our_role: NodeRole,
+    ) -> bool {
+        if our_role != NodeRole::Client {
+            return false;
+        }
+        let (Ok(q_hdr), Ok(o_hdr)) = (
+            FrameHeader::decode(queued_frame, LORA_MAX_FRAME_LEN),
+            FrameHeader::decode(overheard_frame, LORA_MAX_FRAME_LEN),
+        ) else {
+            return false;
+        };
+        if o_hdr.relay_id == 0 || o_hdr.relay_id == q_hdr.relay_id {
+            return false;
+        }
+        if o_hdr.hop_limit > q_hdr.hop_limit {
+            return false;
+        }
+        matches!(
+            (Self::frame_digest(queued_frame), Self::frame_digest(overheard_frame)),
+            (Some(a), Some(b)) if a == b
+        )
+    }
 }
 
 /// RFC-0004 §2.3 learned route expiry TTL (30 minutes).
@@ -699,6 +732,181 @@ impl<const MAX_SOURCES: usize> HandshakeRateLimiter<MAX_SOURCES> {
         }
         self.global_count = self.global_count.saturating_add(1);
         true
+    }
+}
+
+/// Default RFC-0004 §2.3 bounded local reliable DM queue capacity (`MAX_LOCAL_PENDING = 8`).
+pub const MAX_LOCAL_PENDING_DM: usize = 8;
+/// Maximum total transmission attempts per reliable DM (initial + 1 directed retry + 1 fallback flood).
+pub const MAX_RELIABLE_DM_ATTEMPTS: u8 = 3;
+
+#[derive(Clone, Copy)]
+struct PendingReliableDm {
+    used: bool,
+    peer_id: [u8; 8],
+    epoch: u16,
+    seq: u32,
+    attempts_sent: u8,
+    retry_interval_ms: u64,
+    next_retry_ms: u64,
+    frame_len: usize,
+    frame: [u8; LORA_MAX_FRAME_LEN],
+}
+
+impl PendingReliableDm {
+    const fn empty() -> Self {
+        Self {
+            used: false,
+            peer_id: [0u8; 8],
+            epoch: 0,
+            seq: 0,
+            attempts_sent: 0,
+            retry_interval_ms: 0,
+            next_retry_ms: 0,
+            frame_len: 0,
+            frame: [0u8; LORA_MAX_FRAME_LEN],
+        }
+    }
+}
+
+/// Action emitted when a reliable DM retry timer fires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReliableRetryTx {
+    /// Destination `NodeId`.
+    pub peer_id: [u8; 8],
+    /// Wire byte length copied into caller's output buffer.
+    pub frame_len: usize,
+    /// Attempt number (`2` = directed retry, `3` = final `TRANSIT_FALLBACK_FLOOD`).
+    pub attempt: u8,
+    /// `true` when `NextHopTable` cleared after 2 failures and frame was switched to managed flood.
+    pub is_fallback_flood: bool,
+}
+
+/// RFC-0004 §2.3 & §2.4 zero-heap bounded reliable DM retransmission queue.
+///
+/// Cancelled strictly by cryptographically verified `ACK_RECEIPT`s — never by unverified echoes.
+#[derive(Clone)]
+pub struct ReliableDmQueue<const CAP: usize> {
+    slots: [PendingReliableDm; CAP],
+}
+
+impl<const CAP: usize> ReliableDmQueue<CAP> {
+    /// Create an empty reliable DM queue.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            slots: [PendingReliableDm::empty(); CAP],
+        }
+    }
+
+    /// Track an outbound `want_ack` DM frame (attempt 1 already sent at `now_ms`).
+    pub fn track(
+        &mut self,
+        peer_id: [u8; 8],
+        epoch: u16,
+        seq: u32,
+        frame: &[u8],
+        retry_interval_ms: u64,
+        now_ms: u64,
+    ) -> bool {
+        if frame.is_empty() || frame.len() > LORA_MAX_FRAME_LEN {
+            return false;
+        }
+        for slot in &mut self.slots {
+            if !slot.used {
+                slot.used = true;
+                slot.peer_id = peer_id;
+                slot.epoch = epoch;
+                slot.seq = seq;
+                slot.attempts_sent = 1;
+                slot.retry_interval_ms = retry_interval_ms.max(500);
+                slot.next_retry_ms = now_ms.saturating_add(slot.retry_interval_ms);
+                slot.frame_len = frame.len();
+                if let Some(dst) = slot.frame.get_mut(..frame.len()) {
+                    dst.copy_from_slice(frame);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Cancel a pending reliable DM ONLY after cryptographic `ACK_RECEIPT` verification succeeds.
+    pub fn acknowledge(&mut self, peer_id: [u8; 8], acked_epoch: u16, acked_seq: u32) -> bool {
+        for slot in &mut self.slots {
+            if slot.used
+                && slot.peer_id == peer_id
+                && slot.epoch == acked_epoch
+                && slot.seq == acked_seq
+            {
+                *slot = PendingReliableDm::empty();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Poll for the next due retransmission at `now_ms`.
+    ///
+    /// On failure #2 (or final attempt #3), clears `next_hops` for `peer_id` and sets
+    /// `next_hop = 0` + `TRANSIT_FALLBACK_FLOOD` in the mutable prefix (`RFC-0004 §2.3`).
+    pub fn poll_due_retry<const N: usize>(
+        &mut self,
+        now_ms: u64,
+        next_hops: &mut NextHopTable<N>,
+        out: &mut [u8],
+    ) -> Option<ReliableRetryTx> {
+        for slot in &mut self.slots {
+            if !slot.used || now_ms < slot.next_retry_ms {
+                continue;
+            }
+            if slot.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS {
+                *slot = PendingReliableDm::empty();
+                continue;
+            }
+            let cleared = next_hops.record_failure(slot.peer_id);
+            slot.attempts_sent = slot.attempts_sent.saturating_add(1);
+            let is_fallback_flood = cleared || slot.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS;
+            if is_fallback_flood {
+                if let Some(tf) = slot.frame.get_mut(1) {
+                    *tf |= TRANSIT_FALLBACK_FLOOD;
+                }
+                if let Some(nh) = slot.frame.get_mut(2..4) {
+                    nh.copy_from_slice(&0u16.to_le_bytes());
+                }
+            }
+            let len = slot.frame_len;
+            if let (Some(src), Some(dst)) = (slot.frame.get(..len), out.get_mut(..len)) {
+                dst.copy_from_slice(src);
+            } else {
+                return None;
+            }
+            let tx = ReliableRetryTx {
+                peer_id: slot.peer_id,
+                frame_len: len,
+                attempt: slot.attempts_sent,
+                is_fallback_flood,
+            };
+            if slot.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS {
+                *slot = PendingReliableDm::empty();
+            } else {
+                slot.next_retry_ms = now_ms.saturating_add(slot.retry_interval_ms);
+            }
+            return Some(tx);
+        }
+        None
+    }
+
+    /// Number of currently unacknowledged reliable DMs awaiting `ACK_RECEIPT`.
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.used).count()
+    }
+}
+
+impl<const CAP: usize> Default for ReliableDmQueue<CAP> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
