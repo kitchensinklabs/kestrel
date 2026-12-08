@@ -17,6 +17,7 @@ use kestrel_core::cbor::{CborReader, CborWriter};
 use kestrel_core::crypto::{hkdf_expand_32, NodeIdentity};
 use kestrel_core::group::{GroupChannel, GroupMode};
 use kestrel_core::noise::NoiseHandshake;
+use kestrel_core::ota::{verify_ota_manifest, MAX_OTA_MANIFEST_LEN};
 use kestrel_core::routing::{NodeRole, RelaySeenRing};
 use kestrel_core::wire::{FrameHeader, FrameType, HEADER_LEN, LORA_MAX_FRAME_LEN};
 use kestrel_hal::{CryptoRng, LoRaConfig, MonotonicClock, PacketRadio, RadioError, StorageError};
@@ -24,7 +25,7 @@ use kestrel_node::{KestrelNode, RxEvent};
 use kestrel_radio_sx126x::{Sx126xBus, Sx126xHardwareConfig, Sx126xRadio};
 
 use crate::companion_srv::{
-    encode_hex, CompanionReply, CompanionServer, MAX_COMPANION_BYTES, MAX_COMPANION_HEX,
+    decode_hex, encode_hex, CompanionReply, CompanionServer, MAX_COMPANION_BYTES, MAX_COMPANION_HEX,
 };
 use crate::storage::{EphemeralStorage, PersistentStorage};
 
@@ -53,7 +54,7 @@ const HS_STAGE_MSG1: u8 = 0x01;
 const HS_STAGE_MSG2: u8 = 0x02;
 
 const MAX_PENDING_TX: usize = 6;
-const CMD_BUF_LEN: usize = 384;
+const CMD_BUF_LEN: usize = 832;
 /// RFC-0004-compliant timer-driven discovery beacon interval (zero broadcast amplification).
 const PERIODIC_BEACON_INTERVAL_MS: u64 = 45_000;
 
@@ -99,6 +100,8 @@ impl ChatEntry {
 /// Compact verified peer summary for multi-page `PEERS` screen.
 #[derive(Clone, Copy)]
 pub struct PeerSummary {
+    /// Raw 8-byte `NodeId`.
+    pub node_id: [u8; 8],
     /// 16-char lowercase hex `NodeId`.
     pub id_hex: [u8; 16],
     /// Last verified beacon boot epoch.
@@ -107,16 +110,23 @@ pub struct PeerSummary {
     pub next_hop: u16,
     /// `true` if peer is in the non-evictable `Pinned` partition.
     pub pinned: bool,
+    /// `true` if a `Noise_IK` forward-secret DM session is currently established.
+    pub dm_ready: bool,
+    /// 6-digit `Noise_IK` SAS code for this peer when `dm_ready == true`.
+    pub dm_sas: Option<u32>,
 }
 
 impl PeerSummary {
     /// Empty placeholder peer slot.
     pub const fn empty() -> Self {
         Self {
+            node_id: [0u8; 8],
             id_hex: [b'0'; 16],
             epoch: 0,
             next_hop: 0,
             pinned: false,
+            dm_ready: false,
+            dm_sas: None,
         }
     }
 }
@@ -182,6 +192,14 @@ pub struct DisplayState {
     pub peer_count: usize,
     /// Active learned routes in `NextHopTable`.
     pub route_count: usize,
+    /// Currently selected direct-DM target peer (`None` = Mode A Group broadcast).
+    pub selected_peer: Option<[u8; 8]>,
+    /// 16-char hex of `selected_peer` (valid when `selected_peer.is_some()`).
+    pub selected_peer_hex: [u8; 16],
+    /// Whether `selected_peer` has an established `Noise_IK` DM session.
+    pub selected_peer_dm_ready: bool,
+    /// 6-digit SAS code for `selected_peer` when `selected_peer_dm_ready == true`.
+    pub selected_peer_sas: Option<u32>,
 }
 
 /// Optional board display sink (OLED or TFT).
@@ -278,6 +296,7 @@ pub struct BenchApp<
     compose_len: usize,
     brightness_pct: u8,
     ui_page: u8,
+    selected_peer: Option<[u8; 8]>,
     chat_log: [ChatEntry; 4],
     chat_count: usize,
     last_hs_src: [u8; 8],
@@ -465,29 +484,49 @@ impl<
                 .unwrap_or_else(|_| unreachable!())
         };
 
-        // Install Mode A (Ed25519-Signed Sender Keys) bench group + own epoch-bound sender chain
-        // + pre-seed any verified peers restored from KENC v1 `peers.bin` at t=0ms!
-        let mut peer_chain_epochs = [([0u8; 8], 0u16); 16];
-        if let Ok(mut grp) =
-            GroupChannel::<16>::new(BENCH_GROUP_ID, GroupMode::SignedSenderKeys, None)
+        // Install or preserve Mode A (Ed25519-Signed Sender Keys) bench group:
+        // - If `groups.bin` restored rotated sender chains from KENC flash, preserve them intact!
+        // - Fill any missing own/peer bench chains so virgin/unrekeyed boards work out-of-the-box.
+        let own_id = *node.identity().node_id();
+        let own_epoch = node.epoch();
+        let mut restored_peers: [([u8; 8], u16); 16] = [([0u8; 8], 0u16); 16];
+        let mut restored_peer_cnt = 0usize;
+        for rec in node
+            .keystore()
+            .pinned_iter()
+            .chain(node.keystore().observed_iter())
         {
-            let own_id = *node.identity().node_id();
-            let own_chain = derive_bench_sender_chain(&own_id, node.epoch());
-            let _ = grp.set_sender_chain(own_id, own_chain);
-            let mut idx = 0usize;
-            for rec in node
-                .keystore()
-                .pinned_iter()
-                .chain(node.keystore().observed_iter())
-            {
-                if rec.last_beacon_epoch > 0 {
-                    let chain = derive_bench_sender_chain(&rec.node_id, rec.last_beacon_epoch);
-                    let _ = grp.set_sender_chain(rec.node_id, chain);
-                    if let Some(slot) = peer_chain_epochs.get_mut(idx) {
-                        *slot = (rec.node_id, rec.last_beacon_epoch);
-                        idx += 1;
+            if rec.last_beacon_epoch > 0 {
+                if let Some(slot) = restored_peers.get_mut(restored_peer_cnt) {
+                    *slot = (rec.node_id, rec.last_beacon_epoch);
+                    restored_peer_cnt += 1;
+                }
+            }
+        }
+        let peer_chain_epochs = restored_peers;
+        let has_persisted_bench_grp = node
+            .group(0)
+            .is_some_and(|g| g.group_id() == &BENCH_GROUP_ID);
+        if has_persisted_bench_grp {
+            if let Some(grp) = node.group_mut(0) {
+                if grp.sender_chain(&own_id).is_none() {
+                    let _ =
+                        grp.set_sender_chain(own_id, derive_bench_sender_chain(&own_id, own_epoch));
+                }
+                for &(pid, ep) in restored_peers.get(..restored_peer_cnt).unwrap_or(&[]) {
+                    if grp.sender_chain(&pid).is_none() {
+                        let _ = grp.set_sender_chain(pid, derive_bench_sender_chain(&pid, ep));
                     }
                 }
+            }
+        } else if let Ok(mut grp) =
+            GroupChannel::<16>::new(BENCH_GROUP_ID, GroupMode::SignedSenderKeys, None)
+        {
+            let own_chain = derive_bench_sender_chain(&own_id, own_epoch);
+            let _ = grp.set_sender_chain(own_id, own_chain);
+            for &(pid, ep) in restored_peers.get(..restored_peer_cnt).unwrap_or(&[]) {
+                let chain = derive_bench_sender_chain(&pid, ep);
+                let _ = grp.set_sender_chain(pid, chain);
             }
             let _ = node.install_group(grp);
         }
@@ -569,6 +608,7 @@ impl<
             compose_len: 0,
             brightness_pct: 100,
             ui_page: 0,
+            selected_peer: None,
             chat_log: [ChatEntry::empty(); 4],
             chat_count: 0,
             last_hs_src: [0u8; 8],
@@ -653,16 +693,29 @@ impl<
             let mut ph = [0u8; 16];
             encode_hex_8(&rec.node_id, &mut ph);
             let nh = self.node.next_hop_for(rec.node_id, now).unwrap_or(0);
+            let dm_sas = self.node.dm_session_sas(&rec.node_id);
             if let Some(slot) = peer_list.get_mut(peer_count) {
                 *slot = PeerSummary {
+                    node_id: rec.node_id,
                     id_hex: ph,
                     epoch: rec.last_beacon_epoch,
                     next_hop: nh,
                     pinned: rec.pinned,
+                    dm_ready: dm_sas.is_some(),
+                    dm_sas,
                 };
                 peer_count += 1;
             }
         }
+        let mut selected_peer_hex = [b'0'; 16];
+        let (selected_peer_dm_ready, selected_peer_sas) = match self.selected_peer {
+            Some(pid) => {
+                encode_hex_8(&pid, &mut selected_peer_hex);
+                let sas = self.node.dm_session_sas(&pid);
+                (sas.is_some(), sas)
+            }
+            None => (false, None),
+        };
         let state = DisplayState {
             board: self.board_name,
             role: role_name(self.node.role()),
@@ -693,6 +746,10 @@ impl<
             peer_list,
             peer_count,
             route_count: self.node.active_route_count(now),
+            selected_peer: self.selected_peer,
+            selected_peer_hex,
+            selected_peer_dm_ready,
+            selected_peer_sas,
         };
         self.display.render(&state);
         self.display_dirty = false;
@@ -711,9 +768,13 @@ impl<
         } else {
             0xFFFF
         };
+        let grp_chains = self
+            .node
+            .group(0)
+            .map_or(0, |g| g.sender_chains_iter().count());
         let _ = writeln!(
             ConsoleWriter(&mut self.console),
-            "[KESTREL BOOT] board={} node_id={} epoch={} kenc_flash={} gen={} peers={} role={} radio_ok={} silicon={} dev_err=0x{:04x} freq={} bw=250 sf={} cr=4/{} sync=0x{:04x} txpwr={}",
+            "[KESTREL BOOT] board={} node_id={} epoch={} kenc_flash={} gen={} peers={} grps={} role={} radio_ok={} silicon={} dev_err=0x{:04x} freq={} bw=250 sf={} cr=4/{} sync=0x{:04x} txpwr={}",
             self.board_name,
             hex_str,
             self.node.epoch(),
@@ -721,6 +782,7 @@ impl<
             self.storage.generation(),
             self.node.keystore().pinned_iter().count()
                 + self.node.keystore().observed_iter().count(),
+            grp_chains,
             role_str,
             self.radio_ready,
             sil_str,
@@ -793,6 +855,18 @@ impl<
         self.display_dirty = true;
     }
 
+    /// Return current active UI page (`0 = DASH`, `1 = CHAT`, `2 = PEERS`).
+    #[must_use]
+    pub const fn ui_page(&self) -> u8 {
+        self.ui_page
+    }
+
+    /// Return the currently selected direct-DM target peer (`None` = Mode A Group broadcast).
+    #[must_use]
+    pub const fn selected_peer(&self) -> Option<[u8; 8]> {
+        self.selected_peer
+    }
+
     /// Cycle active UI screen page (`0 = DASH -> 1 = CHAT -> 2 = PEERS -> 0`).
     pub fn cycle_ui_page(&mut self) {
         let now = self.clock.now_ms();
@@ -805,6 +879,111 @@ impl<
         let now = self.clock.now_ms();
         self.ui_page = page % 3;
         self.flush_display(now);
+    }
+
+    /// Cycle active DM target peer (`GROUP -> peer[0] -> peer[1] -> ... -> GROUP`).
+    pub fn cycle_target_peer(&mut self) {
+        let now = self.clock.now_ms();
+        let mut peers = [[0u8; 8]; 6];
+        let mut count = 0usize;
+        for rec in self
+            .node
+            .keystore()
+            .pinned_iter()
+            .chain(self.node.keystore().observed_iter())
+        {
+            if let Some(slot) = peers.get_mut(count) {
+                *slot = rec.node_id;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            self.selected_peer = None;
+        } else {
+            self.selected_peer = match self.selected_peer {
+                None => peers.first().copied(),
+                Some(cur) => {
+                    let pos = peers
+                        .get(..count)
+                        .and_then(|s| s.iter().position(|p| *p == cur));
+                    match pos {
+                        Some(i) if i + 1 < count => peers.get(i + 1).copied(),
+                        _ => None,
+                    }
+                }
+            };
+        }
+        self.flush_display(now);
+    }
+
+    /// Select or toggle a verified peer by its `PEERS` screen row index (`0..6`), or `None` for Group.
+    pub fn select_peer_by_index(&mut self, idx: Option<usize>) {
+        let now = self.clock.now_ms();
+        let target = idx.and_then(|i| {
+            self.node
+                .keystore()
+                .pinned_iter()
+                .chain(self.node.keystore().observed_iter())
+                .nth(i)
+                .map(|r| r.node_id)
+        });
+        if target.is_some() && self.selected_peer == target {
+            self.selected_peer = None;
+        } else {
+            self.selected_peer = target;
+        }
+        self.flush_display(now);
+    }
+
+    /// Initiate a `Noise_IK` handshake to the currently selected peer (if any).
+    pub fn initiate_selected_dm(&mut self) {
+        let now = self.clock.now_ms();
+        if let Some(peer_id) = self.selected_peer {
+            let _ = self.initiate_dm_to(peer_id, now);
+            self.flush_display(now);
+        }
+    }
+
+    /// Send composed text to either the Mode A Group (`selected_peer == None`) or as an
+    /// authenticated reliable `Noise_IK` DM to `selected_peer` (auto-initiating handshake if needed).
+    pub fn send_composed_message(&mut self, msg: &str) {
+        let trimmed = msg.trim();
+        let now = self.clock.now_ms();
+        match self.selected_peer {
+            None => self.send_group_text(trimmed),
+            Some(peer_id) => {
+                if !self.node.has_dm_session(&peer_id) {
+                    if self.initiate_dm_to(peer_id, now) {
+                        self.set_headline("DM HANDSHAKE TX");
+                        self.set_last_msg("Pairing Noise_IK... retry msg");
+                    }
+                    self.flush_display(now);
+                } else if !trimmed.is_empty() {
+                    let _ = self.send_dm_to(peer_id, trimmed, now);
+                    self.flush_display(now);
+                }
+            }
+        }
+    }
+
+    /// Context-aware handheld action button (e.g. P4 button #2):
+    /// - Group target: broadcasts Mode A group ping.
+    /// - Selected peer without DM session: initiates `Noise_IK` handshake (`PAIR`).
+    /// - Selected peer with DM session: sends directed reliable `DM_DATA` ping (`DM TX`).
+    pub fn trigger_action_button(&mut self, group_ping: &str, dm_ping: &str) {
+        let now = self.clock.now_ms();
+        match self.selected_peer {
+            None => self.send_group_text(group_ping),
+            Some(peer_id) => {
+                if self.node.has_dm_session(&peer_id) {
+                    let _ = self.send_dm_to(peer_id, dm_ping, now);
+                    self.flush_display(now);
+                } else {
+                    let _ = self.initiate_dm_to(peer_id, now);
+                    self.flush_display(now);
+                }
+            }
+        }
     }
 
     /// Single non-blocking iteration of the main event loop.
@@ -1056,14 +1235,16 @@ impl<
 
         match report.event {
             RxEvent::BeaconAccepted { src_id } => {
-                // Install or refresh the verified peer's Mode A sender chain ONLY when
-                // first seen or when the peer rebooted into a higher epoch — never overwrite
-                // an already-ratcheted active chain during the same boot epoch.
+                // Install or refresh the verified peer's default bench Mode A sender chain ONLY
+                // when first seen or when an unrekeyed peer rebooted into a higher epoch.
+                // Never overwrite an active rotated/SKD chain persisted in `groups.bin`.
                 let mut should_install = false;
+                let mut prev_ep = 0u16;
                 let mut matched = false;
                 for slot in &mut self.peer_chain_epochs {
                     if slot.0 == src_id && slot.1 != 0 {
                         matched = true;
+                        prev_ep = slot.1;
                         if hdr.epoch > slot.1 {
                             slot.1 = hdr.epoch;
                             should_install = true;
@@ -1082,8 +1263,14 @@ impl<
                 }
                 if should_install {
                     if let Some(grp) = self.node.group_mut(0) {
-                        let chain = derive_bench_sender_chain(&src_id, hdr.epoch);
-                        let _ = grp.set_sender_chain(src_id, chain);
+                        let is_custom_rekeyed = prev_ep > 0
+                            && grp.sender_chain(&src_id).is_some_and(|cur| {
+                                cur != derive_bench_sender_chain(&src_id, prev_ep)
+                            });
+                        if !is_custom_rekeyed {
+                            let chain = derive_bench_sender_chain(&src_id, hdr.epoch);
+                            let _ = grp.set_sender_chain(src_id, chain);
+                        }
                     }
                     if self.storage_ok {
                         let _ = self.node.save_keystore(&mut self.storage);
@@ -1133,6 +1320,9 @@ impl<
                 src_id: _,
                 sender_epoch,
             } => {
+                if self.storage_ok {
+                    let _ = self.node.save_groups(&mut self.storage);
+                }
                 self.set_headline("SENDER KEY RX");
                 self.set_last_msg(src_str);
                 let _ = writeln!(
@@ -1525,19 +1715,23 @@ impl<
                     .unwrap_or("")
                     .trim();
                 let (cmd, arg) = split_first_word(cmd_line);
-                let mut reply_buf = FixedStr::<140>::new();
+                let mut reply_buf = FixedStr::<320>::new();
                 match cmd {
                     "status" | "info" => {
                         let mut nid_hex = [0u8; 16];
                         encode_hex_8(self.node.identity().node_id(), &mut nid_hex);
                         let nid = core::str::from_utf8(&nid_hex).unwrap_or("?");
+                        let peers = self.node.keystore().pinned_iter().count()
+                            + self.node.keystore().observed_iter().count();
                         let _ = write!(
                             reply_buf,
-                            "board={} id={} ep={} kenc={} role={} tx={} rx={} rly={}",
+                            "board={} id={} ep={} kenc={} peers={} rts={} role={} tx={} rx={} rly={}",
                             self.board_name,
                             nid,
                             self.node.epoch(),
                             self.storage_ok,
+                            peers,
+                            self.node.active_route_count(now),
                             role_name(self.node.role()),
                             self.radio.tx_count(),
                             self.radio.rx_count(),
@@ -1547,6 +1741,84 @@ impl<
                     "beacon" => {
                         self.queue_beacon(now);
                         let _ = write!(reply_buf, "ok beacon_queued");
+                    }
+                    "peers" => {
+                        let mut n_written = 0usize;
+                        for rec in self
+                            .node
+                            .keystore()
+                            .pinned_iter()
+                            .chain(self.node.keystore().observed_iter())
+                        {
+                            if n_written > 0 {
+                                let _ = write!(reply_buf, ",");
+                            }
+                            let mut ph = [0u8; 16];
+                            encode_hex_8(&rec.node_id, &mut ph);
+                            let ps = core::str::from_utf8(&ph).unwrap_or("?");
+                            if let Some(sas) = self.node.dm_session_sas(&rec.node_id) {
+                                let _ = write!(
+                                    reply_buf,
+                                    "{}:ep{}:sas{:06}",
+                                    ps, rec.last_beacon_epoch, sas
+                                );
+                            } else {
+                                let _ = write!(reply_buf, "{}:ep{}", ps, rec.last_beacon_epoch);
+                            }
+                            n_written += 1;
+                            if n_written >= 6 {
+                                break;
+                            }
+                        }
+                        if n_written == 0 {
+                            let _ = write!(reply_buf, "peers=none");
+                        }
+                    }
+                    "tail" => {
+                        if self.chat_count == 0 {
+                            let _ = write!(reply_buf, "chat=empty");
+                        } else {
+                            for i in 0..self.chat_count {
+                                if let Some(entry) = self.chat_log.get(i) {
+                                    if i > 0 {
+                                        let _ = write!(reply_buf, " | ");
+                                    }
+                                    let tag =
+                                        core::str::from_utf8(&entry.tag).unwrap_or("?").trim();
+                                    let src = core::str::from_utf8(&entry.src_short)
+                                        .unwrap_or("?")
+                                        .trim();
+                                    let msg = core::str::from_utf8(
+                                        entry.text.get(..entry.text_len).unwrap_or(&[]),
+                                    )
+                                    .unwrap_or("");
+                                    let _ = write!(reply_buf, "[{}:{}] {}", tag, src, msg);
+                                }
+                            }
+                        }
+                    }
+                    "dm_init" => {
+                        if let Some(pid) = parse_hex_8(arg) {
+                            if self.initiate_dm_to(pid, now) {
+                                let _ = write!(reply_buf, "ok dm_hs_queued peer={}", arg);
+                            } else {
+                                let _ = write!(reply_buf, "err dm_init_failed");
+                            }
+                        } else {
+                            let _ = write!(reply_buf, "err usage_dm_init_16hex");
+                        }
+                    }
+                    "dm" => {
+                        let (peer_hex, msg) = split_first_word(arg);
+                        if let Some(pid) = parse_hex_8(peer_hex) {
+                            if !msg.is_empty() && self.send_dm_to(pid, msg, now) {
+                                let _ = write!(reply_buf, "ok dm_queued to={}", peer_hex);
+                            } else {
+                                let _ = write!(reply_buf, "err dm_tx_failed");
+                            }
+                        } else {
+                            let _ = write!(reply_buf, "err usage_dm_16hex_text");
+                        }
                     }
                     "group" if !arg.is_empty() => {
                         let mut cbor = [0u8; 160];
@@ -1561,12 +1833,18 @@ impl<
                             ) {
                                 if let Some(f) = frame.get(..n) {
                                     self.enqueue_tx(f, now, "GROUP_TX");
+                                    self.set_headline("GROUP TX");
+                                    self.set_last_msg(arg);
+                                    self.push_chat(*b"TX  ", *b"SELF", arg);
                                     let _ = write!(reply_buf, "ok group_queued len={}", n);
                                 }
                             } else {
                                 let _ = write!(reply_buf, "err group_tx_failed");
                             }
                         }
+                    }
+                    "ota_check" => {
+                        self.handle_companion_ota_check(arg, &mut reply_buf);
                     }
                     _ => {
                         let _ = write!(reply_buf, "err unknown_companion_cmd");
@@ -1703,67 +1981,11 @@ impl<
                     );
                     return;
                 };
-                let Some(peer) = self.node.keystore().get(&peer_id).copied() else {
+                if !self.initiate_dm_to(peer_id, now) {
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
                         "[KESTREL ERR] peer_not_in_keystore (send beacon first)"
                     );
-                    return;
-                };
-                let mut e_priv = [0u8; 32];
-                if self.rng.fill_bytes(&mut e_priv).is_err() {
-                    return;
-                }
-                let Ok(mut hs) = NoiseHandshake::new(
-                    self.node.identity(),
-                    peer.node_id,
-                    peer.ed_pub,
-                    peer.x_pub,
-                    true,
-                    e_priv,
-                    None,
-                ) else {
-                    return;
-                };
-                let mut msg1 = [0u8; 160];
-                let Ok(m1_len) = hs.write_msg1(&[], &mut msg1) else {
-                    return;
-                };
-                let Ok(seq) = self.node.alloc_wire_seq() else {
-                    return;
-                };
-                let hdr = FrameHeader {
-                    hop_limit: 3,
-                    transit_flags: 0,
-                    next_hop: 0,
-                    relay_id: 0,
-                    frame_type: FrameType::DmHandshake,
-                    hop_start: 3,
-                    want_ack: false,
-                    ok_to_bridge: false,
-                    is_broadcast: false,
-                    qos_class: 1,
-                    src_id: *self.node.identity().node_id(),
-                    dst_tag: [peer_id[0], peer_id[1], peer_id[2], peer_id[3]],
-                    epoch: self.node.epoch(),
-                    seq,
-                };
-                let total = HEADER_LEN + 1 + m1_len;
-                let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-                if hdr.encode(&mut frame).is_ok() {
-                    if let Some(s) = frame.get_mut(HEADER_LEN) {
-                        *s = HS_STAGE_MSG1;
-                    }
-                    if let (Some(src), Some(dst)) =
-                        (msg1.get(..m1_len), frame.get_mut(HEADER_LEN + 1..total))
-                    {
-                        dst.copy_from_slice(src);
-                    }
-                    if let Some(f) = frame.get(..total) {
-                        self.node.record_outbound_frame(self.node.epoch(), seq, f);
-                        self.pending_hs = Some(PendingHandshake { peer_id, hs });
-                        self.enqueue_tx(f, now, "DM_HS_MSG1");
-                    }
                 }
             }
             "dm" => {
@@ -1775,42 +1997,11 @@ impl<
                     );
                     return;
                 };
-                let mut cbor = [0u8; 160];
-                let Ok(cbor_len) = encode_text_cbor(1, msg, &mut cbor) else {
-                    return;
-                };
-                let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-                let nh_before = self.node.next_hop_for(peer_id, now).unwrap_or(0);
-                match self.node.send_dm_directed(
-                    peer_id,
-                    cbor.get(..cbor_len).unwrap_or(&[]),
-                    3,
-                    true,
-                    false,
-                    None,
-                    now,
-                    false,
-                    &mut frame,
-                ) {
-                    Ok(n) => {
-                        if let Some(f) = frame.get(..n) {
-                            let _ = writeln!(
-                                ConsoleWriter(&mut self.console),
-                                "[KESTREL DM_TX] to={} next_hop=0x{:04x} len={}",
-                                peer_hex,
-                                nh_before,
-                                n
-                            );
-                            self.enqueue_tx(f, now, "DM_DATA");
-                        }
-                    }
-                    Err(e) => {
-                        let _ = writeln!(
-                            ConsoleWriter(&mut self.console),
-                            "[KESTREL ERR] send_dm={:?}",
-                            e
-                        );
-                    }
+                if !self.send_dm_to(peer_id, msg, now) {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] send_dm failed (establish Noise_IK via dm_init first)"
+                    );
                 }
             }
             "skd" => {
@@ -1848,11 +2039,17 @@ impl<
                     && self.node.rotate_own_sender_key(0, new_key).is_ok()
                 {
                     new_key.fill(0);
+                    let saved = if self.storage_ok {
+                        self.node.save_groups(&mut self.storage).is_ok()
+                    } else {
+                        false
+                    };
                     self.set_headline("GROUP KEY ROTATED");
                     self.set_last_msg("Run skd <peer> to distribute");
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
-                        "[KESTREL REKEY] grp=0 rotated=true (send 'skd <peer16hex>' over DM to distribute)"
+                        "[KESTREL REKEY] grp=0 rotated=true groups_saved={} (send 'skd <peer16hex>' over DM to distribute)",
+                        saved
                     );
                 }
             }
@@ -1895,6 +2092,45 @@ impl<
                     "[KESTREL PEERS_SAVE] persisted={}",
                     ok
                 );
+            }
+            "save_groups" => {
+                let ok = if self.storage_ok {
+                    self.node.save_groups(&mut self.storage).is_ok()
+                } else {
+                    false
+                };
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL GROUPS_SAVE] persisted={}",
+                    ok
+                );
+            }
+            "target" => {
+                if rest.is_empty() || rest == "next" {
+                    self.cycle_target_peer();
+                } else if rest == "none" || rest == "group" {
+                    self.selected_peer = None;
+                    self.flush_display(now);
+                } else if let Some(pid) = parse_hex_8(rest) {
+                    self.selected_peer = Some(pid);
+                    self.flush_display(now);
+                }
+                if let Some(pid) = self.selected_peer {
+                    let mut ph = [0u8; 16];
+                    encode_hex_8(&pid, &mut ph);
+                    let ps = core::str::from_utf8(&ph).unwrap_or("?");
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL TARGET] mode=DM peer={} dm_ready={}",
+                        ps,
+                        self.node.has_dm_session(&pid)
+                    );
+                } else {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL TARGET] mode=GROUP"
+                    );
+                }
             }
             "page" => {
                 if let Ok(p) = rest.parse::<u8>() {
@@ -1956,6 +2192,176 @@ impl<
                 );
             }
         }
+    }
+
+    fn initiate_dm_to(&mut self, peer_id: [u8; 8], now: u64) -> bool {
+        let Some(peer) = self.node.keystore().get(&peer_id).copied() else {
+            return false;
+        };
+        let mut e_priv = [0u8; 32];
+        if self.rng.fill_bytes(&mut e_priv).is_err() {
+            return false;
+        }
+        let Ok(mut hs) = NoiseHandshake::new(
+            self.node.identity(),
+            peer.node_id,
+            peer.ed_pub,
+            peer.x_pub,
+            true,
+            e_priv,
+            None,
+        ) else {
+            return false;
+        };
+        let mut msg1 = [0u8; 160];
+        let Ok(m1_len) = hs.write_msg1(&[], &mut msg1) else {
+            return false;
+        };
+        let Ok(seq) = self.node.alloc_wire_seq() else {
+            return false;
+        };
+        let hdr = FrameHeader {
+            hop_limit: 3,
+            transit_flags: 0,
+            next_hop: 0,
+            relay_id: 0,
+            frame_type: FrameType::DmHandshake,
+            hop_start: 3,
+            want_ack: false,
+            ok_to_bridge: false,
+            is_broadcast: false,
+            qos_class: 1,
+            src_id: *self.node.identity().node_id(),
+            dst_tag: [peer_id[0], peer_id[1], peer_id[2], peer_id[3]],
+            epoch: self.node.epoch(),
+            seq,
+        };
+        let total = HEADER_LEN + 1 + m1_len;
+        let mut frame = [0u8; LORA_MAX_FRAME_LEN];
+        if hdr.encode(&mut frame).is_err() {
+            return false;
+        }
+        if let Some(s) = frame.get_mut(HEADER_LEN) {
+            *s = HS_STAGE_MSG1;
+        }
+        if let (Some(src), Some(dst)) = (msg1.get(..m1_len), frame.get_mut(HEADER_LEN + 1..total)) {
+            dst.copy_from_slice(src);
+        }
+        if let Some(f) = frame.get(..total) {
+            self.node.record_outbound_frame(self.node.epoch(), seq, f);
+            self.pending_hs = Some(PendingHandshake { peer_id, hs });
+            self.enqueue_tx(f, now, "DM_HS_MSG1");
+            self.set_headline("DM HANDSHAKE TX");
+            let mut ph = [0u8; 16];
+            encode_hex_8(&peer_id, &mut ph);
+            self.set_last_msg(core::str::from_utf8(&ph).unwrap_or("?"));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn send_dm_to(&mut self, peer_id: [u8; 8], msg: &str, now: u64) -> bool {
+        let mut cbor = [0u8; 160];
+        let Ok(cbor_len) = encode_text_cbor(1, msg, &mut cbor) else {
+            return false;
+        };
+        let mut frame = [0u8; LORA_MAX_FRAME_LEN];
+        let nh_before = self.node.next_hop_for(peer_id, now).unwrap_or(0);
+        let Ok(n) = self.node.send_dm_directed(
+            peer_id,
+            cbor.get(..cbor_len).unwrap_or(&[]),
+            3,
+            true,
+            false,
+            None,
+            now,
+            false,
+            &mut frame,
+        ) else {
+            return false;
+        };
+        let Some(f) = frame.get(..n) else {
+            return false;
+        };
+        let mut ph = [0u8; 16];
+        encode_hex_8(&peer_id, &mut ph);
+        let peer_hex = core::str::from_utf8(&ph).unwrap_or("?");
+        let _ = writeln!(
+            ConsoleWriter(&mut self.console),
+            "[KESTREL DM_TX] to={} next_hop=0x{:04x} len={}",
+            peer_hex,
+            nh_before,
+            n
+        );
+        self.enqueue_tx(f, now, "DM_DATA");
+        self.set_headline(if nh_before != 0 {
+            "DM TX (DIRECTED)"
+        } else {
+            "DM TX (NOISE_IK)"
+        });
+        self.set_last_msg(msg);
+        let dst4 = [
+            ph[0].to_ascii_uppercase(),
+            ph[1].to_ascii_uppercase(),
+            ph[2].to_ascii_uppercase(),
+            ph[3].to_ascii_uppercase(),
+        ];
+        self.push_chat(*b"DM> ", dst4, msg);
+        true
+    }
+
+    fn handle_companion_ota_check(&mut self, arg: &str, reply_buf: &mut FixedStr<320>) {
+        // Syntax: `ota_check <pub_hex_64> <board_id_u32> <min_sec_ver_u32> <signed_manifest_hex>`
+        let (pub_hex, r1) = split_first_word(arg);
+        let (board_s, r2) = split_first_word(r1);
+        let (sec_s, man_hex) = split_first_word(r2);
+        let mut pub_key = [0u8; 32];
+        let mut man_buf = [0u8; MAX_OTA_MANIFEST_LEN + 64];
+        let Some(pk_len) = decode_hex(pub_hex, &mut pub_key) else {
+            let _ = write!(reply_buf, "err invalid_pub_hex");
+            return;
+        };
+        if pk_len != 32 {
+            let _ = write!(reply_buf, "err pub_must_be_32B");
+            return;
+        }
+        let Some(board_id) = parse_u32_auto(board_s) else {
+            let _ = write!(reply_buf, "err invalid_board_id");
+            return;
+        };
+        let Some(min_sec) = parse_u32_auto(sec_s) else {
+            let _ = write!(reply_buf, "err invalid_min_sec");
+            return;
+        };
+        let Some(man_len) = decode_hex(man_hex, &mut man_buf) else {
+            let _ = write!(reply_buf, "err invalid_manifest_hex");
+            return;
+        };
+        let signed = man_buf.get(..man_len).unwrap_or(&[]);
+        match verify_ota_manifest(signed, &[pub_key], board_id, min_sec) {
+            Ok(m) => {
+                self.set_headline("OTA MANIFEST OK");
+                self.set_last_msg(m.firmware_version);
+                let _ = write!(
+                    reply_buf,
+                    "ok ota_verified board=0x{:08x} ver={} sec_ver={} size={}",
+                    m.target_board_id, m.firmware_version, m.security_version, m.image_size
+                );
+            }
+            Err(e) => {
+                self.set_headline("OTA REJECTED");
+                let _ = write!(reply_buf, "err ota_rejected={:?}", e);
+            }
+        }
+    }
+}
+
+fn parse_u32_auto(s: &str) -> Option<u32> {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<u32>().ok()
     }
 }
 

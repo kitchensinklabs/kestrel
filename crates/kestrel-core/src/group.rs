@@ -265,6 +265,20 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
         &self.group_tag
     }
 
+    /// Optional 256-bit shared group secret (present for Mode B `SymmetricGroup`).
+    #[must_use]
+    pub const fn group_secret(&self) -> Option<&[u8; 32]> {
+        self.group_secret.as_ref()
+    }
+
+    /// Iterate over all installed `(sender_id, chain_key)` pairs in this group.
+    pub fn sender_chains_iter(&self) -> impl Iterator<Item = ([u8; 8], [u8; 32])> + '_ {
+        self.chains
+            .iter()
+            .filter(|slot| slot.used)
+            .map(|slot| (slot.sender_id, slot.chain_key))
+    }
+
     /// Read a copy of an installed member's current 32-byte Sender Chain key.
     #[must_use]
     pub fn sender_chain(&self, sender_id: &[u8; 8]) -> Option<[u8; 32]> {

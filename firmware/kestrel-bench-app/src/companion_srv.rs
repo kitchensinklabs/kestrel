@@ -10,12 +10,14 @@
 use kestrel_core::companion::{CompanionHandshake, CompanionSession};
 use kestrel_hal::CryptoRng;
 
-/// Maximum plaintext/ciphertext payload size for a single companion frame.
-pub const MAX_COMPANION_BYTES: usize = 160;
+/// Maximum plaintext/ciphertext payload size for a single companion frame
+/// (sized to carry full signed RFC-0005 §6 OTA manifests + 32-byte release pubkey over `@KS MSG`).
+pub const MAX_COMPANION_BYTES: usize = 384;
 /// Maximum hex-encoded frame payload length.
 pub const MAX_COMPANION_HEX: usize = MAX_COMPANION_BYTES * 2;
 
 /// Outcome of processing a single `@KS ...` companion line.
+#[allow(clippy::large_enum_variant)]
 pub enum CompanionReply {
     /// Reply with `@KS XX2 <hex>` (handshake step 2).
     SendXx2 {

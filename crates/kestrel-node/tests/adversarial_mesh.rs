@@ -1443,3 +1443,190 @@ fn phase12_kenc_persisted_keystore_zero_wait_reboot() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[allow(clippy::similar_names)]
+fn phase13_kenc_persisted_rekeyed_group_survives_reboot() {
+    use kestrel_core::noise::DmSession;
+
+    fn pair_dm(
+        init_id: &NodeIdentity,
+        resp_id: &NodeIdentity,
+        init_eph: [u8; 32],
+        resp_eph: [u8; 32],
+    ) -> (DmSession, DmSession) {
+        let mut hs_i = NoiseHandshake::new(
+            init_id,
+            *resp_id.node_id(),
+            *resp_id.ed_pub(),
+            *resp_id.x_pub(),
+            true,
+            init_eph,
+            None,
+        )
+        .unwrap();
+        let mut hs_r = NoiseHandshake::new(
+            resp_id,
+            *init_id.node_id(),
+            *init_id.ed_pub(),
+            *init_id.x_pub(),
+            false,
+            resp_eph,
+            None,
+        )
+        .unwrap();
+        let mut m1 = [0u8; 160];
+        let mut m2 = [0u8; 160];
+        let mut pt = [0u8; 64];
+        let m1_len = hs_i.write_msg1(&[], &mut m1).unwrap();
+        hs_r.read_msg1(&m1[..m1_len], &mut pt).unwrap();
+        let (m2_len, s_resp) = hs_r.write_msg2(&[], &mut m2).unwrap();
+        let (_, s_init) = hs_i.read_msg2(&m2[..m2_len], &mut pt).unwrap();
+        (s_init, s_resp)
+    }
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir_a = std::env::temp_dir().join(format!("kestrel_p13_alice_{stamp}"));
+    let dir_b = std::env::temp_dir().join(format!("kestrel_p13_bob_{stamp}"));
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+    let mut store_a = KencFileStorage::open(&dir_a, [0xA1; 32]).unwrap();
+    let mut store_b = KencFileStorage::open(&dir_b, [0xB2; 32]).unwrap();
+
+    let alice_id = make_id("p13-alice");
+    let bob_id = make_id("p13-bob");
+    let charlie_id = make_id("p13-charlie");
+
+    let mut alice =
+        KestrelNode::<16, 8, 2>::boot_with_storage(alice_id, NodeRole::Client, 1000, &mut store_a)
+            .unwrap();
+    let mut bob =
+        KestrelNode::<16, 8, 2>::boot_with_storage(bob_id, NodeRole::Client, 1000, &mut store_b)
+            .unwrap();
+    let mut charlie = KestrelNode::<16, 8, 2>::new(charlie_id, NodeRole::Client, 1, 1000).unwrap();
+
+    // Exchange beacons so everyone verifies everyone's Ed25519 keys.
+    let mut frame = [0u8; 255];
+    let mut pt = [0u8; 255];
+    let mut ack = [0u8; 255];
+    let mut rly = [0u8; 255];
+    let na = alice.send_beacon(&[], 3, false, &mut frame).unwrap();
+    assert!(matches!(
+        bob.on_rx_frame(&frame[..na], 9.0, 100, &mut pt, &mut ack, &mut rly)
+            .event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    assert!(matches!(
+        charlie
+            .on_rx_frame(&frame[..na], 9.0, 100, &mut pt, &mut ack, &mut rly)
+            .event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    let nb = bob.send_beacon(&[], 3, false, &mut frame).unwrap();
+    assert!(matches!(
+        alice
+            .on_rx_frame(&frame[..nb], 9.0, 110, &mut pt, &mut ack, &mut rly)
+            .event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+
+    // Install initial Mode A group on all 3 nodes with original chain key 0x11.
+    let gid = [0x67u8; 32];
+    let orig_key = [0x11u8; 32];
+    let aid = *alice.identity().node_id();
+    for node in [&mut alice, &mut bob, &mut charlie] {
+        let mut g = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+        g.set_sender_chain(aid, orig_key).unwrap();
+        node.install_group(g).unwrap();
+    }
+
+    // Establish DM Alice <-> Bob, rotate Alice's Mode A chain key to 0x99, distribute ONLY to Bob!
+    let (s_ab, s_ba) = pair_dm(alice.identity(), bob.identity(), [0x51; 32], [0x62; 32]);
+    alice
+        .install_dm_session(*bob.identity().node_id(), s_ab)
+        .unwrap();
+    bob.install_dm_session(aid, s_ba).unwrap();
+    assert!(alice.has_dm_session(bob.identity().node_id()));
+    assert_eq!(
+        alice.dm_session_sas(bob.identity().node_id()),
+        bob.dm_session_sas(&aid)
+    );
+
+    let rotated_key = [0x99u8; 32];
+    alice.rotate_own_sender_key(0, rotated_key).unwrap();
+    let skd_len = alice
+        .build_sender_key_dist_dm(
+            0,
+            *bob.identity().node_id(),
+            3,
+            true,
+            false,
+            200,
+            &mut frame,
+        )
+        .unwrap();
+    let skd_rep = bob.on_rx_frame(&frame[..skd_len], 9.0, 210, &mut pt, &mut ack, &mut rly);
+    assert!(matches!(
+        skd_rep.event,
+        RxEvent::SenderKeyInstalled {
+            group_idx: 0,
+            sender_epoch: 1,
+            ..
+        }
+    ));
+
+    // Persist both Alice and Bob (`peers.bin` + `groups.bin`), then COLD REBOOT BOTH!
+    alice.save_keystore(&mut store_a).unwrap();
+    alice.save_groups(&mut store_a).unwrap();
+    bob.save_keystore(&mut store_b).unwrap();
+    bob.save_groups(&mut store_b).unwrap();
+    drop(alice);
+    drop(bob);
+
+    let mut alice2 = KestrelNode::<16, 8, 2>::boot_with_storage(
+        make_id("p13-alice"),
+        NodeRole::Client,
+        1000,
+        &mut store_a,
+    )
+    .unwrap();
+    let mut bob2 = KestrelNode::<16, 8, 2>::boot_with_storage(
+        make_id("p13-bob"),
+        NodeRole::Client,
+        1000,
+        &mut store_b,
+    )
+    .unwrap();
+    assert_eq!(alice2.epoch(), 2);
+    assert_eq!(bob2.epoch(), 2);
+    assert_eq!(
+        alice2.group(0).and_then(|g| g.sender_chain(&aid)),
+        Some(rotated_key)
+    );
+    assert_eq!(
+        bob2.group(0).and_then(|g| g.sender_chain(&aid)),
+        Some(rotated_key)
+    );
+
+    // Immediately after cold reboot (ZERO re-beacon, ZERO re-SKD!), Alice broadcasts Mode A group!
+    let cbor = text_cbor("post-reboot-rekey!");
+    let g_len = alice2.send_group(0, &cbor, 3, false, &mut frame).unwrap();
+
+    // Rebooted Bob decrypts & Ed25519-verifies immediately; revoked Charlie MUST fail!
+    let bob_rep = bob2.on_rx_frame(&frame[..g_len], 9.0, 300, &mut pt, &mut ack, &mut rly);
+    assert!(matches!(
+        bob_rep.event,
+        RxEvent::GroupDelivered {
+            individually_signed: true,
+            ..
+        }
+    ));
+    let charlie_rep = charlie.on_rx_frame(&frame[..g_len], 9.0, 300, &mut pt, &mut ack, &mut rly);
+    assert!(matches!(charlie_rep.event, RxEvent::Dropped { .. }));
+
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}

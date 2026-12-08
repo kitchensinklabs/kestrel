@@ -28,8 +28,9 @@ const DEK_MAGIC: [u8; 4] = *b"KDEK";
 const DEK_VERSION: u16 = 1;
 const DEK_RECORD_LEN: usize = 72; // magic(4) + ver(2) + rsv(2) + dek(32) + mac(32)
 
-/// Maximum single record plaintext size supported by the compact flash KV store.
-pub const MAX_RECORD_PLAINTEXT_LEN: usize = 256;
+/// Maximum single record plaintext size supported by the compact flash KV store
+/// (accommodates 16-peer `peers.bin`, `replay_tbl.bin`, and 2-group `groups.bin`).
+pub const MAX_RECORD_PLAINTEXT_LEN: usize = 1536;
 const MAX_ENVELOPE_LEN: usize = MAX_RECORD_PLAINTEXT_LEN + KENC_OVERHEAD;
 
 /// Minimal 4 KiB NOR flash abstraction implemented by board firmware (`esp-storage`).

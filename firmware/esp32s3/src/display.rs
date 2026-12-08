@@ -575,7 +575,7 @@ pub mod tft {
                             .unwrap_or("");
                     let col = if &entry.tag == b"DM  " {
                         COL_GOLD
-                    } else if &entry.tag == b"TX  " {
+                    } else if &entry.tag == b"TX  " || &entry.tag == b"DM> " {
                         COL_GREEN
                     } else {
                         COL_CYAN
@@ -595,37 +595,53 @@ pub mod tft {
                 }
             }
         } else if s.ui_page == 2 {
-            // PAGE 2: Verified KeyStore Peer Roster & NextHop Routes
+            // PAGE 2: Verified KeyStore Peer Roster, NextHop Routes & DM Target Selection
             draw_card(c, 6, 38, WIDTH - 12, 168, COL_GOLD, COL_CARD);
             let mut sum = LineBuf::<24>::new();
-            let _ = write!(sum, "PEERS:{} ROUTES:{} KENC", s.peer_count, s.route_count);
-            draw_text_2x(c, 14, 44, sum.as_str(), 24, COL_GOLD, COL_CARD);
+            let sum_col = if s.selected_peer.is_some() {
+                let s4 = core::str::from_utf8(&s.selected_peer_hex[..4]).unwrap_or("????");
+                if let Some(sas) = s.selected_peer_sas {
+                    let _ = write!(sum, "TGT:{} SAS:{:06}", s4, sas);
+                    COL_GREEN
+                } else {
+                    let _ = write!(sum, "TGT:{} [CLK=PAIR]", s4);
+                    COL_GOLD
+                }
+            } else {
+                let _ = write!(sum, "PEERS:{} RTS:{} TGT:GRP", s.peer_count, s.route_count);
+                COL_GOLD
+            };
+            draw_text_2x(c, 14, 44, sum.as_str(), 24, sum_col, COL_CARD);
             if s.peer_count == 0 {
                 draw_text_2x(c, 14, 92, "WAITING FOR BEACONS...", 24, COL_MUTED, COL_CARD);
             } else {
                 for i in 0..s.peer_count.min(4) {
                     let y0 = 68 + (i as u16) * 34;
                     let p = &s.peer_list[i];
+                    let is_sel = s.selected_peer == Some(p.node_id);
                     let id_s = core::str::from_utf8(&p.id_hex).unwrap_or("?");
+                    let id8 = id_s.get(..8).unwrap_or("?");
                     let mut row = LineBuf::<24>::new();
-                    if p.next_hop != 0 {
-                        let _ = write!(row, "{} {:04X}", id_s.get(..12).unwrap_or("?"), p.next_hop);
+                    let pfx = if is_sel { ">" } else { " " };
+                    if let Some(sas) = p.dm_sas {
+                        let _ = write!(row, "{}{} SAS:{:06}", pfx, id8, sas);
+                    } else if p.next_hop != 0 {
+                        let _ = write!(row, "{}{} NH:{:04X}", pfx, id8, p.next_hop);
                     } else {
-                        let _ = write!(row, "{} EP{}", id_s.get(..12).unwrap_or("?"), p.epoch);
+                        let _ = write!(row, "{}{} EP:{} NO DM", pfx, id8, p.epoch);
                     }
-                    draw_text_2x(
-                        c,
-                        14,
-                        y0,
-                        row.as_str(),
-                        24,
-                        if p.next_hop != 0 {
+                    let row_col = if is_sel {
+                        if p.dm_ready {
                             COL_GREEN
                         } else {
-                            COL_WHITE
-                        },
-                        COL_CARD,
-                    );
+                            COL_GOLD
+                        }
+                    } else if p.dm_ready {
+                        COL_GREEN
+                    } else {
+                        COL_WHITE
+                    };
+                    draw_text_2x(c, 14, y0, row.as_str(), 24, row_col, COL_CARD);
                 }
             }
         } else {
@@ -718,16 +734,37 @@ pub mod tft {
         }
 
         // Bottom T-Deck Keyboard Compose Bar (always active on every page!)
-        draw_card(c, 6, 211, WIDTH - 12, 25, COL_CYAN, COL_INPUT);
+        let bar_accent = if s.selected_peer_dm_ready {
+            COL_GREEN
+        } else if s.selected_peer.is_some() {
+            COL_GOLD
+        } else {
+            COL_CYAN
+        };
+        draw_card(c, 6, 211, WIDTH - 12, 25, bar_accent, COL_INPUT);
         let mut comp = LineBuf::<25>::new();
         if s.compose_len > 0 {
             let typed =
                 core::str::from_utf8(s.compose.get(..s.compose_len).unwrap_or(&[])).unwrap_or("");
-            let start = typed.len().saturating_sub(21);
-            let _ = write!(comp, "> {}_", typed.get(start..).unwrap_or(""));
+            if s.selected_peer.is_some() {
+                let start = typed.len().saturating_sub(17);
+                let _ = write!(comp, "> DM:{}_", typed.get(start..).unwrap_or(""));
+            } else {
+                let start = typed.len().saturating_sub(16);
+                let _ = write!(comp, "> GRP:{}_", typed.get(start..).unwrap_or(""));
+            }
             draw_text_2x(c, 14, 216, comp.as_str(), 24, COL_GOLD, COL_INPUT);
+        } else if s.selected_peer.is_some() {
+            let s4 = core::str::from_utf8(&s.selected_peer_hex[..4]).unwrap_or("????");
+            if s.selected_peer_dm_ready {
+                let _ = write!(comp, "> DM {}: TYPE + ENT", s4);
+                draw_text_2x(c, 14, 216, comp.as_str(), 24, COL_GREEN, COL_INPUT);
+            } else {
+                let _ = write!(comp, "> DM {} [ENT=PAIR]", s4);
+                draw_text_2x(c, 14, 216, comp.as_str(), 24, COL_GOLD, COL_INPUT);
+            }
         } else {
-            let _ = write!(comp, "> TYPE GROUP MSG + ENT");
+            let _ = write!(comp, "> GRP: TYPE MSG + ENT");
             draw_text_2x(c, 14, 216, comp.as_str(), 24, COL_MUTED, COL_INPUT);
         }
     }

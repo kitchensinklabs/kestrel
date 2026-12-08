@@ -32,11 +32,18 @@ use kestrel_hal::{SecureStorage, StorageError};
 const EPOCH_STORAGE_KEY: &str = "node_epoch.bin";
 const REPLAY_STORAGE_KEY: &str = "replay_tbl.bin";
 const PEERS_STORAGE_KEY: &str = "peers.bin";
+const GROUPS_STORAGE_KEY: &str = "groups.bin";
 const REPLAY_BLOB_MAGIC: [u8; 4] = *b"KRPL";
 const REPLAY_ENTRY_BYTES: usize = 22;
 const PEERS_BLOB_MAGIC: [u8; 4] = *b"KPRS";
 /// Per-peer persisted layout: `flags(1) || node_id(8) || ed_pub(32) || x_pub(32) || epoch(2) || seq(4)`.
 const PEER_ENTRY_BYTES: usize = 79;
+const GROUPS_BLOB_MAGIC: [u8; 4] = *b"KGRP";
+const MAX_PERSISTED_GROUPS: usize = 2;
+const MAX_PERSISTED_CHAINS_PER_GROUP: usize = 16;
+const GROUP_CHAIN_BYTES: usize = 40; // sender_id(8) || chain_key(32)
+const MAX_GROUPS_BLOB_BYTES: usize =
+    6 + MAX_PERSISTED_GROUPS * (35 + 32 + MAX_PERSISTED_CHAINS_PER_GROUP * GROUP_CHAIN_BYTES);
 
 /// Node operation error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,7 +273,169 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             Ok(_) | Err(NodeError::Storage(StorageError::NotFound)) => {}
             Err(e) => return Err(e),
         }
+        match node.load_groups(storage) {
+            Ok(_) | Err(NodeError::Storage(StorageError::NotFound)) => {}
+            Err(e) => return Err(e),
+        }
         Ok(node)
+    }
+
+    /// Persist installed group channels and their active Mode A sender chain keys into `KENC` v1
+    /// storage (`groups.bin`) so rotated post-rekey groups survive power loss (`RFC-0003 §5.1`).
+    pub fn save_groups<S: SecureStorage>(&self, storage: &mut S) -> Result<(), NodeError> {
+        let mut buf = [0u8; MAX_GROUPS_BLOB_BYTES];
+        if let Some(hdr) = buf.get_mut(0..4) {
+            hdr.copy_from_slice(&GROUPS_BLOB_MAGIC);
+        }
+        let mut g_count: u16 = 0;
+        let mut offset = 6usize;
+        for grp in self.groups.iter().flatten() {
+            if usize::from(g_count) >= MAX_PERSISTED_GROUPS {
+                break;
+            }
+            let mode_byte = match grp.mode() {
+                GroupMode::SignedSenderKeys => 0u8,
+                GroupMode::SymmetricGroup => 1u8,
+            };
+            let secret = grp.group_secret();
+            let hdr_len = if secret.is_some() { 35 + 32 } else { 35 };
+            if offset + hdr_len > buf.len() {
+                break;
+            }
+            if let Some(dst) = buf.get_mut(offset..offset + 32) {
+                dst.copy_from_slice(grp.group_id());
+            }
+            if let Some(dst) = buf.get_mut(offset + 32) {
+                *dst = mode_byte;
+            }
+            if let Some(dst) = buf.get_mut(offset + 33) {
+                *dst = u8::from(secret.is_some());
+            }
+            let chain_count_pos = offset + 34;
+            offset += 35;
+            if let Some(sec) = secret {
+                if let Some(dst) = buf.get_mut(offset..offset + 32) {
+                    dst.copy_from_slice(sec);
+                }
+                offset += 32;
+            }
+            let mut c_count: u8 = 0;
+            for (sid, key) in grp.sender_chains_iter() {
+                if usize::from(c_count) >= MAX_PERSISTED_CHAINS_PER_GROUP
+                    || offset + GROUP_CHAIN_BYTES > buf.len()
+                {
+                    break;
+                }
+                if let Some(dst) = buf.get_mut(offset..offset + 8) {
+                    dst.copy_from_slice(&sid);
+                }
+                if let Some(dst) = buf.get_mut(offset + 8..offset + 40) {
+                    dst.copy_from_slice(&key);
+                }
+                offset += GROUP_CHAIN_BYTES;
+                c_count = c_count.saturating_add(1);
+            }
+            if let Some(dst) = buf.get_mut(chain_count_pos) {
+                *dst = c_count;
+            }
+            g_count = g_count.saturating_add(1);
+        }
+        if let Some(cnt) = buf.get_mut(4..6) {
+            cnt.copy_from_slice(&g_count.to_le_bytes());
+        }
+        let res = storage
+            .write(GROUPS_STORAGE_KEY, buf.get(..offset).unwrap_or(&[]))
+            .map_err(NodeError::Storage);
+        buf.fill(0);
+        res
+    }
+
+    /// Restore persisted group channels and Mode A sender chains from `KENC` v1 storage.
+    pub fn load_groups<S: SecureStorage>(&mut self, storage: &S) -> Result<usize, NodeError> {
+        let mut buf = [0u8; MAX_GROUPS_BLOB_BYTES];
+        let n = storage
+            .read(GROUPS_STORAGE_KEY, &mut buf)
+            .map_err(NodeError::Storage)?;
+        let res = self.decode_groups_blob(buf.get(..n).unwrap_or(&[]));
+        buf.fill(0);
+        res
+    }
+
+    fn decode_groups_blob(&mut self, data: &[u8]) -> Result<usize, NodeError> {
+        if data.len() < 6 || data.get(0..4) != Some(&GROUPS_BLOB_MAGIC[..]) {
+            return Err(NodeError::Storage(StorageError::Corrupt));
+        }
+        let cnt_b: [u8; 2] = data
+            .get(4..6)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+        let g_count = usize::from(u16::from_le_bytes(cnt_b));
+        if g_count > MAX_PERSISTED_GROUPS {
+            return Err(NodeError::Storage(StorageError::Corrupt));
+        }
+        let mut cursor = 6usize;
+        let mut restored = 0usize;
+        for _ in 0..g_count {
+            let group_id: [u8; 32] = data
+                .get(cursor..cursor + 32)
+                .and_then(|s| s.try_into().ok())
+                .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+            let mode_byte = *data
+                .get(cursor + 32)
+                .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+            let has_secret = *data
+                .get(cursor + 33)
+                .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+            let c_count = usize::from(
+                *data
+                    .get(cursor + 34)
+                    .ok_or(NodeError::Storage(StorageError::Corrupt))?,
+            );
+            cursor += 35;
+            if c_count > MAX_PERSISTED_CHAINS_PER_GROUP || has_secret > 1 {
+                return Err(NodeError::Storage(StorageError::Corrupt));
+            }
+            let mode = match mode_byte {
+                0 => GroupMode::SignedSenderKeys,
+                1 => GroupMode::SymmetricGroup,
+                _ => return Err(NodeError::Storage(StorageError::Corrupt)),
+            };
+            let secret = if has_secret == 1 {
+                let s: [u8; 32] = data
+                    .get(cursor..cursor + 32)
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+                cursor += 32;
+                Some(s)
+            } else {
+                None
+            };
+            let mut grp = GroupChannel::<MAX_PEERS>::new(group_id, mode, secret)
+                .map_err(|_| NodeError::Storage(StorageError::Corrupt))?;
+            for _ in 0..c_count {
+                let sid: [u8; 8] = data
+                    .get(cursor..cursor + 8)
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+                let mut key: [u8; 32] = data
+                    .get(cursor + 8..cursor + 40)
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+                cursor += GROUP_CHAIN_BYTES;
+                if key.iter().all(|&b| b == 0) {
+                    return Err(NodeError::Storage(StorageError::Corrupt));
+                }
+                let set_res = grp.set_sender_chain(sid, key);
+                key.fill(0);
+                set_res.map_err(NodeError::Crypto)?;
+            }
+            self.install_group(grp)?;
+            restored += 1;
+        }
+        if cursor != data.len() {
+            return Err(NodeError::Storage(StorageError::Corrupt));
+        }
+        Ok(restored)
     }
 
     /// Persist verified `KeyStore` entries (`Pinned` and `Observed`) into `KENC` v1 storage
@@ -627,6 +796,31 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             }
         }
         Err(NodeError::TableFull)
+    }
+
+    /// Check whether an active `Noise_IK` `DmSession` is established with `peer_id`.
+    #[must_use]
+    pub fn has_dm_session(&self, peer_id: &[u8; 8]) -> bool {
+        self.sessions
+            .iter()
+            .flatten()
+            .any(|(pid, _)| pid == peer_id)
+    }
+
+    /// Return the 6-digit SAS code for an established `DmSession` with `peer_id`, if any.
+    #[must_use]
+    pub fn dm_session_sas(&self, peer_id: &[u8; 8]) -> Option<u32> {
+        self.sessions
+            .iter()
+            .flatten()
+            .find(|(pid, _)| pid == peer_id)
+            .map(|(_, s)| s.sas_code())
+    }
+
+    /// Borrow an installed `GroupChannel` by slot index.
+    #[must_use]
+    pub fn group(&self, idx: usize) -> Option<&GroupChannel<MAX_PEERS>> {
+        self.groups.get(idx).and_then(Option::as_ref)
     }
 
     /// Mutably borrow an installed `GroupChannel` by slot index (e.g., to install a sender chain).

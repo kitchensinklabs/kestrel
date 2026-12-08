@@ -40,28 +40,37 @@ const fn rgb565(r: u8, g: u8, b: u8) -> u16 {
     (((r as u16) & 0xF8) << 8) | (((g as u16) & 0xFC) << 3) | ((b as u16) >> 3)
 }
 
-/// Interactive touch button hit-test action for the bottom AMOLED bar (`y = 1080..1216`).
+/// Interactive touch hit-test action for the AMOLED display & bottom bar (`y = 1080..1216`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TouchAction {
     /// Broadcast an immediate signed Ed25519 node beacon.
     Beacon,
-    /// Broadcast a Mode A Ed25519-signed group ping.
-    GroupPing,
+    /// Context-aware primary send action (`PING` in Group mode, `PAIR` or `DM TX` in DM mode).
+    ActionButton,
     /// Cycle multi-page UI view (`DASH -> CHAT -> PEERS -> DASH`).
     CyclePage,
     /// Cycle AMOLED panel brightness (`100% -> 55% -> 20% -> 100%`).
     CycleBrightness,
+    /// Tap a peer row (`0..5`) on the `PEERS` page to select/deselect it as the DM target.
+    SelectPeer(usize),
 }
 
-/// Map a portrait panel coordinate `(x, y)` in `0..WIDTH × 0..HEIGHT` to an on-screen button.
-pub fn hit_test_touch(x: usize, y: usize) -> Option<TouchAction> {
+/// Map a portrait panel coordinate `(x, y)` in `0..WIDTH × 0..HEIGHT` to an on-screen action.
+pub fn hit_test_touch(x: usize, y: usize, ui_page: u8) -> Option<TouchAction> {
+    if ui_page == 2 && (24..=544).contains(&x) && (258..1058).contains(&y) {
+        let rel = y - 258;
+        let idx = rel / 160;
+        if idx < 5 && (rel % 160) <= 142 {
+            return Some(TouchAction::SelectPeer(idx));
+        }
+    }
     if !(1080..=1216).contains(&y) {
         return None;
     }
     if (20..=152).contains(&x) {
         Some(TouchAction::Beacon)
     } else if (154..=284).contains(&x) {
-        Some(TouchAction::GroupPing)
+        Some(TouchAction::ActionButton)
     } else if (286..=416).contains(&x) {
         Some(TouchAction::CyclePage)
     } else if (418..=548).contains(&x) {
@@ -447,7 +456,7 @@ impl DisplaySink for Rm69a10Display<'_> {
                             .unwrap_or("");
                     let accent = if &entry.tag == b"DM  " {
                         COL_GOLD
-                    } else if &entry.tag == b"TX  " {
+                    } else if &entry.tag == b"TX  " || &entry.tag == b"DM> " {
                         COL_GREEN
                     } else {
                         COL_CYAN
@@ -474,17 +483,32 @@ impl DisplaySink for Rm69a10Display<'_> {
             let mut hdr_p = LineBuf::<28>::new();
             let _ = write!(hdr_p, "PEERS:{}  ROUTES:{}", s.peer_count, s.route_count);
             draw_text(fb, 46, 160, 4, hdr_p.as_str(), COL_GOLD, COL_CARD);
+            let mut tgt_l = LineBuf::<28>::new();
+            if s.selected_peer.is_some() {
+                let s4 = core::str::from_utf8(&s.selected_peer_hex[..4]).unwrap_or("????");
+                if let Some(sas) = s.selected_peer_sas {
+                    let _ = write!(tgt_l, "TGT:DM {} SAS:{:06}", s4, sas);
+                } else {
+                    let _ = write!(tgt_l, "TGT:DM {} (TAP PAIR)", s4);
+                }
+            } else if s.persisted {
+                let _ = write!(tgt_l, "TGT:GROUP A (TAP PEER)");
+            } else {
+                let _ = write!(tgt_l, "RAM KEYSTORE (TAP PEER)");
+            }
             draw_text(
                 fb,
                 46,
                 204,
                 3,
-                if s.persisted {
-                    "KENC PEERS.BIN PERSISTED"
+                tgt_l.as_str(),
+                if s.selected_peer_dm_ready {
+                    COL_GREEN
+                } else if s.selected_peer.is_some() {
+                    COL_GOLD
                 } else {
-                    "RAM KEYSTORE ONLY"
+                    COL_CYAN
                 },
-                COL_CYAN,
                 COL_CARD,
             );
 
@@ -504,32 +528,44 @@ impl DisplaySink for Rm69a10Display<'_> {
                 for i in 0..s.peer_count.min(5) {
                     let y0 = 258 + i * 160;
                     let p = &s.peer_list[i];
+                    let is_sel = s.selected_peer == Some(p.node_id);
                     let id_s = core::str::from_utf8(&p.id_hex).unwrap_or("?");
-                    let accent = if p.pinned {
-                        COL_GOLD
-                    } else if p.next_hop != 0 {
+                    let accent = if is_sel {
+                        if p.dm_ready {
+                            COL_GREEN
+                        } else {
+                            COL_GOLD
+                        }
+                    } else if p.dm_ready {
                         COL_GREEN
+                    } else if p.pinned {
+                        COL_GOLD
                     } else {
                         COL_CYAN
                     };
                     draw_card(fb, 24, y0, WIDTH - 48, 142, accent);
-                    draw_text(fb, 46, y0 + 24, 4, id_s, COL_WHITE, COL_CARD);
-                    let mut pinfo = LineBuf::<28>::new();
-                    if p.next_hop != 0 {
-                        let _ = write!(
-                            pinfo,
-                            "EP:{:<3} NH:0x{:04X} {}",
-                            p.epoch,
-                            p.next_hop,
-                            if p.pinned { "PIN" } else { "OBS" }
-                        );
+                    let mut id_l = LineBuf::<18>::new();
+                    if is_sel {
+                        let _ = write!(id_l, ">{}", id_s);
                     } else {
-                        let _ = write!(
-                            pinfo,
-                            "EP:{:<3} DIRECT    {}",
-                            p.epoch,
-                            if p.pinned { "PIN" } else { "OBS" }
-                        );
+                        let _ = write!(id_l, "{}", id_s);
+                    }
+                    draw_text(
+                        fb,
+                        46,
+                        y0 + 24,
+                        4,
+                        id_l.as_str(),
+                        if is_sel { accent } else { COL_WHITE },
+                        COL_CARD,
+                    );
+                    let mut pinfo = LineBuf::<28>::new();
+                    if let Some(sas) = p.dm_sas {
+                        let _ = write!(pinfo, "EP:{:<3} SAS:{:06} [DM]", p.epoch, sas);
+                    } else if p.next_hop != 0 {
+                        let _ = write!(pinfo, "EP:{:<3} NH:0x{:04X} NO DM", p.epoch, p.next_hop);
+                    } else {
+                        let _ = write!(pinfo, "EP:{:<3} DIRECT    NO DM", p.epoch);
                     }
                     draw_text(fb, 46, y0 + 84, 3, pinfo.as_str(), accent, COL_CARD);
                 }
@@ -636,20 +672,33 @@ impl DisplaySink for Rm69a10Display<'_> {
             if !line_b.is_empty() {
                 draw_text(fb, 46, 908, 3, line_b, COL_WHITE, COL_CARD);
             }
-            draw_text(
-                fb,
-                46,
-                998,
-                3,
-                "NOISE_IK + MODE A ED25519",
-                COL_MUTED,
-                COL_CARD,
-            );
+            let mut foot = LineBuf::<28>::new();
+            let foot_col = if s.selected_peer.is_some() {
+                let s4 = core::str::from_utf8(&s.selected_peer_hex[..4]).unwrap_or("????");
+                if let Some(sas) = s.selected_peer_sas {
+                    let _ = write!(foot, "TGT:DM {} SAS:{:06}", s4, sas);
+                    COL_GOLD
+                } else {
+                    let _ = write!(foot, "TGT:DM {} (TAP PAIR)", s4);
+                    COL_CYAN
+                }
+            } else {
+                let _ = write!(foot, "NOISE_IK + MODE A ED25519");
+                COL_MUTED
+            };
+            draw_text(fb, 46, 998, 3, foot.as_str(), foot_col, COL_CARD);
         }
 
         // Bottom 4-Button Interactive Touch Action Bar (GT9895 @ I2C 0x5D)
         draw_button(fb, 24, 1088, 124, 98, COL_GREEN, "BCN");
-        draw_button(fb, 156, 1088, 124, 98, COL_CYAN, "PING");
+        let (act_col, act_lbl) = if s.selected_peer.is_none() {
+            (COL_CYAN, "PING")
+        } else if s.selected_peer_dm_ready {
+            (COL_GREEN, "DM TX")
+        } else {
+            (COL_GOLD, "PAIR")
+        };
+        draw_button(fb, 156, 1088, 124, 98, act_col, act_lbl);
         let page_lbl = match s.ui_page {
             1 => "CHAT",
             2 => "PEER",

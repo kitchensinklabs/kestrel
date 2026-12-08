@@ -127,3 +127,22 @@ All three hardware nodes were upgraded with `KencFlashStorage` (crash-safe A/B p
 3. **Signed OTA Release Tooling (`RFC-0005 §6`, `kestrel-cli`):**
    - Added `encode_ota_manifest` in `kestrel-core::ota` and `ota-keygen` / `ota-sign` / `ota-verify` subcommands in `kestrel-cli` (panic-free, zero indexing).
    - End-to-end verified signing and anti-rollback verification of the compiled `kestrel-fw-esp32p4` binary (`122 B` signed CBOR+Ed25519 manifest, `board=0x4b535034`, `ver=0.12.0`, `sec_ver=12`).
+
+---
+
+## Phase 13: Persisted Rekeyed Mode A Groups (`groups.bin`), On-Device DM Target UI & Interactive `Noise_XX` CLI
+
+1. **Persisted Post-Rekey Mode A Sender Keys (`groups.bin` in `KENC` v1 AEAD Flash):**
+   - Implemented panic-free `save_groups` / `load_groups` (`groups.bin`, magic `KGRP`, up to 2 groups × 16 sender chains, stack-zeroized) in `kestrel-node` and bumped `KencFlashStorage::MAX_RECORD_PLAINTEXT_LEN` to `1536 B`.
+   - Automatically loaded inside `KestrelNode::boot_with_storage()`, auto-saved on `rekey` and `RxEvent::SenderKeyInstalled`, and guarded so routine peer discovery beacons never overwrite rotated/SKD sender chains.
+   - **Live 3-Board Cold-Reboot Rekey Proof:**
+     - `T-Display-P4` ran hardware-TRNG `rekey` (`groups_saved=true`) and distributed its rotated Mode A key over `Noise_IK` `SKD_DM` (`124 B`) strictly to `T-Deck` (`[KESTREL SKD_RX]`).
+     - `T-Display-P4` executed a standalone hardware reset (`epoch=96, gen=115, peers=2, grps=3`, zero-underrun `hi0=0x0 hi1=0x0 brg_raw=0x0 vid_mode=0xb702 vid_hline=1227`).
+     - Immediately post-reboot (zero re-`SKD_DM`), `T-Display-P4` transmitted `GROUP_DATA` (`"POST REBOOT REKEY OK!"`) → **`T-Deck` decrypted & Ed25519-verified it (`-22 dBm / +11.25 dB`)**, while revoked **`T3-S3` dropped decryption with `reason=AuthFailed`** (and still blindly relayed ciphertext).
+2. **Standalone On-Device Peer Selection & Direct `Noise_IK` DM UI (`T-Display-P4` + `T-Deck`):**
+   - **T-Display-P4 (`568×1232`):** Tapping any peer card on `PEERS` toggles it as the active DM target (`>E1EF061C17321255`, `SAS:999277 [DM]`); bottom button #2 dynamically switches `PING` (Group) ↔ `PAIR` (unpaired DM) ↔ `DM TX` (paired DM).
+   - **T-Deck (`320×240`):** Left/Right trackball switches pages (`DASH`/`CHAT`/`PEERS`); Up/Down cycles target peer (`GROUP` ↔ peers); center click initiates `Noise_IK` pairing on `PEERS`; bottom compose bar switches dynamically (`> GRP:` vs emerald `> DM CBFF: TYPE + ENT`).
+   - Live RF + `fb_snap` verified matching `SAS = 999277`, direct reliable DM `"Phase 13 DM LIVE!"` + authenticated `ACK_RECEIPT`, and crisp layout across all three boards.
+3. **Interactive `kestrel-cli` `Noise_XX` Chat & On-Device `ota-check` (`RFC-0005 §2, §6`):**
+   - Added encrypted `@KS` companion commands `peers`, `tail`, `dm_init`, `dm`, and `ota_check` (`MAX_COMPANION_BYTES = 384`) plus `kestrel-cli --port <dev> chat` and `ota-check`.
+   - Verified live over `Noise_XX` against physical `T-Deck`: accepted signed `0.13.0` (`sec_ver=13 >= 13`) manifest (`ok ota_verified board=0x4b535034 ver=0.13.0 sec_ver=13 size=5668972`), rejected rollback (`min_sec=14`), and executed live encrypted `chat` (`/status`, `/peers`, `/tail`, group broadcast).

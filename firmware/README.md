@@ -62,7 +62,9 @@ espflash flash --chip esp32p4 target/riscv32imafc-unknown-none-elf/release/kestr
 | `link_probe` | Broadcast a 1-hop Ed25519-authenticated `LINK_CONTROL` neighbor probe (`hop_start=0, hop_limit=0`, never relayed) |
 | `save_replay` | Persist `AuthReplayTable` peer `(epoch, seq, bitmap)` windows into `KENC` v1 NOR flash (`RFC-0004 §1`) |
 | `save_peers` | Persist verified `KeyStore` peer identities & epochs (`peers.bin`) into `KENC` v1 NOR flash for zero-wait reboot recovery |
-| `page <0\|1\|2>` | Switch interactive on-device UI screen (`0 = DASH`, `1 = CHAT`, `2 = PEERS`; also toggled via P4 touch bar or T-Deck trackball) |
+| `save_groups` | Persist installed Mode A/B groups & rotated sender chains (`groups.bin`) into `KENC` v1 NOR flash |
+| `target <none\|next\|16hex>` | Select active handheld messaging target (`GROUP` broadcast vs direct `Noise_IK` DM peer; also controlled via P4 touch / T-Deck trackball Up/Down) |
+| `page <0\|1\|2>` | Switch interactive on-device UI screen (`0 = DASH`, `1 = CHAT`, `2 = PEERS`; also toggled via P4 touch bar or T-Deck trackball Left/Right) |
 | `dsi_stat` | Print live display / MIPI-DSI hardware status registers (`INT_ST0/1`, `BRG::INT_RAW`, `VID_MODE_CFG`, `VID_HLINE`) |
 | `fb_snap` | Stream a lossless RLE16 + Base64 framebuffer snapshot over serial (supported on **all 3 boards**: P4 `568×1232`, T-Deck `320×240`, T3-S3 `128×64`) |
 | `group <text>` | Broadcast Mode A Ed25519-signed sender-key `GROUP_DATA` |
@@ -84,8 +86,12 @@ cargo run -p kestrel-cli -- --port /dev/ttyACM1 status
 # Transmit a Mode A Ed25519-signed LoRa group broadcast over the encrypted companion link
 cargo run -p kestrel-cli -- --port /dev/ttyACM1 cmd group "Hello via Noise_XX!"
 
-# Generate an Ed25519 OTA release authority key, sign a firmware binary, and verify anti-rollback (`RFC-0005 §6`)
+# Open an interactive Noise_XX encrypted chat & telemetry session (/peers, /tail, /pair, /dm, group text)
+cargo run -p kestrel-cli -- --port /dev/ttyACM1 chat
+
+# Generate an Ed25519 OTA release authority key, sign a firmware binary, verify locally, and verify ON-DEVICE over Noise_XX (`RFC-0005 §6`)
 cargo run -p kestrel-cli -- ota-keygen release.key
-cargo run -p kestrel-cli -- ota-sign release.key 0x4B535034 0.12.0 12 firmware.bin release.kmf
-cargo run -p kestrel-cli -- ota-verify <pinned_ed25519_pub_hex_64> 0x4B535034 12 release.kmf firmware.bin
+cargo run -p kestrel-cli -- ota-sign release.key 0x4B535034 0.13.0 13 firmware.bin release.kmf
+cargo run -p kestrel-cli -- ota-verify <pinned_ed25519_pub_hex_64> 0x4B535034 13 release.kmf firmware.bin
+cargo run -p kestrel-cli -- --port /dev/ttyACM1 --yes ota-check <pinned_ed25519_pub_hex_64> 0x4B535034 13 release.kmf
 ```

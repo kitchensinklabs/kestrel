@@ -489,13 +489,19 @@ fn main() -> ! {
                 if let Some((tx, ty)) = app.bus_mut().xl9535.poll_gt9895_touch() {
                     if !touch_was_down && now.saturating_sub(last_touch_action_ms) >= 300 {
                         last_touch_action_ms = now;
-                        if let Some(action) = display::hit_test_touch(tx, ty) {
+                        if let Some(action) = display::hit_test_touch(tx, ty, app.ui_page()) {
                             match action {
                                 display::TouchAction::Beacon => app.trigger_beacon(),
-                                display::TouchAction::GroupPing => {
-                                    app.send_group_text("P4 AMOLED touch ping!")
+                                display::TouchAction::ActionButton => {
+                                    app.trigger_action_button(
+                                        "P4 AMOLED touch ping!",
+                                        "P4 Noise_IK DM ping!",
+                                    );
                                 }
                                 display::TouchAction::CyclePage => app.cycle_ui_page(),
+                                display::TouchAction::SelectPeer(idx) => {
+                                    app.select_peer_by_index(Some(idx));
+                                }
                                 display::TouchAction::CycleBrightness => {
                                     brightness_idx = (brightness_idx + 1) % BRIGHTNESS_STEPS.len();
                                     let (pct, raw) = BRIGHTNESS_STEPS[brightness_idx];

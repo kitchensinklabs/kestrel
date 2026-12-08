@@ -417,10 +417,12 @@ fn main() -> ! {
                                 if let Ok(msg) = core::str::from_utf8(
                                     compose_buf.get(..compose_len).unwrap_or(&[]),
                                 ) {
-                                    app.send_group_text(msg);
+                                    app.send_composed_message(msg);
                                 }
                                 compose_len = 0;
                                 app.set_compose_text(&[]);
+                            } else if app.selected_peer().is_some() {
+                                app.initiate_selected_dm();
                             } else {
                                 app.trigger_beacon();
                             }
@@ -437,15 +439,19 @@ fn main() -> ! {
                 }
             }
 
-            // Trackball center click (GPIO0 active-LOW) triggers an immediate signed beacon
+            // Trackball center click (GPIO0 active-LOW): pair selected peer on PEERS page, else beacon
             let tb_low = trackball_click.is_low();
             if tb_low && !tb_was_low && last_tb_press.elapsed().as_millis() >= 350 {
                 last_tb_press = Instant::now();
-                app.trigger_beacon();
+                if app.ui_page() == 2 && app.selected_peer().is_some() {
+                    app.initiate_selected_dm();
+                } else {
+                    app.trigger_beacon();
+                }
             }
             tb_was_low = tb_low;
 
-            // Trackball roll (GPIO1/2/3/15 Hall-effect pulses) cycles UI pages (DASH / CHAT / PEERS)
+            // Trackball roll: Left/Right cycles pages (DASH / CHAT / PEERS); Up/Down cycles DM target peer
             let nav_now = (
                 tb_left.is_low(),
                 tb_right.is_low(),
@@ -453,13 +459,16 @@ fn main() -> ! {
                 tb_down.is_low(),
             );
             if nav_now != tb_nav_prev && last_tb_nav.elapsed().as_millis() >= 280 {
-                if nav_now.1 != tb_nav_prev.1 || nav_now.3 != tb_nav_prev.3 {
+                if nav_now.1 != tb_nav_prev.1 {
                     tdeck_page = (tdeck_page + 1) % 3;
                     app.set_ui_page(tdeck_page);
                     last_tb_nav = Instant::now();
-                } else if nav_now.0 != tb_nav_prev.0 || nav_now.2 != tb_nav_prev.2 {
+                } else if nav_now.0 != tb_nav_prev.0 {
                     tdeck_page = (tdeck_page + 2) % 3;
                     app.set_ui_page(tdeck_page);
+                    last_tb_nav = Instant::now();
+                } else if nav_now.2 != tb_nav_prev.2 || nav_now.3 != tb_nav_prev.3 {
+                    app.cycle_target_peer();
                     last_tb_nav = Instant::now();
                 }
             }

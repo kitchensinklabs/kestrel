@@ -234,7 +234,7 @@ fn send_encrypted_cmd<R: BufRead, W: Write>(
     sess: &mut CompanionSession,
     cmd: &str,
 ) -> Result<String, String> {
-    let mut ct = [0u8; 256];
+    let mut ct = [0u8; 448];
     let ct_len = sess
         .encrypt_message(cmd.as_bytes(), &mut ct)
         .map_err(|e| format!("encrypt failed: {e:?}"))?;
@@ -248,12 +248,95 @@ fn send_encrypted_cmd<R: BufRead, W: Write>(
         .strip_prefix("MSG ")
         .ok_or_else(|| format!("node error: {resp_line}"))?;
     let resp_ct = decode_hex(resp_hex)?;
-    let mut pt = [0u8; 256];
+    let mut pt = [0u8; 448];
     let pt_len = sess
         .decrypt_message(&resp_ct, &mut pt)
         .map_err(|e| format!("decrypt failed: {e:?}"))?;
     let pt_slice = pt.get(..pt_len).ok_or_else(|| "slice error".to_string())?;
     String::from_utf8(pt_slice.to_vec()).map_err(|_| "non-UTF8 companion reply".to_string())
+}
+
+fn run_interactive_chat<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    sess: &mut CompanionSession,
+) -> Result<(), String> {
+    let st = send_encrypted_cmd(reader, writer, sess, "status")?;
+    println!("[kestrel-chat] {st}");
+    let peers = send_encrypted_cmd(reader, writer, sess, "peers")?;
+    println!("[kestrel-chat] peers: {peers}");
+    let tail = send_encrypted_cmd(reader, writer, sess, "tail")?;
+    println!("[kestrel-chat] recent: {tail}");
+    println!(
+        "[kestrel-chat] commands: <text> | /dm <16hex> <text> | /pair <16hex> | /peers | /tail | /status | /beacon | /quit"
+    );
+
+    let stdin = io::stdin();
+    let mut line = String::new();
+    loop {
+        print!("kestrel> ");
+        let _ = io::stdout().flush();
+        line.clear();
+        let n = stdin
+            .read_line(&mut line)
+            .map_err(|e| format!("stdin read failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "/quit" || trimmed == "/exit" {
+            break;
+        }
+        let cmd = if trimmed == "/status" {
+            "status".to_string()
+        } else if trimmed == "/peers" {
+            "peers".to_string()
+        } else if trimmed == "/tail" {
+            "tail".to_string()
+        } else if trimmed == "/beacon" {
+            "beacon".to_string()
+        } else if let Some(rest) = trimmed.strip_prefix("/pair ") {
+            format!("dm_init {}", rest.trim())
+        } else if let Some(rest) = trimmed.strip_prefix("/dm ") {
+            format!("dm {}", rest.trim())
+        } else {
+            format!("group {trimmed}")
+        };
+        let reply = send_encrypted_cmd(reader, writer, sess, &cmd)?;
+        println!("[node] {reply}");
+    }
+    Ok(())
+}
+
+fn build_ota_check_cmd(rest: &[String]) -> Result<String, String> {
+    let usage = || {
+        "usage: --port <dev> ota-check <pub_hex_64> <board_id_u32> <min_sec_ver_u32> <manifest_path>"
+            .to_string()
+    };
+    let pub_hex = rest.first().ok_or_else(usage)?;
+    let board_arg = rest.get(1).ok_or_else(usage)?;
+    let min_sec_arg = rest.get(2).ok_or_else(usage)?;
+    let man_path = rest.get(3).ok_or_else(usage)?;
+    let pk = decode_hex(pub_hex)?;
+    if pk.len() != 32 {
+        return Err("public key hex must decode to 32 bytes".to_string());
+    }
+    let board_id = parse_u32_auto(board_arg)?;
+    let min_sec = parse_u32_auto(min_sec_arg)?;
+    let raw_man = fs::read(man_path).map_err(|e| format!("read manifest {man_path}: {e}"))?;
+    if raw_man.len() > MAX_OTA_MANIFEST_LEN + 64 {
+        return Err("manifest exceeds MAX_OTA_MANIFEST_LEN + 64".to_string());
+    }
+    Ok(format!(
+        "ota_check {} 0x{:08x} {} {}",
+        encode_hex(&pk),
+        board_id,
+        min_sec,
+        encode_hex(&raw_man)
+    ))
 }
 
 fn default_key_path() -> PathBuf {
@@ -267,7 +350,7 @@ fn default_key_path() -> PathBuf {
 fn print_usage() {
     eprintln!(
         "Usage:\n  \
-         kestrel-cli --port <serial_dev> [--key <path>] [--yes] <pair | status | cmd <args...>>\n  \
+         kestrel-cli --port <serial_dev> [--key <path>] [--yes] <pair | status | chat | cmd <args...> | ota-check <pub_hex_64> <board_id> <min_sec_ver> <manifest>>\n  \
          kestrel-cli ota-keygen <seed_out_path>\n  \
          kestrel-cli ota-sign <seed_path> <board_id_u32> <fw_version> <sec_ver_u32> <image_path> <manifest_out>\n  \
          kestrel-cli ota-verify <pub_hex_64> <board_id_u32> <min_sec_ver_u32> <manifest_path> <image_path>"
@@ -424,6 +507,34 @@ fn connect_with_boot_retry<R: BufRead, W: Write>(
     establish_noise_xx(reader, writer, client_key, auto_confirm)
 }
 
+fn authorize_sas_interactive<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    sess: &mut CompanionSession,
+) -> Result<(), String> {
+    print!(
+        "Confirm 6-digit SAS {:06} matches device display [y/N]: ",
+        sess.sas_code()
+    );
+    let _ = io::stdout().flush();
+    let mut answer = String::new();
+    io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| format!("stdin read failed: {e}"))?;
+    if !answer.trim().eq_ignore_ascii_case("y") {
+        return Err("pairing aborted by user".to_string());
+    }
+    writeln!(writer, "@KS AUTH {:06}", sess.sas_code())
+        .and_then(|()| writer.flush())
+        .map_err(|e| format!("write AUTH failed: {e}"))?;
+    let auth_resp = read_ks_line(reader)?;
+    if auth_resp != "AUTH_OK" {
+        return Err(format!("pairing rejected: {auth_resp}"));
+    }
+    sess.set_authorized(true);
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut port: Option<String> = None;
@@ -498,31 +609,17 @@ fn run() -> Result<(), String> {
     );
 
     if !sess.is_authorized() {
-        print!(
-            "Confirm 6-digit SAS {:06} matches device display [y/N]: ",
-            sess.sas_code()
-        );
-        let _ = io::stdout().flush();
-        let mut answer = String::new();
-        io::stdin()
-            .read_line(&mut answer)
-            .map_err(|e| format!("stdin read failed: {e}"))?;
-        if !answer.trim().eq_ignore_ascii_case("y") {
-            return Err("pairing aborted by user".to_string());
-        }
-        writeln!(write_file, "@KS AUTH {:06}", sess.sas_code())
-            .and_then(|()| write_file.flush())
-            .map_err(|e| format!("write AUTH failed: {e}"))?;
-        let auth_resp = read_ks_line(&mut reader)?;
-        if auth_resp != "AUTH_OK" {
-            return Err(format!("pairing rejected: {auth_resp}"));
-        }
-        sess.set_authorized(true);
+        authorize_sas_interactive(&mut reader, &mut write_file, &mut sess)?;
+    }
+
+    if subcmd == "chat" {
+        return run_interactive_chat(&mut reader, &mut write_file, &mut sess);
     }
 
     let remote_cmd = match subcmd {
         "pair" | "status" => "status".to_string(),
         "cmd" => args.get(idx + 1..).map(|s| s.join(" ")).unwrap_or_default(),
+        "ota-check" => build_ota_check_cmd(args.get(idx + 1..).unwrap_or(&[]))?,
         other => return Err(format!("unknown subcommand: {other}")),
     };
 
@@ -531,6 +628,9 @@ fn run() -> Result<(), String> {
     }
     let reply = send_encrypted_cmd(&mut reader, &mut write_file, &mut sess, &remote_cmd)?;
     println!("[kestrel-cli] (Noise_XX encrypted reply) {reply}");
+    if subcmd == "ota-check" && !reply.starts_with("ok ota_verified") {
+        return Err(format!("on-device OTA verification rejected: {reply}"));
+    }
     Ok(())
 }
 
@@ -671,7 +771,7 @@ mod tests {
         assert!(run_ota_subcommand(
             "ota-verify",
             &[
-                pub_hex,
+                pub_hex.clone(),
                 "0x32030001".to_string(),
                 "1".to_string(),
                 man_p.display().to_string(),
@@ -679,6 +779,19 @@ mod tests {
             ]
         )
         .is_err());
+
+        // `build_ota_check_cmd` formats a valid <=384-byte Noise_XX companion command
+        let check_cmd = build_ota_check_cmd(&[
+            pub_hex,
+            "0x32040001".to_string(),
+            "5".to_string(),
+            man_p.display().to_string(),
+        ]);
+        assert!(check_cmd.is_ok());
+        if let Ok(cmd_str) = check_cmd {
+            assert!(cmd_str.starts_with("ota_check "));
+            assert!(cmd_str.len() <= 384);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
