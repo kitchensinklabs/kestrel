@@ -55,3 +55,4 @@ All three hardware nodes were upgraded with `KencFlashStorage` (crash-safe A/B p
 | **Live `kestrel-cli` `Noise_XX` pairing + 6-digit SAS** | `sas=836040` (**PASS**) | `sas=105673` (**PASS**) | `sas=598394` (**PASS**) |
 | **Bonded reconnect (`bonded=true` from `KENC` flash)** | `sas=923053` (**PASS**) | Verified (**PASS**) | `sas=975217` post-reset (**PASS**) |
 | **Encrypted `Noise_XX` companion -> live LoRa TX/relay** | Queued 141B Mode A group (**PASS**) | Relayed live (`rly=1`) (**PASS**) | Verified (`dev_err=0x0000`) (**PASS**) |
+| **Live On-Board Display Dashboard** | 128×64 SSD1306 I2C OLED + GPIO37 LED (**PASS**) | 320×240 ST7789V SPI TFT (**PASS**) | 568×1232 **RM69A10 MIPI-DSI AMOLED** + 32 MB HEX PSRAM @ 125 MHz double-buffered VDMA (**PASS**) |

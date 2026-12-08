@@ -17,12 +17,15 @@
 #![no_std]
 #![no_main]
 
+mod display;
+
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use esp_backtrace as _;
 use esp_hal::{
     gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
     i2c::master::{Config as I2cConfig, I2c},
+    psram::{Psram, PsramConfig, PsramTimingParams},
     rng::Rng,
     spi::{
         master::{Config as SpiConfig, Spi},
@@ -44,7 +47,7 @@ fn rom_delay_ms(ms: u32) {
     }
 }
 use kestrel_bench_app::storage::{KencFlashStorage, RawFlash, SECTOR_SIZE};
-use kestrel_bench_app::{BenchApp, NoopDisplay, SerialConsole, StatusLed};
+use kestrel_bench_app::{BenchApp, SerialConsole, StatusLed};
 use kestrel_core::routing::NodeRole;
 use kestrel_hal::{CryptoRng, MonotonicClock, RadioError, RngError, StorageError};
 use kestrel_radio_sx126x::{Sx126xBus, Sx126xHardwareConfig, Sx126xVariant, TcxoVoltage};
@@ -89,14 +92,15 @@ struct Xl9535<'d> {
 impl<'d> Xl9535<'d> {
     fn init(mut i2c: I2c<'d, Blocking>) -> Result<Self, RadioError> {
         // Pre-load safe output states before configuring output direction:
-        // Port 0: IO0(PowerEn3v3)=0 (ON), IO1(SKY13453)=1 (internal antenna), IO5(EthRst)=0
-        let out_p0: u8 = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 6) | (1 << 7);
-        // Port 1: IO10(UsbPhy)=1, IO14(C6En)=0, IO15(SdPowerEn)=1 (off), IO16(RadioRst)=1 (released)
-        let out_p1: u8 = (1 << 0) | (1 << 5) | (1 << 6);
+        // Port 0: IO0(3.3V_EN)=0 (ON), IO1(SKY13453)=1 (internal ant), IO2(SCREEN_RST)=0,
+        //         IO3(TOUCH_RST)=0, IO5(ETH_RST)=1, IO6(5.0V_EN)=1 (ON)
+        let out_p0: u8 = (1 << 1) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7);
+        // Port 1: IO10(VCCA_EN)=0 (ON), IO14(C6_EN)=0, IO15(SD_EN)=1 (off), IO16(RADIO_RST)=1
+        let out_p1: u8 = (1 << 5) | (1 << 6);
 
         // Direction (0 = output, 1 = input):
-        // Port 0 outputs: IO0, IO1, IO5
-        let cfg_p0: u8 = !((1 << 0) | (1 << 1) | (1 << 5));
+        // Port 0 outputs: IO0, IO1, IO2, IO3, IO5, IO6; inputs: IO4 (TOUCH_INT), IO7
+        let cfg_p0: u8 = !((1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 6));
         // Port 1 outputs: IO10 (bit 0), IO14 (bit 4), IO15 (bit 5), IO16 (bit 6); IO17 (bit 7) = input (DIO1)
         let cfg_p1: u8 = !((1 << 0) | (1 << 4) | (1 << 5) | (1 << 6));
 
@@ -110,6 +114,31 @@ impl<'d> Xl9535<'d> {
             out_p0,
             out_p1,
         })
+    }
+
+    fn reset_display_and_touch(&mut self) -> Result<(), RadioError> {
+        // Assert SCREEN_RST (IO2) & TOUCH_RST (IO3) HIGH -> LOW -> HIGH
+        self.out_p0 |= (1 << 2) | (1 << 3);
+        let _ = self
+            .i2c
+            .write(XL9535_ADDR, &[XL9535_REG_OUTPUT_0, self.out_p0]);
+        rom_delay_ms(50);
+        self.out_p0 &= !((1 << 2) | (1 << 3));
+        let _ = self
+            .i2c
+            .write(XL9535_ADDR, &[XL9535_REG_OUTPUT_0, self.out_p0]);
+        rom_delay_ms(100);
+        self.out_p0 |= (1 << 2) | (1 << 3);
+        self.i2c
+            .write(XL9535_ADDR, &[XL9535_REG_OUTPUT_0, self.out_p0])
+            .map_err(|_| RadioError::HardwareFault)?;
+        rom_delay_ms(150);
+        Ok(())
+    }
+
+    fn probe_i2c_addr(&mut self, addr: u8) -> bool {
+        let mut dummy = [0u8; 1];
+        self.i2c.read(addr, &mut dummy).is_ok() || self.i2c.write(addr, &[]).is_ok()
     }
 
     fn set_radio_reset_low(&mut self, low: bool) -> Result<(), RadioError> {
@@ -240,7 +269,7 @@ fn main() -> ! {
     .with_sda(peripherals.GPIO7)
     .with_scl(peripherals.GPIO8);
 
-    let xl9535 = match Xl9535::init(i2c) {
+    let mut xl9535 = match Xl9535::init(i2c) {
         Ok(x) => x,
         Err(_) => {
             console.write_str("[KESTREL ERROR] XL9535 init failed on I2C0 (0x20)\r\n");
@@ -249,8 +278,80 @@ fn main() -> ! {
             }
         }
     };
-    // Allow 3.3V peripheral rail to stabilize after XL9535 IO0 asserted low.
-    rom_delay_ms(50);
+    // Allow 3.3V & 5.0V peripheral rails to stabilize, then reset display/touch and detect panel.
+    rom_delay_ms(100);
+    let _ = xl9535.reset_display_and_touch();
+    let has_gt9895_0x5d = xl9535.probe_i2c_addr(0x5D);
+    let has_hi8561_0x68 = xl9535.probe_i2c_addr(0x68);
+    let panel_name = if has_gt9895_0x5d {
+        "RM69A10_AMOLED_568x1232"
+    } else if has_hi8561_0x68 {
+        "HI8561_LCD_540x1168"
+    } else {
+        "UNKNOWN_FALLBACK_HI8561"
+    };
+
+    // Initialize 32MB HEX PSRAM @ 125 MHz (divides 500 MHz MPLL evenly on ECO2 & ECO5).
+    let psram = Psram::new(
+        peripherals.PSRAM,
+        PsramConfig {
+            timing: PsramTimingParams::MHZ_125,
+            ..Default::default()
+        },
+    );
+    let (psram_ptr, psram_len) = psram.raw_parts();
+    let psram_ok = if psram_len >= 4096 && !psram_ptr.is_null() {
+        // SAFETY: `Psram::raw_parts()` returns mapped external PSRAM of `psram_len` bytes.
+        let slice = unsafe { core::slice::from_raw_parts_mut(psram_ptr, 4096) };
+        for (i, b) in slice.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37).wrapping_add(0xA5);
+        }
+        slice
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| b == (i as u8).wrapping_mul(37).wrapping_add(0xA5))
+    } else {
+        false
+    };
+
+    let (am_display, dsi_status) = if has_gt9895_0x5d && psram_ok {
+        // SAFETY: PSRAM is exclusively owned here and verified >= 2 * FB_ALIGNED_STRIDE inside init().
+        match unsafe {
+            display::Rm69a10Display::init(
+                peripherals.MIPI_DSI,
+                peripherals.VDMA_CH0,
+                psram_ptr,
+                psram_len,
+                rom_delay_ms,
+            )
+        } {
+            Ok(d) => (d, "ok"),
+            Err(e) => (display::Rm69a10Display::disabled(), e),
+        }
+    } else {
+        (display::Rm69a10Display::disabled(), "skipped")
+    };
+
+    {
+        use core::fmt::Write as _;
+        struct UartFmt<'a, 'b>(&'a mut EspUartConsole<'b>);
+        impl core::fmt::Write for UartFmt<'_, '_> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                self.0.write_str(s);
+                Ok(())
+            }
+        }
+        let _ = writeln!(
+            UartFmt(&mut console),
+            "[KESTREL P4 PROBE] panel={} i2c_0x5d={} i2c_0x68={} psram_mb={} psram_ok={} dsi={}",
+            panel_name,
+            has_gt9895_0x5d,
+            has_hi8561_0x68,
+            psram_len / (1024 * 1024),
+            psram_ok,
+            dsi_status
+        );
+    }
 
     let spi = Spi::new(
         peripherals.SPI2,
@@ -313,7 +414,7 @@ fn main() -> ! {
         rng,
         clock,
         led,
-        NoopDisplay,
+        am_display,
         storage,
     );
 

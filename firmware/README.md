@@ -11,7 +11,7 @@ Pure Rust `#![no_std]` hardware bench firmware built directly on `kestrel-core`,
 - `esp32s3/` — Bare-metal Xtensa LX7 firmware supporting:
   - `--features t3s3` — **LilyGO TLora T3-S3 V1.x** (SX1262 + 128×64 SSD1306 I2C OLED + GPIO37 status LED)
   - `--features tdeck` — **LilyGO T-Deck** (SX1262 + 320×240 ST7789V IPS TFT on shared SPI2)
-- `esp32p4/` — Bare-metal RISC-V (`riscv32imafc-unknown-none-elf`) firmware for **LilyGO T-Display-P4 V1** (XL9535 I2C GPIO expander + SX1262 + UART0 console).
+- `esp32p4/` — Bare-metal RISC-V (`riscv32imafc-unknown-none-elf`) firmware for **LilyGO T-Display-P4 V1** (XL9535 I2C GPIO expander + SX1262 + 32 MB HEX PSRAM @ 125 MHz + 2-lane 1000 Mbps **MIPI-DSI RM69A10 `568×1232` AMOLED** double-buffered VDMA dashboard + runtime I2C0 `0x5D`/`0x68` panel auto-detect + UART0 console).
 
 ## Building & Flashing
 
