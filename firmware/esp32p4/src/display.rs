@@ -169,12 +169,33 @@ impl<const N: usize> Write for LineBuf<N> {
 /// Optional RM69A10 MIPI-DSI AMOLED display sink (degrades cleanly to no-op if PSRAM/DSI absent).
 pub struct Rm69a10Display<'d> {
     dpi: Option<DsiDpi<'d>>,
+    fb_ptrs: [*const u8; 2],
+    front_idx: usize,
 }
 
 impl<'d> Rm69a10Display<'d> {
     /// Disabled/headless placeholder when panel or PSRAM is unavailable.
     pub const fn disabled() -> Self {
-        Self { dpi: None }
+        Self {
+            dpi: None,
+            fb_ptrs: [core::ptr::null(), core::ptr::null()],
+            front_idx: 0,
+        }
+    }
+
+    /// Read live ESP32-P4 MIPI-DSI Host & Bridge hardware status registers for zero-error verification.
+    pub fn dsi_telemetry(&self) -> (u32, u32, u32, u32, u32, u32) {
+        // SAFETY: Read-only MMIO inspection of ESP32-P4 MIPI_DSI_HOST (0x500A_0000)
+        // and MIPI_DSI_BRIDGE (0x500A_0800) status/timing registers.
+        unsafe {
+            let hi0 = core::ptr::read_volatile(0x500A_00BC as *const u32);
+            let hi1 = core::ptr::read_volatile(0x500A_00C0 as *const u32);
+            let brg_raw = core::ptr::read_volatile(0x500A_0858 as *const u32);
+            let vid_mode = core::ptr::read_volatile(0x500A_0038 as *const u32);
+            let vid_hline = core::ptr::read_volatile(0x500A_0050 as *const u32);
+            let phy_st = core::ptr::read_volatile(0x500A_00B0 as *const u32);
+            (hi0, hi1, brg_raw, vid_mode, vid_hline, phy_st)
+        }
     }
 
     /// Update RM69A10 AMOLED brightness (`0..=255`) live during video-mode blanking via LP DCS `0x51`.
@@ -215,13 +236,15 @@ impl<'d> Rm69a10Display<'d> {
         }
 
         // Use 20 MHz PHY PLL reference clock (`XTAL / 2` on ECO5; fixed `PLL_F20M` = 20 MHz on ECO2):
-        // this yields exact `M=50, N=1` → 1000.0 Mbps/lane on BOTH ESP32-P4 rev v1.0 (ECO2) and ECO5.
+        // 720.0 Mbps/lane (`M=36, N=1`) yields an exact `ratio = 1.500` against 60 MHz RGB565 DPI
+        // (120 MB/s fill vs 180 MB/s 2-lane drain -> 379 B peak Host FIFO < 512 B, zero
+        // DPI_BUFF_PLD_UNDER in Burst mode with exact x=0 horizontal alignment on RM69A10).
         let mut bus = MipiDsi::new(
             mipi_dsi,
             vdma_ch,
             DsiConfig::default()
                 .with_num_data_lanes(DataLanes::_2)
-                .with_lane_bit_rate_mbps(1000.0)
+                .with_lane_bit_rate_mbps(720.0)
                 .with_phy_pll_refclk(MipiDsiPhyPllRefclkConfig::new(
                     MipiDsiPhyPllRefclkSclk::Xtal,
                     1,
@@ -305,7 +328,11 @@ impl<'d> Rm69a10Display<'d> {
         let dpi = bus
             .dpi(dpi_cfg, &[fb0, fb1])
             .map_err(|_| "mipi_dsi_dpi_start")?;
-        Ok(Self { dpi: Some(dpi) })
+        Ok(Self {
+            dpi: Some(dpi),
+            fb_ptrs: [aligned0 as *const u8, aligned1 as *const u8],
+            front_idx: 0,
+        })
     }
 }
 
@@ -503,5 +530,99 @@ impl DisplaySink for Rm69a10Display<'_> {
         draw_button(fb, 378, 1088, 166, 98, COL_GOLD, br_lbl.as_str());
 
         dpi.commit();
+        self.front_idx ^= 1;
+    }
+
+    fn dump_diagnostics(&mut self, include_fb: bool, emit: &mut dyn FnMut(&str)) {
+        let (hi0, hi1, brg_raw, vid_mode, vid_hline, phy_st) = self.dsi_telemetry();
+        let mut line = LineBuf::<160>::new();
+        let _ = writeln!(
+            line,
+            "[KESTREL DSI_STAT] hi0=0x{:x} hi1=0x{:x} brg_raw=0x{:x} vid_mode=0x{:x} vid_hline={} phy=0x{:x} front={}",
+            hi0, hi1, brg_raw, vid_mode, vid_hline, phy_st, self.front_idx
+        );
+        emit(line.as_str());
+
+        if !include_fb || self.dpi.is_none() {
+            return;
+        }
+        let ptr = self.fb_ptrs[self.front_idx];
+        if ptr.is_null() {
+            return;
+        }
+        // SAFETY: `fb_ptrs[front_idx]` points to our exclusively allocated `FB_BYTES` PSRAM front buffer.
+        let fb: &[u8] = unsafe { core::slice::from_raw_parts(ptr, FB_BYTES) };
+        emit("[KESTREL FB_BEGIN 568 1232 RLE16_B64]\r\n");
+
+        // Stream lossless 4-byte RLE runs `(count: u16 LE, rgb565: u16 LE)` as 48-byte -> 64-char Base64 lines.
+        const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut raw_chunk = [0u8; 48];
+        let mut raw_len = 0usize;
+        let mut b64_line = [0u8; 72];
+
+        let flush_chunk = |buf: &[u8], b64: &mut [u8; 72], emit: &mut dyn FnMut(&str)| {
+            if buf.is_empty() {
+                return;
+            }
+            let mut o = 0usize;
+            let mut i = 0usize;
+            while i < buf.len() {
+                let b0 = buf[i];
+                let has1 = i + 1 < buf.len();
+                let has2 = i + 2 < buf.len();
+                let b1 = if has1 { buf[i + 1] } else { 0 };
+                let b2 = if has2 { buf[i + 2] } else { 0 };
+                b64[o] = B64[usize::from(b0 >> 2)];
+                b64[o + 1] = B64[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))];
+                b64[o + 2] = if has1 {
+                    B64[usize::from(((b1 & 0x0F) << 2) | (b2 >> 6))]
+                } else {
+                    b'='
+                };
+                b64[o + 3] = if has2 {
+                    B64[usize::from(b2 & 0x3F)]
+                } else {
+                    b'='
+                };
+                o += 4;
+                i += 3;
+            }
+            b64[o] = b'\r';
+            b64[o + 1] = b'\n';
+            if let Ok(s) = core::str::from_utf8(&b64[..o + 2]) {
+                emit(s);
+            }
+        };
+
+        let mut px_idx = 0usize;
+        let total_px = WIDTH * HEIGHT;
+        while px_idx < total_px {
+            let lo = fb[px_idx * 2];
+            let hi = fb[px_idx * 2 + 1];
+            let mut run: u16 = 1;
+            px_idx += 1;
+            while px_idx < total_px && run < u16::MAX {
+                if fb[px_idx * 2] == lo && fb[px_idx * 2 + 1] == hi {
+                    run += 1;
+                    px_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            let cnt = run.to_le_bytes();
+            raw_chunk[raw_len] = cnt[0];
+            raw_chunk[raw_len + 1] = cnt[1];
+            raw_chunk[raw_len + 2] = lo;
+            raw_chunk[raw_len + 3] = hi;
+            raw_len += 4;
+            if raw_len == raw_chunk.len() {
+                flush_chunk(&raw_chunk[..raw_len], &mut b64_line, emit);
+                raw_len = 0;
+            }
+        }
+        if raw_len > 0 {
+            flush_chunk(&raw_chunk[..raw_len], &mut b64_line, emit);
+        }
+        emit("[KESTREL FB_END]\r\n");
     }
 }

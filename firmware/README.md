@@ -60,6 +60,8 @@ espflash flash --chip esp32p4 target/riscv32imafc-unknown-none-elf/release/kestr
 | `rekey` | Rotate own Mode A Sender Chain key with hardware TRNG (member revocation / PCS; follow with `skd <peer>`) |
 | `routes` | Print active authenticated ACK-learned route count in `NextHopTable` (`RFC-0004 §2.3`) |
 | `save_replay` | Persist `AuthReplayTable` peer `(epoch, seq, bitmap)` windows into `KENC` v1 NOR flash (`RFC-0004 §1`) |
+| `dsi_stat` | Print live ESP32-P4 MIPI-DSI Host/Bridge hardware status registers (`INT_ST0/1`, `BRG::INT_RAW`, `VID_MODE_CFG`, `VID_HLINE`) |
+| `fb_snap` | Stream a lossless RLE16 + Base64 snapshot of the live PSRAM front buffer (`568×1232` RGB565) over serial |
 | `group <text>` | Broadcast Mode A Ed25519-signed sender-key `GROUP_DATA` |
 | `relayed <on\|off>` | Bench-only filter ignoring direct 0-hop frames to verify true 2-hop RF relaying |
 | `txpwr <dbm>` | Adjust SX1262 TX power (`-9..=14 dBm`) |

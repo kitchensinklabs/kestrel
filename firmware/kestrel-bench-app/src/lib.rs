@@ -124,6 +124,9 @@ pub struct DisplayState {
 pub trait DisplaySink {
     /// Render an updated Kestrel telemetry snapshot onto the screen.
     fn render(&mut self, state: &DisplayState);
+
+    /// Optional hardware diagnostics & lossless framebuffer snapshot over serial console.
+    fn dump_diagnostics(&mut self, _include_fb: bool, _emit: &mut dyn FnMut(&str)) {}
 }
 
 /// No-op display implementation for headless boards.
@@ -1634,6 +1637,16 @@ impl<
                     "[KESTREL REPLAY_SAVE] persisted={}",
                     ok
                 );
+            }
+            "dsi_stat" => {
+                let console = &mut self.console;
+                self.display
+                    .dump_diagnostics(false, &mut |s| console.write_str(s));
+            }
+            "fb_snap" => {
+                let console = &mut self.console;
+                self.display
+                    .dump_diagnostics(true, &mut |s| console.write_str(s));
             }
             "group" => {
                 let mut cbor = [0u8; 128];
