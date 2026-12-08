@@ -21,17 +21,18 @@ const done_sig : bitstring.
 
 (* --- Cryptographic Types & Primitives --- *)
 type scalar.
-type point.
+type dh_pub.
+type dh_shared.
 type key.
 type sign_priv.
 type sign_pub.
 type node_id.
 
-(* Diffie-Hellman (X25519) *)
-const G : point.
-fun smul(scalar, point) : point.
+(* Non-recursive X25519 Diffie-Hellman algebra (canonical ProVerif formulation) *)
+fun pk(scalar) : dh_pub.
+fun dh(scalar, dh_pub) : dh_shared.
 equation forall a : scalar, b : scalar;
-    smul(a, smul(b, G)) = smul(b, smul(a, G)).
+    dh(a, pk(b)) = dh(b, pk(a)).
 
 (* Ed25519 Signatures *)
 fun spk(sign_priv) : sign_pub.
@@ -49,13 +50,13 @@ fun kdf_ack_i2r(bitstring, bitstring) : key.
 fun kdf_ack_r2i(bitstring, bitstring) : key.
 fun kdf_mk(key) : key.
 fun kdf_ck_next(key) : key.
-fun kdf_dh_rk(key, point) : key.
-fun kdf_dh_ck(key, point) : key.
+fun kdf_dh_rk(key, dh_shared) : key.
+fun kdf_dh_ck(key, dh_shared) : key.
 fun kdf_grp_mk(key, bitstring) : key.
-fun kdf_es(bitstring, point) : bitstring.
-fun kdf_ss(bitstring, point) : bitstring.
-fun kdf_ee(bitstring, point) : bitstring.
-fun kdf_se(bitstring, point) : bitstring.
+fun kdf_es(bitstring, dh_shared) : bitstring.
+fun kdf_ss(bitstring, dh_shared) : bitstring.
+fun kdf_ee(bitstring, dh_shared) : bitstring.
+fun kdf_se(bitstring, dh_shared) : bitstring.
 
 (* ChaCha20-Poly1305 AEAD with Explicit AAD *)
 fun aead_enc(bitstring, key, bitstring) : bitstring.
@@ -100,27 +101,27 @@ query a : node_id, g : bitstring, m : bitstring;
 
 let Initiator(
     ikA : sign_priv, skA : scalar,
-    pkB_sign : sign_pub, pkB_dh : point,
+    pkB_sign : sign_pub, pkB_dh : dh_pub,
     grp_ckA : key
 ) =
     let idA = nodeid_of(spk(ikA)) in
     let idB = nodeid_of(pkB_sign) in
-    let pkA_dh = smul(skA, G) in
+    let pkA_dh = pk(skA) in
     let prologue = (idA, idB, spk(ikA), pkB_sign) in
 
     (* Noise_IK msg1: e, es, s, ss *)
     new eA : scalar;
-    let epA = smul(eA, G) in
-    let es = smul(eA, pkB_dh) in
-    let ss = smul(skA, pkB_dh) in
+    let epA = pk(eA) in
+    let es = dh(eA, pkB_dh) in
+    let ss = dh(skA, pkB_dh) in
     let ck1 = kdf_ss(kdf_es(h((prologue, pkB_dh, epA)), es), ss) in
     let msg1_ct = aead_enc((pkA_dh, prologue), kdf_mk(kdf_rk(ck1, h((prologue, epA)))), h((prologue, epA))) in
     out(c, (epA, msg1_ct));
 
     (* Noise_IK msg2: e, ee, se *)
-    in(c, (epB : point, msg2_ct : bitstring));
-    let ee = smul(eA, epB) in
-    let se = smul(skA, epB) in
+    in(c, (epB : dh_pub, msg2_ct : bitstring));
+    let ee = dh(eA, epB) in
+    let se = dh(skA, epB) in
     let ck2 = kdf_se(kdf_ee(ck1, ee), se) in
     let hs_h = h((prologue, epA, epB)) in
     let (=prologue) = aead_dec(msg2_ct, kdf_mk(kdf_rk(ck2, hs_h)), hs_h) in
@@ -143,8 +144,8 @@ let Initiator(
 
     (* DH Ratchet step (Post-Compromise Security) *)
     new dhA2 : scalar;
-    let dhA2_pub = smul(dhA2, G) in
-    let dh_sec = smul(dhA2, epB) in
+    let dhA2_pub = pk(dhA2) in
+    let dh_sec = dh(dhA2, epB) in
     let ck_pcs = kdf_dh_ck(rk0, dh_sec) in
     let mk_pcs = kdf_mk(ck_pcs) in
     out(c, (dhA2_pub, aead_enc(secret_pcs_msg, mk_pcs, (idA, idB, dhA2_pub))));
@@ -162,24 +163,24 @@ let Initiator(
 
 let Responder(
     ikB : sign_priv, skB : scalar,
-    pkA_sign : sign_pub, pkA_dh : point,
+    pkA_sign : sign_pub, pkA_dh : dh_pub,
     grp_ckA : key
 ) =
     let idA = nodeid_of(pkA_sign) in
     let idB = nodeid_of(spk(ikB)) in
-    let pkB_dh = smul(skB, G) in
+    let pkB_dh = pk(skB) in
     let prologue = (idA, idB, pkA_sign, spk(ikB)) in
 
-    in(c, (epA : point, msg1_ct : bitstring));
-    let es = smul(skB, epA) in
-    let ss = smul(skB, pkA_dh) in
+    in(c, (epA : dh_pub, msg1_ct : bitstring));
+    let es = dh(skB, epA) in
+    let ss = dh(skB, pkA_dh) in
     let ck1 = kdf_ss(kdf_es(h((prologue, pkB_dh, epA)), es), ss) in
     let (=pkA_dh, =prologue) = aead_dec(msg1_ct, kdf_mk(kdf_rk(ck1, h((prologue, epA)))), h((prologue, epA))) in
 
     new eB : scalar;
-    let epB = smul(eB, G) in
-    let ee = smul(eB, epA) in
-    let se = smul(eB, pkA_dh) in
+    let epB = pk(eB) in
+    let ee = dh(eB, epA) in
+    let se = dh(eB, pkA_dh) in
     let ck2 = kdf_se(kdf_ee(ck1, ee), se) in
     let hs_h = h((prologue, epA, epB)) in
     out(c, (epB, aead_enc(prologue, kdf_mk(kdf_rk(ck2, hs_h)), hs_h)));
@@ -196,8 +197,8 @@ let Responder(
     event SendAck(idB, idA, ack_id);
     out(c, aead_enc(ack_id, ack_send, (idB, idA)));
 
-    in(c, (dhA2_pub : point, pcs_ct : bitstring));
-    let dh_sec = smul(eB, dhA2_pub) in
+    in(c, (dhA2_pub : dh_pub, pcs_ct : bitstring));
+    let dh_sec = dh(eB, dhA2_pub) in
     let ck_pcs = kdf_dh_ck(rk0, dh_sec) in
     let m_pcs = aead_dec(pcs_ct, kdf_mk(ck_pcs), (idA, idB, dhA2_pub)) in
     0.
@@ -219,12 +220,12 @@ process
     new skB : scalar;
     new grp_ckA : key;
     (* Publish public keys *)
-    out(c, (spk(ikA), smul(skA, G), spk(ikB), smul(skB, G)));
+    out(c, (spk(ikA), pk(skA), spk(ikB), pk(skB)));
     (* Adversary A3: leak Alice's symmetric group chain key to model a compromised group member! *)
     out(c, grp_ckA);
     (
-        Initiator(ikA, skA, spk(ikB), smul(skB, G), grp_ckA)
-      | (!Responder(ikB, skB, spk(ikA), smul(skA, G), grp_ckA))
+        Initiator(ikA, skA, spk(ikB), pk(skB), grp_ckA)
+      | (!Responder(ikB, skB, spk(ikA), pk(skA), grp_ckA))
       | (!GroupReceiver(spk(ikA), grp_ckA))
       | (in(sync_done, =done_sig); phase 1; event Compromise; out(c, (skA, skB)))
     )
