@@ -745,3 +745,158 @@ fn dm_only_admin_challenge_and_signed_ota_enforcement() {
         Err(CryptoError::AuthFailed)
     );
 }
+
+#[test]
+fn opaque_bridge_consent_echo_hop_cap_and_rate_limit() {
+    use kestrel_core::wire::{FrameHeader, LORA_MAX_FRAME_LEN, TRANSIT_VIA_BRIDGE};
+    use kestrel_node::bridge::{
+        BridgeError, BridgeTlsConfig, OpaqueBridge, DEFAULT_BRIDGE_MAX_HOPS,
+    };
+
+    // 1. CA-pinned TLS policy fails closed on missing/invalid CA PEM or host
+    assert_eq!(
+        BridgeTlsConfig::new("", 8883, b"-----BEGIN CERTIFICATE-----\n..."),
+        Err(BridgeError::InvalidTlsPolicy)
+    );
+    assert_eq!(
+        BridgeTlsConfig::new("mqtt.example.org", 0, b"-----BEGIN CERTIFICATE-----\n..."),
+        Err(BridgeError::InvalidTlsPolicy)
+    );
+    assert_eq!(
+        BridgeTlsConfig::new("mqtt.example.org", 8883, b"not-a-cert"),
+        Err(BridgeError::InvalidTlsPolicy)
+    );
+    let tls = BridgeTlsConfig::new(
+        "mqtt.kestrel.example",
+        8883,
+        b"-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----",
+    )
+    .unwrap();
+    assert_eq!(tls.broker_host(), "mqtt.kestrel.example");
+    assert_eq!(tls.broker_port(), 8883);
+
+    // 2. Build real signed beacons & encrypted DMs with ok_to_bridge = false vs true
+    let mk_id =
+        |seed: u8| NodeIdentity::from_seeds([seed; 32], [seed.wrapping_add(1); 32]).unwrap();
+    let alice_id = mk_id(0x31);
+    let bob_id = mk_id(0x41);
+
+    let mut alice: KestrelNode<8, 4, 2> =
+        KestrelNode::new(alice_id, NodeRole::Client, 1, 1000).unwrap();
+    let mut bob: KestrelNode<8, 4, 2> =
+        KestrelNode::new(bob_id, NodeRole::Client, 1, 1000).unwrap();
+
+    // Non-bridgeable beacon (ok_to_bridge = false) MUST be refused on uplink
+    let mut f_no_bridge = [0u8; LORA_MAX_FRAME_LEN];
+    let n_no = alice
+        .send_beacon(&text_cbor("private"), 5, false, &mut f_no_bridge)
+        .unwrap();
+    let mut bridge_a: OpaqueBridge<16> = OpaqueBridge::new(DEFAULT_BRIDGE_MAX_HOPS, 2, 10_000);
+    assert_eq!(
+        bridge_a.prepare_uplink(&f_no_bridge[..n_no]),
+        Err(BridgeError::NotBridgeable)
+    );
+
+    // Bridgeable beacon (ok_to_bridge = true, hop_limit = 5) passes uplink verbatim
+    let mut f_ok = [0u8; LORA_MAX_FRAME_LEN];
+    let n_ok = alice
+        .send_beacon(&text_cbor("bridge-me"), 5, true, &mut f_ok)
+        .unwrap();
+    assert_eq!(bridge_a.prepare_uplink(&f_ok[..n_ok]), Ok(n_ok));
+
+    // Broker echoing the same frame back to bridge_a MUST be dropped as OwnUplinkEcho (no synthetic ACK!)
+    let mut dl_out = [0u8; LORA_MAX_FRAME_LEN];
+    assert_eq!(
+        bridge_a.prepare_downlink(&f_ok[..n_ok], 1_000, &mut dl_out),
+        Err(BridgeError::OwnUplinkEcho)
+    );
+
+    // Remote bridge_b receives it on downlink: clamps hop_limit 5 -> 2, sets VIA_BRIDGE,
+    // AND preserves Ed25519 signature validity so Bob accepts it!
+    let mut bridge_b: OpaqueBridge<16> = OpaqueBridge::new(DEFAULT_BRIDGE_MAX_HOPS, 2, 10_000);
+    let dl_len = bridge_b
+        .prepare_downlink(&f_ok[..n_ok], 1_000, &mut dl_out)
+        .unwrap();
+    assert_eq!(dl_len, n_ok);
+    let dl_hdr = FrameHeader::decode(&dl_out[..dl_len], LORA_MAX_FRAME_LEN).unwrap();
+    assert_eq!(dl_hdr.hop_limit, 2);
+    assert_eq!(
+        dl_hdr.transit_flags & TRANSIT_VIA_BRIDGE,
+        TRANSIT_VIA_BRIDGE
+    );
+    assert_eq!(dl_hdr.next_hop, 0);
+    assert_eq!(dl_hdr.relay_id, 0);
+
+    // Loop prevention: a frame carrying VIA_BRIDGE MUST NOT bounce back uplink
+    assert_eq!(
+        bridge_b.prepare_uplink(&dl_out[..dl_len]),
+        Err(BridgeError::AlreadyBridged)
+    );
+
+    // Bob cryptographically verifies the bridged beacon without any bridge keys
+    let mut pt = [0u8; 255];
+    let mut ack = [0u8; 255];
+    let mut rel = [0u8; 255];
+    let rep = bob.on_rx_frame(&dl_out[..dl_len], 4.0, 1_500, &mut pt, &mut ack, &mut rel);
+    assert!(matches!(rep.event, RxEvent::BeaconAccepted { .. }));
+
+    // Downlink rate limiting: max 2 frames per 10s window; 3rd rejected, window expiry resets
+    assert!(bridge_b
+        .prepare_downlink(&f_ok[..n_ok], 2_000, &mut dl_out)
+        .is_ok());
+    assert_eq!(
+        bridge_b.prepare_downlink(&f_ok[..n_ok], 3_000, &mut dl_out),
+        Err(BridgeError::RateLimited)
+    );
+    assert!(bridge_b
+        .prepare_downlink(&f_ok[..n_ok], 12_000, &mut dl_out)
+        .is_ok());
+}
+
+#[test]
+fn deterministic_10k_fuzz_wire_cbor_kenc_ota_admin_bridge() {
+    use kestrel_core::cbor::validate_deterministic_cbor;
+    use kestrel_core::crypto::verify_beacon;
+    use kestrel_core::ota::verify_ota_manifest;
+    use kestrel_core::storage::kenc_open;
+    use kestrel_core::wire::{FrameHeader, LORA_MAX_FRAME_LEN};
+    use kestrel_node::admin::decode_admin_command;
+    use kestrel_node::bridge::OpaqueBridge;
+
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || -> u64 {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    };
+
+    let dek = [0x5Au8; 32];
+    let release_pk = [0x77u8; 32];
+    let mut bridge: OpaqueBridge<16> = OpaqueBridge::new(2, 100, 1_000);
+    let mut scratch = [0u8; 300];
+    let mut dl_out = [0u8; 300];
+
+    for iter in 0u64..10_000 {
+        let len = (next_u64() as usize) % 280;
+        let mut raw = [0u8; 280];
+        for b in &mut raw[..len] {
+            *b = next_u64() as u8;
+        }
+        let slice = &raw[..len];
+
+        // None of these parsers may EVER panic, allocate unboundedly, or accept forged crypto
+        if let Ok(hdr) = FrameHeader::decode(slice, LORA_MAX_FRAME_LEN) {
+            let mut re = [0u8; 26];
+            assert!(hdr.encode(&mut re).is_ok());
+            assert_eq!(&re[..], &slice[..26]);
+        }
+        let _ = validate_deterministic_cbor(slice);
+        assert!(verify_beacon(slice).is_err());
+        assert!(kenc_open(&dek, "identity.bin", slice, &mut scratch).is_err());
+        assert!(verify_ota_manifest(slice, &[release_pk], 0x3203_0001, 1).is_err());
+        let _ = decode_admin_command(slice);
+        let _ = bridge.prepare_uplink(slice);
+        let _ = bridge.prepare_downlink(slice, iter * 10, &mut dl_out);
+    }
+}

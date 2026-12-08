@@ -63,3 +63,21 @@ jobs:
         env:
           GIT_DEFAULT_HASH: sha256
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  formal-verification:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+      - name: Install ProVerif & verify formal/kestrel_v1.pv
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq proverif
+          proverif formal/kestrel_v1.pv | tee /tmp/proverif.out
+          grep -q "RESULT not attacker(secret_dm_msg\[\]) is true." /tmp/proverif.out
+          grep -q "RESULT not attacker(secret_pcs_msg\[\]) is true." /tmp/proverif.out
+          if grep -E "RESULT .* is (false|cannot be proved)" /tmp/proverif.out; then
+            echo "ProVerif proof failed!"
+            exit 1
+          fi

@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod admin;
+pub mod bridge;
 
 use kestrel_core::crypto::{verify_beacon, CryptoError, KeyStore, KeyStoreError, NodeIdentity};
 use kestrel_core::group::GroupChannel;

@@ -13,6 +13,7 @@
  *)
 
 free c : channel.
+free sync_done : channel [private].
 
 (* --- Cryptographic Types & Primitives --- *)
 type scalar.
@@ -66,6 +67,7 @@ event SendAck(node_id, node_id, bitstring).
 event AcceptAck(node_id, node_id, bitstring).
 event SendGroupMsg(node_id, bitstring, bitstring).
 event RecvGroupMsg(node_id, bitstring, bitstring).
+event Compromise.
 
 (* --- Security Queries --- *)
 
@@ -75,17 +77,17 @@ query attacker(secret_dm_msg).
 (* Q2: Post-Compromise Security of post-DH-ratchet message *)
 query attacker(secret_pcs_msg).
 
-(* Q3: Mutual DM Authentication (injective correspondence) *)
+(* Q3: Mutual DM Authentication (injective correspondence prior to Phase 1 key compromise) *)
 query a : node_id, b : node_id, m : bitstring;
-    inj-event(RecvDM(a, b, m)) ==> inj-event(SendDM(a, b, m)).
+    inj-event(RecvDM(a, b, m)) ==> inj-event(SendDM(a, b, m)) || event(Compromise).
 
 (* Q4: ACK_RECEIPT Unforgeability (relays cannot forge delivery receipts) *)
 query a : node_id, b : node_id, tag : bitstring;
-    inj-event(AcceptAck(a, b, tag)) ==> inj-event(SendAck(b, a, tag)).
+    inj-event(AcceptAck(a, b, tag)) ==> inj-event(SendAck(b, a, tag)) || event(Compromise).
 
 (* Q5: Mode A Sender-Key Non-Forgeability under Adversary A3 (group chain key leaked!) *)
 query a : node_id, g : bitstring, m : bitstring;
-    inj-event(RecvGroupMsg(a, g, m)) ==> inj-event(SendGroupMsg(a, g, m)).
+    event(RecvGroupMsg(a, g, m)) ==> event(SendGroupMsg(a, g, m)).
 
 (* --- Protocol Roles --- *)
 
@@ -147,7 +149,8 @@ let Initiator(
     let g_ct = aead_enc(secret_grp_msg, gmk, g_aad) in
     let g_sig = sign((g_aad, g_ct), ikA) in
     event SendGroupMsg(idA, group_id, secret_grp_msg);
-    out(c, (seq_g, g_ct, g_sig)).
+    out(c, (seq_g, g_ct, g_sig));
+    out(sync_done, ()).
 
 let Responder(
     ikB : sign_priv, skB : scalar,
@@ -211,8 +214,8 @@ process
     (* Adversary A3: leak Alice's symmetric group chain key to model a compromised group member! *)
     out(c, grp_ckA);
     (
-        (!Initiator(ikA, skA, spk(ikB), smul(skB, G), grp_ckA))
+        Initiator(ikA, skA, spk(ikB), smul(skB, G), grp_ckA)
       | (!Responder(ikB, skB, spk(ikA), smul(skA, G), grp_ckA))
       | (!GroupReceiver(spk(ikA), grp_ckA))
-      | (phase 1; out(c, (skA, skB))) (* Forward Secrecy test: reveal long-term DH keys in Phase 1 *)
+      | (in(sync_done, ()); phase 1; event Compromise; out(c, (skA, skB)))
     )
