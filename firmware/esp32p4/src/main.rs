@@ -17,6 +17,8 @@
 #![no_std]
 #![no_main]
 
+mod ble_piconet;
+mod c6_sdio;
 mod display;
 
 use esp_backtrace as _;
@@ -154,6 +156,18 @@ impl<'d> Xl9535<'d> {
         let x = ((raw_x * display::WIDTH) / 1060).min(display::WIDTH - 1);
         let y = ((raw_y * display::HEIGHT) / 2400).min(display::HEIGHT - 1);
         Some((x, y))
+    }
+
+    fn set_c6_enable(&mut self, en: bool) -> Result<(), RadioError> {
+        // IO14 = Port 1 bit 4 (`kEsp32c6En`, active-HIGH)
+        if en {
+            self.out_p1 |= 1 << 4;
+        } else {
+            self.out_p1 &= !(1 << 4);
+        }
+        self.i2c
+            .write(XL9535_ADDR, &[XL9535_REG_OUTPUT_1, self.out_p1])
+            .map_err(|_| RadioError::HardwareFault)
     }
 
     fn set_radio_reset_low(&mut self, low: bool) -> Result<(), RadioError> {
@@ -382,7 +396,46 @@ fn main() -> ! {
             psram_len / (1024 * 1024),
             psram_ok
         );
+
+        // Power-cycle onboard ESP32-C6 co-processor (`XL9535 IO14`) and bring up SDIO2 (`GPIO14..19`).
+        let _ = xl9535.set_c6_enable(false);
+        rom_delay_ms(40);
+        let _ = xl9535.set_c6_enable(true);
+        rom_delay_ms(600);
     }
+
+    static SDHOST_CELL: static_cell::StaticCell<esp_hal::sdmmc::SdHostController<'static>> =
+        static_cell::StaticCell::new();
+    let sdhost = esp_hal::sdmmc::SdHostController::new(peripherals.SDHOST, Default::default())
+        .ok()
+        .map(|h| &*SDHOST_CELL.init(h));
+    let c6_link = sdhost.and_then(|host| {
+        let mut sdio_slot = host.slot::<1>(Default::default()).ok()?;
+        sdio_slot = sdio_slot
+            .with_clk(peripherals.GPIO18)
+            .with_cmd(peripherals.GPIO19)
+            .with_data0(peripherals.GPIO14)
+            .with_data1(peripherals.GPIO15)
+            .with_data2(peripherals.GPIO16)
+            .with_data3(peripherals.GPIO17);
+        struct UartFmt<'a, 'b>(&'a mut EspUartConsole<'b>);
+        impl core::fmt::Write for UartFmt<'_, '_> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                self.0.write_str(s);
+                Ok(())
+            }
+        }
+        match c6_sdio::EspHostedSdio::init(sdio_slot, rom_delay_ms) {
+            Ok((sdio, info)) => {
+                c6_sdio::format_init_line(&mut UartFmt(&mut console), Ok(&info));
+                Some(c6_sdio::EspHostedHciTransport::new(sdio))
+            }
+            Err(step) => {
+                c6_sdio::format_init_line(&mut UartFmt(&mut console), Err(step));
+                None
+            }
+        }
+    });
 
     let spi = Spi::new(
         peripherals.SPI2,
@@ -474,39 +527,99 @@ fn main() -> ! {
     app.set_brightness_pct(100);
     app.poll();
 
-    const BRIGHTNESS_STEPS: [(u8, u8); 3] = [(100, 0xFF), (55, 0x8C), (20, 0x34)];
-    let mut brightness_idx: usize = 0;
-    let mut touch_was_down = false;
-    let mut last_touch_poll_ms: u64 = 0;
-    let mut last_touch_action_ms: u64 = 0;
+    run_event_loop(&mut app, c6_link, has_gt9895_0x5d)
+}
 
-    loop {
-        app.poll();
-        if has_gt9895_0x5d {
+#[inline(never)]
+fn run_event_loop<L: StatusLed>(
+    app_ref: &mut BenchApp<
+        TDisplayP4Sx1262Bus<'static>,
+        EspUartConsole<'static>,
+        EspHwRng,
+        EspClock,
+        L,
+        display::Rm69a10Display<'static>,
+        KencFlashStorage<EspRawFlash<'static>, EspHwRng>,
+    >,
+    c6_link: Option<c6_sdio::EspHostedHciTransport<'static>>,
+    has_gt9895_0x5d: bool,
+) -> ! {
+    let local_node_id = app_ref.node_id();
+    let app_fut = async move {
+        use ble_piconet::{BleFramePkt, BleLinkEvent, BLE_EVENT_QUEUE, BLE_RX_QUEUE, BLE_TX_QUEUE};
+        use kestrel_core::wire::LORA_MAX_FRAME_LEN;
+
+        const BRIGHTNESS_STEPS: [(u8, u8); 3] = [(100, 0xFF), (55, 0x8C), (20, 0x34)];
+        let mut brightness_idx: usize = 0;
+        let mut touch_was_down = false;
+        let mut last_poll_ms: u64 = 0;
+        let mut last_touch_poll_ms: u64 = 0;
+        let mut last_touch_action_ms: u64 = 0;
+        let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
+
+        loop {
+            let mut ble_activity = false;
+            while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
+                ble_activity = true;
+                match evt {
+                    BleLinkEvent::Scanning => {}
+                    BleLinkEvent::Connecting(_rssi) => {}
+                    BleLinkEvent::Connected(info, rssi, _mtu) => {
+                        app_ref.set_ble_peer_connected(0, info, rssi);
+                    }
+                    BleLinkEvent::Disconnected => {
+                        app_ref.set_ble_peer_disconnected(0);
+                    }
+                }
+            }
+            while let Ok(pkt) = BLE_RX_QUEUE.try_receive() {
+                ble_activity = true;
+                if let Some(frame) = pkt.buf.get(..pkt.len) {
+                    app_ref.on_ble_rx_frame(0, frame, pkt.rssi);
+                }
+            }
+
             let now = Instant::now().duration_since_epoch().as_millis();
-            if now.saturating_sub(last_touch_poll_ms) >= 25 {
+            if ble_activity || now.saturating_sub(last_poll_ms) >= 2 {
+                last_poll_ms = now;
+                app_ref.poll();
+            }
+
+            while let Some(len) = app_ref.pop_ble_tx_frame(&mut ble_tx_buf) {
+                let mut pkt = BleFramePkt {
+                    buf: [0u8; LORA_MAX_FRAME_LEN],
+                    len,
+                    rssi: 0,
+                };
+                if let (Some(src), Some(dst)) = (ble_tx_buf.get(..len), pkt.buf.get_mut(..len)) {
+                    dst.copy_from_slice(src);
+                    let _ = BLE_TX_QUEUE.try_send(pkt);
+                }
+            }
+
+            if has_gt9895_0x5d && now.saturating_sub(last_touch_poll_ms) >= 25 {
                 last_touch_poll_ms = now;
-                if let Some((tx, ty)) = app.bus_mut().xl9535.poll_gt9895_touch() {
+                if let Some((tx, ty)) = app_ref.bus_mut().xl9535.poll_gt9895_touch() {
                     if !touch_was_down && now.saturating_sub(last_touch_action_ms) >= 300 {
                         last_touch_action_ms = now;
-                        if let Some(action) = display::hit_test_touch(tx, ty, app.ui_page()) {
+                        if let Some(action) = display::hit_test_touch(tx, ty, app_ref.ui_page()) {
                             match action {
-                                display::TouchAction::Beacon => app.trigger_beacon(),
+                                display::TouchAction::Beacon => app_ref.trigger_beacon(),
                                 display::TouchAction::ActionButton => {
-                                    app.trigger_action_button(
+                                    app_ref.trigger_action_button(
                                         "P4 AMOLED touch ping!",
                                         "P4 Noise_IK DM ping!",
                                     );
                                 }
-                                display::TouchAction::CyclePage => app.cycle_ui_page(),
+                                display::TouchAction::CyclePage => app_ref.cycle_ui_page(),
                                 display::TouchAction::SelectPeer(idx) => {
-                                    app.select_peer_by_index(Some(idx));
+                                    app_ref.select_peer_by_index(Some(idx));
                                 }
                                 display::TouchAction::CycleBrightness => {
                                     brightness_idx = (brightness_idx + 1) % BRIGHTNESS_STEPS.len();
                                     let (pct, raw) = BRIGHTNESS_STEPS[brightness_idx];
-                                    app.display_mut().set_brightness(raw);
-                                    app.set_brightness_pct(pct);
+                                    app_ref.display_mut().set_brightness(raw);
+                                    app_ref.set_brightness_pct(pct);
                                 }
                             }
                         }
@@ -516,7 +629,15 @@ fn main() -> ! {
                     touch_was_down = false;
                 }
             }
+            embassy_futures::yield_now().await;
         }
-        rom_delay_ms(2);
+    };
+
+    if let Some(c6_transport) = c6_link {
+        let ble_fut = ble_piconet::run_ble_piconet_central(c6_transport, local_node_id);
+        embassy_futures::block_on(embassy_futures::join::join(ble_fut, app_fut));
+    } else {
+        embassy_futures::block_on(app_fut);
     }
+    loop {}
 }

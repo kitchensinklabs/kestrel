@@ -143,6 +143,7 @@ fn glyph_5x7(c: u8) -> [u8; 5] {
         b']' => [0x00, 0x41, 0x41, 0x7F, 0x00],
         b'_' => [0x40, 0x40, 0x40, 0x40, 0x40],
         b'|' => [0x00, 0x00, 0x7F, 0x00, 0x00],
+        b'~' => [0x08, 0x04, 0x08, 0x10, 0x08],
         _ => [0x00, 0x00, 0x00, 0x00, 0x00],
     }
 }
@@ -418,9 +419,17 @@ impl DisplaySink for Rm69a10Display<'_> {
         let page_title = match s.ui_page {
             1 => "KESTREL // CHAT",
             2 => "KESTREL // PEERS",
-            _ => "KESTREL v1 // P4",
+            _ => "KESTREL // P4",
         };
-        draw_text(fb, 44, 58, 4, page_title, COL_WHITE, COL_HEADER);
+        draw_text(fb, 42, 62, 3, page_title, COL_WHITE, COL_HEADER);
+        let (ble_col, ble_lbl) = if s.ble_connected {
+            (COL_GREEN, "BLE:UP")
+        } else {
+            (COL_MUTED, "BLE:--")
+        };
+        fill_rect(fb, 396, 46, 134, 52, ble_col);
+        fill_rect(fb, 398, 48, 130, 48, COL_CARD);
+        draw_text(fb, 410, 62, 3, ble_lbl, ble_col, COL_CARD);
 
         if s.ui_page == 1 {
             // PAGE 1: Live Rolling Chat Feed (4 obsidian message cards)
@@ -454,9 +463,15 @@ impl DisplaySink for Rm69a10Display<'_> {
                     let txt_s =
                         core::str::from_utf8(entry.text.get(..entry.text_len).unwrap_or(&[]))
                             .unwrap_or("");
-                    let accent = if &entry.tag == b"DM  " {
+                    let accent = if &entry.tag == b"GW~ "
+                        || &entry.tag == b"GW! "
+                        || &entry.tag == b"DM  "
+                    {
                         COL_GOLD
-                    } else if &entry.tag == b"TX  " || &entry.tag == b"DM> " {
+                    } else if &entry.tag == b"GW+ "
+                        || &entry.tag == b"TX  "
+                        || &entry.tag == b"DM> "
+                    {
                         COL_GREEN
                     } else {
                         COL_CYAN
@@ -594,13 +609,14 @@ impl DisplaySink for Rm69a10Display<'_> {
                 if s.radio_ok { COL_GREEN } else { COL_RED },
                 COL_CARD,
             );
-            let mut l2 = LineBuf::<26>::new();
+            let mut l2 = LineBuf::<24>::new();
             let _ = write!(
                 l2,
-                "{} | {} | P:{}",
-                if s.radio_ok { "SX1262 OK" } else { "RF FAULT" },
+                "{} {} P:{} {}",
+                if s.radio_ok { "SX1262" } else { "FAULT" },
                 if s.persisted { "KENC" } else { "RAM" },
-                s.peer_count
+                s.peer_count,
+                if s.ble_connected { "C6:BLE" } else { "C6:--" }
             );
             draw_text(fb, 46, 208, 3, l2.as_str(), COL_CYAN, COL_CARD);
 
@@ -640,7 +656,15 @@ impl DisplaySink for Rm69a10Display<'_> {
             draw_text(fb, 46, 578, 4, l4.as_str(), COL_CYAN, COL_CARD);
 
             let mut l5 = LineBuf::<24>::new();
-            let _ = write!(l5, "RLY:{:<3} CRC:{:<3}", s.relay_count, s.crc_errors);
+            if s.ble_connected || s.ble_tx_count > 0 || s.ble_rx_count > 0 {
+                let _ = write!(
+                    l5,
+                    "BLE:{}/{} RLY:{}",
+                    s.ble_tx_count, s.ble_rx_count, s.relay_count
+                );
+            } else {
+                let _ = write!(l5, "RLY:{:<3} CRC:{:<3}", s.relay_count, s.crc_errors);
+            }
             draw_text(fb, 46, 632, 4, l5.as_str(), COL_WHITE, COL_CARD);
 
             let mut l6 = LineBuf::<24>::new();

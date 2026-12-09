@@ -339,7 +339,7 @@ pub struct BenchApp<
     peer_chain_epochs: [([u8; 8], u16); 16],
     admin_gate: AdminController<4, 2>,
     last_admin_challenge: Option<([u8; 8], [u8; 16])>,
-    bridge: OpaqueBridge<32>,
+    bridge: OpaqueBridge<8>,
     bridge_enabled: bool,
     piconet: PiconetManager,
     ble_tx_queue: [BlePendingTx; 4],
@@ -483,10 +483,6 @@ impl<
             }
         };
 
-        let identity = NodeIdentity::from_seeds(ed_seed, x_seed).unwrap_or_else(|_| {
-            NodeIdentity::from_seeds([0x4B; 32], [0x53; 32]).unwrap_or_else(|_| unreachable!())
-        });
-
         // 2. Restore persisted role if present, else default board role.
         let mut role_buf = [0u8; 4];
         let active_role = match storage.read(ROLE_STORAGE_KEY, &mut role_buf) {
@@ -501,30 +497,33 @@ impl<
         };
 
         // 3. Boot KestrelNode with monotonic epoch increment in KENC v1 storage (RFC-0004 §1.1).
-        let mut node = if storage_ok {
-            match KestrelNode::<16, 8, 2>::boot_with_storage(
-                identity,
-                active_role,
-                1000,
-                &mut storage,
-            ) {
-                Ok(n) => n,
+        let epoch = if storage_ok {
+            match KestrelNode::<16, 8, 2>::advance_boot_epoch(&mut storage) {
+                Ok(ep) => ep,
                 Err(_) => {
                     storage_ok = false;
                     let _ = writeln!(
                         ConsoleWriter(&mut console),
                         "[KESTREL STORAGE FAULT] epoch persistence failed; booting ephemeral epoch=1"
                     );
-                    let id2 = NodeIdentity::from_seeds(ed_seed, x_seed)
-                        .unwrap_or_else(|_| unreachable!());
-                    KestrelNode::<16, 8, 2>::new(id2, active_role, 1, 1000)
-                        .unwrap_or_else(|_| unreachable!())
+                    1
                 }
             }
         } else {
-            KestrelNode::<16, 8, 2>::new(identity, active_role, 1, 1000)
-                .unwrap_or_else(|_| unreachable!())
+            1
         };
+        let identity = NodeIdentity::from_seeds(ed_seed, x_seed).unwrap_or_else(|_| {
+            NodeIdentity::from_seeds([0x4B; 32], [0x53; 32]).unwrap_or_else(|_| unreachable!())
+        });
+        let mut node = KestrelNode::<16, 8, 2>::new(identity, active_role, epoch, 1000)
+            .unwrap_or_else(|_| unreachable!());
+        if storage_ok && node.restore_persisted_state(&mut storage).is_err() {
+            storage_ok = false;
+            let _ = writeln!(
+                ConsoleWriter(&mut console),
+                "[KESTREL STORAGE FAULT] state restore failed; continuing with clean RAM tables"
+            );
+        }
 
         // Install or preserve Mode A (Ed25519-Signed Sender Keys) bench group:
         // - If `groups.bin` restored rotated sender chains from KENC flash, preserve them intact!

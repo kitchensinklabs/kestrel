@@ -37,9 +37,9 @@ use esp_radio::ble::controller::BleConnector;
 use esp_storage::FlashStorage;
 use kestrel_bench_app::storage::{KencFlashStorage, RawFlash, SECTOR_SIZE};
 use kestrel_bench_app::{BenchApp, SerialConsole, StatusLed};
-use kestrel_core::piconet::{PiconetInfoRecord, KS_BLE_PROTO_VERSION};
 #[cfg(feature = "t3s3")]
 use kestrel_core::piconet::ROLE_FLAG_GATEWAY;
+use kestrel_core::piconet::{PiconetInfoRecord, KS_BLE_PROTO_VERSION};
 #[cfg(all(feature = "tdeck", not(feature = "t3s3")))]
 use kestrel_core::piconet::{ROLE_FLAG_HANDHELD, ROLE_FLAG_ROUTER};
 use kestrel_core::routing::NodeRole;
@@ -48,9 +48,7 @@ use kestrel_hal::{CryptoRng, MonotonicClock, RadioError, RngError, StorageError}
 use kestrel_radio_sx126x::{Sx126xBus, Sx126xHardwareConfig, Sx126xVariant, TcxoVoltage};
 use static_cell::StaticCell;
 
-use crate::ble_piconet::{
-    BleFramePkt, BleLinkEvent, BLE_EVENT_QUEUE, BLE_RX_QUEUE, BLE_TX_QUEUE,
-};
+use crate::ble_piconet::{BleFramePkt, BleLinkEvent, BLE_EVENT_QUEUE, BLE_RX_QUEUE, BLE_TX_QUEUE};
 
 const KENC_SLOT_A_OFFSET: u32 = 0x9000;
 const KENC_SLOT_B_OFFSET: u32 = 0xA000;
@@ -243,8 +241,7 @@ struct BoardPeripherals {
 
 #[esp_hal::main]
 fn main() -> ! {
-    let peripherals =
-        esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
+    let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
     esp_alloc::heap_allocator!(size: 72 * 1024);
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
@@ -361,14 +358,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
 
         let cs = Output::new(hw.gpio7, Level::High, OutputConfig::default());
         let rst = Output::new(hw.gpio8, Level::High, OutputConfig::default());
-        let busy = Input::new(
-            hw.gpio34,
-            InputConfig::default().with_pull(Pull::None),
-        );
-        let dio1 = Input::new(
-            hw.gpio33,
-            InputConfig::default().with_pull(Pull::None),
-        );
+        let busy = Input::new(hw.gpio34, InputConfig::default().with_pull(Pull::None));
+        let dio1 = Input::new(hw.gpio33, InputConfig::default().with_pull(Pull::None));
 
         let bus = SharedSpiSx1262Bus {
             spi: &spi,
@@ -409,8 +400,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
             gw_family_mask: 0,
             max_frame_len: LORA_MAX_FRAME_LEN as u16,
         };
-        let bt_connector = BleConnector::new(hw.bt, Default::default())
-            .expect("BLE connector init");
+        let bt_connector =
+            BleConnector::new(hw.bt, Default::default()).expect("BLE connector init");
 
         let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info);
         let app_fut = async {
@@ -418,22 +409,23 @@ async fn kestrel_main(hw: BoardPeripherals) {
             loop {
                 while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
                     match evt {
-                        BleLinkEvent::Connected(info, rssi) => {
-                            app.set_ble_peer_connected(0, info, rssi);
+                        BleLinkEvent::Connected(slot, info, rssi) => {
+                            app.set_ble_peer_connected(slot, info, rssi);
                         }
-                        BleLinkEvent::Disconnected => {
-                            app.set_ble_peer_disconnected(0);
+                        BleLinkEvent::Disconnected(slot) => {
+                            app.set_ble_peer_disconnected(slot);
                         }
                     }
                 }
                 while let Ok(pkt) = BLE_RX_QUEUE.try_receive() {
                     if let Some(frame) = pkt.buf.get(..pkt.len) {
-                        app.on_ble_rx_frame(0, frame, pkt.rssi);
+                        app.on_ble_rx_frame(pkt.slot, frame, pkt.rssi);
                     }
                 }
                 app.poll();
                 while let Some(len) = app.pop_ble_tx_frame(&mut ble_tx_buf) {
                     let mut pkt = BleFramePkt {
+                        slot: 0,
                         buf: [0u8; LORA_MAX_FRAME_LEN],
                         len,
                         rssi: 0,
@@ -463,26 +455,11 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let tft_dc = Output::new(hw.gpio11, Level::Low, OutputConfig::default());
         let tft_bl = Output::new(hw.gpio42, Level::Low, OutputConfig::default());
         let radio_cs = Output::new(hw.gpio9, Level::High, OutputConfig::default());
-        let trackball_click = Input::new(
-            hw.gpio0,
-            InputConfig::default().with_pull(Pull::Up),
-        );
-        let tb_left = Input::new(
-            hw.gpio1,
-            InputConfig::default().with_pull(Pull::Up),
-        );
-        let tb_right = Input::new(
-            hw.gpio2,
-            InputConfig::default().with_pull(Pull::Up),
-        );
-        let tb_up = Input::new(
-            hw.gpio3,
-            InputConfig::default().with_pull(Pull::Up),
-        );
-        let tb_down = Input::new(
-            hw.gpio15,
-            InputConfig::default().with_pull(Pull::Up),
-        );
+        let trackball_click = Input::new(hw.gpio0, InputConfig::default().with_pull(Pull::Up));
+        let tb_left = Input::new(hw.gpio1, InputConfig::default().with_pull(Pull::Up));
+        let tb_right = Input::new(hw.gpio2, InputConfig::default().with_pull(Pull::Up));
+        let tb_up = Input::new(hw.gpio3, InputConfig::default().with_pull(Pull::Up));
+        let tb_down = Input::new(hw.gpio15, InputConfig::default().with_pull(Pull::Up));
         delay.delay_millis(120);
 
         // I2C0 for T-Deck physical keyboard coprocessor (`0x55`, SDA=GPIO18, SCL=GPIO8)
@@ -511,14 +488,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let tft = display::tft::St7789Tft::init(&spi, tft_cs, tft_dc, tft_bl, &delay);
 
         let rst = Output::new(hw.gpio17, Level::High, OutputConfig::default());
-        let busy = Input::new(
-            hw.gpio13,
-            InputConfig::default().with_pull(Pull::None),
-        );
-        let dio1 = Input::new(
-            hw.gpio45,
-            InputConfig::default().with_pull(Pull::None),
-        );
+        let busy = Input::new(hw.gpio13, InputConfig::default().with_pull(Pull::None));
+        let dio1 = Input::new(hw.gpio45, InputConfig::default().with_pull(Pull::None));
 
         let bus = SharedSpiSx1262Bus {
             spi: &spi,
@@ -559,8 +530,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
             gw_family_mask: 0,
             max_frame_len: LORA_MAX_FRAME_LEN as u16,
         };
-        let bt_connector = BleConnector::new(hw.bt, Default::default())
-            .expect("BLE connector init");
+        let bt_connector =
+            BleConnector::new(hw.bt, Default::default()).expect("BLE connector init");
 
         const TDECK_KB_ADDR: u8 = 0x55;
         let mut compose_buf = [0u8; 32];
@@ -583,22 +554,23 @@ async fn kestrel_main(hw: BoardPeripherals) {
             loop {
                 while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
                     match evt {
-                        BleLinkEvent::Connected(info, rssi) => {
-                            app.set_ble_peer_connected(0, info, rssi);
+                        BleLinkEvent::Connected(slot, info, rssi) => {
+                            app.set_ble_peer_connected(slot, info, rssi);
                         }
-                        BleLinkEvent::Disconnected => {
-                            app.set_ble_peer_disconnected(0);
+                        BleLinkEvent::Disconnected(slot) => {
+                            app.set_ble_peer_disconnected(slot);
                         }
                     }
                 }
                 while let Ok(pkt) = BLE_RX_QUEUE.try_receive() {
                     if let Some(frame) = pkt.buf.get(..pkt.len) {
-                        app.on_ble_rx_frame(0, frame, pkt.rssi);
+                        app.on_ble_rx_frame(pkt.slot, frame, pkt.rssi);
                     }
                 }
                 app.poll();
                 while let Some(len) = app.pop_ble_tx_frame(&mut ble_tx_buf) {
                     let mut pkt = BleFramePkt {
+                        slot: 0,
                         buf: [0u8; LORA_MAX_FRAME_LEN],
                         len,
                         rssi: 0,

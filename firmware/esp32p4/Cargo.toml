@@ -14,6 +14,15 @@ esp-bootloader-esp-idf = { version = "0.6", features = ["esp32p4"] }
 esp-backtrace = { version = "0.20", features = ["esp32p4", "panic-handler", "println"] }
 esp-println = { version = "0.18", default-features = false, features = ["esp32p4", "uart"] }
 esp-rom-sys = { version = "0.1.5", features = ["esp32p4"] }
+trouble-host = { version = "0.7", features = ["scan", "default-packet-pool-mtu-251"] }
+bt-hci = "0.9"
+embedded-io = "0.7"
+embassy-time = "0.5"
+embassy-time-driver = { version = "0.2", features = ["tick-hz-1_000_000"] }
+embassy-futures = "0.1"
+embassy-sync = "0.8"
+heapless = "0.9"
+static_cell = "2"
 kestrel-core = { path = "../../crates/kestrel-core" }
 kestrel-hal = { path = "../../crates/kestrel-hal" }
 kestrel-radio-sx126x = { path = "../../crates/kestrel-radio-sx126x" }

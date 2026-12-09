@@ -699,11 +699,7 @@ pub mod tft {
 
             let mut l3 = LineBuf::<25>::new();
             let ble_tag = if s.ble_connected { "BLE:UP" } else { "BLE:--" };
-            let _ = write!(
-                l3,
-                "906.8M SF{} P:{} {}",
-                s.sf, s.peer_count, ble_tag
-            );
+            let _ = write!(l3, "906.8M SF{} P:{} {}", s.sf, s.peer_count, ble_tag);
             draw_text_2x(
                 c,
                 14,

@@ -244,14 +244,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         })
     }
 
-    /// Boot a node using `SecureStorage`, incrementing and persisting `epoch` atomically
-    /// so `(epoch, seq)` nonces can never repeat across reboots (`RFC-0001 SG-6`).
-    pub fn boot_with_storage<S: SecureStorage>(
-        identity: NodeIdentity,
-        role: NodeRole,
-        max_hourly_duty_permille: u32,
-        storage: &mut S,
-    ) -> Result<Self, NodeError> {
+    /// Read, increment, and persist the monotonic boot `epoch` in `SecureStorage` (`RFC-0004 §1.1`).
+    pub fn advance_boot_epoch<S: SecureStorage>(storage: &mut S) -> Result<u16, NodeError> {
         let mut buf = [0u8; 8];
         let prev_epoch = match storage.read(EPOCH_STORAGE_KEY, &mut buf) {
             Ok(2) => u16::from_le_bytes([buf[0], buf[1]]),
@@ -265,19 +259,41 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         storage
             .write(EPOCH_STORAGE_KEY, &next_epoch.to_le_bytes())
             .map_err(NodeError::Storage)?;
+        Ok(next_epoch)
+    }
+
+    /// Restore persisted replay windows, pinned/observed keystore, and Mode A groups in place.
+    #[inline(never)]
+    pub fn restore_persisted_state<S: SecureStorage>(
+        &mut self,
+        storage: &mut S,
+    ) -> Result<(), NodeError> {
+        match self.load_replay_table(storage) {
+            Ok(_) | Err(NodeError::Storage(StorageError::NotFound)) => {}
+            Err(e) => return Err(e),
+        }
+        match self.load_keystore(storage) {
+            Ok(_) | Err(NodeError::Storage(StorageError::NotFound)) => {}
+            Err(e) => return Err(e),
+        }
+        match self.load_groups(storage) {
+            Ok(_) | Err(NodeError::Storage(StorageError::NotFound)) => {}
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
+    /// Boot a node using `SecureStorage`, incrementing and persisting `epoch` atomically
+    /// so `(epoch, seq)` nonces can never repeat across reboots (`RFC-0001 SG-6`).
+    pub fn boot_with_storage<S: SecureStorage>(
+        identity: NodeIdentity,
+        role: NodeRole,
+        max_hourly_duty_permille: u32,
+        storage: &mut S,
+    ) -> Result<Self, NodeError> {
+        let next_epoch = Self::advance_boot_epoch(storage)?;
         let mut node = Self::new(identity, role, next_epoch, max_hourly_duty_permille)?;
-        match node.load_replay_table(storage) {
-            Ok(_) | Err(NodeError::Storage(StorageError::NotFound)) => {}
-            Err(e) => return Err(e),
-        }
-        match node.load_keystore(storage) {
-            Ok(_) | Err(NodeError::Storage(StorageError::NotFound)) => {}
-            Err(e) => return Err(e),
-        }
-        match node.load_groups(storage) {
-            Ok(_) | Err(NodeError::Storage(StorageError::NotFound)) => {}
-            Err(e) => return Err(e),
-        }
+        node.restore_persisted_state(storage)?;
         Ok(node)
     }
 

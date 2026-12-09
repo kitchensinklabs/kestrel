@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! ESP32-P4 BLE 5.0 `KS-BLE-1` Piconet Central (`RFC-0006 §2.3`, `§3`) running `trouble-host 0.7`
+//! directly on the ESP32-P4 RISC-V CPU over the untrusted ESP32-C6 SDIO HCI co-processor.
+//!
+//! All Kestrel `Noise_IK`, Mode A Ed25519/ChaCha20-Poly1305, and `GatewayEnvelope` operations stay
+//! exclusively on the ESP32-P4; the ESP32-C6 only sees encrypted Kestrel wire frames (Axiom G2).
+
+use core::task::Waker;
+
+use embassy_futures::join::join;
+use embassy_futures::select::{select, Either};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::channel::Channel;
+use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Instant, Timer};
+use kestrel_core::piconet::{
+    BleChannel, BleChunkFramer, BleChunkReassembler, PiconetInfoRecord, BLE_PICONET_INFO_UUID,
+    BLE_PICONET_RX_UUID, BLE_PICONET_SERVICE_UUID, BLE_PICONET_TX_UUID, PICONET_INFO_LEN,
+};
+use kestrel_core::wire::LORA_MAX_FRAME_LEN;
+use trouble_host::prelude::*;
+
+use crate::c6_sdio::EspHostedHciTransport;
+
+const CONNECTIONS_MAX: usize = 1;
+const L2CAP_CHANNELS_MAX: usize = 3;
+
+/// Monotonic 1 MHz `embassy-time-driver` backed by ESP32-P4 SYSTIMER (`esp_hal::time::Instant`).
+struct P4TimeDriver;
+
+impl embassy_time_driver::Driver for P4TimeDriver {
+    fn now(&self) -> u64 {
+        esp_hal::time::Instant::now()
+            .duration_since_epoch()
+            .as_micros()
+    }
+
+    fn schedule_wake(&self, _at: u64, _waker: &Waker) {
+        // Cooperative `embassy_futures::block_on` polls all futures continuously.
+    }
+}
+
+embassy_time_driver::time_driver_impl!(static P4_TIME_DRIVER: P4TimeDriver = P4TimeDriver);
+
+/// Complete Kestrel wire frame passed between the BLE GATT task and `BenchApp`.
+#[derive(Clone, Copy)]
+pub struct BleFramePkt {
+    /// Raw RFC-0002 Kestrel wire frame bytes.
+    pub buf: [u8; LORA_MAX_FRAME_LEN],
+    /// Valid byte length in `buf`.
+    pub len: usize,
+    /// Link RSSI in dBm.
+    pub rssi: i16,
+}
+
+/// BLE piconet connection lifecycle event delivered to `BenchApp` (and UART0 logger).
+#[derive(Clone, Copy)]
+pub enum BleLinkEvent {
+    /// Driver entered scanning state.
+    Scanning,
+    /// Driver spotted a Kestrel peripheral and is initiating GATT connection.
+    Connecting(i8),
+    /// Peer connected, `KS_PICONET_INFO` read, and `RX` notifications subscribed.
+    Connected(PiconetInfoRecord, i16, u16),
+    /// Peer disconnected.
+    Disconnected,
+}
+
+/// Inbound reassembled Kestrel wire frames from BLE -> `BenchApp`.
+pub static BLE_RX_QUEUE: Channel<CriticalSectionRawMutex, BleFramePkt, 4> = Channel::new();
+/// Outbound encrypted Kestrel wire frames from `BenchApp` -> BLE.
+pub static BLE_TX_QUEUE: Channel<CriticalSectionRawMutex, BleFramePkt, 4> = Channel::new();
+/// BLE connection state changes -> `BenchApp`.
+pub static BLE_EVENT_QUEUE: Channel<CriticalSectionRawMutex, BleLinkEvent, 8> = Channel::new();
+
+fn uuid_be_to_ble(be: [u8; 16]) -> Uuid {
+    Uuid::from(u128::from_be_bytes(be))
+}
+
+fn svc_uuid() -> Uuid {
+    uuid_be_to_ble(BLE_PICONET_SERVICE_UUID)
+}
+
+fn tx_uuid() -> Uuid {
+    uuid_be_to_ble(BLE_PICONET_TX_UUID)
+}
+
+fn rx_uuid() -> Uuid {
+    uuid_be_to_ble(BLE_PICONET_RX_UUID)
+}
+
+fn info_uuid() -> Uuid {
+    uuid_be_to_ble(BLE_PICONET_INFO_UUID)
+}
+
+fn static_random_addr_from_node_id(node_id: [u8; 8]) -> Address {
+    // BLE Static Random Address: two MSBs of byte 5 MUST be 0b11 (`0xC0`).
+    Address::random([
+        node_id[0],
+        node_id[1],
+        node_id[2],
+        node_id[3],
+        node_id[4],
+        node_id[5] | 0xC0,
+    ])
+}
+
+/// Run the ESP32-P4 BLE 5.0 piconet Central scanner + GATT Client over the ESP32-C6 HCI link.
+pub async fn run_ble_piconet_central(
+    transport: EspHostedHciTransport<'static>,
+    local_node_id: [u8; 8],
+) {
+    struct PiconetScanHandler {
+        found: Signal<CriticalSectionRawMutex, (Address, i8)>,
+        target_svc_le: [u8; 16],
+    }
+
+    impl EventHandler for PiconetScanHandler {
+        fn on_adv_reports(&self, reports: LeAdvReportsIter<'_>) {
+            for r in reports.flatten() {
+                let data = r.data;
+                let has_name = data.windows(7).any(|w| w == b"KS-T3S3");
+                let has_uuid = data.windows(16).any(|w| w == self.target_svc_le);
+                if has_name || has_uuid {
+                    let addr = Address {
+                        kind: r.addr_kind,
+                        addr: r.addr,
+                    };
+                    self.found.signal((addr, r.rssi));
+                }
+            }
+        }
+    }
+
+    use static_cell::StaticCell;
+    static RESOURCES: StaticCell<
+        HostResources<
+            ExternalController<EspHostedHciTransport<'static>, 10>,
+            DefaultPacketPool,
+            CONNECTIONS_MAX,
+            L2CAP_CHANNELS_MAX,
+        >,
+    > = StaticCell::new();
+    let controller: ExternalController<_, 10> = ExternalController::new(transport);
+    let resources = RESOURCES.init(HostResources::new());
+    let local_addr = static_random_addr_from_node_id(local_node_id);
+    let stack = trouble_host::new(controller, resources)
+        .set_random_address(local_addr)
+        .build();
+    let mut runner = stack.runner();
+    let central = stack.central();
+    let mut scanner = Scanner::new(central);
+
+    let handler = PiconetScanHandler {
+        found: Signal::new(),
+        target_svc_le: u128::from_be_bytes(BLE_PICONET_SERVICE_UUID).to_le_bytes(),
+    };
+
+    let runner_fut = async {
+        loop {
+            let _ = runner.run_with_handler(&handler).await;
+            Timer::after(Duration::from_millis(100)).await;
+        }
+    };
+
+    let client_fut = async {
+        let mut tx_seq: u8 = 0;
+        Timer::after(Duration::from_millis(500)).await;
+        loop {
+            handler.found.reset();
+            let _ = BLE_EVENT_QUEUE.try_send(BleLinkEvent::Scanning);
+            esp_println::println!(
+                "[KESTREL BLE_DRV] role=central transport=c6_sdio state=scanning"
+            );
+            let scan_cfg = ScanConfig {
+                active: true,
+                ..Default::default()
+            };
+            let found_peer = match scanner.scan(&scan_cfg).await {
+                Ok(_session) => handler.found.wait().await,
+                Err(_) => {
+                    Timer::after(Duration::from_millis(500)).await;
+                    continue;
+                }
+            };
+            let (target_addr, adv_rssi) = found_peer;
+            let _ = BLE_EVENT_QUEUE.try_send(BleLinkEvent::Connecting(adv_rssi));
+            esp_println::println!(
+                "[KESTREL BLE_DRV] role=central transport=c6_sdio state=connecting rssi={}",
+                adv_rssi
+            );
+
+            let mut central_ref = scanner.into_inner();
+            let conn_cfg = ConnectConfig {
+                connect_params: Default::default(),
+                scan_config: ScanConfig {
+                    active: true,
+                    filter_accept_list: &[target_addr],
+                    ..Default::default()
+                },
+            };
+            let conn = match central_ref.connect(&conn_cfg).await {
+                Ok(c) => c,
+                Err(_) => {
+                    scanner = Scanner::new(central_ref);
+                    Timer::after(Duration::from_millis(500)).await;
+                    continue;
+                }
+            };
+
+            let Ok(client) = GattClient::<_, DefaultPacketPool, 10>::new(&stack, &conn).await
+            else {
+                scanner = Scanner::new(central_ref);
+                Timer::after(Duration::from_millis(500)).await;
+                continue;
+            };
+
+            let io_fut = async {
+                let Ok(svcs) = client.services_by_uuid(&svc_uuid()).await else {
+                    return;
+                };
+                let Some(service) = svcs.first().cloned() else {
+                    return;
+                };
+                let Ok(info_c) = client
+                    .characteristic_by_uuid::<[u8; PICONET_INFO_LEN]>(&service, &info_uuid())
+                    .await
+                else {
+                    return;
+                };
+                let Ok(tx_c) = client
+                    .characteristic_by_uuid::<[u8]>(&service, &tx_uuid())
+                    .await
+                else {
+                    return;
+                };
+                let Ok(rx_c) = client
+                    .characteristic_by_uuid::<[u8]>(&service, &rx_uuid())
+                    .await
+                else {
+                    return;
+                };
+
+                let mut info_raw = [0u8; PICONET_INFO_LEN];
+                let peer_info = match client.read_characteristic(&info_c, &mut info_raw).await {
+                    Ok(_) => PiconetInfoRecord::decode(&info_raw).unwrap_or(PiconetInfoRecord {
+                        proto_ver: kestrel_core::piconet::KS_BLE_PROTO_VERSION,
+                        node_id: [0u8; 8],
+                        role_flags: 0,
+                        gw_family_mask: 0,
+                        max_frame_len: 255,
+                    }),
+                    Err(_) => return,
+                };
+
+                let Ok(mut sub) = client.subscribe(&rx_c, false).await else {
+                    return;
+                };
+
+                esp_println::println!(
+                    "[KESTREL BLE_DRV] role=central transport=c6_sdio state=ready mtu={}",
+                    conn.att_mtu()
+                );
+                let _ = BLE_EVENT_QUEUE.try_send(BleLinkEvent::Connected(
+                    peer_info,
+                    i16::from(adv_rssi),
+                    conn.att_mtu(),
+                ));
+
+                let mut reasm = BleChunkReassembler::new();
+                let mut rx_frame = [0u8; kestrel_core::piconet::BLE_MAX_FRAME_LEN];
+                let mut chunk_buf = [0u8; 244];
+
+                loop {
+                    match select(sub.next(), BLE_TX_QUEUE.receive()).await {
+                        Either::First(notif) => {
+                            let now_ms = Instant::now().as_millis();
+                            if let Ok(Some(done)) =
+                                reasm.push_chunk(notif.as_ref(), now_ms, &mut rx_frame)
+                            {
+                                if done.chan == BleChannel::KestrelWire
+                                    && done.len <= LORA_MAX_FRAME_LEN
+                                {
+                                    let mut pkt = BleFramePkt {
+                                        buf: [0u8; LORA_MAX_FRAME_LEN],
+                                        len: done.len,
+                                        rssi: i16::from(adv_rssi),
+                                    };
+                                    if let (Some(src), Some(dst)) =
+                                        (rx_frame.get(..done.len), pkt.buf.get_mut(..done.len))
+                                    {
+                                        dst.copy_from_slice(src);
+                                        let _ = BLE_RX_QUEUE.try_send(pkt);
+                                    }
+                                }
+                            }
+                        }
+                        Either::Second(tx_pkt) => {
+                            tx_seq = tx_seq.wrapping_add(1);
+                            let att_cap =
+                                usize::from(conn.att_mtu()).saturating_sub(3).clamp(20, 240);
+                            if let Some(frame_slice) = tx_pkt.buf.get(..tx_pkt.len) {
+                                if let Ok(mut framer) = BleChunkFramer::new(
+                                    BleChannel::KestrelWire,
+                                    tx_seq,
+                                    frame_slice,
+                                    att_cap,
+                                ) {
+                                    while let Ok(Some(clen)) = framer.next_chunk(&mut chunk_buf) {
+                                        if let Some(chunk) = chunk_buf.get(..clen) {
+                                            if client
+                                                .write_characteristic(&tx_c, chunk)
+                                                .await
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            let _ = select(client.task(), io_fut).await;
+            esp_println::println!(
+                "[KESTREL BLE_DRV] role=central transport=c6_sdio state=disconnected"
+            );
+            let _ = BLE_EVENT_QUEUE.try_send(BleLinkEvent::Disconnected);
+            scanner = Scanner::new(central_ref);
+            Timer::after(Duration::from_millis(500)).await;
+        }
+    };
+
+    join(runner_fut, client_fut).await;
+}
