@@ -43,6 +43,7 @@ const CMD_GET_IRQ_STATUS: u8 = 0x12;
 const CMD_CLEAR_IRQ_STATUS: u8 = 0x02;
 const CMD_GET_RX_BUFFER_STATUS: u8 = 0x13;
 const CMD_GET_PACKET_STATUS: u8 = 0x14;
+const CMD_GET_RSSI_INST: u8 = 0x15;
 const CMD_GET_DEVICE_ERRORS: u8 = 0x17;
 const CMD_CLEAR_DEVICE_ERRORS: u8 = 0x07;
 const CMD_GET_STATUS: u8 = 0xC0;
@@ -56,6 +57,7 @@ const REG_VERSION_STRING: u16 = 0x0320;
 const REG_IQ_POLARITY: u16 = 0x0736;
 const REG_LORA_SYNC_WORD_MSB: u16 = 0x0740;
 const REG_TX_MODULATION: u16 = 0x0889;
+const REG_RX_GAIN: u16 = 0x08AC;
 const REG_TX_CLAMP_CONFIG: u16 = 0x08D8;
 const REG_OCP_CONFIG: u16 = 0x08E7;
 
@@ -64,6 +66,10 @@ const REG_OCP_CONFIG: u16 = 0x08E7;
 pub const IRQ_TX_DONE: u16 = 1 << 0;
 /// Packet reception completed IRQ flag.
 pub const IRQ_RX_DONE: u16 = 1 << 1;
+/// LoRa preamble detected IRQ flag.
+pub const IRQ_PREAMBLE_DETECTED: u16 = 1 << 2;
+/// LoRa valid header received IRQ flag.
+pub const IRQ_HEADER_VALID: u16 = 1 << 4;
 /// LoRa header error IRQ flag.
 pub const IRQ_HEADER_ERR: u16 = 1 << 5;
 /// Payload CRC error IRQ flag.
@@ -85,6 +91,94 @@ const REGULATOR_DCDC: u8 = 0x01;
 const PA_RAMP_200US: u8 = 0x04;
 const OCP_140MA: u8 = 0x38;
 const OCP_60MA: u8 = 0x18;
+/// Boosted RX gain register value (`+3 dB` sensitivity, DS §9.6 Table 9-3).
+const RX_GAIN_BOOSTED: u8 = 0x96;
+
+/// Continuous-RX watchdog sampling interval in milliseconds.
+const WATCHDOG_SAMPLE_INTERVAL_MS: u64 = 5;
+/// Readings per noise-floor evaluation block (`30 * 5 ms = 150 ms`).
+const WATCHDOG_BLOCK_SAMPLES: u16 = 30;
+/// Floor rise threshold in half-dB units (`16` = `+8.0 dB` above quietest steady baseline).
+const WATCHDOG_RISE_HALF_DB: i16 = 16;
+/// Maximum within-block RSSI spread in half-dB units (`8` = `4.0 dB`) to count as a steady floor.
+const WATCHDOG_STEADY_SPREAD_HALF_DB: i16 = 8;
+/// Consecutive elevated steady blocks before cycling `SetStandby -> SetRx` (`2 * 150 ms = 300 ms`).
+const WATCHDOG_HIGH_BLOCKS_TRIGGER: u8 = 2;
+
+/// Reason the SX126x continuous-RX watchdog cycled `SetStandby -> SetRx`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RxWatchdogRestart {
+    /// Instantaneous RSSI floor remained >= 8 dB above quiet baseline for ~300 ms (AGC/LNA lockup).
+    ElevatedFloor,
+    /// Preamble/header remained active past maximum possible frame airtime with no terminal IRQ.
+    PreambleStall,
+}
+
+/// Diagnostic counters for the SX126x continuous-RX deafness watchdog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RxWatchdogStats {
+    /// Quietest steady noise floor observed on this tuning in half-dB units (e.g., `-184` = `-92.0 dBm`),
+    /// or `None` before the first steady block completes.
+    pub baseline_half_db: Option<i16>,
+    /// Total restarts triggered by elevated steady RSSI floor.
+    pub restarts_floor: u32,
+    /// Total restarts triggered by a stalled preamble/header without RX completion.
+    pub restarts_preamble: u32,
+    /// Cumulative milliseconds spent with an elevated steady floor.
+    pub deaf_ms: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RxWatchdogState {
+    baseline_half_db: Option<i16>,
+    block_sum: i32,
+    block_lo: i16,
+    block_hi: i16,
+    block_n: u16,
+    last_sample_ms: Option<u64>,
+    high_blocks: u8,
+    preamble_since_ms: Option<u64>,
+    restarts_floor: u32,
+    restarts_preamble: u32,
+    deaf_ms: u32,
+}
+
+impl RxWatchdogState {
+    const fn new() -> Self {
+        Self {
+            baseline_half_db: None,
+            block_sum: 0,
+            block_lo: i16::MAX,
+            block_hi: i16::MIN,
+            block_n: 0,
+            last_sample_ms: None,
+            high_blocks: 0,
+            preamble_since_ms: None,
+            restarts_floor: 0,
+            restarts_preamble: 0,
+            deaf_ms: 0,
+        }
+    }
+
+    fn reset_block(&mut self) {
+        self.block_sum = 0;
+        self.block_lo = i16::MAX;
+        self.block_hi = i16::MIN;
+        self.block_n = 0;
+    }
+
+    fn reset_transient(&mut self) {
+        self.reset_block();
+        self.high_blocks = 0;
+        self.preamble_since_ms = None;
+    }
+
+    fn reset_tuning(&mut self) {
+        self.baseline_half_db = None;
+        self.last_sample_ms = None;
+        self.reset_transient();
+    }
+}
 
 /// Expected 6-byte ASCII prefix at register `0x0320` for SX1261/SX1262 silicon.
 pub const SX126X_VERSION_PREFIX: [u8; 6] = *b"SX1261";
@@ -183,6 +277,7 @@ pub struct Sx126xRadio<B: Sx126xBus> {
     tx_count: u32,
     rx_count: u32,
     rx_crc_errors: u32,
+    watchdog: RxWatchdogState,
 }
 
 impl<B: Sx126xBus> Sx126xRadio<B> {
@@ -195,6 +290,7 @@ impl<B: Sx126xBus> Sx126xRadio<B> {
             tx_count: 0,
             rx_count: 0,
             rx_crc_errors: 0,
+            watchdog: RxWatchdogState::new(),
         }
     }
 
@@ -226,6 +322,135 @@ impl<B: Sx126xBus> Sx126xRadio<B> {
     /// Total received frames dropped due to PHY CRC or header error.
     pub fn rx_crc_errors(&self) -> u32 {
         self.rx_crc_errors
+    }
+
+    /// Snapshot of continuous-RX watchdog telemetry and restart counters.
+    pub fn rx_watchdog_stats(&self) -> RxWatchdogStats {
+        RxWatchdogStats {
+            baseline_half_db: self.watchdog.baseline_half_db,
+            restarts_floor: self.watchdog.restarts_floor,
+            restarts_preamble: self.watchdog.restarts_preamble,
+            deaf_ms: self.watchdog.deaf_ms,
+        }
+    }
+
+    /// Read instantaneous RX RSSI (`GetRssiInst`, opcode `0x15`) in half-dB units
+    /// (`-184` = `-92.0 dBm`, per Semtech DS §13.5.4).
+    pub fn get_rssi_inst_half_db(&mut self) -> Result<i16, RadioError> {
+        let mut buf = [CMD_GET_RSSI_INST, 0x00, 0x00];
+        self.transfer(&mut buf)?;
+        Ok(-i16::from(buf[2]))
+    }
+
+    /// Restart continuous LoRa RX through `SetStandby -> SetRx` to clear SX1262 AGC/LNA
+    /// deafness lockups where re-issuing `SetRx` alone leaves the frontend stuck.
+    pub fn restart_rx_via_standby(&mut self) -> Result<(), RadioError> {
+        self.clear_irq_status(IRQ_ALL)?;
+        self.set_standby_ready()?;
+        self.enter_continuous_rx()?;
+        self.watchdog.reset_transient();
+        Ok(())
+    }
+
+    /// Poll the SX126x continuous-RX deafness watchdog (`now_ms` monotonic clock).
+    ///
+    /// Detects two live-band SX1262 failure modes and recovers cleanly via
+    /// [`Self::restart_rx_via_standby`]:
+    /// 1. Stalled preamble/header (`IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID` active longer
+    ///    than [`max_frame_airtime_ms`] with no terminal RX/CRC/header-error IRQ).
+    /// 2. AGC/LNA floor lockup (instantaneous RSSI steady within `4 dB` at `>= +8 dB` above
+    ///    the quietest steady baseline on this tuning for ~300 ms with no frame arriving).
+    pub fn poll_rx_watchdog(
+        &mut self,
+        now_ms: u64,
+    ) -> Result<Option<RxWatchdogRestart>, RadioError> {
+        let Some(cfg) = self.lora else {
+            return Ok(None);
+        };
+        // Avoid probing mid-IRQ when a terminal event is ready for try_receive().
+        if self.bus.is_dio1_high()? {
+            return Ok(None);
+        }
+
+        let irq = self.get_irq_status()?;
+        let terminal = (irq & (IRQ_RX_DONE | IRQ_CRC_ERR | IRQ_HEADER_ERR)) != 0;
+        let in_frame = !terminal && (irq & (IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID)) != 0;
+
+        if in_frame {
+            let start = *self.watchdog.preamble_since_ms.get_or_insert(now_ms);
+            if now_ms.saturating_sub(start) > u64::from(max_frame_airtime_ms(&cfg)) {
+                self.watchdog.restarts_preamble = self.watchdog.restarts_preamble.saturating_add(1);
+                self.restart_rx_via_standby()?;
+                return Ok(Some(RxWatchdogRestart::PreambleStall));
+            }
+        } else {
+            self.watchdog.preamble_since_ms = None;
+        }
+
+        if let Some(last) = self.watchdog.last_sample_ms {
+            if now_ms.saturating_sub(last) < WATCHDOG_SAMPLE_INTERVAL_MS {
+                return Ok(None);
+            }
+        }
+        self.watchdog.last_sample_ms = Some(now_ms);
+
+        let rssi_half_db = self.get_rssi_inst_half_db()?;
+        if in_frame {
+            // Active frame energy is not the noise floor.
+            self.watchdog.reset_block();
+            return Ok(None);
+        }
+
+        self.watchdog.block_sum = self
+            .watchdog
+            .block_sum
+            .saturating_add(i32::from(rssi_half_db));
+        if rssi_half_db < self.watchdog.block_lo {
+            self.watchdog.block_lo = rssi_half_db;
+        }
+        if rssi_half_db > self.watchdog.block_hi {
+            self.watchdog.block_hi = rssi_half_db;
+        }
+        self.watchdog.block_n = self.watchdog.block_n.saturating_add(1);
+        if self.watchdog.block_n < WATCHDOG_BLOCK_SAMPLES {
+            return Ok(None);
+        }
+
+        let avg_half_db = (self.watchdog.block_sum / i32::from(self.watchdog.block_n)) as i16;
+        let spread_half_db = self
+            .watchdog
+            .block_hi
+            .saturating_sub(self.watchdog.block_lo);
+        self.watchdog.reset_block();
+
+        if spread_half_db > WATCHDOG_STEADY_SPREAD_HALF_DB {
+            self.watchdog.high_blocks = 0;
+            return Ok(None);
+        }
+
+        let baseline = match self.watchdog.baseline_half_db {
+            Some(prev) if prev <= avg_half_db => prev,
+            _ => {
+                self.watchdog.baseline_half_db = Some(avg_half_db);
+                avg_half_db
+            }
+        };
+
+        if avg_half_db < baseline.saturating_add(WATCHDOG_RISE_HALF_DB) {
+            self.watchdog.high_blocks = 0;
+            return Ok(None);
+        }
+
+        let block_ms = u32::from(WATCHDOG_BLOCK_SAMPLES) * (WATCHDOG_SAMPLE_INTERVAL_MS as u32);
+        self.watchdog.deaf_ms = self.watchdog.deaf_ms.saturating_add(block_ms);
+        self.watchdog.high_blocks = self.watchdog.high_blocks.saturating_add(1);
+        if self.watchdog.high_blocks < WATCHDOG_HIGH_BLOCKS_TRIGGER {
+            return Ok(None);
+        }
+
+        self.watchdog.restarts_floor = self.watchdog.restarts_floor.saturating_add(1);
+        self.restart_rx_via_standby()?;
+        Ok(Some(RxWatchdogRestart::ElevatedFloor))
     }
 
     /// Read the 6-byte ASCII silicon version string from register `0x0320`.
@@ -593,17 +818,23 @@ impl<B: Sx126xBus> PacketRadio for Sx126xRadio<B> {
         let sync_bytes = cfg.sync_word_16.to_be_bytes();
         self.write_register(REG_LORA_SYNC_WORD_MSB, &sync_bytes)?;
 
-        // Route TX_DONE, RX_DONE, CRC_ERR, HEADER_ERR, TIMEOUT, CAD to DIO1.
-        let active_irqs = IRQ_TX_DONE
+        // Semtech DS §9.6 Table 9-3: Boosted RX gain (`0x96`, +3 dB sensitivity, retained across standby).
+        self.write_register(REG_RX_GAIN, &[RX_GAIN_BOOSTED])?;
+
+        // Route terminal IRQs to DIO1; keep PREAMBLE_DETECTED and HEADER_VALID in GetIrqStatus
+        // so poll_rx_watchdog() can detect stalled preambles without spurious DIO1 wakeups.
+        let dio1_irqs = IRQ_TX_DONE
             | IRQ_RX_DONE
             | IRQ_CRC_ERR
             | IRQ_HEADER_ERR
             | IRQ_TIMEOUT
             | IRQ_CAD_DONE
             | IRQ_CAD_DETECTED;
-        self.set_dio_irq_params(active_irqs, active_irqs)?;
+        let irq_mask = dio1_irqs | IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID;
+        self.set_dio_irq_params(irq_mask, dio1_irqs)?;
 
         self.lora = Some(*cfg);
+        self.watchdog.reset_tuning();
         self.enter_continuous_rx()
     }
 
@@ -669,6 +900,7 @@ impl<B: Sx126xBus> PacketRadio for Sx126xRadio<B> {
 
         // Always restore continuous RX regardless of TX outcome.
         self.enter_continuous_rx()?;
+        self.watchdog.reset_transient();
 
         if tx_ok {
             self.tx_count = self.tx_count.saturating_add(1);
@@ -688,6 +920,7 @@ impl<B: Sx126xBus> PacketRadio for Sx126xRadio<B> {
 
         let irq = self.get_irq_status()?;
         self.clear_irq_status(irq)?;
+        self.watchdog.reset_transient();
 
         if (irq & (IRQ_CRC_ERR | IRQ_HEADER_ERR)) != 0 {
             self.rx_crc_errors = self.rx_crc_errors.saturating_add(1);
@@ -758,6 +991,27 @@ pub const fn image_cal_band_edges(freq_hz: u32) -> (u8, u8) {
     } else {
         (0x6B, 0x6F) // 430 - 440 MHz
     }
+}
+
+/// Compute conservative maximum LoRa airtime (ms) for a 255-byte explicit-header
+/// CRC-enabled frame on `cfg` (Semtech DS §6.1.4 × 1.25 + 100 ms margin).
+#[must_use]
+pub fn max_frame_airtime_ms(cfg: &LoRaConfig) -> u32 {
+    let bw_hz = (cfg.bandwidth_khz * 1_000.0) as u64;
+    if bw_hz == 0 || cfg.spreading_factor < 5 || cfg.spreading_factor > 12 {
+        return 2_000;
+    }
+    let sf = u32::from(cfg.spreading_factor);
+    let cr = u32::from(cfg.coding_rate_denom.clamp(5, 8));
+    let symbol_us = (1_000_000u64 << sf) / bw_hz;
+    let de = if symbol_us >= 16_380 { 2u32 } else { 0u32 };
+    let num = 8u32 * 255 + 28 + 16 - 4 * sf;
+    let den = 4u32 * sf.saturating_sub(de).max(1);
+    let payload_syms = 8u32 + num.div_ceil(den).saturating_mul(cr);
+    let total_syms = u64::from(cfg.preamble_syms) + 5 + u64::from(payload_syms);
+    let us = total_syms.saturating_mul(symbol_us);
+    let ms = (us.saturating_mul(5) / 4_000).saturating_add(100);
+    u32::try_from(ms).unwrap_or(u32::MAX)
 }
 
 /// Determine whether LoRa Low Data Rate Optimization must be enabled
@@ -836,6 +1090,7 @@ mod tests {
         rx_payload: Vec<u8>,
         rx_rssi_raw: u8,
         rx_snr_raw: u8,
+        rssi_inst_raw: u8,
         auto_tx_done: bool,
     }
 
@@ -848,8 +1103,9 @@ mod tests {
                 irq_status: 0,
                 dio1_high: false,
                 rx_payload: Vec::new(),
-                rx_rssi_raw: 160, // -80 dBm
-                rx_snr_raw: 28,   // +7.0 dB
+                rx_rssi_raw: 160,   // -80 dBm
+                rx_snr_raw: 28,     // +7.0 dB
+                rssi_inst_raw: 184, // -92 dBm quiet floor
                 auto_tx_done: true,
             }
         }
@@ -897,6 +1153,9 @@ mod tests {
                     buf[2] = self.rx_rssi_raw;
                     buf[3] = self.rx_snr_raw;
                     buf[4] = self.rx_rssi_raw;
+                }
+                CMD_GET_RSSI_INST => {
+                    buf[2] = self.rssi_inst_raw;
                 }
                 CMD_GET_STATUS => {
                     buf[1] = 0x22; // STDBY_RC + data available
@@ -974,6 +1233,10 @@ mod tests {
         assert!(log
             .iter()
             .any(|c| c.as_slice() == [CMD_WRITE_REGISTER, 0x08, 0xD8, 0x1E]));
+        // Boosted RX gain (0x08AC = 0x96)
+        assert!(log
+            .iter()
+            .any(|c| c.as_slice() == [CMD_WRITE_REGISTER, 0x08, 0xAC, RX_GAIN_BOOSTED]));
         // Ends in continuous RX
         assert_eq!(
             log.last().unwrap().as_slice(),
@@ -1024,5 +1287,86 @@ mod tests {
         radio.bus_mut().dio1_high = true;
         assert_eq!(radio.try_receive(&mut rx_buf).unwrap(), None);
         assert_eq!(radio.rx_crc_errors(), 1);
+    }
+
+    #[test]
+    fn rx_watchdog_recovers_from_elevated_floor_via_standby_and_ignores_noisy_bursts() {
+        let mut radio = Sx126xRadio::new(MockSx1262Bus::new(), Sx126xHardwareConfig::default());
+        radio.configure(&kestrel_us915_cfg()).unwrap();
+
+        // 1. Establish quiet steady baseline at -92.0 dBm (raw 184) over 30 samples (150 ms).
+        let mut now_ms = 1_000u64;
+        for _ in 0..WATCHDOG_BLOCK_SAMPLES {
+            assert_eq!(radio.poll_rx_watchdog(now_ms).unwrap(), None);
+            now_ms += WATCHDOG_SAMPLE_INTERVAL_MS;
+        }
+        assert_eq!(radio.rx_watchdog_stats().baseline_half_db, Some(-184));
+        assert_eq!(radio.rx_watchdog_stats().restarts_floor, 0);
+
+        // 2. Fluctuating traffic burst (alternating -92 dBm and -72 dBm, spread 20 dB > 4 dB)
+        // must NOT trigger a floor restart.
+        for i in 0..(WATCHDOG_BLOCK_SAMPLES * 2) {
+            radio.bus_mut().rssi_inst_raw = if i % 2 == 0 { 184 } else { 144 };
+            assert_eq!(radio.poll_rx_watchdog(now_ms).unwrap(), None);
+            now_ms += WATCHDOG_SAMPLE_INTERVAL_MS;
+        }
+        assert_eq!(radio.rx_watchdog_stats().restarts_floor, 0);
+
+        // 3. Simulate SX1262 AGC/LNA lockup: steady -77.0 dBm (raw 154, +15 dB above baseline).
+        radio.bus_mut().rssi_inst_raw = 154;
+        radio.bus_mut().tx_log.clear();
+        let mut triggered = None;
+        for _ in 0..(WATCHDOG_BLOCK_SAMPLES * 2) {
+            if let Some(reason) = radio.poll_rx_watchdog(now_ms).unwrap() {
+                triggered = Some(reason);
+                break;
+            }
+            now_ms += WATCHDOG_SAMPLE_INTERVAL_MS;
+        }
+        assert_eq!(triggered, Some(RxWatchdogRestart::ElevatedFloor));
+        assert_eq!(radio.rx_watchdog_stats().restarts_floor, 1);
+        assert!(radio.rx_watchdog_stats().deaf_ms >= 300);
+
+        // Verify SetStandby was issued BEFORE SetRx(continuous) to genuinely reset the LNA/AGC!
+        let log = &radio.bus().tx_log;
+        let standby_pos = log
+            .iter()
+            .rposition(|c| c.first().copied() == Some(CMD_SET_STANDBY));
+        let rx_pos = log
+            .iter()
+            .rposition(|c| c.as_slice() == [CMD_SET_RX, 0xFF, 0xFF, 0xFF]);
+        assert!(standby_pos.is_some() && rx_pos.is_some() && standby_pos < rx_pos);
+    }
+
+    #[test]
+    fn rx_watchdog_recovers_from_stalled_preamble_via_standby() {
+        let cfg = kestrel_us915_cfg();
+        let mut radio = Sx126xRadio::new(MockSx1262Bus::new(), Sx126xHardwareConfig::default());
+        radio.configure(&cfg).unwrap();
+
+        let max_air = u64::from(max_frame_airtime_ms(&cfg));
+        assert!(max_air > 400 && max_air < 5_000);
+
+        // Latch PREAMBLE_DETECTED without RX_DONE/CRC_ERR (DIO1 stays low).
+        radio.bus_mut().irq_status = IRQ_PREAMBLE_DETECTED;
+        radio.bus_mut().dio1_high = false;
+        assert_eq!(radio.poll_rx_watchdog(10_000).unwrap(), None);
+        assert_eq!(radio.poll_rx_watchdog(10_000 + max_air).unwrap(), None);
+
+        radio.bus_mut().tx_log.clear();
+        assert_eq!(
+            radio.poll_rx_watchdog(10_000 + max_air + 1).unwrap(),
+            Some(RxWatchdogRestart::PreambleStall)
+        );
+        assert_eq!(radio.rx_watchdog_stats().restarts_preamble, 1);
+        assert!(radio
+            .bus()
+            .tx_log
+            .iter()
+            .any(|c| c.first().copied() == Some(CMD_SET_STANDBY)));
+        assert_eq!(
+            radio.bus().tx_log.last().unwrap().as_slice(),
+            [CMD_SET_RX, 0xFF, 0xFF, 0xFF]
+        );
     }
 }

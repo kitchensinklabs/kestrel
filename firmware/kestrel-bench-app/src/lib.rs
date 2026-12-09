@@ -1098,14 +1098,29 @@ impl<
                         self.handle_rx_frame(frame, meta.rssi_dbm, meta.snr_db, now);
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    if let Ok(Some(reason)) = self.radio.poll_rx_watchdog(now) {
+                        let st = self.radio.rx_watchdog_stats();
+                        let total = st.restarts_floor.saturating_add(st.restarts_preamble);
+                        if total <= 5 || total.is_multiple_of(16) {
+                            let _ = writeln!(
+                                ConsoleWriter(&mut self.console),
+                                "[KESTREL RX_WATCHDOG] restart={:?} floor={} preamble={} deaf_ms={}",
+                                reason,
+                                st.restarts_floor,
+                                st.restarts_preamble,
+                                st.deaf_ms
+                            );
+                        }
+                    }
+                }
                 Err(e) => {
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
                         "[KESTREL RADIO_ERR] rx={:?}",
                         e
                     );
-                    let _ = self.radio.enter_continuous_rx();
+                    let _ = self.radio.restart_rx_via_standby();
                 }
             }
         }
