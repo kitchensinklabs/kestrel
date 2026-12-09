@@ -25,11 +25,15 @@ use esp_hal::lcd_cam::lcd::i8080::{Command, I8080};
 use esp_hal::Blocking;
 use kestrel_bench_app::{DisplaySink, DisplayState, UiTheme};
 use kestrel_geotz::format_utc_offset;
+use static_cell::StaticCell;
 
 pub const LOGICAL_W: usize = 480;
 pub const LOGICAL_H: usize = 270;
 const ROW_BYTES: usize = LOGICAL_W / 8; // 60 bytes per logical row
 const FB_BYTES: usize = ROW_BYTES * LOGICAL_H; // 16,200 bytes
+
+/// Static 1-bit framebuffer in `.bss` so `Ed047Epaper` never places 16.2 KB on the Embassy stack.
+static EPD_FB: StaticCell<[u8; FB_BYTES]> = StaticCell::new();
 
 /// Physical ED047TC1 line width: 960 pixels / 4 pixels-per-byte = 240 bytes.
 /// Byte 0 is clocked as `Command::One` (STH=LOW), bytes 1..240 via DMA (STH=HIGH).
@@ -165,7 +169,7 @@ pub struct Ed047Epaper<'d> {
     stv: Output<'d>,
     ckv: Output<'d>,
     delay: Delay,
-    fb: [u8; FB_BYTES],
+    fb: &'static mut [u8; FB_BYTES],
     last_refresh: Option<Instant>,
     last_hash: u32,
     tps_rev: u8,
@@ -216,7 +220,7 @@ impl<'d> Ed047Epaper<'d> {
             stv,
             ckv,
             delay,
-            fb: [0xFFu8; FB_BYTES],
+            fb: EPD_FB.init([0xFFu8; FB_BYTES]),
             last_refresh: None,
             last_hash: 0,
             tps_rev,
@@ -537,7 +541,7 @@ impl<'d> Ed047Epaper<'d> {
 
     fn fb_fnv1a(&self) -> u32 {
         let mut h = 0x811C_9DC5u32;
-        for &b in &self.fb {
+        for &b in self.fb.iter() {
             h ^= u32::from(b);
             h = h.wrapping_mul(0x0100_0193);
         }

@@ -248,44 +248,40 @@ pub async fn run_ble_piconet_central(
             };
 
             let io_fut = async {
-                let Ok(svcs) = client.services_by_uuid(&svc_uuid()).await else {
-                    return;
-                };
-                let Some(service) = svcs.first().cloned() else {
-                    return;
-                };
-                let Ok(info_c) = client
-                    .characteristic_by_uuid::<[u8; PICONET_INFO_LEN]>(&service, &info_uuid())
-                    .await
-                else {
-                    return;
-                };
-                let Ok(tx_c) = client
-                    .characteristic_by_uuid::<[u8]>(&service, &tx_uuid())
-                    .await
-                else {
-                    return;
-                };
-                let Ok(rx_c) = client
-                    .characteristic_by_uuid::<[u8]>(&service, &rx_uuid())
-                    .await
-                else {
-                    return;
-                };
-
-                let mut info_raw = [0u8; PICONET_INFO_LEN];
-                let peer_info = match client.read_characteristic(&info_c, &mut info_raw).await {
-                    Ok(_) => PiconetInfoRecord::decode(&info_raw).unwrap_or(PiconetInfoRecord {
-                        proto_ver: kestrel_core::piconet::KS_BLE_PROTO_VERSION,
-                        node_id: [0u8; 8],
-                        role_flags: 0,
-                        gw_family_mask: 0,
-                        max_frame_len: 255,
-                    }),
-                    Err(_) => return,
-                };
-
-                let Ok(mut sub) = client.subscribe(&rx_c, false).await else {
+                let setup_res = select(
+                    async {
+                        let svcs = client.services_by_uuid(&svc_uuid()).await.ok()?;
+                        let service = svcs.first().cloned()?;
+                        let info_c = client
+                            .characteristic_by_uuid::<[u8; PICONET_INFO_LEN]>(&service, &info_uuid())
+                            .await
+                            .ok()?;
+                        let tx_c = client
+                            .characteristic_by_uuid::<[u8]>(&service, &tx_uuid())
+                            .await
+                            .ok()?;
+                        let rx_c = client
+                            .characteristic_by_uuid::<[u8]>(&service, &rx_uuid())
+                            .await
+                            .ok()?;
+                        let mut info_raw = [0u8; PICONET_INFO_LEN];
+                        client.read_characteristic(&info_c, &mut info_raw).await.ok()?;
+                        let Ok(peer_info) = PiconetInfoRecord::decode(&info_raw) else {
+                            esp_println::println!(
+                                "[KESTREL BLE_DRV] role=central transport=c6_sdio state=bad_piconet_info"
+                            );
+                            return None;
+                        };
+                        let sub = client.subscribe(&rx_c, false).await.ok()?;
+                        Some((tx_c, peer_info, sub))
+                    },
+                    Timer::after(Duration::from_secs(12)),
+                )
+                .await;
+                let Either::First(Some((tx_c, peer_info, mut sub))) = setup_res else {
+                    esp_println::println!(
+                        "[KESTREL BLE_DRV] role=central transport=c6_sdio state=gatt_setup_failed"
+                    );
                     return;
                 };
 

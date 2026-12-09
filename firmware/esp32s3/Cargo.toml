@@ -10,9 +10,10 @@ description = "Kestrel v1 bare-metal Rust firmware for ESP32-S3 SX1262 boards (T
 [features]
 default = ["tdeck"]
 tdeck = []
-t3s3 = []
+t3s3 = ["ble-peripheral"]
 xiao-s3 = []
 t5s3-pro = []
+ble-peripheral = []
 bench-dev = ["kestrel-bench-app/insecure-bench-group", "kestrel-bench-app/debug-plaintext-cli"]
 
 [dependencies]
