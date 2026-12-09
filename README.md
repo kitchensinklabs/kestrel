@@ -11,23 +11,76 @@ Kestrel is a clean-slate, security-first wireless mesh protocol, `#![no_std]` ba
 
 ---
 
-## Screenshots: Kestrel Console & On-Device Interfaces
+## How Kestrel Compares to Existing Mesh Systems
 
-### Kestrel Console (Web SPA — Dark & Light Themes, Web Serial + Web Bluetooth)
+No single mesh protocol is optimal for every use case. Below is an honest engineering comparison of **where Kestrel is stronger** and **where it is weaker or narrower** compared to **Meshtastic**, **MeshCore**, and **Reticulum (RNS)**.
 
-| Dark Theme (Live Multi-Mesh Feed + Provenance Inspector) | Light Theme (Unified Feed + Provenance Legend) |
-| :---: | :---: |
-| ![Kestrel Console Dark Theme](docs/images/console-dark.png) | ![Kestrel Console Light Theme](docs/images/console-light.png) |
+### At-a-Glance Tradeoff Matrix
 
-### Real On-Device Hardware Screenbuffers (Captured Directly via `fb_snap`)
+| Dimension | **Kestrel (`v0.1.0-rc1`)** | **Meshtastic** | **MeshCore** | **Reticulum (RNS)** |
+|---|---|---|---|---|
+| **Primary Niche** | Security-hardened bare-metal LoRa handhelds & local BLE piconets | Broad consumer/community off-grid LoRa mesh & telemetry | Structured multi-hop LoRa repeater & room-server networks | General-purpose, transport-agnostic cryptographic internetwork |
+| **DM Cryptography** | `Noise_IK` + symmetric/DH ratchet (**forward-secret + PCS**, 6-digit SAS) | Static X25519/Curve25519 PKC (no per-message forward secrecy) | Static X25519 ECDH shared secret (no per-message forward secrecy) | Ephemeral X25519 Links (forward-secret) + Ed25519 identity |
+| **Group Spoofing Defense** | **Mode A Ed25519-signed Sender Keys** (blocks intra-group spoofing) | Shared AES-CTR channel PSK (any channel holder can spoof any sender) | Shared channel key (no per-sender Ed25519 group signature) | Primarily point-to-point Links / LXMF & propagation nodes |
+| **Formal Crypto Verification** | **ProVerif 2.05 (5/5 queries in CI)** | None | None | Independent security audits (no formal ProVerif model in CI) |
+| **Bare-Metal MCU Footprint** | `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap core (~300–420 KB flash) | C++ firmware across 50+ MCUs | C++ firmware across ESP32/nRF52/RP2040 | Reference stack is Python/Linux (MCUs typically act as RNode TNCs or run minimal ports) |
+| **LoRa Payload Overhead** | **Higher on Mode A groups** (26 B header + 16 B tag + 64 B Ed25519 sig) | Low (compact header, no per-packet Ed25519 group sig) | Very low (compact header + path bytes, no group Ed25519 sig) | Medium (designed for 500 B MTU; efficient over RNode/multi-transport) |
+| **Transport Scope** | LoRa + Encrypted BLE Piconet (`RFC-0006`) + Serial/IP opaque bridge | LoRa + BLE/Wi-Fi companion + MQTT | LoRa + BLE/USB/Wi-Fi companion | **Broadest:** LoRa/RNode, Wi-Fi, TCP/UDP, I2P, packet radio, serial, multi-hop auto-routing |
+| **Ecosystem & Maturity** | **Early (`v0.1.0-rc1`)** — 7 validated boards, Kestrel Console Web SPA, CLI & on-device UI | **Largest** — tens of thousands of nodes, iOS/Android/Web apps, ATAK/GPS/sensors | **Growing fast** — polished mobile/desktop apps, active repeater deployments | **Mature** — LXMF, NomadNet, Sideband, multi-year real-world deployments |
+| **License** | `Apache-2.0 OR MIT` | `GPL-3.0` | `MIT` (firmware/core; some companion apps proprietary) | `Reticulum License` (permissive MIT-style with custom terms) |
 
-| LilyGO T-Display-P4 (`568×1232` AMOLED + Touch) | LilyGO T-Deck (`320×240` IPS TFT, Dark & Light) | LilyGO T5-S3 4.7" E-Paper Pro (`960×540` Parallel) |
-| :---: | :---: | :---: |
-| <img src="docs/images/device-t-display-p4.png" width="210" alt="T-Display-P4 AMOLED" /> | ![T-Deck Dark](docs/images/device-t-deck-dark.png)<br>![T-Deck Light](docs/images/device-t-deck-light.png) | ![T5-S3 4.7 inch E-Paper Pro](docs/images/device-t5s3-epaper.png) |
+---
 
-| LilyGO T-Echo Lite (`176×192` SSD1681 E-Paper) | Seeed XIAO ESP32-S3 + Wio-SX1262 (`128×64` OLED) |
-| :---: | :---: |
-| ![T-Echo Lite E-Paper](docs/images/device-techo-lite-epaper.png) | ![XIAO ESP32-S3 OLED](docs/images/device-xiao-s3-oled.png) |
+### Kestrel vs. Meshtastic
+
+#### Where Kestrel is better than Meshtastic
+- **End-to-end cryptographic rigor:** Kestrel DMs use `Noise_IK` with forward secrecy and post-compromise ratcheting (verified in ProVerif 2.05) plus 6-digit SAS verification. Compromise of a node later does not decrypt past DM traffic.
+- **No intra-group impersonation:** Meshtastic channels rely on a shared symmetric PSK, so anyone holding the channel key (including a single captured radio) can forge messages claiming to come from any other node on that channel. Kestrel Mode A groups authenticate every sender with Ed25519-signed ratcheted Sender Keys and support DM-based key rotation / member revocation.
+- **Zero-trust boundaries by default:** Kestrel eliminates plaintext BLE/USB companion access (requiring `Noise_XX`/`Noise_IK`), removes shared-PSK/open MQTT plaintext decryption (opaque E2E forwarding gated by immutable `ok_to_bridge`), protects persisted state at rest in `KENC` v1 AEAD flash, enforces Ed25519 anti-rollback OTA manifests, and gates remote admin behind DM-only 1-use hardware-TRNG challenges.
+- **Memory safety & deterministic parsing:** `#![forbid(unsafe_code)]`, zero-heap packet paths, and strict Deterministic CBOR validation eliminate entire classes of C/C++ buffer overflow and protobuf parser bugs.
+- **Permissive licensing:** Dual `Apache-2.0 OR MIT` allows clean integration into open or commercial embedded products without GPL copyleft obligations.
+
+#### Where Kestrel is worse than Meshtastic
+- **Tiny installed base:** Meshtastic has tens of thousands of live nodes worldwide. If you turn on a Kestrel radio in a random city today, you will only hear other Kestrel nodes you or your team deployed.
+- **Early hardware & app ecosystem:** Kestrel currently ships validated firmware for 7 boards with on-device UIs, the Kestrel Console Web SPA, and `kestrel-cli`. Meshtastic supports 50+ boards, native iOS/Android apps, map overlays, ATAK plugins, store-and-forward, canned messages, and rich sensor/telemetry modules out of the box.
+- **Smaller per-frame group text capacity:** Mode A's 64-byte Ed25519 signature + 16-byte Poly1305 tag + 26-byte wire header consume 106 bytes per LoRa packet, leaving fewer bytes per single-frame group text than a symmetric-only PSK frame.
+- **Zero native compatibility with Meshtastic airframes:** By design (for both security and clean-slate IP provenance), Kestrel's core radio protocol cannot talk directly to Meshtastic radios on the same single SX1262 without a dedicated gateway node (see [Pathway 5](#pathway-5-multi-mesh-gateway--selective-bridging-rfc-0006)).
+
+---
+
+### Kestrel vs. MeshCore
+
+#### Where Kestrel is better than MeshCore
+- **Forward secrecy & post-compromise security (PCS):** MeshCore DMs derive a static ECDH shared secret between two node keys; if a node's static key is ever extracted, past recorded RF traffic can be decrypted. Kestrel's `Noise_IK` + symmetric/DH ratchet protects past messages (FS) and heals after ephemeral compromise (PCS).
+- **Authenticated group sender keys & revocation:** Kestrel Mode A signs group traffic per sender with Ed25519 and distributes/rotates per-sender keys over forward-secret DMs, allowing clean member revocation without trusting all group holders not to spoof one another.
+- **Formally verified & memory-safe core:** Kestrel's core crypto protocol is machine-checked in ProVerif 2.05 in CI, and the entire core/radio/node stack is `#![forbid(unsafe_code)]` Rust with encrypted `KENC` flash persistence and Ed25519 anti-rollback OTA.
+- **Fully open end-to-end stack:** Core protocol, firmware, Kestrel Console Web SPA, CLI, C11 FFI, and specs are all permissively dual-licensed (`Apache-2.0 OR MIT`).
+
+#### Where Kestrel is worse than MeshCore
+- **Community, apps, & turnkey infrastructure:** MeshCore already has polished mobile and desktop apps, an active user community, and widely deployed dedicated repeater and room-server networks.
+- **Simpler, lower-overhead multi-hop repeater routing:** MeshCore's explicit path-recorded repeater forwarding is straightforward, battle-tested across long multi-hop chains, and carries less cryptographic overhead per packet than Kestrel's Ed25519-authenticated Mode A groups.
+- **Broad board availability today:** MeshCore ships prebuilt firmware images for a wide range of Heltec, RAK, LilyGO, and SenseCAP boards, whereas Kestrel currently ships 7 board-support packages and is actively expanding.
+
+---
+
+### Kestrel vs. Reticulum (RNS)
+
+#### Where Kestrel fits relative to Reticulum
+Reticulum and Kestrel share a strong security-first philosophy (cryptographic self-certifying identities, zero central authority, no unauthenticated trust assumptions), **but they operate at different layers and target different hardware constraints**:
+
+- **Reticulum** is a **general-purpose cryptographic networking stack** (closer in scope to a zero-trust replacement for IP/TCP + routing across heterogeneous links) that excels when connecting LoRa/RNode, Wi-Fi, Ethernet, I2P, packet radio, and serial links into a unified internetwork with LXMF store-and-forward messaging.
+- **Kestrel** is a **purpose-built, bare-metal `#![no_std]` handheld mesh stack** designed from scratch to run the entire protocol, forward-secret DMs, Ed25519-authenticated LoRa multicast groups, routing, encrypted flash storage, offline Geo-TZ, and interactive AMOLED/TFT/E-Paper/OLED UI directly inside a single low-power microcontroller with zero heap allocation and no companion Linux/Python host.
+
+#### Where Kestrel is better than Reticulum (in its niche)
+- **True zero-heap bare-metal MCU execution:** The complete Kestrel stack runs standalone on bare-metal ESP32-P4, ESP32-S3, and nRF52840 (and cross-checks on `nRF54L`/`STM32WL`/`RP2350`) with no Python runtime, OS, or tethered phone/SBC required.
+- **LoRa-native airtime & MAC tightness:** Kestrel's fixed 26-byte wire header, 16-bit neighbor handles, SNR-weighted CSMA/CA, `Client`-only duplicate relay cancellation, and 70/30 regional duty-cycle enforcement are tuned specifically for 255-byte half-duplex LoRa frames.
+- **Native LoRa multicast groups with sender authentication:** Kestrel provides first-class Mode A Ed25519-signed Sender Key group chats directly over LoRa broadcast frames, whereas Reticulum focuses primarily on unicast cryptographic Links and LXMF propagation nodes.
+
+#### Where Reticulum is better than Kestrel
+- **True multi-transport internetworking:** Reticulum seamlessly routes across LoRa/RNode, Wi-Fi, TCP/UDP over the internet, I2P, packet radio, and serial links with automatic path discovery and transport bridging. Kestrel is intentionally scoped to constrained LoRa meshes plus local piconets and opaque point-to-point bridges.
+- **Richer higher-layer ecosystem & larger transfers:** Reticulum + LXMF provide mature store-and-forward propagation networks, large-MTU streaming `Link`s and `Resource` transfers, and established applications (`NomadNet`, `Sideband`, `MeshChat`).
+- **Years of real-world field testing:** Reticulum has a proven multi-year operational track record across diverse hardware and disaster/off-grid deployments.
+
 
 ---
 
@@ -207,6 +260,28 @@ cc -std=c11 -Wall -Wextra -Werror \
 /tmp/kestrel_c_abi_test
 ```
 
+
+---
+
+## Screenshots: Kestrel Console & On-Device Interfaces
+
+### Kestrel Console (Web SPA — Dark & Light Themes, Web Serial + Web Bluetooth)
+
+| Dark Theme (Live Multi-Mesh Feed + Provenance Inspector) | Light Theme (Unified Feed + Provenance Legend) |
+| :---: | :---: |
+| ![Kestrel Console Dark Theme](docs/images/console-dark.png) | ![Kestrel Console Light Theme](docs/images/console-light.png) |
+
+### Real On-Device Hardware Screenbuffers (Captured Directly via `fb_snap`)
+
+| LilyGO T-Display-P4 (`568×1232` AMOLED + Touch) | LilyGO T-Deck (`320×240` IPS TFT, Dark & Light) | LilyGO T5-S3 4.7" E-Paper Pro (`960×540` Parallel) |
+| :---: | :---: | :---: |
+| <img src="docs/images/device-t-display-p4.png" width="210" alt="T-Display-P4 AMOLED" /> | ![T-Deck Dark](docs/images/device-t-deck-dark.png)<br>![T-Deck Light](docs/images/device-t-deck-light.png) | ![T5-S3 4.7 inch E-Paper Pro](docs/images/device-t5s3-epaper.png) |
+
+| LilyGO T-Echo Lite (`176×192` SSD1681 E-Paper) | Seeed XIAO ESP32-S3 + Wio-SX1262 (`128×64` OLED) |
+| :---: | :---: |
+| ![T-Echo Lite E-Paper](docs/images/device-techo-lite-epaper.png) | ![XIAO ESP32-S3 OLED](docs/images/device-xiao-s3-oled.png) |
+
+
 ---
 
 ## Design Philosophy
@@ -220,77 +295,6 @@ Security and reliability invariants are built into the wire format and state mac
 5. **Zero-Trust Companion, Storage, Bridge, & OTA Boundaries:** Companion transports require a `Noise_XX`/`Noise_IK` authenticated session. On-device state is persisted in filename-bound `KENC` v1 AEAD flash records. Remote admin is DM-only with 1-use hardware-TRNG challenges. IP/serial bridges forward opaque E2E ciphertext only when `ok_to_bridge` is set. OTA manifests require Ed25519 signatures, full-image BLAKE2s-256 digests, board-ID binding, and monotonic anti-rollback version floors (`RFC-0005`).
 6. **Memory Safety & Clean-Slate Portability:** `kestrel-core`, `kestrel-hal`, `kestrel-radio-sx126x`, `kestrel-geotz`, and `kestrel-node` are `#![no_std]`, `#![forbid(unsafe_code)]`, and zero-heap on packet paths, with a tested C11 static library ABI (`kestrel-ffi`) for C/C++/ESP-IDF/Zephyr integration.
 
----
-
-## How Kestrel Compares to Existing Mesh Systems
-
-No single mesh protocol is optimal for every use case. Below is an honest engineering comparison of **where Kestrel is stronger** and **where it is weaker or narrower** compared to **Meshtastic**, **MeshCore**, and **Reticulum (RNS)**.
-
-### At-a-Glance Tradeoff Matrix
-
-| Dimension | **Kestrel (`v0.1.0-rc1`)** | **Meshtastic** | **MeshCore** | **Reticulum (RNS)** |
-|---|---|---|---|---|
-| **Primary Niche** | Security-hardened bare-metal LoRa handhelds & local BLE piconets | Broad consumer/community off-grid LoRa mesh & telemetry | Structured multi-hop LoRa repeater & room-server networks | General-purpose, transport-agnostic cryptographic internetwork |
-| **DM Cryptography** | `Noise_IK` + symmetric/DH ratchet (**forward-secret + PCS**, 6-digit SAS) | Static X25519/Curve25519 PKC (no per-message forward secrecy) | Static X25519 ECDH shared secret (no per-message forward secrecy) | Ephemeral X25519 Links (forward-secret) + Ed25519 identity |
-| **Group Spoofing Defense** | **Mode A Ed25519-signed Sender Keys** (blocks intra-group spoofing) | Shared AES-CTR channel PSK (any channel holder can spoof any sender) | Shared channel key (no per-sender Ed25519 group signature) | Primarily point-to-point Links / LXMF & propagation nodes |
-| **Formal Crypto Verification** | **ProVerif 2.05 (5/5 queries in CI)** | None | None | Independent security audits (no formal ProVerif model in CI) |
-| **Bare-Metal MCU Footprint** | `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap core (~300–420 KB flash) | C++ firmware across 50+ MCUs | C++ firmware across ESP32/nRF52/RP2040 | Reference stack is Python/Linux (MCUs typically act as RNode TNCs or run minimal ports) |
-| **LoRa Payload Overhead** | **Higher on Mode A groups** (26 B header + 16 B tag + 64 B Ed25519 sig) | Low (compact header, no per-packet Ed25519 group sig) | Very low (compact header + path bytes, no group Ed25519 sig) | Medium (designed for 500 B MTU; efficient over RNode/multi-transport) |
-| **Transport Scope** | LoRa + Encrypted BLE Piconet (`RFC-0006`) + Serial/IP opaque bridge | LoRa + BLE/Wi-Fi companion + MQTT | LoRa + BLE/USB/Wi-Fi companion | **Broadest:** LoRa/RNode, Wi-Fi, TCP/UDP, I2P, packet radio, serial, multi-hop auto-routing |
-| **Ecosystem & Maturity** | **Early (`v0.1.0-rc1`)** — 7 validated boards, Kestrel Console Web SPA, CLI & on-device UI | **Largest** — tens of thousands of nodes, iOS/Android/Web apps, ATAK/GPS/sensors | **Growing fast** — polished mobile/desktop apps, active repeater deployments | **Mature** — LXMF, NomadNet, Sideband, multi-year real-world deployments |
-| **License** | `Apache-2.0 OR MIT` | `GPL-3.0` | `MIT` (firmware/core; some companion apps proprietary) | `Reticulum License` (permissive MIT-style with custom terms) |
-
----
-
-### Kestrel vs. Meshtastic
-
-#### Where Kestrel is better than Meshtastic
-- **End-to-end cryptographic rigor:** Kestrel DMs use `Noise_IK` with forward secrecy and post-compromise ratcheting (verified in ProVerif 2.05) plus 6-digit SAS verification. Compromise of a node later does not decrypt past DM traffic.
-- **No intra-group impersonation:** Meshtastic channels rely on a shared symmetric PSK, so anyone holding the channel key (including a single captured radio) can forge messages claiming to come from any other node on that channel. Kestrel Mode A groups authenticate every sender with Ed25519-signed ratcheted Sender Keys and support DM-based key rotation / member revocation.
-- **Zero-trust boundaries by default:** Kestrel eliminates plaintext BLE/USB companion access (requiring `Noise_XX`/`Noise_IK`), removes shared-PSK/open MQTT plaintext decryption (opaque E2E forwarding gated by immutable `ok_to_bridge`), protects persisted state at rest in `KENC` v1 AEAD flash, enforces Ed25519 anti-rollback OTA manifests, and gates remote admin behind DM-only 1-use hardware-TRNG challenges.
-- **Memory safety & deterministic parsing:** `#![forbid(unsafe_code)]`, zero-heap packet paths, and strict Deterministic CBOR validation eliminate entire classes of C/C++ buffer overflow and protobuf parser bugs.
-- **Permissive licensing:** Dual `Apache-2.0 OR MIT` allows clean integration into open or commercial embedded products without GPL copyleft obligations.
-
-#### Where Kestrel is worse than Meshtastic
-- **Tiny installed base:** Meshtastic has tens of thousands of live nodes worldwide. If you turn on a Kestrel radio in a random city today, you will only hear other Kestrel nodes you or your team deployed.
-- **Early hardware & app ecosystem:** Kestrel currently ships validated firmware for 7 boards with on-device UIs, the Kestrel Console Web SPA, and `kestrel-cli`. Meshtastic supports 50+ boards, native iOS/Android apps, map overlays, ATAK plugins, store-and-forward, canned messages, and rich sensor/telemetry modules out of the box.
-- **Smaller per-frame group text capacity:** Mode A's 64-byte Ed25519 signature + 16-byte Poly1305 tag + 26-byte wire header consume 106 bytes per LoRa packet, leaving fewer bytes per single-frame group text than a symmetric-only PSK frame.
-- **Zero native compatibility with Meshtastic airframes:** By design (for both security and clean-slate IP provenance), Kestrel's core radio protocol cannot talk directly to Meshtastic radios on the same single SX1262 without a dedicated gateway node (see [Pathway 5](#pathway-5-multi-mesh-gateway--selective-bridging-rfc-0006)).
-
----
-
-### Kestrel vs. MeshCore
-
-#### Where Kestrel is better than MeshCore
-- **Forward secrecy & post-compromise security (PCS):** MeshCore DMs derive a static ECDH shared secret between two node keys; if a node's static key is ever extracted, past recorded RF traffic can be decrypted. Kestrel's `Noise_IK` + symmetric/DH ratchet protects past messages (FS) and heals after ephemeral compromise (PCS).
-- **Authenticated group sender keys & revocation:** Kestrel Mode A signs group traffic per sender with Ed25519 and distributes/rotates per-sender keys over forward-secret DMs, allowing clean member revocation without trusting all group holders not to spoof one another.
-- **Formally verified & memory-safe core:** Kestrel's core crypto protocol is machine-checked in ProVerif 2.05 in CI, and the entire core/radio/node stack is `#![forbid(unsafe_code)]` Rust with encrypted `KENC` flash persistence and Ed25519 anti-rollback OTA.
-- **Fully open end-to-end stack:** Core protocol, firmware, Kestrel Console Web SPA, CLI, C11 FFI, and specs are all permissively dual-licensed (`Apache-2.0 OR MIT`).
-
-#### Where Kestrel is worse than MeshCore
-- **Community, apps, & turnkey infrastructure:** MeshCore already has polished mobile and desktop apps, an active user community, and widely deployed dedicated repeater and room-server networks.
-- **Simpler, lower-overhead multi-hop repeater routing:** MeshCore's explicit path-recorded repeater forwarding is straightforward, battle-tested across long multi-hop chains, and carries less cryptographic overhead per packet than Kestrel's Ed25519-authenticated Mode A groups.
-- **Broad board availability today:** MeshCore ships prebuilt firmware images for a wide range of Heltec, RAK, LilyGO, and SenseCAP boards, whereas Kestrel currently ships 7 board-support packages and is actively expanding.
-
----
-
-### Kestrel vs. Reticulum (RNS)
-
-#### Where Kestrel fits relative to Reticulum
-Reticulum and Kestrel share a strong security-first philosophy (cryptographic self-certifying identities, zero central authority, no unauthenticated trust assumptions), **but they operate at different layers and target different hardware constraints**:
-
-- **Reticulum** is a **general-purpose cryptographic networking stack** (closer in scope to a zero-trust replacement for IP/TCP + routing across heterogeneous links) that excels when connecting LoRa/RNode, Wi-Fi, Ethernet, I2P, packet radio, and serial links into a unified internetwork with LXMF store-and-forward messaging.
-- **Kestrel** is a **purpose-built, bare-metal `#![no_std]` handheld mesh stack** designed from scratch to run the entire protocol, forward-secret DMs, Ed25519-authenticated LoRa multicast groups, routing, encrypted flash storage, offline Geo-TZ, and interactive AMOLED/TFT/E-Paper/OLED UI directly inside a single low-power microcontroller with zero heap allocation and no companion Linux/Python host.
-
-#### Where Kestrel is better than Reticulum (in its niche)
-- **True zero-heap bare-metal MCU execution:** The complete Kestrel stack runs standalone on bare-metal ESP32-P4, ESP32-S3, and nRF52840 (and cross-checks on `nRF54L`/`STM32WL`/`RP2350`) with no Python runtime, OS, or tethered phone/SBC required.
-- **LoRa-native airtime & MAC tightness:** Kestrel's fixed 26-byte wire header, 16-bit neighbor handles, SNR-weighted CSMA/CA, `Client`-only duplicate relay cancellation, and 70/30 regional duty-cycle enforcement are tuned specifically for 255-byte half-duplex LoRa frames.
-- **Native LoRa multicast groups with sender authentication:** Kestrel provides first-class Mode A Ed25519-signed Sender Key group chats directly over LoRa broadcast frames, whereas Reticulum focuses primarily on unicast cryptographic Links and LXMF propagation nodes.
-
-#### Where Reticulum is better than Kestrel
-- **True multi-transport internetworking:** Reticulum seamlessly routes across LoRa/RNode, Wi-Fi, TCP/UDP over the internet, I2P, packet radio, and serial links with automatic path discovery and transport bridging. Kestrel is intentionally scoped to constrained LoRa meshes plus local piconets and opaque point-to-point bridges.
-- **Richer higher-layer ecosystem & larger transfers:** Reticulum + LXMF provide mature store-and-forward propagation networks, large-MTU streaming `Link`s and `Resource` transfers, and established applications (`NomadNet`, `Sideband`, `MeshChat`).
-- **Years of real-world field testing:** Reticulum has a proven multi-year operational track record across diverse hardware and disaster/off-grid deployments.
 
 ---
 
