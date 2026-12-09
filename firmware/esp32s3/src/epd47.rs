@@ -245,8 +245,8 @@ impl<'d> Ed047Epaper<'d> {
         self.set_p1(BIT_TPS_WAKEUP);
         self.delay.delay_millis(5);
 
-        // 2. Program TPS65185 VCOM (-1.50 V = 150 * 10mV = 0x96) and power-up sequence
-        let _ = self.i2c.write(TPS65185_ADDR, &[0x03, 0x96]); // VCOM1
+        // 2. Program TPS65185 VCOM (-1.56 V = 156 * 10mV = 0x9C, ED047TC1 nominal) and power-up sequence
+        let _ = self.i2c.write(TPS65185_ADDR, &[0x03, 0x9C]); // VCOM1
         let _ = self.i2c.write(TPS65185_ADDR, &[0x04, 0x00]); // VCOM2
         let _ = self.i2c.write(TPS65185_ADDR, &[0x09, 0xE4]); // UPSEQ0
         let _ = self.i2c.write(TPS65185_ADDR, &[0x0A, 0x55]); // UPSEQ1
@@ -349,8 +349,22 @@ impl<'d> Ed047Epaper<'d> {
             self.ckv.set_high();
             self.delay.delay_micros(8);
             self.ckv.set_low();
-            self.delay.delay_micros(4);
+            self.delay.delay_micros(5);
         }
+    }
+
+    /// Pack 2 logical pixels (expanded 2× horizontally into 4 physical pixels) for one
+    /// ED047TC1 8-bit parallel `CKH` transfer.
+    ///
+    /// On the ED047TC1 source driver with straight-through `D0..D7` wiring, the 4 pixels
+    /// shifted per clock map left-to-right from `D7:D6` (px0) down to `D1:D0` (px3):
+    /// - Left logical pixel  (`c0`) -> `D7:D6` (px0) and `D5:D4` (px1)
+    /// - Right logical pixel (`c1`) -> `D3:D2` (px2) and `D1:D0` (px3)
+    #[inline]
+    const fn pack_ed047_pair(left_white: bool, right_white: bool, white_code: u8) -> u8 {
+        let c0 = if left_white { white_code } else { 0b01 };
+        let c1 = if right_white { white_code } else { 0b01 };
+        (c0 << 6) | (c0 << 4) | (c1 << 2) | c1
     }
 
     fn scan_pass(&mut self, kind: PassKind, hold_us: u32) {
@@ -366,7 +380,7 @@ impl<'d> Ed047Epaper<'d> {
                     self.ckv.set_high();
                     self.delay.delay_micros(hold_us);
                     self.ckv.set_low();
-                    self.delay.delay_micros(3);
+                    self.delay.delay_micros(5);
                 }
             }
             PassKind::ImageBlack | PassKind::ImageBoth => {
@@ -387,10 +401,8 @@ impl<'d> Ed047Epaper<'d> {
                             for pair in 0..4 {
                                 let p_left_white = ((src >> (7 - pair * 2)) & 1) != 0;
                                 let p_right_white = ((src >> (6 - pair * 2)) & 1) != 0;
-                                let c0 = if p_left_white { white_code } else { 0b01 };
-                                let c1 = if p_right_white { white_code } else { 0b01 };
-                                // Pack 4 physical pixels (c0, c0, c1, c1) into 1 byte (LSB first)
-                                let epd_b = c0 | (c0 << 2) | (c1 << 4) | (c1 << 6);
+                                let epd_b =
+                                    Self::pack_ed047_pair(p_left_white, p_right_white, white_code);
                                 let idx = bx * 4 + pair;
                                 if idx == 0 {
                                     first_byte = epd_b;
@@ -406,7 +418,7 @@ impl<'d> Ed047Epaper<'d> {
                         self.ckv.set_high();
                         self.delay.delay_micros(hold_us);
                         self.ckv.set_low();
-                        self.delay.delay_micros(3);
+                        self.delay.delay_micros(5);
                     }
                 }
             }
@@ -422,20 +434,33 @@ impl<'d> Ed047Epaper<'d> {
             return;
         }
 
-        // Crisp full monochrome waveform: dark clear -> bright white clear -> target write -> neutral
-        for _ in 0..6 {
-            self.scan_pass(PassKind::Solid(0x55), 18); // Black pulse
-        }
-        for _ in 0..10 {
-            self.scan_pass(PassKind::Solid(0xAA), 18); // White clear
-        }
+        // DC-balanced ED047TC1 full monochrome refresh:
+        // 1. Three alternating black/white clear cycles dissolve residual microcapsule charge
+        //    so dynamically changing small text leaves zero ghosting.
         for _ in 0..3 {
-            self.scan_pass(PassKind::ImageBoth, 18);
-        }
-        for _ in 0..7 {
-            self.scan_pass(PassKind::ImageBlack, 18);
+            for _ in 0..4 {
+                self.scan_pass(PassKind::Solid(0x55), 25); // Darken
+            }
+            for _ in 0..4 {
+                self.scan_pass(PassKind::Solid(0xAA), 25); // Lighten
+            }
         }
         self.scan_pass(PassKind::Solid(0x00), 10);
+
+        // 2. Active contrast-balanced image write: drive both white surround and black strokes
+        //    so thin 2-physical-px (scale=1) glyphs stay sharp without edge haloing, then deepen ink.
+        for _ in 0..4 {
+            self.scan_pass(PassKind::ImageBoth, 22);
+        }
+        for _ in 0..6 {
+            self.scan_pass(PassKind::ImageBlack, 22);
+        }
+
+        // 3. Neutral discharge passes + brief settle before cutting HV rails to prevent ink fade.
+        for _ in 0..2 {
+            self.scan_pass(PassKind::Solid(0x00), 12);
+        }
+        self.delay.delay_millis(5);
 
         self.power_off();
         self.last_refresh_ms = t0.elapsed().as_millis() as u32;
@@ -571,10 +596,8 @@ impl DisplaySink for Ed047Epaper<'_> {
                                 e.rssi
                             );
                             self.draw_text(10, y, 1, meta.as_str(), fg_w, bg_w);
-                            let txt = core::str::from_utf8(
-                                e.text.get(..e.text_len).unwrap_or(&[]),
-                            )
-                            .unwrap_or("");
+                            let txt = core::str::from_utf8(e.text.get(..e.text_len).unwrap_or(&[]))
+                                .unwrap_or("");
                             self.draw_text(10, y + 10, 1, txt, fg_w, bg_w);
                             self.fill_rect(10, y + 24, LOGICAL_W - 20, 1, fg_w);
                         }
@@ -607,7 +630,11 @@ impl DisplaySink for Ed047Epaper<'_> {
                 let _ = write!(
                     g1,
                     "MASTER: {}   OPAQUE: {}",
-                    if s.gw_bridge_master { "ENABLED" } else { "FAIL-CLOSED" },
+                    if s.gw_bridge_master {
+                        "ENABLED"
+                    } else {
+                        "FAIL-CLOSED"
+                    },
                     if s.opaque_bridge_enabled { "ON" } else { "OFF" }
                 );
                 self.draw_text(10, 72, 1, g1.as_str(), fg_w, bg_w);
@@ -622,7 +649,11 @@ impl DisplaySink for Ed047Epaper<'_> {
                 let _ = write!(
                     g3,
                     "BLE PICONET: {}   TX:{} RX:{}",
-                    if s.ble_connected { "CONNECTED" } else { "SCANNING" },
+                    if s.ble_connected {
+                        "CONNECTED"
+                    } else {
+                        "SCANNING"
+                    },
                     s.ble_tx_count,
                     s.ble_rx_count
                 );
@@ -742,7 +773,14 @@ impl DisplaySink for Ed047Epaper<'_> {
 
                 let msg = core::str::from_utf8(s.last_msg.get(..s.last_msg_len).unwrap_or(&[]))
                     .unwrap_or("LISTENING ON 906.875 MHZ...");
-                self.draw_text(16, 200, 2, msg.get(..msg.len().min(36)).unwrap_or(msg), fg_w, bg_w);
+                self.draw_text(
+                    16,
+                    200,
+                    2,
+                    msg.get(..msg.len().min(36)).unwrap_or(msg),
+                    fg_w,
+                    bg_w,
+                );
 
                 if let Some(sas) = s.last_sas {
                     let mut sl = LineBuf::<32>::new();
@@ -794,7 +832,11 @@ impl DisplaySink for Ed047Epaper<'_> {
             return;
         }
         let mut hdr = LineBuf::<48>::new();
-        let _ = writeln!(hdr, "[KESTREL FB_BEGIN {} {} RLE16_B64]", LOGICAL_W, LOGICAL_H);
+        let _ = writeln!(
+            hdr,
+            "[KESTREL FB_BEGIN {} {} RLE16_B64]",
+            LOGICAL_W, LOGICAL_H
+        );
         emit(hdr.as_str());
 
         const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
