@@ -210,8 +210,7 @@ impl<const ECHO_RING: usize> OpaqueBridge<ECHO_RING> {
         }
 
         // Rolling monotonic downlink rate-limit window (RFC-0005 §5.2; KST-17: handle now_ms == 0).
-        if !self.window_initialized
-            || now_ms.saturating_sub(self.window_start_ms) >= self.window_ms
+        if !self.window_initialized || now_ms.saturating_sub(self.window_start_ms) >= self.window_ms
         {
             self.window_initialized = true;
             self.window_start_ms = now_ms;

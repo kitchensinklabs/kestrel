@@ -435,7 +435,10 @@ fn default_key_path() -> Result<PathBuf, String> {
             return Ok(PathBuf::from(home).join(".config/kestrel/companion_key.bin"));
         }
     }
-    Err("HOME/XDG_CONFIG_HOME not set; pass --key <path> explicitly (refusing /tmp fallback)".to_string())
+    Err(
+        "HOME/XDG_CONFIG_HOME not set; pass --key <path> explicitly (refusing /tmp fallback)"
+            .to_string(),
+    )
 }
 
 fn print_usage() {
@@ -1027,9 +1030,8 @@ Referrer-Policy: no-referrer\r\n";
 fn is_allowed_host_header(host: &str, bind: &str, port: u16) -> bool {
     let h = host.trim().to_ascii_lowercase();
     let p = port.to_string();
-    let allowed_loopback = h == format!("127.0.0.1:{p}")
-        || h == format!("localhost:{p}")
-        || h == format!("[::1]:{p}");
+    let allowed_loopback =
+        h == format!("127.0.0.1:{p}") || h == format!("localhost:{p}") || h == format!("[::1]:{p}");
     let allowed_bind = h == format!("{}:{p}", bind.to_ascii_lowercase());
     let allowed_port80 = port == 80 && (h == "127.0.0.1" || h == "localhost" || h == "[::1]");
     allowed_loopback || allowed_bind || allowed_port80
@@ -1512,14 +1514,23 @@ mod tests {
         assert!(is_allowed_host_header("127.0.0.1:8765", "127.0.0.1", 8765));
         assert!(is_allowed_host_header("localhost:8765", "127.0.0.1", 8765));
         assert!(is_allowed_host_header("[::1]:8765", "127.0.0.1", 8765));
-        assert!(!is_allowed_host_header("evil.example:8765", "127.0.0.1", 8765));
-        assert!(!is_allowed_host_header("127.0.0.1.evil.example:8765", "127.0.0.1", 8765));
+        assert!(!is_allowed_host_header(
+            "evil.example:8765",
+            "127.0.0.1",
+            8765
+        ));
+        assert!(!is_allowed_host_header(
+            "127.0.0.1.evil.example:8765",
+            "127.0.0.1",
+            8765
+        ));
         assert!(!is_allowed_host_header("", "127.0.0.1", 8765));
     }
 
     #[test]
     fn known_radios_pin_store_round_trip() {
-        let p = std::env::temp_dir().join(format!("kestrel_known_radios_{}.txt", std::process::id()));
+        let p =
+            std::env::temp_dir().join(format!("kestrel_known_radios_{}.txt", std::process::id()));
         let _ = fs::remove_file(&p);
         let pub_a = [0xA5u8; 32];
         assert_eq!(lookup_pinned_radio(&p, "/dev/ttyACM0"), Ok(None));

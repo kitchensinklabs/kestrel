@@ -15,10 +15,11 @@ use core::fmt::{self, Write};
 
 use kestrel_core::cbor::{CborReader, CborWriter};
 use kestrel_core::crypto::{hkdf_expand_32, NodeIdentity};
+use kestrel_core::gateway::{net_family, GatewayEnvelope, TrustTier, MAX_BRIDGE_RULES};
+#[cfg(feature = "debug-plaintext-cli")]
 use kestrel_core::gateway::{
-    net_family, BridgePolicyRule, GatewayDir, GatewayEnvelope, GatewayPayloadKind, TrustTier,
-    MAX_BRIDGE_RULES, MAX_GATEWAY_PAYLOAD_LEN, MAX_NET_TAG_LEN, MAX_ORIGIN_ADDR_LEN,
-    MAX_ORIGIN_LABEL_LEN, MAX_ORIGIN_MSG_ID_LEN,
+    BridgePolicyRule, GatewayDir, GatewayPayloadKind, MAX_GATEWAY_PAYLOAD_LEN, MAX_NET_TAG_LEN,
+    MAX_ORIGIN_ADDR_LEN, MAX_ORIGIN_LABEL_LEN, MAX_ORIGIN_MSG_ID_LEN,
 };
 use kestrel_core::group::{GroupChannel, GroupMode};
 use kestrel_core::noise::NoiseHandshake;
@@ -26,11 +27,13 @@ use kestrel_core::ota::{verify_ota_manifest, MAX_OTA_MANIFEST_LEN};
 use kestrel_core::piconet::PiconetInfoRecord;
 use kestrel_core::routing::{NodeRole, RelaySeenRing};
 use kestrel_core::wire::{FrameHeader, FrameType, HEADER_LEN, LORA_MAX_FRAME_LEN};
-use kestrel_geotz::{format_utc_offset, GeoTzResolver};
+#[cfg(feature = "debug-plaintext-cli")]
+use kestrel_geotz::format_utc_offset;
+use kestrel_geotz::GeoTzResolver;
 use kestrel_hal::{CryptoRng, LoRaConfig, MonotonicClock, PacketRadio, RadioError, StorageError};
-use kestrel_node::admin::{
-    encode_admin_command, AdminCommand, AdminController, AuthorizedAdminAction, APP_PORT_ADMIN,
-};
+#[cfg(feature = "debug-plaintext-cli")]
+use kestrel_node::admin::{encode_admin_command, AdminCommand};
+use kestrel_node::admin::{AdminController, AuthorizedAdminAction, APP_PORT_ADMIN};
 use kestrel_node::bridge::{OpaqueBridge, DEFAULT_BRIDGE_MAX_HOPS};
 use kestrel_node::piconet::PiconetManager;
 use kestrel_node::{KestrelNode, RxEvent};
@@ -2973,7 +2976,6 @@ impl<
                 ConsoleWriter(&mut self.console),
                 "[KESTREL ERR] plaintext_cli_disabled (use @KS Noise_XX companion)"
             );
-            return;
         }
         #[cfg(feature = "debug-plaintext-cli")]
         self.handle_debug_plaintext_command(line, now);
@@ -3686,6 +3688,7 @@ impl<
         }
     }
 
+    #[cfg(feature = "debug-plaintext-cli")]
     fn cmd_ble_status(&mut self) {
         let conn = self.piconet.connected_count();
         let mut phex = [b'0'; 16];
@@ -3709,6 +3712,7 @@ impl<
         );
     }
 
+    #[cfg(feature = "debug-plaintext-cli")]
     fn cmd_ble_beacon(&mut self) {
         let mut meta = [0u8; 48];
         let meta_len = encode_text_cbor(0, self.board_name, &mut meta).unwrap_or(0);
@@ -3723,6 +3727,7 @@ impl<
         }
     }
 
+    #[cfg(feature = "debug-plaintext-cli")]
     fn cmd_ble_group(&mut self, msg: &str) {
         let mut cbor = [0u8; 128];
         let Ok(cbor_len) = encode_text_cbor(1, msg, &mut cbor) else {
@@ -3751,6 +3756,7 @@ impl<
         }
     }
 
+    #[cfg(feature = "debug-plaintext-cli")]
     fn resolve_ble_peer(&self, arg: &str) -> Option<[u8; 8]> {
         if let Some(pid) = parse_hex_8(arg.trim()) {
             return Some(pid);
@@ -3761,6 +3767,7 @@ impl<
         self.selected_peer
     }
 
+    #[cfg(feature = "debug-plaintext-cli")]
     fn cmd_ble_pair(&mut self, rest: &str, now: u64) {
         let Some(peer_id) = self.resolve_ble_peer(rest) else {
             let _ = writeln!(
@@ -3834,6 +3841,7 @@ impl<
         }
     }
 
+    #[cfg(feature = "debug-plaintext-cli")]
     fn cmd_ble_dm(&mut self, rest: &str, now: u64) {
         let Some(peer_id) = self.resolve_ble_peer("") else {
             let _ = writeln!(
@@ -3872,6 +3880,7 @@ impl<
         }
     }
 
+    #[cfg(feature = "debug-plaintext-cli")]
     fn cmd_ble_skd(&mut self, rest: &str, now: u64) {
         let Some(peer_id) = self.resolve_ble_peer(rest) else {
             let _ = writeln!(
@@ -3901,6 +3910,7 @@ impl<
         }
     }
 
+    #[cfg(feature = "debug-plaintext-cli")]
     fn cmd_ble_gw(&mut self, rest: &str) {
         // Syntax: `ble_gw <tag> <tier:1..3> <sender> <text>`
         let (tag_s, r1) = split_first_word(rest);
@@ -4119,6 +4129,7 @@ impl<
         true
     }
 
+    #[cfg(feature = "debug-plaintext-cli")]
     fn cmd_gw_rule_add(&mut self, rest: &str) {
         // Syntax: `gw_rule_add <id> <src_fam> <src_tag> <dst_fam> <dst_tag> <kinds_mask> <max_tier> <max_hops> <rate_per_min>`
         let (id_s, r1) = split_first_word(rest);
@@ -4237,6 +4248,7 @@ impl<
         let _ = writeln!(w, "\"}}");
     }
 
+    #[cfg(feature = "debug-plaintext-cli")]
     fn emit_json_state(&mut self, now: u64) {
         let mut nid_hex = [0u8; 16];
         encode_hex_8(self.node.identity().node_id(), &mut nid_hex);
@@ -4632,6 +4644,7 @@ impl<
         }
     }
 
+    #[cfg(feature = "debug-plaintext-cli")]
     fn send_admin_dm_cmd(&mut self, peer_id: [u8; 8], cmd: AdminCommand<'_>, now: u64) {
         let mut cbor = [0u8; 160];
         let Ok(cbor_len) = encode_admin_command(cmd, &mut cbor) else {

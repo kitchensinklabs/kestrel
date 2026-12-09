@@ -710,7 +710,8 @@ impl<const MAX_SOURCES: usize> HandshakeRateLimiter<MAX_SOURCES> {
             if MAX_SOURCES > 0 {
                 for slot in &mut self.unknown_sources {
                     if slot.used && slot.src_id == src_id {
-                        if now_ms.saturating_sub(slot.window_start_ms) < self.unknown_src_window_ms {
+                        if now_ms.saturating_sub(slot.window_start_ms) < self.unknown_src_window_ms
+                        {
                             return false;
                         }
                         slot.window_start_ms = now_ms;

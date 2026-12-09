@@ -328,7 +328,11 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
 
     fn is_protected_replay_peer(&self, peer_id: [u8; 8]) -> bool {
         let pinned = self.keystore.get(&peer_id).is_some_and(|r| r.pinned);
-        let has_dm = self.sessions.iter().flatten().any(|(pid, _)| *pid == peer_id);
+        let has_dm = self
+            .sessions
+            .iter()
+            .flatten()
+            .any(|(pid, _)| *pid == peer_id);
         pinned || has_dm
     }
 
@@ -1480,13 +1484,19 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                     let is_revoked = self
                                                         .revoked_group_members
                                                         .contains(&Some((g_idx, hdr.src_id)));
-                                                    let is_stale_skd = self.skd_watermarks.iter().any(|w| {
-                                                        w.used
-                                                            && w.group_idx == g_idx
-                                                            && w.peer_id == hdr.src_id
-                                                            && (dist.sender_epoch, dist.chain_seq)
-                                                                <= (w.sender_epoch, w.chain_seq)
-                                                    });
+                                                    let is_stale_skd =
+                                                        self.skd_watermarks.iter().any(|w| {
+                                                            w.used
+                                                                && w.group_idx == g_idx
+                                                                && w.peer_id == hdr.src_id
+                                                                && (
+                                                                    dist.sender_epoch,
+                                                                    dist.chain_seq,
+                                                                ) <= (
+                                                                    w.sender_epoch,
+                                                                    w.chain_seq,
+                                                                )
+                                                        });
                                                     if !is_revoked
                                                         && !is_stale_skd
                                                         && grp
@@ -1672,8 +1682,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         } else {
             self.maybe_build_relay(&hdr, raw, snr_db, now_ms, relay_out)
         };
-        let bridge_uplink_allowed =
-            self.bridge_uplink_enabled && hdr.ok_to_bridge && allow_forward;
+        let bridge_uplink_allowed = self.bridge_uplink_enabled && hdr.ok_to_bridge && allow_forward;
 
         // Ensure unused bytes in header cannot leak if raw was shorter
         let _ = HEADER_LEN;

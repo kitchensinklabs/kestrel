@@ -1793,28 +1793,40 @@ fn adversarial_audit_security_regressions() {
     let sybil_id = make_id("audit-sybil");
     let other_id = make_id("audit-other");
     // Sybil claims victim's x_pub in Observed
-    ks.restore_observed(*sybil_id.node_id(), *sybil_id.ed_pub(), *victim_id.x_pub(), 1, 1)
-        .unwrap();
+    ks.restore_observed(
+        *sybil_id.node_id(),
+        *sybil_id.ed_pub(),
+        *victim_id.x_pub(),
+        1,
+        1,
+    )
+    .unwrap();
     // Victim's real beacon MUST still be observable and pinnable!
     let mut v_node = KestrelNode::<4, 2, 1>::new(
-        NodeIdentity::from_seeds(
-            *make_id("audit-victim-copy").ed_pub(),
-            [0x31; 32],
-        )
-        .unwrap(),
+        NodeIdentity::from_seeds(*make_id("audit-victim-copy").ed_pub(), [0x31; 32]).unwrap(),
         NodeRole::Client,
         1,
         1000,
     )
     .unwrap();
     let _ = &mut v_node;
-    ks.pin_peer(*victim_id.node_id(), *victim_id.ed_pub(), *victim_id.x_pub())
-        .unwrap();
+    ks.pin_peer(
+        *victim_id.node_id(),
+        *victim_id.ed_pub(),
+        *victim_id.x_pub(),
+    )
+    .unwrap();
     assert!(ks.get(victim_id.node_id()).is_some_and(|r| r.pinned));
     assert!(ks.get(sybil_id.node_id()).is_none()); // conflicting observed sybil evicted!
-    // Pinned partition is now full (1/1); attempting to pin `other` must fail WITHOUT dropping `other` from observed!
-    ks.restore_observed(*other_id.node_id(), *other_id.ed_pub(), *other_id.x_pub(), 1, 2)
-        .unwrap();
+                                                   // Pinned partition is now full (1/1); attempting to pin `other` must fail WITHOUT dropping `other` from observed!
+    ks.restore_observed(
+        *other_id.node_id(),
+        *other_id.ed_pub(),
+        *other_id.x_pub(),
+        1,
+        2,
+    )
+    .unwrap();
     assert_eq!(
         ks.pin_peer(*other_id.node_id(), *other_id.ed_pub(), *other_id.x_pub()),
         Err(KeyStoreError::PinnedStoreFull)
@@ -1890,5 +1902,8 @@ fn adversarial_audit_security_regressions() {
     hdr_ok.encode(&mut raw_f).unwrap();
     let mut dl = [0u8; 255];
     assert!(br.prepare_downlink(&raw_f, 0, &mut dl).is_ok());
-    assert_eq!(br.prepare_downlink(&raw_f, 0, &mut dl), Err(BridgeError::RateLimited));
+    assert_eq!(
+        br.prepare_downlink(&raw_f, 0, &mut dl),
+        Err(BridgeError::RateLimited)
+    );
 }

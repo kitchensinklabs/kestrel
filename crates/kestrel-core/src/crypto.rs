@@ -745,7 +745,12 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
         Ok(())
     }
 
-    fn evict_observed_conflicting_keys(&mut self, node_id: [u8; 8], ed_pub: &[u8; 32], x_pub: &[u8; 32]) {
+    fn evict_observed_conflicting_keys(
+        &mut self,
+        node_id: [u8; 8],
+        ed_pub: &[u8; 32],
+        x_pub: &[u8; 32],
+    ) {
         let mut i = 0usize;
         while i < self.observed_len {
             let conflict = matches!(
