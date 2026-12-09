@@ -529,7 +529,16 @@ pub mod oled {
 pub mod tft {
     use super::*;
     use core::cell::RefCell;
-    use esp_hal::{delay::Delay, gpio::Output, spi::master::Spi, Blocking};
+    use esp_hal::{
+        delay::Delay,
+        gpio::Output,
+        spi::{
+            master::{Config as SpiConfig, Spi},
+            Mode as SpiMode,
+        },
+        time::Rate,
+        Blocking,
+    };
     use kestrel_bench_app::{DisplaySink, UiTheme};
     use kestrel_core::gateway::net_family;
 
@@ -744,10 +753,16 @@ pub mod tft {
         accent: u16,
         fill: u16,
         border: u16,
+        full_chrome: bool,
     ) {
-        c.fill_rect(x, y, w, h, border);
-        if w > 2 && h > 2 {
-            c.fill_rect(x + 1, y + 1, w - 2, h - 2, fill);
+        if full_chrome {
+            c.fill_rect(x, y, w, h, border);
+            if w > 2 && h > 2 {
+                c.fill_rect(x + 1, y + 1, w - 2, h - 2, fill);
+                c.fill_rect(x + 1, y + 1, 3, h - 2, accent);
+            }
+        } else if w > 4 && h > 2 {
+            // In-place update: refresh only the 3px left accent stripe without wiping text grey!
             c.fill_rect(x + 1, y + 1, 3, h - 2, accent);
         }
     }
@@ -777,23 +792,25 @@ pub mod tft {
         }
     }
 
-    fn render_dashboard<C: TftCanvas>(c: &mut C, s: &DisplayState) {
+    fn render_dashboard<C: TftCanvas>(c: &mut C, s: &DisplayState, full_chrome: bool) {
         let p = palette_for(s.theme);
         const HDR_WHITE: u16 = rgb565(255, 255, 255);
 
-        c.fill_rect(0, 0, WIDTH, HEIGHT, p.bg);
+        if full_chrome {
+            c.fill_rect(0, 0, WIDTH, HEIGHT, p.bg);
 
-        // Top Header Bar (`y=0..24`)
-        c.fill_rect(0, 0, WIDTH, 23, p.header);
-        c.fill_rect(0, 23, WIDTH, 2, p.cyan);
-        let hdr_title = match s.ui_page {
-            1 => "KESTREL // CHAT",
-            2 => "KESTREL // PEERS",
-            3 => "KESTREL // BRIDGE",
-            4 => "KESTREL // RADIO",
-            _ => "KESTREL // T-DECK",
-        };
-        draw_text_1x(c, 8, 8, hdr_title, 18, HDR_WHITE, p.header);
+            // Top Header Bar (`y=0..24`)
+            c.fill_rect(0, 0, WIDTH, 23, p.header);
+            c.fill_rect(0, 23, WIDTH, 2, p.cyan);
+            let hdr_title = match s.ui_page {
+                1 => "KESTREL // CHAT",
+                2 => "KESTREL // PEERS",
+                3 => "KESTREL // BRIDGE",
+                4 => "KESTREL // RADIO",
+                _ => "KESTREL // T-DECK",
+            };
+            draw_text_1x(c, 8, 8, hdr_title, 18, HDR_WHITE, p.header);
+        }
         if let Some((hh, mm)) = s.geotz.local_hhmm {
             let mut clk = LineBuf::<6>::new();
             let _ = write!(clk, "{:02}:{:02}", hh, mm);
@@ -804,7 +821,9 @@ pub mod tft {
         } else {
             rgb565(46, 66, 86)
         };
-        c.fill_rect(264, 5, 50, 14, ble_bg);
+        if full_chrome {
+            c.fill_rect(264, 5, 50, 14, ble_bg);
+        }
         draw_text_1x(
             c,
             271,
@@ -819,23 +838,35 @@ pub mod tft {
             ble_bg,
         );
 
-        // 5-Tab Navigation Strip (`y=26..40`)
-        const TABS: [&str; 5] = ["DASH", "CHAT", "PEER", "GW", "RF"];
-        for (idx, lbl) in TABS.iter().enumerate() {
-            let x0 = 6 + (idx as u16) * 62;
-            let active = usize::from(s.ui_page) == idx;
-            let fill = if active { p.cyan } else { p.card };
-            let fg = if active { p.pill_fg } else { p.muted };
-            c.fill_rect(x0, 26, 59, 14, if active { p.cyan } else { p.border });
-            c.fill_rect(x0 + 1, 27, 57, 12, fill);
-            let tx = x0 + (59u16.saturating_sub((lbl.len() as u16) * 6)) / 2;
-            draw_text_1x(c, tx, 29, lbl, lbl.len(), fg, fill);
+        // 5-Tab Navigation Strip (`y=26..40`) — only drawn on full chrome / page switch
+        if full_chrome {
+            const TABS: [&str; 5] = ["DASH", "CHAT", "PEER", "GW", "RF"];
+            for (idx, lbl) in TABS.iter().enumerate() {
+                let x0 = 6 + (idx as u16) * 62;
+                let active = usize::from(s.ui_page) == idx;
+                let fill = if active { p.cyan } else { p.card };
+                let fg = if active { p.pill_fg } else { p.muted };
+                c.fill_rect(x0, 26, 59, 14, if active { p.cyan } else { p.border });
+                c.fill_rect(x0 + 1, 27, 57, 12, fill);
+                let tx = x0 + (59u16.saturating_sub((lbl.len() as u16) * 6)) / 2;
+                draw_text_1x(c, tx, 29, lbl, lbl.len(), fg, fill);
+            }
         }
 
         match s.ui_page {
             1 => {
                 // PAGE 1: Unified Multi-Mesh Chat Feed with Provenance Filter
-                draw_card(c, 6, 43, WIDTH - 12, 164, p.cyan, p.card, p.border);
+                draw_card(
+                    c,
+                    6,
+                    43,
+                    WIDTH - 12,
+                    164,
+                    p.cyan,
+                    p.card,
+                    p.border,
+                    full_chrome,
+                );
                 let mut flt_hdr = LineBuf::<48>::new();
                 let _ = write!(
                     flt_hdr,
@@ -932,7 +963,17 @@ pub mod tft {
             }
             2 => {
                 // PAGE 2: Verified KeyStore Peer Roster & Piconet Links
-                draw_card(c, 6, 43, WIDTH - 12, 164, p.amber, p.card, p.border);
+                draw_card(
+                    c,
+                    6,
+                    43,
+                    WIDTH - 12,
+                    164,
+                    p.amber,
+                    p.card,
+                    p.border,
+                    full_chrome,
+                );
                 let mut sum = LineBuf::<24>::new();
                 let sum_col = if s.selected_peer.is_some() {
                     let s4 = core::str::from_utf8(&s.selected_peer_hex[..4]).unwrap_or("????");
@@ -995,7 +1036,17 @@ pub mod tft {
             3 => {
                 // PAGE 3: Gateways & Selective Cross-Mesh Bridge Policy
                 let m_col = if s.gw_bridge_master { p.green } else { p.amber };
-                draw_card(c, 6, 43, WIDTH - 12, 38, m_col, p.card, p.border);
+                draw_card(
+                    c,
+                    6,
+                    43,
+                    WIDTH - 12,
+                    38,
+                    m_col,
+                    p.card,
+                    p.border,
+                    full_chrome,
+                );
                 let mut m1 = LineBuf::<24>::new();
                 let _ = write!(
                     m1,
@@ -1017,7 +1068,17 @@ pub mod tft {
                     p.card,
                 );
 
-                draw_card(c, 6, 85, WIDTH - 12, 32, p.cyan, p.card, p.border);
+                draw_card(
+                    c,
+                    6,
+                    85,
+                    WIDTH - 12,
+                    32,
+                    p.cyan,
+                    p.card,
+                    p.border,
+                    full_chrome,
+                );
                 let mut st = LineBuf::<48>::new();
                 let _ = write!(
                     st,
@@ -1031,7 +1092,17 @@ pub mod tft {
                 );
                 draw_text_1x(c, 14, 97, st.as_str(), 48, p.text, p.card);
 
-                draw_card(c, 6, 121, WIDTH - 12, 86, p.violet, p.card, p.border);
+                draw_card(
+                    c,
+                    6,
+                    121,
+                    WIDTH - 12,
+                    86,
+                    p.violet,
+                    p.card,
+                    p.border,
+                    full_chrome,
+                );
                 draw_text_1x(
                     c,
                     14,
@@ -1107,6 +1178,7 @@ pub mod tft {
                     if wd_ok { p.green } else { p.amber },
                     p.card,
                     p.border,
+                    full_chrome,
                 );
                 let mut r1 = LineBuf::<24>::new();
                 let _ = write!(r1, "906.8M SF{} {}dBm", s.sf, s.tx_power_dbm);
@@ -1134,7 +1206,17 @@ pub mod tft {
                 );
                 draw_text_1x(c, 14, 92, r3.as_str(), 48, p.text, p.card);
 
-                draw_card(c, 6, 125, WIDTH - 12, 82, p.violet, p.card, p.border);
+                draw_card(
+                    c,
+                    6,
+                    125,
+                    WIDTH - 12,
+                    82,
+                    p.violet,
+                    p.card,
+                    p.border,
+                    full_chrome,
+                );
                 let off_b = format_utc_offset(s.geotz.offset_min);
                 let off_s = core::str::from_utf8(&off_b).unwrap_or("+00:00");
                 let mut g1 = LineBuf::<24>::new();
@@ -1185,6 +1267,7 @@ pub mod tft {
                     if s.radio_ok { p.green } else { p.amber },
                     p.card,
                     p.border,
+                    full_chrome,
                 );
                 let mut l1 = LineBuf::<25>::new();
                 let _ = write!(
@@ -1235,6 +1318,7 @@ pub mod tft {
                     },
                     p.card,
                     p.border,
+                    full_chrome,
                 );
                 let mut l4 = LineBuf::<25>::new();
                 let _ = write!(
@@ -1259,7 +1343,17 @@ pub mod tft {
                     draw_text_2x(c, 14, 130, l5.as_str(), 24, p.text, p.card);
                 }
 
-                draw_card(c, 6, 155, WIDTH - 12, 52, p.green, p.card, p.border);
+                draw_card(
+                    c,
+                    6,
+                    155,
+                    WIDTH - 12,
+                    52,
+                    p.green,
+                    p.card,
+                    p.border,
+                    full_chrome,
+                );
                 let hl = core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[]))
                     .unwrap_or("");
                 draw_text_2x(c, 14, 161, hl, 24, p.green, p.card);
@@ -1272,7 +1366,7 @@ pub mod tft {
         }
 
         // Bottom T-Deck Keyboard Compose Bar (always active on every page!)
-        render_compose_bar(c, s);
+        render_compose_bar(c, s, full_chrome);
     }
 
     fn format_compose_bar(s: &DisplayState, p: Palette) -> (LineBuf<25>, u16) {
@@ -1305,48 +1399,86 @@ pub mod tft {
     }
 
     fn only_compose_changed(a: &DisplayState, b: &DisplayState) -> bool {
-        a.theme == b.theme
-            && a.ui_page == b.ui_page
-            && a.chat_filter == b.chat_filter
-            && a.role == b.role
-            && a.epoch == b.epoch
-            && a.radio_ok == b.radio_ok
-            && a.tx_count == b.tx_count
-            && a.rx_count == b.rx_count
-            && a.relay_count == b.relay_count
-            && a.crc_errors == b.crc_errors
-            && a.last_rssi == b.last_rssi
-            && a.last_snr_tenths == b.last_snr_tenths
-            && a.last_sas == b.last_sas
-            && a.headline_len == b.headline_len
-            && a.headline[..a.headline_len] == b.headline[..b.headline_len]
-            && a.last_msg_len == b.last_msg_len
-            && a.last_msg[..a.last_msg_len] == b.last_msg[..b.last_msg_len]
-            && a.chat_count == b.chat_count
-            && a.peer_count == b.peer_count
-            && a.route_count == b.route_count
-            && a.selected_peer == b.selected_peer
-            && a.selected_peer_dm_ready == b.selected_peer_dm_ready
-            && a.selected_peer_sas == b.selected_peer_sas
-            && a.ble_connected == b.ble_connected
-            && a.ble_ui_state == b.ble_ui_state
-            && a.ble_rx_count == b.ble_rx_count
-            && a.ble_tx_count == b.ble_tx_count
-            && a.gw_bridge_master == b.gw_bridge_master
-            && a.opaque_bridge_enabled == b.opaque_bridge_enabled
-            && a.gw_rule_count == b.gw_rule_count
-            && a.gw_allow_count == b.gw_allow_count
-            && a.gw_drop_count == b.gw_drop_count
-            && a.geotz.local_hhmm == b.geotz.local_hhmm
-            && a.geotz.offset_min == b.geotz.offset_min
-            && a.geotz.has_coords == b.geotz.has_coords
-            && a.watchdog.baseline_half_db == b.watchdog.baseline_half_db
-            && a.watchdog.inst_rssi_half_db == b.watchdog.inst_rssi_half_db
-            && a.watchdog.restarts_floor == b.watchdog.restarts_floor
-            && a.watchdog.restarts_preamble == b.watchdog.restarts_preamble
+        if a.theme != b.theme
+            || a.ui_page != b.ui_page
+            || a.selected_peer != b.selected_peer
+            || a.selected_peer_dm_ready != b.selected_peer_dm_ready
+            || a.selected_peer_sas != b.selected_peer_sas
+            || a.ble_connected != b.ble_connected
+            || a.geotz.local_hhmm != b.geotz.local_hhmm
+        {
+            return false;
+        }
+        match a.ui_page {
+            1 => {
+                // CHAT page: only redraw body when filter or visible chat messages actually changed!
+                if a.chat_filter != b.chat_filter || a.chat_count != b.chat_count {
+                    return false;
+                }
+                for i in 0..a.chat_count.min(6) {
+                    let ea = &a.chat_log[i];
+                    let eb = &b.chat_log[i];
+                    if ea.text_len != eb.text_len
+                        || ea.ack_state != eb.ack_state
+                        || ea.src_short != eb.src_short
+                        || ea.text[..ea.text_len] != eb.text[..eb.text_len]
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
+            2 => a.peer_count == b.peer_count && a.route_count == b.route_count,
+            3 => {
+                a.gw_bridge_master == b.gw_bridge_master
+                    && a.opaque_bridge_enabled == b.opaque_bridge_enabled
+                    && a.gw_rule_count == b.gw_rule_count
+                    && a.gw_allow_count == b.gw_allow_count
+                    && a.gw_drop_count == b.gw_drop_count
+                    && a.ble_rx_count == b.ble_rx_count
+                    && a.ble_tx_count == b.ble_tx_count
+            }
+            4 => {
+                a.watchdog.restarts_floor == b.watchdog.restarts_floor
+                    && a.watchdog.restarts_preamble == b.watchdog.restarts_preamble
+                    && a.crc_errors == b.crc_errors
+                    && a.geotz.offset_min == b.geotz.offset_min
+                    && a.geotz.has_coords == b.geotz.has_coords
+            }
+            _ => {
+                // DASH page: ignore live background watchdog RSSI fluctuations (not shown on DASH!)
+                a.role == b.role
+                    && a.epoch == b.epoch
+                    && a.radio_ok == b.radio_ok
+                    && a.tx_count == b.tx_count
+                    && a.rx_count == b.rx_count
+                    && a.relay_count == b.relay_count
+                    && a.last_rssi == b.last_rssi
+                    && a.last_snr_tenths == b.last_snr_tenths
+                    && a.last_sas == b.last_sas
+                    && a.peer_count == b.peer_count
+                    && a.gw_bridge_master == b.gw_bridge_master
+                    && a.geotz.offset_min == b.geotz.offset_min
+                    && a.headline_len == b.headline_len
+                    && a.headline[..a.headline_len] == b.headline[..b.headline_len]
+                    && a.last_msg_len == b.last_msg_len
+                    && a.last_msg[..a.last_msg_len] == b.last_msg[..b.last_msg_len]
+            }
+        }
     }
 
-    fn render_compose_bar<C: TftCanvas>(c: &mut C, s: &DisplayState) {
+    fn needs_full_chrome(prev: &DisplayState, next: &DisplayState) -> bool {
+        prev.ui_page != next.ui_page
+            || prev.theme != next.theme
+            || prev.ble_connected != next.ble_connected
+            || (next.ui_page == 1
+                && (prev.chat_filter != next.chat_filter
+                    || (prev.chat_count == 0) != (next.chat_count == 0)))
+            || (next.ui_page == 2 && prev.peer_count != next.peer_count)
+            || (next.ui_page == 3 && prev.gw_rule_count != next.gw_rule_count)
+    }
+
+    fn render_compose_bar<C: TftCanvas>(c: &mut C, s: &DisplayState, full_chrome: bool) {
         let p = palette_for(s.theme);
         let bar_accent = if s.selected_peer_dm_ready {
             p.green
@@ -1355,7 +1487,17 @@ pub mod tft {
         } else {
             p.cyan
         };
-        draw_card(c, 6, 211, WIDTH - 12, 25, bar_accent, p.input, p.border);
+        draw_card(
+            c,
+            6,
+            211,
+            WIDTH - 12,
+            25,
+            bar_accent,
+            p.input,
+            p.border,
+            full_chrome,
+        );
         let (comp, fg) = format_compose_bar(s, p);
         draw_text_2x(c, 14, 216, comp.as_str(), 24, fg, p.input);
     }
@@ -1376,6 +1518,7 @@ pub mod tft {
                 _bl: bl,
                 last_state: None,
             };
+            tft.set_spi_fast(true);
             tft.write_cmd(0x01, &[]); // SWRESET
             delay.delay_millis(120);
             tft.write_cmd(0x11, &[]); // SLPOUT
@@ -1386,9 +1529,18 @@ pub mod tft {
             tft.write_cmd(0x13, &[]); // NORON
             tft.fill_rect(0, 0, WIDTH, HEIGHT, DARK_PAL.bg);
             tft.write_cmd(0x29, &[]); // DISPON
+            tft.set_spi_fast(false);
             delay.delay_millis(20);
             tft._bl.set_high(); // Steady backlight ON once framebuffer is painted!
             tft
+        }
+
+        fn set_spi_fast(&self, fast: bool) {
+            let mhz = if fast { 40 } else { 8 };
+            let cfg = SpiConfig::default()
+                .with_frequency(Rate::from_mhz(mhz))
+                .with_mode(SpiMode::_0);
+            let _ = self.spi.borrow_mut().apply_config(&cfg);
         }
 
         fn write_cmd(&mut self, cmd: u8, data: &[u8]) {
@@ -1529,9 +1681,10 @@ pub mod tft {
 
     impl DisplaySink for St7789Tft<'_, '_> {
         fn render(&mut self, s: &DisplayState) {
+            self.set_spi_fast(true);
             if let Some(prev) = self.last_state {
                 if only_compose_changed(&prev, s) {
-                    // Fast sub-2ms partial compose-bar character-cell diff:
+                    // Ultra-fast ~0.15ms partial compose-bar character-cell diff @ 40 MHz SPI:
                     // only redraws the specific 12x16 cells that actually changed!
                     let p = palette_for(s.theme);
                     let (old_line, old_fg) = format_compose_bar(&prev, p);
@@ -1546,11 +1699,18 @@ pub mod tft {
                         }
                     }
                     self.last_state = Some(*s);
+                    self.set_spi_fast(false);
                     return;
                 }
+                let full_chrome = needs_full_chrome(&prev, s);
+                self.last_state = Some(*s);
+                render_dashboard(self, s, full_chrome);
+                self.set_spi_fast(false);
+                return;
             }
             self.last_state = Some(*s);
-            render_dashboard(self, s);
+            render_dashboard(self, s, true);
+            self.set_spi_fast(false);
         }
 
         fn dump_diagnostics(&mut self, include_fb: bool, emit: &mut dyn FnMut(&str)) {
@@ -1566,7 +1726,7 @@ pub mod tft {
             let mut y = 0u16;
             while y < HEIGHT {
                 let mut band = BandCanvas::new(y, pal.bg);
-                render_dashboard(&mut band, &state);
+                render_dashboard(&mut band, &state, true);
                 let rows = usize::from(band.y_end - band.y_start);
                 for &px in &band.pixels[..rows * usize::from(WIDTH)] {
                     enc.push_pixel(px);
