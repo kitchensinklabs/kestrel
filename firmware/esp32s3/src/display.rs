@@ -545,6 +545,112 @@ pub mod tft {
     const WIDTH: u16 = 320;
     const HEIGHT: u16 = 240;
 
+    /// Direct-tap touch actions for LilyGO T-Deck's 320×240 GT911 capacitive screen.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum TouchAction {
+        /// Jump directly to a specific UI tab (`0=DASH, 1=CHAT, 2=PEERS, 3=GW, 4=RF`).
+        SelectPage(u8),
+        /// Tap top-right BLE pill to inspect piconet/bridge pages.
+        BlePill,
+        /// Tap top status card on DASH to broadcast an immediate signed beacon.
+        TriggerBeacon,
+        /// Tap filter strip on CHAT to cycle (`ALL -> KS -> EXT -> BLE -> ALL`).
+        CycleChatFilter,
+        /// Tap a peer row (`0..4`) on PEERS to select/deselect it as DM target.
+        SelectPeer(usize),
+        /// Tap summary header on PEERS (pair if unpaired DM target, else return to GRP).
+        PeerSummaryTap,
+        /// Tap bridge card on GW to toggle the RFC-0006 selective bridge master switch.
+        ToggleBridgeMaster,
+        /// Tap theme/Geo-TZ card on RF to switch Dark/Light theme.
+        ToggleTheme,
+        /// Tap left side of bottom compose bar to cycle target (`GRP <-> peers`).
+        CycleTarget,
+        /// Tap right `SEND` zone of bottom compose bar to transmit / pair / beacon.
+        SendOrAction,
+    }
+
+    /// Map a landscape panel coordinate `(x, y)` in `0..320 × 0..240` to a T-Deck UI action.
+    pub fn hit_test_touch(x: u16, y: u16, ui_page: u8) -> Option<TouchAction> {
+        // Top Header BLE pill (`x = 256..320, y = 0..24`)
+        if y <= 24 {
+            if x >= 256 {
+                return Some(TouchAction::BlePill);
+            }
+            return None;
+        }
+
+        // 5-Tab Navigation Strip (`y = 25..42`)
+        if (25..=42).contains(&y) {
+            let tab = match x {
+                0..=66 => 0,
+                67..=128 => 1,
+                129..=190 => 2,
+                191..=252 => 3,
+                _ => 4,
+            };
+            return Some(TouchAction::SelectPage(tab));
+        }
+
+        // Bottom Compose Bar (`y = 208..239`)
+        if y >= 208 {
+            return if x >= 248 {
+                Some(TouchAction::SendOrAction)
+            } else {
+                Some(TouchAction::CycleTarget)
+            };
+        }
+
+        // Page-specific direct-tap zones (`y = 43..207`)
+        match ui_page {
+            0 => {
+                if (43..=102).contains(&y) {
+                    Some(TouchAction::TriggerBeacon)
+                } else if (155..=207).contains(&y) {
+                    Some(TouchAction::SelectPage(1))
+                } else {
+                    None
+                }
+            }
+            1 => {
+                if (43..=62).contains(&y) {
+                    Some(TouchAction::CycleChatFilter)
+                } else {
+                    None
+                }
+            }
+            2 => {
+                if (43..=70).contains(&y) {
+                    Some(TouchAction::PeerSummaryTap)
+                } else if (71..=202).contains(&y) {
+                    let idx = usize::from((y - 71) / 32);
+                    if idx < 4 {
+                        Some(TouchAction::SelectPeer(idx))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            3 => {
+                if (43..=84).contains(&y) {
+                    Some(TouchAction::ToggleBridgeMaster)
+                } else {
+                    None
+                }
+            }
+            4 => {
+                if (125..=207).contains(&y) {
+                    Some(TouchAction::ToggleTheme)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     const fn rgb565(r: u8, g: u8, b: u8) -> u16 {
         (((r as u16) & 0xF8) << 8) | (((g as u16) & 0xFC) << 3) | ((b as u16) >> 3)
     }
@@ -1374,12 +1480,13 @@ pub mod tft {
         let fg = if s.compose_len > 0 {
             let typed =
                 core::str::from_utf8(s.compose.get(..s.compose_len).unwrap_or(&[])).unwrap_or("");
+            // Leave columns 20..24 clear for the tappable green `SEND` pill!
             if s.selected_peer.is_some() {
-                let start = typed.len().saturating_sub(17);
-                let _ = write!(comp, "> DM:{}_", typed.get(start..).unwrap_or(""));
+                let start = typed.len().saturating_sub(13);
+                let _ = write!(comp, ">DM:{}_", typed.get(start..).unwrap_or(""));
             } else {
-                let start = typed.len().saturating_sub(16);
-                let _ = write!(comp, "> GRP:{}_", typed.get(start..).unwrap_or(""));
+                let start = typed.len().saturating_sub(12);
+                let _ = write!(comp, ">GRP:{}_", typed.get(start..).unwrap_or(""));
             }
             p.amber
         } else if s.selected_peer.is_some() {
@@ -1478,6 +1585,13 @@ pub mod tft {
             || (next.ui_page == 3 && prev.gw_rule_count != next.gw_rule_count)
     }
 
+    fn draw_compose_send_pill<C: TftCanvas>(c: &mut C, s: &DisplayState, p: Palette) {
+        if s.compose_len > 0 {
+            c.fill_rect(260, 214, 50, 19, p.green);
+            draw_text_1x(c, 273, 220, "SEND", 4, p.pill_fg, p.green);
+        }
+    }
+
     fn render_compose_bar<C: TftCanvas>(c: &mut C, s: &DisplayState, full_chrome: bool) {
         let p = palette_for(s.theme);
         let bar_accent = if s.selected_peer_dm_ready {
@@ -1499,7 +1613,9 @@ pub mod tft {
             full_chrome,
         );
         let (comp, fg) = format_compose_bar(s, p);
-        draw_text_2x(c, 14, 216, comp.as_str(), 24, fg, p.input);
+        let text_cols = if s.compose_len > 0 { 20 } else { 24 };
+        draw_text_2x(c, 14, 216, comp.as_str(), text_cols, fg, p.input);
+        draw_compose_send_pill(c, s, p);
     }
 
     impl<'a, 'd> St7789Tft<'a, 'd> {
@@ -1691,12 +1807,22 @@ pub mod tft {
                     let (new_line, new_fg) = format_compose_bar(s, p);
                     let old_b = old_line.as_str().as_bytes();
                     let new_b = new_line.as_str().as_bytes();
-                    for i in 0..24usize {
+                    let had_pill = prev.compose_len > 0;
+                    let has_pill = s.compose_len > 0;
+                    let max_cols = if has_pill { 20 } else { 24 };
+                    if had_pill != has_pill {
+                        // Clear right edge cleanly when toggling the `SEND` pill on/off
+                        self.fill_rect(254, 213, 58, 21, p.input);
+                    }
+                    for i in 0..max_cols {
                         let oc = old_b.get(i).copied().unwrap_or(b' ');
                         let nc = new_b.get(i).copied().unwrap_or(b' ');
-                        if oc != nc || old_fg != new_fg {
+                        if oc != nc || old_fg != new_fg || (had_pill != has_pill && i >= 20) {
                             self.draw_char_2x(14 + (i as u16) * 12, 216, nc, new_fg, p.input);
                         }
+                    }
+                    if has_pill && !had_pill {
+                        draw_compose_send_pill(self, s, p);
                     }
                     self.last_state = Some(*s);
                     self.set_spi_fast(false);

@@ -327,6 +327,7 @@ struct BoardPeripherals {
     gpio12: esp_hal::peripherals::GPIO12<'static>,
     gpio13: esp_hal::peripherals::GPIO13<'static>,
     gpio15: esp_hal::peripherals::GPIO15<'static>,
+    gpio16: esp_hal::peripherals::GPIO16<'static>,
     gpio17: esp_hal::peripherals::GPIO17<'static>,
     gpio18: esp_hal::peripherals::GPIO18<'static>,
     gpio38: esp_hal::peripherals::GPIO38<'static>,
@@ -446,6 +447,7 @@ fn main() -> ! {
         gpio12: peripherals.GPIO12,
         gpio13: peripherals.GPIO13,
         gpio15: peripherals.GPIO15,
+        gpio16: peripherals.GPIO16,
         gpio17: peripherals.GPIO17,
         gpio18: peripherals.GPIO18,
         gpio38: peripherals.GPIO38,
@@ -629,9 +631,11 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let tb_right = Input::new(hw.gpio2, InputConfig::default().with_pull(Pull::Up));
         let tb_up = Input::new(hw.gpio3, InputConfig::default().with_pull(Pull::Up));
         let tb_down = Input::new(hw.gpio15, InputConfig::default().with_pull(Pull::Up));
+        // GT911 capacitive touch interrupt pin (`GPIO16`, floating input on T-Deck)
+        let _touch_int = Input::new(hw.gpio16, InputConfig::default().with_pull(Pull::None));
         delay.delay_millis(120);
 
-        // I2C0 for T-Deck physical keyboard coprocessor (`0x55`, SDA=GPIO18, SCL=GPIO8)
+        // I2C0 for T-Deck physical keyboard (`0x55`) + GT911 touchscreen (`0x5D` or `0x14`)
         let mut kb_i2c = I2c::new(
             hw.i2c0,
             I2cConfig::default().with_frequency(Rate::from_khz(100)),
@@ -639,6 +643,31 @@ async fn kestrel_main(hw: BoardPeripherals) {
         .expect("I2C0 init")
         .with_sda(hw.gpio18)
         .with_scl(hw.gpio8);
+
+        // Probe Goodix GT911 capacitive touch controller on shared I2C0 (auto-detect 0x5D or 0x14)
+        let mut gt911_addr: Option<u8> = None;
+        for &cand in &[0x5Du8, 0x14u8] {
+            let mut pid = [0u8; 4];
+            if kb_i2c.write_read(cand, &[0x81, 0x40], &mut pid).is_ok()
+                && (pid[0] == b'9' || pid.iter().any(|&b| b != 0 && b != 0xFF))
+            {
+                // Clear any pending boot status flag (`0x814E = 0`)
+                let _ = kb_i2c.write(cand, &[0x81, 0x4E, 0x00]);
+                gt911_addr = Some(cand);
+                break;
+            }
+        }
+        match gt911_addr {
+            Some(0x5D) => {
+                console.write_str("[KESTREL TDECK TOUCH] GT911 detected at I2C 0x5D\r\n");
+            }
+            Some(0x14) => {
+                console.write_str("[KESTREL TDECK TOUCH] GT911 detected at I2C 0x14\r\n");
+            }
+            _ => {
+                console.write_str("[KESTREL TDECK TOUCH] GT911 not detected on I2C0\r\n");
+            }
+        }
 
         // Shared SPI2 @ 8 MHz (valid for both SX1262 <= 16 MHz and ST7789V <= 40 MHz)
         let spi = RefCell::new(
@@ -709,6 +738,10 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let mut compose_buf = [0u8; 64];
         let mut compose_len: usize = 0;
         let mut last_kb_poll = Instant::now();
+        let mut last_touch_poll = Instant::now();
+        let mut touch_was_down = false;
+        let mut last_touch_seen = Instant::now();
+        let mut last_touch_action = Instant::now();
         let mut tb_was_low = false;
         let mut last_tb_press = Instant::now();
         let mut tb_nav_prev = (
@@ -802,6 +835,103 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                     if compose_dirty {
                         app.set_compose_text(compose_buf.get(..compose_len).unwrap_or(&[]));
+                    }
+                }
+
+                // Poll Goodix GT911 capacitive touchscreen (`0x5D`/`0x14`) on shared I2C0 every 20 ms
+                if let Some(t_addr) = gt911_addr {
+                    if last_touch_poll.elapsed().as_millis() >= 20 {
+                        last_touch_poll = Instant::now();
+                        let mut st = [0u8; 1];
+                        if kb_i2c.write_read(t_addr, &[0x81, 0x4E], &mut st).is_ok() {
+                            let status = st[0];
+                            if (status & 0x80) != 0 {
+                                let count = status & 0x0F;
+                                let mut pt = [0u8; 8];
+                                let got_pt = count > 0
+                                    && count <= 5
+                                    && kb_i2c.write_read(t_addr, &[0x81, 0x4F], &mut pt).is_ok();
+                                // CRITICAL: Always clear GT911 buffer-ready flag (`0x814E = 0`)
+                                let _ = kb_i2c.write(t_addr, &[0x81, 0x4E, 0x00]);
+                                if got_pt {
+                                    last_touch_seen = Instant::now();
+                                    let raw_x = u16::from_le_bytes([pt[1], pt[2]]);
+                                    let raw_y = u16::from_le_bytes([pt[3], pt[4]]);
+                                    // Official LilyGO T-Deck landscape mapping (MADCTL=0x60):
+                                    // swapXY(true) + mirrorXY(false, true) over 320x240
+                                    let tx = raw_y.min(319);
+                                    let ty = 239u16.saturating_sub(raw_x.min(239));
+                                    if !touch_was_down
+                                        && last_touch_action.elapsed().as_millis() >= 220
+                                    {
+                                        last_touch_action = Instant::now();
+                                        if let Some(action) =
+                                            display::tft::hit_test_touch(tx, ty, app.ui_page())
+                                        {
+                                            match action {
+                                                display::tft::TouchAction::SelectPage(page) => {
+                                                    tdeck_page = page;
+                                                    app.set_ui_page(page);
+                                                }
+                                                display::tft::TouchAction::BlePill => {
+                                                    tdeck_page =
+                                                        if app.ui_page() == 3 { 2 } else { 3 };
+                                                    app.set_ui_page(tdeck_page);
+                                                }
+                                                display::tft::TouchAction::TriggerBeacon => {
+                                                    app.trigger_beacon();
+                                                }
+                                                display::tft::TouchAction::CycleChatFilter => {
+                                                    app.cycle_chat_filter();
+                                                }
+                                                display::tft::TouchAction::SelectPeer(idx) => {
+                                                    app.select_peer_by_index(Some(idx));
+                                                }
+                                                display::tft::TouchAction::PeerSummaryTap => {
+                                                    if app.selected_peer().is_some() {
+                                                        app.initiate_selected_dm();
+                                                    } else {
+                                                        app.select_peer_by_index(None);
+                                                    }
+                                                }
+                                                display::tft::TouchAction::ToggleBridgeMaster => {
+                                                    app.toggle_gw_bridge();
+                                                }
+                                                display::tft::TouchAction::ToggleTheme => {
+                                                    app.toggle_ui_theme();
+                                                }
+                                                display::tft::TouchAction::CycleTarget => {
+                                                    app.cycle_target_peer();
+                                                }
+                                                display::tft::TouchAction::SendOrAction => {
+                                                    if compose_len > 0 {
+                                                        if let Ok(msg) = core::str::from_utf8(
+                                                            compose_buf
+                                                                .get(..compose_len)
+                                                                .unwrap_or(&[]),
+                                                        ) {
+                                                            app.send_composed_message(msg);
+                                                        }
+                                                        compose_len = 0;
+                                                        app.set_compose_text(&[]);
+                                                    } else if app.selected_peer().is_some() {
+                                                        app.initiate_selected_dm();
+                                                    } else {
+                                                        app.trigger_beacon();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    touch_was_down = true;
+                                } else {
+                                    touch_was_down = false;
+                                }
+                            } else if touch_was_down && last_touch_seen.elapsed().as_millis() >= 120
+                            {
+                                touch_was_down = false;
+                            }
+                        }
                     }
                 }
 
