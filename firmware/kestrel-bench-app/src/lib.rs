@@ -2871,9 +2871,22 @@ impl<
         let (cmd, rest) = split_first_word(line);
         match cmd {
             "help" => {
+                let mut w = ConsoleWriter(&mut self.console);
                 let _ = writeln!(
-                    ConsoleWriter(&mut self.console),
-                    "[KESTREL HELP] commands: info | beacon | role <client|backbone|leaf> | relayed <on|off> | txpwr <dbm> | dm_init <peer16hex> | dm <peer16hex> <text> | group <text> | factory_reset"
+                    w,
+                    "[KESTREL HELP] mesh: info | beacon | group <txt> | group_bridge <txt> | dm_init <id> | dm <id> <txt> | dm_bridge <id> <txt> | link_probe | routes"
+                );
+                let _ = writeln!(
+                    w,
+                    "[KESTREL HELP] sec:  pin <id> | skd <id> | rekey | save_peers | save_groups | save_replay | admin_allow/status/chal/role/rekey | factory_reset"
+                );
+                let _ = writeln!(
+                    w,
+                    "[KESTREL HELP] gw:   ble_status | ble_beacon | ble_group <txt> | ble_pair | ble_dm <txt> | gw_bridge <on|off> | gw_rule_add/del/list | bridge <on|off>"
+                );
+                let _ = writeln!(
+                    w,
+                    "[KESTREL HELP] ui:   page <0..4> | theme <dark|light|toggle> | filter <all|ks|ext|ble> | loc <lat> <lon> [utc] | time <utc> | tz <auto|min> | role | txpwr | rx_watchdog | json_state | fb_snap"
                 );
             }
             "info" => {

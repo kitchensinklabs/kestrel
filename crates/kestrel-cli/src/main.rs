@@ -355,14 +355,59 @@ fn default_key_path() -> PathBuf {
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  \
-         kestrel-cli --port <serial_dev> [--key <path>] [--yes] <pair | status | chat | cmd <args...> | ota-check <pub_hex_64> <board_id> <min_sec_ver> <manifest>>\n  \
-         kestrel-cli bridge <port_a> <port_b> [duration_secs]\n  \
-         kestrel-cli monitor [--duration <secs>] <port1> [port2 ...]\n  \
-         kestrel-cli ota-keygen <seed_out_path>\n  \
-         kestrel-cli ota-sign <seed_path> <board_id_u32> <fw_version> <sec_ver_u32> <image_path> <manifest_out>\n  \
-         kestrel-cli ota-verify <pub_hex_64> <board_id_u32> <min_sec_ver_u32> <manifest_path> <image_path>"
+        "Kestrel v1 Companion CLI & Web Console\n\n\
+         Usage:\n  \
+           kestrel-cli web [--host 127.0.0.1] [--port 8765]\n  \
+           kestrel-cli ports\n  \
+           kestrel-cli --port <serial_dev> [--key <path>] [--yes] <pair | status | chat | cmd <args...> | ota-check <pub_hex_64> <board_id> <min_sec_ver> <manifest>>\n  \
+           kestrel-cli bridge <port_a> <port_b> [duration_secs]\n  \
+           kestrel-cli monitor [--duration <secs>] <port1> [port2 ...]\n  \
+           kestrel-cli ota-keygen <seed_out_path>\n  \
+           kestrel-cli ota-sign <seed_path> <board_id_u32> <fw_version> <sec_ver_u32> <image_path> <manifest_out>\n  \
+           kestrel-cli ota-verify <pub_hex_64> <board_id_u32> <min_sec_ver_u32> <manifest_path> <image_path>"
     );
+}
+
+fn run_list_ports() {
+    let mut found = false;
+    if let Ok(entries) = std::fs::read_dir("/dev/serial/by-id") {
+        let mut items: Vec<(String, String)> = entries
+            .flatten()
+            .map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let target = std::fs::canonicalize(e.path()).ok().map_or_else(
+                    || e.path().display().to_string(),
+                    |p| p.display().to_string(),
+                );
+                (target, name)
+            })
+            .collect();
+        items.sort();
+        for (target, name) in items {
+            println!("{target}  ({name})");
+            found = true;
+        }
+    }
+    if !found {
+        if let Ok(entries) = std::fs::read_dir("/dev") {
+            let mut devs: Vec<String> = entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| {
+                    n.starts_with("ttyACM") || n.starts_with("ttyUSB") || n.starts_with("cu.usb")
+                })
+                .map(|n| format!("/dev/{n}"))
+                .collect();
+            devs.sort();
+            for d in devs {
+                println!("{d}");
+                found = true;
+            }
+        }
+    }
+    if !found {
+        println!("No USB serial devices detected. Connect a Kestrel board over USB and retry.");
+    }
 }
 
 fn configure_serial_port_fast(port: &str) -> Result<(), String> {
@@ -972,17 +1017,21 @@ fn run() -> Result<(), String> {
     }
 
     if let Some(first) = args.get(idx).map(String::as_str) {
-        if first == "bridge" {
-            return run_bridge_daemon(args.get(idx + 1..).unwrap_or(&[]));
-        }
-        if first == "monitor" {
-            return run_monitor(args.get(idx + 1..).unwrap_or(&[]));
-        }
-        if first == "web" {
-            return run_web_server(args.get(idx + 1..).unwrap_or(&[]));
-        }
-        if matches!(first, "ota-keygen" | "ota-sign" | "ota-verify") {
-            return run_ota_subcommand(first, args.get(idx + 1..).unwrap_or(&[]));
+        let tail = args.get(idx + 1..).unwrap_or(&[]);
+        match first {
+            "-h" | "--help" | "help" => {
+                print_usage();
+                return Ok(());
+            }
+            "ports" => {
+                run_list_ports();
+                return Ok(());
+            }
+            "bridge" => return run_bridge_daemon(tail),
+            "monitor" => return run_monitor(tail),
+            "web" => return run_web_server(tail),
+            "ota-keygen" | "ota-sign" | "ota-verify" => return run_ota_subcommand(first, tail),
+            _ => {}
         }
     }
 

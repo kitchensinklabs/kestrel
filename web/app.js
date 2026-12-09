@@ -843,6 +843,7 @@ function renderTopology() {
       switchView("chat");
       $("sendMode").value = sp.ble ? "ble_dm" : "dm";
       $("dmTargetSelect").value = sp.id;
+      syncComposerMode();
       $("chatInput").focus();
     };
   }
@@ -1040,6 +1041,24 @@ function init() {
     state.selectedMsgId = Number(card.getAttribute("data-msgid"));
     renderChat();
   });
+
+  function syncComposerMode() {
+    const mode = $("sendMode").value;
+    const isLoRaDm = mode === "dm";
+    const isBle = mode === "ble_group" || mode === "ble_dm";
+    $("dmTargetSelect").style.display = isLoRaDm ? "" : "none";
+    $("chkOkToBridge").disabled = isBle;
+    if (isBle) $("chkOkToBridge").checked = false;
+    const placeholders = {
+      group: "Type Mode A Ed25519-signed LoRa group message…",
+      ble_group: "Type encrypted BLE 5.0 Piconet group message…",
+      dm: "Type Noise_IK forward-secret LoRa DM…",
+      ble_dm: "Type encrypted BLE 5.0 Piconet DM…",
+    };
+    $("chatInput").placeholder = placeholders[mode] || "Type encrypted Kestrel message…";
+  }
+  $("sendMode").addEventListener("change", syncComposerMode);
+  syncComposerMode();
 
   $("chatForm").addEventListener("submit", async (ev) => {
     ev.preventDefault();

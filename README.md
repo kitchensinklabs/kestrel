@@ -3,11 +3,209 @@
 # Kestrel Mesh Protocol & Firmware Stack
 
 > **Repository:** `https://github.com/kitchensinklabs/kestrel`  
-> **Release Status:** `v0.1.0-rc1` — Hardware-Validated on ESP32-P4 & ESP32-S3 SX1262 Boards, ProVerif 2.05 Formally Verified (5/5 Queries)  
+> **Release Status:** `v0.1.0-rc1` — Hardware-Validated Across 7 SX1262 Boards (ESP32-P4, ESP32-S3, nRF52840), ProVerif 2.05 Formally Verified (5/5 Queries)  
 > **License:** Dual-licensed under **Apache-2.0 OR MIT**  
-> **Primary Targets:** ESP32-P4 (RISC-V), ESP32-S3 (Xtensa), ARM Cortex-M (`nRF54L`, `nRF52840`, `STM32WL`, `RP2350`), and Linux/POSIX
+> **Primary Targets:** ESP32-P4 (RISC-V), ESP32-S3 (Xtensa), ARM Cortex-M (`nRF52840`, `nRF54L`, `STM32WL`, `RP2350`), and Linux/POSIX
 
-Kestrel is a clean-slate, security-first wireless mesh protocol and `#![no_std]` Rust firmware stack engineered for constrained sub-GHz/2.4 GHz radios (including LoRa PHYs with a 255-byte frame ceiling) as well as local encrypted BLE piconet, USB/serial, and IP links.
+Kestrel is a clean-slate, security-first wireless mesh protocol, `#![no_std]` bare-metal Rust firmware stack, zero-trust companion CLI, and browser-based **Kestrel Console** SPA engineered for constrained sub-GHz LoRa radios (255-byte frame ceiling), encrypted BLE 5.0 piconets (`KS-BLE-1`), USB serial, and opaque IP links.
+
+---
+
+## Screenshots: Kestrel Console & On-Device Interfaces
+
+### Kestrel Console (Web SPA — Dark & Light Themes, Web Serial + Web Bluetooth)
+
+| Dark Theme (Live Multi-Mesh Feed + Provenance Inspector) | Light Theme (Unified Feed + Provenance Legend) |
+| :---: | :---: |
+| ![Kestrel Console Dark Theme](docs/images/console-dark.png) | ![Kestrel Console Light Theme](docs/images/console-light.png) |
+
+### Real On-Device Hardware Screenbuffers (Captured Directly via `fb_snap`)
+
+| LilyGO T-Display-P4 (`568×1232` AMOLED + Touch) | LilyGO T-Deck (`320×240` IPS TFT, Dark & Light) | LilyGO T5-S3 4.7" E-Paper Pro (`960×540` Parallel) |
+| :---: | :---: | :---: |
+| <img src="docs/images/device-t-display-p4.png" width="210" alt="T-Display-P4 AMOLED" /> | ![T-Deck Dark](docs/images/device-t-deck-dark.png)<br>![T-Deck Light](docs/images/device-t-deck-light.png) | ![T5-S3 4.7 inch E-Paper Pro](docs/images/device-t5s3-epaper.png) |
+
+| LilyGO T-Echo Lite (`176×192` SSD1681 E-Paper) | Seeed XIAO ESP32-S3 + Wio-SX1262 (`128×64` OLED) |
+| :---: | :---: |
+| ![T-Echo Lite E-Paper](docs/images/device-techo-lite-epaper.png) | ![XIAO ESP32-S3 OLED](docs/images/device-xiao-s3-oled.png) |
+
+---
+
+## Getting Started
+
+Choose the pathway that matches what you want to do first:
+
+### Pathway 1: Explore Kestrel Console in 30 Seconds (No Radio Hardware Needed)
+
+Requires only [Rust stable](https://rustup.rs/).
+
+```bash
+git clone https://github.com/kitchensinklabs/kestrel.git
+cd kestrel
+
+# Start the local Kestrel Console SPA (defaults to http://127.0.0.1:8765)
+cargo run -p kestrel-cli -- web
+```
+
+Open **`http://127.0.0.1:8765`** in Chrome, Edge, or Brave and click **Live Demo** to explore the unified multi-mesh feed, provenance & trust-tier inspector, BLE piconet topology graph, fail-closed `RFC-0006` bridge rule editor, SX1262 RX watchdog telemetry, offline Geo-TZ clock, and Dark/Light themes.
+
+---
+
+### Pathway 2: Build & Flash a Supported LoRa Board (One Command)
+
+First install the toolchain for your target MCU family:
+
+- **ESP32-S3** (`tdeck`, `t3s3`, `xiao-s3`, `t5s3-pro`):
+  ```bash
+  cargo install espup espflash
+  espup install --targets esp32s3
+  ```
+- **ESP32-P4** (`p4`):
+  ```bash
+  rustup target add riscv32imafc-unknown-none-elf
+  cargo install espflash
+  ```
+- **nRF52840** (`techo`, `techo-lite`):
+  ```bash
+  rustup target add thumbv7em-none-eabihf
+  pip install pyserial
+  ```
+
+Plug in your board over USB, optionally inspect detected serial ports, and flash in one command with [`tools/flash.sh`](tools/flash.sh):
+
+```bash
+# List connected USB serial boards
+cargo run -p kestrel-cli -- ports
+
+# Flash any supported board (auto-detects port on ESP32, or pass --port /dev/ttyACM*)
+./tools/flash.sh tdeck
+./tools/flash.sh t3s3
+./tools/flash.sh xiao-s3
+./tools/flash.sh t5s3-pro
+./tools/flash.sh p4
+
+# nRF52840 boards: double-tap Reset to enter Adafruit DFU bootloader, then flash via Serial DFU:
+./tools/flash.sh techo --port /dev/ttyACM0
+./tools/flash.sh techo-lite --port /dev/ttyACM0
+
+# Or generate a drag-and-drop UF2 file for the mounted TECHOBOOT USB drive:
+./tools/flash.sh techo --uf2
+```
+
+For manual `cargo` / `espflash` commands and ESP32-P4 rev v1.0 ECO2 notes, see [firmware/README.md](firmware/README.md).
+
+---
+
+### Pathway 3: Connect & Operate Your Node
+
+Once flashed, Kestrel automatically generates an Ed25519/X25519 identity from hardware TRNG, persists it inside encrypted `KENC` v1 flash, tunes the SX1262 to `906.875 MHz` (`SF9 / BW250 / CR 4/5 / Sync 0x5464`), and begins listening and beaconing. You can operate your node in **three ways**:
+
+#### Option A: Kestrel Console Web SPA (USB Serial or BLE Piconet)
+1. Run `cargo run -p kestrel-cli -- web` and open `http://127.0.0.1:8765` in Chrome, Edge, or Brave.
+2. Click **USB Serial** (115200 8N1) or **BLE Piconet** (`KS-BLE-1` GATT) to attach directly to your radio.
+3. Send Mode A signed group messages or forward-secret `Noise_IK` DMs, toggle Dark/Light theme on both the console and attached screen, sync offline Geo-TZ coordinates & UTC time, inspect RX watchdog stats, or manage `RFC-0006` bridge rules.
+
+#### Option B: Zero-Trust `Noise_XX` Terminal CLI (`kestrel-cli`)
+```bash
+# 1. Pair with a USB-attached node (displays a matching 6-digit SAS on host & device screen)
+cargo run -p kestrel-cli -- --port /dev/ttyACM0 pair
+
+# 2. Reconnect automatically using your KENC-bonded static key and fetch encrypted telemetry
+cargo run -p kestrel-cli -- --port /dev/ttyACM0 status
+
+# 3. Open an interactive Noise_XX encrypted terminal chat (/peers, /tail, /pin, /dm, group text)
+cargo run -p kestrel-cli -- --port /dev/ttyACM0 chat
+
+# 4. Monitor live RF & topology telemetry across multiple attached boards at once
+cargo run -p kestrel-cli -- monitor /dev/ttyACM0 /dev/ttyACM1
+
+# 5. Run a zero-knowledge RFC-0005 §5 opaque bridge between two Kestrel boards (holds zero keys)
+cargo run -p kestrel-cli -- bridge /dev/ttyACM0 /dev/ttyACM1
+```
+
+#### Option C: Standalone On-Device Controls (No Host Required)
+
+| Board | Physical Controls |
+| :--- | :--- |
+| **T-Display-P4** (`568×1232` AMOLED) | Tap `DASH \| CHAT \| PEER \| GW \| RF` tabs; tap top-right `BLE` pill to rescan/reconnect; tap bottom bar `BCN` (beacon), `PING`, `LITE`/`DARK` (theme), `BR100` (brightness). |
+| **T-Deck** (`320×240` TFT + KB) | Type on keyboard + Enter to send; Trackball Left/Right switches pages; Up/Down selects target/filter/theme; Click broadcasts a beacon. |
+| **T5-S3 4.7" E-Paper Pro** (`960×540`) | `BOOT` button: short press cycles pages (`DASH`–`RF`); hold ≥600 ms broadcasts a beacon. |
+| **T-Echo v1 / T-Echo Lite** (E-Paper) | User button: short press cycles pages (`DASH`–`RF`); hold ≥600 ms broadcasts a beacon. Capacitive touch on T-Echo v1 toggles the frontlight. |
+| **T3-S3 / XIAO ESP32-S3** (`128×64` OLED) | User/`BOOT` button: short press cycles OLED pages (`1/3`–`3/3`); hold ≥600 ms broadcasts a beacon. |
+
+---
+
+### Pathway 4: First Two-Node Encrypted Mesh Walkthrough
+
+Connect two flashed boards (via Kestrel Console's **Raw Serial Console**, `screen /dev/ttyACM0 115200`, or `kestrel-cli --port ... cmd ...`):
+
+```text
+# 1. Discover peers over RF (both boards verify Ed25519 self-certifying Node IDs)
+beacon
+
+# 2. Send a Mode A Ed25519-signed group broadcast (verified on all listening nodes)
+group Hello Kestrel mesh!
+
+# 3. Start a forward-secret Noise_IK DM session with a discovered peer & compare the 6-digit SAS
+dm_init <16-hex-peer-id>
+dm <16-hex-peer-id> SAS matches! Pinning your key.
+
+# 4. Pin the peer in KENC flash so it can never be evicted by untrusted traffic
+pin <16-hex-peer-id>
+
+# 5. Rotate your Mode A group sender key (member revocation / PCS) and push it to trusted peers over DM
+rekey
+skd <16-hex-peer-id>
+
+# 6. Set offline Geo-TZ coordinates & UTC clock (automatically resolves timezone & DST with zero internet)
+loc 37.8044 -122.2712 1752580800
+```
+
+Type `help` on any board's serial console to see the full categorized command reference (`mesh`, `sec`, `gw`, `ui`).
+
+---
+
+### Pathway 5: Multi-Mesh Gateway & Selective Bridging (`RFC-0006`)
+
+A single SX1262 transceiver cannot simultaneously monitor multiple frequencies, spreading factors, and sync words. Under **`RFC-0006`**, your primary handheld always speaks pure Kestrel while companion SX1262 nodes on your encrypted `KS-BLE-1` piconet act as dedicated gateways to other mesh protocols (such as Meshtastic or MeshCore via `meshy`).
+
+Bridging is **fail-closed by default**:
+- **Axiom G1 (Non-Downgrade):** External frames carry explicit `src_net_family`, `src_net_tag`, and `trust_tier` (`T1`–`T3`) provenance metadata and can never impersonate `T0` native Kestrel Ed25519/`Noise_IK` messages.
+- **Axiom G3 (Explicit Egress Consent):** Native Kestrel messages are never bridged off-mesh unless the sender explicitly sets the immutable header consent bit (`group_bridge`, `dm_bridge`, or the `ok_to_bridge` checkbox in Kestrel Console).
+
+Enable a targeted bridge rule in Kestrel Console (**Gateways & Bridge** tab) or via serial CLI:
+
+```text
+gw_bridge on
+gw_rule_add 0 1 LongFast 0 ks-bench 3 2 1 30
+```
+
+---
+
+### Pathway 6: Verify Cryptography, Test Vectors & C11 FFI Locally
+
+```bash
+# 1. Rust formatting, strict clippy (-D warnings), and full workspace unit/conformance/adversarial tests
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# 2. Independent Python reference vectors (60 checks across 9 suites) & tamper sweep (104 mutations)
+python3 tests/verify_vectors.py
+python3 tests/tamper_sweep.py
+
+# 3. Kestrel Console Web SPA protocol & KS-BLE-1 framing unit tests
+node --test web/kestrel-proto.test.mjs
+
+# 4. C11 FFI static library & compiled ABI integration suite
+cargo build -p kestrel-ffi --release
+cc -std=c11 -Wall -Wextra -Werror \
+  -Icrates/kestrel-ffi/include \
+  crates/kestrel-ffi/tests/c_abi_test.c \
+  target/release/libkestrel_ffi.a \
+  -lpthread -ldl -lm -o /tmp/kestrel_c_abi_test
+/tmp/kestrel_c_abi_test
+```
 
 ---
 
@@ -20,7 +218,7 @@ Security and reliability invariants are built into the wire format and state mac
 3. **Self-Certifying Identity & Persistent Anti-Replay:** Node IDs are 64-bit cryptographic hashes (`BLAKE2s-256`) of Ed25519 public keys. Persisted `(epoch, sliding-window)` tracking closes both cache-eviction and post-reboot replay windows.
 4. **Adversary-Resistant Routing & Zero Amplification:** Broadcasts never trigger unicast NAKs or error replies. Next-hop routes are learned exclusively from cryptographically authenticated frames using 16-bit neighbor handles, bounded static queues, role-separated SNR-weighted CSMA/CA, and 70/30 regional duty-cycle enforcement (`RFC-0004`).
 5. **Zero-Trust Companion, Storage, Bridge, & OTA Boundaries:** Companion transports require a `Noise_XX`/`Noise_IK` authenticated session. On-device state is persisted in filename-bound `KENC` v1 AEAD flash records. Remote admin is DM-only with 1-use hardware-TRNG challenges. IP/serial bridges forward opaque E2E ciphertext only when `ok_to_bridge` is set. OTA manifests require Ed25519 signatures, full-image BLAKE2s-256 digests, board-ID binding, and monotonic anti-rollback version floors (`RFC-0005`).
-6. **Memory Safety & Clean-Slate Portability:** `kestrel-core`, `kestrel-hal`, `kestrel-radio-sx126x`, and `kestrel-node` are `#![no_std]`, `#![forbid(unsafe_code)]`, and zero-heap on packet paths, with a tested C11 static library ABI (`kestrel-ffi`) for C/C++/ESP-IDF/Zephyr integration.
+6. **Memory Safety & Clean-Slate Portability:** `kestrel-core`, `kestrel-hal`, `kestrel-radio-sx126x`, `kestrel-geotz`, and `kestrel-node` are `#![no_std]`, `#![forbid(unsafe_code)]`, and zero-heap on packet paths, with a tested C11 static library ABI (`kestrel-ffi`) for C/C++/ESP-IDF/Zephyr integration.
 
 ---
 
@@ -36,11 +234,11 @@ No single mesh protocol is optimal for every use case. Below is an honest engine
 | **DM Cryptography** | `Noise_IK` + symmetric/DH ratchet (**forward-secret + PCS**, 6-digit SAS) | Static X25519/Curve25519 PKC (no per-message forward secrecy) | Static X25519 ECDH shared secret (no per-message forward secrecy) | Ephemeral X25519 Links (forward-secret) + Ed25519 identity |
 | **Group Spoofing Defense** | **Mode A Ed25519-signed Sender Keys** (blocks intra-group spoofing) | Shared AES-CTR channel PSK (any channel holder can spoof any sender) | Shared channel key (no per-sender Ed25519 group signature) | Primarily point-to-point Links / LXMF & propagation nodes |
 | **Formal Crypto Verification** | **ProVerif 2.05 (5/5 queries in CI)** | None | None | Independent security audits (no formal ProVerif model in CI) |
-| **Bare-Metal MCU Footprint** | `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap core (~300 KB flash) | C++ firmware across 50+ MCUs | C++ firmware across ESP32/nRF52/RP2040 | Reference stack is Python/Linux (MCUs typically act as RNode TNCs or run minimal ports) |
+| **Bare-Metal MCU Footprint** | `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap core (~300–420 KB flash) | C++ firmware across 50+ MCUs | C++ firmware across ESP32/nRF52/RP2040 | Reference stack is Python/Linux (MCUs typically act as RNode TNCs or run minimal ports) |
 | **LoRa Payload Overhead** | **Higher on Mode A groups** (26 B header + 16 B tag + 64 B Ed25519 sig) | Low (compact header, no per-packet Ed25519 group sig) | Very low (compact header + path bytes, no group Ed25519 sig) | Medium (designed for 500 B MTU; efficient over RNode/multi-transport) |
 | **Transport Scope** | LoRa + Encrypted BLE Piconet (`RFC-0006`) + Serial/IP opaque bridge | LoRa + BLE/Wi-Fi companion + MQTT | LoRa + BLE/USB/Wi-Fi companion | **Broadest:** LoRa/RNode, Wi-Fi, TCP/UDP, I2P, packet radio, serial, multi-hop auto-routing |
-| **Ecosystem & Maturity** | **Early (`v0.1.0-rc1`)** — 3 validated boards, CLI + on-device UI | **Largest** — tens of thousands of nodes, iOS/Android/Web apps, ATAK/GPS/sensors | **Growing fast** — polished mobile/desktop apps, active repeater deployments | **Mature** — LXMF, NomadNet, Sideband, multi-year real-world deployments |
-| **License** | `Apache-2.0 OR MIT` | `GPL-3.0` | `MIT` (firmware/core; some companion apps proprietary) | `Reticulum License` (permissive MIT-style) |
+| **Ecosystem & Maturity** | **Early (`v0.1.0-rc1`)** — 7 validated boards, Kestrel Console Web SPA, CLI & on-device UI | **Largest** — tens of thousands of nodes, iOS/Android/Web apps, ATAK/GPS/sensors | **Growing fast** — polished mobile/desktop apps, active repeater deployments | **Mature** — LXMF, NomadNet, Sideband, multi-year real-world deployments |
+| **License** | `Apache-2.0 OR MIT` | `GPL-3.0` | `MIT` (firmware/core; some companion apps proprietary) | `Reticulum License` (permissive MIT-style with custom terms) |
 
 ---
 
@@ -55,9 +253,9 @@ No single mesh protocol is optimal for every use case. Below is an honest engine
 
 #### Where Kestrel is worse than Meshtastic
 - **Tiny installed base:** Meshtastic has tens of thousands of live nodes worldwide. If you turn on a Kestrel radio in a random city today, you will only hear other Kestrel nodes you or your team deployed.
-- **Early hardware & app ecosystem:** Kestrel currently ships validated firmware for 3 LilyGO boards (`T-Display-P4`, `T-Deck`, `T3-S3`) with on-device UI and a host CLI (`kestrel-cli`). Meshtastic supports 50+ boards, native iOS/Android/Web apps, map overlays, ATAK plugins, store-and-forward, canned messages, and rich sensor/telemetry modules out of the box.
+- **Early hardware & app ecosystem:** Kestrel currently ships validated firmware for 7 boards with on-device UIs, the Kestrel Console Web SPA, and `kestrel-cli`. Meshtastic supports 50+ boards, native iOS/Android apps, map overlays, ATAK plugins, store-and-forward, canned messages, and rich sensor/telemetry modules out of the box.
 - **Smaller per-frame group text capacity:** Mode A's 64-byte Ed25519 signature + 16-byte Poly1305 tag + 26-byte wire header consume 106 bytes per LoRa packet, leaving fewer bytes per single-frame group text than a symmetric-only PSK frame.
-- **Zero native compatibility with Meshtastic airframes:** By design (for both security and clean-slate IP provenance), Kestrel's core radio protocol cannot talk directly to Meshtastic radios on the same single SX1262 without a dedicated gateway node (see [Multi-Mesh Interop](#multi-mesh-interop-encrypted-ble-piconet--gateway-nodes)).
+- **Zero native compatibility with Meshtastic airframes:** By design (for both security and clean-slate IP provenance), Kestrel's core radio protocol cannot talk directly to Meshtastic radios on the same single SX1262 without a dedicated gateway node (see [Pathway 5](#pathway-5-multi-mesh-gateway--selective-bridging-rfc-0006)).
 
 ---
 
@@ -67,12 +265,12 @@ No single mesh protocol is optimal for every use case. Below is an honest engine
 - **Forward secrecy & post-compromise security (PCS):** MeshCore DMs derive a static ECDH shared secret between two node keys; if a node's static key is ever extracted, past recorded RF traffic can be decrypted. Kestrel's `Noise_IK` + symmetric/DH ratchet protects past messages (FS) and heals after ephemeral compromise (PCS).
 - **Authenticated group sender keys & revocation:** Kestrel Mode A signs group traffic per sender with Ed25519 and distributes/rotates per-sender keys over forward-secret DMs, allowing clean member revocation without trusting all group holders not to spoof one another.
 - **Formally verified & memory-safe core:** Kestrel's core crypto protocol is machine-checked in ProVerif 2.05 in CI, and the entire core/radio/node stack is `#![forbid(unsafe_code)]` Rust with encrypted `KENC` flash persistence and Ed25519 anti-rollback OTA.
-- **Fully open end-to-end stack:** Core protocol, firmware, CLI, C11 FFI, and specs are all permissively dual-licensed (`Apache-2.0 OR MIT`).
+- **Fully open end-to-end stack:** Core protocol, firmware, Kestrel Console Web SPA, CLI, C11 FFI, and specs are all permissively dual-licensed (`Apache-2.0 OR MIT`).
 
 #### Where Kestrel is worse than MeshCore
 - **Community, apps, & turnkey infrastructure:** MeshCore already has polished mobile and desktop apps, an active user community, and widely deployed dedicated repeater and room-server networks.
 - **Simpler, lower-overhead multi-hop repeater routing:** MeshCore's explicit path-recorded repeater forwarding is straightforward, battle-tested across long multi-hop chains, and carries less cryptographic overhead per packet than Kestrel's Ed25519-authenticated Mode A groups.
-- **Broad board availability today:** MeshCore ships prebuilt firmware images for a wide range of Heltec, RAK, LilyGO, and SenseCAP boards, whereas Kestrel is still expanding its board-support packages beyond our initial ESP32-P4 and ESP32-S3 hardware bench.
+- **Broad board availability today:** MeshCore ships prebuilt firmware images for a wide range of Heltec, RAK, LilyGO, and SenseCAP boards, whereas Kestrel currently ships 7 board-support packages and is actively expanding.
 
 ---
 
@@ -82,10 +280,10 @@ No single mesh protocol is optimal for every use case. Below is an honest engine
 Reticulum and Kestrel share a strong security-first philosophy (cryptographic self-certifying identities, zero central authority, no unauthenticated trust assumptions), **but they operate at different layers and target different hardware constraints**:
 
 - **Reticulum** is a **general-purpose cryptographic networking stack** (closer in scope to a zero-trust replacement for IP/TCP + routing across heterogeneous links) that excels when connecting LoRa/RNode, Wi-Fi, Ethernet, I2P, packet radio, and serial links into a unified internetwork with LXMF store-and-forward messaging.
-- **Kestrel** is a **purpose-built, bare-metal `#![no_std]` handheld mesh stack** designed from scratch to run the entire protocol, forward-secret DMs, Ed25519-authenticated LoRa multicast groups, routing, encrypted flash storage, and interactive touchscreen/keyboard UI directly inside a single low-power microcontroller with zero heap allocation and no companion Linux/Python host.
+- **Kestrel** is a **purpose-built, bare-metal `#![no_std]` handheld mesh stack** designed from scratch to run the entire protocol, forward-secret DMs, Ed25519-authenticated LoRa multicast groups, routing, encrypted flash storage, offline Geo-TZ, and interactive AMOLED/TFT/E-Paper/OLED UI directly inside a single low-power microcontroller with zero heap allocation and no companion Linux/Python host.
 
 #### Where Kestrel is better than Reticulum (in its niche)
-- **True zero-heap bare-metal MCU execution:** The complete Kestrel stack — crypto, Noise DMs, Mode A groups, routing, `KENC` flash persistence, and display UI — runs standalone on bare-metal ESP32-S3/ESP32-P4 (and cross-checks on `nRF52840`/`nRF54L`/`STM32WL`/`RP2350`) with no Python runtime, OS, or tethered phone/SBC required.
+- **True zero-heap bare-metal MCU execution:** The complete Kestrel stack runs standalone on bare-metal ESP32-P4, ESP32-S3, and nRF52840 (and cross-checks on `nRF54L`/`STM32WL`/`RP2350`) with no Python runtime, OS, or tethered phone/SBC required.
 - **LoRa-native airtime & MAC tightness:** Kestrel's fixed 26-byte wire header, 16-bit neighbor handles, SNR-weighted CSMA/CA, `Client`-only duplicate relay cancellation, and 70/30 regional duty-cycle enforcement are tuned specifically for 255-byte half-duplex LoRa frames.
 - **Native LoRa multicast groups with sender authentication:** Kestrel provides first-class Mode A Ed25519-signed Sender Key group chats directly over LoRa broadcast frames, whereas Reticulum focuses primarily on unicast cryptographic Links and LXMF propagation nodes.
 
@@ -96,29 +294,21 @@ Reticulum and Kestrel share a strong security-first philosophy (cryptographic se
 
 ---
 
-### Multi-Mesh Interop: Encrypted BLE Piconet & Gateway Nodes (`RFC-0006`)
-
-A single SX1262 LoRa transceiver cannot listen simultaneously across different center frequencies, bandwidths, spreading factors, and sync words. Rather than compromising Kestrel's security or bloating `kestrel-core` with third-party wire formats, **`RFC-0006`** defines a clean multi-radio architecture:
-
-1. **Encrypted Kestrel-over-BLE Piconet:** Kestrel devices communicate locally over BLE GATT using Kestrel's own `Noise_IK` / Mode A encryption above the BLE layer — enabling zero-LoRa-airtime local chatter and multi-node personal area networks.
-2. **Dedicated Multi-Radio Gateway Nodes:** Your primary handheld (e.g., `T-Display-P4` or `T-Deck`) always speaks pure Kestrel, while companion SX1262 nodes on your encrypted BLE piconet act as dedicated RF gateways to other networks (Meshtastic, MeshCore, Reticulum, etc.) via out-of-tree cross-platform adapters (such as `meshy`).
-3. **Selective Policy-Gated Bridging with Non-Downgrade Guarantees:** Opt-in bridge rules selectively forward messages across networks while carrying explicit **provenance and trust-tier tags** inside `GatewayEnvelope` (`app_port = 6`) so bridged frames from weaker networks are clearly labeled on-device and can never masquerade as native Kestrel Ed25519/`Noise_IK`-verified messages.
-
-See [RFC-0006: Encrypted BLE Piconet, Multi-Radio Gateways, and Selective Bridging](rfcs/RFC-0006-ble-piconet-and-gateway-bridging.md) for the complete wire, framing, and security specification.
-
----
-
 ## Hardware Validation & Supported Silicon
 
 All core crates are CI-verified `#![no_std]` across `thumbv7em-none-eabihf` (`nRF52840`/`STM32WL`), `thumbv8m.main-none-eabihf` (`nRF54L`/`RP2350`), `riscv32imac-unknown-none-elf`, and `riscv32imafc-unknown-none-elf` (`ESP32-P4`).
 
-Live over-the-air hardware validation (`v0.1.0-rc1`) runs continuously across three physical SX1262 boards (detailed in [docs/HARDWARE_VALIDATION.md](docs/HARDWARE_VALIDATION.md) and [firmware/README.md](firmware/README.md)):
+Live over-the-air hardware validation runs across **7 physical SX1262 boards** (detailed in [docs/HARDWARE_VALIDATION.md](docs/HARDWARE_VALIDATION.md) and [firmware/README.md](firmware/README.md)):
 
 | Board | Silicon | Radio | UI / Peripherals | Verified Capabilities |
 |---|---|---|---|---|
-| **LilyGO T-Display-P4 V1** | ESP32-P4 (RISC-V rev v1.0 ECO2) | SX1262 (915 MHz) | RM69A10 `568×1232` MIPI-DSI AMOLED + GT9895 touch + XL9535 | 720 Mbps zero-underrun DSI, 3-page touch UI (`DASH`/`CHAT`/`PEERS`), `KENC` flash persistence, DM pairing, `[PIN]` badges, `fb_snap` |
-| **LilyGO T-Deck** | ESP32-S3 (Xtensa LX7, native BLE 5.0) | SX1262 (915 MHz) | ST7789V `320×240` TFT + I2C keyboard + Hall-effect trackball | `RouterBackbone` 2-hop relay, live Group/DM compose bar, `Noise_XX` USB companion, `OpaqueBridge`, on-device OTA verification, `fb_snap` |
-| **LilyGO TLora T3-S3 V1.x** | ESP32-S3 (Xtensa LX7, native BLE 5.0) | SX1262 (915 MHz) | SSD1306 `128×64` 140 Hz OLED + status LED | `Client` node, persisted `AdminController` + monotonic OTA floor, remote 2-hop admin & HW-TRNG key rotation, `fb_snap` |
+| **LilyGO T-Display-P4 V1** | ESP32-P4 (RISC-V) | SX1262 (915 MHz) | RM69A10 `568×1232` MIPI-DSI AMOLED + GT9895 touch + XL9535 | 5-page touch UI (`DASH`/`CHAT`/`PEER`/`GW`/`RF`), Dark/Light themes, interactive `BLE:UP` pill, `KENC` flash, Geo-TZ, `fb_snap` |
+| **LilyGO T-Deck** | ESP32-S3 (Xtensa, BLE 5.0) | SX1262 (915 MHz) | ST7789V `320×240` TFT + I2C keyboard + trackball | `RouterBackbone` relay, Dark/Light themes, live Group/DM compose bar, `Noise_XX` companion, `OpaqueBridge`, OTA verify, `fb_snap` |
+| **LilyGO T5-S3 4.7" E-Paper Pro** | ESP32-S3 (Xtensa, BLE 5.0) | SX1262 (915 MHz) | `ED047TC1` `960×540` parallel E-Paper (`I8080` DMA) + `PCA9535` + `TPS65185` | `RouterBackbone`, 5-page paper-white E-Paper UI, auto HV power-down, BLE 5.0 Central, `KENC` flash, Geo-TZ, `fb_snap` |
+| **Seeed XIAO ESP32-S3** | ESP32-S3 (Xtensa, BLE 5.0) | Wio-SX1262 (`RF_SW=GPIO38`) | Expansion Board `128×64` SSD1306 OLED + UserBtn + LED | `Client` node, 3-page OLED UI, BLE 5.0 Central, `Noise_XX` companion pairing, DM/SKD/rekey/admin, Geo-TZ, `fb_snap` |
+| **LilyGO TLora T3-S3 V1.x** | ESP32-S3 (Xtensa, BLE 5.0) | SX1262 (915 MHz) | `128×64` 140 Hz SSD1306 OLED + status LED | `Client` node, BLE 5.0 Piconet peripheral, persisted `AdminController` + OTA floor, remote admin & rekey, `fb_snap` |
+| **LilyGO T-Echo v1** | nRF52840 (Cortex-M4F) | SX1262 (915 MHz) | `200×200` SSD1681 E-Paper + frontlight + L76K GPS + touch + RGB LED | Non-blocking E-Paper UI, GPS NMEA -> `kestrel-geotz`, USB-CDC + 1200-baud auto-DFU, `KENC` NVMC flash, `fb_snap` |
+| **LilyGO T-Echo Lite** | nRF52840 (Cortex-M4F) | AcSiP S62F SX1262 (`VC1/VC2`) | `176×192` SSD1681 E-Paper + UserBtn + LEDs | Non-blocking E-Paper UI, live 6-node mesh discovery & Mode A RX/TX, USB-CDC + 1200-baud auto-DFU, `KENC` NVMC flash, `fb_snap` |
 
 ---
 
@@ -129,7 +319,7 @@ kestrel/
 ├── CHARTER.md                         # Project governance, scope, and architectural axioms
 ├── PROVENANCE.md                      # Clean-slate IP provenance and contributor rules
 ├── CHANGELOG.md                       # Release history (v0.1.0-rc1)
-├── Cargo.toml                         # Rust workspace (7 crates, zero-heap no_std core)
+├── Cargo.toml                         # Rust workspace (9 crates, zero-heap no_std core)
 ├── deny.toml                          # cargo-deny license & advisory gate
 ├── rfcs/
 │   ├── RFC-0001-threat-model.md       # Adversary taxonomy (A1–A7) and security goals
@@ -142,53 +332,32 @@ kestrel/
 │   ├── kestrel-core/                  # #![no_std], #![forbid(unsafe_code)] wire, crypto, router, admin, OTA
 │   ├── kestrel-hal/                   # #![no_std] Radio, Clock, Rng, Storage, OtaFlash traits
 │   ├── kestrel-hal-std/               # Linux/POSIX HAL implementation
-│   ├── kestrel-radio-sx126x/          # #![no_std] Semtech SX1262 driver
+│   ├── kestrel-radio-sx126x/          # #![no_std] Semtech SX1262 driver + adaptive RX deafness watchdog
+│   ├── kestrel-geotz/                 # #![no_std] offline geographic timezone & DST resolver
 │   ├── kestrel-node/                  # #![no_std] full node state machine, ReliableDmQueue, KENC boot
+│   ├── kestrel-gateway-meshy/         # Optional RFC-0006 Rust <-> C++ meshy multi-protocol gateway adapter
 │   ├── kestrel-ffi/                   # C11 static library + kestrel.h + compiled ABI test suite
-│   └── kestrel-cli/                   # Noise_XX companion chat, OTA signing, opaque bridge, monitor
+│   └── kestrel-cli/                   # Kestrel Console web server, Noise_XX chat, OTA, bridge, monitor
 ├── firmware/
-│   ├── kestrel-bench-app/             # Shared #![no_std] firmware app, KENC NOR flash, CLI/bridge
-│   ├── esp32p4/                       # LilyGO T-Display-P4 V1 firmware (RISC-V)
-│   └── esp32s3/                       # LilyGO T-Deck & T3-S3 V1.x firmware (Xtensa)
+│   ├── kestrel-bench-app/             # Shared #![no_std] firmware engine, KENC NOR flash, CLI/bridge
+│   ├── esp32p4/                       # LilyGO T-Display-P4 V1 firmware (RISC-V + MIPI-DSI AMOLED)
+│   ├── esp32s3/                       # LilyGO T-Deck, T3-S3, T5-S3 4.7" E-Paper Pro & Seeed XIAO-S3
+│   └── nrf52840/                      # LilyGO T-Echo v1 & T-Echo Lite (Embassy USB-CDC + SSD1681 + GPS)
+├── web/                               # Kestrel Console SPA (Web Serial + Web Bluetooth KS-BLE-1)
+├── tools/
+│   ├── flash.sh                       # One-command build & flash helper for all 7 boards
+│   └── nrf52_dfu.py                   # Zero-dependency Nordic Legacy Serial DFU & UF2 generator
 ├── formal/
 │   ├── kestrel_v1.pv                  # ProVerif 2.05 model: Noise_IK secrecy, auth, FS
 │   ├── kestrel_pcs.pv                 # ProVerif 2.05 model: Post-Compromise Security (PCS)
 │   └── kestrel_group_a3.pv            # ProVerif 2.05 model: Mode A A3 unforgeability
 ├── docs/
-│   └── HARDWARE_VALIDATION.md         # Complete multi-board RF & display bring-up record
+│   ├── HARDWARE_VALIDATION.md         # Complete multi-board RF & display bring-up record
+│   └── images/                        # Kestrel Console & lossless on-device fb_snap screenshots
 └── tests/
-    ├── verify_vectors.py              # 56 independent Python cryptographic test vectors
-    └── tamper_sweep.py                # 101 bit-flip & header/tag mutation rejection checks
+    ├── verify_vectors.py              # 60 independent Python cryptographic test vectors (9 suites)
+    └── tamper_sweep.py                # 104 bit-flip & header/tag mutation rejection checks
 ```
-
----
-
-## Quickstart & Verification
-
-```bash
-# 1. Build & run the full Rust workspace test suite + strict clippy
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-
-# 2. Verify independent Python reference vectors (56 checks) & tamper sweep (101 mutations)
-python3 tests/verify_vectors.py
-python3 tests/tamper_sweep.py
-
-# 3. Build & execute the C11 FFI ABI integration suite
-cargo build -p kestrel-ffi --release
-cc -std=c11 -Wall -Wextra -Werror \
-  -Icrates/kestrel-ffi/include \
-  crates/kestrel-ffi/tests/c_abi_test.c \
-  target/release/libkestrel_ffi.a \
-  -lpthread -ldl -lm -o /tmp/kestrel_c_abi_test
-/tmp/kestrel_c_abi_test
-
-# 4. Run kestrel-cli (Noise_XX companion chat, OTA signing, opaque bridge, multi-board monitor)
-cargo run -p kestrel-cli -- --help
-```
-
-For flashing instructions on **T-Display-P4**, **T-Deck**, and **T3-S3**, see [firmware/README.md](firmware/README.md).
 
 ---
 
@@ -197,6 +366,7 @@ For flashing instructions on **T-Display-P4**, **T-Deck**, and **T3-S3**, see [f
 - [CHARTER.md](CHARTER.md) — Project mission, architectural invariants, and governance.
 - [PROVENANCE.md](PROVENANCE.md) — Clean-slate originality policy and allowed reference standards.
 - [CHANGELOG.md](CHANGELOG.md) — Release history (`v0.1.0-rc1`).
+- [firmware/README.md](firmware/README.md) — Detailed per-board build/flash commands and serial CLI reference.
 - [docs/HARDWARE_VALIDATION.md](docs/HARDWARE_VALIDATION.md) — Multi-board RF, display, and protocol hardware validation report.
 - [RFC-0001: Threat Model & Security Goals](rfcs/RFC-0001-threat-model.md)
 - [RFC-0002: Wire Framing, Deterministic CBOR & AEAD Envelope](rfcs/RFC-0002-wire-format.md)
