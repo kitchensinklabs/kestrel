@@ -16,9 +16,9 @@ use core::fmt::{self, Write};
 use kestrel_core::cbor::{CborReader, CborWriter};
 use kestrel_core::crypto::{hkdf_expand_32, NodeIdentity};
 use kestrel_core::gateway::{
-    net_family, GatewayDir, GatewayEnvelope, GatewayPayloadKind, TrustTier,
-    MAX_GATEWAY_PAYLOAD_LEN, MAX_NET_TAG_LEN, MAX_ORIGIN_ADDR_LEN, MAX_ORIGIN_LABEL_LEN,
-    MAX_ORIGIN_MSG_ID_LEN,
+    net_family, BridgePolicyRule, GatewayDir, GatewayEnvelope, GatewayPayloadKind, TrustTier,
+    MAX_BRIDGE_RULES, MAX_GATEWAY_PAYLOAD_LEN, MAX_NET_TAG_LEN, MAX_ORIGIN_ADDR_LEN,
+    MAX_ORIGIN_LABEL_LEN, MAX_ORIGIN_MSG_ID_LEN,
 };
 use kestrel_core::group::{GroupChannel, GroupMode};
 use kestrel_core::noise::NoiseHandshake;
@@ -26,6 +26,7 @@ use kestrel_core::ota::{verify_ota_manifest, MAX_OTA_MANIFEST_LEN};
 use kestrel_core::piconet::PiconetInfoRecord;
 use kestrel_core::routing::{NodeRole, RelaySeenRing};
 use kestrel_core::wire::{FrameHeader, FrameType, HEADER_LEN, LORA_MAX_FRAME_LEN};
+use kestrel_geotz::{format_utc_offset, GeoTzResolver};
 use kestrel_hal::{CryptoRng, LoRaConfig, MonotonicClock, PacketRadio, RadioError, StorageError};
 use kestrel_node::admin::{
     encode_admin_command, AdminCommand, AdminController, AuthorizedAdminAction, APP_PORT_ADMIN,
@@ -43,6 +44,100 @@ use crate::storage::{EphemeralStorage, PersistentStorage};
 const IDENTITY_STORAGE_KEY: &str = "identity.bin";
 const ROLE_STORAGE_KEY: &str = "role.bin";
 const COMPANION_CLIENT_STORAGE_KEY: &str = "companion_pub.bin";
+const UI_PREFS_STORAGE_KEY: &str = "ui_prefs.bin";
+
+/// Total number of on-device UI pages (`0=DASH, 1=CHAT, 2=PEERS, 3=BRIDGE, 4=RADIO`).
+pub const UI_PAGE_COUNT: u8 = 5;
+
+/// User-selectable color theme for color AMOLED/TFT device displays & companion UIs.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiTheme {
+    /// Obsidian high-contrast dark theme (ideal for AMOLED & low-light use).
+    Dark = 0,
+    /// Daylight high-contrast light theme (ideal for outdoor sunlight readability).
+    Light = 1,
+}
+
+impl UiTheme {
+    /// Short uppercase label for display headers and status bars.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "DARK",
+            Self::Light => "LIGHT",
+        }
+    }
+
+    /// Lowercase wire/JSON label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+}
+
+/// On-device chat feed filter (`ALL` / `KS` / `EXT` / `BLE`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatFilter {
+    /// Show all messages across native Kestrel, external gateways, and BLE piconet.
+    All = 0,
+    /// Show native Kestrel messages only (`src_net_family == 0`).
+    Kestrel = 1,
+    /// Show external bridged gateway messages only (`src_net_family != 0`).
+    External = 2,
+    /// Show messages received/sent over the BLE piconet only.
+    Ble = 3,
+}
+
+impl ChatFilter {
+    /// Short uppercase pill label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "ALL",
+            Self::Kestrel => "KS",
+            Self::External => "EXT",
+            Self::Ble => "BLE",
+        }
+    }
+
+    /// Lowercase wire/JSON label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Kestrel => "ks",
+            Self::External => "ext",
+            Self::Ble => "ble",
+        }
+    }
+
+    /// Next filter in cycle (`ALL -> KS -> EXT -> BLE -> ALL`).
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::All => Self::Kestrel,
+            Self::Kestrel => Self::External,
+            Self::External => Self::Ble,
+            Self::Ble => Self::All,
+        }
+    }
+
+    /// Whether a [`ChatEntry`] passes this filter.
+    #[must_use]
+    pub const fn matches(self, entry: &ChatEntry) -> bool {
+        match self {
+            Self::All => true,
+            Self::Kestrel => entry.src_net_family == net_family::KESTREL,
+            Self::External => entry.src_net_family != net_family::KESTREL,
+            Self::Ble => entry.via_ble,
+        }
+    }
+}
 
 /// Default US 915 MHz bench LoRa configuration (safe low bench TX power).
 pub const BENCH_LORA_CONFIG: LoRaConfig = LoRaConfig {
@@ -83,15 +178,35 @@ pub trait StatusLed {
     fn set(&mut self, on: bool);
 }
 
-/// Single compact chat/event history entry for multi-page device UIs.
+/// Single compact chat/event history entry with full mesh provenance & link metadata.
 #[derive(Clone, Copy)]
 pub struct ChatEntry {
-    /// 4-byte ASCII badge (e.g. `b"GRP "`, `b"DM  "`, `b"TX  "`, `b"SKD "`).
+    /// 4-byte ASCII badge (e.g. `b"KS  "`, `b"DM  "`, `b"TX  "`, `b"DM> "`, `b"GW+ "`, `b"GW~ "`, `b"GW! "`).
     pub tag: [u8; 4],
+    /// Origin network family (`0 = Kestrel`, `1 = EXT_LORA_PSK`, `2 = EXT_LORA_REPEATER`, etc.).
+    pub src_net_family: u8,
+    /// Short origin network tag (`"KS"`, `"LORA-PSK"`, `"LORA-RPT"`, etc.).
+    pub src_net_tag: [u8; 8],
+    /// Valid byte count in `src_net_tag`.
+    pub src_net_tag_len: u8,
+    /// RFC-0006 trust tier (`0 = Native *`, `1 = Signed +`, `2 = Shared ~`, `3 = Unauth !`).
+    pub trust_tier: u8,
+    /// `true` if carried over BLE piconet, `false` if LoRa RF.
+    pub via_ble: bool,
+    /// Hop count observed on reception (`0` for direct/TX).
+    pub hops: u8,
+    /// Last signal RSSI in dBm (`0` for local TX).
+    pub rssi: i16,
+    /// Last signal SNR * 10 (`0` for local TX / BLE).
+    pub snr_tenths: i16,
+    /// Delivery state (`0 = RX`, `1 = TX sent`, `2 = authenticated ACK_RECEIPT verified`).
+    pub ack_state: u8,
+    /// Optional local wall-clock `(hour, minute)` resolved via `kestrel-geotz`.
+    pub local_hhmm: Option<(u8, u8)>,
     /// 4-char uppercase hex short-ID of sender (or `b"SELF"`).
     pub src_short: [u8; 4],
-    /// Message text payload (`28` ASCII bytes).
-    pub text: [u8; 28],
+    /// Message text payload (`32` ASCII bytes).
+    pub text: [u8; 32],
     /// Valid byte count in `text`.
     pub text_len: usize,
 }
@@ -101,11 +216,109 @@ impl ChatEntry {
     pub const fn empty() -> Self {
         Self {
             tag: *b"    ",
+            src_net_family: net_family::KESTREL,
+            src_net_tag: *b"KS      ",
+            src_net_tag_len: 2,
+            trust_tier: 0,
+            via_ble: false,
+            hops: 0,
+            rssi: 0,
+            snr_tenths: 0,
+            ack_state: 0,
+            local_hhmm: None,
             src_short: *b"    ",
-            text: [0u8; 28],
+            text: [0u8; 32],
             text_len: 0,
         }
     }
+
+    /// Borrow `src_net_tag` as a `&str`.
+    #[must_use]
+    pub fn net_tag_str(&self) -> &str {
+        core::str::from_utf8(
+            self.src_net_tag
+                .get(..usize::from(self.src_net_tag_len))
+                .unwrap_or(&[]),
+        )
+        .unwrap_or("KS")
+    }
+}
+
+/// Compact summary of an installed RFC-0006 `BridgePolicyRule` for on-device display.
+#[derive(Clone, Copy)]
+pub struct BridgeRuleSummary {
+    /// Rule ID (`0..=7`).
+    pub rule_id: u8,
+    /// Active flag.
+    pub enabled: bool,
+    /// Source network family (`0..=4`).
+    pub src_fam: u8,
+    /// Destination network family (`0..=4`).
+    pub dst_fam: u8,
+    /// Short source tag.
+    pub src_tag: [u8; 8],
+    /// Active byte count in `src_tag`.
+    pub src_tag_len: u8,
+    /// Short destination tag.
+    pub dst_tag: [u8; 8],
+    /// Active byte count in `dst_tag`.
+    pub dst_tag_len: u8,
+    /// Maximum trust tier (`1..=3`).
+    pub max_trust_tier: u8,
+    /// Maximum rate in msgs/min.
+    pub max_msgs_per_min: u16,
+}
+
+impl BridgeRuleSummary {
+    /// Empty placeholder rule slot.
+    pub const fn empty() -> Self {
+        Self {
+            rule_id: 0,
+            enabled: false,
+            src_fam: 0,
+            dst_fam: 0,
+            src_tag: [0u8; 8],
+            src_tag_len: 0,
+            dst_tag: [0u8; 8],
+            dst_tag_len: 0,
+            max_trust_tier: 3,
+            max_msgs_per_min: 0,
+        }
+    }
+}
+
+/// Compact SX1262 continuous-RX watchdog telemetry snapshot for on-device display.
+#[derive(Clone, Copy, Default)]
+pub struct WatchdogDisplayStats {
+    /// Quietest steady noise floor in half-dB (`-184` = `-92.0 dBm`), if measured.
+    pub baseline_half_db: Option<i16>,
+    /// Most recent instantaneous RSSI in half-dB, if measured.
+    pub inst_rssi_half_db: Option<i16>,
+    /// Floor-lockup restarts.
+    pub restarts_floor: u32,
+    /// Preamble-stall restarts.
+    pub restarts_preamble: u32,
+    /// Cumulative milliseconds spent deaf before restart.
+    pub deaf_ms: u32,
+}
+
+/// Compact embedded `kestrel-geotz` local clock & timezone summary for on-device display.
+#[derive(Clone, Copy, Default)]
+pub struct GeoTzDisplayState {
+    /// Whether geographic coordinates are known (GPS or companion/SPA sync).
+    pub has_coords: bool,
+    /// Latitude in `1e-5` degrees.
+    pub lat_e5: i32,
+    /// Longitude in `1e-5` degrees.
+    pub lon_e5: i32,
+    /// Resolved UTC offset in minutes (e.g. `-480` for UTC-8).
+    pub offset_min: i16,
+    /// Whether daylight-saving time is currently active.
+    pub dst_active: bool,
+    /// Whether manual timezone override is active.
+    pub manual: bool,
+    /// Local wall-clock `(hour, minute)` when UTC time is anchored.
+    pub local_hhmm: Option<(u8, u8)>,
 }
 
 /// Compact verified peer summary for multi-page `PEERS` screen.
@@ -125,6 +338,8 @@ pub struct PeerSummary {
     pub dm_ready: bool,
     /// 6-digit `Noise_IK` SAS code for this peer when `dm_ready == true`.
     pub dm_sas: Option<u32>,
+    /// `true` if this peer is currently directly connected over BLE piconet (`RFC-0006`).
+    pub via_ble: bool,
 }
 
 impl PeerSummary {
@@ -138,8 +353,23 @@ impl PeerSummary {
             pinned: false,
             dm_ready: false,
             dm_sas: None,
+            via_ble: false,
         }
     }
+}
+
+/// Compact BLE piconet transport status for on-device status pills.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BleLinkUiState {
+    /// BLE transport inactive or unavailable.
+    Idle = 0,
+    /// Actively scanning for Kestrel `KS-BLE-1` piconet peers.
+    Scanning = 1,
+    /// Initiating GATT connection and reading `KS_PICONET_INFO`.
+    Connecting = 2,
+    /// At least one encrypted `KS-BLE-1` piconet link is up.
+    Connected = 3,
 }
 
 /// Snapshot of live Kestrel node state pushed to attached OLED/TFT displays.
@@ -191,11 +421,15 @@ pub struct DisplayState {
     pub compose_len: usize,
     /// Current display brightness percentage (`1..=100`, used by AMOLED/touch UIs).
     pub brightness_pct: u8,
-    /// Active UI page (`0 = DASH`, `1 = CHAT`, `2 = PEERS`).
+    /// User-selected visual color theme (`Dark` or `Light`).
+    pub theme: UiTheme,
+    /// Active UI page (`0=DASH, 1=CHAT, 2=PEERS, 3=BRIDGE, 4=RADIO`).
     pub ui_page: u8,
-    /// Rolling 4-entry chat/event log (newest last).
-    pub chat_log: [ChatEntry; 4],
-    /// Valid entries in `chat_log` (`0..=4`).
+    /// Active on-device chat filter (`All`, `Kestrel`, `External`, `Ble`).
+    pub chat_filter: ChatFilter,
+    /// Rolling 6-entry chat/event log (newest last).
+    pub chat_log: [ChatEntry; 6],
+    /// Valid entries in `chat_log` (`0..=6`).
     pub chat_count: usize,
     /// Snapshot of verified peers from `KeyStore` (`0..=6`).
     pub peer_list: [PeerSummary; 6],
@@ -213,10 +447,30 @@ pub struct DisplayState {
     pub selected_peer_sas: Option<u32>,
     /// `true` when at least one encrypted BLE piconet peer is connected (`RFC-0006`).
     pub ble_connected: bool,
+    /// Fine-grained BLE transport state (`Idle`, `Scanning`, `Connecting`, `Connected`).
+    pub ble_ui_state: BleLinkUiState,
     /// Total Kestrel frames received over BLE piconet (`RFC-0006`).
     pub ble_rx_count: u32,
     /// Total Kestrel frames transmitted over BLE piconet (`RFC-0006`).
     pub ble_tx_count: u32,
+    /// Whether RFC-0006 selective cross-mesh bridge master switch is enabled.
+    pub gw_bridge_master: bool,
+    /// Whether RFC-0005 opaque bridge uplink is enabled.
+    pub opaque_bridge_enabled: bool,
+    /// Count of installed selective bridge rules (`0..=8`).
+    pub gw_rule_count: u8,
+    /// Up to 4 installed bridge rules for on-device display.
+    pub gw_rules: [BridgeRuleSummary; 4],
+    /// Total frames approved by selective bridge policy.
+    pub gw_allow_count: u32,
+    /// Total frames denied by selective bridge policy.
+    pub gw_drop_count: u32,
+    /// SX1262 continuous-RX deafness watchdog telemetry.
+    pub watchdog: WatchdogDisplayStats,
+    /// Embedded `kestrel-geotz` local clock & timezone state.
+    pub geotz: GeoTzDisplayState,
+    /// TX power in dBm.
+    pub tx_power_dbm: i8,
 }
 
 /// Optional board display sink (OLED or TFT).
@@ -329,10 +583,14 @@ pub struct BenchApp<
     compose: [u8; 32],
     compose_len: usize,
     brightness_pct: u8,
+    ui_theme: UiTheme,
     ui_page: u8,
+    chat_filter: ChatFilter,
     selected_peer: Option<[u8; 8]>,
-    chat_log: [ChatEntry; 4],
+    chat_log: [ChatEntry; 6],
     chat_count: usize,
+    geotz: GeoTzResolver,
+    last_clock_minute: Option<u8>,
     last_hs_src: [u8; 8],
     last_hs_epoch: u16,
     last_hs_seq: u32,
@@ -342,6 +600,7 @@ pub struct BenchApp<
     bridge: OpaqueBridge<8>,
     bridge_enabled: bool,
     piconet: PiconetManager,
+    ble_ui_state: BleLinkUiState,
     ble_tx_queue: [BlePendingTx; 4],
     ble_rx_count: u32,
     ble_tx_count: u32,
@@ -640,6 +899,32 @@ impl<
             let _ = piconet.load_policy(&storage);
         }
 
+        // Load persisted UI preferences (`ui_prefs.bin`: [theme, flags, tz_min_le(2), lat_e5_le(4), lon_e5_le(4)] = 12 B)
+        let mut ui_theme = UiTheme::Dark;
+        let mut geotz = GeoTzResolver::new();
+        if storage_ok {
+            let mut pbuf = [0u8; 12];
+            if storage.read(UI_PREFS_STORAGE_KEY, &mut pbuf) == Ok(12) {
+                if pbuf[0] == 1 {
+                    ui_theme = UiTheme::Light;
+                }
+                let flags = pbuf[1];
+                if (flags & 0x02) != 0 {
+                    let lat_e5 = i32::from_le_bytes([pbuf[4], pbuf[5], pbuf[6], pbuf[7]]);
+                    let lon_e5 = i32::from_le_bytes([pbuf[8], pbuf[9], pbuf[10], pbuf[11]]);
+                    let _ = geotz.set_coords(
+                        f64::from(lat_e5) / 100_000.0,
+                        f64::from(lon_e5) / 100_000.0,
+                        boot_ms,
+                    );
+                }
+                if (flags & 0x01) != 0 {
+                    let tz_min = i16::from_le_bytes([pbuf[2], pbuf[3]]);
+                    geotz.set_manual_offset(tz_min);
+                }
+            }
+        }
+
         let mut app = Self {
             board_name,
             radio,
@@ -673,10 +958,14 @@ impl<
             compose: [0u8; 32],
             compose_len: 0,
             brightness_pct: 100,
+            ui_theme,
             ui_page: 0,
+            chat_filter: ChatFilter::All,
             selected_peer: None,
-            chat_log: [ChatEntry::empty(); 4],
+            chat_log: [ChatEntry::empty(); 6],
             chat_count: 0,
+            geotz,
+            last_clock_minute: None,
             last_hs_src: [0u8; 8],
             last_hs_epoch: 0,
             last_hs_seq: 0,
@@ -686,6 +975,7 @@ impl<
             bridge: OpaqueBridge::new(DEFAULT_BRIDGE_MAX_HOPS, 32, 10_000),
             bridge_enabled: false,
             piconet,
+            ble_ui_state: BleLinkUiState::Idle,
             ble_tx_queue: [BlePendingTx::empty(); 4],
             ble_rx_count: 0,
             ble_tx_count: 0,
@@ -723,11 +1013,88 @@ impl<
         self.display_dirty = true;
     }
 
+    fn save_ui_prefs(&mut self) -> bool {
+        if !self.storage_ok {
+            return false;
+        }
+        let mut pbuf = [0u8; 12];
+        pbuf[0] = self.ui_theme as u8;
+        let mut flags = 0u8;
+        if self.geotz.is_manual() {
+            flags |= 0x01;
+            let tz_le = self.geotz.current_tz().total_offset_min.to_le_bytes();
+            pbuf[2] = tz_le[0];
+            pbuf[3] = tz_le[1];
+        }
+        if let Some((lat_e5, lon_e5)) = self.geotz.coords_e5() {
+            flags |= 0x02;
+            let lat_b = lat_e5.to_le_bytes();
+            let lon_b = lon_e5.to_le_bytes();
+            pbuf[4..8].copy_from_slice(&lat_b);
+            pbuf[8..12].copy_from_slice(&lon_b);
+        }
+        pbuf[1] = flags;
+        self.storage.write(UI_PREFS_STORAGE_KEY, &pbuf).is_ok()
+    }
+
     fn push_chat(&mut self, tag: [u8; 4], src_short: [u8; 4], text: &str) {
+        let via_ble = matches!(&tag, b"BLE " | b"BTX " | b"BDM " | b"BDM>");
+        let is_tx = matches!(&tag, b"TX  " | b"DM> " | b"BTX " | b"BDM>");
+        self.push_chat_meta(
+            tag,
+            net_family::KESTREL,
+            "KS",
+            0,
+            via_ble,
+            0,
+            if is_tx { 0 } else { self.last_rssi },
+            if is_tx { 0 } else { self.last_snr_tenths },
+            if is_tx { 1 } else { 0 },
+            src_short,
+            text,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_chat_meta(
+        &mut self,
+        tag: [u8; 4],
+        src_net_family: u8,
+        net_tag: &str,
+        trust_tier: u8,
+        via_ble: bool,
+        hops: u8,
+        rssi: i16,
+        snr_tenths: i16,
+        ack_state: u8,
+        src_short: [u8; 4],
+        text: &str,
+    ) {
+        let now = self.clock.now_ms();
+        let local_hhmm = self
+            .geotz
+            .local_datetime(now)
+            .map(|(dt, _)| (dt.hour, dt.minute));
+        let mut src_net_tag = [b' '; 8];
+        let nt_bytes = net_tag.as_bytes();
+        let nt_len = nt_bytes.len().min(8);
+        if let (Some(src), Some(dst)) = (nt_bytes.get(..nt_len), src_net_tag.get_mut(..nt_len)) {
+            dst.copy_from_slice(src);
+        }
         let mut entry = ChatEntry {
             tag,
+            src_net_family,
+            src_net_tag,
+            src_net_tag_len: nt_len as u8,
+            trust_tier,
+            via_ble,
+            hops,
+            rssi,
+            snr_tenths,
+            ack_state,
+            local_hhmm,
             src_short,
-            text: [0u8; 28],
+            text: [0u8; 32],
             text_len: 0,
         };
         let bytes = text.as_bytes();
@@ -750,6 +1117,21 @@ impl<
         self.display_dirty = true;
     }
 
+    fn mark_latest_dm_acked(&mut self, peer_short: [u8; 4]) {
+        for i in (0..self.chat_count).rev() {
+            if let Some(entry) = self.chat_log.get_mut(i) {
+                if (entry.tag == *b"DM> " || entry.tag == *b"BDM>")
+                    && entry.src_short == peer_short
+                    && entry.ack_state == 1
+                {
+                    entry.ack_state = 2;
+                    self.display_dirty = true;
+                    break;
+                }
+            }
+        }
+    }
+
     fn flush_display(&mut self, now: u64) {
         let mut nid_hex = [0u8; 16];
         encode_hex_8(self.node.identity().node_id(), &mut nid_hex);
@@ -768,6 +1150,7 @@ impl<
             encode_hex_8(&rec.node_id, &mut ph);
             let nh = self.node.next_hop_for(rec.node_id, now).unwrap_or(0);
             let dm_sas = self.node.dm_session_sas(&rec.node_id);
+            let via_ble = self.piconet.active_slot_for(&rec.node_id, now).is_some();
             if let Some(slot) = peer_list.get_mut(peer_count) {
                 *slot = PeerSummary {
                     node_id: rec.node_id,
@@ -777,6 +1160,7 @@ impl<
                     pinned: rec.pinned,
                     dm_ready: dm_sas.is_some(),
                     dm_sas,
+                    via_ble,
                 };
                 peer_count += 1;
             }
@@ -789,6 +1173,66 @@ impl<
                 (sas.is_some(), sas)
             }
             None => (false, None),
+        };
+        let mut gw_rules = [BridgeRuleSummary::empty(); 4];
+        let mut rule_out = 0usize;
+        for rid in 0..MAX_BRIDGE_RULES as u8 {
+            if rule_out >= gw_rules.len() {
+                break;
+            }
+            if let Some(r) = self.piconet.policy().get_rule(rid) {
+                let mut stag = [0u8; 8];
+                let slen = usize::from(r.src_net_tag_len).min(8);
+                if let (Some(src), Some(dst)) = (r.src_net_tag.get(..slen), stag.get_mut(..slen)) {
+                    dst.copy_from_slice(src);
+                }
+                let mut dtag = [0u8; 8];
+                let dlen = usize::from(r.dst_net_tag_len).min(8);
+                if let (Some(src), Some(dst)) = (r.dst_net_tag.get(..dlen), dtag.get_mut(..dlen)) {
+                    dst.copy_from_slice(src);
+                }
+                if let Some(slot) = gw_rules.get_mut(rule_out) {
+                    *slot = BridgeRuleSummary {
+                        rule_id: r.rule_id,
+                        enabled: r.enabled,
+                        src_fam: r.src_net_family,
+                        dst_fam: r.dst_net_family,
+                        src_tag: stag,
+                        src_tag_len: slen as u8,
+                        dst_tag: dtag,
+                        dst_tag_len: dlen as u8,
+                        max_trust_tier: r.max_trust_tier,
+                        max_msgs_per_min: r.max_msgs_per_min,
+                    };
+                    rule_out += 1;
+                }
+            }
+        }
+        let wd = self.radio.rx_watchdog_stats();
+        let watchdog = WatchdogDisplayStats {
+            baseline_half_db: wd.baseline_half_db,
+            inst_rssi_half_db: wd.last_inst_rssi_half_db,
+            restarts_floor: wd.restarts_floor,
+            restarts_preamble: wd.restarts_preamble,
+            deaf_ms: wd.deaf_ms,
+        };
+        let local_hhmm = self
+            .geotz
+            .local_datetime(now)
+            .map(|(dt, _)| (dt.hour, dt.minute));
+        let tz_cur = self.geotz.current_tz();
+        let (has_coords, lat_e5, lon_e5) = match self.geotz.coords_e5() {
+            Some((la, lo)) => (true, la, lo),
+            None => (false, 0, 0),
+        };
+        let geotz_state = GeoTzDisplayState {
+            has_coords,
+            lat_e5,
+            lon_e5,
+            offset_min: tz_cur.total_offset_min,
+            dst_active: tz_cur.dst_active,
+            manual: self.geotz.is_manual(),
+            local_hhmm,
         };
         let state = DisplayState {
             board: self.board_name,
@@ -814,7 +1258,9 @@ impl<
             compose: self.compose,
             compose_len: self.compose_len,
             brightness_pct: self.brightness_pct,
+            theme: self.ui_theme,
             ui_page: self.ui_page,
+            chat_filter: self.chat_filter,
             chat_log: self.chat_log,
             chat_count: self.chat_count,
             peer_list,
@@ -825,8 +1271,22 @@ impl<
             selected_peer_dm_ready,
             selected_peer_sas,
             ble_connected: self.piconet.connected_count() > 0,
+            ble_ui_state: if self.piconet.connected_count() > 0 {
+                BleLinkUiState::Connected
+            } else {
+                self.ble_ui_state
+            },
             ble_rx_count: self.ble_rx_count,
             ble_tx_count: self.ble_tx_count,
+            gw_bridge_master: self.piconet.policy().is_master_enabled(),
+            opaque_bridge_enabled: self.bridge_enabled,
+            gw_rule_count: self.piconet.policy().rule_count(),
+            gw_rules,
+            gw_allow_count: self.piconet.policy().bridged_allow_count(),
+            gw_drop_count: self.piconet.policy().policy_drop_count(),
+            watchdog,
+            geotz: geotz_state,
+            tx_power_dbm: self.lora_cfg.tx_power_dbm,
         };
         self.display.render(&state);
         self.display_dirty = false;
@@ -934,10 +1394,74 @@ impl<
         self.display_dirty = true;
     }
 
-    /// Return current active UI page (`0 = DASH`, `1 = CHAT`, `2 = PEERS`).
+    /// Return current active UI page (`0=DASH, 1=CHAT, 2=PEERS, 3=BRIDGE, 4=RADIO`).
     #[must_use]
     pub const fn ui_page(&self) -> u8 {
         self.ui_page
+    }
+
+    /// Return current user-selected color theme (`Dark` or `Light`).
+    #[must_use]
+    pub const fn ui_theme(&self) -> UiTheme {
+        self.ui_theme
+    }
+
+    /// Set color theme (`Dark` or `Light`), persist to `KENC` flash, and refresh display.
+    pub fn set_ui_theme(&mut self, theme: UiTheme) {
+        let now = self.clock.now_ms();
+        self.ui_theme = theme;
+        let _ = self.save_ui_prefs();
+        self.flush_display(now);
+    }
+
+    /// Toggle color theme between Dark and Light and persist to `KENC` flash.
+    pub fn toggle_ui_theme(&mut self) {
+        let next = match self.ui_theme {
+            UiTheme::Dark => UiTheme::Light,
+            UiTheme::Light => UiTheme::Dark,
+        };
+        self.set_ui_theme(next);
+    }
+
+    /// Return current on-device chat filter (`All`, `Kestrel`, `External`, `Ble`).
+    #[must_use]
+    pub const fn chat_filter(&self) -> ChatFilter {
+        self.chat_filter
+    }
+
+    /// Set on-device chat filter and refresh display.
+    pub fn set_chat_filter(&mut self, filter: ChatFilter) {
+        let now = self.clock.now_ms();
+        self.chat_filter = filter;
+        self.flush_display(now);
+    }
+
+    /// Cycle on-device chat filter (`ALL -> KS -> EXT -> BLE -> ALL`).
+    pub fn cycle_chat_filter(&mut self) {
+        self.set_chat_filter(self.chat_filter.next());
+    }
+
+    /// Toggle RFC-0006 selective cross-mesh bridge master switch and persist.
+    pub fn toggle_gw_bridge(&mut self) {
+        let now = self.clock.now_ms();
+        let next = !self.piconet.policy().is_master_enabled();
+        self.piconet.policy_mut().set_master_enabled(next);
+        if self.storage_ok {
+            let _ = self.piconet.save_policy(&mut self.storage);
+        }
+        self.flush_display(now);
+    }
+
+    /// Update node coordinates and optional UTC Unix timestamp (from GPS or companion/Web SPA).
+    pub fn set_location_and_utc(&mut self, lat: f64, lon: f64, utc_unix_secs: Option<i64>) {
+        let now = self.clock.now_ms();
+        if let Some(utc) = utc_unix_secs {
+            let _ = self.geotz.update_fix(lat, lon, utc, now);
+        } else {
+            let _ = self.geotz.set_coords(lat, lon, now);
+        }
+        let _ = self.save_ui_prefs();
+        self.flush_display(now);
     }
 
     /// Return the currently selected direct-DM target peer (`None` = Mode A Group broadcast).
@@ -946,17 +1470,17 @@ impl<
         self.selected_peer
     }
 
-    /// Cycle active UI screen page (`0 = DASH -> 1 = CHAT -> 2 = PEERS -> 0`).
+    /// Cycle active UI screen page (`0=DASH -> 1=CHAT -> 2=PEERS -> 3=BRIDGE -> 4=RADIO -> 0`).
     pub fn cycle_ui_page(&mut self) {
         let now = self.clock.now_ms();
-        self.ui_page = (self.ui_page + 1) % 3;
+        self.ui_page = (self.ui_page + 1) % UI_PAGE_COUNT;
         self.flush_display(now);
     }
 
-    /// Set active UI screen page directly (`0 = DASH`, `1 = CHAT`, `2 = PEERS`).
+    /// Set active UI screen page directly (`0..5`).
     pub fn set_ui_page(&mut self, page: u8) {
         let now = self.clock.now_ms();
-        self.ui_page = page % 3;
+        self.ui_page = page % UI_PAGE_COUNT;
         self.flush_display(now);
     }
 
@@ -1166,7 +1690,13 @@ impl<
             }
         }
 
-        // 4. Refresh attached OLED/TFT display when state changes (rate-limited to 150ms)
+        // 4. Refresh attached OLED/TFT display when state changes or local clock minute ticks
+        if let Some((dt, _)) = self.geotz.local_datetime(now) {
+            if self.last_clock_minute != Some(dt.minute) {
+                self.last_clock_minute = Some(dt.minute);
+                self.display_dirty = true;
+            }
+        }
         if self.display_dirty && now.saturating_sub(self.last_display_ms) >= 150 {
             self.flush_display(now);
         }
@@ -1268,7 +1798,10 @@ impl<
         ble_rssi_dbm: i16,
     ) {
         let now = self.clock.now_ms();
-        let _ = self.piconet.set_peer_connected(slot, info, ble_rssi_dbm, now);
+        let _ = self
+            .piconet
+            .set_peer_connected(slot, info, ble_rssi_dbm, now);
+        self.ble_ui_state = BleLinkUiState::Connected;
         self.display_dirty = true;
         let mut ph = [0u8; 16];
         encode_hex_8(&info.node_id, &mut ph);
@@ -1290,6 +1823,9 @@ impl<
     /// Notify `BenchApp` that a BLE piconet peer disconnected on `slot`.
     pub fn set_ble_peer_disconnected(&mut self, slot: usize) {
         self.piconet.set_peer_disconnected(slot);
+        if self.piconet.connected_count() == 0 {
+            self.ble_ui_state = BleLinkUiState::Scanning;
+        }
         self.display_dirty = true;
         let now = self.clock.now_ms();
         self.set_headline("BLE PICONET OFF");
@@ -1298,6 +1834,39 @@ impl<
             ConsoleWriter(&mut self.console),
             "[KESTREL BLE_DISC] slot={}",
             slot
+        );
+    }
+
+    /// Update the live BLE link UI badge state (`Scanning` / `Connecting` / `Idle`) and repaint.
+    pub fn set_ble_ui_state(&mut self, state: BleLinkUiState) {
+        if self.piconet.connected_count() > 0 && state != BleLinkUiState::Connected {
+            return;
+        }
+        if self.ble_ui_state != state {
+            self.ble_ui_state = state;
+            self.display_dirty = true;
+            let now = self.clock.now_ms();
+            self.flush_display(now);
+        }
+    }
+
+    /// Return `true` when at least one BLE piconet peer is currently connected.
+    #[must_use]
+    pub fn is_ble_connected(&self) -> bool {
+        self.piconet.connected_count() > 0
+    }
+
+    /// Provide immediate on-device UI feedback when the user taps the BLE pill to rescan.
+    pub fn notify_ble_rescan(&mut self) {
+        let now = self.clock.now_ms();
+        self.ble_ui_state = BleLinkUiState::Scanning;
+        self.ui_page = 3;
+        self.set_headline("BLE RESCANNING...");
+        self.display_dirty = true;
+        self.flush_display(now);
+        let _ = writeln!(
+            ConsoleWriter(&mut self.console),
+            "[KESTREL BLE_UI] action=rescan"
         );
     }
 
@@ -1538,7 +2107,19 @@ impl<
                         src_hex[2].to_ascii_uppercase(),
                         src_hex[3].to_ascii_uppercase(),
                     ];
-                    self.push_chat(if via_ble { *b"BDM " } else { *b"DM  " }, src4, text);
+                    self.push_chat_meta(
+                        if via_ble { *b"BDM " } else { *b"DM  " },
+                        net_family::KESTREL,
+                        "KS",
+                        0,
+                        via_ble,
+                        hops_taken,
+                        rssi_dbm,
+                        (snr_db * 10.0) as i16,
+                        0,
+                        src4,
+                        text,
+                    );
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
                         "[KESTREL DM_RX] transport={} from={} hops={} rssi={} snr={:.2} text={}",
@@ -1548,6 +2129,18 @@ impl<
                         rssi_dbm,
                         snr_db,
                         text
+                    );
+                    self.emit_json_chat_event(
+                        "dm_rx",
+                        if via_ble { "BLE" } else { "LORA" },
+                        net_family::KESTREL,
+                        "KS",
+                        0,
+                        src_str,
+                        hops_taken,
+                        rssi_dbm,
+                        (snr_db * 10.0) as i16,
+                        text,
                     );
                 }
             }
@@ -1595,7 +2188,19 @@ impl<
                         src_hex[2].to_ascii_uppercase(),
                         src_hex[3].to_ascii_uppercase(),
                     ];
-                    self.push_chat(if via_ble { *b"BLE " } else { *b"GRP " }, src4, text);
+                    self.push_chat_meta(
+                        if via_ble { *b"BLE " } else { *b"GRP " },
+                        net_family::KESTREL,
+                        "KS",
+                        0,
+                        via_ble,
+                        hops_taken,
+                        rssi_dbm,
+                        (snr_db * 10.0) as i16,
+                        0,
+                        src4,
+                        text,
+                    );
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
                         "[KESTREL GROUP_RX] transport={} from={} grp={} mode={} hops={} rssi={} snr={:.2} text={}",
@@ -1608,9 +2213,28 @@ impl<
                         snr_db,
                         text
                     );
+                    self.emit_json_chat_event(
+                        "group_rx",
+                        if via_ble { "BLE" } else { "LORA" },
+                        net_family::KESTREL,
+                        "KS",
+                        0,
+                        src_str,
+                        hops_taken,
+                        rssi_dbm,
+                        (snr_db * 10.0) as i16,
+                        text,
+                    );
                 }
             }
             RxEvent::AckVerified(v_ack) => {
+                let peer4 = [
+                    src_hex[0].to_ascii_uppercase(),
+                    src_hex[1].to_ascii_uppercase(),
+                    src_hex[2].to_ascii_uppercase(),
+                    src_hex[3].to_ascii_uppercase(),
+                ];
+                self.mark_latest_dm_acked(peer4);
                 self.set_headline(if hops_taken > 0 {
                     "ACK OK (RELAYED)"
                 } else {
@@ -1753,7 +2377,19 @@ impl<
         );
         self.set_headline("GW RX [EXT]");
         self.set_last_msg(line.as_str());
-        self.push_chat(tag4, src4, body);
+        self.push_chat_meta(
+            tag4,
+            env.src_net_family,
+            env.src_net_tag_str(),
+            env.trust_tier as u8,
+            via_ble,
+            env.bridge_hops,
+            self.last_rssi,
+            self.last_snr_tenths,
+            0,
+            src4,
+            body,
+        );
         let _ = writeln!(
             ConsoleWriter(&mut self.console),
             "[KESTREL GW_RX] transport={} gw={} fam={} tag={} tier={:?} sender={} text={}",
@@ -1764,6 +2400,18 @@ impl<
             env.trust_tier,
             env.origin_label_str(),
             body
+        );
+        self.emit_json_chat_event(
+            "gw_rx",
+            if via_ble { "BLE" } else { "LORA" },
+            env.src_net_family,
+            env.src_net_tag_str(),
+            env.trust_tier as u8,
+            env.origin_label_str(),
+            env.bridge_hops,
+            self.last_rssi,
+            self.last_snr_tenths,
+            body,
         );
     }
 
@@ -2701,12 +3349,191 @@ impl<
                 } else {
                     false
                 };
+                self.display_dirty = true;
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL GW_BRIDGE] master={} persisted={}",
                     self.piconet.policy().is_master_enabled(),
                     saved
                 );
+            }
+            "json_state" => {
+                self.emit_json_state(now);
+            }
+            "theme" => {
+                match rest {
+                    "dark" => self.set_ui_theme(UiTheme::Dark),
+                    "light" => self.set_ui_theme(UiTheme::Light),
+                    "toggle" | "" => self.toggle_ui_theme(),
+                    _ => {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL ERR] usage: theme <dark|light|toggle>"
+                        );
+                        return;
+                    }
+                }
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL THEME] theme={} persisted={}",
+                    self.ui_theme.as_str(),
+                    self.storage_ok
+                );
+            }
+            "filter" => {
+                match rest {
+                    "all" => self.set_chat_filter(ChatFilter::All),
+                    "ks" | "kestrel" => self.set_chat_filter(ChatFilter::Kestrel),
+                    "ext" | "gw" => self.set_chat_filter(ChatFilter::External),
+                    "ble" => self.set_chat_filter(ChatFilter::Ble),
+                    "" | "next" => self.cycle_chat_filter(),
+                    _ => {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL ERR] usage: filter <all|ks|ext|ble|next>"
+                        );
+                        return;
+                    }
+                }
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL FILTER] chat_filter={}",
+                    self.chat_filter.as_str()
+                );
+            }
+            "loc" => {
+                let (lat_s, r1) = split_first_word(rest);
+                let (lon_s, utc_s) = split_first_word(r1);
+                let (Ok(lat), Ok(lon)) = (lat_s.parse::<f64>(), lon_s.parse::<f64>()) else {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] usage: loc <lat> <lon> [utc_unix_secs]"
+                    );
+                    return;
+                };
+                let utc_opt = if utc_s.is_empty() {
+                    None
+                } else {
+                    utc_s.parse::<i64>().ok()
+                };
+                self.set_location_and_utc(lat, lon, utc_opt);
+                let tz = self.geotz.current_tz();
+                let off_b = format_utc_offset(tz.total_offset_min);
+                let off_s = core::str::from_utf8(&off_b).unwrap_or("+00:00");
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL GEOTZ] lat={:.4} lon={:.4} offset_min={} utc={} dst={} manual={}",
+                    lat,
+                    lon,
+                    tz.total_offset_min,
+                    off_s,
+                    tz.dst_active,
+                    self.geotz.is_manual()
+                );
+            }
+            "time" => {
+                let Ok(utc) = rest.parse::<i64>() else {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] usage: time <utc_unix_secs>"
+                    );
+                    return;
+                };
+                let tz = self.geotz.set_utc_clock(utc, now);
+                self.display_dirty = true;
+                let off_b = format_utc_offset(tz.total_offset_min);
+                let off_s = core::str::from_utf8(&off_b).unwrap_or("+00:00");
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL TIME] utc={} offset_min={} tz={} dst={}",
+                    utc,
+                    tz.total_offset_min,
+                    off_s,
+                    tz.dst_active
+                );
+            }
+            "tz" => {
+                if rest == "auto" {
+                    self.geotz.set_auto(now);
+                } else if let Ok(mins) = rest.parse::<i16>() {
+                    self.geotz.set_manual_offset(mins);
+                } else {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] usage: tz <auto|offset_minutes>"
+                    );
+                    return;
+                }
+                let saved = self.save_ui_prefs();
+                self.display_dirty = true;
+                let tz = self.geotz.current_tz();
+                let off_b = format_utc_offset(tz.total_offset_min);
+                let off_s = core::str::from_utf8(&off_b).unwrap_or("+00:00");
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL TZ] offset_min={} tz={} manual={} persisted={}",
+                    tz.total_offset_min,
+                    off_s,
+                    self.geotz.is_manual(),
+                    saved
+                );
+            }
+            "rx_watchdog" => {
+                let st = self.radio.rx_watchdog_stats();
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL RX_WATCHDOG] baseline_half_db={} inst_half_db={} restarts_floor={} restarts_preamble={} deaf_ms={}",
+                    st.baseline_half_db.unwrap_or(0),
+                    st.last_inst_rssi_half_db.unwrap_or(0),
+                    st.restarts_floor,
+                    st.restarts_preamble,
+                    st.deaf_ms
+                );
+            }
+            "gw_rule_add" => {
+                self.cmd_gw_rule_add(rest);
+            }
+            "gw_rule_del" => {
+                let Ok(rid) = rest.parse::<u8>() else {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] usage: gw_rule_del <rule_id:0..7>"
+                    );
+                    return;
+                };
+                let removed = self.piconet.policy_mut().delete_rule(rid);
+                let saved = if self.storage_ok {
+                    self.piconet.save_policy(&mut self.storage).is_ok()
+                } else {
+                    false
+                };
+                self.display_dirty = true;
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL GW_RULE_DEL] id={} removed={} persisted={}",
+                    rid,
+                    removed,
+                    saved
+                );
+            }
+            "gw_rule_list" => {
+                self.emit_json_state(now);
+            }
+            "dm_bridge" => {
+                let (peer_hex, msg) = split_first_word(rest);
+                let Some(peer_id) = parse_hex_8(peer_hex) else {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] usage: dm_bridge <peer16hex> <text>"
+                    );
+                    return;
+                };
+                if !self.send_dm_to_opts(peer_id, msg, true, now) {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] dm_bridge failed (establish Noise_IK via dm_init first)"
+                    );
+                }
             }
             _ => {
                 let _ = writeln!(
@@ -2745,9 +3572,9 @@ impl<
         let mut meta = [0u8; 48];
         let meta_len = encode_text_cbor(0, self.board_name, &mut meta).unwrap_or(0);
         let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-        if let Ok(n) = self
-            .node
-            .send_beacon(meta.get(..meta_len).unwrap_or(&[]), 1, false, &mut frame)
+        if let Ok(n) =
+            self.node
+                .send_beacon(meta.get(..meta_len).unwrap_or(&[]), 1, false, &mut frame)
         {
             if let Some(f) = frame.get(..n) {
                 let _ = self.enqueue_ble_tx(f, "BLE_BEACON");
@@ -3091,6 +3918,16 @@ impl<
     }
 
     fn send_dm_to(&mut self, peer_id: [u8; 8], msg: &str, now: u64) -> bool {
+        self.send_dm_to_opts(peer_id, msg, false, now)
+    }
+
+    fn send_dm_to_opts(
+        &mut self,
+        peer_id: [u8; 8],
+        msg: &str,
+        ok_to_bridge: bool,
+        now: u64,
+    ) -> bool {
         let mut cbor = [0u8; 160];
         let Ok(cbor_len) = encode_text_cbor(1, msg, &mut cbor) else {
             return false;
@@ -3102,7 +3939,7 @@ impl<
             cbor.get(..cbor_len).unwrap_or(&[]),
             3,
             true,
-            false,
+            ok_to_bridge,
             None,
             now,
             false,
@@ -3118,9 +3955,10 @@ impl<
         let peer_hex = core::str::from_utf8(&ph).unwrap_or("?");
         let _ = writeln!(
             ConsoleWriter(&mut self.console),
-            "[KESTREL DM_TX] to={} next_hop=0x{:04x} len={}",
+            "[KESTREL DM_TX] to={} next_hop=0x{:04x} ok_to_bridge={} len={}",
             peer_hex,
             nh_before,
+            ok_to_bridge,
             n
         );
         self.enqueue_tx(f, now, "DM_DATA");
@@ -3138,6 +3976,297 @@ impl<
         ];
         self.push_chat(*b"DM> ", dst4, msg);
         true
+    }
+
+    fn cmd_gw_rule_add(&mut self, rest: &str) {
+        // Syntax: `gw_rule_add <id> <src_fam> <src_tag> <dst_fam> <dst_tag> <kinds_mask> <max_tier> <max_hops> <rate_per_min>`
+        let (id_s, r1) = split_first_word(rest);
+        let (sf_s, r2) = split_first_word(r1);
+        let (st_s, r3) = split_first_word(r2);
+        let (df_s, r4) = split_first_word(r3);
+        let (dt_s, r5) = split_first_word(r4);
+        let (km_s, r6) = split_first_word(r5);
+        let (mt_s, r7) = split_first_word(r6);
+        let (mh_s, r8) = split_first_word(r7);
+        let (rm_s, _) = split_first_word(r8);
+        let (
+            Ok(rule_id),
+            Ok(src_net_family),
+            Ok(dst_net_family),
+            Ok(allowed_kinds),
+            Ok(max_trust_tier),
+            Ok(max_bridge_hops),
+            Ok(max_msgs_per_min),
+        ) = (
+            id_s.parse::<u8>(),
+            sf_s.parse::<u8>(),
+            df_s.parse::<u8>(),
+            km_s.parse::<u8>(),
+            mt_s.parse::<u8>(),
+            mh_s.parse::<u8>(),
+            rm_s.parse::<u16>(),
+        )
+        else {
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL ERR] usage: gw_rule_add <id> <src_fam> <src_tag> <dst_fam> <dst_tag> <kinds> <max_tier> <max_hops> <rate>"
+            );
+            return;
+        };
+        let mut src_net_tag = [0u8; MAX_NET_TAG_LEN];
+        let sb = st_s.as_bytes();
+        let slen = sb.len().min(MAX_NET_TAG_LEN);
+        if let (Some(src), Some(dst)) = (sb.get(..slen), src_net_tag.get_mut(..slen)) {
+            dst.copy_from_slice(src);
+        }
+        let mut dst_net_tag = [0u8; MAX_NET_TAG_LEN];
+        let db = dt_s.as_bytes();
+        let dlen = db.len().min(MAX_NET_TAG_LEN);
+        if let (Some(src), Some(dst)) = (db.get(..dlen), dst_net_tag.get_mut(..dlen)) {
+            dst.copy_from_slice(src);
+        }
+        let rule = BridgePolicyRule {
+            rule_id,
+            enabled: true,
+            src_net_family,
+            src_net_tag,
+            src_net_tag_len: slen as u8,
+            dst_net_family,
+            dst_net_tag,
+            dst_net_tag_len: dlen as u8,
+            allowed_kinds,
+            max_trust_tier,
+            max_bridge_hops,
+            max_msgs_per_min,
+        };
+        match self.piconet.policy_mut().upsert_rule(rule) {
+            Ok(()) => {
+                let saved = if self.storage_ok {
+                    self.piconet.save_policy(&mut self.storage).is_ok()
+                } else {
+                    false
+                };
+                self.display_dirty = true;
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL GW_RULE_ADD] id={} ok=true persisted={}",
+                    rule_id,
+                    saved
+                );
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL ERR] gw_rule_add={:?}",
+                    e
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_json_chat_event(
+        &mut self,
+        kind: &str,
+        transport: &str,
+        src_fam: u8,
+        net_tag: &str,
+        trust_tier: u8,
+        sender: &str,
+        hops: u8,
+        rssi: i16,
+        snr_tenths: i16,
+        text: &str,
+    ) {
+        let mut w = ConsoleWriter(&mut self.console);
+        let _ = write!(
+            w,
+            "[KESTREL_JSON] {{\"type\":\"event\",\"kind\":\"{}\",\"transport\":\"{}\",\"fam\":{},\"tag\":\"",
+            kind, transport, src_fam
+        );
+        write_json_escaped(&mut w, net_tag);
+        let _ = write!(w, "\",\"tier\":{},\"from\":\"", trust_tier);
+        write_json_escaped(&mut w, sender);
+        let _ = write!(
+            w,
+            "\",\"hops\":{},\"rssi\":{},\"snr10\":{},\"text\":\"",
+            hops, rssi, snr_tenths
+        );
+        write_json_escaped(&mut w, text);
+        let _ = writeln!(w, "\"}}");
+    }
+
+    fn emit_json_state(&mut self, now: u64) {
+        let mut nid_hex = [0u8; 16];
+        encode_hex_8(self.node.identity().node_id(), &mut nid_hex);
+        let nid_str = core::str::from_utf8(&nid_hex).unwrap_or("0000000000000000");
+        let sil_str = core::str::from_utf8(&self.silicon_ver).unwrap_or("??????");
+        let wd = self.radio.rx_watchdog_stats();
+        let tz = self.geotz.resolve(now);
+        let off_b = format_utc_offset(tz.total_offset_min);
+        let off_s = core::str::from_utf8(&off_b).unwrap_or("+00:00");
+        let local_dt = self.geotz.local_datetime(now).map(|(dt, _)| dt);
+        let coords = self.geotz.coords_e5();
+
+        let mut w = ConsoleWriter(&mut self.console);
+        let _ = write!(
+            w,
+            "[KESTREL_JSON] {{\"type\":\"state\",\"board\":\"{}\",\"node_id\":\"{}\",\"role\":\"{}\",\"epoch\":{},\"kenc\":{},\"uptime_ms\":{},\"theme\":\"{}\",\"ui_page\":{},\"chat_filter\":\"{}\",\"radio\":{{\"ok\":{},\"silicon\":\"{}\",\"freq_hz\":{},\"sf\":{},\"bw_khz\":250,\"cr\":{},\"sync\":\"0x{:04x}\",\"tx_dbm\":{},\"tx\":{},\"rx\":{},\"relay\":{},\"crc_err\":{},\"rssi\":{},\"snr10\":{},\"wd_base2\":{},\"wd_inst2\":{},\"wd_floor\":{},\"wd_pre\":{},\"wd_deaf_ms\":{}}},\"geotz\":{{\"has_coords\":{},\"lat_e5\":{},\"lon_e5\":{},\"offset_min\":{},\"utc\":\"{}\",\"dst\":{},\"manual\":{},\"hh\":{},\"mm\":{}}},\"ble\":{{\"connected\":{},\"tx\":{},\"rx\":{},\"peers\":[",
+            self.board_name,
+            nid_str,
+            role_name(self.node.role()),
+            self.node.epoch(),
+            self.storage_ok,
+            now,
+            self.ui_theme.as_str(),
+            self.ui_page,
+            self.chat_filter.as_str(),
+            self.radio_ready,
+            sil_str,
+            self.lora_cfg.frequency_hz,
+            self.lora_cfg.spreading_factor,
+            self.lora_cfg.coding_rate_denom,
+            self.lora_cfg.sync_word_16,
+            self.lora_cfg.tx_power_dbm,
+            self.radio.tx_count(),
+            self.radio.rx_count(),
+            self.relay_count,
+            self.radio.rx_crc_errors(),
+            self.last_rssi,
+            self.last_snr_tenths,
+            wd.baseline_half_db.unwrap_or(0),
+            wd.last_inst_rssi_half_db.unwrap_or(0),
+            wd.restarts_floor,
+            wd.restarts_preamble,
+            wd.deaf_ms,
+            coords.is_some(),
+            coords.map_or(0, |(la, _)| la),
+            coords.map_or(0, |(_, lo)| lo),
+            tz.total_offset_min,
+            off_s,
+            tz.dst_active,
+            self.geotz.is_manual(),
+            local_dt.map_or(-1i16, |d| i16::from(d.hour)),
+            local_dt.map_or(-1i16, |d| i16::from(d.minute)),
+            self.piconet.connected_count() > 0,
+            self.ble_tx_count,
+            self.ble_rx_count,
+        );
+        let mut first_ble = true;
+        for slot in 0..4 {
+            if let Some(p) = self.piconet.peer(slot) {
+                let mut ph = [0u8; 16];
+                encode_hex_8(&p.node_id, &mut ph);
+                let ps = core::str::from_utf8(&ph).unwrap_or("?");
+                if !first_ble {
+                    let _ = write!(w, ",");
+                }
+                first_ble = false;
+                let _ = write!(
+                    w,
+                    "{{\"slot\":{},\"id\":\"{}\",\"roles\":{},\"gw_mask\":{},\"rssi\":{}}}",
+                    slot, ps, p.info.role_flags, p.info.gw_family_mask, p.ble_rssi_dbm
+                );
+            }
+        }
+        let _ = write!(
+            w,
+            "]}},\"bridge\":{{\"opaque\":{},\"master\":{},\"allow\":{},\"drop\":{},\"rules\":[",
+            self.bridge_enabled,
+            self.piconet.policy().is_master_enabled(),
+            self.piconet.policy().bridged_allow_count(),
+            self.piconet.policy().policy_drop_count(),
+        );
+        let mut first_r = true;
+        for rid in 0..MAX_BRIDGE_RULES as u8 {
+            if let Some(r) = self.piconet.policy().get_rule(rid) {
+                if !first_r {
+                    let _ = write!(w, ",");
+                }
+                first_r = false;
+                let stag = core::str::from_utf8(
+                    r.src_net_tag
+                        .get(..usize::from(r.src_net_tag_len))
+                        .unwrap_or(&[]),
+                )
+                .unwrap_or("");
+                let dtag = core::str::from_utf8(
+                    r.dst_net_tag
+                        .get(..usize::from(r.dst_net_tag_len))
+                        .unwrap_or(&[]),
+                )
+                .unwrap_or("");
+                let _ = write!(
+                    w,
+                    "{{\"id\":{},\"en\":{},\"sf\":{},\"st\":\"",
+                    r.rule_id, r.enabled, r.src_net_family
+                );
+                write_json_escaped(&mut w, stag);
+                let _ = write!(w, "\",\"df\":{},\"dt\":\"", r.dst_net_family);
+                write_json_escaped(&mut w, dtag);
+                let _ = write!(
+                    w,
+                    "\",\"kinds\":{},\"tier\":{},\"hops\":{},\"rate\":{}}}",
+                    r.allowed_kinds, r.max_trust_tier, r.max_bridge_hops, r.max_msgs_per_min
+                );
+            }
+        }
+        let _ = write!(w, "]}},\"peers\":[");
+        let mut first_p = true;
+        for rec in self
+            .node
+            .keystore()
+            .pinned_iter()
+            .chain(self.node.keystore().observed_iter())
+        {
+            if !first_p {
+                let _ = write!(w, ",");
+            }
+            first_p = false;
+            let mut ph = [0u8; 16];
+            encode_hex_8(&rec.node_id, &mut ph);
+            let ps = core::str::from_utf8(&ph).unwrap_or("?");
+            let nh = self.node.next_hop_for(rec.node_id, now).unwrap_or(0);
+            let sas = self.node.dm_session_sas(&rec.node_id);
+            let ble = self.piconet.active_slot_for(&rec.node_id, now).is_some();
+            let _ = write!(
+                w,
+                "{{\"id\":\"{}\",\"ep\":{},\"nh\":{},\"pin\":{},\"dm\":{},\"sas\":{},\"ble\":{}}}",
+                ps,
+                rec.last_beacon_epoch,
+                nh,
+                rec.pinned,
+                sas.is_some(),
+                sas.map_or(-1i32, |s| s as i32),
+                ble
+            );
+        }
+        let _ = write!(w, "],\"chat\":[");
+        for i in 0..self.chat_count {
+            if let Some(c) = self.chat_log.get(i) {
+                if i > 0 {
+                    let _ = write!(w, ",");
+                }
+                let tag_s = core::str::from_utf8(&c.tag).unwrap_or("MSG ").trim();
+                let src_s = core::str::from_utf8(&c.src_short).unwrap_or("????").trim();
+                let txt_s =
+                    core::str::from_utf8(c.text.get(..c.text_len).unwrap_or(&[])).unwrap_or("");
+                let _ = write!(
+                    w,
+                    "{{\"tag\":\"{}\",\"fam\":{},\"net\":\"",
+                    tag_s, c.src_net_family
+                );
+                write_json_escaped(&mut w, c.net_tag_str());
+                let _ = write!(
+                    w,
+                    "\",\"tier\":{},\"ble\":{},\"hops\":{},\"rssi\":{},\"snr10\":{},\"ack\":{},\"src\":\"{}\",\"text\":\"",
+                    c.trust_tier, c.via_ble, c.hops, c.rssi, c.snr_tenths, c.ack_state, src_s
+                );
+                write_json_escaped(&mut w, txt_s);
+                let _ = write!(w, "\"}}");
+            }
+        }
+        let _ = writeln!(w, "]}}");
     }
 
     fn handle_companion_ota_check(&mut self, arg: &str, reply_buf: &mut FixedStr<320>) {
@@ -3541,6 +4670,34 @@ fn extract_text_from_cbor(buf: &[u8]) -> &str {
         }
     }
     "<empty>"
+}
+
+fn write_json_escaped<W: Write>(w: &mut W, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '"' => {
+                let _ = w.write_str("\\\"");
+            }
+            '\\' => {
+                let _ = w.write_str("\\\\");
+            }
+            '\n' => {
+                let _ = w.write_str("\\n");
+            }
+            '\r' => {
+                let _ = w.write_str("\\r");
+            }
+            '\t' => {
+                let _ = w.write_str("\\t");
+            }
+            c if (c as u32) < 0x20 => {
+                let _ = w.write_str(" ");
+            }
+            c => {
+                let _ = w.write_char(c);
+            }
+        }
+    }
 }
 
 fn split_first_word(s: &str) -> (&str, &str) {

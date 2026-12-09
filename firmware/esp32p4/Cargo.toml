@@ -24,6 +24,7 @@ embassy-sync = "0.8"
 heapless = "0.9"
 static_cell = "2"
 kestrel-core = { path = "../../crates/kestrel-core" }
+kestrel-geotz = { path = "../../crates/kestrel-geotz" }
 kestrel-hal = { path = "../../crates/kestrel-hal" }
 kestrel-radio-sx126x = { path = "../../crates/kestrel-radio-sx126x" }
 kestrel-bench-app = { path = "../kestrel-bench-app" }

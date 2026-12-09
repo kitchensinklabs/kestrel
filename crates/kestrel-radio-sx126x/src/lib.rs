@@ -120,6 +120,8 @@ pub struct RxWatchdogStats {
     /// Quietest steady noise floor observed on this tuning in half-dB units (e.g., `-184` = `-92.0 dBm`),
     /// or `None` before the first steady block completes.
     pub baseline_half_db: Option<i16>,
+    /// Most recent instantaneous RSSI sample in half-dB units (`GetRssiInst`).
+    pub last_inst_rssi_half_db: Option<i16>,
     /// Total restarts triggered by elevated steady RSSI floor.
     pub restarts_floor: u32,
     /// Total restarts triggered by a stalled preamble/header without RX completion.
@@ -131,6 +133,7 @@ pub struct RxWatchdogStats {
 #[derive(Debug, Clone, Copy)]
 struct RxWatchdogState {
     baseline_half_db: Option<i16>,
+    last_inst_rssi_half_db: Option<i16>,
     block_sum: i32,
     block_lo: i16,
     block_hi: i16,
@@ -147,6 +150,7 @@ impl RxWatchdogState {
     const fn new() -> Self {
         Self {
             baseline_half_db: None,
+            last_inst_rssi_half_db: None,
             block_sum: 0,
             block_lo: i16::MAX,
             block_hi: i16::MIN,
@@ -328,6 +332,7 @@ impl<B: Sx126xBus> Sx126xRadio<B> {
     pub fn rx_watchdog_stats(&self) -> RxWatchdogStats {
         RxWatchdogStats {
             baseline_half_db: self.watchdog.baseline_half_db,
+            last_inst_rssi_half_db: self.watchdog.last_inst_rssi_half_db,
             restarts_floor: self.watchdog.restarts_floor,
             restarts_preamble: self.watchdog.restarts_preamble,
             deaf_ms: self.watchdog.deaf_ms,
@@ -395,6 +400,7 @@ impl<B: Sx126xBus> Sx126xRadio<B> {
         self.watchdog.last_sample_ms = Some(now_ms);
 
         let rssi_half_db = self.get_rssi_inst_half_db()?;
+        self.watchdog.last_inst_rssi_half_db = Some(rssi_half_db);
         if in_frame {
             // Active frame energy is not the noise floor.
             self.watchdog.reset_block();

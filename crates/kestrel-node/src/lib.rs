@@ -1302,18 +1302,22 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                         let ack_hops =
                                             compute_ack_hop_budget(&hdr, self.local_max_hops);
                                         let hops_obs = hdr.hop_start.saturating_sub(hdr.hop_limit);
-                                        if let Some(Some((_, s))) = self.sessions.get(idx) {
-                                            if let Ok(n) = s.build_ack_receipt(
-                                                self.epoch, ack_seq, hdr.epoch, hdr.seq, 0,
-                                                hops_obs, ack_hops, ack_out,
-                                            ) {
-                                                if self.check_and_record_local_tx(n).is_ok() {
-                                                    ack_len = n;
-                                                    if let Some(af) = ack_out.get(..n) {
-                                                        self.record_outbound(
-                                                            self.epoch, ack_seq, af,
-                                                        );
-                                                    }
+                                        let ack_res = self
+                                            .sessions
+                                            .get_mut(idx)
+                                            .and_then(|slot| slot.as_mut())
+                                            .and_then(|(_, s)| {
+                                                s.build_ack_receipt(
+                                                    self.epoch, ack_seq, hdr.epoch, hdr.seq, 0,
+                                                    hops_obs, ack_hops, ack_out,
+                                                )
+                                                .ok()
+                                            });
+                                        if let Some(n) = ack_res {
+                                            if self.check_and_record_local_tx(n).is_ok() {
+                                                ack_len = n;
+                                                if let Some(af) = ack_out.get(..n) {
+                                                    self.record_outbound(self.epoch, ack_seq, af);
                                                 }
                                             }
                                         }
@@ -1380,7 +1384,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 } else {
                     let found = self
                         .sessions
-                        .iter()
+                        .iter_mut()
                         .flatten()
                         .find(|(pid, _)| *pid == hdr.src_id)
                         .map(|(_, s)| s.verify_ack_receipt(raw));

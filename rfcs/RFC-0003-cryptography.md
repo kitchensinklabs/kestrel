@@ -88,17 +88,28 @@ Zeroize `ck_hs` immediately after split. Note that `DM_DATA` keys (`ck_*`) and `
 
 ### 3.3 Symmetric Chain Ratchet & Periodic DH Ratchet (`frame_type = 0x2`, `DM_DATA`)
 Every `DM_DATA` body begins with a compact `ratchet_hdr` (covered by AEAD AAD):
-- **Standard symmetric step (2 bytes):** `flags (1 B: bit 0 = HAS_DH_PUB=0)` || `dh_gen (1 B: current DH generation mod 256)`.
-- **DH ratchet step (34 bytes, sent periodically e.g. every 32 messages or 24 h):** `flags (1 B: bit 0 = HAS_DH_PUB=1)` || `dh_gen (1 B)` || `new_ephemeral_x25519_pub (32 B)`.
+- **Standard symmetric step (4 bytes):** `flags (1 B: bit 0 = HAS_DH_PUB=0)` || `dh_gen (1 B: current DH generation mod 256)` || `msg_step (2 B LE: message counter within dh_gen)`.
+- **DH ratchet step (36 bytes, sent periodically e.g. every 32 messages or 24 h):** `flags (1 B: bit 0 = HAS_DH_PUB=1)` || `dh_gen (1 B)` || `msg_step (2 B LE)` || `new_ephemeral_x25519_pub (32 B)`.
 
 For each message sent on a directional chain `ck`:
 ```text
 mk  = HKDF-Expand(ck, "kestrel-v1-mk", 32)
 ck' = HKDF-Expand(ck, "kestrel-v1-ck", 32)
 ```
-The sender replaces `ck := ck'`, encrypts the frame with `ChaCha20-Poly1305(mk, nonce, AAD, plaintext)`, and immediately zeroizes `mk`. On a DH ratchet step, `root_key` is mixed with `X25519(dh_priv, peer_dh_pub)` (with mandatory all-zero check) via `HKDF-Extract` to derive fresh `(root_key', ck_send', ck_recv')`, providing **Post-Compromise Security (PCS)**.
+The sender computes all ratchet/chain updates into candidate buffers and commits `ck := ck'` (and any DH step state) **atomically only after** frame sizing, header encoding, and `ChaCha20-Poly1305(mk, nonce, AAD, plaintext)` succeed, immediately zeroizing `mk`. On a DH ratchet step, `root_key` is mixed with `X25519(dh_priv, peer_dh_pub)` (with mandatory all-zero check) via `HKDF-Extract` to derive fresh `(root_key', ck_send')`, providing **Post-Compromise Security (PCS)**.
 
-**Out-of-Order Tolerance (Bounded Static Storage):** Each active peer session stores up to `MAX_SKIPPED_KEYS = 16` skipped `(epoch, seq, mk)` entries in a fixed static ring buffer, evicted after `SKIP_TTL = 15 min` or capacity (with `zeroize` on eviction). Receivers MUST reject packets requiring more than `MAX_SKIP_ADVANCE = 32` ratchet steps in a single jump (CPU-burn protection).
+**Lossy-Link DH Repetition & Crossing-Step Reconciliation:**
+- **Lost DH-carrying frame resilience:** After initiating a local DH ratchet step (`dh_gen > 0`), the sender MUST continue attaching its active `dh_pub` (`HAS_DH_PUB=1`, 36-byte `ratchet_hdr`, whenever the frame fits within `255` bytes) on subsequent outbound frames of that generation until the peer confirms receipt (either by sending a non-crossing DH ratchet step derived against `dh_pub`, or via an authenticated `ACK_RECEIPT` whose `(acked_epoch, acked_seq)` covers the first frame of that generation). Receivers MUST accept repeated `dh_pub` in the active `dh_gen_recv` idempotently after verifying constant-time equality with `peer_dh_pub`.
+- **Simultaneous crossing DH steps:** A sender MUST NOT initiate a second local DH step while its previous local DH step is unacknowledged (`has_prev_dh == true`). While a local step is unacknowledged, the session retains `(prev_dh_priv, prev_root_key)`. If an incoming peer DH-carrying frame fails AEAD under `(dh_priv, root_key)`, the receiver retries against `(prev_dh_priv, prev_root_key)`. On Poly1305 success, both peers converge deterministically to the same reconciled root key using canonical initiator-first ordering (`RK_init` = initiator's step root, `RK_resp` = responder's step root):
+  ```text
+  prk_cross = HKDF-Extract(prev_root_key, RK_init || RK_resp)
+  root_key  = HKDF-Expand(prk_cross, "kestrel-v1-dhcross", 32)
+  ```
+  and immediately zeroize `(prev_dh_priv, prev_root_key)`.
+
+**Out-of-Order Tolerance (Bounded Static Storage):** Each active peer session stores up to `MAX_SKIPPED_KEYS = 16` skipped `(dh_gen, step, mk)` entries in a fixed static ring buffer, evicted after `SKIP_TTL = 15 min` or capacity (with `zeroize` on eviction). Receivers MUST reject packets requiring more than `MAX_SKIP_ADVANCE = 32` ratchet steps in a single jump (CPU-burn protection).
+
+**Small-Order Ed25519 Key Rejection:** Every Ed25519 verification path (`verify_beacon`, `verify_link_probe`, Mode A `GROUP_DATA`, OTA manifest verification) MUST reject small-order public keys (all 8 points of order 1, 2, 4, or 8, including non-canonical encodings) before or via strict verification (`verify_strict`), preventing trivial `R = identity, S = 0` signature forgeries.
 
 ### 3.4 Out-of-Band Key Verification (SAS — Zero Offline Brute-Force Surface)
 Unlike hash-over-the-air verification protocols where a short numeric code can be brute-forced offline by an eavesdropper, Kestrel derives its **Short Authentication String (SAS)** directly from the authenticated Noise handshake hash `h`:
@@ -114,7 +125,7 @@ Users compare `sas_code` visually/verbally (or scan a QR code containing `NodeId
 When a unicast frame has `imm_flags.want_ack == 1` (and is not itself an `ACK_RECEIPT`), the recipient MAY reply with `ACK_RECEIPT`:
 - Encrypted with `ChaCha20-Poly1305(ack_key_dir, nonce, AAD, ack_plaintext)` using the peer's directional `ack_key_*` (derived during the Noise handshake).
 - `ack_plaintext` (10 bytes): `acked_epoch (u16 LE)` || `acked_seq (u32 LE)` || `status_code (u8: 0=OK, 1=REJECTED_POLICY, 2=RATE_LIMITED)` || `hops_observed (u8)` || `reserved (u16 = 0)`.
-- **Security Guarantee:** Only the genuine destination holding `ack_key_dir` can forge an `ACK_RECEIPT`. Relays cannot spoof delivery receipts, and `want_ack` MUST be `0` on `ACK_RECEIPT` (preventing ACK-to-ACK loops).
+- **Security Guarantee:** Only the genuine destination holding `ack_key_dir` can forge an `ACK_RECEIPT`. Relays cannot spoof delivery receipts, and `want_ack` MUST be `0` on `ACK_RECEIPT` (preventing ACK-to-ACK loops). Because `ack_key_dir` is session-scoped, senders MUST enforce strictly monotonic `(epoch, seq)` across `ACK_RECEIPT` emissions (refusing any repeated or regressed pair) so `(ack_key_dir, nonce)` is never reused.
 
 ---
 
@@ -136,3 +147,4 @@ Kestrel provides two explicit group security modes, configured per group via its
 - For bandwidth-critical sensor/telemetry groups where every member is mutually trusted (no A3 intra-group threat) and full 213-byte LoRa payloads are required:
   - Per-sender key derived as `k_sender = HKDF-Expand(group_secret, "kestrel-v1-symgrp" || group_id || src_id, 32)` (preventing cross-sender nonce collisions even under a shared group secret).
   - **Hard Guard:** `group_secret` MUST be a high-entropy 256-bit key (no 1-byte or well-known default PSKs exist in Kestrel). Mode B groups MUST NEVER accept `Admin` (`app_port = 4`) or `SenderKeyDist` (`app_port = 3`), and UI/API layers MUST mark Mode B messages as `group_authenticated_only` (not individually signed).
+  - **Nonce Monotonicity & Replay Window:** Because Mode B derives a static per-sender key `k_sender`, `GroupChannel` MUST enforce strictly monotonic `(epoch, seq)` on transmission (refusing repeats/regressions; nodes MUST persist and increment `epoch` in flash across reboots before resetting `seq`), and MUST maintain a per-sender sliding replay window (at least 64 sequences per epoch) rejecting replayed or old-epoch frames before delivery.

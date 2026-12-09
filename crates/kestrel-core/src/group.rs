@@ -218,6 +218,29 @@ pub struct DecryptedGroupFrame {
     pub individually_signed: bool,
 }
 
+#[derive(Clone, Copy)]
+struct SymReplaySlot {
+    used: bool,
+    sender_id: [u8; 8],
+    last_epoch: u16,
+    max_seq: u32,
+    bitmap: u64,
+    lru_tick: u64,
+}
+
+impl SymReplaySlot {
+    const fn empty() -> Self {
+        Self {
+            used: false,
+            sender_id: [0u8; 8],
+            last_epoch: 0,
+            max_seq: 0,
+            bitmap: 0,
+            lru_tick: 0,
+        }
+    }
+}
+
 /// Fixed-size, zero-heap group channel state.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct GroupChannel<const MAX_MEMBERS: usize> {
@@ -229,6 +252,12 @@ pub struct GroupChannel<const MAX_MEMBERS: usize> {
     mode: GroupMode,
     group_secret: Option<[u8; 32]>,
     chains: [SenderChain; MAX_MEMBERS],
+    #[zeroize(skip)]
+    last_tx: Option<(u16, u32)>,
+    #[zeroize(skip)]
+    sym_replay: [SymReplaySlot; MAX_MEMBERS],
+    #[zeroize(skip)]
+    sym_replay_tick: u64,
 }
 
 impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
@@ -247,6 +276,9 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
             mode,
             group_secret,
             chains: [SenderChain::empty(); MAX_MEMBERS],
+            last_tx: None,
+            sym_replay: [SymReplaySlot::empty(); MAX_MEMBERS],
+            sym_replay_tick: 0,
         })
     }
 
@@ -342,8 +374,86 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
             .find(|slot| slot.used && slot.sender_id == sender_id)
     }
 
+    fn is_sym_replay(&self, sender_id: [u8; 8], epoch: u16, seq: u32) -> bool {
+        for slot in &self.sym_replay {
+            if !slot.used || slot.sender_id != sender_id {
+                continue;
+            }
+            if epoch < slot.last_epoch {
+                return true;
+            }
+            if epoch > slot.last_epoch {
+                return false;
+            }
+            if seq > slot.max_seq {
+                return false;
+            }
+            let diff = slot.max_seq - seq;
+            if diff >= 64 {
+                return true;
+            }
+            return ((slot.bitmap >> diff) & 1) != 0;
+        }
+        false
+    }
+
+    fn record_sym_seen(&mut self, sender_id: [u8; 8], epoch: u16, seq: u32) {
+        self.sym_replay_tick = self.sym_replay_tick.wrapping_add(1);
+        let tick = self.sym_replay_tick;
+        let mut free_idx: Option<usize> = None;
+        let mut lru_idx: usize = 0;
+        let mut lru_tick: u64 = u64::MAX;
+        for (i, slot) in self.sym_replay.iter_mut().enumerate() {
+            if slot.used && slot.sender_id == sender_id {
+                if epoch > slot.last_epoch {
+                    slot.last_epoch = epoch;
+                    slot.max_seq = seq;
+                    slot.bitmap = 1;
+                } else if epoch == slot.last_epoch {
+                    if seq > slot.max_seq {
+                        let shift = seq - slot.max_seq;
+                        slot.bitmap = if shift >= 64 {
+                            1
+                        } else {
+                            (slot.bitmap << shift) | 1
+                        };
+                        slot.max_seq = seq;
+                    } else {
+                        let diff = slot.max_seq - seq;
+                        if diff < 64 {
+                            slot.bitmap |= 1u64 << diff;
+                        }
+                    }
+                }
+                slot.lru_tick = tick;
+                return;
+            }
+            if !slot.used && free_idx.is_none() {
+                free_idx = Some(i);
+            }
+            if slot.used && slot.lru_tick < lru_tick {
+                lru_tick = slot.lru_tick;
+                lru_idx = i;
+            }
+        }
+        let target = free_idx.unwrap_or(lru_idx);
+        if let Some(dst) = self.sym_replay.get_mut(target) {
+            *dst = SymReplaySlot {
+                used: true,
+                sender_id,
+                last_epoch: epoch,
+                max_seq: seq,
+                bitmap: 1,
+                lru_tick: tick,
+            };
+        }
+    }
+
     /// Encrypt (and in Mode A, Ed25519-sign) a `GROUP_DATA` frame into `out`.
-    #[allow(clippy::too_many_arguments)]
+    /// Enforces strictly monotonic `(epoch, seq)` across sends so Mode B (and
+    /// Mode A) can never reuse a ChaCha20-Poly1305 `(key, nonce)` pair. Callers
+    /// MUST persist and increment `epoch` across reboots before resetting `seq`.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn encrypt_group(
         &mut self,
         sender: &NodeIdentity,
@@ -355,6 +465,12 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
         out: &mut [u8],
     ) -> Result<usize, CryptoError> {
         check_group_allowed_port(cbor_payload)?;
+        if let Some((last_ep, last_seq)) = self.last_tx {
+            let strictly_newer = epoch > last_ep || (epoch == last_ep && seq > last_seq);
+            if !strictly_newer {
+                return Err(CryptoError::ReplayOrMissingSkippedKey);
+            }
+        }
 
         let sig_overhead = if self.mode == GroupMode::SignedSenderKeys {
             64
@@ -387,7 +503,7 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
         let aad = build_group_aad(out, &self.group_id)?;
         let nonce = build_nonce(DOMAIN_GROUP_DATA, DIR_GROUP_OR_LINK, epoch, seq);
 
-        let mut mk = match self.mode {
+        let (mut mk, mut next_ck_opt) = match self.mode {
             GroupMode::SignedSenderKeys => {
                 let slot = self
                     .find_chain_mut(*sender.node_id())
@@ -395,15 +511,16 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
                 let ep_le = epoch.to_le_bytes();
                 let sq_le = seq.to_le_bytes();
                 let key = hkdf_expand_32(&slot.chain_key, &[b"kestrel-v1-grp-mk", &ep_le, &sq_le]);
-                slot.chain_key = hkdf_expand_32(&slot.chain_key, &[b"kestrel-v1-grp-ck"]);
-                key
+                let next_ck = hkdf_expand_32(&slot.chain_key, &[b"kestrel-v1-grp-ck"]);
+                (key, Some(next_ck))
             }
             GroupMode::SymmetricGroup => {
                 let secret = self.group_secret.ok_or(CryptoError::InvalidKeyLength)?;
-                hkdf_expand_32(
+                let key = hkdf_expand_32(
                     &secret,
                     &[b"kestrel-v1-symgrp", &self.group_id, sender.node_id()],
-                )
+                );
+                (key, None)
             }
         };
 
@@ -419,9 +536,15 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
             cbor_payload.len(),
         );
         mk.zeroize();
-        let ct_len = ct_res?;
+        let ct_len = match ct_res {
+            Ok(n) => n,
+            Err(e) => {
+                next_ck_opt.zeroize();
+                return Err(e);
+            }
+        };
 
-        if self.mode == GroupMode::SignedSenderKeys {
+        let out_len = if self.mode == GroupMode::SignedSenderKeys {
             let imm = immutable_header_slice(out).map_err(|_| CryptoError::TruncatedFrame)?;
             let ct = out
                 .get(HEADER_LEN..HEADER_LEN + ct_len)
@@ -429,6 +552,7 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
             let mut sig_input = [0u8; 18 + 20 + 32 + 255];
             let sig_in_len = 18 + 20 + 32 + ct.len();
             if sig_in_len > sig_input.len() {
+                next_ck_opt.zeroize();
                 return Err(CryptoError::FrameTooLarge);
             }
             if let Some(s) = sig_input.get_mut(0..18) {
@@ -451,10 +575,18 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
             if let Some(dst) = out.get_mut(HEADER_LEN + ct_len..HEADER_LEN + ct_len + 64) {
                 dst.copy_from_slice(&sig);
             }
-            Ok(HEADER_LEN + ct_len + 64)
+            if let (Some(slot), Some(next_ck)) =
+                (self.find_chain_mut(*sender.node_id()), next_ck_opt)
+            {
+                slot.chain_key = next_ck;
+            }
+            next_ck_opt.zeroize();
+            HEADER_LEN + ct_len + 64
         } else {
-            Ok(HEADER_LEN + ct_len)
-        }
+            HEADER_LEN + ct_len
+        };
+        self.last_tx = Some((epoch, seq));
+        Ok(out_len)
     }
 
     /// Decrypt and authenticate a `GROUP_DATA` frame into `pt_out`.
@@ -546,6 +678,9 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
                 (n, true)
             }
             GroupMode::SymmetricGroup => {
+                if self.is_sym_replay(hdr.src_id, hdr.epoch, hdr.seq) {
+                    return Err(CryptoError::ReplayOrMissingSkippedKey);
+                }
                 let secret = self.group_secret.ok_or(CryptoError::InvalidKeyLength)?;
                 let mut k_sender = hkdf_expand_32(
                     &secret,
@@ -559,6 +694,9 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
 
         let pt_slice = pt_out.get(..pt_len).ok_or(CryptoError::TruncatedFrame)?;
         check_group_allowed_port(pt_slice)?;
+        if self.mode == GroupMode::SymmetricGroup {
+            self.record_sym_seen(hdr.src_id, hdr.epoch, hdr.seq);
+        }
         Ok(DecryptedGroupFrame {
             header: hdr,
             plaintext_len: pt_len,

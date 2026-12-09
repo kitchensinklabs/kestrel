@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+[package]
+name = "kestrel-geotz"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-heap #![no_std] offline GPS/coordinate timezone + DST resolver for Kestrel (adapted from geotz-embedded)"
+
+[lints]
+workspace = true

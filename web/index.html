@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: Apache-2.0 OR MIT -->
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Kestrel Console</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">K</div>
+        <div>
+          <div>KESTREL CONSOLE</div>
+          <div class="brand-sub">RFC-0001..0006 Multi-Mesh Interface</div>
+        </div>
+      </div>
+
+      <div class="topbar-mid">
+        <span class="status-chip" id="connChip"><span class="dot" id="connDot"></span><span id="connText">Disconnected</span></span>
+        <span class="status-chip mono" id="clockChip">Geo-TZ: --:-- UTC+00:00</span>
+        <span class="status-chip mono" id="rfChip">906.875 MHz · SF9 · 0x5464</span>
+      </div>
+
+      <div class="topbar-right">
+        <button class="btn primary" id="btnSerial" title="Connect via Web Serial (USB-CDC 115200)">USB Serial</button>
+        <button class="btn ble" id="btnBle" title="Connect via Web Bluetooth (KS-BLE-1)">BLE Piconet</button>
+        <button class="btn" id="btnSim" title="Load rich multi-mesh simulator">Live Demo</button>
+        <button class="btn" id="btnDisconnect" disabled>Disconnect</button>
+        <button class="btn" id="btnTheme" title="Switch Dark / Light theme">Light</button>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <aside class="sidebar">
+        <div class="nav-group">
+          <div class="nav-label">Mission Views</div>
+          <button class="nav-item active" data-view="chat">
+            <span>Multi-Mesh Chat</span>
+            <span class="nav-badge" id="badgeChat">0</span>
+          </button>
+          <button class="nav-item" data-view="topology">
+            <span>Mesh &amp; Piconet</span>
+            <span class="nav-badge" id="badgePeers">0</span>
+          </button>
+          <button class="nav-item" data-view="bridge">
+            <span>Gateways &amp; Bridge</span>
+            <span class="nav-badge" id="badgeRules">0</span>
+          </button>
+          <button class="nav-item" data-view="radio">
+            <span>Radio &amp; Geo-TZ</span>
+            <span class="nav-badge" id="badgeWd">OK</span>
+          </button>
+          <button class="nav-item" data-view="settings">
+            <span>Device &amp; Security</span>
+            <span class="nav-badge" id="badgeEpoch">E0</span>
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-label">Mesh Provenance Legend</div>
+          <div style="display:flex;flex-direction:column;gap:5px;padding:0 6px;">
+            <span class="pill net-ks">★ Kestrel Native (T0)</span>
+            <span class="pill net-mt">~ Meshtastic PSK/PKI (T1/T2)</span>
+            <span class="pill net-mc">+ MeshCore Signed/Ch (T1/T2)</span>
+            <span class="pill net-rns">+ Reticulum / CryptoNet</span>
+            <span class="pill net-ext">! External Unauth (T3)</span>
+          </div>
+        </div>
+
+        <div class="node-card-mini mono">
+          <div class="card-title" style="margin-bottom:6px;">Attached Node</div>
+          <div class="kv"><span>Board</span><strong id="miniBoard">—</strong></div>
+          <div class="kv"><span>NodeId</span><strong id="miniId">—</strong></div>
+          <div class="kv"><span>Role</span><strong id="miniRole">—</strong></div>
+          <div class="kv"><span>KENC</span><strong id="miniKenc">—</strong></div>
+          <div class="kv"><span>TX / RX</span><strong id="miniTxRx">0 / 0</strong></div>
+          <div class="kv"><span>BLE</span><strong id="miniBle">OFF</strong></div>
+        </div>
+      </aside>
+
+      <main class="main-pane">
+        <!-- VIEW 1: MULTI-MESH CHAT -->
+        <section class="view active" id="view-chat">
+          <div class="section-head">
+            <div>
+              <h2>Unified Multi-Mesh Feed</h2>
+              <div class="section-sub">Color-coded by origin network &amp; non-downgrade RFC-0006 trust tier. Click any message to inspect provenance &amp; link metrics.</div>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <input type="text" id="chatSearch" placeholder="Search messages or sender..." style="width:210px;" />
+              <button class="btn sm" id="btnSyncFilter">Sync Filter to Device</button>
+              <button class="btn sm" id="btnBeaconTop">Send Beacon</button>
+            </div>
+          </div>
+
+          <div class="filter-bar" id="chatFilters">
+            <button class="chip-btn active" data-filter="all">All Meshes</button>
+            <button class="chip-btn" data-filter="kestrel">★ Kestrel</button>
+            <button class="chip-btn" data-filter="meshtastic">~ Meshtastic</button>
+            <button class="chip-btn" data-filter="meshcore">+ MeshCore</button>
+            <button class="chip-btn" data-filter="reticulum">+ Reticulum</button>
+            <button class="chip-btn" data-filter="rf">LoRa RF</button>
+            <button class="chip-btn" data-filter="ble">BLE Piconet</button>
+          </div>
+
+          <div class="chat-layout">
+            <div class="chat-main">
+              <div class="msg-list" id="msgList"></div>
+
+              <form class="composer" id="chatForm">
+                <div class="composer-top">
+                  <select id="sendMode">
+                    <option value="group">Mode A Group (LoRa)</option>
+                    <option value="ble_group">Mode A Group (BLE Piconet)</option>
+                    <option value="dm">Noise_IK Direct DM (LoRa)</option>
+                    <option value="ble_dm">Noise_IK Direct DM (BLE)</option>
+                  </select>
+                  <select id="dmTargetSelect" style="min-width:175px;">
+                    <option value="">Select peer for DM…</option>
+                  </select>
+                  <label class="toggle-label" title="RFC-0005/0006 Axiom G3: immutable header consent bit allowing gateway bridging">
+                    <input type="checkbox" id="chkOkToBridge" />
+                    <span>ok_to_bridge (Axiom G3 consent)</span>
+                  </label>
+                </div>
+                <div class="composer-row">
+                  <input type="text" id="chatInput" maxlength="120" placeholder="Type encrypted Kestrel message…" autocomplete="off" />
+                  <button type="submit" class="btn primary">Send</button>
+                </div>
+              </form>
+            </div>
+
+            <aside class="card" id="msgInspector">
+              <div class="card-title">Provenance &amp; Packet Inspector</div>
+              <div id="inspectorBody" style="color:var(--text-dim);font-size:12.5px;">
+                Select any message in the feed to inspect its origin mesh family, non-downgrade RFC-0006 trust tier, transport, hop count, RSSI/SNR, and delivery receipt.
+              </div>
+            </aside>
+          </div>
+        </section>
+
+        <!-- VIEW 2: MESH & BLE PICONET TOPOLOGY -->
+        <section class="view" id="view-topology">
+          <div class="section-head">
+            <div>
+              <h2>Mesh &amp; BLE 5.0 Piconet Topology</h2>
+              <div class="section-sub">Solid emerald/amber edges = LoRa RF links · Dashed cyan edges = encrypted BLE 5.0 Piconet links (KS-BLE-1).</div>
+            </div>
+            <div style="display:flex;gap:8px;">
+              <button class="btn sm" id="btnTopoBeacon">RF Beacon</button>
+              <button class="btn sm ble" id="btnTopoBleBeacon">BLE Beacon</button>
+              <button class="btn sm" id="btnRefreshState">Refresh State</button>
+            </div>
+          </div>
+
+          <div class="topo-wrap">
+            <div class="topo-svg-box">
+              <svg class="topo-svg" id="topoSvg" viewBox="0 0 680 440"></svg>
+            </div>
+            <aside class="card" id="peerDetailCard">
+              <div class="card-title">Selected Peer &amp; SAS Verification</div>
+              <div id="peerDetailBody" style="color:var(--text-dim);font-size:12.5px;">
+                Click any node in the topology map or table below to compare 6-digit Noise_IK SAS codes, pin keys to the non-evictable KeyStore partition, or initiate a DM session.
+              </div>
+            </aside>
+          </div>
+
+          <div class="card">
+            <div class="card-title">Verified KeyStore Peers &amp; Piconet Slots</div>
+            <table>
+              <thead>
+                <tr>
+                  <th>NodeId</th>
+                  <th>Transport</th>
+                  <th>Epoch</th>
+                  <th>NextHop</th>
+                  <th>Noise_IK SAS</th>
+                  <th>KeyStore</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="peerTableBody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- VIEW 3: GATEWAYS & SELECTIVE BRIDGE POLICY -->
+        <section class="view" id="view-bridge">
+          <div class="section-head">
+            <div>
+              <h2>Gateways &amp; Selective Bridge Policy (RFC-0006)</h2>
+              <div class="section-sub">Fail-closed cross-mesh policy engine with non-downgrade trust enforcement, BLAKE2s loop/dedup guard, and per-rule token buckets.</div>
+            </div>
+            <div style="display:flex;gap:8px;">
+              <button class="btn" id="btnToggleGwMaster">Master: FAIL-CLOSED</button>
+              <button class="btn" id="btnToggleOpaque">Opaque Uplink: OFF</button>
+            </div>
+          </div>
+
+          <div class="grid-4">
+            <div class="card">
+              <div class="card-title">Master Switch</div>
+              <div class="stat-val" id="statGwMaster">OFF</div>
+              <div class="stat-sub">RFC-0006 §5 fail-closed default</div>
+            </div>
+            <div class="card">
+              <div class="card-title">Installed Rules</div>
+              <div class="stat-val mono" id="statGwRules">0 / 8</div>
+              <div class="stat-sub">Persisted in KENC flash (KGWP)</div>
+            </div>
+            <div class="card">
+              <div class="card-title">Bridged Allowed</div>
+              <div class="stat-val mono" style="color:var(--ok);" id="statGwAllow">0</div>
+              <div class="stat-sub">Verified + deduped + rate-checked</div>
+            </div>
+            <div class="card">
+              <div class="card-title">Policy Drops</div>
+              <div class="stat-val mono" style="color:var(--warn);" id="statGwDrop">0</div>
+              <div class="stat-sub">No consent / loop / rate / tier</div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-title">Install / Update BridgePolicyRule</div>
+              <form id="ruleForm" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+                <label>Rule ID (0..7)<br><input type="number" id="rId" min="0" max="7" value="0" style="width:100%;" /></label>
+                <label>Max Rate (msg/min)<br><input type="number" id="rRate" min="1" max="30" value="10" style="width:100%;" /></label>
+                <label>Source Mesh Family<br>
+                  <select id="rSrcFam" style="width:100%;">
+                    <option value="1">1 — Meshtastic (EXT_LORA_PSK)</option>
+                    <option value="2">2 — MeshCore (EXT_LORA_REPEATER)</option>
+                    <option value="0">0 — Kestrel Native</option>
+                    <option value="3">3 — Reticulum (EXT_CRYPTO_NET)</option>
+                  </select>
+                </label>
+                <label>Source Tag (or * for ext)<br><input type="text" id="rSrcTag" value="LongFast" maxlength="16" style="width:100%;" /></label>
+                <label>Dest Mesh Family<br>
+                  <select id="rDstFam" style="width:100%;">
+                    <option value="0">0 — Kestrel Native</option>
+                    <option value="2">2 — MeshCore (EXT_LORA_REPEATER)</option>
+                    <option value="1">1 — Meshtastic (EXT_LORA_PSK)</option>
+                    <option value="3">3 — Reticulum (EXT_CRYPTO_NET)</option>
+                  </select>
+                </label>
+                <label>Exact Dest Tag<br><input type="text" id="rDstTag" value="ks-bench" maxlength="16" style="width:100%;" /></label>
+                <label>Max Trust Tier<br>
+                  <select id="rMaxTier" style="width:100%;">
+                    <option value="1">T1 — Strong Signed Only (+)</option>
+                    <option value="2" selected>T2 — Up to Shared Secret (~)</option>
+                    <option value="3">T3 — Include Unauthenticated (!)</option>
+                  </select>
+                </label>
+                <label>Max Bridge Hops (1..2)<br><input type="number" id="rMaxHops" min="1" max="2" value="1" style="width:100%;" /></label>
+                <div style="grid-column:1 / -1;display:flex;gap:12px;align-items:center;margin-top:4px;">
+                  <label class="toggle-label"><input type="checkbox" id="rKindText" checked /> Text</label>
+                  <label class="toggle-label"><input type="checkbox" id="rKindPos" /> Position</label>
+                  <label class="toggle-label"><input type="checkbox" id="rKindTel" /> Telemetry</label>
+                  <button type="submit" class="btn primary" style="margin-left:auto;">Save Rule to Node</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="card">
+              <div class="card-title">Test Gateway Envelope Injection (BLE Piconet)</div>
+              <form id="gwTestForm" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+                <label>Origin Tag<br><input type="text" id="gwTestTag" value="MT-LF" maxlength="12" style="width:100%;" /></label>
+                <label>Trust Tier<br>
+                  <select id="gwTestTier" style="width:100%;">
+                    <option value="1">T1 — External Strong Signed (+)</option>
+                    <option value="2" selected>T2 — External Shared Secret (~)</option>
+                    <option value="3">T3 — External Unauthenticated (!)</option>
+                  </select>
+                </label>
+                <label>Origin Sender Label<br><input type="text" id="gwTestSender" value="Alice" maxlength="16" style="width:100%;" /></label>
+                <label>Payload Text<br><input type="text" id="gwTestText" value="Trailhead clear!" maxlength="64" style="width:100%;" /></label>
+                <div style="grid-column:1 / -1;display:flex;justify-content:flex-end;">
+                  <button type="submit" class="btn ble">Send GatewayEnvelope (ble_gw)</button>
+                </div>
+              </form>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title">Active BridgePolicyRules</div>
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Route</th>
+                  <th>Allowed Kinds</th>
+                  <th>Max Trust</th>
+                  <th>Hops</th>
+                  <th>Rate Cap</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="rulesTableBody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- VIEW 4: RADIO, SX1262 WATCHDOG & GEO-TZ -->
+        <section class="view" id="view-radio">
+          <div class="section-head">
+            <div>
+              <h2>Radio PHY, SX1262 RX Watchdog &amp; Embedded Geo-TZ</h2>
+              <div class="section-sub">Real-time continuous-RX AGC deafness telemetry (+3 dB boosted RX gain) and offline 0.1° coordinate-to-timezone DST resolver.</div>
+            </div>
+            <button class="btn sm" id="btnPollWd">Sample Watchdog</button>
+          </div>
+
+          <div class="card">
+            <div class="card-title">
+              <span>Live SX1262 Instantaneous RSSI vs Quiet Noise-Floor Baseline</span>
+              <span class="mono" id="sparkLegend">INST: -- dBm · BASE: -- dBm · +8 dB trigger</span>
+            </div>
+            <canvas class="spark-canvas" id="rssiCanvas" width="900" height="150"></canvas>
+          </div>
+
+          <div class="grid-4">
+            <div class="card">
+              <div class="card-title">Quiet Baseline</div>
+              <div class="stat-val mono" id="wdBase">-- dBm</div>
+              <div class="stat-sub">Quietest steady 150 ms block</div>
+            </div>
+            <div class="card">
+              <div class="card-title">Floor Restarts</div>
+              <div class="stat-val mono" id="wdFloor">0</div>
+              <div class="stat-sub">AGC lockup recoveries</div>
+            </div>
+            <div class="card">
+              <div class="card-title">Preamble Stalls</div>
+              <div class="stat-val mono" id="wdPre">0</div>
+              <div class="stat-sub">Hung-modem recoveries</div>
+            </div>
+            <div class="card">
+              <div class="card-title">Deaf Time</div>
+              <div class="stat-val mono" id="wdDeaf">0 ms</div>
+              <div class="stat-sub">CRC errors: <span id="wdCrc">0</span></div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-title">Embedded Geo-TZ &amp; Local Clock Sync (All Devices)</div>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;">
+                <div><span style="color:var(--text-dim);font-size:12px;">Resolved Local Time</span><div class="stat-val mono" id="geoClock">--:--</div></div>
+                <div><span style="color:var(--text-dim);font-size:12px;">UTC Offset &amp; DST</span><div class="stat-val mono" id="geoOffset">UTC+00:00</div></div>
+              </div>
+              <form id="geoForm" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+                <label>Latitude<br><input type="number" step="0.0001" id="geoLat" value="37.8044" style="width:100%;" /></label>
+                <label>Longitude<br><input type="number" step="0.0001" id="geoLon" value="-122.2712" style="width:100%;" /></label>
+                <div style="grid-column:1 / -1;display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
+                  <button type="submit" class="btn primary">Sync Coords + Clock to Node</button>
+                  <button type="button" class="btn" id="btnBrowserGeo">Use Browser GPS</button>
+                  <button type="button" class="btn" id="btnTzAuto">Auto Geo-TZ</button>
+                </div>
+              </form>
+              <div style="margin-top:10px;font-size:11.5px;color:var(--text-faint);">
+                Offline 0.1° RLE grid (172 KB flash, local-hour DST). Timezone boundaries © OpenStreetMap contributors via timezone-boundary-builder (ODbL 1.0).
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title">SX1262 Radio Parameters</div>
+              <div class="mono" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:12.5px;">
+                <div>Frequency: <strong id="rfFreq">906.875 MHz</strong></div>
+                <div>Modem: <strong id="rfModem">SF9 / BW250 / CR4/5</strong></div>
+                <div>Sync Word: <strong id="rfSync">0x5464 (0x56)</strong></div>
+                <div>RX Gain: <strong>+3 dB Boosted (0x96)</strong></div>
+                <div>Silicon: <strong id="rfSilicon">—</strong></div>
+                <div>Last Link: <strong id="rfLastLink">—</strong></div>
+              </div>
+              <div style="margin-top:14px;display:flex;align-items:center;gap:10px;">
+                <label style="flex:1;">TX Power (<strong id="txPwrLabel">+8 dBm</strong>)<br>
+                  <input type="range" id="txPwrSlider" min="-9" max="14" value="8" style="width:100%;" />
+                </label>
+                <button class="btn sm" id="btnApplyTxPwr">Apply TX Power</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 5: DEVICE & SECURITY SETTINGS -->
+        <section class="view" id="view-settings">
+          <div class="section-head">
+            <div>
+              <h2>Device Settings, Theme Sync &amp; Security Controls</h2>
+              <div class="section-sub">Manage Kestrel forwarding role, on-device display theme &amp; page, KENC flash persistence, and group sender-key rotation.</div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-title">On-Device Display &amp; Theme Control</div>
+              <div style="display:flex;flex-direction:column;gap:10px;">
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button class="btn" id="btnDevThemeDark">Set Device Dark Theme</button>
+                  <button class="btn" id="btnDevThemeLight">Set Device Light Theme</button>
+                </div>
+                <div style="font-size:12px;color:var(--text-dim);">Jump Attached Screen (P4 / T-Deck / T3-S3) to Page:</div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                  <button class="btn sm" data-devpage="0">0 · DASH</button>
+                  <button class="btn sm" data-devpage="1">1 · CHAT</button>
+                  <button class="btn sm" data-devpage="2">2 · PEERS</button>
+                  <button class="btn sm" data-devpage="3">3 · BRIDGE</button>
+                  <button class="btn sm" data-devpage="4">4 · RADIO</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-title">Routing Role &amp; Key Management</div>
+              <div style="display:flex;flex-direction:column;gap:10px;">
+                <div style="display:flex;gap:8px;align-items:center;">
+                  <select id="roleSelect">
+                    <option value="client">Client (Handheld)</option>
+                    <option value="backbone">RouterBackbone (Fast Slot)</option>
+                    <option value="fill">RouterFill (Secondary)</option>
+                    <option value="leaf">Leaf (No Relay)</option>
+                  </select>
+                  <button class="btn sm" id="btnSetRole">Apply Role</button>
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button class="btn sm" id="btnSavePeers">Save KeyStore (KENC)</button>
+                  <button class="btn sm" id="btnSaveReplay">Save Replay Table</button>
+                  <button class="btn sm ok" id="btnRekey">Rotate Mode A Sender Key</button>
+                  <button class="btn sm" id="btnDsiStat">Display Diagnostics</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Collapsible Raw Serial / BLE Console Drawer -->
+    <div class="console-drawer" id="consoleDrawer">
+      <div class="console-bar" id="consoleToggle">
+        <span class="mono">▸ Raw Serial / KS-BLE-1 Console (<span id="consoleCount">0</span> lines)</span>
+        <span style="font-size:11px;">Click to expand/collapse</span>
+      </div>
+      <div class="console-body">
+        <div class="console-log mono" id="consoleLog"></div>
+        <form id="rawCmdForm" style="display:flex;gap:8px;">
+          <input type="text" id="rawCmdInput" class="mono" placeholder="Send raw Kestrel console command (e.g. info, json_state, rx_watchdog, ble_status)..." style="flex:1;" />
+          <button type="submit" class="btn sm">Send Raw</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

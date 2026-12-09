@@ -214,7 +214,7 @@ Carried inside the standard `RFC-0002 §4` payload map (`{ 0: 6, 1: <GatewayEnve
   2:  tstr,         // src_net_tag    (1..16 printable ASCII bytes, e.g. "mt-lf", "mc-us", "rns-0", "ks-grp")
   3:  uint,         // dst_net_family (NetworkFamily u8)
   4:  tstr,         // dst_net_tag    (1..16 printable ASCII bytes, e.g. "ks-bench", "mt-lf")
-  5:  uint,         // trust_tier     (1..=3 when src_net_family != 0; MUST NOT be 0 for external origin)
+  5:  uint,         // trust_tier     (1..=3 for external/bridge; MUST NOT be 0 when src_net_family != 0 OR dir in {0, 2}; dir == 0 MUST have src_net_family != 0)
   6:  bstr,         // origin_addr    (1..32 bytes: opaque sender address/pubkey-hash on origin network)
   7:  tstr,         // origin_label   (0..24 UTF-8 bytes: sanitized display handle; control chars forbidden)
   8:  bstr,         // origin_msg_id  (4..16 bytes: origin packet ID or BLAKE2s content hash for dedup)

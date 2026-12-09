@@ -9,6 +9,7 @@
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
@@ -864,6 +865,85 @@ fn authorize_sas_interactive<R: BufRead, W: Write>(
     Ok(())
 }
 
+const WEB_INDEX_HTML: &str = include_str!("../../../web/index.html");
+const WEB_STYLES_CSS: &str = include_str!("../../../web/styles.css");
+const WEB_PROTO_JS: &str = include_str!("../../../web/kestrel-proto.js");
+const WEB_APP_JS: &str = include_str!("../../../web/app.js");
+
+fn web_asset_for_path(path: &str) -> Option<(&'static str, &'static str)> {
+    let clean = path.split('?').next().unwrap_or("/");
+    match clean {
+        "/" | "/index.html" => Some(("text/html; charset=utf-8", WEB_INDEX_HTML)),
+        "/styles.css" => Some(("text/css; charset=utf-8", WEB_STYLES_CSS)),
+        "/kestrel-proto.js" => Some(("application/javascript; charset=utf-8", WEB_PROTO_JS)),
+        "/app.js" => Some(("application/javascript; charset=utf-8", WEB_APP_JS)),
+        _ => None,
+    }
+}
+
+fn run_web_server(args: &[String]) -> Result<(), String> {
+    let mut bind = "127.0.0.1".to_string();
+    let mut port: u16 = 8080;
+    let mut i = 0usize;
+    while let Some(arg) = args.get(i) {
+        match arg.as_str() {
+            "--bind" => {
+                if let Some(v) = args.get(i + 1) {
+                    bind.clone_from(v);
+                }
+                i += 2;
+            }
+            "--port" => {
+                if let Some(v) = args.get(i + 1) {
+                    port = v.parse::<u16>().map_err(|_| format!("invalid port: {v}"))?;
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let addr = format!("{bind}:{port}");
+    let listener = TcpListener::bind(&addr).map_err(|e| format!("bind {addr}: {e}"))?;
+    println!(
+        "[kestrel-cli] Kestrel Console SPA listening at http://{addr} (Web Serial + Web Bluetooth KS-BLE-1)"
+    );
+    for stream_res in listener.incoming() {
+        let Ok(mut stream) = stream_res else {
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut req_buf = [0u8; 2048];
+        let n = stream.read(&mut req_buf).unwrap_or(0);
+        if n == 0 {
+            continue;
+        }
+        let req_str = String::from_utf8_lossy(req_buf.get(..n).unwrap_or(&[]));
+        let req_path = req_str
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/");
+        if let Some((ctype, body)) = web_asset_for_path(req_path) {
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+        } else {
+            let not_found = "404 Not Found\n";
+            let header = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                not_found.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(not_found.as_bytes());
+        }
+        let _ = stream.flush();
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut port: Option<String> = None;
@@ -897,6 +977,9 @@ fn run() -> Result<(), String> {
         }
         if first == "monitor" {
             return run_monitor(args.get(idx + 1..).unwrap_or(&[]));
+        }
+        if first == "web" {
+            return run_web_server(args.get(idx + 1..).unwrap_or(&[]));
         }
         if matches!(first, "ota-keygen" | "ota-sign" | "ota-verify") {
             return run_ota_subcommand(first, args.get(idx + 1..).unwrap_or(&[]));
@@ -1209,5 +1292,18 @@ mod tests {
         assert_eq!(st.last_rssi, "-50");
         assert_eq!(st.last_snr, "11.00");
         assert_eq!(st.events, 2);
+    }
+
+    #[test]
+    fn web_spa_assets_embedded_with_expected_content_types() {
+        let Some((ct_html, html)) = web_asset_for_path("/") else {
+            return;
+        };
+        assert!(ct_html.starts_with("text/html"));
+        assert!(html.contains("KESTREL CONSOLE"));
+        assert!(web_asset_for_path("/styles.css").is_some());
+        assert!(web_asset_for_path("/kestrel-proto.js").is_some());
+        assert!(web_asset_for_path("/app.js").is_some());
+        assert!(web_asset_for_path("/nonexistent").is_none());
     }
 }

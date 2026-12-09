@@ -9,6 +9,7 @@
 use core::fmt::{self, Write};
 
 use kestrel_bench_app::DisplayState;
+use kestrel_geotz::format_utc_offset;
 
 /// Compact 5x7 uppercase/lowercase/digit/symbol bitmap font (ASCII 0x20..=0x7E).
 /// Each glyph is 5 columns (LSB = top pixel, bit 6 = bottom pixel).
@@ -328,64 +329,155 @@ pub mod oled {
                 return;
             }
             self.fb.fill(0);
+            let oled_page = s.ui_page % 3;
 
-            // Page 0: inverted title bar with persisted boot epoch + BLE status
+            // Page 0: inverted title bar with BLE/RF status, local clock or epoch, and page indicator
             let mut l0 = LineBuf::<22>::new();
             let ble_s = if s.ble_connected { "BLE" } else { "RF " };
-            let _ = write!(l0, " KESTREL {} EP:{}", ble_s, s.epoch);
+            if let Some((hh, mm)) = s.geotz.local_hhmm {
+                let _ = write!(l0, " KS {} {:02}:{:02} {}/3", ble_s, hh, mm, oled_page + 1);
+            } else {
+                let _ = write!(l0, " KESTREL {} E:{} {}", ble_s, s.epoch, oled_page + 1);
+            }
             self.draw_str_page(0, 0, l0.as_str(), true);
 
-            // Page 1: Node ID
-            let nid = core::str::from_utf8(&s.node_id_hex).unwrap_or("?");
-            let mut l1 = LineBuf::<22>::new();
-            let _ = write!(l1, "ID:{}", nid);
-            self.draw_str_page(1, 0, l1.as_str(), false);
+            if oled_page == 1 {
+                // OLED Page 2/3: Recent Multi-Mesh Chat with Provenance Tags
+                if s.chat_count == 0 {
+                    self.draw_str_page(2, 0, "NO MESSAGES YET", false);
+                    self.draw_str_page(4, 0, "LISTENING 906.8M", false);
+                } else {
+                    let start = s.chat_count.saturating_sub(3);
+                    for (slot, i) in (start..s.chat_count).enumerate() {
+                        let e = &s.chat_log[i];
+                        let row_meta = 1 + slot * 2;
+                        let row_txt = 2 + slot * 2;
+                        let src_s = core::str::from_utf8(&e.src_short).unwrap_or("????");
+                        let tr = if e.via_ble { "B" } else { "R" };
+                        let tm = match e.trust_tier {
+                            0 => '*',
+                            1 => '+',
+                            2 => '~',
+                            _ => '!',
+                        };
+                        let mut ml = LineBuf::<22>::new();
+                        let _ = write!(
+                            ml,
+                            "[{}{}] {} {} {}H",
+                            e.net_tag_str(),
+                            tm,
+                            tr,
+                            src_s,
+                            e.hops
+                        );
+                        self.draw_str_page(row_meta, 0, ml.as_str(), false);
+                        let txt = core::str::from_utf8(e.text.get(..e.text_len).unwrap_or(&[]))
+                            .unwrap_or("");
+                        self.draw_str_page(
+                            row_txt,
+                            0,
+                            txt.get(..txt.len().min(21)).unwrap_or(""),
+                            false,
+                        );
+                    }
+                }
+            } else if oled_page == 2 {
+                // OLED Page 3/3: SX1262 RX Watchdog, Geo-TZ & Bridge Policy
+                let mut l1 = LineBuf::<22>::new();
+                let _ = write!(l1, "906.8M SF{} PWR:{}", s.sf, s.tx_power_dbm);
+                self.draw_str_page(1, 0, l1.as_str(), false);
 
-            // Page 2: RF profile
-            let mut l2 = LineBuf::<22>::new();
-            let _ = write!(l2, "906.8M SF{} 0x{:04X}", s.sf, s.sync_word);
-            self.draw_str_page(2, 0, l2.as_str(), false);
+                let mut l2 = LineBuf::<22>::new();
+                let inst = s.watchdog.inst_rssi_half_db.unwrap_or(0);
+                let base = s.watchdog.baseline_half_db.unwrap_or(0);
+                let _ = write!(l2, "WD I:{} B:{} dBm", inst / 2, base / 2);
+                self.draw_str_page(2, 0, l2.as_str(), false);
 
-            // Page 3: Packet counters
-            let mut l3 = LineBuf::<22>::new();
-            let _ = write!(
-                l3,
-                "TX:{} RX:{} RLY:{}",
-                s.tx_count, s.rx_count, s.relay_count
-            );
-            self.draw_str_page(3, 0, l3.as_str(), false);
+                let mut l3 = LineBuf::<22>::new();
+                let _ = write!(
+                    l3,
+                    "RST F:{} P:{} D:{}ms",
+                    s.watchdog.restarts_floor, s.watchdog.restarts_preamble, s.watchdog.deaf_ms
+                );
+                self.draw_str_page(3, 0, l3.as_str(), false);
 
-            // Page 4: Signal & SAS
-            let mut l4 = LineBuf::<22>::new();
-            if let Some(sas) = s.last_sas {
-                let _ = write!(l4, "SAS:{:06} {}dBm", sas, s.last_rssi);
-            } else {
+                let off_b = format_utc_offset(s.geotz.offset_min);
+                let off_s = core::str::from_utf8(&off_b).unwrap_or("+00:00");
+                let mut l4 = LineBuf::<22>::new();
                 let _ = write!(
                     l4,
-                    "RSSI:{} SNR:{}.{}",
-                    s.last_rssi,
-                    s.last_snr_tenths / 10,
-                    (s.last_snr_tenths % 10).abs()
+                    "TZ:{} {}",
+                    off_s,
+                    if s.geotz.dst_active { "DST" } else { "STD" }
                 );
-            }
-            self.draw_str_page(4, 0, l4.as_str(), false);
+                self.draw_str_page(4, 0, l4.as_str(), false);
 
-            // Page 5: Headline
-            let hl =
-                core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[])).unwrap_or("");
-            self.draw_str_page(5, 0, hl, false);
+                let mut l5 = LineBuf::<22>::new();
+                let _ = write!(
+                    l5,
+                    "GW:{} R:{} A:{} D:{}",
+                    if s.gw_bridge_master { "ON" } else { "OFF" },
+                    s.gw_rule_count,
+                    s.gw_allow_count,
+                    s.gw_drop_count
+                );
+                self.draw_str_page(5, 0, l5.as_str(), false);
 
-            // Page 6 & 7: Last received message (wrapped across 2 lines)
-            let msg =
-                core::str::from_utf8(s.last_msg.get(..s.last_msg_len).unwrap_or(&[])).unwrap_or("");
-            let line_a = msg.get(..msg.len().min(21)).unwrap_or("");
-            let line_b = if msg.len() > 21 {
-                msg.get(21..msg.len().min(42)).unwrap_or("")
+                let mut l6 = LineBuf::<22>::new();
+                let _ = write!(l6, "BLE TX:{} RX:{}", s.ble_tx_count, s.ble_rx_count);
+                self.draw_str_page(6, 0, l6.as_str(), false);
+
+                let mut l7 = LineBuf::<22>::new();
+                let _ = write!(l7, "PEERS:{} ROUTES:{}", s.peer_count, s.route_count);
+                self.draw_str_page(7, 0, l7.as_str(), false);
             } else {
-                ""
-            };
-            self.draw_str_page(6, 0, line_a, false);
-            self.draw_str_page(7, 0, line_b, false);
+                // OLED Page 1/3: Primary Telemetry Summary
+                let nid = core::str::from_utf8(&s.node_id_hex).unwrap_or("?");
+                let mut l1 = LineBuf::<22>::new();
+                let _ = write!(l1, "ID:{}", nid);
+                self.draw_str_page(1, 0, l1.as_str(), false);
+
+                let mut l2 = LineBuf::<22>::new();
+                let _ = write!(l2, "906.8M SF{} 0x{:04X}", s.sf, s.sync_word);
+                self.draw_str_page(2, 0, l2.as_str(), false);
+
+                let mut l3 = LineBuf::<22>::new();
+                let _ = write!(
+                    l3,
+                    "TX:{} RX:{} RLY:{}",
+                    s.tx_count, s.rx_count, s.relay_count
+                );
+                self.draw_str_page(3, 0, l3.as_str(), false);
+
+                let mut l4 = LineBuf::<22>::new();
+                if let Some(sas) = s.last_sas {
+                    let _ = write!(l4, "SAS:{:06} {}dBm", sas, s.last_rssi);
+                } else {
+                    let _ = write!(
+                        l4,
+                        "RSSI:{} SNR:{}.{}",
+                        s.last_rssi,
+                        s.last_snr_tenths / 10,
+                        (s.last_snr_tenths % 10).abs()
+                    );
+                }
+                self.draw_str_page(4, 0, l4.as_str(), false);
+
+                let hl = core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[]))
+                    .unwrap_or("");
+                self.draw_str_page(5, 0, hl, false);
+
+                let msg = core::str::from_utf8(s.last_msg.get(..s.last_msg_len).unwrap_or(&[]))
+                    .unwrap_or("");
+                let line_a = msg.get(..msg.len().min(21)).unwrap_or("");
+                let line_b = if msg.len() > 21 {
+                    msg.get(21..msg.len().min(42)).unwrap_or("")
+                } else {
+                    ""
+                };
+                self.draw_str_page(6, 0, line_a, false);
+                self.draw_str_page(7, 0, line_b, false);
+            }
 
             self.flush();
         }
@@ -426,25 +518,71 @@ pub mod tft {
     use super::*;
     use core::cell::RefCell;
     use esp_hal::{delay::Delay, gpio::Output, spi::master::Spi, Blocking};
-    use kestrel_bench_app::DisplaySink;
+    use kestrel_bench_app::{DisplaySink, UiTheme};
+    use kestrel_core::gateway::net_family;
 
     const WIDTH: u16 = 320;
     const HEIGHT: u16 = 240;
 
-    // RGB565 high-contrast dark obsidian palette (true deep neutral dark on ST7789V IPS)
     const fn rgb565(r: u8, g: u8, b: u8) -> u16 {
         (((r as u16) & 0xF8) << 8) | (((g as u16) & 0xFC) << 3) | ((b as u16) >> 3)
     }
-    const COL_BG: u16 = rgb565(4, 6, 10);
-    const COL_HEADER: u16 = rgb565(8, 28, 46);
-    const COL_CARD: u16 = rgb565(12, 18, 26);
-    const COL_BORDER: u16 = rgb565(32, 62, 86);
-    const COL_INPUT: u16 = rgb565(10, 24, 34);
-    const COL_WHITE: u16 = rgb565(255, 255, 255);
-    const COL_CYAN: u16 = rgb565(56, 224, 255);
-    const COL_GREEN: u16 = rgb565(52, 232, 148);
-    const COL_GOLD: u16 = rgb565(255, 200, 56);
-    const COL_MUTED: u16 = rgb565(142, 166, 188);
+
+    #[derive(Clone, Copy)]
+    struct Palette {
+        bg: u16,
+        header: u16,
+        card: u16,
+        border: u16,
+        input: u16,
+        text: u16,
+        muted: u16,
+        cyan: u16,
+        green: u16,
+        amber: u16,
+        violet: u16,
+        red: u16,
+        pill_fg: u16,
+    }
+
+    const DARK_PAL: Palette = Palette {
+        bg: rgb565(4, 6, 10),
+        header: rgb565(8, 28, 46),
+        card: rgb565(12, 18, 26),
+        border: rgb565(32, 62, 86),
+        input: rgb565(10, 24, 34),
+        text: rgb565(250, 252, 255),
+        muted: rgb565(142, 166, 188),
+        cyan: rgb565(56, 224, 255),
+        green: rgb565(52, 232, 148),
+        amber: rgb565(255, 200, 56),
+        violet: rgb565(186, 130, 255),
+        red: rgb565(255, 86, 86),
+        pill_fg: rgb565(8, 12, 18),
+    };
+
+    const LIGHT_PAL: Palette = Palette {
+        bg: rgb565(236, 241, 246),
+        header: rgb565(20, 44, 68),
+        card: rgb565(255, 255, 255),
+        border: rgb565(172, 190, 208),
+        input: rgb565(226, 236, 246),
+        text: rgb565(18, 28, 40),
+        muted: rgb565(90, 108, 126),
+        cyan: rgb565(0, 122, 168),
+        green: rgb565(14, 138, 78),
+        amber: rgb565(194, 114, 0),
+        violet: rgb565(116, 62, 198),
+        red: rgb565(204, 38, 46),
+        pill_fg: rgb565(255, 255, 255),
+    };
+
+    const fn palette_for(theme: UiTheme) -> Palette {
+        match theme {
+            UiTheme::Dark => DARK_PAL,
+            UiTheme::Light => LIGHT_PAL,
+        }
+    }
 
     pub struct St7789Tft<'a, 'd> {
         spi: &'a RefCell<Spi<'d, Blocking>>,
@@ -456,6 +594,7 @@ pub mod tft {
 
     trait TftCanvas {
         fn fill_rect(&mut self, x: u16, y: u16, w: u16, h: u16, color: u16);
+        fn draw_char_1x(&mut self, x: u16, y: u16, ch: u8, fg: u16, bg: u16);
         fn draw_char_2x(&mut self, x: u16, y: u16, ch: u8, fg: u16, bg: u16);
     }
 
@@ -466,11 +605,11 @@ pub mod tft {
     }
 
     impl BandCanvas {
-        fn new(y_start: u16) -> Self {
+        fn new(y_start: u16, bg: u16) -> Self {
             Self {
                 y_start,
                 y_end: (y_start + 16).min(HEIGHT),
-                pixels: [COL_BG; 320 * 16],
+                pixels: [bg; 320 * 16],
             }
         }
     }
@@ -490,6 +629,31 @@ pub mod tft {
                 let row = usize::from(py - self.y_start) * usize::from(WIDTH);
                 for px in x..x1 {
                     self.pixels[row + usize::from(px)] = color;
+                }
+            }
+        }
+
+        fn draw_char_1x(&mut self, x: u16, y: u16, ch: u8, fg: u16, bg: u16) {
+            if x + 6 > WIDTH || y + 8 > HEIGHT {
+                return;
+            }
+            if y + 8 <= self.y_start || y >= self.y_end {
+                return;
+            }
+            let g = glyph_5x7(ch);
+            for row in 0..8usize {
+                let py = y + row as u16;
+                if py < self.y_start || py >= self.y_end {
+                    continue;
+                }
+                let dst_row = usize::from(py - self.y_start) * usize::from(WIDTH);
+                for col in 0..6usize {
+                    let on = if row < 7 && col < 5 {
+                        (g[col] & (1 << row)) != 0
+                    } else {
+                        false
+                    };
+                    self.pixels[dst_row + usize::from(x) + col] = if on { fg } else { bg };
                 }
             }
         }
@@ -526,6 +690,22 @@ pub mod tft {
         }
     }
 
+    fn draw_text_1x<C: TftCanvas>(
+        c: &mut C,
+        x0: u16,
+        y: u16,
+        text: &str,
+        max_chars: usize,
+        fg: u16,
+        bg: u16,
+    ) {
+        let bytes = text.as_bytes();
+        for i in 0..max_chars {
+            let ch = bytes.get(i).copied().unwrap_or(b' ');
+            c.draw_char_1x(x0 + (i as u16) * 6, y, ch, fg, bg);
+        }
+    }
+
     fn draw_text_2x<C: TftCanvas>(
         c: &mut C,
         x0: u16,
@@ -542,230 +722,552 @@ pub mod tft {
         }
     }
 
-    fn draw_card<C: TftCanvas>(c: &mut C, x: u16, y: u16, w: u16, h: u16, accent: u16, fill: u16) {
-        c.fill_rect(x, y, w, h, COL_BORDER);
+    #[allow(clippy::too_many_arguments)]
+    fn draw_card<C: TftCanvas>(
+        c: &mut C,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+        accent: u16,
+        fill: u16,
+        border: u16,
+    ) {
+        c.fill_rect(x, y, w, h, border);
         if w > 2 && h > 2 {
             c.fill_rect(x + 1, y + 1, w - 2, h - 2, fill);
             c.fill_rect(x + 1, y + 1, 3, h - 2, accent);
         }
     }
 
-    fn render_dashboard<C: TftCanvas>(c: &mut C, s: &DisplayState) {
-        c.fill_rect(0, 0, WIDTH, 30, COL_HEADER);
-        c.fill_rect(0, 30, WIDTH, 2, COL_CYAN);
-        let hdr_title = match s.ui_page {
-            1 => "KESTREL // CHAT [2/3]",
-            2 => "KESTREL // PEERS [3/3]",
-            _ => "KESTREL // T-DECK [1/3]",
-        };
-        draw_text_2x(c, 8, 7, hdr_title, 25, COL_WHITE, COL_HEADER);
+    fn origin_color(fam: u8, tier: u8, p: &Palette) -> u16 {
+        if fam == net_family::KESTREL {
+            p.cyan
+        } else if fam == net_family::EXT_LORA_PSK {
+            p.amber
+        } else if fam == net_family::EXT_LORA_REPEATER {
+            p.violet
+        } else if tier >= 3 {
+            p.red
+        } else {
+            p.muted
+        }
+    }
 
-        if s.ui_page == 1 {
-            // PAGE 1: Live Rolling Chat Feed
-            draw_card(c, 6, 38, WIDTH - 12, 168, COL_CYAN, COL_CARD);
-            if s.chat_count == 0 {
-                draw_text_2x(c, 14, 72, "NO MESSAGES YET", 24, COL_MUTED, COL_CARD);
-                draw_text_2x(c, 14, 104, "TYPE BELOW + ENTER", 24, COL_WHITE, COL_CARD);
+    fn fam_short(fam: u8) -> &'static str {
+        match fam {
+            net_family::KESTREL => "KS",
+            net_family::EXT_LORA_PSK => "PSK",
+            net_family::EXT_LORA_REPEATER => "RPT",
+            net_family::EXT_CRYPTO_NET => "CRY",
+            net_family::EXT_PACKET_RADIO => "PKT",
+            _ => "EXT",
+        }
+    }
+
+    fn render_dashboard<C: TftCanvas>(c: &mut C, s: &DisplayState) {
+        let p = palette_for(s.theme);
+        const HDR_WHITE: u16 = rgb565(255, 255, 255);
+
+        c.fill_rect(0, 0, WIDTH, HEIGHT, p.bg);
+
+        // Top Header Bar (`y=0..24`)
+        c.fill_rect(0, 0, WIDTH, 23, p.header);
+        c.fill_rect(0, 23, WIDTH, 2, p.cyan);
+        let hdr_title = match s.ui_page {
+            1 => "KESTREL // CHAT",
+            2 => "KESTREL // PEERS",
+            3 => "KESTREL // BRIDGE",
+            4 => "KESTREL // RADIO",
+            _ => "KESTREL // T-DECK",
+        };
+        draw_text_1x(c, 8, 8, hdr_title, 18, HDR_WHITE, p.header);
+        if let Some((hh, mm)) = s.geotz.local_hhmm {
+            let mut clk = LineBuf::<6>::new();
+            let _ = write!(clk, "{:02}:{:02}", hh, mm);
+            draw_text_1x(c, 224, 8, clk.as_str(), 5, DARK_PAL.cyan, p.header);
+        }
+        let ble_bg = if s.ble_connected {
+            DARK_PAL.green
+        } else {
+            rgb565(46, 66, 86)
+        };
+        c.fill_rect(264, 5, 50, 14, ble_bg);
+        draw_text_1x(
+            c,
+            271,
+            8,
+            if s.ble_connected { "BLE:UP" } else { "BLE:--" },
+            6,
+            if s.ble_connected {
+                DARK_PAL.pill_fg
             } else {
-                for i in 0..s.chat_count.min(4) {
-                    let y0 = 44 + (i as u16) * 40;
-                    let entry = &s.chat_log[i];
-                    let tag_s = core::str::from_utf8(&entry.tag).unwrap_or("MSG ");
-                    let src_s = core::str::from_utf8(&entry.src_short).unwrap_or("????");
-                    let txt_s =
-                        core::str::from_utf8(entry.text.get(..entry.text_len).unwrap_or(&[]))
-                            .unwrap_or("");
-                    let col = if &entry.tag == b"DM  "
-                        || &entry.tag == b"BDM "
-                        || &entry.tag == b"GW~ "
-                        || &entry.tag == b"GW! "
-                    {
-                        COL_GOLD
-                    } else if &entry.tag == b"TX  "
-                        || &entry.tag == b"DM> "
-                        || &entry.tag == b"BTX "
-                        || &entry.tag == b"BDM>"
-                        || &entry.tag == b"GW+ "
-                    {
-                        COL_GREEN
-                    } else {
-                        COL_CYAN
-                    };
-                    let mut top = LineBuf::<24>::new();
-                    let _ = write!(top, "{} {}", tag_s.trim(), src_s);
-                    draw_text_2x(c, 14, y0, top.as_str(), 24, col, COL_CARD);
-                    draw_text_2x(
+                HDR_WHITE
+            },
+            ble_bg,
+        );
+
+        // 5-Tab Navigation Strip (`y=26..40`)
+        const TABS: [&str; 5] = ["DASH", "CHAT", "PEER", "GW", "RF"];
+        for (idx, lbl) in TABS.iter().enumerate() {
+            let x0 = 6 + (idx as u16) * 62;
+            let active = usize::from(s.ui_page) == idx;
+            let fill = if active { p.cyan } else { p.card };
+            let fg = if active { p.pill_fg } else { p.muted };
+            c.fill_rect(x0, 26, 59, 14, if active { p.cyan } else { p.border });
+            c.fill_rect(x0 + 1, 27, 57, 12, fill);
+            let tx = x0 + (59u16.saturating_sub((lbl.len() as u16) * 6)) / 2;
+            draw_text_1x(c, tx, 29, lbl, lbl.len(), fg, fill);
+        }
+
+        match s.ui_page {
+            1 => {
+                // PAGE 1: Unified Multi-Mesh Chat Feed with Provenance Filter
+                draw_card(c, 6, 43, WIDTH - 12, 164, p.cyan, p.card, p.border);
+                let mut flt_hdr = LineBuf::<48>::new();
+                let _ = write!(
+                    flt_hdr,
+                    "FILTER:[{}]  MSGS:{}  (UP/DN=FILTER)",
+                    s.chat_filter.label(),
+                    s.chat_count
+                );
+                draw_text_1x(c, 13, 47, flt_hdr.as_str(), 48, p.cyan, p.card);
+
+                let mut matched = [0usize; 4];
+                let mut mcount = 0usize;
+                for i in (0..s.chat_count).rev() {
+                    if mcount >= 4 {
+                        break;
+                    }
+                    if let Some(e) = s.chat_log.get(i) {
+                        if s.chat_filter.matches(e) {
+                            matched[mcount] = i;
+                            mcount += 1;
+                        }
+                    }
+                }
+                if mcount == 0 {
+                    draw_text_2x(c, 14, 92, "NO MESSAGES YET", 24, p.muted, p.card);
+                    draw_text_1x(
                         c,
                         14,
-                        y0 + 18,
-                        txt_s.get(..txt_s.len().min(24)).unwrap_or(""),
-                        24,
-                        COL_WHITE,
-                        COL_CARD,
+                        120,
+                        "TYPE BELOW + ENTER OR CHANGE FILTER",
+                        44,
+                        p.text,
+                        p.card,
+                    );
+                } else {
+                    for slot in 0..mcount {
+                        let idx = matched[mcount - 1 - slot];
+                        let entry = &s.chat_log[idx];
+                        let y0 = 60 + (slot as u16) * 36;
+                        let col = origin_color(entry.src_net_family, entry.trust_tier, &p);
+                        let tm = match entry.trust_tier {
+                            0 => '*',
+                            1 => '+',
+                            2 => '~',
+                            _ => '!',
+                        };
+                        let src_s = core::str::from_utf8(&entry.src_short).unwrap_or("????");
+                        let ack_s = match entry.ack_state {
+                            2 => " ACK+",
+                            1 => " SENT",
+                            _ => "",
+                        };
+                        let mut meta = LineBuf::<48>::new();
+                        if let Some((hh, mm)) = entry.local_hhmm {
+                            let _ = write!(
+                                meta,
+                                "[{}{}] {} {} {}H{} {:02}:{:02}",
+                                entry.net_tag_str(),
+                                tm,
+                                if entry.via_ble { "BLE" } else { "RF" },
+                                src_s,
+                                entry.hops,
+                                ack_s,
+                                hh,
+                                mm
+                            );
+                        } else {
+                            let _ = write!(
+                                meta,
+                                "[{}{}] {} {} {}H {}dB{}",
+                                entry.net_tag_str(),
+                                tm,
+                                if entry.via_ble { "BLE" } else { "RF" },
+                                src_s,
+                                entry.hops,
+                                entry.rssi,
+                                ack_s
+                            );
+                        }
+                        draw_text_1x(c, 13, y0, meta.as_str(), 48, col, p.card);
+                        let txt_s =
+                            core::str::from_utf8(entry.text.get(..entry.text_len).unwrap_or(&[]))
+                                .unwrap_or("");
+                        draw_text_2x(
+                            c,
+                            13,
+                            y0 + 11,
+                            txt_s.get(..txt_s.len().min(24)).unwrap_or(""),
+                            24,
+                            p.text,
+                            p.card,
+                        );
+                    }
+                }
+            }
+            2 => {
+                // PAGE 2: Verified KeyStore Peer Roster & Piconet Links
+                draw_card(c, 6, 43, WIDTH - 12, 164, p.amber, p.card, p.border);
+                let mut sum = LineBuf::<24>::new();
+                let sum_col = if s.selected_peer.is_some() {
+                    let s4 = core::str::from_utf8(&s.selected_peer_hex[..4]).unwrap_or("????");
+                    if let Some(sas) = s.selected_peer_sas {
+                        let _ = write!(sum, "TGT:{} SAS:{:06}", s4, sas);
+                        p.green
+                    } else {
+                        let _ = write!(sum, "TGT:{} [CLK=PAIR]", s4);
+                        p.amber
+                    }
+                } else {
+                    let _ = write!(sum, "PEERS:{} RTS:{} TGT:GRP", s.peer_count, s.route_count);
+                    p.amber
+                };
+                draw_text_2x(c, 14, 49, sum.as_str(), 24, sum_col, p.card);
+                if s.peer_count == 0 {
+                    draw_text_2x(c, 14, 100, "WAITING FOR BEACONS...", 24, p.muted, p.card);
+                } else {
+                    for i in 0..s.peer_count.min(4) {
+                        let y0 = 72 + (i as u16) * 32;
+                        let peer = &s.peer_list[i];
+                        let is_sel = s.selected_peer == Some(peer.node_id);
+                        let id_s = core::str::from_utf8(&peer.id_hex).unwrap_or("?");
+                        let id8 = id_s.get(..8).unwrap_or("?");
+                        let tr = if peer.via_ble { "B" } else { "R" };
+                        let mut row = LineBuf::<24>::new();
+                        let pfx = if is_sel { ">" } else { " " };
+                        if let Some(sas) = peer.dm_sas {
+                            if peer.pinned {
+                                let _ = write!(row, "{}{} {} {:06}P", pfx, tr, id8, sas);
+                            } else {
+                                let _ = write!(row, "{}{} {} {:06}", pfx, tr, id8, sas);
+                            }
+                        } else if peer.pinned {
+                            let _ = write!(row, "{}{} {} [PIN]", pfx, tr, id8);
+                        } else if peer.next_hop != 0 {
+                            let _ = write!(row, "{}{} {} {:04X}", pfx, tr, id8, peer.next_hop);
+                        } else {
+                            let _ = write!(row, "{}{} {} E:{}", pfx, tr, id8, peer.epoch);
+                        }
+                        let row_col = if is_sel {
+                            if peer.dm_ready {
+                                p.green
+                            } else {
+                                p.amber
+                            }
+                        } else if peer.via_ble {
+                            p.cyan
+                        } else if peer.pinned {
+                            p.amber
+                        } else if peer.dm_ready {
+                            p.green
+                        } else {
+                            p.text
+                        };
+                        draw_text_2x(c, 14, y0, row.as_str(), 24, row_col, p.card);
+                    }
+                }
+            }
+            3 => {
+                // PAGE 3: Gateways & Selective Cross-Mesh Bridge Policy
+                let m_col = if s.gw_bridge_master { p.green } else { p.amber };
+                draw_card(c, 6, 43, WIDTH - 12, 38, m_col, p.card, p.border);
+                let mut m1 = LineBuf::<24>::new();
+                let _ = write!(
+                    m1,
+                    "BRIDGE: {}",
+                    if s.gw_bridge_master {
+                        "ON"
+                    } else {
+                        "FAIL-CLOSED"
+                    }
+                );
+                draw_text_2x(c, 14, 48, m1.as_str(), 24, m_col, p.card);
+                draw_text_1x(
+                    c,
+                    14,
+                    68,
+                    "CLICK OR UP/DN TO TOGGLE MASTER",
+                    44,
+                    p.muted,
+                    p.card,
+                );
+
+                draw_card(c, 6, 85, WIDTH - 12, 32, p.cyan, p.card, p.border);
+                let mut st = LineBuf::<48>::new();
+                let _ = write!(
+                    st,
+                    "ALLOW:{} DROP:{} RULES:{} OPAQUE:{} BLE:{}/{}",
+                    s.gw_allow_count,
+                    s.gw_drop_count,
+                    s.gw_rule_count,
+                    if s.opaque_bridge_enabled { "ON" } else { "OFF" },
+                    s.ble_tx_count,
+                    s.ble_rx_count
+                );
+                draw_text_1x(c, 14, 97, st.as_str(), 48, p.text, p.card);
+
+                draw_card(c, 6, 121, WIDTH - 12, 86, p.violet, p.card, p.border);
+                draw_text_1x(
+                    c,
+                    14,
+                    127,
+                    "INSTALLED BRIDGE POLICY RULES:",
+                    44,
+                    p.violet,
+                    p.card,
+                );
+                if s.gw_rule_count == 0 {
+                    draw_text_1x(
+                        c,
+                        14,
+                        150,
+                        "NONE (FAIL-CLOSED DEFAULT)",
+                        44,
+                        p.muted,
+                        p.card,
+                    );
+                    draw_text_1x(
+                        c,
+                        14,
+                        166,
+                        "ADD VIA KESTREL CONSOLE OR CLI",
+                        44,
+                        p.text,
+                        p.card,
+                    );
+                } else {
+                    for i in 0..usize::from(s.gw_rule_count).min(4) {
+                        let r = &s.gw_rules[i];
+                        let st_s = core::str::from_utf8(
+                            r.src_tag.get(..usize::from(r.src_tag_len)).unwrap_or(&[]),
+                        )
+                        .unwrap_or("*");
+                        let dt_s = core::str::from_utf8(
+                            r.dst_tag.get(..usize::from(r.dst_tag_len)).unwrap_or(&[]),
+                        )
+                        .unwrap_or("*");
+                        let mut rl = LineBuf::<48>::new();
+                        let _ = write!(
+                            rl,
+                            "#{} {}({})->{}({}) T<={} {}/M",
+                            r.rule_id,
+                            fam_short(r.src_fam),
+                            st_s,
+                            fam_short(r.dst_fam),
+                            dt_s,
+                            r.max_trust_tier,
+                            r.max_msgs_per_min
+                        );
+                        draw_text_1x(
+                            c,
+                            14,
+                            143 + (i as u16) * 15,
+                            rl.as_str(),
+                            48,
+                            origin_color(r.src_fam, r.max_trust_tier, &p),
+                            p.card,
+                        );
+                    }
+                }
+            }
+            4 => {
+                // PAGE 4: Radio PHY, SX1262 RX Watchdog, Geo-TZ & Theme
+                let wd_ok = s.watchdog.restarts_floor == 0 && s.watchdog.restarts_preamble == 0;
+                draw_card(
+                    c,
+                    6,
+                    43,
+                    WIDTH - 12,
+                    78,
+                    if wd_ok { p.green } else { p.amber },
+                    p.card,
+                    p.border,
+                );
+                let mut r1 = LineBuf::<24>::new();
+                let _ = write!(r1, "906.8M SF{} {}dBm", s.sf, s.tx_power_dbm);
+                draw_text_2x(c, 14, 48, r1.as_str(), 24, p.cyan, p.card);
+                let mut r2 = LineBuf::<48>::new();
+                let inst = s.watchdog.inst_rssi_half_db.unwrap_or(0);
+                let base = s.watchdog.baseline_half_db.unwrap_or(0);
+                let _ = write!(
+                    r2,
+                    "WD INST:{}.{} BASE:{}.{}dBm  GAIN:+3dB",
+                    inst / 2,
+                    (inst % 2).abs() * 5,
+                    base / 2,
+                    (base % 2).abs() * 5
+                );
+                draw_text_1x(c, 14, 72, r2.as_str(), 48, p.green, p.card);
+                let mut r3 = LineBuf::<48>::new();
+                let _ = write!(
+                    r3,
+                    "RST FLOOR:{} PRE:{} DEAF:{}MS CRC:{}",
+                    s.watchdog.restarts_floor,
+                    s.watchdog.restarts_preamble,
+                    s.watchdog.deaf_ms,
+                    s.crc_errors
+                );
+                draw_text_1x(c, 14, 92, r3.as_str(), 48, p.text, p.card);
+
+                draw_card(c, 6, 125, WIDTH - 12, 82, p.violet, p.card, p.border);
+                let off_b = format_utc_offset(s.geotz.offset_min);
+                let off_s = core::str::from_utf8(&off_b).unwrap_or("+00:00");
+                let mut g1 = LineBuf::<24>::new();
+                if let Some((hh, mm)) = s.geotz.local_hhmm {
+                    let _ = write!(
+                        g1,
+                        "{:02}:{:02} UTC{} {}",
+                        hh,
+                        mm,
+                        off_s,
+                        if s.geotz.dst_active { "DST" } else { "STD" }
+                    );
+                } else {
+                    let _ = write!(g1, "GEOTZ UTC{}", off_s);
+                }
+                draw_text_2x(c, 14, 132, g1.as_str(), 24, p.violet, p.card);
+                let mut g2 = LineBuf::<48>::new();
+                if s.geotz.has_coords {
+                    let _ = write!(
+                        g2,
+                        "POS: {}.{:02}, {}.{:02}  KENC:{}",
+                        s.geotz.lat_e5 / 100_000,
+                        (s.geotz.lat_e5.abs() % 100_000) / 1000,
+                        s.geotz.lon_e5 / 100_000,
+                        (s.geotz.lon_e5.abs() % 100_000) / 1000,
+                        if s.persisted { "OK" } else { "RAM" }
+                    );
+                } else {
+                    let _ = write!(
+                        g2,
+                        "POS: SYNC VIA GPS/SPA  KENC:{}",
+                        if s.persisted { "OK" } else { "RAM" }
                     );
                 }
+                draw_text_1x(c, 14, 158, g2.as_str(), 48, p.text, p.card);
+                let mut g3 = LineBuf::<48>::new();
+                let _ = write!(g3, "THEME:[{}] (CLICK/UP/DN TO SWITCH)", s.theme.label());
+                draw_text_1x(c, 14, 180, g3.as_str(), 48, p.cyan, p.card);
             }
-        } else if s.ui_page == 2 {
-            // PAGE 2: Verified KeyStore Peer Roster, NextHop Routes & DM Target Selection
-            draw_card(c, 6, 38, WIDTH - 12, 168, COL_GOLD, COL_CARD);
-            let mut sum = LineBuf::<24>::new();
-            let sum_col = if s.selected_peer.is_some() {
-                let s4 = core::str::from_utf8(&s.selected_peer_hex[..4]).unwrap_or("????");
-                if let Some(sas) = s.selected_peer_sas {
-                    let _ = write!(sum, "TGT:{} SAS:{:06}", s4, sas);
-                    COL_GREEN
-                } else {
-                    let _ = write!(sum, "TGT:{} [CLK=PAIR]", s4);
-                    COL_GOLD
-                }
-            } else {
-                let _ = write!(sum, "PEERS:{} RTS:{} TGT:GRP", s.peer_count, s.route_count);
-                COL_GOLD
-            };
-            draw_text_2x(c, 14, 44, sum.as_str(), 24, sum_col, COL_CARD);
-            if s.peer_count == 0 {
-                draw_text_2x(c, 14, 92, "WAITING FOR BEACONS...", 24, COL_MUTED, COL_CARD);
-            } else {
-                for i in 0..s.peer_count.min(4) {
-                    let y0 = 68 + (i as u16) * 34;
-                    let p = &s.peer_list[i];
-                    let is_sel = s.selected_peer == Some(p.node_id);
-                    let id_s = core::str::from_utf8(&p.id_hex).unwrap_or("?");
-                    let id8 = id_s.get(..8).unwrap_or("?");
-                    let mut row = LineBuf::<24>::new();
-                    let pfx = if is_sel { ">" } else { " " };
-                    if let Some(sas) = p.dm_sas {
-                        if p.pinned {
-                            let _ = write!(row, "{}{} {:06} PIN", pfx, id8, sas);
-                        } else {
-                            let _ = write!(row, "{}{} SAS:{:06}", pfx, id8, sas);
-                        }
-                    } else if p.pinned {
-                        let _ = write!(row, "{}{} EP:{} [PIN]", pfx, id8, p.epoch);
-                    } else if p.next_hop != 0 {
-                        let _ = write!(row, "{}{} NH:{:04X}", pfx, id8, p.next_hop);
-                    } else {
-                        let _ = write!(row, "{}{} EP:{} NO DM", pfx, id8, p.epoch);
-                    }
-                    let row_col = if is_sel {
-                        if p.dm_ready {
-                            COL_GREEN
-                        } else {
-                            COL_GOLD
-                        }
-                    } else if p.pinned {
-                        COL_GOLD
-                    } else if p.dm_ready {
-                        COL_GREEN
-                    } else {
-                        COL_WHITE
-                    };
-                    draw_text_2x(c, 14, y0, row.as_str(), 24, row_col, COL_CARD);
-                }
-            }
-        } else {
-            // PAGE 0: Primary Telemetry Dashboard
-            draw_card(
-                c,
-                6,
-                38,
-                WIDTH - 12,
-                64,
-                if s.radio_ok { COL_GREEN } else { COL_GOLD },
-                COL_CARD,
-            );
-            let mut l1 = LineBuf::<25>::new();
-            let _ = write!(
-                l1,
-                "{} EP:{} {}",
-                s.role,
-                s.epoch,
-                if s.radio_ok { "SX1262 OK" } else { "FAULT" }
-            );
-            draw_text_2x(
-                c,
-                14,
-                43,
-                l1.as_str(),
-                24,
-                if s.radio_ok { COL_GREEN } else { COL_GOLD },
-                COL_CARD,
-            );
-
-            let nid = core::str::from_utf8(&s.node_id_hex).unwrap_or("?");
-            let mut l2 = LineBuf::<25>::new();
-            let _ = write!(l2, "ID:{}", nid);
-            draw_text_2x(c, 14, 63, l2.as_str(), 24, COL_WHITE, COL_CARD);
-
-            let mut l3 = LineBuf::<25>::new();
-            let ble_tag = if s.ble_connected { "BLE:UP" } else { "BLE:--" };
-            let _ = write!(l3, "906.8M SF{} P:{} {}", s.sf, s.peer_count, ble_tag);
-            draw_text_2x(
-                c,
-                14,
-                83,
-                l3.as_str(),
-                24,
-                if s.ble_connected { COL_CYAN } else { COL_MUTED },
-                COL_CARD,
-            );
-
-            draw_card(
-                c,
-                6,
-                108,
-                WIDTH - 12,
-                46,
-                if s.last_sas.is_some() {
-                    COL_GOLD
-                } else {
-                    COL_CYAN
-                },
-                COL_CARD,
-            );
-            let mut l4 = LineBuf::<25>::new();
-            let _ = write!(
-                l4,
-                "TX:{:<3} RX:{:<3} RLY:{:<3}",
-                s.tx_count, s.rx_count, s.relay_count
-            );
-            draw_text_2x(c, 14, 114, l4.as_str(), 24, COL_CYAN, COL_CARD);
-
-            let mut l5 = LineBuf::<25>::new();
-            if let Some(sas) = s.last_sas {
-                let _ = write!(l5, "SAS:{:06}  {}dBm", sas, s.last_rssi);
-                draw_text_2x(c, 14, 134, l5.as_str(), 24, COL_GOLD, COL_CARD);
-            } else {
-                let _ = write!(
-                    l5,
-                    "RSSI:{}dBm SNR:{}.{}dB",
-                    s.last_rssi,
-                    s.last_snr_tenths / 10,
-                    (s.last_snr_tenths % 10).abs()
+            _ => {
+                // PAGE 0: Primary Telemetry Dashboard
+                draw_card(
+                    c,
+                    6,
+                    43,
+                    WIDTH - 12,
+                    58,
+                    if s.radio_ok { p.green } else { p.amber },
+                    p.card,
+                    p.border,
                 );
-                draw_text_2x(c, 14, 134, l5.as_str(), 24, COL_WHITE, COL_CARD);
+                let mut l1 = LineBuf::<25>::new();
+                let _ = write!(
+                    l1,
+                    "{} EP:{} {}",
+                    s.role,
+                    s.epoch,
+                    if s.radio_ok { "SX1262 OK" } else { "FAULT" }
+                );
+                draw_text_2x(
+                    c,
+                    14,
+                    47,
+                    l1.as_str(),
+                    24,
+                    if s.radio_ok { p.green } else { p.amber },
+                    p.card,
+                );
+
+                let nid = core::str::from_utf8(&s.node_id_hex).unwrap_or("?");
+                let mut l2 = LineBuf::<25>::new();
+                let _ = write!(l2, "ID:{}", nid);
+                draw_text_2x(c, 14, 66, l2.as_str(), 24, p.text, p.card);
+
+                let off_b = format_utc_offset(s.geotz.offset_min);
+                let off_s = core::str::from_utf8(&off_b).unwrap_or("+00:00");
+                let mut l3 = LineBuf::<48>::new();
+                let _ = write!(
+                    l3,
+                    "906.8M SF{} P:{} TZ:{} GW:{}",
+                    s.sf,
+                    s.peer_count,
+                    off_s,
+                    if s.gw_bridge_master { "ON" } else { "OFF" }
+                );
+                draw_text_1x(c, 14, 87, l3.as_str(), 48, p.cyan, p.card);
+
+                draw_card(
+                    c,
+                    6,
+                    105,
+                    WIDTH - 12,
+                    46,
+                    if s.last_sas.is_some() {
+                        p.amber
+                    } else {
+                        p.cyan
+                    },
+                    p.card,
+                    p.border,
+                );
+                let mut l4 = LineBuf::<25>::new();
+                let _ = write!(
+                    l4,
+                    "TX:{:<3} RX:{:<3} RLY:{:<3}",
+                    s.tx_count, s.rx_count, s.relay_count
+                );
+                draw_text_2x(c, 14, 110, l4.as_str(), 24, p.cyan, p.card);
+
+                let mut l5 = LineBuf::<25>::new();
+                if let Some(sas) = s.last_sas {
+                    let _ = write!(l5, "SAS:{:06}  {}dBm", sas, s.last_rssi);
+                    draw_text_2x(c, 14, 130, l5.as_str(), 24, p.amber, p.card);
+                } else {
+                    let _ = write!(
+                        l5,
+                        "RSSI:{}dBm SNR:{}.{}dB",
+                        s.last_rssi,
+                        s.last_snr_tenths / 10,
+                        (s.last_snr_tenths % 10).abs()
+                    );
+                    draw_text_2x(c, 14, 130, l5.as_str(), 24, p.text, p.card);
+                }
+
+                draw_card(c, 6, 155, WIDTH - 12, 52, p.green, p.card, p.border);
+                let hl = core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[]))
+                    .unwrap_or("");
+                draw_text_2x(c, 14, 161, hl, 24, p.green, p.card);
+
+                let msg = core::str::from_utf8(s.last_msg.get(..s.last_msg_len).unwrap_or(&[]))
+                    .unwrap_or("");
+                let line_a = msg.get(..msg.len().min(24)).unwrap_or("");
+                draw_text_2x(c, 14, 183, line_a, 24, p.text, p.card);
             }
-
-            draw_card(c, 6, 160, WIDTH - 12, 46, COL_GREEN, COL_CARD);
-            let hl =
-                core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[])).unwrap_or("");
-            draw_text_2x(c, 14, 166, hl, 24, COL_GREEN, COL_CARD);
-
-            let msg =
-                core::str::from_utf8(s.last_msg.get(..s.last_msg_len).unwrap_or(&[])).unwrap_or("");
-            let line_a = msg.get(..msg.len().min(24)).unwrap_or("");
-            draw_text_2x(c, 14, 186, line_a, 24, COL_WHITE, COL_CARD);
         }
 
         // Bottom T-Deck Keyboard Compose Bar (always active on every page!)
         let bar_accent = if s.selected_peer_dm_ready {
-            COL_GREEN
+            p.green
         } else if s.selected_peer.is_some() {
-            COL_GOLD
+            p.amber
         } else {
-            COL_CYAN
+            p.cyan
         };
-        draw_card(c, 6, 211, WIDTH - 12, 25, bar_accent, COL_INPUT);
+        draw_card(c, 6, 211, WIDTH - 12, 25, bar_accent, p.input, p.border);
         let mut comp = LineBuf::<25>::new();
         if s.compose_len > 0 {
             let typed =
@@ -777,19 +1279,19 @@ pub mod tft {
                 let start = typed.len().saturating_sub(16);
                 let _ = write!(comp, "> GRP:{}_", typed.get(start..).unwrap_or(""));
             }
-            draw_text_2x(c, 14, 216, comp.as_str(), 24, COL_GOLD, COL_INPUT);
+            draw_text_2x(c, 14, 216, comp.as_str(), 24, p.amber, p.input);
         } else if s.selected_peer.is_some() {
             let s4 = core::str::from_utf8(&s.selected_peer_hex[..4]).unwrap_or("????");
             if s.selected_peer_dm_ready {
                 let _ = write!(comp, "> DM {}: TYPE + ENT", s4);
-                draw_text_2x(c, 14, 216, comp.as_str(), 24, COL_GREEN, COL_INPUT);
+                draw_text_2x(c, 14, 216, comp.as_str(), 24, p.green, p.input);
             } else {
                 let _ = write!(comp, "> DM {} [ENT=PAIR]", s4);
-                draw_text_2x(c, 14, 216, comp.as_str(), 24, COL_GOLD, COL_INPUT);
+                draw_text_2x(c, 14, 216, comp.as_str(), 24, p.amber, p.input);
             }
         } else {
             let _ = write!(comp, "> GRP: TYPE MSG + ENT");
-            draw_text_2x(c, 14, 216, comp.as_str(), 24, COL_MUTED, COL_INPUT);
+            draw_text_2x(c, 14, 216, comp.as_str(), 24, p.muted, p.input);
         }
     }
 
@@ -817,7 +1319,7 @@ pub mod tft {
             tft.write_cmd(0x36, &[0x60]); // Landscape 320x240 (MX | MV)
             tft.write_cmd(0x21, &[]); // INVON (IPS)
             tft.write_cmd(0x13, &[]); // NORON
-            tft.fill_rect(0, 0, WIDTH, HEIGHT, COL_BG);
+            tft.fill_rect(0, 0, WIDTH, HEIGHT, DARK_PAL.bg);
             tft.write_cmd(0x29, &[]); // DISPON
             delay.delay_millis(20);
             tft._bl.set_high(); // Steady backlight ON once framebuffer is painted!
@@ -874,6 +1376,39 @@ pub mod tft {
             self.cs.set_high();
         }
 
+        fn draw_char_1x(&mut self, x: u16, y: u16, ch: u8, fg: u16, bg: u16) {
+            if x + 6 > WIDTH || y + 8 > HEIGHT {
+                return;
+            }
+            let g = glyph_5x7(ch);
+            self.set_window(x, y, x + 5, y + 7);
+            let [fg_hi, fg_lo] = fg.to_be_bytes();
+            let [bg_hi, bg_lo] = bg.to_be_bytes();
+            let mut buf = [0u8; 96];
+            for row in 0..8usize {
+                for col in 0..6usize {
+                    let on = if row < 7 && col < 5 {
+                        (g[col] & (1 << row)) != 0
+                    } else {
+                        false
+                    };
+                    let (hi, lo) = if on { (fg_hi, fg_lo) } else { (bg_hi, bg_lo) };
+                    let idx = (row * 6 + col) * 2;
+                    if let Some(dst) = buf.get_mut(idx..idx + 2) {
+                        dst[0] = hi;
+                        dst[1] = lo;
+                    }
+                }
+            }
+            let mut spi = self.spi.borrow_mut();
+            self.dc.set_low();
+            self.cs.set_low();
+            let _ = spi.write(&[0x2C]);
+            self.dc.set_high();
+            let _ = spi.write(&buf);
+            self.cs.set_high();
+        }
+
         fn draw_char_2x(&mut self, x: u16, y: u16, ch: u8, fg: u16, bg: u16) {
             if x + 12 > WIDTH || y + 16 > HEIGHT {
                 return;
@@ -918,6 +1453,10 @@ pub mod tft {
             St7789Tft::fill_rect(self, x, y, w, h, color);
         }
 
+        fn draw_char_1x(&mut self, x: u16, y: u16, ch: u8, fg: u16, bg: u16) {
+            St7789Tft::draw_char_1x(self, x, y, ch, fg, bg);
+        }
+
         fn draw_char_2x(&mut self, x: u16, y: u16, ch: u8, fg: u16, bg: u16) {
             St7789Tft::draw_char_2x(self, x, y, ch, fg, bg);
         }
@@ -937,10 +1476,11 @@ pub mod tft {
             let Some(state) = self.last_state else {
                 return;
             };
+            let pal = palette_for(state.theme);
             let mut enc = Rle16B64Encoder::new(usize::from(WIDTH), usize::from(HEIGHT), emit);
             let mut y = 0u16;
             while y < HEIGHT {
-                let mut band = BandCanvas::new(y);
+                let mut band = BandCanvas::new(y, pal.bg);
                 render_dashboard(&mut band, &state);
                 let rows = usize::from(band.y_end - band.y_start);
                 for &px in &band.pixels[..rows * usize::from(WIDTH)] {

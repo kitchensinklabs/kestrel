@@ -627,19 +627,20 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
 
-                // Trackball center click (GPIO0 active-LOW): pair selected peer on PEERS page, else beacon
+                // Trackball center click (GPIO0 active-LOW): contextual primary action per page
                 let tb_low = trackball_click.is_low();
                 if tb_low && !tb_was_low && last_tb_press.elapsed().as_millis() >= 350 {
                     last_tb_press = Instant::now();
-                    if app.ui_page() == 2 && app.selected_peer().is_some() {
-                        app.initiate_selected_dm();
-                    } else {
-                        app.trigger_beacon();
+                    match app.ui_page() {
+                        2 if app.selected_peer().is_some() => app.initiate_selected_dm(),
+                        3 => app.toggle_gw_bridge(),
+                        4 => app.toggle_ui_theme(),
+                        _ => app.trigger_beacon(),
                     }
                 }
                 tb_was_low = tb_low;
 
-                // Trackball roll: Left/Right cycles pages (DASH / CHAT / PEERS); Up/Down cycles DM target peer
+                // Trackball roll: Left/Right cycles all 5 pages; Up/Down acts per page
                 let nav_now = (
                     tb_left.is_low(),
                     tb_right.is_low(),
@@ -648,15 +649,20 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 );
                 if nav_now != tb_nav_prev && last_tb_nav.elapsed().as_millis() >= 280 {
                     if nav_now.1 != tb_nav_prev.1 {
-                        tdeck_page = (tdeck_page + 1) % 3;
+                        tdeck_page = (tdeck_page + 1) % 5;
                         app.set_ui_page(tdeck_page);
                         last_tb_nav = Instant::now();
                     } else if nav_now.0 != tb_nav_prev.0 {
-                        tdeck_page = (tdeck_page + 2) % 3;
+                        tdeck_page = (tdeck_page + 4) % 5;
                         app.set_ui_page(tdeck_page);
                         last_tb_nav = Instant::now();
                     } else if nav_now.2 != tb_nav_prev.2 || nav_now.3 != tb_nav_prev.3 {
-                        app.cycle_target_peer();
+                        match app.ui_page() {
+                            1 => app.cycle_chat_filter(),
+                            3 => app.toggle_gw_bridge(),
+                            4 => app.toggle_ui_theme(),
+                            _ => app.cycle_target_peer(),
+                        }
                         last_tb_nav = Instant::now();
                     }
                 }

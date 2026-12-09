@@ -73,6 +73,8 @@ pub static BLE_RX_QUEUE: Channel<CriticalSectionRawMutex, BleFramePkt, 4> = Chan
 pub static BLE_TX_QUEUE: Channel<CriticalSectionRawMutex, BleFramePkt, 4> = Channel::new();
 /// BLE connection state changes -> `BenchApp`.
 pub static BLE_EVENT_QUEUE: Channel<CriticalSectionRawMutex, BleLinkEvent, 8> = Channel::new();
+/// User-triggered BLE piconet rescan / reconnect signal from the AMOLED `BLE` header pill.
+pub static BLE_RESCAN_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 fn uuid_be_to_ble(be: [u8; 16]) -> Uuid {
     Uuid::from(u128::from_be_bytes(be))
@@ -169,6 +171,7 @@ pub async fn run_ble_piconet_central(
         Timer::after(Duration::from_millis(500)).await;
         loop {
             handler.found.reset();
+            BLE_RESCAN_SIGNAL.reset();
             let _ = BLE_EVENT_QUEUE.try_send(BleLinkEvent::Scanning);
             esp_println::println!(
                 "[KESTREL BLE_DRV] role=central transport=c6_sdio state=scanning"
@@ -178,7 +181,17 @@ pub async fn run_ble_piconet_central(
                 ..Default::default()
             };
             let found_peer = match scanner.scan(&scan_cfg).await {
-                Ok(_session) => handler.found.wait().await,
+                Ok(_session) => {
+                    match select(handler.found.wait(), BLE_RESCAN_SIGNAL.wait()).await {
+                        Either::First(peer) => peer,
+                        Either::Second(()) => {
+                            esp_println::println!(
+                            "[KESTREL BLE_DRV] role=central transport=c6_sdio action=user_rescan"
+                        );
+                            continue;
+                        }
+                    }
+                }
                 Err(_) => {
                     Timer::after(Duration::from_millis(500)).await;
                     continue;
@@ -200,20 +213,38 @@ pub async fn run_ble_piconet_central(
                     ..Default::default()
                 },
             };
-            let conn = match central_ref.connect(&conn_cfg).await {
-                Ok(c) => c,
-                Err(_) => {
+            let conn = match select(
+                central_ref.connect(&conn_cfg),
+                select(
+                    Timer::after(Duration::from_secs(10)),
+                    BLE_RESCAN_SIGNAL.wait(),
+                ),
+            )
+            .await
+            {
+                Either::First(Ok(c)) => c,
+                Either::First(Err(_)) | Either::Second(_) => {
+                    esp_println::println!(
+                        "[KESTREL BLE_DRV] role=central transport=c6_sdio state=connect_retry"
+                    );
                     scanner = Scanner::new(central_ref);
-                    Timer::after(Duration::from_millis(500)).await;
+                    Timer::after(Duration::from_millis(400)).await;
                     continue;
                 }
             };
 
-            let Ok(client) = GattClient::<_, DefaultPacketPool, 10>::new(&stack, &conn).await
-            else {
-                scanner = Scanner::new(central_ref);
-                Timer::after(Duration::from_millis(500)).await;
-                continue;
+            let client = match select(
+                GattClient::<_, DefaultPacketPool, 10>::new(&stack, &conn),
+                Timer::after(Duration::from_secs(6)),
+            )
+            .await
+            {
+                Either::First(Ok(c)) => c,
+                _ => {
+                    scanner = Scanner::new(central_ref);
+                    Timer::after(Duration::from_millis(400)).await;
+                    continue;
+                }
             };
 
             let io_fut = async {

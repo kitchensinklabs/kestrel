@@ -1043,3 +1043,259 @@ fn vec_09_ble_piconet_and_gateway() {
         Err(GatewayError::InvalidTrustTier)
     );
 }
+
+#[test]
+fn sec_pr9_crypto_and_gateway_hardening() {
+    use kestrel_core::crypto::{
+        derive_node_id, verify_beacon, CryptoError, KeyStore, NodeIdentity,
+    };
+    use kestrel_core::gateway::{
+        net_family, GatewayDir, GatewayEnvelope, GatewayError, GatewayPayloadKind, TrustTier,
+    };
+    use kestrel_core::group::{GroupChannel, GroupMode};
+    use kestrel_core::noise::{DmSession, NoiseHandshake};
+    use kestrel_core::wire::{FrameHeader, FrameType, HEADER_LEN};
+
+    let alice = NodeIdentity::from_seeds([0x11; 32], [0x12; 32]).unwrap();
+    let bob = NodeIdentity::from_seeds([0x55; 32], [0x56; 32]).unwrap();
+
+    let make_pair = || -> (DmSession, DmSession) {
+        let mut ha = NoiseHandshake::new(
+            &alice,
+            *bob.node_id(),
+            *bob.ed_pub(),
+            *bob.x_pub(),
+            true,
+            [0x91; 32],
+            None,
+        )
+        .unwrap();
+        let mut hb = NoiseHandshake::new(
+            &bob,
+            *alice.node_id(),
+            *alice.ed_pub(),
+            *alice.x_pub(),
+            false,
+            [0xa1; 32],
+            None,
+        )
+        .unwrap();
+        let mut m1 = [0u8; 160];
+        let mut m2 = [0u8; 160];
+        let mut dec = [0u8; 64];
+        let m1l = ha.write_msg1(&[0xa1, 0x00, 0x01], &mut m1).unwrap();
+        let _ = hb.read_msg1(&m1[..m1l], &mut dec).unwrap();
+        let (m2l, sb) = hb.write_msg2(&[0xa1, 0x00, 0x02], &mut m2).unwrap();
+        let (_, sa) = ha.read_msg2(&m2[..m2l], &mut dec).unwrap();
+        (sa, sb)
+    };
+
+    // 1. Atomic encrypt_dm (FrameTooLarge + 40 bad hop_start sends leave session intact)
+    {
+        let (mut sa, mut sb) = make_pair();
+        let big = [0u8; 206];
+        let mut f = [0u8; 255];
+        assert_eq!(
+            sa.encrypt_dm(1, 1, &big, 3, false, false, Some([0x41; 32]), &mut f),
+            Err(CryptoError::FrameTooLarge)
+        );
+        for i in 0..40u32 {
+            assert!(sa
+                .encrypt_dm(1, i + 2, &[0xa1, 0x00, 0x01], 9, false, false, None, &mut f)
+                .is_err());
+        }
+        let n = sa
+            .encrypt_dm(1, 50, &[0xa1, 0x00, 0x01], 3, false, false, None, &mut f)
+            .unwrap();
+        let mut pt = [0u8; 64];
+        let (_, pl) = sb.decrypt_dm(&f[..n], &mut pt).unwrap();
+        assert_eq!(&pt[..pl], &[0xa1, 0x00, 0x01]);
+    }
+
+    // 2. Crossing DH ratchet steps reconcile deterministically and support further steps
+    {
+        let (mut sa, mut sb) = make_pair();
+        let mut fa = [0u8; 255];
+        let mut fb = [0u8; 255];
+        let mut pt = [0u8; 64];
+        let fal = sa
+            .encrypt_dm(
+                1,
+                1,
+                &[0xa1, 0x00, 0x01],
+                3,
+                false,
+                false,
+                Some([0x31; 32]),
+                &mut fa,
+            )
+            .unwrap();
+        let fbl = sb
+            .encrypt_dm(
+                1,
+                1,
+                &[0xa1, 0x00, 0x02],
+                3,
+                false,
+                false,
+                Some([0x61; 32]),
+                &mut fb,
+            )
+            .unwrap();
+        assert_eq!(
+            sa.encrypt_dm(
+                1,
+                2,
+                &[0xa1, 0x00, 0x01],
+                3,
+                false,
+                false,
+                Some([0x71; 32]),
+                &mut pt
+            ),
+            Err(CryptoError::InvalidHandshakeState)
+        );
+        assert!(sb.decrypt_dm(&fa[..fal], &mut pt).is_ok());
+        assert!(sa.decrypt_dm(&fb[..fbl], &mut pt).is_ok());
+        let fal2 = sa
+            .encrypt_dm(
+                1,
+                2,
+                &[0xa1, 0x00, 0x01],
+                3,
+                false,
+                false,
+                Some([0x71; 32]),
+                &mut fa,
+            )
+            .unwrap();
+        let (_, pl) = sb.decrypt_dm(&fa[..fal2], &mut pt).unwrap();
+        assert_eq!(&pt[..pl], &[0xa1, 0x00, 0x01]);
+    }
+
+    // 3. Lost DH-carrying frame recovers on step 1 and shrinks after ACK + monotonic ACK nonces
+    {
+        let (mut sa, mut sb) = make_pair();
+        let mut f0 = [0u8; 255];
+        let mut f1 = [0u8; 255];
+        let mut f2 = [0u8; 255];
+        let mut f3 = [0u8; 255];
+        let mut pt = [0u8; 64];
+        let f0l = sa
+            .encrypt_dm(
+                1,
+                1,
+                &[0xa1, 0x00, 0x01],
+                3,
+                true,
+                false,
+                Some([0x81; 32]),
+                &mut f0,
+            )
+            .unwrap();
+        let f1l = sa
+            .encrypt_dm(1, 2, &[0xa1, 0x00, 0x01], 3, true, false, None, &mut f1)
+            .unwrap();
+        let f2l = sa
+            .encrypt_dm(1, 3, &[0xa1, 0x00, 0x01], 3, true, false, None, &mut f2)
+            .unwrap();
+        assert_eq!(f1l, f0l);
+        assert_eq!(f2l, f0l);
+        assert!(sb.decrypt_dm(&f1[..f1l], &mut pt).is_ok());
+        assert!(sb.decrypt_dm(&f2[..f2l], &mut pt).is_ok());
+        let mut ack = [0u8; 128];
+        let ack_l = sb.build_ack_receipt(1, 1, 1, 2, 0, 0, 2, &mut ack).unwrap();
+        assert_eq!(
+            sb.build_ack_receipt(1, 1, 1, 3, 0, 0, 2, &mut pt),
+            Err(CryptoError::ReplayOrMissingSkippedKey)
+        );
+        assert!(sa.verify_ack_receipt(&ack[..ack_l]).is_ok());
+        let f3l = sa
+            .encrypt_dm(1, 4, &[0xa1, 0x00, 0x01], 3, false, false, None, &mut f3)
+            .unwrap();
+        assert_eq!(f3l + 32, f0l);
+        assert!(sb.decrypt_dm(&f3[..f3l], &mut pt).is_ok());
+    }
+
+    // 4. Mode B nonce-reuse prevention & per-sender replay window
+    {
+        let mut g_tx =
+            GroupChannel::<8>::new([0xaa; 32], GroupMode::SymmetricGroup, Some([0x22; 32]))
+                .unwrap();
+        let mut g_rx =
+            GroupChannel::<8>::new([0xaa; 32], GroupMode::SymmetricGroup, Some([0x22; 32]))
+                .unwrap();
+        let mut f1 = [0u8; 255];
+        let mut f2 = [0u8; 255];
+        let mut pt = [0u8; 64];
+        let f1l = g_tx
+            .encrypt_group(&alice, 1, 5, &[0xa1, 0x00, 0x01], 3, false, &mut f1)
+            .unwrap();
+        assert_eq!(
+            g_tx.encrypt_group(&alice, 1, 5, &[0xa1, 0x00, 0x02], 3, false, &mut f2),
+            Err(CryptoError::ReplayOrMissingSkippedKey)
+        );
+        let f2l = g_tx
+            .encrypt_group(&alice, 1, 6, &[0xa1, 0x00, 0x02], 3, false, &mut f2)
+            .unwrap();
+        let ks = KeyStore::<4, 4>::new();
+        assert!(g_rx.decrypt_group(&f2[..f2l], &ks, &mut pt).is_ok());
+        assert_eq!(
+            g_rx.decrypt_group(&f2[..f2l], &ks, &mut pt),
+            Err(CryptoError::ReplayOrMissingSkippedKey)
+        );
+        assert!(g_rx.decrypt_group(&f1[..f1l], &ks, &mut pt).is_ok());
+        assert_eq!(
+            g_rx.decrypt_group(&f1[..f1l], &ks, &mut pt),
+            Err(CryptoError::ReplayOrMissingSkippedKey)
+        );
+    }
+
+    // 5. GatewayEnvelope family-0 inbound trust-tier bypass refused
+    {
+        let data = load_vector("09_ble_piconet_and_gateway.json");
+        let env_raw = hex::decode(data["gateway_envelope"]["cbor_hex"].as_str().unwrap()).unwrap();
+        let mut env = GatewayEnvelope::decode_cbor(&env_raw).unwrap();
+        env.dir = GatewayDir::InboundFromExternal;
+        env.src_net_family = net_family::KESTREL;
+        env.trust_tier = TrustTier::NativeKestrelVerified;
+        assert_eq!(env.validate(), Err(GatewayError::InvalidTrustTier));
+        env.trust_tier = TrustTier::ExternalUnauthenticated;
+        assert_eq!(env.validate(), Err(GatewayError::InvalidField));
+        env.dir = GatewayDir::CrossNetworkBridge;
+        env.trust_tier = TrustTier::NativeKestrelVerified;
+        assert_eq!(env.validate(), Err(GatewayError::InvalidTrustTier));
+        let _ = GatewayPayloadKind::Text;
+    }
+
+    // 6. Small-order Ed25519 pubkey (01 00..00 + sig 01 00..00) rejected on verify_beacon
+    {
+        let mut small_pub = [0u8; 32];
+        small_pub[0] = 0x01;
+        let mut fake_sig = [0u8; 64];
+        fake_sig[0] = 0x01;
+        let nid = derive_node_id(&small_pub).unwrap();
+        let hdr = FrameHeader {
+            hop_limit: 3,
+            transit_flags: 0,
+            next_hop: 0,
+            relay_id: 0,
+            frame_type: FrameType::BeaconIdentity,
+            hop_start: 3,
+            want_ack: false,
+            ok_to_bridge: false,
+            is_broadcast: true,
+            qos_class: 0,
+            src_id: nid,
+            dst_tag: [0xFF; 4],
+            epoch: 1,
+            seq: 1,
+        };
+        let mut bframe = [0u8; HEADER_LEN + 32 + 32 + 64];
+        hdr.encode(&mut bframe).unwrap();
+        bframe[HEADER_LEN..HEADER_LEN + 32].copy_from_slice(&small_pub);
+        bframe[HEADER_LEN + 32..HEADER_LEN + 64].copy_from_slice(alice.x_pub());
+        bframe[HEADER_LEN + 64..HEADER_LEN + 128].copy_from_slice(&fake_sig);
+        assert_eq!(verify_beacon(&bframe), Err(CryptoError::InvalidSignature));
+    }
+}

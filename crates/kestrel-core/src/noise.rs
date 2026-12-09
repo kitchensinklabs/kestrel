@@ -450,6 +450,13 @@ impl NoiseHandshake {
             dh_priv: self.e_priv,
             dh_pub: self.e_pub,
             peer_dh_pub: self.re_pub.unwrap_or(self.remote_x_pub),
+            has_prev_dh: false,
+            prev_dh_priv: [0u8; 32],
+            prev_root_key: [0u8; 32],
+            dh_send_acked: true,
+            dh_step_epoch: 0,
+            dh_step_seq: 0,
+            last_ack_tx: None,
             dh_gen_send: 0,
             dh_gen_recv: 0,
             send_step: 0,
@@ -517,6 +524,18 @@ pub struct DmSession {
     dh_pub: [u8; 32],
     #[zeroize(skip)]
     peer_dh_pub: [u8; 32],
+    #[zeroize(skip)]
+    has_prev_dh: bool,
+    prev_dh_priv: [u8; 32],
+    prev_root_key: [u8; 32],
+    #[zeroize(skip)]
+    dh_send_acked: bool,
+    #[zeroize(skip)]
+    dh_step_epoch: u16,
+    #[zeroize(skip)]
+    dh_step_seq: u32,
+    #[zeroize(skip)]
+    last_ack_tx: Option<(u16, u32)>,
     #[zeroize(skip)]
     dh_gen_send: u8,
     #[zeroize(skip)]
@@ -604,7 +623,9 @@ impl DmSession {
     }
 
     /// Encrypt a forward-secret `DM_DATA` frame into `out`, optionally performing a DH ratchet step.
-    #[allow(clippy::too_many_arguments)]
+    /// Computes all state transitions into candidates and commits ONLY after header encoding
+    /// and AEAD encryption succeed.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn encrypt_dm(
         &mut self,
         epoch: u16,
@@ -616,46 +637,91 @@ impl DmSession {
         new_dh_priv: Option<[u8; 32]>,
         out: &mut [u8],
     ) -> Result<usize, CryptoError> {
+        let mut cand_root = self.root_key;
+        let mut cand_ck_send = self.ck_send;
+        let mut cand_dh_priv = self.dh_priv;
+        let mut cand_dh_pub = self.dh_pub;
+        let mut cand_dh_gen_send = self.dh_gen_send;
+        let mut cand_send_step = self.send_step;
+        let mut stepping_dh = false;
+
         let mut r_hdr = [0u8; 36];
         let r_len: usize;
         if let Some(mut dh_priv) = new_dh_priv {
-            let new_pub = x25519_public(&dh_priv)?;
-            let mut dh_out = x25519_dh(&dh_priv, &self.peer_dh_pub)?;
-            let mut prk = hkdf_extract(&self.root_key, &dh_out);
-            self.root_key = hkdf_expand_32(&prk, &[b"kestrel-v1-dhrk"]);
-            self.ck_send = hkdf_expand_32(&prk, &[b"kestrel-v1-dhck"]);
+            if self.has_prev_dh {
+                dh_priv.zeroize();
+                cand_root.zeroize();
+                cand_ck_send.zeroize();
+                cand_dh_priv.zeroize();
+                return Err(CryptoError::InvalidHandshakeState);
+            }
+            let new_pub = match x25519_public(&dh_priv) {
+                Ok(p) => p,
+                Err(e) => {
+                    dh_priv.zeroize();
+                    cand_root.zeroize();
+                    cand_ck_send.zeroize();
+                    cand_dh_priv.zeroize();
+                    return Err(e);
+                }
+            };
+            let mut dh_out = match x25519_dh(&dh_priv, &self.peer_dh_pub) {
+                Ok(d) => d,
+                Err(e) => {
+                    dh_priv.zeroize();
+                    cand_root.zeroize();
+                    cand_ck_send.zeroize();
+                    cand_dh_priv.zeroize();
+                    return Err(e);
+                }
+            };
+            let mut prk = hkdf_extract(&cand_root, &dh_out);
+            cand_root = hkdf_expand_32(&prk, &[b"kestrel-v1-dhrk"]);
+            cand_ck_send = hkdf_expand_32(&prk, &[b"kestrel-v1-dhck"]);
             dh_out.zeroize();
             prk.zeroize();
-            self.dh_priv = dh_priv;
+            cand_dh_priv = dh_priv;
             dh_priv.zeroize();
-            self.dh_pub = new_pub;
-            self.dh_gen_send = self.dh_gen_send.wrapping_add(1);
-            self.send_step = 0;
+            cand_dh_pub = new_pub;
+            cand_dh_gen_send = self.dh_gen_send.wrapping_add(1);
+            cand_send_step = 0;
+            stepping_dh = true;
 
-            let step_le = self.send_step.to_le_bytes();
+            let step_le = cand_send_step.to_le_bytes();
             r_hdr[0] = 0x01;
-            r_hdr[1] = self.dh_gen_send;
+            r_hdr[1] = cand_dh_gen_send;
             r_hdr[2] = step_le[0];
             r_hdr[3] = step_le[1];
             r_hdr[4..36].copy_from_slice(&new_pub);
             r_len = 36;
         } else {
-            let step_le = self.send_step.to_le_bytes();
-            r_hdr[0] = 0x00;
-            r_hdr[1] = self.dh_gen_send;
-            r_hdr[2] = step_le[0];
-            r_hdr[3] = step_le[1];
-            r_len = 4;
+            let repeat_dh = (!self.dh_send_acked && self.dh_gen_send != 0)
+                && (HEADER_LEN + 36 + payload_cbor.len() + AEAD_TAG_LEN
+                    <= LORA_MAX_FRAME_LEN.min(out.len()));
+            let step_le = cand_send_step.to_le_bytes();
+            if repeat_dh {
+                r_hdr[0] = 0x01;
+                r_hdr[1] = cand_dh_gen_send;
+                r_hdr[2] = step_le[0];
+                r_hdr[3] = step_le[1];
+                r_hdr[4..36].copy_from_slice(&cand_dh_pub);
+                r_len = 36;
+            } else {
+                r_hdr[0] = 0x00;
+                r_hdr[1] = cand_dh_gen_send;
+                r_hdr[2] = step_le[0];
+                r_hdr[3] = step_le[1];
+                r_len = 4;
+            }
         }
 
         let total = HEADER_LEN + r_len + payload_cbor.len() + AEAD_TAG_LEN;
         if total > LORA_MAX_FRAME_LEN || total > out.len() {
+            cand_root.zeroize();
+            cand_ck_send.zeroize();
+            cand_dh_priv.zeroize();
             return Err(CryptoError::FrameTooLarge);
         }
-
-        let (ck_next, mut mk) = Self::step_chain(&self.ck_send);
-        self.ck_send = ck_next;
-        self.send_step = self.send_step.wrapping_add(1);
 
         let dst_tag = [
             self.remote_node_id[0],
@@ -679,22 +745,42 @@ impl DmSession {
             epoch,
             seq,
         };
-        hdr.encode(out).map_err(|_| CryptoError::FrameTooLarge)?;
-        let r_slice = r_hdr.get(..r_len).ok_or(CryptoError::FrameTooLarge)?;
+        if hdr.encode(out).is_err() {
+            cand_root.zeroize();
+            cand_ck_send.zeroize();
+            cand_dh_priv.zeroize();
+            return Err(CryptoError::FrameTooLarge);
+        }
+        let Some(r_slice) = r_hdr.get(..r_len) else {
+            cand_root.zeroize();
+            cand_ck_send.zeroize();
+            cand_dh_priv.zeroize();
+            return Err(CryptoError::FrameTooLarge);
+        };
         if let Some(dst) = out.get_mut(HEADER_LEN..HEADER_LEN + r_len) {
             dst.copy_from_slice(r_slice);
         }
 
         let mut aad_buf = [0u8; 14 + 20 + 8 + 36];
-        let aad_len = build_unicast_aad(out, self.remote_node_id, r_slice, &mut aad_buf)?;
+        let aad_len = match build_unicast_aad(out, self.remote_node_id, r_slice, &mut aad_buf) {
+            Ok(n) => n,
+            Err(e) => {
+                cand_root.zeroize();
+                cand_ck_send.zeroize();
+                cand_dh_priv.zeroize();
+                return Err(e);
+            }
+        };
         let aad = aad_buf.get(..aad_len).ok_or(CryptoError::FrameTooLarge)?;
         let nonce = build_nonce(DOMAIN_DM_DATA, self.send_dir(), epoch, seq);
+
+        let (mut ck_next, mut mk) = Self::step_chain(&cand_ck_send);
 
         let body_start = HEADER_LEN + r_len;
         if let Some(pt_dst) = out.get_mut(body_start..body_start + payload_cbor.len()) {
             pt_dst.copy_from_slice(payload_cbor);
         }
-        let ct_len = aead_encrypt_in_place(
+        let ct_res = aead_encrypt_in_place(
             &mk,
             &nonce,
             aad,
@@ -703,7 +789,36 @@ impl DmSession {
             payload_cbor.len(),
         );
         mk.zeroize();
-        let written = ct_len?;
+        let written = match ct_res {
+            Ok(n) => n,
+            Err(e) => {
+                ck_next.zeroize();
+                cand_root.zeroize();
+                cand_ck_send.zeroize();
+                cand_dh_priv.zeroize();
+                return Err(e);
+            }
+        };
+
+        // Commit state atomically ONLY after header + AEAD succeed.
+        if stepping_dh {
+            self.prev_dh_priv = self.dh_priv;
+            self.prev_root_key = self.root_key;
+            self.has_prev_dh = true;
+            self.dh_send_acked = false;
+            self.dh_step_epoch = epoch;
+            self.dh_step_seq = seq;
+            self.root_key = cand_root;
+            self.dh_priv = cand_dh_priv;
+            self.dh_pub = cand_dh_pub;
+            self.dh_gen_send = cand_dh_gen_send;
+        }
+        self.ck_send = ck_next;
+        self.send_step = cand_send_step.wrapping_add(1);
+        ck_next.zeroize();
+        cand_root.zeroize();
+        cand_ck_send.zeroize();
+        cand_dh_priv.zeroize();
         Ok(body_start + written)
     }
 
@@ -778,88 +893,154 @@ impl DmSession {
             }
         }
 
-        // 2. Candidate ratchet advance (committed ONLY on Poly1305 success)
-        let mut cand_root = self.root_key;
-        let mut cand_ck = self.ck_recv;
-        let mut cand_peer_pub = self.peer_dh_pub;
-        let mut cand_dh_gen = self.dh_gen_recv;
-        let mut cand_recv_step = self.recv_step;
-
-        if has_dh && dh_gen != self.dh_gen_recv {
+        // 2. Candidate ratchet advance (committed ONLY on Poly1305 success),
+        //    supporting idempotent repeated `dh_pub` in the active generation
+        //    and canonical reconciliation of simultaneous crossing DH steps.
+        if has_dh && dh_gen == self.dh_gen_recv {
             let new_pub = peer_new_pub.ok_or(CryptoError::InvalidRatchetHeader)?;
-            let mut dh_out = x25519_dh(&self.dh_priv, &new_pub)?;
-            let mut prk = hkdf_extract(&cand_root, &dh_out);
-            cand_root = hkdf_expand_32(&prk, &[b"kestrel-v1-dhrk"]);
-            cand_ck = hkdf_expand_32(&prk, &[b"kestrel-v1-dhck"]);
-            dh_out.zeroize();
-            prk.zeroize();
-            cand_peer_pub = new_pub;
-            cand_dh_gen = dh_gen;
-            cand_recv_step = 0;
-        } else if dh_gen != self.dh_gen_recv {
+            if new_pub != self.peer_dh_pub {
+                return Err(CryptoError::InvalidRatchetHeader);
+            }
+        }
+        if !has_dh && dh_gen != self.dh_gen_recv {
             return Err(CryptoError::UnknownDhGeneration);
         }
 
-        if msg_step < cand_recv_step {
-            return Err(CryptoError::ReplayOrMissingSkippedKey);
-        }
-        let skip = msg_step - cand_recv_step;
-        if skip > MAX_SKIP_ADVANCE {
-            return Err(CryptoError::SkipLimitExceeded);
-        }
-
-        let mut staged = [SkippedKey::empty(); MAX_SKIP_ADVANCE as usize];
-        let mut staged_len = 0usize;
-        let mut s = cand_recv_step;
-        while s < msg_step {
-            let (next_ck, skipped_mk) = Self::step_chain(&cand_ck);
-            cand_ck = next_ck;
-            if let Some(slot) = staged.get_mut(staged_len) {
-                *slot = SkippedKey {
-                    used: true,
-                    dh_gen: cand_dh_gen,
-                    step: s,
-                    mk: skipped_mk,
-                };
-                staged_len += 1;
-            }
-            s += 1;
-        }
-        let (next_ck, mut mk) = Self::step_chain(&cand_ck);
-        cand_ck = next_ck;
-
-        let res = aead_decrypt(&mk, &nonce, aad, ct, pt_out);
-        mk.zeroize();
-        let pt_len = match res {
-            Ok(n) => n,
-            Err(e) => {
-                cand_root.zeroize();
-                cand_ck.zeroize();
-                for entry in staged.iter_mut().take(staged_len) {
-                    entry.zeroize();
-                }
-                return Err(e);
-            }
+        let peer_stepping = has_dh && dh_gen != self.dh_gen_recv;
+        let max_attempts = if peer_stepping && self.has_prev_dh {
+            2usize
+        } else {
+            1usize
         };
 
-        self.root_key = cand_root;
-        self.ck_recv = cand_ck;
-        self.peer_dh_pub = cand_peer_pub;
-        self.dh_gen_recv = cand_dh_gen;
-        self.recv_step = msg_step.wrapping_add(1);
-        for i in 0..staged_len {
-            if let Some(entry) = staged.get_mut(i) {
-                self.push_skipped(entry.dh_gen, entry.step, entry.mk);
-                entry.zeroize();
+        let mut last_err = CryptoError::AuthFailed;
+        for attempt in 0..max_attempts {
+            let crossing = attempt == 1;
+            let mut cand_root = if crossing {
+                self.prev_root_key
+            } else {
+                self.root_key
+            };
+            let mut cand_ck = self.ck_recv;
+            let mut cand_peer_pub = self.peer_dh_pub;
+            let mut cand_dh_gen = self.dh_gen_recv;
+            let mut cand_recv_step = self.recv_step;
+
+            if peer_stepping {
+                let new_pub = peer_new_pub.ok_or(CryptoError::InvalidRatchetHeader)?;
+                let local_priv = if crossing {
+                    &self.prev_dh_priv
+                } else {
+                    &self.dh_priv
+                };
+                let mut dh_out = x25519_dh(local_priv, &new_pub)?;
+                let mut prk = hkdf_extract(&cand_root, &dh_out);
+                cand_root = hkdf_expand_32(&prk, &[b"kestrel-v1-dhrk"]);
+                cand_ck = hkdf_expand_32(&prk, &[b"kestrel-v1-dhck"]);
+                dh_out.zeroize();
+                prk.zeroize();
+                cand_peer_pub = new_pub;
+                cand_dh_gen = dh_gen;
+                cand_recv_step = 0;
             }
+
+            if msg_step < cand_recv_step {
+                cand_root.zeroize();
+                cand_ck.zeroize();
+                return Err(CryptoError::ReplayOrMissingSkippedKey);
+            }
+            let skip = msg_step - cand_recv_step;
+            if skip > MAX_SKIP_ADVANCE {
+                cand_root.zeroize();
+                cand_ck.zeroize();
+                return Err(CryptoError::SkipLimitExceeded);
+            }
+
+            let mut staged = [SkippedKey::empty(); MAX_SKIP_ADVANCE as usize];
+            let mut staged_len = 0usize;
+            let mut s = cand_recv_step;
+            while s < msg_step {
+                let (next_ck, skipped_mk) = Self::step_chain(&cand_ck);
+                cand_ck = next_ck;
+                if let Some(slot) = staged.get_mut(staged_len) {
+                    *slot = SkippedKey {
+                        used: true,
+                        dh_gen: cand_dh_gen,
+                        step: s,
+                        mk: skipped_mk,
+                    };
+                    staged_len += 1;
+                }
+                s += 1;
+            }
+            let (next_ck, mut mk) = Self::step_chain(&cand_ck);
+            cand_ck = next_ck;
+
+            let res = aead_decrypt(&mk, &nonce, aad, ct, pt_out);
+            mk.zeroize();
+            let pt_len = match res {
+                Ok(n) => n,
+                Err(e) => {
+                    cand_root.zeroize();
+                    cand_ck.zeroize();
+                    for entry in staged.iter_mut().take(staged_len) {
+                        entry.zeroize();
+                    }
+                    last_err = e;
+                    continue;
+                }
+            };
+
+            if crossing {
+                let mut ikm = [0u8; 64];
+                if self.is_initiator {
+                    ikm[..32].copy_from_slice(&self.root_key);
+                    ikm[32..].copy_from_slice(&cand_root);
+                } else {
+                    ikm[..32].copy_from_slice(&cand_root);
+                    ikm[32..].copy_from_slice(&self.root_key);
+                }
+                let mut prk_cross = hkdf_extract(&self.prev_root_key, &ikm);
+                self.root_key = hkdf_expand_32(&prk_cross, &[b"kestrel-v1-dhcross"]);
+                ikm.zeroize();
+                prk_cross.zeroize();
+                self.prev_dh_priv.zeroize();
+                self.prev_root_key.zeroize();
+                self.has_prev_dh = false;
+            } else {
+                self.root_key = cand_root;
+                if peer_stepping {
+                    self.dh_send_acked = true;
+                    if self.has_prev_dh {
+                        self.prev_dh_priv.zeroize();
+                        self.prev_root_key.zeroize();
+                        self.has_prev_dh = false;
+                    }
+                }
+            }
+            self.ck_recv = cand_ck;
+            self.peer_dh_pub = cand_peer_pub;
+            self.dh_gen_recv = cand_dh_gen;
+            self.recv_step = msg_step.wrapping_add(1);
+            cand_root.zeroize();
+            cand_ck.zeroize();
+            for i in 0..staged_len {
+                if let Some(entry) = staged.get_mut(i) {
+                    self.push_skipped(entry.dh_gen, entry.step, entry.mk);
+                    entry.zeroize();
+                }
+            }
+            return Ok((hdr, pt_len));
         }
-        Ok((hdr, pt_len))
+        Err(last_err)
     }
 
     /// Build a domain-separated authenticated `ACK_RECEIPT` frame (`RFC-0003 §4`).
+    /// Enforces strictly monotonic `(epoch, seq)` across calls to prevent
+    /// `ack_key_send` `(key, nonce)` reuse.
     #[allow(clippy::too_many_arguments)]
     pub fn build_ack_receipt(
-        &self,
+        &mut self,
         epoch: u16,
         seq: u32,
         acked_epoch: u16,
@@ -869,6 +1050,12 @@ impl DmSession {
         ack_hop_budget: u8,
         out: &mut [u8],
     ) -> Result<usize, CryptoError> {
+        if let Some((last_ep, last_seq)) = self.last_ack_tx {
+            let strictly_newer = epoch > last_ep || (epoch == last_ep && seq > last_seq);
+            if !strictly_newer {
+                return Err(CryptoError::ReplayOrMissingSkippedKey);
+            }
+        }
         let total = HEADER_LEN + 10 + AEAD_TAG_LEN;
         if total > LORA_MAX_FRAME_LEN || total > out.len() {
             return Err(CryptoError::FrameTooLarge);
@@ -927,11 +1114,12 @@ impl DmSession {
                 .ok_or(CryptoError::FrameTooLarge)?,
             10,
         )?;
+        self.last_ack_tx = Some((epoch, seq));
         Ok(HEADER_LEN + ct_len)
     }
 
     /// Verify and decode an authenticated `ACK_RECEIPT` frame.
-    pub fn verify_ack_receipt(&self, frame: &[u8]) -> Result<VerifiedAck, CryptoError> {
+    pub fn verify_ack_receipt(&mut self, frame: &[u8]) -> Result<VerifiedAck, CryptoError> {
         let hdr = FrameHeader::decode(frame, LORA_MAX_FRAME_LEN)
             .map_err(|_| CryptoError::TruncatedFrame)?;
         if hdr.frame_type != FrameType::AckReceipt {
@@ -962,10 +1150,19 @@ impl DmSession {
         if n != 10 || pt[8] != 0 || pt[9] != 0 {
             return Err(CryptoError::InvalidAckPayload);
         }
+        let acked_epoch = u16::from_le_bytes([pt[0], pt[1]]);
+        let acked_seq = u32::from_le_bytes([pt[2], pt[3], pt[4], pt[5]]);
+        if !self.dh_send_acked {
+            let acked_current = acked_epoch > self.dh_step_epoch
+                || (acked_epoch == self.dh_step_epoch && acked_seq >= self.dh_step_seq);
+            if acked_current {
+                self.dh_send_acked = true;
+            }
+        }
         Ok(VerifiedAck {
             header: hdr,
-            acked_epoch: u16::from_le_bytes([pt[0], pt[1]]),
-            acked_seq: u32::from_le_bytes([pt[2], pt[3], pt[4], pt[5]]),
+            acked_epoch,
+            acked_seq,
             status_code: pt[6],
             hops_observed: pt[7],
         })

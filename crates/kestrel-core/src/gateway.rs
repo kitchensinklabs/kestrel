@@ -337,10 +337,18 @@ impl GatewayEnvelope {
 
     /// Validate all RFC-0006 §4.3 invariants (Axioms G1 and G4).
     pub fn validate(&self) -> Result<(), GatewayError> {
-        if self.src_net_family != net_family::KESTREL
+        // Axiom G1: External and cross-network envelopes can never claim NativeKestrelVerified,
+        // and InboundFromExternal envelopes must originate from an external network family (1..=255).
+        if (self.src_net_family != net_family::KESTREL
+            || self.dir == GatewayDir::InboundFromExternal
+            || self.dir == GatewayDir::CrossNetworkBridge)
             && self.trust_tier == TrustTier::NativeKestrelVerified
         {
             return Err(GatewayError::InvalidTrustTier);
+        }
+        if self.dir == GatewayDir::InboundFromExternal && self.src_net_family == net_family::KESTREL
+        {
+            return Err(GatewayError::InvalidField);
         }
         if self.bridge_hops > MAX_BRIDGE_HOPS {
             return Err(GatewayError::BridgeHopLimitExceeded);

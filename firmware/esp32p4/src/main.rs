@@ -546,7 +546,11 @@ fn run_event_loop<L: StatusLed>(
 ) -> ! {
     let local_node_id = app_ref.node_id();
     let app_fut = async move {
-        use ble_piconet::{BleFramePkt, BleLinkEvent, BLE_EVENT_QUEUE, BLE_RX_QUEUE, BLE_TX_QUEUE};
+        use ble_piconet::{
+            BleFramePkt, BleLinkEvent, BLE_EVENT_QUEUE, BLE_RESCAN_SIGNAL, BLE_RX_QUEUE,
+            BLE_TX_QUEUE,
+        };
+        use kestrel_bench_app::BleLinkUiState;
         use kestrel_core::wire::LORA_MAX_FRAME_LEN;
 
         const BRIGHTNESS_STEPS: [(u8, u8); 3] = [(100, 0xFF), (55, 0x8C), (20, 0x34)];
@@ -562,8 +566,12 @@ fn run_event_loop<L: StatusLed>(
             while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
                 ble_activity = true;
                 match evt {
-                    BleLinkEvent::Scanning => {}
-                    BleLinkEvent::Connecting(_rssi) => {}
+                    BleLinkEvent::Scanning => {
+                        app_ref.set_ble_ui_state(BleLinkUiState::Scanning);
+                    }
+                    BleLinkEvent::Connecting(_rssi) => {
+                        app_ref.set_ble_ui_state(BleLinkUiState::Connecting);
+                    }
                     BleLinkEvent::Connected(info, rssi, _mtu) => {
                         app_ref.set_ble_peer_connected(0, info, rssi);
                     }
@@ -611,9 +619,29 @@ fn run_event_loop<L: StatusLed>(
                                         "P4 Noise_IK DM ping!",
                                     );
                                 }
-                                display::TouchAction::CyclePage => app_ref.cycle_ui_page(),
+                                display::TouchAction::SelectPage(page) => {
+                                    app_ref.set_ui_page(page);
+                                }
+                                display::TouchAction::ToggleTheme => {
+                                    app_ref.toggle_ui_theme();
+                                }
                                 display::TouchAction::SelectPeer(idx) => {
                                     app_ref.select_peer_by_index(Some(idx));
+                                }
+                                display::TouchAction::SelectFilter(flt) => {
+                                    app_ref.set_chat_filter(flt);
+                                }
+                                display::TouchAction::ToggleBridgeMaster => {
+                                    app_ref.toggle_gw_bridge();
+                                }
+                                display::TouchAction::BlePill => {
+                                    if app_ref.is_ble_connected() {
+                                        let next = if app_ref.ui_page() == 3 { 2 } else { 3 };
+                                        app_ref.set_ui_page(next);
+                                    } else {
+                                        BLE_RESCAN_SIGNAL.signal(());
+                                        app_ref.notify_ble_rescan();
+                                    }
                                 }
                                 display::TouchAction::CycleBrightness => {
                                     brightness_idx = (brightness_idx + 1) % BRIGHTNESS_STEPS.len();

@@ -9,6 +9,7 @@ members = [
     "crates/kestrel-node",
     "crates/kestrel-hal-std",
     "crates/kestrel-ffi",
+    "crates/kestrel-geotz",
     "crates/kestrel-gateway-meshy",
     "crates/kestrel-cli",
 ]

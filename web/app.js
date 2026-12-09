@@ -1,0 +1,1166 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Kestrel Console — Companion Web SPA Controller
+// Supports Web Serial (USB-CDC), Web Bluetooth (KS-BLE-1), Live Multi-Mesh Simulator,
+// Dark & Light themes, SVG Mesh/Piconet Topology, RFC-0006 Bridge Policy Studio,
+// SX1262 RX Watchdog live sparkline, and embedded Geo-TZ clock sync.
+
+import {
+  KS_BLE_UUIDS,
+  BleChunkReassembler,
+  chunkBleFrame,
+  decodeKestrelHeader,
+  decodePiconetInfo,
+  familyMeta,
+  formatUtcOffset,
+  parseSerialLine,
+  trustMeta,
+} from "./kestrel-proto.js";
+
+const state = {
+  transport: "none", // "none" | "serial" | "ble" | "sim"
+  theme: localStorage.getItem("kestrel_theme") || "dark",
+  activeView: "chat",
+  chatFilter: "all",
+  chatSearch: "",
+  selectedMsgId: null,
+  selectedPeerId: null,
+
+  node: {
+    board: "—",
+    node_id: "—",
+    role: "—",
+    epoch: 0,
+    kenc: false,
+    uptime_ms: 0,
+    ui_page: 0,
+    theme: "dark",
+    chat_filter: "all",
+  },
+  radio: {
+    ok: false,
+    silicon: "—",
+    freq_hz: 906875000,
+    sf: 9,
+    bw_khz: 250,
+    cr: 5,
+    sync: "0x5464",
+    tx_dbm: 8,
+    tx: 0,
+    rx: 0,
+    relay: 0,
+    crc_err: 0,
+    rssi: 0,
+    snr10: 0,
+    wd_base2: 0,
+    wd_inst2: 0,
+    wd_floor: 0,
+    wd_pre: 0,
+    wd_deaf_ms: 0,
+  },
+  geotz: {
+    has_coords: false,
+    lat_e5: 0,
+    lon_e5: 0,
+    offset_min: 0,
+    utc: "+00:00",
+    dst: false,
+    manual: false,
+    hh: -1,
+    mm: -1,
+  },
+  ble: { connected: false, tx: 0, rx: 0, peers: [] },
+  bridge: { opaque: false, master: false, allow: 0, drop: 0, rules: [] },
+  peers: [],
+  messages: [],
+  rssiHistory: [],
+  consoleLines: [],
+};
+
+// Active I/O handles
+let serialPort = null;
+let serialReader = null;
+let serialWriter = null;
+let serialPollTimer = null;
+let bleDevice = null;
+let bleTxChar = null;
+let bleRxChar = null;
+let bleSeq = 0;
+const bleReassembler = new BleChunkReassembler();
+let simTimer = null;
+let msgSeqCounter = 1;
+
+const $ = (id) => document.getElementById(id);
+
+function applyTheme(theme) {
+  state.theme = theme === "light" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", state.theme);
+  localStorage.setItem("kestrel_theme", state.theme);
+  $("btnTheme").textContent = state.theme === "dark" ? "Light" : "Dark";
+  renderSparkline();
+  renderTopology();
+}
+
+function logConsole(line) {
+  const ts = new Date().toTimeString().slice(0, 8);
+  state.consoleLines.push(`[${ts}] ${line}`);
+  if (state.consoleLines.length > 300) state.consoleLines.shift();
+  $("consoleCount").textContent = String(state.consoleLines.length);
+  const el = $("consoleLog");
+  el.textContent = state.consoleLines.join("\n");
+  el.scrollTop = el.scrollHeight;
+}
+
+function setConnectionUi(mode, label) {
+  state.transport = mode;
+  $("connText").textContent = label;
+  const dot = $("connDot");
+  dot.className = "dot" + (mode === "serial" || mode === "sim" ? " ok" : mode === "ble" ? " ble" : "");
+  $("btnDisconnect").disabled = mode === "none";
+}
+
+function pushMessage(msg) {
+  const entry = {
+    id: msgSeqCounter++,
+    time: msg.time || new Date().toTimeString().slice(0, 5),
+    kind: msg.kind || "group_rx",
+    fam: msg.fam ?? 0,
+    net: msg.net || familyMeta(msg.fam ?? 0).short,
+    tier: msg.tier ?? 0,
+    ble: Boolean(msg.ble),
+    hops: msg.hops ?? 0,
+    rssi: msg.rssi ?? 0,
+    snr10: msg.snr10 ?? 0,
+    ack: msg.ack ?? 0,
+    from: msg.from || "SELF",
+    text: msg.text || "",
+    okToBridge: Boolean(msg.okToBridge),
+  };
+  state.messages.push(entry);
+  if (state.messages.length > 200) state.messages.shift();
+  renderHeader();
+  renderChat();
+}
+
+function recordRssiPoint(instDbm, baseDbm) {
+  if (!Number.isFinite(instDbm)) return;
+  state.rssiHistory.push({
+    inst: instDbm,
+    base: Number.isFinite(baseDbm) && baseDbm !== 0 ? baseDbm : instDbm - 1.5,
+  });
+  if (state.rssiHistory.length > 80) state.rssiHistory.shift();
+  renderSparkline();
+}
+
+function applyJsonState(obj) {
+  state.node = {
+    board: obj.board || state.node.board,
+    node_id: obj.node_id || state.node.node_id,
+    role: obj.role || state.node.role,
+    epoch: obj.epoch ?? state.node.epoch,
+    kenc: Boolean(obj.kenc),
+    uptime_ms: obj.uptime_ms ?? 0,
+    ui_page: obj.ui_page ?? 0,
+    theme: obj.theme || "dark",
+    chat_filter: obj.chat_filter || "all",
+  };
+  if (obj.radio) {
+    state.radio = { ...state.radio, ...obj.radio };
+    if (obj.radio.wd_inst2) {
+      recordRssiPoint(obj.radio.wd_inst2 / 2, obj.radio.wd_base2 ? obj.radio.wd_base2 / 2 : 0);
+    } else if (obj.radio.rssi) {
+      recordRssiPoint(obj.radio.rssi, obj.radio.rssi - 8);
+    }
+  }
+  if (obj.geotz) state.geotz = { ...state.geotz, ...obj.geotz };
+  if (obj.ble) state.ble = { ...state.ble, ...obj.ble };
+  if (obj.bridge) state.bridge = { ...state.bridge, ...obj.bridge };
+  if (Array.isArray(obj.peers)) state.peers = obj.peers;
+
+  if (Array.isArray(obj.chat) && state.messages.length === 0 && obj.chat.length > 0) {
+    for (const c of obj.chat) {
+      pushMessage({
+        kind: c.tag || "chat",
+        fam: c.fam ?? 0,
+        net: c.net || "KS",
+        tier: c.tier ?? 0,
+        ble: Boolean(c.ble),
+        hops: c.hops ?? 0,
+        rssi: c.rssi ?? 0,
+        snr10: c.snr10 ?? 0,
+        ack: c.ack ?? 0,
+        from: c.src || "?",
+        text: c.text || "",
+      });
+    }
+  }
+  renderAll();
+}
+
+function handleParsedSerial(parsed) {
+  if (!parsed) return;
+  if (parsed.source === "json") {
+    const d = parsed.data;
+    if (d.type === "state") {
+      applyJsonState(d);
+    } else if (d.type === "event") {
+      pushMessage({
+        kind: d.kind,
+        fam: d.fam ?? 0,
+        net: d.tag || "KS",
+        tier: d.tier ?? 0,
+        ble: d.transport === "BLE",
+        hops: d.hops ?? 0,
+        rssi: d.rssi ?? 0,
+        snr10: d.snr10 ?? 0,
+        from: d.from || "?",
+        text: d.text || "",
+      });
+    }
+    return;
+  }
+  if (parsed.source === "log") {
+    const { tag, kv } = parsed;
+    if (tag === "BOOT") {
+      state.node.board = kv.board || state.node.board;
+      state.node.node_id = kv.node_id || state.node.node_id;
+      state.node.epoch = Number(kv.epoch || 0);
+      state.node.role = kv.role || state.node.role;
+      state.node.kenc = kv.kenc_flash === "true";
+      state.radio.silicon = kv.silicon || state.radio.silicon;
+      state.radio.ok = kv.radio_ok === "true";
+      renderAll();
+    } else if (tag === "ACK_RX") {
+      // Mark latest outbound DM message to that peer as verified ACK
+      const p4 = (kv.from || "").slice(0, 4).toUpperCase();
+      for (let i = state.messages.length - 1; i >= 0; i--) {
+        const m = state.messages[i];
+        if (m.ack === 1 && m.from.toUpperCase().startsWith(p4)) {
+          m.ack = 2;
+          break;
+        }
+      }
+      renderChat();
+    } else if (tag === "RX_WATCHDOG" && kv.inst_half_db) {
+      const inst = Number(kv.inst_half_db) / 2;
+      const base = Number(kv.baseline_half_db || 0) / 2;
+      state.radio.wd_inst2 = Number(kv.inst_half_db);
+      state.radio.wd_base2 = Number(kv.baseline_half_db || 0);
+      state.radio.wd_floor = Number(kv.restarts_floor || 0);
+      state.radio.wd_pre = Number(kv.restarts_preamble || 0);
+      state.radio.wd_deaf_ms = Number(kv.deaf_ms || 0);
+      recordRssiPoint(inst, base);
+      renderRadio();
+    }
+  }
+}
+
+async function sendCommand(cmd) {
+  logConsole(`> ${cmd}`);
+  if (state.transport === "serial" && serialWriter) {
+    const data = new TextEncoder().encode(cmd + "\n");
+    await serialWriter.write(data);
+    if (!cmd.startsWith("json_state")) {
+      setTimeout(() => sendCommand("json_state").catch(() => {}), 220);
+    }
+    return;
+  }
+  if (state.transport === "ble" && bleTxChar) {
+    // Wrap text command as KS-BLE-1 channel 1 (CompanionNoise / control) chunked payload
+    const bytes = new TextEncoder().encode(cmd);
+    const chunks = chunkBleFrame(bytes, bleSeq++, 1, 240);
+    for (const c of chunks) {
+      await bleTxChar.writeValueWithoutResponse(c);
+    }
+    return;
+  }
+  if (state.transport === "sim") {
+    handleSimCommand(cmd);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Transport 1: Web Serial (USB-CDC 115200 8N1)
+// ---------------------------------------------------------------------------
+async function connectSerial() {
+  if (!("serial" in navigator)) {
+    alert("Web Serial requires Chrome, Edge, or Brave on localhost or HTTPS.");
+    return;
+  }
+  await disconnectAll();
+  try {
+    serialPort = await navigator.serial.requestPort();
+    await serialPort.open({ baudRate: 115200 });
+    serialWriter = serialPort.writable.getWriter();
+    setConnectionUi("serial", "USB Serial · 115200");
+    logConsole("Connected over Web Serial (115200 8N1)");
+
+    const decoder = new TextDecoderStream();
+    serialPort.readable.pipeTo(decoder.writable).catch(() => {});
+    serialReader = decoder.readable.getReader();
+
+    // Read loop
+    (async () => {
+      let buf = "";
+      try {
+        while (true) {
+          const { value, done } = await serialReader.read();
+          if (done) break;
+          buf += value;
+          let nl;
+          while ((nl = buf.indexOf("\n")) >= 0) {
+            const line = buf.slice(0, nl).replace(/\r$/, "");
+            buf = buf.slice(nl + 1);
+            if (line.trim()) {
+              logConsole(line);
+              handleParsedSerial(parseSerialLine(line));
+            }
+          }
+        }
+      } catch (e) {
+        logConsole(`Serial closed: ${e.message || e}`);
+      }
+    })();
+
+    await sendCommand("json_state");
+    serialPollTimer = setInterval(() => {
+      if (state.transport === "serial") sendCommand("json_state").catch(() => {});
+    }, 2500);
+  } catch (e) {
+    logConsole(`Serial connect failed: ${e.message || e}`);
+    await disconnectAll();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Transport 2: Web Bluetooth (KS-BLE-1 GATT Piconet)
+// ---------------------------------------------------------------------------
+async function connectBle() {
+  if (!("bluetooth" in navigator)) {
+    alert("Web Bluetooth requires Chrome, Edge, or Brave on localhost or HTTPS.");
+    return;
+  }
+  await disconnectAll();
+  try {
+    bleDevice = await navigator.bluetooth.requestDevice({
+      filters: [{ services: [KS_BLE_UUIDS.service] }],
+      optionalServices: [KS_BLE_UUIDS.service],
+    });
+    bleDevice.addEventListener("gattserverdisconnected", () => {
+      logConsole("BLE KS-BLE-1 disconnected");
+      setConnectionUi("none", "Disconnected");
+    });
+    const server = await bleDevice.gatt.connect();
+    const svc = await server.getPrimaryService(KS_BLE_UUIDS.service);
+    const infoChar = await svc.getCharacteristic(KS_BLE_UUIDS.info);
+    const infoVal = await infoChar.readValue();
+    const info = decodePiconetInfo(infoVal);
+
+    bleTxChar = await svc.getCharacteristic(KS_BLE_UUIDS.tx);
+    bleRxChar = await svc.getCharacteristic(KS_BLE_UUIDS.rx);
+    await bleRxChar.startNotifications();
+    bleRxChar.addEventListener("characteristicvaluechanged", (ev) => {
+      try {
+        const res = bleReassembler.push(ev.target.value, Date.now());
+        if (!res) return;
+        state.ble.rx++;
+        const hdr = decodeKestrelHeader(res.frame);
+        if (hdr) {
+          logConsole(`[KS-BLE-1 RX] ${hdr.frameTypeName} src=${hdr.srcId} ep=${hdr.epoch} seq=${hdr.seq} len=${res.frame.length}`);
+          pushMessage({
+            kind: hdr.frameTypeName.toLowerCase(),
+            fam: 0,
+            net: "KS",
+            tier: 0,
+            ble: true,
+            hops: hdr.hopsTaken,
+            rssi: -46,
+            from: hdr.srcId.slice(0, 4).toUpperCase(),
+            text: `[KS-BLE-1 ${hdr.frameTypeName}] ${res.frame.length} B encrypted wire frame`,
+            okToBridge: hdr.okToBridge,
+          });
+        }
+        renderAll();
+      } catch (err) {
+        logConsole(`[KS-BLE-1 ERR] ${err.message}`);
+      }
+    });
+
+    state.node.board = bleDevice.name || "KS-BLE-1 Node";
+    state.node.node_id = info.nodeId;
+    state.node.role = info.roles.join("+") || "piconet";
+    state.ble.connected = true;
+    setConnectionUi("ble", `BLE · ${info.nodeId.slice(0, 8)}`);
+    logConsole(`Connected KS-BLE-1: node_id=${info.nodeId} roles=[${info.roles.join(",")}] max_frame=${info.maxFrameLen}`);
+    renderAll();
+  } catch (e) {
+    logConsole(`BLE connect failed: ${e.message || e}`);
+    await disconnectAll();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Transport 3: Interactive Multi-Mesh Live Demo Simulator
+// ---------------------------------------------------------------------------
+function startSimulator() {
+  disconnectAll().then(() => {
+    setConnectionUi("sim", "Live Simulator");
+    state.messages = [];
+    state.rssiHistory = [];
+    const now = new Date();
+    const simState = {
+      type: "state",
+      board: "t-display-p4",
+      node_id: "cbff8051a73113ec",
+      role: "client",
+      epoch: 142,
+      kenc: true,
+      uptime_ms: 842100,
+      theme: state.theme,
+      ui_page: 1,
+      chat_filter: "all",
+      radio: {
+        ok: true,
+        silicon: "SX1262",
+        freq_hz: 906875000,
+        sf: 9,
+        bw_khz: 250,
+        cr: 5,
+        sync: "0x5464",
+        tx_dbm: 8,
+        tx: 47,
+        rx: 129,
+        relay: 19,
+        crc_err: 1,
+        rssi: -52,
+        snr10: 112,
+        wd_base2: -194,
+        wd_inst2: -192,
+        wd_floor: 0,
+        wd_pre: 0,
+        wd_deaf_ms: 0,
+      },
+      geotz: {
+        has_coords: true,
+        lat_e5: 3780440,
+        lon_e5: -12227120,
+        offset_min: -480,
+        utc: "-08:00",
+        dst: false,
+        manual: false,
+        hh: now.getHours(),
+        mm: now.getMinutes(),
+      },
+      ble: {
+        connected: true,
+        tx: 28,
+        rx: 34,
+        peers: [
+          { slot: 0, id: "4a91e0b27c3d1108", roles: 5, gw_mask: 6, rssi: -44 },
+        ],
+      },
+      bridge: {
+        opaque: true,
+        master: true,
+        allow: 14,
+        drop: 3,
+        rules: [
+          { id: 0, en: true, sf: 1, st: "LongFast", df: 0, dt: "ks-bench", kinds: 1, tier: 2, hops: 1, rate: 10 },
+          { id: 1, en: true, sf: 2, st: "bay-mesh", df: 0, dt: "ks-bench", kinds: 1, tier: 1, hops: 1, rate: 15 },
+          { id: 2, en: true, sf: 0, st: "ks-bench", df: 2, dt: "bay-mesh", kinds: 1, tier: 1, hops: 1, rate: 10 },
+        ],
+      },
+      peers: [
+        { id: "2be498e8d701046d", ep: 88, nh: 0, pin: true, dm: true, sas: 418902, ble: false },
+        { id: "4a91e0b27c3d1108", ep: 61, nh: 0, pin: true, dm: true, sas: 773104, ble: true },
+        { id: "91d044f1c802aa7e", ep: 19, nh: 0x2be4, pin: false, dm: false, sas: -1, ble: false },
+      ],
+    };
+    applyJsonState(simState);
+    for (let i = 0; i < 36; i++) {
+      recordRssiPoint(-96.5 + (Math.random() - 0.5) * 2.2, -97.0);
+    }
+    pushMessage({ kind: "group_rx", fam: 0, net: "KS", tier: 0, ble: false, hops: 0, rssi: -48, snr10: 118, from: "2BE4", text: "T-Deck online on 906.875 MHz SF9 — Noise_IK + Mode A active." });
+    pushMessage({ kind: "gw_rx", fam: 1, net: "LongFast", tier: 2, ble: true, hops: 1, rssi: -64, snr10: 75, from: "MT-W6J", text: "Checking in from Twin Peaks relay on Meshtastic LongFast." });
+    pushMessage({ kind: "gw_rx", fam: 2, net: "bay-mesh", tier: 1, ble: true, hops: 1, rssi: -58, snr10: 92, from: "MC-KAI", text: "MeshCore room server synced — Ed25519 signature verified by gateway." });
+    pushMessage({ kind: "dm_tx", fam: 0, net: "KS", tier: 0, ble: false, hops: 0, rssi: 0, ack: 2, from: "2BE4", text: "Confirmed SAS 418902 — pinning peer to KENC flash." });
+    pushMessage({ kind: "gw_rx", fam: 3, net: "rns-0", tier: 1, ble: true, hops: 1, rssi: -61, snr10: 84, from: "RNS-9F", text: "Reticulum LXMF gateway heartbeat OK." });
+
+    logConsole("Live Multi-Mesh Simulator started (Kestrel + Meshtastic + MeshCore + Reticulum)");
+    simTimer = setInterval(() => {
+      if (state.transport !== "sim") return;
+      const jitter = (Math.random() - 0.5) * 2.4;
+      const inst = -96.5 + jitter;
+      state.radio.wd_inst2 = Math.round(inst * 2);
+      state.radio.wd_base2 = -194;
+      const d = new Date();
+      state.geotz.hh = d.getHours();
+      state.geotz.mm = d.getMinutes();
+      recordRssiPoint(inst, -97.0);
+      renderHeader();
+    }, 1400);
+  });
+}
+
+function handleSimCommand(cmd) {
+  const parts = cmd.trim().split(/\s+/);
+  const c = parts[0];
+  if (c === "group" || c === "group_bridge" || c === "ble_group") {
+    const txt = cmd.slice(c.length).trim();
+    state.radio.tx++;
+    pushMessage({
+      kind: c,
+      fam: 0,
+      net: "KS",
+      tier: 0,
+      ble: c === "ble_group",
+      ack: 1,
+      from: "SELF",
+      text: txt,
+      okToBridge: c === "group_bridge",
+    });
+  } else if (c === "dm" || c === "dm_bridge" || c === "ble_dm") {
+    const peer = (parts[1] || "2BE4").slice(0, 4).toUpperCase();
+    const txt = parts.slice(c === "ble_dm" ? 1 : 2).join(" ");
+    state.radio.tx++;
+    pushMessage({
+      kind: c,
+      fam: 0,
+      net: "KS",
+      tier: 0,
+      ble: c === "ble_dm",
+      ack: 1,
+      from: peer,
+      text: txt,
+      okToBridge: c === "dm_bridge",
+    });
+    setTimeout(() => {
+      const last = state.messages[state.messages.length - 1];
+      if (last && last.ack === 1) {
+        last.ack = 2;
+        logConsole(`[KESTREL ACK_RX] from=${parts[1] || "2be498e8d701046d"} verified=true`);
+        renderChat();
+      }
+    }, 550);
+  } else if (c === "gw_bridge") {
+    state.bridge.master = parts[1] === "on";
+    renderAll();
+  } else if (c === "bridge") {
+    state.bridge.opaque = parts[1] === "on";
+    renderAll();
+  } else if (c === "gw_rule_add" && parts.length >= 10) {
+    const rule = {
+      id: Number(parts[1]),
+      en: true,
+      sf: Number(parts[2]),
+      st: parts[3],
+      df: Number(parts[4]),
+      dt: parts[5],
+      kinds: Number(parts[6]),
+      tier: Number(parts[7]),
+      hops: Number(parts[8]),
+      rate: Number(parts[9]),
+    };
+    state.bridge.rules = state.bridge.rules.filter((r) => r.id !== rule.id).concat(rule).sort((a, b) => a.id - b.id);
+    renderAll();
+  } else if (c === "gw_rule_del") {
+    const id = Number(parts[1]);
+    state.bridge.rules = state.bridge.rules.filter((r) => r.id !== id);
+    renderAll();
+  } else if (c === "ble_gw" && parts.length >= 5) {
+    const tag = parts[1];
+    const tier = Number(parts[2]);
+    const sender = parts[3];
+    const text = parts.slice(4).join(" ");
+    const fam = tag.toUpperCase().includes("MC") ? 2 : 1;
+    state.bridge.allow++;
+    pushMessage({ kind: "gw_rx", fam, net: tag, tier, ble: true, hops: 1, rssi: -55, from: sender, text });
+    renderAll();
+  } else if (c === "loc" && parts.length >= 3) {
+    const lat = Number(parts[1]);
+    const lon = Number(parts[2]);
+    state.geotz.has_coords = true;
+    state.geotz.lat_e5 = Math.round(lat * 100000);
+    state.geotz.lon_e5 = Math.round(lon * 100000);
+    const approxMin = Math.round(lon / 15) * 60;
+    state.geotz.offset_min = approxMin;
+    state.geotz.utc = formatUtcOffset(approxMin);
+    renderAll();
+  } else if (c === "role" && parts[1]) {
+    state.node.role = parts[1];
+    renderAll();
+  } else if (c === "txpwr" && parts[1]) {
+    state.radio.tx_dbm = Number(parts[1]);
+    renderAll();
+  } else if (c === "pin" && parts[1]) {
+    const p = state.peers.find((x) => x.id === parts[1]);
+    if (p) p.pin = true;
+    renderAll();
+  } else if (c === "dm_init" && parts[1]) {
+    const p = state.peers.find((x) => x.id === parts[1]);
+    if (p) {
+      p.dm = true;
+      p.sas = Math.floor(100000 + Math.random() * 899999);
+    }
+    renderAll();
+  } else if (c === "theme" && parts[1]) {
+    state.node.theme = parts[1];
+    logConsole(`[KESTREL THEME] theme=${parts[1]} persisted=true`);
+  }
+}
+
+async function disconnectAll() {
+  if (serialPollTimer) { clearInterval(serialPollTimer); serialPollTimer = null; }
+  if (simTimer) { clearInterval(simTimer); simTimer = null; }
+  if (serialReader) { try { await serialReader.cancel(); } catch {} serialReader = null; }
+  if (serialWriter) { try { serialWriter.releaseLock(); } catch {} serialWriter = null; }
+  if (serialPort) { try { await serialPort.close(); } catch {} serialPort = null; }
+  if (bleDevice && bleDevice.gatt.connected) { try { bleDevice.gatt.disconnect(); } catch {} }
+  bleDevice = null; bleTxChar = null; bleRxChar = null;
+  setConnectionUi("none", "Disconnected");
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+function renderHeader() {
+  const g = state.geotz;
+  const hhmm = g.hh >= 0 ? `${String(g.hh).padStart(2, "0")}:${String(g.mm).padStart(2, "0")}` : "--:--";
+  $("clockChip").textContent = `Geo-TZ: ${hhmm} UTC${g.utc}${g.dst ? " DST" : ""}`;
+  $("rfChip").textContent = `${(state.radio.freq_hz / 1e6).toFixed(3)} MHz · SF${state.radio.sf} · ${state.radio.sync}`;
+
+  $("miniBoard").textContent = state.node.board;
+  $("miniId").textContent = state.node.node_id.length > 10 ? state.node.node_id.slice(0, 12) + "…" : state.node.node_id;
+  $("miniRole").textContent = state.node.role;
+  $("miniKenc").textContent = state.node.kenc ? "FLASH OK" : "RAM";
+  $("miniTxRx").textContent = `${state.radio.tx} / ${state.radio.rx}`;
+  $("miniBle").textContent = state.ble.connected ? `UP (${state.ble.tx}/${state.ble.rx})` : "OFF";
+
+  $("badgeChat").textContent = String(state.messages.length);
+  $("badgePeers").textContent = String(state.peers.length);
+  $("badgeRules").textContent = String(state.bridge.rules.length);
+  $("badgeEpoch").textContent = `E${state.node.epoch}`;
+  const wdTot = state.radio.wd_floor + state.radio.wd_pre;
+  $("badgeWd").textContent = wdTot === 0 ? "OK" : `RST:${wdTot}`;
+}
+
+function renderChat() {
+  const list = $("msgList");
+  const q = state.chatSearch.trim().toLowerCase();
+  const filtered = state.messages.filter((m) => {
+    const fm = familyMeta(m.fam, m.net);
+    if (state.chatFilter === "kestrel" && fm.key !== "kestrel") return false;
+    if (state.chatFilter === "meshtastic" && fm.key !== "meshtastic") return false;
+    if (state.chatFilter === "meshcore" && fm.key !== "meshcore") return false;
+    if (state.chatFilter === "reticulum" && fm.key !== "reticulum") return false;
+    if (state.chatFilter === "rf" && m.ble) return false;
+    if (state.chatFilter === "ble" && !m.ble) return false;
+    if (q && !m.text.toLowerCase().includes(q) && !m.from.toLowerCase().includes(q) && !m.net.toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  if (filtered.length === 0) {
+    list.innerHTML = `<div class="card" style="text-align:center;color:var(--text-dim);padding:34px;">
+      No messages match this filter yet. Connect a Kestrel device over <strong>USB Serial</strong> or <strong>BLE Piconet</strong>, or click <strong>Live Demo</strong> to explore.
+    </div>`;
+  } else {
+    list.innerHTML = filtered.map((m) => {
+      const fm = familyMeta(m.fam, m.net);
+      const tm = trustMeta(m.tier);
+      const trPill = m.ble
+        ? `<span class="pill tr-ble">BLE Piconet</span>`
+        : `<span class="pill tr-rf">LoRa RF</span>`;
+      const ackBadge = m.ack === 2
+        ? `<span style="color:var(--ok);font-weight:700;">✓✓ ACK</span>`
+        : m.ack === 1
+        ? `<span style="color:var(--text-dim);">✓ Sent</span>`
+        : "";
+      const linkInfo = m.rssi ? `${m.hops}H · ${m.rssi} dBm` : `${m.hops}H`;
+      const sel = state.selectedMsgId === m.id ? " selected" : "";
+      return `<div class="msg-card ${fm.css}${sel}" data-msgid="${m.id}">
+        <div class="msg-meta">
+          <div class="msg-badges">
+            <span class="pill ${fm.css}">${tm.marker} ${escapeHtml(fm.name)}${m.net && m.net !== fm.short ? ` · ${escapeHtml(m.net)}` : ""}</span>
+            <span class="pill ${tm.css}">${tm.code}</span>
+            ${trPill}
+            <span class="mono" style="font-size:12px;font-weight:700;">${escapeHtml(m.from)}</span>
+            ${m.okToBridge ? `<span class="pill net-rns">ok_to_bridge</span>` : ""}
+          </div>
+          <div class="msg-right mono">
+            <span>${linkInfo}</span>
+            ${ackBadge}
+            <span>${escapeHtml(m.time)}</span>
+          </div>
+        </div>
+        <div class="msg-body">${escapeHtml(m.text)}</div>
+      </div>`;
+    }).join("");
+    list.scrollTop = list.scrollHeight;
+  }
+
+  // Populate DM target dropdown
+  const sel = $("dmTargetSelect");
+  const prev = sel.value;
+  sel.innerHTML = `<option value="">Select peer for DM…</option>` + state.peers.map((p) => {
+    const label = `${p.id.slice(0, 8)} ${p.dm ? `(SAS ${String(p.sas).padStart(6, "0")})` : "(unpaired)"}${p.ble ? " [BLE]" : ""}`;
+    return `<option value="${p.id}">${label}</option>`;
+  }).join("");
+  if (prev) sel.value = prev;
+
+  renderInspector();
+}
+
+function renderInspector() {
+  const box = $("inspectorBody");
+  const m = state.messages.find((x) => x.id === state.selectedMsgId);
+  if (!m) {
+    box.innerHTML = `<p>Select any message in the feed to inspect its origin mesh family, non-downgrade RFC-0006 trust tier, transport, hop count, RSSI/SNR, and delivery receipt.</p>`;
+    return;
+  }
+  const fm = familyMeta(m.fam, m.net);
+  const tm = trustMeta(m.tier);
+  box.innerHTML = `
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+      <span class="pill ${fm.css}">${fm.name}</span>
+      <span class="pill ${tm.css}">${tm.code} · ${tm.label}</span>
+    </div>
+    <p style="font-size:12px;color:var(--text-dim);margin:0 0 10px;">${tm.desc}</p>
+    <div class="mono" style="display:grid;grid-template-columns:auto 1fr;gap:5px 10px;font-size:12px;">
+      <span style="color:var(--text-faint);">src_net_family</span><strong>${m.fam} (${fm.key})</strong>
+      <span style="color:var(--text-faint);">src_net_tag</span><strong>${escapeHtml(m.net)}</strong>
+      <span style="color:var(--text-faint);">trust_tier</span><strong>${m.tier} (${tm.code})</strong>
+      <span style="color:var(--text-faint);">transport</span><strong>${m.ble ? "BLE 5.0 Piconet (KS-BLE-1)" : "LoRa Sub-GHz RF (0x56)"}</strong>
+      <span style="color:var(--text-faint);">sender</span><strong>${escapeHtml(m.from)}</strong>
+      <span style="color:var(--text-faint);">hops</span><strong>${m.hops}</strong>
+      <span style="color:var(--text-faint);">rssi / snr</span><strong>${m.rssi ? `${m.rssi} dBm / ${(m.snr10 / 10).toFixed(1)} dB` : "local TX"}</strong>
+      <span style="color:var(--text-faint);">ack_receipt</span><strong>${m.ack === 2 ? "Verified ✓✓" : m.ack === 1 ? "Sent ✓" : "Inbound RX"}</strong>
+      <span style="color:var(--text-faint);">ok_to_bridge</span><strong>${m.okToBridge ? "true (consented)" : "false (native only)"}</strong>
+    </div>
+  `;
+}
+
+function renderTopology() {
+  const svg = $("topoSvg");
+  const styles = getComputedStyle(document.documentElement);
+  const cKs = styles.getPropertyValue("--ks").trim();
+  const cOk = styles.getPropertyValue("--ok").trim();
+  const cBle = styles.getPropertyValue("--ble").trim();
+  const cWarn = styles.getPropertyValue("--warn").trim();
+  const cText = styles.getPropertyValue("--text").trim();
+  const cDim = styles.getPropertyValue("--text-dim").trim();
+  const cSurf = styles.getPropertyValue("--surface-2").trim();
+  const cBorder = styles.getPropertyValue("--border-strong").trim();
+
+  const cx = 340, cy = 220, r = 148;
+  let out = `<defs>
+    <filter id="glow"><feGaussianBlur stdDeviation="3" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+  </defs>`;
+  // Subtle radar rings
+  out += `<circle cx="${cx}" cy="${cy}" r="85" fill="none" stroke="${cBorder}" stroke-opacity="0.35" stroke-dasharray="3 5"/>`;
+  out += `<circle cx="${cx}" cy="${cy}" r="165" fill="none" stroke="${cBorder}" stroke-opacity="0.25" stroke-dasharray="3 5"/>`;
+
+  const peers = state.peers;
+  peers.forEach((p, idx) => {
+    const angle = (idx / Math.max(peers.length, 1)) * Math.PI * 2 - Math.PI / 2;
+    const px = cx + Math.cos(angle) * r;
+    const py = cy + Math.sin(angle) * r;
+    const isBle = Boolean(p.ble);
+    const stroke = isBle ? cBle : p.dm ? cOk : cWarn;
+    const dash = isBle ? `stroke-dasharray="7 5"` : "";
+    out += `<line x1="${cx}" y1="${cy}" x2="${px}" y2="${py}" stroke="${stroke}" stroke-width="2.5" ${dash} />`;
+    const mx = (cx + px) / 2, my = (cy + py) / 2;
+    out += `<rect x="${mx - 26}" y="${my - 10}" width="52" height="18" rx="9" fill="${cSurf}" stroke="${stroke}" stroke-width="1"/>`;
+    out += `<text x="${mx}" y="${my + 3}" text-anchor="middle" fill="${stroke}" font-size="10" font-weight="700" class="mono">${isBle ? "BLE" : p.nh ? "RELAY" : "LoRa"}</text>`;
+
+    const selRing = state.selectedPeerId === p.id ? `<circle cx="${px}" cy="${py}" r="33" fill="none" stroke="${cKs}" stroke-width="2.5"/>` : "";
+    out += `<g class="topo-node" data-peerid="${p.id}" style="cursor:pointer;">
+      ${selRing}
+      <circle cx="${px}" cy="${py}" r="26" fill="${cSurf}" stroke="${stroke}" stroke-width="2.5"/>
+      <text x="${px}" y="${py + 4}" text-anchor="middle" fill="${cText}" font-size="11" font-weight="700" class="mono">${p.id.slice(0, 4).toUpperCase()}</text>
+      <text x="${px}" y="${py + 42}" text-anchor="middle" fill="${cDim}" font-size="10.5" class="mono">${p.dm ? `SAS ${String(p.sas).padStart(6, "0")}` : `EP ${p.ep}`}${p.pin ? " ★" : ""}</text>
+    </g>`;
+  });
+
+  // Center Local Node
+  out += `<g>
+    <circle cx="${cx}" cy="${cy}" r="36" fill="${cSurf}" stroke="${cKs}" stroke-width="3" filter="url(#glow)"/>
+    <text x="${cx}" y="${cy + 4}" text-anchor="middle" fill="${cKs}" font-size="12" font-weight="800" class="mono">LOCAL</text>
+    <text x="${cx}" y="${cy + 52}" text-anchor="middle" fill="${cText}" font-size="11" font-weight="600" class="mono">${escapeHtml(state.node.board)}</text>
+  </g>`;
+
+  svg.innerHTML = out;
+  svg.querySelectorAll(".topo-node").forEach((g) => {
+    g.addEventListener("click", () => {
+      state.selectedPeerId = g.getAttribute("data-peerid");
+      renderTopology();
+    });
+  });
+
+  // Peer Table
+  const tbody = $("peerTableBody");
+  if (peers.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="7" style="color:var(--text-dim);text-align:center;padding:18px;">No verified peers in KeyStore yet. Send a Beacon to discover peers.</td></tr>`;
+  } else {
+    tbody.innerHTML = peers.map((p) => `<tr>
+      <td class="mono"><strong>${p.id}</strong></td>
+      <td>${p.ble ? `<span class="pill tr-ble">BLE Piconet</span>` : `<span class="pill tr-rf">LoRa RF</span>`}</td>
+      <td class="mono">${p.ep}</td>
+      <td class="mono">${p.nh ? `0x${p.nh.toString(16).padStart(4, "0")}` : "Direct"}</td>
+      <td class="mono">${p.dm ? `<span class="pill tier-0">${String(p.sas).padStart(6, "0")}</span>` : "—"}</td>
+      <td>${p.pin ? `<span class="pill net-mt">Pinned</span>` : "Observed"}</td>
+      <td style="display:flex;gap:5px;">
+        <button class="btn sm" data-act="pair" data-id="${p.id}">Pair</button>
+        <button class="btn sm" data-act="pin" data-id="${p.id}">Pin</button>
+        <button class="btn sm" data-act="inspect-peer" data-id="${p.id}">Inspect</button>
+      </td>
+    </tr>`).join("");
+  }
+
+  // Peer Detail Card
+  const detail = $("peerDetailBody");
+  const sp = peers.find((x) => x.id === state.selectedPeerId);
+  if (!sp) {
+    detail.innerHTML = `<p>Click any peer in the topology graph or table to inspect its Noise_IK SAS code, NextHop route, and BLE piconet status.</p>`;
+  } else {
+    detail.innerHTML = `
+      <div class="mono" style="font-size:15px;font-weight:700;margin-bottom:8px;">${sp.id}</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">
+        ${sp.ble ? `<span class="pill tr-ble">BLE 5.0 Piconet</span>` : `<span class="pill tr-rf">LoRa RF</span>`}
+        ${sp.pin ? `<span class="pill net-mt">Pinned KeyStore</span>` : `<span class="pill net-ext">Observed Partition</span>`}
+      </div>
+      <div style="padding:12px;border-radius:10px;background:var(--bg);border:1px solid var(--border);margin-bottom:12px;text-align:center;">
+        <div style="font-size:11px;color:var(--text-dim);text-transform:uppercase;">6-Digit Noise_IK SAS</div>
+        <div class="mono" style="font-size:26px;font-weight:800;color:var(--ok);letter-spacing:0.12em;">${sp.dm ? String(sp.sas).padStart(6, "0") : "UNPAIRED"}</div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn primary sm" id="btnDetailPair">Initiate Noise_IK</button>
+        <button class="btn sm" id="btnDetailPin">Pin Peer (KENC)</button>
+        <button class="btn sm" id="btnDetailDm">Open DM in Chat</button>
+      </div>
+    `;
+    $("btnDetailPair").onclick = () => sendCommand(sp.ble ? `ble_pair ${sp.id}` : `dm_init ${sp.id}`);
+    $("btnDetailPin").onclick = () => sendCommand(`pin ${sp.id}`);
+    $("btnDetailDm").onclick = () => {
+      switchView("chat");
+      $("sendMode").value = sp.ble ? "ble_dm" : "dm";
+      $("dmTargetSelect").value = sp.id;
+      $("chatInput").focus();
+    };
+  }
+}
+
+function renderBridge() {
+  const b = state.bridge;
+  $("statGwMaster").textContent = b.master ? "ACTIVE" : "FAIL-CLOSED";
+  $("statGwMaster").style.color = b.master ? "var(--ok)" : "var(--warn)";
+  $("btnToggleGwMaster").textContent = b.master ? "Master: ACTIVE (Click to Disable)" : "Master: FAIL-CLOSED (Click to Enable)";
+  $("btnToggleOpaque").textContent = `Opaque Uplink: ${b.opaque ? "ON" : "OFF"}`;
+  $("statGwRules").textContent = `${b.rules.length} / 8`;
+  $("statGwAllow").textContent = String(b.allow);
+  $("statGwDrop").textContent = String(b.drop);
+
+  const tbody = $("rulesTableBody");
+  if (b.rules.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="7" style="color:var(--text-dim);text-align:center;padding:18px;">No bridge rules installed (fail-closed default). Create one above.</td></tr>`;
+  } else {
+    tbody.innerHTML = b.rules.map((r) => {
+      const sf = familyMeta(r.sf, r.st);
+      const df = familyMeta(r.df, r.dt);
+      const kinds = [r.kinds & 1 ? "Text" : "", r.kinds & 2 ? "Pos" : "", r.kinds & 4 ? "Telem" : ""].filter(Boolean).join(", ");
+      return `<tr>
+        <td class="mono">#${r.id}</td>
+        <td>
+          <span class="pill ${sf.css}">${sf.short}:${escapeHtml(r.st)}</span>
+          →
+          <span class="pill ${df.css}">${df.short}:${escapeHtml(r.dt)}</span>
+        </td>
+        <td>${kinds || "—"}</td>
+        <td><span class="pill tier-${r.tier}">≤ T${r.tier}</span></td>
+        <td class="mono">${r.hops}</td>
+        <td class="mono">${r.rate}/min</td>
+        <td><button class="btn sm danger" data-delrule="${r.id}">Delete</button></td>
+      </tr>`;
+    }).join("");
+  }
+}
+
+function renderRadio() {
+  const r = state.radio;
+  const g = state.geotz;
+  $("wdBase").textContent = r.wd_base2 ? `${(r.wd_base2 / 2).toFixed(1)} dBm` : "-- dBm";
+  $("wdFloor").textContent = String(r.wd_floor);
+  $("wdPre").textContent = String(r.wd_pre);
+  $("wdDeaf").textContent = `${r.wd_deaf_ms} ms`;
+  $("wdCrc").textContent = String(r.crc_err);
+
+  $("rfFreq").textContent = `${(r.freq_hz / 1e6).toFixed(3)} MHz`;
+  $("rfModem").textContent = `SF${r.sf} / BW${r.bw_khz} / CR4/${r.cr}`;
+  $("rfSync").textContent = `${r.sync} (0x56)`;
+  $("rfSilicon").textContent = r.silicon || "SX1262";
+  $("rfLastLink").textContent = r.rssi ? `${r.rssi} dBm / ${(r.snr10 / 10).toFixed(1)} dB` : "—";
+  $("txPwrSlider").value = String(r.tx_dbm);
+  $("txPwrLabel").textContent = `${r.tx_dbm >= 0 ? "+" : ""}${r.tx_dbm} dBm`;
+
+  $("geoClock").textContent = g.hh >= 0 ? `${String(g.hh).padStart(2, "0")}:${String(g.mm).padStart(2, "0")}` : "--:--";
+  $("geoOffset").textContent = `UTC${g.utc}${g.dst ? " (DST)" : " (STD)"}${g.manual ? " MAN" : ""}`;
+  if (g.has_coords) {
+    $("geoLat").value = (g.lat_e5 / 100000).toFixed(4);
+    $("geoLon").value = (g.lon_e5 / 100000).toFixed(4);
+  }
+  renderSparkline();
+}
+
+function renderSparkline() {
+  const canvas = $("rssiCanvas");
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width, h = canvas.height;
+  const styles = getComputedStyle(document.documentElement);
+  const bg = styles.getPropertyValue("--bg").trim();
+  const grid = styles.getPropertyValue("--border").trim();
+  const cKs = styles.getPropertyValue("--ks").trim();
+  const cOk = styles.getPropertyValue("--ok").trim();
+  const cErr = styles.getPropertyValue("--err").trim();
+  const cDim = styles.getPropertyValue("--text-dim").trim();
+
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, w, h);
+
+  // Horizontal dBm grid lines (-120 to -60 dBm)
+  const minDb = -120, maxDb = -60;
+  const yFor = (db) => h - ((Math.max(minDb, Math.min(maxDb, db)) - minDb) / (maxDb - minDb)) * (h - 24) - 12;
+  ctx.strokeStyle = grid;
+  ctx.lineWidth = 1;
+  ctx.font = "11px monospace";
+  ctx.fillStyle = cDim;
+  for (const db of [-110, -100, -90, -80, -70]) {
+    const y = yFor(db);
+    ctx.beginPath(); ctx.moveTo(46, y); ctx.lineTo(w - 10, y); ctx.stroke();
+    ctx.fillText(`${db}`, 8, y + 4);
+  }
+
+  const hist = state.rssiHistory;
+  if (hist.length < 2) {
+    ctx.fillStyle = cDim;
+    ctx.fillText("Waiting for SX1262 RX watchdog telemetry samples…", 60, h / 2);
+    return;
+  }
+
+  const last = hist[hist.length - 1];
+  $("sparkLegend").textContent = `INST: ${last.inst.toFixed(1)} dBm · BASE: ${last.base.toFixed(1)} dBm · +8 dB trigger: ${(last.base + 8).toFixed(1)} dBm`;
+
+  // +8 dB deafness threshold dashed line
+  const trigY = yFor(last.base + 8);
+  ctx.save();
+  ctx.setLineDash([6, 4]);
+  ctx.strokeStyle = cErr;
+  ctx.beginPath(); ctx.moveTo(46, trigY); ctx.lineTo(w - 10, trigY); ctx.stroke();
+  ctx.restore();
+
+  // Baseline line
+  ctx.strokeStyle = cOk;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  hist.forEach((pt, i) => {
+    const x = 46 + (i / (hist.length - 1)) * (w - 58);
+    const y = yFor(pt.base);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+
+  // Instantaneous RSSI line
+  ctx.strokeStyle = cKs;
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  hist.forEach((pt, i) => {
+    const x = 46 + (i / (hist.length - 1)) * (w - 58);
+    const y = yFor(pt.inst);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+}
+
+function renderAll() {
+  renderHeader();
+  renderChat();
+  renderTopology();
+  renderBridge();
+  renderRadio();
+}
+
+function switchView(name) {
+  state.activeView = name;
+  document.querySelectorAll(".nav-item").forEach((el) => {
+    el.classList.toggle("active", el.getAttribute("data-view") === name);
+  });
+  document.querySelectorAll(".view").forEach((el) => {
+    el.classList.toggle("active", el.id === `view-${name}`);
+  });
+  const mainPane = document.querySelector(".main-pane");
+  if (mainPane) mainPane.scrollTop = 0;
+  if (name === "radio") renderSparkline();
+  if (name === "topology") renderTopology();
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+// ---------------------------------------------------------------------------
+// Wire Up UI Events
+// ---------------------------------------------------------------------------
+function init() {
+  applyTheme(state.theme);
+
+  $("btnSerial").onclick = connectSerial;
+  $("btnBle").onclick = connectBle;
+  $("btnSim").onclick = startSimulator;
+  $("btnDisconnect").onclick = disconnectAll;
+  $("btnTheme").onclick = () => applyTheme(state.theme === "dark" ? "light" : "dark");
+
+  document.querySelectorAll(".nav-item").forEach((el) => {
+    el.onclick = () => switchView(el.getAttribute("data-view"));
+  });
+
+  $("chatFilters").addEventListener("click", (ev) => {
+    const btn = ev.target.closest(".chip-btn");
+    if (!btn) return;
+    state.chatFilter = btn.getAttribute("data-filter");
+    $("chatFilters").querySelectorAll(".chip-btn").forEach((b) => b.classList.toggle("active", b === btn));
+    renderChat();
+  });
+
+  $("chatSearch").addEventListener("input", (ev) => {
+    state.chatSearch = ev.target.value;
+    renderChat();
+  });
+
+  $("msgList").addEventListener("click", (ev) => {
+    const card = ev.target.closest(".msg-card");
+    if (!card) return;
+    state.selectedMsgId = Number(card.getAttribute("data-msgid"));
+    renderChat();
+  });
+
+  $("chatForm").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const txt = $("chatInput").value.trim();
+    if (!txt) return;
+    const mode = $("sendMode").value;
+    const okBr = $("chkOkToBridge").checked;
+    const target = $("dmTargetSelect").value;
+    if (mode === "group") {
+      await sendCommand(`${okBr ? "group_bridge" : "group"} ${txt}`);
+    } else if (mode === "ble_group") {
+      await sendCommand(`ble_group ${txt}`);
+    } else if (mode === "dm") {
+      if (!target) { alert("Select a verified peer for Direct DM."); return; }
+      await sendCommand(`${okBr ? "dm_bridge" : "dm"} ${target} ${txt}`);
+    } else if (mode === "ble_dm") {
+      await sendCommand(`ble_dm ${txt}`);
+    }
+    $("chatInput").value = "";
+  });
+
+  $("btnSyncFilter").onclick = () => {
+    const map = { all: "all", kestrel: "ks", meshtastic: "ext", meshcore: "ext", reticulum: "ext", ble: "ble", rf: "all" };
+    sendCommand(`filter ${map[state.chatFilter] || "all"}`);
+  };
+  $("btnBeaconTop").onclick = () => sendCommand("beacon");
+  $("btnTopoBeacon").onclick = () => sendCommand("beacon");
+  $("btnTopoBleBeacon").onclick = () => sendCommand("ble_beacon");
+  $("btnRefreshState").onclick = () => sendCommand("json_state");
+
+  $("peerTableBody").addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button[data-act]");
+    if (!btn) return;
+    const act = btn.getAttribute("data-act");
+    const id = btn.getAttribute("data-id");
+    if (act === "pair") sendCommand(`dm_init ${id}`);
+    else if (act === "pin") sendCommand(`pin ${id}`);
+    else if (act === "inspect-peer") { state.selectedPeerId = id; renderTopology(); }
+  });
+
+  $("btnToggleGwMaster").onclick = () => sendCommand(`gw_bridge ${state.bridge.master ? "off" : "on"}`);
+  $("btnToggleOpaque").onclick = () => sendCommand(`bridge ${state.bridge.opaque ? "off" : "on"}`);
+
+  $("ruleForm").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const kinds = ($("rKindText").checked ? 1 : 0) | ($("rKindPos").checked ? 2 : 0) | ($("rKindTel").checked ? 4 : 0);
+    if (!kinds) { alert("Enable at least one payload kind."); return; }
+    const cmd = [
+      "gw_rule_add",
+      $("rId").value,
+      $("rSrcFam").value,
+      $("rSrcTag").value.trim() || "*",
+      $("rDstFam").value,
+      $("rDstTag").value.trim() || "ks-bench",
+      kinds,
+      $("rMaxTier").value,
+      $("rMaxHops").value,
+      $("rRate").value,
+    ].join(" ");
+    sendCommand(cmd);
+  });
+
+  $("rulesTableBody").addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button[data-delrule]");
+    if (!btn) return;
+    sendCommand(`gw_rule_del ${btn.getAttribute("data-delrule")}`);
+  });
+
+  $("gwTestForm").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const cmd = `ble_gw ${$("gwTestTag").value.trim()} ${$("gwTestTier").value} ${$("gwTestSender").value.trim()} ${$("gwTestText").value.trim()}`;
+    sendCommand(cmd);
+  });
+
+  $("btnPollWd").onclick = () => sendCommand("rx_watchdog");
+  $("txPwrSlider").addEventListener("input", (ev) => {
+    const v = Number(ev.target.value);
+    $("txPwrLabel").textContent = `${v >= 0 ? "+" : ""}${v} dBm`;
+  });
+  $("btnApplyTxPwr").onclick = () => sendCommand(`txpwr ${$("txPwrSlider").value}`);
+
+  $("geoForm").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const utc = Math.floor(Date.now() / 1000);
+    sendCommand(`loc ${$("geoLat").value} ${$("geoLon").value} ${utc}`);
+  });
+  $("btnBrowserGeo").onclick = () => {
+    if (!("geolocation" in navigator)) { alert("Browser Geolocation unavailable."); return; }
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        $("geoLat").value = pos.coords.latitude.toFixed(4);
+        $("geoLon").value = pos.coords.longitude.toFixed(4);
+        const utc = Math.floor(Date.now() / 1000);
+        sendCommand(`loc ${pos.coords.latitude.toFixed(4)} ${pos.coords.longitude.toFixed(4)} ${utc}`);
+      },
+      (err) => alert(`Geolocation error: ${err.message}`),
+    );
+  };
+  $("btnTzAuto").onclick = () => sendCommand("tz auto");
+
+  $("btnDevThemeDark").onclick = () => { applyTheme("dark"); sendCommand("theme dark"); };
+  $("btnDevThemeLight").onclick = () => { applyTheme("light"); sendCommand("theme light"); };
+  document.querySelectorAll("button[data-devpage]").forEach((b) => {
+    b.onclick = () => sendCommand(`page ${b.getAttribute("data-devpage")}`);
+  });
+  $("btnSetRole").onclick = () => sendCommand(`role ${$("roleSelect").value}`);
+  $("btnSavePeers").onclick = () => sendCommand("save_peers");
+  $("btnSaveReplay").onclick = () => sendCommand("save_replay");
+  $("btnRekey").onclick = () => sendCommand("rekey");
+  $("btnDsiStat").onclick = () => sendCommand("dsi_stat");
+
+  $("consoleToggle").onclick = () => $("consoleDrawer").classList.toggle("open");
+  $("rawCmdForm").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const v = $("rawCmdInput").value.trim();
+    if (!v) return;
+    sendCommand(v);
+    $("rawCmdInput").value = "";
+  });
+
+  renderAll();
+}
+
+init();

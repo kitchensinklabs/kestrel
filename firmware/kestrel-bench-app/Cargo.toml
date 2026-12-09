@@ -9,6 +9,7 @@ description = "Shared no_std interactive RF bench firmware core for Kestrel hard
 
 [dependencies]
 kestrel-core = { path = "../../crates/kestrel-core" }
+kestrel-geotz = { path = "../../crates/kestrel-geotz" }
 kestrel-hal = { path = "../../crates/kestrel-hal" }
 kestrel-node = { path = "../../crates/kestrel-node" }
 kestrel-radio-sx126x = { path = "../../crates/kestrel-radio-sx126x" }
