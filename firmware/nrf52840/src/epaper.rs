@@ -240,12 +240,7 @@ impl<'d> Ssd1681Epaper<'d> {
 
         // Set RAM Y address range (0 .. HEIGHT - 1)
         self.send_cmd(0x45);
-        self.send_data(&[
-            0x00,
-            0x00,
-            (mux & 0xFF) as u8,
-            ((mux >> 8) & 0x01) as u8,
-        ]);
+        self.send_data(&[0x00, 0x00, (mux & 0xFF) as u8, ((mux >> 8) & 0x01) as u8]);
 
         // Border Waveform Control (0x3C): follow LUT1 white border
         self.send_cmd(0x3C);
@@ -424,9 +419,8 @@ impl DisplaySink for Ssd1681Epaper<'_> {
                             let src = core::str::from_utf8(&e.src_short).unwrap_or("????");
                             let _ = write!(meta, "[{}] {} {}dB", e.net_tag_str(), src, e.rssi);
                             self.draw_text(4, y, 1, meta.as_str(), fg_w, bg_w);
-                            let txt =
-                                core::str::from_utf8(e.text.get(..e.text_len).unwrap_or(&[]))
-                                    .unwrap_or("");
+                            let txt = core::str::from_utf8(e.text.get(..e.text_len).unwrap_or(&[]))
+                                .unwrap_or("");
                             self.draw_text(4, y + 10, 1, txt, fg_w, bg_w);
                         }
                     }
@@ -457,7 +451,11 @@ impl DisplaySink for Ssd1681Epaper<'_> {
                 let _ = write!(
                     g1,
                     "BRIDGE: {}",
-                    if s.gw_bridge_master { "ON" } else { "FAIL-CLOSED" }
+                    if s.gw_bridge_master {
+                        "ON"
+                    } else {
+                        "FAIL-CLOSED"
+                    }
                 );
                 self.draw_text(4, 30, 1, g1.as_str(), fg_w, bg_w);
                 let mut g2 = LineBuf::<28>::new();
@@ -474,6 +472,12 @@ impl DisplaySink for Ssd1681Epaper<'_> {
                     if s.opaque_bridge_enabled { "ON" } else { "OFF" }
                 );
                 self.draw_text(4, 66, 1, g3.as_str(), fg_w, bg_w);
+                let mut g4 = LineBuf::<28>::new();
+                let _ = write!(g4, "BLE: {}", if s.ble_connected { "UP" } else { "SCAN" });
+                self.draw_text(4, 86, 1, g4.as_str(), fg_w, bg_w);
+                let mut g5 = LineBuf::<28>::new();
+                let _ = write!(g5, "BTX:{} BRX:{}", s.ble_tx_count, s.ble_rx_count);
+                self.draw_text(4, 102, 1, g5.as_str(), fg_w, bg_w);
             }
             4 => {
                 let mut r1 = LineBuf::<28>::new();
@@ -539,11 +543,7 @@ impl DisplaySink for Ssd1681Epaper<'_> {
                 self.draw_text(4, 60, 1, l2.as_str(), fg_w, bg_w);
 
                 let mut l3 = LineBuf::<28>::new();
-                let _ = write!(
-                    l3,
-                    "PEERS:{} RSSI:{}dB",
-                    s.peer_count, s.last_rssi
-                );
+                let _ = write!(l3, "PEERS:{} RSSI:{}dB", s.peer_count, s.last_rssi);
                 self.draw_text(4, 74, 1, l3.as_str(), fg_w, bg_w);
 
                 let off_b = format_utc_offset(s.geotz.offset_min);
@@ -596,14 +596,17 @@ impl DisplaySink for Ssd1681Epaper<'_> {
         );
 
         let hash = self.fb_fnv1a();
-        let page_theme = (s.ui_page & 0x0F) | if s.theme == UiTheme::Light { 0x80 } else { 0x00 };
+        let page_theme = (s.ui_page & 0x0F)
+            | if s.theme == UiTheme::Light {
+                0x80
+            } else {
+                0x00
+            };
         let user_switched = page_theme != self.last_page_theme;
         let should_flush = match self.last_refresh {
             None => true,
             Some(_) if user_switched => true,
-            Some(prev) => {
-                hash != self.last_hash && prev.elapsed() >= Duration::from_millis(15_000)
-            }
+            Some(prev) => hash != self.last_hash && prev.elapsed() >= Duration::from_millis(15_000),
         };
         if should_flush && self.flush_panel() {
             self.last_hash = hash;

@@ -14,9 +14,10 @@ Pure Rust `#![no_std]` hardware bench firmware built directly on `kestrel-core`,
   - `--features xiao-s3` — **Seeed Studio XIAO ESP32-S3 + Expansion Board + Wio-SX1262** (SX1262 with external RF switch `GPIO38` + 128×64 SSD1306 I2C OLED `SDA=5, SCL=6` + UserBtn `GPIO2` + Active-Low LED `GPIO21` + BLE 5.0 Piconet)
   - `--features t5s3-pro` — **LilyGO T5-S3 4.7" E-Paper Pro** (PCA9535 `0x20` I/O expander + TPS65185 `0x68` HV PMIC + hardware `LCD_CAM` `I8080` 8-bit parallel `ED047TC1` `960×540` E-Paper + SX1262 + BLE 5.0 Piconet)
 - `esp32p4/` — Bare-metal RISC-V (`riscv32imafc-unknown-none-elf`) firmware for **LilyGO T-Display-P4 V1** (XL9535 I2C GPIO expander + SX1262 + 32 MB HEX PSRAM @ 125 MHz + 2-lane 1000 Mbps Non-Burst **MIPI-DSI RM69A10 `568×1232` AMOLED** double-buffered VDMA dashboard + **GT9895 capacitive touch** `0x5D` buttons + interactive `BLE` rescan pill + UART0 console).
-- `nrf52840/` — Bare-metal ARM Cortex-M4F (`thumbv7em-none-eabihf`) Embassy firmware for Adafruit/S140 v6.1.1 bootloader (`0x00026000`) boards with USB-CDC ACM + 1200-baud auto-DFU + KENC NVMC flash + non-blocking SSD1681 E-Paper + L76K GPS NMEA -> `kestrel-geotz`:
-  - `--features techo` — **LilyGO T-Echo v1** (SX1262 + 200×200 SSD1681 E-Paper + frontlight `P1.11` + L76K GPS + capacitive touch + user button + RGB LED)
-  - `--features techo-lite` — **LilyGO T-Echo Lite** (`RT9080_EN=P0.30` + AcSiP S62F SX1262 Mode A `VC1=P0.27/VC2=P1.01` + 176×192 SSD1681 E-Paper + user button + LEDs)
+- `nrf52840/` — Bare-metal ARM Cortex-M4F (`thumbv7em-none-eabihf`) Embassy firmware with **native BLE 5.0 `KS-BLE-1` piconet (`nrf-sdc 0.4` + `nrf-mpsl 0.4` + `trouble-host 0.8`)**, USB-CDC ACM + MPSL-timeslot-safe KENC NVMC flash + non-blocking SSD1681 E-Paper + L76K GPS NMEA -> `kestrel-geotz` (add `--features ble-peripheral` to run as a 4-slot concurrent `KS-BLE-1` GATT Peripheral hub instead of Central):
+  - `--features techo` — **LilyGO T-Echo v1** (SX1262 + 200×200 SSD1681 E-Paper + frontlight `P1.11` + L76K GPS + capacitive touch + user button + RGB LED + BLE 5.0 `KS-BLE-1`)
+  - `--features techo-lite` — **LilyGO T-Echo Lite** (`RT9080_EN=P0.30` + AcSiP S62F SX1262 Mode A `VC1=P0.27/VC2=P1.01` + 176×192 SSD1681 E-Paper + user button + LEDs + BLE 5.0 `KS-BLE-1`)
+  - `--features dongle` / `--features dongle-nordic` — **Standalone Kestrel nRF52840 USB Dongle** (Nordic PCA10059 pinout: `LED1=P0.06`, RGB `R=P0.08/G=P1.09/B=P1.12`, `SW1=P1.06`, USB-CDC Kestrel Console + Companion CLI + KENC NVMC flash + native BLE 5.0 `KS-BLE-1` Central or 4-slot Peripheral hub; `dongle` uses Adafruit `0x00026000` layout, `dongle-nordic` uses Nordic PCA10059 Open USB Bootloader `0x00001000` layout)
 
 ## Building & Flashing
 
@@ -45,24 +46,33 @@ cargo +esp build --release --no-default-features --features t5s3-pro
 espflash flash --chip esp32s3 target/xtensa-esp32s3-none-elf/release/kestrel-fw-esp32s3
 ```
 
-### nRF52840 (LilyGO T-Echo v1 & T-Echo Lite)
+### nRF52840 (LilyGO T-Echo v1, T-Echo Lite & Standalone nRF52840 USB Dongle)
 
-Uses standard stable Rust with `rustup target add thumbv7em-none-eabihf` and our zero-dependency Serial DFU / UF2 tool (`tools/nrf52_dfu.py`):
+Uses standard stable Rust with `rustup target add thumbv7em-none-eabihf` and our zero-dependency Serial DFU / UF2 tool (`tools/nrf52_dfu.py`). All three boards include native BLE 5.0 `KS-BLE-1` (`nrf-sdc` + `trouble-host`); append `,ble-peripheral` to run as a 4-slot concurrent BLE piconet Peripheral hub instead of Central:
 
 ```bash
 cd firmware/nrf52840
 
-# LilyGO T-Echo v1 (200x200 SSD1681 E-Paper + L76K GPS + SX1262)
+# LilyGO T-Echo v1 (200x200 SSD1681 E-Paper + L76K GPS + SX1262 + BLE 5.0)
 cargo build --release --no-default-features --features techo
 objcopy -O binary target/thumbv7em-none-eabihf/release/kestrel-fw-nrf52840 /tmp/techo.bin
 python3 ../../tools/nrf52_dfu.py --port /dev/ttyACM* /tmp/techo.bin
 # Or generate a drag-and-drop UF2 for the TECHOBOOT USB drive:
 python3 ../../tools/nrf52_dfu.py --uf2 /tmp/kestrel-techo.uf2 /tmp/techo.bin
 
-# LilyGO T-Echo Lite (176x192 SSD1681 E-Paper + AcSiP S62F SX1262)
+# LilyGO T-Echo Lite (176x192 SSD1681 E-Paper + AcSiP S62F SX1262 + BLE 5.0)
 cargo build --release --no-default-features --features techo-lite
 objcopy -O binary target/thumbv7em-none-eabihf/release/kestrel-fw-nrf52840 /tmp/techo-lite.bin
 python3 ../../tools/nrf52_dfu.py --port /dev/ttyACM* /tmp/techo-lite.bin
+
+# Standalone Kestrel nRF52840 USB Dongle (PCA10059 Open USB Bootloader 0x00001000, 4-slot BLE Peripheral Hub)
+cargo build --release --no-default-features --features dongle-nordic,ble-peripheral
+objcopy -O ihex target/thumbv7em-none-eabihf/release/kestrel-fw-nrf52840 /tmp/kestrel-dongle-nordic.hex
+
+# Standalone Kestrel nRF52840 USB Dongle (Adafruit UF2/DFU Bootloader 0x00026000)
+cargo build --release --no-default-features --features dongle,ble-peripheral
+objcopy -O binary target/thumbv7em-none-eabihf/release/kestrel-fw-nrf52840 /tmp/kestrel-dongle.bin
+python3 ../../tools/nrf52_dfu.py --uf2 /tmp/kestrel-dongle.uf2 /tmp/kestrel-dongle.bin
 ```
 
 ### ESP32-P4 (LilyGO T-Display-P4 V1)

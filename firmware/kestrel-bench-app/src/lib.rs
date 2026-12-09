@@ -585,6 +585,7 @@ pub struct BenchApp<
     led_activity_until_ms: u64,
     silicon_ver: [u8; 6],
     radio_ready: bool,
+    ble_only: bool,
     relay_count: u32,
     last_rssi: i16,
     last_snr_tenths: i16,
@@ -970,6 +971,7 @@ impl<
             led_activity_until_ms: boot_ms.saturating_add(400),
             silicon_ver,
             radio_ready,
+            ble_only: false,
             relay_count: 0,
             last_rssi: 0,
             last_snr_tenths: 0,
@@ -1708,9 +1710,9 @@ impl<
     pub fn poll(&mut self) {
         let now = self.clock.now_ms();
 
-        // Update status LED: solid during RF TX/RX activity, gentle heartbeat when idle,
-        // rapid warning blink if radio_ready == false.
-        let led_on = if !self.radio_ready {
+        // Update status LED: solid during RF/BLE TX/RX activity, gentle heartbeat when idle,
+        // rapid warning blink if a LoRa-equipped board has radio_ready == false.
+        let led_on = if !self.radio_ready && !self.ble_only {
             (now % 240) < 120
         } else if now < self.led_activity_until_ms {
             true
@@ -1721,7 +1723,9 @@ impl<
 
         // Periodic timer-driven Ed25519 discovery beacon (boot + 1.5s, then every 45s + jitter)
         // so newly booted or roaming peers automatically exchange keys with zero broadcast amplification.
-        if self.radio_ready && now >= self.next_beacon_ms {
+        if (self.radio_ready || (self.ble_only && self.piconet.connected_count() > 0))
+            && now >= self.next_beacon_ms
+        {
             let nid = self.node.identity().node_id();
             let jitter = u64::from(nid[0] ^ nid[7]) * 12;
             self.next_beacon_ms = now.saturating_add(PERIODIC_BEACON_INTERVAL_MS + jitter);
@@ -1841,7 +1845,7 @@ impl<
     }
 
     fn drain_tx_queue(&mut self, now: u64) {
-        if !self.radio_ready {
+        if !self.radio_ready && !self.ble_only {
             return;
         }
         let mut ready_idx = None;
@@ -1865,6 +1869,14 @@ impl<
                 return;
             };
             if let Some(frame) = copy.get(..len) {
+                if self.ble_only {
+                    if self.piconet.connected_count() > 0 && self.enqueue_ble_tx(frame, tag) {
+                        self.led.set(true);
+                        self.led_activity_until_ms = self.clock.now_ms().saturating_add(220);
+                        self.display_dirty = true;
+                    }
+                    return;
+                }
                 self.led.set(true);
                 match self.radio.transmit(frame) {
                     Ok(()) => {
@@ -1965,6 +1977,17 @@ impl<
         }
     }
 
+    /// Configure `BenchApp` for a radio-less BLE 5.0 USB dongle (`KS-BLE-1` piconet + USB-CDC).
+    ///
+    /// Suppresses the missing-SX1262 LED fault blink and routes `group`/`beacon`/`dm` commands
+    /// directly onto connected BLE piconet links.
+    pub fn set_ble_only_mode(&mut self) {
+        self.ble_only = true;
+        self.silicon_ver = *b"BLE5.0";
+        self.set_headline("BLE 5.0 DONGLE");
+        self.set_last_msg("KS-BLE-1 Piconet");
+    }
+
     /// Return `true` when at least one BLE piconet peer is currently connected.
     #[must_use]
     pub fn is_ble_connected(&self) -> bool {
@@ -1990,6 +2013,7 @@ impl<
         let now = self.clock.now_ms();
         self.piconet.touch_peer(slot, ble_rssi_dbm, now);
         self.ble_rx_count = self.ble_rx_count.saturating_add(1);
+        self.led_activity_until_ms = now.saturating_add(220);
         self.handle_rx_frame_inner(frame, ble_rssi_dbm, 0.0, now, true);
     }
 

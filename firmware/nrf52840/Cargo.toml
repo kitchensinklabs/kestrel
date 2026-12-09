@@ -5,17 +5,20 @@ name = "kestrel-fw-nrf52840"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
-description = "Kestrel v1 bare-metal Rust firmware for LilyGO T-Echo and T-Echo Lite (nRF52840 + SX1262 + SSD1681 E-Paper + L76K GPS)"
+description = "Kestrel v1 bare-metal Rust firmware for Nordic nRF52840 boards (LilyGO T-Echo, T-Echo Lite, and standalone nRF52840 USB Dongle)"
 
 [features]
 default = ["techo"]
 techo = []
 techo-lite = []
+dongle = []
+dongle-nordic = ["dongle"]
+ble-peripheral = []
 bench-dev = ["kestrel-bench-app/insecure-bench-group", "kestrel-bench-app/debug-plaintext-cli"]
 dev-1200-dfu = []
 
 [dependencies]
-cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
+cortex-m = "0.7"
 cortex-m-rt = "0.7"
 embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread"] }
 embassy-futures = "0.1"
@@ -24,6 +27,12 @@ embassy-sync = "0.8"
 embassy-time = "0.5"
 embassy-usb = "0.6"
 embedded-storage = "0.3"
+embedded-storage-async = "0.4"
+heapless = "0.9"
+nrf-mpsl = { version = "0.4", default-features = false, features = ["nrf52840", "critical-section-impl"] }
+nrf-sdc = { version = "0.4", default-features = false, features = ["nrf52840", "peripheral", "central"] }
+trouble-host = { version = "0.8", features = ["scan", "default-packet-pool-mtu-251"] }
+bt-hci = "0.10"
 panic-halt = "1.0"
 static_cell = "2"
 kestrel-core = { path = "../../crates/kestrel-core" }

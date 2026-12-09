@@ -1,34 +1,47 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-//! Kestrel v1 bare-metal `#![no_std]` firmware for Nordic nRF52840 SX1262 boards:
+//! Kestrel v1 bare-metal `#![no_std]` firmware for Nordic nRF52840 boards with native
+//! BLE 5.0 `KS-BLE-1` piconet transport (`nrf-sdc 0.4` + `nrf-mpsl 0.4` + `trouble-host 0.8`):
+//!
 //! - `--features techo` (default): **LilyGO T-Echo v1** (SX1262 `SCK=P0.19, MOSI=P0.22,
 //!   MISO=P0.23, CS=P0.24, RST=P0.25, BUSY=P0.17, DIO1=P0.20`, SSD1681 200x200 E-Paper
 //!   `SCK=P0.31, MOSI=P0.29, CS=P0.30, DC=P0.28, RST=P0.02, BUSY=P0.03, BL=P1.11`,
 //!   L76K GPS `RX=P1.09, TX=P1.08, WAKE=P1.02, RST=P1.05`, UserBtn `P1.10`, Touch `P0.11`,
-//!   RGB LED `G=P1.01, R=P1.03, B=P0.14`, PowerEn `P0.12/P0.13`)
+//!   RGB LED `G=P1.01, R=P1.03, B=P1.14`, PowerEn `P0.12/P0.13`, BLE 5.0 `KS-BLE-1`).
 //! - `--features techo-lite`: **LilyGO T-Echo Lite** (RT9080_EN `P0.30`, SX1262 S62F
 //!   `SCK=P0.13, MOSI=P0.15, MISO=P0.17, CS=P0.11, RST=P0.07, BUSY=P0.14, DIO1=P1.08`,
 //!   AcSiP Mode A external RF switch `VC1=P0.27, VC2=P1.01`, SSD1681 176x192 E-Paper
 //!   `SCK=P0.19, MOSI=P0.20, CS=P0.22, DC=P0.21, RST=P0.28, BUSY=P0.03, BS1=P1.12`,
-//!   Boot/UserBtn `P0.24`, LEDs `P1.07/P1.05/P1.14`, optional L76K GPS header)
+//!   Boot/UserBtn `P0.24`, LEDs `P1.07/P1.05/P1.14`, optional L76K GPS header, BLE 5.0).
+//! - `--features dongle` / `--features dongle-nordic`: **Standalone Kestrel nRF52840 USB Dongle**
+//!   (Nordic PCA10059 pinout: `LED1=P0.06`, RGB `R=P0.08, G=P1.09, B=P0.12`, `SW1=P1.06`,
+//!   USB-CDC Console + Companion CLI + KENC NVMC flash + native BLE 5.0 `KS-BLE-1` piconet).
+//! - Optional `--features ble-peripheral`: run 4-slot concurrent `KS-BLE-1` GATT Peripheral
+//!   hub instead of default BLE Central client on any of the 3 targets above.
 
 #![no_std]
 #![no_main]
 
+mod ble_piconet;
+#[cfg(not(feature = "dongle"))]
 mod epaper;
+#[cfg(not(feature = "dongle"))]
 mod gps;
 
 use core::cell::RefCell;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use embassy_executor::Spawner;
+use embassy_futures::join::join;
 use embassy_nrf::gpio::{Input, Level, Output, OutputDrive, Pull};
-use embassy_nrf::nvmc::Nvmc;
 #[cfg(feature = "dev-1200-dfu")]
 use embassy_nrf::pac;
 use embassy_nrf::rng::Rng;
+#[cfg(not(feature = "dongle"))]
 use embassy_nrf::spim::{self, Spim};
+#[cfg(not(feature = "dongle"))]
 use embassy_nrf::uarte::{self, UarteRx};
-use embassy_nrf::usb::vbus_detect::HardwareVbusDetect;
+use embassy_nrf::usb::vbus_detect::SoftwareVbusDetect;
 use embassy_nrf::usb::{self, Driver as UsbDriver};
 use embassy_nrf::{bind_interrupts, peripherals};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -36,37 +49,66 @@ use embassy_sync::blocking_mutex::Mutex;
 use embassy_time::{Duration, Instant, Timer};
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State as CdcState};
 use embassy_usb::Builder as UsbBuilder;
-use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
 use kestrel_bench_app::storage::{KencFlashStorage, RawFlash, SECTOR_SIZE};
-use kestrel_bench_app::{BenchApp, SerialConsole, StatusLed, UiTheme};
+#[cfg(feature = "dongle")]
+use kestrel_bench_app::NoopDisplay;
+#[cfg(not(feature = "dongle"))]
+use kestrel_bench_app::UiTheme;
+use kestrel_bench_app::{BenchApp, BleLinkUiState, SerialConsole, StatusLed};
+use kestrel_core::crypto::hkdf_expand_32;
+use kestrel_core::piconet::{
+    PiconetInfoRecord, KS_BLE_PROTO_VERSION, ROLE_FLAG_GATEWAY, ROLE_FLAG_HANDHELD,
+    ROLE_FLAG_ROUTER,
+};
 use kestrel_core::routing::NodeRole;
+use kestrel_core::wire::LORA_MAX_FRAME_LEN;
 use kestrel_hal::{CryptoRng, MonotonicClock, RadioError, RngError, StorageError};
-use kestrel_radio_sx126x::{Sx126xBus, Sx126xHardwareConfig, Sx126xVariant, TcxoVoltage};
+#[cfg(not(feature = "dongle"))]
+use kestrel_radio_sx126x::TcxoVoltage;
+use kestrel_radio_sx126x::{Sx126xBus, Sx126xHardwareConfig, Sx126xVariant};
+use nrf_mpsl::{
+    raw as mpsl_raw, Flash as MpslFlash, MultiprotocolServiceLayer, Peripherals as MpslPeripherals,
+};
+use nrf_sdc::{self as sdc, Peripherals as SdcPeripherals, SoftdeviceController};
 use panic_halt as _;
 use static_cell::StaticCell;
 
+use crate::ble_piconet::{BleFramePkt, BleLinkEvent, BLE_EVENT_QUEUE, BLE_RX_QUEUE, BLE_TX_QUEUE};
+
 bind_interrupts!(struct Irqs {
     USBD => usb::InterruptHandler<peripherals::USBD>;
-    CLOCK_POWER => usb::vbus_detect::InterruptHandler;
+    EGU0_SWI0 => nrf_mpsl::LowPrioInterruptHandler;
+    CLOCK_POWER => nrf_mpsl::ClockInterruptHandler;
+    RADIO => nrf_mpsl::HighPrioInterruptHandler;
+    TIMER0 => nrf_mpsl::HighPrioInterruptHandler;
+    RTC0 => nrf_mpsl::HighPrioInterruptHandler;
     RNG => embassy_nrf::rng::InterruptHandler<peripherals::RNG>;
-    SPI2 => spim::InterruptHandler<peripherals::SPI2>;
-    SPIM3 => spim::InterruptHandler<peripherals::SPI3>;
-    UARTE0 => uarte::InterruptHandler<peripherals::UARTE0>;
+    SPI2 => embassy_nrf::spim::InterruptHandler<peripherals::SPI2>;
+    SPIM3 => embassy_nrf::spim::InterruptHandler<peripherals::SPI3>;
+    UARTE0 => embassy_nrf::uarte::InterruptHandler<peripherals::UARTE0>;
 });
 
-// Top 3 user-flash pages below Adafruit nRF52 Bootloader (`0x000F4000`) & LittleFS (`0x000ED000`).
-const KENC_SLOT_A_OFFSET: u32 = 0x000E_8000;
-const KENC_SLOT_B_OFFSET: u32 = 0x000E_9000;
-const KENC_DEK_OFFSET: u32 = 0x000E_A000;
+// KENC v1 3-page NVMC flash layout:
+// - Adafruit nRF52 Bootloader (`0x000F4000`) & LittleFS (`0x000ED000`): 0x000E8000..0x000EB000
+// - Nordic PCA10059 Open USB Bootloader (`0x000E0000`): 0x000DD000..0x000E0000
+#[cfg(not(feature = "dongle-nordic"))]
+const KENC_BASE_OFFSET: u32 = 0x000E_8000;
+#[cfg(feature = "dongle-nordic")]
+const KENC_BASE_OFFSET: u32 = 0x000D_D000;
+
+const KENC_SLOT_A_OFFSET: u32 = KENC_BASE_OFFSET;
+const KENC_SLOT_B_OFFSET: u32 = KENC_BASE_OFFSET + SECTOR_SIZE as u32;
+const KENC_DEK_OFFSET: u32 = KENC_BASE_OFFSET + (SECTOR_SIZE as u32) * 2;
+const KENC_TOTAL_BYTES: usize = SECTOR_SIZE * 3;
 
 #[cfg(feature = "dev-1200-dfu")]
-/// Adafruit nRF52 Bootloader magic value in `POWER.GPREGRET` for Serial DFU entry.
 const DFU_MAGIC_SERIAL_ONLY_RESET: u8 = 0x4E;
 
 #[cfg(feature = "dev-1200-dfu")]
 fn enter_serial_dfu_bootloader() -> ! {
-    // Write Serial DFU magic (`0x4E`, or `0x57` for UF2+Serial) into GPREGRET and reset.
-    pac::POWER.gpregret().write(|w| w.set_gpregret(DFU_MAGIC_SERIAL_ONLY_RESET));
+    pac::POWER
+        .gpregret()
+        .write(|w| w.set_gpregret(DFU_MAGIC_SERIAL_ONLY_RESET));
     cortex_m::peripheral::SCB::sys_reset();
 }
 
@@ -123,19 +165,24 @@ static USB_TX_RING: Mutex<CriticalSectionRawMutex, RefCell<ByteRing<16384>>> =
     Mutex::new(RefCell::new(ByteRing::new()));
 static USB_RX_RING: Mutex<CriticalSectionRawMutex, RefCell<ByteRing<1024>>> =
     Mutex::new(RefCell::new(ByteRing::new()));
+#[cfg(not(feature = "dongle"))]
 static GPS_RX_RING: Mutex<CriticalSectionRawMutex, RefCell<ByteRing<256>>> =
     Mutex::new(RefCell::new(ByteRing::new()));
+
+fn console_log(s: &str) {
+    USB_TX_RING.lock(|r| {
+        let mut ring = r.borrow_mut();
+        for &b in s.as_bytes() {
+            ring.push(b);
+        }
+    });
+}
 
 struct UsbCdcConsole;
 
 impl SerialConsole for UsbCdcConsole {
     fn write_str(&mut self, s: &str) {
-        USB_TX_RING.lock(|r| {
-            let mut ring = r.borrow_mut();
-            for &b in s.as_bytes() {
-                ring.push(b);
-            }
-        });
+        console_log(s);
     }
 
     fn try_read_byte(&mut self) -> Option<u8> {
@@ -143,7 +190,101 @@ impl SerialConsole for UsbCdcConsole {
     }
 }
 
-// ---------------- Hardware Adapters (Clock, RNG, Flash, LED, SX1262 Bus) ----------------
+// ---------------- MPSL-Safe Mirrored NVMC Flash for KENC Storage ----------------
+
+static KENC_MIRROR: Mutex<CriticalSectionRawMutex, RefCell<[u8; KENC_TOTAL_BYTES]>> =
+    Mutex::new(RefCell::new([0xFFu8; KENC_TOTAL_BYTES]));
+static KENC_DIRTY_MASK: AtomicU8 = AtomicU8::new(0);
+
+struct MpslMirroredFlash;
+
+impl MpslMirroredFlash {
+    fn page_idx(offset: u32) -> Option<(usize, usize)> {
+        let rel = offset.checked_sub(KENC_BASE_OFFSET)? as usize;
+        if rel >= KENC_TOTAL_BYTES {
+            return None;
+        }
+        Some((rel / SECTOR_SIZE, rel))
+    }
+}
+
+impl RawFlash for MpslMirroredFlash {
+    fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), StorageError> {
+        let (_, rel) = Self::page_idx(offset).ok_or(StorageError::Io)?;
+        let end = rel.checked_add(buf.len()).ok_or(StorageError::Io)?;
+        if end > KENC_TOTAL_BYTES {
+            return Err(StorageError::Io);
+        }
+        KENC_MIRROR.lock(|m| {
+            let mirror = m.borrow();
+            buf.copy_from_slice(&mirror[rel..end]);
+        });
+        Ok(())
+    }
+
+    fn erase_sector(&mut self, offset: u32) -> Result<(), StorageError> {
+        let (page, rel) = Self::page_idx(offset).ok_or(StorageError::Io)?;
+        if rel % SECTOR_SIZE != 0 {
+            return Err(StorageError::Io);
+        }
+        KENC_MIRROR.lock(|m| {
+            let mut mirror = m.borrow_mut();
+            mirror[rel..rel + SECTOR_SIZE].fill(0xFF);
+        });
+        KENC_DIRTY_MASK.fetch_or(1u8 << page, Ordering::Release);
+        Ok(())
+    }
+
+    fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
+        let (page, rel) = Self::page_idx(offset).ok_or(StorageError::Io)?;
+        let end = rel.checked_add(data.len()).ok_or(StorageError::Io)?;
+        if end > KENC_TOTAL_BYTES {
+            return Err(StorageError::Io);
+        }
+        KENC_MIRROR.lock(|m| {
+            let mut mirror = m.borrow_mut();
+            mirror[rel..end].copy_from_slice(data);
+        });
+        let end_page = (end.saturating_sub(1)) / SECTOR_SIZE;
+        let mut mask = 0u8;
+        for p in page..=end_page {
+            mask |= 1u8 << p;
+        }
+        KENC_DIRTY_MASK.fetch_or(mask, Ordering::Release);
+        Ok(())
+    }
+}
+
+#[embassy_executor::task]
+async fn kenc_flash_flush_task(mut flash: MpslFlash<'static>) {
+    static STAGE: StaticCell<[u8; SECTOR_SIZE]> = StaticCell::new();
+    let stage = STAGE.init([0xFFu8; SECTOR_SIZE]);
+    loop {
+        let mask = KENC_DIRTY_MASK.swap(0, Ordering::AcqRel);
+        if mask != 0 {
+            for page in 0..3usize {
+                if (mask & (1u8 << page)) == 0 {
+                    continue;
+                }
+                let off = page * SECTOR_SIZE;
+                KENC_MIRROR.lock(|m| {
+                    let mirror = m.borrow();
+                    stage.copy_from_slice(&mirror[off..off + SECTOR_SIZE]);
+                });
+                let addr = KENC_BASE_OFFSET + (off as u32);
+                if flash.erase(addr, addr + SECTOR_SIZE as u32).await.is_ok() {
+                    let _ = flash.write(addr, stage).await;
+                } else {
+                    // Retry on next cycle if MPSL timeslot was temporarily busy.
+                    KENC_DIRTY_MASK.fetch_or(1u8 << page, Ordering::Release);
+                }
+            }
+        }
+        Timer::after(Duration::from_millis(80)).await;
+    }
+}
+
+// ---------------- Hardware Adapters (Clock, TRNG-seeded CSPRNG, LED, SX1262 / Null Bus) ----------------
 
 struct NrfClock {
     start: Instant,
@@ -155,42 +296,34 @@ impl MonotonicClock for NrfClock {
     }
 }
 
-struct NrfHwRng<'a, 'd> {
-    rng: &'a RefCell<Rng<'d, embassy_nrf::mode::Blocking>>,
+/// Hardware-TRNG-seeded BLAKE2s-256 CSPRNG so `BenchApp` and `nrf-sdc` never contend for `RNG`.
+struct Blake2sHwCsprng {
+    key: [u8; 32],
+    counter: u64,
 }
 
-impl CryptoRng for NrfHwRng<'_, '_> {
+impl Blake2sHwCsprng {
+    fn from_hw_seed(seed: [u8; 64]) -> Self {
+        let mut prk = [0u8; 32];
+        prk.copy_from_slice(&seed[..32]);
+        let key = hkdf_expand_32(&prk, &[b"kestrel-nrf52840-csprng-v1", &seed[32..]]);
+        Self { key, counter: 1 }
+    }
+}
+
+impl CryptoRng for Blake2sHwCsprng {
     fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
-        self.rng.borrow_mut().blocking_fill_bytes(dest);
-        Ok(())
-    }
-}
-
-struct NrfNvmcFlash<'d>(Nvmc<'d>);
-
-impl RawFlash for NrfNvmcFlash<'_> {
-    fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), StorageError> {
-        self.0.read(offset, buf).map_err(|_| StorageError::Io)
-    }
-
-    fn erase_sector(&mut self, offset: u32) -> Result<(), StorageError> {
-        self.0
-            .erase(offset, offset.saturating_add(SECTOR_SIZE as u32))
-            .map_err(|_| StorageError::Io)
-    }
-
-    fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
-        // nRF52840 NVMC writes require 4-byte aligned length/address; pad tail with 0xFF if needed.
-        let mut aligned = [0xFFu8; 256];
-        let mut off = offset;
-        for chunk in data.chunks(256) {
-            let padded_len = (chunk.len() + 3) & !3;
-            aligned[..padded_len].fill(0xFF);
-            aligned[..chunk.len()].copy_from_slice(chunk);
-            self.0
-                .write(off, &aligned[..padded_len])
-                .map_err(|_| StorageError::Io)?;
-            off = off.saturating_add(padded_len as u32);
+        let mut off = 0usize;
+        while off < dest.len() {
+            self.counter = self.counter.wrapping_add(1);
+            let ctr = self.counter.to_le_bytes();
+            let ticks = Instant::now().as_ticks().to_le_bytes();
+            let block = hkdf_expand_32(&self.key, &[b"ks-rng-blk", &ctr, &ticks]);
+            // Forward-secret rekey after every output block.
+            self.key = hkdf_expand_32(&self.key, &[b"ks-rng-key", &ctr]);
+            let take = (dest.len() - off).min(block.len());
+            dest[off..off + take].copy_from_slice(&block[..take]);
+            off += take;
         }
         Ok(())
     }
@@ -210,6 +343,7 @@ impl StatusLed for ActiveLowLed<'_> {
     }
 }
 
+#[cfg(not(feature = "dongle"))]
 struct NrfSx1262Bus<'d> {
     spi: Spim<'d>,
     cs: Output<'d>,
@@ -220,6 +354,7 @@ struct NrfSx1262Bus<'d> {
     rf_vc2: Option<Output<'d>>,
 }
 
+#[cfg(not(feature = "dongle"))]
 impl Sx126xBus for NrfSx1262Bus<'_> {
     fn spi_transfer_in_place(&mut self, buf: &mut [u8]) -> Result<(), RadioError> {
         self.cs.set_low();
@@ -264,18 +399,51 @@ impl Sx126xBus for NrfSx1262Bus<'_> {
     }
 }
 
-// ---------------- Async USB-CDC ACM + 1200-Baud DFU Task ----------------
+/// Null SX126x bus for radio-less standalone BLE 5.0 nRF52840 USB Dongles (`--features dongle`).
+#[cfg(feature = "dongle")]
+struct NullSx126xBus;
+
+#[cfg(feature = "dongle")]
+impl Sx126xBus for NullSx126xBus {
+    fn spi_transfer_in_place(&mut self, _buf: &mut [u8]) -> Result<(), RadioError> {
+        Err(RadioError::HardwareFault)
+    }
+
+    fn set_reset_low(&mut self, _low: bool) -> Result<(), RadioError> {
+        Ok(())
+    }
+
+    fn is_busy(&mut self) -> Result<bool, RadioError> {
+        Ok(false)
+    }
+
+    fn is_dio1_high(&mut self) -> Result<bool, RadioError> {
+        Ok(false)
+    }
+
+    fn delay_ms(&mut self, ms: u32) {
+        let end = Instant::now() + Duration::from_millis(u64::from(ms));
+        while Instant::now() < end {}
+    }
+}
+
+// ---------------- Async Background Tasks (MPSL, USB-CDC, GPS) ----------------
+
+#[embassy_executor::task]
+async fn mpsl_task(mpsl: &'static MultiprotocolServiceLayer<'static>) -> ! {
+    mpsl.run().await
+}
 
 #[embassy_executor::task]
 async fn usb_task(
-    mut usb: embassy_usb::UsbDevice<'static, UsbDriver<'static, HardwareVbusDetect>>,
+    mut usb: embassy_usb::UsbDevice<'static, UsbDriver<'static, &'static SoftwareVbusDetect>>,
 ) {
     usb.run().await;
 }
 
 #[embassy_executor::task]
 async fn usb_cdc_io_task(
-    mut cdc: CdcAcmClass<'static, UsbDriver<'static, HardwareVbusDetect>>,
+    mut cdc: CdcAcmClass<'static, UsbDriver<'static, &'static SoftwareVbusDetect>>,
 ) {
     let mut rx_buf = [0u8; 64];
     let mut tx_buf = [0u8; 64];
@@ -290,7 +458,6 @@ async fn usb_cdc_io_task(
                 enter_serial_dfu_bootloader();
             }
 
-            // Drain outbound console bytes in 64-byte USB bulk packets (+ ZLP when exact 64 B).
             let (tx_n, more_pending) = USB_TX_RING.lock(|r| {
                 let mut ring = r.borrow_mut();
                 let n = ring.pop_chunk(&mut tx_buf);
@@ -306,7 +473,6 @@ async fn usb_cdc_io_task(
                 }
             }
 
-            // Poll inbound USB packets with a short 8 ms timeout so TX stays snappy.
             match embassy_futures::select::select(
                 cdc.read_packet(&mut rx_buf),
                 Timer::after(Duration::from_millis(8)),
@@ -328,6 +494,7 @@ async fn usb_cdc_io_task(
     }
 }
 
+#[cfg(not(feature = "dongle"))]
 #[embassy_executor::task]
 async fn gps_rx_task(mut rx: UarteRx<'static>) {
     let mut buf = [0u8; 16];
@@ -345,6 +512,54 @@ async fn gps_rx_task(mut rx: UarteRx<'static>) {
     }
 }
 
+// ---------------- SoftDevice Controller Builder ----------------
+
+fn build_sdc(
+    sdc_p: SdcPeripherals<'static>,
+    rng: &'static mut Rng<'static, embassy_nrf::mode::Async>,
+    mpsl: &'static MultiprotocolServiceLayer<'static>,
+) -> SoftdeviceController<'static> {
+    #[cfg(feature = "ble-peripheral")]
+    const SDC_MEM_SIZE: usize = 16_384;
+    #[cfg(not(feature = "ble-peripheral"))]
+    const SDC_MEM_SIZE: usize = 8_192;
+
+    static SDC_MEM: StaticCell<sdc::Mem<SDC_MEM_SIZE>> = StaticCell::new();
+    let sdc_mem = SDC_MEM.init(sdc::Mem::new());
+
+    let builder = sdc::Builder::new().expect("sdc::Builder::new");
+
+    #[cfg(feature = "ble-peripheral")]
+    let builder = builder
+        .support_adv()
+        .support_peripheral()
+        .support_dle_peripheral()
+        .support_phy_update_peripheral()
+        .peripheral_count(ble_piconet::CONNECTIONS_MAX as u8)
+        .expect("sdc peripheral_count")
+        .buffer_cfg(251, 251, 4, 4)
+        .expect("sdc buffer_cfg")
+        .default_tx_power(4)
+        .expect("sdc tx_power");
+
+    #[cfg(not(feature = "ble-peripheral"))]
+    let builder = builder
+        .support_scan()
+        .support_central()
+        .support_dle_central()
+        .support_phy_update_central()
+        .central_count(ble_piconet::CONNECTIONS_MAX as u8)
+        .expect("sdc central_count")
+        .buffer_cfg(251, 251, 4, 4)
+        .expect("sdc buffer_cfg")
+        .default_tx_power(4)
+        .expect("sdc tx_power");
+
+    builder
+        .build(sdc_p, rng, mpsl, sdc_mem)
+        .expect("sdc::Builder::build")
+}
+
 // ---------------- Main Entry ----------------
 
 #[embassy_executor::main]
@@ -355,17 +570,65 @@ async fn main(spawner: Spawner) {
     cfg.debug = embassy_nrf::config::Debug::NotConfigured;
     let p = embassy_nrf::init(cfg);
 
-    // USB-CDC ACM setup (appears as /dev/ttyACM* for Kestrel Console Web Serial & kestrel-cli).
-    let usb_driver = UsbDriver::new(p.USBD, Irqs, HardwareVbusDetect::new(Irqs));
+    // 1. Initialize Nordic MPSL (Multiproc Service Layer) for BLE 5.0 radio & timeslot flash.
+    let lfclk_cfg = mpsl_raw::mpsl_clock_lfclk_cfg_t {
+        source: mpsl_raw::MPSL_CLOCK_LF_SRC_RC as u8,
+        rc_ctiv: 16,
+        rc_temp_ctiv: 2,
+        accuracy_ppm: 500,
+        skip_wait_lfclk_started: false,
+    };
+    let mpsl_p = MpslPeripherals::new(p.RTC0, p.TIMER0, p.TEMP, p.PPI_CH19, p.PPI_CH30, p.PPI_CH31);
+    static MPSL: StaticCell<MultiprotocolServiceLayer<'static>> = StaticCell::new();
+    let mpsl =
+        MPSL.init(MultiprotocolServiceLayer::new(mpsl_p, Irqs, lfclk_cfg).expect("MPSL init"));
+    spawner.spawn(mpsl_task(mpsl).expect("spawn mpsl_task"));
+
+    // 2. Load KENC NVMC flash pages into RAM mirror, then hand NVMC to MPSL timeslot flush task.
+    let mut mpsl_flash = MpslFlash::take(mpsl, p.NVMC);
+    KENC_MIRROR.lock(|m| {
+        let mut mirror = m.borrow_mut();
+        let _ = mpsl_flash.read(KENC_BASE_OFFSET, &mut mirror[..]);
+    });
+    spawner.spawn(kenc_flash_flush_task(mpsl_flash).expect("spawn kenc_flash_flush_task"));
+
+    // 3. Hardware TRNG: seed BenchApp's forward-secret CSPRNG, then hand RNG to nrf-sdc.
+    static SDC_RNG: StaticCell<Rng<'static, embassy_nrf::mode::Async>> = StaticCell::new();
+    let sdc_rng = SDC_RNG.init(Rng::new(p.RNG, Irqs));
+    let mut hw_seed = [0u8; 64];
+    sdc_rng.fill_bytes(&mut hw_seed).await;
+    let app_rng = Blake2sHwCsprng::from_hw_seed(hw_seed);
+    let storage_rng = Blake2sHwCsprng::from_hw_seed({
+        let mut s2 = hw_seed;
+        s2[0] ^= 0x5A;
+        s2[32] ^= 0xA5;
+        s2
+    });
+
+    // 4. Build Nordic SoftDevice Controller (BLE 5.0 Link Layer).
+    let sdc_p = SdcPeripherals::new(
+        p.PPI_CH17, p.PPI_CH18, p.PPI_CH20, p.PPI_CH21, p.PPI_CH22, p.PPI_CH23, p.PPI_CH24,
+        p.PPI_CH25, p.PPI_CH26, p.PPI_CH27, p.PPI_CH28, p.PPI_CH29,
+    );
+    let sdc = build_sdc(sdc_p, sdc_rng, mpsl);
+
+    // 5. USB-CDC ACM setup using SoftwareVbusDetect (CLOCK_POWER IRQ is owned by MPSL).
+    static VBUS: StaticCell<SoftwareVbusDetect> = StaticCell::new();
+    let vbus = VBUS.init(SoftwareVbusDetect::new(true, true));
+    let usb_driver = UsbDriver::new(p.USBD, Irqs, &*vbus);
     let mut usb_cfg = embassy_usb::Config::new(0x239A, 0x4405);
     usb_cfg.manufacturer = Some("KitchenSinkLabs");
-    #[cfg(not(feature = "techo-lite"))]
+    #[cfg(feature = "dongle")]
     {
-        usb_cfg.product = Some("Kestrel T-Echo");
+        usb_cfg.product = Some("Kestrel nRF52840 Dongle");
     }
-    #[cfg(feature = "techo-lite")]
+    #[cfg(all(feature = "techo-lite", not(feature = "dongle")))]
     {
         usb_cfg.product = Some("Kestrel T-Echo-Lite");
+    }
+    #[cfg(not(any(feature = "techo-lite", feature = "dongle")))]
+    {
+        usb_cfg.product = Some("Kestrel T-Echo");
     }
     usb_cfg.serial_number = Some("KS-NRF52840");
     usb_cfg.max_power = 250;
@@ -389,29 +652,171 @@ async fn main(spawner: Spawner) {
     spawner.spawn(usb_task(usb).expect("spawn usb_task"));
     spawner.spawn(usb_cdc_io_task(cdc).expect("spawn usb_cdc_io_task"));
 
-    Timer::after(Duration::from_millis(250)).await;
+    Timer::after(Duration::from_millis(200)).await;
 
-    let rng_cell = RefCell::new(Rng::new_blocking(p.RNG));
     let clock = NrfClock {
         start: Instant::now(),
     };
-    let nvmc = Nvmc::new(p.NVMC);
     let storage = KencFlashStorage::open(
-        NrfNvmcFlash(nvmc),
-        NrfHwRng { rng: &rng_cell },
+        MpslMirroredFlash,
+        storage_rng,
         KENC_SLOT_A_OFFSET,
         KENC_SLOT_B_OFFSET,
         KENC_DEK_OFFSET,
     )
     .expect("KENC NVMC open");
 
-    #[cfg(not(feature = "techo-lite"))]
+    // ==================== BOARD 1: STANDALONE nRF52840 USB DONGLE (PCA10059) ====================
+    #[cfg(feature = "dongle")]
     {
-        // LilyGO T-Echo v1 power rails & indicator LEDs
+        // Nordic PCA10059 nRF52840 USB Dongle LEDs & User Switch (all active-low):
+        //   LED1 (Green): P0.06 -> BenchApp status heartbeat / TX-RX pulse
+        //   LED2 RGB: R=P0.08, G=P1.09, B=P0.12 -> live BLE piconet state indicator
+        //   SW1: P1.06 (Pull::Up) -> short press = BLE beacon, hold >= 600 ms = status dump
+        let led1_green = ActiveLowLed {
+            pin: Output::new(p.P0_06, Level::High, OutputDrive::Standard),
+        };
+        let mut rgb_r = Output::new(p.P0_08, Level::High, OutputDrive::Standard);
+        let mut rgb_g = Output::new(p.P1_09, Level::High, OutputDrive::Standard);
+        let mut rgb_b = Output::new(p.P0_12, Level::High, OutputDrive::Standard);
+        let user_btn = Input::new(p.P1_06, Pull::Up);
+
+        let mut console = UsbCdcConsole;
+        console.write_str(
+            "\r\n[KESTREL] Starting Standalone Kestrel nRF52840 USB Dongle (BLE 5.0 KS-BLE-1 + USB-CDC + KENC)...\r\n",
+        );
+
+        let hw_cfg = Sx126xHardwareConfig {
+            variant: Sx126xVariant::Sx1262,
+            tcxo_voltage: None,
+            tcxo_delay_ms: 0,
+            use_dcdc: true,
+            dio2_rf_switch: false,
+            cad_before_tx: false,
+            tx_timeout_ms: 1_000,
+        };
+
+        let mut app = BenchApp::init_persistent(
+            "nrf52840-dongle",
+            NodeRole::Client,
+            NullSx126xBus,
+            hw_cfg,
+            console,
+            app_rng,
+            clock,
+            led1_green,
+            NoopDisplay,
+            storage,
+        );
+        app.set_ble_only_mode();
+
+        let role_flags = if cfg!(feature = "ble-peripheral") {
+            ROLE_FLAG_GATEWAY | ROLE_FLAG_ROUTER
+        } else {
+            ROLE_FLAG_HANDHELD
+        };
+        let local_info = PiconetInfoRecord {
+            proto_ver: KS_BLE_PROTO_VERSION,
+            node_id: app.node_id(),
+            role_flags,
+            gw_family_mask: 0,
+            max_frame_len: LORA_MAX_FRAME_LEN as u16,
+        };
+
+        let ble_fut = ble_piconet::run_ble_piconet(sdc, local_info, console_log);
+        let app_fut = async {
+            let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
+            let mut btn_down_since: Option<Instant> = None;
+            let mut rgb_flash_until: Option<Instant> = None;
+
+            loop {
+                while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
+                    match evt {
+                        BleLinkEvent::Scanning => app.set_ble_ui_state(BleLinkUiState::Scanning),
+                        BleLinkEvent::Connecting => {
+                            app.set_ble_ui_state(BleLinkUiState::Connecting);
+                        }
+                        BleLinkEvent::Connected(slot, info, rssi) => {
+                            app.set_ble_peer_connected(slot, info, rssi);
+                            app.trigger_beacon();
+                        }
+                        BleLinkEvent::Disconnected(slot) => app.set_ble_peer_disconnected(slot),
+                    }
+                }
+                while let Ok(pkt) = BLE_RX_QUEUE.try_receive() {
+                    if let Some(frame) = pkt.buf.get(..pkt.len) {
+                        app.on_ble_rx_frame(pkt.slot, frame, pkt.rssi);
+                        rgb_flash_until = Some(Instant::now() + Duration::from_millis(180));
+                    }
+                }
+
+                app.poll();
+
+                while let Some(len) = app.pop_ble_tx_frame(&mut ble_tx_buf) {
+                    let mut pkt = BleFramePkt {
+                        slot: 0,
+                        buf: [0u8; LORA_MAX_FRAME_LEN],
+                        len,
+                        rssi: 0,
+                    };
+                    if let (Some(src), Some(dst)) = (ble_tx_buf.get(..len), pkt.buf.get_mut(..len))
+                    {
+                        dst.copy_from_slice(src);
+                        let _ = BLE_TX_QUEUE.try_send(pkt);
+                        rgb_flash_until = Some(Instant::now() + Duration::from_millis(180));
+                    }
+                }
+
+                // RGB LED2 visual feedback (active-low):
+                // - Flash Cyan (G+B) on active BLE packet TX/RX
+                // - Solid Green when BLE piconet connected
+                // - Gentle Blue pulse when scanning / advertising
+                let now = Instant::now();
+                if rgb_flash_until.is_some_and(|until| now < until) {
+                    rgb_r.set_high();
+                    rgb_g.set_low();
+                    rgb_b.set_low();
+                } else if app.is_ble_connected() {
+                    rgb_r.set_high();
+                    rgb_g.set_low();
+                    rgb_b.set_high();
+                } else {
+                    rgb_r.set_high();
+                    rgb_g.set_high();
+                    if (now.as_millis() % 1_200) < 250 {
+                        rgb_b.set_low();
+                    } else {
+                        rgb_b.set_high();
+                    }
+                }
+
+                // User switch SW1 (P1.06 active-low): short = BLE beacon, hold >= 600ms = BLE beacon + status.
+                if user_btn.is_low() {
+                    if btn_down_since.is_none() {
+                        btn_down_since = Some(Instant::now());
+                    }
+                } else if let Some(t0) = btn_down_since.take() {
+                    let held = t0.elapsed().as_millis();
+                    if held >= 35 {
+                        app.trigger_beacon();
+                        rgb_flash_until = Some(Instant::now() + Duration::from_millis(250));
+                    }
+                }
+
+                Timer::after(Duration::from_millis(2)).await;
+            }
+        };
+
+        join(ble_fut, app_fut).await;
+    }
+
+    // ==================== BOARD 2: LILYGO T-ECHO v1 ====================
+    #[cfg(not(any(feature = "techo-lite", feature = "dongle")))]
+    {
         let _pwr_en = Output::new(p.P0_12, Level::High, OutputDrive::Standard);
         let _pwr_en1 = Output::new(p.P0_13, Level::High, OutputDrive::Standard);
         let _red_led = Output::new(p.P1_03, Level::High, OutputDrive::Standard);
-        let _blue_led = Output::new(p.P0_14, Level::High, OutputDrive::Standard);
+        let mut blue_led = Output::new(p.P1_14, Level::High, OutputDrive::Standard);
         let led = ActiveLowLed {
             pin: Output::new(p.P1_01, Level::High, OutputDrive::Standard),
         };
@@ -419,7 +824,6 @@ async fn main(spawner: Spawner) {
         let user_btn = Input::new(p.P1_10, Pull::Up);
         let touch_btn = Input::new(p.P0_11, Pull::Up);
 
-        // Wake L76K GPS and spawn background NMEA RX task
         let _gps_wake = Output::new(p.P1_02, Level::High, OutputDrive::Standard);
         let _gps_rst = Output::new(p.P1_05, Level::High, OutputDrive::Standard);
         let mut gps_cfg = uarte::Config::default();
@@ -431,10 +835,9 @@ async fn main(spawner: Spawner) {
 
         let mut console = UsbCdcConsole;
         console.write_str(
-            "\r\n[KESTREL] Starting LilyGO T-Echo v1 (nRF52840 + SX1262 + SSD1681 + L76K GPS)...\r\n",
+            "\r\n[KESTREL] Starting LilyGO T-Echo v1 (nRF52840 + SX1262 + SSD1681 + L76K GPS + BLE 5.0)...\r\n",
         );
 
-        // SX1262 on SPIM2 (`SCK=P0.19, MOSI=P0.22, MISO=P0.23`)
         let mut radio_spi_cfg = spim::Config::default();
         radio_spi_cfg.frequency = spim::Frequency::M4;
         let radio_spi = Spim::new(p.SPI2, Irqs, p.P0_19, p.P0_23, p.P0_22, radio_spi_cfg);
@@ -448,7 +851,6 @@ async fn main(spawner: Spawner) {
             rf_vc2: None,
         };
 
-        // SSD1681 200x200 E-Paper on SPIM3 (`SCK=P0.31, MOSI=P0.29, CS=P0.30, DC=P0.28, RST=P0.02, BUSY=P0.03`)
         let mut epd_spi_cfg = spim::Config::default();
         epd_spi_cfg.frequency = spim::Frequency::M4;
         let epd_spi = Spim::new_txonly(p.SPI3, Irqs, p.P0_31, p.P0_29, epd_spi_cfg);
@@ -476,85 +878,138 @@ async fn main(spawner: Spawner) {
             radio_bus,
             hw_cfg,
             console,
-            NrfHwRng { rng: &rng_cell },
+            app_rng,
             clock,
             led,
             epd,
             storage,
         );
-        // Reflective e-paper looks sharpest with black ink on paper-white by default.
         app.set_ui_theme(UiTheme::Light);
 
-        let mut nmea = gps::NmeaParser::new();
-        let mut last_gps_sync: Option<Instant> = None;
-        let mut btn_down_since: Option<Instant> = None;
-        let mut touch_was_low = false;
-        let mut bl_on = true;
-        let mut page: u8 = 0;
+        let role_flags = if cfg!(feature = "ble-peripheral") {
+            ROLE_FLAG_HANDHELD | ROLE_FLAG_ROUTER | ROLE_FLAG_GATEWAY
+        } else {
+            ROLE_FLAG_HANDHELD
+        };
+        let local_info = PiconetInfoRecord {
+            proto_ver: KS_BLE_PROTO_VERSION,
+            node_id: app.node_id(),
+            role_flags,
+            gw_family_mask: 0,
+            max_frame_len: LORA_MAX_FRAME_LEN as u16,
+        };
 
-        loop {
-            // Drain NMEA bytes from L76K GPS and feed kestrel-geotz on active fix.
-            let mut gbuf = [0u8; 64];
-            let gn = GPS_RX_RING.lock(|r| r.borrow_mut().pop_chunk(&mut gbuf));
-            for &b in &gbuf[..gn] {
-                if let Some(fix) = nmea.push_byte(b) {
-                    if last_gps_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
-                        last_gps_sync = Some(Instant::now());
-                        app.set_location_and_utc(
-                            fix.lat_deg,
-                            fix.lon_deg,
-                            Some(fix.unix_secs as i64),
-                        );
+        let ble_fut = ble_piconet::run_ble_piconet(sdc, local_info, console_log);
+        let app_fut = async {
+            let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
+            let mut nmea = gps::NmeaParser::new();
+            let mut last_gps_sync: Option<Instant> = None;
+            let mut btn_down_since: Option<Instant> = None;
+            let mut touch_was_low = false;
+            let mut bl_on = true;
+            let mut page: u8 = 0;
+
+            loop {
+                while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
+                    match evt {
+                        BleLinkEvent::Scanning => app.set_ble_ui_state(BleLinkUiState::Scanning),
+                        BleLinkEvent::Connecting => {
+                            app.set_ble_ui_state(BleLinkUiState::Connecting);
+                        }
+                        BleLinkEvent::Connected(slot, info, rssi) => {
+                            app.set_ble_peer_connected(slot, info, rssi);
+                        }
+                        BleLinkEvent::Disconnected(slot) => app.set_ble_peer_disconnected(slot),
                     }
                 }
-            }
-
-            app.poll();
-
-            // User button (P1.10 active-low): short = cycle page, hold >= 600ms = beacon.
-            if user_btn.is_low() {
-                if btn_down_since.is_none() {
-                    btn_down_since = Some(Instant::now());
+                while let Ok(pkt) = BLE_RX_QUEUE.try_receive() {
+                    if let Some(frame) = pkt.buf.get(..pkt.len) {
+                        app.on_ble_rx_frame(pkt.slot, frame, pkt.rssi);
+                    }
                 }
-            } else if let Some(t0) = btn_down_since.take() {
-                let held = t0.elapsed().as_millis();
-                if held >= 600 {
-                    app.trigger_beacon();
-                } else if held >= 35 {
-                    page = (page + 1) % 5;
-                    app.set_ui_page(page);
-                }
-            }
 
-            // Capacitive touch (P0.11 active-low): toggle e-paper frontlight.
-            let t_low = touch_btn.is_low();
-            if t_low && !touch_was_low {
-                bl_on = !bl_on;
-                if bl_on {
-                    epd_bl.set_high();
+                let mut gbuf = [0u8; 64];
+                let gn = GPS_RX_RING.lock(|r| r.borrow_mut().pop_chunk(&mut gbuf));
+                for &b in &gbuf[..gn] {
+                    if let Some(fix) = nmea.push_byte(b) {
+                        if last_gps_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+                            last_gps_sync = Some(Instant::now());
+                            app.set_location_and_utc(
+                                fix.lat_deg,
+                                fix.lon_deg,
+                                Some(fix.unix_secs as i64),
+                            );
+                        }
+                    }
+                }
+
+                app.poll();
+
+                while let Some(len) = app.pop_ble_tx_frame(&mut ble_tx_buf) {
+                    let mut pkt = BleFramePkt {
+                        slot: 0,
+                        buf: [0u8; LORA_MAX_FRAME_LEN],
+                        len,
+                        rssi: 0,
+                    };
+                    if let (Some(src), Some(dst)) = (ble_tx_buf.get(..len), pkt.buf.get_mut(..len))
+                    {
+                        dst.copy_from_slice(src);
+                        let _ = BLE_TX_QUEUE.try_send(pkt);
+                    }
+                }
+
+                // Blue LED indicates active BLE piconet link (active-low).
+                if app.is_ble_connected() {
+                    blue_led.set_low();
                 } else {
-                    epd_bl.set_low();
+                    blue_led.set_high();
                 }
-            }
-            touch_was_low = t_low;
 
-            Timer::after(Duration::from_millis(2)).await;
-        }
+                if user_btn.is_low() {
+                    if btn_down_since.is_none() {
+                        btn_down_since = Some(Instant::now());
+                    }
+                } else if let Some(t0) = btn_down_since.take() {
+                    let held = t0.elapsed().as_millis();
+                    if held >= 600 {
+                        app.trigger_beacon();
+                    } else if held >= 35 {
+                        page = (page + 1) % 5;
+                        app.set_ui_page(page);
+                    }
+                }
+
+                let t_low = touch_btn.is_low();
+                if t_low && !touch_was_low {
+                    bl_on = !bl_on;
+                    if bl_on {
+                        epd_bl.set_high();
+                    } else {
+                        epd_bl.set_low();
+                    }
+                }
+                touch_was_low = t_low;
+
+                Timer::after(Duration::from_millis(2)).await;
+            }
+        };
+
+        join(ble_fut, app_fut).await;
     }
 
-    #[cfg(feature = "techo-lite")]
+    // ==================== BOARD 3: LILYGO T-ECHO LITE ====================
+    #[cfg(all(feature = "techo-lite", not(feature = "dongle")))]
     {
-        // LilyGO T-Echo Lite power rails & LEDs
         let _rt9080_en = Output::new(p.P0_30, Level::High, OutputDrive::Standard);
         let _epd_bs1 = Output::new(p.P1_12, Level::Low, OutputDrive::Standard);
-        let _led2 = Output::new(p.P1_05, Level::High, OutputDrive::Standard);
+        let mut ble_led = Output::new(p.P1_05, Level::High, OutputDrive::Standard);
         let _led3 = Output::new(p.P1_14, Level::High, OutputDrive::Standard);
         let led = ActiveLowLed {
             pin: Output::new(p.P1_07, Level::High, OutputDrive::Standard),
         };
         let user_btn = Input::new(p.P0_24, Pull::Up);
 
-        // Optional external L76K GPS header on T-Echo Lite
         let _gps_en = Output::new(p.P1_11, Level::High, OutputDrive::Standard);
         let _gps_wake = Output::new(p.P1_13, Level::High, OutputDrive::Standard);
         let mut gps_cfg = uarte::Config::default();
@@ -566,10 +1021,9 @@ async fn main(spawner: Spawner) {
 
         let mut console = UsbCdcConsole;
         console.write_str(
-            "\r\n[KESTREL] Starting LilyGO T-Echo Lite (nRF52840 + SX1262 S62F + SSD1681)...\r\n",
+            "\r\n[KESTREL] Starting LilyGO T-Echo Lite (nRF52840 + SX1262 S62F + SSD1681 + BLE 5.0)...\r\n",
         );
 
-        // SX1262 S62F on SPIM2 (`SCK=P0.13, MOSI=P0.15, MISO=P0.17`, AcSiP Mode A `VC1=P0.27, VC2=P1.01`)
         let mut radio_spi_cfg = spim::Config::default();
         radio_spi_cfg.frequency = spim::Frequency::M4;
         let radio_spi = Spim::new(p.SPI2, Irqs, p.P0_13, p.P0_17, p.P0_15, radio_spi_cfg);
@@ -583,7 +1037,6 @@ async fn main(spawner: Spawner) {
             rf_vc2: Some(Output::new(p.P1_01, Level::High, OutputDrive::Standard)),
         };
 
-        // SSD1681 176x192 E-Paper on SPIM3 (`SCK=P0.19, MOSI=P0.20, CS=P0.22, DC=P0.21, RST=P0.28, BUSY=P0.03`)
         let mut epd_spi_cfg = spim::Config::default();
         epd_spi_cfg.frequency = spim::Frequency::M4;
         let epd_spi = Spim::new_txonly(p.SPI3, Irqs, p.P0_19, p.P0_20, epd_spi_cfg);
@@ -611,53 +1064,110 @@ async fn main(spawner: Spawner) {
             radio_bus,
             hw_cfg,
             console,
-            NrfHwRng { rng: &rng_cell },
+            app_rng,
             clock,
             led,
             epd,
             storage,
         );
-        // Reflective e-paper looks sharpest with black ink on paper-white by default.
         app.set_ui_theme(UiTheme::Light);
 
-        let mut nmea = gps::NmeaParser::new();
-        let mut last_gps_sync: Option<Instant> = None;
-        let mut btn_down_since: Option<Instant> = None;
-        let mut page: u8 = 0;
+        let role_flags = if cfg!(feature = "ble-peripheral") {
+            ROLE_FLAG_HANDHELD | ROLE_FLAG_ROUTER | ROLE_FLAG_GATEWAY
+        } else {
+            ROLE_FLAG_HANDHELD
+        };
+        let local_info = PiconetInfoRecord {
+            proto_ver: KS_BLE_PROTO_VERSION,
+            node_id: app.node_id(),
+            role_flags,
+            gw_family_mask: 0,
+            max_frame_len: LORA_MAX_FRAME_LEN as u16,
+        };
 
-        loop {
-            let mut gbuf = [0u8; 64];
-            let gn = GPS_RX_RING.lock(|r| r.borrow_mut().pop_chunk(&mut gbuf));
-            for &b in &gbuf[..gn] {
-                if let Some(fix) = nmea.push_byte(b) {
-                    if last_gps_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
-                        last_gps_sync = Some(Instant::now());
-                        app.set_location_and_utc(
-                            fix.lat_deg,
-                            fix.lon_deg,
-                            Some(fix.unix_secs as i64),
-                        );
+        let ble_fut = ble_piconet::run_ble_piconet(sdc, local_info, console_log);
+        let app_fut = async {
+            let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
+            let mut nmea = gps::NmeaParser::new();
+            let mut last_gps_sync: Option<Instant> = None;
+            let mut btn_down_since: Option<Instant> = None;
+            let mut page: u8 = 0;
+
+            loop {
+                while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
+                    match evt {
+                        BleLinkEvent::Scanning => app.set_ble_ui_state(BleLinkUiState::Scanning),
+                        BleLinkEvent::Connecting => {
+                            app.set_ble_ui_state(BleLinkUiState::Connecting);
+                        }
+                        BleLinkEvent::Connected(slot, info, rssi) => {
+                            app.set_ble_peer_connected(slot, info, rssi);
+                        }
+                        BleLinkEvent::Disconnected(slot) => app.set_ble_peer_disconnected(slot),
                     }
                 }
-            }
-
-            app.poll();
-
-            if user_btn.is_low() {
-                if btn_down_since.is_none() {
-                    btn_down_since = Some(Instant::now());
+                while let Ok(pkt) = BLE_RX_QUEUE.try_receive() {
+                    if let Some(frame) = pkt.buf.get(..pkt.len) {
+                        app.on_ble_rx_frame(pkt.slot, frame, pkt.rssi);
+                    }
                 }
-            } else if let Some(t0) = btn_down_since.take() {
-                let held = t0.elapsed().as_millis();
-                if held >= 600 {
-                    app.trigger_beacon();
-                } else if held >= 35 {
-                    page = (page + 1) % 5;
-                    app.set_ui_page(page);
-                }
-            }
 
-            Timer::after(Duration::from_millis(2)).await;
-        }
+                let mut gbuf = [0u8; 64];
+                let gn = GPS_RX_RING.lock(|r| r.borrow_mut().pop_chunk(&mut gbuf));
+                for &b in &gbuf[..gn] {
+                    if let Some(fix) = nmea.push_byte(b) {
+                        if last_gps_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+                            last_gps_sync = Some(Instant::now());
+                            app.set_location_and_utc(
+                                fix.lat_deg,
+                                fix.lon_deg,
+                                Some(fix.unix_secs as i64),
+                            );
+                        }
+                    }
+                }
+
+                app.poll();
+
+                while let Some(len) = app.pop_ble_tx_frame(&mut ble_tx_buf) {
+                    let mut pkt = BleFramePkt {
+                        slot: 0,
+                        buf: [0u8; LORA_MAX_FRAME_LEN],
+                        len,
+                        rssi: 0,
+                    };
+                    if let (Some(src), Some(dst)) = (ble_tx_buf.get(..len), pkt.buf.get_mut(..len))
+                    {
+                        dst.copy_from_slice(src);
+                        let _ = BLE_TX_QUEUE.try_send(pkt);
+                    }
+                }
+
+                // Secondary LED indicates active BLE piconet link.
+                if app.is_ble_connected() {
+                    ble_led.set_low();
+                } else {
+                    ble_led.set_high();
+                }
+
+                if user_btn.is_low() {
+                    if btn_down_since.is_none() {
+                        btn_down_since = Some(Instant::now());
+                    }
+                } else if let Some(t0) = btn_down_since.take() {
+                    let held = t0.elapsed().as_millis();
+                    if held >= 600 {
+                        app.trigger_beacon();
+                    } else if held >= 35 {
+                        page = (page + 1) % 5;
+                        app.set_ui_page(page);
+                    }
+                }
+
+                Timer::after(Duration::from_millis(2)).await;
+            }
+        };
+
+        join(ble_fut, app_fut).await;
     }
 }

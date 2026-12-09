@@ -203,7 +203,13 @@ fn parse_rmc_body(body: &[u8]) -> Option<GpsFix> {
     let max_day = match mo {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        2 => if is_leap { 29 } else { 28 },
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
         _ => return None,
     };
     if dd < 1 || dd > max_day {
@@ -213,7 +219,8 @@ fn parse_rmc_body(body: &[u8]) -> Option<GpsFix> {
     if days < 0 {
         return None;
     }
-    let unix_secs = (days as u64) * 86_400 + u64::from(hh) * 3600 + u64::from(mm) * 60 + u64::from(ss);
+    let unix_secs =
+        (days as u64) * 86_400 + u64::from(hh) * 3600 + u64::from(mm) * 60 + u64::from(ss);
 
     let lat_deg = parse_nmea_coord(fields[3], 2, fields[4])?;
     let lon_deg = parse_nmea_coord(fields[5], 3, fields[6])?;
