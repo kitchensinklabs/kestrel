@@ -23,6 +23,7 @@ use core::cell::RefCell;
 use embassy_executor::Spawner;
 use embassy_nrf::gpio::{Input, Level, Output, OutputDrive, Pull};
 use embassy_nrf::nvmc::Nvmc;
+#[cfg(feature = "dev-1200-dfu")]
 use embassy_nrf::pac;
 use embassy_nrf::rng::Rng;
 use embassy_nrf::spim::{self, Spim};
@@ -58,9 +59,11 @@ const KENC_SLOT_A_OFFSET: u32 = 0x000E_8000;
 const KENC_SLOT_B_OFFSET: u32 = 0x000E_9000;
 const KENC_DEK_OFFSET: u32 = 0x000E_A000;
 
+#[cfg(feature = "dev-1200-dfu")]
 /// Adafruit nRF52 Bootloader magic value in `POWER.GPREGRET` for Serial DFU entry.
 const DFU_MAGIC_SERIAL_ONLY_RESET: u8 = 0x4E;
 
+#[cfg(feature = "dev-1200-dfu")]
 fn enter_serial_dfu_bootloader() -> ! {
     // Write Serial DFU magic (`0x4E`, or `0x57` for UF2+Serial) into GPREGRET and reset.
     pac::POWER.gpregret().write(|w| w.set_gpregret(DFU_MAGIC_SERIAL_ONLY_RESET));
@@ -118,7 +121,7 @@ impl<const N: usize> ByteRing<N> {
 
 static USB_TX_RING: Mutex<CriticalSectionRawMutex, RefCell<ByteRing<16384>>> =
     Mutex::new(RefCell::new(ByteRing::new()));
-static USB_RX_RING: Mutex<CriticalSectionRawMutex, RefCell<ByteRing<512>>> =
+static USB_RX_RING: Mutex<CriticalSectionRawMutex, RefCell<ByteRing<1024>>> =
     Mutex::new(RefCell::new(ByteRing::new()));
 static GPS_RX_RING: Mutex<CriticalSectionRawMutex, RefCell<ByteRing<256>>> =
     Mutex::new(RefCell::new(ByteRing::new()));
@@ -279,17 +282,27 @@ async fn usb_cdc_io_task(
     loop {
         cdc.wait_connection().await;
         loop {
-            // Check 1200-baud DFU touch (Arduino/Adafruit nRF52 convention).
+            // Security (KST-10): 1200-baud auto-DFU is disabled by default; require physical
+            // double-tap Reset unless built explicitly with `--features dev-1200-dfu`.
+            #[cfg(feature = "dev-1200-dfu")]
             if cdc.line_coding().data_rate() == 1200 {
                 Timer::after(Duration::from_millis(40)).await;
                 enter_serial_dfu_bootloader();
             }
 
-            // Drain outbound console bytes in 64-byte USB bulk packets.
-            let tx_n = USB_TX_RING.lock(|r| r.borrow_mut().pop_chunk(&mut tx_buf));
+            // Drain outbound console bytes in 64-byte USB bulk packets (+ ZLP when exact 64 B).
+            let (tx_n, more_pending) = USB_TX_RING.lock(|r| {
+                let mut ring = r.borrow_mut();
+                let n = ring.pop_chunk(&mut tx_buf);
+                let more = ring.head != ring.tail;
+                (n, more)
+            });
             if tx_n > 0 {
                 if cdc.write_packet(&tx_buf[..tx_n]).await.is_err() {
                     break;
+                }
+                if tx_n == tx_buf.len() && !more_pending {
+                    let _ = cdc.write_packet(&[]).await;
                 }
             }
 
@@ -473,7 +486,7 @@ async fn main(spawner: Spawner) {
         app.set_ui_theme(UiTheme::Light);
 
         let mut nmea = gps::NmeaParser::new();
-        let mut last_gps_sync = Instant::now();
+        let mut last_gps_sync: Option<Instant> = None;
         let mut btn_down_since: Option<Instant> = None;
         let mut touch_was_low = false;
         let mut bl_on = true;
@@ -485,8 +498,8 @@ async fn main(spawner: Spawner) {
             let gn = GPS_RX_RING.lock(|r| r.borrow_mut().pop_chunk(&mut gbuf));
             for &b in &gbuf[..gn] {
                 if let Some(fix) = nmea.push_byte(b) {
-                    if last_gps_sync.elapsed() >= Duration::from_secs(30) {
-                        last_gps_sync = Instant::now();
+                    if last_gps_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+                        last_gps_sync = Some(Instant::now());
                         app.set_location_and_utc(
                             fix.lat_deg,
                             fix.lon_deg,
@@ -608,7 +621,7 @@ async fn main(spawner: Spawner) {
         app.set_ui_theme(UiTheme::Light);
 
         let mut nmea = gps::NmeaParser::new();
-        let mut last_gps_sync = Instant::now();
+        let mut last_gps_sync: Option<Instant> = None;
         let mut btn_down_since: Option<Instant> = None;
         let mut page: u8 = 0;
 
@@ -617,8 +630,8 @@ async fn main(spawner: Spawner) {
             let gn = GPS_RX_RING.lock(|r| r.borrow_mut().pop_chunk(&mut gbuf));
             for &b in &gbuf[..gn] {
                 if let Some(fix) = nmea.push_byte(b) {
-                    if last_gps_sync.elapsed() >= Duration::from_secs(30) {
-                        last_gps_sync = Instant::now();
+                    if last_gps_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
+                        last_gps_sync = Some(Instant::now());
                         app.set_location_and_utc(
                             fix.lat_deg,
                             fix.lon_deg,

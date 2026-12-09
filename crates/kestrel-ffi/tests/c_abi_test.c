@@ -28,7 +28,7 @@ int main(void) {
     uint8_t beacon[KESTREL_LORA_MAX_FRAME_LEN];
     size_t beacon_len = 0;
     assert(kestrel_build_beacon(
-               ed_seed, x_seed, 1, 1, good_cbor, sizeof(good_cbor), 3, false,
+               ed_seed, x_seed, 1, 1, good_cbor, sizeof(good_cbor), 3, 0,
                beacon, sizeof(beacon), &beacon_len) == KESTREL_OK);
     assert(beacon_len > 26 && beacon_len <= KESTREL_LORA_MAX_FRAME_LEN);
     assert(kestrel_validate_header(beacon, beacon_len) == KESTREL_OK);

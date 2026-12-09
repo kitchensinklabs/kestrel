@@ -73,8 +73,12 @@ fn check_group_allowed_port(cbor_payload: &[u8]) -> Result<(), CryptoError> {
         return Err(CryptoError::InvalidMetadata);
     }
     let ai = head & 0x1F;
+    if ai == 0 {
+        // Security (KST-26): reject empty CBOR map (`0xA0`); group payloads MUST carry key 0 (`app_port`).
+        return Err(CryptoError::InvalidMetadata);
+    }
     let map_hdr_len = match ai {
-        0..=23 => 1,
+        1..=23 => 1,
         24 => 2,
         25 => 3,
         _ => return Err(CryptoError::InvalidMetadata),
@@ -83,17 +87,16 @@ fn check_group_allowed_port(cbor_payload: &[u8]) -> Result<(), CryptoError> {
         .get(map_hdr_len..)
         .ok_or(CryptoError::InvalidMetadata)?;
     let mut r = CborReader::new(rest);
-    if let Ok(k0) = r.read_uint() {
-        if k0 == 0 {
-            if let Ok(port) = r.read_uint() {
-                if port == APP_PORT_ADMIN
-                    || port == APP_PORT_SENDER_KEY_DIST
-                    || port == APP_PORT_GATEWAY_CONTROL
-                {
-                    return Err(CryptoError::DmOnlyPortForbiddenInGroup);
-                }
-            }
-        }
+    let k0 = r.read_uint().map_err(|_| CryptoError::InvalidMetadata)?;
+    if k0 != 0 {
+        return Err(CryptoError::InvalidMetadata);
+    }
+    let port = r.read_uint().map_err(|_| CryptoError::InvalidMetadata)?;
+    if port == APP_PORT_ADMIN
+        || port == APP_PORT_SENDER_KEY_DIST
+        || port == APP_PORT_GATEWAY_CONTROL
+    {
+        return Err(CryptoError::DmOnlyPortForbiddenInGroup);
     }
     Ok(())
 }
@@ -590,6 +593,7 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
     }
 
     /// Decrypt and authenticate a `GROUP_DATA` frame into `pt_out`.
+    #[allow(clippy::too_many_lines)]
     pub fn decrypt_group<const P: usize, const O: usize>(
         &mut self,
         frame: &[u8],
@@ -693,7 +697,12 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
         };
 
         let pt_slice = pt_out.get(..pt_len).ok_or(CryptoError::TruncatedFrame)?;
-        check_group_allowed_port(pt_slice)?;
+        if let Err(e) = check_group_allowed_port(pt_slice) {
+            if let Some(w) = pt_out.get_mut(..pt_len) {
+                w.zeroize();
+            }
+            return Err(e);
+        }
         if self.mode == GroupMode::SymmetricGroup {
             self.record_sym_seen(hdr.src_id, hdr.epoch, hdr.seq);
         }

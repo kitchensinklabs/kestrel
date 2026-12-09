@@ -460,10 +460,13 @@ pub struct CivilDateTime {
 
 /// Convert Unix epoch seconds (signed) to proleptic Gregorian [`CivilDateTime`] in O(1)
 /// integer math (Howard Hinnant's civil-from-days algorithm).
+/// Clamps extreme timestamps to `1970-01-01..=9999-12-31` (`KST-24`).
 #[must_use]
 pub fn unix_to_civil(unix_secs: i64) -> CivilDateTime {
-    let days = unix_secs.div_euclid(86_400);
-    let secs_of_day = unix_secs.rem_euclid(86_400);
+    // 9999-12-31T23:59:59Z = 253_402_300_799
+    let clamped = unix_secs.clamp(0, 253_402_300_799);
+    let days = clamped.div_euclid(86_400);
+    let secs_of_day = clamped.rem_euclid(86_400);
 
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -531,15 +534,15 @@ fn days_in_month(year: i32, month: u8) -> u8 {
 }
 
 fn day_of_week(year: i32, month: u8, day: u8) -> u8 {
-    const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
-    let mut y = year;
+    const T: [i64; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let mut y = i64::from(year);
     let m = month.clamp(1, 12);
     if m < 3 {
         y -= 1;
     }
     let t_val = T.get(usize::from(m - 1)).copied().unwrap_or(0);
     let dow =
-        (y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + t_val + i32::from(day))
+        (y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + t_val + i64::from(day))
             .rem_euclid(7);
     dow as u8
 }

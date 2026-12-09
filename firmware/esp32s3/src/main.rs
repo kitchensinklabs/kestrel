@@ -31,7 +31,7 @@ use esp_hal::{
     clock::CpuClock,
     delay::Delay,
     gpio::{Input, InputConfig, Level, Output, OutputConfig, Pull},
-    rng::Rng,
+    rng::{Trng, TrngSource},
     spi::{
         master::{Config as SpiConfig, Spi},
         Mode as SpiMode,
@@ -167,7 +167,7 @@ impl SerialConsole for UsbJtagConsole<'_> {
 }
 
 struct EspHwRng {
-    rng: Rng,
+    rng: Trng,
 }
 
 impl CryptoRng for EspHwRng {
@@ -340,6 +340,9 @@ struct BoardPeripherals {
 #[esp_hal::main]
 fn main() -> ! {
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
+    // Security (KST-04): enable SAR ADC hardware TRNG entropy source BEFORE any key/DEK generation.
+    // `_trng_source` remains alive for the entire `'static` lifetime of `main() -> !`.
+    let _trng_source = TrngSource::new(peripherals.RNG, peripherals.ADC1);
     esp_alloc::heap_allocator!(size: 72 * 1024);
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
@@ -465,7 +468,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
     let clock = EspClock {
         start: Instant::now(),
     };
-    let rng = EspHwRng { rng: Rng::new() };
+    let rng = EspHwRng {
+        rng: Trng::try_new().expect("hardware TRNG"),
+    };
     let mut console = UsbJtagConsole {
         usb: UsbSerialJtag::new(hw.usb_device),
     };
@@ -532,7 +537,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
         let storage = KencFlashStorage::open(
             flash,
-            EspHwRng { rng: Rng::new() },
+            EspHwRng {
+                rng: Trng::try_new().expect("hardware TRNG"),
+            },
             KENC_SLOT_A_OFFSET,
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
@@ -666,7 +673,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
         let storage = KencFlashStorage::open(
             flash,
-            EspHwRng { rng: Rng::new() },
+            EspHwRng {
+                rng: Trng::try_new().expect("hardware TRNG"),
+            },
             KENC_SLOT_A_OFFSET,
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
@@ -889,7 +898,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
         let storage = KencFlashStorage::open(
             flash,
-            EspHwRng { rng: Rng::new() },
+            EspHwRng {
+                rng: Trng::try_new().expect("hardware TRNG"),
+            },
             KENC_SLOT_A_OFFSET,
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
@@ -1066,7 +1077,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
         let storage = KencFlashStorage::open(
             flash,
-            EspHwRng { rng: Rng::new() },
+            EspHwRng {
+                rng: Trng::try_new().expect("hardware TRNG"),
+            },
             KENC_SLOT_A_OFFSET,
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,

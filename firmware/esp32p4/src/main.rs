@@ -233,10 +233,15 @@ struct EspUartConsole<'d> {
 impl SerialConsole for EspUartConsole<'_> {
     fn write_str(&mut self, s: &str) {
         let mut rem = s.as_bytes();
-        while !rem.is_empty() {
+        let mut retries = 0u32;
+        while !rem.is_empty() && retries < 256 {
             match self.uart.write(rem) {
-                Ok(n) if n > 0 => rem = &rem[n..],
+                Ok(n) if n > 0 => {
+                    rem = &rem[n..];
+                    retries = 0;
+                }
                 _ => {
+                    retries += 1;
                     let _ = self.uart.flush();
                 }
             }
@@ -255,13 +260,62 @@ impl SerialConsole for EspUartConsole<'_> {
     }
 }
 
+/// Hardware RNG whitened with BLAKE2s-256 over LP-TRNG reads, chip eFuse MAC, and SYSTIMER jitter (`KST-04`).
 struct EspHwRng {
     rng: Rng,
+    pool: [u8; 32],
+    counter: u64,
+}
+
+impl EspHwRng {
+    fn new() -> Self {
+        let rng = Rng::new();
+        let mut raw = [0u8; 64];
+        rng.read(&mut raw);
+        let mac_addr = esp_hal::efuse::base_mac_address();
+        let mac = mac_addr.as_bytes();
+        let t0 = Instant::now().duration_since_epoch().as_micros().to_le_bytes();
+        // Second delayed read after SYSTIMER tick to gather additional ring-oscillator jitter.
+        rom_delay_ms(2);
+        let mut raw2 = [0u8; 32];
+        rng.read(&mut raw2);
+        let t1 = Instant::now().duration_since_epoch().as_micros().to_le_bytes();
+        let pool = kestrel_core::crypto::blake2s_256_parts(&[
+            b"kestrel-esp32p4-trng-v1",
+            &mac,
+            &t0,
+            &t1,
+            &raw,
+            &raw2,
+        ]);
+        Self {
+            rng,
+            pool,
+            counter: 0,
+        }
+    }
 }
 
 impl CryptoRng for EspHwRng {
     fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
-        self.rng.read(dest);
+        let mut offset = 0usize;
+        while offset < dest.len() {
+            let mut hw_sample = [0u8; 32];
+            self.rng.read(&mut hw_sample);
+            self.counter = self.counter.wrapping_add(1);
+            let t = Instant::now().duration_since_epoch().as_micros().to_le_bytes();
+            let block = kestrel_core::crypto::blake2s_256_parts(&[
+                &self.pool,
+                &hw_sample,
+                &self.counter.to_le_bytes(),
+                &t,
+            ]);
+            // Ratchet pool forward (forward-secret PRNG + continuous hardware TRNG reseed)
+            self.pool = kestrel_core::crypto::blake2s_256_parts(&[b"reseed", &self.pool, &hw_sample]);
+            let take = (dest.len() - offset).min(32);
+            dest[offset..offset + take].copy_from_slice(&block[..take]);
+            offset += take;
+        }
         Ok(())
     }
 }
@@ -280,7 +334,7 @@ fn main() -> ! {
     // safely within ESP32-P4 rev v1.0 ECO2 360 MHz silicon rating).
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::_200MHz));
     let clock = EspClock;
-    let rng = EspHwRng { rng: Rng::new() };
+    let rng = EspHwRng::new();
 
     let uart = Uart::new(
         peripherals.UART0,
@@ -485,7 +539,7 @@ fn main() -> ! {
     let flash = EspRawFlash(FlashStorage::new(peripherals.FLASH));
     let storage = KencFlashStorage::open(
         flash,
-        EspHwRng { rng: Rng::new() },
+        EspHwRng::new(),
         KENC_SLOT_A_OFFSET,
         KENC_SLOT_B_OFFSET,
         KENC_DEK_OFFSET,

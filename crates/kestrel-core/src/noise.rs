@@ -26,7 +26,7 @@ const DOMAIN_ACK_RECEIPT: u16 = 0x0003;
 const DIR_INIT_TO_RESP: u16 = 0x0001;
 const DIR_RESP_TO_INIT: u16 = 0x0002;
 
-#[derive(Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 struct NoiseCipherState {
     k: Option<[u8; 32]>,
     #[zeroize(skip)]
@@ -67,9 +67,12 @@ impl NoiseCipherState {
             return Err(CryptoError::FrameTooLarge);
         };
         dst.copy_from_slice(pt);
+        if self.n == u64::MAX {
+            return Err(CryptoError::InvalidHandshakeState);
+        }
         let nonce = self.nonce();
         let written = aead_encrypt_in_place(&k, &nonce, ad, out, pt.len())?;
-        self.n = self.n.saturating_add(1);
+        self.n += 1;
         Ok(written)
     }
 
@@ -86,14 +89,17 @@ impl NoiseCipherState {
             dst.copy_from_slice(ct);
             return Ok(ct.len());
         };
+        if self.n == u64::MAX {
+            return Err(CryptoError::InvalidHandshakeState);
+        }
         let nonce = self.nonce();
         let n = aead_decrypt(&k, &nonce, ad, ct, out)?;
-        self.n = self.n.saturating_add(1);
+        self.n += 1;
         Ok(n)
     }
 }
 
-#[derive(Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 struct SymmetricState {
     cs: NoiseCipherState,
     ck: [u8; 32],
@@ -190,6 +196,13 @@ fn build_unicast_aad(
     Ok(total)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandshakeStage {
+    Init,
+    Msg1Done,
+    Complete,
+}
+
 /// Noise_IK / Noise_IKpsk2 handshake state (`RFC-0003 §3.1`).
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct NoiseHandshake {
@@ -204,6 +217,8 @@ pub struct NoiseHandshake {
     remote_x_pub: [u8; 32],
     #[zeroize(skip)]
     initiator: bool,
+    #[zeroize(skip)]
+    stage: HandshakeStage,
     e_priv: [u8; 32],
     #[zeroize(skip)]
     e_pub: [u8; 32],
@@ -279,6 +294,7 @@ impl NoiseHandshake {
             local_x_pub: *local.x_pub(),
             remote_x_pub,
             initiator,
+            stage: HandshakeStage::Init,
             e_priv: ephemeral_priv,
             e_pub,
             re_pub: None,
@@ -289,42 +305,45 @@ impl NoiseHandshake {
 
     /// Initiator writes Noise_IK message 1 (`e, es, s, ss` + encrypted payload).
     pub fn write_msg1(&mut self, payload: &[u8], out: &mut [u8]) -> Result<usize, CryptoError> {
-        if !self.initiator {
+        if !self.initiator || self.stage != HandshakeStage::Init {
             return Err(CryptoError::InvalidHandshakeState);
         }
         if out.len() < 32 + 48 + payload.len() + 16 {
             return Err(CryptoError::FrameTooLarge);
         }
+        let mut cand_ss = self.ss.clone();
         if let Some(dst) = out.get_mut(..32) {
             dst.copy_from_slice(&self.e_pub);
         }
-        self.ss.mix_hash(&self.e_pub);
+        cand_ss.mix_hash(&self.e_pub);
         if self.psk.is_some() {
-            self.ss.mix_key(&self.e_pub);
+            cand_ss.mix_key(&self.e_pub);
         }
         let mut es = x25519_dh(&self.e_priv, &self.remote_x_pub)?;
-        self.ss.mix_key(&es);
+        cand_ss.mix_key(&es);
         es.zeroize();
 
-        let s_len = self.ss.encrypt_and_hash(
+        let s_len = cand_ss.encrypt_and_hash(
             &self.local_x_pub,
             out.get_mut(32..).ok_or(CryptoError::FrameTooLarge)?,
         )?;
         let mut ss_dh = x25519_dh(&self.local_x_priv, &self.remote_x_pub)?;
-        self.ss.mix_key(&ss_dh);
+        cand_ss.mix_key(&ss_dh);
         ss_dh.zeroize();
 
-        let p_len = self.ss.encrypt_and_hash(
+        let p_len = cand_ss.encrypt_and_hash(
             payload,
             out.get_mut(32 + s_len..)
                 .ok_or(CryptoError::FrameTooLarge)?,
         )?;
+        self.ss = cand_ss;
+        self.stage = HandshakeStage::Msg1Done;
         Ok(32 + s_len + p_len)
     }
 
-    /// Responder reads Noise_IK message 1 and outputs decrypted payload into `payload_out`.
+    /// Responder reads Noise_IK message 1 transactionally (commits ONLY after AEAD authentication).
     pub fn read_msg1(&mut self, msg: &[u8], payload_out: &mut [u8]) -> Result<usize, CryptoError> {
-        if self.initiator || msg.len() < 32 + 48 + 16 {
+        if self.initiator || self.stage != HandshakeStage::Init || msg.len() < 32 + 48 + 16 {
             return Err(CryptoError::InvalidHandshakeState);
         }
         let mut re = [0u8; 32];
@@ -332,27 +351,33 @@ impl NoiseHandshake {
         if is_low_order_x25519(&re) {
             return Err(CryptoError::WeakX25519Key);
         }
-        self.re_pub = Some(re);
-        self.ss.mix_hash(&re);
+        let mut cand_ss = self.ss.clone();
+        cand_ss.mix_hash(&re);
         if self.psk.is_some() {
-            self.ss.mix_key(&re);
+            cand_ss.mix_key(&re);
         }
         let mut es = x25519_dh(&self.local_x_priv, &re)?;
-        self.ss.mix_key(&es);
+        cand_ss.mix_key(&es);
         es.zeroize();
 
         let mut rs_dec = [0u8; 32];
         let rs_ct = msg.get(32..80).ok_or(CryptoError::TruncatedFrame)?;
-        let n_rs = self.ss.decrypt_and_hash(rs_ct, &mut rs_dec)?;
+        let n_rs = cand_ss.decrypt_and_hash(rs_ct, &mut rs_dec)?;
         if n_rs != 32 || rs_dec.ct_eq(&self.remote_x_pub).unwrap_u8() == 0 {
+            rs_dec.zeroize();
             return Err(CryptoError::StaticKeyMismatch);
         }
         let mut ss_dh = x25519_dh(&self.local_x_priv, &rs_dec)?;
-        self.ss.mix_key(&ss_dh);
+        rs_dec.zeroize();
+        cand_ss.mix_key(&ss_dh);
         ss_dh.zeroize();
 
         let p_ct = msg.get(80..).ok_or(CryptoError::TruncatedFrame)?;
-        self.ss.decrypt_and_hash(p_ct, payload_out)
+        let p_len = cand_ss.decrypt_and_hash(p_ct, payload_out)?;
+        self.re_pub = Some(re);
+        self.ss = cand_ss;
+        self.stage = HandshakeStage::Msg1Done;
+        Ok(p_len)
     }
 
     /// Responder writes Noise_IK message 2 and transitions into a `DmSession`.
@@ -364,7 +389,10 @@ impl NoiseHandshake {
         let Some(re) = self.re_pub else {
             return Err(CryptoError::InvalidHandshakeState);
         };
-        if self.initiator || out.len() < 32 + payload.len() + 16 {
+        if self.initiator || self.stage != HandshakeStage::Msg1Done {
+            return Err(CryptoError::InvalidHandshakeState);
+        }
+        if out.len() < 32 + payload.len() + 16 {
             return Err(CryptoError::FrameTooLarge);
         }
         if let Some(dst) = out.get_mut(..32) {
@@ -387,8 +415,46 @@ impl NoiseHandshake {
             payload,
             out.get_mut(32..).ok_or(CryptoError::FrameTooLarge)?,
         )?;
+        self.stage = HandshakeStage::Complete;
         let session = self.split();
         Ok((32 + p_len, session))
+    }
+
+    /// Initiator reads Noise_IK message 2 transactionally without destroying state on authentication failure.
+    pub fn try_read_msg2(
+        &mut self,
+        msg: &[u8],
+        payload_out: &mut [u8],
+    ) -> Result<(usize, DmSession), CryptoError> {
+        if !self.initiator || self.stage != HandshakeStage::Msg1Done || msg.len() < 32 + 16 {
+            return Err(CryptoError::InvalidHandshakeState);
+        }
+        let mut re = [0u8; 32];
+        re.copy_from_slice(msg.get(..32).ok_or(CryptoError::TruncatedFrame)?);
+        if is_low_order_x25519(&re) {
+            return Err(CryptoError::WeakX25519Key);
+        }
+        let mut cand_ss = self.ss.clone();
+        cand_ss.mix_hash(&re);
+        if self.psk.is_some() {
+            cand_ss.mix_key(&re);
+        }
+        let mut ee = x25519_dh(&self.e_priv, &re)?;
+        cand_ss.mix_key(&ee);
+        ee.zeroize();
+        let mut se = x25519_dh(&self.local_x_priv, &re)?;
+        cand_ss.mix_key(&se);
+        se.zeroize();
+        if let Some(psk) = self.psk {
+            cand_ss.mix_key_and_hash(&psk);
+        }
+        let p_ct = msg.get(32..).ok_or(CryptoError::TruncatedFrame)?;
+        let n = cand_ss.decrypt_and_hash(p_ct, payload_out)?;
+        self.re_pub = Some(re);
+        self.ss = cand_ss;
+        self.stage = HandshakeStage::Complete;
+        let session = self.split();
+        Ok((n, session))
     }
 
     /// Initiator reads Noise_IK message 2 and transitions into a `DmSession`.
@@ -397,32 +463,7 @@ impl NoiseHandshake {
         msg: &[u8],
         payload_out: &mut [u8],
     ) -> Result<(usize, DmSession), CryptoError> {
-        if !self.initiator || msg.len() < 32 + 16 {
-            return Err(CryptoError::InvalidHandshakeState);
-        }
-        let mut re = [0u8; 32];
-        re.copy_from_slice(msg.get(..32).ok_or(CryptoError::TruncatedFrame)?);
-        if is_low_order_x25519(&re) {
-            return Err(CryptoError::WeakX25519Key);
-        }
-        self.re_pub = Some(re);
-        self.ss.mix_hash(&re);
-        if self.psk.is_some() {
-            self.ss.mix_key(&re);
-        }
-        let mut ee = x25519_dh(&self.e_priv, &re)?;
-        self.ss.mix_key(&ee);
-        ee.zeroize();
-        let mut se = x25519_dh(&self.local_x_priv, &re)?;
-        self.ss.mix_key(&se);
-        se.zeroize();
-        if let Some(psk) = self.psk {
-            self.ss.mix_key_and_hash(&psk);
-        }
-        let p_ct = msg.get(32..).ok_or(CryptoError::TruncatedFrame)?;
-        let n = self.ss.decrypt_and_hash(p_ct, payload_out)?;
-        let session = self.split();
-        Ok((n, session))
+        self.try_read_msg2(msg, payload_out)
     }
 
     fn split(&self) -> DmSession {
@@ -453,6 +494,8 @@ impl NoiseHandshake {
             has_prev_dh: false,
             prev_dh_priv: [0u8; 32],
             prev_root_key: [0u8; 32],
+            prev_dh_sends: 0,
+            has_ratcheted: false,
             dh_send_acked: true,
             dh_step_epoch: 0,
             dh_step_seq: 0,
@@ -502,6 +545,7 @@ pub struct VerifiedAck {
 }
 
 /// Forward-secret ratcheted DM session with separated `ACK_RECEIPT` keys.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct DmSession {
     #[zeroize(skip)]
@@ -528,6 +572,10 @@ pub struct DmSession {
     has_prev_dh: bool,
     prev_dh_priv: [u8; 32],
     prev_root_key: [u8; 32],
+    #[zeroize(skip)]
+    prev_dh_sends: u8,
+    #[zeroize(skip)]
+    has_ratcheted: bool,
     #[zeroize(skip)]
     dh_send_acked: bool,
     #[zeroize(skip)]
@@ -695,7 +743,7 @@ impl DmSession {
             r_hdr[4..36].copy_from_slice(&new_pub);
             r_len = 36;
         } else {
-            let repeat_dh = (!self.dh_send_acked && self.dh_gen_send != 0)
+            let repeat_dh = (!self.dh_send_acked && self.has_ratcheted)
                 && (HEADER_LEN + 36 + payload_cbor.len() + AEAD_TAG_LEN
                     <= LORA_MAX_FRAME_LEN.min(out.len()));
             let step_le = cand_send_step.to_le_bytes();
@@ -805,6 +853,8 @@ impl DmSession {
             self.prev_dh_priv = self.dh_priv;
             self.prev_root_key = self.root_key;
             self.has_prev_dh = true;
+            self.prev_dh_sends = 0;
+            self.has_ratcheted = true;
             self.dh_send_acked = false;
             self.dh_step_epoch = epoch;
             self.dh_step_seq = seq;
@@ -812,6 +862,15 @@ impl DmSession {
             self.dh_priv = cand_dh_priv;
             self.dh_pub = cand_dh_pub;
             self.dh_gen_send = cand_dh_gen_send;
+        } else if self.has_prev_dh {
+            // Bound retention of prev_dh_priv/prev_root_key during unidirectional bursts (KST-16).
+            self.prev_dh_sends = self.prev_dh_sends.saturating_add(1);
+            if self.prev_dh_sends >= 8 {
+                self.prev_dh_priv.zeroize();
+                self.prev_root_key.zeroize();
+                self.has_prev_dh = false;
+                self.prev_dh_sends = 0;
+            }
         }
         self.ck_send = ck_next;
         self.send_step = cand_send_step.wrapping_add(1);
@@ -1157,6 +1216,12 @@ impl DmSession {
                 || (acked_epoch == self.dh_step_epoch && acked_seq >= self.dh_step_seq);
             if acked_current {
                 self.dh_send_acked = true;
+                if self.has_prev_dh {
+                    self.prev_dh_priv.zeroize();
+                    self.prev_root_key.zeroize();
+                    self.has_prev_dh = false;
+                    self.prev_dh_sends = 0;
+                }
             }
         }
         Ok(VerifiedAck {

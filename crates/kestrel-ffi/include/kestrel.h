@@ -34,7 +34,8 @@ int32_t kestrel_validate_cbor(const uint8_t *buf, size_t len);
 /** Derive 8-byte cryptographic NodeId from a 32-byte Ed25519 public key. */
 int32_t kestrel_derive_node_id(const uint8_t *ed_pub, uint8_t *node_id_out);
 
-/** Build an Ed25519-signed BEACON_IDENTITY LoRa frame (RFC-0003 §2.2). */
+/** Build an Ed25519-signed BEACON_IDENTITY LoRa frame (RFC-0003 §2.2).
+ *  `ok_to_bridge`: 0 = false, non-zero = true (explicit u8 ABI for C11 soundness). */
 int32_t kestrel_build_beacon(
     const uint8_t *ed_seed,
     const uint8_t *x_seed,
@@ -43,7 +44,7 @@ int32_t kestrel_build_beacon(
     const uint8_t *meta,
     size_t meta_len,
     uint8_t hop_start,
-    bool ok_to_bridge,
+    uint8_t ok_to_bridge,
     uint8_t *out,
     size_t out_cap,
     size_t *out_len

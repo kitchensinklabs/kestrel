@@ -669,6 +669,7 @@ pub struct HandshakeRateLimiter<const MAX_SOURCES: usize> {
     unknown_src_window_ms: u64,
     global_window_start_ms: u64,
     global_count: u16,
+    unknown_global_count: u16,
     unknown_sources: [RateBucket; MAX_SOURCES],
 }
 
@@ -682,53 +683,65 @@ impl<const MAX_SOURCES: usize> HandshakeRateLimiter<MAX_SOURCES> {
             unknown_src_window_ms: 10_000,
             global_window_start_ms: 0,
             global_count: 0,
+            unknown_global_count: 0,
             unknown_sources: [RateBucket::empty(); MAX_SOURCES],
         }
     }
 
     /// Evaluate and consume 1 handshake admission token for `src_id`.
+    /// Security (`KST-17`): reserves at least half of `max_global` exclusively for known/pinned peers
+    /// so unknown-source floods cannot starve legitimate peer handshakes.
     pub fn allow(&mut self, src_id: [u8; 8], is_known_peer: bool, now_ms: u64) -> bool {
         if self.global_count == 0
             || now_ms.saturating_sub(self.global_window_start_ms) >= self.global_window_ms
         {
             self.global_window_start_ms = now_ms;
             self.global_count = 0;
+            self.unknown_global_count = 0;
         }
         if self.global_count >= self.max_global {
             return false;
         }
-        if !is_known_peer && MAX_SOURCES > 0 {
-            for slot in &mut self.unknown_sources {
-                if slot.used && slot.src_id == src_id {
-                    if now_ms.saturating_sub(slot.window_start_ms) < self.unknown_src_window_ms {
-                        return false;
+        if !is_known_peer {
+            let unknown_cap = (self.max_global / 2).max(1);
+            if self.unknown_global_count >= unknown_cap {
+                return false;
+            }
+            if MAX_SOURCES > 0 {
+                for slot in &mut self.unknown_sources {
+                    if slot.used && slot.src_id == src_id {
+                        if now_ms.saturating_sub(slot.window_start_ms) < self.unknown_src_window_ms {
+                            return false;
+                        }
+                        slot.window_start_ms = now_ms;
+                        slot.count = 1;
+                        self.global_count = self.global_count.saturating_add(1);
+                        self.unknown_global_count = self.unknown_global_count.saturating_add(1);
+                        return true;
                     }
-                    slot.window_start_ms = now_ms;
-                    slot.count = 1;
-                    self.global_count = self.global_count.saturating_add(1);
-                    return true;
+                }
+                let mut target_idx = 0usize;
+                let mut oldest_ms = u64::MAX;
+                for (i, slot) in self.unknown_sources.iter().enumerate() {
+                    if !slot.used {
+                        target_idx = i;
+                        break;
+                    }
+                    if slot.window_start_ms < oldest_ms {
+                        oldest_ms = slot.window_start_ms;
+                        target_idx = i;
+                    }
+                }
+                if let Some(slot) = self.unknown_sources.get_mut(target_idx) {
+                    *slot = RateBucket {
+                        used: true,
+                        src_id,
+                        window_start_ms: now_ms,
+                        count: 1,
+                    };
                 }
             }
-            let mut target_idx = 0usize;
-            let mut oldest_ms = u64::MAX;
-            for (i, slot) in self.unknown_sources.iter().enumerate() {
-                if !slot.used {
-                    target_idx = i;
-                    break;
-                }
-                if slot.window_start_ms < oldest_ms {
-                    oldest_ms = slot.window_start_ms;
-                    target_idx = i;
-                }
-            }
-            if let Some(slot) = self.unknown_sources.get_mut(target_idx) {
-                *slot = RateBucket {
-                    used: true,
-                    src_id,
-                    window_start_ms: now_ms,
-                    count: 1,
-                };
-            }
+            self.unknown_global_count = self.unknown_global_count.saturating_add(1);
         }
         self.global_count = self.global_count.saturating_add(1);
         true

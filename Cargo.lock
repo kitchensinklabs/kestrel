@@ -203,6 +203,7 @@ dependencies = [
  "kestrel-hal-std",
  "kestrel-node",
  "libc",
+ "zeroize",
 ]
 
 [[package]]
@@ -226,6 +227,7 @@ name = "kestrel-ffi"
 version = "0.1.0"
 dependencies = [
  "kestrel-core",
+ "zeroize",
 ]
 
 [[package]]
@@ -233,6 +235,7 @@ name = "kestrel-gateway-meshy"
 version = "0.1.0"
 dependencies = [
  "kestrel-core",
+ "zeroize",
 ]
 
 [[package]]
@@ -249,6 +252,7 @@ version = "0.1.0"
 dependencies = [
  "kestrel-core",
  "kestrel-hal",
+ "zeroize",
 ]
 
 [[package]]

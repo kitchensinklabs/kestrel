@@ -208,10 +208,28 @@ fn validate_net_tag(tag: &str) -> Result<(), GatewayError> {
     if b.is_empty() || b.len() > MAX_NET_TAG_LEN {
         return Err(GatewayError::InvalidNetTag);
     }
-    if !b.iter().all(|&c| (0x21..=0x7E).contains(&c)) {
+    if !b
+        .iter()
+        .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+    {
         return Err(GatewayError::InvalidNetTag);
     }
     Ok(())
+}
+
+fn validate_rule_src_net_tag(tag: &str) -> Result<(), GatewayError> {
+    if tag == "*" {
+        return Ok(());
+    }
+    validate_net_tag(tag)
+}
+
+const fn family_transit_bit(family: u8) -> u32 {
+    if family < 32 {
+        1u32 << family
+    } else {
+        0
+    }
 }
 
 fn validate_origin_label(label: &str) -> Result<(), GatewayError> {
@@ -835,7 +853,7 @@ impl BridgePolicyRule {
             return Err(GatewayError::InvalidField);
         }
         let stag = self.src_tag_str()?;
-        validate_net_tag(stag)?;
+        validate_rule_src_net_tag(stag)?;
         if stag == "*" && self.src_net_family == net_family::KESTREL {
             return Err(GatewayError::InvalidNetTag);
         }
@@ -1089,8 +1107,8 @@ impl BridgePolicyEngine {
             self.policy_drop_count = self.policy_drop_count.saturating_add(1);
             return BridgeDecision::Deny(BridgeDenyReason::HopCapExceeded);
         }
-        let dst_bit = 1u32 << u32::from(env.dst_net_family.min(31));
-        if (env.transit_mask & dst_bit) != 0 {
+        let dst_bit = family_transit_bit(env.dst_net_family);
+        if dst_bit != 0 && (env.transit_mask & dst_bit) != 0 {
             self.policy_drop_count = self.policy_drop_count.saturating_add(1);
             return BridgeDecision::Deny(BridgeDenyReason::NetworkLoopDetected);
         }
@@ -1122,7 +1140,7 @@ impl BridgePolicyEngine {
 
         self.insert_dedup(dkey, now_ms);
         env.bridge_hops = env.bridge_hops.saturating_add(1);
-        env.transit_mask |= 1u32 << u32::from(env.src_net_family.min(31));
+        env.transit_mask |= family_transit_bit(env.src_net_family);
         self.bridged_allow_count = self.bridged_allow_count.saturating_add(1);
         BridgeDecision::Allow { rule_id }
     }

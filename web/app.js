@@ -151,45 +151,122 @@ function recordRssiPoint(instDbm, baseDbm) {
   renderSparkline();
 }
 
+function finiteNum(v, fallback = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function safePeerId(v) {
+  const s = String(v || "").trim();
+  return /^[0-9a-fA-F]{1,16}$/.test(s) ? s.toLowerCase() : "";
+}
+
 function applyJsonState(obj) {
+  if (!obj || typeof obj !== "object") return;
   state.node = {
-    board: obj.board || state.node.board,
-    node_id: obj.node_id || state.node.node_id,
-    role: obj.role || state.node.role,
-    epoch: obj.epoch ?? state.node.epoch,
+    board: typeof obj.board === "string" ? obj.board.slice(0, 48) : state.node.board,
+    node_id: safePeerId(obj.node_id) || state.node.node_id,
+    role: typeof obj.role === "string" ? obj.role.slice(0, 24) : state.node.role,
+    epoch: finiteNum(obj.epoch, state.node.epoch),
     kenc: Boolean(obj.kenc),
-    uptime_ms: obj.uptime_ms ?? 0,
-    ui_page: obj.ui_page ?? 0,
-    theme: obj.theme || "dark",
-    chat_filter: obj.chat_filter || "all",
+    uptime_ms: finiteNum(obj.uptime_ms, 0),
+    ui_page: finiteNum(obj.ui_page, 0),
+    theme: obj.theme === "light" ? "light" : "dark",
+    chat_filter: typeof obj.chat_filter === "string" ? obj.chat_filter.slice(0, 16) : "all",
   };
-  if (obj.radio) {
-    state.radio = { ...state.radio, ...obj.radio };
-    if (obj.radio.wd_inst2) {
-      recordRssiPoint(obj.radio.wd_inst2 / 2, obj.radio.wd_base2 ? obj.radio.wd_base2 / 2 : 0);
-    } else if (obj.radio.rssi) {
-      recordRssiPoint(obj.radio.rssi, obj.radio.rssi - 8);
+  if (obj.radio && typeof obj.radio === "object") {
+    state.radio = {
+      ...state.radio,
+      ok: Boolean(obj.radio.ok ?? state.radio.ok),
+      silicon: typeof obj.radio.silicon === "string" ? obj.radio.silicon.slice(0, 24) : state.radio.silicon,
+      freq_hz: finiteNum(obj.radio.freq_hz, state.radio.freq_hz),
+      sf: finiteNum(obj.radio.sf, state.radio.sf),
+      bw_khz: finiteNum(obj.radio.bw_khz, state.radio.bw_khz),
+      cr: finiteNum(obj.radio.cr, state.radio.cr),
+      sync: typeof obj.radio.sync === "string" ? obj.radio.sync.slice(0, 12) : state.radio.sync,
+      tx_dbm: finiteNum(obj.radio.tx_dbm, state.radio.tx_dbm),
+      tx: finiteNum(obj.radio.tx, state.radio.tx),
+      rx: finiteNum(obj.radio.rx, state.radio.rx),
+      relay: finiteNum(obj.radio.relay, state.radio.relay),
+      crc_err: finiteNum(obj.radio.crc_err, state.radio.crc_err),
+      rssi: finiteNum(obj.radio.rssi, state.radio.rssi),
+      snr10: finiteNum(obj.radio.snr10, state.radio.snr10),
+      wd_base2: finiteNum(obj.radio.wd_base2, state.radio.wd_base2),
+      wd_inst2: finiteNum(obj.radio.wd_inst2, state.radio.wd_inst2),
+      wd_floor: finiteNum(obj.radio.wd_floor, state.radio.wd_floor),
+      wd_pre: finiteNum(obj.radio.wd_pre, state.radio.wd_pre),
+      wd_deaf_ms: finiteNum(obj.radio.wd_deaf_ms, state.radio.wd_deaf_ms),
+    };
+    if (state.radio.wd_inst2) {
+      recordRssiPoint(state.radio.wd_inst2 / 2, state.radio.wd_base2 ? state.radio.wd_base2 / 2 : 0);
+    } else if (state.radio.rssi) {
+      recordRssiPoint(state.radio.rssi, state.radio.rssi - 8);
     }
   }
-  if (obj.geotz) state.geotz = { ...state.geotz, ...obj.geotz };
-  if (obj.ble) state.ble = { ...state.ble, ...obj.ble };
-  if (obj.bridge) state.bridge = { ...state.bridge, ...obj.bridge };
-  if (Array.isArray(obj.peers)) state.peers = obj.peers;
+  if (obj.geotz && typeof obj.geotz === "object") {
+    state.geotz = { ...state.geotz, ...obj.geotz };
+  }
+  if (obj.ble && typeof obj.ble === "object") {
+    state.ble = {
+      connected: Boolean(obj.ble.connected),
+      tx: finiteNum(obj.ble.tx, 0),
+      rx: finiteNum(obj.ble.rx, 0),
+      peers: Array.isArray(obj.ble.peers) ? obj.ble.peers.slice(0, 16) : [],
+    };
+  }
+  if (obj.bridge && typeof obj.bridge === "object") {
+    const rawRules = Array.isArray(obj.bridge.rules) ? obj.bridge.rules.slice(0, 16) : [];
+    state.bridge = {
+      opaque: Boolean(obj.bridge.opaque),
+      master: Boolean(obj.bridge.master),
+      allow: finiteNum(obj.bridge.allow, 0),
+      drop: finiteNum(obj.bridge.drop, 0),
+      rules: rawRules.map((r) => ({
+        id: finiteNum(r.id, 0),
+        sf: finiteNum(r.sf, 0),
+        st: typeof r.st === "string" ? r.st.slice(0, 16) : "",
+        df: finiteNum(r.df, 0),
+        dt: typeof r.dt === "string" ? r.dt.slice(0, 16) : "",
+        kinds: finiteNum(r.kinds, 0),
+        tier: Math.min(3, Math.max(0, finiteNum(r.tier, 3))),
+        hops: finiteNum(r.hops, 1),
+        rate: finiteNum(r.rate, 1),
+      })),
+    };
+  }
+  if (Array.isArray(obj.peers)) {
+    state.peers = obj.peers
+      .slice(0, 64)
+      .map((p) => {
+        const id = safePeerId(p && p.id);
+        if (!id) return null;
+        return {
+          id,
+          ep: finiteNum(p.ep, 0),
+          nh: finiteNum(p.nh, 0),
+          dm: Boolean(p.dm),
+          sas: Math.min(999999, Math.max(0, finiteNum(p.sas, 0))),
+          pin: Boolean(p.pin),
+          ble: Boolean(p.ble),
+        };
+      })
+      .filter(Boolean);
+  }
 
   if (Array.isArray(obj.chat) && state.messages.length === 0 && obj.chat.length > 0) {
-    for (const c of obj.chat) {
+    for (const c of obj.chat.slice(0, 64)) {
       pushMessage({
-        kind: c.tag || "chat",
-        fam: c.fam ?? 0,
-        net: c.net || "KS",
-        tier: c.tier ?? 0,
+        kind: typeof c.tag === "string" ? c.tag : "chat",
+        fam: finiteNum(c.fam, 0),
+        net: typeof c.net === "string" ? c.net.slice(0, 16) : "KS",
+        tier: Math.min(3, Math.max(0, finiteNum(c.tier, 0))),
         ble: Boolean(c.ble),
-        hops: c.hops ?? 0,
-        rssi: c.rssi ?? 0,
-        snr10: c.snr10 ?? 0,
-        ack: c.ack ?? 0,
-        from: c.src || "?",
-        text: c.text || "",
+        hops: finiteNum(c.hops, 0),
+        rssi: finiteNum(c.rssi, 0),
+        snr10: finiteNum(c.snr10, 0),
+        ack: finiteNum(c.ack, 0),
+        from: typeof c.src === "string" ? c.src.slice(0, 32) : "?",
+        text: typeof c.text === "string" ? c.text.slice(0, 256) : "",
       });
     }
   }
@@ -255,18 +332,21 @@ function handleParsedSerial(parsed) {
 }
 
 async function sendCommand(cmd) {
-  logConsole(`> ${cmd}`);
+  // Security (KST-01 / KST-11): strip CR/LF and control bytes to prevent serial command injection.
+  const clean = String(cmd || "").replace(/[\r\n\x00-\x1f\x7f]+/g, " ").trim();
+  if (!clean) return;
+  logConsole(`> ${clean}`);
   if (state.transport === "serial" && serialWriter) {
-    const data = new TextEncoder().encode(cmd + "\n");
+    const data = new TextEncoder().encode(clean + "\n");
     await serialWriter.write(data);
-    if (!cmd.startsWith("json_state")) {
+    if (!clean.startsWith("json_state")) {
       setTimeout(() => sendCommand("json_state").catch(() => {}), 220);
     }
     return;
   }
   if (state.transport === "ble" && bleTxChar) {
     // Wrap text command as KS-BLE-1 channel 1 (CompanionNoise / control) chunked payload
-    const bytes = new TextEncoder().encode(cmd);
+    const bytes = new TextEncoder().encode(clean);
     const chunks = chunkBleFrame(bytes, bleSeq++, 1, 240);
     for (const c of chunks) {
       await bleTxChar.writeValueWithoutResponse(c);
@@ -274,7 +354,7 @@ async function sendCommand(cmd) {
     return;
   }
   if (state.transport === "sim") {
-    handleSimCommand(cmd);
+    handleSimCommand(clean);
   }
 }
 
@@ -674,13 +754,15 @@ function renderChat() {
         : m.ack === 1
         ? `<span style="color:var(--text-dim);">✓ Sent</span>`
         : "";
-      const linkInfo = m.rssi ? `${m.hops}H · ${m.rssi} dBm` : `${m.hops}H`;
+      const hopsVal = finiteNum(m.hops, 0);
+      const rssiVal = finiteNum(m.rssi, 0);
+      const linkInfo = rssiVal ? `${escapeHtml(hopsVal)}H · ${escapeHtml(rssiVal)} dBm` : `${escapeHtml(hopsVal)}H`;
       const sel = state.selectedMsgId === m.id ? " selected" : "";
-      return `<div class="msg-card ${fm.css}${sel}" data-msgid="${m.id}">
+      return `<div class="msg-card ${escapeHtml(fm.css)}${sel}" data-msgid="${escapeHtml(m.id)}">
         <div class="msg-meta">
           <div class="msg-badges">
-            <span class="pill ${fm.css}">${tm.marker} ${escapeHtml(fm.name)}${m.net && m.net !== fm.short ? ` · ${escapeHtml(m.net)}` : ""}</span>
-            <span class="pill ${tm.css}">${tm.code}</span>
+            <span class="pill ${escapeHtml(fm.css)}">${escapeHtml(tm.marker)} ${escapeHtml(fm.name)}${m.net && m.net !== fm.short ? ` · ${escapeHtml(m.net)}` : ""}</span>
+            <span class="pill ${escapeHtml(tm.css)}">${escapeHtml(tm.code)}</span>
             ${trPill}
             <span class="mono" style="font-size:12px;font-weight:700;">${escapeHtml(m.from)}</span>
             ${m.okToBridge ? `<span class="pill net-rns">ok_to_bridge</span>` : ""}
@@ -701,8 +783,10 @@ function renderChat() {
   const sel = $("dmTargetSelect");
   const prev = sel.value;
   sel.innerHTML = `<option value="">Select peer for DM…</option>` + state.peers.map((p) => {
-    const label = `${p.id.slice(0, 8)} ${p.dm ? `(SAS ${String(p.sas).padStart(6, "0")})` : "(unpaired)"}${p.ble ? " [BLE]" : ""}`;
-    return `<option value="${p.id}">${label}</option>`;
+    const pid = escapeHtml(p.id);
+    const sasStr = escapeHtml(String(finiteNum(p.sas, 0)).padStart(6, "0"));
+    const label = `${escapeHtml(p.id.slice(0, 8))} ${p.dm ? `(SAS ${sasStr})` : "(unpaired)"}${p.ble ? " [BLE]" : ""}`;
+    return `<option value="${pid}">${label}</option>`;
   }).join("");
   if (prev) sel.value = prev;
 
@@ -718,20 +802,22 @@ function renderInspector() {
   }
   const fm = familyMeta(m.fam, m.net);
   const tm = trustMeta(m.tier);
+  const rssiVal = finiteNum(m.rssi, 0);
+  const snrVal = (finiteNum(m.snr10, 0) / 10).toFixed(1);
   box.innerHTML = `
     <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
-      <span class="pill ${fm.css}">${fm.name}</span>
-      <span class="pill ${tm.css}">${tm.code} · ${tm.label}</span>
+      <span class="pill ${escapeHtml(fm.css)}">${escapeHtml(fm.name)}</span>
+      <span class="pill ${escapeHtml(tm.css)}">${escapeHtml(tm.code)} · ${escapeHtml(tm.label)}</span>
     </div>
-    <p style="font-size:12px;color:var(--text-dim);margin:0 0 10px;">${tm.desc}</p>
+    <p style="font-size:12px;color:var(--text-dim);margin:0 0 10px;">${escapeHtml(tm.desc)}</p>
     <div class="mono" style="display:grid;grid-template-columns:auto 1fr;gap:5px 10px;font-size:12px;">
-      <span style="color:var(--text-faint);">src_net_family</span><strong>${m.fam} (${fm.key})</strong>
+      <span style="color:var(--text-faint);">src_net_family</span><strong>${escapeHtml(finiteNum(m.fam, 0))} (${escapeHtml(fm.key)})</strong>
       <span style="color:var(--text-faint);">src_net_tag</span><strong>${escapeHtml(m.net)}</strong>
-      <span style="color:var(--text-faint);">trust_tier</span><strong>${m.tier} (${tm.code})</strong>
+      <span style="color:var(--text-faint);">trust_tier</span><strong>${escapeHtml(finiteNum(m.tier, 3))} (${escapeHtml(tm.code)})</strong>
       <span style="color:var(--text-faint);">transport</span><strong>${m.ble ? "BLE 5.0 Piconet (KS-BLE-1)" : "LoRa Sub-GHz RF (0x56)"}</strong>
       <span style="color:var(--text-faint);">sender</span><strong>${escapeHtml(m.from)}</strong>
-      <span style="color:var(--text-faint);">hops</span><strong>${m.hops}</strong>
-      <span style="color:var(--text-faint);">rssi / snr</span><strong>${m.rssi ? `${m.rssi} dBm / ${(m.snr10 / 10).toFixed(1)} dB` : "local TX"}</strong>
+      <span style="color:var(--text-faint);">hops</span><strong>${escapeHtml(finiteNum(m.hops, 0))}</strong>
+      <span style="color:var(--text-faint);">rssi / snr</span><strong>${rssiVal ? `${escapeHtml(rssiVal)} dBm / ${escapeHtml(snrVal)} dB` : "local TX"}</strong>
       <span style="color:var(--text-faint);">ack_receipt</span><strong>${m.ack === 2 ? "Verified ✓✓" : m.ack === 1 ? "Sent ✓" : "Inbound RX"}</strong>
       <span style="color:var(--text-faint);">ok_to_bridge</span><strong>${m.okToBridge ? "true (consented)" : "false (native only)"}</strong>
     </div>
@@ -772,11 +858,15 @@ function renderTopology() {
     out += `<text x="${mx}" y="${my + 3}" text-anchor="middle" fill="${stroke}" font-size="10" font-weight="700" class="mono">${isBle ? "BLE" : p.nh ? "RELAY" : "LoRa"}</text>`;
 
     const selRing = state.selectedPeerId === p.id ? `<circle cx="${px}" cy="${py}" r="33" fill="none" stroke="${cKs}" stroke-width="2.5"/>` : "";
-    out += `<g class="topo-node" data-peerid="${p.id}" style="cursor:pointer;">
+    const pidEsc = escapeHtml(p.id);
+    const shortIdEsc = escapeHtml(p.id.slice(0, 4).toUpperCase());
+    const sasEsc = escapeHtml(String(finiteNum(p.sas, 0)).padStart(6, "0"));
+    const epEsc = escapeHtml(finiteNum(p.ep, 0));
+    out += `<g class="topo-node" data-peerid="${pidEsc}" style="cursor:pointer;">
       ${selRing}
       <circle cx="${px}" cy="${py}" r="26" fill="${cSurf}" stroke="${stroke}" stroke-width="2.5"/>
-      <text x="${px}" y="${py + 4}" text-anchor="middle" fill="${cText}" font-size="11" font-weight="700" class="mono">${p.id.slice(0, 4).toUpperCase()}</text>
-      <text x="${px}" y="${py + 42}" text-anchor="middle" fill="${cDim}" font-size="10.5" class="mono">${p.dm ? `SAS ${String(p.sas).padStart(6, "0")}` : `EP ${p.ep}`}${p.pin ? " ★" : ""}</text>
+      <text x="${px}" y="${py + 4}" text-anchor="middle" fill="${cText}" font-size="11" font-weight="700" class="mono">${shortIdEsc}</text>
+      <text x="${px}" y="${py + 42}" text-anchor="middle" fill="${cDim}" font-size="10.5" class="mono">${p.dm ? `SAS ${sasEsc}` : `EP ${epEsc}`}${p.pin ? " ★" : ""}</text>
     </g>`;
   });
 
@@ -800,19 +890,25 @@ function renderTopology() {
   if (peers.length === 0) {
     tbody.innerHTML = `<tr><td colspan="7" style="color:var(--text-dim);text-align:center;padding:18px;">No verified peers in KeyStore yet. Send a Beacon to discover peers.</td></tr>`;
   } else {
-    tbody.innerHTML = peers.map((p) => `<tr>
-      <td class="mono"><strong>${p.id}</strong></td>
+    tbody.innerHTML = peers.map((p) => {
+      const pidEsc = escapeHtml(p.id);
+      const epEsc = escapeHtml(finiteNum(p.ep, 0));
+      const nhVal = finiteNum(p.nh, 0);
+      const sasEsc = escapeHtml(String(finiteNum(p.sas, 0)).padStart(6, "0"));
+      return `<tr>
+      <td class="mono"><strong>${pidEsc}</strong></td>
       <td>${p.ble ? `<span class="pill tr-ble">BLE Piconet</span>` : `<span class="pill tr-rf">LoRa RF</span>`}</td>
-      <td class="mono">${p.ep}</td>
-      <td class="mono">${p.nh ? `0x${p.nh.toString(16).padStart(4, "0")}` : "Direct"}</td>
-      <td class="mono">${p.dm ? `<span class="pill tier-0">${String(p.sas).padStart(6, "0")}</span>` : "—"}</td>
+      <td class="mono">${epEsc}</td>
+      <td class="mono">${nhVal ? `0x${escapeHtml(nhVal.toString(16).padStart(4, "0"))}` : "Direct"}</td>
+      <td class="mono">${p.dm ? `<span class="pill tier-0">${sasEsc}</span>` : "—"}</td>
       <td>${p.pin ? `<span class="pill net-mt">Pinned</span>` : "Observed"}</td>
       <td style="display:flex;gap:5px;">
-        <button class="btn sm" data-act="pair" data-id="${p.id}">Pair</button>
-        <button class="btn sm" data-act="pin" data-id="${p.id}">Pin</button>
-        <button class="btn sm" data-act="inspect-peer" data-id="${p.id}">Inspect</button>
+        <button class="btn sm" data-act="pair" data-id="${pidEsc}">Pair</button>
+        <button class="btn sm" data-act="pin" data-id="${pidEsc}">Pin</button>
+        <button class="btn sm" data-act="inspect-peer" data-id="${pidEsc}">Inspect</button>
       </td>
-    </tr>`).join("");
+    </tr>`;
+    }).join("");
   }
 
   // Peer Detail Card
@@ -821,15 +917,16 @@ function renderTopology() {
   if (!sp) {
     detail.innerHTML = `<p>Click any peer in the topology graph or table to inspect its Noise_IK SAS code, NextHop route, and BLE piconet status.</p>`;
   } else {
+    const spSasEsc = escapeHtml(String(finiteNum(sp.sas, 0)).padStart(6, "0"));
     detail.innerHTML = `
-      <div class="mono" style="font-size:15px;font-weight:700;margin-bottom:8px;">${sp.id}</div>
+      <div class="mono" style="font-size:15px;font-weight:700;margin-bottom:8px;">${escapeHtml(sp.id)}</div>
       <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">
         ${sp.ble ? `<span class="pill tr-ble">BLE 5.0 Piconet</span>` : `<span class="pill tr-rf">LoRa RF</span>`}
         ${sp.pin ? `<span class="pill net-mt">Pinned KeyStore</span>` : `<span class="pill net-ext">Observed Partition</span>`}
       </div>
       <div style="padding:12px;border-radius:10px;background:var(--bg);border:1px solid var(--border);margin-bottom:12px;text-align:center;">
         <div style="font-size:11px;color:var(--text-dim);text-transform:uppercase;">6-Digit Noise_IK SAS</div>
-        <div class="mono" style="font-size:26px;font-weight:800;color:var(--ok);letter-spacing:0.12em;">${sp.dm ? String(sp.sas).padStart(6, "0") : "UNPAIRED"}</div>
+        <div class="mono" style="font-size:26px;font-weight:800;color:var(--ok);letter-spacing:0.12em;">${sp.dm ? spSasEsc : "UNPAIRED"}</div>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
         <button class="btn primary sm" id="btnDetailPair">Initiate Noise_IK</button>
@@ -867,18 +964,22 @@ function renderBridge() {
       const sf = familyMeta(r.sf, r.st);
       const df = familyMeta(r.df, r.dt);
       const kinds = [r.kinds & 1 ? "Text" : "", r.kinds & 2 ? "Pos" : "", r.kinds & 4 ? "Telem" : ""].filter(Boolean).join(", ");
+      const idEsc = escapeHtml(finiteNum(r.id, 0));
+      const tierNum = Math.min(3, Math.max(0, finiteNum(r.tier, 3)));
+      const hopsEsc = escapeHtml(finiteNum(r.hops, 1));
+      const rateEsc = escapeHtml(finiteNum(r.rate, 1));
       return `<tr>
-        <td class="mono">#${r.id}</td>
+        <td class="mono">#${idEsc}</td>
         <td>
-          <span class="pill ${sf.css}">${sf.short}:${escapeHtml(r.st)}</span>
+          <span class="pill ${escapeHtml(sf.css)}">${escapeHtml(sf.short)}:${escapeHtml(r.st)}</span>
           →
-          <span class="pill ${df.css}">${df.short}:${escapeHtml(r.dt)}</span>
+          <span class="pill ${escapeHtml(df.css)}">${escapeHtml(df.short)}:${escapeHtml(r.dt)}</span>
         </td>
-        <td>${kinds || "—"}</td>
-        <td><span class="pill tier-${r.tier}">≤ T${r.tier}</span></td>
-        <td class="mono">${r.hops}</td>
-        <td class="mono">${r.rate}/min</td>
-        <td><button class="btn sm danger" data-delrule="${r.id}">Delete</button></td>
+        <td>${escapeHtml(kinds || "—")}</td>
+        <td><span class="pill tier-${tierNum}">≤ T${tierNum}</span></td>
+        <td class="mono">${hopsEsc}</td>
+        <td class="mono">${rateEsc}/min</td>
+        <td><button class="btn sm danger" data-delrule="${idEsc}">Delete</button></td>
       </tr>`;
     }).join("");
   }

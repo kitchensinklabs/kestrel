@@ -7,9 +7,17 @@ edition = "2021"
 license = "Apache-2.0 OR MIT"
 description = "Shared no_std interactive RF bench firmware core for Kestrel hardware validation"
 
+[features]
+# Security (KST-03): Both insecure bench defaults are OFF by default so production builds
+# generate CSPRNG group keys and accept only Noise_XX-authenticated `@KS` commands.
+default = []
+insecure-bench-group = []
+debug-plaintext-cli = []
+
 [dependencies]
 kestrel-core = { path = "../../crates/kestrel-core" }
 kestrel-geotz = { path = "../../crates/kestrel-geotz" }
 kestrel-hal = { path = "../../crates/kestrel-hal" }
 kestrel-node = { path = "../../crates/kestrel-node" }
 kestrel-radio-sx126x = { path = "../../crates/kestrel-radio-sx126x" }
+zeroize = { version = "1.8", default-features = false }

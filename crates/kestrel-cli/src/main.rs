@@ -10,7 +10,7 @@ use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,7 @@ use kestrel_core::wire::LORA_MAX_FRAME_LEN;
 use kestrel_hal::CryptoRng;
 use kestrel_hal_std::OsCryptoRng;
 use kestrel_node::bridge::{BridgeError, OpaqueBridge, DEFAULT_BRIDGE_MAX_HOPS};
+use zeroize::{Zeroize, Zeroizing};
 
 /// Encode bytes as lowercase hex string.
 fn encode_hex(bytes: &[u8]) -> String {
@@ -64,22 +65,95 @@ fn hex_nibble(c: u8) -> Result<u8, String> {
     }
 }
 
-/// Load or generate a persistent 32-byte host companion static X25519 private key.
-fn load_or_create_client_key(key_path: &PathBuf) -> Result<[u8; 32], String> {
-    if let Ok(bytes) = fs::read(key_path) {
+/// Load or generate a persistent 32-byte host companion static X25519 private key (`KST-20`).
+fn load_or_create_client_key(key_path: &PathBuf) -> Result<Zeroizing<[u8; 32]>, String> {
+    if let Ok(mut bytes) = fs::read(key_path) {
         if bytes.len() == 32 {
-            let mut key = [0u8; 32];
+            let mut key = Zeroizing::new([0u8; 32]);
             key.copy_from_slice(&bytes);
+            bytes.zeroize();
             return Ok(key);
         }
+        bytes.zeroize();
+        return Err(format!(
+            "corrupt companion key file at {} (expected 32 bytes)",
+            key_path.display()
+        ));
     }
-    let mut key = [0u8; 32];
+    let mut key = Zeroizing::new([0u8; 32]);
     let mut rng = OsCryptoRng;
-    rng.fill_bytes(&mut key)
+    rng.fill_bytes(&mut *key)
         .map_err(|_| "OS CSPRNG fault".to_string())?;
     if let Some(parent) = key_path.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent).map_err(|e| format!("create key dir: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(key_path)
+            .map_err(|e| format!("failed to create client key: {e}"))?;
+        f.write_all(&*key)
+            .map_err(|e| format!("failed to persist client key: {e}"))?;
+        let _ = f.sync_all();
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(key_path, &*key).map_err(|e| format!("failed to persist client key: {e}"))?;
+    }
+    Ok(key)
+}
+
+/// Companion known-radios static-key pin store (`KST-02`).
+fn known_radios_path(key_path: &Path) -> PathBuf {
+    key_path.with_file_name("known_radios.txt")
+}
+
+fn lookup_pinned_radio(store_path: &Path, port_key: &str) -> Result<Option<[u8; 32]>, String> {
+    let Ok(contents) = fs::read_to_string(store_path) else {
+        return Ok(None);
+    };
+    for line in contents.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(p), Some(hex)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if p == port_key {
+            let raw = decode_hex(hex)?;
+            if raw.len() == 32 {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&raw);
+                return Ok(Some(arr));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn save_pinned_radio(
+    store_path: &Path,
+    port_key: &str,
+    static_pub: &[u8; 32],
+) -> Result<(), String> {
+    let mut kept = Vec::new();
+    if let Ok(existing) = fs::read_to_string(store_path) {
+        for line in existing.lines() {
+            let first = line.split_whitespace().next().unwrap_or("");
+            if !first.is_empty() && first != port_key {
+                kept.push(line.to_string());
+            }
+        }
+    }
+    kept.push(format!("{port_key} {}", encode_hex(static_pub)));
+    let body = format!("{}\n", kept.join("\n"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -88,16 +162,17 @@ fn load_or_create_client_key(key_path: &PathBuf) -> Result<[u8; 32], String> {
             .write(true)
             .truncate(true)
             .mode(0o600)
-            .open(key_path)
-            .map_err(|e| format!("failed to write client key: {e}"))?;
-        f.write_all(&key)
-            .map_err(|e| format!("failed to persist client key: {e}"))?;
+            .open(store_path)
+            .map_err(|e| format!("write known_radios: {e}"))?;
+        f.write_all(body.as_bytes())
+            .map_err(|e| format!("write known_radios: {e}"))?;
+        let _ = f.sync_all();
     }
     #[cfg(not(unix))]
     {
-        fs::write(key_path, &key).map_err(|e| format!("failed to persist client key: {e}"))?;
+        fs::write(store_path, body).map_err(|e| format!("write known_radios: {e}"))?;
     }
-    Ok(key)
+    Ok(())
 }
 
 /// Clear DTR and RTS modem control lines so CH343/CP2102 auto-reset bridges release MCU `EN`.
@@ -148,18 +223,20 @@ fn read_ks_line<R: BufRead>(reader: &mut R) -> Result<String, String> {
 }
 
 /// Perform full `Noise_XX` handshake (`XX1 -> XX2 -> XX3`) over any paired reader/writer.
+/// Security (`KST-02`): verifies pinned radio static key before trusting `already_auth`,
+/// and never sends remote `@KS AUTH` self-authorization.
 fn establish_noise_xx<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
     client_s_priv: [u8; 32],
-    auto_confirm_sas: bool,
+    pinned_radio_pub: Option<[u8; 32]>,
 ) -> Result<(CompanionSession, bool), String> {
     let mut rng = OsCryptoRng;
-    let mut e_priv = [0u8; 32];
-    rng.fill_bytes(&mut e_priv)
+    let mut e_priv = Zeroizing::new([0u8; 32]);
+    rng.fill_bytes(&mut *e_priv)
         .map_err(|_| "OS CSPRNG fault".to_string())?;
 
-    let mut hs = CompanionHandshake::new(client_s_priv, e_priv, true)
+    let mut hs = CompanionHandshake::new(client_s_priv, *e_priv, true)
         .map_err(|e| format!("handshake init failed: {e:?}"))?;
 
     // 1. Send XX1
@@ -199,7 +276,7 @@ fn establish_noise_xx<R: BufRead, W: Write>(
         .ok_or_else(|| format!("expected SAS, got: {sas_line}"))?;
     let mut parts = sas_rest.split_whitespace();
     let node_sas_str = parts.next().ok_or_else(|| "missing SAS".to_string())?;
-    let already_auth = parts.next() == Some("true");
+    let remote_claims_auth = parts.next() == Some("true");
     let node_sas = node_sas_str
         .parse::<u32>()
         .map_err(|_| "invalid SAS integer".to_string())?;
@@ -211,21 +288,23 @@ fn establish_noise_xx<R: BufRead, W: Write>(
         ));
     }
 
-    if already_auth {
+    // Security (KST-02): enforce local radio static-key pinning!
+    let remote_pub = *sess.remote_static_pub();
+    let pin_matches = match pinned_radio_pub {
+        Some(expected) if expected == remote_pub => true,
+        Some(expected) => {
+            return Err(format!(
+                "RADIO IDENTITY KEY CHANGED (possible MitM)! expected={}... got={}... (remove entry from known_radios.txt only if you factory-reset this radio)",
+                encode_hex(&expected[..6]),
+                encode_hex(&remote_pub[..6])
+            ));
+        }
+        None => false,
+    };
+
+    if remote_claims_auth && pin_matches {
         sess.set_authorized(true);
         return Ok((sess, true));
-    }
-
-    if auto_confirm_sas {
-        writeln!(writer, "@KS AUTH {:06}", sess.sas_code())
-            .and_then(|()| writer.flush())
-            .map_err(|e| format!("write AUTH failed: {e}"))?;
-        let auth_resp = read_ks_line(reader)?;
-        if auth_resp != "AUTH_OK" {
-            return Err(format!("pairing rejected: {auth_resp}"));
-        }
-        sess.set_authorized(true);
-        return Ok((sess, false));
     }
 
     Ok((sess, false))
@@ -345,12 +424,18 @@ fn build_ota_check_cmd(rest: &[String]) -> Result<String, String> {
     ))
 }
 
-fn default_key_path() -> PathBuf {
-    if let Ok(home) = env::var("HOME") {
-        PathBuf::from(home).join(".config/kestrel/companion_key.bin")
-    } else {
-        PathBuf::from("/tmp/kestrel_companion_key.bin")
+fn default_key_path() -> Result<PathBuf, String> {
+    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Ok(PathBuf::from(xdg).join("kestrel/companion_key.bin"));
+        }
     }
+    if let Ok(home) = env::var("HOME") {
+        if !home.is_empty() {
+            return Ok(PathBuf::from(home).join(".config/kestrel/companion_key.bin"));
+        }
+    }
+    Err("HOME/XDG_CONFIG_HOME not set; pass --key <path> explicitly (refusing /tmp fallback)".to_string())
 }
 
 fn print_usage() {
@@ -436,11 +521,16 @@ fn bridge_relay_frame(
     dst_bridge.prepare_downlink(raw_frame, now_ms, out)
 }
 
+const MAX_SERIAL_ACC_BYTES: usize = 16 * 1024;
+
 fn poll_serial_lines(file: &mut File, acc: &mut String, lines_out: &mut Vec<String>) {
     let mut tmp = [0u8; 512];
     if let Ok(n) = file.read(&mut tmp) {
         if n > 0 {
             if let Some(chunk) = tmp.get(..n) {
+                if acc.len().saturating_add(n) > MAX_SERIAL_ACC_BYTES {
+                    acc.clear();
+                }
                 acc.push_str(&String::from_utf8_lossy(chunk));
                 while let Some(pos) = acc.find('\n') {
                     let line = acc.get(..pos).unwrap_or("").trim().to_string();
@@ -745,12 +835,12 @@ fn ota_keygen(rest: &[String]) -> Result<(), String> {
     let out_path = rest
         .first()
         .ok_or_else(|| "usage: ota-keygen <seed_out_path>".to_string())?;
-    let mut seed = [0u8; 32];
+    let mut seed = Zeroizing::new([0u8; 32]);
     let mut rng = OsCryptoRng;
-    rng.fill_bytes(&mut seed)
+    rng.fill_bytes(&mut *seed)
         .map_err(|_| "OS CSPRNG fault".to_string())?;
     let id =
-        NodeIdentity::from_seeds(seed, [0x4B; 32]).map_err(|e| format!("keygen failed: {e:?}"))?;
+        NodeIdentity::from_seeds(*seed, [0x4B; 32]).map_err(|e| format!("keygen failed: {e:?}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -761,12 +851,12 @@ fn ota_keygen(rest: &[String]) -> Result<(), String> {
             .mode(0o600)
             .open(out_path)
             .map_err(|e| format!("write {out_path}: {e}"))?;
-        f.write_all(&seed)
+        f.write_all(&*seed)
             .map_err(|e| format!("write {out_path}: {e}"))?;
     }
     #[cfg(not(unix))]
     {
-        fs::write(out_path, &seed).map_err(|e| format!("write {out_path}: {e}"))?;
+        fs::write(out_path, &*seed).map_err(|e| format!("write {out_path}: {e}"))?;
     }
     println!(
         "[kestrel-cli] OTA Ed25519 release seed saved to {out_path}\n[kestrel-cli] pinned_ed25519_pub={}",
@@ -787,10 +877,14 @@ fn ota_sign(rest: &[String]) -> Result<(), String> {
     let image_path = rest.get(4).ok_or_else(usage)?;
     let out_path = rest.get(5).ok_or_else(usage)?;
 
-    let seed_bytes = fs::read(seed_path).map_err(|e| format!("read seed {seed_path}: {e}"))?;
-    let seed: [u8; 32] = seed_bytes
-        .try_into()
-        .map_err(|_| "OTA seed file must be exactly 32 bytes".to_string())?;
+    let mut seed_bytes = fs::read(seed_path).map_err(|e| format!("read seed {seed_path}: {e}"))?;
+    let mut seed = Zeroizing::new([0u8; 32]);
+    if seed_bytes.len() != 32 {
+        seed_bytes.zeroize();
+        return Err("OTA seed file must be exactly 32 bytes".to_string());
+    }
+    seed.copy_from_slice(&seed_bytes);
+    seed_bytes.zeroize();
     let board_id = parse_u32_auto(board_arg)?;
     let sec_ver = parse_u32_auto(sec_arg)?;
     let image = fs::read(image_path).map_err(|e| format!("read image {image_path}: {e}"))?;
@@ -799,7 +893,7 @@ fn ota_sign(rest: &[String]) -> Result<(), String> {
     let digest = blake2s_256(&image);
 
     let authority =
-        NodeIdentity::from_seeds(seed, [0x4B; 32]).map_err(|e| format!("invalid seed: {e:?}"))?;
+        NodeIdentity::from_seeds(*seed, [0x4B; 32]).map_err(|e| format!("invalid seed: {e:?}"))?;
     let manifest = OtaManifest {
         target_board_id: board_id,
         firmware_version: fw_ver,
@@ -866,9 +960,9 @@ fn connect_with_boot_retry<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
     client_key: [u8; 32],
-    auto_confirm: bool,
+    pinned_radio_pub: Option<[u8; 32]>,
 ) -> Result<(CompanionSession, bool), String> {
-    if let Ok(res) = establish_noise_xx(reader, writer, client_key, auto_confirm) {
+    if let Ok(res) = establish_noise_xx(reader, writer, client_key, pinned_radio_pub) {
         return Ok(res);
     }
     // USB-UART bridges (e.g. CH343 on T-Display-P4) pulse DTR/RTS on open;
@@ -879,35 +973,33 @@ fn connect_with_boot_retry<R: BufRead, W: Write>(
         drain.clear();
     }
     write!(writer, "\r\n").and_then(|()| writer.flush()).ok();
-    establish_noise_xx(reader, writer, client_key, auto_confirm)
+    establish_noise_xx(reader, writer, client_key, pinned_radio_pub)
 }
 
-fn authorize_sas_interactive<R: BufRead, W: Write>(
+fn await_physical_pairing<R: BufRead>(
     reader: &mut R,
-    writer: &mut W,
     sess: &mut CompanionSession,
 ) -> Result<(), String> {
-    print!(
-        "Confirm 6-digit SAS {:06} matches device display [y/N]: ",
+    println!(
+        "[kestrel-cli] Verify 6-digit SAS {:06} matches the device screen, then confirm physically on the radio...",
         sess.sas_code()
     );
     let _ = io::stdout().flush();
-    let mut answer = String::new();
-    io::stdin()
-        .read_line(&mut answer)
-        .map_err(|e| format!("stdin read failed: {e}"))?;
-    if !answer.trim().eq_ignore_ascii_case("y") {
-        return Err("pairing aborted by user".to_string());
+    for _ in 0..30 {
+        match read_ks_line(reader) {
+            Ok(resp) if resp == "AUTH_OK" => {
+                sess.set_authorized(true);
+                return Ok(());
+            }
+            Ok(resp) if resp.starts_with("ERR ") => {
+                return Err(format!("pairing rejected by device: {resp}"));
+            }
+            Ok(_) => {}
+            Err(e) if e.starts_with("timeout") => {}
+            Err(e) => return Err(e),
+        }
     }
-    writeln!(writer, "@KS AUTH {:06}", sess.sas_code())
-        .and_then(|()| writer.flush())
-        .map_err(|e| format!("write AUTH failed: {e}"))?;
-    let auth_resp = read_ks_line(reader)?;
-    if auth_resp != "AUTH_OK" {
-        return Err(format!("pairing rejected: {auth_resp}"));
-    }
-    sess.set_authorized(true);
-    Ok(())
+    Err("timed out waiting for physical on-device SAS confirmation".to_string())
 }
 
 const WEB_INDEX_HTML: &str = include_str!("../../../web/index.html");
@@ -926,13 +1018,30 @@ fn web_asset_for_path(path: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
+const WEB_SECURITY_HEADERS: &str = "\
+Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'\r\n\
+X-Frame-Options: DENY\r\n\
+X-Content-Type-Options: nosniff\r\n\
+Referrer-Policy: no-referrer\r\n";
+
+fn is_allowed_host_header(host: &str, bind: &str, port: u16) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    let p = port.to_string();
+    let allowed_loopback = h == format!("127.0.0.1:{p}")
+        || h == format!("localhost:{p}")
+        || h == format!("[::1]:{p}");
+    let allowed_bind = h == format!("{}:{p}", bind.to_ascii_lowercase());
+    let allowed_port80 = port == 80 && (h == "127.0.0.1" || h == "localhost" || h == "[::1]");
+    allowed_loopback || allowed_bind || allowed_port80
+}
+
 fn run_web_server(args: &[String]) -> Result<(), String> {
     let mut bind = "127.0.0.1".to_string();
     let mut port: u16 = 8080;
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
         match arg.as_str() {
-            "--bind" => {
+            "--bind" | "--host" => {
                 if let Some(v) = args.get(i + 1) {
                     bind.clone_from(v);
                 }
@@ -957,32 +1066,72 @@ fn run_web_server(args: &[String]) -> Result<(), String> {
             continue;
         };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        let mut req_buf = [0u8; 2048];
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let mut req_buf = [0u8; 4096];
         let n = stream.read(&mut req_buf).unwrap_or(0);
         if n == 0 {
             continue;
         }
         let req_str = String::from_utf8_lossy(req_buf.get(..n).unwrap_or(&[]));
-        let req_path = req_str
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .unwrap_or("/");
-        if let Some((ctype, body)) = web_asset_for_path(req_path) {
+        let mut lines = req_str.lines();
+        let req_line = lines.next().unwrap_or("");
+        let mut req_parts = req_line.split_whitespace();
+        let method = req_parts.next().unwrap_or("");
+        let req_path = req_parts.next().unwrap_or("/");
+
+        // Security (KST-20): enforce GET/HEAD only.
+        if method != "GET" && method != "HEAD" {
+            let body = "405 Method Not Allowed\n";
             let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD\r\n{WEB_SECURITY_HEADERS}Content-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
             let _ = stream.write_all(header.as_bytes());
             let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+            continue;
+        }
+
+        // Security (KST-20): reject DNS-rebinding Host headers.
+        let host_hdr = lines
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("host").then_some(v.trim())
+            })
+            .unwrap_or("");
+        if !is_allowed_host_header(host_hdr, &bind, port) {
+            let body = "403 Forbidden (invalid Host header)\n";
+            let header = format!(
+                "HTTP/1.1 403 Forbidden\r\n{WEB_SECURITY_HEADERS}Content-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            if method != "HEAD" {
+                let _ = stream.write_all(body.as_bytes());
+            }
+            let _ = stream.flush();
+            continue;
+        }
+
+        if let Some((ctype, body)) = web_asset_for_path(req_path) {
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\n{WEB_SECURITY_HEADERS}Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            if method != "HEAD" {
+                let _ = stream.write_all(body.as_bytes());
+            }
         } else {
             let not_found = "404 Not Found\n";
             let header = format!(
-                "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\n{WEB_SECURITY_HEADERS}Content-Length: {}\r\nConnection: close\r\n\r\n",
                 not_found.len()
             );
             let _ = stream.write_all(header.as_bytes());
-            let _ = stream.write_all(not_found.as_bytes());
+            if method != "HEAD" {
+                let _ = stream.write_all(not_found.as_bytes());
+            }
         }
         let _ = stream.flush();
     }
@@ -992,8 +1141,7 @@ fn run_web_server(args: &[String]) -> Result<(), String> {
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut port: Option<String> = None;
-    let mut key_path = default_key_path();
-    let mut auto_yes = false;
+    let mut key_path: Option<PathBuf> = None;
     let mut idx = 0usize;
 
     while let Some(arg) = args.get(idx) {
@@ -1004,12 +1152,12 @@ fn run() -> Result<(), String> {
             }
             "--key" => {
                 if let Some(p) = args.get(idx + 1) {
-                    key_path = PathBuf::from(p);
+                    key_path = Some(PathBuf::from(p));
                 }
                 idx += 2;
             }
             "--yes" => {
-                auto_yes = true;
+                // Retained for CLI flag compatibility; pairing still requires physical on-device approval (KST-02).
                 idx += 1;
             }
             _ => break,
@@ -1044,7 +1192,13 @@ fn run() -> Result<(), String> {
         return Err("missing command".to_string());
     };
 
-    let client_key = load_or_create_client_key(&key_path)?;
+    let resolved_key_path = match key_path {
+        Some(p) => p,
+        None => default_key_path()?,
+    };
+    let client_key = load_or_create_client_key(&resolved_key_path)?;
+    let radios_path = known_radios_path(&resolved_key_path);
+    let pinned_radio_pub = lookup_pinned_radio(&radios_path, &port_path)?;
     let port_file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1062,12 +1216,8 @@ fn run() -> Result<(), String> {
         .and_then(|()| write_file.flush())
         .ok();
 
-    let (mut sess, was_bonded) = connect_with_boot_retry(
-        &mut reader,
-        &mut write_file,
-        client_key,
-        auto_yes || subcmd == "pair",
-    )?;
+    let (mut sess, was_bonded) =
+        connect_with_boot_retry(&mut reader, &mut write_file, *client_key, pinned_radio_pub)?;
     println!(
         "[kestrel-cli] Noise_XX session UP | sas={:06} | bonded={} | node_static={}...",
         sess.sas_code(),
@@ -1076,7 +1226,8 @@ fn run() -> Result<(), String> {
     );
 
     if !sess.is_authorized() {
-        authorize_sas_interactive(&mut reader, &mut write_file, &mut sess)?;
+        await_physical_pairing(&mut reader, &mut sess)?;
+        save_pinned_radio(&radios_path, &port_path, sess.remote_static_pub())?;
     }
 
     if subcmd == "chat" {
@@ -1354,5 +1505,26 @@ mod tests {
         assert!(web_asset_for_path("/kestrel-proto.js").is_some());
         assert!(web_asset_for_path("/app.js").is_some());
         assert!(web_asset_for_path("/nonexistent").is_none());
+    }
+
+    #[test]
+    fn web_host_header_blocks_dns_rebinding_and_allows_loopback() {
+        assert!(is_allowed_host_header("127.0.0.1:8765", "127.0.0.1", 8765));
+        assert!(is_allowed_host_header("localhost:8765", "127.0.0.1", 8765));
+        assert!(is_allowed_host_header("[::1]:8765", "127.0.0.1", 8765));
+        assert!(!is_allowed_host_header("evil.example:8765", "127.0.0.1", 8765));
+        assert!(!is_allowed_host_header("127.0.0.1.evil.example:8765", "127.0.0.1", 8765));
+        assert!(!is_allowed_host_header("", "127.0.0.1", 8765));
+    }
+
+    #[test]
+    fn known_radios_pin_store_round_trip() {
+        let p = std::env::temp_dir().join(format!("kestrel_known_radios_{}.txt", std::process::id()));
+        let _ = fs::remove_file(&p);
+        let pub_a = [0xA5u8; 32];
+        assert_eq!(lookup_pinned_radio(&p, "/dev/ttyACM0"), Ok(None));
+        assert!(save_pinned_radio(&p, "/dev/ttyACM0", &pub_a).is_ok());
+        assert_eq!(lookup_pinned_radio(&p, "/dev/ttyACM0"), Ok(Some(pub_a)));
+        let _ = fs::remove_file(&p);
     }
 }

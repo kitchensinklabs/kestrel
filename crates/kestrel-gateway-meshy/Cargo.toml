@@ -11,6 +11,7 @@ description = "Optional RFC-0006 multi-protocol gateway adapter bridging meshy (
 
 [dependencies]
 kestrel-core = { version = "0.1.0", path = "../kestrel-core" }
+zeroize = "1.8"
 
 [lints]
 workspace = true

@@ -11,6 +11,8 @@ description = "Kestrel v1 bare-metal Rust firmware for LilyGO T-Echo and T-Echo 
 default = ["techo"]
 techo = []
 techo-lite = []
+bench-dev = ["kestrel-bench-app/insecure-bench-group", "kestrel-bench-app/debug-plaintext-cli"]
+dev-1200-dfu = []
 
 [dependencies]
 cortex-m = { version = "0.7", features = ["critical-section-single-core"] }

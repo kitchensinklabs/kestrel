@@ -14,6 +14,7 @@ use std::time::Instant;
 
 use kestrel_core::storage::{kenc_open, kenc_seal, KENC_OVERHEAD};
 use kestrel_hal::{CryptoRng, MonotonicClock, RngError, SecureStorage, StorageError};
+use zeroize::Zeroize;
 
 /// Fail-closed OS CSPRNG (`RFC-0005 §1.1`).
 #[derive(Debug, Default)]
@@ -64,6 +65,11 @@ impl KencFileStorage {
     /// Open or create an encrypted storage directory under `dir` using `dek`.
     pub fn open(dir: &Path, dek: [u8; 32]) -> Result<Self, StorageError> {
         fs::create_dir_all(dir).map_err(|_| StorageError::Io)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
         Ok(Self {
             dir: dir.to_path_buf(),
             dek,
@@ -121,6 +127,16 @@ impl SecureStorage for KencFileStorage {
         f.sync_all().map_err(|_| StorageError::Io)?;
         drop(f);
         fs::rename(&tmp, &path).map_err(|_| StorageError::Io)?;
+        // Durability (KST-23): fsync parent directory so atomic rename survives power loss.
+        if let Ok(dir_f) = File::open(&self.dir) {
+            let _ = dir_f.sync_all();
+        }
         Ok(())
+    }
+}
+
+impl Drop for KencFileStorage {
+    fn drop(&mut self) {
+        self.dek.zeroize();
     }
 }

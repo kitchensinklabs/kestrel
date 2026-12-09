@@ -13,6 +13,7 @@ tdeck = []
 t3s3 = []
 xiao-s3 = []
 t5s3-pro = []
+bench-dev = ["kestrel-bench-app/insecure-bench-group", "kestrel-bench-app/debug-plaintext-cli"]
 
 [dependencies]
 esp-hal = { version = "1.2", features = ["esp32s3", "unstable"] }

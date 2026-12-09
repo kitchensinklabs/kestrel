@@ -362,7 +362,13 @@ impl BleChunkReassembler {
             self.reset();
             return Err(BleFrameError::InvalidFlags);
         }
-        let chan = BleChannel::from_bits((flags >> CHUNK_CHAN_SHIFT) & CHUNK_CHAN_MASK)?;
+        let chan = match BleChannel::from_bits((flags >> CHUNK_CHAN_SHIFT) & CHUNK_CHAN_MASK) {
+            Ok(c) => c,
+            Err(e) => {
+                self.reset();
+                return Err(e);
+            }
+        };
         let is_start = (flags & CHUNK_FLAG_START) != 0;
         let is_end = (flags & CHUNK_FLAG_END) != 0;
         let msg_seq = *chunk.get(1).ok_or(BleFrameError::InvalidLength)?;

@@ -189,15 +189,17 @@ impl<'d> Ed047Epaper<'d> {
         stv.set_high();
         ckv.set_low();
 
-        // Keep PCA9535 Port 0 IO0_0 (LORA_EN) HIGH, configure Port 1 EPD/TPS outputs LOW.
-        let _ = i2c.write(PCA9535_ADDR, &[0x02, 0x01]);
-        let _ = i2c.write(PCA9535_ADDR, &[0x06, 0xFE]);
+        // Safety first (KST-09): kill PCA9535 Port 1 EPD/TPS outputs immediately on boot,
+        // keep Port 0 IO0_0 (LORA_EN) HIGH, then wake TPS briefly to force ENABLE=0x00 and read REVID.
         let _ = i2c.write(PCA9535_ADDR, &[0x03, 0x00]);
         let _ = i2c.write(PCA9535_ADDR, &[0x07, PCA_P1_CFG]);
+        let _ = i2c.write(PCA9535_ADDR, &[0x02, 0x01]);
+        let _ = i2c.write(PCA9535_ADDR, &[0x06, 0xFE]);
 
-        // Probe TPS65185 REVID with WAKEUP temporarily HIGH, then sleep cleanly.
+        // Probe TPS65185 REVID with WAKEUP temporarily HIGH, ensure ENABLE=0x00, then sleep cleanly.
         let _ = i2c.write(PCA9535_ADDR, &[0x03, BIT_TPS_WAKEUP]);
         delay.delay_millis(5);
+        let _ = i2c.write(TPS65185_ADDR, &[0x01, 0x00]);
         let mut rev = [0u8; 1];
         let tps_rev = if i2c.write_read(TPS65185_ADDR, &[0x10], &mut rev).is_ok() {
             rev[0]
@@ -271,10 +273,16 @@ impl<'d> Ed047Epaper<'d> {
             }
         }
 
-        // 5. Enable source/gate output drivers (EP_OE + EP_MODE)
+        if !ok {
+            // Hardware safety (KST-09): never assert EP_OE/EP_MODE or scan glass when HV rails failed PG.
+            self.power_off();
+            return false;
+        }
+
+        // 5. Enable source/gate output drivers (EP_OE + EP_MODE) only after PG is verified
         self.set_p1(BIT_TPS_WAKEUP | BIT_TPS_PWRUP | BIT_VCOM_CTRL | BIT_EP_OE | BIT_EP_MODE);
         self.delay.delay_millis(1);
-        ok
+        true
     }
 
     fn power_off(&mut self) {
@@ -409,7 +417,10 @@ impl<'d> Ed047Epaper<'d> {
 
     fn flush_panel(&mut self) {
         let t0 = Instant::now();
-        let _pg_ok = self.power_on();
+        if !self.power_on() {
+            // Rails did not reach Power Good; power_on() already powered rails off.
+            return;
+        }
 
         // Crisp full monochrome waveform: dark clear -> bright white clear -> target write -> neutral
         for _ in 0..6 {
@@ -860,5 +871,12 @@ impl DisplaySink for Ed047Epaper<'_> {
             flush_chunk(&raw_chunk[..raw_len], &mut b64_line, emit);
         }
         emit("[KESTREL FB_END]\r\n");
+    }
+}
+
+impl Drop for Ed047Epaper<'_> {
+    fn drop(&mut self) {
+        // Hardware safety (KST-09): always discharge TPS65185 HV rails on drop.
+        self.power_off();
     }
 }

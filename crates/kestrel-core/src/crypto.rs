@@ -708,18 +708,63 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
         }
     }
 
-    fn check_duplicate_keys(
+    fn check_duplicate_keys_for_observe(
         &self,
         node_id: [u8; 8],
         ed_pub: &[u8; 32],
         x_pub: &[u8; 32],
     ) -> Result<(), KeyStoreError> {
-        for slot in self.pinned.iter().chain(self.observed.iter()).flatten() {
+        // Security (KST-07):
+        // - Always enforce both `ed_pub` and `x_pub` uniqueness against Pinned peers.
+        // - Against Observed peers, enforce `ed_pub` uniqueness (which is self-certifying via NodeId)
+        //   but do NOT let an unauthenticated `x_pub` claim in Observed permanently DoS a victim peer.
+        for slot in self.pinned.iter().flatten() {
+            if slot.node_id != node_id && (slot.ed_pub == *ed_pub || slot.x_pub == *x_pub) {
+                return Err(KeyStoreError::DuplicatePublicKey);
+            }
+        }
+        for slot in self.observed.iter().flatten() {
+            if slot.node_id != node_id && slot.ed_pub == *ed_pub {
+                return Err(KeyStoreError::DuplicatePublicKey);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_duplicate_pinned_keys(
+        &self,
+        node_id: [u8; 8],
+        ed_pub: &[u8; 32],
+        x_pub: &[u8; 32],
+    ) -> Result<(), KeyStoreError> {
+        for slot in self.pinned.iter().flatten() {
             if slot.node_id != node_id && (slot.ed_pub == *ed_pub || slot.x_pub == *x_pub) {
                 return Err(KeyStoreError::DuplicatePublicKey);
             }
         }
         Ok(())
+    }
+
+    fn evict_observed_conflicting_keys(&mut self, node_id: [u8; 8], ed_pub: &[u8; 32], x_pub: &[u8; 32]) {
+        let mut i = 0usize;
+        while i < self.observed_len {
+            let conflict = matches!(
+                self.observed.get(i),
+                Some(Some(rec))
+                    if rec.node_id != node_id && (rec.ed_pub == *ed_pub || rec.x_pub == *x_pub)
+            );
+            if conflict {
+                if let Some(slice) = self.observed.get_mut(..self.observed_len) {
+                    slice.copy_within(i + 1.., i);
+                }
+                self.observed_len = self.observed_len.saturating_sub(1);
+                if let Some(tail) = self.observed.get_mut(self.observed_len) {
+                    *tail = None;
+                }
+            } else {
+                i += 1;
+            }
+        }
     }
 
     /// Explicitly pin a peer (out-of-band / QR / SAS verified). Non-evictable.
@@ -749,7 +794,7 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
         if is_low_order_x25519(&x_pub) {
             return Err(KeyStoreError::WeakX25519Key);
         }
-        self.check_duplicate_keys(node_id, &ed_pub, &x_pub)?;
+        self.check_duplicate_pinned_keys(node_id, &ed_pub, &x_pub)?;
 
         for slot in self.pinned.iter_mut().flatten() {
             if slot.node_id == node_id {
@@ -766,6 +811,12 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
             }
         }
 
+        // Security (KST-07): verify free pinned capacity BEFORE mutating `observed` so a full
+        // pinned partition never drops an existing observed peer.
+        let Some(free_idx) = self.pinned.iter().position(Option::is_none) else {
+            return Err(KeyStoreError::PinnedStoreFull);
+        };
+
         // Preserve observed epoch/seq if upgrading an already-observed peer.
         let (ep, seq) = self
             .get(&node_id)
@@ -777,21 +828,20 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
                 }
             });
 
-        // Remove from observed if present
+        // Evict any unpinned observed entries holding a spoofed conflicting key, then move out of observed.
+        self.evict_observed_conflicting_keys(node_id, &ed_pub, &x_pub);
         self.remove_observed(node_id);
 
-        for slot in &mut self.pinned {
-            if slot.is_none() {
-                *slot = Some(PeerRecord {
-                    node_id,
-                    ed_pub,
-                    x_pub,
-                    pinned: true,
-                    last_beacon_epoch: ep,
-                    last_beacon_seq: seq,
-                });
-                return Ok(());
-            }
+        if let Some(slot) = self.pinned.get_mut(free_idx) {
+            *slot = Some(PeerRecord {
+                node_id,
+                ed_pub,
+                x_pub,
+                pinned: true,
+                last_beacon_epoch: ep,
+                last_beacon_seq: seq,
+            });
+            return Ok(());
         }
         Err(KeyStoreError::PinnedStoreFull)
     }
@@ -840,7 +890,7 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
     /// Record a verified beacon in `Observed` (LRU eviction within `Observed` only).
     pub fn observe_beacon(&mut self, beacon: &VerifiedBeacon<'_>) -> Result<(), KeyStoreError> {
         let nid = beacon.header.src_id;
-        self.check_duplicate_keys(nid, &beacon.ed_pub, &beacon.x_pub)?;
+        self.check_duplicate_keys_for_observe(nid, &beacon.ed_pub, &beacon.x_pub)?;
 
         // Update pinned entry freshness if already pinned
         for slot in self.pinned.iter_mut().flatten() {
@@ -963,7 +1013,7 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
         if is_low_order_x25519(&x_pub) {
             return Err(KeyStoreError::WeakX25519Key);
         }
-        self.check_duplicate_keys(node_id, &ed_pub, &x_pub)?;
+        self.check_duplicate_keys_for_observe(node_id, &ed_pub, &x_pub)?;
         if let Some(existing) = self.get(&node_id) {
             if existing.ed_pub != ed_pub || existing.x_pub != x_pub {
                 return Err(KeyStoreError::KeyConflict);

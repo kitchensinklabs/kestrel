@@ -116,33 +116,39 @@ pub fn kenc_open(
     envelope: &[u8],
     plaintext_out: &mut [u8],
 ) -> Result<usize, CryptoError> {
-    let fname = validate_filename(canonical_filename)?;
-    if envelope.len() < KENC_OVERHEAD {
-        return Err(CryptoError::TruncatedFrame);
-    }
-    if envelope.get(0..4) != Some(KENC_MAGIC.as_slice()) {
-        return Err(CryptoError::InvalidMetadata);
-    }
-    let ver = u16::from_le_bytes([
-        *envelope.get(4).ok_or(CryptoError::TruncatedFrame)?,
-        *envelope.get(5).ok_or(CryptoError::TruncatedFrame)?,
-    ]);
-    if ver != KENC_VERSION {
-        return Err(CryptoError::InvalidMetadata);
-    }
-    let mut nonce = [0u8; 12];
-    nonce.copy_from_slice(envelope.get(6..18).ok_or(CryptoError::TruncatedFrame)?);
-    let ct_and_tag = envelope
-        .get(KENC_HEADER_LEN..)
-        .ok_or(CryptoError::TruncatedFrame)?;
+    let res = (|| -> Result<usize, CryptoError> {
+        let fname = validate_filename(canonical_filename)?;
+        if envelope.len() < KENC_OVERHEAD {
+            return Err(CryptoError::TruncatedFrame);
+        }
+        if envelope.get(0..4) != Some(KENC_MAGIC.as_slice()) {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let ver = u16::from_le_bytes([
+            *envelope.get(4).ok_or(CryptoError::TruncatedFrame)?,
+            *envelope.get(5).ok_or(CryptoError::TruncatedFrame)?,
+        ]);
+        if ver != KENC_VERSION {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(envelope.get(6..18).ok_or(CryptoError::TruncatedFrame)?);
+        let ct_and_tag = envelope
+            .get(KENC_HEADER_LEN..)
+            .ok_or(CryptoError::TruncatedFrame)?;
 
-    let mut file_key = hkdf_expand_32(dek, &[b"kestrel-v1-file", fname]);
-    let mut aad_buf = [0u8; 15 + 2 + KENC_MAX_FILENAME_LEN];
-    let aad_len = build_kenc_aad(ver, fname, &mut aad_buf)?;
-    let aad = aad_buf.get(..aad_len).ok_or(CryptoError::FrameTooLarge)?;
+        let mut file_key = hkdf_expand_32(dek, &[b"kestrel-v1-file", fname]);
+        let mut aad_buf = [0u8; 15 + 2 + KENC_MAX_FILENAME_LEN];
+        let aad_len = build_kenc_aad(ver, fname, &mut aad_buf)?;
+        let aad = aad_buf.get(..aad_len).ok_or(CryptoError::FrameTooLarge)?;
 
-    let res = aead_decrypt(&file_key, &nonce, aad, ct_and_tag, plaintext_out);
-    file_key.zeroize();
+        let res = aead_decrypt(&file_key, &nonce, aad, ct_and_tag, plaintext_out);
+        file_key.zeroize();
+        res
+    })();
+    if res.is_err() {
+        plaintext_out.zeroize();
+    }
     res
 }
 

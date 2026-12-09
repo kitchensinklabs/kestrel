@@ -901,37 +901,46 @@ impl<B: Sx126xBus> PacketRadio for Sx126xRadio<B> {
         self.clear_irq_status(IRQ_ALL)?;
         self.bus.set_rf_switch(true);
 
-        // Launch TX with hardware timeout (ticks = ms * 64, capped at 24-bit max).
-        let ticks = self.hw.tx_timeout_ms.saturating_mul(64).min(0x00FF_FFFF);
-        let mut tx_cmd = [
-            CMD_SET_TX,
-            ((ticks >> 16) & 0xFF) as u8,
-            ((ticks >> 8) & 0xFF) as u8,
-            (ticks & 0xFF) as u8,
-        ];
-        self.transfer(&mut tx_cmd)?;
+        // Security/Reliability (KST-22): ensure RF switch is ALWAYS returned to RX and continuous
+        // RX is restored even if an SPI or DIO1 error occurs mid-TX.
+        let tx_res = (|| -> Result<bool, RadioError> {
+            // Launch TX with hardware timeout (ticks = ms * 64, capped at 24-bit max).
+            let ticks = self.hw.tx_timeout_ms.saturating_mul(64).min(0x00FF_FFFF);
+            let mut tx_cmd = [
+                CMD_SET_TX,
+                ((ticks >> 16) & 0xFF) as u8,
+                ((ticks >> 8) & 0xFF) as u8,
+                (ticks & 0xFF) as u8,
+            ];
+            self.transfer(&mut tx_cmd)?;
 
-        // Poll until TxDone or Timeout.
-        let mut tx_ok = false;
-        let max_polls = self.hw.tx_timeout_ms.max(100);
-        for _ in 0..max_polls {
-            if self.bus.is_dio1_high()? {
-                let irq = self.get_irq_status()?;
-                self.clear_irq_status(irq)?;
-                if (irq & IRQ_TX_DONE) != 0 {
-                    tx_ok = true;
-                    break;
+            // Poll until TxDone or Timeout.
+            let mut tx_ok = false;
+            let max_polls = self.hw.tx_timeout_ms.max(100);
+            for _ in 0..max_polls {
+                if self.bus.is_dio1_high()? {
+                    let irq = self.get_irq_status()?;
+                    self.clear_irq_status(irq)?;
+                    if (irq & IRQ_TX_DONE) != 0 {
+                        tx_ok = true;
+                        break;
+                    }
+                    if (irq & IRQ_TIMEOUT) != 0 {
+                        break;
+                    }
                 }
-                if (irq & IRQ_TIMEOUT) != 0 {
-                    break;
-                }
+                self.bus.delay_ms(1);
             }
-            self.bus.delay_ms(1);
-        }
+            Ok(tx_ok)
+        })();
 
-        // Always restore continuous RX regardless of TX outcome.
-        self.enter_continuous_rx()?;
+        // Always drop TX RF switch and restore continuous RX regardless of TX outcome or SPI error.
+        self.bus.set_rf_switch(false);
+        let rx_restore = self.enter_continuous_rx();
         self.watchdog.reset_transient();
+
+        let tx_ok = tx_res?;
+        rx_restore?;
 
         if tx_ok {
             self.tx_count = self.tx_count.saturating_add(1);

@@ -24,6 +24,22 @@ use kestrel_core::ota::{verify_ota_image, verify_ota_manifest, OtaManifest};
 use kestrel_core::piconet::{PiconetInfoRecord, KS_BLE_PROTO_VERSION, PICONET_INFO_LEN};
 use kestrel_core::storage::{kenc_open, kenc_seal};
 use kestrel_core::wire::{FrameHeader, LORA_MAX_FRAME_LEN};
+use zeroize::Zeroizing;
+
+/// Upper bound on any FFI buffer length accepted into Rust slices (`KST-19`).
+const MAX_FFI_BUF_LEN: usize = 64 * 1024 * 1024;
+
+/// Return true if two `[ptr, ptr + len)` byte spans overlap (prevents `&[u8]` / `&mut [u8]` UB).
+fn ranges_overlap(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> bool {
+    if a_len == 0 || b_len == 0 {
+        return false;
+    }
+    let a_start = a as usize;
+    let b_start = b as usize;
+    let a_end = a_start.saturating_add(a_len);
+    let b_end = b_start.saturating_add(b_len);
+    a_start < b_end && b_start < a_end
+}
 
 /// FFI status code: operation succeeded.
 pub const KESTREL_OK: i32 = 0;
@@ -73,7 +89,7 @@ pub unsafe extern "C" fn kestrel_validate_header(frame: *const u8, len: usize) -
 /// If `buf` is non-null, it must point to a readable buffer of at least `len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn kestrel_validate_cbor(buf: *const u8, len: usize) -> i32 {
-    if buf.is_null() || len == 0 {
+    if buf.is_null() || len == 0 || len > MAX_FFI_BUF_LEN {
         return KESTREL_ERR_NULL_OR_LEN;
     }
     // SAFETY: Caller guarantees `buf` is valid for `len` bytes; null/length checked above.
@@ -123,7 +139,7 @@ pub unsafe extern "C" fn kestrel_build_beacon(
     meta: *const u8,
     meta_len: usize,
     hop_start: u8,
-    ok_to_bridge: bool,
+    ok_to_bridge: u8,
     out: *mut u8,
     out_cap: usize,
     out_len: *mut usize,
@@ -132,14 +148,19 @@ pub unsafe extern "C" fn kestrel_build_beacon(
         || x_seed.is_null()
         || out.is_null()
         || out_len.is_null()
+        || meta_len > MAX_FFI_BUF_LEN
+        || out_cap > MAX_FFI_BUF_LEN
         || (meta_len > 0 && meta.is_null())
+        || ranges_overlap(ed_seed, 32, out, out_cap)
+        || ranges_overlap(x_seed, 32, out, out_cap)
+        || ranges_overlap(meta, meta_len, out, out_cap)
     {
         return KESTREL_ERR_NULL_OR_LEN;
     }
-    // SAFETY: Pointers checked non-null; lengths verified by caller contract.
-    let mut ed_arr = [0u8; 32];
+    // SAFETY: Pointers checked non-null, bounded, and non-overlapping above.
+    let mut ed_arr = Zeroizing::new([0u8; 32]);
     ed_arr.copy_from_slice(unsafe { slice::from_raw_parts(ed_seed, 32) });
-    let mut x_arr = [0u8; 32];
+    let mut x_arr = Zeroizing::new([0u8; 32]);
     x_arr.copy_from_slice(unsafe { slice::from_raw_parts(x_seed, 32) });
     let meta_slice = if meta_len == 0 {
         &[]
@@ -148,10 +169,17 @@ pub unsafe extern "C" fn kestrel_build_beacon(
     };
     let out_slice = unsafe { slice::from_raw_parts_mut(out, out_cap) };
 
-    let Ok(identity) = NodeIdentity::from_seeds(ed_arr, x_arr) else {
+    let Ok(identity) = NodeIdentity::from_seeds(*ed_arr, *x_arr) else {
         return KESTREL_ERR_CRYPTO;
     };
-    match identity.build_beacon(epoch, seq, meta_slice, hop_start, ok_to_bridge, out_slice) {
+    match identity.build_beacon(
+        epoch,
+        seq,
+        meta_slice,
+        hop_start,
+        ok_to_bridge != 0,
+        out_slice,
+    ) {
         Ok(written) => {
             // SAFETY: `out_len` checked non-null above.
             unsafe { *out_len = written };
@@ -222,12 +250,19 @@ pub unsafe extern "C" fn kestrel_kenc_seal(
         || nonce.is_null()
         || out.is_null()
         || out_len.is_null()
+        || filename_len > MAX_FFI_BUF_LEN
+        || pt_len > MAX_FFI_BUF_LEN
+        || out_cap > MAX_FFI_BUF_LEN
         || (pt_len > 0 && pt.is_null())
+        || ranges_overlap(dek, 32, out, out_cap)
+        || ranges_overlap(filename, filename_len, out, out_cap)
+        || ranges_overlap(nonce, 12, out, out_cap)
+        || ranges_overlap(pt, pt_len, out, out_cap)
     {
         return KESTREL_ERR_NULL_OR_LEN;
     }
-    // SAFETY: All non-null pointers and lengths checked above.
-    let mut dek_arr = [0u8; 32];
+    // SAFETY: All non-null pointers checked bounded and non-overlapping above.
+    let mut dek_arr = Zeroizing::new([0u8; 32]);
     dek_arr.copy_from_slice(unsafe { slice::from_raw_parts(dek, 32) });
     let mut nonce_arr = [0u8; 12];
     nonce_arr.copy_from_slice(unsafe { slice::from_raw_parts(nonce, 12) });
@@ -273,11 +308,17 @@ pub unsafe extern "C" fn kestrel_kenc_open(
         || envelope.is_null()
         || out.is_null()
         || out_len.is_null()
+        || filename_len > MAX_FFI_BUF_LEN
+        || env_len > MAX_FFI_BUF_LEN
+        || out_cap > MAX_FFI_BUF_LEN
+        || ranges_overlap(dek, 32, out, out_cap)
+        || ranges_overlap(filename, filename_len, out, out_cap)
+        || ranges_overlap(envelope, env_len, out, out_cap)
     {
         return KESTREL_ERR_NULL_OR_LEN;
     }
-    // SAFETY: All non-null pointers checked above.
-    let mut dek_arr = [0u8; 32];
+    // SAFETY: All non-null pointers checked bounded and non-overlapping above.
+    let mut dek_arr = Zeroizing::new([0u8; 32]);
     dek_arr.copy_from_slice(unsafe { slice::from_raw_parts(dek, 32) });
     let fname_bytes = unsafe { slice::from_raw_parts(filename, filename_len) };
     let Ok(fname_str) = str::from_utf8(fname_bytes) else {

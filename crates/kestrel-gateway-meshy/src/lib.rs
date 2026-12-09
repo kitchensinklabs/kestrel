@@ -254,7 +254,11 @@ impl MultiProtocolBridge {
         }
         let mut origin_label = [0u8; MAX_ORIGIN_LABEL_LEN];
         let lbl_bytes = src_label.as_bytes();
-        let lbl_len = lbl_bytes.len().min(MAX_ORIGIN_LABEL_LEN);
+        let mut lbl_len = lbl_bytes.len().min(MAX_ORIGIN_LABEL_LEN);
+        // Security (KST-18): truncate on valid UTF-8 codepoint boundary.
+        while lbl_len > 0 && !src_label.is_char_boundary(lbl_len) {
+            lbl_len -= 1;
+        }
         if let (Some(slot), Some(src)) = (origin_label.get_mut(..lbl_len), lbl_bytes.get(..lbl_len))
         {
             slot.copy_from_slice(src);
@@ -708,7 +712,7 @@ mod ffi {
 
     /// Live MeshCore-compatible channel gateway adapter backed by `meshy::meshcore`.
     pub struct MeshyMeshCoreAdapter {
-        psk: Vec<u8>,
+        psk: zeroize::Zeroizing<Vec<u8>>,
         net_tag: String,
         tx_timestamp: u32,
     }
@@ -725,7 +729,7 @@ mod ffi {
                 return Err(GatewayAdapterError::DecodeFailed(-4));
             }
             Ok(Self {
-                psk: psk.to_vec(),
+                psk: zeroize::Zeroizing::new(psk.to_vec()),
                 net_tag: net_tag.to_string(),
                 tx_timestamp: start_timestamp,
             })

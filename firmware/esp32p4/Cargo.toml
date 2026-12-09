@@ -7,6 +7,10 @@ edition = "2021"
 license = "Apache-2.0 OR MIT"
 description = "Kestrel v1 bare-metal Rust firmware for LilyGO T-Display-P4 V1 (ESP32-P4 + SX1262)"
 
+[features]
+default = []
+bench-dev = ["kestrel-bench-app/insecure-bench-group", "kestrel-bench-app/debug-plaintext-cli"]
+
 [dependencies]
 esp-hal = { version = "1.2", features = ["esp32p4", "unstable"] }
 esp-storage = { version = "0.10", features = ["esp32p4"] }

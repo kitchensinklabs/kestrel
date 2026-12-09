@@ -1721,3 +1721,174 @@ fn phase15_kenc_persisted_admin_allowlist_and_monotonic_ota_floor() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn adversarial_audit_security_regressions() {
+    use kestrel_core::crypto::{KeyStore, KeyStoreError};
+    use kestrel_core::gateway::{
+        net_family, GatewayDir, GatewayEnvelope, GatewayError, GatewayPayloadKind, TrustTier,
+        MAX_GATEWAY_PAYLOAD_LEN, MAX_NET_TAG_LEN, MAX_ORIGIN_ADDR_LEN, MAX_ORIGIN_LABEL_LEN,
+        MAX_ORIGIN_MSG_ID_LEN,
+    };
+    use kestrel_core::routing::{HandshakeRateLimiter, NodeRole};
+    use kestrel_core::wire::{FrameHeader, FrameType};
+    use kestrel_node::bridge::{BridgeError, OpaqueBridge};
+    use kestrel_node::{DropReason, KestrelNode, RxEvent};
+
+    // KST-01: Gateway net tags reject HTML/XSS metacharacters while accepting [A-Za-z0-9._-]
+    let mut bad_tag = [0u8; MAX_NET_TAG_LEN];
+    bad_tag[..11].copy_from_slice(b"<img/src=x>");
+    let mut good_tag = [0u8; MAX_NET_TAG_LEN];
+    good_tag[..12].copy_from_slice(b"LORA-PSK_0.1");
+    let mut env = GatewayEnvelope {
+        dir: GatewayDir::InboundFromExternal,
+        src_net_family: net_family::EXT_LORA_PSK,
+        src_net_tag: bad_tag,
+        src_net_tag_len: 11,
+        dst_net_family: net_family::KESTREL,
+        dst_net_tag: good_tag,
+        dst_net_tag_len: 12,
+        trust_tier: TrustTier::ExternalSharedSecret,
+        origin_addr: [1u8; MAX_ORIGIN_ADDR_LEN],
+        origin_addr_len: 4,
+        origin_label: [b'A'; MAX_ORIGIN_LABEL_LEN],
+        origin_label_len: 4,
+        origin_msg_id: [2u8; MAX_ORIGIN_MSG_ID_LEN],
+        origin_msg_id_len: 4,
+        payload_kind: GatewayPayloadKind::Text,
+        payload: [b'h'; MAX_GATEWAY_PAYLOAD_LEN],
+        payload_len: 2,
+        ext_rssi_dbm: None,
+        ext_snr_tenths: None,
+        bridge_hops: 0,
+        transit_mask: 0,
+    };
+    assert_eq!(env.validate(), Err(GatewayError::InvalidNetTag));
+    env.src_net_tag = good_tag;
+    env.src_net_tag_len = 12;
+    assert!(env.validate().is_ok());
+
+    // KST-05: Forged BEACON_IDENTITY must NOT be relayed or bridge-uplinked!
+    let alice_id = make_id("audit-alice");
+    let router_id = make_id("audit-router");
+    let mut alice = KestrelNode::<8, 4, 2>::new(alice_id, NodeRole::Client, 1, 1000).unwrap();
+    let mut router =
+        KestrelNode::<8, 4, 2>::new(router_id, NodeRole::RouterBackbone, 1, 1000).unwrap();
+    router.set_bridge_uplink_enabled(true);
+    let mut frame = [0u8; 255];
+    let n = alice.send_beacon(&[], 3, true, &mut frame).unwrap();
+    frame[n - 1] ^= 0x55; // corrupt Ed25519 signature
+    let mut pt = [0u8; 255];
+    let mut ack = [0u8; 255];
+    let mut rly = [0u8; 255];
+    let rep = router.on_rx_frame(&frame[..n], 8.0, 1_000, &mut pt, &mut ack, &mut rly);
+    assert_eq!(rep.event, RxEvent::Dropped(DropReason::AuthFailed));
+    assert_eq!(rep.relay_len, 0);
+    assert!(!rep.bridge_uplink_allowed);
+
+    // KST-07: Spoofed x_pub in Observed cannot block victim observation or pinning;
+    // full pinned partition must not drop an existing observed peer!
+    let mut ks = KeyStore::<1, 4>::new();
+    let victim_id = make_id("audit-victim");
+    let sybil_id = make_id("audit-sybil");
+    let other_id = make_id("audit-other");
+    // Sybil claims victim's x_pub in Observed
+    ks.restore_observed(*sybil_id.node_id(), *sybil_id.ed_pub(), *victim_id.x_pub(), 1, 1)
+        .unwrap();
+    // Victim's real beacon MUST still be observable and pinnable!
+    let mut v_node = KestrelNode::<4, 2, 1>::new(
+        NodeIdentity::from_seeds(
+            *make_id("audit-victim-copy").ed_pub(),
+            [0x31; 32],
+        )
+        .unwrap(),
+        NodeRole::Client,
+        1,
+        1000,
+    )
+    .unwrap();
+    let _ = &mut v_node;
+    ks.pin_peer(*victim_id.node_id(), *victim_id.ed_pub(), *victim_id.x_pub())
+        .unwrap();
+    assert!(ks.get(victim_id.node_id()).is_some_and(|r| r.pinned));
+    assert!(ks.get(sybil_id.node_id()).is_none()); // conflicting observed sybil evicted!
+    // Pinned partition is now full (1/1); attempting to pin `other` must fail WITHOUT dropping `other` from observed!
+    ks.restore_observed(*other_id.node_id(), *other_id.ed_pub(), *other_id.x_pub(), 1, 2)
+        .unwrap();
+    assert_eq!(
+        ks.pin_peer(*other_id.node_id(), *other_id.ed_pub(), *other_id.x_pub()),
+        Err(KeyStoreError::PinnedStoreFull)
+    );
+    assert!(ks.get(other_id.node_id()).is_some()); // still preserved in Observed!
+
+    // KST-16: Transactional NoiseHandshake::read_msg1 and try_read_msg2 survive forged packets!
+    let init_id = make_id("audit-hs-i");
+    let resp_id = make_id("audit-hs-r");
+    let mut hs_i = NoiseHandshake::new(
+        &init_id,
+        *resp_id.node_id(),
+        *resp_id.ed_pub(),
+        *resp_id.x_pub(),
+        true,
+        [0x51; 32],
+        None,
+    )
+    .unwrap();
+    let mut hs_r = NoiseHandshake::new(
+        &resp_id,
+        *init_id.node_id(),
+        *init_id.ed_pub(),
+        *init_id.x_pub(),
+        false,
+        [0x52; 32],
+        None,
+    )
+    .unwrap();
+    let mut m1 = [0u8; 128];
+    let m1_len = hs_i.write_msg1(&[], &mut m1).unwrap();
+    let mut bad_m1 = m1;
+    bad_m1[m1_len - 1] ^= 0xFF;
+    let mut hs_pt = [0u8; 64];
+    assert!(hs_r.read_msg1(&bad_m1[..m1_len], &mut hs_pt).is_err());
+    // Real Msg1 MUST still succeed after a forged Msg1!
+    assert!(hs_r.read_msg1(&m1[..m1_len], &mut hs_pt).is_ok());
+    let mut m2 = [0u8; 128];
+    let (m2_len, _resp_sess) = hs_r.write_msg2(&[], &mut m2).unwrap();
+    let mut bad_m2 = m2;
+    bad_m2[m2_len - 1] ^= 0xFF;
+    assert!(hs_i.try_read_msg2(&bad_m2[..m2_len], &mut hs_pt).is_err());
+    // Real Msg2 MUST still succeed after a forged Msg2!
+    assert!(hs_i.try_read_msg2(&m2[..m2_len], &mut hs_pt).is_ok());
+
+    // KST-17: HandshakeRateLimiter protects known peers under unknown flood; OpaqueBridge enforces at now_ms == 0
+    let mut hrl = HandshakeRateLimiter::<8>::rfc_default();
+    assert!(hrl.allow([1; 8], false, 100));
+    assert!(hrl.allow([2; 8], false, 100));
+    // Unknowns capped at half (2/4), leaving room for known/pinned peers!
+    assert!(!hrl.allow([3; 8], false, 100));
+    assert!(hrl.allow([9; 8], true, 100));
+    assert!(hrl.allow([10; 8], true, 100));
+
+    let mut br = OpaqueBridge::<8>::new(2, 1, 10_000);
+    let mut raw_f = [0u8; 40];
+    let hdr_ok = FrameHeader {
+        hop_limit: 3,
+        transit_flags: 0,
+        next_hop: 0,
+        relay_id: 0,
+        frame_type: FrameType::GroupData,
+        hop_start: 3,
+        want_ack: false,
+        ok_to_bridge: true,
+        is_broadcast: true,
+        qos_class: 1,
+        src_id: [0x11; 8],
+        dst_tag: [0x22; 4],
+        epoch: 1,
+        seq: 1,
+    };
+    hdr_ok.encode(&mut raw_f).unwrap();
+    let mut dl = [0u8; 255];
+    assert!(br.prepare_downlink(&raw_f, 0, &mut dl).is_ok());
+    assert_eq!(br.prepare_downlink(&raw_f, 0, &mut dl), Err(BridgeError::RateLimited));
+}

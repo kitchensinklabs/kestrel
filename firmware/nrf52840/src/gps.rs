@@ -94,6 +94,9 @@ fn parse_nmea_coord(field: &[u8], deg_digits: usize, hemi: &[u8]) -> Option<f64>
     }
     let deg = parse_u32_ascii(field.get(..deg_digits)?)?;
     let min_int = parse_u32_ascii(field.get(deg_digits..dot)?)?;
+    if min_int >= 60 {
+        return None;
+    }
     let frac_slice = field.get(dot + 1..)?;
     let mut frac_val = 0u32;
     let mut frac_scale = 1.0f64;
@@ -192,10 +195,20 @@ fn parse_rmc_body(body: &[u8]) -> Option<GpsFix> {
     let dd = parse_u32_ascii(df.get(0..2)?)?;
     let mo = parse_u32_ascii(df.get(2..4)?)?;
     let yy = parse_u32_ascii(df.get(4..6)?)?;
-    if !(1..=31).contains(&dd) || !(1..=12).contains(&mo) {
+    if !(1..=12).contains(&mo) {
         return None;
     }
     let year = 2000i64 + i64::from(yy);
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap { 29 } else { 28 },
+        _ => return None,
+    };
+    if dd < 1 || dd > max_day {
+        return None;
+    }
     let days = days_from_civil(year, mo, dd);
     if days < 0 {
         return None;

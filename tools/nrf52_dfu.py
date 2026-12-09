@@ -27,6 +27,10 @@ DATA_INTEGRITY_CHECK_PRESENT = 1
 RELIABLE_PACKET = 1
 DFU_PACKET_MAX_SIZE = 512
 FLASH_PAGE_SIZE = 4096
+# KENC encrypted NVS partition starts at 0x000E8000 on nRF52840 (app base 0x00026000).
+KENC_FLASH_BASE = 0x000E8000
+APP_DEFAULT_BASE = 0x00026000
+MAX_APP_BYTES = KENC_FLASH_BASE - APP_DEFAULT_BASE  # 794,624 bytes (0xC2000)
 
 UF2_MAGIC_START0 = 0x0A324655
 UF2_MAGIC_START1 = 0x9E5D5157
@@ -122,6 +126,25 @@ class SerialDfu:
                 if val == 0xC0:
                     if in_frame and len(buf) > 0:
                         frame = slip_decode(bytes(buf))
+                        if len(frame) < 4:
+                            buf.clear()
+                            in_frame = False
+                            continue
+                        if ((frame[0] + frame[1] + frame[2] + frame[3]) & 0xFF) != 0:
+                            buf.clear()
+                            in_frame = False
+                            continue
+                        dip = (frame[0] >> 6) & 0x01
+                        if dip:
+                            if len(frame) < 6:
+                                buf.clear()
+                                in_frame = False
+                                continue
+                            expected_crc = struct.unpack("<H", frame[-2:])[0]
+                            if calc_crc16(frame[:-2]) != expected_crc:
+                                buf.clear()
+                                in_frame = False
+                                continue
                         return (frame[0] >> 3) & 0x07
                     buf.clear()
                     in_frame = True
@@ -163,6 +186,13 @@ class SerialDfu:
 
     def flash_app(self, app_bin: bytes) -> None:
         size = len(app_bin)
+        if size == 0:
+            raise ValueError("refusing to flash empty firmware image")
+        if size > MAX_APP_BYTES:
+            raise ValueError(
+                f"firmware image ({size} bytes) exceeds nRF52840 app partition limit "
+                f"({MAX_APP_BYTES} bytes before KENC storage at 0x{KENC_FLASH_BASE:08x})"
+            )
         fw_crc = calc_crc16(app_bin)
         print(f"[dfu] flashing {size} bytes (crc16=0x{fw_crc:04x})...")
 
@@ -199,6 +229,13 @@ class SerialDfu:
 
 
 def write_uf2(app_bin: bytes, out_path: str, base_addr: int = 0x00026000) -> None:
+    if len(app_bin) == 0:
+        raise ValueError("refusing to write empty UF2 image")
+    if base_addr + len(app_bin) > KENC_FLASH_BASE:
+        raise ValueError(
+            f"UF2 image end (0x{base_addr + len(app_bin):08x}) overlaps KENC flash "
+            f"at 0x{KENC_FLASH_BASE:08x}"
+        )
     blocks = (len(app_bin) + 255) // 256
     with open(out_path, "wb") as f:
         for i in range(blocks):

@@ -154,6 +154,8 @@ pub const BENCH_LORA_CONFIG: LoRaConfig = LoRaConfig {
 const BENCH_GROUP_ID: [u8; 32] = *b"KESTREL-V1-HARDWARE-BENCH-GROUP1";
 
 /// Bench-only root seed used to derive each beacon-verified member's Mode A sender chain key.
+/// Security (KST-03): gated behind opt-in `insecure-bench-group` feature; default builds use CSPRNG keys.
+#[cfg(feature = "insecure-bench-group")]
 const BENCH_GROUP_MASTER: [u8; 32] = *b"KESTREL-BENCH-SENDER-CHAIN-ROOT1";
 
 const HS_STAGE_MSG1: u8 = 0x01;
@@ -591,9 +593,9 @@ pub struct BenchApp<
     chat_count: usize,
     geotz: GeoTzResolver,
     last_clock_minute: Option<u8>,
-    last_hs_src: [u8; 8],
-    last_hs_epoch: u16,
-    last_hs_seq: u32,
+    /// Per-peer monotonic `(node_id, epoch, seq)` anti-replay table for `DM_HANDSHAKE` Msg1 (`KST-08`).
+    hs_replay: [([u8; 8], u16, u32); 8],
+    hs_replay_cursor: usize,
     peer_chain_epochs: [([u8; 8], u16); 16],
     admin_gate: AdminController<4, 2>,
     last_admin_challenge: Option<([u8; 8], [u8; 16])>,
@@ -807,44 +809,65 @@ impl<
         let has_persisted_bench_grp = node
             .group(0)
             .is_some_and(|g| g.group_id() == &BENCH_GROUP_ID);
-        if has_persisted_bench_grp {
-            if let Some(grp) = node.group_mut(0) {
-                let own_needs_refresh = match grp.sender_chain(&own_id) {
-                    None => true,
-                    Some(cur) => {
-                        let start_ep = own_epoch.saturating_sub(32).max(1);
-                        (start_ep..own_epoch)
-                            .any(|ep| cur == derive_bench_sender_chain(&own_id, ep))
-                    }
-                };
-                if own_needs_refresh {
-                    let _ =
-                        grp.set_sender_chain(own_id, derive_bench_sender_chain(&own_id, own_epoch));
-                }
-                for &(pid, ep) in restored_peers.get(..restored_peer_cnt).unwrap_or(&[]) {
-                    let peer_needs_refresh = match grp.sender_chain(&pid) {
+        #[cfg(feature = "insecure-bench-group")]
+        {
+            if has_persisted_bench_grp {
+                if let Some(grp) = node.group_mut(0) {
+                    let own_needs_refresh = match grp.sender_chain(&own_id) {
                         None => true,
                         Some(cur) => {
-                            let start_ep = ep.saturating_sub(32).max(1);
-                            (start_ep..ep)
-                                .any(|old_ep| cur == derive_bench_sender_chain(&pid, old_ep))
+                            let start_ep = own_epoch.saturating_sub(32).max(1);
+                            (start_ep..own_epoch)
+                                .any(|ep| cur == derive_bench_sender_chain(&own_id, ep))
                         }
                     };
-                    if peer_needs_refresh {
-                        let _ = grp.set_sender_chain(pid, derive_bench_sender_chain(&pid, ep));
+                    if own_needs_refresh {
+                        let _ = grp
+                            .set_sender_chain(own_id, derive_bench_sender_chain(&own_id, own_epoch));
+                    }
+                    for &(pid, ep) in restored_peers.get(..restored_peer_cnt).unwrap_or(&[]) {
+                        let peer_needs_refresh = match grp.sender_chain(&pid) {
+                            None => true,
+                            Some(cur) => {
+                                let start_ep = ep.saturating_sub(32).max(1);
+                                (start_ep..ep)
+                                    .any(|old_ep| cur == derive_bench_sender_chain(&pid, old_ep))
+                            }
+                        };
+                        if peer_needs_refresh {
+                            let _ = grp.set_sender_chain(pid, derive_bench_sender_chain(&pid, ep));
+                        }
+                    }
+                }
+            } else if let Ok(mut grp) =
+                GroupChannel::<16>::new(BENCH_GROUP_ID, GroupMode::SignedSenderKeys, None)
+            {
+                let own_chain = derive_bench_sender_chain(&own_id, own_epoch);
+                let _ = grp.set_sender_chain(own_id, own_chain);
+                for &(pid, ep) in restored_peers.get(..restored_peer_cnt).unwrap_or(&[]) {
+                    let chain = derive_bench_sender_chain(&pid, ep);
+                    let _ = grp.set_sender_chain(pid, chain);
+                }
+                let _ = node.install_group(grp);
+            }
+        }
+        #[cfg(not(feature = "insecure-bench-group"))]
+        {
+            let _ = (own_epoch, restored_peer_cnt);
+            if !has_persisted_bench_grp {
+                if let Ok(mut grp) =
+                    GroupChannel::<16>::new(BENCH_GROUP_ID, GroupMode::SignedSenderKeys, None)
+                {
+                    let mut own_chain = [0u8; 32];
+                    if rng.fill_bytes(&mut own_chain).is_ok() {
+                        let _ = grp.set_sender_chain(own_id, own_chain);
+                        let _ = node.install_group(grp);
+                        if storage_ok {
+                            let _ = node.save_groups(&mut storage);
+                        }
                     }
                 }
             }
-        } else if let Ok(mut grp) =
-            GroupChannel::<16>::new(BENCH_GROUP_ID, GroupMode::SignedSenderKeys, None)
-        {
-            let own_chain = derive_bench_sender_chain(&own_id, own_epoch);
-            let _ = grp.set_sender_chain(own_id, own_chain);
-            for &(pid, ep) in restored_peers.get(..restored_peer_cnt).unwrap_or(&[]) {
-                let chain = derive_bench_sender_chain(&pid, ep);
-                let _ = grp.set_sender_chain(pid, chain);
-            }
-            let _ = node.install_group(grp);
         }
 
         let mut radio = Sx126xRadio::new(bus, hw_cfg);
@@ -966,9 +989,8 @@ impl<
             chat_count: 0,
             geotz,
             last_clock_minute: None,
-            last_hs_src: [0u8; 8],
-            last_hs_epoch: 0,
-            last_hs_seq: 0,
+            hs_replay: [([0u8; 8], 0, 0); 8],
+            hs_replay_cursor: 0,
             peer_chain_epochs,
             admin_gate,
             last_admin_challenge: None,
@@ -1332,6 +1354,13 @@ impl<
             self.lora_cfg.sync_word_16,
             self.lora_cfg.tx_power_dbm
         );
+        #[cfg(any(feature = "insecure-bench-group", feature = "debug-plaintext-cli"))]
+        let _ = writeln!(
+            ConsoleWriter(&mut self.console),
+            "[KESTREL WARN] DEV MODE active (insecure-bench-group={}, debug-plaintext-cli={}) — disable for production",
+            cfg!(feature = "insecure-bench-group"),
+            cfg!(feature = "debug-plaintext-cli")
+        );
     }
 
     /// Mutable access to the underlying radio bus (e.g. for shared I2C touch/expander polling).
@@ -1569,11 +1598,42 @@ impl<
         }
     }
 
+    /// Physically confirm an awaiting `Noise_XX` companion SAS pairing on-device (`KST-02`).
+    pub fn confirm_companion_pairing(&mut self, force_replace: bool) -> bool {
+        let now = self.clock.now_ms();
+        let Some(sas) = self.companion.active_sas() else {
+            return false;
+        };
+        match self.companion.approve_pending_sas(sas, force_replace) {
+            CompanionReply::Authorized { peer_static } => {
+                if self.storage_ok {
+                    let _ = self
+                        .storage
+                        .write(COMPANION_CLIENT_STORAGE_KEY, &peer_static);
+                }
+                self.set_headline("COMPANION BONDED");
+                self.flush_display(now);
+                let _ = writeln!(ConsoleWriter(&mut self.console), "@KS AUTH_OK");
+                true
+            }
+            CompanionReply::Error(reason) => {
+                let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR {}", reason);
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// Context-aware handheld action button (e.g. P4 button #2):
+    /// - Pending companion SAS: physically approves the waiting `Noise_XX` companion pairing (`KST-02`).
     /// - Group target: broadcasts Mode A group ping.
     /// - Selected peer without DM session: initiates `Noise_IK` handshake (`PAIR`).
     /// - Selected peer with DM session: sends directed reliable `DM_DATA` ping (`DM TX`).
     pub fn trigger_action_button(&mut self, group_ping: &str, dm_ping: &str) {
+        if self.companion.has_pending_unauth() {
+            let _ = self.confirm_companion_pairing(false);
+            return;
+        }
         let now = self.clock.now_ms();
         match self.selected_peer {
             None => self.send_group_text(group_ping),
@@ -2034,6 +2094,7 @@ impl<
                     }
                 }
                 if should_install {
+                    #[cfg(feature = "insecure-bench-group")]
                     if let Some(grp) = self.node.group_mut(0) {
                         let is_custom_rekeyed = prev_ep > 0
                             && grp.sender_chain(&src_id).is_some_and(|cur| {
@@ -2044,6 +2105,8 @@ impl<
                             let _ = grp.set_sender_chain(src_id, chain);
                         }
                     }
+                    #[cfg(not(feature = "insecure-bench-group"))]
+                    let _ = prev_ep;
                     if self.storage_ok {
                         let _ = self.node.save_keystore(&mut self.storage);
                     }
@@ -2120,16 +2183,20 @@ impl<
                         src4,
                         text,
                     );
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL DM_RX] transport={} from={} hops={} rssi={} snr={:.2} text={}",
-                        if via_ble { "BLE" } else { "LORA" },
-                        src_str,
-                        hops_taken,
-                        rssi_dbm,
-                        snr_db,
-                        text
-                    );
+                    {
+                        let mut w = ConsoleWriter(&mut self.console);
+                        let _ = write!(
+                            w,
+                            "[KESTREL DM_RX] transport={} from={} hops={} rssi={} snr={:.2} text=",
+                            if via_ble { "BLE" } else { "LORA" },
+                            src_str,
+                            hops_taken,
+                            rssi_dbm,
+                            snr_db
+                        );
+                        write_sanitized_log(&mut w, text);
+                        let _ = writeln!(w);
+                    }
                     self.emit_json_chat_event(
                         "dm_rx",
                         if via_ble { "BLE" } else { "LORA" },
@@ -2201,18 +2268,22 @@ impl<
                         src4,
                         text,
                     );
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL GROUP_RX] transport={} from={} grp={} mode={} hops={} rssi={} snr={:.2} text={}",
-                        if via_ble { "BLE" } else { "LORA" },
-                        src_str,
-                        group_idx,
-                        if individually_signed { "A-Ed25519" } else { "B-Sym" },
-                        hops_taken,
-                        rssi_dbm,
-                        snr_db,
-                        text
-                    );
+                    {
+                        let mut w = ConsoleWriter(&mut self.console);
+                        let _ = write!(
+                            w,
+                            "[KESTREL GROUP_RX] transport={} from={} grp={} mode={} hops={} rssi={} snr={:.2} text=",
+                            if via_ble { "BLE" } else { "LORA" },
+                            src_str,
+                            group_idx,
+                            if individually_signed { "A-Ed25519" } else { "B-Sym" },
+                            hops_taken,
+                            rssi_dbm,
+                            snr_db
+                        );
+                        write_sanitized_log(&mut w, text);
+                        let _ = writeln!(w);
+                    }
                     self.emit_json_chat_event(
                         "group_rx",
                         if via_ble { "BLE" } else { "LORA" },
@@ -2341,8 +2412,11 @@ impl<
         }
 
         // RFC-0005 §5: Offer consented frames (`ok_to_bridge == true`, not already `VIA_BRIDGE`)
-        // to the zero-knowledge opaque bridge uplink without decrypting or modifying payload bytes.
-        if !via_ble && self.bridge_enabled {
+        // to the zero-knowledge opaque bridge uplink ONLY when not dropped as invalid/replayed (`KST-05`).
+        if !via_ble
+            && self.bridge_enabled
+            && !matches!(report.event, RxEvent::Dropped(_) | RxEvent::OwnEcho)
+        {
             self.maybe_emit_bridge_uplink(frame);
         }
     }
@@ -2390,17 +2464,22 @@ impl<
             src4,
             body,
         );
-        let _ = writeln!(
-            ConsoleWriter(&mut self.console),
-            "[KESTREL GW_RX] transport={} gw={} fam={} tag={} tier={:?} sender={} text={}",
-            if via_ble { "BLE" } else { "LORA" },
-            gw_src_str,
-            env.src_net_family,
-            env.src_net_tag_str(),
-            env.trust_tier,
-            env.origin_label_str(),
-            body
-        );
+        {
+            let mut w = ConsoleWriter(&mut self.console);
+            let _ = write!(
+                w,
+                "[KESTREL GW_RX] transport={} gw={} fam={} tag=",
+                if via_ble { "BLE" } else { "LORA" },
+                gw_src_str,
+                env.src_net_family
+            );
+            write_sanitized_log(&mut w, env.src_net_tag_str());
+            let _ = write!(w, " tier={:?} sender=", env.trust_tier);
+            write_sanitized_log(&mut w, env.origin_label_str());
+            let _ = write!(w, " text=");
+            write_sanitized_log(&mut w, body);
+            let _ = writeln!(w);
+        }
         self.emit_json_chat_event(
             "gw_rx",
             if via_ble { "BLE" } else { "LORA" },
@@ -2448,12 +2527,13 @@ impl<
                 );
                 return;
             }
-            // Reject relayed/replayed duplicate DM_HS_MSG1 with identical (src, epoch, seq)
-            // so a mesh relay copy cannot overwrite the newly established responder session!
-            if self.last_hs_src == hdr.src_id
-                && self.last_hs_epoch == hdr.epoch
-                && self.last_hs_seq == hdr.seq
-            {
+            // Security (KST-08): Per-peer monotonic `(epoch, seq)` replay check for DM_HS_MSG1.
+            let is_replay = self.hs_replay.iter().any(|&(pid, ep, seq)| {
+                pid == hdr.src_id
+                    && (ep > 0 || seq > 0)
+                    && (hdr.epoch < ep || (hdr.epoch == ep && hdr.seq <= seq))
+            });
+            if is_replay {
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL DROP] reason=Replay type=DmHandshake src={} hops={}",
@@ -2502,9 +2582,22 @@ impl<
             if self.node.install_dm_session(peer.node_id, session).is_err() {
                 return;
             }
-            self.last_hs_src = hdr.src_id;
-            self.last_hs_epoch = hdr.epoch;
-            self.last_hs_seq = hdr.seq;
+            // Record per-peer monotonic watermark ONLY after Msg1 AEAD authenticated (KST-08).
+            let mut updated = false;
+            for slot in &mut self.hs_replay {
+                if slot.0 == hdr.src_id && (slot.1 > 0 || slot.2 > 0) {
+                    slot.1 = hdr.epoch;
+                    slot.2 = hdr.seq;
+                    updated = true;
+                    break;
+                }
+            }
+            if !updated {
+                if let Some(slot) = self.hs_replay.get_mut(self.hs_replay_cursor) {
+                    *slot = (hdr.src_id, hdr.epoch, hdr.seq);
+                }
+                self.hs_replay_cursor = (self.hs_replay_cursor + 1) % self.hs_replay.len();
+            }
             self.last_sas = Some(sas);
             self.set_headline("NOISE_IK LINK UP");
             let _ = writeln!(
@@ -2565,16 +2658,21 @@ impl<
                 }
             }
         } else if stage == HS_STAGE_MSG2 {
-            let Some(pending) = self.pending_hs.take() else {
+            // Security (KST-08): verify Msg2 transactionally via `try_read_msg2` BEFORE
+            // consuming `self.pending_hs`, so a single forged packet cannot abort an in-flight handshake.
+            let mut pt = [0u8; 64];
+            let verify_res = match self.pending_hs.as_mut() {
+                Some(pending) if pending.peer_id == hdr.src_id => {
+                    Some(pending.hs.try_read_msg2(msg, &mut pt))
+                }
+                _ => None,
+            };
+            let Some(res) = verify_res else {
                 return;
             };
-            if pending.peer_id != hdr.src_id {
-                self.pending_hs = Some(pending);
-                return;
-            }
-            let mut pt = [0u8; 64];
-            match pending.hs.read_msg2(msg, &mut pt) {
+            match res {
                 Ok((_, session)) => {
+                    self.pending_hs = None;
                     let sas = session.sas_code();
                     let _ = self.node.install_dm_session(hdr.src_id, session);
                     self.last_sas = Some(sas);
@@ -2868,6 +2966,21 @@ impl<
             }
             return;
         }
+        #[cfg(not(feature = "debug-plaintext-cli"))]
+        {
+            let _ = now;
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL ERR] plaintext_cli_disabled (use @KS Noise_XX companion)"
+            );
+            return;
+        }
+        #[cfg(feature = "debug-plaintext-cli")]
+        self.handle_debug_plaintext_command(line, now);
+    }
+
+    #[cfg(feature = "debug-plaintext-cli")]
+    fn handle_debug_plaintext_command(&mut self, line: &str, now: u64) {
         let (cmd, rest) = split_first_word(line);
         match cmd {
             "help" => {
@@ -3531,6 +3644,21 @@ impl<
             }
             "gw_rule_list" => {
                 self.emit_json_state(now);
+            }
+            "pair_confirm" => {
+                let ok = self.confirm_companion_pairing(rest == "force");
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL PAIR_CONFIRM] ok={}",
+                    ok
+                );
+            }
+            "pair_unpair" => {
+                self.companion.unpair_bonded_client();
+                if self.storage_ok {
+                    let _ = self.storage.write(COMPANION_CLIENT_STORAGE_KEY, &[]);
+                }
+                let _ = writeln!(ConsoleWriter(&mut self.console), "[KESTREL PAIR_UNPAIR] ok=true");
             }
             "dm_bridge" => {
                 let (peer_hex, msg) = split_first_word(rest);
@@ -4264,17 +4392,17 @@ impl<
                 let src_s = core::str::from_utf8(&c.src_short).unwrap_or("????").trim();
                 let txt_s =
                     core::str::from_utf8(c.text.get(..c.text_len).unwrap_or(&[])).unwrap_or("");
-                let _ = write!(
-                    w,
-                    "{{\"tag\":\"{}\",\"fam\":{},\"net\":\"",
-                    tag_s, c.src_net_family
-                );
+                let _ = write!(w, "{{\"tag\":\"");
+                write_json_escaped(&mut w, tag_s);
+                let _ = write!(w, "\",\"fam\":{},\"net\":\"", c.src_net_family);
                 write_json_escaped(&mut w, c.net_tag_str());
                 let _ = write!(
                     w,
-                    "\",\"tier\":{},\"ble\":{},\"hops\":{},\"rssi\":{},\"snr10\":{},\"ack\":{},\"src\":\"{}\",\"text\":\"",
-                    c.trust_tier, c.via_ble, c.hops, c.rssi, c.snr_tenths, c.ack_state, src_s
+                    "\",\"tier\":{},\"ble\":{},\"hops\":{},\"rssi\":{},\"snr10\":{},\"ack\":{},\"src\":\"",
+                    c.trust_tier, c.via_ble, c.hops, c.rssi, c.snr_tenths, c.ack_state
                 );
+                write_json_escaped(&mut w, src_s);
+                let _ = write!(w, "\",\"text\":\"");
                 write_json_escaped(&mut w, txt_s);
                 let _ = write!(w, "\"}}");
             }
@@ -4633,6 +4761,7 @@ fn parse_u32_auto(s: &str) -> Option<u32> {
     }
 }
 
+#[cfg(feature = "insecure-bench-group")]
 fn derive_bench_sender_chain(sender_id: &[u8; 8], epoch: u16) -> [u8; 32] {
     let ep_le = epoch.to_le_bytes();
     hkdf_expand_32(&BENCH_GROUP_MASTER, &[b"bench-sender", sender_id, &ep_le])
@@ -4683,6 +4812,19 @@ fn extract_text_from_cbor(buf: &[u8]) -> &str {
         }
     }
     "<empty>"
+}
+
+/// Sanitize untrusted RF text before writing to single-line serial logs (`KST-01`).
+/// Replaces CR/LF and all ASCII control characters (`< 0x20`, `0x7F`) with spaces.
+fn write_sanitized_log<W: Write>(w: &mut W, s: &str) {
+    for ch in s.chars() {
+        let code = ch as u32;
+        if code < 0x20 || code == 0x7F {
+            let _ = w.write_char(' ');
+        } else {
+            let _ = w.write_char(ch);
+        }
+    }
 }
 
 fn write_json_escaped<W: Write>(w: &mut W, s: &str) {
@@ -4784,7 +4926,11 @@ impl<const N: usize> Write for FixedStr<N> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         let bytes = s.as_bytes();
         let rem = N.saturating_sub(self.len);
-        let take = bytes.len().min(rem);
+        let mut take = bytes.len().min(rem);
+        // Security (KST-28): never split a multi-byte UTF-8 codepoint across `FixedStr` capacity.
+        while take > 0 && !s.is_char_boundary(take) {
+            take -= 1;
+        }
         if let (Some(src), Some(dst)) = (
             bytes.get(..take),
             self.buf.get_mut(self.len..self.len + take),

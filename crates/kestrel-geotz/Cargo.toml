@@ -1,11 +1,14 @@
-# SPDX-License-Identifier: Apache-2.0 OR MIT
+# SPDX-License-Identifier: (Apache-2.0 OR MIT) AND BSD-3-Clause AND ODbL-1.0
 
 [package]
 name = "kestrel-geotz"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+# Code: (Apache-2.0 OR MIT) adapted from BSD-3-Clause geotz-embedded;
+# Embedded grid data/tz_grid.bin: ODbL-1.0 (OpenStreetMap / timezone-boundary-builder).
+# See LICENSE-DATA.md for full attribution and data terms.
+license = "(Apache-2.0 OR MIT) AND BSD-3-Clause AND ODbL-1.0"
 repository.workspace = true
 description = "Zero-heap #![no_std] offline GPS/coordinate timezone + DST resolver for Kestrel (adapted from geotz-embedded)"
 

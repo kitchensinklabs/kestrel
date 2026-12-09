@@ -175,6 +175,7 @@ struct ReplaySlot {
     used: bool,
     peer_id: [u8; 8],
     window: ReplayWindow,
+    last_touch: u64,
 }
 
 impl ReplaySlot {
@@ -183,6 +184,52 @@ impl ReplaySlot {
             used: false,
             peer_id: [0u8; 8],
             window: ReplayWindow::new(),
+            last_touch: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SkdWatermark {
+    used: bool,
+    group_idx: usize,
+    peer_id: [u8; 8],
+    sender_epoch: u16,
+    chain_seq: u32,
+}
+
+impl SkdWatermark {
+    const fn empty() -> Self {
+        Self {
+            used: false,
+            group_idx: 0,
+            peer_id: [0u8; 8],
+            sender_epoch: 0,
+            chain_seq: 0,
+        }
+    }
+}
+
+/// Active LoRa modem timing parameters used for regional duty-cycle airtime accounting (`KST-15`).
+#[derive(Debug, Clone, Copy)]
+pub struct LoRaAirtimeParams {
+    /// Spreading factor (`7..=12`).
+    pub sf: u8,
+    /// Bandwidth in kHz (`125.0`, `250.0`, `500.0`).
+    pub bw_khz: f32,
+    /// Coding rate denominator (`5..=8` for `4/5..4/8`).
+    pub cr_denom: u8,
+    /// Preamble symbol count.
+    pub preamble_syms: u16,
+}
+
+impl Default for LoRaAirtimeParams {
+    fn default() -> Self {
+        Self {
+            sf: 11,
+            bw_khz: 250.0,
+            cr_denom: 5,
+            preamble_syms: 16,
         }
     }
 }
@@ -197,6 +244,7 @@ pub struct KestrelNode<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const 
     bridge_uplink_enabled: bool,
     keystore: KeyStore<MAX_PEERS, MAX_PEERS>,
     replay: [ReplaySlot; MAX_PEERS],
+    replay_clock: u64,
     relay_ring: RelaySeenRing<64>,
     next_hops: NextHopTable<MAX_PEERS>,
     reliable_dm: ReliableDmQueue<MAX_LOCAL_PENDING_DM>,
@@ -206,6 +254,9 @@ pub struct KestrelNode<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const 
     outbound_cursor: usize,
     sessions: [Option<([u8; 8], DmSession)>; MAX_SESSIONS],
     groups: [Option<GroupChannel<MAX_PEERS>>; MAX_GROUPS],
+    skd_watermarks: [SkdWatermark; MAX_PEERS],
+    revoked_group_members: [Option<(usize, [u8; 8])>; MAX_PEERS],
+    airtime_params: LoRaAirtimeParams,
     duty_cycle: DutyCycleTracker,
 }
 
@@ -231,6 +282,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             bridge_uplink_enabled: false,
             keystore: KeyStore::new(),
             replay: [ReplaySlot::empty(); MAX_PEERS],
+            replay_clock: 0,
             relay_ring: RelaySeenRing::new(600_000),
             next_hops: NextHopTable::new(ROUTE_TTL_MS),
             reliable_dm: ReliableDmQueue::new(),
@@ -240,8 +292,44 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             outbound_cursor: 0,
             sessions: [const { None }; MAX_SESSIONS],
             groups: [const { None }; MAX_GROUPS],
+            skd_watermarks: [SkdWatermark::empty(); MAX_PEERS],
+            revoked_group_members: [None; MAX_PEERS],
+            airtime_params: LoRaAirtimeParams::default(),
             duty_cycle: DutyCycleTracker::new(max_hourly_duty_permille, 70),
         })
+    }
+
+    /// Configure active LoRa modem parameters for accurate regional duty-cycle airtime (`KST-15`).
+    pub fn set_lora_airtime_params(&mut self, params: LoRaAirtimeParams) {
+        self.airtime_params = params;
+    }
+
+    /// Explicitly revoke a member from `group_idx` so future `SenderKeyDist` DMs from that peer
+    /// cannot re-inject sender chains (`KST-14`).
+    pub fn revoke_group_member(
+        &mut self,
+        group_idx: usize,
+        peer_id: [u8; 8],
+    ) -> Result<(), NodeError> {
+        if self
+            .revoked_group_members
+            .contains(&Some((group_idx, peer_id)))
+        {
+            return Ok(());
+        }
+        for slot in &mut self.revoked_group_members {
+            if slot.is_none() {
+                *slot = Some((group_idx, peer_id));
+                return Ok(());
+            }
+        }
+        Err(NodeError::TableFull)
+    }
+
+    fn is_protected_replay_peer(&self, peer_id: [u8; 8]) -> bool {
+        let pinned = self.keystore.get(&peer_id).is_some_and(|r| r.pinned);
+        let has_dm = self.sessions.iter().flatten().any(|(pid, _)| *pid == peer_id);
+        pinned || has_dm
     }
 
     /// Read, increment, and persist the monotonic boot `epoch` in `SecureStorage` (`RFC-0004 §1.1`).
@@ -577,7 +665,9 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         let mut count: u16 = 0;
         let mut offset = 6usize;
         for slot in &self.replay {
-            if !slot.used {
+            if !slot.used || !self.is_protected_replay_peer(slot.peer_id) {
+                // Security (KST-06): persist ONLY pinned or DM-bonded peers' replay windows so
+                // Sybil beacon floods cannot permanently exhaust `replay_tbl.bin` across reboots.
                 continue;
             }
             if usize::from(count) >= 64 || offset + REPLAY_ENTRY_BYTES > buf.len() {
@@ -667,6 +757,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                         used: true,
                         peer_id,
                         window: ReplayWindow::from_raw(ep, seq, bm),
+                        last_touch: 0,
                     };
                     restored += 1;
                     break;
@@ -912,32 +1003,81 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
     }
 
     fn commit_replay(&mut self, peer_id: [u8; 8], epoch: u16, seq: u32) -> bool {
+        self.replay_clock = self.replay_clock.saturating_add(1);
+        let touch = self.replay_clock;
         for slot in &mut self.replay {
             if slot.used && slot.peer_id == peer_id {
-                return slot.window.commit(epoch, seq);
+                let ok = slot.window.commit(epoch, seq);
+                if ok {
+                    slot.last_touch = touch;
+                }
+                return ok;
             }
         }
         for slot in &mut self.replay {
             if !slot.used {
                 let mut w = ReplayWindow::new();
                 let ok = w.commit(epoch, seq);
-                *slot = ReplaySlot {
-                    used: true,
-                    peer_id,
-                    window: w,
-                };
+                if ok {
+                    *slot = ReplaySlot {
+                        used: true,
+                        peer_id,
+                        window: w,
+                        last_touch: touch,
+                    };
+                }
                 return ok;
             }
         }
-        // Table full: fail safe by still checking non-zero (eviction policy can be added per profile)
-        epoch > 0 && seq > 0
+        // Security (KST-06): evict oldest UNPROTECTED (unpinned, non-DM) slot; never evict pinned/DM
+        // peers, and FAIL CLOSED if all slots are protected.
+        let mut evict_idx: Option<usize> = None;
+        let mut oldest_touch = u64::MAX;
+        for (i, slot) in self.replay.iter().enumerate() {
+            if !self.is_protected_replay_peer(slot.peer_id) && slot.last_touch < oldest_touch {
+                oldest_touch = slot.last_touch;
+                evict_idx = Some(i);
+            }
+        }
+        if let Some(idx) = evict_idx {
+            let mut w = ReplayWindow::new();
+            let ok = w.commit(epoch, seq);
+            if ok {
+                if let Some(slot) = self.replay.get_mut(idx) {
+                    *slot = ReplaySlot {
+                        used: true,
+                        peer_id,
+                        window: w,
+                        last_touch: touch,
+                    };
+                }
+            }
+            return ok;
+        }
+        false
     }
 
-    fn check_and_record_local_tx(&mut self, frame_len: usize) -> Result<(), NodeError> {
-        let airtime = lora_airtime_ms(frame_len, 11, 250.0, 5, 16).unwrap_or(500);
+    fn estimate_airtime_ms(&self, frame_len: usize) -> u32 {
+        lora_airtime_ms(
+            frame_len,
+            self.airtime_params.sf,
+            self.airtime_params.bw_khz,
+            self.airtime_params.cr_denom,
+            self.airtime_params.preamble_syms,
+        )
+        .unwrap_or(500)
+    }
+
+    fn check_local_tx_budget(&self, est_frame_len: usize) -> Result<u32, NodeError> {
+        let airtime = self.estimate_airtime_ms(est_frame_len);
         if !self.duty_cycle.can_transmit(airtime, true) {
             return Err(NodeError::DutyCycleExceeded);
         }
+        Ok(airtime)
+    }
+
+    fn check_and_record_local_tx(&mut self, frame_len: usize) -> Result<(), NodeError> {
+        let airtime = self.check_local_tx_budget(frame_len)?;
         self.duty_cycle.record_tx(airtime);
         Ok(())
     }
@@ -1003,6 +1143,9 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         force_fallback_flood: bool,
         out: &mut [u8],
     ) -> Result<usize, NodeError> {
+        // Security (KST-15): check duty-cycle budget BEFORE advancing DM ratchet or seq!
+        let est_len = (26 + 36 + payload_cbor.len() + 16).min(LORA_MAX_FRAME_LEN);
+        let _ = self.check_local_tx_budget(est_len)?;
         let seq = self.alloc_seq()?;
         let epoch = self.epoch;
         let learned_nh = if !force_fallback_flood && now_ms > 0 {
@@ -1134,6 +1277,9 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         ok_to_bridge: bool,
         out: &mut [u8],
     ) -> Result<usize, NodeError> {
+        // Security (KST-15): check duty-cycle budget BEFORE advancing group sender chain or seq!
+        let est_len = (26 + 80 + payload_cbor.len() + 16).min(LORA_MAX_FRAME_LEN);
+        let _ = self.check_local_tx_budget(est_len)?;
         let seq = self.alloc_seq()?;
         let epoch = self.epoch;
         let grp = self
@@ -1183,14 +1329,16 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         {
             return (0, None);
         }
+        // Security (KST-17): deduplicate via `relay_ring` BEFORE consuming opaque relay quota
+        // so repeated copies of an already-seen frame cannot drain a legitimate peer's tokens.
+        if !self.relay_ring.evaluate_relay(raw, now_ms) {
+            return (0, None);
+        }
         // RFC-0004 §2.2 #4: per-source and global opaque relay token buckets inside relay admission.
         if !self.opaque_limiter.allow(hdr.src_id, now_ms) {
             return (0, None);
         }
-        if !self.relay_ring.evaluate_relay(raw, now_ms) {
-            return (0, None);
-        }
-        let airtime = lora_airtime_ms(raw.len(), 11, 250.0, 5, 16).unwrap_or(500);
+        let airtime = self.estimate_airtime_ms(raw.len());
         if !self.duty_cycle.can_transmit(airtime, false) {
             return (0, None);
         }
@@ -1241,7 +1389,6 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             };
         }
 
-        let bridge_uplink_allowed = self.bridge_uplink_enabled && hdr.ok_to_bridge;
         let our_tag = [
             self.identity.node_id()[0],
             self.identity.node_id()[1],
@@ -1249,13 +1396,6 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             self.identity.node_id()[3],
         ];
         let addressed_to_us = !hdr.is_broadcast && hdr.dst_tag == our_tag;
-
-        // Evaluate relay for broadcast/group frames and third-party unicast frames
-        let (relay_len, relay_window) = if addressed_to_us {
-            (0, None)
-        } else {
-            self.maybe_build_relay(&hdr, raw, snr_db, now_ms, relay_out)
-        };
 
         let mut ack_len = 0usize;
         let event = match hdr.frame_type {
@@ -1267,8 +1407,11 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                     match verify_beacon(raw) {
                         Ok(beacon) => match self.keystore.observe_beacon(&beacon) {
                             Ok(()) => {
-                                let _ = self.commit_replay(hdr.src_id, hdr.epoch, hdr.seq);
-                                RxEvent::BeaconAccepted { src_id: hdr.src_id }
+                                if self.commit_replay(hdr.src_id, hdr.epoch, hdr.seq) {
+                                    RxEvent::BeaconAccepted { src_id: hdr.src_id }
+                                } else {
+                                    RxEvent::Dropped(DropReason::Replay)
+                                }
                             }
                             Err(_) => RxEvent::Dropped(DropReason::KeyStoreRejected),
                         },
@@ -1324,6 +1467,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                     }
                                 }
                                 // Auto-install Mode A SenderKeyDist (app_port = 3) when delivered over DM (RFC-0003 §5.1).
+                                // Security (KST-14): reject revoked members and enforce monotonic (sender_epoch, chain_seq).
                                 let mut break_event_skd = None;
                                 if let Some(pt_slice) = pt_out.get(..pt_len) {
                                     if let Ok(dist) = SenderKeyDist::decode_cbor(pt_slice) {
@@ -1333,13 +1477,52 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                 if grp.mode() == GroupMode::SignedSenderKeys
                                                     && *grp.group_id() == dist.group_id
                                                 {
-                                                    if grp
-                                                        .set_sender_chain(
-                                                            hdr.src_id,
-                                                            dist.chain_key,
-                                                        )
-                                                        .is_ok()
+                                                    let is_revoked = self
+                                                        .revoked_group_members
+                                                        .contains(&Some((g_idx, hdr.src_id)));
+                                                    let is_stale_skd = self.skd_watermarks.iter().any(|w| {
+                                                        w.used
+                                                            && w.group_idx == g_idx
+                                                            && w.peer_id == hdr.src_id
+                                                            && (dist.sender_epoch, dist.chain_seq)
+                                                                <= (w.sender_epoch, w.chain_seq)
+                                                    });
+                                                    if !is_revoked
+                                                        && !is_stale_skd
+                                                        && grp
+                                                            .set_sender_chain(
+                                                                hdr.src_id,
+                                                                dist.chain_key,
+                                                            )
+                                                            .is_ok()
                                                     {
+                                                        let mut updated_wm = false;
+                                                        for w in &mut self.skd_watermarks {
+                                                            if w.used
+                                                                && w.group_idx == g_idx
+                                                                && w.peer_id == hdr.src_id
+                                                            {
+                                                                w.sender_epoch = dist.sender_epoch;
+                                                                w.chain_seq = dist.chain_seq;
+                                                                updated_wm = true;
+                                                                break;
+                                                            }
+                                                        }
+                                                        if !updated_wm {
+                                                            if let Some(w) = self
+                                                                .skd_watermarks
+                                                                .iter_mut()
+                                                                .find(|w| !w.used)
+                                                            {
+                                                                *w = SkdWatermark {
+                                                                    used: true,
+                                                                    group_idx: g_idx,
+                                                                    peer_id: hdr.src_id,
+                                                                    sender_epoch: dist.sender_epoch,
+                                                                    chain_seq: dist.chain_seq,
+                                                                };
+                                                            }
+                                                        }
                                                         installed_grp = Some(g_idx);
                                                     }
                                                     break;
@@ -1397,8 +1580,12 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                 v_ack.acked_epoch,
                                 v_ack.acked_seq,
                             );
-                            // RFC-0004 §2.3: learn next_hop ONLY from cryptographically verified ACK_RECEIPT.
-                            if hdr.relay_id != 0 {
+                            // RFC-0004 §2.3 & KST-13: learn next_hop from verified ACK_RECEIPT only
+                            // when no fresh working route is already cached (hysteresis prevents a
+                            // single spoofed unauthenticated relay_id from poisoning active routes).
+                            if hdr.relay_id != 0
+                                && self.next_hops.lookup(hdr.src_id, now_ms).is_none()
+                            {
                                 self.next_hops.learn(hdr.src_id, hdr.relay_id, now_ms);
                             }
                             RxEvent::AckVerified(v_ack)
@@ -1475,6 +1662,18 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 }
             }
         };
+
+        // Security (KST-05): Evaluate relay & bridge uplink ONLY AFTER authentication/replay checks!
+        // Dropped frames (AuthFailed / Replay / KeyStoreRejected / UnknownContext) are NEVER relayed
+        // or uplinked to bridges.
+        let allow_forward = !matches!(event, RxEvent::Dropped(_));
+        let (relay_len, relay_window) = if addressed_to_us || !allow_forward {
+            (0, None)
+        } else {
+            self.maybe_build_relay(&hdr, raw, snr_db, now_ms, relay_out)
+        };
+        let bridge_uplink_allowed =
+            self.bridge_uplink_enabled && hdr.ok_to_bridge && allow_forward;
 
         // Ensure unused bytes in header cannot leak if raw was shorter
         let _ = HEADER_LEN;

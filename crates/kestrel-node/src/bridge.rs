@@ -127,6 +127,7 @@ pub struct OpaqueBridge<const ECHO_RING: usize = 32> {
     bridge_max_hops: u8,
     max_downlink_per_window: u32,
     window_ms: u64,
+    window_initialized: bool,
     window_start_ms: u64,
     downlink_count: u32,
     echo_ring: [UplinkRecord; ECHO_RING],
@@ -149,6 +150,7 @@ impl<const ECHO_RING: usize> OpaqueBridge<ECHO_RING> {
             bridge_max_hops: clamped_hops,
             max_downlink_per_window,
             window_ms: safe_window,
+            window_initialized: false,
             window_start_ms: 0,
             downlink_count: 0,
             echo_ring: [UplinkRecord::empty(); ECHO_RING],
@@ -207,10 +209,11 @@ impl<const ECHO_RING: usize> OpaqueBridge<ECHO_RING> {
             return Err(BridgeError::HopLimitZero);
         }
 
-        // Rolling monotonic downlink rate-limit window (RFC-0005 §5.2)
-        if self.window_start_ms == 0
+        // Rolling monotonic downlink rate-limit window (RFC-0005 §5.2; KST-17: handle now_ms == 0).
+        if !self.window_initialized
             || now_ms.saturating_sub(self.window_start_ms) >= self.window_ms
         {
+            self.window_initialized = true;
             self.window_start_ms = now_ms;
             self.downlink_count = 0;
         }
