@@ -274,12 +274,18 @@ impl EspHwRng {
         rng.read(&mut raw);
         let mac_addr = esp_hal::efuse::base_mac_address();
         let mac = mac_addr.as_bytes();
-        let t0 = Instant::now().duration_since_epoch().as_micros().to_le_bytes();
+        let t0 = Instant::now()
+            .duration_since_epoch()
+            .as_micros()
+            .to_le_bytes();
         // Second delayed read after SYSTIMER tick to gather additional ring-oscillator jitter.
         rom_delay_ms(2);
         let mut raw2 = [0u8; 32];
         rng.read(&mut raw2);
-        let t1 = Instant::now().duration_since_epoch().as_micros().to_le_bytes();
+        let t1 = Instant::now()
+            .duration_since_epoch()
+            .as_micros()
+            .to_le_bytes();
         let pool = kestrel_core::crypto::blake2s_256_parts(&[
             b"kestrel-esp32p4-trng-v1",
             &mac,
@@ -303,7 +309,10 @@ impl CryptoRng for EspHwRng {
             let mut hw_sample = [0u8; 32];
             self.rng.read(&mut hw_sample);
             self.counter = self.counter.wrapping_add(1);
-            let t = Instant::now().duration_since_epoch().as_micros().to_le_bytes();
+            let t = Instant::now()
+                .duration_since_epoch()
+                .as_micros()
+                .to_le_bytes();
             let block = kestrel_core::crypto::blake2s_256_parts(&[
                 &self.pool,
                 &hw_sample,
@@ -311,7 +320,8 @@ impl CryptoRng for EspHwRng {
                 &t,
             ]);
             // Ratchet pool forward (forward-secret PRNG + continuous hardware TRNG reseed)
-            self.pool = kestrel_core::crypto::blake2s_256_parts(&[b"reseed", &self.pool, &hw_sample]);
+            self.pool =
+                kestrel_core::crypto::blake2s_256_parts(&[b"reseed", &self.pool, &hw_sample]);
             let take = (dest.len() - offset).min(32);
             dest[offset..offset + take].copy_from_slice(&block[..take]);
             offset += take;
@@ -613,6 +623,13 @@ fn run_event_loop<L: StatusLed>(
         let mut last_poll_ms: u64 = 0;
         let mut last_touch_poll_ms: u64 = 0;
         let mut last_touch_action_ms: u64 = 0;
+        let mut kb_open = false;
+        let mut kb_layer: u8 = 1; // Auto-ShiftOnce on fresh compose
+        let mut kb_pressed: Option<(u8, u8)> = None;
+        let mut bksp_held_since_ms: Option<u64> = None;
+        let mut bksp_last_rep_ms: u64 = 0;
+        let mut compose_buf = [0u8; 64];
+        let mut compose_len: usize = 0;
         let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
 
         loop {
@@ -645,6 +662,8 @@ fn run_event_loop<L: StatusLed>(
             if ble_activity || now.saturating_sub(last_poll_ms) >= 2 {
                 last_poll_ms = now;
                 app_ref.poll();
+                // Keep local kb_open in sync if toggled remotely via debug CLI (`kb open`/`kb close`)
+                kb_open = app_ref.kb_open();
             }
 
             while let Some(len) = app_ref.pop_ble_tx_frame(&mut ble_tx_buf) {
@@ -659,12 +678,16 @@ fn run_event_loop<L: StatusLed>(
                 }
             }
 
-            if has_gt9895_0x5d && now.saturating_sub(last_touch_poll_ms) >= 25 {
+            let touch_poll_interval = if kb_open { 15 } else { 25 };
+            if has_gt9895_0x5d && now.saturating_sub(last_touch_poll_ms) >= touch_poll_interval {
                 last_touch_poll_ms = now;
                 if let Some((tx, ty)) = app_ref.bus_mut().xl9535.poll_gt9895_touch() {
-                    if !touch_was_down && now.saturating_sub(last_touch_action_ms) >= 300 {
+                    let debounce_ms = if kb_open { 65 } else { 260 };
+                    if !touch_was_down && now.saturating_sub(last_touch_action_ms) >= debounce_ms {
                         last_touch_action_ms = now;
-                        if let Some(action) = display::hit_test_touch(tx, ty, app_ref.ui_page()) {
+                        if let Some(action) =
+                            display::hit_test_touch(tx, ty, app_ref.ui_page(), kb_open, kb_layer)
+                        {
                             match action {
                                 display::TouchAction::Beacon => app_ref.trigger_beacon(),
                                 display::TouchAction::ActionButton => {
@@ -674,6 +697,12 @@ fn run_event_loop<L: StatusLed>(
                                     );
                                 }
                                 display::TouchAction::SelectPage(page) => {
+                                    if kb_open {
+                                        kb_open = false;
+                                        kb_pressed = None;
+                                        bksp_held_since_ms = None;
+                                        app_ref.set_kb_ui(false, kb_layer, None);
+                                    }
                                     app_ref.set_ui_page(page);
                                 }
                                 display::TouchAction::ToggleTheme => {
@@ -689,6 +718,11 @@ fn run_event_loop<L: StatusLed>(
                                     app_ref.toggle_gw_bridge();
                                 }
                                 display::TouchAction::BlePill => {
+                                    if kb_open {
+                                        kb_open = false;
+                                        kb_pressed = None;
+                                        app_ref.set_kb_ui(false, kb_layer, None);
+                                    }
                                     if app_ref.is_ble_connected() {
                                         let next = if app_ref.ui_page() == 3 { 2 } else { 3 };
                                         app_ref.set_ui_page(next);
@@ -703,11 +737,166 @@ fn run_event_loop<L: StatusLed>(
                                     app_ref.display_mut().set_brightness(raw);
                                     app_ref.set_brightness_pct(pct);
                                 }
+                                display::TouchAction::OpenKeyboard => {
+                                    app_ref.set_ui_page(1);
+                                    kb_open = true;
+                                    kb_layer = if compose_len == 0 { 1 } else { 0 };
+                                    kb_pressed = None;
+                                    app_ref.set_kb_and_compose(
+                                        true,
+                                        kb_layer,
+                                        None,
+                                        compose_buf.get(..compose_len).unwrap_or(&[]),
+                                    );
+                                }
+                                display::TouchAction::CloseKeyboard => {
+                                    kb_open = false;
+                                    kb_pressed = None;
+                                    bksp_held_since_ms = None;
+                                    app_ref.set_kb_ui(false, kb_layer, None);
+                                }
+                                display::TouchAction::KbCycleTarget => {
+                                    app_ref.cycle_target_peer();
+                                }
+                                display::TouchAction::KbClear => {
+                                    compose_len = 0;
+                                    kb_layer = 1;
+                                    kb_pressed = None;
+                                    app_ref.set_kb_and_compose(true, kb_layer, None, &[]);
+                                }
+                                display::TouchAction::KbKey { row, col, key } => {
+                                    kb_pressed = Some((row, col));
+                                    match key {
+                                        display::KbKey::Char(ch) => {
+                                            if let Some(dst) = compose_buf.get_mut(compose_len) {
+                                                *dst = ch;
+                                                compose_len += 1;
+                                            }
+                                            if kb_layer == 1 {
+                                                kb_layer = 0;
+                                            }
+                                            app_ref.set_kb_and_compose(
+                                                true,
+                                                kb_layer,
+                                                kb_pressed,
+                                                compose_buf.get(..compose_len).unwrap_or(&[]),
+                                            );
+                                        }
+                                        display::KbKey::Space => {
+                                            let prev_ch = compose_len
+                                                .checked_sub(1)
+                                                .and_then(|i| compose_buf.get(i).copied());
+                                            if let Some(dst) = compose_buf.get_mut(compose_len) {
+                                                *dst = b' ';
+                                                compose_len += 1;
+                                            }
+                                            // Auto-capitalize after sentence punctuation `. ` / `! ` / `? `
+                                            if kb_layer == 0
+                                                && matches!(prev_ch, Some(b'.' | b'!' | b'?'))
+                                            {
+                                                kb_layer = 1;
+                                            }
+                                            app_ref.set_kb_and_compose(
+                                                true,
+                                                kb_layer,
+                                                kb_pressed,
+                                                compose_buf.get(..compose_len).unwrap_or(&[]),
+                                            );
+                                        }
+                                        display::KbKey::Backspace => {
+                                            if compose_len > 0 {
+                                                compose_len -= 1;
+                                            }
+                                            if compose_len == 0 && kb_layer == 0 {
+                                                kb_layer = 1;
+                                            }
+                                            bksp_held_since_ms = Some(now);
+                                            bksp_last_rep_ms = now;
+                                            app_ref.set_kb_and_compose(
+                                                true,
+                                                kb_layer,
+                                                kb_pressed,
+                                                compose_buf.get(..compose_len).unwrap_or(&[]),
+                                            );
+                                        }
+                                        display::KbKey::Shift => {
+                                            kb_layer = match kb_layer {
+                                                0 => 1,
+                                                1 => 2,
+                                                _ => 0,
+                                            };
+                                            app_ref.set_kb_ui(true, kb_layer, kb_pressed);
+                                        }
+                                        display::KbKey::ToggleNum => {
+                                            kb_layer = if kb_layer >= 3 {
+                                                if compose_len == 0 {
+                                                    1
+                                                } else {
+                                                    0
+                                                }
+                                            } else {
+                                                3
+                                            };
+                                            app_ref.set_kb_ui(true, kb_layer, kb_pressed);
+                                        }
+                                        display::KbKey::ToggleSym => {
+                                            kb_layer = if kb_layer == 4 { 3 } else { 4 };
+                                            app_ref.set_kb_ui(true, kb_layer, kb_pressed);
+                                        }
+                                        display::KbKey::Send => {
+                                            if compose_len > 0 {
+                                                if let Ok(msg) = core::str::from_utf8(
+                                                    compose_buf.get(..compose_len).unwrap_or(&[]),
+                                                ) {
+                                                    app_ref.send_composed_message(msg);
+                                                }
+                                                compose_len = 0;
+                                                kb_layer = 1;
+                                                kb_pressed = None;
+                                                app_ref.set_kb_and_compose(
+                                                    true,
+                                                    kb_layer,
+                                                    None,
+                                                    &[],
+                                                );
+                                            } else if app_ref.selected_peer().is_some() {
+                                                app_ref.initiate_selected_dm();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if touch_was_down && kb_open {
+                        // Hold-to-repeat on Backspace (`DEL`) after 420 ms initial hold
+                        if let Some(held_since) = bksp_held_since_ms {
+                            if now.saturating_sub(held_since) >= 420
+                                && now.saturating_sub(bksp_last_rep_ms) >= 85
+                                && compose_len > 0
+                            {
+                                bksp_last_rep_ms = now;
+                                compose_len -= 1;
+                                if compose_len == 0 && kb_layer == 0 {
+                                    kb_layer = 1;
+                                }
+                                app_ref.set_kb_and_compose(
+                                    true,
+                                    kb_layer,
+                                    kb_pressed,
+                                    compose_buf.get(..compose_len).unwrap_or(&[]),
+                                );
                             }
                         }
                     }
                     touch_was_down = true;
                 } else {
+                    if kb_pressed.is_some() {
+                        kb_pressed = None;
+                        if kb_open {
+                            app_ref.set_kb_ui(true, kb_layer, None);
+                        }
+                    }
+                    bksp_held_since_ms = None;
                     touch_was_down = false;
                 }
             }

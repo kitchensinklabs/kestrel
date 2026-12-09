@@ -94,6 +94,25 @@ const fn palette_for(theme: UiTheme) -> Palette {
     }
 }
 
+/// Key action emitted by the on-screen touchscreen keyboard on the P4 AMOLED (`568×1232`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KbKey {
+    /// Printable ASCII character key.
+    Char(u8),
+    /// Shift / Caps Lock modifier (`Lower -> ShiftOnce -> CapsLock -> Lower`).
+    Shift,
+    /// Backspace / delete last character (supports hold-to-repeat).
+    Backspace,
+    /// Toggle between Alpha (`abc`/`ABC`) and Numbers/Symbols (`123`) layers.
+    ToggleNum,
+    /// Toggle between `123` and Extra Symbols (`SYM`) layers.
+    ToggleSym,
+    /// Space bar (`' '`).
+    Space,
+    /// Send composed message (or initiate DM pairing if draft empty on unpaired DM target).
+    Send,
+}
+
 /// Interactive touch hit-test action for the AMOLED display (`568×1232`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TouchAction {
@@ -115,10 +134,210 @@ pub enum TouchAction {
     ToggleBridgeMaster,
     /// Tap the top-right `BLE` status pill to rescan/reconnect or inspect piconet status.
     BlePill,
+    /// Open the on-screen touchscreen QWERTY keyboard on the `CHAT` page.
+    OpenKeyboard,
+    /// Dismiss the on-screen touchscreen keyboard (preserving any current draft).
+    CloseKeyboard,
+    /// Cycle message destination (`GRP <-> verified peers`) directly from the keyboard compose bar.
+    KbCycleTarget,
+    /// Clear the current keyboard compose draft.
+    KbClear,
+    /// Tactile key press on the 4-row touchscreen keyboard.
+    KbKey { row: u8, col: u8, key: KbKey },
+}
+
+#[derive(Clone, Copy)]
+struct KbKeySpec {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    label: &'static str,
+    key: KbKey,
+    row: u8,
+    col: u8,
+}
+
+const KB_ROW_Y: [usize; 4] = [752, 866, 980, 1094];
+const KB_KEY_H: usize = 104;
+
+const KB_L0_R0: [&str; 10] = ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"];
+const KB_L0_R1: [&str; 9] = ["a", "s", "d", "f", "g", "h", "j", "k", "l"];
+const KB_L0_R2: [&str; 7] = ["z", "x", "c", "v", "b", "n", "m"];
+
+const KB_L1_R0: [&str; 10] = ["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"];
+const KB_L1_R1: [&str; 9] = ["A", "S", "D", "F", "G", "H", "J", "K", "L"];
+const KB_L1_R2: [&str; 7] = ["Z", "X", "C", "V", "B", "N", "M"];
+
+const KB_L3_R0: [&str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
+const KB_L3_R1: [&str; 9] = ["@", "#", "$", "%", "&", "-", "+", "(", ")"];
+const KB_L3_R2: [&str; 7] = ["!", "\"", "'", ":", ";", "/", "?"];
+
+const KB_L4_R0: [&str; 10] = ["[", "]", "{", "}", "#", "%", "^", "*", "+", "="];
+const KB_L4_R1: [&str; 9] = ["_", "\\", "|", "~", "<", ">", "$", "&", "@"];
+const KB_L4_R2: [&str; 7] = ["!", "?", ",", ".", "'", "\"", "/"];
+
+fn for_each_kb_key(layer: u8, mut f: impl FnMut(KbKeySpec)) {
+    // Row 0: 10 character keys (`x = 16..552`, w=50, gap=4)
+    let r0 = match layer {
+        0 => &KB_L0_R0,
+        1 | 2 => &KB_L1_R0,
+        3 => &KB_L3_R0,
+        _ => &KB_L4_R0,
+    };
+    for (col, &lbl) in r0.iter().enumerate() {
+        let ch = lbl.as_bytes().first().copied().unwrap_or(b' ');
+        f(KbKeySpec {
+            x: 16 + col * 54,
+            y: KB_ROW_Y[0],
+            w: 50,
+            h: KB_KEY_H,
+            label: lbl,
+            key: KbKey::Char(ch),
+            row: 0,
+            col: col as u8,
+        });
+    }
+
+    // Row 1: 9 staggered character keys (`x = 21..547`, w=54, gap=5)
+    let r1 = match layer {
+        0 => &KB_L0_R1,
+        1 | 2 => &KB_L1_R1,
+        3 => &KB_L3_R1,
+        _ => &KB_L4_R1,
+    };
+    for (col, &lbl) in r1.iter().enumerate() {
+        let ch = lbl.as_bytes().first().copied().unwrap_or(b' ');
+        f(KbKeySpec {
+            x: 21 + col * 59,
+            y: KB_ROW_Y[1],
+            w: 54,
+            h: KB_KEY_H,
+            label: lbl,
+            key: KbKey::Char(ch),
+            row: 1,
+            col: col as u8,
+        });
+    }
+
+    // Row 2: [SHIFT/CAPS/SYM/123] + 7 character keys + [DEL]
+    let (left_lbl, left_key) = match layer {
+        0 => ("SHF", KbKey::Shift),
+        1 => ("SHF*", KbKey::Shift),
+        2 => ("CAPS", KbKey::Shift),
+        3 => ("SYM", KbKey::ToggleSym),
+        _ => ("123", KbKey::ToggleSym),
+    };
+    f(KbKeySpec {
+        x: 16,
+        y: KB_ROW_Y[2],
+        w: 76,
+        h: KB_KEY_H,
+        label: left_lbl,
+        key: left_key,
+        row: 2,
+        col: 0,
+    });
+
+    let r2 = match layer {
+        0 => &KB_L0_R2,
+        1 | 2 => &KB_L1_R2,
+        3 => &KB_L3_R2,
+        _ => &KB_L4_R2,
+    };
+    for (i, &lbl) in r2.iter().enumerate() {
+        let ch = lbl.as_bytes().first().copied().unwrap_or(b' ');
+        f(KbKeySpec {
+            x: 98 + i * 53,
+            y: KB_ROW_Y[2],
+            w: 49,
+            h: KB_KEY_H,
+            label: lbl,
+            key: KbKey::Char(ch),
+            row: 2,
+            col: (i + 1) as u8,
+        });
+    }
+
+    f(KbKeySpec {
+        x: 471,
+        y: KB_ROW_Y[2],
+        w: 81,
+        h: KB_KEY_H,
+        label: "DEL",
+        key: KbKey::Backspace,
+        row: 2,
+        col: 8,
+    });
+
+    // Row 3: [123/ABC] + [punct1] + [SPACE] + [punct2] + [SEND]
+    let num_lbl = if layer >= 3 { "ABC" } else { "123" };
+    f(KbKeySpec {
+        x: 16,
+        y: KB_ROW_Y[3],
+        w: 96,
+        h: KB_KEY_H,
+        label: num_lbl,
+        key: KbKey::ToggleNum,
+        row: 3,
+        col: 0,
+    });
+
+    let (p1_lbl, p1_ch, p2_lbl, p2_ch) = match layer {
+        3 => ("_", b'_', "=", b'='),
+        4 => ("-", b'-', ":", b':'),
+        _ => (",", b',', ".", b'.'),
+    };
+    f(KbKeySpec {
+        x: 118,
+        y: KB_ROW_Y[3],
+        w: 54,
+        h: KB_KEY_H,
+        label: p1_lbl,
+        key: KbKey::Char(p1_ch),
+        row: 3,
+        col: 1,
+    });
+    f(KbKeySpec {
+        x: 178,
+        y: KB_ROW_Y[3],
+        w: 192,
+        h: KB_KEY_H,
+        label: "SPACE",
+        key: KbKey::Space,
+        row: 3,
+        col: 2,
+    });
+    f(KbKeySpec {
+        x: 376,
+        y: KB_ROW_Y[3],
+        w: 54,
+        h: KB_KEY_H,
+        label: p2_lbl,
+        key: KbKey::Char(p2_ch),
+        row: 3,
+        col: 3,
+    });
+    f(KbKeySpec {
+        x: 436,
+        y: KB_ROW_Y[3],
+        w: 116,
+        h: KB_KEY_H,
+        label: "SEND",
+        key: KbKey::Send,
+        row: 3,
+        col: 4,
+    });
 }
 
 /// Map a portrait panel coordinate `(x, y)` in `0..WIDTH × 0..HEIGHT` to an on-screen action.
-pub fn hit_test_touch(x: usize, y: usize, ui_page: u8) -> Option<TouchAction> {
+pub fn hit_test_touch(
+    x: usize,
+    y: usize,
+    ui_page: u8,
+    kb_open: bool,
+    kb_layer: u8,
+) -> Option<TouchAction> {
     // Top Header Bar BLE status pill (`x = 416..548, y = 28..104`)
     if (416..=548).contains(&x) && (28..=104).contains(&y) {
         return Some(TouchAction::BlePill);
@@ -134,8 +353,42 @@ pub fn hit_test_touch(x: usize, y: usize, ui_page: u8) -> Option<TouchAction> {
         }
     }
 
+    // Active Touchscreen Keyboard Overlay (`y = 624..1232`)
+    if kb_open {
+        // Compose Preview Bar controls (`y = 624..736`)
+        if (624..=684).contains(&y) {
+            if (20..=222).contains(&x) {
+                return Some(TouchAction::KbCycleTarget);
+            } else if (370..=456).contains(&x) {
+                return Some(TouchAction::KbClear);
+            } else if (458..=552).contains(&x) {
+                return Some(TouchAction::CloseKeyboard);
+            }
+        }
+        // 4-Row Touch Keyboard keys (`y = 746..1210`) — include tiny +/- 3px gutter forgiveness
+        let mut hit = None;
+        for_each_kb_key(kb_layer, |k| {
+            if hit.is_none()
+                && x >= k.x.saturating_sub(2)
+                && x <= k.x + k.w + 2
+                && y >= k.y.saturating_sub(3)
+                && y <= k.y + k.h + 3
+            {
+                hit = Some(TouchAction::KbKey {
+                    row: k.row,
+                    col: k.col,
+                    key: k.key,
+                });
+            }
+        });
+        return hit;
+    }
+
     // Page-specific interactive targets
-    if ui_page == 1 && (176..=234).contains(&y) {
+    if ui_page == 0 && (24..=544).contains(&x) && (794..=1074).contains(&y) {
+        // Tapping the latest-message card on DASH jumps straight into CHAT compose keyboard!
+        return Some(TouchAction::OpenKeyboard);
+    } else if ui_page == 1 && (176..=234).contains(&y) {
         // CHAT filter pills (`ALL`, `KS`, `EXT`, `BLE`)
         if (24..=148).contains(&x) {
             return Some(TouchAction::SelectFilter(ChatFilter::All));
@@ -146,6 +399,9 @@ pub fn hit_test_touch(x: usize, y: usize, ui_page: u8) -> Option<TouchAction> {
         } else if (420..=544).contains(&x) {
             return Some(TouchAction::SelectFilter(ChatFilter::Ble));
         }
+    } else if ui_page == 1 && (24..=544).contains(&x) && (968..=1074).contains(&y) {
+        // CHAT Compose Input Bar — tap anywhere to slide open the QWERTY keyboard!
+        return Some(TouchAction::OpenKeyboard);
     } else if ui_page == 2 && (24..=544).contains(&x) && (278..=1066).contains(&y) {
         let rel = y - 278;
         let idx = rel / 158;
@@ -165,7 +421,11 @@ pub fn hit_test_touch(x: usize, y: usize, ui_page: u8) -> Option<TouchAction> {
     if (20..=152).contains(&x) {
         Some(TouchAction::Beacon)
     } else if (154..=284).contains(&x) {
-        Some(TouchAction::ActionButton)
+        if ui_page == 1 {
+            Some(TouchAction::OpenKeyboard)
+        } else {
+            Some(TouchAction::ActionButton)
+        }
     } else if (286..=416).contains(&x) {
         Some(TouchAction::ToggleTheme)
     } else if (418..=548).contains(&x) {
@@ -182,6 +442,7 @@ fn glyph_5x7(c: u8) -> [u8; 5] {
         b'!' => [0x00, 0x00, 0x5F, 0x00, 0x00],
         b'"' => [0x00, 0x07, 0x00, 0x07, 0x00],
         b'#' => [0x14, 0x7F, 0x14, 0x7F, 0x14],
+        b'$' => [0x24, 0x2A, 0x7F, 0x2A, 0x12],
         b'%' => [0x23, 0x13, 0x08, 0x64, 0x62],
         b'&' => [0x36, 0x49, 0x55, 0x22, 0x50],
         b'\'' => [0x00, 0x05, 0x03, 0x00, 0x00],
@@ -204,41 +465,72 @@ fn glyph_5x7(c: u8) -> [u8; 5] {
         b'8' => [0x36, 0x49, 0x49, 0x49, 0x36],
         b'9' => [0x06, 0x49, 0x49, 0x29, 0x1E],
         b':' => [0x00, 0x36, 0x36, 0x00, 0x00],
+        b';' => [0x00, 0x56, 0x36, 0x00, 0x00],
         b'<' => [0x08, 0x14, 0x22, 0x41, 0x00],
         b'=' => [0x14, 0x14, 0x14, 0x14, 0x14],
         b'>' => [0x00, 0x41, 0x22, 0x14, 0x08],
         b'?' => [0x02, 0x01, 0x51, 0x09, 0x06],
         b'@' => [0x32, 0x49, 0x79, 0x41, 0x3E],
-        b'A' | b'a' => [0x7E, 0x11, 0x11, 0x11, 0x7E],
-        b'B' | b'b' => [0x7F, 0x49, 0x49, 0x49, 0x36],
-        b'C' | b'c' => [0x3E, 0x41, 0x41, 0x41, 0x22],
-        b'D' | b'd' => [0x7F, 0x41, 0x41, 0x22, 0x1C],
-        b'E' | b'e' => [0x7F, 0x49, 0x49, 0x49, 0x41],
-        b'F' | b'f' => [0x7F, 0x09, 0x09, 0x09, 0x01],
-        b'G' | b'g' => [0x3E, 0x41, 0x49, 0x49, 0x7A],
-        b'H' | b'h' => [0x7F, 0x08, 0x08, 0x08, 0x7F],
-        b'I' | b'i' => [0x00, 0x41, 0x7F, 0x41, 0x00],
-        b'J' | b'j' => [0x20, 0x40, 0x41, 0x3F, 0x01],
-        b'K' | b'k' => [0x7F, 0x08, 0x14, 0x22, 0x41],
-        b'L' | b'l' => [0x7F, 0x40, 0x40, 0x40, 0x40],
-        b'M' | b'm' => [0x7F, 0x02, 0x0C, 0x02, 0x7F],
-        b'N' | b'n' => [0x7F, 0x04, 0x08, 0x10, 0x7F],
-        b'O' | b'o' => [0x3E, 0x41, 0x41, 0x41, 0x3E],
-        b'P' | b'p' => [0x7F, 0x09, 0x09, 0x09, 0x06],
-        b'Q' | b'q' => [0x3E, 0x41, 0x51, 0x21, 0x5E],
-        b'R' | b'r' => [0x7F, 0x09, 0x19, 0x29, 0x46],
-        b'S' | b's' => [0x46, 0x49, 0x49, 0x49, 0x31],
-        b'T' | b't' => [0x01, 0x01, 0x7F, 0x01, 0x01],
-        b'U' | b'u' => [0x3F, 0x40, 0x40, 0x40, 0x3F],
-        b'V' | b'v' => [0x1F, 0x20, 0x40, 0x20, 0x1F],
-        b'W' | b'w' => [0x3F, 0x40, 0x38, 0x40, 0x3F],
-        b'X' | b'x' => [0x63, 0x14, 0x08, 0x14, 0x63],
-        b'Y' | b'y' => [0x07, 0x08, 0x70, 0x08, 0x07],
-        b'Z' | b'z' => [0x61, 0x51, 0x49, 0x45, 0x43],
+        b'A' => [0x7E, 0x11, 0x11, 0x11, 0x7E],
+        b'B' => [0x7F, 0x49, 0x49, 0x49, 0x36],
+        b'C' => [0x3E, 0x41, 0x41, 0x41, 0x22],
+        b'D' => [0x7F, 0x41, 0x41, 0x22, 0x1C],
+        b'E' => [0x7F, 0x49, 0x49, 0x49, 0x41],
+        b'F' => [0x7F, 0x09, 0x09, 0x09, 0x01],
+        b'G' => [0x3E, 0x41, 0x49, 0x49, 0x7A],
+        b'H' => [0x7F, 0x08, 0x08, 0x08, 0x7F],
+        b'I' => [0x00, 0x41, 0x7F, 0x41, 0x00],
+        b'J' => [0x20, 0x40, 0x41, 0x3F, 0x01],
+        b'K' => [0x7F, 0x08, 0x14, 0x22, 0x41],
+        b'L' => [0x7F, 0x40, 0x40, 0x40, 0x40],
+        b'M' => [0x7F, 0x02, 0x0C, 0x02, 0x7F],
+        b'N' => [0x7F, 0x04, 0x08, 0x10, 0x7F],
+        b'O' => [0x3E, 0x41, 0x41, 0x41, 0x3E],
+        b'P' => [0x7F, 0x09, 0x09, 0x09, 0x06],
+        b'Q' => [0x3E, 0x41, 0x51, 0x21, 0x5E],
+        b'R' => [0x7F, 0x09, 0x19, 0x29, 0x46],
+        b'S' => [0x46, 0x49, 0x49, 0x49, 0x31],
+        b'T' => [0x01, 0x01, 0x7F, 0x01, 0x01],
+        b'U' => [0x3F, 0x40, 0x40, 0x40, 0x3F],
+        b'V' => [0x1F, 0x20, 0x40, 0x20, 0x1F],
+        b'W' => [0x3F, 0x40, 0x38, 0x40, 0x3F],
+        b'X' => [0x63, 0x14, 0x08, 0x14, 0x63],
+        b'Y' => [0x07, 0x08, 0x70, 0x08, 0x07],
+        b'Z' => [0x61, 0x51, 0x49, 0x45, 0x43],
         b'[' => [0x00, 0x7F, 0x41, 0x41, 0x00],
+        b'\\' => [0x02, 0x04, 0x08, 0x10, 0x20],
         b']' => [0x00, 0x41, 0x41, 0x7F, 0x00],
+        b'^' => [0x04, 0x02, 0x01, 0x02, 0x04],
         b'_' => [0x40, 0x40, 0x40, 0x40, 0x40],
+        b'a' => [0x20, 0x54, 0x54, 0x54, 0x78],
+        b'b' => [0x7F, 0x48, 0x44, 0x44, 0x38],
+        b'c' => [0x38, 0x44, 0x44, 0x44, 0x20],
+        b'd' => [0x38, 0x44, 0x44, 0x48, 0x7F],
+        b'e' => [0x38, 0x54, 0x54, 0x54, 0x18],
+        b'f' => [0x08, 0x7E, 0x09, 0x01, 0x02],
+        b'g' => [0x0C, 0x52, 0x52, 0x52, 0x3E],
+        b'h' => [0x7F, 0x08, 0x04, 0x04, 0x78],
+        b'i' => [0x00, 0x44, 0x7D, 0x40, 0x00],
+        b'j' => [0x20, 0x40, 0x44, 0x3D, 0x00],
+        b'k' => [0x7F, 0x10, 0x28, 0x44, 0x00],
+        b'l' => [0x00, 0x41, 0x7F, 0x40, 0x00],
+        b'm' => [0x7C, 0x04, 0x18, 0x04, 0x78],
+        b'n' => [0x7C, 0x08, 0x04, 0x04, 0x78],
+        b'o' => [0x38, 0x44, 0x44, 0x44, 0x38],
+        b'p' => [0x7C, 0x14, 0x14, 0x14, 0x08],
+        b'q' => [0x08, 0x14, 0x14, 0x18, 0x7C],
+        b'r' => [0x7C, 0x08, 0x04, 0x04, 0x08],
+        b's' => [0x48, 0x54, 0x54, 0x54, 0x20],
+        b't' => [0x04, 0x3F, 0x44, 0x40, 0x20],
+        b'u' => [0x3C, 0x40, 0x40, 0x20, 0x7C],
+        b'v' => [0x1C, 0x20, 0x40, 0x20, 0x1C],
+        b'w' => [0x3C, 0x40, 0x30, 0x40, 0x3C],
+        b'x' => [0x44, 0x28, 0x10, 0x28, 0x44],
+        b'y' => [0x0C, 0x50, 0x50, 0x50, 0x3C],
+        b'z' => [0x44, 0x64, 0x54, 0x4C, 0x44],
+        b'{' => [0x00, 0x08, 0x36, 0x41, 0x00],
         b'|' => [0x00, 0x00, 0x7F, 0x00, 0x00],
+        b'}' => [0x00, 0x41, 0x36, 0x08, 0x00],
         b'~' => [0x08, 0x04, 0x08, 0x10, 0x08],
         _ => [0x00, 0x00, 0x00, 0x00, 0x00],
     }
@@ -559,6 +851,252 @@ fn tier_marker(tier: u8) -> char {
     }
 }
 
+fn draw_chat_card(
+    fb: &mut [u8],
+    entry: &kestrel_bench_app::ChatEntry,
+    y0: usize,
+    card_h: usize,
+    p: &Palette,
+) {
+    let accent = origin_color(entry.src_net_family, entry.trust_tier, p);
+    draw_card(fb, 24, y0, WIDTH - 48, card_h, accent, p);
+
+    let mut badge = LineBuf::<12>::new();
+    let _ = write!(
+        badge,
+        "{}{}",
+        entry.net_tag_str(),
+        tier_marker(entry.trust_tier)
+    );
+    draw_pill(
+        fb,
+        42,
+        y0 + 14,
+        112,
+        32,
+        accent,
+        p.pill_fg,
+        2,
+        badge.as_str(),
+    );
+
+    let tr_bg = if entry.via_ble { p.cyan } else { p.card_alt };
+    let tr_fg = if entry.via_ble { p.pill_fg } else { p.text };
+    draw_pill(
+        fb,
+        162,
+        y0 + 14,
+        60,
+        32,
+        tr_bg,
+        tr_fg,
+        2,
+        if entry.via_ble { "BLE" } else { "RF" },
+    );
+
+    let src_s = core::str::from_utf8(&entry.src_short).unwrap_or("????");
+    let mut meta = LineBuf::<24>::new();
+    if entry.ack_state == 2 {
+        let _ = write!(meta, "{} ACK+", src_s);
+    } else if entry.ack_state == 1 {
+        let _ = write!(meta, "{} SENT", src_s);
+    } else if entry.rssi != 0 {
+        let _ = write!(meta, "{} {}H {}dB", src_s, entry.hops, entry.rssi);
+    } else {
+        let _ = write!(meta, "{} {}H", src_s, entry.hops);
+    }
+    draw_text(fb, 232, y0 + 23, 2, meta.as_str(), p.muted, p.card);
+
+    if let Some((hh, mm)) = entry.local_hhmm {
+        let mut ts = LineBuf::<6>::new();
+        let _ = write!(ts, "{:02}:{:02}", hh, mm);
+        draw_text(fb, 472, y0 + 23, 2, ts.as_str(), p.muted, p.card);
+    }
+
+    let txt_s = core::str::from_utf8(entry.text.get(..entry.text_len).unwrap_or(&[])).unwrap_or("");
+    let la = txt_s.get(..txt_s.len().min(26)).unwrap_or("");
+    let lb = if txt_s.len() > 26 {
+        txt_s.get(26..txt_s.len().min(52)).unwrap_or("")
+    } else {
+        ""
+    };
+    let line1_y = y0 + 58;
+    draw_text(fb, 42, line1_y, 3, la, p.text, p.card);
+    if !lb.is_empty() && card_h >= 128 {
+        draw_text(fb, 42, line1_y + 34, 3, lb, p.text, p.card);
+    }
+}
+
+fn draw_touch_keyboard(fb: &mut [u8], s: &DisplayState, p: &Palette) {
+    // 1. Live 3-message chat feed above the keyboard (`y = 176..616`)
+    let mut matched = [0usize; 3];
+    let mut mcount = 0usize;
+    for i in (0..s.chat_count).rev() {
+        if mcount >= 3 {
+            break;
+        }
+        if let Some(e) = s.chat_log.get(i) {
+            if s.chat_filter.matches(e) {
+                matched[mcount] = i;
+                mcount += 1;
+            }
+        }
+    }
+    if mcount == 0 {
+        draw_card(fb, 24, 184, WIDTH - 48, 160, p.cyan, p);
+        draw_text(fb, 46, 224, 3, "No messages yet", p.muted, p.card);
+        draw_text(
+            fb,
+            46,
+            274,
+            2,
+            "Type below and tap SEND to transmit over LoRa",
+            p.text,
+            p.card,
+        );
+    } else {
+        for slot in 0..mcount {
+            let idx = matched[mcount - 1 - slot];
+            draw_chat_card(fb, &s.chat_log[idx], 178 + slot * 144, 134, p);
+        }
+    }
+
+    // 2. Rich Compose Preview Bar (`x = 16..552, y = 624..732`)
+    let bar_accent = if s.selected_peer_dm_ready {
+        p.green
+    } else if s.selected_peer.is_some() {
+        p.amber
+    } else {
+        p.cyan
+    };
+    fill_rect(fb, 16, 624, WIDTH - 32, 108, bar_accent);
+    fill_rect(fb, 18, 626, WIDTH - 36, 104, p.card);
+
+    // Tappable Target Pill (`x = 28..214, y = 634..672`)
+    let mut tgt_lbl = LineBuf::<16>::new();
+    if s.selected_peer.is_some() {
+        let s4 = core::str::from_utf8(&s.selected_peer_hex[..4]).unwrap_or("????");
+        if s.selected_peer_dm_ready {
+            let _ = write!(tgt_lbl, "DM:{} OK", s4);
+        } else {
+            let _ = write!(tgt_lbl, "DM:{} PAIR", s4);
+        }
+    } else {
+        let _ = write!(tgt_lbl, "GRP MODE-A");
+    }
+    draw_pill(
+        fb,
+        28,
+        634,
+        184,
+        38,
+        bar_accent,
+        p.pill_fg,
+        2,
+        tgt_lbl.as_str(),
+    );
+
+    // Character counter (`x = 224, y = 645`)
+    let mut cnt_lbl = LineBuf::<10>::new();
+    let _ = write!(cnt_lbl, "{}/64", s.compose_len);
+    draw_text(fb, 224, 646, 2, cnt_lbl.as_str(), p.muted, p.card);
+
+    // CLR pill (`x = 376..452, y = 634..672`)
+    let clr_fill = if s.compose_len > 0 { p.card_alt } else { p.bg };
+    let clr_fg = if s.compose_len > 0 { p.red } else { p.muted };
+    fill_rect(fb, 376, 634, 76, 38, p.border);
+    fill_rect(fb, 378, 636, 72, 34, clr_fill);
+    draw_text(fb, 396, 646, 2, "CLR", clr_fg, clr_fill);
+
+    // HIDE pill (`x = 462..540, y = 634..672`)
+    fill_rect(fb, 462, 634, 78, 38, p.border);
+    fill_rect(fb, 464, 636, 74, 34, p.card_alt);
+    draw_text(fb, 477, 646, 2, "HIDE", p.text, p.card_alt);
+
+    // Live Typed Text Line (`y = 688`, scale 3 = 18px per char -> 27 visible chars + cursor)
+    if s.compose_len > 0 {
+        let typed =
+            core::str::from_utf8(s.compose.get(..s.compose_len).unwrap_or(&[])).unwrap_or("");
+        let start = typed.len().saturating_sub(26);
+        let vis = typed.get(start..).unwrap_or("");
+        draw_text(fb, 28, 690, 3, vis, p.text, p.card);
+        let cursor_x = (28 + vis.len() * 18 + 2).min(WIDTH - 32);
+        fill_rect(fb, cursor_x, 686, 5, 28, bar_accent);
+    } else {
+        draw_text(fb, 28, 690, 3, "Type a message...", p.muted, p.card);
+        fill_rect(fb, 28, 686, 4, 28, bar_accent);
+    }
+
+    // 3. Recessed Keyboard Deck (`y = 740..1232`)
+    let deck_bg = match s.theme {
+        UiTheme::Dark => rgb565(6, 10, 16),
+        UiTheme::Light => rgb565(212, 221, 232),
+    };
+    let bevel_shadow = match s.theme {
+        UiTheme::Dark => rgb565(2, 4, 8),
+        UiTheme::Light => rgb565(156, 172, 190),
+    };
+    fill_rect(fb, 0, 740, WIDTH, HEIGHT - 740, deck_bg);
+    fill_rect(fb, 0, 740, WIDTH, 2, p.border);
+
+    // 4. Tactile 4-Row Keycaps
+    for_each_kb_key(s.kb_layer, |k| {
+        let pressed = s.kb_pressed == Some((k.row, k.col));
+        let (key_bg, key_fg, key_border, scale) = if pressed {
+            (
+                p.cyan,
+                p.pill_fg,
+                p.cyan,
+                if k.label.len() == 1 { 4 } else { 3 },
+            )
+        } else {
+            match k.key {
+                KbKey::Send => {
+                    if s.compose_len > 0 {
+                        (p.green, p.pill_fg, p.green, 3)
+                    } else if s.selected_peer.is_some() && !s.selected_peer_dm_ready {
+                        (p.amber, p.pill_fg, p.amber, 3)
+                    } else {
+                        (p.card_alt, p.muted, p.border, 3)
+                    }
+                }
+                KbKey::Shift => match s.kb_layer {
+                    2 => (p.amber, p.pill_fg, p.amber, 2),
+                    1 => (p.card_alt, p.cyan, p.cyan, 2),
+                    _ => (p.card_alt, p.text, p.border, 2),
+                },
+                KbKey::Backspace => (p.card_alt, p.red, p.border, 2),
+                KbKey::ToggleNum | KbKey::ToggleSym => (p.card_alt, p.cyan, p.border, 2),
+                KbKey::Space => (p.card, p.muted, p.border, 2),
+                KbKey::Char(_) => (p.card, p.text, p.border, 4),
+            }
+        };
+
+        // Subtle tactile bottom bevel shadow + clean keycap
+        fill_rect(fb, k.x + 2, k.y + k.h - 2, k.w - 4, 4, bevel_shadow);
+        fill_rect(fb, k.x, k.y, k.w, k.h - 2, key_border);
+        if k.w > 4 && k.h > 6 {
+            fill_rect(fb, k.x + 2, k.y + 2, k.w - 4, k.h - 6, key_bg);
+        }
+
+        let lbl = if k.key == KbKey::Send
+            && s.compose_len == 0
+            && s.selected_peer.is_some()
+            && !s.selected_peer_dm_ready
+        {
+            "PAIR"
+        } else {
+            k.label
+        };
+        let char_w = 6 * scale;
+        let text_w = lbl.len() * char_w;
+        let text_h = 7 * scale;
+        let tx = k.x + k.w.saturating_sub(text_w) / 2;
+        let ty = k.y + (k.h - 2).saturating_sub(text_h) / 2;
+        draw_text(fb, tx, ty, scale, lbl, key_fg, key_bg);
+    });
+}
+
 impl DisplaySink for Rm69a10Display<'_> {
     fn render(&mut self, s: &DisplayState) {
         let Some(dpi) = self.dpi.as_mut() else {
@@ -618,6 +1156,13 @@ impl DisplaySink for Rm69a10Display<'_> {
             );
         }
 
+        if s.kb_open {
+            draw_touch_keyboard(fb, s, &p);
+            dpi.commit();
+            self.front_idx ^= 1;
+            return;
+        }
+
         match s.ui_page {
             1 => {
                 // PAGE 1: Unified Multi-Mesh Chat Feed with Provenance Filter Pills
@@ -670,83 +1215,50 @@ impl DisplaySink for Rm69a10Display<'_> {
                 if mcount == 0 {
                     draw_card(fb, 24, 244, WIDTH - 48, 210, p.muted, &p);
                     draw_text(fb, 46, 286, 4, "NO MESSAGES", p.muted, p.card);
-                    draw_text(fb, 46, 350, 3, "TAP PING OR CHANGE FILTER", p.text, p.card);
+                    draw_text(fb, 46, 350, 3, "TAP BELOW TO TYPE OR PING", p.text, p.card);
                 } else {
                     for slot in 0..mcount {
                         let idx = matched[mcount - 1 - slot];
-                        let entry = &s.chat_log[idx];
-                        let y0 = 244 + slot * 208;
-                        let accent = origin_color(entry.src_net_family, entry.trust_tier, &p);
-                        draw_card(fb, 24, y0, WIDTH - 48, 194, accent, &p);
-
-                        // Top provenance badge + transport + hops/RSSI + ACK pill
-                        let mut badge = LineBuf::<12>::new();
-                        let _ = write!(
-                            badge,
-                            "{}{}",
-                            entry.net_tag_str(),
-                            tier_marker(entry.trust_tier)
-                        );
-                        draw_pill(
-                            fb,
-                            42,
-                            y0 + 16,
-                            116,
-                            36,
-                            accent,
-                            p.pill_fg,
-                            2,
-                            badge.as_str(),
-                        );
-
-                        let tr_bg = if entry.via_ble { p.cyan } else { p.card_alt };
-                        let tr_fg = if entry.via_ble { p.pill_fg } else { p.text };
-                        draw_pill(
-                            fb,
-                            166,
-                            y0 + 16,
-                            62,
-                            36,
-                            tr_bg,
-                            tr_fg,
-                            2,
-                            if entry.via_ble { "BLE" } else { "RF" },
-                        );
-
-                        let src_s = core::str::from_utf8(&entry.src_short).unwrap_or("????");
-                        let mut meta = LineBuf::<24>::new();
-                        if entry.ack_state == 2 {
-                            let _ = write!(meta, "{} ACK+", src_s);
-                        } else if entry.ack_state == 1 {
-                            let _ = write!(meta, "{} SENT", src_s);
-                        } else if entry.rssi != 0 {
-                            let _ = write!(meta, "{} {}H {}dB", src_s, entry.hops, entry.rssi);
-                        } else {
-                            let _ = write!(meta, "{} {}H", src_s, entry.hops);
-                        }
-                        draw_text(fb, 238, y0 + 26, 2, meta.as_str(), p.muted, p.card);
-
-                        if let Some((hh, mm)) = entry.local_hhmm {
-                            let mut ts = LineBuf::<6>::new();
-                            let _ = write!(ts, "{:02}:{:02}", hh, mm);
-                            draw_text(fb, 472, y0 + 26, 2, ts.as_str(), p.muted, p.card);
-                        }
-
-                        let txt_s =
-                            core::str::from_utf8(entry.text.get(..entry.text_len).unwrap_or(&[]))
-                                .unwrap_or("");
-                        let la = txt_s.get(..txt_s.len().min(20)).unwrap_or("");
-                        let lb = if txt_s.len() > 20 {
-                            txt_s.get(20..txt_s.len().min(32)).unwrap_or("")
-                        } else {
-                            ""
-                        };
-                        draw_text(fb, 42, y0 + 74, 4, la, p.text, p.card);
-                        if !lb.is_empty() {
-                            draw_text(fb, 42, y0 + 124, 4, lb, p.text, p.card);
-                        }
+                        draw_chat_card(fb, &s.chat_log[idx], 242 + slot * 178, 166, &p);
                     }
                 }
+
+                // Interactive Compose Input Bar (`x = 24..544, y = 970..1072`)
+                let bar_accent = if s.selected_peer_dm_ready {
+                    p.green
+                } else if s.selected_peer.is_some() {
+                    p.amber
+                } else {
+                    p.cyan
+                };
+                draw_card(fb, 24, 970, WIDTH - 48, 102, bar_accent, &p);
+                let mut tgt_s = LineBuf::<8>::new();
+                if s.selected_peer.is_some() {
+                    let s4 = core::str::from_utf8(&s.selected_peer_hex[..4]).unwrap_or("????");
+                    let _ = write!(tgt_s, "DM:{}", s4);
+                } else {
+                    let _ = write!(tgt_s, "GRP");
+                }
+                draw_pill(
+                    fb,
+                    40,
+                    996,
+                    94,
+                    50,
+                    bar_accent,
+                    p.pill_fg,
+                    2,
+                    tgt_s.as_str(),
+                );
+                if s.compose_len > 0 {
+                    let draft = core::str::from_utf8(s.compose.get(..s.compose_len).unwrap_or(&[]))
+                        .unwrap_or("");
+                    let vis = draft.get(..draft.len().min(15)).unwrap_or("");
+                    draw_text(fb, 146, 1011, 3, vis, p.text, p.card);
+                } else {
+                    draw_text(fb, 146, 1011, 3, "Tap to type...", p.muted, p.card);
+                }
+                draw_pill(fb, 444, 996, 86, 50, p.cyan, p.pill_fg, 2, "TYPE");
             }
             2 => {
                 // PAGE 2: Verified KeyStore Peer Roster & Piconet Links
@@ -1240,7 +1752,9 @@ impl DisplaySink for Rm69a10Display<'_> {
 
         // Bottom 4-Button Interactive Touch Action Bar (GT9895 @ I2C 0x5D)
         draw_button(fb, 24, 1090, 124, 98, p.green, "BCN", &p);
-        let (act_col, act_lbl) = if s.selected_peer.is_none() {
+        let (act_col, act_lbl) = if s.ui_page == 1 {
+            (p.cyan, "TYPE")
+        } else if s.selected_peer.is_none() {
             (p.cyan, "PING")
         } else if s.selected_peer_dm_ready {
             (p.green, "DM TX")

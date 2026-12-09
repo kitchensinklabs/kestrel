@@ -268,9 +268,7 @@ impl<F: RawFlash, G: CryptoRng> KencFlashStorage<F, G> {
             let mut dek = [0u8; 32];
             dek.copy_from_slice(buf.get(8..40).ok_or(StorageError::Corrupt)?);
             let expected_mac = compute_dek_mac(&dek);
-            let ok = buf
-                .get(40..72)
-                .is_some_and(|s| ct_eq_32(s, &expected_mac));
+            let ok = buf.get(40..72).is_some_and(|s| ct_eq_32(s, &expected_mac));
             buf.zeroize();
             if !ok {
                 dek.zeroize();

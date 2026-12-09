@@ -47,11 +47,11 @@ use kestrel_bench_app::storage::{KencFlashStorage, RawFlash, SECTOR_SIZE};
 use kestrel_bench_app::{BenchApp, SerialConsole, StatusLed};
 #[cfg(feature = "t3s3")]
 use kestrel_core::piconet::ROLE_FLAG_GATEWAY;
-use kestrel_core::piconet::{PiconetInfoRecord, KS_BLE_PROTO_VERSION};
 #[cfg(not(feature = "t3s3"))]
 use kestrel_core::piconet::ROLE_FLAG_HANDHELD;
 #[cfg(not(any(feature = "t3s3", feature = "xiao-s3")))]
 use kestrel_core::piconet::ROLE_FLAG_ROUTER;
+use kestrel_core::piconet::{PiconetInfoRecord, KS_BLE_PROTO_VERSION};
 use kestrel_core::routing::NodeRole;
 use kestrel_core::wire::LORA_MAX_FRAME_LEN;
 use kestrel_hal::{CryptoRng, MonotonicClock, RadioError, RngError, StorageError};
@@ -706,7 +706,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             BleConnector::new(hw.bt, Default::default()).expect("BLE connector init");
 
         const TDECK_KB_ADDR: u8 = 0x55;
-        let mut compose_buf = [0u8; 32];
+        let mut compose_buf = [0u8; 64];
         let mut compose_len: usize = 0;
         let mut last_kb_poll = Instant::now();
         let mut tb_was_low = false;
@@ -754,23 +754,27 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
 
-                // Poll T-Deck I2C keyboard (`0x55`) every 35 ms (after coprocessor boot grace)
-                if last_kb_poll.elapsed().as_millis() >= 35 {
+                // Poll T-Deck I2C keyboard (`0x55`) every 10 ms and drain up to 8 queued keystrokes
+                // per tick so rapid typing never drops characters even across full page repaints.
+                if last_kb_poll.elapsed().as_millis() >= 10 {
                     last_kb_poll = Instant::now();
-                    let mut key = [0u8; 1];
-                    if kb_i2c.read(TDECK_KB_ADDR, &mut key).is_ok() {
+                    let mut compose_dirty = false;
+                    for _ in 0..8 {
+                        let mut key = [0u8; 1];
+                        if kb_i2c.read(TDECK_KB_ADDR, &mut key).is_err() {
+                            break;
+                        }
                         let ch = key[0];
                         match ch {
-                            0x00 => {}
+                            0x00 => break,
                             0x08 | 0x7F => {
                                 if compose_len > 0 {
                                     compose_len -= 1;
-                                    app.set_compose_text(
-                                        compose_buf.get(..compose_len).unwrap_or(&[]),
-                                    );
+                                    compose_dirty = true;
                                 }
                             }
                             0x0D | 0x0A => {
+                                compose_dirty = false;
                                 if compose_len > 0 {
                                     if let Ok(msg) = core::str::from_utf8(
                                         compose_buf.get(..compose_len).unwrap_or(&[]),
@@ -784,18 +788,20 @@ async fn kestrel_main(hw: BoardPeripherals) {
                                 } else {
                                     app.trigger_beacon();
                                 }
+                                break;
                             }
                             0x20..=0x7E => {
                                 if let Some(dst) = compose_buf.get_mut(compose_len) {
                                     *dst = ch;
                                     compose_len += 1;
-                                    app.set_compose_text(
-                                        compose_buf.get(..compose_len).unwrap_or(&[]),
-                                    );
+                                    compose_dirty = true;
                                 }
                             }
                             _ => {}
                         }
+                    }
+                    if compose_dirty {
+                        app.set_compose_text(compose_buf.get(..compose_len).unwrap_or(&[]));
                     }
                 }
 

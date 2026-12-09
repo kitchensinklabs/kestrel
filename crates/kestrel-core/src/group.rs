@@ -24,8 +24,8 @@ const DIR_GROUP_OR_LINK: u16 = 0x0000;
 ///
 /// Only evaluated *after* strict Ed25519 signature verification succeeds in Mode A,
 /// preventing unauthenticated CPU exhaustion while allowing seamless recovery when
-/// LoRa half-duplex collisions drop up to 32 consecutive group frames.
-pub const MAX_SENDER_RATCHET_SKIP: usize = 32;
+/// LoRa half-duplex collisions or offline periods drop up to 128 consecutive group frames.
+pub const MAX_SENDER_RATCHET_SKIP: usize = 128;
 
 /// Group authentication mode (`RFC-0003 §5`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

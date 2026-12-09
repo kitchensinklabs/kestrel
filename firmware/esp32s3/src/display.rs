@@ -1272,16 +1272,12 @@ pub mod tft {
         }
 
         // Bottom T-Deck Keyboard Compose Bar (always active on every page!)
-        let bar_accent = if s.selected_peer_dm_ready {
-            p.green
-        } else if s.selected_peer.is_some() {
-            p.amber
-        } else {
-            p.cyan
-        };
-        draw_card(c, 6, 211, WIDTH - 12, 25, bar_accent, p.input, p.border);
+        render_compose_bar(c, s);
+    }
+
+    fn format_compose_bar(s: &DisplayState, p: Palette) -> (LineBuf<25>, u16) {
         let mut comp = LineBuf::<25>::new();
-        if s.compose_len > 0 {
+        let fg = if s.compose_len > 0 {
             let typed =
                 core::str::from_utf8(s.compose.get(..s.compose_len).unwrap_or(&[])).unwrap_or("");
             if s.selected_peer.is_some() {
@@ -1291,20 +1287,77 @@ pub mod tft {
                 let start = typed.len().saturating_sub(16);
                 let _ = write!(comp, "> GRP:{}_", typed.get(start..).unwrap_or(""));
             }
-            draw_text_2x(c, 14, 216, comp.as_str(), 24, p.amber, p.input);
+            p.amber
         } else if s.selected_peer.is_some() {
             let s4 = core::str::from_utf8(&s.selected_peer_hex[..4]).unwrap_or("????");
             if s.selected_peer_dm_ready {
                 let _ = write!(comp, "> DM {}: TYPE + ENT", s4);
-                draw_text_2x(c, 14, 216, comp.as_str(), 24, p.green, p.input);
+                p.green
             } else {
                 let _ = write!(comp, "> DM {} [ENT=PAIR]", s4);
-                draw_text_2x(c, 14, 216, comp.as_str(), 24, p.amber, p.input);
+                p.amber
             }
         } else {
             let _ = write!(comp, "> GRP: TYPE MSG + ENT");
-            draw_text_2x(c, 14, 216, comp.as_str(), 24, p.muted, p.input);
-        }
+            p.muted
+        };
+        (comp, fg)
+    }
+
+    fn only_compose_changed(a: &DisplayState, b: &DisplayState) -> bool {
+        a.theme == b.theme
+            && a.ui_page == b.ui_page
+            && a.chat_filter == b.chat_filter
+            && a.role == b.role
+            && a.epoch == b.epoch
+            && a.radio_ok == b.radio_ok
+            && a.tx_count == b.tx_count
+            && a.rx_count == b.rx_count
+            && a.relay_count == b.relay_count
+            && a.crc_errors == b.crc_errors
+            && a.last_rssi == b.last_rssi
+            && a.last_snr_tenths == b.last_snr_tenths
+            && a.last_sas == b.last_sas
+            && a.headline_len == b.headline_len
+            && a.headline[..a.headline_len] == b.headline[..b.headline_len]
+            && a.last_msg_len == b.last_msg_len
+            && a.last_msg[..a.last_msg_len] == b.last_msg[..b.last_msg_len]
+            && a.chat_count == b.chat_count
+            && a.peer_count == b.peer_count
+            && a.route_count == b.route_count
+            && a.selected_peer == b.selected_peer
+            && a.selected_peer_dm_ready == b.selected_peer_dm_ready
+            && a.selected_peer_sas == b.selected_peer_sas
+            && a.ble_connected == b.ble_connected
+            && a.ble_ui_state == b.ble_ui_state
+            && a.ble_rx_count == b.ble_rx_count
+            && a.ble_tx_count == b.ble_tx_count
+            && a.gw_bridge_master == b.gw_bridge_master
+            && a.opaque_bridge_enabled == b.opaque_bridge_enabled
+            && a.gw_rule_count == b.gw_rule_count
+            && a.gw_allow_count == b.gw_allow_count
+            && a.gw_drop_count == b.gw_drop_count
+            && a.geotz.local_hhmm == b.geotz.local_hhmm
+            && a.geotz.offset_min == b.geotz.offset_min
+            && a.geotz.has_coords == b.geotz.has_coords
+            && a.watchdog.baseline_half_db == b.watchdog.baseline_half_db
+            && a.watchdog.inst_rssi_half_db == b.watchdog.inst_rssi_half_db
+            && a.watchdog.restarts_floor == b.watchdog.restarts_floor
+            && a.watchdog.restarts_preamble == b.watchdog.restarts_preamble
+    }
+
+    fn render_compose_bar<C: TftCanvas>(c: &mut C, s: &DisplayState) {
+        let p = palette_for(s.theme);
+        let bar_accent = if s.selected_peer_dm_ready {
+            p.green
+        } else if s.selected_peer.is_some() {
+            p.amber
+        } else {
+            p.cyan
+        };
+        draw_card(c, 6, 211, WIDTH - 12, 25, bar_accent, p.input, p.border);
+        let (comp, fg) = format_compose_bar(s, p);
+        draw_text_2x(c, 14, 216, comp.as_str(), 24, fg, p.input);
     }
 
     impl<'a, 'd> St7789Tft<'a, 'd> {
@@ -1367,8 +1420,8 @@ pub mod tft {
             let y1 = (y + h - 1).min(HEIGHT - 1);
             self.set_window(x, y, x1, y1);
             let [hi, lo] = color.to_be_bytes();
-            let mut chunk = [0u8; 256];
-            for i in 0..128 {
+            let mut chunk = [0u8; 1024];
+            for i in 0..512 {
                 chunk[i * 2] = hi;
                 chunk[i * 2 + 1] = lo;
             }
@@ -1379,7 +1432,7 @@ pub mod tft {
             let _ = spi.write(&[0x2C]); // RAMWR
             self.dc.set_high();
             while pixels > 0 {
-                let n = pixels.min(128);
+                let n = pixels.min(512);
                 if let Some(slice) = chunk.get(..n * 2) {
                     let _ = spi.write(slice);
                 }
@@ -1476,6 +1529,26 @@ pub mod tft {
 
     impl DisplaySink for St7789Tft<'_, '_> {
         fn render(&mut self, s: &DisplayState) {
+            if let Some(prev) = self.last_state {
+                if only_compose_changed(&prev, s) {
+                    // Fast sub-2ms partial compose-bar character-cell diff:
+                    // only redraws the specific 12x16 cells that actually changed!
+                    let p = palette_for(s.theme);
+                    let (old_line, old_fg) = format_compose_bar(&prev, p);
+                    let (new_line, new_fg) = format_compose_bar(s, p);
+                    let old_b = old_line.as_str().as_bytes();
+                    let new_b = new_line.as_str().as_bytes();
+                    for i in 0..24usize {
+                        let oc = old_b.get(i).copied().unwrap_or(b' ');
+                        let nc = new_b.get(i).copied().unwrap_or(b' ');
+                        if oc != nc || old_fg != new_fg {
+                            self.draw_char_2x(14 + (i as u16) * 12, 216, nc, new_fg, p.input);
+                        }
+                    }
+                    self.last_state = Some(*s);
+                    return;
+                }
+            }
             self.last_state = Some(*s);
             render_dashboard(self, s);
         }

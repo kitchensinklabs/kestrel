@@ -36,6 +36,8 @@ use kestrel_node::admin::{encode_admin_command, AdminCommand};
 use kestrel_node::admin::{AdminController, AuthorizedAdminAction, APP_PORT_ADMIN};
 use kestrel_node::bridge::{OpaqueBridge, DEFAULT_BRIDGE_MAX_HOPS};
 use kestrel_node::piconet::PiconetManager;
+#[cfg(feature = "insecure-bench-group")]
+use kestrel_node::DropReason;
 use kestrel_node::{KestrelNode, RxEvent};
 use kestrel_radio_sx126x::{Sx126xBus, Sx126xHardwareConfig, Sx126xRadio};
 
@@ -420,10 +422,16 @@ pub struct DisplayState {
     pub last_msg: [u8; 48],
     /// Valid byte count in `last_msg`.
     pub last_msg_len: usize,
-    /// Optional interactive compose buffer (e.g. T-Deck keyboard input, `32` ASCII bytes).
-    pub compose: [u8; 32],
+    /// Optional interactive compose buffer (e.g. T-Deck / P4 keyboard input, `64` ASCII bytes).
+    pub compose: [u8; 64],
     /// Valid byte count in `compose`.
     pub compose_len: usize,
+    /// Whether an on-screen touchscreen keyboard overlay is currently open (e.g. T-Display P4).
+    pub kb_open: bool,
+    /// Active on-screen keyboard layer (`0=lower, 1=shift, 2=caps, 3=123, 4=sym`).
+    pub kb_layer: u8,
+    /// Currently pressed on-screen key `(row, col)` for instant touch highlight feedback.
+    pub kb_pressed: Option<(u8, u8)>,
     /// Current display brightness percentage (`1..=100`, used by AMOLED/touch UIs).
     pub brightness_pct: u8,
     /// User-selected visual color theme (`Dark` or `Light`).
@@ -585,8 +593,11 @@ pub struct BenchApp<
     headline_len: usize,
     last_msg: [u8; 48],
     last_msg_len: usize,
-    compose: [u8; 32],
+    compose: [u8; 64],
     compose_len: usize,
+    kb_open: bool,
+    kb_layer: u8,
+    kb_pressed: Option<(u8, u8)>,
     brightness_pct: u8,
     ui_theme: UiTheme,
     ui_page: u8,
@@ -600,6 +611,9 @@ pub struct BenchApp<
     hs_replay: [([u8; 8], u16, u32); 8],
     hs_replay_cursor: usize,
     peer_chain_epochs: [([u8; 8], u16); 16],
+    /// Tracks peers that explicitly delivered a custom Mode A `SenderKeyDist` in this session
+    /// so bench-dev beacon/epoch refresh never overwrites a live custom SKD for the same epoch.
+    peer_custom_skd: [bool; 16],
     admin_gate: AdminController<4, 2>,
     last_admin_challenge: Option<([u8; 8], [u8; 16])>,
     bridge: OpaqueBridge<8>,
@@ -814,32 +828,15 @@ impl<
             .is_some_and(|g| g.group_id() == &BENCH_GROUP_ID);
         #[cfg(feature = "insecure-bench-group")]
         {
+            // Bench-dev mode: always synchronize own chain to `own_epoch` (which incremented on
+            // reboot) and synchronize restored peers to their last known beacon epoch so stale
+            // ratcheted chains saved in `groups.bin` never permanently desynchronize group chat.
             if has_persisted_bench_grp {
                 if let Some(grp) = node.group_mut(0) {
-                    let own_needs_refresh = match grp.sender_chain(&own_id) {
-                        None => true,
-                        Some(cur) => {
-                            let start_ep = own_epoch.saturating_sub(32).max(1);
-                            (start_ep..own_epoch)
-                                .any(|ep| cur == derive_bench_sender_chain(&own_id, ep))
-                        }
-                    };
-                    if own_needs_refresh {
-                        let _ = grp
-                            .set_sender_chain(own_id, derive_bench_sender_chain(&own_id, own_epoch));
-                    }
+                    let _ =
+                        grp.set_sender_chain(own_id, derive_bench_sender_chain(&own_id, own_epoch));
                     for &(pid, ep) in restored_peers.get(..restored_peer_cnt).unwrap_or(&[]) {
-                        let peer_needs_refresh = match grp.sender_chain(&pid) {
-                            None => true,
-                            Some(cur) => {
-                                let start_ep = ep.saturating_sub(32).max(1);
-                                (start_ep..ep)
-                                    .any(|old_ep| cur == derive_bench_sender_chain(&pid, old_ep))
-                            }
-                        };
-                        if peer_needs_refresh {
-                            let _ = grp.set_sender_chain(pid, derive_bench_sender_chain(&pid, ep));
-                        }
+                        let _ = grp.set_sender_chain(pid, derive_bench_sender_chain(&pid, ep));
                     }
                 }
             } else if let Ok(mut grp) =
@@ -981,8 +978,11 @@ impl<
             headline_len: 0,
             last_msg: [0u8; 48],
             last_msg_len: 0,
-            compose: [0u8; 32],
+            compose: [0u8; 64],
             compose_len: 0,
+            kb_open: false,
+            kb_layer: 1,
+            kb_pressed: None,
             brightness_pct: 100,
             ui_theme,
             ui_page: 0,
@@ -995,6 +995,7 @@ impl<
             hs_replay: [([0u8; 8], 0, 0); 8],
             hs_replay_cursor: 0,
             peer_chain_epochs,
+            peer_custom_skd: [false; 16],
             admin_gate,
             last_admin_challenge: None,
             bridge: OpaqueBridge::new(DEFAULT_BRIDGE_MAX_HOPS, 32, 10_000),
@@ -1282,6 +1283,9 @@ impl<
             last_msg_len: self.last_msg_len,
             compose: self.compose,
             compose_len: self.compose_len,
+            kb_open: self.kb_open,
+            kb_layer: self.kb_layer,
+            kb_pressed: self.kb_pressed,
             brightness_pct: self.brightness_pct,
             theme: self.ui_theme,
             ui_page: self.ui_page,
@@ -1410,14 +1414,24 @@ impl<
         }
     }
 
-    /// Update the live on-screen compose buffer (e.g. T-Deck keyboard typing).
+    /// Update the live on-screen compose buffer (e.g. T-Deck keyboard / P4 touch typing)
+    /// and flush immediately so partial-redraw displays update with sub-10ms latency.
     pub fn set_compose_text(&mut self, text: &[u8]) {
         let n = text.len().min(self.compose.len());
+        let unchanged = n == self.compose_len
+            && self
+                .compose
+                .get(..n)
+                .is_some_and(|cur| text.get(..n) == Some(cur));
+        if unchanged {
+            return;
+        }
         if let (Some(src), Some(dst)) = (text.get(..n), self.compose.get_mut(..n)) {
             dst.copy_from_slice(src);
         }
         self.compose_len = n;
-        self.display_dirty = true;
+        let now = self.clock.now_ms();
+        self.flush_display(now);
     }
 
     /// Update the reported display brightness percentage and refresh the screen.
@@ -1430,6 +1444,44 @@ impl<
     #[must_use]
     pub const fn ui_page(&self) -> u8 {
         self.ui_page
+    }
+
+    /// Return whether the on-screen touchscreen keyboard overlay is open.
+    #[must_use]
+    pub const fn kb_open(&self) -> bool {
+        self.kb_open
+    }
+
+    /// Update the on-screen touchscreen keyboard state and flush immediately.
+    pub fn set_kb_ui(&mut self, open: bool, layer: u8, pressed: Option<(u8, u8)>) {
+        if self.kb_open == open && self.kb_layer == layer && self.kb_pressed == pressed {
+            return;
+        }
+        self.kb_open = open;
+        self.kb_layer = layer;
+        self.kb_pressed = pressed;
+        let now = self.clock.now_ms();
+        self.flush_display(now);
+    }
+
+    /// Update the on-screen touchscreen keyboard state together with compose text in one flush.
+    pub fn set_kb_and_compose(
+        &mut self,
+        open: bool,
+        layer: u8,
+        pressed: Option<(u8, u8)>,
+        text: &[u8],
+    ) {
+        let n = text.len().min(self.compose.len());
+        if let (Some(src), Some(dst)) = (text.get(..n), self.compose.get_mut(..n)) {
+            dst.copy_from_slice(src);
+        }
+        self.compose_len = n;
+        self.kb_open = open;
+        self.kb_layer = layer;
+        self.kb_pressed = pressed;
+        let now = self.clock.now_ms();
+        self.flush_display(now);
     }
 
     /// Return current user-selected color theme (`Dark` or `Light`).
@@ -2059,7 +2111,8 @@ impl<
         let mut pt_out = [0u8; LORA_MAX_FRAME_LEN];
         let mut ack_out = [0u8; LORA_MAX_FRAME_LEN];
         let mut relay_out = [0u8; LORA_MAX_FRAME_LEN];
-        let report = self.node.on_rx_frame(
+        #[cfg_attr(not(feature = "insecure-bench-group"), allow(unused_mut))]
+        let mut report = self.node.on_rx_frame(
             frame,
             snr_db,
             now,
@@ -2068,48 +2121,122 @@ impl<
             &mut relay_out,
         );
 
+        // In bench-dev mode (`insecure-bench-group`), if a known peer's `GroupData` frame fails
+        // AEAD decryption (e.g. peer rebooted into a higher epoch before its beacon arrived, or
+        // receiver joined late), test-decrypt using `derive_bench_sender_chain(src_id, hdr.epoch)`.
+        // `decrypt_group` still verifies the strict Ed25519 signature first; if retry fails, the
+        // prior chain is restored untouched so unauthenticated spoofers cannot mutate state.
+        #[cfg(feature = "insecure-bench-group")]
+        if matches!(report.event, RxEvent::Dropped(DropReason::AuthFailed))
+            && hdr.frame_type == FrameType::GroupData
+            && hdr.epoch > 0
+            && self.node.keystore().get(&hdr.src_id).is_some()
+        {
+            let prev_chain = self.node.group(0).and_then(|g| g.sender_chain(&hdr.src_id));
+            let bench_chain = derive_bench_sender_chain(&hdr.src_id, hdr.epoch);
+            let already_same = prev_chain.is_some_and(|c| c == bench_chain);
+            if !already_same {
+                if let Some(grp) = self.node.group_mut(0) {
+                    let _ = grp.set_sender_chain(hdr.src_id, bench_chain);
+                }
+                let retry = self.node.on_rx_frame(
+                    frame,
+                    snr_db,
+                    now,
+                    &mut pt_out,
+                    &mut ack_out,
+                    &mut relay_out,
+                );
+                if matches!(retry.event, RxEvent::GroupDelivered { .. }) {
+                    let mut updated = false;
+                    for idx in 0..self.peer_chain_epochs.len() {
+                        if let Some(slot) = self.peer_chain_epochs.get_mut(idx) {
+                            if slot.0 == hdr.src_id && slot.1 != 0 {
+                                slot.1 = hdr.epoch;
+                                if let Some(flag) = self.peer_custom_skd.get_mut(idx) {
+                                    *flag = false;
+                                }
+                                updated = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !updated {
+                        for idx in 0..self.peer_chain_epochs.len() {
+                            if let Some(slot) = self.peer_chain_epochs.get_mut(idx) {
+                                if slot.1 == 0 {
+                                    *slot = (hdr.src_id, hdr.epoch);
+                                    if let Some(flag) = self.peer_custom_skd.get_mut(idx) {
+                                        *flag = false;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    report = retry;
+                } else if let (Some(prev), Some(grp)) = (prev_chain, self.node.group_mut(0)) {
+                    let _ = grp.set_sender_chain(hdr.src_id, prev);
+                }
+            }
+        }
+
         match report.event {
             RxEvent::BeaconAccepted { src_id } => {
-                // Install or refresh the verified peer's default bench Mode A sender chain ONLY
-                // when first seen or when an unrekeyed peer rebooted into a higher epoch.
-                // Never overwrite an active rotated/SKD chain persisted in `groups.bin`.
+                // Install or refresh the verified peer's default bench Mode A sender chain
+                // when first seen, when missing from group 0, or when the peer rebooted into a
+                // strictly higher epoch (never clobbering an explicit custom SKD for the same epoch).
                 let mut should_install = false;
-                let mut prev_ep = 0u16;
-                let mut matched = false;
-                for slot in &mut self.peer_chain_epochs {
-                    if slot.0 == src_id && slot.1 != 0 {
-                        matched = true;
-                        prev_ep = slot.1;
-                        if hdr.epoch > slot.1 {
-                            slot.1 = hdr.epoch;
-                            should_install = true;
-                        }
-                        break;
-                    }
-                }
-                if !matched {
-                    for slot in &mut self.peer_chain_epochs {
-                        if slot.1 == 0 {
-                            *slot = (src_id, hdr.epoch);
-                            should_install = true;
+                let mut matched_idx: Option<usize> = None;
+                for idx in 0..self.peer_chain_epochs.len() {
+                    if let Some(slot) = self.peer_chain_epochs.get_mut(idx) {
+                        if slot.0 == src_id && slot.1 != 0 {
+                            matched_idx = Some(idx);
+                            if hdr.epoch > slot.1 {
+                                slot.1 = hdr.epoch;
+                                if let Some(flag) = self.peer_custom_skd.get_mut(idx) {
+                                    *flag = false;
+                                }
+                                should_install = true;
+                            }
                             break;
                         }
                     }
                 }
-                if should_install {
-                    #[cfg(feature = "insecure-bench-group")]
-                    if let Some(grp) = self.node.group_mut(0) {
-                        let is_custom_rekeyed = prev_ep > 0
-                            && grp.sender_chain(&src_id).is_some_and(|cur| {
-                                cur != derive_bench_sender_chain(&src_id, prev_ep)
-                            });
-                        if !is_custom_rekeyed {
+                if matched_idx.is_none() {
+                    for idx in 0..self.peer_chain_epochs.len() {
+                        if let Some(slot) = self.peer_chain_epochs.get_mut(idx) {
+                            if slot.1 == 0 {
+                                *slot = (src_id, hdr.epoch);
+                                if let Some(flag) = self.peer_custom_skd.get_mut(idx) {
+                                    *flag = false;
+                                }
+                                matched_idx = Some(idx);
+                                should_install = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(feature = "insecure-bench-group"))]
+                let _ = matched_idx;
+                #[cfg(feature = "insecure-bench-group")]
+                {
+                    let is_custom = matched_idx
+                        .and_then(|i| self.peer_custom_skd.get(i).copied())
+                        .unwrap_or(false);
+                    let missing_chain = self
+                        .node
+                        .group(0)
+                        .is_some_and(|g| !g.has_sender_chain(src_id));
+                    if (should_install || missing_chain) && !is_custom {
+                        if let Some(grp) = self.node.group_mut(0) {
                             let chain = derive_bench_sender_chain(&src_id, hdr.epoch);
                             let _ = grp.set_sender_chain(src_id, chain);
                         }
                     }
-                    #[cfg(not(feature = "insecure-bench-group"))]
-                    let _ = prev_ep;
+                }
+                if should_install {
                     if self.storage_ok {
                         let _ = self.node.save_keystore(&mut self.storage);
                     }
@@ -2216,9 +2343,37 @@ impl<
             }
             RxEvent::SenderKeyInstalled {
                 group_idx,
-                src_id: _,
+                src_id,
                 sender_epoch,
             } => {
+                if group_idx == 0 {
+                    let mut updated = false;
+                    for idx in 0..self.peer_chain_epochs.len() {
+                        if let Some(slot) = self.peer_chain_epochs.get_mut(idx) {
+                            if slot.0 == src_id && slot.1 != 0 {
+                                slot.1 = sender_epoch;
+                                if let Some(flag) = self.peer_custom_skd.get_mut(idx) {
+                                    *flag = true;
+                                }
+                                updated = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !updated {
+                        for idx in 0..self.peer_chain_epochs.len() {
+                            if let Some(slot) = self.peer_chain_epochs.get_mut(idx) {
+                                if slot.1 == 0 {
+                                    *slot = (src_id, sender_epoch);
+                                    if let Some(flag) = self.peer_custom_skd.get_mut(idx) {
+                                        *flag = true;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 if self.storage_ok {
                     let _ = self.node.save_groups(&mut self.storage);
                 }
@@ -3488,6 +3643,45 @@ impl<
             "json_state" => {
                 self.emit_json_state(now);
             }
+            "kb" => {
+                let (sub, arg) = split_first_word(rest);
+                match sub {
+                    "open" | "on" | "abc" => {
+                        self.ui_page = 1;
+                        self.set_kb_ui(true, 0, None);
+                    }
+                    "shift" => {
+                        self.ui_page = 1;
+                        self.set_kb_ui(true, 1, None);
+                    }
+                    "caps" => {
+                        self.ui_page = 1;
+                        self.set_kb_ui(true, 2, None);
+                    }
+                    "123" | "num" => {
+                        self.ui_page = 1;
+                        self.set_kb_ui(true, 3, None);
+                    }
+                    "sym" => {
+                        self.ui_page = 1;
+                        self.set_kb_ui(true, 4, None);
+                    }
+                    "close" | "off" => {
+                        self.set_kb_ui(false, 1, None);
+                    }
+                    "text" => {
+                        self.set_compose_text(arg.as_bytes());
+                    }
+                    _ => {}
+                }
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL KB] open={} layer={} compose_len={}",
+                    self.kb_open,
+                    self.kb_layer,
+                    self.compose_len
+                );
+            }
             "theme" => {
                 match rest {
                     "dark" => self.set_ui_theme(UiTheme::Dark),
@@ -3660,7 +3854,10 @@ impl<
                 if self.storage_ok {
                     let _ = self.storage.write(COMPANION_CLIENT_STORAGE_KEY, &[]);
                 }
-                let _ = writeln!(ConsoleWriter(&mut self.console), "[KESTREL PAIR_UNPAIR] ok=true");
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL PAIR_UNPAIR] ok=true"
+                );
             }
             "dm_bridge" => {
                 let (peer_hex, msg) = split_first_word(rest);
