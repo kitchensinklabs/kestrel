@@ -585,7 +585,7 @@ th { color: var(--text-dim); font-weight: 700; font-size: 11px; text-transform: 
 
 @media (max-width: 1040px) {
   .workspace { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
-  .sidebar { flex-direction: row; flex-wrap: wrap; border-right: none; border-bottom: 1px solid var(--border); padding: 10px; gap: 10px; max-height: 180px; }
+  .sidebar { flex-direction: row; flex-wrap: wrap; border-right: none; border-bottom: 1px solid var(--border); padding: 10px; gap: 10px; max-height: none; overflow: visible; }
   .nav-group { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 5px; }
   .nav-label { display: none; }
   .node-card-mini { display: none; }

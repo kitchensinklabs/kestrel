@@ -104,6 +104,10 @@ const WATCHDOG_RISE_HALF_DB: i16 = 16;
 const WATCHDOG_STEADY_SPREAD_HALF_DB: i16 = 8;
 /// Consecutive elevated steady blocks before cycling `SetStandby -> SetRx` (`2 * 150 ms = 300 ms`).
 const WATCHDOG_HIGH_BLOCKS_TRIGGER: u8 = 2;
+/// Maximum consecutive elevated-floor restarts without ever returning to the old baseline before
+/// accepting the elevated floor as genuine ambient RF noise (prevents infinite 300 ms restart loops
+/// when ambient ISM noise rises above an earlier quiet-room minimum).
+const WATCHDOG_MAX_CONSECUTIVE_FLOOR_RESTARTS: u8 = 2;
 
 /// Reason the SX126x continuous-RX watchdog cycled `SetStandby -> SetRx`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +144,7 @@ struct RxWatchdogState {
     block_n: u16,
     last_sample_ms: Option<u64>,
     high_blocks: u8,
+    consecutive_floor_restarts: u8,
     preamble_since_ms: Option<u64>,
     restarts_floor: u32,
     restarts_preamble: u32,
@@ -157,6 +162,7 @@ impl RxWatchdogState {
             block_n: 0,
             last_sample_ms: None,
             high_blocks: 0,
+            consecutive_floor_restarts: 0,
             preamble_since_ms: None,
             restarts_floor: 0,
             restarts_preamble: 0,
@@ -180,6 +186,7 @@ impl RxWatchdogState {
     fn reset_tuning(&mut self) {
         self.baseline_half_db = None;
         self.last_sample_ms = None;
+        self.consecutive_floor_restarts = 0;
         self.reset_transient();
     }
 }
@@ -271,6 +278,10 @@ pub trait Sx126xBus {
 
     /// Blocking delay in milliseconds.
     fn delay_ms(&mut self, ms: u32);
+
+    /// Optional external RF antenna switch control (`tx == true` for TX, `false` for RX).
+    /// Boards using SX1262 internal `DIO2` auto-switch leave this as a no-op.
+    fn set_rf_switch(&mut self, _tx: bool) {}
 }
 
 /// Clean-slate Semtech SX1261/SX1262 LoRa packet radio driver.
@@ -444,6 +455,7 @@ impl<B: Sx126xBus> Sx126xRadio<B> {
 
         if avg_half_db < baseline.saturating_add(WATCHDOG_RISE_HALF_DB) {
             self.watchdog.high_blocks = 0;
+            self.watchdog.consecutive_floor_restarts = 0;
             return Ok(None);
         }
 
@@ -454,6 +466,17 @@ impl<B: Sx126xBus> Sx126xRadio<B> {
             return Ok(None);
         }
 
+        if self.watchdog.consecutive_floor_restarts >= WATCHDOG_MAX_CONSECUTIVE_FLOOR_RESTARTS {
+            // Multiple SetStandby -> SetRx cycles did not lower the RSSI floor, so the shift is
+            // real ambient RF noise rather than an SX126x AGC lockup: re-baseline cleanly.
+            self.watchdog.baseline_half_db = Some(avg_half_db);
+            self.watchdog.high_blocks = 0;
+            self.watchdog.consecutive_floor_restarts = 0;
+            return Ok(None);
+        }
+
+        self.watchdog.consecutive_floor_restarts =
+            self.watchdog.consecutive_floor_restarts.saturating_add(1);
         self.watchdog.restarts_floor = self.watchdog.restarts_floor.saturating_add(1);
         self.restart_rx_via_standby()?;
         Ok(Some(RxWatchdogRestart::ElevatedFloor))
@@ -637,6 +660,7 @@ impl<B: Sx126xBus> Sx126xRadio<B> {
         let preamble = self.lora.map_or(16, |c| c.preamble_syms);
         self.set_packet_params(preamble, MAX_LORA_PAYLOAD as u8)?;
         self.clear_irq_status(IRQ_ALL)?;
+        self.bus.set_rf_switch(false);
         let mut buf = [CMD_SET_RX, 0xFF, 0xFF, 0xFF];
         self.transfer(&mut buf)
     }
@@ -875,6 +899,7 @@ impl<B: Sx126xBus> PacketRadio for Sx126xRadio<B> {
         }
 
         self.clear_irq_status(IRQ_ALL)?;
+        self.bus.set_rf_switch(true);
 
         // Launch TX with hardware timeout (ticks = ms * 64, capped at 24-bit max).
         let ticks = self.hw.tx_timeout_ms.saturating_mul(64).min(0x00FF_FFFF);
@@ -1342,6 +1367,35 @@ mod tests {
             .iter()
             .rposition(|c| c.as_slice() == [CMD_SET_RX, 0xFF, 0xFF, 0xFF]);
         assert!(standby_pos.is_some() && rx_pos.is_some() && standby_pos < rx_pos);
+    }
+
+    #[test]
+    fn rx_watchdog_rebaselines_if_floor_stays_high_after_restarts() {
+        let cfg = kestrel_us915_cfg();
+        let mut radio = Sx126xRadio::new(MockSx1262Bus::new(), Sx126xHardwareConfig::default());
+        radio.configure(&cfg).unwrap();
+
+        let mut now_ms = 1_000u64;
+        // 1. Quiet baseline at -104.0 dBm (raw 208).
+        radio.bus_mut().rssi_inst_raw = 208;
+        for _ in 0..WATCHDOG_BLOCK_SAMPLES {
+            assert_eq!(radio.poll_rx_watchdog(now_ms).unwrap(), None);
+            now_ms += WATCHDOG_SAMPLE_INTERVAL_MS;
+        }
+        assert_eq!(radio.rx_watchdog_stats().baseline_half_db, Some(-208));
+
+        // 2. Persistent ambient RF floor rise to -90.0 dBm (raw 180) that does NOT drop after
+        // SetStandby -> SetRx: watchdog should try twice then adapt baseline instead of looping.
+        radio.bus_mut().rssi_inst_raw = 180;
+        let mut restarts = 0u32;
+        for _ in 0..(WATCHDOG_BLOCK_SAMPLES * 10) {
+            if radio.poll_rx_watchdog(now_ms).unwrap() == Some(RxWatchdogRestart::ElevatedFloor) {
+                restarts += 1;
+            }
+            now_ms += WATCHDOG_SAMPLE_INTERVAL_MS;
+        }
+        assert_eq!(restarts, u32::from(WATCHDOG_MAX_CONSECUTIVE_FLOOR_RESTARTS));
+        assert_eq!(radio.rx_watchdog_stats().baseline_half_db, Some(-180));
     }
 
     #[test]

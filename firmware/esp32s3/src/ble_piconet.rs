@@ -24,9 +24,9 @@ const CONNECTIONS_MAX: usize = 2;
 #[cfg(feature = "t3s3")]
 const L2CAP_CHANNELS_MAX: usize = 5;
 
-#[cfg(feature = "tdeck")]
+#[cfg(not(feature = "t3s3"))]
 const CONNECTIONS_MAX: usize = 1;
-#[cfg(feature = "tdeck")]
+#[cfg(not(feature = "t3s3"))]
 const L2CAP_CHANNELS_MAX: usize = 3;
 
 /// Complete Kestrel wire frame passed between the BLE GATT task and `BenchApp`.
@@ -323,8 +323,8 @@ pub async fn run_ble_piconet(connector: BleConnector<'_>, local_info: PiconetInf
     join4(runner_fut, tx_fut, run_slot(0), run_slot(1)).await;
 }
 
-/// Run the native ESP32-S3 BLE 5.0 piconet central scanner + GATT client (`T-Deck`).
-#[cfg(feature = "tdeck")]
+/// Run the native ESP32-S3 BLE 5.0 piconet central scanner + GATT client (`T-Deck`, `XIAO-S3`, `T5-S3 Pro`).
+#[cfg(not(feature = "t3s3"))]
 pub async fn run_ble_piconet(connector: BleConnector<'_>, local_info: PiconetInfoRecord) {
     use embassy_futures::join::join;
     use embassy_futures::select::{select, Either};

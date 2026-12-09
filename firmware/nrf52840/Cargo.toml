@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+[package]
+name = "kestrel-fw-nrf52840"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Kestrel v1 bare-metal Rust firmware for LilyGO T-Echo and T-Echo Lite (nRF52840 + SX1262 + SSD1681 E-Paper + L76K GPS)"
+
+[features]
+default = ["techo"]
+techo = []
+techo-lite = []
+
+[dependencies]
+cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7"
+embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread"] }
+embassy-futures = "0.1"
+embassy-nrf = { version = "0.11", features = ["nrf52840", "time-driver-rtc1", "gpiote", "time", "unstable-pac"] }
+embassy-sync = "0.8"
+embassy-time = "0.5"
+embassy-usb = "0.6"
+embedded-storage = "0.3"
+panic-halt = "1.0"
+static_cell = "2"
+kestrel-core = { path = "../../crates/kestrel-core" }
+kestrel-geotz = { path = "../../crates/kestrel-geotz" }
+kestrel-hal = { path = "../../crates/kestrel-hal" }
+kestrel-radio-sx126x = { path = "../../crates/kestrel-radio-sx126x" }
+kestrel-bench-app = { path = "../kestrel-bench-app" }
+
+[profile.dev]
+opt-level = "s"
+
+[profile.release]
+opt-level = "z"
+codegen-units = 1
+lto = "fat"
+panic = "abort"
+strip = true

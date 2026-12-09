@@ -6,13 +6,17 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(feature = "t5s3-pro"))]
 use core::fmt::{self, Write};
 
+#[cfg(not(feature = "t5s3-pro"))]
 use kestrel_bench_app::DisplayState;
+#[cfg(not(feature = "t5s3-pro"))]
 use kestrel_geotz::format_utc_offset;
 
 /// Compact 5x7 uppercase/lowercase/digit/symbol bitmap font (ASCII 0x20..=0x7E).
 /// Each glyph is 5 columns (LSB = top pixel, bit 6 = bottom pixel).
+#[cfg(not(feature = "t5s3-pro"))]
 fn glyph_5x7(ch: u8) -> [u8; 5] {
     let c = if ch.is_ascii_lowercase() {
         ch.to_ascii_uppercase()
@@ -88,11 +92,13 @@ fn glyph_5x7(ch: u8) -> [u8; 5] {
     }
 }
 
+#[cfg(not(feature = "t5s3-pro"))]
 struct LineBuf<const N: usize> {
     buf: [u8; N],
     len: usize,
 }
 
+#[cfg(not(feature = "t5s3-pro"))]
 impl<const N: usize> LineBuf<N> {
     const fn new() -> Self {
         Self {
@@ -106,6 +112,7 @@ impl<const N: usize> LineBuf<N> {
     }
 }
 
+#[cfg(not(feature = "t5s3-pro"))]
 impl<const N: usize> Write for LineBuf<N> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         for &b in s.as_bytes() {
@@ -121,6 +128,7 @@ impl<const N: usize> Write for LineBuf<N> {
 }
 
 /// Zero-heap streaming lossless RLE16 + Base64 framebuffer encoder (`[KESTREL FB_BEGIN W H RLE16_B64]`).
+#[cfg(not(feature = "t5s3-pro"))]
 struct Rle16B64Encoder<'a> {
     emit: &'a mut dyn FnMut(&str),
     raw_chunk: [u8; 48],
@@ -130,6 +138,7 @@ struct Rle16B64Encoder<'a> {
     has_run: bool,
 }
 
+#[cfg(not(feature = "t5s3-pro"))]
 impl<'a> Rle16B64Encoder<'a> {
     fn new(width: usize, height: usize, emit: &'a mut dyn FnMut(&str)) -> Self {
         let mut hdr = LineBuf::<64>::new();
@@ -222,7 +231,7 @@ impl<'a> Rle16B64Encoder<'a> {
 // ---------------------------------------------------------------------------
 // LilyGO T3-S3 V1.x: 128x64 SSD1306 I2C OLED (SDA=GPIO18, SCL=GPIO17, 0x3C)
 // ---------------------------------------------------------------------------
-#[cfg(feature = "t3s3")]
+#[cfg(any(feature = "t3s3", feature = "xiao-s3"))]
 pub mod oled {
     use super::*;
     use esp_hal::{i2c::master::I2c, Blocking};
@@ -513,7 +522,10 @@ pub mod oled {
 // ---------------------------------------------------------------------------
 // LilyGO T-Deck: 320x240 ST7789V Color IPS TFT on shared SPI2
 // ---------------------------------------------------------------------------
-#[cfg(all(feature = "tdeck", not(feature = "t3s3")))]
+#[cfg(all(
+    feature = "tdeck",
+    not(any(feature = "t3s3", feature = "xiao-s3", feature = "t5s3-pro"))
+))]
 pub mod tft {
     use super::*;
     use core::cell::RefCell;

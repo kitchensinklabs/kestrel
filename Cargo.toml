@@ -17,6 +17,7 @@ exclude = [
     "firmware/kestrel-bench-app",
     "firmware/esp32s3",
     "firmware/esp32p4",
+    "firmware/nrf52840",
     "fuzz",
 ]
 

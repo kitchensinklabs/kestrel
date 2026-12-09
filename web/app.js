@@ -1087,13 +1087,19 @@ function init() {
     ev.preventDefault();
     const kinds = ($("rKindText").checked ? 1 : 0) | ($("rKindPos").checked ? 2 : 0) | ($("rKindTel").checked ? 4 : 0);
     if (!kinds) { alert("Enable at least one payload kind."); return; }
+    const dstTag = $("rDstTag").value.trim();
+    if (!dstTag) {
+      alert("Exact Dest Tag is required (RFC-0006 §5 prohibits wildcard destination tags).");
+      $("rDstTag").focus();
+      return;
+    }
     const cmd = [
       "gw_rule_add",
       $("rId").value,
       $("rSrcFam").value,
       $("rSrcTag").value.trim() || "*",
       $("rDstFam").value,
-      $("rDstTag").value.trim() || "ks-bench",
+      dstTag,
       kinds,
       $("rMaxTier").value,
       $("rMaxHops").value,

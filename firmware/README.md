@@ -9,13 +9,18 @@ Pure Rust `#![no_std]` hardware bench firmware built directly on `kestrel-core`,
 
 - `kestrel-bench-app/` — MCU-agnostic `#![no_std]` `#![forbid(unsafe_code)]` interactive Kestrel v1 bench engine (serial CLI, `BEACON_IDENTITY`, on-air `Noise_IK` handshake + SAS, `DM_DATA` + `ACK_RECEIPT`, Mode A Ed25519 `GROUP_DATA`, blind relay with CSMA/CA backoff, status LED & display sink traits).
 - `esp32s3/` — Bare-metal Xtensa LX7 firmware supporting:
-  - `--features t3s3` — **LilyGO TLora T3-S3 V1.x** (SX1262 + 128×64 SSD1306 I2C OLED @ ~140 Hz + GPIO37 status LED)
-  - `--features tdeck` — **LilyGO T-Deck** (SX1262 + 320×240 ST7789V IPS TFT on shared SPI2 + I2C Keyboard `0x55` live Mode A group composer + Trackball `GPIO0` beacon trigger)
-- `esp32p4/` — Bare-metal RISC-V (`riscv32imafc-unknown-none-elf`) firmware for **LilyGO T-Display-P4 V1** (XL9535 I2C GPIO expander + SX1262 + 32 MB HEX PSRAM @ 125 MHz + 2-lane 1000 Mbps Non-Burst **MIPI-DSI RM69A10 `568×1232` AMOLED** double-buffered VDMA dashboard + **GT9895 capacitive touch** `0x5D` buttons for `BEACON`/`PING`/live AMOLED brightness + runtime I2C0 `0x5D`/`0x68` panel auto-detect + UART0 console).
+  - `--features t3s3` — **LilyGO TLora T3-S3 V1.x** (SX1262 + 128×64 SSD1306 I2C OLED @ ~140 Hz + GPIO37 status LED + BLE 5.0 Piconet)
+  - `--features tdeck` — **LilyGO T-Deck** (SX1262 + 320×240 ST7789V IPS TFT on shared SPI2 + I2C Keyboard `0x55` live Mode A group composer + Trackball + BLE 5.0 Piconet)
+  - `--features xiao-s3` — **Seeed Studio XIAO ESP32-S3 + Expansion Board + Wio-SX1262** (SX1262 with external RF switch `GPIO38` + 128×64 SSD1306 I2C OLED `SDA=5, SCL=6` + UserBtn `GPIO2` + Active-Low LED `GPIO21` + BLE 5.0 Piconet)
+  - `--features t5s3-pro` — **LilyGO T5-S3 4.7" E-Paper Pro** (PCA9535 `0x20` I/O expander + TPS65185 `0x68` HV PMIC + hardware `LCD_CAM` `I8080` 8-bit parallel `ED047TC1` `960×540` E-Paper + SX1262 + BLE 5.0 Piconet)
+- `esp32p4/` — Bare-metal RISC-V (`riscv32imafc-unknown-none-elf`) firmware for **LilyGO T-Display-P4 V1** (XL9535 I2C GPIO expander + SX1262 + 32 MB HEX PSRAM @ 125 MHz + 2-lane 1000 Mbps Non-Burst **MIPI-DSI RM69A10 `568×1232` AMOLED** double-buffered VDMA dashboard + **GT9895 capacitive touch** `0x5D` buttons + interactive `BLE` rescan pill + UART0 console).
+- `nrf52840/` — Bare-metal ARM Cortex-M4F (`thumbv7em-none-eabihf`) Embassy firmware for Adafruit/S140 v6.1.1 bootloader (`0x00026000`) boards with USB-CDC ACM + 1200-baud auto-DFU + KENC NVMC flash + non-blocking SSD1681 E-Paper + L76K GPS NMEA -> `kestrel-geotz`:
+  - `--features techo` — **LilyGO T-Echo v1** (SX1262 + 200×200 SSD1681 E-Paper + frontlight `P1.11` + L76K GPS + capacitive touch + user button + RGB LED)
+  - `--features techo-lite` — **LilyGO T-Echo Lite** (`RT9080_EN=P0.30` + AcSiP S62F SX1262 Mode A `VC1=P0.27/VC2=P1.01` + 176×192 SSD1681 E-Paper + user button + LEDs)
 
 ## Building & Flashing
 
-### ESP32-S3 (LilyGO T-Deck & T3-S3 V1.x)
+### ESP32-S3 (LilyGO T-Deck, T3-S3, T5-S3 E-Paper Pro & Seeed XIAO ESP32-S3)
 
 Requires the Espressif Xtensa Rust toolchain (`espup install --targets esp32s3`) and `espflash`:
 
@@ -30,6 +35,34 @@ espflash flash --chip esp32s3 target/xtensa-esp32s3-none-elf/release/kestrel-fw-
 # LilyGO TLora T3-S3 V1.x (Client + SSD1306 OLED + GPIO37 LED)
 cargo +esp build --release --no-default-features --features t3s3
 espflash flash --chip esp32s3 target/xtensa-esp32s3-none-elf/release/kestrel-fw-esp32s3
+
+# Seeed Studio XIAO ESP32-S3 + Expansion Board + Wio-SX1262 (Client + SSD1306 OLED + RF_SW GPIO38)
+cargo +esp build --release --no-default-features --features xiao-s3
+espflash flash --chip esp32s3 target/xtensa-esp32s3-none-elf/release/kestrel-fw-esp32s3
+
+# LilyGO T5-S3 4.7" E-Paper Pro (RouterBackbone + ED047TC1 960x540 Parallel E-Paper + PCA9535 + TPS65185)
+cargo +esp build --release --no-default-features --features t5s3-pro
+espflash flash --chip esp32s3 target/xtensa-esp32s3-none-elf/release/kestrel-fw-esp32s3
+```
+
+### nRF52840 (LilyGO T-Echo v1 & T-Echo Lite)
+
+Uses standard stable Rust with `rustup target add thumbv7em-none-eabihf` and our zero-dependency Serial DFU / UF2 tool (`tools/nrf52_dfu.py`):
+
+```bash
+cd firmware/nrf52840
+
+# LilyGO T-Echo v1 (200x200 SSD1681 E-Paper + L76K GPS + SX1262)
+cargo build --release --no-default-features --features techo
+objcopy -O binary target/thumbv7em-none-eabihf/release/kestrel-fw-nrf52840 /tmp/techo.bin
+python3 ../../tools/nrf52_dfu.py --port /dev/ttyACM* /tmp/techo.bin
+# Or generate a drag-and-drop UF2 for the TECHOBOOT USB drive:
+python3 ../../tools/nrf52_dfu.py --uf2 /tmp/kestrel-techo.uf2 /tmp/techo.bin
+
+# LilyGO T-Echo Lite (176x192 SSD1681 E-Paper + AcSiP S62F SX1262)
+cargo build --release --no-default-features --features techo-lite
+objcopy -O binary target/thumbv7em-none-eabihf/release/kestrel-fw-nrf52840 /tmp/techo-lite.bin
+python3 ../../tools/nrf52_dfu.py --port /dev/ttyACM* /tmp/techo-lite.bin
 ```
 
 ### ESP32-P4 (LilyGO T-Display-P4 V1)

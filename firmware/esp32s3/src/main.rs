@@ -6,12 +6,20 @@
 //! - `--features t3s3`: **LilyGO TLora T3-S3 V1.x** (SPI2 `SCK=5, MISO=3, MOSI=6`,
 //!   SX1262 `CS=7, RST=8, DIO1=33, BUSY=34`, SSD1306 128x64 OLED I2C0 `SDA=18, SCL=17`,
 //!   onboard green status LED `GPIO37`, `SD_CS=13`)
+//! - `--features xiao-s3`: **Seeed Studio XIAO ESP32-S3 + Expansion Board + Wio-SX1262**
+//!   (SPI2 `SCK=7, MISO=8, MOSI=9`, SX1262 `CS=41, RST=42, DIO1=39, BUSY=40, RF_SW=38`,
+//!   SSD1306 128x64 OLED I2C0 `SDA=5, SCL=6`, user button `GPIO2`, active-low LED `GPIO21`)
+//! - `--features t5s3-pro`: **LilyGO T5-S3 4.7" E-Paper Pro** (PCA9535 `0x20` on I2C0
+//!   `SDA=39, SCL=40` enabling `LORA_EN` `IO0_0`, shared SPI2 `SCK=14, MISO=21, MOSI=13`,
+//!   SX1262 `CS=46, RST=1, DIO1=10, BUSY=47`, `SD_CS=12`, `BOOT=0`)
 
 #![no_std]
 #![no_main]
 
 mod ble_piconet;
 mod display;
+#[cfg(feature = "t5s3-pro")]
+mod epd47;
 
 use core::cell::RefCell;
 
@@ -40,8 +48,10 @@ use kestrel_bench_app::{BenchApp, SerialConsole, StatusLed};
 #[cfg(feature = "t3s3")]
 use kestrel_core::piconet::ROLE_FLAG_GATEWAY;
 use kestrel_core::piconet::{PiconetInfoRecord, KS_BLE_PROTO_VERSION};
-#[cfg(all(feature = "tdeck", not(feature = "t3s3")))]
-use kestrel_core::piconet::{ROLE_FLAG_HANDHELD, ROLE_FLAG_ROUTER};
+#[cfg(not(feature = "t3s3"))]
+use kestrel_core::piconet::ROLE_FLAG_HANDHELD;
+#[cfg(not(any(feature = "t3s3", feature = "xiao-s3")))]
+use kestrel_core::piconet::ROLE_FLAG_ROUTER;
 use kestrel_core::routing::NodeRole;
 use kestrel_core::wire::LORA_MAX_FRAME_LEN;
 use kestrel_hal::{CryptoRng, MonotonicClock, RadioError, RngError, StorageError};
@@ -80,6 +90,7 @@ struct SharedSpiSx1262Bus<'a, 'd> {
     rst: Output<'d>,
     busy: Input<'d>,
     dio1: Input<'d>,
+    rf_sw: Option<Output<'d>>,
     delay: Delay,
 }
 
@@ -111,6 +122,17 @@ impl Sx126xBus for SharedSpiSx1262Bus<'_, '_> {
 
     fn delay_ms(&mut self, ms: u32) {
         self.delay.delay_millis(ms);
+    }
+
+    fn set_rf_switch(&mut self, tx: bool) {
+        if let Some(pin) = self.rf_sw.as_mut() {
+            // Wio-SX1262 RF switch (GPIO38): HIGH enables RX path, LOW for TX path.
+            if tx {
+                pin.set_low();
+            } else {
+                pin.set_high();
+            }
+        }
     }
 }
 
@@ -171,10 +193,26 @@ impl StatusLed for GpioLed<'_> {
     }
 }
 
-#[cfg(all(feature = "tdeck", not(feature = "t3s3")))]
+#[cfg(feature = "xiao-s3")]
+struct ActiveLowLed<'d> {
+    pin: Output<'d>,
+}
+
+#[cfg(feature = "xiao-s3")]
+impl StatusLed for ActiveLowLed<'_> {
+    fn set(&mut self, on: bool) {
+        if on {
+            self.pin.set_low();
+        } else {
+            self.pin.set_high();
+        }
+    }
+}
+
+#[cfg(not(any(feature = "t3s3", feature = "xiao-s3")))]
 struct NoopLed;
 
-#[cfg(all(feature = "tdeck", not(feature = "t3s3")))]
+#[cfg(not(any(feature = "t3s3", feature = "xiao-s3")))]
 impl StatusLed for NoopLed {
     fn set(&mut self, _on: bool) {}
 }
@@ -211,7 +249,67 @@ struct BoardPeripherals {
     gpio37: esp_hal::peripherals::GPIO37<'static>,
 }
 
-#[cfg(all(feature = "tdeck", not(feature = "t3s3")))]
+#[cfg(feature = "xiao-s3")]
+struct BoardPeripherals {
+    usb_device: esp_hal::peripherals::USB_DEVICE<'static>,
+    bt: esp_hal::peripherals::BT<'static>,
+    flash: esp_hal::peripherals::FLASH<'static>,
+    spi2: esp_hal::peripherals::SPI2<'static>,
+    i2c0: esp_hal::peripherals::I2C0<'static>,
+    gpio2: esp_hal::peripherals::GPIO2<'static>,
+    gpio5: esp_hal::peripherals::GPIO5<'static>,
+    gpio6: esp_hal::peripherals::GPIO6<'static>,
+    gpio7: esp_hal::peripherals::GPIO7<'static>,
+    gpio8: esp_hal::peripherals::GPIO8<'static>,
+    gpio9: esp_hal::peripherals::GPIO9<'static>,
+    gpio21: esp_hal::peripherals::GPIO21<'static>,
+    gpio38: esp_hal::peripherals::GPIO38<'static>,
+    gpio39: esp_hal::peripherals::GPIO39<'static>,
+    gpio40: esp_hal::peripherals::GPIO40<'static>,
+    gpio41: esp_hal::peripherals::GPIO41<'static>,
+    gpio42: esp_hal::peripherals::GPIO42<'static>,
+}
+
+#[cfg(feature = "t5s3-pro")]
+struct BoardPeripherals {
+    usb_device: esp_hal::peripherals::USB_DEVICE<'static>,
+    bt: esp_hal::peripherals::BT<'static>,
+    flash: esp_hal::peripherals::FLASH<'static>,
+    spi2: esp_hal::peripherals::SPI2<'static>,
+    i2c0: esp_hal::peripherals::I2C0<'static>,
+    lcd_cam: esp_hal::peripherals::LCD_CAM<'static>,
+    dma_ch0: esp_hal::peripherals::DMA_CH0<'static>,
+    gpio0: esp_hal::peripherals::GPIO0<'static>,
+    gpio1: esp_hal::peripherals::GPIO1<'static>,
+    gpio4: esp_hal::peripherals::GPIO4<'static>,
+    gpio5: esp_hal::peripherals::GPIO5<'static>,
+    gpio6: esp_hal::peripherals::GPIO6<'static>,
+    gpio7: esp_hal::peripherals::GPIO7<'static>,
+    gpio8: esp_hal::peripherals::GPIO8<'static>,
+    gpio10: esp_hal::peripherals::GPIO10<'static>,
+    gpio11: esp_hal::peripherals::GPIO11<'static>,
+    gpio12: esp_hal::peripherals::GPIO12<'static>,
+    gpio13: esp_hal::peripherals::GPIO13<'static>,
+    gpio14: esp_hal::peripherals::GPIO14<'static>,
+    gpio15: esp_hal::peripherals::GPIO15<'static>,
+    gpio16: esp_hal::peripherals::GPIO16<'static>,
+    gpio17: esp_hal::peripherals::GPIO17<'static>,
+    gpio18: esp_hal::peripherals::GPIO18<'static>,
+    gpio21: esp_hal::peripherals::GPIO21<'static>,
+    gpio39: esp_hal::peripherals::GPIO39<'static>,
+    gpio40: esp_hal::peripherals::GPIO40<'static>,
+    gpio41: esp_hal::peripherals::GPIO41<'static>,
+    gpio42: esp_hal::peripherals::GPIO42<'static>,
+    gpio45: esp_hal::peripherals::GPIO45<'static>,
+    gpio46: esp_hal::peripherals::GPIO46<'static>,
+    gpio47: esp_hal::peripherals::GPIO47<'static>,
+    gpio48: esp_hal::peripherals::GPIO48<'static>,
+}
+
+#[cfg(all(
+    feature = "tdeck",
+    not(any(feature = "t3s3", feature = "xiao-s3", feature = "t5s3-pro"))
+))]
 struct BoardPeripherals {
     usb_device: esp_hal::peripherals::USB_DEVICE<'static>,
     bt: esp_hal::peripherals::BT<'static>,
@@ -267,7 +365,67 @@ fn main() -> ! {
         gpio37: peripherals.GPIO37,
     };
 
-    #[cfg(all(feature = "tdeck", not(feature = "t3s3")))]
+    #[cfg(feature = "xiao-s3")]
+    let hw = BoardPeripherals {
+        usb_device: peripherals.USB_DEVICE,
+        bt: peripherals.BT,
+        flash: peripherals.FLASH,
+        spi2: peripherals.SPI2,
+        i2c0: peripherals.I2C0,
+        gpio2: peripherals.GPIO2,
+        gpio5: peripherals.GPIO5,
+        gpio6: peripherals.GPIO6,
+        gpio7: peripherals.GPIO7,
+        gpio8: peripherals.GPIO8,
+        gpio9: peripherals.GPIO9,
+        gpio21: peripherals.GPIO21,
+        gpio38: peripherals.GPIO38,
+        gpio39: peripherals.GPIO39,
+        gpio40: peripherals.GPIO40,
+        gpio41: peripherals.GPIO41,
+        gpio42: peripherals.GPIO42,
+    };
+
+    #[cfg(feature = "t5s3-pro")]
+    let hw = BoardPeripherals {
+        usb_device: peripherals.USB_DEVICE,
+        bt: peripherals.BT,
+        flash: peripherals.FLASH,
+        spi2: peripherals.SPI2,
+        i2c0: peripherals.I2C0,
+        lcd_cam: peripherals.LCD_CAM,
+        dma_ch0: peripherals.DMA_CH0,
+        gpio0: peripherals.GPIO0,
+        gpio1: peripherals.GPIO1,
+        gpio4: peripherals.GPIO4,
+        gpio5: peripherals.GPIO5,
+        gpio6: peripherals.GPIO6,
+        gpio7: peripherals.GPIO7,
+        gpio8: peripherals.GPIO8,
+        gpio10: peripherals.GPIO10,
+        gpio11: peripherals.GPIO11,
+        gpio12: peripherals.GPIO12,
+        gpio13: peripherals.GPIO13,
+        gpio14: peripherals.GPIO14,
+        gpio15: peripherals.GPIO15,
+        gpio16: peripherals.GPIO16,
+        gpio17: peripherals.GPIO17,
+        gpio18: peripherals.GPIO18,
+        gpio21: peripherals.GPIO21,
+        gpio39: peripherals.GPIO39,
+        gpio40: peripherals.GPIO40,
+        gpio41: peripherals.GPIO41,
+        gpio42: peripherals.GPIO42,
+        gpio45: peripherals.GPIO45,
+        gpio46: peripherals.GPIO46,
+        gpio47: peripherals.GPIO47,
+        gpio48: peripherals.GPIO48,
+    };
+
+    #[cfg(all(
+        feature = "tdeck",
+        not(any(feature = "t3s3", feature = "xiao-s3", feature = "t5s3-pro"))
+    ))]
     let hw = BoardPeripherals {
         usb_device: peripherals.USB_DEVICE,
         bt: peripherals.BT,
@@ -367,6 +525,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             rst,
             busy,
             dio1,
+            rf_sw: None,
             delay,
         };
 
@@ -442,7 +601,10 @@ async fn kestrel_main(hw: BoardPeripherals) {
         join(ble_fut, app_fut).await;
     }
 
-    #[cfg(all(feature = "tdeck", not(feature = "t3s3")))]
+    #[cfg(all(
+        feature = "tdeck",
+        not(any(feature = "t3s3", feature = "xiao-s3", feature = "t5s3-pro"))
+    ))]
     {
         use esp_hal::i2c::master::{Config as I2cConfig, I2c};
         console.write_str(
@@ -497,6 +659,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             rst,
             busy,
             dio1,
+            rf_sw: None,
             delay,
         };
 
@@ -668,6 +831,320 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 }
                 tb_nav_prev = nav_now;
 
+                Timer::after(Duration::from_millis(2)).await;
+            }
+        };
+        join(ble_fut, app_fut).await;
+    }
+
+    #[cfg(feature = "xiao-s3")]
+    {
+        use esp_hal::i2c::master::{Config as I2cConfig, I2c};
+        console.write_str(
+            "\r\n[KESTREL] Starting Seeed XIAO ESP32-S3 + Expansion Board + Wio-SX1262...\r\n",
+        );
+        let led = ActiveLowLed {
+            pin: Output::new(hw.gpio21, Level::High, OutputConfig::default()),
+        };
+        let user_btn = Input::new(hw.gpio2, InputConfig::default().with_pull(Pull::Up));
+
+        let i2c = I2c::new(
+            hw.i2c0,
+            I2cConfig::default().with_frequency(Rate::from_khz(400)),
+        )
+        .expect("I2C0 init")
+        .with_sda(hw.gpio5)
+        .with_scl(hw.gpio6);
+        let oled = display::oled::Ssd1306Oled::init(i2c);
+
+        let spi = RefCell::new(
+            Spi::new(
+                hw.spi2,
+                SpiConfig::default()
+                    .with_frequency(Rate::from_mhz(4))
+                    .with_mode(SpiMode::_0),
+            )
+            .expect("SPI2 init")
+            .with_sck(hw.gpio7)
+            .with_miso(hw.gpio8)
+            .with_mosi(hw.gpio9),
+        );
+
+        let cs = Output::new(hw.gpio41, Level::High, OutputConfig::default());
+        let rst = Output::new(hw.gpio42, Level::High, OutputConfig::default());
+        let busy = Input::new(hw.gpio40, InputConfig::default().with_pull(Pull::None));
+        let dio1 = Input::new(hw.gpio39, InputConfig::default().with_pull(Pull::None));
+        let rf_sw = Output::new(hw.gpio38, Level::High, OutputConfig::default());
+
+        let bus = SharedSpiSx1262Bus {
+            spi: &spi,
+            cs,
+            rst,
+            busy,
+            dio1,
+            rf_sw: Some(rf_sw),
+            delay,
+        };
+
+        let flash = EspRawFlash(FlashStorage::new(hw.flash));
+        let storage = KencFlashStorage::open(
+            flash,
+            EspHwRng { rng: Rng::new() },
+            KENC_SLOT_A_OFFSET,
+            KENC_SLOT_B_OFFSET,
+            KENC_DEK_OFFSET,
+        )
+        .expect("KENC flash open");
+
+        let mut app = BenchApp::init_persistent(
+            "xiao-s3",
+            NodeRole::Client,
+            bus,
+            hw_cfg,
+            console,
+            rng,
+            clock,
+            led,
+            oled,
+            storage,
+        );
+
+        let local_info = PiconetInfoRecord {
+            proto_ver: KS_BLE_PROTO_VERSION,
+            node_id: app.node_id(),
+            role_flags: ROLE_FLAG_HANDHELD,
+            gw_family_mask: 0,
+            max_frame_len: LORA_MAX_FRAME_LEN as u16,
+        };
+        let bt_connector =
+            BleConnector::new(hw.bt, Default::default()).expect("BLE connector init");
+
+        let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info);
+        let app_fut = async {
+            let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
+            let mut btn_down_since: Option<Instant> = None;
+            let mut page: u8 = 0;
+            loop {
+                while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
+                    match evt {
+                        BleLinkEvent::Connected(slot, info, rssi) => {
+                            app.set_ble_peer_connected(slot, info, rssi);
+                        }
+                        BleLinkEvent::Disconnected(slot) => {
+                            app.set_ble_peer_disconnected(slot);
+                        }
+                    }
+                }
+                while let Ok(pkt) = BLE_RX_QUEUE.try_receive() {
+                    if let Some(frame) = pkt.buf.get(..pkt.len) {
+                        app.on_ble_rx_frame(pkt.slot, frame, pkt.rssi);
+                    }
+                }
+                app.poll();
+                while let Some(len) = app.pop_ble_tx_frame(&mut ble_tx_buf) {
+                    let mut pkt = BleFramePkt {
+                        slot: 0,
+                        buf: [0u8; LORA_MAX_FRAME_LEN],
+                        len,
+                        rssi: 0,
+                    };
+                    if let (Some(src), Some(dst)) = (ble_tx_buf.get(..len), pkt.buf.get_mut(..len))
+                    {
+                        dst.copy_from_slice(src);
+                        let _ = BLE_TX_QUEUE.try_send(pkt);
+                    }
+                }
+
+                // XIAO Expansion Board user button (D1/GPIO2 active-low): short=page, long=beacon.
+                if user_btn.is_low() {
+                    if btn_down_since.is_none() {
+                        btn_down_since = Some(Instant::now());
+                    }
+                } else if let Some(t0) = btn_down_since.take() {
+                    let held = t0.elapsed().as_millis();
+                    if held >= 600 {
+                        app.trigger_beacon();
+                    } else if held >= 35 {
+                        page = (page + 1) % 5;
+                        app.set_ui_page(page);
+                    }
+                }
+
+                Timer::after(Duration::from_millis(2)).await;
+            }
+        };
+        join(ble_fut, app_fut).await;
+    }
+
+    #[cfg(feature = "t5s3-pro")]
+    {
+        use esp_hal::dma_tx_buffer;
+        use esp_hal::i2c::master::{Config as I2cConfig, I2c};
+        use esp_hal::lcd_cam::{
+            lcd::i8080::{Config as I8080Config, I8080},
+            LcdCam,
+        };
+        use kestrel_bench_app::UiTheme;
+        console.write_str(
+            "\r\n[KESTREL] Starting LilyGO T5-S3 4.7\" E-Paper Pro (ESP32-S3 + SX1262 + ED047TC1 + PCA9535)...\r\n",
+        );
+
+        // Keep frontlight boost driver off cleanly and deselect shared SD card CS.
+        let _bl_en = Output::new(hw.gpio11, Level::Low, OutputConfig::default());
+        let _sd_cs = Output::new(hw.gpio12, Level::High, OutputConfig::default());
+        let boot_btn = Input::new(hw.gpio0, InputConfig::default().with_pull(Pull::Up));
+
+        // PCA9535PW @ 0x20 + TPS65185 @ 0x68 on I2C0 (SDA=39, SCL=40).
+        // Ed047Epaper::init enables IO0_0 (`LORA_EN`) for SX1262 & probes TPS65185 cleanly.
+        let i2c = I2c::new(
+            hw.i2c0,
+            I2cConfig::default().with_frequency(Rate::from_khz(100)),
+        )
+        .expect("I2C0 init")
+        .with_sda(hw.gpio39)
+        .with_scl(hw.gpio40);
+
+        let lcd_cam = LcdCam::new(hw.lcd_cam);
+        let i8080_cfg = I8080Config::default()
+            .with_frequency(Rate::from_mhz(10))
+            .with_cd_idle_edge(true)
+            .with_cd_cmd_edge(false)
+            .with_cd_dummy_edge(true)
+            .with_cd_data_edge(true);
+        let i8080 = I8080::new(lcd_cam.lcd, hw.dma_ch0, i8080_cfg)
+            .expect("I8080 init")
+            .with_wrx(hw.gpio4) // EP_CKH
+            .with_dc(hw.gpio41) // EP_STH (LOW on byte 0, HIGH on bytes 1..239)
+            .with_data0(hw.gpio5)
+            .with_data1(hw.gpio6)
+            .with_data2(hw.gpio7)
+            .with_data3(hw.gpio15)
+            .with_data4(hw.gpio16)
+            .with_data5(hw.gpio17)
+            .with_data6(hw.gpio18)
+            .with_data7(hw.gpio8);
+        let dma_buf = dma_tx_buffer!(epd47::EPD_LINE_DATA_BYTES).expect("EPD DMA buf");
+        let epd = epd47::Ed047Epaper::init(
+            i2c,
+            i8080,
+            dma_buf,
+            Output::new(hw.gpio42, Level::Low, OutputConfig::default()), // EP_LEH
+            Output::new(hw.gpio45, Level::High, OutputConfig::default()), // EP_STV
+            Output::new(hw.gpio48, Level::Low, OutputConfig::default()), // EP_CKV
+            delay,
+        );
+        delay.delay_millis(60);
+
+        let spi = RefCell::new(
+            Spi::new(
+                hw.spi2,
+                SpiConfig::default()
+                    .with_frequency(Rate::from_mhz(4))
+                    .with_mode(SpiMode::_0),
+            )
+            .expect("SPI2 init")
+            .with_sck(hw.gpio14)
+            .with_miso(hw.gpio21)
+            .with_mosi(hw.gpio13),
+        );
+
+        let cs = Output::new(hw.gpio46, Level::High, OutputConfig::default());
+        let rst = Output::new(hw.gpio1, Level::High, OutputConfig::default());
+        let busy = Input::new(hw.gpio47, InputConfig::default().with_pull(Pull::None));
+        let dio1 = Input::new(hw.gpio10, InputConfig::default().with_pull(Pull::None));
+
+        let bus = SharedSpiSx1262Bus {
+            spi: &spi,
+            cs,
+            rst,
+            busy,
+            dio1,
+            rf_sw: None,
+            delay,
+        };
+
+        let flash = EspRawFlash(FlashStorage::new(hw.flash));
+        let storage = KencFlashStorage::open(
+            flash,
+            EspHwRng { rng: Rng::new() },
+            KENC_SLOT_A_OFFSET,
+            KENC_SLOT_B_OFFSET,
+            KENC_DEK_OFFSET,
+        )
+        .expect("KENC flash open");
+
+        let mut app = BenchApp::init_persistent(
+            "t5s3-pro",
+            NodeRole::RouterBackbone,
+            bus,
+            hw_cfg,
+            console,
+            rng,
+            clock,
+            NoopLed,
+            epd,
+            storage,
+        );
+        app.set_ui_theme(UiTheme::Light);
+
+        let local_info = PiconetInfoRecord {
+            proto_ver: KS_BLE_PROTO_VERSION,
+            node_id: app.node_id(),
+            role_flags: ROLE_FLAG_HANDHELD | ROLE_FLAG_ROUTER,
+            gw_family_mask: 0,
+            max_frame_len: LORA_MAX_FRAME_LEN as u16,
+        };
+        let bt_connector =
+            BleConnector::new(hw.bt, Default::default()).expect("BLE connector init");
+
+        let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info);
+        let app_fut = async {
+            let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
+            let mut boot_down_since: Option<Instant> = None;
+            let mut page: u8 = 0;
+            loop {
+                while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
+                    match evt {
+                        BleLinkEvent::Connected(slot, info, rssi) => {
+                            app.set_ble_peer_connected(slot, info, rssi);
+                        }
+                        BleLinkEvent::Disconnected(slot) => {
+                            app.set_ble_peer_disconnected(slot);
+                        }
+                    }
+                }
+                while let Ok(pkt) = BLE_RX_QUEUE.try_receive() {
+                    if let Some(frame) = pkt.buf.get(..pkt.len) {
+                        app.on_ble_rx_frame(pkt.slot, frame, pkt.rssi);
+                    }
+                }
+                app.poll();
+                while let Some(len) = app.pop_ble_tx_frame(&mut ble_tx_buf) {
+                    let mut pkt = BleFramePkt {
+                        slot: 0,
+                        buf: [0u8; LORA_MAX_FRAME_LEN],
+                        len,
+                        rssi: 0,
+                    };
+                    if let (Some(src), Some(dst)) = (ble_tx_buf.get(..len), pkt.buf.get_mut(..len))
+                    {
+                        dst.copy_from_slice(src);
+                        let _ = BLE_TX_QUEUE.try_send(pkt);
+                    }
+                }
+                if boot_btn.is_low() {
+                    if boot_down_since.is_none() {
+                        boot_down_since = Some(Instant::now());
+                    }
+                } else if let Some(t0) = boot_down_since.take() {
+                    let held = t0.elapsed().as_millis();
+                    if held >= 600 {
+                        app.trigger_beacon();
+                    } else if held >= 35 {
+                        page = (page + 1) % 5;
+                        app.set_ui_page(page);
+                    }
+                }
                 Timer::after(Duration::from_millis(2)).await;
             }
         };
