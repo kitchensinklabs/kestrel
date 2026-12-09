@@ -229,6 +229,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-gateway-meshy"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+]
+
+[[package]]
 name = "kestrel-hal"
 version = "0.1.0"
 

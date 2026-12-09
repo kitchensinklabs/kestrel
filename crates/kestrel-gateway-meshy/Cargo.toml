@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+[package]
+name = "kestrel-gateway-meshy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Optional RFC-0006 multi-protocol gateway adapter bridging meshy (Meshtastic / MeshCore / Kestrel) with Kestrel GatewayEnvelope and BridgePolicyEngine"
+
+[dependencies]
+kestrel-core = { path = "../kestrel-core" }
+
+[lints]
+workspace = true
