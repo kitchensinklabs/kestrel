@@ -10,7 +10,7 @@ repository.workspace = true
 description = "Optional RFC-0006 multi-protocol gateway adapter bridging meshy (Meshtastic / MeshCore / Kestrel) with Kestrel GatewayEnvelope and BridgePolicyEngine"
 
 [dependencies]
-kestrel-core = { path = "../kestrel-core" }
+kestrel-core = { version = "0.1.0", path = "../kestrel-core" }
 
 [lints]
 workspace = true
