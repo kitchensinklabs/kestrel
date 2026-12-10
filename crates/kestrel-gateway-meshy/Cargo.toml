@@ -9,6 +9,12 @@ license.workspace = true
 repository.workspace = true
 description = "Optional RFC-0006 multi-protocol gateway adapter bridging meshy (Meshtastic / MeshCore / Kestrel) with Kestrel GatewayEnvelope and BridgePolicyEngine"
 
+[features]
+default = []
+# Explicitly opt in to compiling the optional out-of-tree C++17 FFI shim against
+# a local `meshy` checkout specified via the `MESHY_DIR` environment variable.
+meshy-ffi = []
+
 [dependencies]
 kestrel-core = { version = "0.1.0", path = "../kestrel-core" }
 zeroize = "1.8"

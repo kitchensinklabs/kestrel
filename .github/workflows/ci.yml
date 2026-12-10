@@ -34,6 +34,12 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Host unit tests
         run: cargo test --workspace
+      - name: Firmware engine (kestrel-bench-app) clippy & host tests (production + bench-dev)
+        run: |
+          (cd firmware/kestrel-bench-app && cargo clippy --all-targets -- -D warnings && cargo test)
+          (cd firmware/kestrel-bench-app && cargo clippy --all-targets --features insecure-bench-group,debug-plaintext-cli -- -D warnings && cargo test --features insecure-bench-group,debug-plaintext-cli)
+      - name: Web Console protocol unit tests
+        run: node --test web/kestrel-proto.test.mjs
       - name: C11 FFI static library & ABI integration test
         run: |
           cargo build -p kestrel-ffi --release
@@ -57,7 +63,11 @@ jobs:
           cargo check -p kestrel-core -p kestrel-hal -p kestrel-radio-sx126x -p kestrel-node --target riscv32imafc-unknown-none-elf
           cargo check -p kestrel-ffi --no-default-features --target thumbv7em-none-eabihf
           cargo check -p kestrel-ffi --no-default-features --target riscv32imac-unknown-none-elf
-          (cd firmware/kestrel-bench-app && cargo clippy --all-targets -- -D warnings && cargo check --target thumbv7em-none-eabihf && cargo check --target thumbv8m.main-none-eabihf && cargo check --target riscv32imafc-unknown-none-elf)
+          (cd firmware/kestrel-bench-app && cargo check --target thumbv7em-none-eabihf && cargo check --target thumbv8m.main-none-eabihf && cargo check --target riscv32imafc-unknown-none-elf)
+      - name: Cross-check board firmware crates (nRF52840 & ESP32-P4)
+        run: |
+          (cd firmware/nrf52840 && cargo check --no-default-features --features techo && cargo check --no-default-features --features techo-lite && cargo check --no-default-features --features dongle && cargo check --no-default-features --features dongle-nordic)
+          (cd firmware/esp32p4 && cargo check)
 
   license-and-advisory-gate:
     runs-on: ubuntu-latest

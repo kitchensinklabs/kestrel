@@ -17,24 +17,13 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn locate_meshy_dir(manifest_dir: &Path) -> Option<PathBuf> {
+fn locate_meshy_dir() -> Option<PathBuf> {
     if let Ok(p) = env::var("MESHY_DIR") {
         let path = PathBuf::from(p);
         return path
             .join("include/meshy/protocols.h")
             .is_file()
             .then_some(path);
-    }
-    // Workspace root is ../../ from crates/kestrel-gateway-meshy; sibling is ../../../meshy
-    if let Some(sibling) = manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .and_then(Path::parent)
-        .map(|p| p.join("meshy"))
-    {
-        if sibling.join("include/meshy/protocols.h").is_file() {
-            return Some(sibling);
-        }
     }
     None
 }
@@ -69,11 +58,18 @@ fn main() {
     println!("cargo::rerun-if-changed=cpp/meshy_bridge_shim.h");
     println!("cargo::rerun-if-changed=cpp/meshy_bridge_shim.cpp");
 
+    if env::var_os("CARGO_FEATURE_MESHY_FFI").is_none() {
+        return;
+    }
+
     let Ok(manifest_dir_str) = env::var("CARGO_MANIFEST_DIR") else {
         return;
     };
     let manifest_dir = PathBuf::from(manifest_dir_str);
-    let Some(meshy_dir) = locate_meshy_dir(&manifest_dir) else {
+    let Some(meshy_dir) = locate_meshy_dir() else {
+        println!(
+            "cargo::warning=kestrel-gateway-meshy: feature `meshy-ffi` enabled but MESHY_DIR is unset or missing include/meshy/protocols.h; building pure-Rust adapter only"
+        );
         return;
     };
 

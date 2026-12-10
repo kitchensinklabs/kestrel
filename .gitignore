@@ -1,6 +1,5 @@
 # Rust / Cargo
 target/
-firmware/*/Cargo.lock
 fuzz/Cargo.lock
 fuzz/artifacts/
 fuzz/corpus/

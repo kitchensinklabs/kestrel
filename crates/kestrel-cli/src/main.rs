@@ -1039,7 +1039,7 @@ fn is_allowed_host_header(host: &str, bind: &str, port: u16) -> bool {
 
 fn run_web_server(args: &[String]) -> Result<(), String> {
     let mut bind = "127.0.0.1".to_string();
-    let mut port: u16 = 8080;
+    let mut port: u16 = 8765;
     let mut i = 0usize;
     while let Some(arg) = args.get(i) {
         match arg.as_str() {

@@ -10,21 +10,25 @@ usage() {
 Kestrel v1 Firmware Builder & Flasher
 
 Usage:
-  ./tools/flash.sh <board> [--port /dev/ttyACM*] [--build-only] [--uf2 [out.uf2]]
+  ./tools/flash.sh <board> [--port /dev/ttyACM*] [--build-only] [--uf2 [out.uf2]] [--bench-dev]
 
 Supported boards:
-  tdeck        LilyGO T-Deck (ESP32-S3 + ST7789V 320x240 TFT + Keyboard + SX1262)
-  t3s3         LilyGO TLora T3-S3 V1.x (ESP32-S3 + SSD1306 128x64 OLED + SX1262)
-  xiao-s3      Seeed XIAO ESP32-S3 + Expansion Board + Wio-SX1262
-  t5s3-pro     LilyGO T5-S3 4.7" E-Paper Pro (ESP32-S3 + ED047TC1 960x540 + SX1262)
-  p4           LilyGO T-Display-P4 V1 (ESP32-P4 RISC-V + RM69A10 AMOLED + SX1262)
-  techo        LilyGO T-Echo v1 (nRF52840 + 200x200 SSD1681 E-Paper + GPS + SX1262)
-  techo-lite   LilyGO T-Echo Lite (nRF52840 + 176x192 SSD1681 E-Paper + S62F SX1262)
+  tdeck          LilyGO T-Deck (ESP32-S3 + ST7789V 320x240 TFT + Keyboard + SX1262)
+  t3s3           LilyGO TLora T3-S3 V1.x (ESP32-S3 + SSD1306 128x64 OLED + SX1262)
+  xiao-s3        Seeed XIAO ESP32-S3 + Expansion Board + Wio-SX1262
+  t5s3-pro       LilyGO T5-S3 4.7" E-Paper Pro (ESP32-S3 + ED047TC1 960x540 + SX1262)
+  station-g2     B&Q Consulting Station G2 (ESP32-S3 + SH1107 128x64 OLED + PA/LNA SX1262)
+  p4             LilyGO T-Display-P4 V1 (ESP32-P4 RISC-V + RM69A10 AMOLED + SX1262)
+  techo          LilyGO T-Echo v1 (nRF52840 + 200x200 SSD1681 E-Paper + GPS + SX1262)
+  techo-lite     LilyGO T-Echo Lite (nRF52840 + 192x176 GDEM0122T61 E-Paper + SX1262)
+  dongle         Standalone nRF52840 USB BLE/Companion Dongle (Adafruit UF2 bootloader)
+  dongle-nordic  Standalone nRF52840 USB Dongle (Nordic PCA10059 bootloader)
 
 Options:
   --port DEV     Explicit serial port (auto-detected if omitted)
   --build-only   Build release firmware without flashing
   --uf2 [PATH]   (nRF52840 only) Generate a drag-and-drop UF2 image instead of Serial DFU
+  --bench-dev    INSECURE lab-only build (plaintext debug CLI + shared test group key)
   -h, --help     Show this help message
 EOF
 }
@@ -41,6 +45,7 @@ PORT=""
 BUILD_ONLY=0
 MAKE_UF2=0
 UF2_OUT=""
+BENCH_DEV=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -50,6 +55,11 @@ while [[ $# -gt 0 ]]; do
       ;;
     --build-only)
       BUILD_ONLY=1
+      shift
+      ;;
+    --bench-dev)
+      BENCH_DEV=1
+      echo "[flash.sh] WARNING: --bench-dev enabled (INSECURE plaintext CLI & shared test group key; lab use only)" >&2
       shift
       ;;
     --uf2)
@@ -74,7 +84,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$BOARD" in
-  tdeck|t3s3|xiao-s3|t5s3-pro)
+  tdeck|t3s3|xiao-s3|t5s3-pro|station-g2)
     if [[ -f "${HOME}/export-esp.sh" ]]; then
       # shellcheck disable=SC1091
       source "${HOME}/export-esp.sh" >/dev/null 2>&1 || true
@@ -89,8 +99,10 @@ case "$BOARD" in
       echo "[flash.sh] missing Espressif Xtensa toolchain. Install with: cargo install espup && espup install --targets esp32s3" >&2
       exit 1
     fi
-    echo "[flash.sh] Building ESP32-S3 release firmware (--features ${BOARD})..."
-    (cd "${ROOT_DIR}/firmware/esp32s3" && cargo +esp build --release --no-default-features --features "${BOARD}")
+    FEATS="${BOARD}"
+    [[ "$BENCH_DEV" -eq 1 ]] && FEATS="${BOARD},bench-dev"
+    echo "[flash.sh] Building ESP32-S3 release firmware (--features ${FEATS})..."
+    (cd "${ROOT_DIR}/firmware/esp32s3" && cargo +esp build --release --no-default-features --features "${FEATS}")
     ELF="${ROOT_DIR}/firmware/esp32s3/target/xtensa-esp32s3-none-elf/release/kestrel-fw-esp32s3"
     if [[ "$BUILD_ONLY" -eq 1 ]]; then
       echo "[flash.sh] Built: ${ELF}"
@@ -107,8 +119,10 @@ case "$BOARD" in
       echo "[flash.sh] missing target. Install with: rustup target add riscv32imafc-unknown-none-elf" >&2
       exit 1
     fi
+    FEAT_ARGS=()
+    [[ "$BENCH_DEV" -eq 1 ]] && FEAT_ARGS=(--features bench-dev)
     echo "[flash.sh] Building ESP32-P4 release firmware..."
-    (cd "${ROOT_DIR}/firmware/esp32p4" && cargo build --release)
+    (cd "${ROOT_DIR}/firmware/esp32p4" && cargo build --release "${FEAT_ARGS[@]}")
     ELF="${ROOT_DIR}/firmware/esp32p4/target/riscv32imafc-unknown-none-elf/release/kestrel-fw-esp32p4"
     if [[ "$BUILD_ONLY" -eq 1 ]]; then
       echo "[flash.sh] Built: ${ELF}"
@@ -120,33 +134,39 @@ case "$BOARD" in
     exec espflash flash --chip esp32p4 --min-chip-rev 1.0 --baud 921600 "${PORT_ARGS[@]}" "$ELF"
     ;;
 
-  techo|techo-lite)
+  techo|techo-lite|dongle|dongle-nordic)
     if ! rustup target list --installed | grep -q '^thumbv7em-none-eabihf$'; then
       echo "[flash.sh] missing target. Install with: rustup target add thumbv7em-none-eabihf" >&2
       exit 1
     fi
-    echo "[flash.sh] Building nRF52840 release firmware (--features ${BOARD})..."
-    (cd "${ROOT_DIR}/firmware/nrf52840" && cargo build --release --no-default-features --features "${BOARD}")
+    FEATS="${BOARD}"
+    [[ "$BENCH_DEV" -eq 1 ]] && FEATS="${BOARD},bench-dev"
+    echo "[flash.sh] Building nRF52840 release firmware (--features ${FEATS})..."
+    (cd "${ROOT_DIR}/firmware/nrf52840" && cargo build --release --no-default-features --features "${FEATS}")
     ELF="${ROOT_DIR}/firmware/nrf52840/target/thumbv7em-none-eabihf/release/kestrel-fw-nrf52840"
-    BIN="/tmp/kestrel-${BOARD}.bin"
-    OBJCOPY="$(command -v objcopy || command -v arm-none-eabi-objcopy || find "${HOME}/.rustup" -name llvm-objcopy 2>/dev/null | head -n 1 || true)"
+    TMP_DIR="$(mktemp -d)"
+    trap 'rm -rf "$TMP_DIR"' EXIT
+    BIN="${TMP_DIR}/kestrel-${BOARD}.bin"
+    OBJCOPY="$(command -v objcopy || command -v arm-none-eabi-objcopy || command -v llvm-objcopy || find "${HOME}/.rustup" -name llvm-objcopy 2>/dev/null | head -n 1 || true)"
     [[ -n "$OBJCOPY" ]] || { echo "[flash.sh] objcopy/llvm-objcopy not found" >&2; exit 1; }
     "$OBJCOPY" -O binary "$ELF" "$BIN"
     if [[ "$MAKE_UF2" -eq 1 ]]; then
-      UF2_OUT="${UF2_OUT:-/tmp/kestrel-${BOARD}.uf2}"
+      UF2_OUT="${UF2_OUT:-${ROOT_DIR}/firmware/nrf52840/target/kestrel-${BOARD}.uf2}"
       python3 "${ROOT_DIR}/tools/nrf52_dfu.py" --uf2 "$UF2_OUT" "$BIN"
       echo "[flash.sh] Copy ${UF2_OUT} onto the mounted TECHOBOOT / DFU USB drive."
       exit 0
     fi
     if [[ "$BUILD_ONLY" -eq 1 ]]; then
-      echo "[flash.sh] Built: ${BIN}"
+      OUT_BIN="${ROOT_DIR}/firmware/nrf52840/target/kestrel-${BOARD}.bin"
+      cp "$BIN" "$OUT_BIN"
+      echo "[flash.sh] Built: ${OUT_BIN}"
       exit 0
     fi
     if [[ -z "$PORT" ]]; then
       echo "[flash.sh] Put ${BOARD} into Adafruit DFU mode (double-tap Reset) and pass --port /dev/ttyACM* (or use --uf2)." >&2
       exit 1
     fi
-    exec python3 "${ROOT_DIR}/tools/nrf52_dfu.py" --port "$PORT" "$BIN"
+    python3 "${ROOT_DIR}/tools/nrf52_dfu.py" --port "$PORT" "$BIN"
     ;;
 
   *)

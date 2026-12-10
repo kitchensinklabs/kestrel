@@ -23,7 +23,7 @@ No single mesh protocol is optimal for every use case. Below is an honest engine
 | **DM Cryptography** | `Noise_IK` + symmetric/DH ratchet (**forward-secret + PCS**, 6-digit SAS) | Static X25519/Curve25519 PKC (no per-message forward secrecy) | Static X25519 ECDH shared secret (no per-message forward secrecy) | Ephemeral X25519 Links (forward-secret) + Ed25519 identity |
 | **Group Spoofing Defense** | **Mode A Ed25519-signed Sender Keys** (blocks intra-group spoofing) | Shared AES-CTR channel PSK (any channel holder can spoof any sender) | Shared channel key (no per-sender Ed25519 group signature) | Primarily point-to-point Links / LXMF & propagation nodes |
 | **Formal Crypto Verification** | **ProVerif 2.05 (5/5 queries in CI)** | None | None | Independent security audits (no formal ProVerif model in CI) |
-| **Bare-Metal MCU Footprint** | `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap core (~300–420 KB flash) | C++ firmware across 50+ MCUs | C++ firmware across ESP32/nRF52/RP2040 | Reference stack is Python/Linux (MCUs typically act as RNode TNCs or run minimal ports) |
+| **Bare-Metal MCU Footprint** | `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap core (~220 KB nRF52840 – ~1.2 MB ESP32 w/ BLE+UI) | C++ firmware across 50+ MCUs | C++ firmware across ESP32/nRF52/RP2040 | Reference stack is Python/Linux (MCUs typically act as RNode TNCs or run minimal ports) |
 | **LoRa Payload Overhead** | **Higher on Mode A groups** (26 B header + 16 B tag + 64 B Ed25519 sig) | Low (compact header, no per-packet Ed25519 group sig) | Very low (compact header + path bytes, no group Ed25519 sig) | Medium (designed for 500 B MTU; efficient over RNode/multi-transport) |
 | **Transport Scope** | LoRa + Encrypted BLE Piconet (`RFC-0006`) + Serial/IP opaque bridge | LoRa + BLE/Wi-Fi companion + MQTT | LoRa + BLE/USB/Wi-Fi companion | **Broadest:** LoRa/RNode, Wi-Fi, TCP/UDP, I2P, packet radio, serial, multi-hop auto-routing |
 | **Ecosystem & Maturity** | **Early (`v0.1.0-rc1`)** — 7 validated boards, Kestrel Console Web SPA, CLI & on-device UI | **Largest** — tens of thousands of nodes, iOS/Android/Web apps, ATAK/GPS/sensors | **Growing fast** — polished mobile/desktop apps, active repeater deployments | **Mature** — LXMF, NomadNet, Sideband, multi-year real-world deployments |
@@ -108,7 +108,7 @@ Open **`http://127.0.0.1:8765`** in Chrome, Edge, or Brave and click **Live Demo
 
 First install the toolchain for your target MCU family:
 
-- **ESP32-S3** (`tdeck`, `t3s3`, `xiao-s3`, `t5s3-pro`):
+- **ESP32-S3** (`tdeck`, `t3s3`, `xiao-s3`, `t5s3-pro`, `station-g2`):
   ```bash
   cargo install espup espflash
   espup install --targets esp32s3
@@ -118,7 +118,7 @@ First install the toolchain for your target MCU family:
   rustup target add riscv32imafc-unknown-none-elf
   cargo install espflash
   ```
-- **nRF52840** (`techo`, `techo-lite`):
+- **nRF52840** (`techo`, `techo-lite`, `dongle`, `dongle-nordic`):
   ```bash
   rustup target add thumbv7em-none-eabihf
   pip install pyserial
@@ -130,19 +130,24 @@ Plug in your board over USB, optionally inspect detected serial ports, and flash
 # List connected USB serial boards
 cargo run -p kestrel-cli -- ports
 
-# Flash any supported board (auto-detects port on ESP32, or pass --port /dev/ttyACM*)
+# Flash any supported board (production default: zero pre-shared group key, no plaintext USB logs)
 ./tools/flash.sh tdeck
 ./tools/flash.sh t3s3
 ./tools/flash.sh xiao-s3
 ./tools/flash.sh t5s3-pro
+./tools/flash.sh station-g2
 ./tools/flash.sh p4
 
 # nRF52840 boards: double-tap Reset to enter Adafruit DFU bootloader, then flash via Serial DFU:
 ./tools/flash.sh techo --port /dev/ttyACM0
 ./tools/flash.sh techo-lite --port /dev/ttyACM0
+./tools/flash.sh dongle --port /dev/ttyACM0
 
 # Or generate a drag-and-drop UF2 file for the mounted TECHOBOOT USB drive:
 ./tools/flash.sh techo --uf2
+
+# Opt-in insecure lab bench build (enables public bench group + plaintext serial CLI for lab testing ONLY):
+./tools/flash.sh tdeck --bench-dev
 ```
 
 For manual `cargo` / `espflash` commands and ESP32-P4 rev v1.0 ECO2 notes, see [firmware/README.md](firmware/README.md).
@@ -155,7 +160,7 @@ Once flashed, Kestrel automatically generates an Ed25519/X25519 identity from ha
 
 #### Option A: Kestrel Console Web SPA (USB Serial or BLE Piconet)
 1. Run `cargo run -p kestrel-cli -- web` and open `http://127.0.0.1:8765` in Chrome, Edge, or Brave.
-2. Click **USB Serial** (115200 8N1) or **BLE Piconet** (`KS-BLE-1` GATT) to attach directly to your radio.
+2. Click **USB Serial** (115200 8N1) or **BLE Piconet** (`KS-BLE-1` GATT) to attach directly to your radio. *(Note: On production firmware, USB serial commands require a `Noise_XX` companion session via `kestrel-cli`; direct plaintext Web Serial commands are available only on explicit `--bench-dev` lab builds.)*
 3. Send Mode A signed group messages or forward-secret `Noise_IK` DMs, toggle Dark/Light theme on both the console and attached screen, sync offline Geo-TZ coordinates & UTC time, inspect RX watchdog stats, or manage `RFC-0006` bridge rules.
 
 #### Option B: Zero-Trust `Noise_XX` Terminal CLI (`kestrel-cli`)
@@ -190,23 +195,29 @@ cargo run -p kestrel-cli -- bridge /dev/ttyACM0 /dev/ttyACM1
 
 ### Pathway 4: First Two-Node Encrypted Mesh Walkthrough
 
-Connect two flashed boards (via Kestrel Console's **Raw Serial Console**, `screen /dev/ttyACM0 115200`, or `kestrel-cli --port ... cmd ...`):
+Connect two production boards over the authenticated `Noise_XX` companion session (`kestrel-cli --port /dev/ttyACM0 pair` followed by `kestrel-cli --port /dev/ttyACM0 cmd ...` — or direct USB serial on `--bench-dev` lab builds):
 
 ```text
 # 1. Discover peers over RF (both boards verify Ed25519 self-certifying Node IDs)
 beacon
 
-# 2. Send a Mode A Ed25519-signed group broadcast (verified on all listening nodes)
-group Hello Kestrel mesh!
-
-# 3. Start a forward-secret Noise_IK DM session with a discovered peer & compare the 6-digit SAS
+# 2. Start a forward-secret Noise_IK DM session with a discovered peer & compare the 6-digit SAS
 dm_init <16-hex-peer-id>
 dm <16-hex-peer-id> SAS matches! Pinning your key.
 
-# 4. Pin the peer in KENC flash so it can never be evicted by untrusted traffic
+# 3. Pin the peer in KENC flash so it can never be evicted by untrusted traffic
 pin <16-hex-peer-id>
 
-# 5. Rotate your Mode A group sender key (member revocation / PCS) and push it to trusted peers over DM
+# 4. Create a private Mode A group (on node A), join the same Group ID (on node B), authorize each other,
+#    and exchange ratcheted Ed25519-signed Sender Keys over your forward-secret DM:
+group_create                     # prints 64-hex gid (on node A)
+group_join <64-hex-group-id>     # on node B
+group_add 0 <16-hex-peer-id>     # on both nodes
+skd <16-hex-peer-id>             # on both nodes
+group Hello Kestrel mesh!
+
+# 5. Rotate your Mode A group sender key (member revocation / PCS) and push it to remaining trusted peers
+group_revoke 0 <16-hex-revoked-id>
 rekey
 skd <16-hex-peer-id>
 
@@ -307,12 +318,13 @@ Live over-the-air hardware validation runs across **7 physical SX1262 boards** (
 | Board | Silicon | Radio | UI / Peripherals | Verified Capabilities |
 |---|---|---|---|---|
 | **LilyGO T-Display-P4 V1** | ESP32-P4 (RISC-V) | SX1262 (915 MHz) | RM69A10 `568×1232` MIPI-DSI AMOLED + GT9895 touch + XL9535 | 5-page touch UI (`DASH`/`CHAT`/`PEER`/`GW`/`RF`), Dark/Light themes, interactive `BLE:UP` pill, `KENC` flash, Geo-TZ, `fb_snap` |
-| **LilyGO T-Deck** | ESP32-S3 (Xtensa, BLE 5.0) | SX1262 (915 MHz) | ST7789V `320×240` TFT + I2C keyboard + trackball | `RouterBackbone` relay, Dark/Light themes, live Group/DM compose bar, `Noise_XX` companion, `OpaqueBridge`, OTA verify, `fb_snap` |
-| **LilyGO T5-S3 4.7" E-Paper Pro** | ESP32-S3 (Xtensa, BLE 5.0) | SX1262 (915 MHz) | `ED047TC1` `960×540` parallel E-Paper (`I8080` DMA) + `PCA9535` + `TPS65185` | `RouterBackbone`, 5-page paper-white E-Paper UI, auto HV power-down, BLE 5.0 Central, `KENC` flash, Geo-TZ, `fb_snap` |
+| **LilyGO T-Deck** | ESP32-S3 (Xtensa, BLE 5.0) | SX1262 (915 MHz) | ST7789V `320×240` TFT + I2C keyboard + trackball | `Client` handheld, Dark/Light themes, live Group/DM compose bar, `Noise_XX` companion, `OpaqueBridge`, OTA verify, `fb_snap` |
+| **LilyGO T5-S3 4.7" E-Paper Pro** | ESP32-S3 (Xtensa, BLE 5.0) | SX1262 (915 MHz) | `ED047TC1` `960×540` parallel E-Paper (`I8080` DMA) + `PCA9535` + `TPS65185` | `Client` handheld, 5-page paper-white E-Paper UI, auto HV power-down, BLE 5.0 Central, `KENC` flash, Geo-TZ, `fb_snap` |
+| **Unit Engineering Station G2** | ESP32-S3 (Xtensa, BLE 5.0) | SX1262 (+PA/LNA) | `128×64` SH1106 OLED + Waveshare Air530 GPS | `RouterBackbone` fixed relay, GPS NMEA -> `kestrel-geotz`, `KENC` flash, `Noise_XX` companion |
 | **Seeed XIAO ESP32-S3** | ESP32-S3 (Xtensa, BLE 5.0) | Wio-SX1262 (`RF_SW=GPIO38`) | Expansion Board `128×64` SSD1306 OLED + UserBtn + LED | `Client` node, 3-page OLED UI, BLE 5.0 Central, `Noise_XX` companion pairing, DM/SKD/rekey/admin, Geo-TZ, `fb_snap` |
 | **LilyGO TLora T3-S3 V1.x** | ESP32-S3 (Xtensa, BLE 5.0) | SX1262 (915 MHz) | `128×64` 140 Hz SSD1306 OLED + status LED | `Client` node, BLE 5.0 Piconet peripheral, persisted `AdminController` + OTA floor, remote admin & rekey, `fb_snap` |
 | **LilyGO T-Echo v1** | nRF52840 (Cortex-M4F) | SX1262 (915 MHz) | `200×200` SSD1681 E-Paper + frontlight + L76K GPS + touch + RGB LED | Non-blocking E-Paper UI, GPS NMEA -> `kestrel-geotz`, USB-CDC + 1200-baud auto-DFU, `KENC` NVMC flash, `fb_snap` |
-| **LilyGO T-Echo Lite** | nRF52840 (Cortex-M4F) | AcSiP S62F SX1262 (`VC1/VC2`) | `176×192` SSD1681 E-Paper + UserBtn + LEDs | Non-blocking E-Paper UI, live 6-node mesh discovery & Mode A RX/TX, USB-CDC + 1200-baud auto-DFU, `KENC` NVMC flash, `fb_snap` |
+| **LilyGO T-Echo Lite** | nRF52840 (Cortex-M4F) | AcSiP S62F SX1262 (`VC1/VC2`) | `192×176` UC8151D/SSD1681 E-Paper + UserBtn + LEDs | Non-blocking E-Paper UI, live mesh discovery & Mode A RX/TX, USB-CDC + 1200-baud auto-DFU, `KENC` NVMC flash, `fb_snap` |
 
 ---
 
