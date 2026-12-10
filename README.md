@@ -3,7 +3,7 @@
 # Kestrel Mesh Protocol & Firmware Stack
 
 > **Repository:** `https://github.com/kitchensinklabs/kestrel`  
-> **Release Status:** `v0.1.0-rc1` — Hardware-Validated Across 7 SX1262 Boards (ESP32-P4, ESP32-S3, nRF52840), ProVerif 2.05 Formally Verified (5/5 Queries)  
+> **Release Status:** Active `main` (post-`v0.1.0-rc1`) — 9 Supported Hardware Targets (8 SX1262 LoRa Boards + 1 nRF52840 BLE USB Dongle; ESP32-P4, ESP32-S3, nRF52840), ProVerif 2.05 Formally Verified (5/5 Queries)  
 > **License:** Dual-licensed under **Apache-2.0 OR MIT**  
 > **Primary Targets:** ESP32-P4 (RISC-V), ESP32-S3 (Xtensa), ARM Cortex-M (`nRF52840`, `nRF54L`, `STM32WL`, `RP2350`), and Linux/POSIX
 
@@ -26,7 +26,7 @@ No single mesh protocol is optimal for every use case. Below is an honest engine
 | **Bare-Metal MCU Footprint** | `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap core (~220 KB nRF52840 – ~1.2 MB ESP32 w/ BLE+UI) | C++ firmware across 50+ MCUs | C++ firmware across ESP32/nRF52/RP2040 | Reference stack is Python/Linux (MCUs typically act as RNode TNCs or run minimal ports) |
 | **LoRa Payload Overhead** | **Higher on Mode A groups** (26 B header + 16 B tag + 64 B Ed25519 sig) | Low (compact header, no per-packet Ed25519 group sig) | Very low (compact header + path bytes, no group Ed25519 sig) | Medium (designed for 500 B MTU; efficient over RNode/multi-transport) |
 | **Transport Scope** | LoRa + Encrypted BLE Piconet (`RFC-0006`) + Serial/IP opaque bridge | LoRa + BLE/Wi-Fi companion + MQTT | LoRa + BLE/USB/Wi-Fi companion | **Broadest:** LoRa/RNode, Wi-Fi, TCP/UDP, I2P, packet radio, serial, multi-hop auto-routing |
-| **Ecosystem & Maturity** | **Early (`v0.1.0-rc1`)** — 7 validated boards, Kestrel Console Web SPA, CLI & on-device UI | **Largest** — tens of thousands of nodes, iOS/Android/Web apps, ATAK/GPS/sensors | **Growing fast** — polished mobile/desktop apps, active repeater deployments | **Mature** — LXMF, NomadNet, Sideband, multi-year real-world deployments |
+| **Ecosystem & Maturity** | **Early (post-`v0.1.0-rc1`)** — 9 board targets (8 SX1262 + 1 BLE dongle), Kestrel Console Web SPA, CLI & on-device UI | **Largest** — tens of thousands of nodes, iOS/Android/Web apps, ATAK/GPS/sensors | **Growing fast** — polished mobile/desktop apps, active repeater deployments | **Mature** — LXMF, NomadNet, Sideband, multi-year real-world deployments |
 | **License** | `Apache-2.0 OR MIT` | `GPL-3.0` | `MIT` (firmware/core; some companion apps proprietary) | `Reticulum License` (permissive MIT-style with custom terms) |
 
 ---
@@ -42,7 +42,7 @@ No single mesh protocol is optimal for every use case. Below is an honest engine
 
 #### Where Kestrel is worse than Meshtastic
 - **Tiny installed base:** Meshtastic has tens of thousands of live nodes worldwide. If you turn on a Kestrel radio in a random city today, you will only hear other Kestrel nodes you or your team deployed.
-- **Early hardware & app ecosystem:** Kestrel currently ships validated firmware for 7 boards with on-device UIs, the Kestrel Console Web SPA, and `kestrel-cli`. Meshtastic supports 50+ boards, native iOS/Android apps, map overlays, ATAK plugins, store-and-forward, canned messages, and rich sensor/telemetry modules out of the box.
+- **Early hardware & app ecosystem:** Kestrel currently ships firmware for 9 board targets (8 SX1262 LoRa boards + 1 nRF52840 BLE USB dongle) with on-device UIs, the Kestrel Console Web SPA, and `kestrel-cli`. Meshtastic supports 50+ boards, native iOS/Android apps, map overlays, ATAK plugins, store-and-forward, canned messages, and rich sensor/telemetry modules out of the box.
 - **Smaller per-frame group text capacity:** Mode A's 64-byte Ed25519 signature + 16-byte Poly1305 tag + 26-byte wire header consume 106 bytes per LoRa packet, leaving fewer bytes per single-frame group text than a symmetric-only PSK frame.
 - **Zero native compatibility with Meshtastic airframes:** By design (for both security and clean-slate IP provenance), Kestrel's core radio protocol cannot talk directly to Meshtastic radios on the same single SX1262 without a dedicated gateway node (see [Pathway 5](#pathway-5-multi-mesh-gateway--selective-bridging-rfc-0006)).
 
@@ -59,7 +59,7 @@ No single mesh protocol is optimal for every use case. Below is an honest engine
 #### Where Kestrel is worse than MeshCore
 - **Community, apps, & turnkey infrastructure:** MeshCore already has polished mobile and desktop apps, an active user community, and widely deployed dedicated repeater and room-server networks.
 - **Simpler, lower-overhead multi-hop repeater routing:** MeshCore's explicit path-recorded repeater forwarding is straightforward, battle-tested across long multi-hop chains, and carries less cryptographic overhead per packet than Kestrel's Ed25519-authenticated Mode A groups.
-- **Broad board availability today:** MeshCore ships prebuilt firmware images for a wide range of Heltec, RAK, LilyGO, and SenseCAP boards, whereas Kestrel currently ships 7 board-support packages and is actively expanding.
+- **Broad board availability today:** MeshCore ships prebuilt firmware images for a wide range of Heltec, RAK, LilyGO, and SenseCAP boards, whereas Kestrel currently ships 9 board targets (8 LoRa boards + 1 BLE USB dongle) and is actively expanding.
 
 ---
 
@@ -313,18 +313,19 @@ Security and reliability invariants are built into the wire format and state mac
 
 All core crates are CI-verified `#![no_std]` across `thumbv7em-none-eabihf` (`nRF52840`/`STM32WL`), `thumbv8m.main-none-eabihf` (`nRF54L`/`RP2350`), `riscv32imac-unknown-none-elf`, and `riscv32imafc-unknown-none-elf` (`ESP32-P4`).
 
-Live over-the-air hardware validation runs across **7 physical SX1262 boards** (detailed in [docs/HARDWARE_VALIDATION.md](docs/HARDWARE_VALIDATION.md) and [firmware/README.md](firmware/README.md)):
+Hardware bring-up and validation covers **9 physical board targets** (**8 SX1262 LoRa boards** + **1 nRF52840 BLE 5.0 USB Dongle**, per-board commit/flavour ledger in [docs/HARDWARE_VALIDATION.md](docs/HARDWARE_VALIDATION.md) and [firmware/README.md](firmware/README.md)):
 
 | Board | Silicon | Radio | UI / Peripherals | Verified Capabilities |
 |---|---|---|---|---|
-| **LilyGO T-Display-P4 V1** | ESP32-P4 (RISC-V) | SX1262 (915 MHz) | RM69A10 `568×1232` MIPI-DSI AMOLED + GT9895 touch + XL9535 | 5-page touch UI (`DASH`/`CHAT`/`PEER`/`GW`/`RF`), Dark/Light themes, interactive `BLE:UP` pill, `KENC` flash, Geo-TZ, `fb_snap` |
-| **LilyGO T-Deck** | ESP32-S3 (Xtensa, BLE 5.0) | SX1262 (915 MHz) | ST7789V `320×240` TFT + I2C keyboard + trackball | `Client` handheld, Dark/Light themes, live Group/DM compose bar, `Noise_XX` companion, `OpaqueBridge`, OTA verify, `fb_snap` |
+| **LilyGO T-Display-P4 V1** | ESP32-P4 (RISC-V) | SX1262 (915 MHz) | RM69A10 `568×1232` MIPI-DSI AMOLED + GT9895 touch + XL9535 | 5-page touch UI (`DASH`/`CHAT`/`PEER`/`GW`/`RF`), Dark/Light themes, touch keyboard, interactive `BLE:UP` pill, `KENC` flash, Geo-TZ, `fb_snap` |
+| **LilyGO T-Deck** | ESP32-S3 (Xtensa, BLE 5.0) | SX1262 (915 MHz) | ST7789V `320×240` TFT + I2C keyboard + GT911 touch + trackball | `Client` handheld, Dark/Light themes, live Group/DM compose bar, `Noise_XX` companion, `OpaqueBridge`, OTA verify, `fb_snap` |
 | **LilyGO T5-S3 4.7" E-Paper Pro** | ESP32-S3 (Xtensa, BLE 5.0) | SX1262 (915 MHz) | `ED047TC1` `960×540` parallel E-Paper (`I8080` DMA) + `PCA9535` + `TPS65185` | `Client` handheld, 5-page paper-white E-Paper UI, auto HV power-down, BLE 5.0 Central, `KENC` flash, Geo-TZ, `fb_snap` |
-| **Unit Engineering Station G2** | ESP32-S3 (Xtensa, BLE 5.0) | SX1262 (+PA/LNA) | `128×64` SH1106 OLED + Waveshare Air530 GPS | `RouterBackbone` fixed relay, GPS NMEA -> `kestrel-geotz`, `KENC` flash, `Noise_XX` companion |
+| **B&Q Consulting Station G2** | ESP32-S3 (Xtensa, BLE 5.0) | SX1262 (+18.5 dB PA/LNA) | `128×64` SH1107 OLED + UART1 GPS + UserBtn | `RouterBackbone` fixed relay, connector output power telemetry, GPS NMEA -> `kestrel-geotz`, `KENC` flash, `Noise_XX` companion |
 | **Seeed XIAO ESP32-S3** | ESP32-S3 (Xtensa, BLE 5.0) | Wio-SX1262 (`RF_SW=GPIO38`) | Expansion Board `128×64` SSD1306 OLED + UserBtn + LED | `Client` node, 3-page OLED UI, BLE 5.0 Central, `Noise_XX` companion pairing, DM/SKD/rekey/admin, Geo-TZ, `fb_snap` |
-| **LilyGO TLora T3-S3 V1.x** | ESP32-S3 (Xtensa, BLE 5.0) | SX1262 (915 MHz) | `128×64` 140 Hz SSD1306 OLED + status LED | `Client` node, BLE 5.0 Piconet peripheral, persisted `AdminController` + OTA floor, remote admin & rekey, `fb_snap` |
-| **LilyGO T-Echo v1** | nRF52840 (Cortex-M4F) | SX1262 (915 MHz) | `200×200` SSD1681 E-Paper + frontlight + L76K GPS + touch + RGB LED | Non-blocking E-Paper UI, GPS NMEA -> `kestrel-geotz`, USB-CDC + 1200-baud auto-DFU, `KENC` NVMC flash, `fb_snap` |
-| **LilyGO T-Echo Lite** | nRF52840 (Cortex-M4F) | AcSiP S62F SX1262 (`VC1/VC2`) | `192×176` UC8151D/SSD1681 E-Paper + UserBtn + LEDs | Non-blocking E-Paper UI, live mesh discovery & Mode A RX/TX, USB-CDC + 1200-baud auto-DFU, `KENC` NVMC flash, `fb_snap` |
+| **LilyGO TLora T3-S3 V1.x** | ESP32-S3 (Xtensa, BLE 5.0) | SX1262 (915 MHz) | `128×64` 140 Hz SSD1306 OLED + BOOT button + status LED | `Client` node, BLE 5.0 Piconet peripheral, persisted `AdminController` + OTA floor, remote admin & rekey, `fb_snap` |
+| **LilyGO T-Echo v1** | nRF52840 (Cortex-M4F, BLE 5.0) | SX1262 (915 MHz) | `200×200` SSD1681 E-Paper + frontlight + L76K GPS + touch + RGB LED | Non-blocking E-Paper UI, GPS NMEA -> `kestrel-geotz`, native BLE 5.0 `KS-BLE-1`, USB-CDC DFU, `KENC` NVMC flash |
+| **LilyGO T-Echo Lite** | nRF52840 (Cortex-M4F, BLE 5.0) | AcSiP S62F SX1262 (`VC1/VC2`) | `192×176` GDEM0122T61 SSD1681 E-Paper + UserBtn + LEDs | Non-blocking E-Paper UI, live mesh discovery & Mode A RX/TX, native BLE 5.0 `KS-BLE-1`, USB-CDC DFU, `KENC` NVMC flash |
+| **nRF52840 USB BLE Dongle** | nRF52840 (Cortex-M4F, BLE 5.0) | BLE 5.0 `KS-BLE-1` (no LoRa) | PCA10059 RGB LED + SW1 button + USB-CDC | Standalone `KS-BLE-1` Central or 4-slot Peripheral hub, `Noise_XX` companion, `KENC` NVMC flash (`dongle` / `dongle-nordic`) |
 
 ---
 
@@ -357,11 +358,11 @@ kestrel/
 ├── firmware/
 │   ├── kestrel-bench-app/             # Shared #![no_std] firmware engine, KENC NOR flash, CLI/bridge
 │   ├── esp32p4/                       # LilyGO T-Display-P4 V1 firmware (RISC-V + MIPI-DSI AMOLED)
-│   ├── esp32s3/                       # LilyGO T-Deck, T3-S3, T5-S3 4.7" E-Paper Pro & Seeed XIAO-S3
-│   └── nrf52840/                      # LilyGO T-Echo v1 & T-Echo Lite (Embassy USB-CDC + SSD1681 + GPS)
+│   ├── esp32s3/                       # LilyGO T-Deck, T3-S3, T5-S3 Pro, Seeed XIAO-S3 & Station G2
+│   └── nrf52840/                      # LilyGO T-Echo v1, T-Echo Lite & nRF52840 USB BLE Dongle
 ├── web/                               # Kestrel Console SPA (Web Serial + Web Bluetooth KS-BLE-1)
 ├── tools/
-│   ├── flash.sh                       # One-command build & flash helper for all 7 boards
+│   ├── flash.sh                       # One-command build & flash helper for all 9 board targets
 │   └── nrf52_dfu.py                   # Zero-dependency Nordic Legacy Serial DFU & UF2 generator
 ├── formal/
 │   ├── kestrel_v1.pv                  # ProVerif 2.05 model: Noise_IK secrecy, auth, FS

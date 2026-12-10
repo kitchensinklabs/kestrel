@@ -559,7 +559,17 @@ impl DisplaySink for Ed047Epaper<'_> {
 
         // Top Header Banner (height 34 logical px = 68 physical px)
         self.fill_rect(0, 0, LOGICAL_W, 34, fg_w);
-        self.draw_text(8, 10, 2, "KESTREL // T5-S3 PRO", bg_w, fg_w);
+        if let Some(fault) = s.fault_reason {
+            self.draw_text(8, 10, 2, fault, bg_w, fg_w);
+        } else if s.pending_pairing {
+            let mut pl = LineBuf::<26>::new();
+            let _ = write!(pl, "PAIR {:06} BOOT=OK", s.pair_sas.unwrap_or(0));
+            self.draw_text(8, 10, 2, pl.as_str(), bg_w, fg_w);
+        } else if s.dev_mode {
+            self.draw_text(8, 10, 2, "KESTREL // DEV MODE", bg_w, fg_w);
+        } else {
+            self.draw_text(8, 10, 2, "KESTREL // T5-S3 PRO", bg_w, fg_w);
+        }
 
         // Right-aligned page + local time pill
         let p_lbl = match s.ui_page {
@@ -674,11 +684,27 @@ impl DisplaySink for Ed047Epaper<'_> {
                 );
                 self.draw_text(10, 74, 1, r1.as_str(), fg_w, bg_w);
                 let mut r2 = LineBuf::<48>::new();
-                let _ = write!(
-                    r2,
-                    "TX PWR: {} dBm   CRC ERR: {}   LAST RSSI: {} dBm",
-                    s.tx_power_dbm, s.crc_errors, s.last_rssi
-                );
+                if s.pa_gain_tenths_db > 0 {
+                    let out = s.tx_output_tenths_dbm;
+                    let sign = if out < 0 { "-" } else { "" };
+                    let abs = out.unsigned_abs();
+                    let _ = write!(
+                        r2,
+                        "OUT: {}{}.{} dBm (D{})  CRC:{}  RSSI:{}",
+                        sign,
+                        abs / 10,
+                        abs % 10,
+                        s.tx_power_dbm,
+                        s.crc_errors,
+                        s.last_rssi
+                    );
+                } else {
+                    let _ = write!(
+                        r2,
+                        "TX PWR: {} dBm   CRC ERR: {}   LAST RSSI: {} dBm",
+                        s.tx_power_dbm, s.crc_errors, s.last_rssi
+                    );
+                }
                 self.draw_text(10, 94, 1, r2.as_str(), fg_w, bg_w);
                 let mut r3 = LineBuf::<48>::new();
                 let _ = write!(

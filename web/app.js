@@ -44,7 +44,10 @@ const state = {
     bw_khz: 250,
     cr: 5,
     sync: "0x5464",
-    tx_dbm: 8,
+    tx_dbm: null,
+    tx_out_tenths: null,
+    pa_gain_tenths: 0,
+    tx_max_drive_dbm: 14,
     tx: 0,
     rx: 0,
     relay: 0,
@@ -184,7 +187,14 @@ function applyJsonState(obj) {
       bw_khz: finiteNum(obj.radio.bw_khz, state.radio.bw_khz),
       cr: finiteNum(obj.radio.cr, state.radio.cr),
       sync: typeof obj.radio.sync === "string" ? obj.radio.sync.slice(0, 12) : state.radio.sync,
-      tx_dbm: finiteNum(obj.radio.tx_dbm, state.radio.tx_dbm),
+      tx_dbm: Number.isFinite(Number(obj.radio.tx_drive_dbm ?? obj.radio.tx_dbm))
+        ? Number(obj.radio.tx_drive_dbm ?? obj.radio.tx_dbm)
+        : state.radio.tx_dbm,
+      tx_out_tenths: Number.isFinite(Number(obj.radio.tx_out_tenths))
+        ? Number(obj.radio.tx_out_tenths)
+        : state.radio.tx_out_tenths,
+      pa_gain_tenths: finiteNum(obj.radio.pa_gain_tenths, state.radio.pa_gain_tenths),
+      tx_max_drive_dbm: finiteNum(obj.radio.tx_max_drive_dbm, state.radio.tx_max_drive_dbm),
       tx: finiteNum(obj.radio.tx, state.radio.tx),
       rx: finiteNum(obj.radio.rx, state.radio.rx),
       relay: finiteNum(obj.radio.relay, state.radio.relay),
@@ -305,6 +315,27 @@ function handleParsedSerial(parsed) {
       state.node.kenc = kv.kenc_flash === "true";
       state.radio.silicon = kv.silicon || state.radio.silicon;
       state.radio.ok = kv.radio_ok === "true";
+      if (kv.txpwr !== undefined && Number.isFinite(Number(kv.txpwr))) {
+        state.radio.tx_dbm = Number(kv.txpwr);
+      }
+      if (kv.txpwr_out !== undefined && Number.isFinite(Number(kv.txpwr_out))) {
+        const outT = Math.round(Number(kv.txpwr_out) * 10);
+        state.radio.tx_out_tenths = outT;
+        if (state.radio.tx_dbm !== null) {
+          state.radio.pa_gain_tenths = outT - state.radio.tx_dbm * 10;
+        }
+      }
+      renderAll();
+    } else if (tag === "TXPWR") {
+      if (kv.drive !== undefined && Number.isFinite(Number(kv.drive))) {
+        state.radio.tx_dbm = Number(kv.drive);
+      }
+      if (kv.out !== undefined && Number.isFinite(Number(kv.out))) {
+        state.radio.tx_out_tenths = Math.round(Number(kv.out) * 10);
+      }
+      if (kv.max_drive !== undefined && Number.isFinite(Number(kv.max_drive))) {
+        state.radio.tx_max_drive_dbm = Number(kv.max_drive);
+      }
       renderAll();
     } else if (tag === "ACK_RX") {
       // Mark latest outbound DM message to that peer as verified ACK
@@ -507,6 +538,10 @@ function startSimulator() {
         cr: 5,
         sync: "0x5464",
         tx_dbm: 8,
+        tx_drive_dbm: 8,
+        tx_out_tenths: 80,
+        pa_gain_tenths: 0,
+        tx_max_drive_dbm: 14,
         tx: 47,
         rx: 129,
         relay: 19,
@@ -669,7 +704,11 @@ function handleSimCommand(cmd) {
     state.node.role = parts[1];
     renderAll();
   } else if (c === "txpwr" && parts[1]) {
-    state.radio.tx_dbm = Number(parts[1]);
+    const drv = Number(parts[1]);
+    if (Number.isFinite(drv)) {
+      state.radio.tx_dbm = drv;
+      state.radio.tx_out_tenths = drv * 10 + (state.radio.pa_gain_tenths || 0);
+    }
     renderAll();
   } else if (c === "pin" && parts[1]) {
     const p = state.peers.find((x) => x.id === parts[1]);
@@ -999,8 +1038,19 @@ function renderRadio() {
   $("rfSync").textContent = `${r.sync} (0x56)`;
   $("rfSilicon").textContent = r.silicon || "SX1262";
   $("rfLastLink").textContent = r.rssi ? `${r.rssi} dBm / ${(r.snr10 / 10).toFixed(1)} dB` : "—";
-  $("txPwrSlider").value = String(r.tx_dbm);
-  $("txPwrLabel").textContent = `${r.tx_dbm >= 0 ? "+" : ""}${r.tx_dbm} dBm`;
+  $("txPwrSlider").max = String(r.tx_max_drive_dbm ?? 14);
+  if (r.tx_dbm === null || r.tx_dbm === undefined) {
+    $("txPwrLabel").textContent = "-- dBm";
+  } else {
+    $("txPwrSlider").value = String(r.tx_dbm);
+    const pa = r.pa_gain_tenths || 0;
+    const outT = r.tx_out_tenths !== null && r.tx_out_tenths !== undefined ? r.tx_out_tenths : r.tx_dbm * 10 + pa;
+    if (pa > 0) {
+      $("txPwrLabel").textContent = `${outT >= 0 ? "+" : ""}${(outT / 10).toFixed(1)} dBm out (drive ${r.tx_dbm >= 0 ? "+" : ""}${r.tx_dbm} dBm)`;
+    } else {
+      $("txPwrLabel").textContent = `${r.tx_dbm >= 0 ? "+" : ""}${r.tx_dbm} dBm`;
+    }
+  }
 
   $("geoClock").textContent = g.hh >= 0 ? `${String(g.hh).padStart(2, "0")}:${String(g.mm).padStart(2, "0")}` : "--:--";
   $("geoOffset").textContent = `UTC${g.utc}${g.dst ? " (DST)" : " (STD)"}${g.manual ? " MAN" : ""}`;
@@ -1243,7 +1293,13 @@ function init() {
   $("btnPollWd").onclick = () => sendCommand("rx_watchdog");
   $("txPwrSlider").addEventListener("input", (ev) => {
     const v = Number(ev.target.value);
-    $("txPwrLabel").textContent = `${v >= 0 ? "+" : ""}${v} dBm`;
+    const pa = state.radio.pa_gain_tenths || 0;
+    if (pa > 0) {
+      const outT = v * 10 + pa;
+      $("txPwrLabel").textContent = `${outT >= 0 ? "+" : ""}${(outT / 10).toFixed(1)} dBm out (drive ${v >= 0 ? "+" : ""}${v} dBm)`;
+    } else {
+      $("txPwrLabel").textContent = `${v >= 0 ? "+" : ""}${v} dBm`;
+    }
   });
   $("btnApplyTxPwr").onclick = () => sendCommand(`txpwr ${$("txPwrSlider").value}`);
 

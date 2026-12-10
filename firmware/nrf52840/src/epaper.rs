@@ -386,7 +386,17 @@ impl DisplaySink for Ssd1681Epaper<'_> {
 
         // High-contrast inverted header banner (top 26 px) with bold scale-2 title
         self.fill_rect(0, 0, WIDTH, 26, fg_w);
-        self.draw_text(4, 6, 2, "KESTREL", bg_w, fg_w);
+        if let Some(fault) = s.fault_reason {
+            self.draw_text(4, 9, 1, fault, bg_w, fg_w);
+        } else if s.pending_pairing {
+            let mut pl = LineBuf::<22>::new();
+            let _ = write!(pl, "PAIR {:06} BTN=OK", s.pair_sas.unwrap_or(0));
+            self.draw_text(4, 9, 1, pl.as_str(), bg_w, fg_w);
+        } else if s.dev_mode {
+            self.draw_text(4, 6, 2, "DEV MODE", bg_w, fg_w);
+        } else {
+            self.draw_text(4, 6, 2, "KESTREL", bg_w, fg_w);
+        }
         let p_lbl = match s.ui_page {
             1 => "CHAT",
             2 => "PEER",
@@ -485,7 +495,22 @@ impl DisplaySink for Ssd1681Epaper<'_> {
                 let _ = write!(r1, "906.875M SF{} 0x{:04X}", s.sf, s.sync_word);
                 self.draw_text(4, 28, 1, r1.as_str(), fg_w, bg_w);
                 let mut r2 = LineBuf::<28>::new();
-                let _ = write!(r2, "PWR:{}dBm CRC_ERR:{}", s.tx_power_dbm, s.crc_errors);
+                if s.pa_gain_tenths_db > 0 {
+                    let out = s.tx_output_tenths_dbm;
+                    let sign = if out < 0 { "-" } else { "" };
+                    let abs = out.unsigned_abs();
+                    let _ = write!(
+                        r2,
+                        "OUT:{}{}.{}dBm(D{}) CRC:{}",
+                        sign,
+                        abs / 10,
+                        abs % 10,
+                        s.tx_power_dbm,
+                        s.crc_errors
+                    );
+                } else {
+                    let _ = write!(r2, "PWR:{}dBm CRC_ERR:{}", s.tx_power_dbm, s.crc_errors);
+                }
                 self.draw_text(4, 44, 1, r2.as_str(), fg_w, bg_w);
                 let off_b = format_utc_offset(s.geotz.offset_min);
                 let off_s = core::str::from_utf8(&off_b).unwrap_or("+00:00");

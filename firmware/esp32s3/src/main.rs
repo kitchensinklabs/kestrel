@@ -48,7 +48,9 @@ use esp_hal::{
 };
 use esp_radio::ble::controller::BleConnector;
 use esp_storage::FlashStorage;
-use kestrel_bench_app::storage::{KencFlashStorage, RawFlash, ResilientFlashStorage, SECTOR_SIZE};
+use kestrel_bench_app::storage::{RawFlash, ResilientFlashStorage, SECTOR_SIZE};
+#[cfg(feature = "station-g2")]
+use kestrel_bench_app::BoardRfPower;
 use kestrel_bench_app::{BenchApp, SerialConsole, StatusLed};
 #[cfg(any(feature = "t3s3", feature = "station-g2"))]
 use kestrel_core::piconet::ROLE_FLAG_GATEWAY;
@@ -66,8 +68,8 @@ use static_cell::StaticCell;
 use crate::ble_piconet::{BleFramePkt, BleLinkEvent, BLE_EVENT_QUEUE, BLE_RX_QUEUE, BLE_TX_QUEUE};
 
 const KENC_SLOT_A_OFFSET: u32 = 0x9000;
-const KENC_SLOT_B_OFFSET: u32 = 0xA000;
-const KENC_DEK_OFFSET: u32 = 0xB000;
+const KENC_SLOT_B_OFFSET: u32 = 0xB000;
+const KENC_DEK_OFFSET: u32 = 0xD000;
 
 struct EspRawFlash<'d>(FlashStorage<'d>);
 
@@ -241,6 +243,7 @@ struct BoardPeripherals {
     flash: esp_hal::peripherals::FLASH<'static>,
     spi2: esp_hal::peripherals::SPI2<'static>,
     i2c0: esp_hal::peripherals::I2C0<'static>,
+    gpio0: esp_hal::peripherals::GPIO0<'static>,
     gpio3: esp_hal::peripherals::GPIO3<'static>,
     gpio5: esp_hal::peripherals::GPIO5<'static>,
     gpio6: esp_hal::peripherals::GPIO6<'static>,
@@ -388,6 +391,7 @@ fn main() -> ! {
         flash: peripherals.FLASH,
         spi2: peripherals.SPI2,
         i2c0: peripherals.I2C0,
+        gpio0: peripherals.GPIO0,
         gpio3: peripherals.GPIO3,
         gpio5: peripherals.GPIO5,
         gpio6: peripherals.GPIO6,
@@ -554,6 +558,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         console
             .write_str("\r\n[KESTREL] Starting LilyGO T3-S3 V1.x (ESP32-S3 Xtensa + OLED)...\r\n");
         let _sd_cs = Output::new(hw.gpio13, Level::High, OutputConfig::default());
+        let boot_btn = Input::new(hw.gpio0, InputConfig::default().with_pull(Pull::Up));
         let led = GpioLed {
             pin: Output::new(hw.gpio37, Level::Low, OutputConfig::default()),
         };
@@ -596,7 +601,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
-        let storage = ResilientFlashStorage::from_open_result(KencFlashStorage::open(
+        let mut storage = ResilientFlashStorage::open(
             flash,
             EspHwRng {
                 rng: Trng::try_new().expect("hardware TRNG"),
@@ -604,9 +609,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_A_OFFSET,
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
-        ));
+        );
 
-        let mut app = BenchApp::init_persistent(
+        let mut app = BenchApp::new_persistent_staged(
             "t3-s3",
             NodeRole::Client,
             bus,
@@ -616,8 +621,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
             clock,
             led,
             oled,
-            storage,
+            &mut storage,
         );
+        app.finish_persistent_boot();
 
         let local_info = PiconetInfoRecord {
             proto_ver: KS_BLE_PROTO_VERSION,
@@ -632,6 +638,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info);
         let app_fut = async {
             let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
+            let mut btn_down_since: Option<Instant> = None;
+            let mut page: u8 = 0;
             loop {
                 while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
                     match evt {
@@ -660,6 +668,28 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     {
                         dst.copy_from_slice(src);
                         let _ = BLE_TX_QUEUE.try_send(pkt);
+                    }
+                }
+                // T3-S3 BOOT/USER button (GPIO0 active-low): physical companion pairing approval
+                // (`KA-30`), 5s fault wipe (`KA-56`), long=beacon, short=OLED page cycle.
+                if boot_btn.is_low() {
+                    if btn_down_since.is_none() {
+                        btn_down_since = Some(Instant::now());
+                    }
+                } else if let Some(t0) = btn_down_since.take() {
+                    let held = t0.elapsed().as_millis();
+                    if held >= 5_000 && app.is_fault_mode() {
+                        let _ = app.trigger_factory_reset_recovery();
+                    } else if held >= 400 && app.has_pending_companion_pairing() {
+                        // KA-30: Deliberate hold (>= 400 ms) approves pairing; short tap rejects.
+                        let _ = app.confirm_companion_pairing(false);
+                    } else if held >= 35 && app.has_pending_companion_pairing() {
+                        let _ = app.reject_companion_pairing();
+                    } else if held >= 600 {
+                        app.trigger_beacon();
+                    } else if held >= 35 {
+                        page = (page + 1) % 3;
+                        app.set_ui_page(page);
                     }
                 }
                 Timer::after(Duration::from_millis(2)).await;
@@ -763,7 +793,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
-        let storage = ResilientFlashStorage::from_open_result(KencFlashStorage::open(
+        let mut storage = ResilientFlashStorage::open(
             flash,
             EspHwRng {
                 rng: Trng::try_new().expect("hardware TRNG"),
@@ -771,9 +801,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_A_OFFSET,
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
-        ));
+        );
 
-        let mut app = BenchApp::init_persistent(
+        let mut app = BenchApp::new_persistent_staged(
             "t-deck",
             NodeRole::Client,
             bus,
@@ -783,8 +813,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
             clock,
             NoopLed,
             tft,
-            storage,
+            &mut storage,
         );
+        app.finish_persistent_boot();
 
         let local_info = PiconetInfoRecord {
             proto_ver: KS_BLE_PROTO_VERSION,
@@ -804,7 +835,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let mut touch_was_down = false;
         let mut last_touch_seen = Instant::now();
         let mut last_touch_action = Instant::now();
-        let mut tb_was_low = false;
+        let mut tb_down_since: Option<Instant> = None;
         let mut last_tb_press = Instant::now();
         let mut tb_nav_prev = (
             tb_left.is_low(),
@@ -997,18 +1028,34 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
 
-                // Trackball center click (GPIO0 active-LOW): contextual primary action per page
-                let tb_low = trackball_click.is_low();
-                if tb_low && !tb_was_low && last_tb_press.elapsed().as_millis() >= 350 {
-                    last_tb_press = Instant::now();
-                    match app.ui_page() {
-                        2 if app.selected_peer().is_some() => app.initiate_selected_dm(),
-                        3 => app.toggle_gw_bridge(),
-                        4 => app.toggle_ui_theme(),
-                        _ => app.trigger_beacon(),
+                // Trackball center click (GPIO0 active-LOW): 5s fault wipe (`KA-56`), physical
+                // companion pairing approval (`KA-30`), or contextual primary action per page.
+                if trackball_click.is_low() {
+                    if tb_down_since.is_none() {
+                        tb_down_since = Some(Instant::now());
+                    }
+                } else if let Some(t0) = tb_down_since.take() {
+                    let held = t0.elapsed().as_millis();
+                    if held >= 5_000 && app.is_fault_mode() {
+                        let _ = app.trigger_factory_reset_recovery();
+                        last_tb_press = Instant::now();
+                    } else if held >= 400 && app.has_pending_companion_pairing() {
+                        // KA-30: Deliberate trackball center hold (>= 400 ms) approves pairing.
+                        let _ = app.confirm_companion_pairing(false);
+                        last_tb_press = Instant::now();
+                    } else if held >= 25 && app.has_pending_companion_pairing() {
+                        let _ = app.reject_companion_pairing();
+                        last_tb_press = Instant::now();
+                    } else if held >= 25 && last_tb_press.elapsed().as_millis() >= 250 {
+                        last_tb_press = Instant::now();
+                        match app.ui_page() {
+                            2 if app.selected_peer().is_some() => app.initiate_selected_dm(),
+                            3 => app.toggle_gw_bridge(),
+                            4 => app.toggle_ui_theme(),
+                            _ => app.trigger_beacon(),
+                        }
                     }
                 }
-                tb_was_low = tb_low;
 
                 // Trackball roll: Left/Right cycles all 5 pages; Up/Down acts per page
                 let nav_now = (
@@ -1094,7 +1141,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
-        let storage = ResilientFlashStorage::from_open_result(KencFlashStorage::open(
+        let mut storage = ResilientFlashStorage::open(
             flash,
             EspHwRng {
                 rng: Trng::try_new().expect("hardware TRNG"),
@@ -1102,9 +1149,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_A_OFFSET,
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
-        ));
+        );
 
-        let mut app = BenchApp::init_persistent(
+        let mut app = BenchApp::new_persistent_staged(
             "xiao-s3",
             NodeRole::Client,
             bus,
@@ -1114,8 +1161,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
             clock,
             led,
             oled,
-            storage,
+            &mut storage,
         );
+        app.finish_persistent_boot();
 
         let local_info = PiconetInfoRecord {
             proto_ver: KS_BLE_PROTO_VERSION,
@@ -1163,14 +1211,22 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
 
-                // XIAO Expansion Board user button (D1/GPIO2 active-low): short=page, long=beacon.
+                // XIAO Expansion Board user button (D1/GPIO2 active-low): 5s fault wipe (`KA-56`),
+                // pairing approval (`KA-30`), long=beacon, short=page.
                 if user_btn.is_low() {
                     if btn_down_since.is_none() {
                         btn_down_since = Some(Instant::now());
                     }
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
-                    if held >= 600 {
+                    if held >= 5_000 && app.is_fault_mode() {
+                        let _ = app.trigger_factory_reset_recovery();
+                    } else if held >= 400 && app.has_pending_companion_pairing() {
+                        // KA-30: Deliberate hold (>= 400 ms) approves pairing; short tap rejects.
+                        let _ = app.confirm_companion_pairing(false);
+                    } else if held >= 35 && app.has_pending_companion_pairing() {
+                        let _ = app.reject_companion_pairing();
+                    } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {
                         page = (page + 1) % 5;
@@ -1272,7 +1328,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
-        let storage = ResilientFlashStorage::from_open_result(KencFlashStorage::open(
+        let mut storage = ResilientFlashStorage::open(
             flash,
             EspHwRng {
                 rng: Trng::try_new().expect("hardware TRNG"),
@@ -1280,9 +1336,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_A_OFFSET,
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
-        ));
+        );
 
-        let mut app = BenchApp::init_persistent(
+        let mut app = BenchApp::new_persistent_staged(
             "t5s3-pro",
             NodeRole::Client,
             bus,
@@ -1292,8 +1348,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
             clock,
             NoopLed,
             epd,
-            storage,
+            &mut storage,
         );
+        app.finish_persistent_boot();
         app.set_ui_theme(UiTheme::Light);
 
         let local_info = PiconetInfoRecord {
@@ -1347,7 +1404,14 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 } else if let Some(t0) = boot_down_since.take() {
                     let held = t0.elapsed().as_millis();
-                    if held >= 600 {
+                    if held >= 5_000 && app.is_fault_mode() {
+                        let _ = app.trigger_factory_reset_recovery();
+                    } else if held >= 400 && app.has_pending_companion_pairing() {
+                        // KA-30: Deliberate hold (>= 400 ms) approves pairing; short tap rejects.
+                        let _ = app.confirm_companion_pairing(false);
+                    } else if held >= 35 && app.has_pending_companion_pairing() {
+                        let _ = app.reject_companion_pairing();
+                    } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {
                         page = (page + 1) % 5;
@@ -1425,7 +1489,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
-        let storage = ResilientFlashStorage::from_open_result(KencFlashStorage::open(
+        let mut storage = ResilientFlashStorage::open(
             flash,
             EspHwRng {
                 rng: Trng::try_new().expect("hardware TRNG"),
@@ -1433,24 +1497,26 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_A_OFFSET,
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
-        ));
+        );
 
-        let mut app = BenchApp::init_persistent(
+        // External high-power PA (+18.5 dB stated gain, 35 dBm P1dB, hardware max SX1262 drive = 19 dBm):
+        // pass `BoardRfPower::STATION_G2` so the radio starts directly at +2 dBm chip drive
+        // (~20.5 dBm connector output) avoiding 5 V USB brown-outs; choosing operating power is
+        // the operator's responsibility via `txpwr` (no regulatory cap, hardware PA limit only, `KA-55`).
+        let mut app = BenchApp::new_persistent_staged_with_rf_power(
             "station-g2",
             NodeRole::RouterBackbone,
             bus,
             hw_cfg,
+            BoardRfPower::STATION_G2,
             console,
             rng,
             clock,
             NoopLed,
             oled,
-            storage,
+            &mut storage,
         );
-        // External high-power PA (+18.5 dB gain, 35 dBm P1dB, hardware max SX1262 drive = 19 dBm):
-        // start at +2 dBm SX1262 drive (~20.5 dBm ERP) so 5 V host USB never browns out and output
-        // matches handhelds / stays strictly within US915 30 dBm limit (`txpwr` raises up to 14 dBm).
-        let _ = app.set_tx_power_dbm(2);
+        app.finish_persistent_boot();
 
         let local_info = PiconetInfoRecord {
             proto_ver: KS_BLE_PROTO_VERSION,
@@ -1527,15 +1593,23 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
 
-                // Station G2 user button (GPIO38 active-low): short press cycles OLED pages,
-                // long press (>= 600 ms) transmits a signed Kestrel beacon.
+                // Station G2 user button (GPIO38 active-low): 5s fault wipe (`KA-56`), physical
+                // companion pairing approval (`KA-30`), long press (>= 600 ms) transmits a signed
+                // beacon, short press cycles OLED pages.
                 if user_btn.is_low() {
                     if btn_down_since.is_none() {
                         btn_down_since = Some(Instant::now());
                     }
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
-                    if held >= 600 {
+                    if held >= 5_000 && app.is_fault_mode() {
+                        let _ = app.trigger_factory_reset_recovery();
+                    } else if held >= 400 && app.has_pending_companion_pairing() {
+                        // KA-30: Deliberate hold (>= 400 ms) approves pairing; short tap rejects.
+                        let _ = app.confirm_companion_pairing(false);
+                    } else if held >= 35 && app.has_pending_companion_pairing() {
+                        let _ = app.reject_companion_pairing();
+                    } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {
                         page = (page + 1) % 3;

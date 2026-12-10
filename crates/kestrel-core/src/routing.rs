@@ -154,6 +154,17 @@ impl DutyCycleTracker {
         }
     }
 
+    /// Update the hourly duty-cycle limit and relay share WITHOUT resetting the accumulated
+    /// rolling 60-minute airtime buckets (`KC-12`).
+    pub fn set_limit(&mut self, max_hourly_duty_permille: u32, relay_share_pct: u32) {
+        let clamped_permille = max_hourly_duty_permille.min(1000);
+        let clamped_share = relay_share_pct.min(100);
+        let max_hourly_ms = (3_600_000u64 * u64::from(clamped_permille) / 1000) as u32;
+        let relay_budget_ms = (u64::from(max_hourly_ms) * u64::from(clamped_share) / 100) as u32;
+        self.max_hourly_ms = max_hourly_ms;
+        self.relay_budget_ms = relay_budget_ms;
+    }
+
     /// Total TX airtime logged across the rolling 60-minute window.
     #[must_use]
     pub fn total_tx_ms(&self) -> u32 {
@@ -411,11 +422,13 @@ pub const RETRY_RELAY_COOLDOWN_MS: u64 = 1_500;
 pub const MAX_RETRY_RELAYS: u8 = 2;
 
 #[derive(Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
 struct RelaySeenEntry {
     used: bool,
     digest: [u8; 12],
     best_hop_limit: u8,
     relayed: bool,
+    hop_upgraded: bool,
     fallback_relayed: bool,
     retry_relays: u8,
     last_ms: u64,
@@ -429,6 +442,7 @@ impl RelaySeenEntry {
             digest: [0u8; 12],
             best_hop_limit: 0,
             relayed: false,
+            hop_upgraded: false,
             fallback_relayed: false,
             retry_relays: 0,
             last_ms: 0,
@@ -491,16 +505,31 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                     if now_ms.saturating_sub(e.last_ms) >= self.ttl_ms {
                         return false;
                     }
-                    if hdr.hop_limit > e.best_hop_limit && !e.relayed {
+                    if !e.hop_upgraded
+                        && hdr.hop_limit > e.best_hop_limit
+                        && hdr.hop_limit <= hdr.hop_start
+                    {
                         return false;
                     }
-                    if is_fallback && !e.fallback_relayed {
+                    if is_fallback
+                        && !e.fallback_relayed
+                        && (!e.relayed
+                            || now_ms.saturating_sub(e.last_relay_ms) >= RETRY_RELAY_COOLDOWN_MS)
+                    {
                         return false;
                     }
+                    let retry_cooldown = if hdr.hop_limit >= e.best_hop_limit {
+                        RETRY_RELAY_COOLDOWN_MS
+                    } else {
+                        // Longer-path timed retry: require >= 6 s separation so immediate
+                        // downstream rebroadcast echoes (< 4 s) stay suppressed (`KC-07`), while
+                        // genuine longer-path retries still forward (`KA-04`, `KC-58`).
+                        RETRY_RELAY_COOLDOWN_MS.max(6_000)
+                    };
                     if hdr.frame_type == FrameType::DmData
                         && hdr.want_ack
                         && e.retry_relays < MAX_RETRY_RELAYS
-                        && now_ms.saturating_sub(e.last_relay_ms) >= RETRY_RELAY_COOLDOWN_MS
+                        && now_ms.saturating_sub(e.last_relay_ms) >= retry_cooldown
                     {
                         return false;
                     }
@@ -513,6 +542,7 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
 
     /// Evaluate whether `frame` should be relayed (new frame, anti-eclipse hop upgrade,
     /// single `TRANSIT_FALLBACK_FLOOD` transition, or bounded timed `want_ack` DM retry).
+    #[allow(clippy::too_many_lines)]
     pub fn evaluate_relay(&mut self, frame: &[u8], now_ms: u64) -> bool {
         let Ok(hdr) = FrameHeader::decode(frame, LORA_MAX_FRAME_LEN) else {
             return false;
@@ -541,6 +571,7 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                     let can_relay = hdr.hop_limit > 0;
                     e.best_hop_limit = hdr.hop_limit;
                     e.relayed = can_relay;
+                    e.hop_upgraded = false;
                     e.fallback_relayed = can_relay && is_fallback;
                     e.retry_relays = 0;
                     e.last_ms = now_ms;
@@ -549,28 +580,53 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                     }
                     return can_relay;
                 }
-                if hdr.hop_limit > e.best_hop_limit && !e.relayed && hdr.hop_limit > 0 {
+                // Anti-eclipse hop upgrade (KA-37, bounded to once per digest so an attacker
+                // cannot repeatedly trigger relays, burn `fallback_relayed`, or reset
+                // `last_relay_ms` to starve honest attempt 2 / attempt 3 retries — KC-58).
+                if !e.hop_upgraded
+                    && hdr.hop_limit > e.best_hop_limit
+                    && hdr.hop_limit <= hdr.hop_start
+                    && hdr.hop_limit > 0
+                {
+                    let was_relayed = e.relayed;
                     e.best_hop_limit = hdr.hop_limit;
+                    e.hop_upgraded = true;
                     e.relayed = true;
-                    e.fallback_relayed |= is_fallback;
                     e.last_ms = now_ms;
-                    e.last_relay_ms = now_ms;
+                    if !was_relayed {
+                        e.last_relay_ms = now_ms;
+                    }
                     return true;
                 }
-                // KA-04: permit exactly ONE additional relay when TRANSIT_FALLBACK_FLOOD transitions 0->1.
-                if is_fallback && !e.fallback_relayed && hdr.hop_limit > 0 {
+                // KA-04 / KC-58: permit ONE additional relay when TRANSIT_FALLBACK_FLOOD transitions
+                // 0->1 after the retry cooldown (so an early injected fallback copy immediately
+                // after attempt 1 cannot consume the fallback allowance before attempt 3!).
+                if is_fallback
+                    && !e.fallback_relayed
+                    && hdr.hop_limit > 0
+                    && (!e.relayed
+                        || now_ms.saturating_sub(e.last_relay_ms) >= RETRY_RELAY_COOLDOWN_MS)
+                {
                     e.fallback_relayed = true;
                     e.relayed = true;
                     e.last_ms = now_ms;
                     e.last_relay_ms = now_ms;
                     return true;
                 }
-                // KA-04: permit bounded timed retries for reliable `want_ack` DM_DATA frames.
+                // KA-04 / KC-07 / KC-58: permit bounded timed retries for reliable `want_ack`
+                // DM_DATA frames. Immediate downstream rebroadcast echoes (< 6 s with lower
+                // `hop_limit`) are still rejected (`KC-07`), while honest longer-path retries
+                // arriving >= 6 s later are forwarded (`KA-04`).
+                let retry_cooldown = if hdr.hop_limit >= e.best_hop_limit {
+                    RETRY_RELAY_COOLDOWN_MS
+                } else {
+                    RETRY_RELAY_COOLDOWN_MS.max(6_000)
+                };
                 if hdr.frame_type == FrameType::DmData
                     && hdr.want_ack
                     && hdr.hop_limit > 0
                     && e.retry_relays < MAX_RETRY_RELAYS
-                    && now_ms.saturating_sub(e.last_relay_ms) >= RETRY_RELAY_COOLDOWN_MS
+                    && now_ms.saturating_sub(e.last_relay_ms) >= retry_cooldown
                 {
                     e.retry_relays = e.retry_relays.saturating_add(1);
                     e.relayed = true;
@@ -597,6 +653,7 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                 digest,
                 best_hop_limit: hdr.hop_limit,
                 relayed: can_relay,
+                hop_upgraded: false,
                 fallback_relayed: can_relay && is_fallback,
                 retry_relays: 0,
                 last_ms: now_ms,
@@ -628,6 +685,11 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
             return false;
         };
         if o_hdr.relay_id == 0 || o_hdr.relay_id == q_hdr.relay_id {
+            return false;
+        }
+        // KC-07: An overheard frame with `hop_limit == 0` cannot propagate downstream and must
+        // never cancel a queued relay that still has `hop_limit > 0` to propagate.
+        if o_hdr.hop_limit == 0 && q_hdr.hop_limit > 0 {
             return false;
         }
         if o_hdr.hop_limit > q_hdr.hop_limit {
@@ -745,6 +807,17 @@ impl<const CAP: usize> NextHopTable<CAP> {
             }
         }
         None
+    }
+
+    /// Reset consecutive failure count and refresh TTL for `dest_id` after a verified ACK (`KC-04`).
+    pub fn record_success(&mut self, dest_id: [u8; 8], now_ms: u64) {
+        for slot in &mut self.entries {
+            if slot.used && slot.dest_id == dest_id {
+                slot.failures = 0;
+                slot.learned_ms = now_ms;
+                return;
+            }
+        }
     }
 
     /// Record a directed delivery failure for `dest_id`.
@@ -1183,7 +1256,36 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         }
     }
 
+    /// Returns `true` when all reliable DM queue slots are currently occupied (`KC-45`).
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.slots.iter().all(|s| s.used)
+    }
+
+    /// Returns `true` when at least one unacknowledged reliable DM for `peer_id` is in flight (`KC-22`).
+    #[must_use]
+    pub fn has_pending_for(&self, peer_id: &[u8; 8]) -> bool {
+        self.slots.iter().any(|s| s.used && &s.peer_id == peer_id)
+    }
+
+    /// Purge all pending reliable DMs addressed to `peer_id` (called on session teardown or
+    /// replacement so stale DMs from an old session never tear down a fresh one, `KC-46`).
+    pub fn purge_peer(&mut self, peer_id: &[u8; 8]) -> usize {
+        let mut purged = 0usize;
+        for slot in &mut self.slots {
+            if slot.used && &slot.peer_id == peer_id {
+                *slot = PendingReliableDm::empty();
+                purged += 1;
+            }
+        }
+        purged
+    }
+
     /// Track an outbound `want_ack` DM frame (attempt 1 already sent at `now_ms`).
+    ///
+    /// Security (`KC-45`, RFC-0004 §2.3): NEVER silently overwrite an unreported pending or
+    /// awaiting-exhaustion slot — returns `false` when full so the caller surfaces an explicit
+    /// error/counter and `poll_exhausted` always fires.
     pub fn track(
         &mut self,
         peer_id: [u8; 8],
@@ -1196,8 +1298,9 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         if frame.is_empty() || frame.len() > LORA_MAX_FRAME_LEN {
             return false;
         }
-        for slot in &mut self.slots {
-            if !slot.used {
+        let target_idx = self.slots.iter().position(|s| !s.used);
+        if let Some(idx) = target_idx {
+            if let Some(slot) = self.slots.get_mut(idx) {
                 slot.used = true;
                 slot.peer_id = peer_id;
                 slot.epoch = epoch;
@@ -1230,6 +1333,23 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         false
     }
 
+    /// Poll for a reliable DM whose final attempt (#3) has timed out without receiving an ACK (`KC-04`).
+    ///
+    /// Fires at most once per exhausted DM, strictly after the final attempt's ACK window expires.
+    pub fn poll_exhausted(&mut self, now_ms: u64) -> Option<[u8; 8]> {
+        for slot in &mut self.slots {
+            if slot.used
+                && slot.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS
+                && now_ms >= slot.next_retry_ms
+            {
+                let peer_id = slot.peer_id;
+                *slot = PendingReliableDm::empty();
+                return Some(peer_id);
+            }
+        }
+        None
+    }
+
     /// Poll for the next due retransmission at `now_ms`.
     ///
     /// On failure #2 (or final attempt #3), clears `next_hops` for `peer_id` and sets
@@ -1245,7 +1365,6 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
                 continue;
             }
             if slot.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS {
-                *slot = PendingReliableDm::empty();
                 continue;
             }
             let cleared = next_hops.record_failure(slot.peer_id);
@@ -1271,24 +1390,25 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
                 attempt: slot.attempts_sent,
                 is_fallback_flood,
             };
-            if slot.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS {
-                *slot = PendingReliableDm::empty();
-            } else {
-                // KA-06: 1.5x exponential backoff before final fallback-flood attempt.
-                let next_iv = slot
-                    .retry_interval_ms
-                    .saturating_add(slot.retry_interval_ms / 2);
-                slot.next_retry_ms = now_ms.saturating_add(next_iv);
-            }
+            // KA-06 / KC-04: 1.5x exponential backoff before final attempt #3 AND retain slot
+            // for one final ACK wait window after attempt #3 so late ACKs cancel cleanly and
+            // `poll_exhausted` fires only if attempt #3 genuinely goes unacknowledged.
+            let next_iv = slot
+                .retry_interval_ms
+                .saturating_add(slot.retry_interval_ms / 2);
+            slot.next_retry_ms = now_ms.saturating_add(next_iv);
             return Some(tx);
         }
         None
     }
 
-    /// Number of currently unacknowledged reliable DMs awaiting `ACK_RECEIPT`.
+    /// Number of currently unacknowledged reliable DMs with retries still remaining.
     #[must_use]
     pub fn pending_count(&self) -> usize {
-        self.slots.iter().filter(|s| s.used).count()
+        self.slots
+            .iter()
+            .filter(|s| s.used && s.attempts_sent < MAX_RELIABLE_DM_ATTEMPTS)
+            .count()
     }
 }
 

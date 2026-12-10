@@ -135,13 +135,18 @@ When a unicast frame has `imm_flags.want_ack == 1` (and is not itself an `ACK_RE
 Kestrel provides two explicit group security modes, configured per group via its 256-bit random `group_id`:
 
 ### 5.1 Mode A: Ed25519-Signed Sender Keys (Default — Mitigates Adversary A3)
-- Every member $A$ generates a random 32-byte `sender_chain_key_A` and distributes `(group_id, sender_epoch, sender_chain_key_A, chain_seq)` to other group members over their **authenticated forward-secret DM sessions** (`app_port = 3`, `SenderKeyDist`).
+- Every member $A$ generates a random 32-byte `sender_chain_key_A` and distributes `(group_id, sender_epoch, sender_chain_key_A, chain_seq[, next_epoch_root])` to authorized group members over their **authenticated forward-secret DM sessions** (`app_port = 3`, `SenderKeyDist` Deterministic CBOR map keys `0..4`, plus optional key `5: bstr(32)` `next_epoch_root`). Mode A groups enforce an explicit per-group member allowlist (`KA-33`).
+- **One-Way Reboot Epoch Ratchet (`next_epoch_root`, `KA-10`, `KC-05`, `KC-59`):**
+  To survive sender reboots without losing forward secrecy for earlier messages of the current boot:
+  1. When a fresh chain `ck_0` is installed for epoch $E$, compute the **next** boot's root $R_{E+1} = \mathrm{HKDF\text{-}Expand}(R_E, \text{"kestrel-v1-grp-epoch-root"}, 32)$ where $R_E = \mathrm{HKDF\text{-}Expand}(\text{ck}_0, \text{"kestrel-v1-grp-epoch-init"}, 32)$, and store **only** $R_{E+1}$ (never $R_E$) in `SenderChain.epoch_root` and `SenderKeyDist` key `5`.
+  2. When a sender advances by $\Delta \ge 1$ boot epochs ($E \to E + \Delta$), derive the new epoch's initial chain key from $R_{E+\Delta}$ via $\mathrm{HKDF\text{-}Expand}(R_{E+\Delta}, \text{"kestrel-v1-grp-epoch-chain"}, 32)$ (iterating `kestrel-v1-grp-epoch-root` $\Delta - 1$ times to reach $R_{E+\Delta}$) and advance stored `epoch_root` one further step to $R_{E+\Delta+1}$.
+  3. Because `SenderKeyDist` key `5` and persisted `groups.bin` carry $R_{E+1}$ (strictly one-way past $R_E$), neither a mid-epoch late joiner nor an at-rest storage dump can derive earlier messages of the current boot, while receivers seamlessly advance across up to `MAX_EPOCH_RATCHET_JUMP = 512` silent sender reboots after verifying the sender's Ed25519 signature.
 - For each `GROUP_DATA` packet:
   1. Derive `mk = HKDF-Expand(sender_chain_key_A, "kestrel-v1-grp-mk" || epoch || seq, 32)` and advance `sender_chain_key_A' = HKDF-Expand(sender_chain_key_A, "kestrel-v1-grp-ck", 32)`.
   2. Encrypt payload: `ct || tag(16) = ChaCha20-Poly1305(mk, nonce, AAD_grp, plaintext)`.
   3. Sign ciphertext + immutable header with $A$'s Ed25519 identity key: `sig(64) = Ed25519.Sign(ik_priv_A, "kestrel-v1-grp-sig" || frame[6..26] || group_id || ct || tag)`.
   4. Wire body: `ct || tag(16) || sig(64)`. (Overhead on LoRa: `26 + 16 + 64 = 106 B` -> **149 bytes** of encrypted CBOR payload.)
-- **Receiver checks (order matters):** Verify `sig` under $A$'s known `ik_pub` first (or AEAD tag first to reject non-members quickly, then **mandate** valid `sig` under $A$'s `ik_pub` before delivering). No other member of the group can forge a message from $A$.
+- **Receiver checks (order matters):** Verify explicit member allowlist (`KA-33`) and `sig` via `Ed25519::verify_strict` under $A$'s known `ik_pub` **first** before any forward chain/epoch lookahead (bounded to `MAX_SENDER_RATCHET_SKIP = 128` chain steps and `MAX_EPOCH_RATCHET_JUMP = 512` epoch steps post-signature, with 8 cached skipped keys for out-of-order delivery). No other member of the group can forge a message from $A$.
 - **Member Revocation / Rotation:** Removing a member requires rotating `group_id` (or distributing a fresh `sender_chain_key` only to remaining members over their DMs).
 
 ### 5.2 Mode B: Symmetric Group Key (Explicit Opt-In for Trusted Closed Teams Only)

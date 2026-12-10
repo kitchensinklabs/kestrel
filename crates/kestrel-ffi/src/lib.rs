@@ -443,6 +443,7 @@ pub unsafe extern "C" fn kestrel_encode_sender_key_dist(
         sender_epoch,
         chain_key,
         chain_seq,
+        epoch_root: None,
     };
     match dist.encode_cbor(out_slice) {
         Ok(n) => {
@@ -486,6 +487,127 @@ pub unsafe extern "C" fn kestrel_decode_sender_key_dist(
                 *sender_epoch_out = dist.sender_epoch;
                 slice::from_raw_parts_mut(chain_key_out_32, 32).copy_from_slice(&dist.chain_key);
                 *chain_seq_out = dist.chain_seq;
+            }
+            KESTREL_OK
+        }
+        Err(e) => map_crypto_err(e),
+    }
+}
+
+/// Encode an RFC-0003 §5.1 Mode A `SenderKeyDist` (`app_port = 3`, DM-only) CBOR payload
+/// with optional CBOR key `5` (`next_epoch_root_32`, 32 bytes; pass NULL to omit).
+///
+/// # Safety
+/// `group_id_32` (32B), `chain_key_32` (32B), `out` (`out_cap` bytes), and `out_len` must be valid.
+/// If `next_epoch_root_32` is non-null, it must point to 32 readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_encode_sender_key_dist_v2(
+    group_id_32: *const u8,
+    sender_epoch: u16,
+    chain_key_32: *const u8,
+    chain_seq: u32,
+    next_epoch_root_32: *const u8,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if group_id_32.is_null()
+        || chain_key_32.is_null()
+        || out.is_null()
+        || out_len.is_null()
+        || out_cap > MAX_FFI_BUF_LEN
+        || ranges_overlap(group_id_32, 32, out, out_cap)
+        || ranges_overlap(chain_key_32, 32, out, out_cap)
+        || (!next_epoch_root_32.is_null() && ranges_overlap(next_epoch_root_32, 32, out, out_cap))
+    {
+        return KESTREL_ERR_NULL_OR_LEN;
+    }
+    let mut group_id = [0u8; 32];
+    let mut chain_key = [0u8; 32];
+    // SAFETY: Non-null, bounded, non-overlapping pointers checked above.
+    group_id.copy_from_slice(unsafe { slice::from_raw_parts(group_id_32, 32) });
+    chain_key.copy_from_slice(unsafe { slice::from_raw_parts(chain_key_32, 32) });
+    let epoch_root = if next_epoch_root_32.is_null() {
+        None
+    } else {
+        let mut r = [0u8; 32];
+        // SAFETY: Non-null checked above.
+        r.copy_from_slice(unsafe { slice::from_raw_parts(next_epoch_root_32, 32) });
+        Some(r)
+    };
+    let out_slice = unsafe { slice::from_raw_parts_mut(out, out_cap) };
+    let dist = SenderKeyDist {
+        group_id,
+        sender_epoch,
+        chain_key,
+        chain_seq,
+        epoch_root,
+    };
+    match dist.encode_cbor(out_slice) {
+        Ok(n) => {
+            // SAFETY: Non-null checked above.
+            unsafe { *out_len = n };
+            KESTREL_OK
+        }
+        Err(e) => map_crypto_err(e),
+    }
+}
+
+/// Decode and validate a Deterministic CBOR `SenderKeyDist` (`app_port = 3`) payload,
+/// extracting optional CBOR key `5` (`next_epoch_root_out_32`, 32 bytes; may be NULL).
+///
+/// If `has_epoch_root_out` is non-null, writes `1` when key `5` is present and `0` otherwise.
+///
+/// # Safety
+/// `cbor` (`cbor_len` bytes), `group_id_out_32` (32B), `sender_epoch_out`,
+/// `chain_key_out_32` (32B), and `chain_seq_out` must be valid non-null pointers.
+/// `next_epoch_root_out_32` (32B) and `has_epoch_root_out` may be NULL.
+#[no_mangle]
+pub unsafe extern "C" fn kestrel_decode_sender_key_dist_v2(
+    cbor: *const u8,
+    cbor_len: usize,
+    group_id_out_32: *mut u8,
+    sender_epoch_out: *mut u16,
+    chain_key_out_32: *mut u8,
+    chain_seq_out: *mut u32,
+    next_epoch_root_out_32: *mut u8,
+    has_epoch_root_out: *mut u8,
+) -> i32 {
+    if cbor.is_null()
+        || cbor_len == 0
+        || cbor_len > MAX_FFI_BUF_LEN
+        || group_id_out_32.is_null()
+        || sender_epoch_out.is_null()
+        || chain_key_out_32.is_null()
+        || chain_seq_out.is_null()
+    {
+        return KESTREL_ERR_NULL_OR_LEN;
+    }
+    // SAFETY: All required pointers verified non-null above.
+    let slice_in = unsafe { slice::from_raw_parts(cbor, cbor_len) };
+    match SenderKeyDist::decode_cbor(slice_in) {
+        Ok(dist) => {
+            unsafe {
+                slice::from_raw_parts_mut(group_id_out_32, 32).copy_from_slice(&dist.group_id);
+                *sender_epoch_out = dist.sender_epoch;
+                slice::from_raw_parts_mut(chain_key_out_32, 32).copy_from_slice(&dist.chain_key);
+                *chain_seq_out = dist.chain_seq;
+                if let Some(root) = dist.epoch_root {
+                    if !next_epoch_root_out_32.is_null() {
+                        slice::from_raw_parts_mut(next_epoch_root_out_32, 32)
+                            .copy_from_slice(&root);
+                    }
+                    if !has_epoch_root_out.is_null() {
+                        *has_epoch_root_out = 1;
+                    }
+                } else {
+                    if !next_epoch_root_out_32.is_null() {
+                        slice::from_raw_parts_mut(next_epoch_root_out_32, 32).fill(0);
+                    }
+                    if !has_epoch_root_out.is_null() {
+                        *has_epoch_root_out = 0;
+                    }
+                }
             }
             KESTREL_OK
         }

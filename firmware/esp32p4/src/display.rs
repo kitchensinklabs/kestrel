@@ -1110,16 +1110,53 @@ impl DisplaySink for Rm69a10Display<'_> {
 
         // Top Header Bar (y=28..104; always crisp dark navy chrome with white text)
         const HDR_WHITE: u16 = rgb565(255, 255, 255);
-        fill_rect(fb, 24, 28, WIDTH - 48, 76, p.header);
-        fill_rect(fb, 24, 104, WIDTH - 48, 4, p.cyan);
-        let page_title = match s.ui_page {
-            1 => "KESTREL // CHAT",
-            2 => "KESTREL // PEERS",
-            3 => "KESTREL // BRIDGE",
-            4 => "KESTREL // RADIO",
-            _ => "KESTREL // P4",
+        let hdr_bg = if s.fault_reason.is_some() {
+            p.red
+        } else {
+            p.header
         };
-        draw_text(fb, 40, 54, 3, page_title, HDR_WHITE, p.header);
+        fill_rect(fb, 24, 28, WIDTH - 48, 76, hdr_bg);
+        fill_rect(
+            fb,
+            24,
+            104,
+            WIDTH - 48,
+            4,
+            if s.fault_reason.is_some() {
+                p.red
+            } else {
+                p.cyan
+            },
+        );
+        let mut pair_hdr = LineBuf::<24>::new();
+        let page_title = if let Some(fault) = s.fault_reason {
+            fault
+        } else if s.pending_pairing {
+            let _ = write!(pair_hdr, "PAIR {:06}", s.pair_sas.unwrap_or(0));
+            pair_hdr.as_str()
+        } else {
+            match s.ui_page {
+                1 => "KESTREL // CHAT",
+                2 => "KESTREL // PEERS",
+                3 => "KESTREL // BRIDGE",
+                4 => "KESTREL // RADIO",
+                _ => "KESTREL // P4",
+            }
+        };
+        draw_text(fb, 40, 54, 3, page_title, HDR_WHITE, hdr_bg);
+        if s.dev_mode {
+            draw_pill(
+                fb,
+                276,
+                44,
+                64,
+                44,
+                DARK_PALETTE.amber,
+                DARK_PALETTE.pill_fg,
+                2,
+                "DEV",
+            );
+        }
 
         // Right side of header: Local Geo-TZ clock (if anchored) + BLE status pill
         if let Some((hh, mm)) = s.geotz.local_hhmm {
@@ -1471,11 +1508,26 @@ impl DisplaySink for Rm69a10Display<'_> {
                 let _ = write!(r1, "906.875M SF{} BW250", s.sf);
                 draw_text(fb, 44, 226, 4, r1.as_str(), p.cyan, p.card);
                 let mut r2 = LineBuf::<34>::new();
-                let _ = write!(
-                    r2,
-                    "SYNC:0x{:04X} PWR:{}dBm RXGAIN:+3dB",
-                    s.sync_word, s.tx_power_dbm
-                );
+                if s.pa_gain_tenths_db > 0 {
+                    let out = s.tx_output_tenths_dbm;
+                    let sign = if out < 0 { "-" } else { "" };
+                    let abs = out.unsigned_abs();
+                    let _ = write!(
+                        r2,
+                        "SYNC:0x{:04X} OUT:{}{}.{}dBm(D{})",
+                        s.sync_word,
+                        sign,
+                        abs / 10,
+                        abs % 10,
+                        s.tx_power_dbm
+                    );
+                } else {
+                    let _ = write!(
+                        r2,
+                        "SYNC:0x{:04X} PWR:{}dBm RXGAIN:+3dB",
+                        s.sync_word, s.tx_power_dbm
+                    );
+                }
                 draw_text(fb, 44, 282, 2, r2.as_str(), p.text, p.card);
                 let mut r3 = LineBuf::<34>::new();
                 let _ = write!(
@@ -1700,8 +1752,14 @@ impl DisplaySink for Rm69a10Display<'_> {
                 }
                 draw_text(fb, 44, 666, 3, l5.as_str(), p.text, p.card);
 
-                let mut l6 = LineBuf::<24>::new();
-                if let Some(sas) = s.last_sas {
+                let mut l6 = LineBuf::<26>::new();
+                if s.fault_reason.is_some() {
+                    let _ = write!(l6, "HOLD 5S TO WIPE KENC");
+                    draw_text(fb, 44, 718, 3, l6.as_str(), p.red, p.card);
+                } else if s.pending_pairing {
+                    let _ = write!(l6, "PAIR SAS:{:06}", s.pair_sas.unwrap_or(0));
+                    draw_text(fb, 44, 718, 4, l6.as_str(), p.amber, p.card);
+                } else if let Some(sas) = s.last_sas {
                     let _ = write!(l6, "SAS:{:06} {}dBm", sas, s.last_rssi);
                     draw_text(fb, 44, 718, 4, l6.as_str(), p.amber, p.card);
                 } else {
@@ -1751,17 +1809,22 @@ impl DisplaySink for Rm69a10Display<'_> {
         }
 
         // Bottom 4-Button Interactive Touch Action Bar (GT9895 @ I2C 0x5D)
-        draw_button(fb, 24, 1090, 124, 98, p.green, "BCN", &p);
-        let (act_col, act_lbl) = if s.ui_page == 1 {
-            (p.cyan, "TYPE")
-        } else if s.selected_peer.is_none() {
-            (p.cyan, "PING")
-        } else if s.selected_peer_dm_ready {
-            (p.green, "DM TX")
+        if s.pending_pairing {
+            draw_button(fb, 24, 1090, 124, 98, p.red, "REJ", &p);
+            draw_button(fb, 156, 1090, 124, 98, p.green, "PAIR+", &p);
         } else {
-            (p.amber, "PAIR")
-        };
-        draw_button(fb, 156, 1090, 124, 98, act_col, act_lbl, &p);
+            draw_button(fb, 24, 1090, 124, 98, p.green, "BCN", &p);
+            let (act_col, act_lbl) = if s.ui_page == 1 {
+                (p.cyan, "TYPE")
+            } else if s.selected_peer.is_none() {
+                (p.cyan, "PING")
+            } else if s.selected_peer_dm_ready {
+                (p.green, "DM TX")
+            } else {
+                (p.amber, "PAIR")
+            };
+            draw_button(fb, 156, 1090, 124, 98, act_col, act_lbl, &p);
+        }
         draw_button(
             fb,
             288,

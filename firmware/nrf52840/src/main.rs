@@ -48,12 +48,12 @@ use embassy_sync::blocking_mutex::Mutex;
 use embassy_time::{Duration, Instant, Timer};
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State as CdcState};
 use embassy_usb::Builder as UsbBuilder;
-use kestrel_bench_app::storage::{KencFlashStorage, RawFlash, ResilientFlashStorage, SECTOR_SIZE};
+use kestrel_bench_app::storage::{RawFlash, ResilientFlashStorage, MAX_SLOT_SIZE, SECTOR_SIZE};
 #[cfg(feature = "dongle")]
 use kestrel_bench_app::NoopDisplay;
 #[cfg(not(feature = "dongle"))]
 use kestrel_bench_app::UiTheme;
-use kestrel_bench_app::{BenchApp, BleLinkUiState, SerialConsole, StatusLed};
+use kestrel_bench_app::{BenchApp, BleLinkUiState, FlashWearProfile, SerialConsole, StatusLed};
 use kestrel_core::crypto::hkdf_expand_32;
 use kestrel_core::piconet::{
     PiconetInfoRecord, KS_BLE_PROTO_VERSION, ROLE_FLAG_GATEWAY, ROLE_FLAG_HANDHELD,
@@ -88,18 +88,19 @@ bind_interrupts!(struct Irqs {
     UARTE0 => embassy_nrf::uarte::InterruptHandler<peripherals::UARTE0>;
 });
 
-// KENC v1 3-page NVMC flash layout:
-// - Adafruit nRF52 Bootloader (`0x000F4000`) & LittleFS (`0x000ED000`): 0x000E8000..0x000EB000
-// - Nordic PCA10059 Open USB Bootloader (`0x000E0000`): 0x000DD000..0x000E0000
+// KENC v1 5-page NVMC flash layout (8 KiB Slot A + 8 KiB Slot B + 4 KiB DEK, `KA-27`):
+// - Adafruit nRF52 Bootloader (`0x000F4000`) & LittleFS (`0x000ED000`): 0x000E8000..0x000ED000
+// - Nordic PCA10059 Open USB Bootloader (`0x000E0000`): 0x000DB000..0x000E0000
 #[cfg(not(feature = "dongle-nordic"))]
 const KENC_BASE_OFFSET: u32 = 0x000E_8000;
 #[cfg(feature = "dongle-nordic")]
-const KENC_BASE_OFFSET: u32 = 0x000D_D000;
+const KENC_BASE_OFFSET: u32 = 0x000D_B000;
 
 const KENC_SLOT_A_OFFSET: u32 = KENC_BASE_OFFSET;
-const KENC_SLOT_B_OFFSET: u32 = KENC_BASE_OFFSET + SECTOR_SIZE as u32;
-const KENC_DEK_OFFSET: u32 = KENC_BASE_OFFSET + (SECTOR_SIZE as u32) * 2;
-const KENC_TOTAL_BYTES: usize = SECTOR_SIZE * 3;
+const KENC_SLOT_B_OFFSET: u32 = KENC_BASE_OFFSET + (SECTOR_SIZE as u32) * 2;
+const KENC_DEK_OFFSET: u32 = KENC_BASE_OFFSET + (SECTOR_SIZE as u32) * 4;
+const KENC_PAGES: usize = 5;
+const KENC_TOTAL_BYTES: usize = SECTOR_SIZE * KENC_PAGES;
 
 /// Adafruit nRF52 Bootloader GPREGRET magic: enter UF2 mass-storage + USB-CDC serial DFU.
 #[cfg(not(feature = "dongle-nordic"))]
@@ -210,11 +211,103 @@ impl SerialConsole for UsbCdcConsole {
     }
 }
 
-// ---------------- MPSL-Safe Mirrored NVMC Flash for KENC Storage ----------------
+// ---------------- Synchronous Boot NVMC + MPSL-Safe Runtime Flash (`KC-11`) ----------------
+// During boot (before BLE/MPSL SoftDevice radio activity starts), all NVMC erases, word writes,
+// and physical XIP readbacks execute synchronously directly on hardware NVMC so boot DEK,
+// identity, monotonic epoch advance, and `commit_dual_slot` are 100% physically durable and
+// error-checked BEFORE any RF/BLE frame can ever be transmitted (`KA-15`, `KC-11`).
+// Once runtime MPSL starts, `kenc_flash_flush_task` flushes updated pages via MPSL timeslots,
+// verifies BOTH erase AND program AND physical flash readback, and latches `KENC_FLUSH_FAULT`
+// on any persistent physical error so `RawFlash::write` returns `Err(StorageError::Io)`.
+
+// Logical-slot dirty bits (`KC-63`): flush each 2-page (8 KiB) KENC slot atomically from a
+// single coherent snapshot so rapid alternating writes can never leave half-old/half-new pages
+// on physical flash across a power loss.
+const DIRTY_SLOT_A: u8 = 1 << 0; // pages 0..2 (8 KiB)
+const DIRTY_SLOT_B: u8 = 1 << 1; // pages 2..4 (8 KiB)
+const DIRTY_SLOT_DEK: u8 = 1 << 2; // page 4 (4 KiB)
+
+fn slot_bit_for_page(page: usize) -> u8 {
+    match page {
+        0 | 1 => DIRTY_SLOT_A,
+        2 | 3 => DIRTY_SLOT_B,
+        _ => DIRTY_SLOT_DEK,
+    }
+}
 
 static KENC_MIRROR: Mutex<CriticalSectionRawMutex, RefCell<[u8; KENC_TOTAL_BYTES]>> =
     Mutex::new(RefCell::new([0xFFu8; KENC_TOTAL_BYTES]));
 static KENC_DIRTY_MASK: AtomicU8 = AtomicU8::new(0);
+static KENC_MPSL_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static KENC_FLUSH_FAULT: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+fn nvmc_wait_ready() {
+    let nvmc = embassy_nrf::pac::NVMC;
+    while !nvmc.ready().read().ready() {}
+}
+
+fn nvmc_sync_erase_page(addr: u32) -> Result<(), StorageError> {
+    if addr < KENC_BASE_OFFSET
+        || addr >= KENC_BASE_OFFSET + KENC_TOTAL_BYTES as u32
+        || (addr as usize) % SECTOR_SIZE != 0
+    {
+        return Err(StorageError::Io);
+    }
+    let nvmc = embassy_nrf::pac::NVMC;
+    nvmc_wait_ready();
+    nvmc.config()
+        .write(|w| w.set_wen(embassy_nrf::pac::nvmc::vals::Wen::Een));
+    nvmc_wait_ready();
+    nvmc.erasepage().write_value(addr);
+    nvmc_wait_ready();
+    nvmc.config()
+        .write(|w| w.set_wen(embassy_nrf::pac::nvmc::vals::Wen::Ren));
+    nvmc_wait_ready();
+    // Physical XIP readback verification that page actually erased to 0xFF.
+    for off in (0..SECTOR_SIZE).step_by(4) {
+        let word = unsafe { core::ptr::read_volatile((addr as usize + off) as *const u32) };
+        if word != 0xFFFF_FFFF {
+            return Err(StorageError::Io);
+        }
+    }
+    Ok(())
+}
+
+fn nvmc_sync_write(addr: u32, data: &[u8]) -> Result<(), StorageError> {
+    let end = addr
+        .checked_add(data.len() as u32)
+        .ok_or(StorageError::Io)?;
+    if addr < KENC_BASE_OFFSET
+        || end > KENC_BASE_OFFSET + KENC_TOTAL_BYTES as u32
+        || (addr & 3) != 0
+        || (data.len() & 3) != 0
+    {
+        return Err(StorageError::Io);
+    }
+    let nvmc = embassy_nrf::pac::NVMC;
+    nvmc_wait_ready();
+    nvmc.config()
+        .write(|w| w.set_wen(embassy_nrf::pac::nvmc::vals::Wen::Wen));
+    nvmc_wait_ready();
+    for (i, chunk) in data.chunks_exact(4).enumerate() {
+        let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let dst = (addr as usize + i * 4) as *mut u32;
+        unsafe { core::ptr::write_volatile(dst, word) };
+        nvmc_wait_ready();
+    }
+    nvmc.config()
+        .write(|w| w.set_wen(embassy_nrf::pac::nvmc::vals::Wen::Ren));
+    nvmc_wait_ready();
+    // Physical XIP readback verification.
+    for (i, &expected) in data.iter().enumerate() {
+        let actual = unsafe { core::ptr::read_volatile((addr as usize + i) as *const u8) };
+        if actual != expected {
+            return Err(StorageError::Io);
+        }
+    }
+    Ok(())
+}
 
 struct MpslMirroredFlash;
 
@@ -235,6 +328,13 @@ impl RawFlash for MpslMirroredFlash {
         if end > KENC_TOTAL_BYTES {
             return Err(StorageError::Io);
         }
+        if !KENC_MPSL_MODE.load(Ordering::Acquire) {
+            // Direct physical XIP flash read during synchronous boot phase (`KC-11`).
+            for (i, dst) in buf.iter_mut().enumerate() {
+                *dst = unsafe { core::ptr::read_volatile((offset as usize + i) as *const u8) };
+            }
+            return Ok(());
+        }
         KENC_MIRROR.lock(|m| {
             let mirror = m.borrow();
             buf.copy_from_slice(&mirror[rel..end]);
@@ -247,11 +347,19 @@ impl RawFlash for MpslMirroredFlash {
         if rel % SECTOR_SIZE != 0 {
             return Err(StorageError::Io);
         }
+        if KENC_FLUSH_FAULT.load(Ordering::Acquire) {
+            return Err(StorageError::Io);
+        }
+        if !KENC_MPSL_MODE.load(Ordering::Acquire) {
+            nvmc_sync_erase_page(offset)?;
+        }
         KENC_MIRROR.lock(|m| {
             let mut mirror = m.borrow_mut();
             mirror[rel..rel + SECTOR_SIZE].fill(0xFF);
         });
-        KENC_DIRTY_MASK.fetch_or(1u8 << page, Ordering::Release);
+        if KENC_MPSL_MODE.load(Ordering::Acquire) {
+            KENC_DIRTY_MASK.fetch_or(slot_bit_for_page(page), Ordering::Release);
+        }
         Ok(())
     }
 
@@ -261,42 +369,100 @@ impl RawFlash for MpslMirroredFlash {
         if end > KENC_TOTAL_BYTES {
             return Err(StorageError::Io);
         }
+        if KENC_FLUSH_FAULT.load(Ordering::Acquire) {
+            return Err(StorageError::Io);
+        }
+        if !KENC_MPSL_MODE.load(Ordering::Acquire) {
+            nvmc_sync_write(offset, data)?;
+        }
         KENC_MIRROR.lock(|m| {
             let mut mirror = m.borrow_mut();
             mirror[rel..end].copy_from_slice(data);
         });
-        let end_page = (end.saturating_sub(1)) / SECTOR_SIZE;
-        let mut mask = 0u8;
-        for p in page..=end_page {
-            mask |= 1u8 << p;
+        if KENC_MPSL_MODE.load(Ordering::Acquire) {
+            let end_page = (end.saturating_sub(1)) / SECTOR_SIZE;
+            let mut mask = 0u8;
+            for p in page..=end_page {
+                mask |= slot_bit_for_page(p);
+            }
+            KENC_DIRTY_MASK.fetch_or(mask, Ordering::Release);
         }
-        KENC_DIRTY_MASK.fetch_or(mask, Ordering::Release);
         Ok(())
     }
 }
 
+fn enable_mpsl_runtime_flash(spawner: Spawner, mut flash: MpslFlash<'static>) {
+    KENC_MIRROR.lock(|m| {
+        let mut mirror = m.borrow_mut();
+        if flash.read(KENC_BASE_OFFSET, &mut mirror[..]).is_err() {
+            KENC_FLUSH_FAULT.store(true, Ordering::Release);
+        }
+    });
+    KENC_MPSL_MODE.store(true, Ordering::Release);
+    spawner.spawn(kenc_flash_flush_task(flash).expect("spawn kenc_flash_flush_task"));
+}
+
+async fn flush_page_with_verify(
+    flash: &mut MpslFlash<'static>,
+    addr: u32,
+    expected: &[u8; SECTOR_SIZE],
+    verify: &mut [u8; SECTOR_SIZE],
+) -> bool {
+    for _ in 0..3u8 {
+        let ok = flash.erase(addr, addr + SECTOR_SIZE as u32).await.is_ok()
+            && flash.write(addr, expected).await.is_ok()
+            && flash.read(addr, verify).is_ok()
+            && verify == expected;
+        if ok {
+            return true;
+        }
+        Timer::after(Duration::from_millis(20)).await;
+    }
+    false
+}
+
 #[embassy_executor::task]
 async fn kenc_flash_flush_task(mut flash: MpslFlash<'static>) {
-    static STAGE: StaticCell<[u8; SECTOR_SIZE]> = StaticCell::new();
-    let stage = STAGE.init([0xFFu8; SECTOR_SIZE]);
+    // KC-63: Snapshot an entire 2-page (8 KiB) slot atomically before erasing either page so
+    // interleaved runtime writes can never leave a torn half-old/half-new slot on flash.
+    static STAGE_SLOT: StaticCell<[u8; MAX_SLOT_SIZE]> = StaticCell::new();
+    static VERIFY: StaticCell<[u8; SECTOR_SIZE]> = StaticCell::new();
+    let stage = STAGE_SLOT.init([0xFFu8; MAX_SLOT_SIZE]);
+    let verify = VERIFY.init([0xFFu8; SECTOR_SIZE]);
     loop {
         let mask = KENC_DIRTY_MASK.swap(0, Ordering::AcqRel);
         if mask != 0 {
-            for page in 0..3usize {
-                if (mask & (1u8 << page)) == 0 {
-                    continue;
-                }
-                let off = page * SECTOR_SIZE;
+            // Flush DEK sector first if ever dirtied (e.g. factory reset).
+            if (mask & DIRTY_SLOT_DEK) != 0 {
+                let off = 4 * SECTOR_SIZE;
                 KENC_MIRROR.lock(|m| {
                     let mirror = m.borrow();
-                    stage.copy_from_slice(&mirror[off..off + SECTOR_SIZE]);
+                    stage[..SECTOR_SIZE].copy_from_slice(&mirror[off..off + SECTOR_SIZE]);
                 });
-                let addr = KENC_BASE_OFFSET + (off as u32);
-                if flash.erase(addr, addr + SECTOR_SIZE as u32).await.is_ok() {
-                    let _ = flash.write(addr, stage).await;
-                } else {
-                    // Retry on next cycle if MPSL timeslot was temporarily busy.
-                    KENC_DIRTY_MASK.fetch_or(1u8 << page, Ordering::Release);
+                let page_buf: &[u8; SECTOR_SIZE] = stage[..SECTOR_SIZE].try_into().unwrap();
+                let addr = KENC_BASE_OFFSET + off as u32;
+                if !flush_page_with_verify(&mut flash, addr, page_buf, verify).await {
+                    KENC_FLUSH_FAULT.store(true, Ordering::Release);
+                }
+            }
+            // Flush each dirty 8 KiB A/B snapshot slot atomically from one coherent 8 KiB snapshot.
+            for (bit, slot_off) in [(DIRTY_SLOT_A, 0usize), (DIRTY_SLOT_B, MAX_SLOT_SIZE)] {
+                if (mask & bit) == 0 {
+                    continue;
+                }
+                KENC_MIRROR.lock(|m| {
+                    let mirror = m.borrow();
+                    stage.copy_from_slice(&mirror[slot_off..slot_off + MAX_SLOT_SIZE]);
+                });
+                let p0: &[u8; SECTOR_SIZE] = stage[..SECTOR_SIZE].try_into().unwrap();
+                let p1: &[u8; SECTOR_SIZE] = stage[SECTOR_SIZE..MAX_SLOT_SIZE].try_into().unwrap();
+                let addr0 = KENC_BASE_OFFSET + slot_off as u32;
+                let addr1 = addr0 + SECTOR_SIZE as u32;
+                let ok0 = flush_page_with_verify(&mut flash, addr0, p0, verify).await;
+                let ok1 = ok0 && flush_page_with_verify(&mut flash, addr1, p1, verify).await;
+                if !ok1 {
+                    // KC-11: Latch flush fault immediately on unrecoverable physical flash failure.
+                    KENC_FLUSH_FAULT.store(true, Ordering::Release);
                 }
             }
         }
@@ -666,82 +832,8 @@ async fn main(spawner: Spawner) {
     cfg.debug = embassy_nrf::config::Debug::NotConfigured;
     let p = embassy_nrf::init(cfg);
 
-    // 1. Initialize Nordic MPSL with 1 timeslot session (required for MpslFlash NVMC writes).
-    let lfclk_cfg = mpsl_raw::mpsl_clock_lfclk_cfg_t {
-        source: mpsl_raw::MPSL_CLOCK_LF_SRC_RC as u8,
-        rc_ctiv: 16,
-        rc_temp_ctiv: 2,
-        accuracy_ppm: 500,
-        skip_wait_lfclk_started: false,
-    };
-    let mpsl_p = MpslPeripherals::new(p.RTC0, p.TIMER0, p.TEMP, p.PPI_CH19, p.PPI_CH30, p.PPI_CH31);
-    static MPSL_SESSIONS: StaticCell<SessionMem<1>> = StaticCell::new();
-    static MPSL: StaticCell<MultiprotocolServiceLayer<'static>> = StaticCell::new();
-    let mpsl = MPSL.init(
-        MultiprotocolServiceLayer::with_timeslots(
-            mpsl_p,
-            Irqs,
-            lfclk_cfg,
-            MPSL_SESSIONS.init(SessionMem::new()),
-        )
-        .expect("MPSL init"),
-    );
-    spawner.spawn(mpsl_task(mpsl).expect("spawn mpsl_task"));
-
-    // 2. Keep the 64 MHz HFXO crystal running permanently via MPSL so nRF52840 USBD enumerates.
-    let _hfclk = mpsl.request_hfclk().await.expect("MPSL hfclk");
-    let _ = Hfclk::wait().await;
-
-    // 3. Bring up USB-CDC FIRST so console diagnostics & `dfu` recovery are always live.
-    static VBUS: StaticCell<SoftwareVbusDetect> = StaticCell::new();
-    let vbus = VBUS.init(SoftwareVbusDetect::new(true, true));
-    let usb_driver = UsbDriver::new(p.USBD, Irqs, &*vbus);
-    let mut usb_cfg = embassy_usb::Config::new(0x239A, 0x4405);
-    usb_cfg.manufacturer = Some("KitchenSinkLabs");
-    #[cfg(feature = "dongle")]
-    {
-        usb_cfg.product = Some("Kestrel nRF52840 Dongle");
-    }
-    #[cfg(all(feature = "techo-lite", not(feature = "dongle")))]
-    {
-        usb_cfg.product = Some("Kestrel T-Echo-Lite");
-    }
-    #[cfg(not(any(feature = "techo-lite", feature = "dongle")))]
-    {
-        usb_cfg.product = Some("Kestrel T-Echo");
-    }
-    usb_cfg.serial_number = Some("KS-NRF52840");
-    usb_cfg.max_power = 250;
-    usb_cfg.max_packet_size_0 = 64;
-
-    static CONFIG_DESC: StaticCell<[u8; 256]> = StaticCell::new();
-    static BOS_DESC: StaticCell<[u8; 256]> = StaticCell::new();
-    static CONTROL_BUF: StaticCell<[u8; 64]> = StaticCell::new();
-    static CDC_STATE: StaticCell<CdcState> = StaticCell::new();
-
-    let mut builder = UsbBuilder::new(
-        usb_driver,
-        usb_cfg,
-        CONFIG_DESC.init([0u8; 256]),
-        BOS_DESC.init([0u8; 256]),
-        &mut [],
-        CONTROL_BUF.init([0u8; 64]),
-    );
-    let cdc = CdcAcmClass::new(&mut builder, CDC_STATE.init(CdcState::new()), 64);
-    let usb = builder.build();
-    spawner.spawn(usb_task(usb).expect("spawn usb_task"));
-    spawner.spawn(usb_cdc_io_task(cdc).expect("spawn usb_cdc_io_task"));
-
-    // 4. Load KENC NVMC flash pages into RAM mirror, then hand NVMC to MPSL timeslot flush task.
-    let mut mpsl_flash = MpslFlash::take(mpsl, p.NVMC);
-    KENC_MIRROR.lock(|m| {
-        let mut mirror = m.borrow_mut();
-        let _ = mpsl_flash.read(KENC_BASE_OFFSET, &mut mirror[..]);
-    });
-    spawner.spawn(kenc_flash_flush_task(mpsl_flash).expect("spawn kenc_flash_flush_task"));
-
-    // 5. Hardware TRNG (`KA-17`): enable hardware bias correction (`DERCEN=1`), seed
-    // BenchApp's forward-secret CSPRNG, then hand RNG to nrf-sdc.
+    // 1. Hardware TRNG (`KA-17`): enable hardware bias correction (`DERCEN=1`) and seed
+    // BenchApp's forward-secret CSPRNG BEFORE opening KENC NVMC storage or starting MPSL.
     static SDC_RNG: StaticCell<Rng<'static, embassy_nrf::mode::Async>> = StaticCell::new();
     let sdc_rng = SDC_RNG.init(Rng::new(p.RNG, Irqs));
     sdc_rng.set_bias_correction(true);
@@ -755,25 +847,110 @@ async fn main(spawner: Spawner) {
         s2
     });
 
-    // 6. Build Nordic SoftDevice Controller (BLE 5.0 Link Layer) — fallible so USB-CDC never dies.
-    let sdc_p = SdcPeripherals::new(
-        p.PPI_CH17, p.PPI_CH18, p.PPI_CH20, p.PPI_CH21, p.PPI_CH22, p.PPI_CH23, p.PPI_CH24,
-        p.PPI_CH25, p.PPI_CH26, p.PPI_CH27, p.PPI_CH28, p.PPI_CH29,
-    );
-    let sdc = build_sdc(sdc_p, sdc_rng, mpsl);
-
-    Timer::after(Duration::from_millis(200)).await;
-
+    // 2. Open KENC NVMC storage SYNCHRONOUSLY against physical NVMC flash BEFORE MPSL is ever
+    // initialized (`KA-15`, `KC-11`). `BenchApp::init_persistent` runs its boot DEK check,
+    // migration, monotonic epoch advance, and `commit_dual_slot` on bare NVMC, and ONLY THEN
+    // `start_mpsl_usb_and_ble` initializes MPSL, USB-CDC, SDC BLE, and `kenc_flash_flush_task`.
     let clock = NrfClock {
         start: Instant::now(),
     };
-    let storage = ResilientFlashStorage::from_open_result(KencFlashStorage::open(
+    let mut storage = ResilientFlashStorage::open(
         MpslMirroredFlash,
         storage_rng,
         KENC_SLOT_A_OFFSET,
         KENC_SLOT_B_OFFSET,
         KENC_DEK_OFFSET,
-    ));
+    );
+
+    let mpsl_p = MpslPeripherals::new(p.RTC0, p.TIMER0, p.TEMP, p.PPI_CH19, p.PPI_CH30, p.PPI_CH31);
+    let sdc_p = SdcPeripherals::new(
+        p.PPI_CH17, p.PPI_CH18, p.PPI_CH20, p.PPI_CH21, p.PPI_CH22, p.PPI_CH23, p.PPI_CH24,
+        p.PPI_CH25, p.PPI_CH26, p.PPI_CH27, p.PPI_CH28, p.PPI_CH29,
+    );
+    let usbd_peri = p.USBD;
+    let nvmc_peri = p.NVMC;
+
+    async fn start_mpsl_usb_and_ble(
+        spawner: Spawner,
+        mpsl_p: MpslPeripherals<'static>,
+        usbd_peri: embassy_nrf::Peri<'static, peripherals::USBD>,
+        nvmc_peri: embassy_nrf::Peri<'static, peripherals::NVMC>,
+        sdc_p: SdcPeripherals<'static>,
+        sdc_rng: &'static mut Rng<'static, embassy_nrf::mode::Async>,
+    ) -> Option<SoftdeviceController<'static>> {
+        // Initialize Nordic MPSL with 1 timeslot session (required for MpslFlash NVMC writes).
+        let lfclk_cfg = mpsl_raw::mpsl_clock_lfclk_cfg_t {
+            source: mpsl_raw::MPSL_CLOCK_LF_SRC_RC as u8,
+            rc_ctiv: 16,
+            rc_temp_ctiv: 2,
+            accuracy_ppm: 500,
+            skip_wait_lfclk_started: false,
+        };
+        static MPSL_SESSIONS: StaticCell<SessionMem<1>> = StaticCell::new();
+        static MPSL: StaticCell<MultiprotocolServiceLayer<'static>> = StaticCell::new();
+        let mpsl = MPSL.init(
+            MultiprotocolServiceLayer::with_timeslots(
+                mpsl_p,
+                Irqs,
+                lfclk_cfg,
+                MPSL_SESSIONS.init(SessionMem::new()),
+            )
+            .expect("MPSL init"),
+        );
+        spawner.spawn(mpsl_task(mpsl).expect("spawn mpsl_task"));
+
+        // Keep the 64 MHz HFXO crystal running permanently via MPSL so nRF52840 USBD enumerates.
+        let _hfclk = mpsl.request_hfclk().await.expect("MPSL hfclk");
+        let _ = Hfclk::wait().await;
+        core::mem::forget(_hfclk);
+
+        // Bring up USB-CDC (drains boot banner already queued in `USB_TX_RING`).
+        static VBUS: StaticCell<SoftwareVbusDetect> = StaticCell::new();
+        let vbus = VBUS.init(SoftwareVbusDetect::new(true, true));
+        let usb_driver = UsbDriver::new(usbd_peri, Irqs, &*vbus);
+        let mut usb_cfg = embassy_usb::Config::new(0x239A, 0x4405);
+        usb_cfg.manufacturer = Some("KitchenSinkLabs");
+        #[cfg(feature = "dongle")]
+        {
+            usb_cfg.product = Some("Kestrel nRF52840 Dongle");
+        }
+        #[cfg(all(feature = "techo-lite", not(feature = "dongle")))]
+        {
+            usb_cfg.product = Some("Kestrel T-Echo-Lite");
+        }
+        #[cfg(not(any(feature = "techo-lite", feature = "dongle")))]
+        {
+            usb_cfg.product = Some("Kestrel T-Echo");
+        }
+        usb_cfg.serial_number = Some("KS-NRF52840");
+        usb_cfg.max_power = 250;
+        usb_cfg.max_packet_size_0 = 64;
+
+        static CONFIG_DESC: StaticCell<[u8; 256]> = StaticCell::new();
+        static BOS_DESC: StaticCell<[u8; 256]> = StaticCell::new();
+        static CONTROL_BUF: StaticCell<[u8; 64]> = StaticCell::new();
+        static CDC_STATE: StaticCell<CdcState> = StaticCell::new();
+
+        let mut builder = UsbBuilder::new(
+            usb_driver,
+            usb_cfg,
+            CONFIG_DESC.init([0u8; 256]),
+            BOS_DESC.init([0u8; 256]),
+            &mut [],
+            CONTROL_BUF.init([0u8; 64]),
+        );
+        let cdc = CdcAcmClass::new(&mut builder, CDC_STATE.init(CdcState::new()), 64);
+        let usb = builder.build();
+        spawner.spawn(usb_task(usb).expect("spawn usb_task"));
+        spawner.spawn(usb_cdc_io_task(cdc).expect("spawn usb_cdc_io_task"));
+
+        // Hand NVMC over to MPSL timeslot-safe runtime flash flusher now that boot NVMC is done.
+        let mpsl_flash = MpslFlash::take(mpsl, nvmc_peri);
+        enable_mpsl_runtime_flash(spawner, mpsl_flash);
+
+        // Build Nordic SoftDevice Controller (BLE 5.0 Link Layer).
+        build_sdc(sdc_p, sdc_rng, mpsl)
+    }
 
     // ==================== BOARD 1: STANDALONE nRF52840 USB DONGLE (PCA10059) ====================
     #[cfg(feature = "dongle")]
@@ -805,7 +982,7 @@ async fn main(spawner: Spawner) {
             tx_timeout_ms: 1_000,
         };
 
-        let mut app = BenchApp::init_persistent(
+        let mut app = BenchApp::new_persistent_staged(
             "nrf52840-dongle",
             NodeRole::Client,
             NullSx126xBus,
@@ -815,9 +992,13 @@ async fn main(spawner: Spawner) {
             clock,
             led1_green,
             NoopDisplay,
-            storage,
+            &mut storage,
         );
+        app.finish_persistent_boot();
         app.set_ble_only_mode();
+        app.set_flash_wear_profile(FlashWearProfile::Nvmc10k);
+        let sdc =
+            start_mpsl_usb_and_ble(spawner, mpsl_p, usbd_peri, nvmc_peri, sdc_p, sdc_rng).await;
 
         let role_flags = if cfg!(feature = "ble-peripheral") {
             ROLE_FLAG_GATEWAY | ROLE_FLAG_ROUTER
@@ -899,14 +1080,25 @@ async fn main(spawner: Spawner) {
                     }
                 }
 
-                // User switch SW1 (P1.06 active-low): short = BLE beacon, hold >= 600ms = BLE beacon + status.
+                // User switch SW1 (P1.06 active-low): 5s fault wipe (`KA-56`), physical companion
+                // pairing approval (`KA-30`), or BLE beacon.
                 if user_btn.is_low() {
                     if btn_down_since.is_none() {
                         btn_down_since = Some(Instant::now());
                     }
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
-                    if held >= 35 {
+                    if held >= 5_000 && app.is_fault_mode() {
+                        let _ = app.trigger_factory_reset_recovery();
+                        rgb_flash_until = Some(Instant::now() + Duration::from_millis(500));
+                    } else if held >= 400 && app.has_pending_companion_pairing() {
+                        // KA-30: Deliberate hold (>= 400 ms) approves pairing; short tap rejects.
+                        let _ = app.confirm_companion_pairing(false);
+                        rgb_flash_until = Some(Instant::now() + Duration::from_millis(500));
+                    } else if held >= 35 && app.has_pending_companion_pairing() {
+                        let _ = app.reject_companion_pairing();
+                        rgb_flash_until = Some(Instant::now() + Duration::from_millis(250));
+                    } else if held >= 35 {
                         app.trigger_beacon();
                         rgb_flash_until = Some(Instant::now() + Duration::from_millis(250));
                     }
@@ -981,7 +1173,7 @@ async fn main(spawner: Spawner) {
             tx_timeout_ms: 8_000,
         };
 
-        let mut app = BenchApp::init_persistent(
+        let mut app = BenchApp::new_persistent_staged(
             "t-echo",
             NodeRole::Client,
             radio_bus,
@@ -991,9 +1183,13 @@ async fn main(spawner: Spawner) {
             clock,
             led,
             epd,
-            storage,
+            &mut storage,
         );
+        app.finish_persistent_boot();
+        let sdc =
+            start_mpsl_usb_and_ble(spawner, mpsl_p, usbd_peri, nvmc_peri, sdc_p, sdc_rng).await;
         app.set_ui_theme(UiTheme::Light);
+        app.set_flash_wear_profile(FlashWearProfile::Nvmc10k);
 
         let role_flags = if cfg!(feature = "ble-peripheral") {
             ROLE_FLAG_HANDHELD | ROLE_FLAG_ROUTER | ROLE_FLAG_GATEWAY
@@ -1081,7 +1277,14 @@ async fn main(spawner: Spawner) {
                     }
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
-                    if held >= 600 {
+                    if held >= 5_000 && app.is_fault_mode() {
+                        let _ = app.trigger_factory_reset_recovery();
+                    } else if held >= 400 && app.has_pending_companion_pairing() {
+                        // KA-30: Deliberate hold (>= 400 ms) approves pairing; short tap rejects.
+                        let _ = app.confirm_companion_pairing(false);
+                    } else if held >= 35 && app.has_pending_companion_pairing() {
+                        let _ = app.reject_companion_pairing();
+                    } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {
                         page = (page + 1) % 5;
@@ -1167,7 +1370,7 @@ async fn main(spawner: Spawner) {
             tx_timeout_ms: 8_000,
         };
 
-        let mut app = BenchApp::init_persistent(
+        let mut app = BenchApp::new_persistent_staged(
             "t-echo-lite",
             NodeRole::Client,
             radio_bus,
@@ -1177,9 +1380,13 @@ async fn main(spawner: Spawner) {
             clock,
             led,
             epd,
-            storage,
+            &mut storage,
         );
+        app.finish_persistent_boot();
+        let sdc =
+            start_mpsl_usb_and_ble(spawner, mpsl_p, usbd_peri, nvmc_peri, sdc_p, sdc_rng).await;
         app.set_ui_theme(UiTheme::Light);
+        app.set_flash_wear_profile(FlashWearProfile::Nvmc10k);
 
         let role_flags = if cfg!(feature = "ble-peripheral") {
             ROLE_FLAG_HANDHELD | ROLE_FLAG_ROUTER | ROLE_FLAG_GATEWAY
@@ -1265,7 +1472,14 @@ async fn main(spawner: Spawner) {
                     }
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
-                    if held >= 600 {
+                    if held >= 5_000 && app.is_fault_mode() {
+                        let _ = app.trigger_factory_reset_recovery();
+                    } else if held >= 400 && app.has_pending_companion_pairing() {
+                        // KA-30: Deliberate hold (>= 400 ms) approves pairing; short tap rejects.
+                        let _ = app.confirm_companion_pairing(false);
+                    } else if held >= 35 && app.has_pending_companion_pairing() {
+                        let _ = app.reject_companion_pairing();
+                    } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {
                         page = (page + 1) % 5;

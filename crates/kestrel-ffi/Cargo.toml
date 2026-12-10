@@ -18,3 +18,6 @@ std = []
 [dependencies]
 kestrel-core = { version = "0.1.0", path = "../kestrel-core" }
 zeroize = { version = "1.8", default-features = false }
+
+[lints]
+workspace = true

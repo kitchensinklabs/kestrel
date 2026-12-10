@@ -67,15 +67,18 @@ fn main() {
     };
     let manifest_dir = PathBuf::from(manifest_dir_str);
     let Some(meshy_dir) = locate_meshy_dir() else {
-        println!(
-            "cargo::warning=kestrel-gateway-meshy: feature `meshy-ffi` enabled but MESHY_DIR is unset or missing include/meshy/protocols.h; building pure-Rust adapter only"
+        eprintln!(
+            "kestrel-gateway-meshy: feature `meshy-ffi` was explicitly enabled, but MESHY_DIR is unset or missing include/meshy/protocols.h (KC-39 fail-loud)"
         );
-        return;
+        std::process::exit(1);
     };
 
     let cxx = env::var("CXX").unwrap_or_else(|_| "c++".to_string());
     if !has_openssl_headers(&cxx) {
-        return;
+        eprintln!(
+            "kestrel-gateway-meshy: feature `meshy-ffi` requires OpenSSL development headers (<openssl/evp.h>) accessible to `{cxx}`"
+        );
+        std::process::exit(1);
     }
 
     let Ok(out_dir_str) = env::var("OUT_DIR") else {
@@ -129,8 +132,8 @@ fn main() {
     );
 
     if !ok {
-        println!("cargo::warning=kestrel-gateway-meshy: C++17 meshy FFI shim failed to compile; building pure-Rust adapter only");
-        return;
+        eprintln!("kestrel-gateway-meshy: C++17 meshy FFI shim failed to compile under `{cxx}` (feature `meshy-ffi` cannot fall back silently)");
+        std::process::exit(1);
     }
 
     let archive = out_dir.join("libmeshy_bridge_shim.a");
@@ -145,7 +148,8 @@ fn main() {
         .status()
         .is_ok_and(|s| s.success());
     if !ar_ok {
-        return;
+        eprintln!("kestrel-gateway-meshy: failed to archive libmeshy_bridge_shim.a");
+        std::process::exit(1);
     }
 
     println!("cargo::rustc-link-search=native={}", out_dir.display());

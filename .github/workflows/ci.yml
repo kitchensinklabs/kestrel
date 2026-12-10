@@ -64,11 +64,17 @@ jobs:
           cargo check -p kestrel-ffi --no-default-features --target thumbv7em-none-eabihf
           cargo check -p kestrel-ffi --no-default-features --target riscv32imac-unknown-none-elf
           (cd firmware/kestrel-bench-app && cargo check --target thumbv7em-none-eabihf && cargo check --target thumbv8m.main-none-eabihf && cargo check --target riscv32imafc-unknown-none-elf)
-      - name: Cross-check board firmware crates (nRF52840 & ESP32-P4)
+      - name: Cross-build & enforce <=50% static stack-frame budget (nRF52840 & ESP32-P4)
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq gcc-arm-none-eabi libnewlib-arm-none-eabi libnewlib-dev
-          (cd firmware/nrf52840 && BINDGEN_EXTRA_CLANG_ARGS="-isystem /usr/include/newlib" cargo check --no-default-features --features techo && BINDGEN_EXTRA_CLANG_ARGS="-isystem /usr/include/newlib" cargo check --no-default-features --features techo-lite && BINDGEN_EXTRA_CLANG_ARGS="-isystem /usr/include/newlib" cargo check --no-default-features --features dongle && BINDGEN_EXTRA_CLANG_ARGS="-isystem /usr/include/newlib" cargo check --no-default-features --features dongle-nordic)
-          (cd firmware/esp32p4 && cargo check)
+          sudo apt-get update -qq && sudo apt-get install -y -qq gcc-arm-none-eabi libnewlib-arm-none-eabi libnewlib-dev llvm
+          for feat in techo techo-lite dongle dongle-nordic "techo,bench-dev" "techo-lite,bench-dev"; do
+            (cd firmware/nrf52840 && BINDGEN_EXTRA_CLANG_ARGS="-isystem /usr/include/newlib" cargo build --release --no-default-features --features "$feat" --config profile.release.strip=false --config profile.release.debug=1)
+            python3 tools/check_stack_frames.py --max-pct 50 firmware/nrf52840/target/thumbv7em-none-eabihf/release/kestrel-fw-nrf52840
+          done
+          (cd firmware/esp32p4 && cargo build --release)
+          python3 tools/check_stack_frames.py --max-pct 50 firmware/esp32p4/target/riscv32imafc-unknown-none-elf/release/kestrel-fw-esp32p4
+          (cd firmware/esp32p4 && cargo build --release --features bench-dev)
+          python3 tools/check_stack_frames.py --max-pct 50 firmware/esp32p4/target/riscv32imafc-unknown-none-elf/release/kestrel-fw-esp32p4
 
   license-and-advisory-gate:
     runs-on: ubuntu-latest

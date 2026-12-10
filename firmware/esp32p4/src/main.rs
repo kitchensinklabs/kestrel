@@ -43,15 +43,15 @@ use esp_storage::FlashStorage;
 fn rom_delay_ms(ms: u32) {
     Delay::new().delay_millis(ms);
 }
-use kestrel_bench_app::storage::{KencFlashStorage, RawFlash, ResilientFlashStorage, SECTOR_SIZE};
+use kestrel_bench_app::storage::{RawFlash, ResilientFlashStorage, SECTOR_SIZE};
 use kestrel_bench_app::{BenchApp, SerialConsole, StatusLed};
 use kestrel_core::routing::NodeRole;
 use kestrel_hal::{CryptoRng, MonotonicClock, RadioError, RngError, StorageError};
 use kestrel_radio_sx126x::{Sx126xBus, Sx126xHardwareConfig, Sx126xVariant, TcxoVoltage};
 
 const KENC_SLOT_A_OFFSET: u32 = 0x9000;
-const KENC_SLOT_B_OFFSET: u32 = 0xA000;
-const KENC_DEK_OFFSET: u32 = 0xB000;
+const KENC_SLOT_B_OFFSET: u32 = 0xB000;
+const KENC_DEK_OFFSET: u32 = 0xD000;
 
 struct EspRawFlash<'d>(FlashStorage<'d>);
 
@@ -547,15 +547,15 @@ fn main() -> ! {
     // MIPI-DSI VDMA scanout so the ~70 ms flash erase cannot stall DW-GDMA mid-scanline
     // and introduce a permanent horizontal pixel-stream phase offset.
     let flash = EspRawFlash(FlashStorage::new(peripherals.FLASH));
-    let storage = ResilientFlashStorage::from_open_result(KencFlashStorage::open(
+    let mut storage = ResilientFlashStorage::open(
         flash,
         EspHwRng::new(),
         KENC_SLOT_A_OFFSET,
         KENC_SLOT_B_OFFSET,
         KENC_DEK_OFFSET,
-    ));
+    );
 
-    let mut app = BenchApp::init_persistent(
+    let mut app = BenchApp::new_persistent_staged(
         "t-display-p4",
         NodeRole::Client,
         bus,
@@ -565,8 +565,9 @@ fn main() -> ! {
         clock,
         led,
         display::Rm69a10Display::disabled(),
-        storage,
+        &mut storage,
     );
+    app.finish_persistent_boot();
 
     // Start 2-lane 1000 Mbps Non-Burst MIPI-DSI AMOLED scanout after KENC flash boot completes.
     let am_display = if has_gt9895_0x5d && psram_ok {
@@ -594,7 +595,7 @@ fn main() -> ! {
 }
 
 #[inline(never)]
-fn run_event_loop<L: StatusLed>(
+fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage>(
     app_ref: &mut BenchApp<
         TDisplayP4Sx1262Bus<'static>,
         EspUartConsole<'static>,
@@ -602,7 +603,7 @@ fn run_event_loop<L: StatusLed>(
         EspClock,
         L,
         display::Rm69a10Display<'static>,
-        ResilientFlashStorage<EspRawFlash<'static>, EspHwRng>,
+        S,
     >,
     c6_link: Option<c6_sdio::EspHostedHciTransport<'static>>,
     has_gt9895_0x5d: bool,
@@ -619,6 +620,7 @@ fn run_event_loop<L: StatusLed>(
         const BRIGHTNESS_STEPS: [(u8, u8); 3] = [(100, 0xFF), (55, 0x8C), (20, 0x34)];
         let mut brightness_idx: usize = 0;
         let mut touch_was_down = false;
+        let mut fault_touch_down_since_ms: Option<u64> = None;
         let mut last_poll_ms: u64 = 0;
         let mut last_touch_poll_ms: u64 = 0;
         let mut last_touch_action_ms: u64 = 0;
@@ -681,6 +683,20 @@ fn run_event_loop<L: StatusLed>(
             if has_gt9895_0x5d && now.saturating_sub(last_touch_poll_ms) >= touch_poll_interval {
                 last_touch_poll_ms = now;
                 if let Some((tx, ty)) = app_ref.bus_mut().xl9535.poll_gt9895_touch() {
+                    // KC-10 (`KA-56`): On ESP32-P4, holding anywhere on the AMOLED touchscreen
+                    // continuously for >= 5 s while in FAULT mode triggers KENC factory reset.
+                    if app_ref.is_fault_mode() {
+                        match fault_touch_down_since_ms {
+                            None => fault_touch_down_since_ms = Some(now),
+                            Some(t0) if now.saturating_sub(t0) >= 5_000 => {
+                                fault_touch_down_since_ms = None;
+                                let _ = app_ref.trigger_factory_reset_recovery();
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        fault_touch_down_since_ms = None;
+                    }
                     let debounce_ms = if kb_open { 65 } else { 260 };
                     if !touch_was_down && now.saturating_sub(last_touch_action_ms) >= debounce_ms {
                         last_touch_action_ms = now;
@@ -688,7 +704,13 @@ fn run_event_loop<L: StatusLed>(
                             display::hit_test_touch(tx, ty, app_ref.ui_page(), kb_open, kb_layer)
                         {
                             match action {
-                                display::TouchAction::Beacon => app_ref.trigger_beacon(),
+                                display::TouchAction::Beacon => {
+                                    if app_ref.has_pending_companion_pairing() {
+                                        let _ = app_ref.reject_companion_pairing();
+                                    } else {
+                                        app_ref.trigger_beacon();
+                                    }
+                                }
                                 display::TouchAction::ActionButton => {
                                     app_ref.trigger_action_button(
                                         "P4 AMOLED touch ping!",
@@ -896,6 +918,7 @@ fn run_event_loop<L: StatusLed>(
                         }
                     }
                     bksp_held_since_ms = None;
+                    fault_touch_down_since_ms = None;
                     touch_was_down = false;
                 }
             }

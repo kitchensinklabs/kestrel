@@ -292,19 +292,19 @@ fn ka04_relay_forwards_reliable_dm_retries_and_fallback_flood() {
 
     let mut retry = [0u8; 255];
     let rt2 = s
-        .poll_reliable_dm_retry(20_000, &mut retry)
+        .poll_reliable_dm_retry(30_000, &mut retry)
         .expect("attempt 2 due");
-    let a2 = rx(&mut r, &retry[..rt2.frame_len], 20_300);
+    let a2 = rx(&mut r, &retry[..rt2.frame_len], 30_300);
     assert!(
         !a2.relay.is_empty(),
         "attempt 2 must be relayed after cooldown"
     );
 
     let rt3 = s
-        .poll_reliable_dm_retry(40_000, &mut retry)
+        .poll_reliable_dm_retry(60_000, &mut retry)
         .expect("attempt 3 fallback due");
     assert!(rt3.is_fallback_flood);
-    let a3 = rx(&mut r, &retry[..rt3.frame_len], 40_300);
+    let a3 = rx(&mut r, &retry[..rt3.frame_len], 60_300);
     assert!(
         !a3.relay.is_empty(),
         "attempt 3 FALLBACK_FLOOD must be relayed"
@@ -415,9 +415,9 @@ fn ka06_lost_ack_repaired_via_throttled_reack_without_redelivery() {
     // Sender retransmits after hop-scaled interval; receiver emits throttled re-ACK without redelivering.
     let mut retry = [0u8; 255];
     let rt = a
-        .poll_reliable_dm_retry(12_000, &mut retry)
+        .poll_reliable_dm_retry(22_000, &mut retry)
         .expect("retry due");
-    let second = rx(&mut b, &retry[..rt.frame_len], 12_100);
+    let second = rx(&mut b, &retry[..rt.frame_len], 22_100);
     assert_eq!(
         second.event,
         RxEvent::Dropped(DropReason::Replay),
@@ -813,9 +813,24 @@ fn ka36_ka38_forged_relay_id_on_ack_cannot_poison_next_hop() {
     let n2 = sess_b
         .build_ack_receipt(1, 2, 1, 2, 0, 0, 1, &mut ack)
         .unwrap();
+    // A 0-hop ACK (hop_limit == hop_start) with rewritten relay_id must NOT poison next_hop!
     ack[4..6].copy_from_slice(&r_handle.to_le_bytes());
-    let rep2 = rx(&mut victim, &ack[..n2], 2_000);
-    assert!(matches!(rep2.event, RxEvent::AckVerified(_)));
+    let rep2_direct = rx(&mut victim, &ack[..n2], 1_800);
+    assert!(matches!(rep2_direct.event, RxEvent::AckVerified(_)));
+    assert_eq!(
+        victim.next_hop_for(b_nid, 1_800),
+        None,
+        "0-hop ACK with rewritten relay_id must not learn next_hop"
+    );
+
+    // Genuine 1-hop relayed ACK (hop_limit decremented from 1 -> 0) DOES learn R's handle!
+    let n3 = sess_b
+        .build_ack_receipt(1, 3, 1, 3, 0, 0, 1, &mut ack)
+        .unwrap();
+    ack[0] &= 0xF0; // hop_limit decremented from 1 -> 0 by relay R (byte 0 low nibble)
+    ack[4..6].copy_from_slice(&r_handle.to_le_bytes());
+    let rep3 = rx(&mut victim, &ack[..n3], 2_000);
+    assert!(matches!(rep3.event, RxEvent::AckVerified(_)));
     assert_eq!(victim.next_hop_for(b_nid, 2_000), Some(r_handle));
 }
 
@@ -889,4 +904,1210 @@ fn ka32_ka53_ble_512_mtu_no_lora_duty_and_security_counters() {
         stale_ev,
         RxEvent::Dropped(DropReason::Replay | DropReason::StaleBeacon)
     ));
+}
+
+/// KC-02: Pending responder DM session survives > 120 s (e.g. 300 s) without expiring and
+/// promotes cleanly on the initiator's first authenticated DM, recording `take_promoted_dm_peer`.
+#[test]
+fn kc02_kc06_pending_responder_session_survives_300s_and_promotes() {
+    let a_id = make_id("kc02-a");
+    let b_id = make_id("kc02-b");
+    let mut a = mk_node("kc02-a", NodeRole::Client);
+    let mut b = mk_node("kc02-b", NodeRole::Client);
+    pin(&mut a, &b_id);
+    pin(&mut b, &a_id);
+    let (sa1, sb1) = handshake(&a_id, &b_id, "kc02-old");
+    a.install_dm_session_at(*b_id.node_id(), sa1, 1_000)
+        .unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb1, 1_000)
+        .unwrap();
+
+    // A re-handshakes; B installs the new session as pending while keeping old active.
+    let (sa2, sb2) = handshake(&a_id, &b_id, "kc02-new");
+    a.install_dm_session_at(*b_id.node_id(), sa2, 2_000)
+        .unwrap();
+    b.install_pending_dm_session(*a_id.node_id(), sb2, 2_000)
+        .unwrap();
+    assert!(b.has_pending_dm_session(a_id.node_id()));
+
+    // Advance 300 s (> old 120 s cliff) with ticks.
+    b.tick(302_000);
+    assert!(
+        b.has_pending_dm_session(a_id.node_id()),
+        "verified pending responder session must not expire at 120 s"
+    );
+
+    // First DM under new session at t=302_000 ms must decrypt, promote, and emit ACK.
+    let mut f = [0u8; 255];
+    let n = a
+        .send_dm_directed(
+            *b_id.node_id(),
+            &text_cbor("slow-first-dm"),
+            3,
+            true,
+            false,
+            None,
+            302_000,
+            false,
+            &mut f,
+        )
+        .unwrap();
+    let r = rx(&mut b, &f[..n], 302_200);
+    assert!(matches!(r.event, RxEvent::DmDelivered { .. }));
+    assert!(!r.ack.is_empty(), "promoted session must emit ACK");
+    assert!(!b.has_pending_dm_session(a_id.node_id()));
+    assert_eq!(b.take_promoted_dm_peer(), Some(*a_id.node_id()));
+}
+
+/// KC-04: Verified ACK resets route failure count, and `poll_reliable_dm_exhausted` fires ONCE
+/// per truly unacknowledged DM strictly after attempt #3's ACK window expires.
+#[test]
+fn kc04_ack_resets_route_failures_and_exhaustion_waits_for_attempt3_ack() {
+    let a_id = make_id("kc04-a");
+    let b_id = make_id("kc04-b");
+    let mut a = mk_node("kc04-a", NodeRole::Client);
+    let mut b = mk_node("kc04-b", NodeRole::Client);
+    let mut r = mk_node("kc04-r", NodeRole::Client);
+    pin(&mut a, &b_id);
+    pin(&mut b, &a_id);
+    let mut bb = [0u8; 255];
+    let bn = r.send_beacon(&[], 0, false, &mut bb).unwrap();
+    let _ = rx(&mut a, &bb[..bn], 500);
+    let (sa, sb) = handshake(&a_id, &b_id, "kc04");
+    a.install_dm_session_at(*b_id.node_id(), sa, 1_000).unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb, 1_000).unwrap();
+
+    // Learn route via ACK from B relayed through R.
+    let mut f = [0u8; 255];
+    let n1 = a
+        .send_dm_directed(
+            *b_id.node_id(),
+            &text_cbor("m1"),
+            3,
+            true,
+            false,
+            None,
+            2_000,
+            false,
+            &mut f,
+        )
+        .unwrap();
+    let f1r = rx(&mut r, &f[..n1], 2_200);
+    let d1 = rx(&mut b, &f1r.relay, 2_500);
+    let ar = rx(&mut r, &d1.ack, 2_800);
+    let _ = rx(&mut a, &ar.relay, 3_000);
+    assert!(a.next_hop_for(*b_id.node_id(), 3_100).is_some());
+
+    // DM 2 suffers 1 slow retry (attempt 2), then its ACK arrives -> route failure count MUST reset!
+    let n2 = a
+        .send_dm_directed(
+            *b_id.node_id(),
+            &text_cbor("m2"),
+            3,
+            true,
+            false,
+            None,
+            10_000,
+            false,
+            &mut f,
+        )
+        .unwrap();
+    let mut rt = [0u8; 255];
+    let r2 = a.poll_reliable_dm_retry(30_000, &mut rt).unwrap();
+    assert_eq!(r2.attempt, 2);
+    assert!(!r2.is_fallback_flood);
+    let f2r = rx(&mut r, &f[..n2], 30_500);
+    let d2 = rx(&mut b, &f2r.relay, 31_000);
+    let ar2 = rx(&mut r, &d2.ack, 31_500);
+    assert!(matches!(
+        rx(&mut a, &ar2.relay, 32_000).event,
+        RxEvent::AckVerified(_)
+    ));
+
+    // DM 3 suffers 1 slow retry: attempt 2 MUST still be directed (not fallback flood!),
+    // and attempt 3's late ACK cancels exhaustion cleanly.
+    let n3 = a
+        .send_dm_directed(
+            *b_id.node_id(),
+            &text_cbor("m3"),
+            3,
+            true,
+            false,
+            None,
+            40_000,
+            false,
+            &mut f,
+        )
+        .unwrap();
+    let r3_2 = a.poll_reliable_dm_retry(60_000, &mut rt).unwrap();
+    assert_eq!(r3_2.attempt, 2);
+    assert!(
+        !r3_2.is_fallback_flood,
+        "verified ACK on DM 2 must reset route failure count"
+    );
+    let r3_3 = a.poll_reliable_dm_retry(90_000, &mut rt).unwrap();
+    assert_eq!(r3_3.attempt, 3);
+    assert!(r3_3.is_fallback_flood);
+    // Immediately after attempt 3 emission, exhaustion MUST NOT fire yet!
+    assert_eq!(a.poll_reliable_dm_exhausted(95_000), None);
+    // Late ACK arrives at 100_000 ms -> cancels exhaustion completely!
+    let f3r = rx(&mut r, &f[..n3], 97_000);
+    let d3 = rx(&mut b, &f3r.relay, 98_000);
+    let ar3 = rx(&mut r, &d3.ack, 99_000);
+    assert!(matches!(
+        rx(&mut a, &ar3.relay, 100_000).event,
+        RxEvent::AckVerified(_)
+    ));
+    assert_eq!(a.poll_reliable_dm_exhausted(200_000), None);
+}
+
+/// KC-07 & KA-37: Relay ignores downstream lower-hop echo as retry, never cancels propagating
+/// queued relay on `hop_limit == 0`, and upgrades low-hop eclipse copy when higher-hop arrives.
+#[test]
+fn kc07_ka37_relay_echo_and_hop_upgrade_invariants() {
+    let mut s = mk_node("kc07-s", NodeRole::Client);
+    let mut r1 = mk_node("kc07-r1", NodeRole::Client);
+    let mut r2 = mk_node("kc07-r2", NodeRole::Client);
+    let d_id = make_id("kc07-d");
+    let (sa, _) = handshake(&make_id("kc07-s"), &d_id, "kc07");
+    s.install_dm_session(*d_id.node_id(), sa).unwrap();
+
+    let mut f = [0u8; 255];
+    let n = s
+        .send_dm_directed(
+            *d_id.node_id(),
+            &text_cbor("echo-test"),
+            3,
+            true,
+            false,
+            None,
+            1_000,
+            false,
+            &mut f,
+        )
+        .unwrap();
+    let at_r1 = rx(&mut r1, &f[..n], 1_100);
+    assert!(!at_r1.relay.is_empty(), "R1 relays attempt 1");
+    let at_r2 = rx(&mut r2, &at_r1.relay, 2_000);
+    assert!(!at_r2.relay.is_empty(), "R2 relays attempt 1");
+    // R1 overhears R2's rebroadcast 3 seconds later (hop_limit=1 < first seen 3): MUST NOT re-relay!
+    let echo_at_r1 = rx(&mut r1, &at_r2.relay, 5_000);
+    assert!(
+        echo_at_r1.relay.is_empty(),
+        "R1 must never re-relay downstream neighbor R2's lower-hop echo"
+    );
+
+    // KC-07: Overheard hop_limit=0 frame MUST NOT cancel queued relay with hop_limit=1.
+    let mut hop0_echo = at_r2.relay.clone();
+    hop0_echo[0] &= 0xF0; // hop_limit = 0
+    hop0_echo[4..6].copy_from_slice(&0xBEEFu16.to_le_bytes());
+    assert!(
+        !kestrel_core::routing::RelaySeenRing::<1>::should_cancel_queued_relay(
+            &at_r2.relay,
+            &hop0_echo,
+            NodeRole::Client
+        ),
+        "hop_limit=0 echo must not cancel a queued hop_limit>0 relay"
+    );
+
+    // KA-37: Low-hop-limit (1) copy followed by genuine hop_limit=3 copy MUST upgrade and relay.
+    let mut low_hop = f[..n].to_vec();
+    low_hop[0] = (low_hop[0] & 0xF0) | 1;
+    let mut r3 = mk_node("kc07-r3", NodeRole::Client);
+    let lo = rx(&mut r3, &low_hop, 10_000);
+    assert!(!lo.relay.is_empty(), "low-hop copy relays initially");
+    let hi = rx(&mut r3, &f[..n], 10_200);
+    assert!(
+        !hi.relay.is_empty(),
+        "genuine higher hop_limit copy must upgrade past low-hop eclipse copy"
+    );
+}
+
+/// KC-05: Mid-chain `SenderKeyDist` carries consistent `epoch_root` so sender reboot stays
+/// decryptable, AND post-reboot SKD issued before the sender's first group frame eagerly
+/// advances the sender's chain to the new boot epoch instead of leaking the old epoch's key.
+#[test]
+fn kc05_skd_mid_chain_and_post_reboot_stay_synchronized() {
+    let a_id = make_id("kc05-a");
+    let b_id = make_id("kc05-b");
+    let mut store_a = MemStore::default();
+    let mut store_b = MemStore::default();
+    let mut a = KestrelNode::<16, 8, 2>::new(make_id("kc05-a"), NodeRole::Client, 1, 1000).unwrap();
+    let mut b = KestrelNode::<16, 8, 2>::new(make_id("kc05-b"), NodeRole::Client, 1, 1000).unwrap();
+    pin(&mut a, &b_id);
+    pin(&mut b, &a_id);
+    let (sa, sb) = handshake(&a_id, &b_id, "kc05-1");
+    a.install_dm_session_at(*b_id.node_id(), sa, 1_000).unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb, 1_000).unwrap();
+
+    let gid = [0xC5u8; 32];
+    let mut ga = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    ga.allow_member(*a_id.node_id()).unwrap();
+    ga.allow_member(*b_id.node_id()).unwrap();
+    ga.set_sender_chain(*a_id.node_id(), [0x11u8; 32]).unwrap();
+    a.install_group(ga).unwrap();
+
+    let mut gb = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    gb.allow_member(*a_id.node_id()).unwrap();
+    gb.allow_member(*b_id.node_id()).unwrap();
+    b.install_group(gb).unwrap();
+
+    // Part A: Sender sends 5 group messages BEFORE sending mid-chain SKD to B.
+    let mut f = [0u8; 255];
+    for i in 0..5u32 {
+        let _ = a
+            .send_group(0, &text_cbor(&format!("pre-{i}")), 3, false, &mut f)
+            .unwrap();
+    }
+    let skd_len = a
+        .build_sender_key_dist_dm(0, *b_id.node_id(), 3, true, false, 2_000, &mut f)
+        .unwrap();
+    assert!(matches!(
+        rx(&mut b, &f[..skd_len], 2_100).event,
+        RxEvent::SenderKeyInstalled { .. }
+    ));
+    // Message #6 decrypts immediately.
+    let n6 = a
+        .send_group(0, &text_cbor("msg-6"), 3, false, &mut f)
+        .unwrap();
+    assert!(matches!(
+        rx(&mut b, &f[..n6], 2_200).event,
+        RxEvent::GroupDelivered { .. }
+    ));
+
+    // Persist A & B, then reboot A to epoch 2!
+    a.save_groups(&mut store_a).unwrap();
+    b.save_groups(&mut store_b).unwrap();
+    let mut a2 =
+        KestrelNode::<16, 8, 2>::new(make_id("kc05-a"), NodeRole::Client, 2, 1000).unwrap();
+    pin(&mut a2, &b_id);
+    a2.load_groups(&store_a).unwrap();
+
+    // Part B: Even if A2 issues a fresh SKD BEFORE sending any epoch-2 group frame,
+    // A2's chain was eagerly advanced to epoch 2 with matching epoch_root!
+    let (sa2, sb2) = handshake(&a_id, &b_id, "kc05-2");
+    a2.install_dm_session_at(*b_id.node_id(), sa2, 5_000)
+        .unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb2, 5_000)
+        .unwrap();
+    let post_reboot_skd_len = a2
+        .build_sender_key_dist_dm(0, *b_id.node_id(), 3, true, false, 5_100, &mut f)
+        .unwrap();
+    assert!(matches!(
+        rx(&mut b, &f[..post_reboot_skd_len], 5_200).event,
+        RxEvent::SenderKeyInstalled {
+            sender_epoch: 2,
+            ..
+        }
+    ));
+
+    // All 5 post-reboot epoch-2 group frames MUST decrypt cleanly at B!
+    for i in 0..5u32 {
+        let n = a2
+            .send_group(0, &text_cbor(&format!("ep2-{i}")), 3, false, &mut f)
+            .unwrap();
+        assert!(
+            matches!(
+                rx(&mut b, &f[..n], 6_000 + u64::from(i) * 100).event,
+                RxEvent::GroupDelivered { .. }
+            ),
+            "post-reboot epoch-2 frame {i} must decrypt at B"
+        );
+    }
+}
+
+/// KA-22, KA-26, KC-18: Mode B persists per-group `sym_replay` (rejecting post-reboot replay)
+/// AND persists a reserved-ahead TX ceiling so an epoch reset cannot reuse keystream even when
+/// `save_groups` was only called before sends.
+#[test]
+fn ka22_ka26_kc18_mode_b_persists_replay_and_reserved_tx_ceiling() {
+    let a_id = make_id("mb-a");
+    let b_id = make_id("mb-b");
+    let mut store_a = MemStore::default();
+    let mut store_b = MemStore::default();
+    let mut a = KestrelNode::<16, 8, 2>::new(make_id("mb-a"), NodeRole::Client, 1, 1000).unwrap();
+    let mut b = KestrelNode::<16, 8, 2>::new(make_id("mb-b"), NodeRole::Client, 1, 1000).unwrap();
+    pin(&mut a, &b_id);
+    pin(&mut b, &a_id);
+
+    let gid = [0xB2u8; 32];
+    let sec = [0x99u8; 32];
+    a.install_group(GroupChannel::<16>::new(gid, GroupMode::SymmetricGroup, Some(sec)).unwrap())
+        .unwrap();
+    b.install_group(GroupChannel::<16>::new(gid, GroupMode::SymmetricGroup, Some(sec)).unwrap())
+        .unwrap();
+
+    // Save A's groups BEFORE sending -> persists reserved-ahead TX ceiling.
+    a.save_groups(&mut store_a).unwrap();
+    let mut f = [0u8; 255];
+    let n = a
+        .send_group(0, &text_cbor("open the gate"), 3, false, &mut f)
+        .unwrap();
+    assert!(matches!(
+        rx(&mut b, &f[..n], 1_000).event,
+        RxEvent::GroupDelivered {
+            individually_signed: false,
+            ..
+        }
+    ));
+
+    // Persist B's groups & replay table, reboot B, and replay the captured Mode B frame -> REJECTED!
+    b.save_groups(&mut store_b).unwrap();
+    b.save_replay_table(&mut store_b).unwrap();
+    let mut b2 = KestrelNode::<16, 8, 2>::new(make_id("mb-b"), NodeRole::Client, 2, 1000).unwrap();
+    pin(&mut b2, &a_id);
+    b2.load_groups(&store_b).unwrap();
+    b2.load_replay_table(&mut store_b).unwrap();
+    assert_eq!(
+        rx(&mut b2, &f[..n], 2_000).event,
+        RxEvent::Dropped(DropReason::Replay),
+        "Mode B frame replayed after receiver reboot MUST be rejected"
+    );
+
+    // Reboot A with epoch reset back to 1 -> MUST refuse to send (no keystream reuse!).
+    let mut a_reset =
+        KestrelNode::<16, 8, 2>::new(make_id("mb-a"), NodeRole::Client, 1, 1000).unwrap();
+    a_reset.load_groups(&store_a).unwrap();
+    let mut f2 = [0u8; 255];
+    assert!(
+        a_reset
+            .send_group(0, &text_cbor("reused-nonce"), 3, false, &mut f2)
+            .is_err(),
+        "Mode B epoch reset must fail closed against reserved-ahead TX ceiling"
+    );
+}
+
+/// KC-01 / KA-12: Throwaway stranger handshakes cannot evict a live unpinned DM session that has
+/// exchanged real DM traffic.
+#[test]
+fn kc01_stranger_handshakes_cannot_evict_live_unpinned_dm_session() {
+    let a_id = make_id("kc01-a");
+    let b_id = make_id("kc01-b");
+    let mut a = mk_node("kc01-a", NodeRole::Client);
+    let mut b = mk_node("kc01-b", NodeRole::Client);
+    // Unpinned peers (default device state).
+    let (sa, sb) = handshake(&a_id, &b_id, "kc01-live");
+    a.install_dm_session_at(*b_id.node_id(), sa, 1_000).unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb, 1_000).unwrap();
+
+    // Exchange 1 real DM so B marks A's unpinned session as actively used (`exchanged_dm = true`).
+    let mut f = [0u8; 255];
+    let n1 = a
+        .send_dm_directed(
+            *b_id.node_id(),
+            &text_cbor("live-1"),
+            3,
+            true,
+            false,
+            None,
+            2_000,
+            false,
+            &mut f,
+        )
+        .unwrap();
+    assert!(matches!(
+        rx(&mut b, &f[..n1], 2_100).event,
+        RxEvent::DmDelivered { .. }
+    ));
+
+    // 10 throwaway strangers install unpinned sessions without exchanging DMs.
+    for i in 0..10u32 {
+        let s_id = make_id(&format!("kc01-stranger-{i}"));
+        let (_, s_resp) = handshake(&s_id, &b_id, &format!("kc01-s-{i}"));
+        let _ = b.install_dm_session_at(*s_id.node_id(), s_resp, 3_000 + u64::from(i) * 500);
+    }
+
+    // A's live unpinned session MUST STILL BE ALIVE at B!
+    assert!(
+        b.has_dm_session(a_id.node_id()),
+        "live unpinned DM session must survive stranger handshake flood"
+    );
+    let n2 = a
+        .send_dm_directed(
+            *b_id.node_id(),
+            &text_cbor("live-2"),
+            3,
+            true,
+            false,
+            None,
+            11_000,
+            false,
+            &mut f,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            rx(&mut b, &f[..n2], 11_100).event,
+            RxEvent::DmDelivered { .. }
+        ),
+        "live unpinned peer's next DM must deliver after 10 stranger handshakes"
+    );
+}
+
+/// KA-36: Rewriting `hop_limit := hop_start` and `relay_id := handle(B)` on a relayed ACK, OR
+/// rewriting `hop_limit := hop_start` on a relayed multi-hop beacon, cannot poison `NextHopTable`.
+#[test]
+fn ka36_rewritten_ack_and_multihop_beacon_cannot_poison_next_hop() {
+    let a_id = make_id("ka36r-a");
+    let b_id = make_id("ka36r-b");
+    let mut a = mk_node("ka36r-a", NodeRole::Client);
+    let mut b = mk_node("ka36r-b", NodeRole::Client);
+    let mut r = mk_node("ka36r-r", NodeRole::Client);
+    pin(&mut a, &b_id);
+    pin(&mut b, &a_id);
+    let (sa, sb) = handshake(&a_id, &b_id, "ka36r");
+    a.install_dm_session_at(*b_id.node_id(), sa, 1_000).unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb, 1_000).unwrap();
+
+    // Attacker takes a multi-hop beacon from B (`hop_start=3`), forges `hop_limit=3`, feeds to A.
+    let mut bbuf = [0u8; 255];
+    let bn = b.send_beacon(&[], 3, false, &mut bbuf).unwrap();
+    let _ = rx(&mut a, &bbuf[..bn], 1_500);
+
+    // Send DM A -> R -> B, get ACK from B, tamper ACK with hop_limit:=hop_start and relay_id:=handle(B).
+    let mut f = [0u8; 255];
+    let n = a
+        .send_dm_directed(
+            *b_id.node_id(),
+            &text_cbor("probe"),
+            3,
+            true,
+            false,
+            None,
+            2_000,
+            false,
+            &mut f,
+        )
+        .unwrap();
+    let fr = rx(&mut r, &f[..n], 2_100);
+    let bd = rx(&mut b, &fr.relay, 2_200);
+    let mut tampered_ack = bd.ack.clone();
+    let hop_start = tampered_ack[7] & 0x07;
+    tampered_ack[0] = (tampered_ack[0] & 0xF0) | hop_start;
+    let b_handle = node_handle(b_id.node_id());
+    tampered_ack[4..6].copy_from_slice(&b_handle.to_le_bytes());
+
+    let at_a = rx(&mut a, &tampered_ack, 2_300);
+    assert!(matches!(at_a.event, RxEvent::AckVerified(_)));
+    assert_eq!(
+        a.next_hop_for(*b_id.node_id(), 2_400),
+        None,
+        "rewritten ACK with hop_limit=hop_start and relay_id=handle(B) must NEVER poison next_hop"
+    );
+}
+
+/// KA-25: Burst of 60 brand-new Sybil beacons in 6 s is strictly bounded in both keystore
+/// admission (<= 8) and onward relaying (<= 4).
+#[test]
+fn ka25_sybil_beacon_burst_is_admission_and_relay_rate_limited() {
+    let mut victim = mk_node("ka25r-v", NodeRole::Client);
+    let mut admitted = 0usize;
+    let mut relayed = 0usize;
+    let mut f = [0u8; 255];
+    for i in 0..60u32 {
+        let mut sybil = mk_node(&format!("ka25r-syb-{i}"), NodeRole::Client);
+        let n = sybil.send_beacon(&[], 3, false, &mut f).unwrap();
+        let rep = rx(&mut victim, &f[..n], 1_000 + u64::from(i) * 100);
+        if matches!(rep.event, RxEvent::BeaconAccepted { .. }) {
+            admitted += 1;
+        }
+        if !rep.relay.is_empty() {
+            relayed += 1;
+        }
+    }
+    assert!(
+        admitted <= 8,
+        "Sybil admission must be bounded (got {admitted})"
+    );
+    assert!(
+        relayed <= 4,
+        "first-seen Sybil beacon relay must be bounded (got {relayed})"
+    );
+}
+
+/// KC-12: `set_duty_cycle_limit` preserves accumulated hourly TX airtime across region re-apply.
+#[test]
+fn kc12_set_duty_cycle_limit_preserves_accumulated_airtime() {
+    let mut n = KestrelNode::<16, 8, 2>::new(make_id("kc12-n"), NodeRole::Client, 1, 10).unwrap();
+    let mut f = [0u8; 255];
+    let mut sent = 0usize;
+    for _ in 0..100 {
+        if n.send_beacon(&[], 0, false, &mut f).is_ok() {
+            sent += 1;
+        }
+    }
+    assert!(sent > 0 && sent < 100, "1% duty budget must saturate");
+    let used_before = n.duty_cycle().total_tx_ms();
+    assert!(used_before > 30_000);
+    // Re-applying 1% limit MUST NOT reset accumulated hourly airtime!
+    n.set_duty_cycle_limit(10);
+    assert_eq!(
+        n.duty_cycle().total_tx_ms(),
+        used_before,
+        "set_duty_cycle_limit must preserve accumulated rolling-hour airtime"
+    );
+    assert!(
+        n.send_beacon(&[], 0, false, &mut f).is_err(),
+        "repeated region set must not grant a fresh hourly budget"
+    );
+}
+
+/// KA-51 / KC-19: Guard `KestrelNode` static RAM working-set size against RFC-0001 budgets.
+#[test]
+fn ka51_kc19_node_ram_footprint_within_rfc0001_budget() {
+    let compact = core::mem::size_of::<KestrelNode<16, 8, 2>>();
+    let extended = core::mem::size_of::<KestrelNode<64, 16, 4>>();
+    eprintln!("KestrelNode<16,8,2> = {compact} B, KestrelNode<64,16,4> = {extended} B");
+    assert!(
+        compact <= 32 * 1024,
+        "KestrelNode<16,8,2> = {compact} B exceeds 32 KiB compact MCU budget"
+    );
+    assert!(
+        extended <= 88 * 1024,
+        "KestrelNode<64,16,4> = {extended} B exceeds 88 KiB extended router budget"
+    );
+}
+
+/// KC-43, KC-48, KC-06: Per-slot compact `PendingDmSession` eliminates cross-peer pending
+/// eviction, idle reaper preserves fresh pending sessions, and reboot-epoch Msg1 promotes at once.
+#[test]
+fn kc43_kc48_kc06_per_slot_pending_reaper_and_reboot_promotion() {
+    let b_id = make_id("kc43-b");
+    let a_id = make_id("kc43-a");
+    let mut b = mk_node("kc43-b", NodeRole::Client);
+    pin(&mut b, &a_id);
+    let (_sa1, sb1) = handshake(&a_id, &b_id, "kc43-1");
+    b.install_responder_dm_session(*a_id.node_id(), 1, sb1, 1_000)
+        .unwrap();
+
+    // Friend A re-handshakes at same epoch -> stored in A's dedicated per-slot `pending`.
+    let (mut sa2, sb2) = handshake(&a_id, &b_id, "kc43-2");
+    assert!(
+        !b.install_responder_dm_session(*a_id.node_id(), 1, sb2, 2_000)
+            .unwrap(),
+        "same-epoch Msg1 must stay pending"
+    );
+    assert!(b.has_pending_dm_session(a_id.node_id()));
+
+    // Four other peers open sessions AND each sends a re-handshake Msg1 (`KC-43`).
+    for i in 0..4u8 {
+        let p_id = make_id(&format!("kc43-p{i}"));
+        let (_, pb1) = handshake(&p_id, &b_id, &format!("kc43-p{i}-1"));
+        b.install_responder_dm_session(*p_id.node_id(), 1, pb1, 3_000 + u64::from(i) * 100)
+            .unwrap();
+        let (_, pb2) = handshake(&p_id, &b_id, &format!("kc43-p{i}-2"));
+        b.install_responder_dm_session(*p_id.node_id(), 1, pb2, 4_000 + u64::from(i) * 100)
+            .unwrap();
+    }
+    assert!(
+        b.has_pending_dm_session(a_id.node_id()),
+        "KC-43: other peers' Msg1s must NEVER evict friend A's dedicated pending session"
+    );
+    let mut dm = [0u8; 255];
+    let n = sa2
+        .encrypt_dm(1, 10, &text_cbor("hi"), 3, true, false, None, &mut dm)
+        .unwrap();
+    assert!(matches!(
+        rx(&mut b, &dm[..n], 5_000).event,
+        RxEvent::DmDelivered { .. }
+    ));
+
+    // KC-06: Peer A reboots (epoch 2 > peer_hs_epoch 1) -> promotes IMMEDIATELY!
+    let (_sa3, sb3) = handshake(&a_id, &b_id, "kc43-3");
+    assert!(
+        b.install_responder_dm_session(*a_id.node_id(), 2, sb3, 6_000)
+            .unwrap(),
+        "KC-06: strictly higher peer epoch must promote immediately so responder DMs/SKDs use new session"
+    );
+    assert!(!b.has_pending_dm_session(a_id.node_id()));
+
+    // KC-48: Unpinned old session idle 50 min, re-paired at 50 min, then ticked at 65 min
+    // (> 1 h since old session, only 15 min since pending) -> pending MUST be promoted, not reaped!
+    let c_id = make_id("kc48-c");
+    let (_, cb1) = handshake(&c_id, &b_id, "kc48-1");
+    b.install_responder_dm_session(*c_id.node_id(), 1, cb1, 10_000)
+        .unwrap();
+    let (mut ca2, cb2) = handshake(&c_id, &b_id, "kc48-2");
+    b.install_responder_dm_session(*c_id.node_id(), 1, cb2, 10_000 + 50 * 60_000)
+        .unwrap();
+    b.tick(10_000 + 65 * 60_000);
+    assert!(
+        b.has_dm_session(c_id.node_id()),
+        "KC-48: idle reaper must promote fresh pending session instead of deleting it"
+    );
+    let n2 = ca2
+        .encrypt_dm(
+            1,
+            20,
+            &text_cbor("after-reap"),
+            3,
+            true,
+            false,
+            None,
+            &mut dm,
+        )
+        .unwrap();
+    assert!(matches!(
+        rx(&mut b, &dm[..n2], 10_000 + 65 * 60_000 + 1_000).event,
+        RxEvent::DmDelivered { .. }
+    ));
+}
+
+/// KC-44 & KC-49: Six unsolicited chatty strangers cannot lock out unpinned newcomers, and a
+/// calmly-paired friend within the 2-minute fresh-pair grace survives a rapid stranger burst.
+#[test]
+fn kc44_kc49_session_table_prevents_stranger_lockout_and_fresh_pair_eviction() {
+    let b_id = make_id("kc44-b");
+    let mut b = mk_node("kc44-b", NodeRole::Client);
+
+    // KC-49: Friend paired at t=1 s, no DM yet; 8 strangers burst at t=31..45 s -> friend survives!
+    let f_id = make_id("kc49-friend");
+    let (mut fa, fb) = handshake(&f_id, &b_id, "kc49-f");
+    b.install_dm_session_at(*f_id.node_id(), fb, 1_000).unwrap();
+    for i in 0..8u64 {
+        let s_id = make_id(&format!("kc49-s{i}"));
+        let (_, sb) = handshake(&s_id, &b_id, &format!("kc49-s{i}"));
+        let _ = b.install_dm_session_at(*s_id.node_id(), sb, 31_000 + i * 2_000);
+    }
+    assert!(
+        b.has_dm_session(f_id.node_id()),
+        "KC-49: calmly-paired friend must survive burst of throwaway stranger handshakes"
+    );
+    let mut dm = [0u8; 255];
+    let n = fa
+        .encrypt_dm(1, 1, &text_cbor("first"), 3, true, false, None, &mut dm)
+        .unwrap();
+    assert!(matches!(
+        rx(&mut b, &dm[..n], 60_000).event,
+        RxEvent::DmDelivered { .. }
+    ));
+
+    // KC-44: 6 unsolicited strangers pair & each send 1 inbound DM every 9 min -> 14 unpinned
+    // newcomers MUST STILL be accepted (zero lockout!).
+    let mut b2 = mk_node("kc44-b2", NodeRole::Client);
+    let b2_full = make_id("kc44-b2");
+    let mut strangers = Vec::new();
+    for i in 0..6u64 {
+        let s_id = make_id(&format!("kc44-s{i}"));
+        let (mut sa, sb) = handshake(&s_id, &b2_full, &format!("kc44-s{i}"));
+        b2.install_dm_session_at(*s_id.node_id(), sb, 1_000 + i * 1_000)
+            .unwrap();
+        let n = sa
+            .encrypt_dm(1, 1, &text_cbor("warm"), 3, false, false, None, &mut dm)
+            .unwrap();
+        assert!(matches!(
+            rx(&mut b2, &dm[..n], 2_000 + i * 1_000).event,
+            RxEvent::DmDelivered { .. }
+        ));
+        strangers.push((s_id, sa, 2u32));
+    }
+    let mut t = 100_000u64;
+    for r in 0..14u64 {
+        t += 9 * 60_000;
+        for (sid, sa, seq) in &mut strangers {
+            if b2.has_dm_session(sid.node_id()) {
+                let n = sa
+                    .encrypt_dm(1, *seq, &text_cbor("ping"), 3, false, false, None, &mut dm)
+                    .unwrap();
+                *seq += 1;
+                let _ = rx(&mut b2, &dm[..n], t);
+            }
+        }
+        let n_id = make_id(&format!("kc44-new-{r}"));
+        let (_, nb) = handshake(&n_id, &b2_full, &format!("kc44-new-{r}"));
+        assert!(
+            b2.install_dm_session_at(*n_id.node_id(), nb, t + 1_000)
+                .is_ok(),
+            "KC-44: unpinned newcomer #{r} must not be locked out by unsolicited strangers"
+        );
+    }
+}
+
+/// KC-45, KC-46, KC-21, KC-22: Reliable queue rejects when full without dropping exhaustion
+/// tracking, session removal purges stale DMs, crossing DH step survives early ACK, and DH
+/// ratchet defers while a `want_ack` DM is in flight.
+#[test]
+fn kc45_kc46_kc21_kc22_reliable_queue_purge_and_dh_ratchet_safety() {
+    let a_id = make_id("kc45-a");
+    let b_id = make_id("kc45-b");
+    let mut a = mk_node("kc45-a", NodeRole::Client);
+    let mut b = mk_node("kc45-b", NodeRole::Client);
+    pin(&mut a, &b_id);
+    pin(&mut b, &a_id);
+    let (sa, sb) = handshake(&a_id, &b_id, "kc45");
+    a.install_dm_session_at(*b_id.node_id(), sa, 1_000).unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb, 1_000).unwrap();
+
+    // KC-22: While a want_ack DM is in flight, `dm_needs_dh_ratchet` stays `false` even after 32 sends.
+    let mut f = [0u8; 255];
+    let n1 = a
+        .send_dm_directed(
+            *b_id.node_id(),
+            &text_cbor("m1"),
+            3,
+            true,
+            false,
+            None,
+            2_000,
+            false,
+            &mut f,
+        )
+        .unwrap();
+    let _ = n1;
+    assert!(!a.dm_needs_dh_ratchet(b_id.node_id(), 2_500));
+
+    // KC-45: Fill all 8 slots of reliable DM queue -> 9th returns TableFull instead of overwriting!
+    for i in 2..=8u8 {
+        assert!(a
+            .send_dm_directed(
+                *b_id.node_id(),
+                &text_cbor(&format!("m{i}")),
+                3,
+                true,
+                false,
+                None,
+                2_000 + u64::from(i) * 1_000,
+                false,
+                &mut f,
+            )
+            .is_ok());
+    }
+    assert!(
+        matches!(
+            a.send_dm_directed(
+                *b_id.node_id(),
+                &text_cbor("m9"),
+                3,
+                true,
+                false,
+                None,
+                12_000,
+                false,
+                &mut f,
+            ),
+            Err(NodeError::TableFull)
+        ),
+        "KC-45: full reliable queue must return Err(TableFull) rather than silently stealing slots"
+    );
+
+    // KC-46: Removing/replacing session purges all queued DMs for that peer so zero stale
+    // exhaustions fire against a fresh session!
+    assert!(a.remove_dm_session(b_id.node_id()));
+    assert_eq!(a.poll_reliable_dm_exhausted(500_000), None);
+
+    // KC-21: Crossing DH steps — ACK arriving at A before B's delayed crossing step MUST NOT
+    // kill A's ability to decrypt B's crossing step!
+    let (mut s_a, mut s_b) = handshake(&a_id, &b_id, "kc21");
+    let mut fa = [0u8; 255];
+    let mut fb = [0u8; 255];
+    let mut ack = [0u8; 128];
+    let mut pt = [0u8; 255];
+    // Both A and B step simultaneously before hearing each other.
+    let na = s_a
+        .encrypt_dm(
+            1,
+            1,
+            &text_cbor("a-step"),
+            3,
+            true,
+            false,
+            Some([0x31; 32]),
+            &mut fa,
+        )
+        .unwrap();
+    let nb = s_b
+        .encrypt_dm(
+            1,
+            1,
+            &text_cbor("b-step"),
+            3,
+            true,
+            false,
+            Some([0x41; 32]),
+            &mut fb,
+        )
+        .unwrap();
+    // B receives A's step (crossing!) and immediately sends ACK for A's step.
+    assert!(s_b.decrypt_dm(&fa[..na], &mut pt).is_ok());
+    let ack_len = s_b
+        .build_ack_receipt(1, 2, 1, 1, 0, 0, 3, &mut ack)
+        .unwrap();
+    // A receives B's ACK *BEFORE* B's delayed crossing step arrives!
+    assert!(s_a.verify_ack_receipt(&ack[..ack_len]).is_ok());
+    // Now B's delayed crossing step finally arrives at A -> MUST decrypt cleanly (`KC-21`)!
+    assert!(
+        s_a.decrypt_dm(&fb[..nb], &mut pt).is_ok(),
+        "KC-21: early ACK must not wipe prev_dh_priv/prev_root_key before crossing step arrives"
+    );
+}
+
+/// KC-58 + KA-04 + KC-07: An attacker injecting a high-`hop_limit` + `TRANSIT_FALLBACK_FLOOD`
+/// copy immediately after a 2nd-hop relay forwards attempt 1 must NOT starve attempt 2 or
+/// attempt 3, while immediate `< 6 s` downstream echoes stay suppressed.
+#[test]
+fn kc58_injected_high_hop_fallback_cannot_starve_retries() {
+    let mut s = mk_node("kc58-s", NodeRole::Client);
+    let mut r = mk_node("kc58-r", NodeRole::Client);
+    let mut d = mk_node("kc58-d", NodeRole::Client);
+    introduce(&mut s, &mut d, 1_000);
+    let (sa, _sd) = handshake(&make_id("kc58-s"), &make_id("kc58-d"), "kc58");
+    s.install_dm_session(*make_id("kc58-d").node_id(), sa)
+        .unwrap();
+
+    let mut f = [0u8; 255];
+    let n = s
+        .send_dm_directed(
+            *make_id("kc58-d").node_id(),
+            &text_cbor("kc58-payload"),
+            3,
+            true,
+            false,
+            None,
+            10_000,
+            false,
+            &mut f,
+        )
+        .unwrap();
+    // Simulate 2nd-hop relay receiving attempt 1 with `hop_limit = 2`.
+    let mut hop2 = f[..n].to_vec();
+    hop2[0] = (hop2[0] & 0xF0) | 2;
+    let a1 = rx(&mut r, &hop2, 10_300);
+    assert!(!a1.relay.is_empty(), "attempt 1 relays at 2nd-hop relay");
+
+    // Attacker immediately injects `hop_limit = 3` + `TRANSIT_FALLBACK_FLOOD` at +100 ms!
+    let mut evil = f[..n].to_vec();
+    evil[0] = (evil[0] & 0xF0) | 3;
+    evil[1] |= kestrel_core::wire::TRANSIT_FALLBACK_FLOOD;
+    let _ = rx(&mut r, &evil, 10_400);
+
+    // Downstream echo (`hop_limit = 1`) at +300 ms MUST still be suppressed (`KC-07`).
+    let mut echo = f[..n].to_vec();
+    echo[0] = (echo[0] & 0xF0) | 1;
+    let e_rep = rx(&mut r, &echo, 10_600);
+    assert!(
+        e_rep.relay.is_empty(),
+        "immediate lower-hop echo suppressed"
+    );
+
+    // Attempt 2 arrives at 2nd-hop relay with `hop_limit = 2` -> MUST relay (`KC-58`)!
+    let mut retry = [0u8; 255];
+    let rt2 = s
+        .poll_reliable_dm_retry(30_000, &mut retry)
+        .expect("attempt 2 due");
+    let mut hop2_rt2 = retry[..rt2.frame_len].to_vec();
+    hop2_rt2[0] = (hop2_rt2[0] & 0xF0) | 2;
+    let a2 = rx(&mut r, &hop2_rt2, 30_300);
+    assert!(
+        !a2.relay.is_empty(),
+        "KC-58: attempt 2 must still relay after attacker injected high-hop fallback copy"
+    );
+
+    // Attempt 3 (`TRANSIT_FALLBACK_FLOOD`) arrives -> MUST relay (`KC-58`)!
+    let rt3 = s
+        .poll_reliable_dm_retry(65_000, &mut retry)
+        .expect("attempt 3 due");
+    assert!(rt3.is_fallback_flood);
+    let a3 = rx(&mut r, &retry[..rt3.frame_len], 65_300);
+    assert!(
+        !a3.relay.is_empty(),
+        "KC-58: attempt 3 FALLBACK_FLOOD must still relay (not burned by attacker)"
+    );
+}
+
+/// KC-59 + KC-60 + KA-10(b)(c): `SenderKeyDist` carries `next_epoch_root = R_{E+1}` (never current
+/// boot's `R_E`), survives 66+ silent idle reboots without `SkipLimitExceeded`, and duplicate
+/// unchanged SKD emits `RxEvent::SenderKeyUnchanged` with wiped plaintext (never `DmDelivered`).
+#[test]
+fn kc59_kc60_ka10_next_epoch_root_silent_reboots_and_unchanged_skd() {
+    let a_id = make_id("kc59-a");
+    let b_id = make_id("kc59-b");
+    let mut store_a = MemStore::default();
+    let mut a = KestrelNode::<16, 8, 2>::new(make_id("kc59-a"), NodeRole::Client, 1, 1000).unwrap();
+    let mut b = KestrelNode::<16, 8, 2>::new(make_id("kc59-b"), NodeRole::Client, 1, 1000).unwrap();
+    pin(&mut a, &b_id);
+    pin(&mut b, &a_id);
+    let (sa, sb) = handshake(&a_id, &b_id, "kc59");
+    a.install_dm_session_at(*b_id.node_id(), sa, 1_000).unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb, 1_000).unwrap();
+
+    let gid = [0x59u8; 32];
+    let mut ga = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    ga.allow_member(*a_id.node_id()).unwrap();
+    ga.allow_member(*b_id.node_id()).unwrap();
+    ga.set_sender_chain(*a_id.node_id(), [0x77u8; 32]).unwrap();
+    a.install_group(ga).unwrap();
+
+    let mut gb = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    gb.allow_member(*a_id.node_id()).unwrap();
+    gb.allow_member(*b_id.node_id()).unwrap();
+    b.install_group(gb).unwrap();
+
+    // A sends message 1 BEFORE B receives SKD (so B is a mid-epoch late joiner).
+    let mut early_msg = [0u8; 255];
+    let early_n = a
+        .send_group(
+            0,
+            &text_cbor("secret-before-b-joined"),
+            3,
+            false,
+            &mut early_msg,
+        )
+        .unwrap();
+
+    // Now A issues mid-chain SKD to B (at seq=1, epoch=1).
+    let mut skd1 = [0u8; 255];
+    let skd1_n = a
+        .build_sender_key_dist_dm(0, *b_id.node_id(), 3, true, false, 2_000, &mut skd1)
+        .unwrap();
+    let r1 = rx(&mut b, &skd1[..skd1_n], 2_100);
+    assert!(matches!(r1.event, RxEvent::SenderKeyInstalled { .. }));
+
+    // KC-59: B MUST NOT be able to decrypt `early_msg` (current boot seq=0) even if B inspects
+    // its persisted `epoch_root` (which is R_{E+1}, strictly one-way past R_E).
+    let early_rx = rx(&mut b, &early_msg[..early_n], 2_150);
+    assert!(
+        !matches!(early_rx.event, RxEvent::GroupDelivered { .. }),
+        "KC-59: late joiner must not decrypt earlier message of same boot"
+    );
+
+    // KC-60: A re-sends identical SKD (same epoch & seq) -> B MUST get SenderKeyUnchanged
+    // with zero plaintext exposed (never DmDelivered!).
+    let mut skd_dup = [0u8; 255];
+    let skd_dup_n = a
+        .build_sender_key_dist_dm(0, *b_id.node_id(), 3, true, false, 3_000, &mut skd_dup)
+        .unwrap();
+    let mut pt = [0xAAu8; 255];
+    let mut ack = [0u8; 128];
+    let mut rly = [0u8; 255];
+    let dup_rep = b.on_rx_frame(
+        &skd_dup[..skd_dup_n],
+        8.0,
+        3_100,
+        &mut pt,
+        &mut ack,
+        &mut rly,
+    );
+    assert!(
+        matches!(dup_rep.event, RxEvent::SenderKeyUnchanged { .. }),
+        "KC-60: unchanged SKD must emit SenderKeyUnchanged, got {:?}",
+        dup_rep.event
+    );
+    assert!(
+        pt.iter().take(64).all(|&x| x == 0 || x == 0xAA),
+        "KC-60: decoded SKD plaintext must be wiped before returning"
+    );
+
+    // KA-10(b): A undergoes 66 silent idle reboots (epoch 1 -> 67) without sending any group msgs,
+    // then sends a group frame -> must NOT fail with SkipLimitExceeded and B must decrypt it!
+    a.save_groups(&mut store_a).unwrap();
+    let mut a2 =
+        KestrelNode::<16, 8, 2>::new(make_id("kc59-a"), NodeRole::Client, 67, 1000).unwrap();
+    a2.load_groups(&store_a).unwrap();
+    let mut post_idle = [0u8; 255];
+    let post_n = a2
+        .send_group(
+            0,
+            &text_cbor("after-66-silent-boots"),
+            3,
+            false,
+            &mut post_idle,
+        )
+        .expect("KA-10(b): 66+ silent reboots must not brick own sender chain");
+    let dec = rx(&mut b, &post_idle[..post_n], 10_000);
+    assert!(
+        matches!(dec.event, RxEvent::GroupDelivered { .. }),
+        "KA-10(b): receiver must advance across 66 silent sender epochs and decrypt, got {:?}",
+        dec.event
+    );
+}
+
+/// KC-51 + KC-03 + KA-26 + KC-18: Direct-link DMs retry quickly (~3.5 s), 3-hop EU868 DMs wait
+/// past multi-hop CSMA RTT without spurious retries, and Mode B send/rx marks `groups_dirty`.
+#[test]
+fn kc51_kc03_ka26_retry_scaling_and_mode_b_dirty() {
+    let a_id = make_id("kc51-a");
+    let b_id = make_id("kc51-b");
+    let mut a = mk_node("kc51-a", NodeRole::Client);
+    let mut b = mk_node("kc51-b", NodeRole::Client);
+    pin(&mut a, &b_id);
+    pin(&mut b, &a_id);
+    let (sa, sb) = handshake(&a_id, &b_id, "kc51");
+    a.install_dm_session_at(*b_id.node_id(), sa, 1_000).unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb, 1_000).unwrap();
+
+    // Direct 0-hop observation from B -> A.
+    a.set_peer_rx_hops(b_id.node_id(), 0);
+    let mut f = [0u8; 255];
+    let _ = a
+        .send_dm_directed(
+            *b_id.node_id(),
+            &text_cbor("direct-fast"),
+            3,
+            true,
+            false,
+            None,
+            10_000,
+            false,
+            &mut f,
+        )
+        .unwrap();
+    let mut retry = [0u8; 255];
+    assert!(
+        a.poll_reliable_dm_retry(14_500, &mut retry).is_some(),
+        "KC-51: direct-link DM (observed_hops=0) must retry within 4.5 s"
+    );
+
+    // EU868 SF11/BW125 3-hop peer -> must NOT spuriously retry at 22 s (`KC-03`).
+    a.set_lora_airtime_params(kestrel_node::LoRaAirtimeParams {
+        sf: 11,
+        bw_khz: 125.0,
+        cr_denom: 5,
+        preamble_syms: 16,
+    });
+    a.set_peer_rx_hops(b_id.node_id(), 3);
+    // Drain old pending DM first.
+    let _ = a.poll_reliable_dm_retry(100_000, &mut retry);
+    let _ = a.poll_reliable_dm_retry(200_000, &mut retry);
+    let _ = a
+        .send_dm_directed(
+            *b_id.node_id(),
+            &text_cbor("eu868-3hop"),
+            3,
+            true,
+            false,
+            None,
+            300_000,
+            false,
+            &mut f,
+        )
+        .unwrap();
+    assert!(
+        a.poll_reliable_dm_retry(322_000, &mut retry).is_none(),
+        "KC-03: 3-hop EU868 DM must wait past multi-hop CSMA RTT before retrying"
+    );
+    assert!(
+        a.poll_reliable_dm_retry(336_000, &mut retry).is_some(),
+        "KC-03: 3-hop EU868 DM retries cleanly once multi-hop RTT expires"
+    );
+
+    // KA-26 / KC-18: Mode B send & receive mark `groups_needs_persist` and advance stride.
+    let gid_b = [0x26u8; 32];
+    let psk = [0x99u8; 32];
+    let ga = GroupChannel::<16>::new(gid_b, GroupMode::SymmetricGroup, Some(psk)).unwrap();
+    let gb = GroupChannel::<16>::new(gid_b, GroupMode::SymmetricGroup, Some(psk)).unwrap();
+    a.install_group(ga).unwrap();
+    b.install_group(gb).unwrap();
+    let mut store_a = MemStore::default();
+    let mut store_b = MemStore::default();
+    a.save_groups(&mut store_a).unwrap();
+    b.save_groups(&mut store_b).unwrap();
+    a.clear_groups_dirty();
+    b.clear_groups_dirty();
+    assert!(!a.groups_needs_persist());
+    assert!(!b.groups_needs_persist());
+    let mut gbuf = [0u8; 255];
+    let gn = a
+        .send_group(0, &text_cbor("mode-b-msg"), 3, false, &mut gbuf)
+        .unwrap();
+    assert!(
+        a.groups_needs_persist(),
+        "KA-26: Mode B send must mark groups_needs_persist"
+    );
+    let b_rx = rx(&mut b, &gbuf[..gn], 400_000);
+    assert!(matches!(b_rx.event, RxEvent::GroupDelivered { .. }));
+    assert!(
+        b.groups_needs_persist(),
+        "KC-18: Mode B rx must mark groups_needs_persist"
+    );
+}
+
+/// KC-33: Every drop & refusal path increments the matching `SecurityCounters` field
+/// (`auth_failures`, `replay_drops`, `rate_limit_drops`, `duty_cycle_refusals`).
+#[test]
+fn kc33_all_security_counters_increment_on_every_drop_and_refusal() {
+    let a_id = make_id("kc33-a");
+    let b_id = make_id("kc33-b");
+    let mut a = KestrelNode::<16, 8, 2>::new(make_id("kc33-a"), NodeRole::Client, 1, 1000).unwrap();
+    let mut b = KestrelNode::<16, 8, 2>::new(make_id("kc33-b"), NodeRole::Client, 1, 1000).unwrap();
+    pin(&mut a, &b_id);
+    pin(&mut b, &a_id);
+    let (sa, sb) = handshake(&a_id, &b_id, "kc33");
+    a.install_dm_session_at(*b_id.node_id(), sa, 1_000).unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb, 1_000).unwrap();
+
+    // 1. Forged DM increments `auth_failures`.
+    let mut dm = [0u8; 255];
+    let dn = a
+        .send_dm_directed(
+            *b_id.node_id(),
+            &text_cbor("hi"),
+            3,
+            true,
+            false,
+            None,
+            2_000,
+            false,
+            &mut dm,
+        )
+        .unwrap();
+    let mut bad_dm = dm[..dn].to_vec();
+    let last = bad_dm.len() - 1;
+    bad_dm[last] ^= 0x55;
+    let af0 = b.security_counters().auth_failures;
+    let rep = rx(&mut b, &bad_dm, 2_100);
+    assert_eq!(rep.event, RxEvent::Dropped(DropReason::AuthFailed));
+    assert_eq!(b.security_counters().auth_failures, af0 + 1);
+
+    // 2. Genuine DM -> ACK -> replayed ACK increments `replay_drops` & forged ACK increments `auth_failures`.
+    let ok_dm = rx(&mut b, &dm[..dn], 2_200);
+    assert!(matches!(ok_dm.event, RxEvent::DmDelivered { .. }));
+    assert!(!ok_dm.ack.is_empty(), "genuine DM must emit ACK");
+    let ok_ack = rx(&mut a, &ok_dm.ack, 2_300);
+    assert!(matches!(ok_ack.event, RxEvent::AckVerified(_)));
+    let rd0 = a.security_counters().replay_drops;
+    let dup_ack = rx(&mut a, &ok_dm.ack, 2_400);
+    assert_eq!(dup_ack.event, RxEvent::Dropped(DropReason::Replay));
+    assert_eq!(a.security_counters().replay_drops, rd0 + 1);
+
+    // 3. Duty-cycle refusal increments `duty_cycle_refusals`.
+    let mut tight =
+        KestrelNode::<16, 8, 2>::new(make_id("kc33-tight"), NodeRole::Client, 1, 1).unwrap();
+    let mut bbuf = [0u8; 255];
+    let dc0 = tight.security_counters().duty_cycle_refusals;
+    let mut refused = false;
+    for _ in 0..32 {
+        if tight.send_beacon(&[], 1, false, &mut bbuf).is_err() {
+            refused = true;
+            break;
+        }
+    }
+    assert!(refused, "tight duty node must eventually refuse TX");
+    assert!(
+        tight.security_counters().duty_cycle_refusals > dc0,
+        "KC-33: duty_cycle_refusals must increment on DutyCycleExceeded"
+    );
+
+    // 4. Opaque relay burst exceeding limiter increments `rate_limit_drops`.
+    let mut relay = mk_node("kc33-rly", NodeRole::Client);
+    let rl0 = relay.security_counters().rate_limit_drops;
+    let mut frame = [0u8; 255];
+    for seq_i in 0..40u32 {
+        let mut s =
+            KestrelNode::<16, 8, 2>::new(make_id("kc33-spam"), NodeRole::Client, 1, 1000).unwrap();
+        let mut grp =
+            GroupChannel::<16>::new([0xEEu8; 32], GroupMode::SymmetricGroup, Some([0x11u8; 32]))
+                .unwrap();
+        let _ = grp.allow_member(*s.identity().node_id());
+        s.install_group(grp).unwrap();
+        let mut msg = [0u8; 32];
+        msg[..4].copy_from_slice(&seq_i.to_le_bytes());
+        let gn = s
+            .send_group(0, &text_cbor(&format!("s{seq_i}")), 3, false, &mut frame)
+            .unwrap();
+        let _ = rx(&mut relay, &frame[..gn], 5_000 + u64::from(seq_i) * 10);
+    }
+    assert!(
+        relay.security_counters().rate_limit_drops > rl0,
+        "KC-33: rate_limit_drops must increment when opaque relay limiter drops frames"
+    );
 }

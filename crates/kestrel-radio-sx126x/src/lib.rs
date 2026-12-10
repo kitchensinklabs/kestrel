@@ -697,6 +697,14 @@ impl<B: Sx126xBus> Sx126xRadio<B> {
     /// Run a single LoRa Channel Activity Detection check.
     /// Returns `Ok(true)` if RF activity was detected (channel busy).
     pub fn check_channel_busy_cad(&mut self) -> Result<bool, RadioError> {
+        // KC-17 / KC-57: Never abort a decoded valid-header reception or wipe an unread `RX_DONE`
+        // packet by pulling the radio into Standby for CAD. Do NOT trigger on bare
+        // `IRQ_PREAMBLE_DETECTED` alone — a latched or foreign-sync preamble must still run CAD
+        // so it cannot permanently starve TX (`KC-57`).
+        let pre_irq = self.get_irq_status()?;
+        if (pre_irq & (IRQ_RX_DONE | IRQ_HEADER_VALID)) != 0 {
+            return Ok(true);
+        }
         let sf = self.lora.map_or(9, |c| c.spreading_factor);
         let (det_peak, det_min) = cad_thresholds_for_sf(sf);
         self.set_standby_rc()?;
@@ -712,7 +720,7 @@ impl<B: Sx126xBus> Sx126xRadio<B> {
             0x00,
         ];
         self.transfer(&mut cad_params)?;
-        self.clear_irq_status(IRQ_ALL)?;
+        self.clear_irq_status(IRQ_CAD_DONE | IRQ_CAD_DETECTED)?;
         let mut set_cad = [CMD_SET_CAD];
         self.transfer(&mut set_cad)?;
 
@@ -874,9 +882,19 @@ impl<B: Sx126xBus> PacketRadio for Sx126xRadio<B> {
             return Err(RadioError::FrameTooLarge);
         }
 
-        if self.hw.cad_before_tx && self.check_channel_busy_cad()? {
-            let _ = self.enter_continuous_rx();
-            return Err(RadioError::ChannelBusy);
+        if self.hw.cad_before_tx {
+            // KC-17 / KC-57: If a valid header or unread RX_DONE frame is already active,
+            // return ChannelBusy immediately WITHOUT calling `SetStandby` or `SetRx` so the
+            // in-progress reception is undisturbed. Bare `IRQ_PREAMBLE_DETECTED` alone still
+            // runs CAD so a latched/foreign preamble cannot starve TX (`KC-57`).
+            let pre_irq = self.get_irq_status()?;
+            if (pre_irq & (IRQ_RX_DONE | IRQ_HEADER_VALID)) != 0 {
+                return Err(RadioError::ChannelBusy);
+            }
+            if self.check_channel_busy_cad()? {
+                let _ = self.enter_continuous_rx();
+                return Err(RadioError::ChannelBusy);
+            }
         }
 
         self.set_standby_ready()?;
@@ -1171,6 +1189,10 @@ mod tests {
                         self.dio1_high = true;
                     }
                 }
+                CMD_SET_CAD => {
+                    self.irq_status |= IRQ_CAD_DONE;
+                    self.dio1_high = true;
+                }
                 CMD_GET_IRQ_STATUS => {
                     let [hi, lo] = self.irq_status.to_be_bytes();
                     buf[2] = hi;
@@ -1438,6 +1460,43 @@ mod tests {
         assert_eq!(
             radio.bus().tx_log.last().unwrap().as_slice(),
             [CMD_SET_RX, 0xFF, 0xFF, 0xFF]
+        );
+    }
+
+    #[test]
+    fn kc57_bare_preamble_irq_does_not_starve_tx_while_valid_header_preserves_rx() {
+        let cfg = kestrel_us915_cfg();
+        let hw = Sx126xHardwareConfig {
+            cad_before_tx: true,
+            ..Default::default()
+        };
+        let mut radio = Sx126xRadio::new(MockSx1262Bus::new(), hw);
+        radio.configure(&cfg).unwrap();
+
+        // 1. Valid header or unread RX_DONE MUST still return ChannelBusy without SetStandby (`KC-17`).
+        radio.bus_mut().tx_log.clear();
+        radio.bus_mut().irq_status = IRQ_HEADER_VALID;
+        assert_eq!(radio.transmit(b"hello"), Err(RadioError::ChannelBusy));
+        assert!(
+            !radio
+                .bus()
+                .tx_log
+                .iter()
+                .any(|c| c.first().copied() == Some(CMD_SET_STANDBY)),
+            "KC-17: IRQ_HEADER_VALID must not disturb RX with SetStandby"
+        );
+
+        // 2. Bare latched IRQ_PREAMBLE_DETECTED alone MUST NOT starve TX without running CAD (`KC-57`).
+        radio.bus_mut().tx_log.clear();
+        radio.bus_mut().irq_status = IRQ_PREAMBLE_DETECTED | IRQ_CAD_DONE | IRQ_TX_DONE;
+        assert_eq!(radio.transmit(b"hello"), Ok(()));
+        assert!(
+            radio
+                .bus()
+                .tx_log
+                .iter()
+                .any(|c| c.first().copied() == Some(CMD_SET_CAD)),
+            "KC-57: bare IRQ_PREAMBLE_DETECTED must run CAD instead of starving TX"
         );
     }
 }

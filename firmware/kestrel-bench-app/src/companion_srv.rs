@@ -127,6 +127,9 @@ impl CompanionServer {
         let peer_static = *sess.remote_static_pub();
         if let Some(existing) = self.bonded_client {
             if !force_replace && !constant_time_eq_32(&existing, &peer_static) {
+                // KC-66: Clear rejected session so single-button boards are never hijacked.
+                self.session = None;
+                self.pending = None;
                 return CompanionReply::Error("already_bonded");
             }
         }
@@ -204,16 +207,29 @@ impl CompanionServer {
                 };
                 let peer_static = *sess.remote_static_pub();
                 let sas = sess.sas_code();
-                let auto_auth = self
-                    .bonded_client
-                    .map(|b| constant_time_eq_32(&b, &peer_static))
-                    .unwrap_or(false);
-                sess.set_authorized(auto_auth);
+                if let Some(existing) = self.bonded_client {
+                    if !constant_time_eq_32(&existing, &peer_static) {
+                        // KC-66: On an already-bonded device, immediately reject unknown clients
+                        // instead of leaving an unapproved pending session that hijacks the
+                        // board's single user button.
+                        self.session = None;
+                        self.pending = None;
+                        return CompanionReply::Error("already_bonded");
+                    }
+                    sess.set_authorized(true);
+                    self.session = Some(sess);
+                    return CompanionReply::HandshakeComplete {
+                        sas,
+                        peer_static,
+                        authorized: true,
+                    };
+                }
+                sess.set_authorized(false);
                 self.session = Some(sess);
                 CompanionReply::HandshakeComplete {
                     sas,
                     peer_static,
-                    authorized: auto_auth,
+                    authorized: false,
                 }
             }
             "AUTH" => {

@@ -100,6 +100,32 @@ int main(void) {
     uint8_t zero_key[32] = {0};
     assert(kestrel_encode_sender_key_dist(gid, 9, zero_key, 1, skd_buf, sizeof(skd_buf), &skd_len) == KESTREL_ERR_INVALID_WIRE);
 
+    /* 5b. SenderKeyDist v2 with optional key 5 (next_epoch_root) */
+    uint8_t eroot[32];
+    memset(eroot, 0x3C, sizeof(eroot));
+    uint8_t skd_v2_buf[140];
+    size_t skd_v2_len = 0;
+    assert(kestrel_encode_sender_key_dist_v2(
+               gid, 10, ckey, 7, eroot, skd_v2_buf, sizeof(skd_v2_buf), &skd_v2_len) == KESTREL_OK);
+    assert(skd_v2_len > skd_len && skd_v2_len <= sizeof(skd_v2_buf));
+    uint8_t eroot_out[32] = {0};
+    uint8_t has_eroot = 0;
+    assert(kestrel_decode_sender_key_dist_v2(
+               skd_v2_buf, skd_v2_len, gid_out, &ep_out, ckey_out, &seq_out, eroot_out, &has_eroot)
+           == KESTREL_OK);
+    assert(ep_out == 10 && seq_out == 7 && has_eroot == 1);
+    assert(memcmp(eroot, eroot_out, 32) == 0);
+    /* Decoding legacy v1 SKD via v2 reports has_eroot == 0 and zeroes eroot_out */
+    assert(kestrel_decode_sender_key_dist_v2(
+               skd_buf, skd_len, gid_out, &ep_out, ckey_out, &seq_out, eroot_out, &has_eroot)
+           == KESTREL_OK);
+    assert(ep_out == 9 && seq_out == 42 && has_eroot == 0);
+    assert(memcmp(eroot_out, zero_key, 32) == 0);
+    /* Reject all-zero next_epoch_root */
+    assert(kestrel_encode_sender_key_dist_v2(
+               gid, 10, ckey, 7, zero_key, skd_v2_buf, sizeof(skd_v2_buf), &skd_v2_len)
+           == KESTREL_ERR_INVALID_WIRE);
+
     /* 6. Signed OTA manifest & firmware image verification + board/rollback/tamper guards */
     const uint8_t ota_pub[32] = {
         0x92, 0x73, 0x08, 0xF5, 0x3D, 0x67, 0x65, 0x50,

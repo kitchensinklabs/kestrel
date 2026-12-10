@@ -710,6 +710,7 @@ fn vec_05_sender_key_groups() {
         sender_epoch: 42,
         chain_key: chain,
         chain_seq: 7,
+        epoch_root: None,
     };
     let mut dist_buf = [0u8; kestrel_core::group::MAX_SENDER_KEY_DIST_CBOR_LEN];
     let dist_len = dist.encode_cbor(&mut dist_buf).unwrap();
@@ -723,6 +724,7 @@ fn vec_05_sender_key_groups() {
         sender_epoch: 0,
         chain_key: chain,
         chain_seq: 1,
+        epoch_root: None,
     };
     assert_eq!(
         bad_dist.encode_cbor(&mut dist_buf),

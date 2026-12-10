@@ -17,7 +17,10 @@ use std::rc::Rc;
 use kestrel_bench_app::storage::{
     KencFlashStorage, PersistentStorage, RawFlash, ResilientFlashStorage, SECTOR_SIZE,
 };
-use kestrel_bench_app::{BenchApp, NoopDisplay, SerialConsole, StatusLed};
+use kestrel_bench_app::{
+    BenchApp, BoardRfPower, DisplaySink, DisplayState, NoopDisplay, SerialConsole, StatusLed,
+    BUILD_COMMIT, BUILD_FLAVOUR,
+};
 use kestrel_core::companion::{CompanionHandshake, CompanionSession};
 use kestrel_core::crypto::{blake2s_256, blake2s_256_parts, NodeIdentity};
 use kestrel_core::routing::{lora_airtime_ms, lora_should_enable_ldro, NodeRole};
@@ -35,13 +38,23 @@ struct Shared {
     dio1: Cell<bool>,
     radio_present: Cell<bool>,
     cad_busy_remaining: Cell<u8>,
+    tx_params: RefCell<Vec<i8>>,
+    fail_spi: Cell<bool>,
 }
 
 struct Bus(Rc<Shared>);
 impl Sx126xBus for Bus {
     fn spi_transfer_in_place(&mut self, buf: &mut [u8]) -> Result<(), RadioError> {
         let s = &self.0;
+        if s.fail_spi.get() {
+            return Err(RadioError::HardwareFault);
+        }
         match buf.first().copied().unwrap_or(0) {
+            0x8E => {
+                if let Some(&pwr) = buf.get(1) {
+                    s.tx_params.borrow_mut().push(pwr as i8);
+                }
+            }
             0x1D => {
                 let addr = u16::from_be_bytes([buf[1], buf[2]]);
                 if addr == 0x0320 && buf.len() == 10 && s.radio_present.get() {
@@ -804,8 +817,9 @@ fn ka07_ka08_cad_backoff_defers_and_steady_beacons_are_1hop_10min() {
         "frame deferred by 2x CAD ChannelBusy must still transmit on retry"
     );
 
-    // Part B: After boot burst (1st hop_start=1 at ~1.5s, 2nd hop_start=0 at ~20s), steady-state
-    // beacons run every ~10 minutes with hop_start=0 (zero multi-hop relay storm!).
+    // Part B: After boot burst (1st hop_start=3 at ~1.5s for multi-hop discovery, 2nd hop_start=0
+    // at ~20s for 1-hop neighbor refresh), steady-state beacons run every ~10 minutes mostly at
+    // hop_start=0, with at most 1 low-rate 3-hop discovery heal per 30 min (<0.02% duty).
     let mut steady = rig("T3-S3", NodeRole::Client);
     steady.run(30_000);
     let _ = steady.take_tx();
@@ -823,15 +837,23 @@ fn ka07_ka08_cad_backoff_defers_and_steady_beacons_are_1hop_10min() {
         "expected 2..=4 steady beacons in 30 min (10-min cadence), got {}",
         steady_beacons.len()
     );
+    let mut multi_hop_count = 0usize;
     for f in &steady_beacons {
         let hop_start = f[7] & 0x07;
-        assert_eq!(
-            hop_start, 0,
-            "steady-state periodic beacons must be 1-hop (hop_start=0)"
+        assert!(
+            hop_start == 0 || hop_start == 3,
+            "steady-state periodic beacons must be 0-hop or low-rate 3-hop heal, got {hop_start}"
         );
+        if hop_start > 0 {
+            multi_hop_count += 1;
+        }
         let air = lora_airtime_ms(f.len(), 9, 250.0, 5, 16).unwrap();
         assert!(air < 500);
     }
+    assert!(
+        multi_hop_count <= 1,
+        "at most 1 multi-hop discovery beacon per 30 min"
+    );
 }
 
 /// KA-30, KA-39, KA-40: Companion pairing auto-rejects after 60 s timeout, unprovisioned
@@ -898,4 +920,1504 @@ fn bench_dev_two_node_group_delivery() {
     a.app.send_group_text("bench lab hello");
     shuttle(&mut a, &mut b);
     assert!(b.out().contains("[KESTREL GROUP_RX]"));
+}
+
+type CapturedDisp = Rc<RefCell<Option<(i8, i16, i16, bool)>>>;
+type DispApp = BenchApp<Bus, Console, Rng, Clock, Led, CaptureDisplay, Store>;
+
+#[derive(Default)]
+struct CaptureDisplay(CapturedDisp);
+impl DisplaySink for CaptureDisplay {
+    fn render(&mut self, s: &DisplayState) {
+        *self.0.borrow_mut() = Some((
+            s.tx_power_dbm,
+            s.tx_output_tenths_dbm,
+            s.pa_gain_tenths_db,
+            s.dev_mode,
+        ));
+    }
+}
+
+fn rig_rf(
+    name: &'static str,
+    role: NodeRole,
+    rf_power: BoardRfPower,
+    store: Rc<RefCell<StoreState>>,
+) -> (DispApp, Rc<Shared>, CapturedDisp) {
+    let sh = Rc::new(Shared::default());
+    sh.radio_present.set(true);
+    let disp = Rc::new(RefCell::new(None));
+    let app = BenchApp::init_persistent_with_rf_power(
+        name,
+        role,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        rf_power,
+        Console(sh.clone()),
+        Rng::good(blake2s_256(name.as_bytes())),
+        Clock(sh.clone()),
+        Led,
+        CaptureDisplay(disp.clone()),
+        Store(store),
+    );
+    (app, sh, disp)
+}
+
+fn companion_pair_and_cmd<D: DisplaySink>(
+    app: &mut BenchApp<Bus, Console, Rng, Clock, Led, D, Store>,
+    sh: &Rc<Shared>,
+    client_seed: u8,
+) -> CompanionSession {
+    sh.out.borrow_mut().clear();
+    let mut hs =
+        CompanionHandshake::new([client_seed; 32], [client_seed ^ 0x55; 32], true).unwrap();
+    let mut m1 = [0u8; 128];
+    let n1 = hs.write_msg1(&[], &mut m1).unwrap();
+    sh.input
+        .borrow_mut()
+        .extend(format!("@KS XX1 {}\n", hex(&m1[..n1])).bytes());
+    sh.now.set(sh.now.get() + 1);
+    app.poll();
+    let xx2_hex = sh
+        .out
+        .borrow()
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS XX2 "))
+        .expect("XX2")
+        .to_string();
+    let mut dummy = [0u8; 64];
+    hs.read_msg2(&unhex(&xx2_hex), &mut dummy).unwrap();
+    let mut m3 = [0u8; 128];
+    let (n3, sess) = hs.write_msg3(&[], &mut m3).unwrap();
+    sh.out.borrow_mut().clear();
+    sh.input
+        .borrow_mut()
+        .extend(format!("@KS XX3 {}\n", hex(&m3[..n3])).bytes());
+    sh.now.set(sh.now.get() + 1);
+    app.poll();
+    assert!(app.has_pending_companion_pairing());
+    assert!(app.confirm_companion_pairing(false));
+    sess
+}
+
+fn send_comp_cmd<D: DisplaySink>(
+    app: &mut BenchApp<Bus, Console, Rng, Clock, Led, D, Store>,
+    sh: &Rc<Shared>,
+    sess: &mut CompanionSession,
+    cmd: &str,
+) -> String {
+    let mut ct = [0u8; 384];
+    let n = sess.encrypt_message(cmd.as_bytes(), &mut ct).unwrap();
+    sh.out.borrow_mut().clear();
+    sh.input
+        .borrow_mut()
+        .extend(format!("@KS MSG {}\n", hex(&ct[..n])).bytes());
+    sh.now.set(sh.now.get() + 1);
+    app.poll();
+    let reply_hex = sh
+        .out
+        .borrow()
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS MSG "))
+        .expect("encrypted reply")
+        .to_string();
+    let mut pt = [0u8; 384];
+    let pn = sess.decrypt_message(&unhex(&reply_hex), &mut pt).unwrap();
+    String::from_utf8(pt[..pn].to_vec()).unwrap()
+}
+
+/// KA-55 (1): Station G2 first `configure` carries drive 2, and banner + status + display
+/// report drive 2 and connector output 20.5 dBm.
+#[test]
+fn ka55_station_g2_initial_drive_banner_status_and_display() {
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let (mut app, sh, disp) = rig_rf(
+        "station-g2",
+        NodeRole::RouterBackbone,
+        BoardRfPower::STATION_G2,
+        store,
+    );
+    let params = sh.tx_params.borrow().clone();
+    assert_eq!(
+        params.first().copied(),
+        Some(2),
+        "first SetTxParams on Station G2 must be +2 dBm drive, got: {params:?}"
+    );
+    let boot = sh.out.borrow().clone();
+    assert!(
+        boot.contains("txpwr=2 txpwr_out=20.5"),
+        "boot banner must report drive=2 and out=20.5, got: {boot}"
+    );
+    assert_eq!(disp.borrow().unwrap().0, 2);
+    assert_eq!(disp.borrow().unwrap().1, 205);
+    assert_eq!(disp.borrow().unwrap().2, 185);
+
+    let mut sess = companion_pair_and_cmd(&mut app, &sh, 0xA1);
+    let status = send_comp_cmd(&mut app, &sh, &mut sess, "status");
+    assert!(
+        status.contains("drive=2 out=20.5"),
+        "companion status must report drive=2 out=20.5, got: {status}"
+    );
+}
+
+/// KA-55 (2): Setting drive 14 via API and companion updates every reporting path to drive 14 / out 32.5.
+#[test]
+fn ka55_station_g2_set_14_reports_drive_and_output_everywhere() {
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let (mut app, sh, disp) = rig_rf(
+        "station-g2",
+        NodeRole::RouterBackbone,
+        BoardRfPower::STATION_G2,
+        store,
+    );
+    assert!(app.set_tx_power_dbm(14));
+    sh.now.set(sh.now.get() + 500);
+    app.poll();
+    assert_eq!(app.tx_drive_dbm(), 14);
+    assert_eq!(app.output_power_tenths_dbm(), 325);
+    assert_eq!(disp.borrow().unwrap().0, 14);
+    assert_eq!(disp.borrow().unwrap().1, 325);
+
+    let mut sess = companion_pair_and_cmd(&mut app, &sh, 0xA2);
+    let r1 = send_comp_cmd(&mut app, &sh, &mut sess, "txpwr 11");
+    assert!(r1.contains("ok txpwr drive=11 out=29.5"), "got: {r1}");
+    let r2 = send_comp_cmd(&mut app, &sh, &mut sess, "txpwr 14");
+    assert!(r2.contains("ok txpwr drive=14 out=32.5"), "got: {r2}");
+    let st = send_comp_cmd(&mut app, &sh, &mut sess, "status");
+    assert!(st.contains("drive=14 out=32.5"), "got: {st}");
+
+    #[cfg(feature = "debug-plaintext-cli")]
+    {
+        sh.out.borrow_mut().clear();
+        sh.input.borrow_mut().extend(b"txpwr 14\n");
+        sh.now.set(sh.now.get() + 10);
+        app.poll();
+        let cli_out = sh.out.borrow().clone();
+        assert!(
+            cli_out.contains("[KESTREL TXPWR] drive=14 out=32.5"),
+            "got: {cli_out}"
+        );
+        sh.out.borrow_mut().clear();
+        sh.input.borrow_mut().extend(b"json_state\n");
+        sh.now.set(sh.now.get() + 10);
+        app.poll();
+        let js = sh.out.borrow().clone();
+        assert!(
+            js.contains("\"tx_drive_dbm\":14") && js.contains("\"tx_out_tenths\":325"),
+            "got: {js}"
+        );
+    }
+}
+
+/// KA-55 (3): Failed `radio.configure` during power change logs error, clears `radio_ready`,
+/// and prevents any RF transmit attempt.
+#[test]
+fn ka55_failed_configure_clears_radio_ready_and_blocks_tx() {
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let (mut app, sh, _disp) = rig_rf(
+        "station-g2",
+        NodeRole::RouterBackbone,
+        BoardRfPower::STATION_G2,
+        store,
+    );
+    assert!(app.is_radio_ready());
+    sh.out.borrow_mut().clear();
+    sh.tx.borrow_mut().clear();
+    sh.fail_spi.set(true);
+
+    assert!(!app.set_tx_power_dbm(10));
+    assert!(
+        !app.is_radio_ready(),
+        "failed configure must clear radio_ready"
+    );
+    assert!(
+        sh.out.borrow().contains("txpwr_configure_failed"),
+        "expected visible error log, got: {}",
+        sh.out.borrow()
+    );
+
+    sh.fail_spi.set(false);
+    app.trigger_beacon();
+    for _ in 0..100 {
+        sh.now.set(sh.now.get() + 50);
+        app.poll();
+    }
+    assert!(
+        sh.tx.borrow().is_empty(),
+        "no RF transmit may be attempted after configure failure cleared radio_ready"
+    );
+}
+
+/// KA-55 (4): Request above board's hardware `max_drive_dbm` is refused on Station G2.
+#[test]
+fn ka55_station_g2_refuses_above_max_drive() {
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let (mut app, sh, _disp) = rig_rf(
+        "station-g2",
+        NodeRole::RouterBackbone,
+        BoardRfPower::STATION_G2,
+        store,
+    );
+    let before_calls = sh.tx_params.borrow().len();
+    assert!(!app.set_tx_power_dbm(15));
+    assert!(!app.set_tx_power_dbm(20));
+    assert!(!app.set_tx_power_dbm(-10));
+    assert_eq!(app.tx_drive_dbm(), 2);
+    assert_eq!(
+        sh.tx_params.borrow().len(),
+        before_calls,
+        "refused out-of-range request must not reconfigure radio"
+    );
+}
+
+/// KA-55 (5): With default features, authenticated companion `txpwr` works while unpaired/plaintext cannot.
+#[cfg(not(feature = "debug-plaintext-cli"))]
+#[test]
+fn ka55_default_build_companion_txpwr_requires_auth() {
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let (mut app, sh, _disp) = rig_rf(
+        "station-g2",
+        NodeRole::RouterBackbone,
+        BoardRfPower::STATION_G2,
+        store,
+    );
+    // Plaintext serial `txpwr` must be rejected in default builds.
+    sh.input.borrow_mut().extend(b"txpwr 12\n");
+    sh.now.set(sh.now.get() + 10);
+    app.poll();
+    assert_eq!(app.tx_drive_dbm(), 2);
+
+    // Unpaired `@KS MSG` must be rejected.
+    sh.input.borrow_mut().extend(b"@KS MSG deadbeef\n");
+    sh.now.set(sh.now.get() + 10);
+    app.poll();
+    assert_eq!(app.tx_drive_dbm(), 2);
+
+    // Paired companion succeeds.
+    let mut sess = companion_pair_and_cmd(&mut app, &sh, 0xA5);
+    let reply = send_comp_cmd(&mut app, &sh, &mut sess, "txpwr 11");
+    assert!(reply.contains("ok txpwr drive=11 out=29.5"), "got: {reply}");
+    assert_eq!(app.tx_drive_dbm(), 11);
+}
+
+/// KA-56: Build provenance embedded in boot banner & companion status; production build fails
+/// closed (`FLAVOUR FAULT`) if KENC storage carries `bench-dev` state, and recovers cleanly
+/// via `trigger_factory_reset_recovery()`.
+#[test]
+fn ka56_build_identity_and_cross_flavour_fail_closed() {
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let (mut app, sh, _disp) = rig_rf(
+        "t-deck",
+        NodeRole::Client,
+        BoardRfPower::BARE_SX1262,
+        store.clone(),
+    );
+    let boot = sh.out.borrow().clone();
+    assert!(
+        boot.contains(&format!("build={BUILD_COMMIT}"))
+            && boot.contains(&format!("flavour={BUILD_FLAVOUR}")),
+        "boot banner missing build/flavour: {boot}"
+    );
+    let mut sess = companion_pair_and_cmd(&mut app, &sh, 0xB1);
+    let st = send_comp_cmd(&mut app, &sh, &mut sess, "status");
+    assert!(
+        st.contains(&format!("build={BUILD_COMMIT}"))
+            && st.contains(&format!("flav={BUILD_FLAVOUR}")),
+        "companion status missing build/flav: {st}"
+    );
+
+    #[cfg(not(any(feature = "insecure-bench-group", feature = "debug-plaintext-cli")))]
+    {
+        // Simulate KENC storage previously written by a `bench-dev` build with a dev bond.
+        let dev_store = Rc::new(RefCell::new(StoreState::default()));
+        {
+            let mut st_m = dev_store.borrow_mut();
+            st_m.map.insert("flavour.bin".to_string(), b"BDEV".to_vec());
+            st_m.map
+                .insert("companion_pub.bin".to_string(), vec![0x42u8; 32]);
+        }
+        let (mut prod_app, prod_sh, _disp2) = rig_rf(
+            "t-deck",
+            NodeRole::Client,
+            BoardRfPower::BARE_SX1262,
+            dev_store.clone(),
+        );
+        assert!(
+            prod_app.is_fault_mode(),
+            "prod build must fail closed on BDEV-stamped KENC storage"
+        );
+        assert!(
+            !prod_app.is_radio_ready(),
+            "faulted prod build must keep radio off"
+        );
+        assert!(
+            prod_sh.out.borrow().contains("dev_state_in_prod_build"),
+            "got: {}",
+            prod_sh.out.borrow()
+        );
+        // Local physical factory reset wipes KENC so next boot comes up clean.
+        assert!(prod_app.trigger_factory_reset_recovery());
+        let (clean_app, _clean_sh, _disp3) = rig_rf(
+            "t-deck",
+            NodeRole::Client,
+            BoardRfPower::BARE_SX1262,
+            dev_store,
+        );
+        assert!(!clean_app.is_fault_mode());
+        assert!(clean_app.is_radio_ready());
+    }
+}
+
+/// KA-27, KC-15, KA-16, KC-10: 8 KiB dual-sector KENC slots hold large payloads (>2.5 KiB);
+/// erased DEK with existing `KSTF` slot fails closed (`Corrupt`) and still allows `factory_reset`.
+#[test]
+fn ka27_kc15_ka16_kc10_8kib_kenc_and_fault_recovery() {
+    #[derive(Clone)]
+    struct BigFlash(Rc<RefCell<Vec<u8>>>);
+    impl RawFlash for BigFlash {
+        fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), StorageError> {
+            let m = self.0.borrow();
+            let o = offset as usize;
+            buf.copy_from_slice(&m[o..o + buf.len()]);
+            Ok(())
+        }
+        fn erase_sector(&mut self, offset: u32) -> Result<(), StorageError> {
+            let mut m = self.0.borrow_mut();
+            let o = offset as usize;
+            m[o..o + SECTOR_SIZE].fill(0xFF);
+            Ok(())
+        }
+        fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
+            let mut m = self.0.borrow_mut();
+            let o = offset as usize;
+            m[o..o + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    let raw = BigFlash(Rc::new(RefCell::new(vec![0xFFu8; 5 * SECTOR_SIZE])));
+    let mut store =
+        KencFlashStorage::open(raw.clone(), Rng::good([0x51; 32]), 0x0000, 0x2000, 0x4000)
+            .expect("8 KiB KENC open");
+    let big_val = vec![0xABu8; 2600];
+    store
+        .write("groups.bin", &big_val)
+        .expect("2600 B record fits in 8 KiB slot");
+    store
+        .write("peers.bin", &[0xCDu8; 1800])
+        .expect("second large record fits");
+    let mut out = vec![0u8; 3072];
+    let n = store.read("groups.bin", &mut out).unwrap();
+    assert_eq!(&out[..n], &big_val[..]);
+
+    // Erase DEK sector while Slot A/B still carry `KSTF` -> must fail closed (`KA-16`).
+    raw.0.borrow_mut()[0x4000..0x5000].fill(0xFF);
+    let mut faulted =
+        ResilientFlashStorage::open(raw.clone(), Rng::good([0x52; 32]), 0x0000, 0x2000, 0x4000);
+    assert_eq!(
+        faulted.read("groups.bin", &mut out),
+        Err(StorageError::Corrupt),
+        "erased DEK with KSTF slot must fail closed with StorageError::Corrupt"
+    );
+    // KC-10: factory_reset on Fault storage still erases raw flash so reboot recovers!
+    faulted
+        .factory_reset()
+        .expect("faulted storage factory_reset must succeed");
+    let mut recovered =
+        ResilientFlashStorage::open(raw, Rng::good([0x53; 32]), 0x0000, 0x2000, 0x4000);
+    assert_eq!(
+        recovered.read("groups.bin", &mut out),
+        Err(StorageError::NotFound),
+        "re-open after factory_reset must recover cleanly as virgin store"
+    );
+    recovered
+        .write("test.bin", b"ok")
+        .expect("recovered store writable");
+}
+
+/// KC-12 & KC-13: Regional profile persists across reboot; BLE RX/TX is gated off in fault mode.
+#[test]
+fn kc12_kc13_region_persistence_and_ble_fault_gate() {
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    {
+        let mut r1 = rig_with(
+            "T3-S3",
+            NodeRole::Client,
+            RngMode::Good,
+            store.clone(),
+            false,
+        );
+        let mut sess = pair_companion(&mut r1, 0xC1);
+        let rep = companion_cmd(&mut r1, &mut sess, "region eu868_1");
+        assert!(rep.contains("EU868_G1"), "got: {rep}");
+    }
+    // Reboot on same store -> region must still be EU868_G1 (868.100 MHz / SF9)!
+    let r2 = rig_with("T3-S3", NodeRole::Client, RngMode::Good, store, false);
+    assert!(
+        r2.out().contains("freq=868100000"),
+        "persisted EU868_G1 frequency must survive reboot, got: {}",
+        r2.out()
+    );
+
+    // KC-13: faulted node refuses BLE RX/TX.
+    let bad_store = Rc::new(RefCell::new(StoreState::default()));
+    bad_store.borrow_mut().io_error_once_on_read = Some("identity.bin");
+    let mut fault_rig = rig_with("DONGLE", NodeRole::Client, RngMode::Good, bad_store, false);
+    assert!(fault_rig.app.is_fault_mode());
+    fault_rig.app.set_ble_only_mode();
+    fault_rig.app.on_ble_rx_frame(0, &[0x10; 48], -50);
+    let mut ble_out = [0u8; 255];
+    assert!(
+        fault_rig.app.pop_ble_tx_frame(&mut ble_out).is_none(),
+        "faulted node must emit zero BLE TX frames"
+    );
+}
+
+/// KC-56 & KC-36: Legacy 4 KiB A/B KENC flash migrates seamlessly (and crash-safely) to the 8 KiB
+/// layout without losing identity/records, and pre-KA-19 stores gain a redundant backup DEK on open.
+#[test]
+fn kc56_kc36_legacy_4k_migration_and_backup_dek_backfill() {
+    use kestrel_bench_app::storage::{KencFlashStorage, RawFlash, SECTOR_SIZE};
+    use kestrel_hal::{SecureStorage, StorageError};
+
+    #[derive(Clone)]
+    struct RamFlash(Rc<RefCell<Vec<u8>>>);
+    impl RawFlash for RamFlash {
+        fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), StorageError> {
+            let m = self.0.borrow();
+            let o = offset as usize;
+            buf.copy_from_slice(&m[o..o + buf.len()]);
+            Ok(())
+        }
+        fn erase_sector(&mut self, offset: u32) -> Result<(), StorageError> {
+            let mut m = self.0.borrow_mut();
+            let o = offset as usize;
+            m[o..o + SECTOR_SIZE].fill(0xFF);
+            Ok(())
+        }
+        fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
+            let mut m = self.0.borrow_mut();
+            let o = offset as usize;
+            m[o..o + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    // 1. Provision store using legacy 4 KiB layout (0x0000, 0x1000, 0x2000).
+    let raw = RamFlash(Rc::new(RefCell::new(vec![0xFFu8; 5 * SECTOR_SIZE])));
+    {
+        let mut leg =
+            KencFlashStorage::open(raw.clone(), Rng::good([0x41; 32]), 0x0000, 0x1000, 0x2000)
+                .expect("open legacy 4 KiB store");
+        leg.write("identity.bin", b"LEGACY-ID-42").unwrap();
+        leg.write("epoch.bin", &7u16.to_le_bytes()).unwrap();
+    }
+    // Simulate a pre-KA-19 store lacking the backup DEK copy at offset 128 (`KC-36`).
+    raw.0.borrow_mut()[0x2000 + 128..0x2000 + 200].fill(0xFF);
+    {
+        // Re-opening in legacy layout MUST backfill backup DEK at 0x2000 + 128 (`KC-36`).
+        let _leg =
+            KencFlashStorage::open(raw.clone(), Rng::good([0x42; 32]), 0x0000, 0x1000, 0x2000)
+                .expect("legacy reopen with backup DEK backfill");
+    }
+    assert_eq!(
+        &raw.0.borrow()[0x2000 + 128..0x2000 + 132],
+        b"KDEK",
+        "KC-36: opening pre-KA-19 store must backfill backup KDEK"
+    );
+
+    // 2. Open the legacy 4 KiB flash using the new 8 KiB board layout (0x0000, 0x2000, 0x4000)
+    //    -> MUST migrate cleanly without STORAGE FAULT (`KC-56`), preserving every key & generation!
+    let mut migrated =
+        KencFlashStorage::open(raw.clone(), Rng::good([0x43; 32]), 0x0000, 0x2000, 0x4000)
+            .expect("KC-56: legacy 4 KiB flash must migrate seamlessly to 8 KiB layout");
+    let mut buf = [0u8; 64];
+    let n = migrated.read("identity.bin", &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"LEGACY-ID-42");
+    let n2 = migrated.read("epoch.bin", &mut buf).unwrap();
+    assert_eq!(&buf[..n2], &7u16.to_le_bytes());
+    // Subsequent large 8 KiB write must work cleanly and survive reopen!
+    migrated.write("groups.bin", &[0xEEu8; 2500]).unwrap();
+    drop(migrated);
+    let reopened = KencFlashStorage::open(raw, Rng::good([0x44; 32]), 0x0000, 0x2000, 0x4000)
+        .expect("reopen migrated 8 KiB store");
+    let n3 = reopened.read("identity.bin", &mut buf).unwrap();
+    assert_eq!(&buf[..n3], b"LEGACY-ID-42");
+}
+
+/// KC-61, KC-62, KC-64, KC-66, KC-35: Fault-mode power refusal, region persistence & radio
+/// recovery, bonded-device rejection of unknown clients, and fault headline/beacon honesty.
+#[test]
+fn kc61_kc62_kc64_kc66_kc35_guards_and_companion_honesty() {
+    // 1. KC-61 & KC-35: In fault mode, `set_tx_power_dbm` refuses without touching radio,
+    //    `trigger_beacon` never queues a beacon or overwrites fault, and companion `beacon` returns err.
+    let bad_store = Rc::new(RefCell::new(StoreState::default()));
+    bad_store.borrow_mut().io_error_once_on_read = Some("identity.bin");
+    let mut f = rig_with("T3-S3", NodeRole::Client, RngMode::Good, bad_store, false);
+    assert!(f.app.is_fault_mode());
+    assert!(!f.app.is_radio_ready());
+    let params_before = f.sh.tx_params.borrow().len();
+    assert!(
+        !f.app.set_tx_power_dbm(5),
+        "KC-61: set_tx_power_dbm must fail in fault mode"
+    );
+    assert!(!f.app.is_radio_ready());
+    assert_eq!(f.sh.tx_params.borrow().len(), params_before);
+    f.app.trigger_beacon();
+    assert!(
+        f.sh.tx.borrow().is_empty(),
+        "KC-35: faulted trigger_beacon must send 0 frames"
+    );
+    let mut fsess = pair_companion(&mut f, 0x91);
+    let brep = companion_cmd(&mut f, &mut fsess, "beacon");
+    assert!(
+        brep.contains("err beacon_refused"),
+        "KC-35: faulted beacon must reply err, got: {brep}"
+    );
+
+    // 2. KC-62: Unknown region byte fails closed into STORAGE FAULT on boot; failed region write
+    //    returns `err region_persist_failed` instead of `ok`.
+    let reg_store = Rc::new(RefCell::new(StoreState::default()));
+    {
+        let mut r = rig_with(
+            "T3-S3",
+            NodeRole::Client,
+            RngMode::Good,
+            reg_store.clone(),
+            false,
+        );
+        let mut sess = pair_companion(&mut r, 0x92);
+        reg_store.borrow_mut().fail_write_key = Some("region.bin");
+        let rep = companion_cmd(&mut r, &mut sess, "region eu868_1");
+        assert!(
+            rep.contains("err region_persist_failed"),
+            "KC-62: failed region write must return err, got: {rep}"
+        );
+        reg_store.borrow_mut().fail_write_key = None;
+
+        // KC-64: Failed radio reconfigure clears radio_ready, and repeating `region` when healthy
+        // actually reconfigures the radio and restores `radio_ok=true`.
+        r.sh.fail_spi.set(true);
+        let rep_fail = companion_cmd(&mut r, &mut sess, "region us915");
+        assert!(
+            rep_fail.contains("err radio_reconfigure_failed"),
+            "got: {rep_fail}"
+        );
+        assert!(!r.app.is_radio_ready());
+        r.sh.fail_spi.set(false);
+        let rep_ok = companion_cmd(&mut r, &mut sess, "region us915");
+        assert!(rep_ok.contains("ok region=US915"), "got: {rep_ok}");
+        assert!(
+            r.app.is_radio_ready(),
+            "KC-64: region retry must restore radio_ready"
+        );
+        let st = companion_cmd(&mut r, &mut sess, "status");
+        assert!(
+            st.contains("radio_ok=true") && st.contains("feats="),
+            "got: {st}"
+        );
+
+        // KC-66: On an already-bonded device, an unknown second client is rejected immediately on
+        // XX3 with `already_bonded` and leaves NO pending pairing to hijack the board button!
+        let mut hs2 = CompanionHandshake::new([0xA5; 32], [0xA6; 32], true).unwrap();
+        let mut m1 = [0u8; 128];
+        let n1 = hs2.write_msg1(&[], &mut m1).unwrap();
+        r.clear_out();
+        r.serial_line(&format!("@KS XX1 {}", hex(&m1[..n1])));
+        let xx2_hex = r
+            .out()
+            .lines()
+            .find_map(|l| l.strip_prefix("@KS XX2 "))
+            .unwrap()
+            .to_string();
+        let mut dummy = [0u8; 64];
+        hs2.read_msg2(&unhex(&xx2_hex), &mut dummy).unwrap();
+        let mut m3 = [0u8; 128];
+        let (n3, _) = hs2.write_msg3(&[], &mut m3).unwrap();
+        r.clear_out();
+        r.serial_line(&format!("@KS XX3 {}", hex(&m3[..n3])));
+        assert!(
+            r.out().contains("@KS ERR already_bonded"),
+            "KC-66: unknown client must be rejected on XX3, got: {}",
+            r.out()
+        );
+        assert!(
+            !r.app.has_pending_companion_pairing(),
+            "KC-66: rejected unknown client must not leave pending pairing active"
+        );
+    }
+    // Corrupt region.bin with unknown code (9) -> next boot must enter STORAGE FAULT (`KC-62`).
+    reg_store
+        .borrow_mut()
+        .map
+        .insert("region.bin".to_string(), vec![9u8]);
+    let r_bad_reg = rig_with("T3-S3", NodeRole::Client, RngMode::Good, reg_store, false);
+    assert!(
+        r_bad_reg.app.is_fault_mode(),
+        "KC-62: unknown region byte in region.bin must boot into STORAGE FAULT"
+    );
+}
+
+/// KC-47 & KC-19: Simultaneous pairing converges deterministically on one session with zero
+/// AuthFailed drops, and full-engine RAM footprint is verified against RFC-0001.
+#[test]
+fn kc47_kc19_simultaneous_pairing_and_engine_ram_budget() {
+    type BoardApp = BenchApp<
+        Bus,
+        Console,
+        Rng,
+        Clock,
+        Led,
+        NoopDisplay,
+        ResilientFlashStorage<DummyFlash, Rng>,
+    >;
+    struct DummyFlash;
+    impl RawFlash for DummyFlash {
+        fn read(&mut self, _: u32, _: &mut [u8]) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn erase_sector(&mut self, _: u32) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn write(&mut self, _: u32, _: &[u8]) -> Result<(), StorageError> {
+            Ok(())
+        }
+    }
+    let full_engine_bytes = core::mem::size_of::<BoardApp>();
+    eprintln!("Full BoardApp (BenchApp + ResilientFlashStorage) = {full_engine_bytes} B");
+    assert!(
+        full_engine_bytes <= 72 * 1024,
+        "Full BoardApp = {full_engine_bytes} B exceeds 72 KiB RFC-0001 engine budget"
+    );
+
+    // KC-47: Simultaneous pairing on both ends — A and B both initiate Msg1 before either receives
+    // the other's Msg1! Deterministic NodeId tie-breaker must converge both onto ONE session.
+    let mut a = rig("NODE-A", NodeRole::Client);
+    let mut b = rig("NODE-B", NodeRole::Client);
+    // Exchange beacons so both know each other's keys.
+    a.app.trigger_beacon();
+    b.app.trigger_beacon();
+    for _ in 0..10 {
+        a.sh.now.set(a.sh.now.get() + 200);
+        b.sh.now.set(b.sh.now.get() + 200);
+        a.app.poll();
+        b.app.poll();
+        for f in a.take_tx() {
+            b.rf_rx(&f);
+        }
+        for f in b.take_tx() {
+            a.rf_rx(&f);
+        }
+    }
+    let a_id_hex = format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        a.app.node_id()[0],
+        a.app.node_id()[1],
+        a.app.node_id()[2],
+        a.app.node_id()[3],
+        a.app.node_id()[4],
+        a.app.node_id()[5],
+        a.app.node_id()[6],
+        a.app.node_id()[7],
+    );
+    let b_id_hex = format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b.app.node_id()[0],
+        b.app.node_id()[1],
+        b.app.node_id()[2],
+        b.app.node_id()[3],
+        b.app.node_id()[4],
+        b.app.node_id()[5],
+        b.app.node_id()[6],
+        b.app.node_id()[7],
+    );
+    let mut sa = pair_companion(&mut a, 0x31);
+    let mut sb = pair_companion(&mut b, 0x32);
+    // Both initiate DM handshake simultaneously before either Msg1 is delivered!
+    let p_a = companion_cmd(&mut a, &mut sa, &format!("dm_init {b_id_hex}"));
+    let p_b = companion_cmd(&mut b, &mut sb, &format!("dm_init {a_id_hex}"));
+    assert!(p_a.contains("ok"), "got: {p_a}");
+    assert!(p_b.contains("ok"), "got: {p_b}");
+    a.sh.now.set(a.sh.now.get() + 100);
+    b.sh.now.set(b.sh.now.get() + 100);
+    a.app.poll();
+    b.app.poll();
+    let msg1_from_a = a.take_tx();
+    let msg1_from_b = b.take_tx();
+    assert!(!msg1_from_a.is_empty() && !msg1_from_b.is_empty());
+    // Cross-deliver both Msg1 frames!
+    for f in &msg1_from_a {
+        b.rf_rx(f);
+    }
+    for f in &msg1_from_b {
+        a.rf_rx(f);
+    }
+    // Pump Msg2 back and forth.
+    for _ in 0..15 {
+        a.sh.now.set(a.sh.now.get() + 200);
+        b.sh.now.set(b.sh.now.get() + 200);
+        a.app.poll();
+        b.app.poll();
+        for f in a.take_tx() {
+            b.rf_rx(&f);
+        }
+        for f in b.take_tx() {
+            a.rf_rx(&f);
+        }
+    }
+    a.clear_out();
+    b.clear_out();
+    // Now BOTH directions must decrypt cleanly on the very first DM with zero AuthFailed!
+    let ra = companion_cmd(&mut a, &mut sa, &format!("dm {b_id_hex} hello-from-a"));
+    assert!(ra.contains("ok dm_queued"), "got: {ra}");
+    let rb = companion_cmd(&mut b, &mut sb, &format!("dm {a_id_hex} hello-from-b"));
+    assert!(rb.contains("ok dm_queued"), "got: {rb}");
+    for _ in 0..15 {
+        a.sh.now.set(a.sh.now.get() + 200);
+        b.sh.now.set(b.sh.now.get() + 200);
+        a.app.poll();
+        b.app.poll();
+        for f in a.take_tx() {
+            b.rf_rx(&f);
+        }
+        for f in b.take_tx() {
+            a.rf_rx(&f);
+        }
+    }
+    assert!(
+        b.out().contains("DM_RX") && !b.out().contains("AuthFailed"),
+        "KC-47: A->B DM must deliver with zero AuthFailed, B out: {}",
+        b.out()
+    );
+    assert!(
+        a.out().contains("DM_RX") && !a.out().contains("AuthFailed"),
+        "KC-47: B->A DM must deliver with zero AuthFailed, A out: {}",
+        a.out()
+    );
+}
+
+/// KC-53 + KC-54 + KC-09 + KC-60: Ordinary group traffic stays <= 4/h (Nor100k) and <= 11/24h
+/// (Nvmc10k), rotated SKD persists immediately even right after ordinary group chat (`KC-54`),
+/// `group_add` persists `peers.bin` immediately for first reboot (`KC-09`), and duplicate SKD
+/// never emits `DM_RX` or `<utf8>` (`KC-60`).
+#[cfg(not(feature = "insecure-bench-group"))]
+#[test]
+fn kc53_kc54_kc09_kc60_flash_budget_skd_persistence_and_first_reboot() {
+    let store_a = Rc::new(RefCell::new(StoreState::default()));
+    let store_b = Rc::new(RefCell::new(StoreState::default()));
+    let mut a = rig_with("KC53-A", NodeRole::Client, RngMode::Good, store_a, false);
+    let mut b = rig_with(
+        "KC53-B",
+        NodeRole::Client,
+        RngMode::Good,
+        store_b.clone(),
+        false,
+    );
+    // Exchange beacons so both know each other.
+    a.app.trigger_beacon();
+    b.app.trigger_beacon();
+    for _ in 0..8 {
+        a.sh.now.set(a.sh.now.get() + 200);
+        b.sh.now.set(b.sh.now.get() + 200);
+        a.app.poll();
+        b.app.poll();
+        for f in a.take_tx() {
+            b.rf_rx(&f);
+        }
+        for f in b.take_tx() {
+            a.rf_rx(&f);
+        }
+    }
+
+    let a_id = a.app.node_id();
+    let b_id = b.app.node_id();
+    let a_hex = format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        a_id[0], a_id[1], a_id[2], a_id[3], a_id[4], a_id[5], a_id[6], a_id[7]
+    );
+    let b_hex = format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b_id[0], b_id[1], b_id[2], b_id[3], b_id[4], b_id[5], b_id[6], b_id[7]
+    );
+
+    let mut sa = pair_companion(&mut a, 0x61);
+    let mut sb = pair_companion(&mut b, 0x62);
+    // Establish DM session A <-> B.
+    let _ = companion_cmd(&mut a, &mut sa, &format!("dm_init {b_hex}"));
+    for _ in 0..12 {
+        a.sh.now.set(a.sh.now.get() + 250);
+        b.sh.now.set(b.sh.now.get() + 250);
+        a.app.poll();
+        b.app.poll();
+        for f in a.take_tx() {
+            b.rf_rx(&f);
+        }
+        for f in b.take_tx() {
+            a.rf_rx(&f);
+        }
+    }
+
+    // Create Mode A group on A, join on B, add members on both!
+    let gc = companion_cmd(&mut a, &mut sa, "group_create");
+    let gid_hex = gc
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("gid="))
+        .expect("gid in group_create reply")
+        .to_string();
+    let gj = companion_cmd(&mut b, &mut sb, &format!("group_join {gid_hex}"));
+    assert!(gj.contains("ok group_joined"), "got: {gj}");
+    let ga = companion_cmd(&mut a, &mut sa, &format!("group_add 0 {b_hex}"));
+    assert!(ga.contains("ok member_added"), "got: {ga}");
+    let gb = companion_cmd(&mut b, &mut sb, &format!("group_add 0 {a_hex}"));
+    assert!(gb.contains("ok member_added"), "got: {gb}");
+
+    // Pump initial SKD exchange so both sides have each other's chains.
+    for _ in 0..16 {
+        a.sh.now.set(a.sh.now.get() + 250);
+        b.sh.now.set(b.sh.now.get() + 250);
+        a.app.poll();
+        b.app.poll();
+        for f in a.take_tx() {
+            b.rf_rx(&f);
+        }
+        for f in b.take_tx() {
+            a.rf_rx(&f);
+        }
+    }
+
+    // KC-09: Reboot B immediately (the VERY FIRST reboot after group_add) and verify B still
+    // remembers A in its keystore and decrypts A's group message!
+    let t_rb = b.sh.now.get() + 1_000;
+    drop(b);
+    let mut b_reboot = rig_with(
+        "KC53-B",
+        NodeRole::Client,
+        RngMode::Good,
+        store_b.clone(),
+        false,
+    );
+    b_reboot.sh.now.set(t_rb);
+    let g_reply = companion_cmd(&mut a, &mut sa, "group hello-after-first-reboot");
+    assert!(g_reply.contains("ok"), "group send failed: {g_reply}");
+    for _ in 0..10 {
+        a.sh.now.set(a.sh.now.get() + 300);
+        b_reboot.sh.now.set(b_reboot.sh.now.get() + 300);
+        a.app.poll();
+        b_reboot.app.poll();
+        for f in a.take_tx() {
+            b_reboot.rf_rx(&f);
+        }
+    }
+    assert!(
+        b_reboot.out().contains("[KESTREL GROUP_RX]") && !b_reboot.out().contains("AuthFailed"),
+        "KC-09: first reboot after group_add must remember peer & decrypt group frame; out={}",
+        b_reboot.out()
+    );
+
+    // KC-60: Re-sending unchanged SKD to B must NOT emit DM_RX or `<utf8>`.
+    let _ = companion_cmd(&mut a, &mut sa, &format!("dm_init {b_hex}"));
+    for _ in 0..12 {
+        a.sh.now.set(a.sh.now.get() + 300);
+        b_reboot.sh.now.set(b_reboot.sh.now.get() + 300);
+        a.app.poll();
+        b_reboot.app.poll();
+        for f in a.take_tx() {
+            b_reboot.rf_rx(&f);
+        }
+        for f in b_reboot.take_tx() {
+            a.rf_rx(&f);
+        }
+    }
+    let _ = companion_cmd(&mut a, &mut sa, &format!("skd {b_hex}"));
+    for _ in 0..10 {
+        a.sh.now.set(a.sh.now.get() + 300);
+        b_reboot.sh.now.set(b_reboot.sh.now.get() + 300);
+        a.app.poll();
+        b_reboot.app.poll();
+        for f in a.take_tx() {
+            b_reboot.rf_rx(&f);
+        }
+    }
+    b_reboot.clear_out();
+    let _ = companion_cmd(&mut a, &mut sa, &format!("skd {b_hex}"));
+    for _ in 0..10 {
+        a.sh.now.set(a.sh.now.get() + 300);
+        b_reboot.sh.now.set(b_reboot.sh.now.get() + 300);
+        a.app.poll();
+        b_reboot.app.poll();
+        for f in a.take_tx() {
+            b_reboot.rf_rx(&f);
+        }
+    }
+    assert!(
+        !b_reboot.out().contains("DM_RX") && !b_reboot.out().contains("<utf8>"),
+        "KC-60: duplicate unchanged SKD must not surface as DM_RX or <utf8>; out={}",
+        b_reboot.out()
+    );
+
+    // KC-53 (Nor100k): Sustained ordinary group chat over 1 hour stays <= 4 flash commits/h on B!
+    let writes_before = store_b.borrow().writes.len();
+    for i in 0..40u32 {
+        let _ = companion_cmd(&mut a, &mut sa, &format!("group msg-{i}"));
+        for _ in 0..4 {
+            a.sh.now.set(a.sh.now.get() + 22_000);
+            b_reboot.sh.now.set(b_reboot.sh.now.get() + 22_000);
+            a.app.poll();
+            b_reboot.app.poll();
+            for f in a.take_tx() {
+                b_reboot.rf_rx(&f);
+            }
+        }
+    }
+    let writes_after = store_b.borrow().writes.len() - writes_before;
+    assert!(
+        writes_after <= 4,
+        "KC-53 (Nor100k): ordinary 1h group chat must stay <= 4 flash commits/h, got {writes_after}"
+    );
+
+    // KC-53 (Nvmc10k): Over a full simulated 24-hour day of steady traffic, 10k-cycle NVMC
+    // stays strictly <= 11 ordinary commits/24h (~0.46/h -> 5+ years continuous)!
+    b_reboot
+        .app
+        .set_flash_wear_profile(kestrel_bench_app::FlashWearProfile::Nvmc10k);
+    let nvmc_before = store_b.borrow().writes.len();
+    for hr in 0..24u32 {
+        for j in 0..4u32 {
+            let _ = companion_cmd(&mut a, &mut sa, &format!("group day-{hr}-{j}"));
+            a.sh.now.set(a.sh.now.get() + 900_000);
+            b_reboot.sh.now.set(b_reboot.sh.now.get() + 900_000);
+            a.app.poll();
+            b_reboot.app.poll();
+            for f in a.take_tx() {
+                b_reboot.rf_rx(&f);
+            }
+        }
+    }
+    let nvmc_day_writes = store_b.borrow().writes.len() - nvmc_before;
+    assert!(
+        nvmc_day_writes <= 11,
+        "KC-53 (Nvmc10k): 24h steady traffic must stay <= 11 ordinary commits/day, got {nvmc_day_writes}"
+    );
+
+    // KC-54: Right after ordinary group chat exhausted the ordinary budget, A re-establishes DM
+    // (the 24h simulated idle gap reaped the unpinned DM session) and rekeys -> B MUST persist
+    // the rotated SKD immediately so a reboot 1 s later still decrypts!
+    let _ = companion_cmd(&mut a, &mut sa, &format!("dm_init {b_hex}"));
+    for _ in 0..12 {
+        a.sh.now.set(a.sh.now.get() + 300);
+        b_reboot.sh.now.set(b_reboot.sh.now.get() + 300);
+        a.app.poll();
+        b_reboot.app.poll();
+        for f in a.take_tx() {
+            b_reboot.rf_rx(&f);
+        }
+        for f in b_reboot.take_tx() {
+            a.rf_rx(&f);
+        }
+    }
+    let rk = companion_cmd(&mut a, &mut sa, "rekey");
+    assert!(rk.contains("ok rekeyed"), "got: {rk}");
+    for _ in 0..12 {
+        a.sh.now.set(a.sh.now.get() + 300);
+        b_reboot.sh.now.set(b_reboot.sh.now.get() + 300);
+        a.app.poll();
+        b_reboot.app.poll();
+        for f in a.take_tx() {
+            b_reboot.rf_rx(&f);
+        }
+    }
+    let t_rb2 = b_reboot.sh.now.get() + 1_000;
+    drop(b_reboot);
+    let mut b_reboot2 = rig_with(
+        "KC53-B",
+        NodeRole::Client,
+        RngMode::Good,
+        store_b.clone(),
+        false,
+    );
+    b_reboot2.sh.now.set(t_rb2);
+    let _ = companion_cmd(&mut a, &mut sa, "group after-rekey-reboot");
+    for _ in 0..10 {
+        a.sh.now.set(a.sh.now.get() + 300);
+        b_reboot2.sh.now.set(b_reboot2.sh.now.get() + 300);
+        a.app.poll();
+        b_reboot2.app.poll();
+        for f in a.take_tx() {
+            b_reboot2.rf_rx(&f);
+        }
+    }
+    assert!(
+        b_reboot2.out().contains("[KESTREL GROUP_RX]") && !b_reboot2.out().contains("AuthFailed"),
+        "KC-54: rotated SKD must persist immediately even right after ordinary group chat; out={}",
+        b_reboot2.out()
+    );
+}
+
+/// KC-25 + KC-26 + KC-31 + KA-28: Every-boot RNG health check catches broken TRNG on already-
+/// provisioned devices (`KC-25`), companion `bridge` & `help` work in default builds (`KC-26`),
+/// `gw_peer` / `gw_peer_del` persist in KENC flash across reboot (`KC-31`), and production open
+/// serial omits `to=` / `from=` / `bytes=` / `len=` on `DM_TX`/`ACK_RX`/`GW_RX`/`ADMIN_*` (`KA-28`).
+#[test]
+fn kc25_kc26_kc31_ka28_batch4_hardening() {
+    // KC-25: Provision a healthy device first, then reboot it with a broken/stuck RNG ->
+    // MUST enter ENTROPY FAULT even though `identity.bin` already exists!
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    {
+        let mut ok_dev = rig_with(
+            "KC25-NODE",
+            NodeRole::Client,
+            RngMode::Good,
+            store.clone(),
+            false,
+        );
+        ok_dev.sh.now.set(5_000);
+        ok_dev.app.poll();
+        assert!(!ok_dev.out().contains("ENTROPY FAULT"));
+    }
+    let mut bad_rng_dev = rig_with(
+        "KC25-NODE",
+        NodeRole::Client,
+        RngMode::StuckConstant,
+        store.clone(),
+        false,
+    );
+    assert!(
+        bad_rng_dev.out().contains("reason=entropy_health_failed"),
+        "KC-25: existing provisioned device must fail closed on broken RNG at reboot; out={}",
+        bad_rng_dev.out()
+    );
+    bad_rng_dev.sh.now.set(20_000);
+    bad_rng_dev.app.poll();
+    assert!(
+        bad_rng_dev.take_tx().is_empty(),
+        "KC-25: ENTROPY FAULT must block all RF TX"
+    );
+
+    // KC-26 + KC-31: Companion `bridge`, `help`, and persisted `gw_peer` / `gw_peer_del`.
+    let gw_store = Rc::new(RefCell::new(StoreState::default()));
+    let mut dev = rig_with(
+        "KC31-DEV",
+        NodeRole::Client,
+        RngMode::Good,
+        gw_store.clone(),
+        false,
+    );
+    let mut peer = rig("KC31-GW", NodeRole::Client);
+    peer.app.trigger_beacon();
+    for _ in 0..6 {
+        peer.sh.now.set(peer.sh.now.get() + 200);
+        dev.sh.now.set(dev.sh.now.get() + 200);
+        peer.app.poll();
+        dev.app.poll();
+        for f in peer.take_tx() {
+            dev.rf_rx(&f);
+        }
+    }
+    let pid = peer.app.node_id();
+    let phex = format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        pid[0], pid[1], pid[2], pid[3], pid[4], pid[5], pid[6], pid[7]
+    );
+    let mut sess = pair_companion(&mut dev, 0x77);
+    assert!(companion_cmd(&mut dev, &mut sess, "bridge on").contains("ok bridge=on"));
+    assert!(companion_cmd(&mut dev, &mut sess, "bridge off").contains("ok bridge=off"));
+    assert!(companion_cmd(&mut dev, &mut sess, "help").contains("gw_peer_del"));
+    assert!(companion_cmd(&mut dev, &mut sess, &format!("pin {phex}")).contains("ok"));
+    let gwa = companion_cmd(&mut dev, &mut sess, &format!("gw_peer {phex}"));
+    assert!(
+        gwa.contains("ok gw_peer_authorized") && gwa.contains("saved=true"),
+        "KC-31: gw_peer must persist, got: {gwa}"
+    );
+    // Reboot dev -> gw_peer must STILL be authorized!
+    drop(dev);
+    let mut dev2 = rig_with(
+        "KC31-DEV",
+        NodeRole::Client,
+        RngMode::Good,
+        gw_store.clone(),
+        false,
+    );
+    let mut sess2 = pair_companion(&mut dev2, 0x77);
+    let gwa2 = companion_cmd(&mut dev2, &mut sess2, &format!("gw_peer {phex}"));
+    assert!(
+        gwa2.contains("ok gw_peer_already_authorized"),
+        "KC-31: gateway peer must survive reboot, got: {gwa2}"
+    );
+    let gwd = companion_cmd(&mut dev2, &mut sess2, &format!("gw_peer_del {phex}"));
+    assert!(
+        gwd.contains("ok gw_peer_removed") && gwd.contains("saved=true"),
+        "KC-31: gw_peer_del must remove & persist, got: {gwd}"
+    );
+    drop(dev2);
+    let mut dev3 = rig_with(
+        "KC31-DEV",
+        NodeRole::Client,
+        RngMode::Good,
+        gw_store.clone(),
+        false,
+    );
+    let mut sess3 = pair_companion(&mut dev3, 0x77);
+    let gwd2 = companion_cmd(&mut dev3, &mut sess3, &format!("gw_peer_del {phex}"));
+    assert!(
+        gwd2.contains("err gw_peer_not_found"),
+        "KC-31: gw_peer removal must survive reboot, got: {gwd2}"
+    );
+}
+
+/// Gate Blocker 1 (`KC-54`, `KC-16`): Forming a 3-node Mode A group in one sitting (all SKDs
+/// arriving within 60 s) MUST persist every peer's sender key immediately across both `Nor100k`
+/// and `Nvmc10k` wear profiles so an immediate reboot decrypts 3/3 members, while an insider
+/// repeat-rotation storm remains bounded by the separate `<= 4/h` (`KC-16`) cap.
+#[cfg(not(feature = "insecure-bench-group"))]
+#[test]
+fn blocker1_three_node_group_skd_persists_all_members_and_bounds_repeat_spam() {
+    use kestrel_bench_app::FlashWearProfile;
+
+    fn hex8(id: [u8; 8]) -> String {
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7]
+        )
+    }
+
+    fn pump3(a: &mut Rig, b: &mut Rig, c: &mut Rig, steps: usize, dt_ms: u64) {
+        for _ in 0..steps {
+            a.sh.now.set(a.sh.now.get() + dt_ms);
+            b.sh.now.set(b.sh.now.get() + dt_ms);
+            c.sh.now.set(c.sh.now.get() + dt_ms);
+            a.app.poll();
+            b.app.poll();
+            c.app.poll();
+            let ta = a.take_tx();
+            let tb = b.take_tx();
+            let tc = c.take_tx();
+            for f in &ta {
+                b.rf_rx(f);
+                c.rf_rx(f);
+            }
+            for f in &tb {
+                a.rf_rx(f);
+                c.rf_rx(f);
+            }
+            for f in &tc {
+                a.rf_rx(f);
+                b.rf_rx(f);
+            }
+        }
+    }
+
+    for profile in [FlashWearProfile::Nor100k, FlashWearProfile::Nvmc10k] {
+        let store_a = Rc::new(RefCell::new(StoreState::default()));
+        let store_b = Rc::new(RefCell::new(StoreState::default()));
+        let store_c = Rc::new(RefCell::new(StoreState::default()));
+        let mut a = rig_with(
+            "G3-A",
+            NodeRole::Client,
+            RngMode::Good,
+            store_a.clone(),
+            false,
+        );
+        let mut b = rig_with(
+            "G3-B",
+            NodeRole::Client,
+            RngMode::Good,
+            store_b.clone(),
+            false,
+        );
+        let mut c = rig_with(
+            "G3-C",
+            NodeRole::Client,
+            RngMode::Good,
+            store_c.clone(),
+            false,
+        );
+        a.app.set_flash_wear_profile(profile);
+        b.app.set_flash_wear_profile(profile);
+        c.app.set_flash_wear_profile(profile);
+
+        // Exchange beacons so all 3 nodes discover each other.
+        a.app.trigger_beacon();
+        b.app.trigger_beacon();
+        c.app.trigger_beacon();
+        pump3(&mut a, &mut b, &mut c, 10, 200);
+
+        let a_hex = hex8(a.app.node_id());
+        let b_hex = hex8(b.app.node_id());
+        let c_hex = hex8(c.app.node_id());
+
+        let mut sa = pair_companion(&mut a, 0x31);
+        let mut sb = pair_companion(&mut b, 0x32);
+        let mut sc = pair_companion(&mut c, 0x33);
+
+        // Establish pairwise DM sessions A<->B, A<->C, B<->C in one sitting (<10 s).
+        let _ = companion_cmd(&mut a, &mut sa, &format!("dm_init {b_hex}"));
+        pump3(&mut a, &mut b, &mut c, 8, 250);
+        let _ = companion_cmd(&mut a, &mut sa, &format!("dm_init {c_hex}"));
+        pump3(&mut a, &mut b, &mut c, 8, 250);
+        let _ = companion_cmd(&mut b, &mut sb, &format!("dm_init {c_hex}"));
+        pump3(&mut a, &mut b, &mut c, 8, 250);
+
+        // Form a 3-node Mode A group all within a few seconds (<60 s!).
+        let gc = companion_cmd(&mut a, &mut sa, "group_create");
+        let gid_hex = gc
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("gid="))
+            .expect("gid")
+            .to_string();
+        assert!(companion_cmd(&mut b, &mut sb, &format!("group_join {gid_hex}")).contains("ok"));
+        assert!(companion_cmd(&mut c, &mut sc, &format!("group_join {gid_hex}")).contains("ok"));
+        assert!(companion_cmd(&mut a, &mut sa, &format!("group_add 0 {b_hex}")).contains("ok"));
+        assert!(companion_cmd(&mut a, &mut sa, &format!("group_add 0 {c_hex}")).contains("ok"));
+        assert!(companion_cmd(&mut b, &mut sb, &format!("group_add 0 {a_hex}")).contains("ok"));
+        assert!(companion_cmd(&mut b, &mut sb, &format!("group_add 0 {c_hex}")).contains("ok"));
+        assert!(companion_cmd(&mut c, &mut sc, &format!("group_add 0 {a_hex}")).contains("ok"));
+        assert!(companion_cmd(&mut c, &mut sc, &format!("group_add 0 {b_hex}")).contains("ok"));
+        pump3(&mut a, &mut b, &mut c, 24, 250);
+        // Sanity check before reboot: confirm every node received BOTH peers' SKDs!
+        let a_pre = a.out();
+        let b_pre = b.out();
+        let c_pre = c.out();
+        assert!(
+            companion_cmd(&mut a, &mut sa, "group pre-rb-A").contains("ok"),
+            "pre-rb A"
+        );
+        b.clear_out();
+        c.clear_out();
+        pump3(&mut a, &mut b, &mut c, 8, 250);
+        assert!(
+            b.out().contains("[KESTREL GROUP_RX]") && c.out().contains("[KESTREL GROUP_RX]"),
+            "PRE-REBOOT profile={profile:?}: B and C must decrypt A;\nA_PRE={a_pre}\nB_PRE={b_pre}\nC_PRE={c_pre}\nB_NOW={}\nC_NOW={}",
+            b.out(),
+            c.out()
+        );
+
+        // Power-cycle ALL 3 nodes immediately (well within 60 s of group formation!).
+        let t_rb = a.sh.now.get() + 1_000;
+        drop(a);
+        drop(b);
+        drop(c);
+
+        let mut a = rig_with(
+            "G3-A",
+            NodeRole::Client,
+            RngMode::Good,
+            store_a.clone(),
+            false,
+        );
+        let mut b = rig_with(
+            "G3-B",
+            NodeRole::Client,
+            RngMode::Good,
+            store_b.clone(),
+            false,
+        );
+        let mut c = rig_with(
+            "G3-C",
+            NodeRole::Client,
+            RngMode::Good,
+            store_c.clone(),
+            false,
+        );
+        a.app.set_flash_wear_profile(profile);
+        b.app.set_flash_wear_profile(profile);
+        c.app.set_flash_wear_profile(profile);
+        a.sh.now.set(t_rb);
+        b.sh.now.set(t_rb);
+        c.sh.now.set(t_rb);
+        let mut sa = pair_companion(&mut a, 0x31);
+        let mut sb = pair_companion(&mut b, 0x32);
+        let mut sc = pair_companion(&mut c, 0x33);
+
+        // Every member sends one group message -> BOTH other members MUST decrypt cleanly!
+        a.clear_out();
+        b.clear_out();
+        c.clear_out();
+        assert!(companion_cmd(&mut a, &mut sa, "group from-A").contains("ok"));
+        pump3(&mut a, &mut b, &mut c, 8, 250);
+        assert!(
+            b.out().contains("[KESTREL GROUP_RX]") && c.out().contains("[KESTREL GROUP_RX]"),
+            "profile={profile:?}: B and C must decrypt A after reboot; b={} c={}",
+            b.out(),
+            c.out()
+        );
+
+        a.clear_out();
+        b.clear_out();
+        c.clear_out();
+        assert!(companion_cmd(&mut b, &mut sb, "group from-B").contains("ok"));
+        pump3(&mut a, &mut b, &mut c, 8, 250);
+        assert!(
+            a.out().contains("[KESTREL GROUP_RX]") && c.out().contains("[KESTREL GROUP_RX]"),
+            "profile={profile:?}: A and C must decrypt B after reboot; a={} c={}",
+            a.out(),
+            c.out()
+        );
+
+        a.clear_out();
+        b.clear_out();
+        c.clear_out();
+        assert!(companion_cmd(&mut c, &mut sc, "group from-C").contains("ok"));
+        pump3(&mut a, &mut b, &mut c, 8, 250);
+        assert!(
+            a.out().contains("[KESTREL GROUP_RX]") && b.out().contains("[KESTREL GROUP_RX]"),
+            "profile={profile:?}: A and B must decrypt C after reboot; a={} b={}",
+            a.out(),
+            b.out()
+        );
+
+        // KC-16 insider repeat-rotation storm test (run on Nvmc10k profile):
+        // Re-establish A<->B DM, then B spams 8 distinct rekeys inside 12 s.
+        // A MUST bound flash writes tightly during the storm AND flush the latest key after 60 s!
+        if matches!(profile, FlashWearProfile::Nvmc10k) {
+            let _ = companion_cmd(&mut a, &mut sa, &format!("dm_init {b_hex}"));
+            pump3(&mut a, &mut b, &mut c, 12, 250);
+
+            let writes_before = store_a.borrow().writes.len();
+            for _ in 0..8u8 {
+                assert!(companion_cmd(&mut b, &mut sb, "rekey").contains("ok rekeyed"));
+                pump3(&mut a, &mut b, &mut c, 4, 300);
+            }
+            let storm_writes = store_a.borrow().writes.len() - writes_before;
+            assert!(
+                storm_writes <= 3,
+                "KC-16: 8 rapid rekeys from one peer inside 12 s must be bounded (<=3 writes), got {storm_writes}"
+            );
+
+            // Advance 65 s -> deferred latest key flushes cleanly (NOT waiting 130 min!),
+            // so rebooting A at t+65 s decrypts B's 8th rotated key!
+            a.sh.now.set(a.sh.now.get() + 65_000);
+            b.sh.now.set(b.sh.now.get() + 65_000);
+            c.sh.now.set(c.sh.now.get() + 65_000);
+            a.app.poll();
+            let t_rb2 = a.sh.now.get() + 1_000;
+            drop(a);
+            let mut a2 = rig_with(
+                "G3-A",
+                NodeRole::Client,
+                RngMode::Good,
+                store_a.clone(),
+                false,
+            );
+            a2.sh.now.set(t_rb2);
+            a2.clear_out();
+            assert!(companion_cmd(&mut b, &mut sb, "group after-storm-flush").contains("ok"));
+            pump3(&mut a2, &mut b, &mut c, 8, 250);
+            assert!(
+                a2.out().contains("[KESTREL GROUP_RX]") && !a2.out().contains("AuthFailed"),
+                "KC-54: deferred SKD must flush after 60 s cooldown on Nvmc10k; out={}",
+                a2.out()
+            );
+        }
+    }
+}
+
+/// Gate Blocker 2 (`KC-56`): Right-aligned `dongle-nordic` layout migration from `main`
+/// (`0xDD000 / 0xDE000 / 0xDF000`, 3 pages) to round 3 (`0xDB000 / 0xDD000 / 0xDF000`, 5 pages)
+/// where the DEK page did not move and the legacy 4 KiB slots sit inside the new Slot B region.
+/// Verifies seamless migration, backup DEK backfill, crash recovery mid-Step-2 & mid-Step-3, and
+/// fail-closed rejection of genuinely corrupt 8 KiB stores (`KA-16`).
+#[test]
+fn blocker2_dongle_nordic_right_aligned_4k_to_8k_migration_and_power_loss() {
+    use kestrel_bench_app::storage::{KencFlashStorage, RawFlash, SECTOR_SIZE};
+    use kestrel_hal::{SecureStorage, StorageError};
+
+    const BASE: u32 = 0x000D_B000;
+    const NEW_A: u32 = BASE; // 0xDB000..0xDD000 (8 KiB)
+    const NEW_B: u32 = BASE + (SECTOR_SIZE as u32) * 2; // 0xDD000..0xDF000 (8 KiB, overlaps legacy A+B!)
+    const DEK: u32 = BASE + (SECTOR_SIZE as u32) * 4; // 0xDF000..0xE0000 (4 KiB, unchanged!)
+    const LEG_A: u32 = NEW_B; // 0xDD000 (4 KiB)
+    const LEG_B: u32 = NEW_B + SECTOR_SIZE as u32; // 0xDE000 (4 KiB)
+
+    #[derive(Clone)]
+    struct NordicRamFlash(Rc<RefCell<Vec<u8>>>);
+    impl RawFlash for NordicRamFlash {
+        fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), StorageError> {
+            let m = self.0.borrow();
+            let o = (offset - BASE) as usize;
+            buf.copy_from_slice(&m[o..o + buf.len()]);
+            Ok(())
+        }
+        fn erase_sector(&mut self, offset: u32) -> Result<(), StorageError> {
+            let mut m = self.0.borrow_mut();
+            let o = (offset - BASE) as usize;
+            m[o..o + SECTOR_SIZE].fill(0xFF);
+            Ok(())
+        }
+        fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
+            let mut m = self.0.borrow_mut();
+            let o = (offset - BASE) as usize;
+            m[o..o + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    // 1. Provision a real `main` dongle-nordic 4 KiB store at 0xDD000 / 0xDE000 / 0xDF000.
+    let raw = NordicRamFlash(Rc::new(RefCell::new(vec![0xFFu8; 5 * SECTOR_SIZE])));
+    {
+        let mut leg = KencFlashStorage::open(raw.clone(), Rng::good([0x51; 32]), LEG_A, LEG_B, DEK)
+            .expect("open main dongle-nordic 4 KiB store");
+        leg.write("identity.bin", b"NORDIC-DONGLE-ID-99").unwrap();
+        leg.write("epoch.bin", &12u16.to_le_bytes()).unwrap();
+        leg.write("peers.bin", b"PINNED-PEERS-BLOB").unwrap();
+    }
+    // Strip backup DEK to also exercise pre-KA-19 backfill during migration.
+    raw.0.borrow_mut()[4 * SECTOR_SIZE + 128..4 * SECTOR_SIZE + 200].fill(0xFF);
+    let snapshot_pre_mig = raw.0.borrow().clone();
+
+    // 2. Boot round-3 `dongle-nordic` layout (0xDB000 / 0xDD000 / 0xDF000) over `main` flash.
+    let mut migrated =
+        KencFlashStorage::open(raw.clone(), Rng::good([0x52; 32]), NEW_A, NEW_B, DEK)
+            .expect("dongle-nordic main store must migrate cleanly without STORAGE FAULT");
+    let mut buf = [0u8; 64];
+    let n = migrated.read("identity.bin", &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"NORDIC-DONGLE-ID-99");
+    let n2 = migrated.read("epoch.bin", &mut buf).unwrap();
+    assert_eq!(&buf[..n2], &12u16.to_le_bytes());
+    let n3 = migrated.read("peers.bin", &mut buf).unwrap();
+    assert_eq!(&buf[..n3], b"PINNED-PEERS-BLOB");
+    assert_eq!(
+        &raw.0.borrow()[4 * SECTOR_SIZE + 128..4 * SECTOR_SIZE + 132],
+        b"KDEK",
+        "backup DEK must be backfilled on open"
+    );
+    // Write >4 KiB total across two records in the migrated 8 KiB store and verify clean reopen!
+    migrated.write("groups.bin", &[0xABu8; 2800]).unwrap();
+    migrated.write("replay_tbl.bin", &[0xCDu8; 2500]).unwrap();
+    drop(migrated);
+    let reopened = KencFlashStorage::open(raw.clone(), Rng::good([0x53; 32]), NEW_A, NEW_B, DEK)
+        .expect("second boot after dongle-nordic migration must succeed");
+    let n4 = reopened.read("identity.bin", &mut buf).unwrap();
+    assert_eq!(&buf[..n4], b"NORDIC-DONGLE-ID-99");
+    let snapshot_post_mig = raw.0.borrow().clone();
+
+    // 3. Simulated power-loss mid-Step-2: partial/corrupt 0xDB000 while legacy 0xDD000..0xDF000
+    //    is still intact -> next boot MUST recover cleanly from legacy slots!
+    let mut mid_step2 = snapshot_pre_mig;
+    mid_step2[0..128].fill(0x5A);
+    let raw_s2 = NordicRamFlash(Rc::new(RefCell::new(mid_step2)));
+    let rec_s2 = KencFlashStorage::open(raw_s2, Rng::good([0x54; 32]), NEW_A, NEW_B, DEK)
+        .expect("power loss mid-Step-2 on dongle-nordic must recover cleanly");
+    let n5 = rec_s2.read("identity.bin", &mut buf).unwrap();
+    assert_eq!(&buf[..n5], b"NORDIC-DONGLE-ID-99");
+
+    // 4. Simulated power-loss mid-Step-3: 0xDB000 already holds complete migrated 8 KiB image,
+    //    while 0xDD000 (Slot B) was half-erased -> next boot opens Slot A cleanly!
+    let mut mid_step3 = snapshot_post_mig.clone();
+    mid_step3[2 * SECTOR_SIZE..4 * SECTOR_SIZE].fill(0xFF);
+    let raw_s3 = NordicRamFlash(Rc::new(RefCell::new(mid_step3)));
+    let rec_s3 = KencFlashStorage::open(raw_s3, Rng::good([0x55; 32]), NEW_A, NEW_B, DEK)
+        .expect("power loss mid-Step-3 on dongle-nordic must recover from Slot A");
+    let n6 = rec_s3.read("identity.bin", &mut buf).unwrap();
+    assert_eq!(&buf[..n6], b"NORDIC-DONGLE-ID-99");
+
+    // 5. Genuine corrupt 8 KiB store (valid DEK, garbage in both Slot A and Slot B) MUST still
+    //    fail closed (`StorageError::Corrupt`, `KA-16`)!
+    let mut corrupt = snapshot_post_mig;
+    corrupt[0..4 * SECTOR_SIZE].fill(0xA5);
+    let raw_corrupt = NordicRamFlash(Rc::new(RefCell::new(corrupt)));
+    let err = match KencFlashStorage::open(raw_corrupt, Rng::good([0x56; 32]), NEW_A, NEW_B, DEK) {
+        Ok(_) => panic!("KA-16: corrupt dongle-nordic store must fail closed"),
+        Err(e) => e,
+    };
+    assert_eq!(err, StorageError::Corrupt);
 }

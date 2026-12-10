@@ -56,6 +56,19 @@ When device lockdown / encrypted storage is enabled (or on targets without hardw
 3. **Lockout & Backoff Hygiene:** Failed unlock backoff MUST allow elapsed monotonic uptime (or verified RTC) to clear the delay without trapping the user in a multi-reboot loop, while persisting failure count + monotonic rollback counter (failing **closed** if the counter file is tampered with or missing).
 4. **No Passphrase-Less Public-ID Unlock Tokens:** Public device identifiers (`device_id`, BLE MAC, readable chip serial numbers) MUST NEVER be used alone to wrap the DEK. Hardware-assisted auto-unlock is permitted ONLY via genuinely unreadable hardware secrets (ESP32 eFuse HMAC/XTS, nRF54L KMU, RP2350 OTP, TPM 2.0).
 
+### 4.5 Per-Medium Flash Endurance & Write-Ahead Budget (`KC-53`)
+Security-critical persistent state (identity, monotonic boot epoch, trust floor, companion bond, region, group allowlists, rotated sender keys, and replay/counter write-ahead watermarks) MUST write directly to dual-slot authenticated flash with readback verification — never to volatile PSRAM or removable media (a removable SD card can be swapped for an older image). Volatile PSRAM holds losable runtime buffers only; optional SD traffic/audit logs are disabled by default and MUST disclose what metadata they record (`KA-28`).
+
+Ordinary traffic-driven persistence (`replay_tbl.bin`, `groups.bin`) is budgeted per storage medium from a **5-year continuous 24/7 service-life target** across two alternating KENC slots, met by design via write-ahead strides (`REPLAY_PERSIST_STRIDE = 128`, `GROUP_CHAIN_PERSIST_STRIDE = 48`, Mode B `+64` TX reserve, post-signature Mode A lookahead `128`):
+
+| Storage Medium | Verified Endurance | 5-Year 24/7 Ceiling (2 Slots) | Ordinary-Traffic Budget | Hardware Notes |
+|---|---|---|---|---|
+| **nRF52840 internal NVMC** (and unconfirmed parts) | 10,000 min P/E cycles / 4 KiB page (Nordic PS v1.11 `nENDURANCE`) | ~0.46 commits/h | **<= 11 commits / 24h** (burst `<= 2/h` paid back over 24h; 130 min debounce) | Max 2 writes per 32-bit word between erases; interrupted page erase leaves bits undefined (requires dual-slot + readback). |
+| **ESP32-S3 / ESP32-P4 SPI NOR** (GigaDevice `GD25Q128E` / `GD25Q64E`, `ESP32-S3-WROOM-1`, Winbond `W25Q*JV`) | 100,000 min P/E cycles (manufacturer datasheets + hardware JEDEC `RDID` verification) | ~4.6 commits/h | **<= 4 commits / h**, **<= 96 commits / 24h** (15 min debounce) | T-Display-P4, T-Deck, Station G2 confirmed `GD25Q128E` (`0xc8 0x4018`); XIAO-S3 `GD25Q64E` (`0xc8 0x4017`); T5-S3 Pro `0x46 0x4018` (`WROOM-1`). |
+
+- **User-initiated actions** (settings, pairing, group create/join/add/revoke, pinning, region, TX power) execute outside the ordinary-traffic budget.
+- **Remotely-triggered structural writes** (e.g. rotated Mode A `SenderKeyDist`, `KC-16`/`KC-54`) persist immediately under a dedicated tight remote-structural cap (`<= 4/h`, minimum 60 s spacing) so wear never delays legitimate rekeying while insiders cannot exhaust flash.
+
 ---
 
 ## 5. IP / MQTT Bridge Security
@@ -68,12 +81,55 @@ When device lockdown / encrypted storage is enabled (or on targets without hardw
 
 ---
 
-## 6. Cryptographically Signed OTA Firmware Updates
+## 6. Cryptographically Signed OTA Firmware Updates & Multi-Tier PKI
+
+> **Design Status:** Architecture and wire invariants signed off; operational domain adoption, root key ceremonies, and opt-in hardware fuse enablement (`KA-18`) remain explicit owner decisions.
 
 Every OTA mechanism across all targets (BLE, WiFi, Ethernet, USB, Serial, Mesh) MUST enforce:
-1. **Ed25519 Signed Manifest:** An update image is staged ONLY after verifying an Ed25519 signature (against one or more compile-time pinned release/fleet public keys, optionally $k$-of-$n$ threshold) over a Deterministic CBOR manifest containing:
-   - `target_board_id` (prevents cross-board flashing),
-   - `firmware_version` + `monotonic_security_version` (anti-rollback; MUST be `>= current_security_version`),
-   - `image_size` and `image_blake2s_256` (full-image cryptographic digest — CRC32 alone is forbidden).
-2. **Stream Authentication & Non-Blocking Transfer:** OTA downloads MUST run over an authenticated Noise or TLS session (no hardcoded default PSKs, no plaintext TCP firmware transfers) and MUST yield cooperatively so transfers cannot starve radio or watchdog tasks.
-3. **A/B Atomic Rollback:** Bootloader boots the newly flashed slot in trial mode; firmware MUST confirm self-health (radio + storage + watchdog check) within 60 seconds or automatically roll back to the known-good slot.
+
+### 6.1 Signed Envelope, Domain Separation & Hash Split
+- **Encoding & Signature:** All §6 PKI envelopes use RFC 8949 §4.2 Deterministic CBOR with **short ASCII string map keys** in canonical order (RF wire packets keep integer keys) and RFC 8032 Ed25519 verified with `verify_strict`.
+- **Signed Input:** `len16_be(topic) || topic || header_cbor || body_cbor`, where `topic` is one of:
+  - `kestrel/release` — firmware release manifest
+  - `kestrel/rotate-keys` — complete signed authority/role key-list
+  - `kestrel/current` — declarative freshness / currency statement
+  - `kestrel/key-proof` — mandatory Proof of Possession for newly introduced keys
+- **Explicit Domain:** Every `header_cbor` carries `domain` (`"prod"` or `"dev"`), `signer_id`, and `signer_ctr` (`u64`) inside the signed bytes. Production verifiers MUST reject `"dev"` envelopes and vice versa.
+- **Strict Hash Split:** `BLAKE2s-256` is used exclusively for firmware content (`image_blake2s_256`). `SHA-256` is used exclusively for PKI object/key identity (`key_id = sha256(raw_ed25519_pubkey)[..8]` / 16 hex chars, `list_sha256`, `envelope_sha256`, `root_pin_sha256`, and `KTFL` integrity trailers). The two hash domains are never shared or cross-compared.
+
+### 6.2 Per-Signer Monotonic Counters & Commit-on-Effect
+- Each active epoch maintains a fixed-size table `signer_counters[16]` mapping `key_id -> last_ctr: u64`.
+- Counters MUST be strictly increasing (`signer_ctr > last_ctr`; gaps legal) — counters, not wall-clock timestamps, are the primary anti-replay mechanism.
+- **No Pruning Within an Epoch:** Removed keys retain their tombstone counter entry until an epoch bump starts a fresh table. When all 16 slots are occupied within a single epoch, the verifier MUST **refuse** new signers (never evict an existing high-water mark), signaling an epoch bump.
+- **Commit-on-Effect Across All Three Signed Topics:** Verification alone MUST NOT burn `signer_ctr`. Across all three topics (`kestrel/release`, `kestrel/rotate-keys`, and `kestrel/current`), `signer_ctr` commits to `KTFL` only when the object takes effect (release staged/activated, rotated key-list installed, statement accepted as current). Equal-counter retries (`signer_ctr == last_ctr`) are permitted strictly for an identical `envelope_sha256` (allowing interrupted downloads/staging to resume safely).
+
+### 6.3 Role Separation, Complete Key-List, Root Rotation & Proof of Possession
+- **Active Key-List Roles (max 8 entries):**
+  - `"keys"` — routine key-list rotation signer inside the held list.
+  - `"release"` — signs `kestrel/release` within its `(boards, domain, min_sec_ver..=max_sec_ver)` scope.
+  - `"timestamp"` — signs declarative `kestrel/current` freshness statements.
+- **Routine Rotation (`"keys"`-signed `kestrel/rotate-keys`):**
+  - Advances `new.epoch == cur.epoch && new.gen == cur.gen + 1` (bounded `gen <= 1_000_000_000`).
+  - **Strict Authority Boundary:** A `"keys"`-signed rotation MUST keep `epoch`, `root_pin`, **and the entire `"keys"` role set byte-identical** — routine rotations may change `"release"` and `"timestamp"` entries only. Modifying `"keys"` entries is an authority change requiring a root-signed epoch bump.
+- **Authority / Glass-Break Rotation (Root-Signed `kestrel/rotate-keys`):**
+  - Compile-time pinned `(root_primary_pub, root_backup_pub)` are genesis/recovery anchors only (never routine signers).
+  - Advances `new.epoch == cur.epoch + 1 && new.gen == 1` (bounded `epoch <= 9999`), signed by the active `root_primary` (or `root_backup` for glass-break recovery). Installs a complete fresh key-list, resets `signer_counters` for the new epoch, and may update `root_primary_pub` (and/or `root_backup_pub` under the prior `root_backup`'s signature) by committing the new `root_pin_sha256` to `KTFL` with synchronous dual-slot readback. Once `KTFL` holds a verified epoch `> genesis_epoch`, `KTFL`'s committed `root_pin_sha256` is authoritative.
+- **Mandatory Proof of Possession (`kestrel/key-proof`):**
+  - Every `pubkey` newly introduced in a `kestrel/rotate-keys` list (absent from the currently held list) MUST carry a companion `kestrel/key-proof` signed by that new key's own private key (`signer_id == key_id(new_pubkey)`, `domain == header.domain`, `body = { "pubkey": bstr(32), "role": tstr, "target_epoch": u32, "target_gen": u32 }`). The verifier MUST validate every new key's proof before installing the list.
+
+### 6.4 Release Manifest (`kestrel/release`) & A/B Atomic Rollback
+1. **Manifest Fields:** `target_board_id` (prevents cross-board flashing), `firmware_version`, `security_version` (`>= current_security_version`), `image_size`, `image_blake2s_256` (full-image cryptographic digest — CRC32 alone is forbidden), and `build_commit` (verified by host/CI attestation at staging and by the newly booted trial image's self-test `KESTREL_BUILD_COMMIT == staged_manifest.build_commit` before confirming the A/B slot — not checked against the prior running image).
+2. **Stream Authentication & Non-Blocking Transfer:** OTA downloads MUST run over an authenticated Noise or TLS session (no hardcoded default PSKs, no plaintext TCP firmware transfers) and yield cooperatively so transfers cannot starve radio or watchdog tasks.
+3. **A/B Atomic Rollback:** Bootloader boots the newly flashed slot in trial mode; firmware MUST confirm self-health (radio + storage + watchdog + `build_commit` check) within 60 seconds or automatically roll back to the known-good slot.
+
+### 6.5 Declarative Currency Statement (`kestrel/current`)
+- Signed by an active `"timestamp"` key; strictly declarative — **never mutates `KTFL` `min_security_version`**.
+- `body_cbor`: `{ "board_id": u32, "flavour": "prod"|"dev", "sealed_at": u64, "valid_for_s": u32, "min_list_epoch": u32, "min_list_gen": u32, "expected_list_sha256": bstr(32), "expected_release": { "security_version": u32, "manifest_sha256": bstr(32) } }`.
+- Enforces `now <= sealed_at + valid_for_s` whenever a trusted/verified clock is present (offline nodes still enforce monotonic `signer_ctr` and list/release freshness, warning when clock-unverified). Refuses stale manifests/lists until the device catches up to the declared freshness floor.
+
+### 6.6 Trust Floor Persistence (`KTFL`), Erased-Floor Guard, Dev Isolation & Hardware Protection (`KA-18`)
+- **Dedicated Dual-Slot `KTFL` Region:** Stored in a dedicated A/B flash region strictly outside `KENC` (never erased by `factory_reset()`). On ESP32 targets, `ota_trust` (8 KiB) MUST be placed in an explicit committed `partitions.csv` clear of both `nvs`/`KENC` (`0x9000..0xE000`) and stock `phy_init` (`0xF000`).
+- **Deterministic Slot Selection:** When both `KTFL` slots validate, the higher `(list_epoch, list_gen, slot_seq)` tuple wins; equal tuples MUST be byte-identical, else **fail closed**.
+- **Erased-Floor Defense:** Both `KTFL` slots reading `0xFF` while `KENC` holds an existing `identity.bin` MUST be treated as a **`FLOOR FAULT`** (fail closed), never virgin boot. Every production image compiles in `(BUILD_MIN_LIST_EPOCH, BUILD_MIN_LIST_GEN, BUILD_MIN_SEC_VER)` so even virgin flash never initializes below the running image's own release floor.
+- **Dev/Prod Isolation:** `bench-dev` builds keep their dev trust floor strictly in **RAM only** and never touch `KTFL` flash sectors.
+- **Opt-In Hardware Flash Protection (`KA-18`):** Physical dual-erase of both `KTFL` and `KENC` is bounded only by platform hardware flash protection (ESP32 Secure Boot v2 / Flash Encryption / eFuse, nRF52840 `APPROTECT`). Hardware fuse locking is **opt-in only, never default**, and MUST NOT be enabled on any unit until all four prerequisites are satisfied: (a) the signed §6 OTA path is implemented and proven end-to-end, (b) a dry-run preflight checks every target eFuse/UICR bit, (c) sacrificial dev units survive full lock + signed OTA + recovery cycles, and (d) per-platform recovery documentation exists.
