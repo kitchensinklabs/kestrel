@@ -50,11 +50,12 @@ jobs:
             -lpthread -ldl -lm \
             -o /tmp/kestrel_c_abi_test
           /tmp/kestrel_c_abi_test
-      - name: Python reference vectors & tamper sweep
+      - name: Python reference vectors, tamper sweep & nRF52 DFU tool tests
         run: |
           python3 -m pip install --quiet cryptography
           python3 tests/verify_vectors.py
           python3 tests/tamper_sweep.py
+          python3 tools/test_nrf52_dfu.py -v
       - name: Cross-check no_std embedded targets (nRF52840/STM32WL, nRF54L/RP2350, ESP32-P4)
         run: |
           cargo check -p kestrel-core -p kestrel-hal -p kestrel-radio-sx126x -p kestrel-node --target thumbv7em-none-eabihf
