@@ -8,13 +8,17 @@ emit Microsoft UF2 images (`family 0xADA52840`, base `0x00026000`).
 """
 
 import argparse
+import errno
 import os
 import struct
 import subprocess
 import sys
 import time
 
-import serial
+try:
+    import serial
+except ImportError:
+    serial = None  # Only required for --port Serial DFU; --uf2 / --flash-uf2 use stdlib only.
 
 DFU_INIT_PACKET = 1
 DFU_START_PACKET = 3
@@ -85,6 +89,8 @@ def slip_decode(raw: bytes) -> bytes:
 
 class SerialDfu:
     def __init__(self, port: str, baud: int = 115200, touch: bool = False):
+        if serial is None:
+            raise RuntimeError("pyserial is required for --port Serial DFU (`pip install pyserial`)")
         self.seq = 0
         if touch:
             print(f"[dfu] 1200-baud touch on {port}...")
@@ -154,11 +160,10 @@ class SerialDfu:
                 raise TimeoutError(f"DFU ACK timeout (got {bytes(buf).hex()})")
 
     def _write_paced(self, pkt: bytes) -> None:
-        # Pace writes in 256-byte chunks so Adafruit TinyUSB's CDC RX FIFO never overflows
-        # during NVMC flash programming.
+        # Pace writes in 256-byte chunks guarded by pyserial's bounded write_timeout
+        # (avoiding unbounded per-chunk termios.tcdrain calls in ser.flush()).
         for off in range(0, len(pkt), 256):
             self.ser.write(pkt[off : off + 256])
-            self.ser.flush()
             if off + 256 < len(pkt):
                 time.sleep(0.002)
 
@@ -193,9 +198,11 @@ class SerialDfu:
         raise RuntimeError("DFU packet retry limit reached")
 
     def flash_app(self, app_bin: bytes) -> None:
-        size = len(app_bin)
-        if size == 0:
+        if len(app_bin) == 0:
             raise ValueError("refusing to flash empty firmware image")
+        if len(app_bin) % 4 != 0:
+            app_bin = app_bin + b"\xff" * (4 - (len(app_bin) % 4))
+        size = len(app_bin)
         if size > MAX_APP_BYTES:
             raise ValueError(
                 f"firmware image ({size} bytes) exceeds nRF52840 app partition limit "
@@ -205,10 +212,12 @@ class SerialDfu:
         print(f"[dfu] flashing {size} bytes (crc16=0x{fw_crc:04x})...")
 
         # 1. Start DFU (APP mode = 4, sd=0, bl=0, app=size)
+        # Nordic nRF52840 NVMC Product Specification: t_ERASEPAGE max = 89.5 ms -> wait 90 ms/page.
         start_pkt = struct.pack("<IIIII", DFU_START_PACKET, DFU_UPDATE_MODE_APP, 0, 0, size)
         self.send_packet(start_pkt, ack_timeout=5.0, allow_resync=True)
-        erase_wait = max(0.6, ((size // FLASH_PAGE_SIZE) + 1) * 0.040)
-        print(f"[dfu] start accepted; waiting {erase_wait:.2f}s for flash erase...")
+        pages = (size + FLASH_PAGE_SIZE - 1) // FLASH_PAGE_SIZE
+        erase_wait = max(0.6, pages * 0.090)
+        print(f"[dfu] start accepted; waiting {erase_wait:.2f}s for {pages}-page NVMC erase...")
         time.sleep(erase_wait)
 
         # 2. Init packet: Adafruit nRF52 Bootloader requires dev_type=0x0052 (ADAFRUIT_DEVICE_TYPE)
@@ -218,15 +227,23 @@ class SerialDfu:
         print("[dfu] init packet accepted; streaming firmware...")
 
         # 3. Data packets (512-byte chunks)
+        # Nordic nRF52840 NVMC Product Specification: t_WRITE = 41 us/word -> 1024 words/page = ~42 ms
+        # plus page-cache flush overhead -> pause 105 ms at idx % 8 == 0 (idx > 0), when the
+        # bootloader flushes cached page N upon receiving the first packet of page N+1 (KC-119).
         total_chunks = (size + DFU_PACKET_MAX_SIZE - 1) // DFU_PACKET_MAX_SIZE
         for idx in range(total_chunks):
             off = idx * DFU_PACKET_MAX_SIZE
             chunk = app_bin[off : off + DFU_PACKET_MAX_SIZE]
-            self.send_packet(struct.pack("<I", DFU_DATA_PACKET) + chunk, ack_timeout=3.0)
-            # Pause briefly after every 8th 512-byte chunk (4 KiB NVMC page boundary) so
-            # flash programming completes before the next SLIP burst arrives.
-            if (idx + 1) % 8 == 0:
-                time.sleep(0.045)
+            try:
+                self.send_packet(struct.pack("<I", DFU_DATA_PACKET) + chunk, ack_timeout=3.0)
+            except serial.SerialTimeoutException as exc:
+                pct = (idx * 100) // total_chunks
+                raise RuntimeError(
+                    f"USB-CDC write timeout at chunk {idx}/{total_chunks} ({pct}%): {exc}. "
+                    "The board is still in DFU mode; re-run to retry."
+                ) from exc
+            if idx > 0 and idx % 8 == 0:
+                time.sleep(0.105)
             if (idx + 1) % 64 == 0 or idx + 1 == total_chunks:
                 pct = ((idx + 1) * 100) // total_chunks
                 print(f"[dfu] {pct:3d}% ({idx + 1}/{total_chunks} chunks)", flush=True)
@@ -238,31 +255,74 @@ class SerialDfu:
         print("[dfu] stop packet accepted! Device activating & rebooting...")
 
 
-def write_uf2(app_bin: bytes, out_path: str, base_addr: int = 0x00026000) -> None:
+def write_uf2(
+    app_bin: bytes,
+    out_path: str,
+    base_addr: int = APP_DEFAULT_BASE,
+    allow_low_base: bool = False,
+) -> int:
     if len(app_bin) == 0:
         raise ValueError("refusing to write empty UF2 image")
-    if base_addr + len(app_bin) > KENC_FLASH_BASE:
+    if base_addr % 256 != 0:
+        raise ValueError(f"UF2 base address 0x{base_addr:08x} must be 256-byte aligned")
+    if not allow_low_base and base_addr < APP_DEFAULT_BASE:
         raise ValueError(
-            f"UF2 image end (0x{base_addr + len(app_bin):08x}) overlaps KENC flash "
+            f"UF2 base address 0x{base_addr:08x} is below SoftDevice app base "
+            f"0x{APP_DEFAULT_BASE:08x} (pass --allow-low-base to override)"
+        )
+    # KC-118: Adafruit nRF52 UF2 bootloaders require payloadSize == 256 on EVERY block
+    # (shorter final blocks are silently ignored as non-UF2, leaving the last page unwritten).
+    blocks = (len(app_bin) + 255) // 256
+    padded_end = base_addr + blocks * 256
+    if padded_end > KENC_FLASH_BASE:
+        raise ValueError(
+            f"UF2 padded image end (0x{padded_end:08x}) overlaps KENC flash "
             f"at 0x{KENC_FLASH_BASE:08x}"
         )
-    blocks = (len(app_bin) + 255) // 256
     with open(out_path, "wb") as f:
         for i in range(blocks):
-            chunk = app_bin[i * 256 : (i + 1) * 256]
+            raw_chunk = app_bin[i * 256 : (i + 1) * 256]
+            chunk = raw_chunk + b"\xff" * (256 - len(raw_chunk))
             hdr = struct.pack(
                 "<IIIIIIII",
                 UF2_MAGIC_START0,
                 UF2_MAGIC_START1,
                 UF2_FLAG_FAMILY_ID,
                 base_addr + i * 256,
-                len(chunk),
+                256,
                 i,
                 blocks,
                 NRF52840_FAMILY_ID,
             )
-            f.write(hdr + chunk + b"\x00" * (476 - len(chunk)) + struct.pack("<I", UF2_MAGIC_END))
-    print(f"[uf2] wrote {out_path} ({blocks} blocks, base=0x{base_addr:08x})")
+            f.write(hdr + chunk + b"\x00" * (476 - 256) + struct.pack("<I", UF2_MAGIC_END))
+        try:
+            f.flush()
+            os.fsync(f.fileno())
+        except OSError as exc:
+            # UF2 bootloader immediately resets and drops USB mass storage once the final block
+            # lands, which can surface as EIO/ENXIO/ENODEV on flush/fsync.
+            if exc.errno not in (errno.EIO, errno.ENXIO, errno.ENODEV):
+                raise
+    print(f"[uf2] wrote {out_path} ({blocks} x 256B blocks, base=0x{base_addr:08x})")
+    return blocks
+
+
+def read_uf2_drive_info(mount_dir: str) -> dict:
+    if not os.path.isdir(mount_dir):
+        raise FileNotFoundError(f"UF2 mount directory not found: {mount_dir}")
+    info_path = os.path.join(mount_dir, "INFO_UF2.TXT")
+    if not os.path.isfile(info_path):
+        raise RuntimeError(
+            f"refusing to copy UF2 into '{mount_dir}': INFO_UF2.TXT not found "
+            "(not a mounted UF2 bootloader drive)"
+        )
+    info = {}
+    with open(info_path, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                info[k.strip()] = v.strip()
+    return info
 
 
 def elf_to_bin(elf_path: str) -> bytes:
@@ -278,31 +338,53 @@ def main() -> int:
     ap.add_argument("--port", help="Serial DFU port (e.g. /dev/ttyACM3)")
     ap.add_argument("--baud", type=int, default=115200)
     ap.add_argument("--touch", action="store_true", help="Send 1200-baud touch to enter DFU first")
-    ap.add_argument("--uf2", help="Optional path to also write a UF2 image")
+    ap.add_argument("--uf2", help="Optional path to write a padded 256B-block UF2 image")
     ap.add_argument(
         "--flash-uf2",
-        help="Optional mounted UF2 bootloader directory (e.g. /run/media/$USER/TECHOBOOT) to flash via UF2 copy",
+        help="Mounted UF2 bootloader drive (must contain INFO_UF2.TXT, e.g. /media/$USER/TECHOBOOT)",
     )
-    ap.add_argument("--base", type=lambda s: int(s, 0), default=0x00026000)
+    ap.add_argument(
+        "--expect-board",
+        help="Optional substring required in INFO_UF2.TXT Model or Board-ID before --flash-uf2",
+    )
+    ap.add_argument("--base", type=lambda s: int(s, 0), default=APP_DEFAULT_BASE)
+    ap.add_argument(
+        "--allow-low-base",
+        action="store_true",
+        help="Allow UF2 base addresses below 0x00026000 (overrides SoftDevice guard)",
+    )
     args = ap.parse_args()
+
+    if not args.uf2 and not args.flash_uf2 and not args.port:
+        ap.error("no action specified: pass at least one of --port, --uf2, or --flash-uf2")
+    if args.flash_uf2 and args.port:
+        ap.error("--flash-uf2 and --port are mutually exclusive")
 
     with open(args.input, "rb") as f:
         magic = f.read(4)
     app_bin = elf_to_bin(args.input) if magic == b"\x7fELF" else open(args.input, "rb").read()
 
     if args.uf2:
-        write_uf2(app_bin, args.uf2, base_addr=args.base)
+        write_uf2(app_bin, args.uf2, base_addr=args.base, allow_low_base=args.allow_low_base)
 
     if args.flash_uf2:
-        import os
-
-        if not os.path.isdir(args.flash_uf2):
-            raise FileNotFoundError(f"UF2 mount directory not found: {args.flash_uf2}")
+        info = read_uf2_drive_info(args.flash_uf2)
+        model = info.get("Model", "?")
+        board_id = info.get("Board-ID", "?")
+        print(f"[uf2] target drive {args.flash_uf2}: Model='{model}' Board-ID='{board_id}'")
+        if args.expect_board:
+            needle = args.expect_board.lower()
+            if needle not in model.lower() and needle not in board_id.lower():
+                raise RuntimeError(
+                    f"UF2 board mismatch: expected '{args.expect_board}', "
+                    f"got Model='{model}' Board-ID='{board_id}'"
+                )
         dst = os.path.join(args.flash_uf2, "kestrel.uf2")
-        write_uf2(app_bin, dst, base_addr=args.base)
-        with open(dst, "rb") as f:
-            os.fsync(f.fileno())
-        print(f"[uf2] flashed {dst} cleanly; waiting for bootloader reboot...")
+        blocks = write_uf2(app_bin, dst, base_addr=args.base, allow_low_base=args.allow_low_base)
+        print(
+            f"[uf2] copied {dst} ({blocks} blocks); wait for bootloader auto-reboot "
+            "and verify the application banner over USB-CDC."
+        )
 
     if args.port:
         dfu = SerialDfu(args.port, baud=args.baud, touch=args.touch)

@@ -117,6 +117,37 @@ fn static_random_addr_from_node_id(node_id: [u8; 8]) -> Address {
     ])
 }
 
+#[cfg(feature = "ble-peripheral")]
+#[inline(never)]
+fn process_ble_write_chunk(slot: usize, reasm: &mut BleChunkReassembler, data: &[u8], now_ms: u64) {
+    let mut rx_frame = [0u8; kestrel_core::piconet::BLE_MAX_FRAME_LEN];
+    if let Ok(Some(done)) = reasm.push_chunk(data, now_ms, &mut rx_frame) {
+        if done.chan == BleChannel::KestrelWire && done.len <= LORA_MAX_FRAME_LEN {
+            let mut pkt = BleFramePkt {
+                slot,
+                buf: [0u8; LORA_MAX_FRAME_LEN],
+                len: done.len,
+                rssi: -45,
+            };
+            if let (Some(src), Some(dst)) = (rx_frame.get(..done.len), pkt.buf.get_mut(..done.len))
+            {
+                dst.copy_from_slice(src);
+                let _ = BLE_RX_QUEUE.try_send(pkt);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "ble-peripheral")]
+#[inline(never)]
+fn init_ble_host_resources()
+-> &'static mut HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> {
+    static HOST_RESOURCES: StaticCell<
+        HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX>,
+    > = StaticCell::new();
+    HOST_RESOURCES.init_with(HostResources::new)
+}
+
 /// Run the native nRF52840 BLE 5.0 piconet peripheral GATT server (up to 4 concurrent Centrals).
 #[cfg(feature = "ble-peripheral")]
 pub async fn run_ble_piconet(
@@ -129,10 +160,7 @@ pub async fn run_ble_piconet(
     use embassy_sync::mutex::Mutex;
     use embassy_time::{Duration, Instant, Timer};
 
-    static HOST_RESOURCES: StaticCell<
-        HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX>,
-    > = StaticCell::new();
-    let resources = HOST_RESOURCES.init(HostResources::new());
+    let resources = init_ble_host_resources();
     let local_addr = static_random_addr_from_node_id(local_info.node_id);
     let stack = trouble_host::new(sdc, resources)
         .set_random_address(local_addr)
@@ -269,7 +297,6 @@ pub async fn run_ble_piconet(
                     BLE_EVENT_QUEUE.try_send(BleLinkEvent::Connected(slot, peer_placeholder, -45));
 
                 let mut reasm = BleChunkReassembler::new();
-                let mut rx_frame = [0u8; kestrel_core::piconet::BLE_MAX_FRAME_LEN];
 
                 loop {
                     match conn.next().await {
@@ -290,28 +317,9 @@ pub async fn run_ble_piconet(
                                     let handle = wev.handle();
                                     if handle == tx_char.handle {
                                         let now_ms = Instant::now().as_millis();
-                                        let res = wev.with_data(|_off, data| {
-                                            reasm.push_chunk(data, now_ms, &mut rx_frame)
+                                        wev.with_data(|_off, data| {
+                                            process_ble_write_chunk(slot, &mut reasm, data, now_ms);
                                         });
-                                        if let Ok(Some(done)) = res {
-                                            if done.chan == BleChannel::KestrelWire
-                                                && done.len <= LORA_MAX_FRAME_LEN
-                                            {
-                                                let mut pkt = BleFramePkt {
-                                                    slot,
-                                                    buf: [0u8; LORA_MAX_FRAME_LEN],
-                                                    len: done.len,
-                                                    rssi: -45,
-                                                };
-                                                if let (Some(src), Some(dst)) = (
-                                                    rx_frame.get(..done.len),
-                                                    pkt.buf.get_mut(..done.len),
-                                                ) {
-                                                    dst.copy_from_slice(src);
-                                                    let _ = BLE_RX_QUEUE.try_send(pkt);
-                                                }
-                                            }
-                                        }
                                     }
                                     if let Ok(reply) = wev.accept() {
                                         reply.send().await;
@@ -427,7 +435,7 @@ pub async fn run_ble_piconet(
     static HOST_RESOURCES: StaticCell<
         HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX>,
     > = StaticCell::new();
-    let resources = HOST_RESOURCES.init(HostResources::new());
+    let resources = HOST_RESOURCES.init_with(HostResources::new);
     let local_addr = static_random_addr_from_node_id(local_info.node_id);
     let stack = trouble_host::new(sdc, resources)
         .set_random_address(local_addr)
