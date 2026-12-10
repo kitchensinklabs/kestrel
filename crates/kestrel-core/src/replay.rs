@@ -49,6 +49,22 @@ impl ReplayWindow {
         (self.max_epoch, self.max_seq, self.bitmap)
     }
 
+    /// Returns `true` iff `(epoch, seq)` is valid (non-zero) and strictly greater than the
+    /// highest committed `(max_epoch, max_seq)` in this window (or the window is empty).
+    ///
+    /// Used by `KestrelNode` (`KC-98`) so replaying an older missed signed `GROUP_DATA` frame
+    /// at or behind the peer's committed watermark never triggers sender-key recovery traffic.
+    #[must_use]
+    pub const fn is_strictly_above_max(&self, epoch: u16, seq: u32) -> bool {
+        if epoch == 0 || seq == 0 {
+            return false;
+        }
+        if self.max_epoch == 0 {
+            return true;
+        }
+        epoch > self.max_epoch || (epoch == self.max_epoch && seq > self.max_seq)
+    }
+
     /// Read-only check prior to AEAD/signature verification (never mutates state).
     #[must_use]
     pub const fn check(&self, epoch: u16, seq: u32) -> ReplayVerdict {
@@ -124,5 +140,22 @@ mod tests {
         assert!(w.commit(1, 37)); // 63 behind -> accepted
         assert!(w.commit(2, 1)); // new epoch after sender reboot
         assert!(!w.commit(1, 200)); // old epoch rejected permanently
+    }
+
+    #[test]
+    fn strictly_above_max_tracks_high_watermark() {
+        let mut w = ReplayWindow::new();
+        assert!(!w.is_strictly_above_max(0, 1));
+        assert!(!w.is_strictly_above_max(1, 0));
+        assert!(w.is_strictly_above_max(1, 1));
+        assert!(w.commit(1, 10));
+        assert!(!w.is_strictly_above_max(1, 5)); // missed in-window frame behind max
+        assert!(!w.is_strictly_above_max(1, 10)); // equal to max
+        assert!(w.is_strictly_above_max(1, 11)); // strictly above max
+        assert!(w.is_strictly_above_max(2, 1)); // strictly higher epoch
+        assert!(w.commit(2, 1));
+        assert!(!w.is_strictly_above_max(1, 999)); // older epoch
+        assert!(!w.is_strictly_above_max(2, 1));
+        assert!(w.is_strictly_above_max(2, 2));
     }
 }

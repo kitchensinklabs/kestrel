@@ -465,6 +465,9 @@ def gen_05_sender_key_groups() -> dict:
     _, dec_sym, signed_sym = sym_rx.decrypt_group(sym_frame, ks)
     assert signed_sym is False and dec_sym[1] == "Sensor 42"
 
+    # Mode A SenderKeyReq (app_port = 3, DM-only 2-entry Deterministic CBOR map)
+    skd_req_cbor = cbor_encode({0: APP_PORT_SENDER_KEY_DIST, 1: group_id})
+
     return {
         "suite": "05_sender_key_groups",
         "alice_ed_seed_hex": hx(alice.ed_priv),
@@ -480,6 +483,8 @@ def gen_05_sender_key_groups() -> dict:
         "other_group_id_hex": hx(other_group_id),
         "sym_secret_hex": hx(sym_secret),
         "expected_mode_b_frame_hex": hx(sym_frame),
+        "expected_sender_key_req_cbor_hex": hx(skd_req_cbor),
+        "expected_sender_key_req_len": len(skd_req_cbor),
         "expected_dm_only_ports": [APP_PORT_SENDER_KEY_DIST, APP_PORT_ADMIN],
     }
 

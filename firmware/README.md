@@ -163,3 +163,8 @@ cargo run -p kestrel-cli -- ota-sign release.key 0x4B535034 0.13.0 13 firmware.b
 cargo run -p kestrel-cli -- ota-verify <pinned_ed25519_pub_hex_64> 0x4B535034 13 release.kmf firmware.bin
 cargo run -p kestrel-cli -- --port /dev/ttyACM1 --yes ota-check <pinned_ed25519_pub_hex_64> 0x4B535034 13 release.kmf
 ```
+
+## Upgrade & Storage Migration Compatibility Notes (`KC-85`, `KC-92`)
+
+- **Mode A `epoch_root` forward-secrecy upgrade (`KC-59`, `KC-85`):** Starting with PR #1 (`bb74629`), Mode A `SenderKeyDist` (`app_port = 3`, key `5`) and persisted `groups.bin` (`KGR2`/`KGR3`) store **`next_epoch_root` (`R_{E+1}`)** instead of the current boot's root (`R_E`), so neither an SKD nor an at-rest dump can re-derive earlier messages from the current boot. Upgrade a fleet together; mixed pre-PR#1 and post-PR#1 nodes do not stay in step across silent sender reboots (automatic rate-limited sender-key recovery / a DM handshake re-syncs if mixed nodes communicate).
+- **One-way `KENC` 4 KiB → 8 KiB storage migration (`KC-56`, `KC-92`):** Upgrading from pre-PR#1 firmware automatically migrates legacy 4 KiB `KENC` slots into the 8 KiB A/B slot layout on first boot while preserving identity, monotonic boot epoch, peers, groups, and companion bond. Downgrading back to pre-PR#1 firmware after migration is unsupported (use `--erase-kenc` before flashing an older pre-migration image).

@@ -339,6 +339,19 @@ def verify_05(data: dict) -> int:
         except CryptoError as err:
             check(err.code == "DmOnlyPortForbiddenInGroup", "dm-only port check")
     passed += 1
+
+    # Mode A SenderKeyReq (RFC-0003 §5.1, app_port = 3, DM-only 2-entry Deterministic CBOR)
+    req_raw = cbor_encode({0: APP_PORT_SENDER_KEY_DIST, 1: gid})
+    check(req_raw.hex() == data["expected_sender_key_req_cbor_hex"], "sender_key_req cbor hex")
+    check(len(req_raw) == data["expected_sender_key_req_len"] == 38, "sender_key_req len")
+    req_dec = cbor_decode(req_raw)
+    check(req_dec == {0: APP_PORT_SENDER_KEY_DIST, 1: gid}, "sender_key_req round-trip")
+    try:
+        gtx.encrypt_group(alice, 1, 9, req_dec)
+        raise AssertionError("SenderKeyReq must be rejected in Mode A GROUP_DATA")
+    except CryptoError as err:
+        check(err.code == "DmOnlyPortForbiddenInGroup", "sender_key_req forbidden in group")
+    passed += 1
     return passed
 
 

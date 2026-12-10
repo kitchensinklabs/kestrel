@@ -148,6 +148,19 @@ Kestrel provides two explicit group security modes, configured per group via its
   4. Wire body: `ct || tag(16) || sig(64)`. (Overhead on LoRa: `26 + 16 + 64 = 106 B` -> **149 bytes** of encrypted CBOR payload.)
 - **Receiver checks (order matters):** Verify explicit member allowlist (`KA-33`) and `sig` via `Ed25519::verify_strict` under $A$'s known `ik_pub` **first** before any forward chain/epoch lookahead (bounded to `MAX_SENDER_RATCHET_SKIP = 128` chain steps and `MAX_EPOCH_RATCHET_JUMP = 512` epoch steps post-signature, with 8 cached skipped keys for out-of-order delivery). No other member of the group can forge a message from $A$.
 - **Member Revocation / Rotation:** Removing a member requires rotating `group_id` (or distributing a fresh `sender_chain_key` only to remaining members over their DMs).
+- **Mode A Sender Key Recovery (`SenderKeyReq`, `app_port = 3`, DM-only):**
+  When a receiver loses or falls out of sync with an allow-listed member's Mode A chain (for example after a receiver power cycle inside an SKD persistence throttle window or `> 128` missed frames), it MAY request the sender's current `SenderKeyDist` using a compact 2-entry Deterministic CBOR map (`0xA2`, 38 bytes exact):
+  ```text
+  {
+    0: 3,             // app_port = APP_PORT_SENDER_KEY_DIST (DM-only)
+    1: bstr(32),      // group_id
+  }
+  ```
+  `SenderKeyReq` is distinguished on the wire from `SenderKeyDist` by map length (`0xA2` vs `0xA5`/`0xA6`), MUST be transmitted strictly inside an authenticated forward-secret `DM_DATA` frame with `want_ack = 0`, and MUST be rejected on `GROUP_DATA`.
+  - **Strict anti-replay trigger:** A receiver MUST NOT schedule recovery unless the triggering `GROUP_DATA` frame (1) passes `Ed25519::verify_strict` under an allow-listed, non-revoked member's key, (2) fails decryption with `MissingSenderChain` or `SkipLimitExceeded`, (3) has `hdr.epoch >= installed_sender_epoch` (if a chain is installed), and (4) carries `(hdr.epoch, hdr.seq)` **strictly above** the peer's committed replay-window high-watermark `(max_epoch, max_seq)`. Replaying older missed frames at or behind the replay window MUST NEVER trigger recovery.
+  - **Negative feedback, dead-DM fallback, and jitter:** Requesters MUST apply CSPRNG transmission jitter (preventing synchronized group-wide bursts), per-`(group_id, peer_id)` exponential backoff (`30 s -> 60 s -> 120 s -> 240 s`) with a hard stop after `5` attempts (reset only on successful key sync, group delivery, or explicit owner action, so removed members go silent), and dead-session fallback (after `2` unanswered `SenderKeyReq`s on an existing DM session, drop the stale DM session and initiate a fresh `Noise_IK` handshake without evicting recently-active non-group owner private chats).
+  - **Responder authorization and rate limiting:** Responders MUST verify that `src_id` is currently allow-listed and not revoked for the exact `group_id` named in key `1` (dropping unauthorized or unknown-group requests with zero reply), and MUST rate-limit `SenderKeyDist` replies per `(group_id, src_id)` (at most 1 reply per `60 s`) with CSPRNG delay jitter.
+  - **Backwards compatibility:** Nodes predating `SenderKeyReq` do not reply to `0xA2` maps on `app_port = 3`; the requester's bounded exponential backoff with hard stop ensures silent termination.
 
 ### 5.2 Mode B: Symmetric Group Key (Explicit Opt-In for Trusted Closed Teams Only)
 - For bandwidth-critical sensor/telemetry groups where every member is mutually trusted (no A3 intra-group threat) and full 213-byte LoRa payloads are required:

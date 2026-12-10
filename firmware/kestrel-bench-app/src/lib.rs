@@ -665,6 +665,9 @@ struct PendingHandshake {
     peer_id: [u8; 8],
     hs: NoiseHandshake,
     initiated_ms: u64,
+    /// `true` when initiated automatically by background SKD recovery (`KC-98`), so completing
+    /// the handshake cannot evict recently-active non-group owner private chats (`KC-01`).
+    is_recovery: bool,
 }
 
 struct BootPrep {
@@ -754,6 +757,269 @@ impl SkdPeerSaveRate {
     }
 }
 
+/// Compact per-`(group_idx, peer_id)` cooldown entry (seconds resolution) used for SKD
+/// reciprocation (`KC-103`) and `SenderKeyReq` reply rate-limiting (`KC-98`, `KA-10`).
+#[derive(Clone, Copy)]
+struct SkdPeerCooldown {
+    used: bool,
+    group_idx: u8,
+    peer_id: [u8; 8],
+    last_s: u32,
+}
+
+impl SkdPeerCooldown {
+    const fn empty() -> Self {
+        Self {
+            used: false,
+            group_idx: 0,
+            peer_id: [0u8; 8],
+            last_s: 0,
+        }
+    }
+}
+
+/// Per-`(group_idx, peer_id)` sender-key recovery state (`KC-98`, `KA-10`):
+/// - Exponential backoff (`30 s -> 60 s -> 120 s -> 240 s`) with a hard stop at
+///   `SKD_RECOVERY_MAX_ATTEMPTS = 5` so a removed member stops requesting forever.
+/// - Tracks consecutive unanswered `SenderKeyReq` messages sent on an existing DM session; after
+///   `SKD_RECOVERY_DEAD_DM_REQS = 2` unanswered requests, drops the stale/dead DM session and
+///   re-handshakes (`Noise_IK`) so sender power-cycles and eviction splits self-heal.
+#[derive(Clone, Copy)]
+struct SkdRecoveryState {
+    used: bool,
+    group_idx: u8,
+    attempts: u8,
+    unanswered_reqs: u8,
+    peer_id: [u8; 8],
+    next_allowed_s: u32,
+}
+
+impl SkdRecoveryState {
+    const fn empty() -> Self {
+        Self {
+            used: false,
+            group_idx: 0,
+            attempts: 0,
+            unanswered_reqs: 0,
+            peer_id: [0u8; 8],
+            next_allowed_s: 0,
+        }
+    }
+}
+
+/// Queued automatic Mode A sender-key recovery work item (`KC-98`, `KA-10`).
+#[derive(Clone, Copy)]
+struct PendingSkdRecovery {
+    used: bool,
+    group_idx: u8,
+    via_ble: bool,
+    hs_started: bool,
+    peer_id: [u8; 8],
+    next_action_ms: u64,
+    expires_ms: u64,
+}
+
+impl PendingSkdRecovery {
+    const fn empty() -> Self {
+        Self {
+            used: false,
+            group_idx: 0,
+            via_ble: false,
+            hs_started: false,
+            peer_id: [0u8; 8],
+            next_action_ms: 0,
+            expires_ms: 0,
+        }
+    }
+}
+
+const SKD_RECOVERY_COOLDOWN_S: u32 = 60;
+const SKD_RECOVERY_BASE_BACKOFF_S: u32 = 30;
+const SKD_RECOVERY_MAX_ATTEMPTS: u8 = 5;
+const SKD_RECOVERY_DEAD_DM_REQS: u8 = 2;
+const SKD_RECOVERY_GLOBAL_PACE_MS: u64 = 1_500;
+const SKD_RECOVERY_TTL_MS: u64 = 120_000;
+
+fn skd_recovery_can_schedule(
+    table: &[SkdRecoveryState],
+    g_idx: usize,
+    peer_id: [u8; 8],
+    now_s: u32,
+) -> bool {
+    let g_u8 = g_idx.min(usize::from(u8::MAX)) as u8;
+    if let Some(e) = table
+        .iter()
+        .find(|e| e.used && e.group_idx == g_u8 && e.peer_id == peer_id)
+    {
+        if e.attempts >= SKD_RECOVERY_MAX_ATTEMPTS {
+            return false;
+        }
+        return now_s >= e.next_allowed_s;
+    }
+    true
+}
+
+fn skd_recovery_unanswered(table: &[SkdRecoveryState], g_idx: usize, peer_id: [u8; 8]) -> u8 {
+    let g_u8 = g_idx.min(usize::from(u8::MAX)) as u8;
+    table
+        .iter()
+        .find(|e| e.used && e.group_idx == g_u8 && e.peer_id == peer_id)
+        .map_or(0, |e| e.unanswered_reqs)
+}
+
+fn skd_recovery_slot_mut(
+    table: &mut [SkdRecoveryState],
+    g_idx: usize,
+    peer_id: [u8; 8],
+) -> Option<&mut SkdRecoveryState> {
+    if table.is_empty() {
+        return None;
+    }
+    let g_u8 = g_idx.min(usize::from(u8::MAX)) as u8;
+    if let Some(pos) = table
+        .iter()
+        .position(|e| e.used && e.group_idx == g_u8 && e.peer_id == peer_id)
+    {
+        return table.get_mut(pos);
+    }
+    let target = if let Some(pos) = table.iter().position(|e| !e.used) {
+        pos
+    } else {
+        // Prefer evicting the earliest-expiring non-stopped entry so hard-stopped entries for
+        // removed members (`next_allowed_s == u32::MAX`) are retained.
+        let mut victim = 0usize;
+        for idx in 1..table.len() {
+            if table[idx].next_allowed_s < table[victim].next_allowed_s {
+                victim = idx;
+            }
+        }
+        victim
+    };
+    let slot = table.get_mut(target)?;
+    *slot = SkdRecoveryState {
+        used: true,
+        group_idx: g_u8,
+        attempts: 0,
+        unanswered_reqs: 0,
+        peer_id,
+        next_allowed_s: 0,
+    };
+    Some(slot)
+}
+
+fn skd_recovery_record_attempt(
+    table: &mut [SkdRecoveryState],
+    g_idx: usize,
+    peer_id: [u8; 8],
+    now_s: u32,
+    sent_req_on_dm: bool,
+) {
+    if let Some(slot) = skd_recovery_slot_mut(table, g_idx, peer_id) {
+        let shift = u32::from(slot.attempts.min(4));
+        slot.attempts = slot.attempts.saturating_add(1);
+        if sent_req_on_dm {
+            slot.unanswered_reqs = slot.unanswered_reqs.saturating_add(1);
+        } else {
+            slot.unanswered_reqs = 0;
+        }
+        if slot.attempts >= SKD_RECOVERY_MAX_ATTEMPTS {
+            slot.next_allowed_s = u32::MAX;
+        } else {
+            let backoff = SKD_RECOVERY_BASE_BACKOFF_S.saturating_mul(1u32 << shift);
+            slot.next_allowed_s = now_s.saturating_add(backoff);
+        }
+    }
+}
+
+fn skd_recovery_note_post_hs_req(table: &mut [SkdRecoveryState], g_idx: usize, peer_id: [u8; 8]) {
+    if let Some(slot) = skd_recovery_slot_mut(table, g_idx, peer_id) {
+        slot.unanswered_reqs = slot.unanswered_reqs.saturating_add(1);
+    }
+}
+
+fn skd_recovery_reset(table: &mut [SkdRecoveryState], g_idx: usize, peer_id: [u8; 8]) {
+    let g_u8 = g_idx.min(usize::from(u8::MAX)) as u8;
+    for e in table.iter_mut() {
+        if e.used && e.group_idx == g_u8 && e.peer_id == peer_id {
+            *e = SkdRecoveryState::empty();
+        }
+    }
+}
+
+fn skd_recovery_reset_peer(table: &mut [SkdRecoveryState], peer_id: [u8; 8]) {
+    for e in table.iter_mut() {
+        if e.used && e.peer_id == peer_id {
+            *e = SkdRecoveryState::empty();
+        }
+    }
+}
+
+fn skd_recovery_reset_group(table: &mut [SkdRecoveryState], g_idx: usize) {
+    let g_u8 = g_idx.min(usize::from(u8::MAX)) as u8;
+    for e in table.iter_mut() {
+        if e.used && e.group_idx == g_u8 {
+            *e = SkdRecoveryState::empty();
+        }
+    }
+}
+
+fn skd_recovery_clear_unanswered_for_peer(table: &mut [SkdRecoveryState], peer_id: [u8; 8]) {
+    for e in table.iter_mut() {
+        if e.used && e.peer_id == peer_id {
+            e.unanswered_reqs = 0;
+        }
+    }
+}
+
+fn skd_cooldown_active(
+    table: &[SkdPeerCooldown],
+    g_idx: usize,
+    peer_id: [u8; 8],
+    now_s: u32,
+) -> bool {
+    let g_u8 = g_idx.min(usize::from(u8::MAX)) as u8;
+    table.iter().any(|e| {
+        e.used
+            && e.group_idx == g_u8
+            && e.peer_id == peer_id
+            && now_s.saturating_sub(e.last_s) < SKD_RECOVERY_COOLDOWN_S
+    })
+}
+
+fn skd_cooldown_record(table: &mut [SkdPeerCooldown], g_idx: usize, peer_id: [u8; 8], now_s: u32) {
+    let g_u8 = g_idx.min(usize::from(u8::MAX)) as u8;
+    if let Some(slot) = table
+        .iter_mut()
+        .find(|e| e.used && e.group_idx == g_u8 && e.peer_id == peer_id)
+    {
+        slot.last_s = now_s;
+        return;
+    }
+    if let Some(slot) = table.iter_mut().find(|e| !e.used) {
+        *slot = SkdPeerCooldown {
+            used: true,
+            group_idx: g_u8,
+            peer_id,
+            last_s: now_s,
+        };
+        return;
+    }
+    let mut oldest = 0usize;
+    for idx in 1..table.len() {
+        if table[idx].last_s < table[oldest].last_s {
+            oldest = idx;
+        }
+    }
+    if let Some(slot) = table.get_mut(oldest) {
+        *slot = SkdPeerCooldown {
+            used: true,
+            group_idx: g_u8,
+            peer_id,
+            last_s: now_s,
+        };
+    }
+}
+
 /// Interactive Kestrel v1 RF hardware bench controller.
 pub struct BenchApp<
     B: Sx126xBus,
@@ -795,7 +1061,12 @@ pub struct BenchApp<
     keystore_saves_this_hour: u8,
     keystore_save_backoff_until_ms: u64,
     keystore_save_fail_streak: u8,
-    last_skd_recip_peer: Option<([u8; 8], u64)>,
+    skd_recip_log: [SkdPeerCooldown; 16],
+    skd_recovery_states: [SkdRecoveryState; 16],
+    skd_req_reply_rates: [SkdPeerCooldown; 16],
+    pending_skd_recovery: [PendingSkdRecovery; 8],
+    last_skd_recovery_tx_ms: u64,
+    skd_save_fail_streak: u8,
     led_activity_until_ms: u64,
     silicon_ver: [u8; 6],
     radio_ready: bool,
@@ -1080,7 +1351,12 @@ impl<
             keystore_saves_this_hour: 0,
             keystore_save_backoff_until_ms: 0,
             keystore_save_fail_streak: 0,
-            last_skd_recip_peer: None,
+            skd_recip_log: [SkdPeerCooldown::empty(); 16],
+            skd_recovery_states: [SkdRecoveryState::empty(); 16],
+            skd_req_reply_rates: [SkdPeerCooldown::empty(); 16],
+            pending_skd_recovery: [PendingSkdRecovery::empty(); 8],
+            last_skd_recovery_tx_ms: 0,
+            skd_save_fail_streak: 0,
             led_activity_until_ms: boot_ms.saturating_add(400),
             silicon_ver: [b'?'; 6],
             radio_ready: false,
@@ -1534,11 +1810,12 @@ impl<
             // ratcheted chains saved in `groups.bin` never permanently desynchronize group chat.
             if has_persisted_bench_grp {
                 if let Some(grp) = self.node.group_mut(0) {
+                    grp.clear_auto_group_owner_flags(own_id);
                     let _ = grp.allow_member(own_id);
                     let _ =
                         grp.set_sender_chain(own_id, derive_bench_sender_chain(&own_id, own_epoch));
                     for &(pid, ep) in restored_peers.get(..restored_peer_cnt).unwrap_or(&[]) {
-                        let _ = grp.allow_member(pid);
+                        let _ = grp.allow_member_auto(pid);
                         let _ = grp.set_sender_chain(pid, derive_bench_sender_chain(&pid, ep));
                     }
                 }
@@ -1550,7 +1827,7 @@ impl<
                 let _ = grp.set_sender_chain(own_id, own_chain);
                 for &(pid, ep) in restored_peers.get(..restored_peer_cnt).unwrap_or(&[]) {
                     let chain = derive_bench_sender_chain(&pid, ep);
-                    let _ = grp.allow_member(pid);
+                    let _ = grp.allow_member_auto(pid);
                     let _ = grp.set_sender_chain(pid, chain);
                 }
                 let _ = self.node.install_group(grp);
@@ -2842,6 +3119,7 @@ impl<
                         self.node.clear_groups_dirty();
                         self.last_groups_save_ms = now;
                         self.groups_ever_saved = true;
+                        self.skd_save_fail_streak = 0;
                         self.skd_repeat_saves_this_hour =
                             self.skd_repeat_saves_this_hour.saturating_add(1);
                         self.skd_deferred_save_due_ms = None;
@@ -2852,13 +3130,29 @@ impl<
                             self.last_keystore_save_ms = now;
                         }
                     } else {
-                        self.skd_deferred_save_due_ms = Some(now.saturating_add(15_000));
+                        // KC-102: Exponential backoff on failing SKD flash save (15 s -> 30 s ->
+                        // 60 s -> 120 s -> 240 s -> 480 s -> 960 s) instead of erasing every 15 s.
+                        let shift = u32::from(self.skd_save_fail_streak.min(6));
+                        let backoff = 15_000u64.saturating_mul(1u64 << shift);
+                        self.skd_save_fail_streak = self.skd_save_fail_streak.saturating_add(1);
+                        self.skd_deferred_save_due_ms = Some(now.saturating_add(backoff));
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL WARN] skd_save_failed streak={} retry_ms={}",
+                            self.skd_save_fail_streak,
+                            backoff
+                        );
                     }
                 } else {
                     self.skd_deferred_save_due_ms =
                         Some(self.skd_saves_hour_start_ms.saturating_add(3_600_000));
                 }
             }
+        }
+
+        // 2b-ter. Drain rate-limited automatic Mode A sender-key recovery (`KC-98`, `KA-10`).
+        if (self.radio_ready || self.ble_only) && self.fault_mode.is_none() {
+            self.poll_skd_recovery(now);
         }
 
         // 2c. Stride & debounced `groups.bin` persistence (`KA-10`, `KC-53`, `KC-14`)
@@ -3610,6 +3904,15 @@ impl<
             }
         }
 
+        // KC-98 / KA-10: When an Ed25519-authenticated Mode A `GroupData` frame from an
+        // allow-listed member failed decryption due to a missing or out-of-sync sender chain,
+        // enqueue a rate-limited sender-key recovery request (while preserving `OpaqueTransit`).
+        if let Some((g_idx, sync_src)) = report.group_key_sync_needed {
+            if self.fault_mode.is_none() && sync_src != *self.node.identity().node_id() {
+                self.queue_skd_recovery(g_idx, sync_src, via_ble, now);
+            }
+        }
+
         match report.event {
             RxEvent::BeaconAccepted { src_id } => {
                 // Install or refresh the verified peer's default bench Mode A sender chain
@@ -3661,7 +3964,7 @@ impl<
                     if (should_install || missing_chain) && !is_custom {
                         if let Some(grp) = self.node.group_mut(0) {
                             let chain = derive_bench_sender_chain(&src_id, hdr.epoch);
-                            let _ = grp.allow_member(src_id);
+                            let _ = grp.allow_member_auto(src_id);
                             let _ = grp.set_sender_chain(src_id, chain);
                         }
                     }
@@ -3788,6 +4091,9 @@ impl<
                         text,
                     );
                 }
+                // Receiving an authenticated DM proves the session is alive at the peer; clear
+                // unanswered-request streak without resetting total recovery backoff attempts.
+                skd_recovery_clear_unanswered_for_peer(&mut self.skd_recovery_states, src_id);
             }
             RxEvent::SenderKeyInstalled {
                 group_idx,
@@ -3881,28 +4187,49 @@ impl<
                         self.skd_repeat_saves_this_hour < 4
                             && (peer_saves == 1 || now_s.saturating_sub(peer_last_s) >= 60)
                     };
-                    if allow_skd_save && self.node.save_groups(&mut self.storage).is_ok() {
-                        self.node.clear_groups_dirty();
-                        self.last_groups_save_ms = now;
-                        self.groups_ever_saved = true;
-                        self.skd_deferred_save_due_ms = None;
-                        self.skd_peer_rates[slot_idx].saves_this_hour =
-                            peer_saves.saturating_add(1);
-                        self.skd_peer_rates[slot_idx].last_save_s = now_s;
-                        if is_first_for_peer {
-                            self.skd_first_saves_this_hour =
-                                self.skd_first_saves_this_hour.saturating_add(1);
+                    if allow_skd_save {
+                        if self.node.save_groups(&mut self.storage).is_ok() {
+                            self.node.clear_groups_dirty();
+                            self.last_groups_save_ms = now;
+                            self.groups_ever_saved = true;
+                            self.skd_save_fail_streak = 0;
+                            self.skd_deferred_save_due_ms = None;
+                            self.skd_peer_rates[slot_idx].saves_this_hour =
+                                peer_saves.saturating_add(1);
+                            self.skd_peer_rates[slot_idx].last_save_s = now_s;
+                            if is_first_for_peer {
+                                self.skd_first_saves_this_hour =
+                                    self.skd_first_saves_this_hour.saturating_add(1);
+                            } else {
+                                self.skd_repeat_saves_this_hour =
+                                    self.skd_repeat_saves_this_hour.saturating_add(1);
+                            }
+                            // KC-09: Persist protected group member keys immediately when dirty so
+                            // first reboot never forgets the sender whose SKD we just installed.
+                            if self.node.keystore_needs_persist()
+                                && self.node.save_keystore(&mut self.storage).is_ok()
+                            {
+                                self.node.clear_keystore_dirty();
+                                self.last_keystore_save_ms = now;
+                            }
                         } else {
-                            self.skd_repeat_saves_this_hour =
-                                self.skd_repeat_saves_this_hour.saturating_add(1);
-                        }
-                        // KC-09: Persist protected group member keys immediately when dirty so
-                        // first reboot never forgets the sender whose SKD we just installed.
-                        if self.node.keystore_needs_persist()
-                            && self.node.save_keystore(&mut self.storage).is_ok()
-                        {
-                            self.node.clear_keystore_dirty();
-                            self.last_keystore_save_ms = now;
+                            // KC-102: Log and track the VERY FIRST SKD flash-save failure as well
+                            // as subsequent deferred retries, and schedule with exponential backoff.
+                            let shift = u32::from(self.skd_save_fail_streak.min(6));
+                            let backoff = 15_000u64.saturating_mul(1u64 << shift);
+                            self.skd_save_fail_streak = self.skd_save_fail_streak.saturating_add(1);
+                            self.node.mark_groups_dirty();
+                            let next_due = now.saturating_add(backoff);
+                            self.skd_deferred_save_due_ms = Some(
+                                self.skd_deferred_save_due_ms
+                                    .map_or(next_due, |cur| cur.min(next_due)),
+                            );
+                            let _ = writeln!(
+                                ConsoleWriter(&mut self.console),
+                                "[KESTREL WARN] skd_save_failed streak={} retry_ms={}",
+                                self.skd_save_fail_streak,
+                                backoff
+                            );
                         }
                     } else {
                         self.node.mark_groups_dirty();
@@ -3919,18 +4246,28 @@ impl<
                 } else {
                     self.node.mark_groups_dirty();
                 }
-                // KA-02: Reciprocate our own SKD once per 60 s per peer so out-of-order `group_add`
-                // heals automatically without manual `skd` commands.
-                let should_recip = !matches!(
-                    self.last_skd_recip_peer,
-                    Some((pid, ts)) if pid == src_id && now.saturating_sub(ts) < 60_000
-                );
+                // Clear any pending SKD recovery item and backoff state for `(group_idx, src_id)`
+                // now that we have installed a fresh sender chain key (`KC-98`, `KA-10`).
+                let g_u8 = group_idx.min(usize::from(u8::MAX)) as u8;
+                for item in &mut self.pending_skd_recovery {
+                    if item.used && item.group_idx == g_u8 && item.peer_id == src_id {
+                        *item = PendingSkdRecovery::empty();
+                    }
+                }
+                skd_recovery_reset(&mut self.skd_recovery_states, group_idx, src_id);
+                // KA-02 / KC-103: Reciprocate our own SKD once per 60 s per `(group_idx, peer_id)`
+                // so out-of-order `group_add` and multi-group formations heal without one group
+                // suppressing another.
+                let now_s = (now / 1_000).min(u64::from(u32::MAX)) as u32;
+                let should_recip =
+                    !skd_cooldown_active(&self.skd_recip_log, group_idx, src_id, now_s);
                 if should_recip && self.node.has_dm_session(&src_id) {
-                    self.last_skd_recip_peer = Some((src_id, now));
+                    skd_cooldown_record(&mut self.skd_recip_log, group_idx, src_id, now_s);
+                    let jitter = self.jitter_ms(800, 1_200, now);
                     let _ = self.send_skd_for_group(
                         group_idx,
                         src_id,
-                        now.saturating_add(1_100),
+                        now.saturating_add(jitter),
                         via_ble,
                     );
                 }
@@ -3958,9 +4295,37 @@ impl<
                     snr_db
                 );
             }
-            RxEvent::SenderKeyUnchanged { .. } => {
+            RxEvent::SenderKeyUnchanged {
+                group_idx, src_id, ..
+            } => {
                 // KC-60 & KC-16: Identical/already-installed SKD — key material already wiped,
                 // zero flash write, never logged or displayed as a phantom DM!
+                let g_u8 = group_idx.min(usize::from(u8::MAX)) as u8;
+                for item in &mut self.pending_skd_recovery {
+                    if item.used && item.group_idx == g_u8 && item.peer_id == src_id {
+                        *item = PendingSkdRecovery::empty();
+                    }
+                }
+                skd_recovery_reset(&mut self.skd_recovery_states, group_idx, src_id);
+            }
+            RxEvent::SenderKeyRequested { group_idx, src_id } => {
+                // KC-98 / KA-10: Authorized group member requested our current Mode A sender key
+                // over forward-secret DM; reply with our current SKD (rate-limited per `(grp, peer)`
+                // with CSPRNG jitter).
+                let now_s = (now / 1_000).min(u64::from(u32::MAX)) as u32;
+                if self.fault_mode.is_none()
+                    && self.node.has_dm_session(&src_id)
+                    && !skd_cooldown_active(&self.skd_req_reply_rates, group_idx, src_id, now_s)
+                {
+                    skd_cooldown_record(&mut self.skd_req_reply_rates, group_idx, src_id, now_s);
+                    let jitter = self.jitter_ms(400, 1_000, now);
+                    let _ = self.send_skd_for_group(
+                        group_idx,
+                        src_id,
+                        now.saturating_add(jitter),
+                        via_ble,
+                    );
+                }
             }
             RxEvent::GroupDelivered {
                 group_idx,
@@ -3968,6 +4333,13 @@ impl<
                 plaintext_len,
                 individually_signed,
             } => {
+                let g_u8 = group_idx.min(usize::from(u8::MAX)) as u8;
+                for item in &mut self.pending_skd_recovery {
+                    if item.used && item.group_idx == g_u8 && item.peer_id == src_id {
+                        *item = PendingSkdRecovery::empty();
+                    }
+                }
+                skd_recovery_reset(&mut self.skd_recovery_states, group_idx, src_id);
                 let pt = pt_out.get(..plaintext_len).unwrap_or(&[]);
                 if let Ok(gw_env) = GatewayEnvelope::decode_cbor(pt) {
                     self.handle_gateway_envelope_rx(&gw_env, src_id, src_str, via_ble);
@@ -4586,23 +4958,26 @@ impl<
             };
             let mut pt = [0u8; 64];
             let verify_res = match self.pending_hs.as_mut() {
-                Some(pending) if pending.peer_id == hdr.src_id => {
-                    Some(pending.hs.try_read_msg2_bound(imm_hdr, msg, &mut pt))
-                }
+                Some(pending) if pending.peer_id == hdr.src_id => Some((
+                    pending.is_recovery,
+                    pending.hs.try_read_msg2_bound(imm_hdr, msg, &mut pt),
+                )),
                 _ => None,
             };
-            let Some(res) = verify_res else {
+            let Some((is_recovery_hs, res)) = verify_res else {
                 return;
             };
             match res {
                 Ok((_, session)) => {
                     self.pending_hs = None;
                     let sas = session.sas_code();
-                    if self
-                        .node
-                        .install_dm_session_at(hdr.src_id, session, now)
-                        .is_err()
-                    {
+                    let install_res = if is_recovery_hs {
+                        self.node
+                            .install_recovery_dm_session_at(hdr.src_id, session, now)
+                    } else {
+                        self.node.install_dm_session_at(hdr.src_id, session, now)
+                    };
+                    if install_res.is_err() {
                         self.set_headline("DM TABLE FULL");
                         let _ = writeln!(
                             ConsoleWriter(&mut self.console),
@@ -4771,7 +5146,7 @@ impl<
                         let out_s = format_tenths_dbm(self.output_power_tenths_dbm());
                         let _ = write!(
                             reply_buf,
-                            "board={} build={} flav={} feats={} id={} ep={} kenc={} fault={} radio_ok={} peers={} rts={} role={} drive={} out={} tx={} rx={} rly={} sec_auth={} sec_rpl={} sec_kc={}",
+                            "board={} build={} flav={} feats={} id={} ep={} kenc={} fault={} radio_ok={} peers={} rts={} role={} drive={} out={} tx={} rx={} rly={} sec_auth={} sec_rpl={} sec_kc={} skd_fail={}",
                             self.board_name,
                             BUILD_COMMIT,
                             BUILD_FLAVOUR,
@@ -4791,7 +5166,8 @@ impl<
                             self.relay_count,
                             sc.auth_failures,
                             sc.replay_drops,
-                            sc.key_conflicts
+                            sc.key_conflicts,
+                            self.skd_save_fail_streak
                         );
                     }
                     "txpwr" => {
@@ -4949,11 +5325,13 @@ impl<
                         if let (Ok(g_idx), Some(pid)) =
                             (idx_s.parse::<usize>(), parse_hex_8(peer_s))
                         {
-                            let added = self
-                                .node
-                                .group_mut(g_idx)
-                                .is_some_and(|g| g.allow_member(pid).is_ok());
+                            // KC-100: Use `allow_group_member` so re-adding a previously revoked
+                            // member clears its revocation tombstone and stale SKD watermark.
+                            let added = self.node.allow_group_member(g_idx, pid).is_ok();
                             if added {
+                                // Clear any prior recovery backoff for this owner-added member so
+                                // immediate re-add after revoke heals without waiting (`KC-100`).
+                                skd_recovery_reset(&mut self.skd_recovery_states, g_idx, pid);
                                 let saved = if self.storage_ok {
                                     let g_ok = self.node.save_groups(&mut self.storage).is_ok();
                                     // KC-09: Immediately persist `peers.bin` when adding a group
@@ -4966,8 +5344,21 @@ impl<
                                 } else {
                                     false
                                 };
-                                // KA-02: Auto-send SenderKeyDist if DM session already up!
+                                // KA-02 / KC-100: Auto-send our SenderKeyDist AND request the
+                                // peer's SenderKeyDist if we do not yet hold their chain!
                                 let skd_sent = self.send_skd_for_group(g_idx, pid, now, false);
+                                let missing_peer_chain = self
+                                    .node
+                                    .group(g_idx)
+                                    .is_some_and(|g| !g.has_sender_chain(pid));
+                                if missing_peer_chain && self.node.has_dm_session(&pid) {
+                                    let _ = self.send_skd_req_for_group(
+                                        g_idx,
+                                        pid,
+                                        now.saturating_add(700),
+                                        false,
+                                    );
+                                }
                                 let _ = write!(
                                     reply_buf,
                                     "ok member_added grp={} peer={} skd={} saved={}",
@@ -5011,6 +5402,7 @@ impl<
                     }
                     "skd" => {
                         if let Some(pid) = parse_hex_8(arg) {
+                            skd_recovery_reset_peer(&mut self.skd_recovery_states, pid);
                             let cnt = self.distribute_shared_group_keys(pid, now, false);
                             let _ = write!(reply_buf, "ok skd_queued peer={} count={}", arg, cnt);
                         } else {
@@ -5023,6 +5415,7 @@ impl<
                             && self.node.rotate_own_sender_key(0, new_ck).is_ok();
                         new_ck.zeroize();
                         if rotated {
+                            skd_recovery_reset_group(&mut self.skd_recovery_states, 0);
                             let saved = if self.storage_ok {
                                 self.node.save_groups(&mut self.storage).is_ok()
                             } else {
@@ -5040,6 +5433,7 @@ impl<
                     }
                     "re_pair" => {
                         if let Some(pid) = parse_hex_8(arg) {
+                            skd_recovery_reset_peer(&mut self.skd_recovery_states, pid);
                             self.node.remove_dm_session(&pid);
                             if self.initiate_dm_to(pid, now) {
                                 let _ = write!(reply_buf, "ok re_pair_queued peer={}", arg);
@@ -5275,7 +5669,9 @@ impl<
                                         .write(REGION_STORAGE_KEY, &[region_id_to_u8(prof.id)])
                                         .is_ok();
                                 if !persist_ok {
-                                    if !self.ble_only && self.radio.configure(&self.lora_cfg).is_err() {
+                                    if !self.ble_only
+                                        && self.radio.configure(&self.lora_cfg).is_err()
+                                    {
                                         self.radio_ready = false;
                                         self.display_dirty = true;
                                     }
@@ -6325,6 +6721,7 @@ impl<
                 peer_id,
                 hs,
                 initiated_ms: now,
+                is_recovery: false,
             });
             let _ = self.enqueue_ble_tx(f, "BLE_HS_MSG1");
             self.set_headline("BLE NOISE_IK TX");
@@ -6585,7 +6982,184 @@ impl<
         sent
     }
 
+    /// Request `peer_id`'s current Mode A sender key for `group_idx` over an established DM
+    /// (`KC-98`, `KA-10`, `want_ack = false`).
+    fn send_skd_req_for_group(
+        &mut self,
+        group_idx: usize,
+        peer_id: [u8; 8],
+        send_at: u64,
+        via_ble: bool,
+    ) -> bool {
+        if self.fault_mode.is_some() || !self.node.has_dm_session(&peer_id) {
+            return false;
+        }
+        let mut frame = [0u8; LORA_MAX_FRAME_LEN];
+        match self.node.build_sender_key_req_dm(
+            group_idx,
+            peer_id,
+            if via_ble { 1 } else { 3 },
+            false,
+            send_at,
+            &mut frame,
+        ) {
+            Ok(n) => {
+                if let Some(f) = frame.get(..n) {
+                    if via_ble {
+                        self.enqueue_ble_tx(f, "BLE_SKD_REQ")
+                    } else {
+                        self.enqueue_tx(f, send_at, "SKD_REQ")
+                    }
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Draw CSPRNG-backed jitter in `[min_ms, min_ms + span_ms)` so simultaneous receivers
+    /// stagger their recovery requests and SKD replies instead of colliding on the air.
+    fn jitter_ms(&mut self, min_ms: u64, span_ms: u64, now: u64) -> u64 {
+        if span_ms == 0 {
+            return min_ms;
+        }
+        let mut rb = [0u8; 4];
+        let r = if self.rng.fill_bytes(&mut rb).is_ok() {
+            u32::from_le_bytes(rb)
+        } else {
+            let id = self.node.identity().node_id();
+            u32::from_le_bytes([id[0], id[1], id[2], id[3]]).wrapping_add(now as u32)
+        };
+        min_ms.saturating_add(u64::from(r) % span_ms)
+    }
+
+    /// Queue a rate-limited automatic Mode A sender-key recovery for `(group_idx, peer_id)`
+    /// (`KC-98`, `KA-10`). Enforces per-`(group, peer)` exponential backoff with a hard stop
+    /// (`SKD_RECOVERY_MAX_ATTEMPTS = 5`) and CSPRNG transmission jitter (`400..2800 ms`).
+    fn queue_skd_recovery(&mut self, group_idx: usize, peer_id: [u8; 8], via_ble: bool, now: u64) {
+        let now_s = (now / 1_000).min(u64::from(u32::MAX)) as u32;
+        if !skd_recovery_can_schedule(&self.skd_recovery_states, group_idx, peer_id, now_s) {
+            return;
+        }
+        let g_u8 = group_idx.min(usize::from(u8::MAX)) as u8;
+        if self
+            .pending_skd_recovery
+            .iter()
+            .any(|e| e.used && e.group_idx == g_u8 && e.peer_id == peer_id)
+        {
+            return;
+        }
+        let delay = self.jitter_ms(400, 2_400, now);
+        if let Some(slot) = self.pending_skd_recovery.iter_mut().find(|e| !e.used) {
+            *slot = PendingSkdRecovery {
+                used: true,
+                group_idx: g_u8,
+                via_ble,
+                hs_started: false,
+                peer_id,
+                next_action_ms: now.saturating_add(delay),
+                expires_ms: now.saturating_add(SKD_RECOVERY_TTL_MS),
+            };
+        }
+    }
+
+    /// Progress one due queued Mode A sender-key recovery item (`KC-98`, `KA-10`).
+    ///
+    /// - When a DM session exists and fewer than `SKD_RECOVERY_DEAD_DM_REQS` (2) requests have
+    ///   gone unanswered on it, sends `SenderKeyReq` (`app_port = 3`).
+    /// - When `>= 2` requests on an existing DM session went unanswered (peer evicted the session
+    ///   or power-cycled), drops the stale DM session and initiates a fresh recovery `Noise_IK`
+    ///   handshake (`is_recovery = true`, never evicting non-group owner chats).
+    /// - Applies exponential backoff (`30 s -> 60 s -> 120 s -> 240 s`) with a hard stop after
+    ///   `SKD_RECOVERY_MAX_ATTEMPTS = 5` attempts so removed members fall completely silent.
+    fn poll_skd_recovery(&mut self, now: u64) {
+        // Expire stale recovery entries and stale in-flight handshakes so one unreachable peer
+        // never stalls recovery for other group members.
+        for item in &mut self.pending_skd_recovery {
+            if item.used && now >= item.expires_ms {
+                *item = PendingSkdRecovery::empty();
+            }
+        }
+        if let Some(ref p) = self.pending_hs {
+            if now.saturating_sub(p.initiated_ms) >= 25_000 {
+                self.pending_hs = None;
+            }
+        }
+        if now.saturating_sub(self.last_skd_recovery_tx_ms) < SKD_RECOVERY_GLOBAL_PACE_MS {
+            return;
+        }
+        let now_s = (now / 1_000).min(u64::from(u32::MAX)) as u32;
+        for idx in 0..self.pending_skd_recovery.len() {
+            let item = self.pending_skd_recovery[idx];
+            if !item.used || now < item.next_action_ms {
+                continue;
+            }
+            let g_idx = usize::from(item.group_idx);
+            let peer_id = item.peer_id;
+            let via_ble = item.via_ble;
+            let unanswered = skd_recovery_unanswered(&self.skd_recovery_states, g_idx, peer_id);
+            let has_dm = self.node.has_dm_session(&peer_id);
+            if has_dm && (item.hs_started || unanswered < SKD_RECOVERY_DEAD_DM_REQS) {
+                if self.send_skd_req_for_group(g_idx, peer_id, now, via_ble) {
+                    if item.hs_started {
+                        skd_recovery_note_post_hs_req(
+                            &mut self.skd_recovery_states,
+                            g_idx,
+                            peer_id,
+                        );
+                    } else {
+                        skd_recovery_record_attempt(
+                            &mut self.skd_recovery_states,
+                            g_idx,
+                            peer_id,
+                            now_s,
+                            true,
+                        );
+                    }
+                    self.last_skd_recovery_tx_ms = now;
+                    self.pending_skd_recovery[idx] = PendingSkdRecovery::empty();
+                    return;
+                }
+            } else if !item.hs_started && self.pending_hs.is_none() {
+                if has_dm {
+                    // Two unanswered `SenderKeyReq`s on the existing DM session indicate the peer
+                    // lost its half (session eviction or power cycle); drop and re-handshake.
+                    self.node.remove_dm_session(&peer_id);
+                }
+                if self.initiate_dm_to_via_inner(peer_id, now, via_ble, true) {
+                    // Record attempt with exponential backoff and wait ~4..5.5 s: if the peer's
+                    // `Msg2` already pushed its SKD, `SenderKeyInstalled` clears this slot; if the
+                    // peer kept the session pending (same epoch), once `Msg2` installs our DM
+                    // session we send `SenderKeyReq` which promotes the responder session.
+                    skd_recovery_record_attempt(
+                        &mut self.skd_recovery_states,
+                        g_idx,
+                        peer_id,
+                        now_s,
+                        false,
+                    );
+                    self.last_skd_recovery_tx_ms = now;
+                    let wait_ms = self.jitter_ms(4_000, 1_500, now);
+                    self.pending_skd_recovery[idx].hs_started = true;
+                    self.pending_skd_recovery[idx].next_action_ms = now.saturating_add(wait_ms);
+                    return;
+                }
+            }
+        }
+    }
+
     fn initiate_dm_to(&mut self, peer_id: [u8; 8], now: u64) -> bool {
+        self.initiate_dm_to_via_inner(peer_id, now, false, false)
+    }
+
+    fn initiate_dm_to_via_inner(
+        &mut self,
+        peer_id: [u8; 8],
+        now: u64,
+        via_ble: bool,
+        is_recovery: bool,
+    ) -> bool {
         if self.fault_mode.is_some() {
             return false;
         }
@@ -6661,8 +7235,14 @@ impl<
                 peer_id,
                 hs,
                 initiated_ms: now,
+                is_recovery,
             });
-            if !self.enqueue_tx(f, now, "DM_HS_MSG1") {
+            let queued = if via_ble {
+                self.enqueue_ble_tx(f, "BLE_HS_MSG1")
+            } else {
+                self.enqueue_tx(f, now, "DM_HS_MSG1")
+            };
+            if !queued {
                 self.set_headline("TX QUEUE FULL");
                 return false;
             }

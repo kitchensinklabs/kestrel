@@ -735,6 +735,51 @@ fn vec_05_sender_key_groups() {
         rtx.encrypt_group(&alice, 1, seq, &dist_buf[..dist_len], 3, false, &mut out),
         Err(CryptoError::DmOnlyPortForbiddenInGroup)
     );
+
+    // RFC-0003 §5.1 SenderKeyReq (app_port = 3, DM-only 2-entry CBOR) vector & validation
+    let req = kestrel_core::group::SenderKeyReq { group_id: gid };
+    let mut req_buf = [0u8; kestrel_core::group::MAX_SENDER_KEY_REQ_CBOR_LEN];
+    let req_len = req.encode_cbor(&mut req_buf).unwrap();
+    assert_eq!(
+        req_len,
+        data["expected_sender_key_req_len"].as_u64().unwrap() as usize
+    );
+    assert_eq!(
+        hex::encode(&req_buf[..req_len]),
+        data["expected_sender_key_req_cbor_hex"].as_str().unwrap()
+    );
+    assert_eq!(
+        kestrel_core::group::SenderKeyReq::decode_cbor(&req_buf[..req_len]).unwrap(),
+        req
+    );
+    // Reject truncated, trailing-byte, wrong-port, wrong-map-len, and wrong-group-id-len encodings
+    assert_eq!(
+        kestrel_core::group::SenderKeyReq::decode_cbor(&req_buf[..req_len - 1]),
+        Err(CryptoError::InvalidMetadata)
+    );
+    let mut with_trail = req_buf[..req_len].to_vec();
+    with_trail.push(0x00);
+    assert_eq!(
+        kestrel_core::group::SenderKeyReq::decode_cbor(&with_trail),
+        Err(CryptoError::InvalidMetadata)
+    );
+    let mut bad_port = req_buf[..req_len].to_vec();
+    bad_port[2] = 0x00; // app_port = 0 instead of 3
+    assert_eq!(
+        kestrel_core::group::SenderKeyReq::decode_cbor(&bad_port),
+        Err(CryptoError::InvalidMetadata)
+    );
+    let mut short_gid = vec![0xA2, 0x00, 0x03, 0x01, 0x58, 0x1F];
+    short_gid.extend_from_slice(&[0xAA; 31]);
+    assert_eq!(
+        kestrel_core::group::SenderKeyReq::decode_cbor(&short_gid),
+        Err(CryptoError::InvalidMetadata)
+    );
+    // SenderKeyReq (app_port = 3) MUST be rejected inside GROUP_DATA
+    assert_eq!(
+        rtx.encrypt_group(&alice, 1, seq, &req_buf[..req_len], 3, false, &mut out),
+        Err(CryptoError::DmOnlyPortForbiddenInGroup)
+    );
 }
 
 #[test]
