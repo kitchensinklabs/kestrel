@@ -140,8 +140,8 @@ fn process_ble_write_chunk(slot: usize, reasm: &mut BleChunkReassembler, data: &
 
 #[cfg(feature = "ble-peripheral")]
 #[inline(never)]
-fn init_ble_host_resources()
--> &'static mut HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> {
+fn init_ble_host_resources(
+) -> &'static mut HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> {
     static HOST_RESOURCES: StaticCell<
         HostResources<DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX>,
     > = StaticCell::new();
@@ -468,22 +468,39 @@ pub async fn run_ble_piconet(
             };
             let found_peer = {
                 let mut scanner = Scanner::new(&mut central);
-                match scanner.scan(&scan_cfg).await {
-                    Ok(session) => {
+                match select(
+                    scanner.scan(&scan_cfg),
+                    Timer::after(Duration::from_secs(5)),
+                )
+                .await
+                {
+                    Either::First(Ok(session)) => {
                         let peer = handler.found.wait().await;
                         // Wait for nrf-sdc to finish disabling scanning before `central.connect()`
-                        // calls `LE_Clear_Filter_Accept_List` (`trouble-host 0.8` Drop only flags
-                        // cancel without awaiting idle, causing immediate HCI CommandDisallowed).
-                        session.stop().await;
-                        peer
+                        // issues `LE_Create_Connection` (`trouble-host 0.8` Drop only flags cancel
+                        // without awaiting idle, causing immediate HCI CommandDisallowed).
+                        // Bounded by 2 s (`KC-123` rider); on timeout, skip connecting, back off,
+                        // and re-enter the loop (whose `scanner.scan()` is also 5 s bounded).
+                        if let Either::Second(()) =
+                            select(session.stop(), Timer::after(Duration::from_secs(2))).await
+                        {
+                            log("[KESTREL BLE_DRV] role=central transport=nrf_sdc state=scan_stop_timeout\r\n");
+                            None
+                        } else {
+                            Some(peer)
+                        }
                     }
-                    Err(_) => {
-                        Timer::after(Duration::from_millis(500)).await;
-                        continue;
+                    Either::First(Err(_)) => None,
+                    Either::Second(()) => {
+                        log("[KESTREL BLE_DRV] role=central transport=nrf_sdc state=scan_start_timeout\r\n");
+                        None
                     }
                 }
             };
-            let (target_addr, adv_rssi) = found_peer;
+            let Some((target_addr, adv_rssi)) = found_peer else {
+                Timer::after(Duration::from_millis(500)).await;
+                continue;
+            };
             let _ = BLE_EVENT_QUEUE.try_send(BleLinkEvent::Connecting);
             log("[KESTREL BLE_DRV] role=central transport=nrf_sdc state=connecting\r\n");
 

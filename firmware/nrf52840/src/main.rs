@@ -50,7 +50,10 @@ use embassy_sync::blocking_mutex::Mutex;
 use embassy_time::{Duration, Instant, Timer};
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State as CdcState};
 use embassy_usb::Builder as UsbBuilder;
-use kestrel_bench_app::storage::{RawFlash, ResilientFlashStorage, MAX_SLOT_SIZE, SECTOR_SIZE};
+use kestrel_bench_app::storage::{
+    next_slot_to_flush, slot_header_generation, RawFlash, ResilientFlashStorage, FLUSH_DIRTY_A,
+    FLUSH_DIRTY_B, MAX_SLOT_SIZE, SECTOR_SIZE,
+};
 #[cfg(feature = "dongle")]
 use kestrel_bench_app::NoopDisplay;
 #[cfg(not(feature = "dongle"))]
@@ -98,7 +101,7 @@ const GPREGRET2_PANIC_FLAG: u8 = 1 << 7;
 /// USBDETECTED(7), USBREMOVED(8), USBPWRRDY(9). Leaves all `CLOCK` bits (`0,1,3,4,10,11`) clear.
 const POWER_INTEN_MASK: u32 = 0x0000_03E4;
 
-const DIRTY_BOOT_MAGIC: u32 = 0x4B53_4442; // "KSDB"
+const DIRTY_BOOT_MAGIC: u32 = 0x4B53_4432; // "KSD2" (56-byte layout with ICSR/ISPR/IABR)
 const FAULT_RECORD_MAGIC: u32 = 0x4B53_4652; // "KSFR"
 const FAULT_KIND_HARDFAULT: u32 = 1;
 const FAULT_KIND_DEFAULT_IRQ: u32 = 2;
@@ -115,6 +118,11 @@ struct DirtyBootSnapshot {
     usbd_en: u32,
     usbd_inten: u32,
     resetreas: u32,
+    icsr: u32,
+    ispr0: u32,
+    ispr1: u32,
+    iabr0: u32,
+    iabr1: u32,
     checksum: u32,
 }
 
@@ -129,8 +137,25 @@ impl DirtyBootSnapshot {
         usbd_en: u32,
         usbd_inten: u32,
         resetreas: u32,
+        icsr: u32,
+        ispr0: u32,
+        ispr1: u32,
+        iabr0: u32,
+        iabr1: u32,
     ) -> u32 {
-        (magic ^ iser0 ^ iser1 ^ pwrclk_ien ^ pwr_events ^ usbd_en ^ usbd_inten ^ resetreas)
+        (magic
+            ^ iser0
+            ^ iser1
+            ^ pwrclk_ien
+            ^ pwr_events
+            ^ usbd_en
+            ^ usbd_inten
+            ^ resetreas
+            ^ icsr
+            ^ ispr0
+            ^ ispr1
+            ^ iabr0
+            ^ iabr1)
             .wrapping_add(0x9E37_79B9)
     }
 
@@ -143,6 +168,11 @@ impl DirtyBootSnapshot {
         usbd_en: u32,
         usbd_inten: u32,
         resetreas: u32,
+        icsr: u32,
+        ispr0: u32,
+        ispr1: u32,
+        iabr0: u32,
+        iabr1: u32,
     ) -> Self {
         Self {
             magic: DIRTY_BOOT_MAGIC,
@@ -153,6 +183,11 @@ impl DirtyBootSnapshot {
             usbd_en,
             usbd_inten,
             resetreas,
+            icsr,
+            ispr0,
+            ispr1,
+            iabr0,
+            iabr1,
             checksum: Self::compute_checksum(
                 DIRTY_BOOT_MAGIC,
                 iser0,
@@ -162,6 +197,11 @@ impl DirtyBootSnapshot {
                 usbd_en,
                 usbd_inten,
                 resetreas,
+                icsr,
+                ispr0,
+                ispr1,
+                iabr0,
+                iabr1,
             ),
         }
     }
@@ -178,12 +218,17 @@ impl DirtyBootSnapshot {
                     self.usbd_en,
                     self.usbd_inten,
                     self.resetreas,
+                    self.icsr,
+                    self.ispr0,
+                    self.ispr1,
+                    self.iabr0,
+                    self.iabr1,
                 )
     }
 }
 
-/// Retained across pin/soft resets in `.uninit` RAM so fault diagnostics survive even when a
-/// manual reset button press clears `POWER.GPREGRET2` (`KC-121`).
+/// Best-effort diagnostic record in `.uninit` RAM (`KC-121`) so fault kind/IRQ may remain
+/// readable on the next boot when RAM survives a reset and is not overwritten by a bootloader.
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct FaultRecord {
@@ -249,9 +294,9 @@ fn read_power_events_mask() -> u32 {
 
 fn fault_halt_with_flag(flag: u8, kind: u32, irqn: i32) -> ! {
     cortex_m::interrupt::disable();
-    // Record fault marker in BOTH `.uninit` RAM (`KC-121`, survives pin reset) and `GPREGRET2`,
-    // and drop the USB D+ pull-up so a halted processor cleanly disconnects instead of leaving
-    // a stale host device handle.
+    // Record fault marker in BOTH `.uninit` RAM (`KC-121`, best-effort across soft reset when RAM
+    // is retained) and `GPREGRET2`, and drop the USB D+ pull-up so a halted processor cleanly
+    // disconnects instead of leaving a stale host device handle.
     let rec = FaultRecord::new(kind, irqn);
     unsafe {
         core::ptr::write_volatile(
@@ -333,9 +378,9 @@ impl embassy_nrf::interrupt::typelevel::Handler<embassy_nrf::interrupt::typeleve
 }
 
 static USB_CONFIGURED: AtomicBool = AtomicBool::new(false);
-static USB_RECOVER_COUNT: AtomicU8 = AtomicU8::new(0);
+static USB_RECOVER_COUNT: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "dev-1200-dfu")]
-static NRF_BOOT_DIAG: Mutex<CriticalSectionRawMutex, RefCell<heapless::String<384>>> =
+static NRF_BOOT_DIAG: Mutex<CriticalSectionRawMutex, RefCell<heapless::String<512>>> =
     Mutex::new(RefCell::new(heapless::String::new()));
 
 #[inline(never)]
@@ -355,7 +400,7 @@ fn log_nrf_boot_diag(
     prev_raw_snap: Option<DirtyBootSnapshot>,
     prev_fault_ram: Option<FaultRecord>,
 ) {
-    let mut boot_diag = heapless::String::<384>::new();
+    let mut boot_diag = heapless::String::<512>::new();
     let _ = write!(
         boot_diag,
         "[KESTREL NRF_BOOT] resetreas=0x{:08x} iser0=0x{:08x} iser1=0x{:08x} pwrclk_ien=0x{:08x} usbd_en={} cleaned={} prev_dirty=0x{:x} prev_hf={} prev_dirq={} prev_panic={} usbreg=0x{:02x}",
@@ -386,14 +431,19 @@ fn log_nrf_boot_diag(
     if let Some(snap) = prev_raw_snap {
         let _ = write!(
             boot_diag,
-            " prev_iser0=0x{:08x} prev_iser1=0x{:08x} prev_pwrclk_ien=0x{:08x} prev_pwr_ev=0x{:03x} prev_usbd_en={} prev_usbd_ien=0x{:08x} prev_rr=0x{:08x}",
+            " prev_iser0=0x{:08x} prev_iser1=0x{:08x} prev_pwrclk_ien=0x{:08x} prev_pwr_ev=0x{:03x} prev_usbd_en={} prev_usbd_ien=0x{:08x} prev_rr=0x{:08x} prev_icsr=0x{:08x} prev_ispr0=0x{:08x} prev_ispr1=0x{:08x} prev_iabr0=0x{:08x} prev_iabr1=0x{:08x}",
             snap.iser0,
             snap.iser1,
             snap.pwrclk_ien,
             snap.pwr_events,
             snap.usbd_en,
             snap.usbd_inten,
-            snap.resetreas
+            snap.resetreas,
+            snap.icsr,
+            snap.ispr0,
+            snap.ispr1,
+            snap.iabr0,
+            snap.iabr1
         );
     } else if cleaned_from_dirty {
         let _ = write!(boot_diag, " prev_raw=lost");
@@ -409,7 +459,7 @@ fn log_nrf_boot_diag(
 }
 
 /// Force nRF52840 USBD out of `LOWPOWER` back to `ForceNormal` using the Nordic Errata 171
-/// sequence, polling for `USBWUALLOWED` / `RESUME` / `USBRESET` (bounded ~5 ms) before closing
+/// sequence, polling for `USBWUALLOWED` / `RESUME` / `USBRESET` (bounded ~15 ms) before closing
 /// the errata window (`KC-120`).
 fn usbd_force_normal_wakeup() {
     let usbd = pac::USBD;
@@ -423,8 +473,9 @@ fn usbd_force_normal_wakeup() {
         }
         usbd.lowpower()
             .write(|w| w.set_lowpower(pac::usbd::vals::Lowpower::ForceNormal));
-        // Poll up to ~5 ms (Nordic nRF52840 USBD wake-up spec 0..5 ms) for wake-up completion.
-        for _ in 0..1_000u16 {
+        // Poll up to ~15 ms (1000 iterations * ~960 cycles/iter @ 64 MHz, matching the benched
+        // PR #2 timing) for wake-up completion before closing the Errata 171 window.
+        for _ in 0..1000u16 {
             let cause = usbd.eventcause().read().0;
             if (cause & ((1 << 10) | (1 << 9))) != 0 || usbd.events_usbreset().read() != 0 {
                 break;
@@ -507,14 +558,23 @@ async fn flush_kenc_and_reset(
     cdc: &mut CdcAcmClass<'static, UsbDriver<'static, &'static SoftwareVbusDetect>>,
     dfu_magic: Option<u8>,
 ) -> ! {
-    // KC-122: Wait up to 800 ms for both queued (`KENC_DIRTY_MASK`) and in-flight
-    // (`KENC_FLUSH_BUSY`) MPSL timeslot KENC flash writes to complete cleanly before reset.
-    for _ in 0..40 {
+    // KC-122: Wait up to 1500 ms for queued (`KENC_DIRTY_MASK`) and currently in-flight
+    // (`KENC_FLUSH_BUSY`) MPSL timeslot KENC flash writes to finish before resetting (ample
+    // headroom for two 8 KiB slots under MPSL radio load; note a new flush started during the
+    // final 120 ms banner delay is still possible).
+    let mut flushed_clean = false;
+    for _ in 0..75 {
         if KENC_DIRTY_MASK.load(Ordering::Acquire) == 0 && !KENC_FLUSH_BUSY.load(Ordering::Acquire)
         {
+            flushed_clean = true;
             break;
         }
         Timer::after(Duration::from_millis(20)).await;
+    }
+    if !flushed_clean {
+        let _ = cdc
+            .write_packet(b"\r\n[KESTREL WARN] KENC flush wait timed out before reset\r\n")
+            .await;
     }
     let banner: &[u8] = if dfu_magic.is_some() {
         b"\r\n[KESTREL DFU] entering nRF52840 bootloader...\r\n"
@@ -620,8 +680,8 @@ impl SerialConsole for UsbCdcConsole {
 // Logical-slot dirty bits (`KC-63`): flush each 2-page (8 KiB) KENC slot atomically from a
 // single coherent snapshot so rapid alternating writes can never leave half-old/half-new pages
 // on physical flash across a power loss.
-const DIRTY_SLOT_A: u8 = 1 << 0; // pages 0..2 (8 KiB)
-const DIRTY_SLOT_B: u8 = 1 << 1; // pages 2..4 (8 KiB)
+const DIRTY_SLOT_A: u8 = FLUSH_DIRTY_A; // pages 0..2 (8 KiB)
+const DIRTY_SLOT_B: u8 = FLUSH_DIRTY_B; // pages 2..4 (8 KiB)
 const DIRTY_SLOT_DEK: u8 = 1 << 2; // page 4 (4 KiB)
 
 fn slot_bit_for_page(page: usize) -> u8 {
@@ -754,10 +814,10 @@ impl RawFlash for MpslMirroredFlash {
         KENC_MIRROR.lock(|m| {
             let mut mirror = m.borrow_mut();
             mirror[rel..rel + SECTOR_SIZE].fill(0xFF);
+            if KENC_MPSL_MODE.load(Ordering::Acquire) {
+                KENC_DIRTY_MASK.fetch_or(slot_bit_for_page(page), Ordering::Release);
+            }
         });
-        if KENC_MPSL_MODE.load(Ordering::Acquire) {
-            KENC_DIRTY_MASK.fetch_or(slot_bit_for_page(page), Ordering::Release);
-        }
         Ok(())
     }
 
@@ -776,28 +836,38 @@ impl RawFlash for MpslMirroredFlash {
         KENC_MIRROR.lock(|m| {
             let mut mirror = m.borrow_mut();
             mirror[rel..end].copy_from_slice(data);
-        });
-        if KENC_MPSL_MODE.load(Ordering::Acquire) {
-            let end_page = (end.saturating_sub(1)) / SECTOR_SIZE;
-            let mut mask = 0u8;
-            for p in page..=end_page {
-                mask |= slot_bit_for_page(p);
+            if KENC_MPSL_MODE.load(Ordering::Acquire) {
+                let end_page = (end.saturating_sub(1)) / SECTOR_SIZE;
+                let mut mask = 0u8;
+                for p in page..=end_page {
+                    mask |= slot_bit_for_page(p);
+                }
+                KENC_DIRTY_MASK.fetch_or(mask, Ordering::Release);
             }
-            KENC_DIRTY_MASK.fetch_or(mask, Ordering::Release);
-        }
+        });
         Ok(())
     }
 }
 
 fn enable_mpsl_runtime_flash(spawner: Spawner, mut flash: MpslFlash<'static>) {
+    let mut initial_flash_gens = [None, None];
     KENC_MIRROR.lock(|m| {
         let mut mirror = m.borrow_mut();
         if flash.read(KENC_BASE_OFFSET, &mut mirror[..]).is_err() {
             KENC_FLUSH_FAULT.store(true, Ordering::Release);
+        } else {
+            // Mirror == physical flash here; record the generations verified on physical flash
+            // for `KC-113` flash-oldest-first slot flush ordering.
+            initial_flash_gens = [
+                slot_header_generation(&mirror[0..16]),
+                slot_header_generation(&mirror[MAX_SLOT_SIZE..MAX_SLOT_SIZE + 16]),
+            ];
         }
     });
     KENC_MPSL_MODE.store(true, Ordering::Release);
-    spawner.spawn(kenc_flash_flush_task(flash).expect("spawn kenc_flash_flush_task"));
+    spawner.spawn(
+        kenc_flash_flush_task(flash, initial_flash_gens).expect("spawn kenc_flash_flush_task"),
+    );
 }
 
 async fn flush_page_with_verify(
@@ -820,52 +890,100 @@ async fn flush_page_with_verify(
 }
 
 #[embassy_executor::task]
-async fn kenc_flash_flush_task(mut flash: MpslFlash<'static>) {
-    // KC-63: Snapshot an entire 2-page (8 KiB) slot atomically before erasing either page so
-    // interleaved runtime writes can never leave a torn half-old/half-new slot on flash.
+async fn kenc_flash_flush_task(mut flash: MpslFlash<'static>, mut flash_gens: [Option<u64>; 2]) {
+    // KC-63 / KC-113: Snapshot and flush at most ONE logical slot per pass from `KENC_MIRROR`,
+    // choosing the slot with the lower generation last verified *on physical flash* (skipping any
+    // dirty slot whose RAM generation already matches flash) so the physical slot holding the
+    // highest durable generation remains untouched throughout every erase/program cycle.
     static STAGE_SLOT: StaticCell<[u8; MAX_SLOT_SIZE]> = StaticCell::new();
     static VERIFY: StaticCell<[u8; SECTOR_SIZE]> = StaticCell::new();
     let stage = STAGE_SLOT.init([0xFFu8; MAX_SLOT_SIZE]);
     let verify = VERIFY.init([0xFFu8; SECTOR_SIZE]);
+
+    enum FlushWork {
+        None,
+        Dek,
+        Slot(usize, Option<u64>),
+    }
+
     loop {
+        if KENC_FLUSH_FAULT.load(Ordering::Acquire) {
+            KENC_FLUSH_BUSY.store(false, Ordering::Release);
+            Timer::after(Duration::from_millis(80)).await;
+            continue;
+        }
         if KENC_DIRTY_MASK.load(Ordering::Acquire) != 0 {
-            // Set `KENC_FLUSH_BUSY` BEFORE clearing `KENC_DIRTY_MASK` so `flush_kenc_and_reset`
+            // Set `KENC_FLUSH_BUSY` BEFORE clearing any dirty bits so `flush_kenc_and_reset`
             // never observes a zero-window while a flash erase/write is in flight (`KC-122`).
             KENC_FLUSH_BUSY.store(true, Ordering::Release);
-            let mask = KENC_DIRTY_MASK.swap(0, Ordering::AcqRel);
-            if mask != 0 {
-                // Flush DEK sector first if ever dirtied (e.g. factory reset).
-                if (mask & DIRTY_SLOT_DEK) != 0 {
-                    let off = 4 * SECTOR_SIZE;
-                    KENC_MIRROR.lock(|m| {
-                        let mirror = m.borrow();
-                        stage[..SECTOR_SIZE].copy_from_slice(&mirror[off..off + SECTOR_SIZE]);
-                    });
-                    let page_buf: &[u8; SECTOR_SIZE] = stage[..SECTOR_SIZE].try_into().unwrap();
-                    let addr = KENC_BASE_OFFSET + off as u32;
-                    if !flush_page_with_verify(&mut flash, addr, page_buf, verify).await {
-                        KENC_FLUSH_FAULT.store(true, Ordering::Release);
-                    }
+            loop {
+                if KENC_FLUSH_FAULT.load(Ordering::Acquire) {
+                    break;
                 }
-                // Flush each dirty 8 KiB A/B snapshot slot atomically from one coherent 8 KiB snapshot.
-                for (bit, slot_off) in [(DIRTY_SLOT_A, 0usize), (DIRTY_SLOT_B, MAX_SLOT_SIZE)] {
-                    if (mask & bit) == 0 {
-                        continue;
+                let work = KENC_MIRROR.lock(|m| {
+                    let mask = KENC_DIRTY_MASK.load(Ordering::Acquire);
+                    if mask == 0 {
+                        return FlushWork::None;
                     }
-                    KENC_MIRROR.lock(|m| {
-                        let mirror = m.borrow();
+                    let mirror = m.borrow();
+                    if (mask & DIRTY_SLOT_DEK) != 0 {
+                        let off = 4 * SECTOR_SIZE;
+                        stage[..SECTOR_SIZE].copy_from_slice(&mirror[off..off + SECTOR_SIZE]);
+                        KENC_DIRTY_MASK.fetch_and(!DIRTY_SLOT_DEK, Ordering::AcqRel);
+                        return FlushWork::Dek;
+                    }
+                    let mirror_gens = [
+                        slot_header_generation(&mirror[0..16]),
+                        slot_header_generation(&mirror[MAX_SLOT_SIZE..MAX_SLOT_SIZE + 16]),
+                    ];
+                    let (skip_mask, chosen) = next_slot_to_flush(mask, flash_gens, mirror_gens);
+                    if skip_mask != 0 {
+                        KENC_DIRTY_MASK.fetch_and(!skip_mask, Ordering::AcqRel);
+                    }
+                    if let Some(slot_idx) = chosen {
+                        let bit = if slot_idx == 0 {
+                            DIRTY_SLOT_A
+                        } else {
+                            DIRTY_SLOT_B
+                        };
+                        let slot_off = slot_idx * MAX_SLOT_SIZE;
                         stage.copy_from_slice(&mirror[slot_off..slot_off + MAX_SLOT_SIZE]);
-                    });
-                    let p0: &[u8; SECTOR_SIZE] = stage[..SECTOR_SIZE].try_into().unwrap();
-                    let p1: &[u8; SECTOR_SIZE] =
-                        stage[SECTOR_SIZE..MAX_SLOT_SIZE].try_into().unwrap();
-                    let addr0 = KENC_BASE_OFFSET + slot_off as u32;
-                    let addr1 = addr0 + SECTOR_SIZE as u32;
-                    let ok0 = flush_page_with_verify(&mut flash, addr0, p0, verify).await;
-                    let ok1 = ok0 && flush_page_with_verify(&mut flash, addr1, p1, verify).await;
-                    if !ok1 {
-                        // KC-11: Latch flush fault immediately on unrecoverable physical flash failure.
-                        KENC_FLUSH_FAULT.store(true, Ordering::Release);
+                        KENC_DIRTY_MASK.fetch_and(!bit, Ordering::AcqRel);
+                        FlushWork::Slot(slot_idx, mirror_gens[slot_idx])
+                    } else {
+                        FlushWork::None
+                    }
+                });
+                match work {
+                    FlushWork::None => break,
+                    FlushWork::Dek => {
+                        let off = 4 * SECTOR_SIZE;
+                        let page_buf: &[u8; SECTOR_SIZE] = stage[..SECTOR_SIZE].try_into().unwrap();
+                        let addr = KENC_BASE_OFFSET + off as u32;
+                        if !flush_page_with_verify(&mut flash, addr, page_buf, verify).await {
+                            KENC_FLUSH_FAULT.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                    FlushWork::Slot(slot_idx, staged_gen) => {
+                        let slot_off = slot_idx * MAX_SLOT_SIZE;
+                        let p0: &[u8; SECTOR_SIZE] = stage[..SECTOR_SIZE].try_into().unwrap();
+                        let p1: &[u8; SECTOR_SIZE] =
+                            stage[SECTOR_SIZE..MAX_SLOT_SIZE].try_into().unwrap();
+                        let addr0 = KENC_BASE_OFFSET + slot_off as u32;
+                        let addr1 = addr0 + SECTOR_SIZE as u32;
+                        let ok0 = flush_page_with_verify(&mut flash, addr0, p0, verify).await;
+                        let ok1 =
+                            ok0 && flush_page_with_verify(&mut flash, addr1, p1, verify).await;
+                        if ok1 {
+                            flash_gens[slot_idx] = staged_gen;
+                        } else {
+                            // KC-11: Latch flush fault and STOP immediately so the other physical
+                            // slot on flash is never erased during a systemic NVMC/timeslot fault.
+                            flash_gens[slot_idx] = None;
+                            KENC_FLUSH_FAULT.store(true, Ordering::Release);
+                            break;
+                        }
                     }
                 }
             }
@@ -1033,30 +1151,42 @@ async fn usb_task(
     // Pull-up recovery watchdog: armed on VBUS presence (including after a battery boot and later
     // cable plug-in). If VBUS stays continuously present for 6 s without reaching Configured, run
     // embassy-usb's `PowerRemoved` (explicit D+ pull-up drop + 250 ms SE0) -> `PowerDetected`
-    // cycle up to 3 times per plug-in; re-arms after VBUS drops.
+    // cycle up to 3 times per plug-in; re-arms after 3 consecutive VBUS-absent seconds (debounced
+    // so a transient 1 s VBUS sag never forces re-enumeration on a live host link).
     let mut attempts: u8 = 0;
+    let mut vbus_absent_secs: u8 = 0;
     loop {
         let watchdog = async {
             loop {
                 if !pac::POWER.usbregstatus().read().vbusdetect() {
-                    attempts = 0;
+                    vbus_absent_secs = vbus_absent_secs.saturating_add(1);
+                    if vbus_absent_secs >= 3 {
+                        USB_CONFIGURED.store(false, Ordering::Release);
+                        attempts = 0;
+                    }
                     Timer::after(Duration::from_secs(1)).await;
                     continue;
                 }
+                vbus_absent_secs = 0;
                 if USB_CONFIGURED.load(Ordering::Acquire) || attempts >= 3 {
                     Timer::after(Duration::from_secs(1)).await;
                     continue;
                 }
-                // Require 6 consecutive seconds of continuous VBUS without Configured so a fresh
-                // cable plug-in never has an in-progress enumeration cut short.
+                // Require 6 consecutive seconds of continuous VBUS without Configured before
+                // cycling the pull-up so normal host enumeration has ample headroom to finish.
                 let mut unconf_secs: u8 = 0;
                 while unconf_secs < 6 {
                     Timer::after(Duration::from_secs(1)).await;
                     if !pac::POWER.usbregstatus().read().vbusdetect() {
-                        attempts = 0;
+                        vbus_absent_secs = vbus_absent_secs.saturating_add(1);
+                        if vbus_absent_secs >= 3 {
+                            USB_CONFIGURED.store(false, Ordering::Release);
+                            attempts = 0;
+                        }
                         unconf_secs = 0;
                         break;
                     }
+                    vbus_absent_secs = 0;
                     if USB_CONFIGURED.load(Ordering::Acquire) {
                         unconf_secs = 0;
                         break;
@@ -1172,10 +1302,12 @@ async fn usb_cdc_io_task(
                             POWER_GUARD_HITS.load(Ordering::Relaxed)
                         );
                         console_log(rmsg.as_str());
-                        continue;
                     }
                     #[cfg(not(feature = "dev-1200-dfu"))]
                     let _ = print_nrf_boot;
+                    // Always forward every received byte to `USB_RX_RING` so partial/typed/split
+                    // packets around `nrf_boot` are never dropped (`BenchApp` ignores `nrf_boot`
+                    // silently in `debug-plaintext-cli`).
                     USB_RX_RING.lock(|r| {
                         let mut ring = r.borrow_mut();
                         for &b in &rx_buf[..n] {
@@ -1320,17 +1452,26 @@ fn spawn_ble_opt(
 
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
-    // 0. Mask interrupts immediately before inspecting bootloader hand-off state so no stale
-    // unbound bootloader IRQ can vector to `DefaultHandler` before the clean-start guard runs.
-    // If the bootloader jumped straight to the app after DFU without a chip reset (leaving NVIC
-    // IRQs, POWER/CLOCK interrupts, or USBD active — `KC-112`), record exact raw register state
+    // 0. Mask interrupts at main-task entry before inspecting bootloader hand-off state (note
+    // cortex-m-rt startup RAM init precedes this point). If the bootloader jumped to the app
+    // after DFU/UF2 without a chip reset (leaving NVIC IRQs, POWER/CLOCK interrupts, or USBD
+    // active — `KC-112`), record exact raw register state (including SCB ICSR and NVIC ISPR/IABR)
     // in retained `.uninit` RAM and perform one clean `SCB::sys_reset()` guarded by
     // `POWER.GPREGRET2` bit 0 so it can never loop.
     cortex_m::interrupt::disable();
     let resetreas = pac::POWER.resetreas().read().0;
-    let (nvic_iser0, nvic_iser1) = unsafe {
+    let (nvic_iser0, nvic_iser1, scb_icsr, nvic_ispr0, nvic_ispr1, nvic_iabr0, nvic_iabr1) = unsafe {
         let nvic = &*NVIC::PTR;
-        (nvic.iser[0].read(), nvic.iser[1].read())
+        let scb = &*SCB::PTR;
+        (
+            nvic.iser[0].read(),
+            nvic.iser[1].read(),
+            scb.icsr.read(),
+            nvic.ispr[0].read(),
+            nvic.ispr[1].read(),
+            nvic.iabr[0].read(),
+            nvic.iabr[1].read(),
+        )
     };
     let pwrclk_ien = pac::POWER.intenset().read().0;
     let pwr_events = read_power_events_mask();
@@ -1365,6 +1506,11 @@ async fn main(spawner: Spawner) {
             u32::from(usbd_enable),
             usbd_inten,
             resetreas,
+            scb_icsr,
+            nvic_ispr0,
+            nvic_ispr1,
+            nvic_iabr0,
+            nvic_iabr1,
         );
         unsafe {
             core::ptr::write_volatile(
@@ -1404,8 +1550,8 @@ async fn main(spawner: Spawner) {
         }
     };
 
-    // Clear sticky RESETREAS (W1C) and consumed GPREGRET2 flags, then mask all peripheral/system
-    // interrupt sources BEFORE clearing NVIC pending latches and re-enabling PRIMASK.
+    // Clear sticky RESETREAS (W1C) and consumed GPREGRET2 flags, then mask POWER, USBD,
+    // SysTick, and NVIC interrupt sources BEFORE clearing pending latches and re-enabling PRIMASK.
     if resetreas != 0 {
         pac::POWER
             .resetreas()
@@ -1545,13 +1691,20 @@ async fn main(spawner: Spawner) {
         // Bound `Hfclk::wait()` with a 500 ms timeout (`KC-117`) so a missing crystal logs rather
         // than hanging silently before USB starts.
         let _hfclk = mpsl.request_hfclk().await.expect("MPSL hfclk");
-        match embassy_futures::select::select(Hfclk::wait(), Timer::after(Duration::from_millis(500)))
-            .await
+        match embassy_futures::select::select(
+            Hfclk::wait(),
+            Timer::after(Duration::from_millis(500)),
+        )
+        .await
         {
             embassy_futures::select::Either::First(Ok(())) => {}
             embassy_futures::select::Either::First(Err(err)) => {
                 let mut hmsg = heapless::String::<96>::new();
-                let _ = write!(hmsg, "[KESTREL WARN] MPSL Hfclk::wait failed: {:?}\r\n", err);
+                let _ = write!(
+                    hmsg,
+                    "[KESTREL WARN] MPSL Hfclk::wait failed: {:?}\r\n",
+                    err
+                );
                 console_log(hmsg.as_str());
             }
             embassy_futures::select::Either::Second(()) => {
@@ -1705,7 +1858,12 @@ async fn main(spawner: Spawner) {
             max_frame_len: LORA_MAX_FRAME_LEN as u16,
         };
 
-        spawn_ble_opt(spawner, sdc, local_info);
+        // Boot-time fault-mode BLE gate (nRF52840; runtime fault recovery still requires reboot).
+        if !app.is_fault_mode() {
+            spawn_ble_opt(spawner, sdc, local_info);
+        } else {
+            console_log("[KESTREL BLE_DRV] state=disabled reason=fault_mode\r\n");
+        }
         let app_fut = async {
             let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
             let mut btn_down_since: Option<Instant> = None;
@@ -1750,11 +1908,20 @@ async fn main(spawner: Spawner) {
                 }
 
                 // RGB LED2 visual feedback (active-low):
+                // - Slow Red pulse when in boot fault mode (BLE disabled)
                 // - Flash Cyan (G+B) on active BLE packet TX/RX
                 // - Solid Green when BLE piconet connected
                 // - Gentle Blue pulse when scanning / advertising
                 let now = Instant::now();
-                if rgb_flash_until.is_some_and(|until| now < until) {
+                if app.is_fault_mode() {
+                    rgb_g.set_high();
+                    rgb_b.set_high();
+                    if (now.as_millis() % 1_000) < 250 {
+                        rgb_r.set_low();
+                    } else {
+                        rgb_r.set_high();
+                    }
+                } else if rgb_flash_until.is_some_and(|until| now < until) {
                     rgb_r.set_high();
                     rgb_g.set_low();
                     rgb_b.set_low();
@@ -1899,7 +2066,12 @@ async fn main(spawner: Spawner) {
             max_frame_len: LORA_MAX_FRAME_LEN as u16,
         };
 
-        spawn_ble_opt(spawner, sdc, local_info);
+        // Boot-time fault-mode BLE gate (nRF52840; runtime fault recovery still requires reboot).
+        if !app.is_fault_mode() {
+            spawn_ble_opt(spawner, sdc, local_info);
+        } else {
+            console_log("[KESTREL BLE_DRV] state=disabled reason=fault_mode\r\n");
+        }
         let app_fut = async {
             let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
             let mut nmea = gps::NmeaParser::new();
@@ -1934,7 +2106,7 @@ async fn main(spawner: Spawner) {
                     if let Some(fix) = nmea.push_byte(b) {
                         if last_gps_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
                             last_gps_sync = Some(Instant::now());
-                            app.set_location_and_utc(
+                            app.set_gps_location_and_utc(
                                 fix.lat_deg,
                                 fix.lon_deg,
                                 Some(fix.unix_secs as i64),
@@ -2098,7 +2270,12 @@ async fn main(spawner: Spawner) {
             max_frame_len: LORA_MAX_FRAME_LEN as u16,
         };
 
-        spawn_ble_opt(spawner, sdc, local_info);
+        // Boot-time fault-mode BLE gate (nRF52840; runtime fault recovery still requires reboot).
+        if !app.is_fault_mode() {
+            spawn_ble_opt(spawner, sdc, local_info);
+        } else {
+            console_log("[KESTREL BLE_DRV] state=disabled reason=fault_mode\r\n");
+        }
         let app_fut = async {
             let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
             let mut nmea = gps::NmeaParser::new();
@@ -2131,7 +2308,7 @@ async fn main(spawner: Spawner) {
                     if let Some(fix) = nmea.push_byte(b) {
                         if last_gps_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
                             last_gps_sync = Some(Instant::now());
-                            app.set_location_and_utc(
+                            app.set_gps_location_and_utc(
                                 fix.lat_deg,
                                 fix.lon_deg,
                                 Some(fix.unix_secs as i64),
