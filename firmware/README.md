@@ -90,14 +90,15 @@ cargo build --release
 espflash flash --chip esp32p4 target/riscv32imafc-unknown-none-elf/release/kestrel-fw-esp32p4
 ```
 
-> **Note for ESP32-P4 Revision v1.0 (ECO2) Engineering Silicon:**  
-> Upstream `esp-hal 1.2` targets ESP32-P4 revision `>= v3.0` (ECO5). When targeting rev `v1.0` (ECO2) boards:
-> 1. Keep `ESP_HAL_CONFIG_MIN_CHIP_REVISION = "100"` in `.cargo/config.toml` and pass `--min-chip-rev 1.0` to `espflash`.
-> 2. Patch `esp-hal` (`clic.rs` MMIO `0x2080_0008` + `mintstatus` CSR `0x346` + `memory.x` RAM ceiling `0x4FF7_C000` below ECO2 L2 cache + `mipi_dsi/{dpi,vdma}.rs` DW-GDMA `write_with_zero` IRQ masking before `CH_EN=1`, `IOC_BLKTFR`, `ARLEN/AWLEN=15`, and `blk_tfr_resumereq0()` on LLI underrun), `esp-sync` (`raw.rs` MMIO `0x2080_0008`), and `esp-rom-sys` (`rom-functions.x` referencing `esp32p4.rom.{ld,libgcc.ld,rvfp.ld}` instead of `eco5`).
+> **Note for ESP32-P4 Revision v1.0 (ECO2) Engineering Silicon (`KA-47`):**  
+> This repository builds against stock crates.io `esp-hal 1.2.3` (targeting ESP32-P4 rev `>= v3.0` / ECO5). If flashing legacy rev `v1.0` (ECO2) engineering silicon, you must apply out-of-tree patches to `esp-hal` (`clic.rs`, `memory.x`, `mipi_dsi/{dpi,vdma}.rs`), `esp-sync`, and `esp-rom-sys` via `[patch.crates-io]` and pass `--min-chip-rev 1.0` to `espflash`.
 
-## Interactive Serial CLI (`115200 8N1`)
+## Production vs `bench-dev` Interactive Serial CLI (`115200 8N1`)
 
-| Command | Description |
+> **Production Security Default (`KA-28`, `KA-29`, `KA-31`):** Standard release builds (`./tools/flash.sh <board>`) disable plaintext serial commands and never emit decrypted message text or SAS codes on unauthenticated serial. All control and chat flows run over the `Noise_XX` encrypted companion protocol (`@KS ...`, via `kestrel-cli` with `group_create`, `group_join`, `group_add`, `group_revoke`, `skd`, `rekey`, `region`, `dm_init`, `dm`, `group`, `pin`, `gw_peer`, `sec_counters`, `status`, `peers`, `tail`).  
+> Pass `--bench-dev` ONLY for isolated shielded-bench testing (enables the plaintext debug CLI table below, displays a permanent `DEV MODE` flag, and caps RF power to `+8 dBm`).
+
+| Command (`bench-dev` only) | Description |
 | :--- | :--- |
 | `info` | Print board info, `node_id`, role, silicon ID, `dev_err`, RF params, and TX/RX/CRC stats |
 | `beacon` | Broadcast signed `BEACON_IDENTITY` frame |
@@ -120,7 +121,7 @@ espflash flash --chip esp32p4 target/riscv32imafc-unknown-none-elf/release/kestr
 | `bridge <on\|off>` | Toggle RFC-0005 §5 zero-knowledge opaque bridge (`@KS BR_UP` / `@KS BR_DN`) |
 | `group_bridge <text>` | Broadcast Mode A `GROUP_DATA` with immutable `ok_to_bridge = true` consent flag |
 | `target <none\|next\|16hex>` | Select active handheld messaging target (`GROUP` broadcast vs direct `Noise_IK` DM peer; also controlled via P4 touch / T-Deck trackball Up/Down) |
-| `page <0\|1\|2>` | Switch interactive on-device UI screen (`0 = DASH`, `1 = CHAT`, `2 = PEERS`; also toggled via P4 touch bar or T-Deck trackball Left/Right) |
+| `page <0\|1\|2\|3\|4>` | Switch interactive on-device UI screen (`0 = DASH`, `1 = CHAT`, `2 = PEERS`, `3 = BRIDGE`, `4 = RADIO`) |
 | `dsi_stat` | Print live display / MIPI-DSI hardware status registers (`INT_ST0/1`, `BRG::INT_RAW`, `VID_MODE_CFG`, `VID_HLINE`) |
 | `fb_snap` | Stream a lossless RLE16 + Base64 framebuffer snapshot over serial (supported on **all 3 boards**: P4 `568×1232`, T-Deck `320×240`, T3-S3 `128×64`) |
 | `group <text>` | Broadcast Mode A Ed25519-signed sender-key `GROUP_DATA` |

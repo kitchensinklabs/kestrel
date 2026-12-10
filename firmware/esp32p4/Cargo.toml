@@ -41,3 +41,5 @@ opt-level = "s"
 codegen-units = 1
 lto = "fat"
 debug = 2
+
+[workspace]

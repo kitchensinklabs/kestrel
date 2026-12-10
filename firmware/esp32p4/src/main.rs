@@ -43,7 +43,7 @@ use esp_storage::FlashStorage;
 fn rom_delay_ms(ms: u32) {
     Delay::new().delay_millis(ms);
 }
-use kestrel_bench_app::storage::{KencFlashStorage, RawFlash, SECTOR_SIZE};
+use kestrel_bench_app::storage::{KencFlashStorage, RawFlash, ResilientFlashStorage, SECTOR_SIZE};
 use kestrel_bench_app::{BenchApp, SerialConsole, StatusLed};
 use kestrel_core::routing::NodeRole;
 use kestrel_hal::{CryptoRng, MonotonicClock, RadioError, RngError, StorageError};
@@ -539,7 +539,7 @@ fn main() -> ! {
         tcxo_delay_ms: 5,
         use_dcdc: true,
         dio2_rf_switch: true,
-        cad_before_tx: false,
+        cad_before_tx: true,
         tx_timeout_ms: 8_000,
     };
 
@@ -547,14 +547,13 @@ fn main() -> ! {
     // MIPI-DSI VDMA scanout so the ~70 ms flash erase cannot stall DW-GDMA mid-scanline
     // and introduce a permanent horizontal pixel-stream phase offset.
     let flash = EspRawFlash(FlashStorage::new(peripherals.FLASH));
-    let storage = KencFlashStorage::open(
+    let storage = ResilientFlashStorage::from_open_result(KencFlashStorage::open(
         flash,
         EspHwRng::new(),
         KENC_SLOT_A_OFFSET,
         KENC_SLOT_B_OFFSET,
         KENC_DEK_OFFSET,
-    )
-    .expect("KENC flash open");
+    ));
 
     let mut app = BenchApp::init_persistent(
         "t-display-p4",
@@ -603,7 +602,7 @@ fn run_event_loop<L: StatusLed>(
         EspClock,
         L,
         display::Rm69a10Display<'static>,
-        KencFlashStorage<EspRawFlash<'static>, EspHwRng>,
+        ResilientFlashStorage<EspRawFlash<'static>, EspHwRng>,
     >,
     c6_link: Option<c6_sdio::EspHostedHciTransport<'static>>,
     has_gt9895_0x5d: bool,

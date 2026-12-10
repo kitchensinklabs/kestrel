@@ -48,7 +48,7 @@ use esp_hal::{
 };
 use esp_radio::ble::controller::BleConnector;
 use esp_storage::FlashStorage;
-use kestrel_bench_app::storage::{KencFlashStorage, RawFlash, SECTOR_SIZE};
+use kestrel_bench_app::storage::{KencFlashStorage, RawFlash, ResilientFlashStorage, SECTOR_SIZE};
 use kestrel_bench_app::{BenchApp, SerialConsole, StatusLed};
 #[cfg(any(feature = "t3s3", feature = "station-g2"))]
 use kestrel_core::piconet::ROLE_FLAG_GATEWAY;
@@ -544,7 +544,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         tcxo_delay_ms: 5,
         use_dcdc: true,
         dio2_rf_switch: true,
-        cad_before_tx: false,
+        cad_before_tx: true,
         tx_timeout_ms: 8_000,
     };
 
@@ -596,7 +596,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
-        let storage = KencFlashStorage::open(
+        let storage = ResilientFlashStorage::from_open_result(KencFlashStorage::open(
             flash,
             EspHwRng {
                 rng: Trng::try_new().expect("hardware TRNG"),
@@ -604,8 +604,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_A_OFFSET,
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
-        )
-        .expect("KENC flash open");
+        ));
 
         let mut app = BenchApp::init_persistent(
             "t3-s3",
@@ -764,7 +763,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
-        let storage = KencFlashStorage::open(
+        let storage = ResilientFlashStorage::from_open_result(KencFlashStorage::open(
             flash,
             EspHwRng {
                 rng: Trng::try_new().expect("hardware TRNG"),
@@ -772,12 +771,11 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_A_OFFSET,
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
-        )
-        .expect("KENC flash open");
+        ));
 
         let mut app = BenchApp::init_persistent(
             "t-deck",
-            NodeRole::RouterBackbone,
+            NodeRole::Client,
             bus,
             hw_cfg,
             console,
@@ -1096,7 +1094,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
-        let storage = KencFlashStorage::open(
+        let storage = ResilientFlashStorage::from_open_result(KencFlashStorage::open(
             flash,
             EspHwRng {
                 rng: Trng::try_new().expect("hardware TRNG"),
@@ -1104,8 +1102,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_A_OFFSET,
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
-        )
-        .expect("KENC flash open");
+        ));
 
         let mut app = BenchApp::init_persistent(
             "xiao-s3",
@@ -1275,7 +1272,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
-        let storage = KencFlashStorage::open(
+        let storage = ResilientFlashStorage::from_open_result(KencFlashStorage::open(
             flash,
             EspHwRng {
                 rng: Trng::try_new().expect("hardware TRNG"),
@@ -1283,12 +1280,11 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_A_OFFSET,
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
-        )
-        .expect("KENC flash open");
+        ));
 
         let mut app = BenchApp::init_persistent(
             "t5s3-pro",
-            NodeRole::RouterBackbone,
+            NodeRole::Client,
             bus,
             hw_cfg,
             console,
@@ -1429,7 +1425,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
-        let storage = KencFlashStorage::open(
+        let storage = ResilientFlashStorage::from_open_result(KencFlashStorage::open(
             flash,
             EspHwRng {
                 rng: Trng::try_new().expect("hardware TRNG"),
@@ -1437,8 +1433,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_A_OFFSET,
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
-        )
-        .expect("KENC flash open");
+        ));
 
         let mut app = BenchApp::init_persistent(
             "station-g2",

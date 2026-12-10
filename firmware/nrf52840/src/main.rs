@@ -48,7 +48,7 @@ use embassy_sync::blocking_mutex::Mutex;
 use embassy_time::{Duration, Instant, Timer};
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State as CdcState};
 use embassy_usb::Builder as UsbBuilder;
-use kestrel_bench_app::storage::{KencFlashStorage, RawFlash, SECTOR_SIZE};
+use kestrel_bench_app::storage::{KencFlashStorage, RawFlash, ResilientFlashStorage, SECTOR_SIZE};
 #[cfg(feature = "dongle")]
 use kestrel_bench_app::NoopDisplay;
 #[cfg(not(feature = "dongle"))]
@@ -740,9 +740,11 @@ async fn main(spawner: Spawner) {
     });
     spawner.spawn(kenc_flash_flush_task(mpsl_flash).expect("spawn kenc_flash_flush_task"));
 
-    // 5. Hardware TRNG: seed BenchApp's forward-secret CSPRNG, then hand RNG to nrf-sdc.
+    // 5. Hardware TRNG (`KA-17`): enable hardware bias correction (`DERCEN=1`), seed
+    // BenchApp's forward-secret CSPRNG, then hand RNG to nrf-sdc.
     static SDC_RNG: StaticCell<Rng<'static, embassy_nrf::mode::Async>> = StaticCell::new();
     let sdc_rng = SDC_RNG.init(Rng::new(p.RNG, Irqs));
+    sdc_rng.set_bias_correction(true);
     let mut hw_seed = [0u8; 64];
     sdc_rng.fill_bytes(&mut hw_seed).await;
     let app_rng = Blake2sHwCsprng::from_hw_seed(hw_seed);
@@ -765,14 +767,13 @@ async fn main(spawner: Spawner) {
     let clock = NrfClock {
         start: Instant::now(),
     };
-    let storage = KencFlashStorage::open(
+    let storage = ResilientFlashStorage::from_open_result(KencFlashStorage::open(
         MpslMirroredFlash,
         storage_rng,
         KENC_SLOT_A_OFFSET,
         KENC_SLOT_B_OFFSET,
         KENC_DEK_OFFSET,
-    )
-    .expect("KENC NVMC open");
+    ));
 
     // ==================== BOARD 1: STANDALONE nRF52840 USB DONGLE (PCA10059) ====================
     #[cfg(feature = "dongle")]
@@ -800,7 +801,7 @@ async fn main(spawner: Spawner) {
             tcxo_delay_ms: 0,
             use_dcdc: true,
             dio2_rf_switch: false,
-            cad_before_tx: false,
+            cad_before_tx: true,
             tx_timeout_ms: 1_000,
         };
 
@@ -976,7 +977,7 @@ async fn main(spawner: Spawner) {
             tcxo_delay_ms: 5,
             use_dcdc: true,
             dio2_rf_switch: true,
-            cad_before_tx: false,
+            cad_before_tx: true,
             tx_timeout_ms: 8_000,
         };
 
@@ -1162,7 +1163,7 @@ async fn main(spawner: Spawner) {
             tcxo_delay_ms: 5,
             use_dcdc: true,
             dio2_rf_switch: false,
-            cad_before_tx: false,
+            cad_before_tx: true,
             tx_timeout_ms: 8_000,
         };
 

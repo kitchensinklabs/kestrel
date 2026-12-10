@@ -23,10 +23,12 @@ use kestrel_core::gateway::{
 };
 use kestrel_core::group::{GroupChannel, GroupMode};
 use kestrel_core::noise::NoiseHandshake;
-use kestrel_core::ota::{verify_ota_manifest, MAX_OTA_MANIFEST_LEN};
+use kestrel_core::ota::MAX_OTA_MANIFEST_LEN;
 use kestrel_core::piconet::PiconetInfoRecord;
-use kestrel_core::routing::{NodeRole, RelaySeenRing};
-use kestrel_core::wire::{FrameHeader, FrameType, HEADER_LEN, LORA_MAX_FRAME_LEN};
+use kestrel_core::routing::{NodeRole, RegionId, RegionProfile, RelaySeenRing};
+use kestrel_core::wire::{
+    FrameHeader, FrameType, BLE_MAX_FRAME_LEN, HEADER_LEN, LORA_MAX_FRAME_LEN,
+};
 #[cfg(feature = "debug-plaintext-cli")]
 use kestrel_geotz::format_utc_offset;
 use kestrel_geotz::GeoTzResolver;
@@ -38,8 +40,9 @@ use kestrel_node::bridge::{OpaqueBridge, DEFAULT_BRIDGE_MAX_HOPS};
 use kestrel_node::piconet::PiconetManager;
 #[cfg(feature = "insecure-bench-group")]
 use kestrel_node::DropReason;
-use kestrel_node::{KestrelNode, RxEvent};
+use kestrel_node::{KestrelNode, LoRaAirtimeParams, RxEvent, SecurityCounters};
 use kestrel_radio_sx126x::{Sx126xBus, Sx126xHardwareConfig, Sx126xRadio};
+use zeroize::Zeroize;
 
 use crate::companion_srv::{
     decode_hex, encode_hex, CompanionReply, CompanionServer, MAX_COMPANION_BYTES, MAX_COMPANION_HEX,
@@ -156,6 +159,9 @@ pub const BENCH_LORA_CONFIG: LoRaConfig = LoRaConfig {
 };
 
 /// Shared 32-byte bench group identifier (Mode A: Ed25519-Signed Sender Keys).
+/// Security (`KA-33`): compiled ONLY under `insecure-bench-group` lab builds; production builds
+/// never auto-install a public shared group id!
+#[cfg(feature = "insecure-bench-group")]
 const BENCH_GROUP_ID: [u8; 32] = *b"KESTREL-V1-HARDWARE-BENCH-GROUP1";
 
 /// Bench-only root seed used to derive each beacon-verified member's Mode A sender chain key.
@@ -166,10 +172,14 @@ const BENCH_GROUP_MASTER: [u8; 32] = *b"KESTREL-BENCH-SENDER-CHAIN-ROOT1";
 const HS_STAGE_MSG1: u8 = 0x01;
 const HS_STAGE_MSG2: u8 = 0x02;
 
-const MAX_PENDING_TX: usize = 6;
+const MAX_PENDING_TX: usize = 16;
+const RESERVED_LOCAL_TX: usize = 4;
+const MAX_CAD_DEFERRALS: u8 = 4;
 const CMD_BUF_LEN: usize = 832;
-/// RFC-0004-compliant timer-driven discovery beacon interval (zero broadcast amplification).
-const PERIODIC_BEACON_INTERVAL_MS: u64 = 45_000;
+/// RFC-0004 §2.5 steady-state periodic 1-hop discovery beacon interval (10 min + CSPRNG jitter, `KA-08`).
+const PERIODIC_BEACON_INTERVAL_MS: u64 = 600_000;
+/// Fast follow-up interval for the 2nd boot-burst beacon (`KA-08`).
+const BOOT_BURST_BEACON_INTERVAL_MS: u64 = 20_000;
 
 /// Non-blocking serial console abstraction (USB-Serial/JTAG or UART0).
 pub trait SerialConsole {
@@ -484,6 +494,18 @@ pub struct DisplayState {
     pub geotz: GeoTzDisplayState,
     /// TX power in dBm.
     pub tx_power_dbm: i8,
+    /// Active regulatory region code (`"BENCH"`, `"US915"`, `"EU868_G3"`, etc., `KA-40`).
+    pub region_code: &'static str,
+    /// Active boot/storage/entropy fault reason (`Some(...)` means TX is disabled, `KA-14`/`KA-15`/`KA-19`).
+    pub fault_reason: Option<&'static str>,
+    /// Pending companion `Noise_XX` pairing SAS (strictly separated from DM SAS, `KA-30`, `KA-54`).
+    pub pair_sas: Option<u32>,
+    /// True when an unapproved companion pairing awaits explicit local accept/reject (`KA-30`).
+    pub pending_pairing: bool,
+    /// True when built with insecure lab-only `bench-dev` features (`KA-31`, `KA-54`).
+    pub dev_mode: bool,
+    /// Cumulative security and reliability telemetry counters (`KA-53`).
+    pub security_counters: SecurityCounters,
 }
 
 /// Optional board display sink (OLED or TFT).
@@ -514,6 +536,8 @@ impl<C: SerialConsole> Write for ConsoleWriter<'_, C> {
 #[derive(Clone, Copy)]
 struct PendingTx {
     used: bool,
+    is_local: bool,
+    cad_retries: u8,
     send_at_ms: u64,
     len: usize,
     tag: &'static str,
@@ -524,6 +548,8 @@ impl PendingTx {
     const fn empty() -> Self {
         Self {
             used: false,
+            is_local: true,
+            cad_retries: 0,
             send_at_ms: 0,
             len: 0,
             tag: "",
@@ -574,14 +600,17 @@ pub struct BenchApp<
     storage: S,
     storage_ok: bool,
     lora_cfg: LoRaConfig,
+    region: RegionProfile,
     node: KestrelNode<16, 8, 2>,
     companion: CompanionServer,
+    pairing_requested_ms: u64,
     pending_hs: Option<PendingHandshake>,
     tx_queue: [PendingTx; MAX_PENDING_TX],
     cmd_buf: [u8; CMD_BUF_LEN],
     cmd_len: usize,
     require_relayed: bool,
     next_beacon_ms: u64,
+    boot_beacons_sent: u8,
     led_activity_until_ms: u64,
     silicon_ver: [u8; 6],
     radio_ready: bool,
@@ -589,7 +618,15 @@ pub struct BenchApp<
     relay_count: u32,
     last_rssi: i16,
     last_snr_tenths: i16,
+    /// Most recent DM Noise_IK SAS code (`KA-54`: strictly separated from companion pairing SAS).
     last_sas: Option<u32>,
+    /// Most recent companion Noise_XX pairing SAS code (`KA-54`).
+    pair_sas: Option<u32>,
+    /// Authorized pinned gateway peers permitted to inject `GatewayEnvelope` badges (`KA-34`).
+    gateway_peers: [Option<[u8; 8]>; 4],
+    last_replay_save_ms: u64,
+    replay_saves_hour_start_ms: u64,
+    replay_saves_this_hour: u8,
     headline: [u8; 32],
     headline_len: usize,
     last_msg: [u8; 48],
@@ -619,6 +656,9 @@ pub struct BenchApp<
     last_admin_challenge: Option<([u8; 8], [u8; 16])>,
     bridge: OpaqueBridge<8>,
     bridge_enabled: bool,
+    bridge_dn_window_ms: u64,
+    bridge_dn_airtime_ms: u32,
+    fault_mode: Option<&'static str>,
     piconet: PiconetManager,
     ble_ui_state: BleLinkUiState,
     ble_tx_queue: [BlePendingTx; 4],
@@ -721,44 +761,110 @@ impl<
         mut storage: S,
     ) -> Self {
         let mut storage_ok = storage.is_persistent();
+        let mut fault_mode: Option<&'static str> = None;
+
+        // 0. Boot-time hardware RNG health check (`KA-14`, `KA-17`):
+        // Two independent 32-byte draws must succeed, differ, and be neither all-0x00 nor all-0xFF.
+        let rng_healthy = rng_health_check(&mut rng);
 
         // 1. Load or generate + persist Ed25519 + X25519 identity seeds inside KENC v1 storage.
+        // Security (`KA-14`, `KA-16`): NEVER fall back to a hardcoded/published identity and NEVER
+        // silently overwrite a corrupt/IO-error store with a freshly minted identity!
         let mut id_buf = [0u8; 64];
-        let (ed_seed, x_seed) = match storage.read(IDENTITY_STORAGE_KEY, &mut id_buf) {
+        let mut identity_existed = false;
+        let loaded_identity = match storage.read(IDENTITY_STORAGE_KEY, &mut id_buf) {
             Ok(64) => {
+                identity_existed = true;
                 let mut ed = [0u8; 32];
                 let mut xs = [0u8; 32];
                 ed.copy_from_slice(&id_buf[0..32]);
                 xs.copy_from_slice(&id_buf[32..64]);
-                id_buf.fill(0);
-                (ed, xs)
+                id_buf.zeroize();
+                match NodeIdentity::from_seeds(ed, xs) {
+                    Ok(id) => Some((id, xs)),
+                    Err(_) => {
+                        ed.zeroize();
+                        xs.zeroize();
+                        storage_ok = false;
+                        fault_mode = Some("STORAGE FAULT");
+                        let _ = writeln!(
+                            ConsoleWriter(&mut console),
+                            "[KESTREL FAULT] reason=identity_corrupt mode=tx_disabled"
+                        );
+                        None
+                    }
+                }
             }
-            Ok(_) | Err(StorageError::Corrupt) => {
+            Ok(_) | Err(StorageError::Corrupt) | Err(StorageError::Io) => {
+                id_buf.zeroize();
                 storage_ok = false;
+                fault_mode = Some("STORAGE FAULT");
                 let _ = writeln!(
                     ConsoleWriter(&mut console),
-                    "[KESTREL STORAGE FAULT] identity.bin corrupt; falling back to ephemeral TRNG identity"
+                    "[KESTREL FAULT] reason=storage_read_failed mode=tx_disabled"
                 );
-                let mut ed = [0u8; 32];
-                let mut xs = [0u8; 32];
-                let _ = rng.fill_bytes(&mut ed);
-                let _ = rng.fill_bytes(&mut xs);
-                (ed, xs)
+                None
             }
-            Err(StorageError::NotFound) | Err(StorageError::Io) => {
-                let mut ed = [0u8; 32];
-                let mut xs = [0u8; 32];
-                let _ = rng.fill_bytes(&mut ed);
-                let _ = rng.fill_bytes(&mut xs);
-                if storage.is_persistent() {
-                    id_buf[0..32].copy_from_slice(&ed);
-                    id_buf[32..64].copy_from_slice(&xs);
-                    if storage.write(IDENTITY_STORAGE_KEY, &id_buf).is_err() {
+            Err(StorageError::NotFound) => {
+                if !rng_healthy {
+                    storage_ok = false;
+                    fault_mode = Some("ENTROPY FAULT");
+                    let _ = writeln!(
+                        ConsoleWriter(&mut console),
+                        "[KESTREL FAULT] reason=entropy_health_failed mode=tx_disabled"
+                    );
+                    None
+                } else {
+                    let mut ed = [0u8; 32];
+                    let mut xs = [0u8; 32];
+                    let draws_ok = rng.fill_bytes(&mut ed).is_ok()
+                        && rng.fill_bytes(&mut xs).is_ok()
+                        && !is_degenerate_seed(&ed)
+                        && !is_degenerate_seed(&xs)
+                        && ed != xs;
+                    if !draws_ok {
+                        ed.zeroize();
+                        xs.zeroize();
                         storage_ok = false;
+                        fault_mode = Some("ENTROPY FAULT");
+                        let _ = writeln!(
+                            ConsoleWriter(&mut console),
+                            "[KESTREL FAULT] reason=rng_draw_failed mode=tx_disabled"
+                        );
+                        None
+                    } else {
+                        match NodeIdentity::from_seeds(ed, xs) {
+                            Ok(id) => {
+                                if storage.is_persistent() {
+                                    id_buf[0..32].copy_from_slice(&ed);
+                                    id_buf[32..64].copy_from_slice(&xs);
+                                    if storage.write(IDENTITY_STORAGE_KEY, &id_buf).is_err() {
+                                        storage_ok = false;
+                                        fault_mode = Some("STORAGE FAULT");
+                                        let _ = writeln!(
+                                            ConsoleWriter(&mut console),
+                                            "[KESTREL FAULT] reason=identity_persist_failed mode=tx_disabled"
+                                        );
+                                    }
+                                    id_buf.zeroize();
+                                }
+                                ed.zeroize();
+                                Some((id, xs))
+                            }
+                            Err(_) => {
+                                ed.zeroize();
+                                xs.zeroize();
+                                storage_ok = false;
+                                fault_mode = Some("ENTROPY FAULT");
+                                let _ = writeln!(
+                                    ConsoleWriter(&mut console),
+                                    "[KESTREL FAULT] reason=identity_reject mode=tx_disabled"
+                                );
+                                None
+                            }
+                        }
                     }
-                    id_buf.fill(0);
                 }
-                (ed, xs)
             }
         };
 
@@ -775,15 +881,29 @@ impl<
             _ => default_role,
         };
 
-        // 3. Boot KestrelNode with monotonic epoch increment in KENC v1 storage (RFC-0004 §1.1).
-        let epoch = if storage_ok {
-            match KestrelNode::<16, 8, 2>::advance_boot_epoch(&mut storage) {
-                Ok(ep) => ep,
+        // 3. Boot KestrelNode with monotonic epoch increment in KENC v1 storage (`RFC-0004 §1.1`, `KA-15`).
+        // Fail closed into receive-only fault mode on any epoch or dual-slot commit error rather than
+        // falling back to `epoch = 1` (which causes nonce/keystream reuse and zombie replay rejection).
+        let epoch = if storage_ok && fault_mode.is_none() {
+            match KestrelNode::<16, 8, 2>::advance_boot_epoch_strict(&mut storage, identity_existed)
+            {
+                Ok(ep) => {
+                    if storage.commit_dual_slot().is_err() {
+                        storage_ok = false;
+                        fault_mode = Some("EPOCH FAULT");
+                        let _ = writeln!(
+                            ConsoleWriter(&mut console),
+                            "[KESTREL FAULT] reason=epoch_dual_commit_failed mode=rx_only"
+                        );
+                    }
+                    ep
+                }
                 Err(_) => {
                     storage_ok = false;
+                    fault_mode = Some("EPOCH FAULT");
                     let _ = writeln!(
                         ConsoleWriter(&mut console),
-                        "[KESTREL STORAGE FAULT] epoch persistence failed; booting ephemeral epoch=1"
+                        "[KESTREL FAULT] reason=epoch_advance_failed mode=rx_only"
                     );
                     1
                 }
@@ -791,16 +911,39 @@ impl<
         } else {
             1
         };
-        let identity = NodeIdentity::from_seeds(ed_seed, x_seed).unwrap_or_else(|_| {
-            NodeIdentity::from_seeds([0x4B; 32], [0x53; 32]).unwrap_or_else(|_| unreachable!())
-        });
+
+        // Construct inert non-transmitting placeholder ONLY when in fault_mode (never persisted,
+        // never enabled for RF TX, and never using the old `[0x4B;32]/[0x53;32]` key).
+        let (identity, mut x_seed) = match loaded_identity {
+            Some(pair) => pair,
+            None => {
+                let mut inert_ed = [0x11u8; 32];
+                let mut inert_xs = [0x22u8; 32];
+                // Mix board name bytes so the inert placeholder is clearly distinct from any test key.
+                for (i, &b) in board_name.as_bytes().iter().take(32).enumerate() {
+                    if let Some(d) = inert_ed.get_mut(i) {
+                        *d ^= b;
+                    }
+                    if let Some(d) = inert_xs.get_mut(i) {
+                        *d ^= b.rotate_left(3);
+                    }
+                }
+                let id =
+                    NodeIdentity::from_seeds(inert_ed, inert_xs).unwrap_or_else(|_| unreachable!());
+                inert_ed.zeroize();
+                (id, inert_xs)
+            }
+        };
         let mut node = KestrelNode::<16, 8, 2>::new(identity, active_role, epoch, 1000)
             .unwrap_or_else(|_| unreachable!());
-        if storage_ok && node.restore_persisted_state(&mut storage).is_err() {
+        node.set_defer_tx_accounting(true);
+        if storage_ok && fault_mode.is_none() && node.restore_persisted_state(&mut storage).is_err()
+        {
             storage_ok = false;
+            fault_mode = Some("STORAGE FAULT");
             let _ = writeln!(
                 ConsoleWriter(&mut console),
-                "[KESTREL STORAGE FAULT] state restore failed; continuing with clean RAM tables"
+                "[KESTREL FAULT] reason=state_restore_failed mode=rx_only"
             );
         }
 
@@ -824,19 +967,21 @@ impl<
             }
         }
         let peer_chain_epochs = restored_peers;
-        let has_persisted_bench_grp = node
-            .group(0)
-            .is_some_and(|g| g.group_id() == &BENCH_GROUP_ID);
         #[cfg(feature = "insecure-bench-group")]
         {
+            let has_persisted_bench_grp = node
+                .group(0)
+                .is_some_and(|g| g.group_id() == &BENCH_GROUP_ID);
             // Bench-dev mode: always synchronize own chain to `own_epoch` (which incremented on
             // reboot) and synchronize restored peers to their last known beacon epoch so stale
             // ratcheted chains saved in `groups.bin` never permanently desynchronize group chat.
             if has_persisted_bench_grp {
                 if let Some(grp) = node.group_mut(0) {
+                    let _ = grp.allow_member(own_id);
                     let _ =
                         grp.set_sender_chain(own_id, derive_bench_sender_chain(&own_id, own_epoch));
                     for &(pid, ep) in restored_peers.get(..restored_peer_cnt).unwrap_or(&[]) {
+                        let _ = grp.allow_member(pid);
                         let _ = grp.set_sender_chain(pid, derive_bench_sender_chain(&pid, ep));
                     }
                 }
@@ -844,9 +989,11 @@ impl<
                 GroupChannel::<16>::new(BENCH_GROUP_ID, GroupMode::SignedSenderKeys, None)
             {
                 let own_chain = derive_bench_sender_chain(&own_id, own_epoch);
+                let _ = grp.allow_member(own_id);
                 let _ = grp.set_sender_chain(own_id, own_chain);
                 for &(pid, ep) in restored_peers.get(..restored_peer_cnt).unwrap_or(&[]) {
                     let chain = derive_bench_sender_chain(&pid, ep);
+                    let _ = grp.allow_member(pid);
                     let _ = grp.set_sender_chain(pid, chain);
                 }
                 let _ = node.install_group(grp);
@@ -854,40 +1001,40 @@ impl<
         }
         #[cfg(not(feature = "insecure-bench-group"))]
         {
-            let _ = (own_epoch, restored_peer_cnt);
-            if !has_persisted_bench_grp {
-                if let Ok(mut grp) =
-                    GroupChannel::<16>::new(BENCH_GROUP_ID, GroupMode::SignedSenderKeys, None)
-                {
-                    let mut own_chain = [0u8; 32];
-                    if rng.fill_bytes(&mut own_chain).is_ok() {
-                        let _ = grp.set_sender_chain(own_id, own_chain);
-                        let _ = node.install_group(grp);
-                        if storage_ok {
-                            let _ = node.save_groups(&mut storage);
-                        }
-                    }
-                }
-            }
+            // Security (`KA-33`): Production builds NEVER auto-install a public shared group ID.
+            // Groups are explicitly created (`group_create`), joined (`group_join <64hex>`), and
+            // populated via explicit per-group member allowlists + automatic DM `SenderKeyDist`.
+            let _ = (own_id, own_epoch, restored_peer_cnt);
         }
 
         let mut radio = Sx126xRadio::new(bus, hw_cfg);
         let lora_cfg = BENCH_LORA_CONFIG;
+        // Security (KA-01, KA-41): synchronize node duty-cycle airtime model with active LoRaConfig.
+        node.set_lora_airtime_params(LoRaAirtimeParams {
+            sf: lora_cfg.spreading_factor,
+            bw_khz: lora_cfg.bandwidth_khz,
+            cr_denom: lora_cfg.coding_rate_denom,
+            preamble_syms: lora_cfg.preamble_syms,
+        });
         let mut silicon_ver = [b'?'; 6];
-        let radio_ready = match radio.configure(&lora_cfg) {
-            Ok(()) => {
-                if let Ok(v) = radio.read_silicon_version() {
-                    silicon_ver = v;
+        let radio_ready = if fault_mode.is_some() {
+            false
+        } else {
+            match radio.configure(&lora_cfg) {
+                Ok(()) => {
+                    if let Ok(v) = radio.read_silicon_version() {
+                        silicon_ver = v;
+                    }
+                    true
                 }
-                true
-            }
-            Err(_) => {
-                let _ = writeln!(
-                    ConsoleWriter(&mut console),
-                    "[KESTREL ERROR] board={} sx1262_init_failed",
-                    board_name
-                );
-                false
+                Err(_) => {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut console),
+                        "[KESTREL ERROR] board={} sx1262_init_failed",
+                        board_name
+                    );
+                    false
+                }
             }
         };
 
@@ -907,6 +1054,7 @@ impl<
             led.set(true);
         }
         let companion_s_priv = hkdf_expand_32(&x_seed, &[b"kestrel-v1-companion-static"]);
+        x_seed.zeroize();
         let mut bonded_buf = [0u8; 32];
         let bonded_client = match storage.read(COMPANION_CLIENT_STORAGE_KEY, &mut bonded_buf) {
             Ok(32) => Some(bonded_buf),
@@ -914,7 +1062,7 @@ impl<
         };
         let companion = CompanionServer::new(companion_s_priv, bonded_client);
 
-        let mut admin_gate = AdminController::new(true, 0x4B53_0001, 13);
+        let mut admin_gate = AdminController::new(true, board_id_for_name(board_name), 13);
         if storage_ok {
             let _ = admin_gate.load_state(&storage);
         }
@@ -960,14 +1108,17 @@ impl<
             storage,
             storage_ok,
             lora_cfg,
+            region: RegionProfile::for_region(RegionId::BenchUnlicensed),
             node,
             companion,
+            pairing_requested_ms: 0,
             pending_hs: None,
             tx_queue: [PendingTx::empty(); MAX_PENDING_TX],
             cmd_buf: [0u8; CMD_BUF_LEN],
             cmd_len: 0,
             require_relayed: false,
             next_beacon_ms: initial_beacon_ms,
+            boot_beacons_sent: 0,
             led_activity_until_ms: boot_ms.saturating_add(400),
             silicon_ver,
             radio_ready,
@@ -976,6 +1127,11 @@ impl<
             last_rssi: 0,
             last_snr_tenths: 0,
             last_sas: None,
+            pair_sas: None,
+            gateway_peers: [None; 4],
+            last_replay_save_ms: boot_ms,
+            replay_saves_hour_start_ms: boot_ms,
+            replay_saves_this_hour: 0,
             headline: [0u8; 32],
             headline_len: 0,
             last_msg: [0u8; 48],
@@ -1002,6 +1158,9 @@ impl<
             last_admin_challenge: None,
             bridge: OpaqueBridge::new(DEFAULT_BRIDGE_MAX_HOPS, 32, 10_000),
             bridge_enabled: false,
+            bridge_dn_window_ms: 0,
+            bridge_dn_airtime_ms: 0,
+            fault_mode,
             piconet,
             ble_ui_state: BleLinkUiState::Idle,
             ble_tx_queue: [BlePendingTx::empty(); 4],
@@ -1010,12 +1169,18 @@ impl<
             display_dirty: true,
             last_display_ms: 0,
         };
-        app.set_headline(if radio_ready {
+        app.set_headline(if let Some(reason) = fault_mode {
+            reason
+        } else if radio_ready {
             "SX1262 READY"
         } else {
             "RADIO FAULT"
         });
-        app.set_last_msg("Listening 906.875MHz");
+        if fault_mode.is_some() {
+            app.set_last_msg("TX DISABLED - CHECK FAULT");
+        } else {
+            app.set_last_msg("Listening 906.875MHz");
+        }
         app.print_boot_banner();
         app.flush_display(boot_ms);
         app
@@ -1318,6 +1483,15 @@ impl<
             watchdog,
             geotz: geotz_state,
             tx_power_dbm: self.lora_cfg.tx_power_dbm,
+            region_code: self.region.code,
+            fault_reason: self.fault_mode,
+            pair_sas: self.pair_sas,
+            pending_pairing: self.companion.has_pending_unauth(),
+            dev_mode: cfg!(any(
+                feature = "insecure-bench-group",
+                feature = "debug-plaintext-cli"
+            )),
+            security_counters: *self.node.security_counters(),
         };
         self.display.render(&state);
         self.display_dirty = false;
@@ -1398,18 +1572,32 @@ impl<
             return;
         }
         let now = self.clock.now_ms();
+        if self.fault_mode.is_some() {
+            self.set_headline("FAULT: TX BLOCKED");
+            self.flush_display(now);
+            return;
+        }
         let mut cbor = [0u8; 160];
         if let Ok(cbor_len) = encode_text_cbor(1, trimmed, &mut cbor) {
             let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-            if let Ok(n) =
-                self.node
-                    .send_group(0, cbor.get(..cbor_len).unwrap_or(&[]), 3, false, &mut frame)
+            match self
+                .node
+                .send_group(0, cbor.get(..cbor_len).unwrap_or(&[]), 3, false, &mut frame)
             {
-                if let Some(f) = frame.get(..n) {
-                    self.enqueue_tx(f, now, "GROUP_TX");
-                    self.set_headline("GROUP TX");
-                    self.set_last_msg(trimmed);
-                    self.push_chat(*b"TX  ", *b"SELF", trimmed);
+                Ok(n) => {
+                    if let Some(f) = frame.get(..n) {
+                        if self.enqueue_tx(f, now, "GROUP_TX") {
+                            self.set_headline("GROUP TX");
+                            self.set_last_msg(trimmed);
+                            self.push_chat(*b"TX  ", *b"SELF", trimmed);
+                        } else {
+                            self.set_headline("TX QUEUE FULL");
+                        }
+                        self.flush_display(now);
+                    }
+                }
+                Err(_) => {
+                    self.set_headline("NO GROUP / TX ERR");
                     self.flush_display(now);
                 }
             }
@@ -1681,6 +1869,21 @@ impl<
         }
     }
 
+    /// Explicitly reject and drop an awaiting `Noise_XX` companion pairing (`KA-30`).
+    pub fn reject_companion_pairing(&mut self) -> bool {
+        if !self.companion.has_pending_unauth() {
+            return false;
+        }
+        let now = self.clock.now_ms();
+        self.companion.reject_pending_pairing();
+        self.pair_sas = None;
+        self.pairing_requested_ms = 0;
+        self.set_headline("PAIRING REJECTED");
+        self.flush_display(now);
+        let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR pairing_rejected");
+        true
+    }
+
     /// Context-aware handheld action button (e.g. P4 button #2):
     /// - Pending companion SAS: physically approves the waiting `Noise_XX` companion pairing (`KST-02`).
     /// - Group target: broadcasts Mode A group ping.
@@ -1709,10 +1912,24 @@ impl<
     /// Single non-blocking iteration of the main event loop.
     pub fn poll(&mut self) {
         let now = self.clock.now_ms();
+        // Security (KA-01): advance rolling 60-minute duty-cycle window from monotonic clock.
+        self.node.tick(now);
+
+        // Security (KA-30): auto-reject any unapproved pending companion pairing after 60 s timeout.
+        if self.companion.has_pending_unauth()
+            && self.pairing_requested_ms > 0
+            && now.saturating_sub(self.pairing_requested_ms) >= 60_000
+        {
+            self.companion.reject_pending_pairing();
+            self.pair_sas = None;
+            self.pairing_requested_ms = 0;
+            self.set_headline("PAIRING TIMEOUT");
+            let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR pairing_timeout");
+        }
 
         // Update status LED: solid during RF/BLE TX/RX activity, gentle heartbeat when idle,
-        // rapid warning blink if a LoRa-equipped board has radio_ready == false.
-        let led_on = if !self.radio_ready && !self.ble_only {
+        // rapid warning blink if a LoRa-equipped board has radio_ready == false or a boot fault.
+        let led_on = if self.fault_mode.is_some() || (!self.radio_ready && !self.ble_only) {
             (now % 240) < 120
         } else if now < self.led_activity_until_ms {
             true
@@ -1721,15 +1938,31 @@ impl<
         };
         self.led.set(led_on);
 
-        // Periodic timer-driven Ed25519 discovery beacon (boot + 1.5s, then every 45s + jitter)
-        // so newly booted or roaming peers automatically exchange keys with zero broadcast amplification.
-        if (self.radio_ready || (self.ble_only && self.piconet.connected_count() > 0))
+        // Periodic timer-driven Ed25519 discovery beacon (`KA-08`, RFC-0004 §2.5):
+        // 2-beacon boot burst (`hop_start=1` at +1.5s, `hop_start=0` at +20s), then steady-state
+        // 10-minute randomized 1-hop (`hop_start=0`, zero relay flooding) interval.
+        if self.fault_mode.is_none()
+            && (self.radio_ready || (self.ble_only && self.piconet.connected_count() > 0))
             && now >= self.next_beacon_ms
         {
-            let nid = self.node.identity().node_id();
-            let jitter = u64::from(nid[0] ^ nid[7]) * 12;
-            self.next_beacon_ms = now.saturating_add(PERIODIC_BEACON_INTERVAL_MS + jitter);
-            self.queue_beacon(now);
+            let mut rbytes = [0u8; 4];
+            let rval = if self.rng.fill_bytes(&mut rbytes).is_ok() {
+                u32::from_le_bytes(rbytes)
+            } else {
+                let nid = self.node.identity().node_id();
+                u32::from_le_bytes([nid[0], nid[3], nid[5], nid[7]])
+            };
+            let (hop_start, next_interval) = if self.boot_beacons_sent == 0 {
+                self.boot_beacons_sent = 1;
+                (1u8, BOOT_BURST_BEACON_INTERVAL_MS + u64::from(rval % 4_000))
+            } else if self.boot_beacons_sent == 1 {
+                self.boot_beacons_sent = 2;
+                (0u8, PERIODIC_BEACON_INTERVAL_MS + u64::from(rval % 60_000))
+            } else {
+                (0u8, PERIODIC_BEACON_INTERVAL_MS + u64::from(rval % 60_000))
+            };
+            self.next_beacon_ms = now.saturating_add(next_interval);
+            self.queue_beacon_hops(now, hop_start);
         }
 
         // 1. Poll SX1262 RX
@@ -1768,8 +2001,8 @@ impl<
             }
         }
 
-        // 2. Poll due reliable DM retries (RFC-0004 §2.3: 2 directed retries -> FALLBACK_FLOOD)
-        if self.radio_ready {
+        // 2. Poll due reliable DM retries (RFC-0004 §2.3: directed retry -> FALLBACK_FLOOD)
+        if self.radio_ready && self.fault_mode.is_none() {
             let mut retry_buf = [0u8; LORA_MAX_FRAME_LEN];
             if let Some(retry) = self.node.poll_reliable_dm_retry(now, &mut retry_buf) {
                 if let Some(rf) = retry_buf.get(..retry.frame_len) {
@@ -1778,8 +2011,32 @@ impl<
                     } else {
                         "DM_RETRY"
                     };
-                    self.enqueue_tx(rf, now, tag);
+                    let _ = self.enqueue_tx(rf, now, tag);
                 }
+                // KA-09: If final attempt #3 was emitted and prior attempts already exhausted,
+                // mark delivery failure; after 2 consecutive exhausted DMs, re-pair automatically.
+                if retry.is_fallback_flood && self.node.note_dm_delivery_failure(&retry.peer_id) {
+                    self.node.remove_dm_session(&retry.peer_id);
+                    let _ = self.initiate_dm_to(retry.peer_id, now.saturating_add(1_200));
+                }
+            }
+        }
+
+        // 2b. Stride-based debounced replay-table persistence (`KA-22`, hourly flash cap <= 12/h)
+        if self.storage_ok && self.fault_mode.is_none() && self.node.replay_needs_persist() {
+            if now.saturating_sub(self.replay_saves_hour_start_ms) >= 3_600_000 {
+                self.replay_saves_hour_start_ms = now;
+                self.replay_saves_this_hour = 0;
+            }
+            let due = self.node.replay_crossed_stride()
+                || now.saturating_sub(self.last_replay_save_ms) >= 60_000;
+            if due
+                && self.replay_saves_this_hour < 12
+                && self.node.save_replay_table(&mut self.storage).is_ok()
+            {
+                self.node.clear_replay_dirty();
+                self.last_replay_save_ms = now;
+                self.replay_saves_this_hour = self.replay_saves_this_hour.saturating_add(1);
             }
         }
 
@@ -1821,20 +2078,66 @@ impl<
         }
     }
 
-    fn enqueue_tx(&mut self, frame: &[u8], send_at_ms: u64, tag: &'static str) {
-        if frame.is_empty() || frame.len() > LORA_MAX_FRAME_LEN {
-            return;
+    fn enqueue_tx(&mut self, frame: &[u8], send_at_ms: u64, tag: &'static str) -> bool {
+        if self.fault_mode.is_some() || frame.is_empty() || frame.len() > LORA_MAX_FRAME_LEN {
+            return false;
+        }
+        let is_local = tag != "RELAY" && tag != "RELAY_LOCAL";
+        // RFC-0004 §3.2 (`KA-07`, `KA-24`): Reserve `RESERVED_LOCAL_TX` (4) of `MAX_PENDING_TX` (16)
+        // slots exclusively for locally originated TX; relays may use at most 12 slots and can
+        // never evict a local packet.
+        if !is_local {
+            let relay_used = self
+                .tx_queue
+                .iter()
+                .filter(|s| s.used && !s.is_local)
+                .count();
+            if relay_used >= MAX_PENDING_TX - RESERVED_LOCAL_TX {
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL WARN] tx_queue_relay_cap dropped={}",
+                    tag
+                );
+                return false;
+            }
         }
         for slot in &mut self.tx_queue {
             if !slot.used {
                 slot.used = true;
+                slot.is_local = is_local;
+                slot.cad_retries = 0;
                 slot.send_at_ms = send_at_ms;
                 slot.len = frame.len();
                 slot.tag = tag;
                 if let Some(dst) = slot.buf.get_mut(..frame.len()) {
                     dst.copy_from_slice(frame);
                 }
-                return;
+                return true;
+            }
+        }
+        // Local TX may preempt the oldest queued relay slot when the queue is full.
+        if is_local {
+            let mut victim_idx: Option<usize> = None;
+            let mut latest_at = 0u64;
+            for (i, slot) in self.tx_queue.iter().enumerate() {
+                if slot.used && !slot.is_local && slot.send_at_ms >= latest_at {
+                    latest_at = slot.send_at_ms;
+                    victim_idx = Some(i);
+                }
+            }
+            if let Some(vi) = victim_idx {
+                if let Some(slot) = self.tx_queue.get_mut(vi) {
+                    slot.used = true;
+                    slot.is_local = true;
+                    slot.cad_retries = 0;
+                    slot.send_at_ms = send_at_ms;
+                    slot.len = frame.len();
+                    slot.tag = tag;
+                    if let Some(dst) = slot.buf.get_mut(..frame.len()) {
+                        dst.copy_from_slice(frame);
+                    }
+                    return true;
+                }
             }
         }
         let _ = writeln!(
@@ -1842,10 +2145,11 @@ impl<
             "[KESTREL WARN] tx_queue_full dropped={}",
             tag
         );
+        false
     }
 
     fn drain_tx_queue(&mut self, now: u64) {
-        if !self.radio_ready && !self.ble_only {
+        if self.fault_mode.is_some() || (!self.radio_ready && !self.ble_only) {
             return;
         }
         let mut ready_idx = None;
@@ -1857,14 +2161,16 @@ impl<
         }
         if let Some(idx) = ready_idx {
             let mut copy = [0u8; LORA_MAX_FRAME_LEN];
-            let (len, tag) = if let Some(slot) = self.tx_queue.get_mut(idx) {
+            let (len, tag, is_local, cad_retries) = if let Some(slot) = self.tx_queue.get_mut(idx) {
                 let len = slot.len;
                 let tag = slot.tag;
+                let is_local = slot.is_local;
+                let cad_retries = slot.cad_retries;
                 if let (Some(src), Some(dst)) = (slot.buf.get(..len), copy.get_mut(..len)) {
                     dst.copy_from_slice(src);
                 }
                 slot.used = false;
-                (len, tag)
+                (len, tag, is_local, cad_retries)
             } else {
                 return;
             };
@@ -1877,9 +2183,34 @@ impl<
                     }
                     return;
                 }
+                if !self
+                    .region
+                    .allows_frame_dwell(frame.len(), self.lora_cfg.preamble_syms)
+                {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL WARN] region_dwell_exceeded region={} tag={} len={}",
+                        self.region.code,
+                        tag,
+                        frame.len()
+                    );
+                    return;
+                }
+                if !self.node.can_transmit_airtime(frame.len(), is_local) {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL WARN] duty_cycle_exceeded tag={} len={}",
+                        tag,
+                        frame.len()
+                    );
+                    return;
+                }
                 self.led.set(true);
                 match self.radio.transmit(frame) {
                     Ok(()) => {
+                        // Security (KA-01, KA-41): record actual TX airtime on TX-done for EVERY
+                        // RF transmission (beacons, DMs, ACKs, handshakes, retries, relays, bridge).
+                        self.node.record_tx_airtime(frame.len());
                         self.led_activity_until_ms = self.clock.now_ms().saturating_add(220);
                         if tag == "RELAY" {
                             self.relay_count = self.relay_count.saturating_add(1);
@@ -1898,6 +2229,27 @@ impl<
                             self.radio.tx_count()
                         );
                     }
+                    Err(RadioError::ChannelBusy) if cad_retries < MAX_CAD_DEFERRALS => {
+                        // KA-07: Re-queue with bounded CSPRNG backoff on CAD busy instead of dropping!
+                        let mut rb = [0u8; 2];
+                        let jitter = if self.rng.fill_bytes(&mut rb).is_ok() {
+                            u64::from(u16::from_le_bytes(rb) % 240)
+                        } else {
+                            80
+                        };
+                        let defer_ms = 120u64.saturating_add(jitter);
+                        if let Some(slot) = self.tx_queue.get_mut(idx) {
+                            slot.used = true;
+                            slot.is_local = is_local;
+                            slot.cad_retries = cad_retries.saturating_add(1);
+                            slot.send_at_ms = now.saturating_add(defer_ms);
+                            slot.len = len;
+                            slot.tag = tag;
+                            if let Some(dst) = slot.buf.get_mut(..len) {
+                                dst.copy_from_slice(frame);
+                            }
+                        }
+                    }
                     Err(e) => {
                         let _ = writeln!(
                             ConsoleWriter(&mut self.console),
@@ -1909,6 +2261,18 @@ impl<
                 }
             }
         }
+    }
+
+    /// Return whether the engine booted into a fail-closed fault mode (`KA-14`/`KA-15`/`KA-16`).
+    #[must_use]
+    pub fn is_fault_mode(&self) -> bool {
+        self.fault_mode.is_some()
+    }
+
+    /// Return the active boot fault reason label, if any.
+    #[must_use]
+    pub fn fault_mode(&self) -> Option<&'static str> {
+        self.fault_mode
     }
 
     /// Return this node's persisted 64-bit cryptographic `NodeId`.
@@ -2092,8 +2456,13 @@ impl<
             self.last_rssi = rssi_dbm;
             self.last_snr_tenths = (snr_db * 10.0) as i16;
         }
+        let rx_mtu = if via_ble {
+            BLE_MAX_FRAME_LEN
+        } else {
+            LORA_MAX_FRAME_LEN
+        };
         self.display_dirty = true;
-        let Ok(hdr) = FrameHeader::decode(frame, LORA_MAX_FRAME_LEN) else {
+        let Ok(hdr) = FrameHeader::decode(frame, rx_mtu) else {
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
                 "[KESTREL DROP] reason=InvalidHeader len={} rssi={} snr={:.2}",
@@ -2148,14 +2517,16 @@ impl<
             }
         }
 
-        let mut pt_out = [0u8; LORA_MAX_FRAME_LEN];
+        let mut pt_out = [0u8; BLE_MAX_FRAME_LEN];
         let mut ack_out = [0u8; LORA_MAX_FRAME_LEN];
         let mut relay_out = [0u8; LORA_MAX_FRAME_LEN];
         #[cfg_attr(not(feature = "insecure-bench-group"), allow(unused_mut))]
-        let mut report = self.node.on_rx_frame(
+        let mut report = self.node.on_rx_frame_with_transport(
             frame,
             snr_db,
             now,
+            rx_mtu,
+            !via_ble,
             &mut pt_out,
             &mut ack_out,
             &mut relay_out,
@@ -2272,12 +2643,17 @@ impl<
                     if (should_install || missing_chain) && !is_custom {
                         if let Some(grp) = self.node.group_mut(0) {
                             let chain = derive_bench_sender_chain(&src_id, hdr.epoch);
+                            let _ = grp.allow_member(src_id);
                             let _ = grp.set_sender_chain(src_id, chain);
                         }
                     }
                 }
                 if should_install {
-                    if self.storage_ok {
+                    // Security (KA-23): NEVER erase/rewrite a flash sector for unpinned Observed
+                    // peer beacons (prevents single-radio A2 flash-wear DoS). Only persist eagerly
+                    // when updating an explicitly Pinned peer's metadata.
+                    let is_pinned = self.node.keystore().get(&src_id).is_some_and(|r| r.pinned);
+                    if is_pinned && self.storage_ok {
                         let _ = self.node.save_keystore(&mut self.storage);
                     }
                     self.set_headline("BEACON VERIFIED");
@@ -2291,7 +2667,9 @@ impl<
                     rssi_dbm,
                     snr_db
                 );
-                if via_ble {
+                // KA-54: Only attribute the BLE piconet peer's NodeId from a direct 0-hop beacon
+                // arriving over BLE (never from a multi-hop relayed third-party beacon).
+                if via_ble && hops_taken == 0 {
                     if let Some(p) = self.piconet.peer(0) {
                         if p.node_id == [0u8; 8] {
                             let mut updated = p.info;
@@ -2317,7 +2695,7 @@ impl<
                         now,
                     );
                 } else if let Ok(gw_env) = GatewayEnvelope::decode_cbor(pt) {
-                    self.handle_gateway_envelope_rx(&gw_env, src_str, via_ble);
+                    self.handle_gateway_envelope_rx(&gw_env, src_id, src_str, via_ble);
                 } else {
                     let text = extract_text_from_cbor(pt);
                     if let Some(chal_hex) = text.strip_prefix("ADMIN_CHAL ") {
@@ -2353,6 +2731,7 @@ impl<
                         src4,
                         text,
                     );
+                    #[cfg(feature = "debug-plaintext-cli")]
                     {
                         let mut w = ConsoleWriter(&mut self.console);
                         let _ = write!(
@@ -2366,6 +2745,19 @@ impl<
                         );
                         write_sanitized_log(&mut w, text);
                         let _ = writeln!(w);
+                    }
+                    #[cfg(not(feature = "debug-plaintext-cli"))]
+                    {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL DM_RX] transport={} from={} hops={} rssi={} snr={:.2} bytes={}",
+                            if via_ble { "BLE" } else { "LORA" },
+                            src_str,
+                            hops_taken,
+                            rssi_dbm,
+                            snr_db,
+                            text.len()
+                        );
                     }
                     self.emit_json_chat_event(
                         "dm_rx",
@@ -2432,19 +2824,25 @@ impl<
             }
             RxEvent::GroupDelivered {
                 group_idx,
-                src_id: _,
+                src_id,
                 plaintext_len,
                 individually_signed,
             } => {
                 let pt = pt_out.get(..plaintext_len).unwrap_or(&[]);
                 if let Ok(gw_env) = GatewayEnvelope::decode_cbor(pt) {
-                    self.handle_gateway_envelope_rx(&gw_env, src_str, via_ble);
+                    self.handle_gateway_envelope_rx(&gw_env, src_id, src_str, via_ble);
                 } else {
                     let text = extract_text_from_cbor(pt);
                     self.set_headline(if via_ble {
-                        "BLE GROUP A-Ed"
-                    } else {
+                        if individually_signed {
+                            "BLE GROUP A-Ed"
+                        } else {
+                            "BLE GROUP B-Sym"
+                        }
+                    } else if individually_signed {
                         "GROUP A-Ed25519"
+                    } else {
+                        "GROUP B-Sym"
                     });
                     self.set_last_msg(text);
                     let src4 = [
@@ -2466,6 +2864,7 @@ impl<
                         src4,
                         text,
                     );
+                    #[cfg(feature = "debug-plaintext-cli")]
                     {
                         let mut w = ConsoleWriter(&mut self.console);
                         let _ = write!(
@@ -2481,6 +2880,21 @@ impl<
                         );
                         write_sanitized_log(&mut w, text);
                         let _ = writeln!(w);
+                    }
+                    #[cfg(not(feature = "debug-plaintext-cli"))]
+                    {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL GROUP_RX] transport={} from={} grp={} mode={} hops={} rssi={} snr={:.2} bytes={}",
+                            if via_ble { "BLE" } else { "LORA" },
+                            src_str,
+                            group_idx,
+                            if individually_signed { "A-Ed25519" } else { "B-Sym" },
+                            hops_taken,
+                            rssi_dbm,
+                            snr_db,
+                            text.len()
+                        );
                     }
                     self.emit_json_chat_event(
                         "group_rx",
@@ -2575,19 +2989,51 @@ impl<
                 if via_ble {
                     let _ = self.enqueue_ble_tx(af, "BLE_ACK");
                 } else {
-                    // Space ACK reply past backbone relay of a full SF9/BW250 frame (~550 ms)
-                    // so direct 0-hop ACKs never collide with nearby RouterBackbone relays.
-                    self.enqueue_tx(af, now.saturating_add(650), "ACK_RECEIPT");
+                    // KA-07: Schedule ACK_RECEIPT inside the quiet post-RX gap (80..140 ms),
+                    // strictly outside the Client CSMA relay window (>= 750 ms).
+                    let mut rb = [0u8; 2];
+                    let jitter = if self.rng.fill_bytes(&mut rb).is_ok() {
+                        u64::from(u16::from_le_bytes(rb) % 60)
+                    } else {
+                        u64::from(own_id[7] & 0x1F) * 2
+                    };
+                    self.enqueue_tx(af, now.saturating_add(80 + jitter), "ACK_RECEIPT");
                 }
             }
         }
 
         if !via_ble && report.relay_len > 0 {
-            let slot_ms = match report.relay_window {
-                Some(w) => u64::from(w.min_slots).saturating_mul(35).saturating_add(45),
-                None => 60,
+            // KA-07: Draw a uniform CSPRNG slot inside `[min_slots, max_slots]` (preserving
+            // SNR weighting and role tier separation) with slot duration proportional to frame
+            // airtime so sibling relays spread cleanly and duplicate cancellation can fire.
+            let airtime_ms = kestrel_core::routing::lora_airtime_ms(
+                report.relay_len,
+                self.lora_cfg.spreading_factor,
+                self.lora_cfg.bandwidth_khz,
+                self.lora_cfg.coding_rate_denom,
+                self.lora_cfg.preamble_syms,
+            )
+            .unwrap_or(240);
+            let slot_unit_ms = u64::from((airtime_ms / 4).clamp(45, 110));
+            let mut rb = [0u8; 4];
+            let rand_u32 = if self.rng.fill_bytes(&mut rb).is_ok() {
+                u32::from_le_bytes(rb)
+            } else {
+                u32::from(own_id[7])
             };
-            let jitter = u64::from(own_id[7] & 0x0F) * 3;
+            let chosen_slot = match report.relay_window {
+                Some(w) => {
+                    let span = w.max_slots.saturating_sub(w.min_slots).saturating_add(1);
+                    let offset = rand_u32 % span.max(1);
+                    w.min_slots.saturating_add(offset)
+                }
+                None => 1,
+            };
+            let sub_jitter = u64::from((rand_u32 >> 16) % 35);
+            let delay_ms = u64::from(chosen_slot)
+                .saturating_mul(slot_unit_ms)
+                .saturating_add(30)
+                .saturating_add(sub_jitter);
             let relay_tag = if matches!(
                 report.event,
                 RxEvent::GroupDelivered { .. } | RxEvent::BeaconAccepted { .. }
@@ -2603,9 +3049,9 @@ impl<
                     hdr.frame_type,
                     src_str,
                     hdr.hop_limit.saturating_sub(1),
-                    slot_ms + jitter
+                    delay_ms
                 );
-                self.enqueue_tx(rf, now.saturating_add(slot_ms + jitter), relay_tag);
+                self.enqueue_tx(rf, now.saturating_add(delay_ms), relay_tag);
             }
         }
 
@@ -2622,9 +3068,28 @@ impl<
     fn handle_gateway_envelope_rx(
         &mut self,
         env: &GatewayEnvelope,
+        gw_src_id: [u8; 8],
         gw_src_str: &str,
         via_ble: bool,
     ) {
+        // Security (`KA-34`, `KA-54`): Only accept external trust badges from peers explicitly
+        // pinned AND designated as trusted gateways (`gw_peer <16hex>`). Unrecognized senders
+        // cannot forge "Strong-Signed External" badges on local screens!
+        let is_pinned = self
+            .node
+            .keystore()
+            .get(&gw_src_id)
+            .is_some_and(|r| r.pinned);
+        let is_designated_gw = self.gateway_peers.contains(&Some(gw_src_id));
+        if !(is_pinned && is_designated_gw) {
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL DROP] reason=UntrustedGatewayPeer gw={} fam={}",
+                gw_src_str,
+                env.src_net_family
+            );
+            return;
+        }
         let tag4 = match env.trust_tier {
             TrustTier::ExternalStrongSigned => *b"GW+ ",
             TrustTier::ExternalSharedSecret => *b"GW~ ",
@@ -2662,6 +3127,7 @@ impl<
             src4,
             body,
         );
+        #[cfg(feature = "debug-plaintext-cli")]
         {
             let mut w = ConsoleWriter(&mut self.console);
             let _ = write!(
@@ -2677,6 +3143,18 @@ impl<
             let _ = write!(w, " text=");
             write_sanitized_log(&mut w, body);
             let _ = writeln!(w);
+        }
+        #[cfg(not(feature = "debug-plaintext-cli"))]
+        {
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL GW_RX] transport={} gw={} fam={} tier={:?} bytes={}",
+                if via_ble { "BLE" } else { "LORA" },
+                gw_src_str,
+                env.src_net_family,
+                env.trust_tier,
+                body.len()
+            );
         }
         self.emit_json_chat_event(
             "gw_rx",
@@ -2764,7 +3242,15 @@ impl<
                 return;
             };
             let mut pt = [0u8; 64];
-            if hs.read_msg1(msg, &mut pt).is_err() {
+            let Some(imm_hdr) = frame.get(6..HEADER_LEN) else {
+                return;
+            };
+            // Security (`KA-11`, `KA-45`): bind immutable frame header `frame[6..26]` (including
+            // `epoch` and `seq`) into Noise_IK handshake hash so an A2 replayer cannot rewrite
+            // `(epoch, seq)` on a recorded Msg1 to bypass the replay watermark!
+            if hs.read_msg1_bound(imm_hdr, msg, &mut pt).is_err() {
+                e_priv.zeroize();
+                self.node.record_handshake_error();
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL HS_ERR] msg1_verify_failed peer={}",
@@ -2772,43 +3258,9 @@ impl<
                 );
                 return;
             }
-            let mut msg2 = [0u8; 96];
-            let Ok((m2_len, session)) = hs.write_msg2(&[], &mut msg2) else {
-                return;
-            };
-            let sas = session.sas_code();
-            if self.node.install_dm_session(peer.node_id, session).is_err() {
-                return;
-            }
-            // Record per-peer monotonic watermark ONLY after Msg1 AEAD authenticated (KST-08).
-            let mut updated = false;
-            for slot in &mut self.hs_replay {
-                if slot.0 == hdr.src_id && (slot.1 > 0 || slot.2 > 0) {
-                    slot.1 = hdr.epoch;
-                    slot.2 = hdr.seq;
-                    updated = true;
-                    break;
-                }
-            }
-            if !updated {
-                if let Some(slot) = self.hs_replay.get_mut(self.hs_replay_cursor) {
-                    *slot = (hdr.src_id, hdr.epoch, hdr.seq);
-                }
-                self.hs_replay_cursor = (self.hs_replay_cursor + 1) % self.hs_replay.len();
-            }
-            self.last_sas = Some(sas);
-            self.set_headline("NOISE_IK LINK UP");
-            let _ = writeln!(
-                ConsoleWriter(&mut self.console),
-                "[KESTREL DM_ESTABLISHED] peer={} role=responder sas={:06} hops={} rssi={} snr={:.2}",
-                src_str,
-                sas,
-                hops_taken,
-                rssi_dbm,
-                snr_db
-            );
+            e_priv.zeroize();
 
-            // Frame and queue Msg2 reply
+            // Build reply header BEFORE write_msg2_bound so reply `frame[6..26]` is authenticated too!
             let Ok(seq) = self.node.alloc_wire_seq() else {
                 return;
             };
@@ -2833,35 +3285,102 @@ impl<
                 epoch: self.node.epoch(),
                 seq,
             };
-            let total = HEADER_LEN + 1 + m2_len;
             let mut out = [0u8; LORA_MAX_FRAME_LEN];
-            if reply_hdr.encode(&mut out).is_ok() {
-                if let Some(s) = out.get_mut(HEADER_LEN) {
-                    *s = HS_STAGE_MSG2;
-                }
-                if let (Some(src), Some(dst)) =
-                    (msg2.get(..m2_len), out.get_mut(HEADER_LEN + 1..total))
-                {
-                    dst.copy_from_slice(src);
-                }
-                if let Some(f) = out.get(..total) {
-                    self.node.record_outbound_frame(self.node.epoch(), seq, f);
-                    if via_ble {
-                        let _ = self.enqueue_ble_tx(f, "BLE_HS_MSG2");
-                    } else {
-                        // Space Msg2 reply past backbone relay of 123B Msg1 (~550 ms at SF9/BW250)
-                        // so direct 0-hop handshakes never collide with a nearby RouterBackbone relay.
-                        self.enqueue_tx(f, now.saturating_add(780), "DM_HS_MSG2");
-                    }
+            if reply_hdr.encode(&mut out).is_err() {
+                return;
+            }
+            let reply_imm = [
+                out[6], out[7], out[8], out[9], out[10], out[11], out[12], out[13], out[14],
+                out[15], out[16], out[17], out[18], out[19], out[20], out[21], out[22], out[23],
+                out[24], out[25],
+            ];
+            let mut msg2 = [0u8; 96];
+            let Ok((m2_len, session)) = hs.write_msg2_bound(&reply_imm, &[], &mut msg2) else {
+                self.node.record_handshake_error();
+                return;
+            };
+            let sas = session.sas_code();
+            // Security (`KA-11`, `KA-12`): install as pending if an active session already exists
+            // so an unconfirmed Msg1 never clobbers a working DM link, and surface TableFull!
+            if self
+                .node
+                .install_pending_dm_session(peer.node_id, session, now)
+                .is_err()
+            {
+                self.set_headline("DM TABLE FULL");
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL HS_ERR] session_table_full peer={}",
+                    src_str
+                );
+                return;
+            }
+            // Record per-peer monotonic watermark ONLY after Msg1 AEAD authenticated (KST-08).
+            let mut updated = false;
+            for slot in &mut self.hs_replay {
+                if slot.0 == hdr.src_id && (slot.1 > 0 || slot.2 > 0) {
+                    slot.1 = hdr.epoch;
+                    slot.2 = hdr.seq;
+                    updated = true;
+                    break;
                 }
             }
+            if !updated {
+                if let Some(slot) = self.hs_replay.get_mut(self.hs_replay_cursor) {
+                    *slot = (hdr.src_id, hdr.epoch, hdr.seq);
+                }
+                self.hs_replay_cursor = (self.hs_replay_cursor + 1) % self.hs_replay.len();
+            }
+            self.last_sas = Some(sas);
+            self.set_headline("NOISE_IK LINK UP");
+            #[cfg(feature = "debug-plaintext-cli")]
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL DM_ESTABLISHED] peer={} role=responder sas={:06} hops={} rssi={} snr={:.2}",
+                src_str,
+                sas,
+                hops_taken,
+                rssi_dbm,
+                snr_db
+            );
+            #[cfg(not(feature = "debug-plaintext-cli"))]
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL DM_ESTABLISHED] peer={} role=responder hops={} rssi={} snr={:.2}",
+                src_str,
+                hops_taken,
+                rssi_dbm,
+                snr_db
+            );
+
+            let total = HEADER_LEN + 1 + m2_len;
+            if let Some(s) = out.get_mut(HEADER_LEN) {
+                *s = HS_STAGE_MSG2;
+            }
+            if let (Some(src), Some(dst)) = (msg2.get(..m2_len), out.get_mut(HEADER_LEN + 1..total))
+            {
+                dst.copy_from_slice(src);
+            }
+            if let Some(f) = out.get(..total) {
+                self.node.record_outbound_frame(self.node.epoch(), seq, f);
+                if via_ble {
+                    let _ = self.enqueue_ble_tx(f, "BLE_HS_MSG2");
+                } else {
+                    self.enqueue_tx(f, now.saturating_add(780), "DM_HS_MSG2");
+                }
+            }
+            // KA-02: Automatically distribute Mode A sender keys for authorized shared groups.
+            self.distribute_shared_group_keys(peer.node_id, now.saturating_add(1_800), via_ble);
         } else if stage == HS_STAGE_MSG2 {
-            // Security (KST-08): verify Msg2 transactionally via `try_read_msg2` BEFORE
-            // consuming `self.pending_hs`, so a single forged packet cannot abort an in-flight handshake.
+            // Security (KST-08, KA-11): verify Msg2 + immutable header transactionally via
+            // `try_read_msg2_bound` BEFORE consuming `self.pending_hs`.
+            let Some(imm_hdr) = frame.get(6..HEADER_LEN) else {
+                return;
+            };
             let mut pt = [0u8; 64];
             let verify_res = match self.pending_hs.as_mut() {
                 Some(pending) if pending.peer_id == hdr.src_id => {
-                    Some(pending.hs.try_read_msg2(msg, &mut pt))
+                    Some(pending.hs.try_read_msg2_bound(imm_hdr, msg, &mut pt))
                 }
                 _ => None,
             };
@@ -2872,9 +3391,22 @@ impl<
                 Ok((_, session)) => {
                     self.pending_hs = None;
                     let sas = session.sas_code();
-                    let _ = self.node.install_dm_session(hdr.src_id, session);
+                    if self
+                        .node
+                        .install_dm_session_at(hdr.src_id, session, now)
+                        .is_err()
+                    {
+                        self.set_headline("DM TABLE FULL");
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL HS_ERR] session_table_full peer={}",
+                            src_str
+                        );
+                        return;
+                    }
                     self.last_sas = Some(sas);
                     self.set_headline("NOISE_IK LINK UP");
+                    #[cfg(feature = "debug-plaintext-cli")]
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
                         "[KESTREL DM_ESTABLISHED] peer={} role=initiator sas={:06} hops={} rssi={} snr={:.2}",
@@ -2884,8 +3416,20 @@ impl<
                         rssi_dbm,
                         snr_db
                     );
+                    #[cfg(not(feature = "debug-plaintext-cli"))]
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL DM_ESTABLISHED] peer={} role=initiator hops={} rssi={} snr={:.2}",
+                        src_str,
+                        hops_taken,
+                        rssi_dbm,
+                        snr_db
+                    );
+                    // KA-02: Automatically distribute Mode A sender keys for authorized shared groups.
+                    self.distribute_shared_group_keys(hdr.src_id, now.saturating_add(900), via_ble);
                 }
                 Err(_) => {
+                    self.node.record_handshake_error();
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
                         "[KESTREL HS_ERR] msg2_verify_failed peer={}",
@@ -2897,16 +3441,25 @@ impl<
     }
 
     fn queue_beacon(&mut self, now: u64) {
+        self.queue_beacon_hops(now, 3);
+    }
+
+    fn queue_beacon_hops(&mut self, now: u64, hop_start: u8) {
+        if self.fault_mode.is_some() {
+            return;
+        }
         let mut meta = [0u8; 48];
         let meta_len = encode_text_cbor(0, self.board_name, &mut meta).unwrap_or(0);
         let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-        match self
-            .node
-            .send_beacon(meta.get(..meta_len).unwrap_or(&[]), 3, false, &mut frame)
-        {
+        match self.node.send_beacon(
+            meta.get(..meta_len).unwrap_or(&[]),
+            hop_start,
+            false,
+            &mut frame,
+        ) {
             Ok(n) => {
                 if let Some(f) = frame.get(..n) {
-                    self.enqueue_tx(f, now, "BEACON");
+                    let _ = self.enqueue_tx(f, now, "BEACON");
                 }
             }
             Err(e) => {
@@ -2936,7 +3489,10 @@ impl<
                 peer_static: _,
                 authorized,
             } => {
-                self.last_sas = Some(sas);
+                // KA-54 & KA-30: Keep companion pairing SAS strictly separate from DM Noise_IK SAS
+                // and start the 60 s default-reject timeout if unapproved.
+                self.pair_sas = Some(sas);
+                self.pairing_requested_ms = if authorized { 0 } else { now };
                 self.set_headline(if authorized {
                     "COMPANION LINK UP"
                 } else {
@@ -2974,20 +3530,253 @@ impl<
                         let nid = core::str::from_utf8(&nid_hex).unwrap_or("?");
                         let peers = self.node.keystore().pinned_iter().count()
                             + self.node.keystore().observed_iter().count();
+                        let sc = self.node.security_counters();
                         let _ = write!(
                             reply_buf,
-                            "board={} id={} ep={} kenc={} peers={} rts={} role={} tx={} rx={} rly={}",
+                            "board={} id={} ep={} kenc={} fault={} peers={} rts={} role={} tx={} rx={} rly={} sec_auth={} sec_rpl={} sec_kc={}",
                             self.board_name,
                             nid,
                             self.node.epoch(),
                             self.storage_ok,
+                            self.fault_mode.unwrap_or("none"),
                             peers,
                             self.node.active_route_count(now),
                             role_name(self.node.role()),
                             self.radio.tx_count(),
                             self.radio.rx_count(),
-                            self.relay_count
+                            self.relay_count,
+                            sc.auth_failures,
+                            sc.replay_drops,
+                            sc.key_conflicts
                         );
+                    }
+                    "sec_counters" => {
+                        let sc = self.node.security_counters();
+                        let _ = write!(
+                            reply_buf,
+                            "auth={} replay={} key_conflict={} rate_limit={} duty={} table_full={} hs_err={} unauth_mbr={}",
+                            sc.auth_failures,
+                            sc.replay_drops,
+                            sc.key_conflicts,
+                            sc.rate_limit_drops,
+                            sc.duty_cycle_refusals,
+                            sc.table_full_drops,
+                            sc.handshake_errors,
+                            sc.unauthorized_members
+                        );
+                    }
+                    "group_create" => {
+                        // KA-02 & KA-33: Create a fresh CSPRNG Mode A group with explicit allowlist.
+                        let mut gid = [0u8; 32];
+                        let mut own_ck = [0u8; 32];
+                        if self.rng.fill_bytes(&mut gid).is_ok()
+                            && self.rng.fill_bytes(&mut own_ck).is_ok()
+                            && !is_degenerate_seed(&gid)
+                            && !is_degenerate_seed(&own_ck)
+                        {
+                            let own_id = *self.node.identity().node_id();
+                            if let Ok(mut grp) =
+                                GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None)
+                            {
+                                let _ = grp.allow_member(own_id);
+                                if grp.set_sender_chain(own_id, own_ck).is_ok() {
+                                    own_ck.zeroize();
+                                    match self.node.install_group(grp) {
+                                        Ok(idx) => {
+                                            let saved = if self.storage_ok {
+                                                self.node.save_groups(&mut self.storage).is_ok()
+                                            } else {
+                                                false
+                                            };
+                                            let mut gh = [0u8; 64];
+                                            let _ = encode_hex(&gid, &mut gh);
+                                            let gs = core::str::from_utf8(&gh).unwrap_or("?");
+                                            let _ = write!(
+                                                reply_buf,
+                                                "ok group_created idx={} gid={} saved={}",
+                                                idx, gs, saved
+                                            );
+                                        }
+                                        Err(e) => {
+                                            let _ = write!(reply_buf, "err group_create={:?}", e);
+                                        }
+                                    }
+                                } else {
+                                    own_ck.zeroize();
+                                    let _ = write!(reply_buf, "err chain_init");
+                                }
+                            } else {
+                                own_ck.zeroize();
+                                let _ = write!(reply_buf, "err group_init");
+                            }
+                        } else {
+                            own_ck.zeroize();
+                            let _ = write!(reply_buf, "err rng_failed");
+                        }
+                    }
+                    "group_join" => {
+                        let mut gid = [0u8; 32];
+                        let mut own_ck = [0u8; 32];
+                        if decode_hex(arg, &mut gid) == Some(32)
+                            && self.rng.fill_bytes(&mut own_ck).is_ok()
+                            && !is_degenerate_seed(&own_ck)
+                        {
+                            let own_id = *self.node.identity().node_id();
+                            if let Ok(mut grp) =
+                                GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None)
+                            {
+                                let _ = grp.allow_member(own_id);
+                                if grp.set_sender_chain(own_id, own_ck).is_ok() {
+                                    own_ck.zeroize();
+                                    match self.node.install_group(grp) {
+                                        Ok(idx) => {
+                                            let saved = if self.storage_ok {
+                                                self.node.save_groups(&mut self.storage).is_ok()
+                                            } else {
+                                                false
+                                            };
+                                            let _ = write!(
+                                                reply_buf,
+                                                "ok group_joined idx={} saved={}",
+                                                idx, saved
+                                            );
+                                        }
+                                        Err(e) => {
+                                            let _ = write!(reply_buf, "err group_join={:?}", e);
+                                        }
+                                    }
+                                } else {
+                                    own_ck.zeroize();
+                                    let _ = write!(reply_buf, "err chain_init");
+                                }
+                            } else {
+                                own_ck.zeroize();
+                                let _ = write!(reply_buf, "err group_init");
+                            }
+                        } else {
+                            own_ck.zeroize();
+                            let _ = write!(reply_buf, "err usage_group_join_64hex");
+                        }
+                    }
+                    "group_add" => {
+                        let (idx_s, peer_s) = split_first_word(arg);
+                        if let (Ok(g_idx), Some(pid)) =
+                            (idx_s.parse::<usize>(), parse_hex_8(peer_s))
+                        {
+                            let added = self
+                                .node
+                                .group_mut(g_idx)
+                                .is_some_and(|g| g.allow_member(pid).is_ok());
+                            if added {
+                                let saved = if self.storage_ok {
+                                    self.node.save_groups(&mut self.storage).is_ok()
+                                } else {
+                                    false
+                                };
+                                // KA-02: Auto-send SenderKeyDist if DM session already up!
+                                let skd_sent = self.send_skd_for_group(g_idx, pid, now, false);
+                                let _ = write!(
+                                    reply_buf,
+                                    "ok member_added grp={} peer={} skd={} saved={}",
+                                    g_idx, peer_s, skd_sent, saved
+                                );
+                            } else {
+                                let _ = write!(reply_buf, "err group_or_full");
+                            }
+                        } else {
+                            let _ = write!(reply_buf, "err usage_group_add_idx_16hex");
+                        }
+                    }
+                    "group_revoke" => {
+                        let (idx_s, peer_s) = split_first_word(arg);
+                        if let (Ok(g_idx), Some(pid)) =
+                            (idx_s.parse::<usize>(), parse_hex_8(peer_s))
+                        {
+                            let _ = self.node.revoke_group_member(g_idx, pid);
+                            let mut new_ck = [0u8; 32];
+                            let rotated = self.rng.fill_bytes(&mut new_ck).is_ok()
+                                && self.node.rotate_own_sender_key(g_idx, new_ck).is_ok();
+                            new_ck.zeroize();
+                            let saved = if self.storage_ok {
+                                self.node.save_groups(&mut self.storage).is_ok()
+                            } else {
+                                false
+                            };
+                            let dist_cnt = if rotated {
+                                self.redistribute_group_key_to_members(g_idx, now)
+                            } else {
+                                0
+                            };
+                            let _ = write!(
+                                reply_buf,
+                                "ok revoked grp={} peer={} rotated={} skd_sent={} saved={}",
+                                g_idx, peer_s, rotated, dist_cnt, saved
+                            );
+                        } else {
+                            let _ = write!(reply_buf, "err usage_group_revoke_idx_16hex");
+                        }
+                    }
+                    "skd" => {
+                        if let Some(pid) = parse_hex_8(arg) {
+                            let cnt = self.distribute_shared_group_keys(pid, now, false);
+                            let _ = write!(reply_buf, "ok skd_queued peer={} count={}", arg, cnt);
+                        } else {
+                            let _ = write!(reply_buf, "err usage_skd_16hex");
+                        }
+                    }
+                    "rekey" => {
+                        let mut new_ck = [0u8; 32];
+                        let rotated = self.rng.fill_bytes(&mut new_ck).is_ok()
+                            && self.node.rotate_own_sender_key(0, new_ck).is_ok();
+                        new_ck.zeroize();
+                        if rotated {
+                            let saved = if self.storage_ok {
+                                self.node.save_groups(&mut self.storage).is_ok()
+                            } else {
+                                false
+                            };
+                            let cnt = self.redistribute_group_key_to_members(0, now);
+                            let _ = write!(
+                                reply_buf,
+                                "ok rekeyed grp=0 skd_sent={} saved={}",
+                                cnt, saved
+                            );
+                        } else {
+                            let _ = write!(reply_buf, "err rekey_failed");
+                        }
+                    }
+                    "re_pair" => {
+                        if let Some(pid) = parse_hex_8(arg) {
+                            self.node.remove_dm_session(&pid);
+                            if self.initiate_dm_to(pid, now) {
+                                let _ = write!(reply_buf, "ok re_pair_queued peer={}", arg);
+                            } else {
+                                let _ = write!(reply_buf, "err re_pair_failed");
+                            }
+                        } else {
+                            let _ = write!(reply_buf, "err usage_re_pair_16hex");
+                        }
+                    }
+                    "gw_peer" => {
+                        // KA-34: Explicitly designate a pinned peer as an authorized gateway.
+                        if let Some(pid) = parse_hex_8(arg) {
+                            let is_pinned =
+                                self.node.keystore().get(&pid).is_some_and(|r| r.pinned);
+                            if !is_pinned {
+                                let _ = write!(reply_buf, "err peer_must_be_pinned_first");
+                            } else if self.gateway_peers.contains(&Some(pid)) {
+                                let _ = write!(reply_buf, "ok gw_peer_already_authorized");
+                            } else if let Some(slot) =
+                                self.gateway_peers.iter_mut().find(|s| s.is_none())
+                            {
+                                *slot = Some(pid);
+                                let _ = write!(reply_buf, "ok gw_peer_authorized={}", arg);
+                            } else {
+                                let _ = write!(reply_buf, "err gw_peer_table_full");
+                            }
+                        } else {
+                            let _ = write!(reply_buf, "err usage_gw_peer_16hex");
+                        }
                     }
                     "beacon" => {
                         self.queue_beacon(now);
@@ -3092,6 +3881,54 @@ impl<
                             } else {
                                 let _ = write!(reply_buf, "err group_tx_failed");
                             }
+                        }
+                    }
+                    "region" => {
+                        if let Some(prof) = RegionProfile::from_name(arg) {
+                            let mut new_cfg = self.lora_cfg;
+                            new_cfg.frequency_hz = prof.frequency_hz;
+                            new_cfg.bandwidth_khz = prof.bandwidth_khz;
+                            new_cfg.spreading_factor = prof.spreading_factor;
+                            new_cfg.coding_rate_denom = prof.coding_rate_denom;
+                            let dev_cap = if cfg!(any(
+                                feature = "insecure-bench-group",
+                                feature = "debug-plaintext-cli"
+                            )) {
+                                8
+                            } else {
+                                prof.max_tx_power_dbm
+                            };
+                            new_cfg.tx_power_dbm = new_cfg.tx_power_dbm.min(dev_cap);
+                            if !self.radio_ready || self.radio.configure(&new_cfg).is_ok() {
+                                self.lora_cfg = new_cfg;
+                                self.region = prof;
+                                self.node.set_lora_airtime_params(LoRaAirtimeParams {
+                                    sf: new_cfg.spreading_factor,
+                                    bw_khz: new_cfg.bandwidth_khz,
+                                    cr_denom: new_cfg.coding_rate_denom,
+                                    preamble_syms: new_cfg.preamble_syms,
+                                });
+                                self.node
+                                    .set_duty_cycle_limit(prof.max_hourly_duty_permille);
+                                self.display_dirty = true;
+                                let _ = write!(
+                                    reply_buf,
+                                    "ok region={} freq={} bw={} sf={} duty_pm={} dwell_ms={}",
+                                    prof.code,
+                                    prof.frequency_hz,
+                                    prof.bandwidth_khz as u32,
+                                    prof.spreading_factor,
+                                    prof.max_hourly_duty_permille,
+                                    prof.max_dwell_ms
+                                );
+                            } else {
+                                let _ = write!(reply_buf, "err radio_reconfigure_failed");
+                            }
+                        } else {
+                            let _ = write!(
+                                reply_buf,
+                                "err usage_region_bench_us915_eu868_eu868_1_au915"
+                            );
                         }
                     }
                     "ota_check" => {
@@ -4035,10 +4872,6 @@ impl<
         ) else {
             return;
         };
-        let mut msg1 = [0u8; 160];
-        let Ok(m1_len) = hs.write_msg1(&[], &mut msg1) else {
-            return;
-        };
         let Ok(seq) = self.node.alloc_wire_seq() else {
             return;
         };
@@ -4058,11 +4891,20 @@ impl<
             epoch: self.node.epoch(),
             seq,
         };
-        let total = HEADER_LEN + 1 + m1_len;
         let mut frame = [0u8; LORA_MAX_FRAME_LEN];
         if hdr.encode(&mut frame).is_err() {
             return;
         }
+        let imm_hdr = [
+            frame[6], frame[7], frame[8], frame[9], frame[10], frame[11], frame[12], frame[13],
+            frame[14], frame[15], frame[16], frame[17], frame[18], frame[19], frame[20], frame[21],
+            frame[22], frame[23], frame[24], frame[25],
+        ];
+        let mut msg1 = [0u8; 160];
+        let Ok(m1_len) = hs.write_msg1_bound(&imm_hdr, &[], &mut msg1) else {
+            return;
+        };
+        let total = HEADER_LEN + 1 + m1_len;
         if let Some(s) = frame.get_mut(HEADER_LEN) {
             *s = HS_STAGE_MSG1;
         }
@@ -4238,7 +5080,103 @@ impl<
         }
     }
 
+    /// Send a Mode A `SenderKeyDist` (`app_port = 3`) over an established DM for `group_idx` (`KA-02`).
+    fn send_skd_for_group(
+        &mut self,
+        group_idx: usize,
+        peer_id: [u8; 8],
+        send_at: u64,
+        via_ble: bool,
+    ) -> bool {
+        if self.fault_mode.is_some() || !self.node.has_dm_session(&peer_id) {
+            return false;
+        }
+        let authorized = self
+            .node
+            .group(group_idx)
+            .is_some_and(|g| g.is_member_allowed(peer_id));
+        if !authorized {
+            return false;
+        }
+        let mut frame = [0u8; LORA_MAX_FRAME_LEN];
+        match self.node.build_sender_key_dist_dm(
+            group_idx,
+            peer_id,
+            if via_ble { 1 } else { 3 },
+            true,
+            false,
+            send_at,
+            &mut frame,
+        ) {
+            Ok(n) => {
+                if let Some(f) = frame.get(..n) {
+                    if via_ble {
+                        self.enqueue_ble_tx(f, "BLE_SKD_DM")
+                    } else {
+                        self.enqueue_tx(f, send_at, "SKD_DM")
+                    }
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Automatically distribute Mode A sender keys to `peer_id` for all authorized shared groups (`KA-02`).
+    fn distribute_shared_group_keys(
+        &mut self,
+        peer_id: [u8; 8],
+        base_ms: u64,
+        via_ble: bool,
+    ) -> usize {
+        let mut count = 0usize;
+        for g_idx in 0..2 {
+            if self.send_skd_for_group(
+                g_idx,
+                peer_id,
+                base_ms.saturating_add((count as u64).saturating_mul(600)),
+                via_ble,
+            ) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Redistribute own rotated Mode A sender key for `group_idx` to all authorized DM peers (`KA-02`, `KA-39`).
+    fn redistribute_group_key_to_members(&mut self, group_idx: usize, now: u64) -> usize {
+        let own_id = *self.node.identity().node_id();
+        let mut targets: [[u8; 8]; 16] = [[0u8; 8]; 16];
+        let mut t_len = 0usize;
+        if let Some(grp) = self.node.group(group_idx) {
+            for mid in grp.allowed_members_iter() {
+                if mid != own_id && self.node.has_dm_session(&mid) {
+                    if let Some(slot) = targets.get_mut(t_len) {
+                        *slot = mid;
+                        t_len += 1;
+                    }
+                }
+            }
+        }
+        let mut sent = 0usize;
+        for &pid in targets.get(..t_len).unwrap_or(&[]) {
+            if self.send_skd_for_group(
+                group_idx,
+                pid,
+                now.saturating_add((sent as u64).saturating_mul(700)),
+                false,
+            ) {
+                sent += 1;
+            }
+        }
+        sent
+    }
+
     fn initiate_dm_to(&mut self, peer_id: [u8; 8], now: u64) -> bool {
+        if self.fault_mode.is_some() {
+            return false;
+        }
         let Some(peer) = self.node.keystore().get(&peer_id).copied() else {
             return false;
         };
@@ -4255,12 +5193,10 @@ impl<
             e_priv,
             None,
         ) else {
+            e_priv.zeroize();
             return false;
         };
-        let mut msg1 = [0u8; 160];
-        let Ok(m1_len) = hs.write_msg1(&[], &mut msg1) else {
-            return false;
-        };
+        e_priv.zeroize();
         let Ok(seq) = self.node.alloc_wire_seq() else {
             return false;
         };
@@ -4280,11 +5216,20 @@ impl<
             epoch: self.node.epoch(),
             seq,
         };
-        let total = HEADER_LEN + 1 + m1_len;
         let mut frame = [0u8; LORA_MAX_FRAME_LEN];
         if hdr.encode(&mut frame).is_err() {
             return false;
         }
+        let imm_hdr = [
+            frame[6], frame[7], frame[8], frame[9], frame[10], frame[11], frame[12], frame[13],
+            frame[14], frame[15], frame[16], frame[17], frame[18], frame[19], frame[20], frame[21],
+            frame[22], frame[23], frame[24], frame[25],
+        ];
+        let mut msg1 = [0u8; 160];
+        let Ok(m1_len) = hs.write_msg1_bound(&imm_hdr, &[], &mut msg1) else {
+            return false;
+        };
+        let total = HEADER_LEN + 1 + m1_len;
         if let Some(s) = frame.get_mut(HEADER_LEN) {
             *s = HS_STAGE_MSG1;
         }
@@ -4294,7 +5239,10 @@ impl<
         if let Some(f) = frame.get(..total) {
             self.node.record_outbound_frame(self.node.epoch(), seq, f);
             self.pending_hs = Some(PendingHandshake { peer_id, hs });
-            self.enqueue_tx(f, now, "DM_HS_MSG1");
+            if !self.enqueue_tx(f, now, "DM_HS_MSG1") {
+                self.set_headline("TX QUEUE FULL");
+                return false;
+            }
             self.set_headline("DM HANDSHAKE TX");
             let mut ph = [0u8; 16];
             encode_hex_8(&peer_id, &mut ph);
@@ -4316,28 +5264,48 @@ impl<
         ok_to_bridge: bool,
         now: u64,
     ) -> bool {
+        if self.fault_mode.is_some() {
+            return false;
+        }
         let mut cbor = [0u8; 160];
         let Ok(cbor_len) = encode_text_cbor(1, msg, &mut cbor) else {
             return false;
         };
+        // KA-13: Exercise the post-compromise-security X25519 DH ratchet periodically
+        // (every 32 messages, every 24h, or after the peer stepped) using fresh TRNG keys.
+        let mut dh_buf = [0u8; 32];
+        let new_dh = if self.node.dm_needs_dh_ratchet(&peer_id, now)
+            && self.rng.fill_bytes(&mut dh_buf).is_ok()
+            && !is_degenerate_seed(&dh_buf)
+        {
+            Some(dh_buf)
+        } else {
+            None
+        };
         let mut frame = [0u8; LORA_MAX_FRAME_LEN];
         let nh_before = self.node.next_hop_for(peer_id, now).unwrap_or(0);
-        let Ok(n) = self.node.send_dm_directed(
+        let send_res = self.node.send_dm_directed(
             peer_id,
             cbor.get(..cbor_len).unwrap_or(&[]),
             3,
             true,
             ok_to_bridge,
-            None,
+            new_dh,
             now,
             false,
             &mut frame,
-        ) else {
+        );
+        dh_buf.zeroize();
+        let Ok(n) = send_res else {
             return false;
         };
         let Some(f) = frame.get(..n) else {
             return false;
         };
+        if !self.enqueue_tx(f, now, "DM_DATA") {
+            self.set_headline("TX QUEUE FULL");
+            return false;
+        }
         let mut ph = [0u8; 16];
         encode_hex_8(&peer_id, &mut ph);
         let peer_hex = core::str::from_utf8(&ph).unwrap_or("?");
@@ -4349,7 +5317,6 @@ impl<
             ok_to_bridge,
             n
         );
-        self.enqueue_tx(f, now, "DM_DATA");
         self.set_headline(if nh_before != 0 {
             "DM TX (DIRECTED)"
         } else {
@@ -4467,22 +5434,33 @@ impl<
         snr_tenths: i16,
         text: &str,
     ) {
-        let mut w = ConsoleWriter(&mut self.console);
-        let _ = write!(
+        // Security (KA-28): never emit decrypted message plaintext or peer chat metadata over
+        // the unauthenticated serial console in production builds; deliver via Noise_XX companion.
+        #[cfg(not(feature = "debug-plaintext-cli"))]
+        {
+            let _ = (
+                kind, transport, src_fam, net_tag, trust_tier, sender, hops, rssi, snr_tenths, text,
+            );
+        }
+        #[cfg(feature = "debug-plaintext-cli")]
+        {
+            let mut w = ConsoleWriter(&mut self.console);
+            let _ = write!(
             w,
             "[KESTREL_JSON] {{\"type\":\"event\",\"kind\":\"{}\",\"transport\":\"{}\",\"fam\":{},\"tag\":\"",
             kind, transport, src_fam
         );
-        write_json_escaped(&mut w, net_tag);
-        let _ = write!(w, "\",\"tier\":{},\"from\":\"", trust_tier);
-        write_json_escaped(&mut w, sender);
-        let _ = write!(
-            w,
-            "\",\"hops\":{},\"rssi\":{},\"snr10\":{},\"text\":\"",
-            hops, rssi, snr_tenths
-        );
-        write_json_escaped(&mut w, text);
-        let _ = writeln!(w, "\"}}");
+            write_json_escaped(&mut w, net_tag);
+            let _ = write!(w, "\",\"tier\":{},\"from\":\"", trust_tier);
+            write_json_escaped(&mut w, sender);
+            let _ = write!(
+                w,
+                "\",\"hops\":{},\"rssi\":{},\"snr10\":{},\"text\":\"",
+                hops, rssi, snr_tenths
+            );
+            write_json_escaped(&mut w, text);
+            let _ = writeln!(w, "\"}}");
+        }
     }
 
     #[cfg(feature = "debug-plaintext-cli")]
@@ -4660,48 +5638,13 @@ impl<
     }
 
     fn handle_companion_ota_check(&mut self, arg: &str, reply_buf: &mut FixedStr<320>) {
-        // Syntax: `ota_check <pub_hex_64> <board_id_u32> <min_sec_ver_u32> <signed_manifest_hex>`
-        let (pub_hex, r1) = split_first_word(arg);
-        let (board_s, r2) = split_first_word(r1);
-        let (sec_s, man_hex) = split_first_word(r2);
-        let mut pub_key = [0u8; 32];
-        let mut man_buf = [0u8; MAX_OTA_MANIFEST_LEN + 64];
-        let Some(pk_len) = decode_hex(pub_hex, &mut pub_key) else {
-            let _ = write!(reply_buf, "err invalid_pub_hex");
-            return;
-        };
-        if pk_len != 32 {
-            let _ = write!(reply_buf, "err pub_must_be_32B");
-            return;
-        }
-        let Some(board_id) = parse_u32_auto(board_s) else {
-            let _ = write!(reply_buf, "err invalid_board_id");
-            return;
-        };
-        let Some(min_sec) = parse_u32_auto(sec_s) else {
-            let _ = write!(reply_buf, "err invalid_min_sec");
-            return;
-        };
-        let Some(man_len) = decode_hex(man_hex, &mut man_buf) else {
-            let _ = write!(reply_buf, "err invalid_manifest_hex");
-            return;
-        };
-        let signed = man_buf.get(..man_len).unwrap_or(&[]);
-        match verify_ota_manifest(signed, &[pub_key], board_id, min_sec) {
-            Ok(m) => {
-                self.set_headline("OTA MANIFEST OK");
-                self.set_last_msg(m.firmware_version);
-                let _ = write!(
-                    reply_buf,
-                    "ok ota_verified board=0x{:08x} ver={} sec_ver={} size={}",
-                    m.target_board_id, m.firmware_version, m.security_version, m.image_size
-                );
-            }
-            Err(e) => {
-                self.set_headline("OTA REJECTED");
-                let _ = write!(reply_buf, "err ota_rejected={:?}", e);
-            }
-        }
+        // Security (`KA-39`, `KA-54`): NEVER verify an OTA manifest against an untrusted public
+        // key, board_id, or version floor supplied in the same host command! Until compile-time
+        // provisioned release signing keys and an A/B `OtaFlash` backend are installed, fail
+        // closed and state honestly that updates are USB flashes.
+        let _ = (arg, MAX_OTA_MANIFEST_LEN);
+        self.set_headline("OTA NOT PROVISIONED");
+        let _ = write!(reply_buf, "err ota_release_key_unprovisioned_use_usb_flash");
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4812,46 +5755,77 @@ impl<
                 let mut new_key = [0u8; 32];
                 let rotated = self.rng.fill_bytes(&mut new_key).is_ok()
                     && self.node.rotate_own_sender_key(0, new_key).is_ok();
-                new_key.fill(0);
-                if rotated && self.storage_ok {
-                    let _ = self.node.save_groups(&mut self.storage);
-                }
-                let mut reply = FixedStr::<48>::new();
-                let _ = write!(reply, "ADMIN_OK rotated={}", rotated);
+                new_key.zeroize();
+                let saved = if rotated && self.storage_ok {
+                    self.node.save_groups(&mut self.storage).is_ok()
+                } else {
+                    false
+                };
+                // KA-39: Immediately redistribute rotated Mode A sender key to authorized DM peers.
+                let skd_sent = if rotated {
+                    self.redistribute_group_key_to_members(0, now.saturating_add(400))
+                } else {
+                    0
+                };
+                let mut reply = FixedStr::<64>::new();
+                let _ = write!(
+                    reply,
+                    "ADMIN_OK rotated={} skd={} saved={}",
+                    rotated, skd_sent, saved
+                );
                 self.send_dm_reply_delayed(
                     admin_id,
                     reply.as_str(),
                     now.saturating_add(1_600),
                     now,
                 );
-                self.set_headline("ADMIN REKEY OK");
+                self.set_headline(if rotated {
+                    "ADMIN REKEY OK"
+                } else {
+                    "ADMIN REKEY ERR"
+                });
                 self.set_last_msg(src_str);
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL ADMIN_EXEC] from={} op=RotateKeys rotated={} hops={}",
+                    "[KESTREL ADMIN_EXEC] from={} op=RotateKeys rotated={} skd={} hops={}",
                     src_str,
                     rotated,
+                    skd_sent,
                     hops_taken
                 );
             }
             Ok(AuthorizedAdminAction::FactoryReset { admin_id }) => {
+                // KA-39 & KA-54: Actually execute factory reset and report truthfully!
+                let erased = self.storage.factory_reset().is_ok();
+                if erased {
+                    self.storage_ok = false;
+                    self.fault_mode = Some("FACTORY RESET");
+                    self.set_headline("FACTORY RESET DONE");
+                    self.set_last_msg("Reboot to reprovision");
+                }
                 self.send_dm_reply_delayed(
                     admin_id,
-                    "ADMIN_OK reset_authorized",
+                    if erased {
+                        "ADMIN_OK factory_reset_erased"
+                    } else {
+                        "ADMIN_ERR factory_reset_failed"
+                    },
                     now.saturating_add(1_600),
                     now,
                 );
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL ADMIN_EXEC] from={} op=FactoryReset",
-                    src_str
+                    "[KESTREL ADMIN_EXEC] from={} op=FactoryReset erased={}",
+                    src_str,
+                    erased
                 );
             }
             Ok(AuthorizedAdminAction::StageOta { admin_id, manifest }) => {
+                // KA-39 & KA-54: Truthfully report that no A/B OtaFlash backend is wired yet.
                 let mut reply = FixedStr::<64>::new();
                 let _ = write!(
                     reply,
-                    "ADMIN_OK ota_staged ver={}",
+                    "ADMIN_ERR ota_flash_unimplemented ver={}",
                     manifest.firmware_version
                 );
                 self.send_dm_reply_delayed(
@@ -4860,9 +5834,10 @@ impl<
                     now.saturating_add(1_600),
                     now,
                 );
+                self.set_headline("OTA UNIMPLEMENTED");
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL ADMIN_EXEC] from={} op=StageOta ver={}",
+                    "[KESTREL ADMIN_EXEC] from={} op=StageOta unimplemented ver={}",
                     src_str,
                     manifest.firmware_version
                 );
@@ -4950,6 +5925,17 @@ impl<
     }
 
     fn handle_bridge_downlink(&mut self, hex_str: &str, now: u64) {
+        // Security (KA-29): require bridge_enabled AND an authenticated companion session
+        // (or explicit debug-plaintext-cli in lab bench-dev builds) before transmitting on RF.
+        let authorized_bridge_caller =
+            self.companion.is_authorized() || cfg!(feature = "debug-plaintext-cli");
+        if self.fault_mode.is_some() || !self.bridge_enabled || !authorized_bridge_caller {
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL BRIDGE_DN] ok=false err=UnauthorizedOrDisabled"
+            );
+            return;
+        }
         let mut raw = [0u8; LORA_MAX_FRAME_LEN];
         let Some(raw_len) = decode_hex(hex_str, &mut raw) else {
             let _ = writeln!(
@@ -4958,6 +5944,29 @@ impl<
             );
             return;
         };
+        // Security (KA-29): enforce rolling 10 s bridge downlink airtime cap (2000 ms/10 s)
+        // AND global regional duty-cycle budget before accepting the downlink frame.
+        let est_airtime = kestrel_core::routing::lora_airtime_ms(
+            raw_len,
+            self.lora_cfg.spreading_factor,
+            self.lora_cfg.bandwidth_khz,
+            self.lora_cfg.coding_rate_denom,
+            self.lora_cfg.preamble_syms,
+        )
+        .unwrap_or(500);
+        if now.saturating_sub(self.bridge_dn_window_ms) >= 10_000 {
+            self.bridge_dn_window_ms = now;
+            self.bridge_dn_airtime_ms = 0;
+        }
+        if self.bridge_dn_airtime_ms.saturating_add(est_airtime) > 2_000
+            || !self.node.can_transmit_airtime(raw_len, true)
+        {
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL BRIDGE_DN] ok=false err=AirtimeLimit"
+            );
+            return;
+        }
         let mut dl = [0u8; LORA_MAX_FRAME_LEN];
         match self
             .bridge
@@ -4965,6 +5974,8 @@ impl<
         {
             Ok(dl_len) => {
                 if let Some(f) = dl.get(..dl_len) {
+                    self.bridge_dn_airtime_ms =
+                        self.bridge_dn_airtime_ms.saturating_add(est_airtime);
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
                         "[KESTREL BRIDGE_DN] ok=true len={} hop_limit={} flags=0x{:02x}",
@@ -4972,10 +5983,10 @@ impl<
                         f.first().copied().unwrap_or(0),
                         f.get(1).copied().unwrap_or(0)
                     );
+                    // Security (KA-29): enqueue strictly once for RF TX (duty-accounted in
+                    // `drain_tx_queue`) and do NOT bounce back through `handle_rx_frame`
+                    // (which previously caused self-relay duplication).
                     self.enqueue_tx(f, now, "BRIDGE_DN");
-                    // Also process locally so this gateway verifies E2E AAD + Ed25519 signature
-                    // (`TRANSIT_VIA_BRIDGE` is now set, preventing any uplink bounce!).
-                    self.handle_rx_frame(f, 0, 12.0, now);
                 }
             }
             Err(e) => {
@@ -4987,6 +5998,39 @@ impl<
             }
         }
     }
+}
+
+fn board_id_for_name(board_name: &str) -> u32 {
+    // Distinct per-board hardware IDs (`KA-39`, aligned with `kestrel-hal::BoardProfile`).
+    match board_name {
+        "t3-s3" => 0x4B53_0101,
+        "t-deck" => 0x4B53_0102,
+        "xiao-s3" => 0x4B53_0103,
+        "t5s3-pro" => 0x4B53_0104,
+        "station-g2" => 0x4B53_0105,
+        "t-display-p4" => 0x4B53_0201,
+        "t-echo" => 0x4B53_0301,
+        "t-echo-lite" => 0x4B53_0302,
+        "nrf52840-dongle" => 0x4B53_0303,
+        _ => 0x4B53_0001,
+    }
+}
+
+fn is_degenerate_seed(seed: &[u8; 32]) -> bool {
+    seed.iter().all(|&b| b == 0) || seed.iter().all(|&b| b == 0xFF)
+}
+
+fn rng_health_check<G: CryptoRng>(rng: &mut G) -> bool {
+    let mut a = [0u8; 32];
+    let mut b = [0u8; 32];
+    let ok = rng.fill_bytes(&mut a).is_ok()
+        && rng.fill_bytes(&mut b).is_ok()
+        && !is_degenerate_seed(&a)
+        && !is_degenerate_seed(&b)
+        && a != b;
+    a.zeroize();
+    b.zeroize();
+    ok
 }
 
 fn is_admin_cbor(buf: &[u8]) -> bool {
@@ -5001,14 +6045,6 @@ fn is_admin_cbor(buf: &[u8]) -> bool {
     };
     let mut r = CborReader::new(rest);
     matches!((r.read_uint(), r.read_uint()), (Ok(0), Ok(APP_PORT_ADMIN)))
-}
-
-fn parse_u32_auto(s: &str) -> Option<u32> {
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u32::from_str_radix(hex, 16).ok()
-    } else {
-        s.parse::<u32>().ok()
-    }
 }
 
 #[cfg(feature = "insecure-bench-group")]
@@ -5066,6 +6102,7 @@ fn extract_text_from_cbor(buf: &[u8]) -> &str {
 
 /// Sanitize untrusted RF text before writing to single-line serial logs (`KST-01`).
 /// Replaces CR/LF and all ASCII control characters (`< 0x20`, `0x7F`) with spaces.
+#[cfg(feature = "debug-plaintext-cli")]
 fn write_sanitized_log<W: Write>(w: &mut W, s: &str) {
     for ch in s.chars() {
         let code = ch as u32;
@@ -5077,6 +6114,7 @@ fn write_sanitized_log<W: Write>(w: &mut W, s: &str) {
     }
 }
 
+#[cfg(feature = "debug-plaintext-cli")]
 fn write_json_escaped<W: Write>(w: &mut W, s: &str) {
     for ch in s.chars() {
         match ch {

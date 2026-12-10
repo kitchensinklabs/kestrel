@@ -21,3 +21,5 @@ kestrel-hal = { path = "../../crates/kestrel-hal" }
 kestrel-node = { path = "../../crates/kestrel-node" }
 kestrel-radio-sx126x = { path = "../../crates/kestrel-radio-sx126x" }
 zeroize = { version = "1.8", default-features = false }
+
+[workspace]

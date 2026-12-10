@@ -9,6 +9,7 @@
 
 use kestrel_core::companion::{CompanionHandshake, CompanionSession};
 use kestrel_hal::CryptoRng;
+use zeroize::Zeroize;
 
 /// Maximum plaintext/ciphertext payload size for a single companion frame
 /// (sized to carry full signed RFC-0005 §6 OTA manifests + 32-byte release pubkey over `@KS MSG`).
@@ -59,6 +60,12 @@ pub struct CompanionServer {
     session: Option<CompanionSession>,
 }
 
+impl Drop for CompanionServer {
+    fn drop(&mut self) {
+        self.static_priv.zeroize();
+    }
+}
+
 impl CompanionServer {
     /// Create a companion responder with domain-separated static X25519 key and optional bonded client.
     #[must_use]
@@ -77,10 +84,26 @@ impl CompanionServer {
         self.session.as_ref().map(CompanionSession::sas_code)
     }
 
+    /// True when an active `Noise_XX` companion session is authenticated AND authorized.
+    #[must_use]
+    pub fn is_authorized(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(CompanionSession::is_authorized)
+    }
+
     /// True when a `Noise_XX` handshake has completed and awaits physical on-device approval.
     #[must_use]
     pub fn has_pending_unauth(&self) -> bool {
         self.session.as_ref().is_some_and(|s| !s.is_authorized())
+    }
+
+    /// Explicitly reject and drop an unapproved pending `Noise_XX` companion pairing (`KA-30`).
+    pub fn reject_pending_pairing(&mut self) {
+        if self.has_pending_unauth() {
+            self.session = None;
+            self.pending = None;
+        }
     }
 
     /// Explicitly clear the bonded companion client static key (requires local action).
