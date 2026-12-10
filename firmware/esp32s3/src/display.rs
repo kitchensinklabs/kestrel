@@ -2329,7 +2329,11 @@ pub mod st7735 {
                 let mut l2 = LineBuf::<26>::new();
                 if cfg!(feature = "ble-peripheral") {
                     let ul_tag = if ul_up { "+UL" } else { "" };
-                    let _ = write!(l2, "HUB:{}/4{} P:{} E:{}", slots, ul_tag, s.peer_count, s.epoch);
+                    let _ = write!(
+                        l2,
+                        "HUB:{}/4{} P:{} E:{}",
+                        slots, ul_tag, s.peer_count, s.epoch
+                    );
                 } else {
                     let ble_s = match s.ble_ui_state {
                         BleLinkUiState::Connected => "BLE:LINKED",

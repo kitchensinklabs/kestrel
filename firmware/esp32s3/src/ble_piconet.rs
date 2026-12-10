@@ -190,7 +190,15 @@ fn static_random_addr_from_node_id(node_id: [u8; 8]) -> Address {
 /// Run the native ESP32-S3 BLE 5.0 piconet peripheral GATT server (up to 4 concurrent Centrals,
 /// with Slot 3 dynamically switchable into a Central cross-piconet uplink to e.g. `KS-T3S3`).
 #[cfg(feature = "ble-peripheral")]
-pub async fn run_ble_piconet(connector: BleConnector<'_>, local_info: PiconetInfoRecord) {
+pub async fn run_ble_piconet(
+    connector: BleConnector<'_>,
+    local_info: PiconetInfoRecord,
+    enabled: bool,
+) {
+    if !enabled {
+        esp_println::println!("[KESTREL BLE_DRV] state=disabled reason=fault_mode");
+        core::future::pending::<()>().await;
+    }
     use embassy_futures::join::{join, join4};
     use embassy_futures::select::{select, select3, Either, Either3};
     use embassy_sync::blocking_mutex::raw::NoopRawMutex;
@@ -684,7 +692,9 @@ pub async fn run_ble_piconet(connector: BleConnector<'_>, local_info: PiconetInf
             {
                 Either3::First(Ok(c)) => c,
                 _ => {
-                    esp_println::println!("[KESTREL BLE_DRV] role=uplink slot=3 state=connect_retry");
+                    esp_println::println!(
+                        "[KESTREL BLE_DRV] role=uplink slot=3 state=connect_retry"
+                    );
                     scanner = Some(Scanner::new(central_ref));
                     Timer::after(Duration::from_millis(500)).await;
                     continue;
@@ -698,7 +708,9 @@ pub async fn run_ble_piconet(connector: BleConnector<'_>, local_info: PiconetInf
             {
                 Either::First(Ok(c)) => c,
                 _ => {
-                    esp_println::println!("[KESTREL BLE_DRV] role=uplink slot=3 state=gatt_init_timeout");
+                    esp_println::println!(
+                        "[KESTREL BLE_DRV] role=uplink slot=3 state=gatt_init_timeout"
+                    );
                     scanner = Some(Scanner::new(central_ref));
                     Timer::after(Duration::from_millis(500)).await;
                     continue;
@@ -738,7 +750,9 @@ pub async fn run_ble_piconet(connector: BleConnector<'_>, local_info: PiconetInf
                 )
                 .await;
                 let Either::First(Some((tx_c, peer_info, mut sub))) = setup_res else {
-                    esp_println::println!("[KESTREL BLE_DRV] role=uplink slot=3 state=gatt_setup_failed");
+                    esp_println::println!(
+                        "[KESTREL BLE_DRV] role=uplink slot=3 state=gatt_setup_failed"
+                    );
                     return;
                 };
                 BLE_UPLINK_CONNECTED.store(true, Ordering::Release);
@@ -886,7 +900,15 @@ pub async fn run_ble_piconet(connector: BleConnector<'_>, local_info: PiconetInf
 
 /// Run the native ESP32-S3 BLE 5.0 piconet central scanner + GATT client (`T-Deck`, `XIAO-S3`, `T5-S3 Pro`).
 #[cfg(not(feature = "ble-peripheral"))]
-pub async fn run_ble_piconet(connector: BleConnector<'_>, local_info: PiconetInfoRecord) {
+pub async fn run_ble_piconet(
+    connector: BleConnector<'_>,
+    local_info: PiconetInfoRecord,
+    enabled: bool,
+) {
+    if !enabled {
+        esp_println::println!("[KESTREL BLE_DRV] state=disabled reason=fault_mode");
+        core::future::pending::<()>().await;
+    }
     use embassy_futures::join::join;
     use embassy_futures::select::{select, Either};
     use embassy_sync::signal::Signal;
