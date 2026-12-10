@@ -66,6 +66,7 @@ jobs:
           (cd firmware/kestrel-bench-app && cargo check --target thumbv7em-none-eabihf && cargo check --target thumbv8m.main-none-eabihf && cargo check --target riscv32imafc-unknown-none-elf)
       - name: Cross-check board firmware crates (nRF52840 & ESP32-P4)
         run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq gcc-arm-none-eabi libnewlib-arm-none-eabi
           (cd firmware/nrf52840 && cargo check --no-default-features --features techo && cargo check --no-default-features --features techo-lite && cargo check --no-default-features --features dongle && cargo check --no-default-features --features dongle-nordic)
           (cd firmware/esp32p4 && cargo check)
 
