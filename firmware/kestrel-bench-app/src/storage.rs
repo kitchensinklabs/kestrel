@@ -239,6 +239,9 @@ impl<F: RawFlash, G: CryptoRng> KencFlashStorage<F, G> {
     ) -> Result<Self, (F, StorageError)> {
         let slot_sectors = infer_slot_sectors(slot_a_offset, slot_b_offset, dek_offset);
         let slot_bytes = slot_sectors * SECTOR_SIZE;
+        let mut cache = [0xFFu8; MAX_SLOT_SIZE];
+        let mut scratch = [0xFFu8; MAX_SLOT_SIZE];
+
         let (dek, existing_dek) = match Self::load_or_init_dek(
             &mut flash,
             &mut rng,
@@ -246,13 +249,15 @@ impl<F: RawFlash, G: CryptoRng> KencFlashStorage<F, G> {
             slot_b_offset,
             dek_offset,
             slot_sectors,
+            &mut cache,
         ) {
             Ok(v) => v,
-            Err(e) => return Err((flash, e)),
+            Err(e) => {
+                cache.zeroize();
+                return Err((flash, e));
+            }
         };
-
-        let mut cache = [0xFFu8; MAX_SLOT_SIZE];
-        let mut scratch = [0xFFu8; MAX_SLOT_SIZE];
+        cache.fill(0xFF);
 
         // Load Slot A into `cache`, Slot B into `scratch`, and select highest valid generation.
         if let Some(dst) = cache.get_mut(..slot_bytes) {
@@ -303,6 +308,39 @@ impl<F: RawFlash, G: CryptoRng> KencFlashStorage<F, G> {
                 (ActiveSlot::SlotB, b)
             }
             (None, None) => {
+                // KC-56 crash-recovery path: if power failed after Step 1 wrote the new DEK at
+                // `dek_offset` but before Step 2 wrote the migrated 8 KiB Slot B, the untouched
+                // legacy 4 KiB slots at `slot_a_offset` / `slot_a_offset + 4096` still validate
+                // under `dek`; finish migration cleanly instead of faulting!
+                if existing_dek
+                    && slot_sectors == 2
+                    && slot_b_offset == slot_a_offset.saturating_add((SECTOR_SIZE * 2) as u32)
+                {
+                    if let Ok(migrated_gen) = Self::finish_legacy_4k_migration(
+                        &mut flash,
+                        &dek,
+                        slot_a_offset,
+                        slot_b_offset,
+                        &mut cache,
+                        &mut scratch,
+                    ) {
+                        scratch.fill(0xFF);
+                        let store = Self {
+                            flash,
+                            rng,
+                            slot_a_offset,
+                            slot_b_offset,
+                            dek_offset,
+                            slot_sectors,
+                            dek,
+                            active: ActiveSlot::SlotA,
+                            generation: migrated_gen,
+                            cache,
+                            scratch,
+                        };
+                        return Ok(store);
+                    }
+                }
                 // Security (KA-16): If an existing DEK is present and either data slot contains
                 // non-erased bytes that failed validation, NEVER treat the store as virgin flash.
                 if existing_dek && (!slot_a_erased || !slot_b_erased) {
@@ -372,6 +410,86 @@ impl<F: RawFlash, G: CryptoRng> KencFlashStorage<F, G> {
         }
     }
 
+    fn encode_dek_record(dek: &[u8; 32]) -> [u8; DEK_RECORD_LEN] {
+        let mac = compute_dek_mac(dek);
+        let mut buf = [0u8; DEK_RECORD_LEN];
+        if let Some(s) = buf.get_mut(0..4) {
+            s.copy_from_slice(&DEK_MAGIC);
+        }
+        if let Some(s) = buf.get_mut(4..6) {
+            s.copy_from_slice(&DEK_VERSION.to_le_bytes());
+        }
+        if let Some(s) = buf.get_mut(8..40) {
+            s.copy_from_slice(dek);
+        }
+        if let Some(s) = buf.get_mut(40..72) {
+            s.copy_from_slice(&mac);
+        }
+        buf
+    }
+
+    /// Read & validate legacy 4 KiB A/B slots (`slot_a_offset` and `slot_a_offset + 4096`) under
+    /// `dek`, convert the newest valid image into an 8 KiB slot image in `cache`, and write it
+    /// crash-safely to new Slot B (`slot_b_offset`) followed by new Slot A (`slot_a_offset`).
+    fn finish_legacy_4k_migration(
+        flash: &mut F,
+        dek: &[u8; 32],
+        slot_a_offset: u32,
+        slot_b_offset: u32,
+        cache: &mut [u8; MAX_SLOT_SIZE],
+        scratch: &mut [u8; MAX_SLOT_SIZE],
+    ) -> Result<u64, StorageError> {
+        // Reuse the two 4 KiB halves of `cache` to avoid extra stack allocations on nRF52840.
+        let (leg_a, leg_b) = cache.split_at_mut(SECTOR_SIZE);
+        flash.read(slot_a_offset, leg_a)?;
+        flash.read(slot_a_offset.saturating_add(SECTOR_SIZE as u32), leg_b)?;
+        let gen_a = validate_slot_image(dek, leg_a);
+        let gen_b = validate_slot_image(dek, leg_b);
+        let (use_b, best_gen) = match (gen_a, gen_b) {
+            (Some(a), Some(b)) if b > a => (true, b),
+            (Some(a), _) => (false, a),
+            (None, Some(b)) => (true, b),
+            (None, None) => {
+                cache.zeroize();
+                return Err(StorageError::Corrupt);
+            }
+        };
+
+        // Re-wrap legacy 4 KiB records verbatim into an 8 KiB slot image with fresh 8 KiB MAC.
+        scratch.fill(0xFF);
+        let leg_body_len = SECTOR_SIZE - SLOT_TRAILER_LEN;
+        let src_4k = if use_b {
+            &cache[SECTOR_SIZE..SECTOR_SIZE + leg_body_len]
+        } else {
+            &cache[..leg_body_len]
+        };
+        if let Some(dst) = scratch.get_mut(..leg_body_len) {
+            dst.copy_from_slice(src_4k);
+        }
+        let new_trailer_off = MAX_SLOT_SIZE - SLOT_TRAILER_LEN;
+        let body = scratch.get(..new_trailer_off).ok_or(StorageError::Io)?;
+        let digest = compute_slot_mac(dek, body);
+        if let Some(dst) = scratch.get_mut(new_trailer_off..MAX_SLOT_SIZE) {
+            dst.copy_from_slice(&digest);
+        }
+
+        // Step 2: Program migrated 8 KiB image into new Slot B (`slot_b_offset`, 2 sectors).
+        // New DEK is already durable at `dek_offset`; if power fails before this completes, next
+        // boot sees new DEK + intact legacy 4 KiB slots at `slot_a_offset` and retries Step 2.
+        erase_slot_sectors(flash, slot_b_offset, 2)?;
+        flash.write(slot_b_offset, scratch)?;
+        verify_flash_readback(flash, slot_b_offset, scratch)?;
+
+        // Step 3: Mirror migrated 8 KiB image into new Slot A (`slot_a_offset`, 2 sectors).
+        // If power fails here, new Slot B already holds the complete valid 8 KiB image!
+        erase_slot_sectors(flash, slot_a_offset, 2)?;
+        flash.write(slot_a_offset, scratch)?;
+        verify_flash_readback(flash, slot_a_offset, scratch)?;
+
+        cache.copy_from_slice(scratch);
+        Ok(best_gen)
+    }
+
     fn load_or_init_dek(
         flash: &mut F,
         rng: &mut G,
@@ -379,11 +497,22 @@ impl<F: RawFlash, G: CryptoRng> KencFlashStorage<F, G> {
         slot_b_offset: u32,
         dek_offset: u32,
         slot_sectors: usize,
+        probe_buf: &mut [u8; MAX_SLOT_SIZE],
     ) -> Result<([u8; 32], bool), StorageError> {
         let mut primary = [0u8; DEK_RECORD_LEN];
         flash.read(dek_offset, &mut primary)?;
         if let Some(dek) = Self::parse_dek_record(&primary) {
+            // KC-36: Backfill redundant backup DEK at offset 128 on pre-KA-19 stores where
+            // primary parses cleanly and the backup region is still erased (`0xFF`).
+            let backup_addr = dek_offset.saturating_add(DEK_BACKUP_OFFSET);
+            let mut backup = [0u8; DEK_RECORD_LEN];
+            if flash.read(backup_addr, &mut backup).is_ok() && backup.iter().all(|&b| b == 0xFF) {
+                let _ = flash
+                    .write(backup_addr, &primary)
+                    .and_then(|()| verify_flash_readback(flash, backup_addr, &primary));
+            }
             primary.zeroize();
+            backup.zeroize();
             return Ok((dek, true));
         }
 
@@ -395,14 +524,84 @@ impl<F: RawFlash, G: CryptoRng> KencFlashStorage<F, G> {
             return Ok((dek, true));
         }
 
-        // Security (KA-16, KA-19): NEVER overwrite intact Kestrel slots when DEK records are
-        // missing, erased, or corrupted! Only provision a fresh DEK when BOTH slots lack Kestrel
-        // headers AND the DEK records are genuinely erased (or pre-Kestrel foreign flash).
+        // KC-56: Automatic power-loss-safe migration from legacy 4 KiB A/B layout
+        // (`slot_a = base`, `slot_b = base + 0x1000`, `dek = base + 0x2000`) to the 8 KiB
+        // A/B layout (`slot_a = base`, `slot_b = base + 0x2000`, `dek = base + 0x4000`).
+        // Before failing closed on missing DEK at `dek_offset`, probe legacy DEK at
+        // `slot_a + 0x2000` (which equals `slot_b_offset`) and verify at least one intact
+        // legacy 4 KiB slot exists under that DEK.
         let primary_erased = primary.iter().all(|&b| b == 0xFF);
         let backup_erased = backup.iter().all(|&b| b == 0xFF);
         primary.zeroize();
         backup.zeroize();
 
+        if slot_sectors == 2
+            && slot_b_offset == slot_a_offset.saturating_add((SECTOR_SIZE * 2) as u32)
+            && dek_offset == slot_a_offset.saturating_add((SECTOR_SIZE * 4) as u32)
+        {
+            let legacy_dek_offset = slot_b_offset;
+            let mut leg_pri = [0u8; DEK_RECORD_LEN];
+            let mut leg_bak = [0u8; DEK_RECORD_LEN];
+            let leg_dek = if flash.read(legacy_dek_offset, &mut leg_pri).is_ok() {
+                Self::parse_dek_record(&leg_pri).or_else(|| {
+                    if flash
+                        .read(
+                            legacy_dek_offset.saturating_add(DEK_BACKUP_OFFSET),
+                            &mut leg_bak,
+                        )
+                        .is_ok()
+                    {
+                        Self::parse_dek_record(&leg_bak)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+            leg_pri.zeroize();
+            leg_bak.zeroize();
+
+            if let Some(mut legacy_dek) = leg_dek {
+                // Verify at least one legacy 4 KiB slot validates under `legacy_dek` before
+                // writing anything to `dek_offset` (prevents migrating garbage/corrupt flash).
+                let (leg_a, leg_b) = probe_buf.split_at_mut(SECTOR_SIZE);
+                let has_valid_legacy_slot = flash.read(slot_a_offset, leg_a).is_ok()
+                    && flash
+                        .read(slot_a_offset.saturating_add(SECTOR_SIZE as u32), leg_b)
+                        .is_ok()
+                    && (validate_slot_image(&legacy_dek, leg_a).is_some()
+                        || validate_slot_image(&legacy_dek, leg_b).is_some());
+                probe_buf.zeroize();
+
+                if has_valid_legacy_slot {
+                    // Step 1: Write primary + backup DEK to the new `dek_offset` FIRST (leaving
+                    // legacy 4 KiB slots untouched until DEK is durably mirrored at `dek_offset`).
+                    let mut buf = Self::encode_dek_record(&legacy_dek);
+                    let backup_addr = dek_offset.saturating_add(DEK_BACKUP_OFFSET);
+                    let res = flash
+                        .erase_sector(dek_offset)
+                        .and_then(|()| flash.write(dek_offset, &buf))
+                        .and_then(|()| verify_flash_readback(flash, dek_offset, &buf))
+                        .and_then(|()| flash.write(backup_addr, &buf))
+                        .and_then(|()| verify_flash_readback(flash, backup_addr, &buf));
+                    buf.zeroize();
+                    if let Err(e) = res {
+                        legacy_dek.zeroize();
+                        return Err(e);
+                    }
+                    // Step 2 & Step 3 execute right away in `open_retain_flash` via
+                    // `finish_legacy_4k_migration` (same code path as power-loss resume!).
+                    return Ok((legacy_dek, true));
+                }
+                legacy_dek.zeroize();
+                return Err(StorageError::Corrupt);
+            }
+        }
+
+        // Security (KA-16, KA-19): NEVER overwrite intact Kestrel slots when DEK records are
+        // missing, erased, or corrupted! Only provision a fresh DEK when BOTH slots lack Kestrel
+        // headers AND the DEK records are genuinely erased (or pre-Kestrel foreign flash).
         let mut slot_head = [0u8; 4];
         flash.read(slot_a_offset, &mut slot_head)?;
         let slot_a_has_kestrel = slot_head == SLOT_MAGIC;
@@ -427,20 +626,7 @@ impl<F: RawFlash, G: CryptoRng> KencFlashStorage<F, G> {
             dek.zeroize();
             return Err(StorageError::Io);
         }
-        let mac = compute_dek_mac(&dek);
-        let mut buf = [0u8; DEK_RECORD_LEN];
-        if let Some(s) = buf.get_mut(0..4) {
-            s.copy_from_slice(&DEK_MAGIC);
-        }
-        if let Some(s) = buf.get_mut(4..6) {
-            s.copy_from_slice(&DEK_VERSION.to_le_bytes());
-        }
-        if let Some(s) = buf.get_mut(8..40) {
-            s.copy_from_slice(&dek);
-        }
-        if let Some(s) = buf.get_mut(40..72) {
-            s.copy_from_slice(&mac);
-        }
+        let mut buf = Self::encode_dek_record(&dek);
         let backup_addr = dek_offset.saturating_add(DEK_BACKUP_OFFSET);
         let res = erase_slot_sectors(flash, slot_a_offset, slot_sectors)
             .and_then(|()| erase_slot_sectors(flash, slot_b_offset, slot_sectors))

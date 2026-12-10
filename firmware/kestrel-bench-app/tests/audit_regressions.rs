@@ -1372,3 +1372,188 @@ fn kc12_kc13_region_persistence_and_ble_fault_gate() {
         "faulted node must emit zero BLE TX frames"
     );
 }
+
+/// KC-56 & KC-36: Legacy 4 KiB A/B KENC flash migrates seamlessly (and crash-safely) to the 8 KiB
+/// layout without losing identity/records, and pre-KA-19 stores gain a redundant backup DEK on open.
+#[test]
+fn kc56_kc36_legacy_4k_migration_and_backup_dek_backfill() {
+    use kestrel_bench_app::storage::{KencFlashStorage, RawFlash, SECTOR_SIZE};
+    use kestrel_hal::{SecureStorage, StorageError};
+
+    #[derive(Clone)]
+    struct RamFlash(Rc<RefCell<Vec<u8>>>);
+    impl RawFlash for RamFlash {
+        fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), StorageError> {
+            let m = self.0.borrow();
+            let o = offset as usize;
+            buf.copy_from_slice(&m[o..o + buf.len()]);
+            Ok(())
+        }
+        fn erase_sector(&mut self, offset: u32) -> Result<(), StorageError> {
+            let mut m = self.0.borrow_mut();
+            let o = offset as usize;
+            m[o..o + SECTOR_SIZE].fill(0xFF);
+            Ok(())
+        }
+        fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
+            let mut m = self.0.borrow_mut();
+            let o = offset as usize;
+            m[o..o + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    // 1. Provision store using legacy 4 KiB layout (0x0000, 0x1000, 0x2000).
+    let raw = RamFlash(Rc::new(RefCell::new(vec![0xFFu8; 5 * SECTOR_SIZE])));
+    {
+        let mut leg =
+            KencFlashStorage::open(raw.clone(), Rng::good([0x41; 32]), 0x0000, 0x1000, 0x2000)
+                .expect("open legacy 4 KiB store");
+        leg.write("identity.bin", b"LEGACY-ID-42").unwrap();
+        leg.write("epoch.bin", &7u16.to_le_bytes()).unwrap();
+    }
+    // Simulate a pre-KA-19 store lacking the backup DEK copy at offset 128 (`KC-36`).
+    raw.0.borrow_mut()[0x2000 + 128..0x2000 + 200].fill(0xFF);
+    {
+        // Re-opening in legacy layout MUST backfill backup DEK at 0x2000 + 128 (`KC-36`).
+        let _leg =
+            KencFlashStorage::open(raw.clone(), Rng::good([0x42; 32]), 0x0000, 0x1000, 0x2000)
+                .expect("legacy reopen with backup DEK backfill");
+    }
+    assert_eq!(
+        &raw.0.borrow()[0x2000 + 128..0x2000 + 132],
+        b"KDEK",
+        "KC-36: opening pre-KA-19 store must backfill backup KDEK"
+    );
+
+    // 2. Open the legacy 4 KiB flash using the new 8 KiB board layout (0x0000, 0x2000, 0x4000)
+    //    -> MUST migrate cleanly without STORAGE FAULT (`KC-56`), preserving every key & generation!
+    let mut migrated =
+        KencFlashStorage::open(raw.clone(), Rng::good([0x43; 32]), 0x0000, 0x2000, 0x4000)
+            .expect("KC-56: legacy 4 KiB flash must migrate seamlessly to 8 KiB layout");
+    let mut buf = [0u8; 64];
+    let n = migrated.read("identity.bin", &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"LEGACY-ID-42");
+    let n2 = migrated.read("epoch.bin", &mut buf).unwrap();
+    assert_eq!(&buf[..n2], &7u16.to_le_bytes());
+    // Subsequent large 8 KiB write must work cleanly and survive reopen!
+    migrated.write("groups.bin", &[0xEEu8; 2500]).unwrap();
+    drop(migrated);
+    let reopened = KencFlashStorage::open(raw, Rng::good([0x44; 32]), 0x0000, 0x2000, 0x4000)
+        .expect("reopen migrated 8 KiB store");
+    let n3 = reopened.read("identity.bin", &mut buf).unwrap();
+    assert_eq!(&buf[..n3], b"LEGACY-ID-42");
+}
+
+/// KC-61, KC-62, KC-64, KC-66, KC-35: Fault-mode power refusal, region persistence & radio
+/// recovery, bonded-device rejection of unknown clients, and fault headline/beacon honesty.
+#[test]
+fn kc61_kc62_kc64_kc66_kc35_guards_and_companion_honesty() {
+    // 1. KC-61 & KC-35: In fault mode, `set_tx_power_dbm` refuses without touching radio,
+    //    `trigger_beacon` never queues a beacon or overwrites fault, and companion `beacon` returns err.
+    let bad_store = Rc::new(RefCell::new(StoreState::default()));
+    bad_store.borrow_mut().io_error_once_on_read = Some("identity.bin");
+    let mut f = rig_with("T3-S3", NodeRole::Client, RngMode::Good, bad_store, false);
+    assert!(f.app.is_fault_mode());
+    assert!(!f.app.is_radio_ready());
+    let params_before = f.sh.tx_params.borrow().len();
+    assert!(
+        !f.app.set_tx_power_dbm(5),
+        "KC-61: set_tx_power_dbm must fail in fault mode"
+    );
+    assert!(!f.app.is_radio_ready());
+    assert_eq!(f.sh.tx_params.borrow().len(), params_before);
+    f.app.trigger_beacon();
+    assert!(
+        f.sh.tx.borrow().is_empty(),
+        "KC-35: faulted trigger_beacon must send 0 frames"
+    );
+    let mut fsess = pair_companion(&mut f, 0x91);
+    let brep = companion_cmd(&mut f, &mut fsess, "beacon");
+    assert!(
+        brep.contains("err beacon_refused"),
+        "KC-35: faulted beacon must reply err, got: {brep}"
+    );
+
+    // 2. KC-62: Unknown region byte fails closed into STORAGE FAULT on boot; failed region write
+    //    returns `err region_persist_failed` instead of `ok`.
+    let reg_store = Rc::new(RefCell::new(StoreState::default()));
+    {
+        let mut r = rig_with(
+            "T3-S3",
+            NodeRole::Client,
+            RngMode::Good,
+            reg_store.clone(),
+            false,
+        );
+        let mut sess = pair_companion(&mut r, 0x92);
+        reg_store.borrow_mut().fail_write_key = Some("region.bin");
+        let rep = companion_cmd(&mut r, &mut sess, "region eu868_1");
+        assert!(
+            rep.contains("err region_persist_failed"),
+            "KC-62: failed region write must return err, got: {rep}"
+        );
+        reg_store.borrow_mut().fail_write_key = None;
+
+        // KC-64: Failed radio reconfigure clears radio_ready, and repeating `region` when healthy
+        // actually reconfigures the radio and restores `radio_ok=true`.
+        r.sh.fail_spi.set(true);
+        let rep_fail = companion_cmd(&mut r, &mut sess, "region us915");
+        assert!(
+            rep_fail.contains("err radio_reconfigure_failed"),
+            "got: {rep_fail}"
+        );
+        assert!(!r.app.is_radio_ready());
+        r.sh.fail_spi.set(false);
+        let rep_ok = companion_cmd(&mut r, &mut sess, "region us915");
+        assert!(rep_ok.contains("ok region=US915"), "got: {rep_ok}");
+        assert!(
+            r.app.is_radio_ready(),
+            "KC-64: region retry must restore radio_ready"
+        );
+        let st = companion_cmd(&mut r, &mut sess, "status");
+        assert!(
+            st.contains("radio_ok=true") && st.contains("feats="),
+            "got: {st}"
+        );
+
+        // KC-66: On an already-bonded device, an unknown second client is rejected immediately on
+        // XX3 with `already_bonded` and leaves NO pending pairing to hijack the board button!
+        let mut hs2 = CompanionHandshake::new([0xA5; 32], [0xA6; 32], true).unwrap();
+        let mut m1 = [0u8; 128];
+        let n1 = hs2.write_msg1(&[], &mut m1).unwrap();
+        r.clear_out();
+        r.serial_line(&format!("@KS XX1 {}", hex(&m1[..n1])));
+        let xx2_hex = r
+            .out()
+            .lines()
+            .find_map(|l| l.strip_prefix("@KS XX2 "))
+            .unwrap()
+            .to_string();
+        let mut dummy = [0u8; 64];
+        hs2.read_msg2(&unhex(&xx2_hex), &mut dummy).unwrap();
+        let mut m3 = [0u8; 128];
+        let (n3, _) = hs2.write_msg3(&[], &mut m3).unwrap();
+        r.clear_out();
+        r.serial_line(&format!("@KS XX3 {}", hex(&m3[..n3])));
+        assert!(
+            r.out().contains("@KS ERR already_bonded"),
+            "KC-66: unknown client must be rejected on XX3, got: {}",
+            r.out()
+        );
+        assert!(
+            !r.app.has_pending_companion_pairing(),
+            "KC-66: rejected unknown client must not leave pending pairing active"
+        );
+    }
+    // Corrupt region.bin with unknown code (9) -> next boot must enter STORAGE FAULT (`KC-62`).
+    reg_store
+        .borrow_mut()
+        .map
+        .insert("region.bin".to_string(), vec![9u8]);
+    let r_bad_reg = rig_with("T3-S3", NodeRole::Client, RngMode::Good, reg_store, false);
+    assert!(
+        r_bad_reg.app.is_fault_mode(),
+        "KC-62: unknown region byte in region.bin must boot into STORAGE FAULT"
+    );
+}

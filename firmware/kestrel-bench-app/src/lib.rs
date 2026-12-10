@@ -687,6 +687,8 @@ pub struct BenchApp<
     node: KestrelNode<16, 8, 2>,
     companion: CompanionServer,
     pairing_requested_ms: u64,
+    pairing_timeout_streak: u8,
+    pairing_cooldown_until_ms: u64,
     pending_hs: Option<PendingHandshake>,
     tx_queue: [PendingTx; MAX_PENDING_TX],
     cmd_buf: [u8; CMD_BUF_LEN],
@@ -1230,14 +1232,35 @@ impl<
             );
         }
 
-        // 3b. Restore persisted regional profile (`KC-12`, `KA-40`) before configuring radio.
+        // 3b. Restore persisted regional profile (`KC-12`, `KA-40`, `KC-62`) before configuring radio.
+        // Security (`KC-62`): Unknown or corrupt `region.bin` bytes MUST fail closed into
+        // `STORAGE FAULT` rather than silently reverting to 100%-duty `BenchUnlicensed`.
         let mut reg_buf = [0u8; 4];
         let active_region = if storage_ok && fault_mode.is_none() {
             match storage.read(REGION_STORAGE_KEY, &mut reg_buf) {
-                Ok(1) => region_id_from_u8(reg_buf[0])
-                    .map(RegionProfile::for_region)
-                    .unwrap_or_else(|| RegionProfile::for_region(RegionId::BenchUnlicensed)),
-                _ => RegionProfile::for_region(RegionId::BenchUnlicensed),
+                Ok(1) => match region_id_from_u8(reg_buf[0]) {
+                    Some(rid) => RegionProfile::for_region(rid),
+                    None => {
+                        storage_ok = false;
+                        fault_mode = Some("STORAGE FAULT");
+                        let _ = writeln!(
+                            ConsoleWriter(&mut console),
+                            "[KESTREL FAULT] reason=invalid_region_code code={} mode=tx_disabled",
+                            reg_buf[0]
+                        );
+                        RegionProfile::for_region(RegionId::BenchUnlicensed)
+                    }
+                },
+                Err(StorageError::NotFound) => RegionProfile::for_region(RegionId::BenchUnlicensed),
+                _ => {
+                    storage_ok = false;
+                    fault_mode = Some("STORAGE FAULT");
+                    let _ = writeln!(
+                        ConsoleWriter(&mut console),
+                        "[KESTREL FAULT] reason=corrupt_region_record mode=tx_disabled"
+                    );
+                    RegionProfile::for_region(RegionId::BenchUnlicensed)
+                }
             }
         } else {
             RegionProfile::for_region(RegionId::BenchUnlicensed)
@@ -1361,6 +1384,8 @@ impl<
             node,
             companion,
             pairing_requested_ms: 0,
+            pairing_timeout_streak: 0,
+            pairing_cooldown_until_ms: 0,
             pending_hs: None,
             tx_queue: [PendingTx::empty(); MAX_PENDING_TX],
             cmd_buf: [0u8; CMD_BUF_LEN],
@@ -1450,6 +1475,11 @@ impl<
     }
 
     fn set_headline(&mut self, s: &str) {
+        // KC-35 (`KA-19`): Never let routine UI/button/companion headlines overwrite an active
+        // boot fault headline (`STORAGE FAULT`, `EPOCH FAULT`, `ENTROPY FAULT`, `FLAVOUR FAULT`).
+        if self.fault_mode.is_some() && !s.contains("FAULT") && !s.contains("WIPE") {
+            return;
+        }
         let bytes = s.as_bytes();
         let n = bytes.len().min(self.headline.len());
         if let (Some(src), Some(dst)) = (bytes.get(..n), self.headline.get_mut(..n)) {
@@ -1829,9 +1859,13 @@ impl<
     /// Trigger an immediate signed Ed25519 node beacon (e.g. from touchscreen or trackball press).
     pub fn trigger_beacon(&mut self) {
         let now = self.clock.now_ms();
-        self.queue_beacon(now);
-        self.set_headline("BEACON TX");
-        self.set_last_msg("Signed Ed25519 beacon queued");
+        if self.queue_beacon(now) {
+            self.set_headline("BEACON TX");
+            self.set_last_msg("Signed Ed25519 beacon queued");
+        } else if self.fault_mode.is_none() {
+            self.set_headline("BEACON REFUSED");
+            self.set_last_msg("Duty limit or TX queue full");
+        }
         self.flush_display(now);
     }
 
@@ -2169,14 +2203,25 @@ impl<
         };
         match self.companion.approve_pending_sas(sas, force_replace) {
             CompanionReply::Authorized { peer_static } => {
-                if self.storage_ok {
-                    let _ = self
+                self.pairing_requested_ms = 0;
+                self.pairing_timeout_streak = 0;
+                self.pairing_cooldown_until_ms = 0;
+                let persisted = self.storage_ok
+                    && self
                         .storage
-                        .write(COMPANION_CLIENT_STORAGE_KEY, &peer_static);
+                        .write(COMPANION_CLIENT_STORAGE_KEY, &peer_static)
+                        .is_ok();
+                if persisted {
+                    self.set_headline("COMPANION BONDED");
+                    let _ = writeln!(ConsoleWriter(&mut self.console), "@KS AUTH_OK");
+                } else {
+                    self.set_headline("COMPANION SESSION");
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "@KS AUTH_OK persisted=false"
+                    );
                 }
-                self.set_headline("COMPANION BONDED");
                 self.flush_display(now);
-                let _ = writeln!(ConsoleWriter(&mut self.console), "@KS AUTH_OK");
                 true
             }
             CompanionReply::Error(reason) => {
@@ -2196,6 +2241,7 @@ impl<
         self.companion.reject_pending_pairing();
         self.pair_sas = None;
         self.pairing_requested_ms = 0;
+        self.pairing_cooldown_until_ms = now.saturating_add(30_000);
         self.set_headline("PAIRING REJECTED");
         self.flush_display(now);
         let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR pairing_rejected");
@@ -2241,6 +2287,10 @@ impl<
             self.companion.reject_pending_pairing();
             self.pair_sas = None;
             self.pairing_requested_ms = 0;
+            self.pairing_timeout_streak = self.pairing_timeout_streak.saturating_add(1);
+            if self.pairing_timeout_streak >= 2 {
+                self.pairing_cooldown_until_ms = now.saturating_add(30_000);
+            }
             self.set_headline("PAIRING TIMEOUT");
             let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR pairing_timeout");
         }
@@ -2823,6 +2873,15 @@ impl<
     /// the radio. If `radio.configure` fails, clears `radio_ready = false` so no transmission is
     /// attempted while the chip is reset or partially configured.
     pub fn set_tx_power_dbm(&mut self, drive_dbm: i8) -> bool {
+        // KC-61: Never touch or enable the radio while the node is in fail-closed fault mode.
+        if self.fault_mode.is_some() {
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL TXPWR] err=fault_mode req={}",
+                drive_dbm
+            );
+            return false;
+        }
         if drive_dbm < -9 || drive_dbm > self.rf_power.max_drive_dbm {
             let out_s = format_tenths_dbm(self.output_power_tenths_dbm());
             let _ = writeln!(
@@ -3963,13 +4022,13 @@ impl<
         }
     }
 
-    fn queue_beacon(&mut self, now: u64) {
-        self.queue_beacon_hops(now, 3);
+    fn queue_beacon(&mut self, now: u64) -> bool {
+        self.queue_beacon_hops(now, 3)
     }
 
-    fn queue_beacon_hops(&mut self, now: u64, hop_start: u8) {
+    fn queue_beacon_hops(&mut self, now: u64, hop_start: u8) -> bool {
         if self.fault_mode.is_some() {
-            return;
+            return false;
         }
         let mut meta = [0u8; 48];
         let meta_len = encode_text_cbor(0, self.board_name, &mut meta).unwrap_or(0);
@@ -3982,7 +4041,9 @@ impl<
         ) {
             Ok(n) => {
                 if let Some(f) = frame.get(..n) {
-                    let _ = self.enqueue_tx(f, now, "BEACON");
+                    self.enqueue_tx(f, now, "BEACON")
+                } else {
+                    false
                 }
             }
             Err(e) => {
@@ -3991,11 +4052,19 @@ impl<
                     "[KESTREL ERR] beacon={:?}",
                     e
                 );
+                false
             }
         }
     }
 
     fn handle_companion_line(&mut self, rest: &str, now: u64) {
+        // KA-30: Enforce cooldown after pairing timeout/rejection so an untrusted serial host
+        // cannot spam fresh pairing prompts back-to-back.
+        let trimmed = rest.trim();
+        if trimmed.starts_with("XX1") && now < self.pairing_cooldown_until_ms {
+            let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR pairing_cooldown");
+            return;
+        }
         match self.companion.handle_line(rest, &mut self.rng) {
             CompanionReply::SendXx2 { buf, len } => {
                 let mut hex = [0u8; MAX_COMPANION_HEX];
@@ -4012,16 +4081,23 @@ impl<
                 peer_static: _,
                 authorized,
             } => {
-                // KA-54 & KA-30: Keep companion pairing SAS strictly separate from DM Noise_IK SAS
-                // and start the 60 s default-reject timeout if unapproved.
+                // KA-54 & KA-30: Keep companion pairing SAS strictly separate from DM Noise_IK SAS.
+                // Never reset `pairing_requested_ms` if an unapproved pairing is ALREADY pending,
+                // so a hostile host re-sending XX1/XX3 every 50 s cannot defeat the 60 s timeout!
                 self.pair_sas = Some(sas);
-                self.pairing_requested_ms = if authorized { 0 } else { now };
+                if authorized {
+                    self.pairing_requested_ms = 0;
+                } else if self.pairing_requested_ms == 0 {
+                    self.pairing_requested_ms = now.max(1);
+                }
                 self.set_headline(if authorized {
                     "COMPANION LINK UP"
                 } else {
                     "VERIFY PAIR SAS"
                 });
-                self.set_last_msg("Noise_XX USB session");
+                if self.fault_mode.is_none() {
+                    self.set_last_msg("Noise_XX USB session");
+                }
                 self.flush_display(now);
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
@@ -4031,14 +4107,25 @@ impl<
                 );
             }
             CompanionReply::Authorized { peer_static } => {
-                if self.storage_ok {
-                    let _ = self
+                self.pairing_requested_ms = 0;
+                self.pairing_timeout_streak = 0;
+                self.pairing_cooldown_until_ms = 0;
+                let persisted = self.storage_ok
+                    && self
                         .storage
-                        .write(COMPANION_CLIENT_STORAGE_KEY, &peer_static);
+                        .write(COMPANION_CLIENT_STORAGE_KEY, &peer_static)
+                        .is_ok();
+                if persisted {
+                    self.set_headline("COMPANION BONDED");
+                    let _ = writeln!(ConsoleWriter(&mut self.console), "@KS AUTH_OK");
+                } else {
+                    self.set_headline("COMPANION SESSION");
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "@KS AUTH_OK persisted=false"
+                    );
                 }
-                self.set_headline("COMPANION BONDED");
                 self.flush_display(now);
-                let _ = writeln!(ConsoleWriter(&mut self.console), "@KS AUTH_OK");
             }
             CompanionReply::DecryptedCommand { buf, len } => {
                 let cmd_line = core::str::from_utf8(buf.get(..len).unwrap_or(&[]))
@@ -4046,6 +4133,7 @@ impl<
                     .trim();
                 let (cmd, arg) = split_first_word(cmd_line);
                 let mut reply_buf = FixedStr::<360>::new();
+                let mut unpair_after_reply = false;
                 match cmd {
                     "status" | "info" => {
                         let mut nid_hex = [0u8; 16];
@@ -4057,14 +4145,16 @@ impl<
                         let out_s = format_tenths_dbm(self.output_power_tenths_dbm());
                         let _ = write!(
                             reply_buf,
-                            "board={} build={} flav={} id={} ep={} kenc={} fault={} peers={} rts={} role={} drive={} out={} tx={} rx={} rly={} sec_auth={} sec_rpl={} sec_kc={}",
+                            "board={} build={} flav={} feats={} id={} ep={} kenc={} fault={} radio_ok={} peers={} rts={} role={} drive={} out={} tx={} rx={} rly={} sec_auth={} sec_rpl={} sec_kc={}",
                             self.board_name,
                             BUILD_COMMIT,
                             BUILD_FLAVOUR,
+                            BUILD_FEATURES,
                             nid,
                             self.node.epoch(),
                             self.storage_ok,
                             self.fault_mode.unwrap_or("none"),
+                            self.radio_ready,
                             peers,
                             self.node.active_route_count(now),
                             role_name(self.node.role()),
@@ -4349,8 +4439,29 @@ impl<
                         }
                     }
                     "beacon" => {
-                        self.queue_beacon(now);
-                        let _ = write!(reply_buf, "ok beacon_queued");
+                        if self.queue_beacon(now) {
+                            let _ = write!(reply_buf, "ok beacon_queued");
+                        } else {
+                            let _ = write!(reply_buf, "err beacon_refused");
+                        }
+                    }
+                    "unpair" => {
+                        // KA-30: Allow the already-bonded authorized companion to cleanly release
+                        // the bond without requiring a full KENC wipe.
+                        let saved = !self.storage_ok
+                            || self
+                                .storage
+                                .write(COMPANION_CLIENT_STORAGE_KEY, &[])
+                                .is_ok();
+                        if saved {
+                            unpair_after_reply = true;
+                            self.pair_sas = None;
+                            self.pairing_requested_ms = 0;
+                            self.display_dirty = true;
+                            let _ = write!(reply_buf, "ok unpaired");
+                        } else {
+                            let _ = write!(reply_buf, "err unpair_persist_failed");
+                        }
                     }
                     "peers" => {
                         let mut n_written = 0usize;
@@ -4454,7 +4565,9 @@ impl<
                         }
                     }
                     "region" => {
-                        if let Some(prof) = RegionProfile::from_name(arg) {
+                        if self.fault_mode.is_some() {
+                            let _ = write!(reply_buf, "err fault_mode");
+                        } else if let Some(prof) = RegionProfile::from_name(arg) {
                             let mut new_cfg = self.lora_cfg;
                             new_cfg.frequency_hz = prof.frequency_hz;
                             new_cfg.bandwidth_khz = prof.bandwidth_khz;
@@ -4463,33 +4576,49 @@ impl<
                             // Addendum 1 §1.3 / KA-55: Never apply a regulatory TX power cap;
                             // operating TX power is the operator's responsibility (hardware PA
                             // drive protection is enforced separately in `set_tx_power_dbm`).
-                            if !self.radio_ready || self.radio.configure(&new_cfg).is_ok() {
-                                self.lora_cfg = new_cfg;
-                                self.region = prof;
-                                self.node.set_lora_airtime_params(LoRaAirtimeParams {
-                                    sf: new_cfg.spreading_factor,
-                                    bw_khz: new_cfg.bandwidth_khz,
-                                    cr_denom: new_cfg.coding_rate_denom,
-                                    preamble_syms: new_cfg.preamble_syms,
-                                });
-                                self.node
-                                    .set_duty_cycle_limit(prof.max_hourly_duty_permille);
-                                if self.storage_ok {
-                                    let _ = self
+                            // KC-64: ALWAYS attempt `radio.configure` on LoRa boards (even if
+                            // `radio_ready` was previously `false`) so recovery actually touches
+                            // the hardware!
+                            let radio_ok = self.ble_only || self.radio.configure(&new_cfg).is_ok();
+                            if radio_ok {
+                                // KC-62: Persist region BEFORE reporting `ok`! If persistence
+                                // fails on a persistent store, roll back radio & return error.
+                                let persist_ok = !self.storage_ok
+                                    || self
                                         .storage
-                                        .write(REGION_STORAGE_KEY, &[region_id_to_u8(prof.id)]);
+                                        .write(REGION_STORAGE_KEY, &[region_id_to_u8(prof.id)])
+                                        .is_ok();
+                                if !persist_ok {
+                                    if !self.ble_only {
+                                        let _ = self.radio.configure(&self.lora_cfg);
+                                    }
+                                    let _ = write!(reply_buf, "err region_persist_failed");
+                                } else {
+                                    self.lora_cfg = new_cfg;
+                                    self.region = prof;
+                                    if !self.ble_only {
+                                        self.radio_ready = true;
+                                    }
+                                    self.node.set_lora_airtime_params(LoRaAirtimeParams {
+                                        sf: new_cfg.spreading_factor,
+                                        bw_khz: new_cfg.bandwidth_khz,
+                                        cr_denom: new_cfg.coding_rate_denom,
+                                        preamble_syms: new_cfg.preamble_syms,
+                                    });
+                                    self.node
+                                        .set_duty_cycle_limit(prof.max_hourly_duty_permille);
+                                    self.display_dirty = true;
+                                    let _ = write!(
+                                        reply_buf,
+                                        "ok region={} freq={} bw={} sf={} duty_pm={} dwell_ms={}",
+                                        prof.code,
+                                        prof.frequency_hz,
+                                        prof.bandwidth_khz as u32,
+                                        prof.spreading_factor,
+                                        prof.max_hourly_duty_permille,
+                                        prof.max_dwell_ms
+                                    );
                                 }
-                                self.display_dirty = true;
-                                let _ = write!(
-                                    reply_buf,
-                                    "ok region={} freq={} bw={} sf={} duty_pm={} dwell_ms={}",
-                                    prof.code,
-                                    prof.frequency_hz,
-                                    prof.bandwidth_khz as u32,
-                                    prof.spreading_factor,
-                                    prof.max_hourly_duty_permille,
-                                    prof.max_dwell_ms
-                                );
                             } else {
                                 self.radio_ready = false;
                                 self.display_dirty = true;
@@ -4552,6 +4681,9 @@ impl<
                     Err(e) => {
                         let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR {}", e);
                     }
+                }
+                if unpair_after_reply {
+                    self.companion.unpair_bonded_client();
                 }
             }
             CompanionReply::Error(reason) => {

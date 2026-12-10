@@ -679,8 +679,11 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     let held = t0.elapsed().as_millis();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
-                    } else if held >= 35 && app.has_pending_companion_pairing() {
+                    } else if held >= 400 && app.has_pending_companion_pairing() {
+                        // KA-30: Deliberate hold (>= 400 ms) approves pairing; short tap rejects.
                         let _ = app.confirm_companion_pairing(false);
+                    } else if held >= 35 && app.has_pending_companion_pairing() {
+                        let _ = app.reject_companion_pairing();
                     } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {
@@ -904,8 +907,6 @@ async fn kestrel_main(hw: BoardPeripherals) {
                                     }
                                     compose_len = 0;
                                     app.set_compose_text(&[]);
-                                } else if app.has_pending_companion_pairing() {
-                                    let _ = app.confirm_companion_pairing(false);
                                 } else if app.selected_peer().is_some() {
                                     app.initiate_selected_dm();
                                 } else {
@@ -1004,9 +1005,6 @@ async fn kestrel_main(hw: BoardPeripherals) {
                                                         }
                                                         compose_len = 0;
                                                         app.set_compose_text(&[]);
-                                                    } else if app.has_pending_companion_pairing() {
-                                                        let _ =
-                                                            app.confirm_companion_pairing(false);
                                                     } else if app.selected_peer().is_some() {
                                                         app.initiate_selected_dm();
                                                     } else {
@@ -1039,17 +1037,20 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
                         last_tb_press = Instant::now();
+                    } else if held >= 400 && app.has_pending_companion_pairing() {
+                        // KA-30: Deliberate trackball center hold (>= 400 ms) approves pairing.
+                        let _ = app.confirm_companion_pairing(false);
+                        last_tb_press = Instant::now();
+                    } else if held >= 25 && app.has_pending_companion_pairing() {
+                        let _ = app.reject_companion_pairing();
+                        last_tb_press = Instant::now();
                     } else if held >= 25 && last_tb_press.elapsed().as_millis() >= 250 {
                         last_tb_press = Instant::now();
-                        if app.has_pending_companion_pairing() {
-                            let _ = app.confirm_companion_pairing(false);
-                        } else {
-                            match app.ui_page() {
-                                2 if app.selected_peer().is_some() => app.initiate_selected_dm(),
-                                3 => app.toggle_gw_bridge(),
-                                4 => app.toggle_ui_theme(),
-                                _ => app.trigger_beacon(),
-                            }
+                        match app.ui_page() {
+                            2 if app.selected_peer().is_some() => app.initiate_selected_dm(),
+                            3 => app.toggle_gw_bridge(),
+                            4 => app.toggle_ui_theme(),
+                            _ => app.trigger_beacon(),
                         }
                     }
                 }
@@ -1217,8 +1218,11 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     let held = t0.elapsed().as_millis();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
-                    } else if held >= 35 && app.has_pending_companion_pairing() {
+                    } else if held >= 400 && app.has_pending_companion_pairing() {
+                        // KA-30: Deliberate hold (>= 400 ms) approves pairing; short tap rejects.
                         let _ = app.confirm_companion_pairing(false);
+                    } else if held >= 35 && app.has_pending_companion_pairing() {
+                        let _ = app.reject_companion_pairing();
                     } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {
@@ -1398,8 +1402,11 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     let held = t0.elapsed().as_millis();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
-                    } else if held >= 35 && app.has_pending_companion_pairing() {
+                    } else if held >= 400 && app.has_pending_companion_pairing() {
+                        // KA-30: Deliberate hold (>= 400 ms) approves pairing; short tap rejects.
                         let _ = app.confirm_companion_pairing(false);
+                    } else if held >= 35 && app.has_pending_companion_pairing() {
+                        let _ = app.reject_companion_pairing();
                     } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {
@@ -1592,8 +1599,11 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     let held = t0.elapsed().as_millis();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
-                    } else if held >= 35 && app.has_pending_companion_pairing() {
+                    } else if held >= 400 && app.has_pending_companion_pairing() {
+                        // KA-30: Deliberate hold (>= 400 ms) approves pairing; short tap rejects.
                         let _ = app.confirm_companion_pairing(false);
+                    } else if held >= 35 && app.has_pending_companion_pairing() {
+                        let _ = app.reject_companion_pairing();
                     } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {

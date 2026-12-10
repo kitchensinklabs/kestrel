@@ -619,6 +619,7 @@ fn run_event_loop<L: StatusLed>(
         const BRIGHTNESS_STEPS: [(u8, u8); 3] = [(100, 0xFF), (55, 0x8C), (20, 0x34)];
         let mut brightness_idx: usize = 0;
         let mut touch_was_down = false;
+        let mut fault_touch_down_since_ms: Option<u64> = None;
         let mut last_poll_ms: u64 = 0;
         let mut last_touch_poll_ms: u64 = 0;
         let mut last_touch_action_ms: u64 = 0;
@@ -681,6 +682,20 @@ fn run_event_loop<L: StatusLed>(
             if has_gt9895_0x5d && now.saturating_sub(last_touch_poll_ms) >= touch_poll_interval {
                 last_touch_poll_ms = now;
                 if let Some((tx, ty)) = app_ref.bus_mut().xl9535.poll_gt9895_touch() {
+                    // KC-10 (`KA-56`): On ESP32-P4, holding anywhere on the AMOLED touchscreen
+                    // continuously for >= 5 s while in FAULT mode triggers KENC factory reset.
+                    if app_ref.is_fault_mode() {
+                        match fault_touch_down_since_ms {
+                            None => fault_touch_down_since_ms = Some(now),
+                            Some(t0) if now.saturating_sub(t0) >= 5_000 => {
+                                fault_touch_down_since_ms = None;
+                                let _ = app_ref.trigger_factory_reset_recovery();
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        fault_touch_down_since_ms = None;
+                    }
                     let debounce_ms = if kb_open { 65 } else { 260 };
                     if !touch_was_down && now.saturating_sub(last_touch_action_ms) >= debounce_ms {
                         last_touch_action_ms = now;
@@ -688,7 +703,13 @@ fn run_event_loop<L: StatusLed>(
                             display::hit_test_touch(tx, ty, app_ref.ui_page(), kb_open, kb_layer)
                         {
                             match action {
-                                display::TouchAction::Beacon => app_ref.trigger_beacon(),
+                                display::TouchAction::Beacon => {
+                                    if app_ref.has_pending_companion_pairing() {
+                                        let _ = app_ref.reject_companion_pairing();
+                                    } else {
+                                        app_ref.trigger_beacon();
+                                    }
+                                }
                                 display::TouchAction::ActionButton => {
                                     app_ref.trigger_action_button(
                                         "P4 AMOLED touch ping!",
@@ -896,6 +917,7 @@ fn run_event_loop<L: StatusLed>(
                         }
                     }
                     bksp_held_since_ms = None;
+                    fault_touch_down_since_ms = None;
                     touch_was_down = false;
                 }
             }

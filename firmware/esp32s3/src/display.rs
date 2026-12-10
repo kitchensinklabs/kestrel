@@ -1037,10 +1037,12 @@ pub mod tft {
             // Top Header Bar (`y=0..24`)
             c.fill_rect(0, 0, WIDTH, 23, p.header);
             c.fill_rect(0, 23, WIDTH, 2, p.cyan);
+            let mut pair_hdr = LineBuf::<20>::new();
             let hdr_title = if let Some(fault) = s.fault_reason {
                 fault
             } else if s.pending_pairing {
-                "PAIR PENDING (CLK)"
+                let _ = write!(pair_hdr, "PAIR {:06} HOLD", s.pair_sas.unwrap_or(0));
+                pair_hdr.as_str()
             } else {
                 match s.ui_page {
                     1 => "KESTREL // CHAT",
@@ -1589,7 +1591,13 @@ pub mod tft {
                 draw_text_2x(c, 14, 110, l4.as_str(), 24, p.cyan, p.card);
 
                 let mut l5 = LineBuf::<25>::new();
-                if let Some(sas) = s.last_sas {
+                if s.fault_reason.is_some() {
+                    let _ = write!(l5, "HOLD CLK 5S TO WIPE");
+                    draw_text_2x(c, 14, 130, l5.as_str(), 24, p.red, p.card);
+                } else if s.pending_pairing {
+                    let _ = write!(l5, "PAIR SAS:{:06} HOLD", s.pair_sas.unwrap_or(0));
+                    draw_text_2x(c, 14, 130, l5.as_str(), 24, p.amber, p.card);
+                } else if let Some(sas) = s.last_sas {
                     let _ = write!(l5, "SAS:{:06}  {}dBm", sas, s.last_rssi);
                     draw_text_2x(c, 14, 130, l5.as_str(), 24, p.amber, p.card);
                 } else {

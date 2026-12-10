@@ -3,6 +3,7 @@
 //! Build-time provenance metadata (`KA-56`): embeds git short commit (with `-dirty` suffix),
 //! build flavour (`prod` vs `bench-dev`), and compiled Cargo feature list into `kestrel-bench-app`.
 
+use std::path::Path;
 use std::process::Command;
 
 fn git_stdout(args: &[&str]) -> Option<String> {
@@ -14,10 +15,36 @@ fn git_stdout(args: &[&str]) -> Option<String> {
     Some(s.trim().to_string())
 }
 
+fn emit_rerun_tree(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name == "target" || name == ".git" {
+                    continue;
+                }
+            }
+            emit_rerun_tree(&path);
+        } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            if ext == "rs" || ext == "toml" {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
+        }
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=KESTREL_BUILD_COMMIT");
     println!("cargo:rerun-if-changed=../../.git/HEAD");
     println!("cargo:rerun-if-changed=../../.git/index");
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    // KC-65: Watch tracked source trees so any edited `.rs`/`.toml` file forces `build.rs`
+    // to recompute the `-dirty` suffix immediately without requiring `git add` or `git commit`.
+    emit_rerun_tree(Path::new("src"));
+    emit_rerun_tree(Path::new("../../crates"));
 
     let commit = std::env::var("KESTREL_BUILD_COMMIT")
         .ok()
@@ -26,7 +53,10 @@ fn main() {
             let short = git_stdout(&["rev-parse", "--short=7", "HEAD"])
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "unknown".to_string());
-            let dirty = git_stdout(&["status", "--porcelain"]).is_some_and(|s| !s.is_empty());
+            // KC-65: Check tracked files only (`--untracked-files=no`) so untracked files never
+            // cause a clean checkout to report `-dirty`.
+            let dirty = git_stdout(&["status", "--porcelain", "--untracked-files=no"])
+                .is_some_and(|s| !s.is_empty());
             if dirty && short != "unknown" {
                 format!("{short}-dirty")
             } else {
