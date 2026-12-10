@@ -229,23 +229,34 @@ impl<'a> Rle16B64Encoder<'a> {
 }
 
 // ---------------------------------------------------------------------------
-// LilyGO T3-S3 V1.x: 128x64 SSD1306 I2C OLED (SDA=GPIO18, SCL=GPIO17, 0x3C)
+// 128x64 I2C OLED (SSD1306 on T3-S3/XIAO-S3; SH1107 1.3" on Station G2)
 // ---------------------------------------------------------------------------
-#[cfg(any(feature = "t3s3", feature = "xiao-s3"))]
+#[cfg(any(feature = "t3s3", feature = "xiao-s3", feature = "station-g2"))]
 pub mod oled {
     use super::*;
     use esp_hal::{i2c::master::I2c, Blocking};
     use kestrel_bench_app::DisplaySink;
 
-    const SSD1306_ADDR: u8 = 0x3C;
+    const OLED_ADDR: u8 = 0x3C;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum OledController {
+        #[cfg(any(feature = "t3s3", feature = "xiao-s3"))]
+        Ssd1306,
+        #[cfg(feature = "station-g2")]
+        Sh1107,
+    }
 
     pub struct Ssd1306Oled<'d> {
         i2c: I2c<'d, Blocking>,
         fb: [u8; 1024],
         present: bool,
+        controller: OledController,
+        status_byte: u8,
     }
 
     impl<'d> Ssd1306Oled<'d> {
+        #[cfg(any(feature = "t3s3", feature = "xiao-s3"))]
         pub fn init(mut i2c: I2c<'d, Blocking>) -> Self {
             const INIT_CMDS: &[u8] = &[
                 0xAE, // Display OFF
@@ -266,9 +277,11 @@ pub mod oled {
                 0xA6, // Normal display
                 0xAF, // Display ON
             ];
+            let mut st = [0u8; 1];
+            let _ = i2c.read(OLED_ADDR, &mut st);
             let mut present = true;
             for &cmd in INIT_CMDS {
-                if i2c.write(SSD1306_ADDR, &[0x00, cmd]).is_err() {
+                if i2c.write(OLED_ADDR, &[0x00, cmd]).is_err() {
                     present = false;
                     break;
                 }
@@ -277,9 +290,62 @@ pub mod oled {
                 i2c,
                 fb: [0u8; 1024],
                 present,
+                controller: OledController::Ssd1306,
+                status_byte: st[0],
             };
             oled.flush();
             oled
+        }
+
+        /// Initialize a 1.3" 128x64 SH1107 monochrome OLED over I2C (`0x3C`, page addressing).
+        #[cfg(feature = "station-g2")]
+        pub fn init_sh1107(mut i2c: I2c<'d, Blocking>) -> Self {
+            // Sino Wealth SH1107 datasheet init for 128x64 landscape panel (8 pages x 128 cols).
+            const INIT_CMDS: &[u8] = &[
+                0xAE, // Display OFF
+                0xDC, 0x00, // Display start line = 0
+                0x81, 0x8F, // Contrast control
+                0x20, // Page addressing mode (SH1107 1-byte command)
+                0xA1, // Segment remap (mirror X for upright Station G2 panel)
+                0xC8, // COM output scan direction (flipped Y for upright Station G2 panel)
+                0xA8, 0x3F, // Multiplex ratio = 64 (1/64 duty)
+                0xD3, 0x00, // Display offset = 0
+                0xD5, 0x50, // Display clock divide / oscillator freq
+                0xD9, 0x22, // Pre-charge period
+                0xDB, 0x35, // VCOMH deselect level
+                0xAD, 0x81, // Built-in DC-DC ON
+                0xA4, // Resume RAM content
+                0xA6, // Normal display (non-inverted)
+                0xAF, // Display ON
+            ];
+            let mut st = [0u8; 1];
+            let _ = i2c.read(OLED_ADDR, &mut st);
+            let mut present = true;
+            for &cmd in INIT_CMDS {
+                if i2c.write(OLED_ADDR, &[0x00, cmd]).is_err() {
+                    present = false;
+                    break;
+                }
+            }
+            let mut oled = Self {
+                i2c,
+                fb: [0u8; 1024],
+                present,
+                controller: OledController::Sh1107,
+                status_byte: st[0],
+            };
+            oled.flush();
+            oled
+        }
+
+        #[cfg(feature = "station-g2")]
+        pub fn is_present(&self) -> bool {
+            self.present
+        }
+
+        #[cfg(feature = "station-g2")]
+        pub fn status_byte(&self) -> u8 {
+            self.status_byte
         }
 
         fn draw_str_page(&mut self, page: usize, x0: usize, text: &str, invert: bool) {
@@ -317,17 +383,41 @@ pub mod oled {
             if !self.present {
                 return;
             }
-            let _ = self.i2c.write(SSD1306_ADDR, &[0x00, 0x21, 0x00, 0x7F]);
-            let _ = self.i2c.write(SSD1306_ADDR, &[0x00, 0x22, 0x00, 0x07]);
             let mut pkt = [0u8; 17];
             pkt[0] = 0x40;
-            let mut offset = 0usize;
-            while offset < 1024 {
-                if let Some(chunk) = self.fb.get(offset..offset + 16) {
-                    pkt[1..17].copy_from_slice(chunk);
-                    let _ = self.i2c.write(SSD1306_ADDR, &pkt);
+            match self.controller {
+                #[cfg(any(feature = "t3s3", feature = "xiao-s3"))]
+                OledController::Ssd1306 => {
+                    let _ = self.i2c.write(OLED_ADDR, &[0x00, 0x21, 0x00, 0x7F]);
+                    let _ = self.i2c.write(OLED_ADDR, &[0x00, 0x22, 0x00, 0x07]);
+                    let mut offset = 0usize;
+                    while offset < 1024 {
+                        if let Some(chunk) = self.fb.get(offset..offset + 16) {
+                            pkt[1..17].copy_from_slice(chunk);
+                            let _ = self.i2c.write(OLED_ADDR, &pkt);
+                        }
+                        offset += 16;
+                    }
                 }
-                offset += 16;
+                #[cfg(feature = "station-g2")]
+                OledController::Sh1107 => {
+                    // Page-addressing flush: 8 pages x 128 columns (SH1107 native mode).
+                    for page in 0..8usize {
+                        let _ = self
+                            .i2c
+                            .write(OLED_ADDR, &[0x00, 0xB0 | (page as u8), 0x00, 0x10]);
+                        let page_base = page * 128;
+                        let mut col = 0usize;
+                        while col < 128 {
+                            if let Some(chunk) = self.fb.get(page_base + col..page_base + col + 16)
+                            {
+                                pkt[1..17].copy_from_slice(chunk);
+                                let _ = self.i2c.write(OLED_ADDR, &pkt);
+                            }
+                            col += 16;
+                        }
+                    }
+                }
             }
         }
     }
@@ -492,11 +582,20 @@ pub mod oled {
         }
 
         fn dump_diagnostics(&mut self, include_fb: bool, emit: &mut dyn FnMut(&str)) {
-            let mut info = LineBuf::<96>::new();
+            let mut info = LineBuf::<112>::new();
+            #[cfg(feature = "station-g2")]
+            let (board_s, panel_s) = ("station-g2", "SH1107_128x64");
+            #[cfg(feature = "xiao-s3")]
+            let (board_s, panel_s) = ("xiao-s3", "SSD1306_128x64");
+            #[cfg(all(
+                feature = "t3s3",
+                not(any(feature = "xiao-s3", feature = "station-g2"))
+            ))]
+            let (board_s, panel_s) = ("t3-s3", "SSD1306_128x64");
             let _ = writeln!(
                 info,
-                "[KESTREL DISP_STAT] board=t3-s3 panel=SSD1306_128x64 present={}",
-                self.present
+                "[KESTREL DISP_STAT] board={} panel={} present={} status=0x{:02x}",
+                board_s, panel_s, self.present, self.status_byte
             );
             emit(info.as_str());
             if !include_fb || !self.present {
@@ -524,7 +623,12 @@ pub mod oled {
 // ---------------------------------------------------------------------------
 #[cfg(all(
     feature = "tdeck",
-    not(any(feature = "t3s3", feature = "xiao-s3", feature = "t5s3-pro"))
+    not(any(
+        feature = "t3s3",
+        feature = "xiao-s3",
+        feature = "t5s3-pro",
+        feature = "station-g2"
+    ))
 ))]
 pub mod tft {
     use super::*;

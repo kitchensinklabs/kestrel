@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 //! Zero-dependency `#![no_std]` `#![forbid(unsafe_code)]` SSD1681 monochrome E-Paper driver
-//! for **LilyGO T-Echo** (`200×200`, GDEH0154D67) and **LilyGO T-Echo Lite** (`176×192`, GDEM0122T61).
+//! for **LilyGO T-Echo** (`200×200`, GDEH0154D67) and **LilyGO T-Echo Lite** (`192×176`, GDEM0122T61).
 //!
 //! Renders Kestrel's 5-page UI (`DASH`, `CHAT`, `PEER`, `GW`, `RF`) with crisp Light (paper-white)
 //! and Dark (inverted) themes, throttled full refresh, and lossless `fb_snap` (`RLE16_B64`) output.
@@ -22,9 +22,9 @@ pub const WIDTH: usize = 200;
 pub const HEIGHT: usize = 200;
 
 #[cfg(feature = "techo-lite")]
-pub const WIDTH: usize = 176;
+pub const WIDTH: usize = 192;
 #[cfg(feature = "techo-lite")]
-pub const HEIGHT: usize = 192;
+pub const HEIGHT: usize = 176;
 
 const ROW_BYTES: usize = WIDTH / 8;
 const FB_BYTES: usize = ROW_BYTES * HEIGHT;
@@ -411,7 +411,8 @@ impl DisplaySink for Ssd1681Epaper<'_> {
                 if s.chat_count == 0 {
                     self.draw_text(4, 52, 1, "NO MESSAGES YET", fg_w, bg_w);
                 } else {
-                    let start = s.chat_count.saturating_sub(5);
+                    let max_msgs = if HEIGHT >= 200 { 5 } else { 4 };
+                    let start = s.chat_count.saturating_sub(max_msgs);
                     for (slot, i) in (start..s.chat_count).enumerate() {
                         if let Some(e) = s.chat_log.get(i) {
                             let y = 44 + slot * 26;
@@ -571,15 +572,15 @@ impl DisplaySink for Ssd1681Epaper<'_> {
                 } else {
                     ""
                 };
-                self.draw_text(4, 122, 1, ma, fg_w, bg_w);
+                self.draw_text(4, 120, 1, ma, fg_w, bg_w);
                 if !mb.is_empty() {
-                    self.draw_text(4, 136, 1, mb, fg_w, bg_w);
+                    self.draw_text(4, 132, 1, mb, fg_w, bg_w);
                 }
 
                 if let Some(sas) = s.last_sas {
                     let mut sl = LineBuf::<24>::new();
                     let _ = write!(sl, "NOISE_IK SAS:{:06}", sas);
-                    self.draw_text(4, 158, 1, sl.as_str(), fg_w, bg_w);
+                    self.draw_text(4, 146, 1, sl.as_str(), fg_w, bg_w);
                 }
             }
         }

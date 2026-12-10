@@ -46,7 +46,16 @@ fn peripheral_adv_name() -> &'static [u8] {
     {
         b"KS-T5S3"
     }
-    #[cfg(not(any(feature = "t3s3", feature = "xiao-s3", feature = "t5s3-pro")))]
+    #[cfg(feature = "station-g2")]
+    {
+        b"KS-STG2"
+    }
+    #[cfg(not(any(
+        feature = "t3s3",
+        feature = "xiao-s3",
+        feature = "t5s3-pro",
+        feature = "station-g2"
+    )))]
     {
         b"KS-TDECK"
     }

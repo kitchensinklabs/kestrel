@@ -13,15 +13,16 @@ Pure Rust `#![no_std]` hardware bench firmware built directly on `kestrel-core`,
   - `--features tdeck` — **LilyGO T-Deck** (SX1262 + 320×240 ST7789V IPS TFT on shared SPI2 + I2C Keyboard `0x55` live Mode A group composer + Trackball + BLE 5.0 Piconet)
   - `--features xiao-s3` — **Seeed Studio XIAO ESP32-S3 + Expansion Board + Wio-SX1262** (SX1262 with external RF switch `GPIO38` + 128×64 SSD1306 I2C OLED `SDA=5, SCL=6` + UserBtn `GPIO2` + Active-Low LED `GPIO21` + BLE 5.0 Piconet)
   - `--features t5s3-pro` — **LilyGO T5-S3 4.7" E-Paper Pro** (PCA9535 `0x20` I/O expander + TPS65185 `0x68` HV PMIC + hardware `LCD_CAM` `I8080` 8-bit parallel `ED047TC1` `960×540` E-Paper + SX1262 + BLE 5.0 Piconet)
+  - `--features station-g2` — **B&Q Consulting Station G2** (SX1262 + external 35 dBm P1dB high-power PA / ultra-low-NF LNA via DIO2, safe `+2 dBm` SX1262 startup drive / `<= +14 dBm` CLI cap, 1.3" SH1107 128×64 I2C OLED `SDA=5, SCL=6` @ `0x3C`, external GPS UART1 `RX=7, TX=15` @ 9600 feeding `kestrel-geotz`, UserBtn `GPIO38`, BLE 5.0 Piconet)
 - `esp32p4/` — Bare-metal RISC-V (`riscv32imafc-unknown-none-elf`) firmware for **LilyGO T-Display-P4 V1** (XL9535 I2C GPIO expander + SX1262 + 32 MB HEX PSRAM @ 125 MHz + 2-lane 1000 Mbps Non-Burst **MIPI-DSI RM69A10 `568×1232` AMOLED** double-buffered VDMA dashboard + **GT9895 capacitive touch** `0x5D` buttons + interactive `BLE` rescan pill + UART0 console).
 - `nrf52840/` — Bare-metal ARM Cortex-M4F (`thumbv7em-none-eabihf`) Embassy firmware with **native BLE 5.0 `KS-BLE-1` piconet (`nrf-sdc 0.4` + `nrf-mpsl 0.4` + `trouble-host 0.8`)**, USB-CDC ACM + MPSL-timeslot-safe KENC NVMC flash + non-blocking SSD1681 E-Paper + L76K GPS NMEA -> `kestrel-geotz` (add `--features ble-peripheral` to run as a 4-slot concurrent `KS-BLE-1` GATT Peripheral hub instead of Central):
   - `--features techo` — **LilyGO T-Echo v1** (SX1262 + 200×200 SSD1681 E-Paper + frontlight `P1.11` + L76K GPS + capacitive touch + user button + RGB LED + BLE 5.0 `KS-BLE-1`)
-  - `--features techo-lite` — **LilyGO T-Echo Lite** (`RT9080_EN=P0.30` + AcSiP S62F SX1262 Mode A `VC1=P0.27/VC2=P1.01` + 176×192 SSD1681 E-Paper + user button + LEDs + BLE 5.0 `KS-BLE-1`)
+  - `--features techo-lite` — **LilyGO T-Echo Lite** (`RT9080_EN=P0.30` + AcSiP S62F SX1262 Mode A `VC1=P0.27/VC2=P1.01` + 192×176 GDEM0122T61 SSD1681 E-Paper + user button + LEDs + BLE 5.0 `KS-BLE-1`)
   - `--features dongle` / `--features dongle-nordic` — **Standalone Kestrel nRF52840 USB Dongle** (Nordic PCA10059 pinout: `LED1=P0.06`, RGB `R=P0.08/G=P1.09/B=P1.12`, `SW1=P1.06`, USB-CDC Kestrel Console + Companion CLI + KENC NVMC flash + native BLE 5.0 `KS-BLE-1` Central or 4-slot Peripheral hub; `dongle` uses Adafruit `0x00026000` layout, `dongle-nordic` uses Nordic PCA10059 Open USB Bootloader `0x00001000` layout)
 
 ## Building & Flashing
 
-### ESP32-S3 (LilyGO T-Deck, T3-S3, T5-S3 E-Paper Pro & Seeed XIAO ESP32-S3)
+### ESP32-S3 (LilyGO T-Deck, T3-S3, T5-S3 E-Paper Pro, Seeed XIAO ESP32-S3 & B&Q Station G2)
 
 Requires the Espressif Xtensa Rust toolchain (`espup install --targets esp32s3`) and `espflash`:
 
@@ -44,11 +45,15 @@ espflash flash --chip esp32s3 target/xtensa-esp32s3-none-elf/release/kestrel-fw-
 # LilyGO T5-S3 4.7" E-Paper Pro (RouterBackbone + ED047TC1 960x540 Parallel E-Paper + PCA9535 + TPS65185)
 cargo +esp build --release --no-default-features --features t5s3-pro
 espflash flash --chip esp32s3 target/xtensa-esp32s3-none-elf/release/kestrel-fw-esp32s3
+
+# B&Q Consulting Station G2 (RouterBackbone + SX1262/PA/LNA + 1.3" SH1107 OLED + GPS UART1 + BLE 5.0)
+cargo +esp build --release --no-default-features --features station-g2
+espflash flash --chip esp32s3 target/xtensa-esp32s3-none-elf/release/kestrel-fw-esp32s3
 ```
 
 ### nRF52840 (LilyGO T-Echo v1, T-Echo Lite & Standalone nRF52840 USB Dongle)
 
-Uses standard stable Rust with `rustup target add thumbv7em-none-eabihf` and our zero-dependency Serial DFU / UF2 tool (`tools/nrf52_dfu.py`). All three boards include native BLE 5.0 `KS-BLE-1` (`nrf-sdc` + `trouble-host`); append `,ble-peripheral` to run as a 4-slot concurrent BLE piconet Peripheral hub instead of Central:
+Uses standard stable Rust with `rustup target add thumbv7em-none-eabihf` and our zero-dependency Serial DFU / UF2 tool (`tools/nrf52_dfu.py`). All three boards include native BLE 5.0 `KS-BLE-1` (`nrf-sdc` + `trouble-host`) and interactive USB-CDC `dfu` / `dfu_serial` commands to flush KENC flash and reboot cleanly into the bootloader (builds with `dev-1200-dfu` / `bench-dev` also support 1200-baud auto-DFU); append `,ble-peripheral` to run as a 4-slot concurrent BLE piconet Peripheral hub instead of Central:
 
 ```bash
 cd firmware/nrf52840
@@ -60,7 +65,7 @@ python3 ../../tools/nrf52_dfu.py --port /dev/ttyACM* /tmp/techo.bin
 # Or generate a drag-and-drop UF2 for the TECHOBOOT USB drive:
 python3 ../../tools/nrf52_dfu.py --uf2 /tmp/kestrel-techo.uf2 /tmp/techo.bin
 
-# LilyGO T-Echo Lite (176x192 SSD1681 E-Paper + AcSiP S62F SX1262 + BLE 5.0)
+# LilyGO T-Echo Lite (192x176 GDEM0122T61 SSD1681 E-Paper + AcSiP S62F SX1262 + BLE 5.0)
 cargo build --release --no-default-features --features techo-lite
 objcopy -O binary target/thumbv7em-none-eabihf/release/kestrel-fw-nrf52840 /tmp/techo-lite.bin
 python3 ../../tools/nrf52_dfu.py --port /dev/ttyACM* /tmp/techo-lite.bin

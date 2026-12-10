@@ -1988,6 +1988,22 @@ impl<
         self.set_last_msg("KS-BLE-1 Piconet");
     }
 
+    /// Set the SX126x TX output power in dBm (clamped to `-9..=14` dBm) and reconfigure the radio.
+    ///
+    /// Used by boards with external high-gain RF power amplifiers (such as Station G2, +18.5 dB PA)
+    /// to start at a safe low SX1262 drive level that avoids overdriving the PA or browning out 5 V USB.
+    pub fn set_tx_power_dbm(&mut self, dbm: i8) -> bool {
+        self.lora_cfg.tx_power_dbm = dbm.clamp(-9, 14);
+        self.display_dirty = true;
+        self.radio.configure(&self.lora_cfg).is_ok()
+    }
+
+    /// Emit a single diagnostic line to the board's serial console.
+    pub fn log_line(&mut self, line: &str) {
+        self.console.write_str(line);
+        self.console.write_str("\r\n");
+    }
+
     /// Return `true` when at least one BLE piconet peer is currently connected.
     #[must_use]
     pub fn is_ble_connected(&self) -> bool {

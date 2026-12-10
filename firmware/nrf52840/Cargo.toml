@@ -14,7 +14,7 @@ techo-lite = []
 dongle = []
 dongle-nordic = ["dongle"]
 ble-peripheral = []
-bench-dev = ["kestrel-bench-app/insecure-bench-group", "kestrel-bench-app/debug-plaintext-cli"]
+bench-dev = ["kestrel-bench-app/insecure-bench-group", "kestrel-bench-app/debug-plaintext-cli", "dev-1200-dfu"]
 dev-1200-dfu = []
 
 [dependencies]

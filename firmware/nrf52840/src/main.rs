@@ -10,7 +10,7 @@
 //!   RGB LED `G=P1.01, R=P1.03, B=P1.14`, PowerEn `P0.12/P0.13`, BLE 5.0 `KS-BLE-1`).
 //! - `--features techo-lite`: **LilyGO T-Echo Lite** (RT9080_EN `P0.30`, SX1262 S62F
 //!   `SCK=P0.13, MOSI=P0.15, MISO=P0.17, CS=P0.11, RST=P0.07, BUSY=P0.14, DIO1=P1.08`,
-//!   AcSiP Mode A external RF switch `VC1=P0.27, VC2=P1.01`, SSD1681 176x192 E-Paper
+//!   AcSiP Mode A external RF switch `VC1=P0.27, VC2=P1.01`, SSD1681 192x176 E-Paper
 //!   `SCK=P0.19, MOSI=P0.20, CS=P0.22, DC=P0.21, RST=P0.28, BUSY=P0.03, BS1=P1.12`,
 //!   Boot/UserBtn `P0.24`, LEDs `P1.07/P1.05/P1.14`, optional L76K GPS header, BLE 5.0).
 //! - `--features dongle` / `--features dongle-nordic`: **Standalone Kestrel nRF52840 USB Dongle**
@@ -34,7 +34,6 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
 use embassy_nrf::gpio::{Input, Level, Output, OutputDrive, Pull};
-#[cfg(feature = "dev-1200-dfu")]
 use embassy_nrf::pac;
 use embassy_nrf::rng::Rng;
 #[cfg(not(feature = "dongle"))]
@@ -67,7 +66,8 @@ use kestrel_hal::{CryptoRng, MonotonicClock, RadioError, RngError, StorageError}
 use kestrel_radio_sx126x::TcxoVoltage;
 use kestrel_radio_sx126x::{Sx126xBus, Sx126xHardwareConfig, Sx126xVariant};
 use nrf_mpsl::{
-    raw as mpsl_raw, Flash as MpslFlash, MultiprotocolServiceLayer, Peripherals as MpslPeripherals,
+    raw as mpsl_raw, Flash as MpslFlash, Hfclk, MultiprotocolServiceLayer,
+    Peripherals as MpslPeripherals, SessionMem,
 };
 use nrf_sdc::{self as sdc, Peripherals as SdcPeripherals, SoftdeviceController};
 use panic_halt as _;
@@ -101,14 +101,34 @@ const KENC_SLOT_B_OFFSET: u32 = KENC_BASE_OFFSET + SECTOR_SIZE as u32;
 const KENC_DEK_OFFSET: u32 = KENC_BASE_OFFSET + (SECTOR_SIZE as u32) * 2;
 const KENC_TOTAL_BYTES: usize = SECTOR_SIZE * 3;
 
-#[cfg(feature = "dev-1200-dfu")]
-const DFU_MAGIC_SERIAL_ONLY_RESET: u8 = 0x4E;
+/// Adafruit nRF52 Bootloader GPREGRET magic: enter UF2 mass-storage + USB-CDC serial DFU.
+#[cfg(not(feature = "dongle-nordic"))]
+const DFU_MAGIC_DEFAULT: u8 = 0x57;
+/// Adafruit nRF52 Bootloader GPREGRET magic: enter USB-CDC serial-only DFU (`adafruit-nrfutil`).
+#[cfg(not(feature = "dongle-nordic"))]
+const DFU_MAGIC_SERIAL_ONLY: u8 = 0x4E;
+/// Nordic Open USB Bootloader GPREGRET magic (`BOOTLOADER_DFU_START`).
+#[cfg(feature = "dongle-nordic")]
+const DFU_MAGIC_DEFAULT: u8 = 0xB1;
+#[cfg(feature = "dongle-nordic")]
+const DFU_MAGIC_SERIAL_ONLY: u8 = 0xB1;
 
-#[cfg(feature = "dev-1200-dfu")]
-fn enter_serial_dfu_bootloader() -> ! {
-    pac::POWER
-        .gpregret()
-        .write(|w| w.set_gpregret(DFU_MAGIC_SERIAL_ONLY_RESET));
+async fn flush_kenc_and_enter_dfu(
+    cdc: &mut CdcAcmClass<'static, UsbDriver<'static, &'static SoftwareVbusDetect>>,
+    magic: u8,
+) -> ! {
+    // Wait up to 400 ms for any pending MPSL timeslot KENC flash write to finish cleanly.
+    for _ in 0..20 {
+        if KENC_DIRTY_MASK.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        Timer::after(Duration::from_millis(20)).await;
+    }
+    let _ = cdc
+        .write_packet(b"\r\n[KESTREL DFU] entering nRF52840 bootloader...\r\n")
+        .await;
+    Timer::after(Duration::from_millis(120)).await;
+    pac::POWER.gpregret().write(|w| w.set_gpregret(magic));
     cortex_m::peripheral::SCB::sys_reset();
 }
 
@@ -447,15 +467,17 @@ async fn usb_cdc_io_task(
 ) {
     let mut rx_buf = [0u8; 64];
     let mut tx_buf = [0u8; 64];
+    let mut cmd_line = [0u8; 24];
     loop {
         cdc.wait_connection().await;
+        let mut cmd_len: usize = 0;
         loop {
-            // Security (KST-10): 1200-baud auto-DFU is disabled by default; require physical
-            // double-tap Reset unless built explicitly with `--features dev-1200-dfu`.
+            // Security (KST-10): silent 1200-baud auto-DFU is enabled only with `dev-1200-dfu`
+            // (included in `bench-dev`). Interactive `dfu` / `dfu_serial` CLI commands over
+            // USB-CDC work on all builds after flushing pending KENC flash writes.
             #[cfg(feature = "dev-1200-dfu")]
             if cdc.line_coding().data_rate() == 1200 {
-                Timer::after(Duration::from_millis(40)).await;
-                enter_serial_dfu_bootloader();
+                flush_kenc_and_enter_dfu(&mut cdc, DFU_MAGIC_DEFAULT).await;
             }
 
             let (tx_n, more_pending) = USB_TX_RING.lock(|r| {
@@ -480,6 +502,24 @@ async fn usb_cdc_io_task(
             .await
             {
                 embassy_futures::select::Either::First(Ok(n)) => {
+                    let mut trigger_dfu: Option<u8> = None;
+                    for &b in &rx_buf[..n] {
+                        if b == b'\r' || b == b'\n' {
+                            let line = &cmd_line[..cmd_len];
+                            if line == b"dfu" || line == b"dfu_uf2" || line == b"bootloader" {
+                                trigger_dfu = Some(DFU_MAGIC_DEFAULT);
+                            } else if line == b"dfu_serial" {
+                                trigger_dfu = Some(DFU_MAGIC_SERIAL_ONLY);
+                            }
+                            cmd_len = 0;
+                        } else if cmd_len < cmd_line.len() {
+                            cmd_line[cmd_len] = b;
+                            cmd_len += 1;
+                        }
+                    }
+                    if let Some(magic) = trigger_dfu {
+                        flush_kenc_and_enter_dfu(&mut cdc, magic).await;
+                    }
                     USB_RX_RING.lock(|r| {
                         let mut ring = r.borrow_mut();
                         for &b in &rx_buf[..n] {
@@ -518,46 +558,99 @@ fn build_sdc(
     sdc_p: SdcPeripherals<'static>,
     rng: &'static mut Rng<'static, embassy_nrf::mode::Async>,
     mpsl: &'static MultiprotocolServiceLayer<'static>,
-) -> SoftdeviceController<'static> {
+) -> Option<SoftdeviceController<'static>> {
+    use core::fmt::Write as _;
+
     #[cfg(feature = "ble-peripheral")]
-    const SDC_MEM_SIZE: usize = 16_384;
+    const SDC_MEM_SIZE: usize = 24_576;
     #[cfg(not(feature = "ble-peripheral"))]
-    const SDC_MEM_SIZE: usize = 8_192;
+    const SDC_MEM_SIZE: usize = 16_384;
 
     static SDC_MEM: StaticCell<sdc::Mem<SDC_MEM_SIZE>> = StaticCell::new();
     let sdc_mem = SDC_MEM.init(sdc::Mem::new());
 
-    let builder = sdc::Builder::new().expect("sdc::Builder::new");
+    let Ok(builder) = sdc::Builder::new() else {
+        console_log("[KESTREL BLE_SDC] err=builder_new\r\n");
+        return None;
+    };
 
     #[cfg(feature = "ble-peripheral")]
-    let builder = builder
-        .support_adv()
-        .support_peripheral()
-        .support_dle_peripheral()
-        .support_phy_update_peripheral()
-        .peripheral_count(ble_piconet::CONNECTIONS_MAX as u8)
-        .expect("sdc peripheral_count")
-        .buffer_cfg(251, 251, 4, 4)
-        .expect("sdc buffer_cfg")
-        .default_tx_power(4)
-        .expect("sdc tx_power");
+    let builder = {
+        let Ok(b) = builder
+            .support_adv()
+            .support_peripheral()
+            .support_dle_peripheral()
+            .support_phy_update_peripheral()
+            .peripheral_count(ble_piconet::CONNECTIONS_MAX as u8)
+        else {
+            console_log("[KESTREL BLE_SDC] err=peripheral_count\r\n");
+            return None;
+        };
+        let Ok(b) = b.buffer_cfg(251, 251, 4, 4) else {
+            console_log("[KESTREL BLE_SDC] err=buffer_cfg\r\n");
+            return None;
+        };
+        let Ok(b) = b.default_tx_power(4) else {
+            console_log("[KESTREL BLE_SDC] err=tx_power\r\n");
+            return None;
+        };
+        b
+    };
 
     #[cfg(not(feature = "ble-peripheral"))]
-    let builder = builder
-        .support_scan()
-        .support_central()
-        .support_dle_central()
-        .support_phy_update_central()
-        .central_count(ble_piconet::CONNECTIONS_MAX as u8)
-        .expect("sdc central_count")
-        .buffer_cfg(251, 251, 4, 4)
-        .expect("sdc buffer_cfg")
-        .default_tx_power(4)
-        .expect("sdc tx_power");
+    let builder = {
+        let Ok(b) = builder
+            .support_scan()
+            .support_central()
+            .support_dle_central()
+            .support_phy_update_central()
+            .central_count(ble_piconet::CONNECTIONS_MAX as u8)
+        else {
+            console_log("[KESTREL BLE_SDC] err=central_count\r\n");
+            return None;
+        };
+        let Ok(b) = b.buffer_cfg(251, 251, 4, 4) else {
+            console_log("[KESTREL BLE_SDC] err=buffer_cfg\r\n");
+            return None;
+        };
+        let Ok(b) = b.default_tx_power(4) else {
+            console_log("[KESTREL BLE_SDC] err=tx_power\r\n");
+            return None;
+        };
+        b
+    };
 
-    builder
-        .build(sdc_p, rng, mpsl, sdc_mem)
-        .expect("sdc::Builder::build")
+    let req_mem = builder.required_memory().unwrap_or(0);
+    match builder.build(sdc_p, rng, mpsl, sdc_mem) {
+        Ok(ctrl) => {
+            let mut msg = heapless::String::<96>::new();
+            let _ = writeln!(
+                msg,
+                "[KESTREL BLE_SDC] ok mem_req={} mem_cap={}",
+                req_mem, SDC_MEM_SIZE
+            );
+            console_log(msg.as_str());
+            Some(ctrl)
+        }
+        Err(_) => {
+            let mut msg = heapless::String::<96>::new();
+            let _ = writeln!(
+                msg,
+                "[KESTREL BLE_SDC] err=build_failed mem_req={} mem_cap={}",
+                req_mem, SDC_MEM_SIZE
+            );
+            console_log(msg.as_str());
+            None
+        }
+    }
+}
+
+async fn run_ble_opt(sdc: Option<SoftdeviceController<'static>>, local_info: PiconetInfoRecord) {
+    if let Some(ctrl) = sdc {
+        ble_piconet::run_ble_piconet(ctrl, local_info, console_log).await;
+    } else {
+        core::future::pending::<()>().await;
+    }
 }
 
 // ---------------- Main Entry ----------------
@@ -565,12 +658,15 @@ fn build_sdc(
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
     let mut cfg = embassy_nrf::config::Config::default();
-    cfg.hfclk_source = embassy_nrf::config::HfclkSource::ExternalXtal;
+    // MPSL owns Priority::P0 (RADIO/TIMER0/RTC0) and P4 (EGU0_SWI0/CLOCK_POWER);
+    // move Embassy time-driver (RTC1) and GPIOTE to P2 so they never collide with MPSL.
+    cfg.gpiote_interrupt_priority = embassy_nrf::interrupt::Priority::P2;
+    cfg.time_interrupt_priority = embassy_nrf::interrupt::Priority::P2;
     cfg.lfclk_source = embassy_nrf::config::LfclkSource::InternalRC;
     cfg.debug = embassy_nrf::config::Debug::NotConfigured;
     let p = embassy_nrf::init(cfg);
 
-    // 1. Initialize Nordic MPSL (Multiproc Service Layer) for BLE 5.0 radio & timeslot flash.
+    // 1. Initialize Nordic MPSL with 1 timeslot session (required for MpslFlash NVMC writes).
     let lfclk_cfg = mpsl_raw::mpsl_clock_lfclk_cfg_t {
         source: mpsl_raw::MPSL_CLOCK_LF_SRC_RC as u8,
         rc_ctiv: 16,
@@ -579,40 +675,24 @@ async fn main(spawner: Spawner) {
         skip_wait_lfclk_started: false,
     };
     let mpsl_p = MpslPeripherals::new(p.RTC0, p.TIMER0, p.TEMP, p.PPI_CH19, p.PPI_CH30, p.PPI_CH31);
+    static MPSL_SESSIONS: StaticCell<SessionMem<1>> = StaticCell::new();
     static MPSL: StaticCell<MultiprotocolServiceLayer<'static>> = StaticCell::new();
-    let mpsl =
-        MPSL.init(MultiprotocolServiceLayer::new(mpsl_p, Irqs, lfclk_cfg).expect("MPSL init"));
+    let mpsl = MPSL.init(
+        MultiprotocolServiceLayer::with_timeslots(
+            mpsl_p,
+            Irqs,
+            lfclk_cfg,
+            MPSL_SESSIONS.init(SessionMem::new()),
+        )
+        .expect("MPSL init"),
+    );
     spawner.spawn(mpsl_task(mpsl).expect("spawn mpsl_task"));
 
-    // 2. Load KENC NVMC flash pages into RAM mirror, then hand NVMC to MPSL timeslot flush task.
-    let mut mpsl_flash = MpslFlash::take(mpsl, p.NVMC);
-    KENC_MIRROR.lock(|m| {
-        let mut mirror = m.borrow_mut();
-        let _ = mpsl_flash.read(KENC_BASE_OFFSET, &mut mirror[..]);
-    });
-    spawner.spawn(kenc_flash_flush_task(mpsl_flash).expect("spawn kenc_flash_flush_task"));
+    // 2. Keep the 64 MHz HFXO crystal running permanently via MPSL so nRF52840 USBD enumerates.
+    let _hfclk = mpsl.request_hfclk().await.expect("MPSL hfclk");
+    let _ = Hfclk::wait().await;
 
-    // 3. Hardware TRNG: seed BenchApp's forward-secret CSPRNG, then hand RNG to nrf-sdc.
-    static SDC_RNG: StaticCell<Rng<'static, embassy_nrf::mode::Async>> = StaticCell::new();
-    let sdc_rng = SDC_RNG.init(Rng::new(p.RNG, Irqs));
-    let mut hw_seed = [0u8; 64];
-    sdc_rng.fill_bytes(&mut hw_seed).await;
-    let app_rng = Blake2sHwCsprng::from_hw_seed(hw_seed);
-    let storage_rng = Blake2sHwCsprng::from_hw_seed({
-        let mut s2 = hw_seed;
-        s2[0] ^= 0x5A;
-        s2[32] ^= 0xA5;
-        s2
-    });
-
-    // 4. Build Nordic SoftDevice Controller (BLE 5.0 Link Layer).
-    let sdc_p = SdcPeripherals::new(
-        p.PPI_CH17, p.PPI_CH18, p.PPI_CH20, p.PPI_CH21, p.PPI_CH22, p.PPI_CH23, p.PPI_CH24,
-        p.PPI_CH25, p.PPI_CH26, p.PPI_CH27, p.PPI_CH28, p.PPI_CH29,
-    );
-    let sdc = build_sdc(sdc_p, sdc_rng, mpsl);
-
-    // 5. USB-CDC ACM setup using SoftwareVbusDetect (CLOCK_POWER IRQ is owned by MPSL).
+    // 3. Bring up USB-CDC FIRST so console diagnostics & `dfu` recovery are always live.
     static VBUS: StaticCell<SoftwareVbusDetect> = StaticCell::new();
     let vbus = VBUS.init(SoftwareVbusDetect::new(true, true));
     let usb_driver = UsbDriver::new(p.USBD, Irqs, &*vbus);
@@ -651,6 +731,34 @@ async fn main(spawner: Spawner) {
     let usb = builder.build();
     spawner.spawn(usb_task(usb).expect("spawn usb_task"));
     spawner.spawn(usb_cdc_io_task(cdc).expect("spawn usb_cdc_io_task"));
+
+    // 4. Load KENC NVMC flash pages into RAM mirror, then hand NVMC to MPSL timeslot flush task.
+    let mut mpsl_flash = MpslFlash::take(mpsl, p.NVMC);
+    KENC_MIRROR.lock(|m| {
+        let mut mirror = m.borrow_mut();
+        let _ = mpsl_flash.read(KENC_BASE_OFFSET, &mut mirror[..]);
+    });
+    spawner.spawn(kenc_flash_flush_task(mpsl_flash).expect("spawn kenc_flash_flush_task"));
+
+    // 5. Hardware TRNG: seed BenchApp's forward-secret CSPRNG, then hand RNG to nrf-sdc.
+    static SDC_RNG: StaticCell<Rng<'static, embassy_nrf::mode::Async>> = StaticCell::new();
+    let sdc_rng = SDC_RNG.init(Rng::new(p.RNG, Irqs));
+    let mut hw_seed = [0u8; 64];
+    sdc_rng.fill_bytes(&mut hw_seed).await;
+    let app_rng = Blake2sHwCsprng::from_hw_seed(hw_seed);
+    let storage_rng = Blake2sHwCsprng::from_hw_seed({
+        let mut s2 = hw_seed;
+        s2[0] ^= 0x5A;
+        s2[32] ^= 0xA5;
+        s2
+    });
+
+    // 6. Build Nordic SoftDevice Controller (BLE 5.0 Link Layer) — fallible so USB-CDC never dies.
+    let sdc_p = SdcPeripherals::new(
+        p.PPI_CH17, p.PPI_CH18, p.PPI_CH20, p.PPI_CH21, p.PPI_CH22, p.PPI_CH23, p.PPI_CH24,
+        p.PPI_CH25, p.PPI_CH26, p.PPI_CH27, p.PPI_CH28, p.PPI_CH29,
+    );
+    let sdc = build_sdc(sdc_p, sdc_rng, mpsl);
 
     Timer::after(Duration::from_millis(200)).await;
 
@@ -723,7 +831,7 @@ async fn main(spawner: Spawner) {
             max_frame_len: LORA_MAX_FRAME_LEN as u16,
         };
 
-        let ble_fut = ble_piconet::run_ble_piconet(sdc, local_info, console_log);
+        let ble_fut = run_ble_opt(sdc, local_info);
         let app_fut = async {
             let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
             let mut btn_down_since: Option<Instant> = None;
@@ -899,7 +1007,7 @@ async fn main(spawner: Spawner) {
             max_frame_len: LORA_MAX_FRAME_LEN as u16,
         };
 
-        let ble_fut = ble_piconet::run_ble_piconet(sdc, local_info, console_log);
+        let ble_fut = run_ble_opt(sdc, local_info);
         let app_fut = async {
             let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
             let mut nmea = gps::NmeaParser::new();
@@ -1085,7 +1193,7 @@ async fn main(spawner: Spawner) {
             max_frame_len: LORA_MAX_FRAME_LEN as u16,
         };
 
-        let ble_fut = ble_piconet::run_ble_piconet(sdc, local_info, console_log);
+        let ble_fut = run_ble_opt(sdc, local_info);
         let app_fut = async {
             let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
             let mut nmea = gps::NmeaParser::new();

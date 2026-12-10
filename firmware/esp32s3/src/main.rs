@@ -12,6 +12,9 @@
 //! - `--features t5s3-pro`: **LilyGO T5-S3 4.7" E-Paper Pro** (PCA9535 `0x20` on I2C0
 //!   `SDA=39, SCL=40` enabling `LORA_EN` `IO0_0`, shared SPI2 `SCK=14, MISO=21, MOSI=13`,
 //!   SX1262 `CS=46, RST=1, DIO1=10, BUSY=47`, `SD_CS=12`, `BOOT=0`)
+//! - `--features station-g2`: **B&Q Consulting Station G2** (SPI2 `SCK=12, MOSI=13, MISO=14`,
+//!   SX1262 `CS=11, RST=21, BUSY=47, DIO1=48` driving external 35 dBm P1dB PA + ultra-low-NF LNA
+//!   via DIO2, 1.3" SH1107 128x64 OLED on I2C0 `SDA=5, SCL=6` @ `0x3C`, user button `GPIO38`)
 
 #![no_std]
 #![no_main]
@@ -20,6 +23,8 @@ mod ble_piconet;
 mod display;
 #[cfg(feature = "t5s3-pro")]
 mod epd47;
+#[cfg(feature = "station-g2")]
+mod gps;
 
 use core::cell::RefCell;
 
@@ -45,9 +50,9 @@ use esp_radio::ble::controller::BleConnector;
 use esp_storage::FlashStorage;
 use kestrel_bench_app::storage::{KencFlashStorage, RawFlash, SECTOR_SIZE};
 use kestrel_bench_app::{BenchApp, SerialConsole, StatusLed};
-#[cfg(feature = "t3s3")]
+#[cfg(any(feature = "t3s3", feature = "station-g2"))]
 use kestrel_core::piconet::ROLE_FLAG_GATEWAY;
-#[cfg(not(feature = "t3s3"))]
+#[cfg(not(any(feature = "t3s3", feature = "station-g2")))]
 use kestrel_core::piconet::ROLE_FLAG_HANDHELD;
 #[cfg(not(any(feature = "t3s3", feature = "xiao-s3")))]
 use kestrel_core::piconet::ROLE_FLAG_ROUTER;
@@ -306,9 +311,36 @@ struct BoardPeripherals {
     gpio48: esp_hal::peripherals::GPIO48<'static>,
 }
 
+#[cfg(feature = "station-g2")]
+struct BoardPeripherals {
+    usb_device: esp_hal::peripherals::USB_DEVICE<'static>,
+    bt: esp_hal::peripherals::BT<'static>,
+    flash: esp_hal::peripherals::FLASH<'static>,
+    spi2: esp_hal::peripherals::SPI2<'static>,
+    i2c0: esp_hal::peripherals::I2C0<'static>,
+    uart1: esp_hal::peripherals::UART1<'static>,
+    gpio5: esp_hal::peripherals::GPIO5<'static>,
+    gpio6: esp_hal::peripherals::GPIO6<'static>,
+    gpio7: esp_hal::peripherals::GPIO7<'static>,
+    gpio11: esp_hal::peripherals::GPIO11<'static>,
+    gpio12: esp_hal::peripherals::GPIO12<'static>,
+    gpio13: esp_hal::peripherals::GPIO13<'static>,
+    gpio14: esp_hal::peripherals::GPIO14<'static>,
+    gpio15: esp_hal::peripherals::GPIO15<'static>,
+    gpio21: esp_hal::peripherals::GPIO21<'static>,
+    gpio38: esp_hal::peripherals::GPIO38<'static>,
+    gpio47: esp_hal::peripherals::GPIO47<'static>,
+    gpio48: esp_hal::peripherals::GPIO48<'static>,
+}
+
 #[cfg(all(
     feature = "tdeck",
-    not(any(feature = "t3s3", feature = "xiao-s3", feature = "t5s3-pro"))
+    not(any(
+        feature = "t3s3",
+        feature = "xiao-s3",
+        feature = "t5s3-pro",
+        feature = "station-g2"
+    ))
 ))]
 struct BoardPeripherals {
     usb_device: esp_hal::peripherals::USB_DEVICE<'static>,
@@ -426,9 +458,36 @@ fn main() -> ! {
         gpio48: peripherals.GPIO48,
     };
 
+    #[cfg(feature = "station-g2")]
+    let hw = BoardPeripherals {
+        usb_device: peripherals.USB_DEVICE,
+        bt: peripherals.BT,
+        flash: peripherals.FLASH,
+        spi2: peripherals.SPI2,
+        i2c0: peripherals.I2C0,
+        uart1: peripherals.UART1,
+        gpio5: peripherals.GPIO5,
+        gpio6: peripherals.GPIO6,
+        gpio7: peripherals.GPIO7,
+        gpio11: peripherals.GPIO11,
+        gpio12: peripherals.GPIO12,
+        gpio13: peripherals.GPIO13,
+        gpio14: peripherals.GPIO14,
+        gpio15: peripherals.GPIO15,
+        gpio21: peripherals.GPIO21,
+        gpio38: peripherals.GPIO38,
+        gpio47: peripherals.GPIO47,
+        gpio48: peripherals.GPIO48,
+    };
+
     #[cfg(all(
         feature = "tdeck",
-        not(any(feature = "t3s3", feature = "xiao-s3", feature = "t5s3-pro"))
+        not(any(
+            feature = "t3s3",
+            feature = "xiao-s3",
+            feature = "t5s3-pro",
+            feature = "station-g2"
+        ))
     ))]
     let hw = BoardPeripherals {
         usb_device: peripherals.USB_DEVICE,
@@ -612,7 +671,12 @@ async fn kestrel_main(hw: BoardPeripherals) {
 
     #[cfg(all(
         feature = "tdeck",
-        not(any(feature = "t3s3", feature = "xiao-s3", feature = "t5s3-pro"))
+        not(any(
+            feature = "t3s3",
+            feature = "xiao-s3",
+            feature = "t5s3-pro",
+            feature = "station-g2"
+        ))
     ))]
     {
         use esp_hal::i2c::master::{Config as I2cConfig, I2c};
@@ -1294,6 +1358,196 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         app.set_ui_page(page);
                     }
                 }
+                Timer::after(Duration::from_millis(2)).await;
+            }
+        };
+        join(ble_fut, app_fut).await;
+    }
+
+    #[cfg(feature = "station-g2")]
+    {
+        use core::fmt::Write as _;
+        use esp_hal::i2c::master::{Config as I2cConfig, I2c};
+        use esp_hal::uart::{Config as UartConfig, Uart};
+        console.write_str(
+            "\r\n[KESTREL] Starting B&Q Consulting Station G2 (ESP32-S3 + SX1262 + PA/LNA + SH1107 + GPS)...\r\n",
+        );
+
+        let user_btn = Input::new(hw.gpio38, InputConfig::default().with_pull(Pull::Up));
+
+        // Optional external GNSS receiver on Station G2 GPS connector (UART1: RX=GPIO7, TX=GPIO15 @ 9600).
+        let mut gps_uart = Uart::new(hw.uart1, UartConfig::default().with_baudrate(9_600))
+            .expect("UART1 GPS init")
+            .with_rx(hw.gpio7)
+            .with_tx(hw.gpio15);
+
+        let i2c = I2c::new(
+            hw.i2c0,
+            I2cConfig::default().with_frequency(Rate::from_khz(400)),
+        )
+        .expect("I2C0 init")
+        .with_sda(hw.gpio5)
+        .with_scl(hw.gpio6);
+        let oled = display::oled::Ssd1306Oled::init_sh1107(i2c);
+        {
+            let mut msg = heapless::String::<96>::new();
+            let _ = writeln!(
+                msg,
+                "[KESTREL STATION-G2] SH1107 OLED present={} status=0x{:02x}",
+                oled.is_present(),
+                oled.status_byte()
+            );
+            console.write_str(msg.as_str());
+        }
+
+        let spi = RefCell::new(
+            Spi::new(
+                hw.spi2,
+                SpiConfig::default()
+                    .with_frequency(Rate::from_mhz(4))
+                    .with_mode(SpiMode::_0),
+            )
+            .expect("SPI2 init")
+            .with_sck(hw.gpio12)
+            .with_mosi(hw.gpio13)
+            .with_miso(hw.gpio14),
+        );
+
+        let cs = Output::new(hw.gpio11, Level::High, OutputConfig::default());
+        let rst = Output::new(hw.gpio21, Level::High, OutputConfig::default());
+        let busy = Input::new(hw.gpio47, InputConfig::default().with_pull(Pull::None));
+        let dio1 = Input::new(hw.gpio48, InputConfig::default().with_pull(Pull::None));
+
+        let bus = SharedSpiSx1262Bus {
+            spi: &spi,
+            cs,
+            rst,
+            busy,
+            dio1,
+            rf_sw: None,
+            delay,
+        };
+
+        let flash = EspRawFlash(FlashStorage::new(hw.flash));
+        let storage = KencFlashStorage::open(
+            flash,
+            EspHwRng {
+                rng: Trng::try_new().expect("hardware TRNG"),
+            },
+            KENC_SLOT_A_OFFSET,
+            KENC_SLOT_B_OFFSET,
+            KENC_DEK_OFFSET,
+        )
+        .expect("KENC flash open");
+
+        let mut app = BenchApp::init_persistent(
+            "station-g2",
+            NodeRole::RouterBackbone,
+            bus,
+            hw_cfg,
+            console,
+            rng,
+            clock,
+            NoopLed,
+            oled,
+            storage,
+        );
+        // External high-power PA (+18.5 dB gain, 35 dBm P1dB, hardware max SX1262 drive = 19 dBm):
+        // start at +2 dBm SX1262 drive (~20.5 dBm ERP) so 5 V host USB never browns out and output
+        // matches handhelds / stays strictly within US915 30 dBm limit (`txpwr` raises up to 14 dBm).
+        let _ = app.set_tx_power_dbm(2);
+
+        let local_info = PiconetInfoRecord {
+            proto_ver: KS_BLE_PROTO_VERSION,
+            node_id: app.node_id(),
+            role_flags: ROLE_FLAG_ROUTER | ROLE_FLAG_GATEWAY,
+            gw_family_mask: 0,
+            max_frame_len: LORA_MAX_FRAME_LEN as u16,
+        };
+        let bt_connector =
+            BleConnector::new(hw.bt, Default::default()).expect("BLE connector init");
+
+        let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info);
+        let app_fut = async {
+            let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
+            let mut btn_down_since: Option<Instant> = None;
+            let mut page: u8 = 0;
+            let mut nmea = gps::NmeaParser::new();
+            let mut gps_uart_buf = [0u8; 64];
+            let mut last_gps_apply = Instant::now();
+            let mut has_gps_fix = false;
+            let mut gps_nmea_logged = false;
+            loop {
+                while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
+                    match evt {
+                        BleLinkEvent::Connected(slot, info, rssi) => {
+                            app.set_ble_peer_connected(slot, info, rssi);
+                        }
+                        BleLinkEvent::Disconnected(slot) => {
+                            app.set_ble_peer_disconnected(slot);
+                        }
+                    }
+                }
+                while let Ok(pkt) = BLE_RX_QUEUE.try_receive() {
+                    if let Some(frame) = pkt.buf.get(..pkt.len) {
+                        app.on_ble_rx_frame(pkt.slot, frame, pkt.rssi);
+                    }
+                }
+                app.poll();
+                while let Some(len) = app.pop_ble_tx_frame(&mut ble_tx_buf) {
+                    let mut pkt = BleFramePkt {
+                        slot: 0,
+                        buf: [0u8; LORA_MAX_FRAME_LEN],
+                        len,
+                        rssi: 0,
+                    };
+                    if let (Some(src), Some(dst)) = (ble_tx_buf.get(..len), pkt.buf.get_mut(..len))
+                    {
+                        dst.copy_from_slice(src);
+                        let _ = BLE_TX_QUEUE.try_send(pkt);
+                    }
+                }
+
+                // Drain external GNSS UART1 (Waveshare Air530 / ATGM336H on GPIO7/15 @ 9600)
+                // and feed valid `$xxRMC` fixes into `kestrel-geotz` for offline timezone + clock.
+                if gps_uart.read_ready() {
+                    if let Ok(n) = gps_uart.read_buffered(&mut gps_uart_buf) {
+                        for &b in &gps_uart_buf[..n] {
+                            if let Some(fix) = nmea.push_byte(b) {
+                                if !has_gps_fix || last_gps_apply.elapsed().as_millis() >= 30_000 {
+                                    app.set_location_and_utc(
+                                        fix.lat_deg,
+                                        fix.lon_deg,
+                                        Some(fix.unix_secs as i64),
+                                    );
+                                    has_gps_fix = true;
+                                    last_gps_apply = Instant::now();
+                                }
+                            }
+                        }
+                        if !gps_nmea_logged && nmea.valid_sentences() > 0 {
+                            gps_nmea_logged = true;
+                            app.log_line("[KESTREL GPS] NMEA detected on UART1 (GPIO7/15 @ 9600)");
+                        }
+                    }
+                }
+
+                // Station G2 user button (GPIO38 active-low): short press cycles OLED pages,
+                // long press (>= 600 ms) transmits a signed Kestrel beacon.
+                if user_btn.is_low() {
+                    if btn_down_since.is_none() {
+                        btn_down_since = Some(Instant::now());
+                    }
+                } else if let Some(t0) = btn_down_since.take() {
+                    let held = t0.elapsed().as_millis();
+                    if held >= 600 {
+                        app.trigger_beacon();
+                    } else if held >= 35 {
+                        page = (page + 1) % 3;
+                        app.set_ui_page(page);
+                    }
+                }
+
                 Timer::after(Duration::from_millis(2)).await;
             }
         };
