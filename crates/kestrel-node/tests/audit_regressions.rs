@@ -1313,3 +1313,46 @@ fn ka25_sybil_beacon_burst_is_admission_and_relay_rate_limited() {
     assert!(admitted <= 8, "Sybil admission must be bounded (got {admitted})");
     assert!(relayed <= 4, "first-seen Sybil beacon relay must be bounded (got {relayed})");
 }
+
+/// KC-12: `set_duty_cycle_limit` preserves accumulated hourly TX airtime across region re-apply.
+#[test]
+fn kc12_set_duty_cycle_limit_preserves_accumulated_airtime() {
+    let mut n = KestrelNode::<16, 8, 2>::new(make_id("kc12-n"), NodeRole::Client, 1, 10).unwrap();
+    let mut f = [0u8; 255];
+    let mut sent = 0usize;
+    for _ in 0..100 {
+        if n.send_beacon(&[], 0, false, &mut f).is_ok() {
+            sent += 1;
+        }
+    }
+    assert!(sent > 0 && sent < 100, "1% duty budget must saturate");
+    let used_before = n.duty_cycle().total_tx_ms();
+    assert!(used_before > 30_000);
+    // Re-applying 1% limit MUST NOT reset accumulated hourly airtime!
+    n.set_duty_cycle_limit(10);
+    assert_eq!(
+        n.duty_cycle().total_tx_ms(),
+        used_before,
+        "set_duty_cycle_limit must preserve accumulated rolling-hour airtime"
+    );
+    assert!(
+        n.send_beacon(&[], 0, false, &mut f).is_err(),
+        "repeated region set must not grant a fresh hourly budget"
+    );
+}
+
+/// KA-51 / KC-19: Guard `KestrelNode` static RAM working-set size against RFC-0001 budgets.
+#[test]
+fn ka51_kc19_node_ram_footprint_within_rfc0001_budget() {
+    let compact = core::mem::size_of::<KestrelNode<16, 8, 2>>();
+    let extended = core::mem::size_of::<KestrelNode<64, 16, 4>>();
+    eprintln!("KestrelNode<16,8,2> = {compact} B, KestrelNode<64,16,4> = {extended} B");
+    assert!(
+        compact <= 32 * 1024,
+        "KestrelNode<16,8,2> = {compact} B exceeds 32 KiB compact MCU budget"
+    );
+    assert!(
+        extended <= 88 * 1024,
+        "KestrelNode<64,16,4> = {extended} B exceeds 88 KiB extended router budget"
+    );
+}

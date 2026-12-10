@@ -51,8 +51,30 @@ use crate::storage::{EphemeralStorage, PersistentStorage};
 
 const IDENTITY_STORAGE_KEY: &str = "identity.bin";
 const ROLE_STORAGE_KEY: &str = "role.bin";
+const REGION_STORAGE_KEY: &str = "region.bin";
 const COMPANION_CLIENT_STORAGE_KEY: &str = "companion_pub.bin";
 const UI_PREFS_STORAGE_KEY: &str = "ui_prefs.bin";
+
+const fn region_id_to_u8(id: RegionId) -> u8 {
+    match id {
+        RegionId::BenchUnlicensed => 0,
+        RegionId::Us915Wide500k => 1,
+        RegionId::Eu868SubG3 => 2,
+        RegionId::Eu868SubG1 => 3,
+        RegionId::Au915Wide500k => 4,
+    }
+}
+
+const fn region_id_from_u8(code: u8) -> Option<RegionId> {
+    match code {
+        0 => Some(RegionId::BenchUnlicensed),
+        1 => Some(RegionId::Us915Wide500k),
+        2 => Some(RegionId::Eu868SubG3),
+        3 => Some(RegionId::Eu868SubG1),
+        4 => Some(RegionId::Au915Wide500k),
+        _ => None,
+    }
+}
 
 /// Total number of on-device UI pages (`0=DASH, 1=CHAT, 2=PEERS, 3=BRIDGE, 4=RADIO`).
 pub const UI_PAGE_COUNT: u8 = 5;
@@ -786,6 +808,7 @@ impl<
         // silently overwrite a corrupt/IO-error store with a freshly minted identity!
         let mut id_buf = [0u8; 64];
         let mut identity_existed = false;
+        let mut pending_new_identity: Option<([u8; 32], [u8; 32])> = None;
         let loaded_identity = match storage.read(IDENTITY_STORAGE_KEY, &mut id_buf) {
             Ok(64) => {
                 identity_existed = true;
@@ -849,18 +872,11 @@ impl<
                     } else {
                         match NodeIdentity::from_seeds(ed, xs) {
                             Ok(id) => {
+                                // KC-10: Defer persisting `identity.bin` until `node_epoch.bin`
+                                // succeeds so a failed epoch write on virgin boot never leaves an
+                                // orphaned identity permanently bricked in `EPOCH FAULT`!
                                 if storage.is_persistent() {
-                                    id_buf[0..32].copy_from_slice(&ed);
-                                    id_buf[32..64].copy_from_slice(&xs);
-                                    if storage.write(IDENTITY_STORAGE_KEY, &id_buf).is_err() {
-                                        storage_ok = false;
-                                        fault_mode = Some("STORAGE FAULT");
-                                        let _ = writeln!(
-                                            ConsoleWriter(&mut console),
-                                            "[KESTREL FAULT] reason=identity_persist_failed mode=tx_disabled"
-                                        );
-                                    }
-                                    id_buf.zeroize();
+                                    pending_new_identity = Some((ed, xs));
                                 }
                                 ed.zeroize();
                                 Some((id, xs))
@@ -902,7 +918,22 @@ impl<
             match KestrelNode::<16, 8, 2>::advance_boot_epoch_strict(&mut storage, identity_existed)
             {
                 Ok(ep) => {
-                    if storage.commit_dual_slot().is_err() {
+                    if let Some((mut new_ed, mut new_xs)) = pending_new_identity.take() {
+                        id_buf[0..32].copy_from_slice(&new_ed);
+                        id_buf[32..64].copy_from_slice(&new_xs);
+                        new_ed.zeroize();
+                        new_xs.zeroize();
+                        if storage.write(IDENTITY_STORAGE_KEY, &id_buf).is_err() {
+                            storage_ok = false;
+                            fault_mode = Some("STORAGE FAULT");
+                            let _ = writeln!(
+                                ConsoleWriter(&mut console),
+                                "[KESTREL FAULT] reason=identity_persist_failed mode=tx_disabled"
+                            );
+                        }
+                        id_buf.zeroize();
+                    }
+                    if fault_mode.is_none() && storage.commit_dual_slot().is_err() {
                         storage_ok = false;
                         fault_mode = Some("EPOCH FAULT");
                         let _ = writeln!(
@@ -913,6 +944,10 @@ impl<
                     ep
                 }
                 Err(_) => {
+                    if let Some((mut new_ed, mut new_xs)) = pending_new_identity.take() {
+                        new_ed.zeroize();
+                        new_xs.zeroize();
+                    }
                     storage_ok = false;
                     fault_mode = Some("EPOCH FAULT");
                     let _ = writeln!(
@@ -923,6 +958,10 @@ impl<
                 }
             }
         } else {
+            if let Some((mut new_ed, mut new_xs)) = pending_new_identity.take() {
+                new_ed.zeroize();
+                new_xs.zeroize();
+            }
             1
         };
 
@@ -1021,15 +1060,33 @@ impl<
             let _ = (own_id, own_epoch, restored_peer_cnt);
         }
 
+        // 3b. Restore persisted regional profile (`KC-12`, `KA-40`) before configuring radio.
+        let mut reg_buf = [0u8; 4];
+        let active_region = if storage_ok && fault_mode.is_none() {
+            match storage.read(REGION_STORAGE_KEY, &mut reg_buf) {
+                Ok(1) => region_id_from_u8(reg_buf[0])
+                    .map(RegionProfile::for_region)
+                    .unwrap_or_else(|| RegionProfile::for_region(RegionId::BenchUnlicensed)),
+                _ => RegionProfile::for_region(RegionId::BenchUnlicensed),
+            }
+        } else {
+            RegionProfile::for_region(RegionId::BenchUnlicensed)
+        };
+
         let mut radio = Sx126xRadio::new(bus, hw_cfg);
-        let lora_cfg = BENCH_LORA_CONFIG;
-        // Security (KA-01, KA-41): synchronize node duty-cycle airtime model with active LoRaConfig.
+        let mut lora_cfg = BENCH_LORA_CONFIG;
+        lora_cfg.frequency_hz = active_region.frequency_hz;
+        lora_cfg.bandwidth_khz = active_region.bandwidth_khz;
+        lora_cfg.spreading_factor = active_region.spreading_factor;
+        lora_cfg.coding_rate_denom = active_region.coding_rate_denom;
+        // Security (KA-01, KA-41, KC-12): synchronize node duty-cycle airtime model & limit with active region.
         node.set_lora_airtime_params(LoRaAirtimeParams {
             sf: lora_cfg.spreading_factor,
             bw_khz: lora_cfg.bandwidth_khz,
             cr_denom: lora_cfg.coding_rate_denom,
             preamble_syms: lora_cfg.preamble_syms,
         });
+        node.set_duty_cycle_limit(active_region.max_hourly_duty_permille);
         let mut silicon_ver = [b'?'; 6];
         let radio_ready = if fault_mode.is_some() {
             false
@@ -1122,7 +1179,7 @@ impl<
             storage,
             storage_ok,
             lora_cfg,
-            region: RegionProfile::for_region(RegionId::BenchUnlicensed),
+            region: active_region,
             node,
             companion,
             pairing_requested_ms: 0,
@@ -2444,6 +2501,28 @@ impl<
         self.fault_mode
     }
 
+    /// Explicit local operator recovery from `STORAGE FAULT` / `EPOCH FAULT` (`KC-10`).
+    ///
+    /// Erases ONLY the `KENC` sectors (never any separate PKI trust-floor region) so the device
+    /// can cleanly provision fresh state on the next reboot.
+    pub fn trigger_factory_reset_recovery(&mut self) -> bool {
+        let ok = self.storage.factory_reset().is_ok();
+        if ok {
+            self.set_headline("KENC ERASED - REBOOT");
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL RECOVERY] kenc_factory_reset=ok reboot_required=true"
+            );
+        } else {
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL RECOVERY] kenc_factory_reset=err"
+            );
+        }
+        self.display_dirty = true;
+        ok
+    }
+
     /// Return this node's persisted 64-bit cryptographic `NodeId`.
     #[must_use]
     pub fn node_id(&self) -> [u8; 8] {
@@ -2559,6 +2638,10 @@ impl<
 
     /// Deliver one reassembled Kestrel wire frame received over BLE piconet (`KS-BLE-1`).
     pub fn on_ble_rx_frame(&mut self, slot: usize, frame: &[u8], ble_rssi_dbm: i16) {
+        // KC-13 (`KA-14`, `KA-15`): Fail-closed fault mode MUST silence BLE RX/TX too.
+        if self.fault_mode.is_some() {
+            return;
+        }
         let now = self.clock.now_ms();
         self.piconet.touch_peer(slot, ble_rssi_dbm, now);
         self.ble_rx_count = self.ble_rx_count.saturating_add(1);
@@ -2585,7 +2668,8 @@ impl<
     }
 
     fn enqueue_ble_tx(&mut self, frame: &[u8], tag: &'static str) -> bool {
-        if frame.is_empty() || frame.len() > LORA_MAX_FRAME_LEN {
+        // KC-13 (`KA-14`, `KA-15`): Fail-closed fault mode MUST silence BLE TX too.
+        if self.fault_mode.is_some() || frame.is_empty() || frame.len() > LORA_MAX_FRAME_LEN {
             return false;
         }
         for slot in &mut self.ble_tx_queue {
@@ -3378,6 +3462,9 @@ impl<
         now: u64,
         via_ble: bool,
     ) {
+        if self.fault_mode.is_some() {
+            return;
+        }
         let mut src_hex = [0u8; 16];
         encode_hex_8(&hdr.src_id, &mut src_hex);
         let src_str = core::str::from_utf8(&src_hex).unwrap_or("?");
@@ -4075,15 +4162,9 @@ impl<
                             new_cfg.bandwidth_khz = prof.bandwidth_khz;
                             new_cfg.spreading_factor = prof.spreading_factor;
                             new_cfg.coding_rate_denom = prof.coding_rate_denom;
-                            let dev_cap = if cfg!(any(
-                                feature = "insecure-bench-group",
-                                feature = "debug-plaintext-cli"
-                            )) {
-                                8
-                            } else {
-                                prof.max_tx_power_dbm
-                            };
-                            new_cfg.tx_power_dbm = new_cfg.tx_power_dbm.min(dev_cap);
+                            // Addendum 1 §1.3 / KA-55: Never apply a regulatory TX power cap;
+                            // operating TX power is the operator's responsibility (hardware PA
+                            // drive protection is enforced separately in `set_tx_power_dbm`).
                             if !self.radio_ready || self.radio.configure(&new_cfg).is_ok() {
                                 self.lora_cfg = new_cfg;
                                 self.region = prof;
@@ -4095,6 +4176,11 @@ impl<
                                 });
                                 self.node
                                     .set_duty_cycle_limit(prof.max_hourly_duty_permille);
+                                if self.storage_ok {
+                                    let _ = self
+                                        .storage
+                                        .write(REGION_STORAGE_KEY, &[region_id_to_u8(prof.id)]);
+                                }
                                 self.display_dirty = true;
                                 let _ = write!(
                                     reply_buf,

@@ -10,7 +10,7 @@ usage() {
 Kestrel v1 Firmware Builder & Flasher
 
 Usage:
-  ./tools/flash.sh <board> [--port /dev/ttyACM*] [--build-only] [--uf2 [out.uf2]] [--bench-dev]
+  ./tools/flash.sh <board> [--port /dev/ttyACM*] [--build-only] [--uf2 [out.uf2]] [--bench-dev] [--erase-kenc]
 
 Supported boards:
   tdeck          LilyGO T-Deck (ESP32-S3 + ST7789V 320x240 TFT + Keyboard + SX1262)
@@ -29,6 +29,8 @@ Options:
   --build-only   Build release firmware without flashing
   --uf2 [PATH]   (nRF52840 only) Generate a drag-and-drop UF2 image instead of Serial DFU
   --bench-dev    INSECURE lab-only build (plaintext debug CLI + shared test group key)
+  --erase-kenc   Erase ONLY the KENC mutable state sectors (for STORAGE/EPOCH FAULT recovery;
+                 NEVER erases separate OTA/PKI trust-floor regions)
   -h, --help     Show this help message
 EOF
 }
@@ -46,6 +48,7 @@ BUILD_ONLY=0
 MAKE_UF2=0
 UF2_OUT=""
 BENCH_DEV=0
+ERASE_KENC=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -60,6 +63,10 @@ while [[ $# -gt 0 ]]; do
     --bench-dev)
       BENCH_DEV=1
       echo "[flash.sh] WARNING: --bench-dev enabled (INSECURE plaintext CLI & shared test group key; lab use only)" >&2
+      shift
+      ;;
+    --erase-kenc)
+      ERASE_KENC=1
       shift
       ;;
     --uf2)
@@ -111,6 +118,10 @@ case "$BOARD" in
     command -v espflash >/dev/null 2>&1 || { echo "[flash.sh] install espflash with: cargo install espflash" >&2; exit 1; }
     PORT_ARGS=()
     [[ -n "$PORT" ]] && PORT_ARGS=(--port "$PORT")
+    if [[ "$ERASE_KENC" -eq 1 ]]; then
+      echo "[flash.sh] Erasing KENC sectors ONLY (0x9000..0xE000, 20 KiB) — trust-floor sectors untouched..."
+      espflash erase-region --chip esp32s3 "${PORT_ARGS[@]}" 0x9000 0x5000
+    fi
     exec espflash flash --chip esp32s3 --baud 921600 "${PORT_ARGS[@]}" "$ELF"
     ;;
 
@@ -131,6 +142,10 @@ case "$BOARD" in
     command -v espflash >/dev/null 2>&1 || { echo "[flash.sh] install espflash with: cargo install espflash" >&2; exit 1; }
     PORT_ARGS=()
     [[ -n "$PORT" ]] && PORT_ARGS=(--port "$PORT")
+    if [[ "$ERASE_KENC" -eq 1 ]]; then
+      echo "[flash.sh] Erasing KENC sectors ONLY (0x9000..0xE000, 20 KiB) — trust-floor sectors untouched..."
+      espflash erase-region --chip esp32p4 "${PORT_ARGS[@]}" 0x9000 0x5000
+    fi
     exec espflash flash --chip esp32p4 --min-chip-rev 1.0 --baud 921600 "${PORT_ARGS[@]}" "$ELF"
     ;;
 

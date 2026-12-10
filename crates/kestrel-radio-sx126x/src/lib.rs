@@ -697,6 +697,13 @@ impl<B: Sx126xBus> Sx126xRadio<B> {
     /// Run a single LoRa Channel Activity Detection check.
     /// Returns `Ok(true)` if RF activity was detected (channel busy).
     pub fn check_channel_busy_cad(&mut self) -> Result<bool, RadioError> {
+        // KC-17: Never abort an in-progress reception or wipe an unread `RX_DONE` packet by
+        // pulling the radio into Standby for CAD. Check RX status first; if a preamble, valid
+        // header, or completed packet is present, report busy immediately while preserving RX!
+        let pre_irq = self.get_irq_status()?;
+        if (pre_irq & (IRQ_RX_DONE | IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID)) != 0 {
+            return Ok(true);
+        }
         let sf = self.lora.map_or(9, |c| c.spreading_factor);
         let (det_peak, det_min) = cad_thresholds_for_sf(sf);
         self.set_standby_rc()?;
@@ -712,7 +719,7 @@ impl<B: Sx126xBus> Sx126xRadio<B> {
             0x00,
         ];
         self.transfer(&mut cad_params)?;
-        self.clear_irq_status(IRQ_ALL)?;
+        self.clear_irq_status(IRQ_CAD_DONE | IRQ_CAD_DETECTED)?;
         let mut set_cad = [CMD_SET_CAD];
         self.transfer(&mut set_cad)?;
 

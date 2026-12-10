@@ -48,7 +48,7 @@ use embassy_sync::blocking_mutex::Mutex;
 use embassy_time::{Duration, Instant, Timer};
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State as CdcState};
 use embassy_usb::Builder as UsbBuilder;
-use kestrel_bench_app::storage::{KencFlashStorage, RawFlash, ResilientFlashStorage, SECTOR_SIZE};
+use kestrel_bench_app::storage::{RawFlash, ResilientFlashStorage, SECTOR_SIZE};
 #[cfg(feature = "dongle")]
 use kestrel_bench_app::NoopDisplay;
 #[cfg(not(feature = "dongle"))]
@@ -88,18 +88,19 @@ bind_interrupts!(struct Irqs {
     UARTE0 => embassy_nrf::uarte::InterruptHandler<peripherals::UARTE0>;
 });
 
-// KENC v1 3-page NVMC flash layout:
-// - Adafruit nRF52 Bootloader (`0x000F4000`) & LittleFS (`0x000ED000`): 0x000E8000..0x000EB000
-// - Nordic PCA10059 Open USB Bootloader (`0x000E0000`): 0x000DD000..0x000E0000
+// KENC v1 5-page NVMC flash layout (8 KiB Slot A + 8 KiB Slot B + 4 KiB DEK, `KA-27`):
+// - Adafruit nRF52 Bootloader (`0x000F4000`) & LittleFS (`0x000ED000`): 0x000E8000..0x000ED000
+// - Nordic PCA10059 Open USB Bootloader (`0x000E0000`): 0x000DB000..0x000E0000
 #[cfg(not(feature = "dongle-nordic"))]
 const KENC_BASE_OFFSET: u32 = 0x000E_8000;
 #[cfg(feature = "dongle-nordic")]
-const KENC_BASE_OFFSET: u32 = 0x000D_D000;
+const KENC_BASE_OFFSET: u32 = 0x000D_B000;
 
 const KENC_SLOT_A_OFFSET: u32 = KENC_BASE_OFFSET;
-const KENC_SLOT_B_OFFSET: u32 = KENC_BASE_OFFSET + SECTOR_SIZE as u32;
-const KENC_DEK_OFFSET: u32 = KENC_BASE_OFFSET + (SECTOR_SIZE as u32) * 2;
-const KENC_TOTAL_BYTES: usize = SECTOR_SIZE * 3;
+const KENC_SLOT_B_OFFSET: u32 = KENC_BASE_OFFSET + (SECTOR_SIZE as u32) * 2;
+const KENC_DEK_OFFSET: u32 = KENC_BASE_OFFSET + (SECTOR_SIZE as u32) * 4;
+const KENC_PAGES: usize = 5;
+const KENC_TOTAL_BYTES: usize = SECTOR_SIZE * KENC_PAGES;
 
 /// Adafruit nRF52 Bootloader GPREGRET magic: enter UF2 mass-storage + USB-CDC serial DFU.
 #[cfg(not(feature = "dongle-nordic"))]
@@ -210,11 +211,81 @@ impl SerialConsole for UsbCdcConsole {
     }
 }
 
-// ---------------- MPSL-Safe Mirrored NVMC Flash for KENC Storage ----------------
+// ---------------- Synchronous Boot NVMC + MPSL-Safe Runtime Flash (`KC-11`) ----------------
+// During boot (before BLE/MPSL SoftDevice radio activity starts), all NVMC erases, word writes,
+// and physical XIP readbacks execute synchronously directly on hardware NVMC so boot DEK,
+// identity, monotonic epoch advance, and `commit_dual_slot` are 100% physically durable and
+// error-checked BEFORE any RF/BLE frame can ever be transmitted (`KA-15`, `KC-11`).
+// Once runtime MPSL starts, `kenc_flash_flush_task` flushes updated pages via MPSL timeslots,
+// verifies BOTH erase AND program AND physical flash readback, and latches `KENC_FLUSH_FAULT`
+// on any persistent physical error so `RawFlash::write` returns `Err(StorageError::Io)`.
 
 static KENC_MIRROR: Mutex<CriticalSectionRawMutex, RefCell<[u8; KENC_TOTAL_BYTES]>> =
     Mutex::new(RefCell::new([0xFFu8; KENC_TOTAL_BYTES]));
 static KENC_DIRTY_MASK: AtomicU8 = AtomicU8::new(0);
+static KENC_MPSL_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static KENC_FLUSH_FAULT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn nvmc_wait_ready() {
+    let nvmc = embassy_nrf::pac::NVMC;
+    while !nvmc.ready().read().ready() {}
+}
+
+fn nvmc_sync_erase_page(addr: u32) -> Result<(), StorageError> {
+    if addr < KENC_BASE_OFFSET
+        || addr >= KENC_BASE_OFFSET + KENC_TOTAL_BYTES as u32
+        || (addr as usize) % SECTOR_SIZE != 0
+    {
+        return Err(StorageError::Io);
+    }
+    let nvmc = embassy_nrf::pac::NVMC;
+    nvmc_wait_ready();
+    nvmc.config().write(|w| w.set_wen(embassy_nrf::pac::nvmc::vals::Wen::Een));
+    nvmc_wait_ready();
+    nvmc.erasepage().write_value(addr);
+    nvmc_wait_ready();
+    nvmc.config().write(|w| w.set_wen(embassy_nrf::pac::nvmc::vals::Wen::Ren));
+    nvmc_wait_ready();
+    // Physical XIP readback verification that page actually erased to 0xFF.
+    for off in (0..SECTOR_SIZE).step_by(4) {
+        let word = unsafe { core::ptr::read_volatile((addr as usize + off) as *const u32) };
+        if word != 0xFFFF_FFFF {
+            return Err(StorageError::Io);
+        }
+    }
+    Ok(())
+}
+
+fn nvmc_sync_write(addr: u32, data: &[u8]) -> Result<(), StorageError> {
+    let end = addr.checked_add(data.len() as u32).ok_or(StorageError::Io)?;
+    if addr < KENC_BASE_OFFSET
+        || end > KENC_BASE_OFFSET + KENC_TOTAL_BYTES as u32
+        || (addr & 3) != 0
+        || (data.len() & 3) != 0
+    {
+        return Err(StorageError::Io);
+    }
+    let nvmc = embassy_nrf::pac::NVMC;
+    nvmc_wait_ready();
+    nvmc.config().write(|w| w.set_wen(embassy_nrf::pac::nvmc::vals::Wen::Wen));
+    nvmc_wait_ready();
+    for (i, chunk) in data.chunks_exact(4).enumerate() {
+        let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let dst = (addr as usize + i * 4) as *mut u32;
+        unsafe { core::ptr::write_volatile(dst, word) };
+        nvmc_wait_ready();
+    }
+    nvmc.config().write(|w| w.set_wen(embassy_nrf::pac::nvmc::vals::Wen::Ren));
+    nvmc_wait_ready();
+    // Physical XIP readback verification.
+    for (i, &expected) in data.iter().enumerate() {
+        let actual = unsafe { core::ptr::read_volatile((addr as usize + i) as *const u8) };
+        if actual != expected {
+            return Err(StorageError::Io);
+        }
+    }
+    Ok(())
+}
 
 struct MpslMirroredFlash;
 
@@ -235,6 +306,13 @@ impl RawFlash for MpslMirroredFlash {
         if end > KENC_TOTAL_BYTES {
             return Err(StorageError::Io);
         }
+        if !KENC_MPSL_MODE.load(Ordering::Acquire) {
+            // Direct physical XIP flash read during synchronous boot phase (`KC-11`).
+            for (i, dst) in buf.iter_mut().enumerate() {
+                *dst = unsafe { core::ptr::read_volatile((offset as usize + i) as *const u8) };
+            }
+            return Ok(());
+        }
         KENC_MIRROR.lock(|m| {
             let mirror = m.borrow();
             buf.copy_from_slice(&mirror[rel..end]);
@@ -247,11 +325,19 @@ impl RawFlash for MpslMirroredFlash {
         if rel % SECTOR_SIZE != 0 {
             return Err(StorageError::Io);
         }
+        if KENC_FLUSH_FAULT.load(Ordering::Acquire) {
+            return Err(StorageError::Io);
+        }
+        if !KENC_MPSL_MODE.load(Ordering::Acquire) {
+            nvmc_sync_erase_page(offset)?;
+        }
         KENC_MIRROR.lock(|m| {
             let mut mirror = m.borrow_mut();
             mirror[rel..rel + SECTOR_SIZE].fill(0xFF);
         });
-        KENC_DIRTY_MASK.fetch_or(1u8 << page, Ordering::Release);
+        if KENC_MPSL_MODE.load(Ordering::Acquire) {
+            KENC_DIRTY_MASK.fetch_or(1u8 << page, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -261,28 +347,50 @@ impl RawFlash for MpslMirroredFlash {
         if end > KENC_TOTAL_BYTES {
             return Err(StorageError::Io);
         }
+        if KENC_FLUSH_FAULT.load(Ordering::Acquire) {
+            return Err(StorageError::Io);
+        }
+        if !KENC_MPSL_MODE.load(Ordering::Acquire) {
+            nvmc_sync_write(offset, data)?;
+        }
         KENC_MIRROR.lock(|m| {
             let mut mirror = m.borrow_mut();
             mirror[rel..end].copy_from_slice(data);
         });
-        let end_page = (end.saturating_sub(1)) / SECTOR_SIZE;
-        let mut mask = 0u8;
-        for p in page..=end_page {
-            mask |= 1u8 << p;
+        if KENC_MPSL_MODE.load(Ordering::Acquire) {
+            let end_page = (end.saturating_sub(1)) / SECTOR_SIZE;
+            let mut mask = 0u8;
+            for p in page..=end_page {
+                mask |= 1u8 << p;
+            }
+            KENC_DIRTY_MASK.fetch_or(mask, Ordering::Release);
         }
-        KENC_DIRTY_MASK.fetch_or(mask, Ordering::Release);
         Ok(())
     }
+}
+
+fn enable_mpsl_runtime_flash(spawner: Spawner, mut flash: MpslFlash<'static>) {
+    KENC_MIRROR.lock(|m| {
+        let mut mirror = m.borrow_mut();
+        if flash.read(KENC_BASE_OFFSET, &mut mirror[..]).is_err() {
+            KENC_FLUSH_FAULT.store(true, Ordering::Release);
+        }
+    });
+    KENC_MPSL_MODE.store(true, Ordering::Release);
+    spawner.spawn(kenc_flash_flush_task(flash).expect("spawn kenc_flash_flush_task"));
 }
 
 #[embassy_executor::task]
 async fn kenc_flash_flush_task(mut flash: MpslFlash<'static>) {
     static STAGE: StaticCell<[u8; SECTOR_SIZE]> = StaticCell::new();
+    static VERIFY: StaticCell<[u8; SECTOR_SIZE]> = StaticCell::new();
     let stage = STAGE.init([0xFFu8; SECTOR_SIZE]);
+    let verify = VERIFY.init([0xFFu8; SECTOR_SIZE]);
+    let mut consecutive_failures: u8 = 0;
     loop {
         let mask = KENC_DIRTY_MASK.swap(0, Ordering::AcqRel);
         if mask != 0 {
-            for page in 0..3usize {
+            for page in 0..KENC_PAGES {
                 if (mask & (1u8 << page)) == 0 {
                     continue;
                 }
@@ -292,11 +400,21 @@ async fn kenc_flash_flush_task(mut flash: MpslFlash<'static>) {
                     stage.copy_from_slice(&mirror[off..off + SECTOR_SIZE]);
                 });
                 let addr = KENC_BASE_OFFSET + (off as u32);
-                if flash.erase(addr, addr + SECTOR_SIZE as u32).await.is_ok() {
-                    let _ = flash.write(addr, stage).await;
+                let ok = flash.erase(addr, addr + SECTOR_SIZE as u32).await.is_ok()
+                    && flash.write(addr, stage).await.is_ok()
+                    && flash.read(addr, verify).is_ok()
+                    && verify == stage;
+                if ok {
+                    consecutive_failures = 0;
                 } else {
-                    // Retry on next cycle if MPSL timeslot was temporarily busy.
-                    KENC_DIRTY_MASK.fetch_or(1u8 << page, Ordering::Release);
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    if consecutive_failures >= 5 {
+                        // KC-11: Never silently discard persistent physical flash failures.
+                        KENC_FLUSH_FAULT.store(true, Ordering::Release);
+                    } else {
+                        // Retry on next cycle if MPSL timeslot was temporarily busy.
+                        KENC_DIRTY_MASK.fetch_or(1u8 << page, Ordering::Release);
+                    }
                 }
             }
         }
@@ -732,13 +850,13 @@ async fn main(spawner: Spawner) {
     spawner.spawn(usb_task(usb).expect("spawn usb_task"));
     spawner.spawn(usb_cdc_io_task(cdc).expect("spawn usb_cdc_io_task"));
 
-    // 4. Load KENC NVMC flash pages into RAM mirror, then hand NVMC to MPSL timeslot flush task.
+    // 4. Open KENC NVMC storage SYNCHRONOUSLY against physical NVMC flash BEFORE starting MPSL
+    // runtime flush task (`KC-11`) so DEK provisioning and readback happen on real NVMC flash.
+    // Note: `KENC_MPSL_MODE` stays `false` until right after `BenchApp::init_persistent` finishes
+    // its monotonic epoch advance & `commit_dual_slot` on physical NVMC; then MPSL flush takes over.
     let mut mpsl_flash = MpslFlash::take(mpsl, p.NVMC);
-    KENC_MIRROR.lock(|m| {
-        let mut mirror = m.borrow_mut();
-        let _ = mpsl_flash.read(KENC_BASE_OFFSET, &mut mirror[..]);
-    });
-    spawner.spawn(kenc_flash_flush_task(mpsl_flash).expect("spawn kenc_flash_flush_task"));
+    let _ = mpsl_flash.read(KENC_BASE_OFFSET, &mut [0u8; 4]);
+    let kenc_mpsl_flash = mpsl_flash;
 
     // 5. Hardware TRNG (`KA-17`): enable hardware bias correction (`DERCEN=1`), seed
     // BenchApp's forward-secret CSPRNG, then hand RNG to nrf-sdc.
@@ -767,13 +885,13 @@ async fn main(spawner: Spawner) {
     let clock = NrfClock {
         start: Instant::now(),
     };
-    let storage = ResilientFlashStorage::from_open_result(KencFlashStorage::open(
+    let storage = ResilientFlashStorage::open(
         MpslMirroredFlash,
         storage_rng,
         KENC_SLOT_A_OFFSET,
         KENC_SLOT_B_OFFSET,
         KENC_DEK_OFFSET,
-    ));
+    );
 
     // ==================== BOARD 1: STANDALONE nRF52840 USB DONGLE (PCA10059) ====================
     #[cfg(feature = "dongle")]
@@ -818,6 +936,7 @@ async fn main(spawner: Spawner) {
             storage,
         );
         app.set_ble_only_mode();
+        enable_mpsl_runtime_flash(spawner, kenc_mpsl_flash);
 
         let role_flags = if cfg!(feature = "ble-peripheral") {
             ROLE_FLAG_GATEWAY | ROLE_FLAG_ROUTER
@@ -993,6 +1112,7 @@ async fn main(spawner: Spawner) {
             epd,
             storage,
         );
+        enable_mpsl_runtime_flash(spawner, kenc_mpsl_flash);
         app.set_ui_theme(UiTheme::Light);
 
         let role_flags = if cfg!(feature = "ble-peripheral") {
@@ -1179,6 +1299,7 @@ async fn main(spawner: Spawner) {
             epd,
             storage,
         );
+        enable_mpsl_runtime_flash(spawner, kenc_mpsl_flash);
         app.set_ui_theme(UiTheme::Light);
 
         let role_flags = if cfg!(feature = "ble-peripheral") {

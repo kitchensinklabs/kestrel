@@ -18,12 +18,15 @@ use zeroize::Zeroize;
 
 /// Standard NOR flash erase sector size (4 KiB).
 pub const SECTOR_SIZE: usize = 4096;
+/// Maximum sectors per A/B ping-pong snapshot slot (`2 * 4 KiB = 8 KiB`, `KA-27`).
+pub const MAX_SLOT_SECTORS: usize = 2;
+/// Maximum A/B snapshot slot byte size (`8192 B`).
+pub const MAX_SLOT_SIZE: usize = SECTOR_SIZE * MAX_SLOT_SECTORS;
 
 const SLOT_MAGIC: [u8; 4] = *b"KSTF";
 const SLOT_VERSION: u16 = 2;
 const SLOT_HEADER_LEN: usize = 16;
-const SLOT_TRAILER_OFFSET: usize = SECTOR_SIZE - 32;
-const SLOT_BODY_CAPACITY: usize = SLOT_TRAILER_OFFSET - SLOT_HEADER_LEN;
+const SLOT_TRAILER_LEN: usize = 32;
 
 const DEK_MAGIC: [u8; 4] = *b"KDEK";
 const DEK_VERSION: u16 = 1;
@@ -31,10 +34,30 @@ const DEK_RECORD_LEN: usize = 72; // magic(4) + ver(2) + rsv(2) + dek(32) + mac(
 /// Redundant backup DEK copy inside the same 4 KiB DEK sector (`KA-19`).
 const DEK_BACKUP_OFFSET: u32 = 128;
 
-/// Maximum single record plaintext size supported by the compact flash KV store
-/// (accommodates 16-peer `peers.bin`, `replay_tbl.bin`, and 2-group `groups.bin`).
-pub const MAX_RECORD_PLAINTEXT_LEN: usize = 1536;
+/// Maximum single record plaintext size supported by the flash KV store (`KA-27`, `KC-15`,
+/// accommodates two full 16-member Mode A groups `groups.bin`, 16-peer `peers.bin`, and `replay_tbl.bin`).
+pub const MAX_RECORD_PLAINTEXT_LEN: usize = 3072;
 const MAX_ENVELOPE_LEN: usize = MAX_RECORD_PLAINTEXT_LEN + KENC_OVERHEAD;
+
+const fn infer_slot_sectors(slot_a: u32, slot_b: u32, dek: u32) -> usize {
+    let two = (SECTOR_SIZE * 2) as u32;
+    if slot_b.saturating_sub(slot_a) >= two && dek.saturating_sub(slot_b) >= two {
+        2
+    } else {
+        1
+    }
+}
+
+fn erase_slot_sectors<F: RawFlash>(
+    flash: &mut F,
+    slot_offset: u32,
+    slot_sectors: usize,
+) -> Result<(), StorageError> {
+    for s in 0..slot_sectors {
+        flash.erase_sector(slot_offset.saturating_add((s * SECTOR_SIZE) as u32))?;
+    }
+    Ok(())
+}
 
 /// Minimal 4 KiB NOR flash abstraction implemented by board firmware (`esp-storage`).
 pub trait RawFlash {
@@ -102,11 +125,12 @@ pub struct KencFlashStorage<F: RawFlash, G: CryptoRng> {
     slot_a_offset: u32,
     slot_b_offset: u32,
     dek_offset: u32,
+    slot_sectors: usize,
     dek: [u8; 32],
     active: ActiveSlot,
     generation: u64,
-    cache: [u8; SECTOR_SIZE],
-    scratch: [u8; SECTOR_SIZE],
+    cache: [u8; MAX_SLOT_SIZE],
+    scratch: [u8; MAX_SLOT_SIZE],
 }
 
 fn compute_slot_mac(dek: &[u8; 32], body: &[u8]) -> [u8; 32] {
@@ -129,7 +153,10 @@ fn ct_eq_32(a: &[u8], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
-fn validate_slot_image(dek: &[u8; 32], img: &[u8; SECTOR_SIZE]) -> Option<u64> {
+fn validate_slot_image(dek: &[u8; 32], img: &[u8]) -> Option<u64> {
+    if img.len() < SLOT_HEADER_LEN + SLOT_TRAILER_LEN {
+        return None;
+    }
     if img.get(0..4) != Some(SLOT_MAGIC.as_slice()) {
         return None;
     }
@@ -137,8 +164,9 @@ fn validate_slot_image(dek: &[u8; 32], img: &[u8; SECTOR_SIZE]) -> Option<u64> {
     if ver != SLOT_VERSION {
         return None;
     }
-    let body = img.get(0..SLOT_TRAILER_OFFSET)?;
-    let stored_digest = img.get(SLOT_TRAILER_OFFSET..SECTOR_SIZE)?;
+    let trailer_off = img.len() - SLOT_TRAILER_LEN;
+    let body = img.get(0..trailer_off)?;
+    let stored_digest = img.get(trailer_off..img.len())?;
     let computed = compute_slot_mac(dek, body);
     if !ct_eq_32(stored_digest, &computed) {
         return None;
@@ -177,21 +205,117 @@ fn verify_flash_readback<F: RawFlash>(
 }
 
 impl<F: RawFlash, G: CryptoRng> KencFlashStorage<F, G> {
-    /// Open or initialize the A/B `KENC` v1 flash store at the three 4 KiB sector offsets.
+    #[inline]
+    const fn slot_bytes(&self) -> usize {
+        self.slot_sectors * SECTOR_SIZE
+    }
+
+    #[inline]
+    const fn trailer_offset(&self) -> usize {
+        self.slot_bytes() - SLOT_TRAILER_LEN
+    }
+
+    /// Open or initialize the A/B `KENC` v1 flash store (automatically selecting 8 KiB A/B
+    /// slots when `slot_b - slot_a >= 8192 && dek - slot_b >= 8192`, or 4 KiB legacy slots).
     pub fn open(
+        flash: F,
+        rng: G,
+        slot_a_offset: u32,
+        slot_b_offset: u32,
+        dek_offset: u32,
+    ) -> Result<Self, StorageError> {
+        Self::open_retain_flash(flash, rng, slot_a_offset, slot_b_offset, dek_offset)
+            .map_err(|(_, e)| e)
+    }
+
+    /// Like [`Self::open`], returning the raw `flash` handle back on error so [`ResilientFlashStorage`]
+    /// always retains explicit operator `factory_reset()` capability (`KC-10`).
+    pub fn open_retain_flash(
         mut flash: F,
         mut rng: G,
         slot_a_offset: u32,
         slot_b_offset: u32,
         dek_offset: u32,
-    ) -> Result<Self, StorageError> {
-        let (dek, existing_dek) = Self::load_or_init_dek(
+    ) -> Result<Self, (F, StorageError)> {
+        let slot_sectors = infer_slot_sectors(slot_a_offset, slot_b_offset, dek_offset);
+        let slot_bytes = slot_sectors * SECTOR_SIZE;
+        let (dek, existing_dek) = match Self::load_or_init_dek(
             &mut flash,
             &mut rng,
             slot_a_offset,
             slot_b_offset,
             dek_offset,
-        )?;
+            slot_sectors,
+        ) {
+            Ok(v) => v,
+            Err(e) => return Err((flash, e)),
+        };
+
+        let mut cache = [0xFFu8; MAX_SLOT_SIZE];
+        let mut scratch = [0xFFu8; MAX_SLOT_SIZE];
+
+        // Load Slot A into `cache`, Slot B into `scratch`, and select highest valid generation.
+        if let Some(dst) = cache.get_mut(..slot_bytes) {
+            if let Err(e) = flash.read(slot_a_offset, dst) {
+                let mut d = dek;
+                d.zeroize();
+                return Err((flash, e));
+            }
+        }
+        let slot_a_erased = cache
+            .get(..slot_bytes)
+            .is_some_and(|s| s.iter().all(|&b| b == 0xFF));
+        let gen_a = cache
+            .get(..slot_bytes)
+            .and_then(|s| validate_slot_image(&dek, s));
+
+        if let Some(dst) = scratch.get_mut(..slot_bytes) {
+            if let Err(e) = flash.read(slot_b_offset, dst) {
+                let mut d = dek;
+                d.zeroize();
+                cache.zeroize();
+                return Err((flash, e));
+            }
+        }
+        let slot_b_erased = scratch
+            .get(..slot_bytes)
+            .is_some_and(|s| s.iter().all(|&b| b == 0xFF));
+        let gen_b = scratch
+            .get(..slot_bytes)
+            .and_then(|s| validate_slot_image(&dek, s));
+
+        let (active, generation) = match (gen_a, gen_b) {
+            (Some(a), Some(b)) if b > a => {
+                if let (Some(src), Some(dst)) =
+                    (scratch.get(..slot_bytes), cache.get_mut(..slot_bytes))
+                {
+                    dst.copy_from_slice(src);
+                }
+                (ActiveSlot::SlotB, b)
+            }
+            (Some(a), _) => (ActiveSlot::SlotA, a),
+            (None, Some(b)) => {
+                if let (Some(src), Some(dst)) =
+                    (scratch.get(..slot_bytes), cache.get_mut(..slot_bytes))
+                {
+                    dst.copy_from_slice(src);
+                }
+                (ActiveSlot::SlotB, b)
+            }
+            (None, None) => {
+                // Security (KA-16): If an existing DEK is present and either data slot contains
+                // non-erased bytes that failed validation, NEVER treat the store as virgin flash.
+                if existing_dek && (!slot_a_erased || !slot_b_erased) {
+                    let mut d = dek;
+                    d.zeroize();
+                    cache.zeroize();
+                    scratch.zeroize();
+                    return Err((flash, StorageError::Corrupt));
+                }
+                (ActiveSlot::None, 0)
+            }
+        };
+        scratch.fill(0xFF);
 
         let mut store = Self {
             flash,
@@ -199,53 +323,16 @@ impl<F: RawFlash, G: CryptoRng> KencFlashStorage<F, G> {
             slot_a_offset,
             slot_b_offset,
             dek_offset,
+            slot_sectors,
             dek,
-            active: ActiveSlot::None,
-            generation: 0,
-            cache: [0xFFu8; SECTOR_SIZE],
-            scratch: [0xFFu8; SECTOR_SIZE],
+            active,
+            generation,
+            cache,
+            scratch,
         };
-
-        // Load Slot A into `cache`, Slot B into `scratch`, and select highest valid generation.
-        store.flash.read(slot_a_offset, &mut store.cache)?;
-        let slot_a_erased = store.cache.iter().all(|&b| b == 0xFF);
-        let gen_a = validate_slot_image(&store.dek, &store.cache);
-
-        store.flash.read(slot_b_offset, &mut store.scratch)?;
-        let slot_b_erased = store.scratch.iter().all(|&b| b == 0xFF);
-        let gen_b = validate_slot_image(&store.dek, &store.scratch);
-
-        match (gen_a, gen_b) {
-            (Some(a), Some(b)) if b > a => {
-                store.cache.copy_from_slice(&store.scratch);
-                store.active = ActiveSlot::SlotB;
-                store.generation = b;
-            }
-            (Some(a), _) => {
-                store.active = ActiveSlot::SlotA;
-                store.generation = a;
-            }
-            (None, Some(b)) => {
-                store.cache.copy_from_slice(&store.scratch);
-                store.active = ActiveSlot::SlotB;
-                store.generation = b;
-            }
-            (None, None) => {
-                // Security (KA-16): If an existing DEK is present and either data slot contains
-                // non-erased bytes that failed validation, NEVER treat the store as virgin flash
-                // (which would silently mint a new identity and overwrite the device!).
-                if existing_dek && (!slot_a_erased || !slot_b_erased) {
-                    store.dek.zeroize();
-                    store.cache.zeroize();
-                    store.scratch.zeroize();
-                    return Err(StorageError::Corrupt);
-                }
-                store.init_empty_cache();
-                store.active = ActiveSlot::None;
-                store.generation = 0;
-            }
+        if store.active == ActiveSlot::None {
+            store.init_empty_cache();
         }
-        store.scratch.fill(0xFF);
         Ok(store)
     }
 
@@ -291,6 +378,7 @@ impl<F: RawFlash, G: CryptoRng> KencFlashStorage<F, G> {
         slot_a_offset: u32,
         slot_b_offset: u32,
         dek_offset: u32,
+        slot_sectors: usize,
     ) -> Result<([u8; 32], bool), StorageError> {
         let mut primary = [0u8; DEK_RECORD_LEN];
         flash.read(dek_offset, &mut primary)?;
@@ -307,10 +395,9 @@ impl<F: RawFlash, G: CryptoRng> KencFlashStorage<F, G> {
             return Ok((dek, true));
         }
 
-        // Security (KA-19): Only provision a fresh DEK when the DEK sector is genuinely erased
-        // (virgin flash) OR pre-Kestrel factory flash with completely erased data slots; if either
-        // DEK copy or a data slot contains non-erased Kestrel bytes that failed MAC/magic, return
-        // `Corrupt` instead of performing an unannounced factory reset.
+        // Security (KA-16, KA-19): NEVER overwrite intact Kestrel slots when DEK records are
+        // missing, erased, or corrupted! Only provision a fresh DEK when BOTH slots lack Kestrel
+        // headers AND the DEK records are genuinely erased (or pre-Kestrel foreign flash).
         let primary_erased = primary.iter().all(|&b| b == 0xFF);
         let backup_erased = backup.iter().all(|&b| b == 0xFF);
         primary.zeroize();
@@ -322,7 +409,9 @@ impl<F: RawFlash, G: CryptoRng> KencFlashStorage<F, G> {
         flash.read(slot_b_offset, &mut slot_head)?;
         let slot_b_has_kestrel = slot_head == SLOT_MAGIC;
 
-        if (!primary_erased || !backup_erased) && (slot_a_has_kestrel || slot_b_has_kestrel) {
+        if slot_a_has_kestrel || slot_b_has_kestrel {
+            // KA-16: Intact Kestrel snapshot exists in Slot A or Slot B, but DEK is unreadable or
+            // erased -> fail closed (`Corrupt`), never erase the device's identity!
             return Err(StorageError::Corrupt);
         }
         if !primary_erased && primary_erased == backup_erased {
@@ -333,7 +422,8 @@ impl<F: RawFlash, G: CryptoRng> KencFlashStorage<F, G> {
         // First Kestrel boot on virgin flash: erase A/B slots and provision primary + backup DEK.
         let mut dek = [0u8; 32];
         rng.fill_bytes(&mut dek).map_err(|_| StorageError::Io)?;
-        if dek.iter().all(|&b| b == 0) || dek.iter().all(|&b| b == 0xFF) {
+        // KA-14: Reject ANY constant-byte DEK (0x00, 0xFF, stuck 0xA5, etc.).
+        if dek.iter().all(|&b| b == dek[0]) {
             dek.zeroize();
             return Err(StorageError::Io);
         }
@@ -352,9 +442,8 @@ impl<F: RawFlash, G: CryptoRng> KencFlashStorage<F, G> {
             s.copy_from_slice(&mac);
         }
         let backup_addr = dek_offset.saturating_add(DEK_BACKUP_OFFSET);
-        let res = flash
-            .erase_sector(slot_a_offset)
-            .and_then(|()| flash.erase_sector(slot_b_offset))
+        let res = erase_slot_sectors(flash, slot_a_offset, slot_sectors)
+            .and_then(|()| erase_slot_sectors(flash, slot_b_offset, slot_sectors))
             .and_then(|()| flash.erase_sector(dek_offset))
             .and_then(|()| flash.write(dek_offset, &buf))
             .and_then(|()| verify_flash_readback(flash, dek_offset, &buf))
@@ -378,9 +467,10 @@ impl<F: RawFlash, G: CryptoRng> KencFlashStorage<F, G> {
             *self.cache.get(7).ok_or(StorageError::Corrupt)?,
         ]) as usize;
 
+        let trailer_off = self.trailer_offset();
         let mut cursor = SLOT_HEADER_LEN;
         for _ in 0..entry_count {
-            if cursor + 3 > SLOT_TRAILER_OFFSET {
+            if cursor + 3 > trailer_off {
                 return Err(StorageError::Corrupt);
             }
             let klen = *self.cache.get(cursor).ok_or(StorageError::Corrupt)? as usize;
@@ -393,7 +483,7 @@ impl<F: RawFlash, G: CryptoRng> KencFlashStorage<F, G> {
                 .checked_add(klen)
                 .and_then(|v| v.checked_add(elen))
                 .ok_or(StorageError::Corrupt)?;
-            if end > SLOT_TRAILER_OFFSET {
+            if end > trailer_off {
                 return Err(StorageError::Corrupt);
             }
             let rec_key = self
@@ -440,6 +530,8 @@ impl<F: RawFlash, G: CryptoRng> SecureStorage for KencFlashStorage<F, G> {
             kenc_seal(&self.dek, key, &nonce, value, &mut new_env).map_err(|_| StorageError::Io)?;
 
         // Assemble updated atomic snapshot inside `self.scratch`.
+        let slot_bytes = self.slot_bytes();
+        let trailer_off = self.trailer_offset();
         self.scratch.fill(0xFF);
         let mut out_cursor = SLOT_HEADER_LEN;
         let mut out_count: u16 = 0;
@@ -451,7 +543,7 @@ impl<F: RawFlash, G: CryptoRng> SecureStorage for KencFlashStorage<F, G> {
             ]) as usize;
             let mut in_cursor = SLOT_HEADER_LEN;
             for _ in 0..old_count {
-                if in_cursor + 3 > SLOT_TRAILER_OFFSET {
+                if in_cursor + 3 > trailer_off {
                     return Err(StorageError::Corrupt);
                 }
                 let klen = *self.cache.get(in_cursor).ok_or(StorageError::Corrupt)? as usize;
@@ -466,7 +558,7 @@ impl<F: RawFlash, G: CryptoRng> SecureStorage for KencFlashStorage<F, G> {
                 let rec_end = in_cursor
                     .checked_add(rec_len)
                     .ok_or(StorageError::Corrupt)?;
-                if rec_end > SLOT_TRAILER_OFFSET {
+                if rec_end > trailer_off {
                     return Err(StorageError::Corrupt);
                 }
                 let rec_key = self
@@ -474,7 +566,7 @@ impl<F: RawFlash, G: CryptoRng> SecureStorage for KencFlashStorage<F, G> {
                     .get(in_cursor + 3..in_cursor + 3 + klen)
                     .ok_or(StorageError::Corrupt)?;
                 if rec_key != key_bytes {
-                    if out_cursor + rec_len > SLOT_HEADER_LEN + SLOT_BODY_CAPACITY {
+                    if out_cursor + rec_len > trailer_off {
                         return Err(StorageError::Io);
                     }
                     let src = self
@@ -495,7 +587,7 @@ impl<F: RawFlash, G: CryptoRng> SecureStorage for KencFlashStorage<F, G> {
 
         // Append newly sealed entry.
         let new_rec_len = 3 + key_bytes.len() + new_env_len;
-        if out_cursor + new_rec_len > SLOT_HEADER_LEN + SLOT_BODY_CAPACITY {
+        if out_cursor + new_rec_len > trailer_off {
             return Err(StorageError::Io);
         }
         if let Some(b) = self.scratch.get_mut(out_cursor) {
@@ -533,12 +625,9 @@ impl<F: RawFlash, G: CryptoRng> SecureStorage for KencFlashStorage<F, G> {
         if let Some(s) = self.scratch.get_mut(8..16) {
             s.copy_from_slice(&next_gen.to_le_bytes());
         }
-        let body = self
-            .scratch
-            .get(0..SLOT_TRAILER_OFFSET)
-            .ok_or(StorageError::Io)?;
+        let body = self.scratch.get(0..trailer_off).ok_or(StorageError::Io)?;
         let digest = compute_slot_mac(&self.dek, body);
-        if let Some(s) = self.scratch.get_mut(SLOT_TRAILER_OFFSET..SECTOR_SIZE) {
+        if let Some(s) = self.scratch.get_mut(trailer_off..slot_bytes) {
             s.copy_from_slice(&digest);
         }
 
@@ -548,12 +637,18 @@ impl<F: RawFlash, G: CryptoRng> SecureStorage for KencFlashStorage<F, G> {
             ActiveSlot::None | ActiveSlot::SlotB => (ActiveSlot::SlotA, self.slot_a_offset),
         };
 
-        self.flash.erase_sector(target_offset)?;
-        self.flash.write(target_offset, &self.scratch)?;
-        verify_flash_readback(&mut self.flash, target_offset, &self.scratch)?;
+        erase_slot_sectors(&mut self.flash, target_offset, self.slot_sectors)?;
+        let slot_slice = self.scratch.get(..slot_bytes).ok_or(StorageError::Io)?;
+        self.flash.write(target_offset, slot_slice)?;
+        verify_flash_readback(&mut self.flash, target_offset, slot_slice)?;
 
         // Commit in RAM only after verified flash write.
-        self.cache.copy_from_slice(&self.scratch);
+        if let (Some(src), Some(dst)) = (
+            self.scratch.get(..slot_bytes),
+            self.cache.get_mut(..slot_bytes),
+        ) {
+            dst.copy_from_slice(src);
+        }
         self.scratch.fill(0xFF);
         self.active = target_slot;
         self.generation = next_gen;
@@ -571,8 +666,8 @@ impl<F: RawFlash, G: CryptoRng> PersistentStorage for KencFlashStorage<F, G> {
     }
 
     fn factory_reset(&mut self) -> Result<(), StorageError> {
-        self.flash.erase_sector(self.slot_a_offset)?;
-        self.flash.erase_sector(self.slot_b_offset)?;
+        erase_slot_sectors(&mut self.flash, self.slot_a_offset, self.slot_sectors)?;
+        erase_slot_sectors(&mut self.flash, self.slot_b_offset, self.slot_sectors)?;
         self.flash.erase_sector(self.dek_offset)?;
         self.dek.zeroize();
         self.init_empty_cache();
@@ -585,27 +680,37 @@ impl<F: RawFlash, G: CryptoRng> PersistentStorage for KencFlashStorage<F, G> {
         if self.active == ActiveSlot::None {
             return Ok(());
         }
+        let slot_bytes = self.slot_bytes();
+        let trailer_off = self.trailer_offset();
         let next_gen = self.generation.checked_add(1).ok_or(StorageError::Io)?;
-        self.scratch.copy_from_slice(&self.cache);
+        if let (Some(src), Some(dst)) = (
+            self.cache.get(..slot_bytes),
+            self.scratch.get_mut(..slot_bytes),
+        ) {
+            dst.copy_from_slice(src);
+        }
         if let Some(s) = self.scratch.get_mut(8..16) {
             s.copy_from_slice(&next_gen.to_le_bytes());
         }
-        let body = self
-            .scratch
-            .get(0..SLOT_TRAILER_OFFSET)
-            .ok_or(StorageError::Io)?;
+        let body = self.scratch.get(0..trailer_off).ok_or(StorageError::Io)?;
         let digest = compute_slot_mac(&self.dek, body);
-        if let Some(s) = self.scratch.get_mut(SLOT_TRAILER_OFFSET..SECTOR_SIZE) {
+        if let Some(s) = self.scratch.get_mut(trailer_off..slot_bytes) {
             s.copy_from_slice(&digest);
         }
         let (target_slot, target_offset) = match self.active {
             ActiveSlot::SlotA => (ActiveSlot::SlotB, self.slot_b_offset),
             ActiveSlot::None | ActiveSlot::SlotB => (ActiveSlot::SlotA, self.slot_a_offset),
         };
-        self.flash.erase_sector(target_offset)?;
-        self.flash.write(target_offset, &self.scratch)?;
-        verify_flash_readback(&mut self.flash, target_offset, &self.scratch)?;
-        self.cache.copy_from_slice(&self.scratch);
+        erase_slot_sectors(&mut self.flash, target_offset, self.slot_sectors)?;
+        let slot_slice = self.scratch.get(..slot_bytes).ok_or(StorageError::Io)?;
+        self.flash.write(target_offset, slot_slice)?;
+        verify_flash_readback(&mut self.flash, target_offset, slot_slice)?;
+        if let (Some(src), Some(dst)) = (
+            self.scratch.get(..slot_bytes),
+            self.cache.get_mut(..slot_bytes),
+        ) {
+            dst.copy_from_slice(src);
+        }
         self.scratch.fill(0xFF);
         self.active = target_slot;
         self.generation = next_gen;
@@ -649,6 +754,34 @@ pub enum ResilientFlashStorage<F: RawFlash, G: CryptoRng> {
 }
 
 impl<F: RawFlash, G: CryptoRng> ResilientFlashStorage<F, G> {
+    /// Open [`KencFlashStorage`] without panicking and ALWAYS retain the raw flash handle on
+    /// error (`Self::Fault`) so explicit operator `factory_reset()` always succeeds (`KC-10`, `KA-19`).
+    #[must_use]
+    pub fn open(
+        flash: F,
+        rng: G,
+        slot_a_offset: u32,
+        slot_b_offset: u32,
+        dek_offset: u32,
+    ) -> Self {
+        match KencFlashStorage::open_retain_flash(
+            flash,
+            rng,
+            slot_a_offset,
+            slot_b_offset,
+            dek_offset,
+        ) {
+            Ok(inner) => Self::Ready(inner),
+            Err((flash, err)) => Self::Fault {
+                flash,
+                slot_a_offset,
+                slot_b_offset,
+                dek_offset,
+                err,
+            },
+        }
+    }
+
     /// Wrap the result of [`KencFlashStorage::open`] without panicking (`KA-19`).
     #[must_use]
     pub fn from_open_result(res: Result<KencFlashStorage<F, G>, StorageError>) -> Self {
@@ -740,8 +873,10 @@ impl<F: RawFlash, G: CryptoRng> PersistentStorage for ResilientFlashStorage<F, G
                 dek_offset,
                 ..
             } => {
-                flash.erase_sector(*slot_a_offset)?;
-                flash.erase_sector(*slot_b_offset)?;
+                let slot_sectors =
+                    infer_slot_sectors(*slot_a_offset, *slot_b_offset, *dek_offset);
+                erase_slot_sectors(flash, *slot_a_offset, slot_sectors)?;
+                erase_slot_sectors(flash, *slot_b_offset, slot_sectors)?;
                 flash.erase_sector(*dek_offset)?;
                 Ok(())
             }

@@ -314,8 +314,6 @@ impl RecentAckEntry {
 struct SessionSlot {
     peer_id: [u8; 8],
     active: DmSession,
-    /// Unconfirmed responder handshake session awaiting first valid `DM_DATA` (`KA-11`).
-    pending: Option<(DmSession, u64)>,
     last_activity_ms: u64,
     exchanged_dm: bool,
     unacked_failures: u8,
@@ -354,6 +352,9 @@ pub struct KestrelNode<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const 
     outbound: [OutboundEcho; 32],
     outbound_cursor: usize,
     sessions: [Option<SessionSlot>; MAX_SESSIONS],
+    /// Compact shared pool of unpromoted responder re-handshake sessions (`KA-11`, `KA-51`).
+    /// Keeping this separate from `SessionSlot` avoids doubling every DM slot's RAM footprint.
+    pending_sessions: [Option<([u8; 8], DmSession, u64)>; 2],
     groups: [Option<GroupChannel<MAX_PEERS>>; MAX_GROUPS],
     skd_watermarks: [SkdWatermark; MAX_PEERS],
     revoked_group_members: [Option<(usize, [u8; 8])>; MAX_PEERS],
@@ -408,6 +409,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             outbound: [OutboundEcho::empty(); 32],
             outbound_cursor: 0,
             sessions: [const { None }; MAX_SESSIONS],
+            pending_sessions: [const { None }; 2],
             groups: [const { None }; MAX_GROUPS],
             skd_watermarks: [SkdWatermark::empty(); MAX_PEERS],
             revoked_group_members: [None; MAX_PEERS],
@@ -525,9 +527,6 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             let mut drop_slot = false;
             if let Some(st) = slot.as_mut() {
                 st.active.expire_skipped_keys(now_ms, SKIPPED_KEY_TTL_MS);
-                if let Some((ref mut pend, _)) = st.pending {
-                    pend.expire_skipped_keys(now_ms, SKIPPED_KEY_TTL_MS);
-                }
                 let pinned = self.keystore.get(&st.peer_id).is_some_and(|r| r.pinned);
                 if !pinned
                     && st.last_activity_ms > 0
@@ -537,8 +536,17 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 }
             }
             if drop_slot {
-                *slot = None;
+                if let Some(st) = slot.take() {
+                    for p in &mut self.pending_sessions {
+                        if matches!(p, Some((pid, _, _)) if *pid == st.peer_id) {
+                            *p = None;
+                        }
+                    }
+                }
             }
+        }
+        for p in self.pending_sessions.iter_mut().flatten() {
+            p.1.expire_skipped_keys(now_ms, SKIPPED_KEY_TTL_MS);
         }
     }
 
@@ -569,9 +577,10 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         self.airtime_params = params;
     }
 
-    /// Update the regional hourly TX duty-cycle limit in permille (`KA-40`).
+    /// Update the regional hourly TX duty-cycle limit in permille without resetting the
+    /// accumulated rolling 60-minute airtime (`KA-40`, `KC-12`).
     pub fn set_duty_cycle_limit(&mut self, max_hourly_duty_permille: u32) {
-        self.duty_cycle = DutyCycleTracker::new(max_hourly_duty_permille, 70);
+        self.duty_cycle.set_limit(max_hourly_duty_permille, 70);
     }
 
     /// Explicitly revoke a member from `group_idx` so its allowlist entry and sender chain are
@@ -1411,10 +1420,10 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
     /// Returns `true` when `peer_id` has an unpromoted pending responder DM session (`KC-06`).
     #[must_use]
     pub fn has_pending_dm_session(&self, peer_id: &[u8; 8]) -> bool {
-        self.sessions
+        self.pending_sessions
             .iter()
             .flatten()
-            .any(|st| &st.peer_id == peer_id && st.pending.is_some())
+            .any(|(pid, _, _)| pid == peer_id)
     }
 
     /// Take the peer ID whose pending responder DM session was just promoted to active (`KC-06`).
@@ -1465,11 +1474,15 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             if let Some(st) = slot.as_mut() {
                 if st.peer_id == peer_id {
                     st.active = session;
-                    st.pending = None;
                     st.last_activity_ms = now_ms;
                     st.exchanged_dm = false;
                     st.unacked_failures = 0;
                     st.decrypt_failures = 0;
+                    for p in &mut self.pending_sessions {
+                        if matches!(p, Some((pid, _, _)) if *pid == peer_id) {
+                            *p = None;
+                        }
+                    }
                     return Ok(());
                 }
             }
@@ -1489,7 +1502,6 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                     *slot = Some(SessionSlot {
                         peer_id,
                         active: session,
-                        pending: None,
                         last_activity_ms: now_ms,
                         exchanged_dm: false,
                         unacked_failures: 0,
@@ -1530,10 +1542,16 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         let victim_idx = tier1_victim.or(tier2_victim).map(|(i, _)| i);
         if let Some(vi) = victim_idx {
             if let Some(slot) = self.sessions.get_mut(vi) {
+                if let Some(old) = slot.as_ref() {
+                    for p in &mut self.pending_sessions {
+                        if matches!(p, Some((pid, _, _)) if *pid == old.peer_id) {
+                            *p = None;
+                        }
+                    }
+                }
                 *slot = Some(SessionSlot {
                     peer_id,
                     active: session,
-                    pending: None,
                     last_activity_ms: now_ms,
                     exchanged_dm: false,
                     unacked_failures: 0,
@@ -1556,19 +1574,46 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         session: DmSession,
         now_ms: u64,
     ) -> Result<(), NodeError> {
-        for slot in &mut self.sessions {
-            if let Some(st) = slot.as_mut() {
-                if st.peer_id == peer_id {
-                    st.pending = Some((session, now_ms));
+        let has_active = self
+            .sessions
+            .iter()
+            .flatten()
+            .any(|st| st.peer_id == peer_id);
+        if has_active {
+            for p in &mut self.pending_sessions {
+                if matches!(p, Some((pid, _, _)) if *pid == peer_id) {
+                    *p = Some((peer_id, session, now_ms));
                     return Ok(());
                 }
             }
+            for p in &mut self.pending_sessions {
+                if p.is_none() {
+                    *p = Some((peer_id, session, now_ms));
+                    return Ok(());
+                }
+            }
+            // Evict oldest pending slot in the 2-slot shared pool.
+            let oldest_idx = self
+                .pending_sessions
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, p)| p.as_ref().map_or(0, |(_, _, ts)| *ts))
+                .map_or(0, |(i, _)| i);
+            if let Some(slot) = self.pending_sessions.get_mut(oldest_idx) {
+                *slot = Some((peer_id, session, now_ms));
+            }
+            return Ok(());
         }
         self.install_dm_session_at(peer_id, session, now_ms)
     }
 
     /// Remove an active/stale DM session for `peer_id` (for explicit re-pair / recovery, `KA-09`).
     pub fn remove_dm_session(&mut self, peer_id: &[u8; 8]) -> bool {
+        for p in &mut self.pending_sessions {
+            if matches!(p, Some((pid, _, _)) if pid == peer_id) {
+                *p = None;
+            }
+        }
         for slot in &mut self.sessions {
             if let Some(st) = slot {
                 if &st.peer_id == peer_id {
@@ -2399,27 +2444,29 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                         .position(|s| matches!(s, Some(st) if st.peer_id == hdr.src_id));
                     if let Some(idx) = sess_idx {
                         // KA-11 / KC-02: Try `active` session first; if it fails and a `pending`
-                        // responder session exists, try `pending` and promote ONLY on valid decrypt!
+                        // responder session exists in `pending_sessions`, try `pending` and promote
+                        // ONLY on valid decrypt!
                         let mut promoted = false;
-                        let dec_res =
-                            self.sessions
-                                .get_mut(idx)
-                                .and_then(Option::as_mut)
-                                .map(|st| {
-                                    match st.active.decrypt_dm_at_with_mtu(
-                                        raw,
-                                        now_ms,
-                                        max_frame_len,
-                                        pt_out,
-                                    ) {
-                                        Ok(ok) => {
-                                            st.last_activity_ms = now_ms;
-                                            st.exchanged_dm = true;
-                                            st.decrypt_failures = 0;
-                                            Ok(ok)
-                                        }
-                                        Err(first_err) => {
-                                            if let Some((mut pend, p_ts)) = st.pending.take() {
+                        let dec_res = if let Some(st) =
+                            self.sessions.get_mut(idx).and_then(Option::as_mut)
+                        {
+                            match st.active.decrypt_dm_at_with_mtu(
+                                raw,
+                                now_ms,
+                                max_frame_len,
+                                pt_out,
+                            ) {
+                                Ok(ok) => {
+                                    st.last_activity_ms = now_ms;
+                                    st.exchanged_dm = true;
+                                    st.decrypt_failures = 0;
+                                    Some(Ok(ok))
+                                }
+                                Err(first_err) => {
+                                    let mut pend_res = None;
+                                    for pslot in &mut self.pending_sessions {
+                                        if matches!(pslot, Some((pid, _, _)) if *pid == hdr.src_id) {
+                                            if let Some((pid, mut pend, p_ts)) = pslot.take() {
                                                 if let Ok(ok) = pend.decrypt_dm_at_with_mtu(
                                                     raw,
                                                     now_ms,
@@ -2432,16 +2479,25 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                     st.unacked_failures = 0;
                                                     st.decrypt_failures = 0;
                                                     promoted = true;
-                                                    return Ok(ok);
+                                                    pend_res = Some(Ok(ok));
+                                                } else {
+                                                    *pslot = Some((pid, pend, p_ts));
                                                 }
-                                                st.pending = Some((pend, p_ts));
                                             }
-                                            st.decrypt_failures =
-                                                st.decrypt_failures.saturating_add(1);
-                                            Err(first_err)
+                                            break;
                                         }
                                     }
-                                });
+                                    if let Some(ok) = pend_res {
+                                        Some(ok)
+                                    } else {
+                                        st.decrypt_failures = st.decrypt_failures.saturating_add(1);
+                                        Some(Err(first_err))
+                                    }
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         if promoted {
                             self.last_promoted_peer = Some(hdr.src_id);
                         }

@@ -154,6 +154,17 @@ impl DutyCycleTracker {
         }
     }
 
+    /// Update the hourly duty-cycle limit and relay share WITHOUT resetting the accumulated
+    /// rolling 60-minute airtime buckets (`KC-12`).
+    pub fn set_limit(&mut self, max_hourly_duty_permille: u32, relay_share_pct: u32) {
+        let clamped_permille = max_hourly_duty_permille.min(1000);
+        let clamped_share = relay_share_pct.min(100);
+        let max_hourly_ms = (3_600_000u64 * u64::from(clamped_permille) / 1000) as u32;
+        let relay_budget_ms = (u64::from(max_hourly_ms) * u64::from(clamped_share) / 100) as u32;
+        self.max_hourly_ms = max_hourly_ms;
+        self.relay_budget_ms = relay_budget_ms;
+    }
+
     /// Total TX airtime logged across the rolling 60-minute window.
     #[must_use]
     pub fn total_tx_ms(&self) -> u32 {
