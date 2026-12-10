@@ -844,6 +844,13 @@ pub struct BenchApp<
     chat_count: usize,
     geotz: GeoTzResolver,
     last_clock_minute: Option<u8>,
+    last_saved_ui_prefs: Option<[u8; 12]>,
+    /// Standard (non-DST) offset and region ID of the last persisted `ui_prefs` fix (`KC-111`),
+    /// so DST active/inactive transitions across reboots do not trigger redundant flash writes.
+    last_saved_tz_key: Option<(i16, u8)>,
+    /// Monotonic timestamp (ms) of the last periodic GPS-driven `ui_prefs` save attempt (`KC-111`)
+    /// used to enforce the minimum interval cap (and backoff on storage failure).
+    last_gps_save_attempt_ms: Option<u64>,
     peer_chain_epochs: [([u8; 8], u16); 16],
     /// Tracks peers that explicitly delivered a custom Mode A `SenderKeyDist` in this session
     /// so bench-dev beacon/epoch refresh never overwrites a live custom SKD for the same epoch.
@@ -1118,6 +1125,9 @@ impl<
             chat_count: 0,
             geotz: GeoTzResolver::new(),
             last_clock_minute: None,
+            last_saved_ui_prefs: None,
+            last_saved_tz_key: None,
+            last_gps_save_attempt_ms: None,
             peer_chain_epochs: [([0u8; 8], 0u16); 16],
             peer_custom_skd: [false; 16],
             admin_gate: AdminController::new(true, board_id_for_name(board_name), 13),
@@ -1723,6 +1733,9 @@ impl<
                     let tz_min = i16::from_le_bytes([pbuf[2], pbuf[3]]);
                     self.geotz.set_manual_offset(tz_min);
                 }
+                let tz = self.geotz.current_tz();
+                self.last_saved_ui_prefs = Some(pbuf);
+                self.last_saved_tz_key = Some((tz.std_offset_min, tz.region_id));
             }
         }
 
@@ -1768,7 +1781,7 @@ impl<
     }
 
     fn save_ui_prefs(&mut self) -> bool {
-        if !self.storage_ok {
+        if !self.storage_ok || self.fault_mode.is_some() {
             return false;
         }
         let mut pbuf = [0u8; 12];
@@ -1788,7 +1801,18 @@ impl<
             pbuf[8..12].copy_from_slice(&lon_b);
         }
         pbuf[1] = flags;
-        self.storage.write(UI_PREFS_STORAGE_KEY, &pbuf).is_ok()
+        // KC-111: Skip redundant flash erases/commits when persisted UI prefs are unchanged.
+        if self.last_saved_ui_prefs == Some(pbuf) {
+            return true;
+        }
+        if self.storage.write(UI_PREFS_STORAGE_KEY, &pbuf).is_ok() {
+            let tz = self.geotz.current_tz();
+            self.last_saved_ui_prefs = Some(pbuf);
+            self.last_saved_tz_key = Some((tz.std_offset_min, tz.region_id));
+            true
+        } else {
+            false
+        }
     }
 
     fn push_chat(&mut self, tag: [u8; 4], src_short: [u8; 4], text: &str) {
@@ -2252,8 +2276,16 @@ impl<
         self.ui_theme
     }
 
-    /// Set color theme (`Dark` or `Light`), persist to `KENC` flash, and refresh display.
+    /// Set color theme (`Dark` or `Light`), persist to `KENC` flash if changed (`KC-111`),
+    /// and refresh display.
     pub fn set_ui_theme(&mut self, theme: UiTheme) {
+        if self.ui_theme == theme
+            && self
+                .last_saved_ui_prefs
+                .is_some_and(|saved| saved[0] == theme as u8)
+        {
+            return;
+        }
         let now = self.clock.now_ms();
         self.ui_theme = theme;
         let _ = self.save_ui_prefs();
@@ -2298,15 +2330,73 @@ impl<
         self.flush_display(now);
     }
 
-    /// Update node coordinates and optional UTC Unix timestamp (from GPS or companion/Web SPA).
-    pub fn set_location_and_utc(&mut self, lat: f64, lon: f64, utc_unix_secs: Option<i64>) {
+    /// Minimum interval between periodic GPS-driven `ui_prefs.bin` flash commits (`KC-111`):
+    /// 6 hours -> at most 4 GPS-driven writes per 24 hours even in a fast-moving vehicle or
+    /// across a timezone cell boundary, keeping GPS persistence well inside RFC-0005 §4.5's
+    /// 11 commits/day ordinary flash wear budget.
+    const GPS_UI_PREFS_MIN_SAVE_INTERVAL_MS: u64 = 6 * 3600 * 1000;
+
+    /// Update node coordinates and optional UTC Unix timestamp from an explicit operator or
+    /// companion command (e.g. `loc <lat> <lon>`).
+    ///
+    /// Always persists `ui_prefs.bin` on any change (identical repeats are still skipped by
+    /// `save_ui_prefs` byte comparison); returns `true` if the updated prefs are durable.
+    pub fn set_location_and_utc(&mut self, lat: f64, lon: f64, utc_unix_secs: Option<i64>) -> bool {
         let now = self.clock.now_ms();
         if let Some(utc) = utc_unix_secs {
             let _ = self.geotz.update_fix(lat, lon, utc, now);
         } else {
             let _ = self.geotz.set_coords(lat, lon, now);
         }
-        let _ = self.save_ui_prefs();
+        let persisted = self.save_ui_prefs();
+        self.flush_display(now);
+        persisted
+    }
+
+    /// Update node coordinates and optional UTC Unix timestamp from a periodic hardware GPS fix.
+    ///
+    /// KC-111: Always updates `geotz` in RAM immediately for live clock/timezone display, while
+    /// persisting `ui_prefs.bin` to flash ONLY when:
+    /// - no coordinates have been persisted yet (subject to failure backoff), OR
+    /// - at least `GPS_UI_PREFS_MIN_SAVE_INTERVAL_MS` (6 h) has elapsed since the last periodic
+    ///   GPS save attempt AND either the non-DST timezone region `(std_offset_min, region_id)`
+    ///   changed OR coordinates moved more than `0.10 deg` (`10_000` in `1e-5` deg, wrapping the
+    ///   antimeridian) from the last persisted fix.
+    ///
+    /// Stationary same-region fixes therefore trigger zero flash writes (including across winter
+    /// and DST reboots), and moving/jitter/boundary cases are capped at <= 4 writes/day.
+    pub fn set_gps_location_and_utc(&mut self, lat: f64, lon: f64, utc_unix_secs: Option<i64>) {
+        let now = self.clock.now_ms();
+        if let Some(utc) = utc_unix_secs {
+            let _ = self.geotz.update_fix(lat, lon, utc, now);
+        } else {
+            let _ = self.geotz.set_coords(lat, lon, now);
+        }
+        let tz_now = self.geotz.resolve(now);
+        let tz_key_now = (tz_now.std_offset_min, tz_now.region_id);
+        let needs_persist = match (self.last_saved_ui_prefs, self.geotz.coords_e5()) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(saved), Some((lat_e5, lon_e5))) => {
+                if (saved[1] & 0x02) == 0 || self.last_saved_tz_key != Some(tz_key_now) {
+                    true
+                } else {
+                    let prev_lat = i32::from_le_bytes([saved[4], saved[5], saved[6], saved[7]]);
+                    let prev_lon = i32::from_le_bytes([saved[8], saved[9], saved[10], saved[11]]);
+                    let dlat = lat_e5.abs_diff(prev_lat);
+                    let raw_dlon = lon_e5.abs_diff(prev_lon);
+                    let dlon = raw_dlon.min(36_000_000u32.saturating_sub(raw_dlon));
+                    dlat > 10_000 || dlon > 10_000
+                }
+            }
+        };
+        let interval_ok = self
+            .last_gps_save_attempt_ms
+            .is_none_or(|t| now.saturating_sub(t) >= Self::GPS_UI_PREFS_MIN_SAVE_INTERVAL_MS);
+        if needs_persist && interval_ok {
+            self.last_gps_save_attempt_ms = Some(now);
+            let _ = self.save_ui_prefs();
+        }
         self.flush_display(now);
     }
 
@@ -5911,19 +6001,20 @@ impl<
                 } else {
                     utc_s.parse::<i64>().ok()
                 };
-                self.set_location_and_utc(lat, lon, utc_opt);
+                let persisted = self.set_location_and_utc(lat, lon, utc_opt);
                 let tz = self.geotz.current_tz();
                 let off_b = format_utc_offset(tz.total_offset_min);
                 let off_s = core::str::from_utf8(&off_b).unwrap_or("+00:00");
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL GEOTZ] lat={:.4} lon={:.4} offset_min={} utc={} dst={} manual={}",
+                    "[KESTREL GEOTZ] lat={:.4} lon={:.4} offset_min={} utc={} dst={} manual={} persisted={}",
                     lat,
                     lon,
                     tz.total_offset_min,
                     off_s,
                     tz.dst_active,
-                    self.geotz.is_manual()
+                    self.geotz.is_manual(),
+                    persisted
                 );
             }
             "time" => {
@@ -6047,6 +6138,11 @@ impl<
                         "[KESTREL ERR] dm_bridge failed (establish Noise_IK via dm_init first)"
                     );
                 }
+            }
+            "nrf_boot" => {
+                // Handled directly by the nRF52840 USB-CDC transport (`dev-1200-dfu`); accepted
+                // silently here so the board transport can forward every console byte losslessly
+                // without emitting `unknown_cmd=nrf_boot`.
             }
             _ => {
                 let _ = writeln!(

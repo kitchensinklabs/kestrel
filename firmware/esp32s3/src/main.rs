@@ -1576,7 +1576,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         for &b in &gps_uart_buf[..n] {
                             if let Some(fix) = nmea.push_byte(b) {
                                 if !has_gps_fix || last_gps_apply.elapsed().as_millis() >= 30_000 {
-                                    app.set_location_and_utc(
+                                    app.set_gps_location_and_utc(
                                         fix.lat_deg,
                                         fix.lon_deg,
                                         Some(fix.unix_secs as i64),

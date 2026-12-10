@@ -2421,3 +2421,500 @@ fn blocker2_dongle_nordic_right_aligned_4k_to_8k_migration_and_power_loss() {
     };
     assert_eq!(err, StorageError::Corrupt);
 }
+
+#[test]
+fn kc111_gps_wear_cap_dst_reboot_manual_loc_and_theme_retry() {
+    use kestrel_bench_app::FlashWearProfile;
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let mut node = rig_with(
+        "KC111",
+        NodeRole::Client,
+        RngMode::Good,
+        store.clone(),
+        false,
+    );
+    node.app.set_flash_wear_profile(FlashWearProfile::Nvmc10k);
+
+    // 1. First periodic GPS fix persists initial coordinates (1 write).
+    let w0 = store.borrow().writes.len();
+    // Winter timestamp (Jan 2026) in San Francisco.
+    node.app
+        .set_gps_location_and_utc(37.77490, -122.41940, Some(1_768_500_000));
+    let w1 = store.borrow().writes.len();
+    assert_eq!(
+        w1 - w0,
+        1,
+        "first GPS fix with no persisted coords should write ui_prefs once"
+    );
+
+    // 2. 100 stationary GPS updates with +-0.0005 deg jitter at 30 s cadence -> 0 writes.
+    for i in 1..=100i64 {
+        node.sh.now.set(node.sh.now.get() + 30_000);
+        let jitter = ((i % 5) as f64 - 2.0) * 0.0002;
+        node.app.set_gps_location_and_utc(
+            37.77490 + jitter,
+            -122.41940 - jitter,
+            Some(1_768_500_000 + i * 30),
+        );
+    }
+    assert_eq!(
+        store.borrow().writes.len(),
+        w1,
+        "stationary GPS updates must cause 0 additional flash writes"
+    );
+
+    // 3. Reboot onto the persisted store during July (DST active) -> 50 stationary jittered
+    //    fixes MUST still cause 0 ui_prefs writes (std_offset_min + region_id unchanged).
+    let mut rebooted = rig_with(
+        "KC111",
+        NodeRole::Client,
+        RngMode::Good,
+        store.clone(),
+        false,
+    );
+    rebooted
+        .app
+        .set_flash_wear_profile(FlashWearProfile::Nvmc10k);
+    let w_boot = store.borrow().writes.len();
+    let july_utc: i64 = 1_784_000_000; // July 2026 (PDT active)
+    for i in 1..=50i64 {
+        rebooted.sh.now.set(rebooted.sh.now.get() + 30_000);
+        let jitter = ((i % 5) as f64 - 2.0) * 0.0002;
+        rebooted.app.set_gps_location_and_utc(
+            37.77490 + jitter,
+            -122.41940 - jitter,
+            Some(july_utc + i * 30),
+        );
+    }
+    assert_eq!(
+        store.borrow().writes.len(),
+        w_boot,
+        "stationary GPS fixes after reboot during DST must cause 0 ui_prefs writes"
+    );
+
+    // 4. Moving 0.09 deg (< 0.10 deg threshold) even after 7 h -> 0 writes;
+    //    moving 0.11 deg in LONGITUDE (> 0.10 deg, latitude unchanged) -> 1 write.
+    rebooted
+        .sh
+        .now
+        .set(rebooted.sh.now.get() + 7 * 3_600_000);
+    rebooted
+        .app
+        .set_gps_location_and_utc(37.86490, -122.41940, Some(july_utc + 26_000));
+    assert_eq!(
+        store.borrow().writes.len(),
+        w_boot,
+        "0.09 deg move below 0.10 deg threshold must not write"
+    );
+    rebooted.sh.now.set(rebooted.sh.now.get() + 30_000);
+    rebooted
+        .app
+        .set_gps_location_and_utc(37.77490, -122.52940, Some(july_utc + 26_030));
+    let w_lon = store.borrow().writes.len();
+    assert_eq!(
+        w_lon - w_boot,
+        1,
+        "0.11 deg longitude move after interval must write once"
+    );
+
+    // 5. Immediate 0.25 deg move inside the 6 h wear cap -> 0 writes.
+    rebooted.sh.now.set(rebooted.sh.now.get() + 30_000);
+    rebooted
+        .app
+        .set_gps_location_and_utc(38.02490, -122.52940, Some(july_utc + 26_060));
+    assert_eq!(
+        store.borrow().writes.len(),
+        w_lon,
+        "GPS move within 6 h minimum save interval must be capped (0 writes)"
+    );
+
+    // 6. 24 h of timezone-cell-edge oscillation (2,880 fixes 30 s apart straddling -114.0 deg) ->
+    //    MUST be capped at <= 4 writes per 24 h!
+    let w_edge_start = store.borrow().writes.len();
+    for i in 0..2_880u64 {
+        rebooted.sh.now.set(rebooted.sh.now.get() + 30_000);
+        let lon = if i % 2 == 0 { -114.0001 } else { -113.9999 };
+        rebooted
+            .app
+            .set_gps_location_and_utc(40.05, lon, Some(july_utc + 30_000 + (i as i64) * 30));
+    }
+    let edge_writes = store.borrow().writes.len() - w_edge_start;
+    assert!(
+        edge_writes <= 4,
+        "24 h timezone cell-edge jitter must be capped at <= 4 writes/day, got {edge_writes}"
+    );
+
+    // 7. Antimeridian wrap (Taveuni, Fiji: Pacific/Fiji UTC+12 on both sides of +-180 deg):
+    //    save near +179.999, then after 7 h jitter to -179.999 (~0.002 deg) -> 0 writes
+    //    (must not treat 359.998 deg raw difference as > 0.10 deg!).
+    assert!(rebooted
+        .app
+        .set_location_and_utc(-16.8, 179.999, Some(july_utc + 200_000)));
+    let w_anti = store.borrow().writes.len();
+    rebooted
+        .sh
+        .now
+        .set(rebooted.sh.now.get() + 7 * 3_600_000);
+    rebooted
+        .app
+        .set_gps_location_and_utc(-16.8, -179.999, Some(july_utc + 225_200));
+    assert_eq!(
+        store.borrow().writes.len(),
+        w_anti,
+        "antimeridian +-180 deg jitter within 0.002 deg must not write"
+    );
+
+    // 8. Manual operator `set_location_and_utc` small correction (< 0.10 deg) MUST persist
+    //    immediately and survive reboot.
+    let w_man0 = store.borrow().writes.len();
+    assert!(rebooted
+        .app
+        .set_location_and_utc(37.77490, -122.41940, None));
+    let w_man1 = store.borrow().writes.len();
+    assert_eq!(w_man1 - w_man0, 1);
+    assert!(rebooted
+        .app
+        .set_location_and_utc(37.82490, -122.41940, None));
+    let w_man2 = store.borrow().writes.len();
+    assert_eq!(
+        w_man2 - w_man1,
+        1,
+        "manual loc correction < 0.10 deg must still persist"
+    );
+    // Check persisted ui_prefs bytes contain the updated lat (3_782_490).
+    let saved_prefs = store
+        .borrow()
+        .map
+        .get("ui_prefs.bin")
+        .expect("ui_prefs persisted")
+        .clone();
+    let saved_lat_e5 =
+        i32::from_le_bytes([saved_prefs[4], saved_prefs[5], saved_prefs[6], saved_prefs[7]]);
+    assert_eq!(saved_lat_e5, 3_782_490);
+
+    // 9. Theme persistence: unchanged theme -> 0 writes; failed theme write MUST retry once
+    //    storage recovers; repeated unchanged persisted theme -> 0 writes.
+    let cur = rebooted.app.ui_theme();
+    let w_t0 = store.borrow().writes.len();
+    rebooted.app.set_ui_theme(cur);
+    assert_eq!(
+        store.borrow().writes.len(),
+        w_t0,
+        "unchanged persisted set_ui_theme must not write"
+    );
+    let other = match cur {
+        kestrel_bench_app::UiTheme::Dark => kestrel_bench_app::UiTheme::Light,
+        kestrel_bench_app::UiTheme::Light => kestrel_bench_app::UiTheme::Dark,
+    };
+    store.borrow_mut().fail_write_key = Some("ui_prefs.bin");
+    rebooted.app.set_ui_theme(other);
+    assert_eq!(store.borrow().writes.len(), w_t0);
+    store.borrow_mut().fail_write_key = None;
+    rebooted.app.set_ui_theme(other);
+    let w_t1 = store.borrow().writes.len();
+    assert_eq!(
+        w_t1 - w_t0,
+        1,
+        "failed set_ui_theme must retry when called again after storage recovers"
+    );
+    rebooted.app.set_ui_theme(other);
+    assert_eq!(
+        store.borrow().writes.len(),
+        w_t1,
+        "repeating persisted theme must cause 0 writes"
+    );
+}
+
+#[test]
+fn kc113_flash_verified_flush_model_zero_rollback_across_odd_and_even_bursts() {
+    use kestrel_bench_app::storage::{
+        next_slot_to_flush, slot_header_generation, KencFlashStorage, RawFlash, FLUSH_DIRTY_A,
+        FLUSH_DIRTY_B, MAX_SLOT_SIZE, SECTOR_SIZE,
+    };
+    use kestrel_hal::{SecureStorage, StorageError};
+
+    const TOTAL: usize = SECTOR_SIZE * 5;
+    const SLOT_A: u32 = 0;
+    const SLOT_B: u32 = (SECTOR_SIZE * 2) as u32;
+    const DEK_OFF: u32 = (SECTOR_SIZE * 4) as u32;
+
+    #[derive(Clone)]
+    struct RawVecFlash(Vec<u8>);
+    impl RawFlash for RawVecFlash {
+        fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), StorageError> {
+            let s = offset as usize;
+            buf.copy_from_slice(&self.0[s..s + buf.len()]);
+            Ok(())
+        }
+        fn erase_sector(&mut self, offset: u32) -> Result<(), StorageError> {
+            let s = offset as usize;
+            self.0[s..s + SECTOR_SIZE].fill(0xFF);
+            Ok(())
+        }
+        fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
+            let s = offset as usize;
+            self.0[s..s + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    struct MirrorState {
+        mirror: Vec<u8>,
+        phys: Vec<u8>,
+        dirty: u8,
+        mpsl_mode: bool,
+        flash_gens: [Option<u64>; 2],
+        fault: bool,
+        phys_erases: usize,
+    }
+
+    #[derive(Clone)]
+    struct ModelFlash(Rc<RefCell<MirrorState>>);
+    impl RawFlash for ModelFlash {
+        fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), StorageError> {
+            let st = self.0.borrow();
+            let s = offset as usize;
+            let src = if st.mpsl_mode { &st.mirror } else { &st.phys };
+            buf.copy_from_slice(&src[s..s + buf.len()]);
+            Ok(())
+        }
+        fn erase_sector(&mut self, offset: u32) -> Result<(), StorageError> {
+            let mut st = self.0.borrow_mut();
+            if st.fault {
+                return Err(StorageError::Io);
+            }
+            let s = offset as usize;
+            if !st.mpsl_mode {
+                st.phys[s..s + SECTOR_SIZE].fill(0xFF);
+                st.phys_erases += 1;
+            }
+            st.mirror[s..s + SECTOR_SIZE].fill(0xFF);
+            if st.mpsl_mode {
+                let page = s / SECTOR_SIZE;
+                st.dirty |= match page {
+                    0 | 1 => FLUSH_DIRTY_A,
+                    2 | 3 => FLUSH_DIRTY_B,
+                    _ => 1 << 2,
+                };
+            }
+            Ok(())
+        }
+        fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
+            let mut st = self.0.borrow_mut();
+            if st.fault {
+                return Err(StorageError::Io);
+            }
+            let s = offset as usize;
+            if !st.mpsl_mode {
+                st.phys[s..s + data.len()].copy_from_slice(data);
+            }
+            st.mirror[s..s + data.len()].copy_from_slice(data);
+            if st.mpsl_mode {
+                let p0 = s / SECTOR_SIZE;
+                let p1 = (s + data.len().saturating_sub(1)) / SECTOR_SIZE;
+                for p in p0..=p1 {
+                    st.dirty |= match p {
+                        0 | 1 => FLUSH_DIRTY_A,
+                        2 | 3 => FLUSH_DIRTY_B,
+                        _ => 1 << 2,
+                    };
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn crash_open_gen(phys: &[u8]) -> u64 {
+        let opened = KencFlashStorage::open(
+            RawVecFlash(phys.to_vec()),
+            Rng::good([0xCA; 32]),
+            SLOT_A,
+            SLOT_B,
+            DEK_OFF,
+        )
+        .expect("KC-113 crash image MUST open without Corrupt/zero-valid slots");
+        opened.generation()
+    }
+
+    /// Execute one single-slot pass of the nRF52840 flusher, verifying crash-open generation >=
+    /// `durable_gen` after EVERY physical page erase and program micro-step!
+    fn flush_one_slot_checked(
+        state: &Rc<RefCell<MirrorState>>,
+        durable_gen: &mut u64,
+        fail_first_page: bool,
+    ) -> bool {
+        let (slot_idx, stage, staged_gen) = {
+            let mut st = state.borrow_mut();
+            if st.fault || st.dirty == 0 {
+                return false;
+            }
+            let mirror_gens = [
+                slot_header_generation(&st.mirror[0..16]),
+                slot_header_generation(&st.mirror[MAX_SLOT_SIZE..MAX_SLOT_SIZE + 16]),
+            ];
+            let (skip_mask, chosen) = next_slot_to_flush(st.dirty, st.flash_gens, mirror_gens);
+            st.dirty &= !skip_mask;
+            let Some(idx) = chosen else {
+                return false;
+            };
+            let bit = if idx == 0 {
+                FLUSH_DIRTY_A
+            } else {
+                FLUSH_DIRTY_B
+            };
+            st.dirty &= !bit;
+            let off = idx * MAX_SLOT_SIZE;
+            (idx, st.mirror[off..off + MAX_SLOT_SIZE].to_vec(), mirror_gens[idx])
+        };
+
+        let off = slot_idx * MAX_SLOT_SIZE;
+        // Micro-step 1: erase page 0
+        {
+            let mut st = state.borrow_mut();
+            st.phys[off..off + SECTOR_SIZE].fill(0xFF);
+            st.phys_erases += 1;
+        }
+        let g1 = crash_open_gen(&state.borrow().phys);
+        assert!(
+            g1 >= *durable_gen,
+            "KC-113 rollback on slot {slot_idx} page0 erase: opened {g1} < durable {}",
+            *durable_gen
+        );
+        if fail_first_page {
+            let mut st = state.borrow_mut();
+            st.flash_gens[slot_idx] = None;
+            st.fault = true;
+            return true;
+        }
+        // Micro-step 2: program page 0
+        state.borrow_mut().phys[off..off + SECTOR_SIZE].copy_from_slice(&stage[..SECTOR_SIZE]);
+        let g2 = crash_open_gen(&state.borrow().phys);
+        assert!(
+            g2 >= *durable_gen,
+            "KC-113 rollback on slot {slot_idx} page0 write: opened {g2} < durable {}",
+            *durable_gen
+        );
+        // Micro-step 3: erase page 1
+        {
+            let mut st = state.borrow_mut();
+            st.phys[off + SECTOR_SIZE..off + MAX_SLOT_SIZE].fill(0xFF);
+            st.phys_erases += 1;
+        }
+        let g3 = crash_open_gen(&state.borrow().phys);
+        assert!(
+            g3 >= *durable_gen,
+            "KC-113 rollback on slot {slot_idx} page1 erase: opened {g3} < durable {}",
+            *durable_gen
+        );
+        // Micro-step 4: program page 1
+        state.borrow_mut().phys[off + SECTOR_SIZE..off + MAX_SLOT_SIZE]
+            .copy_from_slice(&stage[SECTOR_SIZE..MAX_SLOT_SIZE]);
+        let g4 = crash_open_gen(&state.borrow().phys);
+        assert!(
+            g4 >= *durable_gen,
+            "KC-113 rollback on slot {slot_idx} page1 write: opened {g4} < durable {}",
+            *durable_gen
+        );
+        *durable_gen = (*durable_gen).max(g4);
+        state.borrow_mut().flash_gens[slot_idx] = staged_gen;
+        true
+    }
+
+    fn setup_store(start_b_newest: bool) -> (Rc<RefCell<MirrorState>>, KencFlashStorage<ModelFlash, Rng>, u64) {
+        let state = Rc::new(RefCell::new(MirrorState {
+            mirror: vec![0xFFu8; TOTAL],
+            phys: vec![0xFFu8; TOTAL],
+            dirty: 0,
+            mpsl_mode: false,
+            flash_gens: [None, None],
+            fault: false,
+            phys_erases: 0,
+        }));
+        let mut st = KencFlashStorage::open(
+            ModelFlash(state.clone()),
+            Rng::good([0x13; 32]),
+            SLOT_A,
+            SLOT_B,
+            DEK_OFF,
+        )
+        .expect("fresh open");
+        st.write("k", b"boot0").unwrap();
+        st.commit_dual_slot().unwrap();
+        // Make Slot A strictly newer or Slot B strictly newer on physical flash.
+        st.write("k", b"init1").unwrap();
+        if start_b_newest {
+            st.write("k", b"init2").unwrap();
+        }
+        // Enable runtime MPSL mirrored mode (mirror == phys).
+        {
+            let mut s = state.borrow_mut();
+            s.mirror = s.phys.clone();
+            s.flash_gens = [
+                slot_header_generation(&s.mirror[0..16]),
+                slot_header_generation(&s.mirror[MAX_SLOT_SIZE..MAX_SLOT_SIZE + 16]),
+            ];
+            s.mpsl_mode = true;
+            assert!(s.flash_gens[0].is_some() && s.flash_gens[1].is_some());
+            if start_b_newest {
+                assert!(s.flash_gens[1] > s.flash_gens[0]);
+            } else {
+                assert!(s.flash_gens[0] > s.flash_gens[1]);
+            }
+        }
+        let durable = crash_open_gen(&state.borrow().phys);
+        (state, st, durable)
+    }
+
+    // 1. Test ALL pending burst sizes k = 1..=7 in BOTH orientations (A newest & B newest).
+    for start_b_newest in [false, true] {
+        for k in 1..=7u32 {
+            let (state, mut st, mut durable) = setup_store(start_b_newest);
+            for i in 0..k {
+                let val = format!("burst_{k}_{i}");
+                st.write("k", val.as_bytes()).unwrap();
+            }
+            while flush_one_slot_checked(&state, &mut durable, false) {}
+            assert_eq!(durable, st.generation());
+            assert_eq!(crash_open_gen(&state.borrow().phys), st.generation());
+        }
+    }
+
+    // 2. Audit's exact 5-commit mid-flush interleaving (`CCFCCCD` — 2 commits, flush 1 slot,
+    //    3 commits while second slot still pending, then drain) in BOTH orientations ->
+    //    MUST have ZERO rollback states!
+    for start_b_newest in [false, true] {
+        let (state, mut st, mut durable) = setup_store(start_b_newest);
+        st.write("k", b"c1").unwrap();
+        st.write("k", b"c2").unwrap();
+        assert!(flush_one_slot_checked(&state, &mut durable, false));
+        st.write("k", b"c3").unwrap();
+        st.write("k", b"c4").unwrap();
+        st.write("k", b"c5").unwrap();
+        while flush_one_slot_checked(&state, &mut durable, false) {}
+        assert_eq!(durable, st.generation());
+    }
+
+    // 3. Skip-identical check: marking a slot dirty whose mirror gen already equals flash_gens
+    //    clears its dirty bit with ZERO physical erases.
+    {
+        let (state, _st, mut durable) = setup_store(false);
+        let erases_before = state.borrow().phys_erases;
+        state.borrow_mut().dirty = FLUSH_DIRTY_A | FLUSH_DIRTY_B;
+        assert!(!flush_one_slot_checked(&state, &mut durable, false));
+        assert_eq!(state.borrow().dirty, 0);
+        assert_eq!(state.borrow().phys_erases, erases_before);
+    }
+
+    // 4. Systemic flush fault stops immediately after Slot 1 fails without erasing Slot 2,
+    //    leaving the intact durable generation openable after reboot.
+    {
+        let (state, mut st, mut durable) = setup_store(false);
+        st.write("k", b"f1").unwrap();
+        st.write("k", b"f2").unwrap();
+        assert!(flush_one_slot_checked(&state, &mut durable, true));
+        assert!(state.borrow().fault);
+        // Subsequent pass must refuse to touch the other slot.
+        assert!(!flush_one_slot_checked(&state, &mut durable, false));
+        assert_eq!(crash_open_gen(&state.borrow().phys), durable);
+    }
+}

@@ -28,6 +28,75 @@ const SLOT_VERSION: u16 = 2;
 const SLOT_HEADER_LEN: usize = 16;
 const SLOT_TRAILER_LEN: usize = 32;
 
+/// Parse the 64-bit monotonic commit generation from a raw 16-byte KENC slot header (`KC-113`).
+/// Returns `None` if the slice is too short or does not begin with `SLOT_MAGIC` (`b"KSTF"`).
+#[must_use]
+pub fn slot_header_generation(hdr: &[u8]) -> Option<u64> {
+    if hdr.len() < SLOT_HEADER_LEN || hdr.get(0..4) != Some(&SLOT_MAGIC[..]) {
+        return None;
+    }
+    let bytes: [u8; 8] = hdr.get(8..16)?.try_into().ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
+/// Dirty-mask bit for A/B flash mirror Slot A (`KC-113`).
+pub const FLUSH_DIRTY_A: u8 = 1 << 0;
+/// Dirty-mask bit for A/B flash mirror Slot B (`KC-113`).
+pub const FLUSH_DIRTY_B: u8 = 1 << 1;
+
+/// Choose at most one A/B mirror slot to flush next based on the generations last verified
+/// **on physical flash** (`KC-113`).
+///
+/// Returns `(skip_mask, chosen_slot)`:
+/// - `skip_mask` lists any dirty slot whose RAM mirror already holds a valid header with the
+///   exact generation already verified on physical flash (so its dirty bit can be cleared without
+///   erasing/rewriting identical flash contents).
+/// - `chosen_slot` is `Some(0)` for Slot A or `Some(1)` for Slot B when at least one dirty slot
+///   differs from flash. When both slots are dirty and differ from flash, picks the slot holding
+///   the **lower** generation on physical flash (`None < Some(_)`) so the physical slot holding
+///   the highest durable generation on flash remains untouched throughout this erase/program pass.
+///   Callers MUST flush only that single slot, update `flash_gens[slot]` after verification, and
+///   re-evaluate on the next pass.
+#[must_use]
+pub fn next_slot_to_flush(
+    dirty_mask: u8,
+    flash_gens: [Option<u64>; 2],
+    mirror_gens: [Option<u64>; 2],
+) -> (u8, Option<usize>) {
+    let mut skip_mask = 0u8;
+    if (dirty_mask & FLUSH_DIRTY_A) != 0
+        && mirror_gens[0].is_some()
+        && mirror_gens[0] == flash_gens[0]
+    {
+        skip_mask |= FLUSH_DIRTY_A;
+    }
+    if (dirty_mask & FLUSH_DIRTY_B) != 0
+        && mirror_gens[1].is_some()
+        && mirror_gens[1] == flash_gens[1]
+    {
+        skip_mask |= FLUSH_DIRTY_B;
+    }
+    let rem = (dirty_mask & (FLUSH_DIRTY_A | FLUSH_DIRTY_B)) & !skip_mask;
+    let chosen = match ((rem & FLUSH_DIRTY_A) != 0, (rem & FLUSH_DIRTY_B) != 0) {
+        (false, false) => None,
+        (true, false) => Some(0),
+        (false, true) => Some(1),
+        (true, true) => {
+            let b_older_on_flash = match (flash_gens[0], flash_gens[1]) {
+                (Some(fa), Some(fb)) => fb < fa,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if b_older_on_flash {
+                Some(1)
+            } else {
+                Some(0)
+            }
+        }
+    };
+    (skip_mask, chosen)
+}
+
 const DEK_MAGIC: [u8; 4] = *b"KDEK";
 const DEK_VERSION: u16 = 1;
 const DEK_RECORD_LEN: usize = 72; // magic(4) + ver(2) + rsv(2) + dek(32) + mac(32)
