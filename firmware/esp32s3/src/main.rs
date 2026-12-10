@@ -15,6 +15,9 @@
 //! - `--features station-g2`: **B&Q Consulting Station G2** (SPI2 `SCK=12, MOSI=13, MISO=14`,
 //!   SX1262 `CS=11, RST=21, BUSY=47, DIO1=48` driving external 35 dBm P1dB PA + ultra-low-NF LNA
 //!   via DIO2, 1.3" SH1107 128x64 OLED on I2C0 `SDA=5, SCL=6` @ `0x3C`, user button `GPIO38`)
+//! - `--features tdongle-s3`: **LilyGO T-Dongle-S3** (USB-A BLE 5.0 `KS-BLE-1` Piconet Dongle
+//!   with 0.96" 160x80 ST7735S IPS TFT on SPI2 `SCK=5, MOSI=3, CS=4, DC=2, RST=1, BL=38 active-low`,
+//!   APA102 RGB LED `DIN=40, CLK=39`, `BOOT/User=0`, KENC flash, USB-JTAG Console + Companion CLI)
 
 #![no_std]
 #![no_main]
@@ -26,6 +29,7 @@ mod epd47;
 #[cfg(feature = "station-g2")]
 mod gps;
 
+#[cfg(not(feature = "tdongle-s3"))]
 use core::cell::RefCell;
 
 use embassy_futures::join::join;
@@ -52,11 +56,19 @@ use kestrel_bench_app::storage::{RawFlash, ResilientFlashStorage, SECTOR_SIZE};
 #[cfg(feature = "station-g2")]
 use kestrel_bench_app::BoardRfPower;
 use kestrel_bench_app::{BenchApp, SerialConsole, StatusLed};
-#[cfg(any(feature = "t3s3", feature = "station-g2"))]
+#[cfg(any(
+    feature = "t3s3",
+    feature = "station-g2",
+    all(feature = "tdongle-s3", feature = "ble-peripheral")
+))]
 use kestrel_core::piconet::ROLE_FLAG_GATEWAY;
 #[cfg(not(any(feature = "t3s3", feature = "station-g2")))]
 use kestrel_core::piconet::ROLE_FLAG_HANDHELD;
-#[cfg(not(any(feature = "t3s3", feature = "xiao-s3")))]
+#[cfg(not(any(
+    feature = "t3s3",
+    feature = "xiao-s3",
+    all(feature = "tdongle-s3", not(feature = "ble-peripheral"))
+)))]
 use kestrel_core::piconet::ROLE_FLAG_ROUTER;
 use kestrel_core::piconet::{PiconetInfoRecord, KS_BLE_PROTO_VERSION};
 use kestrel_core::routing::NodeRole;
@@ -91,6 +103,7 @@ impl RawFlash for EspRawFlash<'_> {
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
+#[cfg(not(feature = "tdongle-s3"))]
 struct SharedSpiSx1262Bus<'a, 'd> {
     spi: &'a RefCell<Spi<'d, Blocking>>,
     cs: Output<'d>,
@@ -101,6 +114,7 @@ struct SharedSpiSx1262Bus<'a, 'd> {
     delay: Delay,
 }
 
+#[cfg(not(feature = "tdongle-s3"))]
 impl Sx126xBus for SharedSpiSx1262Bus<'_, '_> {
     fn spi_transfer_in_place(&mut self, buf: &mut [u8]) -> Result<(), RadioError> {
         let mut spi = self.spi.borrow_mut();
@@ -140,6 +154,34 @@ impl Sx126xBus for SharedSpiSx1262Bus<'_, '_> {
                 pin.set_high();
             }
         }
+    }
+}
+
+#[cfg(feature = "tdongle-s3")]
+struct NullSx126xBus {
+    delay: Delay,
+}
+
+#[cfg(feature = "tdongle-s3")]
+impl Sx126xBus for NullSx126xBus {
+    fn spi_transfer_in_place(&mut self, _buf: &mut [u8]) -> Result<(), RadioError> {
+        Err(RadioError::HardwareFault)
+    }
+
+    fn set_reset_low(&mut self, _low: bool) -> Result<(), RadioError> {
+        Ok(())
+    }
+
+    fn is_busy(&mut self) -> Result<bool, RadioError> {
+        Ok(false)
+    }
+
+    fn is_dio1_high(&mut self) -> Result<bool, RadioError> {
+        Ok(false)
+    }
+
+    fn delay_ms(&mut self, ms: u32) {
+        self.delay.delay_millis(ms);
     }
 }
 
@@ -212,6 +254,61 @@ impl StatusLed for ActiveLowLed<'_> {
             self.pin.set_low();
         } else {
             self.pin.set_high();
+        }
+    }
+}
+
+#[cfg(feature = "tdongle-s3")]
+struct Apa102Led<'d> {
+    din: Output<'d>,
+    clk: Output<'d>,
+}
+
+#[cfg(feature = "tdongle-s3")]
+impl<'d> Apa102Led<'d> {
+    fn write_byte(&mut self, b: u8) {
+        for bit in (0..8).rev() {
+            if ((b >> bit) & 1) != 0 {
+                self.din.set_high();
+            } else {
+                self.din.set_low();
+            }
+            self.clk.set_high();
+            self.clk.set_low();
+        }
+    }
+
+    fn set_rgb(&mut self, r: u8, g: u8, b: u8, brightness: u8) {
+        // APA102 frame: 4x 0x00 start, [0xE0|brightness(0..31), B, G, R], 4x 0xFF end.
+        for _ in 0..4 {
+            self.write_byte(0x00);
+        }
+        self.write_byte(0xE0 | (brightness & 0x1F));
+        self.write_byte(b);
+        self.write_byte(g);
+        self.write_byte(r);
+        for _ in 0..4 {
+            self.write_byte(0xFF);
+        }
+    }
+
+    /// Convert hue (`0..360`), saturation (`0..=255`), value (`0..=255`) to `(r, g, b)`.
+    fn hsv_to_rgb(hue_deg: u16, sat: u8, val: u8) -> (u8, u8, u8) {
+        let h = hue_deg % 360;
+        let region = (h / 60) as u8;
+        let rem = ((h % 60) as u32 * 255) / 60;
+        let v = u32::from(val);
+        let s = u32::from(sat);
+        let p = (v * (255 - s)) / 255;
+        let q = (v * (255 - (s * rem) / 255)) / 255;
+        let t = (v * (255 - (s * (255 - rem)) / 255)) / 255;
+        match region {
+            0 => (v as u8, t as u8, p as u8),
+            1 => (q as u8, v as u8, p as u8),
+            2 => (p as u8, v as u8, t as u8),
+            3 => (p as u8, q as u8, v as u8),
+            4 => (t as u8, p as u8, v as u8),
+            _ => (v as u8, p as u8, q as u8),
         }
     }
 }
@@ -336,13 +433,31 @@ struct BoardPeripherals {
     gpio48: esp_hal::peripherals::GPIO48<'static>,
 }
 
+#[cfg(feature = "tdongle-s3")]
+struct BoardPeripherals {
+    usb_device: esp_hal::peripherals::USB_DEVICE<'static>,
+    bt: esp_hal::peripherals::BT<'static>,
+    flash: esp_hal::peripherals::FLASH<'static>,
+    spi2: esp_hal::peripherals::SPI2<'static>,
+    gpio0: esp_hal::peripherals::GPIO0<'static>,
+    gpio1: esp_hal::peripherals::GPIO1<'static>,
+    gpio2: esp_hal::peripherals::GPIO2<'static>,
+    gpio3: esp_hal::peripherals::GPIO3<'static>,
+    gpio4: esp_hal::peripherals::GPIO4<'static>,
+    gpio5: esp_hal::peripherals::GPIO5<'static>,
+    gpio38: esp_hal::peripherals::GPIO38<'static>,
+    gpio39: esp_hal::peripherals::GPIO39<'static>,
+    gpio40: esp_hal::peripherals::GPIO40<'static>,
+}
+
 #[cfg(all(
     feature = "tdeck",
     not(any(
         feature = "t3s3",
         feature = "xiao-s3",
         feature = "t5s3-pro",
-        feature = "station-g2"
+        feature = "station-g2",
+        feature = "tdongle-s3"
     ))
 ))]
 struct BoardPeripherals {
@@ -484,13 +599,31 @@ fn main() -> ! {
         gpio48: peripherals.GPIO48,
     };
 
+    #[cfg(feature = "tdongle-s3")]
+    let hw = BoardPeripherals {
+        usb_device: peripherals.USB_DEVICE,
+        bt: peripherals.BT,
+        flash: peripherals.FLASH,
+        spi2: peripherals.SPI2,
+        gpio0: peripherals.GPIO0,
+        gpio1: peripherals.GPIO1,
+        gpio2: peripherals.GPIO2,
+        gpio3: peripherals.GPIO3,
+        gpio4: peripherals.GPIO4,
+        gpio5: peripherals.GPIO5,
+        gpio38: peripherals.GPIO38,
+        gpio39: peripherals.GPIO39,
+        gpio40: peripherals.GPIO40,
+    };
+
     #[cfg(all(
         feature = "tdeck",
         not(any(
             feature = "t3s3",
             feature = "xiao-s3",
             feature = "t5s3-pro",
-            feature = "station-g2"
+            feature = "station-g2",
+            feature = "tdongle-s3"
         ))
     ))]
     let hw = BoardPeripherals {
@@ -704,7 +837,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
             feature = "t3s3",
             feature = "xiao-s3",
             feature = "t5s3-pro",
-            feature = "station-g2"
+            feature = "station-g2",
+            feature = "tdongle-s3"
         ))
     ))]
     {
@@ -1613,6 +1747,257 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         app.trigger_beacon();
                     } else if held >= 35 {
                         page = (page + 1) % 3;
+                        app.set_ui_page(page);
+                    }
+                }
+
+                Timer::after(Duration::from_millis(2)).await;
+            }
+        };
+        join(ble_fut, app_fut).await;
+    }
+
+    #[cfg(feature = "tdongle-s3")]
+    {
+        console.write_str(
+            "\r\n[KESTREL] Starting LilyGO T-Dongle-S3 (ESP32-S3 BLE 5.0 Dongle + ST7735S 160x80 IPS + APA102)...\r\n",
+        );
+
+        let mut apa_led = Apa102Led {
+            din: Output::new(hw.gpio40, Level::Low, OutputConfig::default()),
+            clk: Output::new(hw.gpio39, Level::Low, OutputConfig::default()),
+        };
+        apa_led.set_rgb(0, 24, 48, 2);
+
+        let user_btn = Input::new(hw.gpio0, InputConfig::default().with_pull(Pull::Up));
+
+        let spi = Spi::new(
+            hw.spi2,
+            SpiConfig::default()
+                .with_frequency(Rate::from_mhz(26))
+                .with_mode(SpiMode::_0),
+        )
+        .expect("SPI2 init")
+        .with_sck(hw.gpio5)
+        .with_mosi(hw.gpio3);
+
+        let tft_cs = Output::new(hw.gpio4, Level::High, OutputConfig::default());
+        let tft_dc = Output::new(hw.gpio2, Level::Low, OutputConfig::default());
+        let tft_rst = Output::new(hw.gpio1, Level::High, OutputConfig::default());
+        let tft_bl = Output::new(hw.gpio38, Level::High, OutputConfig::default());
+        let tft = display::st7735::St7735Tft::init(spi, tft_cs, tft_dc, tft_rst, tft_bl, &delay);
+
+        let bus = NullSx126xBus { delay };
+        let flash = EspRawFlash(FlashStorage::new(hw.flash));
+        let mut storage = ResilientFlashStorage::open(
+            flash,
+            EspHwRng {
+                rng: Trng::try_new().expect("hardware TRNG"),
+            },
+            KENC_SLOT_A_OFFSET,
+            KENC_SLOT_B_OFFSET,
+            KENC_DEK_OFFSET,
+        );
+
+        let mut app = BenchApp::new_persistent_staged(
+            "t-dongle-s3",
+            NodeRole::Client,
+            bus,
+            hw_cfg,
+            console,
+            rng,
+            clock,
+            NoopLed,
+            tft,
+            &mut storage,
+        );
+        app.finish_persistent_boot();
+
+        #[cfg(feature = "ble-peripheral")]
+        let role_flags = ROLE_FLAG_HANDHELD | ROLE_FLAG_ROUTER | ROLE_FLAG_GATEWAY;
+        #[cfg(not(feature = "ble-peripheral"))]
+        let role_flags = ROLE_FLAG_HANDHELD;
+
+        let local_info = PiconetInfoRecord {
+            proto_ver: KS_BLE_PROTO_VERSION,
+            node_id: app.node_id(),
+            role_flags,
+            gw_family_mask: 0,
+            max_frame_len: LORA_MAX_FRAME_LEN as u16,
+        };
+        let bt_connector =
+            BleConnector::new(hw.bt, Default::default()).expect("BLE connector init");
+
+        let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info);
+        let app_fut = async {
+            use core::sync::atomic::Ordering;
+            let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
+            let mut btn_down_since: Option<Instant> = None;
+            let mut page: u8 = 0;
+            let mut last_led_update = Instant::now();
+            let mut last_in_seq = display::st7735::INCOMING_MSG_SEQ.load(Ordering::Relaxed);
+            let mut last_out_seq = display::st7735::OUTGOING_MSG_SEQ.load(Ordering::Relaxed);
+            // (start_time, is_incoming)
+            let mut msg_pulse: Option<(Instant, bool)> = None;
+            let led_epoch = Instant::now();
+            loop {
+                while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
+                    match evt {
+                        BleLinkEvent::Connected(slot, info, rssi) => {
+                            app.set_ble_peer_connected(slot, info, rssi);
+                        }
+                        BleLinkEvent::Disconnected(slot) => {
+                            app.set_ble_peer_disconnected(slot);
+                        }
+                    }
+                }
+                while let Ok(pkt) = BLE_RX_QUEUE.try_receive() {
+                    if let Some(frame) = pkt.buf.get(..pkt.len) {
+                        app.on_ble_rx_frame(pkt.slot, frame, pkt.rssi);
+                    }
+                }
+                app.poll();
+                while let Some(len) = app.pop_ble_tx_frame(&mut ble_tx_buf) {
+                    let mut pkt = BleFramePkt {
+                        slot: 0,
+                        buf: [0u8; LORA_MAX_FRAME_LEN],
+                        len,
+                        rssi: 0,
+                    };
+                    if let (Some(src), Some(dst)) = (ble_tx_buf.get(..len), pkt.buf.get_mut(..len))
+                    {
+                        dst.copy_from_slice(src);
+                        let _ = BLE_TX_QUEUE.try_send(pkt);
+                    }
+                }
+
+                // Trigger transient pulses ONLY on real user chat messages (never protocol chatter).
+                let cur_in = display::st7735::INCOMING_MSG_SEQ.load(Ordering::Relaxed);
+                if cur_in != last_in_seq {
+                    last_in_seq = cur_in;
+                    msg_pulse = Some((Instant::now(), true));
+                }
+                let cur_out = display::st7735::OUTGOING_MSG_SEQ.load(Ordering::Relaxed);
+                if cur_out != last_out_seq {
+                    last_out_seq = cur_out;
+                    if msg_pulse.is_none() {
+                        msg_pulse = Some((Instant::now(), false));
+                    }
+                }
+
+                // Smooth 50 Hz APA102 RGB LED:
+                // - 0..1.2 s after boot: smooth HSB rainbow flourish (full-spectrum self-test)
+                // - Incoming user message: warm gold/white double-pulse (1.5 s)
+                // - Outgoing user message: crisp cyan-white confirm swell (0.36 s)
+                // - Steady-state calm 3.6 s organic breath:
+                //     * Soft Cyan  = listening / scanning for BLE mesh peers
+                //     * Emerald    = BLE piconet linked & active
+                //     * Warm Amber = companion pairing awaits button hold
+                //     * Crimson    = fault mode
+                if last_led_update.elapsed().as_millis() >= 20 {
+                    last_led_update = Instant::now();
+                    let up_ms = led_epoch.elapsed().as_millis() as u32;
+                    if up_ms < 1_200 {
+                        let hue = ((up_ms * 360) / 1_200) as u16;
+                        // Smooth fade-in (0..180 ms) and gentle settle (960..1200 ms)
+                        let val = if up_ms < 180 {
+                            ((up_ms * 220) / 180) as u8
+                        } else if up_ms > 960 {
+                            (60 + ((1_200 - up_ms) * 160) / 240) as u8
+                        } else {
+                            220
+                        };
+                        let (r, g, b) = Apa102Led::hsv_to_rgb(hue, 235, val);
+                        apa_led.set_rgb(r, g, b, 6);
+                    } else {
+                        if let Some((t_msg, is_incoming)) = msg_pulse {
+                            let ms = t_msg.elapsed().as_millis() as u32;
+                            if is_incoming {
+                                if ms >= 1_500 {
+                                    msg_pulse = None;
+                                } else {
+                                    let level: u32 = if ms < 175 {
+                                        (ms * 255) / 175
+                                    } else if ms < 350 {
+                                        ((350 - ms) * 255) / 175
+                                    } else if ms < 500 {
+                                        18
+                                    } else if ms < 675 {
+                                        ((ms - 500) * 255) / 175
+                                    } else {
+                                        ((1_500 - ms) * 255) / 825
+                                    };
+                                    let r = ((255 * level) / 255) as u8;
+                                    let g = ((210 * level) / 255) as u8;
+                                    let b = ((90 * level) / 255) as u8;
+                                    apa_led.set_rgb(r, g, b, 10);
+                                }
+                            } else if ms >= 360 {
+                                msg_pulse = None;
+                            } else {
+                                let level: u32 = if ms < 120 {
+                                    (ms * 255) / 120
+                                } else {
+                                    ((360 - ms) * 255) / 240
+                                };
+                                let r = ((120 * level) / 255) as u8;
+                                let g = ((230 * level) / 255) as u8;
+                                let b = ((255 * level) / 255) as u8;
+                                apa_led.set_rgb(r, g, b, 8);
+                            }
+                        }
+                        if msg_pulse.is_none() {
+                            let phase = ((up_ms - 1_200) % 3_600) as u32;
+                            let tri = if phase < 1_800 { phase } else { 3_600 - phase };
+                            let eased = (tri * tri) / (1_800 * 1_800 / 255);
+                            let (r, g, b, bri) = if app.is_fault_mode() {
+                                ((14 + (eased * 170) / 255) as u8, 0, 0, 4)
+                            } else if app.has_pending_companion_pairing() {
+                                (
+                                    (20 + (eased * 180) / 255) as u8,
+                                    (10 + (eased * 95) / 255) as u8,
+                                    0,
+                                    4,
+                                )
+                            } else if display::st7735::BLE_LINKED.load(Ordering::Relaxed) {
+                                (
+                                    0,
+                                    (10 + (eased * 95) / 255) as u8,
+                                    (4 + (eased * 34) / 255) as u8,
+                                    3,
+                                )
+                            } else {
+                                (
+                                    0,
+                                    (6 + (eased * 58) / 255) as u8,
+                                    (14 + (eased * 115) / 255) as u8,
+                                    3,
+                                )
+                            };
+                            apa_led.set_rgb(r, g, b, bri);
+                        }
+                    }
+                }
+
+                // LilyGO T-Dongle-S3 BOOT/User button (GPIO0 active-low): 5s fault wipe (`KA-56`),
+                // pairing approval (`KA-30`), long press (>= 600 ms) transmits a signed beacon,
+                // short press cycles ST7735S UI pages (DASH -> CHAT -> PEERS -> BLE -> INFO).
+                if user_btn.is_low() {
+                    if btn_down_since.is_none() {
+                        btn_down_since = Some(Instant::now());
+                    }
+                } else if let Some(t0) = btn_down_since.take() {
+                    let held = t0.elapsed().as_millis();
+                    if held >= 5_000 && app.is_fault_mode() {
+                        let _ = app.trigger_factory_reset_recovery();
+                    } else if held >= 400 && app.has_pending_companion_pairing() {
+                        let _ = app.confirm_companion_pairing(false);
+                    } else if held >= 35 && app.has_pending_companion_pairing() {
+                        let _ = app.reject_companion_pairing();
+                    } else if held >= 600 {
+                        app.trigger_beacon();
+                    } else if held >= 35 {
+                        page = (page + 1) % 5;
                         app.set_ui_page(page);
                     }
                 }

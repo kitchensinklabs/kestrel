@@ -652,7 +652,8 @@ pub mod oled {
         feature = "t3s3",
         feature = "xiao-s3",
         feature = "t5s3-pro",
-        feature = "station-g2"
+        feature = "station-g2",
+        feature = "tdongle-s3"
     ))
 ))]
 pub mod tft {
@@ -2020,6 +2021,550 @@ pub mod tft {
                     enc.push_pixel(px);
                 }
                 y += 16;
+            }
+            enc.finish();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LilyGO T-Dongle-S3: 160x80 ST7735S 0.96" Color IPS TFT (SPI2, active-low BL=GPIO38)
+// ---------------------------------------------------------------------------
+#[cfg(feature = "tdongle-s3")]
+pub mod st7735 {
+    use super::*;
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use esp_hal::{delay::Delay, gpio::Output, spi::master::Spi, Blocking};
+    use kestrel_bench_app::{BleLinkUiState, DisplaySink, UiTheme};
+
+    /// Bumped only when a new real incoming user chat message (DM/group/BLE) lands — never on
+    /// beacons or protocol chatter — so the T-Dongle-S3 APA102 LED pulses only for real messages.
+    pub static INCOMING_MSG_SEQ: AtomicU32 = AtomicU32::new(0);
+    /// Bumped only when the local node sends a real user chat message (`TX`/`DM>`/`BTX`/`BDM>`).
+    pub static OUTGOING_MSG_SEQ: AtomicU32 = AtomicU32::new(0);
+    /// Tracks whether at least one BLE piconet peer is currently linked.
+    pub static BLE_LINKED: AtomicBool = AtomicBool::new(false);
+
+    const WIDTH: u16 = 160;
+    const HEIGHT: u16 = 80;
+    const COL_OFFSET: u16 = 1;
+    const ROW_OFFSET: u16 = 26;
+    const BAND_ROWS: u16 = 16;
+
+    const fn rgb565(r: u8, g: u8, b: u8) -> u16 {
+        (((r as u16) & 0xF8) << 8) | (((g as u16) & 0xFC) << 3) | ((b as u16) >> 3)
+    }
+
+    #[derive(Copy, Clone)]
+    struct Palette {
+        bg: u16,
+        header: u16,
+        footer: u16,
+        divider: u16,
+        fg: u16,
+        muted: u16,
+        accent: u16,
+        good: u16,
+        warn: u16,
+        danger: u16,
+        ble: u16,
+    }
+
+    fn palette_for(theme: UiTheme) -> Palette {
+        match theme {
+            UiTheme::Dark => Palette {
+                bg: rgb565(10, 14, 22),
+                header: rgb565(18, 28, 46),
+                footer: rgb565(16, 22, 34),
+                divider: rgb565(42, 56, 78),
+                fg: rgb565(242, 246, 255),
+                muted: rgb565(142, 160, 186),
+                accent: rgb565(56, 189, 248),
+                good: rgb565(52, 211, 153),
+                warn: rgb565(251, 191, 36),
+                danger: rgb565(248, 113, 113),
+                ble: rgb565(96, 165, 250),
+            },
+            UiTheme::Light => Palette {
+                bg: rgb565(245, 248, 252),
+                header: rgb565(24, 52, 88),
+                footer: rgb565(226, 234, 244),
+                divider: rgb565(188, 200, 218),
+                fg: rgb565(16, 24, 40),
+                muted: rgb565(82, 98, 122),
+                accent: rgb565(14, 116, 144),
+                good: rgb565(5, 150, 105),
+                warn: rgb565(180, 83, 9),
+                danger: rgb565(220, 38, 38),
+                ble: rgb565(37, 99, 235),
+            },
+        }
+    }
+
+    struct BandCanvas {
+        y_start: u16,
+        y_end: u16,
+        pixels: [u16; (WIDTH as usize) * (BAND_ROWS as usize)],
+    }
+
+    impl BandCanvas {
+        fn new(y_start: u16, bg: u16) -> Self {
+            Self {
+                y_start,
+                y_end: (y_start + BAND_ROWS).min(HEIGHT),
+                pixels: [bg; (WIDTH as usize) * (BAND_ROWS as usize)],
+            }
+        }
+
+        fn fill_rect(&mut self, x: u16, y: u16, w: u16, h: u16, color: u16) {
+            if w == 0 || h == 0 || x >= WIDTH || y >= HEIGHT {
+                return;
+            }
+            let x1 = x.saturating_add(w).min(WIDTH);
+            let y0 = y.max(self.y_start);
+            let y1 = y.saturating_add(h).min(self.y_end);
+            if y0 >= y1 {
+                return;
+            }
+            for py in y0..y1 {
+                let row = usize::from(py - self.y_start) * usize::from(WIDTH);
+                for px in x..x1 {
+                    self.pixels[row + usize::from(px)] = color;
+                }
+            }
+        }
+
+        fn draw_char_1x(&mut self, x: u16, y: u16, ch: u8, fg: u16, bg: u16) {
+            if x + 6 > WIDTH || y + 8 > HEIGHT {
+                return;
+            }
+            if y + 8 <= self.y_start || y >= self.y_end {
+                return;
+            }
+            let g = glyph_5x7(ch);
+            for row in 0..8usize {
+                let py = y + row as u16;
+                if py < self.y_start || py >= self.y_end {
+                    continue;
+                }
+                let dst_row = usize::from(py - self.y_start) * usize::from(WIDTH);
+                for col in 0..6usize {
+                    let on = if row < 7 && col < 5 {
+                        (g[col] & (1 << row)) != 0
+                    } else {
+                        false
+                    };
+                    self.pixels[dst_row + usize::from(x) + col] = if on { fg } else { bg };
+                }
+            }
+        }
+
+        fn draw_text(&mut self, x0: u16, y: u16, text: &str, max_chars: usize, fg: u16, bg: u16) {
+            let bytes = text.as_bytes();
+            for i in 0..max_chars {
+                let x = x0.saturating_add((i as u16) * 6);
+                if x + 6 > WIDTH {
+                    break;
+                }
+                let ch = bytes.get(i).copied().unwrap_or(b' ');
+                self.draw_char_1x(x, y, ch, fg, bg);
+            }
+        }
+    }
+
+    fn render_band(c: &mut BandCanvas, s: &DisplayState) {
+        let p = palette_for(s.theme);
+        let hdr_fg = rgb565(245, 249, 255);
+
+        let hdr_bg = if s.fault_reason.is_some() {
+            p.danger
+        } else if s.pending_pairing {
+            p.warn
+        } else if s.dev_mode {
+            rgb565(124, 45, 18)
+        } else {
+            p.header
+        };
+        c.fill_rect(0, 0, WIDTH, 13, hdr_bg);
+
+        if let Some(fault) = s.fault_reason {
+            c.draw_text(3, 3, fault, 20, hdr_fg, hdr_bg);
+        } else if s.pending_pairing {
+            let mut pl = LineBuf::<24>::new();
+            if let Some(sas) = s.pair_sas {
+                let _ = write!(pl, "PAIR? SAS {:06}", sas);
+            } else {
+                let _ = write!(pl, "PAIR? HOLD BTN");
+            }
+            c.draw_text(3, 3, pl.as_str(), 20, rgb565(15, 20, 30), hdr_bg);
+        } else if s.dev_mode {
+            c.draw_text(3, 3, "KESTREL DEV", 12, hdr_fg, hdr_bg);
+        } else {
+            c.draw_text(3, 3, "KESTREL", 8, hdr_fg, hdr_bg);
+        }
+
+        let ble_dot = match s.ble_ui_state {
+            BleLinkUiState::Connected => p.good,
+            BleLinkUiState::Connecting => p.warn,
+            BleLinkUiState::Scanning => p.accent,
+            BleLinkUiState::Idle => p.muted,
+        };
+        c.fill_rect(122, 4, 5, 5, ble_dot);
+        let page_lbl = match s.ui_page {
+            0 => "1/5",
+            1 => "2/5",
+            2 => "3/5",
+            3 => "4/5",
+            _ => "5/5",
+        };
+        c.draw_text(136, 3, page_lbl, 3, hdr_fg, hdr_bg);
+        c.fill_rect(0, 13, WIDTH, 1, p.divider);
+
+        let node_hex = core::str::from_utf8(&s.node_id_hex).unwrap_or("0000000000000000");
+        match s.ui_page {
+            1 => {
+                c.draw_text(3, 16, "CHAT LOG:", 12, p.accent, p.bg);
+                if s.chat_count == 0 {
+                    c.draw_text(3, 32, "NO MESSAGES YET", 18, p.muted, p.bg);
+                } else {
+                    let start = s.chat_count.saturating_sub(2);
+                    for (idx, entry) in s.chat_log[start..s.chat_count].iter().enumerate() {
+                        let y = 26 + (idx as u16) * 20;
+                        let tag = core::str::from_utf8(&entry.tag).unwrap_or("MSG ");
+                        let src = core::str::from_utf8(&entry.src_short).unwrap_or("----");
+                        let txt = core::str::from_utf8(&entry.text[..entry.text_len]).unwrap_or("");
+                        let mut meta = LineBuf::<26>::new();
+                        let _ = write!(meta, "{} {}", tag.trim(), src);
+                        let meta_col = if entry.via_ble { p.ble } else { p.good };
+                        c.draw_text(3, y, meta.as_str(), 26, meta_col, p.bg);
+                        c.draw_text(3, y + 9, txt, 26, p.fg, p.bg);
+                    }
+                }
+            }
+            2 => {
+                let mut hdr = LineBuf::<26>::new();
+                let _ = write!(hdr, "PEERS:{} ROUTES:{}", s.peer_count, s.route_count);
+                c.draw_text(3, 16, hdr.as_str(), 26, p.accent, p.bg);
+                if s.peer_count == 0 {
+                    c.draw_text(3, 32, "SCANNING BLE MESH...", 22, p.muted, p.bg);
+                } else {
+                    for (i, pr) in s.peer_list[..s.peer_count.min(4)].iter().enumerate() {
+                        let y = 27 + (i as u16) * 10;
+                        let id_s = core::str::from_utf8(&pr.id_hex).unwrap_or("?");
+                        let mut pl = LineBuf::<26>::new();
+                        let pin = if pr.pinned { "*" } else { " " };
+                        let _ = write!(pl, "{}{} E{}", pin, &id_s[..12.min(id_s.len())], pr.epoch);
+                        c.draw_text(3, y, pl.as_str(), 26, p.fg, p.bg);
+                    }
+                }
+            }
+            3 => {
+                let ble_role = if cfg!(feature = "ble-peripheral") {
+                    "PERIPHERAL HUB"
+                } else {
+                    "CENTRAL DONGLE"
+                };
+                let ble_st = match s.ble_ui_state {
+                    BleLinkUiState::Connected => "LINKED",
+                    BleLinkUiState::Connecting => "CONNECTING",
+                    BleLinkUiState::Scanning => "SCANNING",
+                    BleLinkUiState::Idle => "ADVERTISING",
+                };
+                c.draw_text(3, 16, ble_role, 26, p.ble, p.bg);
+                let mut b1 = LineBuf::<26>::new();
+                let _ = write!(b1, "STATE: {}", ble_st);
+                c.draw_text(
+                    3,
+                    27,
+                    b1.as_str(),
+                    26,
+                    if s.ble_connected { p.good } else { p.warn },
+                    p.bg,
+                );
+                let mut b2 = LineBuf::<26>::new();
+                let _ = write!(b2, "BLE TX:{} RX:{}", s.ble_tx_count, s.ble_rx_count);
+                c.draw_text(3, 38, b2.as_str(), 26, p.fg, p.bg);
+                let mut b3 = LineBuf::<26>::new();
+                let _ = write!(
+                    b3,
+                    "GW:{} RULES:{} OK:{}",
+                    if s.gw_bridge_master { "ON" } else { "OFF" },
+                    s.gw_rule_count,
+                    s.gw_allow_count
+                );
+                c.draw_text(3, 49, b3.as_str(), 26, p.muted, p.bg);
+            }
+            4 => {
+                c.draw_text(3, 16, "T-DONGLE-S3 BLE NODE", 26, p.accent, p.bg);
+                let mut i1 = LineBuf::<26>::new();
+                let _ = write!(i1, "ID:{}", node_hex);
+                c.draw_text(3, 27, i1.as_str(), 26, p.fg, p.bg);
+                let mut i2 = LineBuf::<26>::new();
+                let _ = write!(
+                    i2,
+                    "EP:{} KENC:{}",
+                    s.epoch,
+                    if s.persisted { "OK" } else { "RAM" }
+                );
+                c.draw_text(3, 38, i2.as_str(), 26, p.good, p.bg);
+                c.draw_text(3, 49, "RF:BLE 5.0 (NO LORA)", 26, p.muted, p.bg);
+            }
+            _ => {
+                let mut l1 = LineBuf::<26>::new();
+                let _ = write!(l1, "ID:{}", node_hex);
+                c.draw_text(3, 16, l1.as_str(), 26, p.accent, p.bg);
+
+                let ble_s = match s.ble_ui_state {
+                    BleLinkUiState::Connected => "BLE:LINKED",
+                    BleLinkUiState::Connecting => "BLE:CONN..",
+                    BleLinkUiState::Scanning => "BLE:SCAN",
+                    BleLinkUiState::Idle => {
+                        if cfg!(feature = "ble-peripheral") {
+                            "BLE:ADV"
+                        } else {
+                            "BLE:SCAN"
+                        }
+                    }
+                };
+                let mut l2 = LineBuf::<26>::new();
+                let _ = write!(l2, "{} P:{} E:{}", ble_s, s.peer_count, s.epoch);
+                c.draw_text(
+                    3,
+                    27,
+                    l2.as_str(),
+                    26,
+                    if s.ble_connected { p.good } else { p.ble },
+                    p.bg,
+                );
+
+                let mut l3 = LineBuf::<26>::new();
+                let _ = write!(
+                    l3,
+                    "TX:{} RX:{} BTX:{} BRX:{}",
+                    s.tx_count, s.rx_count, s.ble_tx_count, s.ble_rx_count
+                );
+                c.draw_text(3, 38, l3.as_str(), 26, p.fg, p.bg);
+
+                let hl = core::str::from_utf8(&s.headline[..s.headline_len]).unwrap_or("");
+                let lm = core::str::from_utf8(&s.last_msg[..s.last_msg_len]).unwrap_or("");
+                let line4 = if !lm.is_empty() {
+                    lm
+                } else if !s.radio_ok {
+                    "BLE 5.0 PICONET READY"
+                } else {
+                    hl
+                };
+                c.draw_text(3, 50, line4, 26, p.muted, p.bg);
+            }
+        }
+
+        c.fill_rect(0, 67, WIDTH, 1, p.divider);
+        c.fill_rect(0, 68, WIDTH, 12, p.footer);
+        let mut ft = LineBuf::<26>::new();
+        if let Some((hh, mm)) = s.geotz.local_hhmm {
+            let tz_b = format_utc_offset(s.geotz.offset_min);
+            let tz_s = core::str::from_utf8(&tz_b).unwrap_or("UTC");
+            let _ = write!(ft, "TDONGLE {:02}:{:02} {}", hh, mm, tz_s);
+        } else {
+            let _ = write!(ft, "T-DONGLE-S3  BTN:PG/BCN");
+        }
+        c.draw_text(3, 70, ft.as_str(), 26, p.muted, p.footer);
+    }
+
+    pub struct St7735Tft<'d> {
+        spi: Spi<'d, Blocking>,
+        cs: Output<'d>,
+        dc: Output<'d>,
+        _rst: Output<'d>,
+        _bl: Output<'d>,
+        last_state: Option<DisplayState>,
+        last_chat_sig: u32,
+    }
+
+    impl<'d> St7735Tft<'d> {
+        pub fn init(
+            spi: Spi<'d, Blocking>,
+            cs: Output<'d>,
+            dc: Output<'d>,
+            mut rst: Output<'d>,
+            mut bl: Output<'d>,
+            delay: &Delay,
+        ) -> Self {
+            rst.set_high();
+            delay.delay_millis(5);
+            rst.set_low();
+            delay.delay_millis(15);
+            rst.set_high();
+            delay.delay_millis(120);
+
+            // LilyGO T-Dongle-S3 backlight (GPIO38) is active-LOW via P-MOSFET.
+            bl.set_low();
+
+            let mut tft = Self {
+                spi,
+                cs,
+                dc,
+                _rst: rst,
+                _bl: bl,
+                last_state: None,
+                last_chat_sig: 0,
+            };
+
+            tft.write_cmd(0x01); // SWRESET
+            delay.delay_millis(120);
+            tft.write_cmd(0x11); // SLPOUT
+            delay.delay_millis(120);
+
+            tft.write_cmd_data(0xB1, &[0x05, 0x3C, 0x3C]);
+            tft.write_cmd_data(0xB2, &[0x05, 0x3C, 0x3C]);
+            tft.write_cmd_data(0xB3, &[0x05, 0x3C, 0x3C, 0x05, 0x3C, 0x3C]);
+            tft.write_cmd_data(0xB4, &[0x03]);
+
+            tft.write_cmd_data(0xC0, &[0x28, 0x08, 0x04]);
+            tft.write_cmd_data(0xC1, &[0xC0]);
+            tft.write_cmd_data(0xC2, &[0x0D, 0x00]);
+            tft.write_cmd_data(0xC3, &[0x8D, 0x2A]);
+            tft.write_cmd_data(0xC4, &[0x8D, 0xEE]);
+            tft.write_cmd_data(0xC5, &[0x1A]);
+
+            // MADCTL: landscape 160x80 (MV=1, MX=1, MY=0, BGR=1 -> 0x68)
+            tft.write_cmd_data(0x36, &[0x68]);
+            tft.write_cmd_data(0x3A, &[0x05]); // RGB565
+            tft.write_cmd(0x21); // INVON (required for 0.96" IPS ST7735S)
+            tft.write_cmd(0x13); // NORON
+            delay.delay_millis(10);
+            tft.write_cmd(0x29); // DISPON
+            delay.delay_millis(20);
+
+            tft
+        }
+
+        fn write_cmd(&mut self, cmd: u8) {
+            self.dc.set_low();
+            self.cs.set_low();
+            let _ = self.spi.write(&[cmd]);
+            self.cs.set_high();
+        }
+
+        fn write_cmd_data(&mut self, cmd: u8, data: &[u8]) {
+            self.dc.set_low();
+            self.cs.set_low();
+            let _ = self.spi.write(&[cmd]);
+            self.dc.set_high();
+            if !data.is_empty() {
+                let _ = self.spi.write(data);
+            }
+            self.cs.set_high();
+        }
+
+        fn set_window(&mut self, x0: u16, y0: u16, x1: u16, y1: u16) {
+            let cx0 = x0 + COL_OFFSET;
+            let cx1 = x1 + COL_OFFSET;
+            let cy0 = y0 + ROW_OFFSET;
+            let cy1 = y1 + ROW_OFFSET;
+            self.write_cmd_data(
+                0x2A,
+                &[
+                    (cx0 >> 8) as u8,
+                    (cx0 & 0xFF) as u8,
+                    (cx1 >> 8) as u8,
+                    (cx1 & 0xFF) as u8,
+                ],
+            );
+            self.write_cmd_data(
+                0x2B,
+                &[
+                    (cy0 >> 8) as u8,
+                    (cy0 & 0xFF) as u8,
+                    (cy1 >> 8) as u8,
+                    (cy1 & 0xFF) as u8,
+                ],
+            );
+            self.write_cmd(0x2C);
+        }
+
+        fn push_band(&mut self, y_start: u16, y_end: u16, pixels: &[u16]) {
+            self.set_window(0, y_start, WIDTH - 1, y_end - 1);
+            self.dc.set_high();
+            self.cs.set_low();
+            let mut buf = [0u8; 320];
+            for row in pixels.chunks(usize::from(WIDTH)) {
+                for (i, &px) in row.iter().enumerate() {
+                    buf[i * 2] = (px >> 8) as u8;
+                    buf[i * 2 + 1] = (px & 0xFF) as u8;
+                }
+                let _ = self.spi.write(&buf[..row.len() * 2]);
+            }
+            self.cs.set_high();
+        }
+    }
+
+    fn chat_tail_sig(s: &DisplayState) -> (u32, bool) {
+        if s.chat_count == 0 {
+            return (0, false);
+        }
+        let e = &s.chat_log[s.chat_count - 1];
+        let is_outgoing = matches!(&e.tag, b"TX  " | b"BTX " | b"DM> " | b"BDM>");
+        let mut h = 0x811C_9DC5u32 ^ (s.chat_count as u32);
+        for &b in e
+            .tag
+            .iter()
+            .chain(e.src_short.iter())
+            .chain(e.text[..e.text_len].iter())
+        {
+            h ^= u32::from(b);
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        (h, !is_outgoing)
+    }
+
+    impl DisplaySink for St7735Tft<'_> {
+        fn render(&mut self, s: &DisplayState) {
+            BLE_LINKED.store(s.ble_connected, Ordering::Relaxed);
+            let (sig, is_incoming) = chat_tail_sig(s);
+            if sig != 0 && sig != self.last_chat_sig {
+                self.last_chat_sig = sig;
+                if is_incoming {
+                    INCOMING_MSG_SEQ.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    OUTGOING_MSG_SEQ.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            self.last_state = Some(*s);
+            let pal = palette_for(s.theme);
+            let mut y = 0u16;
+            while y < HEIGHT {
+                let mut band = BandCanvas::new(y, pal.bg);
+                render_band(&mut band, s);
+                let rows = usize::from(band.y_end - band.y_start);
+                self.push_band(
+                    band.y_start,
+                    band.y_end,
+                    &band.pixels[..rows * usize::from(WIDTH)],
+                );
+                y += BAND_ROWS;
+            }
+        }
+
+        fn dump_diagnostics(&mut self, include_fb: bool, emit: &mut dyn FnMut(&str)) {
+            emit("[KESTREL DISP_STAT] board=t-dongle-s3 panel=ST7735S_160x80\r\n");
+            if !include_fb {
+                return;
+            }
+            let Some(state) = self.last_state else {
+                return;
+            };
+            let pal = palette_for(state.theme);
+            let mut enc = Rle16B64Encoder::new(usize::from(WIDTH), usize::from(HEIGHT), emit);
+            let mut y = 0u16;
+            while y < HEIGHT {
+                let mut band = BandCanvas::new(y, pal.bg);
+                render_band(&mut band, &state);
+                let rows = usize::from(band.y_end - band.y_start);
+                for &px in &band.pixels[..rows * usize::from(WIDTH)] {
+                    enc.push_pixel(px);
+                }
+                y += BAND_ROWS;
             }
             enc.finish();
         }
