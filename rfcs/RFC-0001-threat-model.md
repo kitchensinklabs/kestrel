@@ -22,7 +22,10 @@ Kestrel operates across heterogeneous transports with a strict lowest-common-den
 | **IP / UDP / TLS Bridge** | 1280 bytes | >= 1 Mbps | Linux / POSIX gateways, WiFi/Ethernet nodes |
 
 Constrained MCU budgets targeted by `kestrel-core`:
-- **RAM:** <= 16 KiB static working set for core protocol state (zero heap allocation on packet paths).
+- **RAM (Profile-Based Static Working Set, zero heap on packet paths, `KA-51`):**
+  - `Leaf` / compact MCU profile (`KestrelNode<16, 8, 2>`): `<= 24 KiB` core node state (`~40 KiB` full engine including 8 KiB A/B flash cache & BLE piconet manager).
+  - `Client` / `Router` extended profile (`KestrelNode<64, 16, 4>`): `<= 64 KiB` core node state.
+- **Physical Capture (`Adversary A5`, `KA-18`):** At-rest KENC protection against A5 requires hardware Secure Boot + XTS-AES Flash Encryption / APPROTECT + JTAG lock provisioned per board. Bench-flashed devices without hardware root-of-trust fuses treat A5 as out of scope.
 - **Flash:** <= 96 KiB for `kestrel-core` + cryptographic primitives.
 - **Radio Duty Cycle:** Legal compliance down to 1%–10% hourly TX caps (e.g., ETSI EN 300 220 sub-bands).
 

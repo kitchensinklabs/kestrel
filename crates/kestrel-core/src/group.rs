@@ -10,7 +10,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::cbor::{validate_deterministic_cbor, CborReader, CborWriter};
 use crate::crypto::{
     aead_decrypt, aead_encrypt_in_place, derive_group_tag, hkdf_expand_32, CryptoError, KeyStore,
-    NodeIdentity, APP_PORT_ADMIN, APP_PORT_GATEWAY_CONTROL, APP_PORT_SENDER_KEY_DIST,
+    NodeIdentity, APP_PORT_ADMIN, APP_PORT_GATEWAY_CONTROL, APP_PORT_GATEWAY_ENVELOPE,
+    APP_PORT_SENDER_KEY_DIST,
 };
 use crate::noise::build_nonce;
 use crate::wire::{
@@ -20,12 +21,16 @@ use crate::wire::{
 const DOMAIN_GROUP_DATA: u16 = 0x0002;
 const DIR_GROUP_OR_LINK: u16 = 0x0000;
 
-/// Maximum bounded forward sender-chain ratchet lookahead on packet loss (`RFC-0003 §5`).
+/// Maximum bounded forward sender-chain ratchet lookahead on packet loss (`RFC-0003 §5`, `KA-35`).
 ///
 /// Only evaluated *after* strict Ed25519 signature verification succeeds in Mode A,
 /// preventing unauthenticated CPU exhaustion while allowing seamless recovery when
-/// LoRa half-duplex collisions or offline periods drop up to 128 consecutive group frames.
-pub const MAX_SENDER_RATCHET_SKIP: usize = 128;
+/// LoRa half-duplex collisions or offline periods drop up to 32 consecutive group frames.
+pub const MAX_SENDER_RATCHET_SKIP: usize = 32;
+/// Maximum cached skipped Mode A chain keys for out-of-order group delivery (`KA-10`).
+pub const MAX_GROUP_SKIPPED_KEYS: usize = 8;
+/// Maximum forward epoch jumps permitted when one-way ratcheting `epoch_root` (`KA-10`).
+pub const MAX_EPOCH_RATCHET_JUMP: u16 = 64;
 
 /// Group authentication mode (`RFC-0003 §5`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +46,12 @@ struct SenderChain {
     used: bool,
     #[zeroize(skip)]
     sender_id: [u8; 8],
+    #[zeroize(skip)]
+    sender_epoch: u16,
     chain_key: [u8; 32],
+    /// One-way forward-ratcheted epoch root (`root_{e+1} = HKDF(root_e, "kestrel-v1-grp-epoch-root")`)
+    /// so sender/receiver reboots resynchronize without breaking past-epoch forward secrecy (`KA-10`).
+    epoch_root: [u8; 32],
 }
 
 impl SenderChain {
@@ -49,9 +59,40 @@ impl SenderChain {
         Self {
             used: false,
             sender_id: [0u8; 8],
+            sender_epoch: 0,
+            chain_key: [0u8; 32],
+            epoch_root: [0u8; 32],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Zeroize)]
+struct SkippedGroupKey {
+    used: bool,
+    #[zeroize(skip)]
+    sender_id: [u8; 8],
+    #[zeroize(skip)]
+    epoch: u16,
+    chain_key: [u8; 32],
+}
+
+impl SkippedGroupKey {
+    const fn empty() -> Self {
+        Self {
+            used: false,
+            sender_id: [0u8; 8],
+            epoch: 0,
             chain_key: [0u8; 32],
         }
     }
+}
+
+fn advance_epoch_root_one_way(mut root: [u8; 32], steps: u16) -> ([u8; 32], [u8; 32]) {
+    for _ in 0..steps {
+        root = hkdf_expand_32(&root, &[b"kestrel-v1-grp-epoch-root"]);
+    }
+    let ck = hkdf_expand_32(&root, &[b"kestrel-v1-grp-epoch-chain"]);
+    (root, ck)
 }
 
 fn build_group_aad(frame: &[u8], group_id: &[u8; 32]) -> Result<[u8; 14 + 20 + 32], CryptoError> {
@@ -63,7 +104,7 @@ fn build_group_aad(frame: &[u8], group_id: &[u8; 32]) -> Result<[u8; 14 + 20 + 3
     Ok(out)
 }
 
-fn check_group_allowed_port(cbor_payload: &[u8]) -> Result<(), CryptoError> {
+fn check_group_allowed_port(mode: GroupMode, cbor_payload: &[u8]) -> Result<(), CryptoError> {
     validate_deterministic_cbor(cbor_payload).map_err(|_| CryptoError::InvalidMetadata)?;
     // Validate top-level is a non-empty map starting with key 0 (`app_port`)
     let Some(&head) = cbor_payload.first() else {
@@ -95,6 +136,7 @@ fn check_group_allowed_port(cbor_payload: &[u8]) -> Result<(), CryptoError> {
     if port == APP_PORT_ADMIN
         || port == APP_PORT_SENDER_KEY_DIST
         || port == APP_PORT_GATEWAY_CONTROL
+        || (mode == GroupMode::SymmetricGroup && port == APP_PORT_GATEWAY_ENVELOPE)
     {
         return Err(CryptoError::DmOnlyPortForbiddenInGroup);
     }
@@ -254,7 +296,12 @@ pub struct GroupChannel<const MAX_MEMBERS: usize> {
     #[zeroize(skip)]
     mode: GroupMode,
     group_secret: Option<[u8; 32]>,
+    #[zeroize(skip)]
+    allowed_members: [Option<[u8; 8]>; MAX_MEMBERS],
     chains: [SenderChain; MAX_MEMBERS],
+    skipped_keys: [SkippedGroupKey; MAX_GROUP_SKIPPED_KEYS],
+    #[zeroize(skip)]
+    skipped_cursor: usize,
     #[zeroize(skip)]
     last_tx: Option<(u16, u32)>,
     #[zeroize(skip)]
@@ -278,11 +325,73 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
             group_tag: derive_group_tag(&group_id),
             mode,
             group_secret,
+            allowed_members: [None; MAX_MEMBERS],
             chains: [SenderChain::empty(); MAX_MEMBERS],
+            skipped_keys: [SkippedGroupKey::empty(); MAX_GROUP_SKIPPED_KEYS],
+            skipped_cursor: 0,
             last_tx: None,
             sym_replay: [SymReplaySlot::empty(); MAX_MEMBERS],
             sym_replay_tick: 0,
         })
+    }
+
+    /// Authorize `member_id` in this Mode A group's explicit membership allowlist (`KA-33`).
+    pub fn allow_member(&mut self, member_id: [u8; 8]) -> Result<(), CryptoError> {
+        if self.allowed_members.contains(&Some(member_id)) {
+            return Ok(());
+        }
+        for slot in &mut self.allowed_members {
+            if slot.is_none() {
+                *slot = Some(member_id);
+                return Ok(());
+            }
+        }
+        Err(CryptoError::MemberTableFull)
+    }
+
+    /// Revoke `member_id` from the group allowlist, zeroizing its sender chain and skipped keys (`KA-33`).
+    pub fn revoke_member(&mut self, member_id: [u8; 8]) {
+        for slot in &mut self.allowed_members {
+            if *slot == Some(member_id) {
+                *slot = None;
+            }
+        }
+        for chain in &mut self.chains {
+            if chain.used && chain.sender_id == member_id {
+                chain.zeroize();
+                *chain = SenderChain::empty();
+            }
+        }
+        for sk in &mut self.skipped_keys {
+            if sk.used && sk.sender_id == member_id {
+                sk.zeroize();
+                *sk = SkippedGroupKey::empty();
+            }
+        }
+    }
+
+    /// Returns `true` iff `member_id` is explicitly present in this group's allowlist (`KA-33`).
+    #[must_use]
+    pub fn is_member_allowed(&self, member_id: [u8; 8]) -> bool {
+        self.allowed_members.contains(&Some(member_id))
+    }
+
+    /// Iterate over all explicitly authorized `member_id`s in this group.
+    pub fn allowed_members_iter(&self) -> impl Iterator<Item = [u8; 8]> + '_ {
+        self.allowed_members.iter().flatten().copied()
+    }
+
+    /// Return the highest `(epoch, seq)` transmitted on this group (for Mode B persistence, `KA-26`).
+    #[must_use]
+    pub const fn last_tx(&self) -> Option<(u16, u32)> {
+        self.last_tx
+    }
+
+    /// Restore the persisted monotonic TX watermark (`KA-26`) so Mode B never reuses `(epoch, seq)`.
+    pub fn restore_last_tx(&mut self, epoch: u16, seq: u32) {
+        if epoch > 0 && seq > 0 {
+            self.last_tx = Some((epoch, seq));
+        }
     }
 
     /// Full 256-bit group identifier.
@@ -338,15 +447,72 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
         self.set_sender_chain(sender_id, new_chain_key)
     }
 
-    /// Install or update a member's 32-byte Sender Chain key.
+    /// Iterate over all installed `(sender_id, sender_epoch, chain_key, epoch_root)` tuples.
+    pub fn sender_chains_full_iter(
+        &self,
+    ) -> impl Iterator<Item = ([u8; 8], u16, [u8; 32], [u8; 32])> + '_ {
+        self.chains.iter().filter(|slot| slot.used).map(|slot| {
+            (
+                slot.sender_id,
+                slot.sender_epoch,
+                slot.chain_key,
+                slot.epoch_root,
+            )
+        })
+    }
+
+    /// Install or update an authorized member's 32-byte Sender Chain key (`KA-33`).
+    ///
+    /// For Mode A (`SignedSenderKeys`), `sender_id` MUST already be authorized via
+    /// [`Self::allow_member`] (otherwise returns [`CryptoError::UnauthorizedMember`]).
     pub fn set_sender_chain(
         &mut self,
         sender_id: [u8; 8],
         chain_key: [u8; 32],
     ) -> Result<(), CryptoError> {
+        self.set_sender_chain_for_epoch(sender_id, 0, chain_key)
+    }
+
+    /// Install an authorized member's Sender Chain key bound to `sender_epoch` (`KA-10`, `KA-33`).
+    pub fn set_sender_chain_for_epoch(
+        &mut self,
+        sender_id: [u8; 8],
+        sender_epoch: u16,
+        chain_key: [u8; 32],
+    ) -> Result<(), CryptoError> {
+        let epoch_root = hkdf_expand_32(&chain_key, &[b"kestrel-v1-grp-epoch-init"]);
+        self.set_sender_chain_with_epoch(sender_id, sender_epoch, chain_key, epoch_root)
+    }
+
+    /// Bind an uninitialized (`sender_epoch == 0`) sender chain slot to `epoch` (`KA-10`).
+    pub fn bind_sender_epoch(&mut self, sender_id: [u8; 8], epoch: u16) {
+        if epoch == 0 {
+            return;
+        }
+        if let Some(slot) = self.find_chain_mut(sender_id) {
+            if slot.sender_epoch == 0 {
+                slot.sender_epoch = epoch;
+            }
+        }
+    }
+
+    /// Install or restore an authorized member's sender chain together with its one-way
+    /// epoch root (`KA-10`, `KA-33`).
+    pub fn set_sender_chain_with_epoch(
+        &mut self,
+        sender_id: [u8; 8],
+        sender_epoch: u16,
+        chain_key: [u8; 32],
+        epoch_root: [u8; 32],
+    ) -> Result<(), CryptoError> {
+        if self.mode == GroupMode::SignedSenderKeys && !self.is_member_allowed(sender_id) {
+            return Err(CryptoError::UnauthorizedMember);
+        }
         for slot in &mut self.chains {
             if slot.used && slot.sender_id == sender_id {
+                slot.sender_epoch = sender_epoch;
                 slot.chain_key = chain_key;
+                slot.epoch_root = epoch_root;
                 return Ok(());
             }
         }
@@ -355,7 +521,9 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
                 *slot = SenderChain {
                     used: true,
                     sender_id,
+                    sender_epoch,
                     chain_key,
+                    epoch_root,
                 };
                 return Ok(());
             }
@@ -467,7 +635,7 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
         ok_to_bridge: bool,
         out: &mut [u8],
     ) -> Result<usize, CryptoError> {
-        check_group_allowed_port(cbor_payload)?;
+        check_group_allowed_port(self.mode, cbor_payload)?;
         if let Some((last_ep, last_seq)) = self.last_tx {
             let strictly_newer = epoch > last_ep || (epoch == last_ep && seq > last_seq);
             if !strictly_newer {
@@ -506,16 +674,29 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
         let aad = build_group_aad(out, &self.group_id)?;
         let nonce = build_nonce(DOMAIN_GROUP_DATA, DIR_GROUP_OR_LINK, epoch, seq);
 
-        let (mut mk, mut next_ck_opt) = match self.mode {
+        let (mut mk, mut next_state_opt) = match self.mode {
             GroupMode::SignedSenderKeys => {
                 let slot = self
                     .find_chain_mut(*sender.node_id())
                     .ok_or(CryptoError::MissingSenderChain)?;
+                // KA-10: One-way epoch root advancement on sender reboot (forward-secret across boots).
+                let (eff_epoch, eff_root, eff_ck) = if slot.sender_epoch == 0 {
+                    (epoch, slot.epoch_root, slot.chain_key)
+                } else if epoch > slot.sender_epoch {
+                    let jump = epoch - slot.sender_epoch;
+                    if jump > MAX_EPOCH_RATCHET_JUMP {
+                        return Err(CryptoError::SkipLimitExceeded);
+                    }
+                    let (nr, nck) = advance_epoch_root_one_way(slot.epoch_root, jump);
+                    (epoch, nr, nck)
+                } else {
+                    (slot.sender_epoch, slot.epoch_root, slot.chain_key)
+                };
                 let ep_le = epoch.to_le_bytes();
                 let sq_le = seq.to_le_bytes();
-                let key = hkdf_expand_32(&slot.chain_key, &[b"kestrel-v1-grp-mk", &ep_le, &sq_le]);
-                let next_ck = hkdf_expand_32(&slot.chain_key, &[b"kestrel-v1-grp-ck"]);
-                (key, Some(next_ck))
+                let key = hkdf_expand_32(&eff_ck, &[b"kestrel-v1-grp-mk", &ep_le, &sq_le]);
+                let next_ck = hkdf_expand_32(&eff_ck, &[b"kestrel-v1-grp-ck"]);
+                (key, Some((eff_epoch, eff_root, next_ck)))
             }
             GroupMode::SymmetricGroup => {
                 let secret = self.group_secret.ok_or(CryptoError::InvalidKeyLength)?;
@@ -542,7 +723,10 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
         let ct_len = match ct_res {
             Ok(n) => n,
             Err(e) => {
-                next_ck_opt.zeroize();
+                if let Some((_, ref mut r, ref mut ck)) = next_state_opt {
+                    r.zeroize();
+                    ck.zeroize();
+                }
                 return Err(e);
             }
         };
@@ -555,7 +739,10 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
             let mut sig_input = [0u8; 18 + 20 + 32 + 255];
             let sig_in_len = 18 + 20 + 32 + ct.len();
             if sig_in_len > sig_input.len() {
-                next_ck_opt.zeroize();
+                if let Some((_, ref mut r, ref mut ck)) = next_state_opt {
+                    r.zeroize();
+                    ck.zeroize();
+                }
                 return Err(CryptoError::FrameTooLarge);
             }
             if let Some(s) = sig_input.get_mut(0..18) {
@@ -578,12 +765,17 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
             if let Some(dst) = out.get_mut(HEADER_LEN + ct_len..HEADER_LEN + ct_len + 64) {
                 dst.copy_from_slice(&sig);
             }
-            if let (Some(slot), Some(next_ck)) =
-                (self.find_chain_mut(*sender.node_id()), next_ck_opt)
+            if let (Some(slot), Some((eff_ep, eff_root, next_ck))) =
+                (self.find_chain_mut(*sender.node_id()), next_state_opt)
             {
+                slot.sender_epoch = eff_ep;
+                slot.epoch_root = eff_root;
                 slot.chain_key = next_ck;
             }
-            next_ck_opt.zeroize();
+            if let Some((_, ref mut r, ref mut ck)) = next_state_opt {
+                r.zeroize();
+                ck.zeroize();
+            }
             HEADER_LEN + ct_len + 64
         } else {
             HEADER_LEN + ct_len
@@ -592,16 +784,27 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
         Ok(out_len)
     }
 
-    /// Decrypt and authenticate a `GROUP_DATA` frame into `pt_out`.
-    #[allow(clippy::too_many_lines)]
+    /// Decrypt and authenticate a `GROUP_DATA` frame into `pt_out` under the LoRa 255 B MTU.
     pub fn decrypt_group<const P: usize, const O: usize>(
         &mut self,
         frame: &[u8],
         keystore: &KeyStore<P, O>,
         pt_out: &mut [u8],
     ) -> Result<DecryptedGroupFrame, CryptoError> {
-        let hdr = FrameHeader::decode(frame, LORA_MAX_FRAME_LEN)
-            .map_err(|_| CryptoError::TruncatedFrame)?;
+        self.decrypt_group_with_mtu(frame, keystore, LORA_MAX_FRAME_LEN, pt_out)
+    }
+
+    /// Decrypt and authenticate a `GROUP_DATA` frame up to `max_frame_len` bytes (`KA-32`).
+    #[allow(clippy::too_many_lines)]
+    pub fn decrypt_group_with_mtu<const P: usize, const O: usize>(
+        &mut self,
+        frame: &[u8],
+        keystore: &KeyStore<P, O>,
+        max_frame_len: usize,
+        pt_out: &mut [u8],
+    ) -> Result<DecryptedGroupFrame, CryptoError> {
+        let hdr =
+            FrameHeader::decode(frame, max_frame_len).map_err(|_| CryptoError::TruncatedFrame)?;
         if hdr.frame_type != FrameType::GroupData || hdr.dst_tag != self.group_tag {
             return Err(CryptoError::GroupMismatch);
         }
@@ -620,6 +823,10 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
                 let mut sig_bytes = [0u8; 64];
                 sig_bytes.copy_from_slice(body.get(ct_end..).ok_or(CryptoError::TruncatedFrame)?);
 
+                // Security (KA-33): enforce explicit per-group member allowlist.
+                if !self.is_member_allowed(hdr.src_id) {
+                    return Err(CryptoError::UnauthorizedMember);
+                }
                 let peer = keystore
                     .get(&hdr.src_id)
                     .ok_or(CryptoError::UnknownSenderIdentity)?;
@@ -653,33 +860,118 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
                 )
                 .map_err(|_| CryptoError::InvalidSignature)?;
 
-                let slot = self
-                    .find_chain_mut(hdr.src_id)
-                    .ok_or(CryptoError::MissingSenderChain)?;
                 let ep_le = hdr.epoch.to_le_bytes();
                 let sq_le = hdr.seq.to_le_bytes();
-                // Bounded forward ratchet recovery for lost LoRa group frames.
-                // Safe against unauthenticated DoS because Ed25519 strict verification
-                // over (imm_hdr || group_id || ct) already succeeded above.
-                let mut candidate_ck = slot.chain_key;
-                let mut decrypted_len = None;
-                for step in 0..=MAX_SENDER_RATCHET_SKIP {
-                    let mut mk =
-                        hkdf_expand_32(&candidate_ck, &[b"kestrel-v1-grp-mk", &ep_le, &sq_le]);
-                    let dec = aead_decrypt(&mk, &nonce, &aad, ct, pt_out);
-                    mk.zeroize();
-                    if let Ok(n) = dec {
-                        slot.chain_key = hkdf_expand_32(&candidate_ck, &[b"kestrel-v1-grp-ck"]);
-                        decrypted_len = Some(n);
-                        break;
-                    }
-                    if step < MAX_SENDER_RATCHET_SKIP {
-                        candidate_ck = hkdf_expand_32(&candidate_ck, &[b"kestrel-v1-grp-ck"]);
+
+                // KA-10: Check cached skipped chain keys first for out-of-order group delivery.
+                let mut skipped_hit: Option<usize> = None;
+                for i in 0..MAX_GROUP_SKIPPED_KEYS {
+                    if let Some(sk) = self.skipped_keys.get(i) {
+                        if sk.used && sk.sender_id == hdr.src_id && sk.epoch == hdr.epoch {
+                            let mut mk = hkdf_expand_32(
+                                &sk.chain_key,
+                                &[b"kestrel-v1-grp-mk", &ep_le, &sq_le],
+                            );
+                            let dec = aead_decrypt(&mk, &nonce, &aad, ct, pt_out);
+                            mk.zeroize();
+                            if let Ok(n) = dec {
+                                skipped_hit = Some(n);
+                                if let Some(s_mut) = self.skipped_keys.get_mut(i) {
+                                    s_mut.zeroize();
+                                    *s_mut = SkippedGroupKey::empty();
+                                }
+                                break;
+                            }
+                        }
                     }
                 }
-                candidate_ck.zeroize();
-                let n = decrypted_len.ok_or(CryptoError::AuthFailed)?;
-                (n, true)
+                if let Some(n) = skipped_hit {
+                    (n, true)
+                } else {
+                    let (cur_epoch, cur_root, cur_ck) = {
+                        let slot = self
+                            .find_chain_mut(hdr.src_id)
+                            .ok_or(CryptoError::MissingSenderChain)?;
+                        (slot.sender_epoch, slot.epoch_root, slot.chain_key)
+                    };
+                    // KA-10: One-way forward epoch root advancement when sender rebooted into a higher epoch.
+                    let (cand_epoch, mut cand_root, mut candidate_ck) = if cur_epoch == 0 {
+                        (hdr.epoch, cur_root, cur_ck)
+                    } else if hdr.epoch > cur_epoch {
+                        let jump = hdr.epoch - cur_epoch;
+                        if jump > MAX_EPOCH_RATCHET_JUMP {
+                            return Err(CryptoError::SkipLimitExceeded);
+                        }
+                        let (nr, nck) = advance_epoch_root_one_way(cur_root, jump);
+                        (hdr.epoch, nr, nck)
+                    } else if hdr.epoch == cur_epoch {
+                        (cur_epoch, cur_root, cur_ck)
+                    } else {
+                        return Err(CryptoError::SkipLimitExceeded);
+                    };
+
+                    // Bounded forward ratchet recovery with skipped-key staging (`KA-10`, `KA-35`).
+                    let mut staged = [[0u8; 32]; MAX_GROUP_SKIPPED_KEYS];
+                    let mut staged_len = 0usize;
+                    let mut decrypted_len = None;
+                    let mut final_next_ck = [0u8; 32];
+                    for step in 0..=MAX_SENDER_RATCHET_SKIP {
+                        let mut mk =
+                            hkdf_expand_32(&candidate_ck, &[b"kestrel-v1-grp-mk", &ep_le, &sq_le]);
+                        let dec = aead_decrypt(&mk, &nonce, &aad, ct, pt_out);
+                        mk.zeroize();
+                        if let Ok(n) = dec {
+                            final_next_ck = hkdf_expand_32(&candidate_ck, &[b"kestrel-v1-grp-ck"]);
+                            decrypted_len = Some(n);
+                            break;
+                        }
+                        if step < MAX_SENDER_RATCHET_SKIP {
+                            if staged_len < MAX_GROUP_SKIPPED_KEYS {
+                                if let Some(s) = staged.get_mut(staged_len) {
+                                    *s = candidate_ck;
+                                    staged_len += 1;
+                                }
+                            } else {
+                                staged.copy_within(1.., 0);
+                                if let Some(last) = staged.last_mut() {
+                                    *last = candidate_ck;
+                                }
+                            }
+                            candidate_ck = hkdf_expand_32(&candidate_ck, &[b"kestrel-v1-grp-ck"]);
+                        }
+                    }
+                    candidate_ck.zeroize();
+                    let Some(n) = decrypted_len else {
+                        cand_root.zeroize();
+                        for s in &mut staged {
+                            s.zeroize();
+                        }
+                        return Err(CryptoError::SkipLimitExceeded);
+                    };
+                    // Commit advanced chain + one-way epoch root + staged skipped keys ONLY after AEAD verified!
+                    if let Some(slot) = self.find_chain_mut(hdr.src_id) {
+                        slot.sender_epoch = cand_epoch;
+                        slot.epoch_root = cand_root;
+                        slot.chain_key = final_next_ck;
+                    }
+                    cand_root.zeroize();
+                    final_next_ck.zeroize();
+                    for ck in staged.iter_mut().take(staged_len) {
+                        let idx = self.skipped_cursor % MAX_GROUP_SKIPPED_KEYS;
+                        if let Some(dst) = self.skipped_keys.get_mut(idx) {
+                            dst.zeroize();
+                            *dst = SkippedGroupKey {
+                                used: true,
+                                sender_id: hdr.src_id,
+                                epoch: cand_epoch,
+                                chain_key: *ck,
+                            };
+                            self.skipped_cursor = self.skipped_cursor.wrapping_add(1);
+                        }
+                        ck.zeroize();
+                    }
+                    (n, true)
+                }
             }
             GroupMode::SymmetricGroup => {
                 if self.is_sym_replay(hdr.src_id, hdr.epoch, hdr.seq) {
@@ -697,7 +989,7 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
         };
 
         let pt_slice = pt_out.get(..pt_len).ok_or(CryptoError::TruncatedFrame)?;
-        if let Err(e) = check_group_allowed_port(pt_slice) {
+        if let Err(e) = check_group_allowed_port(self.mode, pt_slice) {
             if let Some(w) = pt_out.get_mut(..pt_len) {
                 w.zeroize();
             }

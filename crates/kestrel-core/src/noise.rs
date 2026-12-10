@@ -305,6 +305,29 @@ impl NoiseHandshake {
 
     /// Initiator writes Noise_IK message 1 (`e, es, s, ss` + encrypted payload).
     pub fn write_msg1(&mut self, payload: &[u8], out: &mut [u8]) -> Result<usize, CryptoError> {
+        self.write_msg1_inner(None, payload, out)
+    }
+
+    /// Initiator writes Noise_IK message 1 while binding the 20-byte immutable wire frame header
+    /// (`frame[6..26]`, including `epoch` and `seq`) into the Noise handshake hash (`KA-11`, `KA-45`).
+    pub fn write_msg1_bound(
+        &mut self,
+        imm_hdr_20: &[u8],
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, CryptoError> {
+        if imm_hdr_20.len() != 20 {
+            return Err(CryptoError::TruncatedFrame);
+        }
+        self.write_msg1_inner(Some(imm_hdr_20), payload, out)
+    }
+
+    fn write_msg1_inner(
+        &mut self,
+        imm_hdr_20: Option<&[u8]>,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, CryptoError> {
         if !self.initiator || self.stage != HandshakeStage::Init {
             return Err(CryptoError::InvalidHandshakeState);
         }
@@ -312,6 +335,9 @@ impl NoiseHandshake {
             return Err(CryptoError::FrameTooLarge);
         }
         let mut cand_ss = self.ss.clone();
+        if let Some(imm) = imm_hdr_20 {
+            cand_ss.mix_hash(imm);
+        }
         if let Some(dst) = out.get_mut(..32) {
             dst.copy_from_slice(&self.e_pub);
         }
@@ -343,6 +369,29 @@ impl NoiseHandshake {
 
     /// Responder reads Noise_IK message 1 transactionally (commits ONLY after AEAD authentication).
     pub fn read_msg1(&mut self, msg: &[u8], payload_out: &mut [u8]) -> Result<usize, CryptoError> {
+        self.read_msg1_inner(None, msg, payload_out)
+    }
+
+    /// Responder reads Noise_IK message 1 transactionally while authenticating the 20-byte
+    /// immutable wire frame header (`frame[6..26]`, including `epoch` and `seq`, `KA-11`, `KA-45`).
+    pub fn read_msg1_bound(
+        &mut self,
+        imm_hdr_20: &[u8],
+        msg: &[u8],
+        payload_out: &mut [u8],
+    ) -> Result<usize, CryptoError> {
+        if imm_hdr_20.len() != 20 {
+            return Err(CryptoError::TruncatedFrame);
+        }
+        self.read_msg1_inner(Some(imm_hdr_20), msg, payload_out)
+    }
+
+    fn read_msg1_inner(
+        &mut self,
+        imm_hdr_20: Option<&[u8]>,
+        msg: &[u8],
+        payload_out: &mut [u8],
+    ) -> Result<usize, CryptoError> {
         if self.initiator || self.stage != HandshakeStage::Init || msg.len() < 32 + 48 + 16 {
             return Err(CryptoError::InvalidHandshakeState);
         }
@@ -352,6 +401,9 @@ impl NoiseHandshake {
             return Err(CryptoError::WeakX25519Key);
         }
         let mut cand_ss = self.ss.clone();
+        if let Some(imm) = imm_hdr_20 {
+            cand_ss.mix_hash(imm);
+        }
         cand_ss.mix_hash(&re);
         if self.psk.is_some() {
             cand_ss.mix_key(&re);
@@ -382,7 +434,30 @@ impl NoiseHandshake {
 
     /// Responder writes Noise_IK message 2 and transitions into a `DmSession`.
     pub fn write_msg2(
+        self,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<(usize, DmSession), CryptoError> {
+        self.write_msg2_inner(None, payload, out)
+    }
+
+    /// Responder writes Noise_IK message 2 while binding its 20-byte immutable wire frame header
+    /// (`frame[6..26]`) into the Noise handshake hash (`KA-11`, `KA-45`).
+    pub fn write_msg2_bound(
+        self,
+        imm_hdr_20: &[u8],
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<(usize, DmSession), CryptoError> {
+        if imm_hdr_20.len() != 20 {
+            return Err(CryptoError::TruncatedFrame);
+        }
+        self.write_msg2_inner(Some(imm_hdr_20), payload, out)
+    }
+
+    fn write_msg2_inner(
         mut self,
+        imm_hdr_20: Option<&[u8]>,
         payload: &[u8],
         out: &mut [u8],
     ) -> Result<(usize, DmSession), CryptoError> {
@@ -394,6 +469,9 @@ impl NoiseHandshake {
         }
         if out.len() < 32 + payload.len() + 16 {
             return Err(CryptoError::FrameTooLarge);
+        }
+        if let Some(imm) = imm_hdr_20 {
+            self.ss.mix_hash(imm);
         }
         if let Some(dst) = out.get_mut(..32) {
             dst.copy_from_slice(&self.e_pub);
@@ -426,6 +504,29 @@ impl NoiseHandshake {
         msg: &[u8],
         payload_out: &mut [u8],
     ) -> Result<(usize, DmSession), CryptoError> {
+        self.try_read_msg2_inner(None, msg, payload_out)
+    }
+
+    /// Initiator reads Noise_IK message 2 transactionally while authenticating its 20-byte
+    /// immutable wire frame header (`frame[6..26]`, `KA-11`, `KA-45`).
+    pub fn try_read_msg2_bound(
+        &mut self,
+        imm_hdr_20: &[u8],
+        msg: &[u8],
+        payload_out: &mut [u8],
+    ) -> Result<(usize, DmSession), CryptoError> {
+        if imm_hdr_20.len() != 20 {
+            return Err(CryptoError::TruncatedFrame);
+        }
+        self.try_read_msg2_inner(Some(imm_hdr_20), msg, payload_out)
+    }
+
+    fn try_read_msg2_inner(
+        &mut self,
+        imm_hdr_20: Option<&[u8]>,
+        msg: &[u8],
+        payload_out: &mut [u8],
+    ) -> Result<(usize, DmSession), CryptoError> {
         if !self.initiator || self.stage != HandshakeStage::Msg1Done || msg.len() < 32 + 16 {
             return Err(CryptoError::InvalidHandshakeState);
         }
@@ -435,6 +536,9 @@ impl NoiseHandshake {
             return Err(CryptoError::WeakX25519Key);
         }
         let mut cand_ss = self.ss.clone();
+        if let Some(imm) = imm_hdr_20 {
+            cand_ss.mix_hash(imm);
+        }
         cand_ss.mix_hash(&re);
         if self.psk.is_some() {
             cand_ss.mix_key(&re);
@@ -504,17 +608,28 @@ impl NoiseHandshake {
             dh_gen_recv: 0,
             send_step: 0,
             recv_step: 0,
+            last_dh_step_ms: 0,
+            peer_stepped_since_send: false,
             skipped: [SkippedKey::empty(); MAX_SKIPPED_KEYS],
             skipped_len: 0,
         }
     }
 }
 
+/// RFC-0003 §3.3 skipped-key retention TTL (15 minutes, `KA-09`).
+pub const SKIPPED_KEY_TTL_MS: u64 = 15 * 60 * 1_000;
+/// RFC-0003 §3.3 periodic DH ratchet cadence (32 sends or 24 hours, `KA-13`).
+pub const DH_RATCHET_MSG_INTERVAL: u16 = 32;
+/// RFC-0003 §3.3 periodic DH ratchet time interval (24 hours, `KA-13`).
+pub const DH_RATCHET_TIME_INTERVAL_MS: u64 = 24 * 60 * 60 * 1_000;
+
 #[derive(Clone, Copy, Zeroize)]
 struct SkippedKey {
     used: bool,
     dh_gen: u8,
     step: u16,
+    #[zeroize(skip)]
+    created_ms: u64,
     mk: [u8; 32],
 }
 
@@ -524,6 +639,7 @@ impl SkippedKey {
             used: false,
             dh_gen: 0,
             step: 0,
+            created_ms: 0,
             mk: [0u8; 32],
         }
     }
@@ -592,6 +708,10 @@ pub struct DmSession {
     send_step: u16,
     #[zeroize(skip)]
     recv_step: u16,
+    #[zeroize(skip)]
+    last_dh_step_ms: u64,
+    #[zeroize(skip)]
+    peer_stepped_since_send: bool,
     skipped: [SkippedKey; MAX_SKIPPED_KEYS],
     #[zeroize(skip)]
     skipped_len: usize,
@@ -608,6 +728,50 @@ impl DmSession {
     #[must_use]
     pub const fn handshake_hash(&self) -> &[u8; 32] {
         &self.handshake_hash
+    }
+
+    /// Returns `true` when this session should perform a fresh X25519 DH ratchet step (`KA-13`).
+    #[must_use]
+    pub fn needs_dh_ratchet(&self, now_ms: u64) -> bool {
+        if !self.dh_send_acked {
+            return false;
+        }
+        self.peer_stepped_since_send
+            || self.send_step >= DH_RATCHET_MSG_INTERVAL
+            || (self.last_dh_step_ms > 0
+                && now_ms.saturating_sub(self.last_dh_step_ms) >= DH_RATCHET_TIME_INTERVAL_MS)
+    }
+
+    /// Record timestamp of the most recent outbound DH ratchet step (`KA-13`).
+    pub fn note_dh_step_time(&mut self, now_ms: u64) {
+        self.last_dh_step_ms = now_ms;
+        self.peer_stepped_since_send = false;
+    }
+
+    /// Zeroize and evict any cached skipped message keys older than `ttl_ms` (`RFC-0003 §3.3`, `KA-09`).
+    pub fn expire_skipped_keys(&mut self, now_ms: u64, ttl_ms: u64) {
+        let mut write = 0usize;
+        for read in 0..self.skipped_len {
+            if let Some(slot) = self.skipped.get(read).copied() {
+                let expired = slot.used
+                    && slot.created_ms > 0
+                    && now_ms.saturating_sub(slot.created_ms) >= ttl_ms;
+                if !expired {
+                    if write != read {
+                        if let Some(dst) = self.skipped.get_mut(write) {
+                            *dst = slot;
+                        }
+                    }
+                    write += 1;
+                }
+            }
+        }
+        for i in write..self.skipped_len {
+            if let Some(slot) = self.skipped.get_mut(i) {
+                slot.zeroize();
+            }
+        }
+        self.skipped_len = write;
     }
 
     const fn send_dir(&self) -> u16 {
@@ -632,7 +796,7 @@ impl DmSession {
         (ck_next, mk)
     }
 
-    fn push_skipped(&mut self, dh_gen: u8, step: u16, mk: [u8; 32]) {
+    fn push_skipped(&mut self, dh_gen: u8, step: u16, created_ms: u64, mk: [u8; 32]) {
         if self.skipped_len >= MAX_SKIPPED_KEYS {
             if let Some(first) = self.skipped.first_mut() {
                 first.zeroize();
@@ -645,6 +809,7 @@ impl DmSession {
                 used: true,
                 dh_gen,
                 step,
+                created_ms,
                 mk,
             };
             self.skipped_len += 1;
@@ -670,10 +835,11 @@ impl DmSession {
         None
     }
 
-    /// Encrypt a forward-secret `DM_DATA` frame into `out`, optionally performing a DH ratchet step.
+    /// Encrypt a forward-secret `DM_DATA` frame into `out` under the LoRa 255 B MTU, optionally
+    /// performing a DH ratchet step.
     /// Computes all state transitions into candidates and commits ONLY after header encoding
     /// and AEAD encryption succeed.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub fn encrypt_dm(
         &mut self,
         epoch: u16,
@@ -683,6 +849,34 @@ impl DmSession {
         want_ack: bool,
         ok_to_bridge: bool,
         new_dh_priv: Option<[u8; 32]>,
+        out: &mut [u8],
+    ) -> Result<usize, CryptoError> {
+        self.encrypt_dm_with_mtu(
+            epoch,
+            seq,
+            payload_cbor,
+            hop_start,
+            want_ack,
+            ok_to_bridge,
+            new_dh_priv,
+            LORA_MAX_FRAME_LEN,
+            out,
+        )
+    }
+
+    /// Encrypt a forward-secret `DM_DATA` frame with an explicit transport MTU (e.g. `255` B for
+    /// LoRa or `512` B for `KS-BLE-1` piconet, `KA-32`).
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn encrypt_dm_with_mtu(
+        &mut self,
+        epoch: u16,
+        seq: u32,
+        payload_cbor: &[u8],
+        hop_start: u8,
+        want_ack: bool,
+        ok_to_bridge: bool,
+        new_dh_priv: Option<[u8; 32]>,
+        max_frame_len: usize,
         out: &mut [u8],
     ) -> Result<usize, CryptoError> {
         let mut cand_root = self.root_key;
@@ -764,7 +958,7 @@ impl DmSession {
         }
 
         let total = HEADER_LEN + r_len + payload_cbor.len() + AEAD_TAG_LEN;
-        if total > LORA_MAX_FRAME_LEN || total > out.len() {
+        if total > max_frame_len || total > out.len() {
             cand_root.zeroize();
             cand_ck_send.zeroize();
             cand_dh_priv.zeroize();
@@ -882,14 +1076,36 @@ impl DmSession {
     }
 
     /// Decrypt and authenticate a `DM_DATA` frame into `pt_out` without mutating state on error.
-    #[allow(clippy::too_many_lines)]
     pub fn decrypt_dm(
         &mut self,
         frame: &[u8],
         pt_out: &mut [u8],
     ) -> Result<(FrameHeader, usize), CryptoError> {
-        let hdr = FrameHeader::decode(frame, LORA_MAX_FRAME_LEN)
-            .map_err(|_| CryptoError::TruncatedFrame)?;
+        self.decrypt_dm_at(frame, 0, pt_out)
+    }
+
+    /// Decrypt and authenticate a `DM_DATA` frame at monotonic timestamp `now_ms`, stamping any
+    /// newly cached skipped keys for 15-minute TTL expiry (`RFC-0003 §3.3`, `KA-09`).
+    pub fn decrypt_dm_at(
+        &mut self,
+        frame: &[u8],
+        now_ms: u64,
+        pt_out: &mut [u8],
+    ) -> Result<(FrameHeader, usize), CryptoError> {
+        self.decrypt_dm_at_with_mtu(frame, now_ms, LORA_MAX_FRAME_LEN, pt_out)
+    }
+
+    /// Decrypt and authenticate a `DM_DATA` frame up to `max_frame_len` bytes (`KA-32`).
+    #[allow(clippy::too_many_lines)]
+    pub fn decrypt_dm_at_with_mtu(
+        &mut self,
+        frame: &[u8],
+        now_ms: u64,
+        max_frame_len: usize,
+        pt_out: &mut [u8],
+    ) -> Result<(FrameHeader, usize), CryptoError> {
+        let hdr =
+            FrameHeader::decode(frame, max_frame_len).map_err(|_| CryptoError::TruncatedFrame)?;
         if hdr.frame_type != FrameType::DmData {
             return Err(CryptoError::WrongFrameType);
         }
@@ -1026,6 +1242,7 @@ impl DmSession {
                         used: true,
                         dh_gen: cand_dh_gen,
                         step: s,
+                        created_ms: now_ms,
                         mk: skipped_mk,
                     };
                     staged_len += 1;
@@ -1070,6 +1287,7 @@ impl DmSession {
                 self.root_key = cand_root;
                 if peer_stepping {
                     self.dh_send_acked = true;
+                    self.peer_stepped_since_send = true;
                     if self.has_prev_dh {
                         self.prev_dh_priv.zeroize();
                         self.prev_root_key.zeroize();
@@ -1085,7 +1303,7 @@ impl DmSession {
             cand_ck.zeroize();
             for i in 0..staged_len {
                 if let Some(entry) = staged.get_mut(i) {
-                    self.push_skipped(entry.dh_gen, entry.step, entry.mk);
+                    self.push_skipped(entry.dh_gen, entry.step, now_ms, entry.mk);
                     entry.zeroize();
                 }
             }

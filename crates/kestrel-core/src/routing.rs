@@ -5,8 +5,7 @@
 
 use crate::crypto::blake2s_256_parts;
 use crate::wire::{
-    immutable_header_slice, FrameHeader, FrameType, HEADER_LEN, LORA_MAX_FRAME_LEN, LORA_MAX_HOPS,
-    TRANSIT_FALLBACK_FLOOD,
+    FrameHeader, FrameType, HEADER_LEN, LORA_MAX_FRAME_LEN, LORA_MAX_HOPS, TRANSIT_FALLBACK_FLOOD,
 };
 
 /// Minimum CSMA/CA contention-window exponent (`2^3 = 8` slots).
@@ -214,6 +213,163 @@ impl DutyCycleTracker {
     }
 }
 
+/// Regulatory region identifier for LoRa RF profile selection (`KA-40`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegionId {
+    /// Shielded/lab bench default (906.875 MHz, BW 250 kHz, SF9, +8 dBm max).
+    BenchUnlicensed,
+    /// US 915 MHz FCC Part 15.247 DTS wideband (906.875 MHz, BW 500 kHz, SF9, <= 400 ms dwell).
+    Us915Wide500k,
+    /// EU 868 MHz ETSI EN 300 220 sub-band g3 (869.525 MHz, BW 125 kHz, 10% duty, LBT).
+    Eu868SubG3,
+    /// EU 868 MHz ETSI EN 300 220 sub-band g1 (868.100 MHz, BW 125 kHz, 1% duty, LBT).
+    Eu868SubG1,
+    /// AU 915 MHz wideband DTS (916.800 MHz, BW 500 kHz, SF9, <= 400 ms dwell).
+    Au915Wide500k,
+}
+
+/// Regional LoRa RF parameters and regulatory limits enforced at the TX boundary (`KA-40`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RegionProfile {
+    /// Region identifier.
+    pub id: RegionId,
+    /// Short ASCII region code.
+    pub code: &'static str,
+    /// Center frequency in Hz.
+    pub frequency_hz: u32,
+    /// Bandwidth in kHz.
+    pub bandwidth_khz: f32,
+    /// Default spreading factor.
+    pub spreading_factor: u8,
+    /// Coding rate denominator (`5..=8`).
+    pub coding_rate_denom: u8,
+    /// Maximum conducted TX power in dBm before antenna gain.
+    pub max_tx_power_dbm: i8,
+    /// Hourly TX duty-cycle cap in permille (`10` = 1%, `100` = 10%, `1000` = 100%).
+    pub max_hourly_duty_permille: u32,
+    /// Maximum single-frame dwell time in ms (`0` = uncapped by dwell rule).
+    pub max_dwell_ms: u32,
+    /// Whether listen-before-talk / CAD is required prior to TX.
+    pub require_lbt: bool,
+}
+
+impl RegionProfile {
+    /// Return the static regulatory profile for `id`.
+    #[must_use]
+    pub const fn for_region(id: RegionId) -> Self {
+        match id {
+            RegionId::BenchUnlicensed => Self {
+                id,
+                code: "BENCH",
+                frequency_hz: 906_875_000,
+                bandwidth_khz: 250.0,
+                spreading_factor: 9,
+                coding_rate_denom: 5,
+                max_tx_power_dbm: 14,
+                max_hourly_duty_permille: 1000,
+                max_dwell_ms: 0,
+                require_lbt: true,
+            },
+            RegionId::Us915Wide500k => Self {
+                id,
+                code: "US915",
+                frequency_hz: 906_875_000,
+                bandwidth_khz: 500.0,
+                spreading_factor: 9,
+                coding_rate_denom: 5,
+                max_tx_power_dbm: 22,
+                max_hourly_duty_permille: 1000,
+                max_dwell_ms: 400,
+                require_lbt: true,
+            },
+            RegionId::Eu868SubG3 => Self {
+                id,
+                code: "EU868_G3",
+                frequency_hz: 869_525_000,
+                bandwidth_khz: 125.0,
+                spreading_factor: 9,
+                coding_rate_denom: 5,
+                max_tx_power_dbm: 14,
+                max_hourly_duty_permille: 100,
+                max_dwell_ms: 0,
+                require_lbt: true,
+            },
+            RegionId::Eu868SubG1 => Self {
+                id,
+                code: "EU868_G1",
+                frequency_hz: 868_100_000,
+                bandwidth_khz: 125.0,
+                spreading_factor: 9,
+                coding_rate_denom: 5,
+                max_tx_power_dbm: 14,
+                max_hourly_duty_permille: 10,
+                max_dwell_ms: 0,
+                require_lbt: true,
+            },
+            RegionId::Au915Wide500k => Self {
+                id,
+                code: "AU915",
+                frequency_hz: 916_800_000,
+                bandwidth_khz: 500.0,
+                spreading_factor: 9,
+                coding_rate_denom: 5,
+                max_tx_power_dbm: 22,
+                max_hourly_duty_permille: 1000,
+                max_dwell_ms: 400,
+                require_lbt: true,
+            },
+        }
+    }
+
+    /// Parse a short ASCII region name (`"bench"`, `"us915"`, `"eu868"`, `"eu868_1"`, `"au915"`).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("bench") {
+            Some(Self::for_region(RegionId::BenchUnlicensed))
+        } else if name.eq_ignore_ascii_case("us915") {
+            Some(Self::for_region(RegionId::Us915Wide500k))
+        } else if name.eq_ignore_ascii_case("eu868") || name.eq_ignore_ascii_case("eu868_g3") {
+            Some(Self::for_region(RegionId::Eu868SubG3))
+        } else if name.eq_ignore_ascii_case("eu868_1") || name.eq_ignore_ascii_case("eu868_g1") {
+            Some(Self::for_region(RegionId::Eu868SubG1))
+        } else if name.eq_ignore_ascii_case("au915") {
+            Some(Self::for_region(RegionId::Au915Wide500k))
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` iff transmitting `frame_len` bytes fits within this region's dwell cap.
+    #[must_use]
+    pub fn allows_frame_dwell(&self, frame_len: usize, preamble_syms: u16) -> bool {
+        if self.max_dwell_ms == 0 {
+            return true;
+        }
+        lora_airtime_ms(
+            frame_len,
+            self.spreading_factor,
+            self.bandwidth_khz,
+            self.coding_rate_denom,
+            preamble_syms,
+        )
+        .is_some_and(|ms| ms <= self.max_dwell_ms)
+    }
+}
+
+/// Determine whether LoRa Low Data Rate Optimization must be enabled
+/// (`T_sym >= 16.38 ms`, Semtech SX126x DS §6.1.1.4).
+///
+/// Shared between `lora_airtime_ms` and `kestrel-radio-sx126x` so driver modulation
+/// and airtime accounting never diverge (`KA-41`).
+#[must_use]
+pub fn lora_should_enable_ldro(sf: u8, bw_khz: f32) -> bool {
+    if !bw_khz.is_finite() || bw_khz <= 0.0 || !(5..=12).contains(&sf) {
+        return false;
+    }
+    let sym_ms = f32::from(1u16 << u32::from(sf)) / bw_khz;
+    sym_ms >= 16.38
+}
+
 /// Semtech AN1200.13 explicit-header + CRC LoRa airtime in milliseconds.
 #[must_use]
 pub fn lora_airtime_ms(
@@ -232,7 +388,7 @@ pub fn lora_airtime_ms(
         return None;
     }
     let t_sym_ms = (1u32 << sf) as f32 / bw_khz;
-    let de: i32 = i32::from(bw_khz <= 125.0 && sf >= 11);
+    let de: i32 = i32::from(lora_should_enable_ldro(sf, bw_khz));
     let num = 8 * (payload_bytes as i32) - 4 * i32::from(sf) + 28 + 16;
     let denom = 4 * (i32::from(sf) - 2 * de);
     if denom <= 0 {
@@ -249,13 +405,21 @@ pub fn lora_airtime_ms(
     Some((ms + 0.5) as u32)
 }
 
+/// Minimum cooldown (ms) before a relay forwards a timed retry of the same `want_ack` DM digest (`KA-04`).
+pub const RETRY_RELAY_COOLDOWN_MS: u64 = 1_500;
+/// Hard cap on timed retry re-forwards per digest in `RelaySeenRing` (`KA-04`).
+pub const MAX_RETRY_RELAYS: u8 = 2;
+
 #[derive(Clone, Copy)]
 struct RelaySeenEntry {
     used: bool,
     digest: [u8; 12],
     best_hop_limit: u8,
     relayed: bool,
+    fallback_relayed: bool,
+    retry_relays: u8,
     last_ms: u64,
+    last_relay_ms: u64,
 }
 
 impl RelaySeenEntry {
@@ -265,12 +429,16 @@ impl RelaySeenEntry {
             digest: [0u8; 12],
             best_hop_limit: 0,
             relayed: false,
+            fallback_relayed: false,
+            retry_relays: 0,
             last_ms: 0,
+            last_relay_ms: 0,
         }
     }
 }
 
-/// RFC-0004 §1.2 fixed-size body-hashed relay deduplication ring with upgraded-hop anti-eclipse.
+/// RFC-0004 §1.2 fixed-size full-frame body-hashed relay deduplication ring with
+/// upgraded-hop anti-eclipse and bounded reliable-DM retry / fallback-flood support.
 #[derive(Clone)]
 pub struct RelaySeenRing<const CAP: usize> {
     entries: [RelaySeenEntry; CAP],
@@ -289,20 +457,62 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
         }
     }
 
-    /// Compute the 12-byte body-hashed relay digest (`BLAKE2s-256(frame[6..26] || body[..32])[..12]`).
+    /// Compute the 12-byte full immutable frame digest (`BLAKE2s-256(frame[6..])[..12]`, `KA-37`).
     #[must_use]
     pub fn frame_digest(frame: &[u8]) -> Option<[u8; 12]> {
-        let imm = immutable_header_slice(frame).ok()?;
-        let body = frame.get(HEADER_LEN..)?;
-        let prefix_len = if body.len() > 32 { 32 } else { body.len() };
-        let body_prefix = body.get(..prefix_len)?;
-        let full = blake2s_256_parts(&[imm, body_prefix]);
+        if frame.len() < HEADER_LEN {
+            return None;
+        }
+        let imm_and_body = frame.get(6..)?;
+        let full = blake2s_256_parts(&[imm_and_body]);
         let mut out = [0u8; 12];
         out.copy_from_slice(full.get(..12)?);
         Some(out)
     }
 
-    /// Evaluate whether `frame` should be relayed (new frame or anti-eclipse hop upgrade).
+    /// Read-only check returning `true` when `frame` is already suppressed by the ring
+    /// (allowing relays to skip `OpaqueRelayLimiter` for duplicates while checking the limiter
+    /// before inserting new entries, `KA-37`).
+    #[must_use]
+    pub fn would_suppress(&self, frame: &[u8], now_ms: u64) -> bool {
+        let Ok(hdr) = FrameHeader::decode(frame, LORA_MAX_FRAME_LEN) else {
+            return true;
+        };
+        if hdr.frame_type == FrameType::LinkControl || hdr.hop_limit == 0 {
+            return true;
+        }
+        let Some(digest) = Self::frame_digest(frame) else {
+            return true;
+        };
+        let is_fallback = (hdr.transit_flags & TRANSIT_FALLBACK_FLOOD) != 0;
+        for i in 0..self.len {
+            if let Some(e) = self.entries.get(i) {
+                if e.used && e.digest == digest {
+                    if now_ms.saturating_sub(e.last_ms) >= self.ttl_ms {
+                        return false;
+                    }
+                    if hdr.hop_limit > e.best_hop_limit && !e.relayed {
+                        return false;
+                    }
+                    if is_fallback && !e.fallback_relayed {
+                        return false;
+                    }
+                    if hdr.frame_type == FrameType::DmData
+                        && hdr.want_ack
+                        && e.retry_relays < MAX_RETRY_RELAYS
+                        && now_ms.saturating_sub(e.last_relay_ms) >= RETRY_RELAY_COOLDOWN_MS
+                    {
+                        return false;
+                    }
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Evaluate whether `frame` should be relayed (new frame, anti-eclipse hop upgrade,
+    /// single `TRANSIT_FALLBACK_FLOOD` transition, or bounded timed `want_ack` DM retry).
     pub fn evaluate_relay(&mut self, frame: &[u8], now_ms: u64) -> bool {
         let Ok(hdr) = FrameHeader::decode(frame, LORA_MAX_FRAME_LEN) else {
             return false;
@@ -313,6 +523,7 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
         let Some(digest) = Self::frame_digest(frame) else {
             return false;
         };
+        let is_fallback = (hdr.transit_flags & TRANSIT_FALLBACK_FLOOD) != 0;
 
         let mut found = None;
         for i in 0..self.len {
@@ -330,13 +541,41 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                     let can_relay = hdr.hop_limit > 0;
                     e.best_hop_limit = hdr.hop_limit;
                     e.relayed = can_relay;
+                    e.fallback_relayed = can_relay && is_fallback;
+                    e.retry_relays = 0;
                     e.last_ms = now_ms;
+                    if can_relay {
+                        e.last_relay_ms = now_ms;
+                    }
                     return can_relay;
                 }
                 if hdr.hop_limit > e.best_hop_limit && !e.relayed && hdr.hop_limit > 0 {
                     e.best_hop_limit = hdr.hop_limit;
                     e.relayed = true;
+                    e.fallback_relayed |= is_fallback;
                     e.last_ms = now_ms;
+                    e.last_relay_ms = now_ms;
+                    return true;
+                }
+                // KA-04: permit exactly ONE additional relay when TRANSIT_FALLBACK_FLOOD transitions 0->1.
+                if is_fallback && !e.fallback_relayed && hdr.hop_limit > 0 {
+                    e.fallback_relayed = true;
+                    e.relayed = true;
+                    e.last_ms = now_ms;
+                    e.last_relay_ms = now_ms;
+                    return true;
+                }
+                // KA-04: permit bounded timed retries for reliable `want_ack` DM_DATA frames.
+                if hdr.frame_type == FrameType::DmData
+                    && hdr.want_ack
+                    && hdr.hop_limit > 0
+                    && e.retry_relays < MAX_RETRY_RELAYS
+                    && now_ms.saturating_sub(e.last_relay_ms) >= RETRY_RELAY_COOLDOWN_MS
+                {
+                    e.retry_relays = e.retry_relays.saturating_add(1);
+                    e.relayed = true;
+                    e.last_ms = now_ms;
+                    e.last_relay_ms = now_ms;
                     return true;
                 }
                 e.last_ms = now_ms;
@@ -358,7 +597,10 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                 digest,
                 best_hop_limit: hdr.hop_limit,
                 relayed: can_relay,
+                fallback_relayed: can_relay && is_fallback,
+                retry_relays: 0,
                 last_ms: now_ms,
+                last_relay_ms: if can_relay { now_ms } else { 0 },
             };
             self.len += 1;
         }
@@ -532,6 +774,26 @@ impl<const CAP: usize> NextHopTable<CAP> {
         }
     }
 
+    /// Look up a fresh, healthy next-hop handle by 32-bit `dst_tag` (`KA-05`).
+    /// Returns `Some(next_hop)` only when a unique fresh entry matches `dst_tag`.
+    #[must_use]
+    pub fn lookup_by_tag(&self, dst_tag: [u8; 4], now_ms: u64) -> Option<u16> {
+        let mut found: Option<u16> = None;
+        for slot in &self.entries {
+            if slot.used
+                && slot.failures < ROUTE_MAX_FAILURES
+                && now_ms.saturating_sub(slot.learned_ms) < self.ttl_ms
+                && slot.dest_id[0..4] == dst_tag
+            {
+                if found.is_some() {
+                    return None; // ambiguous 32-bit prefix -> fall back to flood
+                }
+                found = Some(slot.next_hop);
+            }
+        }
+        found
+    }
+
     /// Count currently valid, unexpired learned routes.
     #[must_use]
     pub fn active_count(&self, now_ms: u64) -> usize {
@@ -543,6 +805,114 @@ impl<const CAP: usize> NextHopTable<CAP> {
                     && now_ms.saturating_sub(s.learned_ms) < self.ttl_ms
             })
             .count()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NeighborEntry {
+    used: bool,
+    node_id: [u8; 8],
+    handle: u16,
+    is_relay_capable: bool,
+    last_seen_ms: u64,
+}
+
+impl NeighborEntry {
+    const fn empty() -> Self {
+        Self {
+            used: false,
+            node_id: [0u8; 8],
+            handle: 0,
+            is_relay_capable: false,
+            last_seen_ms: 0,
+        }
+    }
+}
+
+/// RFC-0004 §2.3 verified 1-hop neighbor table (`KA-36`, `KA-38`).
+///
+/// Populated strictly from cryptographically authenticated 0-hop frames (`hop_limit == hop_start`)
+/// or verified 1-hop `LINK_CONTROL` probes so unauthenticated `relay_id` spoofing on an ACK
+/// cannot poison `NextHopTable` with non-neighbor handles.
+#[derive(Clone)]
+pub struct NeighborTable<const CAP: usize> {
+    entries: [NeighborEntry; CAP],
+    ttl_ms: u64,
+}
+
+impl<const CAP: usize> NeighborTable<CAP> {
+    /// Create an empty `NeighborTable` with `ttl_ms` expiry.
+    #[must_use]
+    pub const fn new(ttl_ms: u64) -> Self {
+        Self {
+            entries: [NeighborEntry::empty(); CAP],
+            ttl_ms,
+        }
+    }
+
+    /// Record or refresh a verified 1-hop neighbor.
+    pub fn observe(&mut self, node_id: [u8; 8], is_relay_capable: bool, now_ms: u64) {
+        if CAP == 0 {
+            return;
+        }
+        let handle = crate::wire::node_handle(&node_id);
+        for slot in &mut self.entries {
+            if slot.used && slot.node_id == node_id {
+                slot.handle = handle;
+                slot.is_relay_capable = is_relay_capable;
+                slot.last_seen_ms = now_ms;
+                return;
+            }
+        }
+        for slot in &mut self.entries {
+            if !slot.used {
+                *slot = NeighborEntry {
+                    used: true,
+                    node_id,
+                    handle,
+                    is_relay_capable,
+                    last_seen_ms: now_ms,
+                };
+                return;
+            }
+        }
+        // Evict oldest neighbor
+        let mut oldest_idx = 0usize;
+        let mut oldest_ms = u64::MAX;
+        for (i, slot) in self.entries.iter().enumerate() {
+            if slot.last_seen_ms < oldest_ms {
+                oldest_ms = slot.last_seen_ms;
+                oldest_idx = i;
+            }
+        }
+        if let Some(slot) = self.entries.get_mut(oldest_idx) {
+            *slot = NeighborEntry {
+                used: true,
+                node_id,
+                handle,
+                is_relay_capable,
+                last_seen_ms: now_ms,
+            };
+        }
+    }
+
+    /// Returns `true` iff `handle` uniquely matches a fresh non-leaf 1-hop neighbor (`KA-36`).
+    #[must_use]
+    pub fn is_fresh_relay_handle(&self, handle: u16, now_ms: u64) -> bool {
+        if handle == 0 {
+            return false;
+        }
+        let mut matches = 0usize;
+        for slot in &self.entries {
+            if slot.used
+                && slot.handle == handle
+                && slot.is_relay_capable
+                && now_ms.saturating_sub(slot.last_seen_ms) < self.ttl_ms
+            {
+                matches += 1;
+            }
+        }
+        matches == 1
     }
 }
 
@@ -904,7 +1274,11 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
             if slot.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS {
                 *slot = PendingReliableDm::empty();
             } else {
-                slot.next_retry_ms = now_ms.saturating_add(slot.retry_interval_ms);
+                // KA-06: 1.5x exponential backoff before final fallback-flood attempt.
+                let next_iv = slot
+                    .retry_interval_ms
+                    .saturating_add(slot.retry_interval_ms / 2);
+                slot.next_retry_ms = now_ms.saturating_add(next_iv);
             }
             return Some(tx);
         }

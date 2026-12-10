@@ -80,10 +80,10 @@ This exact 20-byte slice (`&frame[6..26]`) is authenticated verbatim as part of 
 |---:|---|---|---|---|
 | `0x0` | `GROUP_DATA` | `1` (required) | `ciphertext \|\| tag(16)` | 1..213 B plaintext |
 | `0x1` | `DM_HANDSHAKE` | `0` (required) | Noise handshake message (`Noise_IK` / `Noise_XX`) | Up to 229 B Noise frame |
-| `0x2` | `DM_DATA` | `0` (required) | `ratchet_hdr(2..34) \|\| ciphertext \|\| tag(16)` | 1..211 B (sym) / 1..179 B (DH) |
+| `0x2` | `DM_DATA` | `0` (required) | `ratchet_hdr(4 or 36) \|\| ciphertext \|\| tag(16)` | 1..209 B (sym) / 1..177 B (DH) |
 | `0x3` | `BEACON_IDENTITY` | `1` (required) | `ed25519_pub(32) \|\| x25519_pub(32) \|\| meta_cbor(0..101) \|\| ed25519_sig(64)` | 0..101 B metadata |
 | `0x4` | `ACK_RECEIPT` | `0` (required) | `ciphertext(ack_body) \|\| tag(16)` | Fixed 10–24 B plaintext |
-| `0x5` | `LINK_CONTROL` | `0` or `1` | `ciphertext \|\| tag(16)` (`hop_start == 0, hop_limit == 0` required) | 1..213 B plaintext |
+| `0x5` | `LINK_CONTROL` | `0` or `1` | `probe_body(1) \|\| ed25519_sig(64)` (91 B total; `hop_start == 0, hop_limit == 0` required) | 1 B probe type (`0x01`) + 64 B Ed25519 sig |
 | `0x6..0xF` | Reserved | — | MUST be dropped by v1 nodes | — |
 
 **Strict Header Cross-Field Validation (Pre-Crypto Gate):**
@@ -106,7 +106,7 @@ All AEAD frames use **RFC 8439 `ChaCha20-Poly1305`** with a **32-byte key**, **1
 
 ### 3.1 Nonce Construction (12 Bytes)
 ```text
-nonce[0..2]   = domain_id (u16 LE: 0x0001 = DM_DATA, 0x0002 = GROUP_DATA, 0x0003 = ACK_RECEIPT, 0x0004 = LINK_CONTROL)
+nonce[0..2]   = domain_id (u16 LE: 0x0001 = DM_DATA, 0x0002 = GROUP_DATA, 0x0003 = ACK_RECEIPT; 0x0004 reserved)
 nonce[2..4]   = sub_key_dir (u16 LE: 0x0000 = group/link, 0x0001 = initiator->responder, 0x0002 = responder->initiator)
 nonce[4..6]   = epoch (u16 LE, exact copy of frame[20..22])
 nonce[6..10]  = seq   (u32 LE, exact copy of frame[22..26])

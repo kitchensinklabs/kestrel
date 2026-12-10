@@ -225,11 +225,10 @@ fn validate_rule_src_net_tag(tag: &str) -> Result<(), GatewayError> {
 }
 
 const fn family_transit_bit(family: u8) -> u32 {
-    if family < 32 {
-        1u32 << family
-    } else {
-        0
-    }
+    // RFC-0006 §5.2 (`KA-34`): private families >= 32 map to bit 31 (`1 << min(family, 31)`)
+    // so loop detection stays active for private external network families 128..=255.
+    let shift = if family < 32 { family } else { 31 };
+    1u32 << shift
 }
 
 fn validate_origin_label(label: &str) -> Result<(), GatewayError> {

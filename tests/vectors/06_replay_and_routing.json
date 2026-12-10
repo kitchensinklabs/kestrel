@@ -25,8 +25,8 @@
     "tx_cw_over100": 8
   },
   "eclipse_hop0_hex": "000000000000128b1020304050607080a1b2c3d4010001000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "expected_forged_digest_hex": "d98cf21b7cc343bf44667e6c",
-  "expected_genuine_digest_hex": "cc9dd613bc871f1f7dd8ec27",
+  "expected_forged_digest_hex": "7ca1b79f7a0522c1b66e48b3",
+  "expected_genuine_digest_hex": "aba4f434fd4f3b4e0c677dcf",
   "forged_garbage_hex": "000000000000128b1020304050607080a1b2c3d401000100000055aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "genuine_hop3_hex": "030000000000128b1020304050607080a1b2c3d4010001000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "suite": "06_replay_and_routing"

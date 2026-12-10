@@ -20,6 +20,9 @@ pub const AEAD_TAG_LEN: usize = 16;
 /// Physical LoRa explicit-header frame ceiling.
 pub const LORA_MAX_FRAME_LEN: usize = 255;
 
+/// BLE 5.0 piconet (`KS-BLE-1`) maximum reassembled Kestrel frame length (`RFC-0006 §2.3`).
+pub const BLE_MAX_FRAME_LEN: usize = 512;
+
 /// Maximum LoRa hop budget (3-bit `hop_start`).
 pub const LORA_MAX_HOPS: u8 = 7;
 

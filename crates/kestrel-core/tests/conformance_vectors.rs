@@ -106,6 +106,7 @@ fn crypto_err_name(e: CryptoError) -> &'static str {
         CryptoError::MissingSenderChain => "MissingSenderChain",
         CryptoError::DmOnlyPortForbiddenInGroup => "DmOnlyPortForbiddenInGroup",
         CryptoError::MemberTableFull => "MemberTableFull",
+        CryptoError::UnauthorizedMember => "UnauthorizedMember",
         CryptoError::InvalidKdfLength => "InvalidKdfLength",
     }
 }
@@ -501,6 +502,8 @@ fn vec_05_sender_key_groups() {
         GroupChannel::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
     let mut grx: GroupChannel<8> =
         GroupChannel::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    gtx.allow_member(*alice.node_id()).unwrap();
+    grx.allow_member(*alice.node_id()).unwrap();
     gtx.set_sender_chain(*alice.node_id(), chain).unwrap();
     grx.set_sender_chain(*alice.node_id(), chain).unwrap();
 
@@ -532,6 +535,7 @@ fn vec_05_sender_key_groups() {
     let forged = hex::decode(data["forged_by_member_b_frame_hex"].as_str().unwrap()).unwrap();
     let mut grx_a3: GroupChannel<8> =
         GroupChannel::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    grx_a3.allow_member(*alice.node_id()).unwrap();
     grx_a3.set_sender_chain(*alice.node_id(), chain).unwrap();
     assert_eq!(
         grx_a3.decrypt_group(&forged, &ks, &mut pt),
@@ -582,6 +586,8 @@ fn vec_05_sender_key_groups() {
         GroupChannel::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
     let mut rrx: GroupChannel<8> =
         GroupChannel::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    rtx.allow_member(*alice.node_id()).unwrap();
+    rrx.allow_member(*alice.node_id()).unwrap();
     rtx.set_sender_chain(*alice.node_id(), chain).unwrap();
     rrx.set_sender_chain(*alice.node_id(), chain).unwrap();
     assert!(rrx.has_sender_chain(*alice.node_id()));
@@ -687,7 +693,7 @@ fn vec_05_sender_key_groups() {
         .unwrap();
     assert_eq!(
         rrx.decrypt_group(&out[..n_too_far], &ks, &mut pt),
-        Err(CryptoError::AuthFailed)
+        Err(CryptoError::SkipLimitExceeded)
     );
     // Original chain_key was NOT corrupted by the failed out-of-window attempt:
     let res_ok = rrx

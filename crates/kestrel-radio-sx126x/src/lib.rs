@@ -1056,9 +1056,11 @@ pub fn max_frame_airtime_ms(cfg: &LoRaConfig) -> u32 {
 
 /// Determine whether LoRa Low Data Rate Optimization must be enabled
 /// (`T_sym >= 16.38 ms`, Semtech DS §6.1.1.4).
+///
+/// Must stay identical to `kestrel_core::routing::lora_should_enable_ldro` (verified by cross-check test).
 #[must_use]
 pub fn should_enable_ldro(spreading_factor: u8, bandwidth_khz: f32) -> bool {
-    if bandwidth_khz <= 0.0 || spreading_factor > 12 {
+    if !bandwidth_khz.is_finite() || bandwidth_khz <= 0.0 || !(5..=12).contains(&spreading_factor) {
         return false;
     }
     let sym_ms = f32::from(1u16 << u32::from(spreading_factor)) / bandwidth_khz;

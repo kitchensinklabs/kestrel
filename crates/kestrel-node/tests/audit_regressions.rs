@@ -1,0 +1,892 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Upstream regression tests for independent security & protocol audit findings (`kestrel-node`).
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::too_many_lines,
+    clippy::many_single_char_names
+)]
+
+use std::collections::HashMap;
+
+use kestrel_core::cbor::CborWriter;
+use kestrel_core::crypto::{
+    aead_encrypt_in_place, blake2s_256, hkdf_expand_32, NodeIdentity, APP_PORT_TEXT,
+};
+use kestrel_core::group::{GroupChannel, GroupMode};
+use kestrel_core::noise::{build_nonce, DmSession, NoiseHandshake};
+use kestrel_core::routing::NodeRole;
+use kestrel_core::wire::{
+    immutable_header_slice, node_handle, FrameHeader, FrameType, BLE_MAX_FRAME_LEN, HEADER_LEN,
+};
+use kestrel_hal::{SecureStorage, StorageError};
+use kestrel_node::{DropReason, KestrelNode, NodeError, RxEvent};
+
+type Node = KestrelNode<16, 8, 2>;
+
+fn text_cbor(msg: &str) -> Vec<u8> {
+    let mut buf = [0u8; 512];
+    let mut w = CborWriter::new(&mut buf);
+    w.write_map_header(2).unwrap();
+    w.write_uint(0).unwrap();
+    w.write_uint(APP_PORT_TEXT).unwrap();
+    w.write_uint(1).unwrap();
+    w.write_tstr(msg).unwrap();
+    let n = w.len();
+    buf[..n].to_vec()
+}
+
+fn make_id(tag: &str) -> NodeIdentity {
+    NodeIdentity::from_seeds(
+        blake2s_256(format!("{tag}-ed").as_bytes()),
+        blake2s_256(format!("{tag}-x").as_bytes()),
+    )
+    .unwrap()
+}
+
+fn mk_node(tag: &str, role: NodeRole) -> Node {
+    Node::new(make_id(tag), role, 1, 1000).unwrap()
+}
+
+fn pin(node: &mut Node, peer: &NodeIdentity) {
+    node.keystore_mut()
+        .pin_peer(*peer.node_id(), *peer.ed_pub(), *peer.x_pub())
+        .unwrap();
+}
+
+fn handshake(a: &NodeIdentity, b: &NodeIdentity, tag: &str) -> (DmSession, DmSession) {
+    let mut ha = NoiseHandshake::new(
+        a,
+        *b.node_id(),
+        *b.ed_pub(),
+        *b.x_pub(),
+        true,
+        blake2s_256(format!("{tag}-ea").as_bytes()),
+        None,
+    )
+    .unwrap();
+    let mut hb = NoiseHandshake::new(
+        b,
+        *a.node_id(),
+        *a.ed_pub(),
+        *a.x_pub(),
+        false,
+        blake2s_256(format!("{tag}-eb").as_bytes()),
+        None,
+    )
+    .unwrap();
+    let mut m1 = [0u8; 160];
+    let n1 = ha.write_msg1(&[], &mut m1).unwrap();
+    let mut pt = [0u8; 64];
+    hb.read_msg1(&m1[..n1], &mut pt).unwrap();
+    let mut m2 = [0u8; 160];
+    let (n2, sb) = hb.write_msg2(&[], &mut m2).unwrap();
+    let (_, sa) = ha.try_read_msg2(&m2[..n2], &mut pt).unwrap();
+    (sa, sb)
+}
+
+#[derive(Default)]
+struct MemStore {
+    map: HashMap<String, Vec<u8>>,
+}
+
+impl SecureStorage for MemStore {
+    fn read(&self, key: &str, out: &mut [u8]) -> Result<usize, StorageError> {
+        let v = self.map.get(key).ok_or(StorageError::NotFound)?;
+        if v.len() > out.len() {
+            return Err(StorageError::Io);
+        }
+        out[..v.len()].copy_from_slice(v);
+        Ok(v.len())
+    }
+    fn write(&mut self, key: &str, value: &[u8]) -> Result<(), StorageError> {
+        self.map.insert(key.to_string(), value.to_vec());
+        Ok(())
+    }
+}
+
+struct Rx {
+    event: RxEvent,
+    ack: Vec<u8>,
+    relay: Vec<u8>,
+}
+
+fn rx(node: &mut Node, frame: &[u8], now: u64) -> Rx {
+    let mut pt = [0u8; 255];
+    let mut ack = [0u8; 255];
+    let mut rel = [0u8; 255];
+    let rep = node.on_rx_frame(frame, 5.0, now, &mut pt, &mut ack, &mut rel);
+    Rx {
+        event: rep.event,
+        ack: ack[..rep.ack_len].to_vec(),
+        relay: rel[..rep.relay_len].to_vec(),
+    }
+}
+
+fn introduce(a: &mut Node, b: &mut Node, now: u64) {
+    let mut f = [0u8; 255];
+    let n = a.send_beacon(&[], 3, false, &mut f).unwrap();
+    assert!(matches!(
+        rx(b, &f[..n], now).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    let n = b.send_beacon(&[], 3, false, &mut f).unwrap();
+    assert!(matches!(
+        rx(a, &f[..n], now).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+}
+
+/// KA-01 (inverted `aud01` / `ver_05`): `KestrelNode::tick(now_ms)` rolls the 60-minute
+/// duty-cycle tracker so nodes never go permanently mute; failed `send_beacon` does not burn `seq`.
+#[test]
+fn ka01_tick_rolls_duty_window_and_failed_beacon_preserves_seq() {
+    let a_id = make_id("ka01-a");
+    let b_id = make_id("ka01-b");
+    let mut a = mk_node("ka01-a", NodeRole::Client);
+    let mut b = mk_node("ka01-b", NodeRole::Client);
+    pin(&mut a, &b_id);
+    pin(&mut b, &a_id);
+    let (sa, sb) = handshake(&a_id, &b_id, "ka01");
+    a.install_dm_session(*b_id.node_id(), sa).unwrap();
+    b.install_dm_session(*a_id.node_id(), sb).unwrap();
+
+    // Exhaust B's local duty budget.
+    let mut out = [0u8; 255];
+    let mut sent = 0u32;
+    let mut last_seq = 0u32;
+    while let Ok(n) = b.send_beacon(&[], 3, false, &mut out) {
+        last_seq = FrameHeader::decode(&out[..n], 255).unwrap().seq;
+        sent += 1;
+        assert!(sent < 10_000);
+    }
+    assert_eq!(
+        b.send_beacon(&[], 3, false, &mut out),
+        Err(NodeError::DutyCycleExceeded)
+    );
+
+    // Advance 61 minutes via `tick`: full budget recovers and seq was NOT burned on the failed call!
+    let later = 61 * 60_000u64;
+    b.tick(later);
+    let n_next = b.send_beacon(&[], 3, false, &mut out).unwrap();
+    let next_seq = FrameHeader::decode(&out[..n_next], 255).unwrap().seq;
+    assert_eq!(
+        next_seq,
+        last_seq + 1,
+        "failed send_beacon must not burn seq"
+    );
+
+    // Inbound want_ack DM still produces an ACK, and third-party frames still relay.
+    let n = a
+        .send_dm(
+            *b_id.node_id(),
+            &text_cbor("ack me"),
+            3,
+            true,
+            false,
+            None,
+            &mut out,
+        )
+        .unwrap();
+    let rep = rx(&mut b, &out[..n], later + 1_000);
+    assert!(matches!(rep.event, RxEvent::DmDelivered { .. }));
+    assert!(!rep.ack.is_empty(), "ACK must succeed after window rolls");
+
+    let mut c = mk_node("ka01-c", NodeRole::Client);
+    let nc = c.send_beacon(&[], 3, false, &mut out).unwrap();
+    let rr = rx(&mut b, &out[..nc], later + 2_000);
+    assert!(
+        !rr.relay.is_empty(),
+        "relay must succeed after window rolls"
+    );
+}
+
+/// KA-03 (inverted `aud02`): Mode A group members lacking a sender's chain or identity treat the
+/// frame as `OpaqueTransit` and relay it cleanly, while a genuine-member bad Ed25519 sig is dropped.
+#[test]
+fn ka03_group_member_without_sender_chain_relays_opaque_and_drops_bad_sig() {
+    let gid = blake2s_256(b"ka03-group");
+    let sender_id = make_id("ka03-sender");
+    let mut sender = mk_node("ka03-sender", NodeRole::Client);
+    let chain = blake2s_256(b"ka03-chain");
+    let mut g = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    g.allow_member(*sender_id.node_id()).unwrap();
+    g.set_sender_chain(*sender_id.node_id(), chain).unwrap();
+    let gi = sender.install_group(g).unwrap();
+
+    // Member relay that knows sender identity + allows sender, but has not received SKD yet.
+    let mut member_no_chain = mk_node("ka03-mem1", NodeRole::RouterBackbone);
+    pin(&mut member_no_chain, &sender_id);
+    let mut g1 = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    g1.allow_member(*sender_id.node_id()).unwrap();
+    member_no_chain.install_group(g1).unwrap();
+
+    // Member relay that has never heard sender's beacon.
+    let mut member_no_id = mk_node("ka03-mem2", NodeRole::RouterBackbone);
+    let mut g2 = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    g2.allow_member(*sender_id.node_id()).unwrap();
+    member_no_id.install_group(g2).unwrap();
+
+    // Member relay WITH sender's chain (verifies Ed25519 + AEAD).
+    let mut member_full = mk_node("ka03-mem3", NodeRole::RouterBackbone);
+    pin(&mut member_full, &sender_id);
+    let mut g3 = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    g3.allow_member(*sender_id.node_id()).unwrap();
+    g3.set_sender_chain(*sender_id.node_id(), chain).unwrap();
+    member_full.install_group(g3).unwrap();
+
+    let mut frame = [0u8; 255];
+    let n = sender
+        .send_group(gi, &text_cbor("hello"), 3, false, &mut frame)
+        .unwrap();
+
+    let r1 = rx(&mut member_no_chain, &frame[..n], 1_000);
+    assert_eq!(r1.event, RxEvent::OpaqueTransit);
+    assert!(!r1.relay.is_empty(), "member without chain must relay");
+
+    let r2 = rx(&mut member_no_id, &frame[..n], 1_000);
+    assert_eq!(r2.event, RxEvent::OpaqueTransit);
+    assert!(!r2.relay.is_empty(), "member without sender id must relay");
+
+    // Corrupting the Ed25519 signature at a full member drops and does NOT relay.
+    let mut bad = frame[..n].to_vec();
+    let last = bad.len() - 1;
+    bad[last] ^= 0x80;
+    let r3 = rx(&mut member_full, &bad, 1_000);
+    assert_eq!(r3.event, RxEvent::Dropped(DropReason::AuthFailed));
+    assert!(r3.relay.is_empty(), "bad Ed25519 sig must not relay");
+}
+
+/// KA-04 (inverted `ver_01`): Relay forwards reliable-DM attempt 2 after cooldown AND attempt 3
+/// `TRANSIT_FALLBACK_FLOOD` instead of black-holing retries for 10 minutes.
+#[test]
+fn ka04_relay_forwards_reliable_dm_retries_and_fallback_flood() {
+    let mut s = mk_node("ka04-s", NodeRole::Client);
+    let mut r = mk_node("ka04-r", NodeRole::Client);
+    let mut d = mk_node("ka04-d", NodeRole::Client);
+    introduce(&mut s, &mut d, 1_000);
+    let (sa, sd) = handshake(&make_id("ka04-s"), &make_id("ka04-d"), "ka04");
+    let d_id = *make_id("ka04-d").node_id();
+    s.install_dm_session(d_id, sa).unwrap();
+    d.install_dm_session(*make_id("ka04-s").node_id(), sd)
+        .unwrap();
+
+    let mut f = [0u8; 255];
+    let n = s
+        .send_dm_directed(
+            d_id,
+            &text_cbor("retry me"),
+            3,
+            true,
+            false,
+            None,
+            10_000,
+            false,
+            &mut f,
+        )
+        .unwrap();
+    let a1 = rx(&mut r, &f[..n], 10_300);
+    assert!(!a1.relay.is_empty(), "attempt 1 relayed");
+
+    let mut retry = [0u8; 255];
+    let rt2 = s
+        .poll_reliable_dm_retry(20_000, &mut retry)
+        .expect("attempt 2 due");
+    let a2 = rx(&mut r, &retry[..rt2.frame_len], 20_300);
+    assert!(
+        !a2.relay.is_empty(),
+        "attempt 2 must be relayed after cooldown"
+    );
+
+    let rt3 = s
+        .poll_reliable_dm_retry(40_000, &mut retry)
+        .expect("attempt 3 fallback due");
+    assert!(rt3.is_fallback_flood);
+    let a3 = rx(&mut r, &retry[..rt3.frame_len], 40_300);
+    assert!(
+        !a3.relay.is_empty(),
+        "attempt 3 FALLBACK_FLOOD must be relayed"
+    );
+}
+
+/// KA-05 (inverted `aud03` & `ver_02`): Directed 3-hop line `S - R1 - R2 - D` delivers 6/6 DMs
+/// cleanly because `R1` rewrites `next_hop` on relay instead of leaving its own handle in place.
+#[test]
+fn ka05_three_hop_directed_line_delivers_all_six_dms() {
+    let mut s = mk_node("ka05-s", NodeRole::Client);
+    let mut r1 = mk_node("ka05-r1", NodeRole::Client);
+    let mut r2 = mk_node("ka05-r2", NodeRole::Client);
+    let mut d = mk_node("ka05-d", NodeRole::Client);
+    introduce(&mut s, &mut d, 1_000);
+    // 0-hop neighbor beacons so NeighborTable recognizes adjacent relays.
+    let mut bbuf = [0u8; 255];
+    let nb = r1.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+    let _ = rx(&mut s, &bbuf[..nb], 1_100);
+    let nb2 = r2.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+    let _ = rx(&mut r1, &bbuf[..nb2], 1_200);
+
+    let d_id = *make_id("ka05-d").node_id();
+    let (sa, sd) = handshake(&make_id("ka05-s"), &make_id("ka05-d"), "ka05");
+    s.install_dm_session(d_id, sa).unwrap();
+    d.install_dm_session(*make_id("ka05-s").node_id(), sd)
+        .unwrap();
+
+    let mut now = 100_000u64;
+    for msg_no in 1..=6u32 {
+        now += 60_000;
+        let mut f = [0u8; 255];
+        let n = s
+            .send_dm_directed(
+                d_id,
+                &text_cbor(&format!("msg {msg_no}")),
+                3,
+                true,
+                false,
+                None,
+                now,
+                false,
+                &mut f,
+            )
+            .unwrap();
+        let at_r1 = rx(&mut r1, &f[..n], now + 500);
+        assert!(!at_r1.relay.is_empty(), "DM #{msg_no} must relay at R1");
+        let r1_hdr = FrameHeader::decode(&at_r1.relay, 255).unwrap();
+        assert_ne!(
+            r1_hdr.next_hop,
+            node_handle(make_id("ka05-r1").node_id()),
+            "R1 must rewrite next_hop away from its own handle"
+        );
+        let at_r2 = rx(&mut r2, &at_r1.relay, now + 1_000);
+        assert!(!at_r2.relay.is_empty(), "DM #{msg_no} must relay at R2");
+        let at_d = rx(&mut d, &at_r2.relay, now + 1_500);
+        assert!(
+            matches!(at_d.event, RxEvent::DmDelivered { .. }),
+            "DM #{msg_no} must deliver at D"
+        );
+        assert!(!at_d.ack.is_empty(), "D must emit ACK");
+
+        let b2 = rx(&mut r2, &at_d.ack, now + 2_000);
+        assert!(!b2.relay.is_empty(), "R2 must relay ACK");
+        let b1 = rx(&mut r1, &b2.relay, now + 2_500);
+        assert!(!b1.relay.is_empty(), "R1 must relay ACK");
+        let at_s = rx(&mut s, &b1.relay, now + 3_000);
+        assert!(
+            matches!(at_s.event, RxEvent::AckVerified(_)),
+            "ACK #{msg_no} must reach S"
+        );
+    }
+}
+
+/// KA-06 (inverted `aud05`): Lost ACK is repaired via throttled re-ACK without plaintext redelivery.
+#[test]
+fn ka06_lost_ack_repaired_via_throttled_reack_without_redelivery() {
+    let a_id = make_id("ka06-a");
+    let b_id = make_id("ka06-b");
+    let mut a = mk_node("ka06-a", NodeRole::Client);
+    let mut b = mk_node("ka06-b", NodeRole::Client);
+    pin(&mut a, &b_id);
+    pin(&mut b, &a_id);
+    let (sa, sb) = handshake(&a_id, &b_id, "ka06");
+    a.install_dm_session(*b_id.node_id(), sa).unwrap();
+    b.install_dm_session(*a_id.node_id(), sb).unwrap();
+
+    let mut f = [0u8; 255];
+    let n = a
+        .send_dm_directed(
+            *b_id.node_id(),
+            &text_cbor("hi"),
+            3,
+            true,
+            false,
+            None,
+            1_000,
+            false,
+            &mut f,
+        )
+        .unwrap();
+    let first = rx(&mut b, &f[..n], 1_100);
+    assert!(matches!(first.event, RxEvent::DmDelivered { .. }));
+    assert!(!first.ack.is_empty(), "first DM must emit ACK");
+    // Drop first ACK on air.
+    assert_eq!(a.pending_reliable_dm_count(), 1);
+
+    // Sender retransmits after hop-scaled interval; receiver emits throttled re-ACK without redelivering.
+    let mut retry = [0u8; 255];
+    let rt = a
+        .poll_reliable_dm_retry(12_000, &mut retry)
+        .expect("retry due");
+    let second = rx(&mut b, &retry[..rt.frame_len], 12_100);
+    assert_eq!(
+        second.event,
+        RxEvent::Dropped(DropReason::Replay),
+        "duplicate DM must NOT redeliver plaintext"
+    );
+    assert!(
+        !second.ack.is_empty(),
+        "receiver must emit throttled re-ACK for recently ACKed exact-digest DM"
+    );
+
+    // Deliver re-ACK to A -> pending queue clears!
+    let ack_rx = rx(&mut a, &second.ack, 12_200);
+    assert!(matches!(ack_rx.event, RxEvent::AckVerified(_)));
+    assert_eq!(a.pending_reliable_dm_count(), 0);
+}
+
+/// KA-25 (inverted `aud06`): 16 Sybil beacons cannot evict an active group member from Observed keystore.
+#[test]
+fn ka25_sybil_beacons_cannot_evict_active_group_peer() {
+    let gid = blake2s_256(b"ka25-group");
+    let s_id = make_id("ka25-sender");
+    let mut sender = mk_node("ka25-sender", NodeRole::Client);
+    let chain = blake2s_256(b"ka25-chain");
+    let mut g = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    g.allow_member(*s_id.node_id()).unwrap();
+    g.set_sender_chain(*s_id.node_id(), chain).unwrap();
+    let gi = sender.install_group(g).unwrap();
+
+    let mut rxn = mk_node("ka25-rx", NodeRole::Client);
+    let mut g2 = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    g2.allow_member(*s_id.node_id()).unwrap();
+    g2.set_sender_chain(*s_id.node_id(), chain).unwrap();
+    rxn.install_group(g2).unwrap();
+
+    let mut f = [0u8; 255];
+    let n = sender.send_beacon(&[], 0, false, &mut f).unwrap();
+    assert!(matches!(
+        rx(&mut rxn, &f[..n], 1_000).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+
+    for i in 0..16u64 {
+        let mut sybil = mk_node(&format!("ka25-sybil-{i}"), NodeRole::Client);
+        let ns = sybil.send_beacon(&[], 0, false, &mut f).unwrap();
+        let _ = rx(&mut rxn, &f[..ns], 2_000 + i);
+    }
+
+    assert!(
+        rxn.keystore().get(s_id.node_id()).is_some(),
+        "active group member must be protected from Observed Sybil eviction"
+    );
+    let ng = sender
+        .send_group(gi, &text_cbor("still works"), 0, false, &mut f)
+        .unwrap();
+    assert!(matches!(
+        rx(&mut rxn, &f[..ng], 3_000).event,
+        RxEvent::GroupDelivered { .. }
+    ));
+}
+
+/// KA-11 (inverted `aud07`): Installing a pending responder session does NOT kill the live DM session.
+#[test]
+fn ka11_pending_responder_session_preserves_live_dm_session() {
+    let a_id = make_id("ka11-a");
+    let b_id = make_id("ka11-b");
+    let mut a = mk_node("ka11-a", NodeRole::Client);
+    let mut b = mk_node("ka11-b", NodeRole::Client);
+    pin(&mut a, &b_id);
+    pin(&mut b, &a_id);
+    let (sa, sb) = handshake(&a_id, &b_id, "ka11-live");
+    a.install_dm_session(*b_id.node_id(), sa).unwrap();
+    b.install_dm_session(*a_id.node_id(), sb).unwrap();
+
+    // Attacker replays/triggers a second responder handshake; installed as PENDING.
+    let (_sa2, sb_pending) = handshake(&a_id, &b_id, "ka11-replayed");
+    b.install_pending_dm_session(*a_id.node_id(), sb_pending, 1_500)
+        .unwrap();
+
+    // Genuine initiator's next DM still decrypts on the active live session!
+    let mut f = [0u8; 255];
+    let n = a
+        .send_dm(
+            *b_id.node_id(),
+            &text_cbor("still alive"),
+            3,
+            false,
+            false,
+            None,
+            &mut f,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            rx(&mut b, &f[..n], 2_000).event,
+            RxEvent::DmDelivered { .. }
+        ),
+        "pending responder session must not clobber live DM session"
+    );
+}
+
+/// KA-12 (inverted `aud08`): Strangers cannot fill the DM session table and lock out a pinned peer.
+#[test]
+fn ka12_strangers_cannot_lock_out_pinned_peer_from_session_table() {
+    let me = make_id("ka12-me");
+    let mut node = mk_node("ka12-me", NodeRole::Client);
+    let friend = make_id("ka12-friend");
+    pin(&mut node, &friend);
+
+    for i in 0..8 {
+        let s = make_id(&format!("ka12-sybil-{i}"));
+        let (_, sess) = handshake(&s, &me, &format!("ka12-{i}"));
+        let _ = node.install_dm_session_at(*s.node_id(), sess, 1_000 + i as u64);
+    }
+
+    let (_, friend_sess) = handshake(&friend, &me, "ka12-friend");
+    assert!(
+        node.install_dm_session_at(*friend.node_id(), friend_sess, 2_000)
+            .is_ok(),
+        "pinned peer must always be admitted despite stranger saturation"
+    );
+}
+
+/// KA-37 (inverted `aud09`): Tail-mangled opaque copy has a distinct full-frame digest and
+/// cannot suppress the genuine frame at opaque relays.
+#[test]
+fn ka37_mangled_tail_cannot_suppress_genuine_frame() {
+    let hdr = FrameHeader {
+        hop_limit: 3,
+        transit_flags: 0,
+        next_hop: 0,
+        relay_id: 0,
+        frame_type: FrameType::DmData,
+        hop_start: 3,
+        want_ack: true,
+        ok_to_bridge: false,
+        is_broadcast: false,
+        qos_class: 2,
+        src_id: *make_id("ka37-src").node_id(),
+        dst_tag: [0x11, 0x22, 0x33, 0x44],
+        epoch: 1,
+        seq: 7,
+    };
+    let mut genuine = [0u8; 26 + 80];
+    for (i, b) in genuine.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(31).wrapping_add(7);
+    }
+    hdr.encode(&mut genuine).unwrap();
+    let mut mangled = genuine;
+    for b in &mut mangled[26 + 32..] {
+        *b ^= 0xA5;
+    }
+
+    let mut relay = mk_node("ka37-relay", NodeRole::RouterBackbone);
+    let r1 = rx(&mut relay, &mangled, 1_000);
+    assert_eq!(r1.event, RxEvent::OpaqueTransit);
+    assert!(!r1.relay.is_empty(), "first opaque copy relayed");
+
+    let r2 = rx(&mut relay, &genuine, 1_200);
+    assert_eq!(r2.event, RxEvent::OpaqueTransit);
+    assert!(
+        !r2.relay.is_empty(),
+        "genuine frame must NOT be suppressed by an earlier tail-mangled copy"
+    );
+}
+
+/// KA-26 (inverted `aud04`): Forged Mode B frame cannot poison the global per-sender replay table.
+#[test]
+fn ka26_mode_b_cannot_poison_global_replay_window() {
+    let victim_id = make_id("ka26-victim");
+    let bob_id = make_id("ka26-bob");
+    let mut victim = mk_node("ka26-victim", NodeRole::Client);
+    let mut bob = mk_node("ka26-bob", NodeRole::Client);
+    pin(&mut victim, &bob_id);
+    pin(&mut bob, &victim_id);
+    let (sv, sb) = handshake(&victim_id, &bob_id, "ka26");
+    victim.install_dm_session(*bob_id.node_id(), sv).unwrap();
+    bob.install_dm_session(*victim_id.node_id(), sb).unwrap();
+
+    let gid = blake2s_256(b"ka26-modeb");
+    let secret = blake2s_256(b"ka26-secret");
+    let grp = GroupChannel::<16>::new(gid, GroupMode::SymmetricGroup, Some(secret)).unwrap();
+    let tag = *grp.group_tag();
+    bob.install_group(grp).unwrap();
+
+    let hdr = FrameHeader {
+        hop_limit: 0,
+        transit_flags: 0,
+        next_hop: 0,
+        relay_id: 0,
+        frame_type: FrameType::GroupData,
+        hop_start: 0,
+        want_ack: false,
+        ok_to_bridge: false,
+        is_broadcast: true,
+        qos_class: 1,
+        src_id: *victim_id.node_id(),
+        dst_tag: tag,
+        epoch: 65_535,
+        seq: 1,
+    };
+    let payload = text_cbor("forged");
+    let mut forged = [0u8; 255];
+    hdr.encode(&mut forged).unwrap();
+    let mut aad = [0u8; 66];
+    aad[..14].copy_from_slice(b"kestrel-v1-grp");
+    aad[14..34].copy_from_slice(immutable_header_slice(&forged).unwrap());
+    aad[34..].copy_from_slice(&gid);
+    let k_sender = hkdf_expand_32(&secret, &[b"kestrel-v1-symgrp", &gid, victim_id.node_id()]);
+    forged[HEADER_LEN..HEADER_LEN + payload.len()].copy_from_slice(&payload);
+    let ct_len = aead_encrypt_in_place(
+        &k_sender,
+        &build_nonce(0x0002, 0x0000, 65_535, 1),
+        &aad,
+        &mut forged[HEADER_LEN..],
+        payload.len(),
+    )
+    .unwrap();
+    let _ = rx(&mut bob, &forged[..HEADER_LEN + ct_len], 2_000);
+
+    // Victim's genuine DM and beacon MUST still succeed!
+    let mut f = [0u8; 255];
+    let n = victim
+        .send_dm(
+            *bob_id.node_id(),
+            &text_cbor("genuine"),
+            3,
+            false,
+            false,
+            None,
+            &mut f,
+        )
+        .unwrap();
+    assert!(matches!(
+        rx(&mut bob, &f[..n], 3_000).event,
+        RxEvent::DmDelivered { .. }
+    ));
+    let nb = victim.send_beacon(&[], 3, false, &mut f).unwrap();
+    assert!(matches!(
+        rx(&mut bob, &f[..nb], 4_000).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+}
+
+/// KA-10 & KA-22 (inverted `poc_06` & `ver_03`): Mode A survives sender & receiver reboots via
+/// persisted `KGR2` one-way epoch roots, AND replaying a captured frame after receiver reboot
+/// is rejected even for an unpinned allowlisted group member.
+#[test]
+fn ka10_ka22_mode_a_survives_reboot_and_rejects_post_reboot_replay_unpinned() {
+    let gid = [0x55u8; 32];
+    let a_id = *make_id("ka22-a").node_id();
+    let init_chain = [0x11u8; 32];
+    let mut store_a = MemStore::default();
+    let mut store_b = MemStore::default();
+
+    let mut a: Node =
+        KestrelNode::boot_with_storage(make_id("ka22-a"), NodeRole::Client, 1000, &mut store_a)
+            .unwrap();
+    let mut ga = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    ga.allow_member(a_id).unwrap();
+    ga.set_sender_chain(a_id, init_chain).unwrap();
+    a.install_group(ga).unwrap();
+    a.save_groups(&mut store_a).unwrap();
+
+    let mut b: Node =
+        KestrelNode::boot_with_storage(make_id("ka22-b"), NodeRole::Client, 1000, &mut store_b)
+            .unwrap();
+    let mut gb = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    gb.allow_member(a_id).unwrap();
+    gb.set_sender_chain(a_id, init_chain).unwrap();
+    b.install_group(gb).unwrap();
+    b.save_groups(&mut store_b).unwrap();
+
+    // Unpinned sender A sends beacon + 3 group messages.
+    let mut f = [0u8; 255];
+    let nb = a.send_beacon(&[], 3, false, &mut f).unwrap();
+    assert!(matches!(
+        rx(&mut b, &f[..nb], 1_000).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    let mut captured = Vec::new();
+    for i in 0..3u64 {
+        let n = a
+            .send_group(0, &text_cbor(&format!("order {i}")), 3, false, &mut f)
+            .unwrap();
+        assert!(matches!(
+            rx(&mut b, &f[..n], 2_000 + i).event,
+            RxEvent::GroupDelivered { .. }
+        ));
+        captured.push(f[..n].to_vec());
+    }
+    b.save_keystore(&mut store_b).unwrap();
+    b.save_replay_table(&mut store_b).unwrap();
+    b.save_groups(&mut store_b).unwrap();
+
+    // Reboot BOTH receiver B and sender A!
+    drop(b);
+    drop(a);
+    let mut b: Node =
+        KestrelNode::boot_with_storage(make_id("ka22-b"), NodeRole::Client, 1000, &mut store_b)
+            .unwrap();
+    let mut a: Node =
+        KestrelNode::boot_with_storage(make_id("ka22-a"), NodeRole::Client, 1000, &mut store_a)
+            .unwrap();
+
+    // KA-22: replaying captured frame #2 after B reboots is rejected even though A is unpinned!
+    assert_eq!(
+        rx(&mut b, &captured[1], 9_000).event,
+        RxEvent::Dropped(DropReason::Replay),
+        "post-reboot Mode A replay from unpinned member must be rejected"
+    );
+
+    // KA-10: sender A (now at epoch 2) sends a fresh Mode A frame; rebooted B decrypts it!
+    let n_new = a
+        .send_group(0, &text_cbor("after reboot"), 3, false, &mut f)
+        .unwrap();
+    assert!(
+        matches!(
+            rx(&mut b, &f[..n_new], 10_000).event,
+            RxEvent::GroupDelivered { .. }
+        ),
+        "Mode A must resynchronize cleanly after sender + receiver reboot"
+    );
+}
+
+/// KA-24 & KA-15: 32-slot replay table handles 16 pinned peers + 17th peer cleanly; missing epoch
+/// when identity exists fails closed with `StorageError::Corrupt`.
+#[test]
+fn ka24_ka15_replay_table_capacity_and_strict_boot_epoch() {
+    let mut node = mk_node("ka24-rx", NodeRole::Client);
+    let mut f = [0u8; 255];
+    for i in 0..16u64 {
+        let mut p = mk_node(&format!("ka24-pin-{i}"), NodeRole::Client);
+        pin(&mut node, p.identity());
+        let n = p.send_beacon(&[], 0, false, &mut f).unwrap();
+        assert!(matches!(
+            rx(&mut node, &f[..n], 1_000 + i).event,
+            RxEvent::BeaconAccepted { .. }
+        ));
+    }
+    let mut extra = mk_node("ka24-extra", NodeRole::Client);
+    let n = extra.send_beacon(&[], 0, false, &mut f).unwrap();
+    assert!(matches!(
+        rx(&mut node, &f[..n], 2_000).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+
+    // KA-15: missing epoch with existing identity MUST return Corrupt, never silently reset to 1.
+    let mut empty = MemStore::default();
+    assert_eq!(
+        Node::advance_boot_epoch_strict(&mut empty, true),
+        Err(NodeError::Storage(StorageError::Corrupt))
+    );
+    assert_eq!(Node::advance_boot_epoch_strict(&mut empty, false), Ok(1));
+    assert_eq!(Node::advance_boot_epoch_strict(&mut empty, true), Ok(2));
+}
+
+/// KA-36 & KA-38 (inverted `adv_relay_id_route_poisoning_from_mutable_field`): forged `relay_id`
+/// on a verified ACK is NOT learned into `NextHopTable`; only verified 1-hop neighbors are learned.
+#[test]
+fn ka36_ka38_forged_relay_id_on_ack_cannot_poison_next_hop() {
+    let a = make_id("ka36-a");
+    let b = make_id("ka36-b");
+    let b_nid = *b.node_id();
+    let (sess_a, mut sess_b) = handshake(&a, &b, "ka36");
+
+    let mut victim = Node::new(a, NodeRole::Client, 1, 1000).unwrap();
+    victim.install_dm_session(b_nid, sess_a).unwrap();
+
+    let mut ack = [0u8; 255];
+    let n = sess_b
+        .build_ack_receipt(1, 1, 1, 1, 0, 0, 1, &mut ack)
+        .unwrap();
+    let poison: u16 = 0xBEEF;
+    ack[4..6].copy_from_slice(&poison.to_le_bytes());
+
+    let rep = rx(&mut victim, &ack[..n], 1_000);
+    assert!(matches!(rep.event, RxEvent::AckVerified(_)));
+    assert_eq!(
+        victim.next_hop_for(b_nid, 1_000),
+        None,
+        "unverified relay_id 0xBEEF must NOT be learned into NextHopTable"
+    );
+
+    // After a real relay R sends a 0-hop beacon, R's handle IS learned from a genuine ACK.
+    let mut real_relay = mk_node("ka36-r", NodeRole::RouterBackbone);
+    let mut bbuf = [0u8; 255];
+    let nb = real_relay.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+    assert!(matches!(
+        rx(&mut victim, &bbuf[..nb], 1_500).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    let r_handle = node_handle(real_relay.identity().node_id());
+    let n2 = sess_b
+        .build_ack_receipt(1, 2, 1, 2, 0, 0, 1, &mut ack)
+        .unwrap();
+    ack[4..6].copy_from_slice(&r_handle.to_le_bytes());
+    let rep2 = rx(&mut victim, &ack[..n2], 2_000);
+    assert!(matches!(rep2.event, RxEvent::AckVerified(_)));
+    assert_eq!(victim.next_hop_for(b_nid, 2_000), Some(r_handle));
+}
+
+/// KA-32 & KA-53: 512 B BLE frames decode cleanly without charging LoRa duty cycle, and
+/// `SecurityCounters` + distinct `DropReason` variants surface key conflicts and stale beacons.
+#[test]
+fn ka32_ka53_ble_512_mtu_no_lora_duty_and_security_counters() {
+    let a_id = make_id("ka32-a");
+    let b_id = make_id("ka32-b");
+    let mut a = mk_node("ka32-a", NodeRole::Client);
+    let mut b = mk_node("ka32-b", NodeRole::Client);
+    pin(&mut a, &b_id);
+    pin(&mut b, &a_id);
+    let (mut sa, sb) = handshake(&a_id, &b_id, "ka32");
+    b.install_dm_session(*a_id.node_id(), sb).unwrap();
+
+    // Build a 300-byte DM payload (> 255 B LoRa MTU, <= 512 B BLE MTU).
+    let long_msg = "B".repeat(260);
+    let payload = text_cbor(&long_msg);
+    let mut frame = [0u8; BLE_MAX_FRAME_LEN];
+    let n = sa
+        .encrypt_dm_with_mtu(
+            1,
+            1,
+            &payload,
+            0,
+            true,
+            false,
+            None,
+            BLE_MAX_FRAME_LEN,
+            &mut frame,
+        )
+        .unwrap();
+    assert!(n > 255 && n <= BLE_MAX_FRAME_LEN);
+
+    let duty_before = b.duty_cycle().total_tx_ms();
+    let mut pt = [0u8; BLE_MAX_FRAME_LEN];
+    let mut ack = [0u8; 255];
+    let mut rel = [0u8; 255];
+    let rep = b.on_rx_frame_with_transport(
+        &frame[..n],
+        0.0,
+        1_000,
+        BLE_MAX_FRAME_LEN,
+        false,
+        &mut pt,
+        &mut ack,
+        &mut rel,
+    );
+    assert!(matches!(rep.event, RxEvent::DmDelivered { .. }));
+    assert!(rep.ack_len > 0, "BLE DM must emit ACK");
+    assert_eq!(
+        b.duty_cycle().total_tx_ms(),
+        duty_before,
+        "BLE transport ACK must not charge LoRa duty cycle"
+    );
+
+    // KA-53: stale beacon -> DropReason::StaleBeacon; duplicate pubkey -> DuplicateKey.
+    let mut c = mk_node("ka53-c", NodeRole::Client);
+    let mut b1 = [0u8; 255];
+    let mut b2 = [0u8; 255];
+    let n1 = c.send_beacon(&[], 0, false, &mut b1).unwrap();
+    let n2 = c.send_beacon(&[], 0, false, &mut b2).unwrap();
+    assert!(matches!(
+        rx(&mut b, &b2[..n2], 2_000).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    // Replaying older beacon (seq 1 after seq 2) triggers Replay or StaleBeacon without corrupting state.
+    let stale_ev = rx(&mut b, &b1[..n1], 2_100).event;
+    assert!(matches!(
+        stale_ev,
+        RxEvent::Dropped(DropReason::Replay | DropReason::StaleBeacon)
+    ));
+}

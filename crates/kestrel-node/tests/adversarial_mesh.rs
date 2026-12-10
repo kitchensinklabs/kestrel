@@ -249,6 +249,8 @@ fn end_to_end_three_node_mesh_with_kenc_reboot_and_attacks() {
         GroupChannel::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
     let mut g_b: GroupChannel<8> =
         GroupChannel::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    g_a.allow_member(*alice.identity().node_id()).unwrap();
+    g_b.allow_member(*alice.identity().node_id()).unwrap();
     g_a.set_sender_chain(*alice.identity().node_id(), chain)
         .unwrap();
     g_b.set_sender_chain(*alice.identity().node_id(), chain)
@@ -995,14 +997,23 @@ fn phase10_sender_key_dist_next_hop_rate_limit_and_persisted_replay() {
     let gid = [0x99; 32];
     let mut ga: GroupChannel<16> =
         GroupChannel::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    ga.allow_member(*alice.identity().node_id()).unwrap();
     ga.set_sender_chain(*alice.identity().node_id(), [0x51; 32])
         .unwrap();
     alice.install_group(ga).unwrap();
-    bob.install_group(GroupChannel::new(gid, GroupMode::SignedSenderKeys, None).unwrap())
-        .unwrap();
-    carol
-        .install_group(GroupChannel::new(gid, GroupMode::SignedSenderKeys, None).unwrap())
-        .unwrap();
+    let mut gb: GroupChannel<16> =
+        GroupChannel::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    gb.allow_member(*alice.identity().node_id()).unwrap();
+    bob.install_group(gb).unwrap();
+    let mut gc: GroupChannel<16> =
+        GroupChannel::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    gc.allow_member(*alice.identity().node_id()).unwrap();
+    carol.install_group(gc).unwrap();
+
+    // Relay announces itself as a verified 1-hop neighbor to Alice (RFC-0004 §2.3 NeighborTable)
+    let r_bcn_len = relay.send_beacon(&[], 0, false, &mut frame).unwrap();
+    let a_rb = alice.on_rx_frame(&frame[..r_bcn_len], 6.0, 990, &mut pt, &mut ack, &mut rly);
+    assert!(matches!(a_rb.event, RxEvent::BeaconAccepted { .. }));
 
     // 1. Alice distributes Mode A SenderKeyDist over authenticated DM (relayed via `relay`) to Bob & Carol
     let skd_b_len = alice
@@ -1136,8 +1147,10 @@ fn phase10_sender_key_dist_next_hop_rate_limit_and_persisted_replay() {
             ..
         }
     ));
+    // Revoked Carol cannot decrypt (lacks post-rekey chain), and per KA-03 treats the
+    // Ed25519-valid unverifiable frame as OpaqueTransit rather than black-holing relays.
     let cg2 = carol.on_rx_frame(&frame[..g2_len], 6.0, 1_220, &mut pt, &mut ack, &mut rly);
-    assert_eq!(cg2.event, RxEvent::Dropped(DropReason::AuthFailed));
+    assert_eq!(cg2.event, RxEvent::OpaqueTransit);
 
     // 3. 2-failure directed route fallback sets TRANSIT_FALLBACK_FLOOD so alt_relay forwards
     assert!(!alice.record_directed_failure(*bob.identity().node_id()));
@@ -1316,22 +1329,25 @@ fn phase11_reliable_dm_queue_duplicate_relay_cancel_and_link_probe() {
         .unwrap();
     assert_eq!(alice.pending_reliable_dm_count(), 1);
     let mut retry_out = [0u8; 255];
+    // Hop-scaled retry timer for hop_start=3 is ~7300..7900 ms (no premature retry at 5000 ms).
     assert!(alice
-        .poll_reliable_dm_retry(4_999, &mut retry_out)
+        .poll_reliable_dm_retry(5_000, &mut retry_out)
         .is_none());
     // Retry #2 (still directed, 1st failure)
-    let r2 = alice.poll_reliable_dm_retry(5_000, &mut retry_out).unwrap();
+    let r2 = alice.poll_reliable_dm_retry(9_000, &mut retry_out).unwrap();
     assert_eq!(r2.attempt, 2);
     assert!(!r2.is_fallback_flood);
-    // Retry #3 (2nd failure clears NextHopTable and forces TRANSIT_FALLBACK_FLOOD!)
-    let r3 = alice.poll_reliable_dm_retry(9_000, &mut retry_out).unwrap();
+    // Retry #3 (2nd failure after 1.5x backoff clears NextHopTable and forces TRANSIT_FALLBACK_FLOOD!)
+    let r3 = alice
+        .poll_reliable_dm_retry(22_000, &mut retry_out)
+        .unwrap();
     assert_eq!(r3.attempt, 3);
     assert!(r3.is_fallback_flood);
     let r3_hdr = FrameHeader::decode(&retry_out[..r3.frame_len], 255).unwrap();
     assert_eq!(r3_hdr.next_hop, 0);
     assert_ne!(r3_hdr.transit_flags & TRANSIT_FALLBACK_FLOOD, 0);
     assert_eq!(alice.pending_reliable_dm_count(), 0);
-    assert_eq!(alice.next_hop_for(*bob.identity().node_id(), 9_010), None);
+    assert_eq!(alice.next_hop_for(*bob.identity().node_id(), 22_010), None);
 
     // Verified ACK cancels a new reliable DM immediately
     let ack_dm_len = alice
@@ -1342,7 +1358,7 @@ fn phase11_reliable_dm_queue_duplicate_relay_cancel_and_link_probe() {
             true,
             false,
             None,
-            10_000,
+            23_000,
             false,
             &mut frame,
         )
@@ -1539,6 +1555,7 @@ fn phase13_kenc_persisted_rekeyed_group_survives_reboot() {
     let aid = *alice.identity().node_id();
     for node in [&mut alice, &mut bob, &mut charlie] {
         let mut g = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+        g.allow_member(aid).unwrap();
         g.set_sender_chain(aid, orig_key).unwrap();
         node.install_group(g).unwrap();
     }
@@ -1624,8 +1641,10 @@ fn phase13_kenc_persisted_rekeyed_group_survives_reboot() {
             ..
         }
     ));
+    // Revoked Charlie cannot decrypt (lacks post-rekey chain) and per KA-03 treats the
+    // Ed25519-valid unverifiable frame as OpaqueTransit rather than black-holing relays.
     let charlie_rep = charlie.on_rx_frame(&frame[..g_len], 9.0, 300, &mut pt, &mut ack, &mut rly);
-    assert!(matches!(charlie_rep.event, RxEvent::Dropped { .. }));
+    assert_eq!(charlie_rep.event, RxEvent::OpaqueTransit);
 
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);

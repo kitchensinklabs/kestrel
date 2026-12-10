@@ -29,3 +29,5 @@ doc = false
 name = "stateful_node_bridge"
 path = "fuzz_targets/stateful_node_bridge.rs"
 doc = false
+
+[workspace]

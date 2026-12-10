@@ -87,6 +87,8 @@ pub enum CryptoError {
     DmOnlyPortForbiddenInGroup,
     /// Group member table is full.
     MemberTableFull,
+    /// Sender is not in the group's authorized member allowlist (`KA-33`).
+    UnauthorizedMember,
     /// Invalid HKDF output length.
     InvalidKdfLength,
 }
@@ -106,6 +108,8 @@ pub enum KeyStoreError {
     StaleBeacon,
     /// Pinned partition is at capacity.
     PinnedStoreFull,
+    /// Observed partition is full of protected peers (active DM or group chains, `KA-25`).
+    ObservedStoreFull,
 }
 
 /// Canonical RFC 7748 Curve25519 low-order u-coordinates (reduced modulo `2^255 - 19`).
@@ -953,6 +957,64 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
         if self.observed_len >= MAX_OBSERVED {
             self.observed.copy_within(1.., 0);
             self.observed_len = MAX_OBSERVED - 1;
+        }
+        if let Some(slot) = self.observed.get_mut(self.observed_len) {
+            *slot = Some(PeerRecord {
+                node_id: nid,
+                ed_pub: beacon.ed_pub,
+                x_pub: beacon.x_pub,
+                pinned: false,
+                last_beacon_epoch: beacon.header.epoch,
+                last_beacon_seq: beacon.header.seq,
+            });
+            self.observed_len += 1;
+        }
+        Ok(())
+    }
+
+    /// Observe a verified beacon while refusing to evict protected Observed peers
+    /// (peers with an active DM session or installed Mode A sender chain, `KA-25`).
+    pub fn observe_beacon_with_protected<F>(
+        &mut self,
+        beacon: &VerifiedBeacon<'_>,
+        is_protected: F,
+    ) -> Result<(), KeyStoreError>
+    where
+        F: Fn(&[u8; 8]) -> bool,
+    {
+        let nid = beacon.header.src_id;
+        if derive_node_id(&beacon.ed_pub) != Ok(nid) {
+            return Err(KeyStoreError::NodeIdMismatch);
+        }
+        if is_low_order_x25519(&beacon.x_pub) {
+            return Err(KeyStoreError::WeakX25519Key);
+        }
+        self.check_duplicate_keys_for_observe(nid, &beacon.ed_pub, &beacon.x_pub)?;
+        // If already in Pinned or Observed, delegate to standard freshness + conflict update.
+        if self.get(&nid).is_some() {
+            return self.observe_beacon(beacon);
+        }
+        if MAX_OBSERVED == 0 {
+            return Ok(());
+        }
+        if self.observed_len >= MAX_OBSERVED {
+            // Find the oldest UNPROTECTED Observed peer to evict.
+            let mut evict_idx = None;
+            for i in 0..self.observed_len {
+                if let Some(Some(rec)) = self.observed.get(i) {
+                    if !is_protected(&rec.node_id) {
+                        evict_idx = Some(i);
+                        break;
+                    }
+                }
+            }
+            let Some(ei) = evict_idx else {
+                return Err(KeyStoreError::ObservedStoreFull);
+            };
+            if let Some(slice) = self.observed.get_mut(..self.observed_len) {
+                slice.copy_within(ei + 1.., ei);
+            }
+            self.observed_len = self.observed_len.saturating_sub(1);
         }
         if let Some(slot) = self.observed.get_mut(self.observed_len) {
             *slot = Some(PeerRecord {

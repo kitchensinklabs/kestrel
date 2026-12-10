@@ -12,8 +12,8 @@ A central design requirement of Kestrel (`RFC-0001 SG-6 / SG-7`) is that **unaut
 
 | Table | Keyed On | Updated When | Capacity (Min) | Persistence | Purpose |
 |---|---|---|---:|---|---|
-| **1. `AuthReplayTable`** | `src_id (8 B)` -> `(max_epoch, max_seq, u64 bitmap)` | **ONLY after AEAD / Ed25519 verification succeeds** | 64–128 peers | **Persisted** (periodic + on epoch advance) | Cryptographic anti-replay across cache pressure and reboots. |
-| **2. `RelaySeenRing`** | `BLAKE2s-256(frame[6..26] \|\| body_prefix)[0..12]` | After strict header validation (`RFC-0002 §2.3`) | 256 entries (TTL 10 min) | RAM only | Prevents relay loops and duplicate rebroadcasts without trusting unverified headers. |
+| **1. `AuthReplayTable`** | `src_id (8 B)` -> `(max_epoch, max_seq, u64 bitmap)` | **ONLY after AEAD / Ed25519 verification succeeds** | 16–128 peers (profile-dependent) | **Persisted** (stride-based watermarks, debounced) | Cryptographic anti-replay across cache pressure and reboots. |
+| **2. `RelaySeenRing`** | `BLAKE2s-256(frame[6..])[0..12]` | After strict header validation (`RFC-0002 §2.3`) and opaque limiter check | 128–256 entries (TTL 10 min) | RAM only | Prevents relay loops and duplicate rebroadcasts without trusting unverified headers. |
 | **3. `OutboundEchoRing`** | `(our_epoch, our_seq)` + `frame_hash[0..8]` | Only when this node originates a TX | 32 entries (TTL 10 min) | RAM only | Detects overheard echoes of our own frames; immune to RX floods. |
 
 ### 1.1 `AuthReplayTable` Sliding-Window Rules (RFC 6479 Style)
@@ -26,11 +26,14 @@ For each peer `src_id`, track `(max_epoch: u16, max_seq: u32, window: u64)` wher
    - If `frame.seq > max_seq`: verify auth first, then shift `window` left by `delta = frame.seq - max_seq` (zeroing if `delta >= 64`), set bit `0`, and update `max_seq = frame.seq`.
    - If `frame.seq <= max_seq`: compute `diff = max_seq - frame.seq`. If `diff >= 64` or `((window >> diff) & 1) == 1` -> **DROP (Replay)** *before* application delivery. Otherwise verify auth and set bit `diff`.
 
-### 1.2 Why `RelaySeenRing` Hashes Header + Body Prefix
-Keying relay deduplication solely on `(src_id, seq)` lets an unauthenticated attacker inject a fake `hop_limit = 0` frame with a predicted `(src_id, seq)` to suppress a genuine frame. Keying `RelaySeenRing` on a **12-byte digest of `frame[6..26] || body[0..min(32, body.len())]`** ensures:
-- A forged garbage frame with the same `(src_id, seq)` produces a completely different digest and **cannot suppress** the genuine encrypted frame.
-- Two copies of the *exact same* encrypted frame with different mutable `hop_limit`/`relay_id` values produce the **same digest** and are cleanly deduplicated!
-- **Upgraded-Hop Handling:** Each `RelaySeenRing` entry records `(digest, best_hop_limit, relayed: bool)`. If a copy arrives with `hop_limit > best_hop_limit` AND `relayed == false` (e.g., an attacker previously raced the same ciphertext with `hop_limit = 0`), the node updates `best_hop_limit` and permits **one** relay (`relayed = true`), defeating keyless `hop_limit = 0` ciphertext-eclipse attacks!
+### 1.2 Why `RelaySeenRing` Hashes the Entire Immutable Frame (`frame[6..]`)
+Keying relay deduplication solely on `(src_id, seq)` or a short body prefix lets an unauthenticated attacker inject a fake `hop_limit = 0` frame or a tail-corrupted copy with a matching prefix to suppress a genuine frame. Keying `RelaySeenRing` on a **12-byte digest of the full immutable frame `frame[6..]`** (`BLAKE2s-256(frame[6..])[0..12]`) ensures:
+- A forged or tail-mangled frame produces a completely different digest and **cannot suppress** the genuine encrypted frame.
+- Two copies of the *exact same* encrypted frame with different mutable `hop_limit`/`relay_id`/`next_hop` values produce the **same digest** and are cleanly deduplicated.
+- **Upgraded-Hop Handling:** Each `RelaySeenRing` entry records `(digest, best_hop_limit, relayed: bool, fallback_relayed: bool, retry_relays: u8, last_relay_ms)`. If a copy arrives with `hop_limit > best_hop_limit` AND `relayed == false` (e.g., an attacker previously raced the same ciphertext with `hop_limit = 0`), the node updates `best_hop_limit` and permits **one** relay (`relayed = true`), defeating keyless `hop_limit = 0` ciphertext-eclipse attacks.
+- **Reliable-DM Retransmission & Fallback-Flood Allowance:** Because reliable DM retries carry the same immutable ciphertext (`frame[6..]`), relays MUST permit:
+  1. **Fallback-Flood Transition:** Exactly **one** additional forward per digest when `transit_flags & FALLBACK_FLOOD != 0` and `fallback_relayed == false` (with `hop_limit > 0`).
+  2. **Timed `want_ack` Retry:** At most **2** additional forwards per digest for `DM_DATA` frames with `want_ack == 1` arriving at least `RETRY_RELAY_COOLDOWN = 1500 ms` after `last_relay_ms`. This hard-bounds retry amplification while repairing downstream-hop and lost-ACK failures across multi-hop paths.
 
 ---
 
@@ -48,24 +51,33 @@ Relays MUST forward valid frames for groups/DMs they cannot decrypt (end-to-end 
 2. `frame_type == LINK_CONTROL` is **NEVER** relayed.
 3. If `next_hop != 0x0000` and `next_hop != our_handle`:
    - Unless `transit_flags & FALLBACK_FLOOD != 0`, do **NOT** immediately flood; optionally hold in a low-priority late fallback slot only if configured as `ROUTER_FILL`.
-4. **Per-Source & Global Opaque Token Buckets:** Every relay enforces a fixed-size opaque rate limiter (e.g., max 4 opaque frames / 10s per `src_id`, max 20 opaque frames / 10s global) *inside* the relay admission path — never bypassed for `hop_limit == hop_start` or any role.
-5. **Relaying Mutation:** When relaying, the node decrements `hop_limit` by `1`, writes `our_handle` (`u16 LE`, non-zero) into `relay_id`, and leaves `frame[6..]` byte-for-byte untouched.
+4. **Per-Source & Global Opaque Rate Limiters:** Every relay enforces a fixed-size rolling-window opaque rate limiter (e.g., max 4 opaque frames / 10s per `src_id`, max 20 opaque frames / 10s global) *inside* the relay admission path — never bypassed for `hop_limit == hop_start` or any role. Dedup suppression is checked read-only first (so duplicate copies do not consume limiter quota), and the limiter is checked *before* inserting a new digest into `RelaySeenRing`.
+5. **Relaying Mutation & Multi-Hop Directed `next_hop` Rewrite:** When relaying, the node decrements `hop_limit` by `1`, writes `our_handle` (`u16 LE`, non-zero) into `relay_id`, and leaves `frame[6..]` byte-for-byte untouched.
+   - If `(transit_flags & FALLBACK_FLOOD) != 0`, the relay MUST set `next_hop = 0x0000`.
+   - Else if `next_hop == our_handle`, the relay MUST rewrite `next_hop` to a fresh non-looping entry from its own `NextHopTable` matching `dst_tag` (excluding `our_handle` and the inbound `relay_id`), or clear `next_hop = 0x0000` (controlled flood from this hop onward) if no route is cached. Leaving `next_hop == our_handle` is forbidden because the next intermediate relay would reject the frame.
 
 ### 2.3 Authenticated Next-Hop Learning (Zero Route Poisoning)
-Unlike unauthenticated routing schemes, Kestrel nodes learn and update `NextHopTable` (fixed capacity, e.g., 64 entries) **ONLY** from:
-1. An **authenticated `ACK_RECEIPT`** (`frame_type = 0x4`) that passed `ChaCha20-Poly1305` verification under `ack_key_dir`, recording `frame.relay_id` (if non-zero and uniquely matched to a fresh 1-hop `NeighborTable` entry with `role != LEAF`).
-2. An **authenticated 1-hop `LINK_CONTROL`** neighbor probe (`hop_start == 0, hop_limit == 0`).
+Unlike unauthenticated routing schemes, Kestrel nodes maintain a `NeighborTable` fed ONLY by cryptographically verified 0-hop frames (`hop_limit == hop_start`) and verified 1-hop `LINK_CONTROL` probes (`hop_start == 0, hop_limit == 0`). Nodes learn and update `NextHopTable` (fixed capacity, profile-dependent) **ONLY** from:
+1. An **authenticated `ACK_RECEIPT`** (`frame_type = 0x4`) that passed `ChaCha20-Poly1305` verification under `ack_key_dir`, recording `frame.relay_id` **ONLY** if non-zero AND matched to a fresh 1-hop `NeighborTable` entry with `role != LEAF`.
+2. An **authenticated 1-hop `LINK_CONTROL`** neighbor probe (`hop_start == 0, hop_limit == 0`, Ed25519-signed over immutable header + role byte).
 3. **Never** from unauthenticated traceroutes, broadcast packets, or unverified headers.
 
 **Route Decay & Bounded Pending Retransmissions:**
-- Every learned `next_hop` has a mandatory TTL (`ROUTE_TTL = 30 min`) and failure counter (`MAX_FAILURES = 2`). After 2 failed directed retries, the sender clears the learned `next_hop` and sends retry #3 as a managed flood (`next_hop = 0x0000`, `transit_flags |= FALLBACK_FLOOD`).
-- **Bounded Pending Queue:** Locally originated reliable sends have a dedicated static queue (`MAX_LOCAL_PENDING = 8`); intermediate directed retries (if enabled) are capped to `MAX_RELAY_PENDING = 4` so transit traffic can NEVER exhaust packet buffers.
+- Every learned `next_hop` has a mandatory TTL (`ROUTE_TTL = 30 min`) and failure counter (`MAX_FAILURES = 2`). A reliable `want_ack` DM executes up to **3 total transmissions**: attempt 1 (directed if route cached, else flood), attempt 2 (directed retry or flood), and attempt 3 (managed flood with `next_hop = 0x0000`, `transit_flags |= FALLBACK_FLOOD` after clearing the failed `next_hop`).
+- **Hop-Aware Retry Timer:** Base retry timeout scales with `hop_start` (`2500 + hop_start * 1600 ms`) plus bounded jitter (`0..600 ms`) and `1.5×` backoff on attempt 2 so multi-hop DMs plus ACKs complete without spurious retries.
+- **Bounded Pending Queue:** Locally originated reliable sends have a dedicated static queue (`MAX_LOCAL_PENDING = 8`); full queue returns an explicit error/counter rather than silently dropping retry tracking.
 
 ### 2.4 Zero-Amplification Protocol Rules
 1. **No Broadcast NAKs / Errors:** Broadcast frames (`imm_flags.is_broadcast == 1`) MUST NEVER elicit an `ACK_RECEIPT`, error packet, or automatic beacon reply.
 2. **ACK Hop Budget Bound:** An `ACK_RECEIPT`'s `hop_start` and `hop_limit` MUST be set to `min(req.hop_start - req.hop_limit, local_max_hops)` (never exceeding `req.hop_start`, which is authenticated in AEAD AAD!). If `req.hop_start == req.hop_limit`, the ACK is sent direct (`0` hops).
-3. **Duplicate Re-ACK Throttling:** If an authenticated `want_ack` packet is received again as a duplicate within `REACK_COOLDOWN = 4s`, suppress the redundant ACK; if re-received after `REACK_COOLDOWN`, emit at most 2 additional `ACK_RECEIPT`s per `(src_id, epoch, seq)`.
+3. **Duplicate Re-ACK Throttling:** When a duplicate `want_ack` `DM_DATA` hits `AuthReplayTable` (`RejectReplay`), the receiver MUST NOT redeliver plaintext, but checks a per-peer cache of recently acknowledged `(src_id, epoch, seq, frame_digest)`. If the exact authenticated frame digest matches and `REACK_COOLDOWN = 1500 ms` has elapsed since the previous ACK for that frame, the receiver emits a fresh-`seq` `ACK_RECEIPT` (at most **2** additional re-ACKs per `(src_id, epoch, seq)`), repairing lost ACKs while preserving zero-amplification.
 4. **No Keyless Implicit-ACK Cancellation for Unicast DMs:** Hearing an unverified echo of `(src_id, epoch, seq)` on the air MAY mark "heard by at least one relay" in UI telemetry, but MUST NOT cancel reliable retries for a `want_ack` DM — only a cryptographically verified `ACK_RECEIPT` cancels DM retransmissions.
+
+### 2.5 Discovery Beacon Cadence & Relay Policy
+To prevent quadratic cluster airtime saturation (`N²` beacon flooding) and stay within 1% EU868 duty regimes:
+- **Boot Burst:** A newly booted node MAY emit up to 2 discovery beacons (`+1.5 s` with `hop_start = 1`, `+20 s` with `hop_start = 0`).
+- **Steady State:** Periodic background beacons MUST use a long randomized interval (`>= 600 s` plus `0..60 s` CSPRNG jitter) with `hop_start = 0` (direct 1-hop neighbor discovery, zero relay flooding).
+- **On-Demand Announcement:** An operator-triggered manual beacon MAY use `hop_start <= 3`.
 
 ---
 

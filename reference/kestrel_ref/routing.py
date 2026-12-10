@@ -11,7 +11,13 @@ from enum import Enum
 import math
 
 from .crypto import blake2s_256
-from .wire import HEADER_LEN, LORA_MAX_HOPS, FrameHeader, FrameType, immutable_header_slice
+from .wire import (
+    HEADER_LEN,
+    LORA_MAX_HOPS,
+    TRANSIT_FALLBACK_FLOOD,
+    FrameHeader,
+    FrameType,
+)
 
 CW_MIN = 3
 CW_MAX = 8
@@ -69,10 +75,17 @@ class RelaySeenEntry:
     best_hop_limit: int
     relayed: bool
     last_ms: int
+    fallback_relayed: bool = False
+    retry_relays: int = 0
+    last_relay_ms: int = 0
+
+
+RETRY_RELAY_COOLDOWN_MS = 1_500
+MAX_RETRY_RELAYS = 2
 
 
 class RelaySeenRing:
-    """RFC-0004 §1.2 body-hashed relay dedup with upgraded-hop anti-eclipse."""
+    """RFC-0004 §1.2 full-frame body-hashed relay dedup with anti-eclipse & retry support."""
 
     def __init__(self, capacity: int = 256, ttl_ms: int = 600_000) -> None:
         self.capacity = capacity
@@ -81,16 +94,17 @@ class RelaySeenRing:
 
     @staticmethod
     def frame_digest(frame: bytes) -> bytes:
-        imm = immutable_header_slice(frame)
-        body_prefix = frame[HEADER_LEN : HEADER_LEN + 32]
-        return blake2s_256(imm + body_prefix)[:12]
+        if len(frame) < HEADER_LEN:
+            raise ValueError("frame shorter than header")
+        return blake2s_256(frame[6:])[:12]
 
     def evaluate_relay(self, frame: bytes, now_ms: int) -> bool:
-        """Returns True iff this frame should be relayed (new, or anti-eclipse hop upgrade)."""
+        """Returns True iff this frame should be relayed (new, anti-eclipse, or bounded retry/fallback)."""
         hdr = FrameHeader.decode(frame)
         if hdr.frame_type == FrameType.LINK_CONTROL:
             return False
         digest = self.frame_digest(frame)
+        is_fallback = (hdr.transit_flags & TRANSIT_FALLBACK_FLOOD) != 0
 
         # Prune expired entries lazily
         entry = self._entries.get(digest)
@@ -103,7 +117,12 @@ class RelaySeenRing:
             if len(self._entries) >= self.capacity:
                 self._entries.popitem(last=False)
             self._entries[digest] = RelaySeenEntry(
-                best_hop_limit=hdr.hop_limit, relayed=can_relay, last_ms=now_ms
+                best_hop_limit=hdr.hop_limit,
+                relayed=can_relay,
+                last_ms=now_ms,
+                fallback_relayed=can_relay and is_fallback,
+                retry_relays=0,
+                last_relay_ms=now_ms if can_relay else 0,
             )
             return can_relay
 
@@ -111,7 +130,33 @@ class RelaySeenRing:
         if hdr.hop_limit > entry.best_hop_limit and not entry.relayed and hdr.hop_limit > 0:
             entry.best_hop_limit = hdr.hop_limit
             entry.relayed = True
+            entry.fallback_relayed = entry.fallback_relayed or is_fallback
             entry.last_ms = now_ms
+            entry.last_relay_ms = now_ms
+            self._entries.move_to_end(digest)
+            return True
+
+        # Fallback-flood transition (KA-04): allow exactly ONE relay when FALLBACK_FLOOD is newly set.
+        if is_fallback and not entry.fallback_relayed and hdr.hop_limit > 0:
+            entry.fallback_relayed = True
+            entry.relayed = True
+            entry.last_ms = now_ms
+            entry.last_relay_ms = now_ms
+            self._entries.move_to_end(digest)
+            return True
+
+        # Timed reliable-DM retry (KA-04): allow up to MAX_RETRY_RELAYS after cooldown.
+        if (
+            hdr.frame_type == FrameType.DM_DATA
+            and hdr.want_ack
+            and hdr.hop_limit > 0
+            and entry.retry_relays < MAX_RETRY_RELAYS
+            and (now_ms - entry.last_relay_ms) >= RETRY_RELAY_COOLDOWN_MS
+        ):
+            entry.retry_relays += 1
+            entry.relayed = True
+            entry.last_ms = now_ms
+            entry.last_relay_ms = now_ms
             self._entries.move_to_end(digest)
             return True
 
@@ -275,7 +320,7 @@ def lora_airtime_ms(
     if payload_bytes < 0 or payload_bytes > 255:
         raise ValueError("payload_bytes must be in 0..255")
     t_sym_ms = (1 << sf) / bw_khz
-    de = 1 if (bw_khz <= 125.0 and sf >= 11) else 0
+    de = 1 if t_sym_ms >= 16.38 else 0
     num = 8 * payload_bytes - 4 * sf + 28 + 16
     denom = 4 * (sf - 2 * de)
     payload_syms = 8 if num <= 0 else 8 + ((num + denom - 1) // denom) * cr_denom

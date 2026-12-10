@@ -50,29 +50,30 @@ sig_msg = "kestrel-v1-beacon" || frame[6..26] || ed25519_pub || x25519_pub || me
 3. Verify `ed25519_sig` over `sig_msg` using `ed25519_pub`; reject on failure.
 4. Validate `meta_cbor` under strict Deterministic CBOR rules (`RFC-0002 §4`).
 5. Reject if `(frame.epoch, frame.seq)` is not strictly newer than the last accepted beacon for `src_id`.
-6. Reject if `ed25519_pub` or `x25519_pub` duplicates any key already stored for a *different* `NodeId` (blocks cloned-key / Sybil attacks).
+6. Reject if `ed25519_pub` duplicates any stored key for a different `NodeId`, or if `x25519_pub` duplicates any **Pinned** peer's key for a different `NodeId` (`KST-07`, `KA-52`: relaxing the duplicate-`x25519_pub` check for unpinned `Observed` entries prevents an attacker from pre-registering a victim's `x25519_pub` under a throwaway `NodeId` to lock out the victim's genuine beacon).
 
 ### 2.3 Key Store Partitioning (No Self-Verification Lockout)
 The peer key store MUST maintain two strictly separated partitions:
-1. **`Pinned` Partition (Non-Evictable):** Populated **only** by explicit user/application actions (QR scan, out-of-band SAS confirmation, pre-provisioned fleet roster, or persisted verified store). Network packets can NEVER promote a peer into `Pinned` or evict a `Pinned` entry.
-2. **`Observed` Partition (Fixed-Size LRU, e.g., 64–128 slots):** Populated by verified `BEACON_IDENTITY` frames. If a new beacon for an existing `NodeId` carries a different `ed25519_pub` or `x25519_pub`, it MUST be rejected and surfaced as a `KeyConflict` security event. Eviction uses LRU within `Observed` only and NEVER blocks `Pinned` insertions.
+1. **`Pinned` Partition (Non-Evictable):** Populated **only** by explicit user/application actions (QR scan, out-of-band SAS confirmation, pre-provisioned fleet roster, or persisted verified store). Network packets can NEVER promote a peer into `Pinned` or evict a `Pinned` entry. Pinning (full 32-byte key comparison) is the primary defense against targeted 64-bit `NodeId` collision searches (`KA-52`).
+2. **`Observed` Partition (Fixed-Size Protected LRU, 16–128 slots by profile):** Populated by verified `BEACON_IDENTITY` frames. If a new beacon for an existing `NodeId` carries a different `ed25519_pub` or `x25519_pub`, it MUST be rejected and surfaced as a `KeyConflict` security event. Eviction uses LRU within *unprotected* `Observed` entries only (refusing to evict peers with active DM sessions or installed group chains, `KA-25`) and NEVER blocks `Pinned` insertions.
 
 ---
 
 ## 3. Direct Messaging: Noise Handshake & Double-Style Ratchet
 
 ### 3.1 Handshake (`frame_type = 0x1`, `DM_HANDSHAKE`)
-- **Known Recipient Static Key (normal case, 1-RTT):** `Noise_IK_25519_ChaChaPoly_BLAKE2s` (or `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` when an optional 32-byte out-of-band PSK is configured for symmetric post-quantum confidentiality).
-- **Unknown Static Key (fallback, 1.5-RTT):** `Noise_XX_25519_ChaChaPoly_BLAKE2s`.
+- **Known Recipient Static Key (1-RTT, required for RF DM):** `Noise_IK_25519_ChaChaPoly_BLAKE2s` (or `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` when an optional 32-byte out-of-band PSK is configured for symmetric post-quantum confidentiality). Peers MUST exchange a verified `BEACON_IDENTITY` first before initiating `Noise_IK`.
 - **Mandatory Handshake Prologue (Identity & Transcript Binding):**
   ```text
   prologue = "kestrel-v1-dm-hs" || init_node_id (8 B) || resp_node_id (8 B)
              || init_ik_pub (32 B) || resp_ik_pub (32 B)
   ```
-- **LoRa Fit Check (`Noise_IK`):**
-  - `msg1`: `26 B header + 32 B e + 48 B enc(s) + 16 B tag + payload` = `122 + payload` (up to **133 B** initial message in 1 LoRa frame).
-  - `msg2`: `26 B header + 32 B e + 16 B tag + payload` = `74 + payload` (up to **181 B** reply in 1 LoRa frame).
-- **Handshake Rate Limit / DoS Protection:** Unauthenticated `DM_HANDSHAKE` frames trigger X25519 work. Nodes MUST apply a per-source and global token bucket (e.g., max 4 handshakes/sec global, 1 per 10s per unknown `src_id`) and drop `DM_HANDSHAKE` when the sender's `NodeId` is unknown and `allow_unknown_dm_handshakes == false`.
+- **Framed `DM_HANDSHAKE` Wire Body & Header Binding (`KA-11`, `KA-45`):**
+  Every over-the-air `DM_HANDSHAKE` frame body begins with a 1-byte stage prefix (`0x01 = HS_STAGE_MSG1`, `0x02 = HS_STAGE_MSG2`) followed by the Noise message bytes. Before writing or reading each Noise message, both peers MUST mix the 20-byte immutable wire frame header (`frame[6..26]`, authenticating `epoch`, `seq`, `src_id`, `dst_tag`, and flags) into the Noise handshake hash (`MixHash(frame[6..26])`).
+  - `msg1` framed size: `26 B header + 1 B stage(0x01) + 32 B e + 48 B enc(s) + 16 B tag + payload` = `123 + payload` (up to **132 B** initial payload in 1 LoRa frame).
+  - `msg2` framed size: `26 B header + 1 B stage(0x02) + 32 B e + 16 B tag + payload` = `75 + payload` (up to **180 B** reply payload in 1 LoRa frame).
+- **Pending-Session Promotion (`KA-11`):** If a responder already holds an active DM session for `src_id`, receiving a valid Msg1 MUST NOT immediately overwrite the active session; the new session is stored as *pending* (TTL 120 s) and promoted to *active* ONLY upon decrypting the first valid `DM_DATA` under it.
+- **Handshake Rate Limit / DoS Protection:** Unauthenticated `DM_HANDSHAKE` frames trigger X25519 work. Nodes MUST apply a per-source and global rolling-window rate limiter (e.g., max 4 handshakes/sec global, 1 per 10s per unknown `src_id`) and drop `DM_HANDSHAKE` when the sender's `NodeId` is unknown.
 
 ### 3.2 Post-Handshake Key Schedule & Directional Separation
 Upon handshake completion with final Noise chaining key `ck_hs` and handshake hash `h`:
