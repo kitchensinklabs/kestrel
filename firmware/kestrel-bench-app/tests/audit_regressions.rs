@@ -1952,3 +1952,114 @@ fn kc53_kc54_kc09_kc60_flash_budget_skd_persistence_and_first_reboot() {
         b_reboot2.out()
     );
 }
+
+/// KC-25 + KC-26 + KC-31 + KA-28: Every-boot RNG health check catches broken TRNG on already-
+/// provisioned devices (`KC-25`), companion `bridge` & `help` work in default builds (`KC-26`),
+/// `gw_peer` / `gw_peer_del` persist in KENC flash across reboot (`KC-31`), and production open
+/// serial omits `to=` / `from=` / `bytes=` / `len=` on `DM_TX`/`ACK_RX`/`GW_RX`/`ADMIN_*` (`KA-28`).
+#[test]
+fn kc25_kc26_kc31_ka28_batch4_hardening() {
+    // KC-25: Provision a healthy device first, then reboot it with a broken/stuck RNG ->
+    // MUST enter ENTROPY FAULT even though `identity.bin` already exists!
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    {
+        let mut ok_dev = rig_with(
+            "KC25-NODE",
+            NodeRole::Client,
+            RngMode::Good,
+            store.clone(),
+            false,
+        );
+        ok_dev.sh.now.set(5_000);
+        ok_dev.app.poll();
+        assert!(!ok_dev.out().contains("ENTROPY FAULT"));
+    }
+    let mut bad_rng_dev = rig_with(
+        "KC25-NODE",
+        NodeRole::Client,
+        RngMode::StuckConstant,
+        store.clone(),
+        false,
+    );
+    assert!(
+        bad_rng_dev.out().contains("reason=entropy_health_failed"),
+        "KC-25: existing provisioned device must fail closed on broken RNG at reboot; out={}",
+        bad_rng_dev.out()
+    );
+    bad_rng_dev.sh.now.set(20_000);
+    bad_rng_dev.app.poll();
+    assert!(
+        bad_rng_dev.take_tx().is_empty(),
+        "KC-25: ENTROPY FAULT must block all RF TX"
+    );
+
+    // KC-26 + KC-31: Companion `bridge`, `help`, and persisted `gw_peer` / `gw_peer_del`.
+    let gw_store = Rc::new(RefCell::new(StoreState::default()));
+    let mut dev = rig_with(
+        "KC31-DEV",
+        NodeRole::Client,
+        RngMode::Good,
+        gw_store.clone(),
+        false,
+    );
+    let mut peer = rig("KC31-GW", NodeRole::Client);
+    peer.app.trigger_beacon();
+    for _ in 0..6 {
+        peer.sh.now.set(peer.sh.now.get() + 200);
+        dev.sh.now.set(dev.sh.now.get() + 200);
+        peer.app.poll();
+        dev.app.poll();
+        for f in peer.take_tx() {
+            dev.rf_rx(&f);
+        }
+    }
+    let pid = peer.app.node_id();
+    let phex = format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        pid[0], pid[1], pid[2], pid[3], pid[4], pid[5], pid[6], pid[7]
+    );
+    let mut sess = pair_companion(&mut dev, 0x77);
+    assert!(companion_cmd(&mut dev, &mut sess, "bridge on").contains("ok bridge=on"));
+    assert!(companion_cmd(&mut dev, &mut sess, "bridge off").contains("ok bridge=off"));
+    assert!(companion_cmd(&mut dev, &mut sess, "help").contains("gw_peer_del"));
+    assert!(companion_cmd(&mut dev, &mut sess, &format!("pin {phex}")).contains("ok"));
+    let gwa = companion_cmd(&mut dev, &mut sess, &format!("gw_peer {phex}"));
+    assert!(
+        gwa.contains("ok gw_peer_authorized") && gwa.contains("saved=true"),
+        "KC-31: gw_peer must persist, got: {gwa}"
+    );
+    // Reboot dev -> gw_peer must STILL be authorized!
+    drop(dev);
+    let mut dev2 = rig_with(
+        "KC31-DEV",
+        NodeRole::Client,
+        RngMode::Good,
+        gw_store.clone(),
+        false,
+    );
+    let mut sess2 = pair_companion(&mut dev2, 0x77);
+    let gwa2 = companion_cmd(&mut dev2, &mut sess2, &format!("gw_peer {phex}"));
+    assert!(
+        gwa2.contains("ok gw_peer_already_authorized"),
+        "KC-31: gateway peer must survive reboot, got: {gwa2}"
+    );
+    let gwd = companion_cmd(&mut dev2, &mut sess2, &format!("gw_peer_del {phex}"));
+    assert!(
+        gwd.contains("ok gw_peer_removed") && gwd.contains("saved=true"),
+        "KC-31: gw_peer_del must remove & persist, got: {gwd}"
+    );
+    drop(dev2);
+    let mut dev3 = rig_with(
+        "KC31-DEV",
+        NodeRole::Client,
+        RngMode::Good,
+        gw_store.clone(),
+        false,
+    );
+    let mut sess3 = pair_companion(&mut dev3, 0x77);
+    let gwd2 = companion_cmd(&mut dev3, &mut sess3, &format!("gw_peer_del {phex}"));
+    assert!(
+        gwd2.contains("err gw_peer_not_found"),
+        "KC-31: gw_peer removal must survive reboot, got: {gwd2}"
+    );
+}

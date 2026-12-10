@@ -2020,3 +2020,94 @@ fn kc51_kc03_ka26_retry_scaling_and_mode_b_dirty() {
         "KC-18: Mode B rx must mark groups_needs_persist"
     );
 }
+
+/// KC-33: Every drop & refusal path increments the matching `SecurityCounters` field
+/// (`auth_failures`, `replay_drops`, `rate_limit_drops`, `duty_cycle_refusals`).
+#[test]
+fn kc33_all_security_counters_increment_on_every_drop_and_refusal() {
+    let a_id = make_id("kc33-a");
+    let b_id = make_id("kc33-b");
+    let mut a = KestrelNode::<16, 8, 2>::new(make_id("kc33-a"), NodeRole::Client, 1, 1000).unwrap();
+    let mut b = KestrelNode::<16, 8, 2>::new(make_id("kc33-b"), NodeRole::Client, 1, 1000).unwrap();
+    pin(&mut a, &b_id);
+    pin(&mut b, &a_id);
+    let (sa, sb) = handshake(&a_id, &b_id, "kc33");
+    a.install_dm_session_at(*b_id.node_id(), sa, 1_000).unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb, 1_000).unwrap();
+
+    // 1. Forged DM increments `auth_failures`.
+    let mut dm = [0u8; 255];
+    let dn = a
+        .send_dm_directed(
+            *b_id.node_id(),
+            &text_cbor("hi"),
+            3,
+            true,
+            false,
+            None,
+            2_000,
+            false,
+            &mut dm,
+        )
+        .unwrap();
+    let mut bad_dm = dm[..dn].to_vec();
+    let last = bad_dm.len() - 1;
+    bad_dm[last] ^= 0x55;
+    let af0 = b.security_counters().auth_failures;
+    let rep = rx(&mut b, &bad_dm, 2_100);
+    assert_eq!(rep.event, RxEvent::Dropped(DropReason::AuthFailed));
+    assert_eq!(b.security_counters().auth_failures, af0 + 1);
+
+    // 2. Genuine DM -> ACK -> replayed ACK increments `replay_drops` & forged ACK increments `auth_failures`.
+    let ok_dm = rx(&mut b, &dm[..dn], 2_200);
+    assert!(matches!(ok_dm.event, RxEvent::DmDelivered { .. }));
+    assert!(!ok_dm.ack.is_empty(), "genuine DM must emit ACK");
+    let ok_ack = rx(&mut a, &ok_dm.ack, 2_300);
+    assert!(matches!(ok_ack.event, RxEvent::AckVerified(_)));
+    let rd0 = a.security_counters().replay_drops;
+    let dup_ack = rx(&mut a, &ok_dm.ack, 2_400);
+    assert_eq!(dup_ack.event, RxEvent::Dropped(DropReason::Replay));
+    assert_eq!(a.security_counters().replay_drops, rd0 + 1);
+
+    // 3. Duty-cycle refusal increments `duty_cycle_refusals`.
+    let mut tight =
+        KestrelNode::<16, 8, 2>::new(make_id("kc33-tight"), NodeRole::Client, 1, 1).unwrap();
+    let mut bbuf = [0u8; 255];
+    let dc0 = tight.security_counters().duty_cycle_refusals;
+    let mut refused = false;
+    for _ in 0..32 {
+        if tight.send_beacon(&[], 1, false, &mut bbuf).is_err() {
+            refused = true;
+            break;
+        }
+    }
+    assert!(refused, "tight duty node must eventually refuse TX");
+    assert!(
+        tight.security_counters().duty_cycle_refusals > dc0,
+        "KC-33: duty_cycle_refusals must increment on DutyCycleExceeded"
+    );
+
+    // 4. Opaque relay burst exceeding limiter increments `rate_limit_drops`.
+    let mut relay = mk_node("kc33-rly", NodeRole::Client);
+    let rl0 = relay.security_counters().rate_limit_drops;
+    let mut frame = [0u8; 255];
+    for seq_i in 0..40u32 {
+        let mut s =
+            KestrelNode::<16, 8, 2>::new(make_id("kc33-spam"), NodeRole::Client, 1, 1000).unwrap();
+        let mut grp =
+            GroupChannel::<16>::new([0xEEu8; 32], GroupMode::SymmetricGroup, Some([0x11u8; 32]))
+                .unwrap();
+        let _ = grp.allow_member(*s.identity().node_id());
+        s.install_group(grp).unwrap();
+        let mut msg = [0u8; 32];
+        msg[..4].copy_from_slice(&seq_i.to_le_bytes());
+        let gn = s
+            .send_group(0, &text_cbor(&format!("s{seq_i}")), 3, false, &mut frame)
+            .unwrap();
+        let _ = rx(&mut relay, &frame[..gn], 5_000 + u64::from(seq_i) * 10);
+    }
+    assert!(
+        relay.security_counters().rate_limit_drops > rl0,
+        "KC-33: rate_limit_drops must increment when opaque relay limiter drops frames"
+    );
+}

@@ -54,6 +54,7 @@ const ROLE_STORAGE_KEY: &str = "role.bin";
 const REGION_STORAGE_KEY: &str = "region.bin";
 const FLAVOUR_STORAGE_KEY: &str = "flavour.bin";
 const COMPANION_CLIENT_STORAGE_KEY: &str = "companion_pub.bin";
+const GW_PEERS_STORAGE_KEY: &str = "gw_peers.bin";
 const UI_PREFS_STORAGE_KEY: &str = "ui_prefs.bin";
 
 const FLAVOUR_TAG_PROD: &[u8; 4] = b"PROD";
@@ -763,8 +764,10 @@ pub struct BenchApp<
     last_sas: Option<u32>,
     /// Most recent companion Noise_XX pairing SAS code (`KA-54`).
     pair_sas: Option<u32>,
-    /// Authorized pinned gateway peers permitted to inject `GatewayEnvelope` badges (`KA-34`).
+    /// Authorized pinned gateway peers permitted to inject `GatewayEnvelope` badges (`KA-34`, `KC-31`).
     gateway_peers: [Option<[u8; 8]>; 4],
+    /// Deadline to finalize admin `FactoryReset` (wipe RAM + latch fault) after the reply transmits (`KC-24`).
+    pending_factory_reset_halt_ms: Option<u64>,
     last_replay_save_ms: u64,
     replay_saves_hour_start_ms: u64,
     replay_saves_this_hour: u8,
@@ -989,9 +992,18 @@ impl<
             }
         }
 
-        // 0. Boot-time hardware RNG health check (`KA-14`, `KA-17`):
-        // Two independent 32-byte draws must succeed, differ, and be neither all-0x00 nor all-0xFF.
+        // 0. Boot-time hardware RNG health check (`KA-14`, `KA-17`, `KC-25`):
+        // Runs on EVERY boot (not only virgin boot!) so a degraded/stuck TRNG on an already
+        // provisioned device fails closed immediately before any ephemeral Noise/nonce draw.
         let rng_healthy = rng_health_check(&mut rng);
+        if !rng_healthy && fault_mode.is_none() {
+            storage_ok = false;
+            fault_mode = Some("ENTROPY FAULT");
+            let _ = writeln!(
+                ConsoleWriter(&mut console),
+                "[KESTREL FAULT] reason=entropy_health_failed mode=tx_disabled"
+            );
+        }
 
         // 1. Load or generate + persist Ed25519 + X25519 identity seeds inside KENC v1 storage.
         // Security (`KA-14`, `KA-16`): NEVER fall back to a hardcoded/published identity and NEVER
@@ -1396,6 +1408,23 @@ impl<
             let _ = piconet.load_policy(&storage);
         }
 
+        let mut gateway_peers: [Option<[u8; 8]>; 4] = [None; 4];
+        if storage_ok && fault_mode.is_none() {
+            let mut gbuf = [0u8; 32];
+            if let Ok(glen) = storage.read(GW_PEERS_STORAGE_KEY, &mut gbuf) {
+                let count = (glen / 8).min(gateway_peers.len());
+                for (i, slot) in gateway_peers.iter_mut().take(count).enumerate() {
+                    if let Some(chunk) = gbuf.get(i * 8..(i + 1) * 8) {
+                        let mut pid = [0u8; 8];
+                        pid.copy_from_slice(chunk);
+                        if !pid.iter().all(|&b| b == 0) {
+                            *slot = Some(pid);
+                        }
+                    }
+                }
+            }
+        }
+
         // Load persisted UI preferences (`ui_prefs.bin`: [theme, flags, tz_min_le(2), lat_e5_le(4), lon_e5_le(4)] = 12 B)
         let mut ui_theme = UiTheme::Dark;
         let mut geotz = GeoTzResolver::new();
@@ -1463,7 +1492,8 @@ impl<
             last_snr_tenths: 0,
             last_sas: None,
             pair_sas: None,
-            gateway_peers: [None; 4],
+            gateway_peers,
+            pending_factory_reset_halt_ms: None,
             last_replay_save_ms: boot_ms,
             replay_saves_hour_start_ms: boot_ms,
             replay_saves_this_hour: 0,
@@ -2573,6 +2603,22 @@ impl<
         // 3. Drain scheduled TX queue
         self.drain_tx_queue(now);
 
+        // KC-24: Once an admin `FactoryReset` has transmitted its ACK + `ADMIN_OK` reply
+        // (or the short flush deadline expires), zeroize RAM sessions/groups and latch fault mode.
+        if let Some(halt_deadline) = self.pending_factory_reset_halt_ms {
+            let tx_empty = self.tx_queue.iter().all(|s| !s.used);
+            if tx_empty || now >= halt_deadline {
+                self.pending_factory_reset_halt_ms = None;
+                self.node.clear_all_sessions();
+                self.gateway_peers = [None; 4];
+                self.storage_ok = false;
+                self.fault_mode = Some("FACTORY RESET");
+                self.set_headline("FACTORY RESET DONE");
+                self.set_last_msg("Reboot to reprovision");
+                self.display_dirty = true;
+            }
+        }
+
         // 3. Poll serial console input
         while let Some(b) = self.console.try_read_byte() {
             if b == b'\r' || b == b'\n' {
@@ -2895,6 +2941,24 @@ impl<
 
     /// Configure `BenchApp` for a radio-less BLE 5.0 USB dongle (`KS-BLE-1` piconet + USB-CDC).
     ///
+    /// Persist authorized gateway peer IDs into KENC flash (`KC-31`).
+    fn save_gateway_peers(&mut self) -> bool {
+        if !self.storage_ok || self.fault_mode.is_some() {
+            return false;
+        }
+        let mut buf = [0u8; 32];
+        let mut n = 0usize;
+        for pid in self.gateway_peers.into_iter().flatten() {
+            if let Some(dst) = buf.get_mut(n..n + 8) {
+                dst.copy_from_slice(&pid);
+                n += 8;
+            }
+        }
+        self.storage
+            .write(GW_PEERS_STORAGE_KEY, buf.get(..n).unwrap_or(&[]))
+            .is_ok()
+    }
+
     /// Configure the flash wear budget profile for this board's persistent storage medium (`KC-53`).
     pub fn set_flash_wear_profile(&mut self, profile: FlashWearProfile) {
         self.flash_wear_profile = profile;
@@ -3605,6 +3669,7 @@ impl<
                 } else {
                     "ACK VERIFIED"
                 });
+                #[cfg(feature = "debug-plaintext-cli")]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL ACK_RX] from={} ack_epoch={} ack_seq={} hops_obs={} rx_hops={} rssi={} snr={:.2}",
@@ -3616,6 +3681,16 @@ impl<
                     rssi_dbm,
                     snr_db
                 );
+                #[cfg(not(feature = "debug-plaintext-cli"))]
+                {
+                    let _ = v_ack;
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ACK_RX] rssi={} snr={:.2}",
+                        rssi_dbm,
+                        snr_db
+                    );
+                }
             }
             RxEvent::LinkProbeAccepted {
                 src_id: _,
@@ -3874,12 +3949,10 @@ impl<
         {
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
-                "[KESTREL GW_RX] transport={} gw={} fam={} tier={:?} bytes={}",
+                "[KESTREL GW_RX] transport={} fam={} tier={:?}",
                 if via_ble { "BLE" } else { "LORA" },
-                gw_src_str,
                 env.src_net_family,
-                env.trust_tier,
-                body.len()
+                env.trust_tier
             );
         }
         self.emit_json_chat_event(
@@ -4586,7 +4659,8 @@ impl<
                         }
                     }
                     "gw_peer" => {
-                        // KA-34: Explicitly designate a pinned peer as an authorized gateway.
+                        // KA-34 / KC-31: Explicitly designate a pinned peer as an authorized gateway
+                        // and persist `gw_peers.bin` in KENC flash across reboots.
                         if let Some(pid) = parse_hex_8(arg) {
                             let is_pinned =
                                 self.node.keystore().get(&pid).is_some_and(|r| r.pinned);
@@ -4598,13 +4672,65 @@ impl<
                                 self.gateway_peers.iter_mut().find(|s| s.is_none())
                             {
                                 *slot = Some(pid);
-                                let _ = write!(reply_buf, "ok gw_peer_authorized={}", arg);
+                                let saved = self.save_gateway_peers();
+                                let _ = write!(
+                                    reply_buf,
+                                    "ok gw_peer_authorized={} saved={}",
+                                    arg, saved
+                                );
                             } else {
                                 let _ = write!(reply_buf, "err gw_peer_table_full");
                             }
                         } else {
                             let _ = write!(reply_buf, "err usage_gw_peer_16hex");
                         }
+                    }
+                    "gw_peer_del" => {
+                        // KC-31: Withdraw a gateway peer designation and persist immediately.
+                        if let Some(pid) = parse_hex_8(arg) {
+                            let mut removed = false;
+                            for slot in &mut self.gateway_peers {
+                                if *slot == Some(pid) {
+                                    *slot = None;
+                                    removed = true;
+                                }
+                            }
+                            if removed {
+                                let saved = self.save_gateway_peers();
+                                let _ =
+                                    write!(reply_buf, "ok gw_peer_removed={} saved={}", arg, saved);
+                            } else {
+                                let _ = write!(reply_buf, "err gw_peer_not_found");
+                            }
+                        } else {
+                            let _ = write!(reply_buf, "err usage_gw_peer_del_16hex");
+                        }
+                    }
+                    "bridge" => {
+                        // KC-26: Allow authenticated companion to toggle opaque bridge uplink in default builds.
+                        if arg == "on" || arg == "1" {
+                            self.node.set_bridge_uplink_enabled(true);
+                            let _ = write!(reply_buf, "ok bridge=on");
+                        } else if arg == "off" || arg == "0" {
+                            self.node.set_bridge_uplink_enabled(false);
+                            let _ = write!(reply_buf, "ok bridge=off");
+                        } else {
+                            let _ = write!(
+                                reply_buf,
+                                "ok bridge={}",
+                                if self.node.bridge_uplink_enabled() {
+                                    "on"
+                                } else {
+                                    "off"
+                                }
+                            );
+                        }
+                    }
+                    "help" => {
+                        let _ = write!(
+                            reply_buf,
+                            "ok cmds=status,beacon,peers,tail,dm_init,dm,re_pair,group,group_create,group_join,group_add,group_revoke,skd,rekey,pin,gw_peer,gw_peer_del,bridge,region,txpwr,unpair,ota_check"
+                        );
                     }
                     "beacon" => {
                         if self.queue_beacon(now) {
@@ -6206,15 +6332,23 @@ impl<
         }
         let mut ph = [0u8; 16];
         encode_hex_8(&peer_id, &mut ph);
-        let peer_hex = core::str::from_utf8(&ph).unwrap_or("?");
-        let _ = writeln!(
-            ConsoleWriter(&mut self.console),
-            "[KESTREL DM_TX] to={} next_hop=0x{:04x} ok_to_bridge={} len={}",
-            peer_hex,
-            nh_before,
-            ok_to_bridge,
-            n
-        );
+        #[cfg(feature = "debug-plaintext-cli")]
+        {
+            let peer_hex = core::str::from_utf8(&ph).unwrap_or("?");
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL DM_TX] to={} next_hop=0x{:04x} ok_to_bridge={} len={}",
+                peer_hex,
+                nh_before,
+                ok_to_bridge,
+                n
+            );
+        }
+        #[cfg(not(feature = "debug-plaintext-cli"))]
+        {
+            let _ = (ok_to_bridge, n);
+            let _ = writeln!(ConsoleWriter(&mut self.console), "[KESTREL DM_TX] queued=1");
+        }
         self.set_headline(if nh_before != 0 {
             "DM TX (DIRECTED)"
         } else {
@@ -6589,6 +6723,7 @@ impl<
                 );
                 self.set_headline("ADMIN STATUS RX");
                 self.set_last_msg(src_str);
+                #[cfg(feature = "debug-plaintext-cli")]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL ADMIN_EXEC] from={} op=GetStatus hops={} rssi={} snr={:.2}",
@@ -6597,6 +6732,14 @@ impl<
                     rssi_dbm,
                     snr_db
                 );
+                #[cfg(not(feature = "debug-plaintext-cli"))]
+                {
+                    let _ = (hops_taken, rssi_dbm, snr_db);
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ADMIN_EXEC] op=GetStatus"
+                    );
+                }
             }
             Ok(AuthorizedAdminAction::ChallengeIssued {
                 admin_id,
@@ -6616,6 +6759,7 @@ impl<
                 }
                 self.set_headline("ADMIN CHAL TX");
                 self.set_last_msg(src_str);
+                #[cfg(feature = "debug-plaintext-cli")]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL ADMIN_EXEC] from={} op=RequestChallenge hops={} rssi={} snr={:.2}",
@@ -6623,6 +6767,11 @@ impl<
                     hops_taken,
                     rssi_dbm,
                     snr_db
+                );
+                #[cfg(not(feature = "debug-plaintext-cli"))]
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL ADMIN_EXEC] op=RequestChallenge"
                 );
             }
             Ok(AuthorizedAdminAction::SetRole { admin_id, role }) => {
@@ -6646,6 +6795,7 @@ impl<
                 );
                 self.set_headline("ADMIN SET_ROLE");
                 self.set_last_msg(role_name(role));
+                #[cfg(feature = "debug-plaintext-cli")]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL ADMIN_EXEC] from={} op=SetRole role={} hops={} rssi={} snr={:.2}",
@@ -6654,6 +6804,12 @@ impl<
                     hops_taken,
                     rssi_dbm,
                     snr_db
+                );
+                #[cfg(not(feature = "debug-plaintext-cli"))]
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL ADMIN_EXEC] op=SetRole role={}",
+                    role_name(role)
                 );
             }
             Ok(AuthorizedAdminAction::RotateKeys { admin_id }) => {
@@ -6690,6 +6846,7 @@ impl<
                     "ADMIN REKEY ERR"
                 });
                 self.set_last_msg(src_str);
+                #[cfg(feature = "debug-plaintext-cli")]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL ADMIN_EXEC] from={} op=RotateKeys rotated={} skd={} hops={}",
@@ -6698,16 +6855,19 @@ impl<
                     skd_sent,
                     hops_taken
                 );
+                #[cfg(not(feature = "debug-plaintext-cli"))]
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL ADMIN_EXEC] op=RotateKeys rotated={}",
+                    rotated
+                );
             }
             Ok(AuthorizedAdminAction::FactoryReset { admin_id }) => {
-                // KA-39 & KA-54: Actually execute factory reset and report truthfully!
+                // KA-39 / KA-54 / KC-24: Erase KENC flash immediately, queue the encrypted
+                // `ADMIN_OK` reply (while `fault_mode` is still None so both the ACK and reply
+                // actually transmit!), then finalize RAM wipe + `FACTORY RESET` fault latch
+                // once the TX queue drains (or after a short 4 s deadline).
                 let erased = self.storage.factory_reset().is_ok();
-                if erased {
-                    self.storage_ok = false;
-                    self.fault_mode = Some("FACTORY RESET");
-                    self.set_headline("FACTORY RESET DONE");
-                    self.set_last_msg("Reboot to reprovision");
-                }
                 self.send_dm_reply_delayed(
                     admin_id,
                     if erased {
@@ -6715,13 +6875,26 @@ impl<
                     } else {
                         "ADMIN_ERR factory_reset_failed"
                     },
-                    now.saturating_add(1_600),
+                    now.saturating_add(400),
                     now,
                 );
+                if erased {
+                    self.storage_ok = false;
+                    self.pending_factory_reset_halt_ms = Some(now.saturating_add(4_000));
+                    self.set_headline("FACTORY RESETTING");
+                    self.set_last_msg("Sending admin ack");
+                }
+                #[cfg(feature = "debug-plaintext-cli")]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL ADMIN_EXEC] from={} op=FactoryReset erased={}",
                     src_str,
+                    erased
+                );
+                #[cfg(not(feature = "debug-plaintext-cli"))]
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL ADMIN_EXEC] op=FactoryReset erased={}",
                     erased
                 );
             }
@@ -6740,22 +6913,35 @@ impl<
                     now,
                 );
                 self.set_headline("OTA UNIMPLEMENTED");
+                #[cfg(feature = "debug-plaintext-cli")]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL ADMIN_EXEC] from={} op=StageOta unimplemented ver={}",
                     src_str,
                     manifest.firmware_version
                 );
+                #[cfg(not(feature = "debug-plaintext-cli"))]
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL ADMIN_EXEC] op=StageOta unimplemented"
+                );
             }
             Err(e) => {
                 self.set_headline("ADMIN DENIED");
                 self.set_last_msg(src_str);
+                #[cfg(feature = "debug-plaintext-cli")]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL ADMIN_DENY] from={} err={:?} hops={}",
                     src_str,
                     e,
                     hops_taken
+                );
+                #[cfg(not(feature = "debug-plaintext-cli"))]
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL ADMIN_DENY] err={:?}",
+                    e
                 );
             }
         }

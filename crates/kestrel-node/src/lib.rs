@@ -1400,6 +1400,12 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         self.bridge_uplink_enabled = enabled;
     }
 
+    /// Return whether opaque bridge uplink evaluation is currently enabled.
+    #[must_use]
+    pub const fn bridge_uplink_enabled(&self) -> bool {
+        self.bridge_uplink_enabled
+    }
+
     /// Borrow the 70/30 hourly duty-cycle tracker.
     #[must_use]
     pub const fn duty_cycle(&self) -> &DutyCycleTracker {
@@ -1615,14 +1621,14 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                     continue;
                 }
                 if !st.local_engaged && !st.exchanged_dm {
-                    if tier1_oldest.map_or(true, |(_, ts)| st.created_ms <= ts) {
+                    if tier1_oldest.is_none_or(|(_, ts)| st.created_ms <= ts) {
                         tier1_oldest = Some((i, st.created_ms));
                     }
-                    if tier1_newest.map_or(true, |(_, ts)| st.created_ms >= ts) {
+                    if tier1_newest.is_none_or(|(_, ts)| st.created_ms >= ts) {
                         tier1_newest = Some((i, st.created_ms));
                     }
                 } else if !st.local_engaged {
-                    if tier2_oldest.map_or(true, |(_, ts)| st.last_activity_ms <= ts) {
+                    if tier2_oldest.is_none_or(|(_, ts)| st.last_activity_ms <= ts) {
                         tier2_oldest = Some((i, st.last_activity_ms));
                     }
                 } else {
@@ -1630,7 +1636,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                         && now_ms.saturating_sub(st.last_activity_ms)
                             < RECENT_UNPINNED_SESSION_PROTECT_MS;
                     if (is_pinned || !recently_active)
-                        && tier3_oldest.map_or(true, |(_, ts)| st.last_activity_ms <= ts)
+                        && tier3_oldest.is_none_or(|(_, ts)| st.last_activity_ms <= ts)
                     {
                         tier3_oldest = Some((i, st.last_activity_ms));
                     }
@@ -1753,6 +1759,21 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             }
         }
         false
+    }
+
+    /// Wipe all active/pending DM sessions, reliable DM retries, and installed groups from RAM
+    /// (used after `FactoryReset`, `KC-24`).
+    pub fn clear_all_sessions(&mut self) {
+        for slot in &mut self.sessions {
+            if let Some(st) = slot {
+                let pid = st.peer_id;
+                self.reliable_dm.purge_peer(&pid);
+            }
+            *slot = None;
+        }
+        for grp in &mut self.groups {
+            *grp = None;
+        }
     }
 
     /// Returns `true` when the active DM session with `peer_id` should trigger a fresh X25519 DH
@@ -1993,9 +2014,11 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         .unwrap_or(500)
     }
 
-    fn check_local_tx_budget(&self, est_frame_len: usize) -> Result<u32, NodeError> {
+    fn check_local_tx_budget(&mut self, est_frame_len: usize) -> Result<u32, NodeError> {
         let airtime = self.estimate_airtime_ms(est_frame_len);
         if !self.duty_cycle.can_transmit(airtime, true) {
+            self.security_counters.duty_cycle_refusals =
+                self.security_counters.duty_cycle_refusals.saturating_add(1);
             return Err(NodeError::DutyCycleExceeded);
         }
         Ok(airtime)
@@ -2337,6 +2360,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         }
         // RFC-0004 §2.2 #4: per-source and global opaque relay limiters inside relay admission.
         if !self.opaque_limiter.allow(hdr.src_id, now_ms) {
+            self.security_counters.rate_limit_drops =
+                self.security_counters.rate_limit_drops.saturating_add(1);
             return (0, None);
         }
         if !self.relay_ring.evaluate_relay(raw, now_ms) {
@@ -2344,6 +2369,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         }
         let airtime = self.estimate_airtime_ms(raw.len());
         if !self.duty_cycle.can_transmit(airtime, false) {
+            self.security_counters.duty_cycle_refusals =
+                self.security_counters.duty_cycle_refusals.saturating_add(1);
             return (0, None);
         }
         let Some(dst) = relay_out.get_mut(..raw.len()) else {
@@ -2674,6 +2701,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                             self.reliable_dm.purge_peer(&hdr.src_id);
                             self.last_promoted_peer = Some(hdr.src_id);
                         }
+                        #[allow(clippy::single_match_else)]
                         match dec_res {
                             Some(Ok((_, pt_len))) => {
                                 let _ = self.commit_replay(hdr.src_id, hdr.epoch, hdr.seq);
@@ -2879,7 +2907,11 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                     }
                                 }
                             }
-                            _ => RxEvent::Dropped(DropReason::AuthFailed),
+                            _ => {
+                                self.security_counters.auth_failures =
+                                    self.security_counters.auth_failures.saturating_add(1);
+                                RxEvent::Dropped(DropReason::AuthFailed)
+                            }
                         }
                     } else {
                         RxEvent::Dropped(DropReason::UnknownContext)
@@ -2892,6 +2924,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 } else if self.check_replay(hdr.src_id, hdr.epoch, hdr.seq)
                     == ReplayVerdict::RejectReplay
                 {
+                    self.security_counters.replay_drops =
+                        self.security_counters.replay_drops.saturating_add(1);
                     RxEvent::Dropped(DropReason::Replay)
                 } else {
                     let found = self
@@ -2937,7 +2971,11 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                             }
                             RxEvent::AckVerified(v_ack)
                         }
-                        Some(Err(_)) => RxEvent::Dropped(DropReason::AuthFailed),
+                        Some(Err(_)) => {
+                            self.security_counters.auth_failures =
+                                self.security_counters.auth_failures.saturating_add(1);
+                            RxEvent::Dropped(DropReason::AuthFailed)
+                        }
                         None => RxEvent::Dropped(DropReason::UnknownContext),
                     }
                 }
@@ -2951,6 +2989,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                     if self.check_replay(hdr.src_id, hdr.epoch, hdr.seq)
                         == ReplayVerdict::RejectReplay
                     {
+                        self.security_counters.replay_drops =
+                            self.security_counters.replay_drops.saturating_add(1);
                         RxEvent::Dropped(DropReason::Replay)
                     } else {
                         let dec = self.groups.get_mut(idx).and_then(Option::as_mut).map(|g| {
@@ -3018,6 +3058,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             FrameType::LinkControl => {
                 if self.check_replay(hdr.src_id, hdr.epoch, hdr.seq) == ReplayVerdict::RejectReplay
                 {
+                    self.security_counters.replay_drops =
+                        self.security_counters.replay_drops.saturating_add(1);
                     RxEvent::Dropped(DropReason::Replay)
                 } else {
                     match verify_link_probe(raw, &self.keystore) {
@@ -3042,7 +3084,11 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                         Err(CryptoError::UnknownSenderIdentity) => {
                             RxEvent::Dropped(DropReason::UnknownContext)
                         }
-                        Err(_) => RxEvent::Dropped(DropReason::AuthFailed),
+                        Err(_) => {
+                            self.security_counters.auth_failures =
+                                self.security_counters.auth_failures.saturating_add(1);
+                            RxEvent::Dropped(DropReason::AuthFailed)
+                        }
                     }
                 }
             }

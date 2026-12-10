@@ -72,7 +72,8 @@ fuzz_target!(|data: &[u8]| {
     }
 
     let mut bridge: OpaqueBridge<16> = OpaqueBridge::new(2, 64, 1_000);
-    let mut ble_rx: BleChunkReassembler<512> = BleChunkReassembler::new();
+    let mut ble_rx = BleChunkReassembler::new();
+    let mut ble_out = [0u8; 512];
     let mut pt = [0u8; 512];
     let mut ack = [0u8; 255];
     let mut rel = [0u8; 255];
@@ -98,7 +99,7 @@ fuzz_target!(|data: &[u8]| {
         let _ = bridge.prepare_downlink(frame, tick, &mut dl);
         let _ = GatewayEnvelope::decode_cbor(frame);
         let _ = SenderKeyDist::decode_cbor(frame);
-        let _ = ble_rx.push_chunk(frame, tick);
+        let _ = ble_rx.push_chunk(frame, tick, &mut ble_out);
         tick = tick.saturating_add(25);
     }
 });

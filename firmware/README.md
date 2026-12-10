@@ -59,6 +59,9 @@ Uses standard stable Rust with `rustup target add thumbv7em-none-eabihf` and our
 cd firmware/nrf52840
 
 # LilyGO T-Echo v1 (200x200 SSD1681 E-Paper + L76K GPS + SX1262 + BLE 5.0)
+# Note (KC-42): If ESP-IDF / espup exported LIBCLANG_PATH pointing to an Xtensa libclang,
+# unset it first so bindgen for nrf-sdc/nrf-mpsl uses the host libclang (`tools/flash.sh` does this automatically).
+unset LIBCLANG_PATH
 cargo build --release --no-default-features --features techo
 objcopy -O binary target/thumbv7em-none-eabihf/release/kestrel-fw-nrf52840 /tmp/techo.bin
 python3 ../../tools/nrf52_dfu.py --port /dev/ttyACM* /tmp/techo.bin
