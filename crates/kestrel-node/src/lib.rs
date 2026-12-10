@@ -16,7 +16,7 @@ use kestrel_core::crypto::{
     verify_beacon, verify_link_probe, CryptoError, KeyStore, KeyStoreError, NodeIdentity,
 };
 use kestrel_core::group::{GroupChannel, GroupMode, SenderKeyDist, MAX_SENDER_KEY_DIST_CBOR_LEN};
-use kestrel_core::noise::{DmSession, VerifiedAck, SKIPPED_KEY_TTL_MS};
+use kestrel_core::noise::{DmSession, PendingDmSession, VerifiedAck, SKIPPED_KEY_TTL_MS};
 use kestrel_core::replay::{ReplayVerdict, ReplayWindow};
 use kestrel_core::routing::{
     compute_ack_hop_budget, csma_rebroadcast_window, lora_airtime_ms, should_emit_error_or_ack,
@@ -51,8 +51,11 @@ const MAX_GROUPS_BLOB_BYTES: usize = 3072;
 const REPLAY_TABLE_CAP: usize = 32;
 /// Idle unpinned DM session eviction TTL (1 hour, `KA-12`).
 const IDLE_UNPINNED_SESSION_TTL_MS: u64 = 3_600_000;
-/// Protection window for active unpinned DM sessions that have exchanged a real DM (`KC-01`).
+/// Protection window for active locally-engaged unpinned DM sessions (`KC-01`, `KC-44`).
 const RECENT_UNPINNED_SESSION_PROTECT_MS: u64 = 10 * 60 * 1000;
+/// Grace window (2 min) protecting a calmly-paired session before its first DM from being evicted
+/// by a rapid burst of throwaway stranger handshakes (`KC-49`).
+const NEW_SESSION_GRACE_MS: u64 = 120_000;
 /// Rolling window for brand-new unpinned identity admission and first-seen beacon relay (`KA-25`).
 const NEW_PEER_ADMISSION_WINDOW_MS: u64 = 10_000;
 const MAX_NEW_UNPINNED_PEERS_PER_WINDOW: u8 = 8;
@@ -314,8 +317,17 @@ impl RecentAckEntry {
 struct SessionSlot {
     peer_id: [u8; 8],
     active: DmSession,
+    /// Per-slot compact pending responder session (`KC-43`, `KA-11`, `KA-51`) — ~312 B, zero
+    /// cross-peer eviction, pinned peers immune.
+    pending: Option<(PendingDmSession, u64)>,
+    created_ms: u64,
     last_activity_ms: u64,
+    /// `true` only when the local node initiated the handshake, sent an outbound DM, or
+    /// allow-listed this peer in a shared group (`KC-44`).
+    local_engaged: bool,
     exchanged_dm: bool,
+    /// Peer's authenticated wire epoch from its most recent handshake (`KC-06`).
+    peer_hs_epoch: u16,
     unacked_failures: u8,
     decrypt_failures: u8,
 }
@@ -352,9 +364,6 @@ pub struct KestrelNode<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const 
     outbound: [OutboundEcho; 32],
     outbound_cursor: usize,
     sessions: [Option<SessionSlot>; MAX_SESSIONS],
-    /// Compact shared pool of unpromoted responder re-handshake sessions (`KA-11`, `KA-51`).
-    /// Keeping this separate from `SessionSlot` avoids doubling every DM slot's RAM footprint.
-    pending_sessions: [Option<([u8; 8], DmSession, u64)>; 2],
     groups: [Option<GroupChannel<MAX_PEERS>>; MAX_GROUPS],
     skd_watermarks: [SkdWatermark; MAX_PEERS],
     revoked_group_members: [Option<(usize, [u8; 8])>; MAX_PEERS],
@@ -409,7 +418,6 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             outbound: [OutboundEcho::empty(); 32],
             outbound_cursor: 0,
             sessions: [const { None }; MAX_SESSIONS],
-            pending_sessions: [const { None }; 2],
             groups: [const { None }; MAX_GROUPS],
             skd_watermarks: [SkdWatermark::empty(); MAX_PEERS],
             revoked_group_members: [None; MAX_PEERS],
@@ -519,10 +527,12 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             self.last_duty_tick_ms = Some(now_ms);
         }
 
-        // Expire skipped DM keys and reap idle unpinned sessions (`KA-09`, `KA-12`).
-        // KC-02: Do NOT drop a verified pending responder session on a short 120 s cliff; keep
-        // it available until promoted by a valid DM under it, replaced by a newer authenticated
-        // Msg1, or reaped alongside the idle unpinned slot after 1 hour.
+        // Expire skipped DM keys and reap idle unpinned sessions (`KA-09`, `KA-12`, `KC-48`).
+        // KC-02 / KC-48: Never drop a fresh pending responder session when the OLD active session
+        // hits the 1-hour idle TTL — promote the fresh pending session instead, and only reap the
+        // slot when BOTH active and pending are idle >= 1 hour.
+        let mut reaped_peers: [[u8; 8]; MAX_SESSIONS] = [[0u8; 8]; MAX_SESSIONS];
+        let mut reaped_len = 0usize;
         for slot in &mut self.sessions {
             let mut drop_slot = false;
             if let Some(st) = slot.as_mut() {
@@ -532,21 +542,38 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                     && st.last_activity_ms > 0
                     && now_ms.saturating_sub(st.last_activity_ms) >= IDLE_UNPINNED_SESSION_TTL_MS
                 {
-                    drop_slot = true;
+                    let fresh_pending = st.pending.as_ref().is_some_and(|(_, pts)| {
+                        *pts > 0 && now_ms.saturating_sub(*pts) < IDLE_UNPINNED_SESSION_TTL_MS
+                    });
+                    if fresh_pending {
+                        if let Some((pend, pts)) = st.pending.take() {
+                            st.active = pend.to_dm_session();
+                            st.created_ms = pts;
+                            st.last_activity_ms = pts;
+                            st.exchanged_dm = false;
+                            st.unacked_failures = 0;
+                            st.decrypt_failures = 0;
+                            if let Some(dst) = reaped_peers.get_mut(reaped_len) {
+                                *dst = st.peer_id;
+                                reaped_len += 1;
+                            }
+                        }
+                    } else {
+                        drop_slot = true;
+                    }
                 }
             }
             if drop_slot {
                 if let Some(st) = slot.take() {
-                    for p in &mut self.pending_sessions {
-                        if matches!(p, Some((pid, _, _)) if *pid == st.peer_id) {
-                            *p = None;
-                        }
+                    if let Some(dst) = reaped_peers.get_mut(reaped_len) {
+                        *dst = st.peer_id;
+                        reaped_len += 1;
                     }
                 }
             }
         }
-        for p in self.pending_sessions.iter_mut().flatten() {
-            p.1.expire_skipped_keys(now_ms, SKIPPED_KEY_TTL_MS);
+        for &pid in reaped_peers.get(..reaped_len).unwrap_or(&[]) {
+            self.reliable_dm.purge_peer(&pid);
         }
     }
 
@@ -1425,10 +1452,20 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
     /// Returns `true` when `peer_id` has an unpromoted pending responder DM session (`KC-06`).
     #[must_use]
     pub fn has_pending_dm_session(&self, peer_id: &[u8; 8]) -> bool {
-        self.pending_sessions
+        self.sessions
             .iter()
             .flatten()
-            .any(|(pid, _, _)| pid == peer_id)
+            .any(|st| &st.peer_id == peer_id && st.pending.is_some())
+    }
+
+    /// Record the peer's authenticated handshake epoch on its active session slot (`KC-06`).
+    pub fn set_peer_hs_epoch(&mut self, peer_id: &[u8; 8], peer_epoch: u16) {
+        for st in self.sessions.iter_mut().flatten() {
+            if &st.peer_id == peer_id {
+                st.peer_hs_epoch = peer_epoch;
+                return;
+            }
+        }
     }
 
     /// Take the peer ID whose pending responder DM session was just promoted to active (`KC-06`).
@@ -1468,26 +1505,35 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
     }
 
     /// Install an established `DmSession` at timestamp `now_ms`, protecting pinned peers and
-    /// capping unpinned stranger slots (`KA-12`).
+    /// locally-engaged sessions while preventing unsolicited stranger lockouts (`KA-12`, `KC-01`,
+    /// `KC-44`, `KC-49`).
+    #[allow(clippy::too_many_lines)]
     pub fn install_dm_session_at(
         &mut self,
         peer_id: [u8; 8],
         session: DmSession,
         now_ms: u64,
     ) -> Result<(), NodeError> {
+        let in_group = self
+            .groups
+            .iter()
+            .flatten()
+            .any(|g| g.is_member_allowed(peer_id));
+        let engaged = session.is_initiator() || in_group;
+
         for slot in &mut self.sessions {
             if let Some(st) = slot.as_mut() {
                 if st.peer_id == peer_id {
                     st.active = session;
+                    st.pending = None;
+                    st.created_ms = now_ms;
                     st.last_activity_ms = now_ms;
+                    st.local_engaged = engaged || st.local_engaged;
                     st.exchanged_dm = false;
                     st.unacked_failures = 0;
                     st.decrypt_failures = 0;
-                    for p in &mut self.pending_sessions {
-                        if matches!(p, Some((pid, _, _)) if *pid == peer_id) {
-                            *p = None;
-                        }
-                    }
+                    // KC-46: Purge stale queued DMs encrypted under the replaced session.
+                    self.reliable_dm.purge_peer(&peer_id);
                     return Ok(());
                 }
             }
@@ -1507,118 +1553,170 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                     *slot = Some(SessionSlot {
                         peer_id,
                         active: session,
+                        pending: None,
+                        created_ms: now_ms,
                         last_activity_ms: now_ms,
+                        local_engaged: engaged,
                         exchanged_dm: false,
+                        peer_hs_epoch: 0,
                         unacked_failures: 0,
                         decrypt_failures: 0,
                     });
+                    self.reliable_dm.purge_peer(&peer_id);
                     return Ok(());
                 }
             }
         }
 
-        // KC-01 / KA-12: Two-tier LRU eviction among unpinned sessions:
-        // Tier 1: Evict oldest unpinned handshake slot that has NEVER exchanged a real DM
-        //         (prevents 6 throwaway stranger handshakes from kicking out a live unpinned DM).
-        // Tier 2: Only if no unused stranger slot exists, evict oldest idle unpinned DM session
-        //         (never evicting a recently active `< 10 min` unpinned DM for another unpinned peer).
-        let mut tier1_victim: Option<(usize, u64)> = None;
-        let mut tier2_victim: Option<(usize, u64)> = None;
+        // KC-01 / KA-12 / KC-44 / KC-49: Three-tier unpinned eviction policy:
+        // - Tier 1: Unsolicited handshake-only strangers (`!local_engaged && !exchanged_dm`).
+        //   When the oldest Tier 1 slot is still within `NEW_SESSION_GRACE_MS` (2 min), evict the
+        //   newest Tier 1 slot so a sudden flood of stranger handshakes churns in the tail slot
+        //   without displacing a calmly-paired friend awaiting its first DM (`KC-49`).
+        // - Tier 2: Unsolicited inbound-only sessions (`!local_engaged && exchanged_dm`) — ALWAYS
+        //   evictable (oldest `last_activity_ms`), preventing 6 chatty strangers from ever locking
+        //   out honest unpinned newcomers (`KC-44`).
+        // - Tier 3: Locally-engaged sessions (`local_engaged`), protected for 10 min after last
+        //   activity (unless displaced by a pinned newcomer).
+        let mut tier1_oldest: Option<(usize, u64)> = None;
+        let mut tier1_newest: Option<(usize, u64)> = None;
+        let mut tier2_oldest: Option<(usize, u64)> = None;
+        let mut tier3_oldest: Option<(usize, u64)> = None;
         for (i, slot) in self.sessions.iter().enumerate() {
             if let Some(st) = slot {
                 let st_pinned = self.keystore.get(&st.peer_id).is_some_and(|r| r.pinned);
                 if st_pinned {
                     continue;
                 }
-                if st.exchanged_dm {
+                if !st.local_engaged && !st.exchanged_dm {
+                    if tier1_oldest.map_or(true, |(_, ts)| st.created_ms <= ts) {
+                        tier1_oldest = Some((i, st.created_ms));
+                    }
+                    if tier1_newest.map_or(true, |(_, ts)| st.created_ms >= ts) {
+                        tier1_newest = Some((i, st.created_ms));
+                    }
+                } else if !st.local_engaged {
+                    if tier2_oldest.map_or(true, |(_, ts)| st.last_activity_ms <= ts) {
+                        tier2_oldest = Some((i, st.last_activity_ms));
+                    }
+                } else {
                     let recently_active = st.last_activity_ms > 0
                         && now_ms.saturating_sub(st.last_activity_ms)
                             < RECENT_UNPINNED_SESSION_PROTECT_MS;
                     if (is_pinned || !recently_active)
-                        && tier2_victim.map_or(true, |(_, ts)| st.last_activity_ms <= ts)
+                        && tier3_oldest.map_or(true, |(_, ts)| st.last_activity_ms <= ts)
                     {
-                        tier2_victim = Some((i, st.last_activity_ms));
+                        tier3_oldest = Some((i, st.last_activity_ms));
                     }
-                } else if tier1_victim.map_or(true, |(_, ts)| st.last_activity_ms <= ts) {
-                    tier1_victim = Some((i, st.last_activity_ms));
                 }
             }
         }
-        let victim_idx = tier1_victim.or(tier2_victim).map(|(i, _)| i);
+        let tier1_victim = match (tier1_oldest, tier1_newest) {
+            (Some((oi, ots)), Some((ni, _))) => {
+                let in_grace =
+                    now_ms > 0 && ots > 0 && now_ms.saturating_sub(ots) < NEW_SESSION_GRACE_MS;
+                Some(if in_grace { ni } else { oi })
+            }
+            _ => None,
+        };
+        let victim_idx = tier1_victim
+            .or_else(|| tier2_oldest.map(|(i, _)| i))
+            .or_else(|| tier3_oldest.map(|(i, _)| i));
         if let Some(vi) = victim_idx {
+            let mut evicted_peer = None;
             if let Some(slot) = self.sessions.get_mut(vi) {
                 if let Some(old) = slot.as_ref() {
-                    for p in &mut self.pending_sessions {
-                        if matches!(p, Some((pid, _, _)) if *pid == old.peer_id) {
-                            *p = None;
-                        }
-                    }
+                    evicted_peer = Some(old.peer_id);
                 }
                 *slot = Some(SessionSlot {
                     peer_id,
                     active: session,
+                    pending: None,
+                    created_ms: now_ms,
                     last_activity_ms: now_ms,
+                    local_engaged: engaged,
                     exchanged_dm: false,
+                    peer_hs_epoch: 0,
                     unacked_failures: 0,
                     decrypt_failures: 0,
                 });
-                return Ok(());
             }
+            if let Some(ep) = evicted_peer {
+                self.reliable_dm.purge_peer(&ep);
+            }
+            self.reliable_dm.purge_peer(&peer_id);
+            return Ok(());
         }
         self.security_counters.table_full_drops =
             self.security_counters.table_full_drops.saturating_add(1);
         Err(NodeError::TableFull)
     }
 
+    /// Install a responder `DmSession` safely (`KA-11`, `KC-06`, `KC-43`):
+    /// - When no session exists for `peer_id`, installs directly as active (`Ok(true)`).
+    /// - When an active session already exists AND `peer_epoch > st.peer_hs_epoch` (authenticated
+    ///   strictly higher epoch proving the peer rebooted and wiped its RAM session), promotes
+    ///   immediately (`Ok(true)`) so responder DMs/SKDs use the new session without delay (`KC-06`).
+    /// - Otherwise (same epoch), stores in `st.pending` (`PendingDmSession`, per-slot, zero
+    ///   cross-peer eviction, `KC-43`) until the peer's first valid DM promotes it (`Ok(false)`).
+    pub fn install_responder_dm_session(
+        &mut self,
+        peer_id: [u8; 8],
+        peer_epoch: u16,
+        session: DmSession,
+        now_ms: u64,
+    ) -> Result<bool, NodeError> {
+        let existing_idx = self
+            .sessions
+            .iter()
+            .position(|slot| matches!(slot, Some(st) if st.peer_id == peer_id));
+        if let Some(idx) = existing_idx {
+            let mut promoted_existing = false;
+            if let Some(st) = self.sessions.get_mut(idx).and_then(Option::as_mut) {
+                if peer_epoch > 0 && st.peer_hs_epoch > 0 && peer_epoch > st.peer_hs_epoch {
+                    st.active = session;
+                    st.pending = None;
+                    st.created_ms = now_ms;
+                    st.last_activity_ms = now_ms;
+                    st.exchanged_dm = false;
+                    st.peer_hs_epoch = peer_epoch;
+                    st.unacked_failures = 0;
+                    st.decrypt_failures = 0;
+                    promoted_existing = true;
+                } else {
+                    st.pending = Some((PendingDmSession::from_dm_session(&session), now_ms));
+                }
+            }
+            if promoted_existing {
+                self.reliable_dm.purge_peer(&peer_id);
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        self.install_dm_session_at(peer_id, session, now_ms)?;
+        if peer_epoch > 0 {
+            self.set_peer_hs_epoch(&peer_id, peer_epoch);
+        }
+        Ok(true)
+    }
+
     /// Install a responder `DmSession` safely (`KA-11`): if an active session ALREADY exists for
-    /// `peer_id`, store the new session as **pending** and promote it ONLY when the first valid
-    /// `DM_DATA` decrypts under it (preventing a replayed/unconfirmed Msg1 from killing a live link).
+    /// `peer_id`, store the new session as **pending** in that peer's dedicated slot and promote
+    /// it ONLY when the first valid `DM_DATA` decrypts under it (`KC-43`).
     pub fn install_pending_dm_session(
         &mut self,
         peer_id: [u8; 8],
         session: DmSession,
         now_ms: u64,
     ) -> Result<(), NodeError> {
-        let has_active = self
-            .sessions
-            .iter()
-            .flatten()
-            .any(|st| st.peer_id == peer_id);
-        if has_active {
-            for p in &mut self.pending_sessions {
-                if matches!(p, Some((pid, _, _)) if *pid == peer_id) {
-                    *p = Some((peer_id, session, now_ms));
-                    return Ok(());
-                }
-            }
-            for p in &mut self.pending_sessions {
-                if p.is_none() {
-                    *p = Some((peer_id, session, now_ms));
-                    return Ok(());
-                }
-            }
-            // Evict oldest pending slot in the 2-slot shared pool.
-            let oldest_idx = self
-                .pending_sessions
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, p)| p.as_ref().map_or(0, |(_, _, ts)| *ts))
-                .map_or(0, |(i, _)| i);
-            if let Some(slot) = self.pending_sessions.get_mut(oldest_idx) {
-                *slot = Some((peer_id, session, now_ms));
-            }
-            return Ok(());
-        }
-        self.install_dm_session_at(peer_id, session, now_ms)
+        self.install_responder_dm_session(peer_id, 0, session, now_ms)
+            .map(|_| ())
     }
 
-    /// Remove an active/stale DM session for `peer_id` (for explicit re-pair / recovery, `KA-09`).
+    /// Remove an active/stale DM session for `peer_id` and purge queued reliable DMs for it
+    /// (`KA-09`, `KC-46`).
     pub fn remove_dm_session(&mut self, peer_id: &[u8; 8]) -> bool {
-        for p in &mut self.pending_sessions {
-            if matches!(p, Some((pid, _, _)) if pid == peer_id) {
-                *p = None;
-            }
-        }
+        self.reliable_dm.purge_peer(peer_id);
         for slot in &mut self.sessions {
             if let Some(st) = slot {
                 if &st.peer_id == peer_id {
@@ -1631,9 +1729,13 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
     }
 
     /// Returns `true` when the active DM session with `peer_id` should trigger a fresh X25519 DH
-    /// ratchet step (`KA-13`).
+    /// ratchet step (`KA-13`), deferred while any `want_ack` DM to `peer_id` is still in flight
+    /// (`KC-22`).
     #[must_use]
     pub fn dm_needs_dh_ratchet(&self, peer_id: &[u8; 8], now_ms: u64) -> bool {
+        if self.reliable_dm.has_pending_for(peer_id) {
+            return false;
+        }
         self.sessions
             .iter()
             .flatten()
@@ -1935,7 +2037,14 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         force_fallback_flood: bool,
         out: &mut [u8],
     ) -> Result<usize, NodeError> {
-        // Security (KST-15): check duty-cycle budget BEFORE advancing DM ratchet or seq!
+        // Security (KST-15): check duty-cycle budget & reliable queue capacity (`KC-45`) BEFORE
+        // advancing DM ratchet or seq so full-queue sends return an explicit error rather than
+        // dropping retry tracking silently!
+        if want_ack && now_ms > 0 && self.reliable_dm.is_full() {
+            self.security_counters.table_full_drops =
+                self.security_counters.table_full_drops.saturating_add(1);
+            return Err(NodeError::TableFull);
+        }
         let est_len = (26 + 36 + payload_cbor.len() + 16).min(LORA_MAX_FRAME_LEN);
         let _ = self.check_local_tx_budget(est_len)?;
         let seq = self.alloc_seq()?;
@@ -1966,6 +2075,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             )
             .map_err(NodeError::Crypto)?;
         st.exchanged_dm = true;
+        st.local_engaged = true;
         if now_ms > 0 {
             st.last_activity_ms = now_ms;
             if did_dh_step {
@@ -2447,9 +2557,9 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                         .iter()
                         .position(|s| matches!(s, Some(st) if st.peer_id == hdr.src_id));
                     if let Some(idx) = sess_idx {
-                        // KA-11 / KC-02: Try `active` session first; if it fails and a `pending`
-                        // responder session exists in `pending_sessions`, try `pending` and promote
-                        // ONLY on valid decrypt!
+                        // KA-11 / KC-02 / KC-43: Try `active` session first; if it fails and this
+                        // peer's dedicated per-slot `pending` responder session exists, try
+                        // promoting it ONLY on valid AEAD decrypt!
                         let mut promoted = false;
                         let dec_res = if let Some(st) =
                             self.sessions.get_mut(idx).and_then(Option::as_mut)
@@ -2467,33 +2577,20 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                     Some(Ok(ok))
                                 }
                                 Err(first_err) => {
-                                    let mut pend_res = None;
-                                    for pslot in &mut self.pending_sessions {
-                                        if matches!(pslot, Some((pid, _, _)) if *pid == hdr.src_id)
-                                        {
-                                            if let Some((pid, mut pend, p_ts)) = pslot.take() {
-                                                if let Ok(ok) = pend.decrypt_dm_at_with_mtu(
-                                                    raw,
-                                                    now_ms,
-                                                    max_frame_len,
-                                                    pt_out,
-                                                ) {
-                                                    st.active = pend;
-                                                    st.last_activity_ms = now_ms;
-                                                    st.exchanged_dm = true;
-                                                    st.unacked_failures = 0;
-                                                    st.decrypt_failures = 0;
-                                                    promoted = true;
-                                                    pend_res = Some(Ok(ok));
-                                                } else {
-                                                    *pslot = Some((pid, pend, p_ts));
-                                                }
-                                            }
-                                            break;
-                                        }
-                                    }
-                                    if let Some(ok) = pend_res {
-                                        Some(ok)
+                                    let pend_ok = st.pending.as_ref().and_then(|(pend, _)| {
+                                        pend.try_promote_on_dm(raw, now_ms, max_frame_len, pt_out)
+                                            .ok()
+                                    });
+                                    if let Some((new_active, p_hdr, p_len)) = pend_ok {
+                                        st.active = new_active;
+                                        st.pending = None;
+                                        st.created_ms = now_ms;
+                                        st.last_activity_ms = now_ms;
+                                        st.exchanged_dm = true;
+                                        st.unacked_failures = 0;
+                                        st.decrypt_failures = 0;
+                                        promoted = true;
+                                        Some(Ok((p_hdr, p_len)))
                                     } else {
                                         st.decrypt_failures = st.decrypt_failures.saturating_add(1);
                                         Some(Err(first_err))
@@ -2504,6 +2601,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                             None
                         };
                         if promoted {
+                            self.reliable_dm.purge_peer(&hdr.src_id);
                             self.last_promoted_peer = Some(hdr.src_id);
                         }
                         match dec_res {

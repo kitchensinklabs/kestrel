@@ -1217,7 +1217,36 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         }
     }
 
+    /// Returns `true` when all reliable DM queue slots are currently occupied (`KC-45`).
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.slots.iter().all(|s| s.used)
+    }
+
+    /// Returns `true` when at least one unacknowledged reliable DM for `peer_id` is in flight (`KC-22`).
+    #[must_use]
+    pub fn has_pending_for(&self, peer_id: &[u8; 8]) -> bool {
+        self.slots.iter().any(|s| s.used && &s.peer_id == peer_id)
+    }
+
+    /// Purge all pending reliable DMs addressed to `peer_id` (called on session teardown or
+    /// replacement so stale DMs from an old session never tear down a fresh one, `KC-46`).
+    pub fn purge_peer(&mut self, peer_id: &[u8; 8]) -> usize {
+        let mut purged = 0usize;
+        for slot in &mut self.slots {
+            if slot.used && &slot.peer_id == peer_id {
+                *slot = PendingReliableDm::empty();
+                purged += 1;
+            }
+        }
+        purged
+    }
+
     /// Track an outbound `want_ack` DM frame (attempt 1 already sent at `now_ms`).
+    ///
+    /// Security (`KC-45`, RFC-0004 §2.3): NEVER silently overwrite an unreported pending or
+    /// awaiting-exhaustion slot — returns `false` when full so the caller surfaces an explicit
+    /// error/counter and `poll_exhausted` always fires.
     pub fn track(
         &mut self,
         peer_id: [u8; 8],
@@ -1230,14 +1259,7 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         if frame.is_empty() || frame.len() > LORA_MAX_FRAME_LEN {
             return false;
         }
-        let target_idx = self.slots.iter().position(|s| !s.used).or_else(|| {
-            self.slots
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.used && s.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS)
-                .min_by_key(|(_, s)| s.next_retry_ms)
-                .map(|(i, _)| i)
-        });
+        let target_idx = self.slots.iter().position(|s| !s.used);
         if let Some(idx) = target_idx {
             if let Some(slot) = self.slots.get_mut(idx) {
                 slot.used = true;

@@ -3851,6 +3851,22 @@ impl<
             }
             e_priv.zeroize();
 
+            // KC-47: Simultaneous pairing tie-breaker. If both sides initiated Msg1 within one
+            // RTT, compare NodeIds deterministically:
+            // - `own_id > peer_id`: WE keep Initiator role and ignore the crossing Msg1.
+            // - `own_id < peer_id`: PEER wins Initiator role; drop our losing `pending_hs` and
+            //   proceed as Responder so both ends converge on the exact same session!
+            if let Some(ref p) = self.pending_hs {
+                if p.peer_id == peer.node_id && now.saturating_sub(p.initiated_ms) < 25_000 {
+                    let own_id = *self.node.identity().node_id();
+                    if own_id > peer.node_id {
+                        let _ = self.node.commit_peer_replay(hdr.src_id, hdr.epoch, hdr.seq);
+                        return;
+                    }
+                    self.pending_hs = None;
+                }
+            }
+
             // Build reply header BEFORE write_msg2_bound so reply `frame[6..26]` is authenticated too!
             let Ok(seq) = self.node.alloc_wire_seq() else {
                 return;
@@ -3891,45 +3907,52 @@ impl<
                 return;
             };
             let sas = session.sas_code();
-            // Security (`KA-11`, `KA-12`): install as pending if an active session already exists
-            // so an unconfirmed Msg1 never clobbers a working DM link, and surface TableFull!
-            if self
-                .node
-                .install_pending_dm_session(peer.node_id, session, now)
-                .is_err()
-            {
-                self.set_headline("DM TABLE FULL");
-                let _ = writeln!(
-                    ConsoleWriter(&mut self.console),
-                    "[KESTREL HS_ERR] session_table_full peer={}",
-                    src_str
-                );
-                return;
-            }
+            // Security (`KA-11`, `KA-12`, `KC-06`, `KC-43`): promote immediately if `hdr.epoch`
+            // strictly exceeds the active session's `peer_hs_epoch` (peer rebooted, RAM wiped);
+            // otherwise store in this peer's dedicated compact `pending` slot so an unconfirmed
+            // same-epoch Msg1 never clobbers a working DM link.
+            let installed_active =
+                match self
+                    .node
+                    .install_responder_dm_session(peer.node_id, hdr.epoch, session, now)
+                {
+                    Ok(active) => active,
+                    Err(_) => {
+                        self.set_headline("DM TABLE FULL");
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL HS_ERR] session_table_full peer={}",
+                            src_str
+                        );
+                        return;
+                    }
+                };
             // Commit per-peer monotonic `(epoch, seq)` into persisted replay table ONLY after
             // Msg1 AEAD authenticated and session installed (KST-08, KA-11).
             let _ = self.node.commit_peer_replay(hdr.src_id, hdr.epoch, hdr.seq);
-            let installed_as_pending = self.node.has_pending_dm_session(&peer.node_id);
-            self.last_sas = Some(sas);
-            self.set_headline("NOISE_IK LINK UP");
-            #[cfg(feature = "debug-plaintext-cli")]
-            let _ = writeln!(
-                ConsoleWriter(&mut self.console),
-                "[KESTREL DM_ESTABLISHED] peer={} role=responder sas={:06} hops={} rssi={} snr={:.2}",
-                src_str,
-                sas,
-                hops_taken,
-                rssi_dbm,
-                snr_db
-            );
-            #[cfg(not(feature = "debug-plaintext-cli"))]
-            let _ = writeln!(
-                ConsoleWriter(&mut self.console),
-                "[KESTREL DM_ESTABLISHED] role=responder hops={} rssi={} snr={:.2}",
-                hops_taken,
-                rssi_dbm,
-                snr_db
-            );
+            let installed_as_pending = !installed_active;
+            if installed_active {
+                self.last_sas = Some(sas);
+                self.set_headline("NOISE_IK LINK UP");
+                #[cfg(feature = "debug-plaintext-cli")]
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL DM_ESTABLISHED] peer={} role=responder sas={:06} hops={} rssi={} snr={:.2}",
+                    src_str,
+                    sas,
+                    hops_taken,
+                    rssi_dbm,
+                    snr_db
+                );
+                #[cfg(not(feature = "debug-plaintext-cli"))]
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL DM_ESTABLISHED] role=responder hops={} rssi={} snr={:.2}",
+                    hops_taken,
+                    rssi_dbm,
+                    snr_db
+                );
+            }
 
             let total = HEADER_LEN + 1 + m2_len;
             if let Some(s) = out.get_mut(HEADER_LEN) {
@@ -3987,6 +4010,7 @@ impl<
                         );
                         return;
                     }
+                    self.node.set_peer_hs_epoch(&hdr.src_id, hdr.epoch);
                     self.last_sas = Some(sas);
                     self.set_headline("NOISE_IK LINK UP");
                     #[cfg(feature = "debug-plaintext-cli")]

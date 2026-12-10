@@ -1467,3 +1467,276 @@ fn ka51_kc19_node_ram_footprint_within_rfc0001_budget() {
         "KestrelNode<64,16,4> = {extended} B exceeds 88 KiB extended router budget"
     );
 }
+
+/// KC-43, KC-48, KC-06: Per-slot compact `PendingDmSession` eliminates cross-peer pending
+/// eviction, idle reaper preserves fresh pending sessions, and reboot-epoch Msg1 promotes at once.
+#[test]
+fn kc43_kc48_kc06_per_slot_pending_reaper_and_reboot_promotion() {
+    let b_id = make_id("kc43-b");
+    let a_id = make_id("kc43-a");
+    let mut b = mk_node("kc43-b", NodeRole::Client);
+    pin(&mut b, &a_id);
+    let (_sa1, sb1) = handshake(&a_id, &b_id, "kc43-1");
+    b.install_responder_dm_session(*a_id.node_id(), 1, sb1, 1_000)
+        .unwrap();
+
+    // Friend A re-handshakes at same epoch -> stored in A's dedicated per-slot `pending`.
+    let (mut sa2, sb2) = handshake(&a_id, &b_id, "kc43-2");
+    assert!(
+        !b.install_responder_dm_session(*a_id.node_id(), 1, sb2, 2_000)
+            .unwrap(),
+        "same-epoch Msg1 must stay pending"
+    );
+    assert!(b.has_pending_dm_session(a_id.node_id()));
+
+    // Four other peers open sessions AND each sends a re-handshake Msg1 (`KC-43`).
+    for i in 0..4u8 {
+        let p_id = make_id(&format!("kc43-p{i}"));
+        let (_, pb1) = handshake(&p_id, &b_id, &format!("kc43-p{i}-1"));
+        b.install_responder_dm_session(*p_id.node_id(), 1, pb1, 3_000 + u64::from(i) * 100)
+            .unwrap();
+        let (_, pb2) = handshake(&p_id, &b_id, &format!("kc43-p{i}-2"));
+        b.install_responder_dm_session(*p_id.node_id(), 1, pb2, 4_000 + u64::from(i) * 100)
+            .unwrap();
+    }
+    assert!(
+        b.has_pending_dm_session(a_id.node_id()),
+        "KC-43: other peers' Msg1s must NEVER evict friend A's dedicated pending session"
+    );
+    let mut dm = [0u8; 255];
+    let n = sa2
+        .encrypt_dm(1, 10, &text_cbor("hi"), 3, true, false, None, &mut dm)
+        .unwrap();
+    assert!(matches!(
+        rx(&mut b, &dm[..n], 5_000).event,
+        RxEvent::DmDelivered { .. }
+    ));
+
+    // KC-06: Peer A reboots (epoch 2 > peer_hs_epoch 1) -> promotes IMMEDIATELY!
+    let (_sa3, sb3) = handshake(&a_id, &b_id, "kc43-3");
+    assert!(
+        b.install_responder_dm_session(*a_id.node_id(), 2, sb3, 6_000)
+            .unwrap(),
+        "KC-06: strictly higher peer epoch must promote immediately so responder DMs/SKDs use new session"
+    );
+    assert!(!b.has_pending_dm_session(a_id.node_id()));
+
+    // KC-48: Unpinned old session idle 50 min, re-paired at 50 min, then ticked at 65 min
+    // (> 1 h since old session, only 15 min since pending) -> pending MUST be promoted, not reaped!
+    let c_id = make_id("kc48-c");
+    let (_, cb1) = handshake(&c_id, &b_id, "kc48-1");
+    b.install_responder_dm_session(*c_id.node_id(), 1, cb1, 10_000)
+        .unwrap();
+    let (mut ca2, cb2) = handshake(&c_id, &b_id, "kc48-2");
+    b.install_responder_dm_session(*c_id.node_id(), 1, cb2, 10_000 + 50 * 60_000)
+        .unwrap();
+    b.tick(10_000 + 65 * 60_000);
+    assert!(
+        b.has_dm_session(c_id.node_id()),
+        "KC-48: idle reaper must promote fresh pending session instead of deleting it"
+    );
+    let n2 = ca2
+        .encrypt_dm(
+            1,
+            20,
+            &text_cbor("after-reap"),
+            3,
+            true,
+            false,
+            None,
+            &mut dm,
+        )
+        .unwrap();
+    assert!(matches!(
+        rx(&mut b, &dm[..n2], 10_000 + 65 * 60_000 + 1_000).event,
+        RxEvent::DmDelivered { .. }
+    ));
+}
+
+/// KC-44 & KC-49: Six unsolicited chatty strangers cannot lock out unpinned newcomers, and a
+/// calmly-paired friend within the 2-minute fresh-pair grace survives a rapid stranger burst.
+#[test]
+fn kc44_kc49_session_table_prevents_stranger_lockout_and_fresh_pair_eviction() {
+    let b_id = make_id("kc44-b");
+    let mut b = mk_node("kc44-b", NodeRole::Client);
+
+    // KC-49: Friend paired at t=1 s, no DM yet; 8 strangers burst at t=31..45 s -> friend survives!
+    let f_id = make_id("kc49-friend");
+    let (mut fa, fb) = handshake(&f_id, &b_id, "kc49-f");
+    b.install_dm_session_at(*f_id.node_id(), fb, 1_000).unwrap();
+    for i in 0..8u64 {
+        let s_id = make_id(&format!("kc49-s{i}"));
+        let (_, sb) = handshake(&s_id, &b_id, &format!("kc49-s{i}"));
+        let _ = b.install_dm_session_at(*s_id.node_id(), sb, 31_000 + i * 2_000);
+    }
+    assert!(
+        b.has_dm_session(f_id.node_id()),
+        "KC-49: calmly-paired friend must survive burst of throwaway stranger handshakes"
+    );
+    let mut dm = [0u8; 255];
+    let n = fa
+        .encrypt_dm(1, 1, &text_cbor("first"), 3, true, false, None, &mut dm)
+        .unwrap();
+    assert!(matches!(
+        rx(&mut b, &dm[..n], 60_000).event,
+        RxEvent::DmDelivered { .. }
+    ));
+
+    // KC-44: 6 unsolicited strangers pair & each send 1 inbound DM every 9 min -> 14 unpinned
+    // newcomers MUST STILL be accepted (zero lockout!).
+    let mut b2 = mk_node("kc44-b2", NodeRole::Client);
+    let b2_full = make_id("kc44-b2");
+    let mut strangers = Vec::new();
+    for i in 0..6u64 {
+        let s_id = make_id(&format!("kc44-s{i}"));
+        let (mut sa, sb) = handshake(&s_id, &b2_full, &format!("kc44-s{i}"));
+        b2.install_dm_session_at(*s_id.node_id(), sb, 1_000 + i * 1_000)
+            .unwrap();
+        let n = sa
+            .encrypt_dm(1, 1, &text_cbor("warm"), 3, false, false, None, &mut dm)
+            .unwrap();
+        assert!(matches!(
+            rx(&mut b2, &dm[..n], 2_000 + i * 1_000).event,
+            RxEvent::DmDelivered { .. }
+        ));
+        strangers.push((s_id, sa, 2u32));
+    }
+    let mut t = 100_000u64;
+    for r in 0..14u64 {
+        t += 9 * 60_000;
+        for (sid, sa, seq) in &mut strangers {
+            if b2.has_dm_session(sid.node_id()) {
+                let n = sa
+                    .encrypt_dm(1, *seq, &text_cbor("ping"), 3, false, false, None, &mut dm)
+                    .unwrap();
+                *seq += 1;
+                let _ = rx(&mut b2, &dm[..n], t);
+            }
+        }
+        let n_id = make_id(&format!("kc44-new-{r}"));
+        let (_, nb) = handshake(&n_id, &b2_full, &format!("kc44-new-{r}"));
+        assert!(
+            b2.install_dm_session_at(*n_id.node_id(), nb, t + 1_000)
+                .is_ok(),
+            "KC-44: unpinned newcomer #{r} must not be locked out by unsolicited strangers"
+        );
+    }
+}
+
+/// KC-45, KC-46, KC-21, KC-22: Reliable queue rejects when full without dropping exhaustion
+/// tracking, session removal purges stale DMs, crossing DH step survives early ACK, and DH
+/// ratchet defers while a `want_ack` DM is in flight.
+#[test]
+fn kc45_kc46_kc21_kc22_reliable_queue_purge_and_dh_ratchet_safety() {
+    let a_id = make_id("kc45-a");
+    let b_id = make_id("kc45-b");
+    let mut a = mk_node("kc45-a", NodeRole::Client);
+    let mut b = mk_node("kc45-b", NodeRole::Client);
+    pin(&mut a, &b_id);
+    pin(&mut b, &a_id);
+    let (sa, sb) = handshake(&a_id, &b_id, "kc45");
+    a.install_dm_session_at(*b_id.node_id(), sa, 1_000).unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb, 1_000).unwrap();
+
+    // KC-22: While a want_ack DM is in flight, `dm_needs_dh_ratchet` stays `false` even after 32 sends.
+    let mut f = [0u8; 255];
+    let n1 = a
+        .send_dm_directed(
+            *b_id.node_id(),
+            &text_cbor("m1"),
+            3,
+            true,
+            false,
+            None,
+            2_000,
+            false,
+            &mut f,
+        )
+        .unwrap();
+    let _ = n1;
+    assert!(!a.dm_needs_dh_ratchet(b_id.node_id(), 2_500));
+
+    // KC-45: Fill all 8 slots of reliable DM queue -> 9th returns TableFull instead of overwriting!
+    for i in 2..=8u8 {
+        assert!(a
+            .send_dm_directed(
+                *b_id.node_id(),
+                &text_cbor(&format!("m{i}")),
+                3,
+                true,
+                false,
+                None,
+                2_000 + u64::from(i) * 1_000,
+                false,
+                &mut f,
+            )
+            .is_ok());
+    }
+    assert!(
+        matches!(
+            a.send_dm_directed(
+                *b_id.node_id(),
+                &text_cbor("m9"),
+                3,
+                true,
+                false,
+                None,
+                12_000,
+                false,
+                &mut f,
+            ),
+            Err(NodeError::TableFull)
+        ),
+        "KC-45: full reliable queue must return Err(TableFull) rather than silently stealing slots"
+    );
+
+    // KC-46: Removing/replacing session purges all queued DMs for that peer so zero stale
+    // exhaustions fire against a fresh session!
+    assert!(a.remove_dm_session(b_id.node_id()));
+    assert_eq!(a.poll_reliable_dm_exhausted(500_000), None);
+
+    // KC-21: Crossing DH steps — ACK arriving at A before B's delayed crossing step MUST NOT
+    // kill A's ability to decrypt B's crossing step!
+    let (mut s_a, mut s_b) = handshake(&a_id, &b_id, "kc21");
+    let mut fa = [0u8; 255];
+    let mut fb = [0u8; 255];
+    let mut ack = [0u8; 128];
+    let mut pt = [0u8; 255];
+    // Both A and B step simultaneously before hearing each other.
+    let na = s_a
+        .encrypt_dm(
+            1,
+            1,
+            &text_cbor("a-step"),
+            3,
+            true,
+            false,
+            Some([0x31; 32]),
+            &mut fa,
+        )
+        .unwrap();
+    let nb = s_b
+        .encrypt_dm(
+            1,
+            1,
+            &text_cbor("b-step"),
+            3,
+            true,
+            false,
+            Some([0x41; 32]),
+            &mut fb,
+        )
+        .unwrap();
+    // B receives A's step (crossing!) and immediately sends ACK for A's step.
+    assert!(s_b.decrypt_dm(&fa[..na], &mut pt).is_ok());
+    let ack_len = s_b
+        .build_ack_receipt(1, 2, 1, 1, 0, 0, 3, &mut ack)
+        .unwrap();
+    // A receives B's ACK *BEFORE* B's delayed crossing step arrives!
+    assert!(s_a.verify_ack_receipt(&ack[..ack_len]).is_ok());
+    // Now B's delayed crossing step finally arrives at A -> MUST decrypt cleanly (`KC-21`)!
+    assert!(
+        s_a.decrypt_dm(&fb[..nb], &mut pt).is_ok(),
+        "KC-21: early ACK must not wipe prev_dh_priv/prev_root_key before crossing step arrives"
+    );
+}

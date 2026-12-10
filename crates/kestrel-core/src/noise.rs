@@ -660,6 +660,115 @@ pub struct VerifiedAck {
     pub hops_observed: u8,
 }
 
+/// Compact unpromoted responder DM session (`KC-43`, `KA-11`, `KA-51`).
+///
+/// A freshly negotiated pending responder session has decrypted zero messages and therefore
+/// requires none of `DmSession`'s 32-entry `skipped` key ring (~1.5 KiB). Keeping this ~312 B
+/// state directly inside every `SessionSlot` eliminates cross-peer eviction while staying well
+/// under the 32 KiB node RAM budget.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct PendingDmSession {
+    #[zeroize(skip)]
+    local_node_id: [u8; 8],
+    #[zeroize(skip)]
+    remote_node_id: [u8; 8],
+    #[zeroize(skip)]
+    is_initiator: bool,
+    root_key: [u8; 32],
+    ck_send: [u8; 32],
+    ck_recv: [u8; 32],
+    ack_key_send: [u8; 32],
+    ack_key_recv: [u8; 32],
+    #[zeroize(skip)]
+    sas_code: u32,
+    #[zeroize(skip)]
+    handshake_hash: [u8; 32],
+    dh_priv: [u8; 32],
+    #[zeroize(skip)]
+    dh_pub: [u8; 32],
+    #[zeroize(skip)]
+    peer_dh_pub: [u8; 32],
+}
+
+impl PendingDmSession {
+    /// Compress a brand-new `DmSession` (zero skipped keys) into a compact pending slot.
+    #[must_use]
+    pub const fn from_dm_session(sess: &DmSession) -> Self {
+        Self {
+            local_node_id: sess.local_node_id,
+            remote_node_id: sess.remote_node_id,
+            is_initiator: sess.is_initiator,
+            root_key: sess.root_key,
+            ck_send: sess.ck_send,
+            ck_recv: sess.ck_recv,
+            ack_key_send: sess.ack_key_send,
+            ack_key_recv: sess.ack_key_recv,
+            sas_code: sess.sas_code,
+            handshake_hash: sess.handshake_hash,
+            dh_priv: sess.dh_priv,
+            dh_pub: sess.dh_pub,
+            peer_dh_pub: sess.peer_dh_pub,
+        }
+    }
+
+    /// 6-digit Short Authentication String (`000000..=999999`) for this pending session.
+    #[must_use]
+    pub const fn sas_code(&self) -> u32 {
+        self.sas_code
+    }
+
+    /// Materialize a full `DmSession` from this compact pending session without mutating `self`.
+    #[must_use]
+    pub fn to_dm_session(&self) -> DmSession {
+        DmSession {
+            local_node_id: self.local_node_id,
+            remote_node_id: self.remote_node_id,
+            is_initiator: self.is_initiator,
+            root_key: self.root_key,
+            ck_send: self.ck_send,
+            ck_recv: self.ck_recv,
+            ack_key_send: self.ack_key_send,
+            ack_key_recv: self.ack_key_recv,
+            sas_code: self.sas_code,
+            handshake_hash: self.handshake_hash,
+            dh_priv: self.dh_priv,
+            dh_pub: self.dh_pub,
+            peer_dh_pub: self.peer_dh_pub,
+            has_prev_dh: false,
+            prev_dh_priv: [0u8; 32],
+            prev_root_key: [0u8; 32],
+            prev_dh_sends: 0,
+            has_ratcheted: false,
+            dh_send_acked: true,
+            dh_step_epoch: 0,
+            dh_step_seq: 0,
+            last_ack_tx: None,
+            dh_gen_send: 0,
+            dh_gen_recv: 0,
+            send_step: 0,
+            recv_step: 0,
+            last_dh_step_ms: 0,
+            peer_stepped_since_send: false,
+            skipped: [SkippedKey::empty(); MAX_SKIPPED_KEYS],
+            skipped_len: 0,
+        }
+    }
+
+    /// Attempt to decrypt an inbound `DM_DATA` frame under this pending session; returns the
+    /// promoted `DmSession` ONLY if AEAD authentication succeeds.
+    pub fn try_promote_on_dm(
+        &self,
+        frame: &[u8],
+        now_ms: u64,
+        max_frame_len: usize,
+        pt_out: &mut [u8],
+    ) -> Result<(DmSession, FrameHeader, usize), CryptoError> {
+        let mut cand = self.to_dm_session();
+        let (hdr, pt_len) = cand.decrypt_dm_at_with_mtu(frame, now_ms, max_frame_len, pt_out)?;
+        Ok((cand, hdr, pt_len))
+    }
+}
+
 /// Forward-secret ratcheted DM session with separated `ACK_RECEIPT` keys.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -724,6 +833,12 @@ impl DmSession {
         self.sas_code
     }
 
+    /// `true` when the local node initiated this `Noise_IK` handshake.
+    #[must_use]
+    pub const fn is_initiator(&self) -> bool {
+        self.is_initiator
+    }
+
     /// 32-byte final Noise handshake hash `h`.
     #[must_use]
     pub const fn handshake_hash(&self) -> &[u8; 32] {
@@ -733,7 +848,7 @@ impl DmSession {
     /// Returns `true` when this session should perform a fresh X25519 DH ratchet step (`KA-13`).
     #[must_use]
     pub fn needs_dh_ratchet(&self, now_ms: u64) -> bool {
-        if !self.dh_send_acked {
+        if !self.dh_send_acked || self.has_prev_dh {
             return false;
         }
         self.peer_stepped_since_send
@@ -1059,7 +1174,7 @@ impl DmSession {
         } else if self.has_prev_dh {
             // Bound retention of prev_dh_priv/prev_root_key during unidirectional bursts (KST-16).
             self.prev_dh_sends = self.prev_dh_sends.saturating_add(1);
-            if self.prev_dh_sends >= 8 {
+            if self.prev_dh_sends >= 16 {
                 self.prev_dh_priv.zeroize();
                 self.prev_root_key.zeroize();
                 self.has_prev_dh = false;
@@ -1433,13 +1548,11 @@ impl DmSession {
             let acked_current = acked_epoch > self.dh_step_epoch
                 || (acked_epoch == self.dh_step_epoch && acked_seq >= self.dh_step_seq);
             if acked_current {
+                // KC-21: Mark our outbound DH pubkey acknowledged so subsequent frames stop
+                // repeating the 32-byte DH key, but keep `prev_dh_priv`/`prev_root_key` intact
+                // until a crossing or next-gen peer DM arrives (or unidirectional bound expires)
+                // so a delayed crossing DH step that arrives after this ACK still reconciles!
                 self.dh_send_acked = true;
-                if self.has_prev_dh {
-                    self.prev_dh_priv.zeroize();
-                    self.prev_root_key.zeroize();
-                    self.has_prev_dh = false;
-                    self.prev_dh_sends = 0;
-                }
             }
         }
         Ok(VerifiedAck {

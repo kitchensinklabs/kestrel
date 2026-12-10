@@ -1557,3 +1557,141 @@ fn kc61_kc62_kc64_kc66_kc35_guards_and_companion_honesty() {
         "KC-62: unknown region byte in region.bin must boot into STORAGE FAULT"
     );
 }
+
+/// KC-47 & KC-19: Simultaneous pairing converges deterministically on one session with zero
+/// AuthFailed drops, and full-engine RAM footprint is verified against RFC-0001.
+#[test]
+fn kc47_kc19_simultaneous_pairing_and_engine_ram_budget() {
+    type BoardApp = BenchApp<
+        Bus,
+        Console,
+        Rng,
+        Clock,
+        Led,
+        NoopDisplay,
+        ResilientFlashStorage<DummyFlash, Rng>,
+    >;
+    struct DummyFlash;
+    impl RawFlash for DummyFlash {
+        fn read(&mut self, _: u32, _: &mut [u8]) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn erase_sector(&mut self, _: u32) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn write(&mut self, _: u32, _: &[u8]) -> Result<(), StorageError> {
+            Ok(())
+        }
+    }
+    let full_engine_bytes = core::mem::size_of::<BoardApp>();
+    eprintln!("Full BoardApp (BenchApp + ResilientFlashStorage) = {full_engine_bytes} B");
+    assert!(
+        full_engine_bytes <= 72 * 1024,
+        "Full BoardApp = {full_engine_bytes} B exceeds 72 KiB RFC-0001 engine budget"
+    );
+
+    // KC-47: Simultaneous pairing on both ends — A and B both initiate Msg1 before either receives
+    // the other's Msg1! Deterministic NodeId tie-breaker must converge both onto ONE session.
+    let mut a = rig("NODE-A", NodeRole::Client);
+    let mut b = rig("NODE-B", NodeRole::Client);
+    // Exchange beacons so both know each other's keys.
+    a.app.trigger_beacon();
+    b.app.trigger_beacon();
+    for _ in 0..10 {
+        a.sh.now.set(a.sh.now.get() + 200);
+        b.sh.now.set(b.sh.now.get() + 200);
+        a.app.poll();
+        b.app.poll();
+        for f in a.take_tx() {
+            b.rf_rx(&f);
+        }
+        for f in b.take_tx() {
+            a.rf_rx(&f);
+        }
+    }
+    let a_id_hex = format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        a.app.node_id()[0],
+        a.app.node_id()[1],
+        a.app.node_id()[2],
+        a.app.node_id()[3],
+        a.app.node_id()[4],
+        a.app.node_id()[5],
+        a.app.node_id()[6],
+        a.app.node_id()[7],
+    );
+    let b_id_hex = format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b.app.node_id()[0],
+        b.app.node_id()[1],
+        b.app.node_id()[2],
+        b.app.node_id()[3],
+        b.app.node_id()[4],
+        b.app.node_id()[5],
+        b.app.node_id()[6],
+        b.app.node_id()[7],
+    );
+    let mut sa = pair_companion(&mut a, 0x31);
+    let mut sb = pair_companion(&mut b, 0x32);
+    // Both initiate DM handshake simultaneously before either Msg1 is delivered!
+    let p_a = companion_cmd(&mut a, &mut sa, &format!("dm_init {b_id_hex}"));
+    let p_b = companion_cmd(&mut b, &mut sb, &format!("dm_init {a_id_hex}"));
+    assert!(p_a.contains("ok"), "got: {p_a}");
+    assert!(p_b.contains("ok"), "got: {p_b}");
+    a.sh.now.set(a.sh.now.get() + 100);
+    b.sh.now.set(b.sh.now.get() + 100);
+    a.app.poll();
+    b.app.poll();
+    let msg1_from_a = a.take_tx();
+    let msg1_from_b = b.take_tx();
+    assert!(!msg1_from_a.is_empty() && !msg1_from_b.is_empty());
+    // Cross-deliver both Msg1 frames!
+    for f in &msg1_from_a {
+        b.rf_rx(f);
+    }
+    for f in &msg1_from_b {
+        a.rf_rx(f);
+    }
+    // Pump Msg2 back and forth.
+    for _ in 0..15 {
+        a.sh.now.set(a.sh.now.get() + 200);
+        b.sh.now.set(b.sh.now.get() + 200);
+        a.app.poll();
+        b.app.poll();
+        for f in a.take_tx() {
+            b.rf_rx(&f);
+        }
+        for f in b.take_tx() {
+            a.rf_rx(&f);
+        }
+    }
+    a.clear_out();
+    b.clear_out();
+    // Now BOTH directions must decrypt cleanly on the very first DM with zero AuthFailed!
+    let ra = companion_cmd(&mut a, &mut sa, &format!("dm {b_id_hex} hello-from-a"));
+    assert!(ra.contains("ok dm_queued"), "got: {ra}");
+    let rb = companion_cmd(&mut b, &mut sb, &format!("dm {a_id_hex} hello-from-b"));
+    assert!(rb.contains("ok dm_queued"), "got: {rb}");
+    for _ in 0..15 {
+        a.sh.now.set(a.sh.now.get() + 200);
+        b.sh.now.set(b.sh.now.get() + 200);
+        a.app.poll();
+        b.app.poll();
+        for f in a.take_tx() {
+            b.rf_rx(&f);
+        }
+        for f in b.take_tx() {
+            a.rf_rx(&f);
+        }
+    }
+    assert!(
+        b.out().contains("DM_RX") && !b.out().contains("AuthFailed"),
+        "KC-47: A->B DM must deliver with zero AuthFailed, B out: {}",
+        b.out()
+    );
+    assert!(
+        a.out().contains("DM_RX") && !a.out().contains("AuthFailed"),
+        "KC-47: B->A DM must deliver with zero AuthFailed, A out: {}",
+        a.out()
+    );
+}
