@@ -1695,3 +1695,260 @@ fn kc47_kc19_simultaneous_pairing_and_engine_ram_budget() {
         a.out()
     );
 }
+
+/// KC-53 + KC-54 + KC-09 + KC-60: Ordinary group traffic stays <= 4/h (Nor100k) and <= 11/24h
+/// (Nvmc10k), rotated SKD persists immediately even right after ordinary group chat (`KC-54`),
+/// `group_add` persists `peers.bin` immediately for first reboot (`KC-09`), and duplicate SKD
+/// never emits `DM_RX` or `<utf8>` (`KC-60`).
+#[cfg(not(feature = "insecure-bench-group"))]
+#[test]
+fn kc53_kc54_kc09_kc60_flash_budget_skd_persistence_and_first_reboot() {
+    let store_a = Rc::new(RefCell::new(StoreState::default()));
+    let store_b = Rc::new(RefCell::new(StoreState::default()));
+    let mut a = rig_with("KC53-A", NodeRole::Client, RngMode::Good, store_a, false);
+    let mut b = rig_with(
+        "KC53-B",
+        NodeRole::Client,
+        RngMode::Good,
+        store_b.clone(),
+        false,
+    );
+    // Exchange beacons so both know each other.
+    a.app.trigger_beacon();
+    b.app.trigger_beacon();
+    for _ in 0..8 {
+        a.sh.now.set(a.sh.now.get() + 200);
+        b.sh.now.set(b.sh.now.get() + 200);
+        a.app.poll();
+        b.app.poll();
+        for f in a.take_tx() {
+            b.rf_rx(&f);
+        }
+        for f in b.take_tx() {
+            a.rf_rx(&f);
+        }
+    }
+
+    let a_id = a.app.node_id();
+    let b_id = b.app.node_id();
+    let a_hex = format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        a_id[0], a_id[1], a_id[2], a_id[3], a_id[4], a_id[5], a_id[6], a_id[7]
+    );
+    let b_hex = format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b_id[0], b_id[1], b_id[2], b_id[3], b_id[4], b_id[5], b_id[6], b_id[7]
+    );
+
+    let mut sa = pair_companion(&mut a, 0x61);
+    let mut sb = pair_companion(&mut b, 0x62);
+    // Establish DM session A <-> B.
+    let _ = companion_cmd(&mut a, &mut sa, &format!("dm_init {b_hex}"));
+    for _ in 0..12 {
+        a.sh.now.set(a.sh.now.get() + 250);
+        b.sh.now.set(b.sh.now.get() + 250);
+        a.app.poll();
+        b.app.poll();
+        for f in a.take_tx() {
+            b.rf_rx(&f);
+        }
+        for f in b.take_tx() {
+            a.rf_rx(&f);
+        }
+    }
+
+    // Create Mode A group on A, join on B, add members on both!
+    let gc = companion_cmd(&mut a, &mut sa, "group_create");
+    let gid_hex = gc
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("gid="))
+        .expect("gid in group_create reply")
+        .to_string();
+    let gj = companion_cmd(&mut b, &mut sb, &format!("group_join {gid_hex}"));
+    assert!(gj.contains("ok group_joined"), "got: {gj}");
+    let ga = companion_cmd(&mut a, &mut sa, &format!("group_add 0 {b_hex}"));
+    assert!(ga.contains("ok member_added"), "got: {ga}");
+    let gb = companion_cmd(&mut b, &mut sb, &format!("group_add 0 {a_hex}"));
+    assert!(gb.contains("ok member_added"), "got: {gb}");
+
+    // Pump initial SKD exchange so both sides have each other's chains.
+    for _ in 0..16 {
+        a.sh.now.set(a.sh.now.get() + 250);
+        b.sh.now.set(b.sh.now.get() + 250);
+        a.app.poll();
+        b.app.poll();
+        for f in a.take_tx() {
+            b.rf_rx(&f);
+        }
+        for f in b.take_tx() {
+            a.rf_rx(&f);
+        }
+    }
+
+    // KC-09: Reboot B immediately (the VERY FIRST reboot after group_add) and verify B still
+    // remembers A in its keystore and decrypts A's group message!
+    let t_rb = b.sh.now.get() + 1_000;
+    drop(b);
+    let mut b_reboot = rig_with(
+        "KC53-B",
+        NodeRole::Client,
+        RngMode::Good,
+        store_b.clone(),
+        false,
+    );
+    b_reboot.sh.now.set(t_rb);
+    let g_reply = companion_cmd(&mut a, &mut sa, "group hello-after-first-reboot");
+    assert!(g_reply.contains("ok"), "group send failed: {g_reply}");
+    for _ in 0..10 {
+        a.sh.now.set(a.sh.now.get() + 300);
+        b_reboot.sh.now.set(b_reboot.sh.now.get() + 300);
+        a.app.poll();
+        b_reboot.app.poll();
+        for f in a.take_tx() {
+            b_reboot.rf_rx(&f);
+        }
+    }
+    assert!(
+        b_reboot.out().contains("[KESTREL GROUP_RX]") && !b_reboot.out().contains("AuthFailed"),
+        "KC-09: first reboot after group_add must remember peer & decrypt group frame; out={}",
+        b_reboot.out()
+    );
+
+    // KC-60: Re-sending unchanged SKD to B must NOT emit DM_RX or `<utf8>`.
+    let _ = companion_cmd(&mut a, &mut sa, &format!("dm_init {b_hex}"));
+    for _ in 0..12 {
+        a.sh.now.set(a.sh.now.get() + 300);
+        b_reboot.sh.now.set(b_reboot.sh.now.get() + 300);
+        a.app.poll();
+        b_reboot.app.poll();
+        for f in a.take_tx() {
+            b_reboot.rf_rx(&f);
+        }
+        for f in b_reboot.take_tx() {
+            a.rf_rx(&f);
+        }
+    }
+    let _ = companion_cmd(&mut a, &mut sa, &format!("skd {b_hex}"));
+    for _ in 0..10 {
+        a.sh.now.set(a.sh.now.get() + 300);
+        b_reboot.sh.now.set(b_reboot.sh.now.get() + 300);
+        a.app.poll();
+        b_reboot.app.poll();
+        for f in a.take_tx() {
+            b_reboot.rf_rx(&f);
+        }
+    }
+    b_reboot.clear_out();
+    let _ = companion_cmd(&mut a, &mut sa, &format!("skd {b_hex}"));
+    for _ in 0..10 {
+        a.sh.now.set(a.sh.now.get() + 300);
+        b_reboot.sh.now.set(b_reboot.sh.now.get() + 300);
+        a.app.poll();
+        b_reboot.app.poll();
+        for f in a.take_tx() {
+            b_reboot.rf_rx(&f);
+        }
+    }
+    assert!(
+        !b_reboot.out().contains("DM_RX") && !b_reboot.out().contains("<utf8>"),
+        "KC-60: duplicate unchanged SKD must not surface as DM_RX or <utf8>; out={}",
+        b_reboot.out()
+    );
+
+    // KC-53 (Nor100k): Sustained ordinary group chat over 1 hour stays <= 4 flash commits/h on B!
+    let writes_before = store_b.borrow().writes.len();
+    for i in 0..40u32 {
+        let _ = companion_cmd(&mut a, &mut sa, &format!("group msg-{i}"));
+        for _ in 0..4 {
+            a.sh.now.set(a.sh.now.get() + 22_000);
+            b_reboot.sh.now.set(b_reboot.sh.now.get() + 22_000);
+            a.app.poll();
+            b_reboot.app.poll();
+            for f in a.take_tx() {
+                b_reboot.rf_rx(&f);
+            }
+        }
+    }
+    let writes_after = store_b.borrow().writes.len() - writes_before;
+    assert!(
+        writes_after <= 4,
+        "KC-53 (Nor100k): ordinary 1h group chat must stay <= 4 flash commits/h, got {writes_after}"
+    );
+
+    // KC-53 (Nvmc10k): Over a full simulated 24-hour day of steady traffic, 10k-cycle NVMC
+    // stays strictly <= 11 ordinary commits/24h (~0.46/h -> 5+ years continuous)!
+    b_reboot
+        .app
+        .set_flash_wear_profile(kestrel_bench_app::FlashWearProfile::Nvmc10k);
+    let nvmc_before = store_b.borrow().writes.len();
+    for hr in 0..24u32 {
+        for j in 0..4u32 {
+            let _ = companion_cmd(&mut a, &mut sa, &format!("group day-{hr}-{j}"));
+            a.sh.now.set(a.sh.now.get() + 900_000);
+            b_reboot.sh.now.set(b_reboot.sh.now.get() + 900_000);
+            a.app.poll();
+            b_reboot.app.poll();
+            for f in a.take_tx() {
+                b_reboot.rf_rx(&f);
+            }
+        }
+    }
+    let nvmc_day_writes = store_b.borrow().writes.len() - nvmc_before;
+    assert!(
+        nvmc_day_writes <= 11,
+        "KC-53 (Nvmc10k): 24h steady traffic must stay <= 11 ordinary commits/day, got {nvmc_day_writes}"
+    );
+
+    // KC-54: Right after ordinary group chat exhausted the ordinary budget, A re-establishes DM
+    // (the 24h simulated idle gap reaped the unpinned DM session) and rekeys -> B MUST persist
+    // the rotated SKD immediately so a reboot 1 s later still decrypts!
+    let _ = companion_cmd(&mut a, &mut sa, &format!("dm_init {b_hex}"));
+    for _ in 0..12 {
+        a.sh.now.set(a.sh.now.get() + 300);
+        b_reboot.sh.now.set(b_reboot.sh.now.get() + 300);
+        a.app.poll();
+        b_reboot.app.poll();
+        for f in a.take_tx() {
+            b_reboot.rf_rx(&f);
+        }
+        for f in b_reboot.take_tx() {
+            a.rf_rx(&f);
+        }
+    }
+    let rk = companion_cmd(&mut a, &mut sa, "rekey");
+    assert!(rk.contains("ok rekeyed"), "got: {rk}");
+    for _ in 0..12 {
+        a.sh.now.set(a.sh.now.get() + 300);
+        b_reboot.sh.now.set(b_reboot.sh.now.get() + 300);
+        a.app.poll();
+        b_reboot.app.poll();
+        for f in a.take_tx() {
+            b_reboot.rf_rx(&f);
+        }
+    }
+    let t_rb2 = b_reboot.sh.now.get() + 1_000;
+    drop(b_reboot);
+    let mut b_reboot2 = rig_with(
+        "KC53-B",
+        NodeRole::Client,
+        RngMode::Good,
+        store_b.clone(),
+        false,
+    );
+    b_reboot2.sh.now.set(t_rb2);
+    let _ = companion_cmd(&mut a, &mut sa, "group after-rekey-reboot");
+    for _ in 0..10 {
+        a.sh.now.set(a.sh.now.get() + 300);
+        b_reboot2.sh.now.set(b_reboot2.sh.now.get() + 300);
+        a.app.poll();
+        b_reboot2.app.poll();
+        for f in a.take_tx() {
+            b_reboot2.rf_rx(&f);
+        }
+    }
+    assert!(
+        b_reboot2.out().contains("[KESTREL GROUP_RX]") && !b_reboot2.out().contains("AuthFailed"),
+        "KC-54: rotated SKD must persist immediately even right after ordinary group chat; out={}",
+        b_reboot2.out()
+    );
+}

@@ -21,16 +21,19 @@ use crate::wire::{
 const DOMAIN_GROUP_DATA: u16 = 0x0002;
 const DIR_GROUP_OR_LINK: u16 = 0x0000;
 
-/// Maximum bounded forward sender-chain ratchet lookahead on packet loss (`RFC-0003 §5`, `KA-35`).
+/// Maximum bounded forward sender-chain ratchet lookahead on packet loss (`RFC-0003 §5`, `KA-35`, `KC-53`).
 ///
 /// Only evaluated *after* strict Ed25519 signature verification succeeds in Mode A,
-/// preventing unauthenticated CPU exhaustion while allowing seamless recovery when
-/// LoRa half-duplex collisions or offline periods drop up to 32 consecutive group frames.
-pub const MAX_SENDER_RATCHET_SKIP: usize = 32;
+/// preventing unauthenticated CPU exhaustion while allowing seamless recovery across
+/// larger write-ahead persistence strides (saving flash endurance on 10k-cycle NVMC).
+pub const MAX_SENDER_RATCHET_SKIP: usize = 128;
 /// Maximum cached skipped Mode A chain keys for out-of-order group delivery (`KA-10`).
 pub const MAX_GROUP_SKIPPED_KEYS: usize = 8;
-/// Maximum forward epoch jumps permitted when one-way ratcheting `epoch_root` (`KA-10`).
-pub const MAX_EPOCH_RATCHET_JUMP: u16 = 64;
+/// Maximum forward epoch jumps permitted on RX when one-way ratcheting `epoch_root` (`KA-10`).
+/// Evaluated strictly after Ed25519 signature verification (`vk.verify_strict`) over the
+/// immutable header, so untrusted frames never reach this loop while honest nodes survive
+/// hundreds of silent brown-out reboots without needing a fresh SKD.
+pub const MAX_EPOCH_RATCHET_JUMP: u16 = 512;
 
 /// Group authentication mode (`RFC-0003 §5`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,12 +90,30 @@ impl SkippedGroupKey {
     }
 }
 
-fn advance_epoch_root_one_way(mut root: [u8; 32], steps: u16) -> ([u8; 32], [u8; 32]) {
-    for _ in 0..steps {
-        root = hkdf_expand_32(&root, &[b"kestrel-v1-grp-epoch-root"]);
+/// One-way epoch root ratchet (`KA-10`, `KC-59`):
+/// `next_root` ALWAYS stores `R_{E+1}` (the root for the NEXT boot epoch, never the current
+/// boot's `R_E`), so neither `SenderKeyDist` nor `groups.bin` at rest can ever re-derive the
+/// first chain key of the current boot!
+///
+/// Advancing `steps >= 1` boots applies `steps - 1` root hops to reach `R_{E+steps}`, derives
+/// `ck = HKDF(R_{E+steps}, "kestrel-v1-grp-epoch-chain")`, and returns `(R_{E+steps+1}, ck)`.
+fn advance_epoch_root_one_way(mut next_root: [u8; 32], steps: u16) -> ([u8; 32], [u8; 32]) {
+    debug_assert!(steps >= 1);
+    for _ in 1..steps {
+        next_root = hkdf_expand_32(&next_root, &[b"kestrel-v1-grp-epoch-root"]);
     }
-    let ck = hkdf_expand_32(&root, &[b"kestrel-v1-grp-epoch-chain"]);
-    (root, ck)
+    let ck = hkdf_expand_32(&next_root, &[b"kestrel-v1-grp-epoch-chain"]);
+    let future_next_root = hkdf_expand_32(&next_root, &[b"kestrel-v1-grp-epoch-root"]);
+    next_root.zeroize();
+    (future_next_root, ck)
+}
+
+/// Derive the initial `next_epoch_root` (`R_{E+1}`) from a fresh chain key (`KC-59`, `KA-10`).
+pub(crate) fn derive_initial_next_epoch_root(chain_key: &[u8; 32]) -> [u8; 32] {
+    let mut cur = hkdf_expand_32(chain_key, &[b"kestrel-v1-grp-epoch-init"]);
+    let next = hkdf_expand_32(&cur, &[b"kestrel-v1-grp-epoch-root"]);
+    cur.zeroize();
+    next
 }
 
 fn build_group_aad(frame: &[u8], group_id: &[u8; 32]) -> Result<[u8; 14 + 20 + 32], CryptoError> {
@@ -484,9 +505,10 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
             .map(|s| (s.sender_epoch, s.chain_key, s.epoch_root))
     }
 
-    /// Eagerly synchronize `sender_id`'s Mode A sender chain to `target_epoch` via the one-way
-    /// epoch root ratchet (`KC-05`) so `SenderKeyDist` issued after a reboot before the first
-    /// group frame always carries the new epoch's derived chain key and epoch root.
+    /// Eagerly synchronize our OWN Mode A sender chain to `target_epoch` via the one-way
+    /// epoch root ratchet (`KC-05`, `KA-10`). Local own-chain advancement has no untrusted remote
+    /// DoS surface, so it advances across arbitrary reboot counts (e.g. > 64 idle brown-out boots)
+    /// without bricking group TX!
     pub fn advance_sender_chain_to_epoch(
         &mut self,
         sender_id: [u8; 8],
@@ -502,9 +524,6 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
             slot.sender_epoch = target_epoch;
         } else if target_epoch > slot.sender_epoch {
             let jump = target_epoch - slot.sender_epoch;
-            if jump > MAX_EPOCH_RATCHET_JUMP {
-                return Err(CryptoError::SkipLimitExceeded);
-            }
             let (nr, nck) = advance_epoch_root_one_way(slot.epoch_root, jump);
             slot.epoch_root = nr;
             slot.chain_key = nck;
@@ -592,15 +611,17 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
         self.set_sender_chain_for_epoch(sender_id, 0, chain_key)
     }
 
-    /// Install an authorized member's Sender Chain key bound to `sender_epoch` (`KA-10`, `KA-33`).
+    /// Install an authorized member's Sender Chain key bound to `sender_epoch` (`KA-10`, `KA-33`, `KC-59`).
+    /// Stores `next_epoch_root = R_{E+1}` (never the current epoch's root) so current-boot
+    /// messages remain forward-secret against late joiners and at-rest dumps.
     pub fn set_sender_chain_for_epoch(
         &mut self,
         sender_id: [u8; 8],
         sender_epoch: u16,
         chain_key: [u8; 32],
     ) -> Result<(), CryptoError> {
-        let epoch_root = hkdf_expand_32(&chain_key, &[b"kestrel-v1-grp-epoch-init"]);
-        self.set_sender_chain_with_epoch(sender_id, sender_epoch, chain_key, epoch_root)
+        let next_epoch_root = derive_initial_next_epoch_root(&chain_key);
+        self.set_sender_chain_with_epoch(sender_id, sender_epoch, chain_key, next_epoch_root)
     }
 
     /// Bind an uninitialized (`sender_epoch == 0`) sender chain slot to `epoch` (`KA-10`).
@@ -761,9 +782,12 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
                 return Err(CryptoError::ReplayOrMissingSkippedKey);
             }
         }
+        // KA-26: If a persisted Mode B reserved TX floor exists (set when loading `groups.bin`),
+        // enforce strictly greater than the persisted floor (same as `last_tx`).
         if self.mode == GroupMode::SymmetricGroup {
             if let Some((res_ep, res_seq)) = self.sym_tx_reserved {
-                if epoch == res_ep && seq > res_seq {
+                let strictly_newer = epoch > res_ep || (epoch == res_ep && seq > res_seq);
+                if !strictly_newer {
                     return Err(CryptoError::ReplayOrMissingSkippedKey);
                 }
             }
@@ -806,13 +830,11 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
                     .find_chain_mut(*sender.node_id())
                     .ok_or(CryptoError::MissingSenderChain)?;
                 // KA-10: One-way epoch root advancement on sender reboot (forward-secret across boots).
+                // Own sender chain advances across arbitrary boot counts without 64-boot bricking.
                 let (eff_epoch, eff_root, eff_ck) = if slot.sender_epoch == 0 {
                     (epoch, slot.epoch_root, slot.chain_key)
                 } else if epoch > slot.sender_epoch {
                     let jump = epoch - slot.sender_epoch;
-                    if jump > MAX_EPOCH_RATCHET_JUMP {
-                        return Err(CryptoError::SkipLimitExceeded);
-                    }
                     let (nr, nck) = advance_epoch_root_one_way(slot.epoch_root, jump);
                     (epoch, nr, nck)
                 } else {

@@ -53,7 +53,7 @@ use kestrel_bench_app::storage::{RawFlash, ResilientFlashStorage, MAX_SLOT_SIZE,
 use kestrel_bench_app::NoopDisplay;
 #[cfg(not(feature = "dongle"))]
 use kestrel_bench_app::UiTheme;
-use kestrel_bench_app::{BenchApp, BleLinkUiState, SerialConsole, StatusLed};
+use kestrel_bench_app::{BenchApp, BleLinkUiState, FlashWearProfile, SerialConsole, StatusLed};
 use kestrel_core::crypto::hkdf_expand_32;
 use kestrel_core::piconet::{
     PiconetInfoRecord, KS_BLE_PROTO_VERSION, ROLE_FLAG_GATEWAY, ROLE_FLAG_HANDHELD,
@@ -995,6 +995,7 @@ async fn main(spawner: Spawner) {
             storage,
         );
         app.set_ble_only_mode();
+        app.set_flash_wear_profile(FlashWearProfile::Nvmc10k);
         let sdc =
             start_mpsl_usb_and_ble(spawner, mpsl_p, usbd_peri, nvmc_peri, sdc_p, sdc_rng).await;
 
@@ -1186,6 +1187,7 @@ async fn main(spawner: Spawner) {
         let sdc =
             start_mpsl_usb_and_ble(spawner, mpsl_p, usbd_peri, nvmc_peri, sdc_p, sdc_rng).await;
         app.set_ui_theme(UiTheme::Light);
+        app.set_flash_wear_profile(FlashWearProfile::Nvmc10k);
 
         let role_flags = if cfg!(feature = "ble-peripheral") {
             ROLE_FLAG_HANDHELD | ROLE_FLAG_ROUTER | ROLE_FLAG_GATEWAY
@@ -1381,6 +1383,7 @@ async fn main(spawner: Spawner) {
         let sdc =
             start_mpsl_usb_and_ble(spawner, mpsl_p, usbd_peri, nvmc_peri, sdc_p, sdc_rng).await;
         app.set_ui_theme(UiTheme::Light);
+        app.set_flash_wear_profile(FlashWearProfile::Nvmc10k);
 
         let role_flags = if cfg!(feature = "ble-peripheral") {
             ROLE_FLAG_HANDHELD | ROLE_FLAG_ROUTER | ROLE_FLAG_GATEWAY

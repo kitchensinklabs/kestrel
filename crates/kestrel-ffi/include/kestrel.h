@@ -125,6 +125,32 @@ int32_t kestrel_decode_sender_key_dist(
     uint32_t *chain_seq_out
 );
 
+/** Encode an RFC-0003 §5.1 Mode A SenderKeyDist (app_port=3) with optional key 5 next_epoch_root.
+ *  Pass `next_epoch_root_32 == NULL` to omit key 5. */
+int32_t kestrel_encode_sender_key_dist_v2(
+    const uint8_t *group_id_32,
+    uint16_t sender_epoch,
+    const uint8_t *chain_key_32,
+    uint32_t chain_seq,
+    const uint8_t *next_epoch_root_32,
+    uint8_t *out,
+    size_t out_cap,
+    size_t *out_len
+);
+
+/** Decode a Deterministic CBOR SenderKeyDist (app_port=3) including optional key 5 next_epoch_root.
+ *  `next_epoch_root_out_32` and `has_epoch_root_out` (1 if present, 0 if absent) may be NULL. */
+int32_t kestrel_decode_sender_key_dist_v2(
+    const uint8_t *cbor,
+    size_t cbor_len,
+    uint8_t *group_id_out_32,
+    uint16_t *sender_epoch_out,
+    uint8_t *chain_key_out_32,
+    uint32_t *chain_seq_out,
+    uint8_t *next_epoch_root_out_32,
+    uint8_t *has_epoch_root_out
+);
+
 /** Encode a 40-byte RFC-0006 §3.2 KS_PICONET_INFO BLE GATT discovery record. */
 int32_t kestrel_piconet_info_encode(
     const uint8_t *node_id_8,

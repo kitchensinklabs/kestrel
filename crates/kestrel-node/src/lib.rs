@@ -60,10 +60,11 @@ const NEW_SESSION_GRACE_MS: u64 = 120_000;
 const NEW_PEER_ADMISSION_WINDOW_MS: u64 = 10_000;
 const MAX_NEW_UNPINNED_PEERS_PER_WINDOW: u8 = 8;
 const MAX_NEW_UNPINNED_BEACON_RELAYS_PER_WINDOW: u8 = 4;
-/// Stride interval for automatic dirty-flag replay persistence (`KA-22`).
-const REPLAY_PERSIST_STRIDE: u32 = 64;
-/// Stride interval for persisting Mode A sender chain advances (< `MAX_SENDER_RATCHET_SKIP = 32`, `KA-10`).
-const GROUP_CHAIN_PERSIST_STRIDE: u32 = 16;
+/// Stride interval for automatic dirty-flag replay persistence (`KA-22`, `KC-53`).
+const REPLAY_PERSIST_STRIDE: u32 = 128;
+/// Stride interval for persisting group chain/TX watermark advances (`< 64` Mode B reserve and
+/// `< MAX_SENDER_RATCHET_SKIP = 128` Mode A lookahead, `KA-10`, `KC-53`).
+const GROUP_CHAIN_PERSIST_STRIDE: u32 = 48;
 /// Reserved-ahead sequence stride persisted for Mode B TX watermark (`KA-26`).
 const MODE_B_TX_RESERVE_STRIDE: u32 = 64;
 
@@ -110,6 +111,17 @@ pub enum RxEvent {
         /// Originator 64-bit `NodeId` whose Mode A sender chain was updated.
         src_id: [u8; 8],
         /// Sender boot epoch bound to the distributed chain key.
+        sender_epoch: u16,
+    },
+    /// Mode A `SenderKeyDist` (`app_port = 3`) received over forward-secret DM that matched the
+    /// already-installed chain state (`KC-60`, `KC-16`): plaintext zeroized, zero flash write,
+    /// never surfaced as a chat DM.
+    SenderKeyUnchanged {
+        /// Matching group slot index.
+        group_idx: usize,
+        /// Originator 64-bit `NodeId`.
+        src_id: [u8; 8],
+        /// Sender boot epoch carried in the SKD.
         sender_epoch: u16,
     },
     /// Decrypted & replay-verified `GROUP_DATA`.
@@ -328,6 +340,8 @@ struct SessionSlot {
     exchanged_dm: bool,
     /// Peer's authenticated wire epoch from its most recent handshake (`KC-06`).
     peer_hs_epoch: u16,
+    /// Most recent authenticated hop count observed from this peer (`0` = direct link, `KC-03`, `KC-51`).
+    last_rx_hops: Option<u8>,
     unacked_failures: u8,
     decrypt_failures: u8,
 }
@@ -1468,6 +1482,17 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         }
     }
 
+    /// Record the peer's observed hop count (`0` = direct link, `1..=3` = relayed) from an
+    /// authenticated handshake/DM/ACK so reliable DM retry timers match path length (`KC-03`, `KC-51`).
+    pub fn set_peer_rx_hops(&mut self, peer_id: &[u8; 8], hops: u8) {
+        for st in self.sessions.iter_mut().flatten() {
+            if &st.peer_id == peer_id {
+                st.last_rx_hops = Some(hops);
+                return;
+            }
+        }
+    }
+
     /// Take the peer ID whose pending responder DM session was just promoted to active (`KC-06`).
     pub fn take_promoted_dm_peer(&mut self) -> Option<[u8; 8]> {
         self.last_promoted_peer.take()
@@ -1559,6 +1584,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                         local_engaged: engaged,
                         exchanged_dm: false,
                         peer_hs_epoch: 0,
+                        last_rx_hops: None,
                         unacked_failures: 0,
                         decrypt_failures: 0,
                     });
@@ -1637,6 +1663,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                     local_engaged: engaged,
                     exchanged_dm: false,
                     peer_hs_epoch: 0,
+                    last_rx_hops: None,
                     unacked_failures: 0,
                     decrypt_failures: 0,
                 });
@@ -1761,13 +1788,22 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         mut group: GroupChannel<MAX_PEERS>,
     ) -> Result<usize, NodeError> {
         // KA-10 / KC-05: eagerly synchronize our own Mode A sender chain to `self.epoch`
-        // (binding epoch 0 or advancing one-way across reboots) before any SKD can be issued.
+        // (binding epoch 0 or advancing one-way across reboots) before any SKD can be issued,
+        // and mark `groups_dirty` whenever the chain epoch actually advanced so idle boots persist.
         let own_id = *self.identity.node_id();
         if group.mode() == GroupMode::SignedSenderKeys && group.has_sender_chain(own_id) {
-            let _ = group.advance_sender_chain_to_epoch(own_id, self.epoch);
+            let prev_ep = group.sender_chain_full(&own_id).map_or(0, |(ep, _, _)| ep);
+            if group
+                .advance_sender_chain_to_epoch(own_id, self.epoch)
+                .is_ok()
+                && prev_ep != self.epoch
+            {
+                self.groups_dirty = true;
+            }
         } else {
             group.bind_sender_epoch(own_id, self.epoch);
         }
+        self.keystore_dirty = true;
         for (idx, slot) in self.groups.iter_mut().enumerate() {
             if slot.is_none() {
                 *slot = Some(group);
@@ -2024,7 +2060,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
     /// Encrypt and record a forward-secret `DM_DATA` frame, populating the mutable `next_hop`
     /// field from `NextHopTable` when a fresh ACK-learned route exists (`RFC-0004 §2.3`),
     /// or marking `TRANSIT_FALLBACK_FLOOD` when `force_fallback_flood == true`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn send_dm_directed(
         &mut self,
         peer_id: [u8; 8],
@@ -2099,15 +2135,46 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         if let Some(frame) = out.get(..n) {
             self.record_outbound(epoch, seq, frame);
             if want_ack && now_ms > 0 {
-                // KA-06 / KC-03: scale retry timer across both forward and return Client CSMA
-                // relay windows (`hop_start` forward + `hop_start` ACK return) plus jitter so
-                // healthy multi-hop Client links never fire spurious retries.
+                // KA-06 / KC-03 / KC-51: Derive reliable DM retry timer dynamically from the
+                // active regional LoRa airtime, role-tiered CSMA relay slot unit, and observed
+                // path length (`last_rx_hops`), so direct links repair quickly (~2.8–3.3 s) while
+                // 3-hop Client and RouterFill paths across Bench/US915/EU868 avoid spurious retries.
                 let jitter = (u64::from(seq).wrapping_mul(197)
                     ^ u64::from(peer_id[7]).wrapping_mul(31))
                     % 600;
-                let retry_ms = 3_000u64
-                    .saturating_add(u64::from(hop_start.max(1)).saturating_mul(5_000))
-                    .saturating_add(jitter);
+                let airtime_ms = u64::from(self.estimate_airtime_ms(n));
+                // Match BenchApp's smooth tiered CSMA ceiling (`unit_ms = (airtime/24).clamp(24,48)`,
+                // `RouterFill max = 480 + 57 * unit_ms`) so direct links repair in ~3.5 s (`KC-51`)
+                // while 3-hop Bench (Client & RouterFill) and 3-hop EU868 never spuriously retry (`KC-03`).
+                let unit_ms = (airtime_ms / 24).clamp(24, 48);
+                let max_fill_delay_ms = 480u64.saturating_add(unit_ms.saturating_mul(57));
+                let observed_hops = self
+                    .sessions
+                    .iter()
+                    .flatten()
+                    .find(|st| st.peer_id == peer_id)
+                    .and_then(|st| st.last_rx_hops);
+                let effective_relays =
+                    if hop_start == 0 || (learned_nh.is_none() && observed_hops == Some(0)) {
+                        0u64
+                    } else if let Some(obs) = observed_hops {
+                        u64::from(obs.min(hop_start))
+                    } else {
+                        u64::from(hop_start)
+                    };
+                let retry_ms = if effective_relays == 0 {
+                    2_200u64
+                        .saturating_add(airtime_ms.saturating_mul(2))
+                        .saturating_add(jitter)
+                } else {
+                    let per_hop_rtt = max_fill_delay_ms
+                        .saturating_add(airtime_ms)
+                        .saturating_mul(2);
+                    airtime_ms
+                        .saturating_mul(2)
+                        .saturating_add(effective_relays.saturating_mul(per_hop_rtt))
+                        .saturating_add(jitter)
+                };
                 if !self
                     .reliable_dm
                     .track(peer_id, epoch, seq, frame, retry_ms, now_ms)
@@ -2227,12 +2294,11 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 out,
             )
             .map_err(NodeError::Crypto)?;
-        let is_mode_a = grp.mode() == GroupMode::SignedSenderKeys;
         self.check_and_record_local_tx(n)?;
-        if is_mode_a {
-            self.groups_dirty = true;
-            self.groups_advances_since_save = self.groups_advances_since_save.saturating_add(1);
-        }
+        // KA-10 & KA-26: Both Mode A chain advances and Mode B TX watermark advances mark
+        // `groups_dirty` so periodic/stride persistence keeps Mode B's +64 reserve advancing.
+        self.groups_dirty = true;
+        self.groups_advances_since_save = self.groups_advances_since_save.saturating_add(1);
         if let Some(frame) = out.get(..n) {
             self.record_outbound(epoch, seq, frame);
         }
@@ -2572,6 +2638,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                             ) {
                                 Ok(ok) => {
                                     st.last_activity_ms = now_ms;
+                                    st.last_rx_hops =
+                                        Some(hdr.hop_start.saturating_sub(hdr.hop_limit));
                                     st.exchanged_dm = true;
                                     st.decrypt_failures = 0;
                                     Some(Ok(ok))
@@ -2586,6 +2654,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                         st.pending = None;
                                         st.created_ms = now_ms;
                                         st.last_activity_ms = now_ms;
+                                        st.last_rx_hops =
+                                            Some(hdr.hop_start.saturating_sub(hdr.hop_limit));
                                         st.exchanged_dm = true;
                                         st.unacked_failures = 0;
                                         st.decrypt_failures = 0;
@@ -2663,11 +2733,13 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                     }
                                 }
                                 // Auto-install Mode A SenderKeyDist (app_port = 3) when delivered over DM (RFC-0003 §5.1).
-                                // Security (KST-14): reject revoked members and enforce monotonic (sender_epoch, chain_seq).
-                                let mut break_event_skd = None;
+                                // Security (KST-14, KC-60): ALWAYS zeroize `pt_out` and NEVER fall
+                                // through to `RxEvent::DmDelivered` when payload decodes as a
+                                // `SenderKeyDist` control frame!
+                                let mut skd_event: Option<RxEvent> = None;
                                 if let Some(pt_slice) = pt_out.get(..pt_len) {
                                     if let Ok(dist) = SenderKeyDist::decode_cbor(pt_slice) {
-                                        let mut installed_grp = None;
+                                        let mut outcome: Option<RxEvent> = None;
                                         for (g_idx, g_opt) in self.groups.iter_mut().enumerate() {
                                             if let Some(grp) = g_opt {
                                                 if grp.mode() == GroupMode::SignedSenderKeys
@@ -2676,6 +2748,19 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                     let is_revoked = self
                                                         .revoked_group_members
                                                         .contains(&Some((g_idx, hdr.src_id)));
+                                                    if is_revoked
+                                                        || !grp.is_member_allowed(hdr.src_id)
+                                                    {
+                                                        self.security_counters
+                                                            .unauthorized_members = self
+                                                            .security_counters
+                                                            .unauthorized_members
+                                                            .saturating_add(1);
+                                                        outcome = Some(RxEvent::Dropped(
+                                                            DropReason::UnauthorizedMember,
+                                                        ));
+                                                        break;
+                                                    }
                                                     let is_stale_skd =
                                                         self.skd_watermarks.iter().any(|w| {
                                                             w.used
@@ -2689,39 +2774,50 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                                     w.chain_seq,
                                                                 )
                                                         });
-                                                    let install_res = if !is_revoked
-                                                        && !is_stale_skd
-                                                    {
-                                                        let target_root = dist
-                                                            .epoch_root
-                                                            .unwrap_or_else(|| {
-                                                                kestrel_core::crypto::hkdf_expand_32(
-                                                                    &dist.chain_key,
-                                                                    &[b"kestrel-v1-grp-epoch-init"],
-                                                                )
+                                                    // KC-59: `epoch_root` carries `next_epoch_root`
+                                                    // (`R_{E+1}`). For legacy SKDs without key 5,
+                                                    // derive `R_{E+1} = HKDF(HKDF(ck, init), root)`.
+                                                    let target_root =
+                                                        dist.epoch_root.unwrap_or_else(|| {
+                                                            let mut init = kestrel_core::crypto::hkdf_expand_32(
+                                                                &dist.chain_key,
+                                                                &[b"kestrel-v1-grp-epoch-init"],
+                                                            );
+                                                            let next = kestrel_core::crypto::hkdf_expand_32(
+                                                                &init,
+                                                                &[b"kestrel-v1-grp-epoch-root"],
+                                                            );
+                                                            zeroize::Zeroize::zeroize(&mut init);
+                                                            next
+                                                        });
+                                                    let unchanged = grp
+                                                        .sender_chain_full(&hdr.src_id)
+                                                        == Some((
+                                                            dist.sender_epoch,
+                                                            dist.chain_key,
+                                                            target_root,
+                                                        ));
+                                                    if unchanged || is_stale_skd {
+                                                        // KC-16 & KC-60: Identical or stale SKD ->
+                                                        // zero flash write, zeroize key buffer,
+                                                        // never deliver as a user DM!
+                                                        outcome =
+                                                            Some(RxEvent::SenderKeyUnchanged {
+                                                                group_idx: g_idx,
+                                                                src_id: hdr.src_id,
+                                                                sender_epoch: dist.sender_epoch,
                                                             });
-                                                        let unchanged = grp
-                                                            .sender_chain_full(&hdr.src_id)
-                                                            == Some((
-                                                                dist.sender_epoch,
-                                                                dist.chain_key,
-                                                                target_root,
-                                                            ));
-                                                        if unchanged {
-                                                            // KC-16: Identical SKD already installed -> no flash write.
-                                                            Err(CryptoError::InvalidMetadata)
-                                                        } else {
-                                                            grp.set_sender_chain_with_epoch(
-                                                                hdr.src_id,
-                                                                dist.sender_epoch,
-                                                                dist.chain_key,
-                                                                target_root,
-                                                            )
-                                                        }
-                                                    } else {
-                                                        Err(CryptoError::InvalidMetadata)
-                                                    };
-                                                    if install_res.is_ok() {
+                                                        break;
+                                                    }
+                                                    if grp
+                                                        .set_sender_chain_with_epoch(
+                                                            hdr.src_id,
+                                                            dist.sender_epoch,
+                                                            dist.chain_key,
+                                                            target_root,
+                                                        )
+                                                        .is_ok()
+                                                    {
                                                         self.groups_dirty = true;
                                                         let mut updated_wm = false;
                                                         for w in &mut self.skd_watermarks {
@@ -2750,26 +2846,32 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                                 };
                                                             }
                                                         }
-                                                        installed_grp = Some(g_idx);
+                                                        outcome =
+                                                            Some(RxEvent::SenderKeyInstalled {
+                                                                group_idx: g_idx,
+                                                                src_id: hdr.src_id,
+                                                                sender_epoch: dist.sender_epoch,
+                                                            });
+                                                    } else {
+                                                        outcome = Some(RxEvent::Dropped(
+                                                            DropReason::UnauthorizedMember,
+                                                        ));
                                                     }
                                                     break;
                                                 }
                                             }
                                         }
-                                        if let Some(g_idx) = installed_grp {
-                                            if let Some(w) = pt_out.get_mut(..pt_len) {
-                                                w.fill(0);
-                                            }
-                                            break_event_skd = Some((g_idx, dist.sender_epoch));
+                                        // KC-60: Unconditionally wipe key material from caller buffer.
+                                        if let Some(w) = pt_out.get_mut(..pt_len) {
+                                            w.fill(0);
                                         }
+                                        skd_event = Some(outcome.unwrap_or(RxEvent::Dropped(
+                                            DropReason::UnknownContext,
+                                        )));
                                     }
                                 }
-                                if let Some((g_idx, sender_epoch)) = break_event_skd {
-                                    RxEvent::SenderKeyInstalled {
-                                        group_idx: g_idx,
-                                        src_id: hdr.src_id,
-                                        sender_epoch,
-                                    }
+                                if let Some(ev) = skd_event {
+                                    ev
                                 } else {
                                     RxEvent::DmDelivered {
                                         src_id: hdr.src_id,
@@ -2801,6 +2903,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                             let res = st.active.verify_ack_receipt(raw);
                             if res.is_ok() {
                                 st.last_activity_ms = now_ms;
+                                st.last_rx_hops = Some(hdr.hop_start.saturating_sub(hdr.hop_limit));
                                 st.exchanged_dm = true;
                                 st.unacked_failures = 0;
                             }
@@ -2865,9 +2968,12 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                     self.groups_advances_since_save =
                                         self.groups_advances_since_save.saturating_add(1);
                                 } else {
-                                    // Mode B per-group `sym_replay` updated -> mark groups dirty (`KA-22`).
+                                    // Mode B per-group `sym_replay` updated -> count toward stride
+                                    // and mark groups dirty (`KA-22`, `KC-18`).
                                     self.groups_dirty = true;
                                     self.group_replay_dirty = true;
+                                    self.groups_advances_since_save =
+                                        self.groups_advances_since_save.saturating_add(1);
                                 }
                                 RxEvent::GroupDelivered {
                                     group_idx: idx,

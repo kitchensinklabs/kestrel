@@ -422,11 +422,13 @@ pub const RETRY_RELAY_COOLDOWN_MS: u64 = 1_500;
 pub const MAX_RETRY_RELAYS: u8 = 2;
 
 #[derive(Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
 struct RelaySeenEntry {
     used: bool,
     digest: [u8; 12],
     best_hop_limit: u8,
     relayed: bool,
+    hop_upgraded: bool,
     fallback_relayed: bool,
     retry_relays: u8,
     last_ms: u64,
@@ -440,6 +442,7 @@ impl RelaySeenEntry {
             digest: [0u8; 12],
             best_hop_limit: 0,
             relayed: false,
+            hop_upgraded: false,
             fallback_relayed: false,
             retry_relays: 0,
             last_ms: 0,
@@ -502,17 +505,31 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                     if now_ms.saturating_sub(e.last_ms) >= self.ttl_ms {
                         return false;
                     }
-                    if hdr.hop_limit > e.best_hop_limit && hdr.hop_limit <= hdr.hop_start {
+                    if !e.hop_upgraded
+                        && hdr.hop_limit > e.best_hop_limit
+                        && hdr.hop_limit <= hdr.hop_start
+                    {
                         return false;
                     }
-                    if is_fallback && !e.fallback_relayed {
+                    if is_fallback
+                        && !e.fallback_relayed
+                        && (!e.relayed
+                            || now_ms.saturating_sub(e.last_relay_ms) >= RETRY_RELAY_COOLDOWN_MS)
+                    {
                         return false;
                     }
+                    let retry_cooldown = if hdr.hop_limit >= e.best_hop_limit {
+                        RETRY_RELAY_COOLDOWN_MS
+                    } else {
+                        // Longer-path timed retry: require >= 6 s separation so immediate
+                        // downstream rebroadcast echoes (< 4 s) stay suppressed (`KC-07`), while
+                        // genuine longer-path retries still forward (`KA-04`, `KC-58`).
+                        RETRY_RELAY_COOLDOWN_MS.max(6_000)
+                    };
                     if hdr.frame_type == FrameType::DmData
                         && hdr.want_ack
-                        && hdr.hop_limit >= e.best_hop_limit
                         && e.retry_relays < MAX_RETRY_RELAYS
-                        && now_ms.saturating_sub(e.last_relay_ms) >= RETRY_RELAY_COOLDOWN_MS
+                        && now_ms.saturating_sub(e.last_relay_ms) >= retry_cooldown
                     {
                         return false;
                     }
@@ -525,6 +542,7 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
 
     /// Evaluate whether `frame` should be relayed (new frame, anti-eclipse hop upgrade,
     /// single `TRANSIT_FALLBACK_FLOOD` transition, or bounded timed `want_ack` DM retry).
+    #[allow(clippy::too_many_lines)]
     pub fn evaluate_relay(&mut self, frame: &[u8], now_ms: u64) -> bool {
         let Ok(hdr) = FrameHeader::decode(frame, LORA_MAX_FRAME_LEN) else {
             return false;
@@ -553,6 +571,7 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                     let can_relay = hdr.hop_limit > 0;
                     e.best_hop_limit = hdr.hop_limit;
                     e.relayed = can_relay;
+                    e.hop_upgraded = false;
                     e.fallback_relayed = can_relay && is_fallback;
                     e.retry_relays = 0;
                     e.last_ms = now_ms;
@@ -561,34 +580,53 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                     }
                     return can_relay;
                 }
-                if hdr.hop_limit > e.best_hop_limit
+                // Anti-eclipse hop upgrade (KA-37, bounded to once per digest so an attacker
+                // cannot repeatedly trigger relays, burn `fallback_relayed`, or reset
+                // `last_relay_ms` to starve honest attempt 2 / attempt 3 retries — KC-58).
+                if !e.hop_upgraded
+                    && hdr.hop_limit > e.best_hop_limit
                     && hdr.hop_limit <= hdr.hop_start
                     && hdr.hop_limit > 0
                 {
+                    let was_relayed = e.relayed;
                     e.best_hop_limit = hdr.hop_limit;
+                    e.hop_upgraded = true;
                     e.relayed = true;
-                    e.fallback_relayed |= is_fallback;
                     e.last_ms = now_ms;
-                    e.last_relay_ms = now_ms;
+                    if !was_relayed {
+                        e.last_relay_ms = now_ms;
+                    }
                     return true;
                 }
-                // KA-04: permit exactly ONE additional relay when TRANSIT_FALLBACK_FLOOD transitions 0->1.
-                if is_fallback && !e.fallback_relayed && hdr.hop_limit > 0 {
+                // KA-04 / KC-58: permit ONE additional relay when TRANSIT_FALLBACK_FLOOD transitions
+                // 0->1 after the retry cooldown (so an early injected fallback copy immediately
+                // after attempt 1 cannot consume the fallback allowance before attempt 3!).
+                if is_fallback
+                    && !e.fallback_relayed
+                    && hdr.hop_limit > 0
+                    && (!e.relayed
+                        || now_ms.saturating_sub(e.last_relay_ms) >= RETRY_RELAY_COOLDOWN_MS)
+                {
                     e.fallback_relayed = true;
                     e.relayed = true;
                     e.last_ms = now_ms;
                     e.last_relay_ms = now_ms;
                     return true;
                 }
-                // KA-04 / KC-07: permit bounded timed retries for reliable `want_ack` DM_DATA frames
-                // ONLY when `hop_limit >= best_hop_limit` so a downstream neighbor's rebroadcast
-                // echo (strictly lower `hop_limit`) is never mistaken for an originator retry.
+                // KA-04 / KC-07 / KC-58: permit bounded timed retries for reliable `want_ack`
+                // DM_DATA frames. Immediate downstream rebroadcast echoes (< 6 s with lower
+                // `hop_limit`) are still rejected (`KC-07`), while honest longer-path retries
+                // arriving >= 6 s later are forwarded (`KA-04`).
+                let retry_cooldown = if hdr.hop_limit >= e.best_hop_limit {
+                    RETRY_RELAY_COOLDOWN_MS
+                } else {
+                    RETRY_RELAY_COOLDOWN_MS.max(6_000)
+                };
                 if hdr.frame_type == FrameType::DmData
                     && hdr.want_ack
                     && hdr.hop_limit > 0
-                    && hdr.hop_limit >= e.best_hop_limit
                     && e.retry_relays < MAX_RETRY_RELAYS
-                    && now_ms.saturating_sub(e.last_relay_ms) >= RETRY_RELAY_COOLDOWN_MS
+                    && now_ms.saturating_sub(e.last_relay_ms) >= retry_cooldown
                 {
                     e.retry_relays = e.retry_relays.saturating_add(1);
                     e.relayed = true;
@@ -615,6 +653,7 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                 digest,
                 best_hop_limit: hdr.hop_limit,
                 relayed: can_relay,
+                hop_upgraded: false,
                 fallback_relayed: can_relay && is_fallback,
                 retry_relays: 0,
                 last_ms: now_ms,

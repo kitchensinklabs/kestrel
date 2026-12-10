@@ -662,6 +662,55 @@ struct PendingHandshake {
     initiated_ms: u64,
 }
 
+/// Storage-medium endurance profile governing the ordinary-traffic KENC flash budget (`KC-53`).
+///
+/// Derived from a 5-year 24/7 continuous service-life target across two alternating KENC slots:
+/// - `Nor100k` (100,000 min P/E cycles — confirmed on ESP32-S3/P4 GigaDevice/module NOR):
+///   `<= 4` ordinary commits/h and `<= 96` commits/24h (`<= 4.0/h`, below the 4.6/h ceiling).
+/// - `Nvmc10k` (10,000 min P/E cycles — nRF52840 internal NVMC & conservative default for
+///   unconfirmed parts): `<= 11` ordinary commits/24h (`~0.46/h`) with a 2-commit/h burst
+///   allowance paid back across the 24h window.
+///
+/// User-initiated settings/pairing/group commands are outside this budget; remotely-triggered
+/// structural writes (`SenderKeyInstalled`) use their own separate tight cap (`KC-16`, `KC-54`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashWearProfile {
+    /// 100,000-cycle SPI NOR (ESP32-S3 / ESP32-P4 confirmed fleet).
+    Nor100k,
+    /// 10,000-cycle internal NVMC (nRF52840) or conservative unconfirmed medium.
+    Nvmc10k,
+}
+
+impl FlashWearProfile {
+    const fn max_ordinary_per_day(self) -> u16 {
+        match self {
+            Self::Nor100k => 96,
+            Self::Nvmc10k => 11,
+        }
+    }
+
+    const fn max_ordinary_per_hour(self) -> u8 {
+        match self {
+            Self::Nor100k => 4,
+            Self::Nvmc10k => 2,
+        }
+    }
+
+    const fn max_per_file_per_hour(self) -> u8 {
+        match self {
+            Self::Nor100k => 2,
+            Self::Nvmc10k => 1,
+        }
+    }
+
+    const fn debounce_ms(self) -> u64 {
+        match self {
+            Self::Nor100k => 900_000,   // 15 minutes
+            Self::Nvmc10k => 7_800_000, // 130 minutes
+        }
+    }
+}
+
 /// Interactive Kestrel v1 RF hardware bench controller.
 pub struct BenchApp<
     B: Sx126xBus,
@@ -719,7 +768,6 @@ pub struct BenchApp<
     last_replay_save_ms: u64,
     replay_saves_hour_start_ms: u64,
     replay_saves_this_hour: u8,
-    group_replay_saves_this_hour: u8,
     replay_save_backoff_until_ms: u64,
     replay_save_fail_streak: u8,
     last_groups_save_ms: u64,
@@ -728,6 +776,12 @@ pub struct BenchApp<
     groups_save_backoff_until_ms: u64,
     groups_save_fail_streak: u8,
     groups_ever_saved: bool,
+    last_skd_save_ms: u64,
+    skd_saves_hour_start_ms: u64,
+    skd_saves_this_hour: u8,
+    flash_wear_profile: FlashWearProfile,
+    ordinary_commits_day_start_ms: u64,
+    ordinary_commits_this_day: u16,
     headline: [u8; 32],
     headline_len: usize,
     last_msg: [u8; 48],
@@ -1413,7 +1467,6 @@ impl<
             last_replay_save_ms: boot_ms,
             replay_saves_hour_start_ms: boot_ms,
             replay_saves_this_hour: 0,
-            group_replay_saves_this_hour: 0,
             replay_save_backoff_until_ms: 0,
             replay_save_fail_streak: 0,
             last_groups_save_ms: boot_ms,
@@ -1422,6 +1475,12 @@ impl<
             groups_save_backoff_until_ms: 0,
             groups_save_fail_streak: 0,
             groups_ever_saved: false,
+            last_skd_save_ms: 0,
+            skd_saves_hour_start_ms: boot_ms,
+            skd_saves_this_hour: 0,
+            flash_wear_profile: FlashWearProfile::Nor100k,
+            ordinary_commits_day_start_ms: boot_ms,
+            ordinary_commits_this_day: 0,
             headline: [0u8; 32],
             headline_len: 0,
             last_msg: [0u8; 48],
@@ -2399,42 +2458,46 @@ impl<
             }
         }
 
-        // 2b. Debounced replay-table persistence (`KA-22`, `KA-23`, `KC-14` failure backoff)
+        // 2b. Per-medium ordinary-traffic flash wear budget (`KC-53`, `KA-10`, `KA-22`, `KC-14`):
+        // Derived from 5-year 24/7 continuous service life across two alternating KENC slots:
+        // - `Nor100k` (ESP32 100k-cycle NOR): <= 4/h and <= 96/24h (<= 4.0/h vs 4.6/h ceiling)
+        // - `Nvmc10k` (nRF52840 10k-cycle NVMC): <= 11/24h (~0.46/h) with 2/h burst paid back.
+        if now.saturating_sub(self.replay_saves_hour_start_ms) >= 3_600_000 {
+            self.replay_saves_hour_start_ms = now;
+            self.replay_saves_this_hour = 0;
+            self.groups_saves_hour_start_ms = now;
+            self.groups_saves_this_hour = 0;
+        }
+        if now.saturating_sub(self.ordinary_commits_day_start_ms) >= 86_400_000 {
+            self.ordinary_commits_day_start_ms = now;
+            self.ordinary_commits_this_day = 0;
+        }
+        let max_hour = self.flash_wear_profile.max_ordinary_per_hour();
+        let max_file_hour = self.flash_wear_profile.max_per_file_per_hour();
+        let max_day = self.flash_wear_profile.max_ordinary_per_day();
+        let debounce_ms = self.flash_wear_profile.debounce_ms();
+        let ordinary_commits_this_hour = self
+            .replay_saves_this_hour
+            .saturating_add(self.groups_saves_this_hour);
+
         if self.storage_ok
             && self.fault_mode.is_none()
             && self.node.replay_needs_persist()
             && now >= self.replay_save_backoff_until_ms
         {
-            if now.saturating_sub(self.replay_saves_hour_start_ms) >= 3_600_000 {
-                self.replay_saves_hour_start_ms = now;
-                self.replay_saves_this_hour = 0;
-                self.group_replay_saves_this_hour = 0;
-            }
-            let is_group_replay = self.node.group_replay_needs_persist();
-            let (due, under_cap) = if is_group_replay {
-                (
-                    self.node.replay_crossed_stride()
-                        || now.saturating_sub(self.last_replay_save_ms) >= 2_000,
-                    self.group_replay_saves_this_hour < 60,
-                )
-            } else {
-                (
-                    self.node.replay_crossed_stride()
-                        || now.saturating_sub(self.last_replay_save_ms) >= 60_000,
-                    self.replay_saves_this_hour < 12,
-                )
-            };
+            let due = self.node.replay_crossed_stride()
+                || now.saturating_sub(self.last_replay_save_ms) >= debounce_ms;
+            let under_cap = self.replay_saves_this_hour < max_file_hour
+                && ordinary_commits_this_hour < max_hour
+                && self.ordinary_commits_this_day < max_day;
             if due && under_cap {
                 if self.node.save_replay_table(&mut self.storage).is_ok() {
                     self.node.clear_replay_dirty();
                     self.last_replay_save_ms = now;
                     self.replay_save_fail_streak = 0;
-                    if is_group_replay {
-                        self.group_replay_saves_this_hour =
-                            self.group_replay_saves_this_hour.saturating_add(1);
-                    } else {
-                        self.replay_saves_this_hour = self.replay_saves_this_hour.saturating_add(1);
-                    }
+                    self.replay_saves_this_hour = self.replay_saves_this_hour.saturating_add(1);
+                    self.ordinary_commits_this_day =
+                        self.ordinary_commits_this_day.saturating_add(1);
                 } else {
                     // KC-14: Exponential backoff on failing flash save (never erase every poll!).
                     let shift = u32::from(self.replay_save_fail_streak.min(6));
@@ -2445,24 +2508,21 @@ impl<
             }
         }
 
-        // 2c. Stride & debounced `groups.bin` persistence (`KA-10`, `KC-16`, `KC-14`)
+        // 2c. Stride & debounced `groups.bin` persistence (`KA-10`, `KC-53`, `KC-14`)
+        let ordinary_commits_this_hour = self
+            .replay_saves_this_hour
+            .saturating_add(self.groups_saves_this_hour);
         if self.storage_ok
             && self.fault_mode.is_none()
             && self.node.groups_needs_persist()
             && now >= self.groups_save_backoff_until_ms
         {
-            if now.saturating_sub(self.groups_saves_hour_start_ms) >= 3_600_000 {
-                self.groups_saves_hour_start_ms = now;
-                self.groups_saves_this_hour = 0;
-            }
             let stride_due = self.node.groups_crossed_stride();
-            let debounce_due =
-                !self.groups_ever_saved || now.saturating_sub(self.last_groups_save_ms) >= 15_000;
-            let under_cap = if stride_due {
-                self.groups_saves_this_hour < 32
-            } else {
-                self.groups_saves_this_hour < 12
-            };
+            let debounce_due = !self.groups_ever_saved
+                || now.saturating_sub(self.last_groups_save_ms) >= debounce_ms;
+            let under_cap = self.groups_saves_this_hour < max_file_hour
+                && ordinary_commits_this_hour < max_hour
+                && self.ordinary_commits_this_day < max_day;
             if (stride_due || debounce_due) && under_cap {
                 if self.node.save_groups(&mut self.storage).is_ok() {
                     self.node.clear_groups_dirty();
@@ -2470,6 +2530,8 @@ impl<
                     self.groups_ever_saved = true;
                     self.groups_save_fail_streak = 0;
                     self.groups_saves_this_hour = self.groups_saves_this_hour.saturating_add(1);
+                    self.ordinary_commits_this_day =
+                        self.ordinary_commits_this_day.saturating_add(1);
                 } else {
                     let shift = u32::from(self.groups_save_fail_streak.min(6));
                     let backoff = 5_000u64.saturating_mul(1u64 << shift);
@@ -2833,6 +2895,11 @@ impl<
 
     /// Configure `BenchApp` for a radio-less BLE 5.0 USB dongle (`KS-BLE-1` piconet + USB-CDC).
     ///
+    /// Configure the flash wear budget profile for this board's persistent storage medium (`KC-53`).
+    pub fn set_flash_wear_profile(&mut self, profile: FlashWearProfile) {
+        self.flash_wear_profile = profile;
+    }
+
     /// Suppresses the missing-SX1262 LED fault blink and routes `group`/`beacon`/`dm` commands
     /// directly onto connected BLE piconet links.
     pub fn set_ble_only_mode(&mut self) {
@@ -3367,9 +3434,35 @@ impl<
                         }
                     }
                 }
-                // KC-16: Persist updated SKD through debounced/capped `groups_dirty` path in `poll()`
-                // instead of forcing an immediate flash sector erase per SKD frame.
-                self.node.mark_groups_dirty();
+                // KC-54 + KC-16: A genuinely NEW or rotated `SenderKeyDist` MUST persist
+                // immediately (bypassing the ordinary-chat cap so a reboot after `rekey` never
+                // loses the new key!), while still bounding insider SKD-spam to <= 4/h (min 60 s).
+                if self.storage_ok && self.fault_mode.is_none() {
+                    if now.saturating_sub(self.skd_saves_hour_start_ms) >= 3_600_000 {
+                        self.skd_saves_hour_start_ms = now;
+                        self.skd_saves_this_hour = 0;
+                    }
+                    let allow_skd_save = self.skd_saves_this_hour < 4
+                        && (self.last_skd_save_ms == 0
+                            || now.saturating_sub(self.last_skd_save_ms) >= 60_000);
+                    if allow_skd_save && self.node.save_groups(&mut self.storage).is_ok() {
+                        self.node.clear_groups_dirty();
+                        self.last_groups_save_ms = now;
+                        self.groups_ever_saved = true;
+                        self.last_skd_save_ms = now;
+                        self.skd_saves_this_hour = self.skd_saves_this_hour.saturating_add(1);
+                    } else {
+                        self.node.mark_groups_dirty();
+                    }
+                    // KC-09: Persist protected group member keys immediately so first reboot never
+                    // forgets the sender whose SKD we just installed.
+                    if self.node.save_keystore(&mut self.storage).is_ok() {
+                        self.node.clear_keystore_dirty();
+                        self.last_keystore_save_ms = now;
+                    }
+                } else {
+                    self.node.mark_groups_dirty();
+                }
                 // KA-02: Reciprocate our own SKD once per 60 s per peer so out-of-order `group_add`
                 // heals automatically without manual `skd` commands.
                 let should_recip = !matches!(
@@ -3408,6 +3501,10 @@ impl<
                     rssi_dbm,
                     snr_db
                 );
+            }
+            RxEvent::SenderKeyUnchanged { .. } => {
+                // KC-60 & KC-16: Identical/already-installed SKD — key material already wiped,
+                // zero flash write, never logged or displayed as a phantom DM!
             }
             RxEvent::GroupDelivered {
                 group_idx,
@@ -3594,9 +3691,11 @@ impl<
         }
 
         if !via_ble && report.relay_len > 0 {
-            // KA-07: Draw a uniform CSPRNG slot inside `[min_slots, max_slots]` (preserving
-            // SNR weighting and role tier separation) with slot duration proportional to frame
-            // airtime so sibling relays spread cleanly and duplicate cancellation can fire.
+            // KA-07 / KC-50 / KC-51: Role-tiered, SNR-weighted CSMA relay delay with healthy
+            // low-SNR sibling spread (`60 ms/slot` at -20 dB on Bench -> 480 ms across 8 siblings)
+            // and bounded upper tails so 3-hop Client and RouterFill links stay strictly inside
+            // the dynamic DM retry timer while preserving strict `Backbone < Client < RouterFill`
+            // separation AND staying strictly outside the `80..140 ms` ACK quiet gap!
             let airtime_ms = kestrel_core::routing::lora_airtime_ms(
                 report.relay_len,
                 self.lora_cfg.spreading_factor,
@@ -3605,7 +3704,7 @@ impl<
                 self.lora_cfg.preamble_syms,
             )
             .unwrap_or(240);
-            let slot_unit_ms = u64::from((airtime_ms / 24).clamp(8, 14));
+            let unit_ms = u64::from((airtime_ms / 24).clamp(24, 48));
             let mut rb = [0u8; 4];
             let rand_u32 = if self.rng.fill_bytes(&mut rb).is_ok() {
                 u32::from_le_bytes(rb)
@@ -3620,11 +3719,47 @@ impl<
                 }
                 None => 1,
             };
-            let sub_jitter = u64::from((rand_u32 >> 16) % (slot_unit_ms as u32).max(1));
-            let delay_ms = u64::from(chosen_slot)
-                .saturating_mul(slot_unit_ms)
-                .saturating_add(30)
-                .saturating_add(sub_jitter);
+            let client_base_ms = 480u64.saturating_add(unit_ms.saturating_mul(2));
+            let client_max_span_ms = unit_ms
+                .saturating_mul(14)
+                .saturating_add(248u64.saturating_mul(unit_ms) / 12);
+            let sub_jitter = u64::from((rand_u32 >> 16) % (unit_ms as u32).max(1));
+            let delay_ms = if chosen_slot < 16 {
+                // RouterBackbone (`0..15`): strictly after `80..140 ms` ACK quiet gap.
+                160u64
+                    .saturating_add(u64::from(chosen_slot).saturating_mul(unit_ms / 2))
+                    .saturating_add(sub_jitter / 2)
+            } else if chosen_slot < 272 {
+                // Client (`16..271`): wide 2*unit spacing on low-SNR tier (`rel <= 7`) to avoid
+                // sibling collisions (`KC-50`), smooth bounded slope on high-SNR tier.
+                let rel = u64::from(chosen_slot - 16);
+                let offset_ms = if rel <= 7 {
+                    rel.saturating_mul(unit_ms.saturating_mul(2))
+                } else {
+                    unit_ms
+                        .saturating_mul(14)
+                        .saturating_add((rel - 7).saturating_mul(unit_ms) / 12)
+                };
+                client_base_ms
+                    .saturating_add(offset_ms)
+                    .saturating_add(sub_jitter)
+            } else {
+                // RouterFill (`272..527`): strictly after worst-case Client window.
+                let fill_base_ms = client_base_ms
+                    .saturating_add(client_max_span_ms)
+                    .saturating_add(unit_ms.saturating_mul(2));
+                let rel = u64::from(chosen_slot - 272);
+                let offset_ms = if rel <= 7 {
+                    rel.saturating_mul(unit_ms)
+                } else {
+                    unit_ms
+                        .saturating_mul(7)
+                        .saturating_add((rel - 7).saturating_mul(unit_ms) / 16)
+                };
+                fill_base_ms
+                    .saturating_add(offset_ms)
+                    .saturating_add(sub_jitter)
+            };
             let relay_tag = if matches!(
                 report.event,
                 RxEvent::GroupDelivered { .. } | RxEvent::BeaconAccepted { .. }
@@ -3930,6 +4065,7 @@ impl<
             // Commit per-peer monotonic `(epoch, seq)` into persisted replay table ONLY after
             // Msg1 AEAD authenticated and session installed (KST-08, KA-11).
             let _ = self.node.commit_peer_replay(hdr.src_id, hdr.epoch, hdr.seq);
+            self.node.set_peer_rx_hops(&peer.node_id, hops_taken);
             let installed_as_pending = !installed_active;
             if installed_active {
                 self.last_sas = Some(sas);
@@ -4011,6 +4147,7 @@ impl<
                         return;
                     }
                     self.node.set_peer_hs_epoch(&hdr.src_id, hdr.epoch);
+                    self.node.set_peer_rx_hops(&hdr.src_id, hops_taken);
                     self.last_sas = Some(sas);
                     self.set_headline("NOISE_IK LINK UP");
                     #[cfg(feature = "debug-plaintext-cli")]
@@ -4353,7 +4490,14 @@ impl<
                                 .is_some_and(|g| g.allow_member(pid).is_ok());
                             if added {
                                 let saved = if self.storage_ok {
-                                    self.node.save_groups(&mut self.storage).is_ok()
+                                    let g_ok = self.node.save_groups(&mut self.storage).is_ok();
+                                    // KC-09: Immediately persist `peers.bin` when adding a group
+                                    // member so the VERY FIRST reboot never forgets group members!
+                                    if self.node.save_keystore(&mut self.storage).is_ok() {
+                                        self.node.clear_keystore_dirty();
+                                        self.last_keystore_save_ms = now;
+                                    }
+                                    g_ok
                                 } else {
                                     false
                                 };
