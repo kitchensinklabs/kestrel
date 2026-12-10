@@ -335,23 +335,58 @@ impl<'d> Ssd1681Epaper<'d> {
         self.send_cmd(0x4F);
         self.send_data(&[0x00, 0x00]);
         self.send_cmd(ram_cmd);
-        // Send via stack RAM buffer (128-byte chunks) so EasyDMA always reads from RAM.
-        let mut ram = [0u8; 128];
-        self.dc.set_high();
-        self.cs.set_low();
-        for chunk in self.fb.chunks(ram.len()) {
-            if invert {
-                for (dst, &src) in ram[..chunk.len()].iter_mut().zip(chunk.iter()) {
-                    *dst = !src;
+        #[cfg(not(feature = "techo-lite"))]
+        {
+            // LilyGO T-Echo mounts the 200x200 GDEH0154D67 panel 90 deg CW relative to the
+            // upright case (antenna up, USB-C down). Rotate the upright logical framebuffer
+            // 90 deg CCW when streaming into SSD1681 RAM so the physical screen is upright
+            // while keeping `self.fb` (and `fb_snap`) upright:
+            //   panel (px, py) <- logical (x = WIDTH - 1 - py, y = px)
+            const _: () = assert!(WIDTH == HEIGHT && WIDTH % 8 == 0);
+            let mut row = [0u8; ROW_BYTES];
+            self.dc.set_high();
+            self.cs.set_low();
+            for py in 0..HEIGHT {
+                let src_x = (WIDTH - 1) - py;
+                let src_byte_col = src_x / 8;
+                let src_mask = 0x80u8 >> (src_x & 7);
+                for (bx, dst) in row.iter_mut().enumerate() {
+                    let mut out = 0u8;
+                    let base_y = bx * 8;
+                    for b in 0..8 {
+                        let src_y = base_y + b;
+                        if (self.fb[src_y * ROW_BYTES + src_byte_col] & src_mask) != 0 {
+                            out |= 0x80u8 >> b;
+                        }
+                    }
+                    *dst = if invert { !out } else { out };
                 }
-            } else {
-                ram[..chunk.len()].copy_from_slice(chunk);
+                if self.spi.blocking_write(&row).is_err() {
+                    self.spi_errors = self.spi_errors.saturating_add(1);
+                }
             }
-            if self.spi.blocking_write(&ram[..chunk.len()]).is_err() {
-                self.spi_errors = self.spi_errors.saturating_add(1);
-            }
+            self.cs.set_high();
         }
-        self.cs.set_high();
+        #[cfg(feature = "techo-lite")]
+        {
+            // Send via stack RAM buffer (128-byte chunks) so EasyDMA always reads from RAM.
+            let mut ram = [0u8; 128];
+            self.dc.set_high();
+            self.cs.set_low();
+            for chunk in self.fb.chunks(ram.len()) {
+                if invert {
+                    for (dst, &src) in ram[..chunk.len()].iter_mut().zip(chunk.iter()) {
+                        *dst = !src;
+                    }
+                } else {
+                    ram[..chunk.len()].copy_from_slice(chunk);
+                }
+                if self.spi.blocking_write(&ram[..chunk.len()]).is_err() {
+                    self.spi_errors = self.spi_errors.saturating_add(1);
+                }
+            }
+            self.cs.set_high();
+        }
     }
 
     fn flush_panel(&mut self) -> bool {

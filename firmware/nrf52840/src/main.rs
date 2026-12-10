@@ -29,11 +29,13 @@ mod epaper;
 mod gps;
 
 use core::cell::RefCell;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::fmt::Write as _;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
+use cortex_m::peripheral::{NVIC, SCB, SYST};
 use embassy_executor::Spawner;
-use embassy_futures::join::join;
 use embassy_nrf::gpio::{Input, Level, Output, OutputDrive, Pull};
+use embassy_nrf::interrupt::InterruptExt as _;
 use embassy_nrf::pac;
 use embassy_nrf::rng::Rng;
 #[cfg(not(feature = "dongle"))]
@@ -70,15 +72,402 @@ use nrf_mpsl::{
     Peripherals as MpslPeripherals, SessionMem,
 };
 use nrf_sdc::{self as sdc, Peripherals as SdcPeripherals, SoftdeviceController};
-use panic_halt as _;
 use static_cell::StaticCell;
+
+/// Retained flags in `POWER.GPREGRET2` (not used by the Adafruit nRF52 bootloader, which uses
+/// `GPREGRET`). All 8 bits are mutually disjoint and set by read-modify-write so flags never
+/// clobber each other:
+/// - bit 0: clean-start self-reset guard (`CLEAN_RESET_DONE`)
+/// - bits 1..=4: dirty bootloader-handoff causes preserved across self-reset (`DIRTY_*`)
+/// - bit 5: previous `HardFault` (`HARDFAULT_FLAG`)
+/// - bit 6: previous unbound IRQ (`DEFAULT_IRQ_FLAG`)
+/// - bit 7: previous Rust panic (`PANIC_FLAG`)
+const GPREGRET2_CLEAN_RESET_DONE: u8 = 1 << 0;
+const GPREGRET2_DIRTY_NVIC0: u8 = 1 << 1;
+const GPREGRET2_DIRTY_NVIC1: u8 = 1 << 2;
+const GPREGRET2_DIRTY_POWER: u8 = 1 << 3;
+const GPREGRET2_DIRTY_USBD: u8 = 1 << 4;
+const GPREGRET2_DIRTY_MASK: u8 =
+    GPREGRET2_DIRTY_NVIC0 | GPREGRET2_DIRTY_NVIC1 | GPREGRET2_DIRTY_POWER | GPREGRET2_DIRTY_USBD;
+const GPREGRET2_HARDFAULT_FLAG: u8 = 1 << 5;
+const GPREGRET2_DEFAULT_IRQ_FLAG: u8 = 1 << 6;
+const GPREGRET2_PANIC_FLAG: u8 = 1 << 7;
+
+/// Bitmask of the 6 `POWER` interrupt bits in the shared `POWER`/`CLOCK` `INTENSET`/`INTENCLR`
+/// register (`0x4000_0304`/`0x4000_0308`): POFWARN(2), SLEEPENTER(5), SLEEPEXIT(6),
+/// USBDETECTED(7), USBREMOVED(8), USBPWRRDY(9). Leaves all `CLOCK` bits (`0,1,3,4,10,11`) clear.
+const POWER_INTEN_MASK: u32 = 0x0000_03E4;
+
+const DIRTY_BOOT_MAGIC: u32 = 0x4B53_4442; // "KSDB"
+const FAULT_RECORD_MAGIC: u32 = 0x4B53_4652; // "KSFR"
+const FAULT_KIND_HARDFAULT: u32 = 1;
+const FAULT_KIND_DEFAULT_IRQ: u32 = 2;
+const FAULT_KIND_PANIC: u32 = 3;
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct DirtyBootSnapshot {
+    magic: u32,
+    iser0: u32,
+    iser1: u32,
+    pwrclk_ien: u32,
+    pwr_events: u32,
+    usbd_en: u32,
+    usbd_inten: u32,
+    resetreas: u32,
+    checksum: u32,
+}
+
+impl DirtyBootSnapshot {
+    #[allow(clippy::too_many_arguments)]
+    const fn compute_checksum(
+        magic: u32,
+        iser0: u32,
+        iser1: u32,
+        pwrclk_ien: u32,
+        pwr_events: u32,
+        usbd_en: u32,
+        usbd_inten: u32,
+        resetreas: u32,
+    ) -> u32 {
+        (magic ^ iser0 ^ iser1 ^ pwrclk_ien ^ pwr_events ^ usbd_en ^ usbd_inten ^ resetreas)
+            .wrapping_add(0x9E37_79B9)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    const fn new(
+        iser0: u32,
+        iser1: u32,
+        pwrclk_ien: u32,
+        pwr_events: u32,
+        usbd_en: u32,
+        usbd_inten: u32,
+        resetreas: u32,
+    ) -> Self {
+        Self {
+            magic: DIRTY_BOOT_MAGIC,
+            iser0,
+            iser1,
+            pwrclk_ien,
+            pwr_events,
+            usbd_en,
+            usbd_inten,
+            resetreas,
+            checksum: Self::compute_checksum(
+                DIRTY_BOOT_MAGIC,
+                iser0,
+                iser1,
+                pwrclk_ien,
+                pwr_events,
+                usbd_en,
+                usbd_inten,
+                resetreas,
+            ),
+        }
+    }
+
+    const fn is_valid(&self) -> bool {
+        self.magic == DIRTY_BOOT_MAGIC
+            && self.checksum
+                == Self::compute_checksum(
+                    self.magic,
+                    self.iser0,
+                    self.iser1,
+                    self.pwrclk_ien,
+                    self.pwr_events,
+                    self.usbd_en,
+                    self.usbd_inten,
+                    self.resetreas,
+                )
+    }
+}
+
+/// Retained across pin/soft resets in `.uninit` RAM so fault diagnostics survive even when a
+/// manual reset button press clears `POWER.GPREGRET2` (`KC-121`).
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct FaultRecord {
+    magic: u32,
+    kind: u32,
+    irqn: i32,
+    checksum: u32,
+}
+
+impl FaultRecord {
+    const fn compute_checksum(magic: u32, kind: u32, irqn: i32) -> u32 {
+        (magic ^ kind ^ (irqn as u32)).wrapping_add(0x85EB_CA6B)
+    }
+
+    const fn new(kind: u32, irqn: i32) -> Self {
+        Self {
+            magic: FAULT_RECORD_MAGIC,
+            kind,
+            irqn,
+            checksum: Self::compute_checksum(FAULT_RECORD_MAGIC, kind, irqn),
+        }
+    }
+
+    const fn is_valid(&self) -> bool {
+        self.magic == FAULT_RECORD_MAGIC
+            && self.checksum == Self::compute_checksum(self.magic, self.kind, self.irqn)
+    }
+}
+
+/// Retained across `SCB::sys_reset()` in `.uninit` (untouched by `cortex-m-rt` `.bss` zeroing)
+/// so the post-cleanup boot banner reports exact raw handover registers (`KC-112`). `GPREGRET2`
+/// bits remain the hardware loop-guard record even if a bootloader overwrites RAM.
+#[link_section = ".uninit.kestrel_dirty_boot"]
+static mut DIRTY_BOOT_SNAPSHOT: core::mem::MaybeUninit<DirtyBootSnapshot> =
+    core::mem::MaybeUninit::uninit();
+
+#[link_section = ".uninit.kestrel_fault_record"]
+static mut FAULT_RECORD: core::mem::MaybeUninit<FaultRecord> = core::mem::MaybeUninit::uninit();
+
+fn read_power_events_mask() -> u32 {
+    let pwr = pac::POWER;
+    let mut m = 0u32;
+    if pwr.events_pofwarn().read() != 0 {
+        m |= 1 << 2;
+    }
+    if pwr.events_sleepenter().read() != 0 {
+        m |= 1 << 5;
+    }
+    if pwr.events_sleepexit().read() != 0 {
+        m |= 1 << 6;
+    }
+    if pwr.events_usbdetected().read() != 0 {
+        m |= 1 << 7;
+    }
+    if pwr.events_usbremoved().read() != 0 {
+        m |= 1 << 8;
+    }
+    if pwr.events_usbpwrrdy().read() != 0 {
+        m |= 1 << 9;
+    }
+    m
+}
+
+fn fault_halt_with_flag(flag: u8, kind: u32, irqn: i32) -> ! {
+    cortex_m::interrupt::disable();
+    // Record fault marker in BOTH `.uninit` RAM (`KC-121`, survives pin reset) and `GPREGRET2`,
+    // and drop the USB D+ pull-up so a halted processor cleanly disconnects instead of leaving
+    // a stale host device handle.
+    let rec = FaultRecord::new(kind, irqn);
+    unsafe {
+        core::ptr::write_volatile(
+            core::ptr::addr_of_mut!(FAULT_RECORD).cast::<FaultRecord>(),
+            rec,
+        );
+    }
+    let g2 = pac::POWER.gpregret2().read().0 as u8;
+    pac::POWER
+        .gpregret2()
+        .write_value(pac::power::regs::Gpregret2(u32::from(g2 | flag)));
+    pac::USBD.usbpullup().write(|w| w.set_connect(false));
+    cortex_m::asm::dsb();
+    loop {
+        cortex_m::asm::nop();
+    }
+}
+
+#[panic_handler]
+fn kestrel_panic(_info: &core::panic::PanicInfo<'_>) -> ! {
+    fault_halt_with_flag(GPREGRET2_PANIC_FLAG, FAULT_KIND_PANIC, 0)
+}
+
+#[cortex_m_rt::exception]
+unsafe fn HardFault(_ef: &cortex_m_rt::ExceptionFrame) -> ! {
+    fault_halt_with_flag(GPREGRET2_HARDFAULT_FLAG, FAULT_KIND_HARDFAULT, -13)
+}
+
+#[cortex_m_rt::exception]
+unsafe fn DefaultHandler(irqn: i16) {
+    fault_halt_with_flag(
+        GPREGRET2_DEFAULT_IRQ_FLAG,
+        FAULT_KIND_DEFAULT_IRQ,
+        i32::from(irqn),
+    )
+}
+
+static POWER_GUARD_HITS: AtomicU32 = AtomicU32::new(0);
+
+/// Secondary `CLOCK_POWER` handler bound right after `nrf_mpsl::ClockInterruptHandler` as a
+/// defense-in-depth guard for the suspected `KC-112` handover mechanism (the hardware-proven cure
+/// is the clean-start self-reset in `main()`).
+///
+/// On nRF52840, `CLOCK` and `POWER` share IRQ 0 (`CLOCK_POWER`) as well as `INTENSET`
+/// (`0x4000_0304`) and `INTENCLR` (`0x4000_0308`) with disjoint bit masks. This firmware uses
+/// `SoftwareVbusDetect` and does not use `POWER` interrupts; if any of the 6 `POWER` interrupt
+/// enable bits (`POWER_INTEN_MASK = 0x3E4`) is ever found set on IRQ 0 entry, this handler masks
+/// only those 6 bits (never touching MPSL's `CLOCK` bits), clears the 6 `POWER` event registers
+/// with an APB read-back barrier, and increments `POWER_GUARD_HITS`. Do not bind a `POWER`
+/// interrupt user (such as `HardwareVbusDetect`) alongside this guard without removing it.
+struct PowerIrqGuardHandler;
+
+impl embassy_nrf::interrupt::typelevel::Handler<embassy_nrf::interrupt::typelevel::CLOCK_POWER>
+    for PowerIrqGuardHandler
+{
+    unsafe fn on_interrupt() {
+        let pwr = pac::POWER;
+        if (pwr.intenset().read().0 & POWER_INTEN_MASK) != 0 {
+            POWER_GUARD_HITS.fetch_add(1, Ordering::Relaxed);
+            pwr.intenclr().write(|w| {
+                w.set_pofwarn(true);
+                w.set_sleepenter(true);
+                w.set_sleepexit(true);
+                w.set_usbdetected(true);
+                w.set_usbremoved(true);
+                w.set_usbpwrrdy(true);
+            });
+            pwr.events_pofwarn().write_value(0);
+            pwr.events_sleepenter().write_value(0);
+            pwr.events_sleepexit().write_value(0);
+            pwr.events_usbdetected().write_value(0);
+            pwr.events_usbremoved().write_value(0);
+            pwr.events_usbpwrrdy().write_value(0);
+            // APB read-back barrier per nRF52840 Product Specification §6.1.8 so the cleared
+            // event line settles before returning from the ISR.
+            let _ = pwr.events_usbpwrrdy().read();
+        }
+    }
+}
+
+static USB_CONFIGURED: AtomicBool = AtomicBool::new(false);
+static USB_RECOVER_COUNT: AtomicU8 = AtomicU8::new(0);
+#[cfg(feature = "dev-1200-dfu")]
+static NRF_BOOT_DIAG: Mutex<CriticalSectionRawMutex, RefCell<heapless::String<384>>> =
+    Mutex::new(RefCell::new(heapless::String::new()));
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn log_nrf_boot_diag(
+    resetreas: u32,
+    nvic_iser0: u32,
+    nvic_iser1: u32,
+    pwrclk_ien: u32,
+    usbd_enable: bool,
+    cleaned_from_dirty: bool,
+    prev_dirty_bits: u8,
+    prev_hardfault: bool,
+    prev_default_irq: bool,
+    prev_panic: bool,
+    usbreg: u32,
+    prev_raw_snap: Option<DirtyBootSnapshot>,
+    prev_fault_ram: Option<FaultRecord>,
+) {
+    let mut boot_diag = heapless::String::<384>::new();
+    let _ = write!(
+        boot_diag,
+        "[KESTREL NRF_BOOT] resetreas=0x{:08x} iser0=0x{:08x} iser1=0x{:08x} pwrclk_ien=0x{:08x} usbd_en={} cleaned={} prev_dirty=0x{:x} prev_hf={} prev_dirq={} prev_panic={} usbreg=0x{:02x}",
+        resetreas,
+        nvic_iser0,
+        nvic_iser1,
+        pwrclk_ien,
+        usbd_enable as u8,
+        cleaned_from_dirty as u8,
+        prev_dirty_bits,
+        prev_hardfault as u8,
+        prev_default_irq as u8,
+        prev_panic as u8,
+        usbreg
+    );
+    match prev_fault_ram {
+        Some(f) if f.kind == FAULT_KIND_HARDFAULT => {
+            let _ = write!(boot_diag, " fault_ram=hf");
+        }
+        Some(f) if f.kind == FAULT_KIND_DEFAULT_IRQ => {
+            let _ = write!(boot_diag, " fault_ram=dirq({})", f.irqn);
+        }
+        Some(f) if f.kind == FAULT_KIND_PANIC => {
+            let _ = write!(boot_diag, " fault_ram=panic");
+        }
+        _ => {}
+    }
+    if let Some(snap) = prev_raw_snap {
+        let _ = write!(
+            boot_diag,
+            " prev_iser0=0x{:08x} prev_iser1=0x{:08x} prev_pwrclk_ien=0x{:08x} prev_pwr_ev=0x{:03x} prev_usbd_en={} prev_usbd_ien=0x{:08x} prev_rr=0x{:08x}",
+            snap.iser0,
+            snap.iser1,
+            snap.pwrclk_ien,
+            snap.pwr_events,
+            snap.usbd_en,
+            snap.usbd_inten,
+            snap.resetreas
+        );
+    } else if cleaned_from_dirty {
+        let _ = write!(boot_diag, " prev_raw=lost");
+    }
+    let _ = write!(boot_diag, "\r\n");
+    #[cfg(feature = "dev-1200-dfu")]
+    NRF_BOOT_DIAG.lock(|d| {
+        let mut slot = d.borrow_mut();
+        slot.clear();
+        let _ = slot.push_str(boot_diag.as_str());
+    });
+    console_log(boot_diag.as_str());
+}
+
+/// Force nRF52840 USBD out of `LOWPOWER` back to `ForceNormal` using the Nordic Errata 171
+/// sequence, polling for `USBWUALLOWED` / `RESUME` / `USBRESET` (bounded ~5 ms) before closing
+/// the errata window (`KC-120`).
+fn usbd_force_normal_wakeup() {
+    let usbd = pac::USBD;
+    if usbd.lowpower().read().lowpower() == pac::usbd::vals::Lowpower::LowPower {
+        unsafe {
+            if (0x4006_EC00 as *const u32).read_volatile() == 0 {
+                (0x4006_EC00 as *mut u32).write_volatile(0x0000_9375);
+            }
+            (0x4006_EC14 as *mut u32).write_volatile(0x0000_00C0);
+            (0x4006_EC00 as *mut u32).write_volatile(0x0000_9375);
+        }
+        usbd.lowpower()
+            .write(|w| w.set_lowpower(pac::usbd::vals::Lowpower::ForceNormal));
+        // Poll up to ~5 ms (Nordic nRF52840 USBD wake-up spec 0..5 ms) for wake-up completion.
+        for _ in 0..1_000u16 {
+            let cause = usbd.eventcause().read().0;
+            if (cause & ((1 << 10) | (1 << 9))) != 0 || usbd.events_usbreset().read() != 0 {
+                break;
+            }
+            cortex_m::asm::delay(320);
+        }
+        unsafe {
+            if (0x4006_EC00 as *const u32).read_volatile() == 0 {
+                (0x4006_EC00 as *mut u32).write_volatile(0x0000_9375);
+            }
+            (0x4006_EC14 as *mut u32).write_volatile(0x0000_0000);
+            (0x4006_EC00 as *mut u32).write_volatile(0x0000_9375);
+        }
+    }
+}
+
+struct KestrelUsbHandler;
+
+impl embassy_usb::Handler for KestrelUsbHandler {
+    fn reset(&mut self) {
+        USB_CONFIGURED.store(false, Ordering::Release);
+        usbd_force_normal_wakeup();
+    }
+
+    fn configured(&mut self, configured: bool) {
+        USB_CONFIGURED.store(configured, Ordering::Release);
+    }
+
+    fn suspended(&mut self, suspended: bool) {
+        // KC-120: Only force normal wakeup on host resume (`suspended == false`), never on
+        // suspend entry so USB stays cleanly in low-power mode while the bus is idle/suspended.
+        if !suspended {
+            usbd_force_normal_wakeup();
+        }
+    }
+}
 
 use crate::ble_piconet::{BleFramePkt, BleLinkEvent, BLE_EVENT_QUEUE, BLE_RX_QUEUE, BLE_TX_QUEUE};
 
 bind_interrupts!(struct Irqs {
     USBD => usb::InterruptHandler<peripherals::USBD>;
     EGU0_SWI0 => nrf_mpsl::LowPrioInterruptHandler;
-    CLOCK_POWER => nrf_mpsl::ClockInterruptHandler;
+    CLOCK_POWER => nrf_mpsl::ClockInterruptHandler, PowerIrqGuardHandler;
     RADIO => nrf_mpsl::HighPrioInterruptHandler;
     TIMER0 => nrf_mpsl::HighPrioInterruptHandler;
     RTC0 => nrf_mpsl::HighPrioInterruptHandler;
@@ -114,22 +503,30 @@ const DFU_MAGIC_DEFAULT: u8 = 0xB1;
 #[cfg(feature = "dongle-nordic")]
 const DFU_MAGIC_SERIAL_ONLY: u8 = 0xB1;
 
-async fn flush_kenc_and_enter_dfu(
+async fn flush_kenc_and_reset(
     cdc: &mut CdcAcmClass<'static, UsbDriver<'static, &'static SoftwareVbusDetect>>,
-    magic: u8,
+    dfu_magic: Option<u8>,
 ) -> ! {
-    // Wait up to 400 ms for any pending MPSL timeslot KENC flash write to finish cleanly.
-    for _ in 0..20 {
-        if KENC_DIRTY_MASK.load(Ordering::Acquire) == 0 {
+    // KC-122: Wait up to 800 ms for both queued (`KENC_DIRTY_MASK`) and in-flight
+    // (`KENC_FLUSH_BUSY`) MPSL timeslot KENC flash writes to complete cleanly before reset.
+    for _ in 0..40 {
+        if KENC_DIRTY_MASK.load(Ordering::Acquire) == 0 && !KENC_FLUSH_BUSY.load(Ordering::Acquire)
+        {
             break;
         }
         Timer::after(Duration::from_millis(20)).await;
     }
-    let _ = cdc
-        .write_packet(b"\r\n[KESTREL DFU] entering nRF52840 bootloader...\r\n")
-        .await;
+    let banner: &[u8] = if dfu_magic.is_some() {
+        b"\r\n[KESTREL DFU] entering nRF52840 bootloader...\r\n"
+    } else {
+        b"\r\n[KESTREL REBOOT] resetting nRF52840...\r\n"
+    };
+    let _ = cdc.write_packet(banner).await;
     Timer::after(Duration::from_millis(120)).await;
-    pac::POWER.gpregret().write(|w| w.set_gpregret(magic));
+    pac::POWER
+        .gpregret()
+        .write(|w| w.set_gpregret(dfu_magic.unwrap_or(0)));
+    cortex_m::asm::dsb();
     cortex_m::peripheral::SCB::sys_reset();
 }
 
@@ -238,6 +635,7 @@ fn slot_bit_for_page(page: usize) -> u8 {
 static KENC_MIRROR: Mutex<CriticalSectionRawMutex, RefCell<[u8; KENC_TOTAL_BYTES]>> =
     Mutex::new(RefCell::new([0xFFu8; KENC_TOTAL_BYTES]));
 static KENC_DIRTY_MASK: AtomicU8 = AtomicU8::new(0);
+static KENC_FLUSH_BUSY: AtomicBool = AtomicBool::new(false);
 static KENC_MPSL_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static KENC_FLUSH_FAULT: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -430,41 +828,48 @@ async fn kenc_flash_flush_task(mut flash: MpslFlash<'static>) {
     let stage = STAGE_SLOT.init([0xFFu8; MAX_SLOT_SIZE]);
     let verify = VERIFY.init([0xFFu8; SECTOR_SIZE]);
     loop {
-        let mask = KENC_DIRTY_MASK.swap(0, Ordering::AcqRel);
-        if mask != 0 {
-            // Flush DEK sector first if ever dirtied (e.g. factory reset).
-            if (mask & DIRTY_SLOT_DEK) != 0 {
-                let off = 4 * SECTOR_SIZE;
-                KENC_MIRROR.lock(|m| {
-                    let mirror = m.borrow();
-                    stage[..SECTOR_SIZE].copy_from_slice(&mirror[off..off + SECTOR_SIZE]);
-                });
-                let page_buf: &[u8; SECTOR_SIZE] = stage[..SECTOR_SIZE].try_into().unwrap();
-                let addr = KENC_BASE_OFFSET + off as u32;
-                if !flush_page_with_verify(&mut flash, addr, page_buf, verify).await {
-                    KENC_FLUSH_FAULT.store(true, Ordering::Release);
+        if KENC_DIRTY_MASK.load(Ordering::Acquire) != 0 {
+            // Set `KENC_FLUSH_BUSY` BEFORE clearing `KENC_DIRTY_MASK` so `flush_kenc_and_reset`
+            // never observes a zero-window while a flash erase/write is in flight (`KC-122`).
+            KENC_FLUSH_BUSY.store(true, Ordering::Release);
+            let mask = KENC_DIRTY_MASK.swap(0, Ordering::AcqRel);
+            if mask != 0 {
+                // Flush DEK sector first if ever dirtied (e.g. factory reset).
+                if (mask & DIRTY_SLOT_DEK) != 0 {
+                    let off = 4 * SECTOR_SIZE;
+                    KENC_MIRROR.lock(|m| {
+                        let mirror = m.borrow();
+                        stage[..SECTOR_SIZE].copy_from_slice(&mirror[off..off + SECTOR_SIZE]);
+                    });
+                    let page_buf: &[u8; SECTOR_SIZE] = stage[..SECTOR_SIZE].try_into().unwrap();
+                    let addr = KENC_BASE_OFFSET + off as u32;
+                    if !flush_page_with_verify(&mut flash, addr, page_buf, verify).await {
+                        KENC_FLUSH_FAULT.store(true, Ordering::Release);
+                    }
+                }
+                // Flush each dirty 8 KiB A/B snapshot slot atomically from one coherent 8 KiB snapshot.
+                for (bit, slot_off) in [(DIRTY_SLOT_A, 0usize), (DIRTY_SLOT_B, MAX_SLOT_SIZE)] {
+                    if (mask & bit) == 0 {
+                        continue;
+                    }
+                    KENC_MIRROR.lock(|m| {
+                        let mirror = m.borrow();
+                        stage.copy_from_slice(&mirror[slot_off..slot_off + MAX_SLOT_SIZE]);
+                    });
+                    let p0: &[u8; SECTOR_SIZE] = stage[..SECTOR_SIZE].try_into().unwrap();
+                    let p1: &[u8; SECTOR_SIZE] =
+                        stage[SECTOR_SIZE..MAX_SLOT_SIZE].try_into().unwrap();
+                    let addr0 = KENC_BASE_OFFSET + slot_off as u32;
+                    let addr1 = addr0 + SECTOR_SIZE as u32;
+                    let ok0 = flush_page_with_verify(&mut flash, addr0, p0, verify).await;
+                    let ok1 = ok0 && flush_page_with_verify(&mut flash, addr1, p1, verify).await;
+                    if !ok1 {
+                        // KC-11: Latch flush fault immediately on unrecoverable physical flash failure.
+                        KENC_FLUSH_FAULT.store(true, Ordering::Release);
+                    }
                 }
             }
-            // Flush each dirty 8 KiB A/B snapshot slot atomically from one coherent 8 KiB snapshot.
-            for (bit, slot_off) in [(DIRTY_SLOT_A, 0usize), (DIRTY_SLOT_B, MAX_SLOT_SIZE)] {
-                if (mask & bit) == 0 {
-                    continue;
-                }
-                KENC_MIRROR.lock(|m| {
-                    let mirror = m.borrow();
-                    stage.copy_from_slice(&mirror[slot_off..slot_off + MAX_SLOT_SIZE]);
-                });
-                let p0: &[u8; SECTOR_SIZE] = stage[..SECTOR_SIZE].try_into().unwrap();
-                let p1: &[u8; SECTOR_SIZE] = stage[SECTOR_SIZE..MAX_SLOT_SIZE].try_into().unwrap();
-                let addr0 = KENC_BASE_OFFSET + slot_off as u32;
-                let addr1 = addr0 + SECTOR_SIZE as u32;
-                let ok0 = flush_page_with_verify(&mut flash, addr0, p0, verify).await;
-                let ok1 = ok0 && flush_page_with_verify(&mut flash, addr1, p1, verify).await;
-                if !ok1 {
-                    // KC-11: Latch flush fault immediately on unrecoverable physical flash failure.
-                    KENC_FLUSH_FAULT.store(true, Ordering::Release);
-                }
-            }
+            KENC_FLUSH_BUSY.store(false, Ordering::Release);
         }
         Timer::after(Duration::from_millis(80)).await;
     }
@@ -623,8 +1028,71 @@ async fn mpsl_task(mpsl: &'static MultiprotocolServiceLayer<'static>) -> ! {
 #[embassy_executor::task]
 async fn usb_task(
     mut usb: embassy_usb::UsbDevice<'static, UsbDriver<'static, &'static SoftwareVbusDetect>>,
+    vbus: &'static SoftwareVbusDetect,
 ) {
-    usb.run().await;
+    // Pull-up recovery watchdog: armed on VBUS presence (including after a battery boot and later
+    // cable plug-in). If VBUS stays continuously present for 6 s without reaching Configured, run
+    // embassy-usb's `PowerRemoved` (explicit D+ pull-up drop + 250 ms SE0) -> `PowerDetected`
+    // cycle up to 3 times per plug-in; re-arms after VBUS drops.
+    let mut attempts: u8 = 0;
+    loop {
+        let watchdog = async {
+            loop {
+                if !pac::POWER.usbregstatus().read().vbusdetect() {
+                    attempts = 0;
+                    Timer::after(Duration::from_secs(1)).await;
+                    continue;
+                }
+                if USB_CONFIGURED.load(Ordering::Acquire) || attempts >= 3 {
+                    Timer::after(Duration::from_secs(1)).await;
+                    continue;
+                }
+                // Require 6 consecutive seconds of continuous VBUS without Configured so a fresh
+                // cable plug-in never has an in-progress enumeration cut short.
+                let mut unconf_secs: u8 = 0;
+                while unconf_secs < 6 {
+                    Timer::after(Duration::from_secs(1)).await;
+                    if !pac::POWER.usbregstatus().read().vbusdetect() {
+                        attempts = 0;
+                        unconf_secs = 0;
+                        break;
+                    }
+                    if USB_CONFIGURED.load(Ordering::Acquire) {
+                        unconf_secs = 0;
+                        break;
+                    }
+                    unconf_secs += 1;
+                }
+                if unconf_secs >= 6 {
+                    attempts += 1;
+                    break;
+                }
+            }
+        };
+        match embassy_futures::select::select(usb.run(), watchdog).await {
+            embassy_futures::select::Either::First(_) => unreachable!(),
+            embassy_futures::select::Either::Second(()) => {
+                USB_RECOVER_COUNT.fetch_add(1, Ordering::AcqRel);
+                let mut msg = heapless::String::<64>::new();
+                let _ = write!(msg, "[KESTREL USB_RECOVER] attempt={}\r\n", attempts);
+                console_log(msg.as_str());
+                // Drop D+ pull-up explicitly BEFORE `usb.disable()` and the 250 ms SE0 disconnect
+                // window so the host is guaranteed to see a clean detach before re-attach.
+                pac::USBD.usbpullup().write(|w| w.set_connect(false));
+                usb.disable().await;
+                vbus.detected(false);
+                let _ = embassy_futures::select::select(
+                    usb.run(),
+                    Timer::after(Duration::from_millis(250)),
+                )
+                .await;
+                usb.disable().await;
+                usbd_force_normal_wakeup();
+                vbus.detected(true);
+                vbus.ready();
+            }
+        }
+    }
 }
 
 #[embassy_executor::task]
@@ -643,7 +1111,7 @@ async fn usb_cdc_io_task(
             // USB-CDC work on all builds after flushing pending KENC flash writes.
             #[cfg(feature = "dev-1200-dfu")]
             if cdc.line_coding().data_rate() == 1200 {
-                flush_kenc_and_enter_dfu(&mut cdc, DFU_MAGIC_DEFAULT).await;
+                flush_kenc_and_reset(&mut cdc, Some(DFU_MAGIC_DEFAULT)).await;
             }
 
             let (tx_n, more_pending) = USB_TX_RING.lock(|r| {
@@ -668,14 +1136,19 @@ async fn usb_cdc_io_task(
             .await
             {
                 embassy_futures::select::Either::First(Ok(n)) => {
-                    let mut trigger_dfu: Option<u8> = None;
+                    let mut trigger_reset: Option<Option<u8>> = None;
+                    let mut print_nrf_boot = false;
                     for &b in &rx_buf[..n] {
                         if b == b'\r' || b == b'\n' {
                             let line = &cmd_line[..cmd_len];
                             if line == b"dfu" || line == b"dfu_uf2" || line == b"bootloader" {
-                                trigger_dfu = Some(DFU_MAGIC_DEFAULT);
+                                trigger_reset = Some(Some(DFU_MAGIC_DEFAULT));
                             } else if line == b"dfu_serial" {
-                                trigger_dfu = Some(DFU_MAGIC_SERIAL_ONLY);
+                                trigger_reset = Some(Some(DFU_MAGIC_SERIAL_ONLY));
+                            } else if cfg!(feature = "dev-1200-dfu") && line == b"reboot" {
+                                trigger_reset = Some(None);
+                            } else if cfg!(feature = "dev-1200-dfu") && line == b"nrf_boot" {
+                                print_nrf_boot = true;
                             }
                             cmd_len = 0;
                         } else if cmd_len < cmd_line.len() {
@@ -683,9 +1156,26 @@ async fn usb_cdc_io_task(
                             cmd_len += 1;
                         }
                     }
-                    if let Some(magic) = trigger_dfu {
-                        flush_kenc_and_enter_dfu(&mut cdc, magic).await;
+                    if let Some(magic_opt) = trigger_reset {
+                        flush_kenc_and_reset(&mut cdc, magic_opt).await;
                     }
+                    #[cfg(feature = "dev-1200-dfu")]
+                    if print_nrf_boot {
+                        NRF_BOOT_DIAG.lock(|d| {
+                            console_log(d.borrow().as_str());
+                        });
+                        let mut rmsg = heapless::String::<80>::new();
+                        let _ = write!(
+                            rmsg,
+                            "[KESTREL NRF_USB] recover_count={} pwr_guard_hits={}\r\n",
+                            USB_RECOVER_COUNT.load(Ordering::Acquire),
+                            POWER_GUARD_HITS.load(Ordering::Relaxed)
+                        );
+                        console_log(rmsg.as_str());
+                        continue;
+                    }
+                    #[cfg(not(feature = "dev-1200-dfu"))]
+                    let _ = print_nrf_boot;
                     USB_RX_RING.lock(|r| {
                         let mut ring = r.borrow_mut();
                         for &b in &rx_buf[..n] {
@@ -811,11 +1301,18 @@ fn build_sdc(
     }
 }
 
-async fn run_ble_opt(sdc: Option<SoftdeviceController<'static>>, local_info: PiconetInfoRecord) {
+#[embassy_executor::task]
+async fn ble_piconet_task(sdc: SoftdeviceController<'static>, local_info: PiconetInfoRecord) {
+    ble_piconet::run_ble_piconet(sdc, local_info, console_log).await;
+}
+
+fn spawn_ble_opt(
+    spawner: Spawner,
+    sdc: Option<SoftdeviceController<'static>>,
+    local_info: PiconetInfoRecord,
+) {
     if let Some(ctrl) = sdc {
-        ble_piconet::run_ble_piconet(ctrl, local_info, console_log).await;
-    } else {
-        core::future::pending::<()>().await;
+        spawner.spawn(ble_piconet_task(ctrl, local_info).expect("spawn ble_piconet_task"));
     }
 }
 
@@ -823,6 +1320,126 @@ async fn run_ble_opt(sdc: Option<SoftdeviceController<'static>>, local_info: Pic
 
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
+    // 0. Mask interrupts immediately before inspecting bootloader hand-off state so no stale
+    // unbound bootloader IRQ can vector to `DefaultHandler` before the clean-start guard runs.
+    // If the bootloader jumped straight to the app after DFU without a chip reset (leaving NVIC
+    // IRQs, POWER/CLOCK interrupts, or USBD active — `KC-112`), record exact raw register state
+    // in retained `.uninit` RAM and perform one clean `SCB::sys_reset()` guarded by
+    // `POWER.GPREGRET2` bit 0 so it can never loop.
+    cortex_m::interrupt::disable();
+    let resetreas = pac::POWER.resetreas().read().0;
+    let (nvic_iser0, nvic_iser1) = unsafe {
+        let nvic = &*NVIC::PTR;
+        (nvic.iser[0].read(), nvic.iser[1].read())
+    };
+    let pwrclk_ien = pac::POWER.intenset().read().0;
+    let pwr_events = read_power_events_mask();
+    let usbd_enable = pac::USBD.enable().read().enable();
+    let usbd_inten = pac::USBD.inten().read().0;
+    let gpregret2_raw = pac::POWER.gpregret2().read().0 as u8;
+    let cleaned_from_dirty = (gpregret2_raw & GPREGRET2_CLEAN_RESET_DONE) != 0;
+    let prev_dirty_bits = (gpregret2_raw & GPREGRET2_DIRTY_MASK) >> 1;
+    let prev_hardfault = (gpregret2_raw & GPREGRET2_HARDFAULT_FLAG) != 0;
+    let prev_default_irq = (gpregret2_raw & GPREGRET2_DEFAULT_IRQ_FLAG) != 0;
+    let prev_panic = (gpregret2_raw & GPREGRET2_PANIC_FLAG) != 0;
+    let mut dirty_bits: u8 = 0;
+    if nvic_iser0 != 0 {
+        dirty_bits |= GPREGRET2_DIRTY_NVIC0;
+    }
+    if nvic_iser1 != 0 {
+        dirty_bits |= GPREGRET2_DIRTY_NVIC1;
+    }
+    if pwrclk_ien != 0 {
+        dirty_bits |= GPREGRET2_DIRTY_POWER;
+    }
+    if usbd_enable {
+        dirty_bits |= GPREGRET2_DIRTY_USBD;
+    }
+
+    if dirty_bits != 0 && !cleaned_from_dirty {
+        let snap = DirtyBootSnapshot::new(
+            nvic_iser0,
+            nvic_iser1,
+            pwrclk_ien,
+            pwr_events,
+            u32::from(usbd_enable),
+            usbd_inten,
+            resetreas,
+        );
+        unsafe {
+            core::ptr::write_volatile(
+                core::ptr::addr_of_mut!(DIRTY_BOOT_SNAPSHOT).cast::<DirtyBootSnapshot>(),
+                snap,
+            );
+        }
+        pac::POWER
+            .gpregret2()
+            .write_value(pac::power::regs::Gpregret2(u32::from(
+                gpregret2_raw | GPREGRET2_CLEAN_RESET_DONE | dirty_bits,
+            )));
+        pac::POWER.gpregret().write(|w| w.set_gpregret(0));
+        cortex_m::asm::dsb();
+        cortex_m::peripheral::SCB::sys_reset();
+    }
+
+    // Read and immediately invalidate retained `.uninit` dirty-boot snapshot and fault record.
+    let prev_raw_snap = unsafe {
+        let ptr = core::ptr::addr_of_mut!(DIRTY_BOOT_SNAPSHOT).cast::<DirtyBootSnapshot>();
+        let snap = core::ptr::read_volatile(ptr);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*ptr).magic), 0);
+        if cleaned_from_dirty && snap.is_valid() {
+            Some(snap)
+        } else {
+            None
+        }
+    };
+    let prev_fault_ram = unsafe {
+        let ptr = core::ptr::addr_of_mut!(FAULT_RECORD).cast::<FaultRecord>();
+        let rec = core::ptr::read_volatile(ptr);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*ptr).magic), 0);
+        if rec.is_valid() {
+            Some(rec)
+        } else {
+            None
+        }
+    };
+
+    // Clear sticky RESETREAS (W1C) and consumed GPREGRET2 flags, then mask all peripheral/system
+    // interrupt sources BEFORE clearing NVIC pending latches and re-enabling PRIMASK.
+    if resetreas != 0 {
+        pac::POWER
+            .resetreas()
+            .write_value(pac::power::regs::Resetreas(resetreas));
+    }
+    if gpregret2_raw != 0 {
+        pac::POWER
+            .gpregret2()
+            .write_value(pac::power::regs::Gpregret2(0));
+    }
+    pac::POWER.intenclr().write(|w| w.0 = 0xFFFF_FFFF);
+    pac::POWER.events_pofwarn().write_value(0);
+    pac::POWER.events_sleepenter().write_value(0);
+    pac::POWER.events_sleepexit().write_value(0);
+    pac::POWER.events_usbdetected().write_value(0);
+    pac::POWER.events_usbremoved().write_value(0);
+    pac::POWER.events_usbpwrrdy().write_value(0);
+    pac::USBD.intenclr().write(|w| w.0 = 0xFFFF_FFFF);
+    unsafe {
+        let syst = &*SYST::PTR;
+        syst.csr.write(0);
+        let scb = &*SCB::PTR;
+        // PENDSTCLR (bit 25) | PENDSVCLR (bit 27)
+        scb.icsr.write((1 << 25) | (1 << 27));
+        let nvic = &*NVIC::PTR;
+        nvic.icer[0].write(0xFFFF_FFFF);
+        nvic.icer[1].write(0xFFFF_FFFF);
+        nvic.icpr[0].write(0xFFFF_FFFF);
+        nvic.icpr[1].write(0xFFFF_FFFF);
+        cortex_m::asm::dsb();
+        cortex_m::asm::isb();
+        cortex_m::interrupt::enable();
+    }
+
     let mut cfg = embassy_nrf::config::Config::default();
     // MPSL owns Priority::P0 (RADIO/TIMER0/RTC0) and P4 (EGU0_SWI0/CLOCK_POWER);
     // move Embassy time-driver (RTC1) and GPIOTE to P2 so they never collide with MPSL.
@@ -831,6 +1448,31 @@ async fn main(spawner: Spawner) {
     cfg.lfclk_source = embassy_nrf::config::LfclkSource::InternalRC;
     cfg.debug = embassy_nrf::config::Debug::NotConfigured;
     let p = embassy_nrf::init(cfg);
+
+    // Move CLOCK_POWER to P4 before `mpsl_init` enables IRQ 0, and move all bound application
+    // peripheral IRQs off reset-default Priority::P0 (`KC-115`).
+    embassy_nrf::interrupt::CLOCK_POWER.set_priority(embassy_nrf::interrupt::Priority::P4);
+    embassy_nrf::interrupt::USBD.set_priority(embassy_nrf::interrupt::Priority::P3);
+    embassy_nrf::interrupt::RNG.set_priority(embassy_nrf::interrupt::Priority::P3);
+    embassy_nrf::interrupt::SPI2.set_priority(embassy_nrf::interrupt::Priority::P3);
+    embassy_nrf::interrupt::SPIM3.set_priority(embassy_nrf::interrupt::Priority::P3);
+    embassy_nrf::interrupt::UARTE0.set_priority(embassy_nrf::interrupt::Priority::P3);
+
+    log_nrf_boot_diag(
+        resetreas,
+        nvic_iser0,
+        nvic_iser1,
+        pwrclk_ien,
+        usbd_enable,
+        cleaned_from_dirty,
+        prev_dirty_bits,
+        prev_hardfault,
+        prev_default_irq,
+        prev_panic,
+        pac::POWER.usbregstatus().read().0,
+        prev_raw_snap,
+        prev_fault_ram,
+    );
 
     // 1. Hardware TRNG (`KA-17`): enable hardware bias correction (`DERCEN=1`) and seed
     // BenchApp's forward-secret CSPRNG BEFORE opening KENC NVMC storage or starting MPSL.
@@ -900,12 +1542,50 @@ async fn main(spawner: Spawner) {
         spawner.spawn(mpsl_task(mpsl).expect("spawn mpsl_task"));
 
         // Keep the 64 MHz HFXO crystal running permanently via MPSL so nRF52840 USBD enumerates.
+        // Bound `Hfclk::wait()` with a 500 ms timeout (`KC-117`) so a missing crystal logs rather
+        // than hanging silently before USB starts.
         let _hfclk = mpsl.request_hfclk().await.expect("MPSL hfclk");
-        let _ = Hfclk::wait().await;
+        match embassy_futures::select::select(Hfclk::wait(), Timer::after(Duration::from_millis(500)))
+            .await
+        {
+            embassy_futures::select::Either::First(Ok(())) => {}
+            embassy_futures::select::Either::First(Err(err)) => {
+                let mut hmsg = heapless::String::<96>::new();
+                let _ = write!(hmsg, "[KESTREL WARN] MPSL Hfclk::wait failed: {:?}\r\n", err);
+                console_log(hmsg.as_str());
+            }
+            embassy_futures::select::Either::Second(()) => {
+                console_log("[KESTREL WARN] MPSL Hfclk::wait timed out after 500ms\r\n");
+            }
+        }
         core::mem::forget(_hfclk);
+
+        // Wait briefly for the USB 3.3 V regulator if VBUS is present, then cleanly reset USBD
+        // registers before handing USBD to `embassy-nrf` so no stale pull-up/LOWPOWER/event state
+        // can wedge enumeration.
+        if pac::POWER.usbregstatus().read().vbusdetect() {
+            for _ in 0..20u8 {
+                if pac::POWER.usbregstatus().read().outputrdy() {
+                    break;
+                }
+                Timer::after(Duration::from_millis(10)).await;
+            }
+        }
+        pac::USBD.usbpullup().write(|w| w.set_connect(false));
+        usbd_force_normal_wakeup();
+        pac::USBD.enable().write(|w| w.set_enable(false));
+        pac::USBD.intenclr().write(|w| w.0 = 0xFFFF_FFFF);
+        pac::USBD.events_usbreset().write_value(0);
+        pac::USBD.events_usbevent().write_value(0);
+        pac::USBD.events_ep0setup().write_value(0);
+        pac::USBD.events_ep0datadone().write_value(0);
+        pac::USBD.events_epdata().write_value(0);
+        pac::USBD.eventcause().write(|w| w.0 = 0x0000_0F01);
+        Timer::after(Duration::from_millis(25)).await;
 
         // Bring up USB-CDC (drains boot banner already queued in `USB_TX_RING`).
         static VBUS: StaticCell<SoftwareVbusDetect> = StaticCell::new();
+        static USB_HANDLER: StaticCell<KestrelUsbHandler> = StaticCell::new();
         let vbus = VBUS.init(SoftwareVbusDetect::new(true, true));
         let usb_driver = UsbDriver::new(usbd_peri, Irqs, &*vbus);
         let mut usb_cfg = embassy_usb::Config::new(0x239A, 0x4405);
@@ -939,9 +1619,10 @@ async fn main(spawner: Spawner) {
             &mut [],
             CONTROL_BUF.init([0u8; 64]),
         );
+        builder.handler(USB_HANDLER.init(KestrelUsbHandler));
         let cdc = CdcAcmClass::new(&mut builder, CDC_STATE.init(CdcState::new()), 64);
         let usb = builder.build();
-        spawner.spawn(usb_task(usb).expect("spawn usb_task"));
+        spawner.spawn(usb_task(usb, vbus).expect("spawn usb_task"));
         spawner.spawn(usb_cdc_io_task(cdc).expect("spawn usb_cdc_io_task"));
 
         // Hand NVMC over to MPSL timeslot-safe runtime flash flusher now that boot NVMC is done.
@@ -949,7 +1630,18 @@ async fn main(spawner: Spawner) {
         enable_mpsl_runtime_flash(spawner, mpsl_flash);
 
         // Build Nordic SoftDevice Controller (BLE 5.0 Link Layer).
-        build_sdc(sdc_p, sdc_rng, mpsl)
+        let sdc = build_sdc(sdc_p, sdc_rng, mpsl);
+
+        // Give `usb_task` a clean enumeration window (up to 400 ms, returning early once
+        // Configured) before `BenchApp` / `MpslFlash` / BLE start competing on the executor.
+        for _ in 0..40u8 {
+            if USB_CONFIGURED.load(Ordering::Acquire) {
+                break;
+            }
+            Timer::after(Duration::from_millis(10)).await;
+        }
+
+        sdc
     }
 
     // ==================== BOARD 1: STANDALONE nRF52840 USB DONGLE (PCA10059) ====================
@@ -1013,7 +1705,7 @@ async fn main(spawner: Spawner) {
             max_frame_len: LORA_MAX_FRAME_LEN as u16,
         };
 
-        let ble_fut = run_ble_opt(sdc, local_info);
+        spawn_ble_opt(spawner, sdc, local_info);
         let app_fut = async {
             let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
             let mut btn_down_since: Option<Instant> = None;
@@ -1108,7 +1800,7 @@ async fn main(spawner: Spawner) {
             }
         };
 
-        join(ble_fut, app_fut).await;
+        app_fut.await;
     }
 
     // ==================== BOARD 2: LILYGO T-ECHO v1 ====================
@@ -1121,7 +1813,8 @@ async fn main(spawner: Spawner) {
         let led = ActiveLowLed {
             pin: Output::new(p.P1_01, Level::High, OutputDrive::Standard),
         };
-        let mut epd_bl = Output::new(p.P1_11, Level::High, OutputDrive::Standard);
+        // Default frontlight OFF at boot to save battery; top capacitive touch toggles ON/OFF.
+        let mut epd_bl = Output::new(p.P1_11, Level::Low, OutputDrive::Standard);
         let user_btn = Input::new(p.P1_10, Pull::Up);
         let touch_btn = Input::new(p.P0_11, Pull::Up);
 
@@ -1188,7 +1881,9 @@ async fn main(spawner: Spawner) {
         app.finish_persistent_boot();
         let sdc =
             start_mpsl_usb_and_ble(spawner, mpsl_p, usbd_peri, nvmc_peri, sdc_p, sdc_rng).await;
-        app.set_ui_theme(UiTheme::Light);
+        if app.ui_theme() != UiTheme::Light {
+            app.set_ui_theme(UiTheme::Light);
+        }
         app.set_flash_wear_profile(FlashWearProfile::Nvmc10k);
 
         let role_flags = if cfg!(feature = "ble-peripheral") {
@@ -1204,14 +1899,14 @@ async fn main(spawner: Spawner) {
             max_frame_len: LORA_MAX_FRAME_LEN as u16,
         };
 
-        let ble_fut = run_ble_opt(sdc, local_info);
+        spawn_ble_opt(spawner, sdc, local_info);
         let app_fut = async {
             let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
             let mut nmea = gps::NmeaParser::new();
             let mut last_gps_sync: Option<Instant> = None;
             let mut btn_down_since: Option<Instant> = None;
             let mut touch_was_low = false;
-            let mut bl_on = true;
+            let mut bl_on = false;
             let mut page: u8 = 0;
 
             loop {
@@ -1307,7 +2002,7 @@ async fn main(spawner: Spawner) {
             }
         };
 
-        join(ble_fut, app_fut).await;
+        app_fut.await;
     }
 
     // ==================== BOARD 3: LILYGO T-ECHO LITE ====================
@@ -1385,7 +2080,9 @@ async fn main(spawner: Spawner) {
         app.finish_persistent_boot();
         let sdc =
             start_mpsl_usb_and_ble(spawner, mpsl_p, usbd_peri, nvmc_peri, sdc_p, sdc_rng).await;
-        app.set_ui_theme(UiTheme::Light);
+        if app.ui_theme() != UiTheme::Light {
+            app.set_ui_theme(UiTheme::Light);
+        }
         app.set_flash_wear_profile(FlashWearProfile::Nvmc10k);
 
         let role_flags = if cfg!(feature = "ble-peripheral") {
@@ -1401,7 +2098,7 @@ async fn main(spawner: Spawner) {
             max_frame_len: LORA_MAX_FRAME_LEN as u16,
         };
 
-        let ble_fut = run_ble_opt(sdc, local_info);
+        spawn_ble_opt(spawner, sdc, local_info);
         let app_fut = async {
             let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
             let mut nmea = gps::NmeaParser::new();
@@ -1491,6 +2188,6 @@ async fn main(spawner: Spawner) {
             }
         };
 
-        join(ble_fut, app_fut).await;
+        app_fut.await;
     }
 }
