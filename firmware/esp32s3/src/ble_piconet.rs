@@ -124,7 +124,15 @@ fn static_random_addr_from_node_id(node_id: [u8; 8]) -> Address {
 
 /// Run the native ESP32-S3 BLE 5.0 piconet peripheral GATT server (up to 4 concurrent Centrals).
 #[cfg(feature = "ble-peripheral")]
-pub async fn run_ble_piconet(connector: BleConnector<'_>, local_info: PiconetInfoRecord) {
+pub async fn run_ble_piconet(
+    connector: BleConnector<'_>,
+    local_info: PiconetInfoRecord,
+    enabled: bool,
+) {
+    if !enabled {
+        esp_println::println!("[KESTREL BLE_DRV] state=disabled reason=fault_mode");
+        core::future::pending::<()>().await;
+    }
     use embassy_futures::join::{join, join4};
     use embassy_sync::blocking_mutex::raw::NoopRawMutex;
     use embassy_sync::mutex::Mutex;
@@ -409,7 +417,15 @@ pub async fn run_ble_piconet(connector: BleConnector<'_>, local_info: PiconetInf
 
 /// Run the native ESP32-S3 BLE 5.0 piconet central scanner + GATT client (`T-Deck`, `XIAO-S3`, `T5-S3 Pro`).
 #[cfg(not(feature = "ble-peripheral"))]
-pub async fn run_ble_piconet(connector: BleConnector<'_>, local_info: PiconetInfoRecord) {
+pub async fn run_ble_piconet(
+    connector: BleConnector<'_>,
+    local_info: PiconetInfoRecord,
+    enabled: bool,
+) {
+    if !enabled {
+        esp_println::println!("[KESTREL BLE_DRV] state=disabled reason=fault_mode");
+        core::future::pending::<()>().await;
+    }
     use embassy_futures::join::join;
     use embassy_futures::select::{select, Either};
     use embassy_sync::signal::Signal;

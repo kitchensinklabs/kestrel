@@ -306,6 +306,64 @@ impl SenderKeyDist {
     }
 }
 
+/// Maximum encoded length of a `SenderKeyReq` (`app_port = 3`, DM-only) Deterministic CBOR
+/// recovery request (`{0: 3, 1: bstr(32)}`, 38 bytes exact).
+pub const MAX_SENDER_KEY_REQ_CBOR_LEN: usize = 40;
+
+/// Mode A Sender Key recovery request (`app_port = 3`, DM-only, `KC-98`, `KA-10`).
+///
+/// Sent strictly inside an authenticated, forward-secret `DM_DATA` frame by an allow-listed
+/// group member whose local sender chain is missing or out of sync (for example after a receiver
+/// power cycle inside an SKD throttle window or > 128 frames past its last `groups.bin` save).
+/// Distinct on the wire from [`SenderKeyDist`] by map length (`0xA2` vs `0xA5`/`0xA6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SenderKeyReq {
+    /// 256-bit group identifier for which the sender's current Mode A key is requested.
+    pub group_id: [u8; 32],
+}
+
+impl SenderKeyReq {
+    /// Encode as RFC-0002 §4 Deterministic CBOR (`{0: 3, 1: group_id}`).
+    pub fn encode_cbor(&self, out: &mut [u8]) -> Result<usize, CryptoError> {
+        let mut w = CborWriter::new(out);
+        w.write_map_header(2)
+            .map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(0).map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(APP_PORT_SENDER_KEY_DIST)
+            .map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(1).map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_bstr(&self.group_id)
+            .map_err(|_| CryptoError::FrameTooLarge)?;
+        Ok(w.len())
+    }
+
+    /// Decode and strictly validate a Deterministic CBOR `SenderKeyReq` payload (`app_port = 3`).
+    pub fn decode_cbor(cbor: &[u8]) -> Result<Self, CryptoError> {
+        validate_deterministic_cbor(cbor).map_err(|_| CryptoError::InvalidMetadata)?;
+        if cbor.first().copied() != Some(0xA2) {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let rest = cbor.get(1..).ok_or(CryptoError::InvalidMetadata)?;
+        let mut r = CborReader::new(rest);
+        if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 0
+            || r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != APP_PORT_SENDER_KEY_DIST
+        {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 1 {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let gid_slice = r.read_bytes().map_err(|_| CryptoError::InvalidMetadata)?;
+        if gid_slice.len() != 32 {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        r.finish().map_err(|_| CryptoError::InvalidMetadata)?;
+        let mut group_id = [0u8; 32];
+        group_id.copy_from_slice(gid_slice);
+        Ok(Self { group_id })
+    }
+}
+
 /// Decrypted group payload result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecryptedGroupFrame {
@@ -352,6 +410,11 @@ pub struct GroupChannel<const MAX_MEMBERS: usize> {
     group_secret: Option<[u8; 32]>,
     #[zeroize(skip)]
     allowed_members: [Option<[u8; 8]>; MAX_MEMBERS],
+    /// Tracks whether each `allowed_members[i]` entry was explicitly authorized by the local
+    /// owner (`allow_member`) vs automatically enrolled in `bench-dev` (`allow_member_auto`).
+    /// Only owner-added members are eligible for group-slot session eviction (`KC-01`, `KC-97`).
+    #[zeroize(skip)]
+    owner_added: [bool; MAX_MEMBERS],
     chains: [SenderChain; MAX_MEMBERS],
     skipped_keys: [SkippedGroupKey; MAX_GROUP_SKIPPED_KEYS],
     #[zeroize(skip)]
@@ -384,6 +447,7 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
             mode,
             group_secret,
             allowed_members: [None; MAX_MEMBERS],
+            owner_added: [false; MAX_MEMBERS],
             chains: [SenderChain::empty(); MAX_MEMBERS],
             skipped_keys: [SkippedGroupKey::empty(); MAX_GROUP_SKIPPED_KEYS],
             skipped_cursor: 0,
@@ -394,25 +458,64 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
         })
     }
 
-    /// Authorize `member_id` in this Mode A group's explicit membership allowlist (`KA-33`).
+    /// Authorize `member_id` in this Mode A group's explicit owner allowlist (`KA-33`).
     pub fn allow_member(&mut self, member_id: [u8; 8]) -> Result<(), CryptoError> {
-        if self.allowed_members.contains(&Some(member_id)) {
-            return Ok(());
+        self.allow_member_with_origin(member_id, true)
+    }
+
+    /// Automatically enroll `member_id` in a `bench-dev` auto-group without marking it as
+    /// owner-added (`KC-01`, `KC-97`). If `member_id` is already owner-added, its owner flag is
+    /// preserved.
+    pub fn allow_member_auto(&mut self, member_id: [u8; 8]) -> Result<(), CryptoError> {
+        self.allow_member_with_origin(member_id, false)
+    }
+
+    fn allow_member_with_origin(
+        &mut self,
+        member_id: [u8; 8],
+        owner_added: bool,
+    ) -> Result<(), CryptoError> {
+        for (i, slot) in self.allowed_members.iter().enumerate() {
+            if *slot == Some(member_id) {
+                if owner_added {
+                    if let Some(flag) = self.owner_added.get_mut(i) {
+                        *flag = true;
+                    }
+                }
+                return Ok(());
+            }
         }
-        for slot in &mut self.allowed_members {
+        for (i, slot) in self.allowed_members.iter_mut().enumerate() {
             if slot.is_none() {
                 *slot = Some(member_id);
+                if let Some(flag) = self.owner_added.get_mut(i) {
+                    *flag = owner_added;
+                }
                 return Ok(());
             }
         }
         Err(CryptoError::MemberTableFull)
     }
 
+    /// Clear `owner_added` flags for all entries except `keep_member` (used on `bench-dev` boot
+    /// after loading `BENCH_GROUP_ID` from storage so auto-enrolled bench peers cannot evict
+    /// protected owner DM sessions, `KC-01`).
+    pub fn clear_auto_group_owner_flags(&mut self, keep_member: [u8; 8]) {
+        for (i, slot) in self.allowed_members.iter().enumerate() {
+            if let Some(flag) = self.owner_added.get_mut(i) {
+                *flag = *slot == Some(keep_member);
+            }
+        }
+    }
+
     /// Revoke `member_id` from the group allowlist, zeroizing its sender chain and skipped keys (`KA-33`).
     pub fn revoke_member(&mut self, member_id: [u8; 8]) {
-        for slot in &mut self.allowed_members {
+        for (i, slot) in self.allowed_members.iter_mut().enumerate() {
             if *slot == Some(member_id) {
                 *slot = None;
+                if let Some(flag) = self.owner_added.get_mut(i) {
+                    *flag = false;
+                }
             }
         }
         for chain in &mut self.chains {
@@ -433,6 +536,16 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
     #[must_use]
     pub fn is_member_allowed(&self, member_id: [u8; 8]) -> bool {
         self.allowed_members.contains(&Some(member_id))
+    }
+
+    /// Returns `true` iff `member_id` was explicitly authorized by the local owner (`allow_member`)
+    /// rather than auto-enrolled in `bench-dev` (`allow_member_auto`).
+    #[must_use]
+    pub fn is_member_owner_added(&self, member_id: [u8; 8]) -> bool {
+        self.allowed_members
+            .iter()
+            .zip(self.owner_added.iter())
+            .any(|(slot, &owner)| *slot == Some(member_id) && owner)
     }
 
     /// Iterate over all explicitly authorized `member_id`s in this group.
@@ -677,6 +790,60 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
         self.chains
             .iter()
             .any(|slot| slot.used && slot.sender_id == sender_id)
+    }
+
+    /// Return the installed `sender_epoch` for `sender_id`, if any.
+    #[must_use]
+    pub fn sender_chain_epoch(&self, sender_id: &[u8; 8]) -> Option<u16> {
+        self.chains
+            .iter()
+            .find(|slot| slot.used && &slot.sender_id == sender_id)
+            .map(|slot| slot.sender_epoch)
+    }
+
+    /// Return `true` iff `sender_id` already has an installed chain with the exact same
+    /// `(target_epoch, target_root)` whose `chain_key` equals `target_ck` or reaches it within
+    /// `max_steps` forward ratchet derivations (`KC-98`).
+    ///
+    /// Prevents a reciprocated or re-sent SKD after 1–32 missed group frames from burning
+    /// repeat-save flash caps or discarding skipped-key reachability for in-flight frames,
+    /// while still installing rotated keys (`target_root` changed), new epochs, or > `max_steps`
+    /// catch-ups (`KA-10`).
+    #[must_use]
+    pub fn is_chain_reachable_within(
+        &self,
+        sender_id: &[u8; 8],
+        target_epoch: u16,
+        target_ck: &[u8; 32],
+        target_root: &[u8; 32],
+        max_steps: usize,
+    ) -> bool {
+        let Some(slot) = self
+            .chains
+            .iter()
+            .find(|slot| slot.used && &slot.sender_id == sender_id)
+        else {
+            return false;
+        };
+        if slot.sender_epoch != target_epoch || slot.epoch_root != *target_root {
+            return false;
+        }
+        if slot.chain_key == *target_ck {
+            return true;
+        }
+        let mut ck = slot.chain_key;
+        let mut matched = false;
+        for _ in 0..max_steps {
+            let next = hkdf_expand_32(&ck, &[b"kestrel-v1-grp-ck"]);
+            ck.zeroize();
+            ck = next;
+            if ck == *target_ck {
+                matched = true;
+                break;
+            }
+        }
+        ck.zeroize();
+        matched
     }
 
     fn find_chain_mut(&mut self, sender_id: [u8; 8]) -> Option<&mut SenderChain> {

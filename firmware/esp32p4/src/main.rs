@@ -609,6 +609,7 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
     has_gt9895_0x5d: bool,
 ) -> ! {
     let local_node_id = app_ref.node_id();
+    let ble_enabled = !app_ref.is_fault_mode();
     let app_fut = async move {
         use ble_piconet::{
             BleFramePkt, BleLinkEvent, BLE_EVENT_QUEUE, BLE_RESCAN_SIGNAL, BLE_RX_QUEUE,
@@ -927,8 +928,13 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
     };
 
     if let Some(c6_transport) = c6_link {
-        let ble_fut = ble_piconet::run_ble_piconet_central(c6_transport, local_node_id);
-        embassy_futures::block_on(embassy_futures::join::join(ble_fut, app_fut));
+        if ble_enabled {
+            let ble_fut = ble_piconet::run_ble_piconet_central(c6_transport, local_node_id);
+            embassy_futures::block_on(embassy_futures::join::join(ble_fut, app_fut));
+        } else {
+            esp_println::println!("[KESTREL BLE_DRV] state=disabled reason=fault_mode");
+            embassy_futures::block_on(app_fut);
+        }
     } else {
         embassy_futures::block_on(app_fut);
     }

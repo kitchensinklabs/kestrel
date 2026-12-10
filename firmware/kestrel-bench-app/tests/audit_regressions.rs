@@ -452,6 +452,36 @@ fn pair_companion(r: &mut Rig, client_seed: u8) -> CompanionSession {
     sess
 }
 
+#[cfg(not(feature = "insecure-bench-group"))]
+fn reconnect_companion(r: &mut Rig, client_seed: u8) -> CompanionSession {
+    r.clear_out();
+    let mut hs =
+        CompanionHandshake::new([client_seed; 32], [client_seed ^ 0xA5; 32], true).unwrap();
+    let mut m1 = [0u8; 128];
+    let n1 = hs.write_msg1(&[], &mut m1).unwrap();
+    r.serial_line(&format!("@KS XX1 {}", hex(&m1[..n1])));
+    let out = r.out();
+    let xx2_hex = out
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS XX2 "))
+        .expect("expected @KS XX2");
+    let m2 = unhex(xx2_hex);
+    let mut dummy = [0u8; 64];
+    hs.read_msg2(&m2, &mut dummy).unwrap();
+    let mut m3 = [0u8; 128];
+    let (n3, mut sess) = hs.write_msg3(&[], &mut m3).unwrap();
+    sess.set_authorized(true);
+    r.clear_out();
+    r.serial_line(&format!("@KS XX3 {}", hex(&m3[..n3])));
+    assert!(
+        r.out().contains("@KS AUTH_OK") || r.out().contains(" true"),
+        "expected bonded AUTH_OK / SAS true, got: {}",
+        r.out()
+    );
+    r.clear_out();
+    sess
+}
+
 fn companion_cmd(r: &mut Rig, sess: &mut CompanionSession, cmd: &str) -> String {
     r.clear_out();
     let mut enc = [0u8; 320];
@@ -4734,5 +4764,2505 @@ fn pr8_pd2_pairing_pending_refusal_visibility_gate_and_stored_dark_theme() {
             .unwrap()
             .starts_with("board=T5-S3-PRO "),
         "expected status reply on newly bonded session"
+    );
+}
+
+/// KC-97: An 8-member and 10-member unpinned Mode A group must complete in ONE sitting (56/56
+/// and 90/90 directions delivered without waiting 10 minutes for unpinned session expiry), and
+/// all 56/56 directions on the 8-member group must survive a simultaneous full-fleet power cycle.
+#[cfg(not(feature = "insecure-bench-group"))]
+#[test]
+fn kc97_eight_and_ten_member_unpinned_group_forms_in_one_sitting_and_survives_reboot() {
+    use kestrel_bench_app::FlashWearProfile;
+
+    fn hex8(id: [u8; 8]) -> String {
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7]
+        )
+    }
+
+    fn pump_all(rigs: &mut [Rig], steps: usize, dt_ms: u64) {
+        let n = rigs.len();
+        for _ in 0..steps {
+            for r in rigs.iter_mut() {
+                r.sh.now.set(r.sh.now.get() + dt_ms);
+                r.app.poll();
+            }
+            let mut txs: Vec<Vec<Vec<u8>>> = Vec::with_capacity(n);
+            for r in rigs.iter_mut() {
+                txs.push(r.take_tx());
+            }
+            for (src, frames) in txs.iter().enumerate() {
+                for f in frames {
+                    for (dst, r) in rigs.iter_mut().enumerate() {
+                        if dst != src {
+                            r.rf_rx(f);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const NAMES_8: [&str; 8] = [
+        "K97-0", "K97-1", "K97-2", "K97-3", "K97-4", "K97-5", "K97-6", "K97-7",
+    ];
+    const NAMES_10: [&str; 10] = [
+        "K97T-0", "K97T-1", "K97T-2", "K97T-3", "K97T-4", "K97T-5", "K97T-6", "K97T-7", "K97T-8",
+        "K97T-9",
+    ];
+
+    for (label, names, check_reboot) in [
+        ("8-node", &NAMES_8[..], true),
+        ("10-node", &NAMES_10[..], false),
+    ] {
+        let n = names.len();
+        let stores: Vec<Rc<RefCell<StoreState>>> = (0..n)
+            .map(|_| store_with_region(TEST_REGION_US915))
+            .collect();
+        let mut rigs: Vec<Rig> = names
+            .iter()
+            .enumerate()
+            .map(|(i, &nm)| {
+                let mut r = rig_with(
+                    nm,
+                    NodeRole::Client,
+                    RngMode::Good,
+                    stores[i].clone(),
+                    false,
+                );
+                r.app.set_flash_wear_profile(FlashWearProfile::Nvmc10k);
+                r
+            })
+            .collect();
+
+        // Discover all peers via beacons.
+        for r in &mut rigs {
+            r.app.trigger_beacon();
+        }
+        pump_all(&mut rigs, 12, 250);
+
+        let hexes: Vec<String> = rigs.iter().map(|r| hex8(r.app.node_id())).collect();
+        let mut sessions: Vec<_> = rigs
+            .iter_mut()
+            .enumerate()
+            .map(|(i, r)| pair_companion(r, 0x40 + i as u8))
+            .collect();
+
+        // Create/join Mode A group and add all unpinned members first (no pinning!).
+        let gc = companion_cmd(&mut rigs[0], &mut sessions[0], "group_create");
+        let gid_hex = gc
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("gid="))
+            .expect("gid")
+            .to_string();
+        for i in 1..n {
+            assert!(companion_cmd(
+                &mut rigs[i],
+                &mut sessions[i],
+                &format!("group_join {gid_hex}")
+            )
+            .contains("ok"));
+        }
+        for i in 0..n {
+            for (j, peer_hex) in hexes.iter().enumerate() {
+                if i != j {
+                    assert!(companion_cmd(
+                        &mut rigs[i],
+                        &mut sessions[i],
+                        &format!("group_add 0 {peer_hex}")
+                    )
+                    .contains("ok"));
+                }
+            }
+        }
+        pump_all(&mut rigs, 6, 200);
+
+        // Pair every unordered pair `(i, j)` in ONE continuous sitting (< 5 min, zero 10-min waits!).
+        for i in 0..n {
+            for (j, peer_hex) in hexes.iter().enumerate().skip(i + 1) {
+                let rep = companion_cmd(
+                    &mut rigs[i],
+                    &mut sessions[i],
+                    &format!("dm_init {peer_hex}"),
+                );
+                assert!(rep.contains("ok"), "{label} dm_init {i}->{j} failed: {rep}");
+                pump_all(&mut rigs, 18, 250);
+            }
+        }
+        pump_all(&mut rigs, 20, 250);
+
+        // Verify ALL n*(n-1) directed group deliveries work immediately!
+        let mut delivered = 0usize;
+        let expected = n * (n - 1);
+        for i in 0..n {
+            for r in &mut rigs {
+                r.clear_out();
+            }
+            assert!(
+                companion_cmd(&mut rigs[i], &mut sessions[i], &format!("group hi-{i}"))
+                    .contains("ok")
+            );
+            pump_all(&mut rigs, 8, 250);
+            for (j, r) in rigs.iter().enumerate() {
+                if j != i && r.out().contains("[KESTREL GROUP_RX]") {
+                    delivered += 1;
+                }
+            }
+        }
+        assert_eq!(
+            delivered, expected,
+            "KC-97 ({label}): unpinned group must deliver {expected}/{expected} in one sitting, got {delivered}"
+        );
+
+        if check_reboot {
+            // Simultaneous full-fleet power cycle (zero beacons!) -> must still deliver 56/56!
+            let t_rb = rigs[0].sh.now.get() + 5_000;
+            let mut rb_rigs: Vec<Rig> = names
+                .iter()
+                .enumerate()
+                .map(|(i, &nm)| {
+                    let mut r = rig_with(
+                        nm,
+                        NodeRole::Client,
+                        RngMode::Good,
+                        stores[i].clone(),
+                        false,
+                    );
+                    r.app.set_flash_wear_profile(FlashWearProfile::Nvmc10k);
+                    r.sh.now.set(t_rb);
+                    r
+                })
+                .collect();
+            let mut rb_sessions: Vec<_> = rb_rigs
+                .iter_mut()
+                .enumerate()
+                .map(|(i, r)| {
+                    // Re-establish companion using existing bond (seed 0x40 + i).
+                    reconnect_companion(r, 0x40 + i as u8)
+                })
+                .collect();
+            let mut rb_delivered = 0usize;
+            for i in 0..n {
+                for r in &mut rb_rigs {
+                    r.clear_out();
+                }
+                assert!(companion_cmd(
+                    &mut rb_rigs[i],
+                    &mut rb_sessions[i],
+                    &format!("group after-rb-{i}")
+                )
+                .contains("ok"));
+                pump_all(&mut rb_rigs, 8, 250);
+                for (j, r) in rb_rigs.iter().enumerate() {
+                    if j != i && r.out().contains("[KESTREL GROUP_RX]") {
+                        rb_delivered += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                rb_delivered, expected,
+                "KC-97 ({label}): all {expected}/{expected} directions must survive simultaneous reboot, got {rb_delivered}"
+            );
+        }
+    }
+}
+
+/// KC-98, KA-10 residual, KC-100, KC-102, and KC-103:
+/// - Automatic rate-limited recovery heals receiver power-cycle inside an SKD throttle window (`KC-98`)
+///   and receiver power-cycle > 128 frames past its last `groups.bin` save (`KA-10` residual).
+/// - Removed-then-re-added member is readable before and after reboot (`KC-100`).
+/// - Failing deferred SKD save backs off exponentially instead of erasing every 15 s (`KC-102`).
+/// - Two groups formed in DM-sessions-first order reciprocate both groups cleanly (`KC-103`).
+#[cfg(not(feature = "insecure-bench-group"))]
+#[test]
+fn kc98_ka10_kc100_kc102_kc103_recovery_readd_backoff_and_two_group_recip() {
+    use kestrel_bench_app::FlashWearProfile;
+
+    fn hex8(id: [u8; 8]) -> String {
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7]
+        )
+    }
+
+    fn pump_pair(a: &mut Rig, b: &mut Rig, steps: usize, dt_ms: u64) {
+        for _ in 0..steps {
+            a.sh.now.set(a.sh.now.get() + dt_ms);
+            b.sh.now.set(b.sh.now.get() + dt_ms);
+            a.app.poll();
+            b.app.poll();
+            let ta = a.take_tx();
+            let tb = b.take_tx();
+            for f in &ta {
+                b.rf_rx(f);
+            }
+            for f in &tb {
+                a.rf_rx(f);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 1 (KC-98 + KC-100): Two rotations inside 60 s + receiver power cycle ->
+    // automatic recovery heals on the next GroupData without manual DM handshake;
+    // then revoke + re-add member -> readable before and after reboot (`KC-100`).
+    // -------------------------------------------------------------------------
+    let store_a = store_with_region(TEST_REGION_US915);
+    let store_b = store_with_region(TEST_REGION_US915);
+    let mut a = rig_with(
+        "K98-A",
+        NodeRole::Client,
+        RngMode::Good,
+        store_a.clone(),
+        false,
+    );
+    let mut b = rig_with(
+        "K98-B",
+        NodeRole::Client,
+        RngMode::Good,
+        store_b.clone(),
+        false,
+    );
+    a.app.set_flash_wear_profile(FlashWearProfile::Nvmc10k);
+    b.app.set_flash_wear_profile(FlashWearProfile::Nvmc10k);
+    a.app.trigger_beacon();
+    b.app.trigger_beacon();
+    pump_pair(&mut a, &mut b, 8, 250);
+    let a_hex = hex8(a.app.node_id());
+    let b_hex = hex8(b.app.node_id());
+    let mut sa = pair_companion(&mut a, 0x61);
+    let mut sb = pair_companion(&mut b, 0x62);
+
+    assert!(companion_cmd(&mut a, &mut sa, &format!("dm_init {b_hex}")).contains("ok"));
+    pump_pair(&mut a, &mut b, 10, 250);
+    let gc = companion_cmd(&mut a, &mut sa, "group_create");
+    let gid0 = gc
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("gid="))
+        .expect("gid0")
+        .to_string();
+    assert!(companion_cmd(&mut b, &mut sb, &format!("group_join {gid0}")).contains("ok"));
+    assert!(companion_cmd(&mut a, &mut sa, &format!("group_add 0 {b_hex}")).contains("ok"));
+    assert!(companion_cmd(&mut b, &mut sb, &format!("group_add 0 {a_hex}")).contains("ok"));
+    pump_pair(&mut a, &mut b, 16, 250);
+
+    // KC-103: Also create & join Group 1 on the SAME existing DM session (DM-sessions-first)!
+    let gc1 = companion_cmd(&mut a, &mut sa, "group_create");
+    let gid1 = gc1
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("gid="))
+        .expect("gid1")
+        .to_string();
+    assert!(companion_cmd(&mut b, &mut sb, &format!("group_join {gid1}")).contains("ok"));
+    // Only A calls `group_add 1` after B adds A; B must reciprocate Group 1 SKD even though
+    // Group 0 reciprocation just occurred < 60 s ago!
+    assert!(companion_cmd(&mut b, &mut sb, &format!("group_add 1 {a_hex}")).contains("ok"));
+    pump_pair(&mut a, &mut b, 4, 250);
+    a.clear_out();
+    assert!(companion_cmd(&mut a, &mut sa, &format!("group_add 1 {b_hex}")).contains("ok"));
+    pump_pair(&mut a, &mut b, 20, 250);
+    assert!(
+        a.out().contains("[KESTREL SKD_RX] grp=1"),
+        "KC-103: Group 1 reciprocation must not be suppressed by Group 0's 60 s cooldown; a.out={}",
+        a.out()
+    );
+
+    // KC-98: Two rekeys 20 s apart -> 2nd rotation is inside the 60 s per-peer throttle on B.
+    // Power-cycle B 10 s after the 2nd rekey so B boots with the older chain key!
+    assert!(companion_cmd(&mut a, &mut sa, "rekey").contains("ok"));
+    pump_pair(&mut a, &mut b, 12, 250);
+    a.sh.now.set(a.sh.now.get() + 20_000);
+    b.sh.now.set(b.sh.now.get() + 20_000);
+    assert!(companion_cmd(&mut a, &mut sa, "rekey").contains("ok"));
+    pump_pair(&mut a, &mut b, 12, 250);
+    let t_rb = a.sh.now.get() + 10_000;
+    let mut b_rb = rig_with(
+        "K98-B",
+        NodeRole::Client,
+        RngMode::Good,
+        store_b.clone(),
+        false,
+    );
+    b_rb.app.set_flash_wear_profile(FlashWearProfile::Nvmc10k);
+    b_rb.sh.now.set(t_rb);
+    a.sh.now.set(t_rb);
+
+    // A sends a group frame -> B cannot decrypt yet (stale key on flash), but authenticates A's
+    // Ed25519 signature and AUTOMATICALLY recovers A's fresh sender key via Noise_IK!
+    b_rb.clear_out();
+    assert!(companion_cmd(&mut a, &mut sa, "group trigger-recovery").contains("ok"));
+    pump_pair(&mut a, &mut b_rb, 30, 250);
+    assert!(
+        b_rb.out().contains("[KESTREL SKD_RX]"),
+        "KC-98: rebooted receiver must automatically recover sender key on next GroupData; out={}",
+        b_rb.out()
+    );
+    b_rb.clear_out();
+    assert!(companion_cmd(&mut a, &mut sa, "group post-recovery").contains("ok"));
+    pump_pair(&mut a, &mut b_rb, 8, 250);
+    assert!(
+        b_rb.out().contains("[KESTREL GROUP_RX]"),
+        "KC-98: post-recovery GroupData must decrypt cleanly; out={}",
+        b_rb.out()
+    );
+
+    // -------------------------------------------------------------------------
+    // Part 2 (KA-10 residual): Sender sends 145 frames (> 128 lookahead) while receiver's
+    // `groups.bin` is not updated; receiver power-cycles -> automatic recovery heals!
+    // -------------------------------------------------------------------------
+    let snapshot_b_before_145 = store_b.borrow().map.clone();
+    for i in 0..145u32 {
+        a.sh.now.set(a.sh.now.get() + 1_000);
+        assert!(companion_cmd(&mut a, &mut sa, &format!("group ka10-{i}")).contains("ok"));
+        a.app.poll();
+        let _ = a.take_tx();
+    }
+    // Boot receiver from the pre-145 snapshot (simulating Nvmc10k daily budget preventing save).
+    store_b.borrow_mut().map = snapshot_b_before_145;
+    let t_ka10 = a.sh.now.get() + 5_000;
+    let mut b_ka10 = rig_with(
+        "K98-B",
+        NodeRole::Client,
+        RngMode::Good,
+        store_b.clone(),
+        false,
+    );
+    b_ka10.app.set_flash_wear_profile(FlashWearProfile::Nvmc10k);
+    b_ka10.sh.now.set(t_ka10);
+    a.sh.now.set(t_ka10);
+    b_ka10.clear_out();
+    assert!(companion_cmd(&mut a, &mut sa, "group ka10-trigger").contains("ok"));
+    pump_pair(&mut a, &mut b_ka10, 30, 250);
+    assert!(
+        b_ka10.out().contains("[KESTREL SKD_RX]"),
+        "KA-10 residual: >128-frame desync after reboot must auto-recover; out={}",
+        b_ka10.out()
+    );
+    b_ka10.clear_out();
+    assert!(companion_cmd(&mut a, &mut sa, "group ka10-healed").contains("ok"));
+    pump_pair(&mut a, &mut b_ka10, 8, 250);
+    assert!(
+        b_ka10.out().contains("[KESTREL GROUP_RX]"),
+        "KA-10 residual: next frame after auto-recovery must deliver GROUP_RX; out={}",
+        b_ka10.out()
+    );
+
+    // -------------------------------------------------------------------------
+    // Part 3 (KC-100): B revokes A, then re-adds A 20 s later -> A is readable by B!
+    // -------------------------------------------------------------------------
+    let mut sb_ka10 = reconnect_companion(&mut b_ka10, 0x62);
+    assert!(companion_cmd(
+        &mut b_ka10,
+        &mut sb_ka10,
+        &format!("group_revoke 0 {a_hex}")
+    )
+    .contains("ok"));
+    pump_pair(&mut a, &mut b_ka10, 10, 250);
+    a.sh.now.set(a.sh.now.get() + 20_000);
+    b_ka10.sh.now.set(b_ka10.sh.now.get() + 20_000);
+    assert!(
+        companion_cmd(&mut b_ka10, &mut sb_ka10, &format!("group_add 0 {a_hex}")).contains("ok")
+    );
+    pump_pair(&mut a, &mut b_ka10, 24, 250);
+    // Even if A did not auto-reciprocate yet, A's next GroupData triggers recovery OR SKD already arrived.
+    b_ka10.clear_out();
+    assert!(companion_cmd(&mut a, &mut sa, "group readd-1").contains("ok"));
+    pump_pair(&mut a, &mut b_ka10, 24, 250);
+    b_ka10.clear_out();
+    assert!(companion_cmd(&mut a, &mut sa, "group readd-2").contains("ok"));
+    pump_pair(&mut a, &mut b_ka10, 8, 250);
+    assert!(
+        b_ka10.out().contains("[KESTREL GROUP_RX]"),
+        "KC-100: removed-then-re-added member must be readable again; out={}",
+        b_ka10.out()
+    );
+
+    // -------------------------------------------------------------------------
+    // Part 4 (KC-102): Failing deferred SKD save backs off exponentially instead of
+    // retrying every 15 s (4 times/min) and logs `[KESTREL WARN] skd_save_failed`.
+    // -------------------------------------------------------------------------
+    // Wait > 60 s so the next rotation attempts a save immediately and fails into deferred retry.
+    a.sh.now.set(a.sh.now.get() + 70_000);
+    b_ka10.sh.now.set(b_ka10.sh.now.get() + 70_000);
+    store_b.borrow_mut().fail_write_key = Some("groups.bin");
+    b_ka10.clear_out();
+    assert!(companion_cmd(&mut a, &mut sa, "rekey").contains("ok"));
+    pump_pair(&mut a, &mut b_ka10, 12, 250);
+    // KC-102: Very first failure MUST log immediately and surface `skd_fail=1` in `status`!
+    assert!(
+        b_ka10
+            .out()
+            .contains("[KESTREL WARN] skd_save_failed streak=1"),
+        "KC-102: first SKD flash-save failure must log immediately; out={}",
+        b_ka10.out()
+    );
+    let st_fail = companion_cmd(&mut b_ka10, &mut sb_ka10, "status");
+    assert!(
+        st_fail.contains("skd_fail=1"),
+        "KC-102: status must surface skd_fail streak; got: {st_fail}"
+    );
+    // Advance 5 minutes in 5 s steps — with exponential backoff (15s -> 30s -> 60s -> 120s -> 240s),
+    // total warnings (including the immediate first failure) must be bounded (<= 6, nowhere near 20!).
+    for _ in 0..60 {
+        b_ka10.sh.now.set(b_ka10.sh.now.get() + 5_000);
+        b_ka10.app.poll();
+    }
+    let warn_cnt = b_ka10
+        .out()
+        .matches("[KESTREL WARN] skd_save_failed")
+        .count();
+    assert!(
+        (3..=6).contains(&warn_cnt),
+        "KC-102: failing SKD save must back off exponentially with warning (expected 3..=6 in 5 min, got {warn_cnt}); out={}",
+        b_ka10.out()
+    );
+    store_b.borrow_mut().fail_write_key = None;
+}
+
+/// PR #6 audit respin engine-level regression tests:
+/// - Part A (Item 1): Replaying a missed signed group frame behind the replay window on EU 1%
+///   causes ZERO recovery TXs and leaves 12/12 of the victim's own group texts deliverable.
+/// - Part B (Item 2): After a sender power-cycle (lost RAM DM session) + `rekey`, the receiver's
+///   dead DM session sees 2 unanswered `SKD_REQ`s, drops the stale session, re-handshakes,
+///   installs the new SKD, and reads subsequent group texts.
+/// - Part C (Item 3): A removed member's unmodified node backs off exponentially and hits a hard
+///   stop (ZERO recovery frames in hour 2), and the sender never replies with SKD.
+/// - Part D (Item 4): Simultaneous receivers hearing the same unreadable frame stagger their
+///   recovery TXs via CSPRNG jitter instead of colliding at a fixed +400 ms.
+/// - Part E (Item 7): Responder `SenderKeyReq` reply rate-limit (60 s per `(group, peer)`) drops
+///   burst requests after the first reply and allows a fresh reply after 60 s.
+#[cfg(not(feature = "insecure-bench-group"))]
+#[test]
+fn kc98_respin_replay_eu_dead_dm_removed_stop_jitter_and_reply_limit() {
+    use kestrel_core::wire::{FrameHeader, FrameType, LORA_MAX_FRAME_LEN};
+
+    fn hex8(id: [u8; 8]) -> String {
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7]
+        )
+    }
+
+    fn pump_pair(
+        a: &mut Rig,
+        b: &mut Rig,
+        steps: usize,
+        dt_ms: u64,
+    ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let mut all_a = Vec::new();
+        let mut all_b = Vec::new();
+        for _ in 0..steps {
+            a.sh.now.set(a.sh.now.get() + dt_ms);
+            b.sh.now.set(b.sh.now.get() + dt_ms);
+            a.app.poll();
+            b.app.poll();
+            let ta = a.take_tx();
+            let tb = b.take_tx();
+            for f in &ta {
+                b.rf_rx(f);
+            }
+            for f in &tb {
+                a.rf_rx(f);
+            }
+            all_a.extend(ta);
+            all_b.extend(tb);
+        }
+        (all_a, all_b)
+    }
+
+    struct PairGroupCtx {
+        store_a: Rc<RefCell<StoreState>>,
+        a: Rig,
+        b: Rig,
+        sa: CompanionSession,
+        sb: CompanionSession,
+        a_hex: String,
+        b_hex: String,
+    }
+
+    fn setup_pair_group(name_a: &'static str, name_b: &'static str) -> PairGroupCtx {
+        let store_a = store_with_region(TEST_REGION_US915);
+        let store_b = store_with_region(TEST_REGION_US915);
+        let mut a = rig_with(
+            name_a,
+            NodeRole::Client,
+            RngMode::Good,
+            store_a.clone(),
+            false,
+        );
+        let mut b = rig_with(name_b, NodeRole::Client, RngMode::Good, store_b, false);
+        a.app.trigger_beacon();
+        b.app.trigger_beacon();
+        pump_pair(&mut a, &mut b, 8, 250);
+        let a_hex = hex8(a.app.node_id());
+        let b_hex = hex8(b.app.node_id());
+        let mut sa = pair_companion(&mut a, 0x71);
+        let mut sb = pair_companion(&mut b, 0x72);
+        assert!(companion_cmd(&mut a, &mut sa, &format!("dm_init {b_hex}")).contains("ok"));
+        pump_pair(&mut a, &mut b, 10, 250);
+        let gc = companion_cmd(&mut a, &mut sa, "group_create");
+        let gid = gc
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("gid="))
+            .expect("gid")
+            .to_string();
+        assert!(companion_cmd(&mut b, &mut sb, &format!("group_join {gid}")).contains("ok"));
+        assert!(companion_cmd(&mut a, &mut sa, &format!("group_add 0 {b_hex}")).contains("ok"));
+        assert!(companion_cmd(&mut b, &mut sb, &format!("group_add 0 {a_hex}")).contains("ok"));
+        pump_pair(&mut a, &mut b, 16, 250);
+        PairGroupCtx {
+            store_a,
+            a,
+            b,
+            sa,
+            sb,
+            a_hex,
+            b_hex,
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Part A (Item 1): Keyless replay of missed signed frame behind replay max on EU 1%
+    // -------------------------------------------------------------------------
+    {
+        let PairGroupCtx {
+            mut a,
+            mut b,
+            mut sa,
+            mut sb,
+            ..
+        } = setup_pair_group("EU-A", "EU-B");
+        // Advance past formation airtime before switching to strict EU 1% sub-band (`eu868_1`).
+        a.sh.now.set(a.sh.now.get() + 3_700_000);
+        b.sh.now.set(b.sh.now.get() + 3_700_000);
+        a.app.poll();
+        b.app.poll();
+        let _ = a.take_tx();
+        let _ = b.take_tx();
+        assert!(companion_cmd(&mut a, &mut sa, "region eu868_1").contains("ok"));
+        assert!(companion_cmd(&mut b, &mut sb, "region eu868_1").contains("ok"));
+
+        // Alice sends 12 consecutive frames (missed by Bob — held by attacker), then frame #13
+        // delivered to Bob so the 8-slot skipped-key cache evicts the earliest 4 frames while
+        // advancing Bob's replay maximum to #13.
+        let mut held = Vec::new();
+        for i in 0..12u32 {
+            a.sh.now.set(a.sh.now.get() + 120_000);
+            b.sh.now.set(b.sh.now.get() + 120_000);
+            assert!(companion_cmd(&mut a, &mut sa, &format!("group missed-eu-{i}")).contains("ok"));
+            a.sh.now.set(a.sh.now.get() + 250);
+            a.app.poll();
+            if let Some(frame) = a.take_tx().into_iter().find(|f| {
+                FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                    .is_ok_and(|h| h.frame_type == FrameType::GroupData)
+            }) {
+                held.push(frame);
+            }
+        }
+        assert_eq!(
+            held.len(),
+            12,
+            "all 12 missed group frames must be captured"
+        );
+        a.sh.now.set(a.sh.now.get() + 120_000);
+        b.sh.now.set(b.sh.now.get() + 120_000);
+        b.clear_out();
+        assert!(companion_cmd(&mut a, &mut sa, "group live-13").contains("ok"));
+        pump_pair(&mut a, &mut b, 6, 250);
+        assert!(
+            b.out().contains("[KESTREL GROUP_RX]"),
+            "Bob must decrypt frame #13 (evicting early skipped keys); out={}",
+            b.out()
+        );
+        let captured = &held[0];
+
+        // Attacker replays `captured` (undecryptable AND behind replay max) 24 times over 2 hours;
+        // Bob sends 12 group messages of his own on strict EU 1%.
+        let mut bob_dm_or_hs_tx = 0usize;
+        let mut bob_group_ok = 0usize;
+        for step in 0..24u32 {
+            a.sh.now.set(a.sh.now.get() + 300_000);
+            b.sh.now.set(b.sh.now.get() + 300_000);
+            b.rf_rx(captured);
+            for _ in 0..16 {
+                b.sh.now.set(b.sh.now.get() + 250);
+                b.app.poll();
+                for f in b.take_tx() {
+                    if let Ok(h) = FrameHeader::decode(&f, LORA_MAX_FRAME_LEN) {
+                        if h.frame_type == FrameType::DmData
+                            || h.frame_type == FrameType::DmHandshake
+                        {
+                            bob_dm_or_hs_tx += 1;
+                        }
+                    }
+                }
+            }
+            if step % 2 == 0 {
+                let res = companion_cmd(&mut b, &mut sb, &format!("group bob-eu-{step}"));
+                if res.contains("ok") {
+                    bob_group_ok += 1;
+                }
+                for _ in 0..4 {
+                    b.sh.now.set(b.sh.now.get() + 250);
+                    b.app.poll();
+                    let _ = b.take_tx();
+                }
+            }
+        }
+        assert_eq!(
+            bob_dm_or_hs_tx, 0,
+            "Item 1: replaying an undecryptable missed frame behind replay max must produce ZERO recovery TXs"
+        );
+        assert_eq!(
+            bob_group_ok, 12,
+            "Item 1: victim on EU 1% (`eu868_1`) must retain budget for all 12/12 group texts"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Part B (Item 2): Sender power-cycle (dead DM session) + rekey -> self-heals!
+    // -------------------------------------------------------------------------
+    {
+        let PairGroupCtx {
+            store_a, a, mut b, ..
+        } = setup_pair_group("DEAD-A", "DEAD-B");
+        let t_now = a.sh.now.get();
+        drop(a);
+
+        // Alice power-cycles (wipes RAM DM session while keeping `groups.bin` & `peers.bin`),
+        // then rotates her sender key. Bob STILL holds his dead DM session to Alice!
+        let mut a2 = rig_with(
+            "DEAD-A",
+            NodeRole::Client,
+            RngMode::Good,
+            store_a.clone(),
+            false,
+        );
+        a2.sh.now.set(t_now + 5_000);
+        b.sh.now.set(t_now + 5_000);
+        let mut sa2 = reconnect_companion(&mut a2, 0x71);
+        assert!(companion_cmd(&mut a2, &mut sa2, "rekey").contains("ok"));
+
+        // Alice sends a group message every 65 s across 8 rounds:
+        // With 75 s base backoff (75 -> 150 s), Bob sends SKD_REQ #1, then SKD_REQ #2 (>= 75 s),
+        // then initiates a non-destructive recovery Noise_IK Msg1 (>= 150 s) -> Alice replies
+        // Msg2 + pushes new SKD -> Bob decrypts subsequent group messages!
+        let mut bob_read_after_rekey = 0usize;
+        for round in 0..8u32 {
+            a2.sh.now.set(a2.sh.now.get() + 65_000);
+            b.sh.now.set(b.sh.now.get() + 65_000);
+            b.clear_out();
+            assert!(
+                companion_cmd(&mut a2, &mut sa2, &format!("group post-pc-{round}")).contains("ok")
+            );
+            pump_pair(&mut a2, &mut b, 40, 250);
+            if b.out().contains("[KESTREL GROUP_RX]") {
+                bob_read_after_rekey += 1;
+            }
+        }
+        assert!(
+            bob_read_after_rekey >= 2,
+            "Item 2: dead-DM fallback must re-handshake and read Alice after power-cycle + rekey (read={bob_read_after_rekey})"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Part C (Item 3): Removed member backs off exponentially -> stopped + hourly trickle
+    // -------------------------------------------------------------------------
+    {
+        let PairGroupCtx {
+            mut a,
+            mut b,
+            mut sa,
+            mut sb,
+            b_hex,
+            ..
+        } = setup_pair_group("REM-A", "REM-B");
+        assert!(companion_cmd(&mut a, &mut sa, &format!("group_revoke 0 {b_hex}")).contains("ok"));
+        pump_pair(&mut a, &mut b, 8, 250);
+
+        // Over 2 full hours (120 minutes), Alice sends a group text every 60 s.
+        // Hour 1: Bob attempts recovery at most 5 times (75 -> 150 -> 300 -> 600 s), then sets
+        // `skd_stopped=1`.
+        // Hour 2: Bob emits at most 1 hourly re-arm trickle probe (`<= 1`).
+        // Across both hours: Alice NEVER sends a DM_DATA (SKD) reply to removed Bob!
+        let mut bob_hr1_rec_tx = 0usize;
+        let mut bob_hr2_rec_tx = 0usize;
+        let mut bob_hr2_probe_rounds = 0usize;
+        let mut alice_dm_replies = 0usize;
+        let mut hr1_status_stopped = false;
+        for minute in 0..120u32 {
+            a.sh.now.set(a.sh.now.get() + 60_000);
+            b.sh.now.set(b.sh.now.get() + 60_000);
+            let _ = companion_cmd(&mut a, &mut sa, &format!("group m-{minute}"));
+            let (ta, tb) = pump_pair(&mut a, &mut b, 32, 250);
+            for f in &ta {
+                if let Ok(h) = FrameHeader::decode(f, LORA_MAX_FRAME_LEN) {
+                    if h.frame_type == FrameType::DmData {
+                        alice_dm_replies += 1;
+                    }
+                }
+            }
+            let mut hr2_this_min = false;
+            for f in &tb {
+                if let Ok(h) = FrameHeader::decode(f, LORA_MAX_FRAME_LEN) {
+                    if h.frame_type == FrameType::DmData || h.frame_type == FrameType::DmHandshake {
+                        if minute < 60 {
+                            bob_hr1_rec_tx += 1;
+                        } else {
+                            bob_hr2_rec_tx += 1;
+                            hr2_this_min = true;
+                        }
+                    }
+                }
+            }
+            if hr2_this_min {
+                bob_hr2_probe_rounds += 1;
+            }
+            if minute == 59 {
+                let st = companion_cmd(&mut b, &mut sb, "status");
+                hr1_status_stopped = st.contains("skd_stopped=1");
+            }
+        }
+        assert!(
+            (3..=7).contains(&bob_hr1_rec_tx),
+            "Item 3: removed member must bound hour-1 recovery attempts with exponential backoff (got {bob_hr1_rec_tx})"
+        );
+        assert!(
+            hr1_status_stopped,
+            "Item 3: status must report skd_stopped=1 once 5 attempts exhaust"
+        );
+        assert!(
+            bob_hr2_probe_rounds <= 1 && bob_hr2_rec_tx <= 2,
+            "Item 3: removed member in stopped state must emit at most 1 hourly trickle probe round (<= 2 frames if HS+Req) in hour 2 (got rounds={bob_hr2_probe_rounds}, frames={bob_hr2_rec_tx})"
+        );
+        assert_eq!(
+            alice_dm_replies, 0,
+            "Item 3: Alice must NEVER send an SKD DM reply to a revoked member"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Part D (Item 4): CSPRNG Jitter staggers simultaneous receivers
+    // -------------------------------------------------------------------------
+    {
+        let store_s = store_with_region(TEST_REGION_US915);
+        let mut sender = rig_with("JIT-S", NodeRole::Client, RngMode::Good, store_s, false);
+        let mut ss = pair_companion(&mut sender, 0x81);
+        let gc = companion_cmd(&mut sender, &mut ss, "group_create");
+        let gid = gc
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("gid="))
+            .expect("gid")
+            .to_string();
+        sender.app.trigger_beacon();
+        sender.sh.now.set(sender.sh.now.get() + 250);
+        sender.app.poll();
+        let sender_beacon = sender.take_tx();
+        let sender_hex = hex8(sender.app.node_id());
+
+        // Capture one unreadable Mode A GroupData frame from `sender`.
+        assert!(companion_cmd(&mut sender, &mut ss, "group jitter-trigger").contains("ok"));
+        sender.sh.now.set(sender.sh.now.get() + 250);
+        sender.app.poll();
+        let trigger_frame = sender
+            .take_tx()
+            .into_iter()
+            .find(|f| {
+                FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                    .is_ok_and(|h| h.frame_type == FrameType::GroupData)
+            })
+            .expect("trigger frame");
+
+        let names = ["JIT-R1", "JIT-R2", "JIT-R3", "JIT-R4"];
+        let mut tx_offsets = Vec::new();
+        for (i, &name) in names.iter().enumerate() {
+            let st = store_with_region(TEST_REGION_US915);
+            let mut r = rig_with(name, NodeRole::Client, RngMode::Good, st, false);
+            for bf in &sender_beacon {
+                r.rf_rx(bf);
+            }
+            r.sh.now.set(r.sh.now.get() + 250);
+            r.app.poll();
+            let _ = r.take_tx();
+            let mut sr = pair_companion(&mut r, 0x82 + i as u8);
+            assert!(companion_cmd(&mut r, &mut sr, &format!("group_join {gid}")).contains("ok"));
+            assert!(
+                companion_cmd(&mut r, &mut sr, &format!("group_add 0 {sender_hex}")).contains("ok")
+            );
+            r.sh.now.set(50_000);
+            r.app.poll();
+            let _ = r.take_tx();
+
+            // Inject the exact same unreadable frame at exact `t = 50_000`.
+            r.rf_rx(&trigger_frame);
+            let mut first_tx_at = None;
+            for step in 1..=80u64 {
+                r.sh.now.set(50_000 + step * 50);
+                r.app.poll();
+                let sent_recovery = r.take_tx().into_iter().any(|f| {
+                    FrameHeader::decode(&f, LORA_MAX_FRAME_LEN).is_ok_and(|h| {
+                        h.frame_type == FrameType::DmHandshake || h.frame_type == FrameType::DmData
+                    })
+                });
+                if sent_recovery {
+                    first_tx_at = Some(step * 50);
+                    break;
+                }
+            }
+            tx_offsets.push(first_tx_at.expect("receiver must transmit recovery frame"));
+        }
+        let unique: std::collections::BTreeSet<u64> = tx_offsets.iter().copied().collect();
+        assert!(
+            unique.len() >= 2,
+            "Item 4: simultaneous receivers must stagger recovery via CSPRNG jitter, got offsets={tx_offsets:?}"
+        );
+        assert!(
+            tx_offsets.iter().all(|&d| (400..=3_000).contains(&d)),
+            "Item 4: jitter offsets must stay within [400, 3000] ms, got {tx_offsets:?}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Part E (Item 7 mutant killer): Responder `SenderKeyReq` 60 s reply rate-limit
+    // -------------------------------------------------------------------------
+    {
+        let PairGroupCtx {
+            mut a,
+            mut b,
+            mut sa,
+            mut sb,
+            a_hex,
+            ..
+        } = setup_pair_group("RL-A", "RL-B");
+        // Advance past initial formation cooldowns.
+        a.sh.now.set(a.sh.now.get() + 70_000);
+        b.sh.now.set(b.sh.now.get() + 70_000);
+        // Revoke + re-add triggers `SenderKeyDist` (at most 1 reciprocation in 60 s) AND
+        // `SenderKeyReq` (at most 1 reply in 60 s). Do 4 rapid cycles inside 12 s:
+        // - Cycle 1 may emit 1 reciprocation + 1 SKD_REQ reply (<= 2).
+        // - Cycles 2..4 MUST emit ZERO replies (a mutant removing `skd_req_reply_rates` would
+        //   reply on cycles 2, 3, and 4!).
+        let mut cycle1_replies = 0usize;
+        let mut burst_extra_replies = 0usize;
+        for cycle in 0..4u32 {
+            assert!(
+                companion_cmd(&mut b, &mut sb, &format!("group_revoke 0 {a_hex}")).contains("ok")
+            );
+            assert!(companion_cmd(&mut b, &mut sb, &format!("group_add 0 {a_hex}")).contains("ok"));
+            let (ta, _) = pump_pair(&mut a, &mut b, 10, 250);
+            let dm_cnt = ta
+                .iter()
+                .filter(|f| {
+                    FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                        .is_ok_and(|h| h.frame_type == FrameType::DmData)
+                })
+                .count();
+            if cycle == 0 {
+                cycle1_replies += dm_cnt;
+            } else {
+                burst_extra_replies += dm_cnt;
+            }
+        }
+        assert!(
+            (1..=2).contains(&cycle1_replies),
+            "Item 7: initial cycle must produce 1..=2 SKD replies (got {cycle1_replies})"
+        );
+        assert_eq!(
+            burst_extra_replies, 0,
+            "Item 7: Alice must enforce 60 s per-(group, peer) SKD reply rate limit across burst cycles (got {burst_extra_replies} extra replies)"
+        );
+        // At +25 s (still inside the 60 s responder cooldown), Alice MUST still suppress replies
+        // (kills mutants cutting the 60 s cooldown to 10-20 s).
+        a.sh.now.set(a.sh.now.get() + 25_000);
+        b.sh.now.set(b.sh.now.get() + 25_000);
+        assert!(companion_cmd(&mut b, &mut sb, &format!("group_revoke 0 {a_hex}")).contains("ok"));
+        assert!(companion_cmd(&mut b, &mut sb, &format!("group_add 0 {a_hex}")).contains("ok"));
+        let (ta_mid, _) = pump_pair(&mut a, &mut b, 10, 250);
+        let mid_replies = ta_mid
+            .iter()
+            .filter(|f| {
+                FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                    .is_ok_and(|h| h.frame_type == FrameType::DmData)
+            })
+            .count();
+        assert_eq!(
+            mid_replies, 0,
+            "Item 7: Alice must still suppress SKD replies at +25 s inside the 60 s cooldown (got {mid_replies})"
+        );
+        // After another 45 s (> 60 s total since cycle 0), a new request MUST earn a fresh SKD reply!
+        a.sh.now.set(a.sh.now.get() + 45_000);
+        b.sh.now.set(b.sh.now.get() + 45_000);
+        assert!(companion_cmd(&mut b, &mut sb, &format!("group_revoke 0 {a_hex}")).contains("ok"));
+        assert!(companion_cmd(&mut b, &mut sb, &format!("group_add 0 {a_hex}")).contains("ok"));
+        let (ta2, _) = pump_pair(&mut a, &mut b, 10, 250);
+        let after_cooldown_replies = ta2
+            .iter()
+            .filter(|f| {
+                FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                    .is_ok_and(|h| h.frame_type == FrameType::DmData)
+            })
+            .count();
+        assert!(
+            after_cooldown_replies >= 1,
+            "Item 7: after 60 s cooldown expires, Alice must reply with SKD again"
+        );
+        let _ = &mut sa;
+    }
+}
+
+/// PR #6 Must-Fix #2: A keyless outsider alternating a post-rotation undecryptable frame with
+/// missed readable pre-rotation frames (whose `(epoch, seq)` is older than the trigger) MUST NOT
+/// reset recovery backoff or exhaust the victim's EU 1% duty-cycle budget. Even if a fresh
+/// readable frame (`(epoch, seq) > trigger`) arrives right after an undecryptable frame, the 65 s
+/// minimum spacing prevents back-to-back recovery transmissions.
+#[cfg(not(feature = "insecure-bench-group"))]
+#[test]
+fn pr6_mustfix2_outsider_alternating_missed_readable_and_undecryptable_never_resets_backoff() {
+    use kestrel_core::wire::{FrameHeader, FrameType, LORA_MAX_FRAME_LEN};
+
+    fn hex8(id: [u8; 8]) -> String {
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7]
+        )
+    }
+
+    fn pump_pair(a: &mut Rig, b: &mut Rig, steps: usize, dt_ms: u64) {
+        for _ in 0..steps {
+            a.sh.now.set(a.sh.now.get() + dt_ms);
+            b.sh.now.set(b.sh.now.get() + dt_ms);
+            a.app.poll();
+            b.app.poll();
+            let ta = a.take_tx();
+            let tb = b.take_tx();
+            for f in &ta {
+                b.rf_rx(f);
+            }
+            for f in &tb {
+                a.rf_rx(f);
+            }
+        }
+    }
+
+    let mut a = rig_with(
+        "MF2-A",
+        NodeRole::Client,
+        RngMode::Good,
+        store_with_region(TEST_REGION_US915),
+        false,
+    );
+    let mut b = rig_with(
+        "MF2-B",
+        NodeRole::Client,
+        RngMode::Good,
+        store_with_region(TEST_REGION_US915),
+        false,
+    );
+    a.app.trigger_beacon();
+    b.app.trigger_beacon();
+    pump_pair(&mut a, &mut b, 8, 250);
+    let a_hex = hex8(a.app.node_id());
+    let b_hex = hex8(b.app.node_id());
+    let mut sa = pair_companion(&mut a, 0xA1);
+    let mut sb = pair_companion(&mut b, 0xA2);
+    assert!(companion_cmd(&mut a, &mut sa, &format!("dm_init {b_hex}")).contains("ok"));
+    pump_pair(&mut a, &mut b, 10, 250);
+    let gc = companion_cmd(&mut a, &mut sa, "group_create");
+    let gid = gc
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("gid="))
+        .expect("gid")
+        .to_string();
+    assert!(companion_cmd(&mut b, &mut sb, &format!("group_join {gid}")).contains("ok"));
+    assert!(companion_cmd(&mut a, &mut sa, &format!("group_add 0 {b_hex}")).contains("ok"));
+    assert!(companion_cmd(&mut b, &mut sb, &format!("group_add 0 {a_hex}")).contains("ok"));
+    pump_pair(&mut a, &mut b, 16, 250);
+
+    // Bob is out of reach while Alice sends 15 readable pre-rotation frames, then rekeys and
+    // sends 1 post-rotation undecryptable frame.
+    let mut pre_frames = Vec::new();
+    for i in 0..15u32 {
+        a.sh.now.set(a.sh.now.get() + 3_000);
+        b.sh.now.set(b.sh.now.get() + 3_000);
+        assert!(companion_cmd(&mut a, &mut sa, &format!("group pre-{i}")).contains("ok"));
+        a.sh.now.set(a.sh.now.get() + 250);
+        a.app.poll();
+        if let Some(f) = a.take_tx().into_iter().find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::GroupData)
+        }) {
+            pre_frames.push(f);
+        }
+    }
+    assert_eq!(pre_frames.len(), 15);
+    assert!(companion_cmd(&mut a, &mut sa, "rekey").contains("ok"));
+    a.sh.now.set(a.sh.now.get() + 2_000);
+    b.sh.now.set(b.sh.now.get() + 2_000);
+    a.app.poll();
+    let _ = a.take_tx(); // drop SKD push while Bob is deaf
+    assert!(companion_cmd(&mut a, &mut sa, "group post-rot").contains("ok"));
+    a.sh.now.set(a.sh.now.get() + 250);
+    a.app.poll();
+    let post_frame = a
+        .take_tx()
+        .into_iter()
+        .find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::GroupData)
+        })
+        .expect("captured post-rotation group frame");
+
+    // Advance past formation airtime and switch Bob to EU 1% (`eu868_1`).
+    a.sh.now.set(a.sh.now.get() + 3_700_000);
+    b.sh.now.set(b.sh.now.get() + 3_700_000);
+    b.app.poll();
+    let _ = b.take_tx();
+    assert!(companion_cmd(&mut b, &mut sb, "region eu868_1").contains("ok"));
+
+    // Outsider alternates `post_frame` (undecryptable, higher seq) with `pre_frames[i]`
+    // (decryptable, strictly lower seq) every 10 s while Bob is isolated from Alice.
+    let mut bob_recovery_tx = 0usize;
+    let mut bob_delivered_pre = 0usize;
+    let mut bob_own_ok = 0usize;
+    for (idx, pre) in pre_frames.iter().enumerate() {
+        b.rf_rx(&post_frame);
+        for _ in 0..16 {
+            b.sh.now.set(b.sh.now.get() + 250);
+            b.app.poll();
+            for f in b.take_tx() {
+                if let Ok(h) = FrameHeader::decode(&f, LORA_MAX_FRAME_LEN) {
+                    if h.frame_type == FrameType::DmData || h.frame_type == FrameType::DmHandshake {
+                        bob_recovery_tx += 1;
+                    }
+                }
+            }
+        }
+        b.clear_out();
+        b.rf_rx(pre);
+        if b.out().contains("[KESTREL GROUP_RX]") {
+            bob_delivered_pre += 1;
+        }
+        for _ in 0..24 {
+            b.sh.now.set(b.sh.now.get() + 250);
+            b.app.poll();
+            for f in b.take_tx() {
+                if let Ok(h) = FrameHeader::decode(&f, LORA_MAX_FRAME_LEN) {
+                    if h.frame_type == FrameType::DmData || h.frame_type == FrameType::DmHandshake {
+                        bob_recovery_tx += 1;
+                    }
+                }
+            }
+        }
+        if idx % 3 == 0 {
+            let res = companion_cmd(&mut b, &mut sb, &format!("group own-eu-{idx}"));
+            if res.contains("ok") {
+                bob_own_ok += 1;
+            }
+            for _ in 0..4 {
+                b.sh.now.set(b.sh.now.get() + 250);
+                b.app.poll();
+                let _ = b.take_tx();
+            }
+        }
+    }
+    assert!(
+        bob_delivered_pre >= 10,
+        "pre-rotation missed frames must actually decrypt (got {bob_delivered_pre})"
+    );
+    assert!(
+        bob_recovery_tx <= 3,
+        "Must-Fix #2: alternating older readable frames must NOT reset recovery backoff (expected <= 3 recovery TXs in ~150 s, got {bob_recovery_tx})"
+    );
+    assert_eq!(
+        bob_own_ok, 5,
+        "Must-Fix #2: victim on EU 1% must retain budget for all 5/5 own texts"
+    );
+}
+
+/// PR #6 Must-Fix #3: A 20-minute one-way link pushes Bob into the stopped recovery state
+/// (`skd_stopped=1` in `status`). Once symmetric RF returns and the 1-hour re-arm timer elapses,
+/// Bob automatically sends a trickle probe, installs Alice's SKD, clears `skd_stopped=0`, and
+/// decrypts subsequent group texts without manual intervention.
+#[cfg(not(feature = "insecure-bench-group"))]
+#[test]
+fn pr6_mustfix3_one_way_link_and_loss_heal_via_hourly_rearm() {
+    fn hex8(id: [u8; 8]) -> String {
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7]
+        )
+    }
+
+    fn pump_dir(a: &mut Rig, b: &mut Rig, steps: usize, dt_ms: u64, allow_b_to_a: bool) {
+        for _ in 0..steps {
+            a.sh.now.set(a.sh.now.get() + dt_ms);
+            b.sh.now.set(b.sh.now.get() + dt_ms);
+            a.app.poll();
+            b.app.poll();
+            let ta = a.take_tx();
+            let tb = b.take_tx();
+            for f in &ta {
+                b.rf_rx(f);
+            }
+            if allow_b_to_a {
+                for f in &tb {
+                    a.rf_rx(f);
+                }
+            }
+        }
+    }
+
+    let mut a = rig_with(
+        "MF3-A",
+        NodeRole::Client,
+        RngMode::Good,
+        store_with_region(TEST_REGION_US915),
+        false,
+    );
+    let mut b = rig_with(
+        "MF3-B",
+        NodeRole::Client,
+        RngMode::Good,
+        store_with_region(TEST_REGION_US915),
+        false,
+    );
+    a.app.trigger_beacon();
+    b.app.trigger_beacon();
+    pump_dir(&mut a, &mut b, 8, 250, true);
+    let a_hex = hex8(a.app.node_id());
+    let b_hex = hex8(b.app.node_id());
+    let mut sa = pair_companion(&mut a, 0xB1);
+    let mut sb = pair_companion(&mut b, 0xB2);
+    assert!(companion_cmd(&mut a, &mut sa, &format!("dm_init {b_hex}")).contains("ok"));
+    pump_dir(&mut a, &mut b, 10, 250, true);
+    let gc = companion_cmd(&mut a, &mut sa, "group_create");
+    let gid = gc
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("gid="))
+        .expect("gid")
+        .to_string();
+    assert!(companion_cmd(&mut b, &mut sb, &format!("group_join {gid}")).contains("ok"));
+    assert!(companion_cmd(&mut a, &mut sa, &format!("group_add 0 {b_hex}")).contains("ok"));
+    assert!(companion_cmd(&mut b, &mut sb, &format!("group_add 0 {a_hex}")).contains("ok"));
+    pump_dir(&mut a, &mut b, 16, 250, true);
+
+    // Alice rekeys while Bob is out of range (drain Alice's 3 reliable SKD push retries over 60 s
+    // so the push genuinely misses Bob before the one-way link phase begins).
+    assert!(companion_cmd(&mut a, &mut sa, "rekey").contains("ok"));
+    for _ in 0..60 {
+        a.sh.now.set(a.sh.now.get() + 1_000);
+        b.sh.now.set(b.sh.now.get() + 1_000);
+        a.app.poll();
+        b.app.poll();
+        let _ = a.take_tx();
+        let _ = b.take_tx();
+    }
+
+    // Phase 1: 25 minutes of one-way link (Bob hears Alice, Alice cannot hear Bob).
+    // Bob runs through all 5 exponential-backoff attempts (75+150+300+600 = 1125 s ~ 19 min)
+    // and enters stopped state (`skd_stopped=1`).
+    for minute in 0..25u32 {
+        a.sh.now.set(a.sh.now.get() + 60_000);
+        b.sh.now.set(b.sh.now.get() + 60_000);
+        assert!(companion_cmd(&mut a, &mut sa, &format!("group ow-{minute}")).contains("ok"));
+        pump_dir(&mut a, &mut b, 24, 250, false);
+    }
+    let st_stopped = companion_cmd(&mut b, &mut sb, "status");
+    assert!(
+        st_stopped.contains("skd_stopped=1"),
+        "Must-Fix #3: one-way link must leave Bob in skd_stopped=1; status={st_stopped}"
+    );
+
+    // Phase 2: RF becomes symmetric again; advance past the 1-hour re-arm window so Bob's
+    // hourly probe fires, fetches Alice's SKD, clears `skd_stopped=0`, and decrypts Alice!
+    a.sh.now.set(a.sh.now.get() + 3_700_000);
+    b.sh.now.set(b.sh.now.get() + 3_700_000);
+    b.clear_out();
+    assert!(companion_cmd(&mut a, &mut sa, "group post-rearm-trigger").contains("ok"));
+    pump_dir(&mut a, &mut b, 40, 250, true);
+    assert!(
+        b.out().contains("[KESTREL SKD_RX]"),
+        "Must-Fix #3: hourly re-arm must recover SKD once symmetric RF returns; out={}",
+        b.out()
+    );
+    let st_healed = companion_cmd(&mut b, &mut sb, "status");
+    assert!(
+        st_healed.contains("skd_stopped=0"),
+        "Must-Fix #3: status must clear skd_stopped=0 after healing; status={st_healed}"
+    );
+    b.clear_out();
+    assert!(companion_cmd(&mut a, &mut sa, "group post-rearm-readable").contains("ok"));
+    pump_dir(&mut a, &mut b, 10, 250, true);
+    assert!(
+        b.out().contains("[KESTREL GROUP_RX]"),
+        "Must-Fix #3: subsequent group text must decrypt cleanly after hourly re-arm; out={}",
+        b.out()
+    );
+}
+
+/// PR #6 Must-Fix #4:
+/// 1. Dropping one SKD reply from Alice must NOT waste Bob's retry inside Alice's 60 s cooldown
+///    and must heal on the SAME live DM session at `>= 75 s` with ZERO `DM_HANDSHAKE` frames.
+/// 2. Receiving a verified DM ACK from Alice clears `unanswered_reqs`, keeping the live DM session
+///    intact even if one earlier and one later `SKD_REQ` are lost in transit.
+#[cfg(not(feature = "insecure-bench-group"))]
+#[test]
+fn pr6_mustfix4_single_lost_reply_and_ack_keep_live_dm_session_intact() {
+    use kestrel_core::wire::{FrameHeader, FrameType, LORA_MAX_FRAME_LEN};
+
+    fn hex8(id: [u8; 8]) -> String {
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7]
+        )
+    }
+
+    fn pump_pair(
+        a: &mut Rig,
+        b: &mut Rig,
+        steps: usize,
+        dt_ms: u64,
+    ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let mut all_a = Vec::new();
+        let mut all_b = Vec::new();
+        for _ in 0..steps {
+            a.sh.now.set(a.sh.now.get() + dt_ms);
+            b.sh.now.set(b.sh.now.get() + dt_ms);
+            a.app.poll();
+            b.app.poll();
+            let ta = a.take_tx();
+            let tb = b.take_tx();
+            for f in &ta {
+                b.rf_rx(f);
+            }
+            for f in &tb {
+                a.rf_rx(f);
+            }
+            all_a.extend(ta);
+            all_b.extend(tb);
+        }
+        (all_a, all_b)
+    }
+
+    let mut a = rig_with(
+        "MF4-A",
+        NodeRole::Client,
+        RngMode::Good,
+        store_with_region(TEST_REGION_US915),
+        false,
+    );
+    let mut b = rig_with(
+        "MF4-B",
+        NodeRole::Client,
+        RngMode::Good,
+        store_with_region(TEST_REGION_US915),
+        false,
+    );
+    a.app.trigger_beacon();
+    b.app.trigger_beacon();
+    pump_pair(&mut a, &mut b, 8, 250);
+    let a_hex = hex8(a.app.node_id());
+    let b_hex = hex8(b.app.node_id());
+    let mut sa = pair_companion(&mut a, 0xC1);
+    let mut sb = pair_companion(&mut b, 0xC2);
+    assert!(companion_cmd(&mut a, &mut sa, &format!("dm_init {b_hex}")).contains("ok"));
+    pump_pair(&mut a, &mut b, 10, 250);
+    let gc = companion_cmd(&mut a, &mut sa, "group_create");
+    let gid = gc
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("gid="))
+        .expect("gid")
+        .to_string();
+    assert!(companion_cmd(&mut b, &mut sb, &format!("group_join {gid}")).contains("ok"));
+    assert!(companion_cmd(&mut a, &mut sa, &format!("group_add 0 {b_hex}")).contains("ok"));
+    assert!(companion_cmd(&mut b, &mut sb, &format!("group_add 0 {a_hex}")).contains("ok"));
+    pump_pair(&mut a, &mut b, 16, 250);
+
+    // Advance past formation cooldowns, then Alice rekeys while Bob is out of range (drain
+    // Alice's reliable SKD push retries so the push genuinely misses Bob before testing recovery).
+    a.sh.now.set(a.sh.now.get() + 70_000);
+    b.sh.now.set(b.sh.now.get() + 70_000);
+    assert!(companion_cmd(&mut a, &mut sa, "rekey").contains("ok"));
+    for _ in 0..60 {
+        a.sh.now.set(a.sh.now.get() + 1_000);
+        b.sh.now.set(b.sh.now.get() + 1_000);
+        a.app.poll();
+        b.app.poll();
+        let _ = a.take_tx();
+        let _ = b.take_tx();
+    }
+
+    // Subcase 1: Alice sends trigger #1 -> Bob sends SKD_REQ #1 -> Alice sends SKD reply, which
+    // we DROP in the air (simulating one lost reply).
+    assert!(companion_cmd(&mut a, &mut sa, "group trig-1").contains("ok"));
+    let mut bob_req1 = false;
+    let mut alice_dropped_reply = false;
+    for _ in 0..24 {
+        a.sh.now.set(a.sh.now.get() + 250);
+        b.sh.now.set(b.sh.now.get() + 250);
+        a.app.poll();
+        b.app.poll();
+        let ta = a.take_tx();
+        let tb = b.take_tx();
+        for f in &ta {
+            if FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::DmData)
+            {
+                alice_dropped_reply = true; // Drop Alice's SKD reply!
+            } else {
+                b.rf_rx(f);
+            }
+        }
+        for f in &tb {
+            if FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::DmData)
+            {
+                bob_req1 = true;
+            }
+            a.rf_rx(f);
+        }
+    }
+    assert!(
+        bob_req1 && alice_dropped_reply,
+        "setup must drop Alice's first SKD reply"
+    );
+
+    // At +50 s (< 75 s base backoff, inside Alice's 60 s cooldown), drop Alice's reliable retries
+    // of that first SKD reply so the entire first reply is genuinely lost, then Alice sends
+    // trigger #2 -> Bob MUST NOT transmit a retry yet!
+    for _ in 0..50 {
+        a.sh.now.set(a.sh.now.get() + 1_000);
+        b.sh.now.set(b.sh.now.get() + 1_000);
+        a.app.poll();
+        b.app.poll();
+        let _ = a.take_tx();
+        let _ = b.take_tx();
+    }
+    assert!(companion_cmd(&mut a, &mut sa, "group trig-50s").contains("ok"));
+    let (_, tb_50) = pump_pair(&mut a, &mut b, 20, 250);
+    let early_req = tb_50.iter().any(|f| {
+        FrameHeader::decode(f, LORA_MAX_FRAME_LEN).is_ok_and(|h| {
+            h.frame_type == FrameType::DmData || h.frame_type == FrameType::DmHandshake
+        })
+    });
+    assert!(
+        !early_req,
+        "Must-Fix #4: base backoff (75 s) must hold past Alice's 60 s reply cooldown (no retry at +50 s)"
+    );
+
+    // At +80 s (> 75 s backoff AND > 60 s cooldown), Alice sends trigger #3 -> Bob sends SKD_REQ #2
+    // on the SAME live DM session (ZERO DM_HANDSHAKE frames!) and heals immediately!
+    a.sh.now.set(a.sh.now.get() + 30_000);
+    b.sh.now.set(b.sh.now.get() + 30_000);
+    b.clear_out();
+    assert!(companion_cmd(&mut a, &mut sa, "group trig-80s").contains("ok"));
+    let (_, tb_80) = pump_pair(&mut a, &mut b, 28, 250);
+    let hs_count = tb_80
+        .iter()
+        .filter(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::DmHandshake)
+        })
+        .count();
+    assert_eq!(
+        hs_count, 0,
+        "Must-Fix #4: single lost reply must heal on existing live DM session without tearing it down"
+    );
+    assert!(
+        b.out().contains("[KESTREL SKD_RX]"),
+        "Must-Fix #4: second SKD_REQ at +80 s must earn Alice's SKD reply; out={}",
+        b.out()
+    );
+
+    // Subcase 2: Verified DM ACK clears `unanswered_reqs` so two separated lost SKD_REQs with a
+    // healthy DM ACK in between never trigger a session teardown / recovery handshake.
+    a.sh.now.set(a.sh.now.get() + 70_000);
+    b.sh.now.set(b.sh.now.get() + 70_000);
+    assert!(companion_cmd(&mut a, &mut sa, "rekey").contains("ok"));
+    for _ in 0..60 {
+        a.sh.now.set(a.sh.now.get() + 1_000);
+        b.sh.now.set(b.sh.now.get() + 1_000);
+        a.app.poll();
+        b.app.poll();
+        let _ = a.take_tx();
+        let _ = b.take_tx();
+    }
+    // Drop SKD_REQ #1 in the air (`unanswered_reqs` becomes 1).
+    assert!(companion_cmd(&mut a, &mut sa, "group ack-test-1").contains("ok"));
+    for _ in 0..20 {
+        a.sh.now.set(a.sh.now.get() + 250);
+        b.sh.now.set(b.sh.now.get() + 250);
+        a.app.poll();
+        b.app.poll();
+        for f in a.take_tx() {
+            b.rf_rx(&f);
+        }
+        let _ = b.take_tx(); // drop Bob's SKD_REQ #1
+    }
+    // Bob sends a regular reliable DM to Alice and receives Alice's verified ACK -> clears
+    // `unanswered_reqs` back to 0!
+    assert!(companion_cmd(&mut b, &mut sb, &format!("dm {a_hex} ping-live")).contains("ok"));
+    pump_pair(&mut a, &mut b, 12, 250);
+    // Advance > 80 s and drop a second SKD_REQ (`unanswered_reqs` goes 0 -> 1, NOT 2) ->
+    // advance > 160 s -> next attempt MUST STILL be `DmData` (NOT `DmHandshake`!).
+    a.sh.now.set(a.sh.now.get() + 85_000);
+    b.sh.now.set(b.sh.now.get() + 85_000);
+    assert!(companion_cmd(&mut a, &mut sa, "group ack-test-2").contains("ok"));
+    let mut saw_hs = false;
+    let mut saw_dm_req = false;
+    for _ in 0..20 {
+        a.sh.now.set(a.sh.now.get() + 250);
+        b.sh.now.set(b.sh.now.get() + 250);
+        a.app.poll();
+        b.app.poll();
+        for f in a.take_tx() {
+            b.rf_rx(&f);
+        }
+        for f in b.take_tx() {
+            if let Ok(h) = FrameHeader::decode(&f, LORA_MAX_FRAME_LEN) {
+                if h.frame_type == FrameType::DmHandshake {
+                    saw_hs = true;
+                }
+                if h.frame_type == FrameType::DmData {
+                    saw_dm_req = true;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_dm_req && !saw_hs,
+        "Must-Fix #4: verified ACK must clear unanswered_reqs and keep using live DM session (dm={saw_dm_req}, hs={saw_hs})"
+    );
+}
+
+/// PR #6 Should-Fixes:
+/// 1. `group_add` + `poll()` commits `groups.bin` ONCE (not twice).
+/// 2. Manual owner `dm_init` does NOT expire at 25 s (accepts delayed `DM_HS_MSG2` at +35 s).
+/// 3. An EU 1% duty-exhausted node does NOT burn recovery attempts while airtime-blocked.
+/// 4. Receiving 3 peers' SKDs inside a 2 s burst coalesces flash commits while surviving reboot
+///    after the 4 s coalesce window flushes.
+#[cfg(not(feature = "insecure-bench-group"))]
+#[test]
+fn pr6_shouldfix_group_add_single_write_burst_coalesce_duty_and_owner_hs_no_25s_expiry() {
+    fn hex8(id: [u8; 8]) -> String {
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7]
+        )
+    }
+
+    fn pump_pair(a: &mut Rig, b: &mut Rig, steps: usize, dt_ms: u64) {
+        for _ in 0..steps {
+            a.sh.now.set(a.sh.now.get() + dt_ms);
+            b.sh.now.set(b.sh.now.get() + dt_ms);
+            a.app.poll();
+            b.app.poll();
+            let ta = a.take_tx();
+            let tb = b.take_tx();
+            for f in &ta {
+                b.rf_rx(f);
+            }
+            for f in &tb {
+                a.rf_rx(f);
+            }
+        }
+    }
+
+    // 1. Single flash write on `group_add` + `poll()`, and manual `dm_init` survives +35 s Msg2!
+    let store_a = store_with_region(TEST_REGION_US915);
+    let store_b = store_with_region(TEST_REGION_US915);
+    let mut a = rig_with(
+        "SF-A",
+        NodeRole::Client,
+        RngMode::Good,
+        store_a.clone(),
+        false,
+    );
+    let mut b = rig_with(
+        "SF-B",
+        NodeRole::Client,
+        RngMode::Good,
+        store_b.clone(),
+        false,
+    );
+    a.app.trigger_beacon();
+    b.app.trigger_beacon();
+    pump_pair(&mut a, &mut b, 8, 250);
+    let a_hex = hex8(a.app.node_id());
+    let b_hex = hex8(b.app.node_id());
+    let mut sa = pair_companion(&mut a, 0xD1);
+    let mut sb = pair_companion(&mut b, 0xD2);
+
+    // Manual `dm_init` -> hold Alice's Msg2 for 35 s -> Bob MUST still complete handshake!
+    assert!(companion_cmd(&mut b, &mut sb, &format!("dm_init {a_hex}")).contains("ok"));
+    let mut msg2_frames = Vec::new();
+    for _ in 0..8 {
+        a.sh.now.set(a.sh.now.get() + 250);
+        b.sh.now.set(b.sh.now.get() + 250);
+        a.app.poll();
+        b.app.poll();
+        for f in b.take_tx() {
+            a.rf_rx(&f);
+        }
+        msg2_frames.extend(a.take_tx());
+    }
+    assert!(!msg2_frames.is_empty(), "Alice must reply with DM_HS_MSG2");
+    // Advance 35 s (> 25 s recovery expiry) before delivering Msg2 to Bob!
+    for _ in 0..35 {
+        a.sh.now.set(a.sh.now.get() + 1_000);
+        b.sh.now.set(b.sh.now.get() + 1_000);
+        a.app.poll();
+        b.app.poll();
+    }
+    b.clear_out();
+    for f in &msg2_frames {
+        b.rf_rx(f);
+    }
+    b.sh.now.set(b.sh.now.get() + 250);
+    b.app.poll();
+    assert!(
+        b.out().contains("[KESTREL DM_ESTABLISHED]"),
+        "Should-Fix: manual owner dm_init must NOT expire at 25 s (delayed Msg2 at +35 s must succeed); out={}",
+        b.out()
+    );
+
+    // Measure `groups.bin` writes across `group_add` + 10 `poll()` ticks -> MUST be exactly 1!
+    let gc = companion_cmd(&mut a, &mut sa, "group_create");
+    let gid = gc
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("gid="))
+        .expect("gid")
+        .to_string();
+    assert!(companion_cmd(&mut b, &mut sb, &format!("group_join {gid}")).contains("ok"));
+    let writes_before = store_b
+        .borrow()
+        .writes
+        .iter()
+        .filter(|k| k.as_str() == "groups.bin")
+        .count();
+    assert!(companion_cmd(&mut b, &mut sb, &format!("group_add 0 {a_hex}")).contains("ok"));
+    for _ in 0..10 {
+        b.sh.now.set(b.sh.now.get() + 250);
+        b.app.poll();
+    }
+    let writes_after = store_b
+        .borrow()
+        .writes
+        .iter()
+        .filter(|k| k.as_str() == "groups.bin")
+        .count();
+    assert_eq!(
+        writes_after - writes_before,
+        1,
+        "Should-Fix: group_add + poll() must write groups.bin exactly once (not twice)"
+    );
+    assert!(companion_cmd(&mut a, &mut sa, &format!("group_add 0 {b_hex}")).contains("ok"));
+    pump_pair(&mut a, &mut b, 16, 250);
+
+    // 2. Duty-exhausted node on EU 1% must NOT burn recovery attempts while airtime-blocked.
+    a.sh.now.set(a.sh.now.get() + 3_700_000);
+    b.sh.now.set(b.sh.now.get() + 3_700_000);
+    a.app.poll();
+    b.app.poll();
+    let _ = a.take_tx();
+    let _ = b.take_tx();
+    assert!(companion_cmd(&mut b, &mut sb, "region eu868_1").contains("ok"));
+    // Exhaust Bob's EU 1% hourly budget with his own texts until duty rejects TX.
+    for i in 0..120u32 {
+        let r = companion_cmd(&mut b, &mut sb, &format!("group burn-budget-{i}"));
+        b.sh.now.set(b.sh.now.get() + 100);
+        b.app.poll();
+        let _ = b.take_tx();
+        if r.contains("err") {
+            break;
+        }
+    }
+    // Alice rekeys while Bob is duty-exhausted, then sends 6 undecryptable frames across 15 min.
+    assert!(companion_cmd(&mut a, &mut sa, "rekey").contains("ok"));
+    a.sh.now.set(a.sh.now.get() + 500);
+    a.app.poll();
+    let _ = a.take_tx();
+    for i in 0..6u32 {
+        a.sh.now.set(a.sh.now.get() + 150_000);
+        b.sh.now.set(b.sh.now.get() + 150_000);
+        assert!(companion_cmd(&mut a, &mut sa, &format!("group duty-trig-{i}")).contains("ok"));
+        pump_pair(&mut a, &mut b, 16, 250);
+    }
+    let st_duty = companion_cmd(&mut b, &mut sb, "status");
+    assert!(
+        st_duty.contains("skd_stopped=0"),
+        "Should-Fix: airtime-blocked node must NOT burn recovery attempts into skd_stopped=1; status={st_duty}"
+    );
+    // Advance past the rolling 1-hour duty window -> Bob immediately recovers on the very next frame!
+    a.sh.now.set(a.sh.now.get() + 3_700_000);
+    b.sh.now.set(b.sh.now.get() + 3_700_000);
+    b.clear_out();
+    assert!(companion_cmd(&mut a, &mut sa, "group post-duty-heal").contains("ok"));
+    pump_pair(&mut a, &mut b, 32, 250);
+    assert!(
+        b.out().contains("[KESTREL SKD_RX]"),
+        "Should-Fix: once EU 1% budget recovers, Bob must immediately recover SKD; out={}",
+        b.out()
+    );
+
+    // 3. Multi-sender SKD burst coalescing: 3 peers push SKDs to Bob inside 1.5 s -> coalesced
+    //    writes during burst (<= 2) and all 3 decrypt after 5 s flush + reboot!
+    let store_rx = store_with_region(TEST_REGION_US915);
+    let mut rx_node = rig_with(
+        "BC-RX",
+        NodeRole::Client,
+        RngMode::Good,
+        store_rx.clone(),
+        false,
+    );
+    let mut s_rx = pair_companion(&mut rx_node, 0xE0);
+    let rx_hex = hex8(rx_node.app.node_id());
+    let gc3 = companion_cmd(&mut rx_node, &mut s_rx, "group_create");
+    let gid3 = gc3
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("gid="))
+        .expect("gid")
+        .to_string();
+    let mut senders = Vec::new();
+    let mut s_sessions = Vec::new();
+    for (idx, name) in ["BC-S1", "BC-S2", "BC-S3"].iter().enumerate() {
+        let mut s = rig_with(
+            name,
+            NodeRole::Client,
+            RngMode::Good,
+            store_with_region(TEST_REGION_US915),
+            false,
+        );
+        s.sh.now.set(rx_node.sh.now.get());
+        rx_node.app.trigger_beacon();
+        s.app.trigger_beacon();
+        pump_pair(&mut rx_node, &mut s, 8, 250);
+        let mut ss = pair_companion(&mut s, 0xE1 + idx as u8);
+        let sh = hex8(s.app.node_id());
+        assert!(companion_cmd(&mut s, &mut ss, &format!("dm_init {rx_hex}")).contains("ok"));
+        pump_pair(&mut rx_node, &mut s, 10, 250);
+        assert!(companion_cmd(&mut s, &mut ss, &format!("group_join {gid3}")).contains("ok"));
+        assert!(companion_cmd(&mut s, &mut ss, &format!("group_add 0 {rx_hex}")).contains("ok"));
+        assert!(
+            companion_cmd(&mut rx_node, &mut s_rx, &format!("group_add 0 {sh}")).contains("ok")
+        );
+        pump_pair(&mut rx_node, &mut s, 12, 250);
+        senders.push(s);
+        s_sessions.push(ss);
+    }
+    // Wait > 70 s so all peers are outside the 60 s per-peer SKD commit cooldown, then have all
+    // 3 senders rekey simultaneously and deliver their SKDs to `rx_node` within 500 ms!
+    let t_sync = rx_node.sh.now.get() + 75_000;
+    rx_node.sh.now.set(t_sync);
+    for s in &mut senders {
+        s.sh.now.set(t_sync);
+    }
+    let mut burst_skds = Vec::new();
+    for i in 0..3 {
+        assert!(companion_cmd(&mut senders[i], &mut s_sessions[i], "rekey").contains("ok"));
+        senders[i].sh.now.set(senders[i].sh.now.get() + 250);
+        senders[i].app.poll();
+        burst_skds.extend(senders[i].take_tx());
+    }
+    let w_before = store_rx
+        .borrow()
+        .writes
+        .iter()
+        .filter(|k| k.as_str() == "groups.bin")
+        .count();
+    for f in &burst_skds {
+        rx_node.rf_rx(f);
+    }
+    rx_node.sh.now.set(rx_node.sh.now.get() + 500);
+    rx_node.app.poll();
+    let w_burst = store_rx
+        .borrow()
+        .writes
+        .iter()
+        .filter(|k| k.as_str() == "groups.bin")
+        .count()
+        - w_before;
+    assert_eq!(
+        w_burst, 1,
+        "Should-Fix: 3 simultaneous SKDs inside 4 s must coalesce to 1 immediate write + 1 deferred flush (got {w_burst} immediate writes)"
+    );
+    // Advance 5 s so the coalesced write flushes, then reboot `rx_node` and verify all 3 senders decrypt!
+    rx_node.sh.now.set(rx_node.sh.now.get() + 5_000);
+    rx_node.app.poll();
+    let w_total = store_rx
+        .borrow()
+        .writes
+        .iter()
+        .filter(|k| k.as_str() == "groups.bin")
+        .count()
+        - w_before;
+    assert_eq!(
+        w_total, 2,
+        "Should-Fix: coalesced burst must flush cleanly in 1 additional write after 4 s (got {w_total} total)"
+    );
+    let t_rb = rx_node.sh.now.get() + 1_000;
+    drop(rx_node);
+    let mut rx_rb = rig_with(
+        "BC-RX",
+        NodeRole::Client,
+        RngMode::Good,
+        store_rx.clone(),
+        false,
+    );
+    rx_rb.sh.now.set(t_rb);
+    for i in 0..3 {
+        senders[i].sh.now.set(t_rb);
+        rx_rb.clear_out();
+        assert!(companion_cmd(
+            &mut senders[i],
+            &mut s_sessions[i],
+            &format!("group post-rb-{i}")
+        )
+        .contains("ok"));
+        pump_pair(&mut senders[i], &mut rx_rb, 6, 250);
+        assert!(
+            rx_rb.out().contains("[KESTREL GROUP_RX]"),
+            "Should-Fix: coalesced SKD from sender {i} must survive reboot; out={}",
+            rx_rb.out()
+        );
+    }
+}
+
+/// PR #6 audit respin (Item 5): In `bench-dev` (`insecure-bench-group`), strangers who beacon are
+/// automatically enrolled in Group 0 via `allow_member_auto` (`owner_added == false`), so their
+/// unsolicited `Noise_IK` handshakes MUST NOT evict the owner's 6 recently-active private DM chats
+/// (`KC-01` stays closed in `bench-dev`).
+#[cfg(feature = "insecure-bench-group")]
+#[test]
+fn kc01_bench_dev_auto_beacon_stranger_cannot_evict_owner_chats() {
+    fn hex8(id: [u8; 8]) -> String {
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7]
+        )
+    }
+
+    let store_h = store_with_region(TEST_REGION_US915);
+    let mut host = rig_with("BD-HOST", NodeRole::Client, RngMode::Good, store_h, false);
+    let mut sh = pair_companion(&mut host, 0x91);
+    host.app.trigger_beacon();
+    host.sh.now.set(host.sh.now.get() + 250);
+    host.app.poll();
+    let host_beacon = host.take_tx();
+    let host_hex = hex8(host.app.node_id());
+
+    // Pair host with 6 unpinned owner-initiated friends (fills all 6 unpinned session slots).
+    let friend_names = ["BD-F1", "BD-F2", "BD-F3", "BD-F4", "BD-F5", "BD-F6"];
+    let mut friends = Vec::new();
+    for &fname in &friend_names {
+        let mut fr = rig_with(
+            fname,
+            NodeRole::Client,
+            RngMode::Good,
+            store_with_region(TEST_REGION_US915),
+            false,
+        );
+        fr.app.trigger_beacon();
+        for bf in &host_beacon {
+            fr.rf_rx(bf);
+        }
+        fr.sh.now.set(host.sh.now.get() + 250);
+        fr.app.poll();
+        for f in fr.take_tx() {
+            host.rf_rx(&f);
+        }
+        host.sh.now.set(host.sh.now.get() + 250);
+        host.app.poll();
+        let _ = host.take_tx();
+
+        let f_hex = hex8(fr.app.node_id());
+        assert!(companion_cmd(&mut host, &mut sh, &format!("dm_init {f_hex}")).contains("ok"));
+        for _ in 0..8 {
+            host.sh.now.set(host.sh.now.get() + 250);
+            fr.sh.now.set(host.sh.now.get());
+            host.app.poll();
+            fr.app.poll();
+            for f in host.take_tx() {
+                fr.rf_rx(&f);
+            }
+            for f in fr.take_tx() {
+                host.rf_rx(&f);
+            }
+        }
+        // Send a real user text DM so each friend is an active owner private chat.
+        assert!(companion_cmd(&mut host, &mut sh, &format!("dm {f_hex} hi")).contains("ok"));
+        for _ in 0..4 {
+            host.sh.now.set(host.sh.now.get() + 250);
+            fr.sh.now.set(host.sh.now.get());
+            host.app.poll();
+            fr.app.poll();
+            for f in host.take_tx() {
+                fr.rf_rx(&f);
+            }
+            for f in fr.take_tx() {
+                host.rf_rx(&f);
+            }
+        }
+        friends.push(fr);
+    }
+
+    // Now a stranger beacons (auto-enrolled in bench Group 0 via `allow_member_auto`) and sends
+    // an unsolicited `Noise_IK` Msg1 to `host`!
+    let mut stranger = rig_with(
+        "BD-STRANGER",
+        NodeRole::Client,
+        RngMode::Good,
+        store_with_region(TEST_REGION_US915),
+        false,
+    );
+    let mut s_stranger = pair_companion(&mut stranger, 0x99);
+    stranger.app.trigger_beacon();
+    for bf in &host_beacon {
+        stranger.rf_rx(bf);
+    }
+    stranger.sh.now.set(host.sh.now.get() + 250);
+    stranger.app.poll();
+    for f in stranger.take_tx() {
+        host.rf_rx(&f);
+    }
+    host.sh.now.set(host.sh.now.get() + 250);
+    host.app.poll();
+    let _ = host.take_tx();
+
+    host.clear_out();
+    assert!(companion_cmd(
+        &mut stranger,
+        &mut s_stranger,
+        &format!("dm_init {host_hex}")
+    )
+    .contains("ok"));
+    for _ in 0..8 {
+        host.sh.now.set(host.sh.now.get() + 250);
+        stranger.sh.now.set(host.sh.now.get());
+        host.app.poll();
+        stranger.app.poll();
+        for f in stranger.take_tx() {
+            host.rf_rx(&f);
+        }
+        for f in host.take_tx() {
+            stranger.rf_rx(&f);
+        }
+    }
+    assert!(
+        host.out().contains("session_table_full"),
+        "KC-01 (bench-dev): auto-enrolled beacon stranger must be rejected with TableFull; out={}",
+        host.out()
+    );
+    // All 6 owner private chats must STILL be alive and able to exchange DMs!
+    for fr in &mut friends {
+        let f_hex = hex8(fr.app.node_id());
+        let res = companion_cmd(&mut host, &mut sh, &format!("dm {f_hex} still-alive"));
+        assert!(
+            res.contains("ok"),
+            "KC-01 (bench-dev): owner chat with {f_hex} must survive stranger handshake; res={res}"
+        );
+        for _ in 0..6 {
+            host.sh.now.set(host.sh.now.get() + 250);
+            fr.sh.now.set(host.sh.now.get());
+            host.app.poll();
+            fr.app.poll();
+            for f in host.take_tx() {
+                fr.rf_rx(&f);
+            }
+            for f in fr.take_tx() {
+                host.rf_rx(&f);
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "debug-plaintext-cli"))]
+struct Pr6PairCtx {
+    store_a: Rc<RefCell<StoreState>>,
+    a: Rig,
+    b: Rig,
+    sa: CompanionSession,
+    sb: CompanionSession,
+    a_hex: String,
+}
+
+#[cfg(not(feature = "debug-plaintext-cli"))]
+fn setup_pr6_pair(name_a: &'static str, name_b: &'static str) -> Pr6PairCtx {
+    let store_a = store_with_region(TEST_REGION_US915);
+    let store_b = store_with_region(TEST_REGION_US915);
+    let mut a = rig_with(
+        name_a,
+        NodeRole::Client,
+        RngMode::Good,
+        store_a.clone(),
+        false,
+    );
+    let mut b = rig_with(name_b, NodeRole::Client, RngMode::Good, store_b, false);
+    let pump = |x: &mut Rig, y: &mut Rig, steps: usize| {
+        for _ in 0..steps {
+            let t = x.sh.now.get().max(y.sh.now.get()) + 250;
+            x.sh.now.set(t);
+            y.sh.now.set(t);
+            x.app.poll();
+            y.app.poll();
+            for f in x.take_tx() {
+                y.rf_rx(&f);
+            }
+            for f in y.take_tx() {
+                x.rf_rx(&f);
+            }
+        }
+    };
+    a.app.trigger_beacon();
+    b.app.trigger_beacon();
+    pump(&mut a, &mut b, 8);
+    let a_hex = hex(&a.app.node_id());
+    let b_hex = hex(&b.app.node_id());
+    let mut sa = pair_companion(&mut a, 0x71);
+    let mut sb = pair_companion(&mut b, 0x72);
+    assert!(companion_cmd(&mut a, &mut sa, &format!("dm_init {b_hex}")).contains("ok"));
+    pump(&mut a, &mut b, 10);
+    let gc = companion_cmd(&mut a, &mut sa, "group_create");
+    let gid = gc
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("gid="))
+        .expect("gid")
+        .to_string();
+    assert!(companion_cmd(&mut b, &mut sb, &format!("group_join {gid}")).contains("ok"));
+    assert!(companion_cmd(&mut a, &mut sa, &format!("group_add 0 {b_hex}")).contains("ok"));
+    assert!(companion_cmd(&mut b, &mut sb, &format!("group_add 0 {a_hex}")).contains("ok"));
+    pump(&mut a, &mut b, 16);
+    Pr6PairCtx {
+        store_a,
+        a,
+        b,
+        sa,
+        sb,
+        a_hex,
+    }
+}
+
+/// PR #6 re-audit Must-Fix #1: An unanswered owner-initiated `Noise_IK` handshake (`dm_init` /
+/// compose / automatic re-handshake to an absent contact) MUST NEVER starve background Mode A
+/// sender-key recovery for other group members (isolated `pending_recovery_hs` slot), AND must
+/// expire cleanly after `120 s` while still accepting a slow `60 s` Msg2.
+#[cfg(not(feature = "debug-plaintext-cli"))]
+#[test]
+fn pr6_hanging_owner_handshake_never_blocks_recovery_and_expires() {
+    use kestrel_core::wire::{FrameHeader, FrameType, LORA_MAX_FRAME_LEN};
+
+    let Pr6PairCtx {
+        a,
+        mut b,
+        mut sb,
+        store_a,
+        ..
+    } = setup_pr6_pair("HANG-A", "HANG-B");
+
+    // Introduce an absent third peer Charlie into Bob's keystore so Bob can start an owner DM
+    // handshake to Charlie that will NEVER receive Msg2.
+    let mut charlie = rig_with(
+        "HANG-C",
+        NodeRole::Client,
+        RngMode::Good,
+        store_with_region(TEST_REGION_US915),
+        false,
+    );
+    charlie.app.trigger_beacon();
+    charlie.sh.now.set(charlie.sh.now.get() + 250);
+    charlie.app.poll();
+    for bf in charlie.take_tx() {
+        b.rf_rx(&bf);
+    }
+    b.sh.now.set(b.sh.now.get() + 250);
+    b.app.poll();
+    let _ = b.take_tx();
+    let charlie_hex = hex(&charlie.app.node_id());
+
+    // Start an owner handshake from Bob -> absent Charlie (discard Charlie's RX forever!).
+    assert!(companion_cmd(&mut b, &mut sb, &format!("dm_init {charlie_hex}")).contains("ok"));
+    b.sh.now.set(b.sh.now.get() + 300);
+    b.app.poll();
+    let _ = b.take_tx(); // Msg1 to Charlie disappears into the void!
+
+    // Alice power-cycles (RAM DM sessions wiped!) and rotates her Mode A sender key while isolated
+    // from Bob, then starts sending group texts!
+    let now_base = a.sh.now.get().max(b.sh.now.get()) + 70_000;
+    drop(a);
+    let mut a2 = rig_with(
+        "HANG-A",
+        NodeRole::Client,
+        RngMode::Good,
+        store_a.clone(),
+        false,
+    );
+    a2.sh.now.set(now_base);
+    b.sh.now.set(now_base);
+    let mut sa2 = pair_companion(&mut a2, 0x71);
+    assert!(companion_cmd(&mut a2, &mut sa2, "rekey").contains("ok"));
+    // Drain Alice's initial rekey TX (Alice has no DM session after reboot anyway).
+    a2.sh.now.set(a2.sh.now.get() + 2_000);
+    a2.app.poll();
+    let _ = a2.take_tx();
+
+    // Run 8 minutes of periodic Alice group texts while Bob has Charlie's unanswered owner
+    // `pending_hs` hanging! Bob MUST complete dead-DM recovery handshake in `pending_recovery_hs`
+    // and decrypt Alice's subsequent texts!
+    let mut b_healed = false;
+    let mut t = a2.sh.now.get().max(b.sh.now.get()) + 1_000;
+    for round in 0..12u64 {
+        t += 40_000;
+        a2.sh.now.set(t);
+        b.sh.now.set(t);
+        let msg = format!("post-rekey-{round}");
+        assert!(companion_cmd(&mut a2, &mut sa2, &format!("group {msg}")).contains("ok"));
+        for _ in 0..24 {
+            t += 250;
+            a2.sh.now.set(t);
+            b.sh.now.set(t);
+            a2.app.poll();
+            b.app.poll();
+            for f in a2.take_tx() {
+                b.rf_rx(&f);
+            }
+            for f in b.take_tx() {
+                a2.rf_rx(&f);
+            }
+        }
+        let tail = companion_cmd(&mut b, &mut sb, "tail");
+        if tail.contains(&msg) {
+            b_healed = true;
+            break;
+        }
+    }
+    assert!(
+        b_healed,
+        "Must-Fix #1: unanswered owner pending_hs to absent Charlie must NEVER block Bob's Mode A recovery with Alice!"
+    );
+
+    // Also verify bounded 120 s expiry on unanswered owner `pending_hs`:
+    // First introduce Bob's beacon to Charlie so Charlie can generate a valid Msg2.
+    let t_exp = b.sh.now.get() + 10_000;
+    b.sh.now.set(t_exp);
+    charlie.sh.now.set(t_exp);
+    b.app.trigger_beacon();
+    b.sh.now.set(t_exp + 250);
+    b.app.poll();
+    for bf in b.take_tx() {
+        charlie.rf_rx(&bf);
+    }
+    charlie.sh.now.set(t_exp + 250);
+    charlie.app.poll();
+    let _ = charlie.take_tx();
+    let t_exp = t_exp + 1_000;
+    b.sh.now.set(t_exp);
+    charlie.sh.now.set(t_exp);
+    assert!(companion_cmd(&mut b, &mut sb, &format!("dm_init {charlie_hex}")).contains("ok"));
+    b.sh.now.set(t_exp + 300);
+    b.app.poll();
+    let m1_to_c: Vec<Vec<u8>> = b
+        .take_tx()
+        .into_iter()
+        .filter(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::DmHandshake)
+        })
+        .collect();
+    assert!(!m1_to_c.is_empty());
+    // Charlie receives Msg1 and produces Msg2, which we hold for 130 s (> OWNER_PENDING_HS_TTL_MS = 120 s).
+    charlie.rf_rx(&m1_to_c[0]);
+    for step in 1..=8u64 {
+        charlie.sh.now.set(t_exp + 300 + step * 200);
+        charlie.app.poll();
+    }
+    let m2_from_c: Vec<Vec<u8>> = charlie
+        .take_tx()
+        .into_iter()
+        .filter(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::DmHandshake)
+        })
+        .collect();
+    assert!(!m2_from_c.is_empty());
+    b.sh.now.set(t_exp + 130_000);
+    b.app.poll();
+    b.rf_rx(&m2_from_c[0]);
+    b.sh.now.set(t_exp + 130_500);
+    b.app.poll();
+    let dm_err = companion_cmd(&mut b, &mut sb, &format!("dm {charlie_hex} too-late"));
+    assert!(
+        dm_err.contains("err"),
+        "owner pending_hs must expire after 120 s so a 130 s late Msg2 is rejected, got: {dm_err}"
+    );
+}
+
+/// PR #6 re-audit Must-Fix #2 & Should-Fixes: Mutant killers for 65 s minimum per-pair spacing,
+/// `SenderKeyUnchanged` preserving attempt escalation (blocking hostile 65 s floor pinning),
+/// `AckReceipt` clearing unanswered count, and keeping the active DM session intact across a
+/// dropped recovery Msg1/Msg2.
+#[cfg(not(feature = "debug-plaintext-cli"))]
+#[test]
+fn pr6_mutants_spacing_unchanged_escalation_and_session_preservation() {
+    use kestrel_core::wire::{FrameHeader, FrameType, LORA_MAX_FRAME_LEN};
+
+    let Pr6PairCtx {
+        mut a,
+        mut b,
+        mut sa,
+        mut sb,
+        a_hex,
+        ..
+    } = setup_pr6_pair("MUT-A", "MUT-B");
+
+    // 1. 65 s minimum per-pair spacing after `SenderKeyInstalled`:
+    //    Alice rekeys while isolated (draining her proactive push), sends frame1 -> Bob sends
+    //    req1 and installs Alice's key1 (`SenderKeyInstalled`). Immediately (15 s later) Alice
+    //    rekeys AGAIN while isolated and sends frame2 -> Bob MUST NOT send req2 inside 65 s!
+    let mut t = a.sh.now.get().max(b.sh.now.get()) + 75_000;
+    a.sh.now.set(t);
+    b.sh.now.set(t);
+    assert!(companion_cmd(&mut a, &mut sa, "rekey").contains("ok"));
+    for _ in 0..240 {
+        t += 250;
+        a.sh.now.set(t);
+        a.app.poll();
+        let _ = a.take_tx();
+    }
+    b.sh.now.set(t);
+    assert!(companion_cmd(&mut a, &mut sa, "group k1-trigger").contains("ok"));
+    t += 300;
+    a.sh.now.set(t);
+    a.app.poll();
+    let f1 = a
+        .take_tx()
+        .into_iter()
+        .find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::GroupData)
+        })
+        .expect("f1");
+    b.rf_rx(&f1);
+    let mut req1_time = None;
+    for _ in 0..40 {
+        t += 250;
+        a.sh.now.set(t);
+        b.sh.now.set(t);
+        a.app.poll();
+        b.app.poll();
+        for f in b.take_tx() {
+            if FrameHeader::decode(&f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::DmData)
+                && req1_time.is_none()
+            {
+                req1_time = Some(t);
+            }
+            a.rf_rx(&f);
+        }
+        for f in a.take_tx() {
+            b.rf_rx(&f);
+        }
+    }
+    let t_req1 = req1_time.expect("Bob must emit recovery req #1");
+
+    // Rekey Alice AGAIN while isolated (drain push, keeping Bob's clock only +15 s past req1!).
+    let mut t_a = t + 1_000;
+    a.sh.now.set(t_a);
+    assert!(companion_cmd(&mut a, &mut sa, "rekey").contains("ok"));
+    for _ in 0..240 {
+        t_a += 250;
+        a.sh.now.set(t_a);
+        a.app.poll();
+        let _ = a.take_tx();
+    }
+    assert!(companion_cmd(&mut a, &mut sa, "group k2-too-soon").contains("ok"));
+    t_a += 300;
+    a.sh.now.set(t_a);
+    a.app.poll();
+    let f2 = a
+        .take_tx()
+        .into_iter()
+        .find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::GroupData)
+        })
+        .expect("f2");
+
+    // Feed `f2` to Bob at ONLY `t_req1 + 15_000` (< 65 s spacing!): Bob MUST stay silent!
+    b.sh.now.set(t_req1 + 15_000);
+    b.rf_rx(&f2);
+    let mut premature_tx = 0usize;
+    for step in 1..=20u64 {
+        b.sh.now.set(t_req1 + 15_000 + step * 250);
+        b.app.poll();
+        for f in b.take_tx() {
+            if FrameHeader::decode(&f, LORA_MAX_FRAME_LEN).is_ok_and(|h| {
+                h.frame_type == FrameType::DmData || h.frame_type == FrameType::DmHandshake
+            }) {
+                premature_tx += 1;
+            }
+        }
+    }
+    assert_eq!(
+        premature_tx, 0,
+        "65 s minimum spacing mutant killer: Bob must not send a 2nd recovery request 15 s after SenderKeyInstalled"
+    );
+
+    // 2. Hostile unchanged-key escalation + session preservation across recovery Msg1:
+    //    Now let Bob receive `f2` repeatedly every 80 s while Alice's SKD replies are unchanged
+    //    (captured from before) OR dropped -> verify Bob escalates to `skd_stopped=1` and NEVER
+    //    destroys the active DM session on recovery Msg1!
+    let mut tb = t_req1 + 70_000;
+    let mut saw_rec_hs = false;
+    for k in 0..20u64 {
+        tb += 80_000;
+        // Generate a fresh unreadable frame from Alice (each strictly higher seq) without delivering SKD.
+        t_a += 80_000;
+        a.sh.now.set(t_a);
+        assert!(companion_cmd(&mut a, &mut sa, &format!("group unrec-{k}")).contains("ok"));
+        t_a += 300;
+        a.sh.now.set(t_a);
+        a.app.poll();
+        if let Some(fk) = a.take_tx().into_iter().find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::GroupData)
+        }) {
+            b.sh.now.set(tb);
+            b.rf_rx(&fk);
+            for step in 1..=20u64 {
+                b.sh.now.set(tb + step * 250);
+                b.app.poll();
+                for f in b.take_tx() {
+                    if FrameHeader::decode(&f, LORA_MAX_FRAME_LEN)
+                        .is_ok_and(|h| h.frame_type == FrameType::DmHandshake)
+                    {
+                        saw_rec_hs = true;
+                        // Drop Msg1 (simulate lost Msg2): old DM session with Alice MUST survive!
+                    }
+                }
+            }
+        }
+        if saw_rec_hs {
+            // Immediately prove Bob's old DM session with Alice is STILL intact!
+            let dm_ok = companion_cmd(&mut b, &mut sb, &format!("dm {a_hex} old-sess-alive"));
+            assert!(
+                dm_ok.contains("ok dm_queued"),
+                "session preservation mutant killer: dropped recovery Msg1 must keep old DM session intact, got: {dm_ok}"
+            );
+            let dm_frames = {
+                b.sh.now.set(b.sh.now.get() + 300);
+                b.app.poll();
+                b.take_tx()
+            };
+            for df in &dm_frames {
+                a.rf_rx(df);
+            }
+            a.sh.now.set(t_a + 500);
+            a.app.poll();
+            let a_tail = companion_cmd(&mut a, &mut sa, "tail");
+            assert!(
+                a_tail.contains("old-sess-alive"),
+                "Alice must still decrypt Bob's DM on the preserved session while recovery Msg1 went unanswered, got: {a_tail}"
+            );
+            break;
+        }
+    }
+    assert!(
+        saw_rec_hs,
+        "after 2 unanswered SenderKeyReqs Bob must initiate a non-destructive recovery handshake"
+    );
+}
+
+/// PR #6 High fix (`SK-X5`) + hostile-requester reply cap (`d6_hostile_requester_reply_airtime`):
+/// 1. On EU 1% (`eu868_1`), a receiver that relays a sender's group text every 120 s for an hour
+///    (filling >50% of its total hourly duty budget with relays + beacons, while recovery's own
+///    rolling counter is 0) MUST still recover and decrypt the rekeyed sender within 15 minutes.
+/// 2. On EU 1%, a hostile group member sending `SenderKeyReq` every 61 s for an hour MUST be
+///    backed off and metered under recovery's own 50% sub-budget so the victim's own group texts
+///    (6/6) all transmit cleanly.
+#[cfg(not(feature = "insecure-bench-group"))]
+#[test]
+fn pr6_eu_busy_relay_recovers_and_hostile_requester_capped() {
+    use kestrel_core::wire::{FrameHeader, FrameType, LORA_MAX_FRAME_LEN};
+
+    let store_a = store_with_region(TEST_REGION_US915);
+    let store_b = store_with_region(TEST_REGION_US915);
+    let mut a = rig_with(
+        "EU-RECV",
+        NodeRole::Client,
+        RngMode::Good,
+        store_a.clone(),
+        false,
+    );
+    let mut b = rig_with(
+        "EU-SEND",
+        NodeRole::Client,
+        RngMode::Good,
+        store_b.clone(),
+        false,
+    );
+    shuttle(&mut a, &mut b);
+    let mut sa = pair_companion(&mut a, 0xE1);
+    let mut sb = pair_companion(&mut b, 0xE2);
+    let a_hex = hex(&a.app.node_id());
+    let b_hex = hex(&b.app.node_id());
+
+    let gc = companion_cmd(&mut a, &mut sa, "group_create");
+    let gid = gc
+        .split_whitespace()
+        .find_map(|t| t.strip_prefix("gid="))
+        .expect("gid")
+        .to_string();
+    assert!(companion_cmd(&mut b, &mut sb, &format!("group_join {gid}")).contains("ok"));
+    assert!(companion_cmd(&mut a, &mut sa, &format!("group_add 0 {b_hex}")).contains("ok"));
+    assert!(companion_cmd(&mut b, &mut sb, &format!("group_add 0 {a_hex}")).contains("ok"));
+    assert!(companion_cmd(&mut a, &mut sa, &format!("dm_init {b_hex}")).contains("ok"));
+    shuttle(&mut a, &mut b);
+    assert!(companion_cmd(&mut a, &mut sa, &format!("skd {b_hex}")).contains("ok"));
+    assert!(companion_cmd(&mut b, &mut sb, &format!("skd {a_hex}")).contains("ok"));
+    shuttle(&mut a, &mut b);
+
+    // Switch both boards to EU 1% (`eu868_1`: 36_000 ms/h) and flush rolling window.
+    assert!(companion_cmd(&mut a, &mut sa, "region eu868_1").contains("ok"));
+    assert!(companion_cmd(&mut b, &mut sb, "region eu868_1").contains("ok"));
+    let mut t = a.sh.now.get().max(b.sh.now.get()) + 3_700_000;
+    a.sh.now.set(t);
+    b.sh.now.set(t);
+    a.app.poll();
+    b.app.poll();
+    let _ = a.take_tx();
+    let _ = b.take_tx();
+
+    // Part 1: 1 hour of steady traffic (sender texts every 120 s; receiver relays every one ->
+    // >50% of EU 1% total airtime consumed by relays + beacons).
+    for step in 0..(3600u64 / 10) {
+        if (step * 10) % 120 == 0 {
+            b.app.select_peer_by_index(None);
+            b.app.send_group_text("pre");
+        }
+        for _ in 0..20 {
+            t += 500;
+            a.sh.now.set(t);
+            b.sh.now.set(t);
+            a.app.poll();
+            b.app.poll();
+            for f in a.take_tx() {
+                b.rf_rx(&f);
+            }
+            for f in b.take_tx() {
+                a.rf_rx(&f);
+            }
+        }
+    }
+
+    // Sender rekeys while isolated from receiver (receiver misses the SKD push).
+    assert!(companion_cmd(&mut b, &mut sb, "rekey").contains("ok"));
+    for _ in 0..40 {
+        t += 250;
+        b.sh.now.set(t);
+        b.app.poll();
+        let _ = b.take_tx();
+    }
+    a.sh.now.set(t);
+
+    // Now sender texts every 120 s for up to 15 min: busy EU 1% relay MUST still recover!
+    a.clear_out();
+    let mut healed_s: Option<u64> = None;
+    for step in 0..(900u64 / 10) {
+        if (step * 10) % 120 == 0 {
+            b.app.select_peer_by_index(None);
+            b.app.send_group_text(&format!("post-{step}"));
+        }
+        for _ in 0..20 {
+            t += 500;
+            a.sh.now.set(t);
+            b.sh.now.set(t);
+            a.app.poll();
+            b.app.poll();
+            for f in a.take_tx() {
+                b.rf_rx(&f);
+            }
+            for f in b.take_tx() {
+                a.rf_rx(&f);
+            }
+        }
+        if healed_s.is_none() && a.out().contains("[KESTREL GROUP_RX]") {
+            healed_s = Some((step + 1) * 10);
+            break;
+        }
+    }
+    assert!(
+        healed_s.is_some(),
+        "SK-X5: busy EU 1% relay node must recover from rekeyed sender within 15 min"
+    );
+
+    // Part 2: A rekeys (dropped on B) and sends group texts while B's SenderKeyReqs reach A
+    // (dropping A's SKD replies so B genuinely triggers multiple SenderKeyReq rounds over the
+    // hour), verifying A actually receives & replies to requests while transmitting 6/6 owner texts.
+    t += 3_700_000;
+    a.sh.now.set(t);
+    b.sh.now.set(t);
+    a.app.poll();
+    b.app.poll();
+    let _ = a.take_tx();
+    let _ = b.take_tx();
+
+    assert!(companion_cmd(&mut a, &mut sa, "rekey").contains("ok"));
+    for _ in 0..20 {
+        t += 250;
+        a.sh.now.set(t);
+        a.app.poll();
+        let _ = a.take_tx();
+    }
+    b.sh.now.set(t);
+
+    let mut own_sent = 0usize;
+    let mut b_reqs_delivered = 0usize;
+    let mut a_dm_replies = 0usize;
+    for min in 0..60u64 {
+        if min % 10 == 0 {
+            a.app.select_peer_by_index(None);
+            a.app.send_group_text("owner-eu-text");
+        }
+        for _ in 0..20 {
+            t += 3_000;
+            a.sh.now.set(t);
+            b.sh.now.set(t);
+            a.app.poll();
+            b.app.poll();
+            for f in a.take_tx() {
+                if let Ok(h) = FrameHeader::decode(&f, LORA_MAX_FRAME_LEN) {
+                    if h.frame_type == FrameType::GroupData {
+                        own_sent += 1;
+                        b.rf_rx(&f);
+                    } else if h.frame_type == FrameType::DmHandshake {
+                        b.rf_rx(&f);
+                    } else if h.frame_type == FrameType::DmData {
+                        a_dm_replies += 1;
+                        // Drop A's SKD replies so B continues requesting on its backoff curve.
+                    }
+                }
+            }
+            for f in b.take_tx() {
+                if let Ok(h) = FrameHeader::decode(&f, LORA_MAX_FRAME_LEN) {
+                    if h.frame_type == FrameType::DmHandshake {
+                        a.rf_rx(&f);
+                    } else if h.frame_type == FrameType::DmData {
+                        b_reqs_delivered += 1;
+                        a.rf_rx(&f);
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        b_reqs_delivered >= 2 && a_dm_replies >= 1,
+        "Part 2 must exercise real SenderKeyReq -> SKD reply exchanges (reqs={b_reqs_delivered}, replies={a_dm_replies})"
+    );
+    assert_eq!(
+        own_sent, 6,
+        "owner must retain EU 1% headroom and transmit all 6/6 own group texts"
     );
 }

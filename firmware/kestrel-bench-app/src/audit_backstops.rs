@@ -285,7 +285,7 @@ fn establish_lora_dm_and_group(a: &mut A, sa: &Rc<Sh>, b: &mut A, sb: &Rc<Sh>) -
 fn put_slot(app: &mut A) {
     let s = &mut app.tx_queue[0];
     s.used = true;
-    s.is_local = true;
+    s.tx_class = TxClass::Local;
     s.cad_retries = 0;
     s.send_at_ms = 0;
     s.len = 40;
