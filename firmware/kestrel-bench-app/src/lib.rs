@@ -723,6 +723,33 @@ impl FlashWearProfile {
     }
 }
 
+/// Per-`(group_idx, peer_id)` sender-key persistence tracker (`KC-54`, `KC-16`).
+///
+/// Installing a new or first-in-hour changed sender key for a peer is a structural write that
+/// commits immediately outside the ordinary traffic wear budget, while remotely-triggered repeat
+/// rotations from the same peer are bounded by a separate small hourly repeat cap (`<= 4/h`,
+/// `>= 60 s` per-peer spacing after the first rotation).
+#[derive(Clone, Copy)]
+struct SkdPeerSaveRate {
+    used: bool,
+    group_idx: u8,
+    saves_this_hour: u8,
+    peer_id: [u8; 8],
+    last_save_s: u32,
+}
+
+impl SkdPeerSaveRate {
+    const fn empty() -> Self {
+        Self {
+            used: false,
+            group_idx: 0,
+            saves_this_hour: 0,
+            peer_id: [0u8; 8],
+            last_save_s: 0,
+        }
+    }
+}
+
 /// Interactive Kestrel v1 RF hardware bench controller.
 pub struct BenchApp<
     B: Sx126xBus,
@@ -791,9 +818,11 @@ pub struct BenchApp<
     groups_save_backoff_until_ms: u64,
     groups_save_fail_streak: u8,
     groups_ever_saved: bool,
-    last_skd_save_ms: u64,
     skd_saves_hour_start_ms: u64,
-    skd_saves_this_hour: u8,
+    skd_first_saves_this_hour: u8,
+    skd_repeat_saves_this_hour: u8,
+    skd_deferred_save_due_ms: Option<u64>,
+    skd_peer_rates: [SkdPeerSaveRate; 16],
     flash_wear_profile: FlashWearProfile,
     ordinary_commits_day_start_ms: u64,
     ordinary_commits_this_day: u16,
@@ -1063,9 +1092,11 @@ impl<
             groups_save_backoff_until_ms: 0,
             groups_save_fail_streak: 0,
             groups_ever_saved: false,
-            last_skd_save_ms: 0,
             skd_saves_hour_start_ms: boot_ms,
-            skd_saves_this_hour: 0,
+            skd_first_saves_this_hour: 0,
+            skd_repeat_saves_this_hour: 0,
+            skd_deferred_save_due_ms: None,
+            skd_peer_rates: [SkdPeerSaveRate::empty(); 16],
             flash_wear_profile: FlashWearProfile::Nor100k,
             ordinary_commits_day_start_ms: boot_ms,
             ordinary_commits_this_day: 0,
@@ -2686,6 +2717,45 @@ impl<
             }
         }
 
+        // 2b-bis. Flush any repeat-throttled `SenderKeyInstalled` save once its 60 s cooldown
+        // expires (`KC-54`, `KC-16`), without waiting for the 15 min / 130 min ordinary traffic
+        // debounce, while strictly honoring the separate `<= 4/h` repeat cap.
+        if let Some(due_ms) = self.skd_deferred_save_due_ms {
+            if !self.node.groups_needs_persist() {
+                self.skd_deferred_save_due_ms = None;
+            } else if self.storage_ok && self.fault_mode.is_none() && now >= due_ms {
+                if now.saturating_sub(self.skd_saves_hour_start_ms) >= 3_600_000 {
+                    self.skd_saves_hour_start_ms = now;
+                    self.skd_first_saves_this_hour = 0;
+                    self.skd_repeat_saves_this_hour = 0;
+                    for r in &mut self.skd_peer_rates {
+                        r.saves_this_hour = 0;
+                    }
+                }
+                if self.skd_repeat_saves_this_hour < 4 {
+                    if self.node.save_groups(&mut self.storage).is_ok() {
+                        self.node.clear_groups_dirty();
+                        self.last_groups_save_ms = now;
+                        self.groups_ever_saved = true;
+                        self.skd_repeat_saves_this_hour =
+                            self.skd_repeat_saves_this_hour.saturating_add(1);
+                        self.skd_deferred_save_due_ms = None;
+                        if self.node.keystore_needs_persist()
+                            && self.node.save_keystore(&mut self.storage).is_ok()
+                        {
+                            self.node.clear_keystore_dirty();
+                            self.last_keystore_save_ms = now;
+                        }
+                    } else {
+                        self.skd_deferred_save_due_ms = Some(now.saturating_add(15_000));
+                    }
+                } else {
+                    self.skd_deferred_save_due_ms =
+                        Some(self.skd_saves_hour_start_ms.saturating_add(3_600_000));
+                }
+            }
+        }
+
         // 2c. Stride & debounced `groups.bin` persistence (`KA-10`, `KC-53`, `KC-14`)
         let ordinary_commits_this_hour = self
             .replay_saves_this_hour
@@ -2706,6 +2776,7 @@ impl<
                     self.node.clear_groups_dirty();
                     self.last_groups_save_ms = now;
                     self.groups_ever_saved = true;
+                    self.skd_deferred_save_due_ms = None;
                     self.groups_save_fail_streak = 0;
                     self.groups_saves_this_hour = self.groups_saves_this_hour.saturating_add(1);
                     self.ordinary_commits_this_day =
@@ -3646,31 +3717,99 @@ impl<
                         }
                     }
                 }
-                // KC-54 + KC-16: A genuinely NEW or rotated `SenderKeyDist` MUST persist
-                // immediately (bypassing the ordinary-chat cap so a reboot after `rekey` never
-                // loses the new key!), while still bounding insider SKD-spam to <= 4/h (min 60 s).
+                // KC-54 + KC-16: Installing a new or changed sender key is a structural write and
+                // commits immediately outside the ordinary traffic wear budget (so forming a multi-
+                // node group or rotating keys in one sitting never leaves keys in RAM only!).
+                // Remotely-triggered repeat rotations from the same `(group_idx, src_id)` remain
+                // bounded by a separate small hourly cap (`<= 4/h`, `>= 60 s` spacing after the
+                // first rotation) so an insider SKD storm cannot wear out flash (`KC-16`).
                 if self.storage_ok && self.fault_mode.is_none() {
                     if now.saturating_sub(self.skd_saves_hour_start_ms) >= 3_600_000 {
                         self.skd_saves_hour_start_ms = now;
-                        self.skd_saves_this_hour = 0;
+                        self.skd_first_saves_this_hour = 0;
+                        self.skd_repeat_saves_this_hour = 0;
+                        for r in &mut self.skd_peer_rates {
+                            r.saves_this_hour = 0;
+                        }
                     }
-                    let allow_skd_save = self.skd_saves_this_hour < 4
-                        && (self.last_skd_save_ms == 0
-                            || now.saturating_sub(self.last_skd_save_ms) >= 60_000);
+                    let g_u8 = group_idx.min(usize::from(u8::MAX)) as u8;
+                    let now_s = (now / 1_000).min(u64::from(u32::MAX)) as u32;
+                    let slot_idx = if let Some(idx) = self
+                        .skd_peer_rates
+                        .iter()
+                        .position(|r| r.used && r.group_idx == g_u8 && r.peer_id == src_id)
+                    {
+                        idx
+                    } else if let Some(idx) = self.skd_peer_rates.iter().position(|r| !r.used) {
+                        self.skd_peer_rates[idx] = SkdPeerSaveRate {
+                            used: true,
+                            group_idx: g_u8,
+                            saves_this_hour: 0,
+                            peer_id: src_id,
+                            last_save_s: 0,
+                        };
+                        idx
+                    } else {
+                        let mut oldest = 0usize;
+                        for idx in 1..self.skd_peer_rates.len() {
+                            if self.skd_peer_rates[idx].last_save_s
+                                < self.skd_peer_rates[oldest].last_save_s
+                            {
+                                oldest = idx;
+                            }
+                        }
+                        self.skd_peer_rates[oldest] = SkdPeerSaveRate {
+                            used: true,
+                            group_idx: g_u8,
+                            saves_this_hour: 0,
+                            peer_id: src_id,
+                            last_save_s: 0,
+                        };
+                        oldest
+                    };
+                    let peer_saves = self.skd_peer_rates[slot_idx].saves_this_hour;
+                    let peer_last_s = self.skd_peer_rates[slot_idx].last_save_s;
+                    let is_first_for_peer = peer_saves == 0;
+                    let allow_skd_save = if is_first_for_peer {
+                        self.skd_first_saves_this_hour < 32
+                    } else {
+                        self.skd_repeat_saves_this_hour < 4
+                            && (peer_saves == 1 || now_s.saturating_sub(peer_last_s) >= 60)
+                    };
                     if allow_skd_save && self.node.save_groups(&mut self.storage).is_ok() {
                         self.node.clear_groups_dirty();
                         self.last_groups_save_ms = now;
                         self.groups_ever_saved = true;
-                        self.last_skd_save_ms = now;
-                        self.skd_saves_this_hour = self.skd_saves_this_hour.saturating_add(1);
+                        self.skd_deferred_save_due_ms = None;
+                        self.skd_peer_rates[slot_idx].saves_this_hour =
+                            peer_saves.saturating_add(1);
+                        self.skd_peer_rates[slot_idx].last_save_s = now_s;
+                        if is_first_for_peer {
+                            self.skd_first_saves_this_hour =
+                                self.skd_first_saves_this_hour.saturating_add(1);
+                        } else {
+                            self.skd_repeat_saves_this_hour =
+                                self.skd_repeat_saves_this_hour.saturating_add(1);
+                        }
+                        // KC-09: Persist protected group member keys immediately when dirty so
+                        // first reboot never forgets the sender whose SKD we just installed.
+                        if self.node.keystore_needs_persist()
+                            && self.node.save_keystore(&mut self.storage).is_ok()
+                        {
+                            self.node.clear_keystore_dirty();
+                            self.last_keystore_save_ms = now;
+                        }
                     } else {
                         self.node.mark_groups_dirty();
-                    }
-                    // KC-09: Persist protected group member keys immediately so first reboot never
-                    // forgets the sender whose SKD we just installed.
-                    if self.node.save_keystore(&mut self.storage).is_ok() {
-                        self.node.clear_keystore_dirty();
-                        self.last_keystore_save_ms = now;
+                        let next_due = if self.skd_repeat_saves_this_hour < 4 {
+                            now.saturating_add(60_000)
+                        } else {
+                            self.skd_saves_hour_start_ms.saturating_add(3_600_000)
+                        };
+                        self.skd_deferred_save_due_ms = Some(
+                            self.skd_deferred_save_due_ms
+                                .map_or(next_due, |cur| cur.min(next_due)),
+                        );
                     }
                 } else {
                     self.node.mark_groups_dirty();

@@ -324,21 +324,37 @@ impl<F: RawFlash, G: CryptoRng> KencFlashStorage<F, G> {
             }
             (None, Some(b)) => (ActiveSlot::SlotB, b),
             (None, None) => {
-                // KC-56 crash-recovery path: if power failed after Step 1 wrote the new DEK at
-                // `dek_offset` but before Step 2 wrote the migrated 8 KiB Slot B, the untouched
-                // legacy 4 KiB slots at `slot_a_offset` / `slot_a_offset + 4096` still validate
-                // under `dek`; finish migration cleanly instead of faulting!
+                // KC-56 legacy 4 KiB -> 8 KiB migration & crash-recovery path:
+                // 1) Left-aligned layout (ESP32-S3, ESP32-P4, Adafruit nRF52840): legacy 4 KiB
+                //    slots sit at `slot_a_offset` / `slot_a_offset + 4096`; new DEK was written
+                //    at `dek_offset` in Step 1. Write migrated 8 KiB to Slot B first, then Slot A.
+                // 2) Right-aligned layout (`dongle-nordic`, moved from `0xDD000..0xE0000` to
+                //    `0xDB000..0xE0000` with DEK unchanged at `0xDF000`): legacy 4 KiB slots sit
+                //    at `slot_b_offset` (`0xDD000`) / `slot_b_offset + 4096` (`0xDE000`). Write
+                //    migrated 8 KiB to Slot A (`0xDB000`) first, then Slot B (`0xDD000`).
                 if existing_dek
                     && slot_sectors == 2
                     && slot_b_offset == slot_a_offset.saturating_add((SECTOR_SIZE * 2) as u32)
                 {
-                    if let Ok(migrated_gen) = Self::finish_legacy_4k_migration(
+                    let migrated = Self::finish_legacy_4k_migration(
                         &mut flash,
                         &dek,
                         slot_a_offset,
                         slot_b_offset,
+                        false,
                         &mut cache,
-                    ) {
+                    )
+                    .or_else(|_| {
+                        Self::finish_legacy_4k_migration(
+                            &mut flash,
+                            &dek,
+                            slot_a_offset,
+                            slot_b_offset,
+                            true,
+                            &mut cache,
+                        )
+                    });
+                    if let Ok(migrated_gen) = migrated {
                         let store = Self {
                             flash,
                             rng,
@@ -438,21 +454,34 @@ impl<F: RawFlash, G: CryptoRng> KencFlashStorage<F, G> {
         buf
     }
 
-    /// Read & validate legacy 4 KiB A/B slots (`slot_a_offset` and `slot_a_offset + 4096`) under
-    /// `dek`, convert the newest valid image in-place into an 8 KiB slot image in `cache`, and
-    /// write it crash-safely to new Slot B (`slot_b_offset`) followed by new Slot A (`slot_a_offset`).
+    /// Read & validate legacy 4 KiB A/B slots (`leg_base` and `leg_base + 4096`) under `dek`,
+    /// convert the newest valid image in-place into an 8 KiB slot image in `cache`, and write it
+    /// crash-safely first to the disjoint 8 KiB slot (`first_target`), then mirror it into the
+    /// overlapping 8 KiB slot (`second_target`).
+    ///
+    /// - `legacy_in_slot_b == false` (left-aligned: ESP32-S3, ESP32-P4, Adafruit nRF52840):
+    ///   legacy slots at `slot_a_offset` / `+4096`; writes `slot_b_offset` first, then `slot_a_offset`.
+    /// - `legacy_in_slot_b == true` (right-aligned: `dongle-nordic` `0xDD000..0xE0000` ->
+    ///   `0xDB000..0xE0000` with DEK unchanged at `0xDF000`):
+    ///   legacy slots at `slot_b_offset` / `+4096`; writes `slot_a_offset` first, then `slot_b_offset`.
     #[inline(never)]
     fn finish_legacy_4k_migration(
         flash: &mut F,
         dek: &[u8; 32],
         slot_a_offset: u32,
         slot_b_offset: u32,
+        legacy_in_slot_b: bool,
         cache: &mut [u8; MAX_SLOT_SIZE],
     ) -> Result<u64, StorageError> {
+        let (leg_base, first_target, second_target) = if legacy_in_slot_b {
+            (slot_b_offset, slot_a_offset, slot_b_offset)
+        } else {
+            (slot_a_offset, slot_b_offset, slot_a_offset)
+        };
         // Reuse the two 4 KiB halves of `cache` in-place (zero extra stack buffers).
         let (leg_a, leg_b) = cache.split_at_mut(SECTOR_SIZE);
-        flash.read(slot_a_offset, leg_a)?;
-        flash.read(slot_a_offset.saturating_add(SECTOR_SIZE as u32), leg_b)?;
+        flash.read(leg_base, leg_a)?;
+        flash.read(leg_base.saturating_add(SECTOR_SIZE as u32), leg_b)?;
         let gen_a = validate_slot_image(dek, leg_a);
         let gen_b = validate_slot_image(dek, leg_b);
         let (use_b, best_gen) = match (gen_a, gen_b) {
@@ -480,18 +509,18 @@ impl<F: RawFlash, G: CryptoRng> KencFlashStorage<F, G> {
             dst.copy_from_slice(&digest);
         }
 
-        // Step 2: Program migrated 8 KiB image into new Slot B (`slot_b_offset`, 2 sectors).
-        // New DEK is already durable at `dek_offset`; if power fails before this completes, next
-        // boot sees new DEK + intact legacy 4 KiB slots at `slot_a_offset` and retries Step 2.
-        erase_slot_sectors(flash, slot_b_offset, 2)?;
-        flash.write(slot_b_offset, cache)?;
-        verify_flash_readback(flash, slot_b_offset, cache)?;
+        // Step 2: Program migrated 8 KiB image into the disjoint target slot FIRST.
+        // DEK is already durable at `dek_offset`; if power fails before this completes, next
+        // boot sees DEK + intact legacy 4 KiB slots at `leg_base` and retries cleanly.
+        erase_slot_sectors(flash, first_target, 2)?;
+        flash.write(first_target, cache)?;
+        verify_flash_readback(flash, first_target, cache)?;
 
-        // Step 3: Mirror migrated 8 KiB image into new Slot A (`slot_a_offset`, 2 sectors).
-        // If power fails here, new Slot B already holds the complete valid 8 KiB image!
-        erase_slot_sectors(flash, slot_a_offset, 2)?;
-        flash.write(slot_a_offset, cache)?;
-        verify_flash_readback(flash, slot_a_offset, cache)?;
+        // Step 3: Mirror migrated 8 KiB image into the overlapping slot (`second_target`).
+        // If power fails here, `first_target` already holds the complete valid 8 KiB image!
+        erase_slot_sectors(flash, second_target, 2)?;
+        flash.write(second_target, cache)?;
+        verify_flash_readback(flash, second_target, cache)?;
 
         Ok(best_gen)
     }

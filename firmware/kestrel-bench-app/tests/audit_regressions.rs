@@ -2063,3 +2063,361 @@ fn kc25_kc26_kc31_ka28_batch4_hardening() {
         "KC-31: gw_peer removal must survive reboot, got: {gwd2}"
     );
 }
+
+/// Gate Blocker 1 (`KC-54`, `KC-16`): Forming a 3-node Mode A group in one sitting (all SKDs
+/// arriving within 60 s) MUST persist every peer's sender key immediately across both `Nor100k`
+/// and `Nvmc10k` wear profiles so an immediate reboot decrypts 3/3 members, while an insider
+/// repeat-rotation storm remains bounded by the separate `<= 4/h` (`KC-16`) cap.
+#[cfg(not(feature = "insecure-bench-group"))]
+#[test]
+fn blocker1_three_node_group_skd_persists_all_members_and_bounds_repeat_spam() {
+    use kestrel_bench_app::FlashWearProfile;
+
+    fn hex8(id: [u8; 8]) -> String {
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7]
+        )
+    }
+
+    fn pump3(a: &mut Rig, b: &mut Rig, c: &mut Rig, steps: usize, dt_ms: u64) {
+        for _ in 0..steps {
+            a.sh.now.set(a.sh.now.get() + dt_ms);
+            b.sh.now.set(b.sh.now.get() + dt_ms);
+            c.sh.now.set(c.sh.now.get() + dt_ms);
+            a.app.poll();
+            b.app.poll();
+            c.app.poll();
+            let ta = a.take_tx();
+            let tb = b.take_tx();
+            let tc = c.take_tx();
+            for f in &ta {
+                b.rf_rx(f);
+                c.rf_rx(f);
+            }
+            for f in &tb {
+                a.rf_rx(f);
+                c.rf_rx(f);
+            }
+            for f in &tc {
+                a.rf_rx(f);
+                b.rf_rx(f);
+            }
+        }
+    }
+
+    for profile in [FlashWearProfile::Nor100k, FlashWearProfile::Nvmc10k] {
+        let store_a = Rc::new(RefCell::new(StoreState::default()));
+        let store_b = Rc::new(RefCell::new(StoreState::default()));
+        let store_c = Rc::new(RefCell::new(StoreState::default()));
+        let mut a = rig_with(
+            "G3-A",
+            NodeRole::Client,
+            RngMode::Good,
+            store_a.clone(),
+            false,
+        );
+        let mut b = rig_with(
+            "G3-B",
+            NodeRole::Client,
+            RngMode::Good,
+            store_b.clone(),
+            false,
+        );
+        let mut c = rig_with(
+            "G3-C",
+            NodeRole::Client,
+            RngMode::Good,
+            store_c.clone(),
+            false,
+        );
+        a.app.set_flash_wear_profile(profile);
+        b.app.set_flash_wear_profile(profile);
+        c.app.set_flash_wear_profile(profile);
+
+        // Exchange beacons so all 3 nodes discover each other.
+        a.app.trigger_beacon();
+        b.app.trigger_beacon();
+        c.app.trigger_beacon();
+        pump3(&mut a, &mut b, &mut c, 10, 200);
+
+        let a_hex = hex8(a.app.node_id());
+        let b_hex = hex8(b.app.node_id());
+        let c_hex = hex8(c.app.node_id());
+
+        let mut sa = pair_companion(&mut a, 0x31);
+        let mut sb = pair_companion(&mut b, 0x32);
+        let mut sc = pair_companion(&mut c, 0x33);
+
+        // Establish pairwise DM sessions A<->B, A<->C, B<->C in one sitting (<10 s).
+        let _ = companion_cmd(&mut a, &mut sa, &format!("dm_init {b_hex}"));
+        pump3(&mut a, &mut b, &mut c, 8, 250);
+        let _ = companion_cmd(&mut a, &mut sa, &format!("dm_init {c_hex}"));
+        pump3(&mut a, &mut b, &mut c, 8, 250);
+        let _ = companion_cmd(&mut b, &mut sb, &format!("dm_init {c_hex}"));
+        pump3(&mut a, &mut b, &mut c, 8, 250);
+
+        // Form a 3-node Mode A group all within a few seconds (<60 s!).
+        let gc = companion_cmd(&mut a, &mut sa, "group_create");
+        let gid_hex = gc
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("gid="))
+            .expect("gid")
+            .to_string();
+        assert!(companion_cmd(&mut b, &mut sb, &format!("group_join {gid_hex}")).contains("ok"));
+        assert!(companion_cmd(&mut c, &mut sc, &format!("group_join {gid_hex}")).contains("ok"));
+        assert!(companion_cmd(&mut a, &mut sa, &format!("group_add 0 {b_hex}")).contains("ok"));
+        assert!(companion_cmd(&mut a, &mut sa, &format!("group_add 0 {c_hex}")).contains("ok"));
+        assert!(companion_cmd(&mut b, &mut sb, &format!("group_add 0 {a_hex}")).contains("ok"));
+        assert!(companion_cmd(&mut b, &mut sb, &format!("group_add 0 {c_hex}")).contains("ok"));
+        assert!(companion_cmd(&mut c, &mut sc, &format!("group_add 0 {a_hex}")).contains("ok"));
+        assert!(companion_cmd(&mut c, &mut sc, &format!("group_add 0 {b_hex}")).contains("ok"));
+        pump3(&mut a, &mut b, &mut c, 24, 250);
+        // Sanity check before reboot: confirm every node received BOTH peers' SKDs!
+        let a_pre = a.out();
+        let b_pre = b.out();
+        let c_pre = c.out();
+        assert!(
+            companion_cmd(&mut a, &mut sa, "group pre-rb-A").contains("ok"),
+            "pre-rb A"
+        );
+        b.clear_out();
+        c.clear_out();
+        pump3(&mut a, &mut b, &mut c, 8, 250);
+        assert!(
+            b.out().contains("[KESTREL GROUP_RX]") && c.out().contains("[KESTREL GROUP_RX]"),
+            "PRE-REBOOT profile={profile:?}: B and C must decrypt A;\nA_PRE={a_pre}\nB_PRE={b_pre}\nC_PRE={c_pre}\nB_NOW={}\nC_NOW={}",
+            b.out(),
+            c.out()
+        );
+
+        // Power-cycle ALL 3 nodes immediately (well within 60 s of group formation!).
+        let t_rb = a.sh.now.get() + 1_000;
+        drop(a);
+        drop(b);
+        drop(c);
+
+        let mut a = rig_with(
+            "G3-A",
+            NodeRole::Client,
+            RngMode::Good,
+            store_a.clone(),
+            false,
+        );
+        let mut b = rig_with(
+            "G3-B",
+            NodeRole::Client,
+            RngMode::Good,
+            store_b.clone(),
+            false,
+        );
+        let mut c = rig_with(
+            "G3-C",
+            NodeRole::Client,
+            RngMode::Good,
+            store_c.clone(),
+            false,
+        );
+        a.app.set_flash_wear_profile(profile);
+        b.app.set_flash_wear_profile(profile);
+        c.app.set_flash_wear_profile(profile);
+        a.sh.now.set(t_rb);
+        b.sh.now.set(t_rb);
+        c.sh.now.set(t_rb);
+        let mut sa = pair_companion(&mut a, 0x31);
+        let mut sb = pair_companion(&mut b, 0x32);
+        let mut sc = pair_companion(&mut c, 0x33);
+
+        // Every member sends one group message -> BOTH other members MUST decrypt cleanly!
+        a.clear_out();
+        b.clear_out();
+        c.clear_out();
+        assert!(companion_cmd(&mut a, &mut sa, "group from-A").contains("ok"));
+        pump3(&mut a, &mut b, &mut c, 8, 250);
+        assert!(
+            b.out().contains("[KESTREL GROUP_RX]") && c.out().contains("[KESTREL GROUP_RX]"),
+            "profile={profile:?}: B and C must decrypt A after reboot; b={} c={}",
+            b.out(),
+            c.out()
+        );
+
+        a.clear_out();
+        b.clear_out();
+        c.clear_out();
+        assert!(companion_cmd(&mut b, &mut sb, "group from-B").contains("ok"));
+        pump3(&mut a, &mut b, &mut c, 8, 250);
+        assert!(
+            a.out().contains("[KESTREL GROUP_RX]") && c.out().contains("[KESTREL GROUP_RX]"),
+            "profile={profile:?}: A and C must decrypt B after reboot; a={} c={}",
+            a.out(),
+            c.out()
+        );
+
+        a.clear_out();
+        b.clear_out();
+        c.clear_out();
+        assert!(companion_cmd(&mut c, &mut sc, "group from-C").contains("ok"));
+        pump3(&mut a, &mut b, &mut c, 8, 250);
+        assert!(
+            a.out().contains("[KESTREL GROUP_RX]") && b.out().contains("[KESTREL GROUP_RX]"),
+            "profile={profile:?}: A and B must decrypt C after reboot; a={} b={}",
+            a.out(),
+            b.out()
+        );
+
+        // KC-16 insider repeat-rotation storm test (run on Nvmc10k profile):
+        // Re-establish A<->B DM, then B spams 8 distinct rekeys inside 12 s.
+        // A MUST bound flash writes tightly during the storm AND flush the latest key after 60 s!
+        if matches!(profile, FlashWearProfile::Nvmc10k) {
+            let _ = companion_cmd(&mut a, &mut sa, &format!("dm_init {b_hex}"));
+            pump3(&mut a, &mut b, &mut c, 12, 250);
+
+            let writes_before = store_a.borrow().writes.len();
+            for _ in 0..8u8 {
+                assert!(companion_cmd(&mut b, &mut sb, "rekey").contains("ok rekeyed"));
+                pump3(&mut a, &mut b, &mut c, 4, 300);
+            }
+            let storm_writes = store_a.borrow().writes.len() - writes_before;
+            assert!(
+                storm_writes <= 3,
+                "KC-16: 8 rapid rekeys from one peer inside 12 s must be bounded (<=3 writes), got {storm_writes}"
+            );
+
+            // Advance 65 s -> deferred latest key flushes cleanly (NOT waiting 130 min!),
+            // so rebooting A at t+65 s decrypts B's 8th rotated key!
+            a.sh.now.set(a.sh.now.get() + 65_000);
+            b.sh.now.set(b.sh.now.get() + 65_000);
+            c.sh.now.set(c.sh.now.get() + 65_000);
+            a.app.poll();
+            let t_rb2 = a.sh.now.get() + 1_000;
+            drop(a);
+            let mut a2 = rig_with(
+                "G3-A",
+                NodeRole::Client,
+                RngMode::Good,
+                store_a.clone(),
+                false,
+            );
+            a2.sh.now.set(t_rb2);
+            a2.clear_out();
+            assert!(companion_cmd(&mut b, &mut sb, "group after-storm-flush").contains("ok"));
+            pump3(&mut a2, &mut b, &mut c, 8, 250);
+            assert!(
+                a2.out().contains("[KESTREL GROUP_RX]") && !a2.out().contains("AuthFailed"),
+                "KC-54: deferred SKD must flush after 60 s cooldown on Nvmc10k; out={}",
+                a2.out()
+            );
+        }
+    }
+}
+
+/// Gate Blocker 2 (`KC-56`): Right-aligned `dongle-nordic` layout migration from `main`
+/// (`0xDD000 / 0xDE000 / 0xDF000`, 3 pages) to round 3 (`0xDB000 / 0xDD000 / 0xDF000`, 5 pages)
+/// where the DEK page did not move and the legacy 4 KiB slots sit inside the new Slot B region.
+/// Verifies seamless migration, backup DEK backfill, crash recovery mid-Step-2 & mid-Step-3, and
+/// fail-closed rejection of genuinely corrupt 8 KiB stores (`KA-16`).
+#[test]
+fn blocker2_dongle_nordic_right_aligned_4k_to_8k_migration_and_power_loss() {
+    use kestrel_bench_app::storage::{KencFlashStorage, RawFlash, SECTOR_SIZE};
+    use kestrel_hal::{SecureStorage, StorageError};
+
+    const BASE: u32 = 0x000D_B000;
+    const NEW_A: u32 = BASE; // 0xDB000..0xDD000 (8 KiB)
+    const NEW_B: u32 = BASE + (SECTOR_SIZE as u32) * 2; // 0xDD000..0xDF000 (8 KiB, overlaps legacy A+B!)
+    const DEK: u32 = BASE + (SECTOR_SIZE as u32) * 4; // 0xDF000..0xE0000 (4 KiB, unchanged!)
+    const LEG_A: u32 = NEW_B; // 0xDD000 (4 KiB)
+    const LEG_B: u32 = NEW_B + SECTOR_SIZE as u32; // 0xDE000 (4 KiB)
+
+    #[derive(Clone)]
+    struct NordicRamFlash(Rc<RefCell<Vec<u8>>>);
+    impl RawFlash for NordicRamFlash {
+        fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), StorageError> {
+            let m = self.0.borrow();
+            let o = (offset - BASE) as usize;
+            buf.copy_from_slice(&m[o..o + buf.len()]);
+            Ok(())
+        }
+        fn erase_sector(&mut self, offset: u32) -> Result<(), StorageError> {
+            let mut m = self.0.borrow_mut();
+            let o = (offset - BASE) as usize;
+            m[o..o + SECTOR_SIZE].fill(0xFF);
+            Ok(())
+        }
+        fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
+            let mut m = self.0.borrow_mut();
+            let o = (offset - BASE) as usize;
+            m[o..o + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    // 1. Provision a real `main` dongle-nordic 4 KiB store at 0xDD000 / 0xDE000 / 0xDF000.
+    let raw = NordicRamFlash(Rc::new(RefCell::new(vec![0xFFu8; 5 * SECTOR_SIZE])));
+    {
+        let mut leg = KencFlashStorage::open(raw.clone(), Rng::good([0x51; 32]), LEG_A, LEG_B, DEK)
+            .expect("open main dongle-nordic 4 KiB store");
+        leg.write("identity.bin", b"NORDIC-DONGLE-ID-99").unwrap();
+        leg.write("epoch.bin", &12u16.to_le_bytes()).unwrap();
+        leg.write("peers.bin", b"PINNED-PEERS-BLOB").unwrap();
+    }
+    // Strip backup DEK to also exercise pre-KA-19 backfill during migration.
+    raw.0.borrow_mut()[4 * SECTOR_SIZE + 128..4 * SECTOR_SIZE + 200].fill(0xFF);
+    let snapshot_pre_mig = raw.0.borrow().clone();
+
+    // 2. Boot round-3 `dongle-nordic` layout (0xDB000 / 0xDD000 / 0xDF000) over `main` flash.
+    let mut migrated =
+        KencFlashStorage::open(raw.clone(), Rng::good([0x52; 32]), NEW_A, NEW_B, DEK)
+            .expect("dongle-nordic main store must migrate cleanly without STORAGE FAULT");
+    let mut buf = [0u8; 64];
+    let n = migrated.read("identity.bin", &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"NORDIC-DONGLE-ID-99");
+    let n2 = migrated.read("epoch.bin", &mut buf).unwrap();
+    assert_eq!(&buf[..n2], &12u16.to_le_bytes());
+    let n3 = migrated.read("peers.bin", &mut buf).unwrap();
+    assert_eq!(&buf[..n3], b"PINNED-PEERS-BLOB");
+    assert_eq!(
+        &raw.0.borrow()[4 * SECTOR_SIZE + 128..4 * SECTOR_SIZE + 132],
+        b"KDEK",
+        "backup DEK must be backfilled on open"
+    );
+    // Write >4 KiB total across two records in the migrated 8 KiB store and verify clean reopen!
+    migrated.write("groups.bin", &[0xABu8; 2800]).unwrap();
+    migrated.write("replay_tbl.bin", &[0xCDu8; 2500]).unwrap();
+    drop(migrated);
+    let reopened = KencFlashStorage::open(raw.clone(), Rng::good([0x53; 32]), NEW_A, NEW_B, DEK)
+        .expect("second boot after dongle-nordic migration must succeed");
+    let n4 = reopened.read("identity.bin", &mut buf).unwrap();
+    assert_eq!(&buf[..n4], b"NORDIC-DONGLE-ID-99");
+    let snapshot_post_mig = raw.0.borrow().clone();
+
+    // 3. Simulated power-loss mid-Step-2: partial/corrupt 0xDB000 while legacy 0xDD000..0xDF000
+    //    is still intact -> next boot MUST recover cleanly from legacy slots!
+    let mut mid_step2 = snapshot_pre_mig;
+    mid_step2[0..128].fill(0x5A);
+    let raw_s2 = NordicRamFlash(Rc::new(RefCell::new(mid_step2)));
+    let rec_s2 = KencFlashStorage::open(raw_s2, Rng::good([0x54; 32]), NEW_A, NEW_B, DEK)
+        .expect("power loss mid-Step-2 on dongle-nordic must recover cleanly");
+    let n5 = rec_s2.read("identity.bin", &mut buf).unwrap();
+    assert_eq!(&buf[..n5], b"NORDIC-DONGLE-ID-99");
+
+    // 4. Simulated power-loss mid-Step-3: 0xDB000 already holds complete migrated 8 KiB image,
+    //    while 0xDD000 (Slot B) was half-erased -> next boot opens Slot A cleanly!
+    let mut mid_step3 = snapshot_post_mig.clone();
+    mid_step3[2 * SECTOR_SIZE..4 * SECTOR_SIZE].fill(0xFF);
+    let raw_s3 = NordicRamFlash(Rc::new(RefCell::new(mid_step3)));
+    let rec_s3 = KencFlashStorage::open(raw_s3, Rng::good([0x55; 32]), NEW_A, NEW_B, DEK)
+        .expect("power loss mid-Step-3 on dongle-nordic must recover from Slot A");
+    let n6 = rec_s3.read("identity.bin", &mut buf).unwrap();
+    assert_eq!(&buf[..n6], b"NORDIC-DONGLE-ID-99");
+
+    // 5. Genuine corrupt 8 KiB store (valid DEK, garbage in both Slot A and Slot B) MUST still
+    //    fail closed (`StorageError::Corrupt`, `KA-16`)!
+    let mut corrupt = snapshot_post_mig;
+    corrupt[0..4 * SECTOR_SIZE].fill(0xA5);
+    let raw_corrupt = NordicRamFlash(Rc::new(RefCell::new(corrupt)));
+    let err = match KencFlashStorage::open(raw_corrupt, Rng::good([0x56; 32]), NEW_A, NEW_B, DEK) {
+        Ok(_) => panic!("KA-16: corrupt dongle-nordic store must fail closed"),
+        Err(e) => e,
+    };
+    assert_eq!(err, StorageError::Corrupt);
+}
