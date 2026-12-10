@@ -469,7 +469,14 @@ pub async fn run_ble_piconet(
             let found_peer = {
                 let mut scanner = Scanner::new(&mut central);
                 match scanner.scan(&scan_cfg).await {
-                    Ok(_session) => handler.found.wait().await,
+                    Ok(session) => {
+                        let peer = handler.found.wait().await;
+                        // Wait for nrf-sdc to finish disabling scanning before `central.connect()`
+                        // calls `LE_Clear_Filter_Accept_List` (`trouble-host 0.8` Drop only flags
+                        // cancel without awaiting idle, causing immediate HCI CommandDisallowed).
+                        session.stop().await;
+                        peer
+                    }
                     Err(_) => {
                         Timer::after(Duration::from_millis(500)).await;
                         continue;
@@ -495,7 +502,12 @@ pub async fn run_ble_piconet(
             .await
             {
                 Either::First(Ok(c)) => c,
-                Either::First(Err(_)) | Either::Second(()) => {
+                Either::First(Err(_)) => {
+                    log("[KESTREL BLE_DRV] role=central transport=nrf_sdc state=connect_err\r\n");
+                    Timer::after(Duration::from_millis(500)).await;
+                    continue;
+                }
+                Either::Second(()) => {
                     log("[KESTREL BLE_DRV] role=central transport=nrf_sdc state=connect_timeout\r\n");
                     Timer::after(Duration::from_millis(500)).await;
                     continue;
