@@ -53,7 +53,9 @@ espflash flash --chip esp32s3 target/xtensa-esp32s3-none-elf/release/kestrel-fw-
 
 ### nRF52840 (LilyGO T-Echo v1, T-Echo Lite & Standalone nRF52840 USB Dongle)
 
-Uses standard stable Rust with `rustup target add thumbv7em-none-eabihf` and our zero-dependency Serial DFU / UF2 tool (`tools/nrf52_dfu.py`). All three boards include native BLE 5.0 `KS-BLE-1` (`nrf-sdc` + `trouble-host`) and interactive USB-CDC `dfu` / `dfu_serial` commands to flush KENC flash and reboot cleanly into the bootloader (builds with `dev-1200-dfu` / `bench-dev` also support 1200-baud auto-DFU); append `,ble-peripheral` to run as a 4-slot concurrent BLE piconet Peripheral hub instead of Central:
+Uses standard stable Rust with `rustup target add thumbv7em-none-eabihf` and our zero-dependency Serial DFU / UF2 tool (`tools/nrf52_dfu.py`). All three boards include native BLE 5.0 `KS-BLE-1` (`nrf-sdc` + `trouble-host`), interactive USB-CDC `dfu` / `dfu_serial` commands to flush KENC flash and reboot cleanly into the bootloader (builds with `dev-1200-dfu` / `bench-dev` also support 1200-baud auto-DFU, `reboot`, and `nrf_boot` boot-register diagnostics), a `CLOCK_POWER` interrupt wrapper plus clean-start handover guard (`KC-112`) so first boots after UF2 or Serial DFU enumerate cleanly without a manual reset, and on T-Echo v1 an upright 90° CCW e-paper panel with the frontlight defaulting OFF at boot (capacitive top button toggles ON/OFF). Append `,ble-peripheral` to run as a 4-slot concurrent BLE piconet Peripheral hub instead of Central:
+
+> **UF2 vs Serial DFU tip:** Adafruit nRF52 bootloaders expose both a UF2 mass-storage drive (`TECHOBOOT` / `NRF52BOOT`) and a USB-CDC serial DFU port. Drag-and-drop UF2 (`python3 ../../tools/nrf52_dfu.py --flash-uf2 /run/media/$USER/TECHOBOOT /tmp/techo.bin`) completes in ~3 seconds; when using Serial DFU (`--port`), allow the USB mass-storage drive ~5 seconds to settle before starting the transfer so the host automounter does not collide with flash erase.
 
 ```bash
 cd firmware/nrf52840
