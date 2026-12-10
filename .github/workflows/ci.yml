@@ -65,12 +65,24 @@ jobs:
           cargo check -p kestrel-ffi --no-default-features --target thumbv7em-none-eabihf
           cargo check -p kestrel-ffi --no-default-features --target riscv32imac-unknown-none-elf
           (cd firmware/kestrel-bench-app && cargo check --target thumbv7em-none-eabihf && cargo check --target thumbv8m.main-none-eabihf && cargo check --target riscv32imafc-unknown-none-elf)
-      - name: Cross-build & enforce <=50% static stack-frame budget (nRF52840 & ESP32-P4)
+      - name: Cross-build & enforce static stack-frame + ELF entry-point guards (nRF52840 & ESP32-P4)
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq gcc-arm-none-eabi libnewlib-arm-none-eabi libnewlib-dev llvm
-          for feat in techo techo-lite dongle dongle-nordic "techo,bench-dev" "techo-lite,bench-dev"; do
+          for feat in techo techo-lite dongle dongle-nordic "techo,bench-dev" "techo-lite,bench-dev" "dongle,bench-dev" "dongle,ble-peripheral" "dongle-nordic,ble-peripheral" "techo,ble-peripheral" "techo-lite,ble-peripheral"; do
             (cd firmware/nrf52840 && BINDGEN_EXTRA_CLANG_ARGS="-isystem /usr/include/newlib" cargo build --release --no-default-features --features "$feat" --config profile.release.strip=false --config profile.release.debug=1)
-            python3 tools/check_stack_frames.py --max-pct 50 firmware/nrf52840/target/thumbv7em-none-eabihf/release/kestrel-fw-nrf52840
+            elf="firmware/nrf52840/target/thumbv7em-none-eabihf/release/kestrel-fw-nrf52840"
+            python3 tools/check_stack_frames.py --max-pct 25 "$elf"
+            # KC-96: Verify exact .vector_table link address (0x00001000 for dongle-nordic*, 0x00026000 for Adafruit targets).
+            vt_addr=$(llvm-readelf -S "$elf" | awk '/\.vector_table/ {for (i=1;i<=NF;i++) if ($i=="PROGBITS") {print $(i+1); exit}}')
+            case "$feat" in
+              dongle-nordic*) expected="00001000" ;;
+              *)              expected="00026000" ;;
+            esac
+            if [ "$vt_addr" != "$expected" ]; then
+              echo "KC-96 FAIL ($feat): .vector_table address is 0x$vt_addr, expected 0x$expected"
+              exit 1
+            fi
+            echo "[PASS] $feat .vector_table=0x$vt_addr"
           done
           (cd firmware/esp32p4 && cargo build --release)
           python3 tools/check_stack_frames.py --max-pct 50 firmware/esp32p4/target/riscv32imafc-unknown-none-elf/release/kestrel-fw-esp32p4
