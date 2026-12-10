@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! Build-time provenance metadata (`KA-56`): embeds git short commit (with `-dirty` suffix),
+//! build flavour (`prod` vs `bench-dev`), and compiled Cargo feature list into `kestrel-bench-app`.
+
+use std::process::Command;
+
+fn git_stdout(args: &[&str]) -> Option<String> {
+    let out = Command::new("git").args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8(out.stdout).ok()?;
+    Some(s.trim().to_string())
+}
+
+fn main() {
+    println!("cargo:rerun-if-env-changed=KESTREL_BUILD_COMMIT");
+    println!("cargo:rerun-if-changed=../../.git/HEAD");
+    println!("cargo:rerun-if-changed=../../.git/index");
+
+    let commit = std::env::var("KESTREL_BUILD_COMMIT")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let short = git_stdout(&["rev-parse", "--short=7", "HEAD"])
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unknown".to_string());
+            let dirty = git_stdout(&["status", "--porcelain"]).is_some_and(|s| !s.is_empty());
+            if dirty && short != "unknown" {
+                format!("{short}-dirty")
+            } else {
+                short
+            }
+        });
+
+    let mut features = Vec::new();
+    let has_bench_group = std::env::var_os("CARGO_FEATURE_INSECURE_BENCH_GROUP").is_some();
+    let has_plaintext_cli = std::env::var_os("CARGO_FEATURE_DEBUG_PLAINTEXT_CLI").is_some();
+    if has_bench_group {
+        features.push("insecure-bench-group");
+    }
+    if has_plaintext_cli {
+        features.push("debug-plaintext-cli");
+    }
+
+    let flavour = if has_bench_group || has_plaintext_cli {
+        "bench-dev"
+    } else {
+        "prod"
+    };
+    let feat_str = if features.is_empty() {
+        "default".to_string()
+    } else {
+        features.join(",")
+    };
+
+    println!("cargo:rustc-env=KESTREL_BUILD_COMMIT={commit}");
+    println!("cargo:rustc-env=KESTREL_BUILD_FLAVOUR={flavour}");
+    println!("cargo:rustc-env=KESTREL_BUILD_FEATURES={feat_str}");
+}

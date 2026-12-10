@@ -1230,18 +1230,14 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         if frame.is_empty() || frame.len() > LORA_MAX_FRAME_LEN {
             return false;
         }
-        let target_idx = self
-            .slots
-            .iter()
-            .position(|s| !s.used)
-            .or_else(|| {
-                self.slots
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| s.used && s.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS)
-                    .min_by_key(|(_, s)| s.next_retry_ms)
-                    .map(|(i, _)| i)
-            });
+        let target_idx = self.slots.iter().position(|s| !s.used).or_else(|| {
+            self.slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.used && s.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS)
+                .min_by_key(|(_, s)| s.next_retry_ms)
+                .map(|(i, _)| i)
+        });
         if let Some(idx) = target_idx {
             if let Some(slot) = self.slots.get_mut(idx) {
                 slot.used = true;

@@ -757,13 +757,7 @@ impl<F: RawFlash, G: CryptoRng> ResilientFlashStorage<F, G> {
     /// Open [`KencFlashStorage`] without panicking and ALWAYS retain the raw flash handle on
     /// error (`Self::Fault`) so explicit operator `factory_reset()` always succeeds (`KC-10`, `KA-19`).
     #[must_use]
-    pub fn open(
-        flash: F,
-        rng: G,
-        slot_a_offset: u32,
-        slot_b_offset: u32,
-        dek_offset: u32,
-    ) -> Self {
+    pub fn open(flash: F, rng: G, slot_a_offset: u32, slot_b_offset: u32, dek_offset: u32) -> Self {
         match KencFlashStorage::open_retain_flash(
             flash,
             rng,
@@ -873,8 +867,7 @@ impl<F: RawFlash, G: CryptoRng> PersistentStorage for ResilientFlashStorage<F, G
                 dek_offset,
                 ..
             } => {
-                let slot_sectors =
-                    infer_slot_sectors(*slot_a_offset, *slot_b_offset, *dek_offset);
+                let slot_sectors = infer_slot_sectors(*slot_a_offset, *slot_b_offset, *dek_offset);
                 erase_slot_sectors(flash, *slot_a_offset, slot_sectors)?;
                 erase_slot_sectors(flash, *slot_b_offset, slot_sectors)?;
                 flash.erase_sector(*dek_offset)?;

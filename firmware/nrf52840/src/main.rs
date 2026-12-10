@@ -224,7 +224,8 @@ static KENC_MIRROR: Mutex<CriticalSectionRawMutex, RefCell<[u8; KENC_TOTAL_BYTES
     Mutex::new(RefCell::new([0xFFu8; KENC_TOTAL_BYTES]));
 static KENC_DIRTY_MASK: AtomicU8 = AtomicU8::new(0);
 static KENC_MPSL_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-static KENC_FLUSH_FAULT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static KENC_FLUSH_FAULT: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 fn nvmc_wait_ready() {
     let nvmc = embassy_nrf::pac::NVMC;
@@ -240,11 +241,13 @@ fn nvmc_sync_erase_page(addr: u32) -> Result<(), StorageError> {
     }
     let nvmc = embassy_nrf::pac::NVMC;
     nvmc_wait_ready();
-    nvmc.config().write(|w| w.set_wen(embassy_nrf::pac::nvmc::vals::Wen::Een));
+    nvmc.config()
+        .write(|w| w.set_wen(embassy_nrf::pac::nvmc::vals::Wen::Een));
     nvmc_wait_ready();
     nvmc.erasepage().write_value(addr);
     nvmc_wait_ready();
-    nvmc.config().write(|w| w.set_wen(embassy_nrf::pac::nvmc::vals::Wen::Ren));
+    nvmc.config()
+        .write(|w| w.set_wen(embassy_nrf::pac::nvmc::vals::Wen::Ren));
     nvmc_wait_ready();
     // Physical XIP readback verification that page actually erased to 0xFF.
     for off in (0..SECTOR_SIZE).step_by(4) {
@@ -257,7 +260,9 @@ fn nvmc_sync_erase_page(addr: u32) -> Result<(), StorageError> {
 }
 
 fn nvmc_sync_write(addr: u32, data: &[u8]) -> Result<(), StorageError> {
-    let end = addr.checked_add(data.len() as u32).ok_or(StorageError::Io)?;
+    let end = addr
+        .checked_add(data.len() as u32)
+        .ok_or(StorageError::Io)?;
     if addr < KENC_BASE_OFFSET
         || end > KENC_BASE_OFFSET + KENC_TOTAL_BYTES as u32
         || (addr & 3) != 0
@@ -267,7 +272,8 @@ fn nvmc_sync_write(addr: u32, data: &[u8]) -> Result<(), StorageError> {
     }
     let nvmc = embassy_nrf::pac::NVMC;
     nvmc_wait_ready();
-    nvmc.config().write(|w| w.set_wen(embassy_nrf::pac::nvmc::vals::Wen::Wen));
+    nvmc.config()
+        .write(|w| w.set_wen(embassy_nrf::pac::nvmc::vals::Wen::Wen));
     nvmc_wait_ready();
     for (i, chunk) in data.chunks_exact(4).enumerate() {
         let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -275,7 +281,8 @@ fn nvmc_sync_write(addr: u32, data: &[u8]) -> Result<(), StorageError> {
         unsafe { core::ptr::write_volatile(dst, word) };
         nvmc_wait_ready();
     }
-    nvmc.config().write(|w| w.set_wen(embassy_nrf::pac::nvmc::vals::Wen::Ren));
+    nvmc.config()
+        .write(|w| w.set_wen(embassy_nrf::pac::nvmc::vals::Wen::Ren));
     nvmc_wait_ready();
     // Physical XIP readback verification.
     for (i, &expected) in data.iter().enumerate() {
@@ -1018,14 +1025,21 @@ async fn main(spawner: Spawner) {
                     }
                 }
 
-                // User switch SW1 (P1.06 active-low): short = BLE beacon, hold >= 600ms = BLE beacon + status.
+                // User switch SW1 (P1.06 active-low): 5s fault wipe (`KA-56`), physical companion
+                // pairing approval (`KA-30`), or BLE beacon.
                 if user_btn.is_low() {
                     if btn_down_since.is_none() {
                         btn_down_since = Some(Instant::now());
                     }
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
-                    if held >= 35 {
+                    if held >= 5_000 && app.is_fault_mode() {
+                        let _ = app.trigger_factory_reset_recovery();
+                        rgb_flash_until = Some(Instant::now() + Duration::from_millis(500));
+                    } else if held >= 35 && app.has_pending_companion_pairing() {
+                        let _ = app.confirm_companion_pairing(false);
+                        rgb_flash_until = Some(Instant::now() + Duration::from_millis(500));
+                    } else if held >= 35 {
                         app.trigger_beacon();
                         rgb_flash_until = Some(Instant::now() + Duration::from_millis(250));
                     }
@@ -1201,7 +1215,11 @@ async fn main(spawner: Spawner) {
                     }
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
-                    if held >= 600 {
+                    if held >= 5_000 && app.is_fault_mode() {
+                        let _ = app.trigger_factory_reset_recovery();
+                    } else if held >= 35 && app.has_pending_companion_pairing() {
+                        let _ = app.confirm_companion_pairing(false);
+                    } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {
                         page = (page + 1) % 5;
@@ -1386,7 +1404,11 @@ async fn main(spawner: Spawner) {
                     }
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
-                    if held >= 600 {
+                    if held >= 5_000 && app.is_fault_mode() {
+                        let _ = app.trigger_factory_reset_recovery();
+                    } else if held >= 35 && app.has_pending_companion_pairing() {
+                        let _ = app.confirm_companion_pairing(false);
+                    } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {
                         page = (page + 1) % 5;

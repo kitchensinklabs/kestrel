@@ -1334,7 +1334,9 @@ fn phase11_reliable_dm_queue_duplicate_relay_cancel_and_link_probe() {
         .poll_reliable_dm_retry(15_000, &mut retry_out)
         .is_none());
     // Retry #2 (still directed, 1st failure)
-    let r2 = alice.poll_reliable_dm_retry(21_000, &mut retry_out).unwrap();
+    let r2 = alice
+        .poll_reliable_dm_retry(21_000, &mut retry_out)
+        .unwrap();
     assert_eq!(r2.attempt, 2);
     assert!(!r2.is_fallback_flood);
     // Retry #3 (2nd failure after 1.5x backoff clears NextHopTable and forces TRANSIT_FALLBACK_FLOOD!)
@@ -1626,7 +1628,10 @@ fn phase13_kenc_persisted_rekeyed_group_survives_reboot() {
         Some(rotated_key)
     );
     assert_eq!(
-        alice2.group(0).and_then(|g| g.sender_chain_full(&aid)).map(|(ep, _, _)| ep),
+        alice2
+            .group(0)
+            .and_then(|g| g.sender_chain_full(&aid))
+            .map(|(ep, _, _)| ep),
         Some(2)
     );
     assert_eq!(

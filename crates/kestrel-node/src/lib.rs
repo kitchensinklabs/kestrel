@@ -970,7 +970,12 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                     .and_then(|s| s.try_into().ok())
                     .ok_or(NodeError::Storage(StorageError::Corrupt))?;
                 cursor += 42;
-                (ac, 0usize, u16::from_le_bytes(ep_b), u32::from_le_bytes(sq_b))
+                (
+                    ac,
+                    0usize,
+                    u16::from_le_bytes(ep_b),
+                    u32::from_le_bytes(sq_b),
+                )
             } else {
                 cursor += 35;
                 (0usize, 0usize, 0u16, 0u32)
@@ -2300,14 +2305,13 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                             self.security_counters.rate_limit_drops.saturating_add(1);
                         RxEvent::Dropped(DropReason::KeyStoreRejected)
                     } else {
-                        let obs_res = self.keystore.observe_beacon_with_protected(&beacon, |pid| {
-                            self.sessions.iter().flatten().any(|st| st.peer_id == *pid)
-                                || self
-                                    .groups
-                                    .iter()
-                                    .flatten()
-                                    .any(|g| g.is_member_allowed(*pid) || g.has_sender_chain(*pid))
-                        });
+                        let obs_res =
+                            self.keystore.observe_beacon_with_protected(&beacon, |pid| {
+                                self.sessions.iter().flatten().any(|st| st.peer_id == *pid)
+                                    || self.groups.iter().flatten().any(|g| {
+                                        g.is_member_allowed(*pid) || g.has_sender_chain(*pid)
+                                    })
+                            });
                         match obs_res {
                             Ok(()) => {
                                 if self.commit_replay(hdr.src_id, hdr.epoch, hdr.seq) {
@@ -2465,7 +2469,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                 Err(first_err) => {
                                     let mut pend_res = None;
                                     for pslot in &mut self.pending_sessions {
-                                        if matches!(pslot, Some((pid, _, _)) if *pid == hdr.src_id) {
+                                        if matches!(pslot, Some((pid, _, _)) if *pid == hdr.src_id)
+                                        {
                                             if let Some((pid, mut pend, p_ts)) = pslot.take() {
                                                 if let Ok(ok) = pend.decrypt_dm_at_with_mtu(
                                                     raw,
@@ -2586,7 +2591,9 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                                     w.chain_seq,
                                                                 )
                                                         });
-                                                    let install_res = if !is_revoked && !is_stale_skd {
+                                                    let install_res = if !is_revoked
+                                                        && !is_stale_skd
+                                                    {
                                                         let target_root = dist
                                                             .epoch_root
                                                             .unwrap_or_else(|| {

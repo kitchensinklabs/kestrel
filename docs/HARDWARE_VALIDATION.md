@@ -180,3 +180,24 @@ All three hardware nodes were upgraded with `KencFlashStorage` (crash-safe A/B p
    - Verified `kestrel-cli monitor --duration 6` simultaneously streaming live telemetry & topology table across all three USB-attached boards (`t-display-p4`, `t-deck`, `t3-s3`).
    - Expanded `crates/kestrel-ffi/tests/c_abi_test.c` to cover **100% of every symbol in `kestrel.h`** (including `kestrel_verify_ota_manifest` + `kestrel_verify_ota_image` board/rollback/tamper checks), compiled & executed with `cc -std=c11 -Wall -Wextra -Werror`.
    - **Full `v0.1.0-rc1` Verification:** **37/37** Rust workspace tests, **56/56** Python conformance vectors, **101/101** single-field tamper mutations, **100%** C11 FFI symbols, **5/5** ProVerif proofs, and **12/12** live on-device hardware regression checks passed (with `hi0=0x0 hi1=0x0 brg_raw=0x0 vid_mode=0xb702 vid_hline=1227` on P4).
+
+
+---
+
+## Per-Board Hardware Bring-Up & Validation Ledger (`KA-56`)
+
+> **Provenance & Flavour Accounting:** Phases 1–15 above ran on pre-split firmware (prior to commit `c663ca1`, before `bench-dev` was separated from default production builds) across the original 3 boards (`t3s3`, `tdeck`, `p4`). Subsequent board bring-ups on 2026-12-08/09 exercised `bench-dev` images on physical hardware. Beginning with the Round-2 audit closure (`KA-56`), every firmware image embeds `build=<git-sha>` and `flavour=<prod|bench-dev>` in `[KESTREL BOOT]` and `Noise_XX` `status`, stamps `KENC` storage (`PROD` vs `BDEV`), and requires a clean **default (`prod`) flavour hardware pass from wiped `KENC` storage** (`--erase-kenc`) before any release claim.
+
+| # | Board (`flash.sh` target) | MCU / Radio | Date (PST) | Commit / Flavour Verified | Storage Wiped | Hardware Test Scope | Expected / Observed Result | Clean `prod` Pass Status |
+|---|---|---|---|---|---|---|---|---|
+| 1 | **LilyGO T-Display-P4 V1** (`p4`) | ESP32-P4 RISC-V + SX1262 | 2026-12-07..09 | `18424ff` (pre-split), `37600d4` (`bench-dev`) | No (persisted KENC) | 5-page AMOLED + GT9895 touch + touch keyboard + 2-hop DM/ACK + Mode A SKD/rekey + `Noise_XX` + `fb_snap` | **PASS** (zero DSI underruns, live RF + touch verified) | Scheduled post-audit (`--erase-kenc`) |
+| 2 | **LilyGO T-Deck** (`tdeck`) | ESP32-S3 + SX1262 + BLE 5.0 | 2026-12-07..09 | `18424ff` (pre-split), `37600d4` (`bench-dev`) | No (persisted KENC) | ST7789V TFT + I2C keyboard + GT911 touch + trackball + 2-hop relay + `Noise_XX` + `ota_check` | **PASS** (fast dirty-rect TFT + touch + RF relay verified) | Scheduled post-audit (`--erase-kenc`) |
+| 3 | **LilyGO TLora T3-S3 V1.x** (`t3s3`) | ESP32-S3 + SX1262 + BLE 5.0 | 2026-12-07..08 | `18424ff` (pre-split) | No (persisted KENC) | SSD1306 OLED + 2-hop DM/ACK + persisted `admin.bin` + remote admin rekey + `OpaqueBridge` | **PASS** (live 2-hop RF + persisted admin verified) | Scheduled post-audit (`--erase-kenc`) |
+| 4 | **Seeed XIAO ESP32-S3 + Wio-SX1262** (`xiao-s3`) | ESP32-S3 + Wio-SX1262 + BLE 5.0 | 2026-12-08..09 | `37600d4` (`bench-dev`) | No | SSD1306 OLED + RF_SW GPIO38 + UserBtn GPIO2 + live RF beacons/chat + BLE 5.0 | **PASS** (boot + OLED + RF TX/RX verified) | Scheduled post-audit (`--erase-kenc`) |
+| 5 | **LilyGO T5-S3 4.7" E-Paper Pro** (`t5s3-pro`) | ESP32-S3 + SX1262 + BLE 5.0 | 2026-12-08..09 | `37600d4` (`default` + `bench-dev`) | No | `ED047TC1` `I8080` DMA + `PCA9535` + `TPS65185` clean small-text refresh + live RF | **PASS** (clean e-paper rendering + RF verified) | Scheduled post-audit (`--erase-kenc`) |
+| 6 | **B&Q Consulting Station G2** (`station-g2`) | ESP32-S3 + SX1262 (+18.5 dB PA/LNA) + BLE 5.0 | 2026-12-09 | `37600d4` (`bench-dev`) | No | SH1107 OLED + UART1 GPS (`kestrel-geotz`) + `+2 dBm` drive bring-up + RF beacons | **PASS** (OLED + GPS NMEA + RF verified; connector power meter check pending) | Scheduled post-audit (`--erase-kenc`) |
+| 7 | **LilyGO T-Echo v1** (`techo`) | nRF52840 + SX1262 + BLE 5.0 | 2026-12-08..09 | pre-split (`01:51`..`03:23`) | No | `200×200` SSD1681 E-Paper + L76K GPS + frontlight + USB-CDC + `KENC` NVMC | **PASS** (display + GPS + RF verified) | Scheduled post-audit (clean NVMC) |
+| 8 | **LilyGO T-Echo Lite** (`techo-lite`) | nRF52840 + AcSiP S62F SX1262 + BLE 5.0 | 2026-12-08..09 | `37600d4` (`bench-dev`) | No | `192×176` SSD1681 E-Paper + S62F `VC1/VC2` + native BLE 5.0 `KS-BLE-1` + `KENC` NVMC | **PASS** (boot + BLE + RF verified) | Scheduled post-audit (clean NVMC) |
+| 9 | **nRF52840 USB BLE Dongle** (`dongle` / `dongle-nordic`) | nRF52840 (BLE 5.0 `KS-BLE-1`, no LoRa) | 2026-12-09 | `37600d4` (`bench-dev`) | No | USB-CDC + PCA10059 RGB LED + SW1 + native BLE 5.0 `KS-BLE-1` piconet + `KENC` NVMC | **PASS** (USB-CDC + BLE piconet verified) | Scheduled post-audit (clean NVMC) |
+
+**Board Count Summary (source of truth for `README.md`):** **9 supported hardware targets** — **8 SX1262 LoRa boards** (5 ESP32-S3, 1 ESP32-P4, 2 nRF52840) + **1 standalone nRF52840 BLE 5.0 USB Dongle**.

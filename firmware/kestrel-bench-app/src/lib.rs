@@ -52,8 +52,64 @@ use crate::storage::{EphemeralStorage, PersistentStorage};
 const IDENTITY_STORAGE_KEY: &str = "identity.bin";
 const ROLE_STORAGE_KEY: &str = "role.bin";
 const REGION_STORAGE_KEY: &str = "region.bin";
+const FLAVOUR_STORAGE_KEY: &str = "flavour.bin";
 const COMPANION_CLIENT_STORAGE_KEY: &str = "companion_pub.bin";
 const UI_PREFS_STORAGE_KEY: &str = "ui_prefs.bin";
+
+const FLAVOUR_TAG_PROD: &[u8; 4] = b"PROD";
+const FLAVOUR_TAG_BDEV: &[u8; 4] = b"BDEV";
+
+/// Short git commit hash embedded at build time (with `-dirty` suffix if modified, `KA-56`).
+pub const BUILD_COMMIT: &str = env!("KESTREL_BUILD_COMMIT");
+/// Firmware build flavour embedded at build time (`"prod"` or `"bench-dev"`, `KA-56`).
+pub const BUILD_FLAVOUR: &str = env!("KESTREL_BUILD_FLAVOUR");
+/// Compiled Cargo feature list embedded at build time (`KA-56`).
+pub const BUILD_FEATURES: &str = env!("KESTREL_BUILD_FEATURES");
+
+/// Per-board RF front-end power geometry (`KA-55`).
+///
+/// Choosing operating TX power is the operator's responsibility (no regulatory cap is imposed in
+/// firmware). `max_drive_dbm` is a hardware protection ceiling for the board's RF front-end / PA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoardRfPower {
+    /// External PA gain in tenths of a dB (`0` for bare SX1262, `185` for Station G2 +18.5 dB PA).
+    pub pa_gain_tenths_db: i16,
+    /// Hardware maximum safe SX1262 chip drive in dBm (`14` default; `<= 19` on Station G2 PA).
+    pub max_drive_dbm: i8,
+    /// Safe startup SX1262 chip drive in dBm applied at boot (`8` bare SX1262, `2` Station G2).
+    pub initial_drive_dbm: i8,
+}
+
+impl BoardRfPower {
+    /// Standard bare SX1262 board (0 dB external PA gain, +8 dBm startup drive, +14 dBm max drive).
+    pub const BARE_SX1262: Self = Self {
+        pa_gain_tenths_db: 0,
+        max_drive_dbm: 14,
+        initial_drive_dbm: 8,
+    };
+
+    /// B&Q Consulting Station G2 (+18.5 dB external PA, +2 dBm startup drive -> 20.5 dBm connector
+    /// output, hardware max drive +14 dBm today and strictly <= 19 dBm PA input rating).
+    pub const STATION_G2: Self = Self {
+        pa_gain_tenths_db: 185,
+        max_drive_dbm: 14,
+        initial_drive_dbm: 2,
+    };
+
+    /// Estimated RF connector output power in tenths of a dBm (`drive_dbm * 10 + pa_gain_tenths_db`).
+    #[must_use]
+    pub const fn output_tenths_dbm(self, drive_dbm: i8) -> i16 {
+        (drive_dbm as i16) * 10 + self.pa_gain_tenths_db
+    }
+}
+
+fn format_tenths_dbm(tenths: i16) -> FixedStr<12> {
+    let mut s = FixedStr::<12>::new();
+    let sign = if tenths < 0 { "-" } else { "" };
+    let abs = tenths.unsigned_abs();
+    let _ = write!(s, "{}{}.{}", sign, abs / 10, abs % 10);
+    s
+}
 
 const fn region_id_to_u8(id: RegionId) -> u8 {
     match id {
@@ -180,10 +236,9 @@ pub const BENCH_LORA_CONFIG: LoRaConfig = LoRaConfig {
     tx_power_dbm: 8,
 };
 
-/// Shared 32-byte bench group identifier (Mode A: Ed25519-Signed Sender Keys).
-/// Security (`KA-33`): compiled ONLY under `insecure-bench-group` lab builds; production builds
-/// never auto-install a public shared group id!
-#[cfg(feature = "insecure-bench-group")]
+/// Shared 32-byte lab-only bench group identifier (Mode A: Ed25519-Signed Sender Keys).
+/// Security (`KA-33`, `KA-56`): installed ONLY under `insecure-bench-group` lab builds; kept
+/// visible in production builds solely to detect and reject carried-over dev flash state!
 const BENCH_GROUP_ID: [u8; 32] = *b"KESTREL-V1-HARDWARE-BENCH-GROUP1";
 
 /// Bench-only root seed used to derive each beacon-verified member's Mode A sender chain key.
@@ -514,8 +569,12 @@ pub struct DisplayState {
     pub watchdog: WatchdogDisplayStats,
     /// Embedded `kestrel-geotz` local clock & timezone state.
     pub geotz: GeoTzDisplayState,
-    /// TX power in dBm.
+    /// SX1262 chip TX drive power in dBm.
     pub tx_power_dbm: i8,
+    /// Estimated connector TX output power in tenths of a dBm (`drive * 10 + pa_gain_tenths_db`, `KA-55`).
+    pub tx_output_tenths_dbm: i16,
+    /// External PA gain in tenths of a dB (`0` for bare SX1262, `185` for Station G2, `KA-55`).
+    pub pa_gain_tenths_db: i16,
     /// Active regulatory region code (`"BENCH"`, `"US915"`, `"EU868_G3"`, etc., `KA-40`).
     pub region_code: &'static str,
     /// Active boot/storage/entropy fault reason (`Some(...)` means TX is disabled, `KA-14`/`KA-15`/`KA-19`).
@@ -623,6 +682,7 @@ pub struct BenchApp<
     storage: S,
     storage_ok: bool,
     lora_cfg: LoRaConfig,
+    rf_power: BoardRfPower,
     region: RegionProfile,
     node: KestrelNode<16, 8, 2>,
     companion: CompanionServer,
@@ -782,13 +842,45 @@ impl<
     > BenchApp<B, C, G, T, L, D, S>
 {
     /// Initialize hardware TRNG or persisted `KENC` v1 identity, monotonic boot epoch,
-    /// SX126x radio, status LED, display, and Kestrel node engine.
+    /// SX126x radio, status LED, display, and Kestrel node engine with default bare-SX1262 RF power.
     #[allow(clippy::too_many_arguments)]
     pub fn init_persistent(
         board_name: &'static str,
         default_role: NodeRole,
         bus: B,
         hw_cfg: Sx126xHardwareConfig,
+        console: C,
+        rng: G,
+        clock: T,
+        led: L,
+        display: D,
+        storage: S,
+    ) -> Self {
+        Self::init_persistent_with_rf_power(
+            board_name,
+            default_role,
+            bus,
+            hw_cfg,
+            BoardRfPower::BARE_SX1262,
+            console,
+            rng,
+            clock,
+            led,
+            display,
+            storage,
+        )
+    }
+
+    /// Initialize hardware TRNG or persisted `KENC` v1 identity, monotonic boot epoch,
+    /// SX126x radio (using board-specific `rf_power` PA gain, max drive, and initial drive, `KA-55`),
+    /// status LED, display, and Kestrel node engine.
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_persistent_with_rf_power(
+        board_name: &'static str,
+        default_role: NodeRole,
+        bus: B,
+        hw_cfg: Sx126xHardwareConfig,
+        rf_power: BoardRfPower,
         mut console: C,
         mut rng: G,
         clock: T,
@@ -798,6 +890,48 @@ impl<
     ) -> Self {
         let mut storage_ok = storage.is_persistent();
         let mut fault_mode: Option<&'static str> = None;
+
+        // 0a. Cross-flavour stored-state protection (`KA-56 §3.5`):
+        // A production build MUST NEVER silently trust KENC state provisioned by a `bench-dev`
+        // image (which can carry public `BENCH_GROUP_MASTER` chains, plaintext-approved companion
+        // bonds, or plaintext-added admins).
+        let current_flavour_tag: &[u8; 4] = if cfg!(any(
+            feature = "insecure-bench-group",
+            feature = "debug-plaintext-cli"
+        )) {
+            FLAVOUR_TAG_BDEV
+        } else {
+            FLAVOUR_TAG_PROD
+        };
+        let mut flavour_matched = false;
+        if storage_ok {
+            let mut fbuf = [0u8; 8];
+            match storage.read(FLAVOUR_STORAGE_KEY, &mut fbuf) {
+                Ok(4) if &fbuf[..4] == current_flavour_tag => {
+                    flavour_matched = true;
+                }
+                Ok(4)
+                    if &fbuf[..4] == FLAVOUR_TAG_BDEV
+                        && current_flavour_tag == FLAVOUR_TAG_PROD =>
+                {
+                    storage_ok = false;
+                    fault_mode = Some("FLAVOUR FAULT");
+                    let _ = writeln!(
+                        ConsoleWriter(&mut console),
+                        "[KESTREL FAULT] reason=dev_state_in_prod_build mode=tx_disabled action=erase_kenc_or_hold_btn_5s"
+                    );
+                }
+                Ok(_) | Err(StorageError::NotFound) => {}
+                Err(StorageError::Corrupt | StorageError::Io) => {
+                    storage_ok = false;
+                    fault_mode = Some("STORAGE FAULT");
+                    let _ = writeln!(
+                        ConsoleWriter(&mut console),
+                        "[KESTREL FAULT] reason=flavour_read_failed mode=tx_disabled"
+                    );
+                }
+            }
+        }
 
         // 0. Boot-time hardware RNG health check (`KA-14`, `KA-17`):
         // Two independent 32-byte draws must succeed, differ, and be neither all-0x00 nor all-0xFF.
@@ -809,88 +943,92 @@ impl<
         let mut id_buf = [0u8; 64];
         let mut identity_existed = false;
         let mut pending_new_identity: Option<([u8; 32], [u8; 32])> = None;
-        let loaded_identity = match storage.read(IDENTITY_STORAGE_KEY, &mut id_buf) {
-            Ok(64) => {
-                identity_existed = true;
-                let mut ed = [0u8; 32];
-                let mut xs = [0u8; 32];
-                ed.copy_from_slice(&id_buf[0..32]);
-                xs.copy_from_slice(&id_buf[32..64]);
-                id_buf.zeroize();
-                match NodeIdentity::from_seeds(ed, xs) {
-                    Ok(id) => Some((id, xs)),
-                    Err(_) => {
-                        ed.zeroize();
-                        xs.zeroize();
-                        storage_ok = false;
-                        fault_mode = Some("STORAGE FAULT");
-                        let _ = writeln!(
-                            ConsoleWriter(&mut console),
-                            "[KESTREL FAULT] reason=identity_corrupt mode=tx_disabled"
-                        );
-                        None
-                    }
-                }
-            }
-            Ok(_) | Err(StorageError::Corrupt) | Err(StorageError::Io) => {
-                id_buf.zeroize();
-                storage_ok = false;
-                fault_mode = Some("STORAGE FAULT");
-                let _ = writeln!(
-                    ConsoleWriter(&mut console),
-                    "[KESTREL FAULT] reason=storage_read_failed mode=tx_disabled"
-                );
-                None
-            }
-            Err(StorageError::NotFound) => {
-                if !rng_healthy {
-                    storage_ok = false;
-                    fault_mode = Some("ENTROPY FAULT");
-                    let _ = writeln!(
-                        ConsoleWriter(&mut console),
-                        "[KESTREL FAULT] reason=entropy_health_failed mode=tx_disabled"
-                    );
-                    None
-                } else {
+        let loaded_identity = if fault_mode.is_some() {
+            None
+        } else {
+            match storage.read(IDENTITY_STORAGE_KEY, &mut id_buf) {
+                Ok(64) => {
+                    identity_existed = true;
                     let mut ed = [0u8; 32];
                     let mut xs = [0u8; 32];
-                    let draws_ok = rng.fill_bytes(&mut ed).is_ok()
-                        && rng.fill_bytes(&mut xs).is_ok()
-                        && !is_degenerate_seed(&ed)
-                        && !is_degenerate_seed(&xs)
-                        && ed != xs;
-                    if !draws_ok {
-                        ed.zeroize();
-                        xs.zeroize();
+                    ed.copy_from_slice(&id_buf[0..32]);
+                    xs.copy_from_slice(&id_buf[32..64]);
+                    id_buf.zeroize();
+                    match NodeIdentity::from_seeds(ed, xs) {
+                        Ok(id) => Some((id, xs)),
+                        Err(_) => {
+                            ed.zeroize();
+                            xs.zeroize();
+                            storage_ok = false;
+                            fault_mode = Some("STORAGE FAULT");
+                            let _ = writeln!(
+                                ConsoleWriter(&mut console),
+                                "[KESTREL FAULT] reason=identity_corrupt mode=tx_disabled"
+                            );
+                            None
+                        }
+                    }
+                }
+                Ok(_) | Err(StorageError::Corrupt) | Err(StorageError::Io) => {
+                    id_buf.zeroize();
+                    storage_ok = false;
+                    fault_mode = Some("STORAGE FAULT");
+                    let _ = writeln!(
+                        ConsoleWriter(&mut console),
+                        "[KESTREL FAULT] reason=storage_read_failed mode=tx_disabled"
+                    );
+                    None
+                }
+                Err(StorageError::NotFound) => {
+                    if !rng_healthy {
                         storage_ok = false;
                         fault_mode = Some("ENTROPY FAULT");
                         let _ = writeln!(
                             ConsoleWriter(&mut console),
-                            "[KESTREL FAULT] reason=rng_draw_failed mode=tx_disabled"
+                            "[KESTREL FAULT] reason=entropy_health_failed mode=tx_disabled"
                         );
                         None
                     } else {
-                        match NodeIdentity::from_seeds(ed, xs) {
-                            Ok(id) => {
-                                // KC-10: Defer persisting `identity.bin` until `node_epoch.bin`
-                                // succeeds so a failed epoch write on virgin boot never leaves an
-                                // orphaned identity permanently bricked in `EPOCH FAULT`!
-                                if storage.is_persistent() {
-                                    pending_new_identity = Some((ed, xs));
+                        let mut ed = [0u8; 32];
+                        let mut xs = [0u8; 32];
+                        let draws_ok = rng.fill_bytes(&mut ed).is_ok()
+                            && rng.fill_bytes(&mut xs).is_ok()
+                            && !is_degenerate_seed(&ed)
+                            && !is_degenerate_seed(&xs)
+                            && ed != xs;
+                        if !draws_ok {
+                            ed.zeroize();
+                            xs.zeroize();
+                            storage_ok = false;
+                            fault_mode = Some("ENTROPY FAULT");
+                            let _ = writeln!(
+                                ConsoleWriter(&mut console),
+                                "[KESTREL FAULT] reason=rng_draw_failed mode=tx_disabled"
+                            );
+                            None
+                        } else {
+                            match NodeIdentity::from_seeds(ed, xs) {
+                                Ok(id) => {
+                                    // KC-10: Defer persisting `identity.bin` until `node_epoch.bin`
+                                    // succeeds so a failed epoch write on virgin boot never leaves an
+                                    // orphaned identity permanently bricked in `EPOCH FAULT`!
+                                    if storage.is_persistent() {
+                                        pending_new_identity = Some((ed, xs));
+                                    }
+                                    ed.zeroize();
+                                    Some((id, xs))
                                 }
-                                ed.zeroize();
-                                Some((id, xs))
-                            }
-                            Err(_) => {
-                                ed.zeroize();
-                                xs.zeroize();
-                                storage_ok = false;
-                                fault_mode = Some("ENTROPY FAULT");
-                                let _ = writeln!(
-                                    ConsoleWriter(&mut console),
-                                    "[KESTREL FAULT] reason=identity_reject mode=tx_disabled"
-                                );
-                                None
+                                Err(_) => {
+                                    ed.zeroize();
+                                    xs.zeroize();
+                                    storage_ok = false;
+                                    fault_mode = Some("ENTROPY FAULT");
+                                    let _ = writeln!(
+                                        ConsoleWriter(&mut console),
+                                        "[KESTREL FAULT] reason=identity_reject mode=tx_disabled"
+                                    );
+                                    None
+                                }
                             }
                         }
                     }
@@ -900,15 +1038,19 @@ impl<
 
         // 2. Restore persisted role if present, else default board role.
         let mut role_buf = [0u8; 4];
-        let active_role = match storage.read(ROLE_STORAGE_KEY, &mut role_buf) {
-            Ok(1) => match role_buf[0] {
-                0 => NodeRole::Leaf,
-                1 => NodeRole::Client,
-                2 => NodeRole::RouterBackbone,
-                3 => NodeRole::RouterFill,
+        let active_role = if fault_mode.is_some() {
+            default_role
+        } else {
+            match storage.read(ROLE_STORAGE_KEY, &mut role_buf) {
+                Ok(1) => match role_buf[0] {
+                    0 => NodeRole::Leaf,
+                    1 => NodeRole::Client,
+                    2 => NodeRole::RouterBackbone,
+                    3 => NodeRole::RouterFill,
+                    _ => default_role,
+                },
                 _ => default_role,
-            },
-            _ => default_role,
+            }
         };
 
         // 3. Boot KestrelNode with monotonic epoch increment in KENC v1 storage (`RFC-0004 §1.1`, `KA-15`).
@@ -1054,10 +1196,38 @@ impl<
         }
         #[cfg(not(feature = "insecure-bench-group"))]
         {
-            // Security (`KA-33`): Production builds NEVER auto-install a public shared group ID.
-            // Groups are explicitly created (`group_create`), joined (`group_join <64hex>`), and
-            // populated via explicit per-group member allowlists + automatic DM `SenderKeyDist`.
+            // Security (`KA-33`, `KA-56 §3.5`): Production builds NEVER auto-install a public
+            // shared group ID, and fail closed if legacy un-stamped `bench-dev` flash left
+            // `BENCH_GROUP_ID` in `groups.bin`.
+            let has_legacy_bench_grp = (0..2).any(|idx| {
+                node.group(idx)
+                    .is_some_and(|g| g.group_id() == &BENCH_GROUP_ID)
+            });
+            if has_legacy_bench_grp && fault_mode.is_none() {
+                storage_ok = false;
+                fault_mode = Some("FLAVOUR FAULT");
+                let _ = writeln!(
+                    ConsoleWriter(&mut console),
+                    "[KESTREL FAULT] reason=legacy_bench_group_in_prod_build mode=tx_disabled action=erase_kenc_or_hold_btn_5s"
+                );
+            }
             let _ = (own_id, own_epoch, restored_peer_cnt);
+        }
+
+        // Stamp KENC storage with the active build flavour once clean boot verification passes (`KA-56`).
+        if storage_ok
+            && fault_mode.is_none()
+            && !flavour_matched
+            && storage
+                .write(FLAVOUR_STORAGE_KEY, current_flavour_tag)
+                .is_err()
+        {
+            storage_ok = false;
+            fault_mode = Some("STORAGE FAULT");
+            let _ = writeln!(
+                ConsoleWriter(&mut console),
+                "[KESTREL FAULT] reason=flavour_persist_failed mode=tx_disabled"
+            );
         }
 
         // 3b. Restore persisted regional profile (`KC-12`, `KA-40`) before configuring radio.
@@ -1079,6 +1249,9 @@ impl<
         lora_cfg.bandwidth_khz = active_region.bandwidth_khz;
         lora_cfg.spreading_factor = active_region.spreading_factor;
         lora_cfg.coding_rate_denom = active_region.coding_rate_denom;
+        // KA-55 §2.2: Apply board-specific initial chip drive BEFORE first `radio.configure()` and
+        // BEFORE `print_boot_banner()` so PA boards (e.g. Station G2) never configure at drive 8.
+        lora_cfg.tx_power_dbm = rf_power.initial_drive_dbm.clamp(-9, rf_power.max_drive_dbm);
         // Security (KA-01, KA-41, KC-12): synchronize node duty-cycle airtime model & limit with active region.
         node.set_lora_airtime_params(LoRaAirtimeParams {
             sf: lora_cfg.spreading_factor,
@@ -1127,9 +1300,13 @@ impl<
         let companion_s_priv = hkdf_expand_32(&x_seed, &[b"kestrel-v1-companion-static"]);
         x_seed.zeroize();
         let mut bonded_buf = [0u8; 32];
-        let bonded_client = match storage.read(COMPANION_CLIENT_STORAGE_KEY, &mut bonded_buf) {
-            Ok(32) => Some(bonded_buf),
-            _ => None,
+        let bonded_client = if storage_ok && fault_mode.is_none() {
+            match storage.read(COMPANION_CLIENT_STORAGE_KEY, &mut bonded_buf) {
+                Ok(32) => Some(bonded_buf),
+                _ => None,
+            }
+        } else {
+            None
         };
         let companion = CompanionServer::new(companion_s_priv, bonded_client);
 
@@ -1179,6 +1356,7 @@ impl<
             storage,
             storage_ok,
             lora_cfg,
+            rf_power,
             region: active_region,
             node,
             companion,
@@ -1568,6 +1746,8 @@ impl<
             watchdog,
             geotz: geotz_state,
             tx_power_dbm: self.lora_cfg.tx_power_dbm,
+            tx_output_tenths_dbm: self.output_power_tenths_dbm(),
+            pa_gain_tenths_db: self.rf_power.pa_gain_tenths_db,
             region_code: self.region.code,
             fault_reason: self.fault_mode,
             pair_sas: self.pair_sas,
@@ -1599,10 +1779,14 @@ impl<
             .node
             .group(0)
             .map_or(0, |g| g.sender_chains_iter().count());
+        let out_s = format_tenths_dbm(self.output_power_tenths_dbm());
         let _ = writeln!(
             ConsoleWriter(&mut self.console),
-            "[KESTREL BOOT] board={} node_id={} epoch={} kenc_flash={} gen={} peers={} grps={} admins={} sec_ver={} role={} radio_ok={} silicon={} dev_err=0x{:04x} freq={} bw=250 sf={} cr=4/{} sync=0x{:04x} txpwr={}",
+            "[KESTREL BOOT] board={} build={} flavour={} features={} node_id={} epoch={} kenc_flash={} gen={} peers={} grps={} admins={} sec_ver={} role={} radio_ok={} silicon={} dev_err=0x{:04x} freq={} bw=250 sf={} cr=4/{} sync=0x{:04x} txpwr={} txpwr_out={}",
             self.board_name,
+            BUILD_COMMIT,
+            BUILD_FLAVOUR,
+            BUILD_FEATURES,
             hex_str,
             self.node.epoch(),
             self.storage_ok,
@@ -1620,7 +1804,8 @@ impl<
             self.lora_cfg.spreading_factor,
             self.lora_cfg.coding_rate_denom,
             self.lora_cfg.sync_word_16,
-            self.lora_cfg.tx_power_dbm
+            self.lora_cfg.tx_power_dbm,
+            out_s.as_str()
         );
         #[cfg(any(feature = "insecure-bench-group", feature = "debug-plaintext-cli"))]
         let _ = writeln!(
@@ -1923,7 +2108,9 @@ impl<
         };
         let own_id = *self.node.identity().node_id();
         let _ = grp.allow_member(own_id);
-        let ok = grp.set_sender_chain_for_epoch(own_id, self.node.epoch(), ck).is_ok()
+        let ok = grp
+            .set_sender_chain_for_epoch(own_id, self.node.epoch(), ck)
+            .is_ok()
             && self.node.install_group(grp).is_ok();
         gid.zeroize();
         ck.zeroize();
@@ -1968,7 +2155,13 @@ impl<
         }
     }
 
-    /// Physically confirm an awaiting `Noise_XX` companion SAS pairing on-device (`KST-02`).
+    /// Return `true` when an unapproved `Noise_XX` companion pairing awaits physical approval (`KA-30`).
+    #[must_use]
+    pub fn has_pending_companion_pairing(&self) -> bool {
+        self.companion.has_pending_unauth()
+    }
+
+    /// Physically confirm an awaiting `Noise_XX` companion SAS pairing on-device (`KST-02`, `KA-30`).
     pub fn confirm_companion_pairing(&mut self, force_replace: bool) -> bool {
         let now = self.clock.now_ms();
         let Some(sas) = self.companion.active_sas() else {
@@ -2213,8 +2406,8 @@ impl<
                 self.groups_saves_this_hour = 0;
             }
             let stride_due = self.node.groups_crossed_stride();
-            let debounce_due = !self.groups_ever_saved
-                || now.saturating_sub(self.last_groups_save_ms) >= 15_000;
+            let debounce_due =
+                !self.groups_ever_saved || now.saturating_sub(self.last_groups_save_ms) >= 15_000;
             let under_cap = if stride_due {
                 self.groups_saves_this_hour < 32
             } else {
@@ -2254,8 +2447,7 @@ impl<
                     self.node.clear_keystore_dirty();
                     self.last_keystore_save_ms = now;
                     self.keystore_save_fail_streak = 0;
-                    self.keystore_saves_this_hour =
-                        self.keystore_saves_this_hour.saturating_add(1);
+                    self.keystore_saves_this_hour = self.keystore_saves_this_hour.saturating_add(1);
                 } else {
                     let shift = u32::from(self.keystore_save_fail_streak.min(6));
                     let backoff = 5_000u64.saturating_mul(1u64 << shift);
@@ -2600,14 +2792,73 @@ impl<
         self.set_last_msg("KS-BLE-1 Piconet");
     }
 
-    /// Set the SX126x TX output power in dBm (clamped to `-9..=14` dBm) and reconfigure the radio.
+    /// Board RF power geometry (external PA gain, hardware max drive, startup drive, `KA-55`).
+    #[must_use]
+    pub const fn rf_power(&self) -> BoardRfPower {
+        self.rf_power
+    }
+
+    /// Current SX1262 chip drive power in dBm.
+    #[must_use]
+    pub const fn tx_drive_dbm(&self) -> i8 {
+        self.lora_cfg.tx_power_dbm
+    }
+
+    /// Estimated connector output power in tenths of a dBm (`drive * 10 + pa_gain_tenths_db`, `KA-55`).
+    #[must_use]
+    pub const fn output_power_tenths_dbm(&self) -> i16 {
+        self.rf_power.output_tenths_dbm(self.lora_cfg.tx_power_dbm)
+    }
+
+    /// Return `true` when the SX1262 radio is configured and ready for TX/RX.
+    #[must_use]
+    pub const fn is_radio_ready(&self) -> bool {
+        self.radio_ready
+    }
+
+    /// Set the SX126x chip TX drive power in dBm and reconfigure the radio (`KA-55`).
     ///
-    /// Used by boards with external high-gain RF power amplifiers (such as Station G2, +18.5 dB PA)
-    /// to start at a safe low SX1262 drive level that avoids overdriving the PA or browning out 5 V USB.
-    pub fn set_tx_power_dbm(&mut self, dbm: i8) -> bool {
-        self.lora_cfg.tx_power_dbm = dbm.clamp(-9, 14);
+    /// Operating TX power is the operator's choice (no regulatory cap); requests outside
+    /// `-9..=self.rf_power.max_drive_dbm` (hardware PA protection) are refused without modifying
+    /// the radio. If `radio.configure` fails, clears `radio_ready = false` so no transmission is
+    /// attempted while the chip is reset or partially configured.
+    pub fn set_tx_power_dbm(&mut self, drive_dbm: i8) -> bool {
+        if drive_dbm < -9 || drive_dbm > self.rf_power.max_drive_dbm {
+            let out_s = format_tenths_dbm(self.output_power_tenths_dbm());
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL TXPWR] err=out_of_range req={} min=-9 max={} drive={} out={}",
+                drive_dbm,
+                self.rf_power.max_drive_dbm,
+                self.lora_cfg.tx_power_dbm,
+                out_s.as_str()
+            );
+            return false;
+        }
+        let mut next_cfg = self.lora_cfg;
+        next_cfg.tx_power_dbm = drive_dbm;
         self.display_dirty = true;
-        self.radio.configure(&self.lora_cfg).is_ok()
+        if self.ble_only {
+            self.lora_cfg = next_cfg;
+            return true;
+        }
+        match self.radio.configure(&next_cfg) {
+            Ok(()) => {
+                self.lora_cfg = next_cfg;
+                self.radio_ready = true;
+                true
+            }
+            Err(_) => {
+                self.radio_ready = false;
+                self.set_headline("RADIO FAULT");
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL ERR] txpwr_configure_failed req={} radio_ready=false",
+                    drive_dbm
+                );
+                false
+            }
+        }
     }
 
     /// Emit a single diagnostic line to the board's serial console.
@@ -3062,10 +3313,10 @@ impl<
                 self.node.mark_groups_dirty();
                 // KA-02: Reciprocate our own SKD once per 60 s per peer so out-of-order `group_add`
                 // heals automatically without manual `skd` commands.
-                let should_recip = match self.last_skd_recip_peer {
-                    Some((pid, ts)) if pid == src_id && now.saturating_sub(ts) < 60_000 => false,
-                    _ => true,
-                };
+                let should_recip = !matches!(
+                    self.last_skd_recip_peer,
+                    Some((pid, ts)) if pid == src_id && now.saturating_sub(ts) < 60_000
+                );
                 if should_recip && self.node.has_dm_session(&src_id) {
                     self.last_skd_recip_peer = Some((src_id, now));
                     let _ = self.send_skd_for_group(
@@ -3794,7 +4045,7 @@ impl<
                     .unwrap_or("")
                     .trim();
                 let (cmd, arg) = split_first_word(cmd_line);
-                let mut reply_buf = FixedStr::<320>::new();
+                let mut reply_buf = FixedStr::<360>::new();
                 match cmd {
                     "status" | "info" => {
                         let mut nid_hex = [0u8; 16];
@@ -3803,10 +4054,13 @@ impl<
                         let peers = self.node.keystore().pinned_iter().count()
                             + self.node.keystore().observed_iter().count();
                         let sc = self.node.security_counters();
+                        let out_s = format_tenths_dbm(self.output_power_tenths_dbm());
                         let _ = write!(
                             reply_buf,
-                            "board={} id={} ep={} kenc={} fault={} peers={} rts={} role={} tx={} rx={} rly={} sec_auth={} sec_rpl={} sec_kc={}",
+                            "board={} build={} flav={} id={} ep={} kenc={} fault={} peers={} rts={} role={} drive={} out={} tx={} rx={} rly={} sec_auth={} sec_rpl={} sec_kc={}",
                             self.board_name,
+                            BUILD_COMMIT,
+                            BUILD_FLAVOUR,
                             nid,
                             self.node.epoch(),
                             self.storage_ok,
@@ -3814,6 +4068,8 @@ impl<
                             peers,
                             self.node.active_route_count(now),
                             role_name(self.node.role()),
+                            self.lora_cfg.tx_power_dbm,
+                            out_s.as_str(),
                             self.radio.tx_count(),
                             self.radio.rx_count(),
                             self.relay_count,
@@ -3821,6 +4077,48 @@ impl<
                             sc.replay_drops,
                             sc.key_conflicts
                         );
+                    }
+                    "txpwr" => {
+                        // KA-55 §2.5: Authenticated Noise companion TX power control in default builds.
+                        if arg.is_empty() {
+                            let out_s = format_tenths_dbm(self.output_power_tenths_dbm());
+                            let _ = write!(
+                                reply_buf,
+                                "ok txpwr drive={} out={} max_drive={} pa_gain_tenths={}",
+                                self.lora_cfg.tx_power_dbm,
+                                out_s.as_str(),
+                                self.rf_power.max_drive_dbm,
+                                self.rf_power.pa_gain_tenths_db
+                            );
+                        } else if let Ok(dbm) = arg.parse::<i8>() {
+                            let ok = self.set_tx_power_dbm(dbm);
+                            let out_s = format_tenths_dbm(self.output_power_tenths_dbm());
+                            if ok {
+                                let _ = write!(
+                                    reply_buf,
+                                    "ok txpwr drive={} out={} max_drive={}",
+                                    self.lora_cfg.tx_power_dbm,
+                                    out_s.as_str(),
+                                    self.rf_power.max_drive_dbm
+                                );
+                            } else {
+                                let _ = write!(
+                                    reply_buf,
+                                    "err txpwr_failed req={} drive={} out={} max_drive={} radio_ok={}",
+                                    dbm,
+                                    self.lora_cfg.tx_power_dbm,
+                                    out_s.as_str(),
+                                    self.rf_power.max_drive_dbm,
+                                    self.radio_ready
+                                );
+                            }
+                        } else {
+                            let _ = write!(
+                                reply_buf,
+                                "err usage_txpwr_min_-9_max_{}",
+                                self.rf_power.max_drive_dbm
+                            );
+                        }
                     }
                     "sec_counters" => {
                         let sc = self.node.security_counters();
@@ -4193,6 +4491,8 @@ impl<
                                     prof.max_dwell_ms
                                 );
                             } else {
+                                self.radio_ready = false;
+                                self.display_dirty = true;
                                 let _ = write!(reply_buf, "err radio_reconfigure_failed");
                             }
                         } else {
@@ -4380,13 +4680,25 @@ impl<
             }
             "txpwr" => {
                 if let Ok(dbm) = rest.parse::<i8>() {
-                    self.lora_cfg.tx_power_dbm = dbm.clamp(-9, 14);
-                    let res = self.radio.configure(&self.lora_cfg);
+                    let ok = self.set_tx_power_dbm(dbm);
+                    let out_s = format_tenths_dbm(self.output_power_tenths_dbm());
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
-                        "[KESTREL TXPWR] dbm={} ok={}",
+                        "[KESTREL TXPWR] drive={} out={} max_drive={} ok={}",
                         self.lora_cfg.tx_power_dbm,
-                        res.is_ok()
+                        out_s.as_str(),
+                        self.rf_power.max_drive_dbm,
+                        ok
+                    );
+                } else {
+                    let out_s = format_tenths_dbm(self.output_power_tenths_dbm());
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL TXPWR] drive={} out={} max_drive={} pa_gain_tenths={}",
+                        self.lora_cfg.tx_power_dbm,
+                        out_s.as_str(),
+                        self.rf_power.max_drive_dbm,
+                        self.rf_power.pa_gain_tenths_db
                     );
                 }
             }
@@ -5761,12 +6073,15 @@ impl<
         let off_s = core::str::from_utf8(&off_b).unwrap_or("+00:00");
         let local_dt = self.geotz.local_datetime(now).map(|(dt, _)| dt);
         let coords = self.geotz.coords_e5();
+        let tx_out_tenths = self.output_power_tenths_dbm();
 
         let mut w = ConsoleWriter(&mut self.console);
         let _ = write!(
             w,
-            "[KESTREL_JSON] {{\"type\":\"state\",\"board\":\"{}\",\"node_id\":\"{}\",\"role\":\"{}\",\"epoch\":{},\"kenc\":{},\"uptime_ms\":{},\"theme\":\"{}\",\"ui_page\":{},\"chat_filter\":\"{}\",\"radio\":{{\"ok\":{},\"silicon\":\"{}\",\"freq_hz\":{},\"sf\":{},\"bw_khz\":250,\"cr\":{},\"sync\":\"0x{:04x}\",\"tx_dbm\":{},\"tx\":{},\"rx\":{},\"relay\":{},\"crc_err\":{},\"rssi\":{},\"snr10\":{},\"wd_base2\":{},\"wd_inst2\":{},\"wd_floor\":{},\"wd_pre\":{},\"wd_deaf_ms\":{}}},\"geotz\":{{\"has_coords\":{},\"lat_e5\":{},\"lon_e5\":{},\"offset_min\":{},\"utc\":\"{}\",\"dst\":{},\"manual\":{},\"hh\":{},\"mm\":{}}},\"ble\":{{\"connected\":{},\"tx\":{},\"rx\":{},\"peers\":[",
+            "[KESTREL_JSON] {{\"type\":\"state\",\"board\":\"{}\",\"build\":\"{}\",\"flavour\":\"{}\",\"node_id\":\"{}\",\"role\":\"{}\",\"epoch\":{},\"kenc\":{},\"uptime_ms\":{},\"theme\":\"{}\",\"ui_page\":{},\"chat_filter\":\"{}\",\"radio\":{{\"ok\":{},\"silicon\":\"{}\",\"freq_hz\":{},\"sf\":{},\"bw_khz\":250,\"cr\":{},\"sync\":\"0x{:04x}\",\"tx_dbm\":{},\"tx_drive_dbm\":{},\"tx_out_tenths\":{},\"pa_gain_tenths\":{},\"tx_max_drive_dbm\":{},\"tx\":{},\"rx\":{},\"relay\":{},\"crc_err\":{},\"rssi\":{},\"snr10\":{},\"wd_base2\":{},\"wd_inst2\":{},\"wd_floor\":{},\"wd_pre\":{},\"wd_deaf_ms\":{}}},\"geotz\":{{\"has_coords\":{},\"lat_e5\":{},\"lon_e5\":{},\"offset_min\":{},\"utc\":\"{}\",\"dst\":{},\"manual\":{},\"hh\":{},\"mm\":{}}},\"ble\":{{\"connected\":{},\"tx\":{},\"rx\":{},\"peers\":[",
             self.board_name,
+            BUILD_COMMIT,
+            BUILD_FLAVOUR,
             nid_str,
             role_name(self.node.role()),
             self.node.epoch(),
@@ -5782,6 +6097,10 @@ impl<
             self.lora_cfg.coding_rate_denom,
             self.lora_cfg.sync_word_16,
             self.lora_cfg.tx_power_dbm,
+            self.lora_cfg.tx_power_dbm,
+            tx_out_tenths,
+            self.rf_power.pa_gain_tenths_db,
+            self.rf_power.max_drive_dbm,
             self.radio.tx_count(),
             self.radio.rx_count(),
             self.relay_count,
@@ -5923,7 +6242,7 @@ impl<
         let _ = writeln!(w, "]}}");
     }
 
-    fn handle_companion_ota_check(&mut self, arg: &str, reply_buf: &mut FixedStr<320>) {
+    fn handle_companion_ota_check(&mut self, arg: &str, reply_buf: &mut FixedStr<360>) {
         // Security (`KA-39`, `KA-54`): NEVER verify an OTA manifest against an untrusted public
         // key, board_id, or version floor supplied in the same host command! Until compile-time
         // provisioned release signing keys and an A/B `OtaFlash` backend are installed, fail

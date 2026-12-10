@@ -430,10 +430,20 @@ pub mod oled {
             self.fb.fill(0);
             let oled_page = s.ui_page % 3;
 
-            // Page 0: inverted title bar with BLE/RF status, local clock or epoch, and page indicator
+            // Page 0: inverted title bar with fault / pairing / DEV MODE / BLE / clock / page
             let mut l0 = LineBuf::<22>::new();
             let ble_s = if s.ble_connected { "BLE" } else { "RF " };
-            if let Some((hh, mm)) = s.geotz.local_hhmm {
+            if let Some(fault) = s.fault_reason {
+                let _ = write!(l0, " !{}", fault);
+            } else if s.pending_pairing {
+                if let Some(sas) = s.pair_sas {
+                    let _ = write!(l0, " PAIR {:06} BTN=OK", sas);
+                } else {
+                    let _ = write!(l0, " PAIR PENDING BTN=OK");
+                }
+            } else if s.dev_mode {
+                let _ = write!(l0, " DEV MODE {} {}/3", ble_s, oled_page + 1);
+            } else if let Some((hh, mm)) = s.geotz.local_hhmm {
                 let _ = write!(l0, " KS {} {:02}:{:02} {}/3", ble_s, hh, mm, oled_page + 1);
             } else {
                 let _ = write!(l0, " KESTREL {} E:{} {}", ble_s, s.epoch, oled_page + 1);
@@ -483,7 +493,22 @@ pub mod oled {
             } else if oled_page == 2 {
                 // OLED Page 3/3: SX1262 RX Watchdog, Geo-TZ & Bridge Policy
                 let mut l1 = LineBuf::<22>::new();
-                let _ = write!(l1, "906.8M SF{} PWR:{}", s.sf, s.tx_power_dbm);
+                if s.pa_gain_tenths_db > 0 {
+                    let out = s.tx_output_tenths_dbm;
+                    let sign = if out < 0 { "-" } else { "" };
+                    let abs = out.unsigned_abs();
+                    let _ = write!(
+                        l1,
+                        "SF{} OUT:{}{}.{} D{}",
+                        s.sf,
+                        sign,
+                        abs / 10,
+                        abs % 10,
+                        s.tx_power_dbm
+                    );
+                } else {
+                    let _ = write!(l1, "906.8M SF{} PWR:{}", s.sf, s.tx_power_dbm);
+                }
                 self.draw_str_page(1, 0, l1.as_str(), false);
 
                 let mut l2 = LineBuf::<22>::new();
@@ -1012,14 +1037,24 @@ pub mod tft {
             // Top Header Bar (`y=0..24`)
             c.fill_rect(0, 0, WIDTH, 23, p.header);
             c.fill_rect(0, 23, WIDTH, 2, p.cyan);
-            let hdr_title = match s.ui_page {
-                1 => "KESTREL // CHAT",
-                2 => "KESTREL // PEERS",
-                3 => "KESTREL // BRIDGE",
-                4 => "KESTREL // RADIO",
-                _ => "KESTREL // T-DECK",
+            let hdr_title = if let Some(fault) = s.fault_reason {
+                fault
+            } else if s.pending_pairing {
+                "PAIR PENDING (CLK)"
+            } else {
+                match s.ui_page {
+                    1 => "KESTREL // CHAT",
+                    2 => "KESTREL // PEERS",
+                    3 => "KESTREL // BRIDGE",
+                    4 => "KESTREL // RADIO",
+                    _ => "KESTREL // T-DECK",
+                }
             };
             draw_text_1x(c, 8, 8, hdr_title, 18, HDR_WHITE, p.header);
+            if s.dev_mode {
+                c.fill_rect(152, 5, 62, 14, DARK_PAL.amber);
+                draw_text_1x(c, 157, 8, "DEV MODE", 8, DARK_PAL.pill_fg, DARK_PAL.amber);
+            }
         }
         if let Some((hh, mm)) = s.geotz.local_hhmm {
             let mut clk = LineBuf::<6>::new();
@@ -1391,7 +1426,22 @@ pub mod tft {
                     full_chrome,
                 );
                 let mut r1 = LineBuf::<24>::new();
-                let _ = write!(r1, "906.8M SF{} {}dBm", s.sf, s.tx_power_dbm);
+                if s.pa_gain_tenths_db > 0 {
+                    let out = s.tx_output_tenths_dbm;
+                    let sign = if out < 0 { "-" } else { "" };
+                    let abs = out.unsigned_abs();
+                    let _ = write!(
+                        r1,
+                        "SF{} {}{}.{}dBm(D{})",
+                        s.sf,
+                        sign,
+                        abs / 10,
+                        abs % 10,
+                        s.tx_power_dbm
+                    );
+                } else {
+                    let _ = write!(r1, "906.8M SF{} {}dBm", s.sf, s.tx_power_dbm);
+                }
                 draw_text_2x(c, 14, 48, r1.as_str(), 24, p.cyan, p.card);
                 let mut r2 = LineBuf::<48>::new();
                 let inst = s.watchdog.inst_rssi_half_db.unwrap_or(0);

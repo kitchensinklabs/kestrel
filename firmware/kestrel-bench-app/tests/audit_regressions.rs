@@ -17,7 +17,10 @@ use std::rc::Rc;
 use kestrel_bench_app::storage::{
     KencFlashStorage, PersistentStorage, RawFlash, ResilientFlashStorage, SECTOR_SIZE,
 };
-use kestrel_bench_app::{BenchApp, NoopDisplay, SerialConsole, StatusLed};
+use kestrel_bench_app::{
+    BenchApp, BoardRfPower, DisplaySink, DisplayState, NoopDisplay, SerialConsole, StatusLed,
+    BUILD_COMMIT, BUILD_FLAVOUR,
+};
 use kestrel_core::companion::{CompanionHandshake, CompanionSession};
 use kestrel_core::crypto::{blake2s_256, blake2s_256_parts, NodeIdentity};
 use kestrel_core::routing::{lora_airtime_ms, lora_should_enable_ldro, NodeRole};
@@ -35,13 +38,23 @@ struct Shared {
     dio1: Cell<bool>,
     radio_present: Cell<bool>,
     cad_busy_remaining: Cell<u8>,
+    tx_params: RefCell<Vec<i8>>,
+    fail_spi: Cell<bool>,
 }
 
 struct Bus(Rc<Shared>);
 impl Sx126xBus for Bus {
     fn spi_transfer_in_place(&mut self, buf: &mut [u8]) -> Result<(), RadioError> {
         let s = &self.0;
+        if s.fail_spi.get() {
+            return Err(RadioError::HardwareFault);
+        }
         match buf.first().copied().unwrap_or(0) {
+            0x8E => {
+                if let Some(&pwr) = buf.get(1) {
+                    s.tx_params.borrow_mut().push(pwr as i8);
+                }
+            }
             0x1D => {
                 let addr = u16::from_be_bytes([buf[1], buf[2]]);
                 if addr == 0x0320 && buf.len() == 10 && s.radio_present.get() {
@@ -907,4 +920,455 @@ fn bench_dev_two_node_group_delivery() {
     a.app.send_group_text("bench lab hello");
     shuttle(&mut a, &mut b);
     assert!(b.out().contains("[KESTREL GROUP_RX]"));
+}
+
+type CapturedDisp = Rc<RefCell<Option<(i8, i16, i16, bool)>>>;
+type DispApp = BenchApp<Bus, Console, Rng, Clock, Led, CaptureDisplay, Store>;
+
+#[derive(Default)]
+struct CaptureDisplay(CapturedDisp);
+impl DisplaySink for CaptureDisplay {
+    fn render(&mut self, s: &DisplayState) {
+        *self.0.borrow_mut() = Some((
+            s.tx_power_dbm,
+            s.tx_output_tenths_dbm,
+            s.pa_gain_tenths_db,
+            s.dev_mode,
+        ));
+    }
+}
+
+fn rig_rf(
+    name: &'static str,
+    role: NodeRole,
+    rf_power: BoardRfPower,
+    store: Rc<RefCell<StoreState>>,
+) -> (DispApp, Rc<Shared>, CapturedDisp) {
+    let sh = Rc::new(Shared::default());
+    sh.radio_present.set(true);
+    let disp = Rc::new(RefCell::new(None));
+    let app = BenchApp::init_persistent_with_rf_power(
+        name,
+        role,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        rf_power,
+        Console(sh.clone()),
+        Rng::good(blake2s_256(name.as_bytes())),
+        Clock(sh.clone()),
+        Led,
+        CaptureDisplay(disp.clone()),
+        Store(store),
+    );
+    (app, sh, disp)
+}
+
+fn companion_pair_and_cmd<D: DisplaySink>(
+    app: &mut BenchApp<Bus, Console, Rng, Clock, Led, D, Store>,
+    sh: &Rc<Shared>,
+    client_seed: u8,
+) -> CompanionSession {
+    sh.out.borrow_mut().clear();
+    let mut hs =
+        CompanionHandshake::new([client_seed; 32], [client_seed ^ 0x55; 32], true).unwrap();
+    let mut m1 = [0u8; 128];
+    let n1 = hs.write_msg1(&[], &mut m1).unwrap();
+    sh.input
+        .borrow_mut()
+        .extend(format!("@KS XX1 {}\n", hex(&m1[..n1])).bytes());
+    sh.now.set(sh.now.get() + 1);
+    app.poll();
+    let xx2_hex = sh
+        .out
+        .borrow()
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS XX2 "))
+        .expect("XX2")
+        .to_string();
+    let mut dummy = [0u8; 64];
+    hs.read_msg2(&unhex(&xx2_hex), &mut dummy).unwrap();
+    let mut m3 = [0u8; 128];
+    let (n3, sess) = hs.write_msg3(&[], &mut m3).unwrap();
+    sh.out.borrow_mut().clear();
+    sh.input
+        .borrow_mut()
+        .extend(format!("@KS XX3 {}\n", hex(&m3[..n3])).bytes());
+    sh.now.set(sh.now.get() + 1);
+    app.poll();
+    assert!(app.has_pending_companion_pairing());
+    assert!(app.confirm_companion_pairing(false));
+    sess
+}
+
+fn send_comp_cmd<D: DisplaySink>(
+    app: &mut BenchApp<Bus, Console, Rng, Clock, Led, D, Store>,
+    sh: &Rc<Shared>,
+    sess: &mut CompanionSession,
+    cmd: &str,
+) -> String {
+    let mut ct = [0u8; 384];
+    let n = sess.encrypt_message(cmd.as_bytes(), &mut ct).unwrap();
+    sh.out.borrow_mut().clear();
+    sh.input
+        .borrow_mut()
+        .extend(format!("@KS MSG {}\n", hex(&ct[..n])).bytes());
+    sh.now.set(sh.now.get() + 1);
+    app.poll();
+    let reply_hex = sh
+        .out
+        .borrow()
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS MSG "))
+        .expect("encrypted reply")
+        .to_string();
+    let mut pt = [0u8; 384];
+    let pn = sess.decrypt_message(&unhex(&reply_hex), &mut pt).unwrap();
+    String::from_utf8(pt[..pn].to_vec()).unwrap()
+}
+
+/// KA-55 (1): Station G2 first `configure` carries drive 2, and banner + status + display
+/// report drive 2 and connector output 20.5 dBm.
+#[test]
+fn ka55_station_g2_initial_drive_banner_status_and_display() {
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let (mut app, sh, disp) = rig_rf(
+        "station-g2",
+        NodeRole::RouterBackbone,
+        BoardRfPower::STATION_G2,
+        store,
+    );
+    let params = sh.tx_params.borrow().clone();
+    assert_eq!(
+        params.first().copied(),
+        Some(2),
+        "first SetTxParams on Station G2 must be +2 dBm drive, got: {params:?}"
+    );
+    let boot = sh.out.borrow().clone();
+    assert!(
+        boot.contains("txpwr=2 txpwr_out=20.5"),
+        "boot banner must report drive=2 and out=20.5, got: {boot}"
+    );
+    assert_eq!(disp.borrow().unwrap().0, 2);
+    assert_eq!(disp.borrow().unwrap().1, 205);
+    assert_eq!(disp.borrow().unwrap().2, 185);
+
+    let mut sess = companion_pair_and_cmd(&mut app, &sh, 0xA1);
+    let status = send_comp_cmd(&mut app, &sh, &mut sess, "status");
+    assert!(
+        status.contains("drive=2 out=20.5"),
+        "companion status must report drive=2 out=20.5, got: {status}"
+    );
+}
+
+/// KA-55 (2): Setting drive 14 via API and companion updates every reporting path to drive 14 / out 32.5.
+#[test]
+fn ka55_station_g2_set_14_reports_drive_and_output_everywhere() {
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let (mut app, sh, disp) = rig_rf(
+        "station-g2",
+        NodeRole::RouterBackbone,
+        BoardRfPower::STATION_G2,
+        store,
+    );
+    assert!(app.set_tx_power_dbm(14));
+    sh.now.set(sh.now.get() + 500);
+    app.poll();
+    assert_eq!(app.tx_drive_dbm(), 14);
+    assert_eq!(app.output_power_tenths_dbm(), 325);
+    assert_eq!(disp.borrow().unwrap().0, 14);
+    assert_eq!(disp.borrow().unwrap().1, 325);
+
+    let mut sess = companion_pair_and_cmd(&mut app, &sh, 0xA2);
+    let r1 = send_comp_cmd(&mut app, &sh, &mut sess, "txpwr 11");
+    assert!(r1.contains("ok txpwr drive=11 out=29.5"), "got: {r1}");
+    let r2 = send_comp_cmd(&mut app, &sh, &mut sess, "txpwr 14");
+    assert!(r2.contains("ok txpwr drive=14 out=32.5"), "got: {r2}");
+    let st = send_comp_cmd(&mut app, &sh, &mut sess, "status");
+    assert!(st.contains("drive=14 out=32.5"), "got: {st}");
+
+    #[cfg(feature = "debug-plaintext-cli")]
+    {
+        sh.out.borrow_mut().clear();
+        sh.input.borrow_mut().extend(b"txpwr 14\n");
+        sh.now.set(sh.now.get() + 10);
+        app.poll();
+        let cli_out = sh.out.borrow().clone();
+        assert!(
+            cli_out.contains("[KESTREL TXPWR] drive=14 out=32.5"),
+            "got: {cli_out}"
+        );
+        sh.out.borrow_mut().clear();
+        sh.input.borrow_mut().extend(b"json_state\n");
+        sh.now.set(sh.now.get() + 10);
+        app.poll();
+        let js = sh.out.borrow().clone();
+        assert!(
+            js.contains("\"tx_drive_dbm\":14") && js.contains("\"tx_out_tenths\":325"),
+            "got: {js}"
+        );
+    }
+}
+
+/// KA-55 (3): Failed `radio.configure` during power change logs error, clears `radio_ready`,
+/// and prevents any RF transmit attempt.
+#[test]
+fn ka55_failed_configure_clears_radio_ready_and_blocks_tx() {
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let (mut app, sh, _disp) = rig_rf(
+        "station-g2",
+        NodeRole::RouterBackbone,
+        BoardRfPower::STATION_G2,
+        store,
+    );
+    assert!(app.is_radio_ready());
+    sh.out.borrow_mut().clear();
+    sh.tx.borrow_mut().clear();
+    sh.fail_spi.set(true);
+
+    assert!(!app.set_tx_power_dbm(10));
+    assert!(
+        !app.is_radio_ready(),
+        "failed configure must clear radio_ready"
+    );
+    assert!(
+        sh.out.borrow().contains("txpwr_configure_failed"),
+        "expected visible error log, got: {}",
+        sh.out.borrow()
+    );
+
+    sh.fail_spi.set(false);
+    app.trigger_beacon();
+    for _ in 0..100 {
+        sh.now.set(sh.now.get() + 50);
+        app.poll();
+    }
+    assert!(
+        sh.tx.borrow().is_empty(),
+        "no RF transmit may be attempted after configure failure cleared radio_ready"
+    );
+}
+
+/// KA-55 (4): Request above board's hardware `max_drive_dbm` is refused on Station G2.
+#[test]
+fn ka55_station_g2_refuses_above_max_drive() {
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let (mut app, sh, _disp) = rig_rf(
+        "station-g2",
+        NodeRole::RouterBackbone,
+        BoardRfPower::STATION_G2,
+        store,
+    );
+    let before_calls = sh.tx_params.borrow().len();
+    assert!(!app.set_tx_power_dbm(15));
+    assert!(!app.set_tx_power_dbm(20));
+    assert!(!app.set_tx_power_dbm(-10));
+    assert_eq!(app.tx_drive_dbm(), 2);
+    assert_eq!(
+        sh.tx_params.borrow().len(),
+        before_calls,
+        "refused out-of-range request must not reconfigure radio"
+    );
+}
+
+/// KA-55 (5): With default features, authenticated companion `txpwr` works while unpaired/plaintext cannot.
+#[cfg(not(feature = "debug-plaintext-cli"))]
+#[test]
+fn ka55_default_build_companion_txpwr_requires_auth() {
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let (mut app, sh, _disp) = rig_rf(
+        "station-g2",
+        NodeRole::RouterBackbone,
+        BoardRfPower::STATION_G2,
+        store,
+    );
+    // Plaintext serial `txpwr` must be rejected in default builds.
+    sh.input.borrow_mut().extend(b"txpwr 12\n");
+    sh.now.set(sh.now.get() + 10);
+    app.poll();
+    assert_eq!(app.tx_drive_dbm(), 2);
+
+    // Unpaired `@KS MSG` must be rejected.
+    sh.input.borrow_mut().extend(b"@KS MSG deadbeef\n");
+    sh.now.set(sh.now.get() + 10);
+    app.poll();
+    assert_eq!(app.tx_drive_dbm(), 2);
+
+    // Paired companion succeeds.
+    let mut sess = companion_pair_and_cmd(&mut app, &sh, 0xA5);
+    let reply = send_comp_cmd(&mut app, &sh, &mut sess, "txpwr 11");
+    assert!(reply.contains("ok txpwr drive=11 out=29.5"), "got: {reply}");
+    assert_eq!(app.tx_drive_dbm(), 11);
+}
+
+/// KA-56: Build provenance embedded in boot banner & companion status; production build fails
+/// closed (`FLAVOUR FAULT`) if KENC storage carries `bench-dev` state, and recovers cleanly
+/// via `trigger_factory_reset_recovery()`.
+#[test]
+fn ka56_build_identity_and_cross_flavour_fail_closed() {
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let (mut app, sh, _disp) = rig_rf(
+        "t-deck",
+        NodeRole::Client,
+        BoardRfPower::BARE_SX1262,
+        store.clone(),
+    );
+    let boot = sh.out.borrow().clone();
+    assert!(
+        boot.contains(&format!("build={BUILD_COMMIT}"))
+            && boot.contains(&format!("flavour={BUILD_FLAVOUR}")),
+        "boot banner missing build/flavour: {boot}"
+    );
+    let mut sess = companion_pair_and_cmd(&mut app, &sh, 0xB1);
+    let st = send_comp_cmd(&mut app, &sh, &mut sess, "status");
+    assert!(
+        st.contains(&format!("build={BUILD_COMMIT}"))
+            && st.contains(&format!("flav={BUILD_FLAVOUR}")),
+        "companion status missing build/flav: {st}"
+    );
+
+    #[cfg(not(any(feature = "insecure-bench-group", feature = "debug-plaintext-cli")))]
+    {
+        // Simulate KENC storage previously written by a `bench-dev` build with a dev bond.
+        let dev_store = Rc::new(RefCell::new(StoreState::default()));
+        {
+            let mut st_m = dev_store.borrow_mut();
+            st_m.map.insert("flavour.bin".to_string(), b"BDEV".to_vec());
+            st_m.map
+                .insert("companion_pub.bin".to_string(), vec![0x42u8; 32]);
+        }
+        let (mut prod_app, prod_sh, _disp2) = rig_rf(
+            "t-deck",
+            NodeRole::Client,
+            BoardRfPower::BARE_SX1262,
+            dev_store.clone(),
+        );
+        assert!(
+            prod_app.is_fault_mode(),
+            "prod build must fail closed on BDEV-stamped KENC storage"
+        );
+        assert!(
+            !prod_app.is_radio_ready(),
+            "faulted prod build must keep radio off"
+        );
+        assert!(
+            prod_sh.out.borrow().contains("dev_state_in_prod_build"),
+            "got: {}",
+            prod_sh.out.borrow()
+        );
+        // Local physical factory reset wipes KENC so next boot comes up clean.
+        assert!(prod_app.trigger_factory_reset_recovery());
+        let (clean_app, _clean_sh, _disp3) = rig_rf(
+            "t-deck",
+            NodeRole::Client,
+            BoardRfPower::BARE_SX1262,
+            dev_store,
+        );
+        assert!(!clean_app.is_fault_mode());
+        assert!(clean_app.is_radio_ready());
+    }
+}
+
+/// KA-27, KC-15, KA-16, KC-10: 8 KiB dual-sector KENC slots hold large payloads (>2.5 KiB);
+/// erased DEK with existing `KSTF` slot fails closed (`Corrupt`) and still allows `factory_reset`.
+#[test]
+fn ka27_kc15_ka16_kc10_8kib_kenc_and_fault_recovery() {
+    #[derive(Clone)]
+    struct BigFlash(Rc<RefCell<Vec<u8>>>);
+    impl RawFlash for BigFlash {
+        fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), StorageError> {
+            let m = self.0.borrow();
+            let o = offset as usize;
+            buf.copy_from_slice(&m[o..o + buf.len()]);
+            Ok(())
+        }
+        fn erase_sector(&mut self, offset: u32) -> Result<(), StorageError> {
+            let mut m = self.0.borrow_mut();
+            let o = offset as usize;
+            m[o..o + SECTOR_SIZE].fill(0xFF);
+            Ok(())
+        }
+        fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
+            let mut m = self.0.borrow_mut();
+            let o = offset as usize;
+            m[o..o + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    let raw = BigFlash(Rc::new(RefCell::new(vec![0xFFu8; 5 * SECTOR_SIZE])));
+    let mut store =
+        KencFlashStorage::open(raw.clone(), Rng::good([0x51; 32]), 0x0000, 0x2000, 0x4000)
+            .expect("8 KiB KENC open");
+    let big_val = vec![0xABu8; 2600];
+    store
+        .write("groups.bin", &big_val)
+        .expect("2600 B record fits in 8 KiB slot");
+    store
+        .write("peers.bin", &[0xCDu8; 1800])
+        .expect("second large record fits");
+    let mut out = vec![0u8; 3072];
+    let n = store.read("groups.bin", &mut out).unwrap();
+    assert_eq!(&out[..n], &big_val[..]);
+
+    // Erase DEK sector while Slot A/B still carry `KSTF` -> must fail closed (`KA-16`).
+    raw.0.borrow_mut()[0x4000..0x5000].fill(0xFF);
+    let mut faulted =
+        ResilientFlashStorage::open(raw.clone(), Rng::good([0x52; 32]), 0x0000, 0x2000, 0x4000);
+    assert_eq!(
+        faulted.read("groups.bin", &mut out),
+        Err(StorageError::Corrupt),
+        "erased DEK with KSTF slot must fail closed with StorageError::Corrupt"
+    );
+    // KC-10: factory_reset on Fault storage still erases raw flash so reboot recovers!
+    faulted
+        .factory_reset()
+        .expect("faulted storage factory_reset must succeed");
+    let mut recovered =
+        ResilientFlashStorage::open(raw, Rng::good([0x53; 32]), 0x0000, 0x2000, 0x4000);
+    assert_eq!(
+        recovered.read("groups.bin", &mut out),
+        Err(StorageError::NotFound),
+        "re-open after factory_reset must recover cleanly as virgin store"
+    );
+    recovered
+        .write("test.bin", b"ok")
+        .expect("recovered store writable");
+}
+
+/// KC-12 & KC-13: Regional profile persists across reboot; BLE RX/TX is gated off in fault mode.
+#[test]
+fn kc12_kc13_region_persistence_and_ble_fault_gate() {
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    {
+        let mut r1 = rig_with(
+            "T3-S3",
+            NodeRole::Client,
+            RngMode::Good,
+            store.clone(),
+            false,
+        );
+        let mut sess = pair_companion(&mut r1, 0xC1);
+        let rep = companion_cmd(&mut r1, &mut sess, "region eu868_1");
+        assert!(rep.contains("EU868_G1"), "got: {rep}");
+    }
+    // Reboot on same store -> region must still be EU868_G1 (868.100 MHz / SF9)!
+    let r2 = rig_with("T3-S3", NodeRole::Client, RngMode::Good, store, false);
+    assert!(
+        r2.out().contains("freq=868100000"),
+        "persisted EU868_G1 frequency must survive reboot, got: {}",
+        r2.out()
+    );
+
+    // KC-13: faulted node refuses BLE RX/TX.
+    let bad_store = Rc::new(RefCell::new(StoreState::default()));
+    bad_store.borrow_mut().io_error_once_on_read = Some("identity.bin");
+    let mut fault_rig = rig_with("DONGLE", NodeRole::Client, RngMode::Good, bad_store, false);
+    assert!(fault_rig.app.is_fault_mode());
+    fault_rig.app.set_ble_only_mode();
+    fault_rig.app.on_ble_rx_frame(0, &[0x10; 48], -50);
+    let mut ble_out = [0u8; 255];
+    assert!(
+        fault_rig.app.pop_ble_tx_frame(&mut ble_out).is_none(),
+        "faulted node must emit zero BLE TX frames"
+    );
 }

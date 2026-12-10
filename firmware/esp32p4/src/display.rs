@@ -1120,6 +1120,19 @@ impl DisplaySink for Rm69a10Display<'_> {
             _ => "KESTREL // P4",
         };
         draw_text(fb, 40, 54, 3, page_title, HDR_WHITE, p.header);
+        if s.dev_mode {
+            draw_pill(
+                fb,
+                276,
+                44,
+                64,
+                44,
+                DARK_PALETTE.amber,
+                DARK_PALETTE.pill_fg,
+                2,
+                "DEV",
+            );
+        }
 
         // Right side of header: Local Geo-TZ clock (if anchored) + BLE status pill
         if let Some((hh, mm)) = s.geotz.local_hhmm {
@@ -1471,11 +1484,26 @@ impl DisplaySink for Rm69a10Display<'_> {
                 let _ = write!(r1, "906.875M SF{} BW250", s.sf);
                 draw_text(fb, 44, 226, 4, r1.as_str(), p.cyan, p.card);
                 let mut r2 = LineBuf::<34>::new();
-                let _ = write!(
-                    r2,
-                    "SYNC:0x{:04X} PWR:{}dBm RXGAIN:+3dB",
-                    s.sync_word, s.tx_power_dbm
-                );
+                if s.pa_gain_tenths_db > 0 {
+                    let out = s.tx_output_tenths_dbm;
+                    let sign = if out < 0 { "-" } else { "" };
+                    let abs = out.unsigned_abs();
+                    let _ = write!(
+                        r2,
+                        "SYNC:0x{:04X} OUT:{}{}.{}dBm(D{})",
+                        s.sync_word,
+                        sign,
+                        abs / 10,
+                        abs % 10,
+                        s.tx_power_dbm
+                    );
+                } else {
+                    let _ = write!(
+                        r2,
+                        "SYNC:0x{:04X} PWR:{}dBm RXGAIN:+3dB",
+                        s.sync_word, s.tx_power_dbm
+                    );
+                }
                 draw_text(fb, 44, 282, 2, r2.as_str(), p.text, p.card);
                 let mut r3 = LineBuf::<34>::new();
                 let _ = write!(

@@ -902,12 +902,15 @@ fn kc02_kc06_pending_responder_session_survives_300s_and_promotes() {
     pin(&mut a, &b_id);
     pin(&mut b, &a_id);
     let (sa1, sb1) = handshake(&a_id, &b_id, "kc02-old");
-    a.install_dm_session_at(*b_id.node_id(), sa1, 1_000).unwrap();
-    b.install_dm_session_at(*a_id.node_id(), sb1, 1_000).unwrap();
+    a.install_dm_session_at(*b_id.node_id(), sa1, 1_000)
+        .unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb1, 1_000)
+        .unwrap();
 
     // A re-handshakes; B installs the new session as pending while keeping old active.
     let (sa2, sb2) = handshake(&a_id, &b_id, "kc02-new");
-    a.install_dm_session_at(*b_id.node_id(), sa2, 2_000).unwrap();
+    a.install_dm_session_at(*b_id.node_id(), sa2, 2_000)
+        .unwrap();
     b.install_pending_dm_session(*a_id.node_id(), sb2, 2_000)
         .unwrap();
     assert!(b.has_pending_dm_session(a_id.node_id()));
@@ -962,7 +965,17 @@ fn kc04_ack_resets_route_failures_and_exhaustion_waits_for_attempt3_ack() {
     // Learn route via ACK from B relayed through R.
     let mut f = [0u8; 255];
     let n1 = a
-        .send_dm_directed(*b_id.node_id(), &text_cbor("m1"), 3, true, false, None, 2_000, false, &mut f)
+        .send_dm_directed(
+            *b_id.node_id(),
+            &text_cbor("m1"),
+            3,
+            true,
+            false,
+            None,
+            2_000,
+            false,
+            &mut f,
+        )
         .unwrap();
     let f1r = rx(&mut r, &f[..n1], 2_200);
     let d1 = rx(&mut b, &f1r.relay, 2_500);
@@ -972,7 +985,17 @@ fn kc04_ack_resets_route_failures_and_exhaustion_waits_for_attempt3_ack() {
 
     // DM 2 suffers 1 slow retry (attempt 2), then its ACK arrives -> route failure count MUST reset!
     let n2 = a
-        .send_dm_directed(*b_id.node_id(), &text_cbor("m2"), 3, true, false, None, 10_000, false, &mut f)
+        .send_dm_directed(
+            *b_id.node_id(),
+            &text_cbor("m2"),
+            3,
+            true,
+            false,
+            None,
+            10_000,
+            false,
+            &mut f,
+        )
         .unwrap();
     let mut rt = [0u8; 255];
     let r2 = a.poll_reliable_dm_retry(30_000, &mut rt).unwrap();
@@ -981,12 +1004,25 @@ fn kc04_ack_resets_route_failures_and_exhaustion_waits_for_attempt3_ack() {
     let f2r = rx(&mut r, &f[..n2], 30_500);
     let d2 = rx(&mut b, &f2r.relay, 31_000);
     let ar2 = rx(&mut r, &d2.ack, 31_500);
-    assert!(matches!(rx(&mut a, &ar2.relay, 32_000).event, RxEvent::AckVerified(_)));
+    assert!(matches!(
+        rx(&mut a, &ar2.relay, 32_000).event,
+        RxEvent::AckVerified(_)
+    ));
 
     // DM 3 suffers 1 slow retry: attempt 2 MUST still be directed (not fallback flood!),
     // and attempt 3's late ACK cancels exhaustion cleanly.
     let n3 = a
-        .send_dm_directed(*b_id.node_id(), &text_cbor("m3"), 3, true, false, None, 40_000, false, &mut f)
+        .send_dm_directed(
+            *b_id.node_id(),
+            &text_cbor("m3"),
+            3,
+            true,
+            false,
+            None,
+            40_000,
+            false,
+            &mut f,
+        )
         .unwrap();
     let r3_2 = a.poll_reliable_dm_retry(60_000, &mut rt).unwrap();
     assert_eq!(r3_2.attempt, 2);
@@ -1003,7 +1039,10 @@ fn kc04_ack_resets_route_failures_and_exhaustion_waits_for_attempt3_ack() {
     let f3r = rx(&mut r, &f[..n3], 97_000);
     let d3 = rx(&mut b, &f3r.relay, 98_000);
     let ar3 = rx(&mut r, &d3.ack, 99_000);
-    assert!(matches!(rx(&mut a, &ar3.relay, 100_000).event, RxEvent::AckVerified(_)));
+    assert!(matches!(
+        rx(&mut a, &ar3.relay, 100_000).event,
+        RxEvent::AckVerified(_)
+    ));
     assert_eq!(a.poll_reliable_dm_exhausted(200_000), None);
 }
 
@@ -1020,7 +1059,17 @@ fn kc07_ka37_relay_echo_and_hop_upgrade_invariants() {
 
     let mut f = [0u8; 255];
     let n = s
-        .send_dm_directed(*d_id.node_id(), &text_cbor("echo-test"), 3, true, false, None, 1_000, false, &mut f)
+        .send_dm_directed(
+            *d_id.node_id(),
+            &text_cbor("echo-test"),
+            3,
+            true,
+            false,
+            None,
+            1_000,
+            false,
+            &mut f,
+        )
         .unwrap();
     let at_r1 = rx(&mut r1, &f[..n], 1_100);
     assert!(!at_r1.relay.is_empty(), "R1 relays attempt 1");
@@ -1103,7 +1152,9 @@ fn kc05_skd_mid_chain_and_post_reboot_stay_synchronized() {
         RxEvent::SenderKeyInstalled { .. }
     ));
     // Message #6 decrypts immediately.
-    let n6 = a.send_group(0, &text_cbor("msg-6"), 3, false, &mut f).unwrap();
+    let n6 = a
+        .send_group(0, &text_cbor("msg-6"), 3, false, &mut f)
+        .unwrap();
     assert!(matches!(
         rx(&mut b, &f[..n6], 2_200).event,
         RxEvent::GroupDelivered { .. }
@@ -1112,15 +1163,18 @@ fn kc05_skd_mid_chain_and_post_reboot_stay_synchronized() {
     // Persist A & B, then reboot A to epoch 2!
     a.save_groups(&mut store_a).unwrap();
     b.save_groups(&mut store_b).unwrap();
-    let mut a2 = KestrelNode::<16, 8, 2>::new(make_id("kc05-a"), NodeRole::Client, 2, 1000).unwrap();
+    let mut a2 =
+        KestrelNode::<16, 8, 2>::new(make_id("kc05-a"), NodeRole::Client, 2, 1000).unwrap();
     pin(&mut a2, &b_id);
     a2.load_groups(&store_a).unwrap();
 
     // Part B: Even if A2 issues a fresh SKD BEFORE sending any epoch-2 group frame,
     // A2's chain was eagerly advanced to epoch 2 with matching epoch_root!
     let (sa2, sb2) = handshake(&a_id, &b_id, "kc05-2");
-    a2.install_dm_session_at(*b_id.node_id(), sa2, 5_000).unwrap();
-    b.install_dm_session_at(*a_id.node_id(), sb2, 5_000).unwrap();
+    a2.install_dm_session_at(*b_id.node_id(), sa2, 5_000)
+        .unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb2, 5_000)
+        .unwrap();
     let post_reboot_skd_len = a2
         .build_sender_key_dist_dm(0, *b_id.node_id(), 3, true, false, 5_100, &mut f)
         .unwrap();
@@ -1224,9 +1278,22 @@ fn kc01_stranger_handshakes_cannot_evict_live_unpinned_dm_session() {
     // Exchange 1 real DM so B marks A's unpinned session as actively used (`exchanged_dm = true`).
     let mut f = [0u8; 255];
     let n1 = a
-        .send_dm_directed(*b_id.node_id(), &text_cbor("live-1"), 3, true, false, None, 2_000, false, &mut f)
+        .send_dm_directed(
+            *b_id.node_id(),
+            &text_cbor("live-1"),
+            3,
+            true,
+            false,
+            None,
+            2_000,
+            false,
+            &mut f,
+        )
         .unwrap();
-    assert!(matches!(rx(&mut b, &f[..n1], 2_100).event, RxEvent::DmDelivered { .. }));
+    assert!(matches!(
+        rx(&mut b, &f[..n1], 2_100).event,
+        RxEvent::DmDelivered { .. }
+    ));
 
     // 10 throwaway strangers install unpinned sessions without exchanging DMs.
     for i in 0..10u32 {
@@ -1241,10 +1308,23 @@ fn kc01_stranger_handshakes_cannot_evict_live_unpinned_dm_session() {
         "live unpinned DM session must survive stranger handshake flood"
     );
     let n2 = a
-        .send_dm_directed(*b_id.node_id(), &text_cbor("live-2"), 3, true, false, None, 11_000, false, &mut f)
+        .send_dm_directed(
+            *b_id.node_id(),
+            &text_cbor("live-2"),
+            3,
+            true,
+            false,
+            None,
+            11_000,
+            false,
+            &mut f,
+        )
         .unwrap();
     assert!(
-        matches!(rx(&mut b, &f[..n2], 11_100).event, RxEvent::DmDelivered { .. }),
+        matches!(
+            rx(&mut b, &f[..n2], 11_100).event,
+            RxEvent::DmDelivered { .. }
+        ),
         "live unpinned peer's next DM must deliver after 10 stranger handshakes"
     );
 }
@@ -1272,7 +1352,17 @@ fn ka36_rewritten_ack_and_multihop_beacon_cannot_poison_next_hop() {
     // Send DM A -> R -> B, get ACK from B, tamper ACK with hop_limit:=hop_start and relay_id:=handle(B).
     let mut f = [0u8; 255];
     let n = a
-        .send_dm_directed(*b_id.node_id(), &text_cbor("probe"), 3, true, false, None, 2_000, false, &mut f)
+        .send_dm_directed(
+            *b_id.node_id(),
+            &text_cbor("probe"),
+            3,
+            true,
+            false,
+            None,
+            2_000,
+            false,
+            &mut f,
+        )
         .unwrap();
     let fr = rx(&mut r, &f[..n], 2_100);
     let bd = rx(&mut b, &fr.relay, 2_200);
@@ -1310,8 +1400,14 @@ fn ka25_sybil_beacon_burst_is_admission_and_relay_rate_limited() {
             relayed += 1;
         }
     }
-    assert!(admitted <= 8, "Sybil admission must be bounded (got {admitted})");
-    assert!(relayed <= 4, "first-seen Sybil beacon relay must be bounded (got {relayed})");
+    assert!(
+        admitted <= 8,
+        "Sybil admission must be bounded (got {admitted})"
+    );
+    assert!(
+        relayed <= 4,
+        "first-seen Sybil beacon relay must be bounded (got {relayed})"
+    );
 }
 
 /// KC-12: `set_duty_cycle_limit` preserves accumulated hourly TX airtime across region re-apply.
