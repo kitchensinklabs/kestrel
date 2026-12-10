@@ -342,6 +342,7 @@ impl<'d> Ssd1681Epaper<'d> {
             // 90 deg CCW when streaming into SSD1681 RAM so the physical screen is upright
             // while keeping `self.fb` (and `fb_snap`) upright:
             //   panel (px, py) <- logical (x = WIDTH - 1 - py, y = px)
+            const _: () = assert!(WIDTH == HEIGHT && WIDTH % 8 == 0);
             let mut row = [0u8; ROW_BYTES];
             self.dc.set_high();
             self.cs.set_low();
