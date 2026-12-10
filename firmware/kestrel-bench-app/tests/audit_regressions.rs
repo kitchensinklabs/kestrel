@@ -804,8 +804,9 @@ fn ka07_ka08_cad_backoff_defers_and_steady_beacons_are_1hop_10min() {
         "frame deferred by 2x CAD ChannelBusy must still transmit on retry"
     );
 
-    // Part B: After boot burst (1st hop_start=1 at ~1.5s, 2nd hop_start=0 at ~20s), steady-state
-    // beacons run every ~10 minutes with hop_start=0 (zero multi-hop relay storm!).
+    // Part B: After boot burst (1st hop_start=3 at ~1.5s for multi-hop discovery, 2nd hop_start=0
+    // at ~20s for 1-hop neighbor refresh), steady-state beacons run every ~10 minutes mostly at
+    // hop_start=0, with at most 1 low-rate 3-hop discovery heal per 30 min (<0.02% duty).
     let mut steady = rig("T3-S3", NodeRole::Client);
     steady.run(30_000);
     let _ = steady.take_tx();
@@ -823,15 +824,23 @@ fn ka07_ka08_cad_backoff_defers_and_steady_beacons_are_1hop_10min() {
         "expected 2..=4 steady beacons in 30 min (10-min cadence), got {}",
         steady_beacons.len()
     );
+    let mut multi_hop_count = 0usize;
     for f in &steady_beacons {
         let hop_start = f[7] & 0x07;
-        assert_eq!(
-            hop_start, 0,
-            "steady-state periodic beacons must be 1-hop (hop_start=0)"
+        assert!(
+            hop_start == 0 || hop_start == 3,
+            "steady-state periodic beacons must be 0-hop or low-rate 3-hop heal, got {hop_start}"
         );
+        if hop_start > 0 {
+            multi_hop_count += 1;
+        }
         let air = lora_airtime_ms(f.len(), 9, 250.0, 5, 16).unwrap();
         assert!(air < 500);
     }
+    assert!(
+        multi_hop_count <= 1,
+        "at most 1 multi-hop discovery beacon per 30 min"
+    );
 }
 
 /// KA-30, KA-39, KA-40: Companion pairing auto-rejects after 60 s timeout, unprovisioned

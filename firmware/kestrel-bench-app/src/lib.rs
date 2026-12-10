@@ -612,6 +612,13 @@ pub struct BenchApp<
     require_relayed: bool,
     next_beacon_ms: u64,
     boot_beacons_sent: u8,
+    periodic_beacons_sent: u32,
+    last_keystore_save_ms: u64,
+    keystore_saves_hour_start_ms: u64,
+    keystore_saves_this_hour: u8,
+    keystore_save_backoff_until_ms: u64,
+    keystore_save_fail_streak: u8,
+    last_skd_recip_peer: Option<([u8; 8], u64)>,
     led_activity_until_ms: u64,
     silicon_ver: [u8; 6],
     radio_ready: bool,
@@ -1126,6 +1133,13 @@ impl<
             require_relayed: false,
             next_beacon_ms: initial_beacon_ms,
             boot_beacons_sent: 0,
+            periodic_beacons_sent: 0,
+            last_keystore_save_ms: boot_ms,
+            keystore_saves_hour_start_ms: boot_ms,
+            keystore_saves_this_hour: 0,
+            keystore_save_backoff_until_ms: 0,
+            keystore_save_fail_streak: 0,
+            last_skd_recip_peer: None,
             led_activity_until_ms: boot_ms.saturating_add(400),
             silicon_ver,
             radio_ready,
@@ -1826,6 +1840,46 @@ impl<
         self.flush_display(now);
     }
 
+    /// Create a fresh private Mode A group directly on-device using hardware TRNG (`KA-02`).
+    ///
+    /// Returns `true` when a new Mode A group was generated, installed, allow-listed for our own
+    /// identity, and persisted to `groups.bin`.
+    pub fn create_local_mode_a_group(&mut self) -> bool {
+        if self.fault_mode.is_some() {
+            return false;
+        }
+        let mut gid = [0u8; 32];
+        let mut ck = [0u8; 32];
+        if self.rng.fill_bytes(&mut gid).is_err()
+            || self.rng.fill_bytes(&mut ck).is_err()
+            || is_degenerate_seed(&gid)
+            || is_degenerate_seed(&ck)
+        {
+            gid.zeroize();
+            ck.zeroize();
+            return false;
+        }
+        let Ok(mut grp) = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None) else {
+            gid.zeroize();
+            ck.zeroize();
+            return false;
+        };
+        let own_id = *self.node.identity().node_id();
+        let _ = grp.allow_member(own_id);
+        let ok = grp.set_sender_chain_for_epoch(own_id, self.node.epoch(), ck).is_ok()
+            && self.node.install_group(grp).is_ok();
+        gid.zeroize();
+        ck.zeroize();
+        if ok {
+            if self.storage_ok {
+                let _ = self.node.save_groups(&mut self.storage);
+            }
+            self.set_headline("GROUP CREATED");
+            self.display_dirty = true;
+        }
+        ok
+    }
+
     /// Initiate a `Noise_IK` handshake to the currently selected peer (if any).
     pub fn initiate_selected_dm(&mut self) {
         let now = self.clock.now_ms();
@@ -1952,9 +2006,10 @@ impl<
         };
         self.led.set(led_on);
 
-        // Periodic timer-driven Ed25519 discovery beacon (`KA-08`, RFC-0004 §2.5):
-        // 2-beacon boot burst (`hop_start=1` at +1.5s, `hop_start=0` at +20s), then steady-state
-        // 10-minute randomized 1-hop (`hop_start=0`, zero relay flooding) interval.
+        // Periodic timer-driven Ed25519 discovery beacon (`KA-08`, `KC-08`, RFC-0004 §2.5):
+        // Boot burst: #0 at `hop_start=3` (+1.5s, multi-hop join discovery), #1 at `hop_start=0`
+        // (+20s, 1-hop neighbor refresh for KA-36). Steady state: 10-minute randomized `hop_start=0`
+        // with one low-rate `hop_start=3` discovery heal every 3rd period (~30 min, <0.02% duty).
         if self.fault_mode.is_none()
             && (self.radio_ready || (self.ble_only && self.piconet.connected_count() > 0))
             && now >= self.next_beacon_ms
@@ -1968,12 +2023,18 @@ impl<
             };
             let (hop_start, next_interval) = if self.boot_beacons_sent == 0 {
                 self.boot_beacons_sent = 1;
-                (1u8, BOOT_BURST_BEACON_INTERVAL_MS + u64::from(rval % 4_000))
+                (3u8, BOOT_BURST_BEACON_INTERVAL_MS + u64::from(rval % 4_000))
             } else if self.boot_beacons_sent == 1 {
                 self.boot_beacons_sent = 2;
                 (0u8, PERIODIC_BEACON_INTERVAL_MS + u64::from(rval % 60_000))
             } else {
-                (0u8, PERIODIC_BEACON_INTERVAL_MS + u64::from(rval % 60_000))
+                let hops = if self.periodic_beacons_sent % 3 == 2 {
+                    3u8
+                } else {
+                    0u8
+                };
+                self.periodic_beacons_sent = self.periodic_beacons_sent.wrapping_add(1);
+                (hops, PERIODIC_BEACON_INTERVAL_MS + u64::from(rval % 60_000))
             };
             self.next_beacon_ms = now.saturating_add(next_interval);
             self.queue_beacon_hops(now, hop_start);
@@ -2114,6 +2175,36 @@ impl<
                     let backoff = 5_000u64.saturating_mul(1u64 << shift);
                     self.groups_save_fail_streak = self.groups_save_fail_streak.saturating_add(1);
                     self.groups_save_backoff_until_ms = now.saturating_add(backoff);
+                }
+            }
+        }
+
+        // 2d. Debounced protected-peer `peers.bin` persistence (`KC-09` without breaking `KA-23`):
+        // Only runs when a pinned, allowlisted Mode A member, or DM peer key was newly learned.
+        if self.storage_ok
+            && self.fault_mode.is_none()
+            && self.node.keystore_needs_persist()
+            && now >= self.keystore_save_backoff_until_ms
+        {
+            if now.saturating_sub(self.keystore_saves_hour_start_ms) >= 3_600_000 {
+                self.keystore_saves_hour_start_ms = now;
+                self.keystore_saves_this_hour = 0;
+            }
+            if self.keystore_saves_this_hour < 4
+                && now.saturating_sub(self.last_keystore_save_ms) >= 2_000
+            {
+                if self.node.save_keystore(&mut self.storage).is_ok() {
+                    self.node.clear_keystore_dirty();
+                    self.last_keystore_save_ms = now;
+                    self.keystore_save_fail_streak = 0;
+                    self.keystore_saves_this_hour =
+                        self.keystore_saves_this_hour.saturating_add(1);
+                } else {
+                    let shift = u32::from(self.keystore_save_fail_streak.min(6));
+                    let backoff = 5_000u64.saturating_mul(1u64 << shift);
+                    self.keystore_save_fail_streak =
+                        self.keystore_save_fail_streak.saturating_add(1);
+                    self.keystore_save_backoff_until_ms = now.saturating_add(backoff);
                 }
             }
         }
@@ -2828,13 +2919,11 @@ impl<
                     {
                         let _ = writeln!(
                             ConsoleWriter(&mut self.console),
-                            "[KESTREL DM_RX] transport={} from={} hops={} rssi={} snr={:.2} bytes={}",
+                            "[KESTREL DM_RX] transport={} hops={} rssi={} snr={:.2}",
                             if via_ble { "BLE" } else { "LORA" },
-                            src_str,
                             hops_taken,
                             rssi_dbm,
-                            snr_db,
-                            text.len()
+                            snr_db
                         );
                     }
                     self.emit_json_chat_event(
@@ -2887,12 +2976,38 @@ impl<
                 // KC-16: Persist updated SKD through debounced/capped `groups_dirty` path in `poll()`
                 // instead of forcing an immediate flash sector erase per SKD frame.
                 self.node.mark_groups_dirty();
+                // KA-02: Reciprocate our own SKD once per 60 s per peer so out-of-order `group_add`
+                // heals automatically without manual `skd` commands.
+                let should_recip = match self.last_skd_recip_peer {
+                    Some((pid, ts)) if pid == src_id && now.saturating_sub(ts) < 60_000 => false,
+                    _ => true,
+                };
+                if should_recip && self.node.has_dm_session(&src_id) {
+                    self.last_skd_recip_peer = Some((src_id, now));
+                    let _ = self.send_skd_for_group(
+                        group_idx,
+                        src_id,
+                        now.saturating_add(1_100),
+                        via_ble,
+                    );
+                }
                 self.set_headline("SENDER KEY RX");
                 self.set_last_msg(src_str);
+                #[cfg(feature = "debug-plaintext-cli")]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL SKD_RX] from={} grp={} sender_epoch={} hops={} rssi={} snr={:.2}",
                     src_str,
+                    group_idx,
+                    sender_epoch,
+                    hops_taken,
+                    rssi_dbm,
+                    snr_db
+                );
+                #[cfg(not(feature = "debug-plaintext-cli"))]
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL SKD_RX] grp={} sender_epoch={} hops={} rssi={} snr={:.2}",
                     group_idx,
                     sender_epoch,
                     hops_taken,
@@ -2963,15 +3078,13 @@ impl<
                     {
                         let _ = writeln!(
                             ConsoleWriter(&mut self.console),
-                            "[KESTREL GROUP_RX] transport={} from={} grp={} mode={} hops={} rssi={} snr={:.2} bytes={}",
+                            "[KESTREL GROUP_RX] transport={} grp={} mode={} hops={} rssi={} snr={:.2}",
                             if via_ble { "BLE" } else { "LORA" },
-                            src_str,
                             group_idx,
                             if individually_signed { "A-Ed25519" } else { "B-Sym" },
                             hops_taken,
                             rssi_dbm,
-                            snr_db,
-                            text.len()
+                            snr_db
                         );
                     }
                     self.emit_json_chat_event(
@@ -3415,8 +3528,7 @@ impl<
             #[cfg(not(feature = "debug-plaintext-cli"))]
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
-                "[KESTREL DM_ESTABLISHED] peer={} role=responder hops={} rssi={} snr={:.2}",
-                src_str,
+                "[KESTREL DM_ESTABLISHED] role=responder hops={} rssi={} snr={:.2}",
                 hops_taken,
                 rssi_dbm,
                 snr_db
@@ -3493,8 +3605,7 @@ impl<
                     #[cfg(not(feature = "debug-plaintext-cli"))]
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
-                        "[KESTREL DM_ESTABLISHED] peer={} role=initiator hops={} rssi={} snr={:.2}",
-                        src_str,
+                        "[KESTREL DM_ESTABLISHED] role=initiator hops={} rssi={} snr={:.2}",
                         hops_taken,
                         rssi_dbm,
                         snr_db

@@ -1207,3 +1207,109 @@ fn ka22_ka26_kc18_mode_b_persists_replay_and_reserved_tx_ceiling() {
         "Mode B epoch reset must fail closed against reserved-ahead TX ceiling"
     );
 }
+
+/// KC-01 / KA-12: Throwaway stranger handshakes cannot evict a live unpinned DM session that has
+/// exchanged real DM traffic.
+#[test]
+fn kc01_stranger_handshakes_cannot_evict_live_unpinned_dm_session() {
+    let a_id = make_id("kc01-a");
+    let b_id = make_id("kc01-b");
+    let mut a = mk_node("kc01-a", NodeRole::Client);
+    let mut b = mk_node("kc01-b", NodeRole::Client);
+    // Unpinned peers (default device state).
+    let (sa, sb) = handshake(&a_id, &b_id, "kc01-live");
+    a.install_dm_session_at(*b_id.node_id(), sa, 1_000).unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb, 1_000).unwrap();
+
+    // Exchange 1 real DM so B marks A's unpinned session as actively used (`exchanged_dm = true`).
+    let mut f = [0u8; 255];
+    let n1 = a
+        .send_dm_directed(*b_id.node_id(), &text_cbor("live-1"), 3, true, false, None, 2_000, false, &mut f)
+        .unwrap();
+    assert!(matches!(rx(&mut b, &f[..n1], 2_100).event, RxEvent::DmDelivered { .. }));
+
+    // 10 throwaway strangers install unpinned sessions without exchanging DMs.
+    for i in 0..10u32 {
+        let s_id = make_id(&format!("kc01-stranger-{i}"));
+        let (_, s_resp) = handshake(&s_id, &b_id, &format!("kc01-s-{i}"));
+        let _ = b.install_dm_session_at(*s_id.node_id(), s_resp, 3_000 + u64::from(i) * 500);
+    }
+
+    // A's live unpinned session MUST STILL BE ALIVE at B!
+    assert!(
+        b.has_dm_session(a_id.node_id()),
+        "live unpinned DM session must survive stranger handshake flood"
+    );
+    let n2 = a
+        .send_dm_directed(*b_id.node_id(), &text_cbor("live-2"), 3, true, false, None, 11_000, false, &mut f)
+        .unwrap();
+    assert!(
+        matches!(rx(&mut b, &f[..n2], 11_100).event, RxEvent::DmDelivered { .. }),
+        "live unpinned peer's next DM must deliver after 10 stranger handshakes"
+    );
+}
+
+/// KA-36: Rewriting `hop_limit := hop_start` and `relay_id := handle(B)` on a relayed ACK, OR
+/// rewriting `hop_limit := hop_start` on a relayed multi-hop beacon, cannot poison `NextHopTable`.
+#[test]
+fn ka36_rewritten_ack_and_multihop_beacon_cannot_poison_next_hop() {
+    let a_id = make_id("ka36r-a");
+    let b_id = make_id("ka36r-b");
+    let mut a = mk_node("ka36r-a", NodeRole::Client);
+    let mut b = mk_node("ka36r-b", NodeRole::Client);
+    let mut r = mk_node("ka36r-r", NodeRole::Client);
+    pin(&mut a, &b_id);
+    pin(&mut b, &a_id);
+    let (sa, sb) = handshake(&a_id, &b_id, "ka36r");
+    a.install_dm_session_at(*b_id.node_id(), sa, 1_000).unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb, 1_000).unwrap();
+
+    // Attacker takes a multi-hop beacon from B (`hop_start=3`), forges `hop_limit=3`, feeds to A.
+    let mut bbuf = [0u8; 255];
+    let bn = b.send_beacon(&[], 3, false, &mut bbuf).unwrap();
+    let _ = rx(&mut a, &bbuf[..bn], 1_500);
+
+    // Send DM A -> R -> B, get ACK from B, tamper ACK with hop_limit:=hop_start and relay_id:=handle(B).
+    let mut f = [0u8; 255];
+    let n = a
+        .send_dm_directed(*b_id.node_id(), &text_cbor("probe"), 3, true, false, None, 2_000, false, &mut f)
+        .unwrap();
+    let fr = rx(&mut r, &f[..n], 2_100);
+    let bd = rx(&mut b, &fr.relay, 2_200);
+    let mut tampered_ack = bd.ack.clone();
+    let hop_start = tampered_ack[7] & 0x07;
+    tampered_ack[0] = (tampered_ack[0] & 0xF0) | hop_start;
+    let b_handle = node_handle(b_id.node_id());
+    tampered_ack[4..6].copy_from_slice(&b_handle.to_le_bytes());
+
+    let at_a = rx(&mut a, &tampered_ack, 2_300);
+    assert!(matches!(at_a.event, RxEvent::AckVerified(_)));
+    assert_eq!(
+        a.next_hop_for(*b_id.node_id(), 2_400),
+        None,
+        "rewritten ACK with hop_limit=hop_start and relay_id=handle(B) must NEVER poison next_hop"
+    );
+}
+
+/// KA-25: Burst of 60 brand-new Sybil beacons in 6 s is strictly bounded in both keystore
+/// admission (<= 8) and onward relaying (<= 4).
+#[test]
+fn ka25_sybil_beacon_burst_is_admission_and_relay_rate_limited() {
+    let mut victim = mk_node("ka25r-v", NodeRole::Client);
+    let mut admitted = 0usize;
+    let mut relayed = 0usize;
+    let mut f = [0u8; 255];
+    for i in 0..60u32 {
+        let mut sybil = mk_node(&format!("ka25r-syb-{i}"), NodeRole::Client);
+        let n = sybil.send_beacon(&[], 3, false, &mut f).unwrap();
+        let rep = rx(&mut victim, &f[..n], 1_000 + u64::from(i) * 100);
+        if matches!(rep.event, RxEvent::BeaconAccepted { .. }) {
+            admitted += 1;
+        }
+        if !rep.relay.is_empty() {
+            relayed += 1;
+        }
+    }
+    assert!(admitted <= 8, "Sybil admission must be bounded (got {admitted})");
+    assert!(relayed <= 4, "first-seen Sybil beacon relay must be bounded (got {relayed})");
+}
