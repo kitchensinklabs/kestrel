@@ -48,6 +48,7 @@ fn main() {
 
     let commit = std::env::var("KESTREL_BUILD_COMMIT")
         .ok()
+        .map(|s| s.trim().chars().take(16).collect::<String>())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
             let short = git_stdout(&["rev-parse", "--short=7", "HEAD"])

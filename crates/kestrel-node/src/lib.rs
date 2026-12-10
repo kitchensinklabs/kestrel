@@ -16,7 +16,10 @@ use kestrel_core::crypto::{
     verify_beacon, verify_link_probe, CryptoError, KeyStore, KeyStoreError, NodeIdentity,
     BLE_FIRST_RELAY_MARK_TTL_SECS,
 };
-use kestrel_core::group::{GroupChannel, GroupMode, SenderKeyDist, MAX_SENDER_KEY_DIST_CBOR_LEN};
+use kestrel_core::group::{
+    GroupChannel, GroupMode, SenderKeyDist, SenderKeyReq, MAX_SENDER_KEY_DIST_CBOR_LEN,
+    MAX_SENDER_KEY_REQ_CBOR_LEN,
+};
 use kestrel_core::noise::{DmSession, PendingDmSession, VerifiedAck, SKIPPED_KEY_TTL_MS};
 use kestrel_core::replay::{ReplayVerdict, ReplayWindow};
 use kestrel_core::routing::{
@@ -125,6 +128,14 @@ pub enum RxEvent {
         /// Sender boot epoch carried in the SKD.
         sender_epoch: u16,
     },
+    /// Mode A `SenderKeyReq` (`app_port = 3`, DM-only) received from an authorized group member
+    /// requesting our current sender chain key (`KC-98`, `KA-10`).
+    SenderKeyRequested {
+        /// Matching group slot index.
+        group_idx: usize,
+        /// Authorized member `NodeId` requesting our current sender key.
+        src_id: [u8; 8],
+    },
     /// Decrypted & replay-verified `GROUP_DATA`.
     GroupDelivered {
         /// Group slot index.
@@ -212,6 +223,10 @@ pub struct RxReport {
     pub relay_window: Option<SlotWindow>,
     /// True iff bridge uplink is enabled AND immutable `ok_to_bridge == 1`.
     pub bridge_uplink_allowed: bool,
+    /// Set to `Some((group_idx, src_id))` when an Ed25519-authenticated Mode A `GROUP_DATA` frame
+    /// from an allow-listed, non-revoked member could not be decrypted because its sender chain
+    /// is missing or out of sync (`KC-98`, `KA-10`), while still relaying as `OpaqueTransit` (`KA-03`).
+    pub group_key_sync_needed: Option<(usize, [u8; 8])>,
 }
 
 #[derive(Clone, Copy)]
@@ -338,6 +353,13 @@ impl RecentAckEntry {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DmTrafficKind {
+    User,
+    ControlSkd,
+    RecoverySkdReply,
+}
+
 struct SessionSlot {
     peer_id: [u8; 8],
     active: DmSession,
@@ -346,8 +368,12 @@ struct SessionSlot {
     pending: Option<(PendingDmSession, u64)>,
     created_ms: u64,
     last_activity_ms: u64,
+    /// Timestamp of the most recent non-SKD user DM sent or received on a locally-engaged
+    /// session (`KC-01`, `KC-97`). Protected for 10 min against group-member and background
+    /// recovery handshakes.
+    user_dm_activity_ms: u64,
     /// `true` only when the local node initiated the handshake, sent an outbound DM, or
-    /// allow-listed this peer in a shared group (`KC-44`).
+    /// owner-authorized this peer in a shared group (`KC-44`, `KC-97`).
     local_engaged: bool,
     exchanged_dm: bool,
     /// Peer's authenticated wire epoch from its most recent handshake (`KC-06`).
@@ -477,7 +503,14 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             security_counters: SecurityCounters::default(),
         }
     }
+}
 
+// Compile-time KA-51 / KC-19 compact-MCU RAM ceiling enforced on EVERY target (host + ARM/Xtensa/RISC-V).
+const _: () = assert!(core::mem::size_of::<KestrelNode<16, 8, 2>>() <= 32 * 1024);
+
+impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
+    KestrelNode<MAX_PEERS, MAX_SESSIONS, MAX_GROUPS>
+{
     /// Return immutable security and reliability telemetry counters (`KA-53`).
     #[must_use]
     pub const fn security_counters(&self) -> &SecurityCounters {
@@ -598,6 +631,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                             st.active = pend.to_dm_session();
                             st.created_ms = pts;
                             st.last_activity_ms = pts;
+                            st.user_dm_activity_ms = 0;
                             st.exchanged_dm = false;
                             st.unacked_failures = 0;
                             st.decrypt_failures = 0;
@@ -643,6 +677,42 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         }
         let airtime = self.estimate_airtime_ms(frame_len);
         self.duty_cycle.can_transmit(airtime, is_local)
+    }
+
+    /// Check whether a background SKD recovery frame fits within BOTH recovery's own rolling 50%
+    /// duty sub-budget AND the node's overall hourly duty budget.
+    #[must_use]
+    /// Check whether a background recovery frame (`SKD_REQ` or recovery `DM_HS_MSG1`) fits
+    /// within recovery's dedicated rolling `<= 50%` sub-budget AND overall `<= 90%` (preserving
+    /// `>= 10%` reserve for owner texts/beacons).
+    pub fn can_transmit_recovery_airtime(&self, frame_len: usize) -> bool {
+        let airtime = self.estimate_airtime_ms(frame_len);
+        self.duty_cycle.can_transmit_recovery(airtime, 50)
+    }
+
+    /// Check whether a `SenderKeyReq` reply (or its reliable retry) fits within responder
+    /// replies' `<= 35%` sub-cap, total recovery `<= 50%`, AND overall `<= 75%` (leaving
+    /// `>= 15%` own-recovery headroom up to `90%` against relays + replies and `>= 10%`
+    /// headroom for `TxClass::Local`).
+    #[must_use]
+    pub fn can_transmit_recovery_reply_airtime(&self, frame_len: usize) -> bool {
+        let airtime = self.estimate_airtime_ms(frame_len);
+        self.duty_cycle.can_transmit_recovery_reply(airtime, 35, 50)
+    }
+
+    /// Estimated LoRa airtime (ms) for a frame of `frame_len` bytes under the active modem config.
+    #[must_use]
+    pub fn lora_airtime_ms(&self, frame_len: usize) -> u32 {
+        self.estimate_airtime_ms(frame_len)
+    }
+
+    /// Per-requester sliding 3,600 s `SenderKeyReq` reply airtime cap (`1/3` of the `35%` reply
+    /// sub-cap = `4,200 ms` on EU 1%) — first-time reliable replies may cross once by at most one
+    /// in-flight copy (`<= cap + 1 frame`, `4,265 ms` on EU 1%) so honest two-group and post-outage
+    /// recovery stay unstranded while bounding any single insider across groups.
+    #[must_use]
+    pub fn recovery_reply_peer_cap_ms(&self) -> u32 {
+        ((u64::from(self.duty_cycle.max_hourly_ms()) * 35 / 100) / 3) as u32
     }
 
     /// Record completed RF TX airtime for a frame of `frame_len` bytes (`KA-01`, `KA-41`).
@@ -836,6 +906,32 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         (raw.len(), csma_rebroadcast_window(self.role, 0.0))
     }
 
+    /// Record completed RF TX airtime for an own recovery frame (`SKD_REQ` or recovery handshake)
+    /// in recovery's dedicated rolling hourly counter.
+    pub fn record_recovery_tx_airtime(&mut self, frame_len: usize) {
+        let airtime = self.estimate_airtime_ms(frame_len);
+        self.duty_cycle.record_recovery_tx(airtime);
+    }
+
+    /// Record completed RF TX airtime for a `SenderKeyReq` reply (or its reliable retry) in both
+    /// the reply sub-counter (`<= 35%`) and total recovery counter (`<= 50%`).
+    pub fn record_recovery_reply_tx_airtime(&mut self, frame_len: usize) {
+        let airtime = self.estimate_airtime_ms(frame_len);
+        self.duty_cycle.record_recovery_reply_tx(airtime);
+    }
+
+    /// Current rolling 60-minute `SenderKeyReq` reply airtime (ms).
+    #[must_use]
+    pub fn recovery_reply_tx_airtime_ms(&self) -> u32 {
+        self.duty_cycle.recovery_reply_tx_ms()
+    }
+
+    /// Return recovery's own rolling 60-minute TX airtime in milliseconds.
+    #[must_use]
+    pub fn recovery_tx_airtime_ms(&self) -> u32 {
+        self.duty_cycle.recovery_tx_ms()
+    }
+
     /// Configure active LoRa modem parameters for accurate regional duty-cycle airtime (`KST-15`).
     pub fn set_lora_airtime_params(&mut self, params: LoRaAirtimeParams) {
         self.airtime_params = params;
@@ -861,6 +957,45 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         self.lora_tx_enabled
     }
 
+    /// Authorize (or re-authorize) `peer_id` as a member of `group_idx` (`KA-33`, `KC-100`).
+    ///
+    /// Clears any prior revocation tombstone for `(group_idx, peer_id)` and clears stale
+    /// SKD watermarks when no sender chain is installed so a removed-then-re-added member can
+    /// immediately redistribute its current sender key and be read again.
+    pub fn allow_group_member(
+        &mut self,
+        group_idx: usize,
+        peer_id: [u8; 8],
+    ) -> Result<(), NodeError> {
+        const {
+            assert!(MAX_GROUPS <= (u8::MAX as usize) + 1);
+        }
+        let has_chain = {
+            let grp = self
+                .groups
+                .get_mut(group_idx)
+                .and_then(Option::as_mut)
+                .ok_or(NodeError::NotFound)?;
+            grp.allow_member(peer_id).map_err(NodeError::Crypto)?;
+            grp.has_sender_chain(peer_id)
+        };
+        let g_u8 = group_idx.min(usize::from(u8::MAX)) as u8;
+        for slot in &mut self.revoked_group_members {
+            if *slot == Some((g_u8, peer_id)) {
+                *slot = None;
+            }
+        }
+        if !has_chain {
+            for w in &mut self.skd_watermarks {
+                if w.used && w.group_idx == group_idx && w.peer_id == peer_id {
+                    w.used = false;
+                }
+            }
+        }
+        self.groups_dirty = true;
+        Ok(())
+    }
+
     /// Explicitly revoke a member from `group_idx` so its allowlist entry and sender chain are
     /// immediately removed and future `SenderKeyDist` DMs cannot re-inject sender chains (`KST-14`, `KA-33`).
     pub fn revoke_group_member(
@@ -868,8 +1003,17 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         group_idx: usize,
         peer_id: [u8; 8],
     ) -> Result<(), NodeError> {
+        const {
+            assert!(MAX_GROUPS <= (u8::MAX as usize) + 1);
+        }
         if let Some(Some(grp)) = self.groups.get_mut(group_idx) {
             grp.revoke_member(peer_id);
+            self.groups_dirty = true;
+        }
+        for w in &mut self.skd_watermarks {
+            if w.used && w.group_idx == group_idx && w.peer_id == peer_id {
+                w.used = false;
+            }
         }
         let Ok(g_u8) = u8::try_from(group_idx) else {
             return Err(NodeError::TableFull);
@@ -880,6 +1024,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         for slot in &mut self.revoked_group_members {
             if slot.is_none() {
                 *slot = Some((g_u8, peer_id));
+                self.groups_dirty = true;
                 return Ok(());
             }
         }
@@ -1681,6 +1826,12 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         self.reliable_dm.pending_count()
     }
 
+    /// Returns `true` when at least one unacknowledged reliable DM for `peer_id` is in flight.
+    #[must_use]
+    pub fn has_pending_reliable_dm_for(&self, peer_id: &[u8; 8]) -> bool {
+        self.reliable_dm.has_pending_for(peer_id)
+    }
+
     /// Poll for a due reliable DM retry (`RFC-0004 §2.3`), automatically clearing `NextHopTable`
     /// and setting `TRANSIT_FALLBACK_FLOOD` after 2 directed failures.
     pub fn poll_reliable_dm_retry(
@@ -1703,6 +1854,20 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         now_ms: u64,
     ) -> Option<([u8; 8], bool)> {
         self.reliable_dm.poll_exhausted_with_transport(now_ms)
+    }
+
+    /// Poll for any exhausted reliable DM slot, returning `(peer_id, via_ble, is_recovery_reply)`.
+    pub fn poll_reliable_dm_exhausted_detailed(
+        &mut self,
+        now_ms: u64,
+    ) -> Option<([u8; 8], bool, bool)> {
+        self.reliable_dm.poll_exhausted_detailed(now_ms)
+    }
+
+    /// Quietly cancel any pending reliable `SenderKeyReq` reply slot for `peer_id` when local
+    /// reply airtime limits refuse its retry (prevents false `unacked_reply` marking).
+    pub fn cancel_reliable_recovery_reply(&mut self, peer_id: &[u8; 8]) {
+        self.reliable_dm.cancel_recovery_reply_for(peer_id);
     }
 
     /// Check the persisted per-peer replay table for an authenticated handshake `(epoch, seq)` (`KA-11`).
@@ -1784,20 +1949,44 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
 
     /// Install an established `DmSession` at timestamp `now_ms`, protecting pinned peers and
     /// locally-engaged sessions while preventing unsolicited stranger lockouts (`KA-12`, `KC-01`,
-    /// `KC-44`, `KC-49`).
-    #[allow(clippy::too_many_lines)]
+    /// `KC-44`, `KC-49`, `KC-97`).
     pub fn install_dm_session_at(
         &mut self,
         peer_id: [u8; 8],
         session: DmSession,
         now_ms: u64,
     ) -> Result<(), NodeError> {
-        let in_group = self
+        self.install_dm_session_inner(peer_id, session, now_ms, true)
+    }
+
+    /// Install an established `DmSession` resulting from an automated background sender-key
+    /// recovery handshake (`KC-98`). Unlike a manual owner-initiated DM (`KC-80`), a recovery
+    /// handshake may only recycle idle owner-added group slots without active user DMs and MUST
+    /// NEVER evict recently-active non-group owner private chats (`KC-01`).
+    pub fn install_recovery_dm_session_at(
+        &mut self,
+        peer_id: [u8; 8],
+        session: DmSession,
+        now_ms: u64,
+    ) -> Result<(), NodeError> {
+        self.install_dm_session_inner(peer_id, session, now_ms, false)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn install_dm_session_inner(
+        &mut self,
+        peer_id: [u8; 8],
+        session: DmSession,
+        now_ms: u64,
+        allow_owner_evict: bool,
+    ) -> Result<(), NodeError> {
+        let in_owner_group = self
             .groups
             .iter()
             .flatten()
-            .any(|g| g.is_member_allowed(peer_id));
-        let engaged = session.is_initiator() || in_group;
+            .any(|g| g.is_member_owner_added(peer_id));
+        let is_owner_initiated = session.is_initiator() && allow_owner_evict;
+        let engaged = is_owner_initiated || in_owner_group;
 
         for slot in &mut self.sessions {
             if let Some(st) = slot.as_mut() {
@@ -1834,6 +2023,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                         pending: None,
                         created_ms: now_ms,
                         last_activity_ms: now_ms,
+                        user_dm_activity_ms: 0,
                         local_engaged: engaged,
                         exchanged_dm: false,
                         peer_hs_epoch: 0,
@@ -1847,7 +2037,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             }
         }
 
-        // KC-01 / KA-12 / KC-44 / KC-49: Three-tier unpinned eviction policy:
+        // KC-01 / KA-12 / KC-44 / KC-49 / KC-80 / KC-97: Three-tier unpinned eviction policy:
         // - Tier 1: Unsolicited handshake-only strangers (`!local_engaged && !exchanged_dm`).
         //   When the oldest Tier 1 slot is still within `NEW_SESSION_GRACE_MS` (2 min), evict the
         //   newest Tier 1 slot so a sudden flood of stranger handshakes churns in the tail slot
@@ -1855,12 +2045,22 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         // - Tier 2: Unsolicited inbound-only sessions (`!local_engaged && exchanged_dm`) — ALWAYS
         //   evictable (oldest `last_activity_ms`), preventing 6 chatty strangers from ever locking
         //   out honest unpinned newcomers (`KC-44`).
-        // - Tier 3: Locally-engaged sessions (`local_engaged`), protected for 10 min after last
-        //   activity (unless displaced by a pinned newcomer).
+        // - Tier 3: Locally-engaged sessions (`local_engaged`), protected for 10 min against
+        //   unsolicited strangers and auto-enrolled `bench-dev` peers (`!in_owner_group`).
+        //   * Pinned peers and manual owner-initiated DMs (`KC-80`) may evict any idle slot
+        //     (preferring idle group-only slots first).
+        //   * Owner-added group members (`KC-97`) and background recovery handshakes (`KC-98`)
+        //     may ONLY evict `tier3_recent_grp_idle` — idle slots belonging to another owner-added
+        //     group member with no recent user text DM — NEVER recently-active non-group owner
+        //     private chats or active user-DM conversations!
+        let allow_recent_tier3_evict = is_pinned || is_owner_initiated || in_owner_group;
         let mut tier1_oldest: Option<(usize, u64)> = None;
         let mut tier1_newest: Option<(usize, u64)> = None;
         let mut tier2_oldest: Option<(usize, u64)> = None;
-        let mut tier3_oldest: Option<(usize, u64)> = None;
+        let mut tier3_expired_oldest: Option<(usize, u64)> = None;
+        let mut tier3_recent_grp_idle: Option<(usize, u64)> = None;
+        let mut tier3_recent_idle: Option<(usize, u64)> = None;
+        let mut tier3_recent_any: Option<(usize, u64)> = None;
         for (i, slot) in self.sessions.iter().enumerate() {
             if let Some(st) = slot {
                 let st_pinned = self.keystore.get(&st.peer_id).is_some_and(|r| r.pinned);
@@ -1882,10 +2082,35 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                     let recently_active = st.last_activity_ms > 0
                         && now_ms.saturating_sub(st.last_activity_ms)
                             < RECENT_UNPINNED_SESSION_PROTECT_MS;
-                    if (is_pinned || !recently_active)
-                        && tier3_oldest.is_none_or(|(_, ts)| st.last_activity_ms <= ts)
-                    {
-                        tier3_oldest = Some((i, st.last_activity_ms));
+                    if !recently_active {
+                        if tier3_expired_oldest.is_none_or(|(_, ts)| st.last_activity_ms <= ts) {
+                            tier3_expired_oldest = Some((i, st.last_activity_ms));
+                        }
+                    } else if allow_recent_tier3_evict {
+                        let idle = !self.reliable_dm.has_pending_for(&st.peer_id);
+                        if idle {
+                            let st_in_owner_group = self
+                                .groups
+                                .iter()
+                                .flatten()
+                                .any(|g| g.is_member_owner_added(st.peer_id));
+                            let user_dm_protected = st.user_dm_activity_ms > 0
+                                && now_ms.saturating_sub(st.user_dm_activity_ms)
+                                    < RECENT_UNPINNED_SESSION_PROTECT_MS;
+                            if st_in_owner_group
+                                && !user_dm_protected
+                                && tier3_recent_grp_idle
+                                    .is_none_or(|(_, ts)| st.last_activity_ms <= ts)
+                            {
+                                tier3_recent_grp_idle = Some((i, st.last_activity_ms));
+                            }
+                            if tier3_recent_idle.is_none_or(|(_, ts)| st.last_activity_ms <= ts) {
+                                tier3_recent_idle = Some((i, st.last_activity_ms));
+                            }
+                        }
+                        if tier3_recent_any.is_none_or(|(_, ts)| st.last_activity_ms <= ts) {
+                            tier3_recent_any = Some((i, st.last_activity_ms));
+                        }
                     }
                 }
             }
@@ -1898,9 +2123,22 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             }
             _ => None,
         };
+        // Recovery handshakes (`allow_owner_evict == false`) — even to a pinned group member —
+        // may ONLY recycle idle group-only slots (`tier3_recent_grp_idle`) and MUST NEVER evict
+        // an active owner chat (`KC-01`, `KC-98`).
+        let tier3_recent_victim = if (is_pinned && allow_owner_evict) || is_owner_initiated {
+            tier3_recent_grp_idle
+                .or(tier3_recent_idle)
+                .or(tier3_recent_any)
+        } else if in_owner_group || is_pinned {
+            tier3_recent_grp_idle
+        } else {
+            None
+        };
         let victim_idx = tier1_victim
             .or_else(|| tier2_oldest.map(|(i, _)| i))
-            .or_else(|| tier3_oldest.map(|(i, _)| i));
+            .or_else(|| tier3_expired_oldest.map(|(i, _)| i))
+            .or_else(|| tier3_recent_victim.map(|(i, _)| i));
         if let Some(vi) = victim_idx {
             let mut evicted_peer = None;
             if let Some(slot) = self.sessions.get_mut(vi) {
@@ -1913,6 +2151,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                     pending: None,
                     created_ms: now_ms,
                     last_activity_ms: now_ms,
+                    user_dm_activity_ms: 0,
                     local_engaged: engaged,
                     exchanged_dm: false,
                     peer_hs_epoch: 0,
@@ -2178,6 +2417,20 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         }
     }
 
+    /// Returns `true` iff `(epoch, seq)` is valid (non-zero) and strictly above the highest
+    /// committed `(max_epoch, max_seq)` in `peer_id`'s replay window (`KC-98`).
+    fn is_replay_strictly_above_max(&self, peer_id: [u8; 8], epoch: u16, seq: u32) -> bool {
+        if epoch == 0 || seq == 0 {
+            return false;
+        }
+        for slot in &self.replay {
+            if slot.used && slot.peer_id == peer_id {
+                return slot.window.is_strictly_above_max(epoch, seq);
+            }
+        }
+        true
+    }
+
     fn commit_replay(&mut self, peer_id: [u8; 8], epoch: u16, seq: u32) -> bool {
         self.replay_clock = self.replay_clock.saturating_add(1);
         let touch = self.replay_clock;
@@ -2400,7 +2653,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         force_fallback_flood: bool,
         out: &mut [u8],
     ) -> Result<usize, NodeError> {
-        self.send_dm_directed_via(
+        self.send_dm_directed_inner(
             peer_id,
             payload_cbor,
             hop_start,
@@ -2410,6 +2663,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             now_ms,
             force_fallback_flood,
             false,
+            DmTrafficKind::User,
             out,
         )
     }
@@ -2433,6 +2687,40 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         now_ms: u64,
         force_fallback_flood: bool,
         via_ble: bool,
+        out: &mut [u8],
+    ) -> Result<usize, NodeError> {
+        self.send_dm_directed_inner(
+            peer_id,
+            payload_cbor,
+            hop_start,
+            want_ack,
+            ok_to_bridge,
+            new_dh_priv,
+            now_ms,
+            force_fallback_flood,
+            via_ble,
+            DmTrafficKind::User,
+            out,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::fn_params_excessive_bools
+    )]
+    fn send_dm_directed_inner(
+        &mut self,
+        peer_id: [u8; 8],
+        payload_cbor: &[u8],
+        hop_start: u8,
+        want_ack: bool,
+        ok_to_bridge: bool,
+        new_dh_priv: Option<[u8; 32]>,
+        now_ms: u64,
+        force_fallback_flood: bool,
+        via_ble: bool,
+        kind: DmTrafficKind,
         out: &mut [u8],
     ) -> Result<usize, NodeError> {
         // Security (KST-15): check duty-cycle budget & reliable queue capacity (`KC-45`) BEFORE
@@ -2484,6 +2772,9 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         st.local_engaged = true;
         if now_ms > 0 {
             st.last_activity_ms = now_ms;
+            if kind == DmTrafficKind::User {
+                st.user_dm_activity_ms = now_ms;
+            }
             if did_dh_step {
                 st.active.note_dh_step_time(now_ms);
             }
@@ -2546,10 +2837,16 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                         .saturating_add(effective_relays.saturating_mul(per_hop_rtt))
                         .saturating_add(jitter)
                 };
-                if !self
-                    .reliable_dm
-                    .track_with_transport(peer_id, epoch, seq, frame, retry_ms, now_ms, via_ble)
-                {
+                if !self.reliable_dm.track_with_opts(
+                    peer_id,
+                    epoch,
+                    seq,
+                    frame,
+                    retry_ms,
+                    now_ms,
+                    via_ble,
+                    kind == DmTrafficKind::RecoverySkdReply,
+                ) {
                     self.security_counters.table_full_drops =
                         self.security_counters.table_full_drops.saturating_add(1);
                 }
@@ -2577,6 +2874,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         grp.rotate_sender_chain(own_id, new_chain_key)
             .map_err(NodeError::Crypto)?;
         grp.bind_sender_epoch(own_id, self.epoch);
+        self.groups_dirty = true;
         Ok(())
     }
 
@@ -2593,13 +2891,14 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         now_ms: u64,
         out: &mut [u8],
     ) -> Result<usize, NodeError> {
-        self.build_sender_key_dist_dm_via(
+        self.build_sender_key_dist_dm_opts(
             group_idx,
             peer_id,
             hop_start,
             want_ack,
             ok_to_bridge,
             now_ms,
+            false,
             false,
             out,
         )
@@ -2616,6 +2915,36 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         ok_to_bridge: bool,
         now_ms: u64,
         via_ble: bool,
+        out: &mut [u8],
+    ) -> Result<usize, NodeError> {
+        self.build_sender_key_dist_dm_opts(
+            group_idx,
+            peer_id,
+            hop_start,
+            want_ack,
+            ok_to_bridge,
+            now_ms,
+            via_ble,
+            false,
+            out,
+        )
+    }
+
+    /// Distribute this node's current Mode A Sender Chain key for `group_idx` to `peer_id`
+    /// with explicit `via_ble` transport and `is_recovery_reply` classification so reliable
+    /// retries of `SenderKeyReq` replies are metered under the responder reply duty sub-budget
+    /// and never trigger KC-04 responder teardown.
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    pub fn build_sender_key_dist_dm_opts(
+        &mut self,
+        group_idx: usize,
+        peer_id: [u8; 8],
+        hop_start: u8,
+        want_ack: bool,
+        ok_to_bridge: bool,
+        now_ms: u64,
+        via_ble: bool,
+        is_recovery_reply: bool,
         out: &mut [u8],
     ) -> Result<usize, NodeError> {
         let own_id = *self.identity.node_id();
@@ -2645,7 +2974,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         };
         let mut cbor = [0u8; MAX_SENDER_KEY_DIST_CBOR_LEN];
         let cbor_len = dist.encode_cbor(&mut cbor).map_err(NodeError::Crypto)?;
-        let res = self.send_dm_directed_via(
+        let res = self.send_dm_directed_inner(
             peer_id,
             cbor.get(..cbor_len).unwrap_or(&[]),
             hop_start,
@@ -2655,6 +2984,82 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             now_ms,
             false,
             via_ble,
+            if is_recovery_reply {
+                DmTrafficKind::RecoverySkdReply
+            } else {
+                DmTrafficKind::ControlSkd
+            },
+            out,
+        );
+        cbor.fill(0);
+        res
+    }
+
+    /// Request `peer_id`'s current Mode A sender chain key for `group_idx` inside an
+    /// authenticated, forward-secret `DM_DATA` frame (`KC-98`, `KA-10`).
+    ///
+    /// Sent with `want_ack = false` so key recovery requests never occupy reliable-DM slots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_sender_key_req_dm(
+        &mut self,
+        group_idx: usize,
+        peer_id: [u8; 8],
+        hop_start: u8,
+        ok_to_bridge: bool,
+        now_ms: u64,
+        out: &mut [u8],
+    ) -> Result<usize, NodeError> {
+        self.build_sender_key_req_dm_via(
+            group_idx,
+            peer_id,
+            hop_start,
+            ok_to_bridge,
+            now_ms,
+            false,
+            out,
+        )
+    }
+
+    /// Transport-aware [`Self::build_sender_key_req_dm`] (`via_ble = true` stays strictly on BLE).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_sender_key_req_dm_via(
+        &mut self,
+        group_idx: usize,
+        peer_id: [u8; 8],
+        hop_start: u8,
+        ok_to_bridge: bool,
+        now_ms: u64,
+        via_ble: bool,
+        out: &mut [u8],
+    ) -> Result<usize, NodeError> {
+        let group_id = {
+            let grp = self
+                .groups
+                .get(group_idx)
+                .and_then(Option::as_ref)
+                .ok_or(NodeError::NotFound)?;
+            if grp.mode() != GroupMode::SignedSenderKeys {
+                return Err(NodeError::Crypto(CryptoError::GroupMismatch));
+            }
+            if !grp.is_member_allowed(peer_id) {
+                return Err(NodeError::Crypto(CryptoError::UnauthorizedMember));
+            }
+            *grp.group_id()
+        };
+        let req = SenderKeyReq { group_id };
+        let mut cbor = [0u8; MAX_SENDER_KEY_REQ_CBOR_LEN];
+        let cbor_len = req.encode_cbor(&mut cbor).map_err(NodeError::Crypto)?;
+        let res = self.send_dm_directed_inner(
+            peer_id,
+            cbor.get(..cbor_len).unwrap_or(&[]),
+            hop_start,
+            false,
+            ok_to_bridge,
+            None,
+            now_ms,
+            false,
+            via_ble,
+            DmTrafficKind::ControlSkd,
             out,
         );
         cbor.fill(0);
@@ -2855,6 +3260,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 relay_len: 0,
                 relay_window: None,
                 bridge_uplink_allowed: false,
+                group_key_sync_needed: None,
             };
         };
 
@@ -2865,6 +3271,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 relay_len: 0,
                 relay_window: None,
                 bridge_uplink_allowed: false,
+                group_key_sync_needed: None,
             };
         }
 
@@ -2878,6 +3285,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
 
         let mut ack_len = 0usize;
         let mut suppress_new_beacon_relay = false;
+        let mut group_key_sync_needed: Option<(usize, [u8; 8])> = None;
         let event = match hdr.frame_type {
             FrameType::BeaconIdentity => {
                 if self.check_replay(hdr.src_id, hdr.epoch, hdr.seq) == ReplayVerdict::RejectReplay
@@ -3066,6 +3474,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                     st.last_rx_hops =
                                         Some(hdr.hop_start.saturating_sub(hdr.hop_limit));
                                     st.exchanged_dm = true;
+                                    st.unacked_failures = 0;
                                     st.decrypt_failures = 0;
                                     Some(Ok(ok))
                                 }
@@ -3266,13 +3675,19 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                             zeroize::Zeroize::zeroize(&mut init);
                                                             next
                                                         });
-                                                    let unchanged = grp
-                                                        .sender_chain_full(&hdr.src_id)
-                                                        == Some((
-                                                            dist.sender_epoch,
-                                                            dist.chain_key,
-                                                            target_root,
-                                                        ));
+                                                    // KC-60 / KC-98: Treat both exact matches AND
+                                                    // same-(epoch, epoch_root) chains already
+                                                    // reachable within 32 forward steps as
+                                                    // unchanged so reciprocated SKDs after a few
+                                                    // missed frames do not burn repeat-save caps
+                                                    // or discard skipped-key reachability.
+                                                    let unchanged = grp.is_chain_reachable_within(
+                                                        &hdr.src_id,
+                                                        dist.sender_epoch,
+                                                        &dist.chain_key,
+                                                        &target_root,
+                                                        32,
+                                                    );
                                                     if unchanged || is_stale_skd {
                                                         // KC-16 & KC-60: Identical or stale SKD ->
                                                         // zero flash write, zeroize key buffer,
@@ -3344,11 +3759,61 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                         skd_event = Some(outcome.unwrap_or(RxEvent::Dropped(
                                             DropReason::UnknownContext,
                                         )));
+                                    } else if let Ok(req) = SenderKeyReq::decode_cbor(pt_slice) {
+                                        let mut outcome: Option<RxEvent> = None;
+                                        for (g_idx, g_opt) in self.groups.iter().enumerate() {
+                                            if let Some(grp) = g_opt {
+                                                if grp.mode() == GroupMode::SignedSenderKeys
+                                                    && *grp.group_id() == req.group_id
+                                                {
+                                                    let is_revoked = self
+                                                        .revoked_group_members
+                                                        .contains(&Some((
+                                                            g_idx.min(usize::from(u8::MAX)) as u8,
+                                                            hdr.src_id,
+                                                        )));
+                                                    if is_revoked
+                                                        || !grp.is_member_allowed(hdr.src_id)
+                                                    {
+                                                        self.security_counters
+                                                            .unauthorized_members = self
+                                                            .security_counters
+                                                            .unauthorized_members
+                                                            .saturating_add(1);
+                                                        outcome = Some(RxEvent::Dropped(
+                                                            DropReason::UnauthorizedMember,
+                                                        ));
+                                                    } else {
+                                                        outcome =
+                                                            Some(RxEvent::SenderKeyRequested {
+                                                                group_idx: g_idx,
+                                                                src_id: hdr.src_id,
+                                                            });
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if let Some(w) = pt_out.get_mut(..pt_len) {
+                                            w.fill(0);
+                                        }
+                                        skd_event = Some(outcome.unwrap_or(RxEvent::Dropped(
+                                            DropReason::UnknownContext,
+                                        )));
                                     }
                                 }
                                 if let Some(ev) = skd_event {
                                     ev
                                 } else {
+                                    if now_ms > 0 {
+                                        if let Some(st) =
+                                            self.sessions.get_mut(idx).and_then(Option::as_mut)
+                                        {
+                                            if st.local_engaged {
+                                                st.user_dm_activity_ms = now_ms;
+                                            }
+                                        }
+                                    }
                                     RxEvent::DmDelivered {
                                         src_id: hdr.src_id,
                                         plaintext_len: pt_len,
@@ -3487,11 +3952,40 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                             // from "verifiably bad" (bad signature / AEAD fail). Relay the former
                             // as opaque transit under dedup + opaque limiter so group members are
                             // never worse relays than non-members.
+                            Some(Err(CryptoError::UnknownSenderIdentity)) => RxEvent::OpaqueTransit,
                             Some(Err(
-                                CryptoError::UnknownSenderIdentity
-                                | CryptoError::MissingSenderChain
-                                | CryptoError::SkipLimitExceeded,
-                            )) => RxEvent::OpaqueTransit,
+                                CryptoError::MissingSenderChain | CryptoError::SkipLimitExceeded,
+                            )) => {
+                                // KC-98 / KA-10: Strict Ed25519 signature of an allow-listed
+                                // Mode A member already verified inside `decrypt_group_with_mtu`.
+                                // Signal the engine to request a fresh sender key (rate-limited)
+                                // unless the member is revoked or the frame is from an older epoch
+                                // than our installed chain, while still relaying opaquely (`KA-03`).
+                                let is_revoked = self.revoked_group_members.contains(&Some((
+                                    idx.min(usize::from(u8::MAX)) as u8,
+                                    hdr.src_id,
+                                )));
+                                // KC-98: Only trigger sender-key recovery when `(hdr.epoch, hdr.seq)`
+                                // is strictly above the peer's committed replay-window high-watermark
+                                // so replaying older missed signed frames behind the chain can NEVER
+                                // drive recovery requests or exhaust EU 1% duty-cycle budget.
+                                let strictly_newer = self
+                                    .is_replay_strictly_above_max(hdr.src_id, hdr.epoch, hdr.seq);
+                                let eligible = !is_revoked
+                                    && strictly_newer
+                                    && self.groups.get(idx).and_then(Option::as_ref).is_some_and(
+                                        |g| {
+                                            g.mode() == GroupMode::SignedSenderKeys
+                                                && g.is_member_allowed(hdr.src_id)
+                                                && g.sender_chain_epoch(&hdr.src_id)
+                                                    .is_none_or(|ep| hdr.epoch >= ep)
+                                        },
+                                    );
+                                if eligible {
+                                    group_key_sync_needed = Some((idx, hdr.src_id));
+                                }
+                                RxEvent::OpaqueTransit
+                            }
                             Some(Err(CryptoError::UnauthorizedMember)) => {
                                 self.security_counters.unauthorized_members = self
                                     .security_counters
@@ -3761,6 +4255,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             relay_len,
             relay_window,
             bridge_uplink_allowed,
+            group_key_sync_needed,
         }
     }
 }

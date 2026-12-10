@@ -124,8 +124,9 @@ pub fn csma_rebroadcast_window(role: NodeRole, snr_db: f32) -> Option<SlotWindow
 /// bridging (`RFC-0006 §2.3.4`): strictly subordinate to local TX (30% reserve) and LoRa relays (70% cap).
 pub const BLE_BRIDGE_BUDGET_SHARE_PCT: u32 = 20;
 
-/// RFC-0004 §3.2 60-minute hourly duty-cycle tracker reserving 30% for local TX and capping
-/// BLE->LoRa bridging to a dedicated 20% sub-budget.
+/// RFC-0004 §3.2 60-minute hourly duty-cycle tracker reserving 30% for local TX, capping
+/// BLE->LoRa bridging to a dedicated 20% sub-budget, and tracking background SKD recovery TX
+/// in its own rolling 60-minute counters.
 #[derive(Debug, Clone)]
 pub struct DutyCycleTracker {
     max_hourly_ms: u32,
@@ -133,6 +134,8 @@ pub struct DutyCycleTracker {
     bridge_budget_ms: u32,
     minutes_tx_ms: [u32; 60],
     bridge_minutes_tx_ms: [u32; 60],
+    recovery_minutes_tx_ms: [u16; 60],
+    recovery_reply_minutes_tx_ms: [u16; 60],
     current_minute: usize,
 }
 
@@ -166,6 +169,8 @@ impl DutyCycleTracker {
             bridge_budget_ms,
             minutes_tx_ms: [0u32; 60],
             bridge_minutes_tx_ms: [0u32; 60],
+            recovery_minutes_tx_ms: [0u16; 60],
+            recovery_reply_minutes_tx_ms: [0u16; 60],
             current_minute: 0,
         }
     }
@@ -242,6 +247,58 @@ impl DutyCycleTracker {
             && self.total_tx_ms().saturating_add(airtime_ms) <= self.relay_budget_ms
     }
 
+    /// Total recovery TX airtime logged across the rolling 60-minute window.
+    #[must_use]
+    pub fn recovery_tx_ms(&self) -> u32 {
+        let mut sum = 0u32;
+        for &m in &self.recovery_minutes_tx_ms {
+            sum = sum.saturating_add(u32::from(m));
+        }
+        sum
+    }
+
+    /// Total `SenderKeyReq` reply TX airtime logged across the rolling 60-minute window.
+    #[must_use]
+    pub fn recovery_reply_tx_ms(&self) -> u32 {
+        let mut sum = 0u32;
+        for &m in &self.recovery_reply_minutes_tx_ms {
+            sum = sum.saturating_add(u32::from(m));
+        }
+        sum
+    }
+
+    /// Returns `true` if `airtime_ms` fits within BOTH recovery's own `max_share_pct` (`0..=100`)
+    /// rolling hourly sub-budget AND the node's overall hourly regulatory duty budget minus an
+    /// owner reserve (`overall_cap_pct`, e.g., `90` leaves `10%` pure reserve for owner texts).
+    #[must_use]
+    pub fn can_transmit_recovery(&self, airtime_ms: u32, max_share_pct: u32) -> bool {
+        let cap = (u64::from(self.max_hourly_ms) * u64::from(max_share_pct.min(100)) / 100) as u32;
+        let overall_cap = (u64::from(self.max_hourly_ms) * 90 / 100) as u32;
+        self.recovery_tx_ms().saturating_add(airtime_ms) <= cap
+            && self.total_tx_ms().saturating_add(airtime_ms) <= overall_cap
+    }
+
+    /// Returns `true` if a `SenderKeyReq` reply (or its reliable retry) fits within BOTH the
+    /// responder reply sub-cap (`reply_share_pct`, e.g., `35%`), total recovery `<= 50%`, AND
+    /// overall `<= 75%` (guaranteeing `15%` dedicated own-recovery headroom up to the `90%`
+    /// recovery ceiling even when relays are maxed at `70%`, plus `>= 10%` non-background headroom).
+    #[must_use]
+    pub fn can_transmit_recovery_reply(
+        &self,
+        airtime_ms: u32,
+        reply_share_pct: u32,
+        total_recovery_pct: u32,
+    ) -> bool {
+        let reply_cap =
+            (u64::from(self.max_hourly_ms) * u64::from(reply_share_pct.min(100)) / 100) as u32;
+        let rec_cap =
+            (u64::from(self.max_hourly_ms) * u64::from(total_recovery_pct.min(100)) / 100) as u32;
+        let overall_cap = (u64::from(self.max_hourly_ms) * 75 / 100) as u32;
+        self.recovery_reply_tx_ms().saturating_add(airtime_ms) <= reply_cap
+            && self.recovery_tx_ms().saturating_add(airtime_ms) <= rec_cap
+            && self.total_tx_ms().saturating_add(airtime_ms) <= overall_cap
+    }
+
     /// Record completed TX airtime into the current minute bucket.
     pub fn record_tx(&mut self, airtime_ms: u32) {
         if let Some(slot) = self.minutes_tx_ms.get_mut(self.current_minute) {
@@ -258,6 +315,26 @@ impl DutyCycleTracker {
         }
     }
 
+    /// Record completed background recovery TX airtime into recovery's dedicated minute bucket.
+    pub fn record_recovery_tx(&mut self, airtime_ms: u32) {
+        if let Some(slot) = self.recovery_minutes_tx_ms.get_mut(self.current_minute) {
+            let add = airtime_ms.min(u32::from(u16::MAX)) as u16;
+            *slot = slot.saturating_add(add);
+        }
+    }
+
+    /// Record completed `SenderKeyReq` reply TX airtime into both reply and recovery buckets.
+    pub fn record_recovery_reply_tx(&mut self, airtime_ms: u32) {
+        self.record_recovery_tx(airtime_ms);
+        if let Some(slot) = self
+            .recovery_reply_minutes_tx_ms
+            .get_mut(self.current_minute)
+        {
+            let add = airtime_ms.min(u32::from(u16::MAX)) as u16;
+            *slot = slot.saturating_add(add);
+        }
+    }
+
     /// Advance the rolling window by one minute, clearing the new bucket.
     pub fn advance_minute(&mut self) {
         self.current_minute = (self.current_minute + 1) % 60;
@@ -265,6 +342,15 @@ impl DutyCycleTracker {
             *slot = 0;
         }
         if let Some(slot) = self.bridge_minutes_tx_ms.get_mut(self.current_minute) {
+            *slot = 0;
+        }
+        if let Some(slot) = self.recovery_minutes_tx_ms.get_mut(self.current_minute) {
+            *slot = 0;
+        }
+        if let Some(slot) = self
+            .recovery_reply_minutes_tx_ms
+            .get_mut(self.current_minute)
+        {
             *slot = 0;
         }
     }
@@ -1331,6 +1417,7 @@ pub const MAX_RELIABLE_DM_ATTEMPTS: u8 = 3;
 struct PendingReliableDm {
     used: bool,
     via_ble: bool,
+    is_recovery_reply: bool,
     peer_id: [u8; 8],
     epoch: u16,
     seq: u32,
@@ -1346,6 +1433,7 @@ impl PendingReliableDm {
         Self {
             used: false,
             via_ble: false,
+            is_recovery_reply: false,
             peer_id: [0u8; 8],
             epoch: 0,
             seq: 0,
@@ -1372,6 +1460,8 @@ pub struct ReliableRetryTx {
     /// `true` when this reliable DM was originated on BLE (`KS-BLE-1`) and MUST retry over BLE
     /// only (never leaking onto LoRa RF).
     pub via_ble: bool,
+    /// `true` when this retry belongs to a `SenderKeyReq` reply (metered under the reply budget).
+    pub is_recovery_reply: bool,
 }
 
 /// RFC-0004 §2.3 & §2.4 zero-heap bounded reliable DM retransmission queue.
@@ -1430,7 +1520,16 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         retry_interval_ms: u64,
         now_ms: u64,
     ) -> bool {
-        self.track_with_transport(peer_id, epoch, seq, frame, retry_interval_ms, now_ms, false)
+        self.track_with_opts(
+            peer_id,
+            epoch,
+            seq,
+            frame,
+            retry_interval_ms,
+            now_ms,
+            false,
+            false,
+        )
     }
 
     /// Track an outbound `want_ack` DM frame together with its originating transport (`via_ble`),
@@ -1446,6 +1545,55 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         now_ms: u64,
         via_ble: bool,
     ) -> bool {
+        self.track_with_opts(
+            peer_id,
+            epoch,
+            seq,
+            frame,
+            retry_interval_ms,
+            now_ms,
+            via_ble,
+            false,
+        )
+    }
+
+    /// Track an outbound `want_ack` DM frame with explicit `is_recovery_reply` classification.
+    #[allow(clippy::too_many_arguments)]
+    pub fn track_with_recovery(
+        &mut self,
+        peer_id: [u8; 8],
+        epoch: u16,
+        seq: u32,
+        frame: &[u8],
+        retry_interval_ms: u64,
+        now_ms: u64,
+        is_recovery_reply: bool,
+    ) -> bool {
+        self.track_with_opts(
+            peer_id,
+            epoch,
+            seq,
+            frame,
+            retry_interval_ms,
+            now_ms,
+            false,
+            is_recovery_reply,
+        )
+    }
+
+    /// Track an outbound `want_ack` DM frame with both `via_ble` and `is_recovery_reply` tags.
+    #[allow(clippy::too_many_arguments)]
+    pub fn track_with_opts(
+        &mut self,
+        peer_id: [u8; 8],
+        epoch: u16,
+        seq: u32,
+        frame: &[u8],
+        retry_interval_ms: u64,
+        now_ms: u64,
+        via_ble: bool,
+        is_recovery_reply: bool,
+    ) -> bool {
         if frame.is_empty() || frame.len() > LORA_MAX_FRAME_LEN {
             return false;
         }
@@ -1454,6 +1602,7 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
             if let Some(slot) = self.slots.get_mut(idx) {
                 slot.used = true;
                 slot.via_ble = via_ble;
+                slot.is_recovery_reply = is_recovery_reply;
                 slot.peer_id = peer_id;
                 slot.epoch = epoch;
                 slot.seq = seq;
@@ -1494,8 +1643,33 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
     }
 
     /// Poll for a reliable DM whose final attempt (#3) has timed out without receiving an ACK,
-    /// returning `(peer_id, via_ble)` so hybrid callers re-handshake on the original transport.
+    /// returning `(peer_id, via_ble)` for non-reply DMs while silently dropping exhausted
+    /// `is_recovery_reply` slots (preventing hostile responder-side KC-04 teardowns).
     pub fn poll_exhausted_with_transport(&mut self, now_ms: u64) -> Option<([u8; 8], bool)> {
+        while let Some((peer_id, via_ble, is_reply)) = self.poll_exhausted_detailed(now_ms) {
+            if is_reply {
+                continue;
+            }
+            return Some((peer_id, via_ble));
+        }
+        None
+    }
+
+    /// Silently cancel any pending `is_recovery_reply` slot for `peer_id` (used when the
+    /// responder's own reply airtime budget refuses a retry so honest requesters are neither
+    /// charged failed attempts nor falsely downgraded to single-shot).
+    pub fn cancel_recovery_reply_for(&mut self, peer_id: &[u8; 8]) {
+        for slot in &mut self.slots {
+            if slot.used && slot.is_recovery_reply && &slot.peer_id == peer_id {
+                *slot = PendingReliableDm::empty();
+            }
+        }
+    }
+
+    /// Poll for any exhausted reliable DM slot, returning `(peer_id, via_ble, is_recovery_reply)`
+    /// so callers can downgrade unACKed `SenderKeyReq` requesters to single-shot without
+    /// triggering responder-side KC-04 DM teardown.
+    pub fn poll_exhausted_detailed(&mut self, now_ms: u64) -> Option<([u8; 8], bool, bool)> {
         for slot in &mut self.slots {
             if slot.used
                 && slot.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS
@@ -1503,8 +1677,9 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
             {
                 let peer_id = slot.peer_id;
                 let via_ble = slot.via_ble;
+                let is_reply = slot.is_recovery_reply;
                 *slot = PendingReliableDm::empty();
-                return Some((peer_id, via_ble));
+                return Some((peer_id, via_ble, is_reply));
             }
         }
         None
@@ -1555,6 +1730,7 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
                 attempt: slot.attempts_sent,
                 is_fallback_flood,
                 via_ble: slot.via_ble,
+                is_recovery_reply: slot.is_recovery_reply,
             };
             // KA-06 / KC-04: 1.5x exponential backoff before final attempt #3 AND retain slot
             // for one final ACK wait window after attempt #3 so late ACKs cancel cleanly and
@@ -1675,6 +1851,71 @@ mod tests {
     }
 
     #[test]
+    fn duty_cycle_recovery_counter_independent_of_relays_and_capped() {
+        // EU 1%: max_hourly_ms = 36_000 ms, 50% recovery sub-cap = 18_000 ms.
+        let mut dc = DutyCycleTracker::new(10, 70);
+        // Relays + owner texts use 22_000 ms (> 50% of 36_000 ms); recovery counter is 0.
+        dc.record_tx(22_000);
+        assert_eq!(dc.recovery_tx_ms(), 0);
+        assert!(
+            dc.can_transmit_recovery(600, 50),
+            "ordinary/relay airtime above 50% must not starve recovery"
+        );
+        // Recovery uses 10_000 ms (total 32_000 <= 32_400 = 90%, recovery 10_000 <= 18_000): allowed.
+        dc.record_tx(10_000);
+        dc.record_recovery_tx(10_000);
+        assert!(dc.can_transmit_recovery(400, 50));
+        // Exceeding 90% owner-reserve ceiling (32_000 + 401 > 32_400) is refused for recovery while
+        // owner local TX still has its reserved 10% (3_600 ms) headroom!
+        assert!(!dc.can_transmit_recovery(401, 50));
+        assert!(dc.can_transmit(3_600, true));
+
+        // Responder replies cap at 35% (12_600 ms) & 75% overall (27_000 ms), preserving >= 15%
+        // own-recovery headroom up to 90% against Relay (70%) + Reply (35%/75%) and >= 10% Local headroom.
+        let mut dc_rep = DutyCycleTracker::new(10, 70);
+        dc_rep.record_tx(12_200);
+        dc_rep.record_recovery_reply_tx(12_200);
+        assert!(dc_rep.can_transmit_recovery_reply(400, 35, 50));
+        assert!(!dc_rep.can_transmit_recovery_reply(401, 35, 50));
+        assert!(
+            dc_rep.can_transmit_recovery(5_400, 50),
+            "own recovery must keep 15% (5_400 ms) dedicated headroom above 35% reply cap"
+        );
+        for _ in 0..60 {
+            dc_rep.advance_minute();
+        }
+        assert_eq!(
+            dc_rep.recovery_reply_tx_ms(),
+            0,
+            "T6: rolling 60 minutes must clear recovery_reply counter"
+        );
+        assert_eq!(dc_rep.recovery_tx_ms(), 0);
+
+        // Fresh window: recovery alone hits its own 50% sub-cap (18_000 ms) while owner TX stays open.
+        let mut dc2 = DutyCycleTracker::new(10, 70);
+        dc2.record_tx(17_600);
+        dc2.record_recovery_tx(17_600);
+        assert!(
+            dc2.can_transmit_recovery(400, 50),
+            "must allow up to 50% (kills 10% sub-cap mutant)"
+        );
+        assert!(
+            !dc2.can_transmit_recovery(401, 50),
+            "must refuse recovery above its own 50% share (kills cap-removed mutant)"
+        );
+        assert!(
+            dc2.can_transmit(401, true),
+            "owner local TX must still have 50% headroom when recovery hits its sub-cap"
+        );
+        // Rolling 60 minutes clears recovery counter alongside total counter.
+        for _ in 0..60 {
+            dc2.advance_minute();
+        }
+        assert_eq!(dc2.recovery_tx_ms(), 0);
+        assert_eq!(dc2.total_tx_ms(), 0);
+    }
+
+    #[test]
     fn us915_and_eu868_channel_plan_invariants() {
         assert_eq!(KESTREL_US915_CHANNEL_COUNT, 50);
         assert_eq!(us915_channel_freq_hz(0), Some(902_750_000));
@@ -1713,5 +1954,156 @@ mod tests {
         // Full 255-byte frame at SF9 / BW500 / CR4/5 with 16-symbol preamble = 321 ms (<= 400 ms policy cap)
         assert_eq!(lora_airtime_ms(255, 9, 500.0, 5, 16), Some(321));
         assert!(us.allows_frame_dwell(255, 16));
+    }
+
+    #[test]
+    fn reliable_dm_recovery_reply_exhaustion_drops_silently_without_kc04() {
+        let mut q = ReliableDmQueue::<4>::new();
+        let mut nh = NextHopTable::<4>::new(60_000);
+        let reply_peer = [0xAA; 8];
+        let normal_peer = [0xBB; 8];
+        let frame = [0x11u8; 40];
+        assert!(q.track_with_recovery(reply_peer, 1, 1, &frame, 1_000, 1_000, true));
+        assert!(q.track_with_recovery(normal_peer, 1, 2, &frame, 1_000, 1_000, false));
+        let mut out = [0u8; LORA_MAX_FRAME_LEN];
+        let mut t = 1_000u64;
+        for _ in 0..8 {
+            t += 5_000;
+            while let Some(r) = q.poll_due_retry(t, &mut nh, &mut out) {
+                assert_eq!(r.is_recovery_reply, r.peer_id == reply_peer);
+            }
+        }
+        t += 20_000;
+        let first = q.poll_exhausted(t);
+        let second = q.poll_exhausted(t);
+        assert_eq!(
+            first,
+            Some(normal_peer),
+            "normal reliable DM exhaustion must fire KC-04"
+        );
+        assert_eq!(
+            second, None,
+            "T2: exhausted is_recovery_reply slot must drop silently without firing KC-04"
+        );
+        assert_eq!(q.pending_count(), 0);
+    }
+
+    #[test]
+    fn duty_cycle_all_fill_orders_preserve_owner_reserve_and_15pct_own_recovery_headroom() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum C {
+            Local,
+            Relay,
+            Recovery,
+            Reply,
+        }
+        fn try_tx(dc: &mut DutyCycleTracker, c: C, air: u32) -> bool {
+            let ok = match c {
+                C::Reply => dc.can_transmit_recovery_reply(air, 35, 50),
+                C::Recovery => dc.can_transmit_recovery(air, 50),
+                _ => true,
+            };
+            if !ok || !dc.can_transmit(air, c != C::Relay) {
+                return false;
+            }
+            dc.record_tx(air);
+            match c {
+                C::Reply => dc.record_recovery_reply_tx(air),
+                C::Recovery => dc.record_recovery_tx(air),
+                _ => {}
+            }
+            true
+        }
+        fn fill(
+            dc: &mut DutyCycleTracker,
+            c: C,
+            air: u32,
+            bucket: &mut u32,
+            mins: &mut u32,
+        ) -> u32 {
+            let mut used = 0u32;
+            loop {
+                if *bucket + air > 60_000 {
+                    if *mins >= 59 {
+                        break;
+                    }
+                    dc.advance_minute();
+                    *mins += 1;
+                    *bucket = 0;
+                }
+                if try_tx(dc, c, air) {
+                    used = used.saturating_add(air);
+                    *bucket += air;
+                } else {
+                    break;
+                }
+            }
+            used
+        }
+
+        let orders = [
+            [C::Relay, C::Reply, C::Recovery],
+            [C::Relay, C::Recovery, C::Reply],
+            [C::Reply, C::Relay, C::Recovery],
+            [C::Reply, C::Recovery, C::Relay],
+            [C::Recovery, C::Relay, C::Reply],
+            [C::Recovery, C::Reply, C::Relay],
+        ];
+        for pm in [10u32, 100, 1000] {
+            let max = 3_600 * pm;
+            let bw = if pm == 1000 { 500.0 } else { 125.0 };
+            for len in [40usize, 255] {
+                let air = lora_airtime_ms(len, 9, bw, 5, 16).unwrap_or(100);
+                for order in orders {
+                    let mut dc = DutyCycleTracker::new(pm, 70);
+                    let (mut bucket, mut mins) = (0u32, 0u32);
+                    let mut last_used = 0u32;
+                    for c in order {
+                        last_used = fill(&mut dc, c, air, &mut bucket, &mut mins);
+                    }
+                    // BT-A: non-owner traffic leaves >= 10% headroom for Local TX in every order
+                    let headroom = max - dc.total_tx_ms();
+                    assert!(
+                        u64::from(headroom) * 100 >= u64::from(max) * 10,
+                        "BT-A: pm={pm} len={len} headroom={headroom} < 10% of {max}"
+                    );
+                    let _ = fill(&mut dc, C::Local, air, &mut bucket, &mut mins);
+                    assert!(dc.total_tx_ms() <= max);
+                    // BT-B: when Recovery runs AFTER both Relay and Reply, it still gets >= 15%
+                    // (within one frame quantization = >= 14.0%) dedicated headroom!
+                    if order[2] == C::Recovery {
+                        let own_tenths = u64::from(last_used) * 1000 / u64::from(max);
+                        assert!(
+                            own_tenths >= 140,
+                            "BT-B: pm={pm} len={len} own recovery headroom {own_tenths}/1000 < 14%"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn duty_cycle_recovery_reply_exact_boundaries() {
+        // Exact boundary checks killing C1-C11:
+        let mut dc = DutyCycleTracker::new(10, 70); // max = 36_000; reply 35%=12_600, rec 50%=18_000, reply overall 75%=27_000
+        dc.record_tx(17_000);
+        dc.record_recovery_tx(17_000);
+        // Reply sees rec_tx=17_000 -> only 1_000 ms left under 50% total recovery (kills C2/C6)
+        assert!(dc.can_transmit_recovery_reply(1_000, 35, 50));
+        assert!(!dc.can_transmit_recovery_reply(1_001, 35, 50));
+        // Reply overall cap at 75% (27_000 ms) kills C3/C7:
+        let mut dc_ov = DutyCycleTracker::new(10, 70);
+        dc_ov.record_tx(26_000);
+        assert!(dc_ov.can_transmit_recovery_reply(1_000, 35, 50));
+        assert!(!dc_ov.can_transmit_recovery_reply(1_001, 35, 50));
+        // Exact <= reply_cap boundary kills C8 & C9 & C11:
+        let mut dc_eq = DutyCycleTracker::new(10, 70);
+        dc_eq.record_tx(12_000);
+        dc_eq.record_recovery_reply_tx(12_000);
+        assert_eq!(dc_eq.recovery_reply_tx_ms(), 12_000);
+        assert_eq!(dc_eq.recovery_tx_ms(), 12_000);
+        assert!(dc_eq.can_transmit_recovery_reply(600, 35, 50));
+        assert!(!dc_eq.can_transmit_recovery_reply(601, 35, 50));
     }
 }

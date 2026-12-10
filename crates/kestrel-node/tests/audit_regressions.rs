@@ -15,7 +15,7 @@ use kestrel_core::cbor::CborWriter;
 use kestrel_core::crypto::{
     aead_encrypt_in_place, blake2s_256, hkdf_expand_32, NodeIdentity, APP_PORT_TEXT,
 };
-use kestrel_core::group::{GroupChannel, GroupMode};
+use kestrel_core::group::{GroupChannel, GroupMode, SenderKeyReq};
 use kestrel_core::noise::{build_nonce, DmSession, NoiseHandshake};
 use kestrel_core::routing::{NodeRole, ROUTE_TTL_MS};
 use kestrel_core::wire::{
@@ -4104,5 +4104,836 @@ fn zero_wire_dm_only_route_self_evicts_after_two_failures_via_retry_poll() {
         bob.next_hop_for(alice_id, t),
         None,
         "dm_only route must be self-evicted after 2 directed failures"
+    );
+}
+
+/// KC-80 & KC-97: Local owner-initiated handshakes and allow-listed group-member responder
+/// handshakes can evict an idle recently-active unpinned slot (preferring slots without a pending
+/// reliable DM and preferring idle group slots over non-group owner chats), while unsolicited
+/// remote strangers remain strictly blocked by the 10-minute protection (`KC-01`).
+#[test]
+fn kc80_kc97_owner_and_group_members_bypass_recent_protection_while_strangers_cannot() {
+    let host_id = make_id("kc97-host");
+    let mut host = mk_node("kc97-host", NodeRole::Client);
+
+    // Install Mode A Group 0 on host.
+    let gid = [0x97u8; 32];
+    let mut grp = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    grp.allow_member(*host_id.node_id()).unwrap();
+    grp.set_sender_chain_for_epoch(*host_id.node_id(), 1, [0x17u8; 32])
+        .unwrap();
+    host.install_group(grp).unwrap();
+
+    // Pin 1 peer to verify pinned peers are NEVER evicted.
+    let pinned_id = make_id("kc97-pinned");
+    pin(&mut host, &pinned_id);
+    let (_, p_resp) = handshake(&pinned_id, &host_id, "kc97-pin-hs");
+    host.install_dm_session_at(*pinned_id.node_id(), p_resp, 1_000)
+        .unwrap();
+
+    // Fill all 6 unpinned slots with recent locally-engaged sessions:
+    // - slot 0: non-group owner-initiated friend (t=2s)
+    // - slot 1: group member 0 with an in-flight reliable DM (t=3s)
+    // - slots 2..5: idle group members 1..4 (t=4..7s)
+    let friend_id = make_id("kc97-friend");
+    let (f_init, _) = handshake(&host_id, &friend_id, "kc97-f-hs");
+    host.install_dm_session_at(*friend_id.node_id(), f_init, 2_000)
+        .unwrap();
+
+    let mut grp_peers = Vec::new();
+    for i in 0..6u64 {
+        let pid = make_id(&format!("kc97-m{i}"));
+        host.allow_group_member(0, *pid.node_id()).unwrap();
+        grp_peers.push(pid);
+    }
+    for (i, peer) in grp_peers.iter().take(5).enumerate() {
+        let (p_init, _) = handshake(&host_id, peer, &format!("kc97-m{i}-hs"));
+        host.install_dm_session_at(*peer.node_id(), p_init, 3_000 + (i as u64) * 1_000)
+            .unwrap();
+    }
+    // Queue an un-ACKed reliable DM for grp_peers[0] so it has a pending reliable DM.
+    let mut dm_buf = [0u8; 255];
+    host.send_dm_directed(
+        *grp_peers[0].node_id(),
+        &text_cbor("inflight-skd"),
+        3,
+        true,
+        false,
+        None,
+        8_000,
+        false,
+        &mut dm_buf,
+    )
+    .unwrap();
+
+    // 1. Remote unsolicited stranger MUST STILL be rejected (`TableFull`) inside 10 min (`KC-01`).
+    let stranger_id = make_id("kc97-stranger");
+    let (_, s_resp) = handshake(&stranger_id, &host_id, "kc97-s-hs");
+    assert_eq!(
+        host.install_dm_session_at(*stranger_id.node_id(), s_resp, 10_000),
+        Err(NodeError::TableFull),
+        "KC-01: remote stranger must not evict recently-active locally-engaged sessions"
+    );
+
+    // 2. Allow-listed group member #5 connecting as responder MUST succeed (`KC-97`), evicting
+    //    the oldest IDLE group slot (`grp_peers[1]` at t=4s) while preserving `friend_id` (t=2s),
+    //    `grp_peers[0]` (pending reliable DM at t=3s), and `pinned_id`!
+    let (_, m5_resp) = handshake(&grp_peers[5], &host_id, "kc97-m5-hs");
+    host.install_dm_session_at(*grp_peers[5].node_id(), m5_resp, 11_000)
+        .expect("KC-97: allow-listed group member must not be blocked by recent unpinned slots");
+    assert!(host.has_dm_session(grp_peers[5].node_id()));
+    assert!(
+        !host.has_dm_session(grp_peers[1].node_id()),
+        "KC-97: oldest idle group slot should be evicted first"
+    );
+    assert!(
+        host.has_dm_session(grp_peers[0].node_id()),
+        "KC-97: slot with pending reliable DM must be preferred-preserved over idle slots"
+    );
+    assert!(
+        host.has_dm_session(friend_id.node_id()),
+        "KC-97: non-group owner chat should be preserved when an idle group slot is available"
+    );
+    assert!(host.has_dm_session(pinned_id.node_id()));
+
+    // 3. Local owner initiating a 7th unpinned DM (`KC-80`) MUST succeed immediately, preserving
+    //    `grp_peers[0]` (in-flight reliable DM) and `pinned_id`!
+    let seventh_peer = make_id("kc80-seventh");
+    let (seventh_sess, _) = handshake(&host_id, &seventh_peer, "kc80-7th-hs");
+    host.install_dm_session_at(*seventh_peer.node_id(), seventh_sess, 12_000)
+        .expect("KC-80: owner-initiated DM to 7th unpinned peer must succeed immediately");
+    assert!(host.has_dm_session(seventh_peer.node_id()));
+    assert!(host.has_dm_session(grp_peers[0].node_id()));
+    assert!(host.has_dm_session(pinned_id.node_id()));
+}
+
+/// KC-98 & KC-100: Verified Mode A `GroupData` with missing/out-of-sync sender chain signals
+/// `group_key_sync_needed` while relaying as `OpaqueTransit`, `SenderKeyReq` round-trips strictly
+/// over DM for authorized members only, same-(epoch, root) SKDs within 32 steps are treated as
+/// `SenderKeyUnchanged`, and `allow_group_member` clears prior revocations and stale watermarks.
+#[test]
+fn kc98_kc100_sender_key_req_reachable_skd_and_readd_revoked_member() {
+    let a_id = make_id("kc98-a");
+    let b_id = make_id("kc98-b");
+    let mut a = mk_node("kc98-a", NodeRole::Client);
+    let mut b = mk_node("kc98-b", NodeRole::Client);
+    pin(&mut a, &b_id);
+    pin(&mut b, &a_id);
+    let (sa, sb) = handshake(&a_id, &b_id, "kc98-ab");
+    a.install_dm_session_at(*b_id.node_id(), sa, 1_000).unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb, 1_000).unwrap();
+
+    let gid = [0x98u8; 32];
+    let mut ga = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    ga.allow_member(*a_id.node_id()).unwrap();
+    ga.allow_member(*b_id.node_id()).unwrap();
+    ga.set_sender_chain_for_epoch(*a_id.node_id(), 1, [0x41u8; 32])
+        .unwrap();
+    a.install_group(ga).unwrap();
+
+    let mut gb = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    gb.allow_member(*b_id.node_id()).unwrap();
+    gb.allow_member(*a_id.node_id()).unwrap();
+    gb.set_sender_chain_for_epoch(*b_id.node_id(), 1, [0x42u8; 32])
+        .unwrap();
+    b.install_group(gb).unwrap();
+
+    // 1. A sends GroupData while B has no sender chain for A -> B gets `OpaqueTransit` AND
+    //    `group_key_sync_needed = Some((0, a_id))` (after strict Ed25519 verification!).
+    let mut f = [0u8; 255];
+    let mut pt = [0u8; 255];
+    let mut ack = [0u8; 128];
+    let mut rly = [0u8; 255];
+    let gn = a
+        .send_group(0, &text_cbor("missing-key"), 3, false, &mut f)
+        .unwrap();
+    let rep = b.on_rx_frame(&f[..gn], 6.0, 2_000, &mut pt, &mut ack, &mut rly);
+    assert_eq!(rep.event, RxEvent::OpaqueTransit);
+    assert_eq!(rep.group_key_sync_needed, Some((0, *a_id.node_id())));
+
+    // Forged signature MUST drop with `AuthFailed` and `group_key_sync_needed == None`!
+    let mut bad = f[..gn].to_vec();
+    let last = bad.len() - 1;
+    bad[last] ^= 0x01;
+    let bad_rep = b.on_rx_frame(&bad, 6.0, 2_100, &mut pt, &mut ack, &mut rly);
+    assert_eq!(bad_rep.event, RxEvent::Dropped(DropReason::AuthFailed));
+    assert_eq!(bad_rep.group_key_sync_needed, None);
+
+    // 2. B builds `SenderKeyReq` DM -> A receives `SenderKeyRequested { group_idx: 0, src_id: b }`
+    //    with `pt` zeroized (never `DmDelivered`!).
+    let mut req_cbor = [0u8; 40];
+    let rc_len = SenderKeyReq { group_id: gid }
+        .encode_cbor(&mut req_cbor)
+        .unwrap();
+    assert_eq!(
+        SenderKeyReq::decode_cbor(&req_cbor[..rc_len])
+            .unwrap()
+            .group_id,
+        gid
+    );
+    let rqn = b
+        .build_sender_key_req_dm(0, *a_id.node_id(), 3, false, 2_200, &mut f)
+        .unwrap();
+    pt.fill(0xAA);
+    let a_req_rep = a.on_rx_frame(&f[..rqn], 6.0, 2_300, &mut pt, &mut ack, &mut rly);
+    assert_eq!(
+        a_req_rep.event,
+        RxEvent::SenderKeyRequested {
+            group_idx: 0,
+            src_id: *b_id.node_id(),
+        }
+    );
+    assert!(
+        pt[..rc_len].iter().all(|&x| x == 0),
+        "SenderKeyReq buffer must be zeroized"
+    );
+
+    // 3. A sends SKD -> B installs it; then A sends 2 group frames B misses and re-sends SKD ->
+    //    B treats the +2-step same-(epoch, root) SKD as `SenderKeyUnchanged` (`KC-98`).
+    let sn1 = a
+        .build_sender_key_dist_dm(0, *b_id.node_id(), 3, false, false, 2_400, &mut f)
+        .unwrap();
+    let b_skd1 = b.on_rx_frame(&f[..sn1], 6.0, 2_500, &mut pt, &mut ack, &mut rly);
+    assert!(matches!(b_skd1.event, RxEvent::SenderKeyInstalled { .. }));
+
+    let _ = a
+        .send_group(0, &text_cbor("missed-1"), 3, false, &mut f)
+        .unwrap();
+    let _ = a
+        .send_group(0, &text_cbor("missed-2"), 3, false, &mut f)
+        .unwrap();
+    let sn2 = a
+        .build_sender_key_dist_dm(0, *b_id.node_id(), 3, false, false, 2_600, &mut f)
+        .unwrap();
+    let b_skd2 = b.on_rx_frame(&f[..sn2], 6.0, 2_700, &mut pt, &mut ack, &mut rly);
+    assert!(
+        matches!(b_skd2.event, RxEvent::SenderKeyUnchanged { .. }),
+        "KC-98: same-(epoch, root) SKD 2 steps ahead must be SenderKeyUnchanged, got {:?}",
+        b_skd2.event
+    );
+
+    // 4. KC-100: B revokes A, then re-adds A via `allow_group_member` -> A's SKD installs cleanly
+    //    even without advancing epoch, and A's next GroupData decrypts!
+    b.revoke_group_member(0, *a_id.node_id()).unwrap();
+    let sn_rev = a
+        .build_sender_key_dist_dm(0, *b_id.node_id(), 3, false, false, 2_800, &mut f)
+        .unwrap();
+    let rev_rep = b.on_rx_frame(&f[..sn_rev], 6.0, 2_900, &mut pt, &mut ack, &mut rly);
+    assert_eq!(
+        rev_rep.event,
+        RxEvent::Dropped(DropReason::UnauthorizedMember)
+    );
+
+    b.allow_group_member(0, *a_id.node_id()).unwrap();
+    let sn_readd = a
+        .build_sender_key_dist_dm(0, *b_id.node_id(), 3, false, false, 3_000, &mut f)
+        .unwrap();
+    let readd_rep = b.on_rx_frame(&f[..sn_readd], 6.0, 3_100, &mut pt, &mut ack, &mut rly);
+    assert!(
+        matches!(readd_rep.event, RxEvent::SenderKeyInstalled { .. }),
+        "KC-100: re-added member SKD must install cleanly, got {:?}",
+        readd_rep.event
+    );
+    let gn_ok = a
+        .send_group(0, &text_cbor("readded-ok"), 3, false, &mut f)
+        .unwrap();
+    let dec_rep = b.on_rx_frame(&f[..gn_ok], 6.0, 3_200, &mut pt, &mut ack, &mut rly);
+    assert!(matches!(dec_rep.event, RxEvent::GroupDelivered { .. }));
+}
+
+/// PR #6 audit respin:
+/// 1. Replaying a missed signed `GROUP_DATA` frame behind the peer's committed replay-window
+///    maximum MUST NEVER set `group_key_sync_needed` (prevents keyless EU 1% duty-cycle DoS).
+/// 2. `SenderKeyReq` from a non-member DM peer or for a group the peer is not allow-listed in
+///    MUST be rejected with `UnauthorizedMember` (or `UnknownContext` for unknown `group_id`).
+/// 3. Recently-active (< 10 min) non-group owner chats AND active user-DM sessions MUST NEVER be
+///    evicted by remote group members or automated recovery handshakes, and `allow_member_auto`
+///    (`bench-dev`) peers MUST NOT evict any recently-active Tier 3 slot (`KC-01`).
+#[test]
+fn kc98_replay_gate_sender_key_req_auth_and_owner_chat_protection() {
+    let a_id = make_id("r6-a");
+    let b_id = make_id("r6-b");
+    let c_id = make_id("r6-c");
+    let mut a = mk_node("r6-a", NodeRole::Client);
+    let mut b = mk_node("r6-b", NodeRole::Client);
+    let mut c = mk_node("r6-c", NodeRole::Client);
+    pin(&mut a, &b_id);
+    pin(&mut b, &a_id);
+    pin(&mut a, &c_id);
+    pin(&mut c, &a_id);
+
+    let (sa_b, sb_a) = handshake(&a_id, &b_id, "r6-ab");
+    a.install_dm_session_at(*b_id.node_id(), sa_b, 1_000)
+        .unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb_a, 1_000)
+        .unwrap();
+    let (sess_c_to_a, sess_a_to_c) = handshake(&c_id, &a_id, "r6-ca");
+    c.install_dm_session_at(*a_id.node_id(), sess_c_to_a, 1_000)
+        .unwrap();
+    a.install_dm_session_at(*c_id.node_id(), sess_a_to_c, 1_000)
+        .unwrap();
+
+    // Group 0: Alice + Bob (NOT C). Group 1: Alice only (NOT Bob, NOT C).
+    let gid0 = [0x61u8; 32];
+    let gid1 = [0x62u8; 32];
+    let mut ga0 = GroupChannel::<16>::new(gid0, GroupMode::SignedSenderKeys, None).unwrap();
+    ga0.allow_member(*a_id.node_id()).unwrap();
+    ga0.allow_member(*b_id.node_id()).unwrap();
+    ga0.set_sender_chain_for_epoch(*a_id.node_id(), 1, [0xA1u8; 32])
+        .unwrap();
+    a.install_group(ga0).unwrap();
+
+    let mut ga1 = GroupChannel::<16>::new(gid1, GroupMode::SignedSenderKeys, None).unwrap();
+    ga1.allow_member(*a_id.node_id()).unwrap();
+    ga1.set_sender_chain_for_epoch(*a_id.node_id(), 1, [0xA2u8; 32])
+        .unwrap();
+    a.install_group(ga1).unwrap();
+
+    let mut gb0 = GroupChannel::<16>::new(gid0, GroupMode::SignedSenderKeys, None).unwrap();
+    gb0.allow_member(*b_id.node_id()).unwrap();
+    gb0.allow_member(*a_id.node_id()).unwrap();
+    gb0.set_sender_chain_for_epoch(*b_id.node_id(), 1, [0xB1u8; 32])
+        .unwrap();
+    b.install_group(gb0).unwrap();
+
+    let mut f = [0u8; 255];
+    let mut pt = [0u8; 255];
+    let mut ack = [0u8; 255];
+    let mut rly = [0u8; 255];
+
+    // Install Alice's chain on Bob via SKD.
+    let sn = a
+        .build_sender_key_dist_dm(0, *b_id.node_id(), 3, false, false, 1_500, &mut f)
+        .unwrap();
+    let rep = b.on_rx_frame(&f[..sn], 5.0, 1_600, &mut pt, &mut ack, &mut rly);
+    assert!(matches!(rep.event, RxEvent::SenderKeyInstalled { .. }));
+
+    // 1. Replay behind window: Alice sends frame #1 (missed by Bob), then #2..#12 (received by Bob,
+    //    advancing Bob's replay max and evicting #1 from the 8-slot skipped-key cache).
+    let mut missed_f1 = [0u8; 255];
+    let missed_len = a
+        .send_group(0, &text_cbor("missed-1"), 3, false, &mut missed_f1)
+        .unwrap();
+    for i in 2..=12u32 {
+        let n = a
+            .send_group(0, &text_cbor(&format!("ok-{i}")), 3, false, &mut f)
+            .unwrap();
+        let r = b.on_rx_frame(
+            &f[..n],
+            5.0,
+            2_000 + u64::from(i) * 100,
+            &mut pt,
+            &mut ack,
+            &mut rly,
+        );
+        assert!(matches!(r.event, RxEvent::GroupDelivered { .. }));
+    }
+    // Attacker replays genuine signed `missed_f1` (whose seq is strictly below Bob's replay max):
+    let replay_rep = b.on_rx_frame(
+        &missed_f1[..missed_len],
+        5.0,
+        4_000,
+        &mut pt,
+        &mut ack,
+        &mut rly,
+    );
+    assert_eq!(
+        replay_rep.group_key_sync_needed, None,
+        "replaying a missed signed frame behind replay max must NEVER trigger recovery"
+    );
+
+    // 2a. Non-member DM peer C sends valid SenderKeyReq for gid0 -> UnauthorizedMember!
+    let mut req_cbor = [0u8; kestrel_core::group::MAX_SENDER_KEY_REQ_CBOR_LEN];
+    let req0_len = SenderKeyReq { group_id: gid0 }
+        .encode_cbor(&mut req_cbor)
+        .unwrap();
+    let dm_c_len = c
+        .send_dm_directed(
+            *a_id.node_id(),
+            &req_cbor[..req0_len],
+            3,
+            false,
+            false,
+            None,
+            4_500,
+            false,
+            &mut f,
+        )
+        .unwrap();
+    let before_unauth = a.security_counters().unauthorized_members;
+    let c_rep = a.on_rx_frame(&f[..dm_c_len], 5.0, 4_600, &mut pt, &mut ack, &mut rly);
+    assert_eq!(
+        c_rep.event,
+        RxEvent::Dropped(DropReason::UnauthorizedMember),
+        "non-member DM peer must be rejected on SenderKeyReq"
+    );
+    assert_eq!(
+        a.security_counters().unauthorized_members,
+        before_unauth + 1
+    );
+
+    // 2b. Group-ID isolation: Bob (member of gid0 ONLY) requests gid1 -> UnauthorizedMember!
+    let req1_len = SenderKeyReq { group_id: gid1 }
+        .encode_cbor(&mut req_cbor)
+        .unwrap();
+    let dm_b_g1_len = b
+        .send_dm_directed(
+            *a_id.node_id(),
+            &req_cbor[..req1_len],
+            3,
+            false,
+            false,
+            None,
+            4_700,
+            false,
+            &mut f,
+        )
+        .unwrap();
+    let b_g1_rep = a.on_rx_frame(&f[..dm_b_g1_len], 5.0, 4_800, &mut pt, &mut ack, &mut rly);
+    assert_eq!(
+        b_g1_rep.event,
+        RxEvent::Dropped(DropReason::UnauthorizedMember),
+        "member of group 0 must NOT obtain sender key for group 1"
+    );
+
+    // 2c. Unknown group ID -> UnknownContext!
+    let req_unk_len = SenderKeyReq {
+        group_id: [0x99u8; 32],
+    }
+    .encode_cbor(&mut req_cbor)
+    .unwrap();
+    let dm_b_unk = b
+        .send_dm_directed(
+            *a_id.node_id(),
+            &req_cbor[..req_unk_len],
+            3,
+            false,
+            false,
+            None,
+            4_900,
+            false,
+            &mut f,
+        )
+        .unwrap();
+    let b_unk_rep = a.on_rx_frame(&f[..dm_b_unk], 5.0, 5_000, &mut pt, &mut ack, &mut rly);
+    assert_eq!(
+        b_unk_rep.event,
+        RxEvent::Dropped(DropReason::UnknownContext),
+        "unknown group_id SenderKeyReq must drop as UnknownContext"
+    );
+
+    // 3a. Owner private-chat 10-minute protection: 6 non-group owner chats MUST survive both
+    //     a remote owner-added group member handshake AND an automated recovery handshake!
+    let host_id = make_id("r6-host");
+    let mut host = mk_node("r6-host", NodeRole::Client);
+    let mut gh = GroupChannel::<16>::new([0x77u8; 32], GroupMode::SignedSenderKeys, None).unwrap();
+    gh.allow_member(*host_id.node_id()).unwrap();
+    let gm_remote = make_id("r6-gm-remote");
+    let gm_recov = make_id("r6-gm-recov");
+    let auto_peer = make_id("r6-auto-bench");
+    gh.allow_member(*gm_remote.node_id()).unwrap();
+    gh.allow_member(*gm_recov.node_id()).unwrap();
+    gh.allow_member_auto(*auto_peer.node_id()).unwrap();
+    assert!(gh.is_member_owner_added(*gm_remote.node_id()));
+    assert!(!gh.is_member_owner_added(*auto_peer.node_id()));
+    host.install_group(gh).unwrap();
+
+    let mut friends = Vec::new();
+    for i in 0..6u64 {
+        let fid = make_id(&format!("r6-friend-{i}"));
+        let (f_init, _) = handshake(&host_id, &fid, &format!("r6-f-{i}"));
+        host.install_dm_session_at(*fid.node_id(), f_init, 2_000 + i * 1_000)
+            .unwrap();
+        friends.push(fid);
+    }
+    let (_, gm_resp) = handshake(&gm_remote, &host_id, "r6-gm-resp");
+    assert_eq!(
+        host.install_dm_session_at(*gm_remote.node_id(), gm_resp, 10_000),
+        Err(NodeError::TableFull),
+        "remote group member must NOT evict recently-active non-group owner chats"
+    );
+    let (rec_init, _) = handshake(&host_id, &gm_recov, "r6-gm-rec");
+    assert_eq!(
+        host.install_recovery_dm_session_at(*gm_recov.node_id(), rec_init, 10_500),
+        Err(NodeError::TableFull),
+        "automated SKD recovery handshake must NOT evict recently-active non-group owner chats"
+    );
+    for fid in &friends {
+        assert!(host.has_dm_session(fid.node_id()));
+    }
+
+    // 3b. Active user-DM group members are also protected for 10 min, and `allow_member_auto`
+    //     peers NEVER evict even idle owner-added group slots (`KC-01` in `bench-dev`).
+    let alt_host_id = make_id("r6-host2");
+    let mut alt_host = mk_node("r6-host2", NodeRole::Client);
+    let mut alt_grp =
+        GroupChannel::<16>::new([0x78u8; 32], GroupMode::SignedSenderKeys, None).unwrap();
+    alt_grp.allow_member(*alt_host_id.node_id()).unwrap();
+    alt_grp.allow_member(*gm_remote.node_id()).unwrap();
+    alt_grp.allow_member_auto(*auto_peer.node_id()).unwrap();
+    let mut active_grp_peers = Vec::new();
+    for i in 0..6u64 {
+        let pid = make_id(&format!("r6-agm-{i}"));
+        alt_grp.allow_member(*pid.node_id()).unwrap();
+        active_grp_peers.push(pid);
+    }
+    alt_host.install_group(alt_grp).unwrap();
+    for (i, pid) in active_grp_peers.iter().enumerate() {
+        let (p_init, _) = handshake(&alt_host_id, pid, &format!("r6-agm-hs-{i}"));
+        alt_host
+            .install_dm_session_at(*pid.node_id(), p_init, 2_000 + (i as u64) * 500)
+            .unwrap();
+    }
+    // Auto-enrolled bench peer MUST NOT evict even idle owner-added group slots!
+    let (_, auto_resp) = handshake(&auto_peer, &alt_host_id, "r6-auto-resp");
+    assert_eq!(
+        alt_host.install_dm_session_at(*auto_peer.node_id(), auto_resp, 6_000),
+        Err(NodeError::TableFull),
+        "KC-01: auto-enrolled bench-dev peer must NEVER evict recent owner-engaged slots"
+    );
+    // Once owner sends real user text DMs (non-SKD) to all 6 group members, even an owner-added
+    // remote group member cannot evict those active private chats within 10 min!
+    for (i, pid) in active_grp_peers.iter().enumerate() {
+        alt_host
+            .send_dm_directed(
+                *pid.node_id(),
+                &text_cbor("private-chat"),
+                3,
+                false,
+                false,
+                None,
+                7_000 + (i as u64) * 100,
+                false,
+                &mut f,
+            )
+            .unwrap();
+    }
+    let (_, alt_gm_resp) = handshake(&gm_remote, &alt_host_id, "r6-gm2-resp");
+    assert_eq!(
+        alt_host.install_dm_session_at(*gm_remote.node_id(), alt_gm_resp, 8_000),
+        Err(NodeError::TableFull),
+        "remote group member must NOT evict group slots with recent owner user DMs"
+    );
+}
+
+/// PR #6 Must-Fix #1 (mutant-killing replay gate): 12 missed frames followed by the 13th
+/// delivered evicts the earliest missed frames from the 8-slot skipped-key cache. Replaying those
+/// undecryptable missed frames behind the replay maximum MUST NEVER set `group_key_sync_needed`
+/// (removing the replay gate causes this test to fail immediately), while a frame >128 steps
+/// ahead still triggers recovery and older-epoch / revoked-member frames never do.
+#[test]
+fn pr6_replay_gate_blocks_missed_frame_with_evicted_skipped_key() {
+    let a_id = make_id("pr6-gate-a");
+    let b_id = make_id("pr6-gate-b");
+    let mut a = mk_node("pr6-gate-a", NodeRole::Client);
+    let mut b = mk_node("pr6-gate-b", NodeRole::Client);
+    pin(&mut a, &b_id);
+    pin(&mut b, &a_id);
+    let (sa, sb) = handshake(&a_id, &b_id, "pr6-gate-ab");
+    a.install_dm_session_at(*b_id.node_id(), sa, 1_000).unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb, 1_000).unwrap();
+
+    let gid = [0x67u8; 32];
+    let mut ga = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    ga.allow_member(*a_id.node_id()).unwrap();
+    ga.allow_member(*b_id.node_id()).unwrap();
+    ga.set_sender_chain_for_epoch(*a_id.node_id(), 1, [0x31u8; 32])
+        .unwrap();
+    a.install_group(ga).unwrap();
+
+    let mut gb = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    gb.allow_member(*b_id.node_id()).unwrap();
+    gb.allow_member(*a_id.node_id()).unwrap();
+    gb.set_sender_chain_for_epoch(*b_id.node_id(), 1, [0x32u8; 32])
+        .unwrap();
+    b.install_group(gb).unwrap();
+
+    let mut f = [0u8; 255];
+    let sn = a
+        .build_sender_key_dist_dm(0, *b_id.node_id(), 3, false, false, 1_200, &mut f)
+        .unwrap();
+    assert!(matches!(
+        rx(&mut b, &f[..sn], 1_300).event,
+        RxEvent::SenderKeyInstalled { .. }
+    ));
+
+    // Hold 12 consecutive frames (0..12), then deliver #13 so the 8-slot skipped-key cache
+    // evicts the earliest 4 frames while advancing Bob's replay maximum to #13.
+    let mut held = Vec::new();
+    for i in 0..12u32 {
+        let n = a
+            .send_group(0, &text_cbor(&format!("held-{i}")), 3, false, &mut f)
+            .unwrap();
+        held.push(f[..n].to_vec());
+    }
+    let n13 = a
+        .send_group(0, &text_cbor("delivered-13"), 3, false, &mut f)
+        .unwrap();
+    assert!(matches!(
+        rx(&mut b, &f[..n13], 3_000).event,
+        RxEvent::GroupDelivered { .. }
+    ));
+
+    let mut undecryptable = 0usize;
+    let mut flagged = 0usize;
+    let mut pt = [0u8; 255];
+    let mut ack = [0u8; 255];
+    let mut rly = [0u8; 255];
+    for (i, frame) in held.iter().enumerate() {
+        let rep = b.on_rx_frame(frame, 5.0, 3_100 + i as u64, &mut pt, &mut ack, &mut rly);
+        if !matches!(rep.event, RxEvent::GroupDelivered { .. }) {
+            undecryptable += 1;
+            if rep.group_key_sync_needed.is_some() {
+                flagged += 1;
+            }
+        }
+    }
+    assert!(
+        undecryptable >= 4,
+        "at least 4 early missed frames must have had their skipped keys evicted (got {undecryptable})"
+    );
+    assert_eq!(
+        flagged, 0,
+        "undecryptable missed frames behind replay max must NEVER raise group_key_sync_needed"
+    );
+
+    // Genuinely ahead (>128 steps past current chain) MUST still raise `group_key_sync_needed`.
+    let mut far_len = 0usize;
+    for i in 0..135u32 {
+        far_len = a
+            .send_group(0, &text_cbor(&format!("far-{i}")), 3, false, &mut f)
+            .unwrap();
+    }
+    let far_rep = b.on_rx_frame(&f[..far_len], 5.0, 5_000, &mut pt, &mut ack, &mut rly);
+    assert_eq!(far_rep.event, RxEvent::OpaqueTransit);
+    assert_eq!(
+        far_rep.group_key_sync_needed,
+        Some((0, *a_id.node_id())),
+        "frame genuinely >128 steps ahead must still request sender key sync"
+    );
+
+    // Revoked member MUST NEVER raise `group_key_sync_needed`.
+    b.revoke_group_member(0, *a_id.node_id()).unwrap();
+    let n_rev = a
+        .send_group(0, &text_cbor("after-revoke"), 3, false, &mut f)
+        .unwrap();
+    let rev_rep = b.on_rx_frame(&f[..n_rev], 5.0, 6_000, &mut pt, &mut ack, &mut rly);
+    assert_eq!(
+        rev_rep.group_key_sync_needed, None,
+        "revoked member must never trigger sender key recovery"
+    );
+    b.allow_group_member(0, *a_id.node_id()).unwrap();
+
+    // Older-epoch frame after a newer-epoch chain is installed MUST NEVER raise the flag.
+    let mut a3 =
+        KestrelNode::<16, 8, 2>::new(make_id("pr6-gate-a"), NodeRole::Client, 3, 1000).unwrap();
+    pin(&mut a3, &b_id);
+    let mut ga3 = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    ga3.allow_member(*a_id.node_id()).unwrap();
+    ga3.allow_member(*b_id.node_id()).unwrap();
+    ga3.set_sender_chain_for_epoch(*a_id.node_id(), 3, [0x51u8; 32])
+        .unwrap();
+    a3.install_group(ga3).unwrap();
+    let (sa3, sb3) = handshake(&a_id, &b_id, "pr6-gate-ep3");
+    a3.install_dm_session_at(*b_id.node_id(), sa3, 7_000)
+        .unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb3, 7_000)
+        .unwrap();
+    let sn3 = a3
+        .build_sender_key_dist_dm(0, *b_id.node_id(), 3, false, false, 7_100, &mut f)
+        .unwrap();
+    assert!(matches!(
+        rx(&mut b, &f[..sn3], 7_200).event,
+        RxEvent::SenderKeyInstalled { .. }
+    ));
+    let old_ep_rep = b.on_rx_frame(&held[0], 5.0, 7_300, &mut pt, &mut ack, &mut rly);
+    assert_eq!(
+        old_ep_rep.group_key_sync_needed, None,
+        "frame from epoch older than installed chain must never raise group_key_sync_needed"
+    );
+}
+
+/// PR #6 Should-Fix: Automated recovery handshakes (`install_recovery_dm_session_at`) to a
+/// **pinned** group member MUST NEVER evict recently-active owner chats, while still recycling
+/// an idle group slot when one is available.
+#[test]
+fn pr6_recovery_handshake_to_pinned_member_never_evicts_active_owner_chat() {
+    for pinned in [false, true] {
+        let hi = make_id("pr6-pin-host");
+        let mut host = mk_node("pr6-pin-host", NodeRole::Client);
+        let mut grp =
+            GroupChannel::<16>::new([0x68u8; 32], GroupMode::SignedSenderKeys, None).unwrap();
+        grp.allow_member(*hi.node_id()).unwrap();
+        grp.set_sender_chain_for_epoch(*hi.node_id(), 1, [0x18u8; 32])
+            .unwrap();
+        host.install_group(grp).unwrap();
+
+        let members: Vec<NodeIdentity> =
+            (0..4).map(|i| make_id(&format!("pr6-pin-m{i}"))).collect();
+        for (i, m) in members.iter().enumerate() {
+            // Pin M0, M1, M2 when `pinned=true`, leaving M3 as an unpinned owner-added member for
+            // the idle-group-slot recycling check below.
+            if pinned && i < 3 {
+                pin(&mut host, m);
+            }
+            host.allow_group_member(0, *m.node_id()).unwrap();
+        }
+        let friends: Vec<NodeIdentity> =
+            (0..6).map(|i| make_id(&format!("pr6-pin-f{i}"))).collect();
+        let mut f = [0u8; 255];
+        for (i, fr) in friends.iter().enumerate() {
+            let (s, _) = handshake(&hi, fr, &format!("pr6-pin-fhs-{i}"));
+            host.install_dm_session_at(*fr.node_id(), s, 1_000 + i as u64 * 100)
+                .unwrap();
+            host.send_dm_directed(
+                *fr.node_id(),
+                &text_cbor("owner-chat"),
+                3,
+                false,
+                false,
+                None,
+                2_000 + i as u64 * 100,
+                false,
+                &mut f,
+            )
+            .unwrap();
+        }
+        // When `pinned=true`, fill the 2 pinned-reserved slots with M0 & M1 so all 8 session
+        // slots are occupied (2 pinned + 6 active unpinned owner chats).
+        if pinned {
+            for (i, m) in members.iter().take(2).enumerate() {
+                let (_, r) = handshake(m, &hi, &format!("pr6-pin-m{i}-fill"));
+                host.install_dm_session_at(*m.node_id(), r, 3_000 + i as u64 * 100)
+                    .unwrap();
+            }
+        }
+        // Automated recovery handshake to M2 (pinned or unpinned) at t=60 s MUST NOT evict any
+        // of the 6 active owner chats!
+        let (rec_s, _) = handshake(&hi, &members[2], "pr6-pin-m2-rec");
+        let res = host.install_recovery_dm_session_at(*members[2].node_id(), rec_s, 60_000);
+        assert_eq!(
+            res,
+            Err(NodeError::TableFull),
+            "pinned={pinned}: recovery handshake must NEVER evict active owner chats"
+        );
+        for fr in &friends {
+            assert!(
+                host.has_dm_session(fr.node_id()),
+                "pinned={pinned}: owner chat must remain intact"
+            );
+        }
+
+        // Now free one friend and place an unpinned idle key-only group slot (M3) in that slot;
+        // recovery to M2 (even pinned!) MUST succeed by recycling M3 while keeping all 5 active
+        // owner chats!
+        assert!(host.remove_dm_session(friends[5].node_id()));
+        let (_, m3_resp) = handshake(&members[3], &hi, "pr6-pin-m3");
+        host.install_dm_session_at(*members[3].node_id(), m3_resp, 61_000)
+            .unwrap();
+        let (rec_s2, _) = handshake(&hi, &members[2], "pr6-pin-m2-rec2");
+        assert!(
+            host.install_recovery_dm_session_at(*members[2].node_id(), rec_s2, 62_000)
+                .is_ok(),
+            "pinned={pinned}: recovery handshake should recycle idle group slot"
+        );
+        assert!(!host.has_dm_session(members[3].node_id()));
+        for fr in friends.iter().take(5) {
+            assert!(host.has_dm_session(fr.node_id()));
+        }
+    }
+}
+
+/// PR #6 RFC-0003 §5.1 + session protection teeth:
+/// 1. `build_sender_key_req_dm` sets `want_ack = false` (no reliable-DM slot consumed).
+/// 2. Key-only traffic (`SKD` + `SenderKeyReq`) on 6 group slots does not mark them as owner chats.
+/// 3. Received user DMs protect group slots for the full 10 minutes (holds at 9 min, ends after 10).
+#[test]
+fn pr6_sender_key_req_no_ack_and_user_dm_ten_minute_protection() {
+    let hi = make_id("pr6-dmw-host");
+    let mut host = mk_node("pr6-dmw-host", NodeRole::Client);
+    let gid = [0x69u8; 32];
+    let mut g = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    g.allow_member(*hi.node_id()).unwrap();
+    g.set_sender_chain_for_epoch(*hi.node_id(), 1, [0x33u8; 32])
+        .unwrap();
+    let members: Vec<NodeIdentity> = (0..8).map(|i| make_id(&format!("pr6-dmw-m{i}"))).collect();
+    for m in &members {
+        g.allow_member(*m.node_id()).unwrap();
+    }
+    host.install_group(g).unwrap();
+
+    let mut peers = Vec::new();
+    for (i, m) in members.iter().take(6).enumerate() {
+        let (sm, sh) = handshake(m, &hi, &format!("pr6-dmw-hs-{i}"));
+        host.install_dm_session_at(*m.node_id(), sh, 1_000 + i as u64 * 100)
+            .unwrap();
+        let mut n = mk_node(&format!("pr6-dmw-m{i}"), NodeRole::Client);
+        pin(&mut n, &hi);
+        n.install_dm_session_at(*hi.node_id(), sm, 1_000).unwrap();
+        peers.push(n);
+    }
+
+    // 1. Verify `SenderKeyReq` has `want_ack == false` AND key-only traffic doesn't block M6.
+    let mut f = [0u8; 255];
+    for m in members.iter().take(6) {
+        let _ = host
+            .build_sender_key_dist_dm(0, *m.node_id(), 3, false, false, 2_000, &mut f)
+            .unwrap();
+        let req_len = host
+            .build_sender_key_req_dm(0, *m.node_id(), 3, false, 2_100, &mut f)
+            .unwrap();
+        let hdr = kestrel_core::wire::FrameHeader::decode(&f[..req_len], 255).unwrap();
+        assert!(
+            !hdr.want_ack,
+            "RFC-0003 §5.1: SenderKeyReq must have want_ack=false"
+        );
+    }
+    let (_, s6_key) = handshake(&members[6], &hi, "pr6-dmw-m6-key");
+    assert!(
+        host.install_dm_session_at(*members[6].node_id(), s6_key, 2_500)
+            .is_ok(),
+        "key-only traffic must not prevent another owner-added group member from recycling a slot"
+    );
+
+    // 2. Re-populate all 6 slots with members 0..6 and deliver a RECEIVED user DM from each.
+    let _ = host.remove_dm_session(members[6].node_id());
+    for (i, m) in members.iter().take(6).enumerate() {
+        if !host.has_dm_session(m.node_id()) {
+            let (sm, sh) = handshake(m, &hi, &format!("pr6-dmw-hs2-{i}"));
+            host.install_dm_session_at(*m.node_id(), sh, 3_000 + i as u64 * 50)
+                .unwrap();
+            peers[i]
+                .install_dm_session_at(*hi.node_id(), sm, 3_000)
+                .unwrap();
+        }
+        let n = peers[i]
+            .send_dm_directed(
+                *hi.node_id(),
+                &text_cbor("hi owner"),
+                3,
+                false,
+                false,
+                None,
+                3_500 + i as u64 * 10,
+                false,
+                &mut f,
+            )
+            .unwrap();
+        assert!(matches!(
+            rx(&mut host, &f[..n], 3_600 + i as u64 * 10).event,
+            RxEvent::DmDelivered { .. }
+        ));
+    }
+    let (_, s7_9m) = handshake(&members[7], &hi, "pr6-dmw-m7-9m");
+    assert_eq!(
+        host.install_dm_session_at(*members[7].node_id(), s7_9m, 3_600 + 9 * 60_000),
+        Err(NodeError::TableFull),
+        "received user DMs must protect group slots at 9 minutes"
+    );
+    let (_, s7_10m) = handshake(&members[7], &hi, "pr6-dmw-m7-10m");
+    assert!(
+        host.install_dm_session_at(*members[7].node_id(), s7_10m, 3_600 + 10 * 60_000 + 1_000)
+            .is_ok(),
+        "protection must end after 10 minutes of user-DM idleness"
     );
 }
