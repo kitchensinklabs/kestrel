@@ -982,7 +982,7 @@ async fn main(spawner: Spawner) {
             tx_timeout_ms: 1_000,
         };
 
-        let mut app = BenchApp::init_persistent(
+        let mut app = BenchApp::new_persistent_staged(
             "nrf52840-dongle",
             NodeRole::Client,
             NullSx126xBus,
@@ -994,6 +994,7 @@ async fn main(spawner: Spawner) {
             NoopDisplay,
             storage,
         );
+        app.finish_persistent_boot();
         app.set_ble_only_mode();
         app.set_flash_wear_profile(FlashWearProfile::Nvmc10k);
         let sdc =
@@ -1172,7 +1173,7 @@ async fn main(spawner: Spawner) {
             tx_timeout_ms: 8_000,
         };
 
-        let mut app = BenchApp::init_persistent(
+        let mut app = BenchApp::new_persistent_staged(
             "t-echo",
             NodeRole::Client,
             radio_bus,
@@ -1184,6 +1185,7 @@ async fn main(spawner: Spawner) {
             epd,
             storage,
         );
+        app.finish_persistent_boot();
         let sdc =
             start_mpsl_usb_and_ble(spawner, mpsl_p, usbd_peri, nvmc_peri, sdc_p, sdc_rng).await;
         app.set_ui_theme(UiTheme::Light);
@@ -1368,7 +1370,7 @@ async fn main(spawner: Spawner) {
             tx_timeout_ms: 8_000,
         };
 
-        let mut app = BenchApp::init_persistent(
+        let mut app = BenchApp::new_persistent_staged(
             "t-echo-lite",
             NodeRole::Client,
             radio_bus,
@@ -1380,6 +1382,7 @@ async fn main(spawner: Spawner) {
             epd,
             storage,
         );
+        app.finish_persistent_boot();
         let sdc =
             start_mpsl_usb_and_ble(spawner, mpsl_p, usbd_peri, nvmc_peri, sdc_p, sdc_rng).await;
         app.set_ui_theme(UiTheme::Light);

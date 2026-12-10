@@ -663,6 +663,17 @@ struct PendingHandshake {
     initiated_ms: u64,
 }
 
+struct BootPrep {
+    identity: NodeIdentity,
+    active_role: NodeRole,
+    epoch: u16,
+    storage_ok: bool,
+    fault_mode: Option<&'static str>,
+    flavour_matched: bool,
+    companion_s_priv: [u8; 32],
+    bonded_client: Option<[u8; 32]>,
+}
+
 /// Storage-medium endurance profile governing the ordinary-traffic KENC flash budget (`KC-53`).
 ///
 /// Derived from a 5-year 24/7 continuous service-life target across two alternating KENC slots:
@@ -731,6 +742,7 @@ pub struct BenchApp<
     display: D,
     storage: S,
     storage_ok: bool,
+    boot_flavour_matched: bool,
     lora_cfg: LoRaConfig,
     rf_power: BoardRfPower,
     region: RegionProfile,
@@ -903,6 +915,7 @@ impl<
     /// Initialize hardware TRNG or persisted `KENC` v1 identity, monotonic boot epoch,
     /// SX126x radio, status LED, display, and Kestrel node engine with default bare-SX1262 RF power.
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     pub fn init_persistent(
         board_name: &'static str,
         default_role: NodeRole,
@@ -930,11 +943,44 @@ impl<
         )
     }
 
-    /// Initialize hardware TRNG or persisted `KENC` v1 identity, monotonic boot epoch,
-    /// SX126x radio (using board-specific `rf_power` PA gain, max drive, and initial drive, `KA-55`),
-    /// status LED, display, and Kestrel node engine.
+    /// Stage 1 of two-step low-stack persistent boot (`new_persistent_staged` +
+    /// [`Self::finish_persistent_boot`]): runs boot TRNG/identity/epoch checks and returns `Self`
+    /// as a pure tail expression so embedded executors (`esp32s3`, `esp32p4`, `nrf52840`) write
+    /// `BenchApp` straight into their static task pool without a duplicate `~55 KiB` stack frame.
     #[allow(clippy::too_many_arguments)]
-    pub fn init_persistent_with_rf_power(
+    #[inline(never)]
+    pub fn new_persistent_staged(
+        board_name: &'static str,
+        default_role: NodeRole,
+        bus: B,
+        hw_cfg: Sx126xHardwareConfig,
+        console: C,
+        rng: G,
+        clock: T,
+        led: L,
+        display: D,
+        storage: S,
+    ) -> Self {
+        Self::new_persistent_staged_with_rf_power(
+            board_name,
+            default_role,
+            bus,
+            hw_cfg,
+            BoardRfPower::BARE_SX1262,
+            console,
+            rng,
+            clock,
+            led,
+            display,
+            storage,
+        )
+    }
+
+    /// Stage 1 of two-step low-stack persistent boot with board-specific RF PA configuration (`KA-55`).
+    /// Call [`Self::finish_persistent_boot`] immediately after construction.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub fn new_persistent_staged_with_rf_power(
         board_name: &'static str,
         default_role: NodeRole,
         bus: B,
@@ -943,10 +989,162 @@ impl<
         mut console: C,
         mut rng: G,
         clock: T,
-        mut led: L,
+        led: L,
         display: D,
         mut storage: S,
     ) -> Self {
+        let (mut prep, _) = Self::prepare_boot_identity(
+            board_name,
+            default_role,
+            &mut console,
+            &mut rng,
+            &mut storage,
+        );
+        let boot_ms = clock.now_ms();
+        let companion = CompanionServer::new(prep.companion_s_priv, prep.bonded_client);
+        prep.companion_s_priv.zeroize();
+        Self {
+            board_name,
+            radio: Sx126xRadio::new(bus, hw_cfg),
+            console,
+            rng,
+            clock,
+            led,
+            display,
+            storage,
+            storage_ok: prep.storage_ok,
+            boot_flavour_matched: prep.flavour_matched,
+            lora_cfg: BENCH_LORA_CONFIG,
+            rf_power,
+            region: RegionProfile::for_region(RegionId::BenchUnlicensed),
+            node: KestrelNode::<16, 8, 2>::new(prep.identity, prep.active_role, prep.epoch, 1000)
+                .unwrap_or_else(|_| unreachable!()),
+            companion,
+            pairing_requested_ms: 0,
+            pairing_timeout_streak: 0,
+            pairing_cooldown_until_ms: 0,
+            pending_hs: None,
+            tx_queue: [PendingTx::empty(); MAX_PENDING_TX],
+            cmd_buf: [0u8; CMD_BUF_LEN],
+            cmd_len: 0,
+            require_relayed: false,
+            next_beacon_ms: boot_ms,
+            boot_beacons_sent: 0,
+            periodic_beacons_sent: 0,
+            last_keystore_save_ms: boot_ms,
+            keystore_saves_hour_start_ms: boot_ms,
+            keystore_saves_this_hour: 0,
+            keystore_save_backoff_until_ms: 0,
+            keystore_save_fail_streak: 0,
+            last_skd_recip_peer: None,
+            led_activity_until_ms: boot_ms.saturating_add(400),
+            silicon_ver: [b'?'; 6],
+            radio_ready: false,
+            ble_only: false,
+            relay_count: 0,
+            last_rssi: 0,
+            last_snr_tenths: 0,
+            last_sas: None,
+            pair_sas: None,
+            gateway_peers: [None; 4],
+            pending_factory_reset_halt_ms: None,
+            last_replay_save_ms: boot_ms,
+            replay_saves_hour_start_ms: boot_ms,
+            replay_saves_this_hour: 0,
+            replay_save_backoff_until_ms: 0,
+            replay_save_fail_streak: 0,
+            last_groups_save_ms: boot_ms,
+            groups_saves_hour_start_ms: boot_ms,
+            groups_saves_this_hour: 0,
+            groups_save_backoff_until_ms: 0,
+            groups_save_fail_streak: 0,
+            groups_ever_saved: false,
+            last_skd_save_ms: 0,
+            skd_saves_hour_start_ms: boot_ms,
+            skd_saves_this_hour: 0,
+            flash_wear_profile: FlashWearProfile::Nor100k,
+            ordinary_commits_day_start_ms: boot_ms,
+            ordinary_commits_this_day: 0,
+            headline: [0u8; 32],
+            headline_len: 0,
+            last_msg: [0u8; 48],
+            last_msg_len: 0,
+            compose: [0u8; 64],
+            compose_len: 0,
+            kb_open: false,
+            kb_layer: 1,
+            kb_pressed: None,
+            brightness_pct: 100,
+            ui_theme: UiTheme::Dark,
+            ui_page: 0,
+            chat_filter: ChatFilter::All,
+            selected_peer: None,
+            chat_log: [ChatEntry::empty(); 6],
+            chat_count: 0,
+            geotz: GeoTzResolver::new(),
+            last_clock_minute: None,
+            peer_chain_epochs: [([0u8; 8], 0u16); 16],
+            peer_custom_skd: [false; 16],
+            admin_gate: AdminController::new(true, board_id_for_name(board_name), 13),
+            last_admin_challenge: None,
+            bridge: OpaqueBridge::new(DEFAULT_BRIDGE_MAX_HOPS, 32, 10_000),
+            bridge_enabled: false,
+            bridge_dn_window_ms: 0,
+            bridge_dn_airtime_ms: 0,
+            fault_mode: prep.fault_mode,
+            piconet: PiconetManager::new(),
+            ble_ui_state: BleLinkUiState::Idle,
+            ble_tx_queue: [BlePendingTx::empty(); 4],
+            ble_rx_count: 0,
+            ble_tx_count: 0,
+            display_dirty: true,
+            last_display_ms: 0,
+        }
+    }
+
+    /// Initialize hardware TRNG or persisted `KENC` v1 identity, monotonic boot epoch,
+    /// SX126x radio (using board-specific `rf_power` PA gain, max drive, and initial drive, `KA-55`),
+    /// status LED, display, and Kestrel node engine.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub fn init_persistent_with_rf_power(
+        board_name: &'static str,
+        default_role: NodeRole,
+        bus: B,
+        hw_cfg: Sx126xHardwareConfig,
+        rf_power: BoardRfPower,
+        console: C,
+        rng: G,
+        clock: T,
+        led: L,
+        display: D,
+        storage: S,
+    ) -> Self {
+        let mut app = Self::new_persistent_staged_with_rf_power(
+            board_name,
+            default_role,
+            bus,
+            hw_cfg,
+            rf_power,
+            console,
+            rng,
+            clock,
+            led,
+            display,
+            storage,
+        );
+        app.finish_persistent_boot();
+        app
+    }
+
+    #[inline(never)]
+    fn prepare_boot_identity(
+        board_name: &'static str,
+        default_role: NodeRole,
+        console: &mut C,
+        rng: &mut G,
+        storage: &mut S,
+    ) -> (BootPrep, &'static [u8; 4]) {
         let mut storage_ok = storage.is_persistent();
         let mut fault_mode: Option<&'static str> = None;
 
@@ -954,7 +1152,7 @@ impl<
         // A production build MUST NEVER silently trust KENC state provisioned by a `bench-dev`
         // image (which can carry public `BENCH_GROUP_MASTER` chains, plaintext-approved companion
         // bonds, or plaintext-added admins).
-        let current_flavour_tag: &[u8; 4] = if cfg!(any(
+        let current_flavour_tag: &'static [u8; 4] = if cfg!(any(
             feature = "insecure-bench-group",
             feature = "debug-plaintext-cli"
         )) {
@@ -976,7 +1174,7 @@ impl<
                     storage_ok = false;
                     fault_mode = Some("FLAVOUR FAULT");
                     let _ = writeln!(
-                        ConsoleWriter(&mut console),
+                        ConsoleWriter(console),
                         "[KESTREL FAULT] reason=dev_state_in_prod_build mode=tx_disabled action=erase_kenc_or_hold_btn_5s"
                     );
                 }
@@ -985,7 +1183,7 @@ impl<
                     storage_ok = false;
                     fault_mode = Some("STORAGE FAULT");
                     let _ = writeln!(
-                        ConsoleWriter(&mut console),
+                        ConsoleWriter(console),
                         "[KESTREL FAULT] reason=flavour_read_failed mode=tx_disabled"
                     );
                 }
@@ -995,12 +1193,12 @@ impl<
         // 0. Boot-time hardware RNG health check (`KA-14`, `KA-17`, `KC-25`):
         // Runs on EVERY boot (not only virgin boot!) so a degraded/stuck TRNG on an already
         // provisioned device fails closed immediately before any ephemeral Noise/nonce draw.
-        let rng_healthy = rng_health_check(&mut rng);
+        let rng_healthy = rng_health_check(rng);
         if !rng_healthy && fault_mode.is_none() {
             storage_ok = false;
             fault_mode = Some("ENTROPY FAULT");
             let _ = writeln!(
-                ConsoleWriter(&mut console),
+                ConsoleWriter(console),
                 "[KESTREL FAULT] reason=entropy_health_failed mode=tx_disabled"
             );
         }
@@ -1030,7 +1228,7 @@ impl<
                             storage_ok = false;
                             fault_mode = Some("STORAGE FAULT");
                             let _ = writeln!(
-                                ConsoleWriter(&mut console),
+                                ConsoleWriter(console),
                                 "[KESTREL FAULT] reason=identity_corrupt mode=tx_disabled"
                             );
                             None
@@ -1042,7 +1240,7 @@ impl<
                     storage_ok = false;
                     fault_mode = Some("STORAGE FAULT");
                     let _ = writeln!(
-                        ConsoleWriter(&mut console),
+                        ConsoleWriter(console),
                         "[KESTREL FAULT] reason=storage_read_failed mode=tx_disabled"
                     );
                     None
@@ -1052,7 +1250,7 @@ impl<
                         storage_ok = false;
                         fault_mode = Some("ENTROPY FAULT");
                         let _ = writeln!(
-                            ConsoleWriter(&mut console),
+                            ConsoleWriter(console),
                             "[KESTREL FAULT] reason=entropy_health_failed mode=tx_disabled"
                         );
                         None
@@ -1070,7 +1268,7 @@ impl<
                             storage_ok = false;
                             fault_mode = Some("ENTROPY FAULT");
                             let _ = writeln!(
-                                ConsoleWriter(&mut console),
+                                ConsoleWriter(console),
                                 "[KESTREL FAULT] reason=rng_draw_failed mode=tx_disabled"
                             );
                             None
@@ -1092,7 +1290,7 @@ impl<
                                     storage_ok = false;
                                     fault_mode = Some("ENTROPY FAULT");
                                     let _ = writeln!(
-                                        ConsoleWriter(&mut console),
+                                        ConsoleWriter(console),
                                         "[KESTREL FAULT] reason=identity_reject mode=tx_disabled"
                                     );
                                     None
@@ -1125,8 +1323,7 @@ impl<
         // Fail closed into receive-only fault mode on any epoch or dual-slot commit error rather than
         // falling back to `epoch = 1` (which causes nonce/keystream reuse and zombie replay rejection).
         let epoch = if storage_ok && fault_mode.is_none() {
-            match KestrelNode::<16, 8, 2>::advance_boot_epoch_strict(&mut storage, identity_existed)
-            {
+            match KestrelNode::<16, 8, 2>::advance_boot_epoch_strict(storage, identity_existed) {
                 Ok(ep) => {
                     if let Some((mut new_ed, mut new_xs)) = pending_new_identity.take() {
                         id_buf[0..32].copy_from_slice(&new_ed);
@@ -1137,7 +1334,7 @@ impl<
                             storage_ok = false;
                             fault_mode = Some("STORAGE FAULT");
                             let _ = writeln!(
-                                ConsoleWriter(&mut console),
+                                ConsoleWriter(console),
                                 "[KESTREL FAULT] reason=identity_persist_failed mode=tx_disabled"
                             );
                         }
@@ -1147,7 +1344,7 @@ impl<
                         storage_ok = false;
                         fault_mode = Some("EPOCH FAULT");
                         let _ = writeln!(
-                            ConsoleWriter(&mut console),
+                            ConsoleWriter(console),
                             "[KESTREL FAULT] reason=epoch_dual_commit_failed mode=rx_only"
                         );
                     }
@@ -1161,7 +1358,7 @@ impl<
                     storage_ok = false;
                     fault_mode = Some("EPOCH FAULT");
                     let _ = writeln!(
-                        ConsoleWriter(&mut console),
+                        ConsoleWriter(console),
                         "[KESTREL FAULT] reason=epoch_advance_failed mode=rx_only"
                     );
                     1
@@ -1197,15 +1394,61 @@ impl<
                 (id, inert_xs)
             }
         };
-        let mut node = KestrelNode::<16, 8, 2>::new(identity, active_role, epoch, 1000)
-            .unwrap_or_else(|_| unreachable!());
-        node.set_defer_tx_accounting(true);
-        if storage_ok && fault_mode.is_none() && node.restore_persisted_state(&mut storage).is_err()
+
+        let companion_s_priv = hkdf_expand_32(&x_seed, &[b"kestrel-v1-companion-static"]);
+        x_seed.zeroize();
+        let mut bonded_buf = [0u8; 32];
+        let bonded_client = if storage_ok && fault_mode.is_none() {
+            match storage.read(COMPANION_CLIENT_STORAGE_KEY, &mut bonded_buf) {
+                Ok(32) => Some(bonded_buf),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        (
+            BootPrep {
+                identity,
+                active_role,
+                epoch,
+                storage_ok,
+                fault_mode,
+                flavour_matched,
+                companion_s_priv,
+                bonded_client,
+            },
+            current_flavour_tag,
+        )
+    }
+
+    /// Stage 2 of two-step low-stack persistent boot: restores persisted KENC state, stamps the
+    /// active build flavour (`KA-56`), configures SX126x radio & region, prints the boot banner,
+    /// and flushes the initial display frame — operating purely on `&mut self` (`0 B` `BenchApp`
+    /// stack copy).
+    #[inline(never)]
+    pub fn finish_persistent_boot(&mut self) {
+        let flavour_matched = self.boot_flavour_matched;
+        let current_flavour_tag: &'static [u8; 4] = if cfg!(any(
+            feature = "insecure-bench-group",
+            feature = "debug-plaintext-cli"
+        )) {
+            FLAVOUR_TAG_BDEV
+        } else {
+            FLAVOUR_TAG_PROD
+        };
+        self.node.set_defer_tx_accounting(true);
+        if self.storage_ok
+            && self.fault_mode.is_none()
+            && self
+                .node
+                .restore_persisted_state(&mut self.storage)
+                .is_err()
         {
-            storage_ok = false;
-            fault_mode = Some("STORAGE FAULT");
+            self.storage_ok = false;
+            self.fault_mode = Some("STORAGE FAULT");
             let _ = writeln!(
-                ConsoleWriter(&mut console),
+                ConsoleWriter(&mut self.console),
                 "[KESTREL FAULT] reason=state_restore_failed mode=rx_only"
             );
         }
@@ -1213,14 +1456,15 @@ impl<
         // Install or preserve Mode A (Ed25519-Signed Sender Keys) bench group:
         // - If `groups.bin` restored rotated sender chains from KENC flash, preserve them intact!
         // - Fill any missing own/peer bench chains so virgin/unrekeyed boards work out-of-the-box.
-        let own_id = *node.identity().node_id();
-        let own_epoch = node.epoch();
+        let own_id = *self.node.identity().node_id();
+        let own_epoch = self.node.epoch();
         let mut restored_peers: [([u8; 8], u16); 16] = [([0u8; 8], 0u16); 16];
         let mut restored_peer_cnt = 0usize;
-        for rec in node
+        for rec in self
+            .node
             .keystore()
             .pinned_iter()
-            .chain(node.keystore().observed_iter())
+            .chain(self.node.keystore().observed_iter())
         {
             if rec.last_beacon_epoch > 0 {
                 if let Some(slot) = restored_peers.get_mut(restored_peer_cnt) {
@@ -1229,17 +1473,18 @@ impl<
                 }
             }
         }
-        let peer_chain_epochs = restored_peers;
+        self.peer_chain_epochs = restored_peers;
         #[cfg(feature = "insecure-bench-group")]
         {
-            let has_persisted_bench_grp = node
+            let has_persisted_bench_grp = self
+                .node
                 .group(0)
                 .is_some_and(|g| g.group_id() == &BENCH_GROUP_ID);
             // Bench-dev mode: always synchronize own chain to `own_epoch` (which incremented on
             // reboot) and synchronize restored peers to their last known beacon epoch so stale
             // ratcheted chains saved in `groups.bin` never permanently desynchronize group chat.
             if has_persisted_bench_grp {
-                if let Some(grp) = node.group_mut(0) {
+                if let Some(grp) = self.node.group_mut(0) {
                     let _ = grp.allow_member(own_id);
                     let _ =
                         grp.set_sender_chain(own_id, derive_bench_sender_chain(&own_id, own_epoch));
@@ -1259,7 +1504,7 @@ impl<
                     let _ = grp.allow_member(pid);
                     let _ = grp.set_sender_chain(pid, chain);
                 }
-                let _ = node.install_group(grp);
+                let _ = self.node.install_group(grp);
             }
         }
         #[cfg(not(feature = "insecure-bench-group"))]
@@ -1268,14 +1513,15 @@ impl<
             // shared group ID, and fail closed if legacy un-stamped `bench-dev` flash left
             // `BENCH_GROUP_ID` in `groups.bin`.
             let has_legacy_bench_grp = (0..2).any(|idx| {
-                node.group(idx)
+                self.node
+                    .group(idx)
                     .is_some_and(|g| g.group_id() == &BENCH_GROUP_ID)
             });
-            if has_legacy_bench_grp && fault_mode.is_none() {
-                storage_ok = false;
-                fault_mode = Some("FLAVOUR FAULT");
+            if has_legacy_bench_grp && self.fault_mode.is_none() {
+                self.storage_ok = false;
+                self.fault_mode = Some("FLAVOUR FAULT");
                 let _ = writeln!(
-                    ConsoleWriter(&mut console),
+                    ConsoleWriter(&mut self.console),
                     "[KESTREL FAULT] reason=legacy_bench_group_in_prod_build mode=tx_disabled action=erase_kenc_or_hold_btn_5s"
                 );
             }
@@ -1283,17 +1529,18 @@ impl<
         }
 
         // Stamp KENC storage with the active build flavour once clean boot verification passes (`KA-56`).
-        if storage_ok
-            && fault_mode.is_none()
+        if self.storage_ok
+            && self.fault_mode.is_none()
             && !flavour_matched
-            && storage
+            && self
+                .storage
                 .write(FLAVOUR_STORAGE_KEY, current_flavour_tag)
                 .is_err()
         {
-            storage_ok = false;
-            fault_mode = Some("STORAGE FAULT");
+            self.storage_ok = false;
+            self.fault_mode = Some("STORAGE FAULT");
             let _ = writeln!(
-                ConsoleWriter(&mut console),
+                ConsoleWriter(&mut self.console),
                 "[KESTREL FAULT] reason=flavour_persist_failed mode=tx_disabled"
             );
         }
@@ -1302,15 +1549,15 @@ impl<
         // Security (`KC-62`): Unknown or corrupt `region.bin` bytes MUST fail closed into
         // `STORAGE FAULT` rather than silently reverting to 100%-duty `BenchUnlicensed`.
         let mut reg_buf = [0u8; 4];
-        let active_region = if storage_ok && fault_mode.is_none() {
-            match storage.read(REGION_STORAGE_KEY, &mut reg_buf) {
+        let active_region = if self.storage_ok && self.fault_mode.is_none() {
+            match self.storage.read(REGION_STORAGE_KEY, &mut reg_buf) {
                 Ok(1) => match region_id_from_u8(reg_buf[0]) {
                     Some(rid) => RegionProfile::for_region(rid),
                     None => {
-                        storage_ok = false;
-                        fault_mode = Some("STORAGE FAULT");
+                        self.storage_ok = false;
+                        self.fault_mode = Some("STORAGE FAULT");
                         let _ = writeln!(
-                            ConsoleWriter(&mut console),
+                            ConsoleWriter(&mut self.console),
                             "[KESTREL FAULT] reason=invalid_region_code code={} mode=tx_disabled",
                             reg_buf[0]
                         );
@@ -1319,10 +1566,10 @@ impl<
                 },
                 Err(StorageError::NotFound) => RegionProfile::for_region(RegionId::BenchUnlicensed),
                 _ => {
-                    storage_ok = false;
-                    fault_mode = Some("STORAGE FAULT");
+                    self.storage_ok = false;
+                    self.fault_mode = Some("STORAGE FAULT");
                     let _ = writeln!(
-                        ConsoleWriter(&mut console),
+                        ConsoleWriter(&mut self.console),
                         "[KESTREL FAULT] reason=corrupt_region_record mode=tx_disabled"
                     );
                     RegionProfile::for_region(RegionId::BenchUnlicensed)
@@ -1331,89 +1578,84 @@ impl<
         } else {
             RegionProfile::for_region(RegionId::BenchUnlicensed)
         };
+        self.region = active_region;
 
-        let mut radio = Sx126xRadio::new(bus, hw_cfg);
-        let mut lora_cfg = BENCH_LORA_CONFIG;
-        lora_cfg.frequency_hz = active_region.frequency_hz;
-        lora_cfg.bandwidth_khz = active_region.bandwidth_khz;
-        lora_cfg.spreading_factor = active_region.spreading_factor;
-        lora_cfg.coding_rate_denom = active_region.coding_rate_denom;
+        self.lora_cfg.frequency_hz = active_region.frequency_hz;
+        self.lora_cfg.bandwidth_khz = active_region.bandwidth_khz;
+        self.lora_cfg.spreading_factor = active_region.spreading_factor;
+        self.lora_cfg.coding_rate_denom = active_region.coding_rate_denom;
         // KA-55 §2.2: Apply board-specific initial chip drive BEFORE first `radio.configure()` and
         // BEFORE `print_boot_banner()` so PA boards (e.g. Station G2) never configure at drive 8.
-        lora_cfg.tx_power_dbm = rf_power.initial_drive_dbm.clamp(-9, rf_power.max_drive_dbm);
+        self.lora_cfg.tx_power_dbm = self
+            .rf_power
+            .initial_drive_dbm
+            .clamp(-9, self.rf_power.max_drive_dbm);
         // Security (KA-01, KA-41, KC-12): synchronize node duty-cycle airtime model & limit with active region.
-        node.set_lora_airtime_params(LoRaAirtimeParams {
-            sf: lora_cfg.spreading_factor,
-            bw_khz: lora_cfg.bandwidth_khz,
-            cr_denom: lora_cfg.coding_rate_denom,
-            preamble_syms: lora_cfg.preamble_syms,
+        self.node.set_lora_airtime_params(LoRaAirtimeParams {
+            sf: self.lora_cfg.spreading_factor,
+            bw_khz: self.lora_cfg.bandwidth_khz,
+            cr_denom: self.lora_cfg.coding_rate_denom,
+            preamble_syms: self.lora_cfg.preamble_syms,
         });
-        node.set_duty_cycle_limit(active_region.max_hourly_duty_permille);
-        let mut silicon_ver = [b'?'; 6];
-        let radio_ready = if fault_mode.is_some() {
+        self.node
+            .set_duty_cycle_limit(active_region.max_hourly_duty_permille);
+        self.radio_ready = if self.fault_mode.is_some() {
             false
         } else {
-            match radio.configure(&lora_cfg) {
+            match self.radio.configure(&self.lora_cfg) {
                 Ok(()) => {
-                    if let Ok(v) = radio.read_silicon_version() {
-                        silicon_ver = v;
+                    if let Ok(v) = self.radio.read_silicon_version() {
+                        self.silicon_ver = v;
                     }
                     true
                 }
                 Err(_) => {
                     let _ = writeln!(
-                        ConsoleWriter(&mut console),
+                        ConsoleWriter(&mut self.console),
                         "[KESTREL ERROR] board={} sx1262_init_failed",
-                        board_name
+                        self.board_name
                     );
                     false
                 }
             }
         };
 
-        let boot_ms = clock.now_ms();
-        let nid = *node.identity().node_id();
+        let boot_ms = self.clock.now_ms();
+        let nid = *self.node.identity().node_id();
         let boot_jitter = u64::from(nid[0] ^ nid[7]) * 12;
-        let initial_beacon_ms = boot_ms.saturating_add(1_500 + boot_jitter);
+        self.next_beacon_ms = boot_ms.saturating_add(1_500 + boot_jitter);
+        self.last_keystore_save_ms = boot_ms;
+        self.keystore_saves_hour_start_ms = boot_ms;
+        self.led_activity_until_ms = boot_ms.saturating_add(400);
+        self.last_replay_save_ms = boot_ms;
+        self.replay_saves_hour_start_ms = boot_ms;
+        self.last_groups_save_ms = boot_ms;
+        self.groups_saves_hour_start_ms = boot_ms;
+        self.skd_saves_hour_start_ms = boot_ms;
+        self.ordinary_commits_day_start_ms = boot_ms;
+
         // Welcome boot indicator pulse: 3 crisp flashes if radio initialized cleanly.
-        if radio_ready {
+        if self.radio_ready {
             for _ in 0..3 {
-                led.set(true);
-                radio.bus_mut().delay_ms(70);
-                led.set(false);
-                radio.bus_mut().delay_ms(70);
+                self.led.set(true);
+                self.radio.bus_mut().delay_ms(70);
+                self.led.set(false);
+                self.radio.bus_mut().delay_ms(70);
             }
         } else {
-            led.set(true);
-        }
-        let companion_s_priv = hkdf_expand_32(&x_seed, &[b"kestrel-v1-companion-static"]);
-        x_seed.zeroize();
-        let mut bonded_buf = [0u8; 32];
-        let bonded_client = if storage_ok && fault_mode.is_none() {
-            match storage.read(COMPANION_CLIENT_STORAGE_KEY, &mut bonded_buf) {
-                Ok(32) => Some(bonded_buf),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let companion = CompanionServer::new(companion_s_priv, bonded_client);
-
-        let mut admin_gate = AdminController::new(true, board_id_for_name(board_name), 13);
-        if storage_ok {
-            let _ = admin_gate.load_state(&storage);
-        }
-        let mut piconet = PiconetManager::new();
-        if storage_ok {
-            let _ = piconet.load_policy(&storage);
+            self.led.set(true);
         }
 
-        let mut gateway_peers: [Option<[u8; 8]>; 4] = [None; 4];
-        if storage_ok && fault_mode.is_none() {
+        if self.storage_ok {
+            let _ = self.admin_gate.load_state(&self.storage);
+            let _ = self.piconet.load_policy(&self.storage);
+        }
+
+        if self.storage_ok && self.fault_mode.is_none() {
             let mut gbuf = [0u8; 32];
-            if let Ok(glen) = storage.read(GW_PEERS_STORAGE_KEY, &mut gbuf) {
-                let count = (glen / 8).min(gateway_peers.len());
-                for (i, slot) in gateway_peers.iter_mut().take(count).enumerate() {
+            if let Ok(glen) = self.storage.read(GW_PEERS_STORAGE_KEY, &mut gbuf) {
+                let count = (glen / 8).min(self.gateway_peers.len());
+                for (i, slot) in self.gateway_peers.iter_mut().take(count).enumerate() {
                     if let Some(chunk) = gbuf.get(i * 8..(i + 1) * 8) {
                         let mut pid = [0u8; 8];
                         pid.copy_from_slice(chunk);
@@ -1426,19 +1668,17 @@ impl<
         }
 
         // Load persisted UI preferences (`ui_prefs.bin`: [theme, flags, tz_min_le(2), lat_e5_le(4), lon_e5_le(4)] = 12 B)
-        let mut ui_theme = UiTheme::Dark;
-        let mut geotz = GeoTzResolver::new();
-        if storage_ok {
+        if self.storage_ok {
             let mut pbuf = [0u8; 12];
-            if storage.read(UI_PREFS_STORAGE_KEY, &mut pbuf) == Ok(12) {
+            if self.storage.read(UI_PREFS_STORAGE_KEY, &mut pbuf) == Ok(12) {
                 if pbuf[0] == 1 {
-                    ui_theme = UiTheme::Light;
+                    self.ui_theme = UiTheme::Light;
                 }
                 let flags = pbuf[1];
                 if (flags & 0x02) != 0 {
                     let lat_e5 = i32::from_le_bytes([pbuf[4], pbuf[5], pbuf[6], pbuf[7]]);
                     let lon_e5 = i32::from_le_bytes([pbuf[8], pbuf[9], pbuf[10], pbuf[11]]);
-                    let _ = geotz.set_coords(
+                    let _ = self.geotz.set_coords(
                         f64::from(lat_e5) / 100_000.0,
                         f64::from(lon_e5) / 100_000.0,
                         boot_ms,
@@ -1446,121 +1686,25 @@ impl<
                 }
                 if (flags & 0x01) != 0 {
                     let tz_min = i16::from_le_bytes([pbuf[2], pbuf[3]]);
-                    geotz.set_manual_offset(tz_min);
+                    self.geotz.set_manual_offset(tz_min);
                 }
             }
         }
 
-        let mut app = Self {
-            board_name,
-            radio,
-            console,
-            rng,
-            clock,
-            led,
-            display,
-            storage,
-            storage_ok,
-            lora_cfg,
-            rf_power,
-            region: active_region,
-            node,
-            companion,
-            pairing_requested_ms: 0,
-            pairing_timeout_streak: 0,
-            pairing_cooldown_until_ms: 0,
-            pending_hs: None,
-            tx_queue: [PendingTx::empty(); MAX_PENDING_TX],
-            cmd_buf: [0u8; CMD_BUF_LEN],
-            cmd_len: 0,
-            require_relayed: false,
-            next_beacon_ms: initial_beacon_ms,
-            boot_beacons_sent: 0,
-            periodic_beacons_sent: 0,
-            last_keystore_save_ms: boot_ms,
-            keystore_saves_hour_start_ms: boot_ms,
-            keystore_saves_this_hour: 0,
-            keystore_save_backoff_until_ms: 0,
-            keystore_save_fail_streak: 0,
-            last_skd_recip_peer: None,
-            led_activity_until_ms: boot_ms.saturating_add(400),
-            silicon_ver,
-            radio_ready,
-            ble_only: false,
-            relay_count: 0,
-            last_rssi: 0,
-            last_snr_tenths: 0,
-            last_sas: None,
-            pair_sas: None,
-            gateway_peers,
-            pending_factory_reset_halt_ms: None,
-            last_replay_save_ms: boot_ms,
-            replay_saves_hour_start_ms: boot_ms,
-            replay_saves_this_hour: 0,
-            replay_save_backoff_until_ms: 0,
-            replay_save_fail_streak: 0,
-            last_groups_save_ms: boot_ms,
-            groups_saves_hour_start_ms: boot_ms,
-            groups_saves_this_hour: 0,
-            groups_save_backoff_until_ms: 0,
-            groups_save_fail_streak: 0,
-            groups_ever_saved: false,
-            last_skd_save_ms: 0,
-            skd_saves_hour_start_ms: boot_ms,
-            skd_saves_this_hour: 0,
-            flash_wear_profile: FlashWearProfile::Nor100k,
-            ordinary_commits_day_start_ms: boot_ms,
-            ordinary_commits_this_day: 0,
-            headline: [0u8; 32],
-            headline_len: 0,
-            last_msg: [0u8; 48],
-            last_msg_len: 0,
-            compose: [0u8; 64],
-            compose_len: 0,
-            kb_open: false,
-            kb_layer: 1,
-            kb_pressed: None,
-            brightness_pct: 100,
-            ui_theme,
-            ui_page: 0,
-            chat_filter: ChatFilter::All,
-            selected_peer: None,
-            chat_log: [ChatEntry::empty(); 6],
-            chat_count: 0,
-            geotz,
-            last_clock_minute: None,
-            peer_chain_epochs,
-            peer_custom_skd: [false; 16],
-            admin_gate,
-            last_admin_challenge: None,
-            bridge: OpaqueBridge::new(DEFAULT_BRIDGE_MAX_HOPS, 32, 10_000),
-            bridge_enabled: false,
-            bridge_dn_window_ms: 0,
-            bridge_dn_airtime_ms: 0,
-            fault_mode,
-            piconet,
-            ble_ui_state: BleLinkUiState::Idle,
-            ble_tx_queue: [BlePendingTx::empty(); 4],
-            ble_rx_count: 0,
-            ble_tx_count: 0,
-            display_dirty: true,
-            last_display_ms: 0,
-        };
-        app.set_headline(if let Some(reason) = fault_mode {
+        self.set_headline(if let Some(reason) = self.fault_mode {
             reason
-        } else if radio_ready {
+        } else if self.radio_ready {
             "SX1262 READY"
         } else {
             "RADIO FAULT"
         });
-        if fault_mode.is_some() {
-            app.set_last_msg("TX DISABLED - CHECK FAULT");
+        if self.fault_mode.is_some() {
+            self.set_last_msg("TX DISABLED - CHECK FAULT");
         } else {
-            app.set_last_msg("Listening 906.875MHz");
+            self.set_last_msg("Listening 906.875MHz");
         }
-        app.print_boot_banner();
-        app.flush_display(boot_ms);
-        app
+        self.print_boot_banner();
+        self.flush_display(boot_ms);
     }
 
     fn set_headline(&mut self, s: &str) {

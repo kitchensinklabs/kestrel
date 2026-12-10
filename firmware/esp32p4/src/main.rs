@@ -555,7 +555,7 @@ fn main() -> ! {
         KENC_DEK_OFFSET,
     );
 
-    let mut app = BenchApp::init_persistent(
+    let mut app = BenchApp::new_persistent_staged(
         "t-display-p4",
         NodeRole::Client,
         bus,
@@ -567,6 +567,7 @@ fn main() -> ! {
         display::Rm69a10Display::disabled(),
         storage,
     );
+    app.finish_persistent_boot();
 
     // Start 2-lane 1000 Mbps Non-Burst MIPI-DSI AMOLED scanout after KENC flash boot completes.
     let am_display = if has_gt9895_0x5d && psram_ok {

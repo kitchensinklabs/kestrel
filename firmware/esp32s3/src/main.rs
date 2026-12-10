@@ -611,7 +611,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_DEK_OFFSET,
         );
 
-        let mut app = BenchApp::init_persistent(
+        let mut app = BenchApp::new_persistent_staged(
             "t3-s3",
             NodeRole::Client,
             bus,
@@ -623,6 +623,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             oled,
             storage,
         );
+        app.finish_persistent_boot();
 
         let local_info = PiconetInfoRecord {
             proto_ver: KS_BLE_PROTO_VERSION,
@@ -802,7 +803,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_DEK_OFFSET,
         );
 
-        let mut app = BenchApp::init_persistent(
+        let mut app = BenchApp::new_persistent_staged(
             "t-deck",
             NodeRole::Client,
             bus,
@@ -814,6 +815,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             tft,
             storage,
         );
+        app.finish_persistent_boot();
 
         let local_info = PiconetInfoRecord {
             proto_ver: KS_BLE_PROTO_VERSION,
@@ -1149,7 +1151,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_DEK_OFFSET,
         );
 
-        let mut app = BenchApp::init_persistent(
+        let mut app = BenchApp::new_persistent_staged(
             "xiao-s3",
             NodeRole::Client,
             bus,
@@ -1161,6 +1163,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             oled,
             storage,
         );
+        app.finish_persistent_boot();
 
         let local_info = PiconetInfoRecord {
             proto_ver: KS_BLE_PROTO_VERSION,
@@ -1335,7 +1338,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_DEK_OFFSET,
         );
 
-        let mut app = BenchApp::init_persistent(
+        let mut app = BenchApp::new_persistent_staged(
             "t5s3-pro",
             NodeRole::Client,
             bus,
@@ -1347,6 +1350,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             epd,
             storage,
         );
+        app.finish_persistent_boot();
         app.set_ui_theme(UiTheme::Light);
 
         let local_info = PiconetInfoRecord {
@@ -1499,7 +1503,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         // pass `BoardRfPower::STATION_G2` so the radio starts directly at +2 dBm chip drive
         // (~20.5 dBm connector output) avoiding 5 V USB brown-outs; choosing operating power is
         // the operator's responsibility via `txpwr` (no regulatory cap, hardware PA limit only, `KA-55`).
-        let mut app = BenchApp::init_persistent_with_rf_power(
+        let mut app = BenchApp::new_persistent_staged_with_rf_power(
             "station-g2",
             NodeRole::RouterBackbone,
             bus,
@@ -1512,6 +1516,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             oled,
             storage,
         );
+        app.finish_persistent_boot();
 
         let local_info = PiconetInfoRecord {
             proto_ver: KS_BLE_PROTO_VERSION,
