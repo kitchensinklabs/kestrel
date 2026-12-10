@@ -402,15 +402,35 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         if epoch == 0 {
             return Err(NodeError::CounterExhausted);
         }
-        Ok(Self {
+        Ok(Self::new_clamped(
             identity,
             role,
             epoch,
+            max_hourly_duty_permille,
+        ))
+    }
+
+    /// Create a node with `epoch` clamped to `>= 1` using inline `const` table initializers so
+    /// embedded targets write `KestrelNode` straight into the caller's static task pool without
+    /// materializing a `~36 KiB` stack temporary.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    #[must_use]
+    pub fn new_clamped(
+        identity: NodeIdentity,
+        role: NodeRole,
+        epoch: u16,
+        max_hourly_duty_permille: u32,
+    ) -> Self {
+        Self {
+            identity,
+            role,
+            epoch: if epoch == 0 { 1 } else { epoch },
             next_seq: 1,
             local_max_hops: 3,
             bridge_uplink_enabled: false,
-            keystore: KeyStore::new(),
-            replay: [ReplaySlot::empty(); REPLAY_TABLE_CAP],
+            keystore: const { KeyStore::new() },
+            replay: const { [ReplaySlot::empty(); REPLAY_TABLE_CAP] },
             replay_clock: 0,
             replay_dirty: false,
             group_replay_dirty: false,
@@ -421,27 +441,27 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             new_peer_window_ms: 0,
             new_peers_in_window: 0,
             new_peer_relays_in_window: 0,
-            relay_ring: RelaySeenRing::new(600_000),
-            neighbors: NeighborTable::new(ROUTE_TTL_MS),
-            next_hops: NextHopTable::new(ROUTE_TTL_MS),
-            reliable_dm: ReliableDmQueue::new(),
-            recently_acked: [RecentAckEntry::empty(); MAX_PEERS],
+            relay_ring: const { RelaySeenRing::new(600_000) },
+            neighbors: const { NeighborTable::new(ROUTE_TTL_MS) },
+            next_hops: const { NextHopTable::new(ROUTE_TTL_MS) },
+            reliable_dm: const { ReliableDmQueue::new() },
+            recently_acked: const { [RecentAckEntry::empty(); MAX_PEERS] },
             recent_ack_cursor: 0,
-            opaque_limiter: OpaqueRelayLimiter::rfc_default(),
-            hs_limiter: HandshakeRateLimiter::rfc_default(),
-            outbound: [OutboundEcho::empty(); 32],
+            opaque_limiter: const { OpaqueRelayLimiter::rfc_default() },
+            hs_limiter: const { HandshakeRateLimiter::rfc_default() },
+            outbound: const { [OutboundEcho::empty(); 32] },
             outbound_cursor: 0,
-            sessions: [const { None }; MAX_SESSIONS],
-            groups: [const { None }; MAX_GROUPS],
-            skd_watermarks: [SkdWatermark::empty(); MAX_PEERS],
-            revoked_group_members: [None; MAX_PEERS],
+            sessions: const { [const { None }; MAX_SESSIONS] },
+            groups: const { [const { None }; MAX_GROUPS] },
+            skd_watermarks: const { [SkdWatermark::empty(); MAX_PEERS] },
+            revoked_group_members: const { [None; MAX_PEERS] },
             airtime_params: LoRaAirtimeParams::default(),
             duty_cycle: DutyCycleTracker::new(max_hourly_duty_permille, 70),
             last_duty_tick_ms: Some(0),
             defer_tx_accounting: false,
             last_promoted_peer: None,
             security_counters: SecurityCounters::default(),
-        })
+        }
     }
 
     /// Return immutable security and reliability telemetry counters (`KA-53`).

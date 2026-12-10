@@ -84,6 +84,24 @@ pub trait PersistentStorage: SecureStorage {
     }
 }
 
+impl<T: PersistentStorage + ?Sized> PersistentStorage for &mut T {
+    fn is_persistent(&self) -> bool {
+        (**self).is_persistent()
+    }
+
+    fn generation(&self) -> u64 {
+        (**self).generation()
+    }
+
+    fn factory_reset(&mut self) -> Result<(), StorageError> {
+        (**self).factory_reset()
+    }
+
+    fn commit_dual_slot(&mut self) -> Result<(), StorageError> {
+        (**self).commit_dual_slot()
+    }
+}
+
 /// No-op ephemeral storage backend (used when flash persistence is disabled).
 pub struct EphemeralStorage;
 

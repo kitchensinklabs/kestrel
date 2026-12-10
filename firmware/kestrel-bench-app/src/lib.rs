@@ -1017,8 +1017,12 @@ impl<
             lora_cfg: BENCH_LORA_CONFIG,
             rf_power,
             region: RegionProfile::for_region(RegionId::BenchUnlicensed),
-            node: KestrelNode::<16, 8, 2>::new(prep.identity, prep.active_role, prep.epoch, 1000)
-                .unwrap_or_else(|_| unreachable!()),
+            node: KestrelNode::<16, 8, 2>::new_clamped(
+                prep.identity,
+                prep.active_role,
+                prep.epoch,
+                1000,
+            ),
             companion,
             pairing_requested_ms: 0,
             pairing_timeout_streak: 0,

@@ -41,6 +41,16 @@ pub trait SecureStorage {
     fn write(&mut self, key: &str, value: &[u8]) -> Result<(), StorageError>;
 }
 
+impl<T: SecureStorage + ?Sized> SecureStorage for &mut T {
+    fn read(&self, key: &str, out: &mut [u8]) -> Result<usize, StorageError> {
+        (**self).read(key, out)
+    }
+
+    fn write(&mut self, key: &str, value: &[u8]) -> Result<(), StorageError> {
+        (**self).write(key, value)
+    }
+}
+
 /// LoRa PHY radio configuration (`RFC-0002 §1.1`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LoRaConfig {

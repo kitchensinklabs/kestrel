@@ -601,7 +601,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
-        let storage = ResilientFlashStorage::open(
+        let mut storage = ResilientFlashStorage::open(
             flash,
             EspHwRng {
                 rng: Trng::try_new().expect("hardware TRNG"),
@@ -621,7 +621,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             clock,
             led,
             oled,
-            storage,
+            &mut storage,
         );
         app.finish_persistent_boot();
 
@@ -793,7 +793,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
-        let storage = ResilientFlashStorage::open(
+        let mut storage = ResilientFlashStorage::open(
             flash,
             EspHwRng {
                 rng: Trng::try_new().expect("hardware TRNG"),
@@ -813,7 +813,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             clock,
             NoopLed,
             tft,
-            storage,
+            &mut storage,
         );
         app.finish_persistent_boot();
 
@@ -1141,7 +1141,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
-        let storage = ResilientFlashStorage::open(
+        let mut storage = ResilientFlashStorage::open(
             flash,
             EspHwRng {
                 rng: Trng::try_new().expect("hardware TRNG"),
@@ -1161,7 +1161,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             clock,
             led,
             oled,
-            storage,
+            &mut storage,
         );
         app.finish_persistent_boot();
 
@@ -1328,7 +1328,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
-        let storage = ResilientFlashStorage::open(
+        let mut storage = ResilientFlashStorage::open(
             flash,
             EspHwRng {
                 rng: Trng::try_new().expect("hardware TRNG"),
@@ -1348,7 +1348,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             clock,
             NoopLed,
             epd,
-            storage,
+            &mut storage,
         );
         app.finish_persistent_boot();
         app.set_ui_theme(UiTheme::Light);
@@ -1489,7 +1489,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
-        let storage = ResilientFlashStorage::open(
+        let mut storage = ResilientFlashStorage::open(
             flash,
             EspHwRng {
                 rng: Trng::try_new().expect("hardware TRNG"),
@@ -1514,7 +1514,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             clock,
             NoopLed,
             oled,
-            storage,
+            &mut storage,
         );
         app.finish_persistent_boot();
 

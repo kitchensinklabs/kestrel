@@ -547,7 +547,7 @@ fn main() -> ! {
     // MIPI-DSI VDMA scanout so the ~70 ms flash erase cannot stall DW-GDMA mid-scanline
     // and introduce a permanent horizontal pixel-stream phase offset.
     let flash = EspRawFlash(FlashStorage::new(peripherals.FLASH));
-    let storage = ResilientFlashStorage::open(
+    let mut storage = ResilientFlashStorage::open(
         flash,
         EspHwRng::new(),
         KENC_SLOT_A_OFFSET,
@@ -565,7 +565,7 @@ fn main() -> ! {
         clock,
         led,
         display::Rm69a10Display::disabled(),
-        storage,
+        &mut storage,
     );
     app.finish_persistent_boot();
 
@@ -595,7 +595,7 @@ fn main() -> ! {
 }
 
 #[inline(never)]
-fn run_event_loop<L: StatusLed>(
+fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage>(
     app_ref: &mut BenchApp<
         TDisplayP4Sx1262Bus<'static>,
         EspUartConsole<'static>,
@@ -603,7 +603,7 @@ fn run_event_loop<L: StatusLed>(
         EspClock,
         L,
         display::Rm69a10Display<'static>,
-        ResilientFlashStorage<EspRawFlash<'static>, EspHwRng>,
+        S,
     >,
     c6_link: Option<c6_sdio::EspHostedHciTransport<'static>>,
     has_gt9895_0x5d: bool,

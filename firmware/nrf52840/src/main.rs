@@ -854,7 +854,7 @@ async fn main(spawner: Spawner) {
     let clock = NrfClock {
         start: Instant::now(),
     };
-    let storage = ResilientFlashStorage::open(
+    let mut storage = ResilientFlashStorage::open(
         MpslMirroredFlash,
         storage_rng,
         KENC_SLOT_A_OFFSET,
@@ -992,7 +992,7 @@ async fn main(spawner: Spawner) {
             clock,
             led1_green,
             NoopDisplay,
-            storage,
+            &mut storage,
         );
         app.finish_persistent_boot();
         app.set_ble_only_mode();
@@ -1183,7 +1183,7 @@ async fn main(spawner: Spawner) {
             clock,
             led,
             epd,
-            storage,
+            &mut storage,
         );
         app.finish_persistent_boot();
         let sdc =
@@ -1380,7 +1380,7 @@ async fn main(spawner: Spawner) {
             clock,
             led,
             epd,
-            storage,
+            &mut storage,
         );
         app.finish_persistent_boot();
         let sdc =
