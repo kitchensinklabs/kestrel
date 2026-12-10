@@ -138,7 +138,9 @@ cargo run -p kestrel-cli -- ports
 ./tools/flash.sh station-g2
 ./tools/flash.sh p4
 
-# nRF52840 boards: double-tap Reset to enter Adafruit DFU bootloader, then flash via Serial DFU:
+# nRF52840 boards: enter serial-only DFU via `dfu_serial` over USB-CDC (preferred on Linux
+# desktops to avoid UF2 automount interference; if no app is running, double-tap Reset and
+# unmount/eject TECHOBOOT first, or use --uf2 below):
 ./tools/flash.sh techo --port /dev/ttyACM0
 ./tools/flash.sh techo-lite --port /dev/ttyACM0
 ./tools/flash.sh dongle --port /dev/ttyACM0
@@ -363,7 +365,7 @@ kestrel/
 ├── web/                               # Kestrel Console SPA (Web Serial + Web Bluetooth KS-BLE-1)
 ├── tools/
 │   ├── flash.sh                       # One-command build & flash helper for all 9 board targets
-│   └── nrf52_dfu.py                   # Zero-dependency Nordic Legacy Serial DFU & UF2 generator
+│   └── nrf52_dfu.py                   # Nordic Legacy Serial DFU (pyserial) & stdlib UF2 generator
 ├── formal/
 │   ├── kestrel_v1.pv                  # ProVerif 2.05 model: Noise_IK secrecy, auth, FS
 │   ├── kestrel_pcs.pv                 # ProVerif 2.05 model: Post-Compromise Security (PCS)
