@@ -1058,3 +1058,152 @@ fn kc07_ka37_relay_echo_and_hop_upgrade_invariants() {
         "genuine higher hop_limit copy must upgrade past low-hop eclipse copy"
     );
 }
+
+/// KC-05: Mid-chain `SenderKeyDist` carries consistent `epoch_root` so sender reboot stays
+/// decryptable, AND post-reboot SKD issued before the sender's first group frame eagerly
+/// advances the sender's chain to the new boot epoch instead of leaking the old epoch's key.
+#[test]
+fn kc05_skd_mid_chain_and_post_reboot_stay_synchronized() {
+    let a_id = make_id("kc05-a");
+    let b_id = make_id("kc05-b");
+    let mut store_a = MemStore::default();
+    let mut store_b = MemStore::default();
+    let mut a = KestrelNode::<16, 8, 2>::new(make_id("kc05-a"), NodeRole::Client, 1, 1000).unwrap();
+    let mut b = KestrelNode::<16, 8, 2>::new(make_id("kc05-b"), NodeRole::Client, 1, 1000).unwrap();
+    pin(&mut a, &b_id);
+    pin(&mut b, &a_id);
+    let (sa, sb) = handshake(&a_id, &b_id, "kc05-1");
+    a.install_dm_session_at(*b_id.node_id(), sa, 1_000).unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb, 1_000).unwrap();
+
+    let gid = [0xC5u8; 32];
+    let mut ga = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    ga.allow_member(*a_id.node_id()).unwrap();
+    ga.allow_member(*b_id.node_id()).unwrap();
+    ga.set_sender_chain(*a_id.node_id(), [0x11u8; 32]).unwrap();
+    a.install_group(ga).unwrap();
+
+    let mut gb = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+    gb.allow_member(*a_id.node_id()).unwrap();
+    gb.allow_member(*b_id.node_id()).unwrap();
+    b.install_group(gb).unwrap();
+
+    // Part A: Sender sends 5 group messages BEFORE sending mid-chain SKD to B.
+    let mut f = [0u8; 255];
+    for i in 0..5u32 {
+        let _ = a
+            .send_group(0, &text_cbor(&format!("pre-{i}")), 3, false, &mut f)
+            .unwrap();
+    }
+    let skd_len = a
+        .build_sender_key_dist_dm(0, *b_id.node_id(), 3, true, false, 2_000, &mut f)
+        .unwrap();
+    assert!(matches!(
+        rx(&mut b, &f[..skd_len], 2_100).event,
+        RxEvent::SenderKeyInstalled { .. }
+    ));
+    // Message #6 decrypts immediately.
+    let n6 = a.send_group(0, &text_cbor("msg-6"), 3, false, &mut f).unwrap();
+    assert!(matches!(
+        rx(&mut b, &f[..n6], 2_200).event,
+        RxEvent::GroupDelivered { .. }
+    ));
+
+    // Persist A & B, then reboot A to epoch 2!
+    a.save_groups(&mut store_a).unwrap();
+    b.save_groups(&mut store_b).unwrap();
+    let mut a2 = KestrelNode::<16, 8, 2>::new(make_id("kc05-a"), NodeRole::Client, 2, 1000).unwrap();
+    pin(&mut a2, &b_id);
+    a2.load_groups(&store_a).unwrap();
+
+    // Part B: Even if A2 issues a fresh SKD BEFORE sending any epoch-2 group frame,
+    // A2's chain was eagerly advanced to epoch 2 with matching epoch_root!
+    let (sa2, sb2) = handshake(&a_id, &b_id, "kc05-2");
+    a2.install_dm_session_at(*b_id.node_id(), sa2, 5_000).unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb2, 5_000).unwrap();
+    let post_reboot_skd_len = a2
+        .build_sender_key_dist_dm(0, *b_id.node_id(), 3, true, false, 5_100, &mut f)
+        .unwrap();
+    assert!(matches!(
+        rx(&mut b, &f[..post_reboot_skd_len], 5_200).event,
+        RxEvent::SenderKeyInstalled {
+            sender_epoch: 2,
+            ..
+        }
+    ));
+
+    // All 5 post-reboot epoch-2 group frames MUST decrypt cleanly at B!
+    for i in 0..5u32 {
+        let n = a2
+            .send_group(0, &text_cbor(&format!("ep2-{i}")), 3, false, &mut f)
+            .unwrap();
+        assert!(
+            matches!(
+                rx(&mut b, &f[..n], 6_000 + u64::from(i) * 100).event,
+                RxEvent::GroupDelivered { .. }
+            ),
+            "post-reboot epoch-2 frame {i} must decrypt at B"
+        );
+    }
+}
+
+/// KA-22, KA-26, KC-18: Mode B persists per-group `sym_replay` (rejecting post-reboot replay)
+/// AND persists a reserved-ahead TX ceiling so an epoch reset cannot reuse keystream even when
+/// `save_groups` was only called before sends.
+#[test]
+fn ka22_ka26_kc18_mode_b_persists_replay_and_reserved_tx_ceiling() {
+    let a_id = make_id("mb-a");
+    let b_id = make_id("mb-b");
+    let mut store_a = MemStore::default();
+    let mut store_b = MemStore::default();
+    let mut a = KestrelNode::<16, 8, 2>::new(make_id("mb-a"), NodeRole::Client, 1, 1000).unwrap();
+    let mut b = KestrelNode::<16, 8, 2>::new(make_id("mb-b"), NodeRole::Client, 1, 1000).unwrap();
+    pin(&mut a, &b_id);
+    pin(&mut b, &a_id);
+
+    let gid = [0xB2u8; 32];
+    let sec = [0x99u8; 32];
+    a.install_group(GroupChannel::<16>::new(gid, GroupMode::SymmetricGroup, Some(sec)).unwrap())
+        .unwrap();
+    b.install_group(GroupChannel::<16>::new(gid, GroupMode::SymmetricGroup, Some(sec)).unwrap())
+        .unwrap();
+
+    // Save A's groups BEFORE sending -> persists reserved-ahead TX ceiling.
+    a.save_groups(&mut store_a).unwrap();
+    let mut f = [0u8; 255];
+    let n = a
+        .send_group(0, &text_cbor("open the gate"), 3, false, &mut f)
+        .unwrap();
+    assert!(matches!(
+        rx(&mut b, &f[..n], 1_000).event,
+        RxEvent::GroupDelivered {
+            individually_signed: false,
+            ..
+        }
+    ));
+
+    // Persist B's groups & replay table, reboot B, and replay the captured Mode B frame -> REJECTED!
+    b.save_groups(&mut store_b).unwrap();
+    b.save_replay_table(&mut store_b).unwrap();
+    let mut b2 = KestrelNode::<16, 8, 2>::new(make_id("mb-b"), NodeRole::Client, 2, 1000).unwrap();
+    pin(&mut b2, &a_id);
+    b2.load_groups(&store_b).unwrap();
+    b2.load_replay_table(&mut store_b).unwrap();
+    assert_eq!(
+        rx(&mut b2, &f[..n], 2_000).event,
+        RxEvent::Dropped(DropReason::Replay),
+        "Mode B frame replayed after receiver reboot MUST be rejected"
+    );
+
+    // Reboot A with epoch reset back to 1 -> MUST refuse to send (no keystream reuse!).
+    let mut a_reset =
+        KestrelNode::<16, 8, 2>::new(make_id("mb-a"), NodeRole::Client, 1, 1000).unwrap();
+    a_reset.load_groups(&store_a).unwrap();
+    let mut f2 = [0u8; 255];
+    assert!(
+        a_reset
+            .send_group(0, &text_cbor("reused-nonce"), 3, false, &mut f2)
+            .is_err(),
+        "Mode B epoch reset must fail closed against reserved-ahead TX ceiling"
+    );
+}

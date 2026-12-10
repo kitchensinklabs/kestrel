@@ -42,16 +42,21 @@ const PEERS_BLOB_MAGIC: [u8; 4] = *b"KPRS";
 const PEER_ENTRY_BYTES: usize = 79;
 const GROUPS_BLOB_MAGIC: [u8; 4] = *b"KGRP";
 const GROUPS_BLOB_MAGIC_V2: [u8; 4] = *b"KGR2";
+const GROUPS_BLOB_MAGIC_V3: [u8; 4] = *b"KGR3";
 const MAX_PERSISTED_GROUPS: usize = 2;
 const MAX_PERSISTED_CHAINS_PER_GROUP: usize = 16;
 const GROUP_CHAIN_BYTES: usize = 40; // v1: sender_id(8) || chain_key(32)
-const GROUP_CHAIN_BYTES_V2: usize = 74; // v2: sender_id(8) || sender_epoch(2) || chain_key(32) || epoch_root(32)
-const MAX_GROUPS_BLOB_BYTES: usize = 1536;
+const GROUP_CHAIN_BYTES_V2: usize = 74; // v2/v3: sender_id(8) || sender_epoch(2) || chain_key(32) || epoch_root(32)
+const MAX_GROUPS_BLOB_BYTES: usize = 3072;
 const REPLAY_TABLE_CAP: usize = 32;
 /// Idle unpinned DM session eviction TTL (1 hour, `KA-12`).
 const IDLE_UNPINNED_SESSION_TTL_MS: u64 = 3_600_000;
 /// Stride interval for automatic dirty-flag replay persistence (`KA-22`).
 const REPLAY_PERSIST_STRIDE: u32 = 64;
+/// Stride interval for persisting Mode A sender chain advances (< `MAX_SENDER_RATCHET_SKIP = 32`, `KA-10`).
+const GROUP_CHAIN_PERSIST_STRIDE: u32 = 16;
+/// Reserved-ahead sequence stride persisted for Mode B TX watermark (`KA-26`).
+const MODE_B_TX_RESERVE_STRIDE: u32 = 64;
 
 /// Node operation error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,6 +316,7 @@ struct SessionSlot {
 }
 
 /// Unified zero-heap Kestrel mesh node state machine.
+#[allow(clippy::struct_excessive_bools)]
 pub struct KestrelNode<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize> {
     identity: NodeIdentity,
     role: NodeRole,
@@ -322,7 +328,10 @@ pub struct KestrelNode<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const 
     replay: [ReplaySlot; REPLAY_TABLE_CAP],
     replay_clock: u64,
     replay_dirty: bool,
+    group_replay_dirty: bool,
     replay_commits_since_save: u32,
+    groups_dirty: bool,
+    groups_advances_since_save: u32,
     relay_ring: RelaySeenRing<128>,
     neighbors: NeighborTable<MAX_PEERS>,
     next_hops: NextHopTable<MAX_PEERS>,
@@ -369,7 +378,10 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             replay: [ReplaySlot::empty(); REPLAY_TABLE_CAP],
             replay_clock: 0,
             replay_dirty: false,
+            group_replay_dirty: false,
             replay_commits_since_save: 0,
+            groups_dirty: false,
+            groups_advances_since_save: 0,
             relay_ring: RelaySeenRing::new(600_000),
             neighbors: NeighborTable::new(ROUTE_TTL_MS),
             next_hops: NextHopTable::new(ROUTE_TTL_MS),
@@ -417,6 +429,12 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         self.replay_dirty
     }
 
+    /// Returns `true` when verified allow-listed group RX dirtied replay state (`KA-22`).
+    #[must_use]
+    pub const fn group_replay_needs_persist(&self) -> bool {
+        self.group_replay_dirty
+    }
+
     /// Returns `true` when authenticated replay commits crossed the stride threshold (`KA-22`).
     #[must_use]
     pub const fn replay_crossed_stride(&self) -> bool {
@@ -426,7 +444,31 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
     /// Mark replay state clean after persisting to flash (`KA-22`).
     pub fn clear_replay_dirty(&mut self) {
         self.replay_dirty = false;
+        self.group_replay_dirty = false;
         self.replay_commits_since_save = 0;
+    }
+
+    /// Returns `true` when Mode A sender chains or Mode B group state has unpersisted advances (`KA-10`, `KC-16`).
+    #[must_use]
+    pub const fn groups_needs_persist(&self) -> bool {
+        self.groups_dirty
+    }
+
+    /// Returns `true` when Mode A chain advances reached the persistence stride (`< 32`, `KA-10`).
+    #[must_use]
+    pub const fn groups_crossed_stride(&self) -> bool {
+        self.groups_advances_since_save >= GROUP_CHAIN_PERSIST_STRIDE
+    }
+
+    /// Mark group state dirty for debounced persistence (`KC-16`).
+    pub fn mark_groups_dirty(&mut self) {
+        self.groups_dirty = true;
+    }
+
+    /// Mark group state clean after persisting `groups.bin` to flash (`KA-10`).
+    pub fn clear_groups_dirty(&mut self) {
+        self.groups_dirty = false;
+        self.groups_advances_since_save = 0;
     }
 
     /// Advance time-driven node maintenance from the monotonic clock (`KA-01`, `KA-09`, `KA-11`, `KA-12`).
@@ -623,19 +665,21 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
     }
 
     /// Persist installed group channels, allowlists, epoch-ratcheted sender chains, Mode B
-    /// monotonic TX watermarks, and revocations into `KENC` v1 storage (`groups.bin`, `KGR2`).
+    /// reserved-ahead TX watermarks & per-group replay windows, and revocations into `KENC` v1
+    /// storage (`groups.bin`, `KGR3`). Never truncates silently (`KA-27`, `KC-15`, `KA-22`, `KA-26`).
     #[allow(clippy::too_many_lines)]
     pub fn save_groups<S: SecureStorage>(&self, storage: &mut S) -> Result<(), NodeError> {
         let mut buf = [0u8; MAX_GROUPS_BLOB_BYTES];
         if let Some(hdr) = buf.get_mut(0..4) {
-            hdr.copy_from_slice(&GROUPS_BLOB_MAGIC_V2);
+            hdr.copy_from_slice(&GROUPS_BLOB_MAGIC_V3);
         }
         let mut g_count: u16 = 0;
         let mut offset = 7usize; // magic(4) + g_count(2) + rev_count(1)
         let mut rev_count: u8 = 0;
         for &(g_idx, pid) in self.revoked_group_members.iter().flatten() {
             if offset + 9 > buf.len() || rev_count == u8::MAX {
-                break;
+                buf.zeroize();
+                return Err(NodeError::Storage(StorageError::Io));
             }
             if let Some(b) = buf.get_mut(offset) {
                 *b = g_idx as u8;
@@ -651,17 +695,33 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         }
         for grp in self.groups.iter().flatten() {
             if usize::from(g_count) >= MAX_PERSISTED_GROUPS {
-                break;
+                buf.zeroize();
+                return Err(NodeError::Storage(StorageError::Io));
             }
             let mode_byte = match grp.mode() {
                 GroupMode::SignedSenderKeys => 0u8,
                 GroupMode::SymmetricGroup => 1u8,
             };
             let secret = grp.group_secret();
-            let (lt_ep, lt_seq) = grp.last_tx().unwrap_or((0, 0));
-            let hdr_len = if secret.is_some() { 42 + 32 } else { 42 };
+            // KA-26: For Mode B, persist a reserved-ahead `(epoch, seq)` ceiling so even if
+            // `save_groups` was only called before sends, an epoch reset cannot reuse keystream.
+            let (lt_ep, lt_seq) = match grp.mode() {
+                GroupMode::SignedSenderKeys => grp.last_tx().unwrap_or((0, 0)),
+                GroupMode::SymmetricGroup => {
+                    let (cur_ep, cur_seq) = grp.last_tx().unwrap_or((self.epoch, 0));
+                    let res_ep = cur_ep.max(self.epoch);
+                    let base_seq = match cur_ep.cmp(&self.epoch) {
+                        core::cmp::Ordering::Greater => cur_seq,
+                        core::cmp::Ordering::Equal => cur_seq.max(self.next_seq),
+                        core::cmp::Ordering::Less => self.next_seq,
+                    };
+                    (res_ep, base_seq.saturating_add(MODE_B_TX_RESERVE_STRIDE))
+                }
+            };
+            let hdr_len = if secret.is_some() { 43 + 32 } else { 43 };
             if offset + hdr_len > buf.len() {
-                break;
+                buf.zeroize();
+                return Err(NodeError::Storage(StorageError::Io));
             }
             if let Some(dst) = buf.get_mut(offset..offset + 32) {
                 dst.copy_from_slice(grp.group_id());
@@ -674,13 +734,14 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             }
             let chain_count_pos = offset + 34;
             let allow_count_pos = offset + 35;
-            if let Some(dst) = buf.get_mut(offset + 36..offset + 38) {
+            let sym_replay_count_pos = offset + 36;
+            if let Some(dst) = buf.get_mut(offset + 37..offset + 39) {
                 dst.copy_from_slice(&lt_ep.to_le_bytes());
             }
-            if let Some(dst) = buf.get_mut(offset + 38..offset + 42) {
+            if let Some(dst) = buf.get_mut(offset + 39..offset + 43) {
                 dst.copy_from_slice(&lt_seq.to_le_bytes());
             }
-            offset += 42;
+            offset += 43;
             if let Some(sec) = secret {
                 if let Some(dst) = buf.get_mut(offset..offset + 32) {
                     dst.copy_from_slice(sec);
@@ -691,7 +752,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             for mid in grp.allowed_members_iter() {
                 if usize::from(a_count) >= MAX_PERSISTED_CHAINS_PER_GROUP || offset + 8 > buf.len()
                 {
-                    break;
+                    buf.zeroize();
+                    return Err(NodeError::Storage(StorageError::Io));
                 }
                 if let Some(dst) = buf.get_mut(offset..offset + 8) {
                     dst.copy_from_slice(&mid);
@@ -707,7 +769,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 if usize::from(c_count) >= MAX_PERSISTED_CHAINS_PER_GROUP
                     || offset + GROUP_CHAIN_BYTES_V2 > buf.len()
                 {
-                    break;
+                    buf.zeroize();
+                    return Err(NodeError::Storage(StorageError::Io));
                 }
                 if let Some(dst) = buf.get_mut(offset..offset + 8) {
                     dst.copy_from_slice(&sid);
@@ -726,6 +789,34 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             }
             if let Some(dst) = buf.get_mut(chain_count_pos) {
                 *dst = c_count;
+            }
+            let mut sr_count: u8 = 0;
+            if grp.mode() == GroupMode::SymmetricGroup {
+                for (sid, ep, max_seq, bm) in grp.sym_replay_iter() {
+                    if usize::from(sr_count) >= MAX_PERSISTED_CHAINS_PER_GROUP
+                        || offset + REPLAY_ENTRY_BYTES > buf.len()
+                    {
+                        buf.zeroize();
+                        return Err(NodeError::Storage(StorageError::Io));
+                    }
+                    if let Some(dst) = buf.get_mut(offset..offset + 8) {
+                        dst.copy_from_slice(&sid);
+                    }
+                    if let Some(dst) = buf.get_mut(offset + 8..offset + 10) {
+                        dst.copy_from_slice(&ep.to_le_bytes());
+                    }
+                    if let Some(dst) = buf.get_mut(offset + 10..offset + 14) {
+                        dst.copy_from_slice(&max_seq.to_le_bytes());
+                    }
+                    if let Some(dst) = buf.get_mut(offset + 14..offset + 22) {
+                        dst.copy_from_slice(&bm.to_le_bytes());
+                    }
+                    offset += REPLAY_ENTRY_BYTES;
+                    sr_count = sr_count.saturating_add(1);
+                }
+            }
+            if let Some(dst) = buf.get_mut(sym_replay_count_pos) {
+                *dst = sr_count;
             }
             g_count = g_count.saturating_add(1);
         }
@@ -755,8 +846,9 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         if data.len() < 6 {
             return Err(NodeError::Storage(StorageError::Corrupt));
         }
+        let is_v3 = data.get(0..4) == Some(&GROUPS_BLOB_MAGIC_V3[..]);
         let is_v2 = data.get(0..4) == Some(&GROUPS_BLOB_MAGIC_V2[..]);
-        if !is_v2 && data.get(0..4) != Some(&GROUPS_BLOB_MAGIC[..]) {
+        if !is_v3 && !is_v2 && data.get(0..4) != Some(&GROUPS_BLOB_MAGIC[..]) {
             return Err(NodeError::Storage(StorageError::Corrupt));
         }
         let cnt_b: [u8; 2] = data
@@ -768,7 +860,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             return Err(NodeError::Storage(StorageError::Corrupt));
         }
         let mut cursor = 6usize;
-        if is_v2 {
+        if is_v2 || is_v3 {
             let rev_count = usize::from(
                 *data
                     .get(cursor)
@@ -807,7 +899,28 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                     .get(cursor + 34)
                     .ok_or(NodeError::Storage(StorageError::Corrupt))?,
             );
-            let (a_count, lt_ep, lt_seq) = if is_v2 {
+            let (a_count, sr_count, lt_ep, lt_seq) = if is_v3 {
+                let ac = usize::from(
+                    *data
+                        .get(cursor + 35)
+                        .ok_or(NodeError::Storage(StorageError::Corrupt))?,
+                );
+                let src = usize::from(
+                    *data
+                        .get(cursor + 36)
+                        .ok_or(NodeError::Storage(StorageError::Corrupt))?,
+                );
+                let ep_b: [u8; 2] = data
+                    .get(cursor + 37..cursor + 39)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+                let sq_b: [u8; 4] = data
+                    .get(cursor + 39..cursor + 43)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+                cursor += 43;
+                (ac, src, u16::from_le_bytes(ep_b), u32::from_le_bytes(sq_b))
+            } else if is_v2 {
                 let ac = usize::from(
                     *data
                         .get(cursor + 35)
@@ -822,13 +935,14 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                     .and_then(|s| s.try_into().ok())
                     .ok_or(NodeError::Storage(StorageError::Corrupt))?;
                 cursor += 42;
-                (ac, u16::from_le_bytes(ep_b), u32::from_le_bytes(sq_b))
+                (ac, 0usize, u16::from_le_bytes(ep_b), u32::from_le_bytes(sq_b))
             } else {
                 cursor += 35;
-                (0usize, 0u16, 0u32)
+                (0usize, 0usize, 0u16, 0u32)
             };
             if c_count > MAX_PERSISTED_CHAINS_PER_GROUP
                 || a_count > MAX_PERSISTED_CHAINS_PER_GROUP
+                || sr_count > MAX_PERSISTED_CHAINS_PER_GROUP
                 || has_secret > 1
             {
                 return Err(NodeError::Storage(StorageError::Corrupt));
@@ -862,7 +976,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 let _ = grp.allow_member(mid);
             }
             for _ in 0..c_count {
-                if is_v2 {
+                if is_v2 || is_v3 {
                     let sid: [u8; 8] = data
                         .get(cursor..cursor + 8)
                         .and_then(|b| b.try_into().ok())
@@ -907,6 +1021,31 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                     key.zeroize();
                     set_res.map_err(NodeError::Crypto)?;
                 }
+            }
+            for _ in 0..sr_count {
+                let sid: [u8; 8] = data
+                    .get(cursor..cursor + 8)
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+                let ep_b: [u8; 2] = data
+                    .get(cursor + 8..cursor + 10)
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+                let sq_b: [u8; 4] = data
+                    .get(cursor + 10..cursor + 14)
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+                let bm_b: [u8; 8] = data
+                    .get(cursor + 14..cursor + 22)
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or(NodeError::Storage(StorageError::Corrupt))?;
+                cursor += REPLAY_ENTRY_BYTES;
+                grp.restore_sym_replay(
+                    sid,
+                    u16::from_le_bytes(ep_b),
+                    u32::from_le_bytes(sq_b),
+                    u64::from_le_bytes(bm_b),
+                );
             }
             self.install_group(grp)?;
             restored += 1;
@@ -1424,9 +1563,14 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         &mut self,
         mut group: GroupChannel<MAX_PEERS>,
     ) -> Result<usize, NodeError> {
-        // KA-10: bind our own uninitialized Mode A sender chain to this node's current boot epoch
-        // so that saving `groups.bin` before transmitting still advances one-way on next reboot.
-        group.bind_sender_epoch(*self.identity.node_id(), self.epoch);
+        // KA-10 / KC-05: eagerly synchronize our own Mode A sender chain to `self.epoch`
+        // (binding epoch 0 or advancing one-way across reboots) before any SKD can be issued.
+        let own_id = *self.identity.node_id();
+        if group.mode() == GroupMode::SignedSenderKeys && group.has_sender_chain(own_id) {
+            let _ = group.advance_sender_chain_to_epoch(own_id, self.epoch);
+        } else {
+            group.bind_sender_epoch(own_id, self.epoch);
+        }
         for (idx, slot) in self.groups.iter_mut().enumerate() {
             if slot.is_none() {
                 *slot = Some(group);
@@ -1806,25 +1950,29 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         out: &mut [u8],
     ) -> Result<usize, NodeError> {
         let own_id = *self.identity.node_id();
-        let (group_id, chain_key) = {
+        let (group_id, chain_key, epoch_root) = {
             let grp = self
                 .groups
-                .get(group_idx)
-                .and_then(Option::as_ref)
+                .get_mut(group_idx)
+                .and_then(Option::as_mut)
                 .ok_or(NodeError::NotFound)?;
             if grp.mode() != GroupMode::SignedSenderKeys {
                 return Err(NodeError::Crypto(CryptoError::GroupMismatch));
             }
-            let ck = grp
-                .sender_chain(&own_id)
-                .ok_or(NodeError::Crypto(CryptoError::MissingSenderChain))?;
-            (*grp.group_id(), ck)
+            // KC-05: Synchronize our own sender chain to `self.epoch` BEFORE snapshotting
+            // `(chain_key, epoch_root)` so a post-reboot SKD before the first group frame
+            // always carries the new epoch's derived chain key AND consistent `epoch_root`!
+            let (ck, root) = grp
+                .advance_sender_chain_to_epoch(own_id, self.epoch)
+                .map_err(NodeError::Crypto)?;
+            (*grp.group_id(), ck, root)
         };
         let dist = SenderKeyDist {
             group_id,
             sender_epoch: self.epoch,
             chain_key,
             chain_seq: self.next_seq,
+            epoch_root: Some(epoch_root),
         };
         let mut cbor = [0u8; MAX_SENDER_KEY_DIST_CBOR_LEN];
         let cbor_len = dist.encode_cbor(&mut cbor).map_err(NodeError::Crypto)?;
@@ -1873,7 +2021,12 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 out,
             )
             .map_err(NodeError::Crypto)?;
+        let is_mode_a = grp.mode() == GroupMode::SignedSenderKeys;
         self.check_and_record_local_tx(n)?;
+        if is_mode_a {
+            self.groups_dirty = true;
+            self.groups_advances_since_save = self.groups_advances_since_save.saturating_add(1);
+        }
         if let Some(frame) = out.get(..n) {
             self.record_outbound(epoch, seq, frame);
         }
@@ -2291,16 +2444,38 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                                     w.chain_seq,
                                                                 )
                                                         });
-                                                    if !is_revoked
-                                                        && !is_stale_skd
-                                                        && grp
-                                                            .set_sender_chain_for_epoch(
+                                                    let install_res = if !is_revoked && !is_stale_skd {
+                                                        let target_root = dist
+                                                            .epoch_root
+                                                            .unwrap_or_else(|| {
+                                                                kestrel_core::crypto::hkdf_expand_32(
+                                                                    &dist.chain_key,
+                                                                    &[b"kestrel-v1-grp-epoch-init"],
+                                                                )
+                                                            });
+                                                        let unchanged = grp
+                                                            .sender_chain_full(&hdr.src_id)
+                                                            == Some((
+                                                                dist.sender_epoch,
+                                                                dist.chain_key,
+                                                                target_root,
+                                                            ));
+                                                        if unchanged {
+                                                            // KC-16: Identical SKD already installed -> no flash write.
+                                                            Err(CryptoError::InvalidMetadata)
+                                                        } else {
+                                                            grp.set_sender_chain_with_epoch(
                                                                 hdr.src_id,
                                                                 dist.sender_epoch,
                                                                 dist.chain_key,
+                                                                target_root,
                                                             )
-                                                            .is_ok()
-                                                    {
+                                                        }
+                                                    } else {
+                                                        Err(CryptoError::InvalidMetadata)
+                                                    };
+                                                    if install_res.is_ok() {
+                                                        self.groups_dirty = true;
                                                         let mut updated_wm = false;
                                                         for w in &mut self.skd_watermarks {
                                                             if w.used
@@ -2436,9 +2611,17 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                 // authenticates group membership, not `src_id`!
                                 if res.individually_signed {
                                     let _ = self.commit_replay(hdr.src_id, hdr.epoch, hdr.seq);
+                                    self.group_replay_dirty = true;
+                                    self.groups_dirty = true;
+                                    self.groups_advances_since_save =
+                                        self.groups_advances_since_save.saturating_add(1);
                                     if hdr.hop_limit == hdr.hop_start {
                                         self.neighbors.observe(hdr.src_id, true, now_ms);
                                     }
+                                } else {
+                                    // Mode B per-group `sym_replay` updated -> mark groups dirty (`KA-22`).
+                                    self.groups_dirty = true;
+                                    self.group_replay_dirty = true;
                                 }
                                 RxEvent::GroupDelivered {
                                     group_idx: idx,
@@ -2446,6 +2629,11 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                     plaintext_len: res.plaintext_len,
                                     individually_signed: res.individually_signed,
                                 }
+                            }
+                            Some(Err(CryptoError::ReplayOrMissingSkippedKey)) => {
+                                self.security_counters.replay_drops =
+                                    self.security_counters.replay_drops.saturating_add(1);
+                                RxEvent::Dropped(DropReason::Replay)
                             }
                             // KA-03: Distinguish "cannot locally verify" (unknown sender beacon,
                             // missing sender chain, or out-of-window valid-signature ratchet skip)

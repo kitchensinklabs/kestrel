@@ -143,8 +143,9 @@ fn check_group_allowed_port(mode: GroupMode, cbor_payload: &[u8]) -> Result<(), 
     Ok(())
 }
 
-/// Maximum encoded length of a `SenderKeyDist` (`app_port = 3`) Deterministic CBOR payload.
-pub const MAX_SENDER_KEY_DIST_CBOR_LEN: usize = 96;
+/// Maximum encoded length of a `SenderKeyDist` (`app_port = 3`) Deterministic CBOR payload
+/// (accommodates optional key `5: epoch_root` for mid-chain reboot synchronization, `KC-05`).
+pub const MAX_SENDER_KEY_DIST_CBOR_LEN: usize = 140;
 
 /// RFC-0003 §5.1 Mode A Sender Key Distribution payload (`app_port = 3`, DM-only).
 ///
@@ -158,21 +159,30 @@ pub struct SenderKeyDist {
     /// Sender's monotonic boot epoch when this chain key was generated (`>= 1`).
     #[zeroize(skip)]
     pub sender_epoch: u16,
-    /// 256-bit Mode A sender chain key.
+    /// 256-bit Mode A sender chain key at the sender's current ratchet position.
     pub chain_key: [u8; 32],
     /// Current sender chain sequence number.
     #[zeroize(skip)]
     pub chain_seq: u32,
+    /// Optional 256-bit one-way `epoch_root` for `sender_epoch` (`KC-05`) so mid-chain
+    /// distribution stays synchronized across future sender reboots.
+    pub epoch_root: Option<[u8; 32]>,
 }
 
 impl SenderKeyDist {
-    /// Encode as RFC-0002 §4 Deterministic CBOR (`{0: 3, 1: group_id, 2: sender_epoch, 3: chain_key, 4: chain_seq}`).
+    /// Encode as RFC-0002 §4 Deterministic CBOR (`{0..=4}` or `{0..=5}` with `epoch_root`).
     pub fn encode_cbor(&self, out: &mut [u8]) -> Result<usize, CryptoError> {
         if self.sender_epoch == 0 || self.chain_key.iter().all(|&b| b == 0) {
             return Err(CryptoError::InvalidMetadata);
         }
+        if let Some(root) = self.epoch_root {
+            if root.iter().all(|&b| b == 0) {
+                return Err(CryptoError::InvalidMetadata);
+            }
+        }
         let mut w = CborWriter::new(out);
-        w.write_map_header(5)
+        let pair_count = if self.epoch_root.is_some() { 6 } else { 5 };
+        w.write_map_header(pair_count)
             .map_err(|_| CryptoError::FrameTooLarge)?;
         w.write_uint(0).map_err(|_| CryptoError::FrameTooLarge)?;
         w.write_uint(APP_PORT_SENDER_KEY_DIST)
@@ -189,15 +199,22 @@ impl SenderKeyDist {
         w.write_uint(4).map_err(|_| CryptoError::FrameTooLarge)?;
         w.write_uint(u64::from(self.chain_seq))
             .map_err(|_| CryptoError::FrameTooLarge)?;
+        if let Some(root) = self.epoch_root {
+            w.write_uint(5).map_err(|_| CryptoError::FrameTooLarge)?;
+            w.write_bstr(&root)
+                .map_err(|_| CryptoError::FrameTooLarge)?;
+        }
         Ok(w.len())
     }
 
     /// Decode and strictly validate a Deterministic CBOR `SenderKeyDist` payload (`app_port = 3`).
     pub fn decode_cbor(cbor: &[u8]) -> Result<Self, CryptoError> {
         validate_deterministic_cbor(cbor).map_err(|_| CryptoError::InvalidMetadata)?;
-        if cbor.first().copied() != Some(0xA5) {
-            return Err(CryptoError::InvalidMetadata);
-        }
+        let has_root = match cbor.first().copied() {
+            Some(0xA5) => false,
+            Some(0xA6) => true,
+            _ => return Err(CryptoError::InvalidMetadata),
+        };
         let rest = cbor.get(1..).ok_or(CryptoError::InvalidMetadata)?;
         let mut r = CborReader::new(rest);
 
@@ -241,6 +258,21 @@ impl SenderKeyDist {
         let seq_u64 = r.read_uint().map_err(|_| CryptoError::InvalidMetadata)?;
         let chain_seq = u32::try_from(seq_u64).map_err(|_| CryptoError::InvalidMetadata)?;
 
+        let epoch_root = if has_root {
+            if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 5 {
+                return Err(CryptoError::InvalidMetadata);
+            }
+            let rt_slice = r.read_bytes().map_err(|_| CryptoError::InvalidMetadata)?;
+            if rt_slice.len() != 32 || rt_slice.iter().all(|&b| b == 0) {
+                return Err(CryptoError::InvalidMetadata);
+            }
+            let mut root = [0u8; 32];
+            root.copy_from_slice(rt_slice);
+            Some(root)
+        } else {
+            None
+        };
+
         r.finish().map_err(|_| CryptoError::InvalidMetadata)?;
 
         Ok(Self {
@@ -248,6 +280,7 @@ impl SenderKeyDist {
             sender_epoch,
             chain_key,
             chain_seq,
+            epoch_root,
         })
     }
 }
@@ -304,6 +337,10 @@ pub struct GroupChannel<const MAX_MEMBERS: usize> {
     skipped_cursor: usize,
     #[zeroize(skip)]
     last_tx: Option<(u16, u32)>,
+    /// Optional reserved-ahead TX ceiling persisted for Mode B (`KA-26`) so an epoch reset
+    /// cannot reuse a keystream even if `save_groups` was only called before sends.
+    #[zeroize(skip)]
+    sym_tx_reserved: Option<(u16, u32)>,
     #[zeroize(skip)]
     sym_replay: [SymReplaySlot; MAX_MEMBERS],
     #[zeroize(skip)]
@@ -330,6 +367,7 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
             skipped_keys: [SkippedGroupKey::empty(); MAX_GROUP_SKIPPED_KEYS],
             skipped_cursor: 0,
             last_tx: None,
+            sym_tx_reserved: None,
             sym_replay: [SymReplaySlot::empty(); MAX_MEMBERS],
             sym_replay_tick: 0,
         })
@@ -392,6 +430,87 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
         if epoch > 0 && seq > 0 {
             self.last_tx = Some((epoch, seq));
         }
+    }
+
+    /// Record a persisted reserved-ahead `(epoch, seq)` ceiling for Mode B (`KA-26`).
+    pub fn set_sym_tx_reserved(&mut self, epoch: u16, seq: u32) {
+        if epoch > 0 && seq > 0 {
+            self.sym_tx_reserved = Some((epoch, seq));
+        }
+    }
+
+    /// Iterate over persisted Mode B per-group replay entries `(sender_id, epoch, max_seq, bitmap)` (`KA-22`, `KC-18`).
+    pub fn sym_replay_iter(&self) -> impl Iterator<Item = ([u8; 8], u16, u32, u64)> + '_ {
+        self.sym_replay
+            .iter()
+            .filter(|s| s.used && s.last_epoch > 0)
+            .map(|s| (s.sender_id, s.last_epoch, s.max_seq, s.bitmap))
+    }
+
+    /// Restore a persisted Mode B per-group replay entry across receiver reboots (`KA-22`, `KC-18`).
+    pub fn restore_sym_replay(
+        &mut self,
+        sender_id: [u8; 8],
+        last_epoch: u16,
+        max_seq: u32,
+        bitmap: u64,
+    ) {
+        if last_epoch == 0 {
+            return;
+        }
+        self.sym_replay_tick = self.sym_replay_tick.wrapping_add(1);
+        let tick = self.sym_replay_tick;
+        for slot in &mut self.sym_replay {
+            if !slot.used || slot.sender_id == sender_id {
+                *slot = SymReplaySlot {
+                    used: true,
+                    sender_id,
+                    last_epoch,
+                    max_seq,
+                    bitmap,
+                    lru_tick: tick,
+                };
+                return;
+            }
+        }
+    }
+
+    /// Inspect an installed sender chain's full `(sender_epoch, chain_key, epoch_root)` state (`KC-05`, `KC-16`).
+    #[must_use]
+    pub fn sender_chain_full(&self, sender_id: &[u8; 8]) -> Option<(u16, [u8; 32], [u8; 32])> {
+        self.chains
+            .iter()
+            .find(|s| s.used && &s.sender_id == sender_id)
+            .map(|s| (s.sender_epoch, s.chain_key, s.epoch_root))
+    }
+
+    /// Eagerly synchronize `sender_id`'s Mode A sender chain to `target_epoch` via the one-way
+    /// epoch root ratchet (`KC-05`) so `SenderKeyDist` issued after a reboot before the first
+    /// group frame always carries the new epoch's derived chain key and epoch root.
+    pub fn advance_sender_chain_to_epoch(
+        &mut self,
+        sender_id: [u8; 8],
+        target_epoch: u16,
+    ) -> Result<([u8; 32], [u8; 32]), CryptoError> {
+        if target_epoch == 0 {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let slot = self
+            .find_chain_mut(sender_id)
+            .ok_or(CryptoError::MissingSenderChain)?;
+        if slot.sender_epoch == 0 {
+            slot.sender_epoch = target_epoch;
+        } else if target_epoch > slot.sender_epoch {
+            let jump = target_epoch - slot.sender_epoch;
+            if jump > MAX_EPOCH_RATCHET_JUMP {
+                return Err(CryptoError::SkipLimitExceeded);
+            }
+            let (nr, nck) = advance_epoch_root_one_way(slot.epoch_root, jump);
+            slot.epoch_root = nr;
+            slot.chain_key = nck;
+            slot.sender_epoch = target_epoch;
+        }
+        Ok((slot.chain_key, slot.epoch_root))
     }
 
     /// Full 256-bit group identifier.
@@ -640,6 +759,13 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
             let strictly_newer = epoch > last_ep || (epoch == last_ep && seq > last_seq);
             if !strictly_newer {
                 return Err(CryptoError::ReplayOrMissingSkippedKey);
+            }
+        }
+        if self.mode == GroupMode::SymmetricGroup {
+            if let Some((res_ep, res_seq)) = self.sym_tx_reserved {
+                if epoch == res_ep && seq > res_seq {
+                    return Err(CryptoError::ReplayOrMissingSkippedKey);
+                }
             }
         }
 

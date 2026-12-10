@@ -1619,9 +1619,15 @@ fn phase13_kenc_persisted_rekeyed_group_survives_reboot() {
     .unwrap();
     assert_eq!(alice2.epoch(), 2);
     assert_eq!(bob2.epoch(), 2);
-    assert_eq!(
+    // KC-05: Rebooted Alice eagerly one-way advances her own chain to epoch 2 (never keeping
+    // the stale epoch-1 key under epoch 2), while Bob retains epoch-1 state until receiving Alice's frame.
+    assert_ne!(
         alice2.group(0).and_then(|g| g.sender_chain(&aid)),
         Some(rotated_key)
+    );
+    assert_eq!(
+        alice2.group(0).and_then(|g| g.sender_chain_full(&aid)).map(|(ep, _, _)| ep),
+        Some(2)
     );
     assert_eq!(
         bob2.group(0).and_then(|g| g.sender_chain(&aid)),

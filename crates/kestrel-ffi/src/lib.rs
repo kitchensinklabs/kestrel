@@ -443,6 +443,7 @@ pub unsafe extern "C" fn kestrel_encode_sender_key_dist(
         sender_epoch,
         chain_key,
         chain_seq,
+        epoch_root: None,
     };
     match dist.encode_cbor(out_slice) {
         Ok(n) => {

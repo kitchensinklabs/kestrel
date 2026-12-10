@@ -628,6 +628,15 @@ pub struct BenchApp<
     last_replay_save_ms: u64,
     replay_saves_hour_start_ms: u64,
     replay_saves_this_hour: u8,
+    group_replay_saves_this_hour: u8,
+    replay_save_backoff_until_ms: u64,
+    replay_save_fail_streak: u8,
+    last_groups_save_ms: u64,
+    groups_saves_hour_start_ms: u64,
+    groups_saves_this_hour: u8,
+    groups_save_backoff_until_ms: u64,
+    groups_save_fail_streak: u8,
+    groups_ever_saved: bool,
     headline: [u8; 32],
     headline_len: usize,
     last_msg: [u8; 48],
@@ -1130,6 +1139,15 @@ impl<
             last_replay_save_ms: boot_ms,
             replay_saves_hour_start_ms: boot_ms,
             replay_saves_this_hour: 0,
+            group_replay_saves_this_hour: 0,
+            replay_save_backoff_until_ms: 0,
+            replay_save_fail_streak: 0,
+            last_groups_save_ms: boot_ms,
+            groups_saves_hour_start_ms: boot_ms,
+            groups_saves_this_hour: 0,
+            groups_save_backoff_until_ms: 0,
+            groups_save_fail_streak: 0,
+            groups_ever_saved: false,
             headline: [0u8; 32],
             headline_len: 0,
             last_msg: [0u8; 48],
@@ -2020,21 +2038,83 @@ impl<
             }
         }
 
-        // 2b. Stride-based debounced replay-table persistence (`KA-22`, hourly flash cap <= 12/h)
-        if self.storage_ok && self.fault_mode.is_none() && self.node.replay_needs_persist() {
+        // 2b. Debounced replay-table persistence (`KA-22`, `KA-23`, `KC-14` failure backoff)
+        if self.storage_ok
+            && self.fault_mode.is_none()
+            && self.node.replay_needs_persist()
+            && now >= self.replay_save_backoff_until_ms
+        {
             if now.saturating_sub(self.replay_saves_hour_start_ms) >= 3_600_000 {
                 self.replay_saves_hour_start_ms = now;
                 self.replay_saves_this_hour = 0;
+                self.group_replay_saves_this_hour = 0;
             }
-            let due = self.node.replay_crossed_stride()
-                || now.saturating_sub(self.last_replay_save_ms) >= 60_000;
-            if due
-                && self.replay_saves_this_hour < 12
-                && self.node.save_replay_table(&mut self.storage).is_ok()
-            {
-                self.node.clear_replay_dirty();
-                self.last_replay_save_ms = now;
-                self.replay_saves_this_hour = self.replay_saves_this_hour.saturating_add(1);
+            let is_group_replay = self.node.group_replay_needs_persist();
+            let (due, under_cap) = if is_group_replay {
+                (
+                    self.node.replay_crossed_stride()
+                        || now.saturating_sub(self.last_replay_save_ms) >= 2_000,
+                    self.group_replay_saves_this_hour < 60,
+                )
+            } else {
+                (
+                    self.node.replay_crossed_stride()
+                        || now.saturating_sub(self.last_replay_save_ms) >= 60_000,
+                    self.replay_saves_this_hour < 12,
+                )
+            };
+            if due && under_cap {
+                if self.node.save_replay_table(&mut self.storage).is_ok() {
+                    self.node.clear_replay_dirty();
+                    self.last_replay_save_ms = now;
+                    self.replay_save_fail_streak = 0;
+                    if is_group_replay {
+                        self.group_replay_saves_this_hour =
+                            self.group_replay_saves_this_hour.saturating_add(1);
+                    } else {
+                        self.replay_saves_this_hour = self.replay_saves_this_hour.saturating_add(1);
+                    }
+                } else {
+                    // KC-14: Exponential backoff on failing flash save (never erase every poll!).
+                    let shift = u32::from(self.replay_save_fail_streak.min(6));
+                    let backoff = 5_000u64.saturating_mul(1u64 << shift);
+                    self.replay_save_fail_streak = self.replay_save_fail_streak.saturating_add(1);
+                    self.replay_save_backoff_until_ms = now.saturating_add(backoff);
+                }
+            }
+        }
+
+        // 2c. Stride & debounced `groups.bin` persistence (`KA-10`, `KC-16`, `KC-14`)
+        if self.storage_ok
+            && self.fault_mode.is_none()
+            && self.node.groups_needs_persist()
+            && now >= self.groups_save_backoff_until_ms
+        {
+            if now.saturating_sub(self.groups_saves_hour_start_ms) >= 3_600_000 {
+                self.groups_saves_hour_start_ms = now;
+                self.groups_saves_this_hour = 0;
+            }
+            let stride_due = self.node.groups_crossed_stride();
+            let debounce_due = !self.groups_ever_saved
+                || now.saturating_sub(self.last_groups_save_ms) >= 15_000;
+            let under_cap = if stride_due {
+                self.groups_saves_this_hour < 32
+            } else {
+                self.groups_saves_this_hour < 12
+            };
+            if (stride_due || debounce_due) && under_cap {
+                if self.node.save_groups(&mut self.storage).is_ok() {
+                    self.node.clear_groups_dirty();
+                    self.last_groups_save_ms = now;
+                    self.groups_ever_saved = true;
+                    self.groups_save_fail_streak = 0;
+                    self.groups_saves_this_hour = self.groups_saves_this_hour.saturating_add(1);
+                } else {
+                    let shift = u32::from(self.groups_save_fail_streak.min(6));
+                    let backoff = 5_000u64.saturating_mul(1u64 << shift);
+                    self.groups_save_fail_streak = self.groups_save_fail_streak.saturating_add(1);
+                    self.groups_save_backoff_until_ms = now.saturating_add(backoff);
+                }
             }
         }
 
@@ -2804,9 +2884,9 @@ impl<
                         }
                     }
                 }
-                if self.storage_ok {
-                    let _ = self.node.save_groups(&mut self.storage);
-                }
+                // KC-16: Persist updated SKD through debounced/capped `groups_dirty` path in `poll()`
+                // instead of forcing an immediate flash sector erase per SKD frame.
+                self.node.mark_groups_dirty();
                 self.set_headline("SENDER KEY RX");
                 self.set_last_msg(src_str);
                 let _ = writeln!(
