@@ -170,6 +170,22 @@
             </aside>
           </div>
 
+          <div class="card" id="piconetHubCard" style="margin-bottom:16px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+              <div>
+                <div class="card-title" style="margin-bottom:2px;">BLE 5.0 Piconet Hub &amp; Cross-Link (KS-BLE-1)</div>
+                <div style="font-size:12px;color:var(--text-dim);" id="hubSummaryText">
+                  4-slot BLE 5.0 peripheral hub · Slot 3 can cross-link to a remote hub (e.g. KS-T3S3) on demand.
+                </div>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <input id="uplinkTargetInput" class="input mono" type="text" value="KS-T3S3" maxlength="16" style="width:120px;padding:6px 10px;font-size:12px;" title="Target BLE peripheral hub name for Slot 3 cross-piconet uplink" />
+                <button class="btn sm ble" id="btnToggleBleUplink" title="Toggle Slot 3 between 4th Peripheral slot and Central cross-piconet uplink">Cross-Link Slot 3: OFF</button>
+              </div>
+            </div>
+            <div class="grid-4" id="piconetSlotsGrid"></div>
+          </div>
+
           <div class="card">
             <div class="card-title">Verified KeyStore Peers &amp; Piconet Slots</div>
             <table>

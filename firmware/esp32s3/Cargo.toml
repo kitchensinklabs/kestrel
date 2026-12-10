@@ -14,7 +14,7 @@ t3s3 = ["ble-peripheral"]
 xiao-s3 = []
 t5s3-pro = []
 station-g2 = []
-tdongle-s3 = []
+tdongle-s3 = ["ble-peripheral"]
 ble-peripheral = []
 bench-dev = ["kestrel-bench-app/insecure-bench-group", "kestrel-bench-app/debug-plaintext-cli"]
 

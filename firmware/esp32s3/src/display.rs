@@ -2033,7 +2033,7 @@ pub mod tft {
 #[cfg(feature = "tdongle-s3")]
 pub mod st7735 {
     use super::*;
-    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
     use esp_hal::{delay::Delay, gpio::Output, spi::master::Spi, Blocking};
     use kestrel_bench_app::{BleLinkUiState, DisplaySink, UiTheme};
 
@@ -2044,6 +2044,12 @@ pub mod st7735 {
     pub static OUTGOING_MSG_SEQ: AtomicU32 = AtomicU32::new(0);
     /// Tracks whether at least one BLE piconet peer is currently linked.
     pub static BLE_LINKED: AtomicBool = AtomicBool::new(false);
+    /// Active BLE hub peer count (`0..=4`) displayed on the ST7735S status strip.
+    pub static BLE_PEER_COUNT: AtomicU8 = AtomicU8::new(0);
+    /// Whether Slot 3 cross-piconet uplink (`KS-T3S3`) is enabled.
+    pub static UPLINK_ENABLED: AtomicBool = AtomicBool::new(false);
+    /// Whether Slot 3 cross-piconet uplink (`KS-T3S3`) is currently connected.
+    pub static UPLINK_CONNECTED: AtomicBool = AtomicBool::new(false);
 
     const WIDTH: u16 = 160;
     const HEIGHT: u16 = 80;
@@ -2260,25 +2266,29 @@ pub mod st7735 {
             }
             3 => {
                 let ble_role = if cfg!(feature = "ble-peripheral") {
-                    "PERIPHERAL HUB"
+                    "KS-TDONG 4-SLOT HUB"
                 } else {
                     "CENTRAL DONGLE"
                 };
-                let ble_st = match s.ble_ui_state {
-                    BleLinkUiState::Connected => "LINKED",
-                    BleLinkUiState::Connecting => "CONNECTING",
-                    BleLinkUiState::Scanning => "SCANNING",
-                    BleLinkUiState::Idle => "ADVERTISING",
+                let slots = BLE_PEER_COUNT.load(Ordering::Relaxed);
+                let ul_en = UPLINK_ENABLED.load(Ordering::Relaxed);
+                let ul_up = UPLINK_CONNECTED.load(Ordering::Relaxed);
+                let ul_s = if ul_up {
+                    "UP"
+                } else if ul_en {
+                    "SCAN"
+                } else {
+                    "OFF"
                 };
                 c.draw_text(3, 16, ble_role, 26, p.ble, p.bg);
                 let mut b1 = LineBuf::<26>::new();
-                let _ = write!(b1, "STATE: {}", ble_st);
+                let _ = write!(b1, "SLOTS:{}/4  UL:{}", slots, ul_s);
                 c.draw_text(
                     3,
                     27,
                     b1.as_str(),
                     26,
-                    if s.ble_connected { p.good } else { p.warn },
+                    if s.ble_connected { p.good } else { p.ble },
                     p.bg,
                 );
                 let mut b2 = LineBuf::<26>::new();
@@ -2295,7 +2305,7 @@ pub mod st7735 {
                 c.draw_text(3, 49, b3.as_str(), 26, p.muted, p.bg);
             }
             4 => {
-                c.draw_text(3, 16, "T-DONGLE-S3 BLE NODE", 26, p.accent, p.bg);
+                c.draw_text(3, 16, "T-DONGLE-S3 BLE HUB", 26, p.accent, p.bg);
                 let mut i1 = LineBuf::<26>::new();
                 let _ = write!(i1, "ID:{}", node_hex);
                 c.draw_text(3, 27, i1.as_str(), 26, p.fg, p.bg);
@@ -2307,27 +2317,27 @@ pub mod st7735 {
                     if s.persisted { "OK" } else { "RAM" }
                 );
                 c.draw_text(3, 38, i2.as_str(), 26, p.good, p.bg);
-                c.draw_text(3, 49, "RF:BLE 5.0 (NO LORA)", 26, p.muted, p.bg);
+                c.draw_text(3, 49, "KS-TDONG 4-SLOT BLE5", 26, p.muted, p.bg);
             }
             _ => {
                 let mut l1 = LineBuf::<26>::new();
                 let _ = write!(l1, "ID:{}", node_hex);
                 c.draw_text(3, 16, l1.as_str(), 26, p.accent, p.bg);
 
-                let ble_s = match s.ble_ui_state {
-                    BleLinkUiState::Connected => "BLE:LINKED",
-                    BleLinkUiState::Connecting => "BLE:CONN..",
-                    BleLinkUiState::Scanning => "BLE:SCAN",
-                    BleLinkUiState::Idle => {
-                        if cfg!(feature = "ble-peripheral") {
-                            "BLE:ADV"
-                        } else {
-                            "BLE:SCAN"
-                        }
-                    }
-                };
+                let slots = BLE_PEER_COUNT.load(Ordering::Relaxed);
+                let ul_up = UPLINK_CONNECTED.load(Ordering::Relaxed);
                 let mut l2 = LineBuf::<26>::new();
-                let _ = write!(l2, "{} P:{} E:{}", ble_s, s.peer_count, s.epoch);
+                if cfg!(feature = "ble-peripheral") {
+                    let ul_tag = if ul_up { "+UL" } else { "" };
+                    let _ = write!(l2, "HUB:{}/4{} P:{} E:{}", slots, ul_tag, s.peer_count, s.epoch);
+                } else {
+                    let ble_s = match s.ble_ui_state {
+                        BleLinkUiState::Connected => "BLE:LINKED",
+                        BleLinkUiState::Connecting => "BLE:CONN..",
+                        BleLinkUiState::Scanning | BleLinkUiState::Idle => "BLE:SCAN",
+                    };
+                    let _ = write!(l2, "{} P:{} E:{}", ble_s, s.peer_count, s.epoch);
+                }
                 c.draw_text(
                     3,
                     27,
@@ -2350,7 +2360,11 @@ pub mod st7735 {
                 let line4 = if !lm.is_empty() {
                     lm
                 } else if !s.radio_ok {
-                    "BLE 5.0 PICONET READY"
+                    if cfg!(feature = "ble-peripheral") {
+                        "KS-TDONG 4-SLOT READY"
+                    } else {
+                        "BLE 5.0 PICONET READY"
+                    }
                 } else {
                     hl
                 };

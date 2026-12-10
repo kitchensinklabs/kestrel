@@ -757,6 +757,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
             &mut storage,
         );
         app.finish_persistent_boot();
+        #[cfg(feature = "ble-peripheral")]
+        app.set_ble_hub_mode(true);
 
         let local_info = PiconetInfoRecord {
             proto_ver: KS_BLE_PROTO_VERSION,
@@ -790,9 +792,13 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
                 app.poll();
-                while let Some(len) = app.pop_ble_tx_frame(&mut ble_tx_buf) {
+                app.set_ble_uplink_connected(ble_piconet::is_uplink_connected());
+                if let Some((en, target, tlen)) = app.take_ble_uplink_request() {
+                    ble_piconet::configure_uplink(en, &target[..tlen]);
+                }
+                while let Some((len, origin)) = app.pop_ble_tx_frame_with_origin(&mut ble_tx_buf) {
                     let mut pkt = BleFramePkt {
-                        slot: 0,
+                        slot: origin.unwrap_or(ble_piconet::BLE_SLOT_ALL),
                         buf: [0u8; LORA_MAX_FRAME_LEN],
                         len,
                         rssi: 0,
@@ -950,6 +956,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
             &mut storage,
         );
         app.finish_persistent_boot();
+        #[cfg(feature = "ble-peripheral")]
+        app.set_ble_hub_mode(true);
 
         let local_info = PiconetInfoRecord {
             proto_ver: KS_BLE_PROTO_VERSION,
@@ -1298,6 +1306,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
             &mut storage,
         );
         app.finish_persistent_boot();
+        #[cfg(feature = "ble-peripheral")]
+        app.set_ble_hub_mode(true);
 
         let local_info = PiconetInfoRecord {
             proto_ver: KS_BLE_PROTO_VERSION,
@@ -1651,6 +1661,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
             &mut storage,
         );
         app.finish_persistent_boot();
+        #[cfg(feature = "ble-peripheral")]
+        app.set_ble_hub_mode(true);
 
         let local_info = PiconetInfoRecord {
             proto_ver: KS_BLE_PROTO_VERSION,
@@ -1811,6 +1823,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
             tft,
             &mut storage,
         );
+        app.set_ble_only_mode();
+        #[cfg(feature = "ble-peripheral")]
+        app.set_ble_hub_mode(true);
         app.finish_persistent_boot();
 
         #[cfg(feature = "ble-peripheral")]
@@ -1857,9 +1872,19 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
                 app.poll();
-                while let Some(len) = app.pop_ble_tx_frame(&mut ble_tx_buf) {
+                let ul_up = ble_piconet::is_uplink_connected();
+                app.set_ble_uplink_connected(ul_up);
+                display::st7735::BLE_PEER_COUNT
+                    .store(app.ble_connected_count() as u8, Ordering::Relaxed);
+                display::st7735::UPLINK_ENABLED
+                    .store(app.ble_uplink_enabled(), Ordering::Relaxed);
+                display::st7735::UPLINK_CONNECTED.store(ul_up, Ordering::Relaxed);
+                if let Some((en, target, tlen)) = app.take_ble_uplink_request() {
+                    ble_piconet::configure_uplink(en, &target[..tlen]);
+                }
+                while let Some((len, origin)) = app.pop_ble_tx_frame_with_origin(&mut ble_tx_buf) {
                     let mut pkt = BleFramePkt {
-                        slot: 0,
+                        slot: origin.unwrap_or(ble_piconet::BLE_SLOT_ALL),
                         buf: [0u8; LORA_MAX_FRAME_LEN],
                         len,
                         rssi: 0,

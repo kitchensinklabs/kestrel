@@ -71,7 +71,18 @@ const state = {
     hh: -1,
     mm: -1,
   },
-  ble: { connected: false, tx: 0, rx: 0, peers: [] },
+  ble: {
+    connected: false,
+    only: false,
+    hub: false,
+    slots_max: 4,
+    uplink_en: false,
+    uplink_up: false,
+    uplink_target: "KS-T3S3",
+    tx: 0,
+    rx: 0,
+    peers: [],
+  },
   bridge: { opaque: false, master: false, allow: 0, drop: 0, rules: [] },
   peers: [],
   messages: [],
@@ -217,8 +228,15 @@ function applyJsonState(obj) {
     state.geotz = { ...state.geotz, ...obj.geotz };
   }
   if (obj.ble && typeof obj.ble === "object") {
+    const rawTarget = typeof obj.ble.uplink_target === "string" ? obj.ble.uplink_target.trim().slice(0, 16) : "";
     state.ble = {
       connected: Boolean(obj.ble.connected),
+      only: Boolean(obj.ble.only ?? state.ble.only),
+      hub: Boolean(obj.ble.hub ?? state.ble.hub),
+      slots_max: finiteNum(obj.ble.slots_max, 4),
+      uplink_en: Boolean(obj.ble.uplink_en ?? state.ble.uplink_en),
+      uplink_up: Boolean(obj.ble.uplink_up ?? state.ble.uplink_up),
+      uplink_target: rawTarget || state.ble.uplink_target || "KS-T3S3",
       tx: finiteNum(obj.ble.tx, 0),
       rx: finiteNum(obj.ble.rx, 0),
       peers: Array.isArray(obj.ble.peers) ? obj.ble.peers.slice(0, 16) : [],
@@ -348,6 +366,11 @@ function handleParsedSerial(parsed) {
         }
       }
       renderChat();
+    } else if (tag === "BLE_UPLINK") {
+      state.ble.uplink_en = kv.enabled === "true";
+      state.ble.uplink_up = kv.connected === "true";
+      if (kv.target) state.ble.uplink_target = String(kv.target).slice(0, 16);
+      renderAll();
     } else if (tag === "RX_WATCHDOG" && kv.inst_half_db) {
       const inst = Number(kv.inst_half_db) / 2;
       const base = Number(kv.baseline_half_db || 0) / 2;
@@ -500,8 +523,9 @@ async function connectBle() {
     state.node.node_id = info.nodeId;
     state.node.role = info.roles.join("+") || "piconet";
     state.ble.connected = true;
-    setConnectionUi("ble", `BLE · ${info.nodeId.slice(0, 8)}`);
-    logConsole(`Connected KS-BLE-1: node_id=${info.nodeId} roles=[${info.roles.join(",")}] max_frame=${info.maxFrameLen}`);
+    state.ble.hub = Boolean(bleDevice.name && (bleDevice.name.startsWith("KS-TDONG") || bleDevice.name.startsWith("KS-T3S3")));
+    setConnectionUi("ble", `BLE · ${bleDevice.name || info.nodeId.slice(0, 8)}`);
+    logConsole(`Connected KS-BLE-1 (${bleDevice.name || "hub"}): node_id=${info.nodeId} roles=[${info.roles.join(",")}] max_frame=${info.maxFrameLen}`);
     renderAll();
   } catch (e) {
     logConsole(`BLE connect failed: ${e.message || e}`);
@@ -721,6 +745,23 @@ function handleSimCommand(cmd) {
       p.sas = Math.floor(100000 + Math.random() * 899999);
     }
     renderAll();
+  } else if (c === "ble_uplink") {
+    const arg = (parts[1] || "").trim();
+    if (arg === "off" || arg === "0" || arg === "false") {
+      state.ble.uplink_en = false;
+      state.ble.uplink_up = false;
+      state.ble.peers = state.ble.peers.filter((p) => p.slot !== 3);
+    } else if (arg && arg !== "status") {
+      state.ble.uplink_en = true;
+      state.ble.uplink_up = true;
+      if (arg !== "on" && arg !== "1" && arg !== "true") {
+        state.ble.uplink_target = arg.slice(0, 16);
+      }
+      state.ble.peers = state.ble.peers.filter((p) => p.slot !== 3);
+      state.ble.peers.push({ slot: 3, id: "a3f190c41288d001", roles: 7, gw_mask: 0, rssi: -44 });
+    }
+    logConsole(`[KESTREL BLE_UPLINK] enabled=${state.ble.uplink_en} connected=${state.ble.uplink_up} target=${state.ble.uplink_target}`);
+    renderAll();
   } else if (c === "theme" && parts[1]) {
     state.node.theme = parts[1];
     logConsole(`[KESTREL THEME] theme=${parts[1]} persisted=true`);
@@ -745,14 +786,21 @@ function renderHeader() {
   const g = state.geotz;
   const hhmm = g.hh >= 0 ? `${String(g.hh).padStart(2, "0")}:${String(g.mm).padStart(2, "0")}` : "--:--";
   $("clockChip").textContent = `Geo-TZ: ${hhmm} UTC${g.utc}${g.dst ? " DST" : ""}`;
-  $("rfChip").textContent = `${(state.radio.freq_hz / 1e6).toFixed(3)} MHz · SF${state.radio.sf} · ${state.radio.sync}`;
+  const isBleOnly = state.ble.only || state.radio.silicon === "BLE5.0" || state.node.board === "t-dongle-s3" || state.node.board === "nrf52840-dongle";
+  $("rfChip").textContent = isBleOnly
+    ? (state.ble.hub
+        ? `BLE 5.0 HUB · ${state.ble.peers.length}/${state.ble.slots_max || 4} slots${state.ble.uplink_up ? ` · ⇄ ${state.ble.uplink_target}` : ""}`
+        : `BLE 5.0 Piconet · KS-BLE-1`)
+    : `${(state.radio.freq_hz / 1e6).toFixed(3)} MHz · SF${state.radio.sf} · ${state.radio.sync}`;
 
   $("miniBoard").textContent = state.node.board;
   $("miniId").textContent = state.node.node_id.length > 10 ? state.node.node_id.slice(0, 12) + "…" : state.node.node_id;
   $("miniRole").textContent = state.node.role;
   $("miniKenc").textContent = state.node.kenc ? "FLASH OK" : "RAM";
-  $("miniTxRx").textContent = `${state.radio.tx} / ${state.radio.rx}`;
-  $("miniBle").textContent = state.ble.connected ? `UP (${state.ble.tx}/${state.ble.rx})` : "OFF";
+  $("miniTxRx").textContent = isBleOnly ? `BLE ${state.ble.tx} / ${state.ble.rx}` : `${state.radio.tx} / ${state.radio.rx}`;
+  $("miniBle").textContent = state.ble.hub
+    ? `HUB ${state.ble.peers.length}/${state.ble.slots_max || 4}${state.ble.uplink_up ? "+UL" : ""}`
+    : (state.ble.connected ? `UP (${state.ble.tx}/${state.ble.rx})` : "SCAN");
 
   $("badgeChat").textContent = String(state.messages.length);
   $("badgePeers").textContent = String(state.peers.length);
@@ -924,6 +972,63 @@ function renderTopology() {
     });
   });
 
+  // BLE 5.0 Piconet Hub & Cross-Link Slots Panel
+  const slotsGrid = $("piconetSlotsGrid");
+  if (slotsGrid) {
+    const targetInput = $("uplinkTargetInput");
+    if (targetInput && document.activeElement !== targetInput && state.ble.uplink_target) {
+      targetInput.value = state.ble.uplink_target;
+    }
+    const ulBtn = $("btnToggleBleUplink");
+    if (ulBtn) {
+      ulBtn.textContent = state.ble.uplink_en
+        ? (state.ble.uplink_up ? `Cross-Link UP → ${state.ble.uplink_target} (Click to Disable)` : `Cross-Link SCANNING ${state.ble.uplink_target}… (Disable)`)
+        : `Cross-Link Slot 3 → ${state.ble.uplink_target || "KS-T3S3"}`;
+      ulBtn.className = state.ble.uplink_up ? "btn sm primary" : "btn sm ble";
+    }
+    const summary = $("hubSummaryText");
+    if (summary) {
+      const nConn = state.ble.peers.length;
+      const modeLbl = state.ble.hub ? `4-slot BLE 5.0 Peripheral Hub (${nConn}/4 active)` : `BLE 5.0 Piconet (${nConn} active)`;
+      const ulLbl = state.ble.uplink_up
+        ? ` · Slot 3 cross-linked to ${state.ble.uplink_target}`
+        : state.ble.uplink_en
+          ? ` · Slot 3 scanning for ${state.ble.uplink_target}…`
+          : ` · Slot 3 ready as 4th Peripheral or cross-link uplink`;
+      summary.textContent = modeLbl + ulLbl;
+    }
+    const bySlot = new Map();
+    for (const bp of state.ble.peers) {
+      if (bp && Number.isFinite(Number(bp.slot))) bySlot.set(Number(bp.slot), bp);
+    }
+    const maxSlots = Math.max(1, Math.min(4, finiteNum(state.ble.slots_max, 4)));
+    let cardsHtml = "";
+    for (let s = 0; s < maxSlots; s++) {
+      const bp = bySlot.get(s);
+      const isUplinkSlot = s === 3 && state.ble.uplink_en;
+      const roleLabel = isUplinkSlot
+        ? `UPLINK → ${escapeHtml(state.ble.uplink_target)}`
+        : "PERIPHERAL SLOT";
+      const connected = Boolean(bp);
+      const peerId = connected && bp.id && bp.id !== "0000000000000000"
+        ? escapeHtml(String(bp.id).slice(0, 12)) + "…"
+        : connected ? "CONNECTED (awaiting beacon)" : (isUplinkSlot ? "SCANNING…" : "ADVERTISING");
+      const rssiTxt = connected && Number.isFinite(Number(bp.rssi)) ? `${bp.rssi} dBm` : "—";
+      const badgeCls = connected ? (isUplinkSlot ? "pill tier-0" : "pill tr-ble") : "pill net-ext";
+      const badgeTxt = connected ? (isUplinkSlot ? "LINKED" : "UP") : (isUplinkSlot ? "SCAN" : "OPEN");
+      cardsHtml += `<div style="padding:10px 12px;border-radius:10px;background:var(--bg);border:1px solid ${connected ? "var(--ble)" : "var(--border)"};">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+          <span class="mono" style="font-size:11px;font-weight:700;color:var(--text-dim);">SLOT ${s}</span>
+          <span class="${badgeCls}">${badgeTxt}</span>
+        </div>
+        <div style="font-size:11px;color:var(--ble);font-weight:600;margin-bottom:3px;">${roleLabel}</div>
+        <div class="mono" style="font-size:12px;font-weight:700;color:var(--text);">${peerId}</div>
+        <div class="mono" style="font-size:11px;color:var(--text-dim);margin-top:2px;">RSSI: ${escapeHtml(rssiTxt)}</div>
+      </div>`;
+    }
+    slotsGrid.innerHTML = cardsHtml;
+  }
+
   // Peer Table
   const tbody = $("peerTableBody");
   if (peers.length === 0) {
@@ -1033,13 +1138,19 @@ function renderRadio() {
   $("wdDeaf").textContent = `${r.wd_deaf_ms} ms`;
   $("wdCrc").textContent = String(r.crc_err);
 
-  $("rfFreq").textContent = `${(r.freq_hz / 1e6).toFixed(3)} MHz`;
-  $("rfModem").textContent = `SF${r.sf} / BW${r.bw_khz} / CR4/${r.cr}`;
-  $("rfSync").textContent = `${r.sync} (0x56)`;
+  const isBleOnly = state.ble.only || r.silicon === "BLE5.0" || state.node.board === "t-dongle-s3" || state.node.board === "nrf52840-dongle";
+  $("rfFreq").textContent = isBleOnly ? "2.4 GHz BLE 5.0" : `${(r.freq_hz / 1e6).toFixed(3)} MHz`;
+  $("rfModem").textContent = isBleOnly ? "KS-BLE-1 · 4-Slot Hub" : `SF${r.sf} / BW${r.bw_khz} / CR4/${r.cr}`;
+  $("rfSync").textContent = isBleOnly ? "GATT UUID 61006c13…" : `${r.sync} (0x56)`;
   $("rfSilicon").textContent = r.silicon || "SX1262";
-  $("rfLastLink").textContent = r.rssi ? `${r.rssi} dBm / ${(r.snr10 / 10).toFixed(1)} dB` : "—";
+  $("rfLastLink").textContent = isBleOnly
+    ? `${state.ble.peers.length}/${state.ble.slots_max || 4} BLE slots${state.ble.uplink_up ? ` · UL→${state.ble.uplink_target}` : ""}`
+    : (r.rssi ? `${r.rssi} dBm / ${(r.snr10 / 10).toFixed(1)} dB` : "—");
+  $("txPwrSlider").disabled = isBleOnly;
   $("txPwrSlider").max = String(r.tx_max_drive_dbm ?? 14);
-  if (r.tx_dbm === null || r.tx_dbm === undefined) {
+  if (isBleOnly) {
+    $("txPwrLabel").textContent = "BLE-Only Hub (No LoRa PA)";
+  } else if (r.tx_dbm === null || r.tx_dbm === undefined) {
     $("txPwrLabel").textContent = "-- dBm";
   } else {
     $("txPwrSlider").value = String(r.tx_dbm);
@@ -1239,6 +1350,17 @@ function init() {
   $("btnTopoBeacon").onclick = () => sendCommand("beacon");
   $("btnTopoBleBeacon").onclick = () => sendCommand("ble_beacon");
   $("btnRefreshState").onclick = () => sendCommand("json_state");
+  const ulBtn = $("btnToggleBleUplink");
+  if (ulBtn) {
+    ulBtn.onclick = () => {
+      if (state.ble.uplink_en) {
+        sendCommand("ble_uplink off");
+      } else {
+        const raw = ($("uplinkTargetInput")?.value || "KS-T3S3").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 16) || "KS-T3S3";
+        sendCommand(`ble_uplink ${raw}`);
+      }
+    };
+  }
 
   $("peerTableBody").addEventListener("click", (ev) => {
     const btn = ev.target.closest("button[data-act]");
