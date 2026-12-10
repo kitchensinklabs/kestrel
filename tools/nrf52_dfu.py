@@ -92,7 +92,7 @@ class SerialDfu:
             time.sleep(0.1)
             s.close()
             time.sleep(2.0)
-        self.ser = serial.Serial(port, baud, timeout=1.0)
+        self.ser = serial.Serial(port, baud, timeout=1.0, write_timeout=5.0)
         time.sleep(0.15)
         self.ser.reset_input_buffer()
 
@@ -153,12 +153,20 @@ class SerialDfu:
             elif time.monotonic() - t0 > timeout_s:
                 raise TimeoutError(f"DFU ACK timeout (got {bytes(buf).hex()})")
 
+    def _write_paced(self, pkt: bytes) -> None:
+        # Pace writes in 256-byte chunks so Adafruit TinyUSB's CDC RX FIFO never overflows
+        # during NVMC flash programming.
+        for off in range(0, len(pkt), 256):
+            self.ser.write(pkt[off : off + 256])
+            self.ser.flush()
+            if off + 256 < len(pkt):
+                time.sleep(0.002)
+
     def send_packet(self, payload: bytes, ack_timeout: float = 2.0, allow_resync: bool = False) -> int:
         for attempt in range(4):
             pkt = self._build_hci(payload)
             expected_ack = (self.seq + 1) % 8
-            self.ser.write(pkt)
-            self.ser.flush()
+            self._write_paced(pkt)
             try:
                 ack = self._read_ack(timeout_s=ack_timeout)
                 if ack == expected_ack:
@@ -215,8 +223,10 @@ class SerialDfu:
             off = idx * DFU_PACKET_MAX_SIZE
             chunk = app_bin[off : off + DFU_PACKET_MAX_SIZE]
             self.send_packet(struct.pack("<I", DFU_DATA_PACKET) + chunk, ack_timeout=3.0)
-            if idx % 8 == 0:
-                time.sleep(0.030)
+            # Pause briefly after every 8th 512-byte chunk (4 KiB NVMC page boundary) so
+            # flash programming completes before the next SLIP burst arrives.
+            if (idx + 1) % 8 == 0:
+                time.sleep(0.045)
             if (idx + 1) % 64 == 0 or idx + 1 == total_chunks:
                 pct = ((idx + 1) * 100) // total_chunks
                 print(f"[dfu] {pct:3d}% ({idx + 1}/{total_chunks} chunks)", flush=True)
@@ -269,6 +279,10 @@ def main() -> int:
     ap.add_argument("--baud", type=int, default=115200)
     ap.add_argument("--touch", action="store_true", help="Send 1200-baud touch to enter DFU first")
     ap.add_argument("--uf2", help="Optional path to also write a UF2 image")
+    ap.add_argument(
+        "--flash-uf2",
+        help="Optional mounted UF2 bootloader directory (e.g. /run/media/$USER/TECHOBOOT) to flash via UF2 copy",
+    )
     ap.add_argument("--base", type=lambda s: int(s, 0), default=0x00026000)
     args = ap.parse_args()
 
@@ -278,6 +292,17 @@ def main() -> int:
 
     if args.uf2:
         write_uf2(app_bin, args.uf2, base_addr=args.base)
+
+    if args.flash_uf2:
+        import os
+
+        if not os.path.isdir(args.flash_uf2):
+            raise FileNotFoundError(f"UF2 mount directory not found: {args.flash_uf2}")
+        dst = os.path.join(args.flash_uf2, "kestrel.uf2")
+        write_uf2(app_bin, dst, base_addr=args.base)
+        with open(dst, "rb") as f:
+            os.fsync(f.fileno())
+        print(f"[uf2] flashed {dst} cleanly; waiting for bootloader reboot...")
 
     if args.port:
         dfu = SerialDfu(args.port, baud=args.baud, touch=args.touch)

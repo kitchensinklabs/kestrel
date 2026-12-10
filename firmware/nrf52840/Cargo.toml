@@ -33,7 +33,6 @@ nrf-mpsl = { version = "0.4", default-features = false, features = ["nrf52840", 
 nrf-sdc = { version = "0.4", default-features = false, features = ["nrf52840", "peripheral", "central"] }
 trouble-host = { version = "0.8", features = ["scan", "default-packet-pool-mtu-251"] }
 bt-hci = "0.10"
-panic-halt = "1.0"
 static_cell = "2"
 kestrel-core = { path = "../../crates/kestrel-core" }
 kestrel-geotz = { path = "../../crates/kestrel-geotz" }
