@@ -491,7 +491,7 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                     if now_ms.saturating_sub(e.last_ms) >= self.ttl_ms {
                         return false;
                     }
-                    if hdr.hop_limit > e.best_hop_limit && !e.relayed {
+                    if hdr.hop_limit > e.best_hop_limit && hdr.hop_limit <= hdr.hop_start {
                         return false;
                     }
                     if is_fallback && !e.fallback_relayed {
@@ -499,6 +499,7 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                     }
                     if hdr.frame_type == FrameType::DmData
                         && hdr.want_ack
+                        && hdr.hop_limit >= e.best_hop_limit
                         && e.retry_relays < MAX_RETRY_RELAYS
                         && now_ms.saturating_sub(e.last_relay_ms) >= RETRY_RELAY_COOLDOWN_MS
                     {
@@ -549,7 +550,10 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                     }
                     return can_relay;
                 }
-                if hdr.hop_limit > e.best_hop_limit && !e.relayed && hdr.hop_limit > 0 {
+                if hdr.hop_limit > e.best_hop_limit
+                    && hdr.hop_limit <= hdr.hop_start
+                    && hdr.hop_limit > 0
+                {
                     e.best_hop_limit = hdr.hop_limit;
                     e.relayed = true;
                     e.fallback_relayed |= is_fallback;
@@ -565,10 +569,13 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                     e.last_relay_ms = now_ms;
                     return true;
                 }
-                // KA-04: permit bounded timed retries for reliable `want_ack` DM_DATA frames.
+                // KA-04 / KC-07: permit bounded timed retries for reliable `want_ack` DM_DATA frames
+                // ONLY when `hop_limit >= best_hop_limit` so a downstream neighbor's rebroadcast
+                // echo (strictly lower `hop_limit`) is never mistaken for an originator retry.
                 if hdr.frame_type == FrameType::DmData
                     && hdr.want_ack
                     && hdr.hop_limit > 0
+                    && hdr.hop_limit >= e.best_hop_limit
                     && e.retry_relays < MAX_RETRY_RELAYS
                     && now_ms.saturating_sub(e.last_relay_ms) >= RETRY_RELAY_COOLDOWN_MS
                 {
@@ -628,6 +635,11 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
             return false;
         };
         if o_hdr.relay_id == 0 || o_hdr.relay_id == q_hdr.relay_id {
+            return false;
+        }
+        // KC-07: An overheard frame with `hop_limit == 0` cannot propagate downstream and must
+        // never cancel a queued relay that still has `hop_limit > 0` to propagate.
+        if o_hdr.hop_limit == 0 && q_hdr.hop_limit > 0 {
             return false;
         }
         if o_hdr.hop_limit > q_hdr.hop_limit {
@@ -745,6 +757,17 @@ impl<const CAP: usize> NextHopTable<CAP> {
             }
         }
         None
+    }
+
+    /// Reset consecutive failure count and refresh TTL for `dest_id` after a verified ACK (`KC-04`).
+    pub fn record_success(&mut self, dest_id: [u8; 8], now_ms: u64) {
+        for slot in &mut self.entries {
+            if slot.used && slot.dest_id == dest_id {
+                slot.failures = 0;
+                slot.learned_ms = now_ms;
+                return;
+            }
+        }
     }
 
     /// Record a directed delivery failure for `dest_id`.
@@ -1196,8 +1219,20 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         if frame.is_empty() || frame.len() > LORA_MAX_FRAME_LEN {
             return false;
         }
-        for slot in &mut self.slots {
-            if !slot.used {
+        let target_idx = self
+            .slots
+            .iter()
+            .position(|s| !s.used)
+            .or_else(|| {
+                self.slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.used && s.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS)
+                    .min_by_key(|(_, s)| s.next_retry_ms)
+                    .map(|(i, _)| i)
+            });
+        if let Some(idx) = target_idx {
+            if let Some(slot) = self.slots.get_mut(idx) {
                 slot.used = true;
                 slot.peer_id = peer_id;
                 slot.epoch = epoch;
@@ -1230,6 +1265,23 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         false
     }
 
+    /// Poll for a reliable DM whose final attempt (#3) has timed out without receiving an ACK (`KC-04`).
+    ///
+    /// Fires at most once per exhausted DM, strictly after the final attempt's ACK window expires.
+    pub fn poll_exhausted(&mut self, now_ms: u64) -> Option<[u8; 8]> {
+        for slot in &mut self.slots {
+            if slot.used
+                && slot.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS
+                && now_ms >= slot.next_retry_ms
+            {
+                let peer_id = slot.peer_id;
+                *slot = PendingReliableDm::empty();
+                return Some(peer_id);
+            }
+        }
+        None
+    }
+
     /// Poll for the next due retransmission at `now_ms`.
     ///
     /// On failure #2 (or final attempt #3), clears `next_hops` for `peer_id` and sets
@@ -1245,7 +1297,6 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
                 continue;
             }
             if slot.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS {
-                *slot = PendingReliableDm::empty();
                 continue;
             }
             let cleared = next_hops.record_failure(slot.peer_id);
@@ -1271,24 +1322,25 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
                 attempt: slot.attempts_sent,
                 is_fallback_flood,
             };
-            if slot.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS {
-                *slot = PendingReliableDm::empty();
-            } else {
-                // KA-06: 1.5x exponential backoff before final fallback-flood attempt.
-                let next_iv = slot
-                    .retry_interval_ms
-                    .saturating_add(slot.retry_interval_ms / 2);
-                slot.next_retry_ms = now_ms.saturating_add(next_iv);
-            }
+            // KA-06 / KC-04: 1.5x exponential backoff before final attempt #3 AND retain slot
+            // for one final ACK wait window after attempt #3 so late ACKs cancel cleanly and
+            // `poll_exhausted` fires only if attempt #3 genuinely goes unacknowledged.
+            let next_iv = slot
+                .retry_interval_ms
+                .saturating_add(slot.retry_interval_ms / 2);
+            slot.next_retry_ms = now_ms.saturating_add(next_iv);
             return Some(tx);
         }
         None
     }
 
-    /// Number of currently unacknowledged reliable DMs awaiting `ACK_RECEIPT`.
+    /// Number of currently unacknowledged reliable DMs with retries still remaining.
     #[must_use]
     pub fn pending_count(&self) -> usize {
-        self.slots.iter().filter(|s| s.used).count()
+        self.slots
+            .iter()
+            .filter(|s| s.used && s.attempts_sent < MAX_RELIABLE_DM_ATTEMPTS)
+            .count()
     }
 }
 

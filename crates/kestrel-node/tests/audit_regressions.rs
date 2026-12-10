@@ -292,19 +292,19 @@ fn ka04_relay_forwards_reliable_dm_retries_and_fallback_flood() {
 
     let mut retry = [0u8; 255];
     let rt2 = s
-        .poll_reliable_dm_retry(20_000, &mut retry)
+        .poll_reliable_dm_retry(30_000, &mut retry)
         .expect("attempt 2 due");
-    let a2 = rx(&mut r, &retry[..rt2.frame_len], 20_300);
+    let a2 = rx(&mut r, &retry[..rt2.frame_len], 30_300);
     assert!(
         !a2.relay.is_empty(),
         "attempt 2 must be relayed after cooldown"
     );
 
     let rt3 = s
-        .poll_reliable_dm_retry(40_000, &mut retry)
+        .poll_reliable_dm_retry(60_000, &mut retry)
         .expect("attempt 3 fallback due");
     assert!(rt3.is_fallback_flood);
-    let a3 = rx(&mut r, &retry[..rt3.frame_len], 40_300);
+    let a3 = rx(&mut r, &retry[..rt3.frame_len], 60_300);
     assert!(
         !a3.relay.is_empty(),
         "attempt 3 FALLBACK_FLOOD must be relayed"
@@ -415,9 +415,9 @@ fn ka06_lost_ack_repaired_via_throttled_reack_without_redelivery() {
     // Sender retransmits after hop-scaled interval; receiver emits throttled re-ACK without redelivering.
     let mut retry = [0u8; 255];
     let rt = a
-        .poll_reliable_dm_retry(12_000, &mut retry)
+        .poll_reliable_dm_retry(22_000, &mut retry)
         .expect("retry due");
-    let second = rx(&mut b, &retry[..rt.frame_len], 12_100);
+    let second = rx(&mut b, &retry[..rt.frame_len], 22_100);
     assert_eq!(
         second.event,
         RxEvent::Dropped(DropReason::Replay),
@@ -889,4 +889,172 @@ fn ka32_ka53_ble_512_mtu_no_lora_duty_and_security_counters() {
         stale_ev,
         RxEvent::Dropped(DropReason::Replay | DropReason::StaleBeacon)
     ));
+}
+
+/// KC-02: Pending responder DM session survives > 120 s (e.g. 300 s) without expiring and
+/// promotes cleanly on the initiator's first authenticated DM, recording `take_promoted_dm_peer`.
+#[test]
+fn kc02_kc06_pending_responder_session_survives_300s_and_promotes() {
+    let a_id = make_id("kc02-a");
+    let b_id = make_id("kc02-b");
+    let mut a = mk_node("kc02-a", NodeRole::Client);
+    let mut b = mk_node("kc02-b", NodeRole::Client);
+    pin(&mut a, &b_id);
+    pin(&mut b, &a_id);
+    let (sa1, sb1) = handshake(&a_id, &b_id, "kc02-old");
+    a.install_dm_session_at(*b_id.node_id(), sa1, 1_000).unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb1, 1_000).unwrap();
+
+    // A re-handshakes; B installs the new session as pending while keeping old active.
+    let (sa2, sb2) = handshake(&a_id, &b_id, "kc02-new");
+    a.install_dm_session_at(*b_id.node_id(), sa2, 2_000).unwrap();
+    b.install_pending_dm_session(*a_id.node_id(), sb2, 2_000)
+        .unwrap();
+    assert!(b.has_pending_dm_session(a_id.node_id()));
+
+    // Advance 300 s (> old 120 s cliff) with ticks.
+    b.tick(302_000);
+    assert!(
+        b.has_pending_dm_session(a_id.node_id()),
+        "verified pending responder session must not expire at 120 s"
+    );
+
+    // First DM under new session at t=302_000 ms must decrypt, promote, and emit ACK.
+    let mut f = [0u8; 255];
+    let n = a
+        .send_dm_directed(
+            *b_id.node_id(),
+            &text_cbor("slow-first-dm"),
+            3,
+            true,
+            false,
+            None,
+            302_000,
+            false,
+            &mut f,
+        )
+        .unwrap();
+    let r = rx(&mut b, &f[..n], 302_200);
+    assert!(matches!(r.event, RxEvent::DmDelivered { .. }));
+    assert!(!r.ack.is_empty(), "promoted session must emit ACK");
+    assert!(!b.has_pending_dm_session(a_id.node_id()));
+    assert_eq!(b.take_promoted_dm_peer(), Some(*a_id.node_id()));
+}
+
+/// KC-04: Verified ACK resets route failure count, and `poll_reliable_dm_exhausted` fires ONCE
+/// per truly unacknowledged DM strictly after attempt #3's ACK window expires.
+#[test]
+fn kc04_ack_resets_route_failures_and_exhaustion_waits_for_attempt3_ack() {
+    let a_id = make_id("kc04-a");
+    let b_id = make_id("kc04-b");
+    let mut a = mk_node("kc04-a", NodeRole::Client);
+    let mut b = mk_node("kc04-b", NodeRole::Client);
+    let mut r = mk_node("kc04-r", NodeRole::Client);
+    pin(&mut a, &b_id);
+    pin(&mut b, &a_id);
+    let mut bb = [0u8; 255];
+    let bn = r.send_beacon(&[], 0, false, &mut bb).unwrap();
+    let _ = rx(&mut a, &bb[..bn], 500);
+    let (sa, sb) = handshake(&a_id, &b_id, "kc04");
+    a.install_dm_session_at(*b_id.node_id(), sa, 1_000).unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb, 1_000).unwrap();
+
+    // Learn route via ACK from B relayed through R.
+    let mut f = [0u8; 255];
+    let n1 = a
+        .send_dm_directed(*b_id.node_id(), &text_cbor("m1"), 3, true, false, None, 2_000, false, &mut f)
+        .unwrap();
+    let f1r = rx(&mut r, &f[..n1], 2_200);
+    let d1 = rx(&mut b, &f1r.relay, 2_500);
+    let ar = rx(&mut r, &d1.ack, 2_800);
+    let _ = rx(&mut a, &ar.relay, 3_000);
+    assert!(a.next_hop_for(*b_id.node_id(), 3_100).is_some());
+
+    // DM 2 suffers 1 slow retry (attempt 2), then its ACK arrives -> route failure count MUST reset!
+    let n2 = a
+        .send_dm_directed(*b_id.node_id(), &text_cbor("m2"), 3, true, false, None, 10_000, false, &mut f)
+        .unwrap();
+    let mut rt = [0u8; 255];
+    let r2 = a.poll_reliable_dm_retry(30_000, &mut rt).unwrap();
+    assert_eq!(r2.attempt, 2);
+    assert!(!r2.is_fallback_flood);
+    let f2r = rx(&mut r, &f[..n2], 30_500);
+    let d2 = rx(&mut b, &f2r.relay, 31_000);
+    let ar2 = rx(&mut r, &d2.ack, 31_500);
+    assert!(matches!(rx(&mut a, &ar2.relay, 32_000).event, RxEvent::AckVerified(_)));
+
+    // DM 3 suffers 1 slow retry: attempt 2 MUST still be directed (not fallback flood!),
+    // and attempt 3's late ACK cancels exhaustion cleanly.
+    let n3 = a
+        .send_dm_directed(*b_id.node_id(), &text_cbor("m3"), 3, true, false, None, 40_000, false, &mut f)
+        .unwrap();
+    let r3_2 = a.poll_reliable_dm_retry(60_000, &mut rt).unwrap();
+    assert_eq!(r3_2.attempt, 2);
+    assert!(
+        !r3_2.is_fallback_flood,
+        "verified ACK on DM 2 must reset route failure count"
+    );
+    let r3_3 = a.poll_reliable_dm_retry(90_000, &mut rt).unwrap();
+    assert_eq!(r3_3.attempt, 3);
+    assert!(r3_3.is_fallback_flood);
+    // Immediately after attempt 3 emission, exhaustion MUST NOT fire yet!
+    assert_eq!(a.poll_reliable_dm_exhausted(95_000), None);
+    // Late ACK arrives at 100_000 ms -> cancels exhaustion completely!
+    let f3r = rx(&mut r, &f[..n3], 97_000);
+    let d3 = rx(&mut b, &f3r.relay, 98_000);
+    let ar3 = rx(&mut r, &d3.ack, 99_000);
+    assert!(matches!(rx(&mut a, &ar3.relay, 100_000).event, RxEvent::AckVerified(_)));
+    assert_eq!(a.poll_reliable_dm_exhausted(200_000), None);
+}
+
+/// KC-07 & KA-37: Relay ignores downstream lower-hop echo as retry, never cancels propagating
+/// queued relay on `hop_limit == 0`, and upgrades low-hop eclipse copy when higher-hop arrives.
+#[test]
+fn kc07_ka37_relay_echo_and_hop_upgrade_invariants() {
+    let mut s = mk_node("kc07-s", NodeRole::Client);
+    let mut r1 = mk_node("kc07-r1", NodeRole::Client);
+    let mut r2 = mk_node("kc07-r2", NodeRole::Client);
+    let d_id = make_id("kc07-d");
+    let (sa, _) = handshake(&make_id("kc07-s"), &d_id, "kc07");
+    s.install_dm_session(*d_id.node_id(), sa).unwrap();
+
+    let mut f = [0u8; 255];
+    let n = s
+        .send_dm_directed(*d_id.node_id(), &text_cbor("echo-test"), 3, true, false, None, 1_000, false, &mut f)
+        .unwrap();
+    let at_r1 = rx(&mut r1, &f[..n], 1_100);
+    assert!(!at_r1.relay.is_empty(), "R1 relays attempt 1");
+    let at_r2 = rx(&mut r2, &at_r1.relay, 2_000);
+    assert!(!at_r2.relay.is_empty(), "R2 relays attempt 1");
+    // R1 overhears R2's rebroadcast 3 seconds later (hop_limit=1 < first seen 3): MUST NOT re-relay!
+    let echo_at_r1 = rx(&mut r1, &at_r2.relay, 5_000);
+    assert!(
+        echo_at_r1.relay.is_empty(),
+        "R1 must never re-relay downstream neighbor R2's lower-hop echo"
+    );
+
+    // KC-07: Overheard hop_limit=0 frame MUST NOT cancel queued relay with hop_limit=1.
+    let mut hop0_echo = at_r2.relay.clone();
+    hop0_echo[0] &= 0xF0; // hop_limit = 0
+    hop0_echo[4..6].copy_from_slice(&0xBEEFu16.to_le_bytes());
+    assert!(
+        !kestrel_core::routing::RelaySeenRing::<1>::should_cancel_queued_relay(
+            &at_r2.relay,
+            &hop0_echo,
+            NodeRole::Client
+        ),
+        "hop_limit=0 echo must not cancel a queued hop_limit>0 relay"
+    );
+
+    // KA-37: Low-hop-limit (1) copy followed by genuine hop_limit=3 copy MUST upgrade and relay.
+    let mut low_hop = f[..n].to_vec();
+    low_hop[0] = (low_hop[0] & 0xF0) | 1;
+    let mut r3 = mk_node("kc07-r3", NodeRole::Client);
+    let lo = rx(&mut r3, &low_hop, 10_000);
+    assert!(!lo.relay.is_empty(), "low-hop copy relays initially");
+    let hi = rx(&mut r3, &f[..n], 10_200);
+    assert!(
+        !hi.relay.is_empty(),
+        "genuine higher hop_limit copy must upgrade past low-hop eclipse copy"
+    );
 }

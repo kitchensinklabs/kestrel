@@ -48,8 +48,6 @@ const GROUP_CHAIN_BYTES: usize = 40; // v1: sender_id(8) || chain_key(32)
 const GROUP_CHAIN_BYTES_V2: usize = 74; // v2: sender_id(8) || sender_epoch(2) || chain_key(32) || epoch_root(32)
 const MAX_GROUPS_BLOB_BYTES: usize = 1536;
 const REPLAY_TABLE_CAP: usize = 32;
-/// Unconfirmed pending responder DM session TTL (2 minutes, `KA-11`).
-const PENDING_SESSION_TTL_MS: u64 = 120_000;
 /// Idle unpinned DM session eviction TTL (1 hour, `KA-12`).
 const IDLE_UNPINNED_SESSION_TTL_MS: u64 = 3_600_000;
 /// Stride interval for automatic dirty-flag replay persistence (`KA-22`).
@@ -343,6 +341,7 @@ pub struct KestrelNode<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const 
     duty_cycle: DutyCycleTracker,
     last_duty_tick_ms: Option<u64>,
     defer_tx_accounting: bool,
+    last_promoted_peer: Option<[u8; 8]>,
     security_counters: SecurityCounters,
 }
 
@@ -389,6 +388,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             duty_cycle: DutyCycleTracker::new(max_hourly_duty_permille, 70),
             last_duty_tick_ms: Some(0),
             defer_tx_accounting: false,
+            last_promoted_peer: None,
             security_counters: SecurityCounters::default(),
         })
     }
@@ -449,15 +449,16 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             self.last_duty_tick_ms = Some(now_ms);
         }
 
-        // Expire skipped DM keys, unconfirmed pending responder sessions, and idle unpinned sessions.
+        // Expire skipped DM keys and reap idle unpinned sessions (`KA-09`, `KA-12`).
+        // KC-02: Do NOT drop a verified pending responder session on a short 120 s cliff; keep
+        // it available until promoted by a valid DM under it, replaced by a newer authenticated
+        // Msg1, or reaped alongside the idle unpinned slot after 1 hour.
         for slot in &mut self.sessions {
             let mut drop_slot = false;
             if let Some(st) = slot.as_mut() {
                 st.active.expire_skipped_keys(now_ms, SKIPPED_KEY_TTL_MS);
-                if let Some((_, p_ts)) = st.pending {
-                    if now_ms.saturating_sub(p_ts) >= PENDING_SESSION_TTL_MS {
-                        st.pending = None;
-                    }
+                if let Some((ref mut pend, _)) = st.pending {
+                    pend.expire_skipped_keys(now_ms, SKIPPED_KEY_TTL_MS);
                 }
                 let pinned = self.keystore.get(&st.peer_id).is_some_and(|r| r.pinned);
                 if !pinned
@@ -1226,8 +1227,39 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             .poll_due_retry(now_ms, &mut self.next_hops, out)
     }
 
+    /// Poll for a reliable DM whose final attempt (#3) has genuinely timed out without an ACK (`KC-04`).
+    pub fn poll_reliable_dm_exhausted(&mut self, now_ms: u64) -> Option<[u8; 8]> {
+        self.reliable_dm.poll_exhausted(now_ms)
+    }
+
+    /// Check the persisted per-peer replay table for an authenticated handshake `(epoch, seq)` (`KA-11`).
+    #[must_use]
+    pub fn check_peer_replay(&self, peer_id: [u8; 8], epoch: u16, seq: u32) -> ReplayVerdict {
+        self.check_replay(peer_id, epoch, seq)
+    }
+
+    /// Commit an authenticated handshake `(epoch, seq)` into the persisted per-peer replay table (`KA-11`).
+    pub fn commit_peer_replay(&mut self, peer_id: [u8; 8], epoch: u16, seq: u32) -> bool {
+        self.commit_replay(peer_id, epoch, seq)
+    }
+
+    /// Returns `true` when `peer_id` has an unpromoted pending responder DM session (`KC-06`).
+    #[must_use]
+    pub fn has_pending_dm_session(&self, peer_id: &[u8; 8]) -> bool {
+        self.sessions
+            .iter()
+            .flatten()
+            .any(|st| &st.peer_id == peer_id && st.pending.is_some())
+    }
+
+    /// Take the peer ID whose pending responder DM session was just promoted to active (`KC-06`).
+    pub fn take_promoted_dm_peer(&mut self) -> Option<[u8; 8]> {
+        self.last_promoted_peer.take()
+    }
+
     /// Build a 1-hop Ed25519-authenticated `LINK_CONTROL` neighbor probe (`RFC-0004 §2.3 #2`).
     pub fn send_link_probe(&mut self, out: &mut [u8]) -> Result<usize, NodeError> {
+        self.check_local_tx_budget(64)?;
         let seq = self.alloc_seq()?;
         let role_byte = match self.role {
             NodeRole::Leaf => 0,
@@ -1717,13 +1749,14 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         if let Some(frame) = out.get(..n) {
             self.record_outbound(epoch, seq, frame);
             if want_ack && now_ms > 0 {
-                // KA-06: scale retry timer with path hop budget + deterministic jitter
-                // so multi-hop DMs + ACKs complete without premature retries.
+                // KA-06 / KC-03: scale retry timer across both forward and return Client CSMA
+                // relay windows (`hop_start` forward + `hop_start` ACK return) plus jitter so
+                // healthy multi-hop Client links never fire spurious retries.
                 let jitter = (u64::from(seq).wrapping_mul(197)
                     ^ u64::from(peer_id[7]).wrapping_mul(31))
                     % 600;
-                let retry_ms = 2_500u64
-                    .saturating_add(u64::from(hop_start.max(1)).saturating_mul(1_600))
+                let retry_ms = 3_000u64
+                    .saturating_add(u64::from(hop_start.max(1)).saturating_mul(5_000))
                     .saturating_add(jitter);
                 if !self
                     .reliable_dm
@@ -2125,8 +2158,9 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                         .iter()
                         .position(|s| matches!(s, Some(st) if st.peer_id == hdr.src_id));
                     if let Some(idx) = sess_idx {
-                        // KA-11: Try `active` session first; if it fails and a fresh `pending`
+                        // KA-11 / KC-02: Try `active` session first; if it fails and a `pending`
                         // responder session exists, try `pending` and promote ONLY on valid decrypt!
+                        let mut promoted = false;
                         let dec_res =
                             self.sessions
                                 .get_mut(idx)
@@ -2145,23 +2179,20 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                         }
                                         Err(first_err) => {
                                             if let Some((mut pend, p_ts)) = st.pending.take() {
-                                                if now_ms.saturating_sub(p_ts)
-                                                    < PENDING_SESSION_TTL_MS
-                                                {
-                                                    if let Ok(ok) = pend.decrypt_dm_at_with_mtu(
-                                                        raw,
-                                                        now_ms,
-                                                        max_frame_len,
-                                                        pt_out,
-                                                    ) {
-                                                        st.active = pend;
-                                                        st.last_activity_ms = now_ms;
-                                                        st.unacked_failures = 0;
-                                                        st.decrypt_failures = 0;
-                                                        return Ok(ok);
-                                                    }
-                                                    st.pending = Some((pend, p_ts));
+                                                if let Ok(ok) = pend.decrypt_dm_at_with_mtu(
+                                                    raw,
+                                                    now_ms,
+                                                    max_frame_len,
+                                                    pt_out,
+                                                ) {
+                                                    st.active = pend;
+                                                    st.last_activity_ms = now_ms;
+                                                    st.unacked_failures = 0;
+                                                    st.decrypt_failures = 0;
+                                                    promoted = true;
+                                                    return Ok(ok);
                                                 }
+                                                st.pending = Some((pend, p_ts));
                                             }
                                             st.decrypt_failures =
                                                 st.decrypt_failures.saturating_add(1);
@@ -2169,6 +2200,9 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                         }
                                     }
                                 });
+                        if promoted {
+                            self.last_promoted_peer = Some(hdr.src_id);
+                        }
                         match dec_res {
                             Some(Ok((_, pt_len))) => {
                                 let _ = self.commit_replay(hdr.src_id, hdr.epoch, hdr.seq);
@@ -2352,12 +2386,14 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                     match found {
                         Some(Ok(v_ack)) => {
                             let _ = self.commit_replay(hdr.src_id, hdr.epoch, hdr.seq);
-                            // Cancel pending reliable DM ONLY on cryptographically verified ACK (RFC-0004 §2.4).
+                            // Cancel pending reliable DM ONLY on cryptographically verified ACK (RFC-0004 §2.4)
+                            // and reset consecutive route failures so an earlier slow ACK does not poison the next DM (`KC-04`).
                             let _ = self.reliable_dm.acknowledge(
                                 hdr.src_id,
                                 v_ack.acked_epoch,
                                 v_ack.acked_seq,
                             );
+                            self.next_hops.record_success(hdr.src_id, now_ms);
                             // RFC-0004 §2.3 & KST-13: learn next_hop from verified ACK_RECEIPT only
                             // when no fresh working route is already cached (hysteresis prevents a
                             // RFC-0004 §2.3 #1 (`KA-36`): Learn `relay_id` ONLY when it uniquely

@@ -1329,17 +1329,17 @@ fn phase11_reliable_dm_queue_duplicate_relay_cancel_and_link_probe() {
         .unwrap();
     assert_eq!(alice.pending_reliable_dm_count(), 1);
     let mut retry_out = [0u8; 255];
-    // Hop-scaled retry timer for hop_start=3 is ~7300..7900 ms (no premature retry at 5000 ms).
+    // Hop-scaled retry timer for hop_start=3 is ~18_000..18_600 ms (no premature retry at 15_000 ms).
     assert!(alice
-        .poll_reliable_dm_retry(5_000, &mut retry_out)
+        .poll_reliable_dm_retry(15_000, &mut retry_out)
         .is_none());
     // Retry #2 (still directed, 1st failure)
-    let r2 = alice.poll_reliable_dm_retry(9_000, &mut retry_out).unwrap();
+    let r2 = alice.poll_reliable_dm_retry(21_000, &mut retry_out).unwrap();
     assert_eq!(r2.attempt, 2);
     assert!(!r2.is_fallback_flood);
     // Retry #3 (2nd failure after 1.5x backoff clears NextHopTable and forces TRANSIT_FALLBACK_FLOOD!)
     let r3 = alice
-        .poll_reliable_dm_retry(22_000, &mut retry_out)
+        .poll_reliable_dm_retry(50_000, &mut retry_out)
         .unwrap();
     assert_eq!(r3.attempt, 3);
     assert!(r3.is_fallback_flood);
@@ -1347,7 +1347,7 @@ fn phase11_reliable_dm_queue_duplicate_relay_cancel_and_link_probe() {
     assert_eq!(r3_hdr.next_hop, 0);
     assert_ne!(r3_hdr.transit_flags & TRANSIT_FALLBACK_FLOOD, 0);
     assert_eq!(alice.pending_reliable_dm_count(), 0);
-    assert_eq!(alice.next_hop_for(*bob.identity().node_id(), 22_010), None);
+    assert_eq!(alice.next_hop_for(*bob.identity().node_id(), 50_010), None);
 
     // Verified ACK cancels a new reliable DM immediately
     let ack_dm_len = alice

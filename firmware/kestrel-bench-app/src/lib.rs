@@ -578,6 +578,7 @@ impl BlePendingTx {
 struct PendingHandshake {
     peer_id: [u8; 8],
     hs: NoiseHandshake,
+    initiated_ms: u64,
 }
 
 /// Interactive Kestrel v1 RF hardware bench controller.
@@ -645,9 +646,6 @@ pub struct BenchApp<
     chat_count: usize,
     geotz: GeoTzResolver,
     last_clock_minute: Option<u8>,
-    /// Per-peer monotonic `(node_id, epoch, seq)` anti-replay table for `DM_HANDSHAKE` Msg1 (`KST-08`).
-    hs_replay: [([u8; 8], u16, u32); 8],
-    hs_replay_cursor: usize,
     peer_chain_epochs: [([u8; 8], u16); 16],
     /// Tracks peers that explicitly delivered a custom Mode A `SenderKeyDist` in this session
     /// so bench-dev beacon/epoch refresh never overwrites a live custom SKD for the same epoch.
@@ -1150,8 +1148,6 @@ impl<
             chat_count: 0,
             geotz,
             last_clock_minute: None,
-            hs_replay: [([0u8; 8], 0, 0); 8],
-            hs_replay_cursor: 0,
             peer_chain_epochs,
             peer_custom_skd: [false; 16],
             admin_gate,
@@ -2001,8 +1997,16 @@ impl<
             }
         }
 
-        // 2. Poll due reliable DM retries (RFC-0004 §2.3: directed retry -> FALLBACK_FLOOD)
-        if self.radio_ready && self.fault_mode.is_none() {
+        // 2. Poll due reliable DM retries & exhaustions across BOTH LoRa and BLE-only boards (`KA-06`, `KC-04`)
+        if (self.radio_ready || self.ble_only) && self.fault_mode.is_none() {
+            // KC-04: Record a delivery failure ONCE per genuinely exhausted DM (strictly after
+            // attempt #3's ACK wait window has expired with no ACK), never on retry emission.
+            while let Some(peer_id) = self.node.poll_reliable_dm_exhausted(now) {
+                if self.node.note_dm_delivery_failure(&peer_id) {
+                    self.node.remove_dm_session(&peer_id);
+                    let _ = self.initiate_dm_to(peer_id, now.saturating_add(1_200));
+                }
+            }
             let mut retry_buf = [0u8; LORA_MAX_FRAME_LEN];
             if let Some(retry) = self.node.poll_reliable_dm_retry(now, &mut retry_buf) {
                 if let Some(rf) = retry_buf.get(..retry.frame_len) {
@@ -2012,12 +2016,6 @@ impl<
                         "DM_RETRY"
                     };
                     let _ = self.enqueue_tx(rf, now, tag);
-                }
-                // KA-09: If final attempt #3 was emitted and prior attempts already exhausted,
-                // mark delivery failure; after 2 consecutive exhausted DMs, re-pair automatically.
-                if retry.is_fallback_flood && self.node.note_dm_delivery_failure(&retry.peer_id) {
-                    self.node.remove_dm_session(&retry.peer_id);
-                    let _ = self.initiate_dm_to(retry.peer_id, now.saturating_add(1_200));
                 }
             }
         }
@@ -2984,6 +2982,12 @@ impl<
             }
         }
 
+        // KC-06: If a pending responder DM session was just promoted to active by the initiator's
+        // first authenticated DM/SKD, now distribute our Mode A sender keys under the NEW session.
+        if let Some(promoted_peer) = self.node.take_promoted_dm_peer() {
+            self.distribute_shared_group_keys(promoted_peer, now.saturating_add(900), via_ble);
+        }
+
         if report.ack_len > 0 {
             if let Some(af) = ack_out.get(..report.ack_len) {
                 if via_ble {
@@ -3014,7 +3018,7 @@ impl<
                 self.lora_cfg.preamble_syms,
             )
             .unwrap_or(240);
-            let slot_unit_ms = u64::from((airtime_ms / 4).clamp(45, 110));
+            let slot_unit_ms = u64::from((airtime_ms / 24).clamp(8, 14));
             let mut rb = [0u8; 4];
             let rand_u32 = if self.rng.fill_bytes(&mut rb).is_ok() {
                 u32::from_le_bytes(rb)
@@ -3029,7 +3033,7 @@ impl<
                 }
                 None => 1,
             };
-            let sub_jitter = u64::from((rand_u32 >> 16) % 35);
+            let sub_jitter = u64::from((rand_u32 >> 16) % (slot_unit_ms as u32).max(1));
             let delay_ms = u64::from(chosen_slot)
                 .saturating_mul(slot_unit_ms)
                 .saturating_add(30)
@@ -3203,13 +3207,10 @@ impl<
                 );
                 return;
             }
-            // Security (KST-08): Per-peer monotonic `(epoch, seq)` replay check for DM_HS_MSG1.
-            let is_replay = self.hs_replay.iter().any(|&(pid, ep, seq)| {
-                pid == hdr.src_id
-                    && (ep > 0 || seq > 0)
-                    && (hdr.epoch < ep || (hdr.epoch == ep && hdr.seq <= seq))
-            });
-            if is_replay {
+            // Security (KST-08, KA-11): Check persisted 32-entry per-peer replay table for Msg1.
+            if self.node.check_peer_replay(hdr.src_id, hdr.epoch, hdr.seq)
+                == kestrel_core::replay::ReplayVerdict::RejectReplay
+            {
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL DROP] reason=Replay type=DmHandshake src={} hops={}",
@@ -3315,22 +3316,10 @@ impl<
                 );
                 return;
             }
-            // Record per-peer monotonic watermark ONLY after Msg1 AEAD authenticated (KST-08).
-            let mut updated = false;
-            for slot in &mut self.hs_replay {
-                if slot.0 == hdr.src_id && (slot.1 > 0 || slot.2 > 0) {
-                    slot.1 = hdr.epoch;
-                    slot.2 = hdr.seq;
-                    updated = true;
-                    break;
-                }
-            }
-            if !updated {
-                if let Some(slot) = self.hs_replay.get_mut(self.hs_replay_cursor) {
-                    *slot = (hdr.src_id, hdr.epoch, hdr.seq);
-                }
-                self.hs_replay_cursor = (self.hs_replay_cursor + 1) % self.hs_replay.len();
-            }
+            // Commit per-peer monotonic `(epoch, seq)` into persisted replay table ONLY after
+            // Msg1 AEAD authenticated and session installed (KST-08, KA-11).
+            let _ = self.node.commit_peer_replay(hdr.src_id, hdr.epoch, hdr.seq);
+            let installed_as_pending = self.node.has_pending_dm_session(&peer.node_id);
             self.last_sas = Some(sas);
             self.set_headline("NOISE_IK LINK UP");
             #[cfg(feature = "debug-plaintext-cli")]
@@ -3369,8 +3358,13 @@ impl<
                     self.enqueue_tx(f, now.saturating_add(780), "DM_HS_MSG2");
                 }
             }
-            // KA-02: Automatically distribute Mode A sender keys for authorized shared groups.
-            self.distribute_shared_group_keys(peer.node_id, now.saturating_add(1_800), via_ble);
+            // KA-02 / KC-06: Only distribute Mode A sender keys immediately if this session is
+            // already active; if it is pending (old session still active), wait until the
+            // initiator's first DM/SKD promotes the new session so SKD is never encrypted under
+            // the stale session!
+            if !installed_as_pending {
+                self.distribute_shared_group_keys(peer.node_id, now.saturating_add(1_800), via_ble);
+            }
         } else if stage == HS_STAGE_MSG2 {
             // Security (KST-08, KA-11): verify Msg2 + immutable header transactionally via
             // `try_read_msg2_bound` BEFORE consuming `self.pending_hs`.
@@ -4913,7 +4907,11 @@ impl<
         }
         if let Some(f) = frame.get(..total) {
             self.node.record_outbound_frame(self.node.epoch(), seq, f);
-            self.pending_hs = Some(PendingHandshake { peer_id, hs });
+            self.pending_hs = Some(PendingHandshake {
+                peer_id,
+                hs,
+                initiated_ms: now,
+            });
             let _ = self.enqueue_ble_tx(f, "BLE_HS_MSG1");
             self.set_headline("BLE NOISE_IK TX");
             self.flush_display(now);
@@ -5177,6 +5175,13 @@ impl<
         if self.fault_mode.is_some() {
             return false;
         }
+        // KC-04: Do not clobber an in-flight handshake to the same peer while waiting for Msg2
+        // across multi-hop Client relays (prevents `msg2_verify_failed` during typing bursts).
+        if let Some(ref p) = self.pending_hs {
+            if p.peer_id == peer_id && now.saturating_sub(p.initiated_ms) < 25_000 {
+                return true;
+            }
+        }
         let Some(peer) = self.node.keystore().get(&peer_id).copied() else {
             return false;
         };
@@ -5238,7 +5243,11 @@ impl<
         }
         if let Some(f) = frame.get(..total) {
             self.node.record_outbound_frame(self.node.epoch(), seq, f);
-            self.pending_hs = Some(PendingHandshake { peer_id, hs });
+            self.pending_hs = Some(PendingHandshake {
+                peer_id,
+                hs,
+                initiated_ms: now,
+            });
             if !self.enqueue_tx(f, now, "DM_HS_MSG1") {
                 self.set_headline("TX QUEUE FULL");
                 return false;
