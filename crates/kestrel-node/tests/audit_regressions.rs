@@ -813,9 +813,24 @@ fn ka36_ka38_forged_relay_id_on_ack_cannot_poison_next_hop() {
     let n2 = sess_b
         .build_ack_receipt(1, 2, 1, 2, 0, 0, 1, &mut ack)
         .unwrap();
+    // A 0-hop ACK (hop_limit == hop_start) with rewritten relay_id must NOT poison next_hop!
     ack[4..6].copy_from_slice(&r_handle.to_le_bytes());
-    let rep2 = rx(&mut victim, &ack[..n2], 2_000);
-    assert!(matches!(rep2.event, RxEvent::AckVerified(_)));
+    let rep2_direct = rx(&mut victim, &ack[..n2], 1_800);
+    assert!(matches!(rep2_direct.event, RxEvent::AckVerified(_)));
+    assert_eq!(
+        victim.next_hop_for(b_nid, 1_800),
+        None,
+        "0-hop ACK with rewritten relay_id must not learn next_hop"
+    );
+
+    // Genuine 1-hop relayed ACK (hop_limit decremented from 1 -> 0) DOES learn R's handle!
+    let n3 = sess_b
+        .build_ack_receipt(1, 3, 1, 3, 0, 0, 1, &mut ack)
+        .unwrap();
+    ack[0] &= 0xF0; // hop_limit decremented from 1 -> 0 by relay R (byte 0 low nibble)
+    ack[4..6].copy_from_slice(&r_handle.to_le_bytes());
+    let rep3 = rx(&mut victim, &ack[..n3], 2_000);
+    assert!(matches!(rep3.event, RxEvent::AckVerified(_)));
     assert_eq!(victim.next_hop_for(b_nid, 2_000), Some(r_handle));
 }
 

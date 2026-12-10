@@ -881,9 +881,18 @@ impl<B: Sx126xBus> PacketRadio for Sx126xRadio<B> {
             return Err(RadioError::FrameTooLarge);
         }
 
-        if self.hw.cad_before_tx && self.check_channel_busy_cad()? {
-            let _ = self.enter_continuous_rx();
-            return Err(RadioError::ChannelBusy);
+        if self.hw.cad_before_tx {
+            // KC-17: If an RX preamble, valid header, or unread RX_DONE frame is already active,
+            // return ChannelBusy immediately WITHOUT calling `SetStandby` or `SetRx` so the
+            // in-progress reception is completely undisturbed!
+            let pre_irq = self.get_irq_status()?;
+            if (pre_irq & (IRQ_RX_DONE | IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID)) != 0 {
+                return Err(RadioError::ChannelBusy);
+            }
+            if self.check_channel_busy_cad()? {
+                let _ = self.enter_continuous_rx();
+                return Err(RadioError::ChannelBusy);
+            }
         }
 
         self.set_standby_ready()?;

@@ -2725,7 +2725,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                             // 1-hop LinkControl probe (never from unauthenticated `hop_limit`).
                             let src_handle = node_handle(&hdr.src_id);
                             let own_handle = node_handle(self.identity.node_id());
-                            if hdr.relay_id != 0
+                            if hdr.hop_limit < hdr.hop_start
+                                && hdr.relay_id != 0
                                 && hdr.relay_id != src_handle
                                 && hdr.relay_id != own_handle
                                 && self.neighbors.is_fresh_relay_handle(hdr.relay_id, now_ms)
