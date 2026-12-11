@@ -23,7 +23,7 @@ use esp_hal::gpio::Output;
 use esp_hal::i2c::master::I2c;
 use esp_hal::lcd_cam::lcd::i8080::{Command, I8080};
 use esp_hal::Blocking;
-use kestrel_bench_app::{DisplaySink, DisplayState, UiTheme};
+use kestrel_bench_app::{DisplaySink, DisplayState, SplashOutcome, UiTheme};
 use kestrel_geotz::format_utc_offset;
 use static_cell::StaticCell;
 
@@ -179,6 +179,9 @@ pub struct Ed047Epaper<'d> {
     last_refresh_ms: u32,
 }
 
+const EPD47_SPLASH_RLE4: &[u8] =
+    include_bytes!("../../../assets/brand/splash/splash_k-wing_epaper_480x270_rle4.bin");
+
 impl<'d> Ed047Epaper<'d> {
     pub fn init(
         mut i2c: I2c<'d, Blocking>,
@@ -212,6 +215,8 @@ impl<'d> Ed047Epaper<'d> {
         };
         let _ = i2c.write(PCA9535_ADDR, &[0x03, 0x00]);
 
+        // Never block startup on a panel refresh; the engine triggers the K-wing boot splash on
+        // the first healthy render once storage, identity, and radio state are known.
         Self {
             i2c,
             i8080: Some(i8080),
@@ -550,7 +555,36 @@ impl<'d> Ed047Epaper<'d> {
 }
 
 impl DisplaySink for Ed047Epaper<'_> {
-    fn render(&mut self, s: &DisplayState) {
+    fn render_boot_splash(&mut self) -> SplashOutcome {
+        kestrel_bench_app::splash::decode_rle4_to_1bit_fb(
+            EPD47_SPLASH_RLE4,
+            LOGICAL_W,
+            LOGICAL_H,
+            self.fb,
+        );
+        self.flush_panel();
+        SplashOutcome::Shown
+    }
+
+    fn prepare_power_off(&mut self, show_brand: bool) -> bool {
+        if show_brand {
+            kestrel_bench_app::splash::decode_rle4_to_1bit_fb(
+                EPD47_SPLASH_RLE4,
+                LOGICAL_W,
+                LOGICAL_H,
+                self.fb,
+            );
+        } else {
+            // Logo Ruling 4: default off-state clears e-paper deliberately to blank white.
+            self.fb.fill(0xFF);
+        }
+        self.last_hash = self.fb_fnv1a();
+        self.last_refresh = Some(Instant::now());
+        self.flush_panel();
+        true
+    }
+
+    fn render(&mut self, s: &DisplayState) -> bool {
         // E-Paper readability: Light = black ink on bright paper-white; Dark = inverted.
         let bg_w = s.theme == UiTheme::Light;
         let fg_w = !bg_w;
@@ -844,15 +878,22 @@ impl DisplaySink for Ed047Epaper<'_> {
         );
 
         let hash = self.fb_fnv1a();
+        let is_fault = s.fault_reason.is_some() || !s.radio_ok;
+        if self.last_refresh.is_some() && hash == self.last_hash {
+            return true;
+        }
         let should_flush = match self.last_refresh {
             None => true,
-            Some(prev) => hash != self.last_hash && prev.elapsed() >= Duration::from_millis(6_000),
+            Some(_) if is_fault => true,
+            Some(prev) => prev.elapsed() >= Duration::from_millis(6_000),
         };
-        if should_flush {
-            self.last_hash = hash;
-            self.last_refresh = Some(Instant::now());
-            self.flush_panel();
+        if !should_flush {
+            return false;
         }
+        self.last_hash = hash;
+        self.last_refresh = Some(Instant::now());
+        self.flush_panel();
+        true
     }
 
     fn dump_diagnostics(&mut self, include_fb: bool, emit: &mut dyn FnMut(&str)) {

@@ -235,7 +235,7 @@ impl<'a> Rle16B64Encoder<'a> {
 pub mod oled {
     use super::*;
     use esp_hal::{i2c::master::I2c, Blocking};
-    use kestrel_bench_app::DisplaySink;
+    use kestrel_bench_app::{DisplaySink, SplashOutcome};
 
     const OLED_ADDR: u8 = 0x3C;
 
@@ -246,6 +246,9 @@ pub mod oled {
         #[cfg(feature = "station-g2")]
         Sh1107,
     }
+
+    const OLED_SPLASH_1BIT: &[u8] =
+        include_bytes!("../../../assets/brand/splash/splash_k-wing_oled_128x64_1bit.bin");
 
     pub struct Ssd1306Oled<'d> {
         i2c: I2c<'d, Blocking>,
@@ -423,9 +426,31 @@ pub mod oled {
     }
 
     impl DisplaySink for Ssd1306Oled<'_> {
-        fn render(&mut self, s: &DisplayState) {
+        fn render_boot_splash(&mut self) -> SplashOutcome {
             if !self.present {
-                return;
+                return SplashOutcome::Unsupported;
+            }
+            kestrel_bench_app::splash::blit_1bit_to_oled_pages(OLED_SPLASH_1BIT, &mut self.fb);
+            self.flush();
+            SplashOutcome::Shown
+        }
+
+        fn prepare_power_off(&mut self, show_brand: bool) -> bool {
+            if !self.present {
+                return true;
+            }
+            if show_brand {
+                kestrel_bench_app::splash::blit_1bit_to_oled_pages(OLED_SPLASH_1BIT, &mut self.fb);
+            } else {
+                self.fb.fill(0);
+            }
+            self.flush();
+            true
+        }
+
+        fn render(&mut self, s: &DisplayState) -> bool {
+            if !self.present {
+                return true;
             }
             self.fb.fill(0);
             let oled_page = s.ui_page % 3;
@@ -625,6 +650,7 @@ pub mod oled {
             }
 
             self.flush();
+            true
         }
 
         fn dump_diagnostics(&mut self, include_fb: bool, emit: &mut dyn FnMut(&str)) {
@@ -689,7 +715,7 @@ pub mod tft {
         time::Rate,
         Blocking,
     };
-    use kestrel_bench_app::{DisplaySink, UiTheme};
+    use kestrel_bench_app::{DisplaySink, SplashOutcome, UiTheme};
     use kestrel_core::gateway::net_family;
 
     const WIDTH: u16 = 320;
@@ -1811,6 +1837,9 @@ pub mod tft {
         draw_compose_send_pill(c, s, p);
     }
 
+    const TDECK_SPLASH_RLE4: &[u8] =
+        include_bytes!("../../../assets/brand/splash/splash_k-wing_t-deck_320x240_rle4.bin");
+
     impl<'a, 'd> St7789Tft<'a, 'd> {
         pub fn init(
             spi: &'a RefCell<Spi<'d, Blocking>>,
@@ -1840,8 +1869,49 @@ pub mod tft {
             tft.write_cmd(0x29, &[]); // DISPON
             tft.set_spi_fast(false);
             delay.delay_millis(20);
-            tft._bl.set_high(); // Steady backlight ON once framebuffer is painted!
+            tft._bl.set_high(); // Backlight ON; engine decides boot splash vs fault screen!
             tft
+        }
+
+        #[inline(never)]
+        fn draw_boot_splash(&mut self) {
+            use kestrel_bench_app::splash::{
+                blend_rgb565_lut, decode_rle4_runs, SPLASH_BG_DARK, SPLASH_FG_RUSSET,
+            };
+            const LUT: [u16; 16] = blend_rgb565_lut(SPLASH_BG_DARK, SPLASH_FG_RUSSET);
+            self.set_window(0, 0, WIDTH - 1, HEIGHT - 1);
+            let mut spi = self.spi.borrow_mut();
+            self.dc.set_low();
+            self.cs.set_low();
+            let _ = spi.write(&[0x2C]); // RAMWR
+            self.dc.set_high();
+            let mut buf = [0u8; 512];
+            let mut pos = 0usize;
+            decode_rle4_runs(
+                TDECK_SPLASH_RLE4,
+                usize::from(WIDTH) * usize::from(HEIGHT),
+                |alpha, mut run| {
+                    let [hi, lo] = LUT[usize::from(alpha & 0x0F)].to_be_bytes();
+                    while run > 0 {
+                        let space = (buf.len() - pos) / 2;
+                        let n = run.min(space);
+                        for _ in 0..n {
+                            buf[pos] = hi;
+                            buf[pos + 1] = lo;
+                            pos += 2;
+                        }
+                        run -= n;
+                        if pos == buf.len() {
+                            let _ = spi.write(&buf);
+                            pos = 0;
+                        }
+                    }
+                },
+            );
+            if pos > 0 {
+                let _ = spi.write(&buf[..pos]);
+            }
+            self.cs.set_high();
         }
 
         fn set_spi_fast(&self, fast: bool) {
@@ -1989,7 +2059,29 @@ pub mod tft {
     }
 
     impl DisplaySink for St7789Tft<'_, '_> {
-        fn render(&mut self, s: &DisplayState) {
+        fn render_boot_splash(&mut self) -> SplashOutcome {
+            self.set_spi_fast(true);
+            self.draw_boot_splash();
+            self.set_spi_fast(false);
+            self.last_state = None;
+            SplashOutcome::Shown
+        }
+
+        fn prepare_power_off(&mut self, show_brand: bool) -> bool {
+            self.set_spi_fast(true);
+            if show_brand {
+                self.draw_boot_splash();
+            } else {
+                self.fill_rect(0, 0, WIDTH, HEIGHT, 0x0000);
+                self._bl.set_low();
+            }
+            self.set_spi_fast(false);
+            self.last_state = None;
+            true
+        }
+
+        fn render(&mut self, s: &DisplayState) -> bool {
+            self._bl.set_high();
             self.set_spi_fast(true);
             if let Some(prev) = self.last_state {
                 if only_compose_changed(&prev, s) {
@@ -2019,17 +2111,18 @@ pub mod tft {
                     }
                     self.last_state = Some(*s);
                     self.set_spi_fast(false);
-                    return;
+                    return true;
                 }
                 let full_chrome = needs_full_chrome(&prev, s);
                 self.last_state = Some(*s);
                 render_dashboard(self, s, full_chrome);
                 self.set_spi_fast(false);
-                return;
+                return true;
             }
             self.last_state = Some(*s);
             render_dashboard(self, s, true);
             self.set_spi_fast(false);
+            true
         }
 
         fn dump_diagnostics(&mut self, include_fb: bool, emit: &mut dyn FnMut(&str)) {

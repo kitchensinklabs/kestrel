@@ -928,13 +928,14 @@ type DispApp = BenchApp<Bus, Console, Rng, Clock, Led, CaptureDisplay, Store>;
 #[derive(Default)]
 struct CaptureDisplay(CapturedDisp);
 impl DisplaySink for CaptureDisplay {
-    fn render(&mut self, s: &DisplayState) {
+    fn render(&mut self, s: &DisplayState) -> bool {
         *self.0.borrow_mut() = Some((
             s.tx_power_dbm,
             s.tx_output_tenths_dbm,
             s.pa_gain_tenths_db,
             s.dev_mode,
         ));
+        true
     }
 }
 
@@ -2494,10 +2495,7 @@ fn kc111_gps_wear_cap_dst_reboot_manual_loc_and_theme_retry() {
 
     // 4. Moving 0.09 deg (< 0.10 deg threshold) even after 7 h -> 0 writes;
     //    moving 0.11 deg in LONGITUDE (> 0.10 deg, latitude unchanged) -> 1 write.
-    rebooted
-        .sh
-        .now
-        .set(rebooted.sh.now.get() + 7 * 3_600_000);
+    rebooted.sh.now.set(rebooted.sh.now.get() + 7 * 3_600_000);
     rebooted
         .app
         .set_gps_location_and_utc(37.86490, -122.41940, Some(july_utc + 26_000));
@@ -2534,9 +2532,11 @@ fn kc111_gps_wear_cap_dst_reboot_manual_loc_and_theme_retry() {
     for i in 0..2_880u64 {
         rebooted.sh.now.set(rebooted.sh.now.get() + 30_000);
         let lon = if i % 2 == 0 { -114.0001 } else { -113.9999 };
-        rebooted
-            .app
-            .set_gps_location_and_utc(40.05, lon, Some(july_utc + 30_000 + (i as i64) * 30));
+        rebooted.app.set_gps_location_and_utc(
+            40.05,
+            lon,
+            Some(july_utc + 30_000 + (i as i64) * 30),
+        );
     }
     let edge_writes = store.borrow().writes.len() - w_edge_start;
     assert!(
@@ -2551,10 +2551,7 @@ fn kc111_gps_wear_cap_dst_reboot_manual_loc_and_theme_retry() {
         .app
         .set_location_and_utc(-16.8, 179.999, Some(july_utc + 200_000)));
     let w_anti = store.borrow().writes.len();
-    rebooted
-        .sh
-        .now
-        .set(rebooted.sh.now.get() + 7 * 3_600_000);
+    rebooted.sh.now.set(rebooted.sh.now.get() + 7 * 3_600_000);
     rebooted
         .app
         .set_gps_location_and_utc(-16.8, -179.999, Some(july_utc + 225_200));
@@ -2588,8 +2585,12 @@ fn kc111_gps_wear_cap_dst_reboot_manual_loc_and_theme_retry() {
         .get("ui_prefs.bin")
         .expect("ui_prefs persisted")
         .clone();
-    let saved_lat_e5 =
-        i32::from_le_bytes([saved_prefs[4], saved_prefs[5], saved_prefs[6], saved_prefs[7]]);
+    let saved_lat_e5 = i32::from_le_bytes([
+        saved_prefs[4],
+        saved_prefs[5],
+        saved_prefs[6],
+        saved_prefs[7],
+    ]);
     assert_eq!(saved_lat_e5, 3_782_490);
 
     // 9. Theme persistence: unchanged theme -> 0 writes; failed theme write MUST retry once
@@ -2759,7 +2760,11 @@ fn kc113_flash_verified_flush_model_zero_rollback_across_odd_and_even_bursts() {
             st.dirty &= !bit;
             let off = idx * MAX_SLOT_SIZE;
             let staged_gen = slot_header_generation(&st.mirror[off..off + 16]);
-            (idx, st.mirror[off..off + MAX_SLOT_SIZE].to_vec(), staged_gen)
+            (
+                idx,
+                st.mirror[off..off + MAX_SLOT_SIZE].to_vec(),
+                staged_gen,
+            )
         };
 
         let off = slot_idx * MAX_SLOT_SIZE;
@@ -2815,7 +2820,13 @@ fn kc113_flash_verified_flush_model_zero_rollback_across_odd_and_even_bursts() {
         true
     }
 
-    fn setup_store(start_b_newest: bool) -> (Rc<RefCell<MirrorState>>, KencFlashStorage<ModelFlash, Rng>, u64) {
+    fn setup_store(
+        start_b_newest: bool,
+    ) -> (
+        Rc<RefCell<MirrorState>>,
+        KencFlashStorage<ModelFlash, Rng>,
+        u64,
+    ) {
         let state = Rc::new(RefCell::new(MirrorState {
             mirror: vec![0xFFu8; TOTAL],
             phys: vec![0xFFu8; TOTAL],
@@ -2900,5 +2911,307 @@ fn kc113_flash_verified_flush_model_zero_rollback_across_odd_and_even_bursts() {
         // Subsequent pass must refuse to touch the other slot.
         assert!(!flush_one_slot_checked(&state, &mut durable, false));
         assert_eq!(crash_open_gen(&state.borrow().phys), durable);
+    }
+}
+
+/// PR #8 boot splash & off-state branding regression suite:
+/// - Healthy boot shows non-blocking K-wing splash for 1.0 s, then transitions promptly to live
+///   status on an idle node (fast OLED/TFT at 1.0 s; slow e-paper retries past busy duration).
+/// - Storage/entropy fault boot and `RADIO FAULT` boot NEVER show the splash and retry until the
+///   fault screen is accepted by a busy panel.
+/// - Any normal status update refused while the panel is busy is retried automatically until accepted.
+/// - Off-state branding defaults to `false` (deliberately clears panel to blank white/off on
+///   `power_off`), persists in `ui_prefs.bin` across reboots when enabled, and respects busy retry.
+#[test]
+fn pr8_boot_splash_fault_gate_busy_retry_and_off_state_branding() {
+    use kestrel_bench_app::{SplashOutcome, BOOT_SPLASH_HOLD_MS};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ShownScreen {
+        None,
+        Splash,
+        Status { fault: bool, radio_ok: bool },
+        OffBlank,
+        OffBrand,
+    }
+
+    struct PanelState {
+        screen: ShownScreen,
+        splash_calls: u32,
+        render_attempts: u32,
+        render_accepted: u32,
+        refuse_next_renders: u32,
+        busy_until_ms: u64,
+        splash_refresh_ms: u64,
+        last_headline: String,
+    }
+
+    struct MockPanel {
+        sh: Rc<Shared>,
+        st: Rc<RefCell<PanelState>>,
+    }
+
+    impl DisplaySink for MockPanel {
+        fn render_boot_splash(&mut self) -> SplashOutcome {
+            let now = self.sh.now.get();
+            let mut st = self.st.borrow_mut();
+            if now < st.busy_until_ms {
+                return SplashOutcome::Busy;
+            }
+            st.splash_calls += 1;
+            st.screen = ShownScreen::Splash;
+            if st.splash_refresh_ms > 0 {
+                st.busy_until_ms = now.saturating_add(st.splash_refresh_ms);
+            }
+            SplashOutcome::Shown
+        }
+
+        fn prepare_power_off(&mut self, show_brand: bool) -> bool {
+            let now = self.sh.now.get();
+            let mut st = self.st.borrow_mut();
+            if now < st.busy_until_ms {
+                return false;
+            }
+            st.screen = if show_brand {
+                ShownScreen::OffBrand
+            } else {
+                ShownScreen::OffBlank
+            };
+            true
+        }
+
+        fn render(&mut self, s: &DisplayState) -> bool {
+            let now = self.sh.now.get();
+            let mut st = self.st.borrow_mut();
+            st.render_attempts += 1;
+            if now < st.busy_until_ms {
+                return false;
+            }
+            if st.refuse_next_renders > 0 {
+                st.refuse_next_renders -= 1;
+                return false;
+            }
+            st.render_accepted += 1;
+            st.screen = ShownScreen::Status {
+                fault: s.fault_reason.is_some(),
+                radio_ok: s.radio_ok,
+            };
+            st.last_headline = core::str::from_utf8(&s.headline[..s.headline_len])
+                .unwrap_or("")
+                .to_string();
+            true
+        }
+    }
+
+    type PanelApp = BenchApp<Bus, Console, Rng, Clock, Led, MockPanel, Store>;
+
+    fn build_panel_app(
+        name: &'static str,
+        radio_present: bool,
+        rng_mode: RngMode,
+        store: Rc<RefCell<StoreState>>,
+        splash_refresh_ms: u64,
+        initial_refusals: u32,
+    ) -> (PanelApp, Rc<Shared>, Rc<RefCell<PanelState>>) {
+        let sh = Rc::new(Shared::default());
+        sh.radio_present.set(radio_present);
+        let st = Rc::new(RefCell::new(PanelState {
+            screen: ShownScreen::None,
+            splash_calls: 0,
+            render_attempts: 0,
+            render_accepted: 0,
+            refuse_next_renders: initial_refusals,
+            busy_until_ms: 0,
+            splash_refresh_ms,
+            last_headline: String::new(),
+        }));
+        let app = BenchApp::init_persistent(
+            name,
+            NodeRole::Client,
+            Bus(sh.clone()),
+            Sx126xHardwareConfig::default(),
+            Console(sh.clone()),
+            Rng {
+                seed: blake2s_256(name.as_bytes()),
+                ctr: 0,
+                calls: 0,
+                mode: rng_mode,
+            },
+            Clock(sh.clone()),
+            Led,
+            MockPanel {
+                sh: sh.clone(),
+                st: st.clone(),
+            },
+            Store(store),
+        );
+        (app, sh, st)
+    }
+
+    // 1. Healthy OLED/TFT boot: 1.0 s non-blocking splash hold, then live status on idle node.
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let (mut app, sh, panel) = build_panel_app("OLED-BOOT", true, RngMode::Good, store, 0, 0);
+        assert_eq!(panel.borrow().splash_calls, 1);
+        assert_eq!(panel.borrow().screen, ShownScreen::Splash);
+        assert_eq!(panel.borrow().render_accepted, 0);
+
+        // At 500 ms (< 1.0 s), splash still held; no user input required.
+        sh.now.set(500);
+        app.poll();
+        assert_eq!(panel.borrow().screen, ShownScreen::Splash);
+
+        // Right after 1.0 s hold expires, idle node transitions immediately to live status!
+        sh.now.set(BOOT_SPLASH_HOLD_MS + 50);
+        app.poll();
+        assert_eq!(
+            panel.borrow().screen,
+            ShownScreen::Status {
+                fault: false,
+                radio_ok: true,
+            }
+        );
+        assert_eq!(panel.borrow().render_accepted, 1);
+
+        // Subsequent busy refusal on a live update MUST be retried automatically until accepted.
+        panel.borrow_mut().refuse_next_renders = 2;
+        app.trigger_beacon();
+        let before = panel.borrow().render_accepted;
+        for step in 1..=6u64 {
+            sh.now.set(BOOT_SPLASH_HOLD_MS + 50 + step * 200);
+            app.poll();
+        }
+        assert!(
+            panel.borrow().render_accepted > before,
+            "refused live update while busy must be retried until accepted"
+        );
+    }
+
+    // 2. Healthy slow e-paper boot (SSD1681 ~1.8 s autonomous refresh): splash starts at t=0,
+    //    retries past busy window after 1.0 s, and paints live status as soon as BUSY clears.
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let (mut app, sh, panel) =
+            build_panel_app("EPD-BOOT", true, RngMode::Good, store, 1_800, 0);
+        assert_eq!(panel.borrow().splash_calls, 1);
+        assert_eq!(panel.borrow().screen, ShownScreen::Splash);
+
+        // At 1.2 s panel is still busy (busy_until = 1.8 s): attempt refused, engine keeps retrying.
+        sh.now.set(1_200);
+        app.poll();
+        assert_eq!(panel.borrow().screen, ShownScreen::Splash);
+        assert!(panel.borrow().render_attempts >= 1);
+        assert_eq!(panel.borrow().render_accepted, 0);
+
+        // Once BUSY drops at 1.9 s, retry succeeds and live status appears!
+        sh.now.set(1_900);
+        app.poll();
+        assert_eq!(
+            panel.borrow().screen,
+            ShownScreen::Status {
+                fault: false,
+                radio_ok: true,
+            }
+        );
+    }
+
+    // 3. Boot fault (ENTROPY FAULT) NEVER shows splash and retries past busy panel!
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let (mut app, sh, panel) =
+            build_panel_app("FLT-BOOT", true, RngMode::AlwaysErr, store, 1_800, 2);
+        assert_eq!(
+            panel.borrow().splash_calls,
+            0,
+            "boot fault must NEVER draw the boot splash"
+        );
+        // First 2 renders refused (busy panel); subsequent polls retry until fault screen paints.
+        for step in 1..=5u64 {
+            sh.now.set(step * 200);
+            app.poll();
+        }
+        assert_eq!(
+            panel.borrow().screen,
+            ShownScreen::Status {
+                fault: true,
+                radio_ok: false,
+            }
+        );
+        assert!(panel.borrow().last_headline.contains("FAULT"));
+    }
+
+    // 4. `RADIO FAULT` boot (absent/failed SX1262, no storage fault) NEVER shows splash!
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let (_app, _sh, panel) = build_panel_app("RAD-FLT", false, RngMode::Good, store, 1_800, 0);
+        assert_eq!(
+            panel.borrow().splash_calls,
+            0,
+            "RADIO FAULT boot must NEVER draw the boot splash"
+        );
+        assert_eq!(
+            panel.borrow().screen,
+            ShownScreen::Status {
+                fault: false,
+                radio_ok: false,
+            }
+        );
+        assert_eq!(panel.borrow().last_headline, "RADIO FAULT");
+    }
+
+    // 5. Off-state branding (Logo Ruling 4): defaults OFF (blank white/off screen on power_off,
+    //    retries while panel is busy, not overwritten by idle polls), persists ON across reboot.
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let (mut app, sh, panel) =
+            build_panel_app("OFF-TEST", true, RngMode::Good, store.clone(), 0, 0);
+        assert!(!app.off_branding(), "off_branding must default to false");
+        sh.now.set(1_200);
+        app.poll();
+        assert!(matches!(panel.borrow().screen, ShownScreen::Status { .. }));
+
+        // Panel busy when `prepare_power_off()` is called -> retries until blank off-state accepted.
+        panel.borrow_mut().busy_until_ms = 1_600;
+        assert!(!app.prepare_power_off());
+        sh.now.set(1_400);
+        app.poll();
+        assert!(matches!(panel.borrow().screen, ShownScreen::Status { .. }));
+        sh.now.set(1_700);
+        app.poll();
+        assert_eq!(
+            panel.borrow().screen,
+            ShownScreen::OffBlank,
+            "default power_off must clear e-paper deliberately to blank white/off"
+        );
+        // Further idle polls must NOT overwrite the blank off-state screen with status!
+        sh.now.set(5_000);
+        app.poll();
+        assert_eq!(panel.borrow().screen, ShownScreen::OffBlank);
+
+        // Wake, opt into off-state branding, persist, and reboot with the same store!
+        app.wake_display();
+        assert!(app.set_off_branding(true));
+        drop(app);
+
+        let (mut app2, sh2, panel2) =
+            build_panel_app("OFF-TEST", true, RngMode::Good, store.clone(), 0, 0);
+        assert!(
+            app2.off_branding(),
+            "off_branding=true must persist across reboot in ui_prefs.bin"
+        );
+        sh2.now.set(1_200);
+        app2.poll();
+        assert!(app2.prepare_power_off());
+        assert_eq!(
+            panel2.borrow().screen,
+            ShownScreen::OffBrand,
+            "power_off with off_branding=true must display the K-wing brand mark"
+        );
+
+        // Turning off_branding back off persists across reboot too.
+        assert!(app2.set_off_branding(false));
+        drop(app2);
+        let (app3, _sh3, _panel3) = build_panel_app("OFF-TEST", true, RngMode::Good, store, 0, 0);
+        assert!(!app3.off_branding());
     }
 }
