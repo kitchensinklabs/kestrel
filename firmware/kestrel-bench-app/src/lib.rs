@@ -644,6 +644,7 @@ impl PendingTx {
 struct BlePendingTx {
     used: bool,
     len: usize,
+    origin_slot: Option<usize>,
     buf: [u8; LORA_MAX_FRAME_LEN],
 }
 
@@ -652,6 +653,7 @@ impl BlePendingTx {
         Self {
             used: false,
             len: 0,
+            origin_slot: None,
             buf: [0u8; LORA_MAX_FRAME_LEN],
         }
     }
@@ -864,6 +866,12 @@ pub struct BenchApp<
     fault_mode: Option<&'static str>,
     piconet: PiconetManager,
     ble_ui_state: BleLinkUiState,
+    ble_hub_mode: bool,
+    ble_uplink_enabled: bool,
+    ble_uplink_connected: bool,
+    ble_uplink_dirty: bool,
+    ble_uplink_target: [u8; 16],
+    ble_uplink_target_len: usize,
     ble_tx_queue: [BlePendingTx; 4],
     ble_rx_count: u32,
     ble_tx_count: u32,
@@ -1139,6 +1147,12 @@ impl<
             fault_mode: prep.fault_mode,
             piconet: PiconetManager::new(),
             ble_ui_state: BleLinkUiState::Idle,
+            ble_hub_mode: false,
+            ble_uplink_enabled: false,
+            ble_uplink_connected: false,
+            ble_uplink_dirty: false,
+            ble_uplink_target: *b"KS-T3S3\0\0\0\0\0\0\0\0\0",
+            ble_uplink_target_len: 7,
             ble_tx_queue: [BlePendingTx::empty(); 4],
             ble_rx_count: 0,
             ble_tx_count: 0,
@@ -3115,6 +3129,13 @@ impl<
                             len,
                             self.radio.tx_count()
                         );
+                        // Mirror locally-originated encrypted frames onto connected BLE piconet
+                        // peers (`RFC-0006 §2`) so keyboard/touchscreen/CLI sends on LoRa+BLE
+                        // boards (e.g. T-Deck, T-Display-P4) directly reach radio-less BLE peers
+                        // (T-Dongle-S3, nRF52840 Dongle). Dual-link peers deduplicate cleanly.
+                        if is_local && self.piconet.connected_count() > 0 {
+                            let _ = self.enqueue_ble_tx(frame, tag);
+                        }
                     }
                     Err(RadioError::ChannelBusy) if cad_retries < MAX_CAD_DEFERRALS => {
                         // KA-07: Re-queue with bounded CSPRNG backoff on CAD busy instead of dropping!
@@ -3284,6 +3305,81 @@ impl<
         self.set_last_msg("KS-BLE-1 Piconet");
     }
 
+    /// Mark this board as a multi-slot BLE 5.0 Peripheral Hub (`t3s3`, `t-dongle-s3`).
+    pub fn set_ble_hub_mode(&mut self, hub: bool) {
+        self.ble_hub_mode = hub;
+        if hub && self.ble_only {
+            self.set_headline("BLE 5.0 HUB 4-SLOT");
+            self.set_last_msg("KS-TDONG READY");
+        }
+        self.display_dirty = true;
+    }
+
+    /// Current number of connected BLE piconet peers (`0..=4`).
+    #[must_use]
+    pub fn ble_connected_count(&self) -> usize {
+        self.piconet.connected_count()
+    }
+
+    /// Update live cross-piconet BLE Central uplink connection status (Slot 3 -> target hub).
+    pub fn set_ble_uplink_connected(&mut self, connected: bool) {
+        if self.ble_uplink_connected != connected {
+            self.ble_uplink_connected = connected;
+            self.display_dirty = true;
+            let now = self.clock.now_ms();
+            self.flush_display(now);
+        }
+    }
+
+    /// Return whether the cross-piconet BLE uplink is currently enabled.
+    #[must_use]
+    pub const fn ble_uplink_enabled(&self) -> bool {
+        self.ble_uplink_enabled
+    }
+
+    /// Consume any pending cross-piconet BLE uplink configuration change for the board BLE task.
+    pub fn take_ble_uplink_request(&mut self) -> Option<(bool, [u8; 16], usize)> {
+        if !self.ble_uplink_dirty {
+            return None;
+        }
+        self.ble_uplink_dirty = false;
+        Some((
+            self.ble_uplink_enabled,
+            self.ble_uplink_target,
+            self.ble_uplink_target_len,
+        ))
+    }
+
+    /// Configure cross-piconet BLE uplink (`Slot 3` -> target peripheral such as `KS-T3S3`).
+    pub fn set_ble_uplink(&mut self, enabled: bool, target: Option<&str>) {
+        if let Some(t) = target {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                let bytes = trimmed.as_bytes();
+                let n = bytes.len().min(self.ble_uplink_target.len());
+                self.ble_uplink_target = [0u8; 16];
+                self.ble_uplink_target[..n].copy_from_slice(&bytes[..n]);
+                self.ble_uplink_target_len = n;
+            }
+        }
+        self.ble_uplink_enabled = enabled;
+        if !enabled {
+            self.ble_uplink_connected = false;
+        }
+        self.ble_uplink_dirty = true;
+        self.display_dirty = true;
+        let t_str =
+            core::str::from_utf8(&self.ble_uplink_target[..self.ble_uplink_target_len])
+                .unwrap_or("KS-T3S3");
+        let _ = writeln!(
+            ConsoleWriter(&mut self.console),
+            "[KESTREL BLE_UPLINK] enabled={} connected={} target={}",
+            self.ble_uplink_enabled,
+            self.ble_uplink_connected,
+            t_str
+        );
+    }
+
     /// Board RF power geometry (external PA gain, hardware max drive, startup drive, `KA-55`).
     #[must_use]
     pub const fn rf_power(&self) -> BoardRfPower {
@@ -3398,28 +3494,48 @@ impl<
         self.piconet.touch_peer(slot, ble_rssi_dbm, now);
         self.ble_rx_count = self.ble_rx_count.saturating_add(1);
         self.led_activity_until_ms = now.saturating_add(220);
-        self.handle_rx_frame_inner(frame, ble_rssi_dbm, 0.0, now, true);
+        self.handle_rx_frame_inner(frame, ble_rssi_dbm, 0.0, now, Some(slot));
     }
 
     /// Pop the next queued outbound encrypted Kestrel wire frame for BLE GATT transmission.
     pub fn pop_ble_tx_frame(&mut self, out: &mut [u8]) -> Option<usize> {
+        self.pop_ble_tx_frame_with_origin(out).map(|(len, _)| len)
+    }
+
+    /// Pop the next queued outbound encrypted Kestrel wire frame along with its optional
+    /// originating BLE slot (so multi-slot hubs avoid echoing relayed frames back to the sender).
+    pub fn pop_ble_tx_frame_with_origin(
+        &mut self,
+        out: &mut [u8],
+    ) -> Option<(usize, Option<usize>)> {
         for slot in &mut self.ble_tx_queue {
             if slot.used && slot.len > 0 && slot.len <= out.len() {
                 let len = slot.len;
+                let origin = slot.origin_slot;
                 if let (Some(src), Some(dst)) = (slot.buf.get(..len), out.get_mut(..len)) {
                     dst.copy_from_slice(src);
                 }
                 slot.used = false;
                 slot.len = 0;
+                slot.origin_slot = None;
                 self.ble_tx_count = self.ble_tx_count.saturating_add(1);
                 self.display_dirty = true;
-                return Some(len);
+                return Some((len, origin));
             }
         }
         None
     }
 
     fn enqueue_ble_tx(&mut self, frame: &[u8], tag: &'static str) -> bool {
+        self.enqueue_ble_tx_from(None, frame, tag)
+    }
+
+    fn enqueue_ble_tx_from(
+        &mut self,
+        origin_slot: Option<usize>,
+        frame: &[u8],
+        tag: &'static str,
+    ) -> bool {
         // KC-13 (`KA-14`, `KA-15`): Fail-closed fault mode MUST silence BLE TX too.
         if self.fault_mode.is_some() || frame.is_empty() || frame.len() > LORA_MAX_FRAME_LEN {
             return false;
@@ -3430,6 +3546,7 @@ impl<
                     dst.copy_from_slice(frame);
                 }
                 slot.len = frame.len();
+                slot.origin_slot = origin_slot;
                 slot.used = true;
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
@@ -3444,7 +3561,7 @@ impl<
     }
 
     fn handle_rx_frame(&mut self, frame: &[u8], rssi_dbm: i16, snr_db: f32, now: u64) {
-        self.handle_rx_frame_inner(frame, rssi_dbm, snr_db, now, false);
+        self.handle_rx_frame_inner(frame, rssi_dbm, snr_db, now, None);
     }
 
     fn handle_rx_frame_inner(
@@ -3453,8 +3570,9 @@ impl<
         rssi_dbm: i16,
         snr_db: f32,
         now: u64,
-        via_ble: bool,
+        ble_slot: Option<usize>,
     ) {
+        let via_ble = ble_slot.is_some();
         self.led_activity_until_ms = now.saturating_add(280);
         self.led.set(true);
         if !via_ble && rssi_dbm != 0 {
@@ -3525,13 +3643,15 @@ impl<
         let mut pt_out = [0u8; BLE_MAX_FRAME_LEN];
         let mut ack_out = [0u8; LORA_MAX_FRAME_LEN];
         let mut relay_out = [0u8; LORA_MAX_FRAME_LEN];
+        let allow_relay =
+            !via_ble || self.piconet.connected_count() > 1 || (!self.ble_only && self.radio_ready);
         #[cfg_attr(not(feature = "insecure-bench-group"), allow(unused_mut))]
         let mut report = self.node.on_rx_frame_with_transport(
             frame,
             snr_db,
             now,
             rx_mtu,
-            !via_ble,
+            allow_relay,
             &mut pt_out,
             &mut ack_out,
             &mut relay_out,
@@ -3674,12 +3794,15 @@ impl<
                 );
                 // KA-54: Only attribute the BLE piconet peer's NodeId from a direct 0-hop beacon
                 // arriving over BLE (never from a multi-hop relayed third-party beacon).
-                if via_ble && hops_taken == 0 {
-                    if let Some(p) = self.piconet.peer(0) {
-                        if p.node_id == [0u8; 8] {
-                            let mut updated = p.info;
-                            updated.node_id = src_id;
-                            let _ = self.piconet.set_peer_connected(0, updated, rssi_dbm, now);
+                if let Some(slot) = ble_slot {
+                    if hops_taken == 0 {
+                        if let Some(p) = self.piconet.peer(slot) {
+                            if p.node_id == [0u8; 8] {
+                                let mut updated = p.info;
+                                updated.node_id = src_id;
+                                let _ =
+                                    self.piconet.set_peer_connected(slot, updated, rssi_dbm, now);
+                            }
                         }
                     }
                 }
@@ -4144,7 +4267,10 @@ impl<
             }
         }
 
-        if !via_ble && report.relay_len > 0 {
+        // Schedule LoRa relay for deduplicated multi-hop frames from either LoRa or BLE
+        // (so radio-less BLE peers like T-Dongle-S3 reach the LoRa mesh through connected
+        // LoRa+BLE nodes, subject to RelaySeenRing, hop_limit, CSMA/CA, and duty-cycle guards).
+        if !self.ble_only && self.radio_ready && report.relay_len > 0 {
             // KA-07 / KC-50 / KC-51: Role-tiered, SNR-weighted CSMA relay delay with healthy
             // low-SNR sibling spread (`60 ms/slot` at -20 dB on Bench -> 480 ms across 8 siblings)
             // and bounded upper tails so 3-hop Client and RouterFill links stay strictly inside
@@ -4232,6 +4358,26 @@ impl<
                     delay_ms
                 );
                 self.enqueue_tx(rf, now.saturating_add(delay_ms), relay_tag);
+            }
+        }
+
+        // Multi-slot BLE piconet hub relay & LoRa -> BLE piconet forwarding:
+        // - Inbound BLE frame on a multi-slot hub (`connected_count() > 1`): forward to other
+        //   BLE slots while marking `rx_slot` to prevent bounce-back.
+        // - Inbound LoRa frame (`ble_slot.is_none()`) on any BLE-connected node: forward the
+        //   `RelaySeenRing`-deduplicated, `hop_limit`-decremented frame onto the BLE piconet
+        //   so radio-less BLE peers (T-Dongle-S3, nRF52840 Dongle) receive LoRa mesh traffic.
+        if report.relay_len > 0 {
+            if let Some(rx_slot) = ble_slot {
+                if self.piconet.connected_count() > 1 {
+                    if let Some(rf) = relay_out.get(..report.relay_len) {
+                        let _ = self.enqueue_ble_tx_from(Some(rx_slot), rf, "BLE_RELAY");
+                    }
+                }
+            } else if self.piconet.connected_count() > 0 {
+                if let Some(rf) = relay_out.get(..report.relay_len) {
+                    let _ = self.enqueue_ble_tx(rf, "LORA_TO_BLE");
+                }
             }
         }
 
@@ -5889,6 +6035,28 @@ impl<
             "ble_gw" => {
                 self.cmd_ble_gw(rest);
             }
+            "ble_uplink" => {
+                let arg = rest.trim();
+                if arg.is_empty() || arg == "status" {
+                    let t_str = core::str::from_utf8(
+                        &self.ble_uplink_target[..self.ble_uplink_target_len],
+                    )
+                    .unwrap_or("KS-T3S3");
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL BLE_UPLINK] enabled={} connected={} target={}",
+                        self.ble_uplink_enabled,
+                        self.ble_uplink_connected,
+                        t_str
+                    );
+                } else if arg == "off" || arg == "0" || arg == "false" {
+                    self.set_ble_uplink(false, None);
+                } else if arg == "on" || arg == "1" || arg == "true" {
+                    self.set_ble_uplink(true, None);
+                } else {
+                    self.set_ble_uplink(true, Some(arg));
+                }
+            }
             "gw_bridge" => {
                 let en = rest == "on" || rest == "1" || rest == "true";
                 self.piconet.policy_mut().set_master_enabled(en);
@@ -6185,10 +6353,12 @@ impl<
         let mut meta = [0u8; 48];
         let meta_len = encode_text_cbor(0, self.board_name, &mut meta).unwrap_or(0);
         let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-        if let Ok(n) =
-            self.node
-                .send_beacon(meta.get(..meta_len).unwrap_or(&[]), 1, false, &mut frame)
-        {
+        if let Ok(n) = self.node.send_beacon(
+            meta.get(..meta_len).unwrap_or(&[]),
+            3,
+            false,
+            &mut frame,
+        ) {
             if let Some(f) = frame.get(..n) {
                 let _ = self.enqueue_ble_tx(f, "BLE_BEACON");
             }
@@ -6202,10 +6372,13 @@ impl<
             return;
         };
         let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-        match self
-            .node
-            .send_group(0, cbor.get(..cbor_len).unwrap_or(&[]), 1, false, &mut frame)
-        {
+        match self.node.send_group(
+            0,
+            cbor.get(..cbor_len).unwrap_or(&[]),
+            3,
+            false,
+            &mut frame,
+        ) {
             Ok(n) => {
                 if let Some(f) = frame.get(..n) {
                     let _ = self.enqueue_ble_tx(f, "BLE_GROUP");
@@ -6894,10 +7067,14 @@ impl<
         let coords = self.geotz.coords_e5();
         let tx_out_tenths = self.output_power_tenths_dbm();
 
+        let uplink_target_str = core::str::from_utf8(
+            &self.ble_uplink_target[..self.ble_uplink_target_len],
+        )
+        .unwrap_or("KS-T3S3");
         let mut w = ConsoleWriter(&mut self.console);
         let _ = write!(
             w,
-            "[KESTREL_JSON] {{\"type\":\"state\",\"board\":\"{}\",\"build\":\"{}\",\"flavour\":\"{}\",\"node_id\":\"{}\",\"role\":\"{}\",\"epoch\":{},\"kenc\":{},\"uptime_ms\":{},\"theme\":\"{}\",\"ui_page\":{},\"chat_filter\":\"{}\",\"radio\":{{\"ok\":{},\"silicon\":\"{}\",\"freq_hz\":{},\"sf\":{},\"bw_khz\":250,\"cr\":{},\"sync\":\"0x{:04x}\",\"tx_dbm\":{},\"tx_drive_dbm\":{},\"tx_out_tenths\":{},\"pa_gain_tenths\":{},\"tx_max_drive_dbm\":{},\"tx\":{},\"rx\":{},\"relay\":{},\"crc_err\":{},\"rssi\":{},\"snr10\":{},\"wd_base2\":{},\"wd_inst2\":{},\"wd_floor\":{},\"wd_pre\":{},\"wd_deaf_ms\":{}}},\"geotz\":{{\"has_coords\":{},\"lat_e5\":{},\"lon_e5\":{},\"offset_min\":{},\"utc\":\"{}\",\"dst\":{},\"manual\":{},\"hh\":{},\"mm\":{}}},\"ble\":{{\"connected\":{},\"tx\":{},\"rx\":{},\"peers\":[",
+            "[KESTREL_JSON] {{\"type\":\"state\",\"board\":\"{}\",\"build\":\"{}\",\"flavour\":\"{}\",\"node_id\":\"{}\",\"role\":\"{}\",\"epoch\":{},\"kenc\":{},\"uptime_ms\":{},\"theme\":\"{}\",\"ui_page\":{},\"chat_filter\":\"{}\",\"radio\":{{\"ok\":{},\"silicon\":\"{}\",\"freq_hz\":{},\"sf\":{},\"bw_khz\":250,\"cr\":{},\"sync\":\"0x{:04x}\",\"tx_dbm\":{},\"tx_drive_dbm\":{},\"tx_out_tenths\":{},\"pa_gain_tenths\":{},\"tx_max_drive_dbm\":{},\"tx\":{},\"rx\":{},\"relay\":{},\"crc_err\":{},\"rssi\":{},\"snr10\":{},\"wd_base2\":{},\"wd_inst2\":{},\"wd_floor\":{},\"wd_pre\":{},\"wd_deaf_ms\":{}}},\"geotz\":{{\"has_coords\":{},\"lat_e5\":{},\"lon_e5\":{},\"offset_min\":{},\"utc\":\"{}\",\"dst\":{},\"manual\":{},\"hh\":{},\"mm\":{}}},\"ble\":{{\"connected\":{},\"only\":{},\"hub\":{},\"slots_max\":4,\"uplink_en\":{},\"uplink_up\":{},\"uplink_target\":\"",
             self.board_name,
             BUILD_COMMIT,
             BUILD_FLAVOUR,
@@ -6941,6 +7118,15 @@ impl<
             local_dt.map_or(-1i16, |d| i16::from(d.hour)),
             local_dt.map_or(-1i16, |d| i16::from(d.minute)),
             self.piconet.connected_count() > 0,
+            self.ble_only,
+            self.ble_hub_mode,
+            self.ble_uplink_enabled,
+            self.ble_uplink_connected,
+        );
+        write_json_escaped(&mut w, uplink_target_str);
+        let _ = write!(
+            w,
+            "\",\"tx\":{},\"rx\":{},\"peers\":[",
             self.ble_tx_count,
             self.ble_rx_count,
         );
@@ -7484,6 +7670,7 @@ fn board_id_for_name(board_name: &str) -> u32 {
         "xiao-s3" => 0x4B53_0103,
         "t5s3-pro" => 0x4B53_0104,
         "station-g2" => 0x4B53_0105,
+        "t-dongle-s3" => 0x4B53_0106,
         "t-display-p4" => 0x4B53_0201,
         "t-echo" => 0x4B53_0301,
         "t-echo-lite" => 0x4B53_0302,

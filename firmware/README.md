@@ -14,6 +14,7 @@ Pure Rust `#![no_std]` hardware bench firmware built directly on `kestrel-core`,
   - `--features xiao-s3` — **Seeed Studio XIAO ESP32-S3 + Expansion Board + Wio-SX1262** (SX1262 with external RF switch `GPIO38` + 128×64 SSD1306 I2C OLED `SDA=5, SCL=6` + UserBtn `GPIO2` + Active-Low LED `GPIO21` + BLE 5.0 Piconet)
   - `--features t5s3-pro` — **LilyGO T5-S3 4.7" E-Paper Pro** (PCA9535 `0x20` I/O expander + TPS65185 `0x68` HV PMIC + hardware `LCD_CAM` `I8080` 8-bit parallel `ED047TC1` `960×540` E-Paper + SX1262 + BLE 5.0 Piconet)
   - `--features station-g2` — **B&Q Consulting Station G2** (SX1262 + external +18.5 dB / 35 dBm P1dB high-power PA & ultra-low-NF LNA via DIO2, safe `+2 dBm` SX1262 startup drive / `~20.5 dBm` connector output with hardware PA drive protection `<= +14 dBm` today — choosing operating power is the operator's responsibility via `txpwr`, 1.3" SH1107 128×64 I2C OLED `SDA=5, SCL=6` @ `0x3C`, external GPS UART1 `RX=7, TX=15` @ 9600 feeding `kestrel-geotz`, UserBtn `GPIO38`, BLE 5.0 Piconet)
+  - `--features tdongle-s3` — **LilyGO T-Dongle-S3** (radio-less USB-A BLE 5.0 4-slot `KS-BLE-1` Peripheral Hub `KS-TDONG` with dynamic Slot 3 Central cross-piconet uplink `ble_uplink on|off [target]` e.g. `KS-T3S3`, 0.96" ST7735S `160×80` IPS TFT `SCK=5, MOSI=3, CS=4, DC=2, RST=1, active-low BL=38`, APA102 RGB status LED `DIN=40, CLK=39` with startup HSB rainbow + semantic breathing + real-message pulses, `GPIO0` user button, KENC flash)
 - `esp32p4/` — Bare-metal RISC-V (`riscv32imafc-unknown-none-elf`) firmware for **LilyGO T-Display-P4 V1** (XL9535 I2C GPIO expander + SX1262 + 32 MB HEX PSRAM @ 125 MHz + 2-lane 1000 Mbps Non-Burst **MIPI-DSI RM69A10 `568×1232` AMOLED** double-buffered VDMA dashboard + **GT9895 capacitive touch** `0x5D` buttons + interactive `BLE` rescan pill + UART0 console).
 - `nrf52840/` — Bare-metal ARM Cortex-M4F (`thumbv7em-none-eabihf`) Embassy firmware with **native BLE 5.0 `KS-BLE-1` piconet (`nrf-sdc 0.4` + `nrf-mpsl 0.4` + `trouble-host 0.8`)**, USB-CDC ACM + MPSL-timeslot-safe KENC NVMC flash + non-blocking SSD1681 E-Paper + L76K GPS NMEA -> `kestrel-geotz` (add `--features ble-peripheral` to run as a 4-slot concurrent `KS-BLE-1` GATT Peripheral hub instead of Central):
   - `--features techo` — **LilyGO T-Echo v1** (SX1262 + 200×200 SSD1681 E-Paper + frontlight `P1.11` + L76K GPS + capacitive touch + user button + RGB LED + BLE 5.0 `KS-BLE-1`)
@@ -22,7 +23,7 @@ Pure Rust `#![no_std]` hardware bench firmware built directly on `kestrel-core`,
 
 ## Building & Flashing
 
-### ESP32-S3 (LilyGO T-Deck, T3-S3, T5-S3 E-Paper Pro, Seeed XIAO ESP32-S3 & B&Q Station G2)
+### ESP32-S3 (LilyGO T-Deck, T3-S3, T5-S3 E-Paper Pro, T-Dongle-S3, Seeed XIAO ESP32-S3 & B&Q Station G2)
 
 Requires the Espressif Xtensa Rust toolchain (`espup install --targets esp32s3`) and `espflash`:
 
@@ -48,6 +49,10 @@ espflash flash --chip esp32s3 target/xtensa-esp32s3-none-elf/release/kestrel-fw-
 
 # B&Q Consulting Station G2 (RouterBackbone + SX1262/PA/LNA + 1.3" SH1107 OLED + GPS UART1 + BLE 5.0)
 cargo +esp build --release --no-default-features --features station-g2
+espflash flash --chip esp32s3 target/xtensa-esp32s3-none-elf/release/kestrel-fw-esp32s3
+
+# LilyGO T-Dongle-S3 (4-Slot BLE 5.0 Peripheral Hub KS-TDONG + Slot 3 Cross-Link Uplink + ST7735S 160x80 IPS + APA102)
+cargo +esp build --release --no-default-features --features tdongle-s3
 espflash flash --chip esp32s3 target/xtensa-esp32s3-none-elf/release/kestrel-fw-esp32s3
 ```
 

@@ -18,6 +18,7 @@ Supported boards:
   xiao-s3        Seeed XIAO ESP32-S3 + Expansion Board + Wio-SX1262
   t5s3-pro       LilyGO T5-S3 4.7" E-Paper Pro (ESP32-S3 + ED047TC1 960x540 + SX1262)
   station-g2     B&Q Consulting Station G2 (ESP32-S3 + SH1107 128x64 OLED + PA/LNA SX1262)
+  tdongle-s3     LilyGO T-Dongle-S3 (ESP32-S3 + ST7735S 160x80 IPS + APA102 + BLE 5.0 Dongle)
   p4             LilyGO T-Display-P4 V1 (ESP32-P4 RISC-V + RM69A10 AMOLED + SX1262)
   techo          LilyGO T-Echo v1 (nRF52840 + 200x200 SSD1681 E-Paper + GPS + SX1262)
   techo-lite     LilyGO T-Echo Lite (nRF52840 + 192x176 GDEM0122T61 E-Paper + SX1262)
@@ -91,7 +92,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$BOARD" in
-  tdeck|t3s3|xiao-s3|t5s3-pro|station-g2)
+  tdeck|t3s3|xiao-s3|t5s3-pro|station-g2|tdongle-s3)
     if [[ -f "${HOME}/export-esp.sh" ]]; then
       # shellcheck disable=SC1091
       source "${HOME}/export-esp.sh" >/dev/null 2>&1 || true

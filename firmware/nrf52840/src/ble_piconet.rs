@@ -419,7 +419,8 @@ pub async fn run_ble_piconet(
         fn on_adv_reports(&self, reports: LeAdvReportsIter<'_>) {
             for r in reports.flatten() {
                 let data = r.data;
-                let has_name = data.windows(7).any(|w| w == b"KS-T3S3");
+                let has_name = data.windows(7).any(|w| w == b"KS-T3S3")
+                    || data.windows(8).any(|w| w == b"KS-TDONG");
                 let has_uuid = data.windows(16).any(|w| w == self.target_svc_le);
                 if has_name || has_uuid {
                     let addr = Address {
