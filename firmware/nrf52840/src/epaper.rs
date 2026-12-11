@@ -13,7 +13,7 @@ use core::fmt::{self, Write};
 use embassy_nrf::gpio::{Input, Output};
 use embassy_nrf::spim::Spim;
 use embassy_time::{Duration, Instant};
-use kestrel_bench_app::{DisplaySink, DisplayState, UiTheme};
+use kestrel_bench_app::{DisplaySink, DisplayState, SplashOutcome, UiTheme};
 use kestrel_geotz::format_utc_offset;
 
 #[cfg(not(feature = "techo-lite"))]
@@ -138,6 +138,13 @@ fn delay_spin_ms(ms: u64) {
 }
 
 /// SSD1681 monochrome E-Paper display sink (1 bit/px: `1` = white, `0` = black).
+#[cfg(not(feature = "techo-lite"))]
+const SPLASH_1BIT: &[u8] =
+    include_bytes!("../../../assets/brand/splash/splash_k-wing_t-echo_200x200_1bit.bin");
+#[cfg(feature = "techo-lite")]
+const SPLASH_1BIT: &[u8] =
+    include_bytes!("../../../assets/brand/splash/splash_k-wing_t-echo-lite_192x176_1bit.bin");
+
 pub struct Ssd1681Epaper<'d> {
     spi: Spim<'d>,
     cs: Output<'d>,
@@ -154,7 +161,10 @@ pub struct Ssd1681Epaper<'d> {
 }
 
 impl<'d> Ssd1681Epaper<'d> {
-    /// Hardware-reset and initialize the SSD1681 e-paper controller.
+    /// Hardware-reset and initialize the SSD1681 e-paper controller without starting a refresh.
+    ///
+    /// Splash decision is deferred to the engine's first render once boot fault and radio state
+    /// are known so fault boots never display the logo and startup never blocks on e-paper.
     pub fn init(
         spi: Spim<'d>,
         cs: Output<'d>,
@@ -178,6 +188,13 @@ impl<'d> Ssd1681Epaper<'d> {
         };
         epd.reset_and_configure();
         epd
+    }
+
+    fn load_brand_splash_fb(&mut self) {
+        // Asset is 1 = ink (black); framebuffer is 1 = white, 0 = black.
+        for (dst, &src) in self.fb.iter_mut().zip(SPLASH_1BIT.iter()) {
+            *dst = !src;
+        }
     }
 
     fn wait_idle(&self, timeout_ms: u64) -> u32 {
@@ -412,7 +429,33 @@ impl<'d> Ssd1681Epaper<'d> {
 }
 
 impl DisplaySink for Ssd1681Epaper<'_> {
-    fn render(&mut self, s: &DisplayState) {
+    fn render_boot_splash(&mut self) -> SplashOutcome {
+        self.load_brand_splash_fb();
+        if self.flush_panel() {
+            SplashOutcome::Shown
+        } else {
+            SplashOutcome::Busy
+        }
+    }
+
+    fn prepare_power_off(&mut self, show_brand: bool) -> bool {
+        if show_brand {
+            self.load_brand_splash_fb();
+        } else {
+            // Logo Ruling 4: default off-state clears e-paper deliberately to blank white.
+            self.fb.fill(0xFF);
+        }
+        let hash = self.fb_fnv1a();
+        if self.flush_panel() {
+            self.last_hash = hash;
+            self.last_refresh = Some(Instant::now());
+            true
+        } else {
+            false
+        }
+    }
+
+    fn render(&mut self, s: &DisplayState) -> bool {
         // Default e-paper readability: Light = black ink on white paper; Dark = inverted.
         let bg_w = s.theme == UiTheme::Light;
         let fg_w = !bg_w;
@@ -670,16 +713,28 @@ impl DisplaySink for Ssd1681Epaper<'_> {
             } else {
                 0x00
             };
+        let is_fault = s.fault_reason.is_some() || !s.radio_ok;
         let user_switched = page_theme != self.last_page_theme;
+        if self.last_refresh.is_some() && hash == self.last_hash && !user_switched {
+            return true;
+        }
         let should_flush = match self.last_refresh {
             None => true,
-            Some(_) if user_switched => true,
-            Some(prev) => hash != self.last_hash && prev.elapsed() >= Duration::from_millis(15_000),
+            Some(_) if user_switched || is_fault => true,
+            Some(prev) => prev.elapsed() >= Duration::from_millis(15_000),
         };
-        if should_flush && self.flush_panel() {
+        if !should_flush {
+            // Frame changed but inside e-paper cooldown; ask engine to retry once elapsed.
+            return false;
+        }
+        if self.flush_panel() {
             self.last_hash = hash;
             self.last_page_theme = page_theme;
             self.last_refresh = Some(Instant::now());
+            true
+        } else {
+            // SSD1681 BUSY is high; engine keeps `display_dirty` and retries until accepted.
+            false
         }
     }
 

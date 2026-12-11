@@ -18,7 +18,9 @@ use esp_hal::{
     },
     peripherals::MIPI_DSI,
 };
-use kestrel_bench_app::{BleLinkUiState, ChatFilter, DisplaySink, DisplayState, UiTheme};
+use kestrel_bench_app::{
+    BleLinkUiState, ChatFilter, DisplaySink, DisplayState, SplashOutcome, UiTheme,
+};
 use kestrel_core::gateway::net_family;
 use kestrel_geotz::format_utc_offset;
 
@@ -695,17 +697,7 @@ impl<'d> Rm69a10Display<'d> {
             unsafe { core::slice::from_raw_parts_mut(aligned1 as *mut u8, FB_BYTES) };
         fb0.fill(0);
         fb1.fill(0);
-        fill_rect(fb0, 24, 28, WIDTH - 48, 76, DARK_PALETTE.header);
-        fill_rect(fb0, 24, 104, WIDTH - 48, 4, DARK_PALETTE.cyan);
-        draw_text(
-            fb0,
-            44,
-            52,
-            4,
-            "KESTREL v1 // P4",
-            DARK_PALETTE.text,
-            DARK_PALETTE.header,
-        );
+        // Leave framebuffer dark until engine's first render decides boot splash vs fault screen.
 
         let dpi_cfg = DpiConfig {
             virtual_channel: 0,
@@ -734,6 +726,29 @@ impl<'d> Rm69a10Display<'d> {
             front_idx: 0,
         })
     }
+}
+
+const AMOLED_SPLASH_RLE4: &[u8] =
+    include_bytes!("../../../assets/brand/splash/splash_k-wing_amoled_568x1232_rle4.bin");
+
+#[inline(never)]
+fn draw_boot_splash(fb: &mut [u8]) {
+    use kestrel_bench_app::splash::{
+        blend_rgb565_lut, decode_rle4_runs, SPLASH_BG_DARK, SPLASH_FG_RUSSET,
+    };
+    const LUT: [u16; 16] = blend_rgb565_lut(SPLASH_BG_DARK, SPLASH_FG_RUSSET);
+    let mut byte_off = 0usize;
+    decode_rle4_runs(AMOLED_SPLASH_RLE4, WIDTH * HEIGHT, |alpha, run| {
+        let [lo, hi] = LUT[usize::from(alpha & 0x0F)].to_le_bytes();
+        let end = byte_off.saturating_add(run.saturating_mul(2)).min(fb.len());
+        if let Some(slice) = fb.get_mut(byte_off..end) {
+            for px in slice.chunks_exact_mut(2) {
+                px[0] = lo;
+                px[1] = hi;
+            }
+        }
+        byte_off = end;
+    });
 }
 
 fn fill_rect(fb: &mut [u8], x0: usize, y0: usize, w: usize, h: usize, color: u16) {
@@ -1098,9 +1113,35 @@ fn draw_touch_keyboard(fb: &mut [u8], s: &DisplayState, p: &Palette) {
 }
 
 impl DisplaySink for Rm69a10Display<'_> {
-    fn render(&mut self, s: &DisplayState) {
+    fn render_boot_splash(&mut self) -> SplashOutcome {
         let Some(dpi) = self.dpi.as_mut() else {
-            return;
+            return SplashOutcome::Unsupported;
+        };
+        let fb = dpi.framebuffer_mut();
+        draw_boot_splash(fb);
+        dpi.commit();
+        self.front_idx ^= 1;
+        SplashOutcome::Shown
+    }
+
+    fn prepare_power_off(&mut self, show_brand: bool) -> bool {
+        let Some(dpi) = self.dpi.as_mut() else {
+            return true;
+        };
+        let fb = dpi.framebuffer_mut();
+        if show_brand {
+            draw_boot_splash(fb);
+        } else {
+            fb.fill(0);
+        }
+        dpi.commit();
+        self.front_idx ^= 1;
+        true
+    }
+
+    fn render(&mut self, s: &DisplayState) -> bool {
+        let Some(dpi) = self.dpi.as_mut() else {
+            return true;
         };
         let p = palette_for(s.theme);
         let fb = dpi.framebuffer_mut();
@@ -1197,7 +1238,7 @@ impl DisplaySink for Rm69a10Display<'_> {
             draw_touch_keyboard(fb, s, &p);
             dpi.commit();
             self.front_idx ^= 1;
-            return;
+            return true;
         }
 
         match s.ui_page {
@@ -1858,6 +1899,7 @@ impl DisplaySink for Rm69a10Display<'_> {
 
         dpi.commit();
         self.front_idx ^= 1;
+        true
     }
 
     fn dump_diagnostics(&mut self, include_fb: bool, emit: &mut dyn FnMut(&str)) {

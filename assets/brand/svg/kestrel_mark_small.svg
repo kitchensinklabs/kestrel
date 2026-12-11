@@ -1,0 +1,6 @@
+<!-- SPDX-License-Identifier: Apache-2.0 OR MIT -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+  <!-- Kestrel "K wing" mark with the feather cuts left out: the bare silhouette of mark.svg.
+       Shows that the mark stands without the cuts; also the cleaner choice for bitmaps of 24 px and under. -->
+  <path fill="#111111" d="M40,25 H75 V81.33 A2,2 0 0 0 77.57,83.25 A210,210 0 0 0 178.55,16.53 A1.75,1.75 0 0 1 181.60,18.03 A140,140 0 0 1 104.75,113.87 A2,2 0 0 0 104.96,117.57 A140,140 0 0 1 179.40,176.81 A1.75,1.75 0 0 1 177.00,179.22 A300,300 0 0 0 77.38,140.45 A2,2 0 0 0 75,142.42 V175 H40 Z"/>
+</svg>

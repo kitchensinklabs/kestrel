@@ -1,0 +1,13 @@
+<!-- SPDX-License-Identifier: Apache-2.0 OR MIT -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-12 20 416 128">
+<path d="M6,37 V131" fill="none" stroke="#111111" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M2.4,104.8 C15.5,95.5 37,79 51.5,57 C54.5,85 30,104 9.6,115.2 Z" fill="#111111"/>
+<path d="M21,103 L46,130" fill="none" stroke="#111111" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M70.06,98 H119.16 Q124.16,98 123.5,94.28 A27,30 0 1 0 115.76,121.58" fill="none" stroke="#111111" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M185.42,77.05 A17,15 0 0 0 171,70 A20,15 0 0 0 151,85 C151,102 191,98 191,115 A22,15 0 0 1 169,130 A20,15 0 0 1 151.86,122.73" fill="none" stroke="#111111" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M226,49 V115 A15,15 0 0 0 241,130 H246" fill="none" stroke="#111111" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M213,70 H245" fill="none" stroke="#111111" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M270,131 V69 V94 A22,24 0 0 1 292,70" fill="none" stroke="#111111" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M306.06,98 H355.16 Q360.16,98 359.5,94.28 A27,30 0 1 0 351.76,121.58" fill="none" stroke="#111111" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M386,37 V131" fill="none" stroke="#111111" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
