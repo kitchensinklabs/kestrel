@@ -1505,7 +1505,14 @@ impl DisplaySink for Rm69a10Display<'_> {
                 );
                 draw_text(fb, 44, 194, 2, "SX1262 LORA PHY", p.muted, p.card);
                 let mut r1 = LineBuf::<28>::new();
-                let _ = write!(r1, "906.875M SF{} BW250", s.sf);
+                let _ = write!(
+                    r1,
+                    "{}.{:03}M SF{} BW{}",
+                    s.freq_hz / 1_000_000,
+                    (s.freq_hz % 1_000_000) / 1_000,
+                    s.sf,
+                    s.bw_khz
+                );
                 draw_text(fb, 44, 226, 4, r1.as_str(), p.cyan, p.card);
                 let mut r2 = LineBuf::<34>::new();
                 if s.pa_gain_tenths_db > 0 {
@@ -1711,7 +1718,14 @@ impl DisplaySink for Rm69a10Display<'_> {
                 draw_card(fb, 24, 452, WIDTH - 48, 118, p.cyan, &p);
                 draw_text(fb, 44, 468, 2, "LORA PHY + RX WATCHDOG", p.muted, p.card);
                 let mut l3 = LineBuf::<28>::new();
-                let _ = write!(l3, "906.875M SF{} 0x{:04X}", s.sf, s.sync_word);
+                let _ = write!(
+                    l3,
+                    "{}.{:03}M SF{} 0x{:04X}",
+                    s.freq_hz / 1_000_000,
+                    (s.freq_hz % 1_000_000) / 1_000,
+                    s.sf,
+                    s.sync_word
+                );
                 draw_text(fb, 44, 504, 4, l3.as_str(), p.cyan, p.card);
 
                 draw_card(

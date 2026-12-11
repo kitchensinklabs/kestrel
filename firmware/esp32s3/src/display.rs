@@ -454,7 +454,14 @@ pub mod oled {
                 // OLED Page 2/3: Recent Multi-Mesh Chat with Provenance Tags
                 if s.chat_count == 0 {
                     self.draw_str_page(2, 0, "NO MESSAGES YET", false);
-                    self.draw_str_page(4, 0, "LISTENING 906.8M", false);
+                    let mut fl = LineBuf::<22>::new();
+                    let _ = write!(
+                        fl,
+                        "LISTENING {}.{:03}M",
+                        s.freq_hz / 1_000_000,
+                        (s.freq_hz % 1_000_000) / 1_000
+                    );
+                    self.draw_str_page(4, 0, fl.as_str(), false);
                 } else {
                     let start = s.chat_count.saturating_sub(3);
                     for (slot, i) in (start..s.chat_count).enumerate() {
@@ -507,7 +514,14 @@ pub mod oled {
                         s.tx_power_dbm
                     );
                 } else {
-                    let _ = write!(l1, "906.8M SF{} PWR:{}", s.sf, s.tx_power_dbm);
+                    let _ = write!(
+                        l1,
+                        "{}.{:03}M SF{} PWR:{}",
+                        s.freq_hz / 1_000_000,
+                        (s.freq_hz % 1_000_000) / 1_000,
+                        s.sf,
+                        s.tx_power_dbm
+                    );
                 }
                 self.draw_str_page(1, 0, l1.as_str(), false);
 
@@ -562,7 +576,14 @@ pub mod oled {
                 self.draw_str_page(1, 0, l1.as_str(), false);
 
                 let mut l2 = LineBuf::<22>::new();
-                let _ = write!(l2, "906.8M SF{} 0x{:04X}", s.sf, s.sync_word);
+                let _ = write!(
+                    l2,
+                    "{}.{:03}M SF{} 0x{:04X}",
+                    s.freq_hz / 1_000_000,
+                    (s.freq_hz % 1_000_000) / 1_000,
+                    s.sf,
+                    s.sync_word
+                );
                 self.draw_str_page(2, 0, l2.as_str(), false);
 
                 let mut l3 = LineBuf::<22>::new();
@@ -1442,7 +1463,14 @@ pub mod tft {
                         s.tx_power_dbm
                     );
                 } else {
-                    let _ = write!(r1, "906.8M SF{} {}dBm", s.sf, s.tx_power_dbm);
+                    let _ = write!(
+                        r1,
+                        "{}.{:03}M SF{} {}dBm",
+                        s.freq_hz / 1_000_000,
+                        (s.freq_hz % 1_000_000) / 1_000,
+                        s.sf,
+                        s.tx_power_dbm
+                    );
                 }
                 draw_text_2x(c, 14, 48, r1.as_str(), 24, p.cyan, p.card);
                 let mut r2 = LineBuf::<48>::new();
@@ -1559,8 +1587,11 @@ pub mod tft {
                 let mut l3 = LineBuf::<48>::new();
                 let _ = write!(
                     l3,
-                    "906.8M SF{} P:{} TZ:{} GW:{}",
+                    "{}.{:03}M SF{} BW{} P:{} TZ:{} GW:{}",
+                    s.freq_hz / 1_000_000,
+                    (s.freq_hz % 1_000_000) / 1_000,
                     s.sf,
+                    s.bw_khz,
                     s.peer_count,
                     off_s,
                     if s.gw_bridge_master { "ON" } else { "OFF" }

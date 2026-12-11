@@ -679,8 +679,13 @@ impl DisplaySink for Ed047Epaper<'_> {
                 let mut r1 = LineBuf::<48>::new();
                 let _ = write!(
                     r1,
-                    "906.875 MHz  SF{}  BW250  CR4/5  SYNC 0x{:04X}",
-                    s.sf, s.sync_word
+                    "{}.{:03} MHz  SF{}  BW{}  CR4/{}  SYNC 0x{:04X}",
+                    s.freq_hz / 1_000_000,
+                    (s.freq_hz % 1_000_000) / 1_000,
+                    s.sf,
+                    s.bw_khz,
+                    s.cr_denom,
+                    s.sync_word
                 );
                 self.draw_text(10, 74, 1, r1.as_str(), fg_w, bg_w);
                 let mut r2 = LineBuf::<48>::new();
@@ -750,7 +755,14 @@ impl DisplaySink for Ed047Epaper<'_> {
                 self.draw_text(16, 100, 1, l_role.as_str(), fg_w, bg_w);
 
                 let mut l_rf = LineBuf::<32>::new();
-                let _ = write!(l_rf, "906.875M SF{} {}dBm", s.sf, s.tx_power_dbm);
+                let _ = write!(
+                    l_rf,
+                    "{}.{:03}M SF{} {}dBm",
+                    s.freq_hz / 1_000_000,
+                    (s.freq_hz % 1_000_000) / 1_000,
+                    s.sf,
+                    s.tx_power_dbm
+                );
                 self.draw_text(16, 116, 1, l_rf.as_str(), fg_w, bg_w);
 
                 let mut l_ble = LineBuf::<32>::new();
@@ -802,7 +814,7 @@ impl DisplaySink for Ed047Epaper<'_> {
                 self.fill_rect(14, 190, 452, 1, fg_w);
 
                 let msg = core::str::from_utf8(s.last_msg.get(..s.last_msg_len).unwrap_or(&[]))
-                    .unwrap_or("LISTENING ON 906.875 MHZ...");
+                    .unwrap_or("LISTENING...");
                 self.draw_text(
                     16,
                     200,

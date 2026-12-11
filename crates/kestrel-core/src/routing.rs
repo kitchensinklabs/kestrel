@@ -224,18 +224,40 @@ impl DutyCycleTracker {
     }
 }
 
+/// Kestrel US915 500 kHz DTS channel-0 center frequency (`RFC-0004 §4.1`).
+pub const KESTREL_US915_CHANNEL_BASE_HZ: u32 = 902_750_000;
+/// Kestrel US915 DTS channel spacing (`500 kHz`, FCC Part 15.247(a)(2)).
+pub const KESTREL_US915_CHANNEL_STEP_HZ: u32 = 500_000;
+/// Number of non-overlapping 500 kHz DTS channels in `902.500..=927.500 MHz` (`500 kHz` band-edge guards).
+pub const KESTREL_US915_CHANNEL_COUNT: u8 = 50;
+/// Default US915 channel index (`ch = 29` -> `917.250 MHz`, inside the 915.0–923.0 MHz LoRaWAN-free gap & +0.25% from 915 MHz resonance).
+pub const KESTREL_US915_DEFAULT_CHANNEL: u8 = 29;
+/// Default US915 center frequency in Hz (`917.250 MHz`, exact SX1262 PLL register `0x3954_0000`).
+pub const KESTREL_US915_DEFAULT_FREQ_HZ: u32 = KESTREL_US915_CHANNEL_BASE_HZ
+    + (KESTREL_US915_DEFAULT_CHANNEL as u32) * KESTREL_US915_CHANNEL_STEP_HZ;
+
+/// Return the center frequency in Hz for Kestrel US915 500 kHz DTS channel `ch` (`0..50`).
+#[must_use]
+pub const fn us915_channel_freq_hz(ch: u8) -> Option<u32> {
+    if ch < KESTREL_US915_CHANNEL_COUNT {
+        Some(KESTREL_US915_CHANNEL_BASE_HZ + (ch as u32) * KESTREL_US915_CHANNEL_STEP_HZ)
+    } else {
+        None
+    }
+}
+
 /// Regulatory region identifier for LoRa RF profile selection (`KA-40`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegionId {
-    /// Shielded/lab bench default (906.875 MHz, BW 250 kHz, SF9, +8 dBm max).
+    /// Conducted/shielded bench test profile ONLY (917.250 MHz, BW 250 kHz, SF9, +14 dBm max; not an over-the-air regulated profile; RFC-0004 §4.1).
     BenchUnlicensed,
-    /// US 915 MHz FCC Part 15.247 DTS wideband (906.875 MHz, BW 500 kHz, SF9, <= 400 ms dwell).
+    /// US 915 MHz FCC Part 15.247(a)(2) DTS wideband (917.250 MHz ch 29, BW 500 kHz, SF9, 400 ms Kestrel airtime policy cap).
     Us915Wide500k,
-    /// EU 868 MHz ETSI EN 300 220 sub-band g3 (869.525 MHz, BW 125 kHz, 10% duty, LBT).
+    /// EU 868 MHz ETSI EN 300 220-2 Band P (v3.2.1; Band O in v3.3.1) / g3 center (869.525 MHz, BW 125 kHz, 10% duty, Kestrel LBT policy).
     Eu868SubG3,
-    /// EU 868 MHz ETSI EN 300 220 sub-band g1 (868.100 MHz, BW 125 kHz, 1% duty, LBT).
+    /// EU 868 MHz ETSI EN 300 220-2 Band M / g1 (868.100 MHz, BW 125 kHz, 1% duty, Kestrel LBT policy).
     Eu868SubG1,
-    /// AU 915 MHz wideband DTS (916.800 MHz, BW 500 kHz, SF9, <= 400 ms dwell).
+    /// AU 915 MHz wideband DTS (916.800 MHz, BW 500 kHz, SF9, 400 ms Kestrel airtime policy cap).
     Au915Wide500k,
 }
 
@@ -272,7 +294,7 @@ impl RegionProfile {
             RegionId::BenchUnlicensed => Self {
                 id,
                 code: "BENCH",
-                frequency_hz: 906_875_000,
+                frequency_hz: KESTREL_US915_DEFAULT_FREQ_HZ,
                 bandwidth_khz: 250.0,
                 spreading_factor: 9,
                 coding_rate_denom: 5,
@@ -284,7 +306,7 @@ impl RegionProfile {
             RegionId::Us915Wide500k => Self {
                 id,
                 code: "US915",
-                frequency_hz: 906_875_000,
+                frequency_hz: KESTREL_US915_DEFAULT_FREQ_HZ,
                 bandwidth_khz: 500.0,
                 spreading_factor: 9,
                 coding_rate_denom: 5,
@@ -1489,5 +1511,46 @@ mod tests {
         assert!(hs.allow([0xCC; 8], true, 5_300));
         assert!(!hs.allow([0xDD; 8], true, 5_400)); // 5th within 1s global cap rejected
         assert!(hs.allow([0xBB; 8], false, 16_000)); // both windows expired
+    }
+
+    #[test]
+    fn us915_and_eu868_channel_plan_invariants() {
+        assert_eq!(KESTREL_US915_CHANNEL_COUNT, 50);
+        assert_eq!(us915_channel_freq_hz(0), Some(902_750_000));
+        assert_eq!(
+            us915_channel_freq_hz(KESTREL_US915_DEFAULT_CHANNEL),
+            Some(917_250_000)
+        );
+        assert_eq!(us915_channel_freq_hz(49), Some(927_250_000));
+        assert_eq!(us915_channel_freq_hz(50), None);
+        for ch in 0..KESTREL_US915_CHANNEL_COUNT {
+            let f = us915_channel_freq_hz(ch).unwrap_or(0);
+            assert!(f > 0, "ch {ch} must resolve to a valid US915 frequency");
+            // Occupied +/-250 kHz stays at least 500 kHz inside 902..928 MHz band edges
+            assert!((902_500_000..=927_500_000).contains(&(f - 250_000)));
+            assert!((902_500_000..=927_500_000).contains(&(f + 250_000)));
+            // Exact zero SX1262 PLL quantization error (32_000_000 / 2^25 = 15_625 / 2^14)
+            assert_eq!(
+                f % 15_625,
+                0,
+                "ch {ch} ({f} Hz) must synthesize cleanly on SX1262 PLL"
+            );
+        }
+        let us = RegionProfile::for_region(RegionId::Us915Wide500k);
+        assert_eq!(us.frequency_hz, 917_250_000);
+        assert_eq!(us.bandwidth_khz, 500.0);
+        // Occupied 917.000..917.500 MHz sits strictly inside the LoRaWAN-free 915.0..923.0 MHz gap
+        assert!(us.frequency_hz - 250_000 >= 917_000_000);
+        assert!(us.frequency_hz + 250_000 <= 917_500_000);
+        assert_eq!(
+            RegionProfile::for_region(RegionId::BenchUnlicensed).frequency_hz,
+            917_250_000
+        );
+        // EU868_G3 is the exact midpoint of ETSI EN 300 220-2 Band P (869.400..869.650 MHz)
+        let eu = RegionProfile::for_region(RegionId::Eu868SubG3);
+        assert_eq!(eu.frequency_hz, u32::midpoint(869_400_000, 869_650_000));
+        // Full 255-byte frame at SF9 / BW500 / CR4/5 with 16-symbol preamble = 321 ms (<= 400 ms policy cap)
+        assert_eq!(lora_airtime_ms(255, 9, 500.0, 5, 16), Some(321));
+        assert!(us.allows_frame_dwell(255, 16));
     }
 }

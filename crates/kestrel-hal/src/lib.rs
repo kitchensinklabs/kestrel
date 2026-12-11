@@ -54,7 +54,7 @@ impl<T: SecureStorage + ?Sized> SecureStorage for &mut T {
 /// LoRa PHY radio configuration (`RFC-0002 §1.1`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LoRaConfig {
-    /// Center frequency in Hz (e.g., `906_875_000`).
+    /// Center frequency in Hz (e.g., `917_250_000`).
     pub frequency_hz: u32,
     /// Bandwidth in kHz (`125.0`, `250.0`, `500.0`).
     pub bandwidth_khz: f32,

@@ -527,7 +527,14 @@ impl DisplaySink for Ssd1681Epaper<'_> {
             }
             4 => {
                 let mut r1 = LineBuf::<28>::new();
-                let _ = write!(r1, "906.875M SF{} 0x{:04X}", s.sf, s.sync_word);
+                let _ = write!(
+                    r1,
+                    "{}.{:03}M SF{} 0x{:04X}",
+                    s.freq_hz / 1_000_000,
+                    (s.freq_hz % 1_000_000) / 1_000,
+                    s.sf,
+                    s.sync_word
+                );
                 self.draw_text(4, 28, 1, r1.as_str(), fg_w, bg_w);
                 let mut r2 = LineBuf::<28>::new();
                 if s.pa_gain_tenths_db > 0 {

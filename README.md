@@ -158,7 +158,7 @@ For manual `cargo` / `espflash` commands and ESP32-P4 rev v1.0 ECO2 notes, see [
 
 ### Pathway 3: Connect & Operate Your Node
 
-Once flashed, Kestrel automatically generates an Ed25519/X25519 identity from hardware TRNG, persists it inside encrypted `KENC` v1 flash, tunes the SX1262 to `906.875 MHz` (`SF9 / BW250 / CR 4/5 / Sync 0x5464`), and begins listening and beaconing. You can operate your node in **three ways**:
+Once flashed, Kestrel automatically generates an Ed25519/X25519 identity from hardware TRNG, persists it inside encrypted `KENC` v1 flash, and boots into the `BENCH` lab profile on `917.250 MHz` (Kestrel US915 ch 29, `SF9 / BW250 / CR 4/5 / Sync 0x5464`). **Note:** `BENCH` (`BW250` fixed-carrier) is for **conducted or shielded bench testing only** — select a regulated regional profile (e.g., `region us915` for `500 kHz` DTS or `region eu868`) before over-the-air operation (see `RFC-0004 §4`). Boards flashed with Kestrel's `917.250 MHz` channel plan are `10.375 MHz` away from earlier `906.875 MHz` builds and must be flashed together to communicate on air. You can operate your node in **three ways**:
 
 #### Option A: Kestrel Console Web SPA (USB Serial or BLE Piconet)
 1. Run `cargo run -p kestrel-cli -- web` and open `http://127.0.0.1:8765` in Chrome, Edge, or Brave.

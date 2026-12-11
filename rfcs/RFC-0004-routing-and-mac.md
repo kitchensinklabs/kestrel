@@ -101,3 +101,29 @@ All CSMA/CA backoff calculations MUST use integer or NaN-safe clamped arithmetic
   2. **Duty-Cycle Sub-Budgeting:** In duty-cycle-regulated regions (e.g., ETSI EU_868 1% / 10%), relayed traffic is capped at **70% of the hourly TX duty-cycle budget**, permanently preserving **30%** for locally originated messages, emergency alerts, and `ACK_RECEIPT`s.
   3. **Accurate Ring Indexing:** Hourly TX duty-cycle windows use a 60-minute ring buffer indexed cleanly from `(current_minute + 1) % 60` when calculating quiet-time recovery.
 - **LBT / Preamble-Hold Bound:** Continuous preamble-hold deferral MUST be bounded per TX attempt (e.g., max 2 consecutive preamble holds per slot) so periodic low-duty-cycle preamble bursts cannot permanently starve transmission.
+
+---
+
+## 4. Regional RF Channel Plan & Default Frequencies
+
+Kestrel selects its regional default frequencies from first-principles hardware, regulatory, coexistence, and antenna considerations rather than inheriting defaults from other mesh protocols.
+
+### 4.1 US 915 MHz (`US915` / FCC Part 15.247 DTS)
+- **Band & Regulatory Basis:** US `902.000–928.000 MHz` ISM band under **47 CFR § 15.247(a)(2)** Digital Transmission System (DTS) rules: single-channel wideband operation requires a minimum 6 dB occupied bandwidth of `>= 500 kHz`, permits up to `1 W` (`+30 dBm`) peak conducted output power (§ 15.247(b)(3); SX1262 bare PA ceiling is `+22 dBm`), enforces a peak power spectral density of `<= +8 dBm` in any `3 kHz` band (§ 15.247(e)), and requires `-20 dBc` out-of-band attenuation outside `902–928 MHz` (§ 15.247(d)).
+  - **Dwell Cap (Kestrel Policy):** 47 CFR § 15.247(a)(2) DTS does not impose a 400 ms dwell cap (the 400 ms dwell rule applies to frequency hopping under § 15.247(a)(1)(i)). Kestrel enforces `max_dwell_ms = 400` on `US915` as **Kestrel airtime/fairness policy** (`SF9 / BW500 / CR 4/5` with the firmware's `16`-symbol preamble has a maximum 255-byte frame airtime of `321 ms` per Semtech AN1200.13 / `lora_airtime_ms`, well within the 400 ms policy cap).
+  - **Shipping Default vs. Bench & Planned FHSS Profiles:** `500 kHz` DTS (`US915`) is Kestrel's shipping over-the-air US profile. Narrowband fixed-carrier operation (`BenchUnlicensed` / `BENCH`, `BW = 250 kHz`, single frequency) is for **conducted or shielded bench testing ONLY** and is not a regulated over-the-air US profile. True frequency-hopping spread spectrum (`FHSS`, >= 25 hop channels at 250 kHz or >= 50 below 250 kHz per § 15.247(a)(1)(i) with equal channel use and receiver rendezvous/sync retention) is a planned bench track adopted as a shipping profile only after on-hardware proof.
+- **Kestrel 50-Channel 500 kHz DTS Grid:**
+  `f(ch) = 902.750 MHz + ch * 0.500 MHz` for `ch ∈ 0..=49` (`902.750 MHz .. 927.250 MHz`, occupied bandwidth `902.500 .. 927.500 MHz`, providing a `500 kHz` guard band at both `902.0` and `928.0 MHz`).
+- **SX1262 Exact PLL Synthesis:** Because the SX1262 RF step is `32_000_000 / 2^25 Hz` (`15_625 / 2^14 Hz`), every frequency that is a multiple of `15,625 Hz` — including all 50 channels on Kestrel's `500 kHz` grid — synthesizes with **zero PLL quantization error**.
+- **Default Channel (`ch = 29`, `917.250 MHz` / `917_250_000 Hz`, SX1262 `SetRfFrequency = 0x3954_0000`, `CalibrateImage(0xE1, 0xE9)`):**
+  - **Occupied Bandwidth:** `917.000–917.500 MHz` at `BW = 500 kHz` (`917.125–917.375 MHz` at `BW = 250 kHz` in conducted/shielded `BENCH` mode).
+  - **Incumbent Coexistence:** Sits inside the `915.0–923.0 MHz` gap left unoccupied by LoRaWAN US915 Regional Parameters (RP002 uplink sub-bands `902.3–914.9 MHz`, downlink sub-bands `923.3–927.5 MHz`: `+2.04 MHz` above uplink Ch 63 upper edge and `-5.55 MHz` below downlink Ch 0 lower edge), and `+2.00 MHz` above the `915.000 MHz` ISM band center.
+  - **Board Antenna Resonance:** At `+2.25 MHz` (`+0.25%`) above nominal `915.0 MHz`, `917.250 MHz` stays inside the peak low-VSWR passband of standard 915 MHz stubby, FPC, and collinear antennas fitted across all supported SX1262 boards (vs. near-lower-edge frequencies where narrowband 915 MHz antennas exhibit degraded return loss).
+  - **Band-Edge Margin:** `15.25 MHz` from `902 MHz` and `10.75 MHz` from `928 MHz`.
+  - **Upgrade Compatibility Note:** Moving the US default from `906.875 MHz` to `917.250 MHz` is a `10.375 MHz` carrier shift; nodes flashed before and after this change cannot hear each other on air and must be updated together.
+
+### 4.2 EU 868 MHz (`EU868_G3` & `EU868_G1` / ETSI EN 300 220-2)
+- **Primary (`EU868_G3`, `869.525 MHz` / `869_525_000 Hz`, `BW 125 kHz`, `10%` duty, Kestrel LBT policy):** Uniquely determined by regulatory geometry — the exact midpoint `(869.400 + 869.650) / 2 = 869.525 MHz` of ETSI EN 300 220-2 Annex B Band P (v3.2.1; Band O in v3.3.1) / ERC Rec 70-03 `h1.6` (`869.400–869.650 MHz`, `500 mW` ERP, `<= 10%` duty cycle), giving symmetric `62.5 kHz` guard bands at `BW = 125 kHz` (`869.4625–869.5875 MHz`).
+- **Secondary (`EU868_G1`, `868.100 MHz` / `868_100_000 Hz`, `BW 125 kHz`, `1%` duty, Kestrel LBT policy):** Fallback profile in ETSI EN 300 220-2 Annex B **Band M** / ERC Rec 70-03 `h1.4` (`868.000–868.600 MHz`, `25 mW` / `+14 dBm` ERP, `<= 1%` duty cycle).
+- **LBT / CAD Policy:** When Kestrel's hourly duty-cycle caps (`10%` / `1%`) are enforced, ETSI EN 300 220-2 does not additionally require Listen-Before-Talk; `require_lbt = true` is enforced as **Kestrel coexistence policy** on top of the duty-cycle ceiling.
+

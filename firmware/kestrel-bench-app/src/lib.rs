@@ -226,9 +226,9 @@ impl ChatFilter {
     }
 }
 
-/// Default US 915 MHz bench LoRa configuration (safe low bench TX power).
+/// Default US 915 MHz bench LoRa configuration (Kestrel ch 29 = 917.250 MHz, safe low bench TX power).
 pub const BENCH_LORA_CONFIG: LoRaConfig = LoRaConfig {
-    frequency_hz: 906_875_000,
+    frequency_hz: kestrel_core::routing::KESTREL_US915_DEFAULT_FREQ_HZ,
     bandwidth_khz: 250.0,
     spreading_factor: 9,
     coding_rate_denom: 5,
@@ -484,6 +484,10 @@ pub struct DisplayState {
     pub radio_ok: bool,
     /// Carrier frequency in Hz.
     pub freq_hz: u32,
+    /// Configured LoRa bandwidth in kHz (e.g., `125`, `250`, `500`).
+    pub bw_khz: u16,
+    /// Configured LoRa coding-rate denominator (`5..=8`, e.g. `5` for `CR 4/5`).
+    pub cr_denom: u8,
     /// Spreading factor.
     pub sf: u8,
     /// 16-bit Kestrel sync word.
@@ -1749,7 +1753,14 @@ impl<
         if self.fault_mode.is_some() {
             self.set_last_msg("TX DISABLED - CHECK FAULT");
         } else {
-            self.set_last_msg("Listening 906.875MHz");
+            let mut m = FixedStr::<32>::new();
+            let _ = write!(
+                m,
+                "Listening {}.{:03}MHz",
+                self.lora_cfg.frequency_hz / 1_000_000,
+                (self.lora_cfg.frequency_hz % 1_000_000) / 1_000
+            );
+            self.set_last_msg(m.as_str());
         }
         self.print_boot_banner();
         self.flush_display(boot_ms);
@@ -2020,6 +2031,8 @@ impl<
             persisted: self.storage_ok,
             radio_ok: self.radio_ready,
             freq_hz: self.lora_cfg.frequency_hz,
+            bw_khz: self.lora_cfg.bandwidth_khz as u16,
+            cr_denom: self.lora_cfg.coding_rate_denom,
             sf: self.lora_cfg.spreading_factor,
             sync_word: self.lora_cfg.sync_word_16,
             tx_count: self.radio.tx_count(),
@@ -5262,8 +5275,9 @@ impl<
                                         .write(REGION_STORAGE_KEY, &[region_id_to_u8(prof.id)])
                                         .is_ok();
                                 if !persist_ok {
-                                    if !self.ble_only {
-                                        let _ = self.radio.configure(&self.lora_cfg);
+                                    if !self.ble_only && self.radio.configure(&self.lora_cfg).is_err() {
+                                        self.radio_ready = false;
+                                        self.display_dirty = true;
                                     }
                                     let _ = write!(reply_buf, "err region_persist_failed");
                                 } else {
@@ -6897,7 +6911,7 @@ impl<
         let mut w = ConsoleWriter(&mut self.console);
         let _ = write!(
             w,
-            "[KESTREL_JSON] {{\"type\":\"state\",\"board\":\"{}\",\"build\":\"{}\",\"flavour\":\"{}\",\"node_id\":\"{}\",\"role\":\"{}\",\"epoch\":{},\"kenc\":{},\"uptime_ms\":{},\"theme\":\"{}\",\"ui_page\":{},\"chat_filter\":\"{}\",\"radio\":{{\"ok\":{},\"silicon\":\"{}\",\"freq_hz\":{},\"sf\":{},\"bw_khz\":250,\"cr\":{},\"sync\":\"0x{:04x}\",\"tx_dbm\":{},\"tx_drive_dbm\":{},\"tx_out_tenths\":{},\"pa_gain_tenths\":{},\"tx_max_drive_dbm\":{},\"tx\":{},\"rx\":{},\"relay\":{},\"crc_err\":{},\"rssi\":{},\"snr10\":{},\"wd_base2\":{},\"wd_inst2\":{},\"wd_floor\":{},\"wd_pre\":{},\"wd_deaf_ms\":{}}},\"geotz\":{{\"has_coords\":{},\"lat_e5\":{},\"lon_e5\":{},\"offset_min\":{},\"utc\":\"{}\",\"dst\":{},\"manual\":{},\"hh\":{},\"mm\":{}}},\"ble\":{{\"connected\":{},\"tx\":{},\"rx\":{},\"peers\":[",
+            "[KESTREL_JSON] {{\"type\":\"state\",\"board\":\"{}\",\"build\":\"{}\",\"flavour\":\"{}\",\"node_id\":\"{}\",\"role\":\"{}\",\"epoch\":{},\"kenc\":{},\"uptime_ms\":{},\"theme\":\"{}\",\"ui_page\":{},\"chat_filter\":\"{}\",\"radio\":{{\"ok\":{},\"silicon\":\"{}\",\"freq_hz\":{},\"sf\":{},\"bw_khz\":{},\"cr\":{},\"sync\":\"0x{:04x}\",\"tx_dbm\":{},\"tx_drive_dbm\":{},\"tx_out_tenths\":{},\"pa_gain_tenths\":{},\"tx_max_drive_dbm\":{},\"tx\":{},\"rx\":{},\"relay\":{},\"crc_err\":{},\"rssi\":{},\"snr10\":{},\"wd_base2\":{},\"wd_inst2\":{},\"wd_floor\":{},\"wd_pre\":{},\"wd_deaf_ms\":{}}},\"geotz\":{{\"has_coords\":{},\"lat_e5\":{},\"lon_e5\":{},\"offset_min\":{},\"utc\":\"{}\",\"dst\":{},\"manual\":{},\"hh\":{},\"mm\":{}}},\"ble\":{{\"connected\":{},\"tx\":{},\"rx\":{},\"peers\":[",
             self.board_name,
             BUILD_COMMIT,
             BUILD_FLAVOUR,
@@ -6913,6 +6927,7 @@ impl<
             sil_str,
             self.lora_cfg.frequency_hz,
             self.lora_cfg.spreading_factor,
+            self.lora_cfg.bandwidth_khz as u32,
             self.lora_cfg.coding_rate_denom,
             self.lora_cfg.sync_word_16,
             self.lora_cfg.tx_power_dbm,

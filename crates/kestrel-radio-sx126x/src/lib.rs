@@ -1247,7 +1247,7 @@ mod tests {
 
     fn kestrel_us915_cfg() -> LoRaConfig {
         LoRaConfig {
-            frequency_hz: 906_875_000,
+            frequency_hz: 917_250_000,
             bandwidth_khz: 250.0,
             spreading_factor: 9,
             coding_rate_denom: 5,
@@ -1261,9 +1261,16 @@ mod tests {
     fn frequency_and_ldro_calculations_match_datasheet() {
         // 915.0 MHz: 915_000_000 * 2^25 / 32_000_000 = 959_447_040 = 0x3930_0000
         assert_eq!(frequency_hz_to_reg(915_000_000), 0x3930_0000);
-        // 906.875 MHz: 906_875_000 * 2^25 / 32_000_000 = 950_927_360 = 0x38AE_0000
-        assert_eq!(frequency_hz_to_reg(906_875_000), 0x38AE_0000);
-        assert_eq!(image_cal_band_edges(906_875_000), (0xE1, 0xE9));
+        // 902.750 MHz (Kestrel US915 ch 0 lower grid edge): 902_750_000 * 2^25 / 32_000_000 = 0x386C_0000
+        assert_eq!(frequency_hz_to_reg(902_750_000), 0x386C_0000);
+        // 917.250 MHz (Kestrel US915 default ch 29): 917_250_000 * 2^25 / 32_000_000 = 961_806_336 = 0x3954_0000
+        assert_eq!(frequency_hz_to_reg(917_250_000), 0x3954_0000);
+        // 927.250 MHz (Kestrel US915 ch 49 upper grid edge): 927_250_000 * 2^25 / 32_000_000 = 0x39F4_0000
+        assert_eq!(frequency_hz_to_reg(927_250_000), 0x39F4_0000);
+        assert_eq!(image_cal_band_edges(902_750_000), (0xE1, 0xE9));
+        assert_eq!(image_cal_band_edges(917_250_000), (0xE1, 0xE9));
+        assert_eq!(image_cal_band_edges(927_250_000), (0xE1, 0xE9));
+        assert_eq!(image_cal_band_edges(869_525_000), (0xD7, 0xDB));
         assert_eq!(image_cal_band_edges(868_100_000), (0xD7, 0xDB));
         assert!(!should_enable_ldro(9, 250.0));
         assert!(!should_enable_ldro(11, 250.0));
@@ -1283,10 +1290,10 @@ mod tests {
         assert!(log
             .iter()
             .any(|c| c.as_slice() == [CMD_WRITE_REGISTER, 0x07, 0x40, 0x54, 0x64]));
-        // Frequency 906.875 MHz -> 0x38AE0000
+        // Frequency 917.250 MHz -> 0x39540000
         assert!(log
             .iter()
-            .any(|c| c.as_slice() == [CMD_SET_RF_FREQUENCY, 0x38, 0xAE, 0x00, 0x00]));
+            .any(|c| c.as_slice() == [CMD_SET_RF_FREQUENCY, 0x39, 0x54, 0x00, 0x00]));
         // SX1262 PA config + 140mA OCP + TxClamp errata
         assert!(log
             .iter()

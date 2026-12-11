@@ -39,7 +39,7 @@ const state = {
   radio: {
     ok: false,
     silicon: "—",
-    freq_hz: 906875000,
+    freq_hz: 917250000,
     sf: 9,
     bw_khz: 250,
     cr: 5,
@@ -532,7 +532,7 @@ function startSimulator() {
       radio: {
         ok: true,
         silicon: "SX1262",
-        freq_hz: 906875000,
+        freq_hz: 917250000,
         sf: 9,
         bw_khz: 250,
         cr: 5,
@@ -594,7 +594,7 @@ function startSimulator() {
     for (let i = 0; i < 36; i++) {
       recordRssiPoint(-96.5 + (Math.random() - 0.5) * 2.2, -97.0);
     }
-    pushMessage({ kind: "group_rx", fam: 0, net: "KS", tier: 0, ble: false, hops: 0, rssi: -48, snr10: 118, from: "2BE4", text: "T-Deck online on 906.875 MHz SF9 — Noise_IK + Mode A active." });
+    pushMessage({ kind: "group_rx", fam: 0, net: "KS", tier: 0, ble: false, hops: 0, rssi: -48, snr10: 118, from: "2BE4", text: "T-Deck online on 917.250 MHz SF9 — Noise_IK + Mode A active." });
     pushMessage({ kind: "gw_rx", fam: 1, net: "LongFast", tier: 2, ble: true, hops: 1, rssi: -64, snr10: 75, from: "MT-W6J", text: "Checking in from Twin Peaks relay on Meshtastic LongFast." });
     pushMessage({ kind: "gw_rx", fam: 2, net: "bay-mesh", tier: 1, ble: true, hops: 1, rssi: -58, snr10: 92, from: "MC-KAI", text: "MeshCore room server synced — Ed25519 signature verified by gateway." });
     pushMessage({ kind: "dm_tx", fam: 0, net: "KS", tier: 0, ble: false, hops: 0, rssi: 0, ack: 2, from: "2BE4", text: "Confirmed SAS 418902 — pinning peer to KENC flash." });
