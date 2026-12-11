@@ -13,7 +13,7 @@ use core::fmt::{self, Write};
 use embassy_nrf::gpio::{Input, Output};
 use embassy_nrf::spim::Spim;
 use embassy_time::{Duration, Instant};
-use kestrel_bench_app::{DisplaySink, DisplayState, UiTheme};
+use kestrel_bench_app::{DisplaySink, DisplayState, SplashOutcome, UiTheme};
 use kestrel_geotz::format_utc_offset;
 
 #[cfg(not(feature = "techo-lite"))]
@@ -138,6 +138,13 @@ fn delay_spin_ms(ms: u64) {
 }
 
 /// SSD1681 monochrome E-Paper display sink (1 bit/px: `1` = white, `0` = black).
+#[cfg(not(feature = "techo-lite"))]
+const SPLASH_1BIT: &[u8] =
+    include_bytes!("../../../assets/brand/splash/splash_k-wing_t-echo_200x200_1bit.bin");
+#[cfg(feature = "techo-lite")]
+const SPLASH_1BIT: &[u8] =
+    include_bytes!("../../../assets/brand/splash/splash_k-wing_t-echo-lite_192x176_1bit.bin");
+
 pub struct Ssd1681Epaper<'d> {
     spi: Spim<'d>,
     cs: Output<'d>,
@@ -147,6 +154,8 @@ pub struct Ssd1681Epaper<'d> {
     fb: [u8; FB_BYTES],
     last_refresh: Option<Instant>,
     last_hash: u32,
+    last_sig_hash: u32,
+    last_pair_sas: Option<u32>,
     last_page_theme: u8,
     spi_errors: u32,
     last_refresh_ms: u32,
@@ -154,7 +163,10 @@ pub struct Ssd1681Epaper<'d> {
 }
 
 impl<'d> Ssd1681Epaper<'d> {
-    /// Hardware-reset and initialize the SSD1681 e-paper controller.
+    /// Hardware-reset and initialize the SSD1681 e-paper controller without starting a refresh.
+    ///
+    /// Splash decision is deferred to the engine's first render once boot fault and radio state
+    /// are known so fault boots never display the logo and startup never blocks on e-paper.
     pub fn init(
         spi: Spim<'d>,
         cs: Output<'d>,
@@ -171,6 +183,8 @@ impl<'d> Ssd1681Epaper<'d> {
             fb: [0xFFu8; FB_BYTES],
             last_refresh: None,
             last_hash: 0,
+            last_sig_hash: 0,
+            last_pair_sas: None,
             last_page_theme: 0xFF,
             spi_errors: 0,
             last_refresh_ms: 0,
@@ -178,6 +192,13 @@ impl<'d> Ssd1681Epaper<'d> {
         };
         epd.reset_and_configure();
         epd
+    }
+
+    fn load_brand_splash_fb(&mut self) {
+        // Asset is 1 = ink (black); framebuffer is 1 = white, 0 = black.
+        for (dst, &src) in self.fb.iter_mut().zip(SPLASH_1BIT.iter()) {
+            *dst = !src;
+        }
     }
 
     fn wait_idle(&self, timeout_ms: u64) -> u32 {
@@ -412,21 +433,65 @@ impl<'d> Ssd1681Epaper<'d> {
 }
 
 impl DisplaySink for Ssd1681Epaper<'_> {
-    fn render(&mut self, s: &DisplayState) {
+    fn render_boot_splash(&mut self) -> SplashOutcome {
+        if self.busy.is_high() {
+            return SplashOutcome::Busy;
+        }
+        self.load_brand_splash_fb();
+        if self.flush_panel() {
+            SplashOutcome::Shown
+        } else {
+            SplashOutcome::Busy
+        }
+    }
+
+    fn is_refreshing(&mut self) -> bool {
+        self.busy.is_high()
+    }
+
+    fn render(&mut self, s: &DisplayState) -> bool {
+        let page_theme = (s.ui_page & 0x0F)
+            | if s.theme == UiTheme::Light {
+                0x80
+            } else {
+                0x00
+            };
+        let sig_hash = kestrel_bench_app::epaper_significant_hash(s);
+        let user_switched = page_theme != self.last_page_theme;
+
+        // Avoid rasterizing the framebuffer when nothing significant changed (bare TX/RX/RLY
+        // counter increments catch up at the next real event) or while BUSY / in cooldown.
+        if self.last_refresh.is_some() && sig_hash == self.last_sig_hash && !user_switched {
+            return true;
+        }
+        let pairing_changed = s.pending_pairing && s.pair_sas != self.last_pair_sas;
+        let should_flush = match self.last_refresh {
+            None => true,
+            Some(_) if user_switched || pairing_changed => true,
+            Some(prev) => prev.elapsed() >= Duration::from_millis(15_000),
+        };
+        if !should_flush || self.busy.is_high() {
+            return false;
+        }
+
         // Default e-paper readability: Light = black ink on white paper; Dark = inverted.
         let bg_w = s.theme == UiTheme::Light;
         let fg_w = !bg_w;
 
         self.clear_fb(bg_w);
 
-        // High-contrast inverted header banner (top 26 px) with bold scale-2 title
+        // High-contrast inverted header banner (top 26 px) with bold scale-2 title.
+        // Security: pending companion pairing SAS MUST ALWAYS take precedence over fault banners
+        // so the user can never approve a companion bond blindly on a radio-faulted or faulted board.
         self.fill_rect(0, 0, WIDTH, 26, fg_w);
-        if let Some(fault) = s.fault_reason {
-            self.draw_text(4, 9, 1, fault, bg_w, fg_w);
-        } else if s.pending_pairing {
+        if s.pending_pairing {
             let mut pl = LineBuf::<22>::new();
             let _ = write!(pl, "PAIR {:06} BTN=OK", s.pair_sas.unwrap_or(0));
             self.draw_text(4, 9, 1, pl.as_str(), bg_w, fg_w);
+        } else if let Some(fault) = s.fault_reason {
+            self.draw_text(4, 9, 1, fault, bg_w, fg_w);
+        } else if !s.radio_ok {
+            self.draw_text(4, 9, 1, "RADIO FAULT", bg_w, fg_w);
         } else if s.region_code == "RX-ONLY" {
             self.draw_text(
                 4,
@@ -671,23 +736,25 @@ impl DisplaySink for Ssd1681Epaper<'_> {
         );
 
         let hash = self.fb_fnv1a();
-        let page_theme = (s.ui_page & 0x0F)
-            | if s.theme == UiTheme::Light {
-                0x80
-            } else {
-                0x00
-            };
-        let user_switched = page_theme != self.last_page_theme;
-        let should_flush = match self.last_refresh {
-            None => true,
-            Some(_) if user_switched => true,
-            Some(prev) => hash != self.last_hash && prev.elapsed() >= Duration::from_millis(15_000),
-        };
-        if should_flush && self.flush_panel() {
+        if self.flush_panel() {
             self.last_hash = hash;
+            self.last_sig_hash = sig_hash;
+            self.last_pair_sas = if s.pending_pairing { s.pair_sas } else { None };
             self.last_page_theme = page_theme;
             self.last_refresh = Some(Instant::now());
+            true
+        } else {
+            // SSD1681 BUSY is high; engine keeps `display_dirty` and retries until accepted.
+            false
         }
+    }
+
+    fn visible_pair_sas(&mut self) -> Option<Option<u32>> {
+        Some(if self.busy.is_high() {
+            None
+        } else {
+            self.last_pair_sas
+        })
     }
 
     fn dump_diagnostics(&mut self, include_fb: bool, emit: &mut dyn FnMut(&str)) {

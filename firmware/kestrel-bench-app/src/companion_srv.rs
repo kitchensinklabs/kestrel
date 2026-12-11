@@ -106,12 +106,12 @@ impl CompanionServer {
         }
     }
 
-    /// Explicitly clear the bonded companion client static key (requires local action).
+    /// Explicitly clear the bonded companion client static key and drop any live session
+    /// so the board returns to an idle unpaired state ready for a fresh `Noise_XX` pairing.
     pub fn unpair_bonded_client(&mut self) {
         self.bonded_client = None;
-        if let Some(sess) = self.session.as_mut() {
-            sess.set_authorized(false);
-        }
+        self.session = None;
+        self.pending = None;
     }
 
     /// Approve the active `Noise_XX` session ONLY via a local physical on-device gesture
@@ -159,6 +159,12 @@ impl CompanionServer {
         let (op, arg) = split_first(rest);
         match op {
             "XX1" => {
+                // Refuse to replace an awaiting unapproved pairing session so a rogue host
+                // cannot swap the SAS code underneath the user's button press or spam e-paper
+                // refreshes (`KA-30`, PR #8 `pd2`/`pd3`).
+                if self.has_pending_unauth() {
+                    return CompanionReply::Error("pairing_pending");
+                }
                 // Start a fresh Noise_XX responder handshake.
                 self.session = None;
                 self.pending = None;

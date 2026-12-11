@@ -587,7 +587,7 @@ fn main() -> ! {
     } else {
         display::Rm69a10Display::disabled()
     };
-    *app.display_mut() = am_display;
+    app.attach_display(am_display);
     app.set_brightness_pct(100);
     app.poll();
 

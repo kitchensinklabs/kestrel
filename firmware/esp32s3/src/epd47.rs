@@ -23,7 +23,7 @@ use esp_hal::gpio::Output;
 use esp_hal::i2c::master::I2c;
 use esp_hal::lcd_cam::lcd::i8080::{Command, I8080};
 use esp_hal::Blocking;
-use kestrel_bench_app::{DisplaySink, DisplayState, UiTheme};
+use kestrel_bench_app::{DisplaySink, DisplayState, SplashOutcome, UiTheme};
 use kestrel_geotz::format_utc_offset;
 use static_cell::StaticCell;
 
@@ -172,6 +172,9 @@ pub struct Ed047Epaper<'d> {
     fb: &'static mut [u8; FB_BYTES],
     last_refresh: Option<Instant>,
     last_hash: u32,
+    last_sig_hash: u32,
+    last_pair_sas: Option<u32>,
+    last_page_theme: u8,
     tps_rev: u8,
     last_pg: u8,
     pca_pg: bool,
@@ -212,6 +215,8 @@ impl<'d> Ed047Epaper<'d> {
         };
         let _ = i2c.write(PCA9535_ADDR, &[0x03, 0x00]);
 
+        // Never block startup on a panel refresh; the engine triggers the K-wing boot splash on
+        // the first healthy render once storage, identity, and radio state are known.
         Self {
             i2c,
             i8080: Some(i8080),
@@ -223,6 +228,9 @@ impl<'d> Ed047Epaper<'d> {
             fb: EPD_FB.init([0xFFu8; FB_BYTES]),
             last_refresh: None,
             last_hash: 0,
+            last_sig_hash: 0,
+            last_pair_sas: None,
+            last_page_theme: 0xFF,
             tps_rev,
             last_pg: 0,
             pca_pg: false,
@@ -550,21 +558,55 @@ impl<'d> Ed047Epaper<'d> {
 }
 
 impl DisplaySink for Ed047Epaper<'_> {
-    fn render(&mut self, s: &DisplayState) {
+    fn render_boot_splash(&mut self) -> SplashOutcome {
+        // ED047TC1 parallel HV bit-banged refresh cannot safely yield mid-waveform while ±22V
+        // rails are energized. To honor the never-blocking boot ruling without adding an extra
+        // ~1.7 s boot stall on T5-S3 Pro, skip the boot splash and draw the live dashboard first.
+        SplashOutcome::Unsupported
+    }
+
+    fn render(&mut self, s: &DisplayState) -> bool {
+        let page_theme = (s.ui_page & 0x0F)
+            | if s.theme == UiTheme::Light {
+                0x80
+            } else {
+                0x00
+            };
+        let sig_hash = kestrel_bench_app::epaper_significant_hash(s);
+        let user_switched = page_theme != self.last_page_theme;
+
+        if self.last_refresh.is_some() && sig_hash == self.last_sig_hash && !user_switched {
+            return true;
+        }
+        let pairing_changed = s.pending_pairing && s.pair_sas != self.last_pair_sas;
+        let should_flush = match self.last_refresh {
+            None => true,
+            Some(_) if pairing_changed => true,
+            Some(prev) if user_switched => prev.elapsed() >= Duration::from_millis(2_500),
+            Some(prev) => prev.elapsed() >= Duration::from_millis(6_000),
+        };
+        if !should_flush {
+            return false;
+        }
+
         // E-Paper readability: Light = black ink on bright paper-white; Dark = inverted.
         let bg_w = s.theme == UiTheme::Light;
         let fg_w = !bg_w;
 
         self.clear_fb(bg_w);
 
-        // Top Header Banner (height 34 logical px = 68 physical px)
+        // Top Header Banner (height 34 logical px = 68 physical px).
+        // Security: pending companion pairing SAS MUST ALWAYS take precedence over fault banners
+        // so the user can never approve a companion bond blindly on a radio-faulted or faulted board.
         self.fill_rect(0, 0, LOGICAL_W, 34, fg_w);
-        if let Some(fault) = s.fault_reason {
-            self.draw_text(8, 10, 2, fault, bg_w, fg_w);
-        } else if s.pending_pairing {
+        if s.pending_pairing {
             let mut pl = LineBuf::<26>::new();
             let _ = write!(pl, "PAIR {:06} BOOT=OK", s.pair_sas.unwrap_or(0));
             self.draw_text(8, 10, 2, pl.as_str(), bg_w, fg_w);
+        } else if let Some(fault) = s.fault_reason {
+            self.draw_text(8, 10, 2, fault, bg_w, fg_w);
+        } else if !s.radio_ok {
+            self.draw_text(8, 10, 2, "RADIO FAULT", bg_w, fg_w);
         } else if s.region_code == "RX-ONLY" {
             self.draw_text(
                 8,
@@ -857,16 +899,21 @@ impl DisplaySink for Ed047Epaper<'_> {
             fg_w,
         );
 
-        let hash = self.fb_fnv1a();
-        let should_flush = match self.last_refresh {
-            None => true,
-            Some(prev) => hash != self.last_hash && prev.elapsed() >= Duration::from_millis(6_000),
-        };
-        if should_flush {
-            self.last_hash = hash;
-            self.last_refresh = Some(Instant::now());
-            self.flush_panel();
-        }
+        self.last_hash = self.fb_fnv1a();
+        self.last_sig_hash = sig_hash;
+        self.last_page_theme = page_theme;
+        self.flush_panel();
+        self.last_pair_sas = if s.pending_pairing { s.pair_sas } else { None };
+        self.last_refresh = Some(Instant::now());
+        true
+    }
+
+    fn visible_pair_sas(&mut self) -> Option<Option<u32>> {
+        Some(if self.i8080.is_some() {
+            self.last_pair_sas
+        } else {
+            None
+        })
     }
 
     fn dump_diagnostics(&mut self, include_fb: bool, emit: &mut dyn FnMut(&str)) {
