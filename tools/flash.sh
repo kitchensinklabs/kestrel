@@ -218,7 +218,7 @@ case "$BOARD" in
       exit 0
     fi
     if [[ -z "$PORT" ]]; then
-      echo "[flash.sh] Put ${BOARD} into Serial DFU (send 'dfu_serial' over USB-CDC, or double-tap Reset and unmount/eject TECHOBOOT first) and pass --port /dev/ttyACM* (or use --uf2)." >&2
+      echo "[flash.sh] Put ${BOARD} into Serial DFU (send 'dfu_serial' over USB-CDC) and pass --port /dev/ttyACM*, or double-tap Reset and use --uf2 / tools/nrf52_dfu.py --flash-uf2." >&2
       exit 1
     fi
     python3 "${ROOT_DIR}/tools/nrf52_dfu.py" --port "$PORT" "$BIN"

@@ -2331,9 +2331,10 @@ impl<
     }
 
     /// Minimum interval between periodic GPS-driven `ui_prefs.bin` flash commits (`KC-111`):
-    /// 6 hours -> at most 4 GPS-driven writes per 24 hours even in a fast-moving vehicle or
-    /// across a timezone cell boundary, keeping GPS persistence well inside RFC-0005 §4.5's
-    /// 11 commits/day ordinary flash wear budget.
+    /// 6 hours -> at most 4 GPS-driven writes per 24 hours within one continuous uptime (the
+    /// timestamp lives in RAM so a reboot re-arms it, and these writes are currently on top of
+    /// RFC-0005 §4.5's 11 commits/day ordinary wear budget; cross-reboot capping and budget
+    /// accounting remain a tracked `KC-111` follow-up).
     const GPS_UI_PREFS_MIN_SAVE_INTERVAL_MS: u64 = 6 * 3600 * 1000;
 
     /// Update node coordinates and optional UTC Unix timestamp from an explicit operator or
@@ -2364,7 +2365,8 @@ impl<
     ///   antimeridian) from the last persisted fix.
     ///
     /// Stationary same-region fixes therefore trigger zero flash writes (including across winter
-    /// and DST reboots), and moving/jitter/boundary cases are capped at <= 4 writes/day.
+    /// and DST reboots), and moving/jitter/boundary cases are capped at <= 4 writes per 24 h
+    /// within one continuous uptime (on top of the ordinary daily budget).
     pub fn set_gps_location_and_utc(&mut self, lat: f64, lon: f64, utc_unix_secs: Option<i64>) {
         let now = self.clock.now_ms();
         if let Some(utc) = utc_unix_secs {

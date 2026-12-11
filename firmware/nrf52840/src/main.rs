@@ -559,9 +559,9 @@ async fn flush_kenc_and_reset(
     dfu_magic: Option<u8>,
 ) -> ! {
     // KC-122: Wait up to 1500 ms for queued (`KENC_DIRTY_MASK`) and currently in-flight
-    // (`KENC_FLUSH_BUSY`) MPSL timeslot KENC flash writes to finish before resetting (ample
-    // headroom for two 8 KiB slots under MPSL radio load; note a new flush started during the
-    // final 120 ms banner delay is still possible).
+    // (`KENC_FLUSH_BUSY`) MPSL timeslot KENC flash writes to finish before resetting (nominal
+    // idle-radio need is ~660–870 ms for 2–3 slot flushes; behavior under heavy radio load is
+    // unmeasured, and a new flush started during the final 120 ms banner delay is still possible).
     let mut flushed_clean = false;
     for _ in 0..75 {
         if KENC_DIRTY_MASK.load(Ordering::Acquire) == 0 && !KENC_FLUSH_BUSY.load(Ordering::Acquire)
@@ -571,17 +571,19 @@ async fn flush_kenc_and_reset(
         }
         Timer::after(Duration::from_millis(20)).await;
     }
-    if !flushed_clean {
-        let _ = cdc
-            .write_packet(b"\r\n[KESTREL WARN] KENC flush wait timed out before reset\r\n")
-            .await;
-    }
-    let banner: &[u8] = if dfu_magic.is_some() {
-        b"\r\n[KESTREL DFU] entering nRF52840 bootloader...\r\n"
-    } else {
-        b"\r\n[KESTREL REBOOT] resetting nRF52840...\r\n"
+    // Single short <= 64-byte packet with a bounded 50 ms timeout so a closed host USB-CDC port
+    // (such as after 1200-baud touch) can never stall `SCB::sys_reset()`.
+    let banner: &[u8] = match (dfu_magic.is_some(), flushed_clean) {
+        (true, true) => b"\r\n[KESTREL DFU] entering nRF52840 bootloader...\r\n",
+        (true, false) => b"\r\n[KESTREL DFU] flush timeout; entering bootloader...\r\n",
+        (false, true) => b"\r\n[KESTREL REBOOT] resetting nRF52840...\r\n",
+        (false, false) => b"\r\n[KESTREL REBOOT] flush timeout; resetting...\r\n",
     };
-    let _ = cdc.write_packet(banner).await;
+    let _ = embassy_futures::select::select(
+        cdc.write_packet(banner),
+        Timer::after(Duration::from_millis(50)),
+    )
+    .await;
     Timer::after(Duration::from_millis(120)).await;
     pac::POWER
         .gpregret()
@@ -892,9 +894,9 @@ async fn flush_page_with_verify(
 #[embassy_executor::task]
 async fn kenc_flash_flush_task(mut flash: MpslFlash<'static>, mut flash_gens: [Option<u64>; 2]) {
     // KC-63 / KC-113: Snapshot and flush at most ONE logical slot per pass from `KENC_MIRROR`,
-    // choosing the slot with the lower generation last verified *on physical flash* (skipping any
-    // dirty slot whose RAM generation already matches flash) so the physical slot holding the
-    // highest durable generation remains untouched throughout every erase/program cycle.
+    // choosing the slot with the lower generation last verified *on physical flash* so the
+    // physical slot holding the highest durable generation remains untouched throughout every
+    // erase/program cycle.
     static STAGE_SLOT: StaticCell<[u8; MAX_SLOT_SIZE]> = StaticCell::new();
     static VERIFY: StaticCell<[u8; SECTOR_SIZE]> = StaticCell::new();
     let stage = STAGE_SLOT.init([0xFFu8; MAX_SLOT_SIZE]);
@@ -932,24 +934,17 @@ async fn kenc_flash_flush_task(mut flash: MpslFlash<'static>, mut flash_gens: [O
                         KENC_DIRTY_MASK.fetch_and(!DIRTY_SLOT_DEK, Ordering::AcqRel);
                         return FlushWork::Dek;
                     }
-                    let mirror_gens = [
-                        slot_header_generation(&mirror[0..16]),
-                        slot_header_generation(&mirror[MAX_SLOT_SIZE..MAX_SLOT_SIZE + 16]),
-                    ];
-                    let (skip_mask, chosen) = next_slot_to_flush(mask, flash_gens, mirror_gens);
-                    if skip_mask != 0 {
-                        KENC_DIRTY_MASK.fetch_and(!skip_mask, Ordering::AcqRel);
-                    }
-                    if let Some(slot_idx) = chosen {
+                    if let Some(slot_idx) = next_slot_to_flush(mask, flash_gens) {
                         let bit = if slot_idx == 0 {
                             DIRTY_SLOT_A
                         } else {
                             DIRTY_SLOT_B
                         };
                         let slot_off = slot_idx * MAX_SLOT_SIZE;
+                        let staged_gen = slot_header_generation(&mirror[slot_off..slot_off + 16]);
                         stage.copy_from_slice(&mirror[slot_off..slot_off + MAX_SLOT_SIZE]);
                         KENC_DIRTY_MASK.fetch_and(!bit, Ordering::AcqRel);
-                        FlushWork::Slot(slot_idx, mirror_gens[slot_idx])
+                        FlushWork::Slot(slot_idx, staged_gen)
                     } else {
                         FlushWork::None
                     }
@@ -962,6 +957,9 @@ async fn kenc_flash_flush_task(mut flash: MpslFlash<'static>, mut flash_gens: [O
                         let addr = KENC_BASE_OFFSET + off as u32;
                         if !flush_page_with_verify(&mut flash, addr, page_buf, verify).await {
                             KENC_FLUSH_FAULT.store(true, Ordering::Release);
+                            console_log(
+                                "[KESTREL ERR] KENC DEK flush fault latched — halting further writes\r\n",
+                            );
                             break;
                         }
                     }
@@ -982,6 +980,9 @@ async fn kenc_flash_flush_task(mut flash: MpslFlash<'static>, mut flash_gens: [O
                             // slot on flash is never erased during a systemic NVMC/timeslot fault.
                             flash_gens[slot_idx] = None;
                             KENC_FLUSH_FAULT.store(true, Ordering::Release);
+                            console_log(
+                                "[KESTREL ERR] KENC slot flush fault latched — halting further writes\r\n",
+                            );
                             break;
                         }
                     }

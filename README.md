@@ -139,8 +139,8 @@ cargo run -p kestrel-cli -- ports
 ./tools/flash.sh p4
 
 # nRF52840 boards: enter serial-only DFU via `dfu_serial` over USB-CDC (preferred on Linux
-# desktops to avoid UF2 automount interference; if no app is running, double-tap Reset and
-# unmount/eject TECHOBOOT first, or use --uf2 below):
+# desktops to avoid UF2 automount interference; if no app is running and TECHOBOOT is mounted,
+# flash via --uf2 / --flash-uf2 instead):
 ./tools/flash.sh techo --port /dev/ttyACM0
 ./tools/flash.sh techo-lite --port /dev/ttyACM0
 ./tools/flash.sh dongle --port /dev/ttyACM0

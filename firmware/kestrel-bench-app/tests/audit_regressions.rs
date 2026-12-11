@@ -2748,13 +2748,7 @@ fn kc113_flash_verified_flush_model_zero_rollback_across_odd_and_even_bursts() {
             if st.fault || st.dirty == 0 {
                 return false;
             }
-            let mirror_gens = [
-                slot_header_generation(&st.mirror[0..16]),
-                slot_header_generation(&st.mirror[MAX_SLOT_SIZE..MAX_SLOT_SIZE + 16]),
-            ];
-            let (skip_mask, chosen) = next_slot_to_flush(st.dirty, st.flash_gens, mirror_gens);
-            st.dirty &= !skip_mask;
-            let Some(idx) = chosen else {
+            let Some(idx) = next_slot_to_flush(st.dirty, st.flash_gens) else {
                 return false;
             };
             let bit = if idx == 0 {
@@ -2764,7 +2758,8 @@ fn kc113_flash_verified_flush_model_zero_rollback_across_odd_and_even_bursts() {
             };
             st.dirty &= !bit;
             let off = idx * MAX_SLOT_SIZE;
-            (idx, st.mirror[off..off + MAX_SLOT_SIZE].to_vec(), mirror_gens[idx])
+            let staged_gen = slot_header_generation(&st.mirror[off..off + 16]);
+            (idx, st.mirror[off..off + MAX_SLOT_SIZE].to_vec(), staged_gen)
         };
 
         let off = slot_idx * MAX_SLOT_SIZE;
@@ -2894,18 +2889,7 @@ fn kc113_flash_verified_flush_model_zero_rollback_across_odd_and_even_bursts() {
         assert_eq!(durable, st.generation());
     }
 
-    // 3. Skip-identical check: marking a slot dirty whose mirror gen already equals flash_gens
-    //    clears its dirty bit with ZERO physical erases.
-    {
-        let (state, _st, mut durable) = setup_store(false);
-        let erases_before = state.borrow().phys_erases;
-        state.borrow_mut().dirty = FLUSH_DIRTY_A | FLUSH_DIRTY_B;
-        assert!(!flush_one_slot_checked(&state, &mut durable, false));
-        assert_eq!(state.borrow().dirty, 0);
-        assert_eq!(state.borrow().phys_erases, erases_before);
-    }
-
-    // 4. Systemic flush fault stops immediately after Slot 1 fails without erasing Slot 2,
+    // 3. Systemic flush fault stops immediately after Slot 1 fails without erasing Slot 2,
     //    leaving the intact durable generation openable after reboot.
     {
         let (state, mut st, mut durable) = setup_store(false);

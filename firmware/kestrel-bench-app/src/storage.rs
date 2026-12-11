@@ -47,37 +47,17 @@ pub const FLUSH_DIRTY_B: u8 = 1 << 1;
 /// Choose at most one A/B mirror slot to flush next based on the generations last verified
 /// **on physical flash** (`KC-113`).
 ///
-/// Returns `(skip_mask, chosen_slot)`:
-/// - `skip_mask` lists any dirty slot whose RAM mirror already holds a valid header with the
-///   exact generation already verified on physical flash (so its dirty bit can be cleared without
-///   erasing/rewriting identical flash contents).
-/// - `chosen_slot` is `Some(0)` for Slot A or `Some(1)` for Slot B when at least one dirty slot
-///   differs from flash. When both slots are dirty and differ from flash, picks the slot holding
-///   the **lower** generation on physical flash (`None < Some(_)`) so the physical slot holding
-///   the highest durable generation on flash remains untouched throughout this erase/program pass.
-///   Callers MUST flush only that single slot, update `flash_gens[slot]` after verification, and
-///   re-evaluate on the next pass.
+/// Returns `Some(0)` for Slot A or `Some(1)` for Slot B when at least one dirty slot is pending.
+/// When both slots are dirty, picks the slot holding the **lower** generation on physical flash
+/// (`None < Some(_)`) so the physical slot holding the highest durable generation on flash
+/// remains untouched throughout this erase/program pass. Callers MUST flush only that single
+/// slot, update `flash_gens[slot]` after verification, and re-evaluate on the next pass.
 #[must_use]
-pub fn next_slot_to_flush(
-    dirty_mask: u8,
-    flash_gens: [Option<u64>; 2],
-    mirror_gens: [Option<u64>; 2],
-) -> (u8, Option<usize>) {
-    let mut skip_mask = 0u8;
-    if (dirty_mask & FLUSH_DIRTY_A) != 0
-        && mirror_gens[0].is_some()
-        && mirror_gens[0] == flash_gens[0]
-    {
-        skip_mask |= FLUSH_DIRTY_A;
-    }
-    if (dirty_mask & FLUSH_DIRTY_B) != 0
-        && mirror_gens[1].is_some()
-        && mirror_gens[1] == flash_gens[1]
-    {
-        skip_mask |= FLUSH_DIRTY_B;
-    }
-    let rem = (dirty_mask & (FLUSH_DIRTY_A | FLUSH_DIRTY_B)) & !skip_mask;
-    let chosen = match ((rem & FLUSH_DIRTY_A) != 0, (rem & FLUSH_DIRTY_B) != 0) {
+pub fn next_slot_to_flush(dirty_mask: u8, flash_gens: [Option<u64>; 2]) -> Option<usize> {
+    match (
+        (dirty_mask & FLUSH_DIRTY_A) != 0,
+        (dirty_mask & FLUSH_DIRTY_B) != 0,
+    ) {
         (false, false) => None,
         (true, false) => Some(0),
         (false, true) => Some(1),
@@ -93,8 +73,7 @@ pub fn next_slot_to_flush(
                 Some(0)
             }
         }
-    };
-    (skip_mask, chosen)
+    }
 }
 
 const DEK_MAGIC: [u8; 4] = *b"KDEK";

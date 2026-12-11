@@ -50,7 +50,8 @@ SERIAL_RECOVERY_HINT = (
     "On a STOP/write timeout the board may still have activated the image — check for the "
     "application banner over USB-CDC first. If the bootloader stays mid-transfer, a first re-run "
     "is expected to fail and restart the bootloader; a second re-run then flashes cleanly. "
-    "On Linux desktops, enter Serial DFU with `dfu_serial` (or unmount/eject the UF2 drive first)."
+    "On Linux desktops, enter Serial DFU with `dfu_serial` (or flash via `--flash-uf2` when "
+    "the UF2 drive is mounted)."
 )
 
 
@@ -388,7 +389,15 @@ def elf_to_bin(elf_path: str) -> bytes:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="nRF52840 Adafruit Serial DFU flasher & UF2 generator")
+    ap = argparse.ArgumentParser(
+        description="nRF52840 Adafruit Serial DFU flasher & UF2 generator",
+        epilog=(
+            "Exit codes: 0 = completed cleanly (verify application boot over USB-CDC); "
+            "1 = error; 2 = invalid CLI arguments; 3 = --flash-uf2 post-write fsync returned "
+            "EIO/ENXIO/ENODEV (UNCONFIRMED: bootloader may have auto-rebooted or copy was cut "
+            "short — verify application boot over USB-CDC)."
+        ),
+    )
     ap.add_argument("input", help="Input ELF or .bin firmware file")
     ap.add_argument("--port", help="Serial DFU port (e.g. /dev/ttyACM3)")
     ap.add_argument("--baud", type=int, default=115200)
