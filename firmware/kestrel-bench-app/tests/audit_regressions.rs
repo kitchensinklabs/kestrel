@@ -2902,3 +2902,130 @@ fn kc113_flash_verified_flush_model_zero_rollback_across_odd_and_even_bursts() {
         assert_eq!(crash_open_gen(&state.borrow().phys), durable);
     }
 }
+
+/// Verify end-to-end dual-transport LoRa <-> BLE piconet cross-connect:
+/// 1. T-Deck local `send_group_text` (keyboard/UI path) mirrors onto BLE so T-Dongle-S3
+///    (BLE-only, no LoRa radio) receives it AND LoRa-only Station G2 receives it.
+/// 2. T-Dongle-S3 (`ble_only`) `send_group_text` flows over BLE -> T-Deck -> LoRa relay
+///    -> LoRa-only Station G2, with zero duplicate deliveries or bounce-back loops.
+/// 3. LoRa-only Station G2 `send_group_text` flows LoRa -> T-Deck (`LORA_TO_BLE`) ->
+///    T-Dongle-S3 (`KS-TDONG`), and dual-attached peers deduplicate cleanly.
+#[cfg(feature = "insecure-bench-group")]
+#[test]
+fn ble_piconet_dual_transport_and_lora_bridge_end_to_end() {
+    use kestrel_core::piconet::{PiconetInfoRecord, KS_BLE_PROTO_VERSION, ROLE_FLAG_HANDHELD};
+
+    let mut tdeck = rig("T-DECK", NodeRole::Client);
+    let mut tdongle = rig("T-DONGLE", NodeRole::Client);
+    let mut stg2 = rig("STATION-G2", NodeRole::RouterBackbone);
+
+    tdongle.app.set_ble_only_mode();
+    tdongle.app.set_ble_hub_mode(true);
+
+    let info_tdeck = PiconetInfoRecord {
+        proto_ver: KS_BLE_PROTO_VERSION,
+        node_id: tdeck.app.node_id(),
+        role_flags: ROLE_FLAG_HANDHELD,
+        gw_family_mask: 0,
+        max_frame_len: 255,
+    };
+    let info_tdongle = PiconetInfoRecord {
+        proto_ver: KS_BLE_PROTO_VERSION,
+        node_id: tdongle.app.node_id(),
+        role_flags: ROLE_FLAG_HANDHELD,
+        gw_family_mask: 0,
+        max_frame_len: 255,
+    };
+    tdeck.app.set_ble_peer_connected(0, info_tdongle, -60);
+    tdongle.app.set_ble_peer_connected(0, info_tdeck, -45);
+
+    let step_mesh = |tdeck: &mut Rig, tdongle: &mut Rig, stg2: &mut Rig, ticks: usize| {
+        let mut ble_buf = [0u8; 255];
+        for _ in 0..ticks {
+            tdeck.sh.now.set(tdeck.sh.now.get() + 200);
+            tdongle.sh.now.set(tdongle.sh.now.get() + 200);
+            stg2.sh.now.set(stg2.sh.now.get() + 200);
+            tdeck.app.poll();
+            tdongle.app.poll();
+            stg2.app.poll();
+            // LoRa medium between tdeck <-> stg2 (tdongle has NO LoRa radio)
+            for f in tdeck.take_tx() {
+                stg2.rf_rx(&f);
+            }
+            for f in stg2.take_tx() {
+                tdeck.rf_rx(&f);
+            }
+            // BLE piconet link between tdeck (slot 0) <-> tdongle (slot 0)
+            while let Some((n, _)) = tdeck.app.pop_ble_tx_frame_with_origin(&mut ble_buf) {
+                tdongle.app.on_ble_rx_frame(0, &ble_buf[..n], -45);
+            }
+            while let Some((n, _)) = tdongle.app.pop_ble_tx_frame_with_origin(&mut ble_buf) {
+                tdeck.app.on_ble_rx_frame(0, &ble_buf[..n], -60);
+            }
+        }
+    };
+
+    // Exchange beacons so all 3 nodes discover keys across LoRa + BLE.
+    tdeck.app.trigger_beacon();
+    tdongle.app.trigger_beacon();
+    stg2.app.trigger_beacon();
+    step_mesh(&mut tdeck, &mut tdongle, &mut stg2, 20);
+
+    // 1. T-Deck keyboard/normal group send -> reaches BOTH T-Dongle-S3 (BLE) & Station G2 (LoRa)
+    tdongle.clear_out();
+    stg2.clear_out();
+    tdeck.app.send_group_text("HELLO-FROM-TDECK");
+    step_mesh(&mut tdeck, &mut tdongle, &mut stg2, 15);
+    assert_eq!(
+        tdongle.out().matches("HELLO-FROM-TDECK").count(),
+        2, // 1 human [KESTREL GROUP_RX] + 1 [KESTREL_JSON] event (zero duplicate deliveries)
+        "T-Dongle-S3 must receive T-Deck normal group send over BLE once, got:\n{}",
+        tdongle.out()
+    );
+    assert!(
+        stg2.out().contains("HELLO-FROM-TDECK"),
+        "Station G2 must receive T-Deck group send over LoRa, got:\n{}",
+        stg2.out()
+    );
+
+    // 2. T-Dongle-S3 (BLE-only) normal group send -> T-Deck (BLE) -> Station G2 (LoRa relay!)
+    tdeck.clear_out();
+    stg2.clear_out();
+    tdongle.clear_out();
+    tdongle.app.send_group_text("HELLO-FROM-TDONGLE");
+    step_mesh(&mut tdeck, &mut tdongle, &mut stg2, 20);
+    assert_eq!(
+        tdeck.out().matches("HELLO-FROM-TDONGLE").count(),
+        2,
+        "T-Deck must receive T-Dongle-S3 group send over BLE once, got:\n{}",
+        tdeck.out()
+    );
+    assert!(
+        stg2.out().contains("HELLO-FROM-TDONGLE"),
+        "LoRa-only Station G2 must receive T-Dongle-S3 group send relayed via T-Deck, got:\n{}",
+        stg2.out()
+    );
+    assert!(
+        !tdongle.out().contains("[KESTREL GROUP_RX]"),
+        "T-Dongle-S3 must not loop its own message back as GROUP_RX, got:\n{}",
+        tdongle.out()
+    );
+
+    // 3. LoRa-only Station G2 normal group send -> T-Deck (LoRa) -> T-Dongle-S3 (LORA_TO_BLE!)
+    tdeck.clear_out();
+    tdongle.clear_out();
+    stg2.app.send_group_text("HELLO-FROM-STG2");
+    step_mesh(&mut tdeck, &mut tdongle, &mut stg2, 20);
+    assert_eq!(
+        tdeck.out().matches("HELLO-FROM-STG2").count(),
+        2,
+        "T-Deck must receive Station G2 once, got:\n{}",
+        tdeck.out()
+    );
+    assert_eq!(
+        tdongle.out().matches("HELLO-FROM-STG2").count(),
+        2,
+        "BLE-only T-Dongle-S3 must receive LoRa-only Station G2 via LORA_TO_BLE once, got:\n{}",
+        tdongle.out()
+    );
+}

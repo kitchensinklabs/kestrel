@@ -3129,6 +3129,13 @@ impl<
                             len,
                             self.radio.tx_count()
                         );
+                        // Mirror locally-originated encrypted frames onto connected BLE piconet
+                        // peers (`RFC-0006 §2`) so keyboard/touchscreen/CLI sends on LoRa+BLE
+                        // boards (e.g. T-Deck, T-Display-P4) directly reach radio-less BLE peers
+                        // (T-Dongle-S3, nRF52840 Dongle). Dual-link peers deduplicate cleanly.
+                        if is_local && self.piconet.connected_count() > 0 {
+                            let _ = self.enqueue_ble_tx(frame, tag);
+                        }
                     }
                     Err(RadioError::ChannelBusy) if cad_retries < MAX_CAD_DEFERRALS => {
                         // KA-07: Re-queue with bounded CSPRNG backoff on CAD busy instead of dropping!
@@ -3636,7 +3643,8 @@ impl<
         let mut pt_out = [0u8; BLE_MAX_FRAME_LEN];
         let mut ack_out = [0u8; LORA_MAX_FRAME_LEN];
         let mut relay_out = [0u8; LORA_MAX_FRAME_LEN];
-        let allow_relay = !via_ble || self.piconet.connected_count() > 1;
+        let allow_relay =
+            !via_ble || self.piconet.connected_count() > 1 || (!self.ble_only && self.radio_ready);
         #[cfg_attr(not(feature = "insecure-bench-group"), allow(unused_mut))]
         let mut report = self.node.on_rx_frame_with_transport(
             frame,
@@ -4259,7 +4267,10 @@ impl<
             }
         }
 
-        if !via_ble && report.relay_len > 0 {
+        // Schedule LoRa relay for deduplicated multi-hop frames from either LoRa or BLE
+        // (so radio-less BLE peers like T-Dongle-S3 reach the LoRa mesh through connected
+        // LoRa+BLE nodes, subject to RelaySeenRing, hop_limit, CSMA/CA, and duty-cycle guards).
+        if !self.ble_only && self.radio_ready && report.relay_len > 0 {
             // KA-07 / KC-50 / KC-51: Role-tiered, SNR-weighted CSMA relay delay with healthy
             // low-SNR sibling spread (`60 ms/slot` at -20 dB on Bench -> 480 ms across 8 siblings)
             // and bounded upper tails so 3-hop Client and RouterFill links stay strictly inside
@@ -4350,13 +4361,22 @@ impl<
             }
         }
 
-        // Multi-slot BLE piconet hub relay (e.g. cross-linked KS-TDONG <-> KS-T3S3):
-        // Forward deduplicated frames (`RelaySeenRing` verified + `hop_limit` decremented)
-        // onto other connected BLE slots while marking `ble_slot` to prevent bounce-back.
-        if let Some(rx_slot) = ble_slot {
-            if report.relay_len > 0 && self.piconet.connected_count() > 1 {
+        // Multi-slot BLE piconet hub relay & LoRa -> BLE piconet forwarding:
+        // - Inbound BLE frame on a multi-slot hub (`connected_count() > 1`): forward to other
+        //   BLE slots while marking `rx_slot` to prevent bounce-back.
+        // - Inbound LoRa frame (`ble_slot.is_none()`) on any BLE-connected node: forward the
+        //   `RelaySeenRing`-deduplicated, `hop_limit`-decremented frame onto the BLE piconet
+        //   so radio-less BLE peers (T-Dongle-S3, nRF52840 Dongle) receive LoRa mesh traffic.
+        if report.relay_len > 0 {
+            if let Some(rx_slot) = ble_slot {
+                if self.piconet.connected_count() > 1 {
+                    if let Some(rf) = relay_out.get(..report.relay_len) {
+                        let _ = self.enqueue_ble_tx_from(Some(rx_slot), rf, "BLE_RELAY");
+                    }
+                }
+            } else if self.piconet.connected_count() > 0 {
                 if let Some(rf) = relay_out.get(..report.relay_len) {
-                    let _ = self.enqueue_ble_tx_from(Some(rx_slot), rf, "BLE_RELAY");
+                    let _ = self.enqueue_ble_tx(rf, "LORA_TO_BLE");
                 }
             }
         }

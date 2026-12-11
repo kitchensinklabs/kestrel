@@ -1825,7 +1825,12 @@ async fn kestrel_main(hw: BoardPeripherals) {
         );
         app.set_ble_only_mode();
         #[cfg(feature = "ble-peripheral")]
-        app.set_ble_hub_mode(true);
+        {
+            app.set_ble_hub_mode(true);
+            // Auto-enable Slot 3 cross-piconet uplink to KS-T3S3 on boot (3 peripheral slots
+            // stay open for handhelds like T-Deck; still toggleable at runtime via `ble_uplink`).
+            app.set_ble_uplink(true, Some("KS-T3S3"));
+        }
         app.finish_persistent_boot();
 
         #[cfg(feature = "ble-peripheral")]
