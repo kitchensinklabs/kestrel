@@ -28,3 +28,12 @@ To keep Kestrel legally and technically non-derivative:
 - **No interoperability hacks** that import foreign packet structures or identifier conventions into `kestrel-core`. (If a third party ever builds an external gateway translator outside this repository, it does not belong in `kestrel-core`.)
 - **Developer Certificate of Origin (DCO):** All commits require `Signed-off-by:` affirming original authorship and compliance with `Apache-2.0 OR MIT` and this provenance policy.
 - **CI Provenance Gate:** Automated CI checks verify SPDX license headers (`SPDX-License-Identifier: Apache-2.0 OR MIT`) on every source file and audit third-party Cargo dependency licenses via `cargo-deny`.
+
+## 3. Historical Disclosures
+
+### 2026-12-07 Pre-Project Defensive Security Analysis (Disclosed 2026-12-10)
+
+- **Context & Purpose:** On **2026-12-07** (11:33–11:34 PST), prior to Kestrel's design or creation, the project owner directed an engineering session to perform a defensive security analysis of `meshtastic/firmware` alongside `jstockdale/meshy` in order to identify protocol and implementation pitfalls to avoid. Shallow clones of those repositories were placed in that session's scratch directory for that analysis.
+- **Design & Non-Derivation Statement:** Kestrel was subsequently designed and implemented from scratch as an independent protocol and bare-metal Rust firmware stack (`0x56` wire format, `Noise_IK`/`Noise_XX`, Ed25519/X25519, XChaCha20-Poly1305, BLAKE2s, `KENC`, and `KS-BLE-1`). No source code, wire format, sync word, packet header, schema, magic constant, channel hashing algorithm, or state-machine code was carried over from either repository into Kestrel.
+- **Basis of Statement:** This statement rests on the authoring session's own attestation. There was no clean-room separation between the Dec 7 analysis and subsequent Kestrel authoring in that session, and no independent code-to-code comparison against those repositories has been performed.
+- **Disposition & Ongoing Audit Option:** On **2026-12-10**, following discovery of the scratch clones by an independent audit reader (who did not open them) and at the project owner's explicit ruling, the scratch clone directory was purged (verified deleted on 2026-12-10). Because both analyzed repositories are public at known dates, the purge removed only local copies; an independent comparison remains available at any time at the project owner's direct authorization.
