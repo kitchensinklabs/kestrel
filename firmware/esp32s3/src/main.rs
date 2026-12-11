@@ -1350,8 +1350,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
             epd,
             &mut storage,
         );
+        app.set_default_ui_theme(UiTheme::Light);
         app.finish_persistent_boot();
-        app.set_ui_theme(UiTheme::Light);
 
         let local_info = PiconetInfoRecord {
             proto_ver: KS_BLE_PROTO_VERSION,

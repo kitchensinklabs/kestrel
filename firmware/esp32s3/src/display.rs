@@ -235,7 +235,7 @@ impl<'a> Rle16B64Encoder<'a> {
 pub mod oled {
     use super::*;
     use esp_hal::{i2c::master::I2c, Blocking};
-    use kestrel_bench_app::DisplaySink;
+    use kestrel_bench_app::{DisplaySink, SplashOutcome};
 
     const OLED_ADDR: u8 = 0x3C;
 
@@ -247,12 +247,16 @@ pub mod oled {
         Sh1107,
     }
 
+    const OLED_SPLASH_1BIT: &[u8] =
+        include_bytes!("../../../assets/brand/splash/splash_k-wing_oled_128x64_1bit.bin");
+
     pub struct Ssd1306Oled<'d> {
         i2c: I2c<'d, Blocking>,
         fb: [u8; 1024],
         present: bool,
         controller: OledController,
         status_byte: u8,
+        shown_pair_sas: Option<u32>,
     }
 
     impl<'d> Ssd1306Oled<'d> {
@@ -292,6 +296,7 @@ pub mod oled {
                 present,
                 controller: OledController::Ssd1306,
                 status_byte: st[0],
+                shown_pair_sas: None,
             };
             oled.flush();
             oled
@@ -333,6 +338,7 @@ pub mod oled {
                 present,
                 controller: OledController::Sh1107,
                 status_byte: st[0],
+                shown_pair_sas: None,
             };
             oled.flush();
             oled
@@ -423,9 +429,18 @@ pub mod oled {
     }
 
     impl DisplaySink for Ssd1306Oled<'_> {
-        fn render(&mut self, s: &DisplayState) {
+        fn render_boot_splash(&mut self) -> SplashOutcome {
             if !self.present {
-                return;
+                return SplashOutcome::Unsupported;
+            }
+            kestrel_bench_app::splash::blit_1bit_to_oled_pages(OLED_SPLASH_1BIT, &mut self.fb);
+            self.flush();
+            SplashOutcome::Shown
+        }
+
+        fn render(&mut self, s: &DisplayState) -> bool {
+            if !self.present {
+                return true;
             }
             self.fb.fill(0);
             let oled_page = s.ui_page % 3;
@@ -433,14 +448,16 @@ pub mod oled {
             // Page 0: inverted title bar with fault / pairing / DEV MODE / BLE / clock / page
             let mut l0 = LineBuf::<22>::new();
             let ble_s = if s.ble_connected { "BLE" } else { "RF " };
-            if let Some(fault) = s.fault_reason {
-                let _ = write!(l0, " !{}", fault);
-            } else if s.pending_pairing {
+            if s.pending_pairing {
                 if let Some(sas) = s.pair_sas {
                     let _ = write!(l0, " PAIR {:06} BTN=OK", sas);
                 } else {
                     let _ = write!(l0, " PAIR PENDING BTN=OK");
                 }
+            } else if let Some(fault) = s.fault_reason {
+                let _ = write!(l0, " !{}", fault);
+            } else if !s.radio_ok {
+                let _ = write!(l0, " !RADIO FAULT");
             } else if s.region_code == "RX-ONLY" {
                 let _ = write!(l0, " RX-ONLY {} {}/3", ble_s, oled_page + 1);
             } else if s.dev_mode {
@@ -627,6 +644,16 @@ pub mod oled {
             }
 
             self.flush();
+            self.shown_pair_sas = if s.pending_pairing { s.pair_sas } else { None };
+            true
+        }
+
+        fn visible_pair_sas(&mut self) -> Option<Option<u32>> {
+            Some(if self.present {
+                self.shown_pair_sas
+            } else {
+                None
+            })
         }
 
         fn dump_diagnostics(&mut self, include_fb: bool, emit: &mut dyn FnMut(&str)) {
@@ -691,7 +718,7 @@ pub mod tft {
         time::Rate,
         Blocking,
     };
-    use kestrel_bench_app::{DisplaySink, UiTheme};
+    use kestrel_bench_app::{DisplaySink, SplashOutcome, UiTheme};
     use kestrel_core::gateway::net_family;
 
     const WIDTH: u16 = 320;
@@ -1061,11 +1088,11 @@ pub mod tft {
             c.fill_rect(0, 0, WIDTH, 23, p.header);
             c.fill_rect(0, 23, WIDTH, 2, p.cyan);
             let mut pair_hdr = LineBuf::<20>::new();
-            let hdr_title = if let Some(fault) = s.fault_reason {
-                fault
-            } else if s.pending_pairing {
+            let hdr_title = if s.pending_pairing {
                 let _ = write!(pair_hdr, "PAIR {:06} HOLD", s.pair_sas.unwrap_or(0));
                 pair_hdr.as_str()
+            } else if let Some(fault) = s.fault_reason {
+                fault
             } else {
                 match s.ui_page {
                     1 => "KESTREL // CHAT",
@@ -1633,12 +1660,12 @@ pub mod tft {
                 draw_text_2x(c, 14, 110, l4.as_str(), 24, p.cyan, p.card);
 
                 let mut l5 = LineBuf::<25>::new();
-                if s.fault_reason.is_some() {
-                    let _ = write!(l5, "HOLD CLK 5S TO WIPE");
-                    draw_text_2x(c, 14, 130, l5.as_str(), 24, p.red, p.card);
-                } else if s.pending_pairing {
+                if s.pending_pairing {
                     let _ = write!(l5, "PAIR SAS:{:06} HOLD", s.pair_sas.unwrap_or(0));
                     draw_text_2x(c, 14, 130, l5.as_str(), 24, p.amber, p.card);
+                } else if s.fault_reason.is_some() {
+                    let _ = write!(l5, "HOLD CLK 5S TO WIPE");
+                    draw_text_2x(c, 14, 130, l5.as_str(), 24, p.red, p.card);
                 } else if let Some(sas) = s.last_sas {
                     let _ = write!(l5, "SAS:{:06}  {}dBm", sas, s.last_rssi);
                     draw_text_2x(c, 14, 130, l5.as_str(), 24, p.amber, p.card);
@@ -1717,6 +1744,8 @@ pub mod tft {
             || a.selected_peer_sas != b.selected_peer_sas
             || a.ble_connected != b.ble_connected
             || a.region_code != b.region_code
+            || a.pending_pairing != b.pending_pairing
+            || a.pair_sas != b.pair_sas
             || a.fault_reason != b.fault_reason
             || a.geotz.local_hhmm != b.geotz.local_hhmm
         {
@@ -1785,6 +1814,8 @@ pub mod tft {
             || prev.theme != next.theme
             || prev.ble_connected != next.ble_connected
             || prev.region_code != next.region_code
+            || prev.pending_pairing != next.pending_pairing
+            || prev.pair_sas != next.pair_sas
             || prev.fault_reason != next.fault_reason
             || (next.ui_page == 1
                 && (prev.chat_filter != next.chat_filter
@@ -1826,6 +1857,9 @@ pub mod tft {
         draw_compose_send_pill(c, s, p);
     }
 
+    const TDECK_SPLASH_RLE4: &[u8] =
+        include_bytes!("../../../assets/brand/splash/splash_k-wing_t-deck_320x240_rle4.bin");
+
     impl<'a, 'd> St7789Tft<'a, 'd> {
         pub fn init(
             spi: &'a RefCell<Spi<'d, Blocking>>,
@@ -1855,8 +1889,49 @@ pub mod tft {
             tft.write_cmd(0x29, &[]); // DISPON
             tft.set_spi_fast(false);
             delay.delay_millis(20);
-            tft._bl.set_high(); // Steady backlight ON once framebuffer is painted!
+            tft._bl.set_high(); // Backlight ON; engine decides boot splash vs fault screen!
             tft
+        }
+
+        #[inline(never)]
+        fn draw_boot_splash(&mut self) {
+            use kestrel_bench_app::splash::{
+                blend_rgb565_lut, decode_rle4_runs, SPLASH_BG_DARK, SPLASH_FG_RUSSET,
+            };
+            const LUT: [u16; 16] = blend_rgb565_lut(SPLASH_BG_DARK, SPLASH_FG_RUSSET);
+            self.set_window(0, 0, WIDTH - 1, HEIGHT - 1);
+            let mut spi = self.spi.borrow_mut();
+            self.dc.set_low();
+            self.cs.set_low();
+            let _ = spi.write(&[0x2C]); // RAMWR
+            self.dc.set_high();
+            let mut buf = [0u8; 512];
+            let mut pos = 0usize;
+            decode_rle4_runs(
+                TDECK_SPLASH_RLE4,
+                usize::from(WIDTH) * usize::from(HEIGHT),
+                |alpha, mut run| {
+                    let [hi, lo] = LUT[usize::from(alpha & 0x0F)].to_be_bytes();
+                    while run > 0 {
+                        let space = (buf.len() - pos) / 2;
+                        let n = run.min(space);
+                        for _ in 0..n {
+                            buf[pos] = hi;
+                            buf[pos + 1] = lo;
+                            pos += 2;
+                        }
+                        run -= n;
+                        if pos == buf.len() {
+                            let _ = spi.write(&buf);
+                            pos = 0;
+                        }
+                    }
+                },
+            );
+            if pos > 0 {
+                let _ = spi.write(&buf[..pos]);
+            }
+            self.cs.set_high();
         }
 
         fn set_spi_fast(&self, fast: bool) {
@@ -2004,7 +2079,16 @@ pub mod tft {
     }
 
     impl DisplaySink for St7789Tft<'_, '_> {
-        fn render(&mut self, s: &DisplayState) {
+        fn render_boot_splash(&mut self) -> SplashOutcome {
+            self.set_spi_fast(true);
+            self.draw_boot_splash();
+            self.set_spi_fast(false);
+            self.last_state = None;
+            SplashOutcome::Shown
+        }
+
+        fn render(&mut self, s: &DisplayState) -> bool {
+            self._bl.set_high();
             self.set_spi_fast(true);
             if let Some(prev) = self.last_state {
                 if only_compose_changed(&prev, s) {
@@ -2034,17 +2118,25 @@ pub mod tft {
                     }
                     self.last_state = Some(*s);
                     self.set_spi_fast(false);
-                    return;
+                    return true;
                 }
                 let full_chrome = needs_full_chrome(&prev, s);
                 self.last_state = Some(*s);
                 render_dashboard(self, s, full_chrome);
                 self.set_spi_fast(false);
-                return;
+                return true;
             }
             self.last_state = Some(*s);
             render_dashboard(self, s, true);
             self.set_spi_fast(false);
+            true
+        }
+
+        fn visible_pair_sas(&mut self) -> Option<Option<u32>> {
+            Some(
+                self.last_state
+                    .and_then(|st| if st.pending_pairing { st.pair_sas } else { None }),
+            )
         }
 
         fn dump_diagnostics(&mut self, include_fb: bool, emit: &mut dyn FnMut(&str)) {

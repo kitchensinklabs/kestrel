@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod companion_srv;
+pub mod splash;
 pub mod storage;
 
 use core::fmt::{self, Write};
@@ -594,10 +595,189 @@ pub struct DisplayState {
     pub security_counters: SecurityCounters,
 }
 
-/// Optional board display sink (OLED or TFT).
+/// Uniform non-blocking boot splash hold duration across e-paper, OLED, and TFT/AMOLED displays
+/// (owner logo rulings 1–3 + never-blocking addendum).
+pub const BOOT_SPLASH_HOLD_MS: u64 = 1_000;
+/// Upper bound on splash hold extension while `DisplaySink::is_refreshing()` stays true
+/// (prevents a stuck e-paper BUSY pin from holding the logo forever).
+pub const BOOT_SPLASH_MAX_HOLD_MS: u64 = 6_000;
+
+/// Bit 2 of `ui_prefs.bin` flags byte (`flags & 0x04`): owner opt-in for showing the K-wing brand
+/// mark once true soft power-off lands (Logo Ruling 4; defaults to `false` = blank off-state).
+const UI_PREF_FLAG_OFF_BRANDING: u8 = 0x04;
+/// Hourly flash-write cap on `off_branding` preference commits (prevents scripted toggle loops
+/// from bypassing the KENC wear budget).
+const OFF_BRANDING_MAX_SAVES_PER_HOUR: u8 = 4;
+
+/// Non-blocking boot splash initiation result returned by [`DisplaySink::render_boot_splash`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplashOutcome {
+    /// Display has no splash artwork (e.g., headless `NoopDisplay` or blocking HV e-paper);
+    /// render live status immediately.
+    Unsupported,
+    /// Boot splash was painted or triggered asynchronously without blocking startup.
+    Shown,
+    /// Panel is currently busy; engine must retry on a subsequent `poll()` tick.
+    Busy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BootSplashState {
+    Pending,
+    Holding { until_ms: u64, max_until_ms: u64 },
+    Done,
+}
+
+fn fnv1a_update(mut h: u32, bytes: &[u8]) -> u32 {
+    for &b in bytes {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// Non-zero FNV-1a signature identifying the active fault banner shown on screen (`0` = healthy).
+///
+/// Used by e-paper drivers to bypass refresh cooldown **only** when a fault first appears or
+/// changes, never on every subsequent status update while the same fault remains active.
+#[must_use]
+pub fn display_fault_key(s: &DisplayState) -> u32 {
+    let label = if let Some(reason) = s.fault_reason {
+        reason
+    } else if !s.radio_ok {
+        "RADIO FAULT"
+    } else {
+        return 0;
+    };
+    let h = fnv1a_update(0x811C_9DC5, label.as_bytes());
+    if h == 0 {
+        1
+    } else {
+        h
+    }
+}
+
+/// Content-significance hash for e-paper dirty detection.
+///
+/// Intentionally excludes bare `tx_count`, `rx_count`, `relay_count`, `crc_errors`, and
+/// `last_rssi` increments on Page 0 so routine beacons/chatter do not trigger full e-paper
+/// refreshes (preserving the 2-refresh healthy boot and extending panel life). Those counters
+/// catch up automatically whenever any real event (peer/message/headline/fault/page/theme/
+/// pairing/BLE/GW/RF-profile/GeoTZ change) triggers a redraw.
+#[must_use]
+pub fn epaper_significant_hash(s: &DisplayState) -> u32 {
+    let mut h = 0x811C_9DC5u32;
+    h = fnv1a_update(h, &[s.ui_page, s.theme as u8]);
+    h = fnv1a_update(
+        h,
+        &[
+            u8::from(s.radio_ok),
+            u8::from(s.persisted),
+            u8::from(s.pending_pairing),
+            u8::from(s.dev_mode),
+            u8::from(s.ble_connected),
+            u8::from(s.gw_bridge_master),
+            s.sf,
+        ],
+    );
+    h = fnv1a_update(h, s.board.as_bytes());
+    h = fnv1a_update(h, s.role.as_bytes());
+    h = fnv1a_update(h, &s.node_id_hex);
+    h = fnv1a_update(h, &s.epoch.to_le_bytes());
+    h = fnv1a_update(h, &s.freq_hz.to_le_bytes());
+    h = fnv1a_update(h, &[s.tx_power_dbm as u8]);
+    h = fnv1a_update(h, &s.tx_output_tenths_dbm.to_le_bytes());
+    h = fnv1a_update(h, s.region_code.as_bytes());
+    h = fnv1a_update(h, &(s.peer_count as u32).to_le_bytes());
+    h = fnv1a_update(h, &(s.route_count as u32).to_le_bytes());
+    h = fnv1a_update(h, &(s.chat_count as u32).to_le_bytes());
+    if let Some(fault) = s.fault_reason {
+        h = fnv1a_update(h, fault.as_bytes());
+    }
+    if let Some(sas) = s.pair_sas {
+        h = fnv1a_update(h, &sas.to_le_bytes());
+    }
+    if let Some(sas) = s.last_sas {
+        h = fnv1a_update(h, &sas.to_le_bytes());
+    }
+    h = fnv1a_update(h, s.headline.get(..s.headline_len).unwrap_or(&[]));
+    h = fnv1a_update(h, s.last_msg.get(..s.last_msg_len).unwrap_or(&[]));
+    h = fnv1a_update(h, &s.geotz.offset_min.to_le_bytes());
+    h = fnv1a_update(
+        h,
+        &[u8::from(s.geotz.dst_active), u8::from(s.geotz.has_coords)],
+    );
+    if let Some((hh, mm)) = s.geotz.local_hhmm {
+        h = fnv1a_update(h, &[hh, mm]);
+    }
+    match s.ui_page {
+        1 => {
+            for e in s.chat_log.iter().take(s.chat_count) {
+                h = fnv1a_update(h, &e.src_short);
+                h = fnv1a_update(h, e.text.get(..e.text_len).unwrap_or(&[]));
+            }
+        }
+        2 => {
+            for p in s.peer_list.iter().take(s.peer_count) {
+                h = fnv1a_update(h, &p.id_hex);
+                h = fnv1a_update(h, &p.epoch.to_le_bytes());
+                h = fnv1a_update(h, &p.next_hop.to_le_bytes());
+                if let Some(sas) = p.dm_sas {
+                    h = fnv1a_update(h, &sas.to_le_bytes());
+                }
+            }
+        }
+        3 => {
+            h = fnv1a_update(h, &[u8::from(s.opaque_bridge_enabled), s.gw_rule_count]);
+            h = fnv1a_update(h, &s.gw_allow_count.to_le_bytes());
+            h = fnv1a_update(h, &s.gw_drop_count.to_le_bytes());
+            h = fnv1a_update(h, &s.ble_rx_count.to_le_bytes());
+            h = fnv1a_update(h, &s.ble_tx_count.to_le_bytes());
+        }
+        4 => {
+            h = fnv1a_update(h, &s.crc_errors.to_le_bytes());
+            h = fnv1a_update(h, &s.last_rssi.to_le_bytes());
+            h = fnv1a_update(h, &s.watchdog.restarts_floor.to_le_bytes());
+            h = fnv1a_update(h, &s.watchdog.restarts_preamble.to_le_bytes());
+        }
+        _ => {}
+    }
+    h
+}
+
+/// Optional board display sink (OLED, TFT, AMOLED, or e-paper).
 pub trait DisplaySink {
     /// Render an updated Kestrel telemetry snapshot onto the screen.
-    fn render(&mut self, state: &DisplayState);
+    ///
+    /// Returns `true` when the frame was accepted/displayed (or already matches the current
+    /// framebuffer), or `false` when the panel refused the write (e.g., an e-paper controller is
+    /// busy refreshing or cooling down) and the engine MUST keep `display_dirty` set and retry on
+    /// subsequent `poll()` ticks until accepted.
+    fn render(&mut self, state: &DisplayState) -> bool;
+
+    /// Trigger the non-blocking K-wing boot splash on the first healthy render (`fault_reason` is
+    /// `None` and radio is ready or board is `ble_only`). Implementations MUST NOT block startup
+    /// waiting for slow refreshes.
+    fn render_boot_splash(&mut self) -> SplashOutcome {
+        SplashOutcome::Unsupported
+    }
+
+    /// Returns `true` while the panel is still asynchronously drawing the last accepted frame
+    /// (e.g., an e-paper controller's BUSY line is asserted). Used to begin the 1.0 s splash hold
+    /// after the splash image finishes painting on screen.
+    fn is_refreshing(&mut self) -> bool {
+        false
+    }
+
+    /// Report the 6-digit pairing SAS code currently finished and visible on the physical display.
+    ///
+    /// - `None`: headless board or test harness without a physical display (no screen visibility gate).
+    /// - `Some(None)`: physical display is expected (or failed detection) and has not finished
+    ///   rendering any pairing SAS code on the glass yet.
+    /// - `Some(Some(sas))`: physical display has completed rendering `sas` on the glass.
+    fn visible_pair_sas(&mut self) -> Option<Option<u32>> {
+        None
+    }
 
     /// Optional hardware diagnostics & lossless framebuffer snapshot over serial console.
     fn dump_diagnostics(&mut self, _include_fb: bool, _emit: &mut dyn FnMut(&str)) {}
@@ -607,7 +787,9 @@ pub trait DisplaySink {
 pub struct NoopDisplay;
 
 impl DisplaySink for NoopDisplay {
-    fn render(&mut self, _state: &DisplayState) {}
+    fn render(&mut self, _state: &DisplayState) -> bool {
+        true
+    }
 }
 
 struct ConsoleWriter<'a, C: SerialConsole>(&'a mut C);
@@ -877,6 +1059,10 @@ pub struct BenchApp<
     ble_tx_count: u32,
     display_dirty: bool,
     last_display_ms: u64,
+    boot_splash: BootSplashState,
+    off_branding: bool,
+    off_branding_dirty: bool,
+    off_branding_save_ts: [Option<u64>; OFF_BRANDING_MAX_SAVES_PER_HOUR as usize],
 }
 
 impl<B: Sx126xBus, C: SerialConsole, G: CryptoRng, T: MonotonicClock, L: StatusLed>
@@ -1161,6 +1347,10 @@ impl<
             ble_tx_count: 0,
             display_dirty: true,
             last_display_ms: 0,
+            boot_splash: BootSplashState::Pending,
+            off_branding: false,
+            off_branding_dirty: false,
+            off_branding_save_ts: [None; OFF_BRANDING_MAX_SAVES_PER_HOUR as usize],
         }
     }
 
@@ -1759,8 +1949,10 @@ impl<
         if self.storage_ok {
             let mut pbuf = [0u8; 12];
             if self.storage.read(UI_PREFS_STORAGE_KEY, &mut pbuf) == Ok(12) {
-                if pbuf[0] == 1 {
-                    self.ui_theme = UiTheme::Light;
+                match pbuf[0] {
+                    0 => self.ui_theme = UiTheme::Dark,
+                    1 => self.ui_theme = UiTheme::Light,
+                    _ => {}
                 }
                 let flags = pbuf[1];
                 if (flags & 0x02) != 0 {
@@ -1776,6 +1968,7 @@ impl<
                     let tz_min = i16::from_le_bytes([pbuf[2], pbuf[3]]);
                     self.geotz.set_manual_offset(tz_min);
                 }
+                self.off_branding = (flags & UI_PREF_FLAG_OFF_BRANDING) != 0;
                 let tz = self.geotz.current_tz();
                 self.last_saved_ui_prefs = Some(pbuf);
                 self.last_saved_tz_key = Some((tz.std_offset_min, tz.region_id));
@@ -1857,6 +2050,9 @@ impl<
             let lon_b = lon_e5.to_le_bytes();
             pbuf[4..8].copy_from_slice(&lat_b);
             pbuf[8..12].copy_from_slice(&lon_b);
+        }
+        if self.off_branding {
+            flags |= UI_PREF_FLAG_OFF_BRANDING;
         }
         pbuf[1] = flags;
         // KC-111: Skip redundant flash erases/commits when persisted UI prefs are unchanged.
@@ -1969,6 +2165,63 @@ impl<
     }
 
     fn flush_display(&mut self, now: u64) {
+        // Decide boot splash on the first render when fault & radio state are known (never in
+        // hardware `init()`), so fault and `RADIO FAULT` boots NEVER draw the logo and startup
+        // never blocks on a slow display refresh.
+        let has_fault = self.fault_mode.is_some() || (!self.ble_only && !self.radio_ready);
+        match self.boot_splash {
+            BootSplashState::Pending => {
+                if has_fault {
+                    self.boot_splash = BootSplashState::Done;
+                } else {
+                    match self.display.render_boot_splash() {
+                        SplashOutcome::Shown => {
+                            let shown_ms = self.clock.now_ms();
+                            self.boot_splash = BootSplashState::Holding {
+                                until_ms: shown_ms.saturating_add(BOOT_SPLASH_HOLD_MS),
+                                max_until_ms: shown_ms.saturating_add(BOOT_SPLASH_MAX_HOLD_MS),
+                            };
+                            self.display_dirty = true;
+                            self.last_display_ms = shown_ms;
+                            return;
+                        }
+                        SplashOutcome::Busy => {
+                            self.display_dirty = true;
+                            self.last_display_ms = now;
+                            return;
+                        }
+                        SplashOutcome::Unsupported => {
+                            self.boot_splash = BootSplashState::Done;
+                        }
+                    }
+                }
+            }
+            BootSplashState::Holding {
+                until_ms,
+                max_until_ms,
+            } => {
+                if !has_fault && now < max_until_ms && self.display.is_refreshing() {
+                    // Panel is still painting the splash (e.g., e-paper BUSY); start the 1.0 s
+                    // still-logo dwell once refreshing finishes, bounded by `max_until_ms`.
+                    self.boot_splash = BootSplashState::Holding {
+                        until_ms: now.saturating_add(BOOT_SPLASH_HOLD_MS).min(max_until_ms),
+                        max_until_ms,
+                    };
+                    self.display_dirty = true;
+                    self.last_display_ms = now;
+                    return;
+                }
+                if !has_fault && now < until_ms {
+                    // Hold logo for the full 1 s non-blocking window while keeping `display_dirty`
+                    // set so an idle node transitions promptly once `until_ms` elapses.
+                    self.display_dirty = true;
+                    self.last_display_ms = now;
+                    return;
+                }
+            }
+            BootSplashState::Done => {}
+        }
+
         let mut nid_hex = [0u8; 16];
         encode_hex_8(self.node.identity().node_id(), &mut nid_hex);
         let mut peer_list = [PeerSummary::empty(); 6];
@@ -2140,8 +2393,15 @@ impl<
             )),
             security_counters: *self.node.security_counters(),
         };
-        self.display.render(&state);
-        self.display_dirty = false;
+        let accepted = self.display.render(&state);
+        if accepted {
+            self.boot_splash = BootSplashState::Done;
+            self.display_dirty = false;
+        } else {
+            // Panel was busy or refused the frame; keep `display_dirty = true` so `poll()`
+            // retries until the live status or fault screen is accepted.
+            self.display_dirty = true;
+        }
         self.last_display_ms = now;
     }
 
@@ -2349,6 +2609,91 @@ impl<
         self.kb_pressed = pressed;
         let now = self.clock.now_ms();
         self.flush_display(now);
+    }
+
+    /// Attach a display initialized after KENC persistent boot (e.g., ESP32-P4 MIPI-DSI AMOLED,
+    /// which starts scanout after the boot-epoch NOR erase completes). Arms the boot splash on
+    /// healthy boots and flushes the initial splash or fault frame immediately.
+    pub fn attach_display(&mut self, display: D) {
+        self.display = display;
+        let has_fault = self.fault_mode.is_some() || (!self.ble_only && !self.radio_ready);
+        self.boot_splash = if has_fault {
+            BootSplashState::Done
+        } else {
+            BootSplashState::Pending
+        };
+        self.display_dirty = true;
+        let now = self.clock.now_ms();
+        self.flush_display(now);
+    }
+
+    /// Return whether off-state branding is enabled (defaults to `false`: blank off-state).
+    /// Stored in `ui_prefs.bin` in preparation for the dedicated soft power-off feature.
+    #[must_use]
+    pub const fn off_branding(&self) -> bool {
+        self.off_branding
+    }
+
+    fn off_branding_attempts_in_last_hour(&self, now: u64) -> usize {
+        self.off_branding_save_ts
+            .iter()
+            .filter(|ts| ts.is_some_and(|t| now.saturating_sub(t) < 3_600_000))
+            .count()
+    }
+
+    fn record_off_branding_attempt(&mut self, now: u64) {
+        for slot in &mut self.off_branding_save_ts {
+            if slot.is_none_or(|t| now.saturating_sub(t) >= 3_600_000) {
+                *slot = Some(now);
+                return;
+            }
+        }
+        if let Some(oldest) = self
+            .off_branding_save_ts
+            .iter_mut()
+            .min_by_key(|ts| ts.unwrap_or(0))
+        {
+            *oldest = Some(now);
+        }
+    }
+
+    /// Enable or disable off-state branding preference (Logo Ruling 4) and persist to
+    /// `ui_prefs.bin` within the rolling 1-hour write cap (`OFF_BRANDING_MAX_SAVES_PER_HOUR`).
+    /// Both succeeded and failed write attempts count against the rolling cap so a failing store
+    /// cannot be erased repeatedly on scripted toggles.
+    pub fn set_off_branding(&mut self, enabled: bool) -> bool {
+        let now = self.clock.now_ms();
+        if self.off_branding == enabled && !self.off_branding_dirty {
+            return true;
+        }
+        self.off_branding = enabled;
+        if self.off_branding_attempts_in_last_hour(now)
+            >= usize::from(OFF_BRANDING_MAX_SAVES_PER_HOUR)
+        {
+            self.off_branding_dirty = true;
+            return false;
+        }
+        self.record_off_branding_attempt(now);
+        if self.save_ui_prefs() {
+            self.off_branding_dirty = false;
+            true
+        } else {
+            self.off_branding_dirty = true;
+            false
+        }
+    }
+
+    /// Return `true` when an `off_branding` change is pending deferred flash persistence.
+    #[must_use]
+    pub const fn is_off_branding_dirty(&self) -> bool {
+        self.off_branding_dirty
+    }
+
+    /// Set the board's default UI theme BEFORE `finish_persistent_boot()` without flushing the
+    /// display or writing flash. A persisted theme in `ui_prefs.bin` overrides this default during
+    /// `finish_persistent_boot()`, avoiding a second boot-time e-paper refresh on fresh/fault boots.
+    pub fn set_default_ui_theme(&mut self, theme: UiTheme) {
+        self.ui_theme = theme;
     }
 
     /// Return current user-selected color theme (`Dark` or `Light`).
@@ -2654,6 +2999,14 @@ impl<
         let Some(sas) = self.companion.active_sas() else {
             return false;
         };
+        // Security (PR #8): on display-equipped boards, only allow physical approval once the
+        // panel has actually finished rendering this exact SAS code on the glass (also blocks
+        // blind approval when an expected panel is missing/undetected or mid-refresh).
+        if let Some(shown_sas) = self.display.visible_pair_sas() {
+            if shown_sas != Some(sas) {
+                return false;
+            }
+        }
         match self.companion.approve_pending_sas(sas, force_replace) {
             CompanionReply::Authorized { peer_static } => {
                 self.pairing_requested_ms = 0;
@@ -3035,6 +3388,19 @@ impl<
                         self.keystore_save_fail_streak.saturating_add(1);
                     self.keystore_save_backoff_until_ms = now.saturating_add(backoff);
                 }
+            }
+        }
+
+        // 2e. Flush deferred `off_branding` preference write once a rolling 1-hour slot opens.
+        if self.off_branding_dirty
+            && self.storage_ok
+            && self.fault_mode.is_none()
+            && self.off_branding_attempts_in_last_hour(now)
+                < usize::from(OFF_BRANDING_MAX_SAVES_PER_HOUR)
+        {
+            self.record_off_branding_attempt(now);
+            if self.save_ui_prefs() {
+                self.off_branding_dirty = false;
             }
         }
 
@@ -5038,7 +5404,7 @@ impl<
                         let reg_s = self.reported_region_code("UNSET");
                         let _ = write!(
                             reply_buf,
-                            "board={} build={} flav={} feats={} id={} ep={} kenc={} fault={} radio_ok={} region={} tx_ok={} peers={} rts={} role={} drive={} out={} tx={} rx={} rly={} sec_auth={} sec_rpl={} sec_kc={}",
+                            "board={} build={} flav={} feats={} id={} ep={} kenc={} fault={} radio_ok={} region={} tx_ok={} peers={} rts={} role={} drive={} out={} tx={} rx={} rly={} sec_auth={} sec_rpl={} sec_kc={} off_brand={}",
                             self.board_name,
                             BUILD_COMMIT,
                             BUILD_FLAVOUR,
@@ -5060,7 +5426,8 @@ impl<
                             self.relay_count,
                             sc.auth_failures,
                             sc.replay_drops,
-                            sc.key_conflicts
+                            sc.key_conflicts,
+                            if self.off_branding { "on" } else { "off" }
                         );
                     }
                     "txpwr" => {
@@ -5422,6 +5789,35 @@ impl<
                             let _ = write!(reply_buf, "err beacon_refused");
                         }
                     }
+                    "off_branding" => match arg {
+                        "" => {
+                            let _ = write!(
+                                reply_buf,
+                                "ok off_branding={} persisted={}",
+                                if self.off_branding { "on" } else { "off" },
+                                self.storage_ok && !self.off_branding_dirty
+                            );
+                        }
+                        "on" | "1" | "true" => {
+                            let saved = self.set_off_branding(true);
+                            let _ = write!(
+                                reply_buf,
+                                "ok off_branding=on saved={} deferred={}",
+                                saved, self.off_branding_dirty
+                            );
+                        }
+                        "off" | "0" | "false" => {
+                            let saved = self.set_off_branding(false);
+                            let _ = write!(
+                                reply_buf,
+                                "ok off_branding=off saved={} deferred={}",
+                                saved, self.off_branding_dirty
+                            );
+                        }
+                        _ => {
+                            let _ = write!(reply_buf, "err usage_off_branding_on_or_off");
+                        }
+                    },
                     "unpair" => {
                         // KA-30: Allow the already-bonded authorized companion to cleanly release
                         // the bond without requiring a full KENC wipe.
@@ -5636,6 +6032,8 @@ impl<
                 }
                 if unpair_after_reply {
                     self.companion.unpair_bonded_client();
+                    self.pair_sas = None;
+                    self.pairing_requested_ms = 0;
                 }
             }
             CompanionReply::Error(reason) => {
@@ -6335,6 +6733,40 @@ impl<
                     self.compose_len
                 );
             }
+            "off_branding" => match rest {
+                "" => {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL OFF_BRAND] enabled={} persisted={}",
+                        self.off_branding,
+                        self.storage_ok && !self.off_branding_dirty
+                    );
+                }
+                "on" | "1" | "true" => {
+                    let saved = self.set_off_branding(true);
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL OFF_BRAND] enabled=true saved={} deferred={}",
+                        saved,
+                        self.off_branding_dirty
+                    );
+                }
+                "off" | "0" | "false" => {
+                    let saved = self.set_off_branding(false);
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL OFF_BRAND] enabled=false saved={} deferred={}",
+                        saved,
+                        self.off_branding_dirty
+                    );
+                }
+                _ => {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] usage: off_branding <on|off>"
+                    );
+                }
+            },
             "theme" => {
                 match rest {
                     "dark" => self.set_ui_theme(UiTheme::Dark),
@@ -6505,6 +6937,8 @@ impl<
             }
             "pair_unpair" => {
                 self.companion.unpair_bonded_client();
+                self.pair_sas = None;
+                self.pairing_requested_ms = 0;
                 if self.storage_ok {
                     let _ = self.storage.write(COMPANION_CLIENT_STORAGE_KEY, &[]);
                 }

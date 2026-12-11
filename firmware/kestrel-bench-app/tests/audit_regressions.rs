@@ -949,13 +949,14 @@ type DispApp = BenchApp<Bus, Console, Rng, Clock, Led, CaptureDisplay, Store>;
 #[derive(Default)]
 struct CaptureDisplay(CapturedDisp);
 impl DisplaySink for CaptureDisplay {
-    fn render(&mut self, s: &DisplayState) {
+    fn render(&mut self, s: &DisplayState) -> bool {
         *self.0.borrow_mut() = Some((
             s.tx_power_dbm,
             s.tx_output_tenths_dbm,
             s.pa_gain_tenths_db,
             s.dev_mode,
         ));
+        true
     }
 }
 
@@ -2946,10 +2947,11 @@ fn pr9_receive_only_fresh_boot_blocks_all_lora_tx_while_rx_works() {
         headline: Rc<RefCell<String>>,
     }
     impl DisplaySink for CaptureRegionDisplay {
-        fn render(&mut self, state: &DisplayState) {
+        fn render(&mut self, state: &DisplayState) -> bool {
             *self.region_code.borrow_mut() = state.region_code;
             *self.headline.borrow_mut() =
                 String::from_utf8_lossy(&state.headline[..state.headline_len]).into_owned();
+            true
         }
     }
 
@@ -3417,9 +3419,10 @@ fn pr10_failed_region_persist_rolls_back_carrier_and_idempotent_region_writes_ze
 fn pr10_every_tx_path_blocked_in_receive_only_with_zero_rf_opcodes() {
     struct CaptureHeadlineDisplay(Rc<RefCell<String>>);
     impl DisplaySink for CaptureHeadlineDisplay {
-        fn render(&mut self, state: &DisplayState) {
+        fn render(&mut self, state: &DisplayState) -> bool {
             *self.0.borrow_mut() =
                 String::from_utf8_lossy(&state.headline[..state.headline_len]).into_owned();
+            true
         }
     }
 
@@ -3862,8 +3865,9 @@ fn pr10_hybrid_board_ble_works_while_rx_only_and_ble_retries_never_leak_to_lora(
 fn pr10_ble_only_board_reports_ble_only_cleanly_at_boot() {
     struct CapReg(Rc<RefCell<&'static str>>);
     impl DisplaySink for CapReg {
-        fn render(&mut self, state: &DisplayState) {
+        fn render(&mut self, state: &DisplayState) -> bool {
             *self.0.borrow_mut() = state.region_code;
+            true
         }
     }
     let store = Rc::new(RefCell::new(StoreState::default()));
@@ -3900,4 +3904,835 @@ fn pr10_ble_only_board_reports_ble_only_cleanly_at_boot() {
         "BLE-only status must report region=BLE-ONLY, got: {status}"
     );
     assert_eq!(sh.rf_tx_opcodes.get(), 0);
+}
+
+/// PR #8 boot splash & off-state branding regression suite:
+/// - Healthy boot shows non-blocking K-wing splash for 1.0 s, then transitions promptly to live
+///   status on an idle node (fast OLED/TFT at 1.0 s; slow e-paper retries past busy duration).
+/// - Storage/entropy fault boot and `RADIO FAULT` boot NEVER show the splash and retry until the
+///   fault screen is accepted by a busy panel.
+/// - Healthy e-paper boots hold the finished logo for a full 1.0 s AFTER `is_refreshing()` clears
+///   (bounded by `BOOT_SPLASH_MAX_HOLD_MS` against a stuck BUSY pin).
+/// - Late-attached displays (ESP32-P4 `attach_display`) show the splash on healthy boot and skip
+///   it on fault boot.
+/// - `epaper_significant_hash` ignores bare TX/RX/RLY packet-counter increments (preserving a
+///   2-refresh healthy boot) while updating on real events; `display_fault_key` changes only on
+///   fault transition (preventing continuous e-paper cooldown bypass wear).
+/// - `off_branding` defaults to `false`, persists in `ui_prefs.bin` across reboot, is idempotent
+///   and hourly-capped against rapid toggles, and the screen-only `power_off` stub is removed.
+#[test]
+fn pr8_boot_splash_fault_gate_busy_retry_and_off_state_branding() {
+    use kestrel_bench_app::{
+        display_fault_key, epaper_significant_hash, SplashOutcome, BOOT_SPLASH_HOLD_MS,
+        BOOT_SPLASH_MAX_HOLD_MS,
+    };
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ShownScreen {
+        None,
+        Splash,
+        Status { fault: bool, radio_ok: bool },
+    }
+
+    struct PanelState {
+        screen: ShownScreen,
+        splash_calls: u32,
+        render_attempts: u32,
+        render_accepted: u32,
+        refuse_next_renders: u32,
+        busy_until_ms: u64,
+        splash_refresh_ms: u64,
+        last_headline: String,
+        last_state: Option<DisplayState>,
+    }
+
+    struct MockPanel {
+        sh: Rc<Shared>,
+        st: Rc<RefCell<PanelState>>,
+    }
+
+    impl DisplaySink for MockPanel {
+        fn render_boot_splash(&mut self) -> SplashOutcome {
+            let now = self.sh.now.get();
+            let mut st = self.st.borrow_mut();
+            if now < st.busy_until_ms {
+                return SplashOutcome::Busy;
+            }
+            st.splash_calls += 1;
+            st.screen = ShownScreen::Splash;
+            if st.splash_refresh_ms > 0 {
+                st.busy_until_ms = now.saturating_add(st.splash_refresh_ms);
+            }
+            SplashOutcome::Shown
+        }
+
+        fn is_refreshing(&mut self) -> bool {
+            self.sh.now.get() < self.st.borrow().busy_until_ms
+        }
+
+        fn render(&mut self, s: &DisplayState) -> bool {
+            let now = self.sh.now.get();
+            let mut st = self.st.borrow_mut();
+            st.render_attempts += 1;
+            if now < st.busy_until_ms {
+                return false;
+            }
+            if st.refuse_next_renders > 0 {
+                st.refuse_next_renders -= 1;
+                return false;
+            }
+            st.render_accepted += 1;
+            st.screen = ShownScreen::Status {
+                fault: s.fault_reason.is_some(),
+                radio_ok: s.radio_ok,
+            };
+            st.last_headline = core::str::from_utf8(&s.headline[..s.headline_len])
+                .unwrap_or("")
+                .to_string();
+            st.last_state = Some(*s);
+            true
+        }
+    }
+
+    type PanelApp = BenchApp<Bus, Console, Rng, Clock, Led, MockPanel, Store>;
+
+    fn build_panel_app(
+        name: &'static str,
+        radio_present: bool,
+        rng_mode: RngMode,
+        store: Rc<RefCell<StoreState>>,
+        splash_refresh_ms: u64,
+        initial_refusals: u32,
+    ) -> (PanelApp, Rc<Shared>, Rc<RefCell<PanelState>>) {
+        let sh = Rc::new(Shared::default());
+        sh.radio_present.set(radio_present);
+        let st = Rc::new(RefCell::new(PanelState {
+            screen: ShownScreen::None,
+            splash_calls: 0,
+            render_attempts: 0,
+            render_accepted: 0,
+            refuse_next_renders: initial_refusals,
+            busy_until_ms: 0,
+            splash_refresh_ms,
+            last_headline: String::new(),
+            last_state: None,
+        }));
+        let app = BenchApp::init_persistent(
+            name,
+            NodeRole::Client,
+            Bus(sh.clone()),
+            Sx126xHardwareConfig::default(),
+            Console(sh.clone()),
+            Rng {
+                seed: blake2s_256(name.as_bytes()),
+                ctr: 0,
+                calls: 0,
+                mode: rng_mode,
+            },
+            Clock(sh.clone()),
+            Led,
+            MockPanel {
+                sh: sh.clone(),
+                st: st.clone(),
+            },
+            Store(store),
+        );
+        (app, sh, st)
+    }
+
+    // 1. Healthy OLED/TFT boot: full 1.0 s still splash hold, then live status on idle node.
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let (mut app, sh, panel) = build_panel_app("OLED-BOOT", true, RngMode::Good, store, 0, 0);
+        assert_eq!(panel.borrow().splash_calls, 1);
+        assert_eq!(panel.borrow().screen, ShownScreen::Splash);
+        assert_eq!(panel.borrow().render_accepted, 0);
+
+        // At 950 ms (< 1.0 s), splash still held; no user input required.
+        sh.now.set(950);
+        app.poll();
+        assert_eq!(panel.borrow().screen, ShownScreen::Splash);
+
+        // Right after 1.0 s hold expires (+ 150 ms display poll cadence), idle node transitions!
+        sh.now.set(BOOT_SPLASH_HOLD_MS + 150);
+        app.poll();
+        assert_eq!(
+            panel.borrow().screen,
+            ShownScreen::Status {
+                fault: false,
+                radio_ok: true,
+            }
+        );
+        assert_eq!(panel.borrow().render_accepted, 1);
+
+        // Subsequent busy refusal on a live update MUST be retried automatically until accepted.
+        panel.borrow_mut().refuse_next_renders = 2;
+        app.trigger_beacon();
+        let before = panel.borrow().render_accepted;
+        for step in 1..=6u64 {
+            sh.now.set(BOOT_SPLASH_HOLD_MS + 50 + step * 200);
+            app.poll();
+        }
+        assert!(
+            panel.borrow().render_accepted > before,
+            "refused live update while busy must be retried until accepted"
+        );
+    }
+
+    // 2. Healthy slow e-paper boot (SSD1681 ~1.8 s autonomous refresh): logo stays visible for
+    //    a FULL 1.0 s AFTER `is_refreshing()` clears (~2.8 s), not overwritten immediately at 1.9 s!
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let (mut app, sh, panel) =
+            build_panel_app("EPD-BOOT", true, RngMode::Good, store, 1_800, 0);
+        assert_eq!(panel.borrow().splash_calls, 1);
+        assert_eq!(panel.borrow().screen, ShownScreen::Splash);
+
+        // Poll during the 1.8 s e-paper refresh (is_refreshing() == true) -> slides hold window.
+        for t in (200..=1_750).step_by(200) {
+            sh.now.set(t);
+            app.poll();
+            assert_eq!(panel.borrow().screen, ShownScreen::Splash);
+            assert_eq!(panel.borrow().render_accepted, 0);
+        }
+        // At 2.3 s (only 0.5 s after BUSY cleared at 1.8 s), logo MUST STILL be held!
+        sh.now.set(2_300);
+        app.poll();
+        assert_eq!(
+            panel.borrow().screen,
+            ShownScreen::Splash,
+            "e-paper logo must remain still on screen for a full 1.0 s after BUSY clears"
+        );
+        // Once a full 1.0 s still-logo dwell has elapsed (~2.9 s), live status paints cleanly!
+        sh.now.set(2_900);
+        app.poll();
+        assert_eq!(
+            panel.borrow().screen,
+            ShownScreen::Status {
+                fault: false,
+                radio_ok: true,
+            }
+        );
+    }
+
+    // 2b. Stuck BUSY pin upper bound (`BOOT_SPLASH_MAX_HOLD_MS`): even if `is_refreshing()` stays
+    //     true beyond 6 s, the splash hold terminates rather than wedging forever.
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let (mut app, sh, panel) =
+            build_panel_app("STUCK-BUSY", true, RngMode::Good, store, 20_000, 0);
+        assert_eq!(panel.borrow().screen, ShownScreen::Splash);
+        for t in (500..=BOOT_SPLASH_MAX_HOLD_MS + 500).step_by(500) {
+            sh.now.set(t);
+            app.poll();
+        }
+        assert!(
+            panel.borrow().render_attempts >= 1,
+            "stuck BUSY must stop extending splash hold past BOOT_SPLASH_MAX_HOLD_MS"
+        );
+    }
+
+    // 2c. Late-attached display (ESP32-P4 sequence: boot with disabled display, then
+    //     `attach_display(panel)`): healthy boot paints splash for 1.0 s; fault boot skips logo!
+    {
+        for rng_mode in [RngMode::Good, RngMode::AlwaysErr] {
+            let store = Rc::new(RefCell::new(StoreState::default()));
+            let sh = Rc::new(Shared::default());
+            sh.radio_present.set(true);
+            let dummy_st = Rc::new(RefCell::new(PanelState {
+                screen: ShownScreen::None,
+                splash_calls: 0,
+                render_attempts: 0,
+                render_accepted: 0,
+                refuse_next_renders: 0,
+                busy_until_ms: 0,
+                splash_refresh_ms: 0,
+                last_headline: String::new(),
+                last_state: None,
+            }));
+            let mut app = BenchApp::init_persistent(
+                "P4-ATTACH",
+                NodeRole::Client,
+                Bus(sh.clone()),
+                Sx126xHardwareConfig::default(),
+                Console(sh.clone()),
+                Rng {
+                    seed: blake2s_256(b"P4-ATTACH"),
+                    ctr: 0,
+                    calls: 0,
+                    mode: rng_mode,
+                },
+                Clock(sh.clone()),
+                Led,
+                MockPanel {
+                    sh: sh.clone(),
+                    st: dummy_st,
+                },
+                Store(store),
+            );
+            // Advance past boot and attach the real panel late (as ESP32-P4 does after KENC erase).
+            sh.now.set(500);
+            let real_st = Rc::new(RefCell::new(PanelState {
+                screen: ShownScreen::None,
+                splash_calls: 0,
+                render_attempts: 0,
+                render_accepted: 0,
+                refuse_next_renders: 0,
+                busy_until_ms: 0,
+                splash_refresh_ms: 0,
+                last_headline: String::new(),
+                last_state: None,
+            }));
+            app.attach_display(MockPanel {
+                sh: sh.clone(),
+                st: real_st.clone(),
+            });
+            if matches!(rng_mode, RngMode::Good) {
+                assert_eq!(
+                    real_st.borrow().splash_calls,
+                    1,
+                    "P4 healthy attach must show splash"
+                );
+                assert_eq!(real_st.borrow().screen, ShownScreen::Splash);
+                sh.now.set(1_400);
+                app.poll();
+                assert_eq!(real_st.borrow().screen, ShownScreen::Splash);
+                sh.now.set(1_600);
+                app.poll();
+                assert_eq!(
+                    real_st.borrow().screen,
+                    ShownScreen::Status {
+                        fault: false,
+                        radio_ok: true,
+                    }
+                );
+            } else {
+                assert_eq!(
+                    real_st.borrow().splash_calls,
+                    0,
+                    "P4 fault attach must NEVER show splash"
+                );
+                assert_eq!(
+                    real_st.borrow().screen,
+                    ShownScreen::Status {
+                        fault: true,
+                        radio_ok: false,
+                    }
+                );
+            }
+        }
+    }
+
+    // 3. Boot fault (ENTROPY FAULT) NEVER shows splash and retries past busy panel!
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let (mut app, sh, panel) =
+            build_panel_app("FLT-BOOT", true, RngMode::AlwaysErr, store, 1_800, 2);
+        assert_eq!(
+            panel.borrow().splash_calls,
+            0,
+            "boot fault must NEVER draw the boot splash"
+        );
+        // First 2 renders refused (busy panel); subsequent polls retry until fault screen paints.
+        for step in 1..=5u64 {
+            sh.now.set(step * 200);
+            app.poll();
+        }
+        assert_eq!(
+            panel.borrow().screen,
+            ShownScreen::Status {
+                fault: true,
+                radio_ok: false,
+            }
+        );
+        assert!(panel.borrow().last_headline.contains("FAULT"));
+    }
+
+    // 4. `RADIO FAULT` boot (absent/failed SX1262, no storage fault) NEVER shows splash!
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let (_app, _sh, panel) = build_panel_app("RAD-FLT", false, RngMode::Good, store, 1_800, 0);
+        assert_eq!(
+            panel.borrow().splash_calls,
+            0,
+            "RADIO FAULT boot must NEVER draw the boot splash"
+        );
+        assert_eq!(
+            panel.borrow().screen,
+            ShownScreen::Status {
+                fault: false,
+                radio_ok: false,
+            }
+        );
+        assert_eq!(panel.borrow().last_headline, "RADIO FAULT");
+    }
+
+    // 5. E-paper significance hash (Ruling 1A) & fault cooldown transition key (Must-Fix #3):
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let (mut app, sh, panel) = build_panel_app("EPD-HASH", true, RngMode::Good, store, 0, 0);
+        sh.now.set(BOOT_SPLASH_HOLD_MS + 100);
+        app.poll();
+        let mut s = panel
+            .borrow()
+            .last_state
+            .expect("rendered DisplayState snapshot");
+        assert_eq!(
+            display_fault_key(&s),
+            0,
+            "healthy state must have fault_key=0"
+        );
+        let h0 = epaper_significant_hash(&s);
+        // Bare TX/RX/RLY packet-counter increments (like the boot beacon) MUST NOT change hash!
+        s.tx_count = s.tx_count.wrapping_add(3);
+        s.rx_count = s.rx_count.wrapping_add(5);
+        s.relay_count = s.relay_count.wrapping_add(2);
+        s.last_rssi = -82;
+        assert_eq!(
+            epaper_significant_hash(&s),
+            h0,
+            "Ruling 1A: bare TX/RX/RLY counter increments must not trigger e-paper full refresh"
+        );
+        // Real event (peer discovered) MUST change hash!
+        s.peer_count = s.peer_count.wrapping_add(1);
+        assert_ne!(
+            epaper_significant_hash(&s),
+            h0,
+            "peer discovery must change e-paper significance hash"
+        );
+        // Dead radio -> distinct non-zero fault key; same fault stays identical (respects cooldown).
+        s.radio_ok = false;
+        let fk_rad = display_fault_key(&s);
+        assert_ne!(fk_rad, 0);
+        s.ble_rx_count = 99;
+        assert_eq!(
+            display_fault_key(&s),
+            fk_rad,
+            "repeated BLE traffic during same RADIO FAULT must keep identical fault_key"
+        );
+        s.fault_reason = Some("STORAGE FAULT");
+        let fk_sto = display_fault_key(&s);
+        assert_ne!(fk_sto, 0);
+        assert_ne!(
+            fk_sto, fk_rad,
+            "distinct fault reason must produce distinct fault_key"
+        );
+    }
+
+    // 6. `off_branding` preference: defaults OFF, persists across reboot, idempotent (0 writes
+    //    when unchanged), bounded to <= 4 writes/hour on rapid toggles, and `power_off` stub gone.
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let (mut app, sh, _panel) =
+            build_panel_app("OFF-TEST", true, RngMode::Good, store.clone(), 0, 0);
+        assert!(!app.off_branding(), "off_branding must default to false");
+        let w0 = store
+            .borrow()
+            .writes
+            .iter()
+            .filter(|k| k.as_str() == "ui_prefs.bin")
+            .count();
+        // Idempotent `set_off_branding(false)` causes 0 flash writes.
+        assert!(app.set_off_branding(false));
+        assert_eq!(
+            store
+                .borrow()
+                .writes
+                .iter()
+                .filter(|k| k.as_str() == "ui_prefs.bin")
+                .count(),
+            w0
+        );
+        // Toggle ON persists across reboot.
+        assert!(app.set_off_branding(true));
+        drop(app);
+
+        let (mut app2, sh2, _panel2) =
+            build_panel_app("OFF-TEST", true, RngMode::Good, store.clone(), 0, 0);
+        assert!(
+            app2.off_branding(),
+            "off_branding=true must persist across reboot in ui_prefs.bin"
+        );
+        // 50 rapid toggles inside 1 minute MUST be capped at <= 4 flash writes/hour!
+        let w_cap0 = store
+            .borrow()
+            .writes
+            .iter()
+            .filter(|k| k.as_str() == "ui_prefs.bin")
+            .count();
+        for i in 0..50u32 {
+            let _ = app2.set_off_branding(i % 2 == 0);
+        }
+        let w_cap1 = store
+            .borrow()
+            .writes
+            .iter()
+            .filter(|k| k.as_str() == "ui_prefs.bin")
+            .count();
+        assert!(
+            w_cap1 - w_cap0 <= 4,
+            "50 rapid off_branding toggles must be capped at <= 4 writes/h (got {})",
+            w_cap1 - w_cap0
+        );
+        // After 1 hour elapses, deferred final value (`false` at i=49) flushes cleanly on poll()!
+        sh2.now.set(sh2.now.get() + 3_700_000);
+        app2.poll();
+        drop(app2);
+        let (app3, _sh3, _panel3) = build_panel_app("OFF-TEST", true, RngMode::Good, store, 0, 0);
+        assert!(
+            !app3.off_branding(),
+            "deferred off_branding=false must flush once hourly cap rolls"
+        );
+        let _ = sh;
+    }
+
+    // 7. Rolling 1-hour cap, failed-write counting, deferred-save honesty, Page-3 hash fields,
+    //    and T5-S3 single-refresh boot via `set_default_ui_theme(Light)` before `finish_persistent_boot`.
+    {
+        // 7a. Rolling window (not fixed-from-boot): 4 toggles at t=55 min must STILL block at
+        //     t=65 min (only 10 min elapsed), and report `persisted=false` while deferred!
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let (mut app, sh, _panel) =
+            build_panel_app("ROLL-OFF", true, RngMode::Good, store.clone(), 0, 0);
+        sh.now.set(55 * 60_000);
+        assert!(app.set_off_branding(true));
+        assert!(app.set_off_branding(false));
+        assert!(app.set_off_branding(true));
+        assert!(app.set_off_branding(false));
+        // Advance past 60 min from boot (t=65 min): still only 10 min since the 4 writes!
+        sh.now.set(65 * 60_000);
+        assert!(
+            !app.set_off_branding(true),
+            "5th off_branding write 10 min after 4 writes must be deferred under rolling 1-hour cap"
+        );
+        assert!(app.is_off_branding_dirty());
+        let mut sess = companion_pair_and_cmd(&mut app, &sh, 0xF2);
+        let q = send_comp_cmd(&mut app, &sh, &mut sess, "off_branding");
+        assert!(
+            q.contains("off_branding=on") && q.contains("persisted=false"),
+            "deferred off_branding query must honestly report persisted=false, got: {q}"
+        );
+
+        // 7b. Failed flash writes MUST also count against the rolling 4/h cap!
+        let store_f = Rc::new(RefCell::new(StoreState::default()));
+        let (mut app_f, _sh_f, _panel_f) =
+            build_panel_app("FAIL-OFF", true, RngMode::Good, store_f.clone(), 0, 0);
+        let before_fail = store_f.borrow().writes.len();
+        store_f.borrow_mut().fail_write_key = Some("ui_prefs.bin");
+        for i in 0..10u32 {
+            assert!(!app_f.set_off_branding(i % 2 == 0));
+        }
+        // Now clear fail_write_key within the same hour: 4 failed attempts already filled the cap,
+        // so the 11th toggle MUST be deferred with 0 writes until the rolling hour expires!
+        store_f.borrow_mut().fail_write_key = None;
+        assert!(
+            !app_f.set_off_branding(true),
+            "failed off_branding write attempts must consume the 4/h rolling cap"
+        );
+        assert_eq!(store_f.borrow().writes.len(), before_fail);
+
+        // 7c. Page-3 e-paper significance hash MUST reflect `opaque_bridge_enabled` and `gw_rule_count`.
+        let mut s = _panel.borrow().last_state.unwrap_or_else(|| {
+            sh.now.set(65 * 60_000 + 2_000);
+            app.poll();
+            _panel.borrow().last_state.unwrap()
+        });
+        s.ui_page = 3;
+        let h3_base = epaper_significant_hash(&s);
+        s.opaque_bridge_enabled = !s.opaque_bridge_enabled;
+        assert_ne!(
+            epaper_significant_hash(&s),
+            h3_base,
+            "Page-3 e-paper hash must include opaque_bridge_enabled"
+        );
+        let h3_bridge = epaper_significant_hash(&s);
+        s.gw_rule_count = s.gw_rule_count.saturating_add(1);
+        assert_ne!(
+            epaper_significant_hash(&s),
+            h3_bridge,
+            "Page-3 e-paper hash must include gw_rule_count"
+        );
+
+        // 7d. T5-S3 `set_default_ui_theme(Light)` before `finish_persistent_boot()`:
+        //     `Unsupported` splash panel renders ONCE (not twice!) on both fresh boot and fault boot!
+        struct UnsupportedSplashPanel {
+            renders: Rc<RefCell<u32>>,
+            last_theme: Rc<RefCell<kestrel_bench_app::UiTheme>>,
+        }
+        impl DisplaySink for UnsupportedSplashPanel {
+            fn render(&mut self, s: &DisplayState) -> bool {
+                *self.renders.borrow_mut() += 1;
+                *self.last_theme.borrow_mut() = s.theme;
+                true
+            }
+        }
+        for is_fault in [false, true] {
+            let st_t5 = Rc::new(RefCell::new(StoreState::default()));
+            if is_fault {
+                st_t5.borrow_mut().io_error_once_on_read = Some("identity.bin");
+            }
+            let sh_t5 = Rc::new(Shared::default());
+            sh_t5.radio_present.set(true);
+            let renders = Rc::new(RefCell::new(0u32));
+            let last_theme = Rc::new(RefCell::new(kestrel_bench_app::UiTheme::Dark));
+            let mut app_t5 = BenchApp::new_persistent_staged(
+                "T5-S3-PRO",
+                NodeRole::Client,
+                Bus(sh_t5.clone()),
+                Sx126xHardwareConfig::default(),
+                Console(sh_t5.clone()),
+                Rng {
+                    seed: blake2s_256(b"T5-SINGLE-BOOT"),
+                    ctr: 0,
+                    calls: 0,
+                    mode: RngMode::Good,
+                },
+                Clock(sh_t5.clone()),
+                Led,
+                UnsupportedSplashPanel {
+                    renders: renders.clone(),
+                    last_theme: last_theme.clone(),
+                },
+                Store(st_t5),
+            );
+            app_t5.set_default_ui_theme(kestrel_bench_app::UiTheme::Light);
+            app_t5.finish_persistent_boot();
+            assert_eq!(
+                *renders.borrow(),
+                1,
+                "T5-S3 must perform exactly 1 boot render (is_fault={is_fault}), not 2"
+            );
+            assert_eq!(*last_theme.borrow(), kestrel_bench_app::UiTheme::Light);
+        }
+    }
+}
+
+/// PR #8 Must-Fix (`pd2`/`pd3`):
+/// 1. Refuses a new `@KS XX1` while an unapproved pairing is pending (`pairing_pending`).
+/// 2. Physical approval (`confirm_companion_pairing`) is blocked whenever a display-equipped
+///    panel is missing/undetected (`Some(None)`), busy mid-refresh (`Some(None)`), or still
+///    showing a stale SAS (`Some(Some(old_sas))`), and succeeds only once the exact active SAS
+///    has finished rendering on the glass (`Some(Some(sas))`).
+/// 3. A stored `Dark` theme (`ui_prefs.bin[0] == 0`) overrides `set_default_ui_theme(Light)`.
+#[test]
+fn pr8_pd2_pairing_pending_refusal_visibility_gate_and_stored_dark_theme() {
+    #[derive(Default)]
+    struct GateState {
+        present: Cell<bool>,
+        busy: Cell<bool>,
+        shown_sas: Cell<Option<u32>>,
+    }
+    struct GatedDisplay(Rc<GateState>);
+    impl DisplaySink for GatedDisplay {
+        fn render(&mut self, s: &DisplayState) -> bool {
+            if !self.0.present.get() || self.0.busy.get() {
+                return false;
+            }
+            self.0
+                .shown_sas
+                .set(if s.pending_pairing { s.pair_sas } else { None });
+            true
+        }
+        fn visible_pair_sas(&mut self) -> Option<Option<u32>> {
+            Some(if !self.0.present.get() || self.0.busy.get() {
+                None
+            } else {
+                self.0.shown_sas.get()
+            })
+        }
+    }
+
+    // Stored Dark theme (`0`) in ui_prefs.bin must override pre-boot `set_default_ui_theme(Light)`.
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    store
+        .borrow_mut()
+        .map
+        .insert("ui_prefs.bin".to_string(), vec![0u8; 12]);
+    let sh = Rc::new(Shared::default());
+    sh.radio_present.set(true);
+    let gate = Rc::new(GateState::default());
+    gate.present.set(false); // simulate missing/undetected display first
+    let mut app = BenchApp::new_persistent_staged(
+        "T5-S3-PRO",
+        NodeRole::Client,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Console(sh.clone()),
+        Rng::good(blake2s_256(b"PR8-PD2-GATE")),
+        Clock(sh.clone()),
+        Led,
+        GatedDisplay(gate.clone()),
+        Store(store),
+    );
+    app.set_default_ui_theme(kestrel_bench_app::UiTheme::Light);
+    app.finish_persistent_boot();
+    assert_eq!(
+        app.ui_theme(),
+        kestrel_bench_app::UiTheme::Dark,
+        "stored Dark theme (0) must override pre-boot default Light theme"
+    );
+
+    // Start pairing A while panel is missing -> button must NOT approve blindly.
+    let send_line = |app: &mut BenchApp<Bus, Console, Rng, Clock, Led, GatedDisplay, Store>,
+                     sh: &Rc<Shared>,
+                     line: &str| {
+        sh.input.borrow_mut().extend(line.bytes());
+        sh.input.borrow_mut().push_back(b'\n');
+        sh.now.set(sh.now.get() + 10);
+        app.poll();
+    };
+    let mut hs_a = CompanionHandshake::new([0x41; 32], [0x14; 32], true).unwrap();
+    let mut m1 = [0u8; 128];
+    let n1 = hs_a.write_msg1(&[], &mut m1).unwrap();
+    sh.out.borrow_mut().clear();
+    send_line(&mut app, &sh, &format!("@KS XX1 {}", hex(&m1[..n1])));
+    let xx2_hex = sh
+        .out
+        .borrow()
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS XX2 "))
+        .expect("XX2")
+        .to_string();
+    let mut dummy = [0u8; 64];
+    hs_a.read_msg2(&unhex(&xx2_hex), &mut dummy).unwrap();
+    let mut m3 = [0u8; 128];
+    let (n3, mut sess_a) = hs_a.write_msg3(&[], &mut m3).unwrap();
+    sess_a.set_authorized(true);
+    sh.out.borrow_mut().clear();
+    send_line(&mut app, &sh, &format!("@KS XX3 {}", hex(&m3[..n3])));
+    let sas_a: u32 = sh
+        .out
+        .borrow()
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS SAS "))
+        .expect("SAS A")[..6]
+        .parse()
+        .unwrap();
+    assert!(app.has_pending_companion_pairing());
+    assert!(
+        !app.confirm_companion_pairing(false),
+        "missing/undetected panel must refuse blind button approval"
+    );
+
+    // Second host attempts to restart pairing (`@KS XX1`) while A is pending -> refused!
+    let mut hs_b = CompanionHandshake::new([0x77; 32], [0x22; 32], true).unwrap();
+    let n1b = hs_b.write_msg1(&[], &mut m1).unwrap();
+    sh.out.borrow_mut().clear();
+    send_line(&mut app, &sh, &format!("@KS XX1 {}", hex(&m1[..n1b])));
+    assert!(
+        sh.out.borrow().contains("@KS ERR pairing_pending"),
+        "XX1 while pairing pending must be refused, got: {}",
+        sh.out.borrow()
+    );
+    assert!(app.has_pending_companion_pairing());
+
+    // Panel becomes present, but is still BUSY refreshing -> button still refused.
+    gate.present.set(true);
+    gate.busy.set(true);
+    gate.shown_sas.set(Some(sas_a ^ 1)); // stale code on glass
+    assert!(
+        !app.confirm_companion_pairing(false),
+        "BUSY e-paper panel must refuse button approval"
+    );
+
+    // Panel idle, but still showing a stale SAS -> button still refused.
+    gate.busy.set(false);
+    assert!(
+        !app.confirm_companion_pairing(false),
+        "stale SAS on glass must refuse button approval"
+    );
+
+    // Engine poll flushes the current SAS onto the idle panel -> button now approves!
+    sh.now.set(sh.now.get() + 1_000);
+    app.poll();
+    assert_eq!(gate.shown_sas.get(), Some(sas_a));
+    sh.out.borrow_mut().clear();
+    assert!(
+        app.confirm_companion_pairing(false),
+        "once exact SAS is drawn on idle glass, button must approve"
+    );
+    assert!(sh.out.borrow().contains("@KS AUTH_OK"));
+
+    // Companion `unpair` must clear the live session (NOT leave an unauth session stuck in
+    // `pairing_pending` forever), revoke the old session, and allow an immediate fresh pairing.
+    let mut ct = [0u8; 256];
+    let n_unpair = sess_a.encrypt_message(b"unpair", &mut ct).unwrap();
+    sh.out.borrow_mut().clear();
+    send_line(&mut app, &sh, &format!("@KS MSG {}", hex(&ct[..n_unpair])));
+    let unpair_rep_hex = sh
+        .out
+        .borrow()
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS MSG "))
+        .expect("encrypted unpair reply")
+        .to_string();
+    let mut pt = [0u8; 512];
+    let n_pt = sess_a
+        .decrypt_message(&unhex(&unpair_rep_hex), &mut pt)
+        .unwrap();
+    assert_eq!(core::str::from_utf8(&pt[..n_pt]).unwrap(), "ok unpaired");
+    assert!(
+        !app.has_pending_companion_pairing(),
+        "unpair must not leave a pending unauth session"
+    );
+    let n_stale = sess_a.encrypt_message(b"status", &mut ct).unwrap();
+    sh.out.borrow_mut().clear();
+    send_line(&mut app, &sh, &format!("@KS MSG {}", hex(&ct[..n_stale])));
+    assert!(
+        sh.out.borrow().contains("@KS ERR unauthorized"),
+        "old session must be rejected after unpair, got: {}",
+        sh.out.borrow()
+    );
+
+    // Fresh pairing from companion B immediately after unpair must succeed cleanly.
+    let mut hs_b2 = CompanionHandshake::new([0x77; 32], [0x33; 32], true).unwrap();
+    let n1b2 = hs_b2.write_msg1(&[], &mut m1).unwrap();
+    sh.out.borrow_mut().clear();
+    send_line(&mut app, &sh, &format!("@KS XX1 {}", hex(&m1[..n1b2])));
+    let xx2b_hex = sh
+        .out
+        .borrow()
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS XX2 "))
+        .expect("fresh XX2 after unpair (must not hit pairing_pending)")
+        .to_string();
+    hs_b2.read_msg2(&unhex(&xx2b_hex), &mut dummy).unwrap();
+    let (n3b2, mut sess_b2) = hs_b2.write_msg3(&[], &mut m3).unwrap();
+    sess_b2.set_authorized(true);
+    sh.out.borrow_mut().clear();
+    send_line(&mut app, &sh, &format!("@KS XX3 {}", hex(&m3[..n3b2])));
+    let sas_b2: u32 = sh
+        .out
+        .borrow()
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS SAS "))
+        .expect("SAS B2")[..6]
+        .parse()
+        .unwrap();
+    sh.now.set(sh.now.get() + 1_000);
+    app.poll();
+    assert_eq!(gate.shown_sas.get(), Some(sas_b2));
+    sh.out.borrow_mut().clear();
+    assert!(
+        app.confirm_companion_pairing(false),
+        "fresh companion B must approve cleanly after unpair"
+    );
+    assert!(sh.out.borrow().contains("@KS AUTH_OK"));
+    let n_st = sess_b2.encrypt_message(b"status", &mut ct).unwrap();
+    sh.out.borrow_mut().clear();
+    send_line(&mut app, &sh, &format!("@KS MSG {}", hex(&ct[..n_st])));
+    let st_hex = sh
+        .out
+        .borrow()
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS MSG "))
+        .expect("encrypted status reply on new bonded session")
+        .to_string();
+    let n_stp = sess_b2.decrypt_message(&unhex(&st_hex), &mut pt).unwrap();
+    assert!(
+        core::str::from_utf8(&pt[..n_stp])
+            .unwrap()
+            .starts_with("board=T5-S3-PRO "),
+        "expected status reply on newly bonded session"
+    );
 }

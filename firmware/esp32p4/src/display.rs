@@ -18,7 +18,9 @@ use esp_hal::{
     },
     peripherals::MIPI_DSI,
 };
-use kestrel_bench_app::{BleLinkUiState, ChatFilter, DisplaySink, DisplayState, UiTheme};
+use kestrel_bench_app::{
+    BleLinkUiState, ChatFilter, DisplaySink, DisplayState, SplashOutcome, UiTheme,
+};
 use kestrel_core::gateway::net_family;
 use kestrel_geotz::format_utc_offset;
 
@@ -573,6 +575,7 @@ pub struct Rm69a10Display<'d> {
     dpi: Option<DsiDpi<'d>>,
     fb_ptrs: [*const u8; 2],
     front_idx: usize,
+    shown_pair_sas: Option<u32>,
 }
 
 impl<'d> Rm69a10Display<'d> {
@@ -582,6 +585,7 @@ impl<'d> Rm69a10Display<'d> {
             dpi: None,
             fb_ptrs: [core::ptr::null(), core::ptr::null()],
             front_idx: 0,
+            shown_pair_sas: None,
         }
     }
 
@@ -695,17 +699,7 @@ impl<'d> Rm69a10Display<'d> {
             unsafe { core::slice::from_raw_parts_mut(aligned1 as *mut u8, FB_BYTES) };
         fb0.fill(0);
         fb1.fill(0);
-        fill_rect(fb0, 24, 28, WIDTH - 48, 76, DARK_PALETTE.header);
-        fill_rect(fb0, 24, 104, WIDTH - 48, 4, DARK_PALETTE.cyan);
-        draw_text(
-            fb0,
-            44,
-            52,
-            4,
-            "KESTREL v1 // P4",
-            DARK_PALETTE.text,
-            DARK_PALETTE.header,
-        );
+        // Leave framebuffer dark until engine's first render decides boot splash vs fault screen.
 
         let dpi_cfg = DpiConfig {
             virtual_channel: 0,
@@ -732,8 +726,32 @@ impl<'d> Rm69a10Display<'d> {
             dpi: Some(dpi),
             fb_ptrs: [aligned0 as *const u8, aligned1 as *const u8],
             front_idx: 0,
+            shown_pair_sas: None,
         })
     }
+}
+
+const AMOLED_SPLASH_RLE4: &[u8] =
+    include_bytes!("../../../assets/brand/splash/splash_k-wing_amoled_568x1232_rle4.bin");
+
+#[inline(never)]
+fn draw_boot_splash(fb: &mut [u8]) {
+    use kestrel_bench_app::splash::{
+        blend_rgb565_lut, decode_rle4_runs, SPLASH_BG_DARK, SPLASH_FG_RUSSET,
+    };
+    const LUT: [u16; 16] = blend_rgb565_lut(SPLASH_BG_DARK, SPLASH_FG_RUSSET);
+    let mut byte_off = 0usize;
+    decode_rle4_runs(AMOLED_SPLASH_RLE4, WIDTH * HEIGHT, |alpha, run| {
+        let [lo, hi] = LUT[usize::from(alpha & 0x0F)].to_le_bytes();
+        let end = byte_off.saturating_add(run.saturating_mul(2)).min(fb.len());
+        if let Some(slice) = fb.get_mut(byte_off..end) {
+            for px in slice.chunks_exact_mut(2) {
+                px[0] = lo;
+                px[1] = hi;
+            }
+        }
+        byte_off = end;
+    });
 }
 
 fn fill_rect(fb: &mut [u8], x0: usize, y0: usize, w: usize, h: usize, color: u16) {
@@ -1098,9 +1116,20 @@ fn draw_touch_keyboard(fb: &mut [u8], s: &DisplayState, p: &Palette) {
 }
 
 impl DisplaySink for Rm69a10Display<'_> {
-    fn render(&mut self, s: &DisplayState) {
+    fn render_boot_splash(&mut self) -> SplashOutcome {
         let Some(dpi) = self.dpi.as_mut() else {
-            return;
+            return SplashOutcome::Unsupported;
+        };
+        let fb = dpi.framebuffer_mut();
+        draw_boot_splash(fb);
+        dpi.commit();
+        self.front_idx ^= 1;
+        SplashOutcome::Shown
+    }
+
+    fn render(&mut self, s: &DisplayState) -> bool {
+        let Some(dpi) = self.dpi.as_mut() else {
+            return true;
         };
         let p = palette_for(s.theme);
         let fb = dpi.framebuffer_mut();
@@ -1132,11 +1161,11 @@ impl DisplaySink for Rm69a10Display<'_> {
             },
         );
         let mut pair_hdr = LineBuf::<24>::new();
-        let page_title = if let Some(fault) = s.fault_reason {
-            fault
-        } else if s.pending_pairing {
+        let page_title = if s.pending_pairing {
             let _ = write!(pair_hdr, "PAIR {:06}", s.pair_sas.unwrap_or(0));
             pair_hdr.as_str()
+        } else if let Some(fault) = s.fault_reason {
+            fault
         } else if rx_only_hdr {
             match s.ui_page {
                 1 => "KS // CHAT",
@@ -1155,7 +1184,7 @@ impl DisplaySink for Rm69a10Display<'_> {
             }
         };
         draw_text(fb, 40, 54, 3, page_title, HDR_WHITE, hdr_bg);
-        if rx_only_hdr && !s.pending_pairing {
+        if rx_only_hdr && !s.pending_pairing && s.fault_reason.is_none() {
             draw_pill(
                 fb,
                 244,
@@ -1220,7 +1249,7 @@ impl DisplaySink for Rm69a10Display<'_> {
             draw_touch_keyboard(fb, s, &p);
             dpi.commit();
             self.front_idx ^= 1;
-            return;
+            return true;
         }
 
         match s.ui_page {
@@ -1806,12 +1835,12 @@ impl DisplaySink for Rm69a10Display<'_> {
                 draw_text(fb, 44, 666, 3, l5.as_str(), p.text, p.card);
 
                 let mut l6 = LineBuf::<26>::new();
-                if s.fault_reason.is_some() {
-                    let _ = write!(l6, "HOLD 5S TO WIPE KENC");
-                    draw_text(fb, 44, 718, 3, l6.as_str(), p.red, p.card);
-                } else if s.pending_pairing {
+                if s.pending_pairing {
                     let _ = write!(l6, "PAIR SAS:{:06}", s.pair_sas.unwrap_or(0));
                     draw_text(fb, 44, 718, 4, l6.as_str(), p.amber, p.card);
+                } else if s.fault_reason.is_some() {
+                    let _ = write!(l6, "HOLD 5S TO WIPE KENC");
+                    draw_text(fb, 44, 718, 3, l6.as_str(), p.red, p.card);
                 } else if let Some(sas) = s.last_sas {
                     let _ = write!(l6, "SAS:{:06} {}dBm", sas, s.last_rssi);
                     draw_text(fb, 44, 718, 4, l6.as_str(), p.amber, p.card);
@@ -1897,6 +1926,16 @@ impl DisplaySink for Rm69a10Display<'_> {
 
         dpi.commit();
         self.front_idx ^= 1;
+        self.shown_pair_sas = if s.pending_pairing { s.pair_sas } else { None };
+        true
+    }
+
+    fn visible_pair_sas(&mut self) -> Option<Option<u32>> {
+        Some(if self.dpi.is_some() {
+            self.shown_pair_sas
+        } else {
+            None
+        })
     }
 
     fn dump_diagnostics(&mut self, include_fb: bool, emit: &mut dyn FnMut(&str)) {
