@@ -154,7 +154,7 @@ Decrypted application payloads (`GROUP_DATA`, `DM_DATA`) carry a compact **Deter
 - **`app_port = 0` (`Text`):** Key `1` is UTF-8 `tstr` (max 192 bytes on LoRa).
 - **`app_port = 1` (`Position`):** Key `1` is CBOR map `{ 0: lat_e7 (int), 1: lon_e7 (int), 2: alt_m (opt int), 3: precision_m (opt uint) }`.
 - **`app_port = 2` (`Telemetry`):** Key `1` is CBOR map `{ 0: batt_mv (opt uint), 1: uptime_s (opt uint), 2: ch_util_pct (opt uint), 3: tx_util_pct (opt uint) }`.
-- **`app_port = 3` (`SenderKeyDist`, DM-only):** Distributes the sender's ratcheted group Sender Key state over an authenticated forward-secret DM (`RFC-0003 §5`). MUST be rejected if received on `GROUP_DATA`.
+- **`app_port = 3` (`SenderKeyDist` / `SenderKeyReq`, DM-only):** Carries Mode A group sender-key distribution (`0xA5`/`0xA6` map `{0: 3, 1: group_id, 2: sender_epoch, 3: chain_key, 4: chain_seq[, 5: next_epoch_root]}`) and sender-key recovery requests (`0xA2` map `{0: 3, 1: group_id}`, 38 bytes exact) strictly over authenticated forward-secret `DM_DATA` (`RFC-0003 §5.1`). MUST be rejected if received on `GROUP_DATA`.
 - **`app_port = 4` (`Admin`, DM-only):** Remote administration commands (`RFC-0005 §3`). MUST be rejected if received on `GROUP_DATA` or without an authorized admin identity key.
 - **`app_port = 6` (`GatewayEnvelope`):** Carries external-network payloads with mandatory provenance and non-downgrade `trust_tier` (`RFC-0006 §4.3`).
 - **`app_port = 7` (`GatewayControl`, DM-only):** Piconet gateway capability discovery and admin-challenge-authenticated bridge policy management (`RFC-0006 §4.4`). MUST be rejected if received on `GROUP_DATA`.

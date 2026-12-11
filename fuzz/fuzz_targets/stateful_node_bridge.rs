@@ -6,7 +6,7 @@ use libfuzzer_sys::fuzz_target;
 
 use kestrel_core::crypto::NodeIdentity;
 use kestrel_core::gateway::GatewayEnvelope;
-use kestrel_core::group::{GroupChannel, GroupMode, SenderKeyDist};
+use kestrel_core::group::{GroupChannel, GroupMode, SenderKeyDist, SenderKeyReq};
 use kestrel_core::noise::NoiseHandshake;
 use kestrel_core::piconet::BleChunkReassembler;
 use kestrel_core::routing::NodeRole;
@@ -95,10 +95,12 @@ fuzz_target!(|data: &[u8]| {
         assert!(!matches!(rep.event, RxEvent::DmDelivered { .. }));
         assert!(!matches!(rep.event, RxEvent::AckVerified(_)));
         assert!(!matches!(rep.event, RxEvent::GroupDelivered { .. }));
+        assert!(!matches!(rep.event, RxEvent::SenderKeyRequested { .. }));
         let _ = bridge.prepare_uplink(frame);
         let _ = bridge.prepare_downlink(frame, tick, &mut dl);
         let _ = GatewayEnvelope::decode_cbor(frame);
         let _ = SenderKeyDist::decode_cbor(frame);
+        let _ = SenderKeyReq::decode_cbor(frame);
         let _ = ble_rx.push_chunk(frame, tick, &mut ble_out);
         tick = tick.saturating_add(25);
     }

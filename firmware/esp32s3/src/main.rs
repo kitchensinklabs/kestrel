@@ -635,7 +635,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let bt_connector =
             BleConnector::new(hw.bt, Default::default()).expect("BLE connector init");
 
-        let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info);
+        let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info, !app.is_fault_mode());
         let app_fut = async {
             let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
             let mut btn_down_since: Option<Instant> = None;
@@ -846,7 +846,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let mut last_tb_nav = Instant::now();
         let mut tdeck_page: u8 = 0;
 
-        let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info);
+        let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info, !app.is_fault_mode());
         let app_fut = async {
             let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
             loop {
@@ -1175,7 +1175,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let bt_connector =
             BleConnector::new(hw.bt, Default::default()).expect("BLE connector init");
 
-        let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info);
+        let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info, !app.is_fault_mode());
         let app_fut = async {
             let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
             let mut btn_down_since: Option<Instant> = None;
@@ -1363,7 +1363,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let bt_connector =
             BleConnector::new(hw.bt, Default::default()).expect("BLE connector init");
 
-        let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info);
+        let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info, !app.is_fault_mode());
         let app_fut = async {
             let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
             let mut boot_down_since: Option<Instant> = None;
@@ -1528,7 +1528,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let bt_connector =
             BleConnector::new(hw.bt, Default::default()).expect("BLE connector init");
 
-        let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info);
+        let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info, !app.is_fault_mode());
         let app_fut = async {
             let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
             let mut btn_down_since: Option<Instant> = None;
