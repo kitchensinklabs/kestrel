@@ -17,8 +17,9 @@ use core::sync::atomic::{AtomicU16, Ordering};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use kestrel_core::piconet::{
-    BleChannel, BleChunkFramer, BleChunkReassembler, PiconetInfoRecord, BLE_PICONET_INFO_UUID,
-    BLE_PICONET_RX_UUID, BLE_PICONET_SERVICE_UUID, BLE_PICONET_TX_UUID, PICONET_INFO_LEN,
+    BleChannel, BleChunkFramer, BleChunkReassembler, BleLinkAuthMsg, PiconetInfoRecord,
+    BLE_PICONET_INFO_UUID, BLE_PICONET_RX_UUID, BLE_PICONET_SERVICE_UUID, BLE_PICONET_TX_UUID,
+    PICONET_INFO_LEN,
 };
 use kestrel_core::wire::LORA_MAX_FRAME_LEN;
 use nrf_sdc::SoftdeviceController;
@@ -38,15 +39,20 @@ pub const L2CAP_CHANNELS_MAX: usize = 3;
 /// Complete Kestrel wire frame passed between the BLE GATT task and `BenchApp`.
 #[derive(Clone, Copy)]
 pub struct BleFramePkt {
-    /// Piconet peer slot index (`0..MAX_PICONET_PEERS`).
+    /// Piconet peer slot index (`0..MAX_PICONET_PEERS`), or `BLE_SLOT_ALL` for local broadcasts.
     pub slot: usize,
-    /// Raw RFC-0002 Kestrel wire frame bytes.
+    /// Optional explicit destination slot (`BLE_SLOT_ALL` = broadcast to all slots except `slot`).
+    pub target_slot: usize,
+    /// Raw RFC-0002 Kestrel wire frame or `BleLinkAuthMsg` bytes.
     pub buf: [u8; LORA_MAX_FRAME_LEN],
     /// Valid byte length in `buf`.
     pub len: usize,
     /// Link RSSI in dBm.
     pub rssi: i16,
 }
+
+/// Sentinel slot index indicating broadcast across all connected slots (excluding `slot`).
+pub const BLE_SLOT_ALL: usize = usize::MAX;
 
 /// BLE piconet connection lifecycle event delivered to `BenchApp`.
 #[derive(Clone, Copy)]
@@ -68,6 +74,14 @@ pub static BLE_RX_QUEUE: Channel<CriticalSectionRawMutex, BleFramePkt, 4> = Chan
 pub static BLE_TX_QUEUE: Channel<CriticalSectionRawMutex, BleFramePkt, 4> = Channel::new();
 /// BLE connection state changes -> `BenchApp`.
 pub static BLE_EVENT_QUEUE: Channel<CriticalSectionRawMutex, BleLinkEvent, 8> = Channel::new();
+
+#[cfg(feature = "ble-peripheral")]
+static SLOT_TX_QUEUES: [Channel<CriticalSectionRawMutex, BleFramePkt, 2>; 4] = [
+    Channel::new(),
+    Channel::new(),
+    Channel::new(),
+    Channel::new(),
+];
 
 #[cfg(feature = "ble-peripheral")]
 fn peripheral_adv_name() -> &'static [u8] {
@@ -122,18 +136,82 @@ fn static_random_addr_from_node_id(node_id: [u8; 8]) -> Address {
 fn process_ble_write_chunk(slot: usize, reasm: &mut BleChunkReassembler, data: &[u8], now_ms: u64) {
     let mut rx_frame = [0u8; kestrel_core::piconet::BLE_MAX_FRAME_LEN];
     if let Ok(Some(done)) = reasm.push_chunk(data, now_ms, &mut rx_frame) {
-        if done.chan == BleChannel::KestrelWire && done.len <= LORA_MAX_FRAME_LEN {
-            let mut pkt = BleFramePkt {
-                slot,
-                buf: [0u8; LORA_MAX_FRAME_LEN],
-                len: done.len,
-                rssi: -45,
-            };
-            if let (Some(src), Some(dst)) = (rx_frame.get(..done.len), pkt.buf.get_mut(..done.len))
-            {
-                dst.copy_from_slice(src);
-                let _ = BLE_RX_QUEUE.try_send(pkt);
+        if let Some(src) = rx_frame.get(..done.len) {
+            let is_auth = BleLinkAuthMsg::is_link_auth(src);
+            let chan_ok = (done.chan == BleChannel::KestrelWire && !is_auth)
+                || (done.chan == BleChannel::LinkAuth && is_auth);
+            if chan_ok && done.len <= LORA_MAX_FRAME_LEN {
+                let mut pkt = BleFramePkt {
+                    slot,
+                    target_slot: BLE_SLOT_ALL,
+                    buf: [0u8; LORA_MAX_FRAME_LEN],
+                    len: done.len,
+                    rssi: -45,
+                };
+                if let Some(dst) = pkt.buf.get_mut(..done.len) {
+                    dst.copy_from_slice(src);
+                    let _ = BLE_RX_QUEUE.try_send(pkt);
+                }
             }
+        }
+    }
+}
+
+#[cfg(feature = "ble-peripheral")]
+struct SlotScratch {
+    reasm: BleChunkReassembler,
+    chunk_buf: [u8; 204],
+}
+
+#[cfg(feature = "ble-peripheral")]
+#[inline(never)]
+fn init_slot_scratch() -> &'static mut [SlotScratch; 4] {
+    static SLOT_SCRATCH: StaticCell<[SlotScratch; 4]> = StaticCell::new();
+    SLOT_SCRATCH.init_with(|| {
+        core::array::from_fn(|_| SlotScratch {
+            reasm: BleChunkReassembler::new(),
+            chunk_buf: [0u8; 204],
+        })
+    })
+}
+
+#[cfg(feature = "ble-peripheral")]
+#[inline(never)]
+async fn notify_slot_frame<P: trouble_host::PacketPool>(
+    rx_char: &Characteristic<heapless::Vec<u8, 244>>,
+    conn: &GattConnection<'_, '_, P>,
+    tx_pkt: &BleFramePkt,
+    tx_seq: &mut u8,
+    chunk_buf: &mut [u8; 204],
+) {
+    use embassy_time::{Duration, Timer};
+    *tx_seq = tx_seq.wrapping_add(1);
+    let mtu = conn.raw().att_mtu();
+    let att_cap = if mtu >= 23 {
+        usize::from(mtu).saturating_sub(3).clamp(20, 200)
+    } else {
+        20
+    };
+    let Some(frame_slice) = tx_pkt.buf.get(..tx_pkt.len) else {
+        return;
+    };
+    let chan = if BleLinkAuthMsg::is_link_auth(frame_slice) {
+        BleChannel::LinkAuth
+    } else {
+        BleChannel::KestrelWire
+    };
+    if let Ok(mut framer) = BleChunkFramer::new(chan, *tx_seq, frame_slice, att_cap) {
+        let mut chunk_idx: u8 = 0;
+        while let Ok(Some(clen)) = framer.next_chunk(chunk_buf) {
+            if chunk_idx > 0 {
+                Timer::after(Duration::from_millis(20)).await;
+            }
+            if let Some(chunk) = chunk_buf.get(..clen) {
+                if rx_char.notify_raw(conn, chunk, false).await.is_err() {
+                    break;
+                }
+            }
+            chunk_idx = chunk_idx.saturating_add(1);
         }
     }
 }
@@ -239,12 +317,17 @@ pub async fn run_ble_piconet(
     let adv_slice = &adv_data[..adv_len];
     let scan_slice = &scan_data[..scan_len];
 
-    let run_slot = |slot: usize| {
+    let [scratch0, scratch1, scratch2, scratch3] = init_slot_scratch();
+    let run_slot = |slot: usize, scratch: &'static mut SlotScratch| {
         let adv_lock = &adv_lock;
         let server = &server;
         let active_mtu = &active_mtu;
+        let rx_char = &rx_char;
         async move {
+            use embassy_futures::select::{select, Either};
+            let mut slot_tx_seq: u8 = 0;
             loop {
+                while SLOT_TX_QUEUES[slot].try_receive().is_ok() {}
                 let raw_conn = {
                     let mut peripheral = adv_lock.lock().await;
                     if slot == 0 {
@@ -296,19 +379,30 @@ pub async fn run_ble_piconet(
                 let _ =
                     BLE_EVENT_QUEUE.try_send(BleLinkEvent::Connected(slot, peer_placeholder, -45));
 
-                let mut reasm = BleChunkReassembler::new();
+                scratch.reasm.reset();
 
                 loop {
-                    match conn.next().await {
-                        GattConnectionEvent::Disconnected { .. } => {
+                    match select(conn.next(), SLOT_TX_QUEUES[slot].receive()).await {
+                        Either::Second(tx_pkt) => {
+                            notify_slot_frame(
+                                rx_char,
+                                &conn,
+                                &tx_pkt,
+                                &mut slot_tx_seq,
+                                &mut scratch.chunk_buf,
+                            )
+                            .await;
+                        }
+                        Either::First(GattConnectionEvent::Disconnected { .. }) => {
                             if let Some(m) = active_mtu.get(slot) {
                                 m.store(0, Ordering::Relaxed);
                             }
+                            while SLOT_TX_QUEUES[slot].try_receive().is_ok() {}
                             log("[KESTREL BLE_DRV] role=peripheral transport=nrf_sdc state=disconnected\r\n");
                             let _ = BLE_EVENT_QUEUE.try_send(BleLinkEvent::Disconnected(slot));
                             break;
                         }
-                        GattConnectionEvent::Gatt { event } => {
+                        Either::First(GattConnectionEvent::Gatt { event }) => {
                             if let Some(m) = active_mtu.get(slot) {
                                 m.store(conn.raw().att_mtu(), Ordering::Relaxed);
                             }
@@ -318,7 +412,12 @@ pub async fn run_ble_piconet(
                                     if handle == tx_char.handle {
                                         let now_ms = Instant::now().as_millis();
                                         wev.with_data(|_off, data| {
-                                            process_ble_write_chunk(slot, &mut reasm, data, now_ms);
+                                            process_ble_write_chunk(
+                                                slot,
+                                                &mut scratch.reasm,
+                                                data,
+                                                now_ms,
+                                            );
                                         });
                                     }
                                     if let Ok(reply) = wev.accept() {
@@ -338,7 +437,7 @@ pub async fn run_ble_piconet(
                                 GattEvent::NotAllowed(_) => {}
                             }
                         }
-                        _ => {
+                        Either::First(_) => {
                             if let Some(m) = active_mtu.get(slot) {
                                 m.store(conn.raw().att_mtu(), Ordering::Relaxed);
                             }
@@ -351,38 +450,19 @@ pub async fn run_ble_piconet(
     };
 
     let tx_fut = async {
-        let mut tx_seq: u8 = 0;
-        let mut chunk_buf = [0u8; 244];
         loop {
             let tx_pkt = BLE_TX_QUEUE.receive().await;
-            tx_seq = tx_seq.wrapping_add(1);
-            let mut min_mtu: u16 = 0;
-            for slot_mtu in &active_mtu {
-                let m = slot_mtu.load(Ordering::Relaxed);
-                if m > 0 && (min_mtu == 0 || m < min_mtu) {
-                    min_mtu = m;
+            for (s, slot_mtu) in active_mtu.iter().enumerate() {
+                if slot_mtu.load(Ordering::Relaxed) == 0 {
+                    continue;
                 }
-            }
-            let att_cap = if min_mtu >= 23 {
-                usize::from(min_mtu).saturating_sub(3).clamp(20, 200)
-            } else {
-                20
-            };
-            if let Some(frame_slice) = tx_pkt.buf.get(..tx_pkt.len) {
-                if let Ok(mut framer) =
-                    BleChunkFramer::new(BleChannel::KestrelWire, tx_seq, frame_slice, att_cap)
-                {
-                    let mut chunk_idx: u8 = 0;
-                    while let Ok(Some(clen)) = framer.next_chunk(&mut chunk_buf) {
-                        if chunk_idx > 0 {
-                            Timer::after(Duration::from_millis(30)).await;
-                        }
-                        if let Some(chunk) = chunk_buf.get(..clen) {
-                            let _ = server.notify(&stack, rx_char.handle, chunk).await;
-                        }
-                        chunk_idx = chunk_idx.saturating_add(1);
-                    }
+                if tx_pkt.target_slot != BLE_SLOT_ALL && tx_pkt.target_slot != s {
+                    continue;
                 }
+                if tx_pkt.slot == s {
+                    continue;
+                }
+                let _ = SLOT_TX_QUEUES[s].try_send(tx_pkt);
             }
         }
     };
@@ -394,7 +474,12 @@ pub async fn run_ble_piconet(
         }
     };
 
-    let slots_fut = join4(run_slot(0), run_slot(1), run_slot(2), run_slot(3));
+    let slots_fut = join4(
+        run_slot(0, scratch0),
+        run_slot(1, scratch1),
+        run_slot(2, scratch2),
+        run_slot(3, scratch3),
+    );
     join(join(runner_fut, tx_fut), slots_fut).await;
 }
 
@@ -419,9 +504,9 @@ pub async fn run_ble_piconet(
         fn on_adv_reports(&self, reports: LeAdvReportsIter<'_>) {
             for r in reports.flatten() {
                 let data = r.data;
-                let has_name = data.windows(7).any(|w| w == b"KS-T3S3");
-                let has_uuid = data.windows(16).any(|w| w == self.target_svc_le);
-                if has_name || has_uuid {
+                // Match strictly on Kestrel's 128-bit KS-BLE-1 service UUID (all Kestrel
+                // peripherals place CompleteServiceUuids128 in ADV_IND; never match raw names).
+                if data.windows(16).any(|w| w == self.target_svc_le) {
                     let addr = Address {
                         kind: r.addr_kind,
                         addr: r.addr,
@@ -603,35 +688,43 @@ pub async fn run_ble_piconet(
                             if let Ok(Some(done)) =
                                 reasm.push_chunk(notif.as_ref(), now_ms, &mut rx_frame)
                             {
-                                if done.chan == BleChannel::KestrelWire
-                                    && done.len <= LORA_MAX_FRAME_LEN
-                                {
-                                    let mut pkt = BleFramePkt {
-                                        slot: 0,
-                                        buf: [0u8; LORA_MAX_FRAME_LEN],
-                                        len: done.len,
-                                        rssi: i16::from(adv_rssi),
-                                    };
-                                    if let (Some(src), Some(dst)) =
-                                        (rx_frame.get(..done.len), pkt.buf.get_mut(..done.len))
-                                    {
-                                        dst.copy_from_slice(src);
-                                        let _ = BLE_RX_QUEUE.try_send(pkt);
+                                if let Some(src) = rx_frame.get(..done.len) {
+                                    let is_auth = BleLinkAuthMsg::is_link_auth(src);
+                                    let chan_ok = (done.chan == BleChannel::KestrelWire
+                                        && !is_auth)
+                                        || (done.chan == BleChannel::LinkAuth && is_auth);
+                                    if chan_ok && done.len <= LORA_MAX_FRAME_LEN {
+                                        let mut pkt = BleFramePkt {
+                                            slot: 0,
+                                            target_slot: BLE_SLOT_ALL,
+                                            buf: [0u8; LORA_MAX_FRAME_LEN],
+                                            len: done.len,
+                                            rssi: i16::from(adv_rssi),
+                                        };
+                                        if let Some(dst) = pkt.buf.get_mut(..done.len) {
+                                            dst.copy_from_slice(src);
+                                            let _ = BLE_RX_QUEUE.try_send(pkt);
+                                        }
                                     }
                                 }
                             }
                         }
                         Either::Second(tx_pkt) => {
+                            if tx_pkt.target_slot != BLE_SLOT_ALL && tx_pkt.target_slot != 0 {
+                                continue;
+                            }
                             tx_seq = tx_seq.wrapping_add(1);
                             let att_cap =
                                 usize::from(conn.att_mtu()).saturating_sub(3).clamp(20, 240);
                             if let Some(frame_slice) = tx_pkt.buf.get(..tx_pkt.len) {
-                                if let Ok(mut framer) = BleChunkFramer::new(
-                                    BleChannel::KestrelWire,
-                                    tx_seq,
-                                    frame_slice,
-                                    att_cap,
-                                ) {
+                                let chan = if BleLinkAuthMsg::is_link_auth(frame_slice) {
+                                    BleChannel::LinkAuth
+                                } else {
+                                    BleChannel::KestrelWire
+                                };
+                                if let Ok(mut framer) =
+                                    BleChunkFramer::new(chan, tx_seq, frame_slice, att_cap)
+                                {
                                     while let Ok(Some(clen)) = framer.next_chunk(&mut chunk_buf) {
                                         if let Some(chunk) = chunk_buf.get(..clen) {
                                             if client

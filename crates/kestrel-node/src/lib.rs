@@ -639,6 +639,95 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         self.duty_cycle.record_tx(airtime);
     }
 
+    /// Check whether a BLE->LoRa bridged frame of `frame_len` bytes fits within BOTH the
+    /// dedicated 20% BLE bridge sub-budget and the overall 70% non-local relay ceiling (`RFC-0006 §2.3.4`).
+    #[must_use]
+    pub fn can_transmit_ble_bridge_airtime(&self, frame_len: usize) -> bool {
+        let airtime = self.estimate_airtime_ms(frame_len);
+        self.duty_cycle.can_transmit_ble_bridge(airtime)
+    }
+
+    /// Record completed BLE->LoRa bridged RF TX airtime into both the overall rolling window
+    /// and the dedicated bridge sub-budget window (`RFC-0006 §2.3.4`).
+    pub fn record_ble_bridge_tx_airtime(&mut self, frame_len: usize) {
+        let airtime = self.estimate_airtime_ms(frame_len);
+        self.duty_cycle.record_ble_bridge_tx(airtime);
+    }
+
+    /// Return `(used_ms, cap_ms)` for the rolling 60-minute BLE->LoRa bridge sub-budget.
+    #[must_use]
+    pub fn ble_bridge_budget_ms(&self) -> (u32, u32) {
+        (
+            self.duty_cycle.total_bridge_tx_ms(),
+            self.duty_cycle.bridge_budget_ms(),
+        )
+    }
+
+    /// Return `(total_tx_ms, relay_cap_ms, max_hourly_ms)` for the rolling 60-minute LoRa budget.
+    #[must_use]
+    pub fn lora_duty_budget_ms(&self) -> (u32, u32, u32) {
+        (
+            self.duty_cycle.total_tx_ms(),
+            self.duty_cycle.relay_budget_ms(),
+            self.duty_cycle.max_hourly_ms(),
+        )
+    }
+
+    /// Admit and rewrite a cryptographically verified BLE peer's 0-hop frame for BLE->LoRa
+    /// bridging under the dedicated 20% bridge sub-budget, `OpaqueRateLimiter`, and `RelaySeenRing`.
+    pub fn build_ble_bridge_lora_relay(
+        &mut self,
+        raw: &[u8],
+        now_ms: u64,
+        relay_out: &mut [u8],
+    ) -> (usize, Option<SlotWindow>) {
+        if self.role == NodeRole::Leaf || raw.len() > LORA_MAX_FRAME_LEN {
+            return (0, None);
+        }
+        let Ok(hdr) = FrameHeader::decode(raw, LORA_MAX_FRAME_LEN) else {
+            return (0, None);
+        };
+        if hdr.hop_limit == 0
+            || hdr.src_id == *self.identity.node_id()
+            || hdr.frame_type == FrameType::LinkControl
+        {
+            return (0, None);
+        }
+        if self.relay_ring.would_suppress(raw, now_ms) {
+            return (0, None);
+        }
+        if !self.opaque_limiter.allow(hdr.src_id, now_ms) {
+            self.security_counters.rate_limit_drops =
+                self.security_counters.rate_limit_drops.saturating_add(1);
+            return (0, None);
+        }
+        if !self.relay_ring.evaluate_relay(raw, now_ms) {
+            return (0, None);
+        }
+        let airtime = self.estimate_airtime_ms(raw.len());
+        if !self.duty_cycle.can_transmit_ble_bridge(airtime) {
+            self.security_counters.duty_cycle_refusals =
+                self.security_counters.duty_cycle_refusals.saturating_add(1);
+            return (0, None);
+        }
+        let Some(dst) = relay_out.get_mut(..raw.len()) else {
+            return (0, None);
+        };
+        dst.copy_from_slice(raw);
+        let our_handle = node_handle(self.identity.node_id());
+        if let Some(h) = dst.first_mut() {
+            *h = hdr.hop_limit.saturating_sub(1);
+        }
+        let handle_le = our_handle.to_le_bytes();
+        if let Some(r) = dst.get_mut(4..6) {
+            r.copy_from_slice(&handle_le);
+        }
+        if !self.defer_tx_accounting {
+            self.duty_cycle.record_ble_bridge_tx(airtime);
+        }
+        (raw.len(), csma_rebroadcast_window(self.role, 0.0))
+    }
+
     /// Configure active LoRa modem parameters for accurate regional duty-cycle airtime (`KST-15`).
     pub fn set_lora_airtime_params(&mut self, params: LoRaAirtimeParams) {
         self.airtime_params = params;

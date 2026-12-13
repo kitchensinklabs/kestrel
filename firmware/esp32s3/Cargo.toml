@@ -5,7 +5,7 @@ name = "kestrel-fw-esp32s3"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
-description = "Kestrel v1 bare-metal Rust firmware for ESP32-S3 SX1262 boards (T3-S3, T-Deck, Seeed XIAO ESP32-S3, LilyGO T5-S3 E-Paper Pro, B&Q Station G2, Heltec Wireless Paper v1.1)"
+description = "Kestrel v1 bare-metal Rust firmware for ESP32-S3 boards (T3-S3, T-Deck, Seeed XIAO ESP32-S3, LilyGO T5-S3 E-Paper Pro, B&Q Station G2, Heltec Wireless Paper v1.1, LilyGO T-Dongle-S3)"
 
 [features]
 default = ["tdeck"]
@@ -15,6 +15,7 @@ xiao-s3 = ["esp-println/jtag-serial"]
 t5s3-pro = ["esp-println/jtag-serial"]
 station-g2 = ["esp-println/jtag-serial"]
 heltec-paper = ["esp-println/uart"]
+tdongle-s3 = ["ble-peripheral", "esp-println/jtag-serial"]
 ble-peripheral = []
 bench-dev = ["kestrel-bench-app/insecure-bench-group", "kestrel-bench-app/debug-plaintext-cli"]
 

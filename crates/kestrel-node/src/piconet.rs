@@ -31,6 +31,11 @@ pub struct PiconetPeerSlot {
     pub last_seen_ms: u64,
     /// Latest BLE link RSSI in dBm.
     pub ble_rssi_dbm: i16,
+    /// Cryptographically verified 64-bit Kestrel `NodeId` after live 1-RTT Ed25519 link-auth
+    /// (`RFC-0006 §3.4`). `None` until our fresh per-connection challenge is strictly verified.
+    pub verified_node_id: Option<[u8; 8]>,
+    /// Single-use 128-bit CSPRNG challenge nonce currently outstanding for this connection.
+    pending_challenge_nonce: Option<[u8; 16]>,
 }
 
 impl PiconetPeerSlot {
@@ -47,6 +52,8 @@ impl PiconetPeerSlot {
             },
             last_seen_ms: 0,
             ble_rssi_dbm: 0,
+            verified_node_id: None,
+            pending_challenge_nonce: None,
         }
     }
 }
@@ -103,6 +110,8 @@ impl PiconetManager {
             info,
             last_seen_ms: now_ms,
             ble_rssi_dbm,
+            verified_node_id: None,
+            pending_challenge_nonce: None,
         };
         if let Some(rx) = self.reassemblers.get_mut(slot) {
             rx.reset();
@@ -128,6 +137,77 @@ impl PiconetManager {
                 entry.ble_rssi_dbm = ble_rssi_dbm;
             }
         }
+    }
+
+    /// Returns `true` when `slot` is currently connected.
+    #[must_use]
+    pub fn is_slot_connected(&self, slot: usize) -> bool {
+        self.peers.get(slot).is_some_and(|p| p.connected)
+    }
+
+    /// Store a fresh 1-use CSPRNG link-auth challenge nonce for connected `slot`.
+    pub fn set_slot_challenge_nonce(&mut self, slot: usize, nonce: [u8; 16]) -> bool {
+        let Some(entry) = self.peers.get_mut(slot) else {
+            return false;
+        };
+        if !entry.connected {
+            return false;
+        }
+        entry.pending_challenge_nonce = Some(nonce);
+        true
+    }
+
+    /// Return the outstanding link-auth challenge nonce for connected `slot`.
+    #[must_use]
+    pub fn pending_challenge_nonce(&self, slot: usize) -> Option<[u8; 16]> {
+        self.peers
+            .get(slot)
+            .filter(|p| p.connected)
+            .and_then(|p| p.pending_challenge_nonce)
+    }
+
+    /// Record live Ed25519 verification for connected `slot`, consuming its 1-use nonce.
+    pub fn mark_slot_verified(&mut self, slot: usize, verified_id: [u8; 8], now_ms: u64) -> bool {
+        let Some(entry) = self.peers.get_mut(slot) else {
+            return false;
+        };
+        if !entry.connected {
+            return false;
+        }
+        entry.verified_node_id = Some(verified_id);
+        entry.node_id = verified_id;
+        entry.info.node_id = verified_id;
+        entry.pending_challenge_nonce = None;
+        entry.last_seen_ms = now_ms;
+        true
+    }
+
+    /// Return the cryptographically verified `NodeId` bound to connected `slot`, if any.
+    #[must_use]
+    pub fn verified_peer_id(&self, slot: usize) -> Option<[u8; 8]> {
+        self.peers
+            .get(slot)
+            .filter(|p| p.connected)
+            .and_then(|p| p.verified_node_id)
+    }
+
+    /// Number of connected BLE piconet slots that completed live Ed25519 link-auth.
+    #[must_use]
+    pub fn verified_count(&self) -> usize {
+        self.peers
+            .iter()
+            .filter(|p| p.connected && p.verified_node_id.is_some())
+            .count()
+    }
+
+    /// Find the active, cryptographically verified BLE piconet slot for `node_id`.
+    #[must_use]
+    pub fn verified_slot_for(&self, node_id: &[u8; 8], now_ms: u64) -> Option<usize> {
+        self.peers.iter().position(|p| {
+            p.connected
+                && p.verified_node_id == Some(*node_id)
+                && now_ms.saturating_sub(p.last_seen_ms) <= PICONET_PEER_ACTIVE_TTL_MS
+        })
     }
 
     /// Number of currently connected BLE piconet peers.

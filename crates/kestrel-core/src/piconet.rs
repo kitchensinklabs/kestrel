@@ -7,8 +7,11 @@
 //! `KS_PICONET_INFO` discovery record codec, and the bounded 4-byte chunk
 //! framer/reassembler for BLE ATT_MTU sizes from 23 B (`20 B` payload) to 512 B.
 
+use ed25519_dalek::{Signature, VerifyingKey};
 use zeroize::Zeroize;
 
+use crate::crypto::{derive_node_id, NodeIdentity};
+use crate::routing::RelaySeenRing;
 use crate::wire::HEADER_LEN;
 
 /// `KS-BLE-1` framing protocol version byte.
@@ -31,6 +34,30 @@ pub const PICONET_INFO_LEN: usize = 40;
 
 /// Maximum concurrent BLE piconet peripherals per handheld (`RFC-0006 §3.3`).
 pub const MAX_PICONET_PEERS: usize = 4;
+
+/// Maximum BLE piconet forwarded frames per second (`RFC-0006 §2.3.3`).
+pub const MAX_PICONET_FRAMES_PER_SEC: u16 = 20;
+
+/// Default TTL for BLE piconet forwarding deduplication (`60 s`).
+pub const PICONET_SEEN_TTL_MS: u64 = 60_000;
+
+/// Magic header for `KS-BLE-1` live Ed25519 link-auth frames (`BleChannel::LinkAuth`).
+pub const BLE_LINK_AUTH_MAGIC: [u8; 4] = *b"KSLA";
+
+/// Protocol version byte for `BleLinkAuthMsg`.
+pub const BLE_LINK_AUTH_VER: u8 = 0x01;
+
+/// Exact byte length of a `BleLinkAuthMsg::Challenge` payload.
+pub const BLE_LINK_AUTH_CHALLENGE_LEN: usize = 30;
+
+/// Exact byte length of a `BleLinkAuthMsg::Response` payload.
+pub const BLE_LINK_AUTH_RESPONSE_LEN: usize = 126;
+
+/// Domain separation label for live BLE link-identity signatures (`RFC-0006 §3.4`).
+pub const BLE_LINK_AUTH_DOMAIN: &[u8; 24] = b"kestrel-v1-ble-link-auth";
+
+const BLE_LINK_AUTH_OP_CHALLENGE: u8 = 0x01;
+const BLE_LINK_AUTH_OP_RESPONSE: u8 = 0x02;
 
 /// Deterministic 128-bit GATT Service UUID (`BLAKE2s-128("kestrel-v1-ble-piconet-service")`, RFC 4122).
 pub const BLE_PICONET_SERVICE_UUID: [u8; 16] = [
@@ -77,6 +104,8 @@ pub enum BleChannel {
     KestrelWire = 0,
     /// RFC-0005 §2.1 Companion `Noise_XX`/`Noise_IK` control frame.
     CompanionNoise = 1,
+    /// RFC-0006 §3.4 1-RTT Ed25519 BLE link-identity challenge-response frame.
+    LinkAuth = 2,
 }
 
 impl BleChannel {
@@ -84,6 +113,7 @@ impl BleChannel {
         match bits {
             0 => Ok(Self::KestrelWire),
             1 => Ok(Self::CompanionNoise),
+            2 => Ok(Self::LinkAuth),
             _ => Err(BleFrameError::InvalidFlags),
         }
     }
@@ -451,7 +481,335 @@ impl BleChunkReassembler {
     }
 }
 
+/// RFC-0006 §2.3.3 BLE piconet fairness rate limiter (strictly independent of LoRa limiters).
+#[derive(Debug, Clone, Copy)]
+pub struct PiconetRateLimiter {
+    window_start_ms: u64,
+    count: u16,
+    max_per_sec: u16,
+    initialized: bool,
+}
+
+impl Default for PiconetRateLimiter {
+    fn default() -> Self {
+        Self::new(MAX_PICONET_FRAMES_PER_SEC)
+    }
+}
+
+impl PiconetRateLimiter {
+    /// Create a piconet rate limiter permitting at most `max_per_sec` frames per 1,000 ms window.
+    #[must_use]
+    pub const fn new(max_per_sec: u16) -> Self {
+        Self {
+            window_start_ms: 0,
+            count: 0,
+            max_per_sec,
+            initialized: false,
+        }
+    }
+
+    /// Returns `true` if another BLE piconet frame may be forwarded at `now_ms`.
+    pub fn allow(&mut self, now_ms: u64) -> bool {
+        if self.max_per_sec == 0 {
+            return false;
+        }
+        if !self.initialized || now_ms.saturating_sub(self.window_start_ms) >= 1_000 {
+            self.window_start_ms = now_ms;
+            self.count = 1;
+            self.initialized = true;
+            return true;
+        }
+        if self.count < self.max_per_sec {
+            self.count = self.count.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PiconetSeenEntry {
+    used: bool,
+    digest: [u8; 12],
+    last_ms: u64,
+}
+
+impl PiconetSeenEntry {
+    const fn empty() -> Self {
+        Self {
+            used: false,
+            digest: [0u8; 12],
+            last_ms: 0,
+        }
+    }
+}
+
+/// Separate zero-heap BLE forwarding deduplication ring (independent of LoRa `RelaySeenRing`).
+pub struct PiconetSeenRing<const CAP: usize> {
+    entries: [PiconetSeenEntry; CAP],
+    len: usize,
+    ttl_ms: u64,
+}
+
+impl<const CAP: usize> PiconetSeenRing<CAP> {
+    /// Construct an empty BLE piconet deduplication ring with `ttl_ms` expiry.
+    #[must_use]
+    pub const fn new(ttl_ms: u64) -> Self {
+        Self {
+            entries: [PiconetSeenEntry::empty(); CAP],
+            len: 0,
+            ttl_ms,
+        }
+    }
+
+    /// Record `frame` if not seen within `ttl_ms` and return `true` when it should be forwarded.
+    pub fn allow_forward(&mut self, frame: &[u8], now_ms: u64) -> bool {
+        let Some(digest) = RelaySeenRing::<1>::frame_digest(frame) else {
+            return false;
+        };
+        for i in 0..self.len {
+            if let Some(e) = self.entries.get_mut(i) {
+                if e.used && e.digest == digest {
+                    if now_ms.saturating_sub(e.last_ms) >= self.ttl_ms {
+                        e.last_ms = now_ms;
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        }
+        if CAP == 0 {
+            return true;
+        }
+        if self.len >= CAP {
+            self.entries.copy_within(1.., 0);
+            self.len = CAP - 1;
+        }
+        if let Some(slot) = self.entries.get_mut(self.len) {
+            *slot = PiconetSeenEntry {
+                used: true,
+                digest,
+                last_ms: now_ms,
+            };
+            self.len += 1;
+        }
+        true
+    }
+}
+
+/// Live 1-RTT Ed25519 BLE link-identity challenge-response message (`RFC-0006 §3.4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BleLinkAuthMsg {
+    /// Fresh per-connection CSPRNG challenge emitted upon BLE connect.
+    Challenge {
+        /// Challenger's 64-bit Kestrel `NodeId`.
+        challenger_id: [u8; 8],
+        /// Fresh 128-bit CSPRNG challenge nonce bound to the challenger's slot.
+        nonce: [u8; 16],
+    },
+    /// Signed response proving live possession of `responder_id`'s Ed25519 private key.
+    Response {
+        /// Responder's 64-bit Kestrel `NodeId` (`BLAKE2s-256(ed_pub)[0..8]`).
+        responder_id: [u8; 8],
+        /// Echoed 128-bit challenge nonce.
+        nonce: [u8; 16],
+        /// Responder's 32-byte Ed25519 public verifying key.
+        ed_pub: [u8; 32],
+        /// Strict Ed25519 signature over `BLE_LINK_AUTH_DOMAIN || nonce || responder_id || challenger_id`.
+        ed_sig: [u8; 64],
+    },
+}
+
+/// Build the canonical 56-byte signing transcript for `BleLinkAuthMsg::Response`.
+#[must_use]
+pub fn ble_link_auth_signing_input(
+    nonce: &[u8; 16],
+    responder_id: &[u8; 8],
+    challenger_id: &[u8; 8],
+) -> [u8; 56] {
+    let mut msg = [0u8; 56];
+    if let Some(s) = msg.get_mut(0..24) {
+        s.copy_from_slice(BLE_LINK_AUTH_DOMAIN);
+    }
+    if let Some(s) = msg.get_mut(24..40) {
+        s.copy_from_slice(nonce);
+    }
+    if let Some(s) = msg.get_mut(40..48) {
+        s.copy_from_slice(responder_id);
+    }
+    if let Some(s) = msg.get_mut(48..56) {
+        s.copy_from_slice(challenger_id);
+    }
+    msg
+}
+
+impl BleLinkAuthMsg {
+    /// Returns `true` if `raw` begins with the 4-byte `BLE_LINK_AUTH_MAGIC` prefix.
+    #[must_use]
+    pub fn is_link_auth(raw: &[u8]) -> bool {
+        raw.get(..4) == Some(BLE_LINK_AUTH_MAGIC.as_slice())
+    }
+
+    /// Construct a signed `Response` proving `identity` controls its Ed25519 key for `(nonce, challenger_id)`.
+    #[must_use]
+    pub fn build_response(
+        identity: &NodeIdentity,
+        challenger_id: [u8; 8],
+        nonce: [u8; 16],
+    ) -> Self {
+        let responder_id = *identity.node_id();
+        let signing_input = ble_link_auth_signing_input(&nonce, &responder_id, &challenger_id);
+        let ed_sig = identity.sign(&signing_input);
+        Self::Response {
+            responder_id,
+            nonce,
+            ed_pub: *identity.ed_pub(),
+            ed_sig,
+        }
+    }
+
+    /// Encode this link-auth message into `out`.
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, BleFrameError> {
+        match *self {
+            Self::Challenge {
+                challenger_id,
+                nonce,
+            } => {
+                if out.len() < BLE_LINK_AUTH_CHALLENGE_LEN {
+                    return Err(BleFrameError::BufferTooSmall);
+                }
+                if let Some(s) = out.get_mut(0..4) {
+                    s.copy_from_slice(&BLE_LINK_AUTH_MAGIC);
+                }
+                if let Some(b) = out.get_mut(4) {
+                    *b = BLE_LINK_AUTH_VER;
+                }
+                if let Some(b) = out.get_mut(5) {
+                    *b = BLE_LINK_AUTH_OP_CHALLENGE;
+                }
+                if let Some(s) = out.get_mut(6..14) {
+                    s.copy_from_slice(&challenger_id);
+                }
+                if let Some(s) = out.get_mut(14..30) {
+                    s.copy_from_slice(&nonce);
+                }
+                Ok(BLE_LINK_AUTH_CHALLENGE_LEN)
+            }
+            Self::Response {
+                responder_id,
+                nonce,
+                ed_pub,
+                ed_sig,
+            } => {
+                if out.len() < BLE_LINK_AUTH_RESPONSE_LEN {
+                    return Err(BleFrameError::BufferTooSmall);
+                }
+                if let Some(s) = out.get_mut(0..4) {
+                    s.copy_from_slice(&BLE_LINK_AUTH_MAGIC);
+                }
+                if let Some(b) = out.get_mut(4) {
+                    *b = BLE_LINK_AUTH_VER;
+                }
+                if let Some(b) = out.get_mut(5) {
+                    *b = BLE_LINK_AUTH_OP_RESPONSE;
+                }
+                if let Some(s) = out.get_mut(6..14) {
+                    s.copy_from_slice(&responder_id);
+                }
+                if let Some(s) = out.get_mut(14..30) {
+                    s.copy_from_slice(&nonce);
+                }
+                if let Some(s) = out.get_mut(30..62) {
+                    s.copy_from_slice(&ed_pub);
+                }
+                if let Some(s) = out.get_mut(62..126) {
+                    s.copy_from_slice(&ed_sig);
+                }
+                Ok(BLE_LINK_AUTH_RESPONSE_LEN)
+            }
+        }
+    }
+
+    /// Decode a `BleLinkAuthMsg` from `raw`.
+    pub fn decode(raw: &[u8]) -> Result<Self, BleFrameError> {
+        if raw.len() < 6 || !Self::is_link_auth(raw) {
+            return Err(BleFrameError::InvalidLength);
+        }
+        if raw.get(4).copied() != Some(BLE_LINK_AUTH_VER) {
+            return Err(BleFrameError::UnsupportedVersion);
+        }
+        match raw.get(5).copied() {
+            Some(BLE_LINK_AUTH_OP_CHALLENGE) => {
+                if raw.len() != BLE_LINK_AUTH_CHALLENGE_LEN {
+                    return Err(BleFrameError::InvalidLength);
+                }
+                let mut challenger_id = [0u8; 8];
+                let mut nonce = [0u8; 16];
+                challenger_id.copy_from_slice(raw.get(6..14).ok_or(BleFrameError::InvalidLength)?);
+                nonce.copy_from_slice(raw.get(14..30).ok_or(BleFrameError::InvalidLength)?);
+                Ok(Self::Challenge {
+                    challenger_id,
+                    nonce,
+                })
+            }
+            Some(BLE_LINK_AUTH_OP_RESPONSE) => {
+                if raw.len() != BLE_LINK_AUTH_RESPONSE_LEN {
+                    return Err(BleFrameError::InvalidLength);
+                }
+                let mut responder_id = [0u8; 8];
+                let mut nonce = [0u8; 16];
+                let mut ed_pub = [0u8; 32];
+                let mut ed_sig = [0u8; 64];
+                responder_id.copy_from_slice(raw.get(6..14).ok_or(BleFrameError::InvalidLength)?);
+                nonce.copy_from_slice(raw.get(14..30).ok_or(BleFrameError::InvalidLength)?);
+                ed_pub.copy_from_slice(raw.get(30..62).ok_or(BleFrameError::InvalidLength)?);
+                ed_sig.copy_from_slice(raw.get(62..126).ok_or(BleFrameError::InvalidLength)?);
+                Ok(Self::Response {
+                    responder_id,
+                    nonce,
+                    ed_pub,
+                    ed_sig,
+                })
+            }
+            _ => Err(BleFrameError::InvalidFlags),
+        }
+    }
+}
+
+/// Strictly verify a peer's `BleLinkAuthMsg::Response` against our local `challenger_id` and
+/// single-use `expected_nonce` (`RFC-0006 §3.4`).
+#[must_use]
+pub fn verify_ble_link_auth_response(
+    expected_challenger_id: &[u8; 8],
+    expected_nonce: &[u8; 16],
+    responder_id: &[u8; 8],
+    nonce: &[u8; 16],
+    ed_pub: &[u8; 32],
+    ed_sig: &[u8; 64],
+) -> bool {
+    if nonce != expected_nonce || responder_id == expected_challenger_id {
+        return false;
+    }
+    if responder_id.iter().all(|&b| b == 0) {
+        return false;
+    }
+    let Ok(derived) = derive_node_id(ed_pub) else {
+        return false;
+    };
+    if &derived != responder_id {
+        return false;
+    }
+    let Ok(vk) = VerifyingKey::from_bytes(ed_pub) else {
+        return false;
+    };
+    let sig = Signature::from_bytes(ed_sig);
+    let signing_input = ble_link_auth_signing_input(nonce, responder_id, expected_challenger_id);
+    vk.verify_strict(&signing_input, &sig).is_ok()
+}
+
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -584,5 +942,118 @@ mod tests {
             rx.push_chunk(bad_flags.get(..l0).unwrap_or(&[]), 600, &mut out),
             Err(BleFrameError::InvalidFlags)
         );
+    }
+
+    #[test]
+    fn piconet_rate_limiter_enforces_20_per_sec_independently() {
+        let mut lim = PiconetRateLimiter::default();
+        for _ in 0..MAX_PICONET_FRAMES_PER_SEC {
+            assert!(lim.allow(1_000));
+        }
+        assert!(!lim.allow(1_500));
+        assert!(lim.allow(2_000));
+    }
+
+    #[test]
+    fn ble_link_auth_challenge_response_strictly_verifies_and_rejects_forgeries() {
+        let alice = NodeIdentity::from_seeds([0x11; 32], [0x22; 32]).unwrap();
+        let bob = NodeIdentity::from_seeds([0x33; 32], [0x44; 32]).unwrap();
+        let nonce = [0xA5u8; 16];
+
+        let chal = BleLinkAuthMsg::Challenge {
+            challenger_id: *alice.node_id(),
+            nonce,
+        };
+        let mut buf = [0u8; 160];
+        let clen = chal.encode(&mut buf).unwrap();
+        assert_eq!(clen, BLE_LINK_AUTH_CHALLENGE_LEN);
+        assert!(BleLinkAuthMsg::is_link_auth(&buf[..clen]));
+        assert_eq!(BleLinkAuthMsg::decode(&buf[..clen]), Ok(chal));
+
+        let resp = BleLinkAuthMsg::build_response(&bob, *alice.node_id(), nonce);
+        let rlen = resp.encode(&mut buf).unwrap();
+        assert_eq!(rlen, BLE_LINK_AUTH_RESPONSE_LEN);
+        let decoded = BleLinkAuthMsg::decode(&buf[..rlen]).unwrap();
+        assert_eq!(decoded, resp);
+
+        let BleLinkAuthMsg::Response {
+            responder_id,
+            nonce: r_nonce,
+            ed_pub,
+            ed_sig,
+        } = decoded
+        else {
+            panic!("expected Response");
+        };
+        assert!(verify_ble_link_auth_response(
+            alice.node_id(),
+            &nonce,
+            &responder_id,
+            &r_nonce,
+            &ed_pub,
+            &ed_sig
+        ));
+        let mut wrong_nonce = nonce;
+        wrong_nonce[0] ^= 1;
+        assert!(!verify_ble_link_auth_response(
+            alice.node_id(),
+            &wrong_nonce,
+            &responder_id,
+            &r_nonce,
+            &ed_pub,
+            &ed_sig
+        ));
+        assert!(!verify_ble_link_auth_response(
+            &[0x99; 8],
+            &nonce,
+            &responder_id,
+            &r_nonce,
+            &ed_pub,
+            &ed_sig
+        ));
+        let self_resp = BleLinkAuthMsg::build_response(&alice, *alice.node_id(), nonce);
+        if let BleLinkAuthMsg::Response {
+            responder_id: sid,
+            nonce: sn,
+            ed_pub: sp,
+            ed_sig: ss,
+        } = self_resp
+        {
+            assert!(!verify_ble_link_auth_response(
+                alice.node_id(),
+                &nonce,
+                &sid,
+                &sn,
+                &sp,
+                &ss
+            ));
+        }
+        let mut bad_sig = ed_sig;
+        bad_sig[0] ^= 0x80;
+        assert!(!verify_ble_link_auth_response(
+            alice.node_id(),
+            &nonce,
+            &responder_id,
+            &r_nonce,
+            &ed_pub,
+            &bad_sig
+        ));
+        let mut framer =
+            BleChunkFramer::new(BleChannel::LinkAuth, 1, &buf[..rlen], BLE_MIN_ATT_PAYLOAD)
+                .unwrap();
+        let mut reasm = BleChunkReassembler::new();
+        let mut chunk = [0u8; 20];
+        let mut out = [0u8; BLE_MAX_FRAME_LEN];
+        let mut got = None;
+        while let Ok(Some(n)) = framer.next_chunk(&mut chunk) {
+            if let Ok(Some(m)) = reasm.push_chunk(&chunk[..n], 1_000, &mut out) {
+                got = Some(m);
+            }
+        }
+        assert_eq!(
+            got.map(|m| (m.chan, m.len)),
+            Some((BleChannel::LinkAuth, rlen))
+        );
+        assert_eq!(&out[..rlen], &buf[..rlen]);
     }
 }

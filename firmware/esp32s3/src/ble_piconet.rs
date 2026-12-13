@@ -10,14 +10,17 @@
 //!   subscribing to `RX`, and exchanging `KS-BLE-1` chunks carrying full encrypted Kestrel frames.
 
 #[cfg(feature = "ble-peripheral")]
-use core::sync::atomic::{AtomicU16, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
+#[cfg(feature = "ble-peripheral")]
+use embassy_sync::signal::Signal;
 use esp_radio::ble::controller::BleConnector;
 use kestrel_core::piconet::{
-    BleChannel, BleChunkFramer, BleChunkReassembler, PiconetInfoRecord, BLE_PICONET_INFO_UUID,
-    BLE_PICONET_RX_UUID, BLE_PICONET_SERVICE_UUID, BLE_PICONET_TX_UUID, PICONET_INFO_LEN,
+    BleChannel, BleChunkFramer, BleChunkReassembler, BleLinkAuthMsg, PiconetInfoRecord,
+    BLE_PICONET_INFO_UUID, BLE_PICONET_RX_UUID, BLE_PICONET_SERVICE_UUID, BLE_PICONET_TX_UUID,
+    PICONET_INFO_LEN,
 };
 use kestrel_core::wire::LORA_MAX_FRAME_LEN;
 use trouble_host::prelude::*;
@@ -54,12 +57,17 @@ fn peripheral_adv_name() -> &'static [u8] {
     {
         b"KS-HPAP"
     }
+    #[cfg(feature = "tdongle-s3")]
+    {
+        b"KS-TDONG"
+    }
     #[cfg(not(any(
         feature = "t3s3",
         feature = "xiao-s3",
         feature = "t5s3-pro",
         feature = "station-g2",
-        feature = "heltec-paper"
+        feature = "heltec-paper",
+        feature = "tdongle-s3"
     )))]
     {
         b"KS-TDECK"
@@ -69,9 +77,11 @@ fn peripheral_adv_name() -> &'static [u8] {
 /// Complete Kestrel wire frame passed between the BLE GATT task and `BenchApp`.
 #[derive(Clone, Copy)]
 pub struct BleFramePkt {
-    /// Piconet peer slot index (`0..MAX_PICONET_PEERS`).
+    /// Piconet peer slot index (`0..MAX_PICONET_PEERS`), or `BLE_SLOT_ALL` for local broadcasts.
     pub slot: usize,
-    /// Raw RFC-0002 Kestrel wire frame bytes.
+    /// Optional explicit destination slot (`BLE_SLOT_ALL` = broadcast to all slots except `slot`).
+    pub target_slot: usize,
+    /// Raw RFC-0002 Kestrel wire frame or `BleLinkAuthMsg` bytes.
     pub buf: [u8; LORA_MAX_FRAME_LEN],
     /// Valid byte length in `buf`.
     pub len: usize,
@@ -88,12 +98,129 @@ pub enum BleLinkEvent {
     Disconnected(usize),
 }
 
+/// Sentinel slot value for locally-originated frames broadcast to all connected BLE slots.
+pub const BLE_SLOT_ALL: usize = usize::MAX;
+/// Slot index used for the optional Central cross-piconet uplink on 4-slot peripheral hubs.
+#[cfg(feature = "ble-peripheral")]
+const UPLINK_SLOT: usize = 3;
+
 /// Inbound reassembled Kestrel wire frames from BLE -> `BenchApp`.
 pub static BLE_RX_QUEUE: Channel<CriticalSectionRawMutex, BleFramePkt, 4> = Channel::new();
 /// Outbound encrypted Kestrel wire frames from `BenchApp` -> BLE.
-pub static BLE_TX_QUEUE: Channel<CriticalSectionRawMutex, BleFramePkt, 4> = Channel::new();
+pub static BLE_TX_QUEUE: Channel<CriticalSectionRawMutex, BleFramePkt, 8> = Channel::new();
 /// BLE connection state changes -> `BenchApp`.
 pub static BLE_EVENT_QUEUE: Channel<CriticalSectionRawMutex, BleLinkEvent, 4> = Channel::new();
+
+#[cfg(feature = "ble-peripheral")]
+static SLOT_TX_QUEUES: [Channel<CriticalSectionRawMutex, BleFramePkt, 2>; 4] = [
+    Channel::new(),
+    Channel::new(),
+    Channel::new(),
+    Channel::new(),
+];
+#[cfg(feature = "ble-peripheral")]
+static UPLINK_TX_QUEUE: Channel<CriticalSectionRawMutex, BleFramePkt, 4> = Channel::new();
+#[cfg(feature = "ble-peripheral")]
+static BLE_UPLINK_ENABLED: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "ble-peripheral")]
+static BLE_UPLINK_CONNECTED: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "ble-peripheral")]
+static BLE_UPLINK_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+#[cfg(feature = "ble-peripheral")]
+static BLE_UPLINK_HAS_TARGET: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "ble-peripheral")]
+static BLE_UPLINK_TARGET_ID: [AtomicU8; 8] = [
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+];
+
+/// Enable or disable Slot 3's cross-piconet Central uplink targeting a specific 64-bit `NodeId`.
+#[cfg(feature = "ble-peripheral")]
+pub fn configure_uplink(enabled: bool, target_id: Option<[u8; 8]>) {
+    if let Some(id) = target_id {
+        for (i, slot) in BLE_UPLINK_TARGET_ID.iter().enumerate() {
+            slot.store(id[i], Ordering::Relaxed);
+        }
+        BLE_UPLINK_HAS_TARGET.store(true, Ordering::Release);
+    } else if !enabled {
+        BLE_UPLINK_HAS_TARGET.store(false, Ordering::Release);
+    }
+    BLE_UPLINK_ENABLED.store(
+        enabled && BLE_UPLINK_HAS_TARGET.load(Ordering::Acquire),
+        Ordering::Release,
+    );
+    BLE_UPLINK_WAKE.signal(());
+}
+
+#[cfg(feature = "ble-peripheral")]
+fn load_uplink_target_id() -> Option<[u8; 8]> {
+    if !BLE_UPLINK_HAS_TARGET.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut id = [0u8; 8];
+    for (i, dst) in id.iter_mut().enumerate() {
+        *dst = BLE_UPLINK_TARGET_ID[i].load(Ordering::Relaxed);
+    }
+    if id.iter().all(|&b| b == 0) {
+        None
+    } else {
+        Some(id)
+    }
+}
+
+#[cfg(feature = "ble-peripheral")]
+#[inline(never)]
+async fn notify_slot_frame<P: trouble_host::PacketPool>(
+    rx_char: &Characteristic<heapless::Vec<u8, 244>>,
+    conn: &GattConnection<'_, '_, P>,
+    tx_pkt: &BleFramePkt,
+    tx_seq: &mut u8,
+) {
+    use embassy_time::{Duration, Timer};
+    *tx_seq = tx_seq.wrapping_add(1);
+    let mtu = conn.raw().att_mtu();
+    let att_cap = if mtu >= 23 {
+        usize::from(mtu).saturating_sub(3).clamp(20, 200)
+    } else {
+        20
+    };
+    let Some(frame_slice) = tx_pkt.buf.get(..tx_pkt.len) else {
+        return;
+    };
+    let chan = if BleLinkAuthMsg::is_link_auth(frame_slice) {
+        BleChannel::LinkAuth
+    } else {
+        BleChannel::KestrelWire
+    };
+    let mut chunk_buf = [0u8; 204];
+    if let Ok(mut framer) = BleChunkFramer::new(chan, *tx_seq, frame_slice, att_cap) {
+        let mut chunk_idx: u8 = 0;
+        while let Ok(Some(clen)) = framer.next_chunk(&mut chunk_buf) {
+            if chunk_idx > 0 {
+                Timer::after(Duration::from_millis(20)).await;
+            }
+            if let Some(chunk) = chunk_buf.get(..clen) {
+                if rx_char.notify_raw(conn, chunk, false).await.is_err() {
+                    break;
+                }
+            }
+            chunk_idx = chunk_idx.saturating_add(1);
+        }
+    }
+}
+
+/// Returns `true` when the optional Slot 3 cross-piconet Central uplink is connected.
+#[cfg(feature = "ble-peripheral")]
+#[must_use]
+pub fn is_uplink_connected() -> bool {
+    BLE_UPLINK_CONNECTED.load(Ordering::Relaxed)
+}
 
 fn uuid_be_to_ble(be: [u8; 16]) -> Uuid {
     Uuid::from(u128::from_be_bytes(be))
@@ -127,13 +254,51 @@ fn static_random_addr_from_node_id(node_id: [u8; 8]) -> Address {
     ])
 }
 
-/// Run the native ESP32-S3 BLE 5.0 piconet peripheral GATT server (up to 4 concurrent Centrals).
+/// Run the native ESP32-S3 BLE 5.0 piconet peripheral GATT server (up to 4 concurrent Centrals,
+/// with Slot 3 dynamically switchable into a Central cross-piconet uplink to e.g. `KS-T3S3`).
 #[cfg(feature = "ble-peripheral")]
-pub async fn run_ble_piconet(connector: BleConnector<'_>, local_info: PiconetInfoRecord) {
+pub async fn run_ble_piconet(
+    connector: BleConnector<'_>,
+    local_info: PiconetInfoRecord,
+    enabled: bool,
+) {
+    if !enabled {
+        esp_println::println!("[KESTREL BLE_DRV] state=disabled reason=fault_mode");
+        core::future::pending::<()>().await;
+    }
     use embassy_futures::join::{join, join4};
+    use embassy_futures::select::{select, select3, Either, Either3};
     use embassy_sync::blocking_mutex::raw::NoopRawMutex;
     use embassy_sync::mutex::Mutex;
     use embassy_time::{Duration, Instant, Timer};
+
+    struct UplinkScanHandler {
+        found: Signal<CriticalSectionRawMutex, (Address, i8)>,
+        local_addr: Address,
+        target_svc_le: [u8; 16],
+    }
+
+    impl EventHandler for UplinkScanHandler {
+        fn on_adv_reports(&self, reports: LeAdvReportsIter<'_>) {
+            if !BLE_UPLINK_ENABLED.load(Ordering::Relaxed)
+                || !BLE_UPLINK_HAS_TARGET.load(Ordering::Relaxed)
+            {
+                return;
+            }
+            for r in reports.flatten() {
+                let addr = Address {
+                    kind: r.addr_kind,
+                    addr: r.addr,
+                };
+                if addr == self.local_addr {
+                    continue;
+                }
+                if r.data.windows(16).any(|w| w == self.target_svc_le) {
+                    self.found.signal((addr, r.rssi));
+                }
+            }
+        }
+    }
 
     let controller: ExternalController<_, 10> = ExternalController::new(connector);
     let mut resources: HostResources<_, DefaultPacketPool, CONNECTIONS_MAX, L2CAP_CHANNELS_MAX> =
@@ -144,6 +309,11 @@ pub async fn run_ble_piconet(connector: BleConnector<'_>, local_info: PiconetInf
         .build();
     let mut runner = stack.runner();
     let adv_lock = Mutex::<NoopRawMutex, _>::new(stack.peripheral());
+    let uplink_handler = UplinkScanHandler {
+        found: Signal::new(),
+        local_addr,
+        target_svc_le: u128::from_be_bytes(BLE_PICONET_SERVICE_UUID).to_le_bytes(),
+    };
     // Track minimum negotiated ATT_MTU across active centrals so notifications never exceed
     // a BLE 4.2 (MTU=23) peer's ATT payload limit while still bursting up to 200 B on BLE 5.0.
     let active_mtu = [
@@ -225,9 +395,12 @@ pub async fn run_ble_piconet(connector: BleConnector<'_>, local_info: PiconetInf
         let adv_lock = &adv_lock;
         let server = &server;
         let active_mtu = &active_mtu;
+        let rx_char = &rx_char;
         let name_str = core::str::from_utf8(adv_name).unwrap_or("KS-BLE");
         async move {
+            let mut slot_tx_seq: u8 = 0;
             loop {
+                while SLOT_TX_QUEUES[slot].try_receive().is_ok() {}
                 let raw_conn = {
                     let mut peripheral = adv_lock.lock().await;
                     esp_println::println!(
@@ -288,11 +461,15 @@ pub async fn run_ble_piconet(connector: BleConnector<'_>, local_info: PiconetInf
                 let mut rx_frame = [0u8; kestrel_core::piconet::BLE_MAX_FRAME_LEN];
 
                 loop {
-                    match conn.next().await {
-                        GattConnectionEvent::Disconnected { .. } => {
+                    match select(conn.next(), SLOT_TX_QUEUES[slot].receive()).await {
+                        Either::Second(tx_pkt) => {
+                            notify_slot_frame(&rx_char, &conn, &tx_pkt, &mut slot_tx_seq).await;
+                        }
+                        Either::First(GattConnectionEvent::Disconnected { .. }) => {
                             if let Some(m) = active_mtu.get(slot) {
                                 m.store(0, Ordering::Relaxed);
                             }
+                            while SLOT_TX_QUEUES[slot].try_receive().is_ok() {}
                             esp_println::println!(
                                 "[KESTREL BLE_DRV] role=peripheral slot={} state=disconnected",
                                 slot
@@ -300,7 +477,7 @@ pub async fn run_ble_piconet(connector: BleConnector<'_>, local_info: PiconetInf
                             let _ = BLE_EVENT_QUEUE.try_send(BleLinkEvent::Disconnected(slot));
                             break;
                         }
-                        GattConnectionEvent::Gatt { event } => {
+                        Either::First(GattConnectionEvent::Gatt { event }) => {
                             if let Some(m) = active_mtu.get(slot) {
                                 m.store(conn.raw().att_mtu(), Ordering::Relaxed);
                             }
@@ -313,21 +490,25 @@ pub async fn run_ble_piconet(connector: BleConnector<'_>, local_info: PiconetInf
                                             reasm.push_chunk(data, now_ms, &mut rx_frame)
                                         });
                                         if let Ok(Some(done)) = res {
-                                            if done.chan == BleChannel::KestrelWire
-                                                && done.len <= LORA_MAX_FRAME_LEN
-                                            {
-                                                let mut pkt = BleFramePkt {
-                                                    slot,
-                                                    buf: [0u8; LORA_MAX_FRAME_LEN],
-                                                    len: done.len,
-                                                    rssi: -45,
-                                                };
-                                                if let (Some(src), Some(dst)) = (
-                                                    rx_frame.get(..done.len),
-                                                    pkt.buf.get_mut(..done.len),
-                                                ) {
-                                                    dst.copy_from_slice(src);
-                                                    let _ = BLE_RX_QUEUE.try_send(pkt);
+                                            if let Some(src) = rx_frame.get(..done.len) {
+                                                let is_auth = BleLinkAuthMsg::is_link_auth(src);
+                                                let chan_ok = (done.chan
+                                                    == BleChannel::KestrelWire
+                                                    && !is_auth)
+                                                    || (done.chan == BleChannel::LinkAuth
+                                                        && is_auth);
+                                                if chan_ok && done.len <= LORA_MAX_FRAME_LEN {
+                                                    let mut pkt = BleFramePkt {
+                                                        slot,
+                                                        target_slot: BLE_SLOT_ALL,
+                                                        buf: [0u8; LORA_MAX_FRAME_LEN],
+                                                        len: done.len,
+                                                        rssi: -45,
+                                                    };
+                                                    if let Some(dst) = pkt.buf.get_mut(..done.len) {
+                                                        dst.copy_from_slice(src);
+                                                        let _ = BLE_RX_QUEUE.try_send(pkt);
+                                                    }
                                                 }
                                             }
                                         }
@@ -349,7 +530,7 @@ pub async fn run_ble_piconet(connector: BleConnector<'_>, local_info: PiconetInf
                                 GattEvent::NotAllowed(_) => {}
                             }
                         }
-                        _ => {
+                        Either::First(_) => {
                             if let Some(m) = active_mtu.get(slot) {
                                 m.store(conn.raw().att_mtu(), Ordering::Relaxed);
                             }
@@ -361,60 +542,453 @@ pub async fn run_ble_piconet(connector: BleConnector<'_>, local_info: PiconetInf
         }
     };
 
-    let tx_fut = async {
-        let mut tx_seq: u8 = 0;
+    let run_hybrid_slot_3 = async {
+        let slot = UPLINK_SLOT;
+        let name_str = core::str::from_utf8(adv_name).unwrap_or("KS-BLE");
+        let mut scanner = Some(Scanner::new(stack.central()));
+        let mut slot_tx_seq: u8 = 0;
+        let mut uplink_tx_seq: u8 = 0;
+        let mut rx_frame = [0u8; kestrel_core::piconet::BLE_MAX_FRAME_LEN];
         let mut chunk_buf = [0u8; 244];
         loop {
-            let tx_pkt = BLE_TX_QUEUE.receive().await;
-            tx_seq = tx_seq.wrapping_add(1);
-            // Clamp notification chunk size to the smallest active connection ATT_MTU - 3.
-            let mut min_mtu: u16 = 0;
-            for slot_mtu in &active_mtu {
-                let m = slot_mtu.load(Ordering::Relaxed);
-                if m > 0 && (min_mtu == 0 || m < min_mtu) {
-                    min_mtu = m;
-                }
-            }
-            let att_cap = if min_mtu >= 23 {
-                usize::from(min_mtu).saturating_sub(3).clamp(20, 200)
-            } else {
-                20
-            };
-            if let Some(frame_slice) = tx_pkt.buf.get(..tx_pkt.len) {
-                if let Ok(mut framer) =
-                    BleChunkFramer::new(BleChannel::KestrelWire, tx_seq, frame_slice, att_cap)
-                {
-                    let mut chunk_idx: u8 = 0;
-                    while let Ok(Some(clen)) = framer.next_chunk(&mut chunk_buf) {
-                        if chunk_idx > 0 {
-                            // Pace multi-chunk notifications across up to 4 concurrent Centrals
-                            // so trouble-host's HCI ACL TX pool never overflows at MTU=23.
-                            Timer::after(Duration::from_millis(30)).await;
+            while SLOT_TX_QUEUES[slot].try_receive().is_ok() {}
+            if !BLE_UPLINK_ENABLED.load(Ordering::Acquire) {
+                BLE_UPLINK_CONNECTED.store(false, Ordering::Relaxed);
+                BLE_UPLINK_WAKE.reset();
+                let raw_conn = {
+                    let mut peripheral = match select(adv_lock.lock(), BLE_UPLINK_WAKE.wait()).await
+                    {
+                        Either::First(p) => p,
+                        Either::Second(()) => continue,
+                    };
+                    if BLE_UPLINK_ENABLED.load(Ordering::Acquire) {
+                        drop(peripheral);
+                        continue;
+                    }
+                    esp_println::println!(
+                        "[KESTREL BLE_DRV] role=peripheral slot={} state=advertising name={}",
+                        slot,
+                        name_str
+                    );
+                    let acceptor = match select(
+                        peripheral.advertise(
+                            &Default::default(),
+                            Advertisement::ConnectableScannableUndirected {
+                                adv_data: adv_slice,
+                                scan_data: scan_slice,
+                            },
+                        ),
+                        BLE_UPLINK_WAKE.wait(),
+                    )
+                    .await
+                    {
+                        Either::First(Ok(a)) => a,
+                        Either::First(Err(_)) => {
+                            drop(peripheral);
+                            Timer::after(Duration::from_millis(500)).await;
+                            continue;
                         }
-                        if let Some(chunk) = chunk_buf.get(..clen) {
-                            let _ = server.notify(&stack, rx_char.handle, chunk).await;
+                        Either::Second(()) => {
+                            drop(peripheral);
+                            continue;
                         }
-                        chunk_idx = chunk_idx.saturating_add(1);
+                    };
+                    match select(acceptor.accept(), BLE_UPLINK_WAKE.wait()).await {
+                        Either::First(Ok(c)) => c,
+                        Either::First(Err(_)) => {
+                            drop(peripheral);
+                            Timer::after(Duration::from_millis(200)).await;
+                            continue;
+                        }
+                        Either::Second(()) => {
+                            drop(peripheral);
+                            continue;
+                        }
+                    }
+                };
+                let Ok(conn) = raw_conn.with_attribute_server(&server) else {
+                    Timer::after(Duration::from_millis(200)).await;
+                    continue;
+                };
+                let init_mtu = conn.raw().att_mtu();
+                active_mtu[slot].store(init_mtu, Ordering::Relaxed);
+                esp_println::println!(
+                    "[KESTREL BLE_DRV] role=peripheral slot={} state=connected mtu={}",
+                    slot,
+                    init_mtu
+                );
+                let peer_placeholder = PiconetInfoRecord {
+                    proto_ver: kestrel_core::piconet::KS_BLE_PROTO_VERSION,
+                    node_id: [0u8; 8],
+                    role_flags: kestrel_core::piconet::ROLE_FLAG_HANDHELD,
+                    gw_family_mask: 0,
+                    max_frame_len: 255,
+                };
+                let _ =
+                    BLE_EVENT_QUEUE.try_send(BleLinkEvent::Connected(slot, peer_placeholder, -45));
+                let mut reasm = BleChunkReassembler::new();
+                loop {
+                    match select3(
+                        conn.next(),
+                        BLE_UPLINK_WAKE.wait(),
+                        SLOT_TX_QUEUES[slot].receive(),
+                    )
+                    .await
+                    {
+                        Either3::Third(tx_pkt) => {
+                            notify_slot_frame(&rx_char, &conn, &tx_pkt, &mut slot_tx_seq).await;
+                        }
+                        Either3::Second(()) => {
+                            if BLE_UPLINK_ENABLED.load(Ordering::Acquire) {
+                                active_mtu[slot].store(0, Ordering::Relaxed);
+                                while SLOT_TX_QUEUES[slot].try_receive().is_ok() {}
+                                esp_println::println!(
+                                    "[KESTREL BLE_DRV] role=peripheral slot={} state=preempted_for_uplink",
+                                    slot
+                                );
+                                let _ = BLE_EVENT_QUEUE.try_send(BleLinkEvent::Disconnected(slot));
+                                break;
+                            }
+                        }
+                        Either3::First(GattConnectionEvent::Disconnected { .. }) => {
+                            active_mtu[slot].store(0, Ordering::Relaxed);
+                            while SLOT_TX_QUEUES[slot].try_receive().is_ok() {}
+                            esp_println::println!(
+                                "[KESTREL BLE_DRV] role=peripheral slot={} state=disconnected",
+                                slot
+                            );
+                            let _ = BLE_EVENT_QUEUE.try_send(BleLinkEvent::Disconnected(slot));
+                            break;
+                        }
+                        Either3::First(GattConnectionEvent::Gatt { event }) => {
+                            active_mtu[slot].store(conn.raw().att_mtu(), Ordering::Relaxed);
+                            match event {
+                                GattEvent::Write(wev) => {
+                                    if wev.handle() == tx_char.handle {
+                                        let now_ms = Instant::now().as_millis();
+                                        let res = wev.with_data(|_off, data| {
+                                            reasm.push_chunk(data, now_ms, &mut rx_frame)
+                                        });
+                                        if let Ok(Some(done)) = res {
+                                            if let Some(src) = rx_frame.get(..done.len) {
+                                                let is_auth = BleLinkAuthMsg::is_link_auth(src);
+                                                let chan_ok = (done.chan
+                                                    == BleChannel::KestrelWire
+                                                    && !is_auth)
+                                                    || (done.chan == BleChannel::LinkAuth
+                                                        && is_auth);
+                                                if chan_ok && done.len <= LORA_MAX_FRAME_LEN {
+                                                    let mut pkt = BleFramePkt {
+                                                        slot,
+                                                        target_slot: BLE_SLOT_ALL,
+                                                        buf: [0u8; LORA_MAX_FRAME_LEN],
+                                                        len: done.len,
+                                                        rssi: -45,
+                                                    };
+                                                    if let Some(dst) = pkt.buf.get_mut(..done.len) {
+                                                        dst.copy_from_slice(src);
+                                                        let _ = BLE_RX_QUEUE.try_send(pkt);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Ok(reply) = wev.accept() {
+                                        reply.send().await;
+                                    }
+                                }
+                                GattEvent::Read(rev) => {
+                                    if let Ok(reply) = rev.accept() {
+                                        reply.send().await;
+                                    }
+                                }
+                                GattEvent::Other(oev) => {
+                                    if let Ok(reply) = oev.accept() {
+                                        reply.send().await;
+                                    }
+                                }
+                                GattEvent::NotAllowed(_) => {}
+                            }
+                        }
+                        Either3::First(_) => {
+                            active_mtu[slot].store(conn.raw().att_mtu(), Ordering::Relaxed);
+                        }
                     }
                 }
+                Timer::after(Duration::from_millis(250)).await;
+                continue;
+            }
+
+            // Cross-piconet Central Uplink mode on Slot 3 (connects to target peripheral e.g. KS-T3S3).
+            BLE_UPLINK_WAKE.reset();
+            uplink_handler.found.reset();
+            let Some(mut sc) = scanner.take() else {
+                Timer::after(Duration::from_millis(250)).await;
+                continue;
+            };
+            esp_println::println!("[KESTREL BLE_DRV] role=uplink slot=3 state=scanning");
+            let scan_cfg = ScanConfig {
+                active: true,
+                ..Default::default()
+            };
+            let found_peer = {
+                match sc.scan(&scan_cfg).await {
+                    Ok(_session) => {
+                        match select(uplink_handler.found.wait(), BLE_UPLINK_WAKE.wait()).await {
+                            Either::First(peer) => Ok(Some(peer)),
+                            Either::Second(()) => Ok(None),
+                        }
+                    }
+                    Err(_) => Err(()),
+                }
+            };
+            let found_peer = match found_peer {
+                Ok(p) => p,
+                Err(()) => {
+                    scanner = Some(sc);
+                    Timer::after(Duration::from_millis(600)).await;
+                    continue;
+                }
+            };
+            let Some((target_addr, adv_rssi)) = found_peer else {
+                scanner = Some(sc);
+                continue;
+            };
+            if !BLE_UPLINK_ENABLED.load(Ordering::Acquire) {
+                scanner = Some(sc);
+                continue;
+            }
+            esp_println::println!(
+                "[KESTREL BLE_DRV] role=uplink slot=3 state=connecting rssi={}",
+                adv_rssi
+            );
+            let mut central_ref = sc.into_inner();
+            let conn_cfg = ConnectConfig {
+                connect_params: Default::default(),
+                scan_config: ScanConfig {
+                    active: true,
+                    filter_accept_list: &[target_addr],
+                    ..Default::default()
+                },
+            };
+            let conn = match select3(
+                central_ref.connect(&conn_cfg),
+                Timer::after(Duration::from_secs(8)),
+                BLE_UPLINK_WAKE.wait(),
+            )
+            .await
+            {
+                Either3::First(Ok(c)) => c,
+                _ => {
+                    esp_println::println!(
+                        "[KESTREL BLE_DRV] role=uplink slot=3 state=connect_retry"
+                    );
+                    scanner = Some(Scanner::new(central_ref));
+                    Timer::after(Duration::from_millis(500)).await;
+                    continue;
+                }
+            };
+            let client = match select(
+                GattClient::<_, DefaultPacketPool, 10>::new(&stack, &conn),
+                Timer::after(Duration::from_secs(8)),
+            )
+            .await
+            {
+                Either::First(Ok(c)) => c,
+                _ => {
+                    esp_println::println!(
+                        "[KESTREL BLE_DRV] role=uplink slot=3 state=gatt_init_timeout"
+                    );
+                    scanner = Some(Scanner::new(central_ref));
+                    Timer::after(Duration::from_millis(500)).await;
+                    continue;
+                }
+            };
+
+            let io_fut = async {
+                let setup_res = select(
+                    async {
+                        let svcs = client.services_by_uuid(&svc_uuid()).await.ok()?;
+                        let service = svcs.first().cloned()?;
+                        let info_c = client
+                            .characteristic_by_uuid::<[u8; PICONET_INFO_LEN]>(
+                                &service,
+                                &info_uuid(),
+                            )
+                            .await
+                            .ok()?;
+                        let tx_c = client
+                            .characteristic_by_uuid::<[u8]>(&service, &tx_uuid())
+                            .await
+                            .ok()?;
+                        let rx_c = client
+                            .characteristic_by_uuid::<[u8]>(&service, &rx_uuid())
+                            .await
+                            .ok()?;
+                        let mut info_raw = [0u8; PICONET_INFO_LEN];
+                        client
+                            .read_characteristic(&info_c, &mut info_raw)
+                            .await
+                            .ok()?;
+                        let peer_info = PiconetInfoRecord::decode(&info_raw).ok()?;
+                        let expected_target = load_uplink_target_id()?;
+                        if peer_info.node_id != expected_target {
+                            esp_println::println!(
+                                "[KESTREL BLE_DRV] role=uplink slot=3 state=target_mismatch"
+                            );
+                            return None;
+                        }
+                        let sub = client.subscribe(&rx_c, false).await.ok()?;
+                        Some((tx_c, peer_info, sub))
+                    },
+                    Timer::after(Duration::from_secs(12)),
+                )
+                .await;
+                let Either::First(Some((tx_c, peer_info, mut sub))) = setup_res else {
+                    esp_println::println!(
+                        "[KESTREL BLE_DRV] role=uplink slot=3 state=gatt_setup_failed"
+                    );
+                    return;
+                };
+                BLE_UPLINK_CONNECTED.store(true, Ordering::Release);
+                esp_println::println!(
+                    "[KESTREL BLE_DRV] role=uplink slot=3 state=ready mtu={}",
+                    conn.att_mtu()
+                );
+                let _ = BLE_EVENT_QUEUE.try_send(BleLinkEvent::Connected(
+                    slot,
+                    peer_info,
+                    i16::from(adv_rssi),
+                ));
+                let mut reasm = BleChunkReassembler::new();
+                loop {
+                    match select3(
+                        sub.next(),
+                        UPLINK_TX_QUEUE.receive(),
+                        BLE_UPLINK_WAKE.wait(),
+                    )
+                    .await
+                    {
+                        Either3::Third(()) => {
+                            if !BLE_UPLINK_ENABLED.load(Ordering::Acquire) {
+                                return;
+                            }
+                        }
+                        Either3::First(notif) => {
+                            let now_ms = Instant::now().as_millis();
+                            if let Ok(Some(done)) =
+                                reasm.push_chunk(notif.as_ref(), now_ms, &mut rx_frame)
+                            {
+                                if let Some(src) = rx_frame.get(..done.len) {
+                                    let is_auth = BleLinkAuthMsg::is_link_auth(src);
+                                    let chan_ok = (done.chan == BleChannel::KestrelWire
+                                        && !is_auth)
+                                        || (done.chan == BleChannel::LinkAuth && is_auth);
+                                    if chan_ok && done.len <= LORA_MAX_FRAME_LEN {
+                                        let mut pkt = BleFramePkt {
+                                            slot,
+                                            target_slot: BLE_SLOT_ALL,
+                                            buf: [0u8; LORA_MAX_FRAME_LEN],
+                                            len: done.len,
+                                            rssi: i16::from(adv_rssi),
+                                        };
+                                        if let Some(dst) = pkt.buf.get_mut(..done.len) {
+                                            dst.copy_from_slice(src);
+                                            let _ = BLE_RX_QUEUE.try_send(pkt);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Either3::Second(tx_pkt) => {
+                            uplink_tx_seq = uplink_tx_seq.wrapping_add(1);
+                            let att_cap =
+                                usize::from(conn.att_mtu()).saturating_sub(3).clamp(20, 240);
+                            if let Some(frame_slice) = tx_pkt.buf.get(..tx_pkt.len) {
+                                let chan = if BleLinkAuthMsg::is_link_auth(frame_slice) {
+                                    BleChannel::LinkAuth
+                                } else {
+                                    BleChannel::KestrelWire
+                                };
+                                if let Ok(mut framer) =
+                                    BleChunkFramer::new(chan, uplink_tx_seq, frame_slice, att_cap)
+                                {
+                                    while let Ok(Some(clen)) = framer.next_chunk(&mut chunk_buf) {
+                                        if let Some(chunk) = chunk_buf.get(..clen) {
+                                            if client
+                                                .write_characteristic(&tx_c, chunk)
+                                                .await
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            let _ = select(client.task(), io_fut).await;
+            let was_connected = BLE_UPLINK_CONNECTED.swap(false, Ordering::AcqRel);
+            while UPLINK_TX_QUEUE.try_receive().is_ok() {}
+            if was_connected {
+                esp_println::println!("[KESTREL BLE_DRV] role=uplink slot=3 state=disconnected");
+                let _ = BLE_EVENT_QUEUE.try_send(BleLinkEvent::Disconnected(slot));
+            }
+            scanner = Some(Scanner::new(central_ref));
+            Timer::after(Duration::from_millis(500)).await;
+        }
+    };
+
+    let tx_fut = async {
+        loop {
+            let tx_pkt = BLE_TX_QUEUE.receive().await;
+            if BLE_UPLINK_CONNECTED.load(Ordering::Acquire)
+                && tx_pkt.slot != UPLINK_SLOT
+                && (tx_pkt.target_slot == BLE_SLOT_ALL || tx_pkt.target_slot == UPLINK_SLOT)
+            {
+                let _ = UPLINK_TX_QUEUE.try_send(tx_pkt);
+            }
+            for (s, slot_mtu) in active_mtu.iter().enumerate() {
+                if slot_mtu.load(Ordering::Relaxed) == 0 {
+                    continue;
+                }
+                if tx_pkt.target_slot != BLE_SLOT_ALL && tx_pkt.target_slot != s {
+                    continue;
+                }
+                if tx_pkt.slot == s {
+                    continue;
+                }
+                let _ = SLOT_TX_QUEUES[s].try_send(tx_pkt);
             }
         }
     };
 
     let runner_fut = async {
         loop {
-            let _ = runner.run().await;
+            let _ = runner.run_with_handler(&uplink_handler).await;
             Timer::after(Duration::from_millis(100)).await;
         }
     };
 
-    let slots_fut = join4(run_slot(0), run_slot(1), run_slot(2), run_slot(3));
+    let slots_fut = join4(run_slot(0), run_slot(1), run_slot(2), run_hybrid_slot_3);
     join(join(runner_fut, tx_fut), slots_fut).await;
 }
 
 /// Run the native ESP32-S3 BLE 5.0 piconet central scanner + GATT client (`T-Deck`, `XIAO-S3`, `T5-S3 Pro`).
 #[cfg(not(feature = "ble-peripheral"))]
-pub async fn run_ble_piconet(connector: BleConnector<'_>, local_info: PiconetInfoRecord) {
+pub async fn run_ble_piconet(
+    connector: BleConnector<'_>,
+    local_info: PiconetInfoRecord,
+    enabled: bool,
+) {
+    if !enabled {
+        esp_println::println!("[KESTREL BLE_DRV] state=disabled reason=fault_mode");
+        core::future::pending::<()>().await;
+    }
     use embassy_futures::join::join;
     use embassy_futures::select::{select, Either};
     use embassy_sync::signal::Signal;
@@ -429,9 +1003,7 @@ pub async fn run_ble_piconet(connector: BleConnector<'_>, local_info: PiconetInf
         fn on_adv_reports(&self, reports: LeAdvReportsIter<'_>) {
             for r in reports.flatten() {
                 let data = r.data;
-                let has_name = data.windows(7).any(|w| w == b"KS-T3S3");
-                let has_uuid = data.windows(16).any(|w| w == self.target_svc_le);
-                if has_name || has_uuid {
+                if data.windows(16).any(|w| w == self.target_svc_le) {
                     let addr = Address {
                         kind: r.addr_kind,
                         addr: r.addr,
@@ -593,35 +1165,43 @@ pub async fn run_ble_piconet(connector: BleConnector<'_>, local_info: PiconetInf
                             if let Ok(Some(done)) =
                                 reasm.push_chunk(notif.as_ref(), now_ms, &mut rx_frame)
                             {
-                                if done.chan == BleChannel::KestrelWire
-                                    && done.len <= LORA_MAX_FRAME_LEN
-                                {
-                                    let mut pkt = BleFramePkt {
-                                        slot: 0,
-                                        buf: [0u8; LORA_MAX_FRAME_LEN],
-                                        len: done.len,
-                                        rssi: i16::from(adv_rssi),
-                                    };
-                                    if let (Some(src), Some(dst)) =
-                                        (rx_frame.get(..done.len), pkt.buf.get_mut(..done.len))
-                                    {
-                                        dst.copy_from_slice(src);
-                                        let _ = BLE_RX_QUEUE.try_send(pkt);
+                                if let Some(src) = rx_frame.get(..done.len) {
+                                    let is_auth = BleLinkAuthMsg::is_link_auth(src);
+                                    let chan_ok = (done.chan == BleChannel::KestrelWire
+                                        && !is_auth)
+                                        || (done.chan == BleChannel::LinkAuth && is_auth);
+                                    if chan_ok && done.len <= LORA_MAX_FRAME_LEN {
+                                        let mut pkt = BleFramePkt {
+                                            slot: 0,
+                                            target_slot: BLE_SLOT_ALL,
+                                            buf: [0u8; LORA_MAX_FRAME_LEN],
+                                            len: done.len,
+                                            rssi: i16::from(adv_rssi),
+                                        };
+                                        if let Some(dst) = pkt.buf.get_mut(..done.len) {
+                                            dst.copy_from_slice(src);
+                                            let _ = BLE_RX_QUEUE.try_send(pkt);
+                                        }
                                     }
                                 }
                             }
                         }
                         Either::Second(tx_pkt) => {
+                            if tx_pkt.target_slot != BLE_SLOT_ALL && tx_pkt.target_slot != 0 {
+                                continue;
+                            }
                             tx_seq = tx_seq.wrapping_add(1);
                             let att_cap =
                                 usize::from(conn.att_mtu()).saturating_sub(3).clamp(20, 240);
                             if let Some(frame_slice) = tx_pkt.buf.get(..tx_pkt.len) {
-                                if let Ok(mut framer) = BleChunkFramer::new(
-                                    BleChannel::KestrelWire,
-                                    tx_seq,
-                                    frame_slice,
-                                    att_cap,
-                                ) {
+                                let chan = if BleLinkAuthMsg::is_link_auth(frame_slice) {
+                                    BleChannel::LinkAuth
+                                } else {
+                                    BleChannel::KestrelWire
+                                };
+                                if let Ok(mut framer) =
+                                    BleChunkFramer::new(chan, tx_seq, frame_slice, att_cap)
+                                {
                                     while let Ok(Some(clen)) = framer.next_chunk(&mut chunk_buf) {
                                         if let Some(chunk) = chunk_buf.get(..clen) {
                                             if client

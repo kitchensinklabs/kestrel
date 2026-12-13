@@ -97,10 +97,15 @@ Where `LinkRxMeta` carries `(transport_id, peer_handle_hint, rssi_dbm, snr_tenth
 ### 2.3 Multi-Transport Routing & Precedence
 
 1. **Per-Link Next-Hop Affinity:** `NextHopTable` records the preferred `transport_id` alongside `(neighbor_handle, last_seen_ms, link_quality)`.
-2. **BLE Piconet Fast Path:** When a destination peer has an active 0-hop `BlePiconet` link (verified via recent `LINK_CONTROL`, `BEACON_IDENTITY`, or `ACK_RECEIPT` over `BlePiconet`), unicast frames (`DM_HANDSHAKE`, `DM_DATA`, `ACK_RECEIPT`, `GatewayEnvelope`, `GatewayControl`) MUST prefer `BlePiconet` over `LoRa`. If the BLE write fails or the peer disconnects, `ReliableDmQueue` transparently falls back to `LoRa` on retry.
-3. **Zero LoRa Duty-Cycle Accounting & Oversize Frame Rule (`KA-32`):** Frames sent over `BlePiconet` MUST NOT consume the regional LoRa hourly duty-cycle tracker (`RFC-0004 §3.2`) or LoRa `OpaqueRelayLimiter` tokens; they use a separate piconet fairness limiter (`MAX_PICONET_FRAMES_PER_SEC = 20`). BLE frames exceeding the 255-byte LoRa MTU (`256..=512 B`) are processed locally over BLE and MUST NOT be relayed onto LoRa.
-   - **Link Security Note (`KA-32`):** Per Axiom G2, every frame over BLE carries full end-to-end Kestrel `Noise_IK` / Mode A Ed25519 cryptography; BLE Link-Layer LESC/bonding is optional defense-in-depth and not relied upon for confidentiality or authenticity.
-4. **Silicon Mapping:**
+2. **BLE Piconet Fast Path:** When a destination peer has an active, cryptographically verified (`BleLinkAuth`) 0-hop `BlePiconet` link, unicast frames (`DM_HANDSHAKE`, `DM_DATA`, `ACK_RECEIPT`, `GatewayEnvelope`, `GatewayControl`) MUST prefer `BlePiconet` over `LoRa` (0 LoRa airtime). If the BLE write fails or the peer disconnects, `ReliableDmQueue` transparently falls back to `LoRa` on retry.
+3. **Zero LoRa Duty-Cycle Accounting, Independent Piconet Rate/Seen State & Oversize Frame Rule (`KA-32`):** Frames sent over `BlePiconet` (including local sends, hub BLE→BLE fan-out, and LoRa→BLE forwarding) MUST NOT consume the regional LoRa hourly duty-cycle tracker (`RFC-0004 §3.2`) or LoRa `OpaqueRateLimiter` / `RelaySeenRing` budgets; they use an independent piconet fairness limiter (`PiconetRateLimiter`, `MAX_PICONET_FRAMES_PER_SEC = 20`) and independent `PiconetSeenRing` (`TTL = 60 s`). Last-hop LoRa frames (`hop_limit == 0`) MUST still be forwarded onto connected BLE piconet peers so radio-less hubs/dongles receive traffic at the edge of the LoRa hop horizon. Receiving a copy of a frame over `BlePiconet` MUST NEVER cancel a queued LoRa relay (`should_cancel_queued_relay` applies strictly to overheard LoRa transmissions), and multi-slot BLE hubs MUST NOT echo a relayed frame back to its originating BLE slot (per-slot GATT notifications). BLE frames exceeding the 255-byte LoRa MTU (`256..=512 B`) are processed locally over BLE and MUST NOT be relayed onto LoRa.
+   - **Link Security Note (`KA-32`):** Per Axiom G2, every frame over BLE carries full end-to-end Kestrel `Noise_IK` / Mode A wire crypto; BLE Link-Layer LESC/bonding is optional defense-in-depth and not relied upon for confidentiality or authenticity.
+4. **Opt-In BLE→LoRa Bridging & Dedicated 20% Bridge Sub-Budget:** A LoRa-equipped node MUST default BLE→LoRa bridging to **OFF** (`ble_lora_bridge_enabled = false`, persisted in `KENC` `ble_cfg.bin`). Even when explicitly enabled by the owner (`ble_bridge on`), a node MUST ONLY bridge a frame received over BLE onto LoRa if **all** of the following hold:
+   - The frame arrived on an actively connected BLE slot whose peer has completed live 1-RTT Ed25519 `BleLinkAuth` (`BleChannel::LinkAuth`) verification on that connection;
+   - `hdr.src_id` equals that slot's verified `NodeId` and `hdr.hop_limit == hdr.hop_start` (`hops_taken == 0`, preventing LoRa→BLE→LoRa re-bridging loops and third-party spoofed-origin bridging);
+   - The frame is valid, not addressed solely to the bridging node, fits within `LORA_MAX_FRAME_LEN` (`<= 255 B`), has `hop_limit > 0`, and passes `RelaySeenRing` and `OpaqueRateLimiter`;
+   - The node has remaining airtime in its dedicated rolling 60-minute **BLE→LoRa bridge sub-budget** (`20%` of the regional hourly LoRa duty-cycle ceiling — e.g., `7,200 ms/hr` / `7.2 s/hr` under `EU868_G1` 1% — enforced separately inside `DutyCycleTracker` so BLE bridging can never starve local TX or LoRa relays).
+5. **Silicon Mapping:**
    - **Native BLE 5.0 Targets (`ESP32-S3` on T-Deck / T3-S3, `nRF52840`, `nRF54L`):** Implement `LinkTransport` directly on the on-chip BLE controller (`TransportKind::BlePiconet`).
    - **Co-Processor Targets (`ESP32-P4` on T-Display-P4 V1):** Run all Kestrel wire framing, `Noise_IK`, Mode A Ed25519 crypto, and `BridgePolicy` evaluation on the ESP32-P4 RISC-V CPU, and transport opaque Kestrel frames across the onboard **ESP32-C6** SDIO/SPI/UART link (`TransportKind::CoProcessorHci`). Because Axiom G2 encrypts and authenticates above the link layer, the ESP32-C6 operates strictly as an untrusted radio modem with zero access to Kestrel private keys.
 
@@ -149,7 +154,7 @@ To operate cleanly across all BLE ATT_MTU sizes (from BLE 4.2 minimum 23 B / 20 
 - **`flags` (byte 0):**
   - Bit 0 (`0x01`): `START` — first chunk of a frame (`len_or_offset` = `total_frame_len`, `26..=512`).
   - Bit 1 (`0x02`): `END` — final chunk of a frame (single-chunk frames set `START | END = 0x03`).
-  - Bits `2..3`: `chan_id` — `0 = KestrelWireFrame` (`RFC-0002`), `1 = CompanionNoise` (`RFC-0005 §2.1`), `2..3 = Reserved` (DROP).
+  - Bits `2..3`: `chan_id` — `0 = KestrelWireFrame` (`RFC-0002`), `1 = CompanionNoise` (`RFC-0005 §2.1`), `2 = LinkAuth` (1-RTT Ed25519 `BleLinkAuth` challenge-response, magic `KSLA`), `3 = Reserved` (DROP).
   - Bits `4..7`: MUST be `0` (non-zero → DROP).
 - **`msg_seq` (byte 1):** Rolling per-link 8-bit message identifier; all chunks of one frame carry the same `msg_seq`.
 - **`len_or_offset` (`u16` LE, bytes 2..3):**
@@ -163,10 +168,14 @@ To operate cleanly across all BLE ATT_MTU sizes (from BLE 4.2 minimum 23 B / 20 
 ### 3.4 BLE Link-Layer Security & Piconet Topology
 
 1. **Production Security Profile (`LESC_REQUIRED`):** Production firmware enforces BLE 5.3 **LE Secure Connections (LESC) + MITM protection + bonding** on `TX` and `RX` (`RFC-0005 §2.1`), AND requires Kestrel `Noise_IK` / Mode A wire crypto on top (Axiom G2).
-2. **Piconet Star Architecture:**
-   - The user's **Primary Handheld** acts as BLE Central, maintaining `1..=4` concurrent GATT connections to nearby Kestrel peers and/or SX1262 Gateway Peripherals.
+2. **1-RTT Ed25519 BLE Link Authentication (`BleChannel::LinkAuth`, magic `KSLA`):**
+   - Immediately upon GATT connection on any BLE slot, each side transmits a 30-byte `Challenge` (`"KSLA" || 0x01 || 0x01 || challenger_id[8] || nonce[16]`) over `BleChannel::LinkAuth` targeted strictly to that slot using fresh hardware-TRNG `nonce`.
+   - The peer replies with a 126-byte `Response` (`"KSLA" || 0x01 || 0x02 || responder_id[8] || nonce[16] || ed_pub[32] || ed_sig[64]`), where `ed_sig` signs `"kestrel-v1-ble-link-auth" || nonce[16] || responder_id[8] || challenger_id[8]`.
+   - The verifier checks self-certifying `derive_node_id(&ed_pub) == responder_id`, non-zero anti-reflection (`responder_id != challenger_id`), KeyStore consistency (rejecting any conflict with a known peer's pinned/observed Ed25519 key), exact match against the slot's pending challenge `nonce`, and the Ed25519 signature before marking the slot verified. Unauthenticated `KS_PICONET_INFO` reads or replayed beacons are NEVER sufficient to verify a BLE slot.
+3. **Piconet Star & Opt-In Cross-Link Architecture:**
+   - **Central Scanner Hygiene:** BLE Centrals MUST filter advertisements strictly by the 128-bit `KS-BLE-1` Service UUID (`61006c13-f5e0-4462-a5b0-4142258f333c`), never by unauthenticated device-name prefix alone.
+   - **Multi-Slot Peripheral Hubs & Slot 3 Uplink:** A 4-slot hub (e.g., T-Dongle-S3, T3-S3, nRF52840 Peripheral) accepts up to 4 concurrent Centrals and fans out relayed BLE frames to all *other* slots using per-slot GATT notifications (zero echo back to the sender's slot). Optional Slot 3 Central cross-piconet uplink (`ble_uplink on <16hex>`) defaults to **OFF** (persisted in `ble_cfg.bin`), requires an exact non-zero 64-bit target `NodeId`, verifies `peer_info.node_id == expected_target` before subscribing, and withholds forwarding across Slot 3 until `BleLinkAuth` verifies that exact `NodeId`.
    - **Local Piconet Chatter:** Handhelds connected over BLE exchange native `DM_DATA` and Mode A `GROUP_DATA` directly at BLE throughput (~10–40 KB/s, sub-50 ms latency) with zero LoRa airtime.
-   - **Optional Local Star Fan-Out:** A Central handheld MAY forward a verified Mode A `GROUP_DATA` frame received from Peripheral A to Peripherals B..D over BLE if `hop_limit > 0`, decrementing `hop_limit` by 1 and setting `relay_id = self_handle` (subject to standard `AuthReplayTable` deduplication).
 
 ---
 

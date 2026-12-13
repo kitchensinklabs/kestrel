@@ -175,6 +175,37 @@
             </aside>
           </div>
 
+          <div class="card" id="piconetHubCard" style="margin-bottom:16px;display:none;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+              <div>
+                <div class="card-title" style="margin-bottom:2px;">BLE 5.0 Piconet Hub &amp; Cross-Link (KS-BLE-1)</div>
+                <div style="font-size:12px;color:var(--text-dim);" id="hubSummaryText">
+                  4-slot BLE 5.0 peripheral hub · Slot 3 cross-link defaults OFF and requires an exact 16-hex NodeId + Ed25519 BleLinkAuth.
+                </div>
+              </div>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <input id="uplinkTargetInput" class="input mono" type="text" placeholder="16-hex target NodeId" maxlength="16" style="width:170px;padding:6px 10px;font-size:12px;" title="Exact 16-hex 64-bit NodeId of target BLE hub for Slot 3 cross-piconet uplink" />
+                <button class="btn sm ble" id="btnToggleBleUplink" title="Toggle Slot 3 between 4th Peripheral slot and NodeId-verified Central cross-piconet uplink">Cross-Link Slot 3: OFF</button>
+              </div>
+            </div>
+            <div class="grid-4" id="piconetSlotsGrid"></div>
+          </div>
+
+          <div class="card" id="bleLoraBridgeCard" style="margin-bottom:16px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+              <div>
+                <div class="card-title" style="margin-bottom:2px;">Opt-In BLE → LoRa Bridge &amp; Duty Sub-Budget (RFC-0006 §2.3.4)</div>
+                <div style="font-size:12px;color:var(--text-dim);" id="bleBridgeSummaryText">
+                  Defaults OFF (KENC persisted) · Bridges direct 0-hop frames only from Ed25519 BleLinkAuth-verified BLE peers · Capped at 20% of hourly LoRa duty budget (7.2 s/hr on EU868 1%).
+                </div>
+              </div>
+              <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+                <span class="mono" style="font-size:12px;color:var(--text-dim);" id="bleBridgeBudgetText">Sub-budget: 0.0 / 0.0 s/hr</span>
+                <button class="btn sm" id="btnToggleBleLoraBridge" title="Toggle persisted opt-in BLE→LoRa bridging (20% hourly sub-budget)">BLE → LoRa Bridge: OFF</button>
+              </div>
+            </div>
+          </div>
+
           <div class="card">
             <div class="card-title">Verified KeyStore Peers &amp; Piconet Slots</div>
             <table>

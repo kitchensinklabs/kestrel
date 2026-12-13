@@ -19,6 +19,7 @@ Supported boards:
   t5s3-pro       LilyGO T5-S3 4.7" E-Paper Pro (ESP32-S3 + ED047TC1 960x540 + SX1262)
   station-g2     B&Q Consulting Station G2 (ESP32-S3 + SH1107 128x64 OLED + PA/LNA SX1262)
   heltec-paper   Heltec Wireless Paper v1.1 (ESP32-S3 + JD79656 250x122 E-Paper + SX1262)
+  tdongle-s3     LilyGO T-Dongle-S3 (ESP32-S3 + ST7735S 160x80 IPS + APA102 + BLE 5.0 Dongle)
   p4             LilyGO T-Display-P4 V1 (ESP32-P4 RISC-V + RM69A10 AMOLED + SX1262)
   techo          LilyGO T-Echo v1 (nRF52840 + 200x200 SSD1681 E-Paper + GPS + SX1262)
   techo-lite     LilyGO T-Echo Lite (nRF52840 + 192x176 GDEM0122T61 E-Paper + SX1262)
@@ -92,7 +93,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$BOARD" in
-  tdeck|t3s3|xiao-s3|t5s3-pro|station-g2|heltec-paper)
+  tdeck|t3s3|xiao-s3|t5s3-pro|station-g2|heltec-paper|tdongle-s3)
     if [[ -f "${HOME}/export-esp.sh" ]]; then
       # shellcheck disable=SC1091
       source "${HOME}/export-esp.sh" >/dev/null 2>&1 || true
@@ -111,7 +112,8 @@ case "$BOARD" in
     [[ "$BENCH_DEV" -eq 1 ]] && FEATS="${BOARD},bench-dev"
     echo "[flash.sh] Building ESP32-S3 release firmware (--features ${FEATS})..."
     (cd "${ROOT_DIR}/firmware/esp32s3" && cargo +esp build --release --no-default-features --features "${FEATS}")
-    ELF="${ROOT_DIR}/firmware/esp32s3/target/xtensa-esp32s3-none-elf/release/kestrel-fw-esp32s3"
+    ESP32S3_TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/firmware/esp32s3/target}"
+    ELF="${ESP32S3_TARGET_DIR}/xtensa-esp32s3-none-elf/release/kestrel-fw-esp32s3"
     if [[ "$BUILD_ONLY" -eq 1 ]]; then
       echo "[flash.sh] Built: ${ELF}"
       exit 0
@@ -136,7 +138,8 @@ case "$BOARD" in
     [[ "$BENCH_DEV" -eq 1 ]] && FEAT_ARGS=(--features bench-dev)
     echo "[flash.sh] Building ESP32-P4 release firmware..."
     (cd "${ROOT_DIR}/firmware/esp32p4" && cargo build --release "${FEAT_ARGS[@]}")
-    ELF="${ROOT_DIR}/firmware/esp32p4/target/riscv32imafc-unknown-none-elf/release/kestrel-fw-esp32p4"
+    ESP32P4_TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/firmware/esp32p4/target}"
+    ELF="${ESP32P4_TARGET_DIR}/riscv32imafc-unknown-none-elf/release/kestrel-fw-esp32p4"
     if [[ "$BUILD_ONLY" -eq 1 ]]; then
       echo "[flash.sh] Built: ${ELF}"
       exit 0
@@ -180,7 +183,8 @@ case "$BOARD" in
     [[ "$BENCH_DEV" -eq 1 ]] && FEATS="${BOARD},bench-dev"
     echo "[flash.sh] Building nRF52840 release firmware (--features ${FEATS})..."
     (cd "${ROOT_DIR}/firmware/nrf52840" && cargo build --release --no-default-features --features "${FEATS}")
-    ELF="${ROOT_DIR}/firmware/nrf52840/target/thumbv7em-none-eabihf/release/kestrel-fw-nrf52840"
+    NRF_TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/firmware/nrf52840/target}"
+    ELF="${NRF_TARGET_DIR}/thumbv7em-none-eabihf/release/kestrel-fw-nrf52840"
     TMP_DIR="$(mktemp -d)"
     trap 'rm -rf "$TMP_DIR"' EXIT
     OBJCOPY="$(command -v objcopy || command -v arm-none-eabi-objcopy || command -v llvm-objcopy || find "${HOME}/.rustup" -name llvm-objcopy 2>/dev/null | head -n 1 || true)"
@@ -192,7 +196,7 @@ case "$BOARD" in
         echo "[flash.sh] ERROR: --uf2 is only for Adafruit UF2 bootloaders (0x26000); dongle-nordic is linked at 0x00001000 for Nordic Open USB Bootloader (.hex)." >&2
         exit 2
       fi
-      OUT_HEX="${ROOT_DIR}/firmware/nrf52840/target/kestrel-dongle-nordic.hex"
+      OUT_HEX="${NRF_TARGET_DIR}/kestrel-dongle-nordic.hex"
       "$OBJCOPY" -O ihex "$ELF" "$OUT_HEX"
       echo "[flash.sh] Built Nordic Open USB Bootloader Intel HEX (base 0x00001000): ${OUT_HEX}"
       if [[ "$BUILD_ONLY" -eq 1 ]]; then
@@ -209,7 +213,7 @@ case "$BOARD" in
     BIN="${TMP_DIR}/kestrel-${BOARD}.bin"
     "$OBJCOPY" -O binary "$ELF" "$BIN"
     if [[ "$MAKE_UF2" -eq 1 ]]; then
-      UF2_OUT="${UF2_OUT:-${ROOT_DIR}/firmware/nrf52840/target/kestrel-${BOARD}.uf2}"
+      UF2_OUT="${UF2_OUT:-${NRF_TARGET_DIR}/kestrel-${BOARD}.uf2}"
       python3 "${ROOT_DIR}/tools/nrf52_dfu.py" --uf2 "$UF2_OUT" "$BIN"
       echo "[flash.sh] Copy ${UF2_OUT} onto the mounted TECHOBOOT / DFU USB drive."
       if [[ "$BOARD" == "techo" || "$BOARD" == "techo-lite" ]]; then
@@ -218,7 +222,7 @@ case "$BOARD" in
       exit 0
     fi
     if [[ "$BUILD_ONLY" -eq 1 ]]; then
-      OUT_BIN="${ROOT_DIR}/firmware/nrf52840/target/kestrel-${BOARD}.bin"
+      OUT_BIN="${NRF_TARGET_DIR}/kestrel-${BOARD}.bin"
       cp "$BIN" "$OUT_BIN"
       echo "[flash.sh] Built: ${OUT_BIN}"
       exit 0

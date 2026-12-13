@@ -1893,9 +1893,11 @@ async fn main(spawner: Spawner) {
 
                 app.poll();
 
-                while let Some(len) = app.pop_ble_tx_frame(&mut ble_tx_buf) {
+                while let Some((len, origin, target)) = app.pop_ble_tx_frame_routed(&mut ble_tx_buf)
+                {
                     let mut pkt = BleFramePkt {
-                        slot: 0,
+                        slot: origin.unwrap_or(ble_piconet::BLE_SLOT_ALL),
+                        target_slot: target.unwrap_or(ble_piconet::BLE_SLOT_ALL),
                         buf: [0u8; LORA_MAX_FRAME_LEN],
                         len,
                         rssi: 0,
@@ -2118,9 +2120,11 @@ async fn main(spawner: Spawner) {
 
                 app.poll();
 
-                while let Some(len) = app.pop_ble_tx_frame(&mut ble_tx_buf) {
+                while let Some((len, origin, target)) = app.pop_ble_tx_frame_routed(&mut ble_tx_buf)
+                {
                     let mut pkt = BleFramePkt {
-                        slot: 0,
+                        slot: origin.unwrap_or(ble_piconet::BLE_SLOT_ALL),
+                        target_slot: target.unwrap_or(ble_piconet::BLE_SLOT_ALL),
                         buf: [0u8; LORA_MAX_FRAME_LEN],
                         len,
                         rssi: 0,
@@ -2320,9 +2324,11 @@ async fn main(spawner: Spawner) {
 
                 app.poll();
 
-                while let Some(len) = app.pop_ble_tx_frame(&mut ble_tx_buf) {
+                while let Some((len, origin, target)) = app.pop_ble_tx_frame_routed(&mut ble_tx_buf)
+                {
                     let mut pkt = BleFramePkt {
-                        slot: 0,
+                        slot: origin.unwrap_or(ble_piconet::BLE_SLOT_ALL),
+                        target_slot: target.unwrap_or(ble_piconet::BLE_SLOT_ALL),
                         buf: [0u8; LORA_MAX_FRAME_LEN],
                         len,
                         rssi: 0,

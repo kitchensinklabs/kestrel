@@ -120,12 +120,19 @@ pub fn csma_rebroadcast_window(role: NodeRole, snr_db: f32) -> Option<SlotWindow
     }
 }
 
-/// RFC-0004 §3.2 60-minute hourly duty-cycle tracker reserving 30% for local TX.
+/// Maximum percentage of the regional hourly LoRa duty-cycle budget available to BLE->LoRa
+/// bridging (`RFC-0006 §2.3.4`): strictly subordinate to local TX (30% reserve) and LoRa relays (70% cap).
+pub const BLE_BRIDGE_BUDGET_SHARE_PCT: u32 = 20;
+
+/// RFC-0004 §3.2 60-minute hourly duty-cycle tracker reserving 30% for local TX and capping
+/// BLE->LoRa bridging to a dedicated 20% sub-budget.
 #[derive(Debug, Clone)]
 pub struct DutyCycleTracker {
     max_hourly_ms: u32,
     relay_budget_ms: u32,
+    bridge_budget_ms: u32,
     minutes_tx_ms: [u32; 60],
+    bridge_minutes_tx_ms: [u32; 60],
     current_minute: usize,
 }
 
@@ -146,10 +153,19 @@ impl DutyCycleTracker {
         };
         let max_hourly_ms = (3_600_000u64 * clamped_permille as u64 / 1000) as u32;
         let relay_budget_ms = (max_hourly_ms as u64 * clamped_share as u64 / 100) as u32;
+        let raw_bridge_ms =
+            (max_hourly_ms as u64 * BLE_BRIDGE_BUDGET_SHARE_PCT as u64 / 100) as u32;
+        let bridge_budget_ms = if raw_bridge_ms < relay_budget_ms {
+            raw_bridge_ms
+        } else {
+            relay_budget_ms
+        };
         Self {
             max_hourly_ms,
             relay_budget_ms,
+            bridge_budget_ms,
             minutes_tx_ms: [0u32; 60],
+            bridge_minutes_tx_ms: [0u32; 60],
             current_minute: 0,
         }
     }
@@ -161,8 +177,11 @@ impl DutyCycleTracker {
         let clamped_share = relay_share_pct.min(100);
         let max_hourly_ms = (3_600_000u64 * u64::from(clamped_permille) / 1000) as u32;
         let relay_budget_ms = (u64::from(max_hourly_ms) * u64::from(clamped_share) / 100) as u32;
+        let raw_bridge_ms =
+            (u64::from(max_hourly_ms) * u64::from(BLE_BRIDGE_BUDGET_SHARE_PCT) / 100) as u32;
         self.max_hourly_ms = max_hourly_ms;
         self.relay_budget_ms = relay_budget_ms;
+        self.bridge_budget_ms = raw_bridge_ms.min(relay_budget_ms);
     }
 
     /// Total TX airtime logged across the rolling 60-minute window.
@@ -173,6 +192,34 @@ impl DutyCycleTracker {
             sum = sum.saturating_add(m);
         }
         sum
+    }
+
+    /// Total BLE->LoRa bridged TX airtime logged across the rolling 60-minute window.
+    #[must_use]
+    pub fn total_bridge_tx_ms(&self) -> u32 {
+        let mut sum = 0u32;
+        for &m in &self.bridge_minutes_tx_ms {
+            sum = sum.saturating_add(m);
+        }
+        sum
+    }
+
+    /// Maximum hourly TX airtime budget in milliseconds.
+    #[must_use]
+    pub const fn max_hourly_ms(&self) -> u32 {
+        self.max_hourly_ms
+    }
+
+    /// Maximum hourly relay TX airtime budget in milliseconds (70% ceiling).
+    #[must_use]
+    pub const fn relay_budget_ms(&self) -> u32 {
+        self.relay_budget_ms
+    }
+
+    /// Dedicated hourly BLE->LoRa bridge sub-budget cap in milliseconds (20% ceiling).
+    #[must_use]
+    pub const fn bridge_budget_ms(&self) -> u32 {
+        self.bridge_budget_ms
     }
 
     /// Returns `true` if `airtime_ms` fits within the local or relay budget.
@@ -186,9 +233,26 @@ impl DutyCycleTracker {
         }
     }
 
+    /// Returns `true` if a BLE->LoRa bridged frame fits within BOTH the dedicated 20% bridge
+    /// sub-budget AND the overall 70% non-local relay ceiling (never starving local TX or LoRa relays).
+    #[must_use]
+    pub fn can_transmit_ble_bridge(&self, airtime_ms: u32) -> bool {
+        self.total_bridge_tx_ms().saturating_add(airtime_ms) <= self.bridge_budget_ms
+            && self.total_tx_ms().saturating_add(airtime_ms) <= self.relay_budget_ms
+    }
+
     /// Record completed TX airtime into the current minute bucket.
     pub fn record_tx(&mut self, airtime_ms: u32) {
         if let Some(slot) = self.minutes_tx_ms.get_mut(self.current_minute) {
+            *slot = slot.saturating_add(airtime_ms);
+        }
+    }
+
+    /// Record completed BLE->LoRa bridged TX airtime into BOTH the overall rolling window
+    /// and the dedicated bridge sub-budget rolling window.
+    pub fn record_ble_bridge_tx(&mut self, airtime_ms: u32) {
+        self.record_tx(airtime_ms);
+        if let Some(slot) = self.bridge_minutes_tx_ms.get_mut(self.current_minute) {
             *slot = slot.saturating_add(airtime_ms);
         }
     }
@@ -197,6 +261,9 @@ impl DutyCycleTracker {
     pub fn advance_minute(&mut self) {
         self.current_minute = (self.current_minute + 1) % 60;
         if let Some(slot) = self.minutes_tx_ms.get_mut(self.current_minute) {
+            *slot = 0;
+        }
+        if let Some(slot) = self.bridge_minutes_tx_ms.get_mut(self.current_minute) {
             *slot = 0;
         }
     }

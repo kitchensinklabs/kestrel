@@ -15,6 +15,7 @@ Pure Rust `#![no_std]` hardware bench firmware built directly on `kestrel-core`,
   - `--features t5s3-pro` — **LilyGO T5-S3 4.7" E-Paper Pro** (PCA9535 `0x20` I/O expander + TPS65185 `0x68` HV PMIC + hardware `LCD_CAM` `I8080` 8-bit parallel `ED047TC1` `960×540` E-Paper + SX1262 + BLE 5.0 Piconet)
   - `--features station-g2` — **B&Q Consulting Station G2** (SX1262 + external +18.5 dB / 35 dBm P1dB high-power PA & ultra-low-NF LNA via DIO2, safe `+2 dBm` SX1262 startup drive / `~20.5 dBm` connector output with hardware PA drive protection `<= +14 dBm` today — choosing operating power is the operator's responsibility via `txpwr`, 1.3" SH1107 128×64 I2C OLED `SDA=5, SCL=6` @ `0x3C`, external GPS UART1 `RX=7, TX=15` @ 9600 feeding `kestrel-geotz`, UserBtn `GPIO38`, BLE 5.0 Piconet)
   - `--features heltec-paper` — **Heltec Wireless Paper v1.1** (CP2102 UART0 `TX=43, RX=44` @ 115200 async non-blocking, `Vext=GPIO45` active-LOW powered before panel pins, dedicated SPI2 SX1262 `SCK=9, MOSI=10, MISO=11, NSS=8, RST=12, BUSY=13, DIO1=14` with 1.8 V TCXO & DIO2 RF switch, dedicated SPI3 `LCMEN2R13EFC1`/Fitipower `JD79656` 250×122 E-Paper `SCK=3, MOSI=2, CS=4, DC=5, RST=6, BUSY=7` active-LOW with `0x17 0xA5` HV auto power-off & V1.2 fail-closed detection, status LED `GPIO18`, PRG button `GPIO0` with CP2102 DTR guard, BLE 5.0 Piconet)
+  - `--features tdongle-s3` — **LilyGO T-Dongle-S3** (radio-less USB-A BLE 5.0 4-slot `KS-BLE-1` Peripheral Hub `KS-TDONG` with opt-in KENC-persisted Slot 3 Central cross-piconet uplink `ble_uplink on <16hex> | off`, 1-RTT Ed25519 `BleLinkAuth` peer verification, 0.96" ST7735S `160×80` IPS TFT `SCK=5, MOSI=3, CS=4, DC=2, RST=1, active-low BL=38`, APA102 RGB status LED `DIN=40, CLK=39` with startup HSB rainbow + semantic breathing + real-message pulses, `GPIO0` user button, KENC flash)
 - `esp32p4/` — Bare-metal RISC-V (`riscv32imafc-unknown-none-elf`) firmware for **LilyGO T-Display-P4 V1** (XL9535 I2C GPIO expander + SX1262 + 32 MB HEX PSRAM @ 125 MHz + 2-lane 1000 Mbps Non-Burst **MIPI-DSI RM69A10 `568×1232` AMOLED** double-buffered VDMA dashboard + **GT9895 capacitive touch** `0x5D` buttons + interactive `BLE` rescan pill + UART0 console).
 - `nrf52840/` — Bare-metal ARM Cortex-M4F (`thumbv7em-none-eabihf`) Embassy firmware with **native BLE 5.0 `KS-BLE-1` piconet (`nrf-sdc 0.4` + `nrf-mpsl 0.4` + `trouble-host 0.8`)**, USB-CDC ACM + MPSL-timeslot-safe KENC NVMC flash + non-blocking SSD1681 E-Paper + L76K GPS NMEA -> `kestrel-geotz` (add `--features ble-peripheral` to run as a 4-slot concurrent `KS-BLE-1` GATT Peripheral hub instead of Central):
   - `--features techo` — **LilyGO T-Echo v1** (SX1262 + 200×200 SSD1681 E-Paper + frontlight `P1.11` + L76K GPS + capacitive touch + user button + RGB LED + BLE 5.0 `KS-BLE-1`)
@@ -23,7 +24,7 @@ Pure Rust `#![no_std]` hardware bench firmware built directly on `kestrel-core`,
 
 ## Building & Flashing
 
-### ESP32-S3 (LilyGO T-Deck, T3-S3, T5-S3 E-Paper Pro, Seeed XIAO ESP32-S3, B&Q Station G2 & Heltec Wireless Paper v1.1)
+### ESP32-S3 (LilyGO T-Deck, T3-S3, T5-S3 E-Paper Pro, T-Dongle-S3, Seeed XIAO ESP32-S3, B&Q Station G2 & Heltec Wireless Paper v1.1)
 
 Requires the Espressif Xtensa Rust toolchain (`espup install --targets esp32s3`) and `espflash`:
 
@@ -53,6 +54,10 @@ espflash flash --chip esp32s3 target/xtensa-esp32s3-none-elf/release/kestrel-fw-
 
 # Heltec Wireless Paper v1.1 (Client + SX1262 + JD79656 250x122 E-Paper + CP2102 UART0 + BLE 5.0)
 cargo +esp build --release --no-default-features --features heltec-paper
+espflash flash --chip esp32s3 target/xtensa-esp32s3-none-elf/release/kestrel-fw-esp32s3
+
+# LilyGO T-Dongle-S3 (4-Slot BLE 5.0 Peripheral Hub KS-TDONG + Slot 3 Cross-Link Uplink + ST7735S 160x80 IPS + APA102)
+cargo +esp build --release --no-default-features --features tdongle-s3
 espflash flash --chip esp32s3 target/xtensa-esp32s3-none-elf/release/kestrel-fw-esp32s3
 ```
 
@@ -105,8 +110,10 @@ espflash flash --chip esp32p4 target/riscv32imafc-unknown-none-elf/release/kestr
 
 ## Production vs `bench-dev` Interactive Serial CLI (`115200 8N1`)
 
-> **Production Security Default (`KA-28`, `KA-29`, `KA-31`, `KA-55`, `KA-56`, `RFC-0004 §4.0`):** Standard release builds (`./tools/flash.sh <board>`) disable plaintext serial commands, stamp `KENC` flash as `PROD`, and never emit decrypted message text or SAS codes on unauthenticated serial. **Every LoRa-equipped board without a stored `region.bin`** (fresh, factory-reset, or upgraded from an earlier build without a stored region) boots **fail-closed into LoRa Receive-Only mode (`RX-ONLY`, `tx_ok=false`)** — listening on `917.250 MHz / BW 500 kHz / SF9` with **zero** LoRa RF transmissions (no boot beacons, relays, ACKs, DMs, or downlinks) until you explicitly select and persist a regulatory region via `@KS region <us915|eu868|eu868_1|au915|bench>` (BLE on hybrid boards and `BLE-ONLY` dongles continues working normally; note that `BW 500 kHz` listen will not demodulate legacy `BENCH` `BW 250 kHz` peers until you select `region bench` on conducted/shielded setups or move peers to `us915`). All control and chat flows run over the `Noise_XX` encrypted companion protocol (`@KS ...`, via `kestrel-cli` with `region`, `group_create`, `group_join`, `group_add`, `group_revoke`, `skd`, `rekey`, `txpwr`, `dm_init`, `dm`, `group`, `pin`, `gw_peer`, `sec_counters`, `status`, `peers`, `tail`).  
+> **Production Security Default (`KA-28`, `KA-29`, `KA-31`, `KA-55`, `KA-56`, `RFC-0004 §4.0`):** Standard release builds (`./tools/flash.sh <board>`) disable plaintext serial commands, stamp `KENC` flash as `PROD`, and never emit decrypted message text or SAS codes on unauthenticated serial. **Every LoRa-equipped board without a stored `region.bin`** (fresh, factory-reset, or upgraded from an earlier build without a stored region) boots **fail-closed into LoRa Receive-Only mode (`RX-ONLY`, `tx_ok=false`)** — listening on `917.250 MHz / BW 500 kHz / SF9` with **zero** LoRa RF transmissions (no boot beacons, relays, ACKs, DMs, or downlinks) until you explicitly select and persist a regulatory region via `@KS region <us915|eu868|eu868_1|au915|bench>` (BLE on hybrid boards and `BLE-ONLY` dongles continues working normally; note that `BW 500 kHz` listen will not demodulate legacy `BENCH` `BW 250 kHz` peers until you select `region bench` on conducted/shielded setups or move peers to `us915`). All control and chat flows run over the `Noise_XX` encrypted companion protocol (`@KS ...`, via `kestrel-cli` with `region`, `group_create`, `group_join`, `group_add`, `group_revoke`, `skd`, `rekey`, `txpwr`, `ble_bridge`, `ble_uplink`, `dm_init`, `dm`, `group`, `pin`, `gw_peer`, `sec_counters`, `status`, `peers`, `tail`).  
 > Pass `--bench-dev` ONLY for isolated shielded-bench testing (enables the plaintext debug CLI table below, displays a permanent `DEV MODE` badge on every screen, and stamps `KENC` flash as `BDEV` so production builds fail closed if flashed without `--erase-kenc`). Operating TX power is always the operator's responsibility (only hardware PA drive limits are enforced).
+>
+> **BLE→LoRa Bridging & Cross-Piconet Uplink (`RFC-0006 §2.3` / `§3.4`):** Both **BLE→LoRa bridging** (`ble_bridge on|off`, persisted in KENC `ble_cfg.bin`) and **Slot 3 BLE cross-piconet uplink** (`ble_uplink on <16hex> | off`, persisted in KENC `ble_cfg.bin`) default to **OFF** on fresh boots. Only BLE peers that complete live 1-RTT Ed25519 `BleLinkAuth` (`BleChannel::LinkAuth`) challenge-response verification can have direct 0-hop frames bridged onto LoRa (when `ble_bridge on`) or forward across Slot 3 uplink (matching the configured 64-bit `NodeId`). BLE→LoRa bridging is bounded by a dedicated rolling 60-minute **20% sub-budget** of the node's hourly LoRa duty-cycle ceiling (`7.2 s/hr` on EU868 1% `EU868_G1`), independent of local TX and standard LoRa relay capacity.
 
 | Command (`bench-dev` only) | Description |
 | :--- | :--- |
@@ -129,6 +136,8 @@ espflash flash --chip esp32p4 target/riscv32imafc-unknown-none-elf/release/kestr
 | `admin_role <16hex> <role>` | Remotely update forwarding role (`leaf\|client\|backbone\|fill`) over DM |
 | `admin_rekey <16hex>` | Execute challenge-bound remote Mode A group key rotation over DM |
 | `bridge <on\|off>` | Toggle RFC-0005 §5 zero-knowledge opaque bridge (`@KS BR_UP` / `@KS BR_DN`) |
+| `ble_bridge <on\|off\|status>` | Toggle opt-in KENC-persisted BLE→LoRa bridging (default OFF; requires verified `BleLinkAuth` 0-hop origin; capped at 20% LoRa hourly sub-budget / `7.2 s/hr` on EU 1%; also available in production builds over `@KS`) |
+| `ble_uplink <on <16hex>\|off\|status>` | Toggle opt-in KENC-persisted Slot 3 BLE cross-piconet Central uplink targeting an exact 64-bit `NodeId` (default OFF; verified via `BleLinkAuth`; also available in production builds over `@KS`) |
 | `group_bridge <text>` | Broadcast Mode A `GROUP_DATA` with immutable `ok_to_bridge = true` consent flag |
 | `target <none\|next\|16hex>` | Select active handheld messaging target (`GROUP` broadcast vs direct `Noise_IK` DM peer; also controlled via P4 touch / T-Deck trackball Up/Down) |
 | `page <0\|1\|2\|3\|4>` | Switch interactive on-device UI screen (`0 = DASH`, `1 = CHAT`, `2 = PEERS`, `3 = BRIDGE`, `4 = RADIO`) |

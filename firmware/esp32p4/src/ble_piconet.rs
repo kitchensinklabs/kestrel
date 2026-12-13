@@ -15,8 +15,9 @@ use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use kestrel_core::piconet::{
-    BleChannel, BleChunkFramer, BleChunkReassembler, PiconetInfoRecord, BLE_PICONET_INFO_UUID,
-    BLE_PICONET_RX_UUID, BLE_PICONET_SERVICE_UUID, BLE_PICONET_TX_UUID, PICONET_INFO_LEN,
+    BleChannel, BleChunkFramer, BleChunkReassembler, BleLinkAuthMsg, PiconetInfoRecord,
+    BLE_PICONET_INFO_UUID, BLE_PICONET_RX_UUID, BLE_PICONET_SERVICE_UUID, BLE_PICONET_TX_UUID,
+    PICONET_INFO_LEN,
 };
 use kestrel_core::wire::LORA_MAX_FRAME_LEN;
 use trouble_host::prelude::*;
@@ -122,9 +123,9 @@ pub async fn run_ble_piconet_central(
         fn on_adv_reports(&self, reports: LeAdvReportsIter<'_>) {
             for r in reports.flatten() {
                 let data = r.data;
-                let has_name = data.windows(7).any(|w| w == b"KS-T3S3");
-                let has_uuid = data.windows(16).any(|w| w == self.target_svc_le);
-                if has_name || has_uuid {
+                // Match strictly on Kestrel's 128-bit KS-BLE-1 service UUID (all Kestrel
+                // peripherals place CompleteServiceUuids128 in ADV_IND; never match raw names).
+                if data.windows(16).any(|w| w == self.target_svc_le) {
                     let addr = Address {
                         kind: r.addr_kind,
                         addr: r.addr,
@@ -306,19 +307,21 @@ pub async fn run_ble_piconet_central(
                             if let Ok(Some(done)) =
                                 reasm.push_chunk(notif.as_ref(), now_ms, &mut rx_frame)
                             {
-                                if done.chan == BleChannel::KestrelWire
-                                    && done.len <= LORA_MAX_FRAME_LEN
-                                {
-                                    let mut pkt = BleFramePkt {
-                                        buf: [0u8; LORA_MAX_FRAME_LEN],
-                                        len: done.len,
-                                        rssi: i16::from(adv_rssi),
-                                    };
-                                    if let (Some(src), Some(dst)) =
-                                        (rx_frame.get(..done.len), pkt.buf.get_mut(..done.len))
-                                    {
-                                        dst.copy_from_slice(src);
-                                        let _ = BLE_RX_QUEUE.try_send(pkt);
+                                if let Some(src) = rx_frame.get(..done.len) {
+                                    let is_auth = BleLinkAuthMsg::is_link_auth(src);
+                                    let chan_ok = (done.chan == BleChannel::KestrelWire
+                                        && !is_auth)
+                                        || (done.chan == BleChannel::LinkAuth && is_auth);
+                                    if chan_ok && done.len <= LORA_MAX_FRAME_LEN {
+                                        let mut pkt = BleFramePkt {
+                                            buf: [0u8; LORA_MAX_FRAME_LEN],
+                                            len: done.len,
+                                            rssi: i16::from(adv_rssi),
+                                        };
+                                        if let Some(dst) = pkt.buf.get_mut(..done.len) {
+                                            dst.copy_from_slice(src);
+                                            let _ = BLE_RX_QUEUE.try_send(pkt);
+                                        }
                                     }
                                 }
                             }
@@ -328,12 +331,14 @@ pub async fn run_ble_piconet_central(
                             let att_cap =
                                 usize::from(conn.att_mtu()).saturating_sub(3).clamp(20, 240);
                             if let Some(frame_slice) = tx_pkt.buf.get(..tx_pkt.len) {
-                                if let Ok(mut framer) = BleChunkFramer::new(
-                                    BleChannel::KestrelWire,
-                                    tx_seq,
-                                    frame_slice,
-                                    att_cap,
-                                ) {
+                                let chan = if BleLinkAuthMsg::is_link_auth(frame_slice) {
+                                    BleChannel::LinkAuth
+                                } else {
+                                    BleChannel::KestrelWire
+                                };
+                                if let Ok(mut framer) =
+                                    BleChunkFramer::new(chan, tx_seq, frame_slice, att_cap)
+                                {
                                     while let Ok(Some(clen)) = framer.next_chunk(&mut chunk_buf) {
                                         if let Some(chunk) = chunk_buf.get(..clen) {
                                             if client
