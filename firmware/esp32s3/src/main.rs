@@ -15,12 +15,18 @@
 //! - `--features station-g2`: **B&Q Consulting Station G2** (SPI2 `SCK=12, MOSI=13, MISO=14`,
 //!   SX1262 `CS=11, RST=21, BUSY=47, DIO1=48` driving external 35 dBm P1dB PA + ultra-low-NF LNA
 //!   via DIO2, 1.3" SH1107 128x64 OLED on I2C0 `SDA=5, SCL=6` @ `0x3C`, user button `GPIO38`)
+//! - `--features heltec-paper`: **Heltec Wireless Paper v1.1** (UART0 CP2102 `TX=43, RX=44`,
+//!   `Vext=45` active-LOW, SPI2 SX1262 `SCK=9, MOSI=10, MISO=11, CS=8, RST=12, BUSY=13, DIO1=14`,
+//!   SPI3 `LCMEN2R13EFC1`/UC8151D 250×122 E-Paper `SCK=3, MOSI=2, CS=4, DC=5, RST=6, BUSY=7`,
+//!   LED `GPIO18`, PRG button `GPIO0`)
 
 #![no_std]
 #![no_main]
 
 mod ble_piconet;
 mod display;
+#[cfg(feature = "heltec-paper")]
+mod epd213;
 #[cfg(feature = "t5s3-pro")]
 mod epd47;
 #[cfg(feature = "station-g2")]
@@ -32,6 +38,10 @@ use embassy_futures::join::join;
 use embassy_time::{Duration, Timer};
 use esp_alloc as _;
 use esp_backtrace as _;
+#[cfg(feature = "heltec-paper")]
+use esp_hal::uart::{Config as UartConfig, Uart};
+#[cfg(not(feature = "heltec-paper"))]
+use esp_hal::usb::usb_serial_jtag::UsbSerialJtag;
 use esp_hal::{
     clock::CpuClock,
     delay::Delay,
@@ -43,7 +53,6 @@ use esp_hal::{
     },
     time::{Instant, Rate},
     timer::timg::TimerGroup,
-    usb::usb_serial_jtag::UsbSerialJtag,
     Blocking,
 };
 use esp_radio::ble::controller::BleConnector;
@@ -56,7 +65,7 @@ use kestrel_bench_app::{BenchApp, SerialConsole, StatusLed};
 use kestrel_core::piconet::ROLE_FLAG_GATEWAY;
 #[cfg(not(any(feature = "t3s3", feature = "station-g2")))]
 use kestrel_core::piconet::ROLE_FLAG_HANDHELD;
-#[cfg(not(any(feature = "t3s3", feature = "xiao-s3")))]
+#[cfg(not(any(feature = "t3s3", feature = "xiao-s3", feature = "heltec-paper")))]
 use kestrel_core::piconet::ROLE_FLAG_ROUTER;
 use kestrel_core::piconet::{PiconetInfoRecord, KS_BLE_PROTO_VERSION};
 use kestrel_core::routing::NodeRole;
@@ -143,10 +152,12 @@ impl Sx126xBus for SharedSpiSx1262Bus<'_, '_> {
     }
 }
 
+#[cfg(not(feature = "heltec-paper"))]
 struct UsbJtagConsole<'d> {
     usb: UsbSerialJtag<'d, Blocking>,
 }
 
+#[cfg(not(feature = "heltec-paper"))]
 impl SerialConsole for UsbJtagConsole<'_> {
     fn write_str(&mut self, s: &str) {
         // Non-blocking bounded write so ESP32-S3 NEVER stalls on battery power or after a cold
@@ -173,6 +184,42 @@ impl SerialConsole for UsbJtagConsole<'_> {
     }
 }
 
+#[cfg(feature = "heltec-paper")]
+struct Uart0Console<'d> {
+    uart: Uart<'d, Blocking>,
+}
+
+#[cfg(feature = "heltec-paper")]
+impl SerialConsole for Uart0Console<'_> {
+    fn write_str(&mut self, s: &str) {
+        let mut rem = s.as_bytes();
+        let mut retries = 0u32;
+        while !rem.is_empty() && retries < 256 {
+            match self.uart.write(rem) {
+                Ok(n) if n > 0 => {
+                    rem = &rem[n..];
+                    retries = 0;
+                }
+                _ => {
+                    retries += 1;
+                    let _ = self.uart.flush();
+                }
+            }
+        }
+        let _ = self.uart.flush();
+    }
+
+    fn try_read_byte(&mut self) -> Option<u8> {
+        if self.uart.read_ready() {
+            let mut b = [0u8; 1];
+            if self.uart.read_buffered(&mut b).ok() == Some(1) {
+                return Some(b[0]);
+            }
+        }
+        None
+    }
+}
+
 struct EspHwRng {
     rng: Trng,
 }
@@ -184,12 +231,12 @@ impl CryptoRng for EspHwRng {
     }
 }
 
-#[cfg(feature = "t3s3")]
+#[cfg(any(feature = "t3s3", feature = "heltec-paper"))]
 struct GpioLed<'d> {
     pin: Output<'d>,
 }
 
-#[cfg(feature = "t3s3")]
+#[cfg(any(feature = "t3s3", feature = "heltec-paper"))]
 impl StatusLed for GpioLed<'_> {
     fn set(&mut self, on: bool) {
         if on {
@@ -216,10 +263,10 @@ impl StatusLed for ActiveLowLed<'_> {
     }
 }
 
-#[cfg(not(any(feature = "t3s3", feature = "xiao-s3")))]
+#[cfg(not(any(feature = "t3s3", feature = "xiao-s3", feature = "heltec-paper")))]
 struct NoopLed;
 
-#[cfg(not(any(feature = "t3s3", feature = "xiao-s3")))]
+#[cfg(not(any(feature = "t3s3", feature = "xiao-s3", feature = "heltec-paper")))]
 impl StatusLed for NoopLed {
     fn set(&mut self, _on: bool) {}
 }
@@ -336,13 +383,41 @@ struct BoardPeripherals {
     gpio48: esp_hal::peripherals::GPIO48<'static>,
 }
 
+#[cfg(feature = "heltec-paper")]
+struct BoardPeripherals {
+    uart0: esp_hal::peripherals::UART0<'static>,
+    bt: esp_hal::peripherals::BT<'static>,
+    flash: esp_hal::peripherals::FLASH<'static>,
+    spi2: esp_hal::peripherals::SPI2<'static>,
+    spi3: esp_hal::peripherals::SPI3<'static>,
+    gpio0: esp_hal::peripherals::GPIO0<'static>,
+    gpio2: esp_hal::peripherals::GPIO2<'static>,
+    gpio3: esp_hal::peripherals::GPIO3<'static>,
+    gpio4: esp_hal::peripherals::GPIO4<'static>,
+    gpio5: esp_hal::peripherals::GPIO5<'static>,
+    gpio6: esp_hal::peripherals::GPIO6<'static>,
+    gpio7: esp_hal::peripherals::GPIO7<'static>,
+    gpio8: esp_hal::peripherals::GPIO8<'static>,
+    gpio9: esp_hal::peripherals::GPIO9<'static>,
+    gpio10: esp_hal::peripherals::GPIO10<'static>,
+    gpio11: esp_hal::peripherals::GPIO11<'static>,
+    gpio12: esp_hal::peripherals::GPIO12<'static>,
+    gpio13: esp_hal::peripherals::GPIO13<'static>,
+    gpio14: esp_hal::peripherals::GPIO14<'static>,
+    gpio18: esp_hal::peripherals::GPIO18<'static>,
+    gpio43: esp_hal::peripherals::GPIO43<'static>,
+    gpio44: esp_hal::peripherals::GPIO44<'static>,
+    gpio45: esp_hal::peripherals::GPIO45<'static>,
+}
+
 #[cfg(all(
     feature = "tdeck",
     not(any(
         feature = "t3s3",
         feature = "xiao-s3",
         feature = "t5s3-pro",
-        feature = "station-g2"
+        feature = "station-g2",
+        feature = "heltec-paper"
     ))
 ))]
 struct BoardPeripherals {
@@ -484,13 +559,41 @@ fn main() -> ! {
         gpio48: peripherals.GPIO48,
     };
 
+    #[cfg(feature = "heltec-paper")]
+    let hw = BoardPeripherals {
+        uart0: peripherals.UART0,
+        bt: peripherals.BT,
+        flash: peripherals.FLASH,
+        spi2: peripherals.SPI2,
+        spi3: peripherals.SPI3,
+        gpio0: peripherals.GPIO0,
+        gpio2: peripherals.GPIO2,
+        gpio3: peripherals.GPIO3,
+        gpio4: peripherals.GPIO4,
+        gpio5: peripherals.GPIO5,
+        gpio6: peripherals.GPIO6,
+        gpio7: peripherals.GPIO7,
+        gpio8: peripherals.GPIO8,
+        gpio9: peripherals.GPIO9,
+        gpio10: peripherals.GPIO10,
+        gpio11: peripherals.GPIO11,
+        gpio12: peripherals.GPIO12,
+        gpio13: peripherals.GPIO13,
+        gpio14: peripherals.GPIO14,
+        gpio18: peripherals.GPIO18,
+        gpio43: peripherals.GPIO43,
+        gpio44: peripherals.GPIO44,
+        gpio45: peripherals.GPIO45,
+    };
+
     #[cfg(all(
         feature = "tdeck",
         not(any(
             feature = "t3s3",
             feature = "xiao-s3",
             feature = "t5s3-pro",
-            feature = "station-g2"
+            feature = "station-g2",
+            feature = "heltec-paper"
         ))
     ))]
     let hw = BoardPeripherals {
@@ -536,8 +639,16 @@ async fn kestrel_main(hw: BoardPeripherals) {
     let rng = EspHwRng {
         rng: Trng::try_new().expect("hardware TRNG"),
     };
+    #[cfg(not(feature = "heltec-paper"))]
     let mut console = UsbJtagConsole {
         usb: UsbSerialJtag::new(hw.usb_device),
+    };
+    #[cfg(feature = "heltec-paper")]
+    let mut console = Uart0Console {
+        uart: Uart::new(hw.uart0, UartConfig::default().with_baudrate(115_200))
+            .expect("UART0 init")
+            .with_tx(hw.gpio43)
+            .with_rx(hw.gpio44),
     };
 
     delay.delay_millis(250);
@@ -704,7 +815,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
             feature = "t3s3",
             feature = "xiao-s3",
             feature = "t5s3-pro",
-            feature = "station-g2"
+            feature = "station-g2",
+            feature = "heltec-paper"
         ))
     ))]
     {
@@ -1613,6 +1725,169 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         app.trigger_beacon();
                     } else if held >= 35 {
                         page = (page + 1) % 3;
+                        app.set_ui_page(page);
+                    }
+                }
+
+                Timer::after(Duration::from_millis(2)).await;
+            }
+        };
+        join(ble_fut, app_fut).await;
+    }
+
+    #[cfg(feature = "heltec-paper")]
+    {
+        use kestrel_bench_app::UiTheme;
+        console.write_str(
+            "\r\n[KESTREL] Starting Heltec Wireless Paper v1.1 (ESP32-S3 + SX1262 + UC8151D 250x122)...\r\n",
+        );
+
+        let prg_btn = Input::new(hw.gpio0, InputConfig::default().with_pull(Pull::Up));
+        let led = GpioLed {
+            pin: Output::new(hw.gpio18, Level::Low, OutputConfig::default()),
+        };
+
+        // Dedicated SPI3 for LCMEN2R13EFC1 (UC8151D) 2.13" E-Paper (Vext=GPIO45 active-LOW).
+        // BUSY (GPIO7) is active-LOW on UC8151D; `Pull::Down` ensures a disconnected panel fails
+        // closed (permanently busy -> pairing visibility gate blocks blind approval).
+        let epd_spi = Spi::new(
+            hw.spi3,
+            SpiConfig::default()
+                .with_frequency(Rate::from_mhz(4))
+                .with_mode(SpiMode::_0),
+        )
+        .expect("SPI3 EPD init")
+        .with_sck(hw.gpio3)
+        .with_mosi(hw.gpio2);
+        let epd_cs = Output::new(hw.gpio4, Level::High, OutputConfig::default());
+        let epd_dc = Output::new(hw.gpio5, Level::Low, OutputConfig::default());
+        let epd_rst = Output::new(hw.gpio6, Level::High, OutputConfig::default());
+        let epd_busy = Input::new(hw.gpio7, InputConfig::default().with_pull(Pull::Down));
+        let vext = Output::new(hw.gpio45, Level::High, OutputConfig::default());
+        let epd =
+            epd213::Uc8151dEpaper::init(epd_spi, epd_cs, epd_dc, epd_rst, epd_busy, vext, delay);
+
+        // Dedicated SPI2 for SX1262 (SCK=9, MOSI=10, MISO=11, NSS=8, RST=12, BUSY=13, DIO1=14).
+        let spi = RefCell::new(
+            Spi::new(
+                hw.spi2,
+                SpiConfig::default()
+                    .with_frequency(Rate::from_mhz(4))
+                    .with_mode(SpiMode::_0),
+            )
+            .expect("SPI2 SX1262 init")
+            .with_sck(hw.gpio9)
+            .with_mosi(hw.gpio10)
+            .with_miso(hw.gpio11),
+        );
+
+        let cs = Output::new(hw.gpio8, Level::High, OutputConfig::default());
+        let rst = Output::new(hw.gpio12, Level::High, OutputConfig::default());
+        let busy = Input::new(hw.gpio13, InputConfig::default().with_pull(Pull::None));
+        let dio1 = Input::new(hw.gpio14, InputConfig::default().with_pull(Pull::None));
+
+        let bus = SharedSpiSx1262Bus {
+            spi: &spi,
+            cs,
+            rst,
+            busy,
+            dio1,
+            rf_sw: None,
+            delay,
+        };
+
+        let flash = EspRawFlash(FlashStorage::new(hw.flash));
+        let mut storage = ResilientFlashStorage::open(
+            flash,
+            EspHwRng {
+                rng: Trng::try_new().expect("hardware TRNG"),
+            },
+            KENC_SLOT_A_OFFSET,
+            KENC_SLOT_B_OFFSET,
+            KENC_DEK_OFFSET,
+        );
+
+        let mut app = BenchApp::new_persistent_staged(
+            "heltec-paper",
+            NodeRole::Client,
+            bus,
+            hw_cfg,
+            console,
+            rng,
+            clock,
+            led,
+            epd,
+            &mut storage,
+        );
+        app.set_default_ui_theme(UiTheme::Light);
+        app.finish_persistent_boot();
+
+        let local_info = PiconetInfoRecord {
+            proto_ver: KS_BLE_PROTO_VERSION,
+            node_id: app.node_id(),
+            role_flags: ROLE_FLAG_HANDHELD,
+            gw_family_mask: 0,
+            max_frame_len: LORA_MAX_FRAME_LEN as u16,
+        };
+        let bt_connector =
+            BleConnector::new(hw.bt, Default::default()).expect("BLE connector init");
+
+        let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info);
+        let app_fut = async {
+            let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
+            let mut btn_down_since: Option<Instant> = None;
+            let mut page: u8 = 0;
+            loop {
+                while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
+                    match evt {
+                        BleLinkEvent::Connected(slot, info, rssi) => {
+                            app.set_ble_peer_connected(slot, info, rssi);
+                        }
+                        BleLinkEvent::Disconnected(slot) => {
+                            app.set_ble_peer_disconnected(slot);
+                        }
+                    }
+                }
+                while let Ok(pkt) = BLE_RX_QUEUE.try_receive() {
+                    if let Some(frame) = pkt.buf.get(..pkt.len) {
+                        app.on_ble_rx_frame(pkt.slot, frame, pkt.rssi);
+                    }
+                }
+                app.poll();
+                while let Some(len) = app.pop_ble_tx_frame(&mut ble_tx_buf) {
+                    let mut pkt = BleFramePkt {
+                        slot: 0,
+                        buf: [0u8; LORA_MAX_FRAME_LEN],
+                        len,
+                        rssi: 0,
+                    };
+                    if let (Some(src), Some(dst)) = (ble_tx_buf.get(..len), pkt.buf.get_mut(..len))
+                    {
+                        dst.copy_from_slice(src);
+                        let _ = BLE_TX_QUEUE.try_send(pkt);
+                    }
+                }
+
+                // Heltec Wireless Paper PRG button (GPIO0 active-low): 5s fault wipe (`KA-56`),
+                // pairing approval (`KA-30`), long press (>= 600 ms) transmits a signed beacon,
+                // short press cycles e-paper pages.
+                if prg_btn.is_low() {
+                    if btn_down_since.is_none() {
+                        btn_down_since = Some(Instant::now());
+                    }
+                } else if let Some(t0) = btn_down_since.take() {
+                    let held = t0.elapsed().as_millis();
+                    if held >= 5_000 && app.is_fault_mode() {
+                        let _ = app.trigger_factory_reset_recovery();
+                    } else if held >= 400 && app.has_pending_companion_pairing() {
+                        // KA-30: Deliberate hold (>= 400 ms) approves pairing; short tap rejects.
+                        let _ = app.confirm_companion_pairing(false);
+                    } else if held >= 35 && app.has_pending_companion_pairing() {
+                        let _ = app.reject_companion_pairing();
+                    } else if held >= 600 {
+                        app.trigger_beacon();
+                    } else if held >= 35 {
+                        page = (page + 1) % 5;
                         app.set_ui_page(page);
                     }
                 }
