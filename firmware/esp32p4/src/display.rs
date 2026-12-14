@@ -1116,6 +1116,7 @@ impl DisplaySink for Rm69a10Display<'_> {
             p.header
         };
         fill_rect(fb, 24, 28, WIDTH - 48, 76, hdr_bg);
+        let rx_only_hdr = s.region_code == "RX-ONLY" && s.fault_reason.is_none();
         fill_rect(
             fb,
             24,
@@ -1124,6 +1125,8 @@ impl DisplaySink for Rm69a10Display<'_> {
             4,
             if s.fault_reason.is_some() {
                 p.red
+            } else if rx_only_hdr {
+                p.amber
             } else {
                 p.cyan
             },
@@ -1134,6 +1137,14 @@ impl DisplaySink for Rm69a10Display<'_> {
         } else if s.pending_pairing {
             let _ = write!(pair_hdr, "PAIR {:06}", s.pair_sas.unwrap_or(0));
             pair_hdr.as_str()
+        } else if rx_only_hdr {
+            match s.ui_page {
+                1 => "KS // CHAT",
+                2 => "KS // PEERS",
+                3 => "KS // GW",
+                4 => "KS // RADIO",
+                _ => "KS // P4",
+            }
         } else {
             match s.ui_page {
                 1 => "KESTREL // CHAT",
@@ -1144,7 +1155,19 @@ impl DisplaySink for Rm69a10Display<'_> {
             }
         };
         draw_text(fb, 40, 54, 3, page_title, HDR_WHITE, hdr_bg);
-        if s.dev_mode {
+        if rx_only_hdr && !s.pending_pairing {
+            draw_pill(
+                fb,
+                244,
+                44,
+                96,
+                44,
+                DARK_PALETTE.amber,
+                DARK_PALETTE.pill_fg,
+                2,
+                "RX-ONLY",
+            );
+        } else if s.dev_mode {
             draw_pill(
                 fb,
                 276,
@@ -1503,7 +1526,9 @@ impl DisplaySink for Rm69a10Display<'_> {
                     if s.radio_ok { p.green } else { p.red },
                     &p,
                 );
-                draw_text(fb, 44, 194, 2, "SX1262 LORA PHY", p.muted, p.card);
+                let mut phy_hdr = LineBuf::<32>::new();
+                let _ = write!(phy_hdr, "SX1262 LORA PHY // {}", s.region_code);
+                draw_text(fb, 44, 194, 2, phy_hdr.as_str(), p.muted, p.card);
                 let mut r1 = LineBuf::<28>::new();
                 let _ = write!(
                     r1,
@@ -1678,29 +1703,43 @@ impl DisplaySink for Rm69a10Display<'_> {
                     if s.radio_ok { p.green } else { p.red },
                     &p,
                 );
+                let rx_only = s.region_code == "RX-ONLY";
+                let status_col = if !s.radio_ok {
+                    p.red
+                } else if rx_only {
+                    p.amber
+                } else {
+                    p.green
+                };
                 let mut l1 = LineBuf::<24>::new();
                 let _ = write!(l1, "ROLE:{}  EP:{}", s.role, s.epoch);
-                draw_text(
-                    fb,
-                    44,
-                    196,
-                    4,
-                    l1.as_str(),
-                    if s.radio_ok { p.green } else { p.red },
-                    p.card,
-                );
+                draw_text(fb, 44, 196, 4, l1.as_str(), status_col, p.card);
                 let off_b = format_utc_offset(s.geotz.offset_min);
                 let off_s = core::str::from_utf8(&off_b).unwrap_or("+00:00");
                 let mut l2 = LineBuf::<36>::new();
                 let _ = write!(
                     l2,
                     "{} {} P:{} TZ:{}",
-                    if s.radio_ok { "SX1262" } else { "FAULT" },
+                    if !s.radio_ok {
+                        "FAULT"
+                    } else if rx_only {
+                        "RX-ONLY"
+                    } else {
+                        s.region_code
+                    },
                     if s.persisted { "KENC" } else { "RAM" },
                     s.peer_count,
                     off_s
                 );
-                draw_text(fb, 44, 250, 2, l2.as_str(), p.cyan, p.card);
+                draw_text(
+                    fb,
+                    44,
+                    250,
+                    2,
+                    l2.as_str(),
+                    if rx_only { p.amber } else { p.cyan },
+                    p.card,
+                );
 
                 draw_card(fb, 24, 318, WIDTH - 48, 118, p.cyan, &p);
                 draw_text(

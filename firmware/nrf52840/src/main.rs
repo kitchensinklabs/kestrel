@@ -1840,8 +1840,8 @@ async fn main(spawner: Spawner) {
             NoopDisplay,
             &mut storage,
         );
-        app.finish_persistent_boot();
         app.set_ble_only_mode();
+        app.finish_persistent_boot();
         app.set_flash_wear_profile(FlashWearProfile::Nvmc10k);
         let sdc =
             start_mpsl_usb_and_ble(spawner, mpsl_p, usbd_peri, nvmc_peri, sdc_p, sdc_rng).await;

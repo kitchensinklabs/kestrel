@@ -122,6 +122,7 @@ case "$BOARD" in
       echo "[flash.sh] Erasing KENC sectors ONLY (0x9000..0xE000, 20 KiB) — trust-floor sectors untouched..."
       espflash erase-region --chip esp32s3 "${PORT_ARGS[@]}" 0x9000 0x5000
     fi
+    echo "[flash.sh] Note: every LoRa board without a stored region boots Receive-Only (RX-ONLY); set a region via 'kestrel-cli cmd region <us915|eu868|eu868_1|au915|bench>' to enable LoRa TX."
     exec espflash flash --chip esp32s3 --baud 921600 "${PORT_ARGS[@]}" "$ELF"
     ;;
 
@@ -146,6 +147,7 @@ case "$BOARD" in
       echo "[flash.sh] Erasing KENC sectors ONLY (0x9000..0xE000, 20 KiB) — trust-floor sectors untouched..."
       espflash erase-region --chip esp32p4 "${PORT_ARGS[@]}" 0x9000 0x5000
     fi
+    echo "[flash.sh] Note: every LoRa board without a stored region boots Receive-Only (RX-ONLY); set a region via 'kestrel-cli cmd region <us915|eu868|eu868_1|au915|bench>' to enable LoRa TX."
     exec espflash flash --chip esp32p4 --min-chip-rev 1.0 --baud 921600 "${PORT_ARGS[@]}" "$ELF"
     ;;
 
@@ -209,6 +211,9 @@ case "$BOARD" in
       UF2_OUT="${UF2_OUT:-${ROOT_DIR}/firmware/nrf52840/target/kestrel-${BOARD}.uf2}"
       python3 "${ROOT_DIR}/tools/nrf52_dfu.py" --uf2 "$UF2_OUT" "$BIN"
       echo "[flash.sh] Copy ${UF2_OUT} onto the mounted TECHOBOOT / DFU USB drive."
+      if [[ "$BOARD" == "techo" || "$BOARD" == "techo-lite" ]]; then
+        echo "[flash.sh] Note: every LoRa board without a stored region boots Receive-Only (RX-ONLY); set a region via 'kestrel-cli cmd region <us915|eu868|eu868_1|au915|bench>' to enable LoRa TX."
+      fi
       exit 0
     fi
     if [[ "$BUILD_ONLY" -eq 1 ]]; then
@@ -222,6 +227,9 @@ case "$BOARD" in
       exit 1
     fi
     python3 "${ROOT_DIR}/tools/nrf52_dfu.py" --port "$PORT" "$BIN"
+    if [[ "$BOARD" == "techo" || "$BOARD" == "techo-lite" ]]; then
+      echo "[flash.sh] Note: every LoRa board without a stored region boots Receive-Only (RX-ONLY); set a region via 'kestrel-cli cmd region <us915|eu868|eu868_1|au915|bench>' to enable LoRa TX."
+    fi
     ;;
 
   *)

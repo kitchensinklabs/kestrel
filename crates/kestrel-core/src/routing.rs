@@ -1222,6 +1222,7 @@ pub const MAX_RELIABLE_DM_ATTEMPTS: u8 = 3;
 #[derive(Clone, Copy)]
 struct PendingReliableDm {
     used: bool,
+    via_ble: bool,
     peer_id: [u8; 8],
     epoch: u16,
     seq: u32,
@@ -1236,6 +1237,7 @@ impl PendingReliableDm {
     const fn empty() -> Self {
         Self {
             used: false,
+            via_ble: false,
             peer_id: [0u8; 8],
             epoch: 0,
             seq: 0,
@@ -1259,6 +1261,9 @@ pub struct ReliableRetryTx {
     pub attempt: u8,
     /// `true` when `NextHopTable` cleared after 2 failures and frame was switched to managed flood.
     pub is_fallback_flood: bool,
+    /// `true` when this reliable DM was originated on BLE (`KS-BLE-1`) and MUST retry over BLE
+    /// only (never leaking onto LoRa RF).
+    pub via_ble: bool,
 }
 
 /// RFC-0004 §2.3 & §2.4 zero-heap bounded reliable DM retransmission queue.
@@ -1317,6 +1322,22 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         retry_interval_ms: u64,
         now_ms: u64,
     ) -> bool {
+        self.track_with_transport(peer_id, epoch, seq, frame, retry_interval_ms, now_ms, false)
+    }
+
+    /// Track an outbound `want_ack` DM frame together with its originating transport (`via_ble`),
+    /// ensuring BLE-originated reliable DMs retry strictly over BLE and never leak onto LoRa RF.
+    #[allow(clippy::too_many_arguments)]
+    pub fn track_with_transport(
+        &mut self,
+        peer_id: [u8; 8],
+        epoch: u16,
+        seq: u32,
+        frame: &[u8],
+        retry_interval_ms: u64,
+        now_ms: u64,
+        via_ble: bool,
+    ) -> bool {
         if frame.is_empty() || frame.len() > LORA_MAX_FRAME_LEN {
             return false;
         }
@@ -1324,6 +1345,7 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         if let Some(idx) = target_idx {
             if let Some(slot) = self.slots.get_mut(idx) {
                 slot.used = true;
+                slot.via_ble = via_ble;
                 slot.peer_id = peer_id;
                 slot.epoch = epoch;
                 slot.seq = seq;
@@ -1359,14 +1381,22 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
     ///
     /// Fires at most once per exhausted DM, strictly after the final attempt's ACK window expires.
     pub fn poll_exhausted(&mut self, now_ms: u64) -> Option<[u8; 8]> {
+        self.poll_exhausted_with_transport(now_ms)
+            .map(|(peer_id, _)| peer_id)
+    }
+
+    /// Poll for a reliable DM whose final attempt (#3) has timed out without receiving an ACK,
+    /// returning `(peer_id, via_ble)` so hybrid callers re-handshake on the original transport.
+    pub fn poll_exhausted_with_transport(&mut self, now_ms: u64) -> Option<([u8; 8], bool)> {
         for slot in &mut self.slots {
             if slot.used
                 && slot.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS
                 && now_ms >= slot.next_retry_ms
             {
                 let peer_id = slot.peer_id;
+                let via_ble = slot.via_ble;
                 *slot = PendingReliableDm::empty();
-                return Some(peer_id);
+                return Some((peer_id, via_ble));
             }
         }
         None
@@ -1389,9 +1419,14 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
             if slot.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS {
                 continue;
             }
-            let cleared = next_hops.record_failure(slot.peer_id);
+            let cleared = if slot.via_ble {
+                false
+            } else {
+                next_hops.record_failure(slot.peer_id)
+            };
             slot.attempts_sent = slot.attempts_sent.saturating_add(1);
-            let is_fallback_flood = cleared || slot.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS;
+            let is_fallback_flood =
+                !slot.via_ble && (cleared || slot.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS);
             if is_fallback_flood {
                 if let Some(tf) = slot.frame.get_mut(1) {
                     *tf |= TRANSIT_FALLBACK_FLOOD;
@@ -1411,6 +1446,7 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
                 frame_len: len,
                 attempt: slot.attempts_sent,
                 is_fallback_flood,
+                via_ble: slot.via_ble,
             };
             // KA-06 / KC-04: 1.5x exponential backoff before final attempt #3 AND retain slot
             // for one final ACK wait window after attempt #3 so late ACKs cancel cleanly and

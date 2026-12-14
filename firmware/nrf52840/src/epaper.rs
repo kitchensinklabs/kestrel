@@ -427,6 +427,19 @@ impl DisplaySink for Ssd1681Epaper<'_> {
             let mut pl = LineBuf::<22>::new();
             let _ = write!(pl, "PAIR {:06} BTN=OK", s.pair_sas.unwrap_or(0));
             self.draw_text(4, 9, 1, pl.as_str(), bg_w, fg_w);
+        } else if s.region_code == "RX-ONLY" {
+            self.draw_text(
+                4,
+                9,
+                1,
+                if s.dev_mode {
+                    "DEV RX-ONLY"
+                } else {
+                    "KESTREL RX-ONLY"
+                },
+                bg_w,
+                fg_w,
+            );
         } else if s.dev_mode {
             self.draw_text(4, 6, 2, "DEV MODE", bg_w, fg_w);
         } else {
@@ -529,11 +542,11 @@ impl DisplaySink for Ssd1681Epaper<'_> {
                 let mut r1 = LineBuf::<28>::new();
                 let _ = write!(
                     r1,
-                    "{}.{:03}M SF{} 0x{:04X}",
+                    "{} {}.{:03}M SF{}",
+                    s.region_code,
                     s.freq_hz / 1_000_000,
                     (s.freq_hz % 1_000_000) / 1_000,
-                    s.sf,
-                    s.sync_word
+                    s.sf
                 );
                 self.draw_text(4, 28, 1, r1.as_str(), fg_w, bg_w);
                 let mut r2 = LineBuf::<28>::new();
@@ -617,13 +630,7 @@ impl DisplaySink for Ssd1681Epaper<'_> {
                 let off_b = format_utc_offset(s.geotz.offset_min);
                 let off_s = core::str::from_utf8(&off_b).unwrap_or("+00:00");
                 let mut l4 = LineBuf::<28>::new();
-                let _ = write!(
-                    l4,
-                    "EP:{} TZ:{} {}",
-                    s.epoch,
-                    off_s,
-                    if s.geotz.has_coords { "GPS" } else { "--" }
-                );
+                let _ = write!(l4, "EP:{} {} TZ:{}", s.epoch, s.region_code, off_s);
                 self.draw_text(4, 88, 1, l4.as_str(), fg_w, bg_w);
                 self.fill_rect(4, 100, WIDTH - 8, 1, fg_w);
 

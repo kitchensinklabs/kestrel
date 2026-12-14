@@ -565,6 +565,19 @@ impl DisplaySink for Ed047Epaper<'_> {
             let mut pl = LineBuf::<26>::new();
             let _ = write!(pl, "PAIR {:06} BOOT=OK", s.pair_sas.unwrap_or(0));
             self.draw_text(8, 10, 2, pl.as_str(), bg_w, fg_w);
+        } else if s.region_code == "RX-ONLY" {
+            self.draw_text(
+                8,
+                10,
+                2,
+                if s.dev_mode {
+                    "DEV // RX-ONLY"
+                } else {
+                    "KESTREL // RX-ONLY"
+                },
+                bg_w,
+                fg_w,
+            );
         } else if s.dev_mode {
             self.draw_text(8, 10, 2, "KESTREL // DEV MODE", bg_w, fg_w);
         } else {
@@ -679,13 +692,13 @@ impl DisplaySink for Ed047Epaper<'_> {
                 let mut r1 = LineBuf::<48>::new();
                 let _ = write!(
                     r1,
-                    "{}.{:03} MHz  SF{}  BW{}  CR4/{}  SYNC 0x{:04X}",
+                    "{} {}.{:03}M SF{} BW{} CR4/{}",
+                    s.region_code,
                     s.freq_hz / 1_000_000,
                     (s.freq_hz % 1_000_000) / 1_000,
                     s.sf,
                     s.bw_khz,
-                    s.cr_denom,
-                    s.sync_word
+                    s.cr_denom
                 );
                 self.draw_text(10, 74, 1, r1.as_str(), fg_w, bg_w);
                 let mut r2 = LineBuf::<48>::new();
@@ -757,7 +770,8 @@ impl DisplaySink for Ed047Epaper<'_> {
                 let mut l_rf = LineBuf::<32>::new();
                 let _ = write!(
                     l_rf,
-                    "{}.{:03}M SF{} {}dBm",
+                    "{} {}.{:03}M SF{} {}dBm",
+                    s.region_code,
                     s.freq_hz / 1_000_000,
                     (s.freq_hz % 1_000_000) / 1_000,
                     s.sf,

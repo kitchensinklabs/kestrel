@@ -38,12 +38,15 @@ const state = {
   },
   radio: {
     ok: false,
+    region: "—",
+    region_set: false,
+    tx_ok: false,
     silicon: "—",
-    freq_hz: 917250000,
-    sf: 9,
-    bw_khz: 250,
-    cr: 5,
-    sync: "0x5464",
+    freq_hz: 0,
+    sf: 0,
+    bw_khz: 0,
+    cr: 0,
+    sync: "—",
     tx_dbm: null,
     tx_out_tenths: null,
     pa_gain_tenths: 0,
@@ -181,6 +184,9 @@ function applyJsonState(obj) {
     state.radio = {
       ...state.radio,
       ok: Boolean(obj.radio.ok ?? state.radio.ok),
+      region: typeof obj.radio.region === "string" ? obj.radio.region.slice(0, 20) : state.radio.region,
+      region_set: obj.radio.region_set !== undefined ? Boolean(obj.radio.region_set) : state.radio.region_set,
+      tx_ok: obj.radio.tx_ok !== undefined ? Boolean(obj.radio.tx_ok) : state.radio.tx_ok,
       silicon: typeof obj.radio.silicon === "string" ? obj.radio.silicon.slice(0, 24) : state.radio.silicon,
       freq_hz: finiteNum(obj.radio.freq_hz, state.radio.freq_hz),
       sf: finiteNum(obj.radio.sf, state.radio.sf),
@@ -531,10 +537,13 @@ function startSimulator() {
       chat_filter: "all",
       radio: {
         ok: true,
+        region: "US915",
+        region_set: true,
+        tx_ok: true,
         silicon: "SX1262",
         freq_hz: 917250000,
         sf: 9,
-        bw_khz: 250,
+        bw_khz: 500,
         cr: 5,
         sync: "0x5464",
         tx_dbm: 8,
@@ -745,7 +754,13 @@ function renderHeader() {
   const g = state.geotz;
   const hhmm = g.hh >= 0 ? `${String(g.hh).padStart(2, "0")}:${String(g.mm).padStart(2, "0")}` : "--:--";
   $("clockChip").textContent = `Geo-TZ: ${hhmm} UTC${g.utc}${g.dst ? " DST" : ""}`;
-  $("rfChip").textContent = `${(state.radio.freq_hz / 1e6).toFixed(3)} MHz · SF${state.radio.sf} · ${state.radio.sync}`;
+  const rfChipEl = $("rfChip");
+  if (state.radio.freq_hz > 0) {
+    const regTag = state.radio.region && state.radio.region !== "—" ? `${state.radio.region} · ` : "";
+    rfChipEl.textContent = `${regTag}${(state.radio.freq_hz / 1e6).toFixed(3)} MHz · SF${state.radio.sf} · BW${state.radio.bw_khz}`;
+  } else {
+    rfChipEl.textContent = state.radio.region && state.radio.region !== "—" ? state.radio.region : "RF: —";
+  }
 
   $("miniBoard").textContent = state.node.board;
   $("miniId").textContent = state.node.node_id.length > 10 ? state.node.node_id.slice(0, 12) + "…" : state.node.node_id;
@@ -1033,9 +1048,14 @@ function renderRadio() {
   $("wdDeaf").textContent = `${r.wd_deaf_ms} ms`;
   $("wdCrc").textContent = String(r.crc_err);
 
-  $("rfFreq").textContent = `${(r.freq_hz / 1e6).toFixed(3)} MHz`;
-  $("rfModem").textContent = `SF${r.sf} / BW${r.bw_khz} / CR4/${r.cr}`;
-  $("rfSync").textContent = `${r.sync} (0x56)`;
+  $("rfFreq").textContent = r.freq_hz > 0 ? `${(r.freq_hz / 1e6).toFixed(3)} MHz` : "—";
+  $("rfModem").textContent = r.sf > 0 ? `SF${r.sf} / BW${r.bw_khz} / CR4/${r.cr}` : "—";
+  $("rfSync").textContent = r.sync && r.sync !== "—" ? `${r.sync} (0x56)` : "—";
+  const rfRegEl = $("rfRegion");
+  if (rfRegEl) {
+    const txLbl = r.region === "RX-ONLY" || (!r.tx_ok && r.region !== "—") ? " (TX OFF)" : r.tx_ok ? " (TX OK)" : "";
+    rfRegEl.textContent = `${r.region || "—"}${txLbl}`;
+  }
   $("rfSilicon").textContent = r.silicon || "SX1262";
   $("rfLastLink").textContent = r.rssi ? `${r.rssi} dBm / ${(r.snr10 / 10).toFixed(1)} dB` : "—";
   $("txPwrSlider").max = String(r.tx_max_drive_dbm ?? 14);
