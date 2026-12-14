@@ -78,6 +78,7 @@ Ordinary traffic-driven persistence (`replay_tbl.bin`, `groups.bin`) is budgeted
    - If `ok_to_bridge == 0`, the bridge MUST NOT uplink the frame (this works even for opaque DM/group frames the bridge cannot decrypt!).
    - On downlink, the bridge sets `transit_flags |= VIA_BRIDGE` (`0x01`), enforces `hop_limit <= bridge_max_hops` (default `2`), and applies strict downlink rate limiting.
 3. **No Synthetic Bridge ACKs:** Hearing a frame echoed back from a broker MUST NEVER generate a delivery ACK or cancel LoRa retries.
+4. **Future IP Backhaul Extension (Not Yet Implemented):** Note that v1 `transit_flags.VIA_BRIDGE` resides in the unauthenticated header prefix and is therefore insufficient against a malicious relay clearing it on an IP crossing. Peer-to-peer IP backhaul (including EU868 segment bridging) is gated on the v2 authenticated mesh/segment identity, unified segment bridge-path record, authenticated hop-budget/freshness, and sliding-hour duty-cycle prerequisites tracked in [`RFC-0007` (Draft — not for implementation)](RFC-0007-ip-backhaul.md) and [`docs/ROADMAP.md`](../docs/ROADMAP.md).
 
 ---
 
