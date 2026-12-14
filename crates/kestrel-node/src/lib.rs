@@ -385,6 +385,7 @@ pub struct KestrelNode<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const 
     duty_cycle: DutyCycleTracker,
     last_duty_tick_ms: Option<u64>,
     defer_tx_accounting: bool,
+    lora_tx_enabled: bool,
     last_promoted_peer: Option<[u8; 8]>,
     security_counters: SecurityCounters,
 }
@@ -459,6 +460,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             duty_cycle: DutyCycleTracker::new(max_hourly_duty_permille, 70),
             last_duty_tick_ms: Some(0),
             defer_tx_accounting: false,
+            lora_tx_enabled: true,
             last_promoted_peer: None,
             security_counters: SecurityCounters::default(),
         }
@@ -620,9 +622,13 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         self.defer_tx_accounting = defer;
     }
 
-    /// Check whether a frame of `frame_len` bytes fits within the current regional duty budget.
+    /// Check whether a frame of `frame_len` bytes fits within the current regional duty budget
+    /// and LoRa RF TX gate (`RFC-0004 §4.0`).
     #[must_use]
     pub fn can_transmit_airtime(&self, frame_len: usize, is_local: bool) -> bool {
+        if !self.lora_tx_enabled {
+            return false;
+        }
         let airtime = self.estimate_airtime_ms(frame_len);
         self.duty_cycle.can_transmit(airtime, is_local)
     }
@@ -642,6 +648,20 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
     /// accumulated rolling 60-minute airtime (`KA-40`, `KC-12`).
     pub fn set_duty_cycle_limit(&mut self, max_hourly_duty_permille: u32) {
         self.duty_cycle.set_limit(max_hourly_duty_permille, 70);
+    }
+
+    /// Enable or disable LoRa RF frame origination, relaying, and LoRa ACKs inside `KestrelNode`
+    /// (`RFC-0004 §4.0` Receive-Only gate). When `false`, every LoRa (`via_ble == false`) builder
+    /// refuses with `DutyCycleExceeded` and LoRa relays/ACKs are suppressed, while BLE
+    /// (`via_ble == true` / `consumes_rf_duty_cycle == false`) continues operating normally.
+    pub fn set_lora_tx_enabled(&mut self, enabled: bool) {
+        self.lora_tx_enabled = enabled;
+    }
+
+    /// Returns `true` when LoRa RF TX origination and relaying are enabled on this node.
+    #[must_use]
+    pub const fn lora_tx_enabled(&self) -> bool {
+        self.lora_tx_enabled
     }
 
     /// Explicitly revoke a member from `group_idx` so its allowlist entry and sender chain are
@@ -1478,6 +1498,14 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         self.reliable_dm.poll_exhausted(now_ms)
     }
 
+    /// Poll for an exhausted reliable DM along with its originating transport (`via_ble`).
+    pub fn poll_reliable_dm_exhausted_with_transport(
+        &mut self,
+        now_ms: u64,
+    ) -> Option<([u8; 8], bool)> {
+        self.reliable_dm.poll_exhausted_with_transport(now_ms)
+    }
+
     /// Check the persisted per-peer replay table for an authenticated handshake `(epoch, seq)` (`KA-11`).
     #[must_use]
     pub fn check_peer_replay(&self, peer_id: [u8; 8], epoch: u16, seq: u32) -> ReplayVerdict {
@@ -2034,7 +2062,19 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         .unwrap_or(500)
     }
 
-    fn check_local_tx_budget(&mut self, est_frame_len: usize) -> Result<u32, NodeError> {
+    fn check_local_tx_budget_via(
+        &mut self,
+        est_frame_len: usize,
+        via_ble: bool,
+    ) -> Result<u32, NodeError> {
+        if via_ble {
+            return Ok(0);
+        }
+        if !self.lora_tx_enabled {
+            self.security_counters.duty_cycle_refusals =
+                self.security_counters.duty_cycle_refusals.saturating_add(1);
+            return Err(NodeError::DutyCycleExceeded);
+        }
         let airtime = self.estimate_airtime_ms(est_frame_len);
         if !self.duty_cycle.can_transmit(airtime, true) {
             self.security_counters.duty_cycle_refusals =
@@ -2044,15 +2084,30 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         Ok(airtime)
     }
 
-    fn check_and_record_local_tx(&mut self, frame_len: usize) -> Result<(), NodeError> {
-        let airtime = self.check_local_tx_budget(frame_len)?;
+    fn check_local_tx_budget(&mut self, est_frame_len: usize) -> Result<u32, NodeError> {
+        self.check_local_tx_budget_via(est_frame_len, false)
+    }
+
+    fn check_and_record_local_tx_via(
+        &mut self,
+        frame_len: usize,
+        via_ble: bool,
+    ) -> Result<(), NodeError> {
+        if via_ble {
+            return Ok(());
+        }
+        let airtime = self.check_local_tx_budget_via(frame_len, false)?;
         if !self.defer_tx_accounting {
             self.duty_cycle.record_tx(airtime);
         }
         Ok(())
     }
 
-    /// Build and record a self-certifying `BEACON_IDENTITY` frame.
+    fn check_and_record_local_tx(&mut self, frame_len: usize) -> Result<(), NodeError> {
+        self.check_and_record_local_tx_via(frame_len, false)
+    }
+
+    /// Build and record a self-certifying `BEACON_IDENTITY` frame for LoRa RF.
     pub fn send_beacon(
         &mut self,
         meta_cbor: &[u8],
@@ -2060,15 +2115,28 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         ok_to_bridge: bool,
         out: &mut [u8],
     ) -> Result<usize, NodeError> {
-        // Security (KA-01): check duty-cycle budget BEFORE allocating sequence number!
+        self.send_beacon_via(meta_cbor, hop_start, ok_to_bridge, false, out)
+    }
+
+    /// Build and record a self-certifying `BEACON_IDENTITY` frame for LoRa (`via_ble = false`)
+    /// or BLE (`via_ble = true`, exempt from LoRa Receive-Only and LoRa duty-cycle accounting).
+    pub fn send_beacon_via(
+        &mut self,
+        meta_cbor: &[u8],
+        hop_start: u8,
+        ok_to_bridge: bool,
+        via_ble: bool,
+        out: &mut [u8],
+    ) -> Result<usize, NodeError> {
+        // Security (KA-01): check duty-cycle & LoRa TX gate BEFORE allocating sequence number!
         let est_len = (HEADER_LEN + 64 + 64 + meta_cbor.len()).min(LORA_MAX_FRAME_LEN);
-        let _ = self.check_local_tx_budget(est_len)?;
+        let _ = self.check_local_tx_budget_via(est_len, via_ble)?;
         let seq = self.alloc_seq()?;
         let n = self
             .identity
             .build_beacon(self.epoch, seq, meta_cbor, hop_start, ok_to_bridge, out)
             .map_err(NodeError::Crypto)?;
-        self.check_and_record_local_tx(n)?;
+        self.check_and_record_local_tx_via(n, via_ble)?;
         if let Some(frame) = out.get(..n) {
             self.record_outbound(self.epoch, seq, frame);
         }
@@ -2116,6 +2184,41 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         force_fallback_flood: bool,
         out: &mut [u8],
     ) -> Result<usize, NodeError> {
+        self.send_dm_directed_via(
+            peer_id,
+            payload_cbor,
+            hop_start,
+            want_ack,
+            ok_to_bridge,
+            new_dh_priv,
+            now_ms,
+            force_fallback_flood,
+            false,
+            out,
+        )
+    }
+
+    /// Transport-aware [`Self::send_dm_directed`]. When `via_ble == true`, bypasses LoRa
+    /// Receive-Only / duty-cycle gating and records `via_ble = true` in `ReliableDmQueue` so
+    /// retries stay strictly on BLE and never leak onto LoRa RF.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::fn_params_excessive_bools
+    )]
+    pub fn send_dm_directed_via(
+        &mut self,
+        peer_id: [u8; 8],
+        payload_cbor: &[u8],
+        hop_start: u8,
+        want_ack: bool,
+        ok_to_bridge: bool,
+        new_dh_priv: Option<[u8; 32]>,
+        now_ms: u64,
+        force_fallback_flood: bool,
+        via_ble: bool,
+        out: &mut [u8],
+    ) -> Result<usize, NodeError> {
         // Security (KST-15): check duty-cycle budget & reliable queue capacity (`KC-45`) BEFORE
         // advancing DM ratchet or seq so full-queue sends return an explicit error rather than
         // dropping retry tracking silently!
@@ -2125,10 +2228,10 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             return Err(NodeError::TableFull);
         }
         let est_len = (26 + 36 + payload_cbor.len() + 16).min(LORA_MAX_FRAME_LEN);
-        let _ = self.check_local_tx_budget(est_len)?;
+        let _ = self.check_local_tx_budget_via(est_len, via_ble)?;
         let seq = self.alloc_seq()?;
         let epoch = self.epoch;
-        let learned_nh = if !force_fallback_flood && now_ms > 0 {
+        let learned_nh = if !via_ble && !force_fallback_flood && now_ms > 0 {
             self.next_hops.lookup(peer_id, now_ms)
         } else {
             None
@@ -2174,7 +2277,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 nh_slice.copy_from_slice(&nh.to_le_bytes());
             }
         }
-        self.check_and_record_local_tx(n)?;
+        self.check_and_record_local_tx_via(n, via_ble)?;
         if let Some(frame) = out.get(..n) {
             self.record_outbound(epoch, seq, frame);
             if want_ack && now_ms > 0 {
@@ -2186,9 +2289,6 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                     ^ u64::from(peer_id[7]).wrapping_mul(31))
                     % 600;
                 let airtime_ms = u64::from(self.estimate_airtime_ms(n));
-                // Match BenchApp's smooth tiered CSMA ceiling (`unit_ms = (airtime/24).clamp(24,48)`,
-                // `RouterFill max = 480 + 57 * unit_ms`) so direct links repair in ~3.5 s (`KC-51`)
-                // while 3-hop Bench (Client & RouterFill) and 3-hop EU868 never spuriously retry (`KC-03`).
                 let unit_ms = (airtime_ms / 24).clamp(24, 48);
                 let max_fill_delay_ms = 480u64.saturating_add(unit_ms.saturating_mul(57));
                 let observed_hops = self
@@ -2197,15 +2297,19 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                     .flatten()
                     .find(|st| st.peer_id == peer_id)
                     .and_then(|st| st.last_rx_hops);
-                let effective_relays =
-                    if hop_start == 0 || (learned_nh.is_none() && observed_hops == Some(0)) {
-                        0u64
-                    } else if let Some(obs) = observed_hops {
-                        u64::from(obs.min(hop_start))
-                    } else {
-                        u64::from(hop_start)
-                    };
-                let retry_ms = if effective_relays == 0 {
+                let effective_relays = if via_ble
+                    || hop_start == 0
+                    || (learned_nh.is_none() && observed_hops == Some(0))
+                {
+                    0u64
+                } else if let Some(obs) = observed_hops {
+                    u64::from(obs.min(hop_start))
+                } else {
+                    u64::from(hop_start)
+                };
+                let retry_ms = if via_ble {
+                    2_500u64.saturating_add(jitter)
+                } else if effective_relays == 0 {
                     2_200u64
                         .saturating_add(airtime_ms.saturating_mul(2))
                         .saturating_add(jitter)
@@ -2220,7 +2324,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 };
                 if !self
                     .reliable_dm
-                    .track(peer_id, epoch, seq, frame, retry_ms, now_ms)
+                    .track_with_transport(peer_id, epoch, seq, frame, retry_ms, now_ms, via_ble)
                 {
                     self.security_counters.table_full_drops =
                         self.security_counters.table_full_drops.saturating_add(1);
@@ -2265,6 +2369,31 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         now_ms: u64,
         out: &mut [u8],
     ) -> Result<usize, NodeError> {
+        self.build_sender_key_dist_dm_via(
+            group_idx,
+            peer_id,
+            hop_start,
+            want_ack,
+            ok_to_bridge,
+            now_ms,
+            false,
+            out,
+        )
+    }
+
+    /// Transport-aware [`Self::build_sender_key_dist_dm`] (`via_ble = true` stays strictly on BLE).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_sender_key_dist_dm_via(
+        &mut self,
+        group_idx: usize,
+        peer_id: [u8; 8],
+        hop_start: u8,
+        want_ack: bool,
+        ok_to_bridge: bool,
+        now_ms: u64,
+        via_ble: bool,
+        out: &mut [u8],
+    ) -> Result<usize, NodeError> {
         let own_id = *self.identity.node_id();
         let (group_id, chain_key, epoch_root) = {
             let grp = self
@@ -2292,7 +2421,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         };
         let mut cbor = [0u8; MAX_SENDER_KEY_DIST_CBOR_LEN];
         let cbor_len = dist.encode_cbor(&mut cbor).map_err(NodeError::Crypto)?;
-        let res = self.send_dm_directed(
+        let res = self.send_dm_directed_via(
             peer_id,
             cbor.get(..cbor_len).unwrap_or(&[]),
             hop_start,
@@ -2301,13 +2430,14 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             None,
             now_ms,
             false,
+            via_ble,
             out,
         );
         cbor.fill(0);
         res
     }
 
-    /// Encrypt and record an authenticated `GROUP_DATA` frame.
+    /// Encrypt and record an authenticated `GROUP_DATA` frame for LoRa RF.
     pub fn send_group(
         &mut self,
         group_idx: usize,
@@ -2316,9 +2446,23 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         ok_to_bridge: bool,
         out: &mut [u8],
     ) -> Result<usize, NodeError> {
-        // Security (KST-15): check duty-cycle budget BEFORE advancing group sender chain or seq!
+        self.send_group_via(group_idx, payload_cbor, hop_start, ok_to_bridge, false, out)
+    }
+
+    /// Transport-aware [`Self::send_group`] (`via_ble = true` exempts BLE group sends from LoRa
+    /// Receive-Only and LoRa duty-cycle accounting).
+    pub fn send_group_via(
+        &mut self,
+        group_idx: usize,
+        payload_cbor: &[u8],
+        hop_start: u8,
+        ok_to_bridge: bool,
+        via_ble: bool,
+        out: &mut [u8],
+    ) -> Result<usize, NodeError> {
+        // Security (KST-15): check duty-cycle & LoRa TX gate BEFORE advancing group sender chain or seq!
         let est_len = (26 + 80 + payload_cbor.len() + 16).min(LORA_MAX_FRAME_LEN);
-        let _ = self.check_local_tx_budget(est_len)?;
+        let _ = self.check_local_tx_budget_via(est_len, via_ble)?;
         let seq = self.alloc_seq()?;
         let epoch = self.epoch;
         let grp = self
@@ -2337,7 +2481,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 out,
             )
             .map_err(NodeError::Crypto)?;
-        self.check_and_record_local_tx(n)?;
+        self.check_and_record_local_tx_via(n, via_ble)?;
         // KA-10 & KA-26: Both Mode A chain advances and Mode B TX watermark advances mark
         // `groups_dirty` so periodic/stride persistence keeps Mode B's +64 reserve advancing.
         self.groups_dirty = true;
@@ -2356,7 +2500,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         now_ms: u64,
         relay_out: &mut [u8],
     ) -> (usize, Option<SlotWindow>) {
-        if self.role == NodeRole::Leaf
+        if !self.lora_tx_enabled
+            || self.role == NodeRole::Leaf
             || hdr.hop_limit == 0
             || hdr.src_id == *self.identity.node_id()
             || hdr.frame_type == FrameType::LinkControl

@@ -158,7 +158,7 @@ For manual `cargo` / `espflash` commands and ESP32-P4 rev v1.0 ECO2 notes, see [
 
 ### Pathway 3: Connect & Operate Your Node
 
-Once flashed, Kestrel automatically generates an Ed25519/X25519 identity from hardware TRNG, persists it inside encrypted `KENC` v1 flash, and boots into the `BENCH` lab profile on `917.250 MHz` (Kestrel US915 ch 29, `SF9 / BW250 / CR 4/5 / Sync 0x5464`). **Note:** `BENCH` (`BW250` fixed-carrier) is for **conducted or shielded bench testing only** — select a regulated regional profile (e.g., `region us915` for `500 kHz` DTS or `region eu868`) before over-the-air operation (see `RFC-0004 §4`). Boards flashed with Kestrel's `917.250 MHz` channel plan are `10.375 MHz` away from earlier `906.875 MHz` builds and must be flashed together to communicate on air. You can operate your node in **three ways**:
+Once flashed, Kestrel automatically generates an Ed25519/X25519 identity from hardware TRNG, persists it inside encrypted `KENC` v1 flash, and on **every LoRa-equipped board without a stored `region.bin`** (fresh, factory-reset, or upgraded from an earlier build without a stored region) boots **fail-closed into Receive-Only mode (`RX-ONLY`, `tx_ok=false`)** listening on `917.250 MHz` (`SF9 / BW500 / CR 4/5 / Sync 0x5464`) with **zero** LoRa RF transmissions until you explicitly select and persist a regulatory region (e.g., `region us915` for `500 kHz` FCC Part 15.247 DTS, `region eu868`, `region au915`, or `region bench` for conducted/shielded lab testing only — see `RFC-0004 §4.0`). BLE on hybrid boards and radio-less BLE dongles (`BLE-ONLY`) remain usable without LoRa region selection. **Migration note:** Receive-Only listens at `BW 500 kHz` (`US915` wideband) and therefore cannot demodulate legacy `BENCH` (`BW 250 kHz`) nodes until you select `region bench` (or switch the fleet to `us915`); boards on `917.250 MHz` are also `10.375 MHz` away from legacy `906.875 MHz` builds. You can operate your node in **three ways**:
 
 #### Option A: Kestrel Console Web SPA (USB Serial or BLE Piconet)
 1. Run `cargo run -p kestrel-cli -- web` and open `http://127.0.0.1:8765` in Chrome, Edge, or Brave.
@@ -200,6 +200,10 @@ cargo run -p kestrel-cli -- bridge /dev/ttyACM0 /dev/ttyACM1
 Connect two production boards over the authenticated `Noise_XX` companion session (`kestrel-cli --port /dev/ttyACM0 pair` followed by `kestrel-cli --port /dev/ttyACM0 cmd ...` — or direct USB serial on `--bench-dev` lab builds):
 
 ```text
+# 0. Select & persist your regulatory region on both fresh boards to leave Receive-Only mode
+#    (use `us915`, `eu868`, `eu868_1`, `au915`, or `bench` for conducted/shielded lab testing ONLY)
+region us915
+
 # 1. Discover peers over RF (both boards verify Ed25519 self-certifying Node IDs)
 beacon
 

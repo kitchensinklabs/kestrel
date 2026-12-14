@@ -441,6 +441,8 @@ pub mod oled {
                 } else {
                     let _ = write!(l0, " PAIR PENDING BTN=OK");
                 }
+            } else if s.region_code == "RX-ONLY" {
+                let _ = write!(l0, " RX-ONLY {} {}/3", ble_s, oled_page + 1);
             } else if s.dev_mode {
                 let _ = write!(l0, " DEV MODE {} {}/3", ble_s, oled_page + 1);
             } else if let Some((hh, mm)) = s.geotz.local_hhmm {
@@ -578,11 +580,11 @@ pub mod oled {
                 let mut l2 = LineBuf::<22>::new();
                 let _ = write!(
                     l2,
-                    "{}.{:03}M SF{} 0x{:04X}",
+                    "{} {}.{:03}M SF{}",
+                    s.region_code,
                     s.freq_hz / 1_000_000,
                     (s.freq_hz % 1_000_000) / 1_000,
-                    s.sf,
-                    s.sync_word
+                    s.sf
                 );
                 self.draw_str_page(2, 0, l2.as_str(), false);
 
@@ -1074,7 +1076,10 @@ pub mod tft {
                 }
             };
             draw_text_1x(c, 8, 8, hdr_title, 18, HDR_WHITE, p.header);
-            if s.dev_mode {
+            if s.region_code == "RX-ONLY" && s.fault_reason.is_none() {
+                c.fill_rect(152, 5, 62, 14, DARK_PAL.amber);
+                draw_text_1x(c, 160, 8, "RX-ONLY", 7, DARK_PAL.pill_fg, DARK_PAL.amber);
+            } else if s.dev_mode {
                 c.fill_rect(152, 5, 62, 14, DARK_PAL.amber);
                 draw_text_1x(c, 157, 8, "DEV MODE", 8, DARK_PAL.pill_fg, DARK_PAL.amber);
             }
@@ -1548,13 +1553,21 @@ pub mod tft {
             }
             _ => {
                 // PAGE 0: Primary Telemetry Dashboard
+                let rx_only = s.region_code == "RX-ONLY";
+                let status_col = if !s.radio_ok {
+                    p.red
+                } else if rx_only {
+                    p.amber
+                } else {
+                    p.green
+                };
                 draw_card(
                     c,
                     6,
                     43,
                     WIDTH - 12,
                     58,
-                    if s.radio_ok { p.green } else { p.amber },
+                    status_col,
                     p.card,
                     p.border,
                     full_chrome,
@@ -1565,17 +1578,15 @@ pub mod tft {
                     "{} EP:{} {}",
                     s.role,
                     s.epoch,
-                    if s.radio_ok { "SX1262 OK" } else { "FAULT" }
+                    if !s.radio_ok {
+                        "FAULT"
+                    } else if rx_only {
+                        "RX-ONLY"
+                    } else {
+                        s.region_code
+                    }
                 );
-                draw_text_2x(
-                    c,
-                    14,
-                    47,
-                    l1.as_str(),
-                    24,
-                    if s.radio_ok { p.green } else { p.amber },
-                    p.card,
-                );
+                draw_text_2x(c, 14, 47, l1.as_str(), 24, status_col, p.card);
 
                 let nid = core::str::from_utf8(&s.node_id_hex).unwrap_or("?");
                 let mut l2 = LineBuf::<25>::new();
@@ -1705,6 +1716,8 @@ pub mod tft {
             || a.selected_peer_dm_ready != b.selected_peer_dm_ready
             || a.selected_peer_sas != b.selected_peer_sas
             || a.ble_connected != b.ble_connected
+            || a.region_code != b.region_code
+            || a.fault_reason != b.fault_reason
             || a.geotz.local_hhmm != b.geotz.local_hhmm
         {
             return false;
@@ -1771,6 +1784,8 @@ pub mod tft {
         prev.ui_page != next.ui_page
             || prev.theme != next.theme
             || prev.ble_connected != next.ble_connected
+            || prev.region_code != next.region_code
+            || prev.fault_reason != next.fault_reason
             || (next.ui_page == 1
                 && (prev.chat_filter != next.chat_filter
                     || (prev.chat_count == 0) != (next.chat_count == 0)))

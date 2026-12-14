@@ -39,6 +39,8 @@ struct Shared {
     radio_present: Cell<bool>,
     cad_busy_remaining: Cell<u8>,
     tx_params: RefCell<Vec<i8>>,
+    rf_freq_word: Cell<u32>,
+    rf_tx_opcodes: Cell<u32>,
     fail_spi: Cell<bool>,
 }
 
@@ -50,6 +52,12 @@ impl Sx126xBus for Bus {
             return Err(RadioError::HardwareFault);
         }
         match buf.first().copied().unwrap_or(0) {
+            0x86 => {
+                if buf.len() >= 5 {
+                    s.rf_freq_word
+                        .set(u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]));
+                }
+            }
             0x8E => {
                 if let Some(&pwr) = buf.get(1) {
                     s.tx_params.borrow_mut().push(pwr as i8);
@@ -62,6 +70,7 @@ impl Sx126xBus for Bus {
                 }
             }
             0xC5 => {
+                s.rf_tx_opcodes.set(s.rf_tx_opcodes.get().saturating_add(1));
                 // SetCad: if busy simulated, assert CAD_DONE | CAD_DETECTED (0x0180), else CAD_DONE (0x0080)
                 let rem = s.cad_busy_remaining.get();
                 if rem > 0 {
@@ -74,8 +83,12 @@ impl Sx126xBus for Bus {
             }
             0x0E => s.tx.borrow_mut().push(buf[2..].to_vec()),
             0x83 => {
+                s.rf_tx_opcodes.set(s.rf_tx_opcodes.get().saturating_add(1));
                 s.irq.set(0x0001);
                 s.dio1.set(true);
+            }
+            0xD1 | 0xD2 => {
+                s.rf_tx_opcodes.set(s.rf_tx_opcodes.get().saturating_add(1));
             }
             0x12 => {
                 let [hi, lo] = s.irq.get().to_be_bytes();
@@ -325,12 +338,20 @@ fn rig_with(
     Rig { app, sh }
 }
 
+const TEST_REGION_US915: u8 = 1;
+
+fn store_with_region(region_code: u8) -> Rc<RefCell<StoreState>> {
+    let mut st = StoreState::default();
+    st.map.insert("region.bin".to_string(), vec![region_code]);
+    Rc::new(RefCell::new(st))
+}
+
 fn rig(name: &'static str, role: NodeRole) -> Rig {
     rig_with(
         name,
         role,
         RngMode::Good,
-        Rc::new(RefCell::new(StoreState::default())),
+        store_with_region(TEST_REGION_US915),
         false,
     )
 }
@@ -807,7 +828,7 @@ fn ka41_ldro_parity_between_driver_and_core_airtime_model() {
 #[test]
 fn ka07_ka08_cad_backoff_defers_and_steady_beacons_are_1hop_10min() {
     // Part A: CAD ChannelBusy defers TX instead of dropping.
-    let store = Rc::new(RefCell::new(StoreState::default()));
+    let store = store_with_region(TEST_REGION_US915);
     let mut r = rig_with("T-DECK", NodeRole::Client, RngMode::Good, store, true);
     r.sh.cad_busy_remaining.set(2);
     r.run(5_000);
@@ -1113,7 +1134,7 @@ fn ka55_station_g2_set_14_reports_drive_and_output_everywhere() {
 /// and prevents any RF transmit attempt.
 #[test]
 fn ka55_failed_configure_clears_radio_ready_and_blocks_tx() {
-    let store = Rc::new(RefCell::new(StoreState::default()));
+    let store = store_with_region(TEST_REGION_US915);
     let (mut app, sh, _disp) = rig_rf(
         "station-g2",
         NodeRole::RouterBackbone,
@@ -1703,8 +1724,8 @@ fn kc47_kc19_simultaneous_pairing_and_engine_ram_budget() {
 #[cfg(not(feature = "insecure-bench-group"))]
 #[test]
 fn kc53_kc54_kc09_kc60_flash_budget_skd_persistence_and_first_reboot() {
-    let store_a = Rc::new(RefCell::new(StoreState::default()));
-    let store_b = Rc::new(RefCell::new(StoreState::default()));
+    let store_a = store_with_region(TEST_REGION_US915);
+    let store_b = store_with_region(TEST_REGION_US915);
     let mut a = rig_with("KC53-A", NodeRole::Client, RngMode::Good, store_a, false);
     let mut b = rig_with(
         "KC53-B",
@@ -1994,7 +2015,7 @@ fn kc25_kc26_kc31_ka28_batch4_hardening() {
     );
 
     // KC-26 + KC-31: Companion `bridge`, `help`, and persisted `gw_peer` / `gw_peer_del`.
-    let gw_store = Rc::new(RefCell::new(StoreState::default()));
+    let gw_store = store_with_region(TEST_REGION_US915);
     let mut dev = rig_with(
         "KC31-DEV",
         NodeRole::Client,
@@ -2107,9 +2128,9 @@ fn blocker1_three_node_group_skd_persists_all_members_and_bounds_repeat_spam() {
     }
 
     for profile in [FlashWearProfile::Nor100k, FlashWearProfile::Nvmc10k] {
-        let store_a = Rc::new(RefCell::new(StoreState::default()));
-        let store_b = Rc::new(RefCell::new(StoreState::default()));
-        let store_c = Rc::new(RefCell::new(StoreState::default()));
+        let store_a = store_with_region(TEST_REGION_US915);
+        let store_b = store_with_region(TEST_REGION_US915);
+        let store_c = store_with_region(TEST_REGION_US915);
         let mut a = rig_with(
             "G3-A",
             NodeRole::Client,
@@ -2494,10 +2515,7 @@ fn kc111_gps_wear_cap_dst_reboot_manual_loc_and_theme_retry() {
 
     // 4. Moving 0.09 deg (< 0.10 deg threshold) even after 7 h -> 0 writes;
     //    moving 0.11 deg in LONGITUDE (> 0.10 deg, latitude unchanged) -> 1 write.
-    rebooted
-        .sh
-        .now
-        .set(rebooted.sh.now.get() + 7 * 3_600_000);
+    rebooted.sh.now.set(rebooted.sh.now.get() + 7 * 3_600_000);
     rebooted
         .app
         .set_gps_location_and_utc(37.86490, -122.41940, Some(july_utc + 26_000));
@@ -2534,9 +2552,11 @@ fn kc111_gps_wear_cap_dst_reboot_manual_loc_and_theme_retry() {
     for i in 0..2_880u64 {
         rebooted.sh.now.set(rebooted.sh.now.get() + 30_000);
         let lon = if i % 2 == 0 { -114.0001 } else { -113.9999 };
-        rebooted
-            .app
-            .set_gps_location_and_utc(40.05, lon, Some(july_utc + 30_000 + (i as i64) * 30));
+        rebooted.app.set_gps_location_and_utc(
+            40.05,
+            lon,
+            Some(july_utc + 30_000 + (i as i64) * 30),
+        );
     }
     let edge_writes = store.borrow().writes.len() - w_edge_start;
     assert!(
@@ -2551,10 +2571,7 @@ fn kc111_gps_wear_cap_dst_reboot_manual_loc_and_theme_retry() {
         .app
         .set_location_and_utc(-16.8, 179.999, Some(july_utc + 200_000)));
     let w_anti = store.borrow().writes.len();
-    rebooted
-        .sh
-        .now
-        .set(rebooted.sh.now.get() + 7 * 3_600_000);
+    rebooted.sh.now.set(rebooted.sh.now.get() + 7 * 3_600_000);
     rebooted
         .app
         .set_gps_location_and_utc(-16.8, -179.999, Some(july_utc + 225_200));
@@ -2588,8 +2605,12 @@ fn kc111_gps_wear_cap_dst_reboot_manual_loc_and_theme_retry() {
         .get("ui_prefs.bin")
         .expect("ui_prefs persisted")
         .clone();
-    let saved_lat_e5 =
-        i32::from_le_bytes([saved_prefs[4], saved_prefs[5], saved_prefs[6], saved_prefs[7]]);
+    let saved_lat_e5 = i32::from_le_bytes([
+        saved_prefs[4],
+        saved_prefs[5],
+        saved_prefs[6],
+        saved_prefs[7],
+    ]);
     assert_eq!(saved_lat_e5, 3_782_490);
 
     // 9. Theme persistence: unchanged theme -> 0 writes; failed theme write MUST retry once
@@ -2759,7 +2780,11 @@ fn kc113_flash_verified_flush_model_zero_rollback_across_odd_and_even_bursts() {
             st.dirty &= !bit;
             let off = idx * MAX_SLOT_SIZE;
             let staged_gen = slot_header_generation(&st.mirror[off..off + 16]);
-            (idx, st.mirror[off..off + MAX_SLOT_SIZE].to_vec(), staged_gen)
+            (
+                idx,
+                st.mirror[off..off + MAX_SLOT_SIZE].to_vec(),
+                staged_gen,
+            )
         };
 
         let off = slot_idx * MAX_SLOT_SIZE;
@@ -2815,7 +2840,13 @@ fn kc113_flash_verified_flush_model_zero_rollback_across_odd_and_even_bursts() {
         true
     }
 
-    fn setup_store(start_b_newest: bool) -> (Rc<RefCell<MirrorState>>, KencFlashStorage<ModelFlash, Rng>, u64) {
+    fn setup_store(
+        start_b_newest: bool,
+    ) -> (
+        Rc<RefCell<MirrorState>>,
+        KencFlashStorage<ModelFlash, Rng>,
+        u64,
+    ) {
         let state = Rc::new(RefCell::new(MirrorState {
             mirror: vec![0xFFu8; TOTAL],
             phys: vec![0xFFu8; TOTAL],
@@ -2901,4 +2932,972 @@ fn kc113_flash_verified_flush_model_zero_rollback_across_odd_and_even_bursts() {
         assert!(!flush_one_slot_checked(&state, &mut durable, false));
         assert_eq!(crash_open_gen(&state.borrow().phys), durable);
     }
+}
+
+/// PR #9 follow-up (`RFC-0004 §4.0`): Fresh LoRa device without persisted `region.bin` boots
+/// fail-closed into Receive-Only mode (`region=UNSET(RX-ONLY)`, `tx_ok=false`, live `bw=500`),
+/// hears and verifies incoming RF traffic cleanly, and emits ZERO LoRa RF transmissions across
+/// every TX originator (boot/periodic beacons, button/UI, `@KS` commands, `@KS BR_DN`, relays,
+/// ACKs, and `DM_HANDSHAKE` Msg1 replies).
+#[test]
+fn pr9_receive_only_fresh_boot_blocks_all_lora_tx_while_rx_works() {
+    struct CaptureRegionDisplay {
+        region_code: Rc<RefCell<&'static str>>,
+        headline: Rc<RefCell<String>>,
+    }
+    impl DisplaySink for CaptureRegionDisplay {
+        fn render(&mut self, state: &DisplayState) {
+            *self.region_code.borrow_mut() = state.region_code;
+            *self.headline.borrow_mut() =
+                String::from_utf8_lossy(&state.headline[..state.headline_len]).into_owned();
+        }
+    }
+
+    let fresh_store = Rc::new(RefCell::new(StoreState::default()));
+    let sh = Rc::new(Shared::default());
+    sh.radio_present.set(true);
+    let disp_reg = Rc::new(RefCell::new(""));
+    let disp_hl = Rc::new(RefCell::new(String::new()));
+    let mut fresh = BenchApp::init_persistent(
+        "T3-S3",
+        NodeRole::Client,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Console(sh.clone()),
+        Rng::good(blake2s_256(b"PR9-FRESH")),
+        Clock(sh.clone()),
+        Led,
+        CaptureRegionDisplay {
+            region_code: disp_reg.clone(),
+            headline: disp_hl.clone(),
+        },
+        Store(fresh_store),
+    );
+
+    // 1. Fresh boot state & banner/display honesty (including live `bw=500`, never hardcoded `bw=250`).
+    assert!(!fresh.is_fault_mode(), "fresh device must not be faulted");
+    assert!(fresh.is_radio_ready(), "SX1262 RX must still initialize");
+    assert!(
+        !fresh.is_region_configured(),
+        "fresh boot without region.bin must have region_configured == false"
+    );
+    assert!(
+        !fresh.is_rf_tx_permitted(),
+        "fresh boot without region.bin must forbid RF TX"
+    );
+    let banner = sh.out.borrow().clone();
+    assert!(
+        banner.contains("region=UNSET(RX-ONLY)")
+            && banner.contains("tx_ok=false")
+            && banner.contains("freq=917250000")
+            && banner.contains("bw=500"),
+        "boot banner must report live UNSET(RX-ONLY), tx_ok=false, freq=917250000, bw=500, got: {banner}"
+    );
+    assert_eq!(*disp_reg.borrow(), "RX-ONLY");
+    assert_eq!(disp_hl.borrow().as_str(), "SET REGION (RX)");
+
+    // 2. 65 simulated minutes of poll() must emit ZERO boot or periodic beacons.
+    for _ in 0..780u32 {
+        sh.now.set(sh.now.get() + 5_000);
+        fresh.poll();
+    }
+    assert!(
+        sh.tx.borrow().is_empty(),
+        "fresh RX-only device emitted {} spontaneous RF frames!",
+        sh.tx.borrow().len()
+    );
+
+    // 3. On-device UI/button TX helpers must refuse cleanly with 0 RF TX.
+    fresh.trigger_beacon();
+    fresh.send_group_text("should never transmit");
+    for _ in 0..40 {
+        sh.now.set(sh.now.get() + 100);
+        fresh.poll();
+    }
+    assert!(
+        sh.tx.borrow().is_empty(),
+        "UI TX triggers must emit 0 RF TX"
+    );
+
+    // 4. Companion pairing works cleanly, status reports region=UNSET tx_ok=false, and every TX
+    //    companion command refuses with `err region_unset_rx_only` and 0 RF TX.
+    let mut sess = companion_pair_and_cmd(&mut fresh, &sh, 0xD1);
+    let st = send_comp_cmd(&mut fresh, &sh, &mut sess, "status");
+    assert!(
+        st.contains("region=UNSET") && st.contains("tx_ok=false"),
+        "status must report region=UNSET tx_ok=false, got: {st}"
+    );
+
+    // Set up a configured US915 peer to send real on-air traffic to our RX-only node.
+    let mut peer = rig("US915-PEER", NodeRole::Client);
+    peer.run(4_000);
+    let peer_beacons = peer.take_tx();
+    assert!(
+        !peer_beacons.is_empty(),
+        "configured US915 peer must emit boot beacon"
+    );
+    let peer_hex = hex(&peer.app.node_id());
+
+    // 5. Deliver multi-hop BEACON_IDENTITY (hop_start=3, hop_limit=3) -> RX verifies and learns
+    //    peer, while emitting ZERO relays!
+    sh.out.borrow_mut().clear();
+    *sh.rx_payload.borrow_mut() = peer_beacons[0].clone();
+    sh.irq.set(0x0002);
+    sh.dio1.set(true);
+    sh.now.set(sh.now.get() + 10);
+    fresh.poll();
+    for _ in 0..40 {
+        sh.now.set(sh.now.get() + 100);
+        fresh.poll();
+    }
+    assert!(
+        sh.out.borrow().contains("[KESTREL BEACON]"),
+        "RX-only node must still receive & verify incoming beacons, got: {}",
+        sh.out.borrow()
+    );
+    assert!(
+        sh.tx.borrow().is_empty(),
+        "RX-only node must NEVER relay incoming multi-hop frames"
+    );
+
+    // 6. All `@KS` TX commands refuse with `err region_unset_rx_only`.
+    for cmd in [
+        "beacon".to_string(),
+        "group hello".to_string(),
+        format!("dm_init {peer_hex}"),
+        format!("dm {peer_hex} secret"),
+        format!("re_pair {peer_hex}"),
+        format!("skd {peer_hex}"),
+    ] {
+        let rep = send_comp_cmd(&mut fresh, &sh, &mut sess, &cmd);
+        assert!(
+            rep.contains("err region_unset_rx_only"),
+            "command `{cmd}` must return err region_unset_rx_only, got: {rep}"
+        );
+    }
+
+    // 7. `@KS BR_DN` bridge downlink must refuse with `RegionUnsetRxOnly` and emit 0 RF TX.
+    let _ = send_comp_cmd(&mut fresh, &sh, &mut sess, "bridge on");
+    sh.out.borrow_mut().clear();
+    let br_line = format!("@KS BR_DN {}\n", hex(&peer_beacons[0]));
+    sh.input.borrow_mut().extend(br_line.bytes());
+    sh.now.set(sh.now.get() + 10);
+    fresh.poll();
+    for _ in 0..20 {
+        sh.now.set(sh.now.get() + 50);
+        fresh.poll();
+    }
+    assert!(
+        sh.tx.borrow().is_empty(),
+        "BR_DN must emit 0 RF TX when region is unset"
+    );
+
+    // 8. Incoming `DM_HANDSHAKE` Msg1 addressed to the fresh node must NOT transmit Msg2.
+    //    Give `peer` fresh's beacon by building a real Msg1 after seeding fresh's identity via a
+    //    configured clone on the same store? Better: construct a genuine signed Msg1 directly from
+    //    a peer that received a beacon from a temporary configured node? Even simpler: unlock a
+    //    separate peer? Wait: fresh hasn't transmitted a beacon, so instead test Msg1 directly by
+    //    injecting fresh's identity beacon into `peer` from a second test? Let's craft a real
+    //    `DM_HANDSHAKE` Msg1 frame addressed to `fresh.node_id()`!
+    let fresh_id = fresh.node_id();
+    let mut fake_msg1 = vec![0u8; 26 + 1 + 96];
+    fake_msg1[0] = 3; // hop_limit
+    fake_msg1[6] = (0x1 << 4) | 0x1; // ver=1, DmHandshake
+    fake_msg1[7] = 3; // hop_start=3, not broadcast
+    fake_msg1[8..16].copy_from_slice(&peer.app.node_id());
+    fake_msg1[16..20].copy_from_slice(&fresh_id[0..4]);
+    fake_msg1[20..22].copy_from_slice(&1u16.to_le_bytes()); // epoch=1
+    fake_msg1[22..26].copy_from_slice(&99u32.to_le_bytes()); // seq=99
+    fake_msg1[26] = 0x01; // HS_STAGE_MSG1
+    sh.out.borrow_mut().clear();
+    *sh.rx_payload.borrow_mut() = fake_msg1;
+    sh.irq.set(0x0002);
+    sh.dio1.set(true);
+    sh.now.set(sh.now.get() + 10);
+    fresh.poll();
+    for _ in 0..40 {
+        sh.now.set(sh.now.get() + 100);
+        fresh.poll();
+    }
+    assert!(
+        sh.out.borrow().contains("ignored_dm_hs_msg1"),
+        "RX-only node must ignore inbound LoRa DM_HANDSHAKE Msg1, got: {}",
+        sh.out.borrow()
+    );
+    assert!(
+        sh.tx.borrow().is_empty(),
+        "RX-only node must emit ZERO RF TX after every tested path"
+    );
+
+    #[cfg(feature = "debug-plaintext-cli")]
+    {
+        for cmd in [
+            "beacon".to_string(),
+            "group hi".to_string(),
+            "group_bridge hi".to_string(),
+            format!("dm_init {peer_hex}"),
+            format!("dm {peer_hex} hi"),
+            format!("dm_bridge {peer_hex} hi"),
+            format!("skd {peer_hex}"),
+            "link_probe".to_string(),
+        ] {
+            sh.out.borrow_mut().clear();
+            sh.input.borrow_mut().extend(cmd.bytes());
+            sh.input.borrow_mut().push_back(b'\n');
+            sh.now.set(sh.now.get() + 10);
+            fresh.poll();
+            assert!(
+                sh.out.borrow().contains("region_unset_rx_only"),
+                "bench-dev `{cmd}` must refuse with region_unset_rx_only, got: {}",
+                sh.out.borrow()
+            );
+        }
+        sh.out.borrow_mut().clear();
+        sh.input.borrow_mut().extend(b"json_state\n");
+        sh.now.set(sh.now.get() + 10);
+        fresh.poll();
+        let js = sh.out.borrow().clone();
+        assert!(
+            js.contains("\"region\":\"RX-ONLY\"")
+                && js.contains("\"region_set\":false")
+                && js.contains("\"tx_ok\":false"),
+            "json_state must report RX-ONLY unset state, got: {js}"
+        );
+        assert!(
+            sh.tx.borrow().is_empty(),
+            "bench-dev TX commands must emit 0 RF TX while region unset"
+        );
+    }
+}
+
+/// PR #9 follow-up: Failed `region.bin` write keeps device in Receive-Only (0 TX); successful
+/// `@KS region us915` persists, unlocks boot beacons + TX, survives reboot, and `factory_reset`
+/// returns the next boot fail-closed to Receive-Only.
+#[test]
+fn pr9_receive_only_unlock_on_region_persist_and_relock_on_factory_reset() {
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    {
+        let mut r = rig_with(
+            "T3-S3",
+            NodeRole::Client,
+            RngMode::Good,
+            store.clone(),
+            false,
+        );
+        assert!(!r.app.is_region_configured());
+        assert!(!r.app.is_rf_tx_permitted());
+        let mut sess = pair_companion(&mut r, 0xD2);
+
+        // 1. Persisting region fails -> MUST remain RX-only with 0 RF TX.
+        store.borrow_mut().fail_write_key = Some("region.bin");
+        let rep_fail = companion_cmd(&mut r, &mut sess, "region us915");
+        assert!(
+            rep_fail.contains("err region_persist_failed"),
+            "expected err region_persist_failed, got: {rep_fail}"
+        );
+        assert!(!r.app.is_region_configured());
+        assert!(!r.app.is_rf_tx_permitted());
+        r.run(10_000);
+        assert!(
+            r.take_tx().is_empty(),
+            "failed region persist must keep RF TX blocked"
+        );
+
+        // 2. Persisting region succeeds -> unlocks RF TX and triggers initial boot beacon!
+        store.borrow_mut().fail_write_key = None;
+        let rep_ok = companion_cmd(&mut r, &mut sess, "region us915");
+        assert!(rep_ok.contains("ok region=US915"), "got: {rep_ok}");
+        assert!(r.app.is_region_configured());
+        assert!(r.app.is_rf_tx_permitted());
+        let st = companion_cmd(&mut r, &mut sess, "status");
+        assert!(
+            st.contains("region=US915") && st.contains("tx_ok=true"),
+            "status must report region=US915 tx_ok=true, got: {st}"
+        );
+        r.run(6_000);
+        assert!(
+            !r.take_tx().is_empty(),
+            "setting region must schedule and transmit initial boot beacon"
+        );
+        let b_rep = companion_cmd(&mut r, &mut sess, "beacon");
+        assert!(b_rep.contains("ok beacon_queued"), "got: {b_rep}");
+        r.run(500);
+        assert!(
+            !r.take_tx().is_empty(),
+            "manual companion beacon must transmit once region is set"
+        );
+    }
+
+    // 3. Reboot on same store -> boots directly into US915 with TX enabled & live bw=500.
+    {
+        let mut r2 = rig_with(
+            "T3-S3",
+            NodeRole::Client,
+            RngMode::Good,
+            store.clone(),
+            false,
+        );
+        assert!(r2.app.is_region_configured());
+        assert!(r2.app.is_rf_tx_permitted());
+        let boot2 = r2.out();
+        assert!(
+            boot2.contains("region=US915")
+                && boot2.contains("tx_ok=true")
+                && boot2.contains("bw=500"),
+            "rebooted US915 banner must show region=US915 tx_ok=true bw=500, got: {boot2}"
+        );
+        r2.run(6_000);
+        assert!(
+            !r2.take_tx().is_empty(),
+            "rebooted US915 device must emit normal boot beacon"
+        );
+
+        // 4. Factory reset wipes region.bin -> next boot returns to Receive-Only (0 RF TX).
+        assert!(r2.app.trigger_factory_reset_recovery());
+    }
+
+    let mut r3 = rig_with("T3-S3", NodeRole::Client, RngMode::Good, store, false);
+    assert!(
+        !r3.app.is_region_configured(),
+        "post-factory-reset boot must return to region_configured == false"
+    );
+    assert!(!r3.app.is_rf_tx_permitted());
+    assert!(
+        r3.out().contains("region=UNSET(RX-ONLY)"),
+        "got: {}",
+        r3.out()
+    );
+    r3.run(120_000);
+    assert!(
+        r3.take_tx().is_empty(),
+        "post-factory-reset boot must emit 0 RF TX until region is set again"
+    );
+}
+
+/// PR #9 follow-up: Radio-less BLE-only boards (`set_ble_only_mode`) are NOT blocked by the
+/// sub-GHz LoRa region gate and still transmit BLE piconet frames while emitting 0 LoRa RF TX.
+#[test]
+fn pr9_ble_only_board_unaffected_by_lora_region_gate() {
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let mut dongle = rig_with("DONGLE", NodeRole::Client, RngMode::Good, store, false);
+    dongle.app.set_ble_only_mode();
+    dongle.app.set_ble_peer_connected(
+        0,
+        kestrel_core::piconet::PiconetInfoRecord {
+            proto_ver: 1,
+            role_flags: 0x0001,
+            max_frame_len: 512,
+            gw_family_mask: 0,
+            node_id: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+        },
+        -45,
+    );
+    dongle.run(6_000);
+    let mut ble_frame = [0u8; 255];
+    assert!(
+        dongle.app.pop_ble_tx_frame(&mut ble_frame).is_some(),
+        "BLE-only dongle must emit BLE piconet beacon without needing LoRa region.bin"
+    );
+    assert!(
+        dongle.take_tx().is_empty(),
+        "BLE-only dongle must never emit LoRa RF frames"
+    );
+}
+
+/// PR #10: Failed `region eu868` persist rollback restores the SX1262 carrier word (`0x86`) back
+/// to the US915 listen carrier (`0x3954_0000`), repeated `region <same>` performs 0 extra flash
+/// writes (idempotent wear guard), and fault mode reports `region=FAULT` and refuses `region`.
+#[test]
+fn pr10_failed_region_persist_rolls_back_carrier_and_idempotent_region_writes_zero() {
+    const US915_LISTEN_FREQ_WORD: u32 = 0x3954_0000;
+
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let mut r = rig_with(
+        "T3-S3",
+        NodeRole::Client,
+        RngMode::Good,
+        store.clone(),
+        false,
+    );
+    assert_eq!(
+        r.sh.rf_freq_word.get(),
+        US915_LISTEN_FREQ_WORD,
+        "fresh boot must tune SX1262 to US915 listen carrier"
+    );
+    let mut sess = pair_companion(&mut r, 0xE1);
+
+    // 1. Fail `region.bin` persist on a DIFFERENT carrier (EU868_G3 = 869.525 MHz) -> must roll
+    //    SX1262 carrier word strictly back to US915_LISTEN_FREQ_WORD and emit 0 RF opcodes.
+    store.borrow_mut().fail_write_key = Some("region.bin");
+    let rep_fail = companion_cmd(&mut r, &mut sess, "region eu868");
+    assert!(
+        rep_fail.contains("err region_persist_failed"),
+        "got: {rep_fail}"
+    );
+    assert!(!r.app.is_region_configured());
+    assert_eq!(
+        r.sh.rf_freq_word.get(),
+        US915_LISTEN_FREQ_WORD,
+        "failed EU868 persist must roll SX1262 carrier back to US915 listen word"
+    );
+    r.run(5_000);
+    assert_eq!(
+        r.sh.rf_tx_opcodes.get(),
+        0,
+        "0 RF TX/CAD/CW opcodes on rollback"
+    );
+
+    // 2. Persist `region us915` once -> 1 write; repeating `region us915` -> 0 extra flash writes!
+    store.borrow_mut().fail_write_key = None;
+    let w_before = store
+        .borrow()
+        .writes
+        .iter()
+        .filter(|k| k.as_str() == "region.bin")
+        .count();
+    let rep1 = companion_cmd(&mut r, &mut sess, "region us915");
+    assert!(rep1.contains("ok region=US915"), "got: {rep1}");
+    let w_after1 = store
+        .borrow()
+        .writes
+        .iter()
+        .filter(|k| k.as_str() == "region.bin")
+        .count();
+    assert_eq!(
+        w_after1,
+        w_before + 1,
+        "first region set writes region.bin once"
+    );
+
+    let rep2 = companion_cmd(&mut r, &mut sess, "region us915");
+    assert!(rep2.contains("ok region=US915"), "got: {rep2}");
+    let w_after2 = store
+        .borrow()
+        .writes
+        .iter()
+        .filter(|k| k.as_str() == "region.bin")
+        .count();
+    assert_eq!(
+        w_after2, w_after1,
+        "repeated region us915 must be an idempotent 0-write no-op"
+    );
+
+    // 3. Fault-mode board reports `region=FAULT` and refuses `region us915` with `err fault_mode`.
+    let bad_store = Rc::new(RefCell::new(StoreState::default()));
+    bad_store.borrow_mut().io_error_once_on_read = Some("identity.bin");
+    let mut f = rig_with(
+        "T3-S3",
+        NodeRole::Client,
+        RngMode::Good,
+        bad_store.clone(),
+        false,
+    );
+    assert!(f.app.is_fault_mode());
+    assert!(
+        f.out().contains("region=FAULT"),
+        "fault boot banner must report region=FAULT, got: {}",
+        f.out()
+    );
+    let mut fsess = pair_companion(&mut f, 0xE3);
+    let fst = companion_cmd(&mut f, &mut fsess, "status");
+    assert!(
+        fst.contains("region=FAULT") && fst.contains("tx_ok=false"),
+        "fault status must report region=FAULT tx_ok=false, got: {fst}"
+    );
+    let frep = companion_cmd(&mut f, &mut fsess, "region us915");
+    assert!(frep.contains("err fault_mode"), "got: {frep}");
+    assert!(!bad_store.borrow().map.contains_key("region.bin"));
+}
+
+/// PR #10: Exhaustive zero-RF-opcode proof across every TX path while Receive-Only (on-device DM
+/// triggers with `"SET REGION (RX)"`, authorized `bridge on` + `@KS BR_DN`, `rekey` & `group_revoke`
+/// `dist=deferred_rx_only`, `re_pair`, `txpwr`, `RouterBackbone` opaque relay, and signed
+/// `Noise_IK` Msg1 reply).
+#[test]
+fn pr10_every_tx_path_blocked_in_receive_only_with_zero_rf_opcodes() {
+    struct CaptureHeadlineDisplay(Rc<RefCell<String>>);
+    impl DisplaySink for CaptureHeadlineDisplay {
+        fn render(&mut self, state: &DisplayState) {
+            *self.0.borrow_mut() =
+                String::from_utf8_lossy(&state.headline[..state.headline_len]).into_owned();
+        }
+    }
+
+    let mut peer = rig("PR10-PEER", NodeRole::Client);
+    peer.run(6_000);
+    let peer_beacons = peer.take_tx();
+    assert!(!peer_beacons.is_empty());
+    let peer_hex = hex(&peer.app.node_id());
+
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let sh = Rc::new(Shared::default());
+    sh.radio_present.set(true);
+    let hl = Rc::new(RefCell::new(String::new()));
+    let mut rx_only = BenchApp::init_persistent(
+        "T3-S3",
+        NodeRole::RouterBackbone,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Console(sh.clone()),
+        Rng::good(blake2s_256(b"PR10-EXHAUSTIVE")),
+        Clock(sh.clone()),
+        Led,
+        CaptureHeadlineDisplay(hl.clone()),
+        Store(store.clone()),
+    );
+    let step = |app: &mut BenchApp<_, _, _, _, _, _, _>, sh: &Rc<Shared>, ms: u64| {
+        for _ in 0..(ms / 50).max(1) {
+            sh.now.set(sh.now.get() + 50);
+            app.poll();
+        }
+    };
+    let feed_rf = |sh: &Rc<Shared>, frame: &[u8]| {
+        *sh.rx_payload.borrow_mut() = frame.to_vec();
+        sh.irq.set(0x0002);
+        sh.dio1.set(true);
+    };
+
+    // Feed peer's 3-hop beacon: RX-only RouterBackbone verifies peer (keystore populated) and MUST
+    // emit 0 relay opcodes.
+    feed_rf(&sh, &peer_beacons[0]);
+    step(&mut rx_only, &sh, 3_000);
+    assert_eq!(
+        sh.rf_tx_opcodes.get(),
+        0,
+        "RouterBackbone must not relay in RX-only"
+    );
+
+    // 1. All 3 on-device DM send surfaces refuse cleanly and display `"SET REGION (RX)"`.
+    rx_only.cycle_target_peer();
+    *hl.borrow_mut() = String::new();
+    rx_only.initiate_selected_dm();
+    assert_eq!(hl.borrow().as_str(), "SET REGION (RX)");
+    *hl.borrow_mut() = String::new();
+    rx_only.send_composed_message("blocked dm");
+    assert_eq!(hl.borrow().as_str(), "SET REGION (RX)");
+    *hl.borrow_mut() = String::new();
+    rx_only.trigger_action_button("blocked grp", "blocked dm");
+    assert_eq!(hl.borrow().as_str(), "SET REGION (RX)");
+
+    // 2. Pair companion and exercise EVERY command path.
+    let mut sess = companion_pair_and_cmd(&mut rx_only, &sh, 0xE4);
+
+    // In `debug-plaintext-cli` (where `bridge on` enables `BR_DN`), verify `@KS BR_DN` with a
+    // valid hex frame hits the Receive-Only gate (`err=RegionUnsetRxOnly`) and emits 0 RF TX!
+    // (Production `bridge_enabled` wiring intentionally belongs to PR #12, not PR #10.)
+    #[cfg(feature = "debug-plaintext-cli")]
+    {
+        sh.input.borrow_mut().extend(b"bridge on\n");
+        step(&mut rx_only, &sh, 500);
+        let mut bhex = String::new();
+        for &b in &peer_beacons[0] {
+            use std::fmt::Write as _;
+            let _ = write!(bhex, "{b:02x}");
+        }
+        sh.out.borrow_mut().clear();
+        sh.input
+            .borrow_mut()
+            .extend(format!("@KS BR_DN {bhex}\n").bytes());
+        step(&mut rx_only, &sh, 1_000);
+        assert!(
+            sh.out.borrow().contains("err=RegionUnsetRxOnly"),
+            "authorized BR_DN with bridge on must hit RegionUnsetRxOnly, got: {}",
+            sh.out.borrow()
+        );
+    }
+
+    // `rekey` and `group_revoke` rotate locally and honestly report `dist=deferred_rx_only`.
+    let gc = send_comp_cmd(&mut rx_only, &sh, &mut sess, "group_create");
+    assert!(gc.contains("ok group_created"), "got: {gc}");
+    let ga = send_comp_cmd(
+        &mut rx_only,
+        &sh,
+        &mut sess,
+        &format!("group_add 0 {peer_hex}"),
+    );
+    assert!(ga.contains("ok member_added"), "got: {ga}");
+    let rk = send_comp_cmd(&mut rx_only, &sh, &mut sess, "rekey");
+    assert!(
+        rk.contains("skd_sent=0") && rk.contains("dist=deferred_rx_only"),
+        "rekey while RX-only must report dist=deferred_rx_only, got: {rk}"
+    );
+    let rv = send_comp_cmd(
+        &mut rx_only,
+        &sh,
+        &mut sess,
+        &format!("group_revoke 0 {peer_hex}"),
+    );
+    assert!(
+        rv.contains("skd_sent=0") && rv.contains("dist=deferred_rx_only"),
+        "group_revoke while RX-only must report dist=deferred_rx_only, got: {rv}"
+    );
+
+    // `re_pair` refused; `txpwr` updates drive safely without transmitting.
+    let rp = send_comp_cmd(&mut rx_only, &sh, &mut sess, &format!("re_pair {peer_hex}"));
+    assert!(rp.contains("err region_unset_rx_only"), "got: {rp}");
+    let tp = send_comp_cmd(&mut rx_only, &sh, &mut sess, "txpwr 10");
+    assert!(tp.contains("ok "), "got: {tp}");
+
+    // 3. Feed a genuine signed LoRa `Noise_IK` Msg1 addressed to `rx_only` AND an opaque 3-hop
+    //    group frame -> MUST ignore Msg1 reply and MUST NOT relay (0 RF opcodes)!
+    let raw_id = store.borrow().map.get("identity.bin").unwrap().clone();
+    let mut ed = [0u8; 32];
+    let mut x = [0u8; 32];
+    ed.copy_from_slice(&raw_id[..32]);
+    x.copy_from_slice(&raw_id[32..64]);
+    let rx_ident = NodeIdentity::from_seeds(ed, x).unwrap();
+    let peer_raw = {
+        // Reconstruct a peer identity matching `peer_beacons[0]`'s Ed25519/X25519 keys?
+        // Easier: build a fresh peer, feed its beacon to `rx_only`, then send a real Msg1!
+        let p_id =
+            NodeIdentity::from_seeds(blake2s_256(b"PR10-MSG1-ED"), blake2s_256(b"PR10-MSG1-X"))
+                .unwrap();
+        let mut bcn = [0u8; 255];
+        let bn = p_id.build_beacon(1, 1, &[], 3, false, &mut bcn).unwrap();
+        feed_rf(&sh, &bcn[..bn]);
+        step(&mut rx_only, &sh, 200);
+        p_id
+    };
+    let mut p_hs = kestrel_core::noise::NoiseHandshake::new(
+        &peer_raw,
+        *rx_ident.node_id(),
+        *rx_ident.ed_pub(),
+        *rx_ident.x_pub(),
+        true,
+        blake2s_256(b"PR10-MSG1-EPH"),
+        None,
+    )
+    .unwrap();
+    let mut m1_frame = [0u8; 255];
+    let rx_nid = *rx_ident.node_id();
+    let m1_hdr = kestrel_core::wire::FrameHeader {
+        hop_limit: 3,
+        transit_flags: 0,
+        next_hop: 0,
+        relay_id: 0,
+        frame_type: kestrel_core::wire::FrameType::DmHandshake,
+        hop_start: 3,
+        want_ack: false,
+        ok_to_bridge: false,
+        is_broadcast: false,
+        qos_class: 1,
+        src_id: *peer_raw.node_id(),
+        dst_tag: [rx_nid[0], rx_nid[1], rx_nid[2], rx_nid[3]],
+        epoch: 1,
+        seq: 2,
+    };
+    m1_hdr.encode(&mut m1_frame).unwrap();
+    let mut imm = [0u8; 20];
+    imm.copy_from_slice(&m1_frame[6..26]);
+    let mut m1_body = [0u8; 160];
+    let m1_len = p_hs.write_msg1_bound(&imm, &[], &mut m1_body).unwrap();
+    m1_frame[26] = 1;
+    m1_frame[27..27 + m1_len].copy_from_slice(&m1_body[..m1_len]);
+    sh.out.borrow_mut().clear();
+    feed_rf(&sh, &m1_frame[..27 + m1_len]);
+    step(&mut rx_only, &sh, 1_000);
+    assert!(
+        sh.out.borrow().contains("ignored_dm_hs_msg1"),
+        "RX-only must suppress LoRa Noise_IK Msg1 reply, got: {}",
+        sh.out.borrow()
+    );
+
+    let mut peer_sess = pair_companion(&mut peer, 0xE5);
+    let _ = companion_cmd(&mut peer, &mut peer_sess, "group_create");
+    let _ = companion_cmd(&mut peer, &mut peer_sess, "group hello-opaque-relay");
+    peer.run(1_000);
+    for f in peer.take_tx() {
+        feed_rf(&sh, &f);
+        step(&mut rx_only, &sh, 200);
+    }
+
+    step(&mut rx_only, &sh, 15_000);
+    assert_eq!(
+        sh.rf_tx_opcodes.get(),
+        0,
+        "Receive-Only board must emit 0 SetTx/SetCad/SetTxCw opcodes across every TX path"
+    );
+    assert!(sh.tx.borrow().is_empty());
+}
+
+/// PR #10 (John's ruling + skeptic s01): On a hybrid LoRa+BLE board with NO LoRa region set,
+/// BLE piconet handshake + SKD + BLE reliable retries work normally with 0 LoRa RF opcodes, AND
+/// an unacked BLE reliable SKD NEVER leaks onto LoRa RF even after `region us915` is later set!
+#[test]
+fn pr10_hybrid_board_ble_works_while_rx_only_and_ble_retries_never_leak_to_lora() {
+    let store_h = Rc::new(RefCell::new(StoreState::default()));
+    let mut hybrid = rig_with(
+        "T3-S3",
+        NodeRole::Client,
+        RngMode::Good,
+        store_h.clone(),
+        false,
+    );
+    assert!(!hybrid.app.is_region_configured());
+    assert!(!hybrid.app.is_rf_tx_permitted());
+
+    // Create a Mode A group on hybrid (while still LoRa RX-only!) so BLE handshake triggers SKD.
+    let mut h_sess = pair_companion(&mut hybrid, 0xE7);
+    let gc = companion_cmd(&mut hybrid, &mut h_sess, "group_create");
+    assert!(gc.contains("ok group_created"), "got: {gc}");
+
+    // Stand up a BLE peer dongle (`set_ble_only_mode`).
+    let store_p = Rc::new(RefCell::new(StoreState::default()));
+    let mut ble_peer = rig_with(
+        "DONGLE",
+        NodeRole::Client,
+        RngMode::Good,
+        store_p.clone(),
+        false,
+    );
+    ble_peer.app.set_ble_only_mode();
+    let peer_id = ble_peer.app.node_id();
+    let hybrid_id = hybrid.app.node_id();
+    let peer_hex = hex(&peer_id);
+    let ga = companion_cmd(&mut hybrid, &mut h_sess, &format!("group_add 0 {peer_hex}"));
+    assert!(ga.contains("ok member_added"), "got: {ga}");
+
+    // Connect BLE link on both sides.
+    hybrid.app.set_ble_peer_connected(
+        0,
+        kestrel_core::piconet::PiconetInfoRecord {
+            proto_ver: 1,
+            role_flags: 0x0001,
+            max_frame_len: 512,
+            gw_family_mask: 0,
+            node_id: peer_id,
+        },
+        -48,
+    );
+    ble_peer.app.set_ble_peer_connected(
+        0,
+        kestrel_core::piconet::PiconetInfoRecord {
+            proto_ver: 1,
+            role_flags: 0x0001,
+            max_frame_len: 512,
+            gw_family_mask: 0,
+            node_id: hybrid_id,
+        },
+        -48,
+    );
+
+    // 1. Peer sends BLE beacon -> hybrid accepts over BLE with 0 LoRa opcodes.
+    ble_peer.run(6_000);
+    let mut bbuf = [0u8; 255];
+    let mut delivered_beacon = false;
+    while let Some(n) = ble_peer.app.pop_ble_tx_frame(&mut bbuf) {
+        hybrid.app.on_ble_rx_frame(0, &bbuf[..n], -48);
+        delivered_beacon = true;
+    }
+    assert!(delivered_beacon, "BLE peer must emit BLE beacon");
+    hybrid.run(1_000);
+    assert_eq!(hybrid.sh.rf_tx_opcodes.get(), 0);
+
+    // 2. Build a genuine Noise_IK Msg1 over BLE from `ble_peer` -> `hybrid` (using their stored
+    //    seeds from `StoreState`). Hybrid MUST reply with BLE Msg2 while emitting 0 LoRa opcodes!
+    let read_id = |st: &Rc<RefCell<StoreState>>| -> NodeIdentity {
+        let raw = st.borrow().map.get("identity.bin").unwrap().clone();
+        let mut ed = [0u8; 32];
+        let mut x = [0u8; 32];
+        ed.copy_from_slice(&raw[..32]);
+        x.copy_from_slice(&raw[32..64]);
+        NodeIdentity::from_seeds(ed, x).unwrap()
+    };
+    let hybrid_ident = read_id(&store_h);
+    let peer_ident = read_id(&store_p);
+    let mut peer_hs = kestrel_core::noise::NoiseHandshake::new(
+        &peer_ident,
+        *hybrid_ident.node_id(),
+        *hybrid_ident.ed_pub(),
+        *hybrid_ident.x_pub(),
+        true,
+        blake2s_256(b"PR10-BLE-HS-EPH"),
+        None,
+    )
+    .unwrap();
+    let mut msg1_frame = [0u8; 255];
+    let hdr1 = kestrel_core::wire::FrameHeader {
+        hop_limit: 1,
+        transit_flags: 0,
+        next_hop: 0,
+        relay_id: 0,
+        frame_type: kestrel_core::wire::FrameType::DmHandshake,
+        hop_start: 1,
+        want_ack: false,
+        ok_to_bridge: false,
+        is_broadcast: false,
+        qos_class: 1,
+        src_id: *peer_ident.node_id(),
+        dst_tag: [hybrid_id[0], hybrid_id[1], hybrid_id[2], hybrid_id[3]],
+        epoch: 1,
+        seq: 10,
+    };
+    hdr1.encode(&mut msg1_frame).unwrap();
+    let mut imm1 = [0u8; 20];
+    imm1.copy_from_slice(&msg1_frame[6..26]);
+    let mut m1_body = [0u8; 160];
+    let m1_len = peer_hs.write_msg1_bound(&imm1, &[], &mut m1_body).unwrap();
+    msg1_frame[26] = 1; // HS_STAGE_MSG1
+    msg1_frame[27..27 + m1_len].copy_from_slice(&m1_body[..m1_len]);
+    hybrid
+        .app
+        .on_ble_rx_frame(0, &msg1_frame[..27 + m1_len], -48);
+    hybrid.run(1_000);
+    assert_eq!(
+        hybrid.sh.rf_tx_opcodes.get(),
+        0,
+        "BLE Noise_IK Msg1 on RX-only hybrid must emit 0 LoRa RF opcodes"
+    );
+
+    // Pop hybrid's BLE Msg2 reply and complete the handshake on `peer_hs`.
+    let mut msg2_buf = [0u8; 255];
+    let msg2_len = hybrid
+        .app
+        .pop_ble_tx_frame(&mut msg2_buf)
+        .expect("RX-only hybrid must emit Noise_IK Msg2 over BLE");
+    assert_eq!(msg2_buf[26], 2, "expected HS_STAGE_MSG2 over BLE");
+    let mut imm2 = [0u8; 20];
+    imm2.copy_from_slice(&msg2_buf[6..26]);
+    let mut pt2 = [0u8; 64];
+    let (_, mut peer_sess) = peer_hs
+        .try_read_msg2_bound(&imm2, &msg2_buf[27..msg2_len], &mut pt2)
+        .unwrap();
+
+    // 3. Peer sends a want_ack BLE DM -> hybrid promotes responder session, emits BOTH BLE ACK
+    //    and BLE reliable SKD over BLE with 0 LoRa RF opcodes!
+    let mut cbor = [0u8; 64];
+    let cbor_len = {
+        let mut enc = kestrel_core::cbor::CborWriter::new(&mut cbor);
+        enc.write_map_header(2).unwrap();
+        enc.write_uint(0).unwrap();
+        enc.write_uint(1).unwrap();
+        enc.write_uint(1).unwrap();
+        enc.write_tstr("hello-ble-rxonly").unwrap();
+        enc.len()
+    };
+    let mut dm_buf = [0u8; 255];
+    let dm_len = peer_sess
+        .encrypt_dm(1, 11, &cbor[..cbor_len], 1, true, false, None, &mut dm_buf)
+        .unwrap();
+    hybrid.app.on_ble_rx_frame(0, &dm_buf[..dm_len], -48);
+    hybrid.run(1_000);
+    assert_eq!(
+        hybrid.sh.rf_tx_opcodes.get(),
+        0,
+        "BLE DM + BLE ACK + BLE SKD on RX-only hybrid must emit 0 LoRa RF opcodes"
+    );
+    let mut ble_ack_seen = false;
+    let mut ble_skd_seen = false;
+    while let Some(n) = hybrid.app.pop_ble_tx_frame(&mut bbuf) {
+        if let Ok(h) = kestrel_core::wire::FrameHeader::decode(&bbuf[..n], 512) {
+            if h.frame_type == kestrel_core::wire::FrameType::AckReceipt {
+                ble_ack_seen = true;
+            } else if h.frame_type == kestrel_core::wire::FrameType::DmData {
+                ble_skd_seen = true;
+            }
+        }
+    }
+    assert!(ble_ack_seen, "RX-only hybrid must emit BLE ACK for BLE DM");
+    assert!(
+        ble_skd_seen,
+        "RX-only hybrid must emit BLE SKD on responder promotion while LoRa is Receive-Only"
+    );
+
+    // 4. Leave the BLE SKD unacked; step until retry #1 fires over BLE with 0 LoRa opcodes
+    //    (leaving retry #2 still pending in ReliableDmQueue!).
+    let mut retry1_ble = false;
+    for _ in 0..200 {
+        hybrid.run(100);
+        while let Some(n) = hybrid.app.pop_ble_tx_frame(&mut bbuf) {
+            if let Ok(h) = kestrel_core::wire::FrameHeader::decode(&bbuf[..n], 512) {
+                if h.frame_type == kestrel_core::wire::FrameType::DmData {
+                    retry1_ble = true;
+                }
+            }
+        }
+        if retry1_ble {
+            break;
+        }
+    }
+    assert_eq!(hybrid.sh.rf_tx_opcodes.get(), 0);
+    assert!(retry1_ble, "unacked BLE SKD retry #1 must go out over BLE");
+
+    // 5. Skeptic s01 regression guard: NOW unlock LoRa (`region us915`) BEFORE BLE SKD retry #2
+    //    fires! Pending BLE SKD retry #2 MUST still go out ONLY over BLE and NEVER leak a DmData
+    //    frame onto LoRa RF!
+    let rep_reg = companion_cmd(&mut hybrid, &mut h_sess, "region us915");
+    assert!(rep_reg.contains("ok region=US915"), "got: {rep_reg}");
+    hybrid.run(30_000);
+    let lora_frames = hybrid.take_tx();
+    assert!(
+        !lora_frames.is_empty(),
+        "setting region us915 must allow LoRa boot beacons"
+    );
+    for lf in &lora_frames {
+        let h = kestrel_core::wire::FrameHeader::decode(lf, 255).unwrap();
+        assert_ne!(
+            h.frame_type,
+            kestrel_core::wire::FrameType::DmData,
+            "BLE-originated reliable SKD retry must NEVER leak onto LoRa RF after region is set!"
+        );
+    }
+    let mut retry2_ble = false;
+    while let Some(n) = hybrid.app.pop_ble_tx_frame(&mut bbuf) {
+        if let Ok(h) = kestrel_core::wire::FrameHeader::decode(&bbuf[..n], 512) {
+            if h.frame_type == kestrel_core::wire::FrameType::DmData {
+                retry2_ble = true;
+            }
+        }
+    }
+    assert!(
+        retry2_ble,
+        "pending BLE SKD retry #2 must stay strictly on BLE after LoRa region is enabled"
+    );
+}
+
+/// PR #10: A BLE-only board calling `set_ble_only_mode()` before `finish_persistent_boot()`
+/// (matching `nrf52840-dongle`) never prints Receive-Only or SX1262 init errors and reports
+/// `BLE-ONLY` on boot banner, `@KS status`, and `DisplayState`.
+#[test]
+fn pr10_ble_only_board_reports_ble_only_cleanly_at_boot() {
+    struct CapReg(Rc<RefCell<&'static str>>);
+    impl DisplaySink for CapReg {
+        fn render(&mut self, state: &DisplayState) {
+            *self.0.borrow_mut() = state.region_code;
+        }
+    }
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let sh = Rc::new(Shared::default());
+    let disp_reg = Rc::new(RefCell::new(""));
+    let mut app = BenchApp::new_persistent_staged(
+        "nrf52840-dongle",
+        NodeRole::Client,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Console(sh.clone()),
+        Rng::good(blake2s_256(b"PR10-BLE-ONLY")),
+        Clock(sh.clone()),
+        Led,
+        CapReg(disp_reg.clone()),
+        Store(store),
+    );
+    app.set_ble_only_mode();
+    app.finish_persistent_boot();
+    let banner = sh.out.borrow().clone();
+    assert!(
+        banner.contains("region=BLE-ONLY") && !banner.contains("UNSET(RX-ONLY)"),
+        "BLE-only boot banner must report region=BLE-ONLY without Receive-Only, got: {banner}"
+    );
+    assert!(
+        !banner.contains("sx1262_init_failed") && !banner.contains("mode=rx_only"),
+        "BLE-only boot must not print SX1262 init error or rx_only notice, got: {banner}"
+    );
+    assert_eq!(*disp_reg.borrow(), "BLE-ONLY");
+    let mut sess = companion_pair_and_cmd(&mut app, &sh, 0xE8);
+    let status = send_comp_cmd(&mut app, &sh, &mut sess, "status");
+    assert!(
+        status.contains("region=BLE-ONLY") && !status.contains("region=US915"),
+        "BLE-only status must report region=BLE-ONLY, got: {status}"
+    );
+    assert_eq!(sh.rf_tx_opcodes.get(), 0);
 }

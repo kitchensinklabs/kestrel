@@ -2111,3 +2111,173 @@ fn kc33_all_security_counters_increment_on_every_drop_and_refusal() {
         "KC-33: rate_limit_drops must increment when opaque relay limiter drops frames"
     );
 }
+
+/// PR #10: Node-level LoRa Receive-Only backstop (`set_lora_tx_enabled(false)`) blocks EVERY LoRa
+/// originator, relay, ACK, and airtime check while preserving BLE (`via_ble = true`) origination,
+/// BLE ACKs, and BLE-only reliable-DM retries that NEVER fall back or leak onto LoRa RF.
+#[test]
+fn pr10_node_lora_tx_gate_blocks_lora_while_allowing_ble_and_ble_retries() {
+    let a_id = make_id("pr10-a");
+    let b_id = make_id("pr10-b");
+    let c_id = make_id("pr10-c");
+    let mut a = mk_node("pr10-a", NodeRole::RouterBackbone);
+    let mut b = mk_node("pr10-b", NodeRole::Client);
+    let mut c = mk_node("pr10-c", NodeRole::Client);
+
+    pin(&mut a, &b_id);
+    pin(&mut b, &a_id);
+    pin(&mut a, &c_id);
+    let (sa, sb) = handshake(&a_id, &b_id, "pr10-ab");
+    a.install_dm_session_at(*b_id.node_id(), sa, 1_000).unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb, 1_000).unwrap();
+
+    // Install shared Mode A group on A & B.
+    let mut grp_a =
+        GroupChannel::<16>::new([0xA1u8; 32], GroupMode::SignedSenderKeys, None).unwrap();
+    let _ = grp_a.allow_member(*a_id.node_id());
+    let _ = grp_a.allow_member(*b_id.node_id());
+    grp_a
+        .set_sender_chain_for_epoch(*a_id.node_id(), 1, [0x42u8; 32])
+        .unwrap();
+    a.install_group(grp_a).unwrap();
+
+    // Gate LoRa TX off while keeping realistic regional duty cycle (1000 permille).
+    a.set_lora_tx_enabled(false);
+    assert!(!a.lora_tx_enabled());
+    assert!(
+        !a.can_transmit_airtime(64, true),
+        "can_transmit_airtime must return false when LoRa TX is gated off"
+    );
+
+    // 1. Every LoRa (`via_ble == false`) originator MUST fail closed with DutyCycleExceeded.
+    let mut buf = [0u8; 255];
+    assert_eq!(
+        a.send_beacon(&[], 3, false, &mut buf),
+        Err(NodeError::DutyCycleExceeded)
+    );
+    assert_eq!(
+        a.send_group(0, &text_cbor("lora-blocked"), 3, false, &mut buf),
+        Err(NodeError::DutyCycleExceeded)
+    );
+    assert_eq!(
+        a.send_dm_directed(
+            *b_id.node_id(),
+            &text_cbor("lora-dm-blocked"),
+            3,
+            true,
+            false,
+            None,
+            2_000,
+            false,
+            &mut buf,
+        ),
+        Err(NodeError::DutyCycleExceeded)
+    );
+    assert_eq!(
+        a.build_sender_key_dist_dm(0, *b_id.node_id(), 3, true, false, 2_000, &mut buf),
+        Err(NodeError::DutyCycleExceeded)
+    );
+    assert_eq!(
+        a.send_link_probe(&mut buf),
+        Err(NodeError::DutyCycleExceeded)
+    );
+
+    // 2. Incoming LoRa want_ack DM & multi-hop beacon MUST emit 0 LoRa ACK and 0 LoRa relay.
+    let mut b_dm = [0u8; 255];
+    let bn = b
+        .send_dm_directed(
+            *a_id.node_id(),
+            &text_cbor("from-b-lora"),
+            3,
+            true,
+            false,
+            None,
+            2_500,
+            false,
+            &mut b_dm,
+        )
+        .unwrap();
+    let rep_lora = rx(&mut a, &b_dm[..bn], 2_600);
+    assert!(matches!(rep_lora.event, RxEvent::DmDelivered { .. }));
+    assert!(
+        rep_lora.ack.is_empty(),
+        "LoRa want_ack DM must not build a LoRa ACK while lora_tx_enabled == false"
+    );
+
+    let mut c_bcn = [0u8; 255];
+    let cn = c.send_beacon(&[], 3, false, &mut c_bcn).unwrap();
+    let rep_rly = rx(&mut a, &c_bcn[..cn], 2_700);
+    assert!(
+        rep_rly.relay.is_empty(),
+        "RouterBackbone must not build a LoRa relay while lora_tx_enabled == false"
+    );
+
+    // 3. Every BLE (`via_ble == true`) originator & BLE ACK MUST still succeed!
+    let bcn_ble = a.send_beacon_via(&[], 1, false, true, &mut buf).unwrap();
+    assert!(bcn_ble > 26);
+    let grp_ble = a
+        .send_group_via(0, &text_cbor("ble-group-ok"), 1, false, true, &mut buf)
+        .unwrap();
+    assert!(grp_ble > 26);
+    let skd_ble = a
+        .build_sender_key_dist_dm_via(0, *b_id.node_id(), 1, true, false, 3_000, true, &mut buf)
+        .unwrap();
+    assert!(skd_ble > 26);
+
+    // Incoming BLE want_ack DM (`consumes_rf_duty_cycle == false`) still emits a BLE ACK.
+    let mut b_dm2 = [0u8; 255];
+    let bn2 = b
+        .send_dm_directed_via(
+            *a_id.node_id(),
+            &text_cbor("from-b-ble"),
+            1,
+            true,
+            false,
+            None,
+            3_100,
+            false,
+            true,
+            &mut b_dm2,
+        )
+        .unwrap();
+    let mut pt = [0u8; 255];
+    let mut ack = [0u8; 255];
+    let mut rly = [0u8; 255];
+    let rep_ble = a.on_rx_frame_with_transport(
+        &b_dm2[..bn2],
+        10.0,
+        3_200,
+        512,
+        false,
+        &mut pt,
+        &mut ack,
+        &mut rly,
+    );
+    assert!(matches!(rep_ble.event, RxEvent::DmDelivered { .. }));
+    assert!(
+        rep_ble.ack_len > 0,
+        "BLE want_ack DM must still build a BLE ACK while LoRa is Receive-Only"
+    );
+
+    // 4. Unacked BLE reliable SKD retries with `via_ble == true` and NEVER switches to fallback
+    // flood or LoRa, even after `set_lora_tx_enabled(true)` is later turned on!
+    let mut retry_buf = [0u8; 255];
+    let r1 = a
+        .poll_reliable_dm_retry(30_000, &mut retry_buf)
+        .expect("BLE SKD retry #1 must fire");
+    assert!(r1.via_ble, "BLE reliable retry #1 must stay tagged via_ble");
+    assert!(
+        !r1.is_fallback_flood,
+        "BLE reliable retry must never trigger LoRa fallback flood"
+    );
+
+    a.set_lora_tx_enabled(true);
+    let r2 = a
+        .poll_reliable_dm_retry(60_000, &mut retry_buf)
+        .expect("BLE SKD retry #2 must fire after LoRa unlock");
+    assert!(
+        r2.via_ble,
+        "BLE reliable retry #2 must STILL stay tagged via_ble after LoRa unlock"
+    );
+    assert!(!r2.is_fallback_flood);
+}

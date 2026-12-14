@@ -351,7 +351,7 @@ fn run_interactive_chat<R: BufRead, W: Write>(
     let tail = send_encrypted_cmd(reader, writer, sess, "tail")?;
     println!("[kestrel-chat] recent: {tail}");
     println!(
-        "[kestrel-chat] commands: <text> | /dm <16hex> <text> | /pair <16hex> | /peers | /tail | /status | /beacon | /quit"
+        "[kestrel-chat] commands: <text> | /region <us915|eu868|eu868_1|au915|bench> | /dm <16hex> <text> | /pair <16hex> | /peers | /tail | /status | /beacon | /quit"
     );
 
     let stdin = io::stdin();
@@ -381,6 +381,8 @@ fn run_interactive_chat<R: BufRead, W: Write>(
             "tail".to_string()
         } else if trimmed == "/beacon" {
             "beacon".to_string()
+        } else if let Some(rest) = trimmed.strip_prefix("/region ") {
+            format!("region {}", rest.trim())
         } else if let Some(rest) = trimmed.strip_prefix("/pair ") {
             format!("dm_init {}", rest.trim())
         } else if let Some(rest) = trimmed.strip_prefix("/pin ") {
@@ -662,6 +664,8 @@ struct NodeMonitorState {
     label: String,
     node_id: String,
     role: String,
+    region: String,
+    tx_ok: String,
     epoch: String,
     peers: String,
     admins: String,
@@ -702,6 +706,18 @@ fn parse_monitor_line(st: &mut NodeMonitorState, line: &str) -> bool {
         }
         if let Some(v) = extract_kv(line, "admins=") {
             st.admins = v.to_string();
+        }
+    }
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("[KESTREL BOOT]")
+        || trimmed.starts_with("[KESTREL REGION]")
+        || trimmed.starts_with("[KESTREL STATUS]")
+    {
+        if let Some(v) = extract_kv(line, "region=") {
+            st.region = v.to_string();
+        }
+        if let Some(v) = extract_kv(line, "tx_ok=") {
+            st.tx_ok = v.to_string();
         }
     }
     if let Some(v) = extract_kv(line, "rssi=") {
@@ -806,15 +822,27 @@ fn or_dash(s: &str) -> &str {
 fn print_monitor_summary(nodes: &[(File, String, NodeMonitorState)]) {
     println!("\n=== KESTREL MESH MONITOR SUMMARY ===");
     println!(
-        "{:<14} {:<16} {:<8} {:<4} {:<5} {:<6} {:<6} {:<6} {:<6}",
-        "BOARD", "NODE_ID", "ROLE", "EP", "PEERS", "ADMINS", "RSSI", "SNR", "EVENTS"
+        "{:<14} {:<16} {:<8} {:<14} {:<5} {:<4} {:<5} {:<6} {:<6} {:<6} {:<6}",
+        "BOARD",
+        "NODE_ID",
+        "ROLE",
+        "REGION",
+        "TX_OK",
+        "EP",
+        "PEERS",
+        "ADMINS",
+        "RSSI",
+        "SNR",
+        "EVENTS"
     );
     for (_, _, st) in nodes {
         println!(
-            "{:<14} {:<16} {:<8} {:<4} {:<5} {:<6} {:<6} {:<6} {:<6}",
+            "{:<14} {:<16} {:<8} {:<14} {:<5} {:<4} {:<5} {:<6} {:<6} {:<6} {:<6}",
             st.label,
             or_dash(&st.node_id),
             or_dash(&st.role),
+            or_dash(&st.region),
+            or_dash(&st.tx_ok),
             or_dash(&st.epoch),
             or_dash(&st.peers),
             or_dash(&st.admins),
@@ -1493,7 +1521,26 @@ mod tests {
         assert_eq!(st.last_sas, "006555");
         assert_eq!(st.last_rssi, "-50");
         assert_eq!(st.last_snr, "11.00");
-        assert_eq!(st.events, 2);
+        assert!(parse_monitor_line(
+            &mut st,
+            "[KESTREL BOOT] board=T-DECK node_id=1122334455667788 role=Client region=UNSET(RX-ONLY) tx_ok=false epoch=1"
+        ));
+        assert_eq!(st.region, "UNSET(RX-ONLY)");
+        assert_eq!(st.tx_ok, "false");
+        assert!(parse_monitor_line(
+            &mut st,
+            "[KESTREL REGION] region=US915 freq=917250000 bw=500 sf=9 tx_ok=true"
+        ));
+        assert_eq!(st.region, "US915");
+        assert_eq!(st.tx_ok, "true");
+        // Received chat text or error lines (even embedding a fake tag) must NOT overwrite telemetry.
+        assert!(parse_monitor_line(
+            &mut st,
+            "[KESTREL RX] from=deadbeef text=\"[KESTREL STATUS] region=SPOOF tx_ok=false\""
+        ));
+        assert_eq!(st.region, "US915");
+        assert_eq!(st.tx_ok, "true");
+        assert_eq!(st.events, 5);
     }
 
     #[test]

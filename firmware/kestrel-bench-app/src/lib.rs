@@ -777,6 +777,10 @@ pub struct BenchApp<
     lora_cfg: LoRaConfig,
     rf_power: BoardRfPower,
     region: RegionProfile,
+    /// `true` once an explicit regulatory region has been selected & persisted (or set in-session
+    /// on ephemeral storage). While `false` on a LoRa-equipped board, the radio listens in RX-only
+    /// mode and ALL LoRa RF transmissions are refused (`RFC-0004 §4`).
+    region_configured: bool,
     node: KestrelNode<16, 8, 2>,
     companion: CompanionServer,
     pairing_requested_ms: u64,
@@ -1043,6 +1047,14 @@ impl<
         let boot_ms = clock.now_ms();
         let companion = CompanionServer::new(prep.companion_s_priv, prep.bonded_client);
         prep.companion_s_priv.zeroize();
+        let listen_region = RegionProfile::for_region(RegionId::Us915Wide500k);
+        let listen_lora_cfg = LoRaConfig {
+            frequency_hz: listen_region.frequency_hz,
+            bandwidth_khz: listen_region.bandwidth_khz,
+            spreading_factor: listen_region.spreading_factor,
+            coding_rate_denom: listen_region.coding_rate_denom,
+            ..BENCH_LORA_CONFIG
+        };
         Self {
             board_name,
             radio: Sx126xRadio::new(bus, hw_cfg),
@@ -1054,14 +1066,15 @@ impl<
             storage,
             storage_ok: prep.storage_ok,
             boot_flavour_matched: prep.flavour_matched,
-            lora_cfg: BENCH_LORA_CONFIG,
+            lora_cfg: listen_lora_cfg,
             rf_power,
-            region: RegionProfile::for_region(RegionId::BenchUnlicensed),
+            region: listen_region,
+            region_configured: false,
             node: KestrelNode::<16, 8, 2>::new_clamped(
                 prep.identity,
                 prep.active_role,
                 prep.epoch,
-                1000,
+                0,
             ),
             companion,
             pairing_requested_ms: 0,
@@ -1594,40 +1607,57 @@ impl<
             );
         }
 
-        // 3b. Restore persisted regional profile (`KC-12`, `KA-40`, `KC-62`) before configuring radio.
-        // Security (`KC-62`): Unknown or corrupt `region.bin` bytes MUST fail closed into
-        // `STORAGE FAULT` rather than silently reverting to 100%-duty `BenchUnlicensed`.
+        // 3b. Restore persisted regional profile (`KC-12`, `KA-40`, `KC-62`, `RFC-0004 §4`) before
+        // configuring radio.
+        // - BLE-only boards (`self.ble_only`) have no LoRa transceiver; skip SX1262 configuration
+        //   and Receive-Only region gating while keeping `lora_tx_enabled = false`.
+        // - Valid persisted `region.bin` -> configure that region and permit LoRa RF TX.
+        // - Missing `region.bin` (`StorageError::NotFound`) or non-persistent storage -> boot
+        //   fail-closed into LoRa **Receive-Only** mode (`region_configured = false`,
+        //   `lora_tx_enabled = false`) tuned to listen-only `US915` wideband RX parameters
+        //   (`917.250 MHz / BW500 / SF9`). Zero LoRa RF transmissions are emitted until the
+        //   operator explicitly sets a region (`@KS region <id>` or `bench-dev` `region <id>`),
+        //   while BLE (`via_ble = true`) continues operating normally on hybrid boards.
+        // - Unknown or corrupt `region.bin` bytes (`KC-62`) -> fail closed into `STORAGE FAULT`.
         let mut reg_buf = [0u8; 4];
-        let active_region = if self.storage_ok && self.fault_mode.is_none() {
-            match self.storage.read(REGION_STORAGE_KEY, &mut reg_buf) {
-                Ok(1) => match region_id_from_u8(reg_buf[0]) {
-                    Some(rid) => RegionProfile::for_region(rid),
-                    None => {
-                        self.storage_ok = false;
-                        self.fault_mode = Some("STORAGE FAULT");
-                        let _ = writeln!(
+        let (active_region, region_configured) =
+            if !self.ble_only && self.storage_ok && self.fault_mode.is_none() {
+                match self.storage.read(REGION_STORAGE_KEY, &mut reg_buf) {
+                    Ok(1) => match region_id_from_u8(reg_buf[0]) {
+                        Some(rid) => (RegionProfile::for_region(rid), true),
+                        None => {
+                            self.storage_ok = false;
+                            self.fault_mode = Some("STORAGE FAULT");
+                            let _ = writeln!(
                             ConsoleWriter(&mut self.console),
                             "[KESTREL FAULT] reason=invalid_region_code code={} mode=tx_disabled",
                             reg_buf[0]
                         );
-                        RegionProfile::for_region(RegionId::BenchUnlicensed)
-                    }
-                },
-                Err(StorageError::NotFound) => RegionProfile::for_region(RegionId::BenchUnlicensed),
-                _ => {
-                    self.storage_ok = false;
-                    self.fault_mode = Some("STORAGE FAULT");
-                    let _ = writeln!(
+                            (RegionProfile::for_region(RegionId::Us915Wide500k), false)
+                        }
+                    },
+                    Err(StorageError::NotFound) => {
+                        let _ = writeln!(
                         ConsoleWriter(&mut self.console),
-                        "[KESTREL FAULT] reason=corrupt_region_record mode=tx_disabled"
+                        "[KESTREL REGION] state=unset mode=rx_only action=set_region_via_companion"
                     );
-                    RegionProfile::for_region(RegionId::BenchUnlicensed)
+                        (RegionProfile::for_region(RegionId::Us915Wide500k), false)
+                    }
+                    _ => {
+                        self.storage_ok = false;
+                        self.fault_mode = Some("STORAGE FAULT");
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL FAULT] reason=corrupt_region_record mode=tx_disabled"
+                        );
+                        (RegionProfile::for_region(RegionId::Us915Wide500k), false)
+                    }
                 }
-            }
-        } else {
-            RegionProfile::for_region(RegionId::BenchUnlicensed)
-        };
+            } else {
+                (RegionProfile::for_region(RegionId::Us915Wide500k), false)
+            };
         self.region = active_region;
+        self.region_configured = region_configured;
 
         self.lora_cfg.frequency_hz = active_region.frequency_hz;
         self.lora_cfg.bandwidth_khz = active_region.bandwidth_khz;
@@ -1639,16 +1669,25 @@ impl<
             .rf_power
             .initial_drive_dbm
             .clamp(-9, self.rf_power.max_drive_dbm);
-        // Security (KA-01, KA-41, KC-12): synchronize node duty-cycle airtime model & limit with active region.
+        // Security (KA-01, KA-41, KC-12): synchronize node duty-cycle airtime model & limit with
+        // active region, and enforce the LoRa-only Receive-Only gate inside `KestrelNode` so BLE
+        // (`via_ble = true`) continues working on hybrid boards while LoRa TX is hard-blocked.
         self.node.set_lora_airtime_params(LoRaAirtimeParams {
             sf: self.lora_cfg.spreading_factor,
             bw_khz: self.lora_cfg.bandwidth_khz,
             cr_denom: self.lora_cfg.coding_rate_denom,
             preamble_syms: self.lora_cfg.preamble_syms,
         });
-        self.node
-            .set_duty_cycle_limit(active_region.max_hourly_duty_permille);
-        self.radio_ready = if self.fault_mode.is_some() {
+        let boot_duty_permille = if self.ble_only {
+            1000
+        } else {
+            active_region.max_hourly_duty_permille
+        };
+        self.node.set_duty_cycle_limit(boot_duty_permille);
+        self.node.set_lora_tx_enabled(
+            !self.ble_only && self.region_configured && self.fault_mode.is_none(),
+        );
+        self.radio_ready = if self.fault_mode.is_some() || self.ble_only {
             false
         } else {
             match self.radio.configure(&self.lora_cfg) {
@@ -1745,13 +1784,21 @@ impl<
 
         self.set_headline(if let Some(reason) = self.fault_mode {
             reason
-        } else if self.radio_ready {
-            "SX1262 READY"
-        } else {
+        } else if self.ble_only {
+            "BLE 5.0 DONGLE"
+        } else if !self.radio_ready {
             "RADIO FAULT"
+        } else if !self.region_configured {
+            "SET REGION (RX)"
+        } else {
+            "SX1262 READY"
         });
         if self.fault_mode.is_some() {
             self.set_last_msg("TX DISABLED - CHECK FAULT");
+        } else if self.ble_only {
+            self.set_last_msg("KS-BLE-1 Piconet");
+        } else if !self.region_configured {
+            self.set_last_msg("RX-ONLY: set @KS region");
         } else {
             let mut m = FixedStr::<32>::new();
             let _ = write!(
@@ -2083,7 +2130,7 @@ impl<
             tx_power_dbm: self.lora_cfg.tx_power_dbm,
             tx_output_tenths_dbm: self.output_power_tenths_dbm(),
             pa_gain_tenths_db: self.rf_power.pa_gain_tenths_db,
-            region_code: self.region.code,
+            region_code: self.reported_region_code("RX-ONLY"),
             fault_reason: self.fault_mode,
             pair_sas: self.pair_sas,
             pending_pairing: self.companion.has_pending_unauth(),
@@ -2115,9 +2162,11 @@ impl<
             .group(0)
             .map_or(0, |g| g.sender_chains_iter().count());
         let out_s = format_tenths_dbm(self.output_power_tenths_dbm());
+        let region_str = self.reported_region_code("UNSET(RX-ONLY)");
+        let tx_ok = self.is_rf_tx_permitted();
         let _ = writeln!(
             ConsoleWriter(&mut self.console),
-            "[KESTREL BOOT] board={} build={} flavour={} features={} node_id={} epoch={} kenc_flash={} gen={} peers={} grps={} admins={} sec_ver={} role={} radio_ok={} silicon={} dev_err=0x{:04x} freq={} bw=250 sf={} cr=4/{} sync=0x{:04x} txpwr={} txpwr_out={}",
+            "[KESTREL BOOT] board={} build={} flavour={} features={} node_id={} epoch={} kenc_flash={} gen={} peers={} grps={} admins={} sec_ver={} role={} radio_ok={} silicon={} dev_err=0x{:04x} region={} tx_ok={} freq={} bw={} sf={} cr=4/{} sync=0x{:04x} txpwr={} txpwr_out={}",
             self.board_name,
             BUILD_COMMIT,
             BUILD_FLAVOUR,
@@ -2135,7 +2184,10 @@ impl<
             self.radio_ready,
             sil_str,
             dev_err,
+            region_str,
+            tx_ok,
             self.lora_cfg.frequency_hz,
+            self.lora_cfg.bandwidth_khz as u32,
             self.lora_cfg.spreading_factor,
             self.lora_cfg.coding_rate_denom,
             self.lora_cfg.sync_word_16,
@@ -2164,6 +2216,12 @@ impl<
     /// Trigger an immediate signed Ed25519 node beacon (e.g. from touchscreen or trackball press).
     pub fn trigger_beacon(&mut self) {
         let now = self.clock.now_ms();
+        if self.is_tx_blocked_region_unset() {
+            self.set_headline("SET REGION (RX)");
+            self.set_last_msg("RX-ONLY: set @KS region");
+            self.flush_display(now);
+            return;
+        }
         if self.queue_beacon(now) {
             self.set_headline("BEACON TX");
             self.set_last_msg("Signed Ed25519 beacon queued");
@@ -2186,13 +2244,23 @@ impl<
             self.flush_display(now);
             return;
         }
+        if self.is_tx_blocked_region_unset() {
+            self.set_headline("SET REGION (RX)");
+            self.set_last_msg("RX-ONLY: set @KS region");
+            self.flush_display(now);
+            return;
+        }
         let mut cbor = [0u8; 160];
         if let Ok(cbor_len) = encode_text_cbor(1, trimmed, &mut cbor) {
             let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-            match self
-                .node
-                .send_group(0, cbor.get(..cbor_len).unwrap_or(&[]), 3, false, &mut frame)
-            {
+            match self.node.send_group_via(
+                0,
+                cbor.get(..cbor_len).unwrap_or(&[]),
+                3,
+                false,
+                self.ble_only,
+                &mut frame,
+            ) {
                 Ok(n) => {
                     if let Some(f) = frame.get(..n) {
                         if self.enqueue_tx(f, now, "GROUP_TX") {
@@ -2534,6 +2602,12 @@ impl<
     /// Initiate a `Noise_IK` handshake to the currently selected peer (if any).
     pub fn initiate_selected_dm(&mut self) {
         let now = self.clock.now_ms();
+        if self.is_tx_blocked_region_unset() {
+            self.set_headline("SET REGION (RX)");
+            self.set_last_msg("RX-ONLY: set @KS region");
+            self.flush_display(now);
+            return;
+        }
         if let Some(peer_id) = self.selected_peer {
             let _ = self.initiate_dm_to(peer_id, now);
             self.flush_display(now);
@@ -2548,6 +2622,12 @@ impl<
         match self.selected_peer {
             None => self.send_group_text(trimmed),
             Some(peer_id) => {
+                if self.is_tx_blocked_region_unset() {
+                    self.set_headline("SET REGION (RX)");
+                    self.set_last_msg("RX-ONLY: set @KS region");
+                    self.flush_display(now);
+                    return;
+                }
                 if !self.node.has_dm_session(&peer_id) {
                     if self.initiate_dm_to(peer_id, now) {
                         self.set_headline("DM HANDSHAKE TX");
@@ -2635,6 +2715,12 @@ impl<
         match self.selected_peer {
             None => self.send_group_text(group_ping),
             Some(peer_id) => {
+                if self.is_tx_blocked_region_unset() {
+                    self.set_headline("SET REGION (RX)");
+                    self.set_last_msg("RX-ONLY: set @KS region");
+                    self.flush_display(now);
+                    return;
+                }
                 if self.node.has_dm_session(&peer_id) {
                     let _ = self.send_dm_to(peer_id, dm_ping, now);
                     self.flush_display(now);
@@ -2683,8 +2769,11 @@ impl<
         // Boot burst: #0 at `hop_start=3` (+1.5s, multi-hop join discovery), #1 at `hop_start=0`
         // (+20s, 1-hop neighbor refresh for KA-36). Steady state: 10-minute randomized `hop_start=0`
         // with one low-rate `hop_start=3` discovery heal every 3rd period (~30 min, <0.02% duty).
+        // Fail-closed receive-only gate (`RFC-0004 §4`): LoRa boards suppress all automatic beacons
+        // (leaving `boot_beacons_sent = 0`) until an explicit region is selected and persisted.
         if self.fault_mode.is_none()
-            && (self.radio_ready || (self.ble_only && self.piconet.connected_count() > 0))
+            && ((self.radio_ready && self.region_configured)
+                || (self.ble_only && self.piconet.connected_count() > 0))
             && now >= self.next_beacon_ms
         {
             let mut rbytes = [0u8; 4];
@@ -2749,25 +2838,50 @@ impl<
             }
         }
 
-        // 2. Poll due reliable DM retries & exhaustions across BOTH LoRa and BLE-only boards (`KA-06`, `KC-04`)
-        if (self.radio_ready || self.ble_only) && self.fault_mode.is_none() {
+        // 2. Poll due reliable DM retries & exhaustions across LoRa, BLE-only, and hybrid BLE links
+        // (`KA-06`, `KC-04`). Entries tagged `via_ble == true` NEVER fall back or leak onto LoRa RF!
+        if self.fault_mode.is_none()
+            && ((self.radio_ready && self.region_configured)
+                || self.ble_only
+                || self.piconet.connected_count() > 0)
+        {
             // KC-04: Record a delivery failure ONCE per genuinely exhausted DM (strictly after
             // attempt #3's ACK wait window has expired with no ACK), never on retry emission.
-            while let Some(peer_id) = self.node.poll_reliable_dm_exhausted(now) {
+            while let Some((peer_id, via_ble)) =
+                self.node.poll_reliable_dm_exhausted_with_transport(now)
+            {
+                // On a hybrid board (LoRa + BLE), a reactive BLE-tagged DM exhausting MUST NOT
+                // leak onto LoRa and MUST NOT count toward KC-04 teardown of a working LoRa DM session.
+                if via_ble && !self.ble_only {
+                    continue;
+                }
                 if self.node.note_dm_delivery_failure(&peer_id) {
                     self.node.remove_dm_session(&peer_id);
-                    let _ = self.initiate_dm_to(peer_id, now.saturating_add(1_200));
+                    if via_ble || self.ble_only {
+                        if self.piconet.connected_count() > 0 {
+                            let _ =
+                                self.initiate_dm_to_via(peer_id, now.saturating_add(1_200), true);
+                        }
+                    } else if self.region_configured {
+                        let _ = self.initiate_dm_to_via(peer_id, now.saturating_add(1_200), false);
+                    }
                 }
             }
             let mut retry_buf = [0u8; LORA_MAX_FRAME_LEN];
             if let Some(retry) = self.node.poll_reliable_dm_retry(now, &mut retry_buf) {
                 if let Some(rf) = retry_buf.get(..retry.frame_len) {
-                    let tag = if retry.is_fallback_flood {
-                        "DM_FLOOD_RETRY"
-                    } else {
-                        "DM_RETRY"
-                    };
-                    let _ = self.enqueue_tx(rf, now, tag);
+                    if retry.via_ble || self.ble_only {
+                        if self.piconet.connected_count() > 0 {
+                            let _ = self.enqueue_ble_tx(rf, "BLE_DM_RETRY");
+                        }
+                    } else if self.radio_ready && self.region_configured {
+                        let tag = if retry.is_fallback_flood {
+                            "DM_FLOOD_RETRY"
+                        } else {
+                            "DM_RETRY"
+                        };
+                        let _ = self.enqueue_tx(rf, now, tag);
+                    }
                 }
             }
         }
@@ -2936,6 +3050,8 @@ impl<
                 self.node.clear_all_sessions();
                 self.gateway_peers = [None; 4];
                 self.storage_ok = false;
+                self.region_configured = false;
+                self.node.set_lora_tx_enabled(false);
                 self.fault_mode = Some("FACTORY RESET");
                 self.set_headline("FACTORY RESET DONE");
                 self.set_last_msg("Reboot to reprovision");
@@ -2979,7 +3095,11 @@ impl<
     }
 
     fn enqueue_tx(&mut self, frame: &[u8], send_at_ms: u64, tag: &'static str) -> bool {
-        if self.fault_mode.is_some() || frame.is_empty() || frame.len() > LORA_MAX_FRAME_LEN {
+        if self.fault_mode.is_some()
+            || self.is_tx_blocked_region_unset()
+            || frame.is_empty()
+            || frame.len() > LORA_MAX_FRAME_LEN
+        {
             return false;
         }
         let is_local = tag != "RELAY" && tag != "RELAY_LOCAL";
@@ -3049,7 +3169,9 @@ impl<
     }
 
     fn drain_tx_queue(&mut self, now: u64) {
-        if self.fault_mode.is_some() || (!self.radio_ready && !self.ble_only) {
+        if self.fault_mode.is_some()
+            || (!self.ble_only && (!self.radio_ready || !self.region_configured))
+        {
             return;
         }
         let mut ready_idx = None;
@@ -3182,6 +3304,9 @@ impl<
     pub fn trigger_factory_reset_recovery(&mut self) -> bool {
         let ok = self.storage.factory_reset().is_ok();
         if ok {
+            self.storage_ok = false;
+            self.region_configured = false;
+            self.node.set_lora_tx_enabled(false);
             self.set_headline("KENC ERASED - REBOOT");
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
@@ -3288,13 +3413,145 @@ impl<
         self.flash_wear_profile = profile;
     }
 
+    /// Return `true` once an explicit regulatory region profile has been selected & persisted
+    /// (or configured for the current session on ephemeral storage).
+    #[must_use]
+    pub const fn is_region_configured(&self) -> bool {
+        self.region_configured
+    }
+
+    /// Return `true` when LoRa RF transmission is permitted (no boot fault, radio configured,
+    /// and an explicit regulatory region profile is active).
+    #[must_use]
+    pub const fn is_rf_tx_permitted(&self) -> bool {
+        self.fault_mode.is_none() && self.radio_ready && self.region_configured
+    }
+
+    #[inline]
+    const fn is_tx_blocked_region_unset(&self) -> bool {
+        self.fault_mode.is_none() && !self.ble_only && !self.region_configured
+    }
+
+    #[inline]
+    const fn reported_region_code(&self, unset_label: &'static str) -> &'static str {
+        if self.fault_mode.is_some() {
+            "FAULT"
+        } else if self.ble_only {
+            "BLE-ONLY"
+        } else if !self.region_configured {
+            unset_label
+        } else {
+            self.region.code
+        }
+    }
+
+    /// Apply and persist an explicit regulatory region profile (`KC-12`, `KA-40`, `KC-62`,
+    /// `KC-64`, `RFC-0004 §4`), transitioning a fresh Receive-Only board to TX-enabled operation.
+    fn set_region_profile(&mut self, prof: RegionProfile, now: u64) -> Result<(), &'static str> {
+        if self.fault_mode.is_some() {
+            return Err("fault_mode");
+        }
+        // Idempotent no-op when the requested region is already active on a healthy radio (`KC-53`):
+        // avoids unnecessary flash erases and radio resets on repeated `region <same>`.
+        if self.region_configured
+            && self.region.id == prof.id
+            && (self.ble_only || self.radio_ready)
+        {
+            return Ok(());
+        }
+        let mut new_cfg = self.lora_cfg;
+        new_cfg.frequency_hz = prof.frequency_hz;
+        new_cfg.bandwidth_khz = prof.bandwidth_khz;
+        new_cfg.spreading_factor = prof.spreading_factor;
+        new_cfg.coding_rate_denom = prof.coding_rate_denom;
+        // Addendum 1 §1.3 / KA-55: Never apply a regulatory TX power cap; operating TX power is
+        // the operator's responsibility (hardware PA drive protection is enforced separately in
+        // `set_tx_power_dbm`).
+        // KC-64: ALWAYS attempt `radio.configure` on LoRa boards (even if `radio_ready` was
+        // previously `false`) so recovery actually touches the hardware!
+        let radio_ok = self.ble_only || self.radio.configure(&new_cfg).is_ok();
+        if !radio_ok {
+            self.radio_ready = false;
+            self.display_dirty = true;
+            return Err("radio_reconfigure_failed");
+        }
+        // KC-62: Persist region BEFORE flipping `region_configured = true` or reporting `ok`!
+        // If persistence fails on a persistent store, roll back radio & return error.
+        let persist_ok = !self.storage_ok
+            || self
+                .storage
+                .write(REGION_STORAGE_KEY, &[region_id_to_u8(prof.id)])
+                .is_ok();
+        if !persist_ok {
+            if !self.ble_only && self.radio.configure(&self.lora_cfg).is_err() {
+                self.radio_ready = false;
+                self.display_dirty = true;
+            }
+            return Err("region_persist_failed");
+        }
+        let was_unconfigured = !self.region_configured;
+        self.lora_cfg = new_cfg;
+        self.region = prof;
+        self.region_configured = true;
+        if !self.ble_only {
+            self.radio_ready = true;
+        }
+        self.node.set_lora_airtime_params(LoRaAirtimeParams {
+            sf: new_cfg.spreading_factor,
+            bw_khz: new_cfg.bandwidth_khz,
+            cr_denom: new_cfg.coding_rate_denom,
+            preamble_syms: new_cfg.preamble_syms,
+        });
+        self.node.set_duty_cycle_limit(if self.ble_only {
+            1000
+        } else {
+            prof.max_hourly_duty_permille
+        });
+        self.node.set_lora_tx_enabled(!self.ble_only);
+        if was_unconfigured && !self.ble_only {
+            if self.boot_beacons_sent == 0 {
+                let nid = *self.node.identity().node_id();
+                let boot_jitter = u64::from(nid[0] ^ nid[7]) * 12;
+                self.next_beacon_ms = now.saturating_add(1_500 + boot_jitter);
+            }
+            self.set_headline("REGION SET");
+            let mut m = FixedStr::<32>::new();
+            let _ = write!(
+                m,
+                "{} {}.{:03}MHz",
+                prof.code,
+                prof.frequency_hz / 1_000_000,
+                (prof.frequency_hz % 1_000_000) / 1_000
+            );
+            self.set_last_msg(m.as_str());
+        }
+        self.display_dirty = true;
+        let _ = writeln!(
+            ConsoleWriter(&mut self.console),
+            "[KESTREL REGION] region={} tx_ok={} freq={} bw={} sf={}",
+            prof.code,
+            !self.ble_only,
+            prof.frequency_hz,
+            prof.bandwidth_khz,
+            prof.spreading_factor
+        );
+        Ok(())
+    }
+
     /// Suppresses the missing-SX1262 LED fault blink and routes `group`/`beacon`/`dm` commands
     /// directly onto connected BLE piconet links.
     pub fn set_ble_only_mode(&mut self) {
         self.ble_only = true;
         self.silicon_ver = *b"BLE5.0";
-        self.set_headline("BLE 5.0 DONGLE");
-        self.set_last_msg("KS-BLE-1 Piconet");
+        self.radio_ready = false;
+        self.node.set_lora_tx_enabled(false);
+        if self.fault_mode.is_none() {
+            // BLE-only boards have no LoRa RF transmitter; restore non-LoRa node TX budget.
+            self.node.set_duty_cycle_limit(1000);
+            self.set_headline("BLE 5.0 DONGLE");
+            self.set_last_msg("KS-BLE-1 Piconet");
+        }
+        self.display_dirty = true;
     }
 
     /// Board RF power geometry (external PA gain, hardware max drive, startup drive, `KA-55`).
@@ -4143,7 +4400,7 @@ impl<
             if let Some(af) = ack_out.get(..report.ack_len) {
                 if via_ble {
                     let _ = self.enqueue_ble_tx(af, "BLE_ACK");
-                } else {
+                } else if !self.is_tx_blocked_region_unset() {
                     // KA-07: Schedule ACK_RECEIPT inside the quiet post-RX gap (80..140 ms),
                     // strictly outside the Client CSMA relay window (>= 750 ms).
                     let mut rb = [0u8; 2];
@@ -4157,7 +4414,7 @@ impl<
             }
         }
 
-        if !via_ble && report.relay_len > 0 {
+        if !via_ble && !self.is_tx_blocked_region_unset() && report.relay_len > 0 {
             // KA-07 / KC-50 / KC-51: Role-tiered, SNR-weighted CSMA relay delay with healthy
             // low-SNR sibling spread (`60 ms/slot` at -20 dB on Bench -> 480 ms across 8 siblings)
             // and bounded upper tails so 3-hop Client and RouterFill links stay strictly inside
@@ -4388,6 +4645,14 @@ impl<
         let msg = body.get(1..).unwrap_or(&[]);
 
         if stage == HS_STAGE_MSG1 {
+            if !via_ble && self.is_tx_blocked_region_unset() {
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL RX_ONLY] ignored_dm_hs_msg1 peer={} reason=region_unset",
+                    src_str
+                );
+                return;
+            }
             // RFC-0003 §3.1: enforce handshake X25519 DoS rate limiter.
             if !self.node.allow_handshake(hdr.src_id, now) {
                 let _ = writeln!(
@@ -4653,16 +4918,17 @@ impl<
     }
 
     fn queue_beacon_hops(&mut self, now: u64, hop_start: u8) -> bool {
-        if self.fault_mode.is_some() {
+        if self.fault_mode.is_some() || self.is_tx_blocked_region_unset() {
             return false;
         }
         let mut meta = [0u8; 48];
         let meta_len = encode_text_cbor(0, self.board_name, &mut meta).unwrap_or(0);
         let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-        match self.node.send_beacon(
+        match self.node.send_beacon_via(
             meta.get(..meta_len).unwrap_or(&[]),
             hop_start,
             false,
+            self.ble_only,
             &mut frame,
         ) {
             Ok(n) => {
@@ -4769,9 +5035,10 @@ impl<
                             + self.node.keystore().observed_iter().count();
                         let sc = self.node.security_counters();
                         let out_s = format_tenths_dbm(self.output_power_tenths_dbm());
+                        let reg_s = self.reported_region_code("UNSET");
                         let _ = write!(
                             reply_buf,
-                            "board={} build={} flav={} feats={} id={} ep={} kenc={} fault={} radio_ok={} peers={} rts={} role={} drive={} out={} tx={} rx={} rly={} sec_auth={} sec_rpl={} sec_kc={}",
+                            "board={} build={} flav={} feats={} id={} ep={} kenc={} fault={} radio_ok={} region={} tx_ok={} peers={} rts={} role={} drive={} out={} tx={} rx={} rly={} sec_auth={} sec_rpl={} sec_kc={}",
                             self.board_name,
                             BUILD_COMMIT,
                             BUILD_FLAVOUR,
@@ -4781,6 +5048,8 @@ impl<
                             self.storage_ok,
                             self.fault_mode.unwrap_or("none"),
                             self.radio_ready,
+                            reg_s,
+                            self.is_rf_tx_permitted(),
                             peers,
                             self.node.active_route_count(now),
                             role_name(self.node.role()),
@@ -5000,18 +5269,28 @@ impl<
                             } else {
                                 0
                             };
-                            let _ = write!(
-                                reply_buf,
-                                "ok revoked grp={} peer={} rotated={} skd_sent={} saved={}",
-                                g_idx, peer_s, rotated, dist_cnt, saved
-                            );
+                            if self.is_tx_blocked_region_unset() {
+                                let _ = write!(
+                                    reply_buf,
+                                    "ok revoked grp={} peer={} rotated={} skd_sent={} saved={} dist=deferred_rx_only",
+                                    g_idx, peer_s, rotated, dist_cnt, saved
+                                );
+                            } else {
+                                let _ = write!(
+                                    reply_buf,
+                                    "ok revoked grp={} peer={} rotated={} skd_sent={} saved={}",
+                                    g_idx, peer_s, rotated, dist_cnt, saved
+                                );
+                            }
                         } else {
                             let _ = write!(reply_buf, "err usage_group_revoke_idx_16hex");
                         }
                     }
                     "skd" => {
-                        if let Some(pid) = parse_hex_8(arg) {
-                            let cnt = self.distribute_shared_group_keys(pid, now, false);
+                        if self.is_tx_blocked_region_unset() {
+                            let _ = write!(reply_buf, "err region_unset_rx_only");
+                        } else if let Some(pid) = parse_hex_8(arg) {
+                            let cnt = self.distribute_shared_group_keys(pid, now, self.ble_only);
                             let _ = write!(reply_buf, "ok skd_queued peer={} count={}", arg, cnt);
                         } else {
                             let _ = write!(reply_buf, "err usage_skd_16hex");
@@ -5029,17 +5308,27 @@ impl<
                                 false
                             };
                             let cnt = self.redistribute_group_key_to_members(0, now);
-                            let _ = write!(
-                                reply_buf,
-                                "ok rekeyed grp=0 skd_sent={} saved={}",
-                                cnt, saved
-                            );
+                            if self.is_tx_blocked_region_unset() {
+                                let _ = write!(
+                                    reply_buf,
+                                    "ok rekeyed grp=0 skd_sent={} saved={} dist=deferred_rx_only",
+                                    cnt, saved
+                                );
+                            } else {
+                                let _ = write!(
+                                    reply_buf,
+                                    "ok rekeyed grp=0 skd_sent={} saved={}",
+                                    cnt, saved
+                                );
+                            }
                         } else {
                             let _ = write!(reply_buf, "err rekey_failed");
                         }
                     }
                     "re_pair" => {
-                        if let Some(pid) = parse_hex_8(arg) {
+                        if self.is_tx_blocked_region_unset() {
+                            let _ = write!(reply_buf, "err region_unset_rx_only");
+                        } else if let Some(pid) = parse_hex_8(arg) {
                             self.node.remove_dm_session(&pid);
                             if self.initiate_dm_to(pid, now) {
                                 let _ = write!(reply_buf, "ok re_pair_queued peer={}", arg);
@@ -5125,7 +5414,9 @@ impl<
                         );
                     }
                     "beacon" => {
-                        if self.queue_beacon(now) {
+                        if self.is_tx_blocked_region_unset() {
+                            let _ = write!(reply_buf, "err region_unset_rx_only");
+                        } else if self.queue_beacon(now) {
                             let _ = write!(reply_buf, "ok beacon_queued");
                         } else {
                             let _ = write!(reply_buf, "err beacon_refused");
@@ -5205,7 +5496,9 @@ impl<
                         }
                     }
                     "dm_init" => {
-                        if let Some(pid) = parse_hex_8(arg) {
+                        if self.is_tx_blocked_region_unset() {
+                            let _ = write!(reply_buf, "err region_unset_rx_only");
+                        } else if let Some(pid) = parse_hex_8(arg) {
                             if self.initiate_dm_to(pid, now) {
                                 let _ = write!(reply_buf, "ok dm_hs_queued peer={}", arg);
                             } else {
@@ -5216,85 +5509,58 @@ impl<
                         }
                     }
                     "dm" => {
-                        let (peer_hex, msg) = split_first_word(arg);
-                        if let Some(pid) = parse_hex_8(peer_hex) {
-                            if !msg.is_empty() && self.send_dm_to(pid, msg, now) {
-                                let _ = write!(reply_buf, "ok dm_queued to={}", peer_hex);
-                            } else {
-                                let _ = write!(reply_buf, "err dm_tx_failed");
-                            }
+                        if self.is_tx_blocked_region_unset() {
+                            let _ = write!(reply_buf, "err region_unset_rx_only");
                         } else {
-                            let _ = write!(reply_buf, "err usage_dm_16hex_text");
+                            let (peer_hex, msg) = split_first_word(arg);
+                            if let Some(pid) = parse_hex_8(peer_hex) {
+                                if !msg.is_empty() && self.send_dm_to(pid, msg, now) {
+                                    let _ = write!(reply_buf, "ok dm_queued to={}", peer_hex);
+                                } else {
+                                    let _ = write!(reply_buf, "err dm_tx_failed");
+                                }
+                            } else {
+                                let _ = write!(reply_buf, "err usage_dm_16hex_text");
+                            }
                         }
                     }
                     "group" if !arg.is_empty() => {
-                        let mut cbor = [0u8; 160];
-                        if let Ok(cbor_len) = encode_text_cbor(1, arg, &mut cbor) {
-                            let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-                            if let Ok(n) = self.node.send_group(
-                                0,
-                                cbor.get(..cbor_len).unwrap_or(&[]),
-                                3,
-                                false,
-                                &mut frame,
-                            ) {
-                                if let Some(f) = frame.get(..n) {
-                                    self.enqueue_tx(f, now, "GROUP_TX");
-                                    self.set_headline("GROUP TX");
-                                    self.set_last_msg(arg);
-                                    self.push_chat(*b"TX  ", *b"SELF", arg);
-                                    let _ = write!(reply_buf, "ok group_queued len={}", n);
+                        if self.fault_mode.is_some() {
+                            let _ = write!(reply_buf, "err fault_mode");
+                        } else if self.is_tx_blocked_region_unset() {
+                            let _ = write!(reply_buf, "err region_unset_rx_only");
+                        } else {
+                            let mut cbor = [0u8; 160];
+                            if let Ok(cbor_len) = encode_text_cbor(1, arg, &mut cbor) {
+                                let mut frame = [0u8; LORA_MAX_FRAME_LEN];
+                                if let Ok(n) = self.node.send_group_via(
+                                    0,
+                                    cbor.get(..cbor_len).unwrap_or(&[]),
+                                    3,
+                                    false,
+                                    self.ble_only,
+                                    &mut frame,
+                                ) {
+                                    if let Some(f) = frame.get(..n) {
+                                        if self.enqueue_tx(f, now, "GROUP_TX") {
+                                            self.set_headline("GROUP TX");
+                                            self.set_last_msg(arg);
+                                            self.push_chat(*b"TX  ", *b"SELF", arg);
+                                            let _ = write!(reply_buf, "ok group_queued len={}", n);
+                                        } else {
+                                            let _ = write!(reply_buf, "err tx_queue_full");
+                                        }
+                                    }
+                                } else {
+                                    let _ = write!(reply_buf, "err group_tx_failed");
                                 }
-                            } else {
-                                let _ = write!(reply_buf, "err group_tx_failed");
                             }
                         }
                     }
                     "region" => {
-                        if self.fault_mode.is_some() {
-                            let _ = write!(reply_buf, "err fault_mode");
-                        } else if let Some(prof) = RegionProfile::from_name(arg) {
-                            let mut new_cfg = self.lora_cfg;
-                            new_cfg.frequency_hz = prof.frequency_hz;
-                            new_cfg.bandwidth_khz = prof.bandwidth_khz;
-                            new_cfg.spreading_factor = prof.spreading_factor;
-                            new_cfg.coding_rate_denom = prof.coding_rate_denom;
-                            // Addendum 1 §1.3 / KA-55: Never apply a regulatory TX power cap;
-                            // operating TX power is the operator's responsibility (hardware PA
-                            // drive protection is enforced separately in `set_tx_power_dbm`).
-                            // KC-64: ALWAYS attempt `radio.configure` on LoRa boards (even if
-                            // `radio_ready` was previously `false`) so recovery actually touches
-                            // the hardware!
-                            let radio_ok = self.ble_only || self.radio.configure(&new_cfg).is_ok();
-                            if radio_ok {
-                                // KC-62: Persist region BEFORE reporting `ok`! If persistence
-                                // fails on a persistent store, roll back radio & return error.
-                                let persist_ok = !self.storage_ok
-                                    || self
-                                        .storage
-                                        .write(REGION_STORAGE_KEY, &[region_id_to_u8(prof.id)])
-                                        .is_ok();
-                                if !persist_ok {
-                                    if !self.ble_only && self.radio.configure(&self.lora_cfg).is_err() {
-                                        self.radio_ready = false;
-                                        self.display_dirty = true;
-                                    }
-                                    let _ = write!(reply_buf, "err region_persist_failed");
-                                } else {
-                                    self.lora_cfg = new_cfg;
-                                    self.region = prof;
-                                    if !self.ble_only {
-                                        self.radio_ready = true;
-                                    }
-                                    self.node.set_lora_airtime_params(LoRaAirtimeParams {
-                                        sf: new_cfg.spreading_factor,
-                                        bw_khz: new_cfg.bandwidth_khz,
-                                        cr_denom: new_cfg.coding_rate_denom,
-                                        preamble_syms: new_cfg.preamble_syms,
-                                    });
-                                    self.node
-                                        .set_duty_cycle_limit(prof.max_hourly_duty_permille);
-                                    self.display_dirty = true;
+                        if let Some(prof) = RegionProfile::from_name(arg) {
+                            match self.set_region_profile(prof, now) {
+                                Ok(()) => {
                                     let _ = write!(
                                         reply_buf,
                                         "ok region={} freq={} bw={} sf={} duty_pm={} dwell_ms={}",
@@ -5306,10 +5572,9 @@ impl<
                                         prof.max_dwell_ms
                                     );
                                 }
-                            } else {
-                                self.radio_ready = false;
-                                self.display_dirty = true;
-                                let _ = write!(reply_buf, "err radio_reconfigure_failed");
+                                Err(reason) => {
+                                    let _ = write!(reply_buf, "err {}", reason);
+                                }
                             }
                         } else {
                             let _ = write!(
@@ -5423,7 +5688,7 @@ impl<
                 );
                 let _ = writeln!(
                     w,
-                    "[KESTREL HELP] ui:   page <0..4> | theme <dark|light|toggle> | filter <all|ks|ext|ble> | loc <lat> <lon> [utc] | time <utc> | tz <auto|min> | role | txpwr | rx_watchdog | json_state | fb_snap"
+                    "[KESTREL HELP] ui:   page <0..4> | theme <dark|light|toggle> | filter <all|ks|ext|ble> | loc <lat> <lon> [utc] | time <utc> | tz <auto|min> | region <id> | role | txpwr | rx_watchdog | json_state | fb_snap"
                 );
             }
             "info" => {
@@ -5439,7 +5704,58 @@ impl<
                 );
             }
             "beacon" => {
+                if self.is_tx_blocked_region_unset() {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] region_unset_rx_only (run 'region <us915|eu868|eu868_1|au915|bench>')"
+                    );
+                    return;
+                }
                 self.queue_beacon(now);
+            }
+            "region" => {
+                if rest.is_empty() {
+                    let reg_s = self.reported_region_code("UNSET(RX-ONLY)");
+                    let tx_ok = self.is_rf_tx_permitted();
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL REGION] region={} tx_ok={} freq={} bw={} sf={}",
+                        reg_s,
+                        tx_ok,
+                        self.lora_cfg.frequency_hz,
+                        self.lora_cfg.bandwidth_khz as u32,
+                        self.lora_cfg.spreading_factor
+                    );
+                } else if let Some(prof) = RegionProfile::from_name(rest) {
+                    match self.set_region_profile(prof, now) {
+                        Ok(()) => {
+                            let tx_ok = self.is_rf_tx_permitted();
+                            let _ = writeln!(
+                                ConsoleWriter(&mut self.console),
+                                "[KESTREL REGION] region={} tx_ok={} freq={} bw={} sf={} duty_pm={} dwell_ms={}",
+                                prof.code,
+                                tx_ok,
+                                prof.frequency_hz,
+                                prof.bandwidth_khz as u32,
+                                prof.spreading_factor,
+                                prof.max_hourly_duty_permille,
+                                prof.max_dwell_ms
+                            );
+                        }
+                        Err(reason) => {
+                            let _ = writeln!(
+                                ConsoleWriter(&mut self.console),
+                                "[KESTREL ERR] region={}",
+                                reason
+                            );
+                        }
+                    }
+                } else {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] usage: region <us915|eu868|eu868_1|au915|bench>"
+                    );
+                }
             }
             "role" => {
                 let new_role = match rest {
@@ -5489,6 +5805,8 @@ impl<
             "factory_reset" => {
                 let ok = self.storage.factory_reset().is_ok();
                 self.storage_ok = false;
+                self.region_configured = false;
+                self.node.set_lora_tx_enabled(false);
                 self.set_headline("FACTORY RESET");
                 self.set_last_msg("Reboot to re-provision");
                 let _ = writeln!(
@@ -5522,6 +5840,13 @@ impl<
                 }
             }
             "dm_init" => {
+                if self.is_tx_blocked_region_unset() {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
+                    );
+                    return;
+                }
                 let Some(peer_id) = parse_hex_8(rest) else {
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
@@ -5537,6 +5862,13 @@ impl<
                 }
             }
             "dm" => {
+                if self.is_tx_blocked_region_unset() {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
+                    );
+                    return;
+                }
                 let (peer_hex, msg) = split_first_word(rest);
                 let Some(peer_id) = parse_hex_8(peer_hex) else {
                     let _ = writeln!(
@@ -5553,6 +5885,13 @@ impl<
                 }
             }
             "skd" => {
+                if self.is_tx_blocked_region_unset() {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
+                    );
+                    return;
+                }
                 let Some(peer_id) = parse_hex_8(rest) else {
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
@@ -5561,10 +5900,16 @@ impl<
                     return;
                 };
                 let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-                match self
-                    .node
-                    .build_sender_key_dist_dm(0, peer_id, 3, true, false, now, &mut frame)
-                {
+                match self.node.build_sender_key_dist_dm_via(
+                    0,
+                    peer_id,
+                    3,
+                    true,
+                    false,
+                    now,
+                    self.ble_only,
+                    &mut frame,
+                ) {
                     Ok(n) => {
                         if let Some(f) = frame.get(..n) {
                             self.enqueue_tx(f, now, "SKD_DM");
@@ -5594,10 +5939,16 @@ impl<
                     };
                     self.set_headline("GROUP KEY ROTATED");
                     self.set_last_msg("Run skd <peer> to distribute");
+                    let suffix = if self.is_tx_blocked_region_unset() {
+                        " dist=deferred_rx_only"
+                    } else {
+                        ""
+                    };
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
-                        "[KESTREL REKEY] grp=0 rotated=true groups_saved={} (send 'skd <peer16hex>' over DM to distribute)",
-                        saved
+                        "[KESTREL REKEY] grp=0 rotated=true groups_saved={}{} (send 'skd <peer16hex>' over DM to distribute)",
+                        saved,
+                        suffix
                     );
                 }
             }
@@ -5610,6 +5961,13 @@ impl<
                 );
             }
             "link_probe" => {
+                if self.is_tx_blocked_region_unset() {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
+                    );
+                    return;
+                }
                 let mut frame = [0u8; LORA_MAX_FRAME_LEN];
                 if let Ok(n) = self.node.send_link_probe(&mut frame) {
                     if let Some(f) = frame.get(..n) {
@@ -5771,16 +6129,24 @@ impl<
                 );
             }
             "group_bridge" => {
+                if self.is_tx_blocked_region_unset() {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
+                    );
+                    return;
+                }
                 let mut cbor = [0u8; 128];
                 let Ok(cbor_len) = encode_text_cbor(1, rest, &mut cbor) else {
                     return;
                 };
                 let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-                match self.node.send_group(
+                match self.node.send_group_via(
                     0,
                     cbor.get(..cbor_len).unwrap_or(&[]),
                     3,
                     true, // immutable ok_to_bridge = true consent!
+                    self.ble_only,
                     &mut frame,
                 ) {
                     Ok(n) => {
@@ -5853,16 +6219,24 @@ impl<
                     .dump_diagnostics(true, &mut |s| console.write_str(s));
             }
             "group" => {
+                if self.is_tx_blocked_region_unset() {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
+                    );
+                    return;
+                }
                 let mut cbor = [0u8; 128];
                 let Ok(cbor_len) = encode_text_cbor(1, rest, &mut cbor) else {
                     return;
                 };
                 let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-                match self.node.send_group(
+                match self.node.send_group_via(
                     0,
                     cbor.get(..cbor_len).unwrap_or(&[]),
                     3,
                     false,
+                    self.ble_only,
                     &mut frame,
                 ) {
                     Ok(n) => {
@@ -6140,6 +6514,13 @@ impl<
                 );
             }
             "dm_bridge" => {
+                if self.is_tx_blocked_region_unset() {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
+                    );
+                    return;
+                }
                 let (peer_hex, msg) = split_first_word(rest);
                 let Some(peer_id) = parse_hex_8(peer_hex) else {
                     let _ = writeln!(
@@ -6196,13 +6577,19 @@ impl<
 
     #[cfg(feature = "debug-plaintext-cli")]
     fn cmd_ble_beacon(&mut self) {
+        if self.fault_mode.is_some() {
+            return;
+        }
         let mut meta = [0u8; 48];
         let meta_len = encode_text_cbor(0, self.board_name, &mut meta).unwrap_or(0);
         let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-        if let Ok(n) =
-            self.node
-                .send_beacon(meta.get(..meta_len).unwrap_or(&[]), 1, false, &mut frame)
-        {
+        if let Ok(n) = self.node.send_beacon_via(
+            meta.get(..meta_len).unwrap_or(&[]),
+            1,
+            false,
+            true,
+            &mut frame,
+        ) {
             if let Some(f) = frame.get(..n) {
                 let _ = self.enqueue_ble_tx(f, "BLE_BEACON");
             }
@@ -6211,15 +6598,22 @@ impl<
 
     #[cfg(feature = "debug-plaintext-cli")]
     fn cmd_ble_group(&mut self, msg: &str) {
+        if self.fault_mode.is_some() {
+            return;
+        }
         let mut cbor = [0u8; 128];
         let Ok(cbor_len) = encode_text_cbor(1, msg, &mut cbor) else {
             return;
         };
         let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-        match self
-            .node
-            .send_group(0, cbor.get(..cbor_len).unwrap_or(&[]), 1, false, &mut frame)
-        {
+        match self.node.send_group_via(
+            0,
+            cbor.get(..cbor_len).unwrap_or(&[]),
+            1,
+            false,
+            true,
+            &mut frame,
+        ) {
             Ok(n) => {
                 if let Some(f) = frame.get(..n) {
                     let _ = self.enqueue_ble_tx(f, "BLE_GROUP");
@@ -6251,6 +6645,9 @@ impl<
 
     #[cfg(feature = "debug-plaintext-cli")]
     fn cmd_ble_pair(&mut self, rest: &str, now: u64) {
+        if self.fault_mode.is_some() {
+            return;
+        }
         let Some(peer_id) = self.resolve_ble_peer(rest) else {
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
@@ -6334,6 +6731,9 @@ impl<
 
     #[cfg(feature = "debug-plaintext-cli")]
     fn cmd_ble_dm(&mut self, rest: &str, now: u64) {
+        if self.fault_mode.is_some() {
+            return;
+        }
         let Some(peer_id) = self.resolve_ble_peer("") else {
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
@@ -6346,7 +6746,7 @@ impl<
             return;
         };
         let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-        let Ok(n) = self.node.send_dm_directed(
+        let Ok(n) = self.node.send_dm_directed_via(
             peer_id,
             cbor.get(..cbor_len).unwrap_or(&[]),
             1,
@@ -6355,6 +6755,7 @@ impl<
             None,
             now,
             false,
+            true,
             &mut frame,
         ) else {
             let _ = writeln!(
@@ -6373,6 +6774,9 @@ impl<
 
     #[cfg(feature = "debug-plaintext-cli")]
     fn cmd_ble_skd(&mut self, rest: &str, now: u64) {
+        if self.fault_mode.is_some() {
+            return;
+        }
         let Some(peer_id) = self.resolve_ble_peer(rest) else {
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
@@ -6383,7 +6787,7 @@ impl<
         let mut frame = [0u8; LORA_MAX_FRAME_LEN];
         match self
             .node
-            .build_sender_key_dist_dm(0, peer_id, 1, true, false, now, &mut frame)
+            .build_sender_key_dist_dm_via(0, peer_id, 1, true, false, now, true, &mut frame)
         {
             Ok(n) => {
                 if let Some(f) = frame.get(..n) {
@@ -6403,6 +6807,9 @@ impl<
 
     #[cfg(feature = "debug-plaintext-cli")]
     fn cmd_ble_gw(&mut self, rest: &str) {
+        if self.fault_mode.is_some() {
+            return;
+        }
         // Syntax: `ble_gw <tag> <tier:1..3> <sender> <text>`
         let (tag_s, r1) = split_first_word(rest);
         let (tier_s, r2) = split_first_word(r1);
@@ -6473,10 +6880,14 @@ impl<
             return;
         };
         let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-        match self
-            .node
-            .send_group(0, cbor.get(..cbor_len).unwrap_or(&[]), 1, false, &mut frame)
-        {
+        match self.node.send_group_via(
+            0,
+            cbor.get(..cbor_len).unwrap_or(&[]),
+            1,
+            false,
+            true,
+            &mut frame,
+        ) {
             Ok(n) => {
                 if let Some(f) = frame.get(..n) {
                     let _ = self.enqueue_ble_tx(f, "BLE_GW_ENV");
@@ -6500,7 +6911,10 @@ impl<
         send_at: u64,
         via_ble: bool,
     ) -> bool {
-        if self.fault_mode.is_some() || !self.node.has_dm_session(&peer_id) {
+        if self.fault_mode.is_some()
+            || (!via_ble && self.is_tx_blocked_region_unset())
+            || !self.node.has_dm_session(&peer_id)
+        {
             return false;
         }
         let authorized = self
@@ -6510,14 +6924,16 @@ impl<
         if !authorized {
             return false;
         }
+        let effective_ble = via_ble || self.ble_only;
         let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-        match self.node.build_sender_key_dist_dm(
+        match self.node.build_sender_key_dist_dm_via(
             group_idx,
             peer_id,
-            if via_ble { 1 } else { 3 },
+            if effective_ble { 1 } else { 3 },
             true,
             false,
             send_at,
+            effective_ble,
             &mut frame,
         ) {
             Ok(n) => {
@@ -6577,7 +6993,7 @@ impl<
                 group_idx,
                 pid,
                 now.saturating_add((sent as u64).saturating_mul(700)),
-                false,
+                self.ble_only,
             ) {
                 sent += 1;
             }
@@ -6586,7 +7002,14 @@ impl<
     }
 
     fn initiate_dm_to(&mut self, peer_id: [u8; 8], now: u64) -> bool {
-        if self.fault_mode.is_some() {
+        self.initiate_dm_to_via(peer_id, now, self.ble_only)
+    }
+
+    fn initiate_dm_to_via(&mut self, peer_id: [u8; 8], now: u64, via_ble: bool) -> bool {
+        if self.fault_mode.is_some()
+            || (!via_ble && self.is_tx_blocked_region_unset())
+            || (via_ble && self.piconet.connected_count() == 0)
+        {
             return false;
         }
         // KC-04: Do not clobber an in-flight handshake to the same peer while waiting for Msg2
@@ -6620,12 +7043,12 @@ impl<
             return false;
         };
         let hdr = FrameHeader {
-            hop_limit: 3,
+            hop_limit: if via_ble { 1 } else { 3 },
             transit_flags: 0,
             next_hop: 0,
             relay_id: 0,
             frame_type: FrameType::DmHandshake,
-            hop_start: 3,
+            hop_start: if via_ble { 1 } else { 3 },
             want_ack: false,
             ok_to_bridge: false,
             is_broadcast: false,
@@ -6662,7 +7085,12 @@ impl<
                 hs,
                 initiated_ms: now,
             });
-            if !self.enqueue_tx(f, now, "DM_HS_MSG1") {
+            if via_ble {
+                if !self.enqueue_ble_tx(f, "BLE_HS_MSG1") {
+                    self.set_headline("BLE QUEUE FULL");
+                    return false;
+                }
+            } else if !self.enqueue_tx(f, now, "DM_HS_MSG1") {
                 self.set_headline("TX QUEUE FULL");
                 return false;
             }
@@ -6687,7 +7115,11 @@ impl<
         ok_to_bridge: bool,
         now: u64,
     ) -> bool {
-        if self.fault_mode.is_some() {
+        let via_ble = self.ble_only;
+        if self.fault_mode.is_some()
+            || (!via_ble && self.is_tx_blocked_region_unset())
+            || (via_ble && self.piconet.connected_count() == 0)
+        {
             return false;
         }
         let mut cbor = [0u8; 160];
@@ -6706,16 +7138,21 @@ impl<
             None
         };
         let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-        let nh_before = self.node.next_hop_for(peer_id, now).unwrap_or(0);
-        let send_res = self.node.send_dm_directed(
+        let nh_before = if via_ble {
+            0
+        } else {
+            self.node.next_hop_for(peer_id, now).unwrap_or(0)
+        };
+        let send_res = self.node.send_dm_directed_via(
             peer_id,
             cbor.get(..cbor_len).unwrap_or(&[]),
-            3,
+            if via_ble { 1 } else { 3 },
             true,
             ok_to_bridge,
             new_dh,
             now,
             false,
+            via_ble,
             &mut frame,
         );
         dh_buf.zeroize();
@@ -6725,7 +7162,12 @@ impl<
         let Some(f) = frame.get(..n) else {
             return false;
         };
-        if !self.enqueue_tx(f, now, "DM_DATA") {
+        if via_ble {
+            if !self.enqueue_ble_tx(f, "BLE_DM_DATA") {
+                self.set_headline("BLE QUEUE FULL");
+                return false;
+            }
+        } else if !self.enqueue_tx(f, now, "DM_DATA") {
             self.set_headline("TX QUEUE FULL");
             return false;
         }
@@ -6907,11 +7349,13 @@ impl<
         let local_dt = self.geotz.local_datetime(now).map(|(dt, _)| dt);
         let coords = self.geotz.coords_e5();
         let tx_out_tenths = self.output_power_tenths_dbm();
+        let reg_str = self.reported_region_code("RX-ONLY");
+        let tx_ok = self.is_rf_tx_permitted();
 
         let mut w = ConsoleWriter(&mut self.console);
         let _ = write!(
             w,
-            "[KESTREL_JSON] {{\"type\":\"state\",\"board\":\"{}\",\"build\":\"{}\",\"flavour\":\"{}\",\"node_id\":\"{}\",\"role\":\"{}\",\"epoch\":{},\"kenc\":{},\"uptime_ms\":{},\"theme\":\"{}\",\"ui_page\":{},\"chat_filter\":\"{}\",\"radio\":{{\"ok\":{},\"silicon\":\"{}\",\"freq_hz\":{},\"sf\":{},\"bw_khz\":{},\"cr\":{},\"sync\":\"0x{:04x}\",\"tx_dbm\":{},\"tx_drive_dbm\":{},\"tx_out_tenths\":{},\"pa_gain_tenths\":{},\"tx_max_drive_dbm\":{},\"tx\":{},\"rx\":{},\"relay\":{},\"crc_err\":{},\"rssi\":{},\"snr10\":{},\"wd_base2\":{},\"wd_inst2\":{},\"wd_floor\":{},\"wd_pre\":{},\"wd_deaf_ms\":{}}},\"geotz\":{{\"has_coords\":{},\"lat_e5\":{},\"lon_e5\":{},\"offset_min\":{},\"utc\":\"{}\",\"dst\":{},\"manual\":{},\"hh\":{},\"mm\":{}}},\"ble\":{{\"connected\":{},\"tx\":{},\"rx\":{},\"peers\":[",
+            "[KESTREL_JSON] {{\"type\":\"state\",\"board\":\"{}\",\"build\":\"{}\",\"flavour\":\"{}\",\"node_id\":\"{}\",\"role\":\"{}\",\"epoch\":{},\"kenc\":{},\"uptime_ms\":{},\"theme\":\"{}\",\"ui_page\":{},\"chat_filter\":\"{}\",\"radio\":{{\"ok\":{},\"region\":\"{}\",\"region_set\":{},\"tx_ok\":{},\"silicon\":\"{}\",\"freq_hz\":{},\"sf\":{},\"bw_khz\":{},\"cr\":{},\"sync\":\"0x{:04x}\",\"tx_dbm\":{},\"tx_drive_dbm\":{},\"tx_out_tenths\":{},\"pa_gain_tenths\":{},\"tx_max_drive_dbm\":{},\"tx\":{},\"rx\":{},\"relay\":{},\"crc_err\":{},\"rssi\":{},\"snr10\":{},\"wd_base2\":{},\"wd_inst2\":{},\"wd_floor\":{},\"wd_pre\":{},\"wd_deaf_ms\":{}}},\"geotz\":{{\"has_coords\":{},\"lat_e5\":{},\"lon_e5\":{},\"offset_min\":{},\"utc\":\"{}\",\"dst\":{},\"manual\":{},\"hh\":{},\"mm\":{}}},\"ble\":{{\"connected\":{},\"tx\":{},\"rx\":{},\"peers\":[",
             self.board_name,
             BUILD_COMMIT,
             BUILD_FLAVOUR,
@@ -6924,6 +7368,9 @@ impl<
             self.ui_page,
             self.chat_filter.as_str(),
             self.radio_ready,
+            reg_str,
+            self.region_configured,
+            tx_ok,
             sil_str,
             self.lora_cfg.frequency_hz,
             self.lora_cfg.spreading_factor,
@@ -7349,12 +7796,19 @@ impl<
 
     #[cfg(feature = "debug-plaintext-cli")]
     fn send_admin_dm_cmd(&mut self, peer_id: [u8; 8], cmd: AdminCommand<'_>, now: u64) {
+        if self.fault_mode.is_some() || self.is_tx_blocked_region_unset() {
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
+            );
+            return;
+        }
         let mut cbor = [0u8; 160];
         let Ok(cbor_len) = encode_admin_command(cmd, &mut cbor) else {
             return;
         };
         let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-        match self.node.send_dm_directed(
+        match self.node.send_dm_directed_via(
             peer_id,
             cbor.get(..cbor_len).unwrap_or(&[]),
             3,
@@ -7363,6 +7817,7 @@ impl<
             None,
             now,
             false,
+            self.ble_only,
             &mut frame,
         ) {
             Ok(n) => {
@@ -7382,12 +7837,15 @@ impl<
     }
 
     fn send_dm_reply_delayed(&mut self, peer_id: [u8; 8], msg: &str, send_at: u64, now: u64) {
+        if self.fault_mode.is_some() || self.is_tx_blocked_region_unset() {
+            return;
+        }
         let mut cbor = [0u8; 160];
         let Ok(cbor_len) = encode_text_cbor(1, msg, &mut cbor) else {
             return;
         };
         let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-        if let Ok(n) = self.node.send_dm_directed(
+        if let Ok(n) = self.node.send_dm_directed_via(
             peer_id,
             cbor.get(..cbor_len).unwrap_or(&[]),
             3,
@@ -7396,6 +7854,7 @@ impl<
             None,
             now,
             false,
+            self.ble_only,
             &mut frame,
         ) {
             if let Some(f) = frame.get(..n) {
@@ -7424,6 +7883,13 @@ impl<
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
                 "[KESTREL BRIDGE_DN] ok=false err=UnauthorizedOrDisabled"
+            );
+            return;
+        }
+        if self.is_tx_blocked_region_unset() {
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL BRIDGE_DN] ok=false err=RegionUnsetRxOnly"
             );
             return;
         }
@@ -7720,3 +8186,6 @@ impl<const N: usize> Write for FixedStr<N> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod audit_backstops;
