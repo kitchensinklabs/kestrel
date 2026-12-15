@@ -2734,7 +2734,7 @@ fn pr6_m8_fxa_late_ack_d1e_u5_u7_and_status_length() {
 
     // --- 6. MC1 + MC2 + MC3: worst-case `@KS status` length (> 360 B) fits untruncated ---
     // Simulates bench-dev's long `feats=insecure-bench-group,debug-plaintext-cli` + fault string
-    // (+35 B longer than default `feats=default`), confirming `COMPANION_REPLY_BUF_LEN = 392` and
+    // (+35 B longer than default `feats=default`), confirming `COMPANION_REPLY_BUF_LEN = 396` and
     // `MAX_COMPANION_BYTES = 408` never truncate `off_brand`, `skd_fail`, or `skd_stopped`.
     victim.board_name = "T-ECHO-LITE-BENCH-DEV-INSECURE-BENCH-GROUP-DEBUG-PLAINTEXT-CLI";
     victim.fault_mode = Some("corrupt_region_record_and_long_counters_1234567890");
