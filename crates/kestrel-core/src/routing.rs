@@ -800,6 +800,7 @@ pub const ROUTE_MAX_FAILURES: u8 = 2;
 #[derive(Clone, Copy)]
 struct NextHopEntry {
     used: bool,
+    ack_unreliable: bool,
     dest_id: [u8; 8],
     next_hop: u16,
     learned_ms: u64,
@@ -810,6 +811,7 @@ impl NextHopEntry {
     const fn empty() -> Self {
         Self {
             used: false,
+            ack_unreliable: false,
             dest_id: [0u8; 8],
             next_hop: 0,
             learned_ms: 0,
@@ -847,6 +849,7 @@ impl<const CAP: usize> NextHopTable<CAP> {
                 slot.next_hop = relay_handle;
                 slot.learned_ms = now_ms;
                 slot.failures = 0;
+                slot.ack_unreliable = false;
                 return;
             }
         }
@@ -854,6 +857,7 @@ impl<const CAP: usize> NextHopTable<CAP> {
             if !slot.used {
                 *slot = NextHopEntry {
                     used: true,
+                    ack_unreliable: false,
                     dest_id,
                     next_hop: relay_handle,
                     learned_ms: now_ms,
@@ -874,6 +878,7 @@ impl<const CAP: usize> NextHopTable<CAP> {
         if let Some(slot) = self.entries.get_mut(oldest_idx) {
             *slot = NextHopEntry {
                 used: true,
+                ack_unreliable: false,
                 dest_id,
                 next_hop: relay_handle,
                 learned_ms: now_ms,
@@ -899,7 +904,40 @@ impl<const CAP: usize> NextHopTable<CAP> {
         None
     }
 
+    /// Look up a fresh next-hop handle for directing an outbound `ACK_RECEIPT` to `dest_id`.
+    /// Returns `None` when the route has been marked `ack_unreliable` by a prior re-ACK (even if
+    /// forward DMs still succeed on this entry via `record_success`).
+    #[must_use]
+    pub fn lookup_for_ack(&self, dest_id: [u8; 8], now_ms: u64) -> Option<u16> {
+        for slot in &self.entries {
+            if slot.used && slot.dest_id == dest_id {
+                if slot.ack_unreliable || slot.failures >= ROUTE_MAX_FAILURES {
+                    return None;
+                }
+                if now_ms.saturating_sub(slot.learned_ms) >= self.ttl_ms {
+                    return None;
+                }
+                return Some(slot.next_hop);
+            }
+        }
+        None
+    }
+
+    /// Mark the cached route to `dest_id` unreliable for directed `ACK_RECEIPT`s without evicting
+    /// the forward route (so replays cannot reopen empty-table poisoning races, and a grey-hole
+    /// that forwards DMs while dropping ACKs costs at most one directed ACK per route lifetime).
+    pub fn mark_ack_unreliable(&mut self, dest_id: [u8; 8]) {
+        for slot in &mut self.entries {
+            if slot.used && slot.dest_id == dest_id {
+                slot.ack_unreliable = true;
+                return;
+            }
+        }
+    }
+
     /// Reset consecutive failure count and refresh TTL for `dest_id` after a verified ACK (`KC-04`).
+    /// Intentionally preserves `ack_unreliable` so a grey-hole forwarding DMs while dropping ACKs
+    /// can never re-enable directed ACKs via forward `record_success`.
     pub fn record_success(&mut self, dest_id: [u8; 8], now_ms: u64) {
         for slot in &mut self.entries {
             if slot.used && slot.dest_id == dest_id {
@@ -1083,9 +1121,6 @@ impl<const CAP: usize> NeighborTable<CAP> {
     #[must_use]
     pub fn is_fresh_relay_neighbor(&self, node_id: [u8; 8], now_ms: u64) -> bool {
         let handle = crate::wire::node_handle(&node_id);
-        if handle == 0 {
-            return false;
-        }
         let mut found_self = false;
         let mut matches = 0usize;
         for slot in &self.entries {
@@ -1611,6 +1646,61 @@ mod tests {
         nh.learn(dest, 0x5678, 10_000);
         assert_eq!(nh.lookup(dest, 10_000 + ROUTE_TTL_MS - 1), Some(0x5678));
         assert_eq!(nh.lookup(dest, 10_000 + ROUTE_TTL_MS), None);
+        // ack_unreliable disables directed ACKs without evicting forward route, survives
+        // record_success, and clears only on a fresh learn() after expiry/eviction.
+        nh.learn(dest, 0x2222, 20_000);
+        assert_eq!(nh.lookup_for_ack(dest, 20_500), Some(0x2222));
+        nh.mark_ack_unreliable(dest);
+        assert_eq!(nh.lookup(dest, 20_500), Some(0x2222));
+        assert_eq!(nh.lookup_for_ack(dest, 20_500), None);
+        nh.record_success(dest, 21_000);
+        assert_eq!(nh.lookup(dest, 21_500), Some(0x2222));
+        assert_eq!(nh.lookup_for_ack(dest, 21_500), None);
+        nh.learn(dest, 0x3333, 22_000);
+        assert_eq!(nh.lookup_for_ack(dest, 22_500), Some(0x3333));
+    }
+
+    #[test]
+    fn neighbor_table_is_fresh_relay_neighbor_enforces_identity_uniqueness_freshness_and_role() {
+        let mut nt = NeighborTable::<8>::new(10_000);
+        let n_relay = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let n_collide = [0x11, 0x22, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        let n_leaf = [0x33, 0x44, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
+        let n_zero_prefix = [0x00, 0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
+        let n_one_prefix = [0x01, 0x00, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44];
+
+        assert_eq!(
+            crate::wire::node_handle(&n_relay),
+            crate::wire::node_handle(&n_collide)
+        );
+        assert_eq!(crate::wire::node_handle(&n_zero_prefix), 1);
+        assert_eq!(crate::wire::node_handle(&n_one_prefix), 1);
+        // Empty table -> false.
+        assert!(!nt.is_fresh_relay_neighbor(n_relay, 1_000));
+        // Leaf-only neighbor -> false.
+        nt.observe(n_leaf, false, 1_000);
+        assert!(!nt.is_fresh_relay_neighbor(n_leaf, 1_000));
+        // Fresh relay-capable neighbor -> true for exact node_id, false for colliding non-member.
+        nt.observe(n_relay, true, 1_000);
+        assert!(nt.is_fresh_relay_neighbor(n_relay, 1_500));
+        assert!(!nt.is_fresh_relay_neighbor(n_collide, 1_500));
+        // TTL expiry -> false at exactly last_seen + ttl.
+        assert!(nt.is_fresh_relay_neighbor(n_relay, 10_999));
+        assert!(!nt.is_fresh_relay_neighbor(n_relay, 11_000));
+        // Two fresh relay neighbors sharing the same 16-bit handle -> neither is unique!
+        nt.observe(n_relay, true, 20_000);
+        nt.observe(n_collide, true, 20_100);
+        assert!(!nt.is_fresh_relay_neighbor(n_relay, 20_200));
+        assert!(!nt.is_fresh_relay_neighbor(n_collide, 20_200));
+        // Clamped 0x0000 -> 1 handle collision with 0x0001 also rejected as non-unique!
+        nt.observe(n_zero_prefix, true, 20_200);
+        assert!(nt.is_fresh_relay_neighbor(n_zero_prefix, 20_250));
+        nt.observe(n_one_prefix, true, 20_250);
+        assert!(!nt.is_fresh_relay_neighbor(n_zero_prefix, 20_300));
+        assert!(!nt.is_fresh_relay_neighbor(n_one_prefix, 20_300));
+        // Once the colliding peer becomes leaf-only (or expires), n_relay is unique again.
+        nt.observe(n_collide, false, 20_300);
+        assert!(nt.is_fresh_relay_neighbor(n_relay, 20_400));
     }
 
     #[test]

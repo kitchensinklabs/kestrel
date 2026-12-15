@@ -2494,9 +2494,9 @@ fn pr7_ble_first_mark_authenticates_before_consuming_and_expires_at_60s() {
 }
 
 /// Zero-wire reverse-route learning on verified `DmData` + routed `AckReceipt` construction:
-/// verifies positive multi-hop learning & directed ACK forwarding AND kills any mutant that
-/// weakens any KA-36 guard, transport boundary, live-route preservation, replay gate, or
-/// direct 0-hop neighbor check.
+/// verifies positive multi-hop learning & directed ACK forwarding, every KA-36 guard, BLE
+/// cross-transport isolation (both learning AND ACK stamping), direct 0-hop neighbor checks,
+/// and multi-hop ACK safety when a direct 1-hop route is cached.
 #[test]
 fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
     let mut alice = mk_node("zw-alice", NodeRole::Client);
@@ -2635,7 +2635,13 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
             3,
             0,
             true,
-            "Guard J: direct 0-hop DM from non-neighbor Alice",
+            "Guard J1: direct 0-hop DM from non-neighbor Alice",
+        ),
+        (
+            3,
+            r1_handle,
+            true,
+            "Guard J2: direct 0-hop DM with non-zero relay_id",
         ),
     ];
     for (i, &(hl, rid, is_lora, label)) in negative_cases.iter().enumerate() {
@@ -2747,6 +2753,95 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
         Some(r1_handle),
         "Guard G: live route R1 must never be overwritten by DM via R2"
     );
+    assert!(matches!(
+        rx(&mut alice, &bob_rx2.ack, 11_020).event,
+        RxEvent::AckVerified(_)
+    ));
+
+    // Mutant killers while Bob ALREADY holds live LoRa route R1 to Alice:
+    // (1) BLE re-ACK of directed-LoRa-ACKed `dm2_via_r2` MUST NOT mark LoRa route R1 `ack_unreliable`!
+    let bob_ble_reack = rx_with_transport(&mut bob, &dm2_via_r2, 13_000, false);
+    assert_ne!(bob_ble_reack.ack.len(), 0);
+    let dm_post_ble_reack = alice
+        .send_dm_directed(
+            bob_id,
+            &text_cbor("post-ble-reack"),
+            3,
+            true,
+            false,
+            None,
+            13_500,
+            false,
+            &mut buf,
+        )
+        .unwrap();
+    let dm_post_ble_r1 = rewrite_prefix(&buf[..dm_post_ble_reack], 2, r1_handle);
+    let bob_post_ble_rx = rx(&mut bob, &dm_post_ble_r1, 13_510);
+    assert_eq!(
+        FrameHeader::decode(&bob_post_ble_rx.ack, LORA_MAX_FRAME_LEN)
+            .unwrap()
+            .next_hop,
+        r1_handle,
+        "BLE re-ACK must NOT mark LoRa route R1 ack_unreliable"
+    );
+    assert!(matches!(
+        rx(&mut alice, &bob_post_ble_rx.ack, 13_520).event,
+        RxEvent::AckVerified(_)
+    ));
+    // (2) BLE-delivered multi-hop DM MUST NOT stamp LoRa route R1 onto the BLE ACK.
+    let dm_ble_len = alice
+        .send_dm_directed(
+            bob_id,
+            &text_cbor("ble-while-routed"),
+            3,
+            true,
+            false,
+            None,
+            14_000,
+            false,
+            &mut buf,
+        )
+        .unwrap();
+    let dm_ble_mh = rewrite_prefix(&buf[..dm_ble_len], 2, r1_handle);
+    let bob_ble_ack_rx = rx_with_transport(&mut bob, &dm_ble_mh, 14_010, false);
+    assert!(matches!(bob_ble_ack_rx.event, RxEvent::DmDelivered { .. }));
+    assert_eq!(
+        FrameHeader::decode(&bob_ble_ack_rx.ack, LORA_MAX_FRAME_LEN)
+            .unwrap()
+            .next_hop,
+        0,
+        "BLE ACK must NEVER stamp LoRa next_hop R1 even when a LoRa route exists"
+    );
+    assert!(matches!(
+        rx(&mut alice, &bob_ble_ack_rx.ack, 14_020).event,
+        RxEvent::AckVerified(_)
+    ));
+    // (3) Direct 0-hop LoRa DM (`ack_hops == 0`) MUST NOT stamp LoRa route R1 onto the 0-hop ACK.
+    let dm_0hop_len = alice
+        .send_dm_directed(
+            bob_id,
+            &text_cbor("direct-while-routed"),
+            3,
+            true,
+            false,
+            None,
+            14_500,
+            false,
+            &mut buf,
+        )
+        .unwrap();
+    let bob_0hop_rx = rx(&mut bob, &buf[..dm_0hop_len], 14_510);
+    assert!(matches!(bob_0hop_rx.event, RxEvent::DmDelivered { .. }));
+    let ack_0hop_hdr = FrameHeader::decode(&bob_0hop_rx.ack, LORA_MAX_FRAME_LEN).unwrap();
+    assert_eq!(ack_0hop_hdr.hop_limit, 0);
+    assert_eq!(
+        ack_0hop_hdr.next_hop, 0,
+        "0-hop ACK must NOT stamp multi-hop relay R1"
+    );
+    assert!(matches!(
+        rx(&mut alice, &bob_0hop_rx.ack, 14_520).event,
+        RxEvent::AckVerified(_)
+    ));
 
     // Guard H: replayed DM arriving via R2 after route expiry MUST NOT learn R2.
     let after_ttl = 11_010 + ROUTE_TTL_MS + 1_000;
@@ -2803,6 +2898,55 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
         c_node.next_hop_for(d_id, 2_020),
         None,
         "BLE-received AckReceipt must never teach LoRa next_hops"
+    );
+
+    // Guard J (leaf direct 0-hop rejected; fresh relay direct 0-hop accepted + behind-hill safe):
+    let mut leaf_src = mk_node("zw-direct-leaf-src", NodeRole::Leaf);
+    let mut leaf_dst = mk_node("zw-direct-leaf-dst", NodeRole::Client);
+    let leaf_src_id = *leaf_src.identity().node_id();
+    let leaf_dst_id = *leaf_dst.identity().node_id();
+    let (sess_leaf_tx, sess_leaf_rx) =
+        handshake(leaf_src.identity(), leaf_dst.identity(), "zw-direct-leaf");
+    leaf_src
+        .install_dm_session(leaf_dst_id, sess_leaf_tx)
+        .unwrap();
+    leaf_dst
+        .install_dm_session(leaf_src_id, sess_leaf_rx)
+        .unwrap();
+    let ls_b1 = leaf_src.send_beacon(&[], 1, false, &mut buf).unwrap();
+    assert!(matches!(
+        rx(&mut leaf_dst, &buf[..ls_b1], 1_000).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    let ls_lp = leaf_src.send_link_probe(&mut buf).unwrap();
+    assert!(matches!(
+        rx(&mut leaf_dst, &buf[..ls_lp], 1_100).event,
+        RxEvent::LinkProbeAccepted {
+            peer_role_byte: 0,
+            ..
+        }
+    ));
+    let ls_dm_len = leaf_src
+        .send_dm_directed(
+            leaf_dst_id,
+            &text_cbor("leaf-0hop"),
+            3,
+            true,
+            false,
+            None,
+            2_000,
+            false,
+            &mut buf,
+        )
+        .unwrap();
+    assert!(matches!(
+        rx(&mut leaf_dst, &buf[..ls_dm_len], 2_010).event,
+        RxEvent::DmDelivered { .. }
+    ));
+    assert_eq!(
+        leaf_dst.next_hop_for(leaf_src_id, 2_010),
+        None,
+        "direct 0-hop DM from a Leaf-only 1-hop neighbor must NOT teach next_hops"
     );
 
     // Guard J (positive direct 0-hop + multi-hop ACK safety):
@@ -2870,45 +3014,78 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
     );
 }
 
-/// Adversarial test: dead reverse route AND forged-copy-first route poisoning both recover
-/// cleanly via flooded re-ACKs (never blackholing on the bad route twice), protect healthy
-/// routes against single-DM replay eviction, and self-evict after 2 unacked DMs.
+/// Adversarial tests for PR #17 audit findings:
+/// 1. Should-fix 1: Replaying two captured `want_ack` DMs 10 minutes later sets `ack_unreliable`
+///    (ACKs fall back to flood) WITHOUT clearing the forward route or reopening the empty-table
+///    forged-copy Sybil race.
+/// 2. Should-fix 2: Two-way grey-hole (`Sybil` forwards DMs & ACKs so `record_success` keeps
+///    refreshing TTL, while dropping Bob's directed ACKs) blackholes at most ONE ACK across 80
+///    minutes; ACKs #2..#8 all flood immediately on Attempt #1, and a fresh `learn` after expiry
+///    or forward eviction restores directed ACKs.
+/// 3. Low fix: Per-session `recent_acks` — a third peer flooding 20 `want_ack` DMs cannot churn
+///    Alice's pending re-ACK entry out of Bob's state.
+/// 4. Mutant killer: Re-ACK of a DM whose original ACK was FLOODED (`used_directed_ack == false`)
+///    MUST NOT mark a subsequently learned route `ack_unreliable`.
 #[test]
-fn zero_wire_dead_or_poisoned_reverse_route_recovers_via_flooded_reack_and_self_evicts() {
+fn zero_wire_ack_unreliable_blocks_replay_eviction_greyhole_and_cross_peer_churn() {
     let mut alice = mk_node("zwr-alice", NodeRole::Client);
     let mut bob = mk_node("zwr-bob", NodeRole::Client);
-    let mut r_dead = mk_node("zwr-rdead", NodeRole::RouterBackbone);
-    let mut r_alt = mk_node("zwr-ralt", NodeRole::RouterBackbone);
+    let mut charlie = mk_node("zwr-charlie", NodeRole::Client);
+    let mut r_sybil = mk_node("zwr-rsybil", NodeRole::RouterBackbone);
+    let mut r_honest = mk_node("zwr-rhonest", NodeRole::RouterBackbone);
 
     let alice_id = *alice.identity().node_id();
     let bob_id = *bob.identity().node_id();
-    let r_dead_h = node_handle(r_dead.identity().node_id());
-    let r_alt_h = node_handle(r_alt.identity().node_id());
+    let charlie_id = *charlie.identity().node_id();
+    let sybil_h = node_handle(r_sybil.identity().node_id());
+    let honest_h = node_handle(r_honest.identity().node_id());
 
     pin(&mut alice, bob.identity());
     pin(&mut bob, alice.identity());
-    let (sa, sb) = handshake(alice.identity(), bob.identity(), "zwr-recover");
+    pin(&mut bob, charlie.identity());
+    pin(&mut charlie, bob.identity());
+    let (sa, sb) = handshake(alice.identity(), bob.identity(), "zwr-ab");
     alice.install_dm_session(bob_id, sa).unwrap();
     bob.install_dm_session(alice_id, sb).unwrap();
+    let (sc, sbc) = handshake(charlie.identity(), bob.identity(), "zwr-cb");
+    charlie.install_dm_session(bob_id, sc).unwrap();
+    bob.install_dm_session(charlie_id, sbc).unwrap();
 
-    // Both R_dead (decoy/soon-to-die) and R_alt (live) are fresh relay-capable neighbors of Bob.
     let mut buf = [0u8; LORA_MAX_FRAME_LEN];
-    let b1 = r_dead.send_beacon(&[], 0, false, &mut buf).unwrap();
+    let b1 = r_sybil.send_beacon(&[], 0, false, &mut buf).unwrap();
     assert!(matches!(
         rx(&mut bob, &buf[..b1], 1_000).event,
         RxEvent::BeaconAccepted { .. }
     ));
-    let b2 = r_alt.send_beacon(&[], 0, false, &mut buf).unwrap();
+    let b2 = r_honest.send_beacon(&[], 0, false, &mut buf).unwrap();
     assert!(matches!(
         rx(&mut bob, &buf[..b2], 1_000).event,
         RxEvent::BeaconAccepted { .. }
     ));
+    let b3 = r_honest.send_beacon(&[], 0, false, &mut buf).unwrap();
+    assert!(matches!(
+        rx(&mut alice, &buf[..b3], 1_000).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
 
-    // --- Part 1: Forged-copy-first race poisons Bob's empty route with silent R_dead ---
-    let dm1_len = alice
+    // --- Mutant killer: flooded-original re-ACK MUST NOT mark a later-learned route ack_unreliable ---
+    let mut flood_src = mk_node("zwr-fa", NodeRole::Client);
+    let mut flood_dst = mk_node("zwr-fb", NodeRole::Client);
+    let flood_src_id = *flood_src.identity().node_id();
+    let flood_dst_id = *flood_dst.identity().node_id();
+    let (sfa, sfb) = handshake(flood_src.identity(), flood_dst.identity(), "zwr-floodorig");
+    flood_src.install_dm_session(flood_dst_id, sfa).unwrap();
+    flood_dst.install_dm_session(flood_src_id, sfb).unwrap();
+    let b_fh = r_honest.send_beacon(&[], 0, false, &mut buf).unwrap();
+    assert!(matches!(
+        rx(&mut flood_dst, &buf[..b_fh], 1_000).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    // DM #1 arrives with relay_id = 0 -> Bob has no route -> ACK #1 floods (`used_directed_ack == false`).
+    let fdm1_len = flood_src
         .send_dm_directed(
-            bob_id,
-            &text_cbor("dm-1"),
+            flood_dst_id,
+            &text_cbor("flood-orig-1"),
             3,
             true,
             false,
@@ -2918,149 +3095,356 @@ fn zero_wire_dead_or_poisoned_reverse_route_recovers_via_flooded_reack_and_self_
             &mut buf,
         )
         .unwrap();
-    let dm1_raw = buf[..dm1_len].to_vec();
-    let dm1_honest = rx(&mut r_alt, &dm1_raw, 2_010).relay;
-    assert_ne!(dm1_honest.len(), 0);
-
-    // Attacker races a copy with forged `relay_id = r_dead_h` (a real fresh neighbor!) first.
-    let mut dm1_forged = dm1_raw.clone();
-    dm1_forged[0] = 2;
-    dm1_forged[4..6].copy_from_slice(&r_dead_h.to_le_bytes());
-    let bob_rx1 = rx(&mut bob, &dm1_forged, 2_020);
-    assert!(matches!(bob_rx1.event, RxEvent::DmDelivered { .. }));
-    assert_eq!(bob.next_hop_for(alice_id, 2_020), Some(r_dead_h));
-    let ack1_hdr = FrameHeader::decode(&bob_rx1.ack, LORA_MAX_FRAME_LEN).unwrap();
+    let mut fdm1 = buf[..fdm1_len].to_vec();
+    fdm1[0] = 2;
+    let fb_rx1 = rx(&mut flood_dst, &fdm1, 2_010);
     assert_eq!(
-        ack1_hdr.next_hop, r_dead_h,
-        "ACK #1 went to poisoned R_dead"
-    );
-    // R_dead is dark/silent; R_alt will not relay an ACK directed to R_dead.
-    assert_eq!(rx(&mut r_alt, &bob_rx1.ack, 2_030).relay.len(), 0);
-
-    // Genuine copy via R_alt arrives 50 ms later (within REACK_COOLDOWN_MS = 1_500 ms):
-    // MUST hit Replay, MUST NOT emit re-ACK, and MUST NOT prematurely charge record_failure!
-    let bob_echo = rx(&mut bob, &dm1_honest, 2_070);
-    assert!(matches!(
-        bob_echo.event,
-        RxEvent::Dropped(DropReason::Replay)
-    ));
-    assert_eq!(bob_echo.ack.len(), 0);
-    assert_eq!(bob.next_hop_for(alice_id, 2_070), Some(r_dead_h));
-
-    // Alice retries DM #1 after cooldown (via R_alt) -> Bob MUST emit FLOODED re-ACK #1!
-    let bob_reack1 = rx(&mut bob, &dm1_honest, 5_000);
-    assert!(matches!(
-        bob_reack1.event,
-        RxEvent::Dropped(DropReason::Replay)
-    ));
-    assert!(!bob_reack1.ack.is_empty(), "Bob must emit re-ACK #1");
-    let reack1_hdr = FrameHeader::decode(&bob_reack1.ack, LORA_MAX_FRAME_LEN).unwrap();
-    assert_eq!(
-        reack1_hdr.next_hop, 0,
-        "re-ACK MUST flood (next_hop = 0) instead of reusing suspected-dead R_dead"
-    );
-    // R_alt forwards flooded re-ACK #1 to Alice -> DM #1 succeeds!
-    let r_alt_fwd1 = rx(&mut r_alt, &bob_reack1.ack, 5_010).relay;
-    assert_ne!(r_alt_fwd1.len(), 0);
-    assert!(matches!(
-        rx(&mut alice, &r_alt_fwd1, 5_020).event,
-        RxEvent::AckVerified(_)
-    ));
-    // Route failure #1 recorded, but route is NOT evicted by a single DM (ROUTE_MAX_FAILURES = 2).
-    assert_eq!(bob.next_hop_for(alice_id, 5_020), Some(r_dead_h));
-
-    // Single-DM replay protection: replaying DM #1 a 2nd time emits flooded re-ACK #2,
-    // but MUST NOT charge a 2nd route failure for the same DM (healthy route survives 1-DM replay).
-    let bob_reack2 = rx(&mut bob, &dm1_honest, 8_000);
-    assert_ne!(bob_reack2.ack.len(), 0);
-    assert_eq!(
-        FrameHeader::decode(&bob_reack2.ack, LORA_MAX_FRAME_LEN)
+        FrameHeader::decode(&fb_rx1.ack, LORA_MAX_FRAME_LEN)
             .unwrap()
             .next_hop,
         0
     );
-    assert_eq!(
-        bob.next_hop_for(alice_id, 8_000),
-        Some(r_dead_h),
-        "second re-ACK of same DM must not double-charge record_failure"
-    );
-
-    // --- Part 2: Second unacked DM over dark R_dead evicts R_dead; DM #3 heals onto R_alt ---
-    let dm2_len = alice
+    assert!(matches!(
+        rx(&mut flood_src, &fb_rx1.ack, 2_020).event,
+        RxEvent::AckVerified(_)
+    ));
+    // Now flood_dst learns r_honest via DM #2!
+    let fdm2_len = flood_src
         .send_dm_directed(
-            bob_id,
-            &text_cbor("dm-2"),
+            flood_dst_id,
+            &text_cbor("learn-honest"),
             3,
             true,
             false,
             None,
-            12_000,
+            2_500,
             false,
             &mut buf,
         )
         .unwrap();
-    let dm2_honest = rx(&mut r_alt, &buf[..dm2_len], 12_010).relay;
-    let bob_rx2 = rx(&mut bob, &dm2_honest, 12_020);
-    assert!(matches!(bob_rx2.event, RxEvent::DmDelivered { .. }));
+    let mut fdm2 = buf[..fdm2_len].to_vec();
+    fdm2[0] = 2;
+    fdm2[4..6].copy_from_slice(&honest_h.to_le_bytes());
+    let fb_rx2 = rx(&mut flood_dst, &fdm2, 2_510);
+    assert_eq!(flood_dst.next_hop_for(flood_src_id, 2_510), Some(honest_h));
     assert_eq!(
-        FrameHeader::decode(&bob_rx2.ack, LORA_MAX_FRAME_LEN)
+        FrameHeader::decode(&fb_rx2.ack, LORA_MAX_FRAME_LEN)
             .unwrap()
             .next_hop,
-        r_dead_h
+        honest_h
     );
-    // R_dead drops ACK #2 -> Alice retries DM #2 -> Bob floods re-ACK AND evicts R_dead!
-    let bob_dm2_reack = rx(&mut bob, &dm2_honest, 15_000);
-    assert_ne!(bob_dm2_reack.ack.len(), 0);
-    assert_eq!(
-        FrameHeader::decode(&bob_dm2_reack.ack, LORA_MAX_FRAME_LEN)
-            .unwrap()
-            .next_hop,
-        0
-    );
-    assert_eq!(
-        bob.next_hop_for(alice_id, 15_000),
-        None,
-        "2nd directed-ACK failure must clear dead/poisoned reverse route R_dead"
-    );
-    let r_alt_fwd2 = rx(&mut r_alt, &bob_dm2_reack.ack, 15_010).relay;
     assert!(matches!(
-        rx(&mut alice, &r_alt_fwd2, 15_020).event,
+        rx(&mut flood_src, &fb_rx2.ack, 2_520).event,
         RxEvent::AckVerified(_)
     ));
+    // Now replay fdm1 (whose original ACK was flooded!) after cooldown -> re-ACK floods,
+    // AND MUST NOT mark `r_honest` as `ack_unreliable`!
+    let fb_reack_flood = rx(&mut flood_dst, &fdm1, 5_000);
+    assert_ne!(fb_reack_flood.ack.len(), 0);
+    let fdm3_len = flood_src
+        .send_dm_directed(
+            flood_dst_id,
+            &text_cbor("still-directed"),
+            3,
+            true,
+            false,
+            None,
+            5_500,
+            false,
+            &mut buf,
+        )
+        .unwrap();
+    let mut fdm3 = buf[..fdm3_len].to_vec();
+    fdm3[0] = 2;
+    fdm3[4..6].copy_from_slice(&honest_h.to_le_bytes());
+    let fb_rx3 = rx(&mut flood_dst, &fdm3, 5_510);
+    assert_eq!(
+        FrameHeader::decode(&fb_rx3.ack, LORA_MAX_FRAME_LEN)
+            .unwrap()
+            .next_hop,
+        honest_h,
+        "re-ACK of a flooded-original DM must NEVER mark a newly learned route ack_unreliable"
+    );
 
-    // DM #3 via R_alt now learns R_alt and succeeds on Attempt #1 via directed ACK!
+    // --- Part 1 (Should-fix 1): Replaying 2 captured DMs 10 min later CANNOT clear route or open Sybil race ---
+    let mut captured_dms = Vec::new();
+    for i in 1u64..=2 {
+        let now = 2_000 + i * 2_000;
+        let len = alice
+            .send_dm_directed(
+                bob_id,
+                &text_cbor(&format!("cap-{i}")),
+                3,
+                true,
+                false,
+                None,
+                now,
+                false,
+                &mut buf,
+            )
+            .unwrap();
+        let relayed = rx(&mut r_honest, &buf[..len], now + 10).relay;
+        assert_ne!(relayed.len(), 0);
+        let b_rx = rx(&mut bob, &relayed, now + 20);
+        assert!(matches!(b_rx.event, RxEvent::DmDelivered { .. }));
+        assert_eq!(bob.next_hop_for(alice_id, now + 20), Some(honest_h));
+        assert_eq!(
+            FrameHeader::decode(&b_rx.ack, LORA_MAX_FRAME_LEN)
+                .unwrap()
+                .next_hop,
+            honest_h
+        );
+        let ack_rly = rx(&mut r_honest, &b_rx.ack, now + 30).relay;
+        assert!(matches!(
+            rx(&mut alice, &ack_rly, now + 40).event,
+            RxEvent::AckVerified(_)
+        ));
+        captured_dms.push(relayed);
+    }
+    // 10 minutes later, attacker replays BOTH captured DMs to Bob!
+    let t_replay = 600_000;
+    for (idx, cap) in captured_dms.iter().enumerate() {
+        let rep = rx(&mut bob, cap, t_replay + (idx as u64) * 3_000);
+        assert!(matches!(rep.event, RxEvent::Dropped(DropReason::Replay)));
+        assert_ne!(rep.ack.len(), 0);
+        assert_eq!(
+            FrameHeader::decode(&rep.ack, LORA_MAX_FRAME_LEN)
+                .unwrap()
+                .next_hop,
+            0
+        );
+    }
+    // Forward route MUST remain intact (`Some(honest_h)`), NEVER emptied!
+    assert_eq!(
+        bob.next_hop_for(alice_id, t_replay + 10_000),
+        Some(honest_h),
+        "replayed DMs must NEVER clear a live route"
+    );
+    // Attacker now races DM #3 with forged `relay_id = sybil_h`: CANNOT hijack Bob's route!
     let dm3_len = alice
         .send_dm_directed(
             bob_id,
-            &text_cbor("dm-3"),
+            &text_cbor("race-after-replay"),
             3,
             true,
             false,
             None,
-            20_000,
+            t_replay + 12_000,
             false,
             &mut buf,
         )
         .unwrap();
-    let dm3_honest = rx(&mut r_alt, &buf[..dm3_len], 20_010).relay;
-    let bob_rx3 = rx(&mut bob, &dm3_honest, 20_020);
+    let mut dm3_sybil = buf[..dm3_len].to_vec();
+    dm3_sybil[0] = 2;
+    dm3_sybil[4..6].copy_from_slice(&sybil_h.to_le_bytes());
+    let bob_rx3 = rx(&mut bob, &dm3_sybil, t_replay + 12_020);
     assert!(matches!(bob_rx3.event, RxEvent::DmDelivered { .. }));
     assert_eq!(
-        bob.next_hop_for(alice_id, 20_020),
-        Some(r_alt_h),
-        "DM #3 must heal Bob's reverse route onto R_alt"
+        bob.next_hop_for(alice_id, t_replay + 12_020),
+        Some(honest_h),
+        "Sybil race after DM replays MUST NOT replace honest_h"
     );
+    // And Bob's ACK #3 safely flooded (baseline main behavior), never blackholed!
     assert_eq!(
         FrameHeader::decode(&bob_rx3.ack, LORA_MAX_FRAME_LEN)
             .unwrap()
             .next_hop,
-        r_alt_h
+        0
     );
-    let r_alt_fwd3 = rx(&mut r_alt, &bob_rx3.ack, 20_030).relay;
     assert!(matches!(
-        rx(&mut alice, &r_alt_fwd3, 20_040).event,
+        rx(&mut alice, &bob_rx3.ack, t_replay + 12_040).event,
         RxEvent::AckVerified(_)
     ));
+
+    // --- Part 2 (Should-fix 2 + Low fix): Two-way grey-hole over 80 min + 20-DM third-peer churn ---
+    let mut grey_src = mk_node("zwr-ga", NodeRole::Client);
+    let mut grey_dst = mk_node("zwr-gb", NodeRole::Client);
+    let grey_src_id = *grey_src.identity().node_id();
+    let grey_dst_id = *grey_dst.identity().node_id();
+    let (sga, sgb) = handshake(grey_src.identity(), grey_dst.identity(), "zwr-greyhole");
+    grey_src.install_dm_session(grey_dst_id, sga).unwrap();
+    grey_dst.install_dm_session(grey_src_id, sgb).unwrap();
+    // Install third peer Charlie on grey_dst to test cross-peer re-ACK churn!
+    let (churn_tx, churn_rx) = handshake(charlie.identity(), grey_dst.identity(), "zwr-gcb");
+    charlie.install_dm_session(grey_dst_id, churn_tx).unwrap();
+    grey_dst.install_dm_session(charlie_id, churn_rx).unwrap();
+    let b_gs = r_sybil.send_beacon(&[], 0, false, &mut buf).unwrap();
+    assert!(matches!(
+        rx(&mut grey_dst, &buf[..b_gs], 1_000).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    let b_grey_honest = r_honest.send_beacon(&[], 0, false, &mut buf).unwrap();
+    assert!(matches!(
+        rx(&mut grey_dst, &buf[..b_grey_honest], 1_000).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+
+    // DM #1 arrives via grey-hole Sybil -> Bob learns Sybil & sends ACK #1 to Sybil (dropped!).
+    let gdm1_len = grey_src
+        .send_dm_directed(
+            grey_dst_id,
+            &text_cbor("gh-1"),
+            3,
+            true,
+            false,
+            None,
+            2_000,
+            false,
+            &mut buf,
+        )
+        .unwrap();
+    let mut gdm1 = buf[..gdm1_len].to_vec();
+    gdm1[0] = 2;
+    gdm1[4..6].copy_from_slice(&sybil_h.to_le_bytes());
+    let gb_rx1 = rx(&mut grey_dst, &gdm1, 2_010);
+    assert_eq!(grey_dst.next_hop_for(grey_src_id, 2_010), Some(sybil_h));
+    assert_eq!(
+        FrameHeader::decode(&gb_rx1.ack, LORA_MAX_FRAME_LEN)
+            .unwrap()
+            .next_hop,
+        sybil_h
+    );
+
+    // Low fix: BEFORE Alice retries DM #1, third peer Charlie floods 20 want_ack DMs into grey_dst!
+    for c_i in 0u64..20 {
+        let ct = 2_100 + c_i * 100;
+        let clen = charlie
+            .send_dm_directed(
+                grey_dst_id,
+                &text_cbor(&format!("churn-{c_i}")),
+                3,
+                true,
+                false,
+                None,
+                ct,
+                false,
+                &mut buf,
+            )
+            .unwrap();
+        let crx = rx(&mut grey_dst, &buf[..clen], ct + 10);
+        assert!(matches!(crx.event, RxEvent::DmDelivered { .. }));
+        assert!(matches!(
+            rx(&mut charlie, &crx.ack, ct + 20).event,
+            RxEvent::AckVerified(_)
+        ));
+    }
+
+    // Now Alice retries DM #1 after cooldown -> MUST STILL match Alice's per-session recent_acks,
+    // emit flooded re-ACK #1, AND mark Sybil `ack_unreliable`!
+    let gb_reack1 = rx(&mut grey_dst, &gdm1, 5_000);
+    assert_ne!(
+        gb_reack1.ack.len(),
+        0,
+        "20 DMs from Charlie must NEVER churn Alice's per-session re-ACK entry"
+    );
+    assert_eq!(
+        FrameHeader::decode(&gb_reack1.ack, LORA_MAX_FRAME_LEN)
+            .unwrap()
+            .next_hop,
+        0
+    );
+    assert!(matches!(
+        rx(&mut grey_src, &gb_reack1.ack, 5_020).event,
+        RxEvent::AckVerified(_)
+    ));
+
+    // Over 80 minutes (7 rounds, 10 min apart): Bob sends a DM to Alice and receives Alice's
+    // verified ACK (running `record_success`, refreshing TTL!), then Alice sends DM #2..#8.
+    // EVERY SINGLE ONE of ACKs #2..#8 MUST flood immediately (0 more blackholed ACKs)!
+    let mut blackholed_after_first = 0usize;
+    for round in 1u64..=7 {
+        let now = round * 10 * 60_000;
+        let b2a_len = grey_dst
+            .send_dm_directed(
+                grey_src_id,
+                &text_cbor(&format!("b2a-{round}")),
+                3,
+                true,
+                false,
+                None,
+                now,
+                false,
+                &mut buf,
+            )
+            .unwrap();
+        let a_rx_b2a = rx(&mut grey_src, &buf[..b2a_len], now + 10);
+        assert!(matches!(a_rx_b2a.event, RxEvent::DmDelivered { .. }));
+        let b_rx_ack = rx(&mut grey_dst, &a_rx_b2a.ack, now + 20);
+        assert!(matches!(b_rx_ack.event, RxEvent::AckVerified(_)));
+        assert_eq!(grey_dst.next_hop_for(grey_src_id, now + 20), Some(sybil_h));
+
+        let a2b_len = grey_src
+            .send_dm_directed(
+                grey_dst_id,
+                &text_cbor(&format!("a2b-{round}")),
+                3,
+                true,
+                false,
+                None,
+                now + 1_000,
+                false,
+                &mut buf,
+            )
+            .unwrap();
+        let mut a2b_frame = buf[..a2b_len].to_vec();
+        a2b_frame[0] = 2;
+        a2b_frame[4..6].copy_from_slice(&sybil_h.to_le_bytes());
+        let b_rx_a2b = rx(&mut grey_dst, &a2b_frame, now + 1_010);
+        assert!(matches!(b_rx_a2b.event, RxEvent::DmDelivered { .. }));
+        let nh = FrameHeader::decode(&b_rx_a2b.ack, LORA_MAX_FRAME_LEN)
+            .unwrap()
+            .next_hop;
+        if nh != 0 {
+            blackholed_after_first += 1;
+        }
+        assert!(matches!(
+            rx(&mut grey_src, &b_rx_a2b.ack, now + 1_020).event,
+            RxEvent::AckVerified(_)
+        ));
+    }
+    assert_eq!(
+        blackholed_after_first, 0,
+        "grey-hole must blackhole at most ONE ACK across 80 minutes despite forward record_success"
+    );
+
+    // Once forward route fails twice (e.g. Sybil dies) or expires, a fresh learn(r_honest) clears
+    // `ack_unreliable` and restores directed ACKs!
+    assert!(!grey_dst.record_directed_failure(grey_src_id));
+    assert!(grey_dst.record_directed_failure(grey_src_id));
+    let t_heal = 80 * 60_000;
+    let b_gh2 = r_honest.send_beacon(&[], 0, false, &mut buf).unwrap();
+    assert!(matches!(
+        rx(&mut grey_dst, &buf[..b_gh2], t_heal).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    let heal_len = grey_src
+        .send_dm_directed(
+            grey_dst_id,
+            &text_cbor("healed-honest"),
+            3,
+            true,
+            false,
+            None,
+            t_heal + 100,
+            false,
+            &mut buf,
+        )
+        .unwrap();
+    let mut heal_frame = buf[..heal_len].to_vec();
+    heal_frame[0] = 2;
+    heal_frame[4..6].copy_from_slice(&honest_h.to_le_bytes());
+    let gb_heal = rx(&mut grey_dst, &heal_frame, t_heal + 110);
+    assert_eq!(
+        grey_dst.next_hop_for(grey_src_id, t_heal + 110),
+        Some(honest_h)
+    );
+    assert_eq!(
+        FrameHeader::decode(&gb_heal.ack, LORA_MAX_FRAME_LEN)
+            .unwrap()
+            .next_hop,
+        honest_h,
+        "fresh learn() after forward eviction must restore directed ACKs"
+    );
 }
 
 /// Host-level miniature of duet-two's EU10 two-cell + 1 bridge topology + 1-hop originator-bounce

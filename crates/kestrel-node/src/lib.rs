@@ -313,12 +313,14 @@ const REACK_COOLDOWN_MS: u64 = 1_500;
 /// Maximum number of additional re-ACKs emitted for a single already-delivered DM (`KA-06`).
 const MAX_REACKS: u8 = 2;
 
+/// Per-session bounded re-ACK cache slots (prevents a third session peer from churning
+/// another peer's pending re-ACK entry out of a global ring).
+const RECENT_ACKS_PER_SESSION: usize = 2;
+
 #[derive(Clone, Copy)]
 struct RecentAckEntry {
     used: bool,
     used_directed_ack: bool,
-    directed_failure_recorded: bool,
-    peer_id: [u8; 8],
     epoch: u16,
     seq: u32,
     digest: [u8; 12],
@@ -331,8 +333,6 @@ impl RecentAckEntry {
         Self {
             used: false,
             used_directed_ack: false,
-            directed_failure_recorded: false,
-            peer_id: [0u8; 8],
             epoch: 0,
             seq: 0,
             digest: [0u8; 12],
@@ -348,6 +348,9 @@ struct SessionSlot {
     /// Per-slot compact pending responder session (`KC-43`, `KA-11`, `KA-51`) — ~312 B, zero
     /// cross-peer eviction, pinned peers immune.
     pending: Option<(PendingDmSession, u64)>,
+    /// Per-session throttled re-ACK cache (`KA-06`), isolated from other session peers.
+    recent_acks: [RecentAckEntry; RECENT_ACKS_PER_SESSION],
+    recent_ack_cursor: u8,
     created_ms: u64,
     last_activity_ms: u64,
     /// `true` only when the local node initiated the handshake, sent an outbound DM, or
@@ -387,8 +390,6 @@ pub struct KestrelNode<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const 
     neighbors: NeighborTable<MAX_PEERS>,
     next_hops: NextHopTable<MAX_PEERS>,
     reliable_dm: ReliableDmQueue<MAX_LOCAL_PENDING_DM>,
-    recently_acked: [RecentAckEntry; MAX_PEERS],
-    recent_ack_cursor: usize,
     opaque_limiter: OpaqueRelayLimiter<MAX_PEERS>,
     hs_limiter: HandshakeRateLimiter<MAX_PEERS>,
     outbound: [OutboundEcho; 32],
@@ -462,8 +463,6 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             neighbors: const { NeighborTable::new(ROUTE_TTL_MS) },
             next_hops: const { NextHopTable::new(ROUTE_TTL_MS) },
             reliable_dm: const { ReliableDmQueue::new() },
-            recently_acked: const { [RecentAckEntry::empty(); MAX_PEERS] },
-            recent_ack_cursor: 0,
             opaque_limiter: const { OpaqueRelayLimiter::rfc_default() },
             hs_limiter: const { HandshakeRateLimiter::rfc_default() },
             outbound: const { [OutboundEcho::empty(); 32] },
@@ -1808,6 +1807,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 if st.peer_id == peer_id {
                     st.active = session;
                     st.pending = None;
+                    st.recent_acks = [RecentAckEntry::empty(); RECENT_ACKS_PER_SESSION];
+                    st.recent_ack_cursor = 0;
                     st.created_ms = now_ms;
                     st.last_activity_ms = now_ms;
                     st.local_engaged = engaged || st.local_engaged;
@@ -1836,6 +1837,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                         peer_id,
                         active: session,
                         pending: None,
+                        recent_acks: [RecentAckEntry::empty(); RECENT_ACKS_PER_SESSION],
+                        recent_ack_cursor: 0,
                         created_ms: now_ms,
                         last_activity_ms: now_ms,
                         local_engaged: engaged,
@@ -1915,6 +1918,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                     peer_id,
                     active: session,
                     pending: None,
+                    recent_acks: [RecentAckEntry::empty(); RECENT_ACKS_PER_SESSION],
+                    recent_ack_cursor: 0,
                     created_ms: now_ms,
                     last_activity_ms: now_ms,
                     local_engaged: engaged,
@@ -1960,6 +1965,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 if peer_epoch > 0 && st.peer_hs_epoch > 0 && peer_epoch > st.peer_hs_epoch {
                     st.active = session;
                     st.pending = None;
+                    st.recent_acks = [RecentAckEntry::empty(); RECENT_ACKS_PER_SESSION];
+                    st.recent_ack_cursor = 0;
                     st.created_ms = now_ms;
                     st.last_activity_ms = now_ms;
                     st.exchanged_dm = false;
@@ -2974,26 +2981,33 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                     // throttled fresh-`seq` ACK_RECEIPT (at most MAX_REACKS) WITHOUT redelivering.
                     if should_emit_error_or_ack(&hdr, self.identity.node_id()) {
                         if let Some(dup_digest) = RelaySeenRing::<1>::frame_digest(raw) {
-                            let reack_idx = self.recently_acked.iter().position(|e| {
-                                e.used
-                                    && e.peer_id == hdr.src_id
-                                    && e.epoch == hdr.epoch
-                                    && e.seq == hdr.seq
-                                    && e.digest == dup_digest
-                                    && e.reack_count < MAX_REACKS
-                                    && now_ms.saturating_sub(e.last_ack_ms) >= REACK_COOLDOWN_MS
-                            });
                             let sess_idx = self
                                 .sessions
                                 .iter()
                                 .position(|s| matches!(s, Some(st) if st.peer_id == hdr.src_id));
+                            let reack_idx = sess_idx.and_then(|s_idx| {
+                                self.sessions
+                                    .get(s_idx)
+                                    .and_then(Option::as_ref)
+                                    .and_then(|st| {
+                                        st.recent_acks.iter().position(|e| {
+                                            e.used
+                                                && e.epoch == hdr.epoch
+                                                && e.seq == hdr.seq
+                                                && e.digest == dup_digest
+                                                && e.reack_count < MAX_REACKS
+                                                && now_ms.saturating_sub(e.last_ack_ms)
+                                                    >= REACK_COOLDOWN_MS
+                                        })
+                                    })
+                            });
                             if let (Some(r_idx), Some(s_idx)) = (reack_idx, sess_idx) {
-                                // Re-ACKs ALWAYS flood (`next_hop = 0` from `build_ack_receipt`),
-                                // never reusing a potentially dead/poisoned reverse route for the
-                                // same DM's recovery. If the original ACK used a directed LoRa
-                                // route, charge one `record_failure` per DM so a dead or poisoned
-                                // reverse route self-evicts after `ROUTE_MAX_FAILURES = 2` while a
-                                // single replayed DM cannot clear a healthy route.
+                                // Re-ACKs ALWAYS flood (`next_hop = 0` from `build_ack_receipt`).
+                                // If the original ACK used a directed LoRa route, mark that route
+                                // `ack_unreliable` instead of evicting it: replays can never empty
+                                // the route table to reopen a forged-copy race, and a two-way
+                                // grey-hole that forwards DMs while dropping ACKs costs at most
+                                // one directed ACK per route lifetime.
                                 let est_ack = 64;
                                 if !consumes_rf_duty_cycle
                                     || self.check_local_tx_budget(est_ack).is_ok()
@@ -3022,24 +3036,24 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                 if let Some(af) = ack_out.get(..n) {
                                                     self.record_outbound(self.epoch, ack_seq, af);
                                                 }
-                                                let mut charge_route_fail = false;
-                                                if let Some(ent) =
-                                                    self.recently_acked.get_mut(r_idx)
+                                                let mut mark_unreliable = false;
+                                                if let Some(ent) = self
+                                                    .sessions
+                                                    .get_mut(s_idx)
+                                                    .and_then(Option::as_mut)
+                                                    .and_then(|st| st.recent_acks.get_mut(r_idx))
                                                 {
                                                     ent.reack_count =
                                                         ent.reack_count.saturating_add(1);
                                                     ent.last_ack_ms = now_ms;
                                                     if consumes_rf_duty_cycle
                                                         && ent.used_directed_ack
-                                                        && !ent.directed_failure_recorded
                                                     {
-                                                        ent.directed_failure_recorded = true;
-                                                        charge_route_fail = true;
+                                                        mark_unreliable = true;
                                                     }
                                                 }
-                                                if charge_route_fail {
-                                                    let _ =
-                                                        self.next_hops.record_failure(hdr.src_id);
+                                                if mark_unreliable {
+                                                    self.next_hops.mark_ack_unreliable(hdr.src_id);
                                                 }
                                             }
                                         }
@@ -3084,6 +3098,9 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                     if let Some((new_active, p_hdr, p_len)) = pend_ok {
                                         st.active = new_active;
                                         st.pending = None;
+                                        st.recent_acks =
+                                            [RecentAckEntry::empty(); RECENT_ACKS_PER_SESSION];
+                                        st.recent_ack_cursor = 0;
                                         st.created_ms = now_ms;
                                         st.last_activity_ms = now_ms;
                                         st.last_rx_hops =
@@ -3133,7 +3150,6 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                         }
                                     } else if hdr.hop_limit == hdr.hop_start
                                         && hdr.relay_id == 0
-                                        && src_handle != 0
                                         && src_handle != own_handle
                                         && self
                                             .neighbors
@@ -3143,26 +3159,30 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                     }
                                 }
                                 if should_emit_error_or_ack(&hdr, self.identity.node_id()) {
-                                    // Record recently-delivered want_ack DM for throttled re-ACK (KA-06)
-                                    // even if the first ACK fails duty budget or is lost in flight.
+                                    // Record recently-delivered want_ack DM in this peer's own
+                                    // session slot for throttled re-ACK (KA-06), immune to churn
+                                    // from other peers.
                                     let mut saved_recent_idx: Option<usize> = None;
                                     if let Some(dm_digest) = RelaySeenRing::<1>::frame_digest(raw) {
-                                        let slot_idx = self.recent_ack_cursor % MAX_PEERS.max(1);
-                                        if let Some(slot) = self.recently_acked.get_mut(slot_idx) {
-                                            *slot = RecentAckEntry {
-                                                used: true,
-                                                used_directed_ack: false,
-                                                directed_failure_recorded: false,
-                                                peer_id: hdr.src_id,
-                                                epoch: hdr.epoch,
-                                                seq: hdr.seq,
-                                                digest: dm_digest,
-                                                last_ack_ms: now_ms,
-                                                reack_count: 0,
-                                            };
-                                            self.recent_ack_cursor =
-                                                self.recent_ack_cursor.wrapping_add(1);
-                                            saved_recent_idx = Some(slot_idx);
+                                        if let Some(st) =
+                                            self.sessions.get_mut(idx).and_then(Option::as_mut)
+                                        {
+                                            let slot_idx = usize::from(st.recent_ack_cursor)
+                                                % RECENT_ACKS_PER_SESSION;
+                                            if let Some(slot) = st.recent_acks.get_mut(slot_idx) {
+                                                *slot = RecentAckEntry {
+                                                    used: true,
+                                                    used_directed_ack: false,
+                                                    epoch: hdr.epoch,
+                                                    seq: hdr.seq,
+                                                    digest: dm_digest,
+                                                    last_ack_ms: now_ms,
+                                                    reack_count: 0,
+                                                };
+                                                st.recent_ack_cursor =
+                                                    st.recent_ack_cursor.wrapping_add(1);
+                                                saved_recent_idx = Some(slot_idx);
+                                            }
                                         }
                                     }
                                     if !consumes_rf_duty_cycle
@@ -3173,13 +3193,14 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                 compute_ack_hop_budget(&hdr, self.local_max_hops);
                                             let hops_obs =
                                                 hdr.hop_start.saturating_sub(hdr.hop_limit);
-                                            // Consult `next_hops` for multi-hop LoRa ACKs; never
+                                            // Consult `next_hops.lookup_for_ack` for multi-hop
+                                            // LoRa ACKs (skips `ack_unreliable` routes); never
                                             // stamp the destination's own handle or ours onto a
                                             // multi-hop ACK (would cause intermediate relays to drop).
                                             let ack_next_hop =
                                                 if consumes_rf_duty_cycle && ack_hops > 0 {
                                                     self.next_hops
-                                                        .lookup(hdr.src_id, now_ms)
+                                                        .lookup_for_ack(hdr.src_id, now_ms)
                                                         .filter(|&nh| {
                                                             nh != 0
                                                                 && nh != src_handle
@@ -3219,7 +3240,12 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                     if ack_next_hop.is_some() {
                                                         if let Some(ent) = saved_recent_idx
                                                             .and_then(|i| {
-                                                                self.recently_acked.get_mut(i)
+                                                                self.sessions
+                                                                    .get_mut(idx)
+                                                                    .and_then(Option::as_mut)
+                                                                    .and_then(|st| {
+                                                                        st.recent_acks.get_mut(i)
+                                                                    })
                                                             })
                                                         {
                                                             ent.used_directed_ack = true;
