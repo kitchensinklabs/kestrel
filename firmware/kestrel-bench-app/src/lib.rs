@@ -3419,17 +3419,23 @@ impl<
             while let Some((peer_id, via_ble)) =
                 self.node.poll_reliable_dm_exhausted_with_transport(now)
             {
-                // On a hybrid board (LoRa + BLE), a reactive BLE-tagged DM exhausting MUST NOT
-                // leak onto LoRa and MUST NOT count toward KC-04 teardown of a working LoRa DM session;
-                // demote BLE fast-path for this peer so subsequent sends fall back cleanly to LoRa.
+                // On a hybrid board (`!self.ble_only`), a reactive BLE-tagged DM exhausting MUST
+                // NOT leak onto LoRa and MUST NOT count toward KC-04 teardown of a working LoRa
+                // DM session (`ab7`). Demote the BLE fast-path ONLY when LoRa TX is actually
+                // available to fall back to (`radio_ready && region_configured`); in `RX-ONLY`
+                // (`!region_configured`) or `!radio_ready`, keep the verified BLE slot routable
+                // so subsequent `dm` / `dm_init` / `re_pair` sends continue working over BLE
+                // (`NR-DEMOTE`).
                 if via_ble && !self.ble_only {
-                    self.piconet.demote_dm_fast_path_for(&peer_id);
+                    if self.radio_ready && self.region_configured {
+                        self.piconet.demote_dm_fast_path_for(&peer_id);
+                    }
                     continue;
                 }
                 if self.node.note_dm_delivery_failure(&peer_id) {
                     self.node.remove_dm_session(&peer_id);
                     if via_ble || self.ble_only {
-                        if self.piconet.connected_count() > 0 {
+                        if self.piconet.verified_count() > 0 {
                             let _ =
                                 self.initiate_dm_to_via(peer_id, now.saturating_add(1_200), true);
                         }
@@ -3442,7 +3448,7 @@ impl<
             if let Some(retry) = self.node.poll_reliable_dm_retry(now, &mut retry_buf) {
                 if let Some(rf) = retry_buf.get(..retry.frame_len) {
                     if retry.via_ble || self.ble_only {
-                        if self.piconet.connected_count() > 0 {
+                        if self.piconet.verified_count() > 0 {
                             let _ = self.enqueue_ble_tx(rf, "BLE_DM_RETRY");
                         }
                     } else if self.radio_ready && self.region_configured {
@@ -5615,6 +5621,11 @@ impl<
             );
             if inner_src_authenticated {
                 if let Some(verified_peer) = self.piconet.verified_peer_id(rx_slot) {
+                    if hdr.src_id == verified_peer {
+                        // Lift any prior hybrid BLE DM fast-path demotion once authenticated BLE
+                        // frames from this peer are flowing again (`NR-DEMOTE`).
+                        self.piconet.clear_dm_fast_path_demotion(rx_slot);
+                    }
                     if self.piconet.verified_peer_radio_less(rx_slot)
                         && self.is_explicit_ble_bridge_allowed(&verified_peer)
                         && meta.orig_non_lora

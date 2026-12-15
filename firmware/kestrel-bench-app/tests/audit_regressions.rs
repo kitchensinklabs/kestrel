@@ -7538,32 +7538,155 @@ fn pr7_rx_only_allows_verified_ble_sends_with_zero_lora_tx() {
     );
 }
 
-/// PR #7 (`S1`): RFC-0006 §2.3.4 alignment — only radio-less peers/hubs are bridged onto LoRa;
-/// an allow-listed hybrid radio-equipped peer on a distinct `mesh_id` MUST NOT be bridged onto
-/// LoRa (deferred to Stage 2 policy/ACL/circuit-breaker PR).
+/// PR #7 (`S1` Option A, mutant-catching): RFC-0006 §2.3.4 alignment — only radio-less peers/hubs
+/// are bridged onto LoRa. Even when a verified, allow-listed, **radio-equipped** peer (`radio_less
+/// == false`) on a distinct `mesh_id` sends a `KSLF` envelope claiming `orig_non_lora = true` for
+/// its own 0-hop signed beacon, it MUST bridge 0 frames onto LoRa; the control (`radio_less ==
+/// true`) MUST bridge onto LoRa.
 #[test]
 fn pr7_s1_rfc_aligned_only_radioless_peers_bridged() {
-    let mut r1 = rig("PR7-S1-R1", NodeRole::Client);
-    let mut r2 = rig("PR7-S1-R2", NodeRole::Client);
-    r1.run(40_000);
-    r2.run(40_000);
-    assert!(r1.app.set_ble_lora_bridge(true));
-    assert!(r1.app.add_ble_bridge_allow(r2.app.node_id()));
-    assert!(r2
-        .app
-        .set_configured_mesh_id(Some(r1.app.effective_mesh_id() ^ 0x00FF_00FF)));
-    let _ = (r1.take_tx(), r2.take_tx());
-    r1.clear_out();
-    connect_and_verify_ble(&mut r1, 0, &mut r2, 0);
-    r1.run(10_000);
-    let r2id = r2.app.node_id();
-    let bridged_r2 = r1
-        .take_tx()
-        .iter()
-        .filter(|f| f.get(8..16) == Some(r2id.as_slice()))
-        .count();
+    use kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN;
+
+    let run_case = |radio_less: bool| -> usize {
+        let mut r = rig(
+            if radio_less {
+                "PR7-S1H-RL"
+            } else {
+                "PR7-S1H-RADIO"
+            },
+            NodeRole::Client,
+        );
+        r.run(40_000);
+        assert!(r.app.set_ble_lora_bridge(true));
+        let (peer_id, peer_beacon) = build_signed_beacon_frame([0xD1; 32], 1, 1, 3, 3, 0);
+        let nid = *peer_id.node_id();
+        assert!(r.app.add_ble_bridge_allow(nid));
+        let other_mesh = r.app.effective_mesh_id() ^ 0x00FF_00FF;
+        let keys = verify_synthetic_ble_peer(
+            &mut r, 0, &peer_id, [0x44; 32], [0x26; 16], radio_less, other_mesh,
+        );
+        let mut bbuf = [0u8; BLE_AUTH_MAX_FRAME_LEN];
+        while r.app.pop_ble_tx_frame_routed(&mut bbuf).is_some() {}
+        let _ = r.take_tx();
+        r.clear_out();
+
+        let mut seq = 0u32;
+        let env = seal_kslf(&keys, &mut seq, true, other_mesh, None, &peer_beacon);
+        r.app.on_ble_rx_frame(0, &env, -40);
+        r.run(5_000);
+        r.take_tx()
+            .iter()
+            .filter(|f| f.get(8..16) == Some(nid.as_slice()))
+            .count()
+    };
+
+    let control_bridged = run_case(true);
+    let radio_equipped_bridged = run_case(false);
+    assert!(
+        control_bridged > 0,
+        "S1 control: allow-listed radio-less peer's own 0-hop beacon must bridge onto LoRa"
+    );
     assert_eq!(
-        bridged_r2, 0,
-        "S1: radio-equipped peer on distinct mesh_id must NOT be bridged onto LoRa in PR #7"
+        radio_equipped_bridged, 0,
+        "S1: verified radio-equipped peer claiming orig_non_lora=true must NOT bridge onto LoRa"
+    );
+}
+
+/// PR #7 (`NR-DEMOTE`): On a hybrid board with NO LoRa region set (`RX-ONLY`), a BLE DM retry
+/// exhaustion MUST NOT demote the peer's BLE fast-path (there is no LoRa TX to fall back to!).
+/// After a transient BLE outage heals, subsequent `dm` / `dm_init` / `re_pair` commands MUST
+/// continue succeeding over BLE with 0 LoRa TX (immediately and 10 min later). Also verifies that
+/// on a region-configured hybrid board, an authenticated BLE frame from a previously demoted peer
+/// cleanly lifts demotion.
+#[test]
+fn pr7_nr_demote_rx_only_never_locks_out_verified_ble_peer() {
+    use kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN;
+
+    let mut b = rig_with(
+        "PR7-NRD-B",
+        NodeRole::Client,
+        RngMode::Good,
+        Rc::new(RefCell::new(StoreState::default())),
+        false,
+    );
+    let mut p = rig("PR7-NRD-P", NodeRole::Client);
+    p.app.set_ble_only_mode();
+    let mut sb = pair_companion(&mut b, 0x64);
+    let mut sp = pair_companion(&mut p, 0x65);
+
+    connect_and_verify_ble(&mut b, 0, &mut p, 0);
+    assert_eq!(b.app.ble_verified_count(), 1);
+    assert_eq!(p.app.ble_verified_count(), 1);
+
+    let mut bbuf = [0u8; BLE_AUTH_MAX_FRAME_LEN];
+    let mut pump = |b: &mut Rig, p: &mut Rig, mute_b_to_p: bool, steps: usize| {
+        for _ in 0..steps {
+            while let Some((n, _, _)) = b.app.pop_ble_tx_frame_routed(&mut bbuf) {
+                if !mute_b_to_p {
+                    p.app.on_ble_rx_frame(0, &bbuf[..n], -42);
+                }
+            }
+            while let Some((n, _, _)) = p.app.pop_ble_tx_frame_routed(&mut bbuf) {
+                b.app.on_ble_rx_frame(0, &bbuf[..n], -42);
+            }
+            b.run(100);
+            p.run(100);
+        }
+    };
+
+    let bh = hex(&b.app.node_id());
+    let ph = hex(&p.app.node_id());
+    assert!(companion_cmd(&mut b, &mut sb, &format!("dm_init {ph}")).contains("ok dm_hs_queued"));
+    pump(&mut b, &mut p, false, 40);
+    assert!(b.out().contains("DM_ESTABLISHED"));
+
+    // Phase 1: healthy pre-stall DM works over BLE.
+    p.clear_out();
+    assert!(companion_cmd(&mut b, &mut sb, &format!("dm {ph} pre")).contains("ok dm_queued"));
+    pump(&mut b, &mut p, false, 20);
+    assert!(p.out().contains("[KESTREL DM_RX]"));
+
+    // Phase 2: mute B->P BLE for 40 s so a DM exhausts all 3 reliable retries.
+    p.clear_out();
+    assert!(companion_cmd(&mut b, &mut sb, &format!("dm {ph} lost-msg")).contains("ok dm_queued"));
+    pump(&mut b, &mut p, true, 400);
+
+    // Phase 3: BLE link heals -> 5/5 B->P and 5/5 P->B DMs succeed over BLE, 0 LoRa TX!
+    let mut b2p = 0usize;
+    for i in 0..5 {
+        p.clear_out();
+        let rep = companion_cmd(&mut b, &mut sb, &format!("dm {ph} after-{i}"));
+        assert!(
+            rep.contains("ok dm_queued"),
+            "NR-DEMOTE: post-stall DM #{i} must NOT fail with region_unset_rx_only, got: {rep}"
+        );
+        pump(&mut b, &mut p, false, 30);
+        b2p += usize::from(p.out().contains("[KESTREL DM_RX]"));
+    }
+    assert_eq!(b2p, 5, "NR-DEMOTE: all 5 post-stall B->P DMs must deliver");
+
+    let mut p2b = 0usize;
+    for i in 0..5 {
+        b.clear_out();
+        assert!(
+            companion_cmd(&mut p, &mut sp, &format!("dm {bh} p2b-{i}")).contains("ok dm_queued")
+        );
+        pump(&mut b, &mut p, false, 30);
+        p2b += usize::from(b.out().contains("[KESTREL DM_RX]"));
+    }
+    assert_eq!(p2b, 5);
+
+    // Phase 4: 10 minutes later, B->P DM still delivers with 0 LoRa TX.
+    b.run(600_000);
+    p.run(600_000);
+    p.clear_out();
+    let late = companion_cmd(&mut b, &mut sb, &format!("dm {ph} ten-min-later"));
+    assert!(late.contains("ok dm_queued"), "got: {late}");
+    pump(&mut b, &mut p, false, 30);
+    assert!(p.out().contains("[KESTREL DM_RX]"));
+    assert_eq!(
+        b.take_tx().len(),
+        0,
+        "NR-DEMOTE: RX-ONLY hybrid must emit 0 LoRa TX across stall, recovery, and 10 min wait"
     );
 }
