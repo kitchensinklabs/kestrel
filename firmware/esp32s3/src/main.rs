@@ -1819,15 +1819,25 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let epd_cs = Output::new(hw.gpio4, Level::High, OutputConfig::default());
         let epd_dc = Output::new(hw.gpio5, Level::Low, OutputConfig::default());
         let epd_rst = Output::new(hw.gpio6, Level::High, OutputConfig::default());
-        let epd_busy = Input::new(hw.gpio7, InputConfig::default().with_pull(Pull::Down));
+        let epd_busy = Input::new(hw.gpio7, InputConfig::default().with_pull(Pull::None));
         let epd =
             epd213::Jd79656Epaper::init(epd_spi, epd_cs, epd_dc, epd_rst, epd_busy, vext, delay);
-        if epd.is_panel_present() {
-            console.write_str("[KESTREL EPD] panel=JD79656_V1_1 detected=true auto_pof=0x17A5\r\n");
-        } else {
-            console.write_str(
-                "[KESTREL EPD] panel=missing_or_v12_unsupported detected=false vext=off (fail-closed)\r\n",
+        {
+            use core::fmt::Write as _;
+            let (pd, pu, s1, s2, busy_now) = epd.probe_telemetry();
+            let mut epd_log: heapless::String<160> = heapless::String::new();
+            let _ = write!(
+                epd_log,
+                "[KESTREL EPD] panel={} detected={} probe_pd={} probe_pu={} init_ms={}/{} busy={}\r\n",
+                epd.panel_kind().as_str(),
+                epd.is_panel_present(),
+                pd as u8,
+                pu as u8,
+                s1,
+                s2,
+                busy_now
             );
+            console.write_str(epd_log.as_str());
         }
 
         // Dedicated SPI2 for SX1262 (SCK=9, MOSI=10, MISO=11, NSS=8, RST=12, BUSY=13, DIO1=14).
@@ -1884,6 +1894,14 @@ async fn kestrel_main(hw: BoardPeripherals) {
         );
         app.set_default_ui_theme(UiTheme::Light);
         app.finish_persistent_boot();
+        {
+            use kestrel_bench_app::DisplaySink as _;
+            let mut diag: heapless::String<200> = heapless::String::new();
+            app.display_mut().dump_diagnostics(false, &mut |s| {
+                let _ = diag.push_str(s);
+            });
+            Uart0Console.write_str(diag.as_str());
+        }
 
         let local_info = PiconetInfoRecord {
             proto_ver: KS_BLE_PROTO_VERSION,
@@ -1931,6 +1949,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let app_fut = async {
             const MIN_APPROVE_HOLD_MS: u64 = 400;
             const MAX_APPROVE_HOLD_MS: u64 = 3_000;
+            const MIN_FAULT_WIPE_HOLD_MS: u64 = 5_000;
+            const MAX_FAULT_WIPE_HOLD_MS: u64 = 10_000;
             const MIN_IDLE_HIGH_ARM_MS: u64 = 100;
             const MIN_PAIRING_SETTLE_REJECT_MS: u64 = 250;
 
@@ -2015,7 +2035,10 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     btn_armed = false;
                     btn_high_since = Some(Instant::now());
 
-                    if was_armed && held >= 5_000 && app.is_fault_mode() {
+                    if was_armed
+                        && (MIN_FAULT_WIPE_HOLD_MS..=MAX_FAULT_WIPE_HOLD_MS).contains(&held)
+                        && app.is_fault_mode()
+                    {
                         let _ = app.trigger_factory_reset_recovery();
                     } else if pairing_active {
                         if was_pairing_edge
