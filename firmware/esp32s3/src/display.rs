@@ -584,8 +584,9 @@ pub mod oled {
                 let _ = write!(l6, "BLE TX:{} RX:{}", s.ble_tx_count, s.ble_rx_count);
                 self.draw_str_page(6, 0, l6.as_str(), false);
 
+                let cfp = core::str::from_utf8(&s.companion_fp_hex).unwrap_or("?");
                 let mut l7 = LineBuf::<22>::new();
-                let _ = write!(l7, "PEERS:{} ROUTES:{}", s.peer_count, s.route_count);
+                let _ = write!(l7, "KEY:{}", cfp);
                 self.draw_str_page(7, 0, l7.as_str(), false);
             } else {
                 // OLED Page 1/3: Primary Telemetry Summary
@@ -1624,18 +1625,18 @@ pub mod tft {
 
                 let off_b = format_utc_offset(s.geotz.offset_min);
                 let off_s = core::str::from_utf8(&off_b).unwrap_or("+00:00");
+                let cfp = core::str::from_utf8(&s.companion_fp_hex).unwrap_or("?");
                 let mut l3 = LineBuf::<48>::new();
                 let _ = write!(
                     l3,
-                    "{}.{:03}M SF{} BW{} P:{} TZ:{} GW:{}",
+                    "{}.{:03}M SF{} P:{} KEY:{}",
                     s.freq_hz / 1_000_000,
                     (s.freq_hz % 1_000_000) / 1_000,
                     s.sf,
-                    s.bw_khz,
                     s.peer_count,
-                    off_s,
-                    if s.gw_bridge_master { "ON" } else { "OFF" }
+                    cfp
                 );
+                let _ = off_s;
                 draw_text_1x(c, 14, 87, l3.as_str(), 48, p.cyan, p.card);
 
                 draw_card(

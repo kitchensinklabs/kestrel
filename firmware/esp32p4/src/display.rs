@@ -1781,7 +1781,11 @@ impl DisplaySink for Rm69a10Display<'_> {
                     p.card,
                 );
                 let nid = core::str::from_utf8(&s.node_id_hex).unwrap_or("?");
-                draw_text(fb, 44, 372, 4, nid, p.text, p.card);
+                draw_text(fb, 44, 366, 4, nid, p.text, p.card);
+                let cfp = core::str::from_utf8(&s.companion_fp_hex).unwrap_or("?");
+                let mut l_key = LineBuf::<24>::new();
+                let _ = write!(l_key, "KEY:{}", cfp);
+                draw_text(fb, 44, 412, 2, l_key.as_str(), p.muted, p.card);
 
                 draw_card(fb, 24, 452, WIDTH - 48, 118, p.cyan, &p);
                 draw_text(fb, 44, 468, 2, "LORA PHY + RX WATCHDOG", p.muted, p.card);

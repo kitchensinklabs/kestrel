@@ -140,22 +140,28 @@ impl<'d> Xl9535<'d> {
 
     /// Poll GT9895 capacitive touch controller (`0x5D` on I2C0) for first finger `(x, y)`
     /// scaled to the `568×1232` RM69A10 portrait coordinate space.
-    fn poll_gt9895_touch(&mut self) -> Option<(usize, usize)> {
+    ///
+    /// Returns `Err(())` on I2C errors or out-of-range finger counts (`> 10`) so callers treat
+    /// bus glitches as "no change" rather than a false finger-lift event.
+    fn poll_gt9895_touch(&mut self) -> Result<Option<(usize, usize)>, ()> {
         const GT9895_ADDR: u8 = 0x5D;
         const TOUCH_INFO_REG: [u8; 4] = [0x00, 0x01, 0x03, 0x08];
         let mut buf = [0u8; 16];
         self.i2c
             .write_read(GT9895_ADDR, &TOUCH_INFO_REG, &mut buf)
-            .ok()?;
+            .map_err(|_| ())?;
         let fingers = buf[2];
-        if fingers == 0 || fingers > 10 {
-            return None;
+        if fingers == 0 {
+            return Ok(None);
+        }
+        if fingers > 10 {
+            return Err(());
         }
         let raw_x = u16::from_le_bytes([buf[10], buf[11]]) as usize;
         let raw_y = u16::from_le_bytes([buf[12], buf[13]]) as usize;
         let x = ((raw_x * display::WIDTH) / 1060).min(display::WIDTH - 1);
         let y = ((raw_y * display::HEIGHT) / 2400).min(display::HEIGHT - 1);
-        Some((x, y))
+        Ok(Some((x, y)))
     }
 
     fn set_c6_enable(&mut self, en: bool) -> Result<(), RadioError> {
@@ -626,6 +632,9 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
         // and confirm strictly on release so a resting finger or tap-under-SAS race can never bond.
         let mut idle_armed_pair_sas: Option<u32> = None;
         let mut pair_touch_hold: Option<(u64, u32)> = None;
+        let mut no_finger_streak: u8 = 0;
+        let mut prev_pairing_active = false;
+        let mut pair_end_guard_until_ms: u64 = 0;
         let mut last_poll_ms: u64 = 0;
         let mut last_touch_poll_ms: u64 = 0;
         let mut last_touch_action_ms: u64 = 0;
@@ -690,288 +699,321 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                 }
             }
 
+            let pairing_now = app_ref.has_pending_companion_pairing();
+            if prev_pairing_active && !pairing_now {
+                // Guard against a finger already descending to tap PAIR+/REJ right as the 60 s
+                // timeout expires accidentally firing a LoRa TX or beacon.
+                pair_end_guard_until_ms = now.saturating_add(2_000);
+                idle_armed_pair_sas = None;
+                pair_touch_hold = None;
+            }
+            prev_pairing_active = pairing_now;
+
             let touch_poll_interval = if kb_open { 15 } else { 25 };
             if has_gt9895_0x5d && now.saturating_sub(last_touch_poll_ms) >= touch_poll_interval {
                 last_touch_poll_ms = now;
-                if let Some((tx, ty)) = app_ref.bus_mut().xl9535.poll_gt9895_touch() {
-                    // KC-10 (`KA-56`): On ESP32-P4, holding anywhere on the AMOLED touchscreen
-                    // continuously for >= 5 s while in FAULT mode triggers KENC factory reset.
-                    if app_ref.is_fault_mode() {
-                        match fault_touch_down_since_ms {
-                            None => fault_touch_down_since_ms = Some(now),
-                            Some(t0) if now.saturating_sub(t0) >= 5_000 => {
-                                fault_touch_down_since_ms = None;
-                                let _ = app_ref.trigger_factory_reset_recovery();
-                            }
-                            _ => {}
-                        }
-                    } else {
-                        fault_touch_down_since_ms = None;
+                match app_ref.bus_mut().xl9535.poll_gt9895_touch() {
+                    Err(()) => {
+                        // Treat I2C read errors or garbage finger counts as "no change" so a
+                        // resting finger can never falsely arm or confirm on release.
                     }
-                    let debounce_ms = if kb_open { 65 } else { 260 };
-                    if !touch_was_down && now.saturating_sub(last_touch_action_ms) >= debounce_ms {
-                        last_touch_action_ms = now;
-                        if let Some(action) =
-                            display::hit_test_touch(tx, ty, app_ref.ui_page(), kb_open, kb_layer)
-                        {
-                            match action {
-                                display::TouchAction::Beacon => {
-                                    if app_ref.has_pending_companion_pairing() {
-                                        if idle_armed_pair_sas.is_some() {
-                                            idle_armed_pair_sas = None;
-                                            let _ = app_ref.reject_companion_pairing();
-                                        }
-                                    } else {
-                                        app_ref.trigger_beacon();
-                                    }
+                    Ok(Some((tx, ty))) => {
+                        no_finger_streak = 0;
+                        // KC-10 (`KA-56`): On ESP32-P4, holding anywhere on the AMOLED touchscreen
+                        // continuously for >= 5 s while in FAULT mode triggers KENC factory reset.
+                        if app_ref.is_fault_mode() {
+                            match fault_touch_down_since_ms {
+                                None => fault_touch_down_since_ms = Some(now),
+                                Some(t0) if now.saturating_sub(t0) >= 5_000 => {
+                                    fault_touch_down_since_ms = None;
+                                    let _ = app_ref.trigger_factory_reset_recovery();
                                 }
-                                display::TouchAction::ActionButton => {
-                                    if app_ref.has_pending_companion_pairing() {
-                                        if let Some(armed_sas) = idle_armed_pair_sas {
-                                            pair_touch_hold = Some((now, armed_sas));
-                                            app_ref.mark_pairing_hold_armed(armed_sas);
+                                _ => {}
+                            }
+                        } else {
+                            fault_touch_down_since_ms = None;
+                        }
+                        let debounce_ms = if kb_open { 65 } else { 260 };
+                        if !touch_was_down
+                            && now.saturating_sub(last_touch_action_ms) >= debounce_ms
+                        {
+                            last_touch_action_ms = now;
+                            if let Some(action) = display::hit_test_touch(
+                                tx,
+                                ty,
+                                app_ref.ui_page(),
+                                kb_open,
+                                kb_layer,
+                            ) {
+                                match action {
+                                    display::TouchAction::Beacon => {
+                                        if app_ref.has_pending_companion_pairing() {
+                                            if idle_armed_pair_sas.is_some() {
+                                                idle_armed_pair_sas = None;
+                                                let _ = app_ref.reject_companion_pairing();
+                                            }
+                                        } else if now >= pair_end_guard_until_ms {
+                                            app_ref.trigger_beacon();
                                         }
-                                    } else {
-                                        app_ref.trigger_action_button(
-                                            "P4 AMOLED touch ping!",
-                                            "P4 Noise_IK DM ping!",
+                                    }
+                                    display::TouchAction::ActionButton => {
+                                        if app_ref.has_pending_companion_pairing() {
+                                            if let Some(armed_sas) = idle_armed_pair_sas {
+                                                pair_touch_hold = Some((now, armed_sas));
+                                                app_ref.mark_pairing_hold_armed(armed_sas);
+                                            }
+                                        } else if now >= pair_end_guard_until_ms {
+                                            app_ref.trigger_action_button(
+                                                "P4 AMOLED touch ping!",
+                                                "P4 Noise_IK DM ping!",
+                                            );
+                                        }
+                                    }
+                                    display::TouchAction::SelectPage(page) => {
+                                        if kb_open {
+                                            kb_open = false;
+                                            kb_pressed = None;
+                                            bksp_held_since_ms = None;
+                                            app_ref.set_kb_ui(false, kb_layer, None);
+                                        }
+                                        app_ref.set_ui_page(page);
+                                    }
+                                    display::TouchAction::ToggleTheme => {
+                                        app_ref.toggle_ui_theme();
+                                    }
+                                    display::TouchAction::SelectPeer(idx) => {
+                                        app_ref.select_peer_by_index(Some(idx));
+                                    }
+                                    display::TouchAction::SelectFilter(flt) => {
+                                        app_ref.set_chat_filter(flt);
+                                    }
+                                    display::TouchAction::ToggleBridgeMaster => {
+                                        app_ref.toggle_gw_bridge();
+                                    }
+                                    display::TouchAction::BlePill => {
+                                        if kb_open {
+                                            kb_open = false;
+                                            kb_pressed = None;
+                                            app_ref.set_kb_ui(false, kb_layer, None);
+                                        }
+                                        if app_ref.is_ble_connected() {
+                                            let next = if app_ref.ui_page() == 3 { 2 } else { 3 };
+                                            app_ref.set_ui_page(next);
+                                        } else {
+                                            BLE_RESCAN_SIGNAL.signal(());
+                                            app_ref.notify_ble_rescan();
+                                        }
+                                    }
+                                    display::TouchAction::CycleBrightness => {
+                                        brightness_idx =
+                                            (brightness_idx + 1) % BRIGHTNESS_STEPS.len();
+                                        let (pct, raw) = BRIGHTNESS_STEPS[brightness_idx];
+                                        app_ref.display_mut().set_brightness(raw);
+                                        app_ref.set_brightness_pct(pct);
+                                    }
+                                    display::TouchAction::OpenKeyboard => {
+                                        app_ref.set_ui_page(1);
+                                        kb_open = true;
+                                        kb_layer = if compose_len == 0 { 1 } else { 0 };
+                                        kb_pressed = None;
+                                        app_ref.set_kb_and_compose(
+                                            true,
+                                            kb_layer,
+                                            None,
+                                            compose_buf.get(..compose_len).unwrap_or(&[]),
                                         );
                                     }
-                                }
-                                display::TouchAction::SelectPage(page) => {
-                                    if kb_open {
+                                    display::TouchAction::CloseKeyboard => {
                                         kb_open = false;
                                         kb_pressed = None;
                                         bksp_held_since_ms = None;
                                         app_ref.set_kb_ui(false, kb_layer, None);
                                     }
-                                    app_ref.set_ui_page(page);
-                                }
-                                display::TouchAction::ToggleTheme => {
-                                    app_ref.toggle_ui_theme();
-                                }
-                                display::TouchAction::SelectPeer(idx) => {
-                                    app_ref.select_peer_by_index(Some(idx));
-                                }
-                                display::TouchAction::SelectFilter(flt) => {
-                                    app_ref.set_chat_filter(flt);
-                                }
-                                display::TouchAction::ToggleBridgeMaster => {
-                                    app_ref.toggle_gw_bridge();
-                                }
-                                display::TouchAction::BlePill => {
-                                    if kb_open {
-                                        kb_open = false;
+                                    display::TouchAction::KbCycleTarget => {
+                                        app_ref.cycle_target_peer();
+                                    }
+                                    display::TouchAction::KbClear => {
+                                        compose_len = 0;
+                                        kb_layer = 1;
                                         kb_pressed = None;
-                                        app_ref.set_kb_ui(false, kb_layer, None);
+                                        app_ref.set_kb_and_compose(true, kb_layer, None, &[]);
                                     }
-                                    if app_ref.is_ble_connected() {
-                                        let next = if app_ref.ui_page() == 3 { 2 } else { 3 };
-                                        app_ref.set_ui_page(next);
-                                    } else {
-                                        BLE_RESCAN_SIGNAL.signal(());
-                                        app_ref.notify_ble_rescan();
-                                    }
-                                }
-                                display::TouchAction::CycleBrightness => {
-                                    brightness_idx = (brightness_idx + 1) % BRIGHTNESS_STEPS.len();
-                                    let (pct, raw) = BRIGHTNESS_STEPS[brightness_idx];
-                                    app_ref.display_mut().set_brightness(raw);
-                                    app_ref.set_brightness_pct(pct);
-                                }
-                                display::TouchAction::OpenKeyboard => {
-                                    app_ref.set_ui_page(1);
-                                    kb_open = true;
-                                    kb_layer = if compose_len == 0 { 1 } else { 0 };
-                                    kb_pressed = None;
-                                    app_ref.set_kb_and_compose(
-                                        true,
-                                        kb_layer,
-                                        None,
-                                        compose_buf.get(..compose_len).unwrap_or(&[]),
-                                    );
-                                }
-                                display::TouchAction::CloseKeyboard => {
-                                    kb_open = false;
-                                    kb_pressed = None;
-                                    bksp_held_since_ms = None;
-                                    app_ref.set_kb_ui(false, kb_layer, None);
-                                }
-                                display::TouchAction::KbCycleTarget => {
-                                    app_ref.cycle_target_peer();
-                                }
-                                display::TouchAction::KbClear => {
-                                    compose_len = 0;
-                                    kb_layer = 1;
-                                    kb_pressed = None;
-                                    app_ref.set_kb_and_compose(true, kb_layer, None, &[]);
-                                }
-                                display::TouchAction::KbKey { row, col, key } => {
-                                    kb_pressed = Some((row, col));
-                                    match key {
-                                        display::KbKey::Char(ch) => {
-                                            if let Some(dst) = compose_buf.get_mut(compose_len) {
-                                                *dst = ch;
-                                                compose_len += 1;
-                                            }
-                                            if kb_layer == 1 {
-                                                kb_layer = 0;
-                                            }
-                                            app_ref.set_kb_and_compose(
-                                                true,
-                                                kb_layer,
-                                                kb_pressed,
-                                                compose_buf.get(..compose_len).unwrap_or(&[]),
-                                            );
-                                        }
-                                        display::KbKey::Space => {
-                                            let prev_ch = compose_len
-                                                .checked_sub(1)
-                                                .and_then(|i| compose_buf.get(i).copied());
-                                            if let Some(dst) = compose_buf.get_mut(compose_len) {
-                                                *dst = b' ';
-                                                compose_len += 1;
-                                            }
-                                            // Auto-capitalize after sentence punctuation `. ` / `! ` / `? `
-                                            if kb_layer == 0
-                                                && matches!(prev_ch, Some(b'.' | b'!' | b'?'))
-                                            {
-                                                kb_layer = 1;
-                                            }
-                                            app_ref.set_kb_and_compose(
-                                                true,
-                                                kb_layer,
-                                                kb_pressed,
-                                                compose_buf.get(..compose_len).unwrap_or(&[]),
-                                            );
-                                        }
-                                        display::KbKey::Backspace => {
-                                            if compose_len > 0 {
-                                                compose_len -= 1;
-                                            }
-                                            if compose_len == 0 && kb_layer == 0 {
-                                                kb_layer = 1;
-                                            }
-                                            bksp_held_since_ms = Some(now);
-                                            bksp_last_rep_ms = now;
-                                            app_ref.set_kb_and_compose(
-                                                true,
-                                                kb_layer,
-                                                kb_pressed,
-                                                compose_buf.get(..compose_len).unwrap_or(&[]),
-                                            );
-                                        }
-                                        display::KbKey::Shift => {
-                                            kb_layer = match kb_layer {
-                                                0 => 1,
-                                                1 => 2,
-                                                _ => 0,
-                                            };
-                                            app_ref.set_kb_ui(true, kb_layer, kb_pressed);
-                                        }
-                                        display::KbKey::ToggleNum => {
-                                            kb_layer = if kb_layer >= 3 {
-                                                if compose_len == 0 {
-                                                    1
-                                                } else {
-                                                    0
+                                    display::TouchAction::KbKey { row, col, key } => {
+                                        kb_pressed = Some((row, col));
+                                        match key {
+                                            display::KbKey::Char(ch) => {
+                                                if let Some(dst) = compose_buf.get_mut(compose_len)
+                                                {
+                                                    *dst = ch;
+                                                    compose_len += 1;
                                                 }
-                                            } else {
-                                                3
-                                            };
-                                            app_ref.set_kb_ui(true, kb_layer, kb_pressed);
-                                        }
-                                        display::KbKey::ToggleSym => {
-                                            kb_layer = if kb_layer == 4 { 3 } else { 4 };
-                                            app_ref.set_kb_ui(true, kb_layer, kb_pressed);
-                                        }
-                                        display::KbKey::Send => {
-                                            if compose_len > 0 {
-                                                if let Ok(msg) = core::str::from_utf8(
-                                                    compose_buf.get(..compose_len).unwrap_or(&[]),
-                                                ) {
-                                                    app_ref.send_composed_message(msg);
+                                                if kb_layer == 1 {
+                                                    kb_layer = 0;
                                                 }
-                                                compose_len = 0;
-                                                kb_layer = 1;
-                                                kb_pressed = None;
                                                 app_ref.set_kb_and_compose(
                                                     true,
                                                     kb_layer,
-                                                    None,
-                                                    &[],
+                                                    kb_pressed,
+                                                    compose_buf.get(..compose_len).unwrap_or(&[]),
                                                 );
-                                            } else if app_ref.selected_peer().is_some() {
-                                                app_ref.initiate_selected_dm();
+                                            }
+                                            display::KbKey::Space => {
+                                                let prev_ch = compose_len
+                                                    .checked_sub(1)
+                                                    .and_then(|i| compose_buf.get(i).copied());
+                                                if let Some(dst) = compose_buf.get_mut(compose_len)
+                                                {
+                                                    *dst = b' ';
+                                                    compose_len += 1;
+                                                }
+                                                // Auto-capitalize after sentence punctuation `. ` / `! ` / `? `
+                                                if kb_layer == 0
+                                                    && matches!(prev_ch, Some(b'.' | b'!' | b'?'))
+                                                {
+                                                    kb_layer = 1;
+                                                }
+                                                app_ref.set_kb_and_compose(
+                                                    true,
+                                                    kb_layer,
+                                                    kb_pressed,
+                                                    compose_buf.get(..compose_len).unwrap_or(&[]),
+                                                );
+                                            }
+                                            display::KbKey::Backspace => {
+                                                if compose_len > 0 {
+                                                    compose_len -= 1;
+                                                }
+                                                if compose_len == 0 && kb_layer == 0 {
+                                                    kb_layer = 1;
+                                                }
+                                                bksp_held_since_ms = Some(now);
+                                                bksp_last_rep_ms = now;
+                                                app_ref.set_kb_and_compose(
+                                                    true,
+                                                    kb_layer,
+                                                    kb_pressed,
+                                                    compose_buf.get(..compose_len).unwrap_or(&[]),
+                                                );
+                                            }
+                                            display::KbKey::Shift => {
+                                                kb_layer = match kb_layer {
+                                                    0 => 1,
+                                                    1 => 2,
+                                                    _ => 0,
+                                                };
+                                                app_ref.set_kb_ui(true, kb_layer, kb_pressed);
+                                            }
+                                            display::KbKey::ToggleNum => {
+                                                kb_layer = if kb_layer >= 3 {
+                                                    if compose_len == 0 {
+                                                        1
+                                                    } else {
+                                                        0
+                                                    }
+                                                } else {
+                                                    3
+                                                };
+                                                app_ref.set_kb_ui(true, kb_layer, kb_pressed);
+                                            }
+                                            display::KbKey::ToggleSym => {
+                                                kb_layer = if kb_layer == 4 { 3 } else { 4 };
+                                                app_ref.set_kb_ui(true, kb_layer, kb_pressed);
+                                            }
+                                            display::KbKey::Send => {
+                                                if compose_len > 0 {
+                                                    if let Ok(msg) = core::str::from_utf8(
+                                                        compose_buf
+                                                            .get(..compose_len)
+                                                            .unwrap_or(&[]),
+                                                    ) {
+                                                        app_ref.send_composed_message(msg);
+                                                    }
+                                                    compose_len = 0;
+                                                    kb_layer = 1;
+                                                    kb_pressed = None;
+                                                    app_ref.set_kb_and_compose(
+                                                        true,
+                                                        kb_layer,
+                                                        None,
+                                                        &[],
+                                                    );
+                                                } else if app_ref.selected_peer().is_some() {
+                                                    app_ref.initiate_selected_dm();
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
-                    } else if touch_was_down {
-                        // Cancel in-progress pairing hold if finger slides off ActionButton.
-                        if pair_touch_hold.is_some() {
-                            let still_on_action = matches!(
-                                display::hit_test_touch(
-                                    tx,
-                                    ty,
-                                    app_ref.ui_page(),
-                                    kb_open,
-                                    kb_layer
-                                ),
-                                Some(display::TouchAction::ActionButton)
-                            );
-                            if !still_on_action {
-                                pair_touch_hold = None;
-                                app_ref.clear_pairing_hold_arm();
+                        } else if touch_was_down {
+                            // Cancel in-progress pairing hold if finger slides off ActionButton.
+                            if pair_touch_hold.is_some() {
+                                let still_on_action = matches!(
+                                    display::hit_test_touch(
+                                        tx,
+                                        ty,
+                                        app_ref.ui_page(),
+                                        kb_open,
+                                        kb_layer
+                                    ),
+                                    Some(display::TouchAction::ActionButton)
+                                );
+                                if !still_on_action {
+                                    pair_touch_hold = None;
+                                    app_ref.clear_pairing_hold_arm();
+                                }
                             }
-                        }
-                        if kb_open {
-                            // Hold-to-repeat on Backspace (`DEL`) after 420 ms initial hold
-                            if let Some(held_since) = bksp_held_since_ms {
-                                if now.saturating_sub(held_since) >= 420
-                                    && now.saturating_sub(bksp_last_rep_ms) >= 85
-                                    && compose_len > 0
-                                {
-                                    bksp_last_rep_ms = now;
-                                    compose_len -= 1;
-                                    if compose_len == 0 && kb_layer == 0 {
-                                        kb_layer = 1;
+                            if kb_open {
+                                // Hold-to-repeat on Backspace (`DEL`) after 420 ms initial hold
+                                if let Some(held_since) = bksp_held_since_ms {
+                                    if now.saturating_sub(held_since) >= 420
+                                        && now.saturating_sub(bksp_last_rep_ms) >= 85
+                                        && compose_len > 0
+                                    {
+                                        bksp_last_rep_ms = now;
+                                        compose_len -= 1;
+                                        if compose_len == 0 && kb_layer == 0 {
+                                            kb_layer = 1;
+                                        }
+                                        app_ref.set_kb_and_compose(
+                                            true,
+                                            kb_layer,
+                                            kb_pressed,
+                                            compose_buf.get(..compose_len).unwrap_or(&[]),
+                                        );
                                     }
-                                    app_ref.set_kb_and_compose(
-                                        true,
-                                        kb_layer,
-                                        kb_pressed,
-                                        compose_buf.get(..compose_len).unwrap_or(&[]),
-                                    );
                                 }
                             }
                         }
+                        touch_was_down = true;
                     }
-                    touch_was_down = true;
-                } else {
-                    if let Some((t0, armed_sas)) = pair_touch_hold.take() {
-                        if now.saturating_sub(t0) >= 400 && app_ref.has_pending_companion_pairing()
-                        {
-                            let _ =
-                                app_ref.confirm_companion_pairing_if_armed(Some(armed_sas), false);
-                        } else {
-                            app_ref.clear_pairing_hold_arm();
+                    Ok(None) => {
+                        no_finger_streak = no_finger_streak.saturating_add(1);
+                        if no_finger_streak >= 2 {
+                            if let Some((t0, armed_sas)) = pair_touch_hold.take() {
+                                if now.saturating_sub(t0) >= 400
+                                    && app_ref.has_pending_companion_pairing()
+                                {
+                                    let _ = app_ref
+                                        .confirm_companion_pairing_if_armed(Some(armed_sas), false);
+                                } else {
+                                    app_ref.clear_pairing_hold_arm();
+                                }
+                            }
+                            if kb_pressed.is_some() {
+                                kb_pressed = None;
+                                if kb_open {
+                                    app_ref.set_kb_ui(true, kb_layer, None);
+                                }
+                            }
+                            bksp_held_since_ms = None;
+                            fault_touch_down_since_ms = None;
+                            touch_was_down = false;
+                            // Capture pairing arm snapshot strictly after >= 2 consecutive
+                            // clean no-finger samples and >= 500 ms continuous on-glass SAS dwell.
+                            idle_armed_pair_sas = app_ref.pairing_sas_ready_with_dwell(500);
                         }
                     }
-                    if kb_pressed.is_some() {
-                        kb_pressed = None;
-                        if kb_open {
-                            app_ref.set_kb_ui(true, kb_layer, None);
-                        }
-                    }
-                    bksp_held_since_ms = None;
-                    fault_touch_down_since_ms = None;
-                    touch_was_down = false;
-                    // Capture pairing arm snapshot strictly at a no-finger sample after >= 500 ms
-                    // of continuous on-glass SAS visibility.
-                    idle_armed_pair_sas = app_ref.pairing_sas_ready_with_dwell(500);
                 }
             }
             embassy_futures::yield_now().await;

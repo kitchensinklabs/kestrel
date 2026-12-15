@@ -203,6 +203,7 @@ pub struct KencFlashStorage<F: RawFlash, G: CryptoRng> {
     dek: [u8; 32],
     active: ActiveSlot,
     generation: u64,
+    poisoned: bool,
     cache: [u8; MAX_SLOT_SIZE],
 }
 
@@ -421,6 +422,7 @@ impl<F: RawFlash, G: CryptoRng> KencFlashStorage<F, G> {
                             dek,
                             active: ActiveSlot::SlotA,
                             generation: migrated_gen,
+                            poisoned: false,
                             cache,
                         };
                         return Ok(store);
@@ -448,6 +450,7 @@ impl<F: RawFlash, G: CryptoRng> KencFlashStorage<F, G> {
             dek,
             active,
             generation,
+            poisoned: false,
             cache,
         };
         if store.active == ActiveSlot::None {
@@ -790,6 +793,11 @@ impl<F: RawFlash, G: CryptoRng> SecureStorage for KencFlashStorage<F, G> {
 
     #[inline(never)]
     fn write(&mut self, key: &str, value: &[u8]) -> Result<(), StorageError> {
+        // Security: never seal or program flash after a factory_reset (even a partial/failed one)
+        // or while the DEK has been zeroized.
+        if self.poisoned || self.dek.iter().all(|&b| b == 0) {
+            return Err(StorageError::Io);
+        }
         let key_bytes = key.as_bytes();
         if key_bytes.is_empty()
             || key_bytes.len() > KENC_MAX_FILENAME_LEN
@@ -966,6 +974,7 @@ impl<F: RawFlash, G: CryptoRng> PersistentStorage for KencFlashStorage<F, G> {
             }
         }
         self.dek.zeroize();
+        self.poisoned = true;
         self.init_empty_cache();
         self.active = ActiveSlot::None;
         self.generation = 0;
@@ -977,6 +986,9 @@ impl<F: RawFlash, G: CryptoRng> PersistentStorage for KencFlashStorage<F, G> {
 
     #[inline(never)]
     fn commit_dual_slot(&mut self) -> Result<(), StorageError> {
+        if self.poisoned || self.dek.iter().all(|&b| b == 0) {
+            return Err(StorageError::Io);
+        }
         if self.active == ActiveSlot::None {
             return Ok(());
         }

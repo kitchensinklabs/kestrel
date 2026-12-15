@@ -934,6 +934,24 @@ fn ab9_pr16_pairing_hold_grace_straddling_60s_dwell_and_cooldown() {
     sh.out.borrow_mut().clear();
     assert!(app.confirm_companion_pairing_if_armed(armed_rb, false));
     assert!(app.companion.has_tentative_bond());
+    // Rogue XX1 while tentative bond is awaiting `@KS PINNED` MUST be refused (`pairing_pending`).
+    {
+        let mut hs_rogue = CompanionHandshake::new([0x29; 32], [0x59; 32], true).unwrap();
+        let mut m1 = [0u8; 128];
+        let n1 = hs_rogue.write_msg1(&[], &mut m1).unwrap();
+        sh.out.borrow_mut().clear();
+        sh.input
+            .borrow_mut()
+            .extend(std::format!("@KS XX1 {}\n", hex_enc(&m1[..n1])).bytes());
+        sh.now.set(71_000);
+        app.poll();
+        assert!(
+            sh.out.borrow().contains("@KS ERR pairing_pending"),
+            "XX1 during tentative window must be rejected, got: {}",
+            sh.out.borrow()
+        );
+        assert!(app.companion.has_tentative_bond());
+    }
     // Host never sends `@KS PINNED`; advance 9.9 s -> still tentative; 10.0 s -> rolled back!
     sh.now.set(80_499);
     app.poll();
@@ -943,6 +961,10 @@ fn ab9_pr16_pairing_hold_grace_straddling_60s_dwell_and_cooldown() {
     app.poll();
     assert!(!app.companion.has_tentative_bond());
     assert!(!app.companion.is_authorized());
+    assert!(
+        !app.has_pending_companion_pairing(),
+        "10 s rollback must clear the tentative session so fresh XX1 is not stuck"
+    );
     assert!(sh.out.borrow().contains("@KS ERR pairing_not_completed"));
     assert_eq!(
         core::str::from_utf8(&app.headline[..app.headline_len]).unwrap(),
@@ -956,9 +978,9 @@ fn ab9_pr16_pairing_hold_grace_straddling_60s_dwell_and_cooldown() {
         "rolled-back tentative bond must NEVER be persisted to KENC flash"
     );
 
-    // 2. Second pairing: hold past 5 s grace (65 s) expires; new press after 60 s never arms;
+    // 2. Second pairing immediately after 10 s rollback (NO manual unpair!): fresh XX1 MUST be
+    //    accepted, then hold past 5 s grace (65 s) expires; new press after 60 s never arms;
     //    2 timeouts in a row trigger visible 30 s cooldown.
-    app.companion.unpair_bonded_client();
     start_pairing(&mut app, &sh, 0x22, 100_000);
     sh.now.set(159_500);
     let armed2 = app.pairing_sas_armed_on_press();
@@ -1018,6 +1040,7 @@ fn ab10_pr16_storage_honesty_non_short_circuit_reset_and_action_button_arm() {
         mem: [u8; SECTOR_SIZE * 5],
         fail_erase_offset: Rc<Cell<Option<u32>>>,
         erased_offsets: Rc<RefCell<Vec<u32>>>,
+        write_count: Rc<Cell<u32>>,
     }
     impl RawFlash for PartialFailFlash {
         fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), StorageError> {
@@ -1035,6 +1058,7 @@ fn ab10_pr16_storage_honesty_non_short_circuit_reset_and_action_button_arm() {
             Ok(())
         }
         fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
+            self.write_count.set(self.write_count.get() + 1);
             let off = offset as usize;
             self.mem[off..off + data.len()].copy_from_slice(data);
             Ok(())
@@ -1053,11 +1077,13 @@ fn ab10_pr16_storage_honesty_non_short_circuit_reset_and_action_button_arm() {
     ];
     let erased = Rc::new(RefCell::new(Vec::new()));
     let fail_off = Rc::new(Cell::new(None));
+    let write_count = Rc::new(Cell::new(0u32));
     let mut kenc = KencFlashStorage::open(
         PartialFailFlash {
             mem: [0xFFu8; SECTOR_SIZE * 5],
             fail_erase_offset: fail_off.clone(),
             erased_offsets: erased.clone(),
+            write_count: write_count.clone(),
         },
         Rng([0xAA; 32], 0),
         0,
@@ -1074,6 +1100,15 @@ fn ab10_pr16_storage_honesty_non_short_circuit_reset_and_action_button_arm() {
         expected_sectors,
         "KencFlashStorage::factory_reset must attempt all 5 sectors without short-circuiting"
     );
+    // MUST 1 guard: a write after a failed factory_reset MUST fail closed with ZERO flash writes
+    // (never sealing secrets under a zeroized DEK!).
+    let writes_before = write_count.get();
+    assert_eq!(kenc.write("role.bin", &[2]), Err(StorageError::Io));
+    assert_eq!(
+        write_count.get(),
+        writes_before,
+        "poisoned KencFlashStorage must perform zero flash writes after failed factory_reset"
+    );
 
     erased.borrow_mut().clear();
     let mut fault_rfs: crate::storage::ResilientFlashStorage<PartialFailFlash, Rng> =
@@ -1082,6 +1117,7 @@ fn ab10_pr16_storage_honesty_non_short_circuit_reset_and_action_button_arm() {
                 mem: [0xAAu8; SECTOR_SIZE * 5],
                 fail_erase_offset: Rc::new(Cell::new(Some(0))),
                 erased_offsets: erased.clone(),
+                write_count: Rc::new(Cell::new(0)),
             },
             slot_a_offset: 0,
             slot_b_offset: (SECTOR_SIZE * 2) as u32,
@@ -1187,16 +1223,9 @@ fn ab10_pr16_storage_honesty_non_short_circuit_reset_and_action_button_arm() {
         "trigger_action_button must refuse confirmation while SAS is not yet visible on glass"
     );
 
-    // Failing factory reset sets visible "FACTORY RESET ERR" headline.
-    fail_writes.set(true);
-    assert!(!app.trigger_factory_reset_recovery());
-    assert_eq!(
-        core::str::from_utf8(&app.headline[..app.headline_len]).unwrap(),
-        "FACTORY RESET ERR"
-    );
-
     // Console `role` and `pair_unpair` under failing KENC write must report failure honestly
     // and never drop an active RAM companion bond when persistence fails.
+    fail_writes.set(true);
     #[cfg(feature = "debug-plaintext-cli")]
     {
         sh.out.borrow_mut().clear();
@@ -1223,4 +1252,16 @@ fn ab10_pr16_storage_honesty_non_short_circuit_reset_and_action_button_arm() {
             sh.out.borrow()
         );
     }
+
+    // MUST 1 guard: failing factory reset sets visible "FACTORY RESET ERR" headline AND poisons
+    // `storage_ok = false` unconditionally so no subsequent write can seal under a zeroed DEK.
+    assert!(!app.trigger_factory_reset_recovery());
+    assert!(
+        !app.storage_ok,
+        "failed factory_reset_recovery must poison storage_ok unconditionally"
+    );
+    assert_eq!(
+        core::str::from_utf8(&app.headline[..app.headline_len]).unwrap(),
+        "FACTORY RESET ERR"
+    );
 }

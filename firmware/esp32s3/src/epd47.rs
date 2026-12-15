@@ -1061,7 +1061,12 @@ impl DisplaySink for Ed047Epaper {
                     if s.ble_connected { "UP" } else { "SCAN" },
                     if s.gw_bridge_master { "ON" } else { "CLOSED" }
                 );
-                self.draw_text(16, 134, 1, l_ble.as_str(), fg_w, bg_w);
+                self.draw_text(16, 130, 1, l_ble.as_str(), fg_w, bg_w);
+
+                let cfp = core::str::from_utf8(&s.companion_fp_hex).unwrap_or("?");
+                let mut l_key = LineBuf::<24>::new();
+                let _ = write!(l_key, "KEY:{}", cfp);
+                self.draw_text(16, 144, 1, l_key.as_str(), fg_w, bg_w);
 
                 // Right Card: Live Mesh Counters
                 self.draw_box(244, 42, 228, 120, fg_w);
@@ -1321,5 +1326,7 @@ fn core1_paint_worker(mut hw: Ed047Hardware<'static>) -> ! {
 
         // HV rails are guaranteed discharged (`0x00`) and zero locks are held here.
         CORE1_ACTIVE.store(false, Ordering::Release);
+        // Clear any transient stuck latch as soon as Core 1 returns cleanly to idle.
+        CORE1_STUCK.store(false, Ordering::Release);
     }
 }

@@ -63,6 +63,7 @@ pub struct CompanionServer {
     static_priv: [u8; 32],
     bonded_client: Option<[u8; 32]>,
     tentative_bond: Option<[u8; 32]>,
+    local_confirm_supported: bool,
     pending: Option<CompanionHandshake>,
     session: Option<CompanionSession>,
 }
@@ -81,9 +82,25 @@ impl CompanionServer {
             static_priv,
             bonded_client,
             tentative_bond: None,
+            local_confirm_supported: true,
             pending: None,
             session: None,
         }
+    }
+
+    /// Derive this radio's 32-byte X25519 Noise_XX static public key for on-screen verification.
+    #[must_use]
+    pub fn local_static_pub(&self) -> [u8; 32] {
+        kestrel_core::crypto::x25519_public(&self.static_priv).unwrap_or([0u8; 32])
+    }
+
+    /// Configure whether this board has a host-isolated physical confirmation button/touch input.
+    ///
+    /// Boards whose only user button shares a USB-UART bridge auto-program line (e.g. Heltec
+    /// Wireless Paper `GPIO0` driven by CP2102 DTR) MUST disable local confirmation so a host
+    /// cannot self-approve companion pairing by pulsing DTR.
+    pub fn set_local_confirm_supported(&mut self, supported: bool) {
+        self.local_confirm_supported = supported;
     }
 
     /// Active 6-digit SAS code if a companion session is up.
@@ -144,6 +161,9 @@ impl CompanionServer {
     /// (`KST-02`). Neither `bonded_client` nor session authorization commits until the host pins
     /// our static key and replies `@KS PINNED`, preventing half-bonds on CLI crash/timeout.
     pub fn begin_tentative_approval(&mut self, sas: u32, force_replace: bool) -> CompanionReply {
+        if !self.local_confirm_supported {
+            return CompanionReply::Error("no_safe_confirm_hw");
+        }
         let Some(sess) = self.session.as_ref() else {
             return CompanionReply::Error("no_session");
         };
@@ -281,6 +301,11 @@ impl CompanionServer {
                         peer_static,
                         authorized: true,
                     };
+                }
+                if !self.local_confirm_supported {
+                    self.session = None;
+                    self.pending = None;
+                    return CompanionReply::Error("no_safe_confirm_hw");
                 }
                 sess.set_authorized(false);
                 self.session = Some(sess);
@@ -472,5 +497,159 @@ mod tests {
             ));
             assert!(!srv.has_pending_unauth());
         }
+    }
+
+    #[test]
+    fn tentative_bond_rejects_xx1_and_commit_verifies_session_static_key() {
+        let mut srv = CompanionServer::new([0x22u8; 32], None);
+        let mut rng = FixedRng(0x50);
+
+        let Ok(mut chs) = CompanionHandshake::new([0x11u8; 32], [0x44u8; 32], true) else {
+            panic!("handshake init");
+        };
+        let mut m1 = [0u8; 64];
+        let m1_len = chs.write_msg1(&[], &mut m1).unwrap_or(0);
+        let mut m1_hex = [0u8; 128];
+        let m1_hlen = encode_hex(&m1[..m1_len], &mut m1_hex).unwrap_or(0);
+        let mut line1 = [0u8; 140];
+        line1[..4].copy_from_slice(b"XX1 ");
+        line1[4..4 + m1_hlen].copy_from_slice(&m1_hex[..m1_hlen]);
+        let r1 = srv.handle_line(
+            core::str::from_utf8(&line1[..4 + m1_hlen]).unwrap_or(""),
+            &mut rng,
+        );
+        let CompanionReply::SendXx2 {
+            buf: m2_buf,
+            len: m2_len,
+        } = r1
+        else {
+            panic!("expected SendXx2");
+        };
+        let mut pt = [0u8; 64];
+        assert!(chs.read_msg2(&m2_buf[..m2_len], &mut pt).is_ok());
+        let mut m3 = [0u8; 128];
+        let Ok((m3_len, _)) = chs.write_msg3(&[], &mut m3) else {
+            panic!("write_msg3");
+        };
+        let mut m3_hex = [0u8; 256];
+        let m3_hlen = encode_hex(&m3[..m3_len], &mut m3_hex).unwrap_or(0);
+        let mut line3 = [0u8; 264];
+        line3[..4].copy_from_slice(b"XX3 ");
+        line3[4..4 + m3_hlen].copy_from_slice(&m3_hex[..m3_hlen]);
+        let CompanionReply::HandshakeComplete { sas, .. } = srv.handle_line(
+            core::str::from_utf8(&line3[..4 + m3_hlen]).unwrap_or(""),
+            &mut rng,
+        ) else {
+            panic!("expected HandshakeComplete");
+        };
+
+        // Phase 1: enter tentative window.
+        assert!(matches!(
+            srv.begin_tentative_approval(sas, false),
+            CompanionReply::TentativeApproved { .. }
+        ));
+        assert!(srv.has_tentative_bond());
+        assert!(!srv.has_pending_unauth());
+
+        // Mutant 1 guard: a fresh XX1 during the tentative window MUST be rejected.
+        let r_hijack = srv.handle_line(
+            core::str::from_utf8(&line1[..4 + m1_hlen]).unwrap_or(""),
+            &mut rng,
+        );
+        assert!(matches!(r_hijack, CompanionReply::Error("pairing_pending")));
+        assert!(srv.has_tentative_bond());
+
+        // Mutant 2 guard: commit_tentative_bond MUST verify tentative_bond matches the active
+        // session's remote static key in constant time, failing closed on any mismatch.
+        srv.tentative_bond = Some([0x99u8; 32]);
+        assert!(srv.commit_tentative_bond(true).is_none());
+        assert!(!srv.is_authorized());
+        assert!(srv.bonded_client.is_none());
+        assert!(srv.session.is_none());
+    }
+
+    #[test]
+    fn disabled_local_confirm_refuses_unbonded_xx3_but_allows_bonded_client() {
+        let mut srv = CompanionServer::new([0x22u8; 32], None);
+        srv.set_local_confirm_supported(false);
+        let mut rng = FixedRng(0x60);
+
+        let Ok(mut chs) = CompanionHandshake::new([0x11u8; 32], [0x44u8; 32], true) else {
+            panic!("handshake init");
+        };
+        let mut m1 = [0u8; 64];
+        let m1_len = chs.write_msg1(&[], &mut m1).unwrap_or(0);
+        let mut m1_hex = [0u8; 128];
+        let m1_hlen = encode_hex(&m1[..m1_len], &mut m1_hex).unwrap_or(0);
+        let mut line1 = [0u8; 140];
+        line1[..4].copy_from_slice(b"XX1 ");
+        line1[4..4 + m1_hlen].copy_from_slice(&m1_hex[..m1_hlen]);
+        let CompanionReply::SendXx2 {
+            buf: m2_buf,
+            len: m2_len,
+        } = srv.handle_line(
+            core::str::from_utf8(&line1[..4 + m1_hlen]).unwrap_or(""),
+            &mut rng,
+        )
+        else {
+            panic!("expected SendXx2");
+        };
+        let mut pt = [0u8; 64];
+        assert!(chs.read_msg2(&m2_buf[..m2_len], &mut pt).is_ok());
+        let mut m3 = [0u8; 128];
+        let Ok((m3_len, csess)) = chs.write_msg3(&[], &mut m3) else {
+            panic!("write_msg3");
+        };
+        let mut m3_hex = [0u8; 256];
+        let m3_hlen = encode_hex(&m3[..m3_len], &mut m3_hex).unwrap_or(0);
+        let mut line3 = [0u8; 264];
+        line3[..4].copy_from_slice(b"XX3 ");
+        line3[4..4 + m3_hlen].copy_from_slice(&m3_hex[..m3_hlen]);
+
+        // Unbonded board with disabled local confirmation MUST refuse XX3 with no pending session.
+        assert!(matches!(
+            srv.handle_line(
+                core::str::from_utf8(&line3[..4 + m3_hlen]).unwrap_or(""),
+                &mut rng,
+            ),
+            CompanionReply::Error("no_safe_confirm_hw")
+        ));
+        assert!(!srv.has_pending_unauth());
+        assert!(!srv.is_authorized());
+        assert_eq!(srv.local_static_pub(), *csess.remote_static_pub());
+
+        // Pre-bonded client still connects cleanly even when local confirmation is disabled.
+        let client_pub = kestrel_core::crypto::x25519_public(&[0x11u8; 32]).unwrap_or([0u8; 32]);
+        let mut bonded_srv = CompanionServer::new([0x22u8; 32], Some(client_pub));
+        bonded_srv.set_local_confirm_supported(false);
+        let Ok(mut chs2) = CompanionHandshake::new([0x11u8; 32], [0x55u8; 32], true) else {
+            panic!("handshake2 init");
+        };
+        let m1_len2 = chs2.write_msg1(&[], &mut m1).unwrap_or(0);
+        let m1_hlen2 = encode_hex(&m1[..m1_len2], &mut m1_hex).unwrap_or(0);
+        line1[4..4 + m1_hlen2].copy_from_slice(&m1_hex[..m1_hlen2]);
+        let CompanionReply::SendXx2 { buf: m2b, len: m2l } = bonded_srv.handle_line(
+            core::str::from_utf8(&line1[..4 + m1_hlen2]).unwrap_or(""),
+            &mut rng,
+        ) else {
+            panic!("expected SendXx2");
+        };
+        assert!(chs2.read_msg2(&m2b[..m2l], &mut pt).is_ok());
+        let Ok((m3_len2, _)) = chs2.write_msg3(&[], &mut m3) else {
+            panic!("write_msg3");
+        };
+        let m3_hlen2 = encode_hex(&m3[..m3_len2], &mut m3_hex).unwrap_or(0);
+        line3[4..4 + m3_hlen2].copy_from_slice(&m3_hex[..m3_hlen2]);
+        assert!(matches!(
+            bonded_srv.handle_line(
+                core::str::from_utf8(&line3[..4 + m3_hlen2]).unwrap_or(""),
+                &mut rng,
+            ),
+            CompanionReply::HandshakeComplete {
+                authorized: true,
+                ..
+            }
+        ));
+        assert!(bonded_srv.is_authorized());
     }
 }

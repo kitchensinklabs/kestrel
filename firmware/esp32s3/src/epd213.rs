@@ -853,6 +853,10 @@ impl DisplaySink for Jd79656Epaper<'_> {
                     s.watchdog.restarts_preamble
                 );
                 self.draw_text(4, 74, 1, r4.as_str(), fg_w, bg_w);
+                let cfp = core::str::from_utf8(&s.companion_fp_hex).unwrap_or("?");
+                let mut r5 = LineBuf::<40>::new();
+                let _ = write!(r5, "KEY:{}", cfp);
+                self.draw_text(4, 92, 1, r5.as_str(), fg_w, bg_w);
             }
             _ => {
                 // Page 0: Compact 250×122 Landscape Dashboard

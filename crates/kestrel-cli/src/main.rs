@@ -232,6 +232,7 @@ fn establish_noise_xx<R: BufRead, W: Write>(
     writer: &mut W,
     client_s_priv: [u8; 32],
     pinned_radio_pub: Option<[u8; 32]>,
+    trust_bonded: bool,
     expect_radio_prefix: Option<&str>,
 ) -> Result<(CompanionSession, bool), String> {
     let mut rng = OsCryptoRng;
@@ -291,8 +292,24 @@ fn establish_noise_xx<R: BufRead, W: Write>(
         ));
     }
 
-    // Security (KST-02): enforce local radio static-key pinning!
+    // Security (KST-02): enforce local radio static-key pinning and any explicit --expect-radio
+    // fingerprint on EVERY handshake (never silently ignored outside --trust-bonded).
     let remote_pub = *sess.remote_static_pub();
+    let remote_hex = encode_hex(&remote_pub);
+    if let Some(prefix) = expect_radio_prefix {
+        let norm = prefix.trim().to_ascii_lowercase();
+        if norm.len() < 16 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(
+                "--expect-radio must be at least 16 hex chars (8 bytes) read from the radio screen (KEY <16-hex>)"
+                    .to_string(),
+            );
+        }
+        if !remote_hex.starts_with(&norm) {
+            return Err(format!(
+                "RADIO FINGERPRINT MISMATCH! --expect-radio={norm} does not match handshake key {remote_hex}"
+            ));
+        }
+    }
     let pin_matches = match pinned_radio_pub {
         Some(expected) if expected == remote_pub => true,
         Some(expected) => {
@@ -311,25 +328,12 @@ fn establish_noise_xx<R: BufRead, W: Write>(
     }
 
     if remote_claims_auth && pinned_radio_pub.is_none() {
-        let remote_hex = encode_hex(&remote_pub);
-        if let Some(prefix) = expect_radio_prefix {
-            let norm = prefix.trim().to_ascii_lowercase();
-            if norm.len() < 12 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(
-                    "--expect-radio must be at least 12 hex chars (6 bytes) read from the radio itself"
-                        .to_string(),
-                );
-            }
-            if !remote_hex.starts_with(&norm) {
-                return Err(format!(
-                    "RADIO FINGERPRINT MISMATCH! --expect-radio={norm} does not match handshake key {remote_hex}"
-                ));
-            }
+        if trust_bonded && expect_radio_prefix.is_some() {
             sess.set_authorized(true);
             return Ok((sess, true));
         }
         return Err(
-            "radio already trusts this client key (screen shows COMPANION LINK UP, so it will not prompt for pairing), but its static public key is not yet in known_radios.txt; read the radio's static fingerprint from the device itself and re-run once with --trust-bonded --expect-radio <hex-prefix> (at least 12 hex chars)"
+            "radio already trusts this client key (screen shows COMPANION LINK UP / KEY <16-hex>, so it will not prompt for pairing), but its static public key is not yet in known_radios.txt; read KEY from the device screen and re-run once with --trust-bonded --expect-radio <16-hex>"
                 .to_string(),
         );
     }
@@ -1019,6 +1023,7 @@ fn connect_with_boot_retry<R: BufRead, W: Write>(
     writer: &mut W,
     client_key: [u8; 32],
     pinned_radio_pub: Option<[u8; 32]>,
+    trust_bonded: bool,
     expect_radio_prefix: Option<&str>,
 ) -> Result<(CompanionSession, bool), String> {
     match establish_noise_xx(
@@ -1026,6 +1031,7 @@ fn connect_with_boot_retry<R: BufRead, W: Write>(
         writer,
         client_key,
         pinned_radio_pub,
+        trust_bonded,
         expect_radio_prefix,
     ) {
         Ok(res) => return Ok(res),
@@ -1052,6 +1058,7 @@ fn connect_with_boot_retry<R: BufRead, W: Write>(
         writer,
         client_key,
         pinned_radio_pub,
+        trust_bonded,
         expect_radio_prefix,
     )
 }
@@ -1090,7 +1097,7 @@ fn await_physical_pairing<R: BufRead>(
 ) -> Result<(), String> {
     const PAIRING_WAIT_SECS: u64 = 70;
     println!(
-        "[kestrel-cli] Verify 6-digit SAS {:06} matches the device screen, then confirm physically on the radio (press within {PAIRING_WAIT_SECS} s)...",
+        "[kestrel-cli] Verify 6-digit SAS {:06} matches the device screen, then confirm physically on the radio (device window: 60 s)...",
         sess.sas_code()
     );
     let _ = io::stdout().flush();
@@ -1298,7 +1305,7 @@ fn run() -> Result<(), String> {
 
     if trust_bonded && expect_radio.is_none() {
         return Err(
-            "--trust-bonded requires --expect-radio <hex-prefix> (at least 12 hex chars read from the radio itself)"
+            "--trust-bonded requires --expect-radio <16-hex> (at least 16 hex chars read from the radio screen KEY line)"
                 .to_string(),
         );
     }
@@ -1355,17 +1362,13 @@ fn run() -> Result<(), String> {
         .and_then(|()| write_file.flush())
         .ok();
 
-    let expect_prefix = if trust_bonded {
-        expect_radio.as_deref()
-    } else {
-        None
-    };
     let (mut sess, was_bonded) = connect_with_boot_retry(
         &mut reader,
         &mut write_file,
         *client_key,
         pinned_radio_pub,
-        expect_prefix,
+        trust_bonded,
+        expect_radio.as_deref(),
     )?;
     println!(
         "[kestrel-cli] Noise_XX session UP | sas={:06} | bonded={} | node_static={}...",
@@ -1768,5 +1771,127 @@ mod tests {
         out.clear();
         let mut cur_err = Cursor::new(b"@KS ERR no_tentative_bond\n".as_slice());
         assert!(send_pinned_commit(&mut cur_err, &mut out).is_err());
+    }
+
+    #[cfg(unix)]
+    fn run_mock_xx_case(
+        radio_priv: [u8; 32],
+        client_priv: [u8; 32],
+        remote_bonded: bool,
+        trust_bonded: bool,
+        expect_prefix: Option<&str>,
+    ) -> Result<(CompanionSession, bool), String> {
+        use std::os::unix::net::UnixStream;
+
+        let (client_sock, server_sock) =
+            UnixStream::pair().map_err(|e| format!("unix pair: {e}"))?;
+        let server_handle = std::thread::spawn(move || {
+            let Ok(mut wr) = server_sock.try_clone() else {
+                return;
+            };
+            let mut rdr = BufReader::new(server_sock);
+            let Ok(mut hs) = CompanionHandshake::new(radio_priv, [0x77u8; 32], false) else {
+                return;
+            };
+            let mut line = String::new();
+            if rdr.read_line(&mut line).is_err() {
+                return;
+            }
+            let Some(xx1_hex) = line.trim().strip_prefix("@KS XX1 ") else {
+                return;
+            };
+            let Ok(xx1) = decode_hex(xx1_hex) else {
+                return;
+            };
+            let mut pt = [0u8; 64];
+            if hs.read_msg1(&xx1, &mut pt).is_err() {
+                return;
+            }
+            let mut m2 = [0u8; 128];
+            let Ok(m2_len) = hs.write_msg2(&[], &mut m2) else {
+                return;
+            };
+            if let Some(slice) = m2.get(..m2_len) {
+                let _ = writeln!(wr, "@KS XX2 {}", encode_hex(slice));
+                let _ = wr.flush();
+            }
+            line.clear();
+            if rdr.read_line(&mut line).is_err() {
+                return;
+            }
+            let Some(xx3_hex) = line.trim().strip_prefix("@KS XX3 ") else {
+                return;
+            };
+            let Ok(xx3) = decode_hex(xx3_hex) else {
+                return;
+            };
+            let Ok((_, sess)) = hs.read_msg3(&xx3, &mut pt) else {
+                return;
+            };
+            let _ = writeln!(wr, "@KS SAS {:06} {remote_bonded}", sess.sas_code());
+            let _ = wr.flush();
+        });
+
+        let mut client_write_sock = client_sock
+            .try_clone()
+            .map_err(|e| format!("clone sock: {e}"))?;
+        let mut client_rdr = BufReader::new(client_sock);
+        let res = establish_noise_xx(
+            &mut client_rdr,
+            &mut client_write_sock,
+            client_priv,
+            None,
+            trust_bonded,
+            expect_prefix,
+        );
+        let _ = server_handle.join();
+        res
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_bonded_expect_radio_enforces_16_hex_min_and_exact_prefix() {
+        let radio_priv = [0x42u8; 32];
+        let client_priv = [0x24u8; 32];
+        let probe = run_mock_xx_case(radio_priv, client_priv, false, false, None);
+        assert!(probe.is_ok());
+        let Ok((probe_sess, false)) = probe else {
+            return;
+        };
+        let radio_hex = encode_hex(probe_sess.remote_static_pub());
+        let short_15 = radio_hex.get(..15).unwrap_or("");
+        let exact_16 = radio_hex.get(..16).unwrap_or("");
+        let wrong_first = if radio_hex.starts_with('0') { '1' } else { '0' };
+        let wrong_16 = format!("{wrong_first}{}", radio_hex.get(1..16).unwrap_or(""));
+
+        // 1. Missing --expect-radio on already-bonded radio must fail closed.
+        assert!(matches!(
+            run_mock_xx_case(radio_priv, client_priv, true, false, None),
+            Err(ref e) if e.contains("radio already trusts this client key")
+        ));
+        // 2. 15-hex matching prefix (< 16 minimum) must fail closed.
+        assert!(matches!(
+            run_mock_xx_case(radio_priv, client_priv, true, true, Some(short_15)),
+            Err(ref e) if e.contains("16 hex chars")
+        ));
+        // 3. 16 non-hex chars must fail closed.
+        assert!(matches!(
+            run_mock_xx_case(radio_priv, client_priv, true, true, Some("zzzzzzzzzzzzzzzz")),
+            Err(ref e) if e.contains("16 hex chars")
+        ));
+        // 4. 16-hex mismatch must fail closed BOTH with --trust-bonded and outside it.
+        assert!(matches!(
+            run_mock_xx_case(radio_priv, client_priv, true, true, Some(&wrong_16)),
+            Err(ref e) if e.contains("RADIO FINGERPRINT MISMATCH")
+        ));
+        assert!(matches!(
+            run_mock_xx_case(radio_priv, client_priv, false, false, Some(&wrong_16)),
+            Err(ref e) if e.contains("RADIO FINGERPRINT MISMATCH")
+        ));
+        // 5. Exact 16-hex matching prefix succeeds and authorizes the bonded session.
+        assert!(matches!(
+            run_mock_xx_case(radio_priv, client_priv, true, true, Some(exact_16)),
+            Ok((ref sess, true)) if sess.is_authorized()
+        ));
     }
 }

@@ -496,6 +496,8 @@ pub struct DisplayState {
     pub role: &'static str,
     /// 16-char lowercase hex NodeId.
     pub node_id_hex: [u8; 16],
+    /// 16-char lowercase hex prefix (first 8 bytes) of this radio's Noise_XX companion static key.
+    pub companion_fp_hex: [u8; 16],
     /// Monotonic persisted boot epoch (`RFC-0004 §1.1`).
     pub epoch: u16,
     /// Whether `KENC` v1 flash persistence is active.
@@ -702,6 +704,7 @@ pub fn epaper_significant_hash(s: &DisplayState) -> u32 {
     h = fnv1a_update(h, s.board.as_bytes());
     h = fnv1a_update(h, s.role.as_bytes());
     h = fnv1a_update(h, &s.node_id_hex);
+    h = fnv1a_update(h, &s.companion_fp_hex);
     h = fnv1a_update(h, &s.epoch.to_le_bytes());
     h = fnv1a_update(h, &s.freq_hz.to_le_bytes());
     h = fnv1a_update(h, &[s.tx_power_dbm as u8]);
@@ -3417,10 +3420,16 @@ impl<
             manual: self.geotz.is_manual(),
             local_hhmm,
         };
+        let mut comp_fp_hex = [b'0'; 16];
+        let comp_pub = self.companion.local_static_pub();
+        let mut comp_fp8 = [0u8; 8];
+        comp_fp8.copy_from_slice(&comp_pub[..8]);
+        encode_hex_8(&comp_fp8, &mut comp_fp_hex);
         let state = DisplayState {
             board: self.board_name,
             role: role_name(self.node.role()),
             node_id_hex: nid_hex,
+            companion_fp_hex: comp_fp_hex,
             epoch: self.node.epoch(),
             persisted: self.storage_ok,
             radio_ok: self.radio_ready,
@@ -4257,6 +4266,12 @@ impl<
         }
     }
 
+    /// Configure whether this board's physical input is isolated from the USB host (false for
+    /// boards like Heltec Wireless Paper where CP2102 DTR drives GPIO0).
+    pub fn set_local_pairing_confirm_supported(&mut self, supported: bool) {
+        self.companion.set_local_confirm_supported(supported);
+    }
+
     /// Explicitly reject and drop an awaiting `Noise_XX` companion pairing (`KA-30`).
     pub fn reject_companion_pairing(&mut self) -> bool {
         if !self.companion.has_pending_unauth() {
@@ -4266,6 +4281,7 @@ impl<
         self.companion.reject_pending_pairing();
         self.pair_sas = None;
         self.pairing_requested_ms = 0;
+        self.pairing_timeout_streak = 0;
         self.pairing_sas_visible_since = None;
         self.pairing_hold_armed = None;
         self.pairing_cooldown_until_ms = now.saturating_add(30_000);
@@ -4351,6 +4367,7 @@ impl<
             self.pairing_hold_armed = None;
             self.pairing_timeout_streak = self.pairing_timeout_streak.saturating_add(1);
             if self.pairing_timeout_streak >= 2 {
+                self.pairing_timeout_streak = 0;
                 self.pairing_cooldown_until_ms = now.saturating_add(30_000);
                 self.set_headline("PAIR COOLDOWN 30S");
                 self.set_last_msg("Cooldown 30s");
@@ -5206,10 +5223,12 @@ impl<
     /// can cleanly provision fresh state on the next reboot.
     pub fn trigger_factory_reset_recovery(&mut self) -> bool {
         let ok = self.storage.factory_reset().is_ok();
+        // Security: `factory_reset` zeroizes the KENC DEK even on partial/failed erase; poison
+        // storage_ok unconditionally so no subsequent write can ever seal under a zeroed DEK.
+        self.storage_ok = false;
+        self.region_configured = false;
+        self.node.set_lora_tx_enabled(false);
         if ok {
-            self.storage_ok = false;
-            self.region_configured = false;
-            self.node.set_lora_tx_enabled(false);
             self.set_headline("KENC ERASED - REBOOT");
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
@@ -5217,7 +5236,7 @@ impl<
             );
         } else {
             self.set_headline("FACTORY RESET ERR");
-            self.set_last_msg("Erase failed - retry");
+            self.set_last_msg("Erase failed - reboot");
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
                 "[KESTREL RECOVERY] kenc_factory_reset=err"
@@ -8504,6 +8523,7 @@ impl<
                 self.pairing_hold_armed = None;
                 if authorized {
                     self.pairing_requested_ms = 0;
+                    self.pairing_timeout_streak = 0;
                 } else if self.pairing_requested_ms == 0 {
                     self.pairing_requested_ms = now.max(1);
                 }
@@ -8513,7 +8533,22 @@ impl<
                     "VERIFY PAIR SAS"
                 });
                 if self.fault_mode.is_none() {
-                    self.set_last_msg("Noise_XX USB session");
+                    if authorized {
+                        let comp_pub = self.companion.local_static_pub();
+                        let mut fp8 = [0u8; 8];
+                        fp8.copy_from_slice(&comp_pub[..8]);
+                        let mut fp_hex = [b'0'; 16];
+                        encode_hex_8(&fp8, &mut fp_hex);
+                        let mut key_line = FixedStr::<24>::new();
+                        let _ = write!(
+                            key_line,
+                            "KEY {}",
+                            core::str::from_utf8(&fp_hex).unwrap_or("?")
+                        );
+                        self.set_last_msg(key_line.as_str());
+                    } else {
+                        self.set_last_msg("Noise_XX USB session");
+                    }
                 }
                 // Emit `@KS SAS` BEFORE flushing the display so a slow or blocking e-paper
                 // refresh can never stall the Noise_XX handshake reply past the host serial timeout.
@@ -9683,8 +9718,13 @@ impl<
                 self.storage_ok = false;
                 self.region_configured = false;
                 self.node.set_lora_tx_enabled(false);
-                self.set_headline("FACTORY RESET");
-                self.set_last_msg("Reboot to re-provision");
+                if ok {
+                    self.set_headline("FACTORY RESET");
+                    self.set_last_msg("Reboot to re-provision");
+                } else {
+                    self.set_headline("FACTORY RESET ERR");
+                    self.set_last_msg("Erase failed - reboot");
+                }
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL FACTORY_RESET] wiped={} (reboot device to generate new KENC identity)",
@@ -12251,6 +12291,9 @@ impl<
                 // actually transmit!), then finalize RAM wipe + `FACTORY RESET` fault latch
                 // once the TX queue drains (or after a short 4 s deadline).
                 let erased = self.storage.factory_reset().is_ok();
+                // Security: `factory_reset` zeroizes the KENC DEK even on failure; poison
+                // storage_ok unconditionally so no subsequent write seals under a zeroed DEK.
+                self.storage_ok = false;
                 self.send_dm_reply_delayed(
                     admin_id,
                     if erased {
@@ -12262,10 +12305,12 @@ impl<
                     now,
                 );
                 if erased {
-                    self.storage_ok = false;
                     self.pending_factory_reset_halt_ms = Some(now.saturating_add(4_000));
                     self.set_headline("FACTORY RESETTING");
                     self.set_last_msg("Sending admin ack");
+                } else {
+                    self.set_headline("FACTORY RESET ERR");
+                    self.set_last_msg("Erase failed - reboot");
                 }
                 #[cfg(feature = "debug-plaintext-cli")]
                 let _ = writeln!(

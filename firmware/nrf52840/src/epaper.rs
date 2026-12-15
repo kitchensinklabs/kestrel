@@ -678,7 +678,11 @@ impl DisplaySink for Ssd1681Epaper<'_> {
 
                 let nid = core::str::from_utf8(&s.node_id_hex).unwrap_or("?");
                 self.draw_text(4, 42, 1, nid, fg_w, bg_w);
-                self.fill_rect(4, 53, WIDTH - 8, 2, fg_w);
+                let cfp = core::str::from_utf8(&s.companion_fp_hex).unwrap_or("?");
+                let mut lk = LineBuf::<24>::new();
+                let _ = write!(lk, "KEY:{}", cfp);
+                self.draw_text(4, 52, 1, lk.as_str(), fg_w, bg_w);
+                self.fill_rect(4, 62, WIDTH - 8, 2, fg_w);
 
                 let mut l2 = LineBuf::<28>::new();
                 let _ = write!(
@@ -686,18 +690,18 @@ impl DisplaySink for Ssd1681Epaper<'_> {
                     "TX:{} RX:{} RLY:{}",
                     s.tx_count, s.rx_count, s.relay_count
                 );
-                self.draw_text(4, 60, 1, l2.as_str(), fg_w, bg_w);
+                self.draw_text(4, 68, 1, l2.as_str(), fg_w, bg_w);
 
                 let mut l3 = LineBuf::<28>::new();
                 let _ = write!(l3, "PEERS:{} RSSI:{}dB", s.peer_count, s.last_rssi);
-                self.draw_text(4, 74, 1, l3.as_str(), fg_w, bg_w);
+                self.draw_text(4, 80, 1, l3.as_str(), fg_w, bg_w);
 
                 let off_b = format_utc_offset(s.geotz.offset_min);
                 let off_s = core::str::from_utf8(&off_b).unwrap_or("+00:00");
                 let mut l4 = LineBuf::<28>::new();
                 let _ = write!(l4, "EP:{} {} TZ:{}", s.epoch, s.region_code, off_s);
-                self.draw_text(4, 88, 1, l4.as_str(), fg_w, bg_w);
-                self.fill_rect(4, 100, WIDTH - 8, 1, fg_w);
+                self.draw_text(4, 92, 1, l4.as_str(), fg_w, bg_w);
+                self.fill_rect(4, 102, WIDTH - 8, 1, fg_w);
 
                 let hl = core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[]))
                     .unwrap_or("");

@@ -2152,7 +2152,15 @@ async fn kestrel_main(hw: BoardPeripherals) {
             &mut storage,
         );
         app.set_default_ui_theme(UiTheme::Light);
+        // Security (MUST 2): Heltec Wireless Paper's only user button (GPIO0) is driven directly
+        // by the CP2102 USB-UART DTR/RTS auto-program transistor (`DTR=1, RTS=0` pulls GPIO0 LOW
+        // without resetting EN). Disable local GPIO0 pairing approval so a USB host can never
+        // self-approve companion pairing.
+        app.set_local_pairing_confirm_supported(false);
         app.finish_persistent_boot();
+        Uart0Console.write_str(
+            "[KESTREL SEC] heltec-paper local GPIO0 pairing disabled (CP2102 DTR shares GPIO0)\r\n",
+        );
         {
             use kestrel_bench_app::DisplaySink as _;
             let mut diag: heapless::String<200> = heapless::String::new();
@@ -2322,14 +2330,10 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     {
                         let _ = app.trigger_factory_reset_recovery();
                     } else if pairing_active {
+                        // Security (MUST 2): Never approve companion pairing from GPIO0 on Heltec
+                        // Wireless Paper (CP2102 DTR can synthesize arbitrary GPIO0 holds).
+                        let _ = armed_sas;
                         if was_pairing_edge
-                            && (MIN_APPROVE_HOLD_MS..=MAX_APPROVE_HOLD_MS).contains(&held)
-                        {
-                            // KA-30 / Step 2.3: deliberate hold (400..=3000 ms) started AFTER SAS
-                            // finished painting on glass approves pairing.
-                            let _ = app.confirm_companion_pairing_if_armed(armed_sas, false);
-                        } else if was_pairing_edge
-                            && armed_sas.is_some()
                             && (80..MIN_APPROVE_HOLD_MS).contains(&held)
                             && pairing_started_at.is_some_and(|p| {
                                 p.elapsed().as_millis() >= MIN_PAIRING_SETTLE_REJECT_MS
