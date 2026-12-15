@@ -2171,7 +2171,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             const MIN_IDLE_HIGH_ARM_MS: u64 = 100;
             const MIN_PAIRING_SETTLE_REJECT_MS: u64 = 250;
 
-            let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
+            let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
             let mut btn_high_since: Option<Instant> = None;
             let mut btn_armed = false;
             let mut btn_down_since: Option<Instant> = None;
@@ -2185,6 +2185,12 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         BleLinkEvent::Connected(slot, info, rssi) => {
                             app.set_ble_peer_connected(slot, info, rssi);
                         }
+                        BleLinkEvent::ConnectedDeferred(slot, info, rssi) => {
+                            app.set_ble_peer_connected_deferred(slot, info, rssi);
+                        }
+                        BleLinkEvent::Subscribed(slot) => {
+                            app.set_ble_slot_subscribed(slot);
+                        }
                         BleLinkEvent::Disconnected(slot) => {
                             app.set_ble_peer_disconnected(slot);
                         }
@@ -2196,12 +2202,18 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
                 app.poll();
-                while let Some((len, origin, target)) = app.pop_ble_tx_frame_routed(&mut ble_tx_buf)
-                {
+                while let Some(slot) = app.take_ble_disconnect_request() {
+                    ble_piconet::request_disconnect(slot);
+                }
+                while !BLE_TX_QUEUE.is_full() {
+                    let Some((len, origin, target)) = app.pop_ble_tx_frame_routed(&mut ble_tx_buf)
+                    else {
+                        break;
+                    };
                     let mut pkt = BleFramePkt {
                         slot: origin.unwrap_or(ble_piconet::BLE_SLOT_ALL),
                         target_slot: target.unwrap_or(ble_piconet::BLE_SLOT_ALL),
-                        buf: [0u8; LORA_MAX_FRAME_LEN],
+                        buf: [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN],
                         len,
                         rssi: 0,
                     };
