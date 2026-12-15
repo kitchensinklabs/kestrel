@@ -842,7 +842,9 @@ impl PendingTx {
     }
 }
 
-const KSLA_TX_BUF_LEN: usize = 192;
+// Max KSLA v2 wire frame is `Resp` (163 B); 168 B gives 5 B headroom while trimming 96 B
+// from `BenchApp`'s 4-slot control queue (`nrf52840 [techo,ble-peripheral]` stack budget).
+const KSLA_TX_BUF_LEN: usize = 168;
 
 #[derive(Clone, Copy)]
 struct KslaPendingTx {
@@ -2673,14 +2675,18 @@ impl<
     /// Trigger an immediate signed Ed25519 node beacon (e.g. from touchscreen or trackball press).
     pub fn trigger_beacon(&mut self) {
         let now = self.clock.now_ms();
-        if self.is_tx_blocked_region_unset() {
+        if self.is_tx_blocked_region_unset() && self.piconet.verified_count() == 0 {
             self.set_headline("SET REGION (RX)");
             self.set_last_msg("RX-ONLY: set @KS region");
             self.flush_display(now);
             return;
         }
         if self.queue_beacon(now) {
-            self.set_headline("BEACON TX");
+            self.set_headline(if self.is_tx_blocked_region_unset() {
+                "BLE BEACON TX"
+            } else {
+                "BEACON TX"
+            });
             self.set_last_msg("Signed Ed25519 beacon queued");
         } else if self.fault_mode.is_none() {
             self.set_headline("BEACON REFUSED");
@@ -2701,7 +2707,8 @@ impl<
             self.flush_display(now);
             return;
         }
-        if self.is_tx_blocked_region_unset() {
+        let rx_only_ble = self.is_tx_blocked_region_unset();
+        if rx_only_ble && self.piconet.verified_count() == 0 {
             self.set_headline("SET REGION (RX)");
             self.set_last_msg("RX-ONLY: set @KS region");
             self.flush_display(now);
@@ -2711,19 +2718,14 @@ impl<
         if let Ok(cbor_len) = encode_text_cbor(1, trimmed, &mut cbor) {
             let mut frame = [0u8; LORA_MAX_FRAME_LEN];
             let payload = cbor.get(..cbor_len).unwrap_or(&[]);
-            let send_res = if self.ble_only {
+            let send_res = if self.ble_only || rx_only_ble {
                 self.node
                     .send_group_via(0, payload, 3, false, true, &mut frame)
                     .map(|n| (n, false))
             } else {
-                match self.node.send_group(0, payload, 3, false, &mut frame) {
-                    Ok(n) => Ok((n, true)),
-                    Err(NodeError::DutyCycleExceeded) if self.piconet.connected_count() > 0 => self
-                        .node
-                        .send_group_via(0, payload, 3, false, true, &mut frame)
-                        .map(|n| (n, false)),
-                    Err(e) => Err(e),
-                }
+                self.node
+                    .send_group(0, payload, 3, false, &mut frame)
+                    .map(|n| (n, true))
             };
             match send_res {
                 Ok((n, send_lora)) => {
@@ -3157,13 +3159,15 @@ impl<
     /// Initiate a `Noise_IK` handshake to the currently selected peer (if any).
     pub fn initiate_selected_dm(&mut self) {
         let now = self.clock.now_ms();
-        if self.is_tx_blocked_region_unset() {
-            self.set_headline("SET REGION (RX)");
-            self.set_last_msg("RX-ONLY: set @KS region");
-            self.flush_display(now);
-            return;
-        }
         if let Some(peer_id) = self.selected_peer {
+            if self.is_tx_blocked_region_unset()
+                && self.ble_target_slot_for(&peer_id, now).is_none()
+            {
+                self.set_headline("SET REGION (RX)");
+                self.set_last_msg("RX-ONLY: set @KS region");
+                self.flush_display(now);
+                return;
+            }
             let _ = self.initiate_dm_to(peer_id, now);
             self.flush_display(now);
         }
@@ -3177,7 +3181,9 @@ impl<
         match self.selected_peer {
             None => self.send_group_text(trimmed),
             Some(peer_id) => {
-                if self.is_tx_blocked_region_unset() {
+                if self.is_tx_blocked_region_unset()
+                    && self.ble_target_slot_for(&peer_id, now).is_none()
+                {
                     self.set_headline("SET REGION (RX)");
                     self.set_last_msg("RX-ONLY: set @KS region");
                     self.flush_display(now);
@@ -4093,7 +4099,16 @@ impl<
                 };
                 let mut buf = [0u8; KSLA_TX_BUF_LEN];
                 if let Ok(len) = confirm.encode(&mut buf) {
-                    let _ = self.enqueue_ksla_tx(slot, &buf[..len], "BLE_AUTH_CONFIRM_RETRY");
+                    if self.enqueue_ksla_tx(slot, &buf[..len], "BLE_AUTH_CONFIRM_RETRY") {
+                        // Also re-emit a link-up KSLF beacon behind the retried Confirm so a
+                        // Responder that dropped our initial link-up KSLF while still in RespSent
+                        // immediately confirms RX after Confirm #2 and never hits
+                        // `confirm_stall_timeout` (`S4`).
+                        if let Some(last) = self.ble_link_beacon_last_ms.get_mut(slot) {
+                            *last = 0;
+                        }
+                        self.send_ble_link_up_beacon(slot, now);
+                    }
                 }
             }
             if let Some(reason) = self.piconet.poll_auth_timeout(slot, now) {
@@ -4119,6 +4134,12 @@ impl<
         }
         if let Some(p) = self.ble_disconnect_pending.get_mut(slot) {
             *p = false;
+        }
+        // Must-Fix (`LV-1`, `LV-8`): Reset per-slot link-up beacon cooldown on every new
+        // connection so reconnects or peer swaps within 15 s still emit a link-up KSLF beacon
+        // and never stall-flap against the 12 s `confirm_stall_timeout`.
+        if let Some(last) = self.ble_link_beacon_last_ms.get_mut(slot) {
+            *last = 0;
         }
         if slot == BLE_UPLINK_SLOT && self.ble_uplink_enabled {
             self.ble_uplink_verified = false;
@@ -4171,6 +4192,9 @@ impl<
         self.piconet.set_peer_disconnected(slot);
         if let Some(p) = self.ble_disconnect_pending.get_mut(slot) {
             *p = false;
+        }
+        if let Some(last) = self.ble_link_beacon_last_ms.get_mut(slot) {
+            *last = 0;
         }
         if slot == BLE_UPLINK_SLOT {
             self.ble_uplink_connected = false;
@@ -4420,18 +4444,37 @@ impl<
         self.ble_bridge_allow_len
     }
 
+    /// Returns `true` ONLY when `src_id` is explicitly present in the owner `ble_bridge_allowlist`
+    /// (required for Case B hub vouching trust so merely pinning a friend for DM verification
+    /// never grants hub vouching privileges, `V-TRUST`).
+    #[must_use]
+    pub fn is_explicit_ble_bridge_allowed(&self, src_id: &[u8; 8]) -> bool {
+        self.ble_bridge_allowlist
+            .get(..self.ble_bridge_allow_len)
+            .is_some_and(|list| list.contains(src_id))
+    }
+
     /// Returns `true` when `src_id` is owner-approved for BLE->LoRa bridging (either explicitly
     /// listed in `ble_bridge_allowlist` OR pinned in `KeyStore`).
     #[must_use]
     pub fn is_ble_bridge_allowed(&self, src_id: &[u8; 8]) -> bool {
-        if self
-            .ble_bridge_allowlist
-            .get(..self.ble_bridge_allow_len)
-            .is_some_and(|list| list.contains(src_id))
-        {
+        if self.is_explicit_ble_bridge_allowed(src_id) {
             return true;
         }
         self.node.keystore().get(src_id).is_some_and(|k| k.pinned)
+    }
+
+    fn ble_target_slot_for(&self, peer_id: &[u8; 8], now: u64) -> Option<usize> {
+        self.piconet
+            .verified_slot_for(peer_id, now)
+            .or_else(|| self.piconet.verified_hub_slot_for_handheld(peer_id, now))
+    }
+
+    /// Return the verified hub slot currently holding a fresh authenticated vouch for `handheld_id`.
+    #[must_use]
+    pub fn piconet_verified_hub_slot_for_handheld(&self, handheld_id: &[u8; 8]) -> Option<usize> {
+        self.piconet
+            .verified_hub_slot_for_handheld(handheld_id, self.clock.now_ms())
     }
 
     /// Add `node_id` to the owner-approved BLE->LoRa bridge allow-list (persisted in `ble_cfg.bin`).
@@ -4863,7 +4906,7 @@ impl<
                     None,
                     Some(slot),
                     f,
-                    true,
+                    self.ble_only,
                     self.effective_mesh_id(),
                     None,
                     false,
@@ -5005,7 +5048,12 @@ impl<
                     };
                     let mut out = [0u8; KSLA_TX_BUF_LEN];
                     if let Ok(len) = confirm.encode(&mut out) {
-                        let _ = self.enqueue_ksla_tx(slot, &out[..len], "BLE_AUTH_CONFIRM_RETRY");
+                        if self.enqueue_ksla_tx(slot, &out[..len], "BLE_AUTH_CONFIRM_RETRY") {
+                            if let Some(last) = self.ble_link_beacon_last_ms.get_mut(slot) {
+                                *last = 0;
+                            }
+                            self.send_ble_link_up_beacon(slot, now);
+                        }
                     }
                     self.piconet.touch_peer(slot, ble_rssi_dbm, now);
                     return;
@@ -5404,24 +5452,6 @@ impl<
         };
 
         let hops_taken = hdr.hop_start.saturating_sub(hdr.hop_limit);
-        // Must-Fix #1 & #2: Accept a radio-less hub's vouch ONLY when the hub's own verified
-        // NodeId is owner-approved (`ble_bridge_allowlist` or pinned in `KeyStore`), `orig_non_lora`
-        // is set, `vouched_src_id` equals the inner `hdr.src_id` (not the hub itself), and the
-        // frame arrived exactly 1 hop through the hub (`hop_limit + 1 == hop_start`).
-        if let (Some(rx_slot), Some(meta)) = (ble_slot, auth_meta) {
-            if let Some(verified_peer) = self.piconet.verified_peer_id(rx_slot) {
-                if self.piconet.verified_peer_radio_less(rx_slot)
-                    && self.is_ble_bridge_allowed(&verified_peer)
-                    && meta.orig_non_lora
-                    && meta.vouched_src_id == Some(hdr.src_id)
-                    && hdr.src_id != verified_peer
-                    && hdr.hop_limit.saturating_add(1) == hdr.hop_start
-                {
-                    self.piconet
-                        .record_hub_vouched_handheld(rx_slot, hdr.src_id, now);
-                }
-            }
-        }
         let mut src_hex = [0u8; 16];
         encode_hex_8(&hdr.src_id, &mut src_hex);
         let src_str = core::str::from_utf8(&src_hex).unwrap_or("?");
@@ -5561,6 +5591,40 @@ impl<
                     report = retry;
                 } else if let (Some(prev), Some(grp)) = (prev_chain, self.node.group_mut(0)) {
                     let _ = grp.set_sender_chain(hdr.src_id, prev);
+                }
+            }
+        }
+
+        // Must-Fix #1, #2 & `V-TRUST`: Record a radio-less hub's vouch for reply steering ONLY
+        // AFTER `KestrelNode` cryptographically authenticated the inner frame as coming from
+        // `hdr.src_id`, AND only when the vouching hub is explicitly on `ble_bridge_allowlist`
+        // (never merely pinned for DM contact verification, and never from opaque unauthenticated
+        // transit bytes).
+        if let (Some(rx_slot), Some(meta)) = (ble_slot, auth_meta) {
+            let inner_src_authenticated = matches!(
+                report.event,
+                RxEvent::BeaconAccepted { .. }
+                    | RxEvent::DmDelivered { .. }
+                    | RxEvent::SenderKeyInstalled { .. }
+                    | RxEvent::SenderKeyUnchanged { .. }
+                    | RxEvent::AckVerified(_)
+                    | RxEvent::GroupDelivered {
+                        individually_signed: true,
+                        ..
+                    }
+            );
+            if inner_src_authenticated {
+                if let Some(verified_peer) = self.piconet.verified_peer_id(rx_slot) {
+                    if self.piconet.verified_peer_radio_less(rx_slot)
+                        && self.is_explicit_ble_bridge_allowed(&verified_peer)
+                        && meta.orig_non_lora
+                        && meta.vouched_src_id == Some(hdr.src_id)
+                        && hdr.src_id != verified_peer
+                        && hdr.hop_limit.saturating_add(1) == hdr.hop_start
+                    {
+                        self.piconet
+                            .record_hub_vouched_handheld(rx_slot, hdr.src_id, now);
+                    }
                 }
             }
         }
@@ -6238,16 +6302,16 @@ impl<
         //   1. `ble_lora_bridge_enabled == true` + region configured (`!is_tx_blocked_region_unset`)
         //   2. Verified `KSLF` MAC envelope (`auth_meta == Some(meta)`) with `meta.orig_non_lora == true`
         //   3. Either:
-        //      (a) Direct verified peer: `hdr.src_id == verified_peer`, `hop_limit == hop_start`,
-        //          and peer is radio-less OR has a different signed `mesh_id`; OR
-        //      (b) Handheld behind an OWNER-APPROVED verified radio-less hub:
-        //          `verified_peer_radio_less(rx_slot)`, `is_ble_bridge_allowed(&verified_peer)`,
+        //      (a) Direct verified radio-less peer (`verified_peer_radio_less(rx_slot)`):
+        //          `hdr.src_id == verified_peer` and `hdr.hop_limit == hdr.hop_start` (0 hops); OR
+        //      (b) Handheld behind an EXPLICITLY OWNER-ALLOWLISTED verified radio-less hub:
+        //          `verified_peer_radio_less(rx_slot)`, `is_explicit_ble_bridge_allowed(&verified_peer)`,
         //          `meta.vouched_src_id == Some(hdr.src_id)`, `hdr.src_id != verified_peer`,
         //          and `hop_limit + 1 == hop_start` (one BLE hop through hub, never gains reach).
         //   4. Owner allow-list (`ble_bridge_allowlist` OR pinned in `KeyStore`) on the source
-        //      (AND on the vouching hub in Case B).
-        //   5. Deny-only interim `origin_mesh_id` guard + dedicated 20% bridge sub-budget (shared
-        //      out of the 70% relay/bridge pool).
+        //      (and explicit `ble_bridge_allowlist` on the vouching hub in Case B).
+        //   5. Separate LoRa radio meshes are NOT bridged here (Stage 2 policy + ACLs + per-rule
+        //      loop circuit breakers); dedicated 20% bridge sub-budget (shared out of the 70% pool).
         if let Some(rx_slot) = ble_slot {
             if !self.ble_only
                 && self.radio_ready
@@ -6262,12 +6326,8 @@ impl<
                     (auth_meta, self.piconet.verified_peer_id(rx_slot))
                 {
                     let peer_radio_less = self.piconet.verified_peer_radio_less(rx_slot);
-                    let our_mesh = self.effective_mesh_id();
-                    let same_mesh_denied = !peer_radio_less
-                        && (meta.origin_mesh_id == our_mesh
-                            || self.piconet.verified_peer_mesh_id(rx_slot) == our_mesh);
-                    let direct_ok = meta.orig_non_lora
-                        && !same_mesh_denied
+                    let direct_ok = peer_radio_less
+                        && meta.orig_non_lora
                         && hdr.src_id == verified_peer
                         && hdr.hop_limit == hdr.hop_start;
                     let hub_handheld_ok = peer_radio_less
@@ -6277,7 +6337,7 @@ impl<
                         && hdr.hop_limit.saturating_add(1) == hdr.hop_start;
                     if direct_ok || hub_handheld_ok {
                         let hub_allowed =
-                            !hub_handheld_ok || self.is_ble_bridge_allowed(&verified_peer);
+                            !hub_handheld_ok || self.is_explicit_ble_bridge_allowed(&verified_peer);
                         if !hub_allowed || !self.is_ble_bridge_allowed(&hdr.src_id) {
                             self.ble_bridge_dropped_policy =
                                 self.ble_bridge_dropped_policy.saturating_add(1);
@@ -6842,14 +6902,18 @@ impl<
     }
 
     fn queue_beacon_hops(&mut self, now: u64, hop_start: u8) -> bool {
-        if self.fault_mode.is_some() || self.is_tx_blocked_region_unset() {
+        if self.fault_mode.is_some() {
+            return false;
+        }
+        let rx_only_ble = self.is_tx_blocked_region_unset();
+        if rx_only_ble && self.piconet.verified_count() == 0 {
             return false;
         }
         let mut meta = [0u8; 48];
         let meta_len = encode_text_cbor(0, self.board_name, &mut meta).unwrap_or(0);
         let meta_slice = meta.get(..meta_len).unwrap_or(&[]);
         let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-        let send_res = if self.ble_only {
+        let send_res = if self.ble_only || rx_only_ble {
             self.node
                 .send_beacon_via(meta_slice, hop_start, false, true, &mut frame)
                 .map(|n| (n, false))
@@ -6859,7 +6923,7 @@ impl<
                 .send_beacon(meta_slice, hop_start, false, &mut frame)
             {
                 Ok(n) => Ok((n, true)),
-                Err(NodeError::DutyCycleExceeded) if self.piconet.connected_count() > 0 => self
+                Err(NodeError::DutyCycleExceeded) if self.piconet.verified_count() > 0 => self
                     .node
                     .send_beacon_via(meta_slice, hop_start, false, true, &mut frame)
                     .map(|n| (n, false)),
@@ -7235,11 +7299,18 @@ impl<
                         }
                     }
                     "skd" => {
-                        if self.is_tx_blocked_region_unset() {
+                        if let Some(pid) = parse_hex_8(arg) {
+                            let via_ble =
+                                self.ble_only || self.ble_target_slot_for(&pid, now).is_some();
+                            if !via_ble && self.is_tx_blocked_region_unset() {
+                                let _ = write!(reply_buf, "err region_unset_rx_only");
+                            } else {
+                                let cnt = self.distribute_shared_group_keys(pid, now, via_ble);
+                                let _ =
+                                    write!(reply_buf, "ok skd_queued peer={} count={}", arg, cnt);
+                            }
+                        } else if self.is_tx_blocked_region_unset() {
                             let _ = write!(reply_buf, "err region_unset_rx_only");
-                        } else if let Some(pid) = parse_hex_8(arg) {
-                            let cnt = self.distribute_shared_group_keys(pid, now, self.ble_only);
-                            let _ = write!(reply_buf, "ok skd_queued peer={} count={}", arg, cnt);
                         } else {
                             let _ = write!(reply_buf, "err usage_skd_16hex");
                         }
@@ -7274,15 +7345,21 @@ impl<
                         }
                     }
                     "re_pair" => {
-                        if self.is_tx_blocked_region_unset() {
-                            let _ = write!(reply_buf, "err region_unset_rx_only");
-                        } else if let Some(pid) = parse_hex_8(arg) {
-                            self.node.remove_dm_session(&pid);
-                            if self.initiate_dm_to(pid, now) {
-                                let _ = write!(reply_buf, "ok re_pair_queued peer={}", arg);
+                        if let Some(pid) = parse_hex_8(arg) {
+                            if self.is_tx_blocked_region_unset()
+                                && self.ble_target_slot_for(&pid, now).is_none()
+                            {
+                                let _ = write!(reply_buf, "err region_unset_rx_only");
                             } else {
-                                let _ = write!(reply_buf, "err re_pair_failed");
+                                self.node.remove_dm_session(&pid);
+                                if self.initiate_dm_to(pid, now) {
+                                    let _ = write!(reply_buf, "ok re_pair_queued peer={}", arg);
+                                } else {
+                                    let _ = write!(reply_buf, "err re_pair_failed");
+                                }
                             }
+                        } else if self.is_tx_blocked_region_unset() {
+                            let _ = write!(reply_buf, "err region_unset_rx_only");
                         } else {
                             let _ = write!(reply_buf, "err usage_re_pair_16hex");
                         }
@@ -7583,7 +7660,7 @@ impl<
                         );
                     }
                     "beacon" => {
-                        if self.is_tx_blocked_region_unset() {
+                        if self.is_tx_blocked_region_unset() && self.piconet.verified_count() == 0 {
                             let _ = write!(reply_buf, "err region_unset_rx_only");
                         } else if self.queue_beacon(now) {
                             let _ = write!(reply_buf, "ok beacon_queued");
@@ -7694,62 +7771,63 @@ impl<
                         }
                     }
                     "dm_init" => {
-                        if self.is_tx_blocked_region_unset() {
-                            let _ = write!(reply_buf, "err region_unset_rx_only");
-                        } else if let Some(pid) = parse_hex_8(arg) {
-                            if self.initiate_dm_to(pid, now) {
+                        if let Some(pid) = parse_hex_8(arg) {
+                            if self.is_tx_blocked_region_unset()
+                                && self.ble_target_slot_for(&pid, now).is_none()
+                            {
+                                let _ = write!(reply_buf, "err region_unset_rx_only");
+                            } else if self.initiate_dm_to(pid, now) {
                                 let _ = write!(reply_buf, "ok dm_hs_queued peer={}", arg);
                             } else {
                                 let _ = write!(reply_buf, "err dm_init_failed");
                             }
+                        } else if self.is_tx_blocked_region_unset() {
+                            let _ = write!(reply_buf, "err region_unset_rx_only");
                         } else {
                             let _ = write!(reply_buf, "err usage_dm_init_16hex");
                         }
                     }
                     "dm" => {
-                        if self.is_tx_blocked_region_unset() {
+                        let (peer_hex, msg) = split_first_word(arg);
+                        if let Some(pid) = parse_hex_8(peer_hex) {
+                            if self.is_tx_blocked_region_unset()
+                                && self.ble_target_slot_for(&pid, now).is_none()
+                            {
+                                let _ = write!(reply_buf, "err region_unset_rx_only");
+                            } else if !msg.is_empty() && self.send_dm_to(pid, msg, now) {
+                                let _ = write!(reply_buf, "ok dm_queued to={}", peer_hex);
+                            } else {
+                                let _ = write!(reply_buf, "err dm_tx_failed");
+                            }
+                        } else if self.is_tx_blocked_region_unset() {
                             let _ = write!(reply_buf, "err region_unset_rx_only");
                         } else {
-                            let (peer_hex, msg) = split_first_word(arg);
-                            if let Some(pid) = parse_hex_8(peer_hex) {
-                                if !msg.is_empty() && self.send_dm_to(pid, msg, now) {
-                                    let _ = write!(reply_buf, "ok dm_queued to={}", peer_hex);
-                                } else {
-                                    let _ = write!(reply_buf, "err dm_tx_failed");
-                                }
-                            } else {
-                                let _ = write!(reply_buf, "err usage_dm_16hex_text");
-                            }
+                            let _ = write!(reply_buf, "err usage_dm_16hex_text");
                         }
                     }
                     "group" if !arg.is_empty() => {
+                        let rx_only_ble = self.is_tx_blocked_region_unset();
                         if self.fault_mode.is_some() {
                             let _ = write!(reply_buf, "err fault_mode");
-                        } else if self.is_tx_blocked_region_unset() {
+                        } else if rx_only_ble && self.piconet.verified_count() == 0 {
                             let _ = write!(reply_buf, "err region_unset_rx_only");
                         } else {
                             let mut cbor = [0u8; 160];
                             if let Ok(cbor_len) = encode_text_cbor(1, arg, &mut cbor) {
                                 let payload = cbor.get(..cbor_len).unwrap_or(&[]);
                                 let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-                                let send_res = if self.ble_only {
+                                // RX-ONLY gates LoRa RF TX only: verified BLE piconet sends are
+                                // allowed with 0 LoRa RF TX. On a region-configured board whose
+                                // LoRa duty cycle is exhausted, fail honestly (`LV-5`) instead of
+                                // silently dropping LoRa members.
+                                let send_res = if self.ble_only || rx_only_ble {
                                     self.node
                                         .send_group_via(0, payload, 3, false, true, &mut frame)
                                         .map(|n| (n, false))
                                 } else {
-                                    match self.node.send_group(0, payload, 3, false, &mut frame) {
-                                        Ok(n) => Ok((n, true)),
-                                        Err(NodeError::DutyCycleExceeded)
-                                            if self.piconet.connected_count() > 0 =>
-                                        {
-                                            self.node
-                                                .send_group_via(
-                                                    0, payload, 3, false, true, &mut frame,
-                                                )
-                                                .map(|n| (n, false))
-                                        }
-                                        Err(e) => Err(e),
-                                    }
+                                    self.node
+                                        .send_group(0, payload, 3, false, &mut frame)
+                                        .map(|n| (n, true))
                                 };
                                 if let Ok((n, send_lora)) = send_res {
                                     if let Some(f) = frame.get(..n) {
@@ -7922,7 +8000,7 @@ impl<
                 );
             }
             "beacon" => {
-                if self.is_tx_blocked_region_unset() {
+                if self.is_tx_blocked_region_unset() && self.piconet.verified_count() == 0 {
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
                         "[KESTREL ERR] region_unset_rx_only (run 'region <us915|eu868|eu868_1|au915|bench>')"
@@ -8058,20 +8136,29 @@ impl<
                 }
             }
             "dm_init" => {
-                if self.is_tx_blocked_region_unset() {
+                let Some(peer_id) = parse_hex_8(rest) else {
+                    if self.is_tx_blocked_region_unset() {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL ERR] invalid_peer_hex"
+                        );
+                    }
+                    return;
+                };
+                if self.is_tx_blocked_region_unset()
+                    && self.ble_target_slot_for(&peer_id, now).is_none()
+                {
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
                         "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
                     );
                     return;
                 }
-                let Some(peer_id) = parse_hex_8(rest) else {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] invalid_peer_hex"
-                    );
-                    return;
-                };
                 if !self.initiate_dm_to(peer_id, now) {
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
@@ -8080,21 +8167,30 @@ impl<
                 }
             }
             "dm" => {
-                if self.is_tx_blocked_region_unset() {
+                let (peer_hex, msg) = split_first_word(rest);
+                let Some(peer_id) = parse_hex_8(peer_hex) else {
+                    if self.is_tx_blocked_region_unset() {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL ERR] usage: dm <peer16hex> <text>"
+                        );
+                    }
+                    return;
+                };
+                if self.is_tx_blocked_region_unset()
+                    && self.ble_target_slot_for(&peer_id, now).is_none()
+                {
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
                         "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
                     );
                     return;
                 }
-                let (peer_hex, msg) = split_first_word(rest);
-                let Some(peer_id) = parse_hex_8(peer_hex) else {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] usage: dm <peer16hex> <text>"
-                    );
-                    return;
-                };
                 if !self.send_dm_to(peer_id, msg, now) {
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
@@ -8103,34 +8199,49 @@ impl<
                 }
             }
             "skd" => {
-                if self.is_tx_blocked_region_unset() {
+                let Some(peer_id) = parse_hex_8(rest) else {
+                    if self.is_tx_blocked_region_unset() {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL ERR] usage: skd <peer16hex>"
+                        );
+                    }
+                    return;
+                };
+                let ble_slot = self.ble_target_slot_for(&peer_id, now);
+                let via_ble = self.ble_only || ble_slot.is_some();
+                if !via_ble && self.is_tx_blocked_region_unset() {
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
                         "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
                     );
                     return;
                 }
-                let Some(peer_id) = parse_hex_8(rest) else {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] usage: skd <peer16hex>"
-                    );
-                    return;
-                };
                 let mut frame = [0u8; LORA_MAX_FRAME_LEN];
                 match self.node.build_sender_key_dist_dm_via(
                     0,
                     peer_id,
-                    3,
+                    if via_ble { 1 } else { 3 },
                     true,
                     false,
                     now,
-                    self.ble_only,
+                    via_ble,
                     &mut frame,
                 ) {
                     Ok(n) => {
                         if let Some(f) = frame.get(..n) {
-                            self.enqueue_tx(f, now, "SKD_DM");
+                            if let Some(slot) = ble_slot {
+                                let _ = self.enqueue_ble_tx_target(slot, f, "BLE_SKD_DM");
+                            } else if via_ble {
+                                let _ = self.enqueue_ble_tx(f, "BLE_SKD_DM");
+                            } else {
+                                self.enqueue_tx(f, now, "SKD_DM");
+                            }
                             self.set_headline("SKD TX (DM)");
                             self.set_last_msg(rest);
                         }
@@ -8437,7 +8548,8 @@ impl<
                     .dump_diagnostics(true, &mut |s| console.write_str(s));
             }
             "group" => {
-                if self.is_tx_blocked_region_unset() {
+                let rx_only_ble = self.is_tx_blocked_region_unset();
+                if rx_only_ble && self.piconet.verified_count() == 0 {
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
                         "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
@@ -8450,20 +8562,14 @@ impl<
                 };
                 let payload = cbor.get(..cbor_len).unwrap_or(&[]);
                 let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-                let send_res = if self.ble_only {
+                let send_res = if self.ble_only || rx_only_ble {
                     self.node
                         .send_group_via(0, payload, 3, false, true, &mut frame)
                         .map(|n| (n, false))
                 } else {
-                    match self.node.send_group(0, payload, 3, false, &mut frame) {
-                        Ok(n) => Ok((n, true)),
-                        Err(NodeError::DutyCycleExceeded) if self.piconet.connected_count() > 0 => {
-                            self.node
-                                .send_group_via(0, payload, 3, false, true, &mut frame)
-                                .map(|n| (n, false))
-                        }
-                        Err(e) => Err(e),
-                    }
+                    self.node
+                        .send_group(0, payload, 3, false, &mut frame)
+                        .map(|n| (n, true))
                 };
                 match send_res {
                     Ok((n, send_lora)) => {
@@ -9268,8 +9374,10 @@ impl<
         send_at: u64,
         via_ble: bool,
     ) -> bool {
+        let ble_slot = self.ble_target_slot_for(&peer_id, send_at);
+        let effective_ble = via_ble || self.ble_only || ble_slot.is_some();
         if self.fault_mode.is_some()
-            || (!via_ble && self.is_tx_blocked_region_unset())
+            || (!effective_ble && self.is_tx_blocked_region_unset())
             || !self.node.has_dm_session(&peer_id)
         {
             return false;
@@ -9281,7 +9389,6 @@ impl<
         if !authorized {
             return false;
         }
-        let effective_ble = via_ble || self.ble_only;
         let mut frame = [0u8; LORA_MAX_FRAME_LEN];
         match self.node.build_sender_key_dist_dm_via(
             group_idx,
@@ -9295,7 +9402,9 @@ impl<
         ) {
             Ok(n) => {
                 if let Some(f) = frame.get(..n) {
-                    if via_ble {
+                    if let Some(slot) = ble_slot {
+                        self.enqueue_ble_tx_target(slot, f, "BLE_SKD_DM")
+                    } else if effective_ble {
                         self.enqueue_ble_tx(f, "BLE_SKD_DM")
                     } else {
                         self.enqueue_tx(f, send_at, "SKD_DM")
@@ -9373,7 +9482,7 @@ impl<
         let send_via_ble = via_ble || ble_target_slot.is_some();
         if self.fault_mode.is_some()
             || (!send_via_ble && self.is_tx_blocked_region_unset())
-            || (send_via_ble && self.piconet.connected_count() == 0)
+            || (send_via_ble && self.piconet.verified_count() == 0)
         {
             return false;
         }
@@ -9509,7 +9618,7 @@ impl<
         let via_ble = self.ble_only || ble_target_slot.is_some();
         if self.fault_mode.is_some()
             || (!via_ble && self.is_tx_blocked_region_unset())
-            || (via_ble && self.piconet.connected_count() == 0)
+            || (via_ble && self.piconet.verified_count() == 0)
         {
             return false;
         }

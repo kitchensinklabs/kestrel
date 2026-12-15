@@ -233,6 +233,8 @@ impl PiconetManager {
     }
 
     /// Mark connected `slot` as CCCD-subscribed (ready to transmit `KSLA` v2 notifications).
+    /// Returns `false` if already subscribed (`LV-2`: repeated CCCD writes MUST NOT reset the
+    /// 10 s `auth_timeout` window or hold an unauthenticated hub slot indefinitely).
     pub fn set_slot_subscribed(&mut self, slot: usize, now_ms: u64) -> bool {
         if matches!(self.auth.get(slot), Some(BleSlotAuthState::TimedOut)) {
             return false;
@@ -240,7 +242,7 @@ impl PiconetManager {
         let Some(entry) = self.peers.get_mut(slot) else {
             return false;
         };
-        if !entry.connected {
+        if !entry.connected || entry.subscribed {
             return false;
         }
         entry.subscribed = true;
@@ -781,13 +783,13 @@ impl PiconetManager {
     }
 
     /// Find the active, cryptographically verified (and non-demoted) BLE piconet slot for `node_id`.
+    ///
+    /// Live verified GATT connections remain routable across quiet idle periods without expiring
+    /// on 30 s chat silence (`RFC-0006 §2.3`, `ve2`); link loss clears the slot via disconnect.
     #[must_use]
-    pub fn verified_slot_for(&self, node_id: &[u8; 8], now_ms: u64) -> Option<usize> {
+    pub fn verified_slot_for(&self, node_id: &[u8; 8], _now_ms: u64) -> Option<usize> {
         self.peers.iter().position(|p| {
-            p.connected
-                && !p.dm_fast_path_demoted
-                && p.verified_node_id == Some(*node_id)
-                && now_ms.saturating_sub(p.last_seen_ms) <= PICONET_PEER_ACTIVE_TTL_MS
+            p.connected && !p.dm_fast_path_demoted && p.verified_node_id == Some(*node_id)
         })
     }
 

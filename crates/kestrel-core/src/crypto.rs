@@ -668,6 +668,16 @@ pub fn verify_link_probe<const P: usize, const O: usize>(
     Ok((hdr, role_byte))
 }
 
+/// Maximum age (seconds) of a BLE-first LoRa relay pending mark (`RFC-0006 §2.3`, `M3-AGE`).
+pub const BLE_FIRST_RELAY_MARK_TTL_SECS: u32 = 60;
+
+#[inline]
+fn ble_mark_now_s(now_ms: u64) -> u32 {
+    u32::try_from(now_ms / 1000)
+        .unwrap_or(u32::MAX - 1)
+        .saturating_add(1)
+}
+
 /// Stored peer identity record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerRecord {
@@ -679,13 +689,13 @@ pub struct PeerRecord {
     pub x_pub: [u8; 32],
     /// True iff explicitly pinned by the user/application (non-evictable).
     pub pinned: bool,
-    /// True iff the latest `(last_beacon_epoch, last_beacon_seq)` was accepted over BLE
-    /// before LoRa and still owes a single LoRa relay pass (`RFC-0006`).
-    pub ble_beacon_relay_pending: bool,
     /// Last accepted beacon epoch.
     pub last_beacon_epoch: u16,
     /// Last accepted beacon seq.
     pub last_beacon_seq: u32,
+    /// Non-zero `(now_ms / 1000) + 1` when the latest `(last_beacon_epoch, last_beacon_seq)`
+    /// was accepted over BLE before LoRa and still owes a single LoRa relay pass (`RFC-0006`).
+    pub ble_beacon_relay_marked_s: u32,
 }
 
 /// Fixed-size, zero-heap partitioned key store (`RFC-0003 §2.3`).
@@ -818,7 +828,7 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
                 {
                     slot.last_beacon_epoch = last_beacon_epoch;
                     slot.last_beacon_seq = last_beacon_seq;
-                    slot.ble_beacon_relay_pending = false;
+                    slot.ble_beacon_relay_marked_s = 0;
                 }
                 return Ok(());
             }
@@ -851,9 +861,9 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
                 ed_pub,
                 x_pub,
                 pinned: true,
-                ble_beacon_relay_pending: false,
                 last_beacon_epoch: ep,
                 last_beacon_seq: seq,
+                ble_beacon_relay_marked_s: 0,
             });
             return Ok(());
         }
@@ -919,7 +929,7 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
                 }
                 slot.last_beacon_epoch = beacon.header.epoch;
                 slot.last_beacon_seq = beacon.header.seq;
-                slot.ble_beacon_relay_pending = false;
+                slot.ble_beacon_relay_marked_s = 0;
                 return Ok(());
             }
         }
@@ -946,7 +956,7 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
                 }
                 rec.last_beacon_epoch = beacon.header.epoch;
                 rec.last_beacon_seq = beacon.header.seq;
-                rec.ble_beacon_relay_pending = false;
+                rec.ble_beacon_relay_marked_s = 0;
                 if let Some(slice) = self.observed.get_mut(..self.observed_len) {
                     slice.copy_within(idx + 1.., idx);
                 }
@@ -971,9 +981,9 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
                 ed_pub: beacon.ed_pub,
                 x_pub: beacon.x_pub,
                 pinned: false,
-                ble_beacon_relay_pending: false,
                 last_beacon_epoch: beacon.header.epoch,
                 last_beacon_seq: beacon.header.seq,
+                ble_beacon_relay_marked_s: 0,
             });
             self.observed_len += 1;
         }
@@ -1030,9 +1040,9 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
                 ed_pub: beacon.ed_pub,
                 x_pub: beacon.x_pub,
                 pinned: false,
-                ble_beacon_relay_pending: false,
                 last_beacon_epoch: beacon.header.epoch,
                 last_beacon_seq: beacon.header.seq,
+                ble_beacon_relay_marked_s: 0,
             });
             self.observed_len += 1;
         }
@@ -1040,14 +1050,21 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
     }
 
     /// Mark that `node_id`'s latest beacon `(epoch, seq)` arrived over BLE first and still
-    /// owes a single LoRa relay evaluation when the LoRa copy arrives.
-    pub fn mark_ble_beacon_relay_pending(&mut self, node_id: &[u8; 8], epoch: u16, seq: u32) {
+    /// owes a single LoRa relay evaluation within [`BLE_FIRST_RELAY_MARK_TTL_SECS`] (60 s).
+    pub fn mark_ble_beacon_relay_pending(
+        &mut self,
+        node_id: &[u8; 8],
+        epoch: u16,
+        seq: u32,
+        now_ms: u64,
+    ) {
+        let cur_sec = ble_mark_now_s(now_ms);
         for slot in self.pinned.iter_mut().flatten() {
             if slot.node_id == *node_id
                 && slot.last_beacon_epoch == epoch
                 && slot.last_beacon_seq == seq
             {
-                slot.ble_beacon_relay_pending = true;
+                slot.ble_beacon_relay_marked_s = cur_sec;
                 return;
             }
         }
@@ -1057,39 +1074,65 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
                     && rec.last_beacon_epoch == epoch
                     && rec.last_beacon_seq == seq
                 {
-                    rec.ble_beacon_relay_pending = true;
+                    rec.ble_beacon_relay_marked_s = cur_sec;
                     return;
                 }
             }
         }
     }
 
-    /// Consume the pending BLE-first LoRa relay mark for `node_id`'s beacon `(epoch, seq)`.
+    /// Peek whether `node_id`'s beacon `(epoch, seq)` has an unexpired BLE-first LoRa relay mark
+    /// WITHOUT consuming it (so callers authenticate the LoRa frame BEFORE taking the mark).
+    #[must_use]
+    pub fn has_ble_beacon_relay_pending(
+        &self,
+        node_id: &[u8; 8],
+        epoch: u16,
+        seq: u32,
+        now_ms: u64,
+    ) -> bool {
+        let cur_sec = ble_mark_now_s(now_ms);
+        self.get(node_id).is_some_and(|rec| {
+            rec.ble_beacon_relay_marked_s != 0
+                && rec.last_beacon_epoch == epoch
+                && rec.last_beacon_seq == seq
+                && cur_sec.saturating_sub(rec.ble_beacon_relay_marked_s)
+                    < BLE_FIRST_RELAY_MARK_TTL_SECS
+        })
+    }
+
+    /// Consume the unexpired BLE-first LoRa relay mark for `node_id`'s beacon `(epoch, seq)`.
     pub fn take_ble_beacon_relay_pending(
         &mut self,
         node_id: &[u8; 8],
         epoch: u16,
         seq: u32,
+        now_ms: u64,
     ) -> bool {
+        let cur_sec = ble_mark_now_s(now_ms);
         for slot in self.pinned.iter_mut().flatten() {
             if slot.node_id == *node_id
-                && slot.ble_beacon_relay_pending
+                && slot.ble_beacon_relay_marked_s != 0
                 && slot.last_beacon_epoch == epoch
                 && slot.last_beacon_seq == seq
             {
-                slot.ble_beacon_relay_pending = false;
-                return true;
+                let fresh = cur_sec.saturating_sub(slot.ble_beacon_relay_marked_s)
+                    < BLE_FIRST_RELAY_MARK_TTL_SECS;
+                slot.ble_beacon_relay_marked_s = 0;
+                return fresh;
             }
         }
         for i in 0..self.observed_len {
             if let Some(Some(rec)) = self.observed.get_mut(i) {
                 if rec.node_id == *node_id
-                    && rec.ble_beacon_relay_pending
+                    && rec.ble_beacon_relay_marked_s != 0
                     && rec.last_beacon_epoch == epoch
                     && rec.last_beacon_seq == seq
                 {
-                    rec.ble_beacon_relay_pending = false;
-                    return true;
+                    let fresh = cur_sec.saturating_sub(rec.ble_beacon_relay_marked_s)
+                        < BLE_FIRST_RELAY_MARK_TTL_SECS;
+                    rec.ble_beacon_relay_marked_s = 0;
+                    return fresh;
                 }
             }
         }
@@ -1166,9 +1209,9 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
                 ed_pub,
                 x_pub,
                 pinned: false,
-                ble_beacon_relay_pending: false,
                 last_beacon_epoch,
                 last_beacon_seq,
+                ble_beacon_relay_marked_s: 0,
             });
             self.observed_len += 1;
         }

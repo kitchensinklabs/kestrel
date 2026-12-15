@@ -2281,3 +2281,213 @@ fn pr10_node_lora_tx_gate_blocks_lora_while_allowing_ble_and_ble_retries() {
     );
     assert!(!r2.is_fallback_flood);
 }
+
+/// PR #7 (`M3-FORGE`, `M3-ARM`, `M3-AGE`):
+/// 1. Forged / 26-byte header-only LoRa copies MUST NEVER consume a BLE-first relay mark or be
+///    relayed for Beacons, Mode A groups, or Mode B groups; the genuine LoRa copy that follows
+///    MUST still relay 100%, while subsequent duplicates relay 0%.
+/// 2. Unauthenticated `OpaqueTransit` BLE frames MUST NEVER arm a BLE-first mark for an old
+///    `(src, epoch, seq)` replay.
+/// 3. BLE-first marks MUST expire at >= 60 s (`BLE_FIRST_RELAY_MARK_TTL_SECS`).
+/// 4. Mode B honest bursts up to 16 frames relay 16/16.
+#[test]
+fn pr7_ble_first_mark_authenticates_before_consuming_and_expires_at_60s() {
+    use kestrel_core::group::{GroupChannel, GroupMode};
+    use kestrel_core::wire::{FrameHeader, FrameType, HEADER_LEN};
+
+    let ble_copy = |f: &[u8]| {
+        let mut c = f.to_vec();
+        c[0] = c[0].saturating_sub(1);
+        c[4..6].copy_from_slice(&0x4242u16.to_le_bytes());
+        c
+    };
+    let lora_copy = |f: &[u8]| {
+        let mut c = f.to_vec();
+        c[0] = c[0].saturating_sub(1);
+        c[4..6].copy_from_slice(&0x5151u16.to_le_bytes());
+        c
+    };
+    let rx_t = |node: &mut Node, frame: &[u8], now: u64, rf: bool| {
+        let mut pt = [0u8; 255];
+        let mut ack = [0u8; 255];
+        let mut rly = [0u8; 255];
+        node.on_rx_frame_with_transport(frame, 5.0, now, 255, rf, &mut pt, &mut ack, &mut rly)
+    };
+
+    // 1a. Beacon: forged corrupted-tail AND 26-byte header-only LoRa copies MUST NOT steal relay.
+    let mut b = mk_node("m3f-b1", NodeRole::Client);
+    let mut c = mk_node("m3f-c1", NodeRole::Client);
+    let mut bbuf = [0u8; 255];
+    let blen = c.send_beacon(&[], 3, false, &mut bbuf).unwrap();
+    let beacon = bbuf[..blen].to_vec();
+    let r_ble = rx_t(&mut b, &ble_copy(&beacon), 10_000, false);
+    assert!(matches!(r_ble.event, RxEvent::BeaconAccepted { .. }));
+    let auth_before = b.security_counters().auth_failures;
+
+    let mut forged_tail = lora_copy(&beacon);
+    let n = forged_tail.len();
+    forged_tail[n - 1] ^= 0x5A;
+    let r_f1 = rx_t(&mut b, &forged_tail, 10_100, true);
+    assert_eq!(r_f1.relay_len, 0, "corrupted LoRa beacon must not relay");
+    let forged_hdr_only = lora_copy(&beacon)[..HEADER_LEN].to_vec();
+    let r_f2 = rx_t(&mut b, &forged_hdr_only, 10_200, true);
+    assert_eq!(r_f2.relay_len, 0, "header-only LoRa beacon must not relay");
+    assert!(
+        b.security_counters().auth_failures >= auth_before + 2,
+        "forged LoRa copies must increment auth_failures"
+    );
+    let r_gen = rx_t(&mut b, &lora_copy(&beacon), 10_300, true);
+    assert!(
+        r_gen.relay_len > 0,
+        "genuine LoRa beacon must still relay after forged attempts"
+    );
+    let r_dup = rx_t(&mut b, &beacon, 10_400, true);
+    assert_eq!(
+        r_dup.relay_len, 0,
+        "second genuine LoRa beacon must not relay"
+    );
+
+    // 1b. Mode A group: forged LoRa copy must not steal relay; genuine relays once.
+    let gid_a = [0xA1u8; 32];
+    let chain_a = [0xC1u8; 32];
+    let c_id = make_id("m3f-ca");
+    let mut ca = mk_node("m3f-ca", NodeRole::Client);
+    let mut ba = mk_node("m3f-ba", NodeRole::Client);
+    let mut gca = GroupChannel::<16>::new(gid_a, GroupMode::SignedSenderKeys, None).unwrap();
+    gca.allow_member(*c_id.node_id()).unwrap();
+    gca.set_sender_chain(*c_id.node_id(), chain_a).unwrap();
+    let slot_a = ca.install_group(gca).unwrap();
+    let mut gba = GroupChannel::<16>::new(gid_a, GroupMode::SignedSenderKeys, None).unwrap();
+    gba.allow_member(*c_id.node_id()).unwrap();
+    gba.set_sender_chain(*c_id.node_id(), chain_a).unwrap();
+    ba.install_group(gba).unwrap();
+    let bl = ca.send_beacon(&[], 3, false, &mut bbuf).unwrap();
+    assert!(matches!(
+        rx_t(&mut ba, &bbuf[..bl], 1_000, true).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    let mlen = ca
+        .send_group(slot_a, &text_cbor("mode-a"), 3, false, &mut bbuf)
+        .unwrap();
+    let ma_frame = bbuf[..mlen].to_vec();
+    assert!(matches!(
+        rx_t(&mut ba, &ble_copy(&ma_frame), 20_000, false).event,
+        RxEvent::GroupDelivered {
+            individually_signed: true,
+            ..
+        }
+    ));
+    let mut ma_forged = lora_copy(&ma_frame);
+    let mn = ma_forged.len();
+    ma_forged[mn - 1] ^= 0x33;
+    assert_eq!(rx_t(&mut ba, &ma_forged, 20_100, true).relay_len, 0);
+    assert_eq!(
+        rx_t(&mut ba, &lora_copy(&ma_frame)[..HEADER_LEN], 20_150, true).relay_len,
+        0
+    );
+    assert!(rx_t(&mut ba, &lora_copy(&ma_frame), 20_200, true).relay_len > 0);
+    assert_eq!(rx_t(&mut ba, &ma_frame, 20_300, true).relay_len, 0);
+
+    // 1c. Mode B group: forged LoRa copy must not steal relay, AND 16-frame burst relays 16/16.
+    let gid_b = [0xB2u8; 32];
+    let sec_b = [0x42u8; 32];
+    let mut cb = mk_node("m3f-cb", NodeRole::Client);
+    let mut bb = mk_node("m3f-bb", NodeRole::Client);
+    cb.install_group(
+        GroupChannel::<16>::new(gid_b, GroupMode::SymmetricGroup, Some(sec_b)).unwrap(),
+    )
+    .unwrap();
+    bb.install_group(
+        GroupChannel::<16>::new(gid_b, GroupMode::SymmetricGroup, Some(sec_b)).unwrap(),
+    )
+    .unwrap();
+    let mut mb_frames = Vec::new();
+    for i in 0..16u32 {
+        let len = cb
+            .send_group(0, &text_cbor(&format!("mb-{i}")), 3, false, &mut bbuf)
+            .unwrap();
+        mb_frames.push(bbuf[..len].to_vec());
+    }
+    for (i, f) in mb_frames.iter().enumerate() {
+        assert!(matches!(
+            rx_t(&mut bb, &ble_copy(f), 30_000 + i as u64 * 20, false).event,
+            RxEvent::GroupDelivered {
+                individually_signed: false,
+                ..
+            }
+        ));
+    }
+    let mut sym_forged = lora_copy(&mb_frames[0]);
+    let fn0 = sym_forged.len();
+    sym_forged[fn0 - 1] ^= 0xAA;
+    assert_eq!(rx_t(&mut bb, &sym_forged, 31_000, true).relay_len, 0);
+    let mut mb_relayed = 0usize;
+    for (i, f) in mb_frames.iter().enumerate() {
+        // Space LoRa arrivals 3 s apart (inside the 60 s mark TTL and below the 4/10 s relay cap).
+        if rx_t(&mut bb, &lora_copy(f), 31_100 + i as u64 * 3_000, true).relay_len > 0 {
+            mb_relayed += 1;
+        }
+    }
+    assert_eq!(mb_relayed, 16, "Mode B 16-frame burst must relay 16/16");
+
+    // 2. M3-ARM: stranger's unauthenticated OpaqueTransit BLE frame MUST NOT arm a LoRa replay.
+    let mut bo = mk_node("m3arm-b", NodeRole::Client);
+    let mut co = mk_node("m3arm-c", NodeRole::Client);
+    let l1 = co.send_beacon(&[], 3, false, &mut bbuf).unwrap();
+    let old_b = bbuf[..l1].to_vec();
+    let l2 = co.send_beacon(&[], 3, false, &mut bbuf).unwrap();
+    let new_b = bbuf[..l2].to_vec();
+    assert!(matches!(
+        rx_t(&mut bo, &old_b, 1_000, true).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    assert!(matches!(
+        rx_t(&mut bo, &new_b, 2_000, true).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    let oh = FrameHeader::decode(&old_b, 255).unwrap();
+    let opaque_hdr = FrameHeader {
+        hop_limit: 3,
+        transit_flags: 0,
+        next_hop: 0,
+        relay_id: 0,
+        frame_type: FrameType::DmData,
+        hop_start: 3,
+        want_ack: false,
+        ok_to_bridge: false,
+        is_broadcast: false,
+        qos_class: 1,
+        src_id: oh.src_id,
+        dst_tag: [0xDD; 4],
+        epoch: oh.epoch,
+        seq: oh.seq,
+    };
+    let mut junk = vec![0x33u8; HEADER_LEN + 40];
+    opaque_hdr.encode(&mut junk).unwrap();
+    assert!(matches!(
+        rx_t(&mut bo, &junk, 3_000, false).event,
+        RxEvent::OpaqueTransit
+    ));
+    assert_eq!(
+        rx_t(&mut bo, &lora_copy(&old_b), 4_000, true).relay_len,
+        0,
+        "OpaqueTransit BLE frame must never arm a LoRa replay of an old beacon"
+    );
+
+    // 3. M3-AGE: BLE-first mark expires at >= 60 s (even 1 day later).
+    for gap in [60_000u64, 3_600_000, 86_400_000] {
+        let mut bt = mk_node("m3age-b", NodeRole::Client);
+        let mut ct = mk_node("m3age-c", NodeRole::Client);
+        let tl = ct.send_beacon(&[], 3, false, &mut bbuf).unwrap();
+        let tf = bbuf[..tl].to_vec();
+        assert!(matches!(
+            rx_t(&mut bt, &ble_copy(&tf), 10_000, false).event,
+            RxEvent::BeaconAccepted { .. }
+        ));
+        assert_eq!(
+            rx_t(&mut bt, &lora_copy(&tf), 10_000 + gap, true).relay_len,
+            0,
+            "BLE-first mark must expire at gap={gap} ms"
+        );
+    }
+}

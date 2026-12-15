@@ -11,7 +11,7 @@ use crate::cbor::{validate_deterministic_cbor, CborReader, CborWriter};
 use crate::crypto::{
     aead_decrypt, aead_encrypt_in_place, derive_group_tag, hkdf_expand_32, CryptoError, KeyStore,
     NodeIdentity, APP_PORT_ADMIN, APP_PORT_GATEWAY_CONTROL, APP_PORT_GATEWAY_ENVELOPE,
-    APP_PORT_SENDER_KEY_DIST,
+    APP_PORT_SENDER_KEY_DIST, BLE_FIRST_RELAY_MARK_TTL_SECS,
 };
 use crate::noise::build_nonce;
 use crate::wire::{
@@ -317,28 +317,41 @@ pub struct DecryptedGroupFrame {
     pub individually_signed: bool,
 }
 
+#[inline]
+fn group_ble_mark_now_s(now_ms: u64) -> u32 {
+    u32::try_from(now_ms / 1000)
+        .unwrap_or(u32::MAX - 1)
+        .saturating_add(1)
+}
+
 #[derive(Clone, Copy)]
 struct SymReplaySlot {
-    used: bool,
-    ble_first_mask: u8,
-    sender_id: [u8; 8],
+    /// `last_epoch == 0` marks an unused slot (valid wire frames require `epoch >= 1`).
+    ble_first_mask: u16,
     last_epoch: u16,
+    ble_first_sec: u32,
     max_seq: u32,
+    lru_tick: u32,
+    sender_id: [u8; 8],
     bitmap: u64,
-    lru_tick: u64,
 }
 
 impl SymReplaySlot {
     const fn empty() -> Self {
         Self {
-            used: false,
             ble_first_mask: 0,
-            sender_id: [0u8; 8],
             last_epoch: 0,
+            ble_first_sec: 0,
             max_seq: 0,
-            bitmap: 0,
             lru_tick: 0,
+            sender_id: [0u8; 8],
+            bitmap: 0,
         }
+    }
+
+    #[inline]
+    const fn is_used(&self) -> bool {
+        self.last_epoch != 0
     }
 }
 
@@ -367,7 +380,7 @@ pub struct GroupChannel<const MAX_MEMBERS: usize> {
     #[zeroize(skip)]
     sym_replay: [SymReplaySlot; MAX_MEMBERS],
     #[zeroize(skip)]
-    sym_replay_tick: u64,
+    sym_replay_tick: u32,
 }
 
 impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
@@ -466,7 +479,7 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
     pub fn sym_replay_iter(&self) -> impl Iterator<Item = ([u8; 8], u16, u32, u64)> + '_ {
         self.sym_replay
             .iter()
-            .filter(|s| s.used && s.last_epoch > 0)
+            .filter(|s| s.is_used())
             .map(|s| (s.sender_id, s.last_epoch, s.max_seq, s.bitmap))
     }
 
@@ -484,15 +497,15 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
         self.sym_replay_tick = self.sym_replay_tick.wrapping_add(1);
         let tick = self.sym_replay_tick;
         for slot in &mut self.sym_replay {
-            if !slot.used || slot.sender_id == sender_id {
+            if !slot.is_used() || slot.sender_id == sender_id {
                 *slot = SymReplaySlot {
-                    used: true,
                     ble_first_mask: 0,
-                    sender_id,
                     last_epoch,
+                    ble_first_sec: 0,
                     max_seq,
-                    bitmap,
                     lru_tick: tick,
+                    sender_id,
+                    bitmap,
                 };
                 return;
             }
@@ -690,7 +703,7 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
 
     fn is_sym_replay(&self, sender_id: [u8; 8], epoch: u16, seq: u32) -> bool {
         for slot in &self.sym_replay {
-            if !slot.used || slot.sender_id != sender_id {
+            if !slot.is_used() || slot.sender_id != sender_id {
                 continue;
             }
             if epoch < slot.last_epoch {
@@ -716,14 +729,15 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
         let tick = self.sym_replay_tick;
         let mut free_idx: Option<usize> = None;
         let mut lru_idx: usize = 0;
-        let mut lru_tick: u64 = u64::MAX;
+        let mut lru_tick: u32 = u32::MAX;
         for (i, slot) in self.sym_replay.iter_mut().enumerate() {
-            if slot.used && slot.sender_id == sender_id {
+            if slot.is_used() && slot.sender_id == sender_id {
                 if epoch > slot.last_epoch {
                     slot.last_epoch = epoch;
                     slot.max_seq = seq;
                     slot.bitmap = 1;
                     slot.ble_first_mask = 0;
+                    slot.ble_first_sec = 0;
                 } else if epoch == slot.last_epoch {
                     if seq > slot.max_seq {
                         let shift = seq - slot.max_seq;
@@ -732,7 +746,8 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
                         } else {
                             (slot.bitmap << shift) | 1
                         };
-                        slot.ble_first_mask = if shift >= 8 {
+                        slot.ble_first_mask = if shift >= 16 {
+                            slot.ble_first_sec = 0;
                             0
                         } else {
                             slot.ble_first_mask << shift
@@ -748,10 +763,10 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
                 slot.lru_tick = tick;
                 return;
             }
-            if !slot.used && free_idx.is_none() {
+            if !slot.is_used() && free_idx.is_none() {
                 free_idx = Some(i);
             }
-            if slot.used && slot.lru_tick < lru_tick {
+            if slot.is_used() && slot.lru_tick < lru_tick {
                 lru_tick = slot.lru_tick;
                 lru_idx = i;
             }
@@ -759,47 +774,107 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
         let target = free_idx.unwrap_or(lru_idx);
         if let Some(dst) = self.sym_replay.get_mut(target) {
             *dst = SymReplaySlot {
-                used: true,
                 ble_first_mask: 0,
-                sender_id,
                 last_epoch: epoch,
+                ble_first_sec: 0,
                 max_seq: seq,
-                bitmap: 1,
                 lru_tick: tick,
+                sender_id,
+                bitmap: 1,
             };
         }
     }
 
-    /// Mark that Mode B frame `(sender_id, epoch, seq)` arrived over BLE first and owes one LoRa relay.
-    pub fn mark_sym_ble_first_pending(&mut self, sender_id: [u8; 8], epoch: u16, seq: u32) {
+    /// Mark that Mode B frame `(sender_id, epoch, seq)` arrived over BLE first and owes one LoRa
+    /// relay within [`BLE_FIRST_RELAY_MARK_TTL_SECS`] (60 s).
+    pub fn mark_sym_ble_first_pending(
+        &mut self,
+        sender_id: [u8; 8],
+        epoch: u16,
+        seq: u32,
+        now_ms: u64,
+    ) {
+        let cur_sec = group_ble_mark_now_s(now_ms);
         for slot in &mut self.sym_replay {
-            if slot.used
+            if slot.is_used()
                 && slot.sender_id == sender_id
                 && slot.last_epoch == epoch
                 && seq <= slot.max_seq
             {
+                if slot.ble_first_sec != 0
+                    && cur_sec.saturating_sub(slot.ble_first_sec) >= BLE_FIRST_RELAY_MARK_TTL_SECS
+                {
+                    slot.ble_first_mask = 0;
+                }
                 let diff = slot.max_seq - seq;
-                if diff < 8 {
-                    slot.ble_first_mask |= 1u8 << diff;
+                if diff < 16 {
+                    slot.ble_first_mask |= 1u16 << diff;
+                    slot.ble_first_sec = cur_sec;
                 }
                 return;
             }
         }
     }
 
-    /// Consume the pending BLE-first LoRa relay mark for Mode B frame `(sender_id, epoch, seq)`.
-    pub fn take_sym_ble_first_pending(&mut self, sender_id: [u8; 8], epoch: u16, seq: u32) -> bool {
-        for slot in &mut self.sym_replay {
-            if slot.used
+    /// Peek whether Mode B frame `(sender_id, epoch, seq)` has an unexpired BLE-first LoRa relay
+    /// mark WITHOUT consuming it (so callers authenticate the LoRa frame BEFORE taking the mark).
+    #[must_use]
+    pub fn has_sym_ble_first_pending(
+        &self,
+        sender_id: [u8; 8],
+        epoch: u16,
+        seq: u32,
+        now_ms: u64,
+    ) -> bool {
+        let cur_sec = group_ble_mark_now_s(now_ms);
+        for slot in &self.sym_replay {
+            if slot.is_used()
                 && slot.sender_id == sender_id
                 && slot.last_epoch == epoch
                 && seq <= slot.max_seq
             {
+                if slot.ble_first_sec == 0
+                    || cur_sec.saturating_sub(slot.ble_first_sec) >= BLE_FIRST_RELAY_MARK_TTL_SECS
+                {
+                    return false;
+                }
                 let diff = slot.max_seq - seq;
-                if diff < 8 {
-                    let bit = 1u8 << diff;
+                return diff < 16 && (slot.ble_first_mask & (1u16 << diff)) != 0;
+            }
+        }
+        false
+    }
+
+    /// Consume the unexpired BLE-first LoRa relay mark for Mode B frame `(sender_id, epoch, seq)`.
+    pub fn take_sym_ble_first_pending(
+        &mut self,
+        sender_id: [u8; 8],
+        epoch: u16,
+        seq: u32,
+        now_ms: u64,
+    ) -> bool {
+        let cur_sec = group_ble_mark_now_s(now_ms);
+        for slot in &mut self.sym_replay {
+            if slot.is_used()
+                && slot.sender_id == sender_id
+                && slot.last_epoch == epoch
+                && seq <= slot.max_seq
+            {
+                if slot.ble_first_sec == 0
+                    || cur_sec.saturating_sub(slot.ble_first_sec) >= BLE_FIRST_RELAY_MARK_TTL_SECS
+                {
+                    slot.ble_first_mask = 0;
+                    slot.ble_first_sec = 0;
+                    return false;
+                }
+                let diff = slot.max_seq - seq;
+                if diff < 16 {
+                    let bit = 1u16 << diff;
                     if (slot.ble_first_mask & bit) != 0 {
                         slot.ble_first_mask &= !bit;
+                        if slot.ble_first_mask == 0 {
+                            slot.ble_first_sec = 0;
+                        }
                         return true;
                     }
                 }
@@ -807,6 +882,109 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
             }
         }
         false
+    }
+
+    /// Cryptographically verify a Mode A `GROUP_DATA` frame's Ed25519 signature + allowlist
+    /// WITHOUT mutating any sender-chain, skipped-key, or replay state (`M3-FORGE`).
+    #[must_use]
+    pub fn verify_mode_a_signature_readonly<const P: usize, const O: usize>(
+        &self,
+        frame: &[u8],
+        keystore: &KeyStore<P, O>,
+    ) -> bool {
+        if self.mode != GroupMode::SignedSenderKeys {
+            return false;
+        }
+        let Ok(hdr) = FrameHeader::decode(frame, LORA_MAX_FRAME_LEN) else {
+            return false;
+        };
+        if hdr.frame_type != FrameType::GroupData
+            || hdr.dst_tag != self.group_tag
+            || !self.is_member_allowed(hdr.src_id)
+        {
+            return false;
+        }
+        let Some(body) = frame.get(HEADER_LEN..) else {
+            return false;
+        };
+        if body.len() < AEAD_TAG_LEN + 64 + 1 {
+            return false;
+        }
+        let ct_end = body.len() - 64;
+        let (Some(ct), Some(sig_slice)) = (body.get(..ct_end), body.get(ct_end..)) else {
+            return false;
+        };
+        let Some(peer) = keystore.get(&hdr.src_id) else {
+            return false;
+        };
+        let Ok(vk) = VerifyingKey::from_bytes(&peer.ed_pub) else {
+            return false;
+        };
+        let mut sig_bytes = [0u8; 64];
+        sig_bytes.copy_from_slice(sig_slice);
+        let sig = Signature::from_bytes(&sig_bytes);
+        let Ok(imm) = immutable_header_slice(frame) else {
+            return false;
+        };
+        let mut sig_input = [0u8; 18 + 20 + 32 + 255];
+        let sig_in_len = 18 + 20 + 32 + ct.len();
+        if sig_in_len > sig_input.len() {
+            return false;
+        }
+        if let Some(s) = sig_input.get_mut(0..18) {
+            s.copy_from_slice(b"kestrel-v1-grp-sig");
+        }
+        if let Some(s) = sig_input.get_mut(18..38) {
+            s.copy_from_slice(imm);
+        }
+        if let Some(s) = sig_input.get_mut(38..70) {
+            s.copy_from_slice(&self.group_id);
+        }
+        if let Some(s) = sig_input.get_mut(70..sig_in_len) {
+            s.copy_from_slice(ct);
+        }
+        sig_input
+            .get(..sig_in_len)
+            .is_some_and(|m| vk.verify_strict(m, &sig).is_ok())
+    }
+
+    /// Cryptographically verify a Mode B `GROUP_DATA` frame's ChaCha20-Poly1305 AEAD tag and
+    /// allowed group port WITHOUT mutating `sym_replay` (`M3-FORGE`).
+    #[must_use]
+    pub fn verify_mode_b_auth_readonly(&self, frame: &[u8]) -> bool {
+        if self.mode != GroupMode::SymmetricGroup {
+            return false;
+        }
+        let Ok(hdr) = FrameHeader::decode(frame, LORA_MAX_FRAME_LEN) else {
+            return false;
+        };
+        if hdr.frame_type != FrameType::GroupData || hdr.dst_tag != self.group_tag {
+            return false;
+        }
+        let Some(secret) = self.group_secret else {
+            return false;
+        };
+        let Ok(aad) = build_group_aad(frame, &self.group_id) else {
+            return false;
+        };
+        let Some(body) = frame.get(HEADER_LEN..) else {
+            return false;
+        };
+        let nonce = build_nonce(DOMAIN_GROUP_DATA, DIR_GROUP_OR_LINK, hdr.epoch, hdr.seq);
+        let mut k_sender = hkdf_expand_32(
+            &secret,
+            &[b"kestrel-v1-symgrp", &self.group_id, &hdr.src_id],
+        );
+        let mut pt_scratch = [0u8; LORA_MAX_FRAME_LEN];
+        let ok = match aead_decrypt(&k_sender, &nonce, &aad, body, &mut pt_scratch) {
+            Ok(pt_len) => pt_scratch
+                .get(..pt_len)
+                .is_some_and(|pt| check_group_allowed_port(self.mode, pt).is_ok()),
+            Err(_) => false,
+        };
+        k_sender.zeroize();
+        pt_scratch.zeroize();
+        ok
     }
 
     /// Encrypt (and in Mode A, Ed25519-sign) a `GROUP_DATA` frame into `out`.
