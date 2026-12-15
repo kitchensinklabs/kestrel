@@ -823,8 +823,9 @@ impl NextHopEntry {
     }
 }
 
-/// RFC-0004 §2.3 authenticated `NextHopTable` learned strictly from verified `ACK_RECEIPT`s
-/// or authenticated 1-hop `LINK_CONTROL` probes — never from unverified headers or broadcasts.
+/// RFC-0004 §2.3 authenticated `NextHopTable` learned strictly from verified `ACK_RECEIPT`s,
+/// authenticated 1-hop `LINK_CONTROL` probes, or (`dm_only`) verified multi-hop `DM_DATA` frames
+/// — never from unverified headers or broadcasts.
 #[derive(Clone)]
 pub struct NextHopTable<const CAP: usize> {
     entries: [NextHopEntry; CAP],
@@ -1115,28 +1116,6 @@ impl<const CAP: usize> NeighborTable<CAP> {
             }
         }
         matches == 1
-    }
-
-    /// Returns `true` iff `node_id` is itself a fresh non-leaf 1-hop neighbor AND its 16-bit
-    /// handle does not collide with any other fresh non-leaf neighbor.
-    #[must_use]
-    pub fn is_fresh_relay_neighbor(&self, node_id: [u8; 8], now_ms: u64) -> bool {
-        let handle = crate::wire::node_handle(&node_id);
-        let mut found_self = false;
-        let mut matches = 0usize;
-        for slot in &self.entries {
-            if slot.used
-                && slot.handle == handle
-                && slot.is_relay_capable
-                && now_ms.saturating_sub(slot.last_seen_ms) < self.ttl_ms
-            {
-                matches += 1;
-                if slot.node_id == node_id {
-                    found_self = true;
-                }
-            }
-        }
-        found_self && matches == 1
     }
 }
 
@@ -1643,10 +1622,15 @@ mod tests {
         assert_eq!(nh.lookup(dest, 2_000), Some(0x1234));
         assert!(nh.record_failure(dest));
         assert_eq!(nh.lookup(dest, 2_000), None);
-        // TTL expiration
+        // TTL expiration (both `lookup` and `lookup_confirmed`)
         nh.learn(dest, 0x5678, 10_000);
         assert_eq!(nh.lookup(dest, 10_000 + ROUTE_TTL_MS - 1), Some(0x5678));
         assert_eq!(nh.lookup(dest, 10_000 + ROUTE_TTL_MS), None);
+        assert_eq!(
+            nh.lookup_confirmed(dest, 10_000 + ROUTE_TTL_MS - 1),
+            Some(0x5678)
+        );
+        assert_eq!(nh.lookup_confirmed(dest, 10_000 + ROUTE_TTL_MS), None);
         // `dm_only` routes are visible to `lookup` (want_ack DMs) only, NOT `lookup_confirmed`
         // or `lookup_by_tag`, and `record_success` does NOT promote `dm_only` (only `learn` does).
         nh.learn_want_ack_only(dest, 0x2222, 20_000);
@@ -1659,49 +1643,6 @@ mod tests {
         nh.learn(dest, 0x2222, 20_800);
         assert_eq!(nh.lookup_confirmed(dest, 20_900), Some(0x2222));
         assert_eq!(nh.lookup_by_tag([0xAA; 4], 20_900), Some(0x2222));
-    }
-
-    #[test]
-    fn neighbor_table_is_fresh_relay_neighbor_enforces_identity_uniqueness_freshness_and_role() {
-        let mut nt = NeighborTable::<8>::new(10_000);
-        let n_relay = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
-        let n_collide = [0x11, 0x22, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
-        let n_leaf = [0x33, 0x44, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
-        let n_zero_prefix = [0x00, 0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
-        let n_one_prefix = [0x01, 0x00, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44];
-
-        assert_eq!(
-            crate::wire::node_handle(&n_relay),
-            crate::wire::node_handle(&n_collide)
-        );
-        assert_eq!(crate::wire::node_handle(&n_zero_prefix), 1);
-        assert_eq!(crate::wire::node_handle(&n_one_prefix), 1);
-        // Empty table -> false.
-        assert!(!nt.is_fresh_relay_neighbor(n_relay, 1_000));
-        // Leaf-only neighbor -> false.
-        nt.observe(n_leaf, false, 1_000);
-        assert!(!nt.is_fresh_relay_neighbor(n_leaf, 1_000));
-        // Fresh relay-capable neighbor -> true for exact node_id, false for colliding non-member.
-        nt.observe(n_relay, true, 1_000);
-        assert!(nt.is_fresh_relay_neighbor(n_relay, 1_500));
-        assert!(!nt.is_fresh_relay_neighbor(n_collide, 1_500));
-        // TTL expiry -> false at exactly last_seen + ttl.
-        assert!(nt.is_fresh_relay_neighbor(n_relay, 10_999));
-        assert!(!nt.is_fresh_relay_neighbor(n_relay, 11_000));
-        // Two fresh relay neighbors sharing the same 16-bit handle -> neither is unique!
-        nt.observe(n_relay, true, 20_000);
-        nt.observe(n_collide, true, 20_100);
-        assert!(!nt.is_fresh_relay_neighbor(n_relay, 20_200));
-        assert!(!nt.is_fresh_relay_neighbor(n_collide, 20_200));
-        // Clamped 0x0000 -> 1 handle collision with 0x0001 also rejected as non-unique!
-        nt.observe(n_zero_prefix, true, 20_200);
-        assert!(nt.is_fresh_relay_neighbor(n_zero_prefix, 20_250));
-        nt.observe(n_one_prefix, true, 20_250);
-        assert!(!nt.is_fresh_relay_neighbor(n_zero_prefix, 20_300));
-        assert!(!nt.is_fresh_relay_neighbor(n_one_prefix, 20_300));
-        // Once the colliding peer becomes leaf-only (or expires), n_relay is unique again.
-        nt.observe(n_collide, false, 20_300);
-        assert!(nt.is_fresh_relay_neighbor(n_relay, 20_400));
     }
 
     #[test]

@@ -2776,15 +2776,22 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 nh.copy_from_slice(&0u16.to_le_bytes());
             }
         } else if hdr.next_hop == our_handle {
-            // KA-05: We are the designated relay; forward using our own fresh NextHopTable entry
-            // for `dst_tag` (avoiding loops and 1-hop bounce back to `hdr.src_id`) or clear
-            // `next_hop = 0` to flood from here onward.
-            let src_handle = node_handle(&hdr.src_id);
-            let forward_nh = self
-                .next_hops
-                .lookup_by_tag(hdr.dst_tag, now_ms)
-                .filter(|&nh| nh != 0 && nh != our_handle && nh != hdr.relay_id && nh != src_handle)
-                .unwrap_or(0);
+            // KA-05: We are the designated relay. Echoed `ACK_RECEIPT`s always clear
+            // `next_hop = 0` to flood from this relay onward (so a stale confirmed route at
+            // the first-hop relay can never drop an echoed ACK on hop 2 under its exact hop
+            // budget); non-ACK frames consult our own fresh confirmed `NextHopTable` entry for
+            // `dst_tag` (avoiding loops and 1-hop bounce back to `hdr.src_id`).
+            let forward_nh = if hdr.frame_type == FrameType::AckReceipt {
+                0
+            } else {
+                let src_handle = node_handle(&hdr.src_id);
+                self.next_hops
+                    .lookup_by_tag(hdr.dst_tag, now_ms)
+                    .filter(|&nh| {
+                        nh != 0 && nh != our_handle && nh != hdr.relay_id && nh != src_handle
+                    })
+                    .unwrap_or(0)
+            };
             if let Some(nh) = dst.get_mut(2..4) {
                 nh.copy_from_slice(&forward_nh.to_le_bytes());
             }
@@ -3097,42 +3104,28 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                             Some(Ok((_, pt_len))) => {
                                 let _ = self.commit_replay(hdr.src_id, hdr.epoch, hdr.seq);
                                 // Zero-wire reverse-route learning (RFC-0004 §2.3 authenticated
-                                // floor): strictly AFTER AEAD decryption + replay commit, and ONLY
-                                // on LoRa RF (`consumes_rf_duty_cycle`) when no live route exists.
+                                // floor): strictly AFTER AEAD decryption + replay commit, ONLY on
+                                // multi-hop LoRa RF (`consumes_rf_duty_cycle && hop_limit < hop_start`)
+                                // when no live route exists, enforcing identical KA-36 guards as
+                                // ACK learning. Direct 0-hop DMs intentionally do NOT learn into
+                                // `next_hops` (keeping relay redundancy on asymmetric direct links).
                                 // Consumed only by forward `want_ack` DMs (which self-evict after
-                                // 2 failures); best-effort DMs always flood.
-                                // Multi-hop DMs enforce identical KA-36 guards as ACK learning;
-                                // direct 0-hop DMs learn `src_handle` only if `src_id` itself is a
-                                // fresh relay-capable 1-hop neighbor with a unique handle.
+                                // 2 failures); best-effort DMs and `lookup_by_tag` skip `dm_only`.
                                 let src_handle = node_handle(&hdr.src_id);
                                 let own_handle = node_handle(self.identity.node_id());
                                 if consumes_rf_duty_cycle
+                                    && hdr.hop_limit < hdr.hop_start
+                                    && hdr.relay_id != 0
+                                    && hdr.relay_id != src_handle
+                                    && hdr.relay_id != own_handle
+                                    && self.neighbors.is_fresh_relay_handle(hdr.relay_id, now_ms)
                                     && self.next_hops.lookup(hdr.src_id, now_ms).is_none()
                                 {
-                                    if hdr.hop_limit < hdr.hop_start {
-                                        if hdr.relay_id != 0
-                                            && hdr.relay_id != src_handle
-                                            && hdr.relay_id != own_handle
-                                            && self
-                                                .neighbors
-                                                .is_fresh_relay_handle(hdr.relay_id, now_ms)
-                                        {
-                                            self.next_hops.learn_want_ack_only(
-                                                hdr.src_id,
-                                                hdr.relay_id,
-                                                now_ms,
-                                            );
-                                        }
-                                    } else if hdr.hop_limit == hdr.hop_start
-                                        && hdr.relay_id == 0
-                                        && src_handle != own_handle
-                                        && self
-                                            .neighbors
-                                            .is_fresh_relay_neighbor(hdr.src_id, now_ms)
-                                    {
-                                        self.next_hops
-                                            .learn_want_ack_only(hdr.src_id, src_handle, now_ms);
-                                    }
+                                    self.next_hops.learn_want_ack_only(
+                                        hdr.src_id,
+                                        hdr.relay_id,
+                                        now_ms,
+                                    );
                                 }
                                 if should_emit_error_or_ack(&hdr, self.identity.node_id()) {
                                     // Record recently-delivered want_ack DM for throttled re-ACK (KA-06)
