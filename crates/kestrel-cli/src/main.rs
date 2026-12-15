@@ -232,6 +232,7 @@ fn establish_noise_xx<R: BufRead, W: Write>(
     writer: &mut W,
     client_s_priv: [u8; 32],
     pinned_radio_pub: Option<[u8; 32]>,
+    expect_radio_prefix: Option<&str>,
 ) -> Result<(CompanionSession, bool), String> {
     let mut rng = OsCryptoRng;
     let mut e_priv = Zeroizing::new([0u8; 32]);
@@ -307,6 +308,30 @@ fn establish_noise_xx<R: BufRead, W: Write>(
     if remote_claims_auth && pin_matches {
         sess.set_authorized(true);
         return Ok((sess, true));
+    }
+
+    if remote_claims_auth && pinned_radio_pub.is_none() {
+        let remote_hex = encode_hex(&remote_pub);
+        if let Some(prefix) = expect_radio_prefix {
+            let norm = prefix.trim().to_ascii_lowercase();
+            if norm.len() < 12 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(
+                    "--expect-radio must be at least 12 hex chars (6 bytes) read from the radio itself"
+                        .to_string(),
+                );
+            }
+            if !remote_hex.starts_with(&norm) {
+                return Err(format!(
+                    "RADIO FINGERPRINT MISMATCH! --expect-radio={norm} does not match handshake key {remote_hex}"
+                ));
+            }
+            sess.set_authorized(true);
+            return Ok((sess, true));
+        }
+        return Err(
+            "radio already trusts this client key (screen shows COMPANION LINK UP, so it will not prompt for pairing), but its static public key is not yet in known_radios.txt; read the radio's static fingerprint from the device itself and re-run once with --trust-bonded --expect-radio <hex-prefix> (at least 12 hex chars)"
+                .to_string(),
+        );
     }
 
     Ok((sess, false))
@@ -994,9 +1019,25 @@ fn connect_with_boot_retry<R: BufRead, W: Write>(
     writer: &mut W,
     client_key: [u8; 32],
     pinned_radio_pub: Option<[u8; 32]>,
+    expect_radio_prefix: Option<&str>,
 ) -> Result<(CompanionSession, bool), String> {
-    if let Ok(res) = establish_noise_xx(reader, writer, client_key, pinned_radio_pub) {
-        return Ok(res);
+    match establish_noise_xx(
+        reader,
+        writer,
+        client_key,
+        pinned_radio_pub,
+        expect_radio_prefix,
+    ) {
+        Ok(res) => return Ok(res),
+        Err(e)
+            if e.starts_with("RADIO IDENTITY KEY CHANGED")
+                || e.starts_with("RADIO FINGERPRINT MISMATCH")
+                || e.starts_with("--expect-radio")
+                || e.starts_with("radio already trusts this client key") =>
+        {
+            return Err(e);
+        }
+        Err(_) => {}
     }
     // USB-UART bridges (e.g. CH343 on T-Display-P4) pulse DTR/RTS on open;
     // allow MCU boot (~1.4s), drain boot output, and retry Noise_XX handshake once.
@@ -1006,19 +1047,50 @@ fn connect_with_boot_retry<R: BufRead, W: Write>(
         drain.clear();
     }
     write!(writer, "\r\n").and_then(|()| writer.flush()).ok();
-    establish_noise_xx(reader, writer, client_key, pinned_radio_pub)
+    establish_noise_xx(
+        reader,
+        writer,
+        client_key,
+        pinned_radio_pub,
+        expect_radio_prefix,
+    )
+}
+
+/// Phase 2 of two-phase pairing: after pinning the radio's static key locally, send `@KS PINNED`
+/// so the radio persists the bond to KENC flash. Accepts `@KS PIN_OK` (new two-phase firmware) or
+/// `@KS ERR unknown_op` (legacy single-phase firmware that already persisted on `AUTH_OK`).
+fn send_pinned_commit<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<(), String> {
+    writeln!(writer, "@KS PINNED")
+        .and_then(|()| writer.flush())
+        .map_err(|e| format!("write PINNED failed: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match read_ks_line(reader) {
+            Ok(resp) if resp == "PIN_OK" || resp.starts_with("PIN_OK ") => return Ok(()),
+            Ok(resp) if resp == "ERR unknown_op" => return Ok(()),
+            Ok(resp) if resp.starts_with("ERR ") => {
+                return Err(format!("pairing commit rejected by device: {resp}"));
+            }
+            Ok(_) => {}
+            Err(e) if e.starts_with("timeout") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err("timed out waiting for device @KS PIN_OK after pinning".to_string())
 }
 
 fn await_physical_pairing<R: BufRead>(
     reader: &mut R,
     sess: &mut CompanionSession,
 ) -> Result<(), String> {
+    const PAIRING_WAIT_SECS: u64 = 70;
     println!(
-        "[kestrel-cli] Verify 6-digit SAS {:06} matches the device screen, then confirm physically on the radio...",
+        "[kestrel-cli] Verify 6-digit SAS {:06} matches the device screen, then confirm physically on the radio (press within {PAIRING_WAIT_SECS} s)...",
         sess.sas_code()
     );
     let _ = io::stdout().flush();
-    let deadline = Instant::now() + Duration::from_secs(35);
+    let deadline = Instant::now() + Duration::from_secs(PAIRING_WAIT_SECS);
+    let mut last_announced_bucket = PAIRING_WAIT_SECS / 10;
     while Instant::now() < deadline {
         match read_ks_line(reader) {
             Ok(resp) if resp == "AUTH_OK" => {
@@ -1029,7 +1101,18 @@ fn await_physical_pairing<R: BufRead>(
                 return Err(format!("pairing rejected by device: {resp}"));
             }
             Ok(_) => {}
-            Err(e) if e.starts_with("timeout") => {}
+            Err(e) if e.starts_with("timeout") => {
+                let rem = deadline.saturating_duration_since(Instant::now()).as_secs();
+                let bucket = rem / 10;
+                if rem > 0 && bucket < last_announced_bucket {
+                    last_announced_bucket = bucket;
+                    println!(
+                        "[kestrel-cli] Waiting for physical SAS {:06} confirmation (~{rem} s remaining)...",
+                        sess.sas_code()
+                    );
+                    let _ = io::stdout().flush();
+                }
+            }
             Err(e) => return Err(e),
         }
     }
@@ -1176,6 +1259,8 @@ fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut port: Option<String> = None;
     let mut key_path: Option<PathBuf> = None;
+    let mut trust_bonded = false;
+    let mut expect_radio: Option<String> = None;
     let mut idx = 0usize;
 
     while let Some(arg) = args.get(idx) {
@@ -1194,8 +1279,23 @@ fn run() -> Result<(), String> {
                 // Retained for CLI flag compatibility; pairing still requires physical on-device approval (KST-02).
                 idx += 1;
             }
+            "--trust-bonded" => {
+                trust_bonded = true;
+                idx += 1;
+            }
+            "--expect-radio" => {
+                expect_radio = args.get(idx + 1).cloned();
+                idx += 2;
+            }
             _ => break,
         }
+    }
+
+    if trust_bonded && expect_radio.is_none() {
+        return Err(
+            "--trust-bonded requires --expect-radio <hex-prefix> (at least 12 hex chars read from the radio itself)"
+                .to_string(),
+        );
     }
 
     if let Some(first) = args.get(idx).map(String::as_str) {
@@ -1250,8 +1350,18 @@ fn run() -> Result<(), String> {
         .and_then(|()| write_file.flush())
         .ok();
 
-    let (mut sess, was_bonded) =
-        connect_with_boot_retry(&mut reader, &mut write_file, *client_key, pinned_radio_pub)?;
+    let expect_prefix = if trust_bonded {
+        expect_radio.as_deref()
+    } else {
+        None
+    };
+    let (mut sess, was_bonded) = connect_with_boot_retry(
+        &mut reader,
+        &mut write_file,
+        *client_key,
+        pinned_radio_pub,
+        expect_prefix,
+    )?;
     println!(
         "[kestrel-cli] Noise_XX session UP | sas={:06} | bonded={} | node_static={}...",
         sess.sas_code(),
@@ -1262,6 +1372,13 @@ fn run() -> Result<(), String> {
     if !sess.is_authorized() {
         await_physical_pairing(&mut reader, &mut sess)?;
         save_pinned_radio(&radios_path, &port_path, sess.remote_static_pub())?;
+        send_pinned_commit(&mut reader, &mut write_file)?;
+    } else if pinned_radio_pub.is_none() && trust_bonded {
+        save_pinned_radio(&radios_path, &port_path, sess.remote_static_pub())?;
+        println!(
+            "[kestrel-cli] Pinned already-bonded radio static key: {}",
+            encode_hex(sess.remote_static_pub())
+        );
     }
 
     if subcmd == "chat" {
@@ -1620,5 +1737,23 @@ mod tests {
         assert!(save_pinned_radio(&p, "/dev/ttyACM0", &pub_a).is_ok());
         assert_eq!(lookup_pinned_radio(&p, "/dev/ttyACM0"), Ok(Some(pub_a)));
         let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn send_pinned_commit_handles_new_legacy_and_rejected_replies() {
+        let mut out = Vec::new();
+        let mut cur = Cursor::new(b"@KS PIN_OK\n".as_slice());
+        assert!(send_pinned_commit(&mut cur, &mut out).is_ok());
+        assert_eq!(out, b"@KS PINNED\n");
+
+        // Legacy 539c24fc board replies ERR unknown_op (already persisted on AUTH_OK).
+        out.clear();
+        let mut cur_leg = Cursor::new(b"@KS ERR unknown_op\n".as_slice());
+        assert!(send_pinned_commit(&mut cur_leg, &mut out).is_ok());
+
+        // Unexpected rejection must fail closed.
+        out.clear();
+        let mut cur_err = Cursor::new(b"@KS ERR no_tentative_bond\n".as_slice());
+        assert!(send_pinned_commit(&mut cur_err, &mut out).is_err());
     }
 }

@@ -1004,6 +1004,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
                     let armed_sas = btn_pair_arm_sas.take();
+                    app.clear_pairing_hold_arm();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
                     } else if held >= 400 && app.has_pending_companion_pairing() {
@@ -1385,6 +1386,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 } else if let Some(t0) = tb_down_since.take() {
                     let held = t0.elapsed().as_millis();
                     let armed_sas = tb_pair_arm_sas.take();
+                    app.clear_pairing_hold_arm();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
                         last_tb_press = Instant::now();
@@ -1589,6 +1591,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
                     let armed_sas = btn_pair_arm_sas.take();
+                    app.clear_pairing_hold_arm();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
                     } else if held >= 400 && app.has_pending_companion_pairing() {
@@ -1799,6 +1802,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 } else if let Some(t0) = boot_down_since.take() {
                     let held = t0.elapsed().as_millis();
                     let armed_sas = boot_pair_arm_sas.take();
+                    app.clear_pairing_hold_arm();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
                     } else if held >= 400 && app.has_pending_companion_pairing() {
@@ -2018,6 +2022,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
                     let armed_sas = btn_pair_arm_sas.take();
+                    app.clear_pairing_hold_arm();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
                     } else if held >= 400 && app.has_pending_companion_pairing() {
@@ -2305,6 +2310,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     let was_armed = btn_armed;
                     let was_pairing_edge = btn_pressed_during_pairing;
                     let armed_sas = btn_pair_arm_sas.take();
+                    app.clear_pairing_hold_arm();
                     btn_pressed_during_pairing = false;
                     btn_dtr_warned = false;
                     btn_armed = false;
@@ -2619,6 +2625,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
                     let armed_sas = btn_pair_arm_sas.take();
+                    app.clear_pairing_hold_arm();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
                     } else if held >= 400 && app.has_pending_companion_pairing() {

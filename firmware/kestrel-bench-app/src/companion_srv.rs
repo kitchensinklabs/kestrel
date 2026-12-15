@@ -37,7 +37,12 @@ pub enum CompanionReply {
         /// Whether this peer matched the bonded static key automatically.
         authorized: bool,
     },
-    /// Companion pairing approved (bonded static key ready to persist).
+    /// Physical on-device confirmation succeeded; bond is tentative until host replies `@KS PINNED`.
+    TentativeApproved {
+        /// Remote companion static X25519 public key awaiting `@KS PINNED` commit.
+        peer_static: [u8; 32],
+    },
+    /// Companion pairing approved and pinned (bonded static key ready to persist).
     Authorized {
         /// Newly bonded client static X25519 public key.
         peer_static: [u8; 32],
@@ -57,6 +62,7 @@ pub enum CompanionReply {
 pub struct CompanionServer {
     static_priv: [u8; 32],
     bonded_client: Option<[u8; 32]>,
+    tentative_bond: Option<[u8; 32]>,
     pending: Option<CompanionHandshake>,
     session: Option<CompanionSession>,
 }
@@ -74,6 +80,7 @@ impl CompanionServer {
         Self {
             static_priv,
             bonded_client,
+            tentative_bond: None,
             pending: None,
             session: None,
         }
@@ -96,7 +103,13 @@ impl CompanionServer {
     /// True when a `Noise_XX` handshake has completed and awaits physical on-device approval.
     #[must_use]
     pub fn has_pending_unauth(&self) -> bool {
-        self.session.as_ref().is_some_and(|s| !s.is_authorized())
+        self.tentative_bond.is_none() && self.session.as_ref().is_some_and(|s| !s.is_authorized())
+    }
+
+    /// True when physical approval occurred and the server is awaiting host `@KS PINNED` commit.
+    #[must_use]
+    pub const fn has_tentative_bond(&self) -> bool {
+        self.tentative_bond.is_some()
     }
 
     /// Explicitly reject and drop an unapproved pending `Noise_XX` companion pairing (`KA-30`).
@@ -107,19 +120,31 @@ impl CompanionServer {
         }
     }
 
+    /// Roll back a tentative two-phase bond if the host never sent `@KS PINNED` within 10 s.
+    pub fn rollback_tentative_bond(&mut self) -> bool {
+        if self.tentative_bond.take().is_some() {
+            self.session = None;
+            self.pending = None;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Explicitly clear the bonded companion client static key and drop any live session
     /// so the board returns to an idle unpaired state ready for a fresh `Noise_XX` pairing.
     pub fn unpair_bonded_client(&mut self) {
         self.bonded_client = None;
+        self.tentative_bond = None;
         self.session = None;
         self.pending = None;
     }
 
-    /// Approve the active `Noise_XX` session ONLY via a local physical on-device gesture
-    /// (`KST-02`). Refuses to overwrite an existing different bonded client unless
-    /// `force_replace` is explicitly set after local unpair.
-    pub fn approve_pending_sas(&mut self, sas: u32, force_replace: bool) -> CompanionReply {
-        let Some(sess) = self.session.as_mut() else {
+    /// Phase 1 of two-phase pairing: record physical on-device approval of `sas` as tentative
+    /// (`KST-02`). Neither `bonded_client` nor session authorization commits until the host pins
+    /// our static key and replies `@KS PINNED`, preventing half-bonds on CLI crash/timeout.
+    pub fn begin_tentative_approval(&mut self, sas: u32, force_replace: bool) -> CompanionReply {
+        let Some(sess) = self.session.as_ref() else {
             return CompanionReply::Error("no_session");
         };
         if sas != sess.sas_code() {
@@ -134,9 +159,35 @@ impl CompanionServer {
                 return CompanionReply::Error("already_bonded");
             }
         }
+        self.tentative_bond = Some(peer_static);
+        CompanionReply::TentativeApproved { peer_static }
+    }
+
+    /// Phase 2 of two-phase pairing: commit the tentative bond after the host sends `@KS PINNED`.
+    pub fn commit_tentative_bond(&mut self, persist_bond: bool) -> Option<[u8; 32]> {
+        let peer_static = self.tentative_bond.take()?;
+        let sess = self.session.as_mut()?;
+        if !constant_time_eq_32(sess.remote_static_pub(), &peer_static) {
+            self.session = None;
+            self.pending = None;
+            return None;
+        }
         sess.set_authorized(true);
-        self.bonded_client = Some(peer_static);
-        CompanionReply::Authorized { peer_static }
+        if persist_bond {
+            self.bonded_client = Some(peer_static);
+        }
+        Some(peer_static)
+    }
+
+    /// Approve the active `Noise_XX` session immediately (used by direct single-phase unit tests).
+    pub fn approve_pending_sas(&mut self, sas: u32, force_replace: bool) -> CompanionReply {
+        match self.begin_tentative_approval(sas, force_replace) {
+            CompanionReply::TentativeApproved { peer_static } => {
+                let _ = self.commit_tentative_bond(true);
+                CompanionReply::Authorized { peer_static }
+            }
+            other => other,
+        }
     }
 
     /// Encrypt a response string over the active authorized `Noise_XX` session.
@@ -160,10 +211,10 @@ impl CompanionServer {
         let (op, arg) = split_first(rest);
         match op {
             "XX1" => {
-                // Refuse to replace an awaiting unapproved pairing session so a rogue host
-                // cannot swap the SAS code underneath the user's button press or spam e-paper
+                // Refuse to replace an awaiting unapproved or tentative pairing session so a rogue
+                // host cannot swap the SAS code underneath the user's button press or spam e-paper
                 // refreshes (`KA-30`, PR #8 `pd2`/`pd3`).
-                if self.has_pending_unauth() {
+                if self.has_pending_unauth() || self.has_tentative_bond() {
                     return CompanionReply::Error("pairing_pending");
                 }
                 // Start a fresh Noise_XX responder handshake.
@@ -242,8 +293,17 @@ impl CompanionServer {
             "AUTH" => {
                 // Security (KST-02): never allow an untrusted remote client to self-authorize
                 // by echoing back the Noise_XX SAS it derived locally. Pairing MUST be approved
-                // via `approve_pending_sas()` triggered by a physical on-device gesture.
+                // via physical on-device confirmation followed by `@KS PINNED`.
                 CompanionReply::Error("physical_confirm_required")
+            }
+            "PINNED" => {
+                // Phase 2 of two-phase pairing: host confirms it durably pinned our static key
+                // after receiving `@KS AUTH_OK`. Without prior physical approval, reject!
+                if let Some(peer_static) = self.tentative_bond {
+                    CompanionReply::Authorized { peer_static }
+                } else {
+                    CompanionReply::Error("no_tentative_bond")
+                }
             }
             "MSG" => {
                 let Some(sess) = self.session.as_mut() else {

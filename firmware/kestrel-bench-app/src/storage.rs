@@ -101,10 +101,18 @@ fn erase_slot_sectors<F: RawFlash>(
     slot_offset: u32,
     slot_sectors: usize,
 ) -> Result<(), StorageError> {
+    let mut first_err: Option<StorageError> = None;
     for s in 0..slot_sectors {
-        flash.erase_sector(slot_offset.saturating_add((s * SECTOR_SIZE) as u32))?;
+        if let Err(e) = flash.erase_sector(slot_offset.saturating_add((s * SECTOR_SIZE) as u32)) {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
     }
-    Ok(())
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// Minimal 4 KiB NOR flash abstraction implemented by board firmware (`esp-storage`).
@@ -943,14 +951,28 @@ impl<F: RawFlash, G: CryptoRng> PersistentStorage for KencFlashStorage<F, G> {
     }
 
     fn factory_reset(&mut self) -> Result<(), StorageError> {
-        erase_slot_sectors(&mut self.flash, self.slot_a_offset, self.slot_sectors)?;
-        erase_slot_sectors(&mut self.flash, self.slot_b_offset, self.slot_sectors)?;
-        self.flash.erase_sector(self.dek_offset)?;
+        let mut first_err: Option<StorageError> = None;
+        if let Err(e) = erase_slot_sectors(&mut self.flash, self.slot_a_offset, self.slot_sectors) {
+            first_err = Some(e);
+        }
+        if let Err(e) = erase_slot_sectors(&mut self.flash, self.slot_b_offset, self.slot_sectors) {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+        if let Err(e) = self.flash.erase_sector(self.dek_offset) {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
         self.dek.zeroize();
         self.init_empty_cache();
         self.active = ActiveSlot::None;
         self.generation = 0;
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     #[inline(never)]
@@ -1149,10 +1171,24 @@ impl<F: RawFlash, G: CryptoRng> PersistentStorage for ResilientFlashStorage<F, G
                 ..
             } => {
                 let slot_sectors = infer_slot_sectors(*slot_a_offset, *slot_b_offset, *dek_offset);
-                erase_slot_sectors(flash, *slot_a_offset, slot_sectors)?;
-                erase_slot_sectors(flash, *slot_b_offset, slot_sectors)?;
-                flash.erase_sector(*dek_offset)?;
-                Ok(())
+                let mut first_err: Option<StorageError> = None;
+                if let Err(e) = erase_slot_sectors(flash, *slot_a_offset, slot_sectors) {
+                    first_err = Some(e);
+                }
+                if let Err(e) = erase_slot_sectors(flash, *slot_b_offset, slot_sectors) {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                if let Err(e) = flash.erase_sector(*dek_offset) {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                match first_err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
             }
             Self::FaultNoFlash(err) => Err(*err),
         }

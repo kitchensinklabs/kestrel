@@ -75,6 +75,9 @@ static EPD_JOB_STATE: AtomicU8 = AtomicU8::new(JOB_IDLE);
 /// on a KENC flash erase/write rather than hanging LoRa/BLE (`KST-09`).
 const EPD_FLASH_GUARD_TIMEOUT_MS: u64 = 4_000;
 static EPD_FLASH_GUARD_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+/// Latched after the first Core 1 guard timeout so subsequent flash writes fast-fail instead of
+/// burning 4 s each while Core 1 remains stuck; clears automatically if Core 1 returns to idle.
+static CORE1_STUCK: AtomicBool = AtomicBool::new(false);
 
 /// Dekker atomic interlock between Core 0 SPI flash erase/write (`FlashStorage::multicore_auto_park`)
 /// and Core 1 TPS65185 ±22 V HV refresh / handoff locks.
@@ -104,13 +107,31 @@ impl EpdFlashGuard {
     ///
     /// Returns `None` (and increments `flash_guard_timeouts()`) if Core 1 does not leave its
     /// active section in time, so a stalled panel DMA transfer can never hang Core 0 radio/BLE.
+    /// Once latched stuck, subsequent calls fast-fail until Core 1 returns to idle.
     pub fn try_acquire() -> Option<Self> {
         FLASH_PAUSE_REQ.store(true, Ordering::SeqCst);
+        if CORE1_STUCK.load(Ordering::Acquire) {
+            if CORE1_ACTIVE.load(Ordering::SeqCst) {
+                FLASH_PAUSE_REQ.store(false, Ordering::Release);
+                let count = EPD_FLASH_GUARD_TIMEOUTS.fetch_add(1, Ordering::Relaxed) + 1;
+                esp_println::println!(
+                    "[KESTREL EPD] WARN flash_guard_timeout count={} core1_stuck=true (fast-fail)",
+                    count
+                );
+                return None;
+            }
+            CORE1_STUCK.store(false, Ordering::Release);
+        }
         let start = HalInstant::now();
         while CORE1_ACTIVE.load(Ordering::SeqCst) {
             if start.elapsed().as_millis() >= EPD_FLASH_GUARD_TIMEOUT_MS {
                 FLASH_PAUSE_REQ.store(false, Ordering::Release);
-                EPD_FLASH_GUARD_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                CORE1_STUCK.store(true, Ordering::Release);
+                let count = EPD_FLASH_GUARD_TIMEOUTS.fetch_add(1, Ordering::Relaxed) + 1;
+                esp_println::println!(
+                    "[KESTREL EPD] WARN flash_guard_timeout count={} core1_stuck=true",
+                    count
+                );
                 return None;
             }
             core::hint::spin_loop();

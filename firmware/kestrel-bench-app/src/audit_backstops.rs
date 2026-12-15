@@ -228,6 +228,11 @@ fn pair_comp(app: &mut A, sh: &Rc<Sh>, seed: u8) -> CompanionSession {
     app.poll();
     assert!(app.confirm_companion_pairing(false));
     sh.out.borrow_mut().clear();
+    sh.input.borrow_mut().extend(b"@KS PINNED\n".iter());
+    sh.now.set(sh.now.get() + 5);
+    app.poll();
+    assert!(sh.out.borrow().contains("@KS PIN_OK"));
+    sh.out.borrow_mut().clear();
     sess
 }
 
@@ -802,4 +807,420 @@ fn ab10_press_started_before_sas_visible_refused_on_release() {
         "headless board must arm on pending pairing"
     );
     assert!(headless.confirm_companion_pairing_if_armed(h_arm, false));
+}
+
+/// PR #16 regression: verifies (1) `pairing_sas_ready_with_dwell(500)` requires >= 500 ms of
+/// continuous on-glass SAS visibility, (2) a press armed before 60 s that straddles expiry gets
+/// up to 5 s grace and confirms on release, (3) a hold exceeding 5 s grace or a new press after
+/// 60 s never confirms, and (4) 2 consecutive timeouts enter a visible 30 s cooldown.
+#[test]
+fn ab9_pr16_pairing_hold_grace_straddling_60s_dwell_and_cooldown() {
+    struct ReadyDisplay {
+        visible: Rc<Cell<Option<u32>>>,
+    }
+    impl DisplaySink for ReadyDisplay {
+        fn render(&mut self, state: &DisplayState) -> bool {
+            self.visible.set(if state.pending_pairing {
+                state.pair_sas
+            } else {
+                None
+            });
+            true
+        }
+        fn visible_pair_sas(&mut self) -> Option<Option<u32>> {
+            Some(self.visible.get())
+        }
+    }
+
+    let sh = Rc::new(Sh::default());
+    let visible = Rc::new(Cell::new(None));
+    let mut app = BenchApp::init_persistent(
+        "P4",
+        NodeRole::Client,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh.clone()),
+        Rng([0x49; 32], 0),
+        Clk(sh.clone()),
+        Led,
+        ReadyDisplay {
+            visible: visible.clone(),
+        },
+        St::default(),
+    );
+
+    let start_pairing = |app: &mut BenchApp<Bus, Con, Rng, Clk, Led, ReadyDisplay, St>,
+                         sh: &Rc<Sh>,
+                         seed: u8,
+                         t0: u64| {
+        let mut hs = CompanionHandshake::new([seed; 32], [seed ^ 0x33; 32], true).unwrap();
+        let mut m1 = [0u8; 128];
+        let n1 = hs.write_msg1(&[], &mut m1).unwrap();
+        sh.out.borrow_mut().clear();
+        sh.input
+            .borrow_mut()
+            .extend(std::format!("@KS XX1 {}\n", hex_enc(&m1[..n1])).bytes());
+        sh.now.set(t0);
+        app.poll();
+        let xx2_hex = sh
+            .out
+            .borrow()
+            .lines()
+            .find_map(|l| l.strip_prefix("@KS XX2 ").map(str::to_string))
+            .expect("expected @KS XX2");
+        let mut m3 = [0u8; 128];
+        hs.read_msg2(&unhex(&xx2_hex), &mut []).unwrap();
+        let (n3, _sess) = hs.write_msg3(&[], &mut m3).unwrap();
+        sh.out.borrow_mut().clear();
+        sh.input
+            .borrow_mut()
+            .extend(std::format!("@KS XX3 {}\n", hex_enc(&m3[..n3])).bytes());
+        sh.now.set(t0 + 10);
+        app.poll();
+    };
+
+    // 1. Visual dwell gate (500 ms) + hold straddling 60 s mark (confirms inside 5 s grace).
+    start_pairing(&mut app, &sh, 0x21, 1_000);
+    assert!(app.has_pending_companion_pairing());
+    // Visible since t=1_010: dwell check fails at 1_010 and 1_509, succeeds at 1_510.
+    assert_eq!(app.pairing_sas_ready_with_dwell(500), None);
+    sh.now.set(1_509);
+    assert_eq!(app.pairing_sas_ready_with_dwell(500), None);
+    sh.now.set(1_510);
+    let dwell_sas = app
+        .pairing_sas_ready_with_dwell(500)
+        .expect("dwell >= 500 ms must arm");
+
+    // User presses at 59.5 s (`t = 60_510`): arms on this exact SAS.
+    sh.now.set(60_510);
+    let armed = app.pairing_sas_armed_on_press();
+    assert_eq!(armed, Some(dwell_sas));
+    // Clock crosses 60 s (`t = 61_200`, 60.19 s elapsed): poll() MUST defer reject during 5 s grace!
+    sh.now.set(61_200);
+    app.poll();
+    assert!(
+        app.has_pending_companion_pairing(),
+        "armed hold straddling 60 s must stay pending within 5 s grace"
+    );
+    // Release at 61_300 (inside 5 s grace) -> enters tentative approval (`@KS AUTH_OK`), then
+    // `@KS PINNED` commits the bond (`@KS PIN_OK`) cleanly!
+    sh.out.borrow_mut().clear();
+    sh.now.set(61_300);
+    assert!(app.confirm_companion_pairing_if_armed(armed, false));
+    assert!(sh.out.borrow().contains("@KS AUTH_OK"));
+    assert!(!app.has_pending_companion_pairing());
+    assert!(app.companion.has_tentative_bond());
+    assert!(
+        !app.companion.is_authorized(),
+        "session must stay unauthorized until host sends @KS PINNED"
+    );
+    sh.out.borrow_mut().clear();
+    sh.input.borrow_mut().extend(b"@KS PINNED\n".iter());
+    sh.now.set(61_350);
+    app.poll();
+    assert!(sh.out.borrow().contains("@KS PIN_OK"));
+    assert!(app.companion.is_authorized());
+    assert!(!app.companion.has_tentative_bond());
+
+    // 1b. Two-phase rollback: simulate CLI killed between `@KS AUTH_OK` and `@KS PINNED`!
+    // After 10 s without `@KS PINNED`, the radio rolls back the tentative bond without persisting
+    // anything to KENC flash and emits `@KS ERR pairing_not_completed`.
+    app.companion.unpair_bonded_client();
+    let _ = app.storage.write(COMPANION_CLIENT_STORAGE_KEY, &[]);
+    start_pairing(&mut app, &sh, 0x25, 70_000);
+    sh.now.set(70_500);
+    let armed_rb = app.pairing_sas_armed_on_press();
+    assert!(armed_rb.is_some());
+    sh.out.borrow_mut().clear();
+    assert!(app.confirm_companion_pairing_if_armed(armed_rb, false));
+    assert!(app.companion.has_tentative_bond());
+    // Host never sends `@KS PINNED`; advance 9.9 s -> still tentative; 10.0 s -> rolled back!
+    sh.now.set(80_499);
+    app.poll();
+    assert!(app.companion.has_tentative_bond());
+    sh.out.borrow_mut().clear();
+    sh.now.set(80_500);
+    app.poll();
+    assert!(!app.companion.has_tentative_bond());
+    assert!(!app.companion.is_authorized());
+    assert!(sh.out.borrow().contains("@KS ERR pairing_not_completed"));
+    assert_eq!(
+        core::str::from_utf8(&app.headline[..app.headline_len]).unwrap(),
+        "PAIR NOT COMPLETED"
+    );
+    let mut persisted_buf = [0u8; 32];
+    assert_eq!(
+        app.storage
+            .read(COMPANION_CLIENT_STORAGE_KEY, &mut persisted_buf),
+        Ok(0),
+        "rolled-back tentative bond must NEVER be persisted to KENC flash"
+    );
+
+    // 2. Second pairing: hold past 5 s grace (65 s) expires; new press after 60 s never arms;
+    //    2 timeouts in a row trigger visible 30 s cooldown.
+    app.companion.unpair_bonded_client();
+    start_pairing(&mut app, &sh, 0x22, 100_000);
+    sh.now.set(159_500);
+    let armed2 = app.pairing_sas_armed_on_press();
+    assert!(armed2.is_some());
+    sh.now.set(165_010); // 65.00 s elapsed -> grace expired!
+    app.poll();
+    assert!(
+        !app.has_pending_companion_pairing(),
+        "hold exceeding 5 s grace must time out"
+    );
+    assert!(sh.out.borrow().contains("@KS ERR pairing_timeout"));
+
+    // Timeout #2 (without holding) -> triggers 30 s cooldown; new press at >= 60 s must NOT arm!
+    start_pairing(&mut app, &sh, 0x23, 200_000);
+    sh.now.set(260_010);
+    assert_eq!(
+        app.pairing_sas_armed_on_press(),
+        None,
+        "new press started at/after 60 s must never arm"
+    );
+    app.poll();
+    assert!(!app.has_pending_companion_pairing());
+    assert!(sh
+        .out
+        .borrow()
+        .contains("@KS ERR pairing_timeout cooldown=30s"));
+
+    // Attempting a new XX1 during cooldown emits visible remaining seconds!
+    let mut hs_cd = CompanionHandshake::new([0x24; 32], [0x55; 32], true).unwrap();
+    let mut m1 = [0u8; 128];
+    let n1 = hs_cd.write_msg1(&[], &mut m1).unwrap();
+    sh.out.borrow_mut().clear();
+    sh.input
+        .borrow_mut()
+        .extend(std::format!("@KS XX1 {}\n", hex_enc(&m1[..n1])).bytes());
+    sh.now.set(265_010); // 25 s remaining in 30 s cooldown
+    app.poll();
+    assert!(
+        sh.out.borrow().contains("@KS ERR pairing_cooldown 25s"),
+        "cooldown error must report remaining seconds, got: {}",
+        sh.out.borrow()
+    );
+}
+
+/// PR #16 should-fix 2 & 3 + minor regression:
+/// 1. `KencFlashStorage::factory_reset` attempts EVERY sector even if sector 0 fails to erase,
+///    and returns `Err(StorageError::Io)`.
+/// 2. `trigger_factory_reset_recovery` sets visible `"FACTORY RESET ERR"` headline on failure.
+/// 3. `pair_unpair` and `role` check `storage.write` return value honestly (never dropping RAM
+///    companion bond on failed KENC write, never printing `persisted=true` on failure).
+/// 4. `trigger_action_button` refuses unarmed pairing confirmation while display is mid-refresh.
+#[test]
+fn ab10_pr16_storage_honesty_non_short_circuit_reset_and_action_button_arm() {
+    use crate::storage::{KencFlashStorage, RawFlash, SECTOR_SIZE};
+
+    struct PartialFailFlash {
+        mem: [u8; SECTOR_SIZE * 5],
+        fail_erase_offset: Rc<Cell<Option<u32>>>,
+        erased_offsets: Rc<RefCell<Vec<u32>>>,
+    }
+    impl RawFlash for PartialFailFlash {
+        fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), StorageError> {
+            let off = offset as usize;
+            buf.copy_from_slice(&self.mem[off..off + buf.len()]);
+            Ok(())
+        }
+        fn erase_sector(&mut self, offset: u32) -> Result<(), StorageError> {
+            self.erased_offsets.borrow_mut().push(offset);
+            if self.fail_erase_offset.get() == Some(offset) {
+                return Err(StorageError::Io);
+            }
+            let off = offset as usize;
+            self.mem[off..off + SECTOR_SIZE].fill(0xFF);
+            Ok(())
+        }
+        fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
+            let off = offset as usize;
+            self.mem[off..off + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    // 1. Non-short-circuiting `factory_reset` on BOTH `KencFlashStorage` (Ready) and
+    //    `ResilientFlashStorage::Fault`: fail sector 0 (0x0000), verify ALL 5 sectors are still
+    //    attempted (0x0000..0x4000) and `Err(Io)` is returned.
+    let expected_sectors = std::vec![
+        0u32,
+        SECTOR_SIZE as u32,
+        (SECTOR_SIZE * 2) as u32,
+        (SECTOR_SIZE * 3) as u32,
+        (SECTOR_SIZE * 4) as u32,
+    ];
+    let erased = Rc::new(RefCell::new(Vec::new()));
+    let fail_off = Rc::new(Cell::new(None));
+    let mut kenc = KencFlashStorage::open(
+        PartialFailFlash {
+            mem: [0xFFu8; SECTOR_SIZE * 5],
+            fail_erase_offset: fail_off.clone(),
+            erased_offsets: erased.clone(),
+        },
+        Rng([0xAA; 32], 0),
+        0,
+        (SECTOR_SIZE * 2) as u32,
+        (SECTOR_SIZE * 4) as u32,
+    )
+    .expect("open 8 KiB A/B store");
+    kenc.write("role.bin", &[1]).unwrap();
+    erased.borrow_mut().clear();
+    fail_off.set(Some(0));
+    assert_eq!(kenc.factory_reset(), Err(StorageError::Io));
+    assert_eq!(
+        *erased.borrow(),
+        expected_sectors,
+        "KencFlashStorage::factory_reset must attempt all 5 sectors without short-circuiting"
+    );
+
+    erased.borrow_mut().clear();
+    let mut fault_rfs: crate::storage::ResilientFlashStorage<PartialFailFlash, Rng> =
+        crate::storage::ResilientFlashStorage::Fault {
+            flash: PartialFailFlash {
+                mem: [0xAAu8; SECTOR_SIZE * 5],
+                fail_erase_offset: Rc::new(Cell::new(Some(0))),
+                erased_offsets: erased.clone(),
+            },
+            slot_a_offset: 0,
+            slot_b_offset: (SECTOR_SIZE * 2) as u32,
+            dek_offset: (SECTOR_SIZE * 4) as u32,
+            err: StorageError::Corrupt,
+        };
+    assert_eq!(fault_rfs.factory_reset(), Err(StorageError::Io));
+    assert_eq!(
+        *erased.borrow(),
+        expected_sectors,
+        "ResilientFlashStorage::Fault::factory_reset must attempt all 5 sectors"
+    );
+
+    // 2. Failing storage backend for BenchApp: verify `trigger_factory_reset_recovery`, `role`,
+    //    and `pair_unpair` report failure honestly and never drop RAM bond on failed persist!
+    struct FailWritesSt {
+        inner: St,
+        fail_writes: Rc<Cell<bool>>,
+    }
+    impl SecureStorage for FailWritesSt {
+        fn read(&self, key: &str, out: &mut [u8]) -> Result<usize, StorageError> {
+            self.inner.read(key, out)
+        }
+        fn write(&mut self, key: &str, value: &[u8]) -> Result<(), StorageError> {
+            if self.fail_writes.get() {
+                return Err(StorageError::Io);
+            }
+            self.inner.write(key, value)
+        }
+    }
+    impl PersistentStorage for FailWritesSt {
+        fn is_persistent(&self) -> bool {
+            true
+        }
+        fn generation(&self) -> u64 {
+            0
+        }
+        fn factory_reset(&mut self) -> Result<(), StorageError> {
+            if self.fail_writes.get() {
+                return Err(StorageError::Io);
+            }
+            self.inner.factory_reset()
+        }
+    }
+
+    struct BusyDisp(Rc<Cell<bool>>);
+    impl DisplaySink for BusyDisp {
+        fn render(&mut self, _s: &DisplayState) -> bool {
+            !self.0.get()
+        }
+        fn visible_pair_sas(&mut self) -> Option<Option<u32>> {
+            Some(None)
+        }
+    }
+
+    let sh = Rc::new(Sh::default());
+    let fail_writes = Rc::new(Cell::new(false));
+    let busy = Rc::new(Cell::new(true));
+    let mut app = BenchApp::init_persistent(
+        "T5S3",
+        NodeRole::Client,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh.clone()),
+        Rng([0x66; 32], 0),
+        Clk(sh.clone()),
+        Led,
+        BusyDisp(busy.clone()),
+        FailWritesSt {
+            inner: St::default(),
+            fail_writes: fail_writes.clone(),
+        },
+    );
+
+    // Minor fix: `trigger_action_button` must NOT confirm pending pairing while display hasn't shown SAS!
+    let mut hs = CompanionHandshake::new([0x33; 32], [0x44; 32], true).unwrap();
+    let mut m1 = [0u8; 128];
+    let n1 = hs.write_msg1(&[], &mut m1).unwrap();
+    sh.out.borrow_mut().clear();
+    sh.input
+        .borrow_mut()
+        .extend(std::format!("@KS XX1 {}\n", hex_enc(&m1[..n1])).bytes());
+    sh.now.set(50);
+    app.poll();
+    let xx2 = sh
+        .out
+        .borrow()
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS XX2 ").map(str::to_string))
+        .unwrap();
+    hs.read_msg2(&unhex(&xx2), &mut []).unwrap();
+    let mut m3 = [0u8; 128];
+    let (n3, _) = hs.write_msg3(&[], &mut m3).unwrap();
+    sh.input
+        .borrow_mut()
+        .extend(std::format!("@KS XX3 {}\n", hex_enc(&m3[..n3])).bytes());
+    sh.now.set(100);
+    app.poll();
+    assert!(app.has_pending_companion_pairing());
+    app.trigger_action_button("g", "d");
+    assert!(
+        app.has_pending_companion_pairing(),
+        "trigger_action_button must refuse confirmation while SAS is not yet visible on glass"
+    );
+
+    // Failing factory reset sets visible "FACTORY RESET ERR" headline.
+    fail_writes.set(true);
+    assert!(!app.trigger_factory_reset_recovery());
+    assert_eq!(
+        core::str::from_utf8(&app.headline[..app.headline_len]).unwrap(),
+        "FACTORY RESET ERR"
+    );
+
+    // Console `role` and `pair_unpair` under failing KENC write must report failure honestly
+    // and never drop an active RAM companion bond when persistence fails.
+    #[cfg(feature = "debug-plaintext-cli")]
+    {
+        sh.out.borrow_mut().clear();
+        sh.input.borrow_mut().extend(b"role backbone\n".iter());
+        sh.now.set(200);
+        app.poll();
+        assert!(
+            sh.out
+                .borrow()
+                .contains("[KESTREL ROLE] role=backbone persisted=false"),
+            "console role must report persisted=false on write failure, got: {}",
+            sh.out.borrow()
+        );
+
+        sh.out.borrow_mut().clear();
+        sh.input.borrow_mut().extend(b"pair_unpair\n".iter());
+        sh.now.set(250);
+        app.poll();
+        assert!(
+            sh.out
+                .borrow()
+                .contains("[KESTREL PAIR_UNPAIR] ok=false err=persist_failed"),
+            "console pair_unpair must fail closed on write error, got: {}",
+            sh.out.borrow()
+        );
+    }
 }

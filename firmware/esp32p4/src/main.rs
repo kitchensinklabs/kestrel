@@ -621,6 +621,11 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
         let mut brightness_idx: usize = 0;
         let mut touch_was_down = false;
         let mut fault_touch_down_since_ms: Option<u64> = None;
+        // PR #16 should-fix 1: sample pairing eligibility ONLY while no finger is on the glass
+        // (with >= 500 ms visual dwell on the SAS), then require a >= 400 ms hold on ActionButton
+        // and confirm strictly on release so a resting finger or tap-under-SAS race can never bond.
+        let mut idle_armed_pair_sas: Option<u32> = None;
+        let mut pair_touch_hold: Option<(u64, u32)> = None;
         let mut last_poll_ms: u64 = 0;
         let mut last_touch_poll_ms: u64 = 0;
         let mut last_touch_action_ms: u64 = 0;
@@ -712,7 +717,8 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                             match action {
                                 display::TouchAction::Beacon => {
                                     if app_ref.has_pending_companion_pairing() {
-                                        if app_ref.pairing_sas_armed_on_press().is_some() {
+                                        if idle_armed_pair_sas.is_some() {
+                                            idle_armed_pair_sas = None;
                                             let _ = app_ref.reject_companion_pairing();
                                         }
                                     } else {
@@ -721,9 +727,10 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                                 }
                                 display::TouchAction::ActionButton => {
                                     if app_ref.has_pending_companion_pairing() {
-                                        let armed = app_ref.pairing_sas_armed_on_press();
-                                        let _ = app_ref
-                                            .confirm_companion_pairing_if_armed(armed, false);
+                                        if let Some(armed_sas) = idle_armed_pair_sas {
+                                            pair_touch_hold = Some((now, armed_sas));
+                                            app_ref.mark_pairing_hold_armed(armed_sas);
+                                        }
                                     } else {
                                         app_ref.trigger_action_button(
                                             "P4 AMOLED touch ping!",
@@ -902,29 +909,57 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                                 }
                             }
                         }
-                    } else if touch_was_down && kb_open {
-                        // Hold-to-repeat on Backspace (`DEL`) after 420 ms initial hold
-                        if let Some(held_since) = bksp_held_since_ms {
-                            if now.saturating_sub(held_since) >= 420
-                                && now.saturating_sub(bksp_last_rep_ms) >= 85
-                                && compose_len > 0
-                            {
-                                bksp_last_rep_ms = now;
-                                compose_len -= 1;
-                                if compose_len == 0 && kb_layer == 0 {
-                                    kb_layer = 1;
+                    } else if touch_was_down {
+                        // Cancel in-progress pairing hold if finger slides off ActionButton.
+                        if pair_touch_hold.is_some() {
+                            let still_on_action = matches!(
+                                display::hit_test_touch(
+                                    tx,
+                                    ty,
+                                    app_ref.ui_page(),
+                                    kb_open,
+                                    kb_layer
+                                ),
+                                Some(display::TouchAction::ActionButton)
+                            );
+                            if !still_on_action {
+                                pair_touch_hold = None;
+                                app_ref.clear_pairing_hold_arm();
+                            }
+                        }
+                        if kb_open {
+                            // Hold-to-repeat on Backspace (`DEL`) after 420 ms initial hold
+                            if let Some(held_since) = bksp_held_since_ms {
+                                if now.saturating_sub(held_since) >= 420
+                                    && now.saturating_sub(bksp_last_rep_ms) >= 85
+                                    && compose_len > 0
+                                {
+                                    bksp_last_rep_ms = now;
+                                    compose_len -= 1;
+                                    if compose_len == 0 && kb_layer == 0 {
+                                        kb_layer = 1;
+                                    }
+                                    app_ref.set_kb_and_compose(
+                                        true,
+                                        kb_layer,
+                                        kb_pressed,
+                                        compose_buf.get(..compose_len).unwrap_or(&[]),
+                                    );
                                 }
-                                app_ref.set_kb_and_compose(
-                                    true,
-                                    kb_layer,
-                                    kb_pressed,
-                                    compose_buf.get(..compose_len).unwrap_or(&[]),
-                                );
                             }
                         }
                     }
                     touch_was_down = true;
                 } else {
+                    if let Some((t0, armed_sas)) = pair_touch_hold.take() {
+                        if now.saturating_sub(t0) >= 400 && app_ref.has_pending_companion_pairing()
+                        {
+                            let _ =
+                                app_ref.confirm_companion_pairing_if_armed(Some(armed_sas), false);
+                        } else {
+                            app_ref.clear_pairing_hold_arm();
+                        }
+                    }
                     if kb_pressed.is_some() {
                         kb_pressed = None;
                         if kb_open {
@@ -934,6 +969,9 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                     bksp_held_since_ms = None;
                     fault_touch_down_since_ms = None;
                     touch_was_down = false;
+                    // Capture pairing arm snapshot strictly at a no-finger sample after >= 500 ms
+                    // of continuous on-glass SAS visibility.
+                    idle_armed_pair_sas = app_ref.pairing_sas_ready_with_dwell(500);
                 }
             }
             embassy_futures::yield_now().await;

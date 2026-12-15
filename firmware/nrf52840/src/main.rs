@@ -1965,6 +1965,7 @@ async fn main(spawner: Spawner) {
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
                     let armed_sas = btn_pair_arm_sas.take();
+                    app.clear_pairing_hold_arm();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
                         rgb_flash_until = Some(Instant::now() + Duration::from_millis(500));
@@ -2182,6 +2183,7 @@ async fn main(spawner: Spawner) {
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
                     let armed_sas = btn_pair_arm_sas.take();
+                    app.clear_pairing_hold_arm();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
                     } else if held >= 400 && app.has_pending_companion_pairing() {
@@ -2403,6 +2405,7 @@ async fn main(spawner: Spawner) {
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
                     let armed_sas = btn_pair_arm_sas.take();
+                    app.clear_pairing_hold_arm();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
                     } else if held >= 400 && app.has_pending_companion_pairing() {

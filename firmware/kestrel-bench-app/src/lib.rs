@@ -1899,6 +1899,15 @@ pub struct BenchApp<
     pairing_requested_ms: u64,
     pairing_timeout_streak: u8,
     pairing_cooldown_until_ms: u64,
+    /// Monotonic timestamp when `display.visible_pair_sas()` first confirmed the active SAS
+    /// on-glass (used to enforce a >= 500 ms visual dwell before touch confirmation on P4).
+    pairing_sas_visible_since: Option<(u32, u64)>,
+    /// Active SAS captured on button/touch press-down while a physical confirmation hold is in
+    /// progress; defers the 60 s auto-reject by up to 5 s grace so a hold straddling 60 s completes.
+    pairing_hold_armed: Option<u32>,
+    /// Monotonic timestamp when physical confirmation moved pairing into tentative state awaiting
+    /// host `@KS PINNED` (auto-rolls back after 10 s so half-bonds can never happen).
+    pairing_tentative_since_ms: u64,
     pending_hs: Option<PendingHandshake>,
     /// Dedicated pending-handshake slot for background Mode A SKD recovery (`KC-98`), completely
     /// isolated from owner-initiated `pending_hs` so an unanswered DM handshake to an absent
@@ -2232,6 +2241,9 @@ impl<
             pairing_requested_ms: 0,
             pairing_timeout_streak: 0,
             pairing_cooldown_until_ms: 0,
+            pairing_sas_visible_since: None,
+            pairing_hold_armed: None,
+            pairing_tentative_since_ms: 0,
             pending_hs: None,
             pending_recovery_hs: None,
             tx_queue: const { [PendingTx::empty(); MAX_PENDING_TX] },
@@ -4129,9 +4141,60 @@ impl<
     /// finished rendering `sas` onto the glass (`visible_pair_sas() == Some(Some(sas))`).
     /// Returns `None` if no pairing is pending or if the panel is still refreshing/drawing `sas`,
     /// so a button hold started before the SAS is visible on glass can never approve on release.
+    /// Snapshot whether an unapproved companion SAS is currently eligible to be armed on a fresh
+    /// physical press (`KA-30` / Step 2.3).
+    ///
+    /// Returns `Some(sas)` ONLY when an unapproved pairing is pending within the 60 s window and
+    /// (on display-equipped boards) that exact SAS has already finished rendering on the panel.
+    /// Also latches `pairing_hold_armed` so a hold that began before 60 s gets up to 5 s grace
+    /// across expiry (`poll()`).
     pub fn pairing_sas_armed_on_press(&mut self) -> Option<u32> {
+        let sas = self.pairing_sas_visible_now()?;
+        self.pairing_hold_armed = Some(sas);
+        Some(sas)
+    }
+
+    /// Snapshot whether an unapproved companion SAS has been continuously visible on the panel
+    /// for at least `min_dwell_ms` (without starting a physical hold yet). Used by touchscreen
+    /// boards (e.g. P4) to sample eligibility at the last no-finger frame before touch-down.
+    pub fn pairing_sas_ready_with_dwell(&mut self, min_dwell_ms: u64) -> Option<u32> {
+        let sas = self.pairing_sas_visible_now()?;
+        let now = self.clock.now_ms();
+        let shown_since = match self.pairing_sas_visible_since {
+            Some((prev_sas, t0)) if prev_sas == sas => t0,
+            _ => {
+                self.pairing_sas_visible_since = Some((sas, now));
+                now
+            }
+        };
+        if now.saturating_sub(shown_since) >= min_dwell_ms {
+            Some(sas)
+        } else {
+            None
+        }
+    }
+
+    /// Latch `pairing_hold_armed` when a touchscreen press begins on an already dwell-armed SAS.
+    pub fn mark_pairing_hold_armed(&mut self, sas: u32) {
+        if self.companion.has_pending_unauth() && self.companion.active_sas() == Some(sas) {
+            self.pairing_hold_armed = Some(sas);
+        }
+    }
+
+    /// Clear any active in-progress pairing button/touch hold latch on release or slide-off.
+    pub fn clear_pairing_hold_arm(&mut self) {
+        self.pairing_hold_armed = None;
+    }
+
+    fn pairing_sas_visible_now(&mut self) -> Option<u32> {
         let sas = self.companion.active_sas()?;
         if !self.companion.has_pending_unauth() {
+            return None;
+        }
+        let now = self.clock.now_ms();
+        // A brand-new press starting after the 60 s window has already elapsed must never arm.
+        if self.pairing_requested_ms > 0 && now.saturating_sub(self.pairing_requested_ms) >= 60_000
+        {
             return None;
         }
         match self.display.visible_pair_sas() {
@@ -4149,6 +4212,7 @@ impl<
         armed_sas: Option<u32>,
         force_replace: bool,
     ) -> bool {
+        self.pairing_hold_armed = None;
         let Some(expected) = armed_sas else {
             return false;
         };
@@ -4172,26 +4236,16 @@ impl<
                 return false;
             }
         }
-        match self.companion.approve_pending_sas(sas, force_replace) {
-            CompanionReply::Authorized { peer_static } => {
+        match self.companion.begin_tentative_approval(sas, force_replace) {
+            CompanionReply::TentativeApproved { .. } => {
                 self.pairing_requested_ms = 0;
-                self.pairing_timeout_streak = 0;
-                self.pairing_cooldown_until_ms = 0;
-                let persisted = self.storage_ok
-                    && self
-                        .storage
-                        .write(COMPANION_CLIENT_STORAGE_KEY, &peer_static)
-                        .is_ok();
-                if persisted {
-                    self.set_headline("COMPANION BONDED");
-                    let _ = writeln!(ConsoleWriter(&mut self.console), "@KS AUTH_OK");
-                } else {
-                    self.set_headline("COMPANION SESSION");
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "@KS AUTH_OK persisted=false"
-                    );
-                }
+                self.pairing_sas_visible_since = None;
+                self.pairing_hold_armed = None;
+                self.pairing_tentative_since_ms = now.max(1);
+                self.set_headline("PAIRING PINNING");
+                self.set_last_msg("Awaiting CLI pin");
+                // Emit `@KS AUTH_OK` BEFORE display flush so slow panels never stall the host.
+                let _ = writeln!(ConsoleWriter(&mut self.console), "@KS AUTH_OK");
                 self.flush_display(now);
                 true
             }
@@ -4212,6 +4266,8 @@ impl<
         self.companion.reject_pending_pairing();
         self.pair_sas = None;
         self.pairing_requested_ms = 0;
+        self.pairing_sas_visible_since = None;
+        self.pairing_hold_armed = None;
         self.pairing_cooldown_until_ms = now.saturating_add(30_000);
         self.set_headline("PAIRING REJECTED");
         let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR pairing_rejected");
@@ -4226,7 +4282,8 @@ impl<
     /// - Selected peer with DM session: sends directed reliable `DM_DATA` ping (`DM TX`).
     pub fn trigger_action_button(&mut self, group_ping: &str, dm_ping: &str) {
         if self.companion.has_pending_unauth() {
-            let _ = self.confirm_companion_pairing(false);
+            let armed = self.pairing_sas_armed_on_press();
+            let _ = self.confirm_companion_pairing_if_armed(armed, false);
             return;
         }
         let now = self.clock.now_ms();
@@ -4256,20 +4313,75 @@ impl<
         // Security (KA-01): advance rolling 60-minute duty-cycle window from monotonic clock.
         self.node.tick(now);
 
-        // Security (KA-30): auto-reject any unapproved pending companion pairing after 60 s timeout.
+        // Track when an unapproved SAS first became visible on-glass (used for dwell gating).
+        if self.companion.has_pending_unauth() {
+            if let Some(sas) = self.companion.active_sas() {
+                let visible = match self.display.visible_pair_sas() {
+                    None => true,
+                    Some(Some(shown)) => shown == sas,
+                    Some(None) => false,
+                };
+                if visible {
+                    if !matches!(self.pairing_sas_visible_since, Some((s, _)) if s == sas) {
+                        self.pairing_sas_visible_since = Some((sas, now));
+                    }
+                } else {
+                    self.pairing_sas_visible_since = None;
+                }
+            }
+        } else {
+            self.pairing_sas_visible_since = None;
+            self.pairing_hold_armed = None;
+        }
+
+        // Security (KA-30): auto-reject any unapproved pending companion pairing after 60 s timeout,
+        // deferring up to 5 s grace ONLY when a press that armed on this exact code before 60 s is
+        // still physically held down so a release straddling 60 s completes cleanly.
+        let held_same_code = self.pairing_hold_armed.is_some()
+            && self.pairing_hold_armed == self.companion.active_sas();
+        let effective_timeout_ms = if held_same_code { 65_000 } else { 60_000 };
         if self.companion.has_pending_unauth()
             && self.pairing_requested_ms > 0
-            && now.saturating_sub(self.pairing_requested_ms) >= 60_000
+            && now.saturating_sub(self.pairing_requested_ms) >= effective_timeout_ms
         {
             self.companion.reject_pending_pairing();
             self.pair_sas = None;
             self.pairing_requested_ms = 0;
+            self.pairing_sas_visible_since = None;
+            self.pairing_hold_armed = None;
             self.pairing_timeout_streak = self.pairing_timeout_streak.saturating_add(1);
             if self.pairing_timeout_streak >= 2 {
                 self.pairing_cooldown_until_ms = now.saturating_add(30_000);
+                self.set_headline("PAIR COOLDOWN 30S");
+                self.set_last_msg("Cooldown 30s");
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "@KS ERR pairing_timeout cooldown=30s"
+                );
+            } else {
+                self.set_headline("PAIRING TIMEOUT");
+                let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR pairing_timeout");
             }
-            self.set_headline("PAIRING TIMEOUT");
-            let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR pairing_timeout");
+            self.flush_display(now);
+        }
+
+        // Two-phase pairing rollback: if host never replied `@KS PINNED` within 10 s of
+        // `@KS AUTH_OK` (e.g. CLI crashed or timed out), drop the tentative bond without
+        // writing KENC flash so half-bonds can never happen.
+        if self.companion.has_tentative_bond()
+            && self.pairing_tentative_since_ms > 0
+            && now.saturating_sub(self.pairing_tentative_since_ms) >= 10_000
+        {
+            self.companion.rollback_tentative_bond();
+            self.pair_sas = None;
+            self.pairing_tentative_since_ms = 0;
+            self.set_headline("PAIR NOT COMPLETED");
+            self.set_last_msg("Host pin timed out");
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "@KS ERR pairing_not_completed"
+            );
+            self.flush_display(now);
         }
 
         // Update status LED: solid during RF/BLE TX/RX activity, gentle heartbeat when idle,
@@ -5104,6 +5216,8 @@ impl<
                 "[KESTREL RECOVERY] kenc_factory_reset=ok reboot_required=true"
             );
         } else {
+            self.set_headline("FACTORY RESET ERR");
+            self.set_last_msg("Erase failed - retry");
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
                 "[KESTREL RECOVERY] kenc_factory_reset=err"
@@ -8349,7 +8463,21 @@ impl<
         // cannot spam fresh pairing prompts back-to-back.
         let trimmed = rest.trim();
         if trimmed.starts_with("XX1") && now < self.pairing_cooldown_until_ms {
-            let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR pairing_cooldown");
+            let rem_s = self
+                .pairing_cooldown_until_ms
+                .saturating_sub(now)
+                .saturating_add(999)
+                / 1_000;
+            let mut msg = FixedStr::<24>::new();
+            let _ = write!(msg, "Cooldown {}s", rem_s);
+            self.set_headline("PAIR COOLDOWN");
+            self.set_last_msg(msg.as_str());
+            self.flush_display(now);
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "@KS ERR pairing_cooldown {}s",
+                rem_s
+            );
             return;
         }
         match self.companion.handle_line(rest, &mut self.rng) {
@@ -8372,6 +8500,8 @@ impl<
                 // Never reset `pairing_requested_ms` if an unapproved pairing is ALREADY pending,
                 // so a hostile host re-sending XX1/XX3 every 50 s cannot defeat the 60 s timeout!
                 self.pair_sas = Some(sas);
+                self.pairing_sas_visible_since = None;
+                self.pairing_hold_armed = None;
                 if authorized {
                     self.pairing_requested_ms = 0;
                 } else if self.pairing_requested_ms == 0 {
@@ -8395,23 +8525,30 @@ impl<
                 );
                 self.flush_display(now);
             }
+            CompanionReply::TentativeApproved { .. } => {}
             CompanionReply::Authorized { peer_static } => {
                 self.pairing_requested_ms = 0;
+                self.pairing_tentative_since_ms = 0;
                 self.pairing_timeout_streak = 0;
                 self.pairing_cooldown_until_ms = 0;
+                self.pairing_sas_visible_since = None;
+                self.pairing_hold_armed = None;
                 let persisted = self.storage_ok
                     && self
                         .storage
                         .write(COMPANION_CLIENT_STORAGE_KEY, &peer_static)
                         .is_ok();
+                let _ = self
+                    .companion
+                    .commit_tentative_bond(persisted || !self.storage_ok);
                 if persisted {
                     self.set_headline("COMPANION BONDED");
-                    let _ = writeln!(ConsoleWriter(&mut self.console), "@KS AUTH_OK");
+                    let _ = writeln!(ConsoleWriter(&mut self.console), "@KS PIN_OK");
                 } else {
                     self.set_headline("COMPANION SESSION");
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
-                        "@KS AUTH_OK persisted=false"
+                        "@KS PIN_OK persisted=false"
                     );
                 }
                 self.flush_display(now);
@@ -9504,21 +9641,23 @@ impl<
                 };
                 if let Some(r) = new_role {
                     self.node.set_role(r);
-                    if self.storage_ok {
+                    let persisted = if self.storage_ok {
                         let code = match r {
                             NodeRole::Leaf => 0u8,
                             NodeRole::Client => 1u8,
                             NodeRole::RouterBackbone => 2u8,
                             NodeRole::RouterFill => 3u8,
                         };
-                        let _ = self.storage.write(ROLE_STORAGE_KEY, &[code]);
-                    }
+                        self.storage.write(ROLE_STORAGE_KEY, &[code]).is_ok()
+                    } else {
+                        false
+                    };
                     self.display_dirty = true;
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
                         "[KESTREL ROLE] role={} persisted={}",
                         role_name(r),
-                        self.storage_ok
+                        persisted
                     );
                 } else {
                     let _ = writeln!(
@@ -10401,16 +10540,29 @@ impl<
                 );
             }
             "pair_unpair" => {
-                self.companion.unpair_bonded_client();
-                self.pair_sas = None;
-                self.pairing_requested_ms = 0;
-                if self.storage_ok {
-                    let _ = self.storage.write(COMPANION_CLIENT_STORAGE_KEY, &[]);
+                let saved = !self.storage_ok
+                    || self
+                        .storage
+                        .write(COMPANION_CLIENT_STORAGE_KEY, &[])
+                        .is_ok();
+                if saved {
+                    self.companion.unpair_bonded_client();
+                    self.pair_sas = None;
+                    self.pairing_requested_ms = 0;
+                    self.pairing_sas_visible_since = None;
+                    self.pairing_hold_armed = None;
+                    self.display_dirty = true;
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL PAIR_UNPAIR] ok=true persisted={}",
+                        self.storage_ok
+                    );
+                } else {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL PAIR_UNPAIR] ok=false err=persist_failed"
+                    );
                 }
-                let _ = writeln!(
-                    ConsoleWriter(&mut self.console),
-                    "[KESTREL PAIR_UNPAIR] ok=true"
-                );
             }
             "dm_bridge" => {
                 if self.is_tx_blocked_region_unset() {
@@ -11991,17 +12143,24 @@ impl<
             }
             Ok(AuthorizedAdminAction::SetRole { admin_id, role }) => {
                 self.node.set_role(role);
-                if self.storage_ok {
+                let persisted = if self.storage_ok {
                     let code = match role {
                         NodeRole::Leaf => 0u8,
                         NodeRole::Client => 1u8,
                         NodeRole::RouterBackbone => 2u8,
                         NodeRole::RouterFill => 3u8,
                     };
-                    let _ = self.storage.write(ROLE_STORAGE_KEY, &[code]);
-                }
+                    self.storage.write(ROLE_STORAGE_KEY, &[code]).is_ok()
+                } else {
+                    false
+                };
                 let mut reply = FixedStr::<48>::new();
-                let _ = write!(reply, "ADMIN_OK role={}", role_name(role));
+                let _ = write!(
+                    reply,
+                    "ADMIN_OK role={} persisted={}",
+                    role_name(role),
+                    persisted
+                );
                 self.send_dm_reply_delayed(
                     admin_id,
                     reply.as_str(),
@@ -12013,9 +12172,10 @@ impl<
                 #[cfg(feature = "debug-plaintext-cli")]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL ADMIN_EXEC] from={} op=SetRole role={} hops={} rssi={} snr={:.2}",
+                    "[KESTREL ADMIN_EXEC] from={} op=SetRole role={} persisted={} hops={} rssi={} snr={:.2}",
                     src_str,
                     role_name(role),
+                    persisted,
                     hops_taken,
                     rssi_dbm,
                     snr_db
@@ -12023,8 +12183,9 @@ impl<
                 #[cfg(not(feature = "debug-plaintext-cli"))]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL ADMIN_EXEC] op=SetRole role={}",
-                    role_name(role)
+                    "[KESTREL ADMIN_EXEC] op=SetRole role={} persisted={}",
+                    role_name(role),
+                    persisted
                 );
             }
             Ok(AuthorizedAdminAction::RotateKeys { admin_id }) => {
