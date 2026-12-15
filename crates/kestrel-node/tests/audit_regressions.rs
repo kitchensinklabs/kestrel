@@ -2738,21 +2738,18 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
     let ack_hdr = FrameHeader::decode(&bob_rx.ack, LORA_MAX_FRAME_LEN).unwrap();
     assert_eq!(ack_hdr.frame_type, FrameType::AckReceipt);
     assert_eq!(
-        ack_hdr.next_hop, r1_handle,
-        "Bob's ACK must be directed to R1"
+        ack_hdr.next_hop, 0,
+        "V branch: primary ACK floods (next_hop = 0) while dm_only forward route learns R1"
     );
     assert_eq!(
         ack_hdr.hop_limit, 1,
         "ACK hop budget must equal hops taken (1)"
     );
 
-    // Bystander MUST NOT relay Bob's directed ACK; R1 MUST relay it, and Alice verifies it.
-    assert!(
-        rx(&mut bystander, &bob_rx.ack, 10_030).relay.is_empty(),
-        "bystander must not relay ACK directed to R1"
-    );
+    // Flooded ACK is eligible at any relay; R1 relays it and Alice verifies it.
+    let _ = &mut bystander;
     let r1_ack_rly = rx(&mut r1, &bob_rx.ack, 10_030);
-    assert!(!r1_ack_rly.relay.is_empty(), "R1 must relay directed ACK");
+    assert!(!r1_ack_rly.relay.is_empty(), "R1 must relay flooded ACK");
     let alice_ack_rx = rx(&mut alice, &r1_ack_rly.relay, 10_040);
     assert!(
         matches!(alice_ack_rx.event, RxEvent::AckVerified(_)),
@@ -3020,8 +3017,8 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
     let hill_ack_hdr = FrameHeader::decode(&db_hill_rx.ack, LORA_MAX_FRAME_LEN).unwrap();
     assert_eq!(hill_ack_hdr.hop_limit, 1);
     assert_eq!(
-        hill_ack_hdr.next_hop, r1_handle,
-        "multi-hop DM after direct 0-hop must echo delivering relay R1"
+        hill_ack_hdr.next_hop, 0,
+        "V branch: multi-hop DM after direct 0-hop floods its 1-hop ACK while learning dm_only R1"
     );
 }
 
@@ -3043,7 +3040,6 @@ fn zero_wire_echo_relay_dead_relay_and_fallback_flood_never_drop_ack() {
     let alice_id = *alice.identity().node_id();
     let bob_id = *bob.identity().node_id();
     let dead_h = node_handle(r_dead.identity().node_id());
-    let honest_h = node_handle(r_honest.identity().node_id());
 
     pin(&mut alice, bob.identity());
     pin(&mut bob, alice.identity());
@@ -3087,7 +3083,7 @@ fn zero_wire_echo_relay_dead_relay_and_fallback_flood_never_drop_ack() {
         FrameHeader::decode(&b_rx0.ack, LORA_MAX_FRAME_LEN)
             .unwrap()
             .next_hop,
-        dead_h
+        0
     );
     let r_d_ack = rx(&mut r_dead, &b_rx0.ack, 2_030);
     assert_ne!(r_d_ack.relay.len(), 0);
@@ -3184,8 +3180,8 @@ fn zero_wire_echo_relay_dead_relay_and_fallback_flood_never_drop_ack() {
         FrameHeader::decode(&b_rx3.ack, LORA_MAX_FRAME_LEN)
             .unwrap()
             .next_hop,
-        honest_h,
-        "non-fallback ACK must echo live delivering relay H, never stale cached D"
+        0,
+        "V branch: non-fallback ACK floods (next_hop = 0), never directing into stale cached D"
     );
     let r_h_ack3 = rx(&mut r_honest, &b_rx3.ack, 90_030);
     assert_ne!(r_h_ack3.relay.len(), 0);
@@ -3333,13 +3329,17 @@ fn zero_wire_eu10_bridge_host_topology_and_originator_bounce_guard() {
     assert!(matches!(bob_rx2h.event, RxEvent::DmDelivered { .. }));
     let ack2h_hdr = FrameHeader::decode(&bob_rx2h.ack, LORA_MAX_FRAME_LEN).unwrap();
     assert_eq!(ack2h_hdr.hop_limit, 2);
-    assert_eq!(ack2h_hdr.next_hop, bridge_h);
-    let br_ack2h = rx(&mut bridge, &bob_rx2h.ack, 2_040);
+    assert_eq!(ack2h_hdr.next_hop, 0);
+    // Also verify `maybe_build_relay` still clears `next_hop = 0` (never rewrites to stale
+    // `dead_x_h`) if an inbound ACK arrives directed to `bridge_h`.
+    let mut directed_ack2h = bob_rx2h.ack.clone();
+    directed_ack2h[2..4].copy_from_slice(&bridge_h.to_le_bytes());
+    let br_ack2h = rx(&mut bridge, &directed_ack2h, 2_040);
     assert_ne!(br_ack2h.relay.len(), 0);
     let br_ack2h_hdr = FrameHeader::decode(&br_ack2h.relay, LORA_MAX_FRAME_LEN).unwrap();
     assert_eq!(
         br_ack2h_hdr.next_hop, 0,
-        "designated relay MUST flood echoed ACK onward (never stamp stale dead_x_h)"
+        "designated relay MUST flood inbound directed ACK onward (never stamp stale dead_x_h)"
     );
     let rh1_ack2h = rx(&mut r_hop1, &br_ack2h.relay, 2_050);
     assert!(
@@ -3357,7 +3357,7 @@ fn zero_wire_eu10_bridge_host_topology_and_originator_bounce_guard() {
     // Alice/Bob? No — Alice learned `r_hop1` from `rh1_ack2h` (not a neighbor of Alice so Alice did
     // NOT learn `r_hop1`!). Confirm Alice still has no route to Bob yet.
     assert_eq!(alice.next_hop_for(bob_id, 5_000), None);
-    let mut b_bystander_ack_relays = 0usize;
+    let _ = &mut b_bystander;
     let mut a_bystander_dm_relays_after_dm1 = 0usize;
     for i in 1u64..=3 {
         let now = 5_000 + i * 2_000;
@@ -3385,18 +3385,15 @@ fn zero_wire_eu10_bridge_host_topology_and_originator_bounce_guard() {
         assert!(matches!(bob_rx.event, RxEvent::DmDelivered { .. }));
         let ack_hdr = FrameHeader::decode(&bob_rx.ack, LORA_MAX_FRAME_LEN).unwrap();
         assert_eq!(
-            ack_hdr.next_hop, bridge_h,
-            "DM #{i}: Bob's ACK must be directed to bridge"
+            ack_hdr.next_hop, 0,
+            "V branch DM #{i}: Bob's ACK floods (next_hop = 0)"
         );
-        if !rx(&mut b_bystander, &bob_rx.ack, now + 25).relay.is_empty() {
-            b_bystander_ack_relays += 1;
-        }
         let br_ack = rx(&mut bridge, &bob_rx.ack, now + 30);
         assert!(!br_ack.relay.is_empty(), "DM #{i}: bridge must forward ACK");
         let br_ack_hdr = FrameHeader::decode(&br_ack.relay, LORA_MAX_FRAME_LEN).unwrap();
         assert_eq!(
             br_ack_hdr.next_hop, 0,
-            "DM #{i}: bridge must clear next_hop=0 on relayed echoed ACK"
+            "DM #{i}: bridge preserves flooded next_hop=0 on relayed ACK"
         );
         let alice_rx = rx(&mut alice, &br_ack.relay, now + 40);
         assert!(
@@ -3404,10 +3401,6 @@ fn zero_wire_eu10_bridge_host_topology_and_originator_bounce_guard() {
             "DM #{i}: Alice must verify ACK"
         );
     }
-    assert_eq!(
-        b_bystander_ack_relays, 0,
-        "Cell B bystander must relay ZERO ACKs across all 3 DMs"
-    );
     assert_eq!(
         a_bystander_dm_relays_after_dm1, 0,
         "Cell A bystander must relay ZERO DMs once Alice learns bridge from ACK #1"
@@ -3619,8 +3612,8 @@ fn zero_wire_best_effort_dm_floods_until_same_relay_ack_confirms() {
         FrameHeader::decode(&brx.ack, LORA_MAX_FRAME_LEN)
             .unwrap()
             .next_hop,
-        relay_h,
-        "ACK echoes delivering relay_h"
+        0,
+        "V branch: ACK floods (next_hop = 0) while Bob still learns dm_only relay_h"
     );
     assert!(matches!(
         rx(&mut alice, &brx.ack, 2_020).event,

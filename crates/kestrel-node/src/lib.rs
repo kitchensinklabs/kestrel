@@ -3605,25 +3605,9 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                 compute_ack_hop_budget(&hdr, self.local_max_hops);
                                             let hops_obs =
                                                 hdr.hop_start.saturating_sub(hdr.hop_limit);
-                                            // Echo the delivering relay on multi-hop LoRa ACKs
-                                            // (never on `TRANSIT_FALLBACK_FLOOD`, never consulting
-                                            // cached `next_hops`, so dead cached relays never drop
-                                            // ACKs for delivered DMs). Re-ACKs always flood.
-                                            let ack_next_hop = if consumes_rf_duty_cycle
-                                                && ack_hops > 0
-                                                && (hdr.transit_flags & TRANSIT_FALLBACK_FLOOD) == 0
-                                                && hdr.hop_limit < hdr.hop_start
-                                                && hdr.relay_id != 0
-                                                && hdr.relay_id != src_handle
-                                                && hdr.relay_id != own_handle
-                                                && self
-                                                    .neighbors
-                                                    .is_fresh_relay_handle(hdr.relay_id, now_ms)
-                                            {
-                                                Some(hdr.relay_id)
-                                            } else {
-                                                None
-                                            };
+                                            // V branch (PR #17 A/B comparison): primary ACKs
+                                            // always flood (`next_hop = 0`), identical to re-ACKs,
+                                            // while `dm_only` forward-route learning stays enabled.
                                             let sack_bitmap = self
                                                 .replay_sack_bitmap(hdr.src_id, hdr.epoch, hdr.seq);
                                             let ack_res = self
@@ -3646,11 +3630,6 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                         .ok()
                                                 });
                                             if let Some(n) = ack_res {
-                                                if let Some(nh) = ack_next_hop {
-                                                    if let Some(nh_slice) = ack_out.get_mut(2..4) {
-                                                        nh_slice.copy_from_slice(&nh.to_le_bytes());
-                                                    }
-                                                }
                                                 if !consumes_rf_duty_cycle
                                                     || self.check_and_record_local_tx(n).is_ok()
                                                 {
