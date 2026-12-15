@@ -5342,7 +5342,7 @@ fn item5_sack_condition_c_route_effects_once_per_ack_frame() {
 }
 
 #[test]
-fn item5_sack_reack_carries_current_sack_bitmap() {
+fn item5_sack_reack_recomputes_current_sack_bitmap_and_zeroes_on_stale_epoch() {
     let mut a = mk_node("item5-reack-a", NodeRole::Client);
     let mut b = mk_node("item5-reack-b", NodeRole::Client);
     let ai = *a.identity().node_id();
@@ -5351,7 +5351,10 @@ fn item5_sack_reack_carries_current_sack_bitmap() {
     a.install_dm_session_at(bi, sa, 1_000).unwrap();
     b.install_dm_session_at(ai, sb, 1_000).unwrap();
 
-    // Send DM #1 and DM #2; Bob receives both, both initial ACKs are lost.
+    // Part 1 (recomputation proof — kills cached-bitmap implementations):
+    // Send DM #1 and DM #2; deliver DM #2 FIRST so Bob's initial ACK #2 has sack_bitmap == 0x0000,
+    // THEN deliver DM #1 out-of-order, THEN replay DM #2 after REACK_COOLDOWN_MS -> re-ACK #2 MUST
+    // dynamically recompute sack_bitmap == 0x0001 (covering DM #1)!
     let mut f1 = [0u8; 255];
     let mut f2 = [0u8; 255];
     let n1 = a
@@ -5380,30 +5383,100 @@ fn item5_sack_reack_carries_current_sack_bitmap() {
             &mut f2,
         )
         .unwrap();
+    let first_dm2 = rx(&mut b, &f2[..n2], 2_120);
+    assert!(matches!(first_dm2.event, RxEvent::DmDelivered { .. }));
+    assert_eq!(first_dm2.ack.len(), 52);
+    // Peek initial ACK #2 with a throwaway verify? No — verify directly after delivering DM #1
+    // only to Bob, or inspect via Alice's session? We can't consume `first_dm2.ack` on Alice before
+    // checking re-ACK clears BOTH, so verify `first_dm2.ack` AFTER? Wait: `first_dm2.ack` is older
+    // seq than `reack.ack`, so deliver `first_dm2.ack` would clear DM #2! Instead, send DM #3 as
+    // well: deliver DM #3 first (ACK #3 = 0x0000), deliver DM #2 & DM #1 (drop their ACKs), then
+    // verify initial ACK #3 has `0x0000` (clears only DM #3), then replay DM #3 -> re-ACK #3 has
+    // `0x0003` (recomputed!) and clears remaining DM #1 & DM #2!
+    let mut f3 = [0u8; 255];
+    let n3 = a
+        .send_dm_directed(
+            bi,
+            &text_cbor("dm3"),
+            2,
+            true,
+            false,
+            None,
+            2_200,
+            false,
+            &mut f3,
+        )
+        .unwrap();
+    let first_dm3 = rx(&mut b, &f3[..n3], 2_220);
+    assert!(matches!(first_dm3.event, RxEvent::DmDelivered { .. }));
+    // Initial ACK for DM #3 was emitted when ONLY DM #2 and DM #3 were seen (DM #1 still missing):
+    // bit 0 (DM #2) = 1, bit 1 (DM #1) = 0 => 0x0001.
+    let init_a = rx(&mut a, &first_dm3.ack, 2_250);
     assert!(matches!(
-        rx(&mut b, &f1[..n1], 2_020).event,
-        RxEvent::DmDelivered { .. }
+        init_a.event,
+        RxEvent::AckVerified(v) if v.acked_seq == 3 && v.sack_bitmap == 0x0001
     ));
-    assert!(matches!(
-        rx(&mut b, &f2[..n2], 2_120).event,
-        RxEvent::DmDelivered { .. }
-    ));
-    assert_eq!(a.pending_reliable_dm_count(), 2);
+    assert_eq!(
+        a.pending_reliable_dm_count(),
+        1,
+        "DM #1 still unacked before Bob receives it"
+    );
 
-    // Replay DM #2 to Bob after REACK_COOLDOWN_MS -> throttled re-ACK must carry sack_bitmap = 0x0001 (DM #1).
-    let reack = rx(&mut b, &f2[..n2], 10_000);
+    // Now Bob receives DM #1 out-of-order (its own ACK is dropped in flight).
+    assert!(matches!(
+        rx(&mut b, &f1[..n1], 2_300).event,
+        RxEvent::DmDelivered { .. }
+    ));
+
+    // Replay DM #3 to Bob after REACK_COOLDOWN_MS -> re-ACK MUST recompute sack_bitmap == 0x0003
+    // (now including DM #1!) rather than repeating the stale initial 0x0001 bitmap.
+    let reack = rx(&mut b, &f3[..n3], 10_000);
     assert!(matches!(reack.event, RxEvent::Dropped(DropReason::Replay)));
     assert_eq!(reack.ack.len(), 52, "throttled re-ACK must be emitted");
 
     let a_rep = rx(&mut a, &reack.ack, 10_050);
     assert!(matches!(
         a_rep.event,
-        RxEvent::AckVerified(v) if v.acked_seq == 2 && v.sack_bitmap == 0x0001
+        RxEvent::AckVerified(v) if v.acked_seq == 3 && v.sack_bitmap == 0x0003
     ));
     assert_eq!(
         a.pending_reliable_dm_count(),
         0,
-        "re-ACK carrying SACK bitmap must clear both DM #1 and DM #2"
+        "recomputed re-ACK SACK bitmap must clear remaining DM #1"
+    );
+
+    // Part 2 (node-level mutant S1 killer — old-epoch re-ACK after epoch advance):
+    // Advance Bob's per-peer replay window for Alice to epoch 2, seqs 1..=3 via signed beacons
+    // from Alice's rebooted identity (same peer_id `ai`, epoch = 2) while cached `(1, 3)` is
+    // still in Bob's `recently_acked` ring. Replaying `(1, 3)` after cooldown emits a re-ACK whose
+    // `acked_epoch = 1 != max_epoch = 2`, so `sack_bitmap` MUST be `0x0000` (never reading epoch 2's
+    // committed seqs 1 & 2!).
+    let mut a_ep2 = Node::new(make_id("item5-reack-a"), NodeRole::Client, 2, 1000).unwrap();
+    let mut bcn = [0u8; 255];
+    for i in 1..=3u64 {
+        let bl = a_ep2.send_beacon(&[], 0, false, &mut bcn).unwrap();
+        assert!(matches!(
+            rx(&mut b, &bcn[..bl], 11_000 + i * 50).event,
+            RxEvent::BeaconAccepted { .. }
+        ));
+    }
+    let stale_ep_reack = rx(&mut b, &f3[..n3], 15_000);
+    assert!(matches!(
+        stale_ep_reack.event,
+        RxEvent::Dropped(DropReason::Replay)
+    ));
+    assert_eq!(
+        stale_ep_reack.ack.len(),
+        52,
+        "cached epoch-1 DM still within MAX_REACKS emits re-ACK"
+    );
+    let stale_a = rx(&mut a, &stale_ep_reack.ack, 15_050);
+    assert!(
+        matches!(
+            stale_a.event,
+            RxEvent::AckVerified(v) if v.acked_epoch == 1 && v.acked_seq == 3 && v.sack_bitmap == 0
+        ),
+        "old-epoch re-ACK after replay window advanced to epoch 2 MUST emit sack_bitmap == 0"
     );
 }
 

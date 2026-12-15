@@ -293,6 +293,25 @@ pub trait StatusLed {
     fn set(&mut self, on: bool);
 }
 
+#[derive(Clone, Copy)]
+struct ChatDmMeta {
+    active: bool,
+    peer_id: [u8; 8],
+    epoch: u16,
+    seq: u32,
+}
+
+impl ChatDmMeta {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            peer_id: [0u8; 8],
+            epoch: 0,
+            seq: 0,
+        }
+    }
+}
+
 /// Single compact chat/event history entry with full mesh provenance & link metadata.
 #[derive(Clone, Copy)]
 pub struct ChatEntry {
@@ -1988,6 +2007,9 @@ pub struct BenchApp<
     chat_filter: ChatFilter,
     selected_peer: Option<[u8; 8]>,
     chat_log: [ChatEntry; 6],
+    /// Per-slot outbound DM `(peer_id, epoch, seq)` metadata parallel to `chat_log`
+    /// (kept off `DisplayState` so display renders incur zero extra stack bytes).
+    chat_dm_meta: [ChatDmMeta; 6],
     chat_count: usize,
     geotz: GeoTzResolver,
     last_clock_minute: Option<u8>,
@@ -2323,6 +2345,7 @@ impl<
             chat_filter: ChatFilter::All,
             selected_peer: None,
             chat_log: const { [ChatEntry::empty(); 6] },
+            chat_dm_meta: const { [ChatDmMeta::empty(); 6] },
             chat_count: 0,
             geotz: GeoTzResolver::new(),
             last_clock_minute: None,
@@ -3244,26 +3267,56 @@ impl<
             if let Some(slot) = self.chat_log.get_mut(self.chat_count) {
                 *slot = entry;
             }
+            if let Some(meta) = self.chat_dm_meta.get_mut(self.chat_count) {
+                *meta = ChatDmMeta::empty();
+            }
             self.chat_count += 1;
         } else {
             self.chat_log.copy_within(1.., 0);
+            self.chat_dm_meta.copy_within(1.., 0);
             if let Some(last) = self.chat_log.last_mut() {
                 *last = entry;
+            }
+            if let Some(last_meta) = self.chat_dm_meta.last_mut() {
+                *last_meta = ChatDmMeta::empty();
             }
         }
         self.display_dirty = true;
     }
 
-    fn mark_latest_dm_acked(&mut self, peer_short: [u8; 4]) {
-        for i in (0..self.chat_count).rev() {
-            if let Some(entry) = self.chat_log.get_mut(i) {
-                if (entry.tag == *b"DM> " || entry.tag == *b"BDM>")
-                    && entry.src_short == peer_short
-                    && entry.ack_state == 1
-                {
-                    entry.ack_state = 2;
-                    self.display_dirty = true;
-                    break;
+    fn push_outbound_dm_chat(
+        &mut self,
+        tag: [u8; 4],
+        src_short: [u8; 4],
+        peer_id: [u8; 8],
+        dm_epoch: u16,
+        dm_seq: u32,
+        text: &str,
+    ) {
+        self.push_chat(tag, src_short, text);
+        if let Some(idx) = self.chat_count.checked_sub(1) {
+            if let Some(meta) = self.chat_dm_meta.get_mut(idx) {
+                *meta = ChatDmMeta {
+                    active: dm_epoch != 0 && dm_seq != 0,
+                    peer_id,
+                    epoch: dm_epoch,
+                    seq: dm_seq,
+                };
+            }
+        }
+    }
+
+    fn mark_dms_acked(&mut self, peer_id: [u8; 8], v_ack: &kestrel_core::noise::VerifiedAck) {
+        for i in 0..self.chat_count {
+            let matches = self.chat_dm_meta.get(i).is_some_and(|meta| {
+                meta.active && meta.peer_id == peer_id && v_ack.acknowledges(meta.epoch, meta.seq)
+            });
+            if matches {
+                if let Some(entry) = self.chat_log.get_mut(i) {
+                    if (entry.tag == *b"DM> " || entry.tag == *b"BDM>") && entry.ack_state == 1 {
+                        entry.ack_state = 2;
+                        self.display_dirty = true;
+                    }
                 }
             }
         }
@@ -7535,13 +7588,7 @@ impl<
                 let now_s = (now / 1_000).min(u64::from(u32::MAX)) as u32;
                 skd_recovery_on_peer_auth_traffic(&mut self.skd_recovery_states, hdr.src_id, now_s);
                 skd_reply_ledger_on_ack(&mut self.skd_reply_ledgers, hdr.src_id, &v_ack);
-                let peer4 = [
-                    src_hex[0].to_ascii_uppercase(),
-                    src_hex[1].to_ascii_uppercase(),
-                    src_hex[2].to_ascii_uppercase(),
-                    src_hex[3].to_ascii_uppercase(),
-                ];
-                self.mark_latest_dm_acked(peer4);
+                self.mark_dms_acked(hdr.src_id, &v_ack);
                 self.set_headline(if hops_taken > 0 {
                     "ACK OK (RELAYED)"
                 } else {
@@ -7550,11 +7597,12 @@ impl<
                 #[cfg(feature = "debug-plaintext-cli")]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL ACK_RX] from={} ack_epoch={} ack_seq={} sack=0x{:04x} hops_obs={} rx_hops={} rssi={} snr={:.2}",
+                    "[KESTREL ACK_RX] from={} ack_epoch={} ack_seq={} sack=0x{:04x} cleared={} hops_obs={} rx_hops={} rssi={} snr={:.2}",
                     src_str,
                     v_ack.acked_epoch,
                     v_ack.acked_seq,
                     v_ack.sack_bitmap,
+                    report.ack_cleared_count,
                     v_ack.hops_observed,
                     hops_taken,
                     rssi_dbm,
@@ -7565,7 +7613,8 @@ impl<
                     let _ = v_ack;
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
-                        "[KESTREL ACK_RX] rssi={} snr={:.2}",
+                        "[KESTREL ACK_RX] cleared={} rssi={} snr={:.2}",
+                        report.ack_cleared_count,
                         rssi_dbm,
                         snr_db
                     );
@@ -10860,10 +10909,12 @@ impl<
             return;
         };
         if let Some(f) = frame.get(..n) {
+            let (dm_ep, dm_seq) =
+                FrameHeader::decode(f, LORA_MAX_FRAME_LEN).map_or((0, 0), |h| (h.epoch, h.seq));
             let _ = self.enqueue_ble_tx(f, "BLE_DM");
             self.set_headline("BLE DM TX");
             self.set_last_msg(rest);
-            self.push_chat(*b"BDM>", *b"SELF", rest);
+            self.push_outbound_dm_chat(*b"BDM>", *b"SELF", peer_id, dm_ep, dm_seq, rest);
         }
     }
 
@@ -11691,6 +11742,8 @@ impl<
             });
             return false;
         }
+        let (dm_ep, dm_seq) =
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN).map_or((0, 0), |h| (h.epoch, h.seq));
         let mut ph = [0u8; 16];
         encode_hex_8(&peer_id, &mut ph);
         #[cfg(feature = "debug-plaintext-cli")]
@@ -11698,8 +11751,10 @@ impl<
             let peer_hex = core::str::from_utf8(&ph).unwrap_or("?");
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
-                "[KESTREL DM_TX] to={} transport={} next_hop=0x{:04x} ok_to_bridge={} len={}",
+                "[KESTREL DM_TX] to={} epoch={} seq={} transport={} next_hop=0x{:04x} ok_to_bridge={} len={}",
                 peer_hex,
+                dm_ep,
+                dm_seq,
                 if send_lora { "LORA" } else { "BLE" },
                 nh_before,
                 ok_to_bridge,
@@ -11725,7 +11780,7 @@ impl<
             ph[2].to_ascii_uppercase(),
             ph[3].to_ascii_uppercase(),
         ];
-        self.push_chat(*b"DM> ", dst4, msg);
+        self.push_outbound_dm_chat(*b"DM> ", dst4, peer_id, dm_ep, dm_seq, msg);
         true
     }
 

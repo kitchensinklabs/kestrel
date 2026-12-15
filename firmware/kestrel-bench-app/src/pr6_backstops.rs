@@ -4101,3 +4101,147 @@ fn item5_skd_reply_ledger_clears_inflight_via_sack_same_epoch_only() {
         "same-epoch SACK covering inflight SKD reply seq must clear inflight_valid"
     );
 }
+
+#[test]
+fn item5_bench_sack_marks_all_cleared_dms_delivered_and_logs_cleared_count() {
+    let (mut a, sa) = boot_seed(blake2s_256_parts(&[b"item5-bench-a"]));
+    let (mut b, sb) = boot_seed(blake2s_256_parts(&[b"item5-bench-b"]));
+    // Drain any boot beacons before sending DMs.
+    sa.now.set(1_000);
+    sb.now.set(1_000);
+    a.poll();
+    b.poll();
+    sa.tx.borrow_mut().clear();
+    sb.tx.borrow_mut().clear();
+    let a_id = *a.node.identity().node_id();
+    let b_id = *b.node.identity().node_id();
+    let (sess_a, sess_b) = {
+        let mut ha = kestrel_core::noise::NoiseHandshake::new(
+            a.node.identity(),
+            b_id,
+            *b.node.identity().ed_pub(),
+            *b.node.identity().x_pub(),
+            true,
+            blake2s_256_parts(&[b"item5-b-ea"]),
+            None,
+        )
+        .unwrap();
+        let mut hb = kestrel_core::noise::NoiseHandshake::new(
+            b.node.identity(),
+            a_id,
+            *a.node.identity().ed_pub(),
+            *a.node.identity().x_pub(),
+            false,
+            blake2s_256_parts(&[b"item5-b-eb"]),
+            None,
+        )
+        .unwrap();
+        let mut m1 = [0u8; 255];
+        let mut m2 = [0u8; 255];
+        let mut pt = [0u8; 64];
+        let n1 = ha.write_msg1(b"", &mut m1).unwrap();
+        hb.read_msg1(&m1[..n1], &mut pt).unwrap();
+        let (n2, sb_s) = hb.write_msg2(b"", &mut m2).unwrap();
+        let (_, sa_s) = ha.read_msg2(&m2[..n2], &mut pt).unwrap();
+        (sa_s, sb_s)
+    };
+    a.node.install_dm_session_at(b_id, sess_a, 1_000).unwrap();
+    b.node.install_dm_session_at(a_id, sess_b, 1_000).unwrap();
+
+    let drain_frame = |app: &mut A, sh: &Rc<Sh>, want: FrameType, label: &str| -> Vec<u8> {
+        for _ in 0..40 {
+            for f in take_tx(sh) {
+                if FrameHeader::decode(&f, LORA_MAX_FRAME_LEN).is_ok_and(|h| h.frame_type == want) {
+                    return f;
+                }
+            }
+            sh.now.set(sh.now.get() + 50);
+            app.poll();
+        }
+        panic!("expected TX frame ({want:?}): {label}");
+    };
+
+    // 1. Send 2 reliable DMs from A to B; deliver both to B, drop ACK #1, deliver ONLY ACK #2
+    //    (which carries bit 0 = 1 for DM #1). Both chat entries MUST transition to `ack_state == 2`
+    //    and console `[KESTREL ACK_RX]` MUST log `cleared=2`!
+    sa.now.set(2_000);
+    sb.now.set(2_000);
+    assert!(a.send_dm_to(b_id, "first-msg", 2_000));
+    let dm1 = drain_frame(&mut a, &sa, FrameType::DmData, "dm1 tx");
+    let t_dm2 = sa.now.get() + 100;
+    sa.now.set(t_dm2);
+    assert!(a.send_dm_to(b_id, "second-msg", t_dm2));
+    let dm2 = drain_frame(&mut a, &sa, FrameType::DmData, "dm2 tx");
+
+    assert_eq!(a.chat_count, 2);
+    assert_eq!(a.chat_log[0].ack_state, 1);
+    assert_eq!(a.chat_log[1].ack_state, 1);
+
+    // Deliver DM #1 to B and DROP ACK #1.
+    sb.now.set(2_050);
+    rf_rx(&mut b, &sb, &dm1);
+    let _dropped_ack1 = drain_frame(&mut b, &sb, FrameType::AckReceipt, "ack1 tx");
+
+    // Deliver DM #2 to B and forward ACK #2 to A.
+    sb.now.set(sb.now.get() + 50);
+    rf_rx(&mut b, &sb, &dm2);
+    let ack2 = drain_frame(&mut b, &sb, FrameType::AckReceipt, "ack2 tx");
+
+    sa.out.borrow_mut().clear();
+    sa.now.set(sa.now.get() + 50);
+    rf_rx(&mut a, &sa, &ack2);
+    assert_eq!(
+        a.chat_log[0].ack_state, 2,
+        "SACK-cleared DM #1 MUST transition to ack_state == 2"
+    );
+    assert_eq!(
+        a.chat_log[1].ack_state, 2,
+        "primary-ACKed DM #2 MUST transition to ack_state == 2"
+    );
+    let out = sa.out.borrow().clone();
+    assert!(
+        out.contains("[KESTREL ACK_RX]") && out.contains("cleared=2"),
+        "ACK_RX console line must report cleared=2 for 2 SACK-cleared DMs; got: {out}"
+    );
+
+    // 2. Gap test: send DM #3, DM #4 (lost), DM #5; deliver DM #3 & DM #5 to B, deliver ONLY ACK #5
+    //    -> DM #3 and DM #5 MUST be ack_state == 2 while missing DM #4 MUST stay ack_state == 1!
+    let t3 = sa.now.get() + 200;
+    sa.now.set(t3);
+    assert!(a.send_dm_to(b_id, "gap-3", t3));
+    let dm3 = drain_frame(&mut a, &sa, FrameType::DmData, "dm3 tx");
+    let t4 = sa.now.get() + 100;
+    sa.now.set(t4);
+    assert!(a.send_dm_to(b_id, "gap-4-lost", t4));
+    let _dm4_lost = drain_frame(&mut a, &sa, FrameType::DmData, "dm4 tx");
+    let t5 = sa.now.get() + 100;
+    sa.now.set(t5);
+    assert!(a.send_dm_to(b_id, "gap-5", t5));
+    let dm5 = drain_frame(&mut a, &sa, FrameType::DmData, "dm5 tx");
+
+    sb.now.set(sb.now.get() + 50);
+    rf_rx(&mut b, &sb, &dm3);
+    let _dropped_ack3 = drain_frame(&mut b, &sb, FrameType::AckReceipt, "ack3 tx");
+
+    sb.now.set(sb.now.get() + 50);
+    rf_rx(&mut b, &sb, &dm5);
+    let ack5 = drain_frame(&mut b, &sb, FrameType::AckReceipt, "ack5 tx");
+
+    sa.out.borrow_mut().clear();
+    sa.now.set(sa.now.get() + 50);
+    rf_rx(&mut a, &sa, &ack5);
+    assert_eq!(a.chat_log[2].ack_state, 2, "SACKed DM #3 must be delivered");
+    assert_eq!(
+        a.chat_log[3].ack_state, 1,
+        "missing DM #4 MUST remain ack_state == 1 (SENT)"
+    );
+    assert_eq!(
+        a.chat_log[4].ack_state, 2,
+        "primary DM #5 must be delivered"
+    );
+    let out2 = sa.out.borrow().clone();
+    assert!(
+        out2.contains("[KESTREL ACK_RX]") && out2.contains("cleared=2"),
+        "ACK_RX console line must report cleared=2 for gap burst; got: {out2}"
+    );
+}

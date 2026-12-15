@@ -225,6 +225,20 @@ mod tests {
         assert_eq!(w.sack_bitmap_16(2, 1), 0); // first frame in epoch 2 -> 0
         assert!(w.commit(2, 2));
         assert_eq!(w.sack_bitmap_16(2, 2), 0x0001); // only epoch 2 seq 1
+
+        // Non-vacuous same-epoch guard (kills mutant S1 deleting `self.max_epoch != acked_epoch`):
+        // Commit (1, 1..=10), then advance to (2, 1..=8), and query stale epoch `(1, 9)` where
+        // `acked_seq > 1` AND `acked_seq - 1 <= max_seq` (without the epoch check this would
+        // erroneously read epoch 2's bits as `0x00FF` instead of `0`).
+        let mut w_ep = ReplayWindow::new();
+        for s in 1..=10 {
+            assert!(w_ep.commit(1, s));
+        }
+        for s in 1..=8 {
+            assert!(w_ep.commit(2, s));
+        }
+        assert_eq!(w_ep.sack_bitmap_16(1, 9), 0);
+        assert_eq!(w_ep.sack_bitmap_16(2, 8), 0x007F);
     }
 
     #[test]

@@ -246,16 +246,26 @@ def verify_04(data: dict) -> int:
     check(cbor_decode(d3)[1] == "Post-DH-ratchet DM", "dm3 decrypt")
     passed += 1
 
-    # ACK_RECEIPT verification (zero-SACK + non-zero SACK) & tamper rejection
+    # ACK_RECEIPT verification (zero-SACK + high-byte SACK cross-checked via ReplayWindow) & tamper rejection
     ack = sb.build_ack_receipt(1, 1, 1, 3, 0, 2, 2)
     check(ack.hex() == ik["expected_ack_receipt_hex"], "ack bytes")
     _, ep, sq, st, hops, sack = sa.verify_ack_receipt(ack)
     check(sq == ik["expected_ack_acked_seq"] and (ep, st, hops, sack) == (1, 0, 2, 0), "ack fields")
-    ack_sack = sb.build_ack_receipt(1, 2, 1, 3, 0, 2, 2, sack_bitmap=ik["expected_ack_sack_bitmap"])
+    sack_rw = ReplayWindow()
+    for committed_seq in ik["expected_ack_sack_committed_seqs"]:
+        check(sack_rw.commit(1, committed_seq), "ack sack rw commit")
+    sack_acked_seq = ik["expected_ack_sack_acked_seq"]
+    computed_sack = sack_rw.sack_bitmap_16(1, sack_acked_seq)
+    check(computed_sack == ik["expected_ack_sack_bitmap"], "ack sack ReplayWindow bitmap")
+    # Also verify Python ReplayWindow enforces same-epoch guard (non-vacuous S1 check)
+    for ep2_seq in range(1, 9):
+        check(sack_rw.commit(2, ep2_seq), "ack sack ep2 commit")
+    check(sack_rw.sack_bitmap_16(1, 9) == 0, "ack sack stale epoch must return 0")
+    ack_sack = sb.build_ack_receipt(1, 2, 1, sack_acked_seq, 0, 2, 2, sack_bitmap=computed_sack)
     check(ack_sack.hex() == ik["expected_ack_sack_receipt_hex"], "ack sack bytes")
     _, ep_s, sq_s, st_s, hops_s, sack_s = sa.verify_ack_receipt(ack_sack)
     check(
-        sq_s == ik["expected_ack_acked_seq"]
+        sq_s == sack_acked_seq
         and (ep_s, st_s, hops_s, sack_s) == (1, 0, 2, ik["expected_ack_sack_bitmap"]),
         "ack sack fields",
     )

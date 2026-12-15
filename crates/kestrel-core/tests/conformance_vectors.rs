@@ -429,8 +429,20 @@ fn vec_04_noise_ik_and_ratchet() {
     assert_eq!(v_ack.sack_bitmap, 0);
 
     let expected_sack = u16::try_from(ik["expected_ack_sack_bitmap"].as_u64().unwrap()).unwrap();
+    let sack_acked_seq =
+        u32::try_from(ik["expected_ack_sack_acked_seq"].as_u64().unwrap()).unwrap();
+    let mut sack_rw = ReplayWindow::new();
+    for v in ik["expected_ack_sack_committed_seqs"].as_array().unwrap() {
+        let s = u32::try_from(v.as_u64().unwrap()).unwrap();
+        assert!(sack_rw.commit(1, s));
+    }
+    let computed_sack = sack_rw.sack_bitmap_16(1, sack_acked_seq);
+    assert_eq!(
+        computed_sack, expected_sack,
+        "Rust ReplayWindow::sack_bitmap_16 must match Python reference bitmap (0x8003)"
+    );
     let ack_sack_len = sb
-        .build_ack_receipt_with_sack(1, 2, 1, 3, 0, 2, 2, expected_sack, &mut ack)
+        .build_ack_receipt_with_sack(1, 2, 1, sack_acked_seq, 0, 2, 2, computed_sack, &mut ack)
         .unwrap();
     assert_eq!(ack_sack_len, ack_len, "SACK must add zero wire bytes");
     assert_eq!(
@@ -438,16 +450,15 @@ fn vec_04_noise_ik_and_ratchet() {
         ik["expected_ack_sack_receipt_hex"].as_str().unwrap()
     );
     let v_ack_sack = sa.verify_ack_receipt(&ack[..ack_sack_len]).unwrap();
-    assert_eq!(
-        u64::from(v_ack_sack.acked_seq),
-        ik["expected_ack_acked_seq"].as_u64().unwrap()
-    );
+    assert_eq!(v_ack_sack.acked_seq, sack_acked_seq);
     assert_eq!(v_ack_sack.sack_bitmap, expected_sack);
-    assert!(v_ack_sack.acknowledges(1, 3));
-    assert!(v_ack_sack.acknowledges(1, 2));
+    assert!(v_ack_sack.acknowledges(1, 17));
+    assert!(v_ack_sack.acknowledges(1, 16));
+    assert!(v_ack_sack.acknowledges(1, 15));
+    assert!(!v_ack_sack.acknowledges(1, 14));
     assert!(v_ack_sack.acknowledges(1, 1));
-    assert!(!v_ack_sack.acknowledges(1, 4));
-    assert!(!v_ack_sack.acknowledges(2, 3));
+    assert!(!v_ack_sack.acknowledges(1, 18));
+    assert!(!v_ack_sack.acknowledges(2, 17));
 
     // Noise_IKpsk2 byte-exact check
     let ikp = &data["noise_ikpsk2"];

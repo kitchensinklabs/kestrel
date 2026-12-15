@@ -373,14 +373,58 @@ function handleParsedSerial(parsed) {
         state.radio.tx_max_drive_dbm = Number(kv.max_drive);
       }
       renderAll();
+    } else if (tag === "DM_TX") {
+      // Attach emitted `(epoch, seq)` to the most recent untracked outbound DM to this peer
+      // so SACK ACK_RX lines can mark exact acknowledged sequences (preserving missing gaps).
+      const p4 = (kv.to || "").slice(0, 4).toUpperCase();
+      const dmEpoch = kv.epoch !== undefined ? Number(kv.epoch) : NaN;
+      const dmSeq = kv.seq !== undefined ? Number(kv.seq) : NaN;
+      if (Number.isFinite(dmSeq) && dmSeq > 0) {
+        for (let i = state.messages.length - 1; i >= 0; i--) {
+          const m = state.messages[i];
+          if (m.ack === 1 && m.dmSeq === undefined && (!p4 || m.from.toUpperCase().startsWith(p4))) {
+            m.dmEpoch = Number.isFinite(dmEpoch) ? dmEpoch : 0;
+            m.dmSeq = dmSeq;
+            break;
+          }
+        }
+      }
     } else if (tag === "ACK_RX") {
-      // Mark latest outbound DM message to that peer as verified ACK
+      // Mark outbound DM message(s) to that peer as verified ACK (supports 16-bit SACK).
       const p4 = (kv.from || "").slice(0, 4).toUpperCase();
-      for (let i = state.messages.length - 1; i >= 0; i--) {
-        const m = state.messages[i];
-        if (m.ack === 1 && m.from.toUpperCase().startsWith(p4)) {
-          m.ack = 2;
-          break;
+      const ackEpoch = kv.ack_epoch !== undefined ? Number(kv.ack_epoch) : NaN;
+      const ackSeq = kv.ack_seq !== undefined ? Number(kv.ack_seq) : NaN;
+      const sack = kv.sack !== undefined ? parseInt(String(kv.sack), 16) : 0;
+      let markedBySeq = false;
+      if (Number.isFinite(ackSeq) && ackSeq > 0) {
+        for (let i = state.messages.length - 1; i >= 0; i--) {
+          const m = state.messages[i];
+          if (m.ack !== 1 || (p4 && !m.from.toUpperCase().startsWith(p4))) continue;
+          if (m.dmSeq === undefined) continue;
+          if (Number.isFinite(ackEpoch) && m.dmEpoch && m.dmEpoch !== ackEpoch) continue;
+          const isPrimary = m.dmSeq === ackSeq;
+          const delta = ackSeq - m.dmSeq;
+          const isSacked =
+            Number.isFinite(sack) &&
+            sack !== 0 &&
+            delta >= 1 &&
+            delta <= 16 &&
+            ((sack >> (delta - 1)) & 1) !== 0;
+          if (isPrimary || isSacked) {
+            m.ack = 2;
+            markedBySeq = true;
+          }
+        }
+      }
+      if (!markedBySeq) {
+        // Prod/legacy fallback: mark up to `cleared` (default 1 when omitted) pending DMs.
+        let remaining = kv.cleared !== undefined ? Math.max(0, Number(kv.cleared) || 0) : 1;
+        for (let i = state.messages.length - 1; i >= 0 && remaining > 0; i--) {
+          const m = state.messages[i];
+          if (m.ack === 1 && (!p4 || m.from.toUpperCase().startsWith(p4))) {
+            m.ack = 2;
+            remaining--;
+          }
         }
       }
       renderChat();

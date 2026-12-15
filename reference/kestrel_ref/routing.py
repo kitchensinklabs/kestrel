@@ -69,6 +69,26 @@ class ReplayWindow:
         self.bitmap |= 1 << diff
         return True
 
+    def sack_bitmap_16(self, acked_epoch: int, acked_seq: int) -> int:
+        """RFC-0003 §4 16-bit same-epoch SACK bitmap anchored below `(acked_epoch, acked_seq)`."""
+        if (
+            self.max_epoch == 0
+            or acked_epoch <= 0
+            or self.max_epoch != acked_epoch
+            or acked_seq <= 1
+        ):
+            return 0
+        out = 0
+        for i in range(16):
+            offset = i + 1
+            if acked_seq > offset:
+                target_seq = acked_seq - offset
+                if target_seq <= self.max_seq:
+                    diff = self.max_seq - target_seq
+                    if diff < 64 and ((self.bitmap >> diff) & 1) != 0:
+                        out |= 1 << i
+        return out
+
 
 @dataclass
 class RelaySeenEntry:

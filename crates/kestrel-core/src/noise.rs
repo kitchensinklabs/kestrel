@@ -1620,3 +1620,63 @@ impl DmSession {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_ack(acked_epoch: u16, acked_seq: u32, sack_bitmap: u16) -> VerifiedAck {
+        VerifiedAck {
+            header: FrameHeader {
+                hop_limit: 0,
+                transit_flags: 0,
+                next_hop: 0,
+                relay_id: 0,
+                frame_type: FrameType::AckReceipt,
+                hop_start: 0,
+                want_ack: false,
+                ok_to_bridge: false,
+                is_broadcast: false,
+                qos_class: 3,
+                src_id: [0x11u8; 8],
+                dst_tag: [0x22u8; 4],
+                epoch: 1,
+                seq: 1,
+            },
+            acked_epoch,
+            acked_seq,
+            status_code: 0,
+            hops_observed: 0,
+            sack_bitmap,
+        }
+    }
+
+    #[test]
+    fn verified_ack_acknowledges_boundaries_delta_16_17_and_epoch() {
+        // High-byte + low-byte bitmap `0x8003` at (epoch=2, acked_seq=17):
+        // bit 0 => seq 16 (delta=1), bit 1 => seq 15 (delta=2), bit 15 => seq 1 (delta=16).
+        let ack = dummy_ack(2, 17, 0x8003);
+        assert!(ack.acknowledges(2, 17)); // primary
+        assert!(ack.acknowledges(2, 16)); // delta = 1 (bit 0)
+        assert!(ack.acknowledges(2, 15)); // delta = 2 (bit 1)
+        assert!(!ack.acknowledges(2, 14)); // delta = 3 (bit 2 = 0)
+        assert!(!ack.acknowledges(2, 2)); // delta = 15 (bit 14 = 0)
+        assert!(ack.acknowledges(2, 1)); // delta = 16 (bit 15 = 1)
+        assert!(!ack.acknowledges(2, 0)); // seq == 0 never matched
+        assert!(!ack.acknowledges(2, 18)); // above acked_seq never matched
+        assert!(!ack.acknowledges(1, 17)); // cross-epoch primary never matched
+        assert!(!ack.acknowledges(1, 16)); // cross-epoch SACK never matched
+        assert!(!ack.acknowledges(0, 17)); // epoch == 0 never matched
+
+        // Exact delta = 16 vs delta = 17 boundary with full 0xFFFF bitmap at acked_seq = 25:
+        let full = dummy_ack(2, 25, 0xFFFF);
+        assert!(full.acknowledges(2, 25)); // primary
+        assert!(full.acknowledges(2, 9)); // delta = 16 -> bit 15 -> true
+        assert!(!full.acknowledges(2, 8)); // delta = 17 -> outside 16-bit window -> false
+
+        // Underflow guard: acked_seq == 1 with 0xFFFF never matches seq 0 or anything else.
+        let first = dummy_ack(2, 1, 0xFFFF);
+        assert!(first.acknowledges(2, 1));
+        assert!(!first.acknowledges(2, 0));
+    }
+}

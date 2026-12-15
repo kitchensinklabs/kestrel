@@ -229,6 +229,9 @@ pub struct RxReport {
     /// from an allow-listed, non-revoked member could not be decrypted because its sender chain
     /// is missing or out of sync (`KC-98`, `KA-10`), while still relaying as `OpaqueTransit` (`KA-03`).
     pub group_key_sync_needed: Option<(usize, [u8; 8])>,
+    /// Number of pending `ReliableDmQueue` entries cleared by a verified `ACK_RECEIPT`
+    /// (primary plus same-epoch 16-bit SACK matches; `0` for non-ACK events or already-cleared DMs).
+    pub ack_cleared_count: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -428,6 +431,8 @@ pub struct KestrelNode<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const 
     lora_tx_enabled: bool,
     last_promoted_peer: Option<[u8; 8]>,
     security_counters: SecurityCounters,
+    #[cfg(test)]
+    ack_route_effect_calls: u32,
 }
 
 impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
@@ -503,6 +508,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             lora_tx_enabled: true,
             last_promoted_peer: None,
             security_counters: SecurityCounters::default(),
+            #[cfg(test)]
+            ack_route_effect_calls: 0,
         }
     }
 }
@@ -3284,6 +3291,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 relay_window: None,
                 bridge_uplink_allowed: false,
                 group_key_sync_needed: None,
+                ack_cleared_count: 0,
             };
         };
 
@@ -3295,6 +3303,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 relay_window: None,
                 bridge_uplink_allowed: false,
                 group_key_sync_needed: None,
+                ack_cleared_count: 0,
             };
         }
 
@@ -3307,6 +3316,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         let addressed_to_us = !hdr.is_broadcast && hdr.dst_tag == our_tag;
 
         let mut ack_len = 0usize;
+        let mut ack_cleared_count = 0u8;
         let mut suppress_new_beacon_relay = false;
         let mut group_key_sync_needed: Option<(usize, [u8; 8])> = None;
         let event = match hdr.frame_type {
@@ -3905,12 +3915,17 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                             // (RFC-0003 §4, RFC-0004 §2.4): primary `(acked_epoch, acked_seq)` plus
                             // same-epoch 16-bit `sack_bitmap`. Route confirmation/learning below
                             // stays strictly once per verified ACK frame (never once per SACKed DM).
-                            let _ = self.reliable_dm.acknowledge_with_sack(
+                            ack_cleared_count = self.reliable_dm.acknowledge_with_sack(
                                 hdr.src_id,
                                 v_ack.acked_epoch,
                                 v_ack.acked_seq,
                                 v_ack.sack_bitmap,
                             );
+                            #[cfg(test)]
+                            {
+                                self.ack_route_effect_calls =
+                                    self.ack_route_effect_calls.saturating_add(1);
+                            }
                             self.next_hops.record_success(hdr.src_id, now_ms);
                             // RFC-0004 §2.3 #1 (`KA-36`): Learn `relay_id` ONLY when it is neither
                             // the ACK sender's own handle nor ours, AND uniquely matches a fresh
@@ -4301,6 +4316,130 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             relay_window,
             bridge_uplink_allowed,
             group_key_sync_needed,
+            ack_cleared_count,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kestrel_core::crypto::blake2s_256;
+    use kestrel_core::noise::NoiseHandshake;
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn condition_c_sack_clearing_four_dms_runs_route_effects_strictly_once() {
+        let alice_ident =
+            NodeIdentity::from_seeds(blake2s_256(b"condc-u-a-ed"), blake2s_256(b"condc-u-a-x"))
+                .unwrap_or_else(|_| unreachable!());
+        let bob_ident =
+            NodeIdentity::from_seeds(blake2s_256(b"condc-u-b-ed"), blake2s_256(b"condc-u-b-x"))
+                .unwrap_or_else(|_| unreachable!());
+        let alice_node_id = *alice_ident.node_id();
+        let bob_node_id = *bob_ident.node_id();
+        let ea = blake2s_256(b"condc-u-ea");
+        let eb = blake2s_256(b"condc-u-eb");
+        let mut ha = NoiseHandshake::new(
+            &alice_ident,
+            bob_node_id,
+            *bob_ident.ed_pub(),
+            *bob_ident.x_pub(),
+            true,
+            ea,
+            None,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        let mut hb = NoiseHandshake::new(
+            &bob_ident,
+            alice_node_id,
+            *alice_ident.ed_pub(),
+            *alice_ident.x_pub(),
+            false,
+            eb,
+            None,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        let mut m1 = [0u8; 255];
+        let mut m2 = [0u8; 255];
+        let mut pt = [0u8; 64];
+        let m1_len = ha
+            .write_msg1(b"", &mut m1)
+            .unwrap_or_else(|_| unreachable!());
+        let _ = hb
+            .read_msg1(m1.get(..m1_len).unwrap_or(&[]), &mut pt)
+            .unwrap_or_else(|_| unreachable!());
+        let (m2_len, sb) = hb
+            .write_msg2(b"", &mut m2)
+            .unwrap_or_else(|_| unreachable!());
+        let (_, sa) = ha
+            .read_msg2(m2.get(..m2_len).unwrap_or(&[]), &mut pt)
+            .unwrap_or_else(|_| unreachable!());
+
+        let mut a = KestrelNode::<8, 4, 2>::new(alice_ident, NodeRole::Client, 1, 1000)
+            .unwrap_or_else(|_| unreachable!());
+        let mut b = KestrelNode::<8, 4, 2>::new(bob_ident, NodeRole::Client, 1, 1000)
+            .unwrap_or_else(|_| unreachable!());
+        let _ = a.install_dm_session_at(bob_node_id, sa, 1_000);
+        let _ = b.install_dm_session_at(alice_node_id, sb, 1_000);
+
+        let mut frame = [0u8; LORA_MAX_FRAME_LEN];
+        let mut ack_buf = [0u8; LORA_MAX_FRAME_LEN];
+        let mut rly_buf = [0u8; LORA_MAX_FRAME_LEN];
+        let mut pt_buf = [0u8; LORA_MAX_FRAME_LEN];
+        let mut last_ack = [0u8; LORA_MAX_FRAME_LEN];
+        let mut last_ack_len = 0usize;
+        let payload = [0xA1u8, 0x00, 0x01];
+
+        for i in 1..=4u64 {
+            let now = 2_000 + i * 100;
+            let n = a
+                .send_dm_directed(
+                    bob_node_id,
+                    &payload,
+                    2,
+                    true,
+                    false,
+                    None,
+                    now,
+                    false,
+                    &mut frame,
+                )
+                .unwrap_or_else(|_| unreachable!());
+            let rep = b.on_rx_frame(
+                frame.get(..n).unwrap_or(&[]),
+                5.0,
+                now + 10,
+                &mut pt_buf,
+                &mut ack_buf,
+                &mut rly_buf,
+            );
+            if i == 4 {
+                last_ack_len = rep.ack_len;
+                if let (Some(src), Some(dst)) = (
+                    ack_buf.get(..last_ack_len),
+                    last_ack.get_mut(..last_ack_len),
+                ) {
+                    dst.copy_from_slice(src);
+                }
+            }
+        }
+        assert_eq!(a.pending_reliable_dm_count(), 4);
+        assert_eq!(a.ack_route_effect_calls, 0);
+
+        let rep = a.on_rx_frame(
+            last_ack.get(..last_ack_len).unwrap_or(&[]),
+            5.0,
+            3_000,
+            &mut pt_buf,
+            &mut ack_buf,
+            &mut rly_buf,
+        );
+        assert_eq!(rep.ack_cleared_count, 4);
+        assert_eq!(a.pending_reliable_dm_count(), 0);
+        assert_eq!(
+            a.ack_route_effect_calls, 1,
+            "Condition C: 1 ACK clearing 4 DMs must run route effects strictly once (+1, not +4)"
+        );
     }
 }
