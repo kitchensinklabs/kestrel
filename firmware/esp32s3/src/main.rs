@@ -936,7 +936,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
 
         let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info, !app.is_fault_mode());
         let app_fut = async {
-            let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
+            let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
             let mut btn_down_since: Option<Instant> = None;
             let mut page: u8 = 0;
             loop {
@@ -944,6 +944,12 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     match evt {
                         BleLinkEvent::Connected(slot, info, rssi) => {
                             app.set_ble_peer_connected(slot, info, rssi);
+                        }
+                        BleLinkEvent::ConnectedDeferred(slot, info, rssi) => {
+                            app.set_ble_peer_connected_deferred(slot, info, rssi);
+                        }
+                        BleLinkEvent::Subscribed(slot) => {
+                            app.set_ble_slot_subscribed(slot);
                         }
                         BleLinkEvent::Disconnected(slot) => {
                             app.set_ble_peer_disconnected(slot);
@@ -965,7 +971,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     let mut pkt = BleFramePkt {
                         slot: origin.unwrap_or(ble_piconet::BLE_SLOT_ALL),
                         target_slot: target.unwrap_or(ble_piconet::BLE_SLOT_ALL),
-                        buf: [0u8; LORA_MAX_FRAME_LEN],
+                        buf: [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN],
                         len,
                         rssi: 0,
                     };
@@ -1157,12 +1163,18 @@ async fn kestrel_main(hw: BoardPeripherals) {
 
         let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info, !app.is_fault_mode());
         let app_fut = async {
-            let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
+            let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
             loop {
                 while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
                     match evt {
                         BleLinkEvent::Connected(slot, info, rssi) => {
                             app.set_ble_peer_connected(slot, info, rssi);
+                        }
+                        BleLinkEvent::ConnectedDeferred(slot, info, rssi) => {
+                            app.set_ble_peer_connected_deferred(slot, info, rssi);
+                        }
+                        BleLinkEvent::Subscribed(slot) => {
+                            app.set_ble_slot_subscribed(slot);
                         }
                         BleLinkEvent::Disconnected(slot) => {
                             app.set_ble_peer_disconnected(slot);
@@ -1180,7 +1192,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     let mut pkt = BleFramePkt {
                         slot: origin.unwrap_or(ble_piconet::BLE_SLOT_ALL),
                         target_slot: target.unwrap_or(ble_piconet::BLE_SLOT_ALL),
-                        buf: [0u8; LORA_MAX_FRAME_LEN],
+                        buf: [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN],
                         len,
                         rssi: 0,
                     };
@@ -1490,7 +1502,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
 
         let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info, !app.is_fault_mode());
         let app_fut = async {
-            let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
+            let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
             let mut btn_down_since: Option<Instant> = None;
             let mut page: u8 = 0;
             loop {
@@ -1498,6 +1510,12 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     match evt {
                         BleLinkEvent::Connected(slot, info, rssi) => {
                             app.set_ble_peer_connected(slot, info, rssi);
+                        }
+                        BleLinkEvent::ConnectedDeferred(slot, info, rssi) => {
+                            app.set_ble_peer_connected_deferred(slot, info, rssi);
+                        }
+                        BleLinkEvent::Subscribed(slot) => {
+                            app.set_ble_slot_subscribed(slot);
                         }
                         BleLinkEvent::Disconnected(slot) => {
                             app.set_ble_peer_disconnected(slot);
@@ -1515,7 +1533,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     let mut pkt = BleFramePkt {
                         slot: origin.unwrap_or(ble_piconet::BLE_SLOT_ALL),
                         target_slot: target.unwrap_or(ble_piconet::BLE_SLOT_ALL),
-                        buf: [0u8; LORA_MAX_FRAME_LEN],
+                        buf: [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN],
                         len,
                         rssi: 0,
                     };
@@ -1680,7 +1698,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
 
         let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info, !app.is_fault_mode());
         let app_fut = async {
-            let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
+            let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
             let mut boot_down_since: Option<Instant> = None;
             let mut page: u8 = 0;
             loop {
@@ -1688,6 +1706,12 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     match evt {
                         BleLinkEvent::Connected(slot, info, rssi) => {
                             app.set_ble_peer_connected(slot, info, rssi);
+                        }
+                        BleLinkEvent::ConnectedDeferred(slot, info, rssi) => {
+                            app.set_ble_peer_connected_deferred(slot, info, rssi);
+                        }
+                        BleLinkEvent::Subscribed(slot) => {
+                            app.set_ble_slot_subscribed(slot);
                         }
                         BleLinkEvent::Disconnected(slot) => {
                             app.set_ble_peer_disconnected(slot);
@@ -1705,7 +1729,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     let mut pkt = BleFramePkt {
                         slot: origin.unwrap_or(ble_piconet::BLE_SLOT_ALL),
                         target_slot: target.unwrap_or(ble_piconet::BLE_SLOT_ALL),
-                        buf: [0u8; LORA_MAX_FRAME_LEN],
+                        buf: [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN],
                         len,
                         rssi: 0,
                     };
@@ -1849,7 +1873,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
 
         let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info, !app.is_fault_mode());
         let app_fut = async {
-            let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
+            let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
             let mut btn_down_since: Option<Instant> = None;
             let mut page: u8 = 0;
             let mut nmea = gps::NmeaParser::new();
@@ -1862,6 +1886,12 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     match evt {
                         BleLinkEvent::Connected(slot, info, rssi) => {
                             app.set_ble_peer_connected(slot, info, rssi);
+                        }
+                        BleLinkEvent::ConnectedDeferred(slot, info, rssi) => {
+                            app.set_ble_peer_connected_deferred(slot, info, rssi);
+                        }
+                        BleLinkEvent::Subscribed(slot) => {
+                            app.set_ble_slot_subscribed(slot);
                         }
                         BleLinkEvent::Disconnected(slot) => {
                             app.set_ble_peer_disconnected(slot);
@@ -1879,7 +1909,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     let mut pkt = BleFramePkt {
                         slot: origin.unwrap_or(ble_piconet::BLE_SLOT_ALL),
                         target_slot: target.unwrap_or(ble_piconet::BLE_SLOT_ALL),
-                        buf: [0u8; LORA_MAX_FRAME_LEN],
+                        buf: [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN],
                         len,
                         rssi: 0,
                     };
@@ -2314,7 +2344,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info, !app.is_fault_mode());
         let app_fut = async {
             use core::sync::atomic::Ordering;
-            let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
+            let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
             let mut btn_down_since: Option<Instant> = None;
             let mut page: u8 = 0;
             let mut last_led_update = Instant::now();
@@ -2328,6 +2358,12 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     match evt {
                         BleLinkEvent::Connected(slot, info, rssi) => {
                             app.set_ble_peer_connected(slot, info, rssi);
+                        }
+                        BleLinkEvent::ConnectedDeferred(slot, info, rssi) => {
+                            app.set_ble_peer_connected_deferred(slot, info, rssi);
+                        }
+                        BleLinkEvent::Subscribed(slot) => {
+                            app.set_ble_slot_subscribed(slot);
                         }
                         BleLinkEvent::Disconnected(slot) => {
                             app.set_ble_peer_disconnected(slot);
@@ -2358,7 +2394,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     let mut pkt = BleFramePkt {
                         slot: origin.unwrap_or(ble_piconet::BLE_SLOT_ALL),
                         target_slot: target.unwrap_or(ble_piconet::BLE_SLOT_ALL),
-                        buf: [0u8; LORA_MAX_FRAME_LEN],
+                        buf: [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN],
                         len,
                         rssi: 0,
                     };

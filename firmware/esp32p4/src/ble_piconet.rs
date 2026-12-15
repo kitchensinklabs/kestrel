@@ -15,9 +15,9 @@ use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use kestrel_core::piconet::{
-    BleChannel, BleChunkFramer, BleChunkReassembler, BleLinkAuthMsg, PiconetInfoRecord,
-    BLE_PICONET_INFO_UUID, BLE_PICONET_RX_UUID, BLE_PICONET_SERVICE_UUID, BLE_PICONET_TX_UUID,
-    PICONET_INFO_LEN,
+    is_ble_auth_frame, BleChannel, BleChunkFramer, BleChunkReassembler, BleLinkAuthMsg,
+    PiconetInfoRecord, BLE_AUTH_MAX_FRAME_LEN, BLE_PICONET_INFO_UUID, BLE_PICONET_RX_UUID,
+    BLE_PICONET_SERVICE_UUID, BLE_PICONET_TX_UUID, PICONET_INFO_LEN,
 };
 use kestrel_core::wire::LORA_MAX_FRAME_LEN;
 use trouble_host::prelude::*;
@@ -47,8 +47,8 @@ embassy_time_driver::time_driver_impl!(static P4_TIME_DRIVER: P4TimeDriver = P4T
 /// Complete Kestrel wire frame passed between the BLE GATT task and `BenchApp`.
 #[derive(Clone, Copy)]
 pub struct BleFramePkt {
-    /// Raw RFC-0002 Kestrel wire frame bytes.
-    pub buf: [u8; LORA_MAX_FRAME_LEN],
+    /// Raw RFC-0002 Kestrel wire frame, `KSLA` link-auth, or `KSLF` authenticated envelope bytes.
+    pub buf: [u8; BLE_AUTH_MAX_FRAME_LEN],
     /// Valid byte length in `buf`.
     pub len: usize,
     /// Link RSSI in dBm.
@@ -57,6 +57,7 @@ pub struct BleFramePkt {
 
 /// BLE piconet connection lifecycle event delivered to `BenchApp` (and UART0 logger).
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 pub enum BleLinkEvent {
     /// Driver entered scanning state.
     Scanning,
@@ -309,12 +310,20 @@ pub async fn run_ble_piconet_central(
                             {
                                 if let Some(src) = rx_frame.get(..done.len) {
                                     let is_auth = BleLinkAuthMsg::is_link_auth(src);
+                                    let is_kslf = is_ble_auth_frame(src);
                                     let chan_ok = (done.chan == BleChannel::KestrelWire
-                                        && !is_auth)
-                                        || (done.chan == BleChannel::LinkAuth && is_auth);
-                                    if chan_ok && done.len <= LORA_MAX_FRAME_LEN {
+                                        && !is_auth
+                                        && !is_kslf
+                                        && done.len <= LORA_MAX_FRAME_LEN)
+                                        || (done.chan == BleChannel::LinkAuth
+                                            && is_auth
+                                            && done.len <= BLE_AUTH_MAX_FRAME_LEN)
+                                        || (done.chan == BleChannel::AuthWire
+                                            && is_kslf
+                                            && done.len <= BLE_AUTH_MAX_FRAME_LEN);
+                                    if chan_ok {
                                         let mut pkt = BleFramePkt {
-                                            buf: [0u8; LORA_MAX_FRAME_LEN],
+                                            buf: [0u8; BLE_AUTH_MAX_FRAME_LEN],
                                             len: done.len,
                                             rssi: i16::from(adv_rssi),
                                         };
@@ -333,6 +342,8 @@ pub async fn run_ble_piconet_central(
                             if let Some(frame_slice) = tx_pkt.buf.get(..tx_pkt.len) {
                                 let chan = if BleLinkAuthMsg::is_link_auth(frame_slice) {
                                     BleChannel::LinkAuth
+                                } else if is_ble_auth_frame(frame_slice) {
+                                    BleChannel::AuthWire
                                 } else {
                                     BleChannel::KestrelWire
                                 };

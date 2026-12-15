@@ -449,7 +449,7 @@ fn print_usage() {
          Usage:\n  \
            kestrel-cli web [--host 127.0.0.1] [--port 8765]\n  \
            kestrel-cli ports\n  \
-           kestrel-cli --port <serial_dev> [--key <path>] [--yes] <pair | status | chat | cmd <args...> | ota-check <pub_hex_64> <board_id> <min_sec_ver> <manifest>>\n  \
+           kestrel-cli --port <serial_dev> [--key <path>] [--yes] <pair | status | chat | cmd <args...> | ble-bridge [on|off|status] | ble-bridge-allow [list|add <16hex>|del <16hex>|clear] | ble-uplink [on <16hex>|off|status] | mesh [auto|<8hex>|status] | ota-check <pub_hex_64> <board_id> <min_sec_ver> <manifest>>\n  \
            kestrel-cli bridge <port_a> <port_b> [duration_secs]\n  \
            kestrel-cli monitor [--duration <secs>] <port1> [port2 ...]\n  \
            kestrel-cli ota-keygen <seed_out_path>\n  \
@@ -1168,6 +1168,7 @@ fn run_web_server(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut port: Option<String> = None;
@@ -1267,6 +1268,38 @@ fn run() -> Result<(), String> {
     let remote_cmd = match subcmd {
         "pair" | "status" => "status".to_string(),
         "cmd" => args.get(idx + 1..).map(|s| s.join(" ")).unwrap_or_default(),
+        "ble-bridge" => {
+            let rest = args.get(idx + 1..).map(|s| s.join(" ")).unwrap_or_default();
+            if rest.is_empty() {
+                "ble_bridge status".to_string()
+            } else {
+                format!("ble_bridge {rest}")
+            }
+        }
+        "ble-bridge-allow" => {
+            let rest = args.get(idx + 1..).map(|s| s.join(" ")).unwrap_or_default();
+            if rest.is_empty() {
+                "ble_bridge_allow list".to_string()
+            } else {
+                format!("ble_bridge_allow {rest}")
+            }
+        }
+        "ble-uplink" => {
+            let rest = args.get(idx + 1..).map(|s| s.join(" ")).unwrap_or_default();
+            if rest.is_empty() {
+                "ble_uplink status".to_string()
+            } else {
+                format!("ble_uplink {rest}")
+            }
+        }
+        "mesh" => {
+            let rest = args.get(idx + 1..).map(|s| s.join(" ")).unwrap_or_default();
+            if rest.is_empty() {
+                "mesh status".to_string()
+            } else {
+                format!("mesh {rest}")
+            }
+        }
         "ota-check" => build_ota_check_cmd(args.get(idx + 1..).unwrap_or(&[]))?,
         other => return Err(format!("unknown subcommand: {other}")),
     };

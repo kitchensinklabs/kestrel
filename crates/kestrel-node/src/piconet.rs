@@ -10,38 +10,104 @@ use kestrel_core::gateway::{
     MAX_GW_POLICY_BLOB_BYTES,
 };
 use kestrel_core::piconet::{
-    BleChunkReassembler, BleFrameError, PiconetInfoRecord, ReassembledFrame, MAX_PICONET_PEERS,
+    open_ble_auth_frame, seal_ble_auth_frame, BleAuthFrameMeta, BleChunkReassembler, BleFrameError,
+    BleLinkHello, BleLinkSessionKeys, PiconetInfoRecord, ReassembledFrame, MAX_PICONET_PEERS,
     ROLE_FLAG_GATEWAY,
 };
 use kestrel_hal::{SecureStorage, StorageError, TransportKind};
+use zeroize::Zeroize;
 
 /// Stale threshold for considering a connected BLE piconet peer active (`30 s`).
 pub const PICONET_PEER_ACTIVE_TTL_MS: u64 = 30_000;
 
+/// Interval between `KSLA` v2 `Init` resends while awaiting `Resp` (`1 s`).
+pub const BLE_AUTH_RESEND_MS: u64 = 1_000;
+
+/// Maximum `KSLA` v2 `Init` transmission attempts per connection.
+pub const BLE_AUTH_MAX_ATTEMPTS: u8 = 5;
+
+/// Unverified BLE slot authentication timeout after CCCD subscribe (`10 s`).
+pub const BLE_AUTH_TIMEOUT_MS: u64 = 10_000;
+
+/// Maximum inbound `KSLA` v2 auth frames accepted per slot in a 5-second window (CPU DoS guard).
+pub const BLE_AUTH_RX_MAX_PER_5S: u8 = 8;
+
+/// TTL for remembering a handheld `NodeId` vouched behind a verified radio-less hub (`60 s`).
+pub const HUB_VOUCHED_HANDHELD_TTL_MS: u64 = 60_000;
+
+enum BleSlotAuthState {
+    Idle,
+    InitSent {
+        local_init: BleLinkHello,
+        local_eph_priv: [u8; 32],
+        last_sent_ms: u64,
+        attempts: u8,
+    },
+    RespSent {
+        peer_init: BleLinkHello,
+        local_resp: BleLinkHello,
+        local_eph_priv: [u8; 32],
+    },
+    Verified {
+        keys: BleLinkSessionKeys,
+        tx_seq: u32,
+        last_rx_seq: u32,
+    },
+    TimedOut,
+}
+
+impl BleSlotAuthState {
+    fn clear_and_zeroize(&mut self) {
+        match self {
+            Self::InitSent { local_eph_priv, .. } | Self::RespSent { local_eph_priv, .. } => {
+                local_eph_priv.zeroize();
+            }
+            Self::Verified { keys, .. } => {
+                keys.zeroize();
+            }
+            Self::Idle | Self::TimedOut => {}
+        }
+        *self = Self::Idle;
+    }
+}
+
 /// Tracked state of one direct BLE piconet peer or gateway peripheral.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct PiconetPeerSlot {
     /// Whether this slot currently holds a connected peer.
     pub connected: bool,
+    /// Whether the peer's GATT RX CCCD is subscribed (ready for `KSLA` v2 notifications).
+    pub subscribed: bool,
     /// Peer's public 64-bit Kestrel `NodeId`.
     pub node_id: [u8; 8],
     /// Peer's `KS_PICONET_INFO` discovery capabilities.
     pub info: PiconetInfoRecord,
+    /// Monotonic timestamp (ms) when the slot connected or subscribed.
+    pub connected_at_ms: u64,
     /// Last monotonic timestamp (ms) when BLE activity was observed.
     pub last_seen_ms: u64,
     /// Latest BLE link RSSI in dBm.
     pub ble_rssi_dbm: i16,
-    /// Cryptographically verified 64-bit Kestrel `NodeId` after live 1-RTT Ed25519 link-auth
-    /// (`RFC-0006 §3.4`). `None` until our fresh per-connection challenge is strictly verified.
+    /// Cryptographically verified 64-bit Kestrel `NodeId` after mutual `KSLA` v2 X25519+Ed25519
+    /// handshake (`RFC-0006 §3.4`). `None` until verified.
     pub verified_node_id: Option<[u8; 8]>,
-    /// Single-use 128-bit CSPRNG challenge nonce currently outstanding for this connection.
-    pending_challenge_nonce: Option<[u8; 16]>,
+    /// Peer's signed `radio_less` capability flag from `KSLA` v2 (`false` until verified).
+    pub verified_radio_less: bool,
+    /// Peer's signed `mesh_id` from `KSLA` v2 (`0` until verified).
+    pub verified_mesh_id: u32,
+    /// True if hybrid BLE DM fast-path was temporarily demoted after BLE exhaustion.
+    pub dm_fast_path_demoted: bool,
+    auth_rx_window_ms: u64,
+    auth_rx_count: u8,
+    vouched_handhelds: [([u8; 8], u64); 4],
 }
 
 impl PiconetPeerSlot {
     const fn empty() -> Self {
         Self {
             connected: false,
+            subscribed: false,
             node_id: [0u8; 8],
             info: PiconetInfoRecord {
                 proto_ver: 0,
@@ -50,10 +116,16 @@ impl PiconetPeerSlot {
                 gw_family_mask: 0,
                 max_frame_len: 255,
             },
+            connected_at_ms: 0,
             last_seen_ms: 0,
             ble_rssi_dbm: 0,
             verified_node_id: None,
-            pending_challenge_nonce: None,
+            verified_radio_less: false,
+            verified_mesh_id: 0,
+            dm_fast_path_demoted: false,
+            auth_rx_window_ms: 0,
+            auth_rx_count: 0,
+            vouched_handhelds: [([0u8; 8], 0); 4],
         }
     }
 }
@@ -61,6 +133,7 @@ impl PiconetPeerSlot {
 /// Zero-heap BLE piconet connection manager + `KENC`-persisted selective bridge controller.
 pub struct PiconetManager {
     peers: [PiconetPeerSlot; MAX_PICONET_PEERS],
+    auth: [BleSlotAuthState; MAX_PICONET_PEERS],
     reassemblers: [BleChunkReassembler; MAX_PICONET_PEERS],
     policy: BridgePolicyEngine,
 }
@@ -77,6 +150,7 @@ impl PiconetManager {
     pub const fn new() -> Self {
         Self {
             peers: [PiconetPeerSlot::empty(); MAX_PICONET_PEERS],
+            auth: [const { BleSlotAuthState::Idle }; MAX_PICONET_PEERS],
             reassemblers: [const { BleChunkReassembler::new() }; MAX_PICONET_PEERS],
             policy: BridgePolicyEngine::new(),
         }
@@ -106,27 +180,62 @@ impl PiconetManager {
         };
         *entry = PiconetPeerSlot {
             connected: true,
+            subscribed: false,
             node_id: info.node_id,
             info,
+            connected_at_ms: now_ms,
             last_seen_ms: now_ms,
             ble_rssi_dbm,
             verified_node_id: None,
-            pending_challenge_nonce: None,
+            verified_radio_less: false,
+            verified_mesh_id: 0,
+            dm_fast_path_demoted: false,
+            auth_rx_window_ms: now_ms,
+            auth_rx_count: 0,
+            vouched_handhelds: [([0u8; 8], 0); 4],
         };
+        if let Some(a) = self.auth.get_mut(slot) {
+            a.clear_and_zeroize();
+        }
         if let Some(rx) = self.reassemblers.get_mut(slot) {
             rx.reset();
         }
         true
     }
 
-    /// Mark a BLE piconet peer slot disconnected and zeroize its reassembly buffer.
+    /// Mark a BLE piconet peer slot disconnected and zeroize its keys and reassembly buffer.
     pub fn set_peer_disconnected(&mut self, slot: usize) {
         if let Some(entry) = self.peers.get_mut(slot) {
             *entry = PiconetPeerSlot::empty();
         }
+        if let Some(a) = self.auth.get_mut(slot) {
+            a.clear_and_zeroize();
+        }
         if let Some(rx) = self.reassemblers.get_mut(slot) {
             rx.reset();
         }
+    }
+
+    /// Mark connected `slot` as CCCD-subscribed (ready to transmit `KSLA` v2 notifications).
+    pub fn set_slot_subscribed(&mut self, slot: usize, now_ms: u64) -> bool {
+        let Some(entry) = self.peers.get_mut(slot) else {
+            return false;
+        };
+        if !entry.connected {
+            return false;
+        }
+        entry.subscribed = true;
+        entry.connected_at_ms = now_ms;
+        entry.last_seen_ms = now_ms;
+        true
+    }
+
+    /// Returns `true` when `slot` is connected and CCCD-subscribed.
+    #[must_use]
+    pub fn is_slot_subscribed(&self, slot: usize) -> bool {
+        self.peers
+            .get(slot)
+            .is_some_and(|p| p.connected && p.subscribed)
     }
 
     /// Refresh last-seen timestamp and BLE RSSI for a connected slot.
@@ -145,41 +254,315 @@ impl PiconetManager {
         self.peers.get(slot).is_some_and(|p| p.connected)
     }
 
-    /// Store a fresh 1-use CSPRNG link-auth challenge nonce for connected `slot`.
-    pub fn set_slot_challenge_nonce(&mut self, slot: usize, nonce: [u8; 16]) -> bool {
+    /// Per-slot rate limit for inbound `KSLA` v2 frames (CPU DoS guard).
+    pub fn allow_auth_rx(&mut self, slot: usize, now_ms: u64) -> bool {
         let Some(entry) = self.peers.get_mut(slot) else {
             return false;
         };
         if !entry.connected {
             return false;
         }
-        entry.pending_challenge_nonce = Some(nonce);
+        if now_ms.saturating_sub(entry.auth_rx_window_ms) >= 5_000 {
+            entry.auth_rx_window_ms = now_ms;
+            entry.auth_rx_count = 1;
+            return true;
+        }
+        if entry.auth_rx_count < BLE_AUTH_RX_MAX_PER_5S {
+            entry.auth_rx_count = entry.auth_rx_count.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Begin `KSLA` v2 handshake on connected `slot` as Initiator.
+    pub fn set_auth_init_sent(
+        &mut self,
+        slot: usize,
+        local_init: BleLinkHello,
+        local_eph_priv: [u8; 32],
+        now_ms: u64,
+    ) -> bool {
+        if !self.is_slot_connected(slot) {
+            return false;
+        }
+        let Some(a) = self.auth.get_mut(slot) else {
+            return false;
+        };
+        a.clear_and_zeroize();
+        *a = BleSlotAuthState::InitSent {
+            local_init,
+            local_eph_priv,
+            last_sent_ms: now_ms,
+            attempts: 1,
+        };
         true
     }
 
-    /// Return the outstanding link-auth challenge nonce for connected `slot`.
-    #[must_use]
-    pub fn pending_challenge_nonce(&self, slot: usize) -> Option<[u8; 16]> {
-        self.peers
-            .get(slot)
-            .filter(|p| p.connected)
-            .and_then(|p| p.pending_challenge_nonce)
+    /// Check whether connected `slot` should resend its pending `KSLA` v2 `Init` message.
+    pub fn poll_auth_init_resend(&mut self, slot: usize, now_ms: u64) -> Option<BleLinkHello> {
+        if !self.is_slot_subscribed(slot) {
+            return None;
+        }
+        let a = self.auth.get_mut(slot)?;
+        if let BleSlotAuthState::InitSent {
+            local_init,
+            last_sent_ms,
+            attempts,
+            ..
+        } = a
+        {
+            if *attempts < BLE_AUTH_MAX_ATTEMPTS
+                && now_ms.saturating_sub(*last_sent_ms) >= BLE_AUTH_RESEND_MS
+            {
+                *last_sent_ms = now_ms;
+                *attempts = attempts.saturating_add(1);
+                return Some(*local_init);
+            }
+        }
+        None
     }
 
-    /// Record live Ed25519 verification for connected `slot`, consuming its 1-use nonce.
-    pub fn mark_slot_verified(&mut self, slot: usize, verified_id: [u8; 8], now_ms: u64) -> bool {
+    /// Check whether unverified `slot` has exceeded `BLE_AUTH_TIMEOUT_MS` since subscribing;
+    /// transitions to `TimedOut` (zeroizing ephemeral keys) and returns `true` once on expiry.
+    pub fn poll_auth_timeout(&mut self, slot: usize, now_ms: u64) -> bool {
+        let Some(p) = self.peers.get(slot) else {
+            return false;
+        };
+        if !p.connected || !p.subscribed || p.verified_node_id.is_some() {
+            return false;
+        }
+        if now_ms.saturating_sub(p.connected_at_ms) < BLE_AUTH_TIMEOUT_MS {
+            return false;
+        }
+        let Some(a) = self.auth.get_mut(slot) else {
+            return false;
+        };
+        if matches!(a, BleSlotAuthState::TimedOut) {
+            return false;
+        }
+        a.clear_and_zeroize();
+        *a = BleSlotAuthState::TimedOut;
+        true
+    }
+
+    /// Borrow pending Initiator `(local_init, local_eph_priv)` for `slot`, if in `InitSent`.
+    #[must_use]
+    pub fn pending_auth_init(&self, slot: usize) -> Option<(&BleLinkHello, &[u8; 32])> {
+        if !self.is_slot_connected(slot) {
+            return None;
+        }
+        match self.auth.get(slot)? {
+            BleSlotAuthState::InitSent {
+                local_init,
+                local_eph_priv,
+                ..
+            } => Some((local_init, local_eph_priv)),
+            _ => None,
+        }
+    }
+
+    /// Record Responder state (`RespSent`) after replying to `peer_init`.
+    pub fn set_auth_resp_sent(
+        &mut self,
+        slot: usize,
+        peer_init: BleLinkHello,
+        local_resp: BleLinkHello,
+        local_eph_priv: [u8; 32],
+    ) -> bool {
+        if !self.is_slot_connected(slot) {
+            return false;
+        }
+        let Some(a) = self.auth.get_mut(slot) else {
+            return false;
+        };
+        a.clear_and_zeroize();
+        *a = BleSlotAuthState::RespSent {
+            peer_init,
+            local_resp,
+            local_eph_priv,
+        };
+        true
+    }
+
+    /// Borrow pending Responder `(peer_init, local_resp, local_eph_priv)` for `slot`, if in `RespSent`.
+    #[must_use]
+    pub fn pending_auth_resp(
+        &self,
+        slot: usize,
+    ) -> Option<(&BleLinkHello, &BleLinkHello, &[u8; 32])> {
+        if !self.is_slot_connected(slot) {
+            return None;
+        }
+        match self.auth.get(slot)? {
+            BleSlotAuthState::RespSent {
+                peer_init,
+                local_resp,
+                local_eph_priv,
+                ..
+            } => Some((peer_init, local_resp, local_eph_priv)),
+            _ => None,
+        }
+    }
+
+    /// Complete mutual `KSLA` v2 verification for connected `slot`, storing directional link keys
+    /// and signed peer capabilities (`radio_less`, `mesh_id`), and zeroizing ephemeral private keys.
+    pub fn complete_slot_verified(
+        &mut self,
+        slot: usize,
+        peer_hello: &BleLinkHello,
+        keys: BleLinkSessionKeys,
+        now_ms: u64,
+    ) -> bool {
         let Some(entry) = self.peers.get_mut(slot) else {
             return false;
         };
         if !entry.connected {
             return false;
         }
-        entry.verified_node_id = Some(verified_id);
-        entry.node_id = verified_id;
-        entry.info.node_id = verified_id;
-        entry.pending_challenge_nonce = None;
+        let Some(a) = self.auth.get_mut(slot) else {
+            return false;
+        };
+        a.clear_and_zeroize();
+        *a = BleSlotAuthState::Verified {
+            keys,
+            tx_seq: 0,
+            last_rx_seq: 0,
+        };
+        entry.verified_node_id = Some(peer_hello.node_id);
+        entry.verified_radio_less = peer_hello.is_radio_less();
+        entry.verified_mesh_id = peer_hello.mesh_id;
+        entry.node_id = peer_hello.node_id;
+        entry.info.node_id = peer_hello.node_id;
+        entry.dm_fast_path_demoted = false;
         entry.last_seen_ms = now_ms;
         true
+    }
+
+    /// Seal a Kestrel wire frame into a MAC-authenticated `KSLF` envelope for verified `slot`.
+    pub fn seal_slot_frame(
+        &mut self,
+        slot: usize,
+        orig_non_lora: bool,
+        origin_mesh_id: u32,
+        vouched_src_id: Option<[u8; 8]>,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, BleFrameError> {
+        if !self.is_slot_connected(slot) {
+            return Err(BleFrameError::UnexpectedChunk);
+        }
+        let Some(BleSlotAuthState::Verified { keys, tx_seq, .. }) = self.auth.get_mut(slot) else {
+            return Err(BleFrameError::UnexpectedChunk);
+        };
+        let next_seq = tx_seq.checked_add(1).ok_or(BleFrameError::InvalidFlags)?;
+        let meta = BleAuthFrameMeta {
+            orig_non_lora,
+            seq: next_seq,
+            origin_mesh_id,
+            vouched_src_id,
+        };
+        let len = seal_ble_auth_frame(&keys.tx_key, &meta, payload, out)?;
+        *tx_seq = next_seq;
+        Ok(len)
+    }
+
+    /// Verify and unwrap an inbound `KSLF` envelope on verified `slot`, advancing `last_rx_seq`.
+    pub fn open_slot_frame(
+        &mut self,
+        slot: usize,
+        raw: &[u8],
+        payload_out: &mut [u8],
+    ) -> Result<(BleAuthFrameMeta, usize), BleFrameError> {
+        if !self.is_slot_connected(slot) {
+            return Err(BleFrameError::UnexpectedChunk);
+        }
+        let Some(BleSlotAuthState::Verified {
+            keys, last_rx_seq, ..
+        }) = self.auth.get_mut(slot)
+        else {
+            return Err(BleFrameError::UnexpectedChunk);
+        };
+        let (meta, len) = open_ble_auth_frame(&keys.rx_key, *last_rx_seq, raw, payload_out)?;
+        *last_rx_seq = meta.seq;
+        Ok((meta, len))
+    }
+
+    /// Record a handheld `NodeId` vouched behind a verified radio-less hub on `slot`.
+    pub fn record_hub_vouched_handheld(&mut self, slot: usize, handheld_id: [u8; 8], now_ms: u64) {
+        let Some(entry) = self.peers.get_mut(slot) else {
+            return;
+        };
+        if !entry.connected || !entry.verified_radio_less || entry.verified_node_id.is_none() {
+            return;
+        }
+        let ts = now_ms.max(1);
+        for item in &mut entry.vouched_handhelds {
+            if item.0 == handheld_id {
+                item.1 = ts;
+                return;
+            }
+        }
+        let mut oldest_idx = 0usize;
+        let mut oldest_ts = u64::MAX;
+        for (i, item) in entry.vouched_handhelds.iter().enumerate() {
+            if item.1 == 0 {
+                oldest_idx = i;
+                break;
+            }
+            if item.1 < oldest_ts {
+                oldest_ts = item.1;
+                oldest_idx = i;
+            }
+        }
+        if let Some(slot_ent) = entry.vouched_handhelds.get_mut(oldest_idx) {
+            *slot_ent = (handheld_id, ts);
+        }
+    }
+
+    /// Returns `true` when `handheld_id` was recently vouched on verified radio-less hub `slot`.
+    #[must_use]
+    pub fn is_hub_vouched_handheld(&self, slot: usize, handheld_id: &[u8; 8], now_ms: u64) -> bool {
+        let Some(entry) = self.peers.get(slot) else {
+            return false;
+        };
+        if !entry.connected
+            || !entry.verified_radio_less
+            || entry.verified_node_id.is_none()
+            || entry.dm_fast_path_demoted
+        {
+            return false;
+        }
+        entry.vouched_handhelds.iter().any(|&(id, ts)| {
+            ts > 0 && &id == handheld_id && now_ms.saturating_sub(ts) <= HUB_VOUCHED_HANDHELD_TTL_MS
+        })
+    }
+
+    /// Locate a verified radio-less hub slot that recently vouched for `handheld_id`.
+    #[must_use]
+    pub fn verified_hub_slot_for_handheld(
+        &self,
+        handheld_id: &[u8; 8],
+        now_ms: u64,
+    ) -> Option<usize> {
+        (0..MAX_PICONET_PEERS).find(|&s| self.is_hub_vouched_handheld(s, handheld_id, now_ms))
+    }
+
+    /// Demote the BLE DM fast-path for `peer_id` after BLE reliable-DM exhaustion on a hybrid node.
+    pub fn demote_dm_fast_path_for(&mut self, peer_id: &[u8; 8]) {
+        for entry in &mut self.peers {
+            if !entry.connected {
+                continue;
+            }
+            if entry.verified_node_id == Some(*peer_id) {
+                entry.dm_fast_path_demoted = true;
+            }
+            for item in &mut entry.vouched_handhelds {
+                if &item.0 == peer_id {
+                    *item = ([0u8; 8], 0);
+                }
+            }
+        }
     }
 
     /// Return the cryptographically verified `NodeId` bound to connected `slot`, if any.
@@ -191,7 +574,24 @@ impl PiconetManager {
             .and_then(|p| p.verified_node_id)
     }
 
-    /// Number of connected BLE piconet slots that completed live Ed25519 link-auth.
+    /// Returns `true` when connected `slot` is verified and signed `BLE_LINK_FLAG_RADIO_LESS`.
+    #[must_use]
+    pub fn verified_peer_radio_less(&self, slot: usize) -> bool {
+        self.peers
+            .get(slot)
+            .is_some_and(|p| p.connected && p.verified_node_id.is_some() && p.verified_radio_less)
+    }
+
+    /// Return the signed `mesh_id` of verified `slot`, or `0` if unverified.
+    #[must_use]
+    pub fn verified_peer_mesh_id(&self, slot: usize) -> u32 {
+        self.peers
+            .get(slot)
+            .filter(|p| p.connected && p.verified_node_id.is_some())
+            .map_or(0, |p| p.verified_mesh_id)
+    }
+
+    /// Number of connected BLE piconet slots that completed mutual `KSLA` v2 link-auth.
     #[must_use]
     pub fn verified_count(&self) -> usize {
         self.peers
@@ -200,11 +600,12 @@ impl PiconetManager {
             .count()
     }
 
-    /// Find the active, cryptographically verified BLE piconet slot for `node_id`.
+    /// Find the active, cryptographically verified (and non-demoted) BLE piconet slot for `node_id`.
     #[must_use]
     pub fn verified_slot_for(&self, node_id: &[u8; 8], now_ms: u64) -> Option<usize> {
         self.peers.iter().position(|p| {
             p.connected
+                && !p.dm_fast_path_demoted
                 && p.verified_node_id == Some(*node_id)
                 && now_ms.saturating_sub(p.last_seen_ms) <= PICONET_PEER_ACTIVE_TTL_MS
         })

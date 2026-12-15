@@ -615,7 +615,6 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
             BLE_TX_QUEUE,
         };
         use kestrel_bench_app::BleLinkUiState;
-        use kestrel_core::wire::LORA_MAX_FRAME_LEN;
 
         const BRIGHTNESS_STEPS: [(u8, u8); 3] = [(100, 0xFF), (55, 0x8C), (20, 0x34)];
         let mut brightness_idx: usize = 0;
@@ -631,7 +630,7 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
         let mut bksp_last_rep_ms: u64 = 0;
         let mut compose_buf = [0u8; 64];
         let mut compose_len: usize = 0;
-        let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
+        let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
 
         loop {
             let mut ble_activity = false;
@@ -669,7 +668,7 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
 
             while let Some(len) = app_ref.pop_ble_tx_frame(&mut ble_tx_buf) {
                 let mut pkt = BleFramePkt {
-                    buf: [0u8; LORA_MAX_FRAME_LEN],
+                    buf: [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN],
                     len,
                     rssi: 0,
                 };

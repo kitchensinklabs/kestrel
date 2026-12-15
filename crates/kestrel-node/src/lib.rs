@@ -368,6 +368,8 @@ pub struct KestrelNode<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const 
     new_peers_in_window: u8,
     new_peer_relays_in_window: u8,
     relay_ring: RelaySeenRing<128>,
+    ble_only_accepted: [([u8; 12], u32); 16],
+    ble_only_accepted_cursor: u8,
     neighbors: NeighborTable<MAX_PEERS>,
     next_hops: NextHopTable<MAX_PEERS>,
     reliable_dm: ReliableDmQueue<MAX_LOCAL_PENDING_DM>,
@@ -380,7 +382,7 @@ pub struct KestrelNode<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const 
     sessions: [Option<SessionSlot>; MAX_SESSIONS],
     groups: [Option<GroupChannel<MAX_PEERS>>; MAX_GROUPS],
     skd_watermarks: [SkdWatermark; MAX_PEERS],
-    revoked_group_members: [Option<(usize, [u8; 8])>; MAX_PEERS],
+    revoked_group_members: [Option<(u8, [u8; 8])>; MAX_PEERS],
     airtime_params: LoRaAirtimeParams,
     duty_cycle: DutyCycleTracker,
     last_duty_tick_ms: Option<u64>,
@@ -443,6 +445,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             new_peers_in_window: 0,
             new_peer_relays_in_window: 0,
             relay_ring: const { RelaySeenRing::new(600_000) },
+            ble_only_accepted: const { [([0u8; 12], 0); 16] },
+            ble_only_accepted_cursor: 0,
             neighbors: const { NeighborTable::new(ROUTE_TTL_MS) },
             next_hops: const { NextHopTable::new(ROUTE_TTL_MS) },
             reliable_dm: const { ReliableDmQueue::new() },
@@ -639,10 +643,49 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         self.duty_cycle.record_tx(airtime);
     }
 
+    fn record_ble_only_accepted(&mut self, raw: &[u8], now_ms: u64) {
+        let Some(d12) = RelaySeenRing::<1>::frame_digest(raw) else {
+            return;
+        };
+        let ts_s = ((now_ms / 1_000) as u32).max(1);
+        for entry in &mut self.ble_only_accepted {
+            if entry.1 > 0 && entry.0 == d12 {
+                entry.1 = ts_s;
+                return;
+            }
+        }
+        let idx = usize::from(self.ble_only_accepted_cursor) % self.ble_only_accepted.len();
+        if let Some(slot) = self.ble_only_accepted.get_mut(idx) {
+            *slot = (d12, ts_s);
+            self.ble_only_accepted_cursor = self.ble_only_accepted_cursor.wrapping_add(1);
+        }
+    }
+
+    fn take_ble_only_accepted(&mut self, raw: &[u8], now_ms: u64) -> bool {
+        let Some(d12) = RelaySeenRing::<1>::frame_digest(raw) else {
+            return false;
+        };
+        let cur_sec = ((now_ms / 1_000) as u32).max(1);
+        for entry in &mut self.ble_only_accepted {
+            if entry.1 > 0 && entry.0 == d12 {
+                let fresh = cur_sec.saturating_sub(entry.1) <= 60;
+                *entry = ([0u8; 12], 0);
+                if fresh {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Check whether a BLE->LoRa bridged frame of `frame_len` bytes fits within BOTH the
-    /// dedicated 20% BLE bridge sub-budget and the overall 70% non-local relay ceiling (`RFC-0006 §2.3.4`).
+    /// dedicated 20% BLE bridge sub-budget and the overall 70% non-local relay ceiling (`RFC-0006 §2.3.4`),
+    /// AND the LoRa RF TX gate (`RFC-0004 §4.0`).
     #[must_use]
     pub fn can_transmit_ble_bridge_airtime(&self, frame_len: usize) -> bool {
+        if !self.lora_tx_enabled {
+            return false;
+        }
         let airtime = self.estimate_airtime_ms(frame_len);
         self.duty_cycle.can_transmit_ble_bridge(airtime)
     }
@@ -681,7 +724,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         now_ms: u64,
         relay_out: &mut [u8],
     ) -> (usize, Option<SlotWindow>) {
-        if self.role == NodeRole::Leaf || raw.len() > LORA_MAX_FRAME_LEN {
+        if !self.lora_tx_enabled || self.role == NodeRole::Leaf || raw.len() > LORA_MAX_FRAME_LEN {
             return (0, None);
         }
         let Ok(hdr) = FrameHeader::decode(raw, LORA_MAX_FRAME_LEN) else {
@@ -763,15 +806,15 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         if let Some(Some(grp)) = self.groups.get_mut(group_idx) {
             grp.revoke_member(peer_id);
         }
-        if self
-            .revoked_group_members
-            .contains(&Some((group_idx, peer_id)))
-        {
+        let Ok(g_u8) = u8::try_from(group_idx) else {
+            return Err(NodeError::TableFull);
+        };
+        if self.revoked_group_members.contains(&Some((g_u8, peer_id))) {
             return Ok(());
         }
         for slot in &mut self.revoked_group_members {
             if slot.is_none() {
-                *slot = Some((group_idx, peer_id));
+                *slot = Some((g_u8, peer_id));
                 return Ok(());
             }
         }
@@ -887,7 +930,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 return Err(NodeError::Storage(StorageError::Io));
             }
             if let Some(b) = buf.get_mut(offset) {
-                *b = g_idx as u8;
+                *b = g_idx;
             }
             if let Some(dst) = buf.get_mut(offset + 1..offset + 9) {
                 dst.copy_from_slice(&pid);
@@ -3027,9 +3070,11 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                 if grp.mode() == GroupMode::SignedSenderKeys
                                                     && *grp.group_id() == dist.group_id
                                                 {
-                                                    let is_revoked = self
-                                                        .revoked_group_members
-                                                        .contains(&Some((g_idx, hdr.src_id)));
+                                                    let is_revoked =
+                                                        u8::try_from(g_idx).is_ok_and(|g_u8| {
+                                                            self.revoked_group_members
+                                                                .contains(&Some((g_u8, hdr.src_id)))
+                                                        });
                                                     if is_revoked
                                                         || !grp.is_member_allowed(hdr.src_id)
                                                     {
@@ -3357,12 +3402,36 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
 
         // Security (KST-05): Evaluate relay & bridge uplink ONLY AFTER authentication/replay checks!
         // Dropped frames (AuthFailed / Replay / KeyStoreRejected / UnknownContext) are NEVER relayed
-        // or uplinked to bridges.
+        // or uplinked to bridges, EXCEPT when a LoRa copy hits Replay/StaleBeacon SOLELY because its
+        // authenticated BLE copy arrived first (`ble_only_accepted`).
         let allow_forward = !matches!(event, RxEvent::Dropped(_));
+        if !consumes_rf_duty_cycle
+            && !addressed_to_us
+            && allow_forward
+            && !matches!(event, RxEvent::OwnEcho)
+            && !suppress_new_beacon_relay
+            && raw.len() <= LORA_MAX_FRAME_LEN
+        {
+            self.record_ble_only_accepted(raw, now_ms);
+        }
+        let ble_first_lora_relay = consumes_rf_duty_cycle
+            && !addressed_to_us
+            && raw.len() <= LORA_MAX_FRAME_LEN
+            && matches!(
+                event,
+                RxEvent::Dropped(DropReason::Replay | DropReason::StaleBeacon)
+            )
+            && self.take_ble_only_accepted(raw, now_ms);
+        if ble_first_lora_relay && matches!(event, RxEvent::Dropped(DropReason::Replay)) {
+            self.security_counters.replay_drops =
+                self.security_counters.replay_drops.saturating_sub(1);
+        } else if consumes_rf_duty_cycle && allow_forward && raw.len() <= LORA_MAX_FRAME_LEN {
+            let _ = self.take_ble_only_accepted(raw, now_ms);
+        }
         // KA-32: Oversized BLE frames (> 255 B) and non-RF transports do not trigger LoRa RF relay
         // or charge the LoRa regional duty-cycle budget.
         let (relay_len, relay_window) = if addressed_to_us
-            || !allow_forward
+            || (!allow_forward && !ble_first_lora_relay)
             || suppress_new_beacon_relay
             || !consumes_rf_duty_cycle
             || raw.len() > LORA_MAX_FRAME_LEN

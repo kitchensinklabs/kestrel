@@ -196,7 +196,7 @@
               <div>
                 <div class="card-title" style="margin-bottom:2px;">Opt-In BLE → LoRa Bridge &amp; Duty Sub-Budget (RFC-0006 §2.3.4)</div>
                 <div style="font-size:12px;color:var(--text-dim);" id="bleBridgeSummaryText">
-                  Defaults OFF (KENC persisted) · Bridges direct 0-hop frames only from Ed25519 BleLinkAuth-verified BLE peers · Capped at 20% of hourly LoRa duty budget (7.2 s/hr on EU868 1%).
+                  Defaults OFF (KENC persisted) · Bridges only owner allow-listed / pinned peers with mutual KSLA v2 + KSLF MAC auth (direct or behind a verified radio-less hub) · 20% hourly sub-budget (7.2 s/hr on EU 1%) drawn from the shared 70% relay/bridge pool (reduces EU 1% pure LoRa relays ~18→13/hr and stalls under load; configure production boards via USB <code>kestrel-cli ble-bridge</code>).
                 </div>
               </div>
               <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">

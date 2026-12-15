@@ -3660,46 +3660,7 @@ fn pr10_hybrid_board_ble_works_while_rx_only_and_ble_retries_never_leak_to_lora(
     let ga = companion_cmd(&mut hybrid, &mut h_sess, &format!("group_add 0 {peer_hex}"));
     assert!(ga.contains("ok member_added"), "got: {ga}");
 
-    // Connect BLE link on both sides.
-    hybrid.app.set_ble_peer_connected(
-        0,
-        kestrel_core::piconet::PiconetInfoRecord {
-            proto_ver: 1,
-            role_flags: 0x0001,
-            max_frame_len: 512,
-            gw_family_mask: 0,
-            node_id: peer_id,
-        },
-        -48,
-    );
-    ble_peer.app.set_ble_peer_connected(
-        0,
-        kestrel_core::piconet::PiconetInfoRecord {
-            proto_ver: 1,
-            role_flags: 0x0001,
-            max_frame_len: 512,
-            gw_family_mask: 0,
-            node_id: hybrid_id,
-        },
-        -48,
-    );
-
-    // 1. Peer sends BLE beacon -> hybrid accepts over BLE with 0 LoRa opcodes.
-    ble_peer.run(6_000);
-    let mut bbuf = [0u8; 255];
-    let mut delivered_beacon = false;
-    while let Some(n) = ble_peer.app.pop_ble_tx_frame(&mut bbuf) {
-        hybrid.app.on_ble_rx_frame(0, &bbuf[..n], -48);
-        delivered_beacon = true;
-    }
-    assert!(delivered_beacon, "BLE peer must emit BLE beacon");
-    hybrid.run(1_000);
-    assert_eq!(hybrid.sh.rf_tx_opcodes.get(), 0);
-    // Drain any BLE beacon auto-queued on connect before sending Msg1.
-    while hybrid.app.pop_ble_tx_frame(&mut bbuf).is_some() {}
-
-    // 2. Build a genuine Noise_IK Msg1 over BLE from `ble_peer` -> `hybrid` (using their stored
-    //    seeds from `StoreState`). Hybrid MUST reply with BLE Msg2 while emitting 0 LoRa opcodes!
+    // Read both stored NodeIdentities so we can run mutual KSLA v2 + KSLF + Noise_IK over BLE.
     let read_id = |st: &Rc<RefCell<StoreState>>| -> NodeIdentity {
         let raw = st.borrow().map.get("identity.bin").unwrap().clone();
         let mut ed = [0u8; 32];
@@ -3710,6 +3671,53 @@ fn pr10_hybrid_board_ble_works_while_rx_only_and_ble_retries_never_leak_to_lora(
     };
     let hybrid_ident = read_id(&store_h);
     let peer_ident = read_id(&store_p);
+
+    // Connect and verify BLE link via KSLA v2.
+    let peer_keys = verify_synthetic_ble_peer(
+        &mut hybrid,
+        0,
+        &peer_ident,
+        [0x55; 32],
+        [0x66; 16],
+        true,
+        0x1010_0001,
+    );
+    let mut peer_kslf_seq = 0u32;
+    let mut rx_kslf_last_seq = 0u32;
+
+    // 1. Peer sends KSLF-authenticated BLE beacon -> hybrid accepts over BLE with 0 LoRa opcodes.
+    let mut bbuf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
+    let mut inner = [0u8; 255];
+    let mut beacon_raw = [0u8; 255];
+    let beacon_len = peer_ident
+        .build_beacon(1, 1, &[], 3, false, &mut beacon_raw)
+        .unwrap();
+    let beacon_env = seal_kslf(
+        &peer_keys,
+        &mut peer_kslf_seq,
+        true,
+        0x1010_0001,
+        None,
+        &beacon_raw[..beacon_len],
+    );
+    hybrid.app.on_ble_rx_frame(0, &beacon_env, -48);
+    hybrid.run(1_000);
+    assert_eq!(hybrid.sh.rf_tx_opcodes.get(), 0);
+    // Drain any BLE beacon auto-queued on verify before sending Msg1 (keeping rx_kslf_last_seq synced).
+    while let Some(n) = hybrid.app.pop_ble_tx_frame(&mut bbuf) {
+        if let Ok((meta, _)) = kestrel_core::piconet::open_ble_auth_frame(
+            &peer_keys.rx_key,
+            rx_kslf_last_seq,
+            &bbuf[..n],
+            &mut inner,
+        ) {
+            rx_kslf_last_seq = meta.seq;
+        }
+    }
+
+    // 2. Build a genuine Noise_IK Msg1 over BLE from `ble_peer` -> `hybrid` (sealed in KSLF).
+    //    Hybrid MUST reply with KSLF-sealed BLE Msg2 while emitting 0 LoRa opcodes!
+    let _ = ble_peer;
     let mut peer_hs = kestrel_core::noise::NoiseHandshake::new(
         &peer_ident,
         *hybrid_ident.node_id(),
@@ -3744,9 +3752,15 @@ fn pr10_hybrid_board_ble_works_while_rx_only_and_ble_retries_never_leak_to_lora(
     let m1_len = peer_hs.write_msg1_bound(&imm1, &[], &mut m1_body).unwrap();
     msg1_frame[26] = 1; // HS_STAGE_MSG1
     msg1_frame[27..27 + m1_len].copy_from_slice(&m1_body[..m1_len]);
-    hybrid
-        .app
-        .on_ble_rx_frame(0, &msg1_frame[..27 + m1_len], -48);
+    let msg1_env = seal_kslf(
+        &peer_keys,
+        &mut peer_kslf_seq,
+        true,
+        0x1010_0001,
+        None,
+        &msg1_frame[..27 + m1_len],
+    );
+    hybrid.app.on_ble_rx_frame(0, &msg1_env, -48);
     hybrid.run(1_000);
     assert_eq!(
         hybrid.sh.rf_tx_opcodes.get(),
@@ -3754,12 +3768,20 @@ fn pr10_hybrid_board_ble_works_while_rx_only_and_ble_retries_never_leak_to_lora(
         "BLE Noise_IK Msg1 on RX-only hybrid must emit 0 LoRa RF opcodes"
     );
 
-    // Pop hybrid's BLE Msg2 reply and complete the handshake on `peer_hs`.
+    // Pop hybrid's KSLF-sealed BLE Msg2 reply and complete the handshake on `peer_hs`.
     let mut msg2_buf = [0u8; 255];
-    let msg2_len = hybrid
+    let raw_msg2_len = hybrid
         .app
-        .pop_ble_tx_frame(&mut msg2_buf)
+        .pop_ble_tx_frame(&mut bbuf)
         .expect("RX-only hybrid must emit Noise_IK Msg2 over BLE");
+    let (m2_meta, msg2_len) = kestrel_core::piconet::open_ble_auth_frame(
+        &peer_keys.rx_key,
+        rx_kslf_last_seq,
+        &bbuf[..raw_msg2_len],
+        &mut msg2_buf,
+    )
+    .expect("Msg2 must be KSLF-authenticated");
+    rx_kslf_last_seq = m2_meta.seq;
     assert_eq!(msg2_buf[26], 2, "expected HS_STAGE_MSG2 over BLE");
     let mut imm2 = [0u8; 20];
     imm2.copy_from_slice(&msg2_buf[6..26]);
@@ -3784,7 +3806,15 @@ fn pr10_hybrid_board_ble_works_while_rx_only_and_ble_retries_never_leak_to_lora(
     let dm_len = peer_sess
         .encrypt_dm(1, 11, &cbor[..cbor_len], 1, true, false, None, &mut dm_buf)
         .unwrap();
-    hybrid.app.on_ble_rx_frame(0, &dm_buf[..dm_len], -48);
+    let dm_env = seal_kslf(
+        &peer_keys,
+        &mut peer_kslf_seq,
+        true,
+        0x1010_0001,
+        None,
+        &dm_buf[..dm_len],
+    );
+    hybrid.app.on_ble_rx_frame(0, &dm_env, -48);
     hybrid.run(1_000);
     assert_eq!(
         hybrid.sh.rf_tx_opcodes.get(),
@@ -3794,11 +3824,19 @@ fn pr10_hybrid_board_ble_works_while_rx_only_and_ble_retries_never_leak_to_lora(
     let mut ble_ack_seen = false;
     let mut ble_skd_seen = false;
     while let Some(n) = hybrid.app.pop_ble_tx_frame(&mut bbuf) {
-        if let Ok(h) = kestrel_core::wire::FrameHeader::decode(&bbuf[..n], 512) {
-            if h.frame_type == kestrel_core::wire::FrameType::AckReceipt {
-                ble_ack_seen = true;
-            } else if h.frame_type == kestrel_core::wire::FrameType::DmData {
-                ble_skd_seen = true;
+        if let Ok((meta, ilen)) = kestrel_core::piconet::open_ble_auth_frame(
+            &peer_keys.rx_key,
+            rx_kslf_last_seq,
+            &bbuf[..n],
+            &mut inner,
+        ) {
+            rx_kslf_last_seq = meta.seq;
+            if let Ok(h) = kestrel_core::wire::FrameHeader::decode(&inner[..ilen], 512) {
+                if h.frame_type == kestrel_core::wire::FrameType::AckReceipt {
+                    ble_ack_seen = true;
+                } else if h.frame_type == kestrel_core::wire::FrameType::DmData {
+                    ble_skd_seen = true;
+                }
             }
         }
     }
@@ -3814,9 +3852,17 @@ fn pr10_hybrid_board_ble_works_while_rx_only_and_ble_retries_never_leak_to_lora(
     for _ in 0..200 {
         hybrid.run(100);
         while let Some(n) = hybrid.app.pop_ble_tx_frame(&mut bbuf) {
-            if let Ok(h) = kestrel_core::wire::FrameHeader::decode(&bbuf[..n], 512) {
-                if h.frame_type == kestrel_core::wire::FrameType::DmData {
-                    retry1_ble = true;
+            if let Ok((meta, ilen)) = kestrel_core::piconet::open_ble_auth_frame(
+                &peer_keys.rx_key,
+                rx_kslf_last_seq,
+                &bbuf[..n],
+                &mut inner,
+            ) {
+                rx_kslf_last_seq = meta.seq;
+                if let Ok(h) = kestrel_core::wire::FrameHeader::decode(&inner[..ilen], 512) {
+                    if h.frame_type == kestrel_core::wire::FrameType::DmData {
+                        retry1_ble = true;
+                    }
                 }
             }
         }
@@ -3848,9 +3894,17 @@ fn pr10_hybrid_board_ble_works_while_rx_only_and_ble_retries_never_leak_to_lora(
     }
     let mut retry2_ble = false;
     while let Some(n) = hybrid.app.pop_ble_tx_frame(&mut bbuf) {
-        if let Ok(h) = kestrel_core::wire::FrameHeader::decode(&bbuf[..n], 512) {
-            if h.frame_type == kestrel_core::wire::FrameType::DmData {
-                retry2_ble = true;
+        if let Ok((meta, ilen)) = kestrel_core::piconet::open_ble_auth_frame(
+            &peer_keys.rx_key,
+            rx_kslf_last_seq,
+            &bbuf[..n],
+            &mut inner,
+        ) {
+            rx_kslf_last_seq = meta.seq;
+            if let Ok(h) = kestrel_core::wire::FrameHeader::decode(&inner[..ilen], 512) {
+                if h.frame_type == kestrel_core::wire::FrameType::DmData {
+                    retry2_ble = true;
+                }
             }
         }
     }
@@ -4847,8 +4901,9 @@ fn ble_piconet_dual_transport_and_lora_bridge_end_to_end() {
         "Station G2 must NOT receive BLE->LoRa bridged frame while ble_bridge is OFF"
     );
 
-    // 3. Opt-in BLE->LoRa bridge enabled: T-Dongle-S3 -> T-Deck (verified BLE) -> Station G2 (LoRa)!
+    // 3. Opt-in BLE->LoRa bridge enabled + owner allow-list: T-Dongle-S3 -> T-Deck -> Station G2!
     assert!(tdeck.app.set_ble_lora_bridge(true));
+    assert!(tdeck.app.add_ble_bridge_allow(tdongle.app.node_id()));
     tdongle.app.trigger_beacon(); // bridge T-Dongle's beacon so Station G2 learns its key!
     step_mesh(&mut tdeck, &mut tdongle, &mut stg2, 15);
 
@@ -4903,21 +4958,111 @@ fn ble_piconet_info(node_id: [u8; 8]) -> kestrel_core::piconet::PiconetInfoRecor
     }
 }
 
-/// Complete mutual 1-RTT Ed25519 `BleLinkAuth` between `a` (on `slot_a`) and `b` (on `slot_b`).
+/// Complete mutual 1.5-RTT ephemeral X25519+Ed25519 `KSLA` v2 link-auth between `a` (`slot_a`)
+/// and `b` (`slot_b`), returning once both slots are verified and drained of handshake/link-beacon traffic.
 fn connect_and_verify_ble(a: &mut Rig, slot_a: usize, b: &mut Rig, slot_b: usize) {
     a.app
         .set_ble_peer_connected(slot_a, ble_piconet_info(b.app.node_id()), -50);
     b.app
         .set_ble_peer_connected(slot_b, ble_piconet_info(a.app.node_id()), -50);
-    let mut buf = [0u8; 255];
-    for _ in 0..4 {
-        while let Some((n, _, _)) = a.app.pop_ble_tx_frame_routed(&mut buf) {
-            b.app.on_ble_rx_frame(slot_b, &buf[..n], -50);
+    let mut buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
+    for _ in 0..6 {
+        while let Some((n, _, tgt)) = a.app.pop_ble_tx_frame_routed(&mut buf) {
+            if tgt.is_none() || tgt == Some(slot_a) {
+                b.app.on_ble_rx_frame(slot_b, &buf[..n], -50);
+            }
         }
-        while let Some((n, _, _)) = b.app.pop_ble_tx_frame_routed(&mut buf) {
-            a.app.on_ble_rx_frame(slot_a, &buf[..n], -50);
+        while let Some((n, _, tgt)) = b.app.pop_ble_tx_frame_routed(&mut buf) {
+            if tgt.is_none() || tgt == Some(slot_b) {
+                a.app.on_ble_rx_frame(slot_a, &buf[..n], -50);
+            }
         }
     }
+}
+
+/// Perform `KSLA` v2 Responder handshake for synthetic `peer_id` against `gw` on `slot`,
+/// returning `peer_keys` where `peer_keys.tx_key` seals `KSLF` frames to `gw`.
+fn verify_synthetic_ble_peer(
+    gw: &mut Rig,
+    slot: usize,
+    peer_id: &NodeIdentity,
+    eph_sk: [u8; 32],
+    nonce: [u8; 16],
+    radio_less: bool,
+    mesh_id: u32,
+) -> kestrel_core::piconet::BleLinkSessionKeys {
+    use kestrel_core::crypto::x25519_public;
+    use kestrel_core::piconet::{
+        verify_ble_link_confirm_and_derive, BleLinkAuthMsg, BleLinkHello, BLE_AUTH_MAX_FRAME_LEN,
+        BLE_LINK_FLAG_RADIO_LESS,
+    };
+
+    gw.app
+        .set_ble_peer_connected(slot, ble_piconet_info(*peer_id.node_id()), -45);
+    let mut bbuf = [0u8; BLE_AUTH_MAX_FRAME_LEN];
+    let mut init_hello = None;
+    while let Some((n, _, tgt)) = gw.app.pop_ble_tx_frame_routed(&mut bbuf) {
+        if tgt == Some(slot) {
+            if let Ok(BleLinkAuthMsg::Init(h)) = BleLinkAuthMsg::decode(&bbuf[..n]) {
+                init_hello = Some(h);
+            }
+        }
+    }
+    let init_hello = init_hello.expect("gw must emit KSLA v2 Init on slot");
+    let peer_hello = BleLinkHello {
+        node_id: *peer_id.node_id(),
+        ed_pub: *peer_id.ed_pub(),
+        eph_pub: x25519_public(&eph_sk).unwrap(),
+        nonce,
+        flags: if radio_less {
+            BLE_LINK_FLAG_RADIO_LESS
+        } else {
+            0
+        },
+        mesh_id,
+    };
+    let resp = BleLinkAuthMsg::build_resp(peer_id, &init_hello, peer_hello);
+    let mut rbuf = [0u8; 192];
+    let rlen = resp.encode(&mut rbuf).unwrap();
+    gw.app.on_ble_rx_frame(slot, &rbuf[..rlen], -45);
+
+    let mut confirm = None;
+    while let Some((n, _, tgt)) = gw.app.pop_ble_tx_frame_routed(&mut bbuf) {
+        if tgt == Some(slot) && BleLinkAuthMsg::is_link_auth(&bbuf[..n]) {
+            if let Ok(BleLinkAuthMsg::Confirm {
+                initiator_id,
+                responder_id,
+                ed_sig,
+            }) = BleLinkAuthMsg::decode(&bbuf[..n])
+            {
+                confirm = Some((initiator_id, responder_id, ed_sig));
+            }
+        }
+    }
+    let (iid, rid, isig) = confirm.expect("gw must emit KSLA v2 Confirm on slot");
+    verify_ble_link_confirm_and_derive(&init_hello, &peer_hello, &eph_sk, &iid, &rid, &isig)
+        .expect("Confirm must verify and derive matching directional keys")
+}
+
+fn seal_kslf(
+    keys: &kestrel_core::piconet::BleLinkSessionKeys,
+    seq: &mut u32,
+    orig_non_lora: bool,
+    origin_mesh_id: u32,
+    vouched_src_id: Option<[u8; 8]>,
+    payload: &[u8],
+) -> Vec<u8> {
+    use kestrel_core::piconet::{seal_ble_auth_frame, BleAuthFrameMeta, BLE_AUTH_MAX_FRAME_LEN};
+    *seq += 1;
+    let meta = BleAuthFrameMeta {
+        orig_non_lora,
+        seq: *seq,
+        origin_mesh_id,
+        vouched_src_id,
+    };
+    let mut out = [0u8; BLE_AUTH_MAX_FRAME_LEN];
+    let n = seal_ble_auth_frame(&keys.tx_key, &meta, payload, &mut out).unwrap();
+    out[..n].to_vec()
 }
 
 fn build_signed_beacon_frame(
@@ -4956,7 +5101,7 @@ fn pr7_ble_copy_never_cancels_lora_relay_and_hub_never_echoes_origin_slot() {
     b.run(3_000);
     let _ = a.take_tx();
     let _ = b.take_tx();
-    let mut buf = [0u8; 255];
+    let mut buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
     while a.app.pop_ble_tx_frame_routed(&mut buf).is_some() {}
     while b.app.pop_ble_tx_frame_routed(&mut buf).is_some() {}
 
@@ -5014,49 +5159,76 @@ fn pr7_ble_copy_never_cancels_lora_relay_and_hub_never_echoes_origin_slot() {
         "Genuine overheard LoRa relay must still cancel Client's queued LoRa relay"
     );
 
-    // Hub bounce-back test: 2-slot hub receives a BLE frame on slot 0 -> emits origin=Some(0),
-    // target=None so the per-slot GATT notifier sends only to slot 1 (zero echo to slot 0).
+    // Hub bounce-back test: 2-slot hub receives a verified KSLF frame on slot 0 -> emits
+    // origin=Some(0), target=Some(1) sealed for slot 1 (zero echo back to slot 0).
     let mut hub = rig("PR7-HUB", NodeRole::Client);
     hub.app.set_ble_only_mode();
     hub.app.set_ble_hub_mode(true);
     let (p0_id, p0_beacon) = build_signed_beacon_frame([0x51; 32], 1, 1, 3, 3, 0);
     let (p1_id, _) = build_signed_beacon_frame([0x52; 32], 1, 1, 3, 3, 0);
-    hub.app
-        .set_ble_peer_connected(0, ble_piconet_info(*p0_id.node_id()), -42);
-    hub.app
-        .set_ble_peer_connected(1, ble_piconet_info(*p1_id.node_id()), -48);
-    // Drain initial BleLinkAuth challenges (must be targeted to slot 0 and slot 1 respectively).
-    let mut targets = Vec::new();
-    while let Some((_n, orig, tgt)) = hub.app.pop_ble_tx_frame_routed(&mut buf) {
-        assert_eq!(orig, None);
-        targets.push(tgt);
-    }
-    assert_eq!(targets, vec![Some(0), Some(1)]);
+    let p0_keys = verify_synthetic_ble_peer(
+        &mut hub,
+        0,
+        &p0_id,
+        [0x11; 32],
+        [0x21; 16],
+        true,
+        0x5100_0001,
+    );
+    let p1_keys = verify_synthetic_ble_peer(
+        &mut hub,
+        1,
+        &p1_id,
+        [0x12; 32],
+        [0x22; 16],
+        true,
+        0x5100_0002,
+    );
+    while hub.app.pop_ble_tx_frame_routed(&mut buf).is_some() {}
 
-    hub.app.on_ble_rx_frame(0, &p0_beacon, -42);
+    let mut p0_seq = 0u32;
+    let p0_env = seal_kslf(&p0_keys, &mut p0_seq, true, 0x5100_0001, None, &p0_beacon);
+    hub.app.on_ble_rx_frame(0, &p0_env, -42);
     let (fwd_len, orig_slot, tgt_slot) = hub
         .app
         .pop_ble_tx_frame_routed(&mut buf)
-        .expect("hub must forward slot-0 frame to slot 1");
-    assert_eq!(fwd_len, p0_beacon.len());
+        .expect("hub must forward verified slot-0 frame to verified slot 1");
+    assert_eq!(orig_slot, Some(0));
     assert_eq!(
-        orig_slot,
-        Some(0),
-        "origin_slot must tag slot 0 so GATT driver skips echoing back to slot 0"
+        tgt_slot,
+        Some(1),
+        "per-slot KSLF sealing must target ONLY slot 1 (zero echo to slot 0)"
     );
-    assert_eq!(tgt_slot, None);
-    assert_eq!(buf[0], 2, "hop_limit must decrement 3 -> 2 on hub relay");
+    let mut unwrapped = [0u8; 255];
+    let (fwd_meta, inner_len) = kestrel_core::piconet::open_ble_auth_frame(
+        &p1_keys.rx_key,
+        0,
+        &buf[..fwd_len],
+        &mut unwrapped,
+    )
+    .expect("slot 1 must open hub-sealed KSLF envelope");
+    assert_eq!(inner_len, p0_beacon.len());
+    assert_eq!(
+        unwrapped[0], 2,
+        "hop_limit must decrement 3 -> 2 on hub relay"
+    );
+    assert!(fwd_meta.orig_non_lora);
+    assert_eq!(fwd_meta.vouched_src_id, Some(*p0_id.node_id()));
 }
 
-/// PR #7 Blocking #2 + High #2:
+/// PR #7 Blocking #2 + High #2 + Allow-List:
 /// - Unconnected BLE slot frames are dropped with 0 LoRa TX and 0 BLE TX.
-/// - Connected-but-unverified BLE peers (even with spoofed PiconetInfo, bad BleLinkAuth sig,
-///   wrong nonce, or replayed nonce from a prior connection) drive 0 LoRa TX even with `ble_bridge on`.
-/// - Verified BLE peers can ONLY bridge direct 0-hop frames whose `src_id == verified_id` and
-///   `hop_limit == hop_start`; forged `src_id` or relayed (`hop_limit < hop_start`) frames drive 0 LoRa TX.
+/// - Connected-but-unverified BLE peers (spoofed PiconetInfo, bad KSLA v2 sig, replayed Resp)
+///   drive 0 LoRa TX even with `ble_bridge on`.
+/// - Verified BLE peers MUST ALSO be owner-approved (allow-list or pinned) AND send KSLF MAC'd
+///   direct 0-hop `orig_non_lora` frames; raw un-MAC'd frames on a verified slot are dropped;
+///   un-allowlisted verified strangers are refused non-silently (`ble_bridge_dropped_policy > 0`).
 #[test]
 fn pr7_unverified_ble_slot_and_default_off_bridge_drive_zero_lora_tx() {
-    use kestrel_core::piconet::BleLinkAuthMsg;
+    use kestrel_core::crypto::x25519_public;
+    use kestrel_core::piconet::{
+        BleLinkAuthMsg, BleLinkHello, BLE_AUTH_MAX_FRAME_LEN, BLE_LINK_FLAG_RADIO_LESS,
+    };
 
     let mut gw = rig("PR7-GW-AUTH", NodeRole::Client);
     gw.run(35_000);
@@ -5073,41 +5245,40 @@ fn pr7_unverified_ble_slot_and_default_off_bridge_drive_zero_lora_tx() {
     gw.app.on_ble_rx_frame(1, &alice_0hop, -45);
     gw.run(2_000);
     assert!(gw.out().contains("BleSlotNotConnected"));
-    assert!(
-        gw.take_tx().is_empty(),
-        "unconnected slot must drive 0 LoRa TX"
-    );
-    let mut bbuf = [0u8; 255];
+    assert!(gw.take_tx().is_empty());
+    let mut bbuf = [0u8; BLE_AUTH_MAX_FRAME_LEN];
     assert!(gw.app.pop_ble_tx_frame_routed(&mut bbuf).is_none());
 
-    // 2. Connected slot 0 WITHOUT valid BleLinkAuth (spoofed PiconetInfo claiming alice_id).
+    // 2. Connected slot 0 WITHOUT valid KSLA v2 (corrupted Resp signature) -> MUST NOT verify!
     gw.app
         .set_ble_peer_connected(0, ble_piconet_info(*alice_id.node_id()), -45);
     let (clen, _, ctgt) = gw
         .app
         .pop_ble_tx_frame_routed(&mut bbuf)
-        .expect("connecting slot 0 must emit targeted BleLinkAuth challenge");
+        .expect("connecting subscribed slot 0 must emit targeted KSLA v2 Init");
     assert_eq!(ctgt, Some(0));
-    let challenge = BleLinkAuthMsg::decode(&bbuf[..clen]).expect("valid BleLinkAuth::Challenge");
-    let (challenger_id, nonce1) = match challenge {
-        BleLinkAuthMsg::Challenge {
-            challenger_id,
-            nonce,
-        } => (challenger_id, nonce),
-        _ => panic!("expected Challenge"),
+    let BleLinkAuthMsg::Init(init1) = BleLinkAuthMsg::decode(&bbuf[..clen]).unwrap() else {
+        panic!("expected KSLA v2 Init");
     };
-    assert_eq!(challenger_id, gw.app.node_id());
+    assert_eq!(init1.node_id, gw.app.node_id());
 
-    // Feed a forged BleLinkAuth::Response with corrupted signature -> MUST NOT verify!
-    let mut bad_resp = BleLinkAuthMsg::build_response(&alice_id, challenger_id, nonce1);
-    if let BleLinkAuthMsg::Response { ref mut ed_sig, .. } = bad_resp {
+    let a_eph_sk = [0x91; 32];
+    let a_hello = BleLinkHello {
+        node_id: *alice_id.node_id(),
+        ed_pub: *alice_id.ed_pub(),
+        eph_pub: x25519_public(&a_eph_sk).unwrap(),
+        nonce: [0xA1; 16],
+        flags: BLE_LINK_FLAG_RADIO_LESS,
+        mesh_id: 0x1111_2222,
+    };
+    let mut bad_resp = BleLinkAuthMsg::build_resp(&alice_id, &init1, a_hello);
+    if let BleLinkAuthMsg::Resp { ref mut ed_sig, .. } = bad_resp {
         ed_sig[0] ^= 0xFF;
     }
-    let mut rbuf = [0u8; 160];
+    let mut rbuf = [0u8; 192];
     let rlen = bad_resp.encode(&mut rbuf).unwrap();
     gw.app.on_ble_rx_frame(0, &rbuf[..rlen], -45);
 
-    // Send Alice's genuine 0-hop beacon over still-unverified slot 0 -> MUST drive 0 LoRa TX!
     gw.app.on_ble_rx_frame(0, &alice_0hop, -45);
     gw.run(2_000);
     assert!(
@@ -5115,73 +5286,113 @@ fn pr7_unverified_ble_slot_and_default_off_bridge_drive_zero_lora_tx() {
         "unverified BLE peer must drive 0 LoRa TX even when ble_bridge is ON"
     );
 
-    // 3. Complete valid 1-RTT Ed25519 BleLinkAuth for Alice on slot 0.
-    let good_resp = BleLinkAuthMsg::build_response(&alice_id, challenger_id, nonce1);
-    let rlen = good_resp.encode(&mut rbuf).unwrap();
+    // 3. Complete valid mutual KSLA v2 for Alice on slot 0 (NOT yet allow-listed!).
+    gw.app.set_ble_peer_disconnected(0);
+    let a_keys = verify_synthetic_ble_peer(
+        &mut gw,
+        0,
+        &alice_id,
+        a_eph_sk,
+        [0xA2; 16],
+        true,
+        0x1111_2222,
+    );
+    let mut a_seq = 0u32;
+
+    // 3a. Raw un-MAC'd frame on verified slot 0 MUST be dropped (no downgrade!).
     gw.clear_out();
-    gw.app.on_ble_rx_frame(0, &rbuf[..rlen], -45);
-    assert!(gw.out().contains("verified=true"));
+    gw.app.on_ble_rx_frame(0, &alice_0hop, -45);
+    assert!(gw.out().contains("unauthenticated_frame_on_verified_slot"));
+    gw.run(1_500);
+    assert!(gw.take_tx().is_empty());
 
-    // 3a. Spoofed third-party src_id (Charlie) arriving over Alice's verified slot 0 -> 0 LoRa TX!
-    gw.app.on_ble_rx_frame(0, &charlie_0hop, -45);
-    gw.run(2_000);
+    // 3b. Verified Alice (NOT in owner allow-list / not pinned) -> refused non-silently, 0 LoRa TX!
+    let (_, alice_0hop_1b) = build_signed_beacon_frame([0x61; 32], 1, 20, 3, 3, 0);
+    let env_unallowed = seal_kslf(&a_keys, &mut a_seq, true, 0x1111_2222, None, &alice_0hop_1b);
+    gw.clear_out();
+    gw.app.on_ble_rx_frame(0, &env_unallowed, -45);
+    gw.run(1_500);
     assert!(
         gw.take_tx().is_empty(),
-        "third-party src_id != verified_peer_id must NEVER be bridged to LoRa"
+        "verified stranger not in allow-list must NOT be bridged onto LoRa"
     );
+    assert!(gw.out().contains("drop=not_allowlisted"));
+    assert_eq!(gw.app.ble_bridge_drop_counts().1, 1);
 
-    // 3b. Relayed frame (hop_limit=2 < hop_start=3) from Alice -> 0 LoRa TX (prevents LoRa->BLE->LoRa)!
-    gw.app.on_ble_rx_frame(0, &alice_relayed, -45);
-    gw.run(2_000);
+    // 3c. Add Alice to owner allow-list -> check third-party src_id and relayed frames still blocked.
+    assert!(gw.app.add_ble_bridge_allow(*alice_id.node_id()));
+    let env_charlie = seal_kslf(&a_keys, &mut a_seq, true, 0x1111_2222, None, &charlie_0hop);
+    gw.app.on_ble_rx_frame(0, &env_charlie, -45);
+    gw.run(1_500);
     assert!(
         gw.take_tx().is_empty(),
-        "relayed frame (hop_limit < hop_start) must NEVER be bridged BLE->LoRa"
+        "third-party src_id != verified_peer_id without radio-less hub vouch must NEVER bridge"
     );
 
-    // 3c. Direct 0-hop frame from verified Alice (src_id == verified_id && hop_limit == hop_start)
-    //     -> DOES bridge onto LoRa (1 TX)!
-    let (_, alice_0hop_2) = build_signed_beacon_frame([0x61; 32], 1, 3, 3, 3, 0);
-    gw.app.on_ble_rx_frame(0, &alice_0hop_2, -45);
+    let env_relayed = seal_kslf(&a_keys, &mut a_seq, true, 0x1111_2222, None, &alice_relayed);
+    gw.app.on_ble_rx_frame(0, &env_relayed, -45);
+    gw.run(1_500);
+    assert!(
+        gw.take_tx().is_empty(),
+        "relayed frame (hop_limit < hop_start) must NEVER be bridged directly BLE->LoRa"
+    );
+
+    // 3d. Direct 0-hop `orig_non_lora` KSLF frame from allow-listed verified Alice -> bridges ONCE!
+    let (_, alice_0hop_2) = build_signed_beacon_frame([0x61; 32], 1, 30, 3, 3, 0);
+    let env_ok = seal_kslf(&a_keys, &mut a_seq, true, 0x1111_2222, None, &alice_0hop_2);
+    gw.app.on_ble_rx_frame(0, &env_ok, -45);
     gw.run(2_000);
     let bridged = gw.take_tx();
     assert_eq!(
         bridged.len(),
         1,
-        "verified 0-hop BLE peer frame must bridge onto LoRa once when ble_bridge ON"
+        "allow-listed verified 0-hop BLE peer KSLF frame must bridge onto LoRa once"
     );
     assert_eq!(
         bridged[0][0], 2,
         "bridged frame hop_limit must decrement 3 -> 2"
     );
 
-    // 4. Disconnect + reconnect slot 0 -> replaying old `good_resp` (stale nonce1) MUST fail!
+    // 4. Replaying the same KSLF frame (same seq) MUST be rejected by monotonic seq check!
+    gw.clear_out();
+    gw.app.on_ble_rx_frame(0, &env_ok, -45);
+    assert!(gw.out().contains("drop=kslf_mac_or_replay"));
+    gw.run(1_500);
+    assert!(gw.take_tx().is_empty());
+
+    // 5. Disconnect + reconnect slot 0 -> old KSLF keys & old KSLA Resp MUST fail!
     gw.app.set_ble_peer_disconnected(0);
     gw.app
         .set_ble_peer_connected(0, ble_piconet_info(*alice_id.node_id()), -45);
     let (clen2, _, _) = gw.app.pop_ble_tx_frame_routed(&mut bbuf).unwrap();
-    let nonce2 = match BleLinkAuthMsg::decode(&bbuf[..clen2]).unwrap() {
-        BleLinkAuthMsg::Challenge { nonce, .. } => nonce,
-        _ => panic!("expected Challenge"),
+    let BleLinkAuthMsg::Init(init2) = BleLinkAuthMsg::decode(&bbuf[..clen2]).unwrap() else {
+        panic!("expected KSLA v2 Init");
     };
     assert_ne!(
-        nonce1, nonce2,
+        init1.nonce, init2.nonce,
         "fresh connection must issue fresh TRNG nonce"
     );
-    gw.app.on_ble_rx_frame(0, &rbuf[..rlen], -45); // replay response for old nonce1
-    let (_, alice_0hop_3) = build_signed_beacon_frame([0x61; 32], 1, 4, 3, 3, 0);
-    gw.app.on_ble_rx_frame(0, &alice_0hop_3, -45);
+    let stale_resp = BleLinkAuthMsg::build_resp(&alice_id, &init1, a_hello);
+    let srlen = stale_resp.encode(&mut rbuf).unwrap();
+    gw.app.on_ble_rx_frame(0, &rbuf[..srlen], -45);
+    let (_, alice_0hop_3) = build_signed_beacon_frame([0x61; 32], 1, 40, 3, 3, 0);
+    let env_stale = seal_kslf(&a_keys, &mut a_seq, true, 0x1111_2222, None, &alice_0hop_3);
+    gw.app.on_ble_rx_frame(0, &env_stale, -45);
     gw.run(2_000);
     assert!(
         gw.take_tx().is_empty(),
-        "replayed BleLinkAuth response from prior connection must NOT verify slot or bridge LoRa TX"
+        "stale KSLA v2 Resp & old link keys after reconnect must NOT verify or bridge"
     );
 }
 
-/// PR #7 Production Companion CLI (`@KS` Noise_XX), persistence (`ble_cfg.bin`), parser safety,
-/// and Slot 3 NodeId-verified cross-piconet uplink gate.
+/// PR #7 Production Companion CLI (`@KS` Noise_XX), persistence (`ble_cfg.bin` KBC2 incl. allow-list
+/// and `mesh_id`), parser safety, and Slot 3 NodeId-verified cross-piconet uplink gate.
 #[test]
 fn pr7_companion_persists_ble_bridge_and_nodeid_uplink_fail_closed() {
-    use kestrel_core::piconet::BleLinkAuthMsg;
+    use kestrel_core::crypto::x25519_public;
+    use kestrel_core::piconet::{
+        BleLinkAuthMsg, BleLinkHello, BLE_AUTH_MAX_FRAME_LEN, BLE_LINK_FLAG_RADIO_LESS,
+    };
 
     let store = Rc::new(RefCell::new(StoreState::default()));
     let mut r = rig_with(
@@ -5193,30 +5404,25 @@ fn pr7_companion_persists_ble_bridge_and_nodeid_uplink_fail_closed() {
     );
     let mut sess = pair_companion(&mut r, 0x33);
 
-    // Fresh boot defaults: both ble_bridge and ble_uplink OFF.
+    // Fresh boot defaults: both ble_bridge and ble_uplink OFF, allow-list empty.
     let br_s = companion_cmd(&mut r, &mut sess, "ble_bridge status");
-    assert!(br_s.contains("ok ble_bridge=off"), "got: {br_s}");
+    assert!(
+        br_s.contains("ok ble_bridge=off") && br_s.contains("allow=0"),
+        "got: {br_s}"
+    );
     let ul_s = companion_cmd(&mut r, &mut sess, "ble_uplink status");
     assert!(
         ul_s.contains("ok ble_uplink=off") && ul_s.contains("target=none"),
         "got: {ul_s}"
     );
 
-    // Reject name-based & all-zero uplink targets!
-    let bad_name = companion_cmd(&mut r, &mut sess, "ble_uplink on KS-T3S3");
-    assert!(
-        bad_name.starts_with("err "),
-        "must reject name-based uplink: {bad_name}"
-    );
-    assert!(!r.app.ble_uplink_enabled());
-    let bad_zero = companion_cmd(&mut r, &mut sess, "ble_uplink on 0000000000000000");
-    assert!(
-        bad_zero.starts_with("err "),
-        "must reject zero NodeId: {bad_zero}"
-    );
+    // Reject name-based & all-zero uplink targets and zero mesh_id!
+    assert!(companion_cmd(&mut r, &mut sess, "ble_uplink on KS-T3S3").starts_with("err "));
+    assert!(companion_cmd(&mut r, &mut sess, "ble_uplink on 0000000000000000").starts_with("err "));
+    assert!(companion_cmd(&mut r, &mut sess, "mesh 00000000").starts_with("err "));
     assert!(!r.app.ble_uplink_enabled());
 
-    // Configure exact 16-hex NodeId for Slot 3 uplink and enable ble_bridge.
+    // Configure exact 16-hex NodeId for Slot 3 uplink, add allow-list entry, set mesh_id, enable ble_bridge.
     let (target_id, target_beacon) = build_signed_beacon_frame([0x77; 32], 1, 1, 3, 3, 0);
     let (impostor_id, impostor_beacon) = build_signed_beacon_frame([0x78; 32], 1, 1, 3, 3, 0);
     let target_hex = hex(target_id.node_id());
@@ -5228,6 +5434,20 @@ fn pr7_companion_persists_ble_bridge_and_nodeid_uplink_fail_closed() {
             && ok_ul.contains("saved=true"),
         "got: {ok_ul}"
     );
+    let ok_al = companion_cmd(
+        &mut r,
+        &mut sess,
+        &format!("ble_bridge_allow add {target_hex}"),
+    );
+    assert!(
+        ok_al.contains("ok ble_bridge_allow_added=") && ok_al.contains("saved=true"),
+        "got: {ok_al}"
+    );
+    let ok_mesh = companion_cmd(&mut r, &mut sess, "mesh cafe1234");
+    assert!(
+        ok_mesh.contains("ok mesh=cafe1234") && ok_mesh.contains("saved=true"),
+        "got: {ok_mesh}"
+    );
     let ok_br = companion_cmd(&mut r, &mut sess, "ble_bridge on");
     assert!(
         ok_br.contains("ok ble_bridge=on") && ok_br.contains("saved=true"),
@@ -5235,11 +5455,14 @@ fn pr7_companion_persists_ble_bridge_and_nodeid_uplink_fail_closed() {
     );
     let st = companion_cmd(&mut r, &mut sess, "status");
     assert!(
-        st.contains("ble_brg=on") && st.contains("ble_upl=on"),
+        st.contains("ble_brg=on")
+            && st.contains("ble_allow=1")
+            && st.contains("ble_upl=on")
+            && st.contains("mesh=cafe1234"),
         "got: {st}"
     );
 
-    // Reboot on the same persistent Store: both settings & target NodeId MUST survive!
+    // Reboot on the same persistent Store: ALL KBC2 settings MUST survive!
     drop(r);
     let mut r2 = rig_with(
         "PR7-PERSIST",
@@ -5248,15 +5471,11 @@ fn pr7_companion_persists_ble_bridge_and_nodeid_uplink_fail_closed() {
         store.clone(),
         false,
     );
-    assert!(
-        r2.app.ble_lora_bridge_enabled(),
-        "ble_bridge=on must persist across reboot"
-    );
-    assert!(
-        r2.app.ble_uplink_enabled(),
-        "ble_uplink=on must persist across reboot"
-    );
+    assert!(r2.app.ble_lora_bridge_enabled());
+    assert!(r2.app.ble_uplink_enabled());
     assert_eq!(r2.app.ble_uplink_target_id(), Some(*target_id.node_id()));
+    assert!(r2.app.is_ble_bridge_allowed(target_id.node_id()));
+    assert_eq!(r2.app.effective_mesh_id(), 0xcafe_1234);
     let req = r2
         .app
         .take_ble_uplink_request()
@@ -5265,75 +5484,105 @@ fn pr7_companion_persists_ble_bridge_and_nodeid_uplink_fail_closed() {
 
     // Slot 3 uplink verification gate: impostor NodeId on Slot 3 MUST be rejected & forward 0 frames!
     let (local_peer, _) = build_signed_beacon_frame([0x79; 32], 1, 1, 3, 3, 0);
-    r2.app
-        .set_ble_peer_connected(0, ble_piconet_info(*local_peer.node_id()), -44);
+    let lp_keys = verify_synthetic_ble_peer(
+        &mut r2,
+        0,
+        &local_peer,
+        [0x31; 32],
+        [0x41; 16],
+        true,
+        0x3333_0001,
+    );
+    let mut bbuf = [0u8; BLE_AUTH_MAX_FRAME_LEN];
+    while r2.app.pop_ble_tx_frame_routed(&mut bbuf).is_some() {}
+
     r2.app
         .set_ble_peer_connected(3, ble_piconet_info(*impostor_id.node_id()), -48);
-    let mut bbuf = [0u8; 255];
-    let mut slot3_chal = None;
-    while let Some((n, _, tgt)) = r2.app.pop_ble_tx_frame_routed(&mut bbuf) {
-        if tgt == Some(3) {
-            slot3_chal = Some(BleLinkAuthMsg::decode(&bbuf[..n]).unwrap());
-        }
-    }
-    let (cid, nonce_imp) = match slot3_chal.unwrap() {
-        BleLinkAuthMsg::Challenge {
-            challenger_id,
-            nonce,
-        } => (challenger_id, nonce),
-        _ => panic!("expected Challenge"),
+    let (clen_i, _, tgt_i) = r2.app.pop_ble_tx_frame_routed(&mut bbuf).unwrap();
+    assert_eq!(tgt_i, Some(3));
+    let BleLinkAuthMsg::Init(init_imp) = BleLinkAuthMsg::decode(&bbuf[..clen_i]).unwrap() else {
+        panic!("expected KSLA v2 Init");
     };
-    let mut rbuf = [0u8; 160];
-    let imp_resp = BleLinkAuthMsg::build_response(&impostor_id, cid, nonce_imp);
-    let imp_len = imp_resp.encode(&mut rbuf).unwrap();
+    let imp_hello = BleLinkHello {
+        node_id: *impostor_id.node_id(),
+        ed_pub: *impostor_id.ed_pub(),
+        eph_pub: x25519_public(&[0x32; 32]).unwrap(),
+        nonce: [0x42; 16],
+        flags: BLE_LINK_FLAG_RADIO_LESS,
+        mesh_id: 0x3333_0002,
+    };
+    let mut rbuf = [0u8; 192];
+    let imp_len = BleLinkAuthMsg::build_resp(&impostor_id, &init_imp, imp_hello)
+        .encode(&mut rbuf)
+        .unwrap();
     r2.clear_out();
     r2.app.on_ble_rx_frame(3, &rbuf[..imp_len], -48);
     assert!(r2.out().contains("uplink_target_mismatch"));
     assert!(!r2.app.ble_uplink_verified());
+    while r2.app.pop_ble_tx_frame_routed(&mut bbuf).is_some() {}
     r2.app.on_ble_rx_frame(3, &impostor_beacon, -48);
     assert!(
         r2.app.pop_ble_tx_frame_routed(&mut bbuf).is_none(),
         "unverified Slot 3 impostor must NOT forward frames to Slot 0"
     );
 
-    // Genuine target_id on Slot 3 verifies cleanly and forwards to Slot 0!
+    // Genuine target_id on Slot 3 verifies cleanly and forwards KSLF to verified Slot 0!
     r2.app.set_ble_peer_disconnected(3);
-    r2.app
-        .set_ble_peer_connected(3, ble_piconet_info(*target_id.node_id()), -46);
-    let (clen, _, tgt) = r2.app.pop_ble_tx_frame_routed(&mut bbuf).unwrap();
-    assert_eq!(tgt, Some(3));
-    let (cid2, nonce_ok) = match BleLinkAuthMsg::decode(&bbuf[..clen]).unwrap() {
-        BleLinkAuthMsg::Challenge {
-            challenger_id,
-            nonce,
-        } => (challenger_id, nonce),
-        _ => panic!("expected Challenge"),
-    };
-    let ok_resp = BleLinkAuthMsg::build_response(&target_id, cid2, nonce_ok);
-    let ok_len = ok_resp.encode(&mut rbuf).unwrap();
-    r2.app.on_ble_rx_frame(3, &rbuf[..ok_len], -46);
+    let tgt_keys = verify_synthetic_ble_peer(
+        &mut r2,
+        3,
+        &target_id,
+        [0x33; 32],
+        [0x43; 16],
+        true,
+        0x3333_0003,
+    );
     assert!(r2.app.ble_uplink_verified());
-    r2.app.on_ble_rx_frame(3, &target_beacon, -46);
-    let (fwd_n, orig, _) = r2
+    while r2.app.pop_ble_tx_frame_routed(&mut bbuf).is_some() {}
+    let mut t_seq = 0u32;
+    let t_env = seal_kslf(
+        &tgt_keys,
+        &mut t_seq,
+        true,
+        0x3333_0003,
+        None,
+        &target_beacon,
+    );
+    r2.app.on_ble_rx_frame(3, &t_env, -46);
+    let (fwd_n, orig, tgt) = r2
         .app
         .pop_ble_tx_frame_routed(&mut bbuf)
-        .expect("verified Slot 3 target must forward to Slot 0");
-    assert_eq!(fwd_n, target_beacon.len());
+        .expect("verified Slot 3 target must forward KSLF to verified Slot 0");
     assert_eq!(orig, Some(3));
+    assert_eq!(tgt, Some(0));
+    let mut inner = [0u8; 255];
+    let (_, inner_len) =
+        kestrel_core::piconet::open_ble_auth_frame(&lp_keys.rx_key, 0, &bbuf[..fwd_n], &mut inner)
+            .expect("slot 0 must authenticate forwarded KSLF envelope");
+    assert_eq!(inner_len, target_beacon.len());
 
-    // Parser bug fix: `ble_uplink off <anything>` MUST disable (not treat "off foo" as a target)!
+    // Parser bug fix + allow-list del/clear:
     let mut sess2 = pair_companion(&mut r2, 0x33);
     let off_res = companion_cmd(&mut r2, &mut sess2, "ble_uplink off trailing_garbage");
     assert!(off_res.contains("ok ble_uplink=off"), "got: {off_res}");
     assert!(!r2.app.ble_uplink_enabled());
+    let del_res = companion_cmd(
+        &mut r2,
+        &mut sess2,
+        &format!("ble_bridge_allow del {target_hex}"),
+    );
+    assert!(
+        del_res.contains("ok ble_bridge_allow_removed="),
+        "got: {del_res}"
+    );
+    assert!(!r2.app.is_ble_bridge_allowed(target_id.node_id()));
 }
 
 /// PR #7 Dedicated 20% BLE->LoRa bridge sub-budget under EU868 1% (`EU868_G1`, cap `7,200 ms/hr`):
-/// bridging caps cleanly at `7,200 ms/hr` WITHOUT starving local LoRa TX or genuine LoRa relays!
+/// bridging caps cleanly at `7,200 ms/hr` with non-silent R4 refusal logging & counter increment,
+/// while preserving local TX reserve and genuine LoRa relay capacity!
 #[test]
 fn pr7_ble_bridge_20pct_sub_budget_on_eu1pct_never_starves_local_or_lora_relay() {
-    use kestrel_core::piconet::BleLinkAuthMsg;
-
     let mut gw = rig("PR7-EU1-BRIDGE", NodeRole::Client);
     let mut sess = pair_companion(&mut gw, 0x44);
     let reg = companion_cmd(&mut gw, &mut sess, "region eu868_1");
@@ -5352,30 +5601,26 @@ fn pr7_ble_bridge_20pct_sub_budget_on_eu1pct_never_starves_local_or_lora_relay()
     gw.run(25_000);
     let _ = gw.take_tx();
 
-    // Connect and verify Alice on Slot 0 via live Ed25519 BleLinkAuth.
+    // Connect, verify via KSLA v2, and allow-list radio-less Alice on Slot 0.
     let (alice_id, _) = build_signed_beacon_frame([0x81; 32], 1, 1, 3, 3, 0);
-    gw.app
-        .set_ble_peer_connected(0, ble_piconet_info(*alice_id.node_id()), -42);
-    let mut bbuf = [0u8; 255];
-    let (clen, _, _) = gw.app.pop_ble_tx_frame_routed(&mut bbuf).unwrap();
-    let (cid, nonce) = match BleLinkAuthMsg::decode(&bbuf[..clen]).unwrap() {
-        BleLinkAuthMsg::Challenge {
-            challenger_id,
-            nonce,
-        } => (challenger_id, nonce),
-        _ => panic!("expected Challenge"),
-    };
-    let resp = BleLinkAuthMsg::build_response(&alice_id, cid, nonce);
-    let mut rbuf = [0u8; 160];
-    let rlen = resp.encode(&mut rbuf).unwrap();
-    gw.app.on_ble_rx_frame(0, &rbuf[..rlen], -42);
+    assert!(gw.app.add_ble_bridge_allow(*alice_id.node_id()));
+    let a_keys = verify_synthetic_ble_peer(
+        &mut gw,
+        0,
+        &alice_id,
+        [0x41; 32],
+        [0x51; 16],
+        true,
+        0x8100_0001,
+    );
+    let mut a_seq = 0u32;
 
-    // Feed verified 0-hop beacons from Alice, advancing 12 s every 3 frames so OpaqueRateLimiter
-    // stays open, until the dedicated 20% BLE bridge sub-budget (7,200 ms) caps!
+    // Feed verified KSLF 0-hop beacons from Alice until the 20% sub-budget (7,200 ms) caps!
     let mut total_bridged = 0usize;
     for seq in 1u32..=60 {
         let (_, frame) = build_signed_beacon_frame([0x81; 32], 1, seq, 3, 3, 0);
-        gw.app.on_ble_rx_frame(0, &frame, -42);
+        let env = seal_kslf(&a_keys, &mut a_seq, true, 0x8100_0001, None, &frame);
+        gw.app.on_ble_rx_frame(0, &env, -42);
         gw.run(1_000);
         total_bridged += gw.take_tx().len();
         if seq % 3 == 0 {
@@ -5385,66 +5630,55 @@ fn pr7_ble_bridge_20pct_sub_budget_on_eu1pct_never_starves_local_or_lora_relay()
     }
     let (used_ms, cap_ms) = gw.app.ble_bridge_budget_ms();
     assert_eq!(cap_ms, 7_200);
-    assert!(
-        total_bridged > 0 && total_bridged < 60,
-        "expected bridge cap, bridged={total_bridged}"
-    );
-    assert!(
-        used_ms <= cap_ms,
-        "bridge sub-budget exceeded: {used_ms} > {cap_ms}"
-    );
-    assert!(
-        used_ms + 600 >= cap_ms,
-        "bridge sub-budget should be saturated (1 SF9/BW125 beacon ~= 555 ms): {used_ms}/{cap_ms}"
-    );
+    assert!(total_bridged > 0 && total_bridged < 60);
+    assert!(used_ms <= cap_ms);
+    assert!(used_ms + 600 >= cap_ms);
 
-    // Further BLE frames from Alice MUST now be refused (0 additional LoRa TX).
+    // R4 non-silent refusal check: further BLE frames MUST log & increment `ble_bridge_dropped_duty`.
     let (_, extra_ble) = build_signed_beacon_frame([0x81; 32], 1, 99, 3, 3, 0);
-    gw.app.on_ble_rx_frame(0, &extra_ble, -42);
+    let extra_env = seal_kslf(&a_keys, &mut a_seq, true, 0x8100_0001, None, &extra_ble);
+    gw.clear_out();
+    gw.app.on_ble_rx_frame(0, &extra_env, -42);
     gw.run(1_500);
-    assert!(
-        gw.take_tx().is_empty(),
-        "saturated 20% BLE bridge sub-budget must refuse further BLE->LoRa bridging"
-    );
+    assert!(gw.take_tx().is_empty());
+    assert!(gw.out().contains("drop=duty_subbudget_exhausted"));
+    assert!(gw.app.ble_bridge_drop_counts().0 >= 1);
 
     // CRITICAL: Neither local LoRa TX nor genuine LoRa->LoRa relaying may be starved!
     gw.app.trigger_beacon();
     gw.run(500);
-    assert_eq!(
-        gw.take_tx().len(),
-        1,
-        "local beacon must transmit on LoRa when BLE bridge sub-budget is full"
-    );
+    assert_eq!(gw.take_tx().len(), 1);
 
     let (_, lora_neighbor) = build_signed_beacon_frame([0x82; 32], 1, 1, 3, 3, 0);
     gw.rf_rx(&lora_neighbor);
     gw.run(4_000);
-    assert_eq!(
-        gw.take_tx().len(),
-        1,
-        "genuine LoRa neighbor relay must still transmit when BLE bridge sub-budget is full"
-    );
+    assert_eq!(gw.take_tx().len(), 1);
 }
 
 /// PR #7 Independent `PiconetRateLimiter` (20/s) + `PiconetSeenRing`, last-hop `hop_limit == 0`
 /// LoRa->BLE delivery, and local BLE mirroring decoupled from LoRa CAD/SPI/duty faults.
 #[test]
 fn pr7_independent_piconet_rate_seen_last_hop_and_local_ble_decoupling() {
-    let mut bbuf = [0u8; 255];
+    let mut bbuf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
 
     // 1. 60 LoRa->BLE frames at 4/s (exceeds LoRa's 20/10s OpaqueRateLimiter) -> 60/60 forwarded!
     let mut bridge = rig("PR7-RATE-L2B", NodeRole::Client);
     let (p0, _) = build_signed_beacon_frame([0x91; 32], 1, 1, 3, 3, 0);
-    bridge
-        .app
-        .set_ble_peer_connected(0, ble_piconet_info(*p0.node_id()), -45);
+    let _p0_keys = verify_synthetic_ble_peer(
+        &mut bridge,
+        0,
+        &p0,
+        [0x61; 32],
+        [0x71; 16],
+        true,
+        0x9100_0001,
+    );
     bridge.run(35_000);
     let _ = bridge.take_tx();
     while bridge.app.pop_ble_tx_frame_routed(&mut bbuf).is_some() {}
 
     let mut l2b_count = 0usize;
     for seq in 1u32..=60 {
-        // Alternate between hop_limit=3 and hop_limit=0 (last-hop edge of LoRa horizon!).
         let hl = if seq % 5 == 0 { 0 } else { 3 };
         let (_, frame) = build_signed_beacon_frame([0x92; 32], 1, seq, 3, hl, 0);
         bridge.sh.now.set(bridge.sh.now.get() + 250);
@@ -5453,37 +5687,34 @@ fn pr7_independent_piconet_rate_seen_last_hop_and_local_ble_decoupling() {
             l2b_count += 1;
         }
     }
-    assert_eq!(
-        l2b_count, 60,
-        "all 60 LoRa->BLE frames (including hop_limit==0 last-hop frames!) at 4/s must forward to BLE"
-    );
+    assert_eq!(l2b_count, 60);
 
-    // 2. 60 Hub BLE->BLE frames at 4/s -> 60/60 forwarded from Slot 0 to Slot 1!
+    // 2. 60 Hub BLE->BLE frames at 4/s -> 60/60 forwarded from verified Slot 0 to verified Slot 1!
     let mut hub = rig("PR7-RATE-B2B", NodeRole::Client);
     hub.app.set_ble_only_mode();
     hub.app.set_ble_hub_mode(true);
     let (h0, _) = build_signed_beacon_frame([0x93; 32], 1, 1, 3, 3, 0);
     let (h1, _) = build_signed_beacon_frame([0x94; 32], 1, 1, 3, 3, 0);
-    hub.app
-        .set_ble_peer_connected(0, ble_piconet_info(*h0.node_id()), -40);
-    hub.app
-        .set_ble_peer_connected(1, ble_piconet_info(*h1.node_id()), -42);
+    let h0_keys =
+        verify_synthetic_ble_peer(&mut hub, 0, &h0, [0x62; 32], [0x72; 16], true, 0x9300_0001);
+    let _h1_keys =
+        verify_synthetic_ble_peer(&mut hub, 1, &h1, [0x63; 32], [0x73; 16], true, 0x9400_0001);
     while hub.app.pop_ble_tx_frame_routed(&mut bbuf).is_some() {}
 
     let mut b2b_count = 0usize;
+    let mut h0_seq = 0u32;
     for seq in 1u32..=60 {
         let (_, frame) = build_signed_beacon_frame([0x93; 32], 1, seq, 3, 3, 0);
+        let env = seal_kslf(&h0_keys, &mut h0_seq, true, 0x9300_0001, None, &frame);
         hub.sh.now.set(hub.sh.now.get() + 250);
-        hub.app.on_ble_rx_frame(0, &frame, -40);
-        while let Some((_n, orig, _)) = hub.app.pop_ble_tx_frame_routed(&mut bbuf) {
+        hub.app.on_ble_rx_frame(0, &env, -40);
+        while let Some((_n, orig, tgt)) = hub.app.pop_ble_tx_frame_routed(&mut bbuf) {
             assert_eq!(orig, Some(0));
+            assert_eq!(tgt, Some(1));
             b2b_count += 1;
         }
     }
-    assert_eq!(
-        b2b_count, 60,
-        "all 60 hub BLE->BLE frames at 4/s must forward independently of LoRa rate limits"
-    );
+    assert_eq!(b2b_count, 60);
 
     // 3. Local send mirrors to BLE IMMEDIATELY even when LoRa CAD is permanently busy or SPI fails!
     let mut cad_node = rig_with(
@@ -5493,9 +5724,15 @@ fn pr7_independent_piconet_rate_seen_last_hop_and_local_ble_decoupling() {
         store_with_region(TEST_REGION_US915),
         true,
     );
-    cad_node
-        .app
-        .set_ble_peer_connected(0, ble_piconet_info(*p0.node_id()), -44);
+    let _cad_p0 = verify_synthetic_ble_peer(
+        &mut cad_node,
+        0,
+        &p0,
+        [0x64; 32],
+        [0x74; 16],
+        true,
+        0x9500_0001,
+    );
     while cad_node.app.pop_ble_tx_frame_routed(&mut bbuf).is_some() {}
     cad_node.sh.cad_busy_remaining.set(20);
     cad_node.sh.fail_spi.set(true);
@@ -5504,10 +5741,7 @@ fn pr7_independent_piconet_rate_seen_last_hop_and_local_ble_decoupling() {
         cad_node.app.pop_ble_tx_frame_routed(&mut bbuf).is_some(),
         "local TX must mirror to BLE immediately even when LoRa CAD/SPI fails!"
     );
-    assert!(
-        cad_node.take_tx().is_empty(),
-        "LoRa TX has not succeeded (SPI faulted), yet BLE already delivered the frame"
-    );
+    assert!(cad_node.take_tx().is_empty());
 }
 
 /// PR #7 T-Dongle-S3 clean `ble_only` boot (no `RADIO FAULT`, no `Listening ...MHz`),
@@ -5581,7 +5815,7 @@ fn pr7_ble_only_tdongle_clean_boot_spurious_disconnect_and_direct_dm_fast_path()
     connect_and_verify_ble(&mut a, 0, &mut b, 0);
 
     // Exchange beacons over BLE so both KeyStores know each other's public keys.
-    let mut bbuf = [0u8; 255];
+    let mut bbuf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
     a.run(25_000);
     b.run(25_000);
     let _ = a.take_tx();
@@ -5662,5 +5896,732 @@ fn pr7_ble_only_tdongle_clean_boot_spurious_disconnect_and_direct_dm_fast_path()
     assert!(
         b.take_tx().is_empty(),
         "verified BLE DM ACK must use 0 LoRa TX on receiver"
+    );
+}
+
+/// PR #7 Must-Fix #1 (`81b1283`): A BLE copy arriving BEFORE the LoRa copy on `C -> A -> B`
+/// MUST NEVER suppress `A`'s LoRa relay (8/8 beacons & group frames), MUST NOT inflate
+/// `replay_drops`, and MUST NOT allow an unauthenticated BLE peer to suppress LoRa relays either!
+#[test]
+fn pr7_ble_first_copy_never_suppresses_lora_relay() {
+    let mut a = rig("PR7-MF1-A", NodeRole::Client);
+    let mut b = rig("PR7-MF1-B", NodeRole::Client);
+    let (p_id, _) = build_signed_beacon_frame([0xB1; 32], 1, 1, 3, 3, 0);
+    let p_keys =
+        verify_synthetic_ble_peer(&mut a, 0, &p_id, [0xB2; 32], [0xB3; 16], true, 0xB100_0001);
+    let mut p_seq = 0u32;
+
+    // Settle past boot beacons.
+    a.run(35_000);
+    b.run(35_000);
+    let _ = a.take_tx();
+    let _ = b.take_tx();
+
+    let mut sa = pair_companion(&mut a, 0x71);
+    let status_before = companion_cmd(&mut a, &mut sa, "status");
+    let parse_replay = |s: &str| -> u32 {
+        s.split_whitespace()
+            .find_map(|tok| tok.strip_prefix("replay="))
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0)
+    };
+    let replay_before = parse_replay(&status_before);
+
+    // 1. 8 distinct 3-hop beacons from C: for EVERY frame, BLE copy arrives at A FIRST,
+    //    then genuine LoRa copy from C arrives 50 ms later -> A MUST relay 8/8 onto LoRa!
+    let mut relayed_total = 0usize;
+    let mut b_received = 0usize;
+    for seq in 1u32..=8 {
+        let (_c_id, c_frame) = build_signed_beacon_frame([0xC1; 32], 1, seq, 3, 3, 0);
+        let ble_env = seal_kslf(&p_keys, &mut p_seq, false, 0xC100_0001, None, &c_frame);
+        a.app.on_ble_rx_frame(0, &ble_env, -44);
+        a.run(50);
+        // Now the genuine LoRa copy from C arrives at A!
+        a.rf_rx(&c_frame);
+        a.run(4_000);
+        let txs = a.take_tx();
+        assert_eq!(
+            txs.len(),
+            1,
+            "seq={seq}: BLE-first arrival must NOT suppress LoRa relay on A!"
+        );
+        assert_eq!(
+            txs[0][0], 2,
+            "relayed frame hop_limit must decrement 3 -> 2"
+        );
+        relayed_total += 1;
+
+        b.clear_out();
+        b.rf_rx(&txs[0]);
+        if b.out().contains("[KESTREL BEACON]") {
+            b_received += 1;
+        }
+        // Step past beacon min interval cleanly.
+        a.sh.now.set(a.sh.now.get() + 2_000);
+        b.sh.now.set(b.sh.now.get() + 2_000);
+    }
+    assert_eq!(
+        relayed_total, 8,
+        "A must relay 8/8 BLE-first frames on LoRa"
+    );
+    assert_eq!(b_received, 8, "B must receive all 8 relayed frames from A");
+
+    let status_after = companion_cmd(&mut a, &mut sa, "status");
+    let replay_after = parse_replay(&status_after);
+    assert_eq!(
+        replay_after, replay_before,
+        "LoRa copy of a BLE-first frame must NOT inflate replay_drops! before={status_before} after={status_after}"
+    );
+
+    // 2. Unauthenticated BLE peer on Slot 1 sends a raw frame FIRST before LoRa arrives ->
+    //    unauthenticated BLE frame is dropped AND genuine LoRa copy STILL relays cleanly!
+    let (unauth_id, _) = build_signed_beacon_frame([0xB4; 32], 1, 1, 3, 3, 0);
+    a.app
+        .set_ble_peer_connected(1, ble_piconet_info(*unauth_id.node_id()), -48);
+    let (_c2_id, c_frame_9) = build_signed_beacon_frame([0xC1; 32], 1, 9, 3, 3, 0);
+    a.app.on_ble_rx_frame(1, &c_frame_9, -48);
+    a.run(50);
+    a.rf_rx(&c_frame_9);
+    a.run(4_000);
+    let txs9 = a.take_tx();
+    assert_eq!(
+        txs9.len(),
+        1,
+        "unauthenticated BLE-first frame must NEVER suppress LoRa relay"
+    );
+
+    // 3. Mode A GroupData frames (when default production Mode A is active):
+    //    C sends 4 Mode A group messages -> BLE-relayed copy (hop_limit=2) reaches A FIRST ->
+    //    LoRa copy (hop_limit=3) reaches A 50 ms later -> A STILL relays 4/4 onto LoRa to B!
+    #[cfg(not(feature = "insecure-bench-group"))]
+    {
+        let mut c = rig("PR7-MF1-C", NodeRole::Client);
+        c.run(35_000);
+        let _ = c.take_tx();
+        // Exchange beacons A <-> C and C <-> B so KeyStores know C & A.
+        a.app.trigger_beacon();
+        b.app.trigger_beacon();
+        c.app.trigger_beacon();
+        for _ in 0..8 {
+            a.run(200);
+            b.run(200);
+            c.run(200);
+            for f in a.take_tx() {
+                b.rf_rx(&f);
+                c.rf_rx(&f);
+            }
+            for f in b.take_tx() {
+                a.rf_rx(&f);
+                c.rf_rx(&f);
+            }
+            for f in c.take_tx() {
+                a.rf_rx(&f);
+                b.rf_rx(&f);
+            }
+        }
+        let mut sb = pair_companion(&mut b, 0x72);
+        let mut sc = pair_companion(&mut c, 0x73);
+        let a_hex = hex(&a.app.node_id());
+        let b_hex = hex(&b.app.node_id());
+        let c_hex = hex(&c.app.node_id());
+
+        // Pairwise DMs C<->A and C<->B so Mode A SKDs distribute cleanly.
+        let _ = companion_cmd(&mut c, &mut sc, &format!("dm_init {a_hex}"));
+        for _ in 0..10 {
+            a.run(250);
+            c.run(250);
+            for f in c.take_tx() {
+                a.rf_rx(&f);
+            }
+            for f in a.take_tx() {
+                c.rf_rx(&f);
+            }
+        }
+        let _ = companion_cmd(&mut c, &mut sc, &format!("dm_init {b_hex}"));
+        for _ in 0..10 {
+            b.run(250);
+            c.run(250);
+            for f in c.take_tx() {
+                b.rf_rx(&f);
+            }
+            for f in b.take_tx() {
+                c.rf_rx(&f);
+            }
+        }
+
+        let gc = companion_cmd(&mut c, &mut sc, "group_create");
+        let gid_hex = gc
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("gid="))
+            .expect("gid")
+            .to_string();
+        assert!(companion_cmd(&mut a, &mut sa, &format!("group_join {gid_hex}")).contains("ok"));
+        assert!(companion_cmd(&mut b, &mut sb, &format!("group_join {gid_hex}")).contains("ok"));
+        assert!(companion_cmd(&mut c, &mut sc, &format!("group_add 0 {a_hex}")).contains("ok"));
+        assert!(companion_cmd(&mut c, &mut sc, &format!("group_add 0 {b_hex}")).contains("ok"));
+        assert!(companion_cmd(&mut a, &mut sa, &format!("group_add 0 {c_hex}")).contains("ok"));
+        assert!(companion_cmd(&mut b, &mut sb, &format!("group_add 0 {c_hex}")).contains("ok"));
+        for _ in 0..16 {
+            a.run(250);
+            b.run(250);
+            c.run(250);
+            for f in c.take_tx() {
+                a.rf_rx(&f);
+                b.rf_rx(&f);
+            }
+            for f in a.take_tx() {
+                c.rf_rx(&f);
+            }
+            for f in b.take_tx() {
+                c.rf_rx(&f);
+            }
+        }
+
+        let grp_replay_before = parse_replay(&companion_cmd(&mut a, &mut sa, "status"));
+        let mut grp_relayed = 0usize;
+        let mut grp_b_decrypted = 0usize;
+        for i in 1..=4u32 {
+            assert!(
+                companion_cmd(&mut c, &mut sc, &format!("group ble-first-grp-{i}")).contains("ok")
+            );
+            c.run(500);
+            let c_frames = c.take_tx();
+            assert_eq!(c_frames.len(), 1, "C must emit 1 Mode A GroupData frame");
+            let lora_frame = &c_frames[0];
+            // Simulate BLE-relayed copy arriving FIRST with decremented hop_limit & different relay_id!
+            let mut ble_copy = lora_frame.clone();
+            ble_copy[0] = ble_copy[0].saturating_sub(1);
+            ble_copy[4..6].copy_from_slice(&0x2222u16.to_le_bytes());
+            let ble_env = seal_kslf(&p_keys, &mut p_seq, false, 0xC100_0001, None, &ble_copy);
+            a.app.on_ble_rx_frame(0, &ble_env, -44);
+            a.run(50);
+            // Now genuine LoRa copy from C arrives at A!
+            a.rf_rx(lora_frame);
+            a.run(4_000);
+            let a_relays = a.take_tx();
+            assert_eq!(
+                a_relays.len(),
+                1,
+                "group msg #{i}: BLE-first GroupData copy must NOT suppress LoRa relay on A!"
+            );
+            grp_relayed += 1;
+            b.clear_out();
+            b.rf_rx(&a_relays[0]);
+            if b.out().contains("[KESTREL GROUP_RX]") {
+                grp_b_decrypted += 1;
+            }
+        }
+        assert_eq!(
+            grp_relayed, 4,
+            "A must relay 4/4 BLE-first Mode A group frames"
+        );
+        assert_eq!(
+            grp_b_decrypted, 4,
+            "B must decrypt 4/4 relayed Mode A group frames"
+        );
+        let grp_replay_after = parse_replay(&companion_cmd(&mut a, &mut sa, "status"));
+        assert_eq!(
+            grp_replay_after, grp_replay_before,
+            "BLE-first Mode A GroupData LoRa copy must NOT inflate replay_drops"
+        );
+    }
+}
+
+/// PR #7 Must-Fix #3 (`81b1283`) + hybrid BLE exhaustion fallback:
+/// 1. When hybrid LoRa+BLE node `A` has a verified BLE peer `B` on Slot 0 (`ble_bridge = OFF`),
+///    handshake replies (`HS_MSG2`) and DM `ACK_RECEIPT`s for a REMOTE LoRa-only peer `R` MUST
+///    stay on LoRa (5/5 DMs + ACKs succeed) — never hijacked onto BLE Slot 0!
+/// 2. When `A <-> B`'s BLE link silently blackholes packets while still connected, exhausting
+///    BLE DM retries demotes `B` from the BLE fast path so subsequent DMs fall back to LoRa!
+#[test]
+fn pr7_remote_lora_peer_dm_replies_not_pinned_to_ble() {
+    let mut a = rig("PR7-MF3-A", NodeRole::Client);
+    let mut b = rig("PR7-MF3-B", NodeRole::Client);
+    let mut r = rig("PR7-MF3-R", NodeRole::Client);
+    connect_and_verify_ble(&mut a, 0, &mut b, 0);
+    assert!(!a.app.ble_lora_bridge_enabled());
+
+    let mut bbuf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
+    a.run(35_000);
+    b.run(35_000);
+    r.run(35_000);
+    let _ = a.take_tx();
+    let _ = b.take_tx();
+    let _ = r.take_tx();
+    while a.app.pop_ble_tx_frame_routed(&mut bbuf).is_some() {}
+    while b.app.pop_ble_tx_frame_routed(&mut bbuf).is_some() {}
+
+    // Exchange beacons over LoRa between A and remote LoRa-only R (and over BLE between A and B).
+    a.app.trigger_beacon();
+    b.app.trigger_beacon();
+    r.app.trigger_beacon();
+    a.run(500);
+    b.run(500);
+    r.run(500);
+    for f in a.take_tx() {
+        r.rf_rx(&f);
+    }
+    for f in r.take_tx() {
+        a.rf_rx(&f);
+    }
+    let _ = b.take_tx();
+    while let Some((n, _, _)) = a.app.pop_ble_tx_frame_routed(&mut bbuf) {
+        b.app.on_ble_rx_frame(0, &bbuf[..n], -45);
+    }
+    while let Some((n, _, _)) = b.app.pop_ble_tx_frame_routed(&mut bbuf) {
+        a.app.on_ble_rx_frame(0, &bbuf[..n], -45);
+    }
+
+    // 1. Remote LoRa peer R initiates DM handshake with A (while B is verified on A's BLE Slot 0!).
+    let mut sess_r = pair_companion(&mut r, 0x81);
+    let mut sess_a = pair_companion(&mut a, 0x82);
+    let a_hex = hex(&a.app.node_id());
+    let b_hex = hex(&b.app.node_id());
+
+    let hs = companion_cmd(&mut r, &mut sess_r, &format!("dm_init {a_hex}"));
+    assert!(hs.contains("ok dm_hs_queued"), "got: {hs}");
+    for _ in 0..10 {
+        r.run(250);
+        a.run(250);
+        for f in r.take_tx() {
+            a.rf_rx(&f);
+        }
+        // Only deliver A's LoRa TX to R — drop any BLE frames to prove HS_MSG2 went on LoRa!
+        for f in a.take_tx() {
+            r.rf_rx(&f);
+        }
+        while a.app.pop_ble_tx_frame_routed(&mut bbuf).is_some() {}
+    }
+
+    // Send 5/5 DMs from remote LoRa peer R -> A and verify A's 5/5 ACKs arrive at R over LoRa!
+    for i in 1..=5u32 {
+        a.clear_out();
+        r.clear_out();
+        let rep = companion_cmd(&mut r, &mut sess_r, &format!("dm {a_hex} LORA-REMOTE-{i}"));
+        assert!(rep.contains("ok dm_queued"), "dm {i} failed: {rep}");
+        for _ in 0..10 {
+            r.run(250);
+            a.run(250);
+            for f in r.take_tx() {
+                a.rf_rx(&f);
+            }
+            for f in a.take_tx() {
+                r.rf_rx(&f);
+            }
+            while a.app.pop_ble_tx_frame_routed(&mut bbuf).is_some() {}
+        }
+        assert!(
+            a.out().contains("[KESTREL DM_RX]"),
+            "A must receive LoRa DM #{i} from R:\n{}",
+            a.out()
+        );
+        assert!(
+            r.out().contains("[KESTREL ACK_RX]"),
+            "R must receive LoRa ACK_RECEIPT #{i} from A (NOT hijacked to BLE!):\n{}",
+            r.out()
+        );
+    }
+
+    // 2. Hybrid BLE exhaustion fallback: establish A <-> B DM session over BLE, then silently
+    //    blackhole BLE packets while keeping Slot 0 connected -> retries exhaust -> demotes B
+    //    from BLE fast path -> next DM from A to B falls back to LoRa!
+    let hs_ab = companion_cmd(&mut a, &mut sess_a, &format!("dm_init {b_hex}"));
+    assert!(hs_ab.contains("ok dm_hs_queued"), "got: {hs_ab}");
+    for _ in 0..8 {
+        a.run(100);
+        b.run(100);
+        while let Some((n, _, _)) = a.app.pop_ble_tx_frame_routed(&mut bbuf) {
+            b.app.on_ble_rx_frame(0, &bbuf[..n], -45);
+        }
+        while let Some((n, _, _)) = b.app.pop_ble_tx_frame_routed(&mut bbuf) {
+            a.app.on_ble_rx_frame(0, &bbuf[..n], -45);
+        }
+    }
+    let _ = a.take_tx();
+    let _ = b.take_tx();
+
+    // Blackhole all BLE traffic between A and B (Slot 0 stays connected!).
+    let dm_blackholed = companion_cmd(&mut a, &mut sess_a, &format!("dm {b_hex} BLE-STALLED"));
+    assert!(
+        dm_blackholed.contains("ok dm_queued"),
+        "got: {dm_blackholed}"
+    );
+    // Pump 25 s so BLE DM retries exhaust and demote B's BLE fast-path!
+    for _ in 0..50 {
+        a.run(500);
+        while a.app.pop_ble_tx_frame_routed(&mut bbuf).is_some() {}
+    }
+    let _ = a.take_tx();
+
+    // Next DM from A to B MUST now fall back to LoRa even though BLE Slot 0 is still connected!
+    b.clear_out();
+    let dm_fallback = companion_cmd(&mut a, &mut sess_a, &format!("dm {b_hex} LORA-FALLBACK"));
+    assert!(dm_fallback.contains("ok dm_queued"), "got: {dm_fallback}");
+    let mut lora_tx_count = 0usize;
+    for _ in 0..8 {
+        a.run(250);
+        b.run(250);
+        let txs = a.take_tx();
+        lora_tx_count += txs.len();
+        for f in txs {
+            b.rf_rx(&f);
+        }
+        // Continue dropping all BLE frames!
+        while a.app.pop_ble_tx_frame_routed(&mut bbuf).is_some() {}
+    }
+    assert!(
+        lora_tx_count >= 1,
+        "after BLE DM retry exhaustion, hybrid board must fall back to LoRa TX"
+    );
+    assert!(
+        b.out().contains("[KESTREL DM_RX]"),
+        "B must receive fallback DM over LoRa when BLE link is silently blackholed:\n{}",
+        b.out()
+    );
+}
+
+/// PR #7 Must-Fix #2 (`81b1283`): Keyless MiTM relaying `KSLA v2` verbatim between `A` and `B`
+/// cannot derive the ephemeral X25519 link-bound `KSLF` MAC keys, cannot forge a `KSLF` frame,
+/// cannot downgrade to raw un-MAC'd frames on a verified slot, cannot flip a single bit, and
+/// cannot replay an authentic `KSLF` frame.
+#[test]
+fn pr7_mitm_challenge_relay_and_unauth_downgrade_rejected() {
+    use kestrel_core::piconet::{BLE_AUTH_FRAME_MAGIC, BLE_AUTH_MAX_FRAME_LEN};
+
+    let mut a = rig("PR7-MITM-A", NodeRole::Client);
+    let mut b = rig("PR7-MITM-B", NodeRole::Client);
+    a.app.set_ble_only_mode();
+    assert!(b.app.set_ble_lora_bridge(true));
+    assert!(b.app.add_ble_bridge_allow(a.app.node_id()));
+    b.run(35_000);
+    let _ = b.take_tx();
+
+    // Keyless MiTM M copies KSLA v2 Init/Resp/Confirm verbatim between A (slot 0) and B (slot 0).
+    a.app
+        .set_ble_peer_connected(0, ble_piconet_info(b.app.node_id()), -45);
+    b.app
+        .set_ble_peer_connected(0, ble_piconet_info(a.app.node_id()), -45);
+    let mut bbuf = [0u8; BLE_AUTH_MAX_FRAME_LEN];
+    for _ in 0..6 {
+        while let Some((n, _, _)) = a.app.pop_ble_tx_frame_routed(&mut bbuf) {
+            b.app.on_ble_rx_frame(0, &bbuf[..n], -45);
+        }
+        while let Some((n, _, _)) = b.app.pop_ble_tx_frame_routed(&mut bbuf) {
+            a.app.on_ble_rx_frame(0, &bbuf[..n], -45);
+        }
+    }
+    b.run(2_000);
+    let _ = b.take_tx();
+
+    // Capture one genuine KSLF envelope from A.
+    a.app.trigger_beacon();
+    let mut genuine_kslf = None;
+    while let Some((n, _, _)) = a.app.pop_ble_tx_frame_routed(&mut bbuf) {
+        if n >= 4 && bbuf[..4] == BLE_AUTH_FRAME_MAGIC {
+            genuine_kslf = Some(bbuf[..n].to_vec());
+        }
+    }
+    let genuine = genuine_kslf.expect("A must seal beacon into KSLF envelope for verified slot 0");
+
+    // Attack (a): MiTM forges a KSLF envelope with a guessed/zero MAC -> rejected, 0 LoRa TX!
+    let mut forged = genuine.clone();
+    let flen = forged.len();
+    forged[flen - 1] ^= 0x01;
+    b.clear_out();
+    b.app.on_ble_rx_frame(0, &forged, -45);
+    b.run(2_000);
+    assert!(b.out().contains("drop=kslf_mac_or_replay"));
+    assert!(
+        b.take_tx().is_empty(),
+        "forged KSLF MAC must drive 0 LoRa TX"
+    );
+
+    // Attack (b): MiTM tampers 1 bit of the KSLF header (flags byte) -> rejected, 0 LoRa TX!
+    let mut tampered_hdr = genuine.clone();
+    tampered_hdr[5] ^= 0x01;
+    b.clear_out();
+    b.app.on_ble_rx_frame(0, &tampered_hdr, -45);
+    b.run(2_000);
+    assert!(b.out().contains("drop=kslf_mac_or_replay"));
+    assert!(
+        b.take_tx().is_empty(),
+        "tampered KSLF header must drive 0 LoRa TX"
+    );
+
+    // Attack (c): MiTM sends raw un-MAC'd Kestrel frame on verified slot 0 (downgrade!) -> rejected!
+    let (_, raw_frame) = build_signed_beacon_frame([0xD1; 32], 1, 1, 3, 3, 0);
+    b.clear_out();
+    b.app.on_ble_rx_frame(0, &raw_frame, -45);
+    b.run(2_000);
+    assert!(b.out().contains("unauthenticated_frame_on_verified_slot"));
+    assert!(
+        b.take_tx().is_empty(),
+        "raw downgrade on verified slot must drive 0 LoRa TX"
+    );
+
+    // Legitimate KSLF passes ONCE...
+    b.clear_out();
+    b.app.on_ble_rx_frame(0, &genuine, -45);
+    b.run(2_000);
+    assert_eq!(
+        b.take_tx().len(),
+        1,
+        "genuine KSLF frame from allow-listed A must bridge once"
+    );
+
+    // Attack (d): MiTM replays the exact same genuine KSLF frame -> rejected by monotonic seq!
+    b.clear_out();
+    b.app.on_ble_rx_frame(0, &genuine, -45);
+    b.run(2_000);
+    assert!(b.out().contains("drop=kslf_mac_or_replay"));
+    assert!(
+        b.take_tx().is_empty(),
+        "replayed KSLF frame must drive 0 LoRa TX"
+    );
+}
+
+/// PR #7 Must-Fix #4 (`81b1283`): Peripheral `KSLA v2` challenge is strictly gated on GATT CCCD
+/// subscription (`set_ble_peer_connected_deferred` emits 0 KSLA frames until `set_ble_slot_subscribed`),
+/// resends every 1 s up to 5 total attempts, and times out cleanly at 10 s without infinite spam.
+#[test]
+fn pr7_cccd_gated_ksla_v2_resend_and_timeout() {
+    use kestrel_core::piconet::{BleLinkAuthMsg, BLE_AUTH_MAX_FRAME_LEN};
+
+    let mut periph = rig("PR7-CCCD", NodeRole::Client);
+    let mut bbuf = [0u8; BLE_AUTH_MAX_FRAME_LEN];
+    let (peer_id, _) = build_signed_beacon_frame([0xE1; 32], 1, 1, 3, 3, 0);
+
+    // 1. Connect peripheral slot 0 DEFERRED (CCCD not yet subscribed) -> 0 KSLA frames for 3 s!
+    periph
+        .app
+        .set_ble_peer_connected_deferred(0, ble_piconet_info(*peer_id.node_id()), -46);
+    for _ in 0..6 {
+        periph.run(500);
+        while let Some((n, _, tgt)) = periph.app.pop_ble_tx_frame_routed(&mut bbuf) {
+            if tgt == Some(0) && BleLinkAuthMsg::is_link_auth(&bbuf[..n]) {
+                panic!("KSLA v2 must NOT be transmitted before CCCD subscription!");
+            }
+        }
+    }
+
+    // 2. Peer subscribes CCCD -> immediately emits Init #1, then resends every ~1 s up to 5 total,
+    //    and enters TimedOut at 10 s with 0 further KSLA sends!
+    periph.clear_out();
+    periph.app.set_ble_slot_subscribed(0);
+    let mut init_count = 0usize;
+    while let Some((n, _, tgt)) = periph.app.pop_ble_tx_frame_routed(&mut bbuf) {
+        if tgt == Some(0)
+            && matches!(
+                BleLinkAuthMsg::decode(&bbuf[..n]),
+                Ok(BleLinkAuthMsg::Init(_))
+            )
+        {
+            init_count += 1;
+        }
+    }
+    assert_eq!(
+        init_count, 1,
+        "subscribing CCCD must immediately emit KSLA v2 Init #1"
+    );
+
+    // Advance 12 seconds in 250 ms steps without ever replying.
+    for _ in 0..48 {
+        periph.run(250);
+        while let Some((n, _, tgt)) = periph.app.pop_ble_tx_frame_routed(&mut bbuf) {
+            if tgt == Some(0)
+                && matches!(
+                    BleLinkAuthMsg::decode(&bbuf[..n]),
+                    Ok(BleLinkAuthMsg::Init(_))
+                )
+            {
+                init_count += 1;
+            }
+        }
+    }
+    assert_eq!(
+        init_count, 5,
+        "KSLA v2 must send exactly 5 total Init attempts (1 initial + 4 resends every 1 s), got {init_count}"
+    );
+    assert!(
+        periph.out().contains("timeout"),
+        "KSLA v2 must log timeout at 10 s:\n{}",
+        periph.out()
+    );
+
+    // Advance another 5 s -> 0 additional Init frames after timeout!
+    for _ in 0..10 {
+        periph.run(500);
+        while let Some((n, _, tgt)) = periph.app.pop_ble_tx_frame_routed(&mut bbuf) {
+            if tgt == Some(0) && BleLinkAuthMsg::is_link_auth(&bbuf[..n]) {
+                panic!("TimedOut slot must not emit further KSLA frames");
+            }
+        }
+    }
+
+    // 3. Reconnect deferred -> subscribe -> normal handshake succeeds cleanly!
+    periph.app.set_ble_peer_disconnected(0);
+    let mut central = rig("PR7-CENT", NodeRole::Client);
+    periph
+        .app
+        .set_ble_peer_connected_deferred(0, ble_piconet_info(central.app.node_id()), -45);
+    central
+        .app
+        .set_ble_peer_connected(0, ble_piconet_info(periph.app.node_id()), -45);
+    periph.app.set_ble_slot_subscribed(0);
+    for _ in 0..6 {
+        while let Some((n, _, tgt)) = periph.app.pop_ble_tx_frame_routed(&mut bbuf) {
+            if tgt.is_none() || tgt == Some(0) {
+                central.app.on_ble_rx_frame(0, &bbuf[..n], -45);
+            }
+        }
+        while let Some((n, _, tgt)) = central.app.pop_ble_tx_frame_routed(&mut bbuf) {
+            if tgt.is_none() || tgt == Some(0) {
+                periph.app.on_ble_rx_frame(0, &bbuf[..n], -45);
+            }
+        }
+    }
+    assert!(
+        periph.out().contains("[KESTREL BLE_AUTH] slot=0 verified"),
+        "deferred peripheral must complete KSLA v2 cleanly once subscribed:\n{}",
+        periph.out()
+    );
+}
+
+/// PR #7 Must-Fix #5 + owner-approved topology:
+/// 1. Allow-listed radio-less handheld `H` behind verified radio-less hub `D` (T-Dongle-S3) reaches
+///    LoRa via Case B (`vouched_src_id == Some(H)`), with hop accounting `3 -> 2 -> 1`.
+/// 2. With TWO radio boards `R1` and `R2` both bridged to `D` on the same RF channel, `R1` and `R2`
+///    emit **EXACTLY 1 LoRa TX total** (not 2!) because the second overhears the first and cancels.
+/// 3. An un-allowlisted handheld `U` behind `D` is refused non-silently (0 LoRa TX).
+/// 4. A LoRa-originated frame entering via `R1 -> D -> R2` is NEVER re-bridged onto LoRa by `R2`.
+#[test]
+fn pr7_handheld_behind_radioless_hub_allowlist_and_single_lora_tx() {
+    use kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN;
+
+    let mut h = rig("PR7-HANDHELD", NodeRole::Client);
+    h.app.set_ble_only_mode();
+    let mut u = rig("PR7-UNALLOWED", NodeRole::Client);
+    u.app.set_ble_only_mode();
+
+    let mut d = rig("PR7-TDONGLE", NodeRole::Client);
+    d.app.set_ble_only_mode();
+    d.app.set_ble_hub_mode(true);
+
+    let mut r1 = rig("PR7-RADIO1", NodeRole::Client);
+    let mut r2 = rig("PR7-RADIO2", NodeRole::Client);
+    assert!(r1.app.set_ble_lora_bridge(true));
+    assert!(r2.app.set_ble_lora_bridge(true));
+    // Owner allow-lists ONLY handheld H on both R1 and R2 (NOT U!).
+    assert!(r1.app.add_ble_bridge_allow(h.app.node_id()));
+    assert!(r2.app.add_ble_bridge_allow(h.app.node_id()));
+
+    // Verify all 4 BLE links to radio-less hub D:
+    // H (0) <-> D (0), D (1) <-> R1 (0), D (2) <-> R2 (0), U (0) <-> D (3)
+    connect_and_verify_ble(&mut h, 0, &mut d, 0);
+    connect_and_verify_ble(&mut d, 1, &mut r1, 0);
+    connect_and_verify_ble(&mut d, 2, &mut r2, 0);
+    connect_and_verify_ble(&mut u, 0, &mut d, 3);
+
+    let mut bbuf = [0u8; BLE_AUTH_MAX_FRAME_LEN];
+    let mut drain_all = |h: &mut Rig, u: &mut Rig, d: &mut Rig, r1: &mut Rig, r2: &mut Rig| {
+        for r in [h, u, d, r1, r2] {
+            r.run(35_000);
+            let _ = r.take_tx();
+            while r.app.pop_ble_tx_frame_routed(&mut bbuf).is_some() {}
+        }
+    };
+    drain_all(&mut h, &mut u, &mut d, &mut r1, &mut r2);
+
+    // Helper: pump BLE links around hub D.
+    let pump_hub_ble = |h: &mut Rig, u: &mut Rig, d: &mut Rig, r1: &mut Rig, r2: &mut Rig| {
+        let mut buf = [0u8; BLE_AUTH_MAX_FRAME_LEN];
+        for _ in 0..4 {
+            while let Some((n, _, _)) = h.app.pop_ble_tx_frame_routed(&mut buf) {
+                d.app.on_ble_rx_frame(0, &buf[..n], -42);
+            }
+            while let Some((n, _, _)) = u.app.pop_ble_tx_frame_routed(&mut buf) {
+                d.app.on_ble_rx_frame(3, &buf[..n], -42);
+            }
+            while let Some((n, _, _)) = r1.app.pop_ble_tx_frame_routed(&mut buf) {
+                d.app.on_ble_rx_frame(1, &buf[..n], -42);
+            }
+            while let Some((n, _, _)) = r2.app.pop_ble_tx_frame_routed(&mut buf) {
+                d.app.on_ble_rx_frame(2, &buf[..n], -42);
+            }
+            while let Some((n, orig, tgt)) = d.app.pop_ble_tx_frame_routed(&mut buf) {
+                if tgt == Some(0) || (tgt.is_none() && orig != Some(0)) {
+                    h.app.on_ble_rx_frame(0, &buf[..n], -42);
+                }
+                if tgt == Some(1) || (tgt.is_none() && orig != Some(1)) {
+                    r1.app.on_ble_rx_frame(0, &buf[..n], -42);
+                }
+                if tgt == Some(2) || (tgt.is_none() && orig != Some(2)) {
+                    r2.app.on_ble_rx_frame(0, &buf[..n], -42);
+                }
+                if tgt == Some(3) || (tgt.is_none() && orig != Some(3)) {
+                    u.app.on_ble_rx_frame(0, &buf[..n], -42);
+                }
+            }
+        }
+    };
+
+    // 1 & 2. Allow-listed handheld H emits 3-hop beacon -> D relays (3->2, vouched_src_id=H) ->
+    //        BOTH R1 and R2 receive and queue BLE_BRIDGE (2->1) -> overhearing cancels the 2nd ->
+    //        EXACTLY 1 LoRa TX total across R1 + R2, with hop_limit == 1!
+    h.app.trigger_beacon();
+    pump_hub_ble(&mut h, &mut u, &mut d, &mut r1, &mut r2);
+
+    let mut total_lora_txs: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..400 {
+        r1.run(10);
+        r2.run(10);
+        for f in r1.take_tx() {
+            r2.rf_rx(&f);
+            total_lora_txs.push(f);
+        }
+        for f in r2.take_tx() {
+            r1.rf_rx(&f);
+            total_lora_txs.push(f);
+        }
+    }
+    assert_eq!(
+        total_lora_txs.len(),
+        1,
+        "2 radio boards bridged to 1 hub must emit EXACTLY 1 LoRa TX total (sibling overhears & cancels), got {}",
+        total_lora_txs.len()
+    );
+    assert_eq!(
+        total_lora_txs[0][0], 1,
+        "handheld -> hub -> radio-bridge hop accounting must decrement 3 -> 2 -> 1"
+    );
+
+    // 3. Un-allowlisted handheld U behind the SAME verified radio-less hub D -> 0 LoRa TX!
+    r1.clear_out();
+    r2.clear_out();
+    u.app.trigger_beacon();
+    pump_hub_ble(&mut h, &mut u, &mut d, &mut r1, &mut r2);
+    r1.run(4_000);
+    r2.run(4_000);
+    assert!(
+        r1.take_tx().is_empty() && r2.take_tx().is_empty(),
+        "un-allowlisted handheld behind hub must drive 0 LoRa TX"
+    );
+    assert!(
+        r1.out().contains("drop=not_allowlisted") && r2.out().contains("drop=not_allowlisted"),
+        "both radio boards must non-silently log drop=not_allowlisted"
+    );
+
+    // 4. LoRa-originated frame entering via R1 -> D -> R2 must NEVER be re-bridged onto LoRa by R2,
+    //    even if the remote LoRa source Z is explicitly in R2's allow-list!
+    let (z_id, z_lora_frame) = build_signed_beacon_frame([0xF1; 32], 1, 1, 3, 3, 0);
+    assert!(r2.app.add_ble_bridge_allow(*z_id.node_id()));
+    r1.rf_rx(&z_lora_frame);
+    // Flush R1's LORA_TO_BLE copy into D -> R2 (do NOT deliver R1's LoRa relay to R2!).
+    pump_hub_ble(&mut h, &mut u, &mut d, &mut r1, &mut r2);
+    let _ = r1.take_tx(); // drop R1's own LoRa relay
+    r2.run(4_000);
+    assert!(
+        r2.take_tx().is_empty(),
+        "LoRa-originated frame via R1->D->R2 must NEVER be re-bridged onto LoRa by R2!"
     );
 }

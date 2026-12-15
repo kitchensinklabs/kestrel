@@ -500,9 +500,28 @@ fn ab7_hybrid_reactive_ble_dm_exhaustion_preserves_lora_session_and_zero_lora_tx
         },
         -45,
     );
+    b.set_ble_peer_connected(
+        0,
+        PiconetInfoRecord {
+            proto_ver: 1,
+            role_flags: 0x0001,
+            max_frame_len: 512,
+            gw_family_mask: 0,
+            node_id: a.node_id(),
+        },
+        -45,
+    );
+    let mut ble_buf = [0u8; 512];
+    for _ in 0..6 {
+        while let Some((n, _, _)) = a.pop_ble_tx_frame_routed(&mut ble_buf) {
+            b.on_ble_rx_frame(0, &ble_buf[..n], -45);
+        }
+        while let Some((n, _, _)) = b.pop_ble_tx_frame_routed(&mut ble_buf) {
+            a.on_ble_rx_frame(0, &ble_buf[..n], -45);
+        }
+    }
     a.tx_queue.iter_mut().for_each(|s| s.used = false);
     let _ = take_tx(&sa);
-    let mut ble_buf = [0u8; 512];
     while a.pop_ble_tx_frame(&mut ble_buf).is_some() {}
     // Lock region_configured = false to prove zero LoRa leakage too.
     a.region_configured = false;

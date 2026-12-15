@@ -8,11 +8,15 @@
 //! framer/reassembler for BLE ATT_MTU sizes from 23 B (`20 B` payload) to 512 B.
 
 use ed25519_dalek::{Signature, VerifyingKey};
+use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
-use crate::crypto::{derive_node_id, NodeIdentity};
+use crate::crypto::{
+    blake2s_256_parts, derive_node_id, hmac_blake2s_parts, is_low_order_x25519, x25519_dh,
+    NodeIdentity,
+};
 use crate::routing::RelaySeenRing;
-use crate::wire::HEADER_LEN;
+use crate::wire::{FrameHeader, FrameType, HEADER_LEN, LORA_MAX_FRAME_LEN};
 
 /// `KS-BLE-1` framing protocol version byte.
 pub const KS_BLE_PROTO_VERSION: u8 = 0x01;
@@ -41,23 +45,59 @@ pub const MAX_PICONET_FRAMES_PER_SEC: u16 = 20;
 /// Default TTL for BLE piconet forwarding deduplication (`60 s`).
 pub const PICONET_SEEN_TTL_MS: u64 = 60_000;
 
-/// Magic header for `KS-BLE-1` live Ed25519 link-auth frames (`BleChannel::LinkAuth`).
+/// Shorter BLE piconet dedup window for acknowledged DM retries (`2.5 s`), matching LoRa retry pacing.
+pub const PICONET_DM_RETRY_TTL_MS: u64 = 2_500;
+
+/// Magic header for `KS-BLE-1` live mutual X25519+Ed25519 link-auth frames (`BleChannel::LinkAuth`).
 pub const BLE_LINK_AUTH_MAGIC: [u8; 4] = *b"KSLA";
 
-/// Protocol version byte for `BleLinkAuthMsg`.
-pub const BLE_LINK_AUTH_VER: u8 = 0x01;
+/// Protocol version byte for `BleLinkAuthMsg` v2 (ephemeral X25519 + Ed25519 link-bound auth).
+pub const BLE_LINK_AUTH_VER: u8 = 0x02;
 
-/// Exact byte length of a `BleLinkAuthMsg::Challenge` payload.
-pub const BLE_LINK_AUTH_CHALLENGE_LEN: usize = 30;
+/// Signed capability flag inside `BleLinkHello`: sender has no LoRa radio (radio-less hub/handheld).
+pub const BLE_LINK_FLAG_RADIO_LESS: u8 = 0x01;
 
-/// Exact byte length of a `BleLinkAuthMsg::Response` payload.
-pub const BLE_LINK_AUTH_RESPONSE_LEN: usize = 126;
+/// Exact byte length of a `BleLinkAuthMsg::Init` payload.
+pub const BLE_LINK_AUTH_INIT_LEN: usize = 99;
 
-/// Domain separation label for live BLE link-identity signatures (`RFC-0006 §3.4`).
-pub const BLE_LINK_AUTH_DOMAIN: &[u8; 24] = b"kestrel-v1-ble-link-auth";
+/// Exact byte length of a `BleLinkAuthMsg::Resp` payload.
+pub const BLE_LINK_AUTH_RESP_LEN: usize = 163;
 
-const BLE_LINK_AUTH_OP_CHALLENGE: u8 = 0x01;
-const BLE_LINK_AUTH_OP_RESPONSE: u8 = 0x02;
+/// Exact byte length of a `BleLinkAuthMsg::Confirm` payload.
+pub const BLE_LINK_AUTH_CONFIRM_LEN: usize = 86;
+
+/// Magic header for MAC-authenticated `KS-BLE-1` frames (`BleChannel::AuthWire`).
+pub const BLE_AUTH_FRAME_MAGIC: [u8; 4] = *b"KSLF";
+
+/// Protocol version byte for `KSLF` authenticated BLE wire envelopes.
+pub const BLE_AUTH_FRAME_VER: u8 = 0x01;
+
+/// Fixed `KSLF` envelope header length (`magic(4) || ver(1) || flags(1) || seq(4) || origin_mesh(4) || vouched_src(8)`).
+pub const BLE_AUTH_ENV_HDR_LEN: usize = 22;
+
+/// Truncated HMAC-BLAKE2s-256 authentication tag length in bytes (`128-bit` security).
+pub const BLE_AUTH_ENV_MAC_LEN: usize = 16;
+
+/// Total overhead bytes added by a `KSLF` authenticated BLE envelope (`38 B`).
+pub const BLE_AUTH_ENV_OVERHEAD: usize = BLE_AUTH_ENV_HDR_LEN + BLE_AUTH_ENV_MAC_LEN;
+
+/// Maximum buffer capacity for a `KSLF`-wrapped LoRa-sized frame (`255 + 38 = 293`, rounded to `320`).
+pub const BLE_AUTH_MAX_FRAME_LEN: usize = 320;
+
+/// `KSLF` flag bit 0: frame originated on a non-LoRa node or verified radio-less handheld (never on LoRa).
+pub const BLE_ENV_FLAG_ORIG_NON_LORA: u8 = 0x01;
+
+/// `KSLF` flag bit 1: `vouched_src_id` carries a handheld ID link-authenticated by this radio-less hub.
+pub const BLE_ENV_FLAG_HAS_VOUCHED_SRC: u8 = 0x02;
+
+const BLE_LINK_AUTH_OP_INIT: u8 = 0x01;
+const BLE_LINK_AUTH_OP_RESP: u8 = 0x02;
+const BLE_LINK_AUTH_OP_CONFIRM: u8 = 0x03;
+
+const BLE_LINK_TRANSCRIPT_DOMAIN: &[u8] = b"kestrel-v2-ble-link-auth-transcript";
+const BLE_LINK_KEY_I2R_DOMAIN: &[u8] = b"kestrel-v2-ble-link-key-i2r";
+const BLE_LINK_KEY_R2I_DOMAIN: &[u8] = b"kestrel-v2-ble-link-key-r2i";
+const BLE_KSLF_MAC_DOMAIN: &[u8] = b"kestrel-v1-kslf-mac";
 
 /// Deterministic 128-bit GATT Service UUID (`BLAKE2s-128("kestrel-v1-ble-piconet-service")`, RFC 4122).
 pub const BLE_PICONET_SERVICE_UUID: [u8; 16] = [
@@ -100,12 +140,14 @@ const CHUNK_RESERVED_MASK: u8 = 0xF0;
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BleChannel {
-    /// Complete RFC-0002 Kestrel wire frame (`Noise_IK` DM, Mode A Group, Beacon, ACK, LinkControl).
+    /// Complete RFC-0002 Kestrel wire frame (unauthenticated legacy/interop channel).
     KestrelWire = 0,
     /// RFC-0005 §2.1 Companion `Noise_XX`/`Noise_IK` control frame.
     CompanionNoise = 1,
-    /// RFC-0006 §3.4 1-RTT Ed25519 BLE link-identity challenge-response frame.
+    /// RFC-0006 §3.4 Ephemeral X25519 + Ed25519 BLE link-identity handshake (`KSLA` v2).
     LinkAuth = 2,
+    /// RFC-0006 §3.4 Link-keyed MAC-authenticated Kestrel wire envelope (`KSLF` v1).
+    AuthWire = 3,
 }
 
 impl BleChannel {
@@ -114,6 +156,7 @@ impl BleChannel {
             0 => Ok(Self::KestrelWire),
             1 => Ok(Self::CompanionNoise),
             2 => Ok(Self::LinkAuth),
+            3 => Ok(Self::AuthWire),
             _ => Err(BleFrameError::InvalidFlags),
         }
     }
@@ -249,6 +292,9 @@ impl<'a> BleChunkFramer<'a> {
             return Err(BleFrameError::InvalidLength);
         }
         if chan == BleChannel::KestrelWire && frame.len() < HEADER_LEN {
+            return Err(BleFrameError::InvalidLength);
+        }
+        if chan == BleChannel::AuthWire && frame.len() < BLE_AUTH_ENV_OVERHEAD + HEADER_LEN {
             return Err(BleFrameError::InvalidLength);
         }
         Ok(Self {
@@ -411,10 +457,10 @@ impl BleChunkReassembler {
             .ok_or(BleFrameError::InvalidLength)?;
 
         if is_start {
-            let min_len = if chan == BleChannel::KestrelWire {
-                HEADER_LEN
-            } else {
-                1
+            let min_len = match chan {
+                BleChannel::KestrelWire => HEADER_LEN,
+                BleChannel::AuthWire => BLE_AUTH_ENV_OVERHEAD + HEADER_LEN,
+                BleChannel::CompanionNoise | BleChannel::LinkAuth => 1,
             };
             if len_or_off < min_len || len_or_off > BLE_MAX_FRAME_LEN || payload.len() > len_or_off
             {
@@ -563,15 +609,25 @@ impl<const CAP: usize> PiconetSeenRing<CAP> {
         }
     }
 
-    /// Record `frame` if not seen within `ttl_ms` and return `true` when it should be forwarded.
+    /// Record `frame` if not seen within its dedup TTL and return `true` when it should be forwarded.
+    ///
+    /// Acknowledged reliable DM retries (`DmData` with `want_ack`) use a shorter retry window
+    /// (`PICONET_DM_RETRY_TTL_MS = 2.5 s`) matching LoRa retry pacing so BLE-only mesh retries
+    /// are not suppressed for a full 60 s.
     pub fn allow_forward(&mut self, frame: &[u8], now_ms: u64) -> bool {
         let Some(digest) = RelaySeenRing::<1>::frame_digest(frame) else {
             return false;
         };
+        let eff_ttl = match FrameHeader::decode(frame, BLE_MAX_FRAME_LEN) {
+            Ok(h) if h.frame_type == FrameType::DmData && h.want_ack => {
+                self.ttl_ms.min(PICONET_DM_RETRY_TTL_MS)
+            }
+            _ => self.ttl_ms,
+        };
         for i in 0..self.len {
             if let Some(e) = self.entries.get_mut(i) {
                 if e.used && e.digest == digest {
-                    if now_ms.saturating_sub(e.last_ms) >= self.ttl_ms {
+                    if now_ms.saturating_sub(e.last_ms) >= eff_ttl {
                         e.last_ms = now_ms;
                         return true;
                     }
@@ -598,50 +654,190 @@ impl<const CAP: usize> PiconetSeenRing<CAP> {
     }
 }
 
-/// Live 1-RTT Ed25519 BLE link-identity challenge-response message (`RFC-0006 §3.4`).
+/// Derive the deterministic non-zero default `mesh_id` for a LoRa radio profile.
+#[must_use]
+pub fn derive_rf_mesh_id(freq_hz: u32, bw_khz: u16, sf: u8, cr: u8, sync_word: u16) -> u32 {
+    let digest = blake2s_256_parts(&[
+        b"kestrel-rf-mesh-v1",
+        &freq_hz.to_le_bytes(),
+        &bw_khz.to_le_bytes(),
+        &[sf, cr],
+        &sync_word.to_le_bytes(),
+    ]);
+    let id = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    if id == 0 {
+        1
+    } else {
+        id
+    }
+}
+
+/// Derive a non-zero default `mesh_id` for a radio-less (BLE-only) board so `mesh_id == 0`
+/// is never overloaded as a wildcard or radio-less indicator.
+#[must_use]
+pub fn derive_ble_mesh_id(node_id: &[u8; 8]) -> u32 {
+    let digest = blake2s_256_parts(&[b"kestrel-ble-mesh-v1", node_id]);
+    let id = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    if id == 0 {
+        1
+    } else {
+        id
+    }
+}
+
+/// Signed endpoint identity, ephemeral X25519 key, and capability record exchanged in `KSLA` v2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BleLinkHello {
+    /// Endpoint's self-certifying 64-bit Kestrel `NodeId` (`BLAKE2s-256(ed_pub)[0..8]`).
+    pub node_id: [u8; 8],
+    /// Endpoint's 32-byte Ed25519 verifying key.
+    pub ed_pub: [u8; 32],
+    /// Fresh per-connection 32-byte X25519 ephemeral public key.
+    pub eph_pub: [u8; 32],
+    /// Fresh per-connection 128-bit CSPRNG nonce.
+    pub nonce: [u8; 16],
+    /// Signed capability flags (`BLE_LINK_FLAG_RADIO_LESS`, reserved bits must be 0).
+    pub flags: u8,
+    /// Non-zero owner or radio-profile mesh identifier bound into the signed transcript.
+    pub mesh_id: u32,
+}
+
+impl BleLinkHello {
+    /// Returns `true` when this endpoint cryptographically declared itself radio-less (`no LoRa`).
+    #[must_use]
+    pub const fn is_radio_less(&self) -> bool {
+        (self.flags & BLE_LINK_FLAG_RADIO_LESS) != 0
+    }
+
+    fn encode_body(&self, dst: &mut [u8]) -> Result<(), BleFrameError> {
+        if dst.len() < 93 {
+            return Err(BleFrameError::BufferTooSmall);
+        }
+        if (self.flags & !BLE_LINK_FLAG_RADIO_LESS) != 0 || self.mesh_id == 0 {
+            return Err(BleFrameError::InvalidFlags);
+        }
+        if let Some(s) = dst.get_mut(0..8) {
+            s.copy_from_slice(&self.node_id);
+        }
+        if let Some(s) = dst.get_mut(8..40) {
+            s.copy_from_slice(&self.ed_pub);
+        }
+        if let Some(s) = dst.get_mut(40..72) {
+            s.copy_from_slice(&self.eph_pub);
+        }
+        if let Some(s) = dst.get_mut(72..88) {
+            s.copy_from_slice(&self.nonce);
+        }
+        if let Some(b) = dst.get_mut(88) {
+            *b = self.flags;
+        }
+        if let Some(s) = dst.get_mut(89..93) {
+            s.copy_from_slice(&self.mesh_id.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn decode_body(src: &[u8]) -> Result<Self, BleFrameError> {
+        if src.len() < 93 {
+            return Err(BleFrameError::InvalidLength);
+        }
+        let mut node_id = [0u8; 8];
+        let mut ed_pub = [0u8; 32];
+        let mut eph_pub = [0u8; 32];
+        let mut nonce = [0u8; 16];
+        node_id.copy_from_slice(src.get(0..8).ok_or(BleFrameError::InvalidLength)?);
+        ed_pub.copy_from_slice(src.get(8..40).ok_or(BleFrameError::InvalidLength)?);
+        eph_pub.copy_from_slice(src.get(40..72).ok_or(BleFrameError::InvalidLength)?);
+        nonce.copy_from_slice(src.get(72..88).ok_or(BleFrameError::InvalidLength)?);
+        let flags = *src.get(88).ok_or(BleFrameError::InvalidLength)?;
+        if (flags & !BLE_LINK_FLAG_RADIO_LESS) != 0 {
+            return Err(BleFrameError::InvalidFlags);
+        }
+        let mesh_id = u32::from_le_bytes([
+            *src.get(89).ok_or(BleFrameError::InvalidLength)?,
+            *src.get(90).ok_or(BleFrameError::InvalidLength)?,
+            *src.get(91).ok_or(BleFrameError::InvalidLength)?,
+            *src.get(92).ok_or(BleFrameError::InvalidLength)?,
+        ]);
+        if mesh_id == 0 {
+            return Err(BleFrameError::InvalidFlags);
+        }
+        Ok(Self {
+            node_id,
+            ed_pub,
+            eph_pub,
+            nonce,
+            flags,
+            mesh_id,
+        })
+    }
+
+    fn validate_crypto(&self) -> bool {
+        if self.node_id.iter().all(|&b| b == 0)
+            || self.nonce.iter().all(|&b| b == 0)
+            || (self.flags & !BLE_LINK_FLAG_RADIO_LESS) != 0
+            || self.mesh_id == 0
+            || is_low_order_x25519(&self.eph_pub)
+        {
+            return false;
+        }
+        derive_node_id(&self.ed_pub).is_ok_and(|d| d == self.node_id)
+    }
+}
+
+/// Mutual 1.5-RTT ephemeral X25519 + Ed25519 BLE link-authentication message (`KSLA` v2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BleLinkAuthMsg {
-    /// Fresh per-connection CSPRNG challenge emitted upon BLE connect.
-    Challenge {
-        /// Challenger's 64-bit Kestrel `NodeId`.
-        challenger_id: [u8; 8],
-        /// Fresh 128-bit CSPRNG challenge nonce bound to the challenger's slot.
-        nonce: [u8; 16],
+    /// Msg 1 (Initiator -> Responder): ephemeral X25519 key, nonce, signed-capability hello.
+    Init(BleLinkHello),
+    /// Msg 2 (Responder -> Initiator): responder hello + strict Ed25519 signature over transcript.
+    Resp {
+        /// Responder's hello record.
+        hello: BleLinkHello,
+        /// Strict Ed25519 signature over `H_transcript || b"R"`.
+        ed_sig: [u8; 64],
     },
-    /// Signed response proving live possession of `responder_id`'s Ed25519 private key.
-    Response {
-        /// Responder's 64-bit Kestrel `NodeId` (`BLAKE2s-256(ed_pub)[0..8]`).
+    /// Msg 3 (Initiator -> Responder): strict Ed25519 confirmation signature over transcript.
+    Confirm {
+        /// Initiator's 64-bit `NodeId`.
+        initiator_id: [u8; 8],
+        /// Responder's 64-bit `NodeId`.
         responder_id: [u8; 8],
-        /// Echoed 128-bit challenge nonce.
-        nonce: [u8; 16],
-        /// Responder's 32-byte Ed25519 public verifying key.
-        ed_pub: [u8; 32],
-        /// Strict Ed25519 signature over `BLE_LINK_AUTH_DOMAIN || nonce || responder_id || challenger_id`.
+        /// Strict Ed25519 signature over `H_transcript || b"I"`.
         ed_sig: [u8; 64],
     },
 }
 
-/// Build the canonical 56-byte signing transcript for `BleLinkAuthMsg::Response`.
+/// Per-connection directional HMAC-BLAKE2s link keys derived from `KSLA` v2 (`Zeroize` on drop).
+#[derive(Clone, Zeroize)]
+#[zeroize(drop)]
+pub struct BleLinkSessionKeys {
+    /// Directional MAC key for frames transmitted by the local node on this slot.
+    pub tx_key: [u8; 32],
+    /// Directional MAC key for frames received from the peer on this slot.
+    pub rx_key: [u8; 32],
+}
+
+/// Compute the 32-byte BLAKE2s-256 handshake transcript binding both endpoints, ephemeral keys,
+/// nonces, `radio_less` flags, and `mesh_id`s.
 #[must_use]
-pub fn ble_link_auth_signing_input(
-    nonce: &[u8; 16],
-    responder_id: &[u8; 8],
-    challenger_id: &[u8; 8],
-) -> [u8; 56] {
-    let mut msg = [0u8; 56];
-    if let Some(s) = msg.get_mut(0..24) {
-        s.copy_from_slice(BLE_LINK_AUTH_DOMAIN);
+pub fn ble_link_transcript_hash(init: &BleLinkHello, resp: &BleLinkHello) -> [u8; 32] {
+    let mut ib = [0u8; 93];
+    let mut rb = [0u8; 93];
+    let _ = init.encode_body(&mut ib);
+    let _ = resp.encode_body(&mut rb);
+    blake2s_256_parts(&[BLE_LINK_TRANSCRIPT_DOMAIN, &ib, &rb])
+}
+
+fn ble_link_sig_input(transcript: &[u8; 32], role_tag: u8) -> [u8; 33] {
+    let mut out = [0u8; 33];
+    if let Some(s) = out.get_mut(..32) {
+        s.copy_from_slice(transcript);
     }
-    if let Some(s) = msg.get_mut(24..40) {
-        s.copy_from_slice(nonce);
+    if let Some(b) = out.get_mut(32) {
+        *b = role_tag;
     }
-    if let Some(s) = msg.get_mut(40..48) {
-        s.copy_from_slice(responder_id);
-    }
-    if let Some(s) = msg.get_mut(48..56) {
-        s.copy_from_slice(challenger_id);
-    }
-    msg
+    out
 }
 
 impl BleLinkAuthMsg {
@@ -651,32 +847,44 @@ impl BleLinkAuthMsg {
         raw.get(..4) == Some(BLE_LINK_AUTH_MAGIC.as_slice())
     }
 
-    /// Construct a signed `Response` proving `identity` controls its Ed25519 key for `(nonce, challenger_id)`.
+    /// Sign a `Resp` message as the Responder for `peer_init` and `local_resp`.
     #[must_use]
-    pub fn build_response(
+    pub fn build_resp(
         identity: &NodeIdentity,
-        challenger_id: [u8; 8],
-        nonce: [u8; 16],
+        peer_init: &BleLinkHello,
+        local_resp: BleLinkHello,
     ) -> Self {
-        let responder_id = *identity.node_id();
-        let signing_input = ble_link_auth_signing_input(&nonce, &responder_id, &challenger_id);
-        let ed_sig = identity.sign(&signing_input);
-        Self::Response {
-            responder_id,
-            nonce,
-            ed_pub: *identity.ed_pub(),
+        let th = ble_link_transcript_hash(peer_init, &local_resp);
+        let msg = ble_link_sig_input(&th, b'R');
+        let ed_sig = identity.sign(&msg);
+        Self::Resp {
+            hello: local_resp,
             ed_sig,
         }
     }
 
-    /// Encode this link-auth message into `out`.
+    /// Sign a `Confirm` message as the Initiator for `local_init` and `peer_resp`.
+    #[must_use]
+    pub fn build_confirm(
+        identity: &NodeIdentity,
+        local_init: &BleLinkHello,
+        peer_resp: &BleLinkHello,
+    ) -> Self {
+        let th = ble_link_transcript_hash(local_init, peer_resp);
+        let msg = ble_link_sig_input(&th, b'I');
+        let ed_sig = identity.sign(&msg);
+        Self::Confirm {
+            initiator_id: local_init.node_id,
+            responder_id: peer_resp.node_id,
+            ed_sig,
+        }
+    }
+
+    /// Encode this `KSLA` v2 link-auth message into `out`.
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, BleFrameError> {
         match *self {
-            Self::Challenge {
-                challenger_id,
-                nonce,
-            } => {
-                if out.len() < BLE_LINK_AUTH_CHALLENGE_LEN {
+            Self::Init(ref hello) => {
+                if out.len() < BLE_LINK_AUTH_INIT_LEN {
                     return Err(BleFrameError::BufferTooSmall);
                 }
                 if let Some(s) = out.get_mut(0..4) {
@@ -686,23 +894,14 @@ impl BleLinkAuthMsg {
                     *b = BLE_LINK_AUTH_VER;
                 }
                 if let Some(b) = out.get_mut(5) {
-                    *b = BLE_LINK_AUTH_OP_CHALLENGE;
+                    *b = BLE_LINK_AUTH_OP_INIT;
                 }
-                if let Some(s) = out.get_mut(6..14) {
-                    s.copy_from_slice(&challenger_id);
-                }
-                if let Some(s) = out.get_mut(14..30) {
-                    s.copy_from_slice(&nonce);
-                }
-                Ok(BLE_LINK_AUTH_CHALLENGE_LEN)
+                let body = out.get_mut(6..99).ok_or(BleFrameError::BufferTooSmall)?;
+                hello.encode_body(body)?;
+                Ok(BLE_LINK_AUTH_INIT_LEN)
             }
-            Self::Response {
-                responder_id,
-                nonce,
-                ed_pub,
-                ed_sig,
-            } => {
-                if out.len() < BLE_LINK_AUTH_RESPONSE_LEN {
+            Self::Resp { ref hello, ed_sig } => {
+                if out.len() < BLE_LINK_AUTH_RESP_LEN {
                     return Err(BleFrameError::BufferTooSmall);
                 }
                 if let Some(s) = out.get_mut(0..4) {
@@ -712,26 +911,47 @@ impl BleLinkAuthMsg {
                     *b = BLE_LINK_AUTH_VER;
                 }
                 if let Some(b) = out.get_mut(5) {
-                    *b = BLE_LINK_AUTH_OP_RESPONSE;
+                    *b = BLE_LINK_AUTH_OP_RESP;
                 }
-                if let Some(s) = out.get_mut(6..14) {
-                    s.copy_from_slice(&responder_id);
-                }
-                if let Some(s) = out.get_mut(14..30) {
-                    s.copy_from_slice(&nonce);
-                }
-                if let Some(s) = out.get_mut(30..62) {
-                    s.copy_from_slice(&ed_pub);
-                }
-                if let Some(s) = out.get_mut(62..126) {
+                let body = out.get_mut(6..99).ok_or(BleFrameError::BufferTooSmall)?;
+                hello.encode_body(body)?;
+                if let Some(s) = out.get_mut(99..163) {
                     s.copy_from_slice(&ed_sig);
                 }
-                Ok(BLE_LINK_AUTH_RESPONSE_LEN)
+                Ok(BLE_LINK_AUTH_RESP_LEN)
+            }
+            Self::Confirm {
+                initiator_id,
+                responder_id,
+                ed_sig,
+            } => {
+                if out.len() < BLE_LINK_AUTH_CONFIRM_LEN {
+                    return Err(BleFrameError::BufferTooSmall);
+                }
+                if let Some(s) = out.get_mut(0..4) {
+                    s.copy_from_slice(&BLE_LINK_AUTH_MAGIC);
+                }
+                if let Some(b) = out.get_mut(4) {
+                    *b = BLE_LINK_AUTH_VER;
+                }
+                if let Some(b) = out.get_mut(5) {
+                    *b = BLE_LINK_AUTH_OP_CONFIRM;
+                }
+                if let Some(s) = out.get_mut(6..14) {
+                    s.copy_from_slice(&initiator_id);
+                }
+                if let Some(s) = out.get_mut(14..22) {
+                    s.copy_from_slice(&responder_id);
+                }
+                if let Some(s) = out.get_mut(22..86) {
+                    s.copy_from_slice(&ed_sig);
+                }
+                Ok(BLE_LINK_AUTH_CONFIRM_LEN)
             }
         }
     }
 
-    /// Decode a `BleLinkAuthMsg` from `raw`.
+    /// Decode a `KSLA` v2 link-auth message from `raw`.
     pub fn decode(raw: &[u8]) -> Result<Self, BleFrameError> {
         if raw.len() < 6 || !Self::is_link_auth(raw) {
             return Err(BleFrameError::InvalidLength);
@@ -740,35 +960,36 @@ impl BleLinkAuthMsg {
             return Err(BleFrameError::UnsupportedVersion);
         }
         match raw.get(5).copied() {
-            Some(BLE_LINK_AUTH_OP_CHALLENGE) => {
-                if raw.len() != BLE_LINK_AUTH_CHALLENGE_LEN {
+            Some(BLE_LINK_AUTH_OP_INIT) => {
+                if raw.len() != BLE_LINK_AUTH_INIT_LEN {
                     return Err(BleFrameError::InvalidLength);
                 }
-                let mut challenger_id = [0u8; 8];
-                let mut nonce = [0u8; 16];
-                challenger_id.copy_from_slice(raw.get(6..14).ok_or(BleFrameError::InvalidLength)?);
-                nonce.copy_from_slice(raw.get(14..30).ok_or(BleFrameError::InvalidLength)?);
-                Ok(Self::Challenge {
-                    challenger_id,
-                    nonce,
-                })
+                let body = raw.get(6..99).ok_or(BleFrameError::InvalidLength)?;
+                Ok(Self::Init(BleLinkHello::decode_body(body)?))
             }
-            Some(BLE_LINK_AUTH_OP_RESPONSE) => {
-                if raw.len() != BLE_LINK_AUTH_RESPONSE_LEN {
+            Some(BLE_LINK_AUTH_OP_RESP) => {
+                if raw.len() != BLE_LINK_AUTH_RESP_LEN {
                     return Err(BleFrameError::InvalidLength);
                 }
-                let mut responder_id = [0u8; 8];
-                let mut nonce = [0u8; 16];
-                let mut ed_pub = [0u8; 32];
+                let body = raw.get(6..99).ok_or(BleFrameError::InvalidLength)?;
+                let hello = BleLinkHello::decode_body(body)?;
                 let mut ed_sig = [0u8; 64];
-                responder_id.copy_from_slice(raw.get(6..14).ok_or(BleFrameError::InvalidLength)?);
-                nonce.copy_from_slice(raw.get(14..30).ok_or(BleFrameError::InvalidLength)?);
-                ed_pub.copy_from_slice(raw.get(30..62).ok_or(BleFrameError::InvalidLength)?);
-                ed_sig.copy_from_slice(raw.get(62..126).ok_or(BleFrameError::InvalidLength)?);
-                Ok(Self::Response {
+                ed_sig.copy_from_slice(raw.get(99..163).ok_or(BleFrameError::InvalidLength)?);
+                Ok(Self::Resp { hello, ed_sig })
+            }
+            Some(BLE_LINK_AUTH_OP_CONFIRM) => {
+                if raw.len() != BLE_LINK_AUTH_CONFIRM_LEN {
+                    return Err(BleFrameError::InvalidLength);
+                }
+                let mut initiator_id = [0u8; 8];
+                let mut responder_id = [0u8; 8];
+                let mut ed_sig = [0u8; 64];
+                initiator_id.copy_from_slice(raw.get(6..14).ok_or(BleFrameError::InvalidLength)?);
+                responder_id.copy_from_slice(raw.get(14..22).ok_or(BleFrameError::InvalidLength)?);
+                ed_sig.copy_from_slice(raw.get(22..86).ok_or(BleFrameError::InvalidLength)?);
+                Ok(Self::Confirm {
+                    initiator_id,
                     responder_id,
-                    nonce,
-                    ed_pub,
                     ed_sig,
                 })
             }
@@ -777,35 +998,223 @@ impl BleLinkAuthMsg {
     }
 }
 
-/// Strictly verify a peer's `BleLinkAuthMsg::Response` against our local `challenger_id` and
-/// single-use `expected_nonce` (`RFC-0006 §3.4`).
+/// Initiator-side verification of `BleLinkAuthMsg::Resp` + ephemeral X25519 directional key derivation.
 #[must_use]
-pub fn verify_ble_link_auth_response(
-    expected_challenger_id: &[u8; 8],
-    expected_nonce: &[u8; 16],
-    responder_id: &[u8; 8],
-    nonce: &[u8; 16],
-    ed_pub: &[u8; 32],
-    ed_sig: &[u8; 64],
-) -> bool {
-    if nonce != expected_nonce || responder_id == expected_challenger_id {
-        return false;
+pub fn verify_ble_link_resp_and_derive(
+    local_init: &BleLinkHello,
+    local_eph_priv: &[u8; 32],
+    peer_resp: &BleLinkHello,
+    resp_sig: &[u8; 64],
+) -> Option<BleLinkSessionKeys> {
+    if !local_init.validate_crypto()
+        || !peer_resp.validate_crypto()
+        || local_init.node_id == peer_resp.node_id
+    {
+        return None;
     }
-    if responder_id.iter().all(|&b| b == 0) {
-        return false;
+    let vk = VerifyingKey::from_bytes(&peer_resp.ed_pub).ok()?;
+    let th = ble_link_transcript_hash(local_init, peer_resp);
+    let sig_in = ble_link_sig_input(&th, b'R');
+    let sig = Signature::from_bytes(resp_sig);
+    vk.verify_strict(&sig_in, &sig).ok()?;
+
+    let mut shared = x25519_dh(local_eph_priv, &peer_resp.eph_pub).ok()?;
+    let tx_key = blake2s_256_parts(&[BLE_LINK_KEY_I2R_DOMAIN, &shared, &th]);
+    let rx_key = blake2s_256_parts(&[BLE_LINK_KEY_R2I_DOMAIN, &shared, &th]);
+    shared.zeroize();
+    Some(BleLinkSessionKeys { tx_key, rx_key })
+}
+
+/// Responder-side verification of `BleLinkAuthMsg::Confirm` + ephemeral X25519 directional key derivation.
+#[must_use]
+pub fn verify_ble_link_confirm_and_derive(
+    peer_init: &BleLinkHello,
+    local_resp: &BleLinkHello,
+    local_eph_priv: &[u8; 32],
+    confirm_initiator_id: &[u8; 8],
+    confirm_responder_id: &[u8; 8],
+    init_sig: &[u8; 64],
+) -> Option<BleLinkSessionKeys> {
+    if !peer_init.validate_crypto()
+        || !local_resp.validate_crypto()
+        || peer_init.node_id == local_resp.node_id
+        || confirm_initiator_id != &peer_init.node_id
+        || confirm_responder_id != &local_resp.node_id
+    {
+        return None;
     }
-    let Ok(derived) = derive_node_id(ed_pub) else {
-        return false;
+    let vk = VerifyingKey::from_bytes(&peer_init.ed_pub).ok()?;
+    let th = ble_link_transcript_hash(peer_init, local_resp);
+    let sig_in = ble_link_sig_input(&th, b'I');
+    let sig = Signature::from_bytes(init_sig);
+    vk.verify_strict(&sig_in, &sig).ok()?;
+
+    let mut shared = x25519_dh(local_eph_priv, &peer_init.eph_pub).ok()?;
+    let tx_key = blake2s_256_parts(&[BLE_LINK_KEY_R2I_DOMAIN, &shared, &th]);
+    let rx_key = blake2s_256_parts(&[BLE_LINK_KEY_I2R_DOMAIN, &shared, &th]);
+    shared.zeroize();
+    Some(BleLinkSessionKeys { tx_key, rx_key })
+}
+
+/// Per-frame authenticated link metadata carried inside a `KSLF` envelope (`BleChannel::AuthWire`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BleAuthFrameMeta {
+    /// True ONLY if this frame originated on a non-LoRa node or verified radio-less handheld
+    /// (never set when forwarding a frame received from LoRa).
+    pub orig_non_lora: bool,
+    /// Strictly monotonic per-connection frame sequence number (`>= 1`).
+    pub seq: u32,
+    /// Origin mesh identifier (deny-only until v2 wire headers authenticate it end-to-end).
+    pub origin_mesh_id: u32,
+    /// Optional handheld `NodeId` vouched by a verified radio-less hub as link-authenticated on its slot.
+    pub vouched_src_id: Option<[u8; 8]>,
+}
+
+/// Returns `true` if `raw` begins with the 4-byte `BLE_AUTH_FRAME_MAGIC` (`KSLF`) prefix.
+#[must_use]
+pub fn is_ble_auth_frame(raw: &[u8]) -> bool {
+    raw.get(..4) == Some(BLE_AUTH_FRAME_MAGIC.as_slice())
+}
+
+/// Seal a Kestrel wire frame into a MAC-authenticated `KSLF` v1 envelope under `tx_key`.
+pub fn seal_ble_auth_frame(
+    tx_key: &[u8; 32],
+    meta: &BleAuthFrameMeta,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Result<usize, BleFrameError> {
+    if meta.seq == 0
+        || payload.len() < HEADER_LEN
+        || payload.len() > LORA_MAX_FRAME_LEN
+        || payload.len() + BLE_AUTH_ENV_OVERHEAD > BLE_MAX_FRAME_LEN
+    {
+        return Err(BleFrameError::InvalidLength);
+    }
+    let total = BLE_AUTH_ENV_OVERHEAD + payload.len();
+    if out.len() < total {
+        return Err(BleFrameError::BufferTooSmall);
+    }
+    let mut flags = 0u8;
+    if meta.orig_non_lora {
+        flags |= BLE_ENV_FLAG_ORIG_NON_LORA;
+    }
+    let vouched_bytes = match meta.vouched_src_id {
+        Some(id) => {
+            if id.iter().all(|&b| b == 0) {
+                return Err(BleFrameError::InvalidFlags);
+            }
+            flags |= BLE_ENV_FLAG_HAS_VOUCHED_SRC;
+            id
+        }
+        None => [0u8; 8],
     };
-    if &derived != responder_id {
-        return false;
+    if let Some(s) = out.get_mut(0..4) {
+        s.copy_from_slice(&BLE_AUTH_FRAME_MAGIC);
     }
-    let Ok(vk) = VerifyingKey::from_bytes(ed_pub) else {
-        return false;
+    if let Some(b) = out.get_mut(4) {
+        *b = BLE_AUTH_FRAME_VER;
+    }
+    if let Some(b) = out.get_mut(5) {
+        *b = flags;
+    }
+    if let Some(s) = out.get_mut(6..10) {
+        s.copy_from_slice(&meta.seq.to_le_bytes());
+    }
+    if let Some(s) = out.get_mut(10..14) {
+        s.copy_from_slice(&meta.origin_mesh_id.to_le_bytes());
+    }
+    if let Some(s) = out.get_mut(14..22) {
+        s.copy_from_slice(&vouched_bytes);
+    }
+    let body_end = BLE_AUTH_ENV_HDR_LEN + payload.len();
+    if let Some(dst) = out.get_mut(BLE_AUTH_ENV_HDR_LEN..body_end) {
+        dst.copy_from_slice(payload);
+    }
+    let auth_slice = out.get(..body_end).ok_or(BleFrameError::BufferTooSmall)?;
+    let full_mac = hmac_blake2s_parts(tx_key, &[BLE_KSLF_MAC_DOMAIN, auth_slice]);
+    if let Some(dst) = out.get_mut(body_end..total) {
+        dst.copy_from_slice(&full_mac[..BLE_AUTH_ENV_MAC_LEN]);
+    }
+    Ok(total)
+}
+
+/// Verify and unwrap a `KSLF` v1 envelope under `rx_key`, enforcing strict monotonic `seq > last_rx_seq`.
+pub fn open_ble_auth_frame(
+    rx_key: &[u8; 32],
+    last_rx_seq: u32,
+    raw: &[u8],
+    payload_out: &mut [u8],
+) -> Result<(BleAuthFrameMeta, usize), BleFrameError> {
+    if raw.len() < BLE_AUTH_ENV_OVERHEAD + HEADER_LEN || !is_ble_auth_frame(raw) {
+        return Err(BleFrameError::InvalidLength);
+    }
+    if raw.get(4).copied() != Some(BLE_AUTH_FRAME_VER) {
+        return Err(BleFrameError::UnsupportedVersion);
+    }
+    let flags = *raw.get(5).ok_or(BleFrameError::InvalidLength)?;
+    let allowed_flags = BLE_ENV_FLAG_ORIG_NON_LORA | BLE_ENV_FLAG_HAS_VOUCHED_SRC;
+    if (flags & !allowed_flags) != 0 {
+        return Err(BleFrameError::InvalidFlags);
+    }
+    let seq = u32::from_le_bytes([
+        *raw.get(6).ok_or(BleFrameError::InvalidLength)?,
+        *raw.get(7).ok_or(BleFrameError::InvalidLength)?,
+        *raw.get(8).ok_or(BleFrameError::InvalidLength)?,
+        *raw.get(9).ok_or(BleFrameError::InvalidLength)?,
+    ]);
+    if seq == 0 || seq <= last_rx_seq {
+        return Err(BleFrameError::UnexpectedChunk);
+    }
+    let origin_mesh_id = u32::from_le_bytes([
+        *raw.get(10).ok_or(BleFrameError::InvalidLength)?,
+        *raw.get(11).ok_or(BleFrameError::InvalidLength)?,
+        *raw.get(12).ok_or(BleFrameError::InvalidLength)?,
+        *raw.get(13).ok_or(BleFrameError::InvalidLength)?,
+    ]);
+    let mut vouched = [0u8; 8];
+    vouched.copy_from_slice(raw.get(14..22).ok_or(BleFrameError::InvalidLength)?);
+    let has_vouched = (flags & BLE_ENV_FLAG_HAS_VOUCHED_SRC) != 0;
+    let vouched_src_id = if has_vouched {
+        if vouched.iter().all(|&b| b == 0) {
+            return Err(BleFrameError::InvalidFlags);
+        }
+        Some(vouched)
+    } else {
+        if !vouched.iter().all(|&b| b == 0) {
+            return Err(BleFrameError::InvalidFlags);
+        }
+        None
     };
-    let sig = Signature::from_bytes(ed_sig);
-    let signing_input = ble_link_auth_signing_input(nonce, responder_id, expected_challenger_id);
-    vk.verify_strict(&signing_input, &sig).is_ok()
+
+    let body_end = raw.len() - BLE_AUTH_ENV_MAC_LEN;
+    let payload_len = body_end - BLE_AUTH_ENV_HDR_LEN;
+    if !(HEADER_LEN..=LORA_MAX_FRAME_LEN).contains(&payload_len) {
+        return Err(BleFrameError::InvalidLength);
+    }
+    let auth_slice = raw.get(..body_end).ok_or(BleFrameError::InvalidLength)?;
+    let rx_mac = raw.get(body_end..).ok_or(BleFrameError::InvalidLength)?;
+    let expected_mac = hmac_blake2s_parts(rx_key, &[BLE_KSLF_MAC_DOMAIN, auth_slice]);
+    if !bool::from(rx_mac.ct_eq(&expected_mac[..BLE_AUTH_ENV_MAC_LEN])) {
+        return Err(BleFrameError::InvalidFlags);
+    }
+    if payload_out.len() < payload_len {
+        return Err(BleFrameError::BufferTooSmall);
+    }
+    if let (Some(src), Some(dst)) = (
+        raw.get(BLE_AUTH_ENV_HDR_LEN..body_end),
+        payload_out.get_mut(..payload_len),
+    ) {
+        dst.copy_from_slice(src);
+    }
+    Ok((
+        BleAuthFrameMeta {
+            orig_non_lora: (flags & BLE_ENV_FLAG_ORIG_NON_LORA) != 0,
+            seq,
+            origin_mesh_id,
+            vouched_src_id,
+        },
+        payload_len,
+    ))
 }
 
 #[cfg(test)]
@@ -955,105 +1364,137 @@ mod tests {
     }
 
     #[test]
-    fn ble_link_auth_challenge_response_strictly_verifies_and_rejects_forgeries() {
+    #[allow(clippy::too_many_lines)]
+    fn ble_link_auth_v2_ephemeral_dh_and_kslf_mac_reject_mitm_and_replay() {
+        use crate::crypto::x25519_public;
+
         let alice = NodeIdentity::from_seeds([0x11; 32], [0x22; 32]).unwrap();
         let bob = NodeIdentity::from_seeds([0x33; 32], [0x44; 32]).unwrap();
-        let nonce = [0xA5u8; 16];
-
-        let chal = BleLinkAuthMsg::Challenge {
-            challenger_id: *alice.node_id(),
-            nonce,
+        let a_eph_sk = [0x51; 32];
+        let b_eph_sk = [0x62; 32];
+        let a_hello = BleLinkHello {
+            node_id: *alice.node_id(),
+            ed_pub: *alice.ed_pub(),
+            eph_pub: x25519_public(&a_eph_sk).unwrap(),
+            nonce: [0xA1; 16],
+            flags: BLE_LINK_FLAG_RADIO_LESS,
+            mesh_id: derive_ble_mesh_id(alice.node_id()),
         };
-        let mut buf = [0u8; 160];
-        let clen = chal.encode(&mut buf).unwrap();
-        assert_eq!(clen, BLE_LINK_AUTH_CHALLENGE_LEN);
-        assert!(BleLinkAuthMsg::is_link_auth(&buf[..clen]));
-        assert_eq!(BleLinkAuthMsg::decode(&buf[..clen]), Ok(chal));
+        let b_hello = BleLinkHello {
+            node_id: *bob.node_id(),
+            ed_pub: *bob.ed_pub(),
+            eph_pub: x25519_public(&b_eph_sk).unwrap(),
+            nonce: [0xB2; 16],
+            flags: 0,
+            mesh_id: derive_rf_mesh_id(917_250_000, 500, 9, 5, 0x5464),
+        };
 
-        let resp = BleLinkAuthMsg::build_response(&bob, *alice.node_id(), nonce);
-        let rlen = resp.encode(&mut buf).unwrap();
-        assert_eq!(rlen, BLE_LINK_AUTH_RESPONSE_LEN);
-        let decoded = BleLinkAuthMsg::decode(&buf[..rlen]).unwrap();
-        assert_eq!(decoded, resp);
+        let mut buf = [0u8; 256];
+        let ilen = BleLinkAuthMsg::Init(a_hello).encode(&mut buf).unwrap();
+        assert_eq!(ilen, BLE_LINK_AUTH_INIT_LEN);
+        assert_eq!(
+            BleLinkAuthMsg::decode(&buf[..ilen]),
+            Ok(BleLinkAuthMsg::Init(a_hello))
+        );
 
-        let BleLinkAuthMsg::Response {
-            responder_id,
-            nonce: r_nonce,
-            ed_pub,
-            ed_sig,
-        } = decoded
+        let resp_msg = BleLinkAuthMsg::build_resp(&bob, &a_hello, b_hello);
+        let rlen = resp_msg.encode(&mut buf).unwrap();
+        assert_eq!(rlen, BLE_LINK_AUTH_RESP_LEN);
+        let BleLinkAuthMsg::Resp {
+            hello: dec_b,
+            ed_sig: b_sig,
+        } = BleLinkAuthMsg::decode(&buf[..rlen]).unwrap()
         else {
-            panic!("expected Response");
+            panic!("expected Resp");
         };
-        assert!(verify_ble_link_auth_response(
-            alice.node_id(),
-            &nonce,
+
+        let a_keys = verify_ble_link_resp_and_derive(&a_hello, &a_eph_sk, &dec_b, &b_sig).unwrap();
+
+        let conf_msg = BleLinkAuthMsg::build_confirm(&alice, &a_hello, &dec_b);
+        let clen = conf_msg.encode(&mut buf).unwrap();
+        assert_eq!(clen, BLE_LINK_AUTH_CONFIRM_LEN);
+        let BleLinkAuthMsg::Confirm {
+            initiator_id,
+            responder_id,
+            ed_sig: a_sig,
+        } = BleLinkAuthMsg::decode(&buf[..clen]).unwrap()
+        else {
+            panic!("expected Confirm");
+        };
+
+        let b_keys = verify_ble_link_confirm_and_derive(
+            &a_hello,
+            &b_hello,
+            &b_eph_sk,
+            &initiator_id,
             &responder_id,
-            &r_nonce,
-            &ed_pub,
-            &ed_sig
-        ));
-        let mut wrong_nonce = nonce;
-        wrong_nonce[0] ^= 1;
-        assert!(!verify_ble_link_auth_response(
-            alice.node_id(),
-            &wrong_nonce,
+            &a_sig,
+        )
+        .unwrap();
+
+        // Directional keys match symmetrically and never equal each other (anti-reflection).
+        assert_eq!(a_keys.tx_key, b_keys.rx_key);
+        assert_eq!(a_keys.rx_key, b_keys.tx_key);
+        assert_ne!(a_keys.tx_key, a_keys.rx_key);
+
+        // Tampering signed capability flag (`radio_less`) or `mesh_id` fails signature verification.
+        let mut tampered_a = a_hello;
+        tampered_a.flags = 0;
+        assert!(verify_ble_link_confirm_and_derive(
+            &tampered_a,
+            &b_hello,
+            &b_eph_sk,
+            &initiator_id,
             &responder_id,
-            &r_nonce,
-            &ed_pub,
-            &ed_sig
-        ));
-        assert!(!verify_ble_link_auth_response(
-            &[0x99; 8],
-            &nonce,
-            &responder_id,
-            &r_nonce,
-            &ed_pub,
-            &ed_sig
-        ));
-        let self_resp = BleLinkAuthMsg::build_response(&alice, *alice.node_id(), nonce);
-        if let BleLinkAuthMsg::Response {
-            responder_id: sid,
-            nonce: sn,
-            ed_pub: sp,
-            ed_sig: ss,
-        } = self_resp
-        {
-            assert!(!verify_ble_link_auth_response(
-                alice.node_id(),
-                &nonce,
-                &sid,
-                &sn,
-                &sp,
-                &ss
-            ));
-        }
-        let mut bad_sig = ed_sig;
-        bad_sig[0] ^= 0x80;
-        assert!(!verify_ble_link_auth_response(
-            alice.node_id(),
-            &nonce,
-            &responder_id,
-            &r_nonce,
-            &ed_pub,
-            &bad_sig
-        ));
+            &a_sig
+        )
+        .is_none());
+
+        // Seal & open KSLF authenticated envelope.
+        let payload = [0x42u8; 48];
+        let meta = BleAuthFrameMeta {
+            orig_non_lora: true,
+            seq: 1,
+            origin_mesh_id: a_hello.mesh_id,
+            vouched_src_id: Some([0x77; 8]),
+        };
+        let mut env = [0u8; BLE_AUTH_MAX_FRAME_LEN];
+        let elen = seal_ble_auth_frame(&a_keys.tx_key, &meta, &payload, &mut env).unwrap();
+        assert_eq!(elen, payload.len() + BLE_AUTH_ENV_OVERHEAD);
+        assert!(is_ble_auth_frame(&env[..elen]));
+
+        let mut out = [0u8; LORA_MAX_FRAME_LEN];
+        let (rx_meta, rx_len) =
+            open_ble_auth_frame(&b_keys.rx_key, 0, &env[..elen], &mut out).unwrap();
+        assert_eq!(rx_meta, meta);
+        assert_eq!(&out[..rx_len], &payload);
+
+        // Reflection back to sender fails (directional key mismatch).
+        assert!(open_ble_auth_frame(&a_keys.rx_key, 0, &env[..elen], &mut out).is_err());
+        // Replay (seq <= last_rx_seq) fails.
+        assert!(open_ble_auth_frame(&b_keys.rx_key, 1, &env[..elen], &mut out).is_err());
+        // Bit flip in metadata (vouched_src_id or orig_non_lora) fails MAC check.
+        let mut bad_env = env;
+        bad_env[5] ^= BLE_ENV_FLAG_ORIG_NON_LORA;
+        assert!(open_ble_auth_frame(&b_keys.rx_key, 0, &bad_env[..elen], &mut out).is_err());
+
+        // AuthWire chunks cleanly across min ATT MTU.
         let mut framer =
-            BleChunkFramer::new(BleChannel::LinkAuth, 1, &buf[..rlen], BLE_MIN_ATT_PAYLOAD)
+            BleChunkFramer::new(BleChannel::AuthWire, 9, &env[..elen], BLE_MIN_ATT_PAYLOAD)
                 .unwrap();
         let mut reasm = BleChunkReassembler::new();
         let mut chunk = [0u8; 20];
-        let mut out = [0u8; BLE_MAX_FRAME_LEN];
+        let mut reasm_out = [0u8; BLE_MAX_FRAME_LEN];
         let mut got = None;
         while let Ok(Some(n)) = framer.next_chunk(&mut chunk) {
-            if let Ok(Some(m)) = reasm.push_chunk(&chunk[..n], 1_000, &mut out) {
+            if let Ok(Some(m)) = reasm.push_chunk(&chunk[..n], 1_000, &mut reasm_out) {
                 got = Some(m);
             }
         }
         assert_eq!(
             got.map(|m| (m.chan, m.len)),
-            Some((BleChannel::LinkAuth, rlen))
+            Some((BleChannel::AuthWire, elen))
         );
-        assert_eq!(&out[..rlen], &buf[..rlen]);
+        assert_eq!(&reasm_out[..elen], &env[..elen]);
     }
 }

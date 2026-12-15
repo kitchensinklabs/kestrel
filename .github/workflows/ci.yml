@@ -91,6 +91,28 @@ jobs:
           (cd firmware/esp32p4 && cargo build --release --features bench-dev)
           python3 tools/check_stack_frames.py --max-pct 50 firmware/esp32p4/target/riscv32imafc-unknown-none-elf/release/kestrel-fw-esp32p4
 
+  esp32s3-firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Espressif Xtensa Rust toolchain (esp32s3) & LLVM tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq llvm
+          cargo install espup --locked
+          espup install --targets esp32s3 --log-level warn
+      - name: Cross-build & enforce <=25% static stack-frame guards (ESP32-S3 incl. T-Dongle-S3)
+        run: |
+          source "$HOME/export-esp.sh"
+          for feat in tdongle-s3 "tdongle-s3,bench-dev" t3s3 "t3s3,bench-dev" tdeck xiao-s3 t5s3-pro station-g2; do
+            (cd firmware/esp32s3 && cargo +esp build --release --no-default-features --features "$feat" --config profile.release.strip=false --config profile.release.debug=1)
+            elf="firmware/esp32s3/target/xtensa-esp32s3-none-elf/release/kestrel-fw-esp32s3"
+            python3 tools/check_stack_frames.py --max-pct 25 "$elf"
+            echo "[PASS] esp32s3 ($feat)"
+          done
+
   license-and-advisory-gate:
     runs-on: ubuntu-latest
     steps:

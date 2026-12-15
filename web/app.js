@@ -416,13 +416,10 @@ async function sendCommand(cmd) {
     }
     return;
   }
-  if (state.transport === "ble" && bleTxChar) {
-    // Wrap text command as KS-BLE-1 channel 1 (CompanionNoise / control) chunked payload
-    const bytes = new TextEncoder().encode(clean);
-    const chunks = chunkBleFrame(bytes, bleSeq++, 1, 240);
-    for (const c of chunks) {
-      await bleTxChar.writeValueWithoutResponse(c);
-    }
+  if (state.transport === "ble") {
+    logConsole(
+      `[BLE] Command "${clean}" not sent: KS-BLE-1 piconet links carry encrypted mesh frames only. Use USB Serial (bench-dev) or authenticated Noise_XX "kestrel-cli" over USB to configure production boards.`
+    );
     return;
   }
   if (state.transport === "sim") {
@@ -1038,7 +1035,11 @@ function renderTopology() {
     const shortTarget = state.ble.uplink_target ? state.ble.uplink_target.slice(0, 8) + "…" : "16-hex ID";
     const ulBtn = $("btnToggleBleUplink");
     if (ulBtn) {
-      ulBtn.textContent = state.ble.uplink_en
+      const bleReadOnly = state.transport === "ble";
+      ulBtn.disabled = bleReadOnly;
+      ulBtn.textContent = bleReadOnly
+        ? "Use USB kestrel-cli ble-uplink"
+        : state.ble.uplink_en
         ? (state.ble.uplink_verified
             ? `Cross-Link VERIFIED ✓ → ${shortTarget} (Disable)`
             : state.ble.uplink_up
@@ -1108,7 +1109,13 @@ function renderTopology() {
       }
       const brBtn = $("btnToggleBleLoraBridge");
       if (brBtn) {
-        brBtn.textContent = state.ble.bridge_en ? "BLE → LoRa Bridge: ON (Click to Disable)" : "BLE → LoRa Bridge: OFF (Click to Enable)";
+        const bleReadOnly = state.transport === "ble";
+        brBtn.disabled = bleReadOnly;
+        brBtn.textContent = bleReadOnly
+          ? "Use USB kestrel-cli ble-bridge"
+          : state.ble.bridge_en
+            ? "BLE → LoRa Bridge: ON (Click to Disable)"
+            : "BLE → LoRa Bridge: OFF (Click to Enable)";
         brBtn.className = state.ble.bridge_en ? "btn sm primary" : "btn sm";
       }
     }

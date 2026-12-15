@@ -234,7 +234,8 @@ impl DutyCycleTracker {
     }
 
     /// Returns `true` if a BLE->LoRa bridged frame fits within BOTH the dedicated 20% bridge
-    /// sub-budget AND the overall 70% non-local relay ceiling (never starving local TX or LoRa relays).
+    /// sub-budget AND the shared 70% non-local relay/bridge ceiling (protecting the 30% local TX
+    /// reserve; bridge airtime draws from the shared 70% relay/bridge pool).
     #[must_use]
     pub fn can_transmit_ble_bridge(&self, airtime_ms: u32) -> bool {
         self.total_bridge_tx_ms().saturating_add(airtime_ms) <= self.bridge_budget_ms

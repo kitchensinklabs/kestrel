@@ -1866,7 +1866,7 @@ async fn main(spawner: Spawner) {
             console_log("[KESTREL BLE_DRV] state=disabled reason=fault_mode\r\n");
         }
         let app_fut = async {
-            let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
+            let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
             let mut btn_down_since: Option<Instant> = None;
             let mut rgb_flash_until: Option<Instant> = None;
 
@@ -1880,6 +1880,12 @@ async fn main(spawner: Spawner) {
                         BleLinkEvent::Connected(slot, info, rssi) => {
                             app.set_ble_peer_connected(slot, info, rssi);
                             app.trigger_beacon();
+                        }
+                        BleLinkEvent::ConnectedDeferred(slot, info, rssi) => {
+                            app.set_ble_peer_connected_deferred(slot, info, rssi);
+                        }
+                        BleLinkEvent::Subscribed(slot) => {
+                            app.set_ble_slot_subscribed(slot);
                         }
                         BleLinkEvent::Disconnected(slot) => app.set_ble_peer_disconnected(slot),
                     }
@@ -1898,7 +1904,7 @@ async fn main(spawner: Spawner) {
                     let mut pkt = BleFramePkt {
                         slot: origin.unwrap_or(ble_piconet::BLE_SLOT_ALL),
                         target_slot: target.unwrap_or(ble_piconet::BLE_SLOT_ALL),
-                        buf: [0u8; LORA_MAX_FRAME_LEN],
+                        buf: [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN],
                         len,
                         rssi: 0,
                     };
@@ -2076,7 +2082,7 @@ async fn main(spawner: Spawner) {
             console_log("[KESTREL BLE_DRV] state=disabled reason=fault_mode\r\n");
         }
         let app_fut = async {
-            let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
+            let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
             let mut nmea = gps::NmeaParser::new();
             let mut last_gps_sync: Option<Instant> = None;
             let mut btn_down_since: Option<Instant> = None;
@@ -2093,6 +2099,12 @@ async fn main(spawner: Spawner) {
                         }
                         BleLinkEvent::Connected(slot, info, rssi) => {
                             app.set_ble_peer_connected(slot, info, rssi);
+                        }
+                        BleLinkEvent::ConnectedDeferred(slot, info, rssi) => {
+                            app.set_ble_peer_connected_deferred(slot, info, rssi);
+                        }
+                        BleLinkEvent::Subscribed(slot) => {
+                            app.set_ble_slot_subscribed(slot);
                         }
                         BleLinkEvent::Disconnected(slot) => app.set_ble_peer_disconnected(slot),
                     }
@@ -2125,7 +2137,7 @@ async fn main(spawner: Spawner) {
                     let mut pkt = BleFramePkt {
                         slot: origin.unwrap_or(ble_piconet::BLE_SLOT_ALL),
                         target_slot: target.unwrap_or(ble_piconet::BLE_SLOT_ALL),
-                        buf: [0u8; LORA_MAX_FRAME_LEN],
+                        buf: [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN],
                         len,
                         rssi: 0,
                     };
@@ -2282,7 +2294,7 @@ async fn main(spawner: Spawner) {
             console_log("[KESTREL BLE_DRV] state=disabled reason=fault_mode\r\n");
         }
         let app_fut = async {
-            let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
+            let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
             let mut nmea = gps::NmeaParser::new();
             let mut last_gps_sync: Option<Instant> = None;
             let mut btn_down_since: Option<Instant> = None;
@@ -2297,6 +2309,12 @@ async fn main(spawner: Spawner) {
                         }
                         BleLinkEvent::Connected(slot, info, rssi) => {
                             app.set_ble_peer_connected(slot, info, rssi);
+                        }
+                        BleLinkEvent::ConnectedDeferred(slot, info, rssi) => {
+                            app.set_ble_peer_connected_deferred(slot, info, rssi);
+                        }
+                        BleLinkEvent::Subscribed(slot) => {
+                            app.set_ble_slot_subscribed(slot);
                         }
                         BleLinkEvent::Disconnected(slot) => app.set_ble_peer_disconnected(slot),
                     }
@@ -2329,7 +2347,7 @@ async fn main(spawner: Spawner) {
                     let mut pkt = BleFramePkt {
                         slot: origin.unwrap_or(ble_piconet::BLE_SLOT_ALL),
                         target_slot: target.unwrap_or(ble_piconet::BLE_SLOT_ALL),
-                        buf: [0u8; LORA_MAX_FRAME_LEN],
+                        buf: [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN],
                         len,
                         rssi: 0,
                     };

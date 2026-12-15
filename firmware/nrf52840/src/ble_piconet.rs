@@ -17,9 +17,9 @@ use core::sync::atomic::{AtomicU16, Ordering};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use kestrel_core::piconet::{
-    BleChannel, BleChunkFramer, BleChunkReassembler, BleLinkAuthMsg, PiconetInfoRecord,
-    BLE_PICONET_INFO_UUID, BLE_PICONET_RX_UUID, BLE_PICONET_SERVICE_UUID, BLE_PICONET_TX_UUID,
-    PICONET_INFO_LEN,
+    is_ble_auth_frame, BleChannel, BleChunkFramer, BleChunkReassembler, BleLinkAuthMsg,
+    PiconetInfoRecord, BLE_AUTH_MAX_FRAME_LEN, BLE_PICONET_INFO_UUID, BLE_PICONET_RX_UUID,
+    BLE_PICONET_SERVICE_UUID, BLE_PICONET_TX_UUID, PICONET_INFO_LEN,
 };
 use kestrel_core::wire::LORA_MAX_FRAME_LEN;
 use nrf_sdc::SoftdeviceController;
@@ -43,8 +43,8 @@ pub struct BleFramePkt {
     pub slot: usize,
     /// Optional explicit destination slot (`BLE_SLOT_ALL` = broadcast to all slots except `slot`).
     pub target_slot: usize,
-    /// Raw RFC-0002 Kestrel wire frame or `BleLinkAuthMsg` bytes.
-    pub buf: [u8; LORA_MAX_FRAME_LEN],
+    /// Raw RFC-0002 Kestrel wire frame, `BleLinkAuthMsg` (`KSLA`), or `KSLF` authenticated envelope.
+    pub buf: [u8; BLE_AUTH_MAX_FRAME_LEN],
     /// Valid byte length in `buf`.
     pub len: usize,
     /// Link RSSI in dBm.
@@ -56,14 +56,21 @@ pub const BLE_SLOT_ALL: usize = usize::MAX;
 
 /// BLE piconet connection lifecycle event delivered to `BenchApp`.
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 pub enum BleLinkEvent {
     /// Driver entered scanning / advertising state.
     Scanning,
     /// Driver spotted a Kestrel peripheral and is initiating GATT connection.
     #[allow(dead_code)]
     Connecting,
-    /// Peer connected and `KS_PICONET_INFO` validated (or peripheral placeholder).
+    /// Central connected and already subscribed to RX notifications.
     Connected(usize, PiconetInfoRecord, i16),
+    /// Peripheral accepted a link; waiting for remote Central to subscribe to RX CCCD.
+    #[allow(dead_code)]
+    ConnectedDeferred(usize, PiconetInfoRecord, i16),
+    /// Remote Central enabled RX CCCD notifications on `slot`.
+    #[allow(dead_code)]
+    Subscribed(usize),
     /// Peer disconnected.
     Disconnected(usize),
 }
@@ -138,13 +145,22 @@ fn process_ble_write_chunk(slot: usize, reasm: &mut BleChunkReassembler, data: &
     if let Ok(Some(done)) = reasm.push_chunk(data, now_ms, &mut rx_frame) {
         if let Some(src) = rx_frame.get(..done.len) {
             let is_auth = BleLinkAuthMsg::is_link_auth(src);
-            let chan_ok = (done.chan == BleChannel::KestrelWire && !is_auth)
-                || (done.chan == BleChannel::LinkAuth && is_auth);
-            if chan_ok && done.len <= LORA_MAX_FRAME_LEN {
+            let is_kslf = is_ble_auth_frame(src);
+            let chan_ok = (done.chan == BleChannel::KestrelWire
+                && !is_auth
+                && !is_kslf
+                && done.len <= LORA_MAX_FRAME_LEN)
+                || (done.chan == BleChannel::LinkAuth
+                    && is_auth
+                    && done.len <= BLE_AUTH_MAX_FRAME_LEN)
+                || (done.chan == BleChannel::AuthWire
+                    && is_kslf
+                    && done.len <= BLE_AUTH_MAX_FRAME_LEN);
+            if chan_ok {
                 let mut pkt = BleFramePkt {
                     slot,
                     target_slot: BLE_SLOT_ALL,
-                    buf: [0u8; LORA_MAX_FRAME_LEN],
+                    buf: [0u8; BLE_AUTH_MAX_FRAME_LEN],
                     len: done.len,
                     rssi: -45,
                 };
@@ -197,6 +213,8 @@ async fn notify_slot_frame<P: trouble_host::PacketPool>(
     };
     let chan = if BleLinkAuthMsg::is_link_auth(frame_slice) {
         BleChannel::LinkAuth
+    } else if is_ble_auth_frame(frame_slice) {
+        BleChannel::AuthWire
     } else {
         BleChannel::KestrelWire
     };
@@ -376,22 +394,28 @@ pub async fn run_ble_piconet(
                     gw_family_mask: 0,
                     max_frame_len: 255,
                 };
-                let _ =
-                    BLE_EVENT_QUEUE.try_send(BleLinkEvent::Connected(slot, peer_placeholder, -45));
+                let _ = BLE_EVENT_QUEUE.try_send(BleLinkEvent::ConnectedDeferred(
+                    slot,
+                    peer_placeholder,
+                    -45,
+                ));
 
                 scratch.reasm.reset();
+                let mut cccd_subscribed = false;
 
                 loop {
                     match select(conn.next(), SLOT_TX_QUEUES[slot].receive()).await {
                         Either::Second(tx_pkt) => {
-                            notify_slot_frame(
-                                rx_char,
-                                &conn,
-                                &tx_pkt,
-                                &mut slot_tx_seq,
-                                &mut scratch.chunk_buf,
-                            )
-                            .await;
+                            if cccd_subscribed {
+                                notify_slot_frame(
+                                    rx_char,
+                                    &conn,
+                                    &tx_pkt,
+                                    &mut slot_tx_seq,
+                                    &mut scratch.chunk_buf,
+                                )
+                                .await;
+                            }
                         }
                         Either::First(GattConnectionEvent::Disconnected { .. }) => {
                             if let Some(m) = active_mtu.get(slot) {
@@ -409,7 +433,18 @@ pub async fn run_ble_piconet(
                             match event {
                                 GattEvent::Write(wev) => {
                                     let handle = wev.handle();
-                                    if handle == tx_char.handle {
+                                    let mut newly_subscribed = false;
+                                    if rx_char.cccd_handle == Some(handle) {
+                                        let sub_on = wev.with_data(|_off, data| {
+                                            data.first().is_some_and(|&b| (b & 0x01) != 0)
+                                        });
+                                        if sub_on && !cccd_subscribed {
+                                            cccd_subscribed = true;
+                                            newly_subscribed = true;
+                                        } else if !sub_on {
+                                            cccd_subscribed = false;
+                                        }
+                                    } else if handle == tx_char.handle {
                                         let now_ms = Instant::now().as_millis();
                                         wev.with_data(|_off, data| {
                                             process_ble_write_chunk(
@@ -422,6 +457,11 @@ pub async fn run_ble_piconet(
                                     }
                                     if let Ok(reply) = wev.accept() {
                                         reply.send().await;
+                                    }
+                                    if newly_subscribed {
+                                        log("[KESTREL BLE_DRV] role=peripheral transport=nrf_sdc state=subscribed\r\n");
+                                        let _ = BLE_EVENT_QUEUE
+                                            .try_send(BleLinkEvent::Subscribed(slot));
                                     }
                                 }
                                 GattEvent::Read(rev) => {
@@ -690,14 +730,22 @@ pub async fn run_ble_piconet(
                             {
                                 if let Some(src) = rx_frame.get(..done.len) {
                                     let is_auth = BleLinkAuthMsg::is_link_auth(src);
+                                    let is_kslf = is_ble_auth_frame(src);
                                     let chan_ok = (done.chan == BleChannel::KestrelWire
-                                        && !is_auth)
-                                        || (done.chan == BleChannel::LinkAuth && is_auth);
-                                    if chan_ok && done.len <= LORA_MAX_FRAME_LEN {
+                                        && !is_auth
+                                        && !is_kslf
+                                        && done.len <= LORA_MAX_FRAME_LEN)
+                                        || (done.chan == BleChannel::LinkAuth
+                                            && is_auth
+                                            && done.len <= BLE_AUTH_MAX_FRAME_LEN)
+                                        || (done.chan == BleChannel::AuthWire
+                                            && is_kslf
+                                            && done.len <= BLE_AUTH_MAX_FRAME_LEN);
+                                    if chan_ok {
                                         let mut pkt = BleFramePkt {
                                             slot: 0,
                                             target_slot: BLE_SLOT_ALL,
-                                            buf: [0u8; LORA_MAX_FRAME_LEN],
+                                            buf: [0u8; BLE_AUTH_MAX_FRAME_LEN],
                                             len: done.len,
                                             rssi: i16::from(adv_rssi),
                                         };
@@ -719,6 +767,8 @@ pub async fn run_ble_piconet(
                             if let Some(frame_slice) = tx_pkt.buf.get(..tx_pkt.len) {
                                 let chan = if BleLinkAuthMsg::is_link_auth(frame_slice) {
                                     BleChannel::LinkAuth
+                                } else if is_ble_auth_frame(frame_slice) {
+                                    BleChannel::AuthWire
                                 } else {
                                     BleChannel::KestrelWire
                                 };
