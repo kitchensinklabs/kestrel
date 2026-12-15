@@ -1077,6 +1077,31 @@ impl<const CAP: usize> NeighborTable<CAP> {
         }
         matches == 1
     }
+
+    /// Returns `true` iff `node_id` is itself a fresh non-leaf 1-hop neighbor AND its 16-bit
+    /// handle does not collide with any other fresh non-leaf neighbor.
+    #[must_use]
+    pub fn is_fresh_relay_neighbor(&self, node_id: [u8; 8], now_ms: u64) -> bool {
+        let handle = crate::wire::node_handle(&node_id);
+        if handle == 0 {
+            return false;
+        }
+        let mut found_self = false;
+        let mut matches = 0usize;
+        for slot in &self.entries {
+            if slot.used
+                && slot.handle == handle
+                && slot.is_relay_capable
+                && now_ms.saturating_sub(slot.last_seen_ms) < self.ttl_ms
+            {
+                matches += 1;
+                if slot.node_id == node_id {
+                    found_self = true;
+                }
+            }
+        }
+        found_self && matches == 1
+    }
 }
 
 #[derive(Clone, Copy)]

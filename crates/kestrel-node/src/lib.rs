@@ -316,6 +316,8 @@ const MAX_REACKS: u8 = 2;
 #[derive(Clone, Copy)]
 struct RecentAckEntry {
     used: bool,
+    used_directed_ack: bool,
+    directed_failure_recorded: bool,
     peer_id: [u8; 8],
     epoch: u16,
     seq: u32,
@@ -328,6 +330,8 @@ impl RecentAckEntry {
     const fn empty() -> Self {
         Self {
             used: false,
+            used_directed_ack: false,
+            directed_failure_recorded: false,
             peer_id: [0u8; 8],
             epoch: 0,
             seq: 0,
@@ -2769,11 +2773,13 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             }
         } else if hdr.next_hop == our_handle {
             // KA-05: We are the designated relay; forward using our own fresh NextHopTable entry
-            // for `dst_tag` (avoiding loops) or clear `next_hop = 0` to flood from here onward.
+            // for `dst_tag` (avoiding loops and 1-hop bounce back to `hdr.src_id`) or clear
+            // `next_hop = 0` to flood from here onward.
+            let src_handle = node_handle(&hdr.src_id);
             let forward_nh = self
                 .next_hops
                 .lookup_by_tag(hdr.dst_tag, now_ms)
-                .filter(|&nh| nh != 0 && nh != our_handle && nh != hdr.relay_id)
+                .filter(|&nh| nh != 0 && nh != our_handle && nh != hdr.relay_id && nh != src_handle)
                 .unwrap_or(0);
             if let Some(nh) = dst.get_mut(2..4) {
                 nh.copy_from_slice(&forward_nh.to_le_bytes());
@@ -2982,6 +2988,12 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                 .iter()
                                 .position(|s| matches!(s, Some(st) if st.peer_id == hdr.src_id));
                             if let (Some(r_idx), Some(s_idx)) = (reack_idx, sess_idx) {
+                                // Re-ACKs ALWAYS flood (`next_hop = 0` from `build_ack_receipt`),
+                                // never reusing a potentially dead/poisoned reverse route for the
+                                // same DM's recovery. If the original ACK used a directed LoRa
+                                // route, charge one `record_failure` per DM so a dead or poisoned
+                                // reverse route self-evicts after `ROUTE_MAX_FAILURES = 2` while a
+                                // single replayed DM cannot clear a healthy route.
                                 let est_ack = 64;
                                 if !consumes_rf_duty_cycle
                                     || self.check_local_tx_budget(est_ack).is_ok()
@@ -3010,12 +3022,24 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                 if let Some(af) = ack_out.get(..n) {
                                                     self.record_outbound(self.epoch, ack_seq, af);
                                                 }
+                                                let mut charge_route_fail = false;
                                                 if let Some(ent) =
                                                     self.recently_acked.get_mut(r_idx)
                                                 {
                                                     ent.reack_count =
                                                         ent.reack_count.saturating_add(1);
                                                     ent.last_ack_ms = now_ms;
+                                                    if consumes_rf_duty_cycle
+                                                        && ent.used_directed_ack
+                                                        && !ent.directed_failure_recorded
+                                                    {
+                                                        ent.directed_failure_recorded = true;
+                                                        charge_route_fail = true;
+                                                    }
+                                                }
+                                                if charge_route_fail {
+                                                    let _ =
+                                                        self.next_hops.record_failure(hdr.src_id);
                                                 }
                                             }
                                         }
@@ -3086,14 +3110,49 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                         match dec_res {
                             Some(Ok((_, pt_len))) => {
                                 let _ = self.commit_replay(hdr.src_id, hdr.epoch, hdr.seq);
+                                // Zero-wire reverse-route learning (RFC-0004 §2.3 authenticated
+                                // floor): strictly AFTER AEAD decryption + replay commit, and ONLY
+                                // on LoRa RF (`consumes_rf_duty_cycle`) when no live route exists.
+                                // Multi-hop DMs enforce identical KA-36 guards as ACK learning;
+                                // direct 0-hop DMs learn `src_handle` only if `src_id` itself is a
+                                // fresh relay-capable 1-hop neighbor with a unique handle.
+                                let src_handle = node_handle(&hdr.src_id);
+                                let own_handle = node_handle(self.identity.node_id());
+                                if consumes_rf_duty_cycle
+                                    && self.next_hops.lookup(hdr.src_id, now_ms).is_none()
+                                {
+                                    if hdr.hop_limit < hdr.hop_start {
+                                        if hdr.relay_id != 0
+                                            && hdr.relay_id != src_handle
+                                            && hdr.relay_id != own_handle
+                                            && self
+                                                .neighbors
+                                                .is_fresh_relay_handle(hdr.relay_id, now_ms)
+                                        {
+                                            self.next_hops.learn(hdr.src_id, hdr.relay_id, now_ms);
+                                        }
+                                    } else if hdr.hop_limit == hdr.hop_start
+                                        && hdr.relay_id == 0
+                                        && src_handle != 0
+                                        && src_handle != own_handle
+                                        && self
+                                            .neighbors
+                                            .is_fresh_relay_neighbor(hdr.src_id, now_ms)
+                                    {
+                                        self.next_hops.learn(hdr.src_id, src_handle, now_ms);
+                                    }
+                                }
                                 if should_emit_error_or_ack(&hdr, self.identity.node_id()) {
                                     // Record recently-delivered want_ack DM for throttled re-ACK (KA-06)
                                     // even if the first ACK fails duty budget or is lost in flight.
+                                    let mut saved_recent_idx: Option<usize> = None;
                                     if let Some(dm_digest) = RelaySeenRing::<1>::frame_digest(raw) {
                                         let slot_idx = self.recent_ack_cursor % MAX_PEERS.max(1);
                                         if let Some(slot) = self.recently_acked.get_mut(slot_idx) {
                                             *slot = RecentAckEntry {
                                                 used: true,
+                                                used_directed_ack: false,
+                                                directed_failure_recorded: false,
                                                 peer_id: hdr.src_id,
                                                 epoch: hdr.epoch,
                                                 seq: hdr.seq,
@@ -3103,6 +3162,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                             };
                                             self.recent_ack_cursor =
                                                 self.recent_ack_cursor.wrapping_add(1);
+                                            saved_recent_idx = Some(slot_idx);
                                         }
                                     }
                                     if !consumes_rf_duty_cycle
@@ -3113,6 +3173,21 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                 compute_ack_hop_budget(&hdr, self.local_max_hops);
                                             let hops_obs =
                                                 hdr.hop_start.saturating_sub(hdr.hop_limit);
+                                            // Consult `next_hops` for multi-hop LoRa ACKs; never
+                                            // stamp the destination's own handle or ours onto a
+                                            // multi-hop ACK (would cause intermediate relays to drop).
+                                            let ack_next_hop =
+                                                if consumes_rf_duty_cycle && ack_hops > 0 {
+                                                    self.next_hops
+                                                        .lookup(hdr.src_id, now_ms)
+                                                        .filter(|&nh| {
+                                                            nh != 0
+                                                                && nh != src_handle
+                                                                && nh != own_handle
+                                                        })
+                                                } else {
+                                                    None
+                                                };
                                             let ack_res = self
                                                 .sessions
                                                 .get_mut(idx)
@@ -3127,6 +3202,11 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                         .ok()
                                                 });
                                             if let Some(n) = ack_res {
+                                                if let Some(nh) = ack_next_hop {
+                                                    if let Some(nh_slice) = ack_out.get_mut(2..4) {
+                                                        nh_slice.copy_from_slice(&nh.to_le_bytes());
+                                                    }
+                                                }
                                                 if !consumes_rf_duty_cycle
                                                     || self.check_and_record_local_tx(n).is_ok()
                                                 {
@@ -3135,6 +3215,15 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                         self.record_outbound(
                                                             self.epoch, ack_seq, af,
                                                         );
+                                                    }
+                                                    if ack_next_hop.is_some() {
+                                                        if let Some(ent) = saved_recent_idx
+                                                            .and_then(|i| {
+                                                                self.recently_acked.get_mut(i)
+                                                            })
+                                                        {
+                                                            ent.used_directed_ack = true;
+                                                        }
                                                     }
                                                 }
                                             }
@@ -3343,7 +3432,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                             // 1-hop LinkControl probe (never from unauthenticated `hop_limit`).
                             let src_handle = node_handle(&hdr.src_id);
                             let own_handle = node_handle(self.identity.node_id());
-                            if hdr.hop_limit < hdr.hop_start
+                            if consumes_rf_duty_cycle
+                                && hdr.hop_limit < hdr.hop_start
                                 && hdr.relay_id != 0
                                 && hdr.relay_id != src_handle
                                 && hdr.relay_id != own_handle
