@@ -1039,14 +1039,10 @@ const SKD_PEER_LEDGER_WINDOW_S: u32 = 3_600;
 ///
 /// - Tracks transmitted `RecoveryReply` airtime in an exact-second sliding 3,600 s ring keyed on
 ///   the full 8-byte `peer_id` (no 4-byte `dst_tag` collisions and no tumbling-window reset edge).
-/// - First-time reliable replies (for a group not already ACKed by this peer in the last 3,600 s)
-///   are admitted while `spent <= cap` (allowing at most one final in-flight copy to cross `cap`
-///   by `< 1` frame so honest two-group and post-outage recovery complete promptly); single-shot
-///   and repeat-group replies require `spent + air <= cap`.
-/// - Confirming an in-flight reply via `AckVerified` records `last_acked_s[group_idx]` so repeat
-///   requests for that same unrotated group within 1 hour (`3,600 s`) enforce strict
-///   `spent + air <= cap` (without adding a 900 s post-ACK cooldown or 30-min single-shot
-///   downgrade that would strand an honest member after a crash or reboot).
+/// - Reliable replies (`want_ack = true`) are admitted while `spent <= cap` (allowing at most one
+///   final in-flight copy to cross `cap` by `< 1` frame, `<= 4,265 ms` on EU 1%, so honest
+///   two-group and repeat post-outage recoveries complete promptly without stranding); single-shot
+///   replies (`want_ack = false`) require `spent + air <= cap`.
 /// - `unacked_reply` downgrades replies to single-shot (`want_ack = false`) across groups after a
 ///   reliable reply exhausts unACKed, expiring automatically after
 ///   `SKD_REQ_REPLY_STREAK_RESET_S` (30 min) or clearing on a verified `ACK_RECEIPT`, non-SKD
@@ -1063,7 +1059,6 @@ struct SkdPeerReplyLedger {
     last_s: u32,
     inflight_epoch: u16,
     inflight_seq: u32,
-    last_acked_s: [u32; 2],
     ev_ts_s: [u32; SKD_PEER_LEDGER_SLOTS],
     ev_air_ms: [u32; SKD_PEER_LEDGER_SLOTS],
 }
@@ -1080,7 +1075,6 @@ impl SkdPeerReplyLedger {
             last_s: 0,
             inflight_epoch: 0,
             inflight_seq: 0,
-            last_acked_s: [0u32; 2],
             ev_ts_s: [0u32; SKD_PEER_LEDGER_SLOTS],
             ev_air_ms: [0u32; SKD_PEER_LEDGER_SLOTS],
         }
@@ -1564,23 +1558,7 @@ fn skd_reply_ledger_is_unacked(table: &[SkdPeerReplyLedger], peer_id: [u8; 8], n
     })
 }
 
-fn skd_reply_ledger_acked_group_in_hour(
-    table: &[SkdPeerReplyLedger],
-    peer_id: [u8; 8],
-    group_idx: usize,
-    now_s: u32,
-) -> bool {
-    if group_idx >= 2 {
-        return false;
-    }
-    table.iter().any(|e| {
-        e.used
-            && e.peer_id == peer_id
-            && e.last_acked_s[group_idx] != 0
-            && now_s.saturating_sub(e.last_acked_s[group_idx]) <= SKD_PEER_LEDGER_WINDOW_S
-    })
-}
-
+#[cfg(all(test, not(feature = "insecure-bench-group")))]
 fn skd_reply_ledger_inflight_group(
     table: &[SkdPeerReplyLedger],
     peer_id: [u8; 8],
@@ -1598,13 +1576,9 @@ fn skd_reply_ledger_can_spend(
     airtime_ms: u32,
     cap_ms: u32,
     want_ack: bool,
-    group_idx: Option<usize>,
 ) -> bool {
     let spent = skd_reply_ledger_spent_ms(table, peer_id, now_s);
-    let eff_group = group_idx.or_else(|| skd_reply_ledger_inflight_group(table, peer_id));
-    let repeat_1h =
-        eff_group.is_some_and(|g| skd_reply_ledger_acked_group_in_hour(table, peer_id, g, now_s));
-    if want_ack && !repeat_1h {
+    if want_ack {
         spent <= cap_ms
     } else {
         spent.saturating_add(airtime_ms) <= cap_ms
@@ -1716,7 +1690,6 @@ fn skd_reply_ledger_on_ack(
     peer_id: [u8; 8],
     acked_epoch: u16,
     acked_seq: u32,
-    now_s: u32,
 ) {
     for e in table.iter_mut() {
         if e.used && e.peer_id == peer_id {
@@ -1724,10 +1697,6 @@ fn skd_reply_ledger_on_ack(
             e.mark_s = 0;
             if e.inflight_valid && e.inflight_epoch == acked_epoch && e.inflight_seq == acked_seq {
                 e.inflight_valid = false;
-                let g = usize::from(e.inflight_group);
-                if g < 2 {
-                    e.last_acked_s[g] = now_s.max(1);
-                }
             }
         }
     }
@@ -4190,7 +4159,6 @@ impl<
                                 self.node.lora_airtime_ms(rf.len()),
                                 self.node.recovery_reply_peer_cap_ms(),
                                 true,
-                                None,
                             );
                             if self.node.can_transmit_recovery_reply_airtime(rf.len()) && peer_ok {
                                 let _ = self.enqueue_recovery_reply(
@@ -4674,11 +4642,6 @@ impl<
                         self.node.lora_airtime_ms(frame.len()),
                         self.node.recovery_reply_peer_cap_ms(),
                         reply_want_ack,
-                        if tag == "SKD_DM" {
-                            Some(usize::from(reply_group_idx))
-                        } else {
-                            None
-                        },
                     );
                     if !self.node.can_transmit_recovery_reply_airtime(frame.len()) || !peer_ok {
                         // Cancel only the matching in-flight reliable recovery-reply slot quietly
@@ -5869,7 +5832,6 @@ impl<
                             self.node.lora_airtime_ms(160),
                             self.node.recovery_reply_peer_cap_ms(),
                             want_ack,
-                            Some(group_idx),
                         ));
                 if self.fault_mode.is_none()
                     && self.node.has_dm_session(&src_id)
@@ -6009,7 +5971,6 @@ impl<
                     hdr.src_id,
                     v_ack.acked_epoch,
                     v_ack.acked_seq,
-                    now_s,
                 );
                 let peer4 = [
                     src_hex[0].to_ascii_uppercase(),
@@ -8879,9 +8840,6 @@ impl<
         for e in &mut self.skd_reply_ledgers {
             if !e.used {
                 continue;
-            }
-            if group_idx < 2 {
-                e.last_acked_s[group_idx] = 0;
             }
             if grp.is_some_and(|g| g.is_member_allowed(e.peer_id)) {
                 e.unacked_reply = false;

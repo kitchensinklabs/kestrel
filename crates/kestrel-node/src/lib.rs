@@ -695,9 +695,9 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
     }
 
     /// Per-requester sliding 3,600 s `SenderKeyReq` reply airtime cap (`1/3` of the `35%` reply
-    /// sub-cap = `4,200 ms` on EU 1%) — first-time reliable replies may cross once by at most one
-    /// in-flight copy (`<= cap + 1 frame`, `4,265 ms` on EU 1%) so honest two-group and post-outage
-    /// recovery stay unstranded while bounding any single insider across groups.
+    /// sub-cap = `4,200 ms` on EU 1%) — reliable replies may cross once by at most one in-flight
+    /// copy (`<= cap + 1 frame`, `4,265 ms` on EU 1%) so honest two-group and repeat post-outage
+    /// recovery complete promptly while bounding any single insider across groups.
     #[must_use]
     pub fn recovery_reply_peer_cap_ms(&self) -> u32 {
         ((u64::from(self.duty_cycle.max_hourly_ms()) * 35 / 100) / 3) as u32
