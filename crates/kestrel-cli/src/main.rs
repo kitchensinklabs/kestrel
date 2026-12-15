@@ -1066,7 +1066,12 @@ fn send_pinned_commit<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> R
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         match read_ks_line(reader) {
-            Ok(resp) if resp == "PIN_OK" || resp.starts_with("PIN_OK ") => return Ok(()),
+            Ok(resp) if resp == "PIN_OK" || resp == "PIN_OK persisted=true" => return Ok(()),
+            Ok(resp) if resp.starts_with("PIN_OK ") => {
+                return Err(format!(
+                    "device did not persist pairing bond to flash ({resp}); bond will be lost on reboot"
+                ));
+            }
             Ok(resp) if resp == "ERR unknown_op" => return Ok(()),
             Ok(resp) if resp.starts_with("ERR ") => {
                 return Err(format!("pairing commit rejected by device: {resp}"));
@@ -1750,6 +1755,14 @@ mod tests {
         out.clear();
         let mut cur_leg = Cursor::new(b"@KS ERR unknown_op\n".as_slice());
         assert!(send_pinned_commit(&mut cur_leg, &mut out).is_ok());
+
+        // Unpersisted KENC flash write must fail closed rather than claiming a durable bond.
+        out.clear();
+        let mut cur_unpersisted = Cursor::new(b"@KS PIN_OK persisted=false\n".as_slice());
+        assert!(matches!(
+            send_pinned_commit(&mut cur_unpersisted, &mut out),
+            Err(ref e) if e.contains("persisted=false")
+        ));
 
         // Unexpected rejection must fail closed.
         out.clear();

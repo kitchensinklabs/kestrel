@@ -449,6 +449,9 @@ fn pair_companion(r: &mut Rig, client_seed: u8) -> CompanionSession {
     assert!(r.app.confirm_companion_pairing(false));
     assert!(r.out().contains("@KS AUTH_OK"));
     r.clear_out();
+    r.serial_line("@KS PINNED");
+    assert!(r.out().contains("@KS PIN_OK"));
+    r.clear_out();
     sess
 }
 
@@ -1049,6 +1052,12 @@ fn companion_pair_and_cmd<D: DisplaySink>(
     app.poll();
     assert!(app.has_pending_companion_pairing());
     assert!(app.confirm_companion_pairing(false));
+    assert!(sh.out.borrow().contains("@KS AUTH_OK"));
+    sh.out.borrow_mut().clear();
+    sh.input.borrow_mut().extend(b"@KS PINNED\n");
+    sh.now.set(sh.now.get() + 1);
+    app.poll();
+    assert!(sh.out.borrow().contains("@KS PIN_OK"));
     sess
 }
 
@@ -4738,6 +4747,9 @@ fn pr8_pd2_pairing_pending_refusal_visibility_gate_and_stored_dark_theme() {
         "once exact SAS is drawn on idle glass, button must approve"
     );
     assert!(sh.out.borrow().contains("@KS AUTH_OK"));
+    sh.out.borrow_mut().clear();
+    send_line(&mut app, &sh, "@KS PINNED");
+    assert!(sh.out.borrow().contains("@KS PIN_OK"));
 
     // Companion `unpair` must clear the live session (NOT leave an unauth session stuck in
     // `pairing_pending` forever), revoke the old session, and allow an immediate fresh pairing.
@@ -4804,6 +4816,9 @@ fn pr8_pd2_pairing_pending_refusal_visibility_gate_and_stored_dark_theme() {
         "fresh companion B must approve cleanly after unpair"
     );
     assert!(sh.out.borrow().contains("@KS AUTH_OK"));
+    sh.out.borrow_mut().clear();
+    send_line(&mut app, &sh, "@KS PINNED");
+    assert!(sh.out.borrow().contains("@KS PIN_OK"));
     let n_st = sess_b2.encrypt_message(b"status", &mut ct).unwrap();
     sh.out.borrow_mut().clear();
     send_line(&mut app, &sh, &format!("@KS MSG {}", hex(&ct[..n_st])));
