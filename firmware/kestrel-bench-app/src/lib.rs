@@ -4177,8 +4177,8 @@ impl<
         self.pairing_requested_ms = 0;
         self.pairing_cooldown_until_ms = now.saturating_add(30_000);
         self.set_headline("PAIRING REJECTED");
-        self.flush_display(now);
         let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR pairing_rejected");
+        self.flush_display(now);
         true
     }
 
@@ -8348,13 +8348,15 @@ impl<
                 if self.fault_mode.is_none() {
                     self.set_last_msg("Noise_XX USB session");
                 }
-                self.flush_display(now);
+                // Emit `@KS SAS` BEFORE flushing the display so a slow or blocking e-paper
+                // refresh can never stall the Noise_XX handshake reply past the host serial timeout.
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "@KS SAS {:06} {}",
                     sas,
                     authorized
                 );
+                self.flush_display(now);
             }
             CompanionReply::Authorized { peer_static } => {
                 self.pairing_requested_ms = 0;

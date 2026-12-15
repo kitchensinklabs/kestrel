@@ -189,11 +189,13 @@ fn clear_dtr_rts(file: &File) {
 fn clear_dtr_rts(_file: &File) {}
 
 /// Configure a Linux/POSIX serial TTY for 115200 8N1 raw I/O without HUPCL reset toggle.
+/// Uses a 5.0 s (`time 50`) VTIME read timeout so slow e-paper/flash operations cannot cause
+/// spurious `read_ks_line` timeouts during Noise_XX companion handshakes.
 fn configure_serial_port(port: &str) -> Result<(), String> {
     let status = Command::new("stty")
         .args([
             "-F", port, "115200", "cs8", "-cstopb", "-parenb", "raw", "-echo", "-hupcl", "min",
-            "0", "time", "10",
+            "0", "time", "50",
         ])
         .status()
         .map_err(|e| format!("failed to invoke stty: {e}"))?;
@@ -1016,7 +1018,8 @@ fn await_physical_pairing<R: BufRead>(
         sess.sas_code()
     );
     let _ = io::stdout().flush();
-    for _ in 0..30 {
+    let deadline = Instant::now() + Duration::from_secs(35);
+    while Instant::now() < deadline {
         match read_ks_line(reader) {
             Ok(resp) if resp == "AUTH_OK" => {
                 sess.set_authorized(true);

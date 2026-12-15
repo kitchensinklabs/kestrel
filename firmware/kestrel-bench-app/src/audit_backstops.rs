@@ -565,3 +565,87 @@ fn ab8_bench_cli_factory_reset_relocks_lora_tx() {
     assert!(!app.node.lora_tx_enabled());
     assert!(!app.enqueue_tx(&[0x44u8; 40], 1_010, "BEACON"));
 }
+
+/// Pins that `@KS SAS` and `@KS ERR pairing_rejected` are written to the serial console BEFORE
+/// `DisplaySink::render()` is invoked, so a slow or blocking e-paper flush cannot stall host
+/// companion handshakes past serial read timeouts.
+#[test]
+fn ab9_ks_sas_and_reject_emitted_before_display_flush() {
+    struct OrderDisplay {
+        sh: Rc<Sh>,
+        saw_sas_before_render: Rc<Cell<bool>>,
+        saw_reject_before_render: Rc<Cell<bool>>,
+    }
+    impl DisplaySink for OrderDisplay {
+        fn render(&mut self, state: &DisplayState) -> bool {
+            let out = self.sh.out.borrow();
+            if state.pending_pairing && out.contains("@KS SAS ") {
+                self.saw_sas_before_render.set(true);
+            }
+            if !state.pending_pairing && out.contains("@KS ERR pairing_rejected") {
+                self.saw_reject_before_render.set(true);
+            }
+            true
+        }
+    }
+
+    let sh = Rc::new(Sh::default());
+    let saw_sas = Rc::new(Cell::new(false));
+    let saw_reject = Rc::new(Cell::new(false));
+    let mut app = BenchApp::init_persistent(
+        "t5s3-pro",
+        NodeRole::Client,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh.clone()),
+        Rng([9u8; 32], 0),
+        Clk(sh.clone()),
+        Led,
+        OrderDisplay {
+            sh: sh.clone(),
+            saw_sas_before_render: saw_sas.clone(),
+            saw_reject_before_render: saw_reject.clone(),
+        },
+        St::default(),
+    );
+
+    sh.out.borrow_mut().clear();
+    let mut hs = CompanionHandshake::new([0x33; 32], [0x66; 32], true).unwrap();
+    let mut m1 = [0u8; 128];
+    let n1 = hs.write_msg1(&[], &mut m1).unwrap();
+    sh.input
+        .borrow_mut()
+        .extend(std::format!("@KS XX1 {}\n", hex_enc(&m1[..n1])).bytes());
+    sh.now.set(50);
+    app.poll();
+
+    let xx2_hex = sh
+        .out
+        .borrow()
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS XX2 ").map(str::to_string))
+        .expect("expected @KS XX2");
+    let xx2 = unhex(&xx2_hex);
+    let mut m3 = [0u8; 128];
+    hs.read_msg2(&xx2, &mut []).unwrap();
+    let (n3, _sess) = hs.write_msg3(&[], &mut m3).unwrap();
+
+    sh.out.borrow_mut().clear();
+    sh.input
+        .borrow_mut()
+        .extend(std::format!("@KS XX3 {}\n", hex_enc(&m3[..n3])).bytes());
+    sh.now.set(100);
+    app.poll();
+    assert!(
+        saw_sas.get(),
+        "@KS SAS must be emitted to SerialConsole BEFORE DisplaySink::render() runs"
+    );
+
+    sh.out.borrow_mut().clear();
+    sh.now.set(150);
+    assert!(app.reject_companion_pairing());
+    assert!(
+        saw_reject.get(),
+        "@KS ERR pairing_rejected must be emitted to SerialConsole BEFORE DisplaySink::render() runs"
+    );
+}

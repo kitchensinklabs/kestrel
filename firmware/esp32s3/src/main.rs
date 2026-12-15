@@ -101,12 +101,16 @@ impl RawFlash for EspRawFlash<'_> {
     }
 
     fn erase_sector(&mut self, offset: u32) -> Result<(), StorageError> {
+        #[cfg(feature = "t5s3-pro")]
+        let _epd_guard = epd47::EpdFlashGuard::acquire();
         self.0
             .erase(offset, offset.saturating_add(SECTOR_SIZE as u32))
             .map_err(|_| StorageError::Io)
     }
 
     fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
+        #[cfg(feature = "t5s3-pro")]
+        let _epd_guard = epd47::EpdFlashGuard::acquire();
         self.0.write(offset, data).map_err(|_| StorageError::Io)
     }
 }
@@ -474,6 +478,7 @@ struct BoardPeripherals {
 
 #[cfg(feature = "t5s3-pro")]
 struct BoardPeripherals {
+    cpu_ctrl: esp_hal::peripherals::CPU_CTRL<'static>,
     usb_device: esp_hal::peripherals::USB_DEVICE<'static>,
     bt: esp_hal::peripherals::BT<'static>,
     flash: esp_hal::peripherals::FLASH<'static>,
@@ -668,6 +673,7 @@ fn main() -> ! {
 
     #[cfg(feature = "t5s3-pro")]
     let hw = BoardPeripherals {
+        cpu_ctrl: peripherals.CPU_CTRL,
         usb_device: peripherals.USB_DEVICE,
         bt: peripherals.BT,
         flash: peripherals.FLASH,
@@ -1610,7 +1616,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let boot_btn = Input::new(hw.gpio0, InputConfig::default().with_pull(Pull::Up));
 
         // PCA9535PW @ 0x20 + TPS65185 @ 0x68 on I2C0 (SDA=39, SCL=40).
-        // Ed047Epaper::init enables IO0_0 (`LORA_EN`) for SX1262 & probes TPS65185 cleanly.
+        // Ed047Hardware::init enables IO0_0 (`LORA_EN`) for SX1262 & probes TPS65185 cleanly.
         let i2c = I2c::new(
             hw.i2c0,
             I2cConfig::default().with_frequency(Rate::from_khz(100)),
@@ -1639,7 +1645,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             .with_data6(hw.gpio18)
             .with_data7(hw.gpio8);
         let dma_buf = dma_tx_buffer!(epd47::EPD_LINE_DATA_BYTES).expect("EPD DMA buf");
-        let epd = epd47::Ed047Epaper::init(
+        let (epd_hw, tps_rev) = epd47::Ed047Hardware::init(
             i2c,
             i8080,
             dma_buf,
@@ -1678,7 +1684,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
             delay,
         };
 
-        let flash = EspRawFlash(FlashStorage::new(hw.flash));
+        // Open KENC flash storage while Core 1 is still parked, using `multicore_auto_park()`
+        // paired with `epd47::EpdFlashGuard` for all subsequent runtime KENC commits.
+        let flash = EspRawFlash(FlashStorage::new(hw.flash).multicore_auto_park());
         let mut storage = ResilientFlashStorage::open(
             flash,
             EspHwRng {
@@ -1688,6 +1696,10 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
         );
+
+        // Move ED047TC1 hardware permanently onto ESP32-S3 Core 1 so boot splash and every live
+        // refresh run completely off Core 0 (zero blocking of LoRa, BLE, or USB-JTAG).
+        let epd = epd47::Ed047Epaper::spawn_core1(hw.cpu_ctrl, epd_hw, tps_rev);
 
         let mut app = BenchApp::new_persistent_staged(
             "t5s3-pro",

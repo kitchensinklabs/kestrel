@@ -10,30 +10,104 @@
 //! `IO1_4=VCOM_CTRL`, `IO1_5=TPS_WAKEUP`, `IO1_6=TPS_PWR_GOOD`).
 //!
 //! Renders a crisp `480×270` 1-bpp framebuffer scaled 2×2 to the native `960×540` glass,
-//! with full `fb_snap` (`RLE16_B64`) support and automatic HV rail shutdown after every refresh.
+//! with full `fb_snap` (`RLE16_B64`) support, full-screen K-wing boot splash, automatic HV rail
+//! shutdown after every refresh, and dedicated **ESP32-S3 Core 1** (`AppCpu`) offload so Core 0
+//! never stalls during the ~1.7 s parallel HV waveform while an atomic Dekker interlock +
+//! `FlashStorage::multicore_auto_park()` guarantees SPI flash writes never overlap ±22 V HV rails.
 
 #![forbid(unsafe_code)]
 
+use core::cell::RefCell;
 use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::blocking_mutex::Mutex;
 use embassy_time::{Duration, Instant};
 use esp_hal::delay::Delay;
 use esp_hal::dma::DmaTxBuf;
 use esp_hal::gpio::Output;
 use esp_hal::i2c::master::I2c;
 use esp_hal::lcd_cam::lcd::i8080::{Command, I8080};
+use esp_hal::peripherals::CPU_CTRL;
+use esp_hal::system::{AppCoreGuard, CpuControl, Stack};
+use esp_hal::time::Instant as HalInstant;
 use esp_hal::Blocking;
 use kestrel_bench_app::{DisplaySink, DisplayState, SplashOutcome, UiTheme};
 use kestrel_geotz::format_utc_offset;
-use static_cell::StaticCell;
+use static_cell::ConstStaticCell;
 
 pub const LOGICAL_W: usize = 480;
 pub const LOGICAL_H: usize = 270;
 const ROW_BYTES: usize = LOGICAL_W / 8; // 60 bytes per logical row
 const FB_BYTES: usize = ROW_BYTES * LOGICAL_H; // 16,200 bytes
 
-/// Static 1-bit framebuffer in `.bss` so `Ed047Epaper` never places 16.2 KB on the Embassy stack.
-static EPD_FB: StaticCell<[u8; FB_BYTES]> = StaticCell::new();
+/// Double-buffered static 1-bit framebuffers in `.bss` (Core 0 front + Core 1 paint handoff)
+/// using zero-initialized `ConstStaticCell` so neither 16.2 KB buffer is ever materialized on
+/// the stack or bloats `.data` in flash, and no mutex is ever held while copying pixels or
+/// driving the 1.7 s HV waveform.
+static EPD_FB_FRONT: ConstStaticCell<[u8; FB_BYTES]> = ConstStaticCell::new([0u8; FB_BYTES]);
+static EPD_FB_BACK: ConstStaticCell<[u8; FB_BYTES]> = ConstStaticCell::new([0u8; FB_BYTES]);
+
+/// Dedicated 4 KiB stack in `.bss` for the Core 1 (`AppCpu`) e-paper paint worker.
+static EPD_CORE1_STACK: ConstStaticCell<Stack<4096>> = ConstStaticCell::new(Stack::new());
+
+/// Full-resolution `480×270` K-wing boot splash (`RLE4`, scaled 2×2 to native `960×540` glass).
+const SPLASH_480X270_RLE4: &[u8] =
+    include_bytes!("../../../assets/brand/splash/splash_k-wing_epaper_480x270_rle4.bin");
+
+/// Core 0 <-> Core 1 ownership handoff slots (locked only for a single pointer move, < 1 µs).
+static EPD_IDLE_BUF: Mutex<CriticalSectionRawMutex, RefCell<Option<&'static mut [u8; FB_BYTES]>>> =
+    Mutex::new(RefCell::new(None));
+static EPD_PENDING_BUF: Mutex<
+    CriticalSectionRawMutex,
+    RefCell<Option<&'static mut [u8; FB_BYTES]>>,
+> = Mutex::new(RefCell::new(None));
+
+const JOB_IDLE: u8 = 0;
+const JOB_PENDING: u8 = 1;
+const JOB_PAINTING: u8 = 2;
+
+static EPD_JOB_STATE: AtomicU8 = AtomicU8::new(JOB_IDLE);
+
+/// Dekker atomic interlock between Core 0 SPI flash erase/write (`FlashStorage::multicore_auto_park`)
+/// and Core 1 TPS65185 ±22 V HV refresh / handoff locks.
+///
+/// Invariant (`KST-09`): Whenever `FLASH_PAUSE_REQ` is true and `CORE1_ACTIVE` is observed false,
+/// Core 1 is guaranteed to be in its wait-free idle loop with TPS65185 HV rails completely OFF
+/// (`0x00`) and zero mutexes/critical sections held — safe to hardware-park for SPI flash writes.
+static FLASH_PAUSE_REQ: AtomicBool = AtomicBool::new(false);
+static CORE1_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Telemetry & fail-closed health atomics published by Core 1 upon each refresh completion.
+static EPD_LAST_OK: AtomicBool = AtomicBool::new(false);
+static EPD_LAST_PG: AtomicU8 = AtomicU8::new(0);
+static EPD_PCA_PG: AtomicBool = AtomicBool::new(false);
+static EPD_REFRESHES: AtomicU32 = AtomicU32::new(0);
+static EPD_LAST_MS: AtomicU32 = AtomicU32::new(0);
+
+/// RAII interlock acquired by Core 0 before any SPI flash erase/write (`EspRawFlash`).
+///
+/// Waits for any in-flight Core 1 e-paper waveform to finish and discharge ±22 V HV rails before
+/// `FlashStorage::multicore_auto_park()` stalls Core 1, preventing DC glass bias or spinlock
+/// deadlock during KENC flash commits.
+pub struct EpdFlashGuard;
+
+impl EpdFlashGuard {
+    pub fn acquire() -> Self {
+        FLASH_PAUSE_REQ.store(true, Ordering::SeqCst);
+        while CORE1_ACTIVE.load(Ordering::SeqCst) {
+            core::hint::spin_loop();
+        }
+        Self
+    }
+}
+
+impl Drop for EpdFlashGuard {
+    fn drop(&mut self) {
+        FLASH_PAUSE_REQ.store(false, Ordering::Release);
+    }
+}
 
 /// Physical ED047TC1 line width: 960 pixels / 4 pixels-per-byte = 240 bytes.
 /// Byte 0 is clocked as `Command::One` (STH=LOW), bytes 1..240 via DMA (STH=HIGH).
@@ -161,7 +235,8 @@ enum PassKind {
     ImageBoth,
 }
 
-pub struct Ed047Epaper<'d> {
+/// Low-level ED047TC1 + PCA9535 + TPS65185 hardware owner moved permanently onto ESP32-S3 Core 1.
+pub struct Ed047Hardware<'d> {
     i2c: I2c<'d, Blocking>,
     i8080: Option<I8080<'d, Blocking>>,
     dma_buf: Option<DmaTxBuf>,
@@ -169,20 +244,16 @@ pub struct Ed047Epaper<'d> {
     stv: Output<'d>,
     ckv: Output<'d>,
     delay: Delay,
-    fb: &'static mut [u8; FB_BYTES],
-    last_refresh: Option<Instant>,
-    last_hash: u32,
-    last_sig_hash: u32,
-    last_pair_sas: Option<u32>,
-    last_page_theme: u8,
-    tps_rev: u8,
     last_pg: u8,
     pca_pg: bool,
     refreshes: u32,
     last_refresh_ms: u32,
 }
 
-impl<'d> Ed047Epaper<'d> {
+impl<'d> Ed047Hardware<'d> {
+    /// Initialize PCA9535 (`LORA_EN` HIGH, Port 1 EPD/TPS rails OFF), probe TPS65185 `REVID`,
+    /// and leave HV rails discharged (`KST-09`). Run on Core 0 before SX1262 SPI2 bring-up.
+    #[inline(never)]
     pub fn init(
         mut i2c: I2c<'d, Blocking>,
         i8080: I8080<'d, Blocking>,
@@ -191,7 +262,7 @@ impl<'d> Ed047Epaper<'d> {
         mut stv: Output<'d>,
         mut ckv: Output<'d>,
         delay: Delay,
-    ) -> Self {
+    ) -> (Self, u8) {
         leh.set_low();
         stv.set_high();
         ckv.set_low();
@@ -215,28 +286,22 @@ impl<'d> Ed047Epaper<'d> {
         };
         let _ = i2c.write(PCA9535_ADDR, &[0x03, 0x00]);
 
-        // Never block startup on a panel refresh; the engine triggers the K-wing boot splash on
-        // the first healthy render once storage, identity, and radio state are known.
-        Self {
-            i2c,
-            i8080: Some(i8080),
-            dma_buf: Some(dma_buf),
-            leh,
-            stv,
-            ckv,
-            delay,
-            fb: EPD_FB.init([0xFFu8; FB_BYTES]),
-            last_refresh: None,
-            last_hash: 0,
-            last_sig_hash: 0,
-            last_pair_sas: None,
-            last_page_theme: 0xFF,
+        (
+            Self {
+                i2c,
+                i8080: Some(i8080),
+                dma_buf: Some(dma_buf),
+                leh,
+                stv,
+                ckv,
+                delay,
+                last_pg: 0,
+                pca_pg: false,
+                refreshes: 0,
+                last_refresh_ms: 0,
+            },
             tps_rev,
-            last_pg: 0,
-            pca_pg: false,
-            refreshes: 0,
-            last_refresh_ms: 0,
-        }
+        )
     }
 
     fn set_p1(&mut self, val: u8) {
@@ -379,7 +444,7 @@ impl<'d> Ed047Epaper<'d> {
         (c0 << 6) | (c0 << 4) | (c1 << 2) | c1
     }
 
-    fn scan_pass(&mut self, kind: PassKind, hold_us: u32) {
+    fn scan_pass(&mut self, fb: &[u8; FB_BYTES], kind: PassKind, hold_us: u32) {
         self.start_frame();
 
         match kind {
@@ -409,7 +474,7 @@ impl<'d> Ed047Epaper<'d> {
                         // Each 1 logical byte (8 pixels) expands 2× horizontally into 4 EPD bytes
                         // (each 2 logical pixels -> 4 physical pixels = 1 EPD byte).
                         for bx in 0..ROW_BYTES {
-                            let src = self.fb[row_off + bx];
+                            let src = fb[row_off + bx];
                             for pair in 0..4 {
                                 let p_left_white = ((src >> (7 - pair * 2)) & 1) != 0;
                                 let p_right_white = ((src >> (6 - pair * 2)) & 1) != 0;
@@ -439,11 +504,11 @@ impl<'d> Ed047Epaper<'d> {
         self.end_frame();
     }
 
-    fn flush_panel(&mut self) {
-        let t0 = Instant::now();
+    fn flush_panel(&mut self, fb: &[u8; FB_BYTES]) -> bool {
+        let t0 = HalInstant::now();
         if !self.power_on() {
             // Rails did not reach Power Good; power_on() already powered rails off.
-            return;
+            return false;
         }
 
         // DC-balanced ED047TC1 full monochrome refresh:
@@ -451,32 +516,116 @@ impl<'d> Ed047Epaper<'d> {
         //    so dynamically changing small text leaves zero ghosting.
         for _ in 0..3 {
             for _ in 0..4 {
-                self.scan_pass(PassKind::Solid(0x55), 25); // Darken
+                self.scan_pass(fb, PassKind::Solid(0x55), 25); // Darken
             }
             for _ in 0..4 {
-                self.scan_pass(PassKind::Solid(0xAA), 25); // Lighten
+                self.scan_pass(fb, PassKind::Solid(0xAA), 25); // Lighten
             }
         }
-        self.scan_pass(PassKind::Solid(0x00), 10);
+        self.scan_pass(fb, PassKind::Solid(0x00), 10);
 
         // 2. Active contrast-balanced image write: drive both white surround and black strokes
         //    so thin 2-physical-px (scale=1) glyphs stay sharp without edge haloing, then deepen ink.
         for _ in 0..4 {
-            self.scan_pass(PassKind::ImageBoth, 22);
+            self.scan_pass(fb, PassKind::ImageBoth, 22);
         }
         for _ in 0..6 {
-            self.scan_pass(PassKind::ImageBlack, 22);
+            self.scan_pass(fb, PassKind::ImageBlack, 22);
         }
 
         // 3. Neutral discharge passes + brief settle before cutting HV rails to prevent ink fade.
         for _ in 0..2 {
-            self.scan_pass(PassKind::Solid(0x00), 12);
+            self.scan_pass(fb, PassKind::Solid(0x00), 12);
         }
         self.delay.delay_millis(5);
 
         self.power_off();
         self.last_refresh_ms = t0.elapsed().as_millis() as u32;
         self.refreshes = self.refreshes.saturating_add(1);
+        true
+    }
+}
+
+impl Drop for Ed047Hardware<'_> {
+    fn drop(&mut self) {
+        // Hardware safety (KST-09): always discharge TPS65185 HV rails on drop.
+        self.power_off();
+    }
+}
+
+/// Core 0 non-blocking `DisplaySink` facade for the T5-S3 Pro `ED047TC1` e-paper display.
+///
+/// Renders into its Core-0-exclusive front framebuffer and dispatches completed frames to the
+/// dedicated Core 1 (`AppCpu`) paint worker in < 0.1 ms, returning immediately so LoRa, BLE, and
+/// USB-JTAG companion sessions never stall during the ~1.7 s HV refresh.
+pub struct Ed047Epaper {
+    fb: &'static mut [u8; FB_BYTES],
+    last_refresh: Option<Instant>,
+    last_hash: u32,
+    last_sig_hash: u32,
+    last_fault_key: u32,
+    last_pair_sas: Option<u32>,
+    last_page_theme: u8,
+    tps_rev: u8,
+    core1_running: bool,
+    _core1_guard: Option<AppCoreGuard<'static>>,
+}
+
+impl Ed047Epaper {
+    /// Launch the dedicated bare-metal Core 1 paint worker owning `hw` and return the non-blocking
+    /// Core 0 `DisplaySink`. Call after `ResilientFlashStorage::open()` completes on Core 0.
+    #[inline(never)]
+    pub fn spawn_core1(
+        cpu_ctrl: CPU_CTRL<'static>,
+        hw: Ed047Hardware<'static>,
+        tps_rev: u8,
+    ) -> Self {
+        let front_fb = EPD_FB_FRONT.take();
+        let back_fb = EPD_FB_BACK.take();
+        front_fb.fill(0xFF);
+        back_fb.fill(0xFF);
+        EPD_IDLE_BUF.lock(|cell| {
+            *cell.borrow_mut() = Some(back_fb);
+        });
+        EPD_JOB_STATE.store(JOB_IDLE, Ordering::Release);
+        EPD_LAST_OK.store(false, Ordering::Release);
+        CORE1_ACTIVE.store(false, Ordering::Release);
+
+        let mut cpu = CpuControl::new(cpu_ctrl);
+        let stack = EPD_CORE1_STACK.take();
+        let guard = cpu
+            .start_app_core(stack, move || core1_paint_worker(hw))
+            .ok();
+        let core1_running = guard.is_some();
+
+        Self {
+            fb: front_fb,
+            last_refresh: None,
+            last_hash: 0,
+            last_sig_hash: 0,
+            last_fault_key: 0,
+            last_pair_sas: None,
+            last_page_theme: 0xFF,
+            tps_rev,
+            core1_running,
+            _core1_guard: guard,
+        }
+    }
+
+    fn submit_frame(&self) -> bool {
+        if !self.core1_running {
+            return false;
+        }
+        let Some(back) = EPD_IDLE_BUF.lock(|cell| cell.borrow_mut().take()) else {
+            return false;
+        };
+        // Copy outside any mutex (~30 µs on 240 MHz ESP32-S3); `back` is uniquely owned here.
+        back.copy_from_slice(&self.fb[..]);
+        EPD_PENDING_BUF.lock(|cell| {
+            *cell.borrow_mut() = Some(back);
+        });
+        EPD_JOB_STATE.store(JOB_PENDING, Ordering::Release);
+        true
     }
 
     fn clear_fb(&mut self, white: bool) {
@@ -557,12 +706,31 @@ impl<'d> Ed047Epaper<'d> {
     }
 }
 
-impl DisplaySink for Ed047Epaper<'_> {
+impl DisplaySink for Ed047Epaper {
     fn render_boot_splash(&mut self) -> SplashOutcome {
-        // ED047TC1 parallel HV bit-banged refresh cannot safely yield mid-waveform while ±22V
-        // rails are energized. To honor the never-blocking boot ruling without adding an extra
-        // ~1.7 s boot stall on T5-S3 Pro, skip the boot splash and draw the live dashboard first.
-        SplashOutcome::Unsupported
+        if !self.core1_running {
+            return SplashOutcome::Unsupported;
+        }
+        if self.is_refreshing() {
+            return SplashOutcome::Busy;
+        }
+        let _ = kestrel_bench_app::splash::decode_rle4_to_1bit_fb(
+            SPLASH_480X270_RLE4,
+            LOGICAL_W,
+            LOGICAL_H,
+            self.fb,
+        );
+        self.last_hash = self.fb_fnv1a();
+        self.last_pair_sas = None;
+        if self.submit_frame() {
+            SplashOutcome::Shown
+        } else {
+            SplashOutcome::Busy
+        }
+    }
+
+    fn is_refreshing(&mut self) -> bool {
+        EPD_JOB_STATE.load(Ordering::Acquire) != JOB_IDLE
     }
 
     fn render(&mut self, s: &DisplayState) -> bool {
@@ -573,19 +741,22 @@ impl DisplaySink for Ed047Epaper<'_> {
                 0x00
             };
         let sig_hash = kestrel_bench_app::epaper_significant_hash(s);
+        let fault_key = kestrel_bench_app::display_fault_key(s);
         let user_switched = page_theme != self.last_page_theme;
 
         if self.last_refresh.is_some() && sig_hash == self.last_sig_hash && !user_switched {
             return true;
         }
-        let pairing_changed = s.pending_pairing && s.pair_sas != self.last_pair_sas;
+        let pairing_changed = (s.pending_pairing && s.pair_sas != self.last_pair_sas)
+            || (!s.pending_pairing && self.last_pair_sas.is_some());
+        let fault_changed = fault_key != self.last_fault_key;
         let should_flush = match self.last_refresh {
             None => true,
-            Some(_) if pairing_changed => true,
+            Some(_) if pairing_changed || fault_changed => true,
             Some(prev) if user_switched => prev.elapsed() >= Duration::from_millis(2_500),
             Some(prev) => prev.elapsed() >= Duration::from_millis(6_000),
         };
-        if !should_flush {
+        if !should_flush || self.is_refreshing() {
             return false;
         }
 
@@ -899,35 +1070,48 @@ impl DisplaySink for Ed047Epaper<'_> {
             fg_w,
         );
 
-        self.last_hash = self.fb_fnv1a();
-        self.last_sig_hash = sig_hash;
-        self.last_page_theme = page_theme;
-        self.flush_panel();
-        self.last_pair_sas = if s.pending_pairing { s.pair_sas } else { None };
-        self.last_refresh = Some(Instant::now());
-        true
+        let hash = self.fb_fnv1a();
+        if self.submit_frame() {
+            self.last_hash = hash;
+            self.last_sig_hash = sig_hash;
+            self.last_fault_key = fault_key;
+            self.last_page_theme = page_theme;
+            self.last_pair_sas = if s.pending_pairing { s.pair_sas } else { None };
+            self.last_refresh = Some(Instant::now());
+            true
+        } else {
+            false
+        }
     }
 
     fn visible_pair_sas(&mut self) -> Option<Option<u32>> {
-        Some(if self.i8080.is_some() {
-            self.last_pair_sas
-        } else {
-            None
-        })
+        // Security (PR #8): fail closed while Core 1 is still painting the SAS onto glass or
+        // if TPS65185 HV rails failed Power Good on the latest refresh.
+        Some(
+            if !self.core1_running || self.is_refreshing() || !EPD_LAST_OK.load(Ordering::Acquire) {
+                None
+            } else {
+                self.last_pair_sas
+            },
+        )
     }
 
     fn dump_diagnostics(&mut self, include_fb: bool, emit: &mut dyn FnMut(&str)) {
-        let mut line = LineBuf::<160>::new();
+        let busy = self.is_refreshing();
+        let mut line = LineBuf::<192>::new();
         let _ = writeln!(
             line,
-            "[KESTREL EPD_STAT] driver=ED047TC1 logical={}x{} native=960x540 tps_rev=0x{:02x} pg=0x{:02x} pca_pg={} refreshes={} last_ms={} hash=0x{:08x}",
+            "[KESTREL EPD_STAT] driver=ED047TC1 core1={} busy={} ok={} logical={}x{} native=960x540 tps_rev=0x{:02x} pg=0x{:02x} pca_pg={} refreshes={} last_ms={} hash=0x{:08x}",
+            self.core1_running,
+            busy,
+            EPD_LAST_OK.load(Ordering::Acquire),
             LOGICAL_W,
             LOGICAL_H,
             self.tps_rev,
-            self.last_pg,
-            self.pca_pg,
-            self.refreshes,
-            self.last_refresh_ms,
+            EPD_LAST_PG.load(Ordering::Relaxed),
+            EPD_PCA_PG.load(Ordering::Relaxed),
+            EPD_REFRESHES.load(Ordering::Relaxed),
+            EPD_LAST_MS.load(Ordering::Relaxed),
             self.last_hash
         );
         emit(line.as_str());
@@ -1019,9 +1203,61 @@ impl DisplaySink for Ed047Epaper<'_> {
     }
 }
 
-impl Drop for Ed047Epaper<'_> {
+impl Drop for Ed047Epaper {
     fn drop(&mut self) {
-        // Hardware safety (KST-09): always discharge TPS65185 HV rails on drop.
-        self.power_off();
+        // Hardware safety (KST-09): ensure Core 1 has discharged TPS65185 HV rails and left its
+        // active section before `_core1_guard` parks Core 1.
+        let _guard = EpdFlashGuard::acquire();
+        self._core1_guard.take();
+    }
+}
+
+/// Dedicated bare-metal Core 1 (`AppCpu`) paint loop.
+///
+/// Never invokes `esp-rtos` or heap allocation; uses only wait-free atomics while idle so
+/// `FlashStorage::multicore_auto_park()` can safely stall Core 1 during Core 0 SPI flash commits
+/// once `EpdFlashGuard` observes `CORE1_ACTIVE == false`.
+fn core1_paint_worker(mut hw: Ed047Hardware<'static>) -> ! {
+    loop {
+        if EPD_JOB_STATE.load(Ordering::Acquire) != JOB_PENDING {
+            if FLASH_PAUSE_REQ.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            } else {
+                hw.delay.delay_micros(500);
+            }
+            continue;
+        }
+
+        // Dekker handshake: never enter active mutex/HV section while Core 0 is writing flash.
+        loop {
+            while FLASH_PAUSE_REQ.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+            CORE1_ACTIVE.store(true, Ordering::SeqCst);
+            if !FLASH_PAUSE_REQ.load(Ordering::SeqCst) {
+                break;
+            }
+            CORE1_ACTIVE.store(false, Ordering::Release);
+        }
+
+        let maybe_buf = EPD_PENDING_BUF.lock(|cell| cell.borrow_mut().take());
+        if let Some(buf) = maybe_buf {
+            EPD_JOB_STATE.store(JOB_PAINTING, Ordering::Release);
+            let ok = hw.flush_panel(buf);
+            EPD_LAST_OK.store(ok, Ordering::Release);
+            EPD_LAST_PG.store(hw.last_pg, Ordering::Relaxed);
+            EPD_PCA_PG.store(hw.pca_pg, Ordering::Relaxed);
+            EPD_REFRESHES.store(hw.refreshes, Ordering::Relaxed);
+            EPD_LAST_MS.store(hw.last_refresh_ms, Ordering::Relaxed);
+            EPD_IDLE_BUF.lock(|cell| {
+                *cell.borrow_mut() = Some(buf);
+            });
+            EPD_JOB_STATE.store(JOB_IDLE, Ordering::Release);
+        } else {
+            EPD_JOB_STATE.store(JOB_IDLE, Ordering::Release);
+        }
+
+        // HV rails are guaranteed discharged (`0x00`) and zero locks are held here.
+        CORE1_ACTIVE.store(false, Ordering::Release);
     }
 }
