@@ -2734,8 +2734,8 @@ fn pr6_m8_fxa_late_ack_d1e_u5_u7_and_status_length() {
 
     // --- 6. MC1 + MC2 + MC3: worst-case `@KS status` length (> 360 B) fits untruncated ---
     // Simulates bench-dev's long `feats=insecure-bench-group,debug-plaintext-cli` + fault string
-    // (+35 B longer than default `feats=default`), confirming `COMPANION_REPLY_BUF_LEN = 396` and
-    // `MAX_COMPANION_BYTES = 408` never truncate `off_brand`, `skd_fail`, or `skd_stopped`.
+    // (+35 B longer than default `feats=default`), confirming `COMPANION_REPLY_BUF_LEN` and
+    // `MAX_COMPANION_BYTES` never truncate `off_brand`, `skd_fail`, or `skd_stopped`.
     victim.board_name = "T-ECHO-LITE-BENCH-DEV-INSECURE-BENCH-GROUP-DEBUG-PLAINTEXT-CLI";
     victim.fault_mode = Some("corrupt_region_record_and_long_counters_1234567890");
     victim.skd_save_fail_streak = 3;
@@ -3435,13 +3435,17 @@ fn pr6_m9b_tx_cancel_gates_post_ack_and_status_width() {
         );
     }
 
-    // --- 2g. Worst-case fault status line (arithmetic width check <= COMPANION_REPLY_BUF_LEN = 396) ---
+    // --- 2g. Worst-case fault status line (arithmetic width check <= COMPANION_REPLY_BUF_LEN = 512) ---
     {
         let (mut v, sv, mut cv, _x, _sx, _cx, _t) = pr6_m9_setup_2g(0x5F, "eu868_1");
         v.board_name = "nrf52840-dongle";
         v.storage_ok = false;
         v.radio_ready = false;
         v.relay_count = u32::MAX;
+        v.ble_lora_bridge_enabled = false;
+        v.ble_uplink_enabled = false;
+        v.ble_bridge_dropped_duty = u32::MAX;
+        v.ble_bridge_dropped_policy = u32::MAX;
         v.off_branding = false;
         v.skd_save_fail_streak = u8::MAX;
         v.fault_mode = Some("FLAVOUR FAULT");
@@ -3458,6 +3462,10 @@ fn pr6_m9b_tx_cancel_gates_post_ack_and_status_width() {
                 .unwrap_or("")
                 .len()
         };
+        // Account for EVERY variable-width field across both PR #6 and PR #7, including
+        // 16-char build id, `flav=bench-dev` (9), both dev features (40), `drive=-128` (4),
+        // `out=-128.0` (6), `ble_allow=16` (2), `ble_br_drop=u32::MAX/u32::MAX` (21),
+        // and `ble_auth=16` (2).
         let widen: usize = ["tx=", "rx=", "sec_auth=", "sec_rpl=", "sec_kc="]
             .iter()
             .map(|k| 10usize.saturating_sub(field(k)))
@@ -3466,8 +3474,16 @@ fn pr6_m9b_tx_cancel_gates_post_ack_and_status_width() {
             + 2usize.saturating_sub(field("peers="))
             + 2usize.saturating_sub(field("rts="))
             + 8usize.saturating_sub(field("role="))
-            + 6usize.saturating_sub(field("build="))
-            + 38usize.saturating_sub(field("feats="));
+            + 4usize.saturating_sub(field("drive="))
+            + 6usize.saturating_sub(field("out="))
+            + 3usize.saturating_sub(field("ble_brg="))
+            + 2usize.saturating_sub(field("ble_allow="))
+            + 21usize.saturating_sub(field("ble_br_drop="))
+            + 2usize.saturating_sub(field("ble_auth="))
+            + 3usize.saturating_sub(field("ble_upl="))
+            + 16usize.saturating_sub(field("build="))
+            + 9usize.saturating_sub(field("flav="))
+            + 40usize.saturating_sub(field("feats="));
         assert!(
             st.len() + widen <= COMPANION_REPLY_BUF_LEN,
             "worst-case fault status line ({} + {widen} = {} B) must fit COMPANION_REPLY_BUF_LEN ({COMPANION_REPLY_BUF_LEN})",

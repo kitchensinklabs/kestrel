@@ -12,8 +12,9 @@ use kestrel_hal::CryptoRng;
 use zeroize::Zeroize;
 
 /// Maximum plaintext/ciphertext payload size for a single companion frame
-/// (sized to carry full signed RFC-0005 §6 OTA manifests + 32-byte release pubkey over `@KS MSG`).
-pub const MAX_COMPANION_BYTES: usize = 496;
+/// (sized to carry full signed RFC-0005 §6 OTA manifests + 32-byte release pubkey and worst-case
+/// `status` replies + 16-byte Poly1305 tag over `@KS MSG`).
+pub const MAX_COMPANION_BYTES: usize = 528;
 /// Maximum hex-encoded frame payload length.
 pub const MAX_COMPANION_HEX: usize = MAX_COMPANION_BYTES * 2;
 

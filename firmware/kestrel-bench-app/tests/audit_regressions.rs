@@ -5963,9 +5963,9 @@ fn pr7_ble_first_copy_never_suppresses_lora_relay() {
     let status_before = companion_cmd(&mut a, &mut sa, "status");
     let parse_replay = |s: &str| -> u32 {
         s.split_whitespace()
-            .find_map(|tok| tok.strip_prefix("replay="))
+            .find_map(|tok| tok.strip_prefix("sec_rpl="))
             .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(0)
+            .unwrap_or_else(|| panic!("status missing sec_rpl= field: {s}"))
     };
     let replay_before = parse_replay(&status_before);
 
