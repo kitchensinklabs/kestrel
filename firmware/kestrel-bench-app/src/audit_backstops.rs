@@ -649,3 +649,151 @@ fn ab9_ks_sas_and_reject_emitted_before_display_flush() {
         "@KS ERR pairing_rejected must be emitted to SerialConsole BEFORE DisplaySink::render() runs"
     );
 }
+
+/// Pins Item 2 Step 2.3 press-down SAS visibility arming across display-equipped and headless
+/// boards:
+/// 1. A button press started BEFORE the SAS finishes drawing (`visible_pair_sas() == Some(None)`)
+///    and released AFTER the SAS finishes drawing MUST be refused (`armed_sas == None`).
+/// 2. A button press armed for an earlier SAS MUST be refused if a different SAS is now active.
+/// 3. A fresh button press started AFTER `visible_pair_sas() == Some(Some(sas))` approves cleanly.
+/// 4. Headless boards (`visible_pair_sas() == None`) still arm & approve normally on press-down.
+#[test]
+fn ab10_press_started_before_sas_visible_refused_on_release() {
+    struct AsyncEpaperDisplay {
+        refreshing: Rc<Cell<bool>>,
+        last_sas: Rc<Cell<Option<u32>>>,
+    }
+    impl DisplaySink for AsyncEpaperDisplay {
+        fn render(&mut self, state: &DisplayState) -> bool {
+            self.last_sas
+                .set(if state.pending_pairing { state.pair_sas } else { None });
+            true
+        }
+        fn is_refreshing(&mut self) -> bool {
+            self.refreshing.get()
+        }
+        fn visible_pair_sas(&mut self) -> Option<Option<u32>> {
+            Some(if self.refreshing.get() {
+                None
+            } else {
+                self.last_sas.get()
+            })
+        }
+    }
+
+    let sh = Rc::new(Sh::default());
+    let refreshing = Rc::new(Cell::new(true));
+    let last_sas = Rc::new(Cell::new(None));
+    let mut app = BenchApp::init_persistent(
+        "t-echo",
+        NodeRole::Client,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh.clone()),
+        Rng([0x44; 32], 0),
+        Clk(sh.clone()),
+        Led,
+        AsyncEpaperDisplay {
+            refreshing: refreshing.clone(),
+            last_sas: last_sas.clone(),
+        },
+        St::default(),
+    );
+
+    // Press started before any pairing is pending -> not armed.
+    assert_eq!(app.pairing_sas_armed_on_press(), None);
+
+    // Initiate Noise_XX handshake while e-paper is mid-refresh (`refreshing == true`).
+    let mut hs = CompanionHandshake::new([0x51; 32], [0xA2; 32], true).unwrap();
+    let mut m1 = [0u8; 128];
+    let n1 = hs.write_msg1(&[], &mut m1).unwrap();
+    sh.out.borrow_mut().clear();
+    sh.input
+        .borrow_mut()
+        .extend(std::format!("@KS XX1 {}\n", hex_enc(&m1[..n1])).bytes());
+    sh.now.set(50);
+    app.poll();
+    let xx2_hex = sh
+        .out
+        .borrow()
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS XX2 ").map(str::to_string))
+        .expect("expected @KS XX2");
+    let xx2 = unhex(&xx2_hex);
+    let mut m3 = [0u8; 128];
+    hs.read_msg2(&xx2, &mut []).unwrap();
+    let (n3, _sess) = hs.write_msg3(&[], &mut m3).unwrap();
+    sh.out.borrow_mut().clear();
+    sh.input
+        .borrow_mut()
+        .extend(std::format!("@KS XX3 {}\n", hex_enc(&m3[..n3])).bytes());
+    sh.now.set(100);
+    app.poll();
+    assert!(app.has_pending_companion_pairing());
+
+    // 1. User presses button DOWN while e-paper is still refreshing (`visible_pair_sas == Some(None)`).
+    let early_press_arm = app.pairing_sas_armed_on_press();
+    assert_eq!(
+        early_press_arm, None,
+        "button press started during e-paper draw must NOT arm SAS approval"
+    );
+
+    // E-paper finishes painting while user is STILL holding the button down!
+    refreshing.set(false);
+    let visible_sas = last_sas.get().expect("SAS must be latched on display");
+
+    // User releases button AFTER draw finished -> MUST STILL BE REFUSED because press began early!
+    sh.now.set(2_500);
+    assert!(
+        !app.confirm_companion_pairing_if_armed(early_press_arm, false),
+        "hold started during draw and released after draw must be refused"
+    );
+    assert!(app.has_pending_companion_pairing());
+
+    // 2. Stale arm from a different SAS code -> MUST BE REFUSED.
+    let wrong_sas = Some(visible_sas.wrapping_add(1) % 1_000_000);
+    assert!(
+        !app.confirm_companion_pairing_if_armed(wrong_sas, false),
+        "press armed for a different SAS must be refused"
+    );
+    assert!(app.has_pending_companion_pairing());
+
+    // 3. Fresh press started AFTER SAS is visible on glass -> arms and approves cleanly on release.
+    let late_press_arm = app.pairing_sas_armed_on_press();
+    assert_eq!(late_press_arm, Some(visible_sas));
+    sh.now.set(3_100);
+    assert!(
+        app.confirm_companion_pairing_if_armed(late_press_arm, false),
+        "fresh press started after SAS finished drawing must approve"
+    );
+    assert!(!app.has_pending_companion_pairing());
+
+    // 4. Headless board (`NoopDisplay`, `visible_pair_sas() == None`) still arms & approves cleanly.
+    let (mut headless, hsh) = boot_with_seed(Some(1), [0x77; 32]);
+    let mut hhs = CompanionHandshake::new([0x61; 32], [0xB2; 32], true).unwrap();
+    let n1 = hhs.write_msg1(&[], &mut m1).unwrap();
+    hsh.out.borrow_mut().clear();
+    hsh.input
+        .borrow_mut()
+        .extend(std::format!("@KS XX1 {}\n", hex_enc(&m1[..n1])).bytes());
+    hsh.now.set(50);
+    headless.poll();
+    let hxx2 = unhex(
+        &hsh.out
+            .borrow()
+            .lines()
+            .find_map(|l| l.strip_prefix("@KS XX2 ").map(str::to_string))
+            .expect("expected headless @KS XX2"),
+    );
+    hhs.read_msg2(&hxx2, &mut []).unwrap();
+    let (n3, _hsess) = hhs.write_msg3(&[], &mut m3).unwrap();
+    hsh.out.borrow_mut().clear();
+    hsh.input
+        .borrow_mut()
+        .extend(std::format!("@KS XX3 {}\n", hex_enc(&m3[..n3])).bytes());
+    hsh.now.set(100);
+    headless.poll();
+    let h_arm = headless.pairing_sas_armed_on_press();
+    assert!(h_arm.is_some(), "headless board must arm on pending pairing");
+    assert!(headless.confirm_companion_pairing_if_armed(h_arm, false));
+}

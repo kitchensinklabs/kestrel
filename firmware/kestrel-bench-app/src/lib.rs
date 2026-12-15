@@ -4121,6 +4121,43 @@ impl<
         self.companion.has_pending_unauth()
     }
 
+    /// Snapshot the currently-visible pending pairing SAS code when a physical button is pressed
+    /// down (`KA-30` / Step 2.3).
+    ///
+    /// Returns `Some(sas)` ONLY when an unauthenticated companion pairing is pending AND either
+    /// the board is headless (`visible_pair_sas() == None`) or the physical display has ALREADY
+    /// finished rendering `sas` onto the glass (`visible_pair_sas() == Some(Some(sas))`).
+    /// Returns `None` if no pairing is pending or if the panel is still refreshing/drawing `sas`,
+    /// so a button hold started before the SAS is visible on glass can never approve on release.
+    pub fn pairing_sas_armed_on_press(&mut self) -> Option<u32> {
+        let sas = self.companion.active_sas()?;
+        if !self.companion.has_pending_unauth() {
+            return None;
+        }
+        match self.display.visible_pair_sas() {
+            None => Some(sas),
+            Some(Some(shown)) if shown == sas => Some(sas),
+            Some(_) => None,
+        }
+    }
+
+    /// Physically confirm an awaiting `Noise_XX` companion SAS pairing ONLY if the physical
+    /// button press was armed AFTER this exact SAS code was already finished and visible on the
+    /// display (`KA-30` / Step 2.3).
+    pub fn confirm_companion_pairing_if_armed(
+        &mut self,
+        armed_sas: Option<u32>,
+        force_replace: bool,
+    ) -> bool {
+        let Some(expected) = armed_sas else {
+            return false;
+        };
+        if self.companion.active_sas() != Some(expected) {
+            return false;
+        }
+        self.confirm_companion_pairing(force_replace)
+    }
+
     /// Physically confirm an awaiting `Noise_XX` companion SAS pairing on-device (`KST-02`, `KA-30`).
     pub fn confirm_companion_pairing(&mut self, force_replace: bool) -> bool {
         let now = self.clock.now_ms();

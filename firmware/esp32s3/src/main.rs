@@ -944,6 +944,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let app_fut = async {
             let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
             let mut btn_down_since: Option<Instant> = None;
+            let mut btn_pair_arm_sas: Option<u32> = None;
             let mut page: u8 = 0;
             loop {
                 while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
@@ -998,16 +999,20 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 if boot_btn.is_low() {
                     if btn_down_since.is_none() {
                         btn_down_since = Some(Instant::now());
+                        btn_pair_arm_sas = app.pairing_sas_armed_on_press();
                     }
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
+                    let armed_sas = btn_pair_arm_sas.take();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
                     } else if held >= 400 && app.has_pending_companion_pairing() {
-                        // KA-30: Deliberate hold (>= 400 ms) approves pairing; short tap rejects.
-                        let _ = app.confirm_companion_pairing(false);
+                        // KA-30 / Step 2.3: only approve if press began AFTER SAS finished drawing.
+                        let _ = app.confirm_companion_pairing_if_armed(armed_sas, false);
                     } else if held >= 35 && app.has_pending_companion_pairing() {
-                        let _ = app.reject_companion_pairing();
+                        if armed_sas.is_some() {
+                            let _ = app.reject_companion_pairing();
+                        }
                     } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {
@@ -1163,6 +1168,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let mut last_touch_seen = Instant::now();
         let mut last_touch_action = Instant::now();
         let mut tb_down_since: Option<Instant> = None;
+        let mut tb_pair_arm_sas: Option<u32> = None;
         let mut last_tb_press = Instant::now();
         let mut tb_nav_prev = (
             tb_left.is_low(),
@@ -1374,18 +1380,22 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 if trackball_click.is_low() {
                     if tb_down_since.is_none() {
                         tb_down_since = Some(Instant::now());
+                        tb_pair_arm_sas = app.pairing_sas_armed_on_press();
                     }
                 } else if let Some(t0) = tb_down_since.take() {
                     let held = t0.elapsed().as_millis();
+                    let armed_sas = tb_pair_arm_sas.take();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
                         last_tb_press = Instant::now();
                     } else if held >= 400 && app.has_pending_companion_pairing() {
-                        // KA-30: Deliberate trackball center hold (>= 400 ms) approves pairing.
-                        let _ = app.confirm_companion_pairing(false);
+                        // KA-30 / Step 2.3: only approve if press began AFTER SAS finished drawing.
+                        let _ = app.confirm_companion_pairing_if_armed(armed_sas, false);
                         last_tb_press = Instant::now();
                     } else if held >= 25 && app.has_pending_companion_pairing() {
-                        let _ = app.reject_companion_pairing();
+                        if armed_sas.is_some() {
+                            let _ = app.reject_companion_pairing();
+                        }
                         last_tb_press = Instant::now();
                     } else if held >= 25 && last_tb_press.elapsed().as_millis() >= 250 {
                         last_tb_press = Instant::now();
@@ -1522,6 +1532,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let app_fut = async {
             let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
             let mut btn_down_since: Option<Instant> = None;
+            let mut btn_pair_arm_sas: Option<u32> = None;
             let mut page: u8 = 0;
             loop {
                 while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
@@ -1573,16 +1584,20 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 if user_btn.is_low() {
                     if btn_down_since.is_none() {
                         btn_down_since = Some(Instant::now());
+                        btn_pair_arm_sas = app.pairing_sas_armed_on_press();
                     }
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
+                    let armed_sas = btn_pair_arm_sas.take();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
                     } else if held >= 400 && app.has_pending_companion_pairing() {
-                        // KA-30: Deliberate hold (>= 400 ms) approves pairing; short tap rejects.
-                        let _ = app.confirm_companion_pairing(false);
+                        // KA-30 / Step 2.3: only approve if press began AFTER SAS finished drawing.
+                        let _ = app.confirm_companion_pairing_if_armed(armed_sas, false);
                     } else if held >= 35 && app.has_pending_companion_pairing() {
-                        let _ = app.reject_companion_pairing();
+                        if armed_sas.is_some() {
+                            let _ = app.reject_companion_pairing();
+                        }
                     } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {
@@ -1730,6 +1745,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let app_fut = async {
             let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
             let mut boot_down_since: Option<Instant> = None;
+            let mut boot_pair_arm_sas: Option<u32> = None;
             let mut page: u8 = 0;
             loop {
                 while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
@@ -1778,16 +1794,20 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 if boot_btn.is_low() {
                     if boot_down_since.is_none() {
                         boot_down_since = Some(Instant::now());
+                        boot_pair_arm_sas = app.pairing_sas_armed_on_press();
                     }
                 } else if let Some(t0) = boot_down_since.take() {
                     let held = t0.elapsed().as_millis();
+                    let armed_sas = boot_pair_arm_sas.take();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
                     } else if held >= 400 && app.has_pending_companion_pairing() {
-                        // KA-30: Deliberate hold (>= 400 ms) approves pairing; short tap rejects.
-                        let _ = app.confirm_companion_pairing(false);
+                        // KA-30 / Step 2.3: only approve if press began AFTER SAS finished drawing.
+                        let _ = app.confirm_companion_pairing_if_armed(armed_sas, false);
                     } else if held >= 35 && app.has_pending_companion_pairing() {
-                        let _ = app.reject_companion_pairing();
+                        if armed_sas.is_some() {
+                            let _ = app.reject_companion_pairing();
+                        }
                     } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {
@@ -1911,6 +1931,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let app_fut = async {
             let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
             let mut btn_down_since: Option<Instant> = None;
+            let mut btn_pair_arm_sas: Option<u32> = None;
             let mut page: u8 = 0;
             let mut nmea = gps::NmeaParser::new();
             let mut gps_uart_buf = [0u8; 64];
@@ -1992,16 +2013,20 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 if user_btn.is_low() {
                     if btn_down_since.is_none() {
                         btn_down_since = Some(Instant::now());
+                        btn_pair_arm_sas = app.pairing_sas_armed_on_press();
                     }
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
+                    let armed_sas = btn_pair_arm_sas.take();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
                     } else if held >= 400 && app.has_pending_companion_pairing() {
-                        // KA-30: Deliberate hold (>= 400 ms) approves pairing; short tap rejects.
-                        let _ = app.confirm_companion_pairing(false);
+                        // KA-30 / Step 2.3: only approve if press began AFTER SAS finished drawing.
+                        let _ = app.confirm_companion_pairing_if_armed(armed_sas, false);
                     } else if held >= 35 && app.has_pending_companion_pairing() {
-                        let _ = app.reject_companion_pairing();
+                        if armed_sas.is_some() {
+                            let _ = app.reject_companion_pairing();
+                        }
                     } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {
@@ -2187,6 +2212,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             let mut btn_high_since: Option<Instant> = None;
             let mut btn_armed = false;
             let mut btn_down_since: Option<Instant> = None;
+            let mut btn_pair_arm_sas: Option<u32> = None;
             let mut btn_pressed_during_pairing = false;
             let mut btn_dtr_warned = false;
             let mut pairing_started_at: Option<Instant> = None;
@@ -2256,6 +2282,11 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     if btn_down_since.is_none() {
                         btn_down_since = Some(Instant::now());
                         btn_pressed_during_pairing = btn_armed && pairing_active;
+                        btn_pair_arm_sas = if btn_armed {
+                            app.pairing_sas_armed_on_press()
+                        } else {
+                            None
+                        };
                         btn_dtr_warned = false;
                     } else if !btn_dtr_warned
                         && !app.is_fault_mode()
@@ -2273,6 +2304,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     let held = t0.elapsed().as_millis();
                     let was_armed = btn_armed;
                     let was_pairing_edge = btn_pressed_during_pairing;
+                    let armed_sas = btn_pair_arm_sas.take();
                     btn_pressed_during_pairing = false;
                     btn_dtr_warned = false;
                     btn_armed = false;
@@ -2287,9 +2319,11 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         if was_pairing_edge
                             && (MIN_APPROVE_HOLD_MS..=MAX_APPROVE_HOLD_MS).contains(&held)
                         {
-                            // KA-30: Deliberate human hold (400..=3000 ms) approves pairing.
-                            let _ = app.confirm_companion_pairing(false);
+                            // KA-30 / Step 2.3: deliberate hold (400..=3000 ms) started AFTER SAS
+                            // finished painting on glass approves pairing.
+                            let _ = app.confirm_companion_pairing_if_armed(armed_sas, false);
                         } else if was_pairing_edge
+                            && armed_sas.is_some()
                             && (80..MIN_APPROVE_HOLD_MS).contains(&held)
                             && pairing_started_at.is_some_and(|p| {
                                 p.elapsed().as_millis() >= MIN_PAIRING_SETTLE_REJECT_MS
@@ -2400,6 +2434,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             use core::sync::atomic::Ordering;
             let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
             let mut btn_down_since: Option<Instant> = None;
+            let mut btn_pair_arm_sas: Option<u32> = None;
             let mut page: u8 = 0;
             let mut last_led_update = Instant::now();
             let mut last_in_seq = display::st7735::INCOMING_MSG_SEQ.load(Ordering::Relaxed);
@@ -2579,15 +2614,20 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 if user_btn.is_low() {
                     if btn_down_since.is_none() {
                         btn_down_since = Some(Instant::now());
+                        btn_pair_arm_sas = app.pairing_sas_armed_on_press();
                     }
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
+                    let armed_sas = btn_pair_arm_sas.take();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
                     } else if held >= 400 && app.has_pending_companion_pairing() {
-                        let _ = app.confirm_companion_pairing(false);
+                        // KA-30 / Step 2.3: only approve if press began AFTER SAS finished drawing.
+                        let _ = app.confirm_companion_pairing_if_armed(armed_sas, false);
                     } else if held >= 35 && app.has_pending_companion_pairing() {
-                        let _ = app.reject_companion_pairing();
+                        if armed_sas.is_some() {
+                            let _ = app.reject_companion_pairing();
+                        }
                     } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {

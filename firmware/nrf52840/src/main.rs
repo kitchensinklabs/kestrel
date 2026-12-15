@@ -1868,6 +1868,7 @@ async fn main(spawner: Spawner) {
         let app_fut = async {
             let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
             let mut btn_down_since: Option<Instant> = None;
+            let mut btn_pair_arm_sas: Option<u32> = None;
             let mut rgb_flash_until: Option<Instant> = None;
 
             loop {
@@ -1959,19 +1960,24 @@ async fn main(spawner: Spawner) {
                 if user_btn.is_low() {
                     if btn_down_since.is_none() {
                         btn_down_since = Some(Instant::now());
+                        btn_pair_arm_sas = app.pairing_sas_armed_on_press();
                     }
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
+                    let armed_sas = btn_pair_arm_sas.take();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
                         rgb_flash_until = Some(Instant::now() + Duration::from_millis(500));
                     } else if held >= 400 && app.has_pending_companion_pairing() {
-                        // KA-30: Deliberate hold (>= 400 ms) approves pairing; short tap rejects.
-                        let _ = app.confirm_companion_pairing(false);
-                        rgb_flash_until = Some(Instant::now() + Duration::from_millis(500));
+                        // KA-30 / Step 2.3: only approve if press began AFTER SAS was armed.
+                        if app.confirm_companion_pairing_if_armed(armed_sas, false) {
+                            rgb_flash_until = Some(Instant::now() + Duration::from_millis(500));
+                        }
                     } else if held >= 35 && app.has_pending_companion_pairing() {
-                        let _ = app.reject_companion_pairing();
-                        rgb_flash_until = Some(Instant::now() + Duration::from_millis(250));
+                        if armed_sas.is_some() {
+                            let _ = app.reject_companion_pairing();
+                            rgb_flash_until = Some(Instant::now() + Duration::from_millis(250));
+                        }
                     } else if held >= 35 {
                         app.trigger_beacon();
                         rgb_flash_until = Some(Instant::now() + Duration::from_millis(250));
@@ -2092,6 +2098,7 @@ async fn main(spawner: Spawner) {
             let mut nmea = gps::NmeaParser::new();
             let mut last_gps_sync: Option<Instant> = None;
             let mut btn_down_since: Option<Instant> = None;
+            let mut btn_pair_arm_sas: Option<u32> = None;
             let mut touch_was_low = false;
             let mut bl_on = false;
             let mut page: u8 = 0;
@@ -2170,16 +2177,20 @@ async fn main(spawner: Spawner) {
                 if user_btn.is_low() {
                     if btn_down_since.is_none() {
                         btn_down_since = Some(Instant::now());
+                        btn_pair_arm_sas = app.pairing_sas_armed_on_press();
                     }
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
+                    let armed_sas = btn_pair_arm_sas.take();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
                     } else if held >= 400 && app.has_pending_companion_pairing() {
-                        // KA-30: Deliberate hold (>= 400 ms) approves pairing; short tap rejects.
-                        let _ = app.confirm_companion_pairing(false);
+                        // KA-30 / Step 2.3: only approve if press began AFTER SAS finished drawing.
+                        let _ = app.confirm_companion_pairing_if_armed(armed_sas, false);
                     } else if held >= 35 && app.has_pending_companion_pairing() {
-                        let _ = app.reject_companion_pairing();
+                        if armed_sas.is_some() {
+                            let _ = app.reject_companion_pairing();
+                        }
                     } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {
@@ -2310,6 +2321,7 @@ async fn main(spawner: Spawner) {
             let mut nmea = gps::NmeaParser::new();
             let mut last_gps_sync: Option<Instant> = None;
             let mut btn_down_since: Option<Instant> = None;
+            let mut btn_pair_arm_sas: Option<u32> = None;
             let mut page: u8 = 0;
 
             loop {
@@ -2386,16 +2398,20 @@ async fn main(spawner: Spawner) {
                 if user_btn.is_low() {
                     if btn_down_since.is_none() {
                         btn_down_since = Some(Instant::now());
+                        btn_pair_arm_sas = app.pairing_sas_armed_on_press();
                     }
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
+                    let armed_sas = btn_pair_arm_sas.take();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
                     } else if held >= 400 && app.has_pending_companion_pairing() {
-                        // KA-30: Deliberate hold (>= 400 ms) approves pairing; short tap rejects.
-                        let _ = app.confirm_companion_pairing(false);
+                        // KA-30 / Step 2.3: only approve if press began AFTER SAS finished drawing.
+                        let _ = app.confirm_companion_pairing_if_armed(armed_sas, false);
                     } else if held >= 35 && app.has_pending_companion_pairing() {
-                        let _ = app.reject_companion_pairing();
+                        if armed_sas.is_some() {
+                            let _ = app.reject_companion_pairing();
+                        }
                     } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {
