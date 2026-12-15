@@ -5621,11 +5621,6 @@ impl<
             );
             if inner_src_authenticated {
                 if let Some(verified_peer) = self.piconet.verified_peer_id(rx_slot) {
-                    if hdr.src_id == verified_peer {
-                        // Lift any prior hybrid BLE DM fast-path demotion once authenticated BLE
-                        // frames from this peer are flowing again (`NR-DEMOTE`).
-                        self.piconet.clear_dm_fast_path_demotion(rx_slot);
-                    }
                     if self.piconet.verified_peer_radio_less(rx_slot)
                         && self.is_explicit_ble_bridge_allowed(&verified_peer)
                         && meta.orig_non_lora

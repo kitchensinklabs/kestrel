@@ -747,16 +747,6 @@ impl PiconetManager {
         }
     }
 
-    /// Lift any prior BLE DM fast-path demotion on connected `slot` once an authenticated BLE
-    /// frame arrives directly from that verified peer again (`NR-DEMOTE`).
-    pub fn clear_dm_fast_path_demotion(&mut self, slot: usize) {
-        if let Some(entry) = self.peers.get_mut(slot) {
-            if entry.connected {
-                entry.dm_fast_path_demoted = false;
-            }
-        }
-    }
-
     /// Return the cryptographically verified `NodeId` bound to connected `slot`, if any.
     #[must_use]
     pub fn verified_peer_id(&self, slot: usize) -> Option<[u8; 8]> {

@@ -7595,9 +7595,12 @@ fn pr7_s1_rfc_aligned_only_radioless_peers_bridged() {
 /// PR #7 (`NR-DEMOTE`): On a hybrid board with NO LoRa region set (`RX-ONLY`), a BLE DM retry
 /// exhaustion MUST NOT demote the peer's BLE fast-path (there is no LoRa TX to fall back to!).
 /// After a transient BLE outage heals, subsequent `dm` / `dm_init` / `re_pair` commands MUST
-/// continue succeeding over BLE with 0 LoRa TX (immediately and 10 min later). Also verifies that
-/// on a region-configured hybrid board, an authenticated BLE frame from a previously demoted peer
-/// cleanly lifts demotion.
+/// continue succeeding over BLE with 0 LoRa TX (immediately and 10 min later).
+///
+/// Part 2 (asymmetric one-way BLE loss on a region-configured hybrid board): when `B->P` BLE is
+/// muted while `P->B` BLE stays alive, demotion after DM #1 exhausts MUST stick even when `P`'s
+/// ACKs to LoRa-delivered DMs arrive over `P->B` BLE — delivering 5/6 DMs cleanly over LoRa
+/// instead of bouncing back into the dead `B->P` BLE path (3/6).
 #[test]
 fn pr7_nr_demote_rx_only_never_locks_out_verified_ble_peer() {
     use kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN;
@@ -7651,7 +7654,7 @@ fn pr7_nr_demote_rx_only_never_locks_out_verified_ble_peer() {
     assert!(companion_cmd(&mut b, &mut sb, &format!("dm {ph} lost-msg")).contains("ok dm_queued"));
     pump(&mut b, &mut p, true, 400);
 
-    // Phase 3: BLE link heals -> 5/5 B->P and 5/5 P->B DMs succeed over BLE, 0 LoRa TX!
+    // Phase 3: BLE link heals -> 5/5 B->P (BEFORE any P->B DM) and 5/5 P->B succeed, 0 LoRa TX!
     let mut b2p = 0usize;
     for i in 0..5 {
         p.clear_out();
@@ -7688,5 +7691,50 @@ fn pr7_nr_demote_rx_only_never_locks_out_verified_ble_peer() {
         b.take_tx().len(),
         0,
         "NR-DEMOTE: RX-ONLY hybrid must emit 0 LoRa TX across stall, recovery, and 10 min wait"
+    );
+
+    // Part 2: Region-set hybrid with asymmetric BLE loss (B->P BLE dead, P->B BLE alive, LoRa
+    // B<->P alive). Once DM #1 exhausts and demotes B->P BLE, P's BLE ACKs to LoRa-delivered DMs
+    // MUST NOT lift demotion and bounce subsequent DMs back into the dead B->P BLE path (5/6).
+    let mut b2 = rig("PR7-ASYM-B", NodeRole::Client);
+    let mut p2 = rig("PR7-ASYM-P", NodeRole::Client);
+    b2.run(35_000);
+    p2.run(35_000);
+    let _ = (b2.take_tx(), p2.take_tx());
+    let mut sb2 = pair_companion(&mut b2, 0x66);
+    connect_and_verify_ble(&mut b2, 0, &mut p2, 0);
+    let p2h = hex(&p2.app.node_id());
+    assert!(companion_cmd(&mut b2, &mut sb2, &format!("dm_init {p2h}")).contains("ok dm_hs_queued"));
+    pump(&mut b2, &mut p2, false, 40);
+    assert!(b2.out().contains("DM_ESTABLISHED"));
+    let _ = (b2.take_tx(), p2.take_tx());
+
+    let mut delivered = 0usize;
+    for i in 0..6 {
+        p2.clear_out();
+        assert!(
+            companion_cmd(&mut b2, &mut sb2, &format!("dm {p2h} asym-{i}"))
+                .contains("ok dm_queued")
+        );
+        // Step 35 s: mute B->P BLE, keep P->B BLE alive, and deliver LoRa B<->P frames!
+        for _ in 0..350 {
+            while b2.app.pop_ble_tx_frame_routed(&mut bbuf).is_some() {}
+            while let Some((n, _, _)) = p2.app.pop_ble_tx_frame_routed(&mut bbuf) {
+                b2.app.on_ble_rx_frame(0, &bbuf[..n], -42);
+            }
+            for lf in b2.take_tx() {
+                p2.rf_rx(&lf);
+            }
+            for lf in p2.take_tx() {
+                b2.rf_rx(&lf);
+            }
+            b2.run(100);
+            p2.run(100);
+        }
+        delivered += usize::from(p2.out().contains("[KESTREL DM_RX]"));
+    }
+    assert_eq!(
+        delivered, 5,
+        "asymmetric BLE loss with region set must stay demoted onto LoRa (5/6, not 3/6)"
     );
 }
