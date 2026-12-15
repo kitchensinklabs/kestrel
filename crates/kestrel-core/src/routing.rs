@@ -133,7 +133,7 @@ pub struct DutyCycleTracker {
     relay_budget_ms: u32,
     bridge_budget_ms: u32,
     minutes_tx_ms: [u32; 60],
-    bridge_minutes_tx_ms: [u32; 60],
+    bridge_minutes_tx_ms: [u16; 60],
     recovery_minutes_tx_ms: [u16; 60],
     recovery_reply_minutes_tx_ms: [u16; 60],
     current_minute: usize,
@@ -168,7 +168,7 @@ impl DutyCycleTracker {
             relay_budget_ms,
             bridge_budget_ms,
             minutes_tx_ms: [0u32; 60],
-            bridge_minutes_tx_ms: [0u32; 60],
+            bridge_minutes_tx_ms: [0u16; 60],
             recovery_minutes_tx_ms: [0u16; 60],
             recovery_reply_minutes_tx_ms: [0u16; 60],
             current_minute: 0,
@@ -204,7 +204,7 @@ impl DutyCycleTracker {
     pub fn total_bridge_tx_ms(&self) -> u32 {
         let mut sum = 0u32;
         for &m in &self.bridge_minutes_tx_ms {
-            sum = sum.saturating_add(m);
+            sum = sum.saturating_add(u32::from(m));
         }
         sum
     }
@@ -311,7 +311,8 @@ impl DutyCycleTracker {
     pub fn record_ble_bridge_tx(&mut self, airtime_ms: u32) {
         self.record_tx(airtime_ms);
         if let Some(slot) = self.bridge_minutes_tx_ms.get_mut(self.current_minute) {
-            *slot = slot.saturating_add(airtime_ms);
+            let add = airtime_ms.min(u32::from(u16::MAX)) as u16;
+            *slot = slot.saturating_add(add);
         }
     }
 

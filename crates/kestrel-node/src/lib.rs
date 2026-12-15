@@ -281,7 +281,7 @@ impl ReplaySlot {
 #[derive(Clone, Copy)]
 struct SkdWatermark {
     used: bool,
-    group_idx: usize,
+    group_idx: u8,
     peer_id: [u8; 8],
     sender_epoch: u16,
     chain_seq: u32,
@@ -987,7 +987,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         }
         if !has_chain {
             for w in &mut self.skd_watermarks {
-                if w.used && w.group_idx == group_idx && w.peer_id == peer_id {
+                if w.used && w.group_idx == g_u8 && w.peer_id == peer_id {
                     w.used = false;
                 }
             }
@@ -1010,14 +1010,14 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             grp.revoke_member(peer_id);
             self.groups_dirty = true;
         }
-        for w in &mut self.skd_watermarks {
-            if w.used && w.group_idx == group_idx && w.peer_id == peer_id {
-                w.used = false;
-            }
-        }
         let Ok(g_u8) = u8::try_from(group_idx) else {
             return Err(NodeError::TableFull);
         };
+        for w in &mut self.skd_watermarks {
+            if w.used && w.group_idx == g_u8 && w.peer_id == peer_id {
+                w.used = false;
+            }
+        }
         if self.revoked_group_members.contains(&Some((g_u8, peer_id))) {
             return Ok(());
         }
@@ -3646,10 +3646,12 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                         ));
                                                         break;
                                                     }
+                                                    let g_u8 =
+                                                        g_idx.min(usize::from(u8::MAX)) as u8;
                                                     let is_stale_skd =
                                                         self.skd_watermarks.iter().any(|w| {
                                                             w.used
-                                                                && w.group_idx == g_idx
+                                                                && w.group_idx == g_u8
                                                                 && w.peer_id == hdr.src_id
                                                                 && (
                                                                     dist.sender_epoch,
@@ -3713,7 +3715,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                         let mut updated_wm = false;
                                                         for w in &mut self.skd_watermarks {
                                                             if w.used
-                                                                && w.group_idx == g_idx
+                                                                && w.group_idx == g_u8
                                                                 && w.peer_id == hdr.src_id
                                                             {
                                                                 w.sender_epoch = dist.sender_epoch;
@@ -3730,7 +3732,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                             {
                                                                 *w = SkdWatermark {
                                                                     used: true,
-                                                                    group_idx: g_idx,
+                                                                    group_idx: g_u8,
                                                                     peer_id: hdr.src_id,
                                                                     sender_epoch: dist.sender_epoch,
                                                                     chain_seq: dist.chain_seq,

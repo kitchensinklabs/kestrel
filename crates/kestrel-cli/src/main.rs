@@ -331,7 +331,7 @@ fn send_encrypted_cmd<R: BufRead, W: Write>(
         .strip_prefix("MSG ")
         .ok_or_else(|| format!("node error: {resp_line}"))?;
     let resp_ct = decode_hex(resp_hex)?;
-    let mut pt = [0u8; 448];
+    let mut pt = [0u8; 512];
     let pt_len = sess
         .decrypt_message(&resp_ct, &mut pt)
         .map_err(|e| format!("decrypt failed: {e:?}"))?;

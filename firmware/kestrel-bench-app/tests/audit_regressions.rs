@@ -452,6 +452,7 @@ fn pair_companion(r: &mut Rig, client_seed: u8) -> CompanionSession {
     sess
 }
 
+#[cfg(not(feature = "insecure-bench-group"))]
 fn reconnect_companion(r: &mut Rig, client_seed: u8) -> CompanionSession {
     r.clear_out();
     let mut hs =
@@ -492,7 +493,7 @@ fn companion_cmd(r: &mut Rig, sess: &mut CompanionSession, cmd: &str) -> String 
         .find_map(|l| l.strip_prefix("@KS MSG "))
         .unwrap_or_else(|| panic!("expected @KS MSG reply for `{cmd}`, got: {out}"));
     let reply_ct = unhex(reply_hex);
-    let mut pt = [0u8; 384];
+    let mut pt = [0u8; 512];
     let pn = sess.decrypt_message(&reply_ct, &mut pt).unwrap();
     String::from_utf8(pt[..pn].to_vec()).unwrap()
 }
@@ -1072,7 +1073,7 @@ fn send_comp_cmd<D: DisplaySink>(
         .find_map(|l| l.strip_prefix("@KS MSG "))
         .expect("encrypted reply")
         .to_string();
-    let mut pt = [0u8; 384];
+    let mut pt = [0u8; 512];
     let pn = sess.decrypt_message(&unhex(&reply_hex), &mut pt).unwrap();
     String::from_utf8(pt[..pn].to_vec()).unwrap()
 }
@@ -6118,6 +6119,21 @@ fn pr7_ble_first_copy_never_suppresses_lora_relay() {
             }
         }
 
+        // Settle past opaque_limiter's 10 s window from group_add SKD setup relays and ensure
+        // synthetic BLE peer slot 0 is fresh and verified for Part 3.
+        a.run(11_000);
+        b.run(11_000);
+        c.run(11_000);
+        let _ = a.take_tx();
+        let _ = b.take_tx();
+        let _ = c.take_tx();
+        a.app.set_ble_peer_disconnected(0);
+        let mut drain_ble = [0u8; 512];
+        while a.app.pop_ble_tx_frame_routed(&mut drain_ble).is_some() {}
+        let p_keys =
+            verify_synthetic_ble_peer(&mut a, 0, &p_id, [0xB5; 32], [0xB6; 16], true, 0xB100_0001);
+        let mut p_seq = 0u32;
+
         let grp_replay_before = parse_replay(&companion_cmd(&mut a, &mut sa, "status"));
         let mut grp_relayed = 0usize;
         let mut grp_b_decrypted = 0usize;
@@ -6134,8 +6150,13 @@ fn pr7_ble_first_copy_never_suppresses_lora_relay() {
             ble_copy[0] = ble_copy[0].saturating_sub(1);
             ble_copy[4..6].copy_from_slice(&0x2222u16.to_le_bytes());
             let ble_env = seal_kslf(&p_keys, &mut p_seq, false, 0xC100_0001, None, &ble_copy);
+            a.clear_out();
             a.app.on_ble_rx_frame(0, &ble_env, -44);
             a.run(50);
+            assert!(
+                a.out().contains("[KESTREL GROUP_RX] transport=BLE"),
+                "group msg #{i}: BLE-first GroupData copy must be accepted on BLE first!"
+            );
             // Now genuine LoRa copy from C arrives at A!
             a.rf_rx(lora_frame);
             a.run(4_000);

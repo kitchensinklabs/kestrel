@@ -268,8 +268,8 @@ const HS_STAGE_MSG2: u8 = 0x02;
 const MAX_PENDING_TX: usize = 16;
 const RESERVED_LOCAL_TX: usize = 4;
 const MAX_CAD_DEFERRALS: u8 = 4;
-const CMD_BUF_LEN: usize = 832;
-const COMPANION_REPLY_BUF_LEN: usize = 440;
+const CMD_BUF_LEN: usize = 1008;
+const COMPANION_REPLY_BUF_LEN: usize = 480;
 const _: () = assert!(
     MAX_COMPANION_BYTES >= COMPANION_REPLY_BUF_LEN + 16
         && MAX_COMPANION_BYTES * 2 + 8 <= CMD_BUF_LEN
@@ -2234,8 +2234,8 @@ impl<
             pairing_cooldown_until_ms: 0,
             pending_hs: None,
             pending_recovery_hs: None,
-            tx_queue: [PendingTx::empty(); MAX_PENDING_TX],
-            cmd_buf: [0u8; CMD_BUF_LEN],
+            tx_queue: const { [PendingTx::empty(); MAX_PENDING_TX] },
+            cmd_buf: const { [0u8; CMD_BUF_LEN] },
             cmd_len: 0,
             require_relayed: false,
             next_beacon_ms: boot_ms,
@@ -2246,11 +2246,11 @@ impl<
             keystore_saves_this_hour: 0,
             keystore_save_backoff_until_ms: 0,
             keystore_save_fail_streak: 0,
-            skd_recip_log: [SkdPeerCooldown::empty(); 16],
-            skd_recovery_states: [SkdRecoveryState::empty(); 16],
-            skd_req_reply_rates: [SkdReplyRate::empty(); 16],
-            skd_reply_ledgers: [SkdPeerReplyLedger::empty(); 16],
-            pending_skd_recovery: [PendingSkdRecovery::empty(); 8],
+            skd_recip_log: const { [SkdPeerCooldown::empty(); 16] },
+            skd_recovery_states: const { [SkdRecoveryState::empty(); 16] },
+            skd_req_reply_rates: const { [SkdReplyRate::empty(); 16] },
+            skd_reply_ledgers: const { [SkdPeerReplyLedger::empty(); 16] },
+            pending_skd_recovery: const { [PendingSkdRecovery::empty(); 8] },
             last_skd_recovery_tx_ms: 0,
             skd_save_fail_streak: 0,
             led_activity_until_ms: boot_ms.saturating_add(400),
@@ -2281,7 +2281,7 @@ impl<
             skd_deferred_save_due_ms: None,
             skd_burst_coalesce_pending: false,
             last_skd_save_ms: 0,
-            skd_peer_rates: [SkdPeerSaveRate::empty(); 16],
+            skd_peer_rates: const { [SkdPeerSaveRate::empty(); 16] },
             flash_wear_profile: FlashWearProfile::Nor100k,
             ordinary_commits_day_start_ms: boot_ms,
             ordinary_commits_this_day: 0,
@@ -2299,7 +2299,7 @@ impl<
             ui_page: 0,
             chat_filter: ChatFilter::All,
             selected_peer: None,
-            chat_log: [ChatEntry::empty(); 6],
+            chat_log: const { [ChatEntry::empty(); 6] },
             chat_count: 0,
             geotz: GeoTzResolver::new(),
             last_clock_minute: None,
@@ -2330,10 +2330,10 @@ impl<
             ble_uplink_verified: false,
             ble_uplink_dirty: false,
             ble_uplink_target_id: None,
-            ksla_tx_queue: [KslaPendingTx::empty(); 4],
+            ksla_tx_queue: const { [KslaPendingTx::empty(); 4] },
             ksla_tx_q_head: 0,
             ksla_tx_q_len: 0,
-            ble_tx_queue: [BlePendingTx::empty(); 8],
+            ble_tx_queue: const { [BlePendingTx::empty(); 8] },
             ble_tx_q_head: 0,
             ble_tx_q_len: 0,
             ble_disconnect_pending: [false; MAX_PICONET_PEERS],
