@@ -2724,8 +2724,8 @@ fn pr6_m8_fxa_late_ack_d1e_u5_u7_and_status_length() {
         peak_reply_ms = peak_reply_ms.max(victim.node.recovery_reply_tx_airtime_ms());
     }
     assert!(
-        peak_reply_ms <= 4_200,
-        "G6-LATEACK: late-ACKing insider must be capped <= 4_200 ms (got {peak_reply_ms} ms)"
+        peak_reply_ms <= 4_265,
+        "G6-LATEACK: late-ACKing insider must stay within the 4,265 ms (5-copy) per-peer ceiling (got {peak_reply_ms} ms)"
     );
     assert!(
         (3..=5).contains(&dm_seen),
@@ -2941,26 +2941,26 @@ fn pr6_m9a_sliding_ledger_units_and_mark_clearing() {
         "full 8-byte peer_id must isolate peers sharing a 4-byte prefix"
     );
     assert!(
-        skd_reply_ledger_can_spend(&led, peer_a, 1_000, 853, cap, false, Some(0)),
+        skd_reply_ledger_can_spend(&led, peer_a, 1_000, 853, cap, false),
         "PB16: spent + air == cap (3347 + 853 == 4200) must be allowed"
     );
     assert!(
-        !skd_reply_ledger_can_spend(&led, peer_a, 1_000, 854, cap, false, Some(0)),
+        !skd_reply_ledger_can_spend(&led, peer_a, 1_000, 854, cap, false),
         "PB16: spent + air == cap + 1 (4201 > 4200) must be refused"
     );
     assert!(
-        skd_reply_ledger_can_spend(&led, peer_b, 1_000, 853, cap, false, Some(0)),
+        skd_reply_ledger_can_spend(&led, peer_b, 1_000, 853, cap, false),
         "peer_b must not share peer_a's budget"
     );
     skd_reply_ledger_record_tx(&mut led, peer_a, 0, 1, 2, 1_000, 853, false, false);
     assert_eq!(skd_reply_ledger_spent_ms(&led, peer_a, 1_000), 4_200);
     assert!(
-        skd_reply_ledger_can_spend(&led, peer_a, 1_000, 853, cap, true, Some(0)),
-        "first-time reliable check allows spent == cap (<=)"
+        skd_reply_ledger_can_spend(&led, peer_a, 1_000, 853, cap, true),
+        "reliable check allows spent == cap (<=) so final in-flight copy completes"
     );
     skd_reply_ledger_record_tx(&mut led, peer_a, 0, 1, 3, 1_000, 1, false, false);
     assert!(
-        !skd_reply_ledger_can_spend(&led, peer_a, 1_000, 853, cap, true, Some(0)),
+        !skd_reply_ledger_can_spend(&led, peer_a, 1_000, 853, cap, true),
         "spent > cap (4201 > 4200) must be refused even for reliable replies"
     );
 
@@ -2979,7 +2979,7 @@ fn pr6_m9a_sliding_ledger_units_and_mark_clearing() {
         "at t=4600 (now - ts == 3600), t=1000 MUST remain live so sub-second rounding never under-counts"
     );
     assert!(
-        !skd_reply_ledger_can_spend(&win_led, peer_a, 4_600, 853, cap, false, Some(0)),
+        !skd_reply_ledger_can_spend(&win_led, peer_a, 4_600, 853, cap, false),
         "at t=4600, 4153 + 853 > 4200 must be refused (I7-SLOP)"
     );
     assert_eq!(
@@ -2988,11 +2988,11 @@ fn pr6_m9a_sliding_ledger_units_and_mark_clearing() {
         "at t=4601 (now - ts == 3601), ONLY the t=1000 event expires; t=4590 stays charged"
     );
     assert!(
-        skd_reply_ledger_can_spend(&win_led, peer_a, 4_601, 853, cap, false, Some(0)),
+        skd_reply_ledger_can_spend(&win_led, peer_a, 4_601, 853, cap, false),
         "at t=4601, 3300 + 853 = 4153 <= 4200 must be allowed"
     );
     assert!(
-        !skd_reply_ledger_can_spend(&win_led, peer_a, 4_601, 901, cap, false, Some(0)),
+        !skd_reply_ledger_can_spend(&win_led, peer_a, 4_601, 901, cap, false),
         "sliding window must NOT forget the 3300 ms event from 11 s ago"
     );
     // 1b2. Randomized exact-sum coalescing property (`i7_ledger_units`, kills mutant L2):
@@ -3477,7 +3477,7 @@ fn pr6_m9b_tx_cancel_gates_post_ack_and_status_width() {
         assert!(st.ends_with("skd_stopped=16"), "status truncated: {st}");
     }
 
-    // --- 2h. PB10 (retry per-peer gate), PB12 (prebuild per-peer gate), and PostAck 900 s cooldown ---
+    // --- 2h. PB10 (retry per-peer gate), PB12 (prebuild per-peer gate), and repeat honest re-needs ---
     {
         let (mut v, sv, _cv, mut x, _sx, _cx, mut t) = pr6_m9_setup_2g(0x7E, "eu868_1");
         let v_id = v.node_id();
@@ -3555,16 +3555,16 @@ fn pr6_m9b_tx_cancel_gates_post_ack_and_status_width() {
         assert!(!v.node.has_pending_reliable_dm_for(&x_id));
     }
     {
-        // Honest re-request after ACK (crash/reboot within 5 min) on BOTH US915 and EU 1%:
-        // removing the 900 s post-ACK cooldown and 30-min single-shot ensures honest members heal
-        // reliably (with want_ack=true) instead of being stranded, while rotation clears
-        // `last_acked_s` so repeat-group strictness lifts on rekey.
+        // Honest repeat re-requests after ACK (three re-needs 5 min apart within 1 hour) on BOTH
+        // US915 and EU 1%: with the obsolete post-ACK cooldown, 30-min single-shot, and `repeat_1h`
+        // rules all removed, even a 3rd honest re-need that crosses `cap` by < 1 copy (5 copies =
+        // 4,265 ms on EU 1%) still heals cleanly with `want_ack=true` instead of stranding!
         for reg in ["us915", "eu868_1"] {
-            let (mut vu, svu, mut cvu, mut xu, sxu, _cxu, mut tu) = pr6_m9_setup_2g(0x7F, reg);
+            let (mut vu, svu, _cvu, mut xu, sxu, _cxu, mut tu) = pr6_m9_setup_2g(0x7F, reg);
             let vu_id = vu.node_id();
             let xu_id = xu.node_id();
             let mut rb = [0u8; LORA_MAX_FRAME_LEN];
-            // 1. Initial recovery request -> ACKed cleanly.
+            // 1. Initial recovery request -> ACKed cleanly (1 copy = 853 ms on EU 1%).
             let n1 = xu
                 .node
                 .build_sender_key_req_dm(0, vu_id, 3, false, tu, &mut rb)
@@ -3581,17 +3581,8 @@ fn pr6_m9b_tx_cancel_gates_post_ack_and_status_width() {
                 &mut |_| false,
             );
             assert!(f1.iter().any(|(_, f)| pr6_m9_is_ft(f, FrameType::DmData)));
-            assert!(
-                skd_reply_ledger_acked_group_in_hour(
-                    &vu.skd_reply_ledgers,
-                    xu_id,
-                    0,
-                    (tu / 1_000) as u32
-                ),
-                "{reg}: ACK must record last_acked_s[0]"
-            );
-            // 2. Honest member crashes/reboots 5 min (300 s) later and re-requests the same key
-            //    with first reply copy dropped (30% loss): must get a reliable reply & heal!
+            // 2. Honest member crashes/reboots 5 min (300 s) later with first copy dropped ->
+            //    receives 2 copies (total 3 = 2,559 ms) & heals!
             tu += 300_000;
             svu.now.set(tu);
             sxu.now.set(tu);
@@ -3624,26 +3615,56 @@ fn pr6_m9b_tx_cancel_gates_post_ack_and_status_width() {
                 .count();
             assert!(
                 dm_copies >= 2,
-                "{reg}: honest re-request 5 min after ACK must receive reliable retry (want_ack=true) after first copy drops, got {dm_copies}"
+                "{reg}: honest re-request #2 5 min after ACK must receive reliable retry after first copy drops, got {dm_copies}"
             );
             assert!(
                 !vu.node.has_pending_reliable_dm_for(&xu_id),
-                "{reg}: honest re-request 5 min after ACK must heal and clear pending reliable DM via ACK"
+                "{reg}: honest re-request #2 must heal and clear pending reliable DM via ACK"
             );
             assert!(
                 !skd_reply_ledger_is_unacked(&vu.skd_reply_ledgers, xu_id, (tu / 1_000) as u32),
-                "{reg}: honest re-request 5 min after ACK must not leave requester marked unacked"
+                "{reg}: honest re-request #2 must not leave requester marked unacked"
             );
-            // 3. Own key rotation (`rekey`) MUST clear `last_acked_s[0]`.
-            assert!(comp_cmd(&mut vu, &svu, &mut cvu, "rekey").contains("ok rekeyed"));
+            // 3. Third honest re-need another 5 min later with first copy dropped (copies #4 and #5
+            //    = 3,412 ms -> 4,265 ms on EU 1%): without `repeat_1h`, copy #5 (spent=3412 <= 4200)
+            //    is still admitted and heals instead of stranding for 3+ hours!
+            tu += 300_000;
+            svu.now.set(tu);
+            sxu.now.set(tu);
+            let n3 = xu
+                .node
+                .build_sender_key_req_dm(0, vu_id, 3, false, tu, &mut rb)
+                .unwrap();
+            rf_rx(&mut vu, &svu, &rb[..n3]);
+            let mut dropped_third_first = false;
+            let f3 = pr6_m9_run_pair(
+                &mut vu,
+                &svu,
+                &mut xu,
+                &sxu,
+                &mut tu,
+                40_000,
+                &mut |f| {
+                    if pr6_m9_is_ft(f, FrameType::DmData) && !dropped_third_first {
+                        dropped_third_first = true;
+                        true
+                    } else {
+                        false
+                    }
+                },
+                &mut |_| false,
+            );
+            let dm_copies_3 = f3
+                .iter()
+                .filter(|(_, f)| pr6_m9_is_ft(f, FrameType::DmData))
+                .count();
             assert!(
-                !skd_reply_ledger_acked_group_in_hour(
-                    &vu.skd_reply_ledgers,
-                    xu_id,
-                    0,
-                    (tu / 1_000) as u32
-                ),
-                "{reg}: rekey must clear last_acked_s[0]"
+                dm_copies_3 >= 2,
+                "{reg}: 3rd honest re-need within 1 h (without repeat_1h) must admit copy #5 (4,265 ms on EU 1%) and heal, got {dm_copies_3}"
+            );
+            assert!(
+                !vu.node.has_pending_reliable_dm_for(&xu_id),
+                "{reg}: 3rd honest re-need must heal cleanly via ACK"
             );
         }
 
