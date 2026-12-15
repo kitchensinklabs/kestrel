@@ -2134,10 +2134,13 @@ pub mod tft {
         }
 
         fn visible_pair_sas(&mut self) -> Option<Option<u32>> {
-            Some(
-                self.last_state
-                    .and_then(|st| if st.pending_pairing { st.pair_sas } else { None }),
-            )
+            Some(self.last_state.and_then(|st| {
+                if st.pending_pairing {
+                    st.pair_sas
+                } else {
+                    None
+                }
+            }))
         }
 
         fn dump_diagnostics(&mut self, include_fb: bool, emit: &mut dyn FnMut(&str)) {

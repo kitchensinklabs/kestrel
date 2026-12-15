@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 //! Zero-dependency `#![no_std]` `#![forbid(unsafe_code)]` 2.13" monochrome E-Paper driver
-//! for **Heltec Wireless Paper v1.1** (`LCMEN2R13EFC1` / `UC8151D` 250×122 visible landscape
+//! for **Heltec Wireless Paper v1.1** (`LCMEN2R13EFC1` / Fitipower `JD79656` 250×122 visible landscape
 //! over dedicated `SPI3`: `SCK=GPIO3`, `MOSI=GPIO2`, `CS=GPIO4`, `DC=GPIO5`, `RST=GPIO6`,
 //! `BUSY=GPIO7` active-LOW, powered by `Vext=GPIO45` active-LOW).
 //!
 //! Renders Kestrel's 5-page UI (`DASH`, `CHAT`, `PEER`, `GW`, `RF`) in upright `250×122`
 //! landscape with Light (black ink on white paper) and Dark (inverted) themes, non-blocking
-//! autonomous refresh (`BUSY` active-LOW), 15 s wear-guard cooldown, PR #8 pairing visibility
-//! gate, and lossless `fb_snap` (`RLE16_B64`) output.
+//! autonomous refresh via JD79656 Auto Sequence (`0x17 0xA5`: `PON` + temp sample -> `DRF` -> `POF`
+//! so the HV rail is powered OFF after every refresh), V1.2/missing-panel fail-closed detection,
+//! 15 s wear-guard cooldown, PR #8 pairing visibility gate, and lossless `fb_snap` (`RLE16_B64`).
 
 #![forbid(unsafe_code)]
 
@@ -23,7 +24,7 @@ use kestrel_bench_app::{DisplaySink, DisplayState, SplashOutcome, UiTheme};
 use kestrel_geotz::format_utc_offset;
 use static_cell::StaticCell;
 
-/// Visible landscape width in pixels (`LCMEN2R13EFC1` long axis = UC8151D 250 gate lines).
+/// Visible landscape width in pixels (`LCMEN2R13EFC1` long axis = JD79656 250 gate lines).
 pub const WIDTH: usize = 250;
 /// Visible landscape height in pixels (`LCMEN2R13EFC1` short axis = 122 of 128 source lines).
 pub const HEIGHT: usize = 122;
@@ -31,12 +32,12 @@ pub const HEIGHT: usize = 122;
 const ROW_BYTES: usize = WIDTH.div_ceil(8);
 const FB_BYTES: usize = ROW_BYTES * HEIGHT; // 3,904 bytes
 
-/// UC8151D hardware RAM width (128 source lines = 16 bytes per hardware row).
+/// JD79656 hardware RAM width (128 source lines = 16 bytes per hardware row).
 const HW_ROW_BYTES: usize = 16;
-/// UC8151D hardware RAM height (250 gate lines).
+/// JD79656 hardware RAM height (250 gate lines).
 const HW_ROWS: usize = 250;
 
-/// Static 1-bit logical framebuffer in `.bss` so `Uc8151dEpaper` stays tiny on the Embassy stack.
+/// Static 1-bit logical framebuffer in `.bss` so `Jd79656Epaper` stays tiny on the Embassy stack.
 static EPD213_FB: StaticCell<[u8; FB_BYTES]> = StaticCell::new();
 
 /// Compact 128×64 1-bit K-wing logo (`1 = ink`), centered on the `250×122` paper splash.
@@ -146,19 +147,22 @@ impl<const N: usize> Write for LineBuf<N> {
     }
 }
 
-/// UC8151D monochrome E-Paper display sink for Heltec Wireless Paper v1.1 (`LCMEN2R13EFC1`).
+/// Fitipower JD79656 monochrome E-Paper display sink for Heltec Wireless Paper v1.1 (`LCMEN2R13EFC1`).
 ///
 /// Framebuffer convention: `1` = white paper, `0` = black ink.
-/// Hardware `BUSY` pin convention (UC8151D): `LOW` = busy, `HIGH` = idle.
-pub struct Uc8151dEpaper<'d> {
+/// Hardware `BUSY` pin convention (JD79656): `LOW` = busy, `HIGH` = idle.
+/// High-voltage booster rails are kept powered OFF whenever idle via `POF` (`0x02`) at init
+/// and Auto Sequence `0x17 0xA5` (`PON` -> temp sample -> `DRF` -> `POF`) on every refresh.
+pub struct Jd79656Epaper<'d> {
     spi: Spi<'d, Blocking>,
     cs: Output<'d>,
     dc: Output<'d>,
     rst: Output<'d>,
     busy: Input<'d>,
-    _vext: Output<'d>,
+    vext: Output<'d>,
     delay: Delay,
     fb: &'static mut [u8; FB_BYTES],
+    panel_present: bool,
     last_refresh: Option<Instant>,
     last_hash: u32,
     last_sig_hash: u32,
@@ -170,10 +174,12 @@ pub struct Uc8151dEpaper<'d> {
     refresh_count: u32,
 }
 
-impl<'d> Uc8151dEpaper<'d> {
-    /// Power up `Vext` (`GPIO45` active-LOW), hardware-reset and initialize the UC8151D
-    /// controller without triggering an initial refresh.
+impl<'d> Jd79656Epaper<'d> {
+    /// Hardware-reset, probe (`BUSY=HIGH` idle check for V1.1 JD79656 vs V1.2 SSD1680/missing),
+    /// and initialize the Fitipower JD79656 controller without triggering an initial refresh.
     ///
+    /// Caller MUST assert `vext` LOW (power ON) and settle `>= 100 ms` BEFORE configuring SPI3
+    /// and panel GPIO outputs so no GPIO back-powers the unpowered panel through ESD diodes.
     /// Splash decision is deferred to the engine's first render once boot fault and radio state
     /// are known so fault boots never display the logo and startup never stalls on e-paper.
     pub fn init(
@@ -182,13 +188,9 @@ impl<'d> Uc8151dEpaper<'d> {
         dc: Output<'d>,
         rst: Output<'d>,
         busy: Input<'d>,
-        mut vext: Output<'d>,
+        vext: Output<'d>,
         delay: Delay,
     ) -> Self {
-        // Heltec Wireless Paper v1.1 powers the e-paper module through active-LOW `Vext` (GPIO45).
-        vext.set_low();
-        delay.delay_millis(100);
-
         let fb = EPD213_FB.init([0xFFu8; FB_BYTES]);
         let mut epd = Self {
             spi,
@@ -196,9 +198,10 @@ impl<'d> Uc8151dEpaper<'d> {
             dc,
             rst,
             busy,
-            _vext: vext,
+            vext,
             delay,
             fb,
+            panel_present: false,
             last_refresh: None,
             last_hash: 0,
             last_sig_hash: 0,
@@ -213,9 +216,16 @@ impl<'d> Uc8151dEpaper<'d> {
         epd
     }
 
+    /// Returns `true` when a V1.1 JD79656 panel responded cleanly (`BUSY=HIGH` idle after reset).
+    /// Returns `false` on a V1.2 (SSD1680, active-HIGH busy) or disconnected panel (fail-closed).
+    #[inline]
+    pub fn is_panel_present(&self) -> bool {
+        self.panel_present
+    }
+
     #[inline]
     fn is_hw_busy(&self) -> bool {
-        // UC8151D / LCMEN2R13EFC1 BUSY is active-LOW (`LOW` = busy, `HIGH` = idle).
+        // JD79656 / LCMEN2R13EFC1 BUSY is active-LOW (`LOW` = busy, `HIGH` = idle).
         self.busy.is_low()
     }
 
@@ -248,27 +258,46 @@ impl<'d> Uc8151dEpaper<'d> {
         self.rst.set_high();
         self.delay.delay_millis(10);
         self.rst.set_low();
-        self.delay.delay_millis(10);
-        self.rst.set_high();
         self.delay.delay_millis(15);
-        self.wait_idle(600);
+        self.rst.set_high();
+        self.delay.delay_millis(20);
+        self.wait_idle(500);
 
-        // Panel Setting (PSR, 0x00): 0x1F = OTP LUT, B/W mode (KW/R=1), UD=1, SHL=1,
-        // booster ON, soft-reset inactive.
+        // V1.2 / missing-panel detection:
+        // - V1.1 (JD79656, active-LOW BUSY) settles BUSY=HIGH once reset completes.
+        // - V1.2 (SSD1680, active-HIGH BUSY) or an absent panel (with Pull::Down) stays BUSY=LOW.
+        // Fail closed cleanly and de-energize panel control lines + Vext if BUSY never went HIGH.
+        if self.is_hw_busy() {
+            self.panel_present = false;
+            self.cs.set_low();
+            self.dc.set_low();
+            self.rst.set_low();
+            self.vext.set_high();
+            return;
+        }
+        self.panel_present = true;
+
+        // Panel Setting (PSR, 0x00): 0xDF = RES[1:0]=11 (use TRES 0x61 resolution), REG_EN=0
+        // (OTP LUT), KW/R=1 (B/W mode), UD=1, SHL=1, SHD_N=1 (booster ON), RST_N=1.
         self.send_cmd(0x00);
-        self.send_data(&[0x1F]);
+        self.send_data(&[0xDF]);
 
         // Resolution Setting (TRES, 0x61): 128 source lines × 250 gate lines.
         self.send_cmd(0x61);
         self.send_data(&[128, 0x00, 250]);
 
-        // VCOM and Data Interval Setting (CDI, 0x50): 0x97 = white border, normal B/W polarity
-        // (1 = white, 0 = black), 10 hsync interval.
+        // Power ON (PON, 0x04) briefly so JD79656 latches CDI (0x50), which is ignored prior to PON.
+        self.send_cmd(0x04);
+        self.wait_idle(600);
+
+        // VCOM and Data Interval Setting (CDI, 0x50) AFTER PON: 0x97 = white border, normal B/W
+        // polarity (1 = white, 0 = black), 10 hsync interval.
         self.send_cmd(0x50);
         self.send_data(&[0x97]);
 
-        // Power ON (PON, 0x04): bring up charge pump & booster rails; wait for BUSY HIGH.
-        self.send_cmd(0x04);
+        // Power OFF (POF, 0x02): de-energize the HV charge pump immediately after init so the panel
+        // never sits idle with HV bias applied. Every subsequent refresh uses Auto Sequence `0x17 0xA5`.
+        self.send_cmd(0x02);
         self.wait_idle(600);
     }
 
@@ -372,7 +401,7 @@ impl<'d> Uc8151dEpaper<'d> {
         h
     }
 
-    /// Stream logical landscape `250×122` framebuffer into UC8151D native `128×250` RAM
+    /// Stream logical landscape `250×122` framebuffer into JD79656 native `128×250` RAM
     /// (`py = lx`, `px = (HEIGHT - 1) - ly`, padding source bits `122..128` to white).
     fn write_ram(&mut self, cmd: u8, invert: bool) {
         self.send_cmd(cmd);
@@ -406,9 +435,10 @@ impl<'d> Uc8151dEpaper<'d> {
     }
 
     fn flush_panel(&mut self) -> bool {
-        // Non-blocking: if UC8151D is still running its autonomous hardware refresh (`BUSY=LOW`),
-        // return immediately so SX1262 LoRa RX is never starved during e-paper updates.
-        if self.is_hw_busy() {
+        // Non-blocking & fail-closed: if no V1.1 JD79656 panel was detected, or the controller is
+        // still executing its autonomous hardware sequence (`BUSY=LOW`), return immediately so
+        // SX1262 LoRa RX is never starved during e-paper updates.
+        if !self.panel_present || self.is_hw_busy() {
             return false;
         }
         let t0 = Instant::now();
@@ -416,17 +446,20 @@ impl<'d> Uc8151dEpaper<'d> {
         // OTP full-refresh LUT drives every pixel cleanly with crisp contrast.
         self.write_ram(0x10, true);
         self.write_ram(0x13, false);
-        // Display Refresh (DRF, 0x12): runs asynchronously in UC8151D while BUSY is LOW.
-        self.send_cmd(0x12);
+        // Auto Sequence (AUTO, 0x17 0xA5): autonomously executes PON (power-on + temperature
+        // sensor re-sample) -> DRF (display refresh) -> POF (HV booster power-off) while BUSY
+        // stays LOW, leaving the high-voltage supply powered OFF once BUSY returns HIGH.
+        self.send_cmd(0x17);
+        self.send_data(&[0xA5]);
         self.last_refresh_ms = t0.elapsed().as_millis() as u32;
         self.refresh_count = self.refresh_count.saturating_add(1);
         true
     }
 }
 
-impl DisplaySink for Uc8151dEpaper<'_> {
+impl DisplaySink for Jd79656Epaper<'_> {
     fn render_boot_splash(&mut self) -> SplashOutcome {
-        if self.is_hw_busy() {
+        if !self.panel_present || self.is_hw_busy() {
             return SplashOutcome::Busy;
         }
         self.load_brand_splash_fb();
@@ -730,7 +763,7 @@ impl DisplaySink for Uc8151dEpaper<'_> {
             4,
             HEIGHT.saturating_sub(9),
             1,
-            "PRG:PAGE  HOLD:BEACON  UC8151D 250X122",
+            "PRG:PAGE  HOLD:BEACON  JD79656 250X122",
             bg_w,
             fg_w,
         );
@@ -750,7 +783,7 @@ impl DisplaySink for Uc8151dEpaper<'_> {
     }
 
     fn visible_pair_sas(&mut self) -> Option<Option<u32>> {
-        Some(if self.is_hw_busy() {
+        Some(if !self.panel_present || self.is_hw_busy() {
             None
         } else {
             self.last_pair_sas
@@ -758,10 +791,11 @@ impl DisplaySink for Uc8151dEpaper<'_> {
     }
 
     fn dump_diagnostics(&mut self, include_fb: bool, emit: &mut dyn FnMut(&str)) {
-        let mut line = LineBuf::<144>::new();
+        let mut line = LineBuf::<160>::new();
         let _ = writeln!(
             line,
-            "[KESTREL EPD_STAT] driver=UC8151D width={} height={} hash=0x{:08x} refreshes={} last_ms={} spi_err={} busy={}",
+            "[KESTREL EPD_STAT] driver=JD79656 present={} width={} height={} hash=0x{:08x} refreshes={} last_ms={} spi_err={} busy={}",
+            self.panel_present,
             WIDTH,
             HEIGHT,
             self.last_hash,

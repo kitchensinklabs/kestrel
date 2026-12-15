@@ -17,7 +17,7 @@
 //!   via DIO2, 1.3" SH1107 128x64 OLED on I2C0 `SDA=5, SCL=6` @ `0x3C`, user button `GPIO38`)
 //! - `--features heltec-paper`: **Heltec Wireless Paper v1.1** (UART0 CP2102 `TX=43, RX=44`,
 //!   `Vext=45` active-LOW, SPI2 SX1262 `SCK=9, MOSI=10, MISO=11, CS=8, RST=12, BUSY=13, DIO1=14`,
-//!   SPI3 `LCMEN2R13EFC1`/UC8151D 250×122 E-Paper `SCK=3, MOSI=2, CS=4, DC=5, RST=6, BUSY=7`,
+//!   SPI3 `LCMEN2R13EFC1`/JD79656 250×122 E-Paper `SCK=3, MOSI=2, CS=4, DC=5, RST=6, BUSY=7`,
 //!   LED `GPIO18`, PRG button `GPIO0`)
 
 #![no_std]
@@ -185,38 +185,87 @@ impl SerialConsole for UsbJtagConsole<'_> {
 }
 
 #[cfg(feature = "heltec-paper")]
-struct Uart0Console<'d> {
-    uart: Uart<'d, Blocking>,
+struct UartTxRing<const N: usize> {
+    buf: [u8; N],
+    head: usize,
+    len: usize,
 }
 
 #[cfg(feature = "heltec-paper")]
-impl SerialConsole for Uart0Console<'_> {
-    fn write_str(&mut self, s: &str) {
-        let mut rem = s.as_bytes();
-        let mut retries = 0u32;
-        while !rem.is_empty() && retries < 256 {
-            match self.uart.write(rem) {
-                Ok(n) if n > 0 => {
-                    rem = &rem[n..];
-                    retries = 0;
-                }
-                _ => {
-                    retries += 1;
-                    let _ = self.uart.flush();
-                }
+impl<const N: usize> UartTxRing<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    fn push_bytes(&mut self, data: &[u8]) {
+        for &b in data {
+            if self.len == N {
+                // Drop oldest byte rather than ever stalling the 2 ms radio loop.
+                self.head = (self.head + 1) % N;
+                self.len -= 1;
+            }
+            let tail = (self.head + self.len) % N;
+            if let Some(dst) = self.buf.get_mut(tail) {
+                *dst = b;
+                self.len += 1;
             }
         }
-        let _ = self.uart.flush();
+    }
+
+    fn pop_chunk(&mut self, out: &mut [u8]) -> usize {
+        let mut n = 0usize;
+        while n < out.len() && self.len > 0 {
+            if let (Some(&b), Some(dst)) = (self.buf.get(self.head), out.get_mut(n)) {
+                *dst = b;
+                self.head = (self.head + 1) % N;
+                self.len -= 1;
+                n += 1;
+            } else {
+                break;
+            }
+        }
+        n
+    }
+}
+
+#[cfg(feature = "heltec-paper")]
+static UART0_TX_RING: embassy_sync::blocking_mutex::Mutex<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    RefCell<UartTxRing<4096>>,
+> = embassy_sync::blocking_mutex::Mutex::new(RefCell::new(UartTxRing::new()));
+
+#[cfg(feature = "heltec-paper")]
+static UART0_TX_SIG: embassy_sync::signal::Signal<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    (),
+> = embassy_sync::signal::Signal::new();
+
+#[cfg(feature = "heltec-paper")]
+static UART0_RX_CH: embassy_sync::channel::Channel<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    u8,
+    512,
+> = embassy_sync::channel::Channel::new();
+
+#[cfg(feature = "heltec-paper")]
+struct Uart0Console;
+
+#[cfg(feature = "heltec-paper")]
+impl SerialConsole for Uart0Console {
+    fn write_str(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        UART0_TX_RING.lock(|ring| ring.borrow_mut().push_bytes(s.as_bytes()));
+        UART0_TX_SIG.signal(());
     }
 
     fn try_read_byte(&mut self) -> Option<u8> {
-        if self.uart.read_ready() {
-            let mut b = [0u8; 1];
-            if self.uart.read_buffered(&mut b).ok() == Some(1) {
-                return Some(b[0]);
-            }
-        }
-        None
+        UART0_RX_CH.try_receive().ok()
     }
 }
 
@@ -644,12 +693,15 @@ async fn kestrel_main(hw: BoardPeripherals) {
         usb: UsbSerialJtag::new(hw.usb_device),
     };
     #[cfg(feature = "heltec-paper")]
-    let mut console = Uart0Console {
-        uart: Uart::new(hw.uart0, UartConfig::default().with_baudrate(115_200))
+    let (mut uart0_rx, mut uart0_tx) =
+        Uart::new(hw.uart0, UartConfig::default().with_baudrate(115_200))
             .expect("UART0 init")
             .with_tx(hw.gpio43)
-            .with_rx(hw.gpio44),
-    };
+            .with_rx(hw.gpio44)
+            .into_async()
+            .split();
+    #[cfg(feature = "heltec-paper")]
+    let mut console = Uart0Console;
 
     delay.delay_millis(250);
 
@@ -1739,7 +1791,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
     {
         use kestrel_bench_app::UiTheme;
         console.write_str(
-            "\r\n[KESTREL] Starting Heltec Wireless Paper v1.1 (ESP32-S3 + SX1262 + UC8151D 250x122)...\r\n",
+            "\r\n[KESTREL] Starting Heltec Wireless Paper v1.1 (ESP32-S3 + SX1262 + JD79656 250x122)...\r\n",
         );
 
         let prg_btn = Input::new(hw.gpio0, InputConfig::default().with_pull(Pull::Up));
@@ -1747,9 +1799,14 @@ async fn kestrel_main(hw: BoardPeripherals) {
             pin: Output::new(hw.gpio18, Level::Low, OutputConfig::default()),
         };
 
-        // Dedicated SPI3 for LCMEN2R13EFC1 (UC8151D) 2.13" E-Paper (Vext=GPIO45 active-LOW).
-        // BUSY (GPIO7) is active-LOW on UC8151D; `Pull::Down` ensures a disconnected panel fails
-        // closed (permanently busy -> pairing visibility gate blocks blind approval).
+        // Power Vext (GPIO45 active-LOW) ON and let the rail stabilize BEFORE configuring SPI3
+        // and panel GPIO outputs so no HIGH signal back-powers the unpowered panel through ESD diodes.
+        let vext = Output::new(hw.gpio45, Level::Low, OutputConfig::default());
+        delay.delay_millis(100);
+
+        // Dedicated SPI3 for LCMEN2R13EFC1 (Fitipower JD79656) 2.13" E-Paper.
+        // BUSY (GPIO7) is active-LOW on V1.1 JD79656 (`HIGH` = idle); `Pull::Down` ensures a
+        // V1.2 (SSD1680 active-HIGH BUSY) or disconnected panel fails closed cleanly.
         let epd_spi = Spi::new(
             hw.spi3,
             SpiConfig::default()
@@ -1763,9 +1820,15 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let epd_dc = Output::new(hw.gpio5, Level::Low, OutputConfig::default());
         let epd_rst = Output::new(hw.gpio6, Level::High, OutputConfig::default());
         let epd_busy = Input::new(hw.gpio7, InputConfig::default().with_pull(Pull::Down));
-        let vext = Output::new(hw.gpio45, Level::High, OutputConfig::default());
         let epd =
-            epd213::Uc8151dEpaper::init(epd_spi, epd_cs, epd_dc, epd_rst, epd_busy, vext, delay);
+            epd213::Jd79656Epaper::init(epd_spi, epd_cs, epd_dc, epd_rst, epd_busy, vext, delay);
+        if epd.is_panel_present() {
+            console.write_str("[KESTREL EPD] panel=JD79656_V1_1 detected=true auto_pof=0x17A5\r\n");
+        } else {
+            console.write_str(
+                "[KESTREL EPD] panel=missing_or_v12_unsupported detected=false vext=off (fail-closed)\r\n",
+            );
+        }
 
         // Dedicated SPI2 for SX1262 (SCK=9, MOSI=10, MISO=11, NSS=8, RST=12, BUSY=13, DIO1=14).
         let spi = RefCell::new(
@@ -1833,9 +1896,51 @@ async fn kestrel_main(hw: BoardPeripherals) {
             BleConnector::new(hw.bt, Default::default()).expect("BLE connector init");
 
         let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info);
+        let uart_tx_fut = async move {
+            let mut chunk = [0u8; 64];
+            loop {
+                let n = UART0_TX_RING.lock(|r| r.borrow_mut().pop_chunk(&mut chunk));
+                if n > 0 {
+                    let mut off = 0usize;
+                    while off < n {
+                        match uart0_tx.write_async(&chunk[off..n]).await {
+                            Ok(w) if w > 0 => off += w,
+                            _ => break,
+                        }
+                    }
+                } else {
+                    UART0_TX_SIG.wait().await;
+                }
+            }
+        };
+        let uart_rx_fut = async move {
+            let mut rx_buf = [0u8; 64];
+            loop {
+                match uart0_rx.read_async(&mut rx_buf).await {
+                    Ok(n) if n > 0 => {
+                        for &b in &rx_buf[..n] {
+                            let _ = UART0_RX_CH.try_send(b);
+                        }
+                    }
+                    _ => {
+                        Timer::after(Duration::from_millis(5)).await;
+                    }
+                }
+            }
+        };
         let app_fut = async {
+            const MIN_APPROVE_HOLD_MS: u64 = 400;
+            const MAX_APPROVE_HOLD_MS: u64 = 3_000;
+            const MIN_IDLE_HIGH_ARM_MS: u64 = 100;
+            const MIN_PAIRING_SETTLE_REJECT_MS: u64 = 250;
+
             let mut ble_tx_buf = [0u8; LORA_MAX_FRAME_LEN];
+            let mut btn_high_since: Option<Instant> = None;
+            let mut btn_armed = false;
             let mut btn_down_since: Option<Instant> = None;
+            let mut btn_pressed_during_pairing = false;
+            let mut btn_dtr_warned = false;
+            let mut pairing_started_at: Option<Instant> = None;
             let mut page: u8 = 0;
             loop {
                 while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
@@ -1868,33 +1973,83 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
 
-                // Heltec Wireless Paper PRG button (GPIO0 active-low): 5s fault wipe (`KA-56`),
-                // pairing approval (`KA-30`), long press (>= 600 ms) transmits a signed beacon,
-                // short press cycles e-paper pages.
+                let pairing_active = app.has_pending_companion_pairing();
+                if pairing_active {
+                    if pairing_started_at.is_none() {
+                        pairing_started_at = Some(Instant::now());
+                    }
+                } else {
+                    pairing_started_at = None;
+                }
+
+                // Heltec Wireless Paper PRG button (GPIO0 active-low) with CP2102 DTR/GPIO0 guard:
+                // CP2102 auto-program circuits pull GPIO0 LOW on DTR-only serial attachment.
+                // Guard: require GPIO0 cleanly HIGH >= 100 ms before arming a fresh falling edge;
+                // pairing approval requires a fresh edge AFTER pairing began AND a human hold
+                // release within 400..=3000 ms (a stuck-LOW DTR line > 3 s is ignored, never
+                // approving pairing). 5 s hold in fault mode still triggers KA-56 recovery.
                 if prg_btn.is_low() {
+                    btn_high_since = None;
                     if btn_down_since.is_none() {
                         btn_down_since = Some(Instant::now());
+                        btn_pressed_during_pairing = btn_armed && pairing_active;
+                        btn_dtr_warned = false;
+                    } else if !btn_dtr_warned
+                        && !app.is_fault_mode()
+                        && btn_down_since
+                            .is_some_and(|t0| t0.elapsed().as_millis() > MAX_APPROVE_HOLD_MS + 500)
+                    {
+                        btn_dtr_warned = true;
+                        UART0_TX_RING.lock(|r| {
+                            r.borrow_mut()
+                                .push_bytes(b"[KESTREL BTN] gpio0_held_low_dtr_guard ignored\r\n");
+                        });
+                        UART0_TX_SIG.signal(());
                     }
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
-                    if held >= 5_000 && app.is_fault_mode() {
+                    let was_armed = btn_armed;
+                    let was_pairing_edge = btn_pressed_during_pairing;
+                    btn_pressed_during_pairing = false;
+                    btn_dtr_warned = false;
+                    btn_armed = false;
+                    btn_high_since = Some(Instant::now());
+
+                    if was_armed && held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
-                    } else if held >= 400 && app.has_pending_companion_pairing() {
-                        // KA-30: Deliberate hold (>= 400 ms) approves pairing; short tap rejects.
-                        let _ = app.confirm_companion_pairing(false);
-                    } else if held >= 35 && app.has_pending_companion_pairing() {
-                        let _ = app.reject_companion_pairing();
-                    } else if held >= 600 {
-                        app.trigger_beacon();
-                    } else if held >= 35 {
-                        page = (page + 1) % 5;
-                        app.set_ui_page(page);
+                    } else if pairing_active {
+                        if was_pairing_edge
+                            && (MIN_APPROVE_HOLD_MS..=MAX_APPROVE_HOLD_MS).contains(&held)
+                        {
+                            // KA-30: Deliberate human hold (400..=3000 ms) approves pairing.
+                            let _ = app.confirm_companion_pairing(false);
+                        } else if was_pairing_edge
+                            && (80..MIN_APPROVE_HOLD_MS).contains(&held)
+                            && pairing_started_at.is_some_and(|p| {
+                                p.elapsed().as_millis() >= MIN_PAIRING_SETTLE_REJECT_MS
+                            })
+                        {
+                            let _ = app.reject_companion_pairing();
+                        }
+                    } else if was_armed && held <= MAX_APPROVE_HOLD_MS {
+                        if held >= 600 {
+                            app.trigger_beacon();
+                        } else if held >= 35 {
+                            page = (page + 1) % 5;
+                            app.set_ui_page(page);
+                        }
                     }
+                } else if let Some(h0) = btn_high_since {
+                    if !btn_armed && h0.elapsed().as_millis() >= MIN_IDLE_HIGH_ARM_MS {
+                        btn_armed = true;
+                    }
+                } else {
+                    btn_high_since = Some(Instant::now());
                 }
 
                 Timer::after(Duration::from_millis(2)).await;
             }
         };
-        join(ble_fut, app_fut).await;
+        join(join(ble_fut, app_fut), join(uart_tx_fut, uart_rx_fut)).await;
     }
 }
