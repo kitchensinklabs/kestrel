@@ -102,7 +102,7 @@ impl RawFlash for EspRawFlash<'_> {
 
     fn erase_sector(&mut self, offset: u32) -> Result<(), StorageError> {
         #[cfg(feature = "t5s3-pro")]
-        let _epd_guard = epd47::EpdFlashGuard::acquire();
+        let _epd_guard = epd47::EpdFlashGuard::try_acquire().ok_or(StorageError::Io)?;
         self.0
             .erase(offset, offset.saturating_add(SECTOR_SIZE as u32))
             .map_err(|_| StorageError::Io)
@@ -110,7 +110,7 @@ impl RawFlash for EspRawFlash<'_> {
 
     fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
         #[cfg(feature = "t5s3-pro")]
-        let _epd_guard = epd47::EpdFlashGuard::acquire();
+        let _epd_guard = epd47::EpdFlashGuard::try_acquire().ok_or(StorageError::Io)?;
         self.0.write(offset, data).map_err(|_| StorageError::Io)
     }
 }

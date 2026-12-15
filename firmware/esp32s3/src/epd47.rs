@@ -67,8 +67,14 @@ static EPD_PENDING_BUF: Mutex<
 const JOB_IDLE: u8 = 0;
 const JOB_PENDING: u8 = 1;
 const JOB_PAINTING: u8 = 2;
+const JOB_PREPARING: u8 = 3;
 
 static EPD_JOB_STATE: AtomicU8 = AtomicU8::new(JOB_IDLE);
+
+/// Maximum time Core 0 waits for Core 1's e-paper refresh (~1.7 s nominal) before failing closed
+/// on a KENC flash erase/write rather than hanging LoRa/BLE (`KST-09`).
+const EPD_FLASH_GUARD_TIMEOUT_MS: u64 = 4_000;
+static EPD_FLASH_GUARD_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
 
 /// Dekker atomic interlock between Core 0 SPI flash erase/write (`FlashStorage::multicore_auto_park`)
 /// and Core 1 TPS65185 ±22 V HV refresh / handoff locks.
@@ -94,12 +100,28 @@ static EPD_LAST_MS: AtomicU32 = AtomicU32::new(0);
 pub struct EpdFlashGuard;
 
 impl EpdFlashGuard {
-    pub fn acquire() -> Self {
+    /// Acquire the Dekker HV/flash interlock with a bounded timeout (`EPD_FLASH_GUARD_TIMEOUT_MS`).
+    ///
+    /// Returns `None` (and increments `flash_guard_timeouts()`) if Core 1 does not leave its
+    /// active section in time, so a stalled panel DMA transfer can never hang Core 0 radio/BLE.
+    pub fn try_acquire() -> Option<Self> {
         FLASH_PAUSE_REQ.store(true, Ordering::SeqCst);
+        let start = HalInstant::now();
         while CORE1_ACTIVE.load(Ordering::SeqCst) {
+            if start.elapsed().as_millis() >= EPD_FLASH_GUARD_TIMEOUT_MS {
+                FLASH_PAUSE_REQ.store(false, Ordering::Release);
+                EPD_FLASH_GUARD_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
             core::hint::spin_loop();
         }
-        Self
+        Some(Self)
+    }
+
+    /// Number of times `try_acquire()` timed out waiting for Core 1 to go idle.
+    #[must_use]
+    pub fn timeouts() -> u32 {
+        EPD_FLASH_GUARD_TIMEOUTS.load(Ordering::Relaxed)
     }
 }
 
@@ -616,7 +638,17 @@ impl Ed047Epaper {
         if !self.core1_running {
             return false;
         }
+        // Structural CAS handoff: claim IDLE -> PREPARING atomically so a future caller that skips
+        // `is_refreshing()` can NEVER race Core 1's trailing `JOB_IDLE` store and drop a frame
+        // while `visible_pair_sas()` reports it visible.
+        if EPD_JOB_STATE
+            .compare_exchange(JOB_IDLE, JOB_PREPARING, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
         let Some(back) = EPD_IDLE_BUF.lock(|cell| cell.borrow_mut().take()) else {
+            EPD_JOB_STATE.store(JOB_IDLE, Ordering::Release);
             return false;
         };
         // Copy outside any mutex (~30 µs on 240 MHz ESP32-S3); `back` is uniquely owned here.
@@ -958,6 +990,15 @@ impl DisplaySink for Ed047Epaper {
                     if s.geotz.has_coords { "SET" } else { "NONE" }
                 );
                 self.draw_text(10, 134, 1, r4.as_str(), fg_w, bg_w);
+                let mut r5 = LineBuf::<48>::new();
+                let _ = write!(
+                    r5,
+                    "EPD C1: REF:{} {}ms FG_TO:{}",
+                    EPD_REFRESHES.load(Ordering::Relaxed),
+                    EPD_LAST_MS.load(Ordering::Relaxed),
+                    EpdFlashGuard::timeouts()
+                );
+                self.draw_text(10, 154, 1, r5.as_str(), fg_w, bg_w);
             }
             _ => {
                 // Page 0: Two-Column High-Contrast 4.7" Dashboard
@@ -1205,9 +1246,9 @@ impl DisplaySink for Ed047Epaper {
 
 impl Drop for Ed047Epaper {
     fn drop(&mut self) {
-        // Hardware safety (KST-09): ensure Core 1 has discharged TPS65185 HV rails and left its
-        // active section before `_core1_guard` parks Core 1.
-        let _guard = EpdFlashGuard::acquire();
+        // Hardware safety (KST-09): wait up to the bounded timeout for Core 1 to discharge TPS65185
+        // HV rails and leave its active section before `_core1_guard` parks Core 1.
+        let _guard = EpdFlashGuard::try_acquire();
         self._core1_guard.take();
     }
 }

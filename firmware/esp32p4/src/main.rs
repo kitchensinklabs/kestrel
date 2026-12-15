@@ -712,16 +712,24 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                             match action {
                                 display::TouchAction::Beacon => {
                                     if app_ref.has_pending_companion_pairing() {
-                                        let _ = app_ref.reject_companion_pairing();
+                                        if app_ref.pairing_sas_armed_on_press().is_some() {
+                                            let _ = app_ref.reject_companion_pairing();
+                                        }
                                     } else {
                                         app_ref.trigger_beacon();
                                     }
                                 }
                                 display::TouchAction::ActionButton => {
-                                    app_ref.trigger_action_button(
-                                        "P4 AMOLED touch ping!",
-                                        "P4 Noise_IK DM ping!",
-                                    );
+                                    if app_ref.has_pending_companion_pairing() {
+                                        let armed = app_ref.pairing_sas_armed_on_press();
+                                        let _ = app_ref
+                                            .confirm_companion_pairing_if_armed(armed, false);
+                                    } else {
+                                        app_ref.trigger_action_button(
+                                            "P4 AMOLED touch ping!",
+                                            "P4 Noise_IK DM ping!",
+                                        );
+                                    }
                                 }
                                 display::TouchAction::SelectPage(page) => {
                                     if kb_open {

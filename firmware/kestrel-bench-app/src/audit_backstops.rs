@@ -665,8 +665,11 @@ fn ab10_press_started_before_sas_visible_refused_on_release() {
     }
     impl DisplaySink for AsyncEpaperDisplay {
         fn render(&mut self, state: &DisplayState) -> bool {
-            self.last_sas
-                .set(if state.pending_pairing { state.pair_sas } else { None });
+            self.last_sas.set(if state.pending_pairing {
+                state.pair_sas
+            } else {
+                None
+            });
             true
         }
         fn is_refreshing(&mut self) -> bool {
@@ -794,6 +797,9 @@ fn ab10_press_started_before_sas_visible_refused_on_release() {
     hsh.now.set(100);
     headless.poll();
     let h_arm = headless.pairing_sas_armed_on_press();
-    assert!(h_arm.is_some(), "headless board must arm on pending pairing");
+    assert!(
+        h_arm.is_some(),
+        "headless board must arm on pending pairing"
+    );
     assert!(headless.confirm_companion_pairing_if_armed(h_arm, false));
 }
