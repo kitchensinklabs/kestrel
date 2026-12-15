@@ -797,31 +797,65 @@ pub const ROUTE_TTL_MS: u64 = 30 * 60 * 1000;
 /// RFC-0004 §2.3 maximum consecutive directed failures before clearing route & flooding.
 pub const ROUTE_MAX_FAILURES: u8 = 2;
 
+const NH_FLAG_USED: u8 = 1 << 0;
+const NH_FLAG_CONFIRMED: u8 = 1 << 1;
+
+#[inline]
+fn next_hop_now_sec(now_ms: u64) -> u32 {
+    u32::try_from(now_ms / 1_000)
+        .unwrap_or(u32::MAX - 1)
+        .saturating_add(1)
+}
+
 #[derive(Clone, Copy)]
 struct NextHopEntry {
-    used: bool,
-    ack_unreliable: bool,
-    dest_id: [u8; 8],
-    next_hop: u16,
     learned_ms: u64,
+    dest_id: [u8; 8],
+    /// Non-zero `(now_ms / 1_000) + 1` timestamp when a re-ACK marked this route unreliable for
+    /// directed ACKs / best-effort traffic; expires after `ttl_ms` even if `record_success`
+    /// refreshes `learned_ms`.
+    ack_unreliable_sec: u32,
+    next_hop: u16,
+    flags: u8,
     failures: u8,
 }
 
 impl NextHopEntry {
     const fn empty() -> Self {
         Self {
-            used: false,
-            ack_unreliable: false,
-            dest_id: [0u8; 8],
-            next_hop: 0,
             learned_ms: 0,
+            dest_id: [0u8; 8],
+            ack_unreliable_sec: 0,
+            next_hop: 0,
+            flags: 0,
             failures: 0,
         }
     }
+
+    #[inline]
+    const fn is_used(&self) -> bool {
+        (self.flags & NH_FLAG_USED) != 0
+    }
+
+    #[inline]
+    const fn is_confirmed(&self) -> bool {
+        (self.flags & NH_FLAG_CONFIRMED) != 0
+    }
+
+    #[inline]
+    fn is_ack_unreliable(&self, now_ms: u64, ttl_ms: u64) -> bool {
+        if self.ack_unreliable_sec == 0 {
+            return false;
+        }
+        let ttl_secs = u32::try_from((ttl_ms / 1_000).max(1)).unwrap_or(u32::MAX);
+        let now_sec = next_hop_now_sec(now_ms);
+        now_sec.saturating_sub(self.ack_unreliable_sec) < ttl_secs
+    }
 }
 
-/// RFC-0004 §2.3 authenticated `NextHopTable` learned strictly from verified `ACK_RECEIPT`s
-/// or authenticated 1-hop `LINK_CONTROL` probes — never from unverified headers or broadcasts.
+/// RFC-0004 §2.3 authenticated `NextHopTable` learned strictly from verified `ACK_RECEIPT`s,
+/// authenticated 1-hop `LINK_CONTROL` probes, or (unconfirmed) verified `DM_DATA` frames —
+/// never from unverified headers or broadcasts.
 #[derive(Clone)]
 pub struct NextHopTable<const CAP: usize> {
     entries: [NextHopEntry; CAP],
@@ -838,29 +872,49 @@ impl<const CAP: usize> NextHopTable<CAP> {
         }
     }
 
-    /// Learn or refresh an authenticated next-hop 16-bit relay handle for `dest_id`.
-    /// Ignores `relay_handle == 0` (0-hop direct delivery).
+    /// Learn or refresh a confirmed authenticated next-hop 16-bit relay handle for `dest_id`
+    /// (from verified `ACK_RECEIPT` or 1-hop `LINK_CONTROL`). Ignores `relay_handle == 0`.
     pub fn learn(&mut self, dest_id: [u8; 8], relay_handle: u16, now_ms: u64) {
+        self.learn_with_confirmation(dest_id, relay_handle, now_ms, true);
+    }
+
+    /// Learn an unconfirmed reverse next-hop handle from a verified inbound `DM_DATA`.
+    /// Usable for directed ACKs and reliable (`want_ack`) DMs (which self-evict after 2 failures),
+    /// while best-effort (`want_ack = false`) DMs continue to flood until a verified ACK confirms
+    /// the forward path via [`Self::record_success`].
+    pub fn learn_unconfirmed(&mut self, dest_id: [u8; 8], relay_handle: u16, now_ms: u64) {
+        self.learn_with_confirmation(dest_id, relay_handle, now_ms, false);
+    }
+
+    fn learn_with_confirmation(
+        &mut self,
+        dest_id: [u8; 8],
+        relay_handle: u16,
+        now_ms: u64,
+        confirmed: bool,
+    ) {
         if relay_handle == 0 || CAP == 0 {
             return;
         }
+        let flags = NH_FLAG_USED | if confirmed { NH_FLAG_CONFIRMED } else { 0 };
         for slot in &mut self.entries {
-            if slot.used && slot.dest_id == dest_id {
+            if slot.is_used() && slot.dest_id == dest_id {
                 slot.next_hop = relay_handle;
                 slot.learned_ms = now_ms;
                 slot.failures = 0;
-                slot.ack_unreliable = false;
+                slot.ack_unreliable_sec = 0;
+                slot.flags = flags;
                 return;
             }
         }
         for slot in &mut self.entries {
-            if !slot.used {
+            if !slot.is_used() {
                 *slot = NextHopEntry {
-                    used: true,
-                    ack_unreliable: false,
-                    dest_id,
-                    next_hop: relay_handle,
                     learned_ms: now_ms,
+                    dest_id,
+                    ack_unreliable_sec: 0,
+                    next_hop: relay_handle,
+                    flags,
                     failures: 0,
                 };
                 return;
@@ -877,21 +931,21 @@ impl<const CAP: usize> NextHopTable<CAP> {
         }
         if let Some(slot) = self.entries.get_mut(oldest_idx) {
             *slot = NextHopEntry {
-                used: true,
-                ack_unreliable: false,
-                dest_id,
-                next_hop: relay_handle,
                 learned_ms: now_ms,
+                dest_id,
+                ack_unreliable_sec: 0,
+                next_hop: relay_handle,
+                flags,
                 failures: 0,
             };
         }
     }
 
-    /// Look up a fresh, healthy next-hop handle for `dest_id`.
+    /// Look up a fresh, healthy next-hop handle for reliable (`want_ack = true`) traffic to `dest_id`.
     #[must_use]
     pub fn lookup(&self, dest_id: [u8; 8], now_ms: u64) -> Option<u16> {
         for slot in &self.entries {
-            if slot.used && slot.dest_id == dest_id {
+            if slot.is_used() && slot.dest_id == dest_id {
                 if slot.failures >= ROUTE_MAX_FAILURES {
                     return None;
                 }
@@ -904,14 +958,17 @@ impl<const CAP: usize> NextHopTable<CAP> {
         None
     }
 
-    /// Look up a fresh next-hop handle for directing an outbound `ACK_RECEIPT` to `dest_id`.
-    /// Returns `None` when the route has been marked `ack_unreliable` by a prior re-ACK (even if
-    /// forward DMs still succeed on this entry via `record_success`).
+    /// Look up a fresh, confirmed, ACK-reliable next-hop handle for best-effort (`want_ack = false`)
+    /// DMs to `dest_id`. Unconfirmed DM-learned routes and `ack_unreliable` routes return `None` so
+    /// best-effort replies flood rather than blackholing on an unconfirmed asymmetric/Sybil hop.
     #[must_use]
-    pub fn lookup_for_ack(&self, dest_id: [u8; 8], now_ms: u64) -> Option<u16> {
+    pub fn lookup_best_effort(&self, dest_id: [u8; 8], now_ms: u64) -> Option<u16> {
         for slot in &self.entries {
-            if slot.used && slot.dest_id == dest_id {
-                if slot.ack_unreliable || slot.failures >= ROUTE_MAX_FAILURES {
+            if slot.is_used() && slot.dest_id == dest_id {
+                if !slot.is_confirmed()
+                    || slot.is_ack_unreliable(now_ms, self.ttl_ms)
+                    || slot.failures >= ROUTE_MAX_FAILURES
+                {
                     return None;
                 }
                 if now_ms.saturating_sub(slot.learned_ms) >= self.ttl_ms {
@@ -923,26 +980,48 @@ impl<const CAP: usize> NextHopTable<CAP> {
         None
     }
 
-    /// Mark the cached route to `dest_id` unreliable for directed `ACK_RECEIPT`s without evicting
-    /// the forward route (so replays cannot reopen empty-table poisoning races, and a grey-hole
-    /// that forwards DMs while dropping ACKs costs at most one directed ACK per route lifetime).
-    pub fn mark_ack_unreliable(&mut self, dest_id: [u8; 8]) {
+    /// Look up a fresh next-hop handle for directing an outbound `ACK_RECEIPT` to `dest_id`.
+    /// Returns `None` while the route is marked `ack_unreliable` (bounded by `ttl_ms`, preserved
+    /// across forward `record_success`).
+    #[must_use]
+    pub fn lookup_for_ack(&self, dest_id: [u8; 8], now_ms: u64) -> Option<u16> {
+        for slot in &self.entries {
+            if slot.is_used() && slot.dest_id == dest_id {
+                if slot.is_ack_unreliable(now_ms, self.ttl_ms)
+                    || slot.failures >= ROUTE_MAX_FAILURES
+                {
+                    return None;
+                }
+                if now_ms.saturating_sub(slot.learned_ms) >= self.ttl_ms {
+                    return None;
+                }
+                return Some(slot.next_hop);
+            }
+        }
+        None
+    }
+
+    /// Mark the cached route to `dest_id` unreliable for directed `ACK_RECEIPT`s (and best-effort
+    /// DMs) for one `ttl_ms` window without evicting the forward route.
+    pub fn mark_ack_unreliable(&mut self, dest_id: [u8; 8], now_ms: u64) {
+        let now_sec = next_hop_now_sec(now_ms);
         for slot in &mut self.entries {
-            if slot.used && slot.dest_id == dest_id {
-                slot.ack_unreliable = true;
+            if slot.is_used() && slot.dest_id == dest_id {
+                slot.ack_unreliable_sec = now_sec;
                 return;
             }
         }
     }
 
-    /// Reset consecutive failure count and refresh TTL for `dest_id` after a verified ACK (`KC-04`).
-    /// Intentionally preserves `ack_unreliable` so a grey-hole forwarding DMs while dropping ACKs
-    /// can never re-enable directed ACKs via forward `record_success`.
+    /// Reset consecutive failure count, confirm the forward route, and refresh TTL for `dest_id`
+    /// after a verified ACK (`KC-04`). Intentionally preserves `ack_unreliable_sec` so a grey-hole
+    /// forwarding DMs while dropping ACKs can never re-enable directed ACKs before its TTL expires.
     pub fn record_success(&mut self, dest_id: [u8; 8], now_ms: u64) {
         for slot in &mut self.entries {
-            if slot.used && slot.dest_id == dest_id {
+            if slot.is_used() && slot.dest_id == dest_id {
                 slot.failures = 0;
                 slot.learned_ms = now_ms;
+                slot.flags |= NH_FLAG_CONFIRMED;
                 return;
             }
         }
@@ -953,7 +1032,7 @@ impl<const CAP: usize> NextHopTable<CAP> {
     /// (signaling the caller to emit retry #3 as a managed flood with `TRANSIT_FALLBACK_FLOOD`).
     pub fn record_failure(&mut self, dest_id: [u8; 8]) -> bool {
         for slot in &mut self.entries {
-            if slot.used && slot.dest_id == dest_id {
+            if slot.is_used() && slot.dest_id == dest_id {
                 slot.failures = slot.failures.saturating_add(1);
                 if slot.failures >= ROUTE_MAX_FAILURES {
                     *slot = NextHopEntry::empty();
@@ -968,20 +1047,22 @@ impl<const CAP: usize> NextHopTable<CAP> {
     /// Clear any cached route for `dest_id`.
     pub fn clear(&mut self, dest_id: [u8; 8]) {
         for slot in &mut self.entries {
-            if slot.used && slot.dest_id == dest_id {
+            if slot.is_used() && slot.dest_id == dest_id {
                 *slot = NextHopEntry::empty();
                 return;
             }
         }
     }
 
-    /// Look up a fresh, healthy next-hop handle by 32-bit `dst_tag` (`KA-05`).
-    /// Returns `Some(next_hop)` only when a unique fresh entry matches `dst_tag`.
+    /// Look up a fresh, confirmed, healthy next-hop handle by 32-bit `dst_tag` (`KA-05`).
+    /// Returns `Some(next_hop)` only when a unique fresh confirmed entry matches `dst_tag`.
     #[must_use]
     pub fn lookup_by_tag(&self, dst_tag: [u8; 4], now_ms: u64) -> Option<u16> {
         let mut found: Option<u16> = None;
         for slot in &self.entries {
-            if slot.used
+            if slot.is_used()
+                && slot.is_confirmed()
+                && !slot.is_ack_unreliable(now_ms, self.ttl_ms)
                 && slot.failures < ROUTE_MAX_FAILURES
                 && now_ms.saturating_sub(slot.learned_ms) < self.ttl_ms
                 && slot.dest_id[0..4] == dst_tag
@@ -1001,7 +1082,7 @@ impl<const CAP: usize> NextHopTable<CAP> {
         self.entries
             .iter()
             .filter(|s| {
-                s.used
+                s.is_used()
                     && s.failures < ROUTE_MAX_FAILURES
                     && now_ms.saturating_sub(s.learned_ms) < self.ttl_ms
             })
@@ -1642,22 +1723,45 @@ mod tests {
         assert_eq!(nh.lookup(dest, 2_000), Some(0x1234));
         assert!(nh.record_failure(dest));
         assert_eq!(nh.lookup(dest, 2_000), None);
-        // TTL expiration
+        // TTL expiration (both lookup and lookup_for_ack)
         nh.learn(dest, 0x5678, 10_000);
         assert_eq!(nh.lookup(dest, 10_000 + ROUTE_TTL_MS - 1), Some(0x5678));
         assert_eq!(nh.lookup(dest, 10_000 + ROUTE_TTL_MS), None);
-        // ack_unreliable disables directed ACKs without evicting forward route, survives
-        // record_success, and clears only on a fresh learn() after expiry/eviction.
-        nh.learn(dest, 0x2222, 20_000);
-        assert_eq!(nh.lookup_for_ack(dest, 20_500), Some(0x2222));
-        nh.mark_ack_unreliable(dest);
+        assert_eq!(
+            nh.lookup_for_ack(dest, 10_000 + ROUTE_TTL_MS - 1),
+            Some(0x5678)
+        );
+        assert_eq!(nh.lookup_for_ack(dest, 10_000 + ROUTE_TTL_MS), None);
+        // Unconfirmed DM-learned route works for want_ack lookup and lookup_for_ack,
+        // but NOT for best-effort traffic or opaque tag forwarding until record_success confirms it.
+        nh.learn_unconfirmed(dest, 0x2222, 20_000);
         assert_eq!(nh.lookup(dest, 20_500), Some(0x2222));
-        assert_eq!(nh.lookup_for_ack(dest, 20_500), None);
-        nh.record_success(dest, 21_000);
+        assert_eq!(nh.lookup_for_ack(dest, 20_500), Some(0x2222));
+        assert_eq!(nh.lookup_best_effort(dest, 20_500), None);
+        assert_eq!(nh.lookup_by_tag([0xAA; 4], 20_500), None);
+        nh.record_success(dest, 20_600);
+        assert_eq!(nh.lookup_best_effort(dest, 20_700), Some(0x2222));
+        assert_eq!(nh.lookup_by_tag([0xAA; 4], 20_700), Some(0x2222));
+        // ack_unreliable disables directed ACKs & best-effort without evicting forward route,
+        // survives record_success, and expires cleanly after ROUTE_TTL_MS (or fresh learn()).
+        nh.mark_ack_unreliable(dest, 21_000);
         assert_eq!(nh.lookup(dest, 21_500), Some(0x2222));
         assert_eq!(nh.lookup_for_ack(dest, 21_500), None);
-        nh.learn(dest, 0x3333, 22_000);
-        assert_eq!(nh.lookup_for_ack(dest, 22_500), Some(0x3333));
+        assert_eq!(nh.lookup_best_effort(dest, 21_500), None);
+        nh.record_success(dest, 21_000 + ROUTE_TTL_MS - 2_000);
+        assert_eq!(nh.lookup_for_ack(dest, 21_000 + ROUTE_TTL_MS - 1_000), None);
+        assert_eq!(nh.lookup_for_ack(dest, 21_000 + ROUTE_TTL_MS), Some(0x2222));
+        assert_eq!(
+            nh.lookup_best_effort(dest, 21_000 + ROUTE_TTL_MS),
+            Some(0x2222)
+        );
+        nh.mark_ack_unreliable(dest, 22_000 + ROUTE_TTL_MS);
+        nh.learn(dest, 0x3333, 23_000 + ROUTE_TTL_MS);
+        assert_eq!(nh.lookup_for_ack(dest, 23_500 + ROUTE_TTL_MS), Some(0x3333));
+        assert_eq!(
+            nh.lookup_best_effort(dest, 23_500 + ROUTE_TTL_MS),
+            Some(0x3333)
+        );
     }
 
     #[test]
