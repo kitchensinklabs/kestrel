@@ -569,6 +569,60 @@ mod tests {
     }
 
     #[test]
+    fn begin_tentative_approval_refuses_when_local_confirm_disabled() {
+        let mut srv = CompanionServer::new([0x22u8; 32], None);
+        let mut rng = FixedRng(0x70);
+
+        let Ok(mut chs) = CompanionHandshake::new([0x11u8; 32], [0x44u8; 32], true) else {
+            panic!("handshake init");
+        };
+        let mut m1 = [0u8; 64];
+        let m1_len = chs.write_msg1(&[], &mut m1).unwrap_or(0);
+        let mut m1_hex = [0u8; 128];
+        let m1_hlen = encode_hex(&m1[..m1_len], &mut m1_hex).unwrap_or(0);
+        let mut line1 = [0u8; 140];
+        line1[..4].copy_from_slice(b"XX1 ");
+        line1[4..4 + m1_hlen].copy_from_slice(&m1_hex[..m1_hlen]);
+        let CompanionReply::SendXx2 {
+            buf: m2_buf,
+            len: m2_len,
+        } = srv.handle_line(
+            core::str::from_utf8(&line1[..4 + m1_hlen]).unwrap_or(""),
+            &mut rng,
+        )
+        else {
+            panic!("expected SendXx2");
+        };
+        let mut pt = [0u8; 64];
+        assert!(chs.read_msg2(&m2_buf[..m2_len], &mut pt).is_ok());
+        let mut m3 = [0u8; 128];
+        let Ok((m3_len, _)) = chs.write_msg3(&[], &mut m3) else {
+            panic!("write_msg3");
+        };
+        let mut m3_hex = [0u8; 256];
+        let m3_hlen = encode_hex(&m3[..m3_len], &mut m3_hex).unwrap_or(0);
+        let mut line3 = [0u8; 264];
+        line3[..4].copy_from_slice(b"XX3 ");
+        line3[4..4 + m3_hlen].copy_from_slice(&m3_hex[..m3_hlen]);
+        let CompanionReply::HandshakeComplete { sas, .. } = srv.handle_line(
+            core::str::from_utf8(&line3[..4 + m3_hlen]).unwrap_or(""),
+            &mut rng,
+        ) else {
+            panic!("expected HandshakeComplete");
+        };
+
+        // Mutant R4 guard: directly disable local confirm AFTER XX3 has created a pending session
+        // and verify `begin_tentative_approval` refuses independently of the XX3 gate.
+        srv.set_local_confirm_supported(false);
+        assert!(matches!(
+            srv.begin_tentative_approval(sas, false),
+            CompanionReply::Error("no_safe_confirm_hw")
+        ));
+        assert!(!srv.has_tentative_bond());
+        assert!(!srv.is_authorized());
+    }
+
+    #[test]
     fn disabled_local_confirm_refuses_unbonded_xx3_but_allows_bonded_client() {
         let mut srv = CompanionServer::new([0x22u8; 32], None);
         srv.set_local_confirm_supported(false);

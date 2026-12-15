@@ -2285,11 +2285,11 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 }
 
                 // Heltec Wireless Paper PRG button (GPIO0 active-low) with CP2102 DTR/GPIO0 guard:
-                // CP2102 auto-program circuits pull GPIO0 LOW on DTR-only serial attachment.
-                // Guard: require GPIO0 cleanly HIGH >= 100 ms before arming a fresh falling edge;
-                // pairing approval requires a fresh edge AFTER pairing began AND a human hold
-                // release within 400..=3000 ms (a stuck-LOW DTR line > 3 s is ignored, never
-                // approving pairing). 5 s hold in fault mode still triggers KA-56 recovery.
+                // CP2102 auto-program circuits pull GPIO0 LOW on DTR=1/RTS=0 without resetting EN.
+                // Security (MUST 2): GPIO0 NEVER approves companion pairing on this board; it is
+                // limited to page cycling, manual beacons, pairing rejection, and fault-mode wipe.
+                // Require GPIO0 cleanly HIGH >= 100 ms before arming a fresh falling edge; a
+                // stuck-LOW DTR line > 3.5 s is ignored and logged.
                 if prg_btn.is_low() {
                     btn_high_since = None;
                     if btn_down_since.is_none() {

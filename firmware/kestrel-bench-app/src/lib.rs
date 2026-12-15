@@ -1899,6 +1899,9 @@ pub struct BenchApp<
     region_configured: bool,
     node: KestrelNode<16, 8, 2>,
     companion: CompanionServer,
+    /// Cached 16-char lowercase hex prefix (first 8 bytes) of this radio's Noise_XX static pubkey
+    /// (computed once at boot to avoid X25519 scalar multiplies on every `flush_display`).
+    companion_fp_hex: [u8; 16],
     pairing_requested_ms: u64,
     pairing_timeout_streak: u8,
     pairing_cooldown_until_ms: u64,
@@ -2211,6 +2214,11 @@ impl<
         let boot_ms = clock.now_ms();
         let companion = CompanionServer::new(prep.companion_s_priv, prep.bonded_client);
         prep.companion_s_priv.zeroize();
+        let comp_pub = companion.local_static_pub();
+        let mut comp_fp8 = [0u8; 8];
+        comp_fp8.copy_from_slice(&comp_pub[..8]);
+        let mut companion_fp_hex = [b'0'; 16];
+        encode_hex_8(&comp_fp8, &mut companion_fp_hex);
         let listen_region = RegionProfile::for_region(RegionId::Us915Wide500k);
         let listen_lora_cfg = LoRaConfig {
             frequency_hz: listen_region.frequency_hz,
@@ -2241,6 +2249,7 @@ impl<
                 0,
             ),
             companion,
+            companion_fp_hex,
             pairing_requested_ms: 0,
             pairing_timeout_streak: 0,
             pairing_cooldown_until_ms: 0,
@@ -3420,16 +3429,11 @@ impl<
             manual: self.geotz.is_manual(),
             local_hhmm,
         };
-        let mut comp_fp_hex = [b'0'; 16];
-        let comp_pub = self.companion.local_static_pub();
-        let mut comp_fp8 = [0u8; 8];
-        comp_fp8.copy_from_slice(&comp_pub[..8]);
-        encode_hex_8(&comp_fp8, &mut comp_fp_hex);
         let state = DisplayState {
             board: self.board_name,
             role: role_name(self.node.role()),
             node_id_hex: nid_hex,
-            companion_fp_hex: comp_fp_hex,
+            companion_fp_hex: self.companion_fp_hex,
             epoch: self.node.epoch(),
             persisted: self.storage_ok,
             radio_ok: self.radio_ready,
@@ -8534,16 +8538,11 @@ impl<
                 });
                 if self.fault_mode.is_none() {
                     if authorized {
-                        let comp_pub = self.companion.local_static_pub();
-                        let mut fp8 = [0u8; 8];
-                        fp8.copy_from_slice(&comp_pub[..8]);
-                        let mut fp_hex = [b'0'; 16];
-                        encode_hex_8(&fp8, &mut fp_hex);
                         let mut key_line = FixedStr::<24>::new();
                         let _ = write!(
                             key_line,
                             "KEY {}",
-                            core::str::from_utf8(&fp_hex).unwrap_or("?")
+                            core::str::from_utf8(&self.companion_fp_hex).unwrap_or("?")
                         );
                         self.set_last_msg(key_line.as_str());
                     } else {
@@ -12291,9 +12290,11 @@ impl<
                 // actually transmit!), then finalize RAM wipe + `FACTORY RESET` fault latch
                 // once the TX queue drains (or after a short 4 s deadline).
                 let erased = self.storage.factory_reset().is_ok();
-                // Security: `factory_reset` zeroizes the KENC DEK even on failure; poison
-                // storage_ok unconditionally so no subsequent write seals under a zeroed DEK.
+                // Security: `factory_reset` zeroizes the KENC DEK and poisons flash even on
+                // failure; disable storage AND schedule the fail-closed halt unconditionally once
+                // the admin reply drains so TX/region/sessions never stay live on poisoned flash.
                 self.storage_ok = false;
+                self.pending_factory_reset_halt_ms = Some(now.saturating_add(4_000));
                 self.send_dm_reply_delayed(
                     admin_id,
                     if erased {
@@ -12305,12 +12306,11 @@ impl<
                     now,
                 );
                 if erased {
-                    self.pending_factory_reset_halt_ms = Some(now.saturating_add(4_000));
                     self.set_headline("FACTORY RESETTING");
                     self.set_last_msg("Sending admin ack");
                 } else {
                     self.set_headline("FACTORY RESET ERR");
-                    self.set_last_msg("Erase failed - reboot");
+                    self.set_last_msg("Halting - reboot");
                 }
                 #[cfg(feature = "debug-plaintext-cli")]
                 let _ = writeln!(

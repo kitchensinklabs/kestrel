@@ -275,6 +275,12 @@ fn establish_noise_xx<R: BufRead, W: Write>(
 
     // 4. Receive SAS status from node and cross-check 6-digit SAS match
     let sas_line = read_ks_line(reader)?;
+    if sas_line == "ERR no_safe_confirm_hw" {
+        return Err(
+            "device disabled local USB pairing confirmation (no host-isolated physical button; e.g. Heltec Wireless Paper GPIO0 shares CP2102 DTR)"
+                .to_string(),
+        );
+    }
     let sas_rest = sas_line
         .strip_prefix("SAS ")
         .ok_or_else(|| format!("expected SAS, got: {sas_line}"))?;
@@ -1039,7 +1045,8 @@ fn connect_with_boot_retry<R: BufRead, W: Write>(
             if e.starts_with("RADIO IDENTITY KEY CHANGED")
                 || e.starts_with("RADIO FINGERPRINT MISMATCH")
                 || e.starts_with("--expect-radio")
-                || e.starts_with("radio already trusts this client key") =>
+                || e.starts_with("radio already trusts this client key")
+                || e.starts_with("device disabled local USB pairing confirmation") =>
         {
             return Err(e);
         }

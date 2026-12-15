@@ -1213,3 +1213,86 @@ impl<F: RawFlash, G: CryptoRng> PersistentStorage for ResilientFlashStorage<F, G
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kestrel_hal::RngError;
+
+    struct DummyRng(u8);
+    impl CryptoRng for DummyRng {
+        fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
+            self.0 = self.0.wrapping_add(1);
+            for (i, b) in dest.iter_mut().enumerate() {
+                *b = self.0.wrapping_add(i as u8).wrapping_mul(37);
+            }
+            Ok(())
+        }
+    }
+
+    struct CountingFailFlash {
+        mem: [u8; SECTOR_SIZE * 5],
+        fail_erase: Option<u32>,
+        writes: u32,
+    }
+    impl RawFlash for CountingFailFlash {
+        fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), StorageError> {
+            let off = offset as usize;
+            buf.copy_from_slice(&self.mem[off..off + buf.len()]);
+            Ok(())
+        }
+        fn erase_sector(&mut self, offset: u32) -> Result<(), StorageError> {
+            if self.fail_erase == Some(offset) {
+                return Err(StorageError::Io);
+            }
+            let off = offset as usize;
+            self.mem[off..off + SECTOR_SIZE].fill(0xFF);
+            Ok(())
+        }
+        fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
+            self.writes += 1;
+            let off = offset as usize;
+            self.mem[off..off + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    /// Unmasks mutants R1 (`write` ignores `poisoned`), R2 (`commit_dual_slot` ignores `poisoned`),
+    /// and R3 (`factory_reset` does not set `poisoned`): even if a non-zero DEK and active slot
+    /// were present, a poisoned store MUST fail closed on both `write` and `commit_dual_slot` with
+    /// zero flash writes.
+    #[test]
+    fn poisoned_latch_blocks_write_and_commit_even_with_nonzero_dek() {
+        let mut store = KencFlashStorage::open(
+            CountingFailFlash {
+                mem: [0xFFu8; SECTOR_SIZE * 5],
+                fail_erase: None,
+                writes: 0,
+            },
+            DummyRng(0x10),
+            0,
+            (SECTOR_SIZE * 2) as u32,
+            (SECTOR_SIZE * 4) as u32,
+        )
+        .expect("open");
+        assert!(store.write("role.bin", &[1]).is_ok());
+
+        // Trigger a failed factory_reset (sector 0 erase error).
+        store.flash.fail_erase = Some(0);
+        assert_eq!(store.factory_reset(), Err(StorageError::Io));
+        assert!(store.poisoned, "factory_reset must latch poisoned=true");
+
+        // Restore non-zero DEK + active slot strictly inside this unit test so the zero-DEK
+        // guard cannot mask `self.poisoned`.
+        store.dek = [0x5Au8; 32];
+        store.active = ActiveSlot::SlotA;
+        let writes_before = store.flash.writes;
+
+        assert_eq!(store.write("role.bin", &[2]), Err(StorageError::Io));
+        assert_eq!(store.commit_dual_slot(), Err(StorageError::Io));
+        assert_eq!(
+            store.flash.writes, writes_before,
+            "poisoned store must perform zero flash writes"
+        );
+    }
+}

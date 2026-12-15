@@ -581,7 +581,11 @@ pub mod oled {
                 self.draw_str_page(5, 0, l5.as_str(), false);
 
                 let mut l6 = LineBuf::<22>::new();
-                let _ = write!(l6, "BLE TX:{} RX:{}", s.ble_tx_count, s.ble_rx_count);
+                let _ = write!(
+                    l6,
+                    "BLE:{}/{} P:{} R:{}",
+                    s.ble_tx_count, s.ble_rx_count, s.peer_count, s.route_count
+                );
                 self.draw_str_page(6, 0, l6.as_str(), false);
 
                 let cfp = core::str::from_utf8(&s.companion_fp_hex).unwrap_or("?");
@@ -1579,7 +1583,11 @@ pub mod tft {
                 draw_text_1x(c, 14, 158, g2.as_str(), 48, p.text, p.card);
                 let mut g3 = LineBuf::<48>::new();
                 let _ = write!(g3, "THEME:[{}] (CLICK/UP/DN TO SWITCH)", s.theme.label());
-                draw_text_1x(c, 14, 180, g3.as_str(), 48, p.cyan, p.card);
+                draw_text_1x(c, 14, 174, g3.as_str(), 48, p.cyan, p.card);
+                let cfp = core::str::from_utf8(&s.companion_fp_hex).unwrap_or("?");
+                let mut g4 = LineBuf::<32>::new();
+                let _ = write!(g4, "COMPANION KEY:{}", cfp);
+                draw_text_1x(c, 14, 190, g4.as_str(), 48, p.muted, p.card);
             }
             _ => {
                 // PAGE 0: Primary Telemetry Dashboard
@@ -1625,18 +1633,18 @@ pub mod tft {
 
                 let off_b = format_utc_offset(s.geotz.offset_min);
                 let off_s = core::str::from_utf8(&off_b).unwrap_or("+00:00");
-                let cfp = core::str::from_utf8(&s.companion_fp_hex).unwrap_or("?");
                 let mut l3 = LineBuf::<48>::new();
                 let _ = write!(
                     l3,
-                    "{}.{:03}M SF{} P:{} KEY:{}",
+                    "{}.{:03}M SF{} BW{} P:{} TZ:{} GW:{}",
                     s.freq_hz / 1_000_000,
                     (s.freq_hz % 1_000_000) / 1_000,
                     s.sf,
+                    s.bw_khz,
                     s.peer_count,
-                    cfp
+                    off_s,
+                    if s.gw_bridge_master { "ON" } else { "OFF" }
                 );
-                let _ = off_s;
                 draw_text_1x(c, 14, 87, l3.as_str(), 48, p.cyan, p.card);
 
                 draw_card(
