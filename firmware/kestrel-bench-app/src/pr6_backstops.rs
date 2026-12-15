@@ -234,6 +234,12 @@ fn pair_comp(app: &mut A, sh: &Rc<Sh>, seed: u8) -> CompanionSession {
     sh.now.set(sh.now.get() + 5);
     app.poll();
     assert!(app.confirm_companion_pairing(false));
+    assert!(sh.out.borrow().contains("@KS AUTH_OK"));
+    sh.out.borrow_mut().clear();
+    sh.input.borrow_mut().extend(b"@KS PINNED\n");
+    sh.now.set(sh.now.get() + 5);
+    app.poll();
+    assert!(sh.out.borrow().contains("@KS PIN_OK"));
     sh.out.borrow_mut().clear();
     sess
 }
