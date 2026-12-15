@@ -381,12 +381,25 @@ def gen_04_noise_ik_and_ratchet() -> dict:
     _, dec3 = sess_b.decrypt_dm(f3)
     assert dec3 == m3_cbor
 
-    # Authenticated ACK_RECEIPT (Bob -> Alice)
+    # Authenticated ACK_RECEIPT (Bob -> Alice): zero-SACK legacy-compatible vector + non-zero SACK vector
     ack_frame = sess_b.build_ack_receipt(
         epoch=1, seq=1, acked_epoch=1, acked_seq=3, status_code=0, hops_observed=2, ack_hop_budget=2
     )
-    _, ack_ep, ack_seq, ack_status, ack_hops = sess_a.verify_ack_receipt(ack_frame)
-    assert (ack_ep, ack_seq, ack_status, ack_hops) == (1, 3, 0, 2)
+    _, ack_ep, ack_seq, ack_status, ack_hops, ack_sack = sess_a.verify_ack_receipt(ack_frame)
+    assert (ack_ep, ack_seq, ack_status, ack_hops, ack_sack) == (1, 3, 0, 2, 0)
+
+    ack_sack_frame = sess_b.build_ack_receipt(
+        epoch=1,
+        seq=2,
+        acked_epoch=1,
+        acked_seq=3,
+        status_code=0,
+        hops_observed=2,
+        ack_hop_budget=2,
+        sack_bitmap=0x0003,
+    )
+    _, s_ep, s_seq, s_status, s_hops, s_sack = sess_a.verify_ack_receipt(ack_sack_frame)
+    assert (s_ep, s_seq, s_status, s_hops, s_sack) == (1, 3, 0, 2, 0x0003)
 
     # Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s
     hs_a_psk = NoiseHandshake(alice, bob.node_id, bob.ed_pub, bob.x_pub, True, e_alice, psk=psk)
@@ -417,6 +430,8 @@ def gen_04_noise_ik_and_ratchet() -> dict:
             "expected_dm3_dh_ratchet_hex": hx(f3),
             "expected_ack_receipt_hex": hx(ack_frame),
             "expected_ack_acked_seq": 3,
+            "expected_ack_sack_receipt_hex": hx(ack_sack_frame),
+            "expected_ack_sack_bitmap": 3,
         },
         "noise_ikpsk2": {
             "expected_msg1_hex": hx(psk_msg1),

@@ -658,6 +658,29 @@ pub struct VerifiedAck {
     pub status_code: u8,
     /// Hops observed by recipient.
     pub hops_observed: u8,
+    /// 16-bit selective acknowledgment (`SACK`) bitmap for the same `acked_epoch`.
+    /// Bit `i` (`0..16`, `1u16 << i`) is `1` iff `(acked_epoch, acked_seq - 1 - i)` was
+    /// cryptographically verified and committed by the peer.
+    pub sack_bitmap: u16,
+}
+
+impl VerifiedAck {
+    /// Returns `true` iff this receipt acknowledges `(epoch, seq)` either as the primary
+    /// `(acked_epoch, acked_seq)` or via a set bit in `sack_bitmap` within the same epoch.
+    #[must_use]
+    pub const fn acknowledges(&self, epoch: u16, seq: u32) -> bool {
+        if epoch == 0 || seq == 0 || epoch != self.acked_epoch {
+            return false;
+        }
+        if seq == self.acked_seq {
+            return true;
+        }
+        if self.sack_bitmap != 0 && seq < self.acked_seq {
+            let delta = self.acked_seq - seq;
+            return delta <= 16 && ((self.sack_bitmap >> (delta - 1)) & 1) != 0;
+        }
+        false
+    }
 }
 
 /// Compact unpromoted responder DM session (`KC-43`, `KA-11`, `KA-51`).
@@ -1427,8 +1450,8 @@ impl DmSession {
         Err(last_err)
     }
 
-    /// Build a domain-separated authenticated `ACK_RECEIPT` frame (`RFC-0003 §4`).
-    /// Enforces strictly monotonic `(epoch, seq)` across calls to prevent
+    /// Build a domain-separated authenticated `ACK_RECEIPT` frame (`RFC-0003 §4`) with
+    /// `sack_bitmap = 0`. Enforces strictly monotonic `(epoch, seq)` across calls to prevent
     /// `ack_key_send` `(key, nonce)` reuse.
     #[allow(clippy::too_many_arguments)]
     pub fn build_ack_receipt(
@@ -1440,6 +1463,36 @@ impl DmSession {
         status_code: u8,
         hops_observed: u8,
         ack_hop_budget: u8,
+        out: &mut [u8],
+    ) -> Result<usize, CryptoError> {
+        self.build_ack_receipt_with_sack(
+            epoch,
+            seq,
+            acked_epoch,
+            acked_seq,
+            status_code,
+            hops_observed,
+            ack_hop_budget,
+            0,
+            out,
+        )
+    }
+
+    /// Build a domain-separated authenticated `ACK_RECEIPT` frame (`RFC-0003 §4`) carrying a
+    /// 16-bit same-epoch `sack_bitmap` in plaintext bytes `8..10` (zero wire-size increase).
+    /// Enforces strictly monotonic `(epoch, seq)` across calls to prevent `ack_key_send`
+    /// `(key, nonce)` reuse.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_ack_receipt_with_sack(
+        &mut self,
+        epoch: u16,
+        seq: u32,
+        acked_epoch: u16,
+        acked_seq: u32,
+        status_code: u8,
+        hops_observed: u8,
+        ack_hop_budget: u8,
+        sack_bitmap: u16,
         out: &mut [u8],
     ) -> Result<usize, CryptoError> {
         if let Some((last_ep, last_seq)) = self.last_ack_tx {
@@ -1478,6 +1531,7 @@ impl DmSession {
 
         let ae = acked_epoch.to_le_bytes();
         let asq = acked_seq.to_le_bytes();
+        let sb = sack_bitmap.to_le_bytes();
         let pt = [
             ae[0],
             ae[1],
@@ -1487,8 +1541,8 @@ impl DmSession {
             asq[3],
             status_code,
             hops_observed,
-            0,
-            0,
+            sb[0],
+            sb[1],
         ];
         if let Some(dst) = out.get_mut(HEADER_LEN..HEADER_LEN + 10) {
             dst.copy_from_slice(&pt);
@@ -1539,11 +1593,12 @@ impl DmSession {
             frame.get(HEADER_LEN..).ok_or(CryptoError::TruncatedFrame)?,
             &mut pt,
         )?;
-        if n != 10 || pt[8] != 0 || pt[9] != 0 {
+        if n != 10 {
             return Err(CryptoError::InvalidAckPayload);
         }
         let acked_epoch = u16::from_le_bytes([pt[0], pt[1]]);
         let acked_seq = u32::from_le_bytes([pt[2], pt[3], pt[4], pt[5]]);
+        let sack_bitmap = u16::from_le_bytes([pt[8], pt[9]]);
         if !self.dh_send_acked {
             let acked_current = acked_epoch > self.dh_step_epoch
                 || (acked_epoch == self.dh_step_epoch && acked_seq >= self.dh_step_seq);
@@ -1561,6 +1616,7 @@ impl DmSession {
             acked_seq,
             status_code: pt[6],
             hops_observed: pt[7],
+            sack_bitmap,
         })
     }
 }

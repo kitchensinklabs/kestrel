@@ -91,6 +91,8 @@ pub enum NodeError {
     NotFound,
     /// Blocked by regional hourly duty-cycle limit.
     DutyCycleExceeded,
+    /// Invalid caller arguments (e.g., `want_ack = true` with `now_ms == 0`, which cannot track retries).
+    InvalidInput,
 }
 
 /// High-level outcome of processing one inbound RF/bridge frame.
@@ -2431,6 +2433,17 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         true
     }
 
+    /// Returns the 16-bit same-epoch selective acknowledgment (`SACK`) bitmap anchored
+    /// immediately below `(acked_epoch, acked_seq)` for `peer_id` (`RFC-0003 §4`).
+    fn replay_sack_bitmap(&self, peer_id: [u8; 8], acked_epoch: u16, acked_seq: u32) -> u16 {
+        for slot in &self.replay {
+            if slot.used && slot.peer_id == peer_id {
+                return slot.window.sack_bitmap_16(acked_epoch, acked_seq);
+            }
+        }
+        0
+    }
+
     fn commit_replay(&mut self, peer_id: [u8; 8], epoch: u16, seq: u32) -> bool {
         self.replay_clock = self.replay_clock.saturating_add(1);
         let touch = self.replay_clock;
@@ -2612,7 +2625,11 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         Ok(n)
     }
 
-    /// Encrypt and record a forward-secret `DM_DATA` frame.
+    /// Encrypt and record a forward-secret best-effort `DM_DATA` frame (`now_ms = 0`).
+    ///
+    /// Reliable DMs (`want_ack = true`) require a non-zero timestamp for `ReliableDmQueue` retry
+    /// tracking and MUST use [`Self::send_dm_directed`] (or [`Self::send_dm_directed_via`]); passing
+    /// `want_ack = true` here fails closed with [`NodeError::InvalidInput`].
     #[allow(clippy::too_many_arguments)]
     pub fn send_dm(
         &mut self,
@@ -2723,10 +2740,16 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         kind: DmTrafficKind,
         out: &mut [u8],
     ) -> Result<usize, NodeError> {
+        // Fail closed rather than transmitting an untracked `want_ack = true` DM when the caller
+        // provides `now_ms == 0` (e.g., via `send_dm()`), since `ReliableDmQueue` requires a real
+        // monotonic clock for retry/exhaustion timers.
+        if want_ack && now_ms == 0 {
+            return Err(NodeError::InvalidInput);
+        }
         // Security (KST-15): check duty-cycle budget & reliable queue capacity (`KC-45`) BEFORE
         // advancing DM ratchet or seq so full-queue sends return an explicit error rather than
         // dropping retry tracking silently!
-        if want_ack && now_ms > 0 && self.reliable_dm.is_full() {
+        if want_ack && self.reliable_dm.is_full() {
             self.security_counters.table_full_drops =
                 self.security_counters.table_full_drops.saturating_add(1);
             return Err(NodeError::TableFull);
@@ -3415,15 +3438,24 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                         let ack_hops =
                                             compute_ack_hop_budget(&hdr, self.local_max_hops);
                                         let hops_obs = hdr.hop_start.saturating_sub(hdr.hop_limit);
+                                        let sack_bitmap =
+                                            self.replay_sack_bitmap(hdr.src_id, hdr.epoch, hdr.seq);
                                         let ack_res = self
                                             .sessions
                                             .get_mut(s_idx)
                                             .and_then(|slot| slot.as_mut())
                                             .and_then(|st| {
                                                 st.active
-                                                    .build_ack_receipt(
-                                                        self.epoch, ack_seq, hdr.epoch, hdr.seq, 0,
-                                                        hops_obs, ack_hops, ack_out,
+                                                    .build_ack_receipt_with_sack(
+                                                        self.epoch,
+                                                        ack_seq,
+                                                        hdr.epoch,
+                                                        hdr.seq,
+                                                        0,
+                                                        hops_obs,
+                                                        ack_hops,
+                                                        sack_bitmap,
+                                                        ack_out,
                                                     )
                                                     .ok()
                                             });
@@ -3582,15 +3614,23 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                             } else {
                                                 None
                                             };
+                                            let sack_bitmap = self
+                                                .replay_sack_bitmap(hdr.src_id, hdr.epoch, hdr.seq);
                                             let ack_res = self
                                                 .sessions
                                                 .get_mut(idx)
                                                 .and_then(|slot| slot.as_mut())
                                                 .and_then(|st| {
                                                     st.active
-                                                        .build_ack_receipt(
-                                                            self.epoch, ack_seq, hdr.epoch,
-                                                            hdr.seq, 0, hops_obs, ack_hops,
+                                                        .build_ack_receipt_with_sack(
+                                                            self.epoch,
+                                                            ack_seq,
+                                                            hdr.epoch,
+                                                            hdr.seq,
+                                                            0,
+                                                            hops_obs,
+                                                            ack_hops,
+                                                            sack_bitmap,
                                                             ack_out,
                                                         )
                                                         .ok()
@@ -3861,12 +3901,15 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                     match found {
                         Some(Ok(v_ack)) => {
                             let _ = self.commit_replay(hdr.src_id, hdr.epoch, hdr.seq);
-                            // Cancel pending reliable DM ONLY on cryptographically verified ACK (RFC-0004 §2.4)
-                            // and reset consecutive route failures so an earlier slow ACK does not poison the next DM (`KC-04`).
-                            let _ = self.reliable_dm.acknowledge(
+                            // Cancel pending reliable DM(s) ONLY on cryptographically verified ACK
+                            // (RFC-0003 §4, RFC-0004 §2.4): primary `(acked_epoch, acked_seq)` plus
+                            // same-epoch 16-bit `sack_bitmap`. Route confirmation/learning below
+                            // stays strictly once per verified ACK frame (never once per SACKed DM).
+                            let _ = self.reliable_dm.acknowledge_with_sack(
                                 hdr.src_id,
                                 v_ack.acked_epoch,
                                 v_ack.acked_seq,
+                                v_ack.sack_bitmap,
                             );
                             self.next_hops.record_success(hdr.src_id, now_ms);
                             // RFC-0004 §2.3 #1 (`KA-36`): Learn `relay_id` ONLY when it is neither

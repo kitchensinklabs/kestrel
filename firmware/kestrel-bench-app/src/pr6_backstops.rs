@@ -4046,3 +4046,58 @@ fn pr6_m9c_two_group_recovery_and_steering_bounds() {
         );
     }
 }
+
+#[test]
+fn item5_skd_reply_ledger_clears_inflight_via_sack_same_epoch_only() {
+    let peer = [0x42u8; 8];
+    let mut table = [SkdPeerReplyLedger::empty(); 4];
+    skd_reply_ledger_record_tx(&mut table, peer, 0, 2, 10, 100, 300, true, true);
+    assert!(table[0].inflight_valid);
+
+    let dummy_hdr = FrameHeader {
+        hop_limit: 0,
+        transit_flags: 0,
+        next_hop: 0,
+        relay_id: 0,
+        frame_type: FrameType::AckReceipt,
+        hop_start: 0,
+        want_ack: false,
+        ok_to_bridge: false,
+        is_broadcast: false,
+        qos_class: 3,
+        src_id: peer,
+        dst_tag: [0; 4],
+        epoch: 1,
+        seq: 1,
+    };
+
+    // Wrong epoch with 0xFFFF SACK MUST NOT clear inflight_valid.
+    let wrong_ep_ack = kestrel_core::noise::VerifiedAck {
+        header: dummy_hdr,
+        acked_epoch: 3,
+        acked_seq: 12,
+        status_code: 0,
+        hops_observed: 0,
+        sack_bitmap: 0xFFFF,
+    };
+    skd_reply_ledger_on_ack(&mut table, peer, &wrong_ep_ack);
+    assert!(
+        table[0].inflight_valid,
+        "cross-epoch SACK must not clear inflight SKD reply"
+    );
+
+    // Same epoch with bit 1 set (acked_seq=12, delta=2 => seq 10) clears inflight_valid.
+    let matching_sack = kestrel_core::noise::VerifiedAck {
+        header: dummy_hdr,
+        acked_epoch: 2,
+        acked_seq: 12,
+        status_code: 0,
+        hops_observed: 0,
+        sack_bitmap: 1u16 << 1,
+    };
+    skd_reply_ledger_on_ack(&mut table, peer, &matching_sack);
+    assert!(
+        !table[0].inflight_valid,
+        "same-epoch SACK covering inflight SKD reply seq must clear inflight_valid"
+    );
+}

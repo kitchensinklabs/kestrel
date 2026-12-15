@@ -414,7 +414,7 @@ fn vec_04_noise_ik_and_ratchet() {
         encode_text_cbor("Post-DH-ratchet DM").as_slice()
     );
 
-    // ACK_RECEIPT byte-exact check
+    // ACK_RECEIPT byte-exact check (zero-SACK + non-zero 16-bit SACK)
     let mut ack = [0u8; 128];
     let ack_len = sb.build_ack_receipt(1, 1, 1, 3, 0, 2, 2, &mut ack).unwrap();
     assert_eq!(
@@ -426,6 +426,28 @@ fn vec_04_noise_ik_and_ratchet() {
         u64::from(v_ack.acked_seq),
         ik["expected_ack_acked_seq"].as_u64().unwrap()
     );
+    assert_eq!(v_ack.sack_bitmap, 0);
+
+    let expected_sack = u16::try_from(ik["expected_ack_sack_bitmap"].as_u64().unwrap()).unwrap();
+    let ack_sack_len = sb
+        .build_ack_receipt_with_sack(1, 2, 1, 3, 0, 2, 2, expected_sack, &mut ack)
+        .unwrap();
+    assert_eq!(ack_sack_len, ack_len, "SACK must add zero wire bytes");
+    assert_eq!(
+        hex::encode(&ack[..ack_sack_len]),
+        ik["expected_ack_sack_receipt_hex"].as_str().unwrap()
+    );
+    let v_ack_sack = sa.verify_ack_receipt(&ack[..ack_sack_len]).unwrap();
+    assert_eq!(
+        u64::from(v_ack_sack.acked_seq),
+        ik["expected_ack_acked_seq"].as_u64().unwrap()
+    );
+    assert_eq!(v_ack_sack.sack_bitmap, expected_sack);
+    assert!(v_ack_sack.acknowledges(1, 3));
+    assert!(v_ack_sack.acknowledges(1, 2));
+    assert!(v_ack_sack.acknowledges(1, 1));
+    assert!(!v_ack_sack.acknowledges(1, 4));
+    assert!(!v_ack_sack.acknowledges(2, 3));
 
     // Noise_IKpsk2 byte-exact check
     let ikp = &data["noise_ikpsk2"];

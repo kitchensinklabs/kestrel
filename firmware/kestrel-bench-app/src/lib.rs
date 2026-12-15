@@ -1736,14 +1736,13 @@ fn skd_reply_ledger_record_tx(
 fn skd_reply_ledger_on_ack(
     table: &mut [SkdPeerReplyLedger],
     peer_id: [u8; 8],
-    acked_epoch: u16,
-    acked_seq: u32,
+    v_ack: &kestrel_core::noise::VerifiedAck,
 ) {
     for e in table.iter_mut() {
         if e.used && e.peer_id == peer_id {
             e.unacked_reply = false;
             e.mark_s = 0;
-            if e.inflight_valid && e.inflight_epoch == acked_epoch && e.inflight_seq == acked_seq {
+            if e.inflight_valid && v_ack.acknowledges(e.inflight_epoch, e.inflight_seq) {
                 e.inflight_valid = false;
             }
         }
@@ -7535,12 +7534,7 @@ impl<
                 // a stopped re-arm in at most once per stop period without resetting attempts.
                 let now_s = (now / 1_000).min(u64::from(u32::MAX)) as u32;
                 skd_recovery_on_peer_auth_traffic(&mut self.skd_recovery_states, hdr.src_id, now_s);
-                skd_reply_ledger_on_ack(
-                    &mut self.skd_reply_ledgers,
-                    hdr.src_id,
-                    v_ack.acked_epoch,
-                    v_ack.acked_seq,
-                );
+                skd_reply_ledger_on_ack(&mut self.skd_reply_ledgers, hdr.src_id, &v_ack);
                 let peer4 = [
                     src_hex[0].to_ascii_uppercase(),
                     src_hex[1].to_ascii_uppercase(),
@@ -7556,10 +7550,11 @@ impl<
                 #[cfg(feature = "debug-plaintext-cli")]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL ACK_RX] from={} ack_epoch={} ack_seq={} hops_obs={} rx_hops={} rssi={} snr={:.2}",
+                    "[KESTREL ACK_RX] from={} ack_epoch={} ack_seq={} sack=0x{:04x} hops_obs={} rx_hops={} rssi={} snr={:.2}",
                     src_str,
                     v_ack.acked_epoch,
                     v_ack.acked_seq,
+                    v_ack.sack_bitmap,
                     v_ack.hops_observed,
                     hops_taken,
                     rssi_dbm,

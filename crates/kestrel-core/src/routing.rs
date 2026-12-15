@@ -1622,17 +1622,45 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
 
     /// Cancel a pending reliable DM ONLY after cryptographic `ACK_RECEIPT` verification succeeds.
     pub fn acknowledge(&mut self, peer_id: [u8; 8], acked_epoch: u16, acked_seq: u32) -> bool {
+        self.acknowledge_with_sack(peer_id, acked_epoch, acked_seq, 0) > 0
+    }
+
+    /// Cancel the primary acknowledged DM `(peer_id, acked_epoch, acked_seq)` plus any pending
+    /// reliable DMs from the same `(peer_id, acked_epoch)` indicated by `sack_bitmap`
+    /// (`RFC-0003 §4`).
+    ///
+    /// Bit `i` (`0..16`, mask `1u16 << i`) corresponds to `(acked_epoch, acked_seq - 1 - i)` when
+    /// `acked_seq > i + 1`; sequence `0`, other epochs, and other peers are never matched.
+    /// Returns the number of cleared queue slots.
+    pub fn acknowledge_with_sack(
+        &mut self,
+        peer_id: [u8; 8],
+        acked_epoch: u16,
+        acked_seq: u32,
+        sack_bitmap: u16,
+    ) -> u8 {
+        if acked_epoch == 0 || acked_seq == 0 {
+            return 0;
+        }
+        let mut cleared = 0u8;
         for slot in &mut self.slots {
-            if slot.used
-                && slot.peer_id == peer_id
-                && slot.epoch == acked_epoch
-                && slot.seq == acked_seq
-            {
+            if !slot.used || slot.peer_id != peer_id || slot.epoch != acked_epoch {
+                continue;
+            }
+            let matched = if slot.seq == acked_seq {
+                true
+            } else if sack_bitmap != 0 && slot.seq != 0 && slot.seq < acked_seq {
+                let delta = acked_seq - slot.seq;
+                delta <= 16 && ((sack_bitmap >> (delta - 1)) & 1) != 0
+            } else {
+                false
+            };
+            if matched {
                 *slot = PendingReliableDm::empty();
-                return true;
+                cleared = cleared.saturating_add(1);
             }
         }
-        false
+        cleared
     }
 
     /// Poll for a reliable DM whose final attempt (#3) has timed out without receiving an ACK (`KC-04`).
@@ -2106,5 +2134,42 @@ mod tests {
         assert_eq!(dc_eq.recovery_tx_ms(), 12_000);
         assert!(dc_eq.can_transmit_recovery_reply(600, 35, 50));
         assert!(!dc_eq.can_transmit_recovery_reply(601, 35, 50));
+    }
+
+    #[test]
+    fn reliable_dm_queue_acknowledge_with_sack_boundaries() {
+        let mut q = ReliableDmQueue::<8>::new();
+        let peer_a = [0xAAu8; 8];
+        let peer_b = [0xBBu8; 8];
+        let frame = [0x5Au8; 40];
+
+        // Enqueue 5 slots for peer_a in epoch 2 (seqs 9, 10, 15, 25, 26) + 1 in epoch 1 (seq 25)
+        // + 1 for peer_b in epoch 2 (seq 25) = 7 total slots.
+        assert!(q.track_with_opts(peer_a, 2, 10, &frame, 3_000, 1_000, false, false)); // delta=16 from 26 -> bit 15
+        assert!(q.track_with_opts(peer_a, 2, 9, &frame, 3_000, 1_000, false, false)); // delta=17 from 26 -> outside 16-bit window!
+        assert!(q.track_with_opts(peer_a, 2, 15, &frame, 3_000, 1_000, false, false)); // delta=11 from 26 -> bit 10 (will leave 0)
+        assert!(q.track_with_opts(peer_a, 2, 25, &frame, 3_000, 1_000, false, false)); // delta=1 from 26 -> bit 0
+        assert!(q.track_with_opts(peer_a, 2, 26, &frame, 3_000, 1_000, false, false)); // primary
+        assert!(q.track_with_opts(peer_a, 1, 25, &frame, 3_000, 1_000, false, false)); // older epoch -> MUST NOT clear
+        assert!(q.track_with_opts(peer_b, 2, 25, &frame, 3_000, 1_000, false, false)); // other peer -> MUST NOT clear
+        assert_eq!(q.pending_count(), 7);
+
+        // Underflow / zero guards must clear nothing.
+        assert_eq!(q.acknowledge_with_sack(peer_a, 0, 26, 0xFFFF), 0);
+        assert_eq!(q.acknowledge_with_sack(peer_a, 2, 0, 0xFFFF), 0);
+        assert_eq!(q.acknowledge_with_sack(peer_a, 2, 1, 0xFFFF), 0);
+        assert_eq!(q.pending_count(), 7);
+
+        // ACK primary (2, 26) with bits 0 (seq 25) and 15 (seq 10) set; bit 10 (seq 15) unset.
+        let cleared = q.acknowledge_with_sack(peer_a, 2, 26, (1u16 << 0) | (1u16 << 15));
+        assert_eq!(cleared, 3);
+        assert_eq!(q.pending_count(), 4);
+
+        // Verify exact survivors: (peer_a, 2, 9), (peer_a, 2, 15), (peer_a, 1, 25), (peer_b, 2, 25).
+        assert_eq!(q.acknowledge_with_sack(peer_a, 2, 9, 0), 1);
+        assert_eq!(q.acknowledge_with_sack(peer_a, 2, 15, 0), 1);
+        assert_eq!(q.acknowledge_with_sack(peer_a, 1, 25, 0), 1);
+        assert_eq!(q.acknowledge_with_sack(peer_b, 2, 25, 0), 1);
+        assert_eq!(q.pending_count(), 0);
     }
 }

@@ -120,6 +120,40 @@ impl ReplayWindow {
         self.bitmap |= 1u64 << diff;
         true
     }
+
+    /// Compute the 16-bit selective acknowledgment (`SACK`) bitmap anchored immediately below
+    /// `(acked_epoch, acked_seq)` (`RFC-0003 §4`).
+    ///
+    /// Bit `i` (`0..16`, mask `1u16 << i`) is `1` iff `(acked_epoch, acked_seq - 1 - i)` has been
+    /// cryptographically verified and committed in this replay window within the **same epoch**
+    /// (`self.max_epoch == acked_epoch`). Sequence `0` and frames from earlier epochs are never
+    /// set, so an epoch advance yields `0` for `(new_epoch, 1)` and never leaks prior-epoch state.
+    #[must_use]
+    pub const fn sack_bitmap_16(&self, acked_epoch: u16, acked_seq: u32) -> u16 {
+        if self.max_epoch == 0
+            || acked_epoch == 0
+            || self.max_epoch != acked_epoch
+            || acked_seq <= 1
+        {
+            return 0;
+        }
+        let mut out = 0u16;
+        let mut i = 0u32;
+        while i < 16 {
+            let offset = i + 1;
+            if acked_seq > offset {
+                let target_seq = acked_seq - offset;
+                if target_seq <= self.max_seq {
+                    let diff = self.max_seq - target_seq;
+                    if diff < 64 && ((self.bitmap >> diff) & 1) != 0 {
+                        out |= 1u16 << i;
+                    }
+                }
+            }
+            i += 1;
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -140,6 +174,57 @@ mod tests {
         assert!(w.commit(1, 37)); // 63 behind -> accepted
         assert!(w.commit(2, 1)); // new epoch after sender reboot
         assert!(!w.commit(1, 200)); // old epoch rejected permanently
+    }
+
+    #[test]
+    fn sack_bitmap_16_semantics_and_boundaries() {
+        let mut w = ReplayWindow::new();
+        // Empty window or invalid counters -> 0.
+        assert_eq!(w.sack_bitmap_16(0, 5), 0);
+        assert_eq!(w.sack_bitmap_16(1, 0), 0);
+        assert_eq!(w.sack_bitmap_16(1, 1), 0);
+        assert_eq!(w.sack_bitmap_16(1, 5), 0);
+
+        // Single committed frame at seq 1 -> underflow guard returns 0 (never claims seq 0).
+        assert!(w.commit(1, 1));
+        assert_eq!(w.sack_bitmap_16(1, 1), 0);
+
+        // Consecutive frames 1, 2, 3 -> acking 3 sets bits 0 (seq 2) and 1 (seq 1) = 0x0003.
+        assert!(w.commit(1, 2));
+        assert!(w.commit(1, 3));
+        assert_eq!(w.sack_bitmap_16(1, 3), 0x0003);
+
+        // Gap at seq 4, commit 5 and 6 -> acking 6 sets bit 0 (5), bit 1=0 (4 missing),
+        // bit 2 (3), bit 3 (2), bit 4 (1) = 0b1_1101 = 0x001D.
+        assert!(w.commit(1, 5));
+        assert!(w.commit(1, 6));
+        assert_eq!(w.sack_bitmap_16(1, 6), 0b0001_1101);
+
+        // Out-of-order late arrival of seq 4 -> acking 4 acknowledges 3, 2, 1 (0x0007),
+        // never claiming 5 or 6 above acked_seq.
+        assert!(w.commit(1, 4));
+        assert_eq!(w.sack_bitmap_16(1, 4), 0x0007);
+        assert_eq!(w.sack_bitmap_16(1, 6), 0x001F);
+
+        // Full 16-bit saturation: commit 7..=20 -> acking 20 covers 4..=19 (all 16 bits set).
+        for s in 7..=20 {
+            assert!(w.commit(1, s));
+        }
+        assert_eq!(w.sack_bitmap_16(1, 20), 0xFFFF);
+
+        // Old window boundary (63 behind max_seq): jump to 100, commit 37 & 38.
+        assert!(w.commit(1, 100));
+        assert!(w.commit(1, 37));
+        assert!(w.commit(1, 38));
+        assert_eq!(w.sack_bitmap_16(1, 37), 0); // seq 36 is 64 behind -> outside 64-bit window
+        assert_eq!(w.sack_bitmap_16(1, 38), 0x0001); // seq 37 is 63 behind -> bit 0 set
+
+        // Epoch advance zeroes prior-epoch visibility strictly.
+        assert!(w.commit(2, 1));
+        assert_eq!(w.sack_bitmap_16(1, 100), 0); // stale epoch -> 0
+        assert_eq!(w.sack_bitmap_16(2, 1), 0); // first frame in epoch 2 -> 0
+        assert!(w.commit(2, 2));
+        assert_eq!(w.sack_bitmap_16(2, 2), 0x0001); // only epoch 2 seq 1
     }
 
     #[test]

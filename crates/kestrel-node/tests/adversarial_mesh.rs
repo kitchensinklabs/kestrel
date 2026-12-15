@@ -139,13 +139,15 @@ fn end_to_end_three_node_mesh_with_kenc_reboot_and_attacks() {
     // 3. Alice sends private DM (ok_to_bridge = false, hop_start = 3, want_ack = true)
     let mut dm_frame = [0u8; 255];
     let dm_len = alice
-        .send_dm(
+        .send_dm_directed(
             *bob.identity().node_id(),
             &text_cbor("Meet at ridge 4"),
             3,
             true,
             false,
             None,
+            1_000,
+            false,
             &mut dm_frame,
         )
         .unwrap();
@@ -397,13 +399,15 @@ fn stateful_adversarial_fuzz_2000_frames_preserves_invariants() {
     );
     let mut real_dm = [0u8; 255];
     let real_len = alice
-        .send_dm(
+        .send_dm_directed(
             *bob.identity().node_id(),
             &text_cbor("Still alive after 2000 hostile frames"),
             3,
             true,
             false,
             None,
+            20_000,
+            false,
             &mut real_dm,
         )
         .unwrap();

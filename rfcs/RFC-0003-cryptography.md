@@ -125,8 +125,14 @@ Users compare `sas_code` visually/verbally (or scan a QR code containing `NodeId
 
 When a unicast frame has `imm_flags.want_ack == 1` (and is not itself an `ACK_RECEIPT`), the recipient MAY reply with `ACK_RECEIPT`:
 - Encrypted with `ChaCha20-Poly1305(ack_key_dir, nonce, AAD, ack_plaintext)` using the peer's directional `ack_key_*` (derived during the Noise handshake).
-- `ack_plaintext` (10 bytes): `acked_epoch (u16 LE)` || `acked_seq (u32 LE)` || `status_code (u8: 0=OK, 1=REJECTED_POLICY, 2=RATE_LIMITED)` || `hops_observed (u8)` || `reserved (u16 = 0)`.
-- **Security Guarantee:** Only the genuine destination holding `ack_key_dir` can forge an `ACK_RECEIPT`. Relays cannot spoof delivery receipts, and `want_ack` MUST be `0` on `ACK_RECEIPT` (preventing ACK-to-ACK loops). Because `ack_key_dir` is session-scoped, senders MUST enforce strictly monotonic `(epoch, seq)` across `ACK_RECEIPT` emissions (refusing any repeated or regressed pair) so `(ack_key_dir, nonce)` is never reused.
+- `ack_plaintext` (10 bytes; total frame length remains `26 + 10 + 16 = 52 B`):
+  `acked_epoch (u16 LE)` || `acked_seq (u32 LE)` || `status_code (u8: 0=OK, 1=REJECTED_POLICY, 2=RATE_LIMITED)` || `hops_observed (u8)` || `sack_bitmap (u16 LE)`.
+- **16-bit Selective Acknowledgment (`sack_bitmap`, bytes `8..10`):**
+  - Bit `i` (`0..16`, mask `1 << i`) is `1` if and only if `(acked_epoch, acked_seq - 1 - i)` (with `acked_seq > i + 1`, so `seq == 0` is never claimed) was cryptographically verified and committed in the recipient's per-peer replay window within the **same `acked_epoch`**.
+  - Across an epoch change (`acked_seq == 1` or prior-epoch frames), `sack_bitmap` MUST be `0` for earlier-epoch frames; a receipt for `(acked_epoch, acked_seq)` never asserts delivery of frames from any other epoch.
+  - Senders clear pending reliable DMs matching `(peer_id, acked_epoch, acked_seq)` and each set bit `(peer_id, acked_epoch, acked_seq - 1 - i)` in `ReliableDmQueue` (ignoring bits that do not match an outstanding reliable DM slot, e.g., non-DM frames or already-cleared DMs).
+  - **Delivery-Only Semantics (No Extra Route Effects):** `sack_bitmap` ONLY clears pending reliable DM delivery state. Route confirmation (`record_success`), reverse-path `relay_id` learning, session activity refresh, and `unacked_failures` reset MUST execute **at most once per verified `ACK_RECEIPT` frame**, never once per SACKed DM.
+- **Security Guarantee:** Only the genuine destination holding `ack_key_dir` can forge an `ACK_RECEIPT` or its `sack_bitmap`. Relays cannot spoof delivery receipts, and `want_ack` MUST be `0` on `ACK_RECEIPT` (preventing ACK-to-ACK loops). Because `ack_key_dir` is session-scoped, senders MUST enforce strictly monotonic `(epoch, seq)` across `ACK_RECEIPT` emissions (refusing any repeated or regressed pair) so `(ack_key_dir, nonce)` is never reused.
 
 ---
 

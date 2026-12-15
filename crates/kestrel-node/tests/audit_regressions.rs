@@ -181,13 +181,15 @@ fn ka01_tick_rolls_duty_window_and_failed_beacon_preserves_seq() {
 
     // Inbound want_ack DM still produces an ACK, and third-party frames still relay.
     let n = a
-        .send_dm(
+        .send_dm_directed(
             *b_id.node_id(),
             &text_cbor("ack me"),
             3,
             true,
             false,
             None,
+            later + 1_000,
+            false,
             &mut out,
         )
         .unwrap();
@@ -4936,4 +4938,520 @@ fn pr6_sender_key_req_no_ack_and_user_dm_ten_minute_protection() {
             .is_ok(),
         "protection must end after 10 minutes of user-DM idleness"
     );
+}
+
+#[test]
+fn item5_sack_burst_clears_all_eight_pending_dms_from_final_ack() {
+    let mut a = mk_node("item5-burst-a", NodeRole::Client);
+    let mut b = mk_node("item5-burst-b", NodeRole::Client);
+    let ai = *a.identity().node_id();
+    let bi = *b.identity().node_id();
+    let (sa, sb) = handshake(a.identity(), b.identity(), "item5-burst-hs");
+    a.install_dm_session_at(bi, sa, 1_000).unwrap();
+    b.install_dm_session_at(ai, sb, 1_000).unwrap();
+
+    // Send 8 consecutive reliable DMs (full MAX_LOCAL_PENDING_DM queue), dropping ACKs 1..7.
+    let mut frame = [0u8; 255];
+    let mut last_ack = Vec::new();
+    for i in 1..=8u64 {
+        let now = 2_000 + i * 100;
+        let n = a
+            .send_dm_directed(
+                bi,
+                &text_cbor(&format!("burst-{i}")),
+                2,
+                true,
+                false,
+                None,
+                now,
+                false,
+                &mut frame,
+            )
+            .unwrap();
+        let rep = rx(&mut b, &frame[..n], now + 20);
+        assert!(matches!(rep.event, RxEvent::DmDelivered { .. }));
+        assert_eq!(rep.ack.len(), 52, "ACK_RECEIPT must stay 52 B with SACK");
+        if i == 8 {
+            last_ack = rep.ack;
+        }
+    }
+    assert_eq!(a.pending_reliable_dm_count(), 8);
+
+    // Deliver ONLY ACK #8 to Alice -> must carry sack_bitmap = 0x007F (DMs 7..1) and clear all 8!
+    let ack_rep = rx(&mut a, &last_ack, 4_000);
+    assert!(matches!(
+        ack_rep.event,
+        RxEvent::AckVerified(v) if v.acked_epoch == 1 && v.acked_seq == 8 && v.sack_bitmap == 0x007F
+    ));
+    assert_eq!(
+        a.pending_reliable_dm_count(),
+        0,
+        "final SACK must clear all 8 pending DMs when ACKs 1..7 were lost"
+    );
+
+    // No retries and no KC-04 exhaustion teardowns over the next 60 s.
+    let mut retry_buf = [0u8; 255];
+    for t in (5_000..=65_000).step_by(2_000) {
+        assert!(a.poll_reliable_dm_retry(t, &mut retry_buf).is_none());
+        assert!(a.poll_reliable_dm_exhausted(t).is_none());
+    }
+    assert!(a.has_dm_session(&bi));
+
+    // Queue is immediately reusable for a 9th reliable DM.
+    assert!(a
+        .send_dm_directed(
+            bi,
+            &text_cbor("burst-9"),
+            2,
+            true,
+            false,
+            None,
+            66_000,
+            false,
+            &mut frame,
+        )
+        .is_ok());
+    assert_eq!(a.pending_reliable_dm_count(), 1);
+}
+
+#[test]
+fn item5_sack_gap_preserves_missing_dm_and_triggers_retry() {
+    let mut a = mk_node("item5-gap-a", NodeRole::Client);
+    let mut b = mk_node("item5-gap-b", NodeRole::Client);
+    let ai = *a.identity().node_id();
+    let bi = *b.identity().node_id();
+    let (sa, sb) = handshake(a.identity(), b.identity(), "item5-gap-hs");
+    a.install_dm_session_at(bi, sa, 1_000).unwrap();
+    b.install_dm_session_at(ai, sb, 1_000).unwrap();
+
+    // Send 5 reliable DMs; drop DM #3 before Bob sees it, and drop ACKs 1, 2, 4.
+    let mut frame = [0u8; 255];
+    let mut ack5 = Vec::new();
+    for i in 1..=5u64 {
+        let now = 2_000 + i * 100;
+        let n = a
+            .send_dm_directed(
+                bi,
+                &text_cbor(&format!("gap-{i}")),
+                2,
+                true,
+                false,
+                None,
+                now,
+                false,
+                &mut frame,
+            )
+            .unwrap();
+        if i == 3 {
+            continue; // lost in flight!
+        }
+        let rep = rx(&mut b, &frame[..n], now + 20);
+        assert!(matches!(rep.event, RxEvent::DmDelivered { .. }));
+        if i == 5 {
+            ack5 = rep.ack;
+        }
+    }
+    assert_eq!(a.pending_reliable_dm_count(), 5);
+
+    // Deliver ACK #5 -> bit 0 (#4)=1, bit 1 (#3)=0, bit 2 (#2)=1, bit 3 (#1)=1 => 0x000D.
+    let ack5_rep = rx(&mut a, &ack5, 3_000);
+    assert!(matches!(
+        ack5_rep.event,
+        RxEvent::AckVerified(v) if v.acked_seq == 5 && v.sack_bitmap == 0b0000_1101
+    ));
+    assert_eq!(
+        a.pending_reliable_dm_count(),
+        1,
+        "only missing DM #3 may remain queued"
+    );
+
+    // Poll retries: ONLY DM #3 must be retransmitted.
+    let mut retry_buf = [0u8; 255];
+    let retry = a
+        .poll_reliable_dm_retry(20_000, &mut retry_buf)
+        .expect("missing DM #3 must retry");
+    let retry_hdr = FrameHeader::decode(&retry_buf[..retry.frame_len], 255).unwrap();
+    assert_eq!(retry_hdr.seq, 3);
+    assert!(a.poll_reliable_dm_retry(20_000, &mut retry_buf).is_none());
+
+    // Deliver out-of-order retry of DM #3 to Bob -> ACK #3 has sack_bitmap = 0x0003 (#2 and #1 only).
+    let rep3 = rx(&mut b, &retry_buf[..retry.frame_len], 20_050);
+    assert!(matches!(rep3.event, RxEvent::DmDelivered { .. }));
+    let ack3_rep = rx(&mut a, &rep3.ack, 20_100);
+    assert!(matches!(
+        ack3_rep.event,
+        RxEvent::AckVerified(v) if v.acked_seq == 3 && v.sack_bitmap == 0x0003
+    ));
+    assert_eq!(a.pending_reliable_dm_count(), 0);
+}
+
+#[test]
+fn item5_sack_same_epoch_only_and_cross_peer_isolation() {
+    let mut a = mk_node("item5-ep-a", NodeRole::Client);
+    let mut b = mk_node("item5-ep-b", NodeRole::Client);
+    let mut c = mk_node("item5-ep-c", NodeRole::Client);
+    let ai = *a.identity().node_id();
+    let bi = *b.identity().node_id();
+    let ci = *c.identity().node_id();
+
+    let (alice_to_bob, bob_to_alice) = handshake(a.identity(), b.identity(), "item5-ep-ab");
+    let (alice_to_charlie, charlie_to_alice) = handshake(a.identity(), c.identity(), "item5-ep-ac");
+    a.install_dm_session_at(bi, alice_to_bob, 1_000).unwrap();
+    b.install_dm_session_at(ai, bob_to_alice, 1_000).unwrap();
+    a.install_dm_session_at(ci, alice_to_charlie, 1_000)
+        .unwrap();
+    c.install_dm_session_at(ai, charlie_to_alice, 1_000)
+        .unwrap();
+
+    // 1. Alice sends 2 DMs in epoch 1 to Bob; Bob receives both, Alice drops ACKs.
+    let mut frame = [0u8; 255];
+    for i in 1..=2u64 {
+        let n = a
+            .send_dm_directed(
+                bi,
+                &text_cbor(&format!("ep1-{i}")),
+                2,
+                true,
+                false,
+                None,
+                2_000 + i * 50,
+                false,
+                &mut frame,
+            )
+            .unwrap();
+        let rep = rx(&mut b, &frame[..n], 2_000 + i * 50 + 10);
+        assert!(matches!(rep.event, RxEvent::DmDelivered { .. }));
+    }
+    assert_eq!(a.pending_reliable_dm_count(), 2);
+
+    // 2. Also enqueue a reliable DM to Charlie in epoch 1 (seq 3).
+    let nc = a
+        .send_dm_directed(
+            ci,
+            &text_cbor("for-charlie"),
+            2,
+            true,
+            false,
+            None,
+            2_300,
+            false,
+            &mut frame,
+        )
+        .unwrap();
+    assert!(nc > HEADER_LEN);
+    assert_eq!(a.pending_reliable_dm_count(), 3);
+
+    // 3. Simulate Alice advancing to epoch 2 (same identity, rebooted epoch=2) and verify:
+    //    (a) Bob's ACK for (epoch=2, seq=1) emits sack_bitmap == 0 (never leaking epoch 1).
+    let mut a2 = Node::new(make_id("item5-ep-a"), NodeRole::Client, 2, 1000).unwrap();
+    let _ = b.remove_dm_session(&ai);
+    let (ep2_alice, ep2_bob) = handshake(a2.identity(), b.identity(), "item5-ep-ab-3");
+    a2.install_dm_session_at(bi, ep2_alice, 3_100).unwrap();
+    b.install_dm_session_at(ai, ep2_bob, 3_100).unwrap();
+
+    let n_ep2 = a2
+        .send_dm_directed(
+            bi,
+            &text_cbor("ep2-first"),
+            2,
+            true,
+            false,
+            None,
+            3_200,
+            false,
+            &mut frame,
+        )
+        .unwrap();
+    let rep_ep2 = rx(&mut b, &frame[..n_ep2], 3_220);
+    assert!(matches!(rep_ep2.event, RxEvent::DmDelivered { .. }));
+    let ack_ep2 = rx(&mut a2, &rep_ep2.ack, 3_250);
+    assert!(
+        matches!(
+            ack_ep2.event,
+            RxEvent::AckVerified(v) if v.acked_epoch == 2 && v.acked_seq == 1 && v.sack_bitmap == 0
+        ),
+        "first frame of new epoch MUST emit sack_bitmap = 0"
+    );
+
+    //    (b) Crafted Bob->Alice ACK with acked_epoch = 2, acked_seq = 5, sack_bitmap = 0xFFFF
+    //        MUST NOT clear Alice's epoch-1 DMs to Bob OR Alice's DM to Charlie!
+    //        Use a fresh `(a_iso, b_iso, c_iso)` pair so we hold `raw_bob` without calling
+    //        `remove_dm_session` (which rightly purges `reliable_dm` under KC-45).
+    let mut a_iso = mk_node("item5-ep-iso-a", NodeRole::Client);
+    let b_iso = mk_node("item5-ep-iso-b", NodeRole::Client);
+    let c_iso = mk_node("item5-ep-iso-c", NodeRole::Client);
+    let bob_iso_id = *b_iso.identity().node_id();
+    let charlie_iso_id = *c_iso.identity().node_id();
+    let (raw_alice, mut raw_bob) = handshake(a_iso.identity(), b_iso.identity(), "item5-ep-raw");
+    let (raw_ac, _) = handshake(a_iso.identity(), c_iso.identity(), "item5-ep-raw-c");
+    a_iso
+        .install_dm_session_at(bob_iso_id, raw_alice, 4_000)
+        .unwrap();
+    a_iso
+        .install_dm_session_at(charlie_iso_id, raw_ac, 4_000)
+        .unwrap();
+    for i in 1..=2u64 {
+        let _ = a_iso
+            .send_dm_directed(
+                bob_iso_id,
+                &text_cbor(&format!("iso-b-{i}")),
+                2,
+                true,
+                false,
+                None,
+                4_050 + i * 10,
+                false,
+                &mut frame,
+            )
+            .unwrap();
+    }
+    let _ = a_iso
+        .send_dm_directed(
+            charlie_iso_id,
+            &text_cbor("iso-c-3"),
+            2,
+            true,
+            false,
+            None,
+            4_090,
+            false,
+            &mut frame,
+        )
+        .unwrap();
+    assert_eq!(a_iso.pending_reliable_dm_count(), 3);
+
+    let mut forged_ep_ack = [0u8; 128];
+    let ep2_ack_len = raw_bob
+        .build_ack_receipt_with_sack(2, 10, 2, 5, 0, 0, 2, 0xFFFF, &mut forged_ep_ack)
+        .unwrap();
+    let ep2_rep = rx(&mut a_iso, &forged_ep_ack[..ep2_ack_len], 4_100);
+    assert!(matches!(ep2_rep.event, RxEvent::AckVerified(v) if v.sack_bitmap == 0xFFFF));
+    assert_eq!(
+        a_iso.pending_reliable_dm_count(),
+        3,
+        "epoch-2 SACK(0xFFFF) MUST NOT clear epoch-1 pending DMs or another peer's DM"
+    );
+
+    //    (c) Bob->Alice ACK with acked_epoch = 1, acked_seq = 4, sack_bitmap = 0xFFFF clears Bob's
+    //        epoch-1 DMs (seqs 1 & 2) while leaving Charlie's epoch-1 DM (seq 3) untouched!
+    let ep1_ack_len = raw_bob
+        .build_ack_receipt_with_sack(2, 11, 1, 4, 0, 0, 2, 0xFFFF, &mut forged_ep_ack)
+        .unwrap();
+    let ep1_rep = rx(&mut a_iso, &forged_ep_ack[..ep1_ack_len], 4_200);
+    assert!(matches!(ep1_rep.event, RxEvent::AckVerified(_)));
+    assert_eq!(
+        a_iso.pending_reliable_dm_count(),
+        1,
+        "Bob's SACK must clear only Bob's pending DMs and never Charlie's"
+    );
+}
+
+#[test]
+fn item5_sack_condition_c_route_effects_once_per_ack_frame() {
+    let mut a = mk_node("item5-condc-a", NodeRole::Client);
+    let mut r = mk_node("item5-condc-r", NodeRole::RouterBackbone);
+    let mut b = mk_node("item5-condc-b", NodeRole::Client);
+    let ai = *a.identity().node_id();
+    let bi = *b.identity().node_id();
+    let r_handle = node_handle(r.identity().node_id());
+
+    // Authenticate Relay R as a fresh 1-hop neighbor of A and B (KA-36 requires signed hop_start=0).
+    let mut bcn = [0u8; 255];
+    let bl = r.send_beacon(&[], 0, false, &mut bcn).unwrap();
+    assert!(matches!(
+        rx(&mut a, &bcn[..bl], 1_000).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    assert!(matches!(
+        rx(&mut b, &bcn[..bl], 1_000).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+
+    let (sa, sb) = handshake(a.identity(), b.identity(), "item5-condc-hs");
+    a.install_dm_session_at(bi, sa, 1_100).unwrap();
+    b.install_dm_session_at(ai, sb, 1_100).unwrap();
+
+    // 1. Direct 0-hop burst of 4 DMs; only ACK #4 (carrying sack_bitmap = 0x0007) reaches A directly.
+    let mut f = [0u8; 255];
+    let mut direct_ack4 = Vec::new();
+    for i in 1..=4u64 {
+        let now = 2_000 + i * 100;
+        let n = a
+            .send_dm_directed(
+                bi,
+                &text_cbor(&format!("direct-{i}")),
+                2,
+                true,
+                false,
+                None,
+                now,
+                false,
+                &mut f,
+            )
+            .unwrap();
+        let rep = rx(&mut b, &f[..n], now + 10);
+        if i == 4 {
+            direct_ack4 = rep.ack;
+        }
+    }
+    let direct_rx = rx(&mut a, &direct_ack4, 2_600);
+    assert!(matches!(direct_rx.event, RxEvent::AckVerified(v) if v.sack_bitmap == 0x0007));
+    assert_eq!(a.pending_reliable_dm_count(), 0);
+    assert_eq!(
+        a.next_hop_for(bi, 2_600),
+        None,
+        "Condition C: direct 0-hop SACK ACK must learn zero routes"
+    );
+
+    // 2. Relayed multi-hop burst of 3 DMs through R; only ACK #7 relayed via R reaches A.
+    let mut relayed_ack = Vec::new();
+    for i in 5..=7u64 {
+        let now = 3_000 + i * 100;
+        let n = a
+            .send_dm_directed(
+                bi,
+                &text_cbor(&format!("relayed-{i}")),
+                3,
+                true,
+                false,
+                None,
+                now,
+                false,
+                &mut f,
+            )
+            .unwrap();
+        let r_fwd = rx(&mut r, &f[..n], now + 10);
+        assert!(r_fwd.relay.len() > HEADER_LEN);
+        let b_rep = rx(&mut b, &r_fwd.relay, now + 20);
+        assert!(matches!(b_rep.event, RxEvent::DmDelivered { .. }));
+        if i == 7 {
+            let r_ack = rx(&mut r, &b_rep.ack, now + 30);
+            assert!(r_ack.relay.len() > HEADER_LEN);
+            relayed_ack = r_ack.relay;
+        }
+    }
+    assert_eq!(a.pending_reliable_dm_count(), 3);
+    let rel_rx = rx(&mut a, &relayed_ack, 4_000);
+    assert!(matches!(rel_rx.event, RxEvent::AckVerified(v) if (v.sack_bitmap & 0x0003) == 0x0003));
+    assert_eq!(a.pending_reliable_dm_count(), 0);
+    assert_eq!(
+        a.next_hop_for(bi, 4_000),
+        Some(r_handle),
+        "Condition C: single relayed SACK ACK confirms only its own relay once"
+    );
+}
+
+#[test]
+fn item5_sack_reack_carries_current_sack_bitmap() {
+    let mut a = mk_node("item5-reack-a", NodeRole::Client);
+    let mut b = mk_node("item5-reack-b", NodeRole::Client);
+    let ai = *a.identity().node_id();
+    let bi = *b.identity().node_id();
+    let (sa, sb) = handshake(a.identity(), b.identity(), "item5-reack-hs");
+    a.install_dm_session_at(bi, sa, 1_000).unwrap();
+    b.install_dm_session_at(ai, sb, 1_000).unwrap();
+
+    // Send DM #1 and DM #2; Bob receives both, both initial ACKs are lost.
+    let mut f1 = [0u8; 255];
+    let mut f2 = [0u8; 255];
+    let n1 = a
+        .send_dm_directed(
+            bi,
+            &text_cbor("dm1"),
+            2,
+            true,
+            false,
+            None,
+            2_000,
+            false,
+            &mut f1,
+        )
+        .unwrap();
+    let n2 = a
+        .send_dm_directed(
+            bi,
+            &text_cbor("dm2"),
+            2,
+            true,
+            false,
+            None,
+            2_100,
+            false,
+            &mut f2,
+        )
+        .unwrap();
+    assert!(matches!(
+        rx(&mut b, &f1[..n1], 2_020).event,
+        RxEvent::DmDelivered { .. }
+    ));
+    assert!(matches!(
+        rx(&mut b, &f2[..n2], 2_120).event,
+        RxEvent::DmDelivered { .. }
+    ));
+    assert_eq!(a.pending_reliable_dm_count(), 2);
+
+    // Replay DM #2 to Bob after REACK_COOLDOWN_MS -> throttled re-ACK must carry sack_bitmap = 0x0001 (DM #1).
+    let reack = rx(&mut b, &f2[..n2], 10_000);
+    assert!(matches!(reack.event, RxEvent::Dropped(DropReason::Replay)));
+    assert_eq!(reack.ack.len(), 52, "throttled re-ACK must be emitted");
+
+    let a_rep = rx(&mut a, &reack.ack, 10_050);
+    assert!(matches!(
+        a_rep.event,
+        RxEvent::AckVerified(v) if v.acked_seq == 2 && v.sack_bitmap == 0x0001
+    ));
+    assert_eq!(
+        a.pending_reliable_dm_count(),
+        0,
+        "re-ACK carrying SACK bitmap must clear both DM #1 and DM #2"
+    );
+}
+
+#[test]
+fn item5_send_dm_rejects_untracked_want_ack_zero_timestamp() {
+    let mut a = mk_node("item5-dm0-a", NodeRole::Client);
+    let mut b = mk_node("item5-dm0-b", NodeRole::Client);
+    let ai = *a.identity().node_id();
+    let bi = *b.identity().node_id();
+    let (sa, sb) = handshake(a.identity(), b.identity(), "item5-dm0-hs");
+    a.install_dm_session_at(bi, sa, 1_000).unwrap();
+    b.install_dm_session_at(ai, sb, 1_000).unwrap();
+
+    let mut out = [0u8; 255];
+    assert_eq!(
+        a.send_dm(bi, &text_cbor("untracked"), 2, true, false, None, &mut out),
+        Err(NodeError::InvalidInput),
+        "send_dm(want_ack=true) must fail closed rather than sending untracked reliable DM"
+    );
+    assert_eq!(
+        a.send_dm_directed(
+            bi,
+            &text_cbor("untracked"),
+            2,
+            true,
+            false,
+            None,
+            0,
+            false,
+            &mut out
+        ),
+        Err(NodeError::InvalidInput),
+        "send_dm_directed(want_ack=true, now_ms=0) must fail closed"
+    );
+    assert_eq!(a.pending_reliable_dm_count(), 0);
+    // Best-effort send_dm(want_ack=false) still works cleanly and starts at seq 1 (no burned seq).
+    let n = a
+        .send_dm(
+            bi,
+            &text_cbor("best-effort"),
+            2,
+            false,
+            false,
+            None,
+            &mut out,
+        )
+        .unwrap();
+    let hdr = FrameHeader::decode(&out[..n], 255).unwrap();
+    assert_eq!(hdr.seq, 1, "rejected want_ack=true calls must not burn seq");
+    assert!(!hdr.want_ack);
 }

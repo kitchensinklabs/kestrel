@@ -246,11 +246,19 @@ def verify_04(data: dict) -> int:
     check(cbor_decode(d3)[1] == "Post-DH-ratchet DM", "dm3 decrypt")
     passed += 1
 
-    # ACK_RECEIPT verification & tamper rejection
+    # ACK_RECEIPT verification (zero-SACK + non-zero SACK) & tamper rejection
     ack = sb.build_ack_receipt(1, 1, 1, 3, 0, 2, 2)
     check(ack.hex() == ik["expected_ack_receipt_hex"], "ack bytes")
-    _, ep, sq, st, hops = sa.verify_ack_receipt(ack)
-    check(sq == ik["expected_ack_acked_seq"] and (ep, st, hops) == (1, 0, 2), "ack fields")
+    _, ep, sq, st, hops, sack = sa.verify_ack_receipt(ack)
+    check(sq == ik["expected_ack_acked_seq"] and (ep, st, hops, sack) == (1, 0, 2, 0), "ack fields")
+    ack_sack = sb.build_ack_receipt(1, 2, 1, 3, 0, 2, 2, sack_bitmap=ik["expected_ack_sack_bitmap"])
+    check(ack_sack.hex() == ik["expected_ack_sack_receipt_hex"], "ack sack bytes")
+    _, ep_s, sq_s, st_s, hops_s, sack_s = sa.verify_ack_receipt(ack_sack)
+    check(
+        sq_s == ik["expected_ack_acked_seq"]
+        and (ep_s, st_s, hops_s, sack_s) == (1, 0, 2, ik["expected_ack_sack_bitmap"]),
+        "ack sack fields",
+    )
     bad_ack = bytearray(ack)
     bad_ack[-1] ^= 0x01
     try:

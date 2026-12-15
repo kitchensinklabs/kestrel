@@ -782,8 +782,11 @@ class DmSession:
         status_code: int,
         hops_observed: int,
         ack_hop_budget: int,
+        sack_bitmap: int = 0,
     ) -> bytes:
-        ack_pt = struct.pack("<HIBBH", acked_epoch, acked_seq, status_code, hops_observed, 0)
+        ack_pt = struct.pack(
+            "<HIBBH", acked_epoch, acked_seq, status_code, hops_observed, sack_bitmap
+        )
         hdr = FrameHeader(
             hop_limit=ack_hop_budget,
             transit_flags=0,
@@ -805,7 +808,7 @@ class DmSession:
         ct = ChaCha20Poly1305(self.ack_key_send).encrypt(nonce, ack_pt, aad)
         return hdr + ct
 
-    def verify_ack_receipt(self, frame: bytes) -> tuple[FrameHeader, int, int, int, int]:
+    def verify_ack_receipt(self, frame: bytes) -> tuple[FrameHeader, int, int, int, int, int]:
         hdr = FrameHeader.decode(frame)
         if hdr.frame_type != FrameType.ACK_RECEIPT:
             raise CryptoError("WrongFrameType")
@@ -819,10 +822,8 @@ class DmSession:
             raise CryptoError("AuthFailed") from exc
         if len(pt) != 10:
             raise CryptoError("InvalidAckPayload")
-        acked_epoch, acked_seq, status_code, hops_obs, rsvd = struct.unpack("<HIBBH", pt)
-        if rsvd != 0:
-            raise CryptoError("InvalidAckPayload")
-        return hdr, acked_epoch, acked_seq, status_code, hops_obs
+        acked_epoch, acked_seq, status_code, hops_obs, sack_bitmap = struct.unpack("<HIBBH", pt)
+        return hdr, acked_epoch, acked_seq, status_code, hops_obs, sack_bitmap
 
 
 # ---------- Authenticated Group Channels (RFC-0003 §5) -----------------------
