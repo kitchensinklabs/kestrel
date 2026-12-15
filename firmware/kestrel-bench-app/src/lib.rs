@@ -842,6 +842,27 @@ impl PendingTx {
     }
 }
 
+const KSLA_TX_BUF_LEN: usize = 192;
+
+#[derive(Clone, Copy)]
+struct KslaPendingTx {
+    used: bool,
+    len: u8,
+    target_slot: u8,
+    buf: [u8; KSLA_TX_BUF_LEN],
+}
+
+impl KslaPendingTx {
+    const fn empty() -> Self {
+        Self {
+            used: false,
+            len: 0,
+            target_slot: 0,
+            buf: [0u8; KSLA_TX_BUF_LEN],
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct BlePendingTx {
     used: bool,
@@ -1087,9 +1108,13 @@ pub struct BenchApp<
     ble_uplink_verified: bool,
     ble_uplink_dirty: bool,
     ble_uplink_target_id: Option<[u8; 8]>,
+    ksla_tx_queue: [KslaPendingTx; 4],
+    ksla_tx_q_head: u8,
+    ksla_tx_q_len: u8,
     ble_tx_queue: [BlePendingTx; 8],
     ble_tx_q_head: u8,
     ble_tx_q_len: u8,
+    ble_disconnect_pending: [bool; MAX_PICONET_PEERS],
     piconet_limiter: PiconetRateLimiter,
     piconet_seen: PiconetSeenRing<64>,
     dual_rx_seen: [([u8; 12], u64); 32],
@@ -1394,9 +1419,13 @@ impl<
             ble_uplink_verified: false,
             ble_uplink_dirty: false,
             ble_uplink_target_id: None,
+            ksla_tx_queue: [KslaPendingTx::empty(); 4],
+            ksla_tx_q_head: 0,
+            ksla_tx_q_len: 0,
             ble_tx_queue: [BlePendingTx::empty(); 8],
             ble_tx_q_head: 0,
             ble_tx_q_len: 0,
+            ble_disconnect_pending: [false; MAX_PICONET_PEERS],
             piconet_limiter: PiconetRateLimiter::new(MAX_PICONET_FRAMES_PER_SEC),
             piconet_seen: PiconetSeenRing::new(PICONET_SEEN_TTL_MS),
             dual_rx_seen: [([0u8; 12], 0); 32],
@@ -3981,6 +4010,7 @@ impl<
         if self.fault_mode.is_some()
             || !self.piconet.is_slot_connected(slot)
             || !self.piconet.is_slot_subscribed(slot)
+            || self.piconet.is_slot_auth_aborted(slot)
             || self.piconet.verified_peer_id(slot).is_some()
             || self.piconet.pending_auth_init(slot).is_some()
             || self.piconet.pending_auth_resp(slot).is_some()
@@ -3991,32 +4021,83 @@ impl<
             return;
         };
         if self.piconet.set_auth_init_sent(slot, hello, eph_priv, now) {
-            let mut buf = [0u8; 192];
+            let mut buf = [0u8; KSLA_TX_BUF_LEN];
             if let Ok(len) = BleLinkAuthMsg::Init(hello).encode(&mut buf) {
-                let _ = self.enqueue_ble_raw_frame(None, Some(slot), &buf[..len], "BLE_AUTH_INIT");
+                let _ = self.enqueue_ksla_tx(slot, &buf[..len], "BLE_AUTH_INIT");
             }
         }
+    }
+
+    /// Pop the next BLE slot that the engine wants the hardware BLE driver to actively disconnect
+    /// (e.g. unsubscribed stall, `KSLA` v2 timeout, half-open `Confirm` stall, or policy reject).
+    pub fn take_ble_disconnect_request(&mut self) -> Option<usize> {
+        for (slot, pending) in self.ble_disconnect_pending.iter_mut().enumerate() {
+            if *pending {
+                *pending = false;
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    fn request_ble_disconnect(&mut self, slot: usize, reason: &'static str) {
+        self.piconet.abort_slot_auth(slot);
+        if slot == BLE_UPLINK_SLOT {
+            self.ble_uplink_verified = false;
+        }
+        if let Some(p) = self.ble_disconnect_pending.get_mut(slot) {
+            *p = true;
+        }
+        let _ = writeln!(
+            ConsoleWriter(&mut self.console),
+            "[KESTREL BLE_AUTH] slot={} verified=false disconnect=true reason={}",
+            slot,
+            reason
+        );
+    }
+
+    fn check_ble_peer_policy(
+        &self,
+        slot: usize,
+        peer_hello: &BleLinkHello,
+    ) -> Result<(), &'static str> {
+        if let Some(known) = self.node.keystore().get(&peer_hello.node_id) {
+            if known.ed_pub != peer_hello.ed_pub {
+                return Err("keystore_key_conflict");
+            }
+        }
+        if slot == BLE_UPLINK_SLOT
+            && self.ble_uplink_enabled
+            && self.ble_uplink_target_id != Some(peer_hello.node_id)
+        {
+            return Err("uplink_target_mismatch");
+        }
+        Ok(())
     }
 
     fn poll_ble_link_auth(&mut self, now: u64) {
         for slot in 0..MAX_PICONET_PEERS {
             if let Some(hello) = self.piconet.poll_auth_init_resend(slot, now) {
-                let mut buf = [0u8; 192];
+                let mut buf = [0u8; KSLA_TX_BUF_LEN];
                 if let Ok(len) = BleLinkAuthMsg::Init(hello).encode(&mut buf) {
-                    let _ = self.enqueue_ble_raw_frame(
-                        None,
-                        Some(slot),
-                        &buf[..len],
-                        "BLE_AUTH_INIT_RETRY",
-                    );
+                    let _ = self.enqueue_ksla_tx(slot, &buf[..len], "BLE_AUTH_INIT_RETRY");
                 }
             }
-            if self.piconet.poll_auth_timeout(slot, now) {
-                let _ = writeln!(
-                    ConsoleWriter(&mut self.console),
-                    "[KESTREL BLE_AUTH] slot={} verified=false reason=timeout",
-                    slot
-                );
+            if let Some((initiator_id, responder_id, ed_sig)) =
+                self.piconet.poll_auth_confirm_resend(slot, now)
+            {
+                let confirm = BleLinkAuthMsg::Confirm {
+                    initiator_id,
+                    responder_id,
+                    ed_sig,
+                };
+                let mut buf = [0u8; KSLA_TX_BUF_LEN];
+                if let Ok(len) = confirm.encode(&mut buf) {
+                    let _ = self.enqueue_ksla_tx(slot, &buf[..len], "BLE_AUTH_CONFIRM_RETRY");
+                }
+            }
+            if let Some(reason) = self.piconet.poll_auth_timeout(slot, now) {
+                self.request_ble_disconnect(slot, reason);
             }
         }
     }
@@ -4035,6 +4116,9 @@ impl<
             .set_peer_connected(slot, info, ble_rssi_dbm, now)
         {
             return;
+        }
+        if let Some(p) = self.ble_disconnect_pending.get_mut(slot) {
+            *p = false;
         }
         if slot == BLE_UPLINK_SLOT && self.ble_uplink_enabled {
             self.ble_uplink_verified = false;
@@ -4085,6 +4169,9 @@ impl<
             return;
         }
         self.piconet.set_peer_disconnected(slot);
+        if let Some(p) = self.ble_disconnect_pending.get_mut(slot) {
+            *p = false;
+        }
         if slot == BLE_UPLINK_SLOT {
             self.ble_uplink_connected = false;
             self.ble_uplink_verified = false;
@@ -4701,20 +4788,17 @@ impl<
             return;
         }
         let now = self.clock.now_ms();
-        self.piconet.touch_peer(slot, ble_rssi_dbm, now);
         if BleLinkAuthMsg::is_link_auth(frame) {
-            self.handle_ble_link_auth(slot, frame, now);
+            self.handle_ble_link_auth(slot, frame, ble_rssi_dbm, now);
             return;
         }
         if is_ble_auth_frame(frame) {
             let mut inner = [0u8; LORA_MAX_FRAME_LEN];
             match self.piconet.open_slot_frame(slot, frame, &mut inner) {
                 Ok((meta, inner_len)) => {
-                    if self.piconet.verified_peer_radio_less(slot) && meta.orig_non_lora {
-                        if let Some(vid) = meta.vouched_src_id {
-                            self.piconet.record_hub_vouched_handheld(slot, vid, now);
-                        }
-                    }
+                    // Only refresh `last_seen_ms` / RSSI after `KSLF` MAC + monotonic seq passes
+                    // so unauthenticated junk can never keep a dead or hijacked slot fresh.
+                    self.piconet.touch_peer(slot, ble_rssi_dbm, now);
                     self.ble_rx_count = self.ble_rx_count.saturating_add(1);
                     self.led_activity_until_ms = now.saturating_add(220);
                     if let Some(payload) = inner.get(..inner_len) {
@@ -4738,19 +4822,21 @@ impl<
             }
             return;
         }
-        // Raw un-MAC'd KestrelWire frames: strictly rejected on verified slots (no downgrade!),
-        // and accepted read-only (`auth_meta = None`) on unverified slots for `main` beacon interop.
+        // Reject ALL raw un-MAC'd wire frames on both verified slots (no downgrade!) AND
+        // unverified slots (never admit unauthenticated BLE traffic into `KestrelNode`).
         if self.piconet.verified_peer_id(slot).is_some() {
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
                 "[KESTREL BLE_AUTH] slot={} drop=unauthenticated_frame_on_verified_slot",
                 slot
             );
-            return;
+        } else {
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL BLE_AUTH] slot={} drop=unverified_slot",
+                slot
+            );
         }
-        self.ble_rx_count = self.ble_rx_count.saturating_add(1);
-        self.led_activity_until_ms = now.saturating_add(220);
-        self.handle_rx_frame_inner(frame, ble_rssi_dbm, 0.0, now, Some(slot), None);
     }
 
     fn send_ble_link_up_beacon(&mut self, slot: usize, now: u64) {
@@ -4792,32 +4878,19 @@ impl<
         slot: usize,
         peer_hello: &BleLinkHello,
         keys: kestrel_core::piconet::BleLinkSessionKeys,
+        confirm_resend: Option<([u8; 8], [u8; 8], [u8; 64])>,
         now: u64,
     ) {
-        if let Some(known) = self.node.keystore().get(&peer_hello.node_id) {
-            if known.ed_pub != peer_hello.ed_pub {
-                let _ = writeln!(
-                    ConsoleWriter(&mut self.console),
-                    "[KESTREL BLE_AUTH] slot={} verified=false reason=keystore_key_conflict",
-                    slot
-                );
-                return;
-            }
+        if let Err(reason) = self.check_ble_peer_policy(slot, peer_hello) {
+            self.request_ble_disconnect(slot, reason);
+            return;
         }
         if slot == BLE_UPLINK_SLOT && self.ble_uplink_enabled {
-            if self.ble_uplink_target_id != Some(peer_hello.node_id) {
-                self.ble_uplink_verified = false;
-                let _ = writeln!(
-                    ConsoleWriter(&mut self.console),
-                    "[KESTREL BLE_AUTH] slot=3 verified=false reason=uplink_target_mismatch"
-                );
-                return;
-            }
             self.ble_uplink_verified = true;
         }
         if self
             .piconet
-            .complete_slot_verified(slot, peer_hello, keys, now)
+            .complete_slot_verified(slot, peer_hello, keys, confirm_resend, now)
         {
             let mut ph = [0u8; 16];
             encode_hex_8(&peer_hello.node_id, &mut ph);
@@ -4835,7 +4908,10 @@ impl<
         }
     }
 
-    fn handle_ble_link_auth(&mut self, slot: usize, frame: &[u8], now: u64) {
+    fn handle_ble_link_auth(&mut self, slot: usize, frame: &[u8], ble_rssi_dbm: i16, now: u64) {
+        if self.piconet.is_slot_auth_aborted(slot) {
+            return;
+        }
         if !self.piconet.allow_auth_rx(slot, now) {
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
@@ -4864,6 +4940,22 @@ impl<
                 {
                     return;
                 }
+                // If an identical `Init` resend crosses our `Resp` in flight, re-send the exact
+                // cached `Resp` without re-keying so the Initiator never ends up half-open.
+                if let Some((cached_resp, cached_sig)) =
+                    self.piconet.cached_resp_for_init(slot, &peer_init)
+                {
+                    let resp = BleLinkAuthMsg::Resp {
+                        hello: cached_resp,
+                        ed_sig: cached_sig,
+                    };
+                    let mut out = [0u8; KSLA_TX_BUF_LEN];
+                    if let Ok(len) = resp.encode(&mut out) {
+                        let _ = self.enqueue_ksla_tx(slot, &out[..len], "BLE_AUTH_RESP_RETRY");
+                    }
+                    self.piconet.touch_peer(slot, ble_rssi_dbm, now);
+                    return;
+                }
                 // Deterministic simultaneous-open tie-break: larger NodeId stays Initiator and
                 // waits for the peer's Resp; smaller NodeId yields to Responder.
                 if let Some((local_init, _)) = self.piconet.pending_auth_init(slot) {
@@ -4871,39 +4963,53 @@ impl<
                         return;
                     }
                 }
-                if let Some(known) = self.node.keystore().get(&peer_init.node_id) {
-                    if known.ed_pub != peer_init.ed_pub {
-                        let _ = writeln!(
-                            ConsoleWriter(&mut self.console),
-                            "[KESTREL BLE_AUTH] slot={} verified=false reason=keystore_key_conflict",
-                            slot
-                        );
-                        return;
-                    }
+                if let Err(reason) = self.check_ble_peer_policy(slot, &peer_init) {
+                    self.request_ble_disconnect(slot, reason);
+                    return;
                 }
                 let Some((local_resp, eph_priv)) = self.build_local_ble_hello() else {
                     return;
                 };
                 let resp = BleLinkAuthMsg::build_resp(self.node.identity(), &peer_init, local_resp);
+                let BleLinkAuthMsg::Resp {
+                    ed_sig: resp_sig, ..
+                } = resp
+                else {
+                    return;
+                };
                 if self
                     .piconet
-                    .set_auth_resp_sent(slot, peer_init, local_resp, eph_priv)
+                    .set_auth_resp_sent(slot, peer_init, local_resp, resp_sig, eph_priv)
                 {
-                    let mut out = [0u8; 192];
+                    let mut out = [0u8; KSLA_TX_BUF_LEN];
                     if let Ok(len) = resp.encode(&mut out) {
-                        let _ = self.enqueue_ble_raw_frame(
-                            None,
-                            Some(slot),
-                            &out[..len],
-                            "BLE_AUTH_RESP",
-                        );
+                        let _ = self.enqueue_ksla_tx(slot, &out[..len], "BLE_AUTH_RESP");
                     }
+                    self.piconet.touch_peer(slot, ble_rssi_dbm, now);
                 }
             }
             BleLinkAuthMsg::Resp {
                 hello: peer_resp,
                 ed_sig,
             } => {
+                // If the Responder retransmitted `Resp` while our `Confirm` was dropped in flight,
+                // immediately re-queue our cached `Confirm` instead of stalling half-open.
+                if let Some((initiator_id, responder_id, conf_sig)) = self
+                    .piconet
+                    .cached_confirm_for_unconfirmed_slot(slot, &peer_resp.node_id)
+                {
+                    let confirm = BleLinkAuthMsg::Confirm {
+                        initiator_id,
+                        responder_id,
+                        ed_sig: conf_sig,
+                    };
+                    let mut out = [0u8; KSLA_TX_BUF_LEN];
+                    if let Ok(len) = confirm.encode(&mut out) {
+                        let _ = self.enqueue_ksla_tx(slot, &out[..len], "BLE_AUTH_CONFIRM_RETRY");
+                    }
+                    self.piconet.touch_peer(slot, ble_rssi_dbm, now);
+                    return;
+                }
                 let Some((local_init_copy, local_eph_copy)) =
                     self.piconet.pending_auth_init(slot).map(|(i, k)| (*i, *k))
                 else {
@@ -4918,28 +5024,49 @@ impl<
                 );
                 eph_priv.zeroize();
                 let Some(keys) = keys_opt else {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL BLE_AUTH] slot={} verified=false reason=resp_sig_or_dh_invalid",
-                        slot
-                    );
+                    self.request_ble_disconnect(slot, "resp_sig_or_dh_invalid");
                     return;
                 };
+                // Enforce KeyStore & Slot 3 target policy BEFORE building/queueing `Confirm` so
+                // a rejected peer NEVER receives a valid `Confirm` and enters `Verified` alone.
+                if let Err(reason) = self.check_ble_peer_policy(slot, &peer_resp) {
+                    self.request_ble_disconnect(slot, reason);
+                    return;
+                }
                 let confirm = BleLinkAuthMsg::build_confirm(
                     self.node.identity(),
                     &local_init_copy,
                     &peer_resp,
                 );
-                let mut out = [0u8; 128];
-                if let Ok(len) = confirm.encode(&mut out) {
-                    let _ = self.enqueue_ble_raw_frame(
-                        None,
-                        Some(slot),
-                        &out[..len],
-                        "BLE_AUTH_CONFIRM",
+                let BleLinkAuthMsg::Confirm {
+                    initiator_id,
+                    responder_id,
+                    ed_sig: conf_sig,
+                } = confirm
+                else {
+                    return;
+                };
+                let mut out = [0u8; KSLA_TX_BUF_LEN];
+                let queued = confirm
+                    .encode(&mut out)
+                    .ok()
+                    .is_some_and(|len| self.enqueue_ksla_tx(slot, &out[..len], "BLE_AUTH_CONFIRM"));
+                if !queued {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL BLE_AUTH] slot={} verified=false reason=confirm_queue_full",
+                        slot
                     );
+                    return;
                 }
-                self.finish_ble_slot_verified(slot, &peer_resp, keys, now);
+                self.piconet.touch_peer(slot, ble_rssi_dbm, now);
+                self.finish_ble_slot_verified(
+                    slot,
+                    &peer_resp,
+                    keys,
+                    Some((initiator_id, responder_id, conf_sig)),
+                    now,
+                );
             }
             BleLinkAuthMsg::Confirm {
                 initiator_id,
@@ -4964,14 +5091,15 @@ impl<
                 );
                 eph_priv.zeroize();
                 let Some(keys) = keys_opt else {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL BLE_AUTH] slot={} verified=false reason=confirm_sig_or_dh_invalid",
-                        slot
-                    );
+                    self.request_ble_disconnect(slot, "confirm_sig_or_dh_invalid");
                     return;
                 };
-                self.finish_ble_slot_verified(slot, &peer_init_copy, keys, now);
+                if let Err(reason) = self.check_ble_peer_policy(slot, &peer_init_copy) {
+                    self.request_ble_disconnect(slot, reason);
+                    return;
+                }
+                self.piconet.touch_peer(slot, ble_rssi_dbm, now);
+                self.finish_ble_slot_verified(slot, &peer_init_copy, keys, None, now);
             }
         }
     }
@@ -4993,11 +5121,33 @@ impl<
 
     /// Pop the next queued outbound BLE frame in strict FIFO order along with `(len, origin_slot, target_slot)`.
     ///
-    /// Strict FIFO preserves monotonic per-slot `KSLF` sequence ordering on the wire.
+    /// Dedicated `KSLA` v2 control frames are drained ahead of `KSLF` traffic so data fan-out can
+    /// never starve or drop `Init`/`Resp`/`Confirm`. Strict FIFO preserves monotonic per-slot `KSLF`
+    /// sequence ordering on the wire.
     pub fn pop_ble_tx_frame_routed(
         &mut self,
         out: &mut [u8],
     ) -> Option<(usize, Option<usize>, Option<usize>)> {
+        let kcap = self.ksla_tx_queue.len();
+        if self.ksla_tx_q_len > 0 && kcap > 0 {
+            let head = usize::from(self.ksla_tx_q_head) % kcap;
+            let kslot = self.ksla_tx_queue.get_mut(head)?;
+            let len = usize::from(kslot.len);
+            if !kslot.used || len == 0 || len > out.len() {
+                return None;
+            }
+            let target = usize::from(kslot.target_slot);
+            if let (Some(src), Some(dst)) = (kslot.buf.get(..len), out.get_mut(..len)) {
+                dst.copy_from_slice(src);
+            }
+            kslot.used = false;
+            kslot.len = 0;
+            kslot.target_slot = 0;
+            self.ksla_tx_q_head = ((head + 1) % kcap) as u8;
+            self.ksla_tx_q_len = self.ksla_tx_q_len.saturating_sub(1);
+            self.display_dirty = true;
+            return Some((len, None, Some(target)));
+        }
         let cap = self.ble_tx_queue.len();
         if self.ble_tx_q_len == 0 || cap == 0 {
             return None;
@@ -5026,20 +5176,42 @@ impl<
         Some((len, origin, target))
     }
 
+    fn enqueue_ksla_tx(&mut self, target_slot: usize, frame: &[u8], tag: &'static str) -> bool {
+        if self.fault_mode.is_some()
+            || frame.is_empty()
+            || frame.len() > KSLA_TX_BUF_LEN
+            || target_slot >= MAX_PICONET_PEERS
+        {
+            return false;
+        }
+        let cap = self.ksla_tx_queue.len();
+        if usize::from(self.ksla_tx_q_len) >= cap || cap == 0 {
+            return false;
+        }
+        let tail = (usize::from(self.ksla_tx_q_head) + usize::from(self.ksla_tx_q_len)) % cap;
+        if let Some(slot) = self.ksla_tx_queue.get_mut(tail) {
+            if let Some(dst) = slot.buf.get_mut(..frame.len()) {
+                dst.copy_from_slice(frame);
+            }
+            slot.len = frame.len() as u8;
+            slot.target_slot = target_slot as u8;
+            slot.used = true;
+            self.ksla_tx_q_len = self.ksla_tx_q_len.saturating_add(1);
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL BLE_TX] tag={} len={}",
+                tag,
+                frame.len()
+            );
+            return true;
+        }
+        false
+    }
+
     fn enqueue_ble_tx(&mut self, frame: &[u8], tag: &'static str) -> bool {
         let orig_non_lora = self.ble_only;
         let mesh_id = self.effective_mesh_id();
-        let allow_unverified_beacon = tag == "BEACON" || tag == "BLE_BEACON";
-        self.enqueue_ble_wire_for_slots(
-            None,
-            None,
-            frame,
-            orig_non_lora,
-            mesh_id,
-            None,
-            allow_unverified_beacon,
-            tag,
-        )
+        self.enqueue_ble_wire_for_slots(None, None, frame, orig_non_lora, mesh_id, None, false, tag)
     }
 
     fn enqueue_ble_tx_target(
@@ -5050,7 +5222,6 @@ impl<
     ) -> bool {
         let orig_non_lora = self.ble_only;
         let mesh_id = self.effective_mesh_id();
-        let allow_unverified = tag == "BEACON" || tag == "BLE_BEACON";
         self.enqueue_ble_wire_for_slots(
             None,
             Some(target_slot),
@@ -5058,7 +5229,7 @@ impl<
             orig_non_lora,
             mesh_id,
             None,
-            allow_unverified,
+            false,
             tag,
         )
     }
@@ -5080,6 +5251,9 @@ impl<
         }
         let mut any_queued = false;
         for slot in 0..MAX_PICONET_PEERS {
+            if usize::from(self.ble_tx_q_len) >= self.ble_tx_queue.len() {
+                break;
+            }
             if !self.piconet.is_slot_connected(slot) {
                 continue;
             }
@@ -5230,6 +5404,24 @@ impl<
         };
 
         let hops_taken = hdr.hop_start.saturating_sub(hdr.hop_limit);
+        // Must-Fix #1 & #2: Accept a radio-less hub's vouch ONLY when the hub's own verified
+        // NodeId is owner-approved (`ble_bridge_allowlist` or pinned in `KeyStore`), `orig_non_lora`
+        // is set, `vouched_src_id` equals the inner `hdr.src_id` (not the hub itself), and the
+        // frame arrived exactly 1 hop through the hub (`hop_limit + 1 == hop_start`).
+        if let (Some(rx_slot), Some(meta)) = (ble_slot, auth_meta) {
+            if let Some(verified_peer) = self.piconet.verified_peer_id(rx_slot) {
+                if self.piconet.verified_peer_radio_less(rx_slot)
+                    && self.is_ble_bridge_allowed(&verified_peer)
+                    && meta.orig_non_lora
+                    && meta.vouched_src_id == Some(hdr.src_id)
+                    && hdr.src_id != verified_peer
+                    && hdr.hop_limit.saturating_add(1) == hdr.hop_start
+                {
+                    self.piconet
+                        .record_hub_vouched_handheld(rx_slot, hdr.src_id, now);
+                }
+            }
+        }
         let mut src_hex = [0u8; 16];
         encode_hex_8(&hdr.src_id, &mut src_hex);
         let src_str = core::str::from_utf8(&src_hex).unwrap_or("?");
@@ -6048,10 +6240,12 @@ impl<
         //   3. Either:
         //      (a) Direct verified peer: `hdr.src_id == verified_peer`, `hop_limit == hop_start`,
         //          and peer is radio-less OR has a different signed `mesh_id`; OR
-        //      (b) Handheld behind verified radio-less hub: `verified_peer_radio_less(rx_slot)`,
+        //      (b) Handheld behind an OWNER-APPROVED verified radio-less hub:
+        //          `verified_peer_radio_less(rx_slot)`, `is_ble_bridge_allowed(&verified_peer)`,
         //          `meta.vouched_src_id == Some(hdr.src_id)`, `hdr.src_id != verified_peer`,
         //          and `hop_limit + 1 == hop_start` (one BLE hop through hub, never gains reach).
-        //   4. Owner allow-list (`ble_bridge_allowlist` OR pinned in `KeyStore`).
+        //   4. Owner allow-list (`ble_bridge_allowlist` OR pinned in `KeyStore`) on the source
+        //      (AND on the vouching hub in Case B).
         //   5. Deny-only interim `origin_mesh_id` guard + dedicated 20% bridge sub-budget (shared
         //      out of the 70% relay/bridge pool).
         if let Some(rx_slot) = ble_slot {
@@ -6082,13 +6276,16 @@ impl<
                         && hdr.src_id != verified_peer
                         && hdr.hop_limit.saturating_add(1) == hdr.hop_start;
                     if direct_ok || hub_handheld_ok {
-                        if !self.is_ble_bridge_allowed(&hdr.src_id) {
+                        let hub_allowed =
+                            !hub_handheld_ok || self.is_ble_bridge_allowed(&verified_peer);
+                        if !hub_allowed || !self.is_ble_bridge_allowed(&hdr.src_id) {
                             self.ble_bridge_dropped_policy =
                                 self.ble_bridge_dropped_policy.saturating_add(1);
                             let _ = writeln!(
                                 ConsoleWriter(&mut self.console),
-                                "[KESTREL BLE_BRIDGE] drop=not_allowlisted src={} drops_pol={}",
+                                "[KESTREL BLE_BRIDGE] drop=not_allowlisted src={} hub_allowed={} drops_pol={}",
                                 src_str,
+                                hub_allowed,
                                 self.ble_bridge_dropped_policy
                             );
                         } else {
@@ -6098,22 +6295,33 @@ impl<
                                     .build_ble_bridge_lora_relay(frame, now, &mut bridge_out);
                             if blen > 0 {
                                 if let Some(bf) = bridge_out.get(..blen) {
+                                    let airtime_ms = kestrel_core::routing::lora_airtime_ms(
+                                        bf.len(),
+                                        self.lora_cfg.spreading_factor,
+                                        self.lora_cfg.bandwidth_khz,
+                                        self.lora_cfg.coding_rate_denom,
+                                        self.lora_cfg.preamble_syms,
+                                    )
+                                    .unwrap_or(240);
+                                    let slot_ms = u64::from(airtime_ms).saturating_add(40).max(300);
                                     let mut rb = [0u8; 2];
-                                    let jitter = if self.rng.fill_bytes(&mut rb).is_ok() {
-                                        u64::from(u16::from_le_bytes(rb) % 180)
+                                    let rand_u16 = if self.rng.fill_bytes(&mut rb).is_ok() {
+                                        u16::from_le_bytes(rb)
                                     } else {
-                                        60
+                                        u16::from_le_bytes([own_id[6], own_id[7]])
                                     };
+                                    let bridge_delay_ms =
+                                        160u64.saturating_add(u64::from(rand_u16 % 10) * slot_ms);
                                     let _ = writeln!(
                                         ConsoleWriter(&mut self.console),
                                         "[KESTREL RELAY_QUEUE] type={:?} src={} new_hop_limit={} delay_ms={} mode=ble_bridge vouched={}",
                                         hdr.frame_type,
                                         src_str,
                                         hdr.hop_limit.saturating_sub(1),
-                                        160 + jitter,
+                                        bridge_delay_ms,
                                         hub_handheld_ok
                                     );
-                                    self.enqueue_bridge_tx(bf, now.saturating_add(160 + jitter));
+                                    self.enqueue_bridge_tx(bf, now.saturating_add(bridge_delay_ms));
                                 }
                             } else if !self.node.can_transmit_ble_bridge_airtime(frame.len()) {
                                 self.ble_bridge_dropped_duty =
@@ -9156,7 +9364,13 @@ impl<
 
     fn initiate_dm_to_via(&mut self, peer_id: [u8; 8], now: u64, via_ble: bool) -> bool {
         let direct_ble_slot = self.piconet.verified_slot_for(&peer_id, now);
-        let send_via_ble = via_ble || direct_ble_slot.is_some();
+        let hub_ble_slot = if direct_ble_slot.is_none() {
+            self.piconet.verified_hub_slot_for_handheld(&peer_id, now)
+        } else {
+            None
+        };
+        let ble_target_slot = direct_ble_slot.or(hub_ble_slot);
+        let send_via_ble = via_ble || ble_target_slot.is_some();
         if self.fault_mode.is_some()
             || (!send_via_ble && self.is_tx_blocked_region_unset())
             || (send_via_ble && self.piconet.connected_count() == 0)
@@ -9193,7 +9407,13 @@ impl<
         let Ok(seq) = self.node.alloc_wire_seq() else {
             return false;
         };
-        let hops = if direct_ble_slot.is_some() { 1 } else { 3 };
+        let hops = if direct_ble_slot.is_some() {
+            1
+        } else if hub_ble_slot.is_some() {
+            2
+        } else {
+            3
+        };
         let hdr = FrameHeader {
             hop_limit: hops,
             transit_flags: 0,
@@ -9237,7 +9457,7 @@ impl<
                 hs,
                 initiated_ms: now,
             });
-            let queued = if let Some(slot) = direct_ble_slot {
+            let queued = if let Some(slot) = ble_target_slot {
                 self.enqueue_ble_tx_target(slot, f, "BLE_HS_MSG1")
             } else if via_ble {
                 self.enqueue_ble_tx(f, "BLE_HS_MSG1")
@@ -9277,9 +9497,16 @@ impl<
         ok_to_bridge: bool,
         now: u64,
     ) -> bool {
-        // RFC-0006 §2.3: Direct verified BLE peer fast path uses 0 LoRa airtime.
+        // RFC-0006 §2.3: Direct verified BLE peer (or handheld behind an owner-approved radio-less
+        // hub) fast path uses 0 LoRa airtime.
         let direct_ble_slot = self.piconet.verified_slot_for(&peer_id, now);
-        let via_ble = self.ble_only || direct_ble_slot.is_some();
+        let hub_ble_slot = if direct_ble_slot.is_none() {
+            self.piconet.verified_hub_slot_for_handheld(&peer_id, now)
+        } else {
+            None
+        };
+        let ble_target_slot = direct_ble_slot.or(hub_ble_slot);
+        let via_ble = self.ble_only || ble_target_slot.is_some();
         if self.fault_mode.is_some()
             || (!via_ble && self.is_tx_blocked_region_unset())
             || (via_ble && self.piconet.connected_count() == 0)
@@ -9308,12 +9535,13 @@ impl<
             self.node.next_hop_for(peer_id, now).unwrap_or(0)
         };
         let payload = cbor.get(..cbor_len).unwrap_or(&[]);
-        let send_res = if direct_ble_slot.is_some() {
+        let send_res = if ble_target_slot.is_some() {
+            let hops = if direct_ble_slot.is_some() { 1 } else { 2 };
             self.node
                 .send_dm_directed_via(
                     peer_id,
                     payload,
-                    1,
+                    hops,
                     true,
                     ok_to_bridge,
                     new_dh,
@@ -9339,35 +9567,21 @@ impl<
                 )
                 .map(|n| (n, false))
         } else {
-            match self.node.send_dm_directed(
-                peer_id,
-                payload,
-                3,
-                true,
-                ok_to_bridge,
-                new_dh,
-                now,
-                false,
-                &mut frame,
-            ) {
-                Ok(n) => Ok((n, true)),
-                Err(NodeError::DutyCycleExceeded) if self.piconet.connected_count() > 0 => self
-                    .node
-                    .send_dm_directed_via(
-                        peer_id,
-                        payload,
-                        3,
-                        true,
-                        ok_to_bridge,
-                        new_dh,
-                        now,
-                        false,
-                        true,
-                        &mut frame,
-                    )
-                    .map(|n| (n, false)),
-                Err(e) => Err(e),
-            }
+            // LoRa peer: NEVER silently fall back to BLE-only when LoRa duty cycle is spent;
+            // fail honestly so the caller knows the DM was not queued for LoRa.
+            self.node
+                .send_dm_directed(
+                    peer_id,
+                    payload,
+                    3,
+                    true,
+                    ok_to_bridge,
+                    new_dh,
+                    now,
+                    false,
+                    &mut frame,
+                )
+                .map(|n| (n, true))
         };
         dh_buf.zeroize();
         let Ok((n, send_lora)) = send_res else {
@@ -9376,7 +9590,7 @@ impl<
         let Some(f) = frame.get(..n) else {
             return false;
         };
-        let queued = if let Some(slot) = direct_ble_slot {
+        let queued = if let Some(slot) = ble_target_slot {
             self.enqueue_ble_tx_target(slot, f, "BLE_DM")
         } else if !send_lora {
             self.enqueue_ble_tx(f, "BLE_DM")

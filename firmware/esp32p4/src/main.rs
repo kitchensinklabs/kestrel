@@ -666,7 +666,13 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                 kb_open = app_ref.kb_open();
             }
 
-            while let Some(len) = app_ref.pop_ble_tx_frame(&mut ble_tx_buf) {
+            while let Some(slot) = app_ref.take_ble_disconnect_request() {
+                ble_piconet::request_disconnect(slot);
+            }
+            while !BLE_TX_QUEUE.is_full() {
+                let Some(len) = app_ref.pop_ble_tx_frame(&mut ble_tx_buf) else {
+                    break;
+                };
                 let mut pkt = BleFramePkt {
                     buf: [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN],
                     len,

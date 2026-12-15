@@ -16,6 +16,7 @@ use core::sync::atomic::{AtomicU16, Ordering};
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
+use embassy_sync::signal::Signal;
 use kestrel_core::piconet::{
     is_ble_auth_frame, BleChannel, BleChunkFramer, BleChunkReassembler, BleLinkAuthMsg,
     PiconetInfoRecord, BLE_AUTH_MAX_FRAME_LEN, BLE_PICONET_INFO_UUID, BLE_PICONET_RX_UUID,
@@ -81,6 +82,17 @@ pub static BLE_RX_QUEUE: Channel<CriticalSectionRawMutex, BleFramePkt, 4> = Chan
 pub static BLE_TX_QUEUE: Channel<CriticalSectionRawMutex, BleFramePkt, 4> = Channel::new();
 /// BLE connection state changes -> `BenchApp`.
 pub static BLE_EVENT_QUEUE: Channel<CriticalSectionRawMutex, BleLinkEvent, 8> = Channel::new();
+
+static BLE_DISCONNECT_SIGNALS: [Signal<CriticalSectionRawMutex, ()>; 4] =
+    [Signal::new(), Signal::new(), Signal::new(), Signal::new()];
+
+/// Request an active BLE disconnect for `slot` from `BenchApp` (e.g. unsubscribed stall,
+/// `KSLA` v2 timeout, half-open `Confirm` stall, or policy rejection).
+pub fn request_disconnect(slot: usize) {
+    if let Some(sig) = BLE_DISCONNECT_SIGNALS.get(slot) {
+        sig.signal(());
+    }
+}
 
 #[cfg(feature = "ble-peripheral")]
 static SLOT_TX_QUEUES: [Channel<CriticalSectionRawMutex, BleFramePkt, 2>; 4] = [
@@ -342,7 +354,7 @@ pub async fn run_ble_piconet(
         let active_mtu = &active_mtu;
         let rx_char = &rx_char;
         async move {
-            use embassy_futures::select::{select, Either};
+            use embassy_futures::select::{select3, Either3};
             let mut slot_tx_seq: u8 = 0;
             loop {
                 while SLOT_TX_QUEUES[slot].try_receive().is_ok() {}
@@ -402,10 +414,26 @@ pub async fn run_ble_piconet(
 
                 scratch.reasm.reset();
                 let mut cccd_subscribed = false;
+                BLE_DISCONNECT_SIGNALS[slot].reset();
 
                 loop {
-                    match select(conn.next(), SLOT_TX_QUEUES[slot].receive()).await {
-                        Either::Second(tx_pkt) => {
+                    match select3(
+                        conn.next(),
+                        SLOT_TX_QUEUES[slot].receive(),
+                        BLE_DISCONNECT_SIGNALS[slot].wait(),
+                    )
+                    .await
+                    {
+                        Either3::Third(()) => {
+                            if let Some(m) = active_mtu.get(slot) {
+                                m.store(0, Ordering::Relaxed);
+                            }
+                            while SLOT_TX_QUEUES[slot].try_receive().is_ok() {}
+                            log("[KESTREL BLE_DRV] role=peripheral transport=nrf_sdc state=engine_disconnect\r\n");
+                            let _ = BLE_EVENT_QUEUE.try_send(BleLinkEvent::Disconnected(slot));
+                            break;
+                        }
+                        Either3::Second(tx_pkt) => {
                             if cccd_subscribed {
                                 notify_slot_frame(
                                     rx_char,
@@ -417,7 +445,7 @@ pub async fn run_ble_piconet(
                                 .await;
                             }
                         }
-                        Either::First(GattConnectionEvent::Disconnected { .. }) => {
+                        Either3::First(GattConnectionEvent::Disconnected { .. }) => {
                             if let Some(m) = active_mtu.get(slot) {
                                 m.store(0, Ordering::Relaxed);
                             }
@@ -426,7 +454,7 @@ pub async fn run_ble_piconet(
                             let _ = BLE_EVENT_QUEUE.try_send(BleLinkEvent::Disconnected(slot));
                             break;
                         }
-                        Either::First(GattConnectionEvent::Gatt { event }) => {
+                        Either3::First(GattConnectionEvent::Gatt { event }) => {
                             if let Some(m) = active_mtu.get(slot) {
                                 m.store(conn.raw().att_mtu(), Ordering::Relaxed);
                             }
@@ -477,7 +505,7 @@ pub async fn run_ble_piconet(
                                 GattEvent::NotAllowed(_) => {}
                             }
                         }
-                        Either::First(_) => {
+                        Either3::First(_) => {
                             if let Some(m) = active_mtu.get(slot) {
                                 m.store(conn.raw().att_mtu(), Ordering::Relaxed);
                             }
@@ -531,8 +559,7 @@ pub async fn run_ble_piconet(
     log: fn(&str),
 ) {
     use embassy_futures::join::join;
-    use embassy_futures::select::{select, Either};
-    use embassy_sync::signal::Signal;
+    use embassy_futures::select::{select, select3, Either, Either3};
     use embassy_time::{Duration, Instant, Timer};
 
     struct PiconetScanHandler {
@@ -720,10 +747,21 @@ pub async fn run_ble_piconet(
                 let mut reasm = BleChunkReassembler::new();
                 let mut rx_frame = [0u8; kestrel_core::piconet::BLE_MAX_FRAME_LEN];
                 let mut chunk_buf = [0u8; 244];
+                BLE_DISCONNECT_SIGNALS[0].reset();
 
                 loop {
-                    match select(sub.next(), BLE_TX_QUEUE.receive()).await {
-                        Either::First(notif) => {
+                    match select3(
+                        sub.next(),
+                        BLE_TX_QUEUE.receive(),
+                        BLE_DISCONNECT_SIGNALS[0].wait(),
+                    )
+                    .await
+                    {
+                        Either3::Third(()) => {
+                            log("[KESTREL BLE_DRV] role=central transport=nrf_sdc state=engine_disconnect\r\n");
+                            return;
+                        }
+                        Either3::First(notif) => {
                             let now_ms = Instant::now().as_millis();
                             if let Ok(Some(done)) =
                                 reasm.push_chunk(notif.as_ref(), now_ms, &mut rx_frame)
@@ -757,7 +795,7 @@ pub async fn run_ble_piconet(
                                 }
                             }
                         }
-                        Either::Second(tx_pkt) => {
+                        Either3::Second(tx_pkt) => {
                             if tx_pkt.target_slot != BLE_SLOT_ALL && tx_pkt.target_slot != 0 {
                                 continue;
                             }

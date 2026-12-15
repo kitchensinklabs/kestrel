@@ -26,8 +26,18 @@ pub const BLE_AUTH_RESEND_MS: u64 = 1_000;
 /// Maximum `KSLA` v2 `Init` transmission attempts per connection.
 pub const BLE_AUTH_MAX_ATTEMPTS: u8 = 5;
 
-/// Unverified BLE slot authentication timeout after CCCD subscribe (`10 s`).
+/// Unverified BLE slot authentication timeout after connect/subscribe (`10 s`).
 pub const BLE_AUTH_TIMEOUT_MS: u64 = 10_000;
+
+/// Interval between `KSLA` v2 `Confirm` resends while awaiting first valid `KSLF` (`2 s`).
+pub const BLE_AUTH_CONFIRM_RESEND_MS: u64 = 2_000;
+
+/// Maximum `KSLA` v2 `Confirm` transmission attempts per connection.
+pub const BLE_AUTH_CONFIRM_MAX_ATTEMPTS: u8 = 3;
+
+/// Half-open stall timeout: if a `Verified` slot receives zero valid `KSLF` frames within `12 s`,
+/// treat the link as half-open (e.g. lost `Confirm`), zeroize keys, and disconnect to recover.
+pub const BLE_AUTH_CONFIRM_TIMEOUT_MS: u64 = 12_000;
 
 /// Maximum inbound `KSLA` v2 auth frames accepted per slot in a 5-second window (CPU DoS guard).
 pub const BLE_AUTH_RX_MAX_PER_5S: u8 = 8;
@@ -46,12 +56,18 @@ enum BleSlotAuthState {
     RespSent {
         peer_init: BleLinkHello,
         local_resp: BleLinkHello,
+        resp_ed_sig: [u8; 64],
         local_eph_priv: [u8; 32],
     },
     Verified {
         keys: BleLinkSessionKeys,
         tx_seq: u32,
         last_rx_seq: u32,
+        confirmed_rx: bool,
+        verified_at_ms: u64,
+        confirm_resend: Option<([u8; 8], [u8; 8], [u8; 64])>,
+        confirm_last_sent_ms: u64,
+        confirm_attempts: u8,
     },
     TimedOut,
 }
@@ -218,6 +234,9 @@ impl PiconetManager {
 
     /// Mark connected `slot` as CCCD-subscribed (ready to transmit `KSLA` v2 notifications).
     pub fn set_slot_subscribed(&mut self, slot: usize, now_ms: u64) -> bool {
+        if matches!(self.auth.get(slot), Some(BleSlotAuthState::TimedOut)) {
+            return false;
+        }
         let Some(entry) = self.peers.get_mut(slot) else {
             return false;
         };
@@ -323,27 +342,132 @@ impl PiconetManager {
         None
     }
 
-    /// Check whether unverified `slot` has exceeded `BLE_AUTH_TIMEOUT_MS` since subscribing;
-    /// transitions to `TimedOut` (zeroizing ephemeral keys) and returns `true` once on expiry.
-    pub fn poll_auth_timeout(&mut self, slot: usize, now_ms: u64) -> bool {
-        let Some(p) = self.peers.get(slot) else {
-            return false;
-        };
-        if !p.connected || !p.subscribed || p.verified_node_id.is_some() {
-            return false;
+    /// Check whether `slot` has exceeded any authentication liveness timeout:
+    /// - unsubscribed peripheral stall (`10 s` after connect without CCCD write),
+    /// - unverified `KSLA` v2 timeout (`10 s` after subscribe), or
+    /// - half-open `Verified` stall (`12 s` with zero valid `KSLF` frames received).
+    ///
+    /// Transitions to `TimedOut` (zeroizing all keys and clearing verified state) and returns
+    /// the timeout reason once on expiry so the caller can trigger an active BLE disconnect.
+    pub fn poll_auth_timeout(&mut self, slot: usize, now_ms: u64) -> Option<&'static str> {
+        let p = self.peers.get_mut(slot)?;
+        if !p.connected {
+            return None;
+        }
+        let a = self.auth.get_mut(slot)?;
+        if matches!(a, BleSlotAuthState::TimedOut) {
+            return None;
+        }
+        if let BleSlotAuthState::Verified {
+            confirmed_rx,
+            verified_at_ms,
+            ..
+        } = a
+        {
+            if !*confirmed_rx
+                && now_ms.saturating_sub(*verified_at_ms) >= BLE_AUTH_CONFIRM_TIMEOUT_MS
+            {
+                a.clear_and_zeroize();
+                *a = BleSlotAuthState::TimedOut;
+                p.verified_node_id = None;
+                p.verified_radio_less = false;
+                p.verified_mesh_id = 0;
+                p.vouched_handhelds = [([0u8; 8], 0); 4];
+                return Some("confirm_stall_timeout");
+            }
+            return None;
+        }
+        if p.verified_node_id.is_some() {
+            return None;
         }
         if now_ms.saturating_sub(p.connected_at_ms) < BLE_AUTH_TIMEOUT_MS {
-            return false;
+            return None;
         }
-        let Some(a) = self.auth.get_mut(slot) else {
-            return false;
+        let reason = if p.subscribed {
+            "auth_timeout"
+        } else {
+            "unsubscribed_timeout"
         };
-        if matches!(a, BleSlotAuthState::TimedOut) {
-            return false;
-        }
         a.clear_and_zeroize();
         *a = BleSlotAuthState::TimedOut;
-        true
+        Some(reason)
+    }
+
+    /// Abort `KSLA` v2 authentication on `slot` (e.g. policy reject or invalid signature/DH),
+    /// zeroizing all session/ephemeral keys, clearing verified state, and marking `TimedOut` so
+    /// no further handshakes proceed before the driver drops the BLE connection.
+    pub fn abort_slot_auth(&mut self, slot: usize) {
+        if let Some(a) = self.auth.get_mut(slot) {
+            a.clear_and_zeroize();
+            *a = BleSlotAuthState::TimedOut;
+        }
+        if let Some(p) = self.peers.get_mut(slot) {
+            p.verified_node_id = None;
+            p.verified_radio_less = false;
+            p.verified_mesh_id = 0;
+            p.vouched_handhelds = [([0u8; 8], 0); 4];
+        }
+    }
+
+    /// Returns `true` when `slot` has timed out or been aborted pending driver disconnect.
+    #[must_use]
+    pub fn is_slot_auth_aborted(&self, slot: usize) -> bool {
+        matches!(self.auth.get(slot), Some(BleSlotAuthState::TimedOut))
+    }
+
+    /// Check whether an Initiator `Verified` slot awaiting its first valid `KSLF` should resend
+    /// its cached `KSLA` v2 `Confirm` message to recover from a dropped `Confirm`.
+    pub fn poll_auth_confirm_resend(
+        &mut self,
+        slot: usize,
+        now_ms: u64,
+    ) -> Option<([u8; 8], [u8; 8], [u8; 64])> {
+        if !self.is_slot_subscribed(slot) {
+            return None;
+        }
+        let a = self.auth.get_mut(slot)?;
+        if let BleSlotAuthState::Verified {
+            confirmed_rx,
+            confirm_resend,
+            confirm_last_sent_ms,
+            confirm_attempts,
+            ..
+        } = a
+        {
+            if !*confirmed_rx
+                && *confirm_attempts < BLE_AUTH_CONFIRM_MAX_ATTEMPTS
+                && now_ms.saturating_sub(*confirm_last_sent_ms) >= BLE_AUTH_CONFIRM_RESEND_MS
+            {
+                if let Some(conf) = *confirm_resend {
+                    *confirm_last_sent_ms = now_ms;
+                    *confirm_attempts = confirm_attempts.saturating_add(1);
+                    return Some(conf);
+                }
+            }
+        }
+        None
+    }
+
+    /// If `slot` is an Initiator in `Verified` awaiting its first `KSLF` (`!confirmed_rx`),
+    /// return its cached `Confirm` tuple so a duplicate `Resp` from the peer triggers immediate
+    /// `Confirm` re-transmission instead of tearing down or re-keying.
+    #[must_use]
+    pub fn cached_confirm_for_unconfirmed_slot(
+        &self,
+        slot: usize,
+        responder_id: &[u8; 8],
+    ) -> Option<([u8; 8], [u8; 8], [u8; 64])> {
+        if !self.is_slot_connected(slot) {
+            return None;
+        }
+        match self.auth.get(slot)? {
+            BleSlotAuthState::Verified {
+                confirmed_rx: false,
+                confirm_resend: Some(conf),
+                ..
+            } if &conf.1 == responder_id => Some(*conf),
+            _ => None,
+        }
     }
 
     /// Borrow pending Initiator `(local_init, local_eph_priv)` for `slot`, if in `InitSent`.
@@ -362,12 +486,14 @@ impl PiconetManager {
         }
     }
 
-    /// Record Responder state (`RespSent`) after replying to `peer_init`.
+    /// Record Responder state (`RespSent`) after replying to `peer_init`, caching `resp_ed_sig`
+    /// so an identical `Init` resend replays the exact same `Resp` without re-keying.
     pub fn set_auth_resp_sent(
         &mut self,
         slot: usize,
         peer_init: BleLinkHello,
         local_resp: BleLinkHello,
+        resp_ed_sig: [u8; 64],
         local_eph_priv: [u8; 32],
     ) -> bool {
         if !self.is_slot_connected(slot) {
@@ -380,9 +506,33 @@ impl PiconetManager {
         *a = BleSlotAuthState::RespSent {
             peer_init,
             local_resp,
+            resp_ed_sig,
             local_eph_priv,
         };
         true
+    }
+
+    /// If `slot` is already in `RespSent` for the exact same `peer_init` (e.g. a 1 s `Init`
+    /// resend crossed our `Resp` in flight), return the cached `(local_resp, resp_ed_sig)` so
+    /// the Responder retransmits identically without re-keying.
+    #[must_use]
+    pub fn cached_resp_for_init(
+        &self,
+        slot: usize,
+        init_hello: &BleLinkHello,
+    ) -> Option<(BleLinkHello, [u8; 64])> {
+        if !self.is_slot_connected(slot) {
+            return None;
+        }
+        match self.auth.get(slot)? {
+            BleSlotAuthState::RespSent {
+                peer_init,
+                local_resp,
+                resp_ed_sig,
+                ..
+            } if peer_init == init_hello => Some((*local_resp, *resp_ed_sig)),
+            _ => None,
+        }
     }
 
     /// Borrow pending Responder `(peer_init, local_resp, local_eph_priv)` for `slot`, if in `RespSent`.
@@ -407,11 +557,15 @@ impl PiconetManager {
 
     /// Complete mutual `KSLA` v2 verification for connected `slot`, storing directional link keys
     /// and signed peer capabilities (`radio_less`, `mesh_id`), and zeroizing ephemeral private keys.
+    ///
+    /// `confirm_resend` is `Some((initiator_id, responder_id, ed_sig))` on the Initiator side so
+    /// a lost `Confirm` can be retransmitted until the first valid `KSLF` arrives (`confirmed_rx`).
     pub fn complete_slot_verified(
         &mut self,
         slot: usize,
         peer_hello: &BleLinkHello,
         keys: BleLinkSessionKeys,
+        confirm_resend: Option<([u8; 8], [u8; 8], [u8; 64])>,
         now_ms: u64,
     ) -> bool {
         let Some(entry) = self.peers.get_mut(slot) else {
@@ -428,6 +582,11 @@ impl PiconetManager {
             keys,
             tx_seq: 0,
             last_rx_seq: 0,
+            confirmed_rx: false,
+            verified_at_ms: now_ms,
+            confirm_resend,
+            confirm_last_sent_ms: now_ms,
+            confirm_attempts: 1,
         };
         entry.verified_node_id = Some(peer_hello.node_id);
         entry.verified_radio_less = peer_hello.is_radio_less();
@@ -437,6 +596,20 @@ impl PiconetManager {
         entry.dm_fast_path_demoted = false;
         entry.last_seen_ms = now_ms;
         true
+    }
+
+    /// Returns `true` once `slot` has both completed `KSLA` v2 AND received at least one valid
+    /// `KSLF`-authenticated frame from the peer (proving the link is not half-open).
+    #[must_use]
+    pub fn is_slot_confirmed(&self, slot: usize) -> bool {
+        self.is_slot_connected(slot)
+            && matches!(
+                self.auth.get(slot),
+                Some(BleSlotAuthState::Verified {
+                    confirmed_rx: true,
+                    ..
+                })
+            )
     }
 
     /// Seal a Kestrel wire frame into a MAC-authenticated `KSLF` envelope for verified `slot`.
@@ -467,7 +640,8 @@ impl PiconetManager {
         Ok(len)
     }
 
-    /// Verify and unwrap an inbound `KSLF` envelope on verified `slot`, advancing `last_rx_seq`.
+    /// Verify and unwrap an inbound `KSLF` envelope on verified `slot`, advancing `last_rx_seq`
+    /// and marking the slot confirmed (`confirmed_rx = true`).
     pub fn open_slot_frame(
         &mut self,
         slot: usize,
@@ -478,13 +652,19 @@ impl PiconetManager {
             return Err(BleFrameError::UnexpectedChunk);
         }
         let Some(BleSlotAuthState::Verified {
-            keys, last_rx_seq, ..
+            keys,
+            last_rx_seq,
+            confirmed_rx,
+            confirm_resend,
+            ..
         }) = self.auth.get_mut(slot)
         else {
             return Err(BleFrameError::UnexpectedChunk);
         };
         let (meta, len) = open_ble_auth_frame(&keys.rx_key, *last_rx_seq, raw, payload_out)?;
         *last_rx_seq = meta.seq;
+        *confirmed_rx = true;
+        *confirm_resend = None;
         Ok((meta, len))
     }
 

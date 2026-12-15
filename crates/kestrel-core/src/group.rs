@@ -320,6 +320,7 @@ pub struct DecryptedGroupFrame {
 #[derive(Clone, Copy)]
 struct SymReplaySlot {
     used: bool,
+    ble_first_mask: u8,
     sender_id: [u8; 8],
     last_epoch: u16,
     max_seq: u32,
@@ -331,6 +332,7 @@ impl SymReplaySlot {
     const fn empty() -> Self {
         Self {
             used: false,
+            ble_first_mask: 0,
             sender_id: [0u8; 8],
             last_epoch: 0,
             max_seq: 0,
@@ -485,6 +487,7 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
             if !slot.used || slot.sender_id == sender_id {
                 *slot = SymReplaySlot {
                     used: true,
+                    ble_first_mask: 0,
                     sender_id,
                     last_epoch,
                     max_seq,
@@ -720,6 +723,7 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
                     slot.last_epoch = epoch;
                     slot.max_seq = seq;
                     slot.bitmap = 1;
+                    slot.ble_first_mask = 0;
                 } else if epoch == slot.last_epoch {
                     if seq > slot.max_seq {
                         let shift = seq - slot.max_seq;
@@ -727,6 +731,11 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
                             1
                         } else {
                             (slot.bitmap << shift) | 1
+                        };
+                        slot.ble_first_mask = if shift >= 8 {
+                            0
+                        } else {
+                            slot.ble_first_mask << shift
                         };
                         slot.max_seq = seq;
                     } else {
@@ -751,6 +760,7 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
         if let Some(dst) = self.sym_replay.get_mut(target) {
             *dst = SymReplaySlot {
                 used: true,
+                ble_first_mask: 0,
                 sender_id,
                 last_epoch: epoch,
                 max_seq: seq,
@@ -758,6 +768,45 @@ impl<const MAX_MEMBERS: usize> GroupChannel<MAX_MEMBERS> {
                 lru_tick: tick,
             };
         }
+    }
+
+    /// Mark that Mode B frame `(sender_id, epoch, seq)` arrived over BLE first and owes one LoRa relay.
+    pub fn mark_sym_ble_first_pending(&mut self, sender_id: [u8; 8], epoch: u16, seq: u32) {
+        for slot in &mut self.sym_replay {
+            if slot.used
+                && slot.sender_id == sender_id
+                && slot.last_epoch == epoch
+                && seq <= slot.max_seq
+            {
+                let diff = slot.max_seq - seq;
+                if diff < 8 {
+                    slot.ble_first_mask |= 1u8 << diff;
+                }
+                return;
+            }
+        }
+    }
+
+    /// Consume the pending BLE-first LoRa relay mark for Mode B frame `(sender_id, epoch, seq)`.
+    pub fn take_sym_ble_first_pending(&mut self, sender_id: [u8; 8], epoch: u16, seq: u32) -> bool {
+        for slot in &mut self.sym_replay {
+            if slot.used
+                && slot.sender_id == sender_id
+                && slot.last_epoch == epoch
+                && seq <= slot.max_seq
+            {
+                let diff = slot.max_seq - seq;
+                if diff < 8 {
+                    let bit = 1u8 << diff;
+                    if (slot.ble_first_mask & bit) != 0 {
+                        slot.ble_first_mask &= !bit;
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+        false
     }
 
     /// Encrypt (and in Mode A, Ed25519-sign) a `GROUP_DATA` frame into `out`.

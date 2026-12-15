@@ -235,6 +235,7 @@ impl OutboundEcho {
 #[derive(Clone, Copy)]
 struct ReplaySlot {
     used: bool,
+    ble_first_mask: u32,
     peer_id: [u8; 8],
     window: ReplayWindow,
     last_touch: u64,
@@ -244,6 +245,7 @@ impl ReplaySlot {
     const fn empty() -> Self {
         Self {
             used: false,
+            ble_first_mask: 0,
             peer_id: [0u8; 8],
             window: ReplayWindow::new(),
             last_touch: 0,
@@ -368,8 +370,6 @@ pub struct KestrelNode<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const 
     new_peers_in_window: u8,
     new_peer_relays_in_window: u8,
     relay_ring: RelaySeenRing<128>,
-    ble_only_accepted: [([u8; 12], u32); 16],
-    ble_only_accepted_cursor: u8,
     neighbors: NeighborTable<MAX_PEERS>,
     next_hops: NextHopTable<MAX_PEERS>,
     reliable_dm: ReliableDmQueue<MAX_LOCAL_PENDING_DM>,
@@ -445,8 +445,6 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             new_peers_in_window: 0,
             new_peer_relays_in_window: 0,
             relay_ring: const { RelaySeenRing::new(600_000) },
-            ble_only_accepted: const { [([0u8; 12], 0); 16] },
-            ble_only_accepted_cursor: 0,
             neighbors: const { NeighborTable::new(ROUTE_TTL_MS) },
             next_hops: const { NextHopTable::new(ROUTE_TTL_MS) },
             reliable_dm: const { ReliableDmQueue::new() },
@@ -643,36 +641,36 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         self.duty_cycle.record_tx(airtime);
     }
 
-    fn record_ble_only_accepted(&mut self, raw: &[u8], now_ms: u64) {
-        let Some(d12) = RelaySeenRing::<1>::frame_digest(raw) else {
-            return;
-        };
-        let ts_s = ((now_ms / 1_000) as u32).max(1);
-        for entry in &mut self.ble_only_accepted {
-            if entry.1 > 0 && entry.0 == d12 {
-                entry.1 = ts_s;
+    fn mark_ble_first_replay_pending(&mut self, peer_id: [u8; 8], epoch: u16, seq: u32) {
+        for slot in &mut self.replay {
+            if slot.used && slot.peer_id == peer_id {
+                let (max_ep, max_seq, _) = slot.window.raw_parts();
+                if max_ep == epoch && seq <= max_seq {
+                    let diff = max_seq - seq;
+                    if diff < 32 {
+                        slot.ble_first_mask |= 1u32 << diff;
+                    }
+                }
                 return;
             }
         }
-        let idx = usize::from(self.ble_only_accepted_cursor) % self.ble_only_accepted.len();
-        if let Some(slot) = self.ble_only_accepted.get_mut(idx) {
-            *slot = (d12, ts_s);
-            self.ble_only_accepted_cursor = self.ble_only_accepted_cursor.wrapping_add(1);
-        }
     }
 
-    fn take_ble_only_accepted(&mut self, raw: &[u8], now_ms: u64) -> bool {
-        let Some(d12) = RelaySeenRing::<1>::frame_digest(raw) else {
-            return false;
-        };
-        let cur_sec = ((now_ms / 1_000) as u32).max(1);
-        for entry in &mut self.ble_only_accepted {
-            if entry.1 > 0 && entry.0 == d12 {
-                let fresh = cur_sec.saturating_sub(entry.1) <= 60;
-                *entry = ([0u8; 12], 0);
-                if fresh {
-                    return true;
+    fn take_ble_first_replay_pending(&mut self, peer_id: [u8; 8], epoch: u16, seq: u32) -> bool {
+        for slot in &mut self.replay {
+            if slot.used && slot.peer_id == peer_id {
+                let (max_ep, max_seq, _) = slot.window.raw_parts();
+                if max_ep == epoch && seq <= max_seq {
+                    let diff = max_seq - seq;
+                    if diff < 32 {
+                        let bit = 1u32 << diff;
+                        if (slot.ble_first_mask & bit) != 0 {
+                            slot.ble_first_mask &= !bit;
+                            return true;
+                        }
+                    }
                 }
+                return false;
             }
         }
         false
@@ -1521,6 +1519,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 if !slot.used || slot.peer_id == peer_id {
                     *slot = ReplaySlot {
                         used: true,
+                        ble_first_mask: 0,
                         peer_id,
                         window: ReplayWindow::from_raw(ep, seq, bm),
                         last_touch: 0,
@@ -2117,8 +2116,19 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         let mark_protected = self.is_protected_replay_peer(peer_id);
         for slot in &mut self.replay {
             if slot.used && slot.peer_id == peer_id {
+                let (old_ep, old_seq, _) = slot.window.raw_parts();
                 let ok = slot.window.commit(epoch, seq);
                 if ok {
+                    if old_ep == 0 || epoch > old_ep {
+                        slot.ble_first_mask = 0;
+                    } else if seq > old_seq {
+                        let shift = seq - old_seq;
+                        slot.ble_first_mask = if shift >= 32 {
+                            0
+                        } else {
+                            slot.ble_first_mask << shift
+                        };
+                    }
                     slot.last_touch = touch;
                     if mark_protected {
                         self.replay_dirty = true;
@@ -2136,6 +2146,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 if ok {
                     *slot = ReplaySlot {
                         used: true,
+                        ble_first_mask: 0,
                         peer_id,
                         window: w,
                         last_touch: touch,
@@ -2165,6 +2176,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 if let Some(slot) = self.replay.get_mut(idx) {
                     *slot = ReplaySlot {
                         used: true,
+                        ble_first_mask: 0,
                         peer_id,
                         window: w,
                         last_touch: touch,
@@ -3403,7 +3415,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         // Security (KST-05): Evaluate relay & bridge uplink ONLY AFTER authentication/replay checks!
         // Dropped frames (AuthFailed / Replay / KeyStoreRejected / UnknownContext) are NEVER relayed
         // or uplinked to bridges, EXCEPT when a LoRa copy hits Replay/StaleBeacon SOLELY because its
-        // authenticated BLE copy arrived first (`ble_only_accepted`).
+        // authenticated BLE copy arrived first (tracked per-source beside each source's replay state
+        // so no other BLE peer can evict or flush it — PR #7 Must-Fix #3).
         let allow_forward = !matches!(event, RxEvent::Dropped(_));
         if !consumes_rf_duty_cycle
             && !addressed_to_us
@@ -3412,21 +3425,68 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             && !suppress_new_beacon_relay
             && raw.len() <= LORA_MAX_FRAME_LEN
         {
-            self.record_ble_only_accepted(raw, now_ms);
+            match event {
+                RxEvent::BeaconAccepted { src_id } => {
+                    self.keystore
+                        .mark_ble_beacon_relay_pending(&src_id, hdr.epoch, hdr.seq);
+                }
+                RxEvent::GroupDelivered {
+                    group_idx,
+                    src_id,
+                    individually_signed,
+                    ..
+                } => {
+                    if individually_signed {
+                        self.mark_ble_first_replay_pending(src_id, hdr.epoch, hdr.seq);
+                    } else if let Some(Some(grp)) = self.groups.get_mut(group_idx) {
+                        grp.mark_sym_ble_first_pending(src_id, hdr.epoch, hdr.seq);
+                    }
+                }
+                _ => {
+                    self.mark_ble_first_replay_pending(hdr.src_id, hdr.epoch, hdr.seq);
+                }
+            }
         }
-        let ble_first_lora_relay = consumes_rf_duty_cycle
-            && !addressed_to_us
-            && raw.len() <= LORA_MAX_FRAME_LEN
-            && matches!(
-                event,
-                RxEvent::Dropped(DropReason::Replay | DropReason::StaleBeacon)
-            )
-            && self.take_ble_only_accepted(raw, now_ms);
+        let ble_first_lora_relay =
+            if consumes_rf_duty_cycle && !addressed_to_us && raw.len() <= LORA_MAX_FRAME_LEN {
+                match event {
+                    RxEvent::Dropped(DropReason::StaleBeacon)
+                        if hdr.frame_type == FrameType::BeaconIdentity =>
+                    {
+                        self.keystore
+                            .take_ble_beacon_relay_pending(&hdr.src_id, hdr.epoch, hdr.seq)
+                    }
+                    RxEvent::Dropped(DropReason::Replay) => {
+                        let from_beacon = hdr.frame_type == FrameType::BeaconIdentity
+                            && self.keystore.take_ble_beacon_relay_pending(
+                                &hdr.src_id,
+                                hdr.epoch,
+                                hdr.seq,
+                            );
+                        if from_beacon
+                            || self.take_ble_first_replay_pending(hdr.src_id, hdr.epoch, hdr.seq)
+                        {
+                            true
+                        } else if hdr.frame_type == FrameType::GroupData {
+                            self.groups
+                                .iter_mut()
+                                .flatten()
+                                .find(|ch| *ch.group_tag() == hdr.dst_tag)
+                                .is_some_and(|ch| {
+                                    ch.take_sym_ble_first_pending(hdr.src_id, hdr.epoch, hdr.seq)
+                                })
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
         if ble_first_lora_relay && matches!(event, RxEvent::Dropped(DropReason::Replay)) {
             self.security_counters.replay_drops =
                 self.security_counters.replay_drops.saturating_sub(1);
-        } else if consumes_rf_duty_cycle && allow_forward && raw.len() <= LORA_MAX_FRAME_LEN {
-            let _ = self.take_ble_only_accepted(raw, now_ms);
         }
         // KA-32: Oversized BLE frames (> 255 B) and non-RF transports do not trigger LoRa RF relay
         // or charge the LoRa regional duty-cycle budget.

@@ -966,8 +966,14 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 if let Some((en, target_id)) = app.take_ble_uplink_request() {
                     ble_piconet::configure_uplink(en, target_id);
                 }
-                while let Some((len, origin, target)) = app.pop_ble_tx_frame_routed(&mut ble_tx_buf)
-                {
+                while let Some(slot) = app.take_ble_disconnect_request() {
+                    ble_piconet::request_disconnect(slot);
+                }
+                while !BLE_TX_QUEUE.is_full() {
+                    let Some((len, origin, target)) = app.pop_ble_tx_frame_routed(&mut ble_tx_buf)
+                    else {
+                        break;
+                    };
                     let mut pkt = BleFramePkt {
                         slot: origin.unwrap_or(ble_piconet::BLE_SLOT_ALL),
                         target_slot: target.unwrap_or(ble_piconet::BLE_SLOT_ALL),
@@ -1187,8 +1193,14 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
                 app.poll();
-                while let Some((len, origin, target)) = app.pop_ble_tx_frame_routed(&mut ble_tx_buf)
-                {
+                while let Some(slot) = app.take_ble_disconnect_request() {
+                    ble_piconet::request_disconnect(slot);
+                }
+                while !BLE_TX_QUEUE.is_full() {
+                    let Some((len, origin, target)) = app.pop_ble_tx_frame_routed(&mut ble_tx_buf)
+                    else {
+                        break;
+                    };
                     let mut pkt = BleFramePkt {
                         slot: origin.unwrap_or(ble_piconet::BLE_SLOT_ALL),
                         target_slot: target.unwrap_or(ble_piconet::BLE_SLOT_ALL),
@@ -1528,8 +1540,14 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
                 app.poll();
-                while let Some((len, origin, target)) = app.pop_ble_tx_frame_routed(&mut ble_tx_buf)
-                {
+                while let Some(slot) = app.take_ble_disconnect_request() {
+                    ble_piconet::request_disconnect(slot);
+                }
+                while !BLE_TX_QUEUE.is_full() {
+                    let Some((len, origin, target)) = app.pop_ble_tx_frame_routed(&mut ble_tx_buf)
+                    else {
+                        break;
+                    };
                     let mut pkt = BleFramePkt {
                         slot: origin.unwrap_or(ble_piconet::BLE_SLOT_ALL),
                         target_slot: target.unwrap_or(ble_piconet::BLE_SLOT_ALL),
@@ -1724,8 +1742,14 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
                 app.poll();
-                while let Some((len, origin, target)) = app.pop_ble_tx_frame_routed(&mut ble_tx_buf)
-                {
+                while let Some(slot) = app.take_ble_disconnect_request() {
+                    ble_piconet::request_disconnect(slot);
+                }
+                while !BLE_TX_QUEUE.is_full() {
+                    let Some((len, origin, target)) = app.pop_ble_tx_frame_routed(&mut ble_tx_buf)
+                    else {
+                        break;
+                    };
                     let mut pkt = BleFramePkt {
                         slot: origin.unwrap_or(ble_piconet::BLE_SLOT_ALL),
                         target_slot: target.unwrap_or(ble_piconet::BLE_SLOT_ALL),
@@ -1904,8 +1928,14 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
                 app.poll();
-                while let Some((len, origin, target)) = app.pop_ble_tx_frame_routed(&mut ble_tx_buf)
-                {
+                while let Some(slot) = app.take_ble_disconnect_request() {
+                    ble_piconet::request_disconnect(slot);
+                }
+                while !BLE_TX_QUEUE.is_full() {
+                    let Some((len, origin, target)) = app.pop_ble_tx_frame_routed(&mut ble_tx_buf)
+                    else {
+                        break;
+                    };
                     let mut pkt = BleFramePkt {
                         slot: origin.unwrap_or(ble_piconet::BLE_SLOT_ALL),
                         target_slot: target.unwrap_or(ble_piconet::BLE_SLOT_ALL),
@@ -2389,8 +2419,14 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 if let Some((en, target_id)) = app.take_ble_uplink_request() {
                     ble_piconet::configure_uplink(en, target_id);
                 }
-                while let Some((len, origin, target)) = app.pop_ble_tx_frame_routed(&mut ble_tx_buf)
-                {
+                while let Some(slot) = app.take_ble_disconnect_request() {
+                    ble_piconet::request_disconnect(slot);
+                }
+                while !BLE_TX_QUEUE.is_full() {
+                    let Some((len, origin, target)) = app.pop_ble_tx_frame_routed(&mut ble_tx_buf)
+                    else {
+                        break;
+                    };
                     let mut pkt = BleFramePkt {
                         slot: origin.unwrap_or(ble_piconet::BLE_SLOT_ALL),
                         target_slot: target.unwrap_or(ble_piconet::BLE_SLOT_ALL),

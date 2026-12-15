@@ -9,7 +9,7 @@
 use core::task::Waker;
 
 use embassy_futures::join::join;
-use embassy_futures::select::{select, Either};
+use embassy_futures::select::{select, select3, Either, Either3};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
@@ -77,6 +77,13 @@ pub static BLE_TX_QUEUE: Channel<CriticalSectionRawMutex, BleFramePkt, 4> = Chan
 pub static BLE_EVENT_QUEUE: Channel<CriticalSectionRawMutex, BleLinkEvent, 8> = Channel::new();
 /// User-triggered BLE piconet rescan / reconnect signal from the AMOLED `BLE` header pill.
 pub static BLE_RESCAN_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+static BLE_DISCONNECT_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Request an active BLE disconnect from `BenchApp` (e.g. `KSLA` v2 timeout, half-open `Confirm`
+/// stall, or policy rejection).
+pub fn request_disconnect(_slot: usize) {
+    BLE_DISCONNECT_SIGNAL.signal(());
+}
 
 fn uuid_be_to_ble(be: [u8; 16]) -> Uuid {
     Uuid::from(u128::from_be_bytes(be))
@@ -300,10 +307,23 @@ pub async fn run_ble_piconet_central(
                 let mut reasm = BleChunkReassembler::new();
                 let mut rx_frame = [0u8; kestrel_core::piconet::BLE_MAX_FRAME_LEN];
                 let mut chunk_buf = [0u8; 244];
+                BLE_DISCONNECT_SIGNAL.reset();
 
                 loop {
-                    match select(sub.next(), BLE_TX_QUEUE.receive()).await {
-                        Either::First(notif) => {
+                    match select3(
+                        sub.next(),
+                        BLE_TX_QUEUE.receive(),
+                        BLE_DISCONNECT_SIGNAL.wait(),
+                    )
+                    .await
+                    {
+                        Either3::Third(()) => {
+                            esp_println::println!(
+                                "[KESTREL BLE_DRV] role=central transport=c6_sdio action=engine_disconnect"
+                            );
+                            return;
+                        }
+                        Either3::First(notif) => {
                             let now_ms = Instant::now().as_millis();
                             if let Ok(Some(done)) =
                                 reasm.push_chunk(notif.as_ref(), now_ms, &mut rx_frame)
@@ -335,7 +355,7 @@ pub async fn run_ble_piconet_central(
                                 }
                             }
                         }
-                        Either::Second(tx_pkt) => {
+                        Either3::Second(tx_pkt) => {
                             tx_seq = tx_seq.wrapping_add(1);
                             let att_cap =
                                 usize::from(conn.att_mtu()).saturating_sub(3).clamp(20, 240);
