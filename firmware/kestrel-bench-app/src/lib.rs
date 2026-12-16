@@ -12,6 +12,97 @@ pub mod companion_srv;
 pub mod splash;
 pub mod storage;
 
+/// nRF52840 USB-CDC TX ring capacity (`8 KiB`, `M1` SRAM trim; sized to hold the largest
+/// `@KS` companion reply plus a burst of diagnostic log lines without truncation).
+pub const NRF_USB_TX_RING_CAP: usize = 8192;
+
+/// Fixed-capacity single-producer/single-consumer byte ring used by firmware USB-CDC / UART
+/// console drivers (`firmware/nrf52840`).
+pub struct ByteRing<const N: usize> {
+    buf: [u8; N],
+    head: usize,
+    tail: usize,
+}
+
+impl<const N: usize> ByteRing<N> {
+    /// Construct an empty ring buffer.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            head: 0,
+            tail: 0,
+        }
+    }
+
+    /// Append one byte if free space exists (drops on full rather than overwriting unread bytes).
+    pub fn push(&mut self, b: u8) {
+        let next = (self.head + 1) % N;
+        if next != self.tail {
+            self.buf[self.head] = b;
+            self.head = next;
+        }
+    }
+
+    /// Append a slice of bytes, returning how many bytes were enqueued before the ring filled.
+    pub fn push_bytes(&mut self, data: &[u8]) -> usize {
+        let mut pushed = 0usize;
+        for &b in data {
+            let next = (self.head + 1) % N;
+            if next == self.tail {
+                break;
+            }
+            self.buf[self.head] = b;
+            self.head = next;
+            pushed += 1;
+        }
+        pushed
+    }
+
+    /// Pop one byte if available.
+    pub fn pop(&mut self) -> Option<u8> {
+        if self.tail == self.head {
+            return None;
+        }
+        let b = self.buf[self.tail];
+        self.tail = (self.tail + 1) % N;
+        Some(b)
+    }
+
+    /// Pop up to `dst.len()` bytes into `dst`, returning the number of bytes popped.
+    pub fn pop_chunk(&mut self, dst: &mut [u8]) -> usize {
+        let mut n = 0;
+        while n < dst.len() {
+            match self.pop() {
+                Some(b) => {
+                    dst[n] = b;
+                    n += 1;
+                }
+                None => break,
+            }
+        }
+        n
+    }
+
+    /// Current unread byte count in the ring.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        (self.head + N - self.tail) % N
+    }
+
+    /// Returns `true` if the ring currently contains no unread bytes.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.head == self.tail
+    }
+}
+
+impl<const N: usize> Default for ByteRing<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 use core::fmt::{self, Write};
 
 use kestrel_core::cbor::{CborReader, CborWriter};

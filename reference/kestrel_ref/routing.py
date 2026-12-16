@@ -28,7 +28,7 @@ NEIGHBOR_FRESH_MS = 45 * 60 * 1_000
 NEIGHBOR_ROUTE_TTL_MS = 30 * 60 * 1_000
 NEIGHBOR_GRADUATION_MIN_GAP_S = 570
 NEIGHBOR_RESERVOIR_PERIOD_S = 600
-NEIGHBOR_WARMUP_MS = 11 * 60 * 1_000
+NEIGHBOR_WARMUP_MS = 45 * 60 * 1_000
 
 
 class ReplayVerdict(Enum):
@@ -269,7 +269,7 @@ class _WatermarkTombstone:
     node_id: bytes
     last_epoch: int
     last_seq: int
-    tenure_s: int
+    tenure_min: int
     insert_order: int
 
 
@@ -287,26 +287,31 @@ class WatermarkStore:
             return False
         return (epoch, seq) <= (entry.last_epoch, entry.last_seq)
 
-    def record(self, node_id: bytes, epoch: int, seq: int, tenure_s: int) -> None:
+    def record(self, node_id: bytes, epoch: int, seq: int, tenure_min: int) -> None:
+        if self.capacity <= 0 or epoch <= 0:
+            return
+        clamped_tenure = max(0, min(0xFFFF, tenure_min))
         existing = self._entries.get(node_id)
         if existing is not None:
             if (epoch, seq) > (existing.last_epoch, existing.last_seq):
                 existing.last_epoch = epoch
                 existing.last_seq = seq
-            existing.tenure_s = max(existing.tenure_s, tenure_s)
+            existing.tenure_min = max(existing.tenure_min, clamped_tenure)
             return
         if len(self._entries) >= self.capacity:
             victim_id = min(
                 self._entries.keys(),
-                key=lambda k: (self._entries[k].tenure_s, self._entries[k].insert_order),
+                key=lambda k: (self._entries[k].tenure_min, self._entries[k].insert_order),
             )
+            if clamped_tenure < self._entries[victim_id].tenure_min:
+                return
             del self._entries[victim_id]
         self._insert_counter += 1
         self._entries[node_id] = _WatermarkTombstone(
             node_id=node_id,
             last_epoch=epoch,
             last_seq=seq,
-            tenure_s=tenure_s,
+            tenure_min=clamped_tenure,
             insert_order=self._insert_counter,
         )
 
@@ -320,8 +325,11 @@ class _NeighborEntry:
     last_seq: int
     role: NeighborRole = NeighborRole.UNKNOWN
     established: bool = False
-    awaiting_lora_epoch: int = 0
-    awaiting_lora_seq: int = 0
+    hop0_count: int = 1
+    awaiting_lora_confirm: bool = False
+
+    def tenure_min(self) -> int:
+        return min(0xFFFF, self.hop0_count * 10)
 
 
 class NeighborTable:
@@ -336,22 +344,25 @@ class NeighborTable:
     ) -> None:
         self.capacity = capacity
         self.fresh_s = fresh_ms // 1_000
-        self.route_ttl_s = route_ttl_ms // 1_000
+        self.route_ttl_s = min(self.fresh_s, route_ttl_ms // 1_000)
         self.reservoir_key = reservoir_key
         self._entries: dict[bytes, _NeighborEntry] = {}
 
-    def _reservoir_rank(self, node_id: bytes, now_s: int) -> int:
-        period = now_s // NEIGHBOR_RESERVOIR_PERIOD_S
-        msg = (
-            b"KESTREL-NBR-RESERVOIR-v1"
-            + self.reservoir_key
-            + period.to_bytes(4, "little")
-            + node_id
-        )
-        return int.from_bytes(blake2s_256(msg)[:8], "little")
+    def _reservoir_rank(self, first_seen_s: int, node_id: bytes) -> bytes:
+        """Exact match to Rust `NeighborTable::reservoir_rank`: full 32-byte BLAKE2s over
+        `reservoir_key || (first_seen_s // 600).to_le_bytes(4) || node_id`."""
+        period = first_seen_s // NEIGHBOR_RESERVOIR_PERIOD_S
+        return blake2s_256(self.reservoir_key + period.to_bytes(4, "little") + node_id)
 
     def contains(self, node_id: bytes) -> bool:
         return node_id in self._entries
+
+    def is_live_established(self, node_id: bytes, now_ms: int) -> bool:
+        entry = self._entries.get(node_id)
+        if entry is None or not entry.established:
+            return False
+        now_s = now_ms // 1_000
+        return (now_s - entry.last_lora_s) < self.fresh_s
 
     def refresh_existing(
         self,
@@ -360,6 +371,7 @@ class NeighborTable:
         seq: int,
         role_update: NeighborRole | None,
         now_ms: int,
+        can_graduate: bool = True,
     ) -> NeighborOutcome | None:
         entry = self._entries.get(node_id)
         if entry is None:
@@ -370,11 +382,20 @@ class NeighborTable:
         entry.last_epoch = epoch
         entry.last_seq = seq
         entry.last_lora_s = now_s
+        entry.awaiting_lora_confirm = False
         if role_update is not None:
             entry.role = role_update
-        if not entry.established and (now_s - entry.first_seen_s) >= NEIGHBOR_GRADUATION_MIN_GAP_S:
-            entry.established = True
-            return NeighborOutcome.GRADUATED
+        if can_graduate:
+            if entry.hop0_count == 0:
+                entry.first_seen_s = now_s
+            entry.hop0_count = min(0xFF, entry.hop0_count + 1)
+            if (
+                not entry.established
+                and entry.hop0_count >= 2
+                and (now_s - entry.first_seen_s) >= NEIGHBOR_GRADUATION_MIN_GAP_S
+            ):
+                entry.established = True
+                return NeighborOutcome.GRADUATED
         return NeighborOutcome.REFRESHED
 
     def admit_new(
@@ -387,12 +408,13 @@ class NeighborTable:
         now_ms: int,
         tombstones: WatermarkStore,
         is_peer_protected=lambda _nid: False,
+        counts_toward_graduation: bool = True,
     ) -> NeighborOutcome:
         if tombstones.is_stale(node_id, epoch, seq):
             return NeighborOutcome.REJECTED_TOMBSTONE
         now_s = now_ms // 1_000
         if len(self._entries) >= self.capacity:
-            # 1. Evict expired (> fresh_s).
+            # 1. Evict expired (>= fresh_s, 45 min retention).
             expired = [
                 k for k, e in self._entries.items() if (now_s - e.last_lora_s) >= self.fresh_s
             ]
@@ -400,30 +422,36 @@ class NeighborTable:
                 victim = min(expired, key=lambda k: self._entries[k].last_lora_s)
                 ev = self._entries.pop(victim)
                 if ev.established:
-                    tombstones.record(
-                        ev.node_id, ev.last_epoch, ev.last_seq, max(0, ev.last_lora_s - ev.first_seen_s)
-                    )
+                    tombstones.record(ev.node_id, ev.last_epoch, ev.last_seq, ev.tenure_min())
             else:
-                # 2. Evict probationary via keyed reservoir (highest rank loses).
-                prob = [k for k, e in self._entries.items() if not e.established]
+                # 2. Evict unprotected probationary via keyed reservoir hashed on first_seen_s.
+                prob = [
+                    k
+                    for k, e in self._entries.items()
+                    if not e.established and not is_peer_protected(k)
+                ]
                 if prob:
-                    worst = max(prob, key=lambda k: self._reservoir_rank(k, now_s))
-                    if is_protected or self._reservoir_rank(node_id, now_s) < self._reservoir_rank(
-                        worst, now_s
+                    worst = max(
+                        prob, key=lambda k: self._reservoir_rank(self._entries[k].first_seen_s, k)
+                    )
+                    if is_protected or self._reservoir_rank(now_s, node_id) < self._reservoir_rank(
+                        self._entries[worst].first_seen_s, worst
                     ):
                         del self._entries[worst]
                     else:
                         return NeighborOutcome.REFUSED_FULL
                 elif is_protected:
                     # 3. Protected peer displaces oldest unprotected established entry.
-                    unprot = [k for k in self._entries if not is_peer_protected(k)]
+                    unprot = [
+                        k
+                        for k, e in self._entries.items()
+                        if e.established and not is_peer_protected(k)
+                    ]
                     if not unprot:
                         return NeighborOutcome.REFUSED_FULL
                     victim = min(unprot, key=lambda k: self._entries[k].last_lora_s)
                     ev = self._entries.pop(victim)
-                    tombstones.record(
-                        ev.node_id, ev.last_epoch, ev.last_seq, max(0, ev.last_lora_s - ev.first_seen_s)
-                    )
+                    tombstones.record(ev.node_id, ev.last_epoch, ev.last_seq, ev.tenure_min())
                 else:
                     return NeighborOutcome.REFUSED_FULL
         self._entries[node_id] = _NeighborEntry(
@@ -434,23 +462,25 @@ class NeighborTable:
             last_seq=seq,
             role=role,
             established=False,
+            hop0_count=1 if counts_toward_graduation else 0,
         )
         return NeighborOutcome.ADMITTED_PROBATIONARY
 
     def lora_neighbor_count(self, now_ms: int) -> int | None:
+        """Draft 3.2 E3: retain 45 min, count N at 30 min (`route_ttl_s`), None during 45 min warm-up."""
         if now_ms < NEIGHBOR_WARMUP_MS:
             return None
         now_s = now_ms // 1_000
         return sum(
             1
             for e in self._entries.values()
-            if e.established and (now_s - e.last_lora_s) < self.fresh_s
+            if e.established and (now_s - e.last_lora_s) < self.route_ttl_s
         )
 
     def check_fresh_relay_handle(
         self, handle: int, now_ms: int, is_peer_protected=lambda _nid: False
     ) -> tuple[bool, bool]:
-        """Returns `(allowed, collision_detected)` applying K1 protected-wins rule."""
+        """Returns `(allowed, collision_detected)` applying Draft 3.2 E1 protected split + K1."""
         if handle == 0:
             return (False, False)
         now_s = now_ms // 1_000
@@ -461,23 +491,24 @@ class NeighborTable:
         ]
         if not matches:
             return (False, False)
-        if len(matches) == 1:
-            e = matches[0]
-            ok = (
-                e.established
-                and (now_s - e.last_lora_s) < self.route_ttl_s
-                and e.role != NeighborRole.LEAF
-            )
-            return (ok, False)
-        prot_est = [
+        prot_eligible = [
             e
             for e in matches
-            if e.established
-            and (now_s - e.last_lora_s) < self.route_ttl_s
+            if (now_s - e.last_lora_s) < self.route_ttl_s
             and e.role != NeighborRole.LEAF
             and is_peer_protected(e.node_id)
         ]
-        return (len(prot_est) == 1, True)
+        unprot_eligible = [
+            e
+            for e in matches
+            if (now_s - e.last_lora_s) < self.route_ttl_s
+            and e.role != NeighborRole.LEAF
+            and not is_peer_protected(e.node_id)
+            and e.established
+        ]
+        if len(matches) > 1:
+            return (len(prot_eligible) == 1, True)
+        return (len(prot_eligible) == 1 or len(unprot_eligible) == 1, False)
 
 
 @dataclass

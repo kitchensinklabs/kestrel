@@ -1644,6 +1644,8 @@ fn kc47_kc19_simultaneous_pairing_and_engine_ram_budget() {
             Ok(())
         }
     }
+    // Host-only 64-bit upper bound on full embedded `BoardApp` size (target 32-bit MCUs are
+    // strictly <= this measurement; `KestrelNode` also enforces compile-time `const` asserts).
     let full_engine_bytes = core::mem::size_of::<BoardApp>();
     eprintln!("Full BoardApp (BenchApp + ResilientFlashStorage) = {full_engine_bytes} B");
     assert!(
@@ -10317,24 +10319,27 @@ fn pr6_eu_busy_relay_recovers_and_hostile_requester_capped() {
     );
 }
 
-/// Draft 3.1 Tests 5, 13, O1, Side Findings (5) & (8), plus M1 USB TX ring (8 KiB) drain bound:
-/// 1. `status` reports `nbr_est=unk` during warm-up (< 11 min) and `nbr_est=<N>` after warm-up;
-///    `sec_counters` surfaces `nbr_ref=`, `nbr_ev=`, `nbr_pchurn=`, `nbr_col=`.
+/// Draft 3.2 Tests 5, 13, O1, Side Finding (5), plus M1/T-14 real nRF USB TX `ByteRing` (8 KiB):
+/// 1. `status` reports `nbr_est=unk` during warm-up (< 45 min, `TEF-03`) and `nbr_est=<N>` after
+///    warm-up; `sec_counters` surfaces `nbr_ref=`, `nbr_ev=`, `nbr_pchurn=`, `nbr_col=`.
 /// 2. Hop-0 LoRa beacons are NOT forwarded via `LORA_TO_BLE` (Side Finding 5), and a hop-0 beacon
 ///    received directly over BLE does NOT increment `lora_neighbor_count` / `nbr_est`.
-/// 3. KA-54 piconet NodeId attribution rejects forwarded non-hop-0 beacons (`hop_start != 0 ||
-///    hop_limit != 0`, Side Finding 8).
-/// 4. An 8,192 B ring buffer drains the largest companion reply + multi-line log burst cleanly.
+/// 3. Side Finding (8) note: KA-54 verified BLE slots always carry the non-zero KSLA-hello `NodeId`
+///    by construction, making post-verification attribution overwrite unreachable/moot; we still
+///    assert a forwarded multi-hop beacon never binds a third party's `NodeId` to the slot.
+/// 4. Exercises the REAL production `kestrel_bench_app::ByteRing<NRF_USB_TX_RING_CAP>` used by
+///    `firmware/nrf52840/src/main.rs`'s `USB_TX_RING` with max-size encrypted `@KS MSG` companion
+///    replies + multi-line log bursts drained in 64-byte USB FS packets.
 #[test]
 fn d31_t05_t13_lora_to_ble_hop0_ka54_attribution_status_and_usb_ring() {
     let mut gw = rig("D31-GW", NodeRole::Client);
     let mut sa = pair_companion(&mut gw, 0xA1);
 
-    // 1. Warm-up (< 11 min): `status` reports `nbr_est=unk`, and `sec_counters` carries O1 fields.
+    // 1. Warm-up (< 45 min): `status` reports `nbr_est=unk`, and `sec_counters` carries O1 fields.
     let st_warm = companion_cmd(&mut gw, &mut sa, "status");
     assert!(
         st_warm.contains("nbr_est=unk"),
-        "during warm-up (< 11 min), status must report nbr_est=unk, got:\n{st_warm}"
+        "during warm-up (< 45 min), status must report nbr_est=unk, got:\n{st_warm}"
     );
     let sc_line = companion_cmd(&mut gw, &mut sa, "sec_counters");
     for key in ["nbr_ref=", "nbr_ev=", "nbr_pchurn=", "nbr_col="] {
@@ -10345,7 +10350,7 @@ fn d31_t05_t13_lora_to_ble_hop0_ka54_attribution_status_and_usb_ring() {
     }
 
     // 2. Let boot beacon burst finish, then pair a verified BLE peer on slot 0 and confirm Side
-    //    Finding (5) + (8).
+    //    Finding (5) (and the mootness invariant of Side Finding 8).
     gw.run(35_000);
     let _ = gw.take_tx();
     let (ble_peer_id, ble_peer_bcn) = build_signed_beacon_frame([0xD1; 32], 1, 1, 0, 0, 0);
@@ -10395,8 +10400,9 @@ fn d31_t05_t13_lora_to_ble_hop0_ka54_attribution_status_and_usb_ring() {
     );
     gw.app.on_ble_rx_frame(0, &env2, -45);
 
-    // Side Finding (8): a multi-hop beacon (hop_start=3, hop_limit=2) sent over BLE from a
-    // third party on slot 1 (unattributed) MUST NOT hijack slot 1's KA-54 `node_id` attribution!
+    // Side Finding (8) mootness invariant check: verified BLE slot 1 already holds its non-zero
+    // KSLA-hello NodeId (`slot1_real_id`), so a forwarded multi-hop beacon from `third_party_id`
+    // can never attribute `third_party_id` to slot 1.
     let (third_party_id, third_mh_bcn) = build_signed_beacon_frame([0xD3; 32], 1, 1, 3, 2, 0);
     let (slot1_real_id, _) = build_signed_beacon_frame([0xD4; 32], 1, 1, 0, 0, 0);
     let slot1_keys = verify_synthetic_ble_peer(
@@ -10421,56 +10427,89 @@ fn d31_t05_t13_lora_to_ble_hop0_ka54_attribution_status_and_usb_ring() {
     assert_eq!(
         gw.app.piconet_verified_slot_for(third_party_id.node_id()),
         None,
-        "Side Finding (8): non-hop-0 forwarded beacon must never attribute a third party's NodeId to a BLE slot"
+        "Side Finding (8) invariant: forwarded multi-hop beacon must never bind third party NodeId"
     );
 
-    // Graduate LoRa neighbor R1 at t = 670_000 ms (> 11 min warm-up AND >= 570 s after R1's beacon 1).
+    // Graduate LoRa neighbor R1 at t = 670_000 ms (still inside 45-min warm-up -> `nbr_est=unk`!).
     let (_r1_id2, r1_b2) = build_signed_beacon_frame([0xD2; 32], 1, 2, 0, 0, 0);
     gw.sh.now.set(670_000);
     gw.rf_rx(&r1_b2);
+    let st_mid = companion_cmd(&mut gw, &mut sa, "status");
+    assert!(
+        st_mid.contains("nbr_est=unk"),
+        "TEF-03: at 11 min (< 45 min warm-up), status must still report nbr_est=unk, got:\n{st_mid}"
+    );
+
+    // Refresh R1 at t = 2_400_000 ms (within 45m retention) and check `status` past 45-min warm-up!
+    let (_r1_id3, r1_b3) = build_signed_beacon_frame([0xD2; 32], 1, 3, 0, 0, 0);
+    gw.sh.now.set(2_400_000);
+    gw.rf_rx(&r1_b3);
+    gw.sh.now.set(2_710_000);
     let st_post = companion_cmd(&mut gw, &mut sa, "status");
     assert!(
         st_post.contains("nbr_est=1"),
-        "after 11 min warm-up, status must report nbr_est=1 (only LoRa R1, never BLE peer), got:\n{st_post}"
+        "after 45 min warm-up, status must report nbr_est=1 (only LoRa R1, never BLE peer), got:\n{st_post}"
     );
 
-    // 4. M1 USB TX ring (8,192 B) drain check: enqueue 6 KiB of companion replies + log lines in
-    //    64-byte USB CDC packets and confirm zero dropped bytes.
-    const RING_CAP: usize = 8192;
-    let mut ring = [0u8; RING_CAP];
-    let mut head = 0usize;
-    let mut tail = 0usize;
-    let mut len = 0usize;
+    // 4. M1 / T-14 REAL nRF `ByteRing<NRF_USB_TX_RING_CAP>` drain test (exact production ring used
+    //    by `firmware/nrf52840/src/main.rs`'s `USB_TX_RING`): feed max-size encrypted `@KS MSG`
+    //    companion replies + multi-line log bursts and drain in 64-byte USB FS packets losslessly.
+    let mut usb_tx_ring =
+        kestrel_bench_app::ByteRing::<{ kestrel_bench_app::NRF_USB_TX_RING_CAP }>::new();
     let mut written = Vec::new();
     let mut drained = Vec::new();
-    for i in 0..16usize {
-        let reply = format!(
-            "@KSR {{\"id\":{i},\"status\":\"ok\",\"nbr_est\":1,\"payload\":\"{}\"}}\n",
-            "x".repeat(320)
-        );
-        for &b in reply.as_bytes() {
-            assert!(
-                len < RING_CAP,
-                "8 KiB USB TX ring must not overflow during burst"
+    let mut usb_pkt = [0u8; 64];
+
+    // Capture a real companion `status` wire reply line (`@KS MSG <hex>\n`) AND synthesize a
+    // max-length `@KS MSG` reply (`512 B` hex payload + framing = ~1,040 B) + burst of log lines.
+    gw.clear_out();
+    let mut enc = [0u8; 320];
+    let n_enc = sa.encrypt_message(b"status", &mut enc).unwrap();
+    gw.serial_line(&format!("@KS MSG {}", hex(&enc[..n_enc])));
+    let real_reply_line = gw
+        .out()
+        .lines()
+        .find(|l| l.starts_with("@KS MSG "))
+        .expect("real @KS MSG reply line")
+        .to_string()
+        + "\n";
+    let max_ks_reply = format!("@KS MSG {}\n", "ab".repeat(512));
+
+    let burst = [
+        real_reply_line.as_str(),
+        max_ks_reply.as_str(),
+        "[KESTREL STATUS] nbr_est=1 heap_free=48000 stack_hwm=6144\n",
+    ];
+    for round in 0..5usize {
+        for line in &burst {
+            let bytes = line.as_bytes();
+            let pushed = usb_tx_ring.push_bytes(bytes);
+            assert_eq!(
+                pushed,
+                bytes.len(),
+                "M1/T-14: real nRF ByteRing<8192> dropped bytes on round {round} (len={})",
+                usb_tx_ring.len()
             );
-            ring[head] = b;
-            head = (head + 1) % RING_CAP;
-            len += 1;
-            written.push(b);
+            written.extend_from_slice(bytes);
         }
-        // Drain one 64 B USB FS packet every 2 lines, then flush fully at the end.
-        if i % 2 == 1 {
-            for _ in 0..64.min(len) {
-                drained.push(ring[tail]);
-                tail = (tail + 1) % RING_CAP;
-                len -= 1;
-            }
+        // Drain 16 × 64 B USB FS packets per round (~1 KiB) so ring wraps around 8,192 B boundary!
+        for _ in 0..16 {
+            let n = usb_tx_ring.pop_chunk(&mut usb_pkt);
+            drained.extend_from_slice(&usb_pkt[..n]);
         }
     }
-    while len > 0 {
-        drained.push(ring[tail]);
-        tail = (tail + 1) % RING_CAP;
-        len -= 1;
+    while !usb_tx_ring.is_empty() {
+        let n = usb_tx_ring.pop_chunk(&mut usb_pkt);
+        assert!(n > 0);
+        drained.extend_from_slice(&usb_pkt[..n]);
     }
-    assert_eq!(written, drained, "8 KiB USB TX ring must drain losslessly");
+    assert!(
+        written.len() > kestrel_bench_app::NRF_USB_TX_RING_CAP,
+        "test must exercise ring wraparound beyond 8,192 B (wrote {} B)",
+        written.len()
+    );
+    assert_eq!(
+        written, drained,
+        "M1/T-14: real nRF ByteRing<8192> must drain max companion replies + log bursts losslessly"
+    );
 }

@@ -594,54 +594,9 @@ async fn flush_kenc_and_reset(
 
 // ---------------- Lock-free-style Byte Ring Buffers for USB-CDC SerialConsole ----------------
 
-struct ByteRing<const N: usize> {
-    buf: [u8; N],
-    head: usize,
-    tail: usize,
-}
+use kestrel_bench_app::{ByteRing, NRF_USB_TX_RING_CAP};
 
-impl<const N: usize> ByteRing<N> {
-    const fn new() -> Self {
-        Self {
-            buf: [0u8; N],
-            head: 0,
-            tail: 0,
-        }
-    }
-
-    fn push(&mut self, b: u8) {
-        let next = (self.head + 1) % N;
-        if next != self.tail {
-            self.buf[self.head] = b;
-            self.head = next;
-        }
-    }
-
-    fn pop(&mut self) -> Option<u8> {
-        if self.tail == self.head {
-            return None;
-        }
-        let b = self.buf[self.tail];
-        self.tail = (self.tail + 1) % N;
-        Some(b)
-    }
-
-    fn pop_chunk(&mut self, dst: &mut [u8]) -> usize {
-        let mut n = 0;
-        while n < dst.len() {
-            match self.pop() {
-                Some(b) => {
-                    dst[n] = b;
-                    n += 1;
-                }
-                None => break,
-            }
-        }
-        n
-    }
-}
-
-static USB_TX_RING: Mutex<CriticalSectionRawMutex, RefCell<ByteRing<8192>>> =
+static USB_TX_RING: Mutex<CriticalSectionRawMutex, RefCell<ByteRing<NRF_USB_TX_RING_CAP>>> =
     Mutex::new(RefCell::new(ByteRing::new()));
 
 const STACK_PAINT_WORD: u32 = 0xA5A5_A5A5;
@@ -1315,7 +1270,7 @@ async fn usb_cdc_io_task(
             let (tx_n, more_pending) = USB_TX_RING.lock(|r| {
                 let mut ring = r.borrow_mut();
                 let n = ring.pop_chunk(&mut tx_buf);
-                let more = ring.head != ring.tail;
+                let more = !ring.is_empty();
                 (n, more)
             });
             if tx_n > 0 {

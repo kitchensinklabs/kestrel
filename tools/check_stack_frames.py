@@ -267,7 +267,7 @@ def parse_riscv_frames(elf_path):
     return frames
 
 
-def check_elf(elf_path, max_pct, top_n):
+def check_elf(elf_path, max_pct, top_n, min_stack_region_bytes=0):
     arch = detect_arch(elf_path)
     stack_avail = stack_region_bytes(elf_path, arch)
     if arch == "xtensa":
@@ -284,27 +284,41 @@ def check_elf(elf_path, max_pct, top_n):
     frames.sort(reverse=True)
     max_sz, max_fn = frames[0]
     pct = 100.0 * max_sz / stack_avail
-    status = "PASS" if pct <= max_pct else "FAIL"
+    floor_ok = stack_avail >= min_stack_region_bytes
+    pct_ok = pct <= max_pct
+    ok = floor_ok and pct_ok
+    status = "PASS" if ok else "FAIL"
+    floor_note = (
+        f" >= {min_stack_region_bytes} B"
+        if min_stack_region_bytes > 0 and floor_ok
+        else (f" < {min_stack_region_bytes} B FLOOR FAIL" if min_stack_region_bytes > 0 else "")
+    )
     print(
         f"[{status}] {os.path.basename(elf_path)} ({arch}): "
-        f"stack={stack_avail} B ({stack_avail / 1024:.1f} KiB), "
+        f"stack={stack_avail} B ({stack_avail / 1024:.1f} KiB{floor_note}), "
         f"max_frame={max_sz} B ({pct:.1f}% <= {max_pct:.1f}%) in {max_fn.split('>::')[-1][:72]}"
     )
     for sz, fn in frames[:top_n]:
         print(f"    {sz:8d} B  ({100.0 * sz / stack_avail:5.1f}%)  {fn.split('>::')[-1][:80]}")
-    return pct <= max_pct
+    return ok
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("elfs", nargs="+", help="Path(s) to unstripped firmware ELF binaries")
     ap.add_argument("--max-pct", type=float, default=50.0, help="Max allowed single-frame %% of stack")
+    ap.add_argument(
+        "--min-stack-region-bytes",
+        type=int,
+        default=0,
+        help="Minimum allowed absolute stack region size in bytes (e.g., 81920 for nRF52840)",
+    )
     ap.add_argument("--top", type=int, default=5, help="Number of largest frames to print per ELF")
     args = ap.parse_args()
 
     all_ok = True
     for elf in args.elfs:
-        ok = check_elf(elf, args.max_pct, args.top)
+        ok = check_elf(elf, args.max_pct, args.top, args.min_stack_region_bytes)
         all_ok = all_ok and ok
     sys.exit(0 if all_ok else 1)
 

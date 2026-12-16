@@ -23,8 +23,13 @@ Kestrel operates across heterogeneous transports with a strict lowest-common-den
 
 Constrained MCU budgets targeted by `kestrel-core`:
 - **RAM (Profile-Based Static Working Set, zero heap on packet paths, `KA-51`, `KC-19`, `M3`):**
-  - `Leaf` / compact MCU profile (`KestrelNode<16, 8, 2>`): `<= 38 KiB` core node state regression tripwire (measured `37,504 B` / `~36.6 KiB` with `NeighborTable<128>` [`<= 3,200 B`], `WatermarkStore<128>` [`<= 2,064 B`], and per-slot compact `PendingDmSession` on 64-bit targets; full `BenchApp` + `ResilientFlashStorage` engine `<= 72 KiB` — leaving `>= 30% + 8 KiB` free SRAM across all nRF52840, ESP32-S3, and ESP32-P4 shipping targets).
-  - `Client` / `Router` extended profile (`KestrelNode<64, 16, 4>`): `<= 92 KiB` core node state (measured `91,968 B` / `~89.8 KiB`).
+  - `Leaf` / compact MCU profile (`KestrelNode<16, 8, 2>`): `<= 38 KiB` core node state regression tripwire (compile-time asserted on every target; host 64-bit upper bound measured `37,504 B` / `~36.6 KiB` with `NeighborTable<128>` [`<= 3,200 B`], `WatermarkStore<128>` [`<= 2,064 B`], and per-slot compact `PendingDmSession`; full `BoardApp` + `ResilientFlashStorage` engine host upper bound `<= 72 KiB`, measured `71,144 B`).
+  - `Client` / `Router` extended profile (`KestrelNode<64, 16, 4>`): `<= 92 KiB` core node state (host upper bound measured `91,968 B` / `~89.8 KiB`).
+  - **Measured Shipping Firmware Stack Regions (`check_stack_frames.py`, `--max-pct 25`, `--min-stack-region-bytes 81920` on nRF52840 & ESP32-S3):**
+    - nRF52840 (`256 KiB` SRAM): `dongle-nordic` `89.5 KiB` (max frame `21.9%`), `techo` `102.7 KiB` (`16.8%`), `techo-lite` `103.4 KiB` (`16.7%`).
+    - ESP32-S3 (`512 KiB` SRAM, `72 KiB` heap separate from `.bss`/stack): `89.4–124.5 KiB` across all 7 shipping targets (`t3s3`, `tdeck`, `xiao-s3`, `t5s3-pro`, `station-g2`, `heltec-paper`, `tdongle-s3`; max frame `13.9–19.3%`).
+    - ESP32-P4 (`768 KiB` HP SRAM): `409.9 KiB` (`17.0%`).
+  - **Runtime Telemetry Limitation (`M2`):** `esp-alloc 0.11` exposes `size`, `current_usage`, `max_usage`, `total_allocated`, and `total_freed` but has no `largest_free_block` accessor; the `M2` soak bar therefore tracks `min free >= 25%` plus monotonic `used`/`free` stability over time, while `M1` painted stack HWM passes MUST exercise runtime KENC persistence writes (which allocate an `8 KiB` slot buffer) to capture true runtime peak.
 - **Physical Capture (`Adversary A5`, `KA-18`):** At-rest KENC protection against A5 requires hardware Secure Boot + XTS-AES Flash Encryption / APPROTECT + JTAG lock provisioned per board. Bench-flashed devices without hardware root-of-trust fuses treat A5 as out of scope.
 - **Flash:** <= 96 KiB for `kestrel-core` + cryptographic primitives.
 - **Radio Duty Cycle:** Legal compliance down to 1%–10% hourly TX caps (e.g., ETSI EN 300 220 sub-bands).

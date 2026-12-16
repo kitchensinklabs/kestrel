@@ -619,9 +619,12 @@ struct BoardPeripherals {
 }
 
 const STACK_PAINT_WORD: u32 = 0xA5A5_A5A5;
+/// Reserve 128 B past `_stack_end_cpu0` so stack painting never overwrites esp-hal's
+/// `__stack_chk_guard` (`0xDEADBEEF` at `_stack_end_cpu0 + 60`, `M1-PAINT-GUARD`).
+const STACK_GUARD_RESERVE_BYTES: usize = 128;
 
-/// Paint unused CPU0 stack RAM (`_stack_end_cpu0 .. sp - 512`) with `0xA5A5A5A5` at early boot
-/// so `read_stack_hwm()` reports measured stack high-water mark (`M1`).
+/// Paint unused CPU0 stack RAM (`_stack_end_cpu0 + 128 .. sp - 512`) with `0xA5A5A5A5` at early
+/// boot so `read_stack_hwm()` reports measured stack high-water mark (`M1`).
 #[inline(never)]
 fn paint_cpu0_stack() {
     extern "C" {
@@ -629,7 +632,7 @@ fn paint_cpu0_stack() {
     }
     let anchor: u32 = 0;
     let sp = (&anchor as *const u32) as usize;
-    let low = (core::ptr::addr_of!(_stack_end_cpu0) as usize + 3) & !3;
+    let low = (core::ptr::addr_of!(_stack_end_cpu0) as usize + STACK_GUARD_RESERVE_BYTES + 3) & !3;
     let high = sp.saturating_sub(512) & !3;
     if high <= low {
         return;
@@ -650,7 +653,7 @@ fn read_stack_hwm() -> (usize, usize) {
         static _stack_end_cpu0: u32;
         static _stack_start_cpu0: u32;
     }
-    let low = (core::ptr::addr_of!(_stack_end_cpu0) as usize + 3) & !3;
+    let low = (core::ptr::addr_of!(_stack_end_cpu0) as usize + STACK_GUARD_RESERVE_BYTES + 3) & !3;
     let high = (core::ptr::addr_of!(_stack_start_cpu0) as usize) & !3;
     if high <= low {
         return (0, 0);
@@ -681,7 +684,8 @@ async fn diag_hwm_task() {
         #[cfg(feature = "heltec-paper")]
         {
             use core::fmt::Write as _;
-            let mut line = heapless::String::<160>::new();
+            // 256 B comfortably fits both formatted telemetry lines + trailing CRLF without truncation.
+            let mut line = heapless::String::<256>::new();
             let _ = writeln!(
                 line,
                 "[KESTREL STACK_HWM] avail={} used={} pct={}\r\n[KESTREL HEAP_STATS] size={} used={} free={} max_used={} total_alloc={} total_freed={} stats_us={}",

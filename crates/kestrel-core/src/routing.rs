@@ -1103,18 +1103,19 @@ impl<const CAP: usize> NextHopTable<CAP> {
 pub const MAX_NEIGHBORS: usize = 128;
 /// Ruled tenure-evicted watermark tombstone store capacity (`Draft 3.1 A3`).
 pub const MAX_WATERMARK_TOMBSTONES: usize = 128;
-/// Counting and eviction freshness window (`45 min`, `Draft 3.1 E3`).
+/// Retention and eviction freshness window (`45 min`, `Draft 3.2 E3`).
 pub const NEIGHBOR_FRESH_MS: u64 = 45 * 60 * 1_000;
-/// Route-learning (`KA-36`) positive-match freshness window (`30 min`, `Draft 3.1 E3`).
+/// Counting (`N`) and route-learning (`KA-36`) freshness window (`30 min`, `Draft 3.2 E3`).
 pub const NEIGHBOR_ROUTE_TTL_MS: u64 = 30 * 60 * 1_000;
+const _: () = assert!(NEIGHBOR_ROUTE_TTL_MS == ROUTE_TTL_MS);
 /// Minimum receiver-clock gap (`570 s` = `600 s - 30 s` margin) between first and graduating
 /// hop-0 LoRa sightings (`Draft 3.1 E1`).
 pub const NEIGHBOR_GRADUATION_MIN_GAP_S: u32 = 570;
 /// Reservoir sampling period length (`600 s` = `10 min`, `Draft 3.1 E2`).
 pub const NEIGHBOR_RESERVOIR_PERIOD_S: u32 = 600;
-/// Post-boot warm-up window (`11 min`) during which `lora_neighbor_count` reports `None`
-/// (unknown) rather than a falsely sparse count (`Draft 3.1 O1 / G3`).
-pub const NEIGHBOR_WARMUP_MS: u64 = 11 * 60 * 1_000;
+/// Post-boot warm-up window (`45 min`, covering `2 * 1,320 s` cadence + margin) during which
+/// `lora_neighbor_count` reports `None` (unknown) rather than a falsely sparse count (`TEF-03`).
+pub const NEIGHBOR_WARMUP_MS: u64 = 45 * 60 * 1_000;
 
 /// Three-valued neighbor forwarding role (`Draft 3.1 E4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1176,7 +1177,7 @@ pub struct NeighborEvictStats {
 
 const NBR_FLAG_USED: u8 = 1 << 0;
 const NBR_FLAG_ESTABLISHED: u8 = 1 << 1;
-const NBR_FLAG_PROTECTED: u8 = 1 << 2;
+// Bit 2 reserved (protection is always evaluated via live KeyStore/session/group predicates, TEF-01).
 const NBR_ROLE_SHIFT: u8 = 3;
 const NBR_ROLE_MASK: u8 = 0x03 << NBR_ROLE_SHIFT;
 const NBR_FLAG_AWAITING_LORA_CONFIRM: u8 = 1 << 5;
@@ -1226,11 +1227,6 @@ impl NeighborEntry {
     }
 
     #[inline]
-    const fn is_protected(&self) -> bool {
-        (self.flags & NBR_FLAG_PROTECTED) != 0
-    }
-
-    #[inline]
     const fn is_awaiting_lora_confirm(&self) -> bool {
         (self.flags & NBR_FLAG_AWAITING_LORA_CONFIRM) != 0
     }
@@ -1243,15 +1239,6 @@ impl NeighborEntry {
     #[inline]
     fn set_role(&mut self, role: NeighborRole) {
         self.flags = (self.flags & !NBR_ROLE_MASK) | (((role as u8) & 0x03) << NBR_ROLE_SHIFT);
-    }
-
-    #[inline]
-    fn set_protected(&mut self, protected: bool) {
-        if protected {
-            self.flags |= NBR_FLAG_PROTECTED;
-        } else {
-            self.flags &= !NBR_FLAG_PROTECTED;
-        }
     }
 
     #[inline]
@@ -1272,14 +1259,11 @@ impl NeighborEntry {
         }
     }
 
+    /// Presence-based tenure in minutes (`hop0_count * 10 min`, saturating, `A3-1`).
+    /// Measures verified beacon presence rather than silent elapsed time.
     #[inline]
     const fn tenure_min(&self) -> u16 {
-        let mins = self.last_lora_s.saturating_sub(self.first_seen_s) / 60;
-        if mins > u16::MAX as u32 {
-            u16::MAX
-        } else {
-            mins as u16
-        }
+        (self.hop0_count as u16).saturating_mul(10)
     }
 }
 
@@ -1396,7 +1380,9 @@ impl<const CAP: usize> WatermarkStore<CAP> {
                 return;
             }
         }
-        // Full: evict the oldest-inserted entry with the lowest tenure_min.
+        // Full: find the oldest-inserted entry with the lowest tenure_min.
+        // A3-4: if the incoming departure has strictly lower tenure than every resident,
+        // drop the newcomer instead of evicting a longer-lived neighbor's watermark.
         let mut victim_idx = 0usize;
         let mut min_tenure = u16::MAX;
         for (i, slot) in self.entries.iter().enumerate() {
@@ -1404,6 +1390,9 @@ impl<const CAP: usize> WatermarkStore<CAP> {
                 min_tenure = slot.tenure_min;
                 victim_idx = i;
             }
+        }
+        if tenure_min < min_tenure {
+            return;
         }
         if victim_idx + 1 < CAP {
             self.entries.copy_within(victim_idx + 1..CAP, victim_idx);
@@ -1484,8 +1473,9 @@ impl<const CAP: usize> NeighborTable<CAP> {
     }
 
     /// Install the boot-ephemeral HKDF-derived reservoir sampling key (`Draft 3.1 E2`).
-    pub fn set_reservoir_key(&mut self, key: [u8; 32]) {
+    pub fn set_reservoir_key(&mut self, mut key: [u8; 32]) {
         self.reservoir_key = key;
+        key.zeroize();
     }
 
     #[inline]
@@ -1502,15 +1492,45 @@ impl<const CAP: usize> NeighborTable<CAP> {
             .any(|slot| slot.is_used() && slot.node_id == *node_id)
     }
 
-    /// Returns `true` iff `node_id` is an existing entry flagged as awaiting a single LoRa
-    /// confirmation for the exact `(epoch, seq)` watermark (`Draft 3.1 A2`).
+    /// Returns `true` iff `node_id` is a live **established** neighbor within the `fresh_s`
+    /// (`45 min`) retention window (`ADM-2`). Probationary and lapsed entries return `false`.
     #[must_use]
-    pub fn is_awaiting_lora_confirm(&self, node_id: &[u8; 8], epoch: u16, seq: u32) -> bool {
+    pub fn is_live_established(&self, node_id: &[u8; 8], now_ms: u64) -> bool {
+        let cur_sec = ms_to_s(now_ms);
+        self.entries.iter().any(|slot| {
+            slot.is_used()
+                && slot.node_id == *node_id
+                && slot.is_established()
+                && cur_sec.saturating_sub(slot.last_lora_s) < self.fresh_s
+        })
+    }
+
+    /// Returns `true` iff `node_id` is resident in the table and `(epoch, seq)` is at or below
+    /// its stored per-entry replay watermark (`A2`).
+    #[must_use]
+    pub fn is_stale_watermark(&self, node_id: &[u8; 8], epoch: u16, seq: u32) -> bool {
         for slot in &self.entries {
             if slot.is_used() && slot.node_id == *node_id {
-                return slot.is_awaiting_lora_confirm()
+                return (epoch, seq) <= (slot.last_epoch, slot.last_seq);
+            }
+        }
+        false
+    }
+
+    /// Atomically consume the one-shot BLE-first `awaiting_lora_confirm` flag for `(node_id, epoch,
+    /// seq)` BEFORE Ed25519 verification (`ADM-3`). Forged copies with a matching cleartext header
+    /// therefore consume the flag on the first attempt and cannot buy repeated verifications.
+    pub fn take_awaiting_lora_confirm(&mut self, node_id: &[u8; 8], epoch: u16, seq: u32) -> bool {
+        for slot in &mut self.entries {
+            if slot.is_used() && slot.node_id == *node_id {
+                if slot.is_awaiting_lora_confirm()
                     && slot.last_epoch == epoch
-                    && slot.last_seq == seq;
+                    && slot.last_seq == seq
+                {
+                    slot.set_awaiting_lora_confirm(false);
+                    return true;
+                }
+                return false;
             }
         }
         false
@@ -1534,16 +1554,20 @@ impl<const CAP: usize> NeighborTable<CAP> {
         false
     }
 
-    /// Confirm `last_lora_s` once for a verified LoRa copy matching an awaiting BLE-first
-    /// watermark (`Draft 3.1 A2`). Does NOT count as a new sighting or advance graduation.
-    pub fn confirm_lora(&mut self, node_id: [u8; 8], epoch: u16, seq: u32, now_ms: u64) -> bool {
+    /// Apply verified LoRa freshness after [`Self::take_awaiting_lora_confirm`] succeeded and
+    /// Ed25519 verification passed (`A2` / `ADM-3`). Does NOT count as a new sighting or advance
+    /// graduation.
+    pub fn apply_lora_confirm(
+        &mut self,
+        node_id: [u8; 8],
+        epoch: u16,
+        seq: u32,
+        now_ms: u64,
+    ) -> bool {
         let cur_sec = ms_to_s(now_ms);
         for slot in &mut self.entries {
             if slot.is_used() && slot.node_id == node_id {
-                if slot.is_awaiting_lora_confirm()
-                    && slot.last_epoch == epoch
-                    && slot.last_seq == seq
-                {
+                if slot.last_epoch == epoch && slot.last_seq == seq {
                     slot.last_lora_s = cur_sec;
                     slot.set_awaiting_lora_confirm(false);
                     return true;
@@ -1554,32 +1578,22 @@ impl<const CAP: usize> NeighborTable<CAP> {
         false
     }
 
-    /// Update the `protected` flag on an existing entry (called when a peer is pinned, establishes
-    /// a DM session, or joins a group).
-    pub fn set_protected(&mut self, node_id: &[u8; 8], protected: bool) {
-        for slot in &mut self.entries {
-            if slot.is_used() && slot.node_id == *node_id {
-                slot.set_protected(protected);
-                return;
-            }
-        }
-    }
-
     /// Refresh an existing hop-0 LoRa neighbor entry using its own per-entry watermark (`A2`, `A4`).
     ///
     /// Returns `None` if `node_id` is not in the table. When present:
     /// - refuses `(epoch, seq) <= (last_epoch, last_seq)` with `NeighborOutcome::StaleWatermark`;
-    /// - updates `last_lora_s`, watermark, `protected`, and optional explicit probe `role_hint`
+    /// - updates `last_lora_s`, watermark, and optional explicit probe `role_hint`
     ///   (beacons pass `None` so `Leaf` / `Relay` roles are never overwritten, `E4`);
-    /// - graduates probationary entries once `hop0_count >= 2` and
-    ///   `now_s - first_seen_s >= NEIGHBOR_GRADUATION_MIN_GAP_S` (`E1`).
+    /// - when `can_graduate` is `true` (beacons only; `LINK_CONTROL` probes pass `false` per `A5`
+    ///   / `T-17`), increments `hop0_count` and graduates probationary entries once `hop0_count >= 2`
+    ///   and `now_s - first_seen_s >= NEIGHBOR_GRADUATION_MIN_GAP_S` (`E1`).
     pub fn refresh_existing(
         &mut self,
         node_id: [u8; 8],
         epoch: u16,
         seq: u32,
         role_hint: Option<NeighborRole>,
-        is_protected: bool,
+        can_graduate: bool,
         now_ms: u64,
     ) -> Option<NeighborOutcome> {
         let cur_sec = ms_to_s(now_ms);
@@ -1592,19 +1606,23 @@ impl<const CAP: usize> NeighborTable<CAP> {
                 slot.last_seq = seq;
                 slot.last_lora_s = cur_sec;
                 slot.set_awaiting_lora_confirm(false);
-                if is_protected {
-                    slot.set_protected(true);
-                }
                 if let Some(role) = role_hint {
                     slot.set_role(role);
                 }
-                slot.hop0_count = slot.hop0_count.saturating_add(1);
-                if !slot.is_established()
-                    && slot.hop0_count >= 2
-                    && cur_sec.saturating_sub(slot.first_seen_s) >= NEIGHBOR_GRADUATION_MIN_GAP_S
-                {
-                    slot.set_established(true);
-                    return Some(NeighborOutcome::Graduated);
+                if can_graduate {
+                    if slot.hop0_count == 0 {
+                        // First real beacon sighting for an entry originally created by a probe.
+                        slot.first_seen_s = cur_sec;
+                    }
+                    slot.hop0_count = slot.hop0_count.saturating_add(1);
+                    if !slot.is_established()
+                        && slot.hop0_count >= 2
+                        && cur_sec.saturating_sub(slot.first_seen_s)
+                            >= NEIGHBOR_GRADUATION_MIN_GAP_S
+                    {
+                        slot.set_established(true);
+                        return Some(NeighborOutcome::Graduated);
+                    }
                 }
                 return Some(NeighborOutcome::Refreshed);
             }
@@ -1612,9 +1630,9 @@ impl<const CAP: usize> NeighborTable<CAP> {
         None
     }
 
-    /// Admit a new hop-0 LoRa neighbor entry following Draft 3.1 `A3` (tombstone check) and
-    /// `E2` (eviction order: empty -> expired -> keyed-reservoir probationary -> protected
-    /// displacement of oldest unprotected established -> refuse).
+    /// Admit a new hop-0 LoRa neighbor entry following Draft 3.2 `A3` (tombstone check) and
+    /// `E2` (eviction order: empty -> expired -> keyed-reservoir unprotected probationary ->
+    /// protected displacement of oldest unprotected established -> refuse).
     #[allow(clippy::too_many_arguments)]
     pub fn admit_new<const W: usize>(
         &mut self,
@@ -1623,6 +1641,7 @@ impl<const CAP: usize> NeighborTable<CAP> {
         seq: u32,
         role: NeighborRole,
         is_protected: bool,
+        counts_toward_graduation: bool,
         now_ms: u64,
         tombstones: &mut WatermarkStore<W>,
     ) -> (NeighborOutcome, NeighborEvictStats) {
@@ -1632,14 +1651,15 @@ impl<const CAP: usize> NeighborTable<CAP> {
             seq,
             role,
             is_protected,
+            counts_toward_graduation,
             now_ms,
             tombstones,
             |_| false,
         )
     }
 
-    /// Like [`Self::admit_new`], consulting a live `is_existing_protected` predicate before
-    /// displacing an established entry for a protected newcomer.
+    /// Like [`Self::admit_new`], consulting a live `is_existing_protected` predicate (`TEF-01` /
+    /// `TEF-02`) before evicting probationary or established incumbents.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn admit_new_with_protected<const W: usize, F>(
         &mut self,
@@ -1648,6 +1668,7 @@ impl<const CAP: usize> NeighborTable<CAP> {
         seq: u32,
         role: NeighborRole,
         is_protected: bool,
+        counts_toward_graduation: bool,
         now_ms: u64,
         tombstones: &mut WatermarkStore<W>,
         is_existing_protected: F,
@@ -1661,13 +1682,11 @@ impl<const CAP: usize> NeighborTable<CAP> {
             return (NeighborOutcome::RefusedFull, stats);
         }
         if tombstones.is_stale(&node_id, epoch, seq) {
+            stats.refusals = 1;
             return (NeighborOutcome::RejectedTombstone, stats);
         }
         let cur_sec = ms_to_s(now_ms);
-        let mut flags = NBR_FLAG_USED | (((role as u8) & 0x03) << NBR_ROLE_SHIFT);
-        if is_protected {
-            flags |= NBR_FLAG_PROTECTED;
-        }
+        let flags = NBR_FLAG_USED | (((role as u8) & 0x03) << NBR_ROLE_SHIFT);
         let fresh_entry = NeighborEntry {
             node_id,
             first_seen_s: cur_sec,
@@ -1675,7 +1694,7 @@ impl<const CAP: usize> NeighborTable<CAP> {
             last_seq: seq,
             last_epoch: epoch,
             flags,
-            hop0_count: 1,
+            hop0_count: u8::from(counts_toward_graduation),
         };
 
         // 0. Free slot.
@@ -1686,7 +1705,7 @@ impl<const CAP: usize> NeighborTable<CAP> {
             }
         }
 
-        // 1. Expired slot (`cur_sec - last_lora_s >= fresh_s`): pick oldest expired entry.
+        // 1. Expired slot (`cur_sec - last_lora_s >= fresh_s`, 45 min retention): pick oldest.
         let mut expired_idx: Option<usize> = None;
         let mut oldest_expired_s = u32::MAX;
         for (i, slot) in self.entries.iter().enumerate() {
@@ -1713,11 +1732,13 @@ impl<const CAP: usize> NeighborTable<CAP> {
             }
         }
 
-        // 2. Probationary slot via bottom-P keyed reservoir (`E2`).
+        // 2. Unprotected probationary slot via bottom-P keyed reservoir (`E2`, `TEF-02`).
+        // Protected probationary entries are excluded so minted identities cannot displace
+        // pinned, DM, or group peers while they are still in probation.
         let mut worst_prob_idx: Option<usize> = None;
         let mut worst_prob_rank = [0u8; 32];
         for (i, slot) in self.entries.iter().enumerate() {
-            if !slot.is_established() {
+            if !slot.is_established() && !is_existing_protected(&slot.node_id) {
                 let rank = self.reservoir_rank(slot.first_seen_s, slot.node_id);
                 if worst_prob_idx.is_none() || rank > worst_prob_rank {
                     worst_prob_idx = Some(i);
@@ -1739,13 +1760,13 @@ impl<const CAP: usize> NeighborTable<CAP> {
             return (NeighborOutcome::RefusedFull, stats);
         }
 
-        // 3. All slots hold fresh established entries: only a protected peer may displace
-        // the oldest unprotected established entry (`E2`).
+        // 3. No evictable probationary slots: only a protected peer may displace the oldest
+        // unprotected established entry (`E2`, `TEF-01` live predicate only).
         if is_protected {
             let mut victim_idx: Option<usize> = None;
             let mut oldest_s = u32::MAX;
             for (i, slot) in self.entries.iter().enumerate() {
-                if !slot.is_protected()
+                if slot.is_established()
                     && !is_existing_protected(&slot.node_id)
                     && slot.last_lora_s <= oldest_s
                 {
@@ -1773,8 +1794,8 @@ impl<const CAP: usize> NeighborTable<CAP> {
     }
 
     /// Evaluate `KA-36` / `K1` handle matching and collision detection, consulting a live
-    /// `is_existing_protected` predicate so peers pinned or granted DM/group protection after
-    /// initial admission immediately receive protected status.
+    /// `is_existing_protected` predicate (`TEF-01` — never relies on a sticky flag, so revoked
+    /// group members or ended DM sessions lose KA-36 priority immediately).
     #[must_use]
     pub fn check_fresh_relay_handle_with<F>(
         &self,
@@ -1805,7 +1826,7 @@ impl<const CAP: usize> NeighborTable<CAP> {
             }
             total_fresh += 1;
             if age_s < self.route_ttl_s && slot.role() != NeighborRole::Leaf {
-                if slot.is_protected() || is_existing_protected(&slot.node_id) {
+                if is_existing_protected(&slot.node_id) {
                     protected_eligible += 1;
                 } else if slot.is_established() {
                     unprotected_eligible += 1;
@@ -1821,7 +1842,7 @@ impl<const CAP: usize> NeighborTable<CAP> {
         }
     }
 
-    /// Evaluate `KA-36` / `K1` handle matching and collision detection using stored entry flags.
+    /// Evaluate `KA-36` / `K1` handle matching and collision detection assuming no protected peers.
     #[must_use]
     pub fn check_fresh_relay_handle(&self, handle: u16, now_ms: u64) -> (bool, bool) {
         self.check_fresh_relay_handle_with(handle, now_ms, |_| false)
@@ -1833,7 +1854,11 @@ impl<const CAP: usize> NeighborTable<CAP> {
         self.check_fresh_relay_handle(handle, now_ms).0
     }
 
-    /// Count of established, LoRa-fresh (`< fresh_s`) direct neighbors of all roles (`E1`/`E3`/`E4`).
+    /// Count of established direct neighbors heard within `route_ttl_s` (`30 min`, `Draft 3.2 E3`
+    /// retain-45 / count-30 split) across all roles (`E1`/`E3`/`E4`).
+    ///
+    /// Diagnostic / test helper without warm-up; density/governor callers MUST use
+    /// [`Self::lora_neighbor_count`].
     #[must_use]
     pub fn established_count(&self, now_ms: u64) -> usize {
         let cur_sec = ms_to_s(now_ms);
@@ -1842,7 +1867,7 @@ impl<const CAP: usize> NeighborTable<CAP> {
             .filter(|slot| {
                 slot.is_used()
                     && slot.is_established()
-                    && cur_sec.saturating_sub(slot.last_lora_s) < self.fresh_s
+                    && cur_sec.saturating_sub(slot.last_lora_s) < self.route_ttl_s
             })
             .count()
     }
@@ -2846,5 +2871,348 @@ mod tests {
         assert_eq!(q.acknowledge_with_sack(peer_a, 1, 25, 0), 1);
         assert_eq!(q.acknowledge_with_sack(peer_b, 2, 25, 0), 1);
         assert_eq!(q.pending_count(), 0);
+    }
+
+    /// A3-5 + A3-4 + A3-1 unit tests killing `WatermarkStore` mutants M1, M2, M3, M4, M6.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn watermark_store_mutants_m1_m2_m3_m4_m6_a31_a34() {
+        let id = |n: u8| [n, 0xA3, 0, 0, 0, 0, 0, n];
+
+        // M1 (oldest-inserted tie-break on equal tenure) & A3-4 (drop strictly lower newcomer):
+        let mut wm = WatermarkStore::<3>::new();
+        wm.record_departure(id(1), 1, 10, 30);
+        wm.record_departure(id(2), 1, 10, 30);
+        wm.record_departure(id(3), 1, 10, 50);
+
+        // A3-4: incoming tenure 20 < min resident tenure 30 -> dropped, all 3 residents survive!
+        wm.record_departure(id(4), 1, 10, 20);
+        assert!(
+            !wm.contains(&id(4)),
+            "A3-4: lower-tenure newcomer must be dropped when full"
+        );
+        assert!(wm.contains(&id(1)) && wm.contains(&id(2)) && wm.contains(&id(3)));
+
+        // M1: incoming tenure 30 == min resident tenure 30 -> MUST evict oldest-inserted `id(1)`,
+        // keeping `id(2)` (newer equal-tenure) and `id(3)` (higher tenure)!
+        wm.record_departure(id(5), 1, 10, 30);
+        assert!(
+            !wm.contains(&id(1)),
+            "M1: oldest-inserted equal-tenure entry must be evicted"
+        );
+        assert!(
+            wm.contains(&id(2)),
+            "M1: newer equal-tenure entry must survive tie-break"
+        );
+        assert!(wm.contains(&id(3)) && wm.contains(&id(5)));
+
+        // M4 (in-place update never lowers watermark or tenure):
+        wm.record_departure(id(3), 1, 5, 10);
+        assert!(
+            wm.is_stale(&id(3), 1, 10),
+            "M4: in-place update must not lower seq watermark"
+        );
+        assert!(!wm.is_stale(&id(3), 1, 11));
+        // If M4 lowered id(3)'s tenure from 50 -> 10, a tenure-40 newcomer would evict id(3)!
+        wm.record_departure(id(6), 1, 10, 40);
+        assert!(
+            wm.contains(&id(3)),
+            "M4: in-place update must not lower tenure_min"
+        );
+        assert!(
+            !wm.contains(&id(2)),
+            "id(2) (oldest tenure=30) must be evicted instead of id(3)"
+        );
+
+        // M2 (expired probationary entries are NEVER tombstoned) +
+        // M3 (protected displacement of established incumbent DOES tombstone) +
+        // M6 (`admit_new_with_protected` directly refuses stale tombstone replay) +
+        // A3-1 (tenure = hop0_count * 10 min, silent gap does NOT inflate tenure):
+        let mut tbl = NeighborTable::<2>::new(NEIGHBOR_FRESH_MS);
+        let mut wm2 = WatermarkStore::<2>::new();
+
+        // Slot 0: probationary `id(10)` at t = 10 s (never graduates).
+        let (out_p, _) = tbl.admit_new_with_protected(
+            id(10),
+            1,
+            5,
+            NeighborRole::Unknown,
+            false,
+            true,
+            10_000,
+            &mut wm2,
+            |_| false,
+        );
+        assert_eq!(out_p, NeighborOutcome::AdmittedProbationary);
+        // Slot 1: established `id(11)` with 2 beacons across a 30-min silent gap (t=10s, t=1_810s)
+        // -> elapsed time is 30 min, but A3-1 presence tenure is `2 * 10 = 20 min`!
+        let _ = tbl.admit_new_with_protected(
+            id(11),
+            1,
+            1,
+            NeighborRole::Unknown,
+            false,
+            true,
+            10_000,
+            &mut wm2,
+            |_| false,
+        );
+        assert_eq!(
+            tbl.refresh_existing(id(11), 1, 2, None, true, 1_810_000),
+            Some(NeighborOutcome::Graduated)
+        );
+        // Advance past 45 min after `id(10)` (t = 2_800 s: `id(10)` expired, `id(11)` still fresh).
+        // Admitting `id(12)` evicts expired probationary `id(10)` -> M2: MUST NOT tombstone `id(10)`!
+        let (out_12, _) = tbl.admit_new_with_protected(
+            id(12),
+            1,
+            1,
+            NeighborRole::Unknown,
+            false,
+            true,
+            2_800_000,
+            &mut wm2,
+            |_| false,
+        );
+        assert_eq!(out_12, NeighborOutcome::AdmittedProbationary);
+        assert!(
+            !wm2.contains(&id(10)),
+            "M2: expired probationary entry must NOT be tombstoned"
+        );
+        // Graduate `id(12)` with 3 beacons (`tenure = 30 min` > `id(11)`'s `20 min`).
+        assert_eq!(
+            tbl.refresh_existing(id(12), 1, 2, None, true, 3_400_000),
+            Some(NeighborOutcome::Graduated)
+        );
+        assert_eq!(
+            tbl.refresh_existing(id(12), 1, 3, None, true, 3_500_000),
+            Some(NeighborOutcome::Refreshed)
+        );
+        // Refresh `id(11)` at t=3_510s so BOTH `id(11)` and `id(12)` are fresh established;
+        // wait: `id(11)` would get 3 beacons if refreshed, so keep `id(11)` fresh at t=3_500s
+        // (1_810s + 45m = 4_510s > 3_500s -> `id(11)` IS already fresh with 2 beacons = 20 min!).
+        // Protected newcomer `id(13)` at t = 3_550s displaces oldest unprotected established `id(11)`!
+        let (out_13, ev13) = tbl.admit_new_with_protected(
+            id(13),
+            1,
+            1,
+            NeighborRole::Unknown,
+            true,
+            true,
+            3_550_000,
+            &mut wm2,
+            |_| false,
+        );
+        assert_eq!(out_13, NeighborOutcome::AdmittedProbationary);
+        assert_eq!(ev13.evictions, 1);
+        assert!(
+            wm2.contains(&id(11)),
+            "M3: protected displacement must tombstone established incumbent"
+        );
+        assert!(wm2.is_stale(&id(11), 1, 2));
+
+        // M6: direct `admit_new_with_protected` refuses stale replay of tombstoned `id(11)`!
+        let (out_replay, ev_rep) = tbl.admit_new_with_protected(
+            id(11),
+            1,
+            2,
+            NeighborRole::Unknown,
+            false,
+            true,
+            3_560_000,
+            &mut wm2,
+            |_| false,
+        );
+        assert_eq!(
+            out_replay,
+            NeighborOutcome::RejectedTombstone,
+            "M6: admit_new must reject tombstoned replay"
+        );
+        assert_eq!(ev_rep.refusals, 1);
+
+        // Verify A3-1 tenure of `id(11)` was 20 min (NOT 30 min elapsed):
+        // Fill the 2nd slot of `wm2` with tenure 30, then insert a tenure-25 departure ->
+        // MUST evict `id(11)` (tenure 20 < 25), proving silent 30m gap did NOT inflate `id(11)`'s tenure!
+        wm2.record_departure(id(20), 1, 1, 30);
+        wm2.record_departure(id(21), 1, 1, 25);
+        assert!(
+            !wm2.contains(&id(11)) && wm2.contains(&id(20)) && wm2.contains(&id(21)),
+            "A3-1: 2-beacon entry across 30m gap must have tenure 20m (< 25m), not 30m elapsed"
+        );
+    }
+
+    /// TEF-02 + M09 unit tests:
+    /// 1. Step 2 reservoir eviction NEVER evicts a protected probationary entry (`TEF-02`).
+    /// 2. Reservoir rank is stable within a 600 s period AND across a 600 s period rollover (`M09`).
+    /// 3. Pre-ground identities under a guessed key gain no advantage under an unknown boot key (`M09`).
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn neighbor_table_tef02_protected_probationary_and_m09_reservoir_properties() {
+        let mk_id = |n: u32| -> [u8; 8] {
+            let mut b = [0u8; 8];
+            b[..4].copy_from_slice(&n.to_le_bytes());
+            b[4..8].copy_from_slice(&(!n).to_le_bytes());
+            b
+        };
+
+        // 1. TEF-02: fill a 4-slot table with 4 protected probationary entries, then flood 64
+        //    unprotected strangers -> NONE of the 4 protected probationary entries may be evicted!
+        let mut tbl = NeighborTable::<4>::new(NEIGHBOR_FRESH_MS);
+        tbl.set_reservoir_key([0x33; 32]);
+        let mut wm = WatermarkStore::<4>::new();
+        let prot_ids = [mk_id(1), mk_id(2), mk_id(3), mk_id(4)];
+        for (i, pid) in prot_ids.iter().enumerate() {
+            let (out, _) = tbl.admit_new_with_protected(
+                *pid,
+                1,
+                1,
+                NeighborRole::Unknown,
+                true,
+                true,
+                10_000 + (i as u64) * 1_000,
+                &mut wm,
+                |id| prot_ids.contains(id),
+            );
+            assert_eq!(out, NeighborOutcome::AdmittedProbationary);
+        }
+        for i in 100..164u32 {
+            let (out, _) = tbl.admit_new_with_protected(
+                mk_id(i),
+                1,
+                1,
+                NeighborRole::Unknown,
+                false,
+                true,
+                20_000 + u64::from(i) * 100,
+                &mut wm,
+                |id| prot_ids.contains(id),
+            );
+            assert_eq!(
+                out,
+                NeighborOutcome::RefusedFull,
+                "TEF-02: unprotected newcomer must NOT evict protected probationary entries in Step 2"
+            );
+        }
+        for pid in &prot_ids {
+            assert!(
+                tbl.contains(pid),
+                "TEF-02: protected probationary entry must remain resident"
+            );
+        }
+
+        // 2. M09 (rank stability within a 600 s period AND across a 600 s rollover):
+        //    Because reservoir_rank hashes `first_seen_s / 600`, an incumbent admitted at t=10 s
+        //    retains the EXACT SAME rank at t=100 s (same period) AND at t=650 s (next period)!
+        let key = [0x77; 32];
+        let mut t_roll = NeighborTable::<1>::new(NEIGHBOR_FRESH_MS);
+        t_roll.set_reservoir_key(key);
+        let mut wm_roll = WatermarkStore::<1>::new();
+        // Pick an incumbent with a very strong (low) rank in period 0, and a challenger in period 1
+        // whose period-1 rank is worse than incumbent's period-0 rank, YET if incumbent were wrongly
+        // re-hashed on `now_s` (period 1) its period-1 rank would be worse than the challenger!
+        let mut chosen_inc = None;
+        let mut chosen_chal = None;
+        for a in 1..2_000u32 {
+            let id_a = mk_id(a);
+            let inc_p0 = t_roll.reservoir_rank(10, id_a);
+            let inc_p1 = t_roll.reservoir_rank(650, id_a);
+            if inc_p0[0] < 0x10 && inc_p1[0] > 0xE0 {
+                for b in 2_000..4_000u32 {
+                    let id_b = mk_id(b);
+                    let chal_p1 = t_roll.reservoir_rank(650, id_b);
+                    if chal_p1 > inc_p0 && chal_p1 < inc_p1 {
+                        chosen_inc = Some(id_a);
+                        chosen_chal = Some(id_b);
+                        break;
+                    }
+                }
+            }
+            if chosen_inc.is_some() {
+                break;
+            }
+        }
+        let inc = chosen_inc.unwrap_or_else(|| unreachable!());
+        let chal = chosen_chal.unwrap_or_else(|| unreachable!());
+        // Admit `inc` at t = 10 s (period 0), then challenge with `chal` at t = 650 s (period 1).
+        let _ = t_roll.admit_new_with_protected(
+            inc,
+            1,
+            1,
+            NeighborRole::Unknown,
+            false,
+            true,
+            10_000,
+            &mut wm_roll,
+            |_| false,
+        );
+        let (out_chal, _) = t_roll.admit_new_with_protected(
+            chal,
+            1,
+            1,
+            NeighborRole::Unknown,
+            false,
+            true,
+            650_000,
+            &mut wm_roll,
+            |_| false,
+        );
+        assert_eq!(
+            out_chal,
+            NeighborOutcome::RefusedFull,
+            "M09: incumbent rank must stay pinned to first_seen_s across 600s period rollover"
+        );
+        assert!(t_roll.contains(&inc));
+
+        // 3. M09 (ground identities under a guessed key do no better than honest newcomers under
+        //    an unknown per-boot key):
+        //    Attacker grinds 4,000 candidates under guessed key `[0xAA; 32]` and picks the best 64;
+        //    honest nodes have 64 unground IDs. Race them in a 32-slot table keyed by `[0x5B; 32]`.
+        let guessed_key = [0xAA; 32];
+        let real_key = [0x5B; 32];
+        let mut t_guess = NeighborTable::<1>::new(NEIGHBOR_FRESH_MS);
+        t_guess.set_reservoir_key(guessed_key);
+        let mut cands: [([u8; 8], [u8; 32]); 256] = [([0u8; 8], [0u8; 32]); 256];
+        for (i, slot) in cands.iter_mut().enumerate() {
+            let cid = mk_id(10_000 + i as u32);
+            *slot = (cid, t_guess.reservoir_rank(1, cid));
+        }
+        cands.sort_unstable_by_key(|&(_, r)| r);
+        let mut t_race = NeighborTable::<32>::new(NEIGHBOR_FRESH_MS);
+        t_race.set_reservoir_key(real_key);
+        let mut wm_race = WatermarkStore::<32>::new();
+        for (i, &(gid, _)) in cands.iter().take(64).enumerate() {
+            let _ = t_race.admit_new_with_protected(
+                gid,
+                1,
+                1,
+                NeighborRole::Unknown,
+                false,
+                true,
+                1_000 + (i as u64) * 10,
+                &mut wm_race,
+                |_| false,
+            );
+        }
+        let mut honest_ids = [[0u8; 8]; 64];
+        for (i, hid) in honest_ids.iter_mut().enumerate() {
+            *hid = mk_id(90_000 + i as u32);
+            let _ = t_race.admit_new_with_protected(
+                *hid,
+                1,
+                1,
+                NeighborRole::Unknown,
+                false,
+                true,
+                2_000 + (i as u64) * 10,
+                &mut wm_race,
+                |_| false,
+            );
+        }
+        let honest_survivors = honest_ids.iter().filter(|h| t_race.contains(h)).count();
+        // Expected mean is 16 / 32 (sigma ~= 2.8); require honest survivors in [7, 25] (>3 sigma).
+        assert!(
+            (7..=25).contains(&honest_survivors),
+            "M09: ground identities must not dominate unknown per-boot key (honest_survivors={honest_survivors}/32)"
+        );
     }
 }

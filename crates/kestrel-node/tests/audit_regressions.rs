@@ -1498,9 +1498,11 @@ fn kc12_set_duty_cycle_limit_preserves_accumulated_airtime() {
     );
 }
 
-/// KA-51 / KC-19 / Draft 3.1 M3: Guard `KestrelNode` and neighbor-table static RAM working-set
+/// KA-51 / KC-19 / Draft 3.2 M3: Guard `KestrelNode` and neighbor-table static RAM working-set
 /// sizes against RFC-0001 budgets (38 KiB compact tripwire, 92 KiB extended ceiling, per-component
-/// caps on `NeighborTable<128>` and `WatermarkStore<128>`).
+/// caps on `NeighborTable<128>` and `WatermarkStore<128>`). Note: this runtime test measures the
+/// 64-bit host upper bound; matching compile-time `const` asserts in `kestrel-node/src/lib.rs` and
+/// `kestrel-core/src/routing.rs` enforce the exact caps on all 32-bit MCU targets as well.
 #[test]
 fn ka51_kc19_node_ram_footprint_within_rfc0001_budget() {
     let compact = core::mem::size_of::<KestrelNode<16, 8, 2>>();
@@ -5595,7 +5597,7 @@ fn d31_t01_ka25_flood_with_worst_phase_loss_and_lapsed_recovery() {
         let b2 = make_signed_beacon(nid, 1, lapsed_seqs[idx], 0, 0);
         let _ = rx(&mut victim, &b2, 615_000 + (idx as u64) * 50);
     }
-    assert_eq!(victim.lora_neighbor_count(700_000), Some(10));
+    assert_eq!(victim.established_lora_neighbor_count(700_000), 10);
 
     // Pre-fill the compact 16-slot KeyStore with 16 Sybils so real neighbors are evicted from KeyStore.
     let mut sybil_idx = 0u32;
@@ -5615,38 +5617,63 @@ fn d31_t01_ka25_flood_with_worst_phase_loss_and_lapsed_recovery() {
     // - At cycles 1 & 4 (worst phase, right before a hop-3 cycle), we DETERMINISTICALLY DROP 1
     //   hop-0 beacon per real neighbor so each experiences a 1,860 s (~31 min) gap (< 45 min).
     // - `lapsed_nbrs` stay silent from t = 615 s until t = 3,600 s (> 45 min lapse, evicted by
-    //   flood), then resume hop-0 beaconing every 600 s during the ongoing flood and MUST
-    //   recover an established slot!
+    //   flood), then resume hop-0 beaconing every 600 s during the ongoing flood with randomized
+    //   arrival phase relative to the window's Sybils (`T-10`) and MUST recover an established slot!
     let mut next_real_t = 1_230_000u64;
     let mut real_cycle = 0u32;
     let mut next_lapsed_t = 3_600_000u64; // > 45 min after 615 s -> definitely lapsed!
     let mut lapsed_recovered = false;
+    let mut phase_rng = 0x5EED_CAFE_1234_5678u64;
 
     let mut t = 700_000u64;
     while t <= 8_500_000 {
-        // Once lapsed past 45 min, `lapsed_nbrs` resume beaconing during the ongoing flood
-        // (right after the 10 s KA-25 window rolls over, before that window's Sybils fill it).
-        if t >= next_lapsed_t {
-            for (idx, nid) in lapsed_nbrs.iter().enumerate() {
-                lapsed_seqs[idx] += 1;
-                let b = make_signed_beacon(nid, 1, lapsed_seqs[idx], 0, 0);
-                let _ = rx(&mut victim, &b, t + (idx as u64) * 20);
+        // T-10: randomize arrival phase of lapsed beacons relative to Sybils within the 10.5 s
+        // window (never staging all lapsed beacons strictly ahead of Sybils).
+        let fire_lapsed = t >= next_lapsed_t;
+        let lapsed_phase_slots: [u64; 4] = if fire_lapsed {
+            let mut slots = [0u64; 4];
+            for s in &mut slots {
+                phase_rng = phase_rng
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                // Spread across offsets 0..=8 (interleaved before, between, and after Sybils).
+                *s = (phase_rng >> 33) % 9;
             }
-            if victim.lora_neighbor_count(t + 200).unwrap_or(0) >= 7 {
+            slots
+        } else {
+            [u64::MAX; 4]
+        };
+
+        // Interleave KA-25 Sybils (8 distinct Sybils per 10.5 s window) and randomized-phase
+        // lapsed beacons in chronological order within the window.
+        for slot in 0..9u64 {
+            if fire_lapsed {
+                for (idx, nid) in lapsed_nbrs.iter().enumerate() {
+                    if lapsed_phase_slots[idx] == slot {
+                        lapsed_seqs[idx] += 1;
+                        let b = make_signed_beacon(nid, 1, lapsed_seqs[idx], 0, 0);
+                        let _ = rx(&mut victim, &b, t + slot * 200 + (idx as u64) * 10);
+                    }
+                }
+            }
+            if slot < 8 {
+                let sid = make_id(&format!("d31-t01-flood-{sybil_idx}"));
+                sybil_idx += 1;
+                let _ = rx(
+                    &mut victim,
+                    &make_signed_beacon(&sid, 1, 1, 0, 0),
+                    t + slot * 200 + 100,
+                );
+            }
+        }
+        if fire_lapsed {
+            if lapsed_nbrs
+                .iter()
+                .any(|nid| victim.neighbor_table().is_established(nid.node_id()))
+            {
                 lapsed_recovered = true;
             }
             next_lapsed_t += 600_000;
-        }
-
-        // KA-25 rate: 8 distinct Sybils per 10.5 s window (~0.76/s).
-        for k in 0..8u64 {
-            let sid = make_id(&format!("d31-t01-flood-{sybil_idx}"));
-            sybil_idx += 1;
-            let _ = rx(
-                &mut victim,
-                &make_signed_beacon(&sid, 1, 1, 0, 0),
-                t + 200 + k * 200,
-            );
         }
 
         // Real neighbors follow 0, 0, 3 cadence with deterministic worst-phase single drop.
@@ -5824,19 +5851,39 @@ fn d31_t02_replay_after_churn_and_tenure_protected_tombstones() {
     );
 }
 
-/// Draft 3.1 §6 Test 3 & Side Finding (7): A `LINK_CONTROL` probe replay MUST be refused even when
-/// all 32 `AuthReplayTable` slots are protected (pinned / active DM sessions).
+/// Draft 3.2 §6 Test 3 & Side Finding (7) (M2 / Mutant M01 killer):
+/// A `LINK_CONTROL` probe from a KeyStore-resident unprotected peer MUST be refused with
+/// `DropReason::Replay` (NOT `UnknownSender` and NOT `LinkProbeAccepted`) when all 32
+/// `AuthReplayTable` slots are protected, and MUST NOT admit or update `NeighborTable`.
 #[test]
 fn d31_t03_probe_replay_refused_when_all_replay_slots_protected() {
+    // Use `MAX_PEERS = 64` so KeyStore can retain the unprotected prober AFTER 32 protected peers
+    // fill every slot in the fixed-size 32-slot `AuthReplayTable`!
     let mut victim =
-        KestrelNode::<32, 8, 2>::new(make_id("d31-t03-victim"), NodeRole::Client, 1, 1_000)
+        KestrelNode::<64, 8, 2>::new(make_id("d31-t03-victim"), NodeRole::Client, 1, 1_000)
             .unwrap();
     let mut pt = [0u8; 256];
     let mut ack = [0u8; LORA_MAX_FRAME_LEN];
     let mut rly = [0u8; LORA_MAX_FRAME_LEN];
 
-    // Pin 32 distinct peers and commit replay entries for all 32 so every AuthReplayTable slot
-    // is protected (`is_protected_replay_peer == true`).
+    // 1. Make `unprot_prober` KeyStore-resident via a multi-hop beacon (`hop_start=3` so it is
+    //    NOT admitted into NeighborTable yet, only into KeyStore + AuthReplayTable).
+    let mut unprot_prober = mk_node("d31-t03-unprot-prober", NodeRole::RouterBackbone);
+    let mut bbuf = [0u8; LORA_MAX_FRAME_LEN];
+    let b_len = unprot_prober.send_beacon(&[], 3, false, &mut bbuf).unwrap();
+    let rep_b = victim.on_rx_frame(&bbuf[..b_len], 6.0, 500, &mut pt, &mut ack, &mut rly);
+    assert!(matches!(rep_b.event, RxEvent::BeaconAccepted { .. }));
+    assert!(
+        victim.keystore().get(unprot_prober.identity().node_id()).is_some(),
+        "setup: unprotected prober must be KeyStore-resident so verify_link_probe reaches commit_replay"
+    );
+    assert!(!victim
+        .neighbor_table()
+        .contains(unprot_prober.identity().node_id()));
+
+    // 2. Pin 32 distinct peers and commit replay entries for all 32 so EVERY AuthReplayTable slot
+    //    is protected (`is_protected_replay_peer == true`), evicting `unprot_prober`'s replay slot
+    //    while keeping `unprot_prober` in KeyStore!
     for i in 0..32u32 {
         let pid = make_id(&format!("d31-t03-prot-{i}"));
         victim
@@ -5854,23 +5901,37 @@ fn d31_t03_probe_replay_refused_when_all_replay_slots_protected() {
         );
         assert!(matches!(rep.event, RxEvent::BeaconAccepted { .. }));
     }
-
-    // Now an unprotected peer sends a valid LinkProbe. Even if its key is cached or known,
-    // `commit_replay` fails because all 32 AuthReplayTable slots are protected -> Side Finding (7)
-    // MUST refuse the probe (never accept or admit it to NeighborTable!).
-    let mut stranger = mk_node("d31-t03-stranger", NodeRole::RouterBackbone);
-    let mut lp = [0u8; LORA_MAX_FRAME_LEN];
-    let lp_len = stranger.send_link_probe(&mut lp).unwrap();
-    let rep = victim.on_rx_frame(&lp[..lp_len], 6.0, 10_000, &mut pt, &mut ack, &mut rly);
     assert!(
-        !matches!(rep.event, RxEvent::LinkProbeAccepted { .. }),
-        "probe whose commit_replay fails (all 32 replay slots protected) must NOT be accepted, got {:?}",
+        victim
+            .keystore()
+            .get(unprot_prober.identity().node_id())
+            .is_some(),
+        "setup: unprotected prober must STILL be KeyStore-resident after 32 pinned peers"
+    );
+
+    // 3. `unprot_prober` sends a valid LinkProbe: `verify_link_probe` SUCCEEDS, then
+    //    `commit_replay` FAILS because all 32 AuthReplayTable slots are protected!
+    //    Kills Mutant M01 (ignoring commit_replay result): MUST drop with `DropReason::Replay`
+    //    and MUST NOT admit `unprot_prober` into NeighborTable!
+    let mut lp = [0u8; LORA_MAX_FRAME_LEN];
+    let lp_len = unprot_prober.send_link_probe(&mut lp).unwrap();
+    let rep = victim.on_rx_frame(&lp[..lp_len], 6.0, 10_000, &mut pt, &mut ack, &mut rly);
+    assert_eq!(
+        rep.event,
+        RxEvent::Dropped(DropReason::Replay),
+        "M01: KeyStore-resident prober whose commit_replay fails must be dropped with DropReason::Replay, got {:?}",
         rep.event
     );
-    // Also verify exact replay of a probe from a pinned peer is dropped as Replay.
+    assert!(
+        !victim
+            .neighbor_table()
+            .contains(unprot_prober.identity().node_id()),
+        "M01: rejected LinkProbe must NOT admit prober into NeighborTable"
+    );
+
+    // 4. Also verify exact replay of a probe from a pinned peer is dropped as Replay.
     let mut pinned_prober = mk_node("d31-t03-prot-0", NodeRole::RouterBackbone);
     let mut dummy = [0u8; LORA_MAX_FRAME_LEN];
-    // Advance pinned_prober past seq=1 (already committed by the setup beacon above).
     let _ = pinned_prober
         .send_beacon(&[], 0, false, &mut dummy)
         .unwrap();
@@ -5896,28 +5957,28 @@ fn d31_t03_probe_replay_refused_when_all_replay_slots_protected() {
     assert_eq!(r_replay.event, RxEvent::Dropped(DropReason::Replay));
 }
 
-/// Draft 3.1 §6 Test 4: A beacon created with `hop_start = 3` (even if `hop_limit` is rewritten
-/// to `3` or `0`) MUST NOT be admitted into `NeighborTable`.
+/// Draft 3.2 §6 Test 4 (M2 / Mutant M02 killer): A beacon created with `hop_start = 3` (even if
+/// mutable `hop_limit` is rewritten to `0`) MUST NOT admit ANY entry (probationary or established)
+/// into `NeighborTable`.
 #[test]
 fn d31_t04_rewritten_multihop_beacon_not_admitted() {
     let mut victim = mk_node("d31-t04-victim", NodeRole::Client);
     let peer = make_id("d31-t04-peer");
 
-    let mut b1 = make_signed_beacon(&peer, 1, 1, 3, 3);
+    let b1 = make_signed_beacon(&peer, 1, 1, 3, 3);
     let _ = rx(&mut victim, &b1, 1_000);
-    // Rewrite mutable byte 0 (`hop_limit`) to 0 and also test a second beacon with `hop_start=3, hop_limit=3`.
+    // Rewrite mutable byte 0 (`hop_limit`) to 0 on a `hop_start=3` beacon (kills M02: `hl == 0`).
     let mut b2 = make_signed_beacon(&peer, 1, 2, 3, 3);
     b2[0] = 0;
     let _ = rx(&mut victim, &b2, 610_000);
-    b1[0] = 3;
     let b3 = make_signed_beacon(&peer, 1, 3, 3, 3);
     let _ = rx(&mut victim, &b3, 1_220_000);
 
-    assert_eq!(
-        victim.lora_neighbor_count(1_230_000),
-        Some(0),
-        "hop_start=3 beacons (original or rewritten hop_limit) must NEVER admit into NeighborTable"
+    assert!(
+        !victim.neighbor_table().contains(peer.node_id()),
+        "M02: hop_start=3 beacons (original or rewritten hop_limit=0) must NEVER admit ANY NeighborTable entry"
     );
+    assert_eq!(victim.lora_neighbor_count(2_800_000), Some(0));
 }
 
 /// Draft 3.1 §6 Test 5 (core/node layer): A hop-0 beacon heard ONLY over BLE (`is_lora = false`)
@@ -5955,10 +6016,11 @@ fn d31_t05_ble_only_hop0_beacon_enables_none_of_r1_r3() {
         assert!(matches!(rep.event, RxEvent::BeaconAccepted { .. }));
     }
     assert_eq!(
-        bob.lora_neighbor_count(1_230_000),
-        Some(0),
+        bob.established_lora_neighbor_count(1_230_000),
+        0,
         "BLE-only hop-0 beacons must NEVER increment LoRa neighbor count (R3)"
     );
+    assert_eq!(bob.lora_neighbor_count(2_800_000), Some(0));
 
     // Multi-hop LoRa DM claiming `relay_id = ble_h` must NOT learn `ble_h` or stamp it on ACK (R1/R2)!
     let dm_len = alice
@@ -6025,7 +6087,7 @@ fn d31_t07_beacon_after_leaf_probe_does_not_upgrade_role() {
     //    MUST stay `Leaf` and NEVER upgrade to `Relay`!
     let bn2 = leaf.send_beacon(&[], 0, false, &mut bbuf).unwrap();
     let _ = rx(&mut bob, &bbuf[..bn2], 601_000);
-    assert_eq!(bob.lora_neighbor_count(700_000), Some(1));
+    assert_eq!(bob.established_lora_neighbor_count(700_000), 1);
 
     let dm_len = alice
         .send_dm_directed(
@@ -6081,33 +6143,42 @@ fn d31_t08_honest_graduation_003_cadence_boot_burst_and_45m_loss_survival() {
         &make_signed_beacon(&peer, 1, 4, 0, 0),
         650_000,
     );
-    assert_eq!(rx_node.lora_neighbor_count(700_000), Some(1));
+    assert_eq!(rx_node.established_lora_neighbor_count(700_000), 1);
 
     // Worst-phase single-beacon loss on 0, 0, 3 cadence at max jitter (660 s interval):
     // - t = 650 s: hop-0 received (last_lora = 650 s)
     // - t = 1,310 s: hop-0 DROPPED
     // - t = 1,970 s: hop-3 received (not counted for 1-hop)
-    // - t = 2,630 s: next hop-0 arrives (gap = 1,980 s < 2,700 s = 45 min!)
+    // - t = 2,630 s: next hop-0 arrives (gap = 1,980 s = 33 min: > 30 min count TTL, < 45 min retain TTL!)
     let _ = rx(
         &mut rx_node,
         &make_signed_beacon(&peer, 1, 5, 3, 3),
         1_970_000,
     );
-    assert_eq!(
-        rx_node.lora_neighbor_count(2_629_000),
-        Some(1),
-        "45-min freshness must survive one lost hop-0 beacon in worst phase (1,980 s < 2,700 s)"
+    // Draft 3.2 E3 (retain-45 / count-30): at 32.98 min, `peer` drops out of the 30-min count yet
+    // its established slot is RETAINED (< 45 min), so the single hop-0 beacon at 2,630 s refreshes
+    // it immediately without re-graduating!
+    assert_eq!(rx_node.established_lora_neighbor_count(2_629_000), 0);
+    assert!(
+        rx_node.neighbor_table().contains(peer.node_id())
+            && rx_node.neighbor_table().is_established(peer.node_id()),
+        "E3 retain-45 must preserve the established slot across a 33-min worst-phase single drop"
     );
     let _ = rx(
         &mut rx_node,
         &make_signed_beacon(&peer, 1, 6, 0, 0),
         2_630_000,
     );
-    assert_eq!(rx_node.lora_neighbor_count(2_631_000), Some(1));
+    assert_eq!(
+        rx_node.lora_neighbor_count(2_710_000),
+        Some(1),
+        "single hop-0 beacon within 45 min must immediately restore established neighbor into N"
+    );
 }
 
-/// Draft 3.1 §6 Test 9: Keyed reservoir eviction under a 0.8/s flood preserves established entries,
-/// selects different samples under different keys, and proves oldest-first eviction is NOT used.
+/// Draft 3.2 §6 Test 9 (T-09): Keyed reservoir eviction under a >11 min 0.8/s flood exercises
+/// reservoir sampling across graduation, preserves established entries, allows honest newcomers
+/// to graduate, selects different samples under different keys, and proves oldest-first is NOT used.
 #[test]
 fn d31_t09_keyed_reservoir_under_flood_and_not_oldest_first() {
     use kestrel_core::routing::{NeighborRole, NEIGHBOR_FRESH_MS};
@@ -6132,6 +6203,7 @@ fn d31_t09_keyed_reservoir_under_flood_and_not_oldest_first() {
             1,
             NeighborRole::Unknown,
             false,
+            true,
             now,
             &mut wm1,
             |_| false,
@@ -6142,6 +6214,7 @@ fn d31_t09_keyed_reservoir_under_flood_and_not_oldest_first() {
             1,
             NeighborRole::Unknown,
             false,
+            true,
             now,
             &mut wm2,
             |_| false,
@@ -6177,8 +6250,10 @@ fn d31_t09_keyed_reservoir_under_flood_and_not_oldest_first() {
         "keyed reservoir must allow later newcomers to displace lower-priority probationary entries: {kept1:?}"
     );
 
-    // Part B: End-to-end 0.8/s flood on `KestrelNode` preserves all established entries while
-    // keeping `N` <= honest count.
+    // Part B (T-09): Run a >11 min (750 s, 600 Sybils at 0.8/s) flood AFTER warm-up so reservoir
+    // eviction is genuinely exercised across graduation; interleave 16 honest newcomers sending
+    // beacons >= 570 s apart so some survive the reservoir and graduate, proving established
+    // entries stay intact and `N` stays bounded by total honest peers (never asserting frozen N==8).
     let mut node = mk_node("d31-t09-node", NodeRole::Client);
     let honest: Vec<NodeIdentity> = (0..8u8)
         .map(|i| make_id(&format!("d31-t09-honest-{i}")))
@@ -6187,56 +6262,104 @@ fn d31_t09_keyed_reservoir_under_flood_and_not_oldest_first() {
         let _ = rx(
             &mut node,
             &make_signed_beacon(h, 1, 1, 0, 0),
-            1_000 + (i as u64) * 50,
+            2_100_000 + (i as u64) * 50,
         );
     }
     for (i, h) in honest.iter().enumerate() {
         let _ = rx(
             &mut node,
             &make_signed_beacon(h, 1, 2, 0, 0),
-            610_000 + (i as u64) * 50,
+            2_710_000 + (i as u64) * 50,
         );
     }
-    assert_eq!(node.lora_neighbor_count(700_000), Some(8));
+    assert_eq!(node.lora_neighbor_count(2_720_000), Some(8));
 
-    let mut t = 710_000u64;
-    for i in 0..240u32 {
+    let newcomers: Vec<NodeIdentity> = (0..16u8)
+        .map(|i| make_id(&format!("d31-t09-new-{i}")))
+        .collect();
+    let mut t = 2_730_000u64;
+    // First beacons of 16 honest newcomers at start of flood (spaced to clear KA-25 alongside flood).
+    for (i, n) in newcomers.iter().enumerate() {
+        let _ = rx(
+            &mut node,
+            &make_signed_beacon(n, 1, 1, 0, 0),
+            t + (i as u64) * 1_500,
+        );
+    }
+    t += 30_000;
+    // 600 single-beacon Sybils over 750 s (12.5 min > 11 min graduation window) at 0.8/s.
+    for i in 0..600u32 {
         let sid = make_id(&format!("d31-t09-flood-{i}"));
         let _ = rx(&mut node, &make_signed_beacon(&sid, 1, 1, 0, 0), t);
-        t += 1_250; // 0.8 / s
+        t += 1_250;
+    }
+    // Second beacons from honest newcomers (> 600 s after first): survivors in the reservoir graduate!
+    for (i, n) in newcomers.iter().enumerate() {
+        let _ = rx(
+            &mut node,
+            &make_signed_beacon(n, 1, 2, 0, 0),
+            t + (i as u64) * 1_500,
+        );
+    }
+    t += 30_000;
+    // Confirm all 8 pre-established honest neighbors stayed intact (still within 30m of 2,710s).
+    for h in &honest {
+        assert!(
+            node.neighbor_table().is_established(h.node_id()),
+            "pre-established honest neighbor must survive >11 min flood intact"
+        );
     }
     let count_after = node.lora_neighbor_count(t + 1_000).unwrap();
-    assert_eq!(
-        count_after, 8,
-        "all 8 established entries must stay intact under 0.8/s single-beacon flood, and N must not exceed honest count"
+    assert!(
+        (8..=24).contains(&count_after),
+        "N must preserve all 8 pre-established peers and stay <= total honest peers (24), got {count_after}"
     );
     assert!(
         node.security_counters().neighbor_probationary_churn > 0,
-        "probationary churn counter must record reservoir evictions under flood"
+        "probationary churn counter must record reservoir evictions under >11 min flood"
     );
 }
 
-/// Draft 3.1 §6 Test 9a: KA-36 positive match expires a departed relay at `ROUTE_TTL_MS` (30 min),
-/// even though `NEIGHBOR_FRESH_MS` (45 min) still counts it in `N`.
+/// Draft 3.2 §6 Test 9a (M3 E3 retain-45 / count-30 + Mutant M08 killer):
+/// - At 29 min: `lora_neighbor_count == Some(1)` AND KA-36 accepts.
+/// - At 31 min: `lora_neighbor_count == Some(0)` AND KA-36 rejects, YET the slot stays retained
+///   (`contains == true`) and STILL participates in the 45-min KA-36 collision denominator (`M08`).
+/// - At 40 min: a single hop-0 beacon immediately refreshes it back into `N` without re-graduating.
+/// - At 46 min: slot expires and no longer collides in KA-36.
 #[test]
-fn d31_t09a_ka36_expires_at_30m_while_45m_still_counts() {
+fn d31_t09a_ka36_and_count_expire_at_30m_while_45m_retains_and_collides() {
     let mut alice = mk_node("d31-t09a-alice", NodeRole::Client);
     let mut bob = mk_node("d31-t09a-bob", NodeRole::Client);
     let mut relay = mk_node("d31-t09a-relay", NodeRole::RouterBackbone);
     let alice_id = *alice.identity().node_id();
     let bob_id = *bob.identity().node_id();
-    let relay_h = node_handle(relay.identity().node_id());
+    let relay_id = *relay.identity().node_id();
+    let relay_h = node_handle(&relay_id);
+
+    // Find a colliding relay identity with the same 16-bit handle for M08.
+    let col_tag = (0u32..500_000)
+        .find_map(|i| {
+            let tag = format!("d31-t09a-col-{i}");
+            let id = make_id(&tag);
+            if *id.node_id() != relay_id && node_handle(id.node_id()) == relay_h {
+                Some(tag)
+            } else {
+                None
+            }
+        })
+        .expect("must find 16-bit handle collision for M08 test");
+    let mut relay_col = mk_node(&col_tag, NodeRole::RouterBackbone);
 
     let (sa, sb) = handshake(alice.identity(), bob.identity(), "d31-t09a-hs");
     alice.install_dm_session(bob_id, sa).unwrap();
     bob.install_dm_session(alice_id, sb).unwrap();
 
-    // Graduate `relay` at t = 601_000 ms (`last_lora_s = 601`).
-    graduate_neighbor(&mut bob, &mut relay, 1_000, 601_000);
+    // Graduate `relay` at t = 2_701_000 ms (post-45m warm-up, `last_lora_s = 2_701`).
+    graduate_neighbor(&mut bob, &mut relay, 2_100_000, 2_701_000);
     let mut buf = [0u8; LORA_MAX_FRAME_LEN];
 
-    // At +29 min (t = 601 s + 1,740 s = 2,341 s): KA-36 accepts `relay` AND N == 1!
-    let t_29m = 601_000 + 29 * 60 * 1_000;
+    // At +29 min: KA-36 accepts `relay` AND `lora_neighbor_count == Some(1)`!
+    let t_29m = 2_701_000 + 29 * 60 * 1_000;
     assert_eq!(bob.lora_neighbor_count(t_29m), Some(1));
     let dm1 = alice
         .send_dm_directed(
@@ -6258,20 +6381,23 @@ fn d31_t09a_ka36_expires_at_30m_while_45m_still_counts() {
     assert_eq!(
         bob.next_hop_for(alice_id, t_29m + 10),
         Some(relay_h),
-        "at 29 min (< 30 min ROUTE_TTL_MS), KA-36 must accept departed relay"
+        "at 29 min (< 30 min ROUTE_TTL_MS), KA-36 must accept relay"
     );
 
-    // Evict learned route so we re-test KA-36 cleanly at +31 min!
     let _ = bob.record_directed_failure(alice_id);
     let _ = bob.record_directed_failure(alice_id);
 
-    // At +31 min (t = 601 s + 1,860 s = 2,461 s): KA-36 MUST REJECT `relay` (> 30 min),
-    // while `lora_neighbor_count` STILL returns `Some(1)` (< 45 min)!
-    let t_31m = 601_000 + 31 * 60 * 1_000;
+    // At +31 min: Draft 3.2 E3 -> BOTH `lora_neighbor_count` AND KA-36 reject (> 30 min),
+    // YET `relay` stays retained in NeighborTable (`< 45 min`)!
+    let t_31m = 2_701_000 + 31 * 60 * 1_000;
     assert_eq!(
         bob.lora_neighbor_count(t_31m),
-        Some(1),
-        "at 31 min (< 45 min NEIGHBOR_FRESH_MS), N must still count the relay"
+        Some(0),
+        "M3 (E3): at 31 min (> 30 min ROUTE_TTL_MS), N must drop to Some(0)"
+    );
+    assert!(
+        bob.neighbor_table().contains(&relay_id) && bob.neighbor_table().is_established(&relay_id),
+        "M3 (E3): at 31 min (< 45 min NEIGHBOR_FRESH_MS), slot must still be retained"
     );
     let dm2 = alice
         .send_dm_directed(
@@ -6296,41 +6422,97 @@ fn d31_t09a_ka36_expires_at_30m_while_45m_still_counts() {
         "at 31 min (> 30 min ROUTE_TTL_MS), KA-36 MUST expire departed relay"
     );
 
-    // At +46 min (t = 601 s + 2,760 s = 3,361 s): `lora_neighbor_count` drops to `Some(0)`!
-    let t_46m = 601_000 + 46 * 60 * 1_000;
+    // M08 mutant killer (30-45 min collision denominator):
+    // Graduate colliding `relay_col` so it is fresh (< 30 min) while `relay` is aged 35 min
+    // (past 30 min count/KA-36 positive match, INSIDE 45 min retention & collision denominator!).
+    graduate_neighbor(
+        &mut bob,
+        &mut relay_col,
+        2_701_000 + 24 * 60 * 1_000,
+        2_701_000 + 35 * 60 * 1_000,
+    );
+    let t_36m = 2_701_000 + 36 * 60 * 1_000;
+    assert_eq!(bob.lora_neighbor_count(t_36m), Some(1)); // only `relay_col` counts!
+    let col_before = bob.security_counters().neighbor_handle_collisions;
+    let dm3 = alice
+        .send_dm_directed(
+            bob_id,
+            &text_cbor("at-36m-m08"),
+            3,
+            true,
+            false,
+            None,
+            t_36m,
+            false,
+            &mut buf,
+        )
+        .unwrap();
+    let mut mh3 = buf[..dm3].to_vec();
+    mh3[0] = 2;
+    mh3[4..6].copy_from_slice(&relay_h.to_le_bytes());
+    let _ = rx(&mut bob, &mh3, t_36m + 10);
     assert_eq!(
-        bob.lora_neighbor_count(t_46m),
-        Some(0),
-        "at 46 min (> 45 min NEIGHBOR_FRESH_MS), departed relay must no longer count in N"
+        bob.next_hop_for(alice_id, t_36m + 10),
+        None,
+        "M08: 36-min-old retained entry (< 45 min) MUST still collide and block unprotected relay_col"
+    );
+    assert!(bob.security_counters().neighbor_handle_collisions > col_before);
+
+    // At +46 min: `relay` has now passed 45-min expiry while `relay_col` is still 11 min old (< 30 min),
+    // so KA-36 now uniquely resolves `relay_col`!
+    let t_46m = 2_701_000 + 46 * 60 * 1_000;
+    let dm4 = alice
+        .send_dm_directed(
+            bob_id,
+            &text_cbor("at-46m-clear"),
+            3,
+            true,
+            false,
+            None,
+            t_46m,
+            false,
+            &mut buf,
+        )
+        .unwrap();
+    let mut mh4 = buf[..dm4].to_vec();
+    mh4[0] = 2;
+    mh4[4..6].copy_from_slice(&relay_h.to_le_bytes());
+    let _ = rx(&mut bob, &mh4, t_46m + 10);
+    assert_eq!(
+        bob.next_hop_for(alice_id, t_46m + 10),
+        Some(relay_h),
+        "at 46 min (> 45 min), expired relay must drop out of collision denominator"
     );
 }
 
-/// Draft 3.1 §6 Test 10: A protected peer (pinned key / DM session) displaces the oldest
-/// unprotected established entry when all 128 table slots are full of established entries.
+/// Draft 3.2 §6 Test 10 (Mutants M06 & M07 killer):
+/// A protected peer displaces the oldest UNPROTECTED established entry when all 128 table slots
+/// are full, sparing a later-protected incumbent (`M07`), evicting the exact expected victim (`M06`),
+/// and tombstoning the displaced victim in `WatermarkStore`.
 #[test]
 fn d31_t10_protected_peer_displaces_unprotected_established() {
     let mut node = mk_node("d31-t10-node", NodeRole::Client);
 
-    // Fill all 128 slots with unprotected established neighbors (spaced 1,500 ms apart to stay
-    // under KA-25's 8 new identities / 10 s admission rate).
+    // Fill all 128 slots with unprotected established neighbors post-warm-up (spaced 1,500 ms apart).
     let unprot: Vec<NodeIdentity> = (0..128u32)
         .map(|i| make_id(&format!("d31-t10-u-{i}")))
         .collect();
+    let mut last_u1_bcn = Vec::new();
     for (i, id) in unprot.iter().enumerate() {
         let _ = rx(
             &mut node,
             &make_signed_beacon(id, 1, 1, 0, 0),
-            1_000 + (i as u64) * 1_500,
+            2_100_000 + (i as u64) * 1_500,
         );
     }
     for (i, id) in unprot.iter().enumerate() {
-        let _ = rx(
-            &mut node,
-            &make_signed_beacon(id, 1, 2, 0, 0),
-            610_000 + (i as u64) * 1_500,
-        );
+        let b2 = make_signed_beacon(id, 1, 2, 0, 0);
+        if i == 1 {
+            last_u1_bcn = b2.clone();
+        }
+        let _ = rx(&mut node, &b2, 2_710_000 + (i as u64) * 1_500);
     }
-    assert_eq!(node.lora_neighbor_count(810_000), Some(128));
+    assert_eq!(node.lora_neighbor_count(2_910_000), Some(128));
 
     // An unprotected 129th stranger MUST NOT displace any of the 128 established entries!
     let stranger = make_id("d31-t10-stranger");
@@ -6338,34 +6520,55 @@ fn d31_t10_protected_peer_displaces_unprotected_established() {
     let _ = rx(
         &mut node,
         &make_signed_beacon(&stranger, 1, 1, 0, 0),
-        820_000,
+        2_920_000,
     );
     assert!(
         node.security_counters().neighbor_refusals > ref_before,
         "unprotected newcomer must be refused when all 128 slots are fresh established"
     );
 
-    // Pin a protected peer -> MUST displace the oldest unprotected established entry (`unprot[0]`)!
+    // M07 mutant killer: protect the oldest entry (`unprot[0]`) AFTER it was admitted ->
+    // live protection predicate MUST spare `unprot[0]` and displace `unprot[1]` instead!
+    pin(&mut node, &unprot[0]);
+
+    // Pin a protected newcomer -> MUST displace `unprot[1]` (oldest UNPROTECTED established entry)!
     let prot_peer = make_id("d31-t10-protected");
     pin(&mut node, &prot_peer);
     let ev_before = node.security_counters().neighbor_evictions;
     let _ = rx(
         &mut node,
         &make_signed_beacon(&prot_peer, 1, 1, 0, 0),
-        830_000,
+        2_930_000,
     );
     assert!(
         node.security_counters().neighbor_evictions > ev_before,
         "protected peer must displace an unprotected established entry"
     );
+    assert!(
+        node.neighbor_table().contains(unprot[0].node_id()),
+        "M07: later-protected oldest incumbent unprot[0] MUST be spared"
+    );
+    assert!(
+        !node.neighbor_table().contains(unprot[1].node_id()),
+        "M06: oldest unprotected incumbent unprot[1] MUST be the displaced victim"
+    );
+    assert!(
+        node.neighbor_tombstones().contains(unprot[1].node_id()),
+        "M06/M3: displaced established victim unprot[1] MUST be tombstoned in WatermarkStore"
+    );
+    // Replay `unprot[1]`'s last beacon -> MUST be refused by tombstone!
+    let refusals_before_u1 = node.security_counters().neighbor_refusals;
+    let rep_u1 = rx(&mut node, &last_u1_bcn, 2_935_000);
+    assert_eq!(rep_u1.event, RxEvent::Dropped(DropReason::Replay));
+    assert!(node.security_counters().neighbor_refusals > refusals_before_u1);
+
     let _ = rx(
         &mut node,
         &make_signed_beacon(&prot_peer, 1, 2, 0, 0),
-        1_430_000,
+        3_530_000,
     );
-    // Refresh the remaining 127 unprotected entries and confirm `prot_peer` + 127 = 128!
     assert!(
-        node.lora_neighbor_count(1_435_000).unwrap() >= 1,
+        node.neighbor_table().is_established(prot_peer.node_id()),
         "protected peer must graduate cleanly after displacing an unprotected established entry"
     );
 }
@@ -6482,25 +6685,432 @@ fn d31_t11_handle_collision_protected_wins_and_probationary_blocks() {
     );
 }
 
-/// Draft 3.1 §6 Test 13: During warm-up after boot (`now_ms < 11 min`), `lora_neighbor_count`
-/// reports `None` (unknown), never `Some(0)` ("sparse").
+/// Draft 3.2 §6 Test 13 (`TEF-03`): During post-boot warm-up (`now_ms < 45 min`), existing
+/// mid-cycle neighbors on the `0, 0, 3` cadence have not yet all completed 2 hop-0 sightings;
+/// `lora_neighbor_count` MUST report `None` ("never falsely sparse") throughout warm-up and
+/// report the settled count once warm-up elapses.
 #[test]
-fn d31_t13_warmup_reports_unknown_neighbor_count() {
+fn d31_t13_warmup_never_falsely_sparse_on_003_cadence() {
     let mut node = mk_node("d31-t13-node", NodeRole::Client);
-    let mut peer = mk_node("d31-t13-peer", NodeRole::RouterBackbone);
+    let peers: Vec<NodeIdentity> = (0..6u8)
+        .map(|i| make_id(&format!("d31-t13-peer-{i}")))
+        .collect();
 
+    // Simulate 6 neighbors mid-cycle on 0, 0, 3 when we boot at t = 0:
+    // some start with hop-3 first and do not graduate until ~25-35 min after our boot!
     assert_eq!(node.lora_neighbor_count(0), None);
-    assert_eq!(node.lora_neighbor_count(659_999), None);
-    // Even if a peer graduates right at 10 min (600 s), warm-up still holds until 11 min (660 s)!
-    graduate_neighbor(&mut node, &mut peer, 1_000, 600_000);
+    for (i, pid) in peers.iter().enumerate() {
+        let phase_offset_ms = (i as u64) * 240_000; // staggered across 0..20 min
+                                                    // First hop-0 beacon after our boot
+        let _ = rx(
+            &mut node,
+            &make_signed_beacon(pid, 1, 1, 0, 0),
+            60_000 + phase_offset_ms,
+        );
+        // Second hop-0 beacon ~11 min later (graduating between ~12 min and ~32 min post-boot)
+        let _ = rx(
+            &mut node,
+            &make_signed_beacon(pid, 1, 2, 0, 0),
+            720_000 + phase_offset_ms,
+        );
+    }
+    // Check throughout the mid-cycle convergence window (11m, 22m, 30m, 44m59s): NEVER falsely sparse!
+    for sample_ms in [660_000u64, 1_320_000, 1_800_000, 2_699_999] {
+        assert_eq!(
+            node.lora_neighbor_count(sample_ms),
+            None,
+            "TEF-03: must report None (never falsely sparse) while mid-cycle neighbors converge at {sample_ms} ms"
+        );
+    }
+    // Refresh all 6 once before 45 min so every neighbor is within the 30-min count TTL at 45 min.
+    for (i, pid) in peers.iter().enumerate() {
+        let _ = rx(
+            &mut node,
+            &make_signed_beacon(pid, 1, 3, 0, 0),
+            2_400_000 + (i as u64) * 5_000,
+        );
+    }
     assert_eq!(
-        node.lora_neighbor_count(659_999),
-        None,
-        "warm-up (< 11 min) must report None even after a graduation"
+        node.lora_neighbor_count(2_700_000),
+        Some(6),
+        "TEF-03: once 45-min warm-up completes, lora_neighbor_count must report all 6 established neighbors"
     );
+}
+
+/// M1 (ADM-1) regression test: When all 32 KeyStore and AuthReplayTable slots are protected,
+/// 40 distinct stranger hop-0 LoRa beacons in one 10 s window MUST charge KA-25 at admission so
+/// AT MOST 8 strangers enter `NeighborTable` (NOT 40!), and `rate_limit_drops >= 32`.
+#[test]
+fn d31_m1_ka25_bypass_blocked_when_keystore_and_replay_protected() {
+    let mut victim =
+        KestrelNode::<32, 8, 2>::new(make_id("d31-m1-victim"), NodeRole::Client, 1, 1_000).unwrap();
+    let mut pt = [0u8; 256];
+    let mut ack = [0u8; LORA_MAX_FRAME_LEN];
+    let mut rly = [0u8; LORA_MAX_FRAME_LEN];
+
+    // Pin 32 peers and beacon each so EVERY KeyStore slot and EVERY AuthReplayTable slot is protected.
+    for i in 0..32u32 {
+        let pid = make_id(&format!("d31-m1-prot-{i}"));
+        victim
+            .keystore_mut()
+            .pin_peer(*pid.node_id(), *pid.ed_pub(), *pid.x_pub())
+            .unwrap();
+        let b = make_signed_beacon(&pid, 1, 1, 0, 0);
+        let rep = victim.on_rx_frame(
+            &b,
+            6.0,
+            1_000 + u64::from(i) * 50,
+            &mut pt,
+            &mut ack,
+            &mut rly,
+        );
+        assert!(matches!(rep.event, RxEvent::BeaconAccepted { .. }));
+    }
+
+    // Send 40 distinct unprotected stranger hop-0 beacons inside a single 10 s KA-25 window.
+    let rl_before = victim.security_counters().rate_limit_drops;
+    let mut admitted = 0usize;
+    for i in 0..40u32 {
+        let sid = make_id(&format!("d31-m1-stranger-{i}"));
+        let b = make_signed_beacon(&sid, 1, 1, 0, 0);
+        let _ = victim.on_rx_frame(
+            &b,
+            6.0,
+            20_000 + u64::from(i) * 50,
+            &mut pt,
+            &mut ack,
+            &mut rly,
+        );
+        if victim.neighbor_table().contains(sid.node_id()) {
+            admitted += 1;
+        }
+    }
     assert_eq!(
-        node.lora_neighbor_count(660_000),
-        Some(1),
-        "at 11 min warm-up boundary, lora_neighbor_count must report Some(1)"
+        admitted, 8,
+        "M1 (ADM-1): KA-25 must cap stranger NeighborTable admissions to 8/10s even when all KeyStore/replay slots are protected, got {admitted}"
+    );
+    assert!(
+        victim.security_counters().rate_limit_drops >= rl_before + 32,
+        "M1 (ADM-1): remaining 32 strangers in window must be rate-limited"
+    );
+}
+
+/// ADM-2 + Mutant M13 regression test:
+/// - Lapsed (> 45 min) and probationary entries evicted from KeyStore do NOT bypass KA-25 (`ADM-2`).
+/// - Live established (< 45 min) neighbors evicted from KeyStore DO bypass KA-25 (`M13`).
+#[test]
+fn d31_adm2_lapsed_and_probationary_do_not_bypass_ka25_and_m13_live_established_does() {
+    let mut node = mk_node("d31-adm2-node", NodeRole::Client);
+
+    // Part A (ADM-2 lapsed): admit 64 Sybils (probationary or established), let them lapse > 45 min,
+    // flush KeyStore<16>, then send all 64 in ONE 10 s window -> at most 8 accepted!
+    let sybils: Vec<NodeIdentity> = (0..64u32)
+        .map(|i| make_id(&format!("d31-adm2-sybil-{i}")))
+        .collect();
+    let mut t = 1_000u64;
+    for (i, sid) in sybils.iter().enumerate() {
+        let _ = rx(&mut node, &make_signed_beacon(sid, 1, 1, 0, 0), t);
+        t += 1_500;
+        let _ = i;
+    }
+    // Advance > 45 min so every Sybil is lapsed (> 2,700 s).
+    t += 2_900_000;
+    // Flush KeyStore<16> with 16 multi-hop beacons so none of `sybils` remain in KeyStore.
+    for i in 0..16u32 {
+        let fid = make_id(&format!("d31-adm2-flush-{i}"));
+        let _ = rx(&mut node, &make_signed_beacon(&fid, 1, 1, 3, 3), t);
+        t += 1_500;
+    }
+    // Wait for fresh KA-25 window, then fire all 64 lapsed Sybils within 3.2 s (< 10 s window)!
+    t += 15_000;
+    let mut lapsed_accepted = 0usize;
+    for (i, sid) in sybils.iter().enumerate() {
+        let rep = rx(
+            &mut node,
+            &make_signed_beacon(sid, 1, 2, 0, 0),
+            t + (i as u64) * 40,
+        );
+        if matches!(rep.event, RxEvent::BeaconAccepted { .. }) {
+            lapsed_accepted += 1;
+        }
+    }
+    assert!(
+        lapsed_accepted <= 8,
+        "ADM-2: 64 lapsed Sybils evicted from KeyStore must be capped by KA-25 (<= 8/10s), got {lapsed_accepted}"
+    );
+
+    // Part B (ADM-2 probationary): 12 fresh probationary peers evicted from KeyStore -> at most 8 in 10s!
+    let mut node_p = mk_node("d31-adm2-prob-node", NodeRole::Client);
+    let probs: Vec<NodeIdentity> = (0..12u32)
+        .map(|i| make_id(&format!("d31-adm2-prob-{i}")))
+        .collect();
+    let mut tp = 1_000u64;
+    for pid in &probs {
+        let _ = rx(&mut node_p, &make_signed_beacon(pid, 1, 1, 0, 0), tp);
+        tp += 1_500;
+    }
+    for i in 0..16u32 {
+        let fid = make_id(&format!("d31-adm2-pflush-{i}"));
+        let _ = rx(&mut node_p, &make_signed_beacon(&fid, 1, 1, 3, 3), tp);
+        tp += 1_500;
+    }
+    tp += 15_000;
+    let mut prob_accepted = 0usize;
+    for (i, pid) in probs.iter().enumerate() {
+        let rep = rx(
+            &mut node_p,
+            &make_signed_beacon(pid, 1, 2, 0, 0),
+            tp + (i as u64) * 40,
+        );
+        if matches!(rep.event, RxEvent::BeaconAccepted { .. }) {
+            prob_accepted += 1;
+        }
+    }
+    assert!(
+        prob_accepted <= 8,
+        "ADM-2: probationary entries evicted from KeyStore must NOT bypass KA-25 (<= 8/10s), got {prob_accepted}"
+    );
+
+    // Part C (M13 mutant killer): 12 LIVE ESTABLISHED neighbors evicted from KeyStore<16>
+    // MUST bypass KA-25 when all 12 refresh inside a single 10 s window!
+    let mut node_e = mk_node("d31-m13-node", NodeRole::Client);
+    let live: Vec<NodeIdentity> = (0..12u32)
+        .map(|i| make_id(&format!("d31-m13-live-{i}")))
+        .collect();
+    let mut te = 1_000u64;
+    for lid in &live {
+        let _ = rx(&mut node_e, &make_signed_beacon(lid, 1, 1, 0, 0), te);
+        te += 1_500;
+    }
+    te += 600_000;
+    for lid in &live {
+        let _ = rx(&mut node_e, &make_signed_beacon(lid, 1, 2, 0, 0), te);
+        te += 1_500;
+    }
+    // Flush KeyStore<16> with 16 multi-hop peers so none of `live` remain in KeyStore.
+    for i in 0..16u32 {
+        let fid = make_id(&format!("d31-m13-flush-{i}"));
+        let _ = rx(&mut node_e, &make_signed_beacon(&fid, 1, 1, 3, 3), te);
+        te += 1_500;
+    }
+    for lid in &live {
+        assert!(node_e.keystore().get(lid.node_id()).is_none());
+        assert!(node_e
+            .neighbor_table()
+            .is_live_established(lid.node_id(), te));
+    }
+    // Fire all 12 live-established refreshes inside 1 second (< 10 s window) -> ALL 12 MUST pass!
+    te += 15_000;
+    let rl_before = node_e.security_counters().rate_limit_drops;
+    let mut live_accepted = 0usize;
+    for (i, lid) in live.iter().enumerate() {
+        let rep = rx(
+            &mut node_e,
+            &make_signed_beacon(lid, 1, 3, 0, 0),
+            te + (i as u64) * 50,
+        );
+        if matches!(rep.event, RxEvent::BeaconAccepted { .. }) {
+            live_accepted += 1;
+        }
+    }
+    assert_eq!(
+        live_accepted, 12,
+        "M13: all 12 live established neighbors evicted from KeyStore must bypass KA-25"
+    );
+    assert_eq!(node_e.security_counters().rate_limit_drops, rl_before);
+}
+
+/// M2 (E1 negative / Mutant M03), Mutant M04 (E1 positive), and TEF-01 (live protection revocation):
+/// 1. A lone UNPROTECTED probationary relay is REFUSED by KA-36 (`M03`).
+/// 2. A lone PROTECTED probationary relay (active DM session) is ACCEPTED by KA-36 on its 1st
+///    hop-0 LoRa beacon (`M04`), while still NOT counted in `established_lora_neighbor_count`.
+/// 3. Ending the DM session IMMEDIATELY revokes KA-36 probationary privilege (`TEF-01`).
+#[test]
+fn d31_e1_protected_split_and_tef01_live_revocation() {
+    let mut alice = mk_node("d31-e1-alice", NodeRole::Client);
+    let mut bob = mk_node("d31-e1-bob", NodeRole::Client);
+    let mut relay = mk_node("d31-e1-relay", NodeRole::RouterBackbone);
+    let alice_id = *alice.identity().node_id();
+    let bob_id = *bob.identity().node_id();
+    let relay_id = *relay.identity().node_id();
+    let relay_h = node_handle(&relay_id);
+
+    let (sa, sb) = handshake(alice.identity(), bob.identity(), "d31-e1-ab");
+    alice.install_dm_session(bob_id, sa).unwrap();
+    bob.install_dm_session(alice_id, sb).unwrap();
+
+    // 1. Single hop-0 LoRa beacon from UNPROTECTED `relay` -> PROBATIONARY only!
+    let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+    let b1 = relay.send_beacon(&[], 0, false, &mut buf).unwrap();
+    let _ = rx(&mut bob, &buf[..b1], 1_000);
+    assert!(bob.neighbor_table().contains(&relay_id));
+    assert!(!bob.neighbor_table().is_established(&relay_id));
+
+    // M03 killer: lone UNPROTECTED probationary relay MUST be REFUSED by KA-36!
+    let dm1 = alice
+        .send_dm_directed(
+            bob_id,
+            &text_cbor("e1-unprot-prob"),
+            3,
+            true,
+            false,
+            None,
+            5_000,
+            false,
+            &mut buf,
+        )
+        .unwrap();
+    let mut mh1 = buf[..dm1].to_vec();
+    mh1[0] = 2;
+    mh1[4..6].copy_from_slice(&relay_h.to_le_bytes());
+    let _ = rx(&mut bob, &mh1, 5_010);
+    assert_eq!(
+        bob.next_hop_for(alice_id, 5_010),
+        None,
+        "M03: lone UNPROTECTED probationary relay must be refused by KA-36"
+    );
+
+    // 2. M04 killer: establish a DM session between `bob` and `relay` so `relay` becomes
+    //    PROTECTED while still PROBATIONARY -> KA-36 MUST now ACCEPT `relay_h`, while N stays 0!
+    let (s_br, _s_rb) = handshake(bob.identity(), relay.identity(), "d31-e1-br");
+    bob.install_dm_session(relay_id, s_br).unwrap();
+    assert_eq!(bob.established_lora_neighbor_count(10_000), 0);
+    let dm2 = alice
+        .send_dm_directed(
+            bob_id,
+            &text_cbor("e1-prot-prob"),
+            3,
+            true,
+            false,
+            None,
+            10_000,
+            false,
+            &mut buf,
+        )
+        .unwrap();
+    let mut mh2 = buf[..dm2].to_vec();
+    mh2[0] = 2;
+    mh2[4..6].copy_from_slice(&relay_h.to_le_bytes());
+    let _ = rx(&mut bob, &mh2, 10_010);
+    assert_eq!(
+        bob.next_hop_for(alice_id, 10_010),
+        Some(relay_h),
+        "M04: lone PROTECTED probationary relay must satisfy KA-36 on its 1st hop-0 LoRa beacon"
+    );
+
+    // 3. TEF-01 killer: end the DM session with `relay` (revoking protection) and clear cached
+    //    route -> KA-36 MUST IMMEDIATELY refuse the still-probationary `relay`!
+    assert!(bob.remove_dm_session(&relay_id));
+    let _ = bob.record_directed_failure(alice_id);
+    let _ = bob.record_directed_failure(alice_id);
+    let dm3 = alice
+        .send_dm_directed(
+            bob_id,
+            &text_cbor("tef01-revoked"),
+            3,
+            true,
+            false,
+            None,
+            15_000,
+            false,
+            &mut buf,
+        )
+        .unwrap();
+    let mut mh3 = buf[..dm3].to_vec();
+    mh3[0] = 2;
+    mh3[4..6].copy_from_slice(&relay_h.to_le_bytes());
+    let _ = rx(&mut bob, &mh3, 15_010);
+    assert_eq!(
+        bob.next_hop_for(alice_id, 15_010),
+        None,
+        "TEF-01: revoking DM session must immediately revoke probationary KA-36 privilege (no sticky flag)"
+    );
+}
+
+/// T-17 / A5 + Mutant M12 regression test:
+/// 1. Verified LoRa `LINK_CONTROL` probes refresh freshness and role (`Relay`) but MUST NEVER
+///    advance `hop0_count` or graduate a probationary entry into `Established` / `N` (`T-17 / A5`).
+/// 2. A verified `LINK_CONTROL` probe received over BLE (`consumes_rf_duty_cycle == false`) MUST
+///    return `NeighborOutcome::IgnoredNonLora` and NEVER admit into `NeighborTable` (`M12`).
+#[test]
+fn d31_t17_probes_never_graduate_and_m12_ble_probe_ignored() {
+    use kestrel_core::routing::{NeighborOutcome, NeighborRole};
+
+    let mut bob = mk_node("d31-t17-bob", NodeRole::Client);
+    let mut lora_prober = mk_node("d31-t17-lora-prober", NodeRole::RouterBackbone);
+    let mut ble_prober = mk_node("d31-t17-ble-prober", NodeRole::RouterBackbone);
+
+    let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+    let mut pt = [0u8; 256];
+    let mut ack = [0u8; LORA_MAX_FRAME_LEN];
+    let mut rly = [0u8; LORA_MAX_FRAME_LEN];
+
+    // Part A (T-17 / A5): 1 hop-0 LoRa beacon (probationary), then 3 LoRa LinkProbes across > 15 min!
+    let b1 = lora_prober.send_beacon(&[], 0, false, &mut buf).unwrap();
+    let _ = rx(&mut bob, &buf[..b1], 1_000);
+    assert!(bob
+        .neighbor_table()
+        .contains(lora_prober.identity().node_id()));
+    assert!(!bob
+        .neighbor_table()
+        .is_established(lora_prober.identity().node_id()));
+
+    for t in [610_000u64, 1_220_000, 1_830_000] {
+        let lp = lora_prober.send_link_probe(&mut buf).unwrap();
+        let rep = rx(&mut bob, &buf[..lp], t);
+        assert!(matches!(rep.event, RxEvent::LinkProbeAccepted { .. }));
+    }
+    assert!(
+        !bob.neighbor_table()
+            .is_established(lora_prober.identity().node_id()),
+        "T-17/A5: LINK_CONTROL probes across >15 min must NEVER graduate an entry to Established"
+    );
+    assert_eq!(bob.established_lora_neighbor_count(1_840_000), 0);
+    assert_eq!(
+        bob.neighbor_table()
+            .role_of(lora_prober.identity().node_id()),
+        Some(NeighborRole::Relay),
+        "T-17: LoRa LINK_CONTROL probe must still record role=Relay"
+    );
+
+    // Part B (M12): make `ble_prober` KeyStore-resident via BLE beacon, then send a verified BLE
+    // LinkProbe (`consumes_rf_duty_cycle == false`) -> MUST be `IgnoredNonLora` and NOT enter NeighborTable!
+    let bb = ble_prober.send_beacon(&[], 0, false, &mut buf).unwrap();
+    let rep_bb = bob.on_rx_frame_with_transport(
+        &buf[..bb],
+        6.0,
+        2_000,
+        BLE_MAX_FRAME_LEN,
+        false,
+        &mut pt,
+        &mut ack,
+        &mut rly,
+    );
+    assert!(matches!(rep_bb.event, RxEvent::BeaconAccepted { .. }));
+    assert!(!bob
+        .neighbor_table()
+        .contains(ble_prober.identity().node_id()));
+
+    let lp_ble = ble_prober.send_link_probe(&mut buf).unwrap();
+    let rep_lp = bob.on_rx_frame_with_transport(
+        &buf[..lp_ble],
+        6.0,
+        3_000,
+        BLE_MAX_FRAME_LEN,
+        false,
+        &mut pt,
+        &mut ack,
+        &mut rly,
+    );
+    assert!(matches!(rep_lp.event, RxEvent::LinkProbeAccepted { .. }));
+    assert_eq!(
+        rep_lp.neighbor_outcome,
+        NeighborOutcome::IgnoredNonLora,
+        "M12: BLE LinkProbe must return IgnoredNonLora"
+    );
+    assert!(
+        !bob.neighbor_table()
+            .contains(ble_prober.identity().node_id()),
+        "M12: BLE LinkProbe must NEVER admit into NeighborTable"
     );
 }
