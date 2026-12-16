@@ -2,7 +2,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  BLE_AUTH_ENV_HDR_LEN,
+  BLE_AUTH_ENV_OVERHEAD,
+  BLE_AUTH_EXACT_MAX_FRAME_LEN,
+  BLE_AUTH_FRAME_VER,
   BLE_AUTH_MAX_FRAME_LEN,
+  BLE_AUTH_MIN_FRAME_LEN,
+  BLE_CHANNEL_AUTH_WIRE,
+  BLE_MAX_FRAME_LEN,
   BleChunkReassembler,
   KS_BLE_UUIDS,
   chunkBleFrame,
@@ -95,40 +102,168 @@ test("provenance & UTC offset formatters", () => {
   assert.equal(formatUtcOffset(-480), "-08:00");
   assert.equal(formatUtcOffset(345), "+05:45");
   assert.equal(sanitizeUtcOffset("-07:00"), "-07:00");
+  assert.equal(sanitizeUtcOffset("-12:00"), "-12:00");
+  assert.equal(sanitizeUtcOffset("+14:00"), "+14:00");
+  assert.equal(sanitizeUtcOffset("+99:99"), "+00:00");
+  assert.equal(sanitizeUtcOffset("+14:01"), "+00:00");
+  assert.equal(sanitizeUtcOffset("-12:30"), "+00:00");
   assert.equal(sanitizeUtcOffset("<script>"), "+00:00");
 });
 
-test("BleChunkFramer + BleChunkReassembler support 549-byte KSLF envelope and reject >549 B", () => {
-  assert.equal(BLE_AUTH_MAX_FRAME_LEN, 549);
-  const kslf = new Uint8Array(549);
-  kslf.set([0x4b, 0x53, 0x4c, 0x46, 2, 0x01], 0); // "KSLF" v2 flags=1
+test("W1 parity: KS-BLE-1 chunk layer caps at 512 B; KSLF v1 envelope is 64..=293 B (38 B overhead, 320 B buffer)", () => {
+  assert.equal(BLE_MAX_FRAME_LEN, 512);
+  assert.equal(BLE_AUTH_MAX_FRAME_LEN, 320);
+  assert.equal(BLE_AUTH_ENV_OVERHEAD, 38);
+  assert.equal(BLE_AUTH_MIN_FRAME_LEN, 64);
+  assert.equal(BLE_AUTH_EXACT_MAX_FRAME_LEN, 293);
+  assert.equal(BLE_AUTH_FRAME_VER, 1);
+  assert.equal(BLE_CHANNEL_AUTH_WIRE, 3);
+
+  // Chunk layer accepts 512 B and rejects 513 B.
+  const maxChunkFrame = new Uint8Array(512);
+  for (let i = 0; i < maxChunkFrame.length; i++) maxChunkFrame[i] = (i * 13) & 0xff;
+  const maxChunks = chunkBleFrame(maxChunkFrame, 3, 0, 244);
+  const rxMax = new BleChunkReassembler();
+  let resMax = null;
+  for (const c of maxChunks) resMax = rxMax.push(c, 4000);
+  assert.ok(resMax);
+  assert.deepEqual(resMax.frame, maxChunkFrame);
+  assert.throws(() => chunkBleFrame(new Uint8Array(513), 1, 0, 244), /invalid BLE frame len/);
+
+  // Valid KSLF v1 envelope (293 B = 22 B header + 255 B inner LoRa frame + 16 B MAC) on AuthWire channel 3.
+  const kslf = new Uint8Array(293);
+  kslf.set([0x4b, 0x53, 0x4c, 0x46, 1, 0x01], 0); // "KSLF" v1 flags=0x01
   new DataView(kslf.buffer).setUint32(6, 77, true);
-  for (let i = 10; i < kslf.length; i++) kslf[i] = (i * 19) & 0xff;
-  const chunks = chunkBleFrame(kslf, 9, 0, 244);
+  // Inner RFC-0002 GROUP_DATA header at offset 22 (non-zero src_id, is_broadcast=1).
+  const innerDv = new DataView(kslf.buffer, BLE_AUTH_ENV_HDR_LEN, 255);
+  innerDv.setUint8(0, 1); // hop_limit=1
+  innerDv.setUint8(1, 0);
+  innerDv.setUint8(6, 0x10); // v1 GROUP_DATA
+  innerDv.setUint8(7, 2 | 0x20); // hop_start=2, is_broadcast=1
+  kslf.set([0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04], BLE_AUTH_ENV_HDR_LEN + 8);
+  innerDv.setUint16(20, 5, true); // epoch=5
+  innerDv.setUint32(22, 9, true); // seq=9
+
+  const chunks = chunkBleFrame(kslf, 9, BLE_CHANNEL_AUTH_WIRE, 244);
   const rx = new BleChunkReassembler();
   let res = null;
   for (const c of chunks) res = rx.push(c, 5000);
   assert.ok(res);
+  assert.equal(res.channel, BLE_CHANNEL_AUTH_WIRE);
   assert.deepEqual(res.frame, kslf);
-  const summary = decodeKslfSummary(res.frame);
-  assert.deepEqual(summary, { magic: "KSLF", version: 2, flags: 1, seq: 77, totalLen: 549 });
 
-  assert.throws(() => chunkBleFrame(new Uint8Array(550), 1, 0, 244), /invalid BLE frame len/);
+  const summary = decodeKslfSummary(res.frame);
+  assert.ok(summary);
+  assert.equal(summary.magic, "KSLF");
+  assert.equal(summary.version, 1);
+  assert.equal(summary.flags, 1);
+  assert.equal(summary.seq, 77);
+  assert.equal(summary.totalLen, 293);
+  assert.ok(summary.innerHeader);
+  assert.equal(summary.innerHeader.srcId, "deadbeef01020304");
+  assert.equal(summary.innerHeader.hopsTaken, 1);
+
+  // Reject invalid KSLF envelopes: v2, reserved flags, seq=0, too short (<64), too long (>293).
+  const badVer = new Uint8Array(kslf);
+  badVer[4] = 2;
+  assert.equal(decodeKslfSummary(badVer), null);
+
+  const badFlags = new Uint8Array(kslf);
+  badFlags[5] = 0x04;
+  assert.equal(decodeKslfSummary(badFlags), null);
+
+  const badSeq = new Uint8Array(kslf);
+  new DataView(badSeq.buffer).setUint32(6, 0, true);
+  assert.equal(decodeKslfSummary(badSeq), null);
+
+  assert.equal(decodeKslfSummary(kslf.subarray(0, 63)), null);
+  const tooLong = new Uint8Array(294);
+  tooLong.set(kslf, 0);
+  assert.equal(decodeKslfSummary(tooLong), null);
 });
 
-test("decodeKestrelHeader rejects RFC-0002 invalid hop_limit > hop_start and zero epoch/seq", () => {
-  const mk = (hopLimit, hopStart, epoch, seq) => {
+test("W5 parity: decodeKestrelHeader enforces all RFC-0002 §2.3 pre-crypto rules (1-9)", () => {
+  const mkValidGroup = () => {
     const raw = new Uint8Array(26);
     const dv = new DataView(raw.buffer);
-    dv.setUint8(0, hopLimit);
-    dv.setUint8(6, 0x10);
-    dv.setUint8(7, hopStart);
-    dv.setUint16(20, epoch, true);
-    dv.setUint32(22, seq, true);
+    dv.setUint8(0, 1); // hop_limit=1
+    dv.setUint8(1, 0); // transit_flags=0
+    dv.setUint8(6, 0x10); // v1 GROUP_DATA (0x0)
+    dv.setUint8(7, 2 | 0x20); // hop_start=2, is_broadcast=1
+    raw.set([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88], 8);
+    dv.setUint16(20, 1, true); // epoch=1
+    dv.setUint32(22, 1, true); // seq=1
     return raw;
   };
-  assert.equal(decodeKestrelHeader(mk(3, 2, 1, 1)), null);
-  assert.equal(decodeKestrelHeader(mk(0, 0, 0, 1)), null);
-  assert.equal(decodeKestrelHeader(mk(0, 0, 1, 0)), null);
-  assert.ok(decodeKestrelHeader(mk(0, 0, 1, 1)));
+  assert.ok(decodeKestrelHeader(mkValidGroup()));
+
+  // Rule 1: MTU upper bound
+  assert.equal(decodeKestrelHeader(new Uint8Array(513)), null);
+
+  // Rule 2: reserved bits in byte 0 (0xF0) and byte 1 (0xFC) rejected
+  const r2a = mkValidGroup();
+  r2a[0] |= 0x10;
+  assert.equal(decodeKestrelHeader(r2a), null);
+  const r2b = mkValidGroup();
+  r2b[1] |= 0x04;
+  assert.equal(decodeKestrelHeader(r2b), null);
+
+  // Rule 3: bad version / bad frame type
+  const r3a = mkValidGroup();
+  r3a[6] = 0x20;
+  assert.equal(decodeKestrelHeader(r3a), null);
+  const r3b = mkValidGroup();
+  r3b[6] = 0x16;
+  assert.equal(decodeKestrelHeader(r3b), null);
+
+  // Rule 4: hop_limit > hop_start
+  const r4 = mkValidGroup();
+  r4[0] = 3;
+  assert.equal(decodeKestrelHeader(r4), null);
+
+  // Rule 5: src_id all-0x00 or all-0xFF rejected
+  const r5a = mkValidGroup();
+  r5a.fill(0x00, 8, 16);
+  assert.equal(decodeKestrelHeader(r5a), null);
+  const r5b = mkValidGroup();
+  r5b.fill(0xff, 8, 16);
+  assert.equal(decodeKestrelHeader(r5b), null);
+
+  // Rule 6: epoch == 0 or seq == 0 rejected
+  const r6a = mkValidGroup();
+  new DataView(r6a.buffer).setUint16(20, 0, true);
+  assert.equal(decodeKestrelHeader(r6a), null);
+  const r6b = mkValidGroup();
+  new DataView(r6b.buffer).setUint32(22, 0, true);
+  assert.equal(decodeKestrelHeader(r6b), null);
+
+  // Rule 7: LINK_CONTROL (0x5) with nonzero hops rejected; 0-hop accepted
+  const r7bad = mkValidGroup();
+  r7bad[6] = 0x15;
+  r7bad[0] = 0;
+  r7bad[7] = 1; // hop_start=1
+  assert.equal(decodeKestrelHeader(r7bad), null);
+  const r7ok = mkValidGroup();
+  r7ok[6] = 0x15;
+  r7ok[0] = 0;
+  r7ok[7] = 0;
+  assert.ok(decodeKestrelHeader(r7ok));
+
+  // Rule 8: is_broadcast mismatch (GROUP_DATA without broadcast; DM_DATA with broadcast)
+  const r8a = mkValidGroup();
+  r8a[7] &= ~0x20;
+  assert.equal(decodeKestrelHeader(r8a), null);
+  const r8b = mkValidGroup();
+  r8b[6] = 0x12; // DM_DATA with is_broadcast=1
+  assert.equal(decodeKestrelHeader(r8b), null);
+  r8b[7] &= ~0x20;
+  assert.ok(decodeKestrelHeader(r8b));
+
+  // Rule 9: ACK_RECEIPT (0x4) with want_ack=1 rejected; want_ack=0 accepted
+  const r9 = mkValidGroup();
+  r9[6] = 0x14;
+  r9[7] = 1 | 0x08; // unicast, want_ack=1
+  assert.equal(decodeKestrelHeader(r9), null);
+  r9[7] = 1; // unicast, want_ack=0
+  assert.ok(decodeKestrelHeader(r9));
 });

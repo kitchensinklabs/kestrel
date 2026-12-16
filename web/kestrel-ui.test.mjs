@@ -69,6 +69,9 @@ class MockElement {
     return this.attributes.get(k) ?? null;
   }
   appendChild(node) {
+    if (!node || (node.nodeType !== 1 && node.nodeType !== 3)) {
+      throw new TypeError("appendChild requires a MockElement or MockTextNode");
+    }
     this.children.push(node);
     return node;
   }
@@ -133,9 +136,14 @@ function installMockDom() {
 const byId = installMockDom();
 const { __testHooks } = await import("./app.js");
 
-test("static security audit: web/app.js uses zero innerHTML/eval and persists only theme", () => {
+test("static security audit: web JS modules use zero HTML sinks/eval and persist only theme", () => {
+  const forbiddenSinkRe =
+    /\binnerHTML\b|\bouterHTML\b|insertAdjacentHTML|document\.write|setHTMLUnsafe|DOMParser|createContextualFragment|\bsrcdoc\b|\beval\s*\(|new\s+Function\b|\[\s*["'](?:inner|outer)["']\s*\+/;
+  for (const file of ["app.js", "kestrel-proto.js"]) {
+    const src = fs.readFileSync(path.join(__dirname, file), "utf8");
+    assert.equal(forbiddenSinkRe.test(src), false, `forbidden HTML/eval sink found in web/${file}`);
+  }
   const appSrc = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
-  assert.equal(/\.innerHTML\b|\.outerHTML\b|insertAdjacentHTML|document\.write|\beval\s*\(|new\s+Function\b/.test(appSrc), false);
   const lsMatches = [...appSrc.matchAll(/localStorage\.(?:get|set)Item\(\s*["']([^"']+)["']/g)].map((m) => m[1]);
   assert.ok(lsMatches.length > 0);
   for (const key of lsMatches) {
@@ -144,10 +152,24 @@ test("static security audit: web/app.js uses zero innerHTML/eval and persists on
   assert.equal(/sessionStorage|indexedDB/i.test(appSrc), false);
 });
 
-test("static security audit: web/index.html enforces CSP with zero remote assets or inline handlers", () => {
+test("static security audit: web/index.html enforces CSP + Trusted Types, AU915 916.800 MHz, empty region default, and all 11 boards", () => {
   const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
   assert.match(html, /http-equiv="Content-Security-Policy"/i);
   assert.match(html, /script-src 'self'/i);
+  assert.match(html, /form-action 'none'/i);
+  assert.match(html, /require-trusted-types-for 'script'/i);
+  // W2: AU915 must display 916.800 MHz (firmware routing.rs parity).
+  assert.match(html, /value="au915"[^>]*>AU915 — 916\.800 MHz/);
+  // W6: regionSelect must start with an empty default option.
+  assert.match(html, /<select id="regionSelect"[^>]*>\s*<option value="">/);
+  // W9: all 11 shipping targets named.
+  for (const board of [
+    "T-Display-P4", "T-Deck", "T5-S3 Pro", "T3-S3", "XIAO-S3",
+    "Station G2", "Heltec Wireless Paper v1.1", "T-Dongle-S3",
+    "T-Echo v1", "T-Echo Lite", "nRF52840 Dongle",
+  ]) {
+    assert.ok(html.includes(board), `index.html missing board in list: ${board}`);
+  }
   const urls = [...html.matchAll(/https?:\/\/[^\s"'<>]+/gi)].map((m) => m[0]);
   for (const u of urls) {
     assert.equal(u, "http://www.w3.org/2000/svg", `index.html must not reference remote URL: ${u}`);
@@ -240,4 +262,27 @@ test("sendCommand neutralizes CRLF and control-byte serial injection", async () 
   assert.equal(__testHooks.state.consoleLines[0].includes("\r"), false);
   assert.equal(__testHooks.state.consoleLines[0].includes("\n"), false);
   assert.ok(__testHooks.state.consoleLines[0].endsWith("> group hello factory_reset"));
+});
+
+test("W4 & W7: plaintext_cli_disabled surfaces prod notice and non-string JSON event fields never throw", () => {
+  __testHooks.state.consoleLines.length = 0;
+  __testHooks.handleParsedSerial({
+    source: "log",
+    tag: "ERR",
+    kv: { err: "plaintext_cli_disabled" },
+    line: "[KESTREL ERR] err=plaintext_cli_disabled",
+  });
+  assert.match(byId.get("connText").textContent, /Prod \(use kestrel-cli Noise_XX\)/);
+  assert.ok(__testHooks.state.consoleLines.some((l) => l.includes("plaintext_cli_disabled")));
+
+  const beforeCount = __testHooks.state.messages.length;
+  __testHooks.handleParsedSerial({
+    source: "json",
+    data: { type: "event", kind: 123, fam: "bad", tag: { x: 1 }, tier: "bad", from: 42, text: null },
+  });
+  assert.equal(__testHooks.state.messages.length, beforeCount + 1);
+  const last = __testHooks.state.messages[__testHooks.state.messages.length - 1];
+  assert.equal(last.from, "?");
+  assert.equal(last.text, "");
+  assert.equal(last.tier, 3);
 });

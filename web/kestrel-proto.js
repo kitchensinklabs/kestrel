@@ -3,8 +3,18 @@
 // Zero external dependencies; works identically in browsers (ES modules) and Node.js tests.
 
 export const BLE_MAX_FRAME_LEN = 512;
-// RFC-0006 KSLA v2 / KSLF authenticated BLE envelope overhead (37 B) around a 512 B wire frame.
-export const BLE_AUTH_MAX_FRAME_LEN = 549;
+// RFC-0006 §3.4 / crates/kestrel-core/src/piconet.rs KSLF authenticated BLE link envelope constants:
+// 22 B header + 16 B HMAC-BLAKE2s tag = 38 B overhead; LoRa wire frame is 26..=255 B -> 64..=293 B
+// exact envelope size inside a 320 B buffer (`BLE_AUTH_MAX_FRAME_LEN`).
+export const BLE_AUTH_FRAME_VER = 1;
+export const BLE_AUTH_ENV_HDR_LEN = 22;
+export const BLE_AUTH_ENV_MAC_LEN = 16;
+export const BLE_AUTH_ENV_OVERHEAD = BLE_AUTH_ENV_HDR_LEN + BLE_AUTH_ENV_MAC_LEN;
+export const BLE_AUTH_MIN_FRAME_LEN = 26 + BLE_AUTH_ENV_OVERHEAD; // 64 B
+export const BLE_AUTH_EXACT_MAX_FRAME_LEN = 255 + BLE_AUTH_ENV_OVERHEAD; // 293 B
+export const BLE_AUTH_MAX_FRAME_LEN = 320;
+export const BLE_AUTH_FLAGS_MASK = 0x03;
+export const BLE_CHANNEL_AUTH_WIRE = 3;
 
 export const KS_BLE_UUIDS = {
   service: "61006c13-f5e0-4462-a5b0-4142258f333c",
@@ -107,7 +117,7 @@ export function decodePiconetInfo(dataViewOrBytes) {
 export function chunkBleFrame(frameBytes, msgSeq = 0, channel = 0, maxAttPayload = 244) {
   const bytes = new Uint8Array(frameBytes);
   if (maxAttPayload < 20) throw new Error("ATT payload < 20");
-  if (bytes.length === 0 || bytes.length > BLE_AUTH_MAX_FRAME_LEN) throw new Error("invalid BLE frame len");
+  if (bytes.length === 0 || bytes.length > BLE_MAX_FRAME_LEN) throw new Error("invalid BLE frame len");
   const chunkCap = maxAttPayload - 4;
   const chunks = [];
   let offset = 0;
@@ -143,7 +153,7 @@ export class BleChunkReassembler {
     this.channel = 0;
     this.expectedLen = 0;
     this.written = 0;
-    this.buf = new Uint8Array(BLE_AUTH_MAX_FRAME_LEN);
+    this.buf = new Uint8Array(BLE_MAX_FRAME_LEN);
     this.startedAt = 0;
   }
 
@@ -162,7 +172,7 @@ export class BleChunkReassembler {
     const payload = chunk.subarray(4);
 
     if (isStart) {
-      if (field === 0 || field > BLE_AUTH_MAX_FRAME_LEN || payload.length > field) {
+      if (field === 0 || field > BLE_MAX_FRAME_LEN || payload.length > field) {
         this.reset();
         throw new Error("invalid start chunk len");
       }
@@ -214,12 +224,15 @@ export class BleChunkReassembler {
 }
 
 /**
- * Detect a KS-BLE-1 KSLF authenticated link-layer envelope (`"KSLF"` magic, >= 37 B).
+ * Decode a KS-BLE-1 KSLF authenticated link-layer envelope (RFC-0006 §3.4 / piconet.rs):
+ * `"KSLF"` magic, version 1, flags mask 0x03, seq != 0, total length 64..=293 B,
+ * plus optional inner RFC-0002 wire header starting at byte offset 22 (unverified by console).
  */
 export function decodeKslfSummary(raw) {
   const bytes = new Uint8Array(raw);
   if (
-    bytes.length >= 37 &&
+    bytes.length >= BLE_AUTH_MIN_FRAME_LEN &&
+    bytes.length <= BLE_AUTH_EXACT_MAX_FRAME_LEN &&
     bytes[0] === 0x4b &&
     bytes[1] === 0x53 &&
     bytes[2] === 0x4c &&
@@ -229,20 +242,35 @@ export function decodeKslfSummary(raw) {
     const version = dv.getUint8(4);
     const flags = dv.getUint8(5);
     const seq = dv.getUint32(6, true);
-    return { magic: "KSLF", version, flags, seq, totalLen: bytes.length };
+    if (version !== BLE_AUTH_FRAME_VER) return null;
+    if ((flags & ~BLE_AUTH_FLAGS_MASK) !== 0) return null;
+    if (seq === 0) return null;
+    const innerSlice = bytes.subarray(BLE_AUTH_ENV_HDR_LEN, bytes.length - BLE_AUTH_ENV_MAC_LEN);
+    const innerHeader = decodeKestrelHeader(innerSlice, 255);
+    return {
+      magic: "KSLF",
+      version,
+      flags,
+      seq,
+      totalLen: bytes.length,
+      innerHeader,
+    };
   }
   return null;
 }
 
 /**
- * Decode RFC-0002 26-byte Kestrel v1 wire FrameHeader.
+ * Decode RFC-0002 §2.3 26-byte Kestrel v1 wire FrameHeader with full pre-crypto checks (rules 1-9).
  */
-export function decodeKestrelHeader(raw) {
+export function decodeKestrelHeader(raw, maxMtu = BLE_MAX_FRAME_LEN) {
   const bytes = new Uint8Array(raw);
-  if (bytes.length < 26) return null;
+  if (bytes.length < 26 || bytes.length > maxMtu) return null;
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const hopLimit = dv.getUint8(0) & 0x0f;
-  const transitFlags = dv.getUint8(1);
+  const b0 = dv.getUint8(0);
+  const b1 = dv.getUint8(1);
+  if ((b0 & 0xf0) !== 0 || (b1 & 0xfc) !== 0) return null;
+  const hopLimit = b0 & 0x0f;
+  const transitFlags = b1;
   const nextHop = dv.getUint16(2, true);
   const relayId = dv.getUint16(4, true);
   const verType = dv.getUint8(6);
@@ -257,7 +285,23 @@ export function decodeKestrelHeader(raw) {
   const okToBridge = (imm & 0x10) !== 0;
   const isBroadcast = (imm & 0x20) !== 0;
   const qosClass = (imm >> 6) & 0x03;
-  const srcId = bytesToHex(bytes.subarray(8, 16));
+  // Rule 7: LINK_CONTROL must be 0-hop.
+  if (frameType === 5 && (hopStart !== 0 || hopLimit !== 0)) return null;
+  // Rule 8: is_broadcast must match frame type requirement in RFC-0002 §2.3.
+  if ((frameType === 0 || frameType === 3) && !isBroadcast) return null;
+  if ((frameType === 1 || frameType === 2 || frameType === 4) && isBroadcast) return null;
+  // Rule 9: ACK_RECEIPT must never set want_ack.
+  if (frameType === 4 && wantAck) return null;
+  const srcBytes = bytes.subarray(8, 16);
+  // Rule 5: src_id must not be all-0x00 or all-0xFF.
+  let allZero = true;
+  let allFf = true;
+  for (let i = 0; i < 8; i++) {
+    if (srcBytes[i] !== 0x00) allZero = false;
+    if (srcBytes[i] !== 0xff) allFf = false;
+  }
+  if (allZero || allFf) return null;
+  const srcId = bytesToHex(srcBytes);
   const dstTag = bytesToHex(bytes.subarray(16, 20));
   const epoch = dv.getUint16(20, true);
   const seq = dv.getUint32(22, true);
@@ -326,5 +370,13 @@ export function formatUtcOffset(offsetMin) {
 
 export function sanitizeUtcOffset(v) {
   const s = String(v || "").trim();
-  return /^[+-]\d{2}:\d{2}$/.test(s) ? s : "+00:00";
+  const m = /^([+-])(\d{2}):(\d{2})$/.exec(s);
+  if (!m) return "+00:00";
+  const sign = m[1] === "-" ? -1 : 1;
+  const hh = Number(m[2]);
+  const mm = Number(m[3]);
+  if (mm >= 60) return "+00:00";
+  const totalMin = sign * (hh * 60 + mm);
+  if (totalMin < -720 || totalMin > 840) return "+00:00";
+  return s;
 }

@@ -4,7 +4,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none';" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script';" />
   <title>Kestrel Console</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 200'%3E%3Crect width='200' height='200' rx='36' fill='%230B0B0C'/%3E%3Cpath fill='%23C8622E' d='M40,25 H75 V81.33 A2,2 0 0 0 77.57,83.25 A210,210 0 0 0 178.55,16.53 A1.75,1.75 0 0 1 181.60,18.03 A140,140 0 0 1 104.75,113.87 A2,2 0 0 0 104.96,117.57 A140,140 0 0 1 179.40,176.81 A1.75,1.75 0 0 1 177.00,179.22 A300,300 0 0 0 77.38,140.45 A2,2 0 0 0 75,142.42 V175 H40 Z'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/styles.css" />
@@ -419,10 +419,11 @@
               <div style="margin-top:12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                 <label style="flex:1;min-width:170px;">Regulatory Region (RFC-0004 §4)<br>
                   <select id="regionSelect" style="width:100%;">
+                    <option value="">— Select regulatory region —</option>
                     <option value="us915">US915 — 917.250 MHz 500 kHz DTS</option>
                     <option value="eu868">EU868_G3 — 869.525 MHz 10% LBT</option>
                     <option value="eu868_1">EU868_G1 — 868.100 MHz 1% LBT</option>
-                    <option value="au915">AU915 — 917.250 MHz 500 kHz DTS</option>
+                    <option value="au915">AU915 — 916.800 MHz 500 kHz DTS</option>
                     <option value="bench">BENCH — 250 kHz Conducted Lab Only</option>
                   </select>
                 </label>
@@ -455,7 +456,7 @@
                   <button class="btn" id="btnDevThemeDark">Set Device Dark Theme</button>
                   <button class="btn" id="btnDevThemeLight">Set Device Light Theme</button>
                 </div>
-                <div style="font-size:12px;color:var(--text-dim);">Jump Attached Screen (P4 / T-Deck / T3-S3 / T-Echo / T-Echo-Lite / Heltec Paper / Station G2) to Page:</div>
+                <div style="font-size:12px;color:var(--text-dim);">Jump Attached Screen (all 11 targets: T-Display-P4 / T-Deck / T5-S3 Pro / T3-S3 / XIAO-S3 / Station G2 / Heltec Wireless Paper v1.1 / T-Dongle-S3 / T-Echo v1 / T-Echo Lite / nRF52840 Dongle) to Page:</div>
                 <div style="display:flex;gap:6px;flex-wrap:wrap;">
                   <button class="btn sm" data-devpage="0">0 · DASH</button>
                   <button class="btn sm" data-devpage="1">1 · CHAT</button>

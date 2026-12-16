@@ -5,6 +5,7 @@
 // SX1262 RX Watchdog live sparkline, and embedded Geo-TZ clock sync.
 
 import {
+  BLE_CHANNEL_AUTH_WIRE,
   KS_BLE_UUIDS,
   BleChunkReassembler,
   decodeKestrelHeader,
@@ -360,6 +361,7 @@ function applyJsonState(obj) {
       drop: finiteNum(obj.bridge.drop, 0),
       rules: rawRules.map((r) => ({
         id: finiteNum(r.id, 0),
+        en: r.en === undefined ? true : Boolean(r.en),
         sf: finiteNum(r.sf, 0),
         st: typeof r.st === "string" ? r.st.slice(0, 16) : "",
         df: finiteNum(r.df, 0),
@@ -414,26 +416,39 @@ function handleParsedSerial(parsed) {
   if (!parsed) return;
   if (parsed.source === "json") {
     const d = parsed.data;
+    if (!d || typeof d !== "object") return;
     if (d.type === "state") {
       applyJsonState(d);
     } else if (d.type === "event") {
       pushMessage({
-        kind: d.kind,
-        fam: d.fam ?? 0,
-        net: d.tag || "KS",
-        tier: d.tier ?? 0,
+        kind: typeof d.kind === "string" ? d.kind.slice(0, 24) : "event",
+        fam: finiteNum(d.fam, 0),
+        net: typeof d.tag === "string" ? d.tag.slice(0, 16) : "KS",
+        tier: Math.min(3, Math.max(0, finiteNum(d.tier, 3))),
         ble: d.transport === "BLE",
-        hops: d.hops ?? 0,
-        rssi: d.rssi ?? 0,
-        snr10: d.snr10 ?? 0,
-        from: d.from || "?",
-        text: d.text || "",
+        hops: finiteNum(d.hops, 0),
+        rssi: finiteNum(d.rssi, 0),
+        snr10: finiteNum(d.snr10, 0),
+        from: typeof d.from === "string" ? d.from.slice(0, 32) : "?",
+        text: typeof d.text === "string" ? d.text.slice(0, 256) : "",
       });
     }
     return;
   }
+  if (parsed.source === "raw" && typeof parsed.line === "string" && parsed.line.includes("plaintext_cli_disabled")) {
+    if (serialPollTimer) { clearInterval(serialPollTimer); serialPollTimer = null; }
+    setConnectionUi("serial", "USB Serial · Prod (use kestrel-cli Noise_XX)");
+    logConsole("[KESTREL PROD] Production board refuses plaintext CLI (`plaintext_cli_disabled`). Use authenticated `kestrel-cli` Noise_XX companion over USB, or flash a `bench-dev` build for direct browser serial control.");
+    return;
+  }
   if (parsed.source === "log") {
-    const { tag, kv } = parsed;
+    const { tag, kv, line } = parsed;
+    if (typeof line === "string" && line.includes("plaintext_cli_disabled")) {
+      if (serialPollTimer) { clearInterval(serialPollTimer); serialPollTimer = null; }
+      setConnectionUi("serial", "USB Serial · Prod (use kestrel-cli Noise_XX)");
+      logConsole("[KESTREL PROD] Production board refuses plaintext CLI (`plaintext_cli_disabled`). Use authenticated `kestrel-cli` Noise_XX companion over USB, or flash a `bench-dev` build for direct browser serial control.");
+      return;
+    }
     if (tag === "BOOT") {
       state.node.board = typeof kv.board === "string" ? kv.board.slice(0, 48) : state.node.board;
       const bootId = safePeerId(kv.node_id);
@@ -598,7 +613,11 @@ async function connectSerial() {
             buf = buf.slice(nl + 1);
             if (line.trim()) {
               logConsole(line);
-              handleParsedSerial(parseSerialLine(line));
+              try {
+                handleParsedSerial(parseSerialLine(line));
+              } catch (parseErr) {
+                logConsole(`[SERIAL PARSE ERR] ${parseErr.message || parseErr}`);
+              }
             }
           }
         }
@@ -633,7 +652,14 @@ async function connectBle() {
     });
     bleDevice.addEventListener("gattserverdisconnected", () => {
       logConsole("BLE KS-BLE-1 disconnected");
+      state.ble.connected = false;
+      state.ble.hub = false;
+      bleDevice = null;
+      bleTxChar = null;
+      bleRxChar = null;
+      bleReassembler.reset();
       setConnectionUi("none", "Disconnected");
+      renderAll();
     });
     const server = await bleDevice.gatt.connect();
     const svc = await server.getPrimaryService(KS_BLE_UUIDS.service);
@@ -649,34 +675,35 @@ async function connectBle() {
         const res = bleReassembler.push(ev.target.value, Date.now());
         if (!res) return;
         state.ble.rx++;
-        const kslf = decodeKslfSummary(res.frame);
-        const hdr = kslf ? null : decodeKestrelHeader(res.frame);
+        const kslf = res.channel === BLE_CHANNEL_AUTH_WIRE ? decodeKslfSummary(res.frame) : null;
+        const hdr = kslf ? kslf.innerHeader : decodeKestrelHeader(res.frame);
         if (kslf) {
-          logConsole(`[KS-BLE-1 RX] KSLF v${kslf.version} seq=${kslf.seq} len=${kslf.totalLen} B (encrypted link envelope)`);
+          const senderTag = hdr ? hdr.srcId.slice(0, 4).toUpperCase() : "BLE";
+          logConsole(`[KS-BLE-1 RX] KSLF v${kslf.version} seq=${kslf.seq} len=${kslf.totalLen} B (unverified by console)`);
           pushMessage({
             kind: "ble_kslf",
             fam: 0,
             net: "KS",
-            tier: 0,
+            tier: 3,
             ble: true,
-            hops: 0,
-            rssi: -46,
-            from: (info.nodeId || "BLE").slice(0, 4).toUpperCase(),
-            text: `[KS-BLE-1 KSLF v${kslf.version}] ${kslf.totalLen} B authenticated encrypted frame`,
-            okToBridge: false,
+            hops: hdr ? hdr.hopsTaken : 0,
+            rssi: 0,
+            from: senderTag,
+            text: `[KS-BLE-1 KSLF v${kslf.version}] ${kslf.totalLen} B unverified (console)`,
+            okToBridge: hdr ? hdr.okToBridge : false,
           });
         } else if (hdr) {
-          logConsole(`[KS-BLE-1 RX] ${hdr.frameTypeName} src=${hdr.srcId} ep=${hdr.epoch} seq=${hdr.seq} len=${res.frame.length}`);
+          logConsole(`[KS-BLE-1 RX] ${hdr.frameTypeName} src=${hdr.srcId} ep=${hdr.epoch} seq=${hdr.seq} len=${res.frame.length} (unverified by console)`);
           pushMessage({
             kind: hdr.frameTypeName.toLowerCase(),
             fam: 0,
             net: "KS",
-            tier: 0,
+            tier: 3,
             ble: true,
             hops: hdr.hopsTaken,
-            rssi: -46,
+            rssi: 0,
             from: hdr.srcId.slice(0, 4).toUpperCase(),
-            text: `[KS-BLE-1 ${hdr.frameTypeName}] ${res.frame.length} B encrypted wire frame`,
+            text: `[KS-BLE-1 ${hdr.frameTypeName}] ${res.frame.length} B unverified (console)`,
             okToBridge: hdr.okToBridge,
           });
         }
@@ -964,7 +991,7 @@ function handleSimCommand(cmd) {
         us915: { region: "US915", freq_hz: 917250000, sf: 9, bw_khz: 500, cr: 5, duty_pm: 1000 },
         eu868: { region: "EU868_G3", freq_hz: 869525000, sf: 9, bw_khz: 125, cr: 5, duty_pm: 100 },
         eu868_1: { region: "EU868_G1", freq_hz: 868100000, sf: 9, bw_khz: 125, cr: 5, duty_pm: 10 },
-        au915: { region: "AU915", freq_hz: 917250000, sf: 9, bw_khz: 500, cr: 5, duty_pm: 1000 },
+        au915: { region: "AU915", freq_hz: 916800000, sf: 9, bw_khz: 500, cr: 5, duty_pm: 1000 },
         bench: { region: "BENCH", freq_hz: 917250000, sf: 9, bw_khz: 250, cr: 5, duty_pm: 1000 },
       };
       state.radio = { ...state.radio, ...profiles[code], region_set: true, tx_ok: true };
@@ -1827,7 +1854,17 @@ function init() {
   if (regBtn) {
     regBtn.onclick = () => {
       const code = ($("regionSelect")?.value || "").trim().toLowerCase();
-      if (VALID_REGIONS.has(code)) sendCommand(`region ${code}`);
+      if (!VALID_REGIONS.has(code)) {
+        if (typeof alert === "function") alert("Select a regulatory region first.");
+        return;
+      }
+      if (
+        typeof confirm === "function" &&
+        !confirm(`Set regulatory region to "${code.toUpperCase()}" and enable LoRa TX per local rules?`)
+      ) {
+        return;
+      }
+      sendCommand(`region ${code}`);
     };
   }
 

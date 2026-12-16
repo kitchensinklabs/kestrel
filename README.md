@@ -266,8 +266,8 @@ cargo test --workspace
 python3 tests/verify_vectors.py
 python3 tests/tamper_sweep.py
 
-# 3. Kestrel Console Web SPA protocol & KS-BLE-1 framing unit tests
-node --test web/kestrel-proto.test.mjs
+# 3. Kestrel Console Web SPA protocol, KS-BLE-1 framing, and UI security tests
+node --test web/kestrel-proto.test.mjs web/kestrel-ui.test.mjs
 
 # 4. C11 FFI static library & compiled ABI integration suite
 cargo build -p kestrel-ffi --release
