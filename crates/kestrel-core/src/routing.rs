@@ -3807,4 +3807,40 @@ mod tests {
             "Test 9b (vi): Zeroize must wipe all 32 bytes of Ka25Gate.boot_secret"
         );
     }
+
+    /// V5 coverage closure: fill `NextHopTable<16>` to capacity, refresh the oldest entry so the
+    /// second-oldest becomes the LRU victim, then learn a 17th route and assert the true oldest
+    /// entry was evicted while all other 15 routes + the newcomer remain intact.
+    #[test]
+    fn v5_next_hop_table_lru_eviction_when_full() {
+        let mut nh = NextHopTable::<16>::new(ROUTE_TTL_MS);
+        let dest = |i: u8| [0xD0, i, 0, 0, 0, 0, 0, i];
+
+        for i in 0..16u8 {
+            nh.learn(dest(i), 0x1000 + u16::from(i), u64::from(i + 1) * 1_000);
+        }
+        assert_eq!(nh.active_count(16_500), 16);
+
+        // Refresh dest(0) at t=17_000 so dest(1) (learned at t=2_000) is now the oldest LRU entry.
+        nh.learn(dest(0), 0x2000, 17_000);
+        assert_eq!(nh.lookup_confirmed(dest(0), 17_500), Some(0x2000));
+
+        // 17th distinct destination MUST evict dest(1) (oldest `learned_ms = 2_000`).
+        nh.learn(dest(16), 0x1010, 18_000);
+        assert_eq!(nh.active_count(18_500), 16);
+        assert_eq!(
+            nh.lookup(dest(1), 18_500),
+            None,
+            "V5: oldest entry dest(1) must be evicted when NextHopTable<16> is full"
+        );
+        assert_eq!(nh.lookup_confirmed(dest(0), 18_500), Some(0x2000));
+        assert_eq!(nh.lookup_confirmed(dest(16), 18_500), Some(0x1010));
+        for i in 2..16u8 {
+            assert_eq!(
+                nh.lookup_confirmed(dest(i), 18_500),
+                Some(0x1000 + u16::from(i)),
+                "V5: non-oldest entry dest({i}) must survive LRU eviction"
+            );
+        }
+    }
 }

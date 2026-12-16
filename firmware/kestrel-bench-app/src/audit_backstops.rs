@@ -24,6 +24,7 @@ use kestrel_core::companion::{CompanionHandshake, CompanionSession};
 use kestrel_core::crypto::blake2s_256_parts;
 use kestrel_core::piconet::PiconetInfoRecord;
 use kestrel_hal::{RngError, SecureStorage};
+use kestrel_node::admin::{encode_admin_command, AdminCommand};
 
 #[derive(Default)]
 struct Sh {
@@ -35,6 +36,7 @@ struct Sh {
     input: RefCell<VecDeque<u8>>,
     irq: Cell<u16>,
     dio1: Cell<bool>,
+    cad_busy: Cell<bool>,
 }
 struct Bus(Rc<Sh>);
 impl Sx126xBus for Bus {
@@ -47,10 +49,21 @@ impl Sx126xBus for Bus {
                 }
             }
             0x0E => self.0.tx.borrow_mut().push(buf[2..].to_vec()),
-            0x83 | 0xC5 | 0xD1 | 0xD2 => {
+            0x83 | 0xD1 | 0xD2 => {
                 self.0.set_tx.set(self.0.set_tx.get() + 1);
                 self.0.irq.set(0x0001);
                 self.0.dio1.set(true);
+            }
+            0xC5 => {
+                if self.0.cad_busy.get() {
+                    // IRQ_CAD_DONE (0x0080) | IRQ_CAD_DETECTED (0x0100) -> ChannelBusy
+                    self.0.irq.set(0x0180);
+                    self.0.dio1.set(true);
+                } else {
+                    // IRQ_CAD_DONE (0x0080) without CAD_DETECTED -> channel clear
+                    self.0.irq.set(0x0080);
+                    self.0.dio1.set(true);
+                }
             }
             0x12 => {
                 let [hi, lo] = self.0.irq.get().to_be_bytes();
@@ -1268,5 +1281,395 @@ fn ab10_pr16_storage_honesty_non_short_circuit_reset_and_action_button_arm() {
     assert_eq!(
         core::str::from_utf8(&app.headline[..app.headline_len]).unwrap(),
         "FACTORY RESET ERR"
+    );
+}
+
+fn make_gw_env(tier: TrustTier, label: &str, text: &str) -> GatewayEnvelope {
+    let mut src_tag = [0u8; 16];
+    src_tag[..4].copy_from_slice(b"EXT0");
+    let mut dst_tag = [0u8; 16];
+    dst_tag[..8].copy_from_slice(b"KESTREL0");
+    let mut orig_lbl = [0u8; 24];
+    let lb = label.as_bytes();
+    let llen = lb.len().min(orig_lbl.len());
+    orig_lbl[..llen].copy_from_slice(&lb[..llen]);
+    let mut payload = [0u8; kestrel_core::gateway::MAX_GATEWAY_PAYLOAD_LEN];
+    let tb = text.as_bytes();
+    let tlen = tb.len().min(payload.len());
+    payload[..tlen].copy_from_slice(&tb[..tlen]);
+    let mut orig_addr = [0u8; 32];
+    orig_addr[..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+    GatewayEnvelope {
+        dir: kestrel_core::gateway::GatewayDir::InboundFromExternal,
+        src_net_family: net_family::EXT_LORA_PSK,
+        src_net_tag: src_tag,
+        src_net_tag_len: 4,
+        dst_net_family: net_family::KESTREL,
+        dst_net_tag: dst_tag,
+        dst_net_tag_len: 8,
+        trust_tier: tier,
+        origin_addr: orig_addr,
+        origin_addr_len: 4,
+        origin_label: orig_lbl,
+        origin_label_len: llen as u8,
+        origin_msg_id: [0xAA; 16],
+        origin_msg_id_len: 8,
+        bridge_hops: 1,
+        transit_mask: 0,
+        payload_kind: kestrel_core::gateway::GatewayPayloadKind::Text,
+        payload,
+        payload_len: tlen as u16,
+        ext_rssi_dbm: Some(-80),
+        ext_snr_tenths: Some(50),
+    }
+}
+
+fn install_dm_pair_with_app(peer: &mut KestrelNode<16, 8, 2>, app: &mut A, seed: u8) {
+    let app_nid = *app.node.identity().node_id();
+    let app_ed = *app.node.identity().ed_pub();
+    let app_x = *app.node.identity().x_pub();
+    let peer_nid = *peer.identity().node_id();
+    let _ = peer.keystore_mut().pin_peer(app_nid, app_ed, app_x);
+    let (s_peer, s_app) = {
+        let app_id = app.node.identity();
+        let peer_id = peer.identity();
+        let mut m1 = [0u8; 160];
+        let mut m2 = [0u8; 160];
+        let mut pt = [0u8; 64];
+        let mut hs_i = kestrel_core::noise::NoiseHandshake::new(
+            peer_id, app_nid, app_ed, app_x, true, [seed; 32], None,
+        )
+        .unwrap();
+        let mut hs_r = kestrel_core::noise::NoiseHandshake::new(
+            app_id,
+            peer_nid,
+            *peer_id.ed_pub(),
+            *peer_id.x_pub(),
+            false,
+            [seed ^ 0xA5; 32],
+            None,
+        )
+        .unwrap();
+        let n1 = hs_i.write_msg1(&[], &mut m1).unwrap();
+        let _ = hs_r.read_msg1(&m1[..n1], &mut pt).unwrap();
+        let (n2, s_app) = hs_r.write_msg2(&[], &mut m2).unwrap();
+        let (_, s_peer) = hs_i.try_read_msg2(&m2[..n2], &mut pt).unwrap();
+        (s_peer, s_app)
+    };
+    peer.install_dm_session(app_nid, s_peer).unwrap();
+    app.node.install_dm_session(peer_nid, s_app).unwrap();
+}
+
+/// V2 coverage closure: `handle_gateway_envelope_rx` MUST enforce BOTH `pinned` AND designated
+/// `gw_peer` before rendering external trust badges (`KA-34`, `KA-54`), and when authorized must
+/// render all trust tiers (`GW+ `, `GW~ `, `GW! `) with sanitized output.
+#[test]
+fn v2_handle_gateway_envelope_rx_enforces_pinned_and_designated_trust_gate() {
+    let (mut app, sh) = boot(Some(0));
+    let mut gw = KestrelNode::<16, 8, 2>::new(
+        NodeIdentity::from_seeds([0x61; 32], [0x62; 32]).unwrap(),
+        NodeRole::RouterBackbone,
+        1,
+        1_000,
+    )
+    .unwrap();
+    let gw_id = *gw.identity().node_id();
+
+    // Introduce `gw` via signed beacon (observed, NOT pinned) and install DM session.
+    let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+    let bn = gw.send_beacon(&[], 0, false, &mut buf).unwrap();
+    rf_rx(&mut app, &sh, &buf[..bn]);
+    install_dm_pair_with_app(&mut gw, &mut app, 0x63);
+
+    let send_env =
+        |gw: &mut KestrelNode<16, 8, 2>, app: &mut A, sh: &Rc<Sh>, env: &GatewayEnvelope| {
+            let mut cbor = [0u8; 200];
+            let clen = env.encode_cbor(&mut cbor).unwrap();
+            let mut dm = [0u8; LORA_MAX_FRAME_LEN];
+            let dlen = gw
+                .send_dm_directed(
+                    app.node_id(),
+                    &cbor[..clen],
+                    1,
+                    false,
+                    false,
+                    None,
+                    sh.now.get(),
+                    false,
+                    &mut dm,
+                )
+                .unwrap();
+            sh.out.borrow_mut().clear();
+            rf_rx(app, sh, &dm[..dlen]);
+        };
+
+    // 1. Unpinned & undesignated peer -> MUST drop with UntrustedGatewayPeer, zero chat entries.
+    let env_strong = make_gw_env(TrustTier::ExternalStrongSigned, "Alice", "hello ext");
+    send_env(&mut gw, &mut app, &sh, &env_strong);
+    assert!(
+        sh.out.borrow().contains("reason=UntrustedGatewayPeer"),
+        "V2: unpinned peer must be rejected: {}",
+        sh.out.borrow()
+    );
+    assert_eq!(app.chat_count, 0);
+
+    // 2. Pinned ONLY (not designated in `gateway_peers`) -> STILL MUST drop!
+    app.node.keystore_mut().promote_to_pinned(gw_id).unwrap();
+    send_env(&mut gw, &mut app, &sh, &env_strong);
+    assert!(
+        sh.out.borrow().contains("reason=UntrustedGatewayPeer"),
+        "V2: pinned-only non-designated peer must be rejected: {}",
+        sh.out.borrow()
+    );
+    assert_eq!(app.chat_count, 0);
+
+    // 3. Pinned AND designated `gw_peer` -> MUST accept across all 3 trust tiers & push chat tags.
+    app.gateway_peers[0] = Some(gw_id);
+    send_env(&mut gw, &mut app, &sh, &env_strong);
+    assert!(
+        sh.out.borrow().contains("[KESTREL GW_RX]"),
+        "V2: authorized gateway envelope must be accepted: {}",
+        sh.out.borrow()
+    );
+    assert_eq!(app.chat_count, 1);
+    assert_eq!(&app.chat_log[0].tag, b"GW+ ");
+
+    let env_shared = make_gw_env(TrustTier::ExternalSharedSecret, "Bob", "psk bridge");
+    send_env(&mut gw, &mut app, &sh, &env_shared);
+    assert_eq!(app.chat_count, 2);
+    assert_eq!(&app.chat_log[1].tag, b"GW~ ");
+
+    let env_unauth = make_gw_env(TrustTier::ExternalUnauthenticated, "Carol", "raw bridge");
+    send_env(&mut gw, &mut app, &sh, &env_unauth);
+    assert_eq!(app.chat_count, 3);
+    assert_eq!(&app.chat_log[2].tag, b"GW! ");
+}
+
+/// V3 coverage closure: exercise `BenchApp::handle_admin_dm` end-to-end over a real Noise_IK DM
+/// session for unauthorized denial + authorized `GetStatus`, `RequestChallenge`, `SetRole` (with
+/// storage persistence), `RotateKeys`, and `FactoryReset`.
+#[test]
+fn v3_handle_admin_dm_executes_persists_and_replies_and_denies_unauthorized() {
+    let (mut app, sh) = boot(Some(0));
+    let mut admin = KestrelNode::<16, 8, 2>::new(
+        NodeIdentity::from_seeds([0x71; 32], [0x72; 32]).unwrap(),
+        NodeRole::Client,
+        1,
+        1_000,
+    )
+    .unwrap();
+    let admin_id = *admin.identity().node_id();
+
+    // Introduce `admin` via signed beacon & install Noise_IK DM session.
+    let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+    let bn = admin.send_beacon(&[], 0, false, &mut buf).unwrap();
+    rf_rx(&mut app, &sh, &buf[..bn]);
+    install_dm_pair_with_app(&mut admin, &mut app, 0x73);
+
+    let send_admin = |admin: &mut KestrelNode<16, 8, 2>,
+                      app: &mut A,
+                      sh: &Rc<Sh>,
+                      cmd: AdminCommand<'_>|
+     -> Vec<String> {
+        let mut cbor = [0u8; 160];
+        let clen = encode_admin_command(cmd, &mut cbor).unwrap();
+        let mut dm = [0u8; LORA_MAX_FRAME_LEN];
+        let dlen = admin
+            .send_dm_directed(
+                app.node_id(),
+                &cbor[..clen],
+                1,
+                false,
+                false,
+                None,
+                sh.now.get(),
+                false,
+                &mut dm,
+            )
+            .unwrap();
+        sh.out.borrow_mut().clear();
+        let _ = take_tx(sh);
+        rf_rx(app, sh, &dm[..dlen]);
+        // Advance past the 1,600 ms delayed admin reply window so the reply DM transmits.
+        for _ in 0..8 {
+            sh.now.set(sh.now.get() + 500);
+            app.poll();
+        }
+        let mut replies = Vec::new();
+        for tx_f in take_tx(sh) {
+            let mut pt = [0u8; 256];
+            let mut ack = [0u8; LORA_MAX_FRAME_LEN];
+            let mut rly = [0u8; LORA_MAX_FRAME_LEN];
+            let rep = admin.on_rx_frame(&tx_f, 6.0, sh.now.get(), &mut pt, &mut ack, &mut rly);
+            if let RxEvent::DmDelivered { plaintext_len, .. } = rep.event {
+                replies.push(extract_text_from_cbor(&pt[..plaintext_len]).to_string());
+            }
+        }
+        replies
+    };
+
+    // 1. Unauthorized peer MUST be denied (`[KESTREL ADMIN_DENY]`) with zero admin replies.
+    let denied = send_admin(&mut admin, &mut app, &sh, AdminCommand::GetStatus);
+    assert!(
+        sh.out.borrow().contains("[KESTREL ADMIN_DENY]"),
+        "V3: unauthorized admin DM must log ADMIN_DENY: {}",
+        sh.out.borrow()
+    );
+    assert!(denied.is_empty(), "V3: denied admin DM must emit no reply");
+
+    // 2. Pin and authorize `admin` in `admin_gate`.
+    app.node.keystore_mut().promote_to_pinned(admin_id).unwrap();
+    app.admin_gate
+        .add_admin_pubkey(*admin.identity().ed_pub(), false)
+        .unwrap();
+
+    // 3. Authorized `GetStatus` -> executes and replies `ADMIN_OK ...`.
+    let st_replies = send_admin(&mut admin, &mut app, &sh, AdminCommand::GetStatus);
+    assert!(
+        sh.out.borrow().contains("op=GetStatus"),
+        "V3: GetStatus must log ADMIN_EXEC: {}",
+        sh.out.borrow()
+    );
+    assert!(
+        st_replies.iter().any(|r| r.starts_with("ADMIN_OK ")),
+        "V3: GetStatus must reply with ADMIN_OK, got {st_replies:?}"
+    );
+
+    // 4. Authorized `SetRole(RouterBackbone)` -> updates node role, persists `role.bin`, replies.
+    let role_replies = send_admin(
+        &mut admin,
+        &mut app,
+        &sh,
+        AdminCommand::SetRole(NodeRole::RouterBackbone),
+    );
+    assert_eq!(app.node.role(), NodeRole::RouterBackbone);
+    assert!(
+        role_replies
+            .iter()
+            .any(|r| r.contains("ADMIN_OK role=backbone persisted=true")),
+        "V3: SetRole must persist and reply, got {role_replies:?}"
+    );
+
+    // 5. Authorized `RequestChallenge` -> returns 16-byte hex challenge; use it for `RotateKeys`.
+    let chal_replies = send_admin(&mut admin, &mut app, &sh, AdminCommand::RequestChallenge);
+    let chal_hex = chal_replies
+        .iter()
+        .find_map(|r| r.strip_prefix("ADMIN_CHAL "))
+        .expect("V3: RequestChallenge must return ADMIN_CHAL <32hex>");
+    let chal_bytes = unhex(chal_hex);
+    assert_eq!(chal_bytes.len(), 16);
+    let mut challenge = [0u8; 16];
+    challenge.copy_from_slice(&chal_bytes);
+
+    // Ensure group 0 is a Mode A (`SignedSenderKeys`) group with an initialized own sender chain
+    // so `rotate_own_sender_key(0, ...)` succeeds in both prod and `bench-dev` builds.
+    let mut grp = kestrel_core::group::GroupChannel::<16>::new(
+        [0x33; 32],
+        kestrel_core::group::GroupMode::SignedSenderKeys,
+        None,
+    )
+    .unwrap();
+    let own_id = *app.node.identity().node_id();
+    grp.allow_member(own_id).unwrap();
+    grp.allow_member(admin_id).unwrap();
+    grp.set_sender_chain(own_id, [0x44; 32]).unwrap();
+    if let Some(slot) = app.node.group_mut(0) {
+        *slot = grp;
+    } else {
+        app.node.install_group(grp).unwrap();
+    }
+    let rekey_replies = send_admin(
+        &mut admin,
+        &mut app,
+        &sh,
+        AdminCommand::RotateKeys { challenge },
+    );
+    assert!(
+        rekey_replies
+            .iter()
+            .any(|r| r.contains("ADMIN_OK rotated=true")),
+        "V3: RotateKeys with valid challenge must succeed, got {rekey_replies:?}"
+    );
+
+    // 6. Fresh challenge + `FactoryReset` -> erases flash, replies `ADMIN_OK factory_reset_erased`,
+    //    and schedules fail-closed halt!
+    let chal2_replies = send_admin(&mut admin, &mut app, &sh, AdminCommand::RequestChallenge);
+    let chal2_hex = chal2_replies
+        .iter()
+        .find_map(|r| r.strip_prefix("ADMIN_CHAL "))
+        .expect("V3: second RequestChallenge must return ADMIN_CHAL");
+    let mut challenge2 = [0u8; 16];
+    challenge2.copy_from_slice(&unhex(chal2_hex));
+    let fr_replies = send_admin(
+        &mut admin,
+        &mut app,
+        &sh,
+        AdminCommand::FactoryReset {
+            challenge: challenge2,
+        },
+    );
+    assert!(
+        fr_replies
+            .iter()
+            .any(|r| r.contains("ADMIN_OK factory_reset_erased")),
+        "V3: FactoryReset must reply ADMIN_OK factory_reset_erased, got {fr_replies:?}"
+    );
+    // Advance past 4 s halt deadline -> fail-closed fault latch activates.
+    sh.now.set(sh.now.get() + 5_000);
+    app.poll();
+    assert!(
+        app.is_fault_mode(),
+        "V3: FactoryReset must latch fail-closed fault mode after reply drains"
+    );
+}
+
+/// V6 coverage closure (NIT): when the SX1262 reports persistent `ChannelBusy` on CAD,
+/// `drain_tx_queue` defers up to `MAX_CAD_DEFERRALS` times and then drops with
+/// `[KESTREL TX_ERR] ... err=ChannelBusy` without transmitting.
+#[test]
+fn v6_cad_busy_defers_then_drops_after_max_deferrals() {
+    let sh = Rc::new(Sh::default());
+    let st = St::default();
+    st.0.borrow_mut()
+        .insert("region.bin".to_string(), std::vec![0u8]);
+    let hw = Sx126xHardwareConfig {
+        cad_before_tx: true,
+        ..Sx126xHardwareConfig::default()
+    };
+    let mut app = BenchApp::init_persistent(
+        "T-DECK",
+        NodeRole::Client,
+        Bus(sh.clone()),
+        hw,
+        Con(sh.clone()),
+        Rng([7u8; 32], 0),
+        Clk(sh.clone()),
+        Led,
+        NoopDisplay,
+        st,
+    );
+    // Drain boot beacon cleanly before enabling persistent CAD busy.
+    sh.now.set(30_000);
+    app.poll();
+    let _ = take_tx(&sh);
+    sh.out.borrow_mut().clear();
+
+    sh.cad_busy.set(true);
+    app.trigger_beacon();
+    let tx_before = app.radio.tx_count();
+    // Poll across enough time for all `MAX_CAD_DEFERRALS` deferrals + final drop (`~5 * 400 ms`).
+    for _ in 0..20 {
+        sh.now.set(sh.now.get() + 400);
+        app.poll();
+    }
+    assert_eq!(
+        app.radio.tx_count(),
+        tx_before,
+        "V6: persistent CAD busy must never transmit a frame"
+    );
+    assert!(
+        sh.out.borrow().contains("[KESTREL TX_ERR]") && sh.out.borrow().contains("ChannelBusy"),
+        "V6: exceeding MAX_CAD_DEFERRALS must log TX_ERR ChannelBusy, got: {}",
+        sh.out.borrow()
     );
 }

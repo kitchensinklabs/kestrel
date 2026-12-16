@@ -7510,3 +7510,279 @@ fn reack_constant_hop_budget_uses_min_hop_start_local_max_hops_on_zero_hop_dupli
         t += 5_000;
     }
 }
+
+/// V1 coverage closure: node-level beacon identity verdicts (`KeyConflict`, `DuplicatePublicKey`,
+/// `StaleBeacon`) MUST refuse, increment `key_conflicts` where applicable, and NEVER refresh or
+/// admit into `NeighborTable` (neither on the resident A4 refresh path nor on the admission path).
+#[test]
+fn v1_node_beacon_identity_verdicts_refuse_and_count() {
+    let mut node = mk_node("v1-victim", NodeRole::Client);
+
+    // 1. Admit honest peer P via hop-0 LoRa beacon at (epoch=1, seq=2).
+    let ed_seed = [0x41u8; 32];
+    let x_seed_orig = [0x42u8; 32];
+    let p_orig = NodeIdentity::from_seeds(ed_seed, x_seed_orig).unwrap();
+    let b1 = make_signed_beacon(&p_orig, 1, 2, 0, 0);
+    let rep1 = rx(&mut node, &b1, 10_000);
+    assert!(matches!(rep1.event, RxEvent::BeaconAccepted { .. }));
+    assert!(node.neighbor_table().contains(p_orig.node_id()));
+    assert!(!node.neighbor_table().is_established(p_orig.node_id()));
+
+    // 2. `KeyConflict`: same Ed25519 key (same `node_id`!) paired with a DIFFERENT X25519 key.
+    //    Send at +600 s with newer seq=3: MUST hit `DropReason::KeyConflict`, increment
+    //    `key_conflicts`, and MUST NOT graduate or refresh `p_orig` in `NeighborTable`!
+    let p_conflict = NodeIdentity::from_seeds(ed_seed, [0x99u8; 32]).unwrap();
+    assert_eq!(p_conflict.node_id(), p_orig.node_id());
+    let kc_before = node.security_counters().key_conflicts;
+    let b_kc = make_signed_beacon(&p_conflict, 1, 3, 0, 0);
+    let rep_kc = rx(&mut node, &b_kc, 610_000);
+    assert_eq!(
+        rep_kc.event,
+        RxEvent::Dropped(DropReason::KeyConflict),
+        "V1: conflicting X25519 key for resident node_id must drop with KeyConflict"
+    );
+    assert_eq!(
+        node.security_counters().key_conflicts,
+        kc_before + 1,
+        "V1: KeyConflict must increment security_counters.key_conflicts"
+    );
+    assert!(
+        !node.neighbor_table().is_established(p_orig.node_id()),
+        "V1: KeyConflict beacon must NEVER refresh or graduate NeighborTable"
+    );
+
+    // 3. `DuplicatePublicKey`: pin `p_orig` first (`KST-07` enforces x_pub uniqueness against
+    //    pinned peers so an unpinned attacker cannot DoS a victim by pre-claiming their x_pub),
+    //    then send a signed beacon from a distinct Ed25519 key reusing `p_orig`'s X25519 key.
+    node.keystore_mut()
+        .promote_to_pinned(*p_orig.node_id())
+        .unwrap();
+    let p_dup = NodeIdentity::from_seeds([0x55u8; 32], x_seed_orig).unwrap();
+    assert_ne!(p_dup.node_id(), p_orig.node_id());
+    let kc_before2 = node.security_counters().key_conflicts;
+    let b_dup = make_signed_beacon(&p_dup, 1, 1, 0, 0);
+    let rep_dup = rx(&mut node, &b_dup, 620_000);
+    assert_eq!(
+        rep_dup.event,
+        RxEvent::Dropped(DropReason::DuplicateKey),
+        "V1: duplicate X25519 pubkey against pinned peer must drop with DuplicateKey"
+    );
+    assert_eq!(
+        node.security_counters().key_conflicts,
+        kc_before2 + 1,
+        "V1: DuplicatePublicKey must increment security_counters.key_conflicts"
+    );
+    assert!(
+        !node.neighbor_table().contains(p_dup.node_id()),
+        "V1: DuplicatePublicKey beacon must NEVER admit into NeighborTable"
+    );
+
+    // 4. `StaleBeacon`: `p_orig` is pinned (stays in KeyStore) while we flush `AuthReplayTable<32>`
+    //    with 40 other peers, then send an older `(epoch=1, seq=1)` beacon for `p_orig`!
+    //    Replay table no longer remembers `p_orig`, so `check_beacon_identity` catches `StaleBeacon`.
+    let mut t = 700_000u64;
+    for i in 0..40u32 {
+        let f = make_id(&format!("v1-replay-flush-{i}"));
+        let _ = rx(&mut node, &make_signed_beacon(&f, 1, 1, 3, 3), t);
+        t += 1_500;
+    }
+    let b_stale = make_signed_beacon(&p_orig, 1, 1, 0, 0);
+    let rep_stale = rx(&mut node, &b_stale, t + 10_000);
+    assert_eq!(
+        rep_stale.event,
+        RxEvent::Dropped(DropReason::StaleBeacon),
+        "V1: older beacon after replay-table turnover must drop with StaleBeacon"
+    );
+    assert!(
+        !node.neighbor_table().is_established(p_orig.node_id()),
+        "V1: StaleBeacon must NEVER graduate NeighborTable"
+    );
+
+    // 5. `KeyConflict` against a LIVE ESTABLISHED resident neighbor (`is_live_neighbor == true`,
+    //    proving R1's refresh-before-KA-25 never bypasses A4 identity checks).
+    let est_ed = [0x61u8; 32];
+    let est_orig = NodeIdentity::from_seeds(est_ed, [0x62u8; 32]).unwrap();
+    let t_est = t + 30_000;
+    assert!(matches!(
+        rx(&mut node, &make_signed_beacon(&est_orig, 1, 1, 0, 0), t_est).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    assert!(matches!(
+        rx(
+            &mut node,
+            &make_signed_beacon(&est_orig, 1, 2, 0, 0),
+            t_est + 600_000
+        )
+        .event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    assert!(node
+        .neighbor_table()
+        .is_live_established(est_orig.node_id(), t_est + 605_000));
+    let est_conflict = NodeIdentity::from_seeds(est_ed, [0x63u8; 32]).unwrap();
+    let kc_est_before = node.security_counters().key_conflicts;
+    let rep_est_kc = rx(
+        &mut node,
+        &make_signed_beacon(&est_conflict, 1, 3, 0, 0),
+        t_est + 610_000,
+    );
+    assert_eq!(
+        rep_est_kc.event,
+        RxEvent::Dropped(DropReason::KeyConflict),
+        "V1: KeyConflict against live established neighbor must still drop with KeyConflict"
+    );
+    assert_eq!(node.security_counters().key_conflicts, kc_est_before + 1);
+
+    // 6. `ObservedStoreFull` -> `DropReason::KeyStoreRejected` + `table_full_drops += 1`.
+    //    Fill a `MAX_PEERS = 2` node's Observed partition with 2 group-protected peers so the 3rd
+    //    cannot evict any Observed slot (`node/lib.rs` `observe_beacon` error arm).
+    let mut small =
+        KestrelNode::<2, 4, 2>::new(make_id("v1-small"), NodeRole::Client, 1, 1000).unwrap();
+    let p_a = make_id("v1-small-a");
+    let p_b = make_id("v1-small-b");
+    let p_c = make_id("v1-small-c");
+    let mut grp = GroupChannel::<2>::new([0x77; 32], GroupMode::SignedSenderKeys, None).unwrap();
+    grp.allow_member(*p_a.node_id()).unwrap();
+    grp.allow_member(*p_b.node_id()).unwrap();
+    small.install_group(grp).unwrap();
+    let mut pt = [0u8; 256];
+    let mut ack = [0u8; LORA_MAX_FRAME_LEN];
+    let mut rly = [0u8; LORA_MAX_FRAME_LEN];
+    let r_a = small.on_rx_frame(
+        &make_signed_beacon(&p_a, 1, 1, 0, 0),
+        5.0,
+        10_000,
+        &mut pt,
+        &mut ack,
+        &mut rly,
+    );
+    assert!(matches!(r_a.event, RxEvent::BeaconAccepted { .. }));
+    let r_b = small.on_rx_frame(
+        &make_signed_beacon(&p_b, 1, 1, 0, 0),
+        5.0,
+        12_000,
+        &mut pt,
+        &mut ack,
+        &mut rly,
+    );
+    assert!(matches!(r_b.event, RxEvent::BeaconAccepted { .. }));
+    let tf_before = small.security_counters().table_full_drops;
+    let r_c = small.on_rx_frame(
+        &make_signed_beacon(&p_c, 1, 1, 0, 0),
+        5.0,
+        14_000,
+        &mut pt,
+        &mut ack,
+        &mut rly,
+    );
+    assert_eq!(
+        r_c.event,
+        RxEvent::Dropped(DropReason::KeyStoreRejected),
+        "V1: ObservedStoreFull must drop with KeyStoreRejected"
+    );
+    assert_eq!(
+        small.security_counters().table_full_drops,
+        tf_before + 1,
+        "V1: ObservedStoreFull must increment table_full_drops"
+    );
+}
+
+/// V4 coverage closure: a forged/corrupted `ACK_RECEIPT` from an active DM session peer MUST
+/// drop with `DropReason::AuthFailed`, increment `security_counters.auth_failures`, leave the
+/// pending reliable DM uncancelled, leave `NextHopTable` unpoisoned, and NOT consume the replay
+/// window (so the genuine ACK with the same `(epoch, seq)` still succeeds immediately afterward).
+#[test]
+fn v4_forged_ack_from_session_peer_rejected_without_clearing_dm_or_learning_route() {
+    let alice_id = make_id("v4-alice");
+    let bob_id = make_id("v4-bob");
+    let mut alice = mk_node("v4-alice", NodeRole::Client);
+    let mut bob = mk_node("v4-bob", NodeRole::Client);
+    let mut relay = mk_node("v4-relay", NodeRole::RouterBackbone);
+
+    // Establish `relay` as a graduated 1-hop LoRa neighbor on Alice so KA-36 would accept it.
+    let mut rbuf = [0u8; LORA_MAX_FRAME_LEN];
+    let rb1 = relay.send_beacon(&[], 0, false, &mut rbuf).unwrap();
+    let _ = rx(&mut alice, &rbuf[..rb1], 1_000);
+    let rb2 = relay.send_beacon(&[], 0, false, &mut rbuf).unwrap();
+    let _ = rx(&mut alice, &rbuf[..rb2], 610_000);
+    assert!(alice
+        .neighbor_table()
+        .is_established(relay.identity().node_id()));
+
+    // Establish a Noise_IK DM session between Alice and Bob.
+    pin(&mut alice, &bob_id);
+    pin(&mut bob, &alice_id);
+    let (sa, sb) = handshake(&alice_id, &bob_id, "v4-ack");
+    alice.install_dm_session(*bob_id.node_id(), sa).unwrap();
+    bob.install_dm_session(*alice_id.node_id(), sb).unwrap();
+
+    // Alice sends a reliable (`want_ack = true`) DM to Bob; Bob produces a genuine ACK_RECEIPT.
+    let mut dm_buf = [0u8; LORA_MAX_FRAME_LEN];
+    let dm_len = alice
+        .send_dm_directed(
+            *bob_id.node_id(),
+            &text_cbor("v4-reliable-dm"),
+            3,
+            true,
+            false,
+            None,
+            630_000,
+            false,
+            &mut dm_buf,
+        )
+        .unwrap();
+    assert_eq!(alice.pending_reliable_dm_count(), 1);
+
+    // Deliver DM to Bob via `relay` (1 hop taken -> Bob emits ACK with `hop_start = 1`).
+    dm_buf[0] = dm_buf[0].saturating_sub(1);
+    let bob_rep = rx(&mut bob, &dm_buf[..dm_len], 631_000);
+    assert!(matches!(bob_rep.event, RxEvent::DmDelivered { .. }));
+    assert_ne!(bob_rep.ack.len(), 0);
+
+    // Stamp `relay` as the hop-1 relay (`hop_limit` decremented from `hop_start`, `relay_id = relay`).
+    let mut valid_ack = bob_rep.ack.clone();
+    let relay_h = kestrel_core::wire::node_handle(relay.identity().node_id());
+    valid_ack[0] = valid_ack[0].saturating_sub(1);
+    valid_ack[4..6].copy_from_slice(&relay_h.to_le_bytes());
+
+    // Forge an ACK by flipping 1 byte of the Poly1305 tag while keeping header & `(epoch, seq)` valid.
+    let mut forged_ack = valid_ack.clone();
+    let last = forged_ack.len() - 1;
+    forged_ack[last] ^= 0x5A;
+
+    let af_before = alice.security_counters().auth_failures;
+    let rep_forged = rx(&mut alice, &forged_ack, 632_000);
+    assert_eq!(
+        rep_forged.event,
+        RxEvent::Dropped(DropReason::AuthFailed),
+        "V4: forged ACK from session peer must drop with AuthFailed"
+    );
+    assert_eq!(
+        alice.security_counters().auth_failures,
+        af_before + 1,
+        "V4: forged ACK must increment auth_failures"
+    );
+    assert_eq!(
+        alice.pending_reliable_dm_count(),
+        1,
+        "V4: forged ACK must NOT clear pending reliable DM"
+    );
+    assert_eq!(
+        alice.next_hop_for(*bob_id.node_id(), 632_500),
+        None,
+        "V4: forged ACK must NOT poison NextHopTable"
+    );
+
+    // Genuine ACK with the exact same `(epoch, seq)` MUST still verify, clear DM, and learn `relay`!
+    let rep_ok = rx(&mut alice, &valid_ack, 633_000);
+    assert!(
+        matches!(rep_ok.event, RxEvent::AckVerified(_)),
+        "V4: forged ACK must not burn replay window for genuine ACK, got {:?}",
+        rep_ok.event
+    );
+    assert_eq!(alice.pending_reliable_dm_count(), 0);
+    assert_eq!(
+        alice.next_hop_for(*bob_id.node_id(), 633_500),
+        Some(relay_h)
+    );
+}
