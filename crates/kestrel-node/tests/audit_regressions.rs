@@ -2590,8 +2590,8 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
     // fresh Leaf-only 1-hop neighbor.
     let mut buf = [0u8; LORA_MAX_FRAME_LEN];
     graduate_neighbor(&mut bob, &mut r1, 1_000, T0 + 1_000);
-    graduate_neighbor(&mut bob, &mut r2, 1_000, T0 + 1_000);
-    graduate_neighbor(&mut bob, &mut alice, 1_000, T0 + 1_000);
+    graduate_neighbor(&mut bob, &mut r2, 2_500, T0 + 1_000);
+    graduate_neighbor(&mut bob, &mut alice, 2_600, T0 + 1_000);
     let own_col_tag = (0u32..500_000)
         .find_map(|i| {
             let tag = format!("zw-owncol-{i}");
@@ -2604,15 +2604,15 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
         })
         .expect("must find distinct node sharing bob_handle to unmask Guard C");
     let mut r_own_col = mk_node(&own_col_tag, NodeRole::RouterBackbone);
-    graduate_neighbor(&mut bob, &mut r_own_col, 1_000, T0 + 1_000);
+    graduate_neighbor(&mut bob, &mut r_own_col, 4_000, T0 + 1_000);
     let b_leaf_id = r_leaf.send_beacon(&[], 1, false, &mut buf).unwrap();
     assert!(matches!(
-        rx(&mut bob, &buf[..b_leaf_id], 1_000).event,
+        rx(&mut bob, &buf[..b_leaf_id], 5_500).event,
         RxEvent::BeaconAccepted { .. }
     ));
     let lp_leaf = r_leaf.send_link_probe(&mut buf).unwrap();
     assert!(matches!(
-        rx(&mut bob, &buf[..lp_leaf], 1_100).event,
+        rx(&mut bob, &buf[..lp_leaf], 5_600).event,
         RxEvent::LinkProbeAccepted {
             peer_role_byte: 0,
             ..
@@ -5567,24 +5567,19 @@ fn d31_t01_ka25_flood_with_worst_phase_loss_and_lapsed_recovery() {
         .map(|i| make_id(&format!("d31-t01-lapsed-{i}")))
         .collect();
 
-    // Establish all 10 real neighbors before the flood begins: t = 1_000 ms and t = 610_000 ms.
+    // Establish all 10 real neighbors before the flood begins: space brand-new arrivals >= 1_500 ms
+    // across KA-25 sub-windows, then graduate >= 570 s later.
     let mut real_seqs = [0u32; 6];
     let mut lapsed_seqs = [0u32; 4];
     for (idx, nid) in real_nbrs.iter().enumerate() {
         real_seqs[idx] += 1;
         let b1 = make_signed_beacon(nid, 1, real_seqs[idx], 0, 0);
-        let _ = rx(&mut victim, &b1, 1_000 + (idx as u64) * 50);
+        let _ = rx(&mut victim, &b1, 1_000 + (idx as u64) * 1_500);
     }
     for (idx, nid) in lapsed_nbrs.iter().enumerate() {
         lapsed_seqs[idx] += 1;
         let b1 = make_signed_beacon(nid, 1, lapsed_seqs[idx], 0, 0);
-        let _ = rx(&mut victim, &b1, 1_500 + (idx as u64) * 50);
-    }
-    // Wait past KA-25 10s window if needed (10 peers > 8/10s, so send the last 2 at +11_000 ms).
-    for (idx, nid) in lapsed_nbrs.iter().enumerate().skip(2) {
-        lapsed_seqs[idx] += 1;
-        let b1 = make_signed_beacon(nid, 1, lapsed_seqs[idx], 0, 0);
-        let _ = rx(&mut victim, &b1, 12_000 + (idx as u64) * 50);
+        let _ = rx(&mut victim, &b1, 21_000 + (idx as u64) * 1_500);
     }
 
     for (idx, nid) in real_nbrs.iter().enumerate() {
@@ -5595,7 +5590,7 @@ fn d31_t01_ka25_flood_with_worst_phase_loss_and_lapsed_recovery() {
     for (idx, nid) in lapsed_nbrs.iter().enumerate() {
         lapsed_seqs[idx] += 1;
         let b2 = make_signed_beacon(nid, 1, lapsed_seqs[idx], 0, 0);
-        let _ = rx(&mut victim, &b2, 615_000 + (idx as u64) * 50);
+        let _ = rx(&mut victim, &b2, 620_000 + (idx as u64) * 50);
     }
     assert_eq!(victim.established_lora_neighbor_count(700_000), 10);
 
@@ -6254,7 +6249,7 @@ fn d31_t09_keyed_reservoir_under_flood_and_not_oldest_first() {
         let _ = rx(
             &mut node,
             &make_signed_beacon(h, 1, 1, 0, 0),
-            2_100_000 + (i as u64) * 50,
+            2_100_000 + (i as u64) * 1_250,
         );
     }
     for (i, h) in honest.iter().enumerate() {
@@ -6769,20 +6764,20 @@ fn d31_m1_ka25_bypass_blocked_when_keystore_and_replay_protected() {
         assert!(matches!(rep.event, RxEvent::BeaconAccepted { .. }));
     }
 
-    // Send 40 distinct unprotected stranger hop-0 beacons inside a single 10 s KA-25 window.
+    // Send 40 distinct unprotected stranger hop-0 beacons inside a single 10 s KA-25 window:
+    // pace the first 8 across the 8 sub-windows (1_250 ms apart) to reach the exact 8/10s cap,
+    // then burst the remaining 32 inside the same window [20_000, 30_000).
     let rl_before = victim.security_counters().rate_limit_drops;
     let mut admitted = 0usize;
     for i in 0..40u32 {
         let sid = make_id(&format!("d31-m1-stranger-{i}"));
         let b = make_signed_beacon(&sid, 1, 1, 0, 0);
-        let _ = victim.on_rx_frame(
-            &b,
-            6.0,
-            20_000 + u64::from(i) * 50,
-            &mut pt,
-            &mut ack,
-            &mut rly,
-        );
+        let now_ms = if i < 8 {
+            20_000 + u64::from(i) * 1_250
+        } else {
+            29_000 + u64::from(i - 8) * 10
+        };
+        let _ = victim.on_rx_frame(&b, 6.0, now_ms, &mut pt, &mut ack, &mut rly);
         if victim.neighbor_table().contains(sid.node_id()) {
             admitted += 1;
         }
@@ -7147,15 +7142,16 @@ fn d31_r1_keystore_evicted_probationary_graduates_through_saturated_ka25() {
         assert!(node.keystore().get(pid.node_id()).is_none());
     }
 
-    // 3. Advance >= 570 s past the last admission, then SATURATE the 10 s KA-25 window with 8
-    //    brand-new strangers BEFORE the 24 probationary peers send their graduating beacons!
-    t += 600_000;
+    // 3. Advance >= 570 s past the last admission to a fresh 10 s window boundary, then SATURATE
+    //    the 10 s KA-25 window with 8 brand-new strangers (paced 1_250 ms across the 8 sub-windows)
+    //    BEFORE the 24 probationary peers send their graduating beacons inside the SAME window!
+    t = ((t + 600_000) / 10_000 + 1) * 10_000;
     for i in 0..8u32 {
         let sid = make_id(&format!("d31-r1-burst-{i}"));
         let rep = rx(
             &mut node,
             &make_signed_beacon(&sid, 1, 1, 0, 0),
-            t + u64::from(i) * 10,
+            t + u64::from(i) * 1_250,
         );
         assert!(matches!(rep.event, RxEvent::BeaconAccepted { .. }));
     }
@@ -7169,7 +7165,7 @@ fn d31_r1_keystore_evicted_probationary_graduates_through_saturated_ka25() {
         let rep = rx(
             &mut node,
             &make_signed_beacon(pid, 1, 2, 0, 0),
-            t + 200 + (i as u64) * 20,
+            t + 9_000 + (i as u64) * 20,
         );
         if matches!(rep.event, RxEvent::BeaconAccepted { .. }) {
             ks_accepted += 1;
@@ -7224,16 +7220,18 @@ fn d31_r3_lapsed_established_entries_do_not_bypass_ka25() {
         assert!(!node.neighbor_table().is_live_established(sid.node_id(), t));
     }
 
-    // Fresh KA-25 window: burst all 12 lapsed ESTABLISHED Sybils within 0.6 s -> <= 8 accepted!
-    t += 15_000;
+    // Fresh KA-25 window: send all 12 lapsed ESTABLISHED Sybils within ONE 10 s window (8 paced
+    // across the 8 sub-windows + 4 more inside the same window) -> exact 8 accepted & 4 dropped!
+    t = (t / 10_000 + 2) * 10_000;
     let rl_before = node.security_counters().rate_limit_drops;
     let mut accepted = 0usize;
     for (i, sid) in sybils.iter().enumerate() {
-        let rep = rx(
-            &mut node,
-            &make_signed_beacon(sid, 1, 3, 0, 0),
-            t + (i as u64) * 50,
-        );
+        let now_ms = if i < 8 {
+            t + (i as u64) * 1_250
+        } else {
+            t + 9_000 + ((i - 8) as u64) * 50
+        };
+        let rep = rx(&mut node, &make_signed_beacon(sid, 1, 3, 0, 0), now_ms);
         if matches!(rep.event, RxEvent::BeaconAccepted { .. }) {
             accepted += 1;
         }
@@ -7251,7 +7249,7 @@ fn d31_r3_lapsed_established_entries_do_not_bypass_ka25() {
         .iter()
         .filter(|sid| {
             node.neighbor_table()
-                .is_live_established(sid.node_id(), t + 1_000)
+                .is_live_established(sid.node_id(), t + 9_500)
         })
         .count();
     assert_eq!(

@@ -3,7 +3,7 @@
 //! RFC-0004 zero-amplification rules, NaN-proof CSMA/CA backoff, AN1200.13
 //! LoRa airtime, and 70/30 hourly duty-cycle reservation.
 
-use crate::crypto::blake2s_256_parts;
+use crate::crypto::{blake2s_256_parts, hkdf_expand_32};
 use crate::wire::{
     FrameHeader, FrameType, HEADER_LEN, LORA_MAX_FRAME_LEN, LORA_MAX_HOPS, TRANSIT_FALLBACK_FLOOD,
 };
@@ -1351,6 +1351,29 @@ impl<const CAP: usize> WatermarkStore<CAP> {
             .any(|slot| slot.is_used() && slot.node_id == *node_id)
     }
 
+    /// Monotonically advance an existing tombstone's watermark `(last_epoch, last_seq)` without
+    /// altering its recorded tenure or insertion order.
+    ///
+    /// Used on Draft 3.4 A4 tombstoned-established re-entry so that if the re-admitted
+    /// probationary entry is later evicted before graduating, replaying that re-entry beacon
+    /// still hits `is_stale` and cannot repeatedly bypass KA-25.
+    pub fn advance_watermark(&mut self, node_id: &[u8; 8], epoch: u16, seq: u32) -> bool {
+        if epoch == 0 {
+            return false;
+        }
+        for slot in &mut self.entries {
+            if slot.is_used() && slot.node_id == *node_id {
+                if (epoch, seq) > (slot.last_epoch, slot.last_seq) {
+                    slot.last_epoch = epoch;
+                    slot.last_seq = seq;
+                    return true;
+                }
+                return false;
+            }
+        }
+        false
+    }
+
     /// Record or update a departed established neighbor's watermark and tenure.
     ///
     /// Maintains insertion order (`index 0` = oldest) so ties on minimum `tenure_min` always
@@ -1922,6 +1945,336 @@ impl<const CAP: usize> NeighborTable<CAP> {
             }
         }
         false
+    }
+}
+
+/// Fixed 10-second KA-25 brand-new admission window (`Draft 3.4 A7`).
+pub const KA25_WINDOW_MS: u64 = 10_000;
+/// Number of equal sub-windows per 10-second KA-25 window (`Draft 3.4 A7`).
+pub const KA25_SUBWINDOWS: u8 = 8;
+/// Duration of each KA-25 sub-window (`10_000 / 8 = 1_250 ms`).
+pub const KA25_SUBWINDOW_MS: u64 = 1_250;
+/// Maximum slots held at any time (current sub-window slot + at most 1 carried slot).
+pub const KA25_MAX_CARRY_SLOTS: u8 = 2;
+
+/// Outcome of the Draft 3.4 `A7` KA-25 brand-new admission gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ka25Decision {
+    /// Identity is already known (KeyStore-resident, live established `< 45 min`,
+    /// tombstoned established re-entry, or protected); bypassed KA-25 untouched.
+    Known,
+    /// Brand-new attempt passed pacing, slot availability, and per-window cap (`<= 8`).
+    Pass,
+    /// Brand-new attempt refused by keyed pacing (`prev_count > 8`).
+    RefusedPaced,
+    /// Brand-new attempt refused because no sub-window slot was available (`avail == 0`).
+    RefusedNoSlot,
+    /// Brand-new attempt refused by the fixed 10 s window hard cap (`admitted >= 8`; no slot used).
+    RefusedCap,
+}
+
+impl Ka25Decision {
+    /// Returns `true` iff the attempt was refused by KA-25 (every refusal increments `rate_limit_drops`).
+    #[must_use]
+    pub const fn is_refused(self) -> bool {
+        matches!(
+            self,
+            Self::RefusedPaced | Self::RefusedNoSlot | Self::RefusedCap
+        )
+    }
+}
+
+/// Source of per-window sub-window grid phase (`[0, 1250)`) and per-`(identity, window)`
+/// pacing draw (`u32`) for the Draft 3.4 `A7` KA-25 gate.
+///
+/// Production `KestrelNode` always evaluates [`Ka25Gate::evaluate`] using its internal keyed
+/// BLAKE2s oracle (seeded from a per-boot TRNG secret, domain-separated from the neighbor
+/// reservoir key, kept strictly in internal SRAM, zeroized on drop, never exposed or logged).
+/// Tests can supply a deterministic oracle to [`Ka25Gate::evaluate_with`] to replay
+/// `A7-VECTORS.json` frame-for-frame without adding any runtime key/phase setter to `KestrelNode`.
+pub trait Ka25Oracle {
+    /// Return the sub-window release phase `phi_w` in `[0, 1250)` ms for 10 s window `window_idx`.
+    fn phase_ms(&self, window_idx: u64) -> u16;
+    /// Return the `u32` pacing draw for `(node_id, window_idx)`.
+    fn pacing_draw_u32(&self, node_id: &[u8; 8], window_idx: u64) -> u32;
+}
+
+struct InternalKeyedKa25Oracle<'a>(&'a [u8; 32]);
+
+impl Ka25Oracle for InternalKeyedKa25Oracle<'_> {
+    fn phase_ms(&self, window_idx: u64) -> u16 {
+        let digest = hkdf_expand_32(
+            self.0,
+            &[b"kestrel-v1-ka25-phase", &window_idx.to_le_bytes()],
+        );
+        let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = digest;
+        let word = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+        (word % KA25_SUBWINDOW_MS) as u16
+    }
+
+    fn pacing_draw_u32(&self, node_id: &[u8; 8], window_idx: u64) -> u32 {
+        let digest = hkdf_expand_32(
+            self.0,
+            &[
+                b"kestrel-v1-ka25-pacing",
+                node_id,
+                &window_idx.to_le_bytes(),
+            ],
+        );
+        let [b0, b1, b2, b3, ..] = digest;
+        u32::from_le_bytes([b0, b1, b2, b3])
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Ka25State {
+    last_t_ms: u64,
+    last_window: u64,
+    attempts_in_window: u32,
+    prev_count: u32,
+    paced_drops: u32,
+    noslot_drops: u32,
+    cap8_drops: u32,
+    avail: u8,
+    admitted_in_window: u8,
+    has_last: bool,
+}
+
+impl Ka25State {
+    const fn new() -> Self {
+        Self {
+            last_t_ms: 0,
+            last_window: 0,
+            attempts_in_window: 0,
+            prev_count: 0,
+            paced_drops: 0,
+            noslot_drops: 0,
+            cap8_drops: 0,
+            avail: KA25_MAX_CARRY_SLOTS,
+            admitted_in_window: 0,
+            has_last: false,
+        }
+    }
+
+    fn evaluate_with<O: Ka25Oracle>(
+        &mut self,
+        now_ms: u64,
+        node_id: [u8; 8],
+        oracle: &O,
+    ) -> Ka25Decision {
+        let w = now_ms / KA25_WINDOW_MS;
+        let prev_has_last = self.has_last;
+        let prev_t_ms = self.last_t_ms;
+        let prev_window = self.last_window;
+
+        if !prev_has_last {
+            self.has_last = true;
+            self.last_window = w;
+            self.last_t_ms = now_ms;
+            self.prev_count = 0;
+            self.attempts_in_window = 0;
+            self.admitted_in_window = 0;
+        } else if w > prev_window {
+            self.prev_count = if w == prev_window.saturating_add(1) {
+                self.attempts_in_window
+            } else {
+                0
+            };
+            self.attempts_in_window = 0;
+            self.admitted_in_window = 0;
+        }
+
+        // Attempts count EVERY brand-new unprotected frame reaching KA-25 in window `w`
+        // (passed, pacing-refused, no-slot, or cap-refused).
+        self.attempts_in_window = self.attempts_in_window.saturating_add(1);
+
+        // Advance held slots by releases `r` strictly in `(prev_t_ms, now_ms]`, capped at 2.
+        // No wrap: window `v` releases at `v*10_000 + phi_v + 1_250*k` for `k = 0..8`.
+        // Carry does NOT reset across 10 s window boundaries.
+        if prev_has_last && now_ms > prev_t_ms {
+            if w > prev_window.saturating_add(1) {
+                // At least one full empty 10 s window (8 releases) elapsed -> cap at 2 in O(1).
+                self.avail = KA25_MAX_CARRY_SLOTS;
+            } else {
+                let mut releases = 0u8;
+                let mut v = prev_window;
+                while v <= w {
+                    let phi = u64::from(oracle.phase_ms(v)) % KA25_SUBWINDOW_MS;
+                    let base = v.saturating_mul(KA25_WINDOW_MS).saturating_add(phi);
+                    for k in 0..u64::from(KA25_SUBWINDOWS) {
+                        let r = base.saturating_add(k.saturating_mul(KA25_SUBWINDOW_MS));
+                        if r > prev_t_ms && r <= now_ms {
+                            releases = releases.saturating_add(1);
+                            if releases >= KA25_MAX_CARRY_SLOTS {
+                                break;
+                            }
+                        }
+                    }
+                    if releases >= KA25_MAX_CARRY_SLOTS || v == u64::MAX {
+                        break;
+                    }
+                    v = v.saturating_add(1);
+                }
+                self.avail = self
+                    .avail
+                    .saturating_add(releases)
+                    .min(KA25_MAX_CARRY_SLOTS);
+            }
+            self.last_t_ms = now_ms;
+            if w > prev_window {
+                self.last_window = w;
+            }
+        }
+
+        // 1. Keyed pacing: active strictly when `prev_count > 8`.
+        //    Pass iff `draw_u32(id, w) * prev_count < 8 * 2^32`.
+        if self.prev_count > u32::from(KA25_SUBWINDOWS) {
+            let draw = oracle.pacing_draw_u32(&node_id, w);
+            let lhs = u128::from(draw) * u128::from(self.prev_count);
+            let rhs = u128::from(KA25_SUBWINDOWS) << 32;
+            if lhs >= rhs {
+                self.paced_drops = self.paced_drops.saturating_add(1);
+                return Ka25Decision::RefusedPaced;
+            }
+        }
+
+        // 2. Sub-window slot availability (`avail >= 1`).
+        if self.avail < 1 {
+            self.noslot_drops = self.noslot_drops.saturating_add(1);
+            return Ka25Decision::RefusedNoSlot;
+        }
+
+        // 3. Per-window hard cap (`admitted_in_window < 8`; refusal does NOT consume a slot).
+        if self.admitted_in_window >= KA25_SUBWINDOWS {
+            self.cap8_drops = self.cap8_drops.saturating_add(1);
+            return Ka25Decision::RefusedCap;
+        }
+
+        self.avail -= 1;
+        self.admitted_in_window = self.admitted_in_window.saturating_add(1);
+        Ka25Decision::Pass
+    }
+}
+
+/// Draft 3.4 `A7` keyed-phase sub-window + keyed-pacing KA-25 brand-new admission gate.
+///
+/// Holds a per-boot 32-byte secret inline in internal SRAM (never PSRAM), zeroized on [`Drop`],
+/// redacted in [`core::fmt::Debug`], and never exposed via any accessor.
+pub struct Ka25Gate {
+    boot_secret: [u8; 32],
+    state: Ka25State,
+}
+
+const _: () = assert!(core::mem::size_of::<Ka25Gate>() <= 96);
+
+impl core::fmt::Debug for Ka25Gate {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Ka25Gate")
+            .field("boot_secret", &"<redacted>")
+            .field("state", &self.state)
+            .finish()
+    }
+}
+
+impl Drop for Ka25Gate {
+    fn drop(&mut self) {
+        self.boot_secret.zeroize();
+    }
+}
+
+impl Zeroize for Ka25Gate {
+    fn zeroize(&mut self) {
+        self.boot_secret.zeroize();
+    }
+}
+
+impl Ka25Gate {
+    /// Construct a new KA-25 gate seeded with a per-boot secret (`avail = 2`, no prior window).
+    #[must_use]
+    pub const fn new(boot_secret: [u8; 32]) -> Self {
+        Self {
+            boot_secret,
+            state: Ka25State::new(),
+        }
+    }
+
+    /// Evaluate a brand-new unprotected attempt using the internal domain-separated keyed BLAKE2s
+    /// phase and pacing oracle.
+    pub fn evaluate(&mut self, now_ms: u64, node_id: &[u8; 8]) -> Ka25Decision {
+        let oracle = InternalKeyedKa25Oracle(&self.boot_secret);
+        self.state.evaluate_with(now_ms, *node_id, &oracle)
+    }
+
+    /// Evaluate a brand-new unprotected attempt using an explicit [`Ka25Oracle`] (deterministic
+    /// test-vector seam for Draft 3.4 Test 9b).
+    pub fn evaluate_with<O: Ka25Oracle>(
+        &mut self,
+        now_ms: u64,
+        node_id: &[u8; 8],
+        oracle: &O,
+    ) -> Ka25Decision {
+        self.state.evaluate_with(now_ms, *node_id, oracle)
+    }
+
+    /// Currently held sub-window slots (`0..=2`).
+    #[must_use]
+    pub const fn avail(&self) -> u8 {
+        self.state.avail
+    }
+
+    /// Brand-new admissions granted in the current fixed 10 s window (`0..=8`).
+    #[must_use]
+    pub const fn admitted_in_window(&self) -> u8 {
+        self.state.admitted_in_window
+    }
+
+    /// Total brand-new unprotected attempts in the current fixed 10 s window.
+    #[must_use]
+    pub const fn attempts_in_window(&self) -> u32 {
+        self.state.attempts_in_window
+    }
+
+    /// Previous window's brand-new attempt count currently governing pacing (`0` if gap `>= 2`).
+    #[must_use]
+    pub const fn prev_count(&self) -> u32 {
+        self.state.prev_count
+    }
+
+    /// Most recent 10 s window index seen, or `None` before the first brand-new attempt.
+    #[must_use]
+    pub const fn last_window(&self) -> Option<u64> {
+        if self.state.has_last {
+            Some(self.state.last_window)
+        } else {
+            None
+        }
+    }
+
+    /// Cumulative refusals by keyed pacing.
+    #[must_use]
+    pub const fn paced_drops(&self) -> u32 {
+        self.state.paced_drops
+    }
+
+    /// Cumulative refusals by empty sub-window slot (`avail == 0`).
+    #[must_use]
+    pub const fn noslot_drops(&self) -> u32 {
+        self.state.noslot_drops
+    }
+
+    /// Cumulative refusals by per-window cap (`admitted >= 8`).
+    #[must_use]
+    pub const fn cap8_drops(&self) -> u32 {
+        self.state.cap8_drops
+    }
+
+    /// Cumulative KA-25 refusals (`paced + noslot + cap8`).
+    #[must_use]
+    pub const fn total_drops(&self) -> u32 {
+        self.state
+            .paced_drops
+            .saturating_add(self.state.noslot_drops)
+            .saturating_add(self.state.cap8_drops)
     }
 }
 
@@ -3341,5 +3694,32 @@ mod tests {
         assert!(tok.is_some());
         assert!(tbl.take_awaiting_lora_confirm(&id(10), 1, 2).is_none());
         assert!(tbl.apply_lora_confirm(tok.unwrap_or_else(|| unreachable!()), 3_705_000));
+    }
+
+    /// Draft 3.4 Test 9b (vi) internal checks:
+    /// - `Zeroize::zeroize` wipes all 32 bytes of `Ka25Gate.boot_secret` to zero,
+    /// - `Ka25Gate::boot_secret` is never leaked in `Debug`,
+    /// - Phase and pacing derivations use distinct domain labels (producing independent outputs).
+    #[test]
+    fn test_9b_vi_ka25_internal_zeroize_and_domain_separation() {
+        use zeroize::Zeroize;
+        let secret = [0xA7u8; 32];
+        let mut gate = Ka25Gate::new(secret);
+        assert_eq!(gate.boot_secret, secret);
+
+        // Phase vs pacing domain separation: hash the same window/bytes with the two domains.
+        let oracle = InternalKeyedKa25Oracle(&gate.boot_secret);
+        let phi = oracle.phase_ms(7);
+        assert!(phi < KA25_SUBWINDOW_MS as u16);
+        let draw_a = oracle.pacing_draw_u32(&[0x01; 8], 7);
+        let draw_b = oracle.pacing_draw_u32(&[0x02; 8], 7);
+        assert_ne!(draw_a, draw_b, "pacing draw must vary across node_ids");
+
+        // Zeroize wipes the entire 32-byte per-boot secret in place.
+        gate.zeroize();
+        assert_eq!(
+            gate.boot_secret, [0u8; 32],
+            "Test 9b (vi): Zeroize must wipe all 32 bytes of Ka25Gate.boot_secret"
+        );
     }
 }

@@ -439,10 +439,11 @@ fn pr2_node_run(rapid_gap_ms: u64) {
     let hs: Vec<NodeIdentity> = (0..128u32)
         .map(|i| make_id(&format!("pr2n-h-{i}")))
         .collect();
-    // Phase 1: 128 honest admitted 8 per 11 s; each beacons every 600 s for ~2 h (13 sightings).
+    // Phase 1: 128 honest admitted spaced 1_500 ms apart across KA-25 sub-windows; each beacons
+    // every 600 s for ~2 h (13 sightings).
     let mut ev: Vec<(u64, u32, u32)> = Vec::new(); // (t_ms, idx, seq)
     for i in 0..128u32 {
-        let t1 = 10_000 + u64::from(i / 8) * 11_000 + u64::from(i % 8) * 200;
+        let t1 = 10_000 + u64::from(i) * 1_500;
         for k in 0..13u32 {
             ev.push((t1 + u64::from(k) * 600_000, i, 1 + k));
         }
@@ -462,7 +463,7 @@ fn pr2_node_run(rapid_gap_ms: u64) {
     let ea = rx(&mut node, &bcn(&a, 1, 1, 0, 0), p2);
     for j in 0..127u32 {
         let f = make_id(&format!("pr2n-f-{j}"));
-        let t = p2 + 11_000 + u64::from(j / 8) * 11_000 + u64::from(j % 8) * 200;
+        let t = p2 + 11_000 + u64::from(j) * 1_500;
         let _ = rx(&mut node, &bcn(&f, 1, 1, 0, 0), t);
     }
     let h_tomb_full = hs
@@ -487,7 +488,7 @@ fn pr2_node_run(rapid_gap_ms: u64) {
     let p3 = t + NEIGHBOR_FRESH_MS + 60_000;
     for j in 0..128u32 {
         let g = make_id(&format!("pr2n-g-{j}"));
-        let tt = p3 + u64::from(j / 8) * 11_000 + u64::from(j % 8) * 200;
+        let tt = p3 + u64::from(j) * 1_500;
         let _ = rx(&mut node, &bcn(&g, 1, 1, 0, 0), tt);
     }
     let a_in_table = node.neighbor_table().contains(a.node_id());

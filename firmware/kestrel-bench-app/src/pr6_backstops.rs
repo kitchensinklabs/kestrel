@@ -1347,6 +1347,9 @@ fn pr6_m6_reliable_lossy_replies_and_six_insiders_preserve_own_recovery_and_owne
     let mut insiders: Vec<(A, Rc<Sh>)> = (0u8..6).map(|i| boot_seed([0xE2 + i; 32])).collect();
     exchange_beacons(&mut victim, &sv, &mut sender, &ss);
     for (ins, si) in &mut insiders {
+        let next_t = sv.now.get().max(si.now.get()) + 1_500;
+        sv.now.set(next_t);
+        si.now.set(next_t);
         exchange_beacons(&mut victim, &sv, ins, si);
     }
 
@@ -3868,7 +3871,9 @@ fn pr6_m9c_two_group_recovery_and_steering_bounds() {
                 (3700, 0, 3),
                 (7212, 0, 3)
             ],
-            3_412,
+            // EU 1% sliding-hour peer cap is 3,600 ms with `spent <= cap` on `want_ack = true`,
+            // allowing at most 5 copies (4,265 ms) when the 3590 reply ACKs before 3602.
+            4_265,
         ),
         (
             "spam-2g",

@@ -98,26 +98,22 @@ fn skeptic20_hop0_lora_stale_beacon_must_not_consume_ble_first_beacon_mark() {
     assert!(matches!(ble_rep.event, RxEvent::BeaconAccepted { .. }));
 
     // 2. Evict `sender` from the 32-slot AuthReplayTable while keeping it in KeyStore<64> and
-    //    keeping the 60 s BLE-first mark unexpired (start at t = 20.5 s in a fresh KA-25 window;
-    //    4 windows of 8 peers = 32 peers finish at t = 52.14 s, well within the 60 s mark TTL).
-    let mut now_ms = 20_500u64;
-    for win in 0..4u32 {
-        for slot in 0..8u32 {
-            let idx = win * 8 + slot;
-            let peer = mk_id(&format!("sk20-stale-churn-{idx}"));
-            let bn = peer.build_beacon(1, 1, &[], 0, false, &mut buf).unwrap();
-            let rep = rx(
-                &mut receiver,
-                &buf[..bn],
-                now_ms + u64::from(slot) * 20,
-                true,
-            );
-            assert!(
-                matches!(rep.event, RxEvent::BeaconAccepted { .. }),
-                "setup: churn peer {idx} accepted to flush AuthReplayTable"
-            );
-        }
-        now_ms += 10_500;
+    //    keeping the 60 s BLE-first mark unexpired (space 32 churn peers 1_300 ms apart starting at
+    //    t = 11.5 s so <= 8 arrive per 10 s KA-25 window and all 32 finish at t = 51.8 s, well
+    //    within the 60 s mark TTL).
+    for idx in 0..32u32 {
+        let peer = mk_id(&format!("sk20-stale-churn-{idx}"));
+        let bn = peer.build_beacon(1, 1, &[], 0, false, &mut buf).unwrap();
+        let rep = rx(
+            &mut receiver,
+            &buf[..bn],
+            11_500 + u64::from(idx) * 1_300,
+            true,
+        );
+        assert!(
+            matches!(rep.event, RxEvent::BeaconAccepted { .. }),
+            "setup: churn peer {idx} accepted to flush AuthReplayTable"
+        );
     }
     assert!(
         receiver

@@ -13,8 +13,8 @@ pub mod bridge;
 pub mod piconet;
 
 use kestrel_core::crypto::{
-    verify_beacon, verify_link_probe, CryptoError, KeyStore, KeyStoreError, NodeIdentity,
-    BLE_FIRST_RELAY_MARK_TTL_SECS,
+    hkdf_expand_32, verify_beacon, verify_link_probe, CryptoError, KeyStore, KeyStoreError,
+    NodeIdentity, BLE_FIRST_RELAY_MARK_TTL_SECS,
 };
 use kestrel_core::group::{
     GroupChannel, GroupMode, SenderKeyDist, SenderKeyReq, MAX_SENDER_KEY_DIST_CBOR_LEN,
@@ -24,10 +24,11 @@ use kestrel_core::noise::{DmSession, PendingDmSession, VerifiedAck, SKIPPED_KEY_
 use kestrel_core::replay::{ReplayVerdict, ReplayWindow};
 use kestrel_core::routing::{
     compute_ack_hop_budget, csma_rebroadcast_window, lora_airtime_ms, should_emit_error_or_ack,
-    DutyCycleTracker, HandshakeRateLimiter, NeighborOutcome, NeighborRole, NeighborTable,
-    NextHopTable, NodeRole, OpaqueRelayLimiter, RelaySeenRing, ReliableDmQueue, ReliableRetryTx,
-    SlotWindow, WatermarkStore, MAX_LOCAL_PENDING_DM, MAX_NEIGHBORS, MAX_WATERMARK_TOMBSTONES,
-    NEIGHBOR_FRESH_MS, NEIGHBOR_ROUTE_TTL_MS, ROUTE_TTL_MS,
+    DutyCycleTracker, HandshakeRateLimiter, Ka25Decision, Ka25Gate, NeighborOutcome, NeighborRole,
+    NeighborTable, NextHopTable, NodeRole, OpaqueRelayLimiter, RelaySeenRing, ReliableDmQueue,
+    ReliableRetryTx, SlotWindow, WatermarkStore, KA25_WINDOW_MS, MAX_LOCAL_PENDING_DM,
+    MAX_NEIGHBORS, MAX_WATERMARK_TOMBSTONES, NEIGHBOR_FRESH_MS, NEIGHBOR_ROUTE_TTL_MS,
+    ROUTE_TTL_MS,
 };
 use kestrel_core::wire::{
     node_handle, FrameHeader, FrameType, WireError, HEADER_LEN, LORA_MAX_FRAME_LEN,
@@ -61,9 +62,7 @@ const RECENT_UNPINNED_SESSION_PROTECT_MS: u64 = 10 * 60 * 1000;
 /// Grace window (2 min) protecting a calmly-paired session before its first DM from being evicted
 /// by a rapid burst of throwaway stranger handshakes (`KC-49`).
 const NEW_SESSION_GRACE_MS: u64 = 120_000;
-/// Rolling window for brand-new unpinned identity admission and first-seen beacon relay (`KA-25`).
-const NEW_PEER_ADMISSION_WINDOW_MS: u64 = 10_000;
-const MAX_NEW_UNPINNED_PEERS_PER_WINDOW: u8 = 8;
+/// Per-window cap on first-seen unpinned beacon relays (`KA-25`).
 const MAX_NEW_UNPINNED_BEACON_RELAYS_PER_WINDOW: u8 = 4;
 /// Stride interval for automatic dirty-flag replay persistence (`KA-22`, `KC-53`).
 const REPLAY_PERSIST_STRIDE: u32 = 128;
@@ -419,8 +418,7 @@ pub struct KestrelNode<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const 
     groups_dirty: bool,
     groups_advances_since_save: u32,
     keystore_dirty: bool,
-    new_peer_window_ms: u64,
-    new_peers_in_window: u8,
+    ka25_gate: Ka25Gate,
     new_peer_relays_in_window: u8,
     relay_ring: RelaySeenRing<128>,
     neighbors: NeighborTable<MAX_NEIGHBORS>,
@@ -448,6 +446,8 @@ pub struct KestrelNode<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const 
     ack_route_effect_calls: u32,
     #[cfg(test)]
     beacon_verify_calls: u32,
+    #[cfg(test)]
+    ka25_test_override: Option<(u16, u32)>,
 }
 
 impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
@@ -460,20 +460,34 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         epoch: u16,
         max_hourly_duty_permille: u32,
     ) -> Result<Self, NodeError> {
+        Self::new_with_boot_secret(identity, role, epoch, max_hourly_duty_permille, None)
+    }
+
+    /// Create a node with an explicit initial `epoch` (`>= 1`) and an optional per-boot 32-byte
+    /// hardware TRNG secret for Draft 3.4 `A7` keyed-phase / pacing and `NeighborTable` reservoir
+    /// sampling (mixed via domain-separated keyed BLAKE2s; never logged or exposed; zeroized on drop).
+    pub fn new_with_boot_secret(
+        identity: NodeIdentity,
+        role: NodeRole,
+        epoch: u16,
+        max_hourly_duty_permille: u32,
+        boot_trng_secret: Option<[u8; 32]>,
+    ) -> Result<Self, NodeError> {
         if epoch == 0 {
             return Err(NodeError::CounterExhausted);
         }
-        Ok(Self::new_clamped(
+        Ok(Self::new_clamped_with_boot_secret(
             identity,
             role,
             epoch,
             max_hourly_duty_permille,
+            boot_trng_secret,
         ))
     }
 
     /// Create a node with `epoch` clamped to `>= 1` using inline `const` table initializers so
     /// embedded targets write `KestrelNode` straight into the caller's static task pool without
-    /// materializing a `~36 KiB` stack temporary.
+    /// materializing a `~37 KiB` stack temporary.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     #[must_use]
@@ -483,9 +497,46 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         epoch: u16,
         max_hourly_duty_permille: u32,
     ) -> Self {
+        Self::new_clamped_with_boot_secret(identity, role, epoch, max_hourly_duty_permille, None)
+    }
+
+    /// Like [`Self::new_clamped`], mixing a per-boot 32-byte hardware TRNG secret into the
+    /// domain-separated `A7` KA-25 keyed-phase/pacing secret and `NeighborTable` reservoir key.
+    ///
+    /// Both derived secrets live strictly inline inside `KestrelNode` in internal SRAM (never
+    /// PSRAM), are zeroized on drop, and are never logged or exposed via any accessor.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    #[must_use]
+    pub fn new_clamped_with_boot_secret(
+        identity: NodeIdentity,
+        role: NodeRole,
+        epoch: u16,
+        max_hourly_duty_permille: u32,
+        mut boot_trng_secret: Option<[u8; 32]>,
+    ) -> Self {
         let clamped_epoch = if epoch == 0 { 1 } else { epoch };
-        let mut reservoir_key =
+        let mut id_res_key =
             identity.derive_boot_domain_key(b"kestrel-v1-neighbor-reservoir", clamped_epoch);
+        let mut id_ka25_key =
+            identity.derive_boot_domain_key(b"kestrel-v1-ka25-boot", clamped_epoch);
+        let (mut reservoir_key, mut ka25_secret) = if let Some(ref trng) = boot_trng_secret {
+            let ep_le = clamped_epoch.to_le_bytes();
+            let res = hkdf_expand_32(
+                trng,
+                &[b"kestrel-v1-neighbor-reservoir-trng", &ep_le, &id_res_key],
+            );
+            let ka25 = hkdf_expand_32(trng, &[b"kestrel-v1-ka25-trng", &ep_le, &id_ka25_key]);
+            (res, ka25)
+        } else {
+            (id_res_key, id_ka25_key)
+        };
+        if let Some(ref mut trng) = boot_trng_secret {
+            trng.zeroize();
+        }
+        id_res_key.zeroize();
+        id_ka25_key.zeroize();
+
         let mut node = Self {
             identity,
             role,
@@ -502,8 +553,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             groups_dirty: false,
             groups_advances_since_save: 0,
             keystore_dirty: false,
-            new_peer_window_ms: 0,
-            new_peers_in_window: 0,
+            ka25_gate: Ka25Gate::new(ka25_secret),
             new_peer_relays_in_window: 0,
             relay_ring: const { RelaySeenRing::new(600_000) },
             neighbors: const {
@@ -533,9 +583,12 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             ack_route_effect_calls: 0,
             #[cfg(test)]
             beacon_verify_calls: 0,
+            #[cfg(test)]
+            ka25_test_override: None,
         };
         node.neighbors.set_reservoir_key(reservoir_key);
         reservoir_key.zeroize();
+        ka25_secret.zeroize();
         node
     }
 }
@@ -579,6 +632,13 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
     #[must_use]
     pub const fn neighbor_tombstones(&self) -> &WatermarkStore<MAX_WATERMARK_TOMBSTONES> {
         &self.neighbor_tombstones
+    }
+
+    /// Read-only observability access to the `Draft 3.4 A7` KA-25 gate counters and slot state
+    /// (secret key is never exposed or logged).
+    #[must_use]
+    pub const fn ka25_gate(&self) -> &Ka25Gate {
+        &self.ka25_gate
     }
 
     /// Test-only counter of `verify_beacon` invocations (used to verify zero-verify equal-seq
@@ -3538,40 +3598,75 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                         neighbor_outcome = NeighborOutcome::IgnoredNonLora;
                                     }
 
-                                    // Draft 3.2 A4 / ADM-2: KA-25 treats only KeyStore-resident or
-                                    // live-established (`< 45 min`) neighbors as known.
+                                    // Draft 3.4 A4 / ADM-2 / A4 re-entry:
+                                    // KA-25 treats an identity as known iff it is:
+                                    //   - KeyStore-resident, OR
+                                    //   - live-established (`< 45 min`, snapshotted BEFORE the A4 refresh), OR
+                                    //   - a departed established 1-hop LoRa neighbor in `neighbor_tombstones`
+                                    //     returning on hop-0 LoRa with a strictly newer watermark, OR
+                                    //   - protected (pinned, active DM session, or allow-listed group member).
+                                    let is_tombstoned_reentry = is_hop0
+                                        && consumes_rf_duty_cycle
+                                        && !is_in_table
+                                        && self.neighbor_tombstones.contains(&hdr.src_id)
+                                        && !self.neighbor_tombstones.is_stale(
+                                            &hdr.src_id,
+                                            hdr.epoch,
+                                            hdr.seq,
+                                        );
                                     let is_brand_new = self.keystore.get(&hdr.src_id).is_none()
-                                        && !is_live_neighbor;
-                                    if is_brand_new
-                                        && !is_protected
-                                        && now_ms.saturating_sub(self.new_peer_window_ms)
-                                            >= NEW_PEER_ADMISSION_WINDOW_MS
-                                    {
-                                        self.new_peer_window_ms = now_ms;
-                                        self.new_peers_in_window = 0;
-                                        self.new_peer_relays_in_window = 0;
-                                    }
-                                    if is_brand_new
-                                        && !is_protected
-                                        && self.new_peers_in_window
-                                            >= MAX_NEW_UNPINNED_PEERS_PER_WINDOW
-                                    {
-                                        // KA-25: Bound brand-new unpinned Sybil identity admission rate.
+                                        && !is_live_neighbor
+                                        && !is_tombstoned_reentry;
+                                    // M1 (ADM-1) + Draft 3.4 A7: evaluate keyed-phase sub-windows
+                                    // + keyed pacing BEFORE/AT table admission so protected
+                                    // KeyStore/replay slots cannot bypass KA-25 and admit unbounded
+                                    // strangers into NeighborTable.
+                                    let ka25_charged = is_brand_new && !is_protected;
+                                    let ka25_decision = if ka25_charged {
+                                        let w = now_ms / KA25_WINDOW_MS;
+                                        if self.ka25_gate.last_window().is_none_or(|lw| w > lw) {
+                                            self.new_peer_relays_in_window = 0;
+                                        }
+                                        #[cfg(test)]
+                                        let dec = if let Some((phi, draw)) = self.ka25_test_override
+                                        {
+                                            struct FixedKa25Oracle(u16, u32);
+                                            impl kestrel_core::routing::Ka25Oracle for FixedKa25Oracle {
+                                                fn phase_ms(&self, _w: u64) -> u16 {
+                                                    self.0
+                                                }
+                                                fn pacing_draw_u32(
+                                                    &self,
+                                                    _id: &[u8; 8],
+                                                    _w: u64,
+                                                ) -> u32
+                                                {
+                                                    self.1
+                                                }
+                                            }
+                                            self.ka25_gate.evaluate_with(
+                                                now_ms,
+                                                &hdr.src_id,
+                                                &FixedKa25Oracle(phi, draw),
+                                            )
+                                        } else {
+                                            self.ka25_gate.evaluate(now_ms, &hdr.src_id)
+                                        };
+                                        #[cfg(not(test))]
+                                        let dec = self.ka25_gate.evaluate(now_ms, &hdr.src_id);
+                                        dec
+                                    } else {
+                                        Ka25Decision::Known
+                                    };
+                                    if ka25_decision.is_refused() {
+                                        // KA-25 / Draft 3.4 A7: Bound brand-new unpinned Sybil
+                                        // identity admission rate (pacing, empty slot, or cap 8).
                                         self.security_counters.rate_limit_drops = self
                                             .security_counters
                                             .rate_limit_drops
                                             .saturating_add(1);
                                         RxEvent::Dropped(DropReason::KeyStoreRejected)
                                     } else {
-                                        // M1 (ADM-1): charge KA-25 quota BEFORE/AT table admission
-                                        // so protected KeyStore/replay slots cannot bypass KA-25
-                                        // and admit unbounded strangers into NeighborTable.
-                                        let ka25_charged = is_brand_new && !is_protected;
-                                        if ka25_charged {
-                                            self.new_peers_in_window =
-                                                self.new_peers_in_window.saturating_add(1);
-                                        }
-
                                         // Draft 3.3 A1/A3/E2: admit non-resident hop-0 LoRa peers
                                         // AFTER passing identity verdicts and KA-25.
                                         if is_hop0 && consumes_rf_duty_cycle && !is_in_table {
@@ -3594,6 +3689,17 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                         )
                                                     },
                                                 );
+                                            if is_tombstoned_reentry {
+                                                // Ratchet the tombstone watermark AFTER admission
+                                                // so a replay of this exact beacon after
+                                                // probationary eviction + KeyStore/replay churn
+                                                // still hits `is_stale` and cannot bypass KA-25.
+                                                self.neighbor_tombstones.advance_watermark(
+                                                    &hdr.src_id,
+                                                    hdr.epoch,
+                                                    hdr.seq,
+                                                );
+                                            }
                                             self.security_counters.neighbor_refusals = self
                                                 .security_counters
                                                 .neighbor_refusals
@@ -5079,5 +5185,138 @@ mod tests {
             "R4: flag must still be armed for the genuine LoRa sibling copy"
         );
         assert_eq!(a.lora_neighbor_count(2_701_000), Some(1));
+    }
+
+    /// Draft 3.4 Test 9b (i): Deterministic US915 8-frame attacker burst at the start of a 10 s
+    /// window (`220 ms` apart) followed by a brand-new honest newcomer later in the SAME window:
+    /// - Pass case (`draw = 0`): newcomer passes KA-25 and is admitted to BOTH KeyStore and
+    ///   NeighborTable (`BeaconAccepted` + `AdmittedProbationary`).
+    /// - Companion fail case (`prev_count > 8` and `draw = u32::MAX`): newcomer is refused by
+    ///   keyed pacing (`KeyStoreRejected`), increments `rate_limit_drops` by 1, and consumes NO
+    ///   sub-window slot (`avail_slots` unchanged).
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::too_many_lines)]
+    fn test_9b_i_us915_burst_does_not_starve_later_newcomer_and_pacing_refusal_spares_slot() {
+        let mk_peer = |tag: u8| {
+            let mut s1 = [0x11u8; 32];
+            let mut s2 = [0x22u8; 32];
+            s1[0] = tag;
+            s2[0] = tag.wrapping_add(1);
+            let id = NodeIdentity::from_seeds(s1, s2).unwrap();
+            KestrelNode::<16, 8, 2>::new(id, NodeRole::Client, 1, 1_000).unwrap()
+        };
+
+        let mut victim = mk_peer(0x01);
+        // Pin deterministic phase phi = 500 ms and passing pacing draw = 0 via #[cfg(test)] seam.
+        victim.ka25_test_override = Some((500, 0));
+
+        let mut bbuf = [0u8; 255];
+        let mut pt = [0u8; 255];
+        let mut ack = [0u8; 255];
+        let mut rly = [0u8; 255];
+
+        // Window 1 [10_000, 20_000): attacker sends 8 brand-new Sybils 220 ms apart at the start
+        // of the window (10_000 .. 11_540 ms). Under A7 (phi = 500 ms), releases occur at
+        // 10_500, 11_750, 13_000, ... so the burst exhausts the 2 initial carry slots plus at most
+        // the 10_500 release (total 3 admissions), leaving the rest of the window open!
+        let mut burst_admitted = 0u8;
+        for i in 0..8u8 {
+            let mut syb = mk_peer(0x10 + i);
+            let n = syb.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+            let rep = victim.on_rx_frame(
+                &bbuf[..n],
+                6.0,
+                10_000 + u64::from(i) * 220,
+                &mut pt,
+                &mut ack,
+                &mut rly,
+            );
+            if matches!(rep.event, RxEvent::BeaconAccepted { .. }) {
+                burst_admitted += 1;
+            }
+        }
+        assert!(
+            burst_admitted <= 3,
+            "US915 8-frame burst in 1.54 s must admit at most 3 slots, got {burst_admitted}"
+        );
+        assert!(
+            victim.ka25_gate().admitted_in_window() <= 3,
+            "admitted_in_window must match burst admissions"
+        );
+
+        // Honest newcomer arrives later in the SAME window at t = 14_000 ms (after releases at
+        // 11_750 and 13_000 replenished avail to 2) -> MUST PASS and enter NeighborTable!
+        let mut honest = mk_peer(0x80);
+        let hn = honest.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+        let hrep = victim.on_rx_frame(&bbuf[..hn], 6.0, 14_000, &mut pt, &mut ack, &mut rly);
+        assert!(
+            matches!(hrep.event, RxEvent::BeaconAccepted { .. }),
+            "Test 9b (i): honest newcomer later in window must pass after US915 burst, got {:?}",
+            hrep.event
+        );
+        assert_eq!(
+            hrep.neighbor_outcome,
+            kestrel_core::routing::NeighborOutcome::AdmittedProbationary
+        );
+        assert!(victim
+            .neighbor_table()
+            .contains(honest.identity().node_id()));
+
+        // Companion deterministic pacing-refusal case:
+        // First drive window 2 [20_000, 30_000) to > 8 attempts (16 Sybils -> prev_count = 16).
+        for i in 0..16u8 {
+            let mut syb = mk_peer(0x30 + i);
+            let n = syb.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+            let _ = victim.on_rx_frame(
+                &bbuf[..n],
+                6.0,
+                20_000 + u64::from(i) * 500,
+                &mut pt,
+                &mut ack,
+                &mut rly,
+            );
+        }
+        // In window 3 [30_000, 40_000), prev_count == 16 > 8. Force pacing draw = u32::MAX (fails
+        // 8/16 = 0.5 check). Verify: refused (KeyStoreRejected), rate_limit_drops += 1, and NO
+        // slot is consumed (`avail_slots` stays replenished, so a subsequent draw = 0 newcomer at
+        // the exact same ms immediately passes!).
+        victim.ka25_test_override = Some((500, u32::MAX));
+        let rl_before = victim.security_counters().rate_limit_drops;
+        let mut paced_out = mk_peer(0x90);
+        let pn = paced_out.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+        let prep = victim.on_rx_frame(&bbuf[..pn], 6.0, 33_000, &mut pt, &mut ack, &mut rly);
+        assert_eq!(
+            prep.event,
+            RxEvent::Dropped(DropReason::KeyStoreRejected),
+            "Test 9b (i): pacing failure must return KeyStoreRejected"
+        );
+        assert_eq!(
+            victim.security_counters().rate_limit_drops,
+            rl_before + 1,
+            "Test 9b (i): pacing refusal must increment rate_limit_drops by 1"
+        );
+        assert_eq!(
+            victim.ka25_gate().avail(),
+            2,
+            "Test 9b (i): pacing refusal must NOT consume a sub-window slot"
+        );
+        assert!(!victim
+            .neighbor_table()
+            .contains(paced_out.identity().node_id()));
+
+        // Immediately at the exact same timestamp (33_000 ms), flip draw to 0 -> both carry slots
+        // are still intact, so two distinct brand-new peers both pass at 33_000 ms!
+        victim.ka25_test_override = Some((500, 0));
+        let mut pass1 = mk_peer(0x91);
+        let n_p1 = pass1.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+        let r_p1 = victim.on_rx_frame(&bbuf[..n_p1], 6.0, 33_000, &mut pt, &mut ack, &mut rly);
+        assert!(matches!(r_p1.event, RxEvent::BeaconAccepted { .. }));
+        assert_eq!(victim.ka25_gate().avail(), 1);
+
+        let mut pass2 = mk_peer(0x92);
+        let n_p2 = pass2.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+        let r_p2 = victim.on_rx_frame(&bbuf[..n_p2], 6.0, 33_000, &mut pt, &mut ack, &mut rly);
+        assert!(matches!(r_p2.event, RxEvent::BeaconAccepted { .. }));
+        assert_eq!(victim.ka25_gate().avail(), 0);
     }
 }

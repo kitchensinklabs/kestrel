@@ -121,9 +121,9 @@ fn p_r1b2_evicted_resident_charged_once() {
             "setup: resident"
         );
     }
-    t += 600_000;
+    t = ((t + 600_000) / 10_000 + 1) * 10_000;
     for (i, r) in res.iter().enumerate() {
-        let rep = rx(&mut node, &beacon(r, 1, 2, 0, 0), t + i as u64 * 100);
+        let rep = rx(&mut node, &beacon(r, 1, 2, 0, 0), t + i as u64 * 1_250);
         assert!(
             matches!(rep.event, RxEvent::BeaconAccepted { .. }),
             "setup: resident re-entry"
@@ -136,7 +136,7 @@ fn p_r1b2_evicted_resident_charged_once() {
             rx(
                 &mut node,
                 &beacon(&n, 1, 1, 0, 0),
-                t + 1_000 + u64::from(i) * 100
+                t + 5_000 + u64::from(i) * 1_250
             )
             .event,
             RxEvent::BeaconAccepted { .. }

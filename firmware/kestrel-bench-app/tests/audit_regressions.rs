@@ -6067,6 +6067,9 @@ fn pr7_ble_first_copy_never_suppresses_lora_relay() {
     //    LoRa copy (hop_limit=3) reaches A 50 ms later -> A STILL relays 4/4 onto LoRa to B!
     #[cfg(not(feature = "insecure-bench-group"))]
     {
+        // Drain any pending Part 1 relay queue entries on B before starting Part 3.
+        b.run(4_000);
+        let _ = b.take_tx();
         let mut c = rig("PR7-MF1-C", NodeRole::Client);
         c.run(35_000);
         let _ = c.take_tx();
@@ -6074,7 +6077,7 @@ fn pr7_ble_first_copy_never_suppresses_lora_relay() {
         a.app.trigger_beacon();
         b.app.trigger_beacon();
         c.app.trigger_beacon();
-        for _ in 0..8 {
+        for _ in 0..20 {
             a.run(200);
             b.run(200);
             c.run(200);
@@ -6098,8 +6101,8 @@ fn pr7_ble_first_copy_never_suppresses_lora_relay() {
         let c_hex = hex(&c.app.node_id());
 
         // Pairwise DMs C<->A and C<->B so Mode A SKDs distribute cleanly.
-        let _ = companion_cmd(&mut c, &mut sc, &format!("dm_init {a_hex}"));
-        for _ in 0..10 {
+        assert!(companion_cmd(&mut c, &mut sc, &format!("dm_init {a_hex}")).contains("ok"));
+        for _ in 0..20 {
             a.run(250);
             c.run(250);
             for f in c.take_tx() {
@@ -6109,8 +6112,9 @@ fn pr7_ble_first_copy_never_suppresses_lora_relay() {
                 c.rf_rx(&f);
             }
         }
-        let _ = companion_cmd(&mut c, &mut sc, &format!("dm_init {b_hex}"));
-        for _ in 0..10 {
+        let dm_b_res = companion_cmd(&mut c, &mut sc, &format!("dm_init {b_hex}"));
+        assert!(dm_b_res.contains("ok"), "dm_init b_hex failed: {dm_b_res}");
+        for _ in 0..20 {
             b.run(250);
             c.run(250);
             for f in c.take_tx() {
@@ -6133,7 +6137,7 @@ fn pr7_ble_first_copy_never_suppresses_lora_relay() {
         assert!(companion_cmd(&mut c, &mut sc, &format!("group_add 0 {b_hex}")).contains("ok"));
         assert!(companion_cmd(&mut a, &mut sa, &format!("group_add 0 {c_hex}")).contains("ok"));
         assert!(companion_cmd(&mut b, &mut sb, &format!("group_add 0 {c_hex}")).contains("ok"));
-        for _ in 0..16 {
+        for _ in 0..24 {
             a.run(250);
             b.run(250);
             c.run(250);
@@ -6872,10 +6876,31 @@ fn pr7_per_source_ble_first_mark_immune_to_eviction_and_unverified_ble_dropped()
     connect_and_verify_ble(&mut a, 0, &mut b, 0);
 
     // Verified BLE attacker M on B's slot 1 floods 20 valid signed beacons of its own after each frame.
-    let (m_id, _) = build_signed_beacon_frame([0x5D; 32], 1, 1, 0, 0, 0);
+    let (m_id, m_init_beacon) = build_signed_beacon_frame([0x5D; 32], 1, 1, 0, 0, 0);
     let b_mesh = b.app.effective_mesh_id();
     let m_keys = verify_synthetic_ble_peer(&mut b, 1, &m_id, [0x5E; 32], [0x5F; 16], false, b_mesh);
     let mut bbuf = [0u8; BLE_AUTH_MAX_FRAME_LEN];
+    while a.app.pop_ble_tx_frame_routed(&mut bbuf).is_some() {}
+    while b.app.pop_ble_tx_frame_routed(&mut bbuf).is_some() {}
+
+    // Admit M's initial beacon cleanly into B's KeyStore before the loop (spaced past KA-25
+    // sub-window so M floods as a known BLE peer rather than triggering brand-new Sybil pacing).
+    let mut m_kslf_seq = 0u32;
+    a.run(1_500);
+    b.run(1_500);
+    let m_init_env = seal_kslf(
+        &m_keys,
+        &mut m_kslf_seq,
+        false,
+        b.app.effective_mesh_id(),
+        None,
+        &m_init_beacon,
+    );
+    b.app.on_ble_rx_frame(1, &m_init_env, -50);
+    a.run(1_500);
+    b.run(1_500);
+    let _ = a.take_tx();
+    let _ = b.take_tx();
     while a.app.pop_ble_tx_frame_routed(&mut bbuf).is_some() {}
     while b.app.pop_ble_tx_frame_routed(&mut bbuf).is_some() {}
 
@@ -6896,7 +6921,6 @@ fn pr7_per_source_ble_first_mark_immune_to_eviction_and_unverified_ble_dropped()
     );
     b.app.set_ble_peer_disconnected(2);
 
-    let mut m_kslf_seq = 0u32;
     let mut m_beacon_seq = 2u32;
     let mut relayed = 0usize;
     for idx in 0u8..8 {

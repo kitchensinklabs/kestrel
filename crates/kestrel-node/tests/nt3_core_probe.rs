@@ -436,19 +436,20 @@ fn p_adm2d_live_established_at_35_min_is_ka25_exempt() {
         t += 1_500;
     }
     assert!(a.keystore().get(&xid).is_none());
-    // 35 min after X's last LoRa sighting: saturate the 10 s KA-25 window with 8 strangers.
-    let t = 601_000 + 35 * 60_000;
+    // 35 min after X's last LoRa sighting: saturate a 10 s KA-25 window with 8 strangers paced
+    // across the 8 sub-windows, then send X inside the same saturated window.
+    let t = ((601_000 + 35 * 60_000) / 10_000 + 1) * 10_000;
     for i in 0..8u8 {
         let mut s = N::new(nid(0x40 + i * 2), NodeRole::Client, 1, 1_000).unwrap();
         let n = s.send_beacon(&[], 0, false, &mut b).unwrap();
         assert!(matches!(
-            rxt(&mut a, &b[..n], t + u64::from(i) * 10, true).event,
+            rxt(&mut a, &b[..n], t + u64::from(i) * 1_250, true).event,
             RxEvent::BeaconAccepted { .. }
         ));
     }
     // (no is_live_established setup assert: ADM-2d mutates that predicate itself)
     let n = x.send_beacon(&[], 0, false, &mut b).unwrap();
-    let rep = rxt(&mut a, &b[..n], t + 200, true);
+    let rep = rxt(&mut a, &b[..n], t + 9_500, true);
     assert!(
         matches!(rep.event, RxEvent::BeaconAccepted { .. }),
         "ADM-2d: a live established neighbour (35 min < 45 min) must be KA-25 exempt, got {:?}",

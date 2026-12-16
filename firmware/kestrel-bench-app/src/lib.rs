@@ -2337,6 +2337,13 @@ impl<
             coding_rate_denom: listen_region.coding_rate_denom,
             ..BENCH_LORA_CONFIG
         };
+        let mut boot_trng_buf = [0u8; 32];
+        let boot_trng = if rng.fill_bytes(&mut boot_trng_buf).is_ok() {
+            Some(boot_trng_buf)
+        } else {
+            None
+        };
+        boot_trng_buf.zeroize();
         Self {
             board_name,
             radio: Sx126xRadio::new(bus, hw_cfg),
@@ -2352,11 +2359,12 @@ impl<
             rf_power,
             region: listen_region,
             region_configured: false,
-            node: KestrelNode::<16, 8, 2>::new_clamped(
+            node: KestrelNode::<16, 8, 2>::new_clamped_with_boot_secret(
                 prep.identity,
                 prep.active_role,
                 prep.epoch,
                 0,
+                boot_trng,
             ),
             companion,
             companion_fp_hex,
