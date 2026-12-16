@@ -37,6 +37,7 @@ struct Sh {
     irq: Cell<u16>,
     dio1: Cell<bool>,
     cad_busy: Cell<bool>,
+    cad_log: RefCell<Vec<u64>>,
 }
 struct Bus(Rc<Sh>);
 impl Sx126xBus for Bus {
@@ -55,6 +56,7 @@ impl Sx126xBus for Bus {
                 self.0.dio1.set(true);
             }
             0xC5 => {
+                self.0.cad_log.borrow_mut().push(self.0.now.get());
                 if self.0.cad_busy.get() {
                     // IRQ_CAD_DONE (0x0080) | IRQ_CAD_DETECTED (0x0100) -> ChannelBusy
                     self.0.irq.set(0x0180);
@@ -1549,6 +1551,19 @@ fn v3_handle_admin_dm_executes_persists_and_replies_and_denies_unauthorized() {
             .any(|r| r.contains("ADMIN_OK role=backbone persisted=true")),
         "V3: SetRole must persist and reply, got {role_replies:?}"
     );
+    {
+        let mut role_bytes = [0u8; 4];
+        let rlen = app
+            .storage
+            .read("role.bin", &mut role_bytes)
+            .expect("V3-role-nopersist-lie: role.bin must be persisted in storage");
+        assert_eq!(rlen, 1);
+        assert_eq!(
+            role_bytes[0],
+            NodeRole::RouterBackbone as u8,
+            "V3-role-nopersist-lie: persisted role.bin byte must match RouterBackbone"
+        );
+    }
 
     // 5. Authorized `RequestChallenge` -> returns 16-byte hex challenge; use it for `RotateKeys`.
     let chal_replies = send_admin(&mut admin, &mut app, &sh, AdminCommand::RequestChallenge);
@@ -1578,6 +1593,7 @@ fn v3_handle_admin_dm_executes_persists_and_replies_and_denies_unauthorized() {
     } else {
         app.node.install_group(grp).unwrap();
     }
+    let groups_before = app.storage.0.borrow().get("groups.bin").cloned();
     let rekey_replies = send_admin(
         &mut admin,
         &mut app,
@@ -1587,8 +1603,13 @@ fn v3_handle_admin_dm_executes_persists_and_replies_and_denies_unauthorized() {
     assert!(
         rekey_replies
             .iter()
-            .any(|r| r.contains("ADMIN_OK rotated=true")),
-        "V3: RotateKeys with valid challenge must succeed, got {rekey_replies:?}"
+            .any(|r| r.contains("ADMIN_OK rotated=true") && r.contains("saved=true")),
+        "V3-rot-nosave: RotateKeys with valid challenge must persist (saved=true), got {rekey_replies:?}"
+    );
+    let groups_after = app.storage.0.borrow().get("groups.bin").cloned();
+    assert!(
+        groups_after.as_ref().is_some_and(|b| !b.is_empty()) && groups_after != groups_before,
+        "V3-rot-nosave: RotateKeys must write updated groups.bin to storage"
     );
 
     // 6. Fresh challenge + `FactoryReset` -> erases flash, replies `ADMIN_OK factory_reset_erased`,
@@ -1613,6 +1634,11 @@ fn v3_handle_admin_dm_executes_persists_and_replies_and_denies_unauthorized() {
             .iter()
             .any(|r| r.contains("ADMIN_OK factory_reset_erased")),
         "V3: FactoryReset must reply ADMIN_OK factory_reset_erased, got {fr_replies:?}"
+    );
+    assert!(
+        app.storage.0.borrow().is_empty(),
+        "V3-fr-noerase: FactoryReset must actually erase persistent storage (left {:?})",
+        app.storage.0.borrow().keys().collect::<Vec<_>>()
     );
     // Advance past 4 s halt deadline -> fail-closed fault latch activates.
     sh.now.set(sh.now.get() + 5_000);
@@ -1672,4 +1698,138 @@ fn v6_cad_busy_defers_then_drops_after_max_deferrals() {
         "V6: exceeding MAX_CAD_DEFERRALS must log TX_ERR ChannelBusy, got: {}",
         sh.out.borrow()
     );
+}
+
+fn probe_send_env(gw: &mut KestrelNode<16, 8, 2>, app: &mut A, sh: &Rc<Sh>, env: &GatewayEnvelope) {
+    let mut cbor = [0u8; 200];
+    let clen = env.encode_cbor(&mut cbor).unwrap();
+    let mut dm = [0u8; LORA_MAX_FRAME_LEN];
+    let dlen = gw
+        .send_dm_directed(
+            app.node_id(),
+            &cbor[..clen],
+            1,
+            false,
+            false,
+            None,
+            sh.now.get(),
+            false,
+            &mut dm,
+        )
+        .unwrap();
+    sh.out.borrow_mut().clear();
+    rf_rx(app, sh, &dm[..dlen]);
+}
+
+fn probe_gw_setup() -> (A, Rc<Sh>, KestrelNode<16, 8, 2>, [u8; 8]) {
+    let (mut app, sh) = boot(Some(0));
+    let mut gw = KestrelNode::<16, 8, 2>::new(
+        NodeIdentity::from_seeds([0x61; 32], [0x62; 32]).unwrap(),
+        NodeRole::RouterBackbone,
+        1,
+        1_000,
+    )
+    .unwrap();
+    let gw_id = *gw.identity().node_id();
+    let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+    let bn = gw.send_beacon(&[], 0, false, &mut buf).unwrap();
+    rf_rx(&mut app, &sh, &buf[..bn]);
+    install_dm_pair_with_app(&mut gw, &mut app, 0x63);
+    (app, sh, gw, gw_id)
+}
+
+/// Audit gap probe V2-nopin: a designated gateway that is NOT pinned must still be refused.
+#[test]
+fn probe_v2_designated_but_unpinned_gateway_rejected() {
+    let (mut app, sh, mut gw, gw_id) = probe_gw_setup();
+    app.gateway_peers[0] = Some(gw_id);
+    assert!(!app.node.keystore().get(&gw_id).is_some_and(|r| r.pinned));
+    let env = make_gw_env(TrustTier::ExternalStrongSigned, "Mallory", "spoof");
+    probe_send_env(&mut gw, &mut app, &sh, &env);
+    assert!(
+        sh.out.borrow().contains("reason=UntrustedGatewayPeer"),
+        "V2-nopin: designated-but-unpinned gateway must be rejected: {}",
+        sh.out.borrow()
+    );
+    assert_eq!(app.chat_count, 0);
+}
+
+/// Audit gap probe V2-native: a Kestrel-family envelope claiming `NativeKestrelVerified` (which
+/// passes G1 validation when `dir != Inbound/Cross`) renders the lowest badge, never `GW+`.
+#[test]
+fn probe_v2_native_tier_from_gateway_renders_warning_badge() {
+    let (mut app, sh, mut gw, gw_id) = probe_gw_setup();
+    app.node.keystore_mut().promote_to_pinned(gw_id).unwrap();
+    app.gateway_peers[0] = Some(gw_id);
+    let mut env = make_gw_env(TrustTier::NativeKestrelVerified, "Nat", "native claim");
+    env.dir = kestrel_core::gateway::GatewayDir::OutboundToExternal;
+    env.src_net_family = net_family::KESTREL;
+    env.src_net_tag = env.dst_net_tag;
+    env.src_net_tag_len = env.dst_net_tag_len;
+    env.dst_net_family = net_family::EXT_LORA_PSK;
+    let mut ext = [0u8; 16];
+    ext[..4].copy_from_slice(b"EXT0");
+    env.dst_net_tag = ext;
+    env.dst_net_tag_len = 4;
+    probe_send_env(&mut gw, &mut app, &sh, &env);
+    assert_eq!(app.chat_count, 1, "{}", sh.out.borrow());
+    assert_eq!(&app.chat_log[0].tag, b"GW! ");
+}
+
+/// Audit gap probe V6: a persistently busy channel is CAD-checked exactly 1 + 4 times (pins
+/// `MAX_CAD_DEFERRALS = 4`, at least one deferral), each deferral waits >= 120 ms, then drops.
+#[test]
+fn probe_v6_cad_busy_defers_exactly_four_times_with_min_backoff() {
+    let sh = Rc::new(Sh::default());
+    let st = St::default();
+    st.0.borrow_mut()
+        .insert("region.bin".to_string(), std::vec![0u8]);
+    let hw = Sx126xHardwareConfig {
+        cad_before_tx: true,
+        ..Sx126xHardwareConfig::default()
+    };
+    let mut app = BenchApp::init_persistent(
+        "T-DECK",
+        NodeRole::Client,
+        Bus(sh.clone()),
+        hw,
+        Con(sh.clone()),
+        Rng([7u8; 32], 0),
+        Clk(sh.clone()),
+        Led,
+        NoopDisplay,
+        st,
+    );
+    sh.now.set(30_000);
+    app.poll();
+    let _ = take_tx(&sh);
+    sh.out.borrow_mut().clear();
+    sh.cad_busy.set(true);
+    sh.cad_log.borrow_mut().clear();
+    app.trigger_beacon();
+    let tx_before = app.radio.tx_count();
+    for _ in 0..400 {
+        sh.now.set(sh.now.get() + 10);
+        app.poll();
+    }
+    let log = sh.cad_log.borrow().clone();
+    assert_eq!(app.radio.tx_count(), tx_before);
+    assert!(
+        sh.out.borrow().contains("[KESTREL TX_ERR]") && sh.out.borrow().contains("ChannelBusy")
+    );
+    assert!(
+        log.len() >= 2,
+        "V6: busy CAD must defer at least once: {log:?}"
+    );
+    assert_eq!(
+        log.len(),
+        5,
+        "V6: 1 attempt + MAX_CAD_DEFERRALS (4) re-checks: {log:?}"
+    );
+    for w in log.windows(2) {
+        assert!(
+            w[1] - w[0] >= 120,
+            "V6: each deferral must wait >= 120 ms: {log:?}"
+        );
+    }
 }

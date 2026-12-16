@@ -187,5 +187,52 @@ class TestNeighborTableReference(unittest.TestCase):
         self.assertEqual(rw.sack_bitmap_16(1, 6), 0x001A)
 
 
+class TestProbeLoraConfirmToken(unittest.TestCase):
+    def _admit(
+        self,
+        tbl: NeighborTable,
+        wm: WatermarkStore,
+        nid: bytes,
+        seq: int,
+        now_ms: int,
+        protected: bool = False,
+    ) -> object:
+        return tbl.admit_new(nid, 1, seq, NeighborRole.UNKNOWN, protected, now_ms, wm)
+
+    def test_probe_generation_binding_rejects_replaced_entry(self) -> None:
+        tbl, wm = NeighborTable(capacity=1), WatermarkStore()
+        p, o = b"\x47" * 8, b"\x48" * 8
+        self._admit(tbl, wm, p, 5, 10_000)
+        self.assertTrue(tbl.mark_awaiting_lora_confirm(p, 1, 6))
+        tok = tbl.take_awaiting_lora_confirm(p, 1, 6)
+        self.assertIsNotNone(tok)
+        self._admit(tbl, wm, o, 1, 3_000_000)
+        self._admit(tbl, wm, p, 6, 6_000_000)
+        self.assertFalse(tbl.apply_lora_confirm(tok, 7_500_000))
+
+    def test_probe_stale_epoch_seq_token_refused(self) -> None:
+        tbl, wm = NeighborTable(capacity=1), WatermarkStore()
+        p = b"\x51" * 8
+        self._admit(tbl, wm, p, 5, 10_000)
+        self.assertTrue(tbl.mark_awaiting_lora_confirm(p, 1, 6))
+        tok = tbl.take_awaiting_lora_confirm(p, 1, 6)
+        self.assertTrue(tbl.mark_awaiting_lora_confirm(p, 1, 7))
+        self.assertFalse(tbl.apply_lora_confirm(tok, 20_000))
+        self.assertIsNotNone(tbl.take_awaiting_lora_confirm(p, 1, 7))
+
+    def test_probe_one_arming_one_use_same_second(self) -> None:
+        tbl, wm = NeighborTable(capacity=1), WatermarkStore()
+        x, y = b"\x61" * 8, b"\x62" * 8
+        self._admit(tbl, wm, x, 5, 50_000)
+        self.assertTrue(tbl.mark_awaiting_lora_confirm(x, 1, 6))
+        tok = tbl.take_awaiting_lora_confirm(x, 1, 6)
+        self._admit(tbl, wm, y, 1, 50_100, protected=True)
+        self._admit(tbl, wm, x, 5, 50_200, protected=True)
+        self.assertTrue(tbl.mark_awaiting_lora_confirm(x, 1, 6))
+        applied = tbl.apply_lora_confirm(tok, 50_300)
+        second = tbl.take_awaiting_lora_confirm(x, 1, 6)
+        self.assertFalse(applied and second is not None)
+
+
 if __name__ == "__main__":
     unittest.main()

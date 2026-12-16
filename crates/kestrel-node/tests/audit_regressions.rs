@@ -7786,3 +7786,138 @@ fn v4_forged_ack_from_session_peer_rejected_without_clearing_dm_or_learning_rout
         Some(relay_h)
     );
 }
+
+/// Audit gap probe V4-rs: a forged ACK_RECEIPT must not refresh an existing route's TTL
+/// (`record_success` runs only on a verified ACK).
+#[test]
+fn probe_v4rs_forged_ack_does_not_refresh_route_ttl() {
+    let alice_id = make_id("v4p-alice");
+    let bob_id = make_id("v4p-bob");
+    let mut alice = mk_node("v4p-alice", NodeRole::Client);
+    let mut bob = mk_node("v4p-bob", NodeRole::Client);
+    let mut relay = mk_node("v4p-relay", NodeRole::RouterBackbone);
+    let mut rbuf = [0u8; LORA_MAX_FRAME_LEN];
+    let rb1 = relay.send_beacon(&[], 0, false, &mut rbuf).unwrap();
+    let _ = rx(&mut alice, &rbuf[..rb1], 1_000);
+    let rb2 = relay.send_beacon(&[], 0, false, &mut rbuf).unwrap();
+    let _ = rx(&mut alice, &rbuf[..rb2], 610_000);
+    pin(&mut alice, &bob_id);
+    pin(&mut bob, &alice_id);
+    let (sa, sb) = handshake(&alice_id, &bob_id, "v4p-ack");
+    alice.install_dm_session(*bob_id.node_id(), sa).unwrap();
+    bob.install_dm_session(*alice_id.node_id(), sb).unwrap();
+    let relay_h = kestrel_core::wire::node_handle(relay.identity().node_id());
+
+    // Genuine ACK #1 learns the route at t = 633_000.
+    let mut dm_buf = [0u8; LORA_MAX_FRAME_LEN];
+    let dm_len = alice
+        .send_dm_directed(
+            *bob_id.node_id(),
+            &text_cbor("p1"),
+            3,
+            true,
+            false,
+            None,
+            630_000,
+            false,
+            &mut dm_buf,
+        )
+        .unwrap();
+    dm_buf[0] = dm_buf[0].saturating_sub(1);
+    let bob_rep = rx(&mut bob, &dm_buf[..dm_len], 631_000);
+    assert!(matches!(bob_rep.event, RxEvent::DmDelivered { .. }));
+    let mut ack1 = bob_rep.ack.clone();
+    ack1[0] = ack1[0].saturating_sub(1);
+    ack1[4..6].copy_from_slice(&relay_h.to_le_bytes());
+    assert!(matches!(
+        rx(&mut alice, &ack1, 633_000).event,
+        RxEvent::AckVerified(_)
+    ));
+    assert_eq!(
+        alice.next_hop_for(*bob_id.node_id(), 633_500),
+        Some(relay_h)
+    );
+
+    // Reliable DM #2 -> Bob's ACK #2, forged, delivered 1 s before the route's TTL runs out.
+    let mut second_dm = [0u8; LORA_MAX_FRAME_LEN];
+    let second_dm_len = alice
+        .send_dm_directed(
+            *bob_id.node_id(),
+            &text_cbor("p2"),
+            3,
+            true,
+            false,
+            None,
+            640_000,
+            false,
+            &mut second_dm,
+        )
+        .unwrap();
+    second_dm[0] = second_dm[0].saturating_sub(1);
+    let bob_rep2 = rx(&mut bob, &second_dm[..second_dm_len], 641_000);
+    assert!(
+        matches!(bob_rep2.event, RxEvent::DmDelivered { .. }),
+        "{:?}",
+        bob_rep2.event
+    );
+    let mut ack2 = bob_rep2.ack.clone();
+    assert_ne!(ack2.len(), 0);
+    ack2[0] = ack2[0].saturating_sub(1);
+    ack2[4..6].copy_from_slice(&relay_h.to_le_bytes());
+    let last = ack2.len() - 1;
+    ack2[last] ^= 0x5A;
+    let t_forge = 633_000 + ROUTE_TTL_MS - 1_000;
+    assert_eq!(
+        rx(&mut alice, &ack2, t_forge).event,
+        RxEvent::Dropped(DropReason::AuthFailed)
+    );
+    assert_eq!(
+        alice.next_hop_for(*bob_id.node_id(), 633_000 + ROUTE_TTL_MS + 1_000),
+        None,
+        "V4-rs: a forged ACK must not refresh the route TTL"
+    );
+}
+
+/// Audit gap probe V4-sess: a forged ACK_RECEIPT must not reset the session's unacked-failure
+/// count (KA-09 session-loss detection), refresh liveness, or mark the DM exchanged.
+#[test]
+fn probe_v4sess_forged_ack_does_not_reset_unacked_failures() {
+    let alice_id = make_id("v4s-alice");
+    let bob_id = make_id("v4s-bob");
+    let mut alice = mk_node("v4s-alice", NodeRole::Client);
+    let mut bob = mk_node("v4s-bob", NodeRole::Client);
+    pin(&mut alice, &bob_id);
+    pin(&mut bob, &alice_id);
+    let (sa, sb) = handshake(&alice_id, &bob_id, "v4s-ack");
+    alice.install_dm_session(*bob_id.node_id(), sa).unwrap();
+    bob.install_dm_session(*alice_id.node_id(), sb).unwrap();
+    let mut dm = [0u8; LORA_MAX_FRAME_LEN];
+    let n = alice
+        .send_dm_directed(
+            *bob_id.node_id(),
+            &text_cbor("s1"),
+            3,
+            true,
+            false,
+            None,
+            10_000,
+            false,
+            &mut dm,
+        )
+        .unwrap();
+    let bob_rep = rx(&mut bob, &dm[..n], 11_000);
+    assert!(matches!(bob_rep.event, RxEvent::DmDelivered { .. }));
+    let mut forged = bob_rep.ack.clone();
+    assert_ne!(forged.len(), 0);
+    let last = forged.len() - 1;
+    forged[last] ^= 0x5A;
+    assert!(!alice.note_dm_delivery_failure(bob_id.node_id()));
+    assert_eq!(
+        rx(&mut alice, &forged, 12_000).event,
+        RxEvent::Dropped(DropReason::AuthFailed)
+    );
+    assert!(
+        alice.note_dm_delivery_failure(bob_id.node_id()),
+        "V4-sess: a forged ACK must not reset unacked_failures (2nd failure must report session loss)"
+    );
+}

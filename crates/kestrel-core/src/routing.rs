@@ -1563,6 +1563,38 @@ impl<const CAP: usize> NeighborTable<CAP> {
     /// Atomically consume the one-shot BLE-first `awaiting_lora_confirm` flag for `(node_id, epoch,
     /// seq)` BEFORE Ed25519 verification (`ADM-3`). Forged copies with a matching cleartext header
     /// therefore consume the flag on the first attempt and cannot buy repeated verifications.
+    ///
+    /// ```
+    /// #![deny(unused_must_use)]
+    /// use kestrel_core::routing::{LoraConfirmToken, NeighborTable};
+    /// fn get(t: &mut NeighborTable<1>) -> Option<LoraConfirmToken> {
+    ///     t.take_awaiting_lora_confirm(&[0u8; 8], 1, 1)
+    /// }
+    /// let mut t = NeighborTable::<1>::new(1_000);
+    /// let _ = get(&mut t);
+    /// ```
+    ///
+    /// Discarding the returned `Option<LoraConfirmToken>` is a compile error under `unused_must_use`:
+    ///
+    /// ```compile_fail
+    /// #![deny(unused_must_use)]
+    /// use kestrel_core::routing::NeighborTable;
+    /// let mut t = NeighborTable::<1>::new(1_000);
+    /// t.take_awaiting_lora_confirm(&[0u8; 8], 1, 1);
+    /// ```
+    ///
+    /// Discarding a bare `LoraConfirmToken` is also a compile error under `unused_must_use`:
+    ///
+    /// ```compile_fail
+    /// #![deny(unused_must_use)]
+    /// use kestrel_core::routing::{LoraConfirmToken, NeighborTable};
+    /// fn get(t: &mut NeighborTable<1>) -> LoraConfirmToken {
+    ///     t.take_awaiting_lora_confirm(&[0u8; 8], 1, 1).unwrap()
+    /// }
+    /// let mut t = NeighborTable::<1>::new(1_000);
+    /// get(&mut t);
+    /// ```
+    #[must_use]
     pub fn take_awaiting_lora_confirm(
         &mut self,
         node_id: &[u8; 8],
@@ -3842,5 +3874,49 @@ mod tests {
                 "V5: non-oldest entry dest({i}) must survive LRU eviction"
             );
         }
+    }
+
+    /// Audit gap probe R4-g (API level): evict and re-admit the same node in the SAME second
+    /// (protected candidates always displace an unprotected probationary entry), then re-arm.
+    /// The stale token's `(epoch, seq, first_seen_s)` match the new incarnation, so `apply`
+    /// succeeds; the arming must still be consumable only once (`apply` must clear the flag).
+    #[test]
+    fn probe_r4g_same_second_readmit_one_arming_one_use() {
+        let mut tbl = NeighborTable::<1>::new(NEIGHBOR_FRESH_MS);
+        let mut wm = WatermarkStore::<4>::new();
+        let x = [0x61u8; 8];
+        let y = [0x62u8; 8];
+        let t = 50_000u64;
+        assert_eq!(
+            tbl.admit_new(x, 1, 5, NeighborRole::Unknown, false, true, t, &mut wm)
+                .0,
+            NeighborOutcome::AdmittedProbationary
+        );
+        assert!(tbl.mark_awaiting_lora_confirm(x, 1, 6));
+        let tok = tbl
+            .take_awaiting_lora_confirm(&x, 1, 6)
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(
+            tbl.admit_new(y, 1, 1, NeighborRole::Unknown, true, true, t + 100, &mut wm)
+                .0,
+            NeighborOutcome::AdmittedProbationary
+        );
+        assert!(!tbl.contains(&x));
+        assert_eq!(
+            tbl.admit_new(x, 1, 5, NeighborRole::Unknown, true, true, t + 200, &mut wm)
+                .0,
+            NeighborOutcome::AdmittedProbationary
+        );
+        assert!(tbl.mark_awaiting_lora_confirm(x, 1, 6));
+        let applied = tbl.apply_lora_confirm(tok, t + 300);
+        let second = tbl.take_awaiting_lora_confirm(&x, 1, 6);
+        assert!(
+            applied,
+            "same-second re-admission: generation binding cannot tell incarnations apart"
+        );
+        assert!(
+            !(applied && second.is_some()),
+            "R4-g: one arming must not yield both a confirm and a second token"
+        );
     }
 }

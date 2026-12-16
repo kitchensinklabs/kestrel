@@ -535,3 +535,48 @@ fn p_r2a1_post_graduation_spacing_uses_counted_anchor() {
     assert!(run_case(610 + 570, 25));
     assert!(!run_case(610 + 570, 35));
 }
+
+/// Audit gap probe V1-cf: the BLE-first LoRa confirm must not apply when the LoRa copy (validly
+/// signed by the same Ed25519 key, same `(epoch, seq)`) carries a conflicting X25519 key.
+#[test]
+fn probe_v1cf_conflicting_lora_copy_does_not_confirm() {
+    let mut a = N::new(nid(0x91), NodeRole::Client, 1, 1_000).unwrap();
+    let mut r = N::new(
+        NodeIdentity::from_seeds([0x93; 32], [0x94; 32]).unwrap(),
+        NodeRole::RouterBackbone,
+        1,
+        1_000,
+    )
+    .unwrap();
+    let mut r2 = N::new(
+        NodeIdentity::from_seeds([0x93; 32], [0x95; 32]).unwrap(),
+        NodeRole::RouterBackbone,
+        1,
+        1_000,
+    )
+    .unwrap();
+    assert_eq!(r.identity().node_id(), r2.identity().node_id());
+    let mut b = [0u8; 255];
+    let n1 = r.send_beacon(&[], 0, false, &mut b).unwrap();
+    let _ = rxt(&mut a, &b[..n1], 1_000, true);
+    let n2 = r.send_beacon(&[], 0, false, &mut b).unwrap();
+    let _ = rxt(&mut a, &b[..n2], 601_000, true);
+    assert!(a.neighbor_table().is_established(r.identity().node_id()));
+    let n3 = r.send_beacon(&[], 0, false, &mut b).unwrap();
+    let f3 = b[..n3].to_vec();
+    let mut b2 = [0u8; 255];
+    let _ = r2.send_beacon(&[], 0, false, &mut b2).unwrap();
+    let _ = r2.send_beacon(&[], 0, false, &mut b2).unwrap();
+    let m3 = r2.send_beacon(&[], 0, false, &mut b2).unwrap();
+    let g3 = b2[..m3].to_vec();
+    assert!(matches!(
+        rxt(&mut a, &f3, 1_501_000, false).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    let rep = rxt(&mut a, &g3, 1_501_200, true);
+    assert_ne!(
+        rep.neighbor_outcome,
+        NeighborOutcome::ConfirmedLora,
+        "V1-cf: an identity-conflicting LoRa copy must not confirm freshness"
+    );
+}

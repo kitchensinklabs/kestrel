@@ -1640,4 +1640,126 @@ mod tests {
         );
         assert!(s_corrupt.poisoned);
     }
+
+    struct ProbeFlash {
+        mem: [u8; SECTOR_SIZE * 5],
+        a_off: u32,
+        b_off: u32,
+        dek_off: u32,
+        a_reads: usize,
+        b_reads: usize,
+        dek_reads: usize,
+        fail_a_from: usize,
+        fail_b_from: usize,
+        fail_dek_from: usize,
+    }
+
+    impl RawFlash for ProbeFlash {
+        fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), StorageError> {
+            if offset == self.a_off {
+                self.a_reads += 1;
+                if self.fail_a_from != 0 && self.a_reads >= self.fail_a_from {
+                    return Err(StorageError::Io);
+                }
+            } else if offset == self.b_off {
+                self.b_reads += 1;
+                if self.fail_b_from != 0 && self.b_reads >= self.fail_b_from {
+                    return Err(StorageError::Io);
+                }
+            } else if offset == self.dek_off {
+                self.dek_reads += 1;
+                if self.fail_dek_from != 0 && self.dek_reads >= self.fail_dek_from {
+                    return Err(StorageError::Io);
+                }
+            }
+            let off = offset as usize;
+            buf.copy_from_slice(&self.mem[off..off + buf.len()]);
+            Ok(())
+        }
+
+        fn erase_sector(&mut self, offset: u32) -> Result<(), StorageError> {
+            let off = offset as usize;
+            self.mem[off..off + SECTOR_SIZE].fill(0xFF);
+            Ok(())
+        }
+
+        fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
+            let off = offset as usize;
+            self.mem[off..off + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    fn probe_store(
+        mem: [u8; SECTOR_SIZE * 5],
+        fa: usize,
+        fb: usize,
+        fd: usize,
+    ) -> KencFlashStorage<ProbeFlash, DummyRng> {
+        let a = 0u32;
+        let b = (SECTOR_SIZE * 2) as u32;
+        let d = (SECTOR_SIZE * 4) as u32;
+        KencFlashStorage::new_unopened(
+            ProbeFlash {
+                mem,
+                a_off: a,
+                b_off: b,
+                dek_off: d,
+                a_reads: 0,
+                b_reads: 0,
+                dek_reads: 0,
+                fail_a_from: fa,
+                fail_b_from: fb,
+                fail_dek_from: fd,
+            },
+            DummyRng(0x91),
+            a,
+            b,
+            d,
+        )
+    }
+
+    fn probe_valid_image() -> [u8; SECTOR_SIZE * 5] {
+        let mut s = probe_store([0xFFu8; SECTOR_SIZE * 5], 0, 0, 0);
+        s.init_in_place().expect("probe seed open");
+        s.write("role.bin", &[3]).expect("probe seed write");
+        s.flash.as_ref().unwrap().mem
+    }
+
+    /// Audit gap probe K2: Corrupt branch where BOTH legacy-migration attempts fail on I/O (so the
+    /// migration never scrubs `cache` itself). Only `init_in_place`'s own Corrupt-branch
+    /// `self.cache.zeroize()` can leave the cache zeroized.
+    #[test]
+    fn probe_k2_corrupt_with_migration_io_error_zeroizes_cache() {
+        let mut mem = probe_valid_image();
+        mem[0] ^= 0xFF;
+        // a: call 1 = probe read OK, call 2 = migration read fails; b likewise.
+        let mut s = probe_store(mem, 2, 2, 0);
+        assert_eq!(s.init_in_place(), Err(StorageError::Corrupt));
+        assert_eq!(s.dek, [0u8; 32]);
+        assert!(
+            s.debug_cache_is_zeroized(),
+            "K2: Corrupt branch must zeroize cache itself"
+        );
+        assert!(s.poisoned);
+    }
+
+    /// Audit gap probe P1 / K0b+entry: re-running `init_in_place` on an OPEN store whose DEK read
+    /// now fails must re-latch `poisoned` and leave `dek` zeroized.
+    #[test]
+    fn probe_p1_reinit_of_open_store_failing_dek_read_relatches_and_zeroizes() {
+        let mem = probe_valid_image();
+        // dek call 1 (first open) OK, dek call 2 (re-init) fails.
+        let mut s = probe_store(mem, 0, 0, 2);
+        s.init_in_place().expect("first open");
+        assert!(!s.poisoned);
+        assert_ne!(s.dek, [0u8; 32]);
+        assert_eq!(s.init_in_place(), Err(StorageError::Io));
+        assert!(s.poisoned, "P1: failed re-init must re-latch poisoned");
+        assert_eq!(
+            s.dek, [0u8; 32],
+            "K0b+entry: failed re-init must zeroize dek"
+        );
+        assert!(s.write("role.bin", &[1]).is_err());
+    }
 }
