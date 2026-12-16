@@ -3850,8 +3850,13 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                     || self.check_local_tx_budget(est_ack).is_ok()
                                 {
                                     if let Ok(ack_seq) = self.alloc_seq() {
-                                        let ack_hops =
-                                            compute_ack_hop_budget(&hdr, self.local_max_hops);
+                                        // Re-ACK path ONLY: use `min(hdr.hop_start, local_max_hops)`
+                                        // (`3` on current firmware) rather than observed hops taken
+                                        // on the triggering duplicate copy, so an asymmetric link
+                                        // where the duplicate arrives with 0 hops taken still emits
+                                        // a full-budget flooded re-ACK back to the sender.
+                                        // The first-ACK path below remains unchanged.
+                                        let ack_hops = hdr.hop_start.min(self.local_max_hops);
                                         let hops_obs = hdr.hop_start.saturating_sub(hdr.hop_limit);
                                         let sack_bitmap =
                                             self.replay_sack_bitmap(hdr.src_id, hdr.epoch, hdr.seq);

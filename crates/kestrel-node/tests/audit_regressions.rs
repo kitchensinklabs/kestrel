@@ -7383,3 +7383,96 @@ fn d31_r2_rapid_beacons_end_to_end_cannot_displace_honest_tombstones() {
         assert!(node.neighbor_tombstones().contains(hid.node_id()));
     }
 }
+
+/// Re-ACK constant hop budget (`min(hdr.hop_start, local_max_hops)`):
+/// - First ACK on a 0-hop copy (`hop_start == hop_limit == 3`) stays direct (`0` hops, unchanged).
+/// - Duplicate re-ACK triggered by a copy showing 0 hops taken (`hop_start == hop_limit == 3`)
+///   goes out flooded with budget `3` (`min(3, 3)`).
+/// - Re-ACK remains bounded by both authenticated `hdr.hop_start` (`hop_start == 2` -> `2`) and
+///   `local_max_hops` (`hop_start == 4` -> `3`).
+#[test]
+fn reack_constant_hop_budget_uses_min_hop_start_local_max_hops_on_zero_hop_duplicate() {
+    let mut alice = mk_node("reack-const3-alice", NodeRole::Client);
+    let mut bob = mk_node("reack-const3-bob", NodeRole::Client);
+    let alice_id = *alice.identity().node_id();
+    let bob_id = *bob.identity().node_id();
+    pin(&mut alice, bob.identity());
+    pin(&mut bob, alice.identity());
+    let (sa, sb) = handshake(alice.identity(), bob.identity(), "reack-const3");
+    alice.install_dm_session(bob_id, sa).unwrap();
+    bob.install_dm_session(alice_id, sb).unwrap();
+
+    let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+    let mut t = 1_000u64;
+    for (dm_hop_start, expected_reack_hops, label) in [
+        (3u8, 3u8, "default hop_start=3 -> re-ACK budget 3"),
+        (
+            2u8,
+            2u8,
+            "smaller hop_start=2 -> bounded by authenticated hop_start",
+        ),
+        (
+            4u8,
+            3u8,
+            "larger hop_start=4 -> bounded by local_max_hops=3",
+        ),
+    ] {
+        let dm_len = alice
+            .send_dm_directed(
+                bob_id,
+                &text_cbor(label),
+                dm_hop_start,
+                true,
+                false,
+                None,
+                t,
+                false,
+                &mut buf,
+            )
+            .unwrap();
+        let dm = buf[..dm_len].to_vec();
+        let dm_hdr = FrameHeader::decode(&dm, LORA_MAX_FRAME_LEN).unwrap();
+        assert_eq!(dm_hdr.hop_start, dm_hop_start);
+        assert_eq!(dm_hdr.hop_limit, dm_hop_start, "setup: 0 hops taken");
+
+        // 1. First ACK path MUST remain unchanged: 0 hops taken -> 0-hop direct first ACK!
+        let first = rx(&mut bob, &dm, t);
+        assert!(matches!(first.event, RxEvent::DmDelivered { .. }));
+        assert_ne!(first.ack.len(), 0);
+        let first_hdr = FrameHeader::decode(&first.ack, LORA_MAX_FRAME_LEN).unwrap();
+        assert_eq!(
+            first_hdr.hop_start, 0,
+            "first-ACK path must remain unchanged (0 hops taken -> hop_start=0) for {label}"
+        );
+        assert_eq!(
+            first_hdr.hop_limit, 0,
+            "first-ACK path must remain unchanged (0 hops taken -> hop_limit=0) for {label}"
+        );
+
+        // 2. Duplicate showing 0 hops taken after REACK_COOLDOWN_MS -> flooded re-ACK with
+        //    `min(hdr.hop_start, local_max_hops)`!
+        t += 1_500;
+        let dup = rx(&mut bob, &dm, t);
+        assert_eq!(dup.event, RxEvent::Dropped(DropReason::Replay));
+        assert_ne!(dup.ack.len(), 0, "re-ACK must be emitted for {label}");
+        let reack_hdr = FrameHeader::decode(&dup.ack, LORA_MAX_FRAME_LEN).unwrap();
+        assert_eq!(reack_hdr.next_hop, 0, "re-ACK must always flood");
+        assert_eq!(
+            reack_hdr.hop_start, expected_reack_hops,
+            "re-ACK hop_start mismatch for {label}"
+        );
+        assert_eq!(
+            reack_hdr.hop_limit, expected_reack_hops,
+            "re-ACK hop_limit mismatch for {label}"
+        );
+
+        // Verify Alice accepts the flooded re-ACK cleanly.
+        let ack_rx = rx(&mut alice, &dup.ack, t + 100);
+        assert!(
+            matches!(ack_rx.event, RxEvent::AckVerified { .. }),
+            "Alice must verify flooded re-ACK for {label}: {:?}",
+            ack_rx.event
+        );
+        t += 5_000;
+    }
+}
