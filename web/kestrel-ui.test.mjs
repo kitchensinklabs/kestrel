@@ -264,16 +264,32 @@ test("sendCommand neutralizes CRLF and control-byte serial injection", async () 
   assert.ok(__testHooks.state.consoleLines[0].endsWith("> group hello factory_reset"));
 });
 
-test("W4 & W7: plaintext_cli_disabled surfaces prod notice and non-string JSON event fields never throw", () => {
+test("W4 & W7: exact [KESTREL ERR] plaintext_cli_disabled surfaces prod notice (chat text cannot spoof) and non-string JSON event fields never throw", () => {
+  // Negative check: mesh chat text containing "plaintext_cli_disabled" MUST NOT flip connection UI to Prod.
+  byId.get("connText").textContent = "USB Serial · 115200";
   __testHooks.state.consoleLines.length = 0;
   __testHooks.handleParsedSerial({
     source: "log",
+    tag: "GROUP_RX",
+    kv: { from: "2be4", text: "plaintext_cli_disabled" },
+    line: "[KESTREL GROUP_RX] from=2be4 text=plaintext_cli_disabled",
+  });
+  __testHooks.handleParsedSerial({
+    source: "raw",
+    line: "plaintext_cli_disabled",
+  });
+  assert.equal(byId.get("connText").textContent, "USB Serial · 115200");
+  assert.equal(__testHooks.state.consoleLines.some((l) => l.includes("[KESTREL PROD]")), false);
+
+  // Positive check: exact firmware `[KESTREL ERR] plaintext_cli_disabled (use @KS Noise_XX companion)`.
+  __testHooks.handleParsedSerial({
+    source: "log",
     tag: "ERR",
-    kv: { err: "plaintext_cli_disabled" },
-    line: "[KESTREL ERR] err=plaintext_cli_disabled",
+    kv: {},
+    line: "[KESTREL ERR] plaintext_cli_disabled (use @KS Noise_XX companion)",
   });
   assert.match(byId.get("connText").textContent, /Prod \(use kestrel-cli Noise_XX\)/);
-  assert.ok(__testHooks.state.consoleLines.some((l) => l.includes("plaintext_cli_disabled")));
+  assert.ok(__testHooks.state.consoleLines.some((l) => l.includes("[KESTREL PROD]")));
 
   const beforeCount = __testHooks.state.messages.length;
   __testHooks.handleParsedSerial({

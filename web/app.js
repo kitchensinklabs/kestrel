@@ -435,15 +435,13 @@ function handleParsedSerial(parsed) {
     }
     return;
   }
-  if (parsed.source === "raw" && typeof parsed.line === "string" && parsed.line.includes("plaintext_cli_disabled")) {
-    if (serialPollTimer) { clearInterval(serialPollTimer); serialPollTimer = null; }
-    setConnectionUi("serial", "USB Serial · Prod (use kestrel-cli Noise_XX)");
-    logConsole("[KESTREL PROD] Production board refuses plaintext CLI (`plaintext_cli_disabled`). Use authenticated `kestrel-cli` Noise_XX companion over USB, or flash a `bench-dev` build for direct browser serial control.");
-    return;
-  }
   if (parsed.source === "log") {
     const { tag, kv, line } = parsed;
-    if (typeof line === "string" && line.includes("plaintext_cli_disabled")) {
+    if (
+      tag === "ERR" &&
+      typeof line === "string" &&
+      line.startsWith("[KESTREL ERR] plaintext_cli_disabled")
+    ) {
       if (serialPollTimer) { clearInterval(serialPollTimer); serialPollTimer = null; }
       setConnectionUi("serial", "USB Serial · Prod (use kestrel-cli Noise_XX)");
       logConsole("[KESTREL PROD] Production board refuses plaintext CLI (`plaintext_cli_disabled`). Use authenticated `kestrel-cli` Noise_XX companion over USB, or flash a `bench-dev` build for direct browser serial control.");
