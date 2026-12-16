@@ -7243,6 +7243,21 @@ fn d31_r3_lapsed_established_entries_do_not_bypass_ka25() {
         "R3 (ADM-2c): 12 lapsed established Sybils evicted from KeyStore must be capped at 8/10s by KA-25, got {accepted}"
     );
     assert!(node.security_counters().rate_limit_drops >= rl_before + 4);
+
+    // G8(a) (`A4-1` mutant killer): Draft 3.3 A4 refreshes ANY resident hop-0 LoRa entry BEFORE
+    // KA-25, so ALL 12 lapsed established residents — including the 4 dropped by KA-25 from
+    // KeyStore re-entry — MUST be live established again after the burst!
+    let live_after = sybils
+        .iter()
+        .filter(|sid| {
+            node.neighbor_table()
+                .is_live_established(sid.node_id(), t + 1_000)
+        })
+        .count();
+    assert_eq!(
+        live_after, 12,
+        "G8(a) (A4-1): all 12 lapsed established residents must refresh before KA-25 even when KA-25 drops 4 of them, got {live_after}/12"
+    );
 }
 
 /// R5 (T-17b & NEW-3 mutant killers): An entry created by a `LINK_CONTROL` probe MUST NOT
