@@ -30,4 +30,9 @@ name = "stateful_node_bridge"
 path = "fuzz_targets/stateful_node_bridge.rs"
 doc = false
 
+[[bin]]
+name = "neighbor_table_signed"
+path = "fuzz_targets/neighbor_table_signed.rs"
+doc = false
+
 [workspace]

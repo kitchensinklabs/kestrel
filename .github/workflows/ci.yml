@@ -152,7 +152,7 @@ jobs:
         with:
           toolchain: "nightly-2026-12-14"
           targets: x86_64-unknown-linux-gnu
-      - name: Build and smoke-fuzz all 3 existing libFuzzer targets (C4/C-S2/C-S3; neighbor_table_signed split into A7-based follow-up)
+      - name: Build and smoke-fuzz all 4 libFuzzer targets (C4/C5/C-S2/C-S3)
         run: |
           secs=30
           if [ "${{ github.event_name }}" = "schedule" ]; then
@@ -160,9 +160,14 @@ jobs:
           fi
           RUSTFLAGS="-C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=4 -C llvm-args=-sanitizer-coverage-inline-8bit-counters -C llvm-args=-sanitizer-coverage-pc-table -C llvm-args=-sanitizer-coverage-trace-compares -C debug-assertions=on -C overflow-checks=on" \
             cargo build --locked --release --manifest-path fuzz/Cargo.toml --target x86_64-unknown-linux-gnu --bins
-          for bin in wire_cbor beacon_ota_kenc stateful_node_bridge; do
+          for bin in wire_cbor beacon_ota_kenc stateful_node_bridge neighbor_table_signed; do
             echo "=== fuzz $bin (${secs}s) ==="
-            "fuzz/target/x86_64-unknown-linux-gnu/release/$bin" -max_total_time="$secs" -len_control=0 -max_len=1024
+            if [ -d "fuzz/seeds/$bin" ]; then
+              cp -r "fuzz/seeds/$bin" "/tmp/fuzz-corpus-$bin"
+              "fuzz/target/x86_64-unknown-linux-gnu/release/$bin" "/tmp/fuzz-corpus-$bin" -max_total_time="$secs" -len_control=0 -max_len=1024
+            else
+              "fuzz/target/x86_64-unknown-linux-gnu/release/$bin" -max_total_time="$secs" -len_control=0 -max_len=1024
+            fi
           done
 
   license-and-advisory-gate:
