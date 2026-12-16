@@ -5,16 +5,21 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # Nightly longer libFuzzer smoke run across all fuzz targets (C4/C5).
+    - cron: '0 4 * * *'
 
 jobs:
   check-and-test:
     runs-on: ubuntu-latest
     steps:
+      # TODO(C10 online): pin GitHub Actions to full commit SHAs once online.
       - uses: actions/checkout@v4
         env:
           GIT_DEFAULT_HASH: sha256
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           components: clippy, rustfmt
           targets: >
             thumbv7em-none-eabihf
@@ -23,7 +28,7 @@ jobs:
             riscv32imafc-unknown-none-elf
       - name: Verify SPDX license headers
         run: |
-          missing=$(find crates firmware \( -name '*.rs' -o -name '*.c' -o -name '*.h' \) -exec grep -L 'SPDX-License-Identifier: Apache-2.0 OR MIT' {} +)
+          missing=$(find crates firmware fuzz reference -path '*/target' -prune -o \( -name '*.rs' -o -name '*.c' -o -name '*.h' -o -name '*.py' \) -type f -exec grep -L 'SPDX-License-Identifier: Apache-2.0 OR MIT' {} +)
           if [ -n "$missing" ]; then
             echo "Missing SPDX header in: $missing"
             exit 1
@@ -32,19 +37,25 @@ jobs:
         run: |
           cargo fmt --all -- --check
           (cd firmware/kestrel-bench-app && cargo fmt -- --check)
+          (cd firmware/nrf52840 && cargo fmt -- --check)
+          (cd firmware/esp32p4 && cargo fmt -- --check)
+          (cd firmware/esp32s3 && cargo fmt -- --check)
+          (cd fuzz && cargo fmt -- --check)
       - name: Clippy (zero warnings, no panic/unwrap/index)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Host unit tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
       - name: Firmware engine (kestrel-bench-app) clippy & host tests (production + bench-dev)
         run: |
-          (cd firmware/kestrel-bench-app && cargo clippy --all-targets -- -D warnings && cargo test)
-          (cd firmware/kestrel-bench-app && cargo clippy --all-targets --features insecure-bench-group,debug-plaintext-cli -- -D warnings && cargo test --features insecure-bench-group,debug-plaintext-cli)
+          (cd firmware/kestrel-bench-app && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked)
+          (cd firmware/kestrel-bench-app && cargo clippy --locked --all-targets --features insecure-bench-group,debug-plaintext-cli -- -D warnings && cargo test --locked --features insecure-bench-group,debug-plaintext-cli)
+      - name: Fuzz targets compile & clippy check (C4/C5)
+        run: cargo clippy --manifest-path fuzz/Cargo.toml --bins -- -D warnings
       - name: Web Console protocol & UI security tests
         run: node --test web/kestrel-proto.test.mjs web/kestrel-ui.test.mjs
       - name: C11 FFI static library & ABI integration test
         run: |
-          cargo build -p kestrel-ffi --release
+          cargo build --locked -p kestrel-ffi --release
           cc -std=c11 -Wall -Wextra -Werror \
             -Icrates/kestrel-ffi/include \
             crates/kestrel-ffi/tests/c_abi_test.c \
@@ -52,26 +63,32 @@ jobs:
             -lpthread -ldl -lm \
             -o /tmp/kestrel_c_abi_test
           /tmp/kestrel_c_abi_test
-      - name: Python reference vectors, tamper sweep & nRF52 DFU tool tests
+      - name: Python reference vectors, regeneration diff, ref unit tests, tamper sweep & nRF52 DFU tests (C7/C8/C10)
         run: |
-          python3 -m pip install --quiet cryptography
+          python3 -m pip install --quiet cryptography==46.0.5
           python3 tests/verify_vectors.py
+          python3 tests/generate_vectors.py
+          git diff --exit-code tests/vectors
+          python3 -m unittest reference/test_kestrel_ref.py -v
           python3 tests/tamper_sweep.py
           python3 tools/test_nrf52_dfu.py -v
       - name: Cross-check no_std embedded targets (nRF52840/STM32WL, nRF54L/RP2350, ESP32-P4)
         run: |
-          cargo check -p kestrel-core -p kestrel-hal -p kestrel-radio-sx126x -p kestrel-node --target thumbv7em-none-eabihf
-          cargo check -p kestrel-core -p kestrel-hal -p kestrel-radio-sx126x -p kestrel-node --target thumbv8m.main-none-eabihf
-          cargo check -p kestrel-core -p kestrel-hal -p kestrel-radio-sx126x -p kestrel-node --target riscv32imac-unknown-none-elf
-          cargo check -p kestrel-core -p kestrel-hal -p kestrel-radio-sx126x -p kestrel-node --target riscv32imafc-unknown-none-elf
-          cargo check -p kestrel-ffi --no-default-features --target thumbv7em-none-eabihf
-          cargo check -p kestrel-ffi --no-default-features --target riscv32imac-unknown-none-elf
-          (cd firmware/kestrel-bench-app && cargo check --target thumbv7em-none-eabihf && cargo check --target thumbv8m.main-none-eabihf && cargo check --target riscv32imafc-unknown-none-elf)
-      - name: Cross-build & enforce static stack-frame + ELF entry-point guards (nRF52840 & ESP32-P4)
+          cargo check --locked -p kestrel-core -p kestrel-hal -p kestrel-radio-sx126x -p kestrel-node --target thumbv7em-none-eabihf
+          cargo check --locked -p kestrel-core -p kestrel-hal -p kestrel-radio-sx126x -p kestrel-node --target thumbv8m.main-none-eabihf
+          cargo check --locked -p kestrel-core -p kestrel-hal -p kestrel-radio-sx126x -p kestrel-node --target riscv32imac-unknown-none-elf
+          cargo check --locked -p kestrel-core -p kestrel-hal -p kestrel-radio-sx126x -p kestrel-node --target riscv32imafc-unknown-none-elf
+          cargo check --locked -p kestrel-ffi --no-default-features --target thumbv7em-none-eabihf
+          cargo check --locked -p kestrel-ffi --no-default-features --target riscv32imac-unknown-none-elf
+          (cd firmware/kestrel-bench-app && cargo check --locked --target thumbv7em-none-eabihf && cargo check --locked --target thumbv8m.main-none-eabihf && cargo check --locked --target riscv32imafc-unknown-none-elf)
+      - name: Clippy, cross-build (-D warnings) & enforce static stack-frame + ELF entry-point guards (nRF52840 & ESP32-P4, C2/C3)
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq gcc-arm-none-eabi libnewlib-arm-none-eabi libnewlib-dev llvm
+          for feat in techo "techo,ble-peripheral" "techo-lite,ble-peripheral" "dongle,ble-peripheral" "dongle-nordic,ble-peripheral" "techo,bench-dev"; do
+            (cd firmware/nrf52840 && BINDGEN_EXTRA_CLANG_ARGS="-isystem /usr/include/newlib" cargo clippy --locked --no-default-features --features "$feat" -- -D warnings)
+          done
           for feat in techo techo-lite dongle dongle-nordic "techo,bench-dev" "techo-lite,bench-dev" "dongle,bench-dev" "dongle,ble-peripheral" "dongle-nordic,ble-peripheral" "techo,ble-peripheral" "techo-lite,ble-peripheral"; do
-            (cd firmware/nrf52840 && BINDGEN_EXTRA_CLANG_ARGS="-isystem /usr/include/newlib" cargo build --release --no-default-features --features "$feat" --config profile.release.strip=false --config profile.release.debug=1)
+            (cd firmware/nrf52840 && BINDGEN_EXTRA_CLANG_ARGS="-isystem /usr/include/newlib" cargo rustc --locked --release --no-default-features --features "$feat" --config profile.release.strip=false --config profile.release.debug=1 -- -D warnings)
             elf="firmware/nrf52840/target/thumbv7em-none-eabihf/release/kestrel-fw-nrf52840"
             python3 tools/check_stack_frames.py --max-pct 25 --min-stack-region-bytes 81920 "$elf"
             # KC-96: Verify exact .vector_table link address (0x00001000 for dongle-nordic*, 0x00026000 for Adafruit targets).
@@ -86,10 +103,13 @@ jobs:
             fi
             echo "[PASS] $feat .vector_table=0x$vt_addr"
           done
-          (cd firmware/esp32p4 && cargo build --release)
-          python3 tools/check_stack_frames.py --max-pct 50 firmware/esp32p4/target/riscv32imafc-unknown-none-elf/release/kestrel-fw-esp32p4
-          (cd firmware/esp32p4 && cargo build --release --features bench-dev)
-          python3 tools/check_stack_frames.py --max-pct 50 firmware/esp32p4/target/riscv32imafc-unknown-none-elf/release/kestrel-fw-esp32p4
+          (cd firmware/esp32p4 && cargo clippy --locked -- -D warnings && cargo clippy --locked --features bench-dev -- -D warnings)
+          # C3: Tighten ESP32-P4 to the agreed M1 25% single-frame cap and a 256 KiB stack-region floor
+          # (measured P4 stack region is ~409.9 KiB with 17.0% max frame).
+          (cd firmware/esp32p4 && cargo rustc --locked --release -- -D warnings)
+          python3 tools/check_stack_frames.py --max-pct 25 --min-stack-region-bytes 262144 firmware/esp32p4/target/riscv32imafc-unknown-none-elf/release/kestrel-fw-esp32p4
+          (cd firmware/esp32p4 && cargo rustc --locked --release --features bench-dev -- -D warnings)
+          python3 tools/check_stack_frames.py --max-pct 25 --min-stack-region-bytes 262144 firmware/esp32p4/target/riscv32imafc-unknown-none-elf/release/kestrel-fw-esp32p4
 
   esp32s3-firmware:
     runs-on: ubuntu-latest
@@ -97,20 +117,47 @@ jobs:
       - uses: actions/checkout@v4
         env:
           GIT_DEFAULT_HASH: sha256
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install Espressif Xtensa Rust toolchain (esp32s3) & LLVM tools
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - name: Install Espressif Xtensa Rust toolchain (esp32s3) & LLVM tools (C10)
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq llvm
-          cargo install espup --locked
-          espup install --targets esp32s3 --log-level warn
-      - name: Cross-build & enforce <=25% static stack-frame guards (ESP32-S3 incl. T-Dongle-S3)
+          cargo install espup --version 0.19.0 --locked
+          espup install --targets esp32s3 --toolchain-version 1.97.0.0 --log-level warn
+      - name: Clippy, cross-build (-D warnings) & enforce <=25% static stack-frame guards (ESP32-S3 prod + bench-dev, C2/C6)
         run: |
           source "$HOME/export-esp.sh"
-          for feat in tdongle-s3 "tdongle-s3,bench-dev" t3s3 "t3s3,bench-dev" tdeck xiao-s3 t5s3-pro station-g2 heltec-paper; do
-            (cd firmware/esp32s3 && cargo +esp build --release --no-default-features --features "$feat" --config profile.release.strip=false --config profile.release.debug=1)
+          for feat in tdeck t3s3 tdongle-s3 station-g2 heltec-paper xiao-s3 t5s3-pro; do
+            (cd firmware/esp32s3 && cargo +esp clippy --locked --no-default-features --features "$feat" -- -D warnings)
+          done
+          for feat in tdongle-s3 "tdongle-s3,bench-dev" t3s3 "t3s3,bench-dev" tdeck "tdeck,bench-dev" xiao-s3 "xiao-s3,bench-dev" t5s3-pro "t5s3-pro,bench-dev" station-g2 "station-g2,bench-dev" heltec-paper "heltec-paper,bench-dev"; do
+            (cd firmware/esp32s3 && cargo +esp rustc --locked --release --no-default-features --features "$feat" --config profile.release.strip=false --config profile.release.debug=1 -- -D warnings)
             elf="firmware/esp32s3/target/xtensa-esp32s3-none-elf/release/kestrel-fw-esp32s3"
             python3 tools/check_stack_frames.py --max-pct 25 --min-stack-region-bytes 81920 "$elf"
             echo "[PASS] esp32s3 ($feat)"
+          done
+
+  fuzz-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - name: Build and smoke-fuzz all 4 libFuzzer targets (C4/C5)
+        run: |
+          secs=30
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            secs=300
+          fi
+          RUSTFLAGS="-C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=4 -C llvm-args=-sanitizer-coverage-inline-8bit-counters -C llvm-args=-sanitizer-coverage-pc-table -C llvm-args=-sanitizer-coverage-trace-compares -C debug-assertions=on -C overflow-checks=on" \
+            cargo build --release --manifest-path fuzz/Cargo.toml --target x86_64-unknown-linux-gnu --bins
+          for bin in wire_cbor beacon_ota_kenc stateful_node_bridge neighbor_table_signed; do
+            echo "=== fuzz $bin (${secs}s) ==="
+            "fuzz/target/x86_64-unknown-linux-gnu/release/$bin" -max_total_time="$secs"
           done
 
   license-and-advisory-gate:
@@ -131,6 +178,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ocaml
+          # TODO(C10 online): add sha256sum -c verification for proverif2.05.tar.gz once online.
           curl -fsSL https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz -o /tmp/proverif.tar.gz
           tar -xzf /tmp/proverif.tar.gz -C /tmp
           (cd /tmp/proverif2.05 && ./build -nointeract)

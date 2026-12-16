@@ -161,31 +161,40 @@ impl<'a> Rle16B64Encoder<'a> {
         const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut b64 = [0u8; 72];
         let mut o = 0usize;
-        let mut i = 0usize;
-        while i < self.raw_len {
-            let b0 = self.raw_chunk[i];
-            let has1 = i + 1 < self.raw_len;
-            let has2 = i + 2 < self.raw_len;
-            let b1 = if has1 { self.raw_chunk[i + 1] } else { 0 };
-            let b2 = if has2 { self.raw_chunk[i + 2] } else { 0 };
-            b64[o] = B64[usize::from(b0 >> 2)];
-            b64[o + 1] = B64[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))];
-            b64[o + 2] = if has1 {
-                B64[usize::from(((b1 & 0x0F) << 2) | (b2 >> 6))]
-            } else {
-                b'='
-            };
-            b64[o + 3] = if has2 {
-                B64[usize::from(b2 & 0x3F)]
-            } else {
-                b'='
-            };
-            o += 4;
-            i += 3;
+        for tri in self.raw_chunk.get(..self.raw_len).unwrap_or(&[]).chunks(3) {
+            let b0 = tri.first().copied().unwrap_or(0);
+            let has1 = tri.len() > 1;
+            let has2 = tri.len() > 2;
+            let b1 = tri.get(1).copied().unwrap_or(0);
+            let b2 = tri.get(2).copied().unwrap_or(0);
+            let enc = [
+                B64.get(usize::from(b0 >> 2)).copied().unwrap_or(b'='),
+                B64.get(usize::from(((b0 & 0x03) << 4) | (b1 >> 4)))
+                    .copied()
+                    .unwrap_or(b'='),
+                if has1 {
+                    B64.get(usize::from(((b1 & 0x0F) << 2) | (b2 >> 6)))
+                        .copied()
+                        .unwrap_or(b'=')
+                } else {
+                    b'='
+                },
+                if has2 {
+                    B64.get(usize::from(b2 & 0x3F)).copied().unwrap_or(b'=')
+                } else {
+                    b'='
+                },
+            ];
+            if let Some(dst) = b64.get_mut(o..o + 4) {
+                dst.copy_from_slice(&enc);
+                o += 4;
+            }
         }
-        b64[o] = b'\r';
-        b64[o + 1] = b'\n';
-        if let Ok(s) = core::str::from_utf8(b64.get(..o + 2).unwrap_or(&[])) {
+        if let Some(tail) = b64.get_mut(o..o + 2) {
+            tail.copy_from_slice(b"\r\n");
+            o += 2;
+        }
+        if let Ok(s) = core::str::from_utf8(b64.get(..o).unwrap_or(&[])) {
             (self.emit)(s);
         }
         self.raw_len = 0;
@@ -194,11 +203,10 @@ impl<'a> Rle16B64Encoder<'a> {
     fn emit_run(&mut self, count: u16, color: u16) {
         let cnt = count.to_le_bytes();
         let col = color.to_le_bytes();
-        self.raw_chunk[self.raw_len] = cnt[0];
-        self.raw_chunk[self.raw_len + 1] = cnt[1];
-        self.raw_chunk[self.raw_len + 2] = col[0];
-        self.raw_chunk[self.raw_len + 3] = col[1];
-        self.raw_len += 4;
+        if let Some(dst) = self.raw_chunk.get_mut(self.raw_len..self.raw_len + 4) {
+            dst.copy_from_slice(&[cnt[0], cnt[1], col[0], col[1]]);
+            self.raw_len += 4;
+        }
         if self.raw_len == self.raw_chunk.len() {
             self.flush_b64();
         }
@@ -483,8 +491,13 @@ pub mod oled {
                     self.draw_str_page(4, 0, fl.as_str(), false);
                 } else {
                     let start = s.chat_count.saturating_sub(3);
-                    for (slot, i) in (start..s.chat_count).enumerate() {
-                        let e = &s.chat_log[i];
+                    for (slot, e) in s
+                        .chat_log
+                        .get(start..s.chat_count)
+                        .unwrap_or(&[])
+                        .iter()
+                        .enumerate()
+                    {
                         let row_meta = 1 + slot * 2;
                         let row_txt = 2 + slot * 2;
                         let src_s = core::str::from_utf8(&e.src_short).unwrap_or("????");
@@ -682,14 +695,15 @@ pub mod oled {
                 return;
             }
             const OLED_ON: u16 = ((64u16 & 0xF8) << 8) | ((196u16 & 0xFC) << 3) | (255u16 >> 3);
-            const OLED_OFF: u16 = ((6u16 & 0xF8) << 8) | ((10u16 & 0xFC) << 3) | (16u16 >> 3);
+            // RGB565(6, 10, 16): R=6 maps to 0 in 5-bit red channel.
+            const OLED_OFF: u16 = ((10u16 & 0xFC) << 3) | (16u16 >> 3);
             let mut enc = Rle16B64Encoder::new(128, 64, emit);
             for y in 0..64usize {
                 let page = y / 8;
                 let bit = 1u8 << (y % 8);
                 let row_base = page * 128;
                 for x in 0..128usize {
-                    let on = (self.fb[row_base + x] & bit) != 0;
+                    let on = (self.fb.get(row_base + x).copied().unwrap_or(0) & bit) != 0;
                     enc.push_pixel(if on { OLED_ON } else { OLED_OFF });
                 }
             }
@@ -940,8 +954,11 @@ pub mod tft {
             }
             for py in y0..y1 {
                 let row = usize::from(py - self.y_start) * usize::from(WIDTH);
-                for px in x..x1 {
-                    self.pixels[row + usize::from(px)] = color;
+                if let Some(dst) = self
+                    .pixels
+                    .get_mut(row + usize::from(x)..row + usize::from(x1))
+                {
+                    dst.fill(color);
                 }
             }
         }
@@ -961,12 +978,10 @@ pub mod tft {
                 }
                 let dst_row = usize::from(py - self.y_start) * usize::from(WIDTH);
                 for col in 0..6usize {
-                    let on = if row < 7 && col < 5 {
-                        (g[col] & (1 << row)) != 0
-                    } else {
-                        false
-                    };
-                    self.pixels[dst_row + usize::from(x) + col] = if on { fg } else { bg };
+                    let on = row < 7 && g.get(col).is_some_and(|&bits| (bits & (1 << row)) != 0);
+                    if let Some(px) = self.pixels.get_mut(dst_row + usize::from(x) + col) {
+                        *px = if on { fg } else { bg };
+                    }
                 }
             }
         }
@@ -981,11 +996,7 @@ pub mod tft {
             let g = glyph_5x7(ch);
             for row in 0..8usize {
                 for col in 0..6usize {
-                    let on = if row < 7 && col < 5 {
-                        (g[col] & (1 << row)) != 0
-                    } else {
-                        false
-                    };
+                    let on = row < 7 && g.get(col).is_some_and(|&bits| (bits & (1 << row)) != 0);
                     let color = if on { fg } else { bg };
                     for dy in 0..2usize {
                         let py = y + (row * 2 + dy) as u16;
@@ -995,7 +1006,9 @@ pub mod tft {
                         let dst_row = usize::from(py - self.y_start) * usize::from(WIDTH);
                         for dx in 0..2usize {
                             let px = usize::from(x) + col * 2 + dx;
-                            self.pixels[dst_row + px] = color;
+                            if let Some(cell) = self.pixels.get_mut(dst_row + px) {
+                                *cell = color;
+                            }
                         }
                     }
                 }
@@ -1191,8 +1204,10 @@ pub mod tft {
                     }
                     if let Some(e) = s.chat_log.get(i) {
                         if s.chat_filter.matches(e) {
-                            matched[mcount] = i;
-                            mcount += 1;
+                            if let Some(slot) = matched.get_mut(mcount) {
+                                *slot = i;
+                                mcount += 1;
+                            }
                         }
                     }
                 }
@@ -1209,8 +1224,12 @@ pub mod tft {
                     );
                 } else {
                     for slot in 0..mcount {
-                        let idx = matched[mcount - 1 - slot];
-                        let entry = &s.chat_log[idx];
+                        let Some(&idx) = matched.get(mcount - 1 - slot) else {
+                            continue;
+                        };
+                        let Some(entry) = s.chat_log.get(idx) else {
+                            continue;
+                        };
                         let y0 = 60 + (slot as u16) * 36;
                         let col = origin_color(entry.src_net_family, entry.trust_tier, &p);
                         let tm = match entry.trust_tier {
@@ -1299,9 +1318,8 @@ pub mod tft {
                 if s.peer_count == 0 {
                     draw_text_2x(c, 14, 100, "WAITING FOR BEACONS...", 24, p.muted, p.card);
                 } else {
-                    for i in 0..s.peer_count.min(4) {
+                    for (i, peer) in s.peer_list.iter().enumerate().take(s.peer_count.min(4)) {
                         let y0 = 72 + (i as u16) * 32;
-                        let peer = &s.peer_list[i];
                         let is_sel = s.selected_peer == Some(peer.node_id);
                         let id_s = core::str::from_utf8(&peer.id_hex).unwrap_or("?");
                         let id8 = id_s.get(..8).unwrap_or("?");
@@ -1439,8 +1457,12 @@ pub mod tft {
                         p.card,
                     );
                 } else {
-                    for i in 0..usize::from(s.gw_rule_count).min(4) {
-                        let r = &s.gw_rules[i];
+                    for (i, r) in s
+                        .gw_rules
+                        .iter()
+                        .enumerate()
+                        .take(usize::from(s.gw_rule_count).min(4))
+                    {
                         let st_s = core::str::from_utf8(
                             r.src_tag.get(..usize::from(r.src_tag_len)).unwrap_or(&[]),
                         )
@@ -1768,13 +1790,16 @@ pub mod tft {
                 if a.chat_filter != b.chat_filter || a.chat_count != b.chat_count {
                     return false;
                 }
-                for i in 0..a.chat_count.min(6) {
-                    let ea = &a.chat_log[i];
-                    let eb = &b.chat_log[i];
+                for (ea, eb) in a
+                    .chat_log
+                    .iter()
+                    .zip(b.chat_log.iter())
+                    .take(a.chat_count.min(6))
+                {
                     if ea.text_len != eb.text_len
                         || ea.ack_state != eb.ack_state
                         || ea.src_short != eb.src_short
-                        || ea.text[..ea.text_len] != eb.text[..eb.text_len]
+                        || ea.text.get(..ea.text_len) != eb.text.get(..eb.text_len)
                     {
                         return false;
                     }
@@ -1813,9 +1838,9 @@ pub mod tft {
                     && a.gw_bridge_master == b.gw_bridge_master
                     && a.geotz.offset_min == b.geotz.offset_min
                     && a.headline_len == b.headline_len
-                    && a.headline[..a.headline_len] == b.headline[..b.headline_len]
+                    && a.headline.get(..a.headline_len) == b.headline.get(..b.headline_len)
                     && a.last_msg_len == b.last_msg_len
-                    && a.last_msg[..a.last_msg_len] == b.last_msg[..b.last_msg_len]
+                    && a.last_msg.get(..a.last_msg_len) == b.last_msg.get(..b.last_msg_len)
             }
         }
     }
@@ -1922,14 +1947,19 @@ pub mod tft {
                 TDECK_SPLASH_RLE4,
                 usize::from(WIDTH) * usize::from(HEIGHT),
                 |alpha, mut run| {
-                    let [hi, lo] = LUT[usize::from(alpha & 0x0F)].to_be_bytes();
+                    let [hi, lo] = LUT
+                        .get(usize::from(alpha & 0x0F))
+                        .copied()
+                        .unwrap_or(0)
+                        .to_be_bytes();
                     while run > 0 {
                         let space = (buf.len() - pos) / 2;
                         let n = run.min(space);
                         for _ in 0..n {
-                            buf[pos] = hi;
-                            buf[pos + 1] = lo;
-                            pos += 2;
+                            if let Some(dst) = buf.get_mut(pos..pos + 2) {
+                                dst.copy_from_slice(&[hi, lo]);
+                                pos += 2;
+                            }
                         }
                         run -= n;
                         if pos == buf.len() {
@@ -1939,8 +1969,10 @@ pub mod tft {
                     }
                 },
             );
-            if pos > 0 {
-                let _ = spi.write(&buf[..pos]);
+            if let Some(tail) = buf.get(..pos) {
+                if !tail.is_empty() {
+                    let _ = spi.write(tail);
+                }
             }
             self.cs.set_high();
         }
@@ -1983,9 +2015,8 @@ pub mod tft {
             self.set_window(x, y, x1, y1);
             let [hi, lo] = color.to_be_bytes();
             let mut chunk = [0u8; 1024];
-            for i in 0..512 {
-                chunk[i * 2] = hi;
-                chunk[i * 2 + 1] = lo;
+            for px in chunk.chunks_exact_mut(2) {
+                px.copy_from_slice(&[hi, lo]);
             }
             let mut pixels = usize::from(x1 - x + 1) * usize::from(y1 - y + 1);
             let mut spi = self.spi.borrow_mut();
@@ -2014,16 +2045,11 @@ pub mod tft {
             let mut buf = [0u8; 96];
             for row in 0..8usize {
                 for col in 0..6usize {
-                    let on = if row < 7 && col < 5 {
-                        (g[col] & (1 << row)) != 0
-                    } else {
-                        false
-                    };
+                    let on = row < 7 && g.get(col).is_some_and(|&bits| (bits & (1 << row)) != 0);
                     let (hi, lo) = if on { (fg_hi, fg_lo) } else { (bg_hi, bg_lo) };
                     let idx = (row * 6 + col) * 2;
                     if let Some(dst) = buf.get_mut(idx..idx + 2) {
-                        dst[0] = hi;
-                        dst[1] = lo;
+                        dst.copy_from_slice(&[hi, lo]);
                     }
                 }
             }
@@ -2048,18 +2074,13 @@ pub mod tft {
             let mut buf = [0u8; 384];
             for row in 0..8usize {
                 for col in 0..6usize {
-                    let on = if row < 7 && col < 5 {
-                        (g[col] & (1 << row)) != 0
-                    } else {
-                        false
-                    };
+                    let on = row < 7 && g.get(col).is_some_and(|&bits| (bits & (1 << row)) != 0);
                     let (hi, lo) = if on { (fg_hi, fg_lo) } else { (bg_hi, bg_lo) };
                     for dy in 0..2usize {
                         for dx in 0..2usize {
                             let idx = ((row * 2 + dy) * 12 + (col * 2 + dx)) * 2;
                             if let Some(dst) = buf.get_mut(idx..idx + 2) {
-                                dst[0] = hi;
-                                dst[1] = lo;
+                                dst.copy_from_slice(&[hi, lo]);
                             }
                         }
                     }
@@ -2168,7 +2189,7 @@ pub mod tft {
                 let mut band = BandCanvas::new(y, pal.bg);
                 render_dashboard(&mut band, &state, true);
                 let rows = usize::from(band.y_end - band.y_start);
-                for &px in &band.pixels[..rows * usize::from(WIDTH)] {
+                for &px in band.pixels.get(..rows * usize::from(WIDTH)).unwrap_or(&[]) {
                     enc.push_pixel(px);
                 }
                 y += 16;
@@ -2288,8 +2309,11 @@ pub mod st7735 {
             }
             for py in y0..y1 {
                 let row = usize::from(py - self.y_start) * usize::from(WIDTH);
-                for px in x..x1 {
-                    self.pixels[row + usize::from(px)] = color;
+                if let Some(dst) = self
+                    .pixels
+                    .get_mut(row + usize::from(x)..row + usize::from(x1))
+                {
+                    dst.fill(color);
                 }
             }
         }
@@ -2309,12 +2333,10 @@ pub mod st7735 {
                 }
                 let dst_row = usize::from(py - self.y_start) * usize::from(WIDTH);
                 for col in 0..6usize {
-                    let on = if row < 7 && col < 5 {
-                        (g[col] & (1 << row)) != 0
-                    } else {
-                        false
-                    };
-                    self.pixels[dst_row + usize::from(x) + col] = if on { fg } else { bg };
+                    let on = row < 7 && g.get(col).is_some_and(|&bits| (bits & (1 << row)) != 0);
+                    if let Some(px) = self.pixels.get_mut(dst_row + usize::from(x) + col) {
+                        *px = if on { fg } else { bg };
+                    }
                 }
             }
         }
@@ -2388,11 +2410,19 @@ pub mod st7735 {
                     c.draw_text(3, 32, "NO MESSAGES YET", 18, p.muted, p.bg);
                 } else {
                     let start = s.chat_count.saturating_sub(2);
-                    for (idx, entry) in s.chat_log[start..s.chat_count].iter().enumerate() {
+                    for (idx, entry) in s
+                        .chat_log
+                        .get(start..s.chat_count)
+                        .unwrap_or(&[])
+                        .iter()
+                        .enumerate()
+                    {
                         let y = 26 + (idx as u16) * 20;
                         let tag = core::str::from_utf8(&entry.tag).unwrap_or("MSG ");
                         let src = core::str::from_utf8(&entry.src_short).unwrap_or("----");
-                        let txt = core::str::from_utf8(&entry.text[..entry.text_len]).unwrap_or("");
+                        let txt =
+                            core::str::from_utf8(entry.text.get(..entry.text_len).unwrap_or(&[]))
+                                .unwrap_or("");
                         let mut meta = LineBuf::<26>::new();
                         let _ = write!(meta, "{} {}", tag.trim(), src);
                         let meta_col = if entry.via_ble { p.ble } else { p.good };
@@ -2408,12 +2438,18 @@ pub mod st7735 {
                 if s.peer_count == 0 {
                     c.draw_text(3, 32, "SCANNING BLE MESH...", 22, p.muted, p.bg);
                 } else {
-                    for (i, pr) in s.peer_list[..s.peer_count.min(4)].iter().enumerate() {
+                    for (i, pr) in s.peer_list.iter().take(s.peer_count.min(4)).enumerate() {
                         let y = 27 + (i as u16) * 10;
                         let id_s = core::str::from_utf8(&pr.id_hex).unwrap_or("?");
                         let mut pl = LineBuf::<26>::new();
                         let pin = if pr.pinned { "*" } else { " " };
-                        let _ = write!(pl, "{}{} E{}", pin, &id_s[..12.min(id_s.len())], pr.epoch);
+                        let _ = write!(
+                            pl,
+                            "{}{} E{}",
+                            pin,
+                            id_s.get(..12.min(id_s.len())).unwrap_or("?"),
+                            pr.epoch
+                        );
                         c.draw_text(3, y, pl.as_str(), 26, p.fg, p.bg);
                     }
                 }
@@ -2515,8 +2551,10 @@ pub mod st7735 {
                 );
                 c.draw_text(3, 38, l3.as_str(), 26, p.fg, p.bg);
 
-                let hl = core::str::from_utf8(&s.headline[..s.headline_len]).unwrap_or("");
-                let lm = core::str::from_utf8(&s.last_msg[..s.last_msg_len]).unwrap_or("");
+                let hl = core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[]))
+                    .unwrap_or("");
+                let lm = core::str::from_utf8(s.last_msg.get(..s.last_msg_len).unwrap_or(&[]))
+                    .unwrap_or("");
                 let line4 = if !lm.is_empty() {
                     lm
                 } else if !s.radio_ok {
@@ -2672,14 +2710,19 @@ pub mod st7735 {
                 TDONGLE_SPLASH_RLE4,
                 usize::from(WIDTH) * usize::from(HEIGHT),
                 |alpha, mut run| {
-                    let [hi, lo] = LUT[usize::from(alpha & 0x0F)].to_be_bytes();
+                    let [hi, lo] = LUT
+                        .get(usize::from(alpha & 0x0F))
+                        .copied()
+                        .unwrap_or(0)
+                        .to_be_bytes();
                     while run > 0 {
                         let space = (buf.len() - pos) / 2;
                         let n = run.min(space);
                         for _ in 0..n {
-                            buf[pos] = hi;
-                            buf[pos + 1] = lo;
-                            pos += 2;
+                            if let Some(dst) = buf.get_mut(pos..pos + 2) {
+                                dst.copy_from_slice(&[hi, lo]);
+                                pos += 2;
+                            }
                         }
                         run -= n;
                         if pos == buf.len() {
@@ -2689,8 +2732,10 @@ pub mod st7735 {
                     }
                 },
             );
-            if pos > 0 {
-                let _ = self.spi.write(&buf[..pos]);
+            if let Some(tail) = buf.get(..pos) {
+                if !tail.is_empty() {
+                    let _ = self.spi.write(tail);
+                }
             }
             self.cs.set_high();
         }
@@ -2701,28 +2746,28 @@ pub mod st7735 {
             self.cs.set_low();
             let mut buf = [0u8; 320];
             for row in pixels.chunks(usize::from(WIDTH)) {
-                for (i, &px) in row.iter().enumerate() {
-                    buf[i * 2] = (px >> 8) as u8;
-                    buf[i * 2 + 1] = (px & 0xFF) as u8;
+                for (dst, &px) in buf.chunks_exact_mut(2).zip(row.iter()) {
+                    dst.copy_from_slice(&px.to_be_bytes());
                 }
-                let _ = self.spi.write(&buf[..row.len() * 2]);
+                if let Some(slice) = buf.get(..row.len() * 2) {
+                    let _ = self.spi.write(slice);
+                }
             }
             self.cs.set_high();
         }
     }
 
     fn chat_tail_sig(s: &DisplayState) -> (u32, bool) {
-        if s.chat_count == 0 {
+        let Some(e) = s.chat_count.checked_sub(1).and_then(|i| s.chat_log.get(i)) else {
             return (0, false);
-        }
-        let e = &s.chat_log[s.chat_count - 1];
+        };
         let is_outgoing = matches!(&e.tag, b"TX  " | b"BTX " | b"DM> " | b"BDM>");
         let mut h = 0x811C_9DC5u32 ^ (s.chat_count as u32);
         for &b in e
             .tag
             .iter()
             .chain(e.src_short.iter())
-            .chain(e.text[..e.text_len].iter())
+            .chain(e.text.get(..e.text_len).unwrap_or(&[]).iter())
         {
             h ^= u32::from(b);
             h = h.wrapping_mul(0x0100_0193);
@@ -2755,11 +2800,9 @@ pub mod st7735 {
                 let mut band = BandCanvas::new(y, pal.bg);
                 render_band(&mut band, s);
                 let rows = usize::from(band.y_end - band.y_start);
-                self.push_band(
-                    band.y_start,
-                    band.y_end,
-                    &band.pixels[..rows * usize::from(WIDTH)],
-                );
+                if let Some(slice) = band.pixels.get(..rows * usize::from(WIDTH)) {
+                    self.push_band(band.y_start, band.y_end, slice);
+                }
                 y += BAND_ROWS;
             }
             true
@@ -2790,7 +2833,7 @@ pub mod st7735 {
                 let mut band = BandCanvas::new(y, pal.bg);
                 render_band(&mut band, &state);
                 let rows = usize::from(band.y_end - band.y_start);
-                for &px in &band.pixels[..rows * usize::from(WIDTH)] {
+                for &px in band.pixels.get(..rows * usize::from(WIDTH)).unwrap_or(&[]) {
                     enc.push_pixel(px);
                 }
                 y += BAND_ROWS;

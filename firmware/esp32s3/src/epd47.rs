@@ -517,7 +517,7 @@ impl<'d> Ed047Hardware<'d> {
                         // Each 1 logical byte (8 pixels) expands 2× horizontally into 4 EPD bytes
                         // (each 2 logical pixels -> 4 physical pixels = 1 EPD byte).
                         for bx in 0..ROW_BYTES {
-                            let src = fb[row_off + bx];
+                            let src = fb.get(row_off + bx).copied().unwrap_or(0xFF);
                             for pair in 0..4 {
                                 let p_left_white = ((src >> (7 - pair * 2)) & 1) != 0;
                                 let p_right_white = ((src >> (6 - pair * 2)) & 1) != 0;
@@ -902,8 +902,7 @@ impl DisplaySink for Ed047Epaper {
                 let _ = write!(hdr, "PEERS:{}  ROUTES:{}", s.peer_count, s.route_count);
                 self.draw_text(10, 42, 2, hdr.as_str(), fg_w, bg_w);
                 self.fill_rect(10, 60, LOGICAL_W - 20, 2, fg_w);
-                for i in 0..s.peer_count.min(6) {
-                    let p = &s.peer_list[i];
+                for (i, p) in s.peer_list.iter().enumerate().take(s.peer_count.min(6)) {
                     let y = 68 + i * 28;
                     let id_s = core::str::from_utf8(&p.id_hex).unwrap_or("?");
                     let mut row = LineBuf::<64>::new();
@@ -1202,32 +1201,43 @@ impl DisplaySink for Ed047Epaper {
                 return;
             }
             let mut o = 0usize;
-            let mut i = 0usize;
-            while i < buf.len() {
-                let b0 = buf[i];
-                let has1 = i + 1 < buf.len();
-                let has2 = i + 2 < buf.len();
-                let b1 = if has1 { buf[i + 1] } else { 0 };
-                let b2 = if has2 { buf[i + 2] } else { 0 };
-                b64[o] = B64[usize::from(b0 >> 2)];
-                b64[o + 1] = B64[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))];
-                b64[o + 2] = if has1 {
-                    B64[usize::from(((b1 & 0x0F) << 2) | (b2 >> 6))]
-                } else {
-                    b'='
-                };
-                b64[o + 3] = if has2 {
-                    B64[usize::from(b2 & 0x3F)]
-                } else {
-                    b'='
-                };
-                o += 4;
-                i += 3;
+            for tri in buf.chunks(3) {
+                let b0 = tri.first().copied().unwrap_or(0);
+                let has1 = tri.len() > 1;
+                let has2 = tri.len() > 2;
+                let b1 = tri.get(1).copied().unwrap_or(0);
+                let b2 = tri.get(2).copied().unwrap_or(0);
+                let enc = [
+                    B64.get(usize::from(b0 >> 2)).copied().unwrap_or(b'='),
+                    B64.get(usize::from(((b0 & 0x03) << 4) | (b1 >> 4)))
+                        .copied()
+                        .unwrap_or(b'='),
+                    if has1 {
+                        B64.get(usize::from(((b1 & 0x0F) << 2) | (b2 >> 6)))
+                            .copied()
+                            .unwrap_or(b'=')
+                    } else {
+                        b'='
+                    },
+                    if has2 {
+                        B64.get(usize::from(b2 & 0x3F)).copied().unwrap_or(b'=')
+                    } else {
+                        b'='
+                    },
+                ];
+                if let Some(dst) = b64.get_mut(o..o + 4) {
+                    dst.copy_from_slice(&enc);
+                    o += 4;
+                }
             }
-            b64[o] = b'\r';
-            b64[o + 1] = b'\n';
-            if let Ok(s) = core::str::from_utf8(&b64[..o + 2]) {
-                emit(s);
+            if let Some(tail) = b64.get_mut(o..o + 2) {
+                tail.copy_from_slice(b"\r\n");
+                o += 2;
+            }
+            if let Some(slice) = b64.get(..o) {
+                if let Ok(s) = core::str::from_utf8(slice) {
+                    emit(s);
+                }
             }
         };
 
@@ -1246,10 +1256,14 @@ impl DisplaySink for Ed047Epaper {
                 } else {
                     let c = run_len.to_le_bytes();
                     let p = run_color.to_le_bytes();
-                    raw_chunk[raw_len..raw_len + 4].copy_from_slice(&[c[0], c[1], p[0], p[1]]);
-                    raw_len += 4;
+                    if let Some(dst) = raw_chunk.get_mut(raw_len..raw_len + 4) {
+                        dst.copy_from_slice(&[c[0], c[1], p[0], p[1]]);
+                        raw_len += 4;
+                    }
                     if raw_len == raw_chunk.len() {
-                        flush_chunk(&raw_chunk[..raw_len], &mut b64_line, emit);
+                        if let Some(chunk) = raw_chunk.get(..raw_len) {
+                            flush_chunk(chunk, &mut b64_line, emit);
+                        }
                         raw_len = 0;
                     }
                     run_color = col;
@@ -1260,11 +1274,15 @@ impl DisplaySink for Ed047Epaper {
         if run_len > 0 {
             let c = run_len.to_le_bytes();
             let p = run_color.to_le_bytes();
-            raw_chunk[raw_len..raw_len + 4].copy_from_slice(&[c[0], c[1], p[0], p[1]]);
-            raw_len += 4;
+            if let Some(dst) = raw_chunk.get_mut(raw_len..raw_len + 4) {
+                dst.copy_from_slice(&[c[0], c[1], p[0], p[1]]);
+                raw_len += 4;
+            }
         }
-        if raw_len > 0 {
-            flush_chunk(&raw_chunk[..raw_len], &mut b64_line, emit);
+        if let Some(chunk) = raw_chunk.get(..raw_len) {
+            if !chunk.is_empty() {
+                flush_chunk(chunk, &mut b64_line, emit);
+            }
         }
         emit("[KESTREL FB_END]\r\n");
     }

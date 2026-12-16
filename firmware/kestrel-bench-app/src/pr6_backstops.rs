@@ -3,7 +3,12 @@
 //! two-slot handshake isolation, dedicated recovery duty counter, responder reply backoff,
 //! watermark monotonicity, coalescing, and table eviction invariants).
 
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
 extern crate std;
 use std::cell::{Cell, RefCell};

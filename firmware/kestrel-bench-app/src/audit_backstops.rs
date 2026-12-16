@@ -4,7 +4,12 @@
 //! boot/region-set/BLE-only wiring, local origination gates, factory-reset relock,
 //! and hybrid BLE-peer transport isolation) independently.
 
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
 extern crate std;
 use std::cell::{Cell, RefCell};

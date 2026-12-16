@@ -94,7 +94,10 @@ fn checksum_ok(body: &[u8]) -> bool {
     let Some(cks) = body.get(star + 1..star + 3) else {
         return false;
     };
-    let (Some(hi), Some(lo)) = (hex_nibble(cks[0]), hex_nibble(cks[1])) else {
+    let (Some(hi), Some(lo)) = (
+        cks.first().copied().and_then(hex_nibble),
+        cks.get(1).copied().and_then(hex_nibble),
+    ) else {
         return false;
     };
     let expected = (hi << 4) | lo;

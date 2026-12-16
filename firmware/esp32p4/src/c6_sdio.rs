@@ -439,10 +439,21 @@ impl<'d> EspHostedSdio<'d> {
                     self.rx_tail = 0;
                     continue;
                 }
-                let hdr = &self.rx_queue[self.rx_head..self.rx_tail];
-                let if_type = hdr[0] & 0x0F;
-                let plen = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
-                let offset = u16::from_le_bytes([hdr[4], hdr[5]]) as usize;
+                let Some(hdr) = self.rx_queue.get(self.rx_head..self.rx_tail) else {
+                    self.rx_head = 0;
+                    self.rx_tail = 0;
+                    continue;
+                };
+                let (Some(&h0), Some(&h2), Some(&h3), Some(&h4), Some(&h5)) =
+                    (hdr.first(), hdr.get(2), hdr.get(3), hdr.get(4), hdr.get(5))
+                else {
+                    self.rx_head = 0;
+                    self.rx_tail = 0;
+                    continue;
+                };
+                let if_type = h0 & 0x0F;
+                let plen = u16::from_le_bytes([h2, h3]) as usize;
+                let offset = u16::from_le_bytes([h4, h5]) as usize;
                 let total = offset.saturating_add(plen);
                 if offset < ESP_HDR_LEN || total > rem {
                     // Corrupted or partial framing — flush residual queue cleanly.
@@ -537,15 +548,18 @@ impl Transport for EspHostedHciTransport<'_> {
                 // Validate packet before handing off to `rx` so any unexpected vendor event
                 // cannot terminate the BLE host runner.
                 if n <= rx.len()
-                    && ControllerToHostPacket::from_hci_bytes_complete(&tmp[..n]).is_ok()
+                    && tmp
+                        .get(..n)
+                        .is_some_and(|s| ControllerToHostPacket::from_hci_bytes_complete(s).is_ok())
                 {
                     break n;
                 }
             }
             embassy_futures::yield_now().await;
         };
+        let src = tmp.get(..pkt_len).ok_or(SdioHciError::BufferTooSmall)?;
         let dst = rx.get_mut(..pkt_len).ok_or(SdioHciError::BufferTooSmall)?;
-        dst.copy_from_slice(&tmp[..pkt_len]);
+        dst.copy_from_slice(src);
         ControllerToHostPacket::from_hci_bytes_complete(dst).map_err(|_| SdioHciError::Parse)
     }
 
@@ -576,7 +590,8 @@ impl Transport for EspHostedHciTransport<'_> {
                 frame[9] = seq_le[1];
                 frame[10] = 0;
                 frame[11] = T::KIND as u8;
-                let ok = guard.try_send_frame(&frame[..total_len])?;
+                let frame_slice = frame.get(..total_len).ok_or(SdioHciError::BufferTooSmall)?;
+                let ok = guard.try_send_frame(frame_slice)?;
                 if ok {
                     guard.tx_seq = guard.tx_seq.wrapping_add(1);
                 }

@@ -243,7 +243,7 @@ impl SerialConsole for EspUartConsole<'_> {
         while !rem.is_empty() && retries < 256 {
             match self.uart.write(rem) {
                 Ok(n) if n > 0 => {
-                    rem = &rem[n..];
+                    rem = rem.get(n..).unwrap_or(&[]);
                     retries = 0;
                 }
                 _ => {
@@ -294,7 +294,7 @@ impl EspHwRng {
             .to_le_bytes();
         let pool = kestrel_core::crypto::blake2s_256_parts(&[
             b"kestrel-esp32p4-trng-v1",
-            &mac,
+            mac,
             &t0,
             &t1,
             &raw,
@@ -329,7 +329,10 @@ impl CryptoRng for EspHwRng {
             self.pool =
                 kestrel_core::crypto::blake2s_256_parts(&[b"reseed", &self.pool, &hw_sample]);
             let take = (dest.len() - offset).min(32);
-            dest[offset..offset + take].copy_from_slice(&block[..take]);
+            if let (Some(dst), Some(src)) = (dest.get_mut(offset..offset + take), block.get(..take))
+            {
+                dst.copy_from_slice(src);
+            }
             offset += take;
         }
         Ok(())
@@ -412,6 +415,7 @@ fn main() -> ! {
     let clock = EspClock;
     let rng = EspHwRng::new();
 
+    #[allow(clippy::expect_used)] // Boot-time UART0 hardware init: fail-fast.
     let uart = Uart::new(
         peripherals.UART0,
         UartConfig::default().with_baudrate(115_200),
@@ -455,6 +459,7 @@ fn main() -> ! {
         delay.delay_micros(10);
     }
 
+    #[allow(clippy::expect_used)] // Boot-time I2C0 hardware init: fail-fast.
     let i2c = I2c::new(
         peripherals.I2C0,
         I2cConfig::default().with_frequency(Rate::from_khz(100)),
@@ -567,6 +572,7 @@ fn main() -> ! {
         }
     });
 
+    #[allow(clippy::expect_used)] // Boot-time SPI2 hardware init: fail-fast.
     let spi = Spi::new(
         peripherals.SPI2,
         SpiConfig::default()
@@ -876,9 +882,12 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                                     display::TouchAction::CycleBrightness => {
                                         brightness_idx =
                                             (brightness_idx + 1) % BRIGHTNESS_STEPS.len();
-                                        let (pct, raw) = BRIGHTNESS_STEPS[brightness_idx];
-                                        app_ref.display_mut().set_brightness(raw);
-                                        app_ref.set_brightness_pct(pct);
+                                        if let Some(&(pct, raw)) =
+                                            BRIGHTNESS_STEPS.get(brightness_idx)
+                                        {
+                                            app_ref.display_mut().set_brightness(raw);
+                                            app_ref.set_brightness_pct(pct);
+                                        }
                                     }
                                     display::TouchAction::OpenKeyboard => {
                                         app_ref.set_ui_page(1);
@@ -949,9 +958,7 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                                                 );
                                             }
                                             display::KbKey::Backspace => {
-                                                if compose_len > 0 {
-                                                    compose_len -= 1;
-                                                }
+                                                compose_len = compose_len.saturating_sub(1);
                                                 if compose_len == 0 && kb_layer == 0 {
                                                     kb_layer = 1;
                                                 }
@@ -1100,5 +1107,7 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
     } else {
         embassy_futures::block_on(app_fut);
     }
-    loop {}
+    loop {
+        core::hint::spin_loop();
+    }
 }

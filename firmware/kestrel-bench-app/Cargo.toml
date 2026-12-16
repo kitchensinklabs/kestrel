@@ -22,4 +22,11 @@ kestrel-node = { path = "../../crates/kestrel-node" }
 kestrel-radio-sx126x = { path = "../../crates/kestrel-radio-sx126x" }
 zeroize = { version = "1.8", default-features = false }
 
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+
 [workspace]

@@ -159,8 +159,8 @@ static BLE_UPLINK_TARGET_ID: [AtomicU8; 8] = [
 #[cfg(feature = "ble-peripheral")]
 pub fn configure_uplink(enabled: bool, target_id: Option<[u8; 8]>) {
     if let Some(id) = target_id {
-        for (i, slot) in BLE_UPLINK_TARGET_ID.iter().enumerate() {
-            slot.store(id[i], Ordering::Relaxed);
+        for (slot, &b) in BLE_UPLINK_TARGET_ID.iter().zip(id.iter()) {
+            slot.store(b, Ordering::Relaxed);
         }
         BLE_UPLINK_HAS_TARGET.store(true, Ordering::Release);
     } else if !enabled {
@@ -179,8 +179,8 @@ fn load_uplink_target_id() -> Option<[u8; 8]> {
         return None;
     }
     let mut id = [0u8; 8];
-    for (i, dst) in id.iter_mut().enumerate() {
-        *dst = BLE_UPLINK_TARGET_ID[i].load(Ordering::Relaxed);
+    for (dst, slot) in id.iter_mut().zip(BLE_UPLINK_TARGET_ID.iter()) {
+        *dst = slot.load(Ordering::Relaxed);
     }
     if id.iter().all(|&b| b == 0) {
         None
@@ -361,7 +361,7 @@ pub async fn run_ble_piconet(
         let tx_c = ks
             .add_characteristic(
                 tx_uuid(),
-                &[
+                [
                     CharacteristicProp::Write,
                     CharacteristicProp::WriteWithoutResponse,
                 ],
@@ -372,7 +372,7 @@ pub async fn run_ble_piconet(
         let rx_c = ks
             .add_characteristic(
                 rx_uuid(),
-                &[CharacteristicProp::Read, CharacteristicProp::Notify],
+                [CharacteristicProp::Read, CharacteristicProp::Notify],
                 heapless::Vec::<u8, 244>::new(),
                 &mut rx_store[..],
             )
@@ -405,8 +405,8 @@ pub async fn run_ble_piconet(
     )
     .unwrap_or(0);
 
-    let adv_slice = &adv_data[..adv_len];
-    let scan_slice = &scan_data[..scan_len];
+    let adv_slice = adv_data.get(..adv_len).unwrap_or(&[]);
+    let scan_slice = scan_data.get(..scan_len).unwrap_or(&[]);
 
     let run_slot = |slot: usize| {
         let adv_lock = &adv_lock;
@@ -415,9 +415,14 @@ pub async fn run_ble_piconet(
         let rx_char = &rx_char;
         let name_str = core::str::from_utf8(adv_name).unwrap_or("KS-BLE");
         async move {
+            let (Some(slot_tx_q), Some(slot_disc_sig)) =
+                (SLOT_TX_QUEUES.get(slot), BLE_DISCONNECT_SIGNALS.get(slot))
+            else {
+                return;
+            };
             let mut slot_tx_seq: u8 = 0;
             loop {
-                while SLOT_TX_QUEUES[slot].try_receive().is_ok() {}
+                while slot_tx_q.try_receive().is_ok() {}
                 let raw_conn = {
                     let mut peripheral = adv_lock.lock().await;
                     esp_println::println!(
@@ -480,21 +485,15 @@ pub async fn run_ble_piconet(
                 let mut reasm = BleChunkReassembler::new();
                 let mut rx_frame = [0u8; kestrel_core::piconet::BLE_MAX_FRAME_LEN];
                 let mut cccd_subscribed = false;
-                BLE_DISCONNECT_SIGNALS[slot].reset();
+                slot_disc_sig.reset();
 
                 loop {
-                    match select3(
-                        conn.next(),
-                        SLOT_TX_QUEUES[slot].receive(),
-                        BLE_DISCONNECT_SIGNALS[slot].wait(),
-                    )
-                    .await
-                    {
+                    match select3(conn.next(), slot_tx_q.receive(), slot_disc_sig.wait()).await {
                         Either3::Third(()) => {
                             if let Some(m) = active_mtu.get(slot) {
                                 m.store(0, Ordering::Relaxed);
                             }
-                            while SLOT_TX_QUEUES[slot].try_receive().is_ok() {}
+                            while slot_tx_q.try_receive().is_ok() {}
                             esp_println::println!(
                                 "[KESTREL BLE_DRV] role=peripheral slot={} state=engine_disconnect",
                                 slot
@@ -504,14 +503,14 @@ pub async fn run_ble_piconet(
                         }
                         Either3::Second(tx_pkt) => {
                             if cccd_subscribed {
-                                notify_slot_frame(&rx_char, &conn, &tx_pkt, &mut slot_tx_seq).await;
+                                notify_slot_frame(rx_char, &conn, &tx_pkt, &mut slot_tx_seq).await;
                             }
                         }
                         Either3::First(GattConnectionEvent::Disconnected { .. }) => {
                             if let Some(m) = active_mtu.get(slot) {
                                 m.store(0, Ordering::Relaxed);
                             }
-                            while SLOT_TX_QUEUES[slot].try_receive().is_ok() {}
+                            while slot_tx_q.try_receive().is_ok() {}
                             esp_println::println!(
                                 "[KESTREL BLE_DRV] role=peripheral slot={} state=disconnected",
                                 slot
@@ -613,13 +612,20 @@ pub async fn run_ble_piconet(
     let run_hybrid_slot_3 = async {
         let slot = UPLINK_SLOT;
         let name_str = core::str::from_utf8(adv_name).unwrap_or("KS-BLE");
+        let (Some(slot_tx_q), Some(slot_disc_sig), Some(slot_mtu)) = (
+            SLOT_TX_QUEUES.get(slot),
+            BLE_DISCONNECT_SIGNALS.get(slot),
+            active_mtu.get(slot),
+        ) else {
+            return;
+        };
         let mut scanner = Some(Scanner::new(stack.central()));
         let mut slot_tx_seq: u8 = 0;
         let mut uplink_tx_seq: u8 = 0;
         let mut rx_frame = [0u8; kestrel_core::piconet::BLE_MAX_FRAME_LEN];
         let mut chunk_buf = [0u8; 244];
         loop {
-            while SLOT_TX_QUEUES[slot].try_receive().is_ok() {}
+            while slot_tx_q.try_receive().is_ok() {}
             if !BLE_UPLINK_ENABLED.load(Ordering::Acquire) {
                 BLE_UPLINK_CONNECTED.store(false, Ordering::Relaxed);
                 BLE_UPLINK_WAKE.reset();
@@ -679,7 +685,7 @@ pub async fn run_ble_piconet(
                     continue;
                 };
                 let init_mtu = conn.raw().att_mtu();
-                active_mtu[slot].store(init_mtu, Ordering::Relaxed);
+                slot_mtu.store(init_mtu, Ordering::Relaxed);
                 esp_println::println!(
                     "[KESTREL BLE_DRV] role=peripheral slot={} state=connected mtu={}",
                     slot,
@@ -699,12 +705,12 @@ pub async fn run_ble_piconet(
                 ));
                 let mut reasm = BleChunkReassembler::new();
                 let mut cccd_subscribed = false;
-                BLE_DISCONNECT_SIGNALS[slot].reset();
+                slot_disc_sig.reset();
                 loop {
                     match select3(
                         conn.next(),
-                        select(BLE_UPLINK_WAKE.wait(), BLE_DISCONNECT_SIGNALS[slot].wait()),
-                        SLOT_TX_QUEUES[slot].receive(),
+                        select(BLE_UPLINK_WAKE.wait(), slot_disc_sig.wait()),
+                        slot_tx_q.receive(),
                     )
                     .await
                     {
@@ -714,8 +720,8 @@ pub async fn run_ble_piconet(
                             }
                         }
                         Either3::Second(Either::Second(())) => {
-                            active_mtu[slot].store(0, Ordering::Relaxed);
-                            while SLOT_TX_QUEUES[slot].try_receive().is_ok() {}
+                            slot_mtu.store(0, Ordering::Relaxed);
+                            while slot_tx_q.try_receive().is_ok() {}
                             esp_println::println!(
                                 "[KESTREL BLE_DRV] role=peripheral slot={} state=engine_disconnect",
                                 slot
@@ -725,8 +731,8 @@ pub async fn run_ble_piconet(
                         }
                         Either3::Second(Either::First(())) => {
                             if BLE_UPLINK_ENABLED.load(Ordering::Acquire) {
-                                active_mtu[slot].store(0, Ordering::Relaxed);
-                                while SLOT_TX_QUEUES[slot].try_receive().is_ok() {}
+                                slot_mtu.store(0, Ordering::Relaxed);
+                                while slot_tx_q.try_receive().is_ok() {}
                                 esp_println::println!(
                                     "[KESTREL BLE_DRV] role=peripheral slot={} state=preempted_for_uplink",
                                     slot
@@ -736,8 +742,8 @@ pub async fn run_ble_piconet(
                             }
                         }
                         Either3::First(GattConnectionEvent::Disconnected { .. }) => {
-                            active_mtu[slot].store(0, Ordering::Relaxed);
-                            while SLOT_TX_QUEUES[slot].try_receive().is_ok() {}
+                            slot_mtu.store(0, Ordering::Relaxed);
+                            while slot_tx_q.try_receive().is_ok() {}
                             esp_println::println!(
                                 "[KESTREL BLE_DRV] role=peripheral slot={} state=disconnected",
                                 slot
@@ -746,7 +752,7 @@ pub async fn run_ble_piconet(
                             break;
                         }
                         Either3::First(GattConnectionEvent::Gatt { event }) => {
-                            active_mtu[slot].store(conn.raw().att_mtu(), Ordering::Relaxed);
+                            slot_mtu.store(conn.raw().att_mtu(), Ordering::Relaxed);
                             match event {
                                 GattEvent::Write(wev) => {
                                     let handle = wev.handle();
@@ -823,7 +829,7 @@ pub async fn run_ble_piconet(
                             }
                         }
                         Either3::First(_) => {
-                            active_mtu[slot].store(conn.raw().att_mtu(), Ordering::Relaxed);
+                            slot_mtu.store(conn.raw().att_mtu(), Ordering::Relaxed);
                         }
                     }
                 }
@@ -973,12 +979,12 @@ pub async fn run_ble_piconet(
                     i16::from(adv_rssi),
                 ));
                 let mut reasm = BleChunkReassembler::new();
-                BLE_DISCONNECT_SIGNALS[slot].reset();
+                slot_disc_sig.reset();
                 loop {
                     match select3(
                         sub.next(),
                         UPLINK_TX_QUEUE.receive(),
-                        select(BLE_UPLINK_WAKE.wait(), BLE_DISCONNECT_SIGNALS[slot].wait()),
+                        select(BLE_UPLINK_WAKE.wait(), slot_disc_sig.wait()),
                     )
                     .await
                     {
@@ -1091,7 +1097,9 @@ pub async fn run_ble_piconet(
                 if tx_pkt.slot == s {
                     continue;
                 }
-                let _ = SLOT_TX_QUEUES[s].try_send(tx_pkt);
+                if let Some(q) = SLOT_TX_QUEUES.get(s) {
+                    let _ = q.try_send(tx_pkt);
+                }
             }
         }
     };

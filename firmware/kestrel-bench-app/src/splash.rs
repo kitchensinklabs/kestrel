@@ -23,18 +23,31 @@ pub const fn rgb565_from_rgb(r: u8, g: u8, b: u8) -> u16 {
 /// Build a 16-entry RGB565 anti-aliasing lookup table linearly blending `bg` (`alpha = 0`)
 /// to `fg` (`alpha = 15`).
 pub const fn blend_rgb565_lut(bg: (u8, u8, u8), fg: (u8, u8, u8)) -> [u16; 16] {
-    let mut lut = [0u16; 16];
-    let mut a = 0usize;
-    while a < 16 {
-        let inv = (15 - a) as u16;
-        let alpha = a as u16;
-        let r = ((bg.0 as u16 * inv + fg.0 as u16 * alpha + 7) / 15) as u8;
-        let g = ((bg.1 as u16 * inv + fg.1 as u16 * alpha + 7) / 15) as u8;
-        let b = ((bg.2 as u16 * inv + fg.2 as u16 * alpha + 7) / 15) as u8;
-        lut[a] = rgb565_from_rgb(r, g, b);
-        a += 1;
+    const fn entry(bg: (u8, u8, u8), fg: (u8, u8, u8), a: u16) -> u16 {
+        let inv = 15 - a;
+        let r = ((bg.0 as u16 * inv + fg.0 as u16 * a + 7) / 15) as u8;
+        let g = ((bg.1 as u16 * inv + fg.1 as u16 * a + 7) / 15) as u8;
+        let b = ((bg.2 as u16 * inv + fg.2 as u16 * a + 7) / 15) as u8;
+        rgb565_from_rgb(r, g, b)
     }
-    lut
+    [
+        entry(bg, fg, 0),
+        entry(bg, fg, 1),
+        entry(bg, fg, 2),
+        entry(bg, fg, 3),
+        entry(bg, fg, 4),
+        entry(bg, fg, 5),
+        entry(bg, fg, 6),
+        entry(bg, fg, 7),
+        entry(bg, fg, 8),
+        entry(bg, fg, 9),
+        entry(bg, fg, 10),
+        entry(bg, fg, 11),
+        entry(bg, fg, 12),
+        entry(bg, fg, 13),
+        entry(bg, fg, 14),
+        entry(bg, fg, 15),
+    ]
 }
 
 /// Decode a `*.rle4.bin` stream into `(alpha_0_to_15, pixel_run_len)` callbacks.
@@ -44,18 +57,20 @@ pub const fn blend_rgb565_lut(bg: (u8, u8, u8), fg: (u8, u8, u8)) -> [u16; 16] {
 pub fn decode_rle4_runs(data: &[u8], max_pixels: usize, mut emit: impl FnMut(u8, usize)) -> usize {
     let mut i = 0usize;
     let mut emitted = 0usize;
-    while i < data.len() && emitted < max_pixels {
-        let b = data[i];
+    while emitted < max_pixels {
+        let Some(&b) = data.get(i) else {
+            break;
+        };
         i += 1;
         let alpha = b >> 4;
         let short = usize::from(b & 0x0F);
         let run = if short != 0 {
             short
         } else {
-            if i + 2 > data.len() {
+            let (Some(&lo), Some(&hi)) = (data.get(i), data.get(i + 1)) else {
                 break;
-            }
-            let r = usize::from(u16::from_le_bytes([data[i], data[i + 1]]));
+            };
+            let r = usize::from(u16::from_le_bytes([lo, hi]));
             i += 2;
             if r == 0 {
                 break;
@@ -107,7 +122,9 @@ pub fn blit_1bit_to_oled_pages(src_1bit: &[u8], dst_pages: &mut [u8; 1024]) {
             let base_x = bx * 8;
             for bit in 0..8usize {
                 if (byte & (0x80u8 >> bit)) != 0 {
-                    dst_pages[page_off + base_x + bit] |= bit_mask;
+                    if let Some(cell) = dst_pages.get_mut(page_off + base_x + bit) {
+                        *cell |= bit_mask;
+                    }
                 }
             }
         }

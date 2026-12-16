@@ -226,9 +226,11 @@ impl<'d> Ssd1681Epaper<'d> {
         self.dc.set_high();
         self.cs.set_low();
         for chunk in data.chunks(ram.len()) {
-            ram[..chunk.len()].copy_from_slice(chunk);
-            if self.spi.blocking_write(&ram[..chunk.len()]).is_err() {
-                self.spi_errors = self.spi_errors.saturating_add(1);
+            if let Some(dst) = ram.get_mut(..chunk.len()) {
+                dst.copy_from_slice(chunk);
+                if self.spi.blocking_write(dst).is_err() {
+                    self.spi_errors = self.spi_errors.saturating_add(1);
+                }
             }
         }
         self.cs.set_high();
@@ -363,7 +365,7 @@ impl<'d> Ssd1681Epaper<'d> {
             // 90 deg CCW when streaming into SSD1681 RAM so the physical screen is upright
             // while keeping `self.fb` (and `fb_snap`) upright:
             //   panel (px, py) <- logical (x = WIDTH - 1 - py, y = px)
-            const _: () = assert!(WIDTH == HEIGHT && WIDTH % 8 == 0);
+            const _: () = assert!(WIDTH == HEIGHT && WIDTH.is_multiple_of(8));
             let mut row = [0u8; ROW_BYTES];
             self.dc.set_high();
             self.cs.set_low();
@@ -376,7 +378,14 @@ impl<'d> Ssd1681Epaper<'d> {
                     let base_y = bx * 8;
                     for b in 0..8 {
                         let src_y = base_y + b;
-                        if (self.fb[src_y * ROW_BYTES + src_byte_col] & src_mask) != 0 {
+                        if (self
+                            .fb
+                            .get(src_y * ROW_BYTES + src_byte_col)
+                            .copied()
+                            .unwrap_or(0)
+                            & src_mask)
+                            != 0
+                        {
                             out |= 0x80u8 >> b;
                         }
                     }
@@ -395,15 +404,17 @@ impl<'d> Ssd1681Epaper<'d> {
             self.dc.set_high();
             self.cs.set_low();
             for chunk in self.fb.chunks(ram.len()) {
-                if invert {
-                    for (dst, &src) in ram[..chunk.len()].iter_mut().zip(chunk.iter()) {
-                        *dst = !src;
+                if let Some(dst_slice) = ram.get_mut(..chunk.len()) {
+                    if invert {
+                        for (dst, &src) in dst_slice.iter_mut().zip(chunk.iter()) {
+                            *dst = !src;
+                        }
+                    } else {
+                        dst_slice.copy_from_slice(chunk);
                     }
-                } else {
-                    ram[..chunk.len()].copy_from_slice(chunk);
-                }
-                if self.spi.blocking_write(&ram[..chunk.len()]).is_err() {
-                    self.spi_errors = self.spi_errors.saturating_add(1);
+                    if self.spi.blocking_write(dst_slice).is_err() {
+                        self.spi_errors = self.spi_errors.saturating_add(1);
+                    }
                 }
             }
             self.cs.set_high();
@@ -556,8 +567,12 @@ impl DisplaySink for Ssd1681Epaper<'_> {
                 self.draw_text(4, 28, 1, l.as_str(), fg_w, bg_w);
                 self.fill_rect(4, 38, WIDTH - 8, 1, fg_w);
                 let max_peers = if HEIGHT >= 200 { 5 } else { 4 };
-                for i in 0..s.peer_count.min(max_peers) {
-                    let p = &s.peer_list[i];
+                for (i, p) in s
+                    .peer_list
+                    .iter()
+                    .enumerate()
+                    .take(s.peer_count.min(max_peers))
+                {
                     let y = 44 + i * 24;
                     let id_s = core::str::from_utf8(&p.id_hex).unwrap_or("?");
                     self.draw_text(4, y, 1, id_s, fg_w, bg_w);
@@ -791,32 +806,43 @@ impl DisplaySink for Ssd1681Epaper<'_> {
                 return;
             }
             let mut o = 0usize;
-            let mut i = 0usize;
-            while i < buf.len() {
-                let b0 = buf[i];
-                let has1 = i + 1 < buf.len();
-                let has2 = i + 2 < buf.len();
-                let b1 = if has1 { buf[i + 1] } else { 0 };
-                let b2 = if has2 { buf[i + 2] } else { 0 };
-                b64[o] = B64[usize::from(b0 >> 2)];
-                b64[o + 1] = B64[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))];
-                b64[o + 2] = if has1 {
-                    B64[usize::from(((b1 & 0x0F) << 2) | (b2 >> 6))]
-                } else {
-                    b'='
-                };
-                b64[o + 3] = if has2 {
-                    B64[usize::from(b2 & 0x3F)]
-                } else {
-                    b'='
-                };
-                o += 4;
-                i += 3;
+            for tri in buf.chunks(3) {
+                let b0 = tri.first().copied().unwrap_or(0);
+                let has1 = tri.len() > 1;
+                let has2 = tri.len() > 2;
+                let b1 = tri.get(1).copied().unwrap_or(0);
+                let b2 = tri.get(2).copied().unwrap_or(0);
+                let enc = [
+                    B64.get(usize::from(b0 >> 2)).copied().unwrap_or(b'='),
+                    B64.get(usize::from(((b0 & 0x03) << 4) | (b1 >> 4)))
+                        .copied()
+                        .unwrap_or(b'='),
+                    if has1 {
+                        B64.get(usize::from(((b1 & 0x0F) << 2) | (b2 >> 6)))
+                            .copied()
+                            .unwrap_or(b'=')
+                    } else {
+                        b'='
+                    },
+                    if has2 {
+                        B64.get(usize::from(b2 & 0x3F)).copied().unwrap_or(b'=')
+                    } else {
+                        b'='
+                    },
+                ];
+                if let Some(dst) = b64.get_mut(o..o + 4) {
+                    dst.copy_from_slice(&enc);
+                    o += 4;
+                }
             }
-            b64[o] = b'\r';
-            b64[o + 1] = b'\n';
-            if let Ok(s) = core::str::from_utf8(&b64[..o + 2]) {
-                emit(s);
+            if let Some(tail) = b64.get_mut(o..o + 2) {
+                tail.copy_from_slice(b"\r\n");
+                o += 2;
+            }
+            if let Some(slice) = b64.get(..o) {
+                if let Ok(s) = core::str::from_utf8(slice) {
+                    emit(s);
+                }
             }
         };
 
@@ -835,10 +861,14 @@ impl DisplaySink for Ssd1681Epaper<'_> {
                 } else {
                     let c = run_len.to_le_bytes();
                     let p = run_color.to_le_bytes();
-                    raw_chunk[raw_len..raw_len + 4].copy_from_slice(&[c[0], c[1], p[0], p[1]]);
-                    raw_len += 4;
+                    if let Some(dst) = raw_chunk.get_mut(raw_len..raw_len + 4) {
+                        dst.copy_from_slice(&[c[0], c[1], p[0], p[1]]);
+                        raw_len += 4;
+                    }
                     if raw_len == raw_chunk.len() {
-                        flush_chunk(&raw_chunk[..raw_len], &mut b64_line, emit);
+                        if let Some(chunk) = raw_chunk.get(..raw_len) {
+                            flush_chunk(chunk, &mut b64_line, emit);
+                        }
                         raw_len = 0;
                     }
                     run_color = col;
@@ -849,11 +879,15 @@ impl DisplaySink for Ssd1681Epaper<'_> {
         if run_len > 0 {
             let c = run_len.to_le_bytes();
             let p = run_color.to_le_bytes();
-            raw_chunk[raw_len..raw_len + 4].copy_from_slice(&[c[0], c[1], p[0], p[1]]);
-            raw_len += 4;
+            if let Some(dst) = raw_chunk.get_mut(raw_len..raw_len + 4) {
+                dst.copy_from_slice(&[c[0], c[1], p[0], p[1]]);
+                raw_len += 4;
+            }
         }
-        if raw_len > 0 {
-            flush_chunk(&raw_chunk[..raw_len], &mut b64_line, emit);
+        if let Some(chunk) = raw_chunk.get(..raw_len) {
+            if !chunk.is_empty() {
+                flush_chunk(chunk, &mut b64_line, emit);
+            }
         }
         emit("[KESTREL FB_END]\r\n");
     }

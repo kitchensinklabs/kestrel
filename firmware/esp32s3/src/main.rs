@@ -930,7 +930,9 @@ fn main() -> ! {
 
     let executor = EXECUTOR.init(esp_rtos::embassy::Executor::new());
     executor.run(|spawner| {
-        spawner.spawn(kestrel_main(hw).expect("spawn kestrel_main"));
+        #[allow(clippy::expect_used)] // Boot-time main task spawn: fail-fast.
+        let main_tok = kestrel_main(hw).expect("spawn kestrel_main");
+        spawner.spawn(main_tok);
         if let Ok(tok) = diag_hwm_task() {
             spawner.spawn(tok);
         }
@@ -943,6 +945,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
     let clock = EspClock {
         start: Instant::now(),
     };
+    #[allow(clippy::expect_used)] // Boot-time hardware TRNG init: fail-fast if RNG unavailable.
     let rng = EspHwRng {
         rng: Trng::try_new().expect("hardware TRNG"),
     };
@@ -951,6 +954,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         usb: UsbSerialJtag::new(hw.usb_device),
     };
     #[cfg(feature = "heltec-paper")]
+    #[allow(clippy::expect_used)] // Boot-time UART0 hardware init: fail-fast.
     let (mut uart0_rx, mut uart0_tx) =
         Uart::new(hw.uart0, UartConfig::default().with_baudrate(115_200))
             .expect("UART0 init")
@@ -984,6 +988,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             pin: Output::new(hw.gpio37, Level::Low, OutputConfig::default()),
         };
 
+        #[allow(clippy::expect_used)] // Boot-time I2C0 hardware init: fail-fast.
         let i2c = I2c::new(
             hw.i2c0,
             I2cConfig::default().with_frequency(Rate::from_khz(400)),
@@ -993,6 +998,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         .with_scl(hw.gpio17);
         let oled = display::oled::Ssd1306Oled::init(i2c);
 
+        #[allow(clippy::expect_used)] // Boot-time SPI2 hardware init: fail-fast.
         let spi = RefCell::new(
             Spi::new(
                 hw.spi2,
@@ -1022,6 +1028,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
+        #[allow(clippy::expect_used)] // Boot-time hardware TRNG init: fail-fast.
         let mut storage = ResilientFlashStorage::new_unopened(
             flash,
             EspHwRng {
@@ -1056,6 +1063,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             gw_family_mask: 0,
             max_frame_len: LORA_MAX_FRAME_LEN as u16,
         };
+        #[allow(clippy::expect_used)] // Boot-time BLE controller init: fail-fast.
         let bt_connector =
             BleConnector::new(hw.bt, Default::default()).expect("BLE connector init");
 
@@ -1179,6 +1187,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         delay.delay_millis(120);
 
         // I2C0 for T-Deck physical keyboard (`0x55`) + GT911 touchscreen (`0x5D` or `0x14`)
+        #[allow(clippy::expect_used)] // Boot-time I2C0 hardware init: fail-fast.
         let mut kb_i2c = I2c::new(
             hw.i2c0,
             I2cConfig::default().with_frequency(Rate::from_khz(100)),
@@ -1213,6 +1222,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         }
 
         // Shared SPI2 @ 8 MHz (valid for both SX1262 <= 16 MHz and ST7789V <= 40 MHz)
+        #[allow(clippy::expect_used)] // Boot-time SPI2 hardware init: fail-fast.
         let spi = RefCell::new(
             Spi::new(
                 hw.spi2,
@@ -1243,6 +1253,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
+        #[allow(clippy::expect_used)] // Boot-time hardware TRNG init: fail-fast.
         let mut storage = ResilientFlashStorage::new_unopened(
             flash,
             EspHwRng {
@@ -1277,6 +1288,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             gw_family_mask: 0,
             max_frame_len: LORA_MAX_FRAME_LEN as u16,
         };
+        #[allow(clippy::expect_used)] // Boot-time BLE controller init: fail-fast.
         let bt_connector =
             BleConnector::new(hw.bt, Default::default()).expect("BLE connector init");
 
@@ -1575,6 +1587,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
         let user_btn = Input::new(hw.gpio2, InputConfig::default().with_pull(Pull::Up));
 
+        #[allow(clippy::expect_used)] // Boot-time I2C0 hardware init: fail-fast.
         let i2c = I2c::new(
             hw.i2c0,
             I2cConfig::default().with_frequency(Rate::from_khz(400)),
@@ -1584,6 +1597,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         .with_scl(hw.gpio6);
         let oled = display::oled::Ssd1306Oled::init(i2c);
 
+        #[allow(clippy::expect_used)] // Boot-time SPI2 hardware init: fail-fast.
         let spi = RefCell::new(
             Spi::new(
                 hw.spi2,
@@ -1614,6 +1628,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
+        #[allow(clippy::expect_used)] // Boot-time hardware TRNG init: fail-fast.
         let mut storage = ResilientFlashStorage::new_unopened(
             flash,
             EspHwRng {
@@ -1648,6 +1663,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             gw_family_mask: 0,
             max_frame_len: LORA_MAX_FRAME_LEN as u16,
         };
+        #[allow(clippy::expect_used)] // Boot-time BLE controller init: fail-fast.
         let bt_connector =
             BleConnector::new(hw.bt, Default::default()).expect("BLE connector init");
 
@@ -1756,6 +1772,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
 
         // PCA9535PW @ 0x20 + TPS65185 @ 0x68 on I2C0 (SDA=39, SCL=40).
         // Ed047Hardware::init enables IO0_0 (`LORA_EN`) for SX1262 & probes TPS65185 cleanly.
+        #[allow(clippy::expect_used)] // Boot-time I2C0 hardware init: fail-fast.
         let i2c = I2c::new(
             hw.i2c0,
             I2cConfig::default().with_frequency(Rate::from_khz(100)),
@@ -1771,6 +1788,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             .with_cd_cmd_edge(false)
             .with_cd_dummy_edge(true)
             .with_cd_data_edge(true);
+        #[allow(clippy::expect_used)] // Boot-time I8080 EPD bus init: fail-fast.
         let i8080 = I8080::new(lcd_cam.lcd, hw.dma_ch0, i8080_cfg)
             .expect("I8080 init")
             .with_wrx(hw.gpio4) // EP_CKH
@@ -1783,6 +1801,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             .with_data5(hw.gpio17)
             .with_data6(hw.gpio18)
             .with_data7(hw.gpio8);
+        #[allow(clippy::expect_used)] // Boot-time EPD DMA buffer allocation: fail-fast.
         let dma_buf = dma_tx_buffer!(epd47::EPD_LINE_DATA_BYTES).expect("EPD DMA buf");
         let (epd_hw, tps_rev) = epd47::Ed047Hardware::init(
             i2c,
@@ -1795,6 +1814,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         );
         delay.delay_millis(60);
 
+        #[allow(clippy::expect_used)] // Boot-time SPI2 hardware init: fail-fast.
         let spi = RefCell::new(
             Spi::new(
                 hw.spi2,
@@ -1826,6 +1846,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         // Open KENC flash storage while Core 1 is still parked, using `multicore_auto_park()`
         // paired with `epd47::EpdFlashGuard` for all subsequent runtime KENC commits.
         let flash = EspRawFlash(FlashStorage::new(hw.flash).multicore_auto_park());
+        #[allow(clippy::expect_used)] // Boot-time hardware TRNG init: fail-fast.
         let mut storage = ResilientFlashStorage::new_unopened(
             flash,
             EspHwRng {
@@ -1863,6 +1884,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             gw_family_mask: 0,
             max_frame_len: LORA_MAX_FRAME_LEN as u16,
         };
+        #[allow(clippy::expect_used)] // Boot-time BLE controller init: fail-fast.
         let bt_connector =
             BleConnector::new(hw.bt, Default::default()).expect("BLE connector init");
 
@@ -1959,11 +1981,13 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let user_btn = Input::new(hw.gpio38, InputConfig::default().with_pull(Pull::Up));
 
         // Optional external GNSS receiver on Station G2 GPS connector (UART1: RX=GPIO7, TX=GPIO15 @ 9600).
+        #[allow(clippy::expect_used)] // Boot-time UART1 GPS hardware init: fail-fast.
         let mut gps_uart = Uart::new(hw.uart1, UartConfig::default().with_baudrate(9_600))
             .expect("UART1 GPS init")
             .with_rx(hw.gpio7)
             .with_tx(hw.gpio15);
 
+        #[allow(clippy::expect_used)] // Boot-time I2C0 hardware init: fail-fast.
         let i2c = I2c::new(
             hw.i2c0,
             I2cConfig::default().with_frequency(Rate::from_khz(400)),
@@ -1983,6 +2007,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             console.write_str(msg.as_str());
         }
 
+        #[allow(clippy::expect_used)] // Boot-time SPI2 hardware init: fail-fast.
         let spi = RefCell::new(
             Spi::new(
                 hw.spi2,
@@ -2012,6 +2037,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
+        #[allow(clippy::expect_used)] // Boot-time hardware TRNG init: fail-fast.
         let mut storage = ResilientFlashStorage::new_unopened(
             flash,
             EspHwRng {
@@ -2051,6 +2077,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             gw_family_mask: 0,
             max_frame_len: LORA_MAX_FRAME_LEN as u16,
         };
+        #[allow(clippy::expect_used)] // Boot-time BLE controller init: fail-fast.
         let bt_connector =
             BleConnector::new(hw.bt, Default::default()).expect("BLE connector init");
 
@@ -2114,7 +2141,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 // and feed valid `$xxRMC` fixes into `kestrel-geotz` for offline timezone + clock.
                 if gps_uart.read_ready() {
                     if let Ok(n) = gps_uart.read_buffered(&mut gps_uart_buf) {
-                        for &b in &gps_uart_buf[..n] {
+                        for &b in gps_uart_buf.get(..n).unwrap_or(&[]) {
                             if let Some(fix) = nmea.push_byte(b) {
                                 if !has_gps_fix || last_gps_apply.elapsed().as_millis() >= 30_000 {
                                     app.set_gps_location_and_utc(
@@ -2189,6 +2216,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         // Dedicated SPI3 for LCMEN2R13EFC1 (Fitipower JD79656) 2.13" E-Paper.
         // BUSY (GPIO7) is active-LOW on V1.1 JD79656 (`HIGH` = idle); `Pull::Down` ensures a
         // V1.2 (SSD1680 active-HIGH BUSY) or disconnected panel fails closed cleanly.
+        #[allow(clippy::expect_used)] // Boot-time SPI3 EPD hardware init: fail-fast.
         let epd_spi = Spi::new(
             hw.spi3,
             SpiConfig::default()
@@ -2223,6 +2251,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         }
 
         // Dedicated SPI2 for SX1262 (SCK=9, MOSI=10, MISO=11, NSS=8, RST=12, BUSY=13, DIO1=14).
+        #[allow(clippy::expect_used)] // Boot-time SPI2 SX1262 hardware init: fail-fast.
         let spi = RefCell::new(
             Spi::new(
                 hw.spi2,
@@ -2252,6 +2281,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
+        #[allow(clippy::expect_used)] // Boot-time hardware TRNG init: fail-fast.
         let mut storage = ResilientFlashStorage::new_unopened(
             flash,
             EspHwRng {
@@ -2301,6 +2331,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             gw_family_mask: 0,
             max_frame_len: LORA_MAX_FRAME_LEN as u16,
         };
+        #[allow(clippy::expect_used)] // Boot-time BLE controller init: fail-fast.
         let bt_connector =
             BleConnector::new(hw.bt, Default::default()).expect("BLE connector init");
 
@@ -2312,7 +2343,10 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 if n > 0 {
                     let mut off = 0usize;
                     while off < n {
-                        match uart0_tx.write_async(&chunk[off..n]).await {
+                        let Some(slice) = chunk.get(off..n) else {
+                            break;
+                        };
+                        match uart0_tx.write_async(slice).await {
                             Ok(w) if w > 0 => off += w,
                             _ => break,
                         }
@@ -2327,7 +2361,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             loop {
                 match uart0_rx.read_async(&mut rx_buf).await {
                     Ok(n) if n > 0 => {
-                        for &b in &rx_buf[..n] {
+                        for &b in rx_buf.get(..n).unwrap_or(&[]) {
                             let _ = UART0_RX_CH.try_send(b);
                         }
                     }
@@ -2501,6 +2535,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
 
         let user_btn = Input::new(hw.gpio0, InputConfig::default().with_pull(Pull::Up));
 
+        #[allow(clippy::expect_used)] // Boot-time SPI2 display hardware init: fail-fast.
         let spi = Spi::new(
             hw.spi2,
             SpiConfig::default()
@@ -2519,6 +2554,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
 
         let bus = NullSx126xBus { delay };
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
+        #[allow(clippy::expect_used)] // Boot-time hardware TRNG init: fail-fast.
         let mut storage = ResilientFlashStorage::new_unopened(
             flash,
             EspHwRng {
@@ -2561,6 +2597,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             gw_family_mask: 0,
             max_frame_len: LORA_MAX_FRAME_LEN as u16,
         };
+        #[allow(clippy::expect_used)] // Boot-time BLE controller init: fail-fast.
         let bt_connector =
             BleConnector::new(hw.bt, Default::default()).expect("BLE connector init");
 
@@ -2711,7 +2748,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                             }
                         }
                         if msg_pulse.is_none() {
-                            let phase = ((up_ms - 1_200) % 3_600) as u32;
+                            let phase = (up_ms - 1_200) % 3_600;
                             let tri = if phase < 1_800 { phase } else { 3_600 - phase };
                             let eased = (tri * tri) / (1_800 * 1_800 / 255);
                             let (r, g, b, bri) = if app.is_fault_mode() {

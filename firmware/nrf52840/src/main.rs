@@ -732,7 +732,7 @@ fn nvmc_wait_ready() {
 fn nvmc_sync_erase_page(addr: u32) -> Result<(), StorageError> {
     if addr < KENC_BASE_OFFSET
         || addr >= KENC_BASE_OFFSET + KENC_TOTAL_BYTES as u32
-        || (addr as usize) % SECTOR_SIZE != 0
+        || !(addr as usize).is_multiple_of(SECTOR_SIZE)
     {
         return Err(StorageError::Io);
     }
@@ -772,8 +772,8 @@ fn nvmc_sync_write(addr: u32, data: &[u8]) -> Result<(), StorageError> {
     nvmc.config()
         .write(|w| w.set_wen(embassy_nrf::pac::nvmc::vals::Wen::Wen));
     nvmc_wait_ready();
-    for (i, chunk) in data.chunks_exact(4).enumerate() {
-        let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (i, chunk) in data.as_chunks::<4>().0.iter().enumerate() {
+        let word = u32::from_le_bytes(*chunk);
         let dst = (addr as usize + i * 4) as *mut u32;
         unsafe { core::ptr::write_volatile(dst, word) };
         nvmc_wait_ready();
@@ -817,16 +817,25 @@ impl RawFlash for MpslMirroredFlash {
             }
             return Ok(());
         }
-        KENC_MIRROR.lock(|m| {
+        let ok = KENC_MIRROR.lock(|m| {
             let mirror = m.borrow();
-            buf.copy_from_slice(&mirror[rel..end]);
+            if let Some(src) = mirror.get(rel..end) {
+                buf.copy_from_slice(src);
+                true
+            } else {
+                false
+            }
         });
-        Ok(())
+        if ok {
+            Ok(())
+        } else {
+            Err(StorageError::Io)
+        }
     }
 
     fn erase_sector(&mut self, offset: u32) -> Result<(), StorageError> {
         let (page, rel) = Self::page_idx(offset).ok_or(StorageError::Io)?;
-        if rel % SECTOR_SIZE != 0 {
+        if !rel.is_multiple_of(SECTOR_SIZE) {
             return Err(StorageError::Io);
         }
         if KENC_FLUSH_FAULT.load(Ordering::Acquire) {
@@ -835,14 +844,22 @@ impl RawFlash for MpslMirroredFlash {
         if !KENC_MPSL_MODE.load(Ordering::Acquire) {
             nvmc_sync_erase_page(offset)?;
         }
-        KENC_MIRROR.lock(|m| {
+        let ok = KENC_MIRROR.lock(|m| {
             let mut mirror = m.borrow_mut();
-            mirror[rel..rel + SECTOR_SIZE].fill(0xFF);
+            let Some(dst) = mirror.get_mut(rel..rel + SECTOR_SIZE) else {
+                return false;
+            };
+            dst.fill(0xFF);
             if KENC_MPSL_MODE.load(Ordering::Acquire) {
                 KENC_DIRTY_MASK.fetch_or(slot_bit_for_page(page), Ordering::Release);
             }
+            true
         });
-        Ok(())
+        if ok {
+            Ok(())
+        } else {
+            Err(StorageError::Io)
+        }
     }
 
     fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
@@ -857,9 +874,12 @@ impl RawFlash for MpslMirroredFlash {
         if !KENC_MPSL_MODE.load(Ordering::Acquire) {
             nvmc_sync_write(offset, data)?;
         }
-        KENC_MIRROR.lock(|m| {
+        let ok = KENC_MIRROR.lock(|m| {
             let mut mirror = m.borrow_mut();
-            mirror[rel..end].copy_from_slice(data);
+            let Some(dst) = mirror.get_mut(rel..end) else {
+                return false;
+            };
+            dst.copy_from_slice(data);
             if KENC_MPSL_MODE.load(Ordering::Acquire) {
                 let end_page = (end.saturating_sub(1)) / SECTOR_SIZE;
                 let mut mask = 0u8;
@@ -868,8 +888,13 @@ impl RawFlash for MpslMirroredFlash {
                 }
                 KENC_DIRTY_MASK.fetch_or(mask, Ordering::Release);
             }
+            true
         });
-        Ok(())
+        if ok {
+            Ok(())
+        } else {
+            Err(StorageError::Io)
+        }
     }
 }
 
@@ -883,15 +908,19 @@ fn enable_mpsl_runtime_flash(spawner: Spawner, mut flash: MpslFlash<'static>) {
             // Mirror == physical flash here; record the generations verified on physical flash
             // for `KC-113` flash-oldest-first slot flush ordering.
             initial_flash_gens = [
-                slot_header_generation(&mirror[0..16]),
-                slot_header_generation(&mirror[MAX_SLOT_SIZE..MAX_SLOT_SIZE + 16]),
+                mirror.get(0..16).and_then(slot_header_generation),
+                mirror
+                    .get(MAX_SLOT_SIZE..MAX_SLOT_SIZE + 16)
+                    .and_then(slot_header_generation),
             ];
         }
     });
     KENC_MPSL_MODE.store(true, Ordering::Release);
-    spawner.spawn(
-        kenc_flash_flush_task(flash, initial_flash_gens).expect("spawn kenc_flash_flush_task"),
-    );
+    #[allow(clippy::expect_used)]
+    // Boot-time executor task spawn: fail-fast if task pool exhausted.
+    let flush_tok =
+        kenc_flash_flush_task(flash, initial_flash_gens).expect("spawn kenc_flash_flush_task");
+    spawner.spawn(flush_tok);
 }
 
 async fn flush_page_with_verify(
@@ -952,9 +981,15 @@ async fn kenc_flash_flush_task(mut flash: MpslFlash<'static>, mut flash_gens: [O
                     let mirror = m.borrow();
                     if (mask & DIRTY_SLOT_DEK) != 0 {
                         let off = 4 * SECTOR_SIZE;
-                        stage[..SECTOR_SIZE].copy_from_slice(&mirror[off..off + SECTOR_SIZE]);
-                        KENC_DIRTY_MASK.fetch_and(!DIRTY_SLOT_DEK, Ordering::AcqRel);
-                        return FlushWork::Dek;
+                        if let (Some(dst), Some(src)) = (
+                            stage.get_mut(..SECTOR_SIZE),
+                            mirror.get(off..off + SECTOR_SIZE),
+                        ) {
+                            dst.copy_from_slice(src);
+                            KENC_DIRTY_MASK.fetch_and(!DIRTY_SLOT_DEK, Ordering::AcqRel);
+                            return FlushWork::Dek;
+                        }
+                        return FlushWork::None;
                     }
                     if let Some(slot_idx) = next_slot_to_flush(mask, flash_gens) {
                         let bit = if slot_idx == 0 {
@@ -963,10 +998,16 @@ async fn kenc_flash_flush_task(mut flash: MpslFlash<'static>, mut flash_gens: [O
                             DIRTY_SLOT_B
                         };
                         let slot_off = slot_idx * MAX_SLOT_SIZE;
-                        let staged_gen = slot_header_generation(&mirror[slot_off..slot_off + 16]);
-                        stage.copy_from_slice(&mirror[slot_off..slot_off + MAX_SLOT_SIZE]);
-                        KENC_DIRTY_MASK.fetch_and(!bit, Ordering::AcqRel);
-                        FlushWork::Slot(slot_idx, staged_gen)
+                        let staged_gen = mirror
+                            .get(slot_off..slot_off + 16)
+                            .and_then(slot_header_generation);
+                        if let Some(src) = mirror.get(slot_off..slot_off + MAX_SLOT_SIZE) {
+                            stage.copy_from_slice(src);
+                            KENC_DIRTY_MASK.fetch_and(!bit, Ordering::AcqRel);
+                            FlushWork::Slot(slot_idx, staged_gen)
+                        } else {
+                            FlushWork::None
+                        }
                     } else {
                         FlushWork::None
                     }
@@ -975,7 +1016,12 @@ async fn kenc_flash_flush_task(mut flash: MpslFlash<'static>, mut flash_gens: [O
                     FlushWork::None => break,
                     FlushWork::Dek => {
                         let off = 4 * SECTOR_SIZE;
-                        let page_buf: &[u8; SECTOR_SIZE] = stage[..SECTOR_SIZE].try_into().unwrap();
+                        let Some(page_buf): Option<&[u8; SECTOR_SIZE]> =
+                            stage.get(..SECTOR_SIZE).and_then(|s| s.try_into().ok())
+                        else {
+                            KENC_FLUSH_FAULT.store(true, Ordering::Release);
+                            break;
+                        };
                         let addr = KENC_BASE_OFFSET + off as u32;
                         if !flush_page_with_verify(&mut flash, addr, page_buf, verify).await {
                             KENC_FLUSH_FAULT.store(true, Ordering::Release);
@@ -987,20 +1033,33 @@ async fn kenc_flash_flush_task(mut flash: MpslFlash<'static>, mut flash_gens: [O
                     }
                     FlushWork::Slot(slot_idx, staged_gen) => {
                         let slot_off = slot_idx * MAX_SLOT_SIZE;
-                        let p0: &[u8; SECTOR_SIZE] = stage[..SECTOR_SIZE].try_into().unwrap();
-                        let p1: &[u8; SECTOR_SIZE] =
-                            stage[SECTOR_SIZE..MAX_SLOT_SIZE].try_into().unwrap();
+                        let (Some(p0), Some(p1)): (
+                            Option<&[u8; SECTOR_SIZE]>,
+                            Option<&[u8; SECTOR_SIZE]>,
+                        ) = (
+                            stage.get(..SECTOR_SIZE).and_then(|s| s.try_into().ok()),
+                            stage
+                                .get(SECTOR_SIZE..MAX_SLOT_SIZE)
+                                .and_then(|s| s.try_into().ok()),
+                        ) else {
+                            KENC_FLUSH_FAULT.store(true, Ordering::Release);
+                            break;
+                        };
                         let addr0 = KENC_BASE_OFFSET + slot_off as u32;
                         let addr1 = addr0 + SECTOR_SIZE as u32;
                         let ok0 = flush_page_with_verify(&mut flash, addr0, p0, verify).await;
                         let ok1 =
                             ok0 && flush_page_with_verify(&mut flash, addr1, p1, verify).await;
                         if ok1 {
-                            flash_gens[slot_idx] = staged_gen;
+                            if let Some(fg) = flash_gens.get_mut(slot_idx) {
+                                *fg = staged_gen;
+                            }
                         } else {
                             // KC-11: Latch flush fault and STOP immediately so the other physical
                             // slot on flash is never erased during a systemic NVMC/timeslot fault.
-                            flash_gens[slot_idx] = None;
+                            if let Some(fg) = flash_gens.get_mut(slot_idx) {
+                                *fg = None;
+                            }
                             KENC_FLUSH_FAULT.store(true, Ordering::Release);
                             console_log(
                                 "[KESTREL ERR] KENC slot flush fault latched — halting further writes\r\n",
@@ -1054,7 +1113,9 @@ impl CryptoRng for Blake2sHwCsprng {
             // Forward-secret rekey after every output block.
             self.key = hkdf_expand_32(&self.key, &[b"ks-rng-key", &ctr]);
             let take = (dest.len() - off).min(block.len());
-            dest[off..off + take].copy_from_slice(&block[..take]);
+            if let (Some(dst), Some(src)) = (dest.get_mut(off..off + take), block.get(..take)) {
+                dst.copy_from_slice(src);
+            }
             off += take;
         }
         Ok(())
@@ -1274,8 +1335,10 @@ async fn usb_cdc_io_task(
                 (n, more)
             });
             if tx_n > 0 {
-                if cdc.write_packet(&tx_buf[..tx_n]).await.is_err() {
-                    break;
+                if let Some(chunk) = tx_buf.get(..tx_n) {
+                    if cdc.write_packet(chunk).await.is_err() {
+                        break;
+                    }
                 }
                 if tx_n == tx_buf.len() && !more_pending {
                     let _ = cdc.write_packet(&[]).await;
@@ -1289,11 +1352,12 @@ async fn usb_cdc_io_task(
             .await
             {
                 embassy_futures::select::Either::First(Ok(n)) => {
+                    let rx_slice = rx_buf.get(..n).unwrap_or(&[]);
                     let mut trigger_reset: Option<Option<u8>> = None;
                     let mut print_nrf_boot = false;
-                    for &b in &rx_buf[..n] {
+                    for &b in rx_slice {
                         if b == b'\r' || b == b'\n' {
-                            let line = &cmd_line[..cmd_len];
+                            let line = cmd_line.get(..cmd_len).unwrap_or(&[]);
                             if line == b"dfu" || line == b"dfu_uf2" || line == b"bootloader" {
                                 trigger_reset = Some(Some(DFU_MAGIC_DEFAULT));
                             } else if line == b"dfu_serial" {
@@ -1304,8 +1368,8 @@ async fn usb_cdc_io_task(
                                 print_nrf_boot = true;
                             }
                             cmd_len = 0;
-                        } else if cmd_len < cmd_line.len() {
-                            cmd_line[cmd_len] = b;
+                        } else if let Some(slot) = cmd_line.get_mut(cmd_len) {
+                            *slot = b;
                             cmd_len += 1;
                         }
                     }
@@ -1333,7 +1397,7 @@ async fn usb_cdc_io_task(
                     // silently in `debug-plaintext-cli`).
                     USB_RX_RING.lock(|r| {
                         let mut ring = r.borrow_mut();
-                        for &b in &rx_buf[..n] {
+                        for &b in rx_slice {
                             ring.push(b);
                         }
                     });
@@ -1467,7 +1531,9 @@ fn spawn_ble_opt(
     local_info: PiconetInfoRecord,
 ) {
     if let Some(ctrl) = sdc {
-        spawner.spawn(ble_piconet_task(ctrl, local_info).expect("spawn ble_piconet_task"));
+        #[allow(clippy::expect_used)] // Boot-time BLE task spawn: fail-fast if executor pool full.
+        let tok = ble_piconet_task(ctrl, local_info).expect("spawn ble_piconet_task");
+        spawner.spawn(tok);
     }
 }
 
@@ -1701,6 +1767,7 @@ async fn main(spawner: Spawner) {
         };
         static MPSL_SESSIONS: StaticCell<SessionMem<1>> = StaticCell::new();
         static MPSL: StaticCell<MultiprotocolServiceLayer<'static>> = StaticCell::new();
+        #[allow(clippy::expect_used)] // Boot-time MPSL hardware init & task spawn: fail-fast.
         let mpsl = MPSL.init(
             MultiprotocolServiceLayer::with_timeslots(
                 mpsl_p,
@@ -1710,7 +1777,9 @@ async fn main(spawner: Spawner) {
             )
             .expect("MPSL init"),
         );
-        spawner.spawn(mpsl_task(mpsl).expect("spawn mpsl_task"));
+        #[allow(clippy::expect_used)] // Boot-time MPSL task spawn: fail-fast.
+        let mpsl_tok = mpsl_task(mpsl).expect("spawn mpsl_task");
+        spawner.spawn(mpsl_tok);
         if let Ok(tok) = diag_hwm_task() {
             spawner.spawn(tok);
         }
@@ -1718,6 +1787,7 @@ async fn main(spawner: Spawner) {
         // Keep the 64 MHz HFXO crystal running permanently via MPSL so nRF52840 USBD enumerates.
         // Bound `Hfclk::wait()` with a 500 ms timeout (`KC-117`) so a missing crystal logs rather
         // than hanging silently before USB starts.
+        #[allow(clippy::expect_used)] // Boot-time HFXO clock request: required for USB/BLE.
         let _hfclk = mpsl.request_hfclk().await.expect("MPSL hfclk");
         match embassy_futures::select::select(
             Hfclk::wait(),
@@ -1803,8 +1873,12 @@ async fn main(spawner: Spawner) {
         builder.handler(USB_HANDLER.init(KestrelUsbHandler));
         let cdc = CdcAcmClass::new(&mut builder, CDC_STATE.init(CdcState::new()), 64);
         let usb = builder.build();
-        spawner.spawn(usb_task(usb, vbus).expect("spawn usb_task"));
-        spawner.spawn(usb_cdc_io_task(cdc).expect("spawn usb_cdc_io_task"));
+        #[allow(clippy::expect_used)] // Boot-time USB task spawn: fail-fast.
+        let usb_tok = usb_task(usb, vbus).expect("spawn usb_task");
+        spawner.spawn(usb_tok);
+        #[allow(clippy::expect_used)] // Boot-time USB-CDC IO task spawn: fail-fast.
+        let cdc_tok = usb_cdc_io_task(cdc).expect("spawn usb_cdc_io_task");
+        spawner.spawn(cdc_tok);
 
         // Hand NVMC over to MPSL timeslot-safe runtime flash flusher now that boot NVMC is done.
         let mpsl_flash = MpslFlash::take(mpsl, nvmc_peri);
@@ -2039,7 +2113,9 @@ async fn main(spawner: Spawner) {
         let mut gps_cfg = uarte::Config::default();
         gps_cfg.baudrate = uarte::Baudrate::Baud9600;
         let gps_rx = UarteRx::new(p.UARTE0, Irqs, p.P1_09, gps_cfg);
-        spawner.spawn(gps_rx_task(gps_rx).expect("spawn gps_rx_task"));
+        #[allow(clippy::expect_used)] // Boot-time GPS RX task spawn: fail-fast.
+        let gps_tok = gps_rx_task(gps_rx).expect("spawn gps_rx_task");
+        spawner.spawn(gps_tok);
 
         Timer::after(Duration::from_millis(60)).await;
 
@@ -2158,7 +2234,7 @@ async fn main(spawner: Spawner) {
 
                 let mut gbuf = [0u8; 64];
                 let gn = GPS_RX_RING.lock(|r| r.borrow_mut().pop_chunk(&mut gbuf));
-                for &b in &gbuf[..gn] {
+                for &b in gbuf.get(..gn).unwrap_or(&[]) {
                     if let Some(fix) = nmea.push_byte(b) {
                         if last_gps_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
                             last_gps_sync = Some(Instant::now());
@@ -2263,7 +2339,9 @@ async fn main(spawner: Spawner) {
         let mut gps_cfg = uarte::Config::default();
         gps_cfg.baudrate = uarte::Baudrate::Baud9600;
         let gps_rx = UarteRx::new(p.UARTE0, Irqs, p.P1_10, gps_cfg);
-        spawner.spawn(gps_rx_task(gps_rx).expect("spawn gps_rx_task"));
+        #[allow(clippy::expect_used)] // Boot-time GPS RX task spawn: fail-fast.
+        let gps_tok = gps_rx_task(gps_rx).expect("spawn gps_rx_task");
+        spawner.spawn(gps_tok);
 
         Timer::after(Duration::from_millis(60)).await;
 
@@ -2380,7 +2458,7 @@ async fn main(spawner: Spawner) {
 
                 let mut gbuf = [0u8; 64];
                 let gn = GPS_RX_RING.lock(|r| r.borrow_mut().pop_chunk(&mut gbuf));
-                for &b in &gbuf[..gn] {
+                for &b in gbuf.get(..gn).unwrap_or(&[]) {
                     if let Some(fix) = nmea.push_byte(b) {
                         if last_gps_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
                             last_gps_sync = Some(Instant::now());

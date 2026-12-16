@@ -54,4 +54,11 @@ codegen-units = 1
 lto = "fat"
 debug = 2
 
+[lints.clippy]
+all = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+
 [workspace]

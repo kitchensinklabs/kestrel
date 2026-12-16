@@ -742,12 +742,15 @@ fn draw_boot_splash(fb: &mut [u8]) {
     const LUT: [u16; 16] = blend_rgb565_lut(SPLASH_BG_DARK, SPLASH_FG_RUSSET);
     let mut byte_off = 0usize;
     decode_rle4_runs(AMOLED_SPLASH_RLE4, WIDTH * HEIGHT, |alpha, run| {
-        let [lo, hi] = LUT[usize::from(alpha & 0x0F)].to_le_bytes();
+        let [lo, hi] = LUT
+            .get(usize::from(alpha & 0x0F))
+            .copied()
+            .unwrap_or(0)
+            .to_le_bytes();
         let end = byte_off.saturating_add(run.saturating_mul(2)).min(fb.len());
         if let Some(slice) = fb.get_mut(byte_off..end) {
-            for px in slice.chunks_exact_mut(2) {
-                px[0] = lo;
-                px[1] = hi;
+            for px in slice.as_chunks_mut::<2>().0 {
+                *px = [lo, hi];
             }
         }
         byte_off = end;
@@ -762,9 +765,8 @@ fn fill_rect(fb: &mut [u8], x0: usize, y0: usize, w: usize, h: usize, color: u16
         let row_start = (y * WIDTH + x0) * 2;
         let row_end = (y * WIDTH + x1) * 2;
         if let Some(row) = fb.get_mut(row_start..row_end) {
-            for px in row.chunks_exact_mut(2) {
-                px[0] = lo;
-                px[1] = hi;
+            for px in row.as_chunks_mut::<2>().0 {
+                *px = [lo, hi];
             }
         }
     }
@@ -796,6 +798,7 @@ fn draw_card(fb: &mut [u8], x: usize, y: usize, w: usize, h: usize, accent: u16,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_pill(
     fb: &mut [u8],
     x: usize,
@@ -815,6 +818,7 @@ fn draw_pill(
     draw_text(fb, tx, ty, scale, label, fg, fill);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_button(
     fb: &mut [u8],
     x: usize,
@@ -955,8 +959,10 @@ fn draw_touch_keyboard(fb: &mut [u8], s: &DisplayState, p: &Palette) {
         }
         if let Some(e) = s.chat_log.get(i) {
             if s.chat_filter.matches(e) {
-                matched[mcount] = i;
-                mcount += 1;
+                if let Some(slot) = matched.get_mut(mcount) {
+                    *slot = i;
+                    mcount += 1;
+                }
             }
         }
     }
@@ -974,8 +980,11 @@ fn draw_touch_keyboard(fb: &mut [u8], s: &DisplayState, p: &Palette) {
         );
     } else {
         for slot in 0..mcount {
-            let idx = matched[mcount - 1 - slot];
-            draw_chat_card(fb, &s.chat_log[idx], 178 + slot * 144, 134, p);
+            if let Some(&idx) = matched.get(mcount - 1 - slot) {
+                if let Some(entry) = s.chat_log.get(idx) {
+                    draw_chat_card(fb, entry, 178 + slot * 144, 134, p);
+                }
+            }
         }
     }
 
@@ -1296,8 +1305,10 @@ impl DisplaySink for Rm69a10Display<'_> {
                     }
                     if let Some(e) = s.chat_log.get(i) {
                         if s.chat_filter.matches(e) {
-                            matched[mcount] = i;
-                            mcount += 1;
+                            if let Some(slot) = matched.get_mut(mcount) {
+                                *slot = i;
+                                mcount += 1;
+                            }
                         }
                     }
                 }
@@ -1307,8 +1318,11 @@ impl DisplaySink for Rm69a10Display<'_> {
                     draw_text(fb, 46, 350, 3, "TAP BELOW TO TYPE OR PING", p.text, p.card);
                 } else {
                     for slot in 0..mcount {
-                        let idx = matched[mcount - 1 - slot];
-                        draw_chat_card(fb, &s.chat_log[idx], 242 + slot * 178, 166, &p);
+                        if let Some(&idx) = matched.get(mcount - 1 - slot) {
+                            if let Some(entry) = s.chat_log.get(idx) {
+                                draw_chat_card(fb, entry, 242 + slot * 178, 166, &p);
+                            }
+                        }
                     }
                 }
 
@@ -1387,9 +1401,8 @@ impl DisplaySink for Rm69a10Display<'_> {
                     draw_text(fb, 44, 320, 4, "NO PEERS YET", p.muted, p.card);
                     draw_text(fb, 44, 384, 3, "WAITING FOR BEACONS", p.text, p.card);
                 } else {
-                    for i in 0..s.peer_count.min(5) {
+                    for (i, peer) in s.peer_list.iter().enumerate().take(s.peer_count.min(5)) {
                         let y0 = 278 + i * 158;
-                        let peer = &s.peer_list[i];
                         let is_sel = s.selected_peer == Some(peer.node_id);
                         let id_s = core::str::from_utf8(&peer.id_hex).unwrap_or("?");
                         let accent = if is_sel {
@@ -1508,9 +1521,13 @@ impl DisplaySink for Rm69a10Display<'_> {
                     );
                     draw_text(fb, 44, 552, 2, "GW_RULE_ADD <ID> ...", p.cyan, p.card);
                 } else {
-                    for i in 0..usize::from(s.gw_rule_count).min(4) {
+                    for (i, r) in s
+                        .gw_rules
+                        .iter()
+                        .enumerate()
+                        .take(usize::from(s.gw_rule_count).min(4))
+                    {
                         let y0 = 432 + i * 156;
-                        let r = &s.gw_rules[i];
                         let rc = origin_color(r.src_fam, r.max_trust_tier, &p);
                         draw_card(fb, 24, y0, WIDTH - 48, 142, rc, &p);
                         let st = core::str::from_utf8(
@@ -1955,7 +1972,9 @@ impl DisplaySink for Rm69a10Display<'_> {
         if !include_fb || self.dpi.is_none() {
             return;
         }
-        let ptr = self.fb_ptrs[self.front_idx];
+        let Some(&ptr) = self.fb_ptrs.get(self.front_idx) else {
+            return;
+        };
         if ptr.is_null() {
             return;
         }
@@ -1972,44 +1991,57 @@ impl DisplaySink for Rm69a10Display<'_> {
                 return;
             }
             let mut o = 0usize;
-            let mut i = 0usize;
-            while i < buf.len() {
-                let b0 = buf[i];
-                let has1 = i + 1 < buf.len();
-                let has2 = i + 2 < buf.len();
-                let b1 = if has1 { buf[i + 1] } else { 0 };
-                let b2 = if has2 { buf[i + 2] } else { 0 };
-                b64[o] = B64[usize::from(b0 >> 2)];
-                b64[o + 1] = B64[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))];
-                b64[o + 2] = if has1 {
-                    B64[usize::from(((b1 & 0x0F) << 2) | (b2 >> 6))]
-                } else {
-                    b'='
-                };
-                b64[o + 3] = if has2 {
-                    B64[usize::from(b2 & 0x3F)]
-                } else {
-                    b'='
-                };
-                o += 4;
-                i += 3;
+            for tri in buf.chunks(3) {
+                let b0 = tri.first().copied().unwrap_or(0);
+                let has1 = tri.len() > 1;
+                let has2 = tri.len() > 2;
+                let b1 = tri.get(1).copied().unwrap_or(0);
+                let b2 = tri.get(2).copied().unwrap_or(0);
+                let enc = [
+                    B64.get(usize::from(b0 >> 2)).copied().unwrap_or(b'='),
+                    B64.get(usize::from(((b0 & 0x03) << 4) | (b1 >> 4)))
+                        .copied()
+                        .unwrap_or(b'='),
+                    if has1 {
+                        B64.get(usize::from(((b1 & 0x0F) << 2) | (b2 >> 6)))
+                            .copied()
+                            .unwrap_or(b'=')
+                    } else {
+                        b'='
+                    },
+                    if has2 {
+                        B64.get(usize::from(b2 & 0x3F)).copied().unwrap_or(b'=')
+                    } else {
+                        b'='
+                    },
+                ];
+                if let Some(dst) = b64.get_mut(o..o + 4) {
+                    dst.copy_from_slice(&enc);
+                    o += 4;
+                }
             }
-            b64[o] = b'\r';
-            b64[o + 1] = b'\n';
-            if let Ok(s) = core::str::from_utf8(&b64[..o + 2]) {
-                emit(s);
+            if let Some(tail) = b64.get_mut(o..o + 2) {
+                tail.copy_from_slice(b"\r\n");
+                o += 2;
+            }
+            if let Some(slice) = b64.get(..o) {
+                if let Ok(s) = core::str::from_utf8(slice) {
+                    emit(s);
+                }
             }
         };
 
+        let pixels = fb.as_chunks::<2>().0;
+        let total_px = (WIDTH * HEIGHT).min(pixels.len());
         let mut px_idx = 0usize;
-        let total_px = WIDTH * HEIGHT;
         while px_idx < total_px {
-            let lo = fb[px_idx * 2];
-            let hi = fb[px_idx * 2 + 1];
+            let Some(&[lo, hi]) = pixels.get(px_idx) else {
+                break;
+            };
             let mut run: u16 = 1;
             px_idx += 1;
             while px_idx < total_px && run < u16::MAX {
-                if fb[px_idx * 2] == lo && fb[px_idx * 2 + 1] == hi {
+                if pixels.get(px_idx) == Some(&[lo, hi]) {
                     run += 1;
                     px_idx += 1;
                 } else {
@@ -2017,18 +2049,21 @@ impl DisplaySink for Rm69a10Display<'_> {
                 }
             }
             let cnt = run.to_le_bytes();
-            raw_chunk[raw_len] = cnt[0];
-            raw_chunk[raw_len + 1] = cnt[1];
-            raw_chunk[raw_len + 2] = lo;
-            raw_chunk[raw_len + 3] = hi;
-            raw_len += 4;
+            if let Some(dst) = raw_chunk.get_mut(raw_len..raw_len + 4) {
+                dst.copy_from_slice(&[cnt[0], cnt[1], lo, hi]);
+                raw_len += 4;
+            }
             if raw_len == raw_chunk.len() {
-                flush_chunk(&raw_chunk[..raw_len], &mut b64_line, emit);
+                if let Some(chunk) = raw_chunk.get(..raw_len) {
+                    flush_chunk(chunk, &mut b64_line, emit);
+                }
                 raw_len = 0;
             }
         }
-        if raw_len > 0 {
-            flush_chunk(&raw_chunk[..raw_len], &mut b64_line, emit);
+        if let Some(chunk) = raw_chunk.get(..raw_len) {
+            if !chunk.is_empty() {
+                flush_chunk(chunk, &mut b64_line, emit);
+            }
         }
         emit("[KESTREL FB_END]\r\n");
     }

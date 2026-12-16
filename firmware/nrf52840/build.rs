@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
+#![allow(clippy::expect_used)] // Host build script: failing fast on missing OUT_DIR or I/O error is required.
 
 use std::env;
 use std::fs::File;

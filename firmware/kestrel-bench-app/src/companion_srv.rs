@@ -421,6 +421,12 @@ fn hex_nibble(c: u8) -> Option<u8> {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 mod tests {
     use super::*;
     use kestrel_hal::RngError;

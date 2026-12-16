@@ -44,13 +44,18 @@ impl<const N: usize> ByteRing<N> {
 
     /// Append a slice of bytes, returning how many bytes were enqueued before the ring filled.
     pub fn push_bytes(&mut self, data: &[u8]) -> usize {
+        if N == 0 {
+            return 0;
+        }
         let mut pushed = 0usize;
         for &b in data {
             let next = (self.head + 1) % N;
             if next == self.tail {
                 break;
             }
-            self.buf[self.head] = b;
+            if let Some(slot) = self.buf.get_mut(self.head) {
+                *slot = b;
+            }
             self.head = next;
             pushed += 1;
         }
@@ -59,10 +64,10 @@ impl<const N: usize> ByteRing<N> {
 
     /// Pop one byte if available.
     pub fn pop(&mut self) -> Option<u8> {
-        if self.tail == self.head {
+        if N == 0 || self.tail == self.head {
             return None;
         }
-        let b = self.buf[self.tail];
+        let b = *self.buf.get(self.tail)?;
         self.tail = (self.tail + 1) % N;
         Some(b)
     }
@@ -70,10 +75,10 @@ impl<const N: usize> ByteRing<N> {
     /// Pop up to `dst.len()` bytes into `dst`, returning the number of bytes popped.
     pub fn pop_chunk(&mut self, dst: &mut [u8]) -> usize {
         let mut n = 0;
-        while n < dst.len() {
+        for slot in dst.iter_mut() {
             match self.pop() {
                 Some(b) => {
-                    dst[n] = b;
+                    *slot = b;
                     n += 1;
                 }
                 None => break,
@@ -1393,12 +1398,14 @@ fn skd_recovery_slot_mut(
         // Prefer evicting the earliest-expiring non-stopped entry so stopped entries for
         // removed members (`attempts >= SKD_RECOVERY_MAX_ATTEMPTS`) are retained.
         let mut victim = 0usize;
-        for idx in 1..table.len() {
-            let v_stopped = table[victim].attempts >= SKD_RECOVERY_MAX_ATTEMPTS;
-            let i_stopped = table[idx].attempts >= SKD_RECOVERY_MAX_ATTEMPTS;
+        for (idx, cand) in table.iter().enumerate().skip(1) {
+            let Some(cur) = table.get(victim) else {
+                break;
+            };
+            let v_stopped = cur.attempts >= SKD_RECOVERY_MAX_ATTEMPTS;
+            let i_stopped = cand.attempts >= SKD_RECOVERY_MAX_ATTEMPTS;
             if (!i_stopped && v_stopped)
-                || (i_stopped == v_stopped
-                    && table[idx].next_allowed_s < table[victim].next_allowed_s)
+                || (i_stopped == v_stopped && cand.next_allowed_s < cur.next_allowed_s)
             {
                 victim = idx;
             }
@@ -1688,11 +1695,11 @@ fn skd_req_reply_cooldown_active(
 
 fn skd_reply_ledger_entry_spent_ms(e: &SkdPeerReplyLedger, now_s: u32) -> u32 {
     let mut sum = 0u32;
-    for i in 0..SKD_PEER_LEDGER_SLOTS {
+    for (&air, &ts) in e.ev_air_ms.iter().zip(e.ev_ts_s.iter()) {
         // Conservative `<=` at 1-second resolution prevents sub-second rounding from forgetting
         // an event 0.001..0.999 s before a full 3,600 s has elapsed (closes `I7-SLOP`).
-        if e.ev_air_ms[i] > 0 && now_s.saturating_sub(e.ev_ts_s[i]) <= SKD_PEER_LEDGER_WINDOW_S {
-            sum = sum.saturating_add(e.ev_air_ms[i]);
+        if air > 0 && now_s.saturating_sub(ts) <= SKD_PEER_LEDGER_WINDOW_S {
+            sum = sum.saturating_add(air);
         }
     }
     sum
@@ -1761,16 +1768,17 @@ fn skd_reply_ledger_slot_mut(
         return Some(slot);
     }
     let mut victim = 0usize;
-    for idx in 1..table.len() {
-        let v_unacked = table[victim].unacked_reply
-            && now_s.saturating_sub(table[victim].mark_s) < SKD_REQ_REPLY_STREAK_RESET_S;
-        let v_active = v_unacked || skd_reply_ledger_entry_spent_ms(&table[victim], now_s) > 0;
-        let i_unacked = table[idx].unacked_reply
-            && now_s.saturating_sub(table[idx].mark_s) < SKD_REQ_REPLY_STREAK_RESET_S;
-        let i_active = i_unacked || skd_reply_ledger_entry_spent_ms(&table[idx], now_s) > 0;
-        if (!i_active && v_active)
-            || (i_active == v_active && table[idx].last_s < table[victim].last_s)
-        {
+    for (idx, cand) in table.iter().enumerate().skip(1) {
+        let Some(cur) = table.get(victim) else {
+            break;
+        };
+        let v_unacked =
+            cur.unacked_reply && now_s.saturating_sub(cur.mark_s) < SKD_REQ_REPLY_STREAK_RESET_S;
+        let v_active = v_unacked || skd_reply_ledger_entry_spent_ms(cur, now_s) > 0;
+        let i_unacked =
+            cand.unacked_reply && now_s.saturating_sub(cand.mark_s) < SKD_REQ_REPLY_STREAK_RESET_S;
+        let i_active = i_unacked || skd_reply_ledger_entry_spent_ms(cand, now_s) > 0;
+        if (!i_active && v_active) || (i_active == v_active && cand.last_s < cur.last_s) {
             victim = idx;
         }
     }
@@ -1799,11 +1807,10 @@ fn skd_reply_ledger_record_tx(
     };
     slot.last_s = now_s;
     // Prune expired events first (strictly older than `SKD_PEER_LEDGER_WINDOW_S` whole seconds).
-    for i in 0..SKD_PEER_LEDGER_SLOTS {
-        if slot.ev_air_ms[i] > 0 && now_s.saturating_sub(slot.ev_ts_s[i]) > SKD_PEER_LEDGER_WINDOW_S
-        {
-            slot.ev_air_ms[i] = 0;
-            slot.ev_ts_s[i] = 0;
+    for (air, ts) in slot.ev_air_ms.iter_mut().zip(slot.ev_ts_s.iter_mut()) {
+        if *air > 0 && now_s.saturating_sub(*ts) > SKD_PEER_LEDGER_WINDOW_S {
+            *air = 0;
+            *ts = 0;
         }
     }
     let target_idx = if let Some(pos) = slot.ev_air_ms.iter().position(|&a| a == 0) {
@@ -1813,24 +1820,37 @@ fn skd_reply_ledger_record_tx(
         // under-counted when all 8 exact slots are occupied in high-duty regions.
         let mut oldest = 0usize;
         let mut second = 1usize;
-        if slot.ev_ts_s[second] < slot.ev_ts_s[oldest] {
+        if slot.ev_ts_s.get(second) < slot.ev_ts_s.get(oldest) {
             core::mem::swap(&mut oldest, &mut second);
         }
-        for i in 2..SKD_PEER_LEDGER_SLOTS {
-            if slot.ev_ts_s[i] < slot.ev_ts_s[oldest] {
+        for (i, &ts) in slot.ev_ts_s.iter().enumerate().skip(2) {
+            let old_ts = slot.ev_ts_s.get(oldest).copied().unwrap_or(u32::MAX);
+            let sec_ts = slot.ev_ts_s.get(second).copied().unwrap_or(u32::MAX);
+            if ts < old_ts {
                 second = oldest;
                 oldest = i;
-            } else if slot.ev_ts_s[i] < slot.ev_ts_s[second] {
+            } else if ts < sec_ts {
                 second = i;
             }
         }
-        slot.ev_air_ms[second] = slot.ev_air_ms[second].saturating_add(slot.ev_air_ms[oldest]);
-        slot.ev_air_ms[oldest] = 0;
-        slot.ev_ts_s[oldest] = 0;
+        let old_air = slot.ev_air_ms.get(oldest).copied().unwrap_or(0);
+        if let Some(sec_air) = slot.ev_air_ms.get_mut(second) {
+            *sec_air = sec_air.saturating_add(old_air);
+        }
+        if let Some(a) = slot.ev_air_ms.get_mut(oldest) {
+            *a = 0;
+        }
+        if let Some(t) = slot.ev_ts_s.get_mut(oldest) {
+            *t = 0;
+        }
         oldest
     };
-    slot.ev_ts_s[target_idx] = now_s;
-    slot.ev_air_ms[target_idx] = airtime_ms;
+    if let Some(t) = slot.ev_ts_s.get_mut(target_idx) {
+        *t = now_s;
+    }
+    if let Some(a) = slot.ev_air_ms.get_mut(target_idx) {
+        *a = airtime_ms;
+    }
     if want_ack {
         slot.inflight_valid = true;
         slot.inflight_epoch = epoch;
@@ -1927,8 +1947,8 @@ fn skd_req_reply_record(table: &mut [SkdReplyRate], g_idx: usize, peer_id: [u8; 
         return;
     }
     let mut victim = 0usize;
-    for idx in 1..table.len() {
-        if table[idx].last_s < table[victim].last_s {
+    for (idx, cand) in table.iter().enumerate().skip(1) {
+        if table.get(victim).is_some_and(|v| cand.last_s < v.last_s) {
             victim = idx;
         }
     }
@@ -1962,8 +1982,8 @@ fn skd_cooldown_record(table: &mut [SkdPeerCooldown], g_idx: usize, peer_id: [u8
         return;
     }
     let mut oldest = 0usize;
-    for idx in 1..table.len() {
-        if table[idx].last_s < table[oldest].last_s {
+    for (idx, cand) in table.iter().enumerate().skip(1) {
+        if table.get(oldest).is_some_and(|o| cand.last_s < o.last_s) {
             oldest = idx;
         }
     }
@@ -3122,11 +3142,13 @@ impl<
                             if let Some(chunk) = bbuf.get(off..off + 8) {
                                 let mut aid = [0u8; 8];
                                 aid.copy_from_slice(chunk);
-                                if !aid.iter().all(|&b| b == 0)
-                                    && self.ble_bridge_allow_len < MAX_BLE_BRIDGE_ALLOWLIST
-                                {
-                                    self.ble_bridge_allowlist[self.ble_bridge_allow_len] = aid;
-                                    self.ble_bridge_allow_len += 1;
+                                if !aid.iter().all(|&b| b == 0) {
+                                    if let Some(dst) =
+                                        self.ble_bridge_allowlist.get_mut(self.ble_bridge_allow_len)
+                                    {
+                                        *dst = aid;
+                                        self.ble_bridge_allow_len += 1;
+                                    }
                                 }
                             }
                         }
@@ -5477,7 +5499,9 @@ impl<
         if self.piconet.set_auth_init_sent(slot, hello, eph_priv, now) {
             let mut buf = [0u8; KSLA_TX_BUF_LEN];
             if let Ok(len) = BleLinkAuthMsg::Init(hello).encode(&mut buf) {
-                let _ = self.enqueue_ksla_tx(slot, &buf[..len], "BLE_AUTH_INIT");
+                if let Some(slice) = buf.get(..len) {
+                    let _ = self.enqueue_ksla_tx(slot, slice, "BLE_AUTH_INIT");
+                }
             }
         }
     }
@@ -5534,7 +5558,9 @@ impl<
             if let Some(hello) = self.piconet.poll_auth_init_resend(slot, now) {
                 let mut buf = [0u8; KSLA_TX_BUF_LEN];
                 if let Ok(len) = BleLinkAuthMsg::Init(hello).encode(&mut buf) {
-                    let _ = self.enqueue_ksla_tx(slot, &buf[..len], "BLE_AUTH_INIT_RETRY");
+                    if let Some(slice) = buf.get(..len) {
+                        let _ = self.enqueue_ksla_tx(slot, slice, "BLE_AUTH_INIT_RETRY");
+                    }
                 }
             }
             if let Some((initiator_id, responder_id, ed_sig)) =
@@ -5547,7 +5573,10 @@ impl<
                 };
                 let mut buf = [0u8; KSLA_TX_BUF_LEN];
                 if let Ok(len) = confirm.encode(&mut buf) {
-                    if self.enqueue_ksla_tx(slot, &buf[..len], "BLE_AUTH_CONFIRM_RETRY") {
+                    if buf
+                        .get(..len)
+                        .is_some_and(|s| self.enqueue_ksla_tx(slot, s, "BLE_AUTH_CONFIRM_RETRY"))
+                    {
                         // Also re-emit a link-up KSLF beacon behind the retried Confirm so a
                         // Responder that dropped our initial link-up KSLF while still in RespSent
                         // immediately confirms RX after Confirm #2 and never hits
@@ -5943,14 +5972,16 @@ impl<
         {
             return true;
         }
-        if self.ble_bridge_allow_len >= MAX_BLE_BRIDGE_ALLOWLIST {
+        let Some(dst) = self.ble_bridge_allowlist.get_mut(self.ble_bridge_allow_len) else {
             return false;
-        }
-        self.ble_bridge_allowlist[self.ble_bridge_allow_len] = node_id;
+        };
+        *dst = node_id;
         self.ble_bridge_allow_len += 1;
         if self.storage_ok && !self.save_ble_cfg() {
-            self.ble_bridge_allow_len -= 1;
-            self.ble_bridge_allowlist[self.ble_bridge_allow_len] = [0u8; 8];
+            self.ble_bridge_allow_len = self.ble_bridge_allow_len.saturating_sub(1);
+            if let Some(slot) = self.ble_bridge_allowlist.get_mut(self.ble_bridge_allow_len) {
+                *slot = [0u8; 8];
+            }
             return false;
         }
         self.display_dirty = true;
@@ -5971,9 +6002,18 @@ impl<
         };
         let prev = self.ble_bridge_allowlist;
         let prev_len = self.ble_bridge_allow_len;
-        let last = self.ble_bridge_allow_len - 1;
-        self.ble_bridge_allowlist[pos] = self.ble_bridge_allowlist[last];
-        self.ble_bridge_allowlist[last] = [0u8; 8];
+        let last = self.ble_bridge_allow_len.saturating_sub(1);
+        let last_val = self
+            .ble_bridge_allowlist
+            .get(last)
+            .copied()
+            .unwrap_or([0u8; 8]);
+        if let Some(dst) = self.ble_bridge_allowlist.get_mut(pos) {
+            *dst = last_val;
+        }
+        if let Some(tail) = self.ble_bridge_allowlist.get_mut(last) {
+            *tail = [0u8; 8];
+        }
         self.ble_bridge_allow_len = last;
         if self.storage_ok && !self.save_ble_cfg() {
             self.ble_bridge_allowlist = prev;
@@ -6337,10 +6377,12 @@ impl<
     }
 
     fn send_ble_link_up_beacon(&mut self, slot: usize, now: u64) {
-        if self.fault_mode.is_some() || slot >= MAX_PICONET_PEERS {
+        if self.fault_mode.is_some() {
             return;
         }
-        let last = self.ble_link_beacon_last_ms[slot];
+        let Some(&last) = self.ble_link_beacon_last_ms.get(slot) else {
+            return;
+        };
         if last > 0 && now.saturating_sub(last) < BLE_LINK_BEACON_COOLDOWN_MS {
             return;
         }
@@ -6355,7 +6397,9 @@ impl<
             &mut frame,
         ) {
             if let Some(f) = frame.get(..n) {
-                self.ble_link_beacon_last_ms[slot] = now.max(1);
+                if let Some(ts) = self.ble_link_beacon_last_ms.get_mut(slot) {
+                    *ts = now.max(1);
+                }
                 let _ = self.enqueue_ble_wire_for_slots(
                     None,
                     Some(slot),
@@ -6448,7 +6492,9 @@ impl<
                     };
                     let mut out = [0u8; KSLA_TX_BUF_LEN];
                     if let Ok(len) = resp.encode(&mut out) {
-                        let _ = self.enqueue_ksla_tx(slot, &out[..len], "BLE_AUTH_RESP_RETRY");
+                        if let Some(slice) = out.get(..len) {
+                            let _ = self.enqueue_ksla_tx(slot, slice, "BLE_AUTH_RESP_RETRY");
+                        }
                     }
                     self.piconet.touch_peer(slot, ble_rssi_dbm, now);
                     return;
@@ -6480,7 +6526,9 @@ impl<
                 {
                     let mut out = [0u8; KSLA_TX_BUF_LEN];
                     if let Ok(len) = resp.encode(&mut out) {
-                        let _ = self.enqueue_ksla_tx(slot, &out[..len], "BLE_AUTH_RESP");
+                        if let Some(slice) = out.get(..len) {
+                            let _ = self.enqueue_ksla_tx(slot, slice, "BLE_AUTH_RESP");
+                        }
                     }
                     self.piconet.touch_peer(slot, ble_rssi_dbm, now);
                 }
@@ -6502,7 +6550,9 @@ impl<
                     };
                     let mut out = [0u8; KSLA_TX_BUF_LEN];
                     if let Ok(len) = confirm.encode(&mut out) {
-                        if self.enqueue_ksla_tx(slot, &out[..len], "BLE_AUTH_CONFIRM_RETRY") {
+                        if out.get(..len).is_some_and(|s| {
+                            self.enqueue_ksla_tx(slot, s, "BLE_AUTH_CONFIRM_RETRY")
+                        }) {
                             if let Some(last) = self.ble_link_beacon_last_ms.get_mut(slot) {
                                 *last = 0;
                             }
@@ -6549,10 +6599,10 @@ impl<
                     return;
                 };
                 let mut out = [0u8; KSLA_TX_BUF_LEN];
-                let queued = confirm
-                    .encode(&mut out)
-                    .ok()
-                    .is_some_and(|len| self.enqueue_ksla_tx(slot, &out[..len], "BLE_AUTH_CONFIRM"));
+                let queued = confirm.encode(&mut out).ok().is_some_and(|len| {
+                    out.get(..len)
+                        .is_some_and(|s| self.enqueue_ksla_tx(slot, s, "BLE_AUTH_CONFIRM"))
+                });
                 if !queued {
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
@@ -6772,7 +6822,9 @@ impl<
                     frame,
                     &mut env,
                 ) {
-                    if self.enqueue_ble_raw_frame(origin_slot, Some(slot), &env[..elen], tag) {
+                    if env.get(..elen).is_some_and(|s| {
+                        self.enqueue_ble_raw_frame(origin_slot, Some(slot), s, tag)
+                    }) {
                         any_queued = true;
                     }
                 }
@@ -6864,7 +6916,9 @@ impl<
             }
         }
         let idx = self.dual_rx_cursor % self.dual_rx_seen.len();
-        self.dual_rx_seen[idx] = (digest, ts);
+        if let Some(slot) = self.dual_rx_seen.get_mut(idx) {
+            *slot = (digest, ts);
+        }
         self.dual_rx_cursor = self.dual_rx_cursor.wrapping_add(1);
     }
 
@@ -7341,34 +7395,42 @@ impl<
                     {
                         idx
                     } else if let Some(idx) = self.skd_peer_rates.iter().position(|r| !r.used) {
-                        self.skd_peer_rates[idx] = SkdPeerSaveRate {
-                            used: true,
-                            group_idx: g_u8,
-                            saves_this_hour: 0,
-                            peer_id: src_id,
-                            last_save_s: 0,
-                        };
+                        if let Some(slot) = self.skd_peer_rates.get_mut(idx) {
+                            *slot = SkdPeerSaveRate {
+                                used: true,
+                                group_idx: g_u8,
+                                saves_this_hour: 0,
+                                peer_id: src_id,
+                                last_save_s: 0,
+                            };
+                        }
                         idx
                     } else {
                         let mut oldest = 0usize;
-                        for idx in 1..self.skd_peer_rates.len() {
-                            if self.skd_peer_rates[idx].last_save_s
-                                < self.skd_peer_rates[oldest].last_save_s
+                        for (idx, cand) in self.skd_peer_rates.iter().enumerate().skip(1) {
+                            if self
+                                .skd_peer_rates
+                                .get(oldest)
+                                .is_some_and(|o| cand.last_save_s < o.last_save_s)
                             {
                                 oldest = idx;
                             }
                         }
-                        self.skd_peer_rates[oldest] = SkdPeerSaveRate {
-                            used: true,
-                            group_idx: g_u8,
-                            saves_this_hour: 0,
-                            peer_id: src_id,
-                            last_save_s: 0,
-                        };
+                        if let Some(slot) = self.skd_peer_rates.get_mut(oldest) {
+                            *slot = SkdPeerSaveRate {
+                                used: true,
+                                group_idx: g_u8,
+                                saves_this_hour: 0,
+                                peer_id: src_id,
+                                last_save_s: 0,
+                            };
+                        }
                         oldest
                     };
-                    let peer_saves = self.skd_peer_rates[slot_idx].saves_this_hour;
-                    let peer_last_s = self.skd_peer_rates[slot_idx].last_save_s;
+                    let (peer_saves, peer_last_s) = self
+                        .skd_peer_rates
+                        .get(slot_idx)
+                        .map_or((0, 0), |r| (r.saves_this_hour, r.last_save_s));
                     let is_first_for_peer = peer_saves == 0;
                     let allow_skd_save = if is_first_for_peer {
                         self.skd_first_saves_this_hour < 32
@@ -7409,9 +7471,10 @@ impl<
                         };
                         self.node.mark_groups_dirty();
                         self.skd_burst_coalesce_pending = true;
-                        self.skd_peer_rates[slot_idx].saves_this_hour =
-                            peer_saves.saturating_add(1);
-                        self.skd_peer_rates[slot_idx].last_save_s = now_s;
+                        if let Some(rate) = self.skd_peer_rates.get_mut(slot_idx) {
+                            rate.saves_this_hour = peer_saves.saturating_add(1);
+                            rate.last_save_s = now_s;
+                        }
                         if is_first_for_peer {
                             self.skd_first_saves_this_hour =
                                 self.skd_first_saves_this_hour.saturating_add(1);
@@ -7429,9 +7492,10 @@ impl<
                             self.skd_save_fail_streak = 0;
                             self.skd_burst_coalesce_pending = false;
                             self.skd_deferred_save_due_ms = None;
-                            self.skd_peer_rates[slot_idx].saves_this_hour =
-                                peer_saves.saturating_add(1);
-                            self.skd_peer_rates[slot_idx].last_save_s = now_s;
+                            if let Some(rate) = self.skd_peer_rates.get_mut(slot_idx) {
+                                rate.saves_this_hour = peer_saves.saturating_add(1);
+                                rate.last_save_s = now_s;
+                            }
                             if is_first_for_peer {
                                 self.skd_first_saves_this_hour =
                                     self.skd_first_saves_this_hour.saturating_add(1);
@@ -8050,8 +8114,12 @@ impl<
                         let mut ble_fwd = [0u8; LORA_MAX_FRAME_LEN];
                         if let Some(dst) = ble_fwd.get_mut(..frame.len()) {
                             dst.copy_from_slice(frame);
-                            dst[0] = hdr.hop_limit.saturating_sub(1);
-                            dst[4..6].copy_from_slice(&handle_le);
+                            if let Some(b0) = dst.first_mut() {
+                                *b0 = hdr.hop_limit.saturating_sub(1);
+                            }
+                            if let Some(rly) = dst.get_mut(4..6) {
+                                rly.copy_from_slice(&handle_le);
+                            }
                             // A radio-less hub vouches ONLY direct 0-hop `orig_non_lora` frames
                             // sent by its own link-authenticated handheld on `rx_slot`.
                             let vouch_handheld = self.ble_only
@@ -8085,8 +8153,12 @@ impl<
                 let mut ble_fwd = [0u8; LORA_MAX_FRAME_LEN];
                 if let Some(dst) = ble_fwd.get_mut(..frame.len()) {
                     dst.copy_from_slice(frame);
-                    dst[0] = hdr.hop_limit.saturating_sub(1);
-                    dst[4..6].copy_from_slice(&handle_le);
+                    if let Some(b0) = dst.first_mut() {
+                        *b0 = hdr.hop_limit.saturating_sub(1);
+                    }
+                    if let Some(rly) = dst.get_mut(4..6) {
+                        rly.copy_from_slice(&handle_le);
+                    }
                     // LoRa-originated frame forwarded onto BLE: `orig_non_lora = false` ALWAYS!
                     let _ = self.enqueue_ble_wire_for_slots(
                         None,
@@ -11469,7 +11541,9 @@ impl<
         }
         let now_s = (now / 1_000).min(u64::from(u32::MAX)) as u32;
         for idx in 0..self.pending_skd_recovery.len() {
-            let item = self.pending_skd_recovery[idx];
+            let Some(&item) = self.pending_skd_recovery.get(idx) else {
+                break;
+            };
             if !item.used || now < item.next_action_ms {
                 continue;
             }
@@ -11490,7 +11564,9 @@ impl<
                             peer_id,
                         );
                         self.last_skd_recovery_tx_ms = now;
-                        self.pending_skd_recovery[idx] = PendingSkdRecovery::empty();
+                        if let Some(slot) = self.pending_skd_recovery.get_mut(idx) {
+                            *slot = PendingSkdRecovery::empty();
+                        }
                         return;
                     }
                 } else if self
@@ -11504,7 +11580,9 @@ impl<
                 {
                     // Recovery (or reused owner) handshake expired or failed without Msg2; drop
                     // pending work item cleanly without touching any existing live DM session.
-                    self.pending_skd_recovery[idx] = PendingSkdRecovery::empty();
+                    if let Some(slot) = self.pending_skd_recovery.get_mut(idx) {
+                        *slot = PendingSkdRecovery::empty();
+                    }
                 }
                 continue;
             }
@@ -11530,7 +11608,9 @@ impl<
                         known_member_chain,
                     );
                     self.last_skd_recovery_tx_ms = now;
-                    self.pending_skd_recovery[idx] = PendingSkdRecovery::empty();
+                    if let Some(slot) = self.pending_skd_recovery.get_mut(idx) {
+                        *slot = PendingSkdRecovery::empty();
+                    }
                     return;
                 }
             } else if self.pending_recovery_hs.is_none() {
@@ -11555,18 +11635,22 @@ impl<
                         );
                         self.last_skd_recovery_tx_ms = now;
                         let wait_ms = self.jitter_ms(4_000, 1_500, now);
-                        self.pending_skd_recovery[idx].hs_started = true;
-                        self.pending_skd_recovery[idx].hs_established = false;
-                        self.pending_skd_recovery[idx].next_action_ms = now.saturating_add(wait_ms);
+                        if let Some(slot) = self.pending_skd_recovery.get_mut(idx) {
+                            slot.hs_started = true;
+                            slot.hs_established = false;
+                            slot.next_action_ms = now.saturating_add(wait_ms);
+                        }
                         return;
                     }
                     HsStartResult::Reused => {
                         // Reusing an in-flight `< 25 s` handshake sends no new Msg1, so do NOT
                         // burn a recovery attempt; simply wait for its Msg2 to complete.
                         let wait_ms = self.jitter_ms(4_000, 1_500, now);
-                        self.pending_skd_recovery[idx].hs_started = true;
-                        self.pending_skd_recovery[idx].hs_established = false;
-                        self.pending_skd_recovery[idx].next_action_ms = now.saturating_add(wait_ms);
+                        if let Some(slot) = self.pending_skd_recovery.get_mut(idx) {
+                            slot.hs_started = true;
+                            slot.hs_established = false;
+                            slot.next_action_ms = now.saturating_add(wait_ms);
+                        }
                         return;
                     }
                     HsStartResult::Failed => {}
@@ -12870,11 +12954,11 @@ fn split_first_word(s: &str) -> (&str, &str) {
 fn encode_hex_8(bytes: &[u8; 8], out: &mut [u8; 16]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     for (i, &b) in bytes.iter().enumerate() {
-        if let Some(hi) = out.get_mut(i * 2) {
-            *hi = HEX[usize::from(b >> 4)];
+        if let (Some(hi), Some(&ch)) = (out.get_mut(i * 2), HEX.get(usize::from(b >> 4))) {
+            *hi = ch;
         }
-        if let Some(lo) = out.get_mut(i * 2 + 1) {
-            *lo = HEX[usize::from(b & 0x0F)];
+        if let (Some(lo), Some(&ch)) = (out.get_mut(i * 2 + 1), HEX.get(usize::from(b & 0x0F))) {
+            *lo = ch;
         }
     }
 }

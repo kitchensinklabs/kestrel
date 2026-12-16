@@ -136,7 +136,7 @@ fn parse_rmc_body(body: &[u8]) -> Option<GpsFix> {
     let star = body.iter().position(|&b| b == b'*')?;
     let data = body.get(..star)?;
     let cks = body.get(star + 1..star + 3)?;
-    let expected = (hex_nibble(cks[0])? << 4) | hex_nibble(cks[1])?;
+    let expected = (hex_nibble(*cks.first()?)? << 4) | hex_nibble(*cks.get(1)?)?;
     let mut actual = 0u8;
     for &b in data {
         actual ^= b;
