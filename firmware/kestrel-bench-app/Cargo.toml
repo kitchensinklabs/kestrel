@@ -13,6 +13,13 @@ description = "Shared no_std interactive RF bench firmware core for Kestrel hard
 default = []
 insecure-bench-group = []
 debug-plaintext-cli = []
+# Bench-only M3 selective-dropper attacker variants (NEVER merge, NEVER deploy outside rig).
+# Variant (a): `bench-m3-dropper-ack` forwards flooded DM_DATA at minimal jitter (0 ms) and
+#              drops directed ACK_RECEIPT frames addressed to this relay's handle.
+# Variant (b): `bench-m3-dropper-ack-dm` additionally drops directed DM_DATA frames addressed
+#              to this relay's handle (exposing dm_only reverse-route poisoning).
+bench-m3-dropper-ack = []
+bench-m3-dropper-ack-dm = ["bench-m3-dropper-ack"]
 
 [dependencies]
 kestrel-core = { path = "../../crates/kestrel-core" }

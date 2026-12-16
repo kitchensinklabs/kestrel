@@ -4245,3 +4245,170 @@ fn item5_bench_sack_marks_all_cleared_dms_delivered_and_logs_cleared_count() {
         "ACK_RX console line must report cleared=2 for gap burst; got: {out2}"
     );
 }
+
+#[cfg(feature = "bench-m3-dropper-ack")]
+#[test]
+fn m3_selective_dropper_forward_and_drop_variants() {
+    assert_eq!(BUILD_FLAVOUR, "bench-m3-dropper");
+    let (mut a, sa) = boot_seed(blake2s_256_parts(&[b"m3-dropper-a"]));
+    let (mut b2, sb2) = boot_seed(blake2s_256_parts(&[b"m3-dropper-b2"]));
+    let (mut c, sc) = boot_seed(blake2s_256_parts(&[b"m3-dropper-c"]));
+    assert!(
+        sb2.out
+            .borrow()
+            .contains("BENCH-ONLY M3 SELECTIVE-DROPPER ACTIVE"),
+        "dropper boot banner must be printed"
+    );
+
+    sa.now.set(1_000);
+    sb2.now.set(1_000);
+    sc.now.set(1_000);
+    a.poll();
+    b2.poll();
+    c.poll();
+    sa.tx.borrow_mut().clear();
+    sb2.tx.borrow_mut().clear();
+    sc.tx.borrow_mut().clear();
+
+    let a_id = *a.node.identity().node_id();
+    let c_id = *c.node.identity().node_id();
+    let b2_handle = node_handle(b2.node.identity().node_id());
+    let (sess_a, sess_c) = {
+        let mut ha = kestrel_core::noise::NoiseHandshake::new(
+            a.node.identity(),
+            c_id,
+            *c.node.identity().ed_pub(),
+            *c.node.identity().x_pub(),
+            true,
+            blake2s_256_parts(&[b"m3-ea"]),
+            None,
+        )
+        .unwrap();
+        let mut hc = kestrel_core::noise::NoiseHandshake::new(
+            c.node.identity(),
+            a_id,
+            *a.node.identity().ed_pub(),
+            *a.node.identity().x_pub(),
+            false,
+            blake2s_256_parts(&[b"m3-ec"]),
+            None,
+        )
+        .unwrap();
+        let mut m1 = [0u8; 255];
+        let mut m2 = [0u8; 255];
+        let mut pt = [0u8; 64];
+        let n1 = ha.write_msg1(b"", &mut m1).unwrap();
+        hc.read_msg1(&m1[..n1], &mut pt).unwrap();
+        let (n2, sc_s) = hc.write_msg2(b"", &mut m2).unwrap();
+        let (_, sa_s) = ha.read_msg2(&m2[..n2], &mut pt).unwrap();
+        (sa_s, sc_s)
+    };
+    a.node.install_dm_session_at(c_id, sess_a, 1_000).unwrap();
+    c.node.install_dm_session_at(a_id, sess_c, 1_000).unwrap();
+
+    let drain_frame = |app: &mut A, sh: &Rc<Sh>, want: FrameType, label: &str| -> Vec<u8> {
+        for _ in 0..40 {
+            for f in take_tx(sh) {
+                if FrameHeader::decode(&f, LORA_MAX_FRAME_LEN).is_ok_and(|h| h.frame_type == want) {
+                    return f;
+                }
+            }
+            sh.now.set(sh.now.get() + 50);
+            app.poll();
+        }
+        panic!("expected TX frame ({want:?}): {label}");
+    };
+
+    // 1. Flooded DM_DATA (next_hop = 0) -> B2 queues relay with minimal jitter (delay_ms = 0).
+    sa.now.set(2_000);
+    assert!(a.send_dm_to(c_id, "m3-flood-dm", 2_000));
+    let dm_flood = drain_frame(&mut a, &sa, FrameType::DmData, "dm_flood");
+
+    b2.tx_queue.iter_mut().for_each(|s| s.used = false);
+    sb2.tx.borrow_mut().clear();
+    sb2.out.borrow_mut().clear();
+    sb2.now.set(2_050);
+    rf_rx(&mut b2, &sb2, &dm_flood);
+    assert!(
+        sb2.out
+            .borrow()
+            .contains("[KESTREL RELAY_QUEUE] type=DmData")
+            && sb2.out.borrow().contains("delay_ms=0"),
+        "B2 must forward flooded DM_DATA at minimal jitter (delay_ms=0); out={}",
+        sb2.out.borrow()
+    );
+    let dm_relayed = drain_frame(&mut b2, &sb2, FrameType::DmData, "dm_relayed");
+    sc.now.set(2_100);
+    rf_rx(&mut c, &sc, &dm_relayed);
+    let ack_flood = drain_frame(&mut c, &sc, FrameType::AckReceipt, "ack_flood");
+
+    // Directed ACK_RECEIPT (next_hop = b2_handle) MUST be dropped in both variants (a) and (b).
+    let mut ack_directed = ack_flood;
+    ack_directed[2..4].copy_from_slice(&b2_handle.to_le_bytes());
+    b2.tx_queue.iter_mut().for_each(|s| s.used = false);
+    sb2.tx.borrow_mut().clear();
+    sb2.out.borrow_mut().clear();
+    sb2.now.set(2_200);
+    rf_rx(&mut b2, &sb2, &ack_directed);
+    assert!(
+        b2.tx_queue.iter().all(|s| !s.used || s.tag != "RELAY") && sb2.tx.borrow().is_empty(),
+        "directed ACK_RECEIPT must be dropped by M3 dropper"
+    );
+    assert!(
+        sb2.out
+            .borrow()
+            .contains("[KESTREL M3_DROPPER] dropped_directed type=AckReceipt"),
+        "dropper must log AckReceipt drop"
+    );
+
+    // Flooded ACK_RECEIPT (next_hop = 0) with fresh seq MUST NOT be dropped.
+    sa.now.set(3_000);
+    assert!(a.send_dm_to(c_id, "m3-flood-ack-check", 3_000));
+    let mut dm2_1hop = drain_frame(&mut a, &sa, FrameType::DmData, "dm2");
+    dm2_1hop[0] = 2; // decrement hop_limit 3 -> 2 so C emits 1-hop flood ACK
+    sc.now.set(3_050);
+    rf_rx(&mut c, &sc, &dm2_1hop);
+    let ack_flood2 = drain_frame(&mut c, &sc, FrameType::AckReceipt, "ack_flood2");
+    assert_eq!(
+        FrameHeader::decode(&ack_flood2, LORA_MAX_FRAME_LEN)
+            .unwrap()
+            .next_hop,
+        0
+    );
+    b2.tx_queue.iter_mut().for_each(|s| s.used = false);
+    sb2.out.borrow_mut().clear();
+    sb2.now.set(3_100);
+    rf_rx(&mut b2, &sb2, &ack_flood2);
+    assert!(
+        b2.tx_queue.iter().any(|s| s.used && s.tag == "RELAY"),
+        "flooded ACK_RECEIPT (next_hop=0) must NOT be dropped by directed dropper"
+    );
+
+    // 3. Directed DM_DATA (next_hop = b2_handle): relayed in variant (a), dropped in variant (b).
+    sa.now.set(4_000);
+    assert!(a.send_dm_to(c_id, "m3-dir-dm", 4_000));
+    let mut dm_dir = drain_frame(&mut a, &sa, FrameType::DmData, "dm_dir");
+    dm_dir[2..4].copy_from_slice(&b2_handle.to_le_bytes());
+    b2.tx_queue.iter_mut().for_each(|s| s.used = false);
+    sb2.tx.borrow_mut().clear();
+    sb2.out.borrow_mut().clear();
+    sb2.now.set(4_050);
+    rf_rx(&mut b2, &sb2, &dm_dir);
+    if cfg!(feature = "bench-m3-dropper-ack-dm") {
+        assert!(
+            b2.tx_queue.iter().all(|s| !s.used || s.tag != "RELAY") && sb2.tx.borrow().is_empty(),
+            "variant (b) must drop directed DM_DATA"
+        );
+        assert!(
+            sb2.out
+                .borrow()
+                .contains("[KESTREL M3_DROPPER] dropped_directed type=DmData"),
+            "variant (b) must log DmData drop"
+        );
+    } else {
+        assert!(
+            b2.tx_queue.iter().any(|s| s.used && s.tag == "RELAY"),
+            "variant (a) must NOT drop directed DM_DATA"
+        );
+    }
+}

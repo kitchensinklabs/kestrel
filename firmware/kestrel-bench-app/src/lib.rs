@@ -2450,7 +2450,8 @@ impl<
         // bonds, or plaintext-added admins).
         let current_flavour_tag: &'static [u8; 4] = if cfg!(any(
             feature = "insecure-bench-group",
-            feature = "debug-plaintext-cli"
+            feature = "debug-plaintext-cli",
+            feature = "bench-m3-dropper-ack"
         )) {
             FLAVOUR_TAG_BDEV
         } else {
@@ -2727,7 +2728,8 @@ impl<
         let flavour_matched = self.boot_flavour_matched;
         let current_flavour_tag: &'static [u8; 4] = if cfg!(any(
             feature = "insecure-bench-group",
-            feature = "debug-plaintext-cli"
+            feature = "debug-plaintext-cli",
+            feature = "bench-m3-dropper-ack"
         )) {
             FLAVOUR_TAG_BDEV
         } else {
@@ -3646,6 +3648,16 @@ impl<
             "[KESTREL WARN] DEV MODE active (insecure-bench-group={}, debug-plaintext-cli={}) — disable for production",
             cfg!(feature = "insecure-bench-group"),
             cfg!(feature = "debug-plaintext-cli")
+        );
+        #[cfg(feature = "bench-m3-dropper-ack")]
+        let _ = writeln!(
+            ConsoleWriter(&mut self.console),
+            "[KESTREL WARN] BENCH-ONLY M3 SELECTIVE-DROPPER ACTIVE (variant={}) — NEVER MERGE, NEVER DEPLOY OUTSIDE RIG",
+            if cfg!(feature = "bench-m3-dropper-ack-dm") {
+                "b_ack_and_dm"
+            } else {
+                "a_ack_only"
+            }
         );
     }
 
@@ -7794,16 +7806,49 @@ impl<
             } else {
                 "RELAY"
             };
-            if let Some(rf) = relay_out.get(..report.relay_len) {
-                let _ = writeln!(
-                    ConsoleWriter(&mut self.console),
-                    "[KESTREL RELAY_QUEUE] type={:?} src={} new_hop_limit={} delay_ms={}",
-                    hdr.frame_type,
-                    src_str,
-                    hdr.hop_limit.saturating_sub(1),
-                    delay_ms
-                );
-                self.enqueue_tx(rf, now.saturating_add(delay_ms), relay_tag);
+            #[cfg(feature = "bench-m3-dropper-ack")]
+            let (m3_drop, delay_ms) = {
+                let own_handle = node_handle(&own_id);
+                let drop_ack =
+                    hdr.frame_type == FrameType::AckReceipt && hdr.next_hop == own_handle;
+                let drop_dm = cfg!(feature = "bench-m3-dropper-ack-dm")
+                    && hdr.frame_type == FrameType::DmData
+                    && hdr.next_hop == own_handle;
+                if drop_ack || drop_dm {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL M3_DROPPER] dropped_directed type={:?} src={} next_hop=0x{:04x} variant={}",
+                        hdr.frame_type,
+                        src_str,
+                        hdr.next_hop,
+                        if cfg!(feature = "bench-m3-dropper-ack-dm") {
+                            "b_ack_and_dm"
+                        } else {
+                            "a_ack_only"
+                        }
+                    );
+                    (true, delay_ms)
+                } else if hdr.frame_type == FrameType::DmData && hdr.next_hop == 0 {
+                    // Minimal relay jitter so B2 wins the first-arrival race at C.
+                    (false, 0)
+                } else {
+                    (false, delay_ms)
+                }
+            };
+            #[cfg(not(feature = "bench-m3-dropper-ack"))]
+            let m3_drop = false;
+            if !m3_drop {
+                if let Some(rf) = relay_out.get(..report.relay_len) {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL RELAY_QUEUE] type={:?} src={} new_hop_limit={} delay_ms={}",
+                        hdr.frame_type,
+                        src_str,
+                        hdr.hop_limit.saturating_sub(1),
+                        delay_ms
+                    );
+                    self.enqueue_tx(rf, now.saturating_add(delay_ms), relay_tag);
+                }
             }
         }
 

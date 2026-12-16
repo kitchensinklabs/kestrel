@@ -18,6 +18,9 @@ heltec-paper = ["esp-println/uart"]
 tdongle-s3 = ["ble-peripheral", "esp-println/jtag-serial"]
 ble-peripheral = []
 bench-dev = ["kestrel-bench-app/insecure-bench-group", "kestrel-bench-app/debug-plaintext-cli"]
+# Bench-only M3 selective-dropper attacker variants (NEVER merge, NEVER deploy outside rig).
+bench-m3-dropper-ack = ["kestrel-bench-app/bench-m3-dropper-ack"]
+bench-m3-dropper-ack-dm = ["kestrel-bench-app/bench-m3-dropper-ack-dm"]
 
 [dependencies]
 esp-hal = { version = "1.2", features = ["esp32s3", "unstable"] }

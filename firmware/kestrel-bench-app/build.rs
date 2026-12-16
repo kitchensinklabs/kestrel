@@ -68,14 +68,24 @@ fn main() {
     let mut features = Vec::new();
     let has_bench_group = std::env::var_os("CARGO_FEATURE_INSECURE_BENCH_GROUP").is_some();
     let has_plaintext_cli = std::env::var_os("CARGO_FEATURE_DEBUG_PLAINTEXT_CLI").is_some();
+    let has_m3_dropper_ack = std::env::var_os("CARGO_FEATURE_BENCH_M3_DROPPER_ACK").is_some();
+    let has_m3_dropper_ack_dm = std::env::var_os("CARGO_FEATURE_BENCH_M3_DROPPER_ACK_DM").is_some();
     if has_bench_group {
         features.push("insecure-bench-group");
     }
     if has_plaintext_cli {
         features.push("debug-plaintext-cli");
     }
+    if has_m3_dropper_ack {
+        features.push("bench-m3-dropper-ack");
+    }
+    if has_m3_dropper_ack_dm {
+        features.push("bench-m3-dropper-ack-dm");
+    }
 
-    let flavour = if has_bench_group || has_plaintext_cli {
+    let flavour = if has_m3_dropper_ack || has_m3_dropper_ack_dm {
+        "bench-m3-dropper"
+    } else if has_bench_group || has_plaintext_cli {
         "bench-dev"
     } else {
         "prod"
