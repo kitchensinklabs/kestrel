@@ -11046,9 +11046,12 @@ fn d5_kbc2_to_kbc3_upgrade_migration_once_and_corrupt_kbc3_fail_closed() {
     );
     let list_s = companion_cmd(&mut up, &mut sess2, "ble_bridge_allow list");
     assert!(
-        list_s.contains(&format!("{}(migrated,review)", hex(p1_id.node_id())))
-            && list_s.contains(&format!("{}(migrated,review)", hex(p2_id.node_id())))
-            && !list_s.contains(&format!("{}(migrated,review)", hex(e1_id.node_id()))),
+        list_s.contains("allow_count=3 migrated=2")
+            && list_s.contains(&format!("{}*", hex(p1_id.node_id())))
+            && list_s.contains(&format!("{}*", hex(p2_id.node_id())))
+            && list_s.contains(&format!(" {} ", hex(e1_id.node_id())))
+            && !list_s.contains(&format!("{}*", hex(e1_id.node_id())))
+            && list_s.contains("(*=migrated,review)"),
         "got: {list_s}"
     );
 
@@ -11186,5 +11189,206 @@ fn d5_kbc2_to_kbc3_upgrade_migration_once_and_corrupt_kbc3_fail_closed() {
         );
         assert!(!corrupt_rig.app.ble_lora_bridge_enabled());
         assert_eq!(corrupt_rig.app.ble_bridge_allowlist_len(), 0);
+    }
+}
+
+// ---- Audit gap probes for PR 1 (D5) (claude-kestrel, 2026-12-16) ----
+
+fn d5_kbc(magic: &[u8; 4], flags: u8, entries: &[[u8; 8]]) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(magic);
+    b.push(flags);
+    b.extend_from_slice(&[0u8; 8]);
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.push(entries.len() as u8);
+    for id in entries {
+        if magic == b"KBC3" {
+            b.push(1);
+            b.push(0);
+        }
+        b.extend_from_slice(id);
+    }
+    b
+}
+
+/// Learn `seeds` over LoRa (paced for KA-25) and pin each one; returns their node ids.
+fn d5_learn_and_pin(r: &mut Rig, sess: &mut CompanionSession, seeds: &[u8]) -> Vec<[u8; 8]> {
+    let mut ids = Vec::new();
+    for (i, &s) in seeds.iter().enumerate() {
+        if i > 0 && i % 6 == 0 {
+            r.run(11_000);
+        }
+        let (id, b) = build_signed_beacon_frame([s; 32], 1, 1, 3, 3, 0);
+        r.rf_rx(&b);
+        r.run(1_500);
+        let reply = companion_cmd(r, sess, &format!("pin {}", hex(id.node_id())));
+        assert!(reply.starts_with("ok"), "pin {s:#x}: {reply}");
+        ids.push(*id.node_id());
+    }
+    ids
+}
+
+fn d5_boot(store: &Rc<RefCell<StoreState>>) -> Rig {
+    rig_with(
+        "D5-PRB",
+        NodeRole::Client,
+        RngMode::Good,
+        store.clone(),
+        false,
+    )
+}
+
+#[test]
+fn probe_d5_kbc1_bridge_off_does_not_migrate() {
+    // Kills D5-mig-off-kbc1.
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let mut seed = d5_boot(&store);
+    let mut sess = pair_companion(&mut seed, 0x61);
+    let pins = d5_learn_and_pin(&mut seed, &mut sess, &[0xC1]);
+    drop(seed);
+    let mut kbc1 = Vec::new();
+    kbc1.extend_from_slice(b"KBC1");
+    kbc1.push(0x00); // ble_bridge = off
+    kbc1.extend_from_slice(&[0u8; 11]);
+    store
+        .borrow_mut()
+        .map
+        .insert("ble_cfg.bin".to_string(), kbc1);
+    let up = d5_boot(&store);
+    assert!(!up.app.ble_lora_bridge_enabled());
+    assert_eq!(up.app.ble_bridge_allowlist_len(), 0);
+    assert!(!up.app.is_ble_bridge_allowed(&pins[0]));
+    assert!(!up.out().contains("migrated_pinned_allowlist"));
+    assert_eq!(
+        &store.borrow().map.get("ble_cfg.bin").unwrap()[0..4],
+        b"KBC3"
+    );
+}
+
+#[test]
+fn probe_d5_pinned_and_already_listed_peer_not_duplicated_and_survives_reboot() {
+    // Kills D5-mig-dupskip: a duplicate in KBC3 would make the NEXT boot fail closed (bridge off).
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let mut seed = d5_boot(&store);
+    let mut sess = pair_companion(&mut seed, 0x62);
+    let pins = d5_learn_and_pin(&mut seed, &mut sess, &[0xC2]);
+    drop(seed);
+    store
+        .borrow_mut()
+        .map
+        .insert("ble_cfg.bin".to_string(), d5_kbc(b"KBC2", 0x01, &[pins[0]]));
+    let up = d5_boot(&store);
+    assert_eq!(up.app.ble_bridge_allowlist_len(), 1);
+    assert!(!up.app.is_ble_bridge_allow_migrated_review(&pins[0]));
+    drop(up);
+    let again = d5_boot(&store);
+    assert!(
+        again.app.ble_lora_bridge_enabled(),
+        "second boot must not fail closed"
+    );
+    assert!(again.app.is_explicit_ble_bridge_allowed(&pins[0]));
+    assert_eq!(again.app.ble_bridge_allowlist_len(), 1);
+}
+
+#[test]
+fn probe_d5_kbc2_duplicate_entries_deduplicated_and_survive_reboot() {
+    // Kills D5-kbc2-nodedup.
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let e = [0x5Au8; 8];
+    store
+        .borrow_mut()
+        .map
+        .insert("ble_cfg.bin".to_string(), d5_kbc(b"KBC2", 0x01, &[e, e]));
+    let up = d5_boot(&store);
+    assert_eq!(up.app.ble_bridge_allowlist_len(), 1);
+    drop(up);
+    let again = d5_boot(&store);
+    assert!(
+        again.app.ble_lora_bridge_enabled(),
+        "second boot must not fail closed"
+    );
+    assert!(again.app.is_explicit_ble_bridge_allowed(&e));
+}
+
+#[test]
+fn probe_d5_kbc3_trailing_byte_fails_closed() {
+    // Kills D5-kbc3-len.
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let mut rec = d5_kbc(b"KBC3", 0x01, &[[0x5Bu8; 8]]);
+    rec.push(0);
+    store
+        .borrow_mut()
+        .map
+        .insert("ble_cfg.bin".to_string(), rec);
+    let up = d5_boot(&store);
+    assert!(!up.app.ble_lora_bridge_enabled());
+    assert_eq!(up.app.ble_bridge_allowlist_len(), 0);
+}
+
+#[test]
+fn probe_d5_migration_truncates_deterministically_to_smallest_ids() {
+    // Kills D5-mig-nosort. 12 explicit + 6 pinned = 18 > 16: the 4 smallest pinned ids migrate.
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let mut seed = d5_boot(&store);
+    let mut sess = pair_companion(&mut seed, 0x63);
+    let mut pins = d5_learn_and_pin(&mut seed, &mut sess, &[0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6]);
+    drop(seed);
+    let explicit: Vec<[u8; 8]> = (1..=12u8).map(|i| [i; 8]).collect();
+    store
+        .borrow_mut()
+        .map
+        .insert("ble_cfg.bin".to_string(), d5_kbc(b"KBC2", 0x01, &explicit));
+    let up = d5_boot(&store);
+    assert!(
+        up.out().contains("added=4 truncated=2 total=16"),
+        "{}",
+        up.out()
+    );
+    pins.sort_unstable();
+    for p in &pins[..4] {
+        assert!(up.app.is_ble_bridge_allow_migrated_review(p));
+    }
+    for p in &pins[4..] {
+        assert!(!up.app.is_explicit_ble_bridge_allowed(p));
+    }
+}
+
+#[test]
+fn probe_d5_list_shows_every_migrated_entry_with_16_pins() {
+    // Regression for B1: all 16 migrated entries + legend must fit well inside the 512 B
+    // companion reply buffer without silent truncation.
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let mut seed = d5_boot(&store);
+    let mut sess = pair_companion(&mut seed, 0x64);
+    let seeds: Vec<u8> = (0xE0..0xF0u8).collect();
+    let pins = d5_learn_and_pin(&mut seed, &mut sess, &seeds);
+    drop(seed);
+    store
+        .borrow_mut()
+        .map
+        .insert("ble_cfg.bin".to_string(), d5_kbc(b"KBC2", 0x01, &[]));
+    let mut up = d5_boot(&store);
+    assert_eq!(up.app.ble_bridge_allowlist_len(), 16);
+    assert_eq!(up.app.ble_bridge_allow_migrated_count(), 16);
+    let mut sess2 = reconnect_companion(&mut up, 0x64);
+    let list = companion_cmd(&mut up, &mut sess2, "ble_bridge_allow list");
+    assert!(
+        list.len() < 512,
+        "list reply must have headroom under 512 B, got {} B: {list}",
+        list.len()
+    );
+    assert!(
+        list.starts_with("ok allow_count=16 migrated=16 ")
+            && list.ends_with(" (*=migrated,review)"),
+        "list missing header or legend ({} B): {list}",
+        list.len()
+    );
+    for id in &pins {
+        assert!(
+            list.contains(&format!("{}*", hex(id))),
+            "entry {}* missing from list ({} B): {list}",
+            hex(id),
+            list.len()
+        );
     }
 }

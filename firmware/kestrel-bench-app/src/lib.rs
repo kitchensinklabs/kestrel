@@ -3135,8 +3135,11 @@ impl<
                     if self.ble_lora_bridge_enabled {
                         self.migrate_pinned_ble_allowlist();
                     }
-                    if self.fault_mode.is_none() {
-                        let _ = self.save_ble_cfg();
+                    if self.fault_mode.is_none() && !self.save_ble_cfg() {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL WARN] ble_cfg_migration_save_failed"
+                        );
                     }
                 }
                 Ok(len) if len >= BLE_CFG_HDR_V2 && bbuf[0..4] == BLE_CFG_MAGIC_V2 => {
@@ -3188,8 +3191,11 @@ impl<
                         if self.ble_lora_bridge_enabled {
                             self.migrate_pinned_ble_allowlist();
                         }
-                        if self.fault_mode.is_none() {
-                            let _ = self.save_ble_cfg();
+                        if self.fault_mode.is_none() && !self.save_ble_cfg() {
+                            let _ = writeln!(
+                                ConsoleWriter(&mut self.console),
+                                "[KESTREL WARN] ble_cfg_migration_save_failed"
+                            );
                         }
                     } else {
                         let _ = writeln!(
@@ -9597,8 +9603,14 @@ impl<
                     "ble_bridge_allow" => {
                         let (sub, rest_arg) = split_first_word(arg);
                         if sub.is_empty() || sub == "list" {
-                            let _ =
-                                write!(reply_buf, "ok allow_count={}", self.ble_bridge_allow_len);
+                            // Compact `*` marker + legend keeps worst-case 16 migrated entries
+                            // (337 B) well inside the 512 B `COMPANION_REPLY_BUF_LEN` budget.
+                            let migrated = self.ble_bridge_allow_migrated_count();
+                            let _ = write!(
+                                reply_buf,
+                                "ok allow_count={} migrated={}",
+                                self.ble_bridge_allow_len, migrated
+                            );
                             for entry in self
                                 .ble_bridge_allowlist
                                 .get(..self.ble_bridge_allow_len)
@@ -9608,10 +9620,13 @@ impl<
                                 encode_hex_8(&entry.id, &mut h);
                                 let s = core::str::from_utf8(&h).unwrap_or("?");
                                 if entry.migrated_review {
-                                    let _ = write!(reply_buf, " {}(migrated,review)", s);
+                                    let _ = write!(reply_buf, " {}*", s);
                                 } else {
                                     let _ = write!(reply_buf, " {}", s);
                                 }
+                            }
+                            if migrated > 0 {
+                                let _ = write!(reply_buf, " (*=migrated,review)");
                             }
                         } else if sub == "add" {
                             if let Some(pid) = parse_hex_8(rest_arg) {
