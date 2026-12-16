@@ -344,8 +344,59 @@ impl MonotonicClock for EspClock {
     }
 }
 
+const STACK_PAINT_WORD: u32 = 0xA5A5_A5A5;
+
+/// Paint unused CPU0 stack RAM (`_stack_end_cpu0 .. sp - 512`) with `0xA5A5A5A5` at early boot
+/// so `read_stack_hwm()` reports measured stack high-water mark (`M1`).
+#[inline(never)]
+fn paint_cpu0_stack() {
+    extern "C" {
+        static mut _stack_end_cpu0: u32;
+    }
+    let anchor: u32 = 0;
+    let sp = (&anchor as *const u32) as usize;
+    let low = (core::ptr::addr_of!(_stack_end_cpu0) as usize + 3) & !3;
+    let high = sp.saturating_sub(512) & !3;
+    if high <= low {
+        return;
+    }
+    let mut p = low as *mut u32;
+    while (p as usize) < high {
+        unsafe {
+            core::ptr::write_volatile(p, STACK_PAINT_WORD);
+            p = p.add(1);
+        }
+    }
+}
+
+/// Return `(stack_avail_bytes, stack_used_hwm_bytes)` from the painted CPU0 stack region (`M1`).
+#[inline(never)]
+fn read_stack_hwm() -> (usize, usize) {
+    extern "C" {
+        static _stack_end_cpu0: u32;
+        static _stack_start_cpu0: u32;
+    }
+    let low = (core::ptr::addr_of!(_stack_end_cpu0) as usize + 3) & !3;
+    let high = (core::ptr::addr_of!(_stack_start_cpu0) as usize) & !3;
+    if high <= low {
+        return (0, 0);
+    }
+    let avail = high - low;
+    let mut p = low as *const u32;
+    while (p as usize) < high {
+        let w = unsafe { core::ptr::read_volatile(p) };
+        if w != STACK_PAINT_WORD {
+            break;
+        }
+        p = unsafe { p.add(1) };
+    }
+    let untouched = (p as usize).saturating_sub(low);
+    (avail, avail.saturating_sub(untouched))
+}
+
 #[esp_hal::main]
 fn main() -> ! {
+    paint_cpu0_stack();
     // Run CPU/MEM/SYS at 200 MHz (2x AXI/PSRAM/VDMA bus bandwidth vs default 100 MHz;
     // safely within ESP32-P4 rev v1.0 ECO2 360 MHz silicon rating).
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::_200MHz));
@@ -553,13 +604,14 @@ fn main() -> ! {
     // MIPI-DSI VDMA scanout so the ~70 ms flash erase cannot stall DW-GDMA mid-scanline
     // and introduce a permanent horizontal pixel-stream phase offset.
     let flash = EspRawFlash(FlashStorage::new(peripherals.FLASH));
-    let mut storage = ResilientFlashStorage::open(
+    let mut storage = ResilientFlashStorage::new_unopened(
         flash,
         EspHwRng::new(),
         KENC_SLOT_A_OFFSET,
         KENC_SLOT_B_OFFSET,
         KENC_DEK_OFFSET,
     );
+    storage.open_in_place();
 
     let mut app = BenchApp::new_persistent_staged(
         "t-display-p4",
@@ -574,6 +626,14 @@ fn main() -> ! {
         &mut storage,
     );
     app.finish_persistent_boot();
+    let (hwm_avail, hwm_used) = read_stack_hwm();
+    let hwm_pct = hwm_used.saturating_mul(100) / hwm_avail.max(1);
+    esp_println::println!(
+        "[KESTREL STACK_HWM] avail={} used={} pct={}",
+        hwm_avail,
+        hwm_used,
+        hwm_pct
+    );
 
     // Start 2-lane 1000 Mbps Non-Burst MIPI-DSI AMOLED scanout after KENC flash boot completes.
     let am_display = if has_gt9895_0x5d && psram_ok {

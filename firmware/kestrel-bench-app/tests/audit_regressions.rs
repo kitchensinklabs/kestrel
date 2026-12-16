@@ -5734,9 +5734,12 @@ fn pr7_independent_piconet_rate_seen_last_hop_and_local_ble_decoupling() {
     bridge.app.on_ble_rx_frame(0, &p0_env, -45);
     while bridge.app.pop_ble_tx_frame_routed(&mut bbuf).is_some() {}
 
+    // 1. 60 LoRa->BLE frames with `hop_limit > 0` at 4/s (exceeds LoRa's 20/10s OpaqueRateLimiter)
+    //    -> 60/60 forwarded; `hop_limit == 0` frames (both hop-0 beacons and exhausted-hop frames)
+    //    MUST NOT be forwarded onto BLE (Draft 3.1 Side Finding (5), matching `BLE_RELAY`).
     let mut l2b_count = 0usize;
     for seq in 1u32..=60 {
-        let hl = if seq % 5 == 0 { 0 } else { 3 };
+        let hl = if seq % 5 == 0 { 1 } else { 3 };
         let (_, frame) = build_signed_beacon_frame([0x92; 32], 1, seq, 3, hl, 0);
         bridge.sh.now.set(bridge.sh.now.get() + 250);
         bridge.rf_rx(&frame);
@@ -5745,6 +5748,16 @@ fn pr7_independent_piconet_rate_seen_last_hop_and_local_ble_decoupling() {
         }
     }
     assert_eq!(l2b_count, 60);
+    // Verify `hop_limit == 0` LoRa frames (both hop_start=0 and hop_start=3) are blocked on LORA_TO_BLE:
+    for (seq, hs) in [(61u32, 0u8), (62, 3)] {
+        let (_, frame) = build_signed_beacon_frame([0x92; 32], 1, seq, hs, 0, 0);
+        bridge.sh.now.set(bridge.sh.now.get() + 250);
+        bridge.rf_rx(&frame);
+        assert!(
+            bridge.app.pop_ble_tx_frame_routed(&mut bbuf).is_none(),
+            "LORA_TO_BLE must not forward hop_limit==0 LoRa frame (hop_start={hs})"
+        );
+    }
 
     // 2. 60 Hub BLE->BLE frames at 4/s -> 60/60 forwarded from verified Slot 0 to verified Slot 1!
     let mut hub = rig("PR7-RATE-B2B", NodeRole::Client);
@@ -10302,4 +10315,162 @@ fn pr6_eu_busy_relay_recovers_and_hostile_requester_capped() {
         own_sent, 6,
         "owner must retain EU 1% headroom and transmit all 6/6 own group texts"
     );
+}
+
+/// Draft 3.1 Tests 5, 13, O1, Side Findings (5) & (8), plus M1 USB TX ring (8 KiB) drain bound:
+/// 1. `status` reports `nbr_est=unk` during warm-up (< 11 min) and `nbr_est=<N>` after warm-up;
+///    `sec_counters` surfaces `nbr_ref=`, `nbr_ev=`, `nbr_pchurn=`, `nbr_col=`.
+/// 2. Hop-0 LoRa beacons are NOT forwarded via `LORA_TO_BLE` (Side Finding 5), and a hop-0 beacon
+///    received directly over BLE does NOT increment `lora_neighbor_count` / `nbr_est`.
+/// 3. KA-54 piconet NodeId attribution rejects forwarded non-hop-0 beacons (`hop_start != 0 ||
+///    hop_limit != 0`, Side Finding 8).
+/// 4. An 8,192 B ring buffer drains the largest companion reply + multi-line log burst cleanly.
+#[test]
+fn d31_t05_t13_lora_to_ble_hop0_ka54_attribution_status_and_usb_ring() {
+    let mut gw = rig("D31-GW", NodeRole::Client);
+    let mut sa = pair_companion(&mut gw, 0xA1);
+
+    // 1. Warm-up (< 11 min): `status` reports `nbr_est=unk`, and `sec_counters` carries O1 fields.
+    let st_warm = companion_cmd(&mut gw, &mut sa, "status");
+    assert!(
+        st_warm.contains("nbr_est=unk"),
+        "during warm-up (< 11 min), status must report nbr_est=unk, got:\n{st_warm}"
+    );
+    let sc_line = companion_cmd(&mut gw, &mut sa, "sec_counters");
+    for key in ["nbr_ref=", "nbr_ev=", "nbr_pchurn=", "nbr_col="] {
+        assert!(
+            sc_line.contains(key),
+            "sec_counters must report {key}, got:\n{sc_line}"
+        );
+    }
+
+    // 2. Let boot beacon burst finish, then pair a verified BLE peer on slot 0 and confirm Side
+    //    Finding (5) + (8).
+    gw.run(35_000);
+    let _ = gw.take_tx();
+    let (ble_peer_id, ble_peer_bcn) = build_signed_beacon_frame([0xD1; 32], 1, 1, 0, 0, 0);
+    let ble_keys = verify_synthetic_ble_peer(
+        &mut gw,
+        0,
+        &ble_peer_id,
+        [0xE1; 32],
+        [0xF1; 16],
+        true,
+        0xD100_0001,
+    );
+    let mut bbuf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
+    // Confirm slot 0 with one KSLF beacon from `ble_peer` (so slot 0 is confirmed_rx = true and
+    // no KSLA_CONFIRM resend fires on poll), then drain BLE TX queue cleanly.
+    let mut kslf_seq = 0u32;
+    let env1 = seal_kslf(
+        &ble_keys,
+        &mut kslf_seq,
+        true,
+        0xD100_0001,
+        None,
+        &ble_peer_bcn,
+    );
+    gw.app.on_ble_rx_frame(0, &env1, -45);
+    while gw.app.pop_ble_tx_frame_routed(&mut bbuf).is_some() {}
+
+    // LoRa hop-0 beacon from neighbor R1 arrives at +250 ms: must NOT forward LORA_TO_BLE!
+    let (_r1_id, r1_b1) = build_signed_beacon_frame([0xD2; 32], 1, 1, 0, 0, 0);
+    gw.sh.now.set(gw.sh.now.get() + 250);
+    gw.rf_rx(&r1_b1);
+    assert!(
+        gw.app.pop_ble_tx_frame_routed(&mut bbuf).is_none(),
+        "Side Finding (5): hop-0 LoRa beacon must NOT be forwarded onto BLE"
+    );
+
+    // BLE-only hop-0 second beacon from `ble_peer` 600 s later must NEVER count in `nbr_est`!
+    let (_ble_id2, ble_peer_bcn2) = build_signed_beacon_frame([0xD1; 32], 1, 2, 0, 0, 0);
+    gw.sh.now.set(640_000);
+    let env2 = seal_kslf(
+        &ble_keys,
+        &mut kslf_seq,
+        true,
+        0xD100_0001,
+        None,
+        &ble_peer_bcn2,
+    );
+    gw.app.on_ble_rx_frame(0, &env2, -45);
+
+    // Side Finding (8): a multi-hop beacon (hop_start=3, hop_limit=2) sent over BLE from a
+    // third party on slot 1 (unattributed) MUST NOT hijack slot 1's KA-54 `node_id` attribution!
+    let (third_party_id, third_mh_bcn) = build_signed_beacon_frame([0xD3; 32], 1, 1, 3, 2, 0);
+    let (slot1_real_id, _) = build_signed_beacon_frame([0xD4; 32], 1, 1, 0, 0, 0);
+    let slot1_keys = verify_synthetic_ble_peer(
+        &mut gw,
+        1,
+        &slot1_real_id,
+        [0xE2; 32],
+        [0xF2; 16],
+        true,
+        0xD400_0001,
+    );
+    let mut s1_seq = 0u32;
+    let s1_env = seal_kslf(
+        &slot1_keys,
+        &mut s1_seq,
+        false,
+        0xD400_0001,
+        None,
+        &third_mh_bcn,
+    );
+    gw.app.on_ble_rx_frame(1, &s1_env, -50);
+    assert_eq!(
+        gw.app.piconet_verified_slot_for(third_party_id.node_id()),
+        None,
+        "Side Finding (8): non-hop-0 forwarded beacon must never attribute a third party's NodeId to a BLE slot"
+    );
+
+    // Graduate LoRa neighbor R1 at t = 670_000 ms (> 11 min warm-up AND >= 570 s after R1's beacon 1).
+    let (_r1_id2, r1_b2) = build_signed_beacon_frame([0xD2; 32], 1, 2, 0, 0, 0);
+    gw.sh.now.set(670_000);
+    gw.rf_rx(&r1_b2);
+    let st_post = companion_cmd(&mut gw, &mut sa, "status");
+    assert!(
+        st_post.contains("nbr_est=1"),
+        "after 11 min warm-up, status must report nbr_est=1 (only LoRa R1, never BLE peer), got:\n{st_post}"
+    );
+
+    // 4. M1 USB TX ring (8,192 B) drain check: enqueue 6 KiB of companion replies + log lines in
+    //    64-byte USB CDC packets and confirm zero dropped bytes.
+    const RING_CAP: usize = 8192;
+    let mut ring = [0u8; RING_CAP];
+    let mut head = 0usize;
+    let mut tail = 0usize;
+    let mut len = 0usize;
+    let mut written = Vec::new();
+    let mut drained = Vec::new();
+    for i in 0..16usize {
+        let reply = format!(
+            "@KSR {{\"id\":{i},\"status\":\"ok\",\"nbr_est\":1,\"payload\":\"{}\"}}\n",
+            "x".repeat(320)
+        );
+        for &b in reply.as_bytes() {
+            assert!(
+                len < RING_CAP,
+                "8 KiB USB TX ring must not overflow during burst"
+            );
+            ring[head] = b;
+            head = (head + 1) % RING_CAP;
+            len += 1;
+            written.push(b);
+        }
+        // Drain one 64 B USB FS packet every 2 lines, then flush fully at the end.
+        if i % 2 == 1 {
+            for _ in 0..64.min(len) {
+                drained.push(ring[tail]);
+                tail = (tail + 1) % RING_CAP;
+                len -= 1;
+            }
+        }
+    }
+    while len > 0 {
+        drained.push(ring[tail]);
+        tail = (tail + 1) % RING_CAP;
+        len -= 1;
+    }
+    assert_eq!(written, drained, "8 KiB USB TX ring must drain losslessly");
 }

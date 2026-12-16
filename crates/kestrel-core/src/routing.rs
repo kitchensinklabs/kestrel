@@ -7,6 +7,7 @@ use crate::crypto::blake2s_256_parts;
 use crate::wire::{
     FrameHeader, FrameType, HEADER_LEN, LORA_MAX_FRAME_LEN, LORA_MAX_HOPS, TRANSIT_FALLBACK_FLOOD,
 };
+use zeroize::Zeroize;
 
 /// Minimum CSMA/CA contention-window exponent (`2^3 = 8` slots).
 pub const CW_MIN: u8 = 3;
@@ -1098,111 +1099,785 @@ impl<const CAP: usize> NextHopTable<CAP> {
     }
 }
 
+/// Ruled 1-hop verified neighbor table capacity (`Draft 3.1 S1`, separate from `MAX_PEERS`).
+pub const MAX_NEIGHBORS: usize = 128;
+/// Ruled tenure-evicted watermark tombstone store capacity (`Draft 3.1 A3`).
+pub const MAX_WATERMARK_TOMBSTONES: usize = 128;
+/// Counting and eviction freshness window (`45 min`, `Draft 3.1 E3`).
+pub const NEIGHBOR_FRESH_MS: u64 = 45 * 60 * 1_000;
+/// Route-learning (`KA-36`) positive-match freshness window (`30 min`, `Draft 3.1 E3`).
+pub const NEIGHBOR_ROUTE_TTL_MS: u64 = 30 * 60 * 1_000;
+/// Minimum receiver-clock gap (`570 s` = `600 s - 30 s` margin) between first and graduating
+/// hop-0 LoRa sightings (`Draft 3.1 E1`).
+pub const NEIGHBOR_GRADUATION_MIN_GAP_S: u32 = 570;
+/// Reservoir sampling period length (`600 s` = `10 min`, `Draft 3.1 E2`).
+pub const NEIGHBOR_RESERVOIR_PERIOD_S: u32 = 600;
+/// Post-boot warm-up window (`11 min`) during which `lora_neighbor_count` reports `None`
+/// (unknown) rather than a falsely sparse count (`Draft 3.1 O1 / G3`).
+pub const NEIGHBOR_WARMUP_MS: u64 = 11 * 60 * 1_000;
+
+/// Three-valued neighbor forwarding role (`Draft 3.1 E4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NeighborRole {
+    /// Learned only from beacons (no role carried on wire); eligible for KA-36 once established.
+    Unknown = 0,
+    /// Explicitly advertised as `Leaf` via verified `LINK_CONTROL` probe; never a KA-36 relay.
+    Leaf = 1,
+    /// Explicitly advertised as relay-capable via verified `LINK_CONTROL` probe.
+    Relay = 2,
+}
+
+impl NeighborRole {
+    #[inline]
+    const fn from_bits(bits: u8) -> Self {
+        match bits & 0x03 {
+            1 => Self::Leaf,
+            2 => Self::Relay,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Outcome of neighbor-table processing on an inbound frame (`Draft 3.1 A4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NeighborOutcome {
+    /// Frame was not a hop-0 neighbor-table candidate.
+    #[default]
+    None,
+    /// New hop-0 LoRa neighbor admitted in probationary tier (`E1`).
+    AdmittedProbationary,
+    /// Existing hop-0 LoRa neighbor refreshed (remained in current tier).
+    Refreshed,
+    /// Existing probationary neighbor graduated to established tier (`E1`).
+    Graduated,
+    /// Existing neighbor's BLE-first watermark confirmed on LoRa once (`A2`).
+    ConfirmedLora,
+    /// Rejected because `(epoch, seq)` was not strictly newer than stored watermark (`A2`).
+    StaleWatermark,
+    /// Rejected because `(epoch, seq)` was at or below a departed-neighbor tombstone (`A3`).
+    RejectedTombstone,
+    /// Refused because table was full of established / better-ranked entries (`E2`).
+    RefusedFull,
+    /// Ignored for neighbor-table updates because it arrived over a non-LoRa transport (`A1`).
+    IgnoredNonLora,
+}
+
+/// Counter deltas produced by a `NeighborTable` admission attempt (`Draft 3.1 O1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NeighborEvictStats {
+    /// Newcomer refused because table was full / lost reservoir comparison.
+    pub refusals: u32,
+    /// Existing entry evicted (expired, probationary, or protected displacement).
+    pub evictions: u32,
+    /// Probationary entry evicted by keyed reservoir replacement.
+    pub probationary_churn: u32,
+}
+
+const NBR_FLAG_USED: u8 = 1 << 0;
+const NBR_FLAG_ESTABLISHED: u8 = 1 << 1;
+const NBR_FLAG_PROTECTED: u8 = 1 << 2;
+const NBR_ROLE_SHIFT: u8 = 3;
+const NBR_ROLE_MASK: u8 = 0x03 << NBR_ROLE_SHIFT;
+const NBR_FLAG_AWAITING_LORA_CONFIRM: u8 = 1 << 5;
+
+#[inline]
+fn ms_to_s(now_ms: u64) -> u32 {
+    u32::try_from(now_ms / 1_000).unwrap_or(u32::MAX)
+}
+
 #[derive(Clone, Copy)]
 struct NeighborEntry {
-    used: bool,
     node_id: [u8; 8],
-    handle: u16,
-    is_relay_capable: bool,
-    last_seen_ms: u64,
+    first_seen_s: u32,
+    last_lora_s: u32,
+    last_seq: u32,
+    last_epoch: u16,
+    flags: u8,
+    hop0_count: u8,
 }
+
+// Draft 3.1 S2: exact 24 B, align 4 layout on every target.
+const _: () = assert!(
+    core::mem::size_of::<NeighborEntry>() == 24 && core::mem::align_of::<NeighborEntry>() == 4
+);
 
 impl NeighborEntry {
     const fn empty() -> Self {
         Self {
-            used: false,
             node_id: [0u8; 8],
-            handle: 0,
-            is_relay_capable: false,
-            last_seen_ms: 0,
+            first_seen_s: 0,
+            last_lora_s: 0,
+            last_seq: 0,
+            last_epoch: 0,
+            flags: 0,
+            hop0_count: 0,
+        }
+    }
+
+    #[inline]
+    const fn is_used(&self) -> bool {
+        (self.flags & NBR_FLAG_USED) != 0
+    }
+
+    #[inline]
+    const fn is_established(&self) -> bool {
+        (self.flags & NBR_FLAG_ESTABLISHED) != 0
+    }
+
+    #[inline]
+    const fn is_protected(&self) -> bool {
+        (self.flags & NBR_FLAG_PROTECTED) != 0
+    }
+
+    #[inline]
+    const fn is_awaiting_lora_confirm(&self) -> bool {
+        (self.flags & NBR_FLAG_AWAITING_LORA_CONFIRM) != 0
+    }
+
+    #[inline]
+    const fn role(&self) -> NeighborRole {
+        NeighborRole::from_bits((self.flags & NBR_ROLE_MASK) >> NBR_ROLE_SHIFT)
+    }
+
+    #[inline]
+    fn set_role(&mut self, role: NeighborRole) {
+        self.flags = (self.flags & !NBR_ROLE_MASK) | (((role as u8) & 0x03) << NBR_ROLE_SHIFT);
+    }
+
+    #[inline]
+    fn set_protected(&mut self, protected: bool) {
+        if protected {
+            self.flags |= NBR_FLAG_PROTECTED;
+        } else {
+            self.flags &= !NBR_FLAG_PROTECTED;
+        }
+    }
+
+    #[inline]
+    fn set_established(&mut self, established: bool) {
+        if established {
+            self.flags |= NBR_FLAG_ESTABLISHED;
+        } else {
+            self.flags &= !NBR_FLAG_ESTABLISHED;
+        }
+    }
+
+    #[inline]
+    fn set_awaiting_lora_confirm(&mut self, awaiting: bool) {
+        if awaiting {
+            self.flags |= NBR_FLAG_AWAITING_LORA_CONFIRM;
+        } else {
+            self.flags &= !NBR_FLAG_AWAITING_LORA_CONFIRM;
+        }
+    }
+
+    #[inline]
+    const fn tenure_min(&self) -> u16 {
+        let mins = self.last_lora_s.saturating_sub(self.first_seen_s) / 60;
+        if mins > u16::MAX as u32 {
+            u16::MAX
+        } else {
+            mins as u16
         }
     }
 }
 
-/// RFC-0004 §2.3 verified 1-hop neighbor table (`KA-36`, `KA-38`).
+/// 16 B tenure-ranked watermark tombstone for a departed established neighbor (`Draft 3.1 A3`).
 ///
-/// Populated strictly from cryptographically authenticated 0-hop frames (`hop_limit == hop_start`)
-/// or verified 1-hop `LINK_CONTROL` probes so unauthenticated `relay_id` spoofing on an ACK
-/// cannot poison `NextHopTable` with non-neighbor handles.
-#[derive(Clone)]
-pub struct NeighborTable<const CAP: usize> {
-    entries: [NeighborEntry; CAP],
-    ttl_ms: u64,
+/// `last_epoch == 0` marks an empty slot (wire header invariants forbid `epoch == 0`).
+#[derive(Clone, Copy)]
+struct WatermarkTombstone {
+    node_id: [u8; 8],
+    last_seq: u32,
+    last_epoch: u16,
+    tenure_min: u16,
 }
 
-impl<const CAP: usize> NeighborTable<CAP> {
-    /// Create an empty `NeighborTable` with `ttl_ms` expiry.
-    #[must_use]
-    pub const fn new(ttl_ms: u64) -> Self {
+const _: () = assert!(
+    core::mem::size_of::<WatermarkTombstone>() == 16
+        && core::mem::align_of::<WatermarkTombstone>() == 4
+);
+
+impl WatermarkTombstone {
+    const fn empty() -> Self {
         Self {
-            entries: [NeighborEntry::empty(); CAP],
-            ttl_ms,
+            node_id: [0u8; 8],
+            last_seq: 0,
+            last_epoch: 0,
+            tenure_min: 0,
         }
     }
 
-    /// Record or refresh a verified 1-hop neighbor.
-    pub fn observe(&mut self, node_id: [u8; 8], is_relay_capable: bool, now_ms: u64) {
-        if CAP == 0 {
+    #[inline]
+    const fn is_used(&self) -> bool {
+        self.last_epoch != 0
+    }
+}
+
+/// Fixed-capacity tenure-evicted watermark tombstone store (`Draft 3.1 A3`).
+///
+/// Stores `(node_id, epoch, seq, tenure_min)` for departed **established** neighbors. When full,
+/// evicts the oldest-inserted entry with the **lowest `tenure_min`** so short-lived graduate-and-
+/// depart identities cannot flush a long-lived neighbor's replay watermark.
+#[derive(Clone)]
+pub struct WatermarkStore<const CAP: usize> {
+    entries: [WatermarkTombstone; CAP],
+}
+
+// Draft 3.1 S3/A3: per-component size assert for `WatermarkStore<128>` (`<= 2,064 B`).
+const _: () = assert!(core::mem::size_of::<WatermarkStore<MAX_WATERMARK_TOMBSTONES>>() <= 2_064);
+
+impl<const CAP: usize> WatermarkStore<CAP> {
+    /// Create an empty `WatermarkStore`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: [WatermarkTombstone::empty(); CAP],
+        }
+    }
+
+    /// Returns `true` iff `node_id` has a recorded tombstone whose `(epoch, seq)` is `>=` the
+    /// candidate `(epoch, seq)` (indicating a replayed departed neighbor).
+    #[must_use]
+    pub fn is_stale(&self, node_id: &[u8; 8], epoch: u16, seq: u32) -> bool {
+        for slot in &self.entries {
+            if slot.is_used() && slot.node_id == *node_id {
+                return (epoch, seq) <= (slot.last_epoch, slot.last_seq);
+            }
+        }
+        false
+    }
+
+    /// Returns `true` iff `node_id` currently has a tombstone entry.
+    #[must_use]
+    pub fn contains(&self, node_id: &[u8; 8]) -> bool {
+        self.entries
+            .iter()
+            .any(|slot| slot.is_used() && slot.node_id == *node_id)
+    }
+
+    /// Record or update a departed established neighbor's watermark and tenure.
+    ///
+    /// Maintains insertion order (`index 0` = oldest) so ties on minimum `tenure_min` always
+    /// evict the oldest-inserted lowest-tenure entry.
+    pub fn record_departure(
+        &mut self,
+        node_id: [u8; 8],
+        last_epoch: u16,
+        last_seq: u32,
+        tenure_min: u16,
+    ) {
+        if CAP == 0 || last_epoch == 0 {
             return;
         }
-        let handle = crate::wire::node_handle(&node_id);
+        // Update existing tombstone in place without lowering watermark or tenure.
         for slot in &mut self.entries {
-            if slot.used && slot.node_id == node_id {
-                slot.handle = handle;
-                slot.is_relay_capable = is_relay_capable;
-                slot.last_seen_ms = now_ms;
+            if slot.is_used() && slot.node_id == node_id {
+                if (last_epoch, last_seq) > (slot.last_epoch, slot.last_seq) {
+                    slot.last_epoch = last_epoch;
+                    slot.last_seq = last_seq;
+                }
+                if tenure_min > slot.tenure_min {
+                    slot.tenure_min = tenure_min;
+                }
                 return;
             }
         }
+        // Append into first free slot.
         for slot in &mut self.entries {
-            if !slot.used {
-                *slot = NeighborEntry {
-                    used: true,
+            if !slot.is_used() {
+                *slot = WatermarkTombstone {
                     node_id,
-                    handle,
-                    is_relay_capable,
-                    last_seen_ms: now_ms,
+                    last_seq,
+                    last_epoch,
+                    tenure_min,
                 };
                 return;
             }
         }
-        // Evict oldest neighbor
-        let mut oldest_idx = 0usize;
-        let mut oldest_ms = u64::MAX;
+        // Full: evict the oldest-inserted entry with the lowest tenure_min.
+        let mut victim_idx = 0usize;
+        let mut min_tenure = u16::MAX;
         for (i, slot) in self.entries.iter().enumerate() {
-            if slot.last_seen_ms < oldest_ms {
-                oldest_ms = slot.last_seen_ms;
-                oldest_idx = i;
+            if slot.tenure_min < min_tenure {
+                min_tenure = slot.tenure_min;
+                victim_idx = i;
             }
         }
-        if let Some(slot) = self.entries.get_mut(oldest_idx) {
-            *slot = NeighborEntry {
-                used: true,
+        if victim_idx + 1 < CAP {
+            self.entries.copy_within(victim_idx + 1..CAP, victim_idx);
+        }
+        if let Some(tail) = self.entries.get_mut(CAP - 1) {
+            *tail = WatermarkTombstone {
                 node_id,
-                handle,
-                is_relay_capable,
-                last_seen_ms: now_ms,
+                last_seq,
+                last_epoch,
+                tenure_min,
             };
         }
     }
+}
 
-    /// Returns `true` iff `handle` uniquely matches a fresh non-leaf 1-hop neighbor (`KA-36`).
+impl<const CAP: usize> Default for WatermarkStore<CAP> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// RFC-0004 §2.3 verified 1-hop LoRa neighbor table (`KA-36`, `KA-38`, `Draft 3.1`).
+///
+/// Populated strictly from Ed25519-verified hop-0 LoRa `BEACON_IDENTITY` frames (`hop_start == 0
+/// && hop_limit == 0`) or verified hop-0 LoRa `LINK_CONTROL` probes, with per-entry replay
+/// watermarks (`A2`), probationary-to-established graduation (`E1`), keyed-reservoir eviction
+/// (`E2`), split counting (`45 min`) vs route-TTL (`30 min`) freshness (`E3`), three-valued
+/// roles (`E4`), and protected-wins handle-collision fail-safety (`K1`).
+pub struct NeighborTable<const CAP: usize> {
+    entries: [NeighborEntry; CAP],
+    fresh_s: u32,
+    route_ttl_s: u32,
+    reservoir_key: [u8; 32],
+}
+
+// Draft 3.1 S3: per-component size assert for `NeighborTable<128>` (`<= 3,200 B`).
+const _: () = assert!(core::mem::size_of::<NeighborTable<MAX_NEIGHBORS>>() <= 3_200);
+
+impl<const CAP: usize> Drop for NeighborTable<CAP> {
+    fn drop(&mut self) {
+        self.reservoir_key.zeroize();
+    }
+}
+
+impl<const CAP: usize> NeighborTable<CAP> {
+    /// Create an empty `NeighborTable` with `fresh_ms` counting/eviction expiry and
+    /// `NEIGHBOR_ROUTE_TTL_MS` (`30 min`, clamped to `<= fresh_ms`) route-match expiry.
     #[must_use]
-    pub fn is_fresh_relay_handle(&self, handle: u16, now_ms: u64) -> bool {
-        if handle == 0 {
-            return false;
+    pub const fn new(fresh_ms: u64) -> Self {
+        Self::new_with_windows(fresh_ms, NEIGHBOR_ROUTE_TTL_MS)
+    }
+
+    /// Create an empty `NeighborTable` with explicit counting/eviction (`fresh_ms`) and
+    /// KA-36 route-match (`route_ttl_ms`) windows.
+    #[must_use]
+    pub const fn new_with_windows(fresh_ms: u64, route_ttl_ms: u64) -> Self {
+        let fresh_sec = if (fresh_ms / 1_000) > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            (fresh_ms / 1_000) as u32
+        };
+        let route_raw = if (route_ttl_ms / 1_000) > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            (route_ttl_ms / 1_000) as u32
+        };
+        let route_sec = if route_raw > fresh_sec {
+            fresh_sec
+        } else {
+            route_raw
+        };
+        Self {
+            entries: [NeighborEntry::empty(); CAP],
+            fresh_s: fresh_sec,
+            route_ttl_s: route_sec,
+            reservoir_key: [0u8; 32],
         }
-        let mut matches = 0usize;
+    }
+
+    /// Install the boot-ephemeral HKDF-derived reservoir sampling key (`Draft 3.1 E2`).
+    pub fn set_reservoir_key(&mut self, key: [u8; 32]) {
+        self.reservoir_key = key;
+    }
+
+    #[inline]
+    fn reservoir_rank(&self, first_seen_s: u32, node_id: [u8; 8]) -> [u8; 32] {
+        let period_idx = first_seen_s / NEIGHBOR_RESERVOIR_PERIOD_S;
+        blake2s_256_parts(&[&self.reservoir_key, &period_idx.to_le_bytes(), &node_id])
+    }
+
+    /// Returns `true` iff `node_id` currently occupies a slot in the table (fresh or lapsed).
+    #[must_use]
+    pub fn contains(&self, node_id: &[u8; 8]) -> bool {
+        self.entries
+            .iter()
+            .any(|slot| slot.is_used() && slot.node_id == *node_id)
+    }
+
+    /// Returns `true` iff `node_id` is an existing entry flagged as awaiting a single LoRa
+    /// confirmation for the exact `(epoch, seq)` watermark (`Draft 3.1 A2`).
+    #[must_use]
+    pub fn is_awaiting_lora_confirm(&self, node_id: &[u8; 8], epoch: u16, seq: u32) -> bool {
         for slot in &self.entries {
-            if slot.used
-                && slot.handle == handle
-                && slot.is_relay_capable
-                && now_ms.saturating_sub(slot.last_seen_ms) < self.ttl_ms
-            {
-                matches += 1;
+            if slot.is_used() && slot.node_id == *node_id {
+                return slot.is_awaiting_lora_confirm()
+                    && slot.last_epoch == epoch
+                    && slot.last_seq == seq;
             }
         }
-        matches == 1
+        false
+    }
+
+    /// Record a strictly newer BLE-first watermark on an existing neighbor entry so a single
+    /// matching LoRa copy may confirm `last_lora_s` (`Draft 3.1 A2`). Does NOT touch `last_lora_s`,
+    /// `hop0_count`, or `established`.
+    pub fn mark_awaiting_lora_confirm(&mut self, node_id: [u8; 8], epoch: u16, seq: u32) -> bool {
+        for slot in &mut self.entries {
+            if slot.is_used() && slot.node_id == node_id {
+                if (epoch, seq) > (slot.last_epoch, slot.last_seq) {
+                    slot.last_epoch = epoch;
+                    slot.last_seq = seq;
+                    slot.set_awaiting_lora_confirm(true);
+                    return true;
+                }
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Confirm `last_lora_s` once for a verified LoRa copy matching an awaiting BLE-first
+    /// watermark (`Draft 3.1 A2`). Does NOT count as a new sighting or advance graduation.
+    pub fn confirm_lora(&mut self, node_id: [u8; 8], epoch: u16, seq: u32, now_ms: u64) -> bool {
+        let cur_sec = ms_to_s(now_ms);
+        for slot in &mut self.entries {
+            if slot.is_used() && slot.node_id == node_id {
+                if slot.is_awaiting_lora_confirm()
+                    && slot.last_epoch == epoch
+                    && slot.last_seq == seq
+                {
+                    slot.last_lora_s = cur_sec;
+                    slot.set_awaiting_lora_confirm(false);
+                    return true;
+                }
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Update the `protected` flag on an existing entry (called when a peer is pinned, establishes
+    /// a DM session, or joins a group).
+    pub fn set_protected(&mut self, node_id: &[u8; 8], protected: bool) {
+        for slot in &mut self.entries {
+            if slot.is_used() && slot.node_id == *node_id {
+                slot.set_protected(protected);
+                return;
+            }
+        }
+    }
+
+    /// Refresh an existing hop-0 LoRa neighbor entry using its own per-entry watermark (`A2`, `A4`).
+    ///
+    /// Returns `None` if `node_id` is not in the table. When present:
+    /// - refuses `(epoch, seq) <= (last_epoch, last_seq)` with `NeighborOutcome::StaleWatermark`;
+    /// - updates `last_lora_s`, watermark, `protected`, and optional explicit probe `role_hint`
+    ///   (beacons pass `None` so `Leaf` / `Relay` roles are never overwritten, `E4`);
+    /// - graduates probationary entries once `hop0_count >= 2` and
+    ///   `now_s - first_seen_s >= NEIGHBOR_GRADUATION_MIN_GAP_S` (`E1`).
+    pub fn refresh_existing(
+        &mut self,
+        node_id: [u8; 8],
+        epoch: u16,
+        seq: u32,
+        role_hint: Option<NeighborRole>,
+        is_protected: bool,
+        now_ms: u64,
+    ) -> Option<NeighborOutcome> {
+        let cur_sec = ms_to_s(now_ms);
+        for slot in &mut self.entries {
+            if slot.is_used() && slot.node_id == node_id {
+                if (epoch, seq) <= (slot.last_epoch, slot.last_seq) {
+                    return Some(NeighborOutcome::StaleWatermark);
+                }
+                slot.last_epoch = epoch;
+                slot.last_seq = seq;
+                slot.last_lora_s = cur_sec;
+                slot.set_awaiting_lora_confirm(false);
+                if is_protected {
+                    slot.set_protected(true);
+                }
+                if let Some(role) = role_hint {
+                    slot.set_role(role);
+                }
+                slot.hop0_count = slot.hop0_count.saturating_add(1);
+                if !slot.is_established()
+                    && slot.hop0_count >= 2
+                    && cur_sec.saturating_sub(slot.first_seen_s) >= NEIGHBOR_GRADUATION_MIN_GAP_S
+                {
+                    slot.set_established(true);
+                    return Some(NeighborOutcome::Graduated);
+                }
+                return Some(NeighborOutcome::Refreshed);
+            }
+        }
+        None
+    }
+
+    /// Admit a new hop-0 LoRa neighbor entry following Draft 3.1 `A3` (tombstone check) and
+    /// `E2` (eviction order: empty -> expired -> keyed-reservoir probationary -> protected
+    /// displacement of oldest unprotected established -> refuse).
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_new<const W: usize>(
+        &mut self,
+        node_id: [u8; 8],
+        epoch: u16,
+        seq: u32,
+        role: NeighborRole,
+        is_protected: bool,
+        now_ms: u64,
+        tombstones: &mut WatermarkStore<W>,
+    ) -> (NeighborOutcome, NeighborEvictStats) {
+        self.admit_new_with_protected(
+            node_id,
+            epoch,
+            seq,
+            role,
+            is_protected,
+            now_ms,
+            tombstones,
+            |_| false,
+        )
+    }
+
+    /// Like [`Self::admit_new`], consulting a live `is_existing_protected` predicate before
+    /// displacing an established entry for a protected newcomer.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn admit_new_with_protected<const W: usize, F>(
+        &mut self,
+        node_id: [u8; 8],
+        epoch: u16,
+        seq: u32,
+        role: NeighborRole,
+        is_protected: bool,
+        now_ms: u64,
+        tombstones: &mut WatermarkStore<W>,
+        is_existing_protected: F,
+    ) -> (NeighborOutcome, NeighborEvictStats)
+    where
+        F: Fn(&[u8; 8]) -> bool,
+    {
+        let mut stats = NeighborEvictStats::default();
+        if CAP == 0 {
+            stats.refusals = 1;
+            return (NeighborOutcome::RefusedFull, stats);
+        }
+        if tombstones.is_stale(&node_id, epoch, seq) {
+            return (NeighborOutcome::RejectedTombstone, stats);
+        }
+        let cur_sec = ms_to_s(now_ms);
+        let mut flags = NBR_FLAG_USED | (((role as u8) & 0x03) << NBR_ROLE_SHIFT);
+        if is_protected {
+            flags |= NBR_FLAG_PROTECTED;
+        }
+        let fresh_entry = NeighborEntry {
+            node_id,
+            first_seen_s: cur_sec,
+            last_lora_s: cur_sec,
+            last_seq: seq,
+            last_epoch: epoch,
+            flags,
+            hop0_count: 1,
+        };
+
+        // 0. Free slot.
+        for slot in &mut self.entries {
+            if !slot.is_used() {
+                *slot = fresh_entry;
+                return (NeighborOutcome::AdmittedProbationary, stats);
+            }
+        }
+
+        // 1. Expired slot (`cur_sec - last_lora_s >= fresh_s`): pick oldest expired entry.
+        let mut expired_idx: Option<usize> = None;
+        let mut oldest_expired_s = u32::MAX;
+        for (i, slot) in self.entries.iter().enumerate() {
+            if cur_sec.saturating_sub(slot.last_lora_s) >= self.fresh_s
+                && slot.last_lora_s <= oldest_expired_s
+            {
+                oldest_expired_s = slot.last_lora_s;
+                expired_idx = Some(i);
+            }
+        }
+        if let Some(idx) = expired_idx {
+            if let Some(slot) = self.entries.get_mut(idx) {
+                if slot.is_established() {
+                    tombstones.record_departure(
+                        slot.node_id,
+                        slot.last_epoch,
+                        slot.last_seq,
+                        slot.tenure_min(),
+                    );
+                }
+                *slot = fresh_entry;
+                stats.evictions = 1;
+                return (NeighborOutcome::AdmittedProbationary, stats);
+            }
+        }
+
+        // 2. Probationary slot via bottom-P keyed reservoir (`E2`).
+        let mut worst_prob_idx: Option<usize> = None;
+        let mut worst_prob_rank = [0u8; 32];
+        for (i, slot) in self.entries.iter().enumerate() {
+            if !slot.is_established() {
+                let rank = self.reservoir_rank(slot.first_seen_s, slot.node_id);
+                if worst_prob_idx.is_none() || rank > worst_prob_rank {
+                    worst_prob_idx = Some(i);
+                    worst_prob_rank = rank;
+                }
+            }
+        }
+        if let Some(idx) = worst_prob_idx {
+            let candidate_rank = self.reservoir_rank(cur_sec, node_id);
+            if is_protected || candidate_rank < worst_prob_rank {
+                if let Some(slot) = self.entries.get_mut(idx) {
+                    *slot = fresh_entry;
+                    stats.evictions = 1;
+                    stats.probationary_churn = 1;
+                    return (NeighborOutcome::AdmittedProbationary, stats);
+                }
+            }
+            stats.refusals = 1;
+            return (NeighborOutcome::RefusedFull, stats);
+        }
+
+        // 3. All slots hold fresh established entries: only a protected peer may displace
+        // the oldest unprotected established entry (`E2`).
+        if is_protected {
+            let mut victim_idx: Option<usize> = None;
+            let mut oldest_s = u32::MAX;
+            for (i, slot) in self.entries.iter().enumerate() {
+                if !slot.is_protected()
+                    && !is_existing_protected(&slot.node_id)
+                    && slot.last_lora_s <= oldest_s
+                {
+                    oldest_s = slot.last_lora_s;
+                    victim_idx = Some(i);
+                }
+            }
+            if let Some(idx) = victim_idx {
+                if let Some(slot) = self.entries.get_mut(idx) {
+                    tombstones.record_departure(
+                        slot.node_id,
+                        slot.last_epoch,
+                        slot.last_seq,
+                        slot.tenure_min(),
+                    );
+                    *slot = fresh_entry;
+                    stats.evictions = 1;
+                    return (NeighborOutcome::AdmittedProbationary, stats);
+                }
+            }
+        }
+
+        stats.refusals = 1;
+        (NeighborOutcome::RefusedFull, stats)
+    }
+
+    /// Evaluate `KA-36` / `K1` handle matching and collision detection, consulting a live
+    /// `is_existing_protected` predicate so peers pinned or granted DM/group protection after
+    /// initial admission immediately receive protected status.
+    #[must_use]
+    pub fn check_fresh_relay_handle_with<F>(
+        &self,
+        handle: u16,
+        now_ms: u64,
+        is_existing_protected: F,
+    ) -> (bool, bool)
+    where
+        F: Fn(&[u8; 8]) -> bool,
+    {
+        if handle == 0 {
+            return (false, false);
+        }
+        let cur_sec = ms_to_s(now_ms);
+        let mut total_fresh = 0usize;
+        let mut protected_eligible = 0usize;
+        let mut unprotected_eligible = 0usize;
+        for slot in &self.entries {
+            if !slot.is_used() {
+                continue;
+            }
+            let age_s = cur_sec.saturating_sub(slot.last_lora_s);
+            if age_s >= self.fresh_s {
+                continue;
+            }
+            if crate::wire::node_handle(&slot.node_id) != handle {
+                continue;
+            }
+            total_fresh += 1;
+            if age_s < self.route_ttl_s && slot.role() != NeighborRole::Leaf {
+                if slot.is_protected() || is_existing_protected(&slot.node_id) {
+                    protected_eligible += 1;
+                } else if slot.is_established() {
+                    unprotected_eligible += 1;
+                }
+            }
+        }
+        match total_fresh.cmp(&1) {
+            core::cmp::Ordering::Greater => (protected_eligible == 1, true),
+            core::cmp::Ordering::Equal => {
+                (protected_eligible == 1 || unprotected_eligible == 1, false)
+            }
+            core::cmp::Ordering::Less => (false, false),
+        }
+    }
+
+    /// Evaluate `KA-36` / `K1` handle matching and collision detection using stored entry flags.
+    #[must_use]
+    pub fn check_fresh_relay_handle(&self, handle: u16, now_ms: u64) -> (bool, bool) {
+        self.check_fresh_relay_handle_with(handle, now_ms, |_| false)
+    }
+
+    /// Returns `true` iff `handle` uniquely matches a fresh non-leaf 1-hop neighbor (`KA-36`/`K1`).
+    #[must_use]
+    pub fn is_fresh_relay_handle(&self, handle: u16, now_ms: u64) -> bool {
+        self.check_fresh_relay_handle(handle, now_ms).0
+    }
+
+    /// Count of established, LoRa-fresh (`< fresh_s`) direct neighbors of all roles (`E1`/`E3`/`E4`).
+    #[must_use]
+    pub fn established_count(&self, now_ms: u64) -> usize {
+        let cur_sec = ms_to_s(now_ms);
+        self.entries
+            .iter()
+            .filter(|slot| {
+                slot.is_used()
+                    && slot.is_established()
+                    && cur_sec.saturating_sub(slot.last_lora_s) < self.fresh_s
+            })
+            .count()
+    }
+
+    /// Count of established, LoRa-fresh neighbors for density/governor reporting (`O1`/`G3`),
+    /// returning `None` during post-boot warm-up (`now_ms < NEIGHBOR_WARMUP_MS`).
+    #[must_use]
+    pub fn lora_neighbor_count(&self, now_ms: u64) -> Option<usize> {
+        if now_ms < NEIGHBOR_WARMUP_MS {
+            None
+        } else {
+            Some(self.established_count(now_ms))
+        }
+    }
+
+    /// Inspect an entry's current role (for unit/regression testing and diagnostics).
+    #[must_use]
+    pub fn role_of(&self, node_id: &[u8; 8]) -> Option<NeighborRole> {
+        for slot in &self.entries {
+            if slot.is_used() && slot.node_id == *node_id {
+                return Some(slot.role());
+            }
+        }
+        None
+    }
+
+    /// Returns `true` iff `node_id` is currently in the table and graduated (`established`).
+    #[must_use]
+    pub fn is_established(&self, node_id: &[u8; 8]) -> bool {
+        for slot in &self.entries {
+            if slot.is_used() && slot.node_id == *node_id {
+                return slot.is_established();
+            }
+        }
+        false
     }
 }
 

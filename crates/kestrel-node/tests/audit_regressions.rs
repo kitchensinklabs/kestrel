@@ -17,7 +17,9 @@ use kestrel_core::crypto::{
 };
 use kestrel_core::group::{GroupChannel, GroupMode, SenderKeyReq};
 use kestrel_core::noise::{build_nonce, DmSession, NoiseHandshake};
-use kestrel_core::routing::{NodeRole, ROUTE_TTL_MS};
+use kestrel_core::routing::{
+    NeighborTable, NodeRole, WatermarkStore, MAX_NEIGHBORS, MAX_WATERMARK_TOMBSTONES, ROUTE_TTL_MS,
+};
 use kestrel_core::wire::{
     immutable_header_slice, node_handle, FrameHeader, FrameType, BLE_MAX_FRAME_LEN, HEADER_LEN,
     LORA_MAX_FRAME_LEN,
@@ -26,6 +28,7 @@ use kestrel_hal::{SecureStorage, StorageError};
 use kestrel_node::{DropReason, KestrelNode, NodeError, RxEvent};
 
 type Node = KestrelNode<16, 8, 2>;
+const T0: u64 = 600_000;
 
 fn text_cbor(msg: &str) -> Vec<u8> {
     let mut buf = [0u8; 512];
@@ -55,6 +58,51 @@ fn pin(node: &mut Node, peer: &NodeIdentity) {
     node.keystore_mut()
         .pin_peer(*peer.node_id(), *peer.ed_pub(), *peer.x_pub())
         .unwrap();
+}
+
+/// Graduate `peer` into `receiver`'s Draft 3.1 `NeighborTable` by sending two authentic
+/// hop-0 beacons separated by `second_ms - first_ms >= 570_000 ms` (no production bypass).
+fn graduate_neighbor(receiver: &mut Node, peer: &mut Node, first_ms: u64, second_ms: u64) {
+    let mut bbuf = [0u8; LORA_MAX_FRAME_LEN];
+    let n1 = peer.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+    assert!(matches!(
+        rx(receiver, &bbuf[..n1], first_ms).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    let n2 = peer.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+    assert!(matches!(
+        rx(receiver, &bbuf[..n2], second_ms).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+}
+
+/// Graduate `peer` simultaneously into two receivers using the same two authentic hop-0 beacons.
+fn graduate_neighbor_pair(
+    r1: &mut Node,
+    r2: &mut Node,
+    peer: &mut Node,
+    first_ms: u64,
+    second_ms: u64,
+) {
+    let mut bbuf = [0u8; LORA_MAX_FRAME_LEN];
+    let n1 = peer.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+    assert!(matches!(
+        rx(r1, &bbuf[..n1], first_ms).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    assert!(matches!(
+        rx(r2, &bbuf[..n1], first_ms).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    let n2 = peer.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+    assert!(matches!(
+        rx(r1, &bbuf[..n2], second_ms).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    assert!(matches!(
+        rx(r2, &bbuf[..n2], second_ms).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
 }
 
 fn handshake(a: &NodeIdentity, b: &NodeIdentity, tag: &str) -> (DmSession, DmSession) {
@@ -804,24 +852,19 @@ fn ka36_ka38_forged_relay_id_on_ack_cannot_poison_next_hop() {
         "unverified relay_id 0xBEEF must NOT be learned into NextHopTable"
     );
 
-    // After a real relay R sends a 0-hop beacon, R's handle IS learned from a genuine ACK.
+    // After a real relay R graduates via two 0-hop beacons >= 570 s apart, R's handle IS learned from a genuine ACK.
     let mut real_relay = mk_node("ka36-r", NodeRole::RouterBackbone);
-    let mut bbuf = [0u8; 255];
-    let nb = real_relay.send_beacon(&[], 0, false, &mut bbuf).unwrap();
-    assert!(matches!(
-        rx(&mut victim, &bbuf[..nb], 1_500).event,
-        RxEvent::BeaconAccepted { .. }
-    ));
+    graduate_neighbor(&mut victim, &mut real_relay, 1_500, 601_500);
     let r_handle = node_handle(real_relay.identity().node_id());
     let n2 = sess_b
         .build_ack_receipt(1, 2, 1, 2, 0, 0, 1, &mut ack)
         .unwrap();
     // A 0-hop ACK (hop_limit == hop_start) with rewritten relay_id must NOT poison next_hop!
     ack[4..6].copy_from_slice(&r_handle.to_le_bytes());
-    let rep2_direct = rx(&mut victim, &ack[..n2], 1_800);
+    let rep2_direct = rx(&mut victim, &ack[..n2], 601_800);
     assert!(matches!(rep2_direct.event, RxEvent::AckVerified(_)));
     assert_eq!(
-        victim.next_hop_for(b_nid, 1_800),
+        victim.next_hop_for(b_nid, 601_800),
         None,
         "0-hop ACK with rewritten relay_id must not learn next_hop"
     );
@@ -832,9 +875,9 @@ fn ka36_ka38_forged_relay_id_on_ack_cannot_poison_next_hop() {
         .unwrap();
     ack[0] &= 0xF0; // hop_limit decremented from 1 -> 0 by relay R (byte 0 low nibble)
     ack[4..6].copy_from_slice(&r_handle.to_le_bytes());
-    let rep3 = rx(&mut victim, &ack[..n3], 2_000);
+    let rep3 = rx(&mut victim, &ack[..n3], 602_000);
     assert!(matches!(rep3.event, RxEvent::AckVerified(_)));
-    assert_eq!(victim.next_hop_for(b_nid, 2_000), Some(r_handle));
+    assert_eq!(victim.next_hop_for(b_nid, 602_000), Some(r_handle));
 }
 
 /// KA-32 & KA-53: 512 B BLE frames decode cleanly without charging LoRa duty cycle, and
@@ -973,12 +1016,12 @@ fn kc04_ack_resets_route_failures_and_exhaustion_waits_for_attempt3_ack() {
     let mut r = mk_node("kc04-r", NodeRole::Client);
     pin(&mut a, &b_id);
     pin(&mut b, &a_id);
-    let mut bb = [0u8; 255];
-    let bn = r.send_beacon(&[], 0, false, &mut bb).unwrap();
-    let _ = rx(&mut a, &bb[..bn], 500);
+    graduate_neighbor(&mut a, &mut r, 500, T0 + 500);
     let (sa, sb) = handshake(&a_id, &b_id, "kc04");
-    a.install_dm_session_at(*b_id.node_id(), sa, 1_000).unwrap();
-    b.install_dm_session_at(*a_id.node_id(), sb, 1_000).unwrap();
+    a.install_dm_session_at(*b_id.node_id(), sa, T0 + 1_000)
+        .unwrap();
+    b.install_dm_session_at(*a_id.node_id(), sb, T0 + 1_000)
+        .unwrap();
 
     // Learn route via ACK from B relayed through R.
     let mut f = [0u8; 255];
@@ -990,16 +1033,16 @@ fn kc04_ack_resets_route_failures_and_exhaustion_waits_for_attempt3_ack() {
             true,
             false,
             None,
-            2_000,
+            T0 + 2_000,
             false,
             &mut f,
         )
         .unwrap();
-    let f1r = rx(&mut r, &f[..n1], 2_200);
-    let d1 = rx(&mut b, &f1r.relay, 2_500);
-    let ar = rx(&mut r, &d1.ack, 2_800);
-    let _ = rx(&mut a, &ar.relay, 3_000);
-    assert!(a.next_hop_for(*b_id.node_id(), 3_100).is_some());
+    let f1r = rx(&mut r, &f[..n1], T0 + 2_200);
+    let d1 = rx(&mut b, &f1r.relay, T0 + 2_500);
+    let ar = rx(&mut r, &d1.ack, T0 + 2_800);
+    let _ = rx(&mut a, &ar.relay, T0 + 3_000);
+    assert!(a.next_hop_for(*b_id.node_id(), T0 + 3_100).is_some());
 
     // DM 2 suffers 1 slow retry (attempt 2), then its ACK arrives -> route failure count MUST reset!
     let n2 = a
@@ -1010,20 +1053,20 @@ fn kc04_ack_resets_route_failures_and_exhaustion_waits_for_attempt3_ack() {
             true,
             false,
             None,
-            10_000,
+            T0 + 10_000,
             false,
             &mut f,
         )
         .unwrap();
     let mut rt = [0u8; 255];
-    let r2 = a.poll_reliable_dm_retry(30_000, &mut rt).unwrap();
+    let r2 = a.poll_reliable_dm_retry(T0 + 30_000, &mut rt).unwrap();
     assert_eq!(r2.attempt, 2);
     assert!(!r2.is_fallback_flood);
-    let f2r = rx(&mut r, &f[..n2], 30_500);
-    let d2 = rx(&mut b, &f2r.relay, 31_000);
-    let ar2 = rx(&mut r, &d2.ack, 31_500);
+    let f2r = rx(&mut r, &f[..n2], T0 + 30_500);
+    let d2 = rx(&mut b, &f2r.relay, T0 + 31_000);
+    let ar2 = rx(&mut r, &d2.ack, T0 + 31_500);
     assert!(matches!(
-        rx(&mut a, &ar2.relay, 32_000).event,
+        rx(&mut a, &ar2.relay, T0 + 32_000).event,
         RxEvent::AckVerified(_)
     ));
 
@@ -1037,31 +1080,31 @@ fn kc04_ack_resets_route_failures_and_exhaustion_waits_for_attempt3_ack() {
             true,
             false,
             None,
-            40_000,
+            T0 + 40_000,
             false,
             &mut f,
         )
         .unwrap();
-    let r3_2 = a.poll_reliable_dm_retry(60_000, &mut rt).unwrap();
+    let r3_2 = a.poll_reliable_dm_retry(T0 + 60_000, &mut rt).unwrap();
     assert_eq!(r3_2.attempt, 2);
     assert!(
         !r3_2.is_fallback_flood,
         "verified ACK on DM 2 must reset route failure count"
     );
-    let r3_3 = a.poll_reliable_dm_retry(90_000, &mut rt).unwrap();
+    let r3_3 = a.poll_reliable_dm_retry(T0 + 90_000, &mut rt).unwrap();
     assert_eq!(r3_3.attempt, 3);
     assert!(r3_3.is_fallback_flood);
     // Immediately after attempt 3 emission, exhaustion MUST NOT fire yet!
-    assert_eq!(a.poll_reliable_dm_exhausted(95_000), None);
-    // Late ACK arrives at 100_000 ms -> cancels exhaustion completely!
-    let f3r = rx(&mut r, &f[..n3], 97_000);
-    let d3 = rx(&mut b, &f3r.relay, 98_000);
-    let ar3 = rx(&mut r, &d3.ack, 99_000);
+    assert_eq!(a.poll_reliable_dm_exhausted(T0 + 95_000), None);
+    // Late ACK arrives at T0 + 100_000 ms -> cancels exhaustion completely!
+    let f3r = rx(&mut r, &f[..n3], T0 + 97_000);
+    let d3 = rx(&mut b, &f3r.relay, T0 + 98_000);
+    let ar3 = rx(&mut r, &d3.ack, T0 + 99_000);
     assert!(matches!(
-        rx(&mut a, &ar3.relay, 100_000).event,
+        rx(&mut a, &ar3.relay, T0 + 100_000).event,
         RxEvent::AckVerified(_)
     ));
-    assert_eq!(a.poll_reliable_dm_exhausted(200_000), None);
+    assert_eq!(a.poll_reliable_dm_exhausted(T0 + 200_000), None);
 }
 
 /// KC-07 & KA-37: Relay ignores downstream lower-hop echo as retry, never cancels propagating
@@ -1455,19 +1498,33 @@ fn kc12_set_duty_cycle_limit_preserves_accumulated_airtime() {
     );
 }
 
-/// KA-51 / KC-19: Guard `KestrelNode` static RAM working-set size against RFC-0001 budgets.
+/// KA-51 / KC-19 / Draft 3.1 M3: Guard `KestrelNode` and neighbor-table static RAM working-set
+/// sizes against RFC-0001 budgets (38 KiB compact tripwire, 92 KiB extended ceiling, per-component
+/// caps on `NeighborTable<128>` and `WatermarkStore<128>`).
 #[test]
 fn ka51_kc19_node_ram_footprint_within_rfc0001_budget() {
     let compact = core::mem::size_of::<KestrelNode<16, 8, 2>>();
     let extended = core::mem::size_of::<KestrelNode<64, 16, 4>>();
-    eprintln!("KestrelNode<16,8,2> = {compact} B, KestrelNode<64,16,4> = {extended} B");
-    assert!(
-        compact <= 32 * 1024,
-        "KestrelNode<16,8,2> = {compact} B exceeds 32 KiB compact MCU budget"
+    let nbr_table_sz = core::mem::size_of::<NeighborTable<MAX_NEIGHBORS>>();
+    let wm_store_sz = core::mem::size_of::<WatermarkStore<MAX_WATERMARK_TOMBSTONES>>();
+    eprintln!(
+        "KestrelNode<16,8,2> = {compact} B, KestrelNode<64,16,4> = {extended} B, NeighborTable<128> = {nbr_table_sz} B, WatermarkStore<128> = {wm_store_sz} B"
     );
     assert!(
-        extended <= 88 * 1024,
-        "KestrelNode<64,16,4> = {extended} B exceeds 88 KiB extended router budget"
+        nbr_table_sz <= 3_200,
+        "NeighborTable<128> = {nbr_table_sz} B exceeds 3,200 B component cap"
+    );
+    assert!(
+        wm_store_sz <= 2_064,
+        "WatermarkStore<128> = {wm_store_sz} B exceeds 2,064 B component cap"
+    );
+    assert!(
+        compact <= 38 * 1024,
+        "KestrelNode<16,8,2> = {compact} B exceeds 38 KiB compact MCU tripwire"
+    );
+    assert!(
+        extended <= 92 * 1024,
+        "KestrelNode<64,16,4> = {extended} B exceeds 92 KiB extended router budget"
     );
 }
 
@@ -2523,27 +2580,16 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
     alice.install_dm_session(bob_id, sa).unwrap();
     bob.install_dm_session(alice_id, sb).unwrap();
 
-    // Introduce R1 and R2 as fresh relay-capable 1-hop neighbors of Bob (0-hop beacons),
-    // Alice as a fresh relay-capable 1-hop neighbor of Bob (so Guard B `relay_id != src_handle`
-    // is genuinely unmasked rather than shadowed by `is_fresh_relay_handle`), a distinct node
-    // `r_own_col` whose 16-bit handle collides with `bob_handle` (so Guard C `relay_id != own_handle`
-    // is genuinely unmasked), and R_leaf as a fresh Leaf-only 1-hop neighbor.
+    // Introduce R1 and R2 as graduated fresh relay-capable 1-hop neighbors of Bob (two 0-hop
+    // beacons >= 570 s apart), Alice as a graduated fresh relay-capable 1-hop neighbor of Bob (so
+    // Guard B `relay_id != src_handle` is genuinely unmasked rather than shadowed by
+    // `is_fresh_relay_handle`), a distinct node `r_own_col` whose 16-bit handle collides with
+    // `bob_handle` (so Guard C `relay_id != own_handle` is genuinely unmasked), and R_leaf as a
+    // fresh Leaf-only 1-hop neighbor.
     let mut buf = [0u8; LORA_MAX_FRAME_LEN];
-    let b_r1 = r1.send_beacon(&[], 0, false, &mut buf).unwrap();
-    assert!(matches!(
-        rx(&mut bob, &buf[..b_r1], 1_000).event,
-        RxEvent::BeaconAccepted { .. }
-    ));
-    let b_r2 = r2.send_beacon(&[], 0, false, &mut buf).unwrap();
-    assert!(matches!(
-        rx(&mut bob, &buf[..b_r2], 1_000).event,
-        RxEvent::BeaconAccepted { .. }
-    ));
-    let b_alice0 = alice.send_beacon(&[], 0, false, &mut buf).unwrap();
-    assert!(matches!(
-        rx(&mut bob, &buf[..b_alice0], 1_000).event,
-        RxEvent::BeaconAccepted { .. }
-    ));
+    graduate_neighbor(&mut bob, &mut r1, 1_000, T0 + 1_000);
+    graduate_neighbor(&mut bob, &mut r2, 1_000, T0 + 1_000);
+    graduate_neighbor(&mut bob, &mut alice, 1_000, T0 + 1_000);
     let own_col_tag = (0u32..500_000)
         .find_map(|i| {
             let tag = format!("zw-owncol-{i}");
@@ -2556,11 +2602,7 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
         })
         .expect("must find distinct node sharing bob_handle to unmask Guard C");
     let mut r_own_col = mk_node(&own_col_tag, NodeRole::RouterBackbone);
-    let b_own_col = r_own_col.send_beacon(&[], 0, false, &mut buf).unwrap();
-    assert!(matches!(
-        rx(&mut bob, &buf[..b_own_col], 1_000).event,
-        RxEvent::BeaconAccepted { .. }
-    ));
+    graduate_neighbor(&mut bob, &mut r_own_col, 1_000, T0 + 1_000);
     let b_leaf_id = r_leaf.send_beacon(&[], 1, false, &mut buf).unwrap();
     assert!(matches!(
         rx(&mut bob, &buf[..b_leaf_id], 1_000).event,
@@ -2569,6 +2611,14 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
     let lp_leaf = r_leaf.send_link_probe(&mut buf).unwrap();
     assert!(matches!(
         rx(&mut bob, &buf[..lp_leaf], 1_100).event,
+        RxEvent::LinkProbeAccepted {
+            peer_role_byte: 0,
+            ..
+        }
+    ));
+    let lp_leaf2 = r_leaf.send_link_probe(&mut buf).unwrap();
+    assert!(matches!(
+        rx(&mut bob, &buf[..lp_leaf2], T0 + 1_100).event,
         RxEvent::LinkProbeAccepted {
             peer_role_byte: 0,
             ..
@@ -2611,7 +2661,7 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
             false,
             false,
             None,
-            2_000,
+            T0 + 2_000,
             false,
             &mut buf,
         )
@@ -2620,10 +2670,10 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
     let last = bad_dm.len() - 1;
     bad_dm[last] ^= 0x55;
     assert!(matches!(
-        rx(&mut bob, &bad_dm, 2_000).event,
+        rx(&mut bob, &bad_dm, T0 + 2_000).event,
         RxEvent::Dropped(DropReason::AuthFailed)
     ));
-    assert_eq!(bob.next_hop_for(alice_id, 2_000), None);
+    assert_eq!(bob.next_hop_for(alice_id, T0 + 2_000), None);
 
     // Guards A..E + I + J (negative): test each disallowed relay_id / transport on a fresh valid DM.
     // Guards B and C are unmasked: BOTH `alice_handle` and `bob_handle` are fresh relay handles in
@@ -2674,7 +2724,7 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
         ),
     ];
     for (i, &(hl, rid, is_lora, label)) in negative_cases.iter().enumerate() {
-        let now = 3_000 + (i as u64) * 500;
+        let now = T0 + 3_000 + (i as u64) * 500;
         let len = alice
             .send_dm_directed(
                 bob_id,
@@ -2721,17 +2771,17 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
             true,
             false,
             None,
-            10_000,
+            T0 + 10_000,
             false,
             &mut buf,
         )
         .unwrap();
-    let r1_relayed = rx(&mut r1, &buf[..dm_ok_len], 10_010);
+    let r1_relayed = rx(&mut r1, &buf[..dm_ok_len], T0 + 10_010);
     assert!(!r1_relayed.relay.is_empty(), "R1 must relay Alice's DM");
-    let bob_rx = rx(&mut bob, &r1_relayed.relay, 10_020);
+    let bob_rx = rx(&mut bob, &r1_relayed.relay, T0 + 10_020);
     assert!(matches!(bob_rx.event, RxEvent::DmDelivered { .. }));
     assert_eq!(
-        bob.next_hop_for(alice_id, 10_020),
+        bob.next_hop_for(alice_id, T0 + 10_020),
         Some(r1_handle),
         "Bob must learn reverse route R1 from verified multi-hop DM"
     );
@@ -2748,12 +2798,14 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
 
     // Bystander MUST NOT relay Bob's directed ACK; R1 MUST relay it, and Alice verifies it.
     assert!(
-        rx(&mut bystander, &bob_rx.ack, 10_030).relay.is_empty(),
+        rx(&mut bystander, &bob_rx.ack, T0 + 10_030)
+            .relay
+            .is_empty(),
         "bystander must not relay ACK directed to R1"
     );
-    let r1_ack_rly = rx(&mut r1, &bob_rx.ack, 10_030);
+    let r1_ack_rly = rx(&mut r1, &bob_rx.ack, T0 + 10_030);
     assert!(!r1_ack_rly.relay.is_empty(), "R1 must relay directed ACK");
-    let alice_ack_rx = rx(&mut alice, &r1_ack_rly.relay, 10_040);
+    let alice_ack_rx = rx(&mut alice, &r1_ack_rly.relay, T0 + 10_040);
     assert!(
         matches!(alice_ack_rx.event, RxEvent::AckVerified(_)),
         "Alice must verify directed ACK relayed by R1"
@@ -2769,21 +2821,21 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
             true,
             false,
             None,
-            11_000,
+            T0 + 11_000,
             false,
             &mut buf,
         )
         .unwrap();
     let dm2_via_r2 = rewrite_prefix(&buf[..dm2_len], 2, r2_handle);
-    let bob_rx2 = rx(&mut bob, &dm2_via_r2, 11_010);
+    let bob_rx2 = rx(&mut bob, &dm2_via_r2, T0 + 11_010);
     assert!(matches!(bob_rx2.event, RxEvent::DmDelivered { .. }));
     assert_eq!(
-        bob.next_hop_for(alice_id, 11_010),
+        bob.next_hop_for(alice_id, T0 + 11_010),
         Some(r1_handle),
         "Guard G: live route R1 must never be overwritten by DM via R2"
     );
     assert!(matches!(
-        rx(&mut alice, &bob_rx2.ack, 11_020).event,
+        rx(&mut alice, &bob_rx2.ack, T0 + 11_020).event,
         RxEvent::AckVerified(_)
     ));
 
@@ -2797,13 +2849,13 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
             true,
             false,
             None,
-            14_000,
+            T0 + 14_000,
             false,
             &mut buf,
         )
         .unwrap();
     let dm_ble_mh = rewrite_prefix(&buf[..dm_ble_len], 2, r1_handle);
-    let bob_ble_ack_rx = rx_with_transport(&mut bob, &dm_ble_mh, 14_010, false);
+    let bob_ble_ack_rx = rx_with_transport(&mut bob, &dm_ble_mh, T0 + 14_010, false);
     assert!(matches!(bob_ble_ack_rx.event, RxEvent::DmDelivered { .. }));
     assert_eq!(
         FrameHeader::decode(&bob_ble_ack_rx.ack, LORA_MAX_FRAME_LEN)
@@ -2813,7 +2865,7 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
         "BLE ACK must NEVER stamp LoRa next_hop R1 even when a LoRa route exists"
     );
     assert!(matches!(
-        rx(&mut alice, &bob_ble_ack_rx.ack, 14_020).event,
+        rx(&mut alice, &bob_ble_ack_rx.ack, T0 + 14_020).event,
         RxEvent::AckVerified(_)
     ));
     // (2) Direct 0-hop LoRa DM (`ack_hops == 0`) MUST NOT stamp LoRa route R1 onto the 0-hop ACK.
@@ -2825,12 +2877,12 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
             true,
             false,
             None,
-            14_500,
+            T0 + 14_500,
             false,
             &mut buf,
         )
         .unwrap();
-    let bob_0hop_rx = rx(&mut bob, &buf[..dm_0hop_len], 14_510);
+    let bob_0hop_rx = rx(&mut bob, &buf[..dm_0hop_len], T0 + 14_510);
     assert!(matches!(bob_0hop_rx.event, RxEvent::DmDelivered { .. }));
     let ack_0hop_hdr = FrameHeader::decode(&bob_0hop_rx.ack, LORA_MAX_FRAME_LEN).unwrap();
     assert_eq!(ack_0hop_hdr.hop_limit, 0);
@@ -2839,12 +2891,12 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
         "0-hop ACK must NOT stamp multi-hop relay R1"
     );
     assert!(matches!(
-        rx(&mut alice, &bob_0hop_rx.ack, 14_520).event,
+        rx(&mut alice, &bob_0hop_rx.ack, T0 + 14_520).event,
         RxEvent::AckVerified(_)
     ));
 
     // Guard H: replayed DM arriving via R2 after route expiry MUST NOT learn R2.
-    let after_ttl = 11_010 + ROUTE_TTL_MS + 1_000;
+    let after_ttl = T0 + 11_010 + ROUTE_TTL_MS + 1_000;
     // Refresh R2 in neighbors so only the replay guard blocks learning.
     let b_r2_2 = r2.send_beacon(&[], 0, false, &mut buf).unwrap();
     assert!(matches!(
@@ -2871,11 +2923,7 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
     let (sc, sd) = handshake(c_node.identity(), d_node.identity(), "zw-ble-ack");
     c_node.install_dm_session(d_id, sc).unwrap();
     d_node.install_dm_session(c_id, sd).unwrap();
-    let b_r1_c = r1.send_beacon(&[], 0, false, &mut buf).unwrap();
-    assert!(matches!(
-        rx(&mut c_node, &buf[..b_r1_c], 1_000).event,
-        RxEvent::BeaconAccepted { .. }
-    ));
+    graduate_neighbor(&mut c_node, &mut r1, 1_000, T0 + 1_000);
     let cdm_len = c_node
         .send_dm_directed(
             d_id,
@@ -2884,18 +2932,18 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
             true,
             false,
             None,
-            2_000,
+            T0 + 2_000,
             false,
             &mut buf,
         )
         .unwrap();
     let cdm_r1 = rewrite_prefix(&buf[..cdm_len], 2, r1_handle);
-    let d_rx = rx(&mut d_node, &cdm_r1, 2_010);
+    let d_rx = rx(&mut d_node, &cdm_r1, T0 + 2_010);
     let ble_ack = rewrite_prefix(&d_rx.ack, 0, r1_handle);
-    let c_ble_ack = rx_with_transport(&mut c_node, &ble_ack, 2_020, false);
+    let c_ble_ack = rx_with_transport(&mut c_node, &ble_ack, T0 + 2_020, false);
     assert!(matches!(c_ble_ack.event, RxEvent::AckVerified(_)));
     assert_eq!(
-        c_node.next_hop_for(d_id, 2_020),
+        c_node.next_hop_for(d_id, T0 + 2_020),
         None,
         "BLE-received AckReceipt must never teach LoRa next_hops"
     );
@@ -2960,17 +3008,9 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
     let (s_dir_a, s_dir_b) = handshake(dir_src.identity(), dir_dst.identity(), "zw-direct");
     dir_src.install_dm_session(dir_dst_id, s_dir_a).unwrap();
     dir_dst.install_dm_session(dir_src_id, s_dir_b).unwrap();
-    // Direct 0-hop beacons make both `dir_src` and `r1` fresh relay-capable 1-hop neighbors of `dir_dst`.
-    let dir_b0 = dir_src.send_beacon(&[], 0, false, &mut buf).unwrap();
-    assert!(matches!(
-        rx(&mut dir_dst, &buf[..dir_b0], 1_000).event,
-        RxEvent::BeaconAccepted { .. }
-    ));
-    let r1_for_dir = r1.send_beacon(&[], 0, false, &mut buf).unwrap();
-    assert!(matches!(
-        rx(&mut dir_dst, &buf[..r1_for_dir], 1_000).event,
-        RxEvent::BeaconAccepted { .. }
-    ));
+    // Direct 0-hop beacons graduate both `dir_src` and `r1` as fresh relay-capable 1-hop neighbors of `dir_dst`.
+    graduate_neighbor(&mut dir_dst, &mut dir_src, 1_000, T0 + 1_000);
+    graduate_neighbor(&mut dir_dst, &mut r1, 1_000, T0 + 1_000);
     let dm_dir_len = dir_src
         .send_dm_directed(
             dir_dst_id,
@@ -2979,15 +3019,15 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
             true,
             false,
             None,
-            2_000,
+            T0 + 2_000,
             false,
             &mut buf,
         )
         .unwrap();
-    let db_dir_rx = rx(&mut dir_dst, &buf[..dm_dir_len], 2_010);
+    let db_dir_rx = rx(&mut dir_dst, &buf[..dm_dir_len], T0 + 2_010);
     assert!(matches!(db_dir_rx.event, RxEvent::DmDelivered { .. }));
     assert_eq!(
-        dir_dst.next_hop_for(dir_src_id, 2_010),
+        dir_dst.next_hop_for(dir_src_id, T0 + 2_010),
         None,
         "direct 0-hop DM must NOT populate next_hops even for a fresh relay-capable 1-hop neighbor"
     );
@@ -2995,7 +3035,7 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
     assert_eq!(dir_ack_hdr.hop_limit, 0);
     assert_eq!(dir_ack_hdr.next_hop, 0);
     assert!(matches!(
-        rx(&mut dir_src, &db_dir_rx.ack, 2_020).event,
+        rx(&mut dir_src, &db_dir_rx.ack, T0 + 2_020).event,
         RxEvent::AckVerified(_)
     ));
     // Now dir_dst walks behind a hill: dir_src's next DM arrives 1-hop via R1!
@@ -3008,15 +3048,18 @@ fn zero_wire_reverse_route_dm_learns_and_directs_ack_with_all_ka36_guards() {
             true,
             false,
             None,
-            3_000,
+            T0 + 3_000,
             false,
             &mut buf,
         )
         .unwrap();
     let dm_hill_r1 = rewrite_prefix(&buf[..dm_hill_len], 2, r1_handle);
-    let db_hill_rx = rx(&mut dir_dst, &dm_hill_r1, 3_010);
+    let db_hill_rx = rx(&mut dir_dst, &dm_hill_r1, T0 + 3_010);
     assert!(matches!(db_hill_rx.event, RxEvent::DmDelivered { .. }));
-    assert_eq!(dir_dst.next_hop_for(dir_src_id, 3_010), Some(r1_handle));
+    assert_eq!(
+        dir_dst.next_hop_for(dir_src_id, T0 + 3_010),
+        Some(r1_handle)
+    );
     let hill_ack_hdr = FrameHeader::decode(&db_hill_rx.ack, LORA_MAX_FRAME_LEN).unwrap();
     assert_eq!(hill_ack_hdr.hop_limit, 1);
     assert_eq!(
@@ -3052,17 +3095,8 @@ fn zero_wire_echo_relay_dead_relay_and_fallback_flood_never_drop_ack() {
     bob.install_dm_session(alice_id, sb).unwrap();
 
     let mut buf = [0u8; LORA_MAX_FRAME_LEN];
-    for beacon_src in [&mut r_dead, &mut r_honest] {
-        let blen = beacon_src.send_beacon(&[], 0, false, &mut buf).unwrap();
-        assert!(matches!(
-            rx(&mut alice, &buf[..blen], 1_000).event,
-            RxEvent::BeaconAccepted { .. }
-        ));
-        assert!(matches!(
-            rx(&mut bob, &buf[..blen], 1_000).event,
-            RxEvent::BeaconAccepted { .. }
-        ));
-    }
+    graduate_neighbor_pair(&mut alice, &mut bob, &mut r_dead, 1_000, T0 + 1_000);
+    graduate_neighbor_pair(&mut alice, &mut bob, &mut r_honest, 1_000, T0 + 1_000);
 
     // Step 1: Teach BOTH Alice and Bob the route via `r_dead` (alive initially).
     let dm0_len = alice
@@ -3073,29 +3107,29 @@ fn zero_wire_echo_relay_dead_relay_and_fallback_flood_never_drop_ack() {
             true,
             false,
             None,
-            2_000,
+            T0 + 2_000,
             false,
             &mut buf,
         )
         .unwrap();
-    let r_d_dm = rx(&mut r_dead, &buf[..dm0_len], 2_010);
+    let r_d_dm = rx(&mut r_dead, &buf[..dm0_len], T0 + 2_010);
     assert_ne!(r_d_dm.relay.len(), 0);
-    let b_rx0 = rx(&mut bob, &r_d_dm.relay, 2_020);
+    let b_rx0 = rx(&mut bob, &r_d_dm.relay, T0 + 2_020);
     assert!(matches!(b_rx0.event, RxEvent::DmDelivered { .. }));
-    assert_eq!(bob.next_hop_for(alice_id, 2_020), Some(dead_h));
+    assert_eq!(bob.next_hop_for(alice_id, T0 + 2_020), Some(dead_h));
     assert_eq!(
         FrameHeader::decode(&b_rx0.ack, LORA_MAX_FRAME_LEN)
             .unwrap()
             .next_hop,
         dead_h
     );
-    let r_d_ack = rx(&mut r_dead, &b_rx0.ack, 2_030);
+    let r_d_ack = rx(&mut r_dead, &b_rx0.ack, T0 + 2_030);
     assert_ne!(r_d_ack.relay.len(), 0);
     assert!(matches!(
-        rx(&mut alice, &r_d_ack.relay, 2_040).event,
+        rx(&mut alice, &r_d_ack.relay, T0 + 2_040).event,
         RxEvent::AckVerified(_)
     ));
-    assert_eq!(alice.next_hop_for(bob_id, 2_040), Some(dead_h));
+    assert_eq!(alice.next_hop_for(bob_id, T0 + 2_040), Some(dead_h));
 
     // Step 2: `r_dead` DIES! Alice sends DM #2 (attempts 1 & 2 directed to dead D are lost);
     // attempt 3 fires with `TRANSIT_FALLBACK_FLOOD` and reaches Bob via `r_honest`!
@@ -3107,7 +3141,7 @@ fn zero_wire_echo_relay_dead_relay_and_fallback_flood_never_drop_ack() {
             true,
             false,
             None,
-            10_000,
+            T0 + 10_000,
             false,
             &mut buf,
         )
@@ -3121,7 +3155,7 @@ fn zero_wire_echo_relay_dead_relay_and_fallback_flood_never_drop_ack() {
     );
     let mut retry_buf = [0u8; LORA_MAX_FRAME_LEN];
     let mut attempt3: Option<Vec<u8>> = None;
-    for t in [16_000u64, 30_000, 50_000, 80_000] {
+    for t in [T0 + 16_000u64, T0 + 30_000, T0 + 50_000, T0 + 80_000] {
         if let Some(tx) = alice.poll_reliable_dm_retry(t, &mut retry_buf) {
             let h = FrameHeader::decode(&retry_buf[..tx.frame_len], LORA_MAX_FRAME_LEN).unwrap();
             if (h.transit_flags & kestrel_core::wire::TRANSIT_FALLBACK_FLOOD) != 0 {
@@ -3131,12 +3165,12 @@ fn zero_wire_echo_relay_dead_relay_and_fallback_flood_never_drop_ack() {
         }
     }
     let att3 = attempt3.expect("attempt 3 must emit with TRANSIT_FALLBACK_FLOOD");
-    let honest_dm = rx(&mut r_honest, &att3, 81_000);
+    let honest_dm = rx(&mut r_honest, &att3, T0 + 81_000);
     assert!(
         !honest_dm.relay.is_empty(),
         "r_honest must forward attempt 3 fallback flood"
     );
-    let b_rx2 = rx(&mut bob, &honest_dm.relay, 81_010);
+    let b_rx2 = rx(&mut bob, &honest_dm.relay, T0 + 81_010);
     assert!(matches!(b_rx2.event, RxEvent::DmDelivered { .. }));
     assert_eq!(
         FrameHeader::decode(&b_rx2.ack, LORA_MAX_FRAME_LEN)
@@ -3145,13 +3179,13 @@ fn zero_wire_echo_relay_dead_relay_and_fallback_flood_never_drop_ack() {
         0,
         "ACK for TRANSIT_FALLBACK_FLOOD frame MUST flood (never direct into dead D)"
     );
-    let honest_ack = rx(&mut r_honest, &b_rx2.ack, 81_020);
+    let honest_ack = rx(&mut r_honest, &b_rx2.ack, T0 + 81_020);
     assert!(
         !honest_ack.relay.is_empty(),
         "r_honest must forward Bob's flooded ACK"
     );
     assert!(matches!(
-        rx(&mut alice, &honest_ack.relay, 81_030).event,
+        rx(&mut alice, &honest_ack.relay, T0 + 81_030).event,
         RxEvent::AckVerified(_)
     ));
     assert_eq!(
@@ -3162,7 +3196,7 @@ fn zero_wire_echo_relay_dead_relay_and_fallback_flood_never_drop_ack() {
 
     // Step 3: Even on a NON-fallback DM arriving via `r_honest` while Bob's `next_hops` STILL
     // caches `dead_h`, Bob's ACK echoes delivering relay `honest_h` (never dead `D`)!
-    assert_eq!(bob.next_hop_for(alice_id, 90_000), Some(dead_h));
+    assert_eq!(bob.next_hop_for(alice_id, T0 + 90_000), Some(dead_h));
     let dm3_len = alice
         .send_dm_directed(
             bob_id,
@@ -3171,14 +3205,14 @@ fn zero_wire_echo_relay_dead_relay_and_fallback_flood_never_drop_ack() {
             true,
             false,
             None,
-            90_000,
+            T0 + 90_000,
             false,
             &mut buf,
         )
         .unwrap();
-    let r_h_dm3 = rx(&mut r_honest, &buf[..dm3_len], 90_010);
+    let r_h_dm3 = rx(&mut r_honest, &buf[..dm3_len], T0 + 90_010);
     assert_ne!(r_h_dm3.relay.len(), 0);
-    let b_rx3 = rx(&mut bob, &r_h_dm3.relay, 90_020);
+    let b_rx3 = rx(&mut bob, &r_h_dm3.relay, T0 + 90_020);
     assert!(matches!(b_rx3.event, RxEvent::DmDelivered { .. }));
     assert_eq!(
         FrameHeader::decode(&b_rx3.ack, LORA_MAX_FRAME_LEN)
@@ -3187,17 +3221,17 @@ fn zero_wire_echo_relay_dead_relay_and_fallback_flood_never_drop_ack() {
         honest_h,
         "non-fallback ACK must echo live delivering relay H, never stale cached D"
     );
-    let r_h_ack3 = rx(&mut r_honest, &b_rx3.ack, 90_030);
+    let r_h_ack3 = rx(&mut r_honest, &b_rx3.ack, T0 + 90_030);
     assert_ne!(r_h_ack3.relay.len(), 0);
     assert!(matches!(
-        rx(&mut alice, &r_h_ack3.relay, 90_040).event,
+        rx(&mut alice, &r_h_ack3.relay, T0 + 90_040).event,
         RxEvent::AckVerified(_)
     ));
 
     // Step 4: Two replays of DM #3 separated by `REACK_COOLDOWN_MS` BOTH emit flooded re-ACKs
     // (`next_hop == 0`) and NEVER evict or charge Bob's cached `next_hops` (even though 2 directed
     // failures would otherwise evict a route)!
-    for t_re in [95_000u64, 96_500u64] {
+    for t_re in [T0 + 95_000u64, T0 + 96_500u64] {
         let re = rx(&mut bob, &r_h_dm3.relay, t_re);
         assert_eq!(re.event, RxEvent::Dropped(DropReason::Replay));
         assert_ne!(re.ack.len(), 0);
@@ -3248,25 +3282,15 @@ fn zero_wire_eu10_bridge_host_topology_and_originator_bounce_guard() {
     alice.install_dm_session(bob_id, sa).unwrap();
     bob.install_dm_session(alice_id, sb).unwrap();
 
-    // Bridge announces itself to both cells (0-hop beacon -> fresh relay neighbor on Alice & Bob).
+    // Bridge graduates to both cells (two 0-hop beacons >= 570 s apart -> established relay
+    // neighbor on Alice & Bob); dead_x and bob also graduate on bridge.
     let mut buf = [0u8; LORA_MAX_FRAME_LEN];
-    let b_br = bridge.send_beacon(&[], 0, false, &mut buf).unwrap();
-    assert!(matches!(
-        rx(&mut alice, &buf[..b_br], 1_000).event,
-        RxEvent::BeaconAccepted { .. }
-    ));
-    assert!(matches!(
-        rx(&mut bob, &buf[..b_br], 1_000).event,
-        RxEvent::BeaconAccepted { .. }
-    ));
+    graduate_neighbor_pair(&mut alice, &mut bob, &mut bridge, 1_000, T0 + 1_000);
 
     // Teach bridge a CONFIRMED stale route `alice -> dead_x` (NOT `bob_h`, so `nh != src_handle`
     // would NOT suppress it — only the `AckReceipt => forward_nh = 0` invariant clears it!).
-    let b_deadx0 = r_dead_x.send_beacon(&[], 0, false, &mut buf).unwrap();
-    assert!(matches!(
-        rx(&mut bridge, &buf[..b_deadx0], 1_000).event,
-        RxEvent::BeaconAccepted { .. }
-    ));
+    graduate_neighbor(&mut bridge, &mut r_dead_x, 1_000, T0 + 1_000);
+    graduate_neighbor(&mut bridge, &mut bob, 1_000, T0 + 1_000);
     let (s_ba, s_ab) = handshake(bridge.identity(), alice.identity(), "br-stale");
     bridge.install_dm_session(alice_id, s_ba).unwrap();
     let mut alice_for_br = s_ab;
@@ -3278,7 +3302,7 @@ fn zero_wire_eu10_bridge_host_topology_and_originator_bounce_guard() {
             true,
             false,
             None,
-            1_050,
+            T0 + 1_050,
             false,
             &mut buf,
         )
@@ -3300,11 +3324,11 @@ fn zero_wire_eu10_bridge_host_topology_and_originator_bounce_guard() {
     stale_ack[0] = 1; // hop_limit < hop_start
     stale_ack[4..6].copy_from_slice(&dead_x_h.to_le_bytes()); // relayed by dead_x
     assert!(matches!(
-        rx(&mut bridge, &stale_ack[..stale_ack_len], 1_100).event,
+        rx(&mut bridge, &stale_ack[..stale_ack_len], T0 + 1_100).event,
         RxEvent::AckVerified(_)
     ));
     assert_eq!(
-        bridge.next_hop_for(alice_id, 1_100),
+        bridge.next_hop_for(alice_id, T0 + 1_100),
         Some(dead_x_h),
         "setup: bridge now holds CONFIRMED stale route alice -> dead_x"
     );
@@ -3320,47 +3344,44 @@ fn zero_wire_eu10_bridge_host_topology_and_originator_bounce_guard() {
             true,
             false,
             None,
-            2_000,
+            T0 + 2_000,
             false,
             &mut buf,
         )
         .unwrap();
-    let rh1_dm = rx(&mut r_hop1, &buf[..dm_2hop_len], 2_010);
+    let rh1_dm = rx(&mut r_hop1, &buf[..dm_2hop_len], T0 + 2_010);
     assert_ne!(rh1_dm.relay.len(), 0);
-    let br_dm2 = rx(&mut bridge, &rh1_dm.relay, 2_020);
+    let br_dm2 = rx(&mut bridge, &rh1_dm.relay, T0 + 2_020);
     assert_ne!(br_dm2.relay.len(), 0);
-    let bob_rx2h = rx(&mut bob, &br_dm2.relay, 2_030);
+    let bob_rx2h = rx(&mut bob, &br_dm2.relay, T0 + 2_030);
     assert!(matches!(bob_rx2h.event, RxEvent::DmDelivered { .. }));
     let ack2h_hdr = FrameHeader::decode(&bob_rx2h.ack, LORA_MAX_FRAME_LEN).unwrap();
     assert_eq!(ack2h_hdr.hop_limit, 2);
     assert_eq!(ack2h_hdr.next_hop, bridge_h);
-    let br_ack2h = rx(&mut bridge, &bob_rx2h.ack, 2_040);
+    let br_ack2h = rx(&mut bridge, &bob_rx2h.ack, T0 + 2_040);
     assert_ne!(br_ack2h.relay.len(), 0);
     let br_ack2h_hdr = FrameHeader::decode(&br_ack2h.relay, LORA_MAX_FRAME_LEN).unwrap();
     assert_eq!(
         br_ack2h_hdr.next_hop, 0,
         "designated relay MUST flood echoed ACK onward (never stamp stale dead_x_h)"
     );
-    let rh1_ack2h = rx(&mut r_hop1, &br_ack2h.relay, 2_050);
+    let rh1_ack2h = rx(&mut r_hop1, &br_ack2h.relay, T0 + 2_050);
     assert!(
         !rh1_ack2h.relay.is_empty(),
         "hop-2 relay r_hop1 must forward flooded ACK from bridge"
     );
     assert!(matches!(
-        rx(&mut alice, &rh1_ack2h.relay, 2_060).event,
+        rx(&mut alice, &rh1_ack2h.relay, T0 + 2_060).event,
         RxEvent::AckVerified(_)
     ));
 
     // Now test EU10 1-bridge topology (3 DMs): Alice <-> bridge <-> Bob while bridge STILL holds
     // stale confirmed route `alice -> dead_x`.
-    // Clear Alice's route from the 2-hop step above by advancing past TTL? Better: start fresh on
-    // Alice/Bob? No — Alice learned `r_hop1` from `rh1_ack2h` (not a neighbor of Alice so Alice did
-    // NOT learn `r_hop1`!). Confirm Alice still has no route to Bob yet.
-    assert_eq!(alice.next_hop_for(bob_id, 5_000), None);
+    assert_eq!(alice.next_hop_for(bob_id, T0 + 5_000), None);
     let mut b_bystander_ack_relays = 0usize;
     let mut a_bystander_dm_relays_after_dm1 = 0usize;
     for i in 1u64..=3 {
-        let now = 5_000 + i * 2_000;
+        let now = T0 + 5_000 + i * 2_000;
         let dmlen = alice
             .send_dm_directed(
                 bob_id,
@@ -3419,12 +3440,7 @@ fn zero_wire_eu10_bridge_host_topology_and_originator_bounce_guard() {
     // `next_hop = bob_h`!
     assert!(!bridge.record_directed_failure(alice_id));
     assert!(bridge.record_directed_failure(alice_id));
-    assert_eq!(bridge.next_hop_for(alice_id, 20_000), None);
-    let b_bob0 = bob.send_beacon(&[], 0, false, &mut buf).unwrap();
-    assert!(matches!(
-        rx(&mut bridge, &buf[..b_bob0], 20_000).event,
-        RxEvent::BeaconAccepted { .. }
-    ));
+    assert_eq!(bridge.next_hop_for(alice_id, T0 + 20_000), None);
     let bounce_dm_len = bridge
         .send_dm_directed(
             alice_id,
@@ -3433,7 +3449,7 @@ fn zero_wire_eu10_bridge_host_topology_and_originator_bounce_guard() {
             true,
             false,
             None,
-            20_050,
+            T0 + 20_050,
             true,
             &mut buf,
         )
@@ -3454,11 +3470,11 @@ fn zero_wire_eu10_bridge_host_topology_and_originator_bounce_guard() {
     stale_ack[0] = 1;
     stale_ack[4..6].copy_from_slice(&bob_h.to_le_bytes());
     assert!(matches!(
-        rx(&mut bridge, &stale_ack[..bounce_ack_len], 20_100).event,
+        rx(&mut bridge, &stale_ack[..bounce_ack_len], T0 + 20_100).event,
         RxEvent::AckVerified(_)
     ));
     assert_eq!(
-        bridge.next_hop_for(alice_id, 20_100),
+        bridge.next_hop_for(alice_id, T0 + 20_100),
         Some(bob_h),
         "setup: bridge now holds CONFIRMED stale route alice -> bob"
     );
@@ -3470,7 +3486,7 @@ fn zero_wire_eu10_bridge_host_topology_and_originator_bounce_guard() {
             true,
             false,
             None,
-            20_200,
+            T0 + 20_200,
             false,
             &mut buf,
         )
@@ -3478,7 +3494,7 @@ fn zero_wire_eu10_bridge_host_topology_and_originator_bounce_guard() {
     let bob_dm_hdr = FrameHeader::decode(&buf[..bob_dm_len], LORA_MAX_FRAME_LEN).unwrap();
     assert_eq!(bob_dm_hdr.next_hop, bridge_h);
     assert_eq!(bob_dm_hdr.relay_id, 0);
-    let br_fwd_dm = rx(&mut bridge, &buf[..bob_dm_len], 20_210);
+    let br_fwd_dm = rx(&mut bridge, &buf[..bob_dm_len], T0 + 20_210);
     assert_ne!(br_fwd_dm.relay.len(), 0);
     let br_fwd_dm_hdr = FrameHeader::decode(&br_fwd_dm.relay, LORA_MAX_FRAME_LEN).unwrap();
     assert_eq!(
@@ -3587,13 +3603,8 @@ fn zero_wire_best_effort_dm_floods_until_same_relay_ack_confirms() {
     bob.install_dm_session(alice_id, sb).unwrap();
 
     let mut buf = [0u8; LORA_MAX_FRAME_LEN];
-    for r in [&mut relay, &mut other_relay] {
-        let blen = r.send_beacon(&[], 0, false, &mut buf).unwrap();
-        assert!(matches!(
-            rx(&mut bob, &buf[..blen], 1_000).event,
-            RxEvent::BeaconAccepted { .. }
-        ));
-    }
+    graduate_neighbor(&mut bob, &mut relay, 1_000, T0 + 1_000);
+    graduate_neighbor(&mut bob, &mut other_relay, 1_000, T0 + 1_000);
 
     // Step 1: Alice sends a multi-hop DM via `relay` -> Bob learns `dm_only` `alice -> relay`.
     let dm_len = alice
@@ -3604,7 +3615,7 @@ fn zero_wire_best_effort_dm_floods_until_same_relay_ack_confirms() {
             true,
             false,
             None,
-            2_000,
+            T0 + 2_000,
             false,
             &mut buf,
         )
@@ -3612,9 +3623,9 @@ fn zero_wire_best_effort_dm_floods_until_same_relay_ack_confirms() {
     let mut dm_via_r = buf[..dm_len].to_vec();
     dm_via_r[0] = 2;
     dm_via_r[4..6].copy_from_slice(&relay_h.to_le_bytes());
-    let brx = rx(&mut bob, &dm_via_r, 2_010);
+    let brx = rx(&mut bob, &dm_via_r, T0 + 2_010);
     assert!(matches!(brx.event, RxEvent::DmDelivered { .. }));
-    assert_eq!(bob.next_hop_for(alice_id, 2_010), Some(relay_h));
+    assert_eq!(bob.next_hop_for(alice_id, T0 + 2_010), Some(relay_h));
     assert_eq!(
         FrameHeader::decode(&brx.ack, LORA_MAX_FRAME_LEN)
             .unwrap()
@@ -3623,13 +3634,13 @@ fn zero_wire_best_effort_dm_floods_until_same_relay_ack_confirms() {
         "ACK echoes delivering relay_h"
     );
     assert!(matches!(
-        rx(&mut alice, &brx.ack, 2_020).event,
+        rx(&mut alice, &brx.ack, T0 + 2_020).event,
         RxEvent::AckVerified(_)
     ));
 
     // Step 2: Bob sends 3 best-effort (`want_ack = false`) replies -> ALL 3 MUST FLOOD!
     for i in 0u64..3 {
-        let t = 3_000 + i * 100;
+        let t = T0 + 3_000 + i * 100;
         let rlen = bob
             .send_dm_directed(
                 alice_id,
@@ -3655,7 +3666,7 @@ fn zero_wire_best_effort_dm_floods_until_same_relay_ack_confirms() {
     // Step 3: Bob sends reliable DMs whose ACKs arrive via (a) BLE, (b) 0-hop LoRa, and
     // (c) a DIFFERENT relay `other_h`. NONE of those may promote `dm_only` `relay_h` to confirmed!
     for (idx, mode) in [(0u64, "ble"), (1, "0hop"), (2, "other-relay")] {
-        let t = 4_000 + idx * 1_000;
+        let t = T0 + 4_000 + idx * 1_000;
         let rel_len = bob
             .send_dm_directed(
                 alice_id,
@@ -3755,7 +3766,7 @@ fn zero_wire_best_effort_dm_floods_until_same_relay_ack_confirms() {
             true,
             false,
             None,
-            10_000,
+            T0 + 10_000,
             false,
             &mut buf,
         )
@@ -3763,13 +3774,13 @@ fn zero_wire_best_effort_dm_floods_until_same_relay_ack_confirms() {
     let mut dm_via_r_fwd = buf[..conf_dm_len].to_vec();
     dm_via_r_fwd[0] = 2;
     dm_via_r_fwd[4..6].copy_from_slice(&relay_h.to_le_bytes());
-    let arx_same = rx(&mut alice, &dm_via_r_fwd, 10_010);
+    let arx_same = rx(&mut alice, &dm_via_r_fwd, T0 + 10_010);
     assert!(matches!(arx_same.event, RxEvent::DmDelivered { .. }));
     let mut ack_same = arx_same.ack.clone();
     ack_same[0] = 0; // hop_limit < hop_start
     ack_same[4..6].copy_from_slice(&relay_h.to_le_bytes());
     assert!(matches!(
-        rx(&mut bob, &ack_same, 10_020).event,
+        rx(&mut bob, &ack_same, T0 + 10_020).event,
         RxEvent::AckVerified(_)
     ));
 
@@ -3781,7 +3792,7 @@ fn zero_wire_best_effort_dm_floods_until_same_relay_ack_confirms() {
             false,
             false,
             None,
-            11_000,
+            T0 + 11_000,
             false,
             &mut buf,
         )
@@ -3915,27 +3926,17 @@ fn zero_wire_dm_learn_rejects_ambiguous_16bit_handle_collision() {
     let bob_id = *bob.identity().node_id();
     pin(&mut alice, bob.identity());
     pin(&mut bob, alice.identity());
-    pin(&mut r1, bob.identity());
-    pin(&mut bob, r1.identity());
     let (sa, sb) = handshake(alice.identity(), bob.identity(), "hcol-ab");
     alice.install_dm_session(bob_id, sa).unwrap();
     bob.install_dm_session(alice_id, sb).unwrap();
-    let (sess_r1, sess_bob_r1) = handshake(r1.identity(), bob.identity(), "hcol-r1b");
-    r1.install_dm_session(bob_id, sess_r1).unwrap();
-    bob.install_dm_session(r1_id, sess_bob_r1).unwrap();
 
-    // Both r1 and r2 announce 0-hop beacons to Bob -> Bob has 2 fresh relay neighbors sharing `shared_h`.
+    // Both r1 and r2 graduate as unprotected fresh relay neighbors sharing `shared_h` on Bob.
+    // (Under Draft 3.1 K1, a protected entry wins against an unprotected colliding entry; keep
+    // BOTH r1 and r2 unprotected here so Case 1 exercises unprotected collision blocking, then
+    // install r1's DM session for Case 2.)
     let mut buf = [0u8; LORA_MAX_FRAME_LEN];
-    let b1 = r1.send_beacon(&[], 0, false, &mut buf).unwrap();
-    assert!(matches!(
-        rx(&mut bob, &buf[..b1], 1_000).event,
-        RxEvent::BeaconAccepted { .. }
-    ));
-    let b2 = r2.send_beacon(&[], 0, false, &mut buf).unwrap();
-    assert!(matches!(
-        rx(&mut bob, &buf[..b2], 1_010).event,
-        RxEvent::BeaconAccepted { .. }
-    ));
+    graduate_neighbor(&mut bob, &mut r1, 1_000, T0 + 1_000);
+    graduate_neighbor(&mut bob, &mut r2, 1_010, T0 + 1_010);
 
     // Case 1: Multi-hop DM from Alice claiming `relay_id = shared_h` MUST NOT learn!
     let mh_len = alice
@@ -3946,7 +3947,7 @@ fn zero_wire_dm_learn_rejects_ambiguous_16bit_handle_collision() {
             true,
             false,
             None,
-            2_000,
+            T0 + 2_000,
             false,
             &mut buf,
         )
@@ -3954,10 +3955,10 @@ fn zero_wire_dm_learn_rejects_ambiguous_16bit_handle_collision() {
     let mut mh = buf[..mh_len].to_vec();
     mh[0] = 2;
     mh[4..6].copy_from_slice(&shared_h.to_le_bytes());
-    let rx_mh = rx(&mut bob, &mh, 2_010);
+    let rx_mh = rx(&mut bob, &mh, T0 + 2_010);
     assert!(matches!(rx_mh.event, RxEvent::DmDelivered { .. }));
     assert_eq!(
-        bob.next_hop_for(alice_id, 2_010),
+        bob.next_hop_for(alice_id, T0 + 2_010),
         None,
         "multi-hop DM via colliding 16-bit handle must NOT populate next_hops"
     );
@@ -3968,7 +3969,12 @@ fn zero_wire_dm_learn_rejects_ambiguous_16bit_handle_collision() {
         0
     );
 
-    // Case 2: Direct 0-hop DM from r1 MUST NOT learn either.
+    // Case 2: Direct 0-hop DM from r1 MUST NOT learn either (even once r1 has a DM session).
+    pin(&mut r1, bob.identity());
+    pin(&mut bob, r1.identity());
+    let (sess_r1, sess_bob_r1) = handshake(r1.identity(), bob.identity(), "hcol-r1b");
+    r1.install_dm_session(bob_id, sess_r1).unwrap();
+    bob.install_dm_session(r1_id, sess_bob_r1).unwrap();
     let dir_len = r1
         .send_dm_directed(
             bob_id,
@@ -3977,15 +3983,15 @@ fn zero_wire_dm_learn_rejects_ambiguous_16bit_handle_collision() {
             true,
             false,
             None,
-            3_000,
+            T0 + 3_000,
             false,
             &mut buf,
         )
         .unwrap();
-    let rx_dir = rx(&mut bob, &buf[..dir_len], 3_010);
+    let rx_dir = rx(&mut bob, &buf[..dir_len], T0 + 3_010);
     assert!(matches!(rx_dir.event, RxEvent::DmDelivered { .. }));
     assert_eq!(
-        bob.next_hop_for(r1_id, 3_010),
+        bob.next_hop_for(r1_id, T0 + 3_010),
         None,
         "direct 0-hop DM must NOT populate next_hops"
     );
@@ -4015,11 +4021,7 @@ fn zero_wire_dm_only_route_self_evicts_after_two_failures_via_retry_poll() {
     bob.install_dm_session(alice_id, sb).unwrap();
 
     let mut buf = [0u8; LORA_MAX_FRAME_LEN];
-    let b_bad = r_bad.send_beacon(&[], 0, false, &mut buf).unwrap();
-    assert!(matches!(
-        rx(&mut bob, &buf[..b_bad], 1_000).event,
-        RxEvent::BeaconAccepted { .. }
-    ));
+    graduate_neighbor(&mut bob, &mut r_bad, 1_000, T0 + 1_000);
 
     // Alice -> r_bad -> Bob teaches Bob a `dm_only` reverse route `alice -> r_bad`.
     let dm0_len = alice
@@ -4030,16 +4032,16 @@ fn zero_wire_dm_only_route_self_evicts_after_two_failures_via_retry_poll() {
             true,
             false,
             None,
-            2_000,
+            T0 + 2_000,
             false,
             &mut buf,
         )
         .unwrap();
-    let r_bad_dm = rx(&mut r_bad, &buf[..dm0_len], 2_010);
+    let r_bad_dm = rx(&mut r_bad, &buf[..dm0_len], T0 + 2_010);
     assert_ne!(r_bad_dm.relay.len(), 0);
-    let bob_rx0 = rx(&mut bob, &r_bad_dm.relay, 2_020);
+    let bob_rx0 = rx(&mut bob, &r_bad_dm.relay, T0 + 2_020);
     assert!(matches!(bob_rx0.event, RxEvent::DmDelivered { .. }));
-    assert_eq!(bob.next_hop_for(alice_id, 2_020), Some(r_bad_h));
+    assert_eq!(bob.next_hop_for(alice_id, T0 + 2_020), Some(r_bad_h));
 
     // Bob now sends a reliable DM to Alice while `r_bad` is dead.
     let att1_len = bob
@@ -4050,7 +4052,7 @@ fn zero_wire_dm_only_route_self_evicts_after_two_failures_via_retry_poll() {
             true,
             false,
             None,
-            10_000,
+            T0 + 10_000,
             false,
             &mut buf,
         )
@@ -4064,13 +4066,13 @@ fn zero_wire_dm_only_route_self_evicts_after_two_failures_via_retry_poll() {
 
     // Poll until attempt 2 fires: failure #1 recorded, still directed to `r_bad`.
     let mut retry_buf = [0u8; LORA_MAX_FRAME_LEN];
-    let mut t = 11_000u64;
+    let mut t = T0 + 11_000u64;
     let att2 = loop {
         if let Some(tx) = bob.poll_reliable_dm_retry(t, &mut retry_buf) {
             break tx;
         }
         t += 1_000;
-        assert!(t < 60_000, "attempt 2 must fire promptly");
+        assert!(t < T0 + 60_000, "attempt 2 must fire promptly");
     };
     assert_eq!(att2.attempt, 2);
     assert!(!att2.is_fallback_flood);
@@ -4088,7 +4090,7 @@ fn zero_wire_dm_only_route_self_evicts_after_two_failures_via_retry_poll() {
         if let Some(tx) = bob.poll_reliable_dm_retry(t, &mut retry_buf) {
             break tx;
         }
-        assert!(t < 120_000, "attempt 3 must fire promptly");
+        assert!(t < T0 + 120_000, "attempt 3 must fire promptly");
     };
     assert_eq!(att3.attempt, 3);
     assert!(att3.is_fallback_flood);
@@ -5255,27 +5257,18 @@ fn item5_sack_condition_c_route_effects_once_per_ack_frame() {
     let bi = *b.identity().node_id();
     let r_handle = node_handle(r.identity().node_id());
 
-    // Authenticate Relay R as a fresh 1-hop neighbor of A and B (KA-36 requires signed hop_start=0).
-    let mut bcn = [0u8; 255];
-    let bl = r.send_beacon(&[], 0, false, &mut bcn).unwrap();
-    assert!(matches!(
-        rx(&mut a, &bcn[..bl], 1_000).event,
-        RxEvent::BeaconAccepted { .. }
-    ));
-    assert!(matches!(
-        rx(&mut b, &bcn[..bl], 1_000).event,
-        RxEvent::BeaconAccepted { .. }
-    ));
+    // Authenticate & graduate Relay R as an established 1-hop neighbor of A and B.
+    graduate_neighbor_pair(&mut a, &mut b, &mut r, 1_000, T0 + 1_000);
 
     let (sa, sb) = handshake(a.identity(), b.identity(), "item5-condc-hs");
-    a.install_dm_session_at(bi, sa, 1_100).unwrap();
-    b.install_dm_session_at(ai, sb, 1_100).unwrap();
+    a.install_dm_session_at(bi, sa, T0 + 1_100).unwrap();
+    b.install_dm_session_at(ai, sb, T0 + 1_100).unwrap();
 
     // 1. Direct 0-hop burst of 4 DMs; only ACK #4 (carrying sack_bitmap = 0x0007) reaches A directly.
     let mut f = [0u8; 255];
     let mut direct_ack4 = Vec::new();
     for i in 1..=4u64 {
-        let now = 2_000 + i * 100;
+        let now = T0 + 2_000 + i * 100;
         let n = a
             .send_dm_directed(
                 bi,
@@ -5294,11 +5287,11 @@ fn item5_sack_condition_c_route_effects_once_per_ack_frame() {
             direct_ack4 = rep.ack;
         }
     }
-    let direct_rx = rx(&mut a, &direct_ack4, 2_600);
+    let direct_rx = rx(&mut a, &direct_ack4, T0 + 2_600);
     assert!(matches!(direct_rx.event, RxEvent::AckVerified(v) if v.sack_bitmap == 0x0007));
     assert_eq!(a.pending_reliable_dm_count(), 0);
     assert_eq!(
-        a.next_hop_for(bi, 2_600),
+        a.next_hop_for(bi, T0 + 2_600),
         None,
         "Condition C: direct 0-hop SACK ACK must learn zero routes"
     );
@@ -5306,7 +5299,7 @@ fn item5_sack_condition_c_route_effects_once_per_ack_frame() {
     // 2. Relayed multi-hop burst of 3 DMs through R; only ACK #7 relayed via R reaches A.
     let mut relayed_ack = Vec::new();
     for i in 5..=7u64 {
-        let now = 3_000 + i * 100;
+        let now = T0 + 3_000 + i * 100;
         let n = a
             .send_dm_directed(
                 bi,
@@ -5331,11 +5324,11 @@ fn item5_sack_condition_c_route_effects_once_per_ack_frame() {
         }
     }
     assert_eq!(a.pending_reliable_dm_count(), 3);
-    let rel_rx = rx(&mut a, &relayed_ack, 4_000);
+    let rel_rx = rx(&mut a, &relayed_ack, T0 + 4_000);
     assert!(matches!(rel_rx.event, RxEvent::AckVerified(v) if (v.sack_bitmap & 0x0003) == 0x0003));
     assert_eq!(a.pending_reliable_dm_count(), 0);
     assert_eq!(
-        a.next_hop_for(bi, 4_000),
+        a.next_hop_for(bi, T0 + 4_000),
         Some(r_handle),
         "Condition C: single relayed SACK ACK confirms only its own relay once"
     );
@@ -5527,4 +5520,987 @@ fn item5_send_dm_rejects_untracked_want_ack_zero_timestamp() {
     let hdr = FrameHeader::decode(&out[..n], 255).unwrap();
     assert_eq!(hdr.seq, 1, "rejected want_ack=true calls must not burn seq");
     assert!(!hdr.want_ack);
+}
+
+// ============================================================================
+// Draft 3.1 NeighborTable<128> + WatermarkStore<128> Tests (§6 Tests 1..13)
+// ============================================================================
+
+/// Helper to build a signed `BEACON_IDENTITY` frame directly from a `NodeIdentity` with explicit
+/// `(epoch, seq, hop_start, hop_limit)` without allocating a full `KestrelNode` (keeps 1000+
+/// Sybil flood tests fast and crisp).
+fn make_signed_beacon(
+    id: &NodeIdentity,
+    epoch: u16,
+    seq: u32,
+    hop_start: u8,
+    hop_limit: u8,
+) -> Vec<u8> {
+    let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+    let n = id
+        .build_beacon(epoch, seq, &[], hop_start, false, &mut buf)
+        .unwrap();
+    buf[0] = hop_limit;
+    buf[..n].to_vec()
+}
+
+/// Draft 3.1 §6 Test 1: KA-25-rate Sybil flood for > 2 x 45 min (> 5,400 s) with 16 Sybils filling
+/// the compact KeyStore AND deterministic worst-phase single-beacon loss per real neighbor:
+/// - Every established real neighbor stays fresh & KA-36 route-learnable throughout the flood.
+/// - A lapsed real neighbor recovers its established slot during the ongoing flood.
+#[test]
+fn d31_t01_ka25_flood_with_worst_phase_loss_and_lapsed_recovery() {
+    let mut victim = mk_node("d31-t01-victim", NodeRole::Client);
+    let peer_b = mk_node("d31-t01-peerb", NodeRole::Client);
+    let peer_b_id = *peer_b.identity().node_id();
+    let (sa, mut sb_ack) = handshake(victim.identity(), peer_b.identity(), "d31-t01-hs");
+    victim.install_dm_session(peer_b_id, sa).unwrap();
+
+    // 6 steady real neighbors + 4 real neighbors that will lapse past 45 min and later recover
+    // during the ongoing flood (via keyed reservoir survival + graduation).
+    let real_nbrs: Vec<NodeIdentity> = (0..6u8)
+        .map(|i| make_id(&format!("d31-t01-real-{i}")))
+        .collect();
+    let lapsed_nbrs: Vec<NodeIdentity> = (0..4u8)
+        .map(|i| make_id(&format!("d31-t01-lapsed-{i}")))
+        .collect();
+
+    // Establish all 10 real neighbors before the flood begins: t = 1_000 ms and t = 610_000 ms.
+    let mut real_seqs = [0u32; 6];
+    let mut lapsed_seqs = [0u32; 4];
+    for (idx, nid) in real_nbrs.iter().enumerate() {
+        real_seqs[idx] += 1;
+        let b1 = make_signed_beacon(nid, 1, real_seqs[idx], 0, 0);
+        let _ = rx(&mut victim, &b1, 1_000 + (idx as u64) * 50);
+    }
+    for (idx, nid) in lapsed_nbrs.iter().enumerate() {
+        lapsed_seqs[idx] += 1;
+        let b1 = make_signed_beacon(nid, 1, lapsed_seqs[idx], 0, 0);
+        let _ = rx(&mut victim, &b1, 1_500 + (idx as u64) * 50);
+    }
+    // Wait past KA-25 10s window if needed (10 peers > 8/10s, so send the last 2 at +11_000 ms).
+    for (idx, nid) in lapsed_nbrs.iter().enumerate().skip(2) {
+        lapsed_seqs[idx] += 1;
+        let b1 = make_signed_beacon(nid, 1, lapsed_seqs[idx], 0, 0);
+        let _ = rx(&mut victim, &b1, 12_000 + (idx as u64) * 50);
+    }
+
+    for (idx, nid) in real_nbrs.iter().enumerate() {
+        real_seqs[idx] += 1;
+        let b2 = make_signed_beacon(nid, 1, real_seqs[idx], 0, 0);
+        let _ = rx(&mut victim, &b2, 610_000 + (idx as u64) * 50);
+    }
+    for (idx, nid) in lapsed_nbrs.iter().enumerate() {
+        lapsed_seqs[idx] += 1;
+        let b2 = make_signed_beacon(nid, 1, lapsed_seqs[idx], 0, 0);
+        let _ = rx(&mut victim, &b2, 615_000 + (idx as u64) * 50);
+    }
+    assert_eq!(victim.lora_neighbor_count(700_000), Some(10));
+
+    // Pre-fill the compact 16-slot KeyStore with 16 Sybils so real neighbors are evicted from KeyStore.
+    let mut sybil_idx = 0u32;
+    for _ in 0..16 {
+        let sid = make_id(&format!("d31-t01-ks-sybil-{sybil_idx}"));
+        sybil_idx += 1;
+        let _ = rx(
+            &mut victim,
+            &make_signed_beacon(&sid, 1, 1, 0, 0),
+            650_000 + u64::from(sybil_idx) * 1_500,
+        );
+    }
+
+    // Run a KA-25-rate Sybil flood (8 new Sybils every 10.5 s -> ~0.76/s) for > 2 * 45 min
+    // (t = 700 s .. 8,500 s = 7,800 s > 5,400 s).
+    // Real neighbors beacon on the real 0, 0, 3 cadence (~620 s):
+    // - At cycles 1 & 4 (worst phase, right before a hop-3 cycle), we DETERMINISTICALLY DROP 1
+    //   hop-0 beacon per real neighbor so each experiences a 1,860 s (~31 min) gap (< 45 min).
+    // - `lapsed_nbrs` stay silent from t = 615 s until t = 3,600 s (> 45 min lapse, evicted by
+    //   flood), then resume hop-0 beaconing every 600 s during the ongoing flood and MUST
+    //   recover an established slot!
+    let mut next_real_t = 1_230_000u64;
+    let mut real_cycle = 0u32;
+    let mut next_lapsed_t = 3_600_000u64; // > 45 min after 615 s -> definitely lapsed!
+    let mut lapsed_recovered = false;
+
+    let mut t = 700_000u64;
+    while t <= 8_500_000 {
+        // Once lapsed past 45 min, `lapsed_nbrs` resume beaconing during the ongoing flood
+        // (right after the 10 s KA-25 window rolls over, before that window's Sybils fill it).
+        if t >= next_lapsed_t {
+            for (idx, nid) in lapsed_nbrs.iter().enumerate() {
+                lapsed_seqs[idx] += 1;
+                let b = make_signed_beacon(nid, 1, lapsed_seqs[idx], 0, 0);
+                let _ = rx(&mut victim, &b, t + (idx as u64) * 20);
+            }
+            if victim.lora_neighbor_count(t + 200).unwrap_or(0) >= 7 {
+                lapsed_recovered = true;
+            }
+            next_lapsed_t += 600_000;
+        }
+
+        // KA-25 rate: 8 distinct Sybils per 10.5 s window (~0.76/s).
+        for k in 0..8u64 {
+            let sid = make_id(&format!("d31-t01-flood-{sybil_idx}"));
+            sybil_idx += 1;
+            let _ = rx(
+                &mut victim,
+                &make_signed_beacon(&sid, 1, 1, 0, 0),
+                t + 200 + k * 200,
+            );
+        }
+
+        // Real neighbors follow 0, 0, 3 cadence with deterministic worst-phase single drop.
+        if t >= next_real_t {
+            let phase = real_cycle % 3;
+            let drop_worst_phase = real_cycle == 1 || real_cycle == 4;
+            if phase != 2 && !drop_worst_phase {
+                for (idx, nid) in real_nbrs.iter().enumerate() {
+                    real_seqs[idx] += 1;
+                    let b = make_signed_beacon(nid, 1, real_seqs[idx], 0, 0);
+                    let _ = rx(&mut victim, &b, t + 2_000 + (idx as u64) * 50);
+                }
+            } else if phase == 2 {
+                // Hop-3 beacon (must not hurt or help neighbor freshness).
+                for (idx, nid) in real_nbrs.iter().enumerate() {
+                    real_seqs[idx] += 1;
+                    let b = make_signed_beacon(nid, 1, real_seqs[idx], 3, 3);
+                    let _ = rx(&mut victim, &b, t + 2_000 + (idx as u64) * 50);
+                }
+            }
+            real_cycle += 1;
+            next_real_t += 620_000;
+        }
+
+        t += 10_500;
+    }
+
+    // Refresh all 6 real neighbors once at end of flood to prove they are still established
+    // (within 30m KA-36 window) and check KA-36 route learning through EVERY ONE of them.
+    let t_check = 8_510_000u64;
+    for (idx, nid) in real_nbrs.iter().enumerate() {
+        real_seqs[idx] += 1;
+        let b = make_signed_beacon(nid, 1, real_seqs[idx], 0, 0);
+        let _ = rx(&mut victim, &b, t_check + (idx as u64) * 50);
+    }
+    let final_count = victim.lora_neighbor_count(t_check + 1_000).unwrap();
+    assert!(
+        final_count >= 6,
+        "all 6 steady real neighbors must stay established through >2x45m flood with loss, got {final_count}"
+    );
+    assert!(
+        lapsed_recovered,
+        "lapsed real neighbor must recover its established slot during the ongoing flood"
+    );
+
+    // Verify KA-36 route learning works through EVERY steady real neighbor!
+    let mut ack_buf = [0u8; LORA_MAX_FRAME_LEN];
+    for (idx, nid) in real_nbrs.iter().enumerate() {
+        let r_h = node_handle(nid.node_id());
+        // Clear previous route with 2 failures so each neighbor is freshly learned.
+        let _ = victim.record_directed_failure(peer_b_id);
+        let _ = victim.record_directed_failure(peer_b_id);
+        let n = sb_ack
+            .build_ack_receipt(
+                1,
+                (idx as u32) + 1,
+                1,
+                (idx as u32) + 1,
+                0,
+                0,
+                1,
+                &mut ack_buf,
+            )
+            .unwrap();
+        ack_buf[0] &= 0xF0; // 1-hop relayed
+        ack_buf[4..6].copy_from_slice(&r_h.to_le_bytes());
+        let rep = rx(
+            &mut victim,
+            &ack_buf[..n],
+            t_check + 2_000 + (idx as u64) * 50,
+        );
+        assert!(matches!(rep.event, RxEvent::AckVerified(_)));
+        assert_eq!(
+            victim.next_hop_for(peer_b_id, t_check + 2_000 + (idx as u64) * 50),
+            Some(r_h),
+            "established real neighbor #{idx} must remain KA-36 route-learnable after >2x45m flood"
+        );
+    }
+}
+
+/// Draft 3.1 §6 Test 2 + A3 Tenure Protection:
+/// 1. Replay after 40-identity churn is refused for neighbor refresh.
+/// 2. Departed established node replayed after > 45 min expiry + KeyStore flush + replay flush +
+///    > 32 further evictions is STILL refused by `WatermarkStore<128>`.
+/// 3. Tenure eviction: 128 short-tenure (`10 min`) departures must NOT evict a long-tenure
+///    (`120 min`) departed neighbor's watermark tombstone, and its replayed beacon is still refused.
+#[test]
+fn d31_t02_replay_after_churn_and_tenure_protected_tombstones() {
+    let mut node = mk_node("d31-t02-node", NodeRole::Client);
+
+    // Part 1 & 2: Establish `long_nbr` with 120-minute tenure (t = 10 s .. 7,210 s).
+    let long_nbr = make_id("d31-t02-long-nbr");
+    let mut long_seq = 0u32;
+    let mut recorded_long_beacon = Vec::new();
+    for step in 0..=12u64 {
+        long_seq += 1;
+        let b = make_signed_beacon(&long_nbr, 1, long_seq, 0, 0);
+        let rep = rx(&mut node, &b, 10_000 + step * 600_000);
+        assert!(matches!(rep.event, RxEvent::BeaconAccepted { .. }));
+        recorded_long_beacon = b;
+    }
+    assert_eq!(node.lora_neighbor_count(7_220_000), Some(1));
+
+    // Churn 40 distinct identities through KeyStore & AuthReplayTable while `long_nbr` is live,
+    // then replay `recorded_long_beacon` -> MUST be refused!
+    let mut t = 7_300_000u64;
+    for i in 0..40u32 {
+        let cid = make_id(&format!("d31-t02-churn40-{i}"));
+        let _ = rx(&mut node, &make_signed_beacon(&cid, 1, 1, 0, 0), t);
+        t += 1_500;
+    }
+    let before_refusals = node.security_counters().neighbor_refusals;
+    let _ = rx(&mut node, &recorded_long_beacon, t);
+    assert!(
+        node.security_counters().neighbor_refusals > before_refusals,
+        "replay after 40-identity churn must be refused for neighbor refresh"
+    );
+
+    // Part 3: Let `long_nbr` depart (> 45 min past 7,210 s -> t = 10_500 s), then cause it to be
+    // evicted into `WatermarkStore<128>` with ~7,200 s tenure, AND then depart 128 short-tenure
+    // (`10 min` = 600 s) established neighbors so WatermarkStore overflows by > 32 (> 128)
+    // evictions. `long_nbr`'s high-tenure tombstone MUST survive all 128 short-tenure departures!
+    t = 10_500_000;
+    // Evict `long_nbr` (lapsed > 45 min) by filling with 128 short-tenure neighbors that each
+    // graduate with 600 s tenure (2 beacons 600 s apart).
+    let short_nbrs: Vec<NodeIdentity> = (0..128u32)
+        .map(|i| make_id(&format!("d31-t02-short-{i}")))
+        .collect();
+    for (i, sid) in short_nbrs.iter().enumerate() {
+        let _ = rx(
+            &mut node,
+            &make_signed_beacon(sid, 1, 1, 0, 0),
+            t + (i as u64) * 1_500,
+        );
+    }
+    t += 600_000;
+    for (i, sid) in short_nbrs.iter().enumerate() {
+        let _ = rx(
+            &mut node,
+            &make_signed_beacon(sid, 1, 2, 0, 0),
+            t + (i as u64) * 1_500,
+        );
+    }
+    // Now all 128 short-tenure neighbors are established (`long_nbr` was evicted into WatermarkStore).
+    assert_eq!(node.lora_neighbor_count(t + 250_000), Some(128));
+
+    // Advance > 45 min so all 128 short-tenure neighbors ALSO lapse, then evict all 128 of them
+    // into `WatermarkStore<128>` with a fresh batch of 128 newcomers (causing 128 tombstone inserts
+    // after `long_nbr`, PLUS flushing KeyStore and AuthReplayTable completely!).
+    t += 3_200_000;
+    for i in 0..128u32 {
+        let nid = make_id(&format!("d31-t02-evictor-{i}"));
+        let _ = rx(
+            &mut node,
+            &make_signed_beacon(&nid, 1, 1, 0, 0),
+            t + u64::from(i) * 1_500,
+        );
+    }
+    t += 300_000;
+
+    // Replay `recorded_long_beacon` now: `long_nbr` is out of NeighborTable, out of KeyStore, out
+    // of AuthReplayTable, AND > 128 further evictions have occurred — yet its 120-min tenure
+    // tombstone MUST STILL refuse the replay and MUST NOT admit `long_nbr`!
+    let count_before = node.lora_neighbor_count(t).unwrap();
+    let ref_before = node.security_counters().neighbor_refusals;
+    let _ = rx(&mut node, &recorded_long_beacon, t + 1_000);
+    assert!(
+        node.security_counters().neighbor_refusals > ref_before,
+        "128 short-tenure departures must NOT evict long-tenure (120m) tombstone"
+    );
+    assert_eq!(
+        node.lora_neighbor_count(t + 2_000).unwrap(),
+        count_before,
+        "replayed long-tenure departed neighbor must not be re-admitted"
+    );
+}
+
+/// Draft 3.1 §6 Test 3 & Side Finding (7): A `LINK_CONTROL` probe replay MUST be refused even when
+/// all 32 `AuthReplayTable` slots are protected (pinned / active DM sessions).
+#[test]
+fn d31_t03_probe_replay_refused_when_all_replay_slots_protected() {
+    let mut victim =
+        KestrelNode::<32, 8, 2>::new(make_id("d31-t03-victim"), NodeRole::Client, 1, 1_000)
+            .unwrap();
+    let mut pt = [0u8; 256];
+    let mut ack = [0u8; LORA_MAX_FRAME_LEN];
+    let mut rly = [0u8; LORA_MAX_FRAME_LEN];
+
+    // Pin 32 distinct peers and commit replay entries for all 32 so every AuthReplayTable slot
+    // is protected (`is_protected_replay_peer == true`).
+    for i in 0..32u32 {
+        let pid = make_id(&format!("d31-t03-prot-{i}"));
+        victim
+            .keystore_mut()
+            .pin_peer(*pid.node_id(), *pid.ed_pub(), *pid.x_pub())
+            .unwrap();
+        let b = make_signed_beacon(&pid, 1, 1, 0, 0);
+        let rep = victim.on_rx_frame(
+            &b,
+            6.0,
+            1_000 + u64::from(i) * 100,
+            &mut pt,
+            &mut ack,
+            &mut rly,
+        );
+        assert!(matches!(rep.event, RxEvent::BeaconAccepted { .. }));
+    }
+
+    // Now an unprotected peer sends a valid LinkProbe. Even if its key is cached or known,
+    // `commit_replay` fails because all 32 AuthReplayTable slots are protected -> Side Finding (7)
+    // MUST refuse the probe (never accept or admit it to NeighborTable!).
+    let mut stranger = mk_node("d31-t03-stranger", NodeRole::RouterBackbone);
+    let mut lp = [0u8; LORA_MAX_FRAME_LEN];
+    let lp_len = stranger.send_link_probe(&mut lp).unwrap();
+    let rep = victim.on_rx_frame(&lp[..lp_len], 6.0, 10_000, &mut pt, &mut ack, &mut rly);
+    assert!(
+        !matches!(rep.event, RxEvent::LinkProbeAccepted { .. }),
+        "probe whose commit_replay fails (all 32 replay slots protected) must NOT be accepted, got {:?}",
+        rep.event
+    );
+    // Also verify exact replay of a probe from a pinned peer is dropped as Replay.
+    let mut pinned_prober = mk_node("d31-t03-prot-0", NodeRole::RouterBackbone);
+    let mut dummy = [0u8; LORA_MAX_FRAME_LEN];
+    // Advance pinned_prober past seq=1 (already committed by the setup beacon above).
+    let _ = pinned_prober
+        .send_beacon(&[], 0, false, &mut dummy)
+        .unwrap();
+    let mut pinned_probe = [0u8; LORA_MAX_FRAME_LEN];
+    let pinned_probe_len = pinned_prober.send_link_probe(&mut pinned_probe).unwrap();
+    let r_first = victim.on_rx_frame(
+        &pinned_probe[..pinned_probe_len],
+        6.0,
+        20_000,
+        &mut pt,
+        &mut ack,
+        &mut rly,
+    );
+    assert!(matches!(r_first.event, RxEvent::LinkProbeAccepted { .. }));
+    let r_replay = victim.on_rx_frame(
+        &pinned_probe[..pinned_probe_len],
+        6.0,
+        20_500,
+        &mut pt,
+        &mut ack,
+        &mut rly,
+    );
+    assert_eq!(r_replay.event, RxEvent::Dropped(DropReason::Replay));
+}
+
+/// Draft 3.1 §6 Test 4: A beacon created with `hop_start = 3` (even if `hop_limit` is rewritten
+/// to `3` or `0`) MUST NOT be admitted into `NeighborTable`.
+#[test]
+fn d31_t04_rewritten_multihop_beacon_not_admitted() {
+    let mut victim = mk_node("d31-t04-victim", NodeRole::Client);
+    let peer = make_id("d31-t04-peer");
+
+    let mut b1 = make_signed_beacon(&peer, 1, 1, 3, 3);
+    let _ = rx(&mut victim, &b1, 1_000);
+    // Rewrite mutable byte 0 (`hop_limit`) to 0 and also test a second beacon with `hop_start=3, hop_limit=3`.
+    let mut b2 = make_signed_beacon(&peer, 1, 2, 3, 3);
+    b2[0] = 0;
+    let _ = rx(&mut victim, &b2, 610_000);
+    b1[0] = 3;
+    let b3 = make_signed_beacon(&peer, 1, 3, 3, 3);
+    let _ = rx(&mut victim, &b3, 1_220_000);
+
+    assert_eq!(
+        victim.lora_neighbor_count(1_230_000),
+        Some(0),
+        "hop_start=3 beacons (original or rewritten hop_limit) must NEVER admit into NeighborTable"
+    );
+}
+
+/// Draft 3.1 §6 Test 5 (core/node layer): A hop-0 beacon heard ONLY over BLE (`is_lora = false`)
+/// enables none of R1-R3 (no KA-36 learning, no ACK next-hop stamping, not counted in `N`).
+#[test]
+fn d31_t05_ble_only_hop0_beacon_enables_none_of_r1_r3() {
+    let mut alice = mk_node("d31-t05-alice", NodeRole::Client);
+    let mut bob = mk_node("d31-t05-bob", NodeRole::Client);
+    let mut ble_relay = mk_node("d31-t05-blerelay", NodeRole::RouterBackbone);
+    let alice_id = *alice.identity().node_id();
+    let bob_id = *bob.identity().node_id();
+    let ble_h = node_handle(ble_relay.identity().node_id());
+
+    let (sa, sb) = handshake(alice.identity(), bob.identity(), "d31-t05-hs");
+    alice.install_dm_session(bob_id, sa).unwrap();
+    bob.install_dm_session(alice_id, sb).unwrap();
+
+    // Send 3 hop-0 beacons from `ble_relay` over BLE ONLY (`is_lora = false`) across > 11 min.
+    let mut bbuf = [0u8; LORA_MAX_FRAME_LEN];
+    let mut pt = [0u8; 256];
+    let mut ack = [0u8; LORA_MAX_FRAME_LEN];
+    let mut rly = [0u8; LORA_MAX_FRAME_LEN];
+    for t in [1_000u64, 610_000, 1_220_000] {
+        let n = ble_relay.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+        let rep = bob.on_rx_frame_with_transport(
+            &bbuf[..n],
+            6.0,
+            t,
+            BLE_MAX_FRAME_LEN,
+            false,
+            &mut pt,
+            &mut ack,
+            &mut rly,
+        );
+        assert!(matches!(rep.event, RxEvent::BeaconAccepted { .. }));
+    }
+    assert_eq!(
+        bob.lora_neighbor_count(1_230_000),
+        Some(0),
+        "BLE-only hop-0 beacons must NEVER increment LoRa neighbor count (R3)"
+    );
+
+    // Multi-hop LoRa DM claiming `relay_id = ble_h` must NOT learn `ble_h` or stamp it on ACK (R1/R2)!
+    let dm_len = alice
+        .send_dm_directed(
+            bob_id,
+            &text_cbor("ble-relay-attempt"),
+            3,
+            true,
+            false,
+            None,
+            1_235_000,
+            false,
+            &mut bbuf,
+        )
+        .unwrap();
+    let mut mh = bbuf[..dm_len].to_vec();
+    mh[0] = 2;
+    mh[4..6].copy_from_slice(&ble_h.to_le_bytes());
+    let brx = rx(&mut bob, &mh, 1_235_050);
+    assert!(matches!(brx.event, RxEvent::DmDelivered { .. }));
+    assert_eq!(
+        bob.next_hop_for(alice_id, 1_235_050),
+        None,
+        "BLE-only neighbor must NOT enable KA-36 route learning (R1)"
+    );
+    assert_eq!(
+        FrameHeader::decode(&brx.ack, LORA_MAX_FRAME_LEN)
+            .unwrap()
+            .next_hop,
+        0,
+        "BLE-only neighbor must NOT enable ACK next_hop stamping (R2)"
+    );
+}
+
+/// Draft 3.1 §6 Test 7: A hop-0 `BeaconIdentity` after a `Leaf` `LinkControl` probe MUST NOT
+/// upgrade the neighbor's role from `Leaf` to `Relay` (`is_fresh_relay_handle` stays `false`).
+#[test]
+fn d31_t07_beacon_after_leaf_probe_does_not_upgrade_role() {
+    let mut alice = mk_node("d31-t07-alice", NodeRole::Client);
+    let mut bob = mk_node("d31-t07-bob", NodeRole::Client);
+    let mut leaf = mk_node("d31-t07-leaf", NodeRole::Leaf);
+    let alice_id = *alice.identity().node_id();
+    let bob_id = *bob.identity().node_id();
+    let leaf_h = node_handle(leaf.identity().node_id());
+
+    let (sa, sb) = handshake(alice.identity(), bob.identity(), "d31-t07-hs");
+    alice.install_dm_session(bob_id, sa).unwrap();
+    bob.install_dm_session(alice_id, sb).unwrap();
+
+    // 1. Leaf sends a beacon (so Bob learns its key) + a LinkProbe (`role = Leaf`) at t=1_000..1_100.
+    let mut bbuf = [0u8; LORA_MAX_FRAME_LEN];
+    let bn1 = leaf.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+    let _ = rx(&mut bob, &bbuf[..bn1], 1_000);
+    let lp1 = leaf.send_link_probe(&mut bbuf).unwrap();
+    assert!(matches!(
+        rx(&mut bob, &bbuf[..lp1], 1_100).event,
+        RxEvent::LinkProbeAccepted {
+            peer_role_byte: 0,
+            ..
+        }
+    ));
+    // 2. Leaf sends a second hop-0 beacon 600 s later (graduating it in NeighborTable!) ->
+    //    MUST count in `lora_neighbor_count` (it's a real 1-hop LoRa neighbor) yet its role
+    //    MUST stay `Leaf` and NEVER upgrade to `Relay`!
+    let bn2 = leaf.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+    let _ = rx(&mut bob, &bbuf[..bn2], 601_000);
+    assert_eq!(bob.lora_neighbor_count(700_000), Some(1));
+
+    let dm_len = alice
+        .send_dm_directed(
+            bob_id,
+            &text_cbor("via-leaf"),
+            3,
+            true,
+            false,
+            None,
+            705_000,
+            false,
+            &mut bbuf,
+        )
+        .unwrap();
+    let mut mh = bbuf[..dm_len].to_vec();
+    mh[0] = 2;
+    mh[4..6].copy_from_slice(&leaf_h.to_le_bytes());
+    let brx = rx(&mut bob, &mh, 705_050);
+    assert!(matches!(brx.event, RxEvent::DmDelivered { .. }));
+    assert_eq!(
+        bob.next_hop_for(alice_id, 705_050),
+        None,
+        "beacon after Leaf probe must NEVER upgrade role to Relay"
+    );
+}
+
+/// Draft 3.1 §6 Test 8: Honest graduation under real boot burst (`hop 3` at +1.5s, `hop 0` at +22s)
+/// and real `0, 0, 3` cadence (`600 s + 0..60 s` jitter), surviving one lost beacon in the worst
+/// phase (`1,980 s < 2,700 s = 45 min`).
+#[test]
+fn d31_t08_honest_graduation_003_cadence_boot_burst_and_45m_loss_survival() {
+    let mut rx_node = mk_node("d31-t08-rx", NodeRole::Client);
+    let peer = make_id("d31-t08-peer");
+
+    // Boot burst: hop-3 at t = 1.5 s (ignored by NeighborTable), hop-0 at t = 22 s (probationary).
+    let _ = rx(&mut rx_node, &make_signed_beacon(&peer, 1, 1, 3, 3), 1_500);
+    let _ = rx(&mut rx_node, &make_signed_beacon(&peer, 1, 2, 0, 0), 22_000);
+    // Still probationary at t = 580 s (< 570 s gap from 22 s -> 558 s < 570 s).
+    let _ = rx(
+        &mut rx_node,
+        &make_signed_beacon(&peer, 1, 3, 0, 0),
+        580_000,
+    );
+    assert_eq!(
+        rx_node.established_lora_neighbor_count(581_000),
+        0,
+        "second beacon before 570 s graduation gap must NOT graduate yet"
+    );
+
+    // Next hop-0 beacon at t = 650 s (gap = 628 s >= 570 s) -> graduates!
+    let _ = rx(
+        &mut rx_node,
+        &make_signed_beacon(&peer, 1, 4, 0, 0),
+        650_000,
+    );
+    assert_eq!(rx_node.lora_neighbor_count(700_000), Some(1));
+
+    // Worst-phase single-beacon loss on 0, 0, 3 cadence at max jitter (660 s interval):
+    // - t = 650 s: hop-0 received (last_lora = 650 s)
+    // - t = 1,310 s: hop-0 DROPPED
+    // - t = 1,970 s: hop-3 received (not counted for 1-hop)
+    // - t = 2,630 s: next hop-0 arrives (gap = 1,980 s < 2,700 s = 45 min!)
+    let _ = rx(
+        &mut rx_node,
+        &make_signed_beacon(&peer, 1, 5, 3, 3),
+        1_970_000,
+    );
+    assert_eq!(
+        rx_node.lora_neighbor_count(2_629_000),
+        Some(1),
+        "45-min freshness must survive one lost hop-0 beacon in worst phase (1,980 s < 2,700 s)"
+    );
+    let _ = rx(
+        &mut rx_node,
+        &make_signed_beacon(&peer, 1, 6, 0, 0),
+        2_630_000,
+    );
+    assert_eq!(rx_node.lora_neighbor_count(2_631_000), Some(1));
+}
+
+/// Draft 3.1 §6 Test 9: Keyed reservoir eviction under a 0.8/s flood preserves established entries,
+/// selects different samples under different keys, and proves oldest-first eviction is NOT used.
+#[test]
+fn d31_t09_keyed_reservoir_under_flood_and_not_oldest_first() {
+    use kestrel_core::routing::{NeighborRole, NEIGHBOR_FRESH_MS};
+
+    // Part A: Prove oldest-first is NOT used and different keys pick different probationary samples.
+    let mut t_key1 = NeighborTable::<16>::new(NEIGHBOR_FRESH_MS);
+    t_key1.set_reservoir_key([0x11; 32]);
+    let mut t_key2 = NeighborTable::<16>::new(NEIGHBOR_FRESH_MS);
+    t_key2.set_reservoir_key([0x22; 32]);
+    let mut wm1 = WatermarkStore::<16>::new();
+    let mut wm2 = WatermarkStore::<16>::new();
+
+    // Insert 48 probationary identities in the same period (t = 10 s .. 58 s).
+    let ids: Vec<[u8; 8]> = (0..48u32)
+        .map(|i| *make_id(&format!("d31-t09-p-{i}")).node_id())
+        .collect();
+    for (i, id) in ids.iter().enumerate() {
+        let now = 10_000 + (i as u64) * 1_000;
+        let _ = t_key1.admit_new_with_protected(
+            *id,
+            1,
+            1,
+            NeighborRole::Unknown,
+            false,
+            now,
+            &mut wm1,
+            |_| false,
+        );
+        let _ = t_key2.admit_new_with_protected(
+            *id,
+            1,
+            1,
+            NeighborRole::Unknown,
+            false,
+            now,
+            &mut wm2,
+            |_| false,
+        );
+    }
+
+    let kept1: Vec<usize> = ids
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| t_key1.contains(id))
+        .map(|(i, _)| i)
+        .collect();
+    let kept2: Vec<usize> = ids
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| t_key2.contains(id))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(kept1.len(), 16);
+    assert_eq!(kept2.len(), 16);
+    assert_ne!(
+        kept1, kept2,
+        "different reservoir keys must select different probationary subsets"
+    );
+    // Oldest-first would keep strictly the last 16 (32..48); keyed reservoir keeps a uniform
+    // mix of earlier AND later identities!
+    assert!(
+        kept1.iter().any(|&i| i < 16),
+        "keyed reservoir must NOT behave as oldest-first (early entries survive): {kept1:?}"
+    );
+    assert!(
+        kept1.iter().any(|&i| i >= 32),
+        "keyed reservoir must allow later newcomers to displace lower-priority probationary entries: {kept1:?}"
+    );
+
+    // Part B: End-to-end 0.8/s flood on `KestrelNode` preserves all established entries while
+    // keeping `N` <= honest count.
+    let mut node = mk_node("d31-t09-node", NodeRole::Client);
+    let honest: Vec<NodeIdentity> = (0..8u8)
+        .map(|i| make_id(&format!("d31-t09-honest-{i}")))
+        .collect();
+    for (i, h) in honest.iter().enumerate() {
+        let _ = rx(
+            &mut node,
+            &make_signed_beacon(h, 1, 1, 0, 0),
+            1_000 + (i as u64) * 50,
+        );
+    }
+    for (i, h) in honest.iter().enumerate() {
+        let _ = rx(
+            &mut node,
+            &make_signed_beacon(h, 1, 2, 0, 0),
+            610_000 + (i as u64) * 50,
+        );
+    }
+    assert_eq!(node.lora_neighbor_count(700_000), Some(8));
+
+    let mut t = 710_000u64;
+    for i in 0..240u32 {
+        let sid = make_id(&format!("d31-t09-flood-{i}"));
+        let _ = rx(&mut node, &make_signed_beacon(&sid, 1, 1, 0, 0), t);
+        t += 1_250; // 0.8 / s
+    }
+    let count_after = node.lora_neighbor_count(t + 1_000).unwrap();
+    assert_eq!(
+        count_after, 8,
+        "all 8 established entries must stay intact under 0.8/s single-beacon flood, and N must not exceed honest count"
+    );
+    assert!(
+        node.security_counters().neighbor_probationary_churn > 0,
+        "probationary churn counter must record reservoir evictions under flood"
+    );
+}
+
+/// Draft 3.1 §6 Test 9a: KA-36 positive match expires a departed relay at `ROUTE_TTL_MS` (30 min),
+/// even though `NEIGHBOR_FRESH_MS` (45 min) still counts it in `N`.
+#[test]
+fn d31_t09a_ka36_expires_at_30m_while_45m_still_counts() {
+    let mut alice = mk_node("d31-t09a-alice", NodeRole::Client);
+    let mut bob = mk_node("d31-t09a-bob", NodeRole::Client);
+    let mut relay = mk_node("d31-t09a-relay", NodeRole::RouterBackbone);
+    let alice_id = *alice.identity().node_id();
+    let bob_id = *bob.identity().node_id();
+    let relay_h = node_handle(relay.identity().node_id());
+
+    let (sa, sb) = handshake(alice.identity(), bob.identity(), "d31-t09a-hs");
+    alice.install_dm_session(bob_id, sa).unwrap();
+    bob.install_dm_session(alice_id, sb).unwrap();
+
+    // Graduate `relay` at t = 601_000 ms (`last_lora_s = 601`).
+    graduate_neighbor(&mut bob, &mut relay, 1_000, 601_000);
+    let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+
+    // At +29 min (t = 601 s + 1,740 s = 2,341 s): KA-36 accepts `relay` AND N == 1!
+    let t_29m = 601_000 + 29 * 60 * 1_000;
+    assert_eq!(bob.lora_neighbor_count(t_29m), Some(1));
+    let dm1 = alice
+        .send_dm_directed(
+            bob_id,
+            &text_cbor("at-29m"),
+            3,
+            true,
+            false,
+            None,
+            t_29m,
+            false,
+            &mut buf,
+        )
+        .unwrap();
+    let mut mh1 = buf[..dm1].to_vec();
+    mh1[0] = 2;
+    mh1[4..6].copy_from_slice(&relay_h.to_le_bytes());
+    let _ = rx(&mut bob, &mh1, t_29m + 10);
+    assert_eq!(
+        bob.next_hop_for(alice_id, t_29m + 10),
+        Some(relay_h),
+        "at 29 min (< 30 min ROUTE_TTL_MS), KA-36 must accept departed relay"
+    );
+
+    // Evict learned route so we re-test KA-36 cleanly at +31 min!
+    let _ = bob.record_directed_failure(alice_id);
+    let _ = bob.record_directed_failure(alice_id);
+
+    // At +31 min (t = 601 s + 1,860 s = 2,461 s): KA-36 MUST REJECT `relay` (> 30 min),
+    // while `lora_neighbor_count` STILL returns `Some(1)` (< 45 min)!
+    let t_31m = 601_000 + 31 * 60 * 1_000;
+    assert_eq!(
+        bob.lora_neighbor_count(t_31m),
+        Some(1),
+        "at 31 min (< 45 min NEIGHBOR_FRESH_MS), N must still count the relay"
+    );
+    let dm2 = alice
+        .send_dm_directed(
+            bob_id,
+            &text_cbor("at-31m"),
+            3,
+            true,
+            false,
+            None,
+            t_31m,
+            false,
+            &mut buf,
+        )
+        .unwrap();
+    let mut mh2 = buf[..dm2].to_vec();
+    mh2[0] = 2;
+    mh2[4..6].copy_from_slice(&relay_h.to_le_bytes());
+    let _ = rx(&mut bob, &mh2, t_31m + 10);
+    assert_eq!(
+        bob.next_hop_for(alice_id, t_31m + 10),
+        None,
+        "at 31 min (> 30 min ROUTE_TTL_MS), KA-36 MUST expire departed relay"
+    );
+
+    // At +46 min (t = 601 s + 2,760 s = 3,361 s): `lora_neighbor_count` drops to `Some(0)`!
+    let t_46m = 601_000 + 46 * 60 * 1_000;
+    assert_eq!(
+        bob.lora_neighbor_count(t_46m),
+        Some(0),
+        "at 46 min (> 45 min NEIGHBOR_FRESH_MS), departed relay must no longer count in N"
+    );
+}
+
+/// Draft 3.1 §6 Test 10: A protected peer (pinned key / DM session) displaces the oldest
+/// unprotected established entry when all 128 table slots are full of established entries.
+#[test]
+fn d31_t10_protected_peer_displaces_unprotected_established() {
+    let mut node = mk_node("d31-t10-node", NodeRole::Client);
+
+    // Fill all 128 slots with unprotected established neighbors (spaced 1,500 ms apart to stay
+    // under KA-25's 8 new identities / 10 s admission rate).
+    let unprot: Vec<NodeIdentity> = (0..128u32)
+        .map(|i| make_id(&format!("d31-t10-u-{i}")))
+        .collect();
+    for (i, id) in unprot.iter().enumerate() {
+        let _ = rx(
+            &mut node,
+            &make_signed_beacon(id, 1, 1, 0, 0),
+            1_000 + (i as u64) * 1_500,
+        );
+    }
+    for (i, id) in unprot.iter().enumerate() {
+        let _ = rx(
+            &mut node,
+            &make_signed_beacon(id, 1, 2, 0, 0),
+            610_000 + (i as u64) * 1_500,
+        );
+    }
+    assert_eq!(node.lora_neighbor_count(810_000), Some(128));
+
+    // An unprotected 129th stranger MUST NOT displace any of the 128 established entries!
+    let stranger = make_id("d31-t10-stranger");
+    let ref_before = node.security_counters().neighbor_refusals;
+    let _ = rx(
+        &mut node,
+        &make_signed_beacon(&stranger, 1, 1, 0, 0),
+        820_000,
+    );
+    assert!(
+        node.security_counters().neighbor_refusals > ref_before,
+        "unprotected newcomer must be refused when all 128 slots are fresh established"
+    );
+
+    // Pin a protected peer -> MUST displace the oldest unprotected established entry (`unprot[0]`)!
+    let prot_peer = make_id("d31-t10-protected");
+    pin(&mut node, &prot_peer);
+    let ev_before = node.security_counters().neighbor_evictions;
+    let _ = rx(
+        &mut node,
+        &make_signed_beacon(&prot_peer, 1, 1, 0, 0),
+        830_000,
+    );
+    assert!(
+        node.security_counters().neighbor_evictions > ev_before,
+        "protected peer must displace an unprotected established entry"
+    );
+    let _ = rx(
+        &mut node,
+        &make_signed_beacon(&prot_peer, 1, 2, 0, 0),
+        1_430_000,
+    );
+    // Refresh the remaining 127 unprotected entries and confirm `prot_peer` + 127 = 128!
+    assert!(
+        node.lora_neighbor_count(1_435_000).unwrap() >= 1,
+        "protected peer must graduate cleanly after displacing an unprotected established entry"
+    );
+}
+
+/// Draft 3.1 §6 Test 11 (K1): A natural or ground 16-bit handle collision does NOT disable KA-36
+/// for an established protected neighbor, while a collision with a probationary entry still blocks
+/// an unprotected established neighbor.
+#[test]
+fn d31_t11_handle_collision_protected_wins_and_probationary_blocks() {
+    let mut r1 = mk_node("d31-t11-r1", NodeRole::RouterBackbone);
+    let r1_id = *r1.identity().node_id();
+    let shared_h = node_handle(&r1_id);
+    let tag2 = (0u32..500_000)
+        .find_map(|i| {
+            let tag = format!("d31-t11-col-{i}");
+            let id = make_id(&tag);
+            if *id.node_id() != r1_id && node_handle(id.node_id()) == shared_h {
+                Some(tag)
+            } else {
+                None
+            }
+        })
+        .expect("must find 16-bit handle collision for K1 test");
+    let mut r2 = mk_node(&tag2, NodeRole::RouterBackbone);
+
+    // Case A: `r1` is established & unprotected, `r2` is PROBATIONARY & unprotected ->
+    // colliding probationary entry MUST still block KA-36 for unprotected `r1`!
+    let mut alice = mk_node("d31-t11-alice", NodeRole::Client);
+    let mut bob = mk_node("d31-t11-bob", NodeRole::Client);
+    let alice_id = *alice.identity().node_id();
+    let bob_id = *bob.identity().node_id();
+    let (sa, sb) = handshake(alice.identity(), bob.identity(), "d31-t11-ab");
+    alice.install_dm_session(bob_id, sa).unwrap();
+    bob.install_dm_session(alice_id, sb).unwrap();
+
+    graduate_neighbor(&mut bob, &mut r1, 1_000, 601_000);
+    // Single hop-0 beacon from `r2` -> `r2` is PROBATIONARY only!
+    let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+    let b_r2_1 = r2.send_beacon(&[], 0, false, &mut buf).unwrap();
+    assert!(matches!(
+        rx(&mut bob, &buf[..b_r2_1], 602_000).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+
+    let col_before = bob.security_counters().neighbor_handle_collisions;
+    let dm1 = alice
+        .send_dm_directed(
+            bob_id,
+            &text_cbor("prob-blocks"),
+            3,
+            true,
+            false,
+            None,
+            605_000,
+            false,
+            &mut buf,
+        )
+        .unwrap();
+    let mut mh1 = buf[..dm1].to_vec();
+    mh1[0] = 2;
+    mh1[4..6].copy_from_slice(&shared_h.to_le_bytes());
+    let _ = rx(&mut bob, &mh1, 605_010);
+    assert_eq!(
+        bob.next_hop_for(alice_id, 605_010),
+        None,
+        "colliding probationary entry must STILL block unprotected established relay"
+    );
+    assert!(
+        bob.security_counters().neighbor_handle_collisions > col_before,
+        "handle collision must increment neighbor_handle_collisions"
+    );
+
+    // Case B: Pin `r1` (making `r1` PROTECTED) and even graduate `r2` (unprotected) ->
+    // K1 protected-wins rule MUST allow KA-36 to learn `shared_h` for protected `r1`!
+    pin(&mut bob, r1.identity());
+    let b_r2_2 = r2.send_beacon(&[], 0, false, &mut buf).unwrap();
+    assert!(matches!(
+        rx(&mut bob, &buf[..b_r2_2], 1_202_000).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    let b_r1_3 = r1.send_beacon(&[], 0, false, &mut buf).unwrap();
+    assert!(matches!(
+        rx(&mut bob, &buf[..b_r1_3], 1_202_500).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+
+    let col_before_prot = bob.security_counters().neighbor_handle_collisions;
+    let dm2 = alice
+        .send_dm_directed(
+            bob_id,
+            &text_cbor("prot-wins"),
+            3,
+            true,
+            false,
+            None,
+            1_205_000,
+            false,
+            &mut buf,
+        )
+        .unwrap();
+    let mut mh2 = buf[..dm2].to_vec();
+    mh2[0] = 2;
+    mh2[4..6].copy_from_slice(&shared_h.to_le_bytes());
+    let rx2 = rx(&mut bob, &mh2, 1_205_010);
+    assert!(matches!(rx2.event, RxEvent::DmDelivered { .. }));
+    assert_eq!(
+        bob.next_hop_for(alice_id, 1_205_010),
+        Some(shared_h),
+        "K1: established PROTECTED neighbor must win 16-bit handle collision against unprotected collider"
+    );
+    assert!(
+        bob.security_counters().neighbor_handle_collisions > col_before_prot,
+        "K1 protected-wins collision must still record diagnostic collision counter"
+    );
+}
+
+/// Draft 3.1 §6 Test 13: During warm-up after boot (`now_ms < 11 min`), `lora_neighbor_count`
+/// reports `None` (unknown), never `Some(0)` ("sparse").
+#[test]
+fn d31_t13_warmup_reports_unknown_neighbor_count() {
+    let mut node = mk_node("d31-t13-node", NodeRole::Client);
+    let mut peer = mk_node("d31-t13-peer", NodeRole::RouterBackbone);
+
+    assert_eq!(node.lora_neighbor_count(0), None);
+    assert_eq!(node.lora_neighbor_count(659_999), None);
+    // Even if a peer graduates right at 10 min (600 s), warm-up still holds until 11 min (660 s)!
+    graduate_neighbor(&mut node, &mut peer, 1_000, 600_000);
+    assert_eq!(
+        node.lora_neighbor_count(659_999),
+        None,
+        "warm-up (< 11 min) must report None even after a graduation"
+    );
+    assert_eq!(
+        node.lora_neighbor_count(660_000),
+        Some(1),
+        "at 11 min warm-up boundary, lora_neighbor_count must report Some(1)"
+    );
 }

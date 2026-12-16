@@ -618,8 +618,113 @@ struct BoardPeripherals {
     gpio45: esp_hal::peripherals::GPIO45<'static>,
 }
 
+const STACK_PAINT_WORD: u32 = 0xA5A5_A5A5;
+
+/// Paint unused CPU0 stack RAM (`_stack_end_cpu0 .. sp - 512`) with `0xA5A5A5A5` at early boot
+/// so `read_stack_hwm()` reports measured stack high-water mark (`M1`).
+#[inline(never)]
+fn paint_cpu0_stack() {
+    extern "C" {
+        static mut _stack_end_cpu0: u32;
+    }
+    let anchor: u32 = 0;
+    let sp = (&anchor as *const u32) as usize;
+    let low = (core::ptr::addr_of!(_stack_end_cpu0) as usize + 3) & !3;
+    let high = sp.saturating_sub(512) & !3;
+    if high <= low {
+        return;
+    }
+    let mut p = low as *mut u32;
+    while (p as usize) < high {
+        unsafe {
+            core::ptr::write_volatile(p, STACK_PAINT_WORD);
+            p = p.add(1);
+        }
+    }
+}
+
+/// Return `(stack_avail_bytes, stack_used_hwm_bytes)` from the painted CPU0 stack region (`M1`).
+#[inline(never)]
+fn read_stack_hwm() -> (usize, usize) {
+    extern "C" {
+        static _stack_end_cpu0: u32;
+        static _stack_start_cpu0: u32;
+    }
+    let low = (core::ptr::addr_of!(_stack_end_cpu0) as usize + 3) & !3;
+    let high = (core::ptr::addr_of!(_stack_start_cpu0) as usize) & !3;
+    if high <= low {
+        return (0, 0);
+    }
+    let avail = high - low;
+    let mut p = low as *const u32;
+    while (p as usize) < high {
+        let w = unsafe { core::ptr::read_volatile(p) };
+        if w != STACK_PAINT_WORD {
+            break;
+        }
+        p = unsafe { p.add(1) };
+    }
+    let untouched = (p as usize).saturating_sub(low);
+    (avail, avail.saturating_sub(untouched))
+}
+
+#[embassy_executor::task]
+async fn diag_hwm_task() {
+    Timer::after(Duration::from_secs(5)).await;
+    loop {
+        let (avail, used) = read_stack_hwm();
+        let pct = used.saturating_mul(100) / avail.max(1);
+        let t0 = Instant::now();
+        let hs = esp_alloc::HEAP.stats();
+        let stats_us = t0.elapsed().as_micros();
+        let free = hs.size.saturating_sub(hs.current_usage);
+        #[cfg(feature = "heltec-paper")]
+        {
+            use core::fmt::Write as _;
+            let mut line = heapless::String::<160>::new();
+            let _ = writeln!(
+                line,
+                "[KESTREL STACK_HWM] avail={} used={} pct={}\r\n[KESTREL HEAP_STATS] size={} used={} free={} max_used={} total_alloc={} total_freed={} stats_us={}",
+                avail,
+                used,
+                pct,
+                hs.size,
+                hs.current_usage,
+                free,
+                hs.max_usage,
+                hs.total_allocated,
+                hs.total_freed,
+                stats_us
+            );
+            UART0_TX_RING.lock(|ring| ring.borrow_mut().push_bytes(line.as_bytes()));
+            UART0_TX_SIG.signal(());
+        }
+        #[cfg(not(feature = "heltec-paper"))]
+        {
+            esp_println::println!(
+                "[KESTREL STACK_HWM] avail={} used={} pct={}",
+                avail,
+                used,
+                pct
+            );
+            esp_println::println!(
+                "[KESTREL HEAP_STATS] size={} used={} free={} max_used={} total_alloc={} total_freed={} stats_us={}",
+                hs.size,
+                hs.current_usage,
+                free,
+                hs.max_usage,
+                hs.total_allocated,
+                hs.total_freed,
+                stats_us
+            );
+        }
+        Timer::after(Duration::from_secs(60)).await;
+    }
+}
+
 #[esp_hal::main]
 fn main() -> ! {
+    paint_cpu0_stack();
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
     // Security (KST-04): enable SAR ADC hardware TRNG entropy source BEFORE any key/DEK generation.
     // `_trng_source` remains alive for the entire `'static` lifetime of `main() -> !`.
@@ -816,6 +921,9 @@ fn main() -> ! {
     let executor = EXECUTOR.init(esp_rtos::embassy::Executor::new());
     executor.run(|spawner| {
         spawner.spawn(kestrel_main(hw).expect("spawn kestrel_main"));
+        if let Ok(tok) = diag_hwm_task() {
+            spawner.spawn(tok);
+        }
     })
 }
 
@@ -904,7 +1012,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
-        let mut storage = ResilientFlashStorage::open(
+        let mut storage = ResilientFlashStorage::new_unopened(
             flash,
             EspHwRng {
                 rng: Trng::try_new().expect("hardware TRNG"),
@@ -913,6 +1021,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
         );
+        storage.open_in_place();
 
         let mut app = BenchApp::new_persistent_staged(
             "t3-s3",
@@ -1124,7 +1233,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
-        let mut storage = ResilientFlashStorage::open(
+        let mut storage = ResilientFlashStorage::new_unopened(
             flash,
             EspHwRng {
                 rng: Trng::try_new().expect("hardware TRNG"),
@@ -1133,6 +1242,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
         );
+        storage.open_in_place();
 
         let mut app = BenchApp::new_persistent_staged(
             "t-deck",
@@ -1494,7 +1604,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
-        let mut storage = ResilientFlashStorage::open(
+        let mut storage = ResilientFlashStorage::new_unopened(
             flash,
             EspHwRng {
                 rng: Trng::try_new().expect("hardware TRNG"),
@@ -1503,6 +1613,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
         );
+        storage.open_in_place();
 
         let mut app = BenchApp::new_persistent_staged(
             "xiao-s3",
@@ -1705,7 +1816,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         // Open KENC flash storage while Core 1 is still parked, using `multicore_auto_park()`
         // paired with `epd47::EpdFlashGuard` for all subsequent runtime KENC commits.
         let flash = EspRawFlash(FlashStorage::new(hw.flash).multicore_auto_park());
-        let mut storage = ResilientFlashStorage::open(
+        let mut storage = ResilientFlashStorage::new_unopened(
             flash,
             EspHwRng {
                 rng: Trng::try_new().expect("hardware TRNG"),
@@ -1714,6 +1825,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
         );
+        storage.open_in_place();
 
         // Move ED047TC1 hardware permanently onto ESP32-S3 Core 1 so boot splash and every live
         // refresh run completely off Core 0 (zero blocking of LoRa, BLE, or USB-JTAG).
@@ -1890,7 +2002,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
-        let mut storage = ResilientFlashStorage::open(
+        let mut storage = ResilientFlashStorage::new_unopened(
             flash,
             EspHwRng {
                 rng: Trng::try_new().expect("hardware TRNG"),
@@ -1899,6 +2011,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
         );
+        storage.open_in_place();
 
         // External high-power PA (+18.5 dB stated gain, 35 dBm P1dB, hardware max SX1262 drive = 19 dBm):
         // pass `BoardRfPower::STATION_G2` so the radio starts directly at +2 dBm chip drive
@@ -2129,7 +2242,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         };
 
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
-        let mut storage = ResilientFlashStorage::open(
+        let mut storage = ResilientFlashStorage::new_unopened(
             flash,
             EspHwRng {
                 rng: Trng::try_new().expect("hardware TRNG"),
@@ -2138,6 +2251,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
         );
+        storage.open_in_place();
 
         let mut app = BenchApp::new_persistent_staged(
             "heltec-paper",
@@ -2395,7 +2509,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
 
         let bus = NullSx126xBus { delay };
         let flash = EspRawFlash(FlashStorage::new(hw.flash));
-        let mut storage = ResilientFlashStorage::open(
+        let mut storage = ResilientFlashStorage::new_unopened(
             flash,
             EspHwRng {
                 rng: Trng::try_new().expect("hardware TRNG"),
@@ -2404,6 +2518,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
         );
+        storage.open_in_place();
 
         let mut app = BenchApp::new_persistent_staged(
             "t-dongle-s3",

@@ -25,7 +25,7 @@ esp-storage = { version = "0.10", features = ["esp32s3"] }
 esp-bootloader-esp-idf = { version = "0.6", features = ["esp32s3"] }
 esp-backtrace = { version = "0.20", features = ["esp32s3", "panic-handler", "println"] }
 esp-println = { version = "0.18", default-features = false, features = ["esp32s3"] }
-esp-alloc = "0.11"
+esp-alloc = { version = "0.11", features = ["internal-heap-stats"] }
 esp-rtos = { version = "0.4", features = ["esp32s3", "embassy", "esp-radio", "esp-alloc"] }
 esp-radio = { version = "1.0.0-beta.1", features = ["esp32s3", "ble", "unstable"] }
 trouble-host = { version = "0.7", features = ["scan", "default-packet-pool-mtu-251"] }

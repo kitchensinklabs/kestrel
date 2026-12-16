@@ -5824,6 +5824,12 @@ impl<
             .verified_hub_slot_for_handheld(handheld_id, self.clock.now_ms())
     }
 
+    /// Return the verified direct BLE slot currently attributed to `peer_id` (if any).
+    #[must_use]
+    pub fn piconet_verified_slot_for(&self, peer_id: &[u8; 8]) -> Option<usize> {
+        self.piconet.verified_slot_for(peer_id, self.clock.now_ms())
+    }
+
     /// Add `node_id` to the owner-approved BLE->LoRa bridge allow-list (persisted in `ble_cfg.bin`).
     pub fn add_ble_bridge_allow(&mut self, node_id: [u8; 8]) -> bool {
         if self.fault_mode.is_some() || node_id.iter().all(|&b| b == 0) {
@@ -7061,9 +7067,10 @@ impl<
                     snr_db
                 );
                 // KA-54: Only attribute the BLE piconet peer's NodeId from a direct 0-hop beacon
-                // arriving over BLE (never from a multi-hop relayed third-party beacon).
+                // arriving over BLE with immutable signed `hop_start == 0 && hop_limit == 0`
+                // (never from a multi-hop or LoRa-forwarded third-party beacon, Draft 3.1 §8 (8)).
                 if let Some(slot) = ble_slot {
-                    if hops_taken == 0 {
+                    if hdr.hop_start == 0 && hdr.hop_limit == 0 && hops_taken == 0 {
                         if let Some(p) = self.piconet.peer(slot) {
                             if p.node_id == [0u8; 8] {
                                 let mut updated = p.info;
@@ -7969,7 +7976,8 @@ impl<
                         }
                     }
                 }
-            } else if self.piconet.verified_count() > 0
+            } else if hdr.hop_limit > 0
+                && self.piconet.verified_count() > 0
                 && self.piconet_seen.allow_forward(frame, now)
                 && self.piconet_limiter.allow(now)
             {
@@ -8649,9 +8657,18 @@ impl<
                         let out_s = format_tenths_dbm(self.output_power_tenths_dbm());
                         let reg_s = self.reported_region_code("UNSET");
                         let skd_stopped = skd_recovery_stopped_count(&self.skd_recovery_states);
+                        let mut nbr_est_s = FixedStr::<12>::new();
+                        match self.node.lora_neighbor_count(now) {
+                            Some(n) => {
+                                let _ = write!(nbr_est_s, "{}", n);
+                            }
+                            None => {
+                                let _ = write!(nbr_est_s, "unk");
+                            }
+                        }
                         let _ = write!(
                             reply_buf,
-                            "board={} build={} flav={} feats={} id={} ep={} kenc={} fault={} radio_ok={} region={} tx_ok={} peers={} rts={} role={} drive={} out={} tx={} rx={} rly={} ble_brg={} ble_allow={} ble_br_drop={}/{} ble_auth={} ble_upl={} mesh={:08x} sec_auth={} sec_rpl={} sec_kc={} off_brand={} skd_fail={} skd_stopped={}",
+                            "board={} build={} flav={} feats={} id={} ep={} kenc={} fault={} radio_ok={} region={} tx_ok={} peers={} rts={} nbr_est={} role={} drive={} out={} tx={} rx={} rly={} ble_brg={} ble_allow={} ble_br_drop={}/{} ble_auth={} ble_upl={} mesh={:08x} sec_auth={} sec_rpl={} sec_kc={} off_brand={} skd_fail={} skd_stopped={}",
                             self.board_name,
                             BUILD_COMMIT,
                             BUILD_FLAVOUR,
@@ -8665,6 +8682,7 @@ impl<
                             self.is_rf_tx_permitted(),
                             peers,
                             self.node.active_route_count(now),
+                            nbr_est_s.as_str(),
                             role_name(self.node.role()),
                             self.lora_cfg.tx_power_dbm,
                             out_s.as_str(),
@@ -8732,7 +8750,7 @@ impl<
                         let sc = self.node.security_counters();
                         let _ = write!(
                             reply_buf,
-                            "auth={} replay={} key_conflict={} rate_limit={} duty={} table_full={} hs_err={} unauth_mbr={}",
+                            "auth={} replay={} key_conflict={} rate_limit={} duty={} table_full={} hs_err={} unauth_mbr={} nbr_ref={} nbr_ev={} nbr_pchurn={} nbr_col={}",
                             sc.auth_failures,
                             sc.replay_drops,
                             sc.key_conflicts,
@@ -8740,7 +8758,11 @@ impl<
                             sc.duty_cycle_refusals,
                             sc.table_full_drops,
                             sc.handshake_errors,
-                            sc.unauthorized_members
+                            sc.unauthorized_members,
+                            sc.neighbor_refusals,
+                            sc.neighbor_evictions,
+                            sc.neighbor_probationary_churn,
+                            sc.neighbor_handle_collisions
                         );
                     }
                     "group_create" => {

@@ -415,6 +415,17 @@ impl NodeIdentity {
         sk.sign(msg).to_bytes()
     }
 
+    /// Derive a domain-separated 32-byte boot-ephemeral key from this identity's Ed25519 secret
+    /// and boot `epoch` via HKDF-BLAKE2s (never exported or logged; used e.g. for `NeighborTable`
+    /// reservoir sampling per Draft 3.1 E2).
+    #[must_use]
+    pub fn derive_boot_domain_key(&self, domain: &[u8], epoch: u16) -> [u8; 32] {
+        let mut prk = hkdf_extract(&epoch.to_le_bytes(), &self.ed_priv);
+        let key = hkdf_expand_32(&prk, &[domain, &self.node_id]);
+        prk.zeroize();
+        key
+    }
+
     /// Build a self-certifying `BEACON_IDENTITY` frame (`RFC-0003 §2.2`) into `out`.
     pub fn build_beacon(
         &self,
@@ -986,6 +997,32 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
                 ble_beacon_relay_marked_s: 0,
             });
             self.observed_len += 1;
+        }
+        Ok(())
+    }
+
+    /// Read-only identity conflict & freshness check for a verified beacon (`A4`).
+    ///
+    /// Enforces `NodeIdMismatch`, `WeakX25519Key`, `DuplicatePublicKey`, `KeyConflict`, and
+    /// `StaleBeacon` without mutating the store or failing on Observed-partition capacity.
+    pub fn check_beacon_identity(&self, beacon: &VerifiedBeacon<'_>) -> Result<(), KeyStoreError> {
+        let nid = beacon.header.src_id;
+        if derive_node_id(&beacon.ed_pub) != Ok(nid) {
+            return Err(KeyStoreError::NodeIdMismatch);
+        }
+        if is_low_order_x25519(&beacon.x_pub) {
+            return Err(KeyStoreError::WeakX25519Key);
+        }
+        self.check_duplicate_keys_for_observe(nid, &beacon.ed_pub, &beacon.x_pub)?;
+        if let Some(rec) = self.get(&nid) {
+            if rec.ed_pub != beacon.ed_pub || rec.x_pub != beacon.x_pub {
+                return Err(KeyStoreError::KeyConflict);
+            }
+            if (beacon.header.epoch, beacon.header.seq)
+                <= (rec.last_beacon_epoch, rec.last_beacon_seq)
+            {
+                return Err(KeyStoreError::StaleBeacon);
+            }
         }
         Ok(())
     }

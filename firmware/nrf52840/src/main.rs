@@ -641,8 +641,75 @@ impl<const N: usize> ByteRing<N> {
     }
 }
 
-static USB_TX_RING: Mutex<CriticalSectionRawMutex, RefCell<ByteRing<16384>>> =
+static USB_TX_RING: Mutex<CriticalSectionRawMutex, RefCell<ByteRing<8192>>> =
     Mutex::new(RefCell::new(ByteRing::new()));
+
+const STACK_PAINT_WORD: u32 = 0xA5A5_A5A5;
+
+/// Paint unused main-stack RAM (`_stack_end .. sp - 512`) with `0xA5A5A5A5` at early boot so
+/// `read_stack_hwm()` can measure true stack high-water mark (`M1`).
+#[inline(never)]
+fn paint_main_stack() {
+    extern "C" {
+        static mut _stack_end: u32;
+    }
+    let anchor: u32 = 0;
+    let sp = (&anchor as *const u32) as usize;
+    let low = (core::ptr::addr_of!(_stack_end) as usize + 3) & !3;
+    let high = sp.saturating_sub(512) & !3;
+    if high <= low {
+        return;
+    }
+    let mut p = low as *mut u32;
+    while (p as usize) < high {
+        unsafe {
+            core::ptr::write_volatile(p, STACK_PAINT_WORD);
+            p = p.add(1);
+        }
+    }
+}
+
+/// Return `(stack_avail_bytes, stack_used_hwm_bytes)` from the painted main-stack region (`M1`).
+#[inline(never)]
+fn read_stack_hwm() -> (usize, usize) {
+    extern "C" {
+        static _stack_end: u32;
+        static _stack_start: u32;
+    }
+    let low = (core::ptr::addr_of!(_stack_end) as usize + 3) & !3;
+    let high = (core::ptr::addr_of!(_stack_start) as usize) & !3;
+    if high <= low {
+        return (0, 0);
+    }
+    let avail = high - low;
+    let mut p = low as *const u32;
+    while (p as usize) < high {
+        let w = unsafe { core::ptr::read_volatile(p) };
+        if w != STACK_PAINT_WORD {
+            break;
+        }
+        p = unsafe { p.add(1) };
+    }
+    let untouched = (p as usize).saturating_sub(low);
+    (avail, avail.saturating_sub(untouched))
+}
+
+#[embassy_executor::task]
+async fn diag_hwm_task() {
+    Timer::after(Duration::from_secs(5)).await;
+    loop {
+        let (avail, used) = read_stack_hwm();
+        let pct = used.saturating_mul(100) / avail.max(1);
+        let mut msg = heapless::String::<80>::new();
+        let _ = write!(
+            msg,
+            "[KESTREL STACK_HWM] avail={} used={} pct={}\r\n",
+            avail, used, pct
+        );
+        console_log(msg.as_str());
+        Timer::after(Duration::from_secs(60)).await;
+    }
+}
 static USB_RX_RING: Mutex<CriticalSectionRawMutex, RefCell<ByteRing<1024>>> =
     Mutex::new(RefCell::new(ByteRing::new()));
 #[cfg(not(feature = "dongle"))]
@@ -1586,6 +1653,7 @@ async fn main(spawner: Spawner) {
         cortex_m::asm::isb();
         cortex_m::interrupt::enable();
     }
+    paint_main_stack();
 
     let mut cfg = embassy_nrf::config::Config::default();
     // MPSL owns Priority::P0 (RADIO/TIMER0/RTC0) and P4 (EGU0_SWI0/CLOCK_POWER);
@@ -1643,13 +1711,14 @@ async fn main(spawner: Spawner) {
     let clock = NrfClock {
         start: Instant::now(),
     };
-    let mut storage = ResilientFlashStorage::open(
+    let mut storage = ResilientFlashStorage::new_unopened(
         MpslMirroredFlash,
         storage_rng,
         KENC_SLOT_A_OFFSET,
         KENC_SLOT_B_OFFSET,
         KENC_DEK_OFFSET,
     );
+    storage.open_in_place();
 
     let mpsl_p = MpslPeripherals::new(p.RTC0, p.TIMER0, p.TEMP, p.PPI_CH19, p.PPI_CH30, p.PPI_CH31);
     let sdc_p = SdcPeripherals::new(
@@ -1687,6 +1756,9 @@ async fn main(spawner: Spawner) {
             .expect("MPSL init"),
         );
         spawner.spawn(mpsl_task(mpsl).expect("spawn mpsl_task"));
+        if let Ok(tok) = diag_hwm_task() {
+            spawner.spawn(tok);
+        }
 
         // Keep the 64 MHz HFXO crystal running permanently via MPSL so nRF52840 USBD enumerates.
         // Bound `Hfclk::wait()` with a 500 ms timeout (`KC-117`) so a missing crystal logs rather
