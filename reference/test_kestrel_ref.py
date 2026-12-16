@@ -176,6 +176,12 @@ class TestNeighborTableReference(unittest.TestCase):
         self.assertFalse(rw_edge.commit(1, 1))
         self.assertTrue(rw_edge.commit(1, 2))
         self.assertFalse(rw_edge.commit(1, 2))
+        # Forward-shift 63-entry boundary (C-S6): kills `delta >= 64` -> `delta >= 63` shift mutant.
+        rw_shift = ReplayWindow()
+        self.assertTrue(rw_shift.commit(1, 1))
+        self.assertTrue(rw_shift.commit(1, 64))
+        self.assertEqual(rw_shift.check(1, 1), ReplayVerdict.REJECT_REPLAY)
+        self.assertFalse(rw_shift.commit(1, 1))
         # Anchor at seq=6: seq 5 missing (bit0=0), seq 4 present (bit1=1), seq 3 missing (bit2=0),
         # seq 2 present (bit3=1), seq 1 present (bit4=1) -> 0b11010 = 0x1A.
         self.assertEqual(rw.sack_bitmap_16(1, 6), 0x001A)

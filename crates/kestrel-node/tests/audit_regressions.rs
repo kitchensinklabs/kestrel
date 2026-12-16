@@ -6712,12 +6712,44 @@ fn d31_t13_warmup_never_falsely_sparse_on_003_cadence() {
         );
     }
     // Check throughout the mid-cycle convergence window (11m, 22m, 30m, 44m59s): NEVER falsely sparse!
+    // Property check: even under 20% beacon loss on the 0, 0, 3 cadence, a mid-convergence query
+    // MUST NEVER return a prematurely sparse `Some(k)` with `k < 3` while neighbors are still
+    // accumulating their second hop-0 sighting.
     for sample_ms in [660_000u64, 1_320_000, 1_800_000, 2_699_999] {
-        assert_eq!(
-            node.lora_neighbor_count(sample_ms),
-            None,
-            "TEF-03: must report None (never falsely sparse) while mid-cycle neighbors converge at {sample_ms} ms"
+        let c = node.lora_neighbor_count(sample_ms);
+        assert!(
+            c.is_none(),
+            "TEF-03: must report None (never falsely sparse) while mid-cycle neighbors converge at {sample_ms} ms, got {c:?}"
         );
+    }
+    // Simulate a 2nd node booted mid-cycle with 6 neighbors on 0, 0, 3 cadence and 20% packet loss
+    // (dropping every 5th hop-0 beacon) to assert the "never falsely sparse" property directly.
+    let mut lossy_node = mk_node("d31-t13-lossy", NodeRole::Client);
+    let mut seqs = [1u32; 6];
+    for step in 0..5u64 {
+        for (i, pid) in peers.iter().enumerate() {
+            let phase_ms = (i as u64) * 180_000;
+            let ts = 30_000 + phase_ms + step * 620_000;
+            // 0, 0, 3 cadence: every 3rd beacon has hop_start = 3 (does not count toward N).
+            let is_hop3 = (step + i as u64) % 3 == 2;
+            // 20% loss on hop-0 beacons (drop when `(step + i) % 5 == 0`).
+            let dropped = !is_hop3 && (step + i as u64) % 5 == 0;
+            if !dropped {
+                let hs = if is_hop3 { 3 } else { 0 };
+                let _ = rx(
+                    &mut lossy_node,
+                    &make_signed_beacon(pid, 1, seqs[i], hs, hs),
+                    ts,
+                );
+                seqs[i] += 1;
+            }
+            if let Some(reported) = lossy_node.lora_neighbor_count(ts) {
+                assert!(
+                    reported >= 4,
+                    "TEF-03 property: once warm-up ends at {ts} ms, lossy 0,0,3 cluster must not read falsely sparse (got Some({reported}))"
+                );
+            }
+        }
     }
     // Refresh all 6 once before 45 min so every neighbor is within the 30-min count TTL at 45 min.
     for (i, pid) in peers.iter().enumerate() {
@@ -7217,8 +7249,10 @@ fn d31_r3_lapsed_established_entries_do_not_bypass_ka25() {
     for sid in &sybils {
         assert!(node.keystore().get(sid.node_id()).is_none());
         assert!(node.neighbor_table().is_established(sid.node_id()));
-        assert!(!node.neighbor_table().is_live_established(sid.node_id(), t));
     }
+    // Setup check independent of `is_live_established` (which ADM-2d mutates): at > 45 min after
+    // the last hop-0 beacon, none of the 12 lapsed Sybils are counted in `lora_neighbor_count`.
+    assert_eq!(node.lora_neighbor_count(t), Some(0));
 
     // Fresh KA-25 window: send all 12 lapsed ESTABLISHED Sybils within ONE 10 s window (8 paced
     // across the 8 sub-windows + 4 more inside the same window) -> exact 8 accepted & 4 dropped!

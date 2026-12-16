@@ -1175,14 +1175,19 @@ pub struct NeighborEvictStats {
     pub probationary_churn: u32,
 }
 
-/// Single-use capability token returned by [`NeighborTable::take_awaiting_lora_confirm`],
-/// statically guaranteeing [`NeighborTable::apply_lora_confirm`] cannot be invoked unless the
-/// one-shot `awaiting_lora_confirm` flag was already atomically consumed (`ADM-3`).
+/// Single-use capability token returned by [`NeighborTable::take_awaiting_lora_confirm`].
+///
+/// Proves that the one-shot `awaiting_lora_confirm` flag was already atomically consumed for a
+/// specific `(node_id, epoch, seq, entry_first_seen_s)` entry generation (`ADM-3`, `R4-d`, `R4-g`);
+/// the caller is responsible for verifying the Ed25519 signature before passing this token to
+/// [`NeighborTable::apply_lora_confirm`].
+#[must_use = "consume LoraConfirmToken via NeighborTable::apply_lora_confirm after signature verification"]
 #[derive(Debug, PartialEq, Eq)]
 pub struct LoraConfirmToken {
     node_id: [u8; 8],
     epoch: u16,
     seq: u32,
+    entry_first_seen_s: u32,
 }
 
 const NBR_FLAG_USED: u8 = 1 << 0;
@@ -1200,6 +1205,11 @@ fn ms_to_s(now_ms: u64) -> u32 {
 #[derive(Clone, Copy)]
 struct NeighborEntry {
     node_id: [u8; 8],
+    /// Monotonic-second anchor of the last **counted** hop-0 LoRa sighting (`R2` / `A3`):
+    /// initialized at admission (defining the step-2 reservoir period `first_seen_s / 600` for
+    /// probationary entries) and advanced only when a counted sighting (`>= 570 s` gap, or the
+    /// first beacon after a probe-only admission) increments `hop0_count`. Uncounted refreshes
+    /// leave this field unchanged so probationary reservoir rank never re-rolls across periods.
     first_seen_s: u32,
     last_lora_s: u32,
     last_seq: u32,
@@ -1570,6 +1580,7 @@ impl<const CAP: usize> NeighborTable<CAP> {
                         node_id: *node_id,
                         epoch,
                         seq,
+                        entry_first_seen_s: slot.first_seen_s,
                     });
                 }
                 return None;
@@ -1604,7 +1615,10 @@ impl<const CAP: usize> NeighborTable<CAP> {
         let cur_sec = ms_to_s(now_ms);
         for slot in &mut self.entries {
             if slot.is_used() && slot.node_id == token.node_id {
-                if slot.last_epoch == token.epoch && slot.last_seq == token.seq {
+                if slot.last_epoch == token.epoch
+                    && slot.last_seq == token.seq
+                    && slot.first_seen_s == token.entry_first_seen_s
+                {
                     slot.last_lora_s = cur_sec;
                     slot.set_awaiting_lora_confirm(false);
                     return true;
@@ -3351,7 +3365,8 @@ mod tests {
             !wm2.contains(&id(10)),
             "M2: expired probationary entry must NOT be tombstoned"
         );
-        // Graduate `id(12)` with 3 beacons (`tenure = 30 min` > `id(11)`'s `20 min`).
+        // Graduate `id(12)` with 2 counted beacons (`tenure = 20 min`; the +100 s third beacon is
+        // uncounted per R2's 570 s spacing rule and only updates `last_lora_s`).
         assert_eq!(
             tbl.refresh_existing(id(12), 1, 2, None, true, 3_400_000),
             Some(NeighborOutcome::Graduated)
@@ -3410,6 +3425,76 @@ mod tests {
         assert!(
             !wm2.contains(&id(11)) && wm2.contains(&id(20)) && wm2.contains(&id(21)),
             "A3-1: 2-beacon entry across 30m gap must have tenure 20m (< 25m), not 30m elapsed"
+        );
+    }
+
+    /// R4-g hardening: a `LoraConfirmToken` is bound to `entry_first_seen_s`, so even if a
+    /// probationary entry expires, is evicted, and is re-admitted at an equal watermark at a later
+    /// time, the stale token from the prior incarnation CANNOT confirm the replacement entry.
+    #[test]
+    fn r4g_confirm_token_bound_to_entry_generation_rejects_replaced_entry() {
+        let mut tbl = NeighborTable::<1>::new(NEIGHBOR_FRESH_MS);
+        let mut wm = WatermarkStore::<4>::new();
+        let peer = [0x47u8; 8];
+        let other = [0x48u8; 8];
+
+        assert_eq!(
+            tbl.admit_new(
+                peer,
+                1,
+                5,
+                NeighborRole::Unknown,
+                false,
+                true,
+                10_000,
+                &mut wm
+            )
+            .0,
+            NeighborOutcome::AdmittedProbationary
+        );
+        assert!(tbl.mark_awaiting_lora_confirm(peer, 1, 6));
+        let tok_opt = tbl.take_awaiting_lora_confirm(&peer, 1, 6);
+        assert!(tok_opt.is_some(), "must mint token for incarnation 1");
+        let Some(stale_tok) = tok_opt else {
+            return;
+        };
+
+        // Expire `peer` (> 45 min), evict with `other` (probationary -> not tombstoned), then
+        // expire `other` and re-admit `peer` at the SAME `(epoch=1, seq=6)` at a later timestamp.
+        assert_eq!(
+            tbl.admit_new(
+                other,
+                1,
+                1,
+                NeighborRole::Unknown,
+                false,
+                true,
+                3_000_000,
+                &mut wm
+            )
+            .0,
+            NeighborOutcome::AdmittedProbationary
+        );
+        assert!(!tbl.contains(&peer));
+        assert_eq!(
+            tbl.admit_new(
+                peer,
+                1,
+                6,
+                NeighborRole::Unknown,
+                false,
+                true,
+                6_000_000,
+                &mut wm
+            )
+            .0,
+            NeighborOutcome::AdmittedProbationary
+        );
+
+        // Stale token from incarnation 1 (first_seen_s=10) MUST NOT apply to incarnation 2 (6000).
+        assert!(
+            !tbl.apply_lora_confirm(stale_tok, 7_500_000),
+            "R4-g: token from evicted incarnation must not confirm replacement entry"
         );
     }
 

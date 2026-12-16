@@ -332,6 +332,16 @@ class _NeighborEntry:
         return min(0xFFFF, self.hop0_count * 10)
 
 
+@dataclass(frozen=True)
+class LoraConfirmToken:
+    """Single-use capability token from `take_awaiting_lora_confirm` (`ADM-3`, `R4-d`, `R4-g`)."""
+
+    node_id: bytes
+    epoch: int
+    seq: int
+    entry_first_seen_s: int
+
+
 class NeighborTable:
     """RFC-0004 §2.3 LoRa-only two-tier 1-hop neighbor table with keyed reservoir eviction."""
 
@@ -363,6 +373,47 @@ class NeighborTable:
             return False
         now_s = now_ms // 1_000
         return (now_s - entry.last_lora_s) < self.fresh_s
+
+    def mark_awaiting_lora_confirm(self, node_id: bytes, epoch: int, seq: int) -> bool:
+        entry = self._entries.get(node_id)
+        if entry is None or (epoch, seq) <= (entry.last_epoch, entry.last_seq):
+            return False
+        entry.last_epoch = epoch
+        entry.last_seq = seq
+        entry.awaiting_lora_confirm = True
+        return True
+
+    def take_awaiting_lora_confirm(
+        self, node_id: bytes, epoch: int, seq: int
+    ) -> LoraConfirmToken | None:
+        entry = self._entries.get(node_id)
+        if (
+            entry is not None
+            and entry.awaiting_lora_confirm
+            and entry.last_epoch == epoch
+            and entry.last_seq == seq
+        ):
+            entry.awaiting_lora_confirm = False
+            return LoraConfirmToken(
+                node_id=node_id,
+                epoch=epoch,
+                seq=seq,
+                entry_first_seen_s=entry.first_seen_s,
+            )
+        return None
+
+    def apply_lora_confirm(self, token: LoraConfirmToken, now_ms: int) -> bool:
+        entry = self._entries.get(token.node_id)
+        if (
+            entry is not None
+            and entry.last_epoch == token.epoch
+            and entry.last_seq == token.seq
+            and entry.first_seen_s == token.entry_first_seen_s
+        ):
+            entry.last_lora_s = now_ms // 1_000
+            entry.awaiting_lora_confirm = False
+            return True
+        return False
 
     def refresh_existing(
         self,

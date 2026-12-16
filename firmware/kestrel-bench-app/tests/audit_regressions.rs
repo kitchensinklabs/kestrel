@@ -10643,3 +10643,82 @@ fn p_a7_14c_bench_boot_trng_reaches_ka25_phase() {
         "A7-14c: same identity+epoch with different boot TRNG must give different KA-25 phases"
     );
 }
+
+/// U1b / U4b tracking closure: exercise `ByteRing<NRF_USB_TX_RING_CAP>` (`8,192 B`) directly at
+/// the 6 KiB (`6,144 B`) lossless-burst threshold and the exact full-minus-one (`8,191 B`)
+/// capacity boundary (both linear and wrapped-around), proving zero silent drops below capacity
+/// and clean non-corrupting rejection at capacity.
+#[test]
+fn u1b_u4b_byte_ring_6k_burst_and_full_minus_one_boundary() {
+    const CAP: usize = kestrel_bench_app::NRF_USB_TX_RING_CAP;
+    assert_eq!(CAP, 8_192);
+    let mut ring = kestrel_bench_app::ByteRing::<CAP>::new();
+
+    // U1b: 6 KiB burst without draining must be accepted 100% losslessly and drain verbatim.
+    let burst_6k: Vec<u8> = (0..6_144usize)
+        .map(|i| (i.wrapping_mul(31) & 0xFF) as u8)
+        .collect();
+    assert_eq!(ring.push_bytes(&burst_6k), 6_144);
+    assert_eq!(ring.len(), 6_144);
+    let mut out = Vec::with_capacity(CAP);
+    let mut pkt = [0u8; 64];
+    while !ring.is_empty() {
+        let n = ring.pop_chunk(&mut pkt);
+        assert!(n > 0);
+        out.extend_from_slice(&pkt[..n]);
+    }
+    assert_eq!(out, burst_6k, "U1b: 6 KiB burst must drain losslessly");
+
+    // U4b: exact full-minus-one (`CAP - 1 = 8,191 B`) linear fill + overflow rejection.
+    let full_m1: Vec<u8> = (0..(CAP - 1))
+        .map(|i| (i.wrapping_mul(17).wrapping_add(3) & 0xFF) as u8)
+        .collect();
+    for &b in &full_m1 {
+        ring.push(b);
+    }
+    assert_eq!(
+        ring.len(),
+        CAP - 1,
+        "U4b: ring must hold exactly CAP - 1 bytes"
+    );
+    // Attempting to push beyond `CAP - 1` MUST NOT overwrite or corrupt existing bytes.
+    ring.push(0xEE);
+    assert_eq!(ring.push_bytes(&[0xDD, 0xCC]), 0);
+    assert_eq!(ring.len(), CAP - 1);
+
+    // Pop 1,000 bytes to move `tail` mid-buffer, then push 1,000 bytes to test wrapped `CAP - 1`.
+    let mut first_1k = Vec::with_capacity(1_000);
+    let mut rem = 1_000usize;
+    while rem > 0 {
+        let take = rem.min(pkt.len());
+        let n = ring.pop_chunk(&mut pkt[..take]);
+        assert_eq!(n, take);
+        first_1k.extend_from_slice(&pkt[..n]);
+        rem -= n;
+    }
+    assert_eq!(first_1k, &full_m1[..1_000]);
+    let wrap_tail: Vec<u8> = (0..1_000usize)
+        .map(|i| (0xA0u8).wrapping_add(i as u8))
+        .collect();
+    assert_eq!(ring.push_bytes(&wrap_tail), 1_000);
+    assert_eq!(
+        ring.len(),
+        CAP - 1,
+        "U4b: wrapped ring must hold exactly CAP - 1 bytes"
+    );
+    ring.push(0xFF);
+    assert_eq!(ring.len(), CAP - 1);
+
+    let mut rest = Vec::with_capacity(CAP - 1);
+    while !ring.is_empty() {
+        let n = ring.pop_chunk(&mut pkt);
+        assert!(n > 0);
+        rest.extend_from_slice(&pkt[..n]);
+    }
+    let mut expected_rest = full_m1[1_000..].to_vec();
+    expected_rest.extend_from_slice(&wrap_tail);
+    assert_eq!(
+        rest, expected_rest,
+        "U4b: wrapped CAP - 1 ring must drain in exact FIFO order without corruption"
+    );
+}

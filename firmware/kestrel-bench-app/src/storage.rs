@@ -1470,4 +1470,174 @@ mod tests {
             .expect("read persisted");
         assert_eq!(&out[..n], &[2]);
     }
+
+    /// K1–K9 tracking closure: directly exercise EVERY error-return branch inside
+    /// `KencFlashStorage::init_in_place` and verify `self.dek` and `self.cache` are
+    /// unconditionally zeroized and `self.poisoned` remains `true`:
+    /// 1. `self.flash == None` (after `take_flash_and_zeroize`)
+    /// 2. `flash.read(slot_a_offset)` I/O error after DEK loaded
+    /// 3. `flash.read(slot_b_offset)` I/O error after DEK + Slot A loaded
+    /// 4. Second `flash.read(slot_a_offset)` I/O error when selecting `ActiveSlot::SlotA`
+    /// 5. `existing_dek` with non-erased corrupt slots (`StorageError::Corrupt`)
+    #[test]
+    fn k1_k9_init_in_place_all_error_branches_zeroize_dek_and_cache() {
+        struct ScriptedReadFailFlash {
+            mem: [u8; SECTOR_SIZE * 5],
+            fail_on_offset_call: Option<(u32, usize)>,
+            calls_at_offset: usize,
+        }
+        impl RawFlash for ScriptedReadFailFlash {
+            fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), StorageError> {
+                if let Some((target_off, target_call)) = self.fail_on_offset_call {
+                    if offset == target_off {
+                        self.calls_at_offset += 1;
+                        if self.calls_at_offset == target_call {
+                            return Err(StorageError::Io);
+                        }
+                    }
+                }
+                let off = offset as usize;
+                buf.copy_from_slice(&self.mem[off..off + buf.len()]);
+                Ok(())
+            }
+            fn erase_sector(&mut self, offset: u32) -> Result<(), StorageError> {
+                let off = offset as usize;
+                self.mem[off..off + SECTOR_SIZE].fill(0xFF);
+                Ok(())
+            }
+            fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
+                let off = offset as usize;
+                self.mem[off..off + data.len()].copy_from_slice(data);
+                Ok(())
+            }
+        }
+
+        let slot_a = 0u32;
+        let slot_b = (SECTOR_SIZE * 2) as u32;
+        let dek_off = (SECTOR_SIZE * 4) as u32;
+
+        // Provision a valid KENC flash image with Slot A active (generation 1) and a valid DEK.
+        let mut seeded = KencFlashStorage::new_unopened(
+            ScriptedReadFailFlash {
+                mem: [0xFFu8; SECTOR_SIZE * 5],
+                fail_on_offset_call: None,
+                calls_at_offset: 0,
+            },
+            DummyRng(0x77),
+            slot_a,
+            slot_b,
+            dek_off,
+        );
+        seeded.init_in_place().expect("seed open");
+        seeded.write("role.bin", &[3]).expect("seed write");
+        let valid_mem = seeded.flash.as_ref().unwrap().mem;
+
+        // Branch 1: `self.flash == None` (after `take_flash_and_zeroize`) scrubs `self.cache`.
+        let _ = seeded.take_flash_and_zeroize().expect("take flash");
+        seeded.cache.fill(0xA5);
+        assert_eq!(seeded.init_in_place(), Err(StorageError::Io));
+        assert_eq!(
+            seeded.dek, [0u8; 32],
+            "K1: None-flash path must zeroize dek"
+        );
+        assert!(
+            seeded.debug_cache_is_zeroized(),
+            "K1: None-flash path must zeroize cache"
+        );
+        assert!(seeded.poisoned);
+
+        // Branch 2: first `flash.read(slot_a)` fails AFTER DEK was loaded into `self.dek`.
+        let mut s_slot_a = KencFlashStorage::new_unopened(
+            ScriptedReadFailFlash {
+                mem: valid_mem,
+                fail_on_offset_call: Some((slot_a, 1)),
+                calls_at_offset: 0,
+            },
+            DummyRng(0x78),
+            slot_a,
+            slot_b,
+            dek_off,
+        );
+        assert_eq!(s_slot_a.init_in_place(), Err(StorageError::Io));
+        assert_eq!(
+            s_slot_a.dek, [0u8; 32],
+            "K2: Slot A read fail must zeroize dek"
+        );
+        assert!(
+            s_slot_a.debug_cache_is_zeroized(),
+            "K2: Slot A read fail must zeroize cache"
+        );
+        assert!(s_slot_a.poisoned);
+
+        // Branch 3: `flash.read(slot_b)` fails AFTER DEK + Slot A loaded into `self.cache`.
+        let mut s_slot_b = KencFlashStorage::new_unopened(
+            ScriptedReadFailFlash {
+                mem: valid_mem,
+                fail_on_offset_call: Some((slot_b, 1)),
+                calls_at_offset: 0,
+            },
+            DummyRng(0x79),
+            slot_a,
+            slot_b,
+            dek_off,
+        );
+        assert_eq!(s_slot_b.init_in_place(), Err(StorageError::Io));
+        assert_eq!(
+            s_slot_b.dek, [0u8; 32],
+            "K3: Slot B read fail must zeroize dek"
+        );
+        assert!(
+            s_slot_b.debug_cache_is_zeroized(),
+            "K3: Slot B read fail must zeroize cache"
+        );
+        assert!(s_slot_b.poisoned);
+
+        // Branch 4: second `flash.read(slot_a)` fails when reloading winning `ActiveSlot::SlotA`.
+        let mut s_reload_a = KencFlashStorage::new_unopened(
+            ScriptedReadFailFlash {
+                mem: valid_mem,
+                fail_on_offset_call: Some((slot_a, 2)),
+                calls_at_offset: 0,
+            },
+            DummyRng(0x7A),
+            slot_a,
+            slot_b,
+            dek_off,
+        );
+        assert_eq!(s_reload_a.init_in_place(), Err(StorageError::Io));
+        assert_eq!(
+            s_reload_a.dek, [0u8; 32],
+            "K4: Slot A reload fail must zeroize dek"
+        );
+        assert!(
+            s_reload_a.debug_cache_is_zeroized(),
+            "K4: Slot A reload fail must zeroize cache"
+        );
+        assert!(s_reload_a.poisoned);
+
+        // Branch 5: `existing_dek` with corrupted (non-erased) Slot A returns `Corrupt` & scrubs.
+        let mut corrupt_mem = valid_mem;
+        corrupt_mem[0] ^= 0xFF;
+        let mut s_corrupt = KencFlashStorage::new_unopened(
+            ScriptedReadFailFlash {
+                mem: corrupt_mem,
+                fail_on_offset_call: None,
+                calls_at_offset: 0,
+            },
+            DummyRng(0x7B),
+            slot_a,
+            slot_b,
+            dek_off,
+        );
+        assert_eq!(s_corrupt.init_in_place(), Err(StorageError::Corrupt));
+        assert_eq!(
+            s_corrupt.dek, [0u8; 32],
+            "K5: Corrupt slot path must zeroize dek"
+        );
+        assert!(
+            s_corrupt.debug_cache_is_zeroized(),
+            "K5: Corrupt slot path must zeroize cache"
+        );
+        assert!(s_corrupt.poisoned);
+    }
 }
