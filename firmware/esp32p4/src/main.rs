@@ -332,6 +332,8 @@ impl CryptoRng for EspHwRng {
             if let (Some(dst), Some(src)) = (dest.get_mut(offset..offset + take), block.get(..take))
             {
                 dst.copy_from_slice(src);
+            } else {
+                return Err(RngError);
             }
             offset += take;
         }

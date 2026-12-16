@@ -1115,6 +1115,8 @@ impl CryptoRng for Blake2sHwCsprng {
             let take = (dest.len() - off).min(block.len());
             if let (Some(dst), Some(src)) = (dest.get_mut(off..off + take), block.get(..take)) {
                 dst.copy_from_slice(src);
+            } else {
+                return Err(RngError);
             }
             off += take;
         }
