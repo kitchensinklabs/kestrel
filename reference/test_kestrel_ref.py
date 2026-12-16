@@ -53,24 +53,27 @@ class TestNeighborTableReference(unittest.TestCase):
         )
         self.assertFalse(tbl.is_live_established(p, 601_000))
 
-        # Second beacon at +569 s (< 570 s) must NOT graduate.
+        # Pin literal 570 s protocol constant so a 570 -> 600 mutant cannot move the test (C-S6).
+        self.assertEqual(NEIGHBOR_GRADUATION_MIN_GAP_S, 570)
+
+        # Second beacon at literal +569 s (601 s + 569 s = 1,170 s < 570 s) must NOT graduate.
         self.assertEqual(
-            tbl.refresh_existing(p, 1, 3, None, 601_000 + (NEIGHBOR_GRADUATION_MIN_GAP_S - 1) * 1_000, can_graduate=True),
+            tbl.refresh_existing(p, 1, 3, None, 1_170_000, can_graduate=True),
             NeighborOutcome.REFRESHED,
         )
         self.assertFalse(tbl.is_live_established(p, 1_170_000))
 
-        # Probe at +570 s (`can_graduate=False`) must NOT graduate (exact boundary).
+        # Probe at literal +570 s (1,171 s, `can_graduate=False`) must NOT graduate.
         self.assertEqual(
             tbl.refresh_existing(p, 1, 4, NeighborRole.RELAY, 1_171_000, can_graduate=False),
             NeighborOutcome.REFRESHED,
         )
         self.assertFalse(tbl.is_live_established(p, 1_171_000))
 
-        # Beacon at exact +570 s from anchor (601 s + 570 s = 1171 s) DOES graduate!
+        # Beacon at literal +570 s from anchor (601 s + 570 s = 1,171 s) DOES graduate!
         # Kills `>=` -> `>` and `570` -> `600` mutants (C-S6).
         self.assertEqual(
-            tbl.refresh_existing(p, 1, 5, None, 601_000 + NEIGHBOR_GRADUATION_MIN_GAP_S * 1_000, can_graduate=True),
+            tbl.refresh_existing(p, 1, 5, None, 1_171_000, can_graduate=True),
             NeighborOutcome.GRADUATED,
         )
         self.assertTrue(tbl.is_live_established(p, 1_171_000))
@@ -164,11 +167,15 @@ class TestNeighborTableReference(unittest.TestCase):
             self.assertTrue(rw.commit(1, s))
         self.assertEqual(rw.check(1, 4), ReplayVerdict.REJECT_REPLAY)
         self.assertEqual(rw.check(1, 3), ReplayVerdict.ACCEPT_CANDIDATE)
-        # Exact 64-entry replay window boundary (C-S6): kills window 64 -> 63 mutant.
+        # Exact 64-entry replay window boundary on BOTH check and commit sides (C-S6):
+        # kills window 64 -> 63 and commit `delta >= 64` mutants.
         rw_edge = ReplayWindow()
         self.assertTrue(rw_edge.commit(1, 65))
         self.assertEqual(rw_edge.check(1, 2), ReplayVerdict.ACCEPT_CANDIDATE)
         self.assertEqual(rw_edge.check(1, 1), ReplayVerdict.REJECT_REPLAY)
+        self.assertFalse(rw_edge.commit(1, 1))
+        self.assertTrue(rw_edge.commit(1, 2))
+        self.assertFalse(rw_edge.commit(1, 2))
         # Anchor at seq=6: seq 5 missing (bit0=0), seq 4 present (bit1=1), seq 3 missing (bit2=0),
         # seq 2 present (bit3=1), seq 1 present (bit4=1) -> 0b11010 = 0x1A.
         self.assertEqual(rw.sack_bitmap_16(1, 6), 0x001A)
