@@ -1287,7 +1287,11 @@ fn ka56_build_identity_and_cross_flavour_fail_closed() {
         "companion status missing build/flav: {st}"
     );
 
-    #[cfg(not(any(feature = "insecure-bench-group", feature = "debug-plaintext-cli")))]
+    #[cfg(not(any(
+        feature = "insecure-bench-group",
+        feature = "debug-plaintext-cli",
+        feature = "bench-m3-dropper-ack"
+    )))]
     {
         // Simulate KENC storage previously written by a `bench-dev` build with a dev bond.
         let dev_store = Rc::new(RefCell::new(StoreState::default()));
