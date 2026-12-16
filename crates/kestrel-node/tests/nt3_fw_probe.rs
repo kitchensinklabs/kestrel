@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 //! End-to-end R1/R2/R3 measurement & regression probes for `NeighborTable` (Draft 3.3).
 #![allow(
     clippy::unwrap_used,

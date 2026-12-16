@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Regression probes for G4 (`ADM-3c` and `ADM-3cd`): a LoRa beacon copy with `hop_limit == 0`
 //! must NEVER consume the per-source BLE-first LoRa relay mark on either the `DropReason::Replay`
 //! or `DropReason::StaleBeacon` path.

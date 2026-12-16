@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Regression probes for `NeighborTable` and confirm-LoRa interactions (Draft 3.3, gates G2/G3/G5/G7/G8b/G9).
 #![allow(
     clippy::unwrap_used,

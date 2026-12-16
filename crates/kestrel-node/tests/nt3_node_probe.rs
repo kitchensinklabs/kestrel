@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Regression probes for node-level `NeighborTable` & KA-25 invariants (Draft 3.3, gates G1/G2/G6).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, missing_docs)]
 

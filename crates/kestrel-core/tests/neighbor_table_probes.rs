@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Regression probes for `NeighborTable` (Draft 3.3, re-audit gates G2/G3/G5/G6/G7/G9).
 //! Runs directly under `cargo test -p kestrel-core` using public APIs only.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
