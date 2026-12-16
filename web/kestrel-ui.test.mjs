@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Kestrel Console UI Security & Parity Test Suite (closes CI baseline item C9).
+// Verifies zero-innerHTML DOM construction, strict textContent rendering of adversarial
+// mesh-sourced strings, zero secret persistence in browser storage, CSP & offline assets,
+// and CRLF serial command-injection sanitization.
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+class MockTextNode {
+  constructor(data) {
+    this.nodeType = 3;
+    this.textContent = String(data);
+  }
+}
+
+class MockElement {
+  constructor(tagName, ns = null) {
+    this.nodeType = 1;
+    this.tagName = String(tagName).toUpperCase();
+    this.namespaceURI = ns;
+    this.attributes = new Map();
+    this.children = [];
+    this.style = {};
+    this.className = "";
+    this.value = "";
+    this.disabled = false;
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this._text = "";
+    this.listeners = new Map();
+  }
+
+  set innerHTML(_v) {
+    throw new Error(`SECURITY VIOLATION: innerHTML assignment attempted on <${this.tagName}>`);
+  }
+  set outerHTML(_v) {
+    throw new Error(`SECURITY VIOLATION: outerHTML assignment attempted on <${this.tagName}>`);
+  }
+  insertAdjacentHTML() {
+    throw new Error(`SECURITY VIOLATION: insertAdjacentHTML called on <${this.tagName}>`);
+  }
+
+  get textContent() {
+    if (this.children.length === 0) return this._text;
+    return this.children.map((c) => c.textContent).join("");
+  }
+  set textContent(v) {
+    this.children = [];
+    this._text = String(v);
+  }
+  get firstChild() {
+    return this.children[0] || null;
+  }
+
+  setAttribute(k, v) {
+    if (String(k).toLowerCase().startsWith("on")) {
+      throw new Error(`SECURITY VIOLATION: inline event handler attribute ${k} set on <${this.tagName}>`);
+    }
+    this.attributes.set(k, String(v));
+    if (k === "class") this.className = String(v);
+  }
+  getAttribute(k) {
+    return this.attributes.get(k) ?? null;
+  }
+  appendChild(node) {
+    this.children.push(node);
+    return node;
+  }
+  removeChild(node) {
+    const idx = this.children.indexOf(node);
+    if (idx >= 0) this.children.splice(idx, 1);
+    return node;
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this._text = "";
+    for (const n of nodes) {
+      this.children.push(typeof n === "string" ? new MockTextNode(n) : n);
+    }
+  }
+  addEventListener(type, fn) {
+    this.listeners.set(type, fn);
+  }
+  dispatchEvent() {}
+  focus() {}
+}
+
+function collectElements(node, out = []) {
+  if (node && node.nodeType === 1) {
+    out.push(node);
+    for (const ch of node.children) collectElements(ch, out);
+  }
+  return out;
+}
+
+function installMockDom() {
+  const byId = new Map();
+  const ids = [
+    "connText", "connDot", "btnDisconnect", "btnTheme", "clockChip", "rfChip",
+    "miniBoard", "miniBuild", "miniId", "miniRole", "miniKenc", "miniTxRx", "miniBle",
+    "badgeChat", "badgePeers", "badgeRules", "badgeEpoch", "badgeWd",
+    "msgList", "dmTargetSelect", "inspectorBody", "topoSvg", "piconetHubCard",
+    "uplinkTargetInput", "btnToggleBleUplink", "hubSummaryText", "piconetSlotsGrid",
+    "bleLoraBridgeCard", "bleBridgeBudgetText", "btnToggleBleLoraBridge",
+    "peerTableBody", "peerDetailBody", "statGwMaster", "btnToggleGwMaster",
+    "btnToggleOpaque", "statGwRules", "statGwAllow", "statGwDrop", "rulesTableBody",
+    "wdBase", "wdFloor", "wdPre", "wdDeaf", "wdCrc", "rfFreq", "rfModem", "rfSync",
+    "rfRegion", "rfSilicon", "rfLastLink", "txPwrSlider", "txPwrLabel",
+    "regionSelect", "btnApplyRegion", "geoClock", "geoOffset", "geoLat", "geoLon",
+    "rssiCanvas", "sparkLegend", "consoleCount", "consoleLog", "sendMode", "chatInput",
+  ];
+  for (const id of ids) byId.set(id, new MockElement("div"));
+
+  globalThis.document = {
+    documentElement: new MockElement("html"),
+    activeElement: null,
+    getElementById: (id) => byId.get(id) || null,
+    createElement: (tag) => new MockElement(tag),
+    createElementNS: (ns, tag) => new MockElement(tag, ns),
+    createTextNode: (t) => new MockTextNode(t),
+    querySelectorAll: () => [],
+    querySelector: () => null,
+  };
+  return byId;
+}
+
+const byId = installMockDom();
+const { __testHooks } = await import("./app.js");
+
+test("static security audit: web/app.js uses zero innerHTML/eval and persists only theme", () => {
+  const appSrc = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  assert.equal(/\.innerHTML\b|\.outerHTML\b|insertAdjacentHTML|document\.write|\beval\s*\(|new\s+Function\b/.test(appSrc), false);
+  const lsMatches = [...appSrc.matchAll(/localStorage\.(?:get|set)Item\(\s*["']([^"']+)["']/g)].map((m) => m[1]);
+  assert.ok(lsMatches.length > 0);
+  for (const key of lsMatches) {
+    assert.equal(key, "kestrel_theme", `unexpected localStorage key: ${key}`);
+  }
+  assert.equal(/sessionStorage|indexedDB/i.test(appSrc), false);
+});
+
+test("static security audit: web/index.html enforces CSP with zero remote assets or inline handlers", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  assert.match(html, /http-equiv="Content-Security-Policy"/i);
+  assert.match(html, /script-src 'self'/i);
+  const urls = [...html.matchAll(/https?:\/\/[^\s"'<>]+/gi)].map((m) => m[0]);
+  for (const u of urls) {
+    assert.equal(u, "http://www.w3.org/2000/svg", `index.html must not reference remote URL: ${u}`);
+  }
+  assert.equal(/\son[a-z]+\s*=/i.test(html), false, "index.html must not contain inline event handlers");
+});
+
+test("mesh-sourced XSS payloads render strictly as text nodes with zero injected elements", () => {
+  const xssPayloads = [
+    `<img src=x onerror=alert(1)>`,
+    `<script>alert("pwn")</script>`,
+    `"><svg onload=alert(2)>`,
+    `<a href="javascript:alert(3)">click</a>`,
+  ];
+
+  __testHooks.applyJsonState({
+    type: "state",
+    board: xssPayloads[0],
+    build: "4e082a2",
+    flavour: "prod",
+    node_id: "cbff8051a73113ec",
+    role: xssPayloads[1],
+    epoch: 7,
+    kenc: true,
+    radio: { ok: true, region: "US915", region_set: true, tx_ok: true, freq_hz: 917250000, sf: 9, bw_khz: 500, cr: 5, sync: "0x5464" },
+    geotz: { has_coords: true, lat_e5: 3780440, lon_e5: -12227120, utc: xssPayloads[2], hh: 12, mm: 34 },
+    ble: {
+      connected: true,
+      hub: true,
+      slots_max: 4,
+      verified: 1,
+      peers: [{ slot: 0, id: xssPayloads[3], verified: true, rssi: -45 }],
+    },
+    bridge: {
+      master: true,
+      opaque: false,
+      allow: 1,
+      drop: 0,
+      rules: [{ id: 0, sf: 1, st: xssPayloads[0], df: 0, dt: xssPayloads[1], kinds: 1, tier: 2, hops: 1, rate: 10 }],
+    },
+    peers: [{ id: "2be498e8d701046d", ep: 5, nh: 0, dm: true, sas: 123456, pin: true, ble: false }],
+    chat: [],
+  });
+
+  for (const payload of xssPayloads) {
+    __testHooks.pushMessage({
+      kind: "gw_rx",
+      fam: 1,
+      net: payload,
+      tier: 3,
+      ble: false,
+      hops: 1,
+      rssi: -70,
+      snr10: 50,
+      from: payload,
+      text: payload,
+    });
+  }
+
+  __testHooks.state.selectedMsgId = __testHooks.state.messages[0].id;
+  __testHooks.state.selectedPeerId = "2be498e8d701046d";
+  __testHooks.renderAll();
+
+  // Check every rendered container for forbidden injected tags (script, img, iframe, a).
+  for (const containerId of ["msgList", "inspectorBody", "topoSvg", "piconetSlotsGrid", "peerTableBody", "peerDetailBody", "rulesTableBody"]) {
+    const root = byId.get(containerId);
+    const elems = collectElements(root);
+    for (const node of elems) {
+      assert.equal(["SCRIPT", "IMG", "IFRAME", "OBJECT", "EMBED", "A"].includes(node.tagName), false, `unexpected <${node.tagName}> inside #${containerId}`);
+    }
+  }
+
+  // Confirm the literal text of the XSS payload survived intact as textContent (not parsed as HTML).
+  const chatText = byId.get("msgList").textContent;
+  for (const payload of xssPayloads) {
+    assert.ok(chatText.includes(payload), `chat textContent must preserve literal string: ${payload}`);
+  }
+  assert.ok(byId.get("inspectorBody").textContent.includes(xssPayloads[0]));
+  assert.ok(byId.get("rulesTableBody").textContent.includes(xssPayloads[0].slice(0, 16)));
+  assert.equal(byId.get("miniBuild").textContent, "4e082a2 (prod)");
+  // Hostile geotz.utc must be rejected to "+00:00".
+  assert.equal(__testHooks.state.geotz.utc, "+00:00");
+});
+
+test("sendCommand neutralizes CRLF and control-byte serial injection", async () => {
+  __testHooks.state.transport = "none";
+  __testHooks.state.consoleLines.length = 0;
+  await __testHooks.sendCommand("group hello\r\nfactory_reset\x00\x1b");
+  assert.equal(__testHooks.state.consoleLines.length, 1);
+  assert.equal(__testHooks.state.consoleLines[0].includes("\r"), false);
+  assert.equal(__testHooks.state.consoleLines[0].includes("\n"), false);
+  assert.ok(__testHooks.state.consoleLines[0].endsWith("> group hello factory_reset"));
+});

@@ -2,6 +2,10 @@
 // Kestrel Console — Wire, KS-BLE-1 Piconet, CBOR, and Serial Telemetry Codecs
 // Zero external dependencies; works identically in browsers (ES modules) and Node.js tests.
 
+export const BLE_MAX_FRAME_LEN = 512;
+// RFC-0006 KSLA v2 / KSLF authenticated BLE envelope overhead (37 B) around a 512 B wire frame.
+export const BLE_AUTH_MAX_FRAME_LEN = 549;
+
 export const KS_BLE_UUIDS = {
   service: "61006c13-f5e0-4462-a5b0-4142258f333c",
   tx: "206804d9-4dff-4267-b23b-33dba003c9a5",
@@ -103,7 +107,7 @@ export function decodePiconetInfo(dataViewOrBytes) {
 export function chunkBleFrame(frameBytes, msgSeq = 0, channel = 0, maxAttPayload = 244) {
   const bytes = new Uint8Array(frameBytes);
   if (maxAttPayload < 20) throw new Error("ATT payload < 20");
-  if (bytes.length === 0 || bytes.length > 512) throw new Error("invalid BLE frame len");
+  if (bytes.length === 0 || bytes.length > BLE_AUTH_MAX_FRAME_LEN) throw new Error("invalid BLE frame len");
   const chunkCap = maxAttPayload - 4;
   const chunks = [];
   let offset = 0;
@@ -139,7 +143,7 @@ export class BleChunkReassembler {
     this.channel = 0;
     this.expectedLen = 0;
     this.written = 0;
-    this.buf = new Uint8Array(512);
+    this.buf = new Uint8Array(BLE_AUTH_MAX_FRAME_LEN);
     this.startedAt = 0;
   }
 
@@ -158,7 +162,7 @@ export class BleChunkReassembler {
     const payload = chunk.subarray(4);
 
     if (isStart) {
-      if (field === 0 || field > 512 || payload.length > field) {
+      if (field === 0 || field > BLE_AUTH_MAX_FRAME_LEN || payload.length > field) {
         this.reset();
         throw new Error("invalid start chunk len");
       }
@@ -210,6 +214,27 @@ export class BleChunkReassembler {
 }
 
 /**
+ * Detect a KS-BLE-1 KSLF authenticated link-layer envelope (`"KSLF"` magic, >= 37 B).
+ */
+export function decodeKslfSummary(raw) {
+  const bytes = new Uint8Array(raw);
+  if (
+    bytes.length >= 37 &&
+    bytes[0] === 0x4b &&
+    bytes[1] === 0x53 &&
+    bytes[2] === 0x4c &&
+    bytes[3] === 0x46
+  ) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const version = dv.getUint8(4);
+    const flags = dv.getUint8(5);
+    const seq = dv.getUint32(6, true);
+    return { magic: "KSLF", version, flags, seq, totalLen: bytes.length };
+  }
+  return null;
+}
+
+/**
  * Decode RFC-0002 26-byte Kestrel v1 wire FrameHeader.
  */
 export function decodeKestrelHeader(raw) {
@@ -224,8 +249,10 @@ export function decodeKestrelHeader(raw) {
   const version = (verType >> 4) & 0x0f;
   if (version !== 1) return null;
   const frameType = verType & 0x0f;
+  if (frameType > 5) return null;
   const imm = dv.getUint8(7);
   const hopStart = imm & 0x07;
+  if (hopLimit > hopStart) return null;
   const wantAck = (imm & 0x08) !== 0;
   const okToBridge = (imm & 0x10) !== 0;
   const isBroadcast = (imm & 0x20) !== 0;
@@ -234,6 +261,7 @@ export function decodeKestrelHeader(raw) {
   const dstTag = bytesToHex(bytes.subarray(16, 20));
   const epoch = dv.getUint16(20, true);
   const seq = dv.getUint32(22, true);
+  if (epoch === 0 || seq === 0) return null;
   return {
     version,
     hopLimit,
@@ -294,4 +322,9 @@ export function formatUtcOffset(offsetMin) {
   const hh = String(Math.floor(abs / 60)).padStart(2, "0");
   const mm = String(abs % 60).padStart(2, "0");
   return `${neg ? "-" : "+"}${hh}:${mm}`;
+}
+
+export function sanitizeUtcOffset(v) {
+  const s = String(v || "").trim();
+  return /^[+-]\d{2}:\d{2}$/.test(s) ? s : "+00:00";
 }

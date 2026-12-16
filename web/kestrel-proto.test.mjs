@@ -2,14 +2,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  BLE_AUTH_MAX_FRAME_LEN,
   BleChunkReassembler,
   KS_BLE_UUIDS,
   chunkBleFrame,
   decodeKestrelHeader,
+  decodeKslfSummary,
   decodePiconetInfo,
   familyMeta,
   formatUtcOffset,
   parseSerialLine,
+  sanitizeUtcOffset,
   trustMeta,
 } from "./kestrel-proto.js";
 
@@ -91,4 +94,41 @@ test("provenance & UTC offset formatters", () => {
   assert.equal(trustMeta(2).code, "T2");
   assert.equal(formatUtcOffset(-480), "-08:00");
   assert.equal(formatUtcOffset(345), "+05:45");
+  assert.equal(sanitizeUtcOffset("-07:00"), "-07:00");
+  assert.equal(sanitizeUtcOffset("<script>"), "+00:00");
+});
+
+test("BleChunkFramer + BleChunkReassembler support 549-byte KSLF envelope and reject >549 B", () => {
+  assert.equal(BLE_AUTH_MAX_FRAME_LEN, 549);
+  const kslf = new Uint8Array(549);
+  kslf.set([0x4b, 0x53, 0x4c, 0x46, 2, 0x01], 0); // "KSLF" v2 flags=1
+  new DataView(kslf.buffer).setUint32(6, 77, true);
+  for (let i = 10; i < kslf.length; i++) kslf[i] = (i * 19) & 0xff;
+  const chunks = chunkBleFrame(kslf, 9, 0, 244);
+  const rx = new BleChunkReassembler();
+  let res = null;
+  for (const c of chunks) res = rx.push(c, 5000);
+  assert.ok(res);
+  assert.deepEqual(res.frame, kslf);
+  const summary = decodeKslfSummary(res.frame);
+  assert.deepEqual(summary, { magic: "KSLF", version: 2, flags: 1, seq: 77, totalLen: 549 });
+
+  assert.throws(() => chunkBleFrame(new Uint8Array(550), 1, 0, 244), /invalid BLE frame len/);
+});
+
+test("decodeKestrelHeader rejects RFC-0002 invalid hop_limit > hop_start and zero epoch/seq", () => {
+  const mk = (hopLimit, hopStart, epoch, seq) => {
+    const raw = new Uint8Array(26);
+    const dv = new DataView(raw.buffer);
+    dv.setUint8(0, hopLimit);
+    dv.setUint8(6, 0x10);
+    dv.setUint8(7, hopStart);
+    dv.setUint16(20, epoch, true);
+    dv.setUint32(22, seq, true);
+    return raw;
+  };
+  assert.equal(decodeKestrelHeader(mk(3, 2, 1, 1)), null);
+  assert.equal(decodeKestrelHeader(mk(0, 0, 0, 1)), null);
+  assert.equal(decodeKestrelHeader(mk(0, 0, 1, 0)), null);
+  assert.ok(decodeKestrelHeader(mk(0, 0, 1, 1)));
 });

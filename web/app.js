@@ -7,18 +7,35 @@
 import {
   KS_BLE_UUIDS,
   BleChunkReassembler,
-  chunkBleFrame,
   decodeKestrelHeader,
+  decodeKslfSummary,
   decodePiconetInfo,
   familyMeta,
   formatUtcOffset,
   parseSerialLine,
+  sanitizeUtcOffset,
   trustMeta,
 } from "./kestrel-proto.js";
 
+const VALID_REGIONS = new Set(["us915", "eu868", "eu868_1", "au915", "bench"]);
+
+function readStoredTheme() {
+  try {
+    return typeof localStorage !== "undefined" ? (localStorage.getItem("kestrel_theme") || "dark") : "dark";
+  } catch {
+    return "dark";
+  }
+}
+
+function writeStoredTheme(theme) {
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem("kestrel_theme", theme);
+  } catch {}
+}
+
 const state = {
   transport: "none", // "none" | "serial" | "ble" | "sim"
-  theme: localStorage.getItem("kestrel_theme") || "dark",
+  theme: readStoredTheme(),
   activeView: "chat",
   chatFilter: "all",
   chatSearch: "",
@@ -27,6 +44,8 @@ const state = {
 
   node: {
     board: "—",
+    build: "",
+    flavour: "",
     node_id: "—",
     role: "—",
     epoch: 0,
@@ -114,11 +133,71 @@ let msgSeqCounter = 1;
 
 const $ = (id) => document.getElementById(id);
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function el(tag, attrs = null, ...children) {
+  const node = document.createElement(tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === "className") node.className = String(v);
+      else if (k === "style" && typeof v === "string") node.setAttribute("style", v);
+      else if (k === "text") node.textContent = String(v);
+      else if (k === "value") node.value = String(v);
+      else if (k === "type") node.type = String(v);
+      else node.setAttribute(k, String(v));
+    }
+  }
+  for (const ch of children.flat()) {
+    if (ch === undefined || ch === null || ch === false) continue;
+    if (typeof ch === "string" || typeof ch === "number") {
+      node.appendChild(document.createTextNode(String(ch)));
+    } else {
+      node.appendChild(ch);
+    }
+  }
+  return node;
+}
+
+function svgEl(tag, attrs = null, ...children) {
+  const node = document.createElementNS(SVG_NS, tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === "text") node.textContent = String(v);
+      else node.setAttribute(k, String(v));
+    }
+  }
+  for (const ch of children.flat()) {
+    if (ch === undefined || ch === null || ch === false) continue;
+    if (typeof ch === "string" || typeof ch === "number") {
+      node.appendChild(document.createTextNode(String(ch)));
+    } else {
+      node.appendChild(ch);
+    }
+  }
+  return node;
+}
+
+function setChildren(parent, ...children) {
+  if (!parent) return;
+  if (typeof parent.replaceChildren === "function") {
+    parent.replaceChildren(...children.flat().filter((c) => c !== undefined && c !== null && c !== false));
+  } else {
+    while (parent.firstChild) parent.removeChild(parent.firstChild);
+    for (const ch of children.flat()) {
+      if (ch === undefined || ch === null || ch === false) continue;
+      parent.appendChild(typeof ch === "string" ? document.createTextNode(ch) : ch);
+    }
+  }
+}
+
 function applyTheme(theme) {
   state.theme = theme === "light" ? "light" : "dark";
   document.documentElement.setAttribute("data-theme", state.theme);
-  localStorage.setItem("kestrel_theme", state.theme);
-  $("btnTheme").textContent = state.theme === "dark" ? "Light" : "Dark";
+  writeStoredTheme(state.theme);
+  const btn = $("btnTheme");
+  if (btn) btn.textContent = state.theme === "dark" ? "Light" : "Dark";
   renderSparkline();
   renderTopology();
 }
@@ -188,6 +267,8 @@ function applyJsonState(obj) {
   if (!obj || typeof obj !== "object") return;
   state.node = {
     board: typeof obj.board === "string" ? obj.board.slice(0, 48) : state.node.board,
+    build: typeof obj.build === "string" ? obj.build.slice(0, 16) : state.node.build,
+    flavour: typeof obj.flavour === "string" ? obj.flavour.slice(0, 20) : state.node.flavour,
     node_id: safePeerId(obj.node_id) || state.node.node_id,
     role: typeof obj.role === "string" ? obj.role.slice(0, 24) : state.node.role,
     epoch: finiteNum(obj.epoch, state.node.epoch),
@@ -238,7 +319,17 @@ function applyJsonState(obj) {
     }
   }
   if (obj.geotz && typeof obj.geotz === "object") {
-    state.geotz = { ...state.geotz, ...obj.geotz };
+    state.geotz = {
+      has_coords: Boolean(obj.geotz.has_coords ?? state.geotz.has_coords),
+      lat_e5: finiteNum(obj.geotz.lat_e5, state.geotz.lat_e5),
+      lon_e5: finiteNum(obj.geotz.lon_e5, state.geotz.lon_e5),
+      offset_min: finiteNum(obj.geotz.offset_min, state.geotz.offset_min),
+      utc: obj.geotz.utc !== undefined ? sanitizeUtcOffset(obj.geotz.utc) : state.geotz.utc,
+      dst: Boolean(obj.geotz.dst ?? state.geotz.dst),
+      manual: Boolean(obj.geotz.manual ?? state.geotz.manual),
+      hh: finiteNum(obj.geotz.hh, state.geotz.hh),
+      mm: finiteNum(obj.geotz.mm, state.geotz.mm),
+    };
   }
   if (obj.ble && typeof obj.ble === "object") {
     const rawTarget = safePeerId(obj.ble.uplink_target);
@@ -344,12 +435,13 @@ function handleParsedSerial(parsed) {
   if (parsed.source === "log") {
     const { tag, kv } = parsed;
     if (tag === "BOOT") {
-      state.node.board = kv.board || state.node.board;
-      state.node.node_id = kv.node_id || state.node.node_id;
-      state.node.epoch = Number(kv.epoch || 0);
-      state.node.role = kv.role || state.node.role;
+      state.node.board = typeof kv.board === "string" ? kv.board.slice(0, 48) : state.node.board;
+      const bootId = safePeerId(kv.node_id);
+      if (bootId) state.node.node_id = bootId;
+      state.node.epoch = finiteNum(kv.epoch, 0);
+      state.node.role = typeof kv.role === "string" ? kv.role.slice(0, 24) : state.node.role;
       state.node.kenc = kv.kenc_flash === "true";
-      state.radio.silicon = kv.silicon || state.radio.silicon;
+      state.radio.silicon = typeof kv.silicon === "string" ? kv.silicon.slice(0, 24) : state.radio.silicon;
       state.radio.ok = kv.radio_ok === "true";
       if (kv.txpwr !== undefined && Number.isFinite(Number(kv.txpwr))) {
         state.radio.tx_dbm = Number(kv.txpwr);
@@ -431,7 +523,8 @@ function handleParsedSerial(parsed) {
     } else if (tag === "BLE_UPLINK") {
       state.ble.uplink_en = kv.enabled === "true";
       state.ble.uplink_up = kv.connected === "true";
-      if (kv.target) state.ble.uplink_target = String(kv.target).slice(0, 16);
+      const safeTgt = safePeerId(kv.target);
+      if (safeTgt.length === 16) state.ble.uplink_target = safeTgt;
       renderAll();
     } else if (tag === "RX_WATCHDOG" && kv.inst_half_db) {
       const inst = Number(kv.inst_half_db) / 2;
@@ -556,8 +649,23 @@ async function connectBle() {
         const res = bleReassembler.push(ev.target.value, Date.now());
         if (!res) return;
         state.ble.rx++;
-        const hdr = decodeKestrelHeader(res.frame);
-        if (hdr) {
+        const kslf = decodeKslfSummary(res.frame);
+        const hdr = kslf ? null : decodeKestrelHeader(res.frame);
+        if (kslf) {
+          logConsole(`[KS-BLE-1 RX] KSLF v${kslf.version} seq=${kslf.seq} len=${kslf.totalLen} B (encrypted link envelope)`);
+          pushMessage({
+            kind: "ble_kslf",
+            fam: 0,
+            net: "KS",
+            tier: 0,
+            ble: true,
+            hops: 0,
+            rssi: -46,
+            from: (info.nodeId || "BLE").slice(0, 4).toUpperCase(),
+            text: `[KS-BLE-1 KSLF v${kslf.version}] ${kslf.totalLen} B authenticated encrypted frame`,
+            okToBridge: false,
+          });
+        } else if (hdr) {
           logConsole(`[KS-BLE-1 RX] ${hdr.frameTypeName} src=${hdr.srcId} ep=${hdr.epoch} seq=${hdr.seq} len=${res.frame.length}`);
           pushMessage({
             kind: hdr.frameTypeName.toLowerCase(),
@@ -582,7 +690,7 @@ async function connectBle() {
     state.node.node_id = info.nodeId;
     state.node.role = info.roles.join("+") || "piconet";
     state.ble.connected = true;
-    state.ble.hub = Boolean(bleDevice.name && (bleDevice.name.startsWith("KS-TDONG") || bleDevice.name.startsWith("KS-T3S3")));
+    state.ble.hub = Boolean(bleDevice.name && (bleDevice.name.startsWith("KS-TDONG") || bleDevice.name.startsWith("KS-T3S3") || bleDevice.name.startsWith("KS-DONGLE")));
     setConnectionUi("ble", `BLE · ${bleDevice.name || info.nodeId.slice(0, 8)}`);
     logConsole(`Connected KS-BLE-1 (${bleDevice.name || "hub"}): node_id=${info.nodeId} roles=[${info.roles.join(",")}] max_frame=${info.maxFrameLen}`);
     renderAll();
@@ -849,6 +957,20 @@ function handleSimCommand(cmd) {
     }
     logConsole(`[KESTREL BLE_UPLINK] enabled=${state.ble.uplink_en} connected=${state.ble.uplink_up} verified=${state.ble.uplink_verified} target=${state.ble.uplink_target || "none"}`);
     renderAll();
+  } else if (c === "region" && parts[1]) {
+    const code = parts[1].toLowerCase();
+    if (VALID_REGIONS.has(code)) {
+      const profiles = {
+        us915: { region: "US915", freq_hz: 917250000, sf: 9, bw_khz: 500, cr: 5, duty_pm: 1000 },
+        eu868: { region: "EU868_G3", freq_hz: 869525000, sf: 9, bw_khz: 125, cr: 5, duty_pm: 100 },
+        eu868_1: { region: "EU868_G1", freq_hz: 868100000, sf: 9, bw_khz: 125, cr: 5, duty_pm: 10 },
+        au915: { region: "AU915", freq_hz: 917250000, sf: 9, bw_khz: 500, cr: 5, duty_pm: 1000 },
+        bench: { region: "BENCH", freq_hz: 917250000, sf: 9, bw_khz: 250, cr: 5, duty_pm: 1000 },
+      };
+      state.radio = { ...state.radio, ...profiles[code], region_set: true, tx_ok: true };
+      logConsole(`[KESTREL REGION] region=${state.radio.region} tx_ok=true`);
+      renderAll();
+    }
   } else if (c === "theme" && parts[1]) {
     state.node.theme = parts[1];
     logConsole(`[KESTREL THEME] theme=${parts[1]} persisted=true`);
@@ -887,6 +1009,12 @@ function renderHeader() {
   }
 
   $("miniBoard").textContent = state.node.board;
+  const miniBuild = $("miniBuild");
+  if (miniBuild) {
+    miniBuild.textContent = state.node.build
+      ? `${state.node.build}${state.node.flavour ? ` (${state.node.flavour})` : ""}`
+      : "—";
+  }
   $("miniId").textContent = state.node.node_id.length > 10 ? state.node.node_id.slice(0, 12) + "…" : state.node.node_id;
   $("miniRole").textContent = state.node.role;
   $("miniKenc").textContent = state.node.kenc ? "FLASH OK" : "RAM";
@@ -919,55 +1047,72 @@ function renderChat() {
   });
 
   if (filtered.length === 0) {
-    list.innerHTML = `<div class="card" style="text-align:center;color:var(--text-dim);padding:34px;">
-      No messages match this filter yet. Connect a Kestrel device over <strong>USB Serial</strong> or <strong>BLE Piconet</strong>, or click <strong>Live Demo</strong> to explore.
-    </div>`;
+    setChildren(
+      list,
+      el(
+        "div",
+        { className: "card", style: "text-align:center;color:var(--text-dim);padding:34px;" },
+        "No messages match this filter yet. Connect a Kestrel device over ",
+        el("strong", null, "USB Serial"),
+        " or ",
+        el("strong", null, "BLE Piconet"),
+        ", or click ",
+        el("strong", null, "Live Demo"),
+        " to explore."
+      )
+    );
   } else {
-    list.innerHTML = filtered.map((m) => {
+    const cards = filtered.map((m) => {
       const fm = familyMeta(m.fam, m.net);
       const tm = trustMeta(m.tier);
-      const trPill = m.ble
-        ? `<span class="pill tr-ble">BLE Piconet</span>`
-        : `<span class="pill tr-rf">LoRa RF</span>`;
-      const ackBadge = m.ack === 2
-        ? `<span style="color:var(--ok);font-weight:700;">✓✓ ACK</span>`
-        : m.ack === 1
-        ? `<span style="color:var(--text-dim);">✓ Sent</span>`
-        : "";
+      const trPill = el("span", { className: m.ble ? "pill tr-ble" : "pill tr-rf" }, m.ble ? "BLE Piconet" : "LoRa RF");
+      const ackBadge =
+        m.ack === 2
+          ? el("span", { style: "color:var(--ok);font-weight:700;" }, "✓✓ ACK")
+          : m.ack === 1
+          ? el("span", { style: "color:var(--text-dim);" }, "✓ Sent")
+          : null;
       const hopsVal = finiteNum(m.hops, 0);
       const rssiVal = finiteNum(m.rssi, 0);
-      const linkInfo = rssiVal ? `${escapeHtml(hopsVal)}H · ${escapeHtml(rssiVal)} dBm` : `${escapeHtml(hopsVal)}H`;
+      const linkInfo = rssiVal ? `${hopsVal}H · ${rssiVal} dBm` : `${hopsVal}H`;
       const sel = state.selectedMsgId === m.id ? " selected" : "";
-      return `<div class="msg-card ${escapeHtml(fm.css)}${sel}" data-msgid="${escapeHtml(m.id)}">
-        <div class="msg-meta">
-          <div class="msg-badges">
-            <span class="pill ${escapeHtml(fm.css)}">${escapeHtml(tm.marker)} ${escapeHtml(fm.name)}${m.net && m.net !== fm.short ? ` · ${escapeHtml(m.net)}` : ""}</span>
-            <span class="pill ${escapeHtml(tm.css)}">${escapeHtml(tm.code)}</span>
-            ${trPill}
-            <span class="mono" style="font-size:12px;font-weight:700;">${escapeHtml(m.from)}</span>
-            ${m.okToBridge ? `<span class="pill net-rns">ok_to_bridge</span>` : ""}
-          </div>
-          <div class="msg-right mono">
-            <span>${linkInfo}</span>
-            ${ackBadge}
-            <span>${escapeHtml(m.time)}</span>
-          </div>
-        </div>
-        <div class="msg-body">${escapeHtml(m.text)}</div>
-      </div>`;
-    }).join("");
+      const netLabel = `${tm.marker} ${fm.name}${m.net && m.net !== fm.short ? ` · ${m.net}` : ""}`;
+      return el(
+        "div",
+        { className: `msg-card ${fm.css}${sel}`, "data-msgid": String(m.id) },
+        el(
+          "div",
+          { className: "msg-meta" },
+          el(
+            "div",
+            { className: "msg-badges" },
+            el("span", { className: `pill ${fm.css}` }, netLabel),
+            el("span", { className: `pill ${tm.css}` }, tm.code),
+            trPill,
+            el("span", { className: "mono", style: "font-size:12px;font-weight:700;" }, m.from),
+            m.okToBridge ? el("span", { className: "pill net-rns" }, "ok_to_bridge") : null
+          ),
+          el("div", { className: "msg-right mono" }, el("span", null, linkInfo), ackBadge, el("span", null, m.time))
+        ),
+        el("div", { className: "msg-body" }, m.text)
+      );
+    });
+    setChildren(list, cards);
     list.scrollTop = list.scrollHeight;
   }
 
   // Populate DM target dropdown
   const sel = $("dmTargetSelect");
   const prev = sel.value;
-  sel.innerHTML = `<option value="">Select peer for DM…</option>` + state.peers.map((p) => {
-    const pid = escapeHtml(p.id);
-    const sasStr = escapeHtml(String(finiteNum(p.sas, 0)).padStart(6, "0"));
-    const label = `${escapeHtml(p.id.slice(0, 8))} ${p.dm ? `(SAS ${sasStr})` : "(unpaired)"}${p.ble ? " [BLE]" : ""}`;
-    return `<option value="${pid}">${label}</option>`;
-  }).join("");
+  const opts = [
+    el("option", { value: "" }, "Select peer for DM…"),
+    ...state.peers.map((p) => {
+      const sasStr = String(finiteNum(p.sas, 0)).padStart(6, "0");
+      const label = `${p.id.slice(0, 8)} ${p.dm ? `(SAS ${sasStr})` : "(unpaired)"}${p.ble ? " [BLE]" : ""}`;
+      return el("option", { value: p.id }, label);
+    }),
+  ];
+  setChildren(sel, opts);
   if (prev) sel.value = prev;
 
   renderInspector();
@@ -977,52 +1122,77 @@ function renderInspector() {
   const box = $("inspectorBody");
   const m = state.messages.find((x) => x.id === state.selectedMsgId);
   if (!m) {
-    box.innerHTML = `<p>Select any message in the feed to inspect its origin mesh family, non-downgrade RFC-0006 trust tier, transport, hop count, RSSI/SNR, and delivery receipt.</p>`;
+    setChildren(
+      box,
+      el(
+        "p",
+        null,
+        "Select any message in the feed to inspect its origin mesh family, non-downgrade RFC-0006 trust tier, transport, hop count, RSSI/SNR, and delivery receipt."
+      )
+    );
     return;
   }
   const fm = familyMeta(m.fam, m.net);
   const tm = trustMeta(m.tier);
   const rssiVal = finiteNum(m.rssi, 0);
   const snrVal = (finiteNum(m.snr10, 0) / 10).toFixed(1);
-  box.innerHTML = `
-    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
-      <span class="pill ${escapeHtml(fm.css)}">${escapeHtml(fm.name)}</span>
-      <span class="pill ${escapeHtml(tm.css)}">${escapeHtml(tm.code)} · ${escapeHtml(tm.label)}</span>
-    </div>
-    <p style="font-size:12px;color:var(--text-dim);margin:0 0 10px;">${escapeHtml(tm.desc)}</p>
-    <div class="mono" style="display:grid;grid-template-columns:auto 1fr;gap:5px 10px;font-size:12px;">
-      <span style="color:var(--text-faint);">src_net_family</span><strong>${escapeHtml(finiteNum(m.fam, 0))} (${escapeHtml(fm.key)})</strong>
-      <span style="color:var(--text-faint);">src_net_tag</span><strong>${escapeHtml(m.net)}</strong>
-      <span style="color:var(--text-faint);">trust_tier</span><strong>${escapeHtml(finiteNum(m.tier, 3))} (${escapeHtml(tm.code)})</strong>
-      <span style="color:var(--text-faint);">transport</span><strong>${m.ble ? "BLE 5.0 Piconet (KS-BLE-1)" : "LoRa Sub-GHz RF (0x56)"}</strong>
-      <span style="color:var(--text-faint);">sender</span><strong>${escapeHtml(m.from)}</strong>
-      <span style="color:var(--text-faint);">hops</span><strong>${escapeHtml(finiteNum(m.hops, 0))}</strong>
-      <span style="color:var(--text-faint);">rssi / snr</span><strong>${rssiVal ? `${escapeHtml(rssiVal)} dBm / ${escapeHtml(snrVal)} dB` : "local TX"}</strong>
-      <span style="color:var(--text-faint);">ack_receipt</span><strong>${m.ack === 2 ? "Verified ✓✓" : m.ack === 1 ? "Sent ✓" : "Inbound RX"}</strong>
-      <span style="color:var(--text-faint);">ok_to_bridge</span><strong>${m.okToBridge ? "true (consented)" : "false (native only)"}</strong>
-    </div>
-  `;
+  const kvRow = (label, value) => [
+    el("span", { style: "color:var(--text-faint);" }, label),
+    el("strong", null, value),
+  ];
+  setChildren(
+    box,
+    el(
+      "div",
+      { style: "display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;" },
+      el("span", { className: `pill ${fm.css}` }, fm.name),
+      el("span", { className: `pill ${tm.css}` }, `${tm.code} · ${tm.label}`)
+    ),
+    el("p", { style: "font-size:12px;color:var(--text-dim);margin:0 0 10px;" }, tm.desc),
+    el(
+      "div",
+      { className: "mono", style: "display:grid;grid-template-columns:auto 1fr;gap:5px 10px;font-size:12px;" },
+      kvRow("src_net_family", `${finiteNum(m.fam, 0)} (${fm.key})`),
+      kvRow("src_net_tag", m.net),
+      kvRow("trust_tier", `${finiteNum(m.tier, 3)} (${tm.code})`),
+      kvRow("transport", m.ble ? "BLE 5.0 Piconet (KS-BLE-1)" : "LoRa Sub-GHz RF (0x56)"),
+      kvRow("sender", m.from),
+      kvRow("hops", String(finiteNum(m.hops, 0))),
+      kvRow("rssi / snr", rssiVal ? `${rssiVal} dBm / ${snrVal} dB` : "local TX"),
+      kvRow("ack_receipt", m.ack === 2 ? "Verified ✓✓" : m.ack === 1 ? "Sent ✓" : "Inbound RX"),
+      kvRow("ok_to_bridge", m.okToBridge ? "true (consented)" : "false (native only)")
+    )
+  );
 }
 
 function renderTopology() {
   const svg = $("topoSvg");
-  const styles = getComputedStyle(document.documentElement);
-  const cKs = styles.getPropertyValue("--ks").trim();
-  const cOk = styles.getPropertyValue("--ok").trim();
-  const cBle = styles.getPropertyValue("--ble").trim();
-  const cWarn = styles.getPropertyValue("--warn").trim();
-  const cText = styles.getPropertyValue("--text").trim();
-  const cDim = styles.getPropertyValue("--text-dim").trim();
-  const cSurf = styles.getPropertyValue("--surface-2").trim();
-  const cBorder = styles.getPropertyValue("--border-strong").trim();
+  const styles = typeof getComputedStyle === "function" ? getComputedStyle(document.documentElement) : null;
+  const cssVar = (name, fallback) => (styles ? styles.getPropertyValue(name).trim() || fallback : fallback);
+  const cKs = cssVar("--ks", "#c8622e");
+  const cOk = cssVar("--ok", "#22c55e");
+  const cBle = cssVar("--ble", "#38bdf8");
+  const cWarn = cssVar("--warn", "#f59e0b");
+  const cText = cssVar("--text", "#e5e7eb");
+  const cDim = cssVar("--text-dim", "#9ca3af");
+  const cSurf = cssVar("--surface-2", "#18181b");
+  const cBorder = cssVar("--border-strong", "#3f3f46");
 
   const cx = 340, cy = 220, r = 148;
-  let out = `<defs>
-    <filter id="glow"><feGaussianBlur stdDeviation="3" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
-  </defs>`;
-  // Subtle radar rings
-  out += `<circle cx="${cx}" cy="${cy}" r="85" fill="none" stroke="${cBorder}" stroke-opacity="0.35" stroke-dasharray="3 5"/>`;
-  out += `<circle cx="${cx}" cy="${cy}" r="165" fill="none" stroke="${cBorder}" stroke-opacity="0.25" stroke-dasharray="3 5"/>`;
+  const svgNodes = [
+    svgEl(
+      "defs",
+      null,
+      svgEl(
+        "filter",
+        { id: "glow" },
+        svgEl("feGaussianBlur", { stdDeviation: "3", result: "b" }),
+        svgEl("feMerge", null, svgEl("feMergeNode", { in: "b" }), svgEl("feMergeNode", { in: "SourceGraphic" }))
+      )
+    ),
+    svgEl("circle", { cx, cy, r: 85, fill: "none", stroke: cBorder, "stroke-opacity": "0.35", "stroke-dasharray": "3 5" }),
+    svgEl("circle", { cx, cy, r: 165, fill: "none", stroke: cBorder, "stroke-opacity": "0.25", "stroke-dasharray": "3 5" }),
+  ];
 
   const peers = state.peers;
   peers.forEach((p, idx) => {
@@ -1031,39 +1201,56 @@ function renderTopology() {
     const py = cy + Math.sin(angle) * r;
     const isBle = Boolean(p.ble);
     const stroke = isBle ? cBle : p.dm ? cOk : cWarn;
-    const dash = isBle ? `stroke-dasharray="7 5"` : "";
-    out += `<line x1="${cx}" y1="${cy}" x2="${px}" y2="${py}" stroke="${stroke}" stroke-width="2.5" ${dash} />`;
-    const mx = (cx + px) / 2, my = (cy + py) / 2;
-    out += `<rect x="${mx - 26}" y="${my - 10}" width="52" height="18" rx="9" fill="${cSurf}" stroke="${stroke}" stroke-width="1"/>`;
-    out += `<text x="${mx}" y="${my + 3}" text-anchor="middle" fill="${stroke}" font-size="10" font-weight="700" class="mono">${isBle ? "BLE" : p.nh ? "RELAY" : "LoRa"}</text>`;
+    const lineAttrs = { x1: cx, y1: cy, x2: px, y2: py, stroke, "stroke-width": "2.5" };
+    if (isBle) lineAttrs["stroke-dasharray"] = "7 5";
+    svgNodes.push(svgEl("line", lineAttrs));
 
-    const selRing = state.selectedPeerId === p.id ? `<circle cx="${px}" cy="${py}" r="33" fill="none" stroke="${cKs}" stroke-width="2.5"/>` : "";
-    const pidEsc = escapeHtml(p.id);
-    const shortIdEsc = escapeHtml(p.id.slice(0, 4).toUpperCase());
-    const sasEsc = escapeHtml(String(finiteNum(p.sas, 0)).padStart(6, "0"));
-    const epEsc = escapeHtml(finiteNum(p.ep, 0));
-    out += `<g class="topo-node" data-peerid="${pidEsc}" style="cursor:pointer;">
-      ${selRing}
-      <circle cx="${px}" cy="${py}" r="26" fill="${cSurf}" stroke="${stroke}" stroke-width="2.5"/>
-      <text x="${px}" y="${py + 4}" text-anchor="middle" fill="${cText}" font-size="11" font-weight="700" class="mono">${shortIdEsc}</text>
-      <text x="${px}" y="${py + 42}" text-anchor="middle" fill="${cDim}" font-size="10.5" class="mono">${p.dm ? `SAS ${sasEsc}` : `EP ${epEsc}`}${p.pin ? " ★" : ""}</text>
-    </g>`;
+    const mx = (cx + px) / 2, my = (cy + py) / 2;
+    svgNodes.push(svgEl("rect", { x: mx - 26, y: my - 10, width: 52, height: 18, rx: 9, fill: cSurf, stroke, "stroke-width": "1" }));
+    svgNodes.push(
+      svgEl(
+        "text",
+        { x: mx, y: my + 3, "text-anchor": "middle", fill: stroke, "font-size": "10", "font-weight": "700", class: "mono" },
+        isBle ? "BLE" : p.nh ? "RELAY" : "LoRa"
+      )
+    );
+
+    const shortId = p.id.slice(0, 4).toUpperCase();
+    const sasStr = String(finiteNum(p.sas, 0)).padStart(6, "0");
+    const epStr = String(finiteNum(p.ep, 0));
+    const nodeGroup = svgEl(
+      "g",
+      { class: "topo-node", "data-peerid": p.id, style: "cursor:pointer;" },
+      state.selectedPeerId === p.id
+        ? svgEl("circle", { cx: px, cy: py, r: 33, fill: "none", stroke: cKs, "stroke-width": "2.5" })
+        : null,
+      svgEl("circle", { cx: px, cy: py, r: 26, fill: cSurf, stroke, "stroke-width": "2.5" }),
+      svgEl("text", { x: px, y: py + 4, "text-anchor": "middle", fill: cText, "font-size": "11", "font-weight": "700", class: "mono" }, shortId),
+      svgEl(
+        "text",
+        { x: px, y: py + 42, "text-anchor": "middle", fill: cDim, "font-size": "10.5", class: "mono" },
+        `${p.dm ? `SAS ${sasStr}` : `EP ${epStr}`}${p.pin ? " ★" : ""}`
+      )
+    );
+    nodeGroup.addEventListener("click", () => {
+      state.selectedPeerId = p.id;
+      renderTopology();
+    });
+    svgNodes.push(nodeGroup);
   });
 
   // Center Local Node
-  out += `<g>
-    <circle cx="${cx}" cy="${cy}" r="36" fill="${cSurf}" stroke="${cKs}" stroke-width="3" filter="url(#glow)"/>
-    <text x="${cx}" y="${cy + 4}" text-anchor="middle" fill="${cKs}" font-size="12" font-weight="800" class="mono">LOCAL</text>
-    <text x="${cx}" y="${cy + 52}" text-anchor="middle" fill="${cText}" font-size="11" font-weight="600" class="mono">${escapeHtml(state.node.board)}</text>
-  </g>`;
+  svgNodes.push(
+    svgEl(
+      "g",
+      null,
+      svgEl("circle", { cx, cy, r: 36, fill: cSurf, stroke: cKs, "stroke-width": "3", filter: "url(#glow)" }),
+      svgEl("text", { x: cx, y: cy + 4, "text-anchor": "middle", fill: cKs, "font-size": "12", "font-weight": "800", class: "mono" }, "LOCAL"),
+      svgEl("text", { x: cx, y: cy + 52, "text-anchor": "middle", fill: cText, "font-size": "11", "font-weight": "600", class: "mono" }, state.node.board)
+    )
+  );
 
-  svg.innerHTML = out;
-  svg.querySelectorAll(".topo-node").forEach((g) => {
-    g.addEventListener("click", () => {
-      state.selectedPeerId = g.getAttribute("data-peerid");
-      renderTopology();
-    });
-  });
+  setChildren(svg, svgNodes);
 
   // BLE 5.0 Piconet Hub & Cross-Link Slots Panel (only shown on BLE hub boards)
   const hubCard = $("piconetHubCard");
@@ -1109,32 +1296,42 @@ function renderTopology() {
       if (bp && Number.isFinite(Number(bp.slot))) bySlot.set(Number(bp.slot), bp);
     }
     const maxSlots = Math.max(1, Math.min(4, finiteNum(state.ble.slots_max, 4)));
-    let cardsHtml = "";
+    const slotCards = [];
     for (let s = 0; s < maxSlots; s++) {
       const bp = bySlot.get(s);
       const isUplinkSlot = s === 3 && state.ble.uplink_en;
-      const roleLabel = isUplinkSlot
-        ? `UPLINK → ${escapeHtml(shortTarget)}`
-        : "PERIPHERAL SLOT";
+      const roleLabel = isUplinkSlot ? `UPLINK → ${shortTarget}` : "PERIPHERAL SLOT";
       const connected = Boolean(bp);
       const verified = Boolean(bp && bp.verified);
-      const peerId = connected && bp.id && bp.id !== "0000000000000000"
-        ? escapeHtml(String(bp.id).slice(0, 12)) + "…"
-        : connected ? "CONNECTED (awaiting BleLinkAuth)" : (isUplinkSlot ? "SCANNING…" : "ADVERTISING");
+      const peerId =
+        connected && bp.id && bp.id !== "0000000000000000"
+          ? `${String(bp.id).slice(0, 12)}…`
+          : connected
+          ? "CONNECTED (awaiting BleLinkAuth)"
+          : isUplinkSlot
+          ? "SCANNING…"
+          : "ADVERTISING";
       const rssiTxt = connected && Number.isFinite(Number(bp.rssi)) ? `${bp.rssi} dBm` : "—";
       const badgeCls = connected ? (verified ? "pill tier-0" : "pill tier-2") : "pill net-ext";
-      const badgeTxt = connected ? (verified ? "VERIFIED ✓" : "UNVERIFIED") : (isUplinkSlot ? "SCAN" : "OPEN");
-      cardsHtml += `<div style="padding:10px 12px;border-radius:10px;background:var(--bg);border:1px solid ${connected ? (verified ? "var(--ok)" : "var(--ble)") : "var(--border)"};">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
-          <span class="mono" style="font-size:11px;font-weight:700;color:var(--text-dim);">SLOT ${s}</span>
-          <span class="${badgeCls}">${badgeTxt}</span>
-        </div>
-        <div style="font-size:11px;color:var(--ble);font-weight:600;margin-bottom:3px;">${roleLabel}</div>
-        <div class="mono" style="font-size:12px;font-weight:700;color:var(--text);">${peerId}</div>
-        <div class="mono" style="font-size:11px;color:var(--text-dim);margin-top:2px;">RSSI: ${escapeHtml(rssiTxt)}</div>
-      </div>`;
+      const badgeTxt = connected ? (verified ? "VERIFIED ✓" : "UNVERIFIED") : isUplinkSlot ? "SCAN" : "OPEN";
+      const borderCol = connected ? (verified ? "var(--ok)" : "var(--ble)") : "var(--border)";
+      slotCards.push(
+        el(
+          "div",
+          { style: `padding:10px 12px;border-radius:10px;background:var(--bg);border:1px solid ${borderCol};` },
+          el(
+            "div",
+            { style: "display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;" },
+            el("span", { className: "mono", style: "font-size:11px;font-weight:700;color:var(--text-dim);" }, `SLOT ${s}`),
+            el("span", { className: badgeCls }, badgeTxt)
+          ),
+          el("div", { style: "font-size:11px;color:var(--ble);font-weight:600;margin-bottom:3px;" }, roleLabel),
+          el("div", { className: "mono", style: "font-size:12px;font-weight:700;color:var(--text);" }, peerId),
+          el("div", { className: "mono", style: "font-size:11px;color:var(--text-dim);margin-top:2px;" }, `RSSI: ${rssiTxt}`)
+        )
+      );
     }
-    slotsGrid.innerHTML = cardsHtml;
+    setChildren(slotsGrid, slotCards);
   }
 
   // Opt-In BLE -> LoRa Bridge Card (shown on LoRa-equipped nodes)
@@ -1168,61 +1365,83 @@ function renderTopology() {
   // Peer Table
   const tbody = $("peerTableBody");
   if (peers.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="7" style="color:var(--text-dim);text-align:center;padding:18px;">No verified peers in KeyStore yet. Send a Beacon to discover peers.</td></tr>`;
+    setChildren(
+      tbody,
+      el(
+        "tr",
+        null,
+        el(
+          "td",
+          { colspan: "7", style: "color:var(--text-dim);text-align:center;padding:18px;" },
+          "No verified peers in KeyStore yet. Send a Beacon to discover peers."
+        )
+      )
+    );
   } else {
-    tbody.innerHTML = peers.map((p) => {
-      const pidEsc = escapeHtml(p.id);
-      const epEsc = escapeHtml(finiteNum(p.ep, 0));
+    const rows = peers.map((p) => {
+      const epStr = String(finiteNum(p.ep, 0));
       const nhVal = finiteNum(p.nh, 0);
-      const sasEsc = escapeHtml(String(finiteNum(p.sas, 0)).padStart(6, "0"));
-      return `<tr>
-      <td class="mono"><strong>${pidEsc}</strong></td>
-      <td>${p.ble ? `<span class="pill tr-ble">BLE Piconet</span>` : `<span class="pill tr-rf">LoRa RF</span>`}</td>
-      <td class="mono">${epEsc}</td>
-      <td class="mono">${nhVal ? `0x${escapeHtml(nhVal.toString(16).padStart(4, "0"))}` : "Direct"}</td>
-      <td class="mono">${p.dm ? `<span class="pill tier-0">${sasEsc}</span>` : "—"}</td>
-      <td>${p.pin ? `<span class="pill net-mt">Pinned</span>` : "Observed"}</td>
-      <td style="display:flex;gap:5px;">
-        <button class="btn sm" data-act="pair" data-id="${pidEsc}">Pair</button>
-        <button class="btn sm" data-act="pin" data-id="${pidEsc}">Pin</button>
-        <button class="btn sm" data-act="inspect-peer" data-id="${pidEsc}">Inspect</button>
-      </td>
-    </tr>`;
-    }).join("");
+      const sasStr = String(finiteNum(p.sas, 0)).padStart(6, "0");
+      return el(
+        "tr",
+        null,
+        el("td", { className: "mono" }, el("strong", null, p.id)),
+        el("td", null, el("span", { className: p.ble ? "pill tr-ble" : "pill tr-rf" }, p.ble ? "BLE Piconet" : "LoRa RF")),
+        el("td", { className: "mono" }, epStr),
+        el("td", { className: "mono" }, nhVal ? `0x${nhVal.toString(16).padStart(4, "0")}` : "Direct"),
+        el("td", { className: "mono" }, p.dm ? el("span", { className: "pill tier-0" }, sasStr) : "—"),
+        el("td", null, p.pin ? el("span", { className: "pill net-mt" }, "Pinned") : "Observed"),
+        el(
+          "td",
+          { style: "display:flex;gap:5px;" },
+          el("button", { className: "btn sm", "data-act": "pair", "data-id": p.id }, "Pair"),
+          el("button", { className: "btn sm", "data-act": "pin", "data-id": p.id }, "Pin"),
+          el("button", { className: "btn sm", "data-act": "inspect-peer", "data-id": p.id }, "Inspect")
+        )
+      );
+    });
+    setChildren(tbody, rows);
   }
 
   // Peer Detail Card
   const detail = $("peerDetailBody");
   const sp = peers.find((x) => x.id === state.selectedPeerId);
   if (!sp) {
-    detail.innerHTML = `<p>Click any peer in the topology graph or table to inspect its Noise_IK SAS code, NextHop route, and BLE piconet status.</p>`;
+    setChildren(
+      detail,
+      el("p", null, "Click any peer in the topology graph or table to inspect its Noise_IK SAS code, NextHop route, and BLE piconet status.")
+    );
   } else {
-    const spSasEsc = escapeHtml(String(finiteNum(sp.sas, 0)).padStart(6, "0"));
-    detail.innerHTML = `
-      <div class="mono" style="font-size:15px;font-weight:700;margin-bottom:8px;">${escapeHtml(sp.id)}</div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">
-        ${sp.ble ? `<span class="pill tr-ble">BLE 5.0 Piconet</span>` : `<span class="pill tr-rf">LoRa RF</span>`}
-        ${sp.pin ? `<span class="pill net-mt">Pinned KeyStore</span>` : `<span class="pill net-ext">Observed Partition</span>`}
-      </div>
-      <div style="padding:12px;border-radius:10px;background:var(--bg);border:1px solid var(--border);margin-bottom:12px;text-align:center;">
-        <div style="font-size:11px;color:var(--text-dim);text-transform:uppercase;">6-Digit Noise_IK SAS</div>
-        <div class="mono" style="font-size:26px;font-weight:800;color:var(--ok);letter-spacing:0.12em;">${sp.dm ? spSasEsc : "UNPAIRED"}</div>
-      </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <button class="btn primary sm" id="btnDetailPair">Initiate Noise_IK</button>
-        <button class="btn sm" id="btnDetailPin">Pin Peer (KENC)</button>
-        <button class="btn sm" id="btnDetailDm">Open DM in Chat</button>
-      </div>
-    `;
-    $("btnDetailPair").onclick = () => sendCommand(sp.ble ? `ble_pair ${sp.id}` : `dm_init ${sp.id}`);
-    $("btnDetailPin").onclick = () => sendCommand(`pin ${sp.id}`);
-    $("btnDetailDm").onclick = () => {
+    const spSasStr = String(finiteNum(sp.sas, 0)).padStart(6, "0");
+    const btnPair = el("button", { className: "btn primary sm", id: "btnDetailPair" }, "Initiate Noise_IK");
+    const btnPin = el("button", { className: "btn sm", id: "btnDetailPin" }, "Pin Peer (KENC)");
+    const btnDm = el("button", { className: "btn sm", id: "btnDetailDm" }, "Open DM in Chat");
+    btnPair.onclick = () => sendCommand(sp.ble ? `ble_pair ${sp.id}` : `dm_init ${sp.id}`);
+    btnPin.onclick = () => sendCommand(`pin ${sp.id}`);
+    btnDm.onclick = () => {
       switchView("chat");
       $("sendMode").value = sp.ble ? "ble_dm" : "dm";
       $("dmTargetSelect").value = sp.id;
-      syncComposerMode();
+      $("sendMode").dispatchEvent(new Event("change"));
       $("chatInput").focus();
     };
+    setChildren(
+      detail,
+      el("div", { className: "mono", style: "font-size:15px;font-weight:700;margin-bottom:8px;" }, sp.id),
+      el(
+        "div",
+        { style: "display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;" },
+        el("span", { className: sp.ble ? "pill tr-ble" : "pill tr-rf" }, sp.ble ? "BLE 5.0 Piconet" : "LoRa RF"),
+        el("span", { className: sp.pin ? "pill net-mt" : "pill net-ext" }, sp.pin ? "Pinned KeyStore" : "Observed Partition")
+      ),
+      el(
+        "div",
+        { style: "padding:12px;border-radius:10px;background:var(--bg);border:1px solid var(--border);margin-bottom:12px;text-align:center;" },
+        el("div", { style: "font-size:11px;color:var(--text-dim);text-transform:uppercase;" }, "6-Digit Noise_IK SAS"),
+        el("div", { className: "mono", style: "font-size:26px;font-weight:800;color:var(--ok);letter-spacing:0.12em;" }, sp.dm ? spSasStr : "UNPAIRED")
+      ),
+      el("div", { style: "display:flex;gap:8px;flex-wrap:wrap;" }, btnPair, btnPin, btnDm)
+    );
   }
 }
 
@@ -1238,30 +1457,46 @@ function renderBridge() {
 
   const tbody = $("rulesTableBody");
   if (b.rules.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="7" style="color:var(--text-dim);text-align:center;padding:18px;">No bridge rules installed (fail-closed default). Create one above.</td></tr>`;
+    setChildren(
+      tbody,
+      el(
+        "tr",
+        null,
+        el(
+          "td",
+          { colspan: "7", style: "color:var(--text-dim);text-align:center;padding:18px;" },
+          "No bridge rules installed (fail-closed default). Create one above."
+        )
+      )
+    );
   } else {
-    tbody.innerHTML = b.rules.map((r) => {
+    const rows = b.rules.map((r) => {
       const sf = familyMeta(r.sf, r.st);
       const df = familyMeta(r.df, r.dt);
       const kinds = [r.kinds & 1 ? "Text" : "", r.kinds & 2 ? "Pos" : "", r.kinds & 4 ? "Telem" : ""].filter(Boolean).join(", ");
-      const idEsc = escapeHtml(finiteNum(r.id, 0));
+      const idStr = String(finiteNum(r.id, 0));
       const tierNum = Math.min(3, Math.max(0, finiteNum(r.tier, 3)));
-      const hopsEsc = escapeHtml(finiteNum(r.hops, 1));
-      const rateEsc = escapeHtml(finiteNum(r.rate, 1));
-      return `<tr>
-        <td class="mono">#${idEsc}</td>
-        <td>
-          <span class="pill ${escapeHtml(sf.css)}">${escapeHtml(sf.short)}:${escapeHtml(r.st)}</span>
-          →
-          <span class="pill ${escapeHtml(df.css)}">${escapeHtml(df.short)}:${escapeHtml(r.dt)}</span>
-        </td>
-        <td>${escapeHtml(kinds || "—")}</td>
-        <td><span class="pill tier-${tierNum}">≤ T${tierNum}</span></td>
-        <td class="mono">${hopsEsc}</td>
-        <td class="mono">${rateEsc}/min</td>
-        <td><button class="btn sm danger" data-delrule="${idEsc}">Delete</button></td>
-      </tr>`;
-    }).join("");
+      const hopsStr = String(finiteNum(r.hops, 1));
+      const rateStr = String(finiteNum(r.rate, 1));
+      return el(
+        "tr",
+        null,
+        el("td", { className: "mono" }, `#${idStr}`),
+        el(
+          "td",
+          null,
+          el("span", { className: `pill ${sf.css}` }, `${sf.short}:${r.st}`),
+          " → ",
+          el("span", { className: `pill ${df.css}` }, `${df.short}:${r.dt}`)
+        ),
+        el("td", null, kinds || "—"),
+        el("td", null, el("span", { className: `pill tier-${tierNum}` }, `≤ T${tierNum}`)),
+        el("td", { className: "mono" }, hopsStr),
+        el("td", { className: "mono" }, `${rateStr}/min`),
+        el("td", null, el("button", { className: "btn sm danger", "data-delrule": idStr }, "Delete"))
+      );
+    });
+    setChildren(tbody, rows);
   }
 }
 
@@ -1293,6 +1528,17 @@ function renderRadio() {
     : (r.rssi ? `${r.rssi} dBm / ${(r.snr10 / 10).toFixed(1)} dB` : "—");
   $("txPwrSlider").disabled = isBleOnly;
   $("txPwrSlider").max = String(r.tx_max_drive_dbm ?? 14);
+  const regSel = $("regionSelect");
+  const regBtn = $("btnApplyRegion");
+  if (regSel && regBtn) {
+    const bleReadOnly = state.transport === "ble";
+    regSel.disabled = isBleOnly || bleReadOnly;
+    regBtn.disabled = isBleOnly || bleReadOnly;
+    const regMap = { US915: "us915", EU868_G3: "eu868", EU868_G1: "eu868_1", AU915: "au915", BENCH: "bench" };
+    if (regMap[r.region] && document.activeElement !== regSel) {
+      regSel.value = regMap[r.region];
+    }
+  }
   if (isBleOnly) {
     $("txPwrLabel").textContent = "BLE-Only Hub (No LoRa PA)";
   } else if (r.tx_dbm === null || r.tx_dbm === undefined) {
@@ -1319,8 +1565,9 @@ function renderRadio() {
 
 function renderSparkline() {
   const canvas = $("rssiCanvas");
-  if (!canvas) return;
+  if (!canvas || typeof canvas.getContext !== "function") return;
   const ctx = canvas.getContext("2d");
+  if (!ctx) return;
   const w = canvas.width, h = canvas.height;
   const styles = getComputedStyle(document.documentElement);
   const bg = styles.getPropertyValue("--bg").trim();
@@ -1407,10 +1654,6 @@ function switchView(name) {
   if (mainPane) mainPane.scrollTop = 0;
   if (name === "radio") renderSparkline();
   if (name === "topology") renderTopology();
-}
-
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
 // ---------------------------------------------------------------------------
@@ -1580,6 +1823,13 @@ function init() {
     }
   });
   $("btnApplyTxPwr").onclick = () => sendCommand(`txpwr ${$("txPwrSlider").value}`);
+  const regBtn = $("btnApplyRegion");
+  if (regBtn) {
+    regBtn.onclick = () => {
+      const code = ($("regionSelect")?.value || "").trim().toLowerCase();
+      if (VALID_REGIONS.has(code)) sendCommand(`region ${code}`);
+    };
+  }
 
   $("geoForm").addEventListener("submit", (ev) => {
     ev.preventDefault();
@@ -1623,4 +1873,21 @@ function init() {
   renderAll();
 }
 
-init();
+if (typeof document !== "undefined" && typeof window !== "undefined") {
+  init();
+}
+
+export const __testHooks = {
+  state,
+  applyJsonState,
+  handleParsedSerial,
+  pushMessage,
+  renderHeader,
+  renderChat,
+  renderInspector,
+  renderTopology,
+  renderBridge,
+  renderRadio,
+  renderAll,
+  sendCommand,
+};

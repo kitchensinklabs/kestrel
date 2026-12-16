@@ -40,8 +40,8 @@ jobs:
         run: |
           (cd firmware/kestrel-bench-app && cargo clippy --all-targets -- -D warnings && cargo test)
           (cd firmware/kestrel-bench-app && cargo clippy --all-targets --features insecure-bench-group,debug-plaintext-cli -- -D warnings && cargo test --features insecure-bench-group,debug-plaintext-cli)
-      - name: Web Console protocol unit tests
-        run: node --test web/kestrel-proto.test.mjs
+      - name: Web Console protocol & UI security tests
+        run: node --test web/kestrel-proto.test.mjs web/kestrel-ui.test.mjs
       - name: C11 FFI static library & ABI integration test
         run: |
           cargo build -p kestrel-ffi --release
