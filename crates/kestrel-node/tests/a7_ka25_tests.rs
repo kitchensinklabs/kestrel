@@ -10,15 +10,19 @@
 //! Covers:
 //! - Draft 3.4 Test 9b (iii): hard per-window cap (`<= 8`) and carry cap (`avail <= 2`) across
 //!   window transitions, bursts, and quiet gaps.
-//! - Draft 3.4 Test 9b (v): 20 honest nodes booting together with realistic jitter and 600..660 s
-//!   periodic beacons are all 20/20 admitted within 660 s (no attacker).
+//! - Draft 3.4 Test 9b (v): 20 honest nodes booting together with realistic boot jitter and full
+//!   RFC-0004 §2.5 `0..60 s` periodic beacon jitter are all 20/20 admitted within `685 s` (no attacker).
 //! - Draft 3.4 Test 9b (vi) node level: `needs_drop`, SRAM footprint bound, and distinct
-//!   per-boot TRNG secrets yielding distinct observable sub-window phases on real `KestrelNode`s.
+//!   per-boot TRNG secrets yielding distinct observable sub-window phases on real `KestrelNode`s
+//!   (internal-SRAM/DRAM non-PSRAM placement on ESP32-S3 `.bss` and ESP32-P4 main stack is
+//!   verified via ELF linker-map checks; nRF52840 has no PSRAM).
 //! - All 6 `@claude-kestrel` firmware brand-new classification tests (`1797424154312-e5f8d5f7` +
-//!   `1797424158296-e8344f46`) plus A4 tombstone re-entry watermark-ratchet anti-replay test.
+//!   `1797424158296-e8344f46`), DM-session-only protected classification (`S6`), plus A4 tombstone
+//!   re-entry and M1 later-probationary-refresh watermark-ratchet anti-replay tests.
 
 use kestrel_core::crypto::{hkdf_expand_32, NodeIdentity};
 use kestrel_core::group::{GroupChannel, GroupMode};
+use kestrel_core::noise::NoiseHandshake;
 use kestrel_core::routing::{
     Ka25Gate, NeighborOutcome, NodeRole, KA25_MAX_CARRY_SLOTS, KA25_SUBWINDOW_MS, KA25_WINDOW_MS,
     MAX_NEIGHBORS, NEIGHBOR_FRESH_MS,
@@ -167,18 +171,23 @@ fn test_9b_v_twenty_honest_nodes_cold_boot_all_admitted_within_660s() {
     // Schedule each peer's realistic Kestrel beacon cadence:
     // - Boot burst 1: ~1.5 s + peer boot jitter (0..1800 ms)
     // - Boot burst 2: +20 s + jitter
-    // - Periodic beacon 1: +600..655 s (RFC-0004 §2.5: 600 s + 0..60 s CSPRNG jitter)
+    // Exact `BenchApp` firmware beacon cadence (lib.rs:4590-4605, 5801-5802; RFC-0004 §2.5):
+    // - Boot beacon 1: 1.5 s + (nid[0] ^ nid[7]) * 12 ms (`0..3_060 ms`)
+    // - Boot beacon 2: t1 + 20 s + `0..4_000 ms` CSPRNG jitter
+    // - Periodic beacon 1: t2 + 600 s + `0..60_000 ms` CSPRNG jitter (`<= 689 s`)
     let mut events: Vec<(u64, usize, u32)> = Vec::new();
     for (idx, p) in peers.iter().enumerate() {
-        let h = hkdf_expand_32(&[0x55u8; 32], &[b"a7-9b-v-jitter", p.node_id()]);
-        let boot_jitter_ms = u64::from(u16::from_le_bytes([h[0], h[1]])) % 1_800;
-        let periodic_jitter_ms = u64::from(u16::from_le_bytes([h[2], h[3]])) % 35_000;
+        let nid = p.node_id();
+        let h = hkdf_expand_32(&[0x55u8; 32], &[b"a7-9b-v-jitter", nid]);
+        let boot_jitter_ms = u64::from(nid[0] ^ nid[7]) * 12;
+        let burst2_jitter_ms = u64::from(u16::from_le_bytes([h[0], h[1]])) % 4_000;
+        let periodic_jitter_ms = u64::from(u16::from_le_bytes([h[2], h[3]])) % 60_000;
         let t1 = 1_500 + boot_jitter_ms;
-        let t2 = t1 + 20_000;
+        let t2 = t1 + 20_000 + burst2_jitter_ms;
         let t3 = t2 + 600_000 + periodic_jitter_ms;
         assert!(
-            t3 <= 660_000,
-            "all scheduled beacons must fall within 660 s"
+            t3 <= 689_000,
+            "all scheduled beacons must fall within the true 688.6 s BenchApp cadence bound"
         );
         events.push((t1, idx, 1));
         events.push((t2, idx, 2));
@@ -196,7 +205,7 @@ fn test_9b_v_twenty_honest_nodes_cold_boot_all_admitted_within_660s() {
         .count();
     assert_eq!(
         admitted, 20,
-        "Test 9b (v): all 20/20 cold-booting honest nodes must be admitted within 660 s, got {admitted}/20"
+        "Test 9b (v): all 20/20 cold-booting honest nodes under real BenchApp 0..60 s jitter must be admitted within 689 s, got {admitted}/20"
     );
 }
 
@@ -409,6 +418,53 @@ fn claude_kestrel_firmware_classification_matrix() {
         r_grp.event
     );
     assert!(node.neighbor_table().contains(grp_peer.node_id()));
+
+    // S6: DM-session-only protected peer (NOT pinned, NOT in KeyStore, NOT in NeighborTable,
+    // NOT in any group — protected solely by an active Noise_IK `DmSession`) -> `known`!
+    let dm_peer = make_id("a7-cls-dm-only");
+    let (_, dm_sess) = {
+        let nid = node.identity();
+        let mut hi = NoiseHandshake::new(
+            &dm_peer,
+            *nid.node_id(),
+            *nid.ed_pub(),
+            *nid.x_pub(),
+            true,
+            [0xA1u8; 32],
+            None,
+        )
+        .unwrap();
+        let mut hr = NoiseHandshake::new(
+            nid,
+            *dm_peer.node_id(),
+            *dm_peer.ed_pub(),
+            *dm_peer.x_pub(),
+            false,
+            [0xA2u8; 32],
+            None,
+        )
+        .unwrap();
+        let mut m1 = [0u8; 160];
+        let mut m2 = [0u8; 160];
+        let mut pt = [0u8; 64];
+        let n1 = hi.write_msg1(&[], &mut m1).unwrap();
+        hr.read_msg1(&m1[..n1], &mut pt).unwrap();
+        let (n2, s_node) = hr.write_msg2(&[], &mut m2).unwrap();
+        let (_, s_peer) = hi.try_read_msg2(&m2[..n2], &mut pt).unwrap();
+        (s_peer, s_node)
+    };
+    node.install_dm_session(*dm_peer.node_id(), dm_sess)
+        .unwrap();
+    assert!(node.keystore().get(dm_peer.node_id()).is_none());
+    assert!(!node.neighbor_table().contains(dm_peer.node_id()));
+    let r_dm = rx(&mut node, &beacon(&dm_peer, 1, 1, 0, 0), win_start + 9_500);
+    assert!(
+        matches!(r_dm.event, RxEvent::BeaconAccepted { .. }),
+        "S6: DM-session-only protected peer (not in KeyStore) must bypass saturated KA-25, got {:?}",
+        r_dm.event
+    );
+    assert!(node.neighbor_table().contains(dm_peer.node_id()));
+    assert!(node.keystore().get(dm_peer.node_id()).is_some());
 }
 
 /// `@claude-kestrel` Firmware Classification Test 4 (Draft 3.4 A4 Tombstoned-Established Re-Entry):
@@ -573,4 +629,94 @@ fn claude_kestrel_a4_tombstoned_established_reentry_vs_evicted_probationary() {
         r_newer.event
     );
     assert!(node.neighbor_table().contains(departed_est.node_id()));
+}
+
+/// Audit M1 regression: every verified hop-0 LoRa refresh of a re-entered probationary identity
+/// MUST advance its existing `WatermarkStore` tombstone watermark. Otherwise a *later* beacon
+/// (`(1, 12)`) recorded while probationary and replayed after probationary eviction + KeyStore /
+/// replay-table churn would look newer than the `(1, 11)` re-entry tombstone and bypass KA-25!
+#[test]
+fn m1_later_probationary_refresh_ratchets_tombstone_preventing_replay_bypass() {
+    let mut node = mk_node_with_secret("a7-m1-node", [0x91u8; 32]);
+    let x = make_id("a7-m1-peer-x");
+
+    // 1. Graduate X on hop-0 LoRa up to `(1, 10)` and evict it into `neighbor_tombstones` at `(1, 10)`.
+    assert!(matches!(
+        rx(&mut node, &beacon(&x, 1, 9, 0, 0), 10_000).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    assert!(matches!(
+        rx(&mut node, &beacon(&x, 1, 10, 0, 0), 610_000).event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    assert!(node.neighbor_table().is_established(x.node_id()));
+
+    let mut t = 620_000 + NEIGHBOR_FRESH_MS + 60_000;
+    for i in 0..MAX_NEIGHBORS {
+        let filler = make_id(&format!("a7-m1-fill1-{i}"));
+        assert!(matches!(
+            rx(&mut node, &beacon(&filler, 1, 1, 0, 0), t).event,
+            RxEvent::BeaconAccepted { .. }
+        ));
+        t += 1_500;
+    }
+    assert!(!node.neighbor_table().contains(x.node_id()));
+    assert!(node.neighbor_tombstones().contains(x.node_id()));
+    assert!(node.keystore().get(x.node_id()).is_none());
+
+    // 2. X returns on hop-0 LoRa with `(1, 11)`: A4 re-entry into probationary slot; tombstone -> `(1, 11)`.
+    let t_re = t + NEIGHBOR_FRESH_MS + 60_000;
+    let r_11 = rx(&mut node, &beacon(&x, 1, 11, 0, 0), t_re);
+    assert!(matches!(r_11.event, RxEvent::BeaconAccepted { .. }));
+    assert_eq!(r_11.neighbor_outcome, NeighborOutcome::AdmittedProbationary);
+    assert!(node.neighbor_table().contains(x.node_id()));
+    assert!(!node.neighbor_table().is_established(x.node_id()));
+
+    // 3. X sends a LATER hop-0 LoRa beacon `(1, 12)` while STILL probationary (before 570 s gap);
+    //    attacker records `b12`.
+    let b12 = beacon(&x, 1, 12, 0, 0);
+    let r_12 = rx(&mut node, &b12, t_re + 20_000);
+    assert!(matches!(r_12.event, RxEvent::BeaconAccepted { .. }));
+    assert_eq!(r_12.neighbor_outcome, NeighborOutcome::Refreshed);
+    assert!(!node.neighbor_table().is_established(x.node_id()));
+
+    // 4. Evict X's probationary entry and churn both KeyStore<16> and AuthReplayTable<32>.
+    let mut t2 = t_re + 20_000 + NEIGHBOR_FRESH_MS + 60_000;
+    for i in 0..MAX_NEIGHBORS {
+        let filler = make_id(&format!("a7-m1-fill2-{i}"));
+        assert!(matches!(
+            rx(&mut node, &beacon(&filler, 1, 1, 0, 0), t2).event,
+            RxEvent::BeaconAccepted { .. }
+        ));
+        t2 += 1_500;
+    }
+    assert!(!node.neighbor_table().contains(x.node_id()));
+    assert!(node.keystore().get(x.node_id()).is_none());
+
+    // 5. Saturate KA-25 and replay recorded `b12` `(1, 12)`: MUST hit `RejectedTombstone`
+    //    (zero KA-25 bypass, NOT re-admitted as a ghost)!
+    let win = ((t2 / KA25_WINDOW_MS) + 2) * KA25_WINDOW_MS;
+    saturate_window(&mut node, "a7-m1-sat", win);
+
+    let r_replay12 = rx(&mut node, &b12, win + 9_000);
+    assert_eq!(
+        r_replay12.event,
+        RxEvent::Dropped(DropReason::Replay),
+        "M1: replaying later probationary beacon (1, 12) after churn must be rejected by ratcheted tombstone"
+    );
+    assert_eq!(
+        r_replay12.neighbor_outcome,
+        NeighborOutcome::RejectedTombstone
+    );
+    assert!(!node.neighbor_table().contains(x.node_id()));
+    assert!(node.keystore().get(x.node_id()).is_none());
+
+    // Sanity: a genuinely fresh `(1, 13)` from X still re-enters via A4.
+    let r_13 = rx(&mut node, &beacon(&x, 1, 13, 0, 0), win + 9_100);
+    assert!(
+        matches!(r_13.event, RxEvent::BeaconAccepted { .. }),
+        "M1 control: genuinely fresh (1, 13) must still re-enter via A4, got {:?}",
+        r_13.event
+    );
+    assert!(node.neighbor_table().contains(x.node_id()));
 }

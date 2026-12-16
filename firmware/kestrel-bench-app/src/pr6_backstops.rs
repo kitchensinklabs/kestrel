@@ -2809,8 +2809,9 @@ fn pr6_m8_fxa_late_ack_d1e_u5_u7_and_status_length() {
 /// 5. `H6-S6-TX` (`per_peer = false` & `true`): CAD-deferred final reliable copy refused at TX-time
 ///    cancels pending recovery reply quietly without marking `unacked_reply`.
 /// 6. `H6-2GROUP`: honest 2-group member heals g1 in `< 20 min` despite 2 lost g0 copies + 1 lost g1.
-/// 7. `SKP-2GW`: two-group steering (`hand-2g`, `hc-2g`, `hand-1g`, `spam-2g`) stays bounded across
-///    every sliding 3,600 s window (`hand-1g <= 3_412 ms`, all 4 schedules `<= 4_265 ms`).
+/// 7. `SKP-2GW`: two-group steering (`hand-2g`, `hc-2g`, `hand-1g`, `hand-1g-inflight`, `spam-2g`)
+///    stays bounded across every sliding 3,600 s window (`hand-1g-inflight <= 3_412 ms` single-shot
+///    ceiling; all reliable schedules `<= 4_265 ms` against the 4,200 ms EU 1% peer cap).
 #[cfg(not(feature = "insecure-bench-group"))]
 fn pr6_m9_is_ft(f: &[u8], ft: FrameType) -> bool {
     FrameHeader::decode(f, LORA_MAX_FRAME_LEN).is_ok_and(|h| h.frame_type == ft)
@@ -3830,7 +3831,7 @@ fn pr6_m9c_two_group_recovery_and_steering_bounds() {
 
     // --- 2f. SKP-2GW: two-group sliding-window steering bounded across all 4 schedules ---
     type SteeringSched = (&'static str, Vec<(u64, usize, usize)>, u32);
-    let scheds: [SteeringSched; 4] = [
+    let scheds: [SteeringSched; 5] = [
         (
             "hand-2g",
             std::vec![
@@ -3871,9 +3872,23 @@ fn pr6_m9c_two_group_recovery_and_steering_bounds() {
                 (3700, 0, 3),
                 (7212, 0, 3)
             ],
-            // EU 1% sliding-hour peer cap is 3,600 ms with `spent <= cap` on `want_ack = true`,
-            // allowing at most 5 copies (4,265 ms) when the 3590 reply ACKs before 3602.
+            // EU 1% sliding-hour peer cap is 4,200 ms (36,000 * 35% / 3) with `spent <= cap` on
+            // `want_ack = true`, allowing at most 5 copies (4,265 ms) when the 3590 reply ACKs
+            // before 3602.
             4_265,
+        ),
+        (
+            "hand-1g-inflight",
+            std::vec![
+                (0, 0, 1),
+                (3590, 0, 99),
+                (3602, 0, 3),
+                (3700, 0, 3),
+                (7212, 0, 3)
+            ],
+            // Force ACKs dropped on the 3590 reply so it remains unacked at 3602, pinning the
+            // single-shot (`spent + air <= 4,200 ms`) 4-copy ceiling (`<= 3,412 ms`).
+            3_412,
         ),
         (
             "spam-2g",

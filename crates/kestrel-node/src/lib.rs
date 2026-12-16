@@ -3593,6 +3593,16 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                             hdr.src_id, hdr.epoch, hdr.seq, None, true, now_ms,
                                         ) {
                                             neighbor_outcome = outcome;
+                                            // Draft 3.4 M1: advance any existing tombstone
+                                            // watermark on every verified hop-0 LoRa refresh so
+                                            // a later recorded beacon from a re-entered
+                                            // probationary peer cannot replay as a KA-25-free
+                                            // re-entry after probationary eviction and churn.
+                                            self.neighbor_tombstones.advance_watermark(
+                                                &hdr.src_id,
+                                                hdr.epoch,
+                                                hdr.seq,
+                                            );
                                         }
                                     } else if is_hop0 && !consumes_rf_duty_cycle {
                                         neighbor_outcome = NeighborOutcome::IgnoredNonLora;

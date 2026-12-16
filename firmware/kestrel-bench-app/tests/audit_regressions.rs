@@ -10547,3 +10547,98 @@ fn d31_t05_t13_lora_to_ble_hop0_ka54_attribution_status_and_usb_ring() {
         "M1/T-14: real nRF ByteRing<8192> must drain max companion replies + log bursts losslessly"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Audit probe (A7-14c): the bench firmware must feed its boot TRNG into the node's KA-25 secret.
+// Two boots of the SAME persisted identity and epoch with DIFFERENT RNG streams must show
+// different keyed sub-window phases (observed as a per-window pass/refuse bit pattern).
+// ---------------------------------------------------------------------------------------------
+
+fn a7p_beacon(tag: &str) -> Vec<u8> {
+    let s1 = blake2s_256_parts(&[b"a7p-ed", tag.as_bytes()]);
+    let s2 = blake2s_256_parts(&[b"a7p-dh", tag.as_bytes()]);
+    let id = NodeIdentity::from_seeds(s1, s2).unwrap();
+    let mut buf = [0u8; 255];
+    let n = id.build_beacon(1, 1, &[], 0, false, &mut buf).unwrap();
+    buf[0] = 0;
+    buf[..n].to_vec()
+}
+
+fn a7p_rate_limit(r: &mut Rig, s: &mut CompanionSession) -> u64 {
+    let line = companion_cmd(r, s, "sec_counters");
+    let v = line
+        .split_whitespace()
+        .find_map(|kv| kv.strip_prefix("rate_limit="))
+        .unwrap_or_else(|| panic!("no rate_limit in {line}"));
+    v.parse().unwrap()
+}
+
+fn a7p_pattern(r: &mut Rig, s: &mut CompanionSession, tag: &str) -> Vec<u64> {
+    let mut pat = Vec::new();
+    for w in 100..116u64 {
+        let base = w * 10_000;
+        let before = a7p_rate_limit(r, s);
+        r.sh.now.set(base - 1);
+        r.rf_rx(&a7p_beacon(&format!("{tag}-{w}-d0")));
+        r.rf_rx(&a7p_beacon(&format!("{tag}-{w}-d1")));
+        r.sh.now.set(base + 624);
+        r.rf_rx(&a7p_beacon(&format!("{tag}-{w}-probe")));
+        r.sh.now.set(base + 700);
+        let after = a7p_rate_limit(r, s);
+        pat.push(after - before);
+    }
+    pat
+}
+
+#[test]
+fn p_a7_14c_bench_boot_trng_reaches_ka25_phase() {
+    let s_a = store_with_region(TEST_REGION_US915);
+    {
+        let _a = rig_with(
+            "A7P14C-A",
+            NodeRole::Client,
+            RngMode::Good,
+            s_a.clone(),
+            false,
+        );
+    }
+    let snap = s_a.borrow().map.clone();
+    let mk = |name: &'static str| {
+        let st = StoreState {
+            map: snap.clone(),
+            ..Default::default()
+        };
+        rig_with(
+            name,
+            NodeRole::Client,
+            RngMode::Good,
+            Rc::new(RefCell::new(st)),
+            false,
+        )
+    };
+    let mut b = mk("A7P14C-B");
+    let mut c = mk("A7P14C-C");
+    assert_eq!(
+        b.app.node_id(),
+        c.app.node_id(),
+        "setup: same persisted identity"
+    );
+    let mut sb = pair_companion(&mut b, 0x31);
+    let mut sc = pair_companion(&mut c, 0x32);
+    let pb = a7p_pattern(&mut b, &mut sb, "B");
+    let pc = a7p_pattern(&mut c, &mut sc, "C");
+    let total_b: u64 = pb.iter().sum();
+    let total_c: u64 = pc.iter().sum();
+    assert!(
+        total_b > 0 && total_b < 16 * 3,
+        "setup: B pattern informative: {pb:?}"
+    );
+    assert!(
+        total_c > 0 && total_c < 16 * 3,
+        "setup: C pattern informative: {pc:?}"
+    );
+    assert_ne!(
+        pb, pc,
+        "A7-14c: same identity+epoch with different boot TRNG must give different KA-25 phases"
+    );
+}

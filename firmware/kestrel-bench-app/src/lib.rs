@@ -2338,12 +2338,22 @@ impl<
             ..BENCH_LORA_CONFIG
         };
         let mut boot_trng_buf = [0u8; 32];
-        let boot_trng = if rng.fill_bytes(&mut boot_trng_buf).is_ok() {
+        let mut boot_trng = if rng.fill_bytes(&mut boot_trng_buf).is_ok() {
             Some(boot_trng_buf)
         } else {
             None
         };
         boot_trng_buf.zeroize();
+        let node = KestrelNode::<16, 8, 2>::new_clamped_with_boot_secret(
+            prep.identity,
+            prep.active_role,
+            prep.epoch,
+            0,
+            boot_trng,
+        );
+        if let Some(ref mut s) = boot_trng {
+            s.zeroize();
+        }
         Self {
             board_name,
             radio: Sx126xRadio::new(bus, hw_cfg),
@@ -2359,13 +2369,7 @@ impl<
             rf_power,
             region: listen_region,
             region_configured: false,
-            node: KestrelNode::<16, 8, 2>::new_clamped_with_boot_secret(
-                prep.identity,
-                prep.active_role,
-                prep.epoch,
-                0,
-                boot_trng,
-            ),
+            node,
             companion,
             companion_fp_hex,
             pairing_requested_ms: 0,
