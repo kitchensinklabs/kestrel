@@ -20,7 +20,7 @@ use std::vec::Vec;
 
 use super::*;
 use crate::storage::PersistentStorage;
-use kestrel_core::companion::{CompanionHandshake, CompanionSession};
+use kestrel_core::companion::{CompanionHandshakeV2, CompanionSession};
 use kestrel_core::crypto::blake2s_256_parts;
 use kestrel_core::piconet::PiconetInfoRecord;
 use kestrel_hal::{RngError, SecureStorage};
@@ -220,32 +220,45 @@ fn take_tx(sh: &Rc<Sh>) -> Vec<Vec<u8>> {
 
 fn pair_comp(app: &mut A, sh: &Rc<Sh>, seed: u8) -> CompanionSession {
     sh.out.borrow_mut().clear();
-    let mut hs = CompanionHandshake::new([seed; 32], [seed ^ 0x55; 32], true).unwrap();
-    let mut m1 = [0u8; 128];
-    let n1 = hs.write_msg1(&[], &mut m1).unwrap();
+    let mut hs =
+        CompanionHandshakeV2::new_initiator([seed; 32], [seed ^ 0x55; 32], [seed ^ 0xA5; 16])
+            .unwrap();
+    let mut m1 = [0u8; 32];
+    let n1 = hs.write_msg1(&mut m1).unwrap();
     sh.input
         .borrow_mut()
-        .extend(std::format!("@KS XX1 {}\n", hex_enc(&m1[..n1])).bytes());
+        .extend(std::format!("@KS XX1V2 {}\n", hex_enc(&m1[..n1])).bytes());
     sh.now.set(sh.now.get() + 5);
     app.poll();
     let xx2 = sh
         .out
         .borrow()
         .lines()
-        .find_map(|l| l.strip_prefix("@KS XX2 "))
+        .find_map(|l| l.strip_prefix("@KS XX2V2 "))
         .unwrap()
         .to_string();
-    let mut d = [0u8; 64];
-    hs.read_msg2(&unhex(&xx2), &mut d).unwrap();
-    let mut m3 = [0u8; 128];
-    let (n3, mut sess) = hs.write_msg3(&[], &mut m3).unwrap();
-    sess.set_authorized(true);
+    hs.read_msg2(&unhex(&xx2)).unwrap();
+    let mut m3 = [0u8; 80];
+    let (n3, pending) = hs.write_msg3(&mut m3).unwrap();
     sh.out.borrow_mut().clear();
     sh.input
         .borrow_mut()
-        .extend(std::format!("@KS XX3 {}\n", hex_enc(&m3[..n3])).bytes());
+        .extend(std::format!("@KS XX3V2 {}\n", hex_enc(&m3[..n3])).bytes());
     sh.now.set(sh.now.get() + 5);
     app.poll();
+    let sas_line = sh
+        .out
+        .borrow()
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS SASV2 "))
+        .expect("expected @KS SASV2")
+        .to_string();
+    let parts: Vec<&str> = sas_line.split_ascii_whitespace().collect();
+    let reveal_bytes = unhex(parts[2]);
+    let reveal: [u8; 16] = reveal_bytes.try_into().expect("16-byte reveal nonce");
+    let mut sess = pending.verify_reveal(reveal).expect("valid v2 reveal");
+    assert_eq!(std::format!("{:06}", sess.sas_code()), parts[0]);
+    sess.set_authorized(true);
     assert!(app.confirm_companion_pairing(false));
     sh.out.borrow_mut().clear();
     sh.input.borrow_mut().extend(b"@KS PINNED\n".iter());
@@ -591,7 +604,7 @@ fn ab8_bench_cli_factory_reset_relocks_lora_tx() {
     assert!(!app.enqueue_tx(&[0x44u8; 40], 1_010, "BEACON"));
 }
 
-/// Pins that `@KS SAS` and `@KS ERR pairing_rejected` are written to the serial console BEFORE
+/// Pins that `@KS SASV2` and `@KS ERR pairing_rejected` are written to the serial console BEFORE
 /// `DisplaySink::render()` is invoked, so a slow or blocking e-paper flush cannot stall host
 /// companion handshakes past serial read timeouts.
 #[test]
@@ -604,7 +617,7 @@ fn ab9_ks_sas_and_reject_emitted_before_display_flush() {
     impl DisplaySink for OrderDisplay {
         fn render(&mut self, state: &DisplayState) -> bool {
             let out = self.sh.out.borrow();
-            if state.pending_pairing && out.contains("@KS SAS ") {
+            if state.pending_pairing && out.contains("@KS SASV2 ") {
                 self.saw_sas_before_render.set(true);
             }
             if !state.pending_pairing && out.contains("@KS ERR pairing_rejected") {
@@ -635,12 +648,12 @@ fn ab9_ks_sas_and_reject_emitted_before_display_flush() {
     );
 
     sh.out.borrow_mut().clear();
-    let mut hs = CompanionHandshake::new([0x33; 32], [0x66; 32], true).unwrap();
-    let mut m1 = [0u8; 128];
-    let n1 = hs.write_msg1(&[], &mut m1).unwrap();
+    let mut hs = CompanionHandshakeV2::new_initiator([0x33; 32], [0x66; 32], [0x99; 16]).unwrap();
+    let mut m1 = [0u8; 32];
+    let n1 = hs.write_msg1(&mut m1).unwrap();
     sh.input
         .borrow_mut()
-        .extend(std::format!("@KS XX1 {}\n", hex_enc(&m1[..n1])).bytes());
+        .extend(std::format!("@KS XX1V2 {}\n", hex_enc(&m1[..n1])).bytes());
     sh.now.set(50);
     app.poll();
 
@@ -648,22 +661,22 @@ fn ab9_ks_sas_and_reject_emitted_before_display_flush() {
         .out
         .borrow()
         .lines()
-        .find_map(|l| l.strip_prefix("@KS XX2 ").map(str::to_string))
-        .expect("expected @KS XX2");
+        .find_map(|l| l.strip_prefix("@KS XX2V2 ").map(str::to_string))
+        .expect("expected @KS XX2V2");
     let xx2 = unhex(&xx2_hex);
-    let mut m3 = [0u8; 128];
-    hs.read_msg2(&xx2, &mut []).unwrap();
-    let (n3, _sess) = hs.write_msg3(&[], &mut m3).unwrap();
+    let mut m3 = [0u8; 80];
+    hs.read_msg2(&xx2).unwrap();
+    let (n3, _pending) = hs.write_msg3(&mut m3).unwrap();
 
     sh.out.borrow_mut().clear();
     sh.input
         .borrow_mut()
-        .extend(std::format!("@KS XX3 {}\n", hex_enc(&m3[..n3])).bytes());
+        .extend(std::format!("@KS XX3V2 {}\n", hex_enc(&m3[..n3])).bytes());
     sh.now.set(100);
     app.poll();
     assert!(
         saw_sas.get(),
-        "@KS SAS must be emitted to SerialConsole BEFORE DisplaySink::render() runs"
+        "@KS SASV2 must be emitted to SerialConsole BEFORE DisplaySink::render() runs"
     );
 
     sh.out.borrow_mut().clear();
@@ -731,30 +744,30 @@ fn ab10_press_started_before_sas_visible_refused_on_release() {
     // Press started before any pairing is pending -> not armed.
     assert_eq!(app.pairing_sas_armed_on_press(), None);
 
-    // Initiate Noise_XX handshake while e-paper is mid-refresh (`refreshing == true`).
-    let mut hs = CompanionHandshake::new([0x51; 32], [0xA2; 32], true).unwrap();
-    let mut m1 = [0u8; 128];
-    let n1 = hs.write_msg1(&[], &mut m1).unwrap();
+    // Initiate Noise_XX v2 handshake while e-paper is mid-refresh (`refreshing == true`).
+    let mut hs = CompanionHandshakeV2::new_initiator([0x51; 32], [0xA2; 32], [0xC3; 16]).unwrap();
+    let mut m1 = [0u8; 32];
+    let n1 = hs.write_msg1(&mut m1).unwrap();
     sh.out.borrow_mut().clear();
     sh.input
         .borrow_mut()
-        .extend(std::format!("@KS XX1 {}\n", hex_enc(&m1[..n1])).bytes());
+        .extend(std::format!("@KS XX1V2 {}\n", hex_enc(&m1[..n1])).bytes());
     sh.now.set(50);
     app.poll();
     let xx2_hex = sh
         .out
         .borrow()
         .lines()
-        .find_map(|l| l.strip_prefix("@KS XX2 ").map(str::to_string))
-        .expect("expected @KS XX2");
+        .find_map(|l| l.strip_prefix("@KS XX2V2 ").map(str::to_string))
+        .expect("expected @KS XX2V2");
     let xx2 = unhex(&xx2_hex);
-    let mut m3 = [0u8; 128];
-    hs.read_msg2(&xx2, &mut []).unwrap();
-    let (n3, _sess) = hs.write_msg3(&[], &mut m3).unwrap();
+    let mut m3 = [0u8; 80];
+    hs.read_msg2(&xx2).unwrap();
+    let (n3, _pending) = hs.write_msg3(&mut m3).unwrap();
     sh.out.borrow_mut().clear();
     sh.input
         .borrow_mut()
-        .extend(std::format!("@KS XX3 {}\n", hex_enc(&m3[..n3])).bytes());
+        .extend(std::format!("@KS XX3V2 {}\n", hex_enc(&m3[..n3])).bytes());
     sh.now.set(100);
     app.poll();
     assert!(app.has_pending_companion_pairing());
@@ -798,27 +811,27 @@ fn ab10_press_started_before_sas_visible_refused_on_release() {
 
     // 4. Headless board (`NoopDisplay`, `visible_pair_sas() == None`) still arms & approves cleanly.
     let (mut headless, hsh) = boot_with_seed(Some(1), [0x77; 32]);
-    let mut hhs = CompanionHandshake::new([0x61; 32], [0xB2; 32], true).unwrap();
-    let n1 = hhs.write_msg1(&[], &mut m1).unwrap();
+    let mut hhs = CompanionHandshakeV2::new_initiator([0x61; 32], [0xB2; 32], [0xD4; 16]).unwrap();
+    let n1 = hhs.write_msg1(&mut m1).unwrap();
     hsh.out.borrow_mut().clear();
     hsh.input
         .borrow_mut()
-        .extend(std::format!("@KS XX1 {}\n", hex_enc(&m1[..n1])).bytes());
+        .extend(std::format!("@KS XX1V2 {}\n", hex_enc(&m1[..n1])).bytes());
     hsh.now.set(50);
     headless.poll();
     let hxx2 = unhex(
         &hsh.out
             .borrow()
             .lines()
-            .find_map(|l| l.strip_prefix("@KS XX2 ").map(str::to_string))
-            .expect("expected headless @KS XX2"),
+            .find_map(|l| l.strip_prefix("@KS XX2V2 ").map(str::to_string))
+            .expect("expected headless @KS XX2V2"),
     );
-    hhs.read_msg2(&hxx2, &mut []).unwrap();
-    let (n3, _hsess) = hhs.write_msg3(&[], &mut m3).unwrap();
+    hhs.read_msg2(&hxx2).unwrap();
+    let (n3, _hpending) = hhs.write_msg3(&mut m3).unwrap();
     hsh.out.borrow_mut().clear();
     hsh.input
         .borrow_mut()
-        .extend(std::format!("@KS XX3 {}\n", hex_enc(&m3[..n3])).bytes());
+        .extend(std::format!("@KS XX3V2 {}\n", hex_enc(&m3[..n3])).bytes());
     hsh.now.set(100);
     headless.poll();
     let h_arm = headless.pairing_sas_armed_on_press();
@@ -873,33 +886,35 @@ fn ab9_pr16_pairing_hold_grace_straddling_60s_dwell_and_cooldown() {
                          sh: &Rc<Sh>,
                          seed: u8,
                          t0: u64| {
-        let mut hs = CompanionHandshake::new([seed; 32], [seed ^ 0x33; 32], true).unwrap();
-        let mut m1 = [0u8; 128];
-        let n1 = hs.write_msg1(&[], &mut m1).unwrap();
+        let mut hs =
+            CompanionHandshakeV2::new_initiator([seed; 32], [seed ^ 0x33; 32], [seed ^ 0x77; 16])
+                .unwrap();
+        let mut m1 = [0u8; 32];
+        let n1 = hs.write_msg1(&mut m1).unwrap();
         sh.out.borrow_mut().clear();
         sh.input
             .borrow_mut()
-            .extend(std::format!("@KS XX1 {}\n", hex_enc(&m1[..n1])).bytes());
+            .extend(std::format!("@KS XX1V2 {}\n", hex_enc(&m1[..n1])).bytes());
         sh.now.set(t0);
         app.poll();
         let xx2_hex = sh
             .out
             .borrow()
             .lines()
-            .find_map(|l| l.strip_prefix("@KS XX2 ").map(str::to_string))
-            .expect("expected @KS XX2");
-        let mut m3 = [0u8; 128];
-        hs.read_msg2(&unhex(&xx2_hex), &mut []).unwrap();
-        let (n3, _sess) = hs.write_msg3(&[], &mut m3).unwrap();
+            .find_map(|l| l.strip_prefix("@KS XX2V2 ").map(str::to_string))
+            .expect("expected @KS XX2V2");
+        let mut m3 = [0u8; 80];
+        hs.read_msg2(&unhex(&xx2_hex)).unwrap();
+        let (n3, _pending) = hs.write_msg3(&mut m3).unwrap();
         sh.out.borrow_mut().clear();
         sh.input
             .borrow_mut()
-            .extend(std::format!("@KS XX3 {}\n", hex_enc(&m3[..n3])).bytes());
+            .extend(std::format!("@KS XX3V2 {}\n", hex_enc(&m3[..n3])).bytes());
         sh.now.set(t0 + 10);
         app.poll();
     };
 
-    // 1. Visual dwell gate (500 ms) + hold straddling 60 s mark (confirms inside 5 s grace).
+    // 1. Visual dwell gate (500 ms) + hold straddling 90 s mark (confirms inside 5 s grace).
     start_pairing(&mut app, &sh, 0x21, 1_000);
     assert!(app.has_pending_companion_pairing());
     // Visible since t=1_010: dwell check fails at 1_010 and 1_509, succeeds at 1_510.
@@ -911,21 +926,21 @@ fn ab9_pr16_pairing_hold_grace_straddling_60s_dwell_and_cooldown() {
         .pairing_sas_ready_with_dwell(500)
         .expect("dwell >= 500 ms must arm");
 
-    // User presses at 59.5 s (`t = 60_510`): arms on this exact SAS.
-    sh.now.set(60_510);
+    // User presses at 89.5 s (`t = 90_510`): arms on this exact SAS.
+    sh.now.set(90_510);
     let armed = app.pairing_sas_armed_on_press();
     assert_eq!(armed, Some(dwell_sas));
-    // Clock crosses 60 s (`t = 61_200`, 60.19 s elapsed): poll() MUST defer reject during 5 s grace!
-    sh.now.set(61_200);
+    // Clock crosses 90 s (`t = 91_200`, 90.19 s elapsed): poll() MUST defer reject during 5 s grace!
+    sh.now.set(91_200);
     app.poll();
     assert!(
         app.has_pending_companion_pairing(),
-        "armed hold straddling 60 s must stay pending within 5 s grace"
+        "armed hold straddling 90 s must stay pending within 5 s grace"
     );
-    // Release at 61_300 (inside 5 s grace) -> enters tentative approval (`@KS AUTH_OK`), then
+    // Release at 91_300 (inside 5 s grace) -> enters tentative approval (`@KS AUTH_OK`), then
     // `@KS PINNED` commits the bond (`@KS PIN_OK`) cleanly!
     sh.out.borrow_mut().clear();
-    sh.now.set(61_300);
+    sh.now.set(91_300);
     assert!(app.confirm_companion_pairing_if_armed(armed, false));
     assert!(sh.out.borrow().contains("@KS AUTH_OK"));
     assert!(!app.has_pending_companion_pairing());
@@ -936,7 +951,7 @@ fn ab9_pr16_pairing_hold_grace_straddling_60s_dwell_and_cooldown() {
     );
     sh.out.borrow_mut().clear();
     sh.input.borrow_mut().extend(b"@KS PINNED\n".iter());
-    sh.now.set(61_350);
+    sh.now.set(91_350);
     app.poll();
     assert!(sh.out.borrow().contains("@KS PIN_OK"));
     assert!(app.companion.is_authorized());
@@ -947,43 +962,44 @@ fn ab9_pr16_pairing_hold_grace_straddling_60s_dwell_and_cooldown() {
     // anything to KENC flash and emits `@KS ERR pairing_not_completed`.
     app.companion.unpair_bonded_client();
     let _ = app.storage.write(COMPANION_CLIENT_STORAGE_KEY, &[]);
-    start_pairing(&mut app, &sh, 0x25, 70_000);
-    sh.now.set(70_500);
+    start_pairing(&mut app, &sh, 0x25, 100_000);
+    sh.now.set(100_500);
     let armed_rb = app.pairing_sas_armed_on_press();
     assert!(armed_rb.is_some());
     sh.out.borrow_mut().clear();
     assert!(app.confirm_companion_pairing_if_armed(armed_rb, false));
     assert!(app.companion.has_tentative_bond());
-    // Rogue XX1 while tentative bond is awaiting `@KS PINNED` MUST be refused (`pairing_pending`).
+    // Rogue XX1V2 while tentative bond is awaiting `@KS PINNED` MUST be refused (`pairing_pending`).
     {
-        let mut hs_rogue = CompanionHandshake::new([0x29; 32], [0x59; 32], true).unwrap();
-        let mut m1 = [0u8; 128];
-        let n1 = hs_rogue.write_msg1(&[], &mut m1).unwrap();
+        let mut hs_rogue =
+            CompanionHandshakeV2::new_initiator([0x29; 32], [0x59; 32], [0x89; 16]).unwrap();
+        let mut m1 = [0u8; 32];
+        let n1 = hs_rogue.write_msg1(&mut m1).unwrap();
         sh.out.borrow_mut().clear();
         sh.input
             .borrow_mut()
-            .extend(std::format!("@KS XX1 {}\n", hex_enc(&m1[..n1])).bytes());
-        sh.now.set(71_000);
+            .extend(std::format!("@KS XX1V2 {}\n", hex_enc(&m1[..n1])).bytes());
+        sh.now.set(101_000);
         app.poll();
         assert!(
             sh.out.borrow().contains("@KS ERR pairing_pending"),
-            "XX1 during tentative window must be rejected, got: {}",
+            "XX1V2 during tentative window must be rejected, got: {}",
             sh.out.borrow()
         );
         assert!(app.companion.has_tentative_bond());
     }
     // Host never sends `@KS PINNED`; advance 9.9 s -> still tentative; 10.0 s -> rolled back!
-    sh.now.set(80_499);
+    sh.now.set(110_499);
     app.poll();
     assert!(app.companion.has_tentative_bond());
     sh.out.borrow_mut().clear();
-    sh.now.set(80_500);
+    sh.now.set(110_500);
     app.poll();
     assert!(!app.companion.has_tentative_bond());
     assert!(!app.companion.is_authorized());
     assert!(
         !app.has_pending_companion_pairing(),
-        "10 s rollback must clear the tentative session so fresh XX1 is not stuck"
+        "10 s rollback must clear the tentative session so fresh XX1V2 is not stuck"
     );
     assert!(sh.out.borrow().contains("@KS ERR pairing_not_completed"));
     assert_eq!(
@@ -998,14 +1014,14 @@ fn ab9_pr16_pairing_hold_grace_straddling_60s_dwell_and_cooldown() {
         "rolled-back tentative bond must NEVER be persisted to KENC flash"
     );
 
-    // 2. Second pairing immediately after 10 s rollback (NO manual unpair!): fresh XX1 MUST be
-    //    accepted, then hold past 5 s grace (65 s) expires; new press after 60 s never arms;
+    // 2. Second pairing immediately after 10 s rollback (NO manual unpair!): fresh XX1V2 MUST be
+    //    accepted, then hold past 5 s grace (95 s) expires; new press after 90 s never arms;
     //    2 timeouts in a row trigger visible 30 s cooldown.
-    start_pairing(&mut app, &sh, 0x22, 100_000);
-    sh.now.set(159_500);
+    start_pairing(&mut app, &sh, 0x22, 120_000);
+    sh.now.set(209_500);
     let armed2 = app.pairing_sas_armed_on_press();
     assert!(armed2.is_some());
-    sh.now.set(165_010); // 65.00 s elapsed -> grace expired!
+    sh.now.set(215_010); // 95.00 s elapsed -> grace expired!
     app.poll();
     assert!(
         !app.has_pending_companion_pairing(),
@@ -1013,13 +1029,13 @@ fn ab9_pr16_pairing_hold_grace_straddling_60s_dwell_and_cooldown() {
     );
     assert!(sh.out.borrow().contains("@KS ERR pairing_timeout"));
 
-    // Timeout #2 (without holding) -> triggers 30 s cooldown; new press at >= 60 s must NOT arm!
-    start_pairing(&mut app, &sh, 0x23, 200_000);
-    sh.now.set(260_010);
+    // Timeout #2 (without holding) -> triggers 30 s cooldown; new press at >= 90 s must NOT arm!
+    start_pairing(&mut app, &sh, 0x23, 250_000);
+    sh.now.set(340_010);
     assert_eq!(
         app.pairing_sas_armed_on_press(),
         None,
-        "new press started at/after 60 s must never arm"
+        "new press started at/after 90 s must never arm"
     );
     app.poll();
     assert!(!app.has_pending_companion_pairing());
@@ -1028,15 +1044,16 @@ fn ab9_pr16_pairing_hold_grace_straddling_60s_dwell_and_cooldown() {
         .borrow()
         .contains("@KS ERR pairing_timeout cooldown=30s"));
 
-    // Attempting a new XX1 during cooldown emits visible remaining seconds!
-    let mut hs_cd = CompanionHandshake::new([0x24; 32], [0x55; 32], true).unwrap();
-    let mut m1 = [0u8; 128];
-    let n1 = hs_cd.write_msg1(&[], &mut m1).unwrap();
+    // Attempting a new XX1V2 during cooldown emits visible remaining seconds!
+    let mut hs_cd =
+        CompanionHandshakeV2::new_initiator([0x24; 32], [0x55; 32], [0x66; 16]).unwrap();
+    let mut m1 = [0u8; 32];
+    let n1 = hs_cd.write_msg1(&mut m1).unwrap();
     sh.out.borrow_mut().clear();
     sh.input
         .borrow_mut()
-        .extend(std::format!("@KS XX1 {}\n", hex_enc(&m1[..n1])).bytes());
-    sh.now.set(265_010); // 25 s remaining in 30 s cooldown
+        .extend(std::format!("@KS XX1V2 {}\n", hex_enc(&m1[..n1])).bytes());
+    sh.now.set(345_010); // 25 s remaining in 30 s cooldown
     app.poll();
     assert!(
         sh.out.borrow().contains("@KS ERR pairing_cooldown 25s"),
@@ -1213,27 +1230,27 @@ fn ab10_pr16_storage_honesty_non_short_circuit_reset_and_action_button_arm() {
     );
 
     // Minor fix: `trigger_action_button` must NOT confirm pending pairing while display hasn't shown SAS!
-    let mut hs = CompanionHandshake::new([0x33; 32], [0x44; 32], true).unwrap();
-    let mut m1 = [0u8; 128];
-    let n1 = hs.write_msg1(&[], &mut m1).unwrap();
+    let mut hs = CompanionHandshakeV2::new_initiator([0x33; 32], [0x44; 32], [0x55; 16]).unwrap();
+    let mut m1 = [0u8; 32];
+    let n1 = hs.write_msg1(&mut m1).unwrap();
     sh.out.borrow_mut().clear();
     sh.input
         .borrow_mut()
-        .extend(std::format!("@KS XX1 {}\n", hex_enc(&m1[..n1])).bytes());
+        .extend(std::format!("@KS XX1V2 {}\n", hex_enc(&m1[..n1])).bytes());
     sh.now.set(50);
     app.poll();
     let xx2 = sh
         .out
         .borrow()
         .lines()
-        .find_map(|l| l.strip_prefix("@KS XX2 ").map(str::to_string))
+        .find_map(|l| l.strip_prefix("@KS XX2V2 ").map(str::to_string))
         .unwrap();
-    hs.read_msg2(&unhex(&xx2), &mut []).unwrap();
-    let mut m3 = [0u8; 128];
-    let (n3, _) = hs.write_msg3(&[], &mut m3).unwrap();
+    hs.read_msg2(&unhex(&xx2)).unwrap();
+    let mut m3 = [0u8; 80];
+    let (n3, _) = hs.write_msg3(&mut m3).unwrap();
     sh.input
         .borrow_mut()
-        .extend(std::format!("@KS XX3 {}\n", hex_enc(&m3[..n3])).bytes());
+        .extend(std::format!("@KS XX3V2 {}\n", hex_enc(&m3[..n3])).bytes());
     sh.now.set(100);
     app.poll();
     assert!(app.has_pending_companion_pairing());

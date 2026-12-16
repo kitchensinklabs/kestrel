@@ -19,7 +19,7 @@ use std::vec::Vec;
 
 use super::*;
 use crate::storage::PersistentStorage;
-use kestrel_core::companion::{CompanionHandshake, CompanionSession};
+use kestrel_core::companion::{CompanionHandshakeV2, CompanionSession};
 use kestrel_core::crypto::blake2s_256_parts;
 use kestrel_hal::{RngError, SecureStorage};
 
@@ -212,32 +212,44 @@ fn unhex(s: &str) -> Vec<u8> {
 
 fn pair_comp(app: &mut A, sh: &Rc<Sh>, seed: u8) -> CompanionSession {
     sh.out.borrow_mut().clear();
-    let mut hs = CompanionHandshake::new([seed; 32], [seed ^ 0x55; 32], true).unwrap();
-    let mut m1 = [0u8; 128];
-    let n1 = hs.write_msg1(&[], &mut m1).unwrap();
+    let mut hs =
+        CompanionHandshakeV2::new_initiator([seed; 32], [seed ^ 0x55; 32], [seed ^ 0xA5; 16])
+            .unwrap();
+    let mut m1 = [0u8; 32];
+    let n1 = hs.write_msg1(&mut m1).unwrap();
     sh.input
         .borrow_mut()
-        .extend(std::format!("@KS XX1 {}\n", hex_enc(&m1[..n1])).bytes());
+        .extend(std::format!("@KS XX1V2 {}\n", hex_enc(&m1[..n1])).bytes());
     sh.now.set(sh.now.get() + 5);
     app.poll();
     let xx2 = sh
         .out
         .borrow()
         .lines()
-        .find_map(|l| l.strip_prefix("@KS XX2 "))
+        .find_map(|l| l.strip_prefix("@KS XX2V2 "))
         .unwrap()
         .to_string();
-    let mut d = [0u8; 64];
-    hs.read_msg2(&unhex(&xx2), &mut d).unwrap();
-    let mut m3 = [0u8; 128];
-    let (n3, mut sess) = hs.write_msg3(&[], &mut m3).unwrap();
-    sess.set_authorized(true);
+    hs.read_msg2(&unhex(&xx2)).unwrap();
+    let mut m3 = [0u8; 80];
+    let (n3, pending) = hs.write_msg3(&mut m3).unwrap();
     sh.out.borrow_mut().clear();
     sh.input
         .borrow_mut()
-        .extend(std::format!("@KS XX3 {}\n", hex_enc(&m3[..n3])).bytes());
+        .extend(std::format!("@KS XX3V2 {}\n", hex_enc(&m3[..n3])).bytes());
     sh.now.set(sh.now.get() + 5);
     app.poll();
+    let sas_line = sh
+        .out
+        .borrow()
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS SASV2 "))
+        .expect("expected @KS SASV2")
+        .to_string();
+    let parts: Vec<&str> = sas_line.split_ascii_whitespace().collect();
+    let reveal: [u8; 16] = unhex(parts[2]).try_into().expect("16-byte reveal nonce");
+    let mut sess = pending.verify_reveal(reveal).expect("valid v2 reveal");
+    assert_eq!(std::format!("{:06}", sess.sas_code()), parts[0]);
+    sess.set_authorized(true);
     assert!(app.confirm_companion_pairing(false));
     assert!(sh.out.borrow().contains("@KS AUTH_OK"));
     sh.out.borrow_mut().clear();

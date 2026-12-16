@@ -14,7 +14,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
-use kestrel_core::companion::{CompanionHandshake, CompanionSession};
+use kestrel_core::companion::{
+    CompanionHandshakeV2, CompanionSession, COMPANION_V2_MSG1_LEN, COMPANION_V2_MSG3_LEN,
+    COMPANION_V2_NONCE_LEN,
+};
 use kestrel_core::crypto::{blake2s_256, NodeIdentity};
 use kestrel_core::ota::{
     encode_ota_manifest, sign_ota_manifest, verify_ota_image, verify_ota_manifest, OtaManifest,
@@ -224,9 +227,54 @@ fn read_ks_line<R: BufRead>(reader: &mut R) -> Result<String, String> {
     Err("exceeded line limit waiting for @KS frame".to_string())
 }
 
-/// Perform full `Noise_XX` handshake (`XX1 -> XX2 -> XX3`) over any paired reader/writer.
-/// Security (`KST-02`): verifies pinned radio static key before trusting `already_auth`,
-/// and never sends remote `@KS AUTH` self-authorization.
+/// Parse a `@KS SASV2 <06d> <true|false> <32hex nonce_r>` payload into `(sas, authorized, reveal_nonce)`.
+fn parse_sasv2_line(sas_line: &str) -> Result<(u32, bool, [u8; COMPANION_V2_NONCE_LEN]), String> {
+    if sas_line == "ERR no_safe_confirm_hw" {
+        return Err(
+            "device disabled local USB pairing confirmation (no host-isolated physical button; e.g. Heltec Wireless Paper GPIO0 shares CP2102 DTR)"
+                .to_string(),
+        );
+    }
+    let sas_rest = sas_line
+        .strip_prefix("SASV2 ")
+        .ok_or_else(|| format!("expected SASV2, got: {sas_line}"))?;
+    let mut parts = sas_rest.split_whitespace();
+    let node_sas_str = parts
+        .next()
+        .ok_or_else(|| "missing SASV2 code".to_string())?;
+    let auth_str = parts
+        .next()
+        .ok_or_else(|| "missing SASV2 auth flag".to_string())?;
+    let reveal_hex = parts
+        .next()
+        .ok_or_else(|| "missing SASV2 reveal nonce".to_string())?;
+    if parts.next().is_some() {
+        return Err("unexpected trailing tokens in SASV2".to_string());
+    }
+    let remote_claims_auth = match auth_str {
+        "true" => true,
+        "false" => false,
+        _ => return Err(format!("invalid SASV2 auth flag: {auth_str}")),
+    };
+    let reveal_bytes = decode_hex(reveal_hex)?;
+    let reveal_nonce: [u8; COMPANION_V2_NONCE_LEN] = reveal_bytes.try_into().map_err(|_| {
+        "invalid SASV2 reveal nonce length (expected 16 bytes / 32 hex)".to_string()
+    })?;
+    let node_sas = node_sas_str
+        .parse::<u32>()
+        .map_err(|_| "invalid SAS integer".to_string())?;
+    Ok((node_sas, remote_claims_auth, reveal_nonce))
+}
+
+/// Perform full `Noise_XX` v2 commit-reveal handshake (`XX1V2 -> XX2V2 -> XX3V2 -> SASV2`) over
+/// any paired reader/writer (`RFC-0005 §2.2`).
+///
+/// Security (`KST-02`, `G1–G9`):
+/// - Initiator commits `nonce_c` inside `XX3V2` BEFORE seeing responder's `reveal_nonce`.
+/// - `CompanionPendingReveal::verify_reveal` MUST succeed on BOTH first pairing and bonded
+///   reconnects before any SAS is displayed or any transport session is created (`G4`).
+/// - Legacy v1 radios replying `ERR unknown_op` fail closed with `firmware_too_old` (no downgrade).
+/// - Never sends remote `@KS AUTH` self-authorization.
 fn establish_noise_xx<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -237,59 +285,59 @@ fn establish_noise_xx<R: BufRead, W: Write>(
 ) -> Result<(CompanionSession, bool), String> {
     let mut rng = OsCryptoRng;
     let mut e_priv = Zeroizing::new([0u8; 32]);
+    let mut nonce_c = Zeroizing::new([0u8; COMPANION_V2_NONCE_LEN]);
     rng.fill_bytes(&mut *e_priv)
         .map_err(|_| "OS CSPRNG fault".to_string())?;
+    rng.fill_bytes(&mut *nonce_c)
+        .map_err(|_| "OS CSPRNG fault".to_string())?;
 
-    let mut hs = CompanionHandshake::new(client_s_priv, *e_priv, true)
+    let mut hs = CompanionHandshakeV2::new_initiator(client_s_priv, *e_priv, *nonce_c)
         .map_err(|e| format!("handshake init failed: {e:?}"))?;
 
-    // 1. Send XX1
-    let mut m1 = [0u8; 64];
+    // 1. Send XX1V2 (machine step, zero user prompt)
+    let mut m1 = [0u8; COMPANION_V2_MSG1_LEN];
     let m1_len = hs
-        .write_msg1(&[], &mut m1)
+        .write_msg1(&mut m1)
         .map_err(|e| format!("write_msg1 failed: {e:?}"))?;
     let m1_slice = m1.get(..m1_len).ok_or_else(|| "slice error".to_string())?;
-    writeln!(writer, "@KS XX1 {}", encode_hex(m1_slice))
+    writeln!(writer, "@KS XX1V2 {}", encode_hex(m1_slice))
         .and_then(|()| writer.flush())
-        .map_err(|e| format!("write XX1 failed: {e}"))?;
+        .map_err(|e| format!("write XX1V2 failed: {e}"))?;
 
-    // 2. Receive XX2
+    // 2. Receive XX2V2 (carrying session-bound commitment `commit_r`)
     let xx2_line = read_ks_line(reader)?;
-    let xx2_hex = xx2_line
-        .strip_prefix("XX2 ")
-        .ok_or_else(|| format!("expected XX2, got: {xx2_line}"))?;
-    let xx2_bytes = decode_hex(xx2_hex)?;
-    let mut pt = [0u8; 64];
-    hs.read_msg2(&xx2_bytes, &mut pt)
-        .map_err(|e| format!("read_msg2 failed: {e:?}"))?;
-
-    // 3. Send XX3 and derive transport session + 6-digit SAS
-    let mut m3 = [0u8; 96];
-    let (m3_len, mut sess) = hs
-        .write_msg3(&[], &mut m3)
-        .map_err(|e| format!("write_msg3 failed: {e:?}"))?;
-    let m3_slice = m3.get(..m3_len).ok_or_else(|| "slice error".to_string())?;
-    writeln!(writer, "@KS XX3 {}", encode_hex(m3_slice))
-        .and_then(|()| writer.flush())
-        .map_err(|e| format!("write XX3 failed: {e}"))?;
-
-    // 4. Receive SAS status from node and cross-check 6-digit SAS match
-    let sas_line = read_ks_line(reader)?;
-    if sas_line == "ERR no_safe_confirm_hw" {
+    if xx2_line == "ERR unknown_op" {
         return Err(
-            "device disabled local USB pairing confirmation (no host-isolated physical button; e.g. Heltec Wireless Paper GPIO0 shares CP2102 DTR)"
+            "firmware_too_old: radio rejected XX1V2 (reflash radio for RFC-0005 §2.2 v2 commit-reveal)"
                 .to_string(),
         );
     }
-    let sas_rest = sas_line
-        .strip_prefix("SAS ")
-        .ok_or_else(|| format!("expected SAS, got: {sas_line}"))?;
-    let mut parts = sas_rest.split_whitespace();
-    let node_sas_str = parts.next().ok_or_else(|| "missing SAS".to_string())?;
-    let remote_claims_auth = parts.next() == Some("true");
-    let node_sas = node_sas_str
-        .parse::<u32>()
-        .map_err(|_| "invalid SAS integer".to_string())?;
+    let xx2_hex = xx2_line
+        .strip_prefix("XX2V2 ")
+        .ok_or_else(|| format!("expected XX2V2, got: {xx2_line}"))?;
+    let xx2_bytes = decode_hex(xx2_hex)?;
+    hs.read_msg2(&xx2_bytes)
+        .map_err(|e| format!("read_msg2 failed: {e:?}"))?;
+
+    // 3. Send XX3V2 (carrying encrypted `nonce_c`) and obtain opaque `CompanionPendingReveal`
+    //    (compile-time `G4`: no SAS or transport session exists until `verify_reveal` succeeds).
+    let mut m3 = [0u8; COMPANION_V2_MSG3_LEN];
+    let (m3_len, pending) = hs
+        .write_msg3(&mut m3)
+        .map_err(|e| format!("write_msg3 failed: {e:?}"))?;
+    let m3_slice = m3.get(..m3_len).ok_or_else(|| "slice error".to_string())?;
+    writeln!(writer, "@KS XX3V2 {}", encode_hex(m3_slice))
+        .and_then(|()| writer.flush())
+        .map_err(|e| format!("write XX3V2 failed: {e}"))?;
+
+    // 4. Receive `@KS SASV2 <06d> <true|false> <32hex nonce_r>` and verify commitment BEFORE
+    //    displaying SAS or accepting a bonded reconnect (machine step within `T_XX2_XX3 = 10 s`).
+    let sas_line = read_ks_line(reader)?;
+    let (node_sas, remote_claims_auth, reveal_nonce) = parse_sasv2_line(&sas_line)?;
+    let mut sess = pending.verify_reveal(reveal_nonce).map_err(|_| {
+        "COMMITMENT VERIFICATION FAILED (possible SAS-grinding MitM; aborted with zero SAS displayed)"
+            .to_string()
+    })?;
     if node_sas != sess.sas_code() {
         return Err(format!(
             "SAS mismatch! client={:06} node={:06}",
@@ -1044,6 +1092,9 @@ fn connect_with_boot_retry<R: BufRead, W: Write>(
         Err(e)
             if e.starts_with("RADIO IDENTITY KEY CHANGED")
                 || e.starts_with("RADIO FINGERPRINT MISMATCH")
+                || e.starts_with("COMMITMENT VERIFICATION FAILED")
+                || e.starts_with("SAS mismatch!")
+                || e.starts_with("firmware_too_old:")
                 || e.starts_with("--expect-radio")
                 || e.starts_with("radio already trusts this client key")
                 || e.starts_with("device disabled local USB pairing confirmation") =>
@@ -1102,9 +1153,10 @@ fn await_physical_pairing<R: BufRead>(
     reader: &mut R,
     sess: &mut CompanionSession,
 ) -> Result<(), String> {
-    const PAIRING_WAIT_SECS: u64 = 70;
+    const PAIRING_WAIT_SECS: u64 = 100;
+    let key16 = encode_hex(sess.remote_static_pub().get(..8).unwrap_or(&[]));
     println!(
-        "[kestrel-cli] Verify 6-digit SAS {:06} matches the device screen, then confirm physically on the radio (device window: 60 s)...",
+        "[kestrel-cli] Verify BOTH 6-digit SAS {:06} AND KEY {key16} match the device screen, then confirm physically on the radio (device window: 90 s)...",
         sess.sas_code()
     );
     let _ = io::stdout().flush();
@@ -1126,7 +1178,7 @@ fn await_physical_pairing<R: BufRead>(
                 if rem > 0 && bucket < last_announced_bucket {
                     last_announced_bucket = bucket;
                     println!(
-                        "[kestrel-cli] Waiting for physical SAS {:06} confirmation (~{rem} s remaining)...",
+                        "[kestrel-cli] Waiting for physical SAS {:06} / KEY {key16} confirmation (~{rem} s remaining)...",
                         sess.sas_code()
                     );
                     let _ = io::stdout().flush();
@@ -1378,10 +1430,10 @@ fn run() -> Result<(), String> {
         expect_radio.as_deref(),
     )?;
     println!(
-        "[kestrel-cli] Noise_XX session UP | sas={:06} | bonded={} | node_static={}...",
+        "[kestrel-cli] Noise_XX v2 session UP | sas={:06} | bonded={} | KEY {}",
         sess.sas_code(),
         was_bonded,
-        encode_hex(&sess.remote_static_pub()[..6])
+        encode_hex(sess.remote_static_pub().get(..8).unwrap_or(&[]))
     );
 
     if !sess.is_authorized() {
@@ -1471,52 +1523,53 @@ mod tests {
         let dev_static = [0x22u8; 32];
         let dev_ephem = [0x33u8; 32];
 
-        // Simulate client XX1 -> node XX2 -> client XX3 -> encrypted MSG round-trip.
-        let mut client_hs = CompanionHandshake::new(cli_static, [0x44u8; 32], true).ok();
+        // Simulate client XX1V2 -> node XX2V2 -> client XX3V2 -> node SASV2 reveal -> encrypted MSG.
+        let mut client_hs =
+            CompanionHandshakeV2::new_initiator(cli_static, [0x44u8; 32], [0x55u8; 16]).ok();
         assert!(client_hs.is_some());
         if let Some(mut chs) = client_hs.take() {
-            let mut m1 = [0u8; 64];
-            let m1_len = chs.write_msg1(&[], &mut m1).unwrap_or(0);
-            assert_eq!(m1_len, 32);
+            let mut m1 = [0u8; COMPANION_V2_MSG1_LEN];
+            let m1_len = chs.write_msg1(&mut m1).unwrap_or(0);
+            assert_eq!(m1_len, COMPANION_V2_MSG1_LEN);
 
-            let mut node_hs = CompanionHandshake::new(dev_static, dev_ephem, false).ok();
+            let mut node_hs =
+                CompanionHandshakeV2::new_responder(dev_static, dev_ephem, [0x66u8; 16]).ok();
             assert!(node_hs.is_some());
             if let Some(mut nhs) = node_hs.take() {
-                let mut pt = [0u8; 64];
-                assert!(nhs
-                    .read_msg1(m1.get(..m1_len).unwrap_or(&[]), &mut pt)
-                    .is_ok());
+                assert!(nhs.read_msg1(m1.get(..m1_len).unwrap_or(&[])).is_ok());
                 let mut m2 = [0u8; 128];
-                let m2_len = nhs.write_msg2(&[], &mut m2).unwrap_or(0);
-                assert!(m2_len >= 80);
+                let m2_len = nhs.write_msg2(&mut m2).unwrap_or(0);
+                assert_eq!(m2_len, 128);
 
-                assert!(chs
-                    .read_msg2(m2.get(..m2_len).unwrap_or(&[]), &mut pt)
-                    .is_ok());
-                let mut m3 = [0u8; 128];
-                let c_res = chs.write_msg3(&[], &mut m3).ok();
+                assert!(chs.read_msg2(m2.get(..m2_len).unwrap_or(&[])).is_ok());
+                let mut m3 = [0u8; COMPANION_V2_MSG3_LEN];
+                let c_res = chs.write_msg3(&mut m3).ok();
                 assert!(c_res.is_some());
-                if let Some((m3_len, mut c_sess)) = c_res {
-                    let n_res = nhs.read_msg3(m3.get(..m3_len).unwrap_or(&[]), &mut pt).ok();
+                if let Some((m3_len, pending)) = c_res {
+                    let n_res = nhs.read_msg3(m3.get(..m3_len).unwrap_or(&[])).ok();
                     assert!(n_res.is_some());
-                    if let Some((_, mut n_sess)) = n_res {
-                        assert_eq!(c_sess.sas_code(), n_sess.sas_code());
-                        assert!(!n_sess.is_authorized());
-                        n_sess.set_authorized(true);
-                        c_sess.set_authorized(true);
+                    if let Some((mut n_sess, reveal_nonce)) = n_res {
+                        let c_sess_res = pending.verify_reveal(reveal_nonce).ok();
+                        assert!(c_sess_res.is_some());
+                        if let Some(mut c_sess) = c_sess_res {
+                            assert_eq!(c_sess.sas_code(), n_sess.sas_code());
+                            assert!(!n_sess.is_authorized());
+                            n_sess.set_authorized(true);
+                            c_sess.set_authorized(true);
 
-                        let mut ct = [0u8; 128];
-                        let ct_len = c_sess.encrypt_message(b"status", &mut ct).unwrap_or(0);
-                        let mut dec = [0u8; 128];
-                        let dec_len = n_sess
-                            .decrypt_message(ct.get(..ct_len).unwrap_or(&[]), &mut dec)
-                            .unwrap_or(0);
-                        assert_eq!(dec.get(..dec_len), Some(b"status".as_slice()));
+                            let mut ct = [0u8; 128];
+                            let ct_len = c_sess.encrypt_message(b"status", &mut ct).unwrap_or(0);
+                            let mut dec = [0u8; 128];
+                            let dec_len = n_sess
+                                .decrypt_message(ct.get(..ct_len).unwrap_or(&[]), &mut dec)
+                                .unwrap_or(0);
+                            assert_eq!(dec.get(..dec_len), Some(b"status".as_slice()));
 
-                        // Verify read_ks_line skips interleaved logs
-                        let sample = b"[KESTREL RX] noise\n@KS MSG deadbeef\n";
-                        let mut cur = Cursor::new(sample.as_slice());
-                        assert_eq!(read_ks_line(&mut cur), Ok("MSG deadbeef".to_string()));
+                            // Verify read_ks_line skips interleaved logs
+                            let sample = b"[KESTREL RX] noise\n@KS MSG deadbeef\n";
+                            let mut cur = Cursor::new(sample.as_slice());
+                            assert_eq!(read_ks_line(&mut cur), Ok("MSG deadbeef".to_string()));
+                        }
                     }
                 }
             }
@@ -1781,12 +1834,21 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn run_mock_xx_case(
+    #[derive(Clone, Copy)]
+    enum MockServerMode {
+        Normal,
+        TamperReveal,
+        LegacyUnknownOp,
+    }
+
+    #[cfg(unix)]
+    fn run_mock_xx_case_opts(
         radio_priv: [u8; 32],
         client_priv: [u8; 32],
         remote_bonded: bool,
         trust_bonded: bool,
         expect_prefix: Option<&str>,
+        mode: MockServerMode,
     ) -> Result<(CompanionSession, bool), String> {
         use std::os::unix::net::UnixStream;
 
@@ -1797,45 +1859,59 @@ mod tests {
                 return;
             };
             let mut rdr = BufReader::new(server_sock);
-            let Ok(mut hs) = CompanionHandshake::new(radio_priv, [0x77u8; 32], false) else {
-                return;
-            };
             let mut line = String::new();
             if rdr.read_line(&mut line).is_err() {
                 return;
             }
-            let Some(xx1_hex) = line.trim().strip_prefix("@KS XX1 ") else {
+            if matches!(mode, MockServerMode::LegacyUnknownOp) {
+                let _ = writeln!(wr, "@KS ERR unknown_op");
+                let _ = wr.flush();
+                return;
+            }
+            let Ok(mut hs) =
+                CompanionHandshakeV2::new_responder(radio_priv, [0x77u8; 32], [0x88u8; 16])
+            else {
+                return;
+            };
+            let Some(xx1_hex) = line.trim().strip_prefix("@KS XX1V2 ") else {
                 return;
             };
             let Ok(xx1) = decode_hex(xx1_hex) else {
                 return;
             };
-            let mut pt = [0u8; 64];
-            if hs.read_msg1(&xx1, &mut pt).is_err() {
+            if hs.read_msg1(&xx1).is_err() {
                 return;
             }
             let mut m2 = [0u8; 128];
-            let Ok(m2_len) = hs.write_msg2(&[], &mut m2) else {
+            let Ok(m2_len) = hs.write_msg2(&mut m2) else {
                 return;
             };
             if let Some(slice) = m2.get(..m2_len) {
-                let _ = writeln!(wr, "@KS XX2 {}", encode_hex(slice));
+                let _ = writeln!(wr, "@KS XX2V2 {}", encode_hex(slice));
                 let _ = wr.flush();
             }
             line.clear();
             if rdr.read_line(&mut line).is_err() {
                 return;
             }
-            let Some(xx3_hex) = line.trim().strip_prefix("@KS XX3 ") else {
+            let Some(xx3_hex) = line.trim().strip_prefix("@KS XX3V2 ") else {
                 return;
             };
             let Ok(xx3) = decode_hex(xx3_hex) else {
                 return;
             };
-            let Ok((_, sess)) = hs.read_msg3(&xx3, &mut pt) else {
+            let Ok((sess, mut reveal)) = hs.read_msg3(&xx3) else {
                 return;
             };
-            let _ = writeln!(wr, "@KS SAS {:06} {remote_bonded}", sess.sas_code());
+            if matches!(mode, MockServerMode::TamperReveal) {
+                reveal[0] ^= 0x01;
+            }
+            let _ = writeln!(
+                wr,
+                "@KS SASV2 {:06} {remote_bonded} {}",
+                sess.sas_code(),
+                encode_hex(&reveal)
+            );
             let _ = wr.flush();
         });
 
@@ -1853,6 +1929,72 @@ mod tests {
         );
         let _ = server_handle.join();
         res
+    }
+
+    #[cfg(unix)]
+    fn run_mock_xx_case(
+        radio_priv: [u8; 32],
+        client_priv: [u8; 32],
+        remote_bonded: bool,
+        trust_bonded: bool,
+        expect_prefix: Option<&str>,
+    ) -> Result<(CompanionSession, bool), String> {
+        run_mock_xx_case_opts(
+            radio_priv,
+            client_priv,
+            remote_bonded,
+            trust_bonded,
+            expect_prefix,
+            MockServerMode::Normal,
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v2_reveal_tamper_and_legacy_radio_fail_closed() {
+        let radio_priv = [0x42u8; 32];
+        let client_priv = [0x24u8; 32];
+        // Tampered reveal on first pairing -> COMMITMENT VERIFICATION FAILED.
+        assert!(matches!(
+            run_mock_xx_case_opts(
+                radio_priv,
+                client_priv,
+                false,
+                false,
+                None,
+                MockServerMode::TamperReveal
+            ),
+            Err(ref e) if e.contains("COMMITMENT VERIFICATION FAILED")
+        ));
+        // Tampered reveal on bonded reconnect -> also COMMITMENT VERIFICATION FAILED!
+        let probe = run_mock_xx_case(radio_priv, client_priv, false, false, None);
+        assert!(probe.is_ok());
+        if let Ok((sess, _)) = probe {
+            let exact_16 = encode_hex(sess.remote_static_pub().get(..8).unwrap_or(&[]));
+            assert!(matches!(
+                run_mock_xx_case_opts(
+                    radio_priv,
+                    client_priv,
+                    true,
+                    true,
+                    Some(&exact_16),
+                    MockServerMode::TamperReveal
+                ),
+                Err(ref e) if e.contains("COMMITMENT VERIFICATION FAILED")
+            ));
+        }
+        // Legacy v1 radio returning ERR unknown_op -> clear firmware_too_old error (no downgrade).
+        assert!(matches!(
+            run_mock_xx_case_opts(
+                radio_priv,
+                client_priv,
+                false,
+                false,
+                None,
+                MockServerMode::LegacyUnknownOp
+            ),
+            Err(ref e) if e.contains("firmware_too_old")
+        ));
     }
 
     #[cfg(unix)]

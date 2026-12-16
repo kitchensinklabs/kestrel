@@ -52,6 +52,7 @@ from kestrel_ref import (  # noqa: E402
 from kestrel_ref.crypto import verify_beacon  # noqa: E402
 from kestrel_ref.platform import (  # noqa: E402
     CompanionHandshake,
+    CompanionHandshakeV2,
     build_signed_ota_manifest,
     kenc_open,
     kenc_seal,
@@ -635,6 +636,48 @@ def gen_08_companion_noise_xx() -> dict:
     }
 
 
+def gen_10_companion_noise_xx_v2() -> dict:
+    s_cli = blake2s_256(b"vec-comp-v2-cli-s")
+    e_cli = blake2s_256(b"vec-comp-v2-cli-e")
+    nonce_c = blake2s_256(b"vec-comp-v2-cli-nonce")[:16]
+    s_node = blake2s_256(b"vec-comp-v2-node-s")
+    e_node = blake2s_256(b"vec-comp-v2-node-e")
+    nonce_r = blake2s_256(b"vec-comp-v2-node-nonce")[:16]
+
+    h_cli = CompanionHandshakeV2(s_cli, e_cli, nonce_c, initiator=True)
+    h_node = CompanionHandshakeV2(s_node, e_node, nonce_r, initiator=False)
+    m1 = h_cli.write_msg1()
+    h_node.read_msg1(m1)
+    m2 = h_node.write_msg2()
+    h_cli.read_msg2(m2)
+    m3, pending = h_cli.write_msg3()
+    s_n, reveal = h_node.read_msg3(m3)
+    assert reveal == nonce_r
+    s_c = pending.verify_reveal(reveal)
+    assert s_c.sas_code == s_n.sas_code
+    assert s_c.handshake_hash == s_n.handshake_hash
+    api_ct = s_c.encrypt_message(b"status")
+    assert s_n.decrypt_message(api_ct) == b"status"
+
+    return {
+        "suite": "10_companion_noise_xx_v2",
+        "s_cli_hex": hx(s_cli),
+        "e_cli_hex": hx(e_cli),
+        "nonce_c_hex": hx(nonce_c),
+        "s_node_hex": hx(s_node),
+        "e_node_hex": hx(e_node),
+        "nonce_r_hex": hx(nonce_r),
+        "expected_msg1_hex": hx(m1),
+        "expected_msg2_hex": hx(m2),
+        "expected_msg3_hex": hx(m3),
+        "expected_h_commit_hex": hx(h_node.h_commit),
+        "expected_commit_r_hex": hx(h_node.commit_r),
+        "expected_handshake_hash_hex": hx(s_c.handshake_hash),
+        "expected_sas_code": s_c.sas_code,
+        "expected_api_ct_hex": hx(api_ct),
+    }
+
+
 def main() -> None:
     out_dir = ROOT / "tests" / "vectors"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -647,6 +690,7 @@ def main() -> None:
         gen_06_replay_and_routing(),
         gen_07_kenc_and_ota(),
         gen_08_companion_noise_xx(),
+        gen_10_companion_noise_xx_v2(),
     ]
     for s in suites:
         path = out_dir / f"{s['suite']}.json"

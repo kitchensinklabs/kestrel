@@ -46,6 +46,8 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Host unit tests
         run: cargo test --locked --workspace
+      - name: Companion v2 commit-reveal SAS-grinding statistical regression (release, N=20,000)
+        run: cargo test --locked --release -p kestrel-core --test sas_grind_regression -- --include-ignored
       - name: Firmware engine (kestrel-bench-app) clippy & host tests (production + bench-dev)
         run: |
           (cd firmware/kestrel-bench-app && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked)
@@ -64,7 +66,7 @@ jobs:
             -lpthread -ldl -lm \
             -o /tmp/kestrel_c_abi_test
           /tmp/kestrel_c_abi_test
-      - name: Python reference vectors, regeneration diff (01-08; 09 hand-maintained), ref unit tests, tamper sweep & nRF52 DFU tests (C7/C8/C10)
+      - name: Python reference vectors, regeneration diff (01-08,10; 09 hand-maintained), ref unit tests, tamper sweep & nRF52 DFU tests (C7/C8/C10)
         run: |
           python3 -m pip install --quiet cryptography==46.0.5
           python3 tests/verify_vectors.py
@@ -152,7 +154,7 @@ jobs:
         with:
           toolchain: "nightly-2026-12-14"
           targets: x86_64-unknown-linux-gnu
-      - name: Build and smoke-fuzz all 4 libFuzzer targets (C4/C5/C-S2/C-S3)
+      - name: Build and smoke-fuzz all 5 libFuzzer targets (C4/C5/C-S2/C-S3/PR2a)
         run: |
           secs=30
           if [ "${{ github.event_name }}" = "schedule" ]; then
@@ -160,7 +162,7 @@ jobs:
           fi
           RUSTFLAGS="-C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=4 -C llvm-args=-sanitizer-coverage-inline-8bit-counters -C llvm-args=-sanitizer-coverage-pc-table -C llvm-args=-sanitizer-coverage-trace-compares -C debug-assertions=on -C overflow-checks=on" \
             cargo build --locked --release --manifest-path fuzz/Cargo.toml --target x86_64-unknown-linux-gnu --bins
-          for bin in wire_cbor beacon_ota_kenc stateful_node_bridge neighbor_table_signed; do
+          for bin in wire_cbor beacon_ota_kenc stateful_node_bridge neighbor_table_signed companion_srv_line; do
             echo "=== fuzz $bin (${secs}s) ==="
             if [ -d "fuzz/seeds/$bin" ]; then
               cp -r "fuzz/seeds/$bin" "/tmp/fuzz-corpus-$bin"
@@ -194,16 +196,17 @@ jobs:
           curl -fsSL https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz -o /tmp/proverif.tar.gz
           tar -xzf /tmp/proverif.tar.gz -C /tmp
           (cd /tmp/proverif2.05 && ./build -nointeract)
-      - name: Verify ProVerif formal security proofs (Noise_IK/FS, PCS, Mode A A3)
+      - name: Verify ProVerif formal security proofs (Noise_IK/FS, PCS, Mode A A3, Companion v2)
         run: |
           timeout 30 /tmp/proverif2.05/proverif formal/kestrel_group_a3.pv | tee /tmp/proverif_grp.out
           timeout 30 /tmp/proverif2.05/proverif formal/kestrel_pcs.pv | tee /tmp/proverif_pcs.out
           timeout 30 /tmp/proverif2.05/proverif formal/kestrel_v1.pv | tee /tmp/proverif_dm.out
-          cat /tmp/proverif_dm.out /tmp/proverif_pcs.out /tmp/proverif_grp.out > /tmp/proverif.out
+          timeout 30 /tmp/proverif2.05/proverif formal/kestrel_companion_xx.pv | tee /tmp/proverif_xx.out
+          cat /tmp/proverif_dm.out /tmp/proverif_pcs.out /tmp/proverif_grp.out /tmp/proverif_xx.out > /tmp/proverif.out
           true_count=$(grep -cE "^RESULT .* is true\.$" /tmp/proverif.out)
-          echo "ProVerif verified $true_count/5 queries true"
-          if [ "$true_count" -ne 5 ]; then
-            echo "Expected 5 proven queries!"
+          echo "ProVerif verified $true_count/10 queries true"
+          if [ "$true_count" -ne 10 ]; then
+            echo "Expected 10 proven queries!"
             exit 1
           fi
           if grep -E "^RESULT .* is (false|cannot be proved)" /tmp/proverif.out; then

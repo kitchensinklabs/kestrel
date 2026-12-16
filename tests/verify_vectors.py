@@ -55,6 +55,7 @@ from kestrel_ref import (  # noqa: E402
 from kestrel_ref.crypto import verify_beacon, x25519_dh  # noqa: E402
 from kestrel_ref.platform import (  # noqa: E402
     CompanionHandshake,
+    CompanionHandshakeV2,
     build_signed_ota_manifest,
     kenc_open,
     kenc_seal,
@@ -601,6 +602,50 @@ def verify_09(data: dict) -> int:
     return passed
 
 
+def verify_10(data: dict) -> int:
+    s_cli = bytes.fromhex(data["s_cli_hex"])
+    e_cli = bytes.fromhex(data["e_cli_hex"])
+    nonce_c = bytes.fromhex(data["nonce_c_hex"])
+    s_node = bytes.fromhex(data["s_node_hex"])
+    e_node = bytes.fromhex(data["e_node_hex"])
+    nonce_r = bytes.fromhex(data["nonce_r_hex"])
+
+    h_cli = CompanionHandshakeV2(s_cli, e_cli, nonce_c, True)
+    h_node = CompanionHandshakeV2(s_node, e_node, nonce_r, False)
+    m1 = h_cli.write_msg1()
+    check(m1.hex() == data["expected_msg1_hex"] and len(m1) == 32, "xxv2 msg1")
+    h_node.read_msg1(m1)
+    m2 = h_node.write_msg2()
+    check(m2.hex() == data["expected_msg2_hex"] and len(m2) == 128, "xxv2 msg2")
+    check(h_node.h_commit.hex() == data["expected_h_commit_hex"], "xxv2 h_commit")
+    check(h_node.commit_r.hex() == data["expected_commit_r_hex"], "xxv2 commit_r")
+    h_cli.read_msg2(m2)
+    m3, pending = h_cli.write_msg3()
+    check(m3.hex() == data["expected_msg3_hex"] and len(m3) == 80, "xxv2 msg3")
+    s_n, reveal = h_node.read_msg3(m3)
+    check(reveal == nonce_r, "xxv2 reveal")
+    s_c = pending.verify_reveal(reveal)
+    check(s_c.handshake_hash.hex() == data["expected_handshake_hash_hex"], "xxv2 h")
+    check(s_c.sas_code == data["expected_sas_code"] == s_n.sas_code, "xxv2 sas")
+    ct = s_c.encrypt_message(b"status")
+    check(ct.hex() == data["expected_api_ct_hex"], "xxv2 api ct")
+    check(s_n.decrypt_message(ct) == b"status", "xxv2 api dec")
+
+    # Negative check: 1-bit tamper on reveal must fail commitment check.
+    h_cli2 = CompanionHandshakeV2(s_cli, e_cli, nonce_c, True)
+    h_cli2.write_msg1()
+    h_cli2.read_msg2(m2)
+    _, pending2 = h_cli2.write_msg3()
+    bad_reveal = bytes([nonce_r[0] ^ 0x01]) + nonce_r[1:]
+    try:
+        pending2.verify_reveal(bad_reveal)
+    except CryptoError as err:
+        check(err.code == "InvalidCommitment", f"xxv2 bad reveal: {err.code}")
+    else:
+        raise AssertionError("xxv2 bad reveal must fail with InvalidCommitment")
+    return 2
+
+
 HANDLERS = {
     "01_wire_headers": verify_01,
     "02_deterministic_cbor": verify_02,
@@ -611,6 +656,7 @@ HANDLERS = {
     "07_kenc_and_ota": verify_07,
     "08_companion_noise_xx": verify_08,
     "09_ble_piconet_and_gateway": verify_09,
+    "10_companion_noise_xx_v2": verify_10,
 }
 
 

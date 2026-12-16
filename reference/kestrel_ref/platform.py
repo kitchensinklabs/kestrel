@@ -29,6 +29,9 @@ KENC_MAGIC = b"KENC"
 KENC_VERSION = 1
 OTA_SIGN_DOMAIN = b"kestrel-v1-ota-manifest"
 COMPANION_PROLOGUE = b"kestrel-v1-companion-xx"
+COMPANION_V2_PROLOGUE = b"kestrel-v2-companion-xx"
+COMPANION_V2_COMMIT_LABEL = b"kestrel-v2-sas-commit"
+COMPANION_V2_SAS_LABEL = b"kestrel-v2-companion-sas"
 
 
 def _validate_filename(name: str) -> bytes:
@@ -233,3 +236,186 @@ class CompanionHandshake:
             send_cs=send_cs,
             recv_cs=recv_cs,
         )
+
+
+class CompanionPendingReveal:
+    """Opaque initiator handle returned by `CompanionHandshakeV2.write_msg3` (`RFC-0005 §2.2`).
+
+    Exposes NO `sas_code` and NO transport cipher until `verify_reveal(nonce_r)` passes.
+    """
+
+    def __init__(
+        self,
+        rs_pub: bytes,
+        ck: bytes,
+        h: bytes,
+        h_commit: bytes,
+        commit_r: bytes,
+        nonce_c: bytes,
+        k_i2r: bytes,
+        k_r2i: bytes,
+    ) -> None:
+        self._rs_pub = rs_pub
+        self._ck = ck
+        self._h = h
+        self._h_commit = h_commit
+        self._commit_r = commit_r
+        self._nonce_c = nonce_c
+        self._k_i2r = k_i2r
+        self._k_r2i = k_r2i
+        self._consumed = False
+
+    def verify_reveal(self, nonce_r: bytes) -> CompanionSession:
+        if self._consumed:
+            raise CryptoError("InvalidCommitment")
+        self._consumed = True
+        if len(nonce_r) != 16:
+            raise CryptoError("InvalidCommitment")
+        expected = blake2s_256(COMPANION_V2_COMMIT_LABEL + self._h_commit + nonce_r)
+        if not hmac.compare_digest(expected, self._commit_r):
+            raise CryptoError("InvalidCommitment")
+        sas_bytes = hkdf_expand(
+            self._ck,
+            COMPANION_V2_SAS_LABEL + self._h + nonce_r + self._nonce_c,
+            4,
+        )
+        sas_code = struct.unpack("<I", sas_bytes)[0] % 1_000_000
+        send_cs = _CipherState()
+        recv_cs = _CipherState()
+        send_cs.initialize_key(self._k_i2r)
+        recv_cs.initialize_key(self._k_r2i)
+        return CompanionSession(
+            remote_static_pub=self._rs_pub,
+            handshake_hash=self._h,
+            sas_code=sas_code,
+            send_cs=send_cs,
+            recv_cs=recv_cs,
+        )
+
+
+class CompanionHandshakeV2:
+    """RFC-0005 §2.2 Noise_XX v2 commit-reveal companion handshake."""
+
+    def __init__(self, s_priv: bytes, e_priv: bytes, nonce: bytes, initiator: bool) -> None:
+        if len(nonce) != 16:
+            raise CryptoError("InvalidKeyLength")
+        self.s_priv = s_priv
+        self.s_pub = (
+            x25519.X25519PrivateKey.from_private_bytes(s_priv)
+            .public_key()
+            .public_bytes(Encoding.Raw, PublicFormat.Raw)
+        )
+        self.e_priv = e_priv
+        self.e_pub = (
+            x25519.X25519PrivateKey.from_private_bytes(e_priv)
+            .public_key()
+            .public_bytes(Encoding.Raw, PublicFormat.Raw)
+        )
+        self.nonce = nonce
+        self.rs_pub: bytes | None = None
+        self.re_pub: bytes | None = None
+        self.h_commit: bytes | None = None
+        self.commit_r: bytes | None = None
+        self.initiator = initiator
+        self.ss = _SymmetricState(b"Noise_XX_25519_ChaChaPoly_BLAKE2s")
+        self.ss.mix_hash(COMPANION_V2_PROLOGUE)
+
+    def write_msg1(self) -> bytes:
+        assert self.initiator
+        self.ss.mix_hash(self.e_pub)
+        return self.e_pub + self.ss.encrypt_and_hash(b"")
+
+    def read_msg1(self, msg: bytes) -> None:
+        assert not self.initiator
+        if len(msg) != 32:
+            raise CryptoError("TruncatedFrame")
+        re = msg[:32]
+        if is_low_order_x25519(re):
+            raise CryptoError("WeakX25519Key")
+        self.re_pub = re
+        self.ss.mix_hash(re)
+        self.ss.decrypt_and_hash(b"")
+
+    def write_msg2(self) -> bytes:
+        assert not self.initiator and self.re_pub is not None
+        out = bytearray(self.e_pub)
+        self.ss.mix_hash(self.e_pub)
+        self.ss.mix_key(x25519_dh(self.e_priv, self.re_pub))
+        out.extend(self.ss.encrypt_and_hash(self.s_pub))
+        self.ss.mix_key(x25519_dh(self.s_priv, self.re_pub))
+        self.h_commit = self.ss.h
+        self.commit_r = blake2s_256(COMPANION_V2_COMMIT_LABEL + self.h_commit + self.nonce)
+        out.extend(self.ss.encrypt_and_hash(self.commit_r))
+        return bytes(out)
+
+    def read_msg2(self, msg: bytes) -> None:
+        assert self.initiator
+        if len(msg) != 128:
+            raise CryptoError("TruncatedFrame")
+        re = msg[:32]
+        if is_low_order_x25519(re):
+            raise CryptoError("WeakX25519Key")
+        self.re_pub = re
+        self.ss.mix_hash(re)
+        self.ss.mix_key(x25519_dh(self.e_priv, re))
+        rs = self.ss.decrypt_and_hash(msg[32:80])
+        if is_low_order_x25519(rs):
+            raise CryptoError("WeakX25519Key")
+        self.rs_pub = rs
+        self.ss.mix_key(x25519_dh(self.e_priv, rs))
+        self.h_commit = self.ss.h
+        self.commit_r = self.ss.decrypt_and_hash(msg[80:])
+        if len(self.commit_r) != 32:
+            raise CryptoError("InvalidMetadata")
+
+    def write_msg3(self) -> tuple[bytes, CompanionPendingReveal]:
+        assert self.initiator and self.re_pub is not None and self.rs_pub is not None
+        assert self.h_commit is not None and self.commit_r is not None
+        out = bytearray()
+        out.extend(self.ss.encrypt_and_hash(self.s_pub))
+        self.ss.mix_key(x25519_dh(self.s_priv, self.re_pub))
+        out.extend(self.ss.encrypt_and_hash(self.nonce))
+        k_i2r, k_r2i = noise_hkdf(self.ss.ck, b"", 2)
+        pending = CompanionPendingReveal(
+            rs_pub=self.rs_pub,
+            ck=self.ss.ck,
+            h=self.ss.h,
+            h_commit=self.h_commit,
+            commit_r=self.commit_r,
+            nonce_c=self.nonce,
+            k_i2r=k_i2r,
+            k_r2i=k_r2i,
+        )
+        return bytes(out), pending
+
+    def read_msg3(self, msg: bytes) -> tuple[CompanionSession, bytes]:
+        assert not self.initiator and self.re_pub is not None
+        if len(msg) != 80:
+            raise CryptoError("TruncatedFrame")
+        rs = self.ss.decrypt_and_hash(msg[:48])
+        if is_low_order_x25519(rs):
+            raise CryptoError("WeakX25519Key")
+        self.rs_pub = rs
+        self.ss.mix_key(x25519_dh(self.e_priv, rs))
+        nonce_c = self.ss.decrypt_and_hash(msg[48:])
+        if len(nonce_c) != 16:
+            raise CryptoError("InvalidMetadata")
+        k_i2r, k_r2i = noise_hkdf(self.ss.ck, b"", 2)
+        sas_bytes = hkdf_expand(
+            self.ss.ck,
+            COMPANION_V2_SAS_LABEL + self.ss.h + self.nonce + nonce_c,
+            4,
+        )
+        sas_code = struct.unpack("<I", sas_bytes)[0] % 1_000_000
+        send_cs = _CipherState()
+        recv_cs = _CipherState()
+        send_cs.initialize_key(k_r2i)
+        recv_cs.initialize_key(k_i2r)
+        sess = CompanionSession(
+            remote_static_pub=self.rs_pub,
+            handshake_hash=self.ss.h,
+            sas_code=sas_code,
+            send_cs=send_cs,
+            recv_cs=recv_cs,
+        )
+        return sess, self.nonce

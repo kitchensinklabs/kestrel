@@ -14,7 +14,38 @@ use crate::crypto::{
 };
 
 const COMPANION_PROLOGUE: &[u8] = b"kestrel-v1-companion-xx";
+/// RFC-0005 §2.2 Noise_XX v2 commit-reveal prologue (domain-separated from legacy v1).
+pub const COMPANION_V2_PROLOGUE: &[u8] = b"kestrel-v2-companion-xx";
+/// RFC-0005 §2.2 domain separation label for session-bound responder commitment.
+pub const COMPANION_V2_COMMIT_LABEL: &[u8] = b"kestrel-v2-sas-commit";
+/// RFC-0005 §2.2 domain separation label for commit-reveal SAS derivation.
+pub const COMPANION_V2_SAS_LABEL: &[u8] = b"kestrel-v2-companion-sas";
+/// Byte length of each party's CSPRNG/TRNG commit-reveal nonce (`128` bits).
+pub const COMPANION_V2_NONCE_LEN: usize = 16;
+/// Exact byte length of v2 `msg1` (`XX1V2`: `e_i[32]`, empty payload).
+pub const COMPANION_V2_MSG1_LEN: usize = 32;
+/// Exact byte length of v2 `msg2` (`XX2V2`: `e_r[32] || enc(s_r)[48] || enc(commit_r)[48]`).
+pub const COMPANION_V2_MSG2_LEN: usize = 128;
+/// Exact byte length of v2 `msg3` (`XX3V2`: `enc(s_i)[48] || enc(nonce_c)[32]`).
+pub const COMPANION_V2_MSG3_LEN: usize = 80;
 const NOISE_XX_PROTO: &[u8] = b"Noise_XX_25519_ChaChaPoly_BLAKE2s";
+
+/// Compute the session-bound responder SAS commitment (`RFC-0005 §2.2`, `G3`):
+/// `BLAKE2s-256("kestrel-v2-sas-commit" || h_commit || nonce_r)`.
+#[must_use]
+pub fn compute_v2_sas_commit(h_commit: &[u8; 32], nonce_r: &[u8; 16]) -> [u8; 32] {
+    blake2s_256_parts(&[COMPANION_V2_COMMIT_LABEL, h_commit, nonce_r])
+}
+
+fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        if let (Some(&x), Some(&y)) = (a.get(i), b.get(i)) {
+            diff |= x ^ y;
+        }
+    }
+    core::hint::black_box(diff) == 0
+}
 
 #[derive(Zeroize, ZeroizeOnDrop)]
 struct CompanionCipher {
@@ -384,5 +415,428 @@ impl CompanionSession {
     /// Decrypt a companion API message into `out`.
     pub fn decrypt_message(&mut self, ct: &[u8], out: &mut [u8]) -> Result<usize, CryptoError> {
         self.recv_cs.decrypt(&[], ct, out)
+    }
+}
+
+/// RFC-0005 §2.2 `Noise_XX` v2 commit-reveal companion handshake (`G1–G6, G9`).
+///
+/// Closes active-interposer SAS grinding (`B1`):
+/// 1. `msg1` (`XX1V2`, `32 B`): initiator sends `e_i` (empty payload).
+/// 2. `msg2` (`XX2V2`, `128 B`): responder sends `e_r, ee, s_r, es` with encrypted payload
+///    `commit_r = BLAKE2s-256("kestrel-v2-sas-commit" || h_commit || nonce_r)` where `h_commit`
+///    is the Noise transcript hash immediately before `msg2`'s payload.
+/// 3. `msg3` (`XX3V2`, `80 B`): initiator sends `s_i, se` with encrypted payload `nonce_c[16]`
+///    and transitions into [`CompanionPendingReveal`] (compile-time refusal of SAS/transport
+///    until the responder's reveal verifies).
+/// 4. Reveal (`SASV2`): responder reveals `nonce_r[16]`; initiator calls
+///    [`CompanionPendingReveal::verify_reveal`] which verifies `commit_r` in constant time
+///    before deriving `SAS = HKDF(ck, "kestrel-v2-companion-sas" || h || nonce_r || nonce_c) % 10^6`.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct CompanionHandshakeV2 {
+    s_priv: [u8; 32],
+    #[zeroize(skip)]
+    s_pub: [u8; 32],
+    e_priv: [u8; 32],
+    #[zeroize(skip)]
+    e_pub: [u8; 32],
+    #[zeroize(skip)]
+    rs_pub: Option<[u8; 32]>,
+    #[zeroize(skip)]
+    re_pub: Option<[u8; 32]>,
+    #[zeroize(skip)]
+    initiator: bool,
+    #[zeroize(skip)]
+    step: u8,
+    ck: [u8; 32],
+    #[zeroize(skip)]
+    h: [u8; 32],
+    cs: CompanionCipher,
+    local_nonce: [u8; COMPANION_V2_NONCE_LEN],
+    #[zeroize(skip)]
+    h_commit: Option<[u8; 32]>,
+    #[zeroize(skip)]
+    peer_commit: Option<[u8; 32]>,
+}
+
+impl CompanionHandshakeV2 {
+    fn init(
+        s_priv: [u8; 32],
+        e_priv: [u8; 32],
+        local_nonce: [u8; COMPANION_V2_NONCE_LEN],
+        initiator: bool,
+    ) -> Result<Self, CryptoError> {
+        let s_pub = x25519_public(&s_priv)?;
+        let e_pub = x25519_public(&e_priv)?;
+        let h0 = blake2s_256(NOISE_XX_PROTO);
+        let h = blake2s_256_parts(&[&h0, COMPANION_V2_PROLOGUE]);
+        Ok(Self {
+            s_priv,
+            s_pub,
+            e_priv,
+            e_pub,
+            rs_pub: None,
+            re_pub: None,
+            initiator,
+            step: 0,
+            ck: h0,
+            h,
+            cs: CompanionCipher::new(),
+            local_nonce,
+            h_commit: None,
+            peer_commit: None,
+        })
+    }
+
+    /// Start a v2 commit-reveal companion handshake as initiator (CLI / browser).
+    pub fn new_initiator(
+        s_priv: [u8; 32],
+        e_priv: [u8; 32],
+        nonce_c: [u8; COMPANION_V2_NONCE_LEN],
+    ) -> Result<Self, CryptoError> {
+        Self::init(s_priv, e_priv, nonce_c, true)
+    }
+
+    /// Start a v2 commit-reveal companion handshake as responder (radio).
+    pub fn new_responder(
+        s_priv: [u8; 32],
+        e_priv: [u8; 32],
+        nonce_r: [u8; COMPANION_V2_NONCE_LEN],
+    ) -> Result<Self, CryptoError> {
+        Self::init(s_priv, e_priv, nonce_r, false)
+    }
+
+    /// Transcript hash `h_commit` captured at `msg2` commitment time (available after step 2).
+    #[must_use]
+    pub const fn h_commit(&self) -> Option<&[u8; 32]> {
+        self.h_commit.as_ref()
+    }
+
+    fn mix_key(&mut self, ikm: &[u8]) {
+        let (ck_next, mut k) = noise_hkdf_2(&self.ck, ikm);
+        self.ck = ck_next;
+        self.cs.init_key(k);
+        k.zeroize();
+    }
+
+    fn mix_hash(&mut self, data: &[u8]) {
+        self.h = blake2s_256_parts(&[&self.h, data]);
+    }
+
+    fn enc_and_hash(&mut self, pt: &[u8], out: &mut [u8]) -> Result<usize, CryptoError> {
+        let n = self.cs.encrypt(&self.h, pt, out)?;
+        let ct = out.get(..n).ok_or(CryptoError::FrameTooLarge)?;
+        self.mix_hash(ct);
+        Ok(n)
+    }
+
+    fn dec_and_hash(&mut self, ct: &[u8], out: &mut [u8]) -> Result<usize, CryptoError> {
+        let n = self.cs.decrypt(&self.h, ct, out)?;
+        self.mix_hash(ct);
+        Ok(n)
+    }
+
+    /// Initiator writes v2 `msg1` (`XX1V2`, exact `32 B`, empty payload).
+    pub fn write_msg1(&mut self, out: &mut [u8]) -> Result<usize, CryptoError> {
+        if !self.initiator || self.step != 0 || out.len() < COMPANION_V2_MSG1_LEN {
+            return Err(CryptoError::InvalidHandshakeState);
+        }
+        let e_pub = self.e_pub;
+        if let Some(dst) = out.get_mut(..32) {
+            dst.copy_from_slice(&e_pub);
+        }
+        self.mix_hash(&e_pub);
+        let p_len = self.enc_and_hash(&[], out.get_mut(32..).ok_or(CryptoError::FrameTooLarge)?)?;
+        self.step = 1;
+        Ok(32 + p_len)
+    }
+
+    /// Responder reads v2 `msg1` (`XX1V2`, exact `32 B`, empty payload).
+    pub fn read_msg1(&mut self, msg: &[u8]) -> Result<(), CryptoError> {
+        if self.initiator || self.step != 0 || msg.len() != COMPANION_V2_MSG1_LEN {
+            return Err(CryptoError::InvalidHandshakeState);
+        }
+        let mut re = [0u8; 32];
+        re.copy_from_slice(msg.get(..32).ok_or(CryptoError::TruncatedFrame)?);
+        if is_low_order_x25519(&re) {
+            return Err(CryptoError::WeakX25519Key);
+        }
+        self.re_pub = Some(re);
+        self.mix_hash(&re);
+        let mut empty = [0u8; 0];
+        let _ = self.dec_and_hash(&[], &mut empty)?;
+        self.step = 1;
+        Ok(())
+    }
+
+    /// Responder writes v2 `msg2` (`XX2V2`, exact `128 B`) carrying encrypted `commit_r`.
+    pub fn write_msg2(&mut self, out: &mut [u8]) -> Result<usize, CryptoError> {
+        let Some(re) = self.re_pub else {
+            return Err(CryptoError::InvalidHandshakeState);
+        };
+        if self.initiator || self.step != 1 || out.len() < COMPANION_V2_MSG2_LEN {
+            return Err(CryptoError::InvalidHandshakeState);
+        }
+        let e_pub = self.e_pub;
+        let s_pub = self.s_pub;
+        if let Some(dst) = out.get_mut(..32) {
+            dst.copy_from_slice(&e_pub);
+        }
+        self.mix_hash(&e_pub);
+        let mut ee = x25519_dh(&self.e_priv, &re)?;
+        self.mix_key(&ee);
+        ee.zeroize();
+
+        let s_len =
+            self.enc_and_hash(&s_pub, out.get_mut(32..).ok_or(CryptoError::FrameTooLarge)?)?;
+        let mut es = x25519_dh(&self.s_priv, &re)?;
+        self.mix_key(&es);
+        es.zeroize();
+
+        // Bind commitment to transcript hash immediately before msg2 payload (`G3`).
+        let h_commit = self.h;
+        self.h_commit = Some(h_commit);
+        let commit_r = compute_v2_sas_commit(&h_commit, &self.local_nonce);
+        let p_len = self.enc_and_hash(
+            &commit_r,
+            out.get_mut(32 + s_len..)
+                .ok_or(CryptoError::FrameTooLarge)?,
+        )?;
+        self.step = 2;
+        Ok(32 + s_len + p_len)
+    }
+
+    /// Initiator reads v2 `msg2` (`XX2V2`, exact `128 B`) and stores `h_commit` + `commit_r`.
+    pub fn read_msg2(&mut self, msg: &[u8]) -> Result<(), CryptoError> {
+        if !self.initiator || self.step != 1 || msg.len() != COMPANION_V2_MSG2_LEN {
+            return Err(CryptoError::InvalidHandshakeState);
+        }
+        let mut re = [0u8; 32];
+        re.copy_from_slice(msg.get(..32).ok_or(CryptoError::TruncatedFrame)?);
+        if is_low_order_x25519(&re) {
+            return Err(CryptoError::WeakX25519Key);
+        }
+        self.re_pub = Some(re);
+        self.mix_hash(&re);
+        let mut ee = x25519_dh(&self.e_priv, &re)?;
+        self.mix_key(&ee);
+        ee.zeroize();
+
+        let mut rs = [0u8; 32];
+        let n_rs =
+            self.dec_and_hash(msg.get(32..80).ok_or(CryptoError::TruncatedFrame)?, &mut rs)?;
+        if n_rs != 32 || is_low_order_x25519(&rs) {
+            return Err(CryptoError::WeakX25519Key);
+        }
+        self.rs_pub = Some(rs);
+        let mut es = x25519_dh(&self.e_priv, &rs)?;
+        self.mix_key(&es);
+        es.zeroize();
+
+        // Capture `h_commit` immediately before decrypting msg2 payload (`G3`).
+        let h_commit = self.h;
+        let mut commit_r = [0u8; 32];
+        let n_commit = self.dec_and_hash(
+            msg.get(80..128).ok_or(CryptoError::TruncatedFrame)?,
+            &mut commit_r,
+        )?;
+        if n_commit != 32 {
+            return Err(CryptoError::TruncatedFrame);
+        }
+        self.h_commit = Some(h_commit);
+        self.peer_commit = Some(commit_r);
+        self.step = 2;
+        Ok(())
+    }
+
+    /// Initiator writes v2 `msg3` (`XX3V2`, exact `80 B`) carrying encrypted `nonce_c` and
+    /// transitions to [`CompanionPendingReveal`] (no SAS or transport available until reveal).
+    pub fn write_msg3(
+        mut self,
+        out: &mut [u8],
+    ) -> Result<(usize, CompanionPendingReveal), CryptoError> {
+        let Some(re) = self.re_pub else {
+            return Err(CryptoError::InvalidHandshakeState);
+        };
+        let Some(remote_static_pub) = self.rs_pub else {
+            return Err(CryptoError::InvalidHandshakeState);
+        };
+        let Some(h_commit) = self.h_commit else {
+            return Err(CryptoError::InvalidHandshakeState);
+        };
+        let Some(commit_r) = self.peer_commit else {
+            return Err(CryptoError::InvalidHandshakeState);
+        };
+        if !self.initiator || self.step != 2 || out.len() < COMPANION_V2_MSG3_LEN {
+            return Err(CryptoError::InvalidHandshakeState);
+        }
+        let s_pub = self.s_pub;
+        let s_len = self.enc_and_hash(&s_pub, out)?;
+        let mut se = x25519_dh(&self.s_priv, &re)?;
+        self.mix_key(&se);
+        se.zeroize();
+        let nonce_c = self.local_nonce;
+        let p_len = self.enc_and_hash(
+            &nonce_c,
+            out.get_mut(s_len..).ok_or(CryptoError::FrameTooLarge)?,
+        )?;
+        let (k_i2r, k_r2i) = noise_hkdf_2(&self.ck, &[]);
+        let pending = CompanionPendingReveal {
+            remote_static_pub,
+            handshake_hash: self.h,
+            ck: self.ck,
+            h_commit,
+            commit_r,
+            nonce_c,
+            k_i2r,
+            k_r2i,
+        };
+        Ok((s_len + p_len, pending))
+    }
+
+    /// Responder reads v2 `msg3` (`XX3V2`, exact `80 B`), derives the commit-reveal SAS, and
+    /// returns `(CompanionSession, nonce_r)` so the radio can emit `@KS SASV2 ... <nonce_r>`.
+    pub fn read_msg3(
+        mut self,
+        msg: &[u8],
+    ) -> Result<(CompanionSession, [u8; COMPANION_V2_NONCE_LEN]), CryptoError> {
+        if self.initiator || self.step != 2 || msg.len() != COMPANION_V2_MSG3_LEN {
+            return Err(CryptoError::InvalidHandshakeState);
+        }
+        let mut rs = [0u8; 32];
+        let n_rs = self.dec_and_hash(msg.get(..48).ok_or(CryptoError::TruncatedFrame)?, &mut rs)?;
+        if n_rs != 32 || is_low_order_x25519(&rs) {
+            return Err(CryptoError::WeakX25519Key);
+        }
+        self.rs_pub = Some(rs);
+        let mut se = x25519_dh(&self.e_priv, &rs)?;
+        self.mix_key(&se);
+        se.zeroize();
+        let mut nonce_c = [0u8; COMPANION_V2_NONCE_LEN];
+        let n_nc = self.dec_and_hash(
+            msg.get(48..80).ok_or(CryptoError::TruncatedFrame)?,
+            &mut nonce_c,
+        )?;
+        if n_nc != COMPANION_V2_NONCE_LEN {
+            return Err(CryptoError::TruncatedFrame);
+        }
+        let nonce_r = self.local_nonce;
+        let (k_i2r, k_r2i) = noise_hkdf_2(&self.ck, &[]);
+        let sas_bytes = hkdf_expand_4(
+            &self.ck,
+            &[COMPANION_V2_SAS_LABEL, &self.h, &nonce_r, &nonce_c],
+        );
+        let sas_code = u32::from_le_bytes(sas_bytes) % 1_000_000;
+        let mut send_cs = CompanionCipher::new();
+        let mut recv_cs = CompanionCipher::new();
+        send_cs.init_key(k_r2i);
+        recv_cs.init_key(k_i2r);
+        let sess = CompanionSession {
+            remote_static_pub: rs,
+            handshake_hash: self.h,
+            sas_code,
+            send_cs,
+            recv_cs,
+            authorized: false,
+        };
+        Ok((sess, nonce_r))
+    }
+}
+
+/// Initiator type-state awaiting the responder's `nonce_r` reveal (`RFC-0005 §2.2`, `G4`).
+///
+/// By construction, this type exposes **no** `sas_code()`, `encrypt_message()`, or
+/// `decrypt_message()` methods: the initiator cannot obtain a SAS or transport session until
+/// [`CompanionPendingReveal::verify_reveal`] verifies `commit_r` in constant time.
+///
+/// ```compile_fail
+/// use kestrel_core::companion::CompanionHandshakeV2;
+///
+/// let mut i = CompanionHandshakeV2::new_initiator([0x11; 32], [0x22; 32], [0x33; 16]).unwrap();
+/// let mut r = CompanionHandshakeV2::new_responder([0x44; 32], [0x55; 32], [0x66; 16]).unwrap();
+/// let mut buf = [0u8; 128];
+/// let n1 = i.write_msg1(&mut buf).unwrap();
+/// r.read_msg1(&buf[..n1]).unwrap();
+/// let n2 = r.write_msg2(&mut buf).unwrap();
+/// i.read_msg2(&buf[..n2]).unwrap();
+/// let (_, pending) = i.write_msg3(&mut buf).unwrap();
+/// // MUST fail to compile: no SAS is exposed before `verify_reveal`.
+/// let _ = pending.sas_code();
+/// ```
+#[must_use]
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct CompanionPendingReveal {
+    #[zeroize(skip)]
+    remote_static_pub: [u8; 32],
+    #[zeroize(skip)]
+    handshake_hash: [u8; 32],
+    ck: [u8; 32],
+    #[zeroize(skip)]
+    h_commit: [u8; 32],
+    #[zeroize(skip)]
+    commit_r: [u8; 32],
+    nonce_c: [u8; COMPANION_V2_NONCE_LEN],
+    k_i2r: [u8; 32],
+    k_r2i: [u8; 32],
+}
+
+impl CompanionPendingReveal {
+    /// Authenticated responder static X25519 public key.
+    #[must_use]
+    pub const fn remote_static_pub(&self) -> &[u8; 32] {
+        &self.remote_static_pub
+    }
+
+    /// Final 32-byte Noise handshake hash `h`.
+    #[must_use]
+    pub const fn handshake_hash(&self) -> &[u8; 32] {
+        &self.handshake_hash
+    }
+
+    /// Transcript hash `h_commit` bound into `commit_r`.
+    #[must_use]
+    pub const fn h_commit(&self) -> &[u8; 32] {
+        &self.h_commit
+    }
+
+    /// Responder's 32-byte commitment received inside `msg2`.
+    #[must_use]
+    pub const fn peer_commit(&self) -> &[u8; 32] {
+        &self.commit_r
+    }
+
+    /// Verify the responder's revealed `nonce_r` against `commit_r` in constant time (`G3`, `G4`).
+    ///
+    /// Consumes `self` by value so all secret handshake material (`ck`, `k_i2r`, `k_r2i`, `nonce_c`)
+    /// is immediately zeroized on mismatch without ever producing a SAS or [`CompanionSession`].
+    pub fn verify_reveal(
+        self,
+        nonce_r: [u8; COMPANION_V2_NONCE_LEN],
+    ) -> Result<CompanionSession, CryptoError> {
+        let expected = compute_v2_sas_commit(&self.h_commit, &nonce_r);
+        if !constant_time_eq_32(&expected, &self.commit_r) {
+            return Err(CryptoError::InvalidCommitment);
+        }
+        let sas_bytes = hkdf_expand_4(
+            &self.ck,
+            &[
+                COMPANION_V2_SAS_LABEL,
+                &self.handshake_hash,
+                &nonce_r,
+                &self.nonce_c,
+            ],
+        );
+        let sas_code = u32::from_le_bytes(sas_bytes) % 1_000_000;
+        let mut send_cs = CompanionCipher::new();
+        let mut recv_cs = CompanionCipher::new();
+        send_cs.init_key(self.k_i2r);
+        recv_cs.init_key(self.k_r2i);
+        Ok(CompanionSession {
+            remote_static_pub: self.remote_static_pub,
+            handshake_hash: self.handshake_hash,
+            sas_code,
+            send_cs,
+            recv_cs,
+            authorized: false,
+        })
     }
 }

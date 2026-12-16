@@ -36,6 +36,59 @@ Every companion transport (BLE GATT, USB-CDC, UART, TCP, WebSocket) carries leng
   - **HTTP / WebSocket (optional UI host only):** MUST NOT set `Access-Control-Allow-Origin: *`. MUST validate HTTP `Origin` header on WebSocket upgrade against an explicit allowlist. Static asset serving MUST canonicalize paths and strictly confine reads inside an immutable read-only asset bundle (no arbitrary `/upload` or `/delete` endpoints over HTTP).
   - **Serial / File Transfer:** Confined strictly to a dedicated sandbox directory; `CANCEL` signals never delete files during read operations; all `read()` return values checked as signed before length casting.
 
+### 2.2 Companion `Noise_XX` v2 Commit-Reveal Handshake, Timers & State-Transition Table (`B1`)
+To eliminate offline 6-digit SAS grinding by an active cable or transport interposer (closing finding `B1`), all companion links MUST use the `Noise_XX` v2 commit-reveal protocol implemented once in `crates/kestrel-core/src/companion.rs` (`CompanionHandshakeV2` + `CompanionPendingReveal` → `CompanionSession`):
+
+1. **Cryptographic Construction (`G1–G6, G9`):**
+   - **Suite & Prologue (`G6`):** `Noise_XX_25519_ChaChaPoly_BLAKE2s` with v2 prologue `b"kestrel-v2-companion-xx"` (distinct from legacy v1 `b"kestrel-v1-companion-xx"` so transcripts never collide). A v2 radio MUST unconditionally reject legacy `@KS XX1` with `@KS ERR companion_v2_required`.
+   - **Nonces:** Both responder (`nonce_r[16]`) and initiator (`nonce_c[16]`) draw 128-bit nonces from a fail-closed CSPRNG/TRNG per handshake.
+   - **Session-Bound Commitment (`G3`):** Let `h_commit` be the Noise handshake hash `h` immediately **before** encrypting/decrypting `msg2`'s payload (already mixing `NOISE_XX_PROTO`, v2 prologue, `e_i`, `e_r`, and `enc(s_r)`). The responder computes `commit_r = BLAKE2s-256("kestrel-v2-sas-commit" || h_commit || nonce_r)` (`32 B`) and sends `commit_r` as `msg2`'s encrypted payload (`XX2V2`, exact length `128 B`; Noise `enc_and_hash` also folds `enc(commit_r)` into the final `h`).
+   - **Initiator Contribution:** `msg1` (`XX1V2`, exact length `32 B`) carries an empty payload; `msg3` (`XX3V2`, exact length `80 B`) carries `nonce_c[16]` as its encrypted payload.
+   - **Reveal & Mandatory Pre-Display Verification (`G4`):** ONLY after `read_msg3` succeeds does the responder emit `@KS SASV2 <06d> <true|false> <32hex nonce_r>`. The initiator holds a `CompanionPendingReveal` type-state after `write_msg3` (exposing no `sas_code()` or transport encrypt/decrypt) and MUST call `verify_reveal(nonce_r)` — checking `BLAKE2s-256("kestrel-v2-sas-commit" || h_commit || nonce_r) == commit_r` in **constant time** — **before** deriving or displaying the SAS. **The reveal check runs on bonded reconnects (`authorized == true`) as well as first pairings (`authorized == false`)**; any mismatch immediately consumes & zeroizes the pending state, displays no SAS, and aborts.
+   - **SAS Derivation (`G5`):** `sas_code = u32::from_le_bytes(hkdf_expand_4(&ck, &[b"kestrel-v2-companion-sas", &h, &nonce_r, &nonce_c])) % 1_000_000`.
+   - **KEY Handling (`G7`):** Display-equipped radios MUST display `KEY <16-hex>` (first 8 bytes of companion static X25519 pubkey) alongside `"VERIFY PAIR SAS"` and `"COMPANION LINK UP"`. On v2 first pairing, the client displays both the 6-digit SAS and full 16-hex `KEY` for human comparison (auto-verifying `--expect-radio <16hex>` if provided; typing `KEY` is optional). Typed 16-hex `KEY` (or `--expect-radio <16hex>`) remains **mandatory** when re-trusting a bonded radio whose local pin was lost (`authorized == true`, no SAS shown) and for any non-v2 pairing. Headless boards remain physical-presence-only on first pairing.
+
+2. **Wire Framing (`@KS <op> [arg]\n`):**
+   - `@KS XX1V2 <64hex m1>` (`32 B`) → `@KS XX2V2 <256hex m2>` (`128 B`) → `@KS XX3V2 <160hex m3>` (`80 B`) → `@KS SASV2 <06d> <true|false> <32hex nonce_r>` → (on first pairing) `@KS AUTH_OK` → `@KS PINNED` → `@KS PIN_OK` → `@KS MSG <hex(ct)>`.
+
+3. **Timers & Human/Machine Classification (`G8`):**
+
+| Timer | Duration | Class | Scope & Expiry Behaviour |
+|---|---:|---|---|
+| **`T_XX2_XX3`** | `10 s` (`10_000 ms`) | **Machine** | Starts on `@KS XX2V2`, stops on `@KS XX3V2`. Expiry drops & zeroizes `pending` and emits `@KS ERR xx_timeout` (enforced both on `poll()` and inline on late `XX3V2`). Client MUST NOT prompt or await user input between `XX1V2 → XX2V2 → XX3V2 → SASV2 verify_reveal`. |
+| **`T_TENTATIVE_PIN`** | `10 s` (`10_000 ms`) | **Machine** | Starts on `@KS AUTH_OK`, stops on `@KS PINNED`. Expiry rolls back tentative bond, drops session, emits `@KS ERR pairing_not_completed`. Client MUST NOT prompt user between `AUTH_OK → PINNED`. |
+| **`T_PAIR_CONFIRM`** | `90 s` (`90_000 ms`; `95 s` while confirm press is armed) | **Human** | Starts on entering `AwaitConfirm`. Gives user >= 60 s (`90 s`) to compare SAS & `KEY <16-hex>` and physically confirm. Expiry drops session and emits `@KS ERR pairing_timeout` (or `pairing_timeout cooldown=30s` on 2nd consecutive timeout). |
+| **`T_PAIR_COOLDOWN`** | `30 s` (`30_000 ms`) | **Anti-abuse** | Triggered by explicit physical reject or 2 consecutive `T_PAIR_CONFIRM` timeouts; rejects new `XX1V2` with `@KS ERR pairing_cooldown <n>s`. |
+
+4. **Responder (Radio) State-Transition Table (`CompanionServer` + `BenchApp`):**
+
+| Current State | Event | Guard / Condition | Next State | Output / Side Effect |
+|---|---|---|---|---|
+| Any | `@KS XX1 ...` (legacy v1) | Always (`G6`) | Unchanged | `@KS ERR companion_v2_required` |
+| Any | `@KS AUTH ...` | Always (`KST-02`) | Unchanged | `@KS ERR physical_confirm_required` |
+| `Cooldown` | `@KS XX1V2 <hex>` | `now < cooldown_until` | `Cooldown` | `@KS ERR pairing_cooldown <n>s` |
+| `Idle` / `AwaitXx3` / `Authorized` | `@KS XX1V2 <hex>` | Valid `32 B` `m1`, RNG ok | `AwaitXx3` | Drops prior session/pending; draws fresh `e_priv[32]` + `nonce_r[16]`; computes `commit_r`; starts `T_XX2_XX3` (`10 s`); emits `@KS XX2V2 <256hex>`. |
+| `Idle` / `AwaitXx3` / `Authorized` | `@KS XX1V2 <hex>` | Bad hex / len != 32 / weak key / RNG fault | `Idle` | Drops prior session/pending; emits `@KS ERR bad_hex\|xx1_failed\|rng_fault`. |
+| `AwaitConfirm` / `TentativeBond` | `@KS XX1V2 <hex>` | Pairing confirmation in progress (`KA-30`) | Unchanged | `@KS ERR pairing_pending` |
+| `AwaitXx3` | `poll()` or `@KS XX3V2` | `now - pending_xx_started_ms > 10_000` | `Idle` | Drops & zeroizes `pending`; emits `@KS ERR xx_timeout`. |
+| `AwaitXx3` | `@KS XX3V2 <hex>` | Valid `80 B` `m3`, bonded & `s_i == bonded` | `Authorized` | Clears `T_XX2_XX3`; authorizes session; displays `"COMPANION LINK UP"` + `"KEY <16hex>"`; emits `@KS SASV2 <06d> true <32hex nonce_r>` before display flush. |
+| `AwaitXx3` | `@KS XX3V2 <hex>` | Valid `80 B` `m3`, bonded & `s_i != bonded` | `Idle` | Drops & zeroizes session; emits `@KS ERR already_bonded`. |
+| `AwaitXx3` | `@KS XX3V2 <hex>` | Valid `80 B` `m3`, unbonded & `!local_confirm_supported` | `Idle` | Drops & zeroizes session; emits `@KS ERR no_safe_confirm_hw`. |
+| `AwaitXx3` | `@KS XX3V2 <hex>` | Valid `80 B` `m3`, unbonded & `local_confirm_supported` | `AwaitConfirm` | Clears `T_XX2_XX3`; starts `T_PAIR_CONFIRM` (`90 s`); displays `"VERIFY PAIR SAS"` + `"KEY <16hex>"`; emits `@KS SASV2 <06d> false <32hex nonce_r>` before display flush. |
+| `AwaitXx3` | `@KS XX3V2 <hex>` | Bad hex / len != 80 / AEAD fail / weak `s_i` | `Idle` | Drops & zeroizes `pending`; emits `@KS ERR bad_hex\|xx3_failed`. |
+| Not `AwaitXx3` | `@KS XX3V2 <hex>` | No pending handshake | Unchanged | `@KS ERR no_handshake` |
+| `AwaitConfirm` | Physical confirm | Armed after panel rendered exact `sas`, `local_confirm_supported` | `TentativeBond` | Clears `T_PAIR_CONFIRM`; starts `T_TENTATIVE_PIN` (`10 s`); sets `tentative_bond`; emits `@KS AUTH_OK` before display flush. |
+| `AwaitConfirm` | Physical reject | User rejects | `Cooldown` (`30 s`) | Drops & zeroizes session; clears SAS; emits `@KS ERR pairing_rejected`. |
+| `AwaitConfirm` | `poll()` timeout | `>= 90 s` (`95 s` if hold armed) | `Idle` or `Cooldown` | Drops & zeroizes session; clears SAS; emits `@KS ERR pairing_timeout` (`cooldown=30s` on 2nd consecutive). |
+| `TentativeBond` | `@KS PINNED` | `tentative_bond == Some(s_i)` | `Authorized` | Clears `T_TENTATIVE_PIN`; persists `companion_pub.bin`; emits `@KS PIN_OK` (or `persisted=false`). |
+| `TentativeBond` | `poll()` timeout | `>= 10 s` (`T_TENTATIVE_PIN`) | `Idle` | Rolls back tentative bond & zeroizes session; emits `@KS ERR pairing_not_completed`. |
+| Not `TentativeBond` | `@KS PINNED` | — | Unchanged | `@KS ERR no_tentative_bond` |
+| `Authorized` | `@KS MSG <hex>` | AEAD decrypt ok | `Authorized` (or `Idle` on `unpair`) | Executes command; emits `@KS MSG <hex>`. |
+| Not `Authorized` | `@KS MSG <hex>` | — | Unchanged | `@KS ERR unauthorized` |
+| Any | Unknown `@KS <op>` | — | Unchanged | `@KS ERR unknown_op` |
+
+5. **Initiator State-Transition Table:** `Init` → send `@KS XX1V2` → `AwaitXx2` → receive `@KS XX2V2`, immediately send `@KS XX3V2` (zero user prompt) entering `AwaitReveal` (`CompanionPendingReveal`) → receive `@KS SASV2 <06d> <auth> <32hex nonce_r>`, call `verify_reveal(nonce_r)` (runs on **both** first pairing and bonded reconnect; mismatch zeroizes & aborts with no SAS shown) → `VerifiedSas` → if `auth == true` verify `known_radios` (mandatory typed `KEY` / `--expect-radio <16hex>` if local pin missing) → `Authorized`; if `auth == false` check `--expect-radio <16hex>` if set, display SAS + 16-hex `KEY` for comparison → `AwaitAuthOk` → on `@KS AUTH_OK` durably pin radio & send `@KS PINNED` (zero user prompt) → `AwaitPinOk` → on `@KS PIN_OK` → `Authorized`.
+
 ---
 
 ## 3. Remote Administration (`app_port = 4`, `Admin`)

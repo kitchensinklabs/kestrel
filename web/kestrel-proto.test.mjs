@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   BLE_AUTH_ENV_HDR_LEN,
   BLE_AUTH_ENV_OVERHEAD,
@@ -266,4 +270,24 @@ test("W5 parity: decodeKestrelHeader enforces all RFC-0002 §2.3 pre-crypto rule
   assert.equal(decodeKestrelHeader(r9), null);
   r9[7] = 1; // unicast, want_ack=0
   assert.ok(decodeKestrelHeader(r9));
+});
+
+test("RFC-0005 §2.2 v2 commit-reveal KAT vector parity (10_companion_noise_xx_v2.json)", () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const vecPath = path.resolve(here, "../tests/vectors/10_companion_noise_xx_v2.json");
+  const vec = JSON.parse(fs.readFileSync(vecPath, "utf8"));
+  assert.equal(vec.suite, "10_companion_noise_xx_v2");
+  assert.equal(Buffer.from(vec.expected_msg1_hex, "hex").length, 32);
+  assert.equal(Buffer.from(vec.expected_msg2_hex, "hex").length, 128);
+  assert.equal(Buffer.from(vec.expected_msg3_hex, "hex").length, 80);
+  assert.equal(Buffer.from(vec.nonce_c_hex, "hex").length, 16);
+  assert.equal(Buffer.from(vec.nonce_r_hex, "hex").length, 16);
+  const commit = crypto
+    .createHash("blake2s256")
+    .update(Buffer.from("kestrel-v2-sas-commit", "utf8"))
+    .update(Buffer.from(vec.expected_h_commit_hex, "hex"))
+    .update(Buffer.from(vec.nonce_r_hex, "hex"))
+    .digest("hex");
+  assert.equal(commit, vec.expected_commit_r_hex);
+  assert.ok(Number.isInteger(vec.expected_sas_code) && vec.expected_sas_code >= 0 && vec.expected_sas_code < 1_000_000);
 });

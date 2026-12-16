@@ -383,6 +383,18 @@ const RESERVED_LOCAL_TX: usize = 4;
 const MAX_CAD_DEFERRALS: u8 = 4;
 const CMD_BUF_LEN: usize = 1064;
 const COMPANION_REPLY_BUF_LEN: usize = 512;
+/// Machine timer (`RFC-0005 §2.2` `G8`): max wait between emitting `@KS XX2V2` and receiving
+/// `@KS XX3V2` before expiring and zeroizing the pending responder handshake.
+const COMPANION_XX2_XX3_TIMEOUT_MS: u64 = 10_000;
+/// Machine timer (`RFC-0005 §2.2` `G8`): max wait between `@KS AUTH_OK` and host `@KS PINNED`
+/// commit before rolling back the tentative bond without touching flash.
+const COMPANION_TENTATIVE_PIN_TIMEOUT_MS: u64 = 10_000;
+/// Human timer (`RFC-0005 §2.2` `G8`): physical SAS + `KEY` comparison and confirm window (`90 s`).
+const COMPANION_PAIR_CONFIRM_TIMEOUT_MS: u64 = 90_000;
+/// Human hold-straddle grace (`90 s + 5 s`) when a physical hold armed before timeout is in flight.
+const COMPANION_PAIR_CONFIRM_GRACE_MS: u64 = 95_000;
+/// Cooldown after explicit reject or 2 consecutive pairing timeouts (`30 s`).
+const COMPANION_PAIR_COOLDOWN_MS: u64 = 30_000;
 const _: () = assert!(
     MAX_COMPANION_BYTES >= COMPANION_REPLY_BUF_LEN + 16
         && MAX_COMPANION_BYTES * 2 + 8 <= CMD_BUF_LEN
@@ -2048,6 +2060,9 @@ pub struct BenchApp<
     /// Cached 16-char lowercase hex prefix (first 8 bytes) of this radio's Noise_XX static pubkey
     /// (computed once at boot to avoid X25519 scalar multiplies on every `flush_display`).
     companion_fp_hex: [u8; 16],
+    /// Monotonic timestamp when `@KS XX2V2` was emitted (expired after `10 s` if `@KS XX3V2` does
+    /// not arrive, `RFC-0005 §2.2` `T_XX2_XX3`).
+    pending_xx_started_ms: u64,
     pairing_requested_ms: u64,
     pairing_timeout_streak: u8,
     pairing_cooldown_until_ms: u64,
@@ -2055,7 +2070,7 @@ pub struct BenchApp<
     /// on-glass (used to enforce a >= 500 ms visual dwell before touch confirmation on P4).
     pairing_sas_visible_since: Option<(u32, u64)>,
     /// Active SAS captured on button/touch press-down while a physical confirmation hold is in
-    /// progress; defers the 60 s auto-reject by up to 5 s grace so a hold straddling 60 s completes.
+    /// progress; defers the 90 s auto-reject by up to 5 s grace so a hold straddling 90 s completes.
     pairing_hold_armed: Option<u32>,
     /// Monotonic timestamp when physical confirmation moved pairing into tentative state awaiting
     /// host `@KS PINNED` (auto-rolls back after 10 s so half-bonds can never happen).
@@ -2411,6 +2426,7 @@ impl<
             node,
             companion,
             companion_fp_hex,
+            pending_xx_started_ms: 0,
             pairing_requested_ms: 0,
             pairing_timeout_streak: 0,
             pairing_cooldown_until_ms: 0,
@@ -4494,8 +4510,9 @@ impl<
             return None;
         }
         let now = self.clock.now_ms();
-        // A brand-new press starting after the 60 s window has already elapsed must never arm.
-        if self.pairing_requested_ms > 0 && now.saturating_sub(self.pairing_requested_ms) >= 60_000
+        // A brand-new press starting after the 90 s human window has already elapsed must never arm.
+        if self.pairing_requested_ms > 0
+            && now.saturating_sub(self.pairing_requested_ms) >= COMPANION_PAIR_CONFIRM_TIMEOUT_MS
         {
             return None;
         }
@@ -4573,11 +4590,12 @@ impl<
         let now = self.clock.now_ms();
         self.companion.reject_pending_pairing();
         self.pair_sas = None;
+        self.pending_xx_started_ms = 0;
         self.pairing_requested_ms = 0;
         self.pairing_timeout_streak = 0;
         self.pairing_sas_visible_since = None;
         self.pairing_hold_armed = None;
-        self.pairing_cooldown_until_ms = now.saturating_add(30_000);
+        self.pairing_cooldown_until_ms = now.saturating_add(COMPANION_PAIR_COOLDOWN_MS);
         self.set_headline("PAIRING REJECTED");
         let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR pairing_rejected");
         self.flush_display(now);
@@ -4643,25 +4661,42 @@ impl<
             self.pairing_hold_armed = None;
         }
 
-        // Security (KA-30): auto-reject any unapproved pending companion pairing after 60 s timeout,
-        // deferring up to 5 s grace ONLY when a press that armed on this exact code before 60 s is
-        // still physically held down so a release straddling 60 s completes cleanly.
+        // Machine timer (`RFC-0005 §2.2` `T_XX2_XX3`): expire any in-flight `XX2V2 -> XX3V2`
+        // handshake after 10 s so an uncompleted commit-reveal handshake cannot linger.
+        if self.companion.has_pending_handshake()
+            && self.pending_xx_started_ms > 0
+            && now.saturating_sub(self.pending_xx_started_ms) >= COMPANION_XX2_XX3_TIMEOUT_MS
+        {
+            let _ = self.companion.expire_pending_handshake();
+            self.pending_xx_started_ms = 0;
+            let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR xx_timeout");
+        }
+
+        // Security (KA-30 / RFC-0005 §2.2 `G8`): auto-reject any unapproved pending companion
+        // pairing after 90 s human confirm timeout, deferring up to 5 s grace ONLY when a press
+        // that armed on this exact code before 90 s is still physically held down so a release
+        // straddling 90 s completes cleanly.
         let held_same_code = self.pairing_hold_armed.is_some()
             && self.pairing_hold_armed == self.companion.active_sas();
-        let effective_timeout_ms = if held_same_code { 65_000 } else { 60_000 };
+        let effective_timeout_ms = if held_same_code {
+            COMPANION_PAIR_CONFIRM_GRACE_MS
+        } else {
+            COMPANION_PAIR_CONFIRM_TIMEOUT_MS
+        };
         if self.companion.has_pending_unauth()
             && self.pairing_requested_ms > 0
             && now.saturating_sub(self.pairing_requested_ms) >= effective_timeout_ms
         {
             self.companion.reject_pending_pairing();
             self.pair_sas = None;
+            self.pending_xx_started_ms = 0;
             self.pairing_requested_ms = 0;
             self.pairing_sas_visible_since = None;
             self.pairing_hold_armed = None;
             self.pairing_timeout_streak = self.pairing_timeout_streak.saturating_add(1);
             if self.pairing_timeout_streak >= 2 {
                 self.pairing_timeout_streak = 0;
-                self.pairing_cooldown_until_ms = now.saturating_add(30_000);
+                self.pairing_cooldown_until_ms = now.saturating_add(COMPANION_PAIR_COOLDOWN_MS);
                 self.set_headline("PAIR COOLDOWN 30S");
                 self.set_last_msg("Cooldown 30s");
                 let _ = writeln!(
@@ -4680,7 +4715,8 @@ impl<
         // writing KENC flash so half-bonds can never happen.
         if self.companion.has_tentative_bond()
             && self.pairing_tentative_since_ms > 0
-            && now.saturating_sub(self.pairing_tentative_since_ms) >= 10_000
+            && now.saturating_sub(self.pairing_tentative_since_ms)
+                >= COMPANION_TENTATIVE_PIN_TIMEOUT_MS
         {
             self.companion.rollback_tentative_bond();
             self.pair_sas = None;
@@ -8980,9 +9016,11 @@ impl<
 
     fn handle_companion_line(&mut self, rest: &str, now: u64) {
         // KA-30: Enforce cooldown after pairing timeout/rejection so an untrusted serial host
-        // cannot spam fresh pairing prompts back-to-back.
+        // cannot spam fresh pairing prompts back-to-back. Legacy v1 `XX1` bypasses cooldown so it
+        // always reports `@KS ERR companion_v2_required` deterministically (`RFC-0005 §2.2` `G6`).
         let trimmed = rest.trim();
-        if trimmed.starts_with("XX1") && now < self.pairing_cooldown_until_ms {
+        let op = trimmed.split_ascii_whitespace().next().unwrap_or("");
+        if op == "XX1V2" && now < self.pairing_cooldown_until_ms {
             let rem_s = self
                 .pairing_cooldown_until_ms
                 .saturating_sub(now)
@@ -9000,13 +9038,26 @@ impl<
             );
             return;
         }
+        // Inline `T_XX2_XX3` check: even if `poll()` did not tick between `XX2V2` and a late
+        // `XX3V2`, expire the handshake before processing `XX3V2`.
+        if op == "XX3V2"
+            && self.companion.has_pending_handshake()
+            && self.pending_xx_started_ms > 0
+            && now.saturating_sub(self.pending_xx_started_ms) >= COMPANION_XX2_XX3_TIMEOUT_MS
+        {
+            let _ = self.companion.expire_pending_handshake();
+            self.pending_xx_started_ms = 0;
+            let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR xx_timeout");
+            return;
+        }
         match self.companion.handle_line(rest, &mut self.rng) {
             CompanionReply::SendXx2 { buf, len } => {
+                self.pending_xx_started_ms = now.max(1);
                 let mut hex = [0u8; MAX_COMPANION_HEX];
                 if let Some(m2) = buf.get(..len) {
                     if let Some(hlen) = encode_hex(m2, &mut hex) {
                         if let Ok(s) = core::str::from_utf8(hex.get(..hlen).unwrap_or(&[])) {
-                            let _ = writeln!(ConsoleWriter(&mut self.console), "@KS XX2 {}", s);
+                            let _ = writeln!(ConsoleWriter(&mut self.console), "@KS XX2V2 {}", s);
                         }
                     }
                 }
@@ -9015,18 +9066,25 @@ impl<
                 sas,
                 peer_static: _,
                 authorized,
+                reveal_nonce,
             } => {
                 // KA-54 & KA-30: Keep companion pairing SAS strictly separate from DM Noise_IK SAS.
                 // Never reset `pairing_requested_ms` if an unapproved pairing is ALREADY pending,
-                // so a hostile host re-sending XX1/XX3 every 50 s cannot defeat the 60 s timeout!
+                // so a hostile host re-sending XX1V2/XX3V2 cannot defeat the 90 s timeout!
+                self.pending_xx_started_ms = 0;
                 self.pair_sas = Some(sas);
                 self.pairing_sas_visible_since = None;
                 self.pairing_hold_armed = None;
                 if authorized {
                     self.pairing_requested_ms = 0;
                     self.pairing_timeout_streak = 0;
-                } else if self.pairing_requested_ms == 0 {
-                    self.pairing_requested_ms = now.max(1);
+                } else {
+                    if self.pairing_requested_ms == 0 {
+                        self.pairing_requested_ms = now.max(1);
+                    }
+                    // Switch to overview page 0 so BOTH `PAIR {:06}` banner and `KEY <16-hex>`
+                    // are immediately visible on glass regardless of the previously viewed page.
+                    self.ui_page = 0;
                 }
                 self.set_headline(if authorized {
                     "COMPANION LINK UP"
@@ -9034,30 +9092,35 @@ impl<
                     "VERIFY PAIR SAS"
                 });
                 if self.fault_mode.is_none() {
-                    if authorized {
-                        let mut key_line = FixedStr::<24>::new();
-                        let _ = write!(
-                            key_line,
-                            "KEY {}",
-                            core::str::from_utf8(&self.companion_fp_hex).unwrap_or("?")
-                        );
-                        self.set_last_msg(key_line.as_str());
-                    } else {
-                        self.set_last_msg("Noise_XX USB session");
-                    }
+                    // RFC-0005 §2.2 `G7`: display full 16-hex static key prefix (`KEY <16-hex>`)
+                    // on BOTH `"VERIFY PAIR SAS"` (first pairing) and `"COMPANION LINK UP"`.
+                    let mut key_line = FixedStr::<24>::new();
+                    let _ = write!(
+                        key_line,
+                        "KEY {}",
+                        core::str::from_utf8(&self.companion_fp_hex).unwrap_or("?")
+                    );
+                    self.set_last_msg(key_line.as_str());
                 }
-                // Emit `@KS SAS` BEFORE flushing the display so a slow or blocking e-paper
-                // refresh can never stall the Noise_XX handshake reply past the host serial timeout.
+                // Emit `@KS SASV2` (carrying `reveal_nonce` ONLY after `XX3V2` succeeded) BEFORE
+                // flushing the display so a slow or blocking e-paper refresh can never stall the
+                // Noise_XX v2 handshake reply past the host serial timeout.
+                let mut nonce_hex = [0u8; 32];
+                let nonce_s = encode_hex(&reveal_nonce, &mut nonce_hex)
+                    .and_then(|n| core::str::from_utf8(nonce_hex.get(..n).unwrap_or(&[])).ok())
+                    .unwrap_or("");
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "@KS SAS {:06} {}",
+                    "@KS SASV2 {:06} {} {}",
                     sas,
-                    authorized
+                    authorized,
+                    nonce_s
                 );
                 self.flush_display(now);
             }
             CompanionReply::TentativeApproved { .. } => {}
             CompanionReply::Authorized { peer_static } => {
+                self.pending_xx_started_ms = 0;
                 self.pairing_requested_ms = 0;
                 self.pairing_tentative_since_ms = 0;
                 self.pairing_timeout_streak = 0;
@@ -10068,10 +10131,14 @@ impl<
                 if unpair_after_reply {
                     self.companion.unpair_bonded_client();
                     self.pair_sas = None;
+                    self.pending_xx_started_ms = 0;
                     self.pairing_requested_ms = 0;
                 }
             }
             CompanionReply::Error(reason) => {
+                if !self.companion.has_pending_handshake() {
+                    self.pending_xx_started_ms = 0;
+                }
                 let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR {}", reason);
             }
         }
@@ -11112,6 +11179,7 @@ impl<
                 if saved {
                     self.companion.unpair_bonded_client();
                     self.pair_sas = None;
+                    self.pending_xx_started_ms = 0;
                     self.pairing_requested_ms = 0;
                     self.pairing_sas_visible_since = None;
                     self.pairing_hold_armed = None;

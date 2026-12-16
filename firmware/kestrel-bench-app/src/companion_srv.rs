@@ -7,7 +7,10 @@
 //! `Noise_XX_25519_ChaChaPoly_BLAKE2s` mutual authentication, 6-digit SAS pairing,
 //! and zero-trust rejection of any `@KS MSG` before authentication + authorization.
 
-use kestrel_core::companion::{CompanionHandshake, CompanionSession};
+use kestrel_core::companion::{
+    CompanionHandshakeV2, CompanionSession, COMPANION_V2_MSG1_LEN, COMPANION_V2_MSG2_LEN,
+    COMPANION_V2_MSG3_LEN, COMPANION_V2_NONCE_LEN,
+};
 use kestrel_hal::CryptoRng;
 use zeroize::Zeroize;
 
@@ -21,14 +24,14 @@ pub const MAX_COMPANION_HEX: usize = MAX_COMPANION_BYTES * 2;
 /// Outcome of processing a single `@KS ...` companion line.
 #[allow(clippy::large_enum_variant)]
 pub enum CompanionReply {
-    /// Reply with `@KS XX2 <hex>` (handshake step 2).
+    /// Reply with `@KS XX2V2 <hex>` (handshake step 2 carrying session-bound commitment).
     SendXx2 {
-        /// Raw Noise_XX msg2 bytes.
-        buf: [u8; 128],
+        /// Raw Noise_XX v2 msg2 bytes (`128 B`).
+        buf: [u8; COMPANION_V2_MSG2_LEN],
         /// Valid byte count in `buf`.
         len: usize,
     },
-    /// Handshake completed (`XX3` verified); emit `@KS SAS ...` and display SAS on screen.
+    /// Handshake completed (`XX3V2` verified); emit `@KS SASV2 ... <nonce_r>` and display SAS + KEY.
     HandshakeComplete {
         /// 6-digit out-of-band pairing code (`000000..=999999`).
         sas: u32,
@@ -36,6 +39,8 @@ pub enum CompanionReply {
         peer_static: [u8; 32],
         /// Whether this peer matched the bonded static key automatically.
         authorized: bool,
+        /// 16-byte responder commit-reveal nonce revealed ONLY after `XX3V2` succeeds.
+        reveal_nonce: [u8; COMPANION_V2_NONCE_LEN],
     },
     /// Physical on-device confirmation succeeded; bond is tentative until host replies `@KS PINNED`.
     TentativeApproved {
@@ -58,13 +63,13 @@ pub enum CompanionReply {
     Error(&'static str),
 }
 
-/// Stateful responder for one active `Noise_XX` companion link.
+/// Stateful responder for one active `Noise_XX` v2 commit-reveal companion link (`RFC-0005 §2.2`).
 pub struct CompanionServer {
     static_priv: [u8; 32],
     bonded_client: Option<[u8; 32]>,
     tentative_bond: Option<[u8; 32]>,
     local_confirm_supported: bool,
-    pending: Option<CompanionHandshake>,
+    pending: Option<CompanionHandshakeV2>,
     session: Option<CompanionSession>,
 }
 
@@ -127,6 +132,17 @@ impl CompanionServer {
     #[must_use]
     pub const fn has_tentative_bond(&self) -> bool {
         self.tentative_bond.is_some()
+    }
+
+    /// True when an in-flight `XX1V2 -> XX2V2` handshake is awaiting `@KS XX3V2`.
+    #[must_use]
+    pub const fn has_pending_handshake(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Expire and zeroize an in-flight `XX2V2 -> XX3V2` handshake after `T_XX2_XX3` (`10 s`).
+    pub fn expire_pending_handshake(&mut self) -> bool {
+        self.pending.take().is_some()
     }
 
     /// Explicitly reject and drop an unapproved pending `Noise_XX` companion pairing (`KA-30`).
@@ -230,36 +246,49 @@ impl CompanionServer {
     pub fn handle_line<G: CryptoRng>(&mut self, rest: &str, rng: &mut G) -> CompanionReply {
         let (op, arg) = split_first(rest);
         match op {
-            "XX1" => {
+            "XX1" | "XX3" => {
+                // Security (RFC-0005 §2.2 `G6`): v2 radios unconditionally refuse legacy v1
+                // handshakes (zero downgrade on first pairing or reconnect).
+                CompanionReply::Error("companion_v2_required")
+            }
+            "XX1V2" => {
                 // Refuse to replace an awaiting unapproved or tentative pairing session so a rogue
                 // host cannot swap the SAS code underneath the user's button press or spam e-paper
                 // refreshes (`KA-30`, PR #8 `pd2`/`pd3`).
                 if self.has_pending_unauth() || self.has_tentative_bond() {
                     return CompanionReply::Error("pairing_pending");
                 }
-                // Start a fresh Noise_XX responder handshake.
+                // Start a fresh Noise_XX v2 commit-reveal responder handshake.
                 self.session = None;
                 self.pending = None;
                 let mut raw = [0u8; 128];
                 let Some(m1_len) = decode_hex(arg, &mut raw) else {
                     return CompanionReply::Error("bad_hex");
                 };
+                if m1_len != COMPANION_V2_MSG1_LEN {
+                    return CompanionReply::Error("xx1_failed");
+                }
                 let mut e_priv = [0u8; 32];
-                if rng.fill_bytes(&mut e_priv).is_err() {
+                let mut nonce_r = [0u8; COMPANION_V2_NONCE_LEN];
+                if rng.fill_bytes(&mut e_priv).is_err() || rng.fill_bytes(&mut nonce_r).is_err() {
+                    e_priv.zeroize();
+                    nonce_r.zeroize();
                     return CompanionReply::Error("rng_fault");
                 }
-                let Ok(mut hs) = CompanionHandshake::new(self.static_priv, e_priv, false) else {
+                let hs_res = CompanionHandshakeV2::new_responder(self.static_priv, e_priv, nonce_r);
+                e_priv.zeroize();
+                nonce_r.zeroize();
+                let Ok(mut hs) = hs_res else {
                     return CompanionReply::Error("hs_init_failed");
                 };
-                let mut pt = [0u8; 64];
                 let Some(m1) = raw.get(..m1_len) else {
                     return CompanionReply::Error("bad_len");
                 };
-                if hs.read_msg1(m1, &mut pt).is_err() {
+                if hs.read_msg1(m1).is_err() {
                     return CompanionReply::Error("xx1_failed");
                 }
-                let mut m2_buf = [0u8; 128];
-                let Ok(m2_len) = hs.write_msg2(&[], &mut m2_buf) else {
+                let mut m2_buf = [0u8; COMPANION_V2_MSG2_LEN];
+                let Ok(m2_len) = hs.write_msg2(&mut m2_buf) else {
                     return CompanionReply::Error("xx2_failed");
                 };
                 self.pending = Some(hs);
@@ -268,7 +297,7 @@ impl CompanionServer {
                     len: m2_len,
                 }
             }
-            "XX3" => {
+            "XX3V2" => {
                 let Some(hs) = self.pending.take() else {
                     return CompanionReply::Error("no_handshake");
                 };
@@ -276,11 +305,13 @@ impl CompanionServer {
                 let Some(m3_len) = decode_hex(arg, &mut raw) else {
                     return CompanionReply::Error("bad_hex");
                 };
+                if m3_len != COMPANION_V2_MSG3_LEN {
+                    return CompanionReply::Error("xx3_failed");
+                }
                 let Some(m3) = raw.get(..m3_len) else {
                     return CompanionReply::Error("bad_len");
                 };
-                let mut pt = [0u8; 64];
-                let Ok((_, mut sess)) = hs.read_msg3(m3, &mut pt) else {
+                let Ok((mut sess, reveal_nonce)) = hs.read_msg3(m3) else {
                     return CompanionReply::Error("xx3_failed");
                 };
                 let peer_static = *sess.remote_static_pub();
@@ -300,6 +331,7 @@ impl CompanionServer {
                         sas,
                         peer_static,
                         authorized: true,
+                        reveal_nonce,
                     };
                 }
                 if !self.local_confirm_supported {
@@ -313,6 +345,7 @@ impl CompanionServer {
                     sas,
                     peer_static,
                     authorized: false,
+                    reveal_nonce,
                 }
             }
             "AUTH" => {
@@ -440,69 +473,100 @@ mod tests {
         }
     }
 
+    fn build_v2_lines(
+        s_priv: [u8; 32],
+        e_priv: [u8; 32],
+        nonce_c: [u8; 16],
+        srv: &mut CompanionServer,
+        rng: &mut FixedRng,
+    ) -> (
+        CompanionReply,
+        kestrel_core::companion::CompanionPendingReveal,
+    ) {
+        let mut chs = CompanionHandshakeV2::new_initiator(s_priv, e_priv, nonce_c)
+            .expect("v2 handshake init");
+        let mut m1 = [0u8; COMPANION_V2_MSG1_LEN];
+        let m1_len = chs.write_msg1(&mut m1).expect("write_msg1");
+        let mut m1_hex = [0u8; 64];
+        let m1_hlen = encode_hex(&m1[..m1_len], &mut m1_hex).unwrap();
+        let mut line1 = [0u8; 80];
+        line1[..6].copy_from_slice(b"XX1V2 ");
+        line1[6..6 + m1_hlen].copy_from_slice(&m1_hex[..m1_hlen]);
+        let CompanionReply::SendXx2 {
+            buf: m2_buf,
+            len: m2_len,
+        } = srv.handle_line(core::str::from_utf8(&line1[..6 + m1_hlen]).unwrap(), rng)
+        else {
+            panic!("expected SendXx2");
+        };
+        assert_eq!(m2_len, COMPANION_V2_MSG2_LEN);
+        chs.read_msg2(&m2_buf[..m2_len]).expect("read_msg2");
+        let mut m3 = [0u8; COMPANION_V2_MSG3_LEN];
+        let (m3_len, pending) = chs.write_msg3(&mut m3).expect("write_msg3");
+        let mut m3_hex = [0u8; 160];
+        let m3_hlen = encode_hex(&m3[..m3_len], &mut m3_hex).unwrap();
+        let mut line3 = [0u8; 176];
+        line3[..6].copy_from_slice(b"XX3V2 ");
+        line3[6..6 + m3_hlen].copy_from_slice(&m3_hex[..m3_hlen]);
+        let r3 = srv.handle_line(core::str::from_utf8(&line3[..6 + m3_hlen]).unwrap(), rng);
+        (r3, pending)
+    }
+
+    #[test]
+    fn legacy_v1_xx1_and_xx3_are_refused_with_companion_v2_required() {
+        let mut srv = CompanionServer::new([0x22u8; 32], None);
+        let mut rng = FixedRng(0x10);
+        assert!(matches!(
+            srv.handle_line(
+                "XX1 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+                &mut rng
+            ),
+            CompanionReply::Error("companion_v2_required")
+        ));
+        assert!(matches!(
+            srv.handle_line("XX3 00", &mut rng),
+            CompanionReply::Error("companion_v2_required")
+        ));
+        assert!(!srv.has_pending_handshake());
+        assert!(!srv.has_pending_unauth());
+    }
+
     #[test]
     fn remote_auth_self_approval_is_rejected_and_local_confirm_protects_existing_bond() {
         let mut srv = CompanionServer::new([0x22u8; 32], None);
         let mut rng = FixedRng(0x30);
 
-        let mut chs = CompanionHandshake::new([0x11u8; 32], [0x44u8; 32], true).ok();
-        assert!(chs.is_some());
-        if let Some(mut chs) = chs.take() {
-            let mut m1 = [0u8; 64];
-            let m1_len = chs.write_msg1(&[], &mut m1).unwrap_or(0);
-            let mut m1_hex = [0u8; 128];
-            let m1_hlen = encode_hex(&m1[..m1_len], &mut m1_hex).unwrap_or(0);
-            let mut line1 = [0u8; 140];
-            line1[..4].copy_from_slice(b"XX1 ");
-            line1[4..4 + m1_hlen].copy_from_slice(&m1_hex[..m1_hlen]);
-            let r1 = srv.handle_line(
-                core::str::from_utf8(&line1[..4 + m1_hlen]).unwrap_or(""),
-                &mut rng,
-            );
-            let m2_bytes = match r1 {
-                CompanionReply::SendXx2 { buf, len } => (buf, len),
-                _ => panic!("expected SendXx2"),
-            };
+        let (r3, pending) =
+            build_v2_lines([0x11u8; 32], [0x44u8; 32], [0xA1u8; 16], &mut srv, &mut rng);
+        let (sas, reveal_nonce) = match r3 {
+            CompanionReply::HandshakeComplete {
+                sas,
+                authorized,
+                reveal_nonce,
+                ..
+            } => {
+                assert!(!authorized);
+                (sas, reveal_nonce)
+            }
+            _ => panic!("expected HandshakeComplete"),
+        };
+        let csess = pending.verify_reveal(reveal_nonce).expect("valid reveal");
+        assert_eq!(sas, csess.sas_code());
 
-            let mut pt = [0u8; 64];
-            assert!(chs.read_msg2(&m2_bytes.0[..m2_bytes.1], &mut pt).is_ok());
-            let mut m3 = [0u8; 128];
-            let (m3_len, csess) = chs.write_msg3(&[], &mut m3).unwrap_or_else(|_| panic!());
-            let mut m3_hex = [0u8; 256];
-            let m3_hlen = encode_hex(&m3[..m3_len], &mut m3_hex).unwrap_or(0);
-            let mut line3 = [0u8; 264];
-            line3[..4].copy_from_slice(b"XX3 ");
-            line3[4..4 + m3_hlen].copy_from_slice(&m3_hex[..m3_hlen]);
-            let r3 = srv.handle_line(
-                core::str::from_utf8(&line3[..4 + m3_hlen]).unwrap_or(""),
-                &mut rng,
-            );
-            let sas = match r3 {
-                CompanionReply::HandshakeComplete {
-                    sas, authorized, ..
-                } => {
-                    assert!(!authorized);
-                    sas
-                }
-                _ => panic!("expected HandshakeComplete"),
-            };
-            assert_eq!(sas, csess.sas_code());
+        // Security (KST-02): remote `@KS AUTH <sas>` MUST fail with physical_confirm_required!
+        let r_auth = srv.handle_line("AUTH 000000", &mut rng);
+        assert!(matches!(
+            r_auth,
+            CompanionReply::Error("physical_confirm_required")
+        ));
+        assert!(srv.has_pending_unauth());
 
-            // Security (KST-02): remote `@KS AUTH <sas>` MUST fail with physical_confirm_required!
-            let r_auth = srv.handle_line("AUTH 000000", &mut rng);
-            assert!(matches!(
-                r_auth,
-                CompanionReply::Error("physical_confirm_required")
-            ));
-            assert!(srv.has_pending_unauth());
-
-            // Local physical confirmation succeeds!
-            assert!(matches!(
-                srv.approve_pending_sas(sas, false),
-                CompanionReply::Authorized { .. }
-            ));
-            assert!(!srv.has_pending_unauth());
-        }
+        // Local physical confirmation succeeds!
+        assert!(matches!(
+            srv.approve_pending_sas(sas, false),
+            CompanionReply::Authorized { .. }
+        ));
+        assert!(!srv.has_pending_unauth());
     }
 
     #[test]
@@ -510,42 +574,8 @@ mod tests {
         let mut srv = CompanionServer::new([0x22u8; 32], None);
         let mut rng = FixedRng(0x50);
 
-        let Ok(mut chs) = CompanionHandshake::new([0x11u8; 32], [0x44u8; 32], true) else {
-            panic!("handshake init");
-        };
-        let mut m1 = [0u8; 64];
-        let m1_len = chs.write_msg1(&[], &mut m1).unwrap_or(0);
-        let mut m1_hex = [0u8; 128];
-        let m1_hlen = encode_hex(&m1[..m1_len], &mut m1_hex).unwrap_or(0);
-        let mut line1 = [0u8; 140];
-        line1[..4].copy_from_slice(b"XX1 ");
-        line1[4..4 + m1_hlen].copy_from_slice(&m1_hex[..m1_hlen]);
-        let r1 = srv.handle_line(
-            core::str::from_utf8(&line1[..4 + m1_hlen]).unwrap_or(""),
-            &mut rng,
-        );
-        let CompanionReply::SendXx2 {
-            buf: m2_buf,
-            len: m2_len,
-        } = r1
-        else {
-            panic!("expected SendXx2");
-        };
-        let mut pt = [0u8; 64];
-        assert!(chs.read_msg2(&m2_buf[..m2_len], &mut pt).is_ok());
-        let mut m3 = [0u8; 128];
-        let Ok((m3_len, _)) = chs.write_msg3(&[], &mut m3) else {
-            panic!("write_msg3");
-        };
-        let mut m3_hex = [0u8; 256];
-        let m3_hlen = encode_hex(&m3[..m3_len], &mut m3_hex).unwrap_or(0);
-        let mut line3 = [0u8; 264];
-        line3[..4].copy_from_slice(b"XX3 ");
-        line3[4..4 + m3_hlen].copy_from_slice(&m3_hex[..m3_hlen]);
-        let CompanionReply::HandshakeComplete { sas, .. } = srv.handle_line(
-            core::str::from_utf8(&line3[..4 + m3_hlen]).unwrap_or(""),
-            &mut rng,
-        ) else {
+        let (r3, _) = build_v2_lines([0x11u8; 32], [0x44u8; 32], [0xB1u8; 16], &mut srv, &mut rng);
+        let CompanionReply::HandshakeComplete { sas, .. } = r3 else {
             panic!("expected HandshakeComplete");
         };
 
@@ -557,9 +587,9 @@ mod tests {
         assert!(srv.has_tentative_bond());
         assert!(!srv.has_pending_unauth());
 
-        // Mutant 1 guard: a fresh XX1 during the tentative window MUST be rejected.
+        // Mutant 1 guard: a fresh XX1V2 during the tentative window MUST be rejected.
         let r_hijack = srv.handle_line(
-            core::str::from_utf8(&line1[..4 + m1_hlen]).unwrap_or(""),
+            "XX1V2 1111111111111111111111111111111111111111111111111111111111111111",
             &mut rng,
         );
         assert!(matches!(r_hijack, CompanionReply::Error("pairing_pending")));
@@ -579,46 +609,13 @@ mod tests {
         let mut srv = CompanionServer::new([0x22u8; 32], None);
         let mut rng = FixedRng(0x70);
 
-        let Ok(mut chs) = CompanionHandshake::new([0x11u8; 32], [0x44u8; 32], true) else {
-            panic!("handshake init");
-        };
-        let mut m1 = [0u8; 64];
-        let m1_len = chs.write_msg1(&[], &mut m1).unwrap_or(0);
-        let mut m1_hex = [0u8; 128];
-        let m1_hlen = encode_hex(&m1[..m1_len], &mut m1_hex).unwrap_or(0);
-        let mut line1 = [0u8; 140];
-        line1[..4].copy_from_slice(b"XX1 ");
-        line1[4..4 + m1_hlen].copy_from_slice(&m1_hex[..m1_hlen]);
-        let CompanionReply::SendXx2 {
-            buf: m2_buf,
-            len: m2_len,
-        } = srv.handle_line(
-            core::str::from_utf8(&line1[..4 + m1_hlen]).unwrap_or(""),
-            &mut rng,
-        )
-        else {
-            panic!("expected SendXx2");
-        };
-        let mut pt = [0u8; 64];
-        assert!(chs.read_msg2(&m2_buf[..m2_len], &mut pt).is_ok());
-        let mut m3 = [0u8; 128];
-        let Ok((m3_len, _)) = chs.write_msg3(&[], &mut m3) else {
-            panic!("write_msg3");
-        };
-        let mut m3_hex = [0u8; 256];
-        let m3_hlen = encode_hex(&m3[..m3_len], &mut m3_hex).unwrap_or(0);
-        let mut line3 = [0u8; 264];
-        line3[..4].copy_from_slice(b"XX3 ");
-        line3[4..4 + m3_hlen].copy_from_slice(&m3_hex[..m3_hlen]);
-        let CompanionReply::HandshakeComplete { sas, .. } = srv.handle_line(
-            core::str::from_utf8(&line3[..4 + m3_hlen]).unwrap_or(""),
-            &mut rng,
-        ) else {
+        let (r3, _) = build_v2_lines([0x11u8; 32], [0x44u8; 32], [0xC1u8; 16], &mut srv, &mut rng);
+        let CompanionReply::HandshakeComplete { sas, .. } = r3 else {
             panic!("expected HandshakeComplete");
         };
 
-        // Mutant R4 guard: directly disable local confirm AFTER XX3 has created a pending session
-        // and verify `begin_tentative_approval` refuses independently of the XX3 gate.
+        // Mutant R4 guard: directly disable local confirm AFTER XX3V2 has created a pending session
+        // and verify `begin_tentative_approval` refuses independently of the XX3V2 gate.
         srv.set_local_confirm_supported(false);
         assert!(matches!(
             srv.begin_tentative_approval(sas, false),
@@ -634,82 +631,38 @@ mod tests {
         srv.set_local_confirm_supported(false);
         let mut rng = FixedRng(0x60);
 
-        let Ok(mut chs) = CompanionHandshake::new([0x11u8; 32], [0x44u8; 32], true) else {
-            panic!("handshake init");
-        };
-        let mut m1 = [0u8; 64];
-        let m1_len = chs.write_msg1(&[], &mut m1).unwrap_or(0);
-        let mut m1_hex = [0u8; 128];
-        let m1_hlen = encode_hex(&m1[..m1_len], &mut m1_hex).unwrap_or(0);
-        let mut line1 = [0u8; 140];
-        line1[..4].copy_from_slice(b"XX1 ");
-        line1[4..4 + m1_hlen].copy_from_slice(&m1_hex[..m1_hlen]);
-        let CompanionReply::SendXx2 {
-            buf: m2_buf,
-            len: m2_len,
-        } = srv.handle_line(
-            core::str::from_utf8(&line1[..4 + m1_hlen]).unwrap_or(""),
-            &mut rng,
-        )
-        else {
-            panic!("expected SendXx2");
-        };
-        let mut pt = [0u8; 64];
-        assert!(chs.read_msg2(&m2_buf[..m2_len], &mut pt).is_ok());
-        let mut m3 = [0u8; 128];
-        let Ok((m3_len, csess)) = chs.write_msg3(&[], &mut m3) else {
-            panic!("write_msg3");
-        };
-        let mut m3_hex = [0u8; 256];
-        let m3_hlen = encode_hex(&m3[..m3_len], &mut m3_hex).unwrap_or(0);
-        let mut line3 = [0u8; 264];
-        line3[..4].copy_from_slice(b"XX3 ");
-        line3[4..4 + m3_hlen].copy_from_slice(&m3_hex[..m3_hlen]);
-
-        // Unbonded board with disabled local confirmation MUST refuse XX3 with no pending session.
-        assert!(matches!(
-            srv.handle_line(
-                core::str::from_utf8(&line3[..4 + m3_hlen]).unwrap_or(""),
-                &mut rng,
-            ),
-            CompanionReply::Error("no_safe_confirm_hw")
-        ));
+        let (r3, pending) =
+            build_v2_lines([0x11u8; 32], [0x44u8; 32], [0xD1u8; 16], &mut srv, &mut rng);
+        // Unbonded board with disabled local confirmation MUST refuse XX3V2 with no pending session.
+        assert!(matches!(r3, CompanionReply::Error("no_safe_confirm_hw")));
         assert!(!srv.has_pending_unauth());
         assert!(!srv.is_authorized());
-        assert_eq!(srv.local_static_pub(), *csess.remote_static_pub());
+        assert_eq!(srv.local_static_pub(), *pending.remote_static_pub());
 
         // Pre-bonded client still connects cleanly even when local confirmation is disabled.
         let client_pub = kestrel_core::crypto::x25519_public(&[0x11u8; 32]).unwrap_or([0u8; 32]);
         let mut bonded_srv = CompanionServer::new([0x22u8; 32], Some(client_pub));
         bonded_srv.set_local_confirm_supported(false);
-        let Ok(mut chs2) = CompanionHandshake::new([0x11u8; 32], [0x55u8; 32], true) else {
-            panic!("handshake2 init");
-        };
-        let m1_len2 = chs2.write_msg1(&[], &mut m1).unwrap_or(0);
-        let m1_hlen2 = encode_hex(&m1[..m1_len2], &mut m1_hex).unwrap_or(0);
-        line1[4..4 + m1_hlen2].copy_from_slice(&m1_hex[..m1_hlen2]);
-        let CompanionReply::SendXx2 { buf: m2b, len: m2l } = bonded_srv.handle_line(
-            core::str::from_utf8(&line1[..4 + m1_hlen2]).unwrap_or(""),
+        let (r3_b, pending_b) = build_v2_lines(
+            [0x11u8; 32],
+            [0x55u8; 32],
+            [0xD2u8; 16],
+            &mut bonded_srv,
             &mut rng,
-        ) else {
-            panic!("expected SendXx2");
+        );
+        let CompanionReply::HandshakeComplete {
+            authorized: true,
+            reveal_nonce,
+            sas,
+            ..
+        } = r3_b
+        else {
+            panic!("expected bonded HandshakeComplete");
         };
-        assert!(chs2.read_msg2(&m2b[..m2l], &mut pt).is_ok());
-        let Ok((m3_len2, _)) = chs2.write_msg3(&[], &mut m3) else {
-            panic!("write_msg3");
-        };
-        let m3_hlen2 = encode_hex(&m3[..m3_len2], &mut m3_hex).unwrap_or(0);
-        line3[4..4 + m3_hlen2].copy_from_slice(&m3_hex[..m3_hlen2]);
-        assert!(matches!(
-            bonded_srv.handle_line(
-                core::str::from_utf8(&line3[..4 + m3_hlen2]).unwrap_or(""),
-                &mut rng,
-            ),
-            CompanionReply::HandshakeComplete {
-                authorized: true,
-                ..
-            }
-        ));
+        let bsess = pending_b
+            .verify_reveal(reveal_nonce)
+            .expect("bonded reveal verifies");
+        assert_eq!(bsess.sas_code(), sas);
         assert!(bonded_srv.is_authorized());
     }
 }

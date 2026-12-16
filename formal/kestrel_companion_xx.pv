@@ -1,0 +1,199 @@
+(* SPDX-License-Identifier: Apache-2.0 OR MIT *)
+(*
+ * Kestrel v1 Symbolic Security Model — RFC-0005 §2.2 Noise_XX v2 Commit-Reveal Companion
+ *
+ * Models:
+ *  - Noise_XX_25519_ChaChaPoly_BLAKE2s with v2 prologue ("kestrel-v2-companion-xx")
+ *  - Session-bound commitment commit_r = BLAKE2s("kestrel-v2-sas-commit" || h_commit || nonce_r)
+ *    sent inside encrypted msg2 payload BEFORE client sends nonce_c in msg3
+ *  - Responder reveals nonce_r ONLY after msg3 succeeds; client verifies commit_r BEFORE
+ *    accepting the derived SAS and transport session
+ *  - Forward secrecy of encrypted companion commands even after Phase 1 static-key compromise
+ *
+ * Scope note:
+ *  - This symbolic Dolev-Yao model proves commit-before-reveal causal ordering, mutual reveal
+ *    correspondence, command authenticity, and forward secrecy.
+ *  - The quantitative 10^-6 per-attempt SAS-grinding bound comes from the cryptographic
+ *    commitment/HKDF argument and the N=20,000 statistical regression test in
+ *    `crates/kestrel-core/tests/sas_grind_regression.rs` (not from this symbolic model).
+ *
+ * Run with: proverif formal/kestrel_companion_xx.pv
+ *)
+
+set reconstructTrace = false.
+
+free c : channel.
+free sync_done : channel [private].
+const done_sig : bitstring.
+const v2_prologue : bitstring.
+
+(* --- Cryptographic Types & Primitives --- *)
+type scalar.
+type dh_pub.
+type dh_shared.
+type key.
+
+(* Canonical non-recursive X25519 Diffie-Hellman algebra *)
+fun pk(scalar) : dh_pub.
+fun dh(scalar, dh_pub) : dh_shared.
+equation forall a : scalar, b : scalar;
+    dh(a, pk(b)) = dh(b, pk(a)).
+
+(* Session-bound BLAKE2s-256 commitment: H("kestrel-v2-sas-commit" || h_commit || nonce_r) *)
+fun commit_r(bitstring, bitstring) : bitstring.
+
+(* Domain-separated Noise_XX v2 KDF schedule *)
+fun kdf_m2_s(dh_shared) : key.
+fun kdf_m2_p(dh_shared, dh_shared) : key.
+fun kdf_m3_s(dh_shared, dh_shared) : key.
+fun kdf_m3_p(dh_shared, dh_shared, dh_shared) : key.
+fun kdf_i2r(dh_shared, dh_shared, dh_shared) : key.
+fun kdf_sas(bitstring, bitstring, bitstring, dh_shared, dh_shared, dh_shared) : bitstring.
+
+(* ChaCha20-Poly1305 AEAD with Explicit AAD *)
+fun aead_enc(bitstring, key, bitstring) : bitstring.
+reduc forall m : bitstring, k : key, aad : bitstring;
+    aead_dec(aead_enc(m, k, aad), k, aad) = m.
+
+(* --- Secrets & Security Events --- *)
+free secret_companion_cmd : bitstring [private].
+
+event RadioCommit(dh_pub, dh_pub, dh_pub, bitstring).
+event ClientCommitNonce(dh_pub, dh_pub, dh_pub, dh_pub, bitstring, bitstring).
+event RadioReveal(dh_pub, dh_pub, dh_pub, dh_pub, bitstring, bitstring, bitstring, bitstring).
+event ClientVerifiedReveal(dh_pub, dh_pub, dh_pub, dh_pub, bitstring, bitstring, bitstring, bitstring).
+event ClientSendCmd(dh_pub, dh_pub, bitstring).
+event RadioAcceptCmd(dh_pub, dh_pub, bitstring).
+event Compromise.
+
+(* --- Security Queries --- *)
+
+(* Q1: Companion Command Secrecy & Forward Secrecy even after Phase 1 static-key compromise *)
+query attacker(secret_companion_cmd).
+
+(* Q2: Client only accepts a reveal + SAS if Radio actually revealed that exact tuple *)
+query pkC : dh_pub, pkR : dh_pub, eC : dh_pub, eR : dh_pub,
+      cR : bitstring, nR : bitstring, nC : bitstring, s : bitstring;
+    event(ClientVerifiedReveal(pkC, pkR, eC, eR, cR, nR, nC, s))
+    ==> event(RadioReveal(pkR, pkC, eC, eR, cR, nR, nC, s)) || event(Compromise).
+
+(* Q3a: Commit-before-reveal ordering: Radio reveal implies prior RadioCommit *)
+query pkC : dh_pub, pkR : dh_pub, eC : dh_pub, eR : dh_pub,
+      cR : bitstring, nR : bitstring, nC : bitstring, s : bitstring;
+    event(RadioReveal(pkR, pkC, eC, eR, cR, nR, nC, s))
+    ==> event(RadioCommit(pkR, eC, eR, cR)) || event(Compromise).
+
+(* Q3b: Commit-before-reveal ordering: Radio reveal implies prior ClientCommitNonce against cR *)
+query pkC : dh_pub, pkR : dh_pub, eC : dh_pub, eR : dh_pub,
+      cR : bitstring, nR : bitstring, nC : bitstring, s : bitstring;
+    event(RadioReveal(pkR, pkC, eC, eR, cR, nR, nC, s))
+    ==> event(ClientCommitNonce(pkC, pkR, eC, eR, cR, nC)) || event(Compromise).
+
+(* Q4: Authenticated Companion Command Correspondence prior to Phase 1 compromise *)
+query pkR : dh_pub, pkC : dh_pub, m : bitstring;
+    event(RadioAcceptCmd(pkR, pkC, m))
+    ==> event(ClientSendCmd(pkC, pkR, m)) || event(Compromise).
+
+(* --- Protocol Roles --- *)
+
+let Client(sC : scalar, expected_pkR : dh_pub) =
+    let pkC = pk(sC) in
+    new eC : scalar;
+    let epC = pk(eC) in
+    new nonceC : bitstring;
+
+    (* 1. Send XX1V2: e_i *)
+    out(c, epC);
+
+    (* 2. Receive XX2V2: e_r || enc(s_r) || enc(commit_r) *)
+    in(c, (epR : dh_pub, ct_sR : bitstring, ct_cR : bitstring));
+    let ee = dh(eC, epR) in
+    let h_pre_sR = (v2_prologue, epC, epR) in
+    let (=expected_pkR, =v2_prologue) = aead_dec(ct_sR, kdf_m2_s(ee), h_pre_sR) in
+    let es = dh(eC, expected_pkR) in
+    let h_commit = (v2_prologue, epC, epR, expected_pkR) in
+    let cR_rx = aead_dec(ct_cR, kdf_m2_p(ee, es), h_commit) in
+
+    (* 3. Send XX3V2: enc(s_i) || enc(nonce_c) — commits nonceC BEFORE seeing nonceR *)
+    let h_pre_sC = (h_commit, cR_rx) in
+    let ct_sC = aead_enc((pkC, v2_prologue), kdf_m3_s(ee, es), h_pre_sC) in
+    let se = dh(sC, epR) in
+    let h_pre_nC = (h_pre_sC, pkC) in
+    let ct_nC = aead_enc(nonceC, kdf_m3_p(ee, es, se), h_pre_nC) in
+    event ClientCommitNonce(pkC, expected_pkR, epC, epR, cR_rx, nonceC);
+    out(c, (ct_sC, ct_nC));
+
+    (* 4. Receive SASV2 reveal and verify commitment BEFORE accepting SAS or transport *)
+    in(c, (sas_rx : bitstring, nonceR_rx : bitstring));
+    let (=cR_rx) = commit_r(h_commit, nonceR_rx) in
+    let h_final = (h_pre_nC, nonceC) in
+    let sas_local = kdf_sas(h_final, nonceR_rx, nonceC, ee, es, se) in
+    if sas_rx = sas_local then
+    event ClientVerifiedReveal(pkC, expected_pkR, epC, epR, cR_rx, nonceR_rx, nonceC, sas_local);
+
+    (* 5. Send encrypted companion command over forward-secret transport key *)
+    let k_i2r = kdf_i2r(ee, es, se) in
+    event ClientSendCmd(pkC, expected_pkR, secret_companion_cmd);
+    out(c, aead_enc(secret_companion_cmd, k_i2r, h_final));
+    out(sync_done, done_sig);
+    0.
+
+let Radio(sR : scalar, bonded_pkC : dh_pub) =
+    let pkR = pk(sR) in
+
+    (* 1. Receive XX1V2: e_i *)
+    in(c, epC : dh_pub);
+
+    (* 2. Generate eR, nonceR, compute session-bound commit_r, send XX2V2 *)
+    new eR : scalar;
+    let epR = pk(eR) in
+    new nonceR : bitstring;
+    let ee = dh(eR, epC) in
+    let h_pre_sR = (v2_prologue, epC, epR) in
+    let ct_sR = aead_enc((pkR, v2_prologue), kdf_m2_s(ee), h_pre_sR) in
+    let es = dh(sR, epC) in
+    let h_commit = (v2_prologue, epC, epR, pkR) in
+    let cR = commit_r(h_commit, nonceR) in
+    let ct_cR = aead_enc(cR, kdf_m2_p(ee, es), h_commit) in
+    event RadioCommit(pkR, epC, epR, cR);
+    out(c, (epR, ct_sR, ct_cR));
+
+    (* 3. Receive XX3V2: enc(s_i) || enc(nonce_c) *)
+    in(c, (ct_sC : bitstring, ct_nC : bitstring));
+    let h_pre_sC = (h_commit, cR) in
+    let (=bonded_pkC, =v2_prologue) = aead_dec(ct_sC, kdf_m3_s(ee, es), h_pre_sC) in
+    let se = dh(eR, bonded_pkC) in
+    let h_pre_nC = (h_pre_sC, bonded_pkC) in
+    let nonceC_rx = aead_dec(ct_nC, kdf_m3_p(ee, es, se), h_pre_nC) in
+
+    (* 4. ONLY AFTER msg3 verifies, derive SAS and reveal nonceR *)
+    let h_final = (h_pre_nC, nonceC_rx) in
+    let sas = kdf_sas(h_final, nonceR, nonceC_rx, ee, es, se) in
+    event RadioReveal(pkR, bonded_pkC, epC, epR, cR, nonceR, nonceC_rx, sas);
+    out(c, (sas, nonceR));
+
+    (* 5. Decrypt authenticated companion command *)
+    in(c, cmd_ct : bitstring);
+    let k_i2r = kdf_i2r(ee, es, se) in
+    let cmd = aead_dec(cmd_ct, k_i2r, h_final) in
+    event RadioAcceptCmd(pkR, bonded_pkC, cmd);
+    0.
+
+(* --- Main Process with Phase 1 Compromise of BOTH Static Keys --- *)
+
+process
+    new sC : scalar;
+    new sR : scalar;
+    let pkC = pk(sC) in
+    let pkR = pk(sR) in
+    out(c, (pkC, pkR));
+    (
+        Client(sC, pkR)
+      | Radio(sR, pkC)
+      | (
+            in(sync_done, =done_sig);
+            phase 1;
+            event Compromise;
+            out(c, (sC, sR))
+        )
+    )

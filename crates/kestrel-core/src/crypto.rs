@@ -63,6 +63,8 @@ pub enum CryptoError {
     FrameTooLarge,
     /// Invalid handshake message or state transition.
     InvalidHandshakeState,
+    /// Commit-reveal verification failed (`RFC-0005 §2.2`).
+    InvalidCommitment,
     /// Static key recovered in Noise handshake does not match expected peer key.
     StaticKeyMismatch,
     /// Invalid or reserved ratchet header flag.

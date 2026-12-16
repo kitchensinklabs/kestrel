@@ -230,6 +230,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel-bench-app"
+version = "0.1.0"
+dependencies = [
+ "kestrel-core",
+ "kestrel-geotz",
+ "kestrel-hal",
+ "kestrel-node",
+ "kestrel-radio-sx126x",
+ "zeroize",
+]
+
+[[package]]
 name = "kestrel-core"
 version = "0.1.0"
 dependencies = [
@@ -246,10 +258,16 @@ dependencies = [
 name = "kestrel-fuzz"
 version = "0.1.0"
 dependencies = [
+ "kestrel-bench-app",
  "kestrel-core",
+ "kestrel-hal",
  "kestrel-node",
  "libfuzzer-sys",
 ]
+
+[[package]]
+name = "kestrel-geotz"
+version = "0.1.0"
 
 [[package]]
 name = "kestrel-hal"
@@ -263,6 +281,13 @@ dependencies = [
  "kestrel-hal",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "kestrel-radio-sx126x"
+version = "0.1.0"
+dependencies = [
+ "kestrel-hal",
 ]
 
 [[package]]

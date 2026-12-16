@@ -16,7 +16,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use kestrel_core::cbor::{validate_deterministic_cbor, CborError, CborWriter};
-use kestrel_core::companion::CompanionHandshake;
+use kestrel_core::companion::{CompanionHandshake, CompanionHandshakeV2};
 use kestrel_core::crypto::{
     blake2s_256, derive_group_tag, verify_beacon, x25519_dh, CryptoError, KeyStore, KeyStoreError,
     NodeIdentity, APP_PORT_ADMIN, APP_PORT_SENDER_KEY_DIST, APP_PORT_TEXT,
@@ -94,6 +94,7 @@ fn crypto_err_name(e: CryptoError) -> &'static str {
         CryptoError::TruncatedFrame => "TruncatedFrame",
         CryptoError::FrameTooLarge => "FrameTooLarge",
         CryptoError::InvalidHandshakeState => "InvalidHandshakeState",
+        CryptoError::InvalidCommitment => "InvalidCommitment",
         CryptoError::StaticKeyMismatch => "StaticKeyMismatch",
         CryptoError::InvalidRatchetHeader => "InvalidRatchetHeader",
         CryptoError::UnknownDhGeneration => "UnknownDhGeneration",
@@ -1039,6 +1040,72 @@ fn vec_08_companion_noise_xx() {
     );
     let api_len = s_node.decrypt_message(&buf[..ct_len], &mut pt).unwrap();
     assert_eq!(&pt[..api_len], b"get_status");
+}
+
+#[test]
+fn vec_10_companion_noise_xx_v2() {
+    let data = load_vector("10_companion_noise_xx_v2.json");
+    let s_cli: [u8; 32] = hex_to_arr(data["s_cli_hex"].as_str().unwrap());
+    let e_cli: [u8; 32] = hex_to_arr(data["e_cli_hex"].as_str().unwrap());
+    let nonce_c: [u8; 16] = hex_to_arr(data["nonce_c_hex"].as_str().unwrap());
+    let s_node: [u8; 32] = hex_to_arr(data["s_node_hex"].as_str().unwrap());
+    let e_node: [u8; 32] = hex_to_arr(data["e_node_hex"].as_str().unwrap());
+    let nonce_r: [u8; 16] = hex_to_arr(data["nonce_r_hex"].as_str().unwrap());
+
+    let mut h_cli = CompanionHandshakeV2::new_initiator(s_cli, e_cli, nonce_c).unwrap();
+    let mut h_node = CompanionHandshakeV2::new_responder(s_node, e_node, nonce_r).unwrap();
+
+    let mut m1 = [0u8; 32];
+    let n1 = h_cli.write_msg1(&mut m1).unwrap();
+    assert_eq!(n1, 32);
+    assert_eq!(hex::encode(m1), data["expected_msg1_hex"].as_str().unwrap());
+    h_node.read_msg1(&m1).unwrap();
+
+    let mut m2 = [0u8; 128];
+    let n2 = h_node.write_msg2(&mut m2).unwrap();
+    assert_eq!(n2, 128);
+    assert_eq!(hex::encode(m2), data["expected_msg2_hex"].as_str().unwrap());
+    h_cli.read_msg2(&m2).unwrap();
+
+    let mut m3 = [0u8; 80];
+    let (n3, pending) = h_cli.write_msg3(&mut m3).unwrap();
+    assert_eq!(n3, 80);
+    assert_eq!(hex::encode(m3), data["expected_msg3_hex"].as_str().unwrap());
+
+    let (mut sess_node, reveal) = h_node.read_msg3(&m3).unwrap();
+    assert_eq!(reveal, nonce_r);
+    let mut sess_cli = pending.verify_reveal(reveal).unwrap();
+
+    assert_eq!(
+        hex::encode(sess_cli.handshake_hash()),
+        data["expected_handshake_hash_hex"].as_str().unwrap()
+    );
+    assert_eq!(sess_cli.handshake_hash(), sess_node.handshake_hash());
+    let expected_sas = data["expected_sas_code"].as_u64().unwrap() as u32;
+    assert_eq!(sess_cli.sas_code(), expected_sas);
+    assert_eq!(sess_node.sas_code(), expected_sas);
+
+    let mut ct = [0u8; 64];
+    let ct_len = sess_cli.encrypt_message(b"status", &mut ct).unwrap();
+    assert_eq!(
+        hex::encode(&ct[..ct_len]),
+        data["expected_api_ct_hex"].as_str().unwrap()
+    );
+    let mut dec = [0u8; 64];
+    let dec_len = sess_node.decrypt_message(&ct[..ct_len], &mut dec).unwrap();
+    assert_eq!(&dec[..dec_len], b"status");
+
+    // Negative check: 1-bit tamper on reveal nonce fails InvalidCommitment.
+    let mut h_cli2 = CompanionHandshakeV2::new_initiator(s_cli, e_cli, nonce_c).unwrap();
+    h_cli2.write_msg1(&mut m1).unwrap();
+    h_cli2.read_msg2(&m2).unwrap();
+    let (_, pending2) = h_cli2.write_msg3(&mut m3).unwrap();
+    let mut bad_reveal = nonce_r;
+    bad_reveal[0] ^= 0x01;
+    assert_eq!(
+        pending2.verify_reveal(bad_reveal).err(),
+        Some(CryptoError::InvalidCommitment)
+    );
 }
 
 #[test]

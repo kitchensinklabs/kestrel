@@ -13,7 +13,9 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 kestrel-core = { path = "../crates/kestrel-core" }
+kestrel-hal = { path = "../crates/kestrel-hal" }
 kestrel-node = { path = "../crates/kestrel-node" }
+kestrel-bench-app = { path = "../firmware/kestrel-bench-app" }
 
 [[bin]]
 name = "wire_cbor"
@@ -33,6 +35,11 @@ doc = false
 [[bin]]
 name = "neighbor_table_signed"
 path = "fuzz_targets/neighbor_table_signed.rs"
+doc = false
+
+[[bin]]
+name = "companion_srv_line"
+path = "fuzz_targets/companion_srv_line.rs"
 doc = false
 
 [workspace]

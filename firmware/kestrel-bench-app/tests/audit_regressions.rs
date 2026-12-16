@@ -22,7 +22,7 @@ use kestrel_bench_app::{
     BenchApp, BoardRfPower, DisplaySink, DisplayState, NoopDisplay, SerialConsole, StatusLed,
     BUILD_COMMIT, BUILD_FLAVOUR,
 };
-use kestrel_core::companion::{CompanionHandshake, CompanionSession};
+use kestrel_core::companion::{CompanionHandshakeV2, CompanionSession};
 use kestrel_core::crypto::{blake2s_256, blake2s_256_parts, NodeIdentity};
 use kestrel_core::routing::{lora_airtime_ms, lora_should_enable_ldro, NodeRole};
 use kestrel_hal::{CryptoRng, MonotonicClock, RadioError, RngError, SecureStorage, StorageError};
@@ -425,62 +425,90 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 
+fn parse_sasv2_and_verify(
+    out: &str,
+    pending: kestrel_core::companion::CompanionPendingReveal,
+) -> (CompanionSession, bool) {
+    let line = out
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS SASV2 "))
+        .unwrap_or_else(|| panic!("expected @KS SASV2, got:\n{out}"));
+    let mut parts = line.split_ascii_whitespace();
+    let sas_s = parts.next().expect("SASV2 sas");
+    let auth_s = parts.next().expect("SASV2 auth");
+    let nonce_hex = parts.next().expect("SASV2 reveal_nonce");
+    let nonce_bytes = unhex(nonce_hex);
+    let nonce: [u8; 16] = nonce_bytes
+        .try_into()
+        .expect("SASV2 reveal_nonce must be 16 bytes");
+    let sess = pending
+        .verify_reveal(nonce)
+        .expect("SASV2 reveal_nonce must verify commitment");
+    assert_eq!(format!("{:06}", sess.sas_code()), sas_s);
+    (sess, auth_s == "true")
+}
+
 fn pair_companion(r: &mut Rig, client_seed: u8) -> CompanionSession {
     r.clear_out();
-    let mut hs =
-        CompanionHandshake::new([client_seed; 32], [client_seed ^ 0x55; 32], true).unwrap();
-    let mut m1 = [0u8; 128];
-    let n1 = hs.write_msg1(&[], &mut m1).unwrap();
-    r.serial_line(&format!("@KS XX1 {}", hex(&m1[..n1])));
+    let mut hs = CompanionHandshakeV2::new_initiator(
+        [client_seed; 32],
+        [client_seed ^ 0x55; 32],
+        [client_seed ^ 0xC3; 16],
+    )
+    .unwrap();
+    let mut m1 = [0u8; 32];
+    let n1 = hs.write_msg1(&mut m1).unwrap();
+    r.serial_line(&format!("@KS XX1V2 {}", hex(&m1[..n1])));
     let out = r.out();
     let xx2_hex = out
         .lines()
-        .find_map(|l| l.strip_prefix("@KS XX2 "))
-        .expect("expected @KS XX2");
+        .find_map(|l| l.strip_prefix("@KS XX2V2 "))
+        .expect("expected @KS XX2V2");
     let m2 = unhex(xx2_hex);
-    let mut dummy = [0u8; 64];
-    hs.read_msg2(&m2, &mut dummy).unwrap();
-    let mut m3 = [0u8; 128];
-    let (n3, mut sess) = hs.write_msg3(&[], &mut m3).unwrap();
+    hs.read_msg2(&m2).unwrap();
+    let mut m3 = [0u8; 80];
+    let (n3, pending) = hs.write_msg3(&mut m3).unwrap();
+    r.clear_out();
+    r.serial_line(&format!("@KS XX3V2 {}", hex(&m3[..n3])));
+    let (mut sess, auth) = parse_sasv2_and_verify(&r.out(), pending);
     sess.set_authorized(true);
     r.clear_out();
-    r.serial_line(&format!("@KS XX3 {}", hex(&m3[..n3])));
-    assert!(r.out().contains("@KS SAS "));
-    r.clear_out();
-    assert!(r.app.confirm_companion_pairing(false));
-    assert!(r.out().contains("@KS AUTH_OK"));
-    r.clear_out();
-    r.serial_line("@KS PINNED");
-    assert!(r.out().contains("@KS PIN_OK"));
-    r.clear_out();
+    if !auth {
+        assert!(r.app.confirm_companion_pairing(false));
+        assert!(r.out().contains("@KS AUTH_OK"));
+        r.clear_out();
+        r.serial_line("@KS PINNED");
+        assert!(r.out().contains("@KS PIN_OK"));
+        r.clear_out();
+    }
     sess
 }
 
 fn reconnect_companion(r: &mut Rig, client_seed: u8) -> CompanionSession {
     r.clear_out();
-    let mut hs =
-        CompanionHandshake::new([client_seed; 32], [client_seed ^ 0xA5; 32], true).unwrap();
-    let mut m1 = [0u8; 128];
-    let n1 = hs.write_msg1(&[], &mut m1).unwrap();
-    r.serial_line(&format!("@KS XX1 {}", hex(&m1[..n1])));
+    let mut hs = CompanionHandshakeV2::new_initiator(
+        [client_seed; 32],
+        [client_seed ^ 0xA5; 32],
+        [client_seed ^ 0x3C; 16],
+    )
+    .unwrap();
+    let mut m1 = [0u8; 32];
+    let n1 = hs.write_msg1(&mut m1).unwrap();
+    r.serial_line(&format!("@KS XX1V2 {}", hex(&m1[..n1])));
     let out = r.out();
     let xx2_hex = out
         .lines()
-        .find_map(|l| l.strip_prefix("@KS XX2 "))
-        .expect("expected @KS XX2");
+        .find_map(|l| l.strip_prefix("@KS XX2V2 "))
+        .expect("expected @KS XX2V2");
     let m2 = unhex(xx2_hex);
-    let mut dummy = [0u8; 64];
-    hs.read_msg2(&m2, &mut dummy).unwrap();
-    let mut m3 = [0u8; 128];
-    let (n3, mut sess) = hs.write_msg3(&[], &mut m3).unwrap();
-    sess.set_authorized(true);
+    hs.read_msg2(&m2).unwrap();
+    let mut m3 = [0u8; 80];
+    let (n3, pending) = hs.write_msg3(&mut m3).unwrap();
     r.clear_out();
-    r.serial_line(&format!("@KS XX3 {}", hex(&m3[..n3])));
-    assert!(
-        r.out().contains("@KS AUTH_OK") || r.out().contains(" true"),
-        "expected bonded AUTH_OK / SAS true, got: {}",
-        r.out()
-    );
+    r.serial_line(&format!("@KS XX3V2 {}", hex(&m3[..n3])));
+    let (mut sess, auth) = parse_sasv2_and_verify(&r.out(), pending);
+    assert!(auth, "expected bonded SASV2 true, got: {}", r.out());
+    sess.set_authorized(true);
     r.clear_out();
     sess
 }
@@ -914,33 +942,40 @@ fn ka07_ka08_cad_backoff_defers_and_steady_beacons_are_1hop_10min() {
 /// `ota_check` fails closed, and `region` switches regulatory dwell/duty parameters cleanly.
 #[test]
 fn ka30_ka39_ka40_pairing_timeout_ota_fail_closed_and_region_switch() {
-    // KA-30: unconfirmed companion pairing auto-rejects after 60 s.
+    // KA-30 / RFC-0005 §2.2 `G8`: unconfirmed companion pairing stays pending until 90 s human
+    // timer and auto-rejects once 90 s elapses.
     let mut r = rig("T-DECK", NodeRole::Client);
-    let mut hs = CompanionHandshake::new([0x71; 32], [0x72; 32], true).unwrap();
-    let mut m1 = [0u8; 128];
-    let n1 = hs.write_msg1(&[], &mut m1).unwrap();
+    let mut hs = CompanionHandshakeV2::new_initiator([0x71; 32], [0x72; 32], [0x73; 16]).unwrap();
+    let mut m1 = [0u8; 32];
+    let n1 = hs.write_msg1(&mut m1).unwrap();
     r.clear_out();
-    r.serial_line(&format!("@KS XX1 {}", hex(&m1[..n1])));
+    r.serial_line(&format!("@KS XX1V2 {}", hex(&m1[..n1])));
     let xx2_hex = r
         .out()
         .lines()
-        .find_map(|l| l.strip_prefix("@KS XX2 "))
+        .find_map(|l| l.strip_prefix("@KS XX2V2 "))
         .unwrap()
         .to_string();
-    let mut dummy = [0u8; 64];
-    hs.read_msg2(&unhex(&xx2_hex), &mut dummy).unwrap();
-    let mut m3 = [0u8; 128];
-    let (n3, _sess) = hs.write_msg3(&[], &mut m3).unwrap();
+    hs.read_msg2(&unhex(&xx2_hex)).unwrap();
+    let mut m3 = [0u8; 80];
+    let (n3, pending) = hs.write_msg3(&mut m3).unwrap();
     r.clear_out();
-    r.serial_line(&format!("@KS XX3 {}", hex(&m3[..n3])));
-    assert!(r.out().contains("@KS SAS "));
+    r.serial_line(&format!("@KS XX3V2 {}", hex(&m3[..n3])));
+    let (_sess, auth) = parse_sasv2_and_verify(&r.out(), pending);
+    assert!(!auth);
     r.clear_out();
-    // Advance 61 s without local button confirmation -> auto-rejected!
-    r.sh.now.set(r.sh.now.get() + 61_000);
+    // At +89 s pairing is still pending; at +91 s without local confirmation -> auto-rejected!
+    r.sh.now.set(r.sh.now.get() + 89_000);
+    r.app.poll();
+    assert!(
+        r.app.has_pending_companion_pairing(),
+        "90 s human confirm window must still be open at 89 s"
+    );
+    r.sh.now.set(r.sh.now.get() + 2_000);
     r.app.poll();
     assert!(
         r.out().contains("pairing_timeout"),
-        "unconfirmed pairing must auto-reject after 60 s, got: {}",
+        "unconfirmed pairing must auto-reject after 90 s, got: {}",
         r.out()
     );
     assert!(
@@ -1024,32 +1059,37 @@ fn companion_pair_and_cmd<D: DisplaySink>(
     client_seed: u8,
 ) -> CompanionSession {
     sh.out.borrow_mut().clear();
-    let mut hs =
-        CompanionHandshake::new([client_seed; 32], [client_seed ^ 0x55; 32], true).unwrap();
-    let mut m1 = [0u8; 128];
-    let n1 = hs.write_msg1(&[], &mut m1).unwrap();
+    let mut hs = CompanionHandshakeV2::new_initiator(
+        [client_seed; 32],
+        [client_seed ^ 0x55; 32],
+        [client_seed ^ 0xA5; 16],
+    )
+    .unwrap();
+    let mut m1 = [0u8; 32];
+    let n1 = hs.write_msg1(&mut m1).unwrap();
     sh.input
         .borrow_mut()
-        .extend(format!("@KS XX1 {}\n", hex(&m1[..n1])).bytes());
+        .extend(format!("@KS XX1V2 {}\n", hex(&m1[..n1])).bytes());
     sh.now.set(sh.now.get() + 1);
     app.poll();
     let xx2_hex = sh
         .out
         .borrow()
         .lines()
-        .find_map(|l| l.strip_prefix("@KS XX2 "))
-        .expect("XX2")
+        .find_map(|l| l.strip_prefix("@KS XX2V2 "))
+        .expect("XX2V2")
         .to_string();
-    let mut dummy = [0u8; 64];
-    hs.read_msg2(&unhex(&xx2_hex), &mut dummy).unwrap();
-    let mut m3 = [0u8; 128];
-    let (n3, sess) = hs.write_msg3(&[], &mut m3).unwrap();
+    hs.read_msg2(&unhex(&xx2_hex)).unwrap();
+    let mut m3 = [0u8; 80];
+    let (n3, pending) = hs.write_msg3(&mut m3).unwrap();
     sh.out.borrow_mut().clear();
     sh.input
         .borrow_mut()
-        .extend(format!("@KS XX3 {}\n", hex(&m3[..n3])).bytes());
+        .extend(format!("@KS XX3V2 {}\n", hex(&m3[..n3])).bytes());
     sh.now.set(sh.now.get() + 1);
     app.poll();
+    let (sess, auth) = parse_sasv2_and_verify(&sh.out.borrow(), pending);
+    assert!(!auth);
     assert!(app.has_pending_companion_pairing());
     assert!(app.confirm_companion_pairing(false));
     assert!(sh.out.borrow().contains("@KS AUTH_OK"));
@@ -1579,27 +1619,27 @@ fn kc61_kc62_kc64_kc66_kc35_guards_and_companion_honesty() {
         );
 
         // KC-66: On an already-bonded device, an unknown second client is rejected immediately on
-        // XX3 with `already_bonded` and leaves NO pending pairing to hijack the board button!
-        let mut hs2 = CompanionHandshake::new([0xA5; 32], [0xA6; 32], true).unwrap();
-        let mut m1 = [0u8; 128];
-        let n1 = hs2.write_msg1(&[], &mut m1).unwrap();
+        // XX3V2 with `already_bonded` and leaves NO pending pairing to hijack the board button!
+        let mut hs2 =
+            CompanionHandshakeV2::new_initiator([0xA5; 32], [0xA6; 32], [0xA7; 16]).unwrap();
+        let mut m1 = [0u8; 32];
+        let n1 = hs2.write_msg1(&mut m1).unwrap();
         r.clear_out();
-        r.serial_line(&format!("@KS XX1 {}", hex(&m1[..n1])));
+        r.serial_line(&format!("@KS XX1V2 {}", hex(&m1[..n1])));
         let xx2_hex = r
             .out()
             .lines()
-            .find_map(|l| l.strip_prefix("@KS XX2 "))
+            .find_map(|l| l.strip_prefix("@KS XX2V2 "))
             .unwrap()
             .to_string();
-        let mut dummy = [0u8; 64];
-        hs2.read_msg2(&unhex(&xx2_hex), &mut dummy).unwrap();
-        let mut m3 = [0u8; 128];
-        let (n3, _) = hs2.write_msg3(&[], &mut m3).unwrap();
+        hs2.read_msg2(&unhex(&xx2_hex)).unwrap();
+        let mut m3 = [0u8; 80];
+        let (n3, _) = hs2.write_msg3(&mut m3).unwrap();
         r.clear_out();
-        r.serial_line(&format!("@KS XX3 {}", hex(&m3[..n3])));
+        r.serial_line(&format!("@KS XX3V2 {}", hex(&m3[..n3])));
         assert!(
             r.out().contains("@KS ERR already_bonded"),
-            "KC-66: unknown client must be rejected on XX3, got: {}",
+            "KC-66: unknown client must be rejected on XX3V2, got: {}",
             r.out()
         );
         assert!(
@@ -4678,47 +4718,41 @@ fn pr8_pd2_pairing_pending_refusal_visibility_gate_and_stored_dark_theme() {
         sh.now.set(sh.now.get() + 10);
         app.poll();
     };
-    let mut hs_a = CompanionHandshake::new([0x41; 32], [0x14; 32], true).unwrap();
-    let mut m1 = [0u8; 128];
-    let n1 = hs_a.write_msg1(&[], &mut m1).unwrap();
+    let mut hs_a = CompanionHandshakeV2::new_initiator([0x41; 32], [0x14; 32], [0x94; 16]).unwrap();
+    let mut m1 = [0u8; 32];
+    let n1 = hs_a.write_msg1(&mut m1).unwrap();
     sh.out.borrow_mut().clear();
-    send_line(&mut app, &sh, &format!("@KS XX1 {}", hex(&m1[..n1])));
+    send_line(&mut app, &sh, &format!("@KS XX1V2 {}", hex(&m1[..n1])));
     let xx2_hex = sh
         .out
         .borrow()
         .lines()
-        .find_map(|l| l.strip_prefix("@KS XX2 "))
-        .expect("XX2")
+        .find_map(|l| l.strip_prefix("@KS XX2V2 "))
+        .expect("XX2V2")
         .to_string();
-    let mut dummy = [0u8; 64];
-    hs_a.read_msg2(&unhex(&xx2_hex), &mut dummy).unwrap();
-    let mut m3 = [0u8; 128];
-    let (n3, mut sess_a) = hs_a.write_msg3(&[], &mut m3).unwrap();
-    sess_a.set_authorized(true);
+    hs_a.read_msg2(&unhex(&xx2_hex)).unwrap();
+    let mut m3 = [0u8; 80];
+    let (n3, pending_a) = hs_a.write_msg3(&mut m3).unwrap();
     sh.out.borrow_mut().clear();
-    send_line(&mut app, &sh, &format!("@KS XX3 {}", hex(&m3[..n3])));
-    let sas_a: u32 = sh
-        .out
-        .borrow()
-        .lines()
-        .find_map(|l| l.strip_prefix("@KS SAS "))
-        .expect("SAS A")[..6]
-        .parse()
-        .unwrap();
+    send_line(&mut app, &sh, &format!("@KS XX3V2 {}", hex(&m3[..n3])));
+    let (mut sess_a, auth_a) = parse_sasv2_and_verify(&sh.out.borrow(), pending_a);
+    assert!(!auth_a);
+    let sas_a = sess_a.sas_code();
+    sess_a.set_authorized(true);
     assert!(app.has_pending_companion_pairing());
     assert!(
         !app.confirm_companion_pairing(false),
         "missing/undetected panel must refuse blind button approval"
     );
 
-    // Second host attempts to restart pairing (`@KS XX1`) while A is pending -> refused!
-    let mut hs_b = CompanionHandshake::new([0x77; 32], [0x22; 32], true).unwrap();
-    let n1b = hs_b.write_msg1(&[], &mut m1).unwrap();
+    // Second host attempts to restart pairing (`@KS XX1V2`) while A is pending -> refused!
+    let mut hs_b = CompanionHandshakeV2::new_initiator([0x77; 32], [0x22; 32], [0x88; 16]).unwrap();
+    let n1b = hs_b.write_msg1(&mut m1).unwrap();
     sh.out.borrow_mut().clear();
-    send_line(&mut app, &sh, &format!("@KS XX1 {}", hex(&m1[..n1b])));
+    send_line(&mut app, &sh, &format!("@KS XX1V2 {}", hex(&m1[..n1b])));
     assert!(
         sh.out.borrow().contains("@KS ERR pairing_pending"),
-        "XX1 while pairing pending must be refused, got: {}",
+        "XX1V2 while pairing pending must be refused, got: {}",
         sh.out.borrow()
     );
     assert!(app.has_pending_companion_pairing());
@@ -4785,30 +4819,26 @@ fn pr8_pd2_pairing_pending_refusal_visibility_gate_and_stored_dark_theme() {
     );
 
     // Fresh pairing from companion B immediately after unpair must succeed cleanly.
-    let mut hs_b2 = CompanionHandshake::new([0x77; 32], [0x33; 32], true).unwrap();
-    let n1b2 = hs_b2.write_msg1(&[], &mut m1).unwrap();
+    let mut hs_b2 =
+        CompanionHandshakeV2::new_initiator([0x77; 32], [0x33; 32], [0x99; 16]).unwrap();
+    let n1b2 = hs_b2.write_msg1(&mut m1).unwrap();
     sh.out.borrow_mut().clear();
-    send_line(&mut app, &sh, &format!("@KS XX1 {}", hex(&m1[..n1b2])));
+    send_line(&mut app, &sh, &format!("@KS XX1V2 {}", hex(&m1[..n1b2])));
     let xx2b_hex = sh
         .out
         .borrow()
         .lines()
-        .find_map(|l| l.strip_prefix("@KS XX2 "))
-        .expect("fresh XX2 after unpair (must not hit pairing_pending)")
+        .find_map(|l| l.strip_prefix("@KS XX2V2 "))
+        .expect("fresh XX2V2 after unpair (must not hit pairing_pending)")
         .to_string();
-    hs_b2.read_msg2(&unhex(&xx2b_hex), &mut dummy).unwrap();
-    let (n3b2, mut sess_b2) = hs_b2.write_msg3(&[], &mut m3).unwrap();
-    sess_b2.set_authorized(true);
+    hs_b2.read_msg2(&unhex(&xx2b_hex)).unwrap();
+    let (n3b2, pending_b2) = hs_b2.write_msg3(&mut m3).unwrap();
     sh.out.borrow_mut().clear();
-    send_line(&mut app, &sh, &format!("@KS XX3 {}", hex(&m3[..n3b2])));
-    let sas_b2: u32 = sh
-        .out
-        .borrow()
-        .lines()
-        .find_map(|l| l.strip_prefix("@KS SAS "))
-        .expect("SAS B2")[..6]
-        .parse()
-        .unwrap();
+    send_line(&mut app, &sh, &format!("@KS XX3V2 {}", hex(&m3[..n3b2])));
+    let (mut sess_b2, auth_b2) = parse_sasv2_and_verify(&sh.out.borrow(), pending_b2);
+    assert!(!auth_b2);
+    let sas_b2 = sess_b2.sas_code();
+    sess_b2.set_authorized(true);
     sh.now.set(sh.now.get() + 1_000);
     app.poll();
     assert_eq!(gate.shown_sas.get(), Some(sas_b2));
@@ -11390,5 +11420,269 @@ fn probe_d5_list_shows_every_migrated_entry_with_16_pins() {
             hex(id),
             list.len()
         );
+    }
+}
+
+/// PR 2a (`RFC-0005 §2.2` commit-reveal) end-to-end bench verification:
+/// 1. Legacy `@KS XX1` / `@KS XX3` are unconditionally refused with `@KS ERR companion_v2_required`.
+/// 2. Machine timer `T_XX2_XX3 = 10 s` expires an in-flight `XX2V2 -> XX3V2` handshake both via
+///    `poll()` and inline on a late `XX3V2`, emitting `@KS ERR xx_timeout` with zero tentative bond.
+/// 3. On `"VERIFY PAIR SAS"`, the radio forces `ui_page == 0` and displays `"KEY <16-hex>"`
+///    (20 chars <= 21-char 128x64 OLED line width) alongside `PAIR {:06}` (`G7`).
+/// 4. Tampering 1 bit of the `@KS SASV2` reveal nonce on the wire fails `verify_reveal`.
+/// 5. Bonded reconnects also verify the v2 reveal and display `"COMPANION LINK UP"` + `"KEY <16-hex>"`.
+#[test]
+fn pr2a_companion_v2_commit_reveal_timers_key_display_and_legacy_refusal() {
+    #[derive(Default)]
+    struct Snap {
+        headline: String,
+        last_msg: String,
+        pair_sas: Option<u32>,
+        pending_pairing: bool,
+        ui_page: u8,
+    }
+    struct SnapDisplay(Rc<RefCell<Snap>>);
+    impl DisplaySink for SnapDisplay {
+        fn render(&mut self, s: &DisplayState) -> bool {
+            let mut st = self.0.borrow_mut();
+            st.headline = core::str::from_utf8(&s.headline[..s.headline_len])
+                .unwrap_or("")
+                .to_string();
+            st.last_msg = core::str::from_utf8(&s.last_msg[..s.last_msg_len])
+                .unwrap_or("")
+                .to_string();
+            st.pair_sas = s.pair_sas;
+            st.pending_pairing = s.pending_pairing;
+            st.ui_page = s.ui_page;
+            true
+        }
+    }
+
+    let sh = Rc::new(Shared::default());
+    sh.radio_present.set(true);
+    let snap = Rc::new(RefCell::new(Snap::default()));
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let mut app = BenchApp::init_persistent(
+        "T-BEAM-OLED",
+        NodeRole::Client,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Console(sh.clone()),
+        Rng::good([0x6Au8; 32]),
+        Clock(sh.clone()),
+        Led,
+        SnapDisplay(snap.clone()),
+        Store(store),
+    );
+    app.finish_persistent_boot();
+
+    let send_at = |app: &mut BenchApp<Bus, Console, Rng, Clock, Led, SnapDisplay, Store>,
+                   sh: &Rc<Shared>,
+                   t_ms: u64,
+                   line: &str| {
+        sh.out.borrow_mut().clear();
+        sh.input.borrow_mut().extend(line.bytes());
+        sh.input.borrow_mut().push_back(b'\n');
+        sh.now.set(t_ms);
+        app.poll();
+        sh.out.borrow().clone()
+    };
+
+    // 1. Legacy v1 XX1 / XX3 unconditionally refused with companion_v2_required (`G6`, Mutant #4).
+    let out_v1 = send_at(
+        &mut app,
+        &sh,
+        100,
+        &format!("@KS XX1 {}", hex(&[0x11u8; 32])),
+    );
+    assert!(
+        out_v1.contains("@KS ERR companion_v2_required"),
+        "legacy XX1 must return companion_v2_required, got: {out_v1}"
+    );
+    let out_v1_3 = send_at(
+        &mut app,
+        &sh,
+        110,
+        &format!("@KS XX3 {}", hex(&[0x22u8; 48])),
+    );
+    assert!(
+        out_v1_3.contains("@KS ERR companion_v2_required"),
+        "legacy XX3 must return companion_v2_required, got: {out_v1_3}"
+    );
+
+    // 2a. `T_XX2_XX3 = 10 s` timeout via poll(): handshake expires cleanly & rejects late XX3V2.
+    let mut hs_t1 =
+        CompanionHandshakeV2::new_initiator([0x11; 32], [0x22; 32], [0x33; 16]).unwrap();
+    let mut m1 = [0u8; 32];
+    let n1 = hs_t1.write_msg1(&mut m1).unwrap();
+    let out_xx2 = send_at(
+        &mut app,
+        &sh,
+        1_000,
+        &format!("@KS XX1V2 {}", hex(&m1[..n1])),
+    );
+    let xx2_hex = out_xx2
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS XX2V2 "))
+        .expect("XX2V2")
+        .to_string();
+    hs_t1.read_msg2(&unhex(&xx2_hex)).unwrap();
+    let mut m3 = [0u8; 80];
+    let (n3, _pending_t1) = hs_t1.write_msg3(&mut m3).unwrap();
+    // Advance 9.999 s -> still alive; at 10.000 s -> expires with `@KS ERR xx_timeout`.
+    sh.out.borrow_mut().clear();
+    sh.now.set(10_999);
+    app.poll();
+    assert!(!sh.out.borrow().contains("xx_timeout"));
+    sh.now.set(11_000);
+    app.poll();
+    assert!(
+        sh.out.borrow().contains("@KS ERR xx_timeout"),
+        "10 s T_XX2_XX3 expiry must emit xx_timeout, got: {}",
+        sh.out.borrow()
+    );
+    let out_late = send_at(
+        &mut app,
+        &sh,
+        11_010,
+        &format!("@KS XX3V2 {}", hex(&m3[..n3])),
+    );
+    assert!(
+        out_late.contains("@KS ERR no_handshake"),
+        "XX3V2 after expiry must fail with no_handshake, got: {out_late}"
+    );
+    assert!(!app.has_pending_companion_pairing());
+
+    // 2b. `T_XX2_XX3 = 10 s` inline expiry when late XX3V2 arrives without an intervening poll().
+    let mut hs_t2 =
+        CompanionHandshakeV2::new_initiator([0x12; 32], [0x23; 32], [0x34; 16]).unwrap();
+    let n1 = hs_t2.write_msg1(&mut m1).unwrap();
+    let out_xx2 = send_at(
+        &mut app,
+        &sh,
+        20_000,
+        &format!("@KS XX1V2 {}", hex(&m1[..n1])),
+    );
+    let xx2_hex = out_xx2
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS XX2V2 "))
+        .expect("XX2V2")
+        .to_string();
+    hs_t2.read_msg2(&unhex(&xx2_hex)).unwrap();
+    let (n3, _pending_t2) = hs_t2.write_msg3(&mut m3).unwrap();
+    let out_inline = send_at(
+        &mut app,
+        &sh,
+        30_000,
+        &format!("@KS XX3V2 {}", hex(&m3[..n3])),
+    );
+    assert!(
+        out_inline.contains("@KS ERR xx_timeout"),
+        "late XX3V2 at >= 10 s must expire inline with xx_timeout, got: {out_inline}"
+    );
+    assert!(!app.has_pending_companion_pairing());
+
+    // 3. First pairing from non-zero ui_page: forces `ui_page == 0`, shows `VERIFY PAIR SAS`
+    //    AND `KEY <16-hex>` (20 chars, fits 128x64 OLED 21-char line width).
+    app.set_ui_page(2);
+    assert_eq!(app.ui_page(), 2);
+    let mut hs_ok =
+        CompanionHandshakeV2::new_initiator([0x44; 32], [0x55; 32], [0x66; 16]).unwrap();
+    let n1 = hs_ok.write_msg1(&mut m1).unwrap();
+    let out_xx2 = send_at(
+        &mut app,
+        &sh,
+        40_000,
+        &format!("@KS XX1V2 {}", hex(&m1[..n1])),
+    );
+    let xx2_hex = out_xx2
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS XX2V2 "))
+        .expect("XX2V2")
+        .to_string();
+    hs_ok.read_msg2(&unhex(&xx2_hex)).unwrap();
+    let (n3, pending_ok) = hs_ok.write_msg3(&mut m3).unwrap();
+    let out_sas = send_at(
+        &mut app,
+        &sh,
+        40_050,
+        &format!("@KS XX3V2 {}", hex(&m3[..n3])),
+    );
+    let (sess_ok, auth_ok) = parse_sasv2_and_verify(&out_sas, pending_ok);
+    assert!(!auth_ok);
+    let expected_key = format!("KEY {}", hex(&sess_ok.remote_static_pub()[..8]));
+    assert_eq!(
+        expected_key.len(),
+        20,
+        "KEY <16-hex> must be 20 chars (fits 21-char 128x64 OLED)"
+    );
+    {
+        let st = snap.borrow();
+        assert_eq!(
+            st.ui_page, 0,
+            "VERIFY PAIR SAS must switch to overview page 0"
+        );
+        assert_eq!(st.headline, "VERIFY PAIR SAS");
+        assert_eq!(st.last_msg, expected_key);
+        assert_eq!(st.pair_sas, Some(sess_ok.sas_code()));
+        assert!(st.pending_pairing);
+    }
+
+    // 4. Tampered reveal on wire fails client `verify_reveal` (no SAS displayed / zeroized).
+    {
+        let mut hs_bad =
+            CompanionHandshakeV2::new_initiator([0x44; 32], [0x57; 32], [0x68; 16]).unwrap();
+        let mut m1_b = [0u8; 32];
+        let _ = hs_bad.write_msg1(&mut m1_b).unwrap();
+        // Reuse the clean v2 protocol against a fresh responder to verify wire tamper.
+        let mut r_hs =
+            CompanionHandshakeV2::new_responder([0x99; 32], [0x98; 32], [0x97; 16]).unwrap();
+        r_hs.read_msg1(&m1_b).unwrap();
+        let mut m2_b = [0u8; 128];
+        r_hs.write_msg2(&mut m2_b).unwrap();
+        hs_bad.read_msg2(&m2_b).unwrap();
+        let mut m3_b = [0u8; 80];
+        let (_, pending_bad) = hs_bad.write_msg3(&mut m3_b).unwrap();
+        let (_, mut reveal_b) = r_hs.read_msg3(&m3_b).unwrap();
+        reveal_b[0] ^= 0x01;
+        assert_eq!(
+            pending_bad.verify_reveal(reveal_b).err(),
+            Some(kestrel_core::crypto::CryptoError::InvalidCommitment)
+        );
+    }
+
+    // Complete physical pairing + PINNED, then verify bonded reconnect also verifies reveal & shows KEY.
+    assert!(app.confirm_companion_pairing(false));
+    let out_pin = send_at(&mut app, &sh, 40_100, "@KS PINNED");
+    assert!(out_pin.contains("@KS PIN_OK"));
+
+    let mut hs_re =
+        CompanionHandshakeV2::new_initiator([0x44; 32], [0x59; 32], [0x6A; 16]).unwrap();
+    let n1 = hs_re.write_msg1(&mut m1).unwrap();
+    let out_xx2 = send_at(
+        &mut app,
+        &sh,
+        50_000,
+        &format!("@KS XX1V2 {}", hex(&m1[..n1])),
+    );
+    let xx2_hex = out_xx2
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS XX2V2 "))
+        .expect("XX2V2")
+        .to_string();
+    hs_re.read_msg2(&unhex(&xx2_hex)).unwrap();
+    let (n3, pending_re) = hs_re.write_msg3(&mut m3).unwrap();
+    let out_sas = send_at(
+        &mut app,
+        &sh,
+        50_050,
+        &format!("@KS XX3V2 {}", hex(&m3[..n3])),
+    );
+    let (_sess_re, auth_re) = parse_sasv2_and_verify(&out_sas, pending_re);
+    assert!(auth_re, "bonded reconnect must report authorized=true");
+    {
+        let st = snap.borrow();
+        assert_eq!(st.headline, "COMPANION LINK UP");
+        assert_eq!(st.last_msg, expected_key);
     }
 }
