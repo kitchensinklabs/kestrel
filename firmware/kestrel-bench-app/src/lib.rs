@@ -160,11 +160,30 @@ const BLE_CFG_STORAGE_KEY: &str = "ble_cfg.bin";
 const BLE_CFG_MAGIC_V1: [u8; 4] = *b"KBC1";
 const BLE_CFG_LEN_V1: usize = 16;
 const BLE_CFG_MAGIC_V2: [u8; 4] = *b"KBC2";
+const BLE_CFG_MAGIC_V3: [u8; 4] = *b"KBC3";
 const MAX_BLE_BRIDGE_ALLOWLIST: usize = 16;
 const BLE_CFG_HDR_V2: usize = 18; // magic(4) + flags(1) + target_id(8) + mesh_id(4) + allow_len(1)
-const BLE_CFG_MAX_LEN: usize = BLE_CFG_HDR_V2 + MAX_BLE_BRIDGE_ALLOWLIST * 8;
+const BLE_CFG_HDR_V3: usize = 18; // magic(4) + flags(1) + target_id(8) + mesh_id(4) + allow_len(1)
+const BLE_CFG_ENTRY_LEN_V3: usize = 10; // kind(1) + flags(1) + id(8)
+const BLE_ALLOW_KIND_NODE: u8 = 1; // kind=2 reserved for opt-in group entries (PR 1c)
+const BLE_ALLOW_FLAG_MIGRATED_REVIEW: u8 = 0x01;
+const BLE_CFG_MAX_LEN: usize = BLE_CFG_HDR_V3 + MAX_BLE_BRIDGE_ALLOWLIST * BLE_CFG_ENTRY_LEN_V3;
 const BLE_UPLINK_SLOT: usize = 3;
 const BLE_LINK_BEACON_COOLDOWN_MS: u64 = 15_000;
+
+/// Explicit owner allow-list entry for BLE->LoRa bridging (`KBC3` record in `ble_cfg.bin`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BleBridgeAllowEntry {
+    id: [u8; 8],
+    migrated_review: bool,
+}
+
+impl BleBridgeAllowEntry {
+    const EMPTY: Self = Self {
+        id: [0u8; 8],
+        migrated_review: false,
+    };
+}
 
 const FLAVOUR_TAG_PROD: &[u8; 4] = b"PROD";
 const FLAVOUR_TAG_BDEV: &[u8; 4] = b"BDEV";
@@ -2144,7 +2163,7 @@ pub struct BenchApp<
     ble_ui_state: BleLinkUiState,
     ble_hub_mode: bool,
     ble_lora_bridge_enabled: bool,
-    ble_bridge_allowlist: [[u8; 8]; MAX_BLE_BRIDGE_ALLOWLIST],
+    ble_bridge_allowlist: [BleBridgeAllowEntry; MAX_BLE_BRIDGE_ALLOWLIST],
     ble_bridge_allow_len: usize,
     ble_bridge_dropped_duty: u32,
     ble_bridge_dropped_policy: u32,
@@ -2486,7 +2505,7 @@ impl<
             ble_ui_state: BleLinkUiState::Idle,
             ble_hub_mode: false,
             ble_lora_bridge_enabled: false,
-            ble_bridge_allowlist: [[0u8; 8]; MAX_BLE_BRIDGE_ALLOWLIST],
+            ble_bridge_allowlist: [BleBridgeAllowEntry::EMPTY; MAX_BLE_BRIDGE_ALLOWLIST],
             ble_bridge_allow_len: 0,
             ble_bridge_dropped_duty: 0,
             ble_bridge_dropped_policy: 0,
@@ -3113,6 +3132,12 @@ impl<
                     if self.ble_uplink_enabled {
                         self.ble_uplink_dirty = true;
                     }
+                    if self.ble_lora_bridge_enabled {
+                        self.migrate_pinned_ble_allowlist();
+                    }
+                    if self.fault_mode.is_none() {
+                        let _ = self.save_ble_cfg();
+                    }
                 }
                 Ok(len) if len >= BLE_CFG_HDR_V2 && bbuf[0..4] == BLE_CFG_MAGIC_V2 => {
                     let allow_len = usize::from(bbuf[17]);
@@ -3142,16 +3167,99 @@ impl<
                             if let Some(chunk) = bbuf.get(off..off + 8) {
                                 let mut aid = [0u8; 8];
                                 aid.copy_from_slice(chunk);
-                                if !aid.iter().all(|&b| b == 0) {
+                                if !aid.iter().all(|&b| b == 0)
+                                    && !self.is_explicit_ble_bridge_allowed(&aid)
+                                {
                                     if let Some(dst) =
                                         self.ble_bridge_allowlist.get_mut(self.ble_bridge_allow_len)
                                     {
-                                        *dst = aid;
+                                        *dst = BleBridgeAllowEntry {
+                                            id: aid,
+                                            migrated_review: false,
+                                        };
                                         self.ble_bridge_allow_len += 1;
                                     }
                                 }
                             }
                         }
+                        if self.ble_uplink_enabled {
+                            self.ble_uplink_dirty = true;
+                        }
+                        if self.ble_lora_bridge_enabled {
+                            self.migrate_pinned_ble_allowlist();
+                        }
+                        if self.fault_mode.is_none() {
+                            let _ = self.save_ble_cfg();
+                        }
+                    } else {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL WARN] ble_cfg_corrupt mode=fail_closed_off"
+                        );
+                    }
+                }
+                Ok(len) if len >= BLE_CFG_HDR_V3 && bbuf[0..4] == BLE_CFG_MAGIC_V3 => {
+                    let allow_len = usize::from(bbuf[17]);
+                    let expected_len =
+                        BLE_CFG_HDR_V3 + allow_len.saturating_mul(BLE_CFG_ENTRY_LEN_V3);
+                    let mut parsed = [BleBridgeAllowEntry::EMPTY; MAX_BLE_BRIDGE_ALLOWLIST];
+                    let mut parsed_len = 0usize;
+                    let mut valid = allow_len <= MAX_BLE_BRIDGE_ALLOWLIST && len == expected_len;
+                    if valid {
+                        for i in 0..allow_len {
+                            let off = BLE_CFG_HDR_V3 + i * BLE_CFG_ENTRY_LEN_V3;
+                            let Some(entry_arr): Option<[u8; BLE_CFG_ENTRY_LEN_V3]> = bbuf
+                                .get(off..off + BLE_CFG_ENTRY_LEN_V3)
+                                .and_then(|s| s.try_into().ok())
+                            else {
+                                valid = false;
+                                break;
+                            };
+                            let [kind, eflags, a0, a1, a2, a3, a4, a5, a6, a7] = entry_arr;
+                            let aid = [a0, a1, a2, a3, a4, a5, a6, a7];
+                            if kind != BLE_ALLOW_KIND_NODE
+                                || (eflags & !BLE_ALLOW_FLAG_MIGRATED_REVIEW) != 0
+                                || aid.iter().all(|&b| b == 0)
+                                || parsed
+                                    .get(..parsed_len)
+                                    .is_some_and(|list| list.iter().any(|e| e.id == aid))
+                            {
+                                valid = false;
+                                break;
+                            }
+                            if let Some(dst) = parsed.get_mut(parsed_len) {
+                                *dst = BleBridgeAllowEntry {
+                                    id: aid,
+                                    migrated_review: (eflags & BLE_ALLOW_FLAG_MIGRATED_REVIEW) != 0,
+                                };
+                                parsed_len += 1;
+                            } else {
+                                valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    if valid {
+                        let flags = bbuf[4];
+                        self.ble_lora_bridge_enabled = (flags & 0x01) != 0;
+                        let has_target = (flags & 0x04) != 0;
+                        let mut tid = [0u8; 8];
+                        tid.copy_from_slice(&bbuf[5..13]);
+                        if has_target && !tid.iter().all(|&b| b == 0) {
+                            self.ble_uplink_target_id = Some(tid);
+                            self.ble_uplink_enabled = (flags & 0x02) != 0;
+                        } else {
+                            self.ble_uplink_target_id = None;
+                            self.ble_uplink_enabled = false;
+                        }
+                        let mid = u32::from_le_bytes([bbuf[13], bbuf[14], bbuf[15], bbuf[16]]);
+                        self.configured_mesh_id = if (flags & 0x08) != 0 && mid != 0 {
+                            Some(mid)
+                        } else {
+                            None
+                        };
+                        self.ble_bridge_allowlist = parsed;
+                        self.ble_bridge_allow_len = parsed_len;
                         if self.ble_uplink_enabled {
                             self.ble_uplink_dirty = true;
                         }
@@ -5921,24 +6029,86 @@ impl<
         self.ble_bridge_allow_len
     }
 
+    /// Number of allow-list entries created by the one-time `KBC1`/`KBC2` -> `KBC3` pinned-peer
+    /// upgrade migration that have not yet been reviewed/re-added by the owner.
+    #[must_use]
+    pub fn ble_bridge_allow_migrated_count(&self) -> usize {
+        self.ble_bridge_allowlist
+            .get(..self.ble_bridge_allow_len)
+            .map_or(0, |list| list.iter().filter(|e| e.migrated_review).count())
+    }
+
+    /// Returns `true` when `src_id` is in `ble_bridge_allowlist` with the `migrated,review` flag.
+    #[must_use]
+    pub fn is_ble_bridge_allow_migrated_review(&self, src_id: &[u8; 8]) -> bool {
+        self.ble_bridge_allowlist
+            .get(..self.ble_bridge_allow_len)
+            .is_some_and(|list| list.iter().any(|e| e.id == *src_id && e.migrated_review))
+    }
+
     /// Returns `true` ONLY when `src_id` is explicitly present in the owner `ble_bridge_allowlist`
-    /// (required for Case B hub vouching trust so merely pinning a friend for DM verification
-    /// never grants hub vouching privileges, `V-TRUST`).
+    /// (`D5`, `RFC-0006 §2.3.4`: pinning a peer in `KeyStore` for DM verification NEVER grants
+    /// BLE->LoRa RF bridging or hub vouching privileges).
     #[must_use]
     pub fn is_explicit_ble_bridge_allowed(&self, src_id: &[u8; 8]) -> bool {
         self.ble_bridge_allowlist
             .get(..self.ble_bridge_allow_len)
-            .is_some_and(|list| list.contains(src_id))
+            .is_some_and(|list| list.iter().any(|e| e.id == *src_id))
     }
 
-    /// Returns `true` when `src_id` is owner-approved for BLE->LoRa bridging (either explicitly
-    /// listed in `ble_bridge_allowlist` OR pinned in `KeyStore`).
+    /// Returns `true` ONLY when `src_id` is explicitly present in `ble_bridge_allowlist` (`D5`).
     #[must_use]
     pub fn is_ble_bridge_allowed(&self, src_id: &[u8; 8]) -> bool {
-        if self.is_explicit_ble_bridge_allowed(src_id) {
-            return true;
+        self.is_explicit_ble_bridge_allowed(src_id)
+    }
+
+    /// One-time `KBC1`/`KBC2` -> `KBC3` upgrade helper (`D5`): when upgrading a radio that already
+    /// had `ble_bridge on`, promote its currently pinned `KeyStore` peers into explicit allow-list
+    /// entries marked `migrated_review` (up to `MAX_BLE_BRIDGE_ALLOWLIST`, deterministic ascending
+    /// order) so existing setups do not silently break while new pins never imply bridging.
+    fn migrate_pinned_ble_allowlist(&mut self) {
+        let mut candidates = [[0u8; 8]; MAX_BLE_BRIDGE_ALLOWLIST];
+        let mut cand_len = 0usize;
+        for peer in self.node.keystore().pinned_iter() {
+            if peer.node_id.iter().all(|&b| b == 0)
+                || self.is_explicit_ble_bridge_allowed(&peer.node_id)
+            {
+                continue;
+            }
+            if let Some(dst) = candidates.get_mut(cand_len) {
+                *dst = peer.node_id;
+                cand_len += 1;
+            }
         }
-        self.node.keystore().get(src_id).is_some_and(|k| k.pinned)
+        if cand_len == 0 {
+            return;
+        }
+        if let Some(slice) = candidates.get_mut(..cand_len) {
+            slice.sort_unstable();
+        }
+        let mut added = 0usize;
+        let mut truncated = 0usize;
+        for aid in candidates.get(..cand_len).unwrap_or(&[]) {
+            if let Some(dst) = self.ble_bridge_allowlist.get_mut(self.ble_bridge_allow_len) {
+                *dst = BleBridgeAllowEntry {
+                    id: *aid,
+                    migrated_review: true,
+                };
+                self.ble_bridge_allow_len += 1;
+                added += 1;
+            } else {
+                truncated += 1;
+            }
+        }
+        if added > 0 || truncated > 0 {
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL BLE_BRIDGE] migrated_pinned_allowlist added={} truncated={} total={} action=review_allowlist",
+                added,
+                truncated,
+                self.ble_bridge_allow_len
+            );
+        }
     }
 
     fn ble_target_slot_for(&self, peer_id: &[u8; 8], now: u64) -> Option<usize> {
@@ -5961,34 +6131,72 @@ impl<
     }
 
     /// Add `node_id` to the owner-approved BLE->LoRa bridge allow-list (persisted in `ble_cfg.bin`).
+    /// Re-adding a `migrated_review` entry clears its review flag and persists `KBC3`.
     pub fn add_ble_bridge_allow(&mut self, node_id: [u8; 8]) -> bool {
         if self.fault_mode.is_some() || node_id.iter().all(|&b| b == 0) {
             return false;
         }
-        if self
+        let mut h = [0u8; 16];
+        encode_hex_8(&node_id, &mut h);
+        let node_str = core::str::from_utf8(&h).unwrap_or("?");
+        if let Some(pos) = self
             .ble_bridge_allowlist
             .get(..self.ble_bridge_allow_len)
-            .is_some_and(|list| list.contains(&node_id))
+            .and_then(|list| list.iter().position(|e| e.id == node_id))
         {
+            let was_migrated = self
+                .ble_bridge_allowlist
+                .get(pos)
+                .is_some_and(|e| e.migrated_review);
+            if was_migrated {
+                if let Some(entry) = self.ble_bridge_allowlist.get_mut(pos) {
+                    entry.migrated_review = false;
+                }
+                if self.storage_ok && !self.save_ble_cfg() {
+                    if let Some(entry) = self.ble_bridge_allowlist.get_mut(pos) {
+                        entry.migrated_review = true;
+                    }
+                    return false;
+                }
+                self.display_dirty = true;
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL BLE_BRIDGE] allow_grant node={} reviewed=true count={} saved={}",
+                    node_str,
+                    self.ble_bridge_allow_len,
+                    self.storage_ok
+                );
+            }
             return true;
         }
         let Some(dst) = self.ble_bridge_allowlist.get_mut(self.ble_bridge_allow_len) else {
             return false;
         };
-        *dst = node_id;
+        *dst = BleBridgeAllowEntry {
+            id: node_id,
+            migrated_review: false,
+        };
         self.ble_bridge_allow_len += 1;
         if self.storage_ok && !self.save_ble_cfg() {
             self.ble_bridge_allow_len = self.ble_bridge_allow_len.saturating_sub(1);
             if let Some(slot) = self.ble_bridge_allowlist.get_mut(self.ble_bridge_allow_len) {
-                *slot = [0u8; 8];
+                *slot = BleBridgeAllowEntry::EMPTY;
             }
             return false;
         }
         self.display_dirty = true;
+        let _ = writeln!(
+            ConsoleWriter(&mut self.console),
+            "[KESTREL BLE_BRIDGE] allow_grant node={} count={} saved={}",
+            node_str,
+            self.ble_bridge_allow_len,
+            self.storage_ok
+        );
         true
     }
 
-    /// Remove `node_id` from the owner-approved BLE->LoRa bridge allow-list (persisted in `ble_cfg.bin`).
+    /// Remove `node_id` from the owner-approved BLE->LoRa bridge allow-list (persisted in `ble_cfg.bin`)
+    /// and disconnect any matching active BLE slot immediately (`policy_revoked`).
     pub fn del_ble_bridge_allow(&mut self, node_id: [u8; 8]) -> bool {
         if self.fault_mode.is_some() {
             return false;
@@ -5996,7 +6204,7 @@ impl<
         let Some(pos) = self
             .ble_bridge_allowlist
             .get(..self.ble_bridge_allow_len)
-            .and_then(|list| list.iter().position(|x| *x == node_id))
+            .and_then(|list| list.iter().position(|e| e.id == node_id))
         else {
             return false;
         };
@@ -6007,12 +6215,12 @@ impl<
             .ble_bridge_allowlist
             .get(last)
             .copied()
-            .unwrap_or([0u8; 8]);
+            .unwrap_or(BleBridgeAllowEntry::EMPTY);
         if let Some(dst) = self.ble_bridge_allowlist.get_mut(pos) {
             *dst = last_val;
         }
         if let Some(tail) = self.ble_bridge_allowlist.get_mut(last) {
-            *tail = [0u8; 8];
+            *tail = BleBridgeAllowEntry::EMPTY;
         }
         self.ble_bridge_allow_len = last;
         if self.storage_ok && !self.save_ble_cfg() {
@@ -6021,17 +6229,32 @@ impl<
             return false;
         }
         self.display_dirty = true;
+        let mut h = [0u8; 16];
+        encode_hex_8(&node_id, &mut h);
+        let node_str = core::str::from_utf8(&h).unwrap_or("?");
+        let _ = writeln!(
+            ConsoleWriter(&mut self.console),
+            "[KESTREL BLE_BRIDGE] allow_revoke node={} count={} saved={}",
+            node_str,
+            self.ble_bridge_allow_len,
+            self.storage_ok
+        );
+        let now = self.clock.now_ms();
+        if let Some(slot) = self.piconet.verified_slot_for(&node_id, now) {
+            self.request_ble_disconnect(slot, "policy_revoked");
+        }
         true
     }
 
-    /// Clear all explicit entries from the BLE->LoRa bridge allow-list (persisted in `ble_cfg.bin`).
+    /// Clear all explicit entries from the BLE->LoRa bridge allow-list (persisted in `ble_cfg.bin`)
+    /// and disconnect any active BLE slots matching previously allow-listed peers (`policy_revoked`).
     pub fn clear_ble_bridge_allow(&mut self) -> bool {
         if self.fault_mode.is_some() {
             return false;
         }
         let prev = self.ble_bridge_allowlist;
         let prev_len = self.ble_bridge_allow_len;
-        self.ble_bridge_allowlist = [[0u8; 8]; MAX_BLE_BRIDGE_ALLOWLIST];
+        self.ble_bridge_allowlist = [BleBridgeAllowEntry::EMPTY; MAX_BLE_BRIDGE_ALLOWLIST];
         self.ble_bridge_allow_len = 0;
         if self.storage_ok && !self.save_ble_cfg() {
             self.ble_bridge_allowlist = prev;
@@ -6039,6 +6262,18 @@ impl<
             return false;
         }
         self.display_dirty = true;
+        let _ = writeln!(
+            ConsoleWriter(&mut self.console),
+            "[KESTREL BLE_BRIDGE] allow_clear prev_count={} saved={}",
+            prev_len,
+            self.storage_ok
+        );
+        let now = self.clock.now_ms();
+        for entry in prev.get(..prev_len).unwrap_or(&[]) {
+            if let Some(slot) = self.piconet.verified_slot_for(&entry.id, now) {
+                self.request_ble_disconnect(slot, "policy_revoked");
+            }
+        }
         true
     }
 
@@ -6062,9 +6297,9 @@ impl<
             return false;
         }
         let allow_len = self.ble_bridge_allow_len.min(MAX_BLE_BRIDGE_ALLOWLIST);
-        let total_len = BLE_CFG_HDR_V2 + allow_len * 8;
+        let total_len = BLE_CFG_HDR_V3 + allow_len * BLE_CFG_ENTRY_LEN_V3;
         let mut bbuf = [0u8; BLE_CFG_MAX_LEN];
-        bbuf[0..4].copy_from_slice(&BLE_CFG_MAGIC_V2);
+        bbuf[0..4].copy_from_slice(&BLE_CFG_MAGIC_V3);
         let mut flags = 0u8;
         if self.ble_lora_bridge_enabled {
             flags |= 0x01;
@@ -6084,10 +6319,27 @@ impl<
         }
         bbuf[4] = flags;
         bbuf[17] = allow_len as u8;
-        for (i, allow_id) in self.ble_bridge_allowlist.iter().enumerate().take(allow_len) {
-            let off = BLE_CFG_HDR_V2 + i * 8;
-            if let Some(dst) = bbuf.get_mut(off..off + 8) {
-                dst.copy_from_slice(allow_id);
+        for (i, entry) in self.ble_bridge_allowlist.iter().enumerate().take(allow_len) {
+            let off = BLE_CFG_HDR_V3 + i * BLE_CFG_ENTRY_LEN_V3;
+            if let Some(dst) = bbuf.get_mut(off..off + BLE_CFG_ENTRY_LEN_V3) {
+                let eflags = if entry.migrated_review {
+                    BLE_ALLOW_FLAG_MIGRATED_REVIEW
+                } else {
+                    0
+                };
+                let encoded = [
+                    BLE_ALLOW_KIND_NODE,
+                    eflags,
+                    entry.id[0],
+                    entry.id[1],
+                    entry.id[2],
+                    entry.id[3],
+                    entry.id[4],
+                    entry.id[5],
+                    entry.id[6],
+                    entry.id[7],
+                ];
+                dst.copy_from_slice(&encoded);
             }
         }
         self.storage
@@ -6096,6 +6348,8 @@ impl<
     }
 
     /// Enable or disable owner-controlled BLE->LoRa bridging (`ble_cfg.bin`, defaults OFF).
+    /// Disabling bridging immediately disconnects active BLE slots matching allow-listed peers
+    /// (`policy_revoked`).
     pub fn set_ble_lora_bridge(&mut self, enabled: bool) -> bool {
         if self.fault_mode.is_some() || (enabled && self.ble_only) {
             return false;
@@ -6116,6 +6370,16 @@ impl<
             used_ms,
             cap_ms
         );
+        if prev && !enabled {
+            let now = self.clock.now_ms();
+            let allow_snapshot = self.ble_bridge_allowlist;
+            let allow_len = self.ble_bridge_allow_len;
+            for entry in allow_snapshot.get(..allow_len).unwrap_or(&[]) {
+                if let Some(slot) = self.piconet.verified_slot_for(&entry.id, now) {
+                    self.request_ble_disconnect(slot, "policy_revoked");
+                }
+            }
+        }
         true
     }
 
@@ -7993,8 +8257,10 @@ impl<
         //          `verified_peer_radio_less(rx_slot)`, `is_explicit_ble_bridge_allowed(&verified_peer)`,
         //          `meta.vouched_src_id == Some(hdr.src_id)`, `hdr.src_id != verified_peer`,
         //          and `hop_limit + 1 == hop_start` (one BLE hop through hub, never gains reach).
-        //   4. Owner allow-list (`ble_bridge_allowlist` OR pinned in `KeyStore`) on the source
-        //      (and explicit `ble_bridge_allowlist` on the vouching hub in Case B).
+        //   4. Explicit owner allow-list (`ble_bridge_allowlist`, `D5` / `RFC-0006 §2.3.4`) on
+        //      BOTH the source (`hdr.src_id` in Case A direct & Case B behind-hub) AND the
+        //      vouching hub (`verified_peer` in Case B). Merely pinning a contact in `KeyStore`
+        //      never grants BLE->LoRa bridging rights.
         //   5. Separate LoRa radio meshes are NOT bridged here (Stage 2 policy + ACLs + per-rule
         //      loop circuit breakers); dedicated 20% bridge sub-budget (shared out of the 70% pool).
         if let Some(rx_slot) = ble_slot {
@@ -8023,7 +8289,7 @@ impl<
                     if direct_ok || hub_handheld_ok {
                         let hub_allowed =
                             !hub_handheld_ok || self.is_explicit_ble_bridge_allowed(&verified_peer);
-                        if !hub_allowed || !self.is_ble_bridge_allowed(&hdr.src_id) {
+                        if !hub_allowed || !self.is_explicit_ble_bridge_allowed(&hdr.src_id) {
                             self.ble_bridge_dropped_policy =
                                 self.ble_bridge_dropped_policy.saturating_add(1);
                             let _ = writeln!(
@@ -9289,7 +9555,7 @@ impl<
                             let (used_ms, cap_ms) = self.node.ble_bridge_budget_ms();
                             let _ = write!(
                                 reply_buf,
-                                "ok ble_bridge={} used_ms={} cap_ms={} allow={} drop_duty={} drop_pol={} verified_peers={}",
+                                "ok ble_bridge={} used_ms={} cap_ms={} allow={} migrated={} drop_duty={} drop_pol={} verified_peers={}",
                                 if self.ble_lora_bridge_enabled {
                                     "on"
                                 } else {
@@ -9298,6 +9564,7 @@ impl<
                                 used_ms,
                                 cap_ms,
                                 self.ble_bridge_allow_len,
+                                self.ble_bridge_allow_migrated_count(),
                                 self.ble_bridge_dropped_duty,
                                 self.ble_bridge_dropped_policy,
                                 self.piconet.verified_count()
@@ -9332,15 +9599,19 @@ impl<
                         if sub.is_empty() || sub == "list" {
                             let _ =
                                 write!(reply_buf, "ok allow_count={}", self.ble_bridge_allow_len);
-                            for id in self
+                            for entry in self
                                 .ble_bridge_allowlist
                                 .get(..self.ble_bridge_allow_len)
                                 .unwrap_or(&[])
                             {
                                 let mut h = [0u8; 16];
-                                encode_hex_8(id, &mut h);
+                                encode_hex_8(&entry.id, &mut h);
                                 let s = core::str::from_utf8(&h).unwrap_or("?");
-                                let _ = write!(reply_buf, " {}", s);
+                                if entry.migrated_review {
+                                    let _ = write!(reply_buf, " {}(migrated,review)", s);
+                                } else {
+                                    let _ = write!(reply_buf, " {}", s);
+                                }
                             }
                         } else if sub == "add" {
                             if let Some(pid) = parse_hex_8(rest_arg) {

@@ -456,7 +456,6 @@ fn pair_companion(r: &mut Rig, client_seed: u8) -> CompanionSession {
     sess
 }
 
-#[cfg(not(feature = "insecure-bench-group"))]
 fn reconnect_companion(r: &mut Rig, client_seed: u8) -> CompanionSession {
     r.clear_out();
     let mut hs =
@@ -7452,7 +7451,8 @@ fn pr7_vtrust_pinned_hub_cannot_vouch_and_unauth_opaque_cannot_steer() {
         &format!("pin {}", hex(hub_id.node_id()))
     )
     .starts_with("ok"));
-    assert!(gw.app.is_ble_bridge_allowed(hub_id.node_id()));
+    // D5: Pinning in KeyStore for DM verification NEVER grants BLE->LoRa bridge rights.
+    assert!(!gw.app.is_ble_bridge_allowed(hub_id.node_id()));
     assert!(!gw.app.is_explicit_ble_bridge_allowed(hub_id.node_id()));
 
     let keys = verify_synthetic_ble_peer(
@@ -10721,4 +10721,470 @@ fn u1b_u4b_byte_ring_6k_burst_and_full_minus_one_boundary() {
         rest, expected_rest,
         "U4b: wrapped CAP - 1 ring must drain in exact FIFO order without corruption"
     );
+}
+
+/// D5 (`RFC-0006 §2.3.4`): Pinning a contact in `KeyStore` MUST NOT grant BLE->LoRa bridging
+/// rights for EITHER Case A (direct radio-less peer) OR Case B (handheld behind an explicitly
+/// allow-listed hub). Explicit `ble_bridge_allow add` grants bridging; `del`, `clear`, and
+/// `ble_bridge off` revoke immediately and disconnect matching active BLE slots (`policy_revoked`).
+#[test]
+fn d5_pinned_non_allowlisted_direct_and_vouched_peers_dropped_and_revoke_disconnects() {
+    use kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN;
+
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let mut gw = rig_with("D5-GW", NodeRole::Client, RngMode::Good, store, false);
+    let mut sess = pair_companion(&mut gw, 0x51);
+    // Deliver initial beacons over LoRa before setting region (RX-ONLY so relay TX never collides
+    // with synthetic RF injection), then set region + enable ble_bridge and pin alice & handheld.
+    let (alice_id, alice_b1) = build_signed_beacon_frame([0xA1; 32], 1, 1, 3, 3, 0);
+    let (hub_id, hub_b1) = build_signed_beacon_frame([0xA2; 32], 1, 1, 3, 3, 0);
+    let (handheld_id, hh_b1) = build_signed_beacon_frame([0xA3; 32], 1, 1, 3, 3, 0);
+
+    gw.rf_rx(&alice_b1);
+    gw.run(100);
+    gw.rf_rx(&hub_b1);
+    gw.run(11_000); // clear KA-25 10 s window before 3rd new unknown beacon
+    gw.rf_rx(&hh_b1);
+    gw.run(100);
+    assert!(companion_cmd(&mut gw, &mut sess, "region us915").starts_with("ok"));
+    assert!(companion_cmd(&mut gw, &mut sess, "ble_bridge on").starts_with("ok"));
+    assert!(companion_cmd(
+        &mut gw,
+        &mut sess,
+        &format!("pin {}", hex(alice_id.node_id()))
+    )
+    .starts_with("ok"));
+    assert!(companion_cmd(
+        &mut gw,
+        &mut sess,
+        &format!("pin {}", hex(handheld_id.node_id()))
+    )
+    .starts_with("ok"));
+    assert!(companion_cmd(
+        &mut gw,
+        &mut sess,
+        &format!("ble_bridge_allow add {}", hex(hub_id.node_id()))
+    )
+    .starts_with("ok"));
+
+    assert!(!gw.app.is_ble_bridge_allowed(alice_id.node_id()));
+    assert!(!gw.app.is_explicit_ble_bridge_allowed(alice_id.node_id()));
+    assert!(!gw.app.is_ble_bridge_allowed(handheld_id.node_id()));
+    assert!(gw.app.is_explicit_ble_bridge_allowed(hub_id.node_id()));
+
+    // Verify both `alice` (slot 0) and `hub` (slot 1) over KSLA v2 as radio-less BLE peers.
+    let alice_keys = verify_synthetic_ble_peer(
+        &mut gw,
+        0,
+        &alice_id,
+        [0x51; 32],
+        [0x52; 16],
+        true,
+        0x00BB_0001,
+    );
+    let hub_keys = verify_synthetic_ble_peer(
+        &mut gw,
+        1,
+        &hub_id,
+        [0x61; 32],
+        [0x62; 16],
+        true,
+        0x00BB_0001,
+    );
+    let mut drain = [0u8; BLE_AUTH_MAX_FRAME_LEN];
+    while gw.app.pop_ble_tx_frame_routed(&mut drain).is_some() {}
+    gw.take_tx();
+    gw.clear_out();
+
+    let mut alice_seq = 0u32;
+    let mut hub_seq = 0u32;
+
+    // Case A: Pinned, radio-less, non-allowlisted `alice` sends 0-hop beacon -> MUST be dropped!
+    let (_, alice_b2) = build_signed_beacon_frame([0xA1; 32], 1, 2, 3, 3, 0);
+    let env_a = seal_kslf(
+        &alice_keys,
+        &mut alice_seq,
+        true,
+        0x00BB_0001,
+        None,
+        &alice_b2,
+    );
+    gw.app.on_ble_rx_frame(0, &env_a, -45);
+    gw.run(6_000);
+    let logs_a = gw.out();
+    gw.clear_out();
+    assert!(
+        logs_a.contains("[KESTREL BLE_BRIDGE] drop=not_allowlisted"),
+        "pinned-only Case A peer must log drop=not_allowlisted, got:\n{logs_a}"
+    );
+    assert!(
+        gw.take_tx()
+            .iter()
+            .all(|f| f.get(8..16) != Some(alice_id.node_id().as_slice())),
+        "pinned-only Case A peer must NOT bridge onto LoRa"
+    );
+
+    // Case B: Explicitly allow-listed `hub` vouches for pinned-only `handheld` -> MUST be dropped!
+    let (_, hh_b2) = build_signed_beacon_frame([0xA3; 32], 1, 2, 3, 2, 0);
+    let env_b = seal_kslf(
+        &hub_keys,
+        &mut hub_seq,
+        true,
+        0x00BB_0001,
+        Some(*handheld_id.node_id()),
+        &hh_b2,
+    );
+    gw.app.on_ble_rx_frame(1, &env_b, -45);
+    gw.run(6_000);
+    let logs_b = gw.out();
+    gw.clear_out();
+    assert!(
+        logs_b.contains("[KESTREL BLE_BRIDGE] drop=not_allowlisted"),
+        "pinned-only Case B handheld must log drop=not_allowlisted, got:\n{logs_b}"
+    );
+    assert!(
+        gw.take_tx()
+            .iter()
+            .all(|f| f.get(8..16) != Some(handheld_id.node_id().as_slice())),
+        "pinned-only Case B handheld must NOT bridge onto LoRa"
+    );
+
+    // Explicit allow-list grant for `alice` -> MUST log allow_grant and bridge next beacon onto LoRa!
+    gw.clear_out();
+    let add_rep = companion_cmd(
+        &mut gw,
+        &mut sess,
+        &format!("ble_bridge_allow add {}", hex(alice_id.node_id())),
+    );
+    assert!(
+        add_rep.starts_with("ok ble_bridge_allow_added="),
+        "got: {add_rep}"
+    );
+    let grant_logs = gw.out();
+    gw.clear_out();
+    assert!(
+        grant_logs.contains("[KESTREL BLE_BRIDGE] allow_grant node="),
+        "allow_grant log missing:\n{grant_logs}"
+    );
+    assert!(gw.app.is_explicit_ble_bridge_allowed(alice_id.node_id()));
+
+    let (_, alice_b3) = build_signed_beacon_frame([0xA1; 32], 1, 3, 3, 3, 0);
+    let env_a3 = seal_kslf(
+        &alice_keys,
+        &mut alice_seq,
+        true,
+        0x00BB_0001,
+        None,
+        &alice_b3,
+    );
+    gw.app.on_ble_rx_frame(0, &env_a3, -45);
+    gw.run(6_000);
+    assert!(
+        gw.take_tx()
+            .iter()
+            .any(|f| f.get(8..16) == Some(alice_id.node_id().as_slice())),
+        "explicitly allow-listed Case A peer MUST bridge onto LoRa"
+    );
+
+    // Revoking `alice` via `ble_bridge_allow del` -> logs allow_revoke AND disconnects slot 0!
+    gw.clear_out();
+    let del_rep = companion_cmd(
+        &mut gw,
+        &mut sess,
+        &format!("ble_bridge_allow del {}", hex(alice_id.node_id())),
+    );
+    assert!(
+        del_rep.starts_with("ok ble_bridge_allow_removed="),
+        "got: {del_rep}"
+    );
+    let revoke_logs = gw.out();
+    gw.clear_out();
+    assert!(
+        revoke_logs.contains("[KESTREL BLE_BRIDGE] allow_revoke node=")
+            && revoke_logs.contains("reason=policy_revoked"),
+        "expected allow_revoke + policy_revoked logs:\n{revoke_logs}"
+    );
+    assert_eq!(gw.app.take_ble_disconnect_request(), Some(0));
+    assert_eq!(gw.app.take_ble_disconnect_request(), None);
+    gw.app.set_ble_peer_disconnected(0);
+
+    // Disabling bridging via `ble_bridge off` -> disconnects active allow-listed `hub` (slot 1)!
+    gw.clear_out();
+    let off_rep = companion_cmd(&mut gw, &mut sess, "ble_bridge off");
+    assert!(off_rep.starts_with("ok ble_bridge=off"), "got: {off_rep}");
+    assert_eq!(gw.app.take_ble_disconnect_request(), Some(1));
+    gw.app.set_ble_peer_disconnected(1);
+
+    // Re-connect `hub` on slot 1, re-enable bridge, then `ble_bridge_allow clear` -> disconnects slot 1!
+    assert!(companion_cmd(&mut gw, &mut sess, "ble_bridge on").starts_with("ok"));
+    let _ = verify_synthetic_ble_peer(
+        &mut gw,
+        1,
+        &hub_id,
+        [0x63; 32],
+        [0x64; 16],
+        true,
+        0x00BB_0001,
+    );
+    gw.clear_out();
+    let clr_rep = companion_cmd(&mut gw, &mut sess, "ble_bridge_allow clear");
+    assert!(
+        clr_rep.starts_with("ok ble_bridge_allow_cleared"),
+        "got: {clr_rep}"
+    );
+    let clr_logs = gw.out();
+    gw.clear_out();
+    assert!(
+        clr_logs.contains("[KESTREL BLE_BRIDGE] allow_clear prev_count=1")
+            && clr_logs.contains("reason=policy_revoked"),
+        "expected allow_clear + policy_revoked logs:\n{clr_logs}"
+    );
+    assert_eq!(gw.app.take_ble_disconnect_request(), Some(1));
+}
+
+/// D5 (`KBC2` -> `KBC3` one-time migration & fail-closed corrupt `KBC3`):
+/// 1. Upgrading a legacy `KBC2` record with `ble_bridge on` migrates currently pinned `KeyStore`
+///    peers once into explicit `KBC3` entries marked `(migrated,review)`, never migrates unpinned
+///    observed peers, persists `KBC3`, and never grants bridge rights to peers pinned AFTER upgrade.
+/// 2. Re-adding a migrated entry clears its `migrated_review` flag and persists across reboot.
+/// 3. Upgrading a legacy `KBC2` record with `ble_bridge off` does NOT migrate pinned peers (even
+///    if bridging is later enabled).
+/// 4. Corrupt `KBC3` records (unknown kind, reserved flags, zero ID, duplicate ID) fail closed OFF.
+#[test]
+fn d5_kbc2_to_kbc3_upgrade_migration_once_and_corrupt_kbc3_fail_closed() {
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let mut seed_rig = rig_with(
+        "D5-MIG",
+        NodeRole::Client,
+        RngMode::Good,
+        store.clone(),
+        false,
+    );
+    let mut sess = pair_companion(&mut seed_rig, 0x55);
+
+    let (e1_id, _) = build_signed_beacon_frame([0xB1; 32], 1, 1, 3, 3, 0);
+    let (p1_id, p1_b) = build_signed_beacon_frame([0xB2; 32], 1, 1, 3, 3, 0);
+    let (p2_id, p2_b) = build_signed_beacon_frame([0xB3; 32], 1, 1, 3, 3, 0);
+    let (obs_id, obs_b) = build_signed_beacon_frame([0xB4; 32], 1, 1, 3, 3, 0);
+    let (p3_id, p3_b) = build_signed_beacon_frame([0xB5; 32], 1, 1, 3, 3, 0);
+
+    // Learn P1, P2, OBS and pin P1 + P2 (leaving OBS observed & unpinned). `pin` persists `peers.bin`.
+    seed_rig.rf_rx(&p1_b);
+    seed_rig.run(100);
+    seed_rig.rf_rx(&p2_b);
+    seed_rig.run(11_000); // clear KA-25 window so OBS is genuinely admitted as observed
+    seed_rig.rf_rx(&obs_b);
+    seed_rig.run(100);
+    assert!(companion_cmd(
+        &mut seed_rig,
+        &mut sess,
+        &format!("pin {}", hex(p1_id.node_id()))
+    )
+    .starts_with("ok"));
+    assert!(companion_cmd(
+        &mut seed_rig,
+        &mut sess,
+        &format!("pin {}", hex(p2_id.node_id()))
+    )
+    .starts_with("ok"));
+    drop(seed_rig);
+
+    // Inject a legacy KBC2 record with `ble_bridge on` (flags = 0x01) and 1 explicit entry E1.
+    let mut kbc2 = Vec::with_capacity(18 + 8);
+    kbc2.extend_from_slice(b"KBC2");
+    kbc2.push(0x01); // ble_bridge = on
+    kbc2.extend_from_slice(&[0u8; 8]); // target_id
+    kbc2.extend_from_slice(&0u32.to_le_bytes()); // mesh_id
+    kbc2.push(1); // allow_len = 1
+    kbc2.extend_from_slice(e1_id.node_id());
+    store
+        .borrow_mut()
+        .map
+        .insert("ble_cfg.bin".to_string(), kbc2);
+
+    // Boot upgraded firmware -> MUST migrate P1 & P2 once, mark them migrated_review, upgrade to KBC3!
+    let mut up = rig_with(
+        "D5-MIG",
+        NodeRole::Client,
+        RngMode::Good,
+        store.clone(),
+        false,
+    );
+    let boot_logs = up.out();
+    up.clear_out();
+    assert!(
+        boot_logs.contains(
+            "[KESTREL BLE_BRIDGE] migrated_pinned_allowlist added=2 truncated=0 total=3 action=review_allowlist"
+        ),
+        "expected migration log, got:\n{boot_logs}"
+    );
+    assert!(up.app.ble_lora_bridge_enabled());
+    assert_eq!(up.app.ble_bridge_allowlist_len(), 3);
+    assert_eq!(up.app.ble_bridge_allow_migrated_count(), 2);
+    assert!(up.app.is_explicit_ble_bridge_allowed(e1_id.node_id()));
+    assert!(!up.app.is_ble_bridge_allow_migrated_review(e1_id.node_id()));
+    assert!(up.app.is_explicit_ble_bridge_allowed(p1_id.node_id()));
+    assert!(up.app.is_ble_bridge_allow_migrated_review(p1_id.node_id()));
+    assert!(up.app.is_explicit_ble_bridge_allowed(p2_id.node_id()));
+    assert!(up.app.is_ble_bridge_allow_migrated_review(p2_id.node_id()));
+    assert!(!up.app.is_ble_bridge_allowed(obs_id.node_id()));
+
+    // Verify storage was rewritten in-place to KBC3 (18 + 3 * 10 = 48 B).
+    {
+        let st = store.borrow();
+        let raw = st.map.get("ble_cfg.bin").expect("ble_cfg.bin present");
+        assert_eq!(&raw[0..4], b"KBC3");
+        assert_eq!(raw.len(), 18 + 3 * 10);
+    }
+
+    // Companion status & allow list surface the migrated entries clearly.
+    let mut sess2 = reconnect_companion(&mut up, 0x55);
+    let br_s = companion_cmd(&mut up, &mut sess2, "ble_bridge status");
+    assert!(
+        br_s.contains("allow=3") && br_s.contains("migrated=2"),
+        "got: {br_s}"
+    );
+    let list_s = companion_cmd(&mut up, &mut sess2, "ble_bridge_allow list");
+    assert!(
+        list_s.contains(&format!("{}(migrated,review)", hex(p1_id.node_id())))
+            && list_s.contains(&format!("{}(migrated,review)", hex(p2_id.node_id())))
+            && !list_s.contains(&format!("{}(migrated,review)", hex(e1_id.node_id()))),
+        "got: {list_s}"
+    );
+
+    // Reviewing P1 via explicit `ble_bridge_allow add` clears its migrated_review flag.
+    assert!(companion_cmd(
+        &mut up,
+        &mut sess2,
+        &format!("ble_bridge_allow add {}", hex(p1_id.node_id()))
+    )
+    .starts_with("ok"));
+    assert!(!up.app.is_ble_bridge_allow_migrated_review(p1_id.node_id()));
+    assert_eq!(up.app.ble_bridge_allow_migrated_count(), 1);
+
+    // Pin a NEW peer P3 AFTER upgrade and reboot -> P3 MUST NOT be auto-migrated!
+    up.rf_rx(&p3_b);
+    up.run(100);
+    assert!(companion_cmd(
+        &mut up,
+        &mut sess2,
+        &format!("pin {}", hex(p3_id.node_id()))
+    )
+    .starts_with("ok"));
+    drop(up);
+
+    let up2 = rig_with(
+        "D5-MIG",
+        NodeRole::Client,
+        RngMode::Good,
+        store.clone(),
+        false,
+    );
+    let boot2_logs = up2.out();
+    up2.clear_out();
+    assert!(
+        !boot2_logs.contains("migrated_pinned_allowlist"),
+        "KBC3 reboot must NOT re-run pinned migration:\n{boot2_logs}"
+    );
+    assert!(!up2.app.is_ble_bridge_allowed(p3_id.node_id()));
+    assert!(!up2.app.is_ble_bridge_allow_migrated_review(p1_id.node_id()));
+    assert!(up2.app.is_ble_bridge_allow_migrated_review(p2_id.node_id()));
+    assert_eq!(up2.app.ble_bridge_allow_migrated_count(), 1);
+    drop(up2);
+
+    // Test 2: Legacy KBC2 with `ble_bridge off` MUST NOT migrate pinned peers (even if enabled later).
+    let mut kbc2_off = Vec::with_capacity(18);
+    kbc2_off.extend_from_slice(b"KBC2");
+    kbc2_off.push(0x00); // ble_bridge = off
+    kbc2_off.extend_from_slice(&[0u8; 8]);
+    kbc2_off.extend_from_slice(&0u32.to_le_bytes());
+    kbc2_off.push(0);
+    store
+        .borrow_mut()
+        .map
+        .insert("ble_cfg.bin".to_string(), kbc2_off);
+    let off_rig = rig_with(
+        "D5-MIG",
+        NodeRole::Client,
+        RngMode::Good,
+        store.clone(),
+        false,
+    );
+    assert!(!off_rig.app.ble_lora_bridge_enabled());
+    assert_eq!(off_rig.app.ble_bridge_allowlist_len(), 0);
+    assert_eq!(
+        &store.borrow().map.get("ble_cfg.bin").unwrap()[0..4],
+        b"KBC3"
+    );
+    drop(off_rig);
+
+    // Test 2b: Legacy KBC1 with `ble_bridge on` ALSO migrates pinned peers once into KBC3.
+    let mut kbc1_on = Vec::with_capacity(16);
+    kbc1_on.extend_from_slice(b"KBC1");
+    kbc1_on.push(0x01); // ble_bridge = on
+    kbc1_on.extend_from_slice(&[0u8; 8]);
+    kbc1_on.extend_from_slice(&[0u8; 3]); // V1 reserved tail to 16 B
+    store
+        .borrow_mut()
+        .map
+        .insert("ble_cfg.bin".to_string(), kbc1_on);
+    let kbc1_rig = rig_with(
+        "D5-MIG",
+        NodeRole::Client,
+        RngMode::Good,
+        store.clone(),
+        false,
+    );
+    assert!(kbc1_rig.app.ble_lora_bridge_enabled());
+    assert!(kbc1_rig.app.is_explicit_ble_bridge_allowed(p1_id.node_id()));
+    assert!(kbc1_rig
+        .app
+        .is_ble_bridge_allow_migrated_review(p1_id.node_id()));
+    assert_eq!(
+        &store.borrow().map.get("ble_cfg.bin").unwrap()[0..4],
+        b"KBC3"
+    );
+    drop(kbc1_rig);
+
+    // Test 3: Corrupt KBC3 variants MUST fail closed OFF with empty allow-list.
+    let make_kbc3 = |entries: &[(u8, u8, [u8; 8])]| {
+        let mut buf = Vec::with_capacity(18 + entries.len() * 10);
+        buf.extend_from_slice(b"KBC3");
+        buf.push(0x01); // ble_bridge = on
+        buf.extend_from_slice(&[0u8; 8]);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.push(entries.len() as u8);
+        for &(kind, flags, id) in entries {
+            buf.push(kind);
+            buf.push(flags);
+            buf.extend_from_slice(&id);
+        }
+        buf
+    };
+    let bad_records = [
+        make_kbc3(&[(99, 0x00, *e1_id.node_id())]), // unknown kind
+        make_kbc3(&[(1, 0x02, *e1_id.node_id())]),  // reserved flag bit
+        make_kbc3(&[(1, 0x00, [0u8; 8])]),          // all-zero node_id
+        make_kbc3(&[(1, 0x00, *e1_id.node_id()), (1, 0x00, *e1_id.node_id())]), // duplicate id
+    ];
+    for bad in bad_records {
+        store
+            .borrow_mut()
+            .map
+            .insert("ble_cfg.bin".to_string(), bad);
+        let corrupt_rig = rig_with(
+            "D5-MIG",
+            NodeRole::Client,
+            RngMode::Good,
+            store.clone(),
+            false,
+        );
+        let logs = corrupt_rig.out();
+        assert!(
+            logs.contains("[KESTREL WARN] ble_cfg_corrupt mode=fail_closed_off"),
+            "corrupt KBC3 must warn fail_closed_off:\n{logs}"
+        );
+        assert!(!corrupt_rig.app.ble_lora_bridge_enabled());
+        assert_eq!(corrupt_rig.app.ble_bridge_allowlist_len(), 0);
+    }
 }
