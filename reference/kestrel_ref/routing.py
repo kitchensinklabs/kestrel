@@ -388,14 +388,13 @@ class NeighborTable:
         if can_graduate:
             if entry.hop0_count == 0:
                 entry.first_seen_s = now_s
-            entry.hop0_count = min(0xFF, entry.hop0_count + 1)
-            if (
-                not entry.established
-                and entry.hop0_count >= 2
-                and (now_s - entry.first_seen_s) >= NEIGHBOR_GRADUATION_MIN_GAP_S
-            ):
-                entry.established = True
-                return NeighborOutcome.GRADUATED
+                entry.hop0_count = 1
+            elif (now_s - entry.first_seen_s) >= NEIGHBOR_GRADUATION_MIN_GAP_S:
+                entry.hop0_count = min(0xFF, entry.hop0_count + 1)
+                entry.first_seen_s = now_s
+                if not entry.established and entry.hop0_count >= 2:
+                    entry.established = True
+                    return NeighborOutcome.GRADUATED
         return NeighborOutcome.REFRESHED
 
     def admit_new(

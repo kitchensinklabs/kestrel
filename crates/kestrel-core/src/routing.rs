@@ -1175,6 +1175,16 @@ pub struct NeighborEvictStats {
     pub probationary_churn: u32,
 }
 
+/// Single-use capability token returned by [`NeighborTable::take_awaiting_lora_confirm`],
+/// statically guaranteeing [`NeighborTable::apply_lora_confirm`] cannot be invoked unless the
+/// one-shot `awaiting_lora_confirm` flag was already atomically consumed (`ADM-3`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct LoraConfirmToken {
+    node_id: [u8; 8],
+    epoch: u16,
+    seq: u32,
+}
+
 const NBR_FLAG_USED: u8 = 1 << 0;
 const NBR_FLAG_ESTABLISHED: u8 = 1 << 1;
 // Bit 2 reserved (protection is always evaluated via live KeyStore/session/group predicates, TEF-01).
@@ -1520,7 +1530,12 @@ impl<const CAP: usize> NeighborTable<CAP> {
     /// Atomically consume the one-shot BLE-first `awaiting_lora_confirm` flag for `(node_id, epoch,
     /// seq)` BEFORE Ed25519 verification (`ADM-3`). Forged copies with a matching cleartext header
     /// therefore consume the flag on the first attempt and cannot buy repeated verifications.
-    pub fn take_awaiting_lora_confirm(&mut self, node_id: &[u8; 8], epoch: u16, seq: u32) -> bool {
+    pub fn take_awaiting_lora_confirm(
+        &mut self,
+        node_id: &[u8; 8],
+        epoch: u16,
+        seq: u32,
+    ) -> Option<LoraConfirmToken> {
         for slot in &mut self.entries {
             if slot.is_used() && slot.node_id == *node_id {
                 if slot.is_awaiting_lora_confirm()
@@ -1528,12 +1543,16 @@ impl<const CAP: usize> NeighborTable<CAP> {
                     && slot.last_seq == seq
                 {
                     slot.set_awaiting_lora_confirm(false);
-                    return true;
+                    return Some(LoraConfirmToken {
+                        node_id: *node_id,
+                        epoch,
+                        seq,
+                    });
                 }
-                return false;
+                return None;
             }
         }
-        false
+        None
     }
 
     /// Record a strictly newer BLE-first watermark on an existing neighbor entry so a single
@@ -1554,20 +1573,15 @@ impl<const CAP: usize> NeighborTable<CAP> {
         false
     }
 
-    /// Apply verified LoRa freshness after [`Self::take_awaiting_lora_confirm`] succeeded and
-    /// Ed25519 verification passed (`A2` / `ADM-3`). Does NOT count as a new sighting or advance
-    /// graduation.
-    pub fn apply_lora_confirm(
-        &mut self,
-        node_id: [u8; 8],
-        epoch: u16,
-        seq: u32,
-        now_ms: u64,
-    ) -> bool {
+    /// Apply verified LoRa freshness using the single-use [`LoraConfirmToken`] returned by
+    /// [`Self::take_awaiting_lora_confirm`] after Ed25519 verification passed (`A2` / `ADM-3`).
+    /// Does NOT count as a new sighting or advance graduation.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn apply_lora_confirm(&mut self, token: LoraConfirmToken, now_ms: u64) -> bool {
         let cur_sec = ms_to_s(now_ms);
         for slot in &mut self.entries {
-            if slot.is_used() && slot.node_id == node_id {
-                if slot.last_epoch == epoch && slot.last_seq == seq {
+            if slot.is_used() && slot.node_id == token.node_id {
+                if slot.last_epoch == token.epoch && slot.last_seq == token.seq {
                     slot.last_lora_s = cur_sec;
                     slot.set_awaiting_lora_confirm(false);
                     return true;
@@ -1585,8 +1599,9 @@ impl<const CAP: usize> NeighborTable<CAP> {
     /// - updates `last_lora_s`, watermark, and optional explicit probe `role_hint`
     ///   (beacons pass `None` so `Leaf` / `Relay` roles are never overwritten, `E4`);
     /// - when `can_graduate` is `true` (beacons only; `LINK_CONTROL` probes pass `false` per `A5`
-    ///   / `T-17`), increments `hop0_count` and graduates probationary entries once `hop0_count >= 2`
-    ///   and `now_s - first_seen_s >= NEIGHBOR_GRADUATION_MIN_GAP_S` (`E1`).
+    ///   / `T-17`), applies Draft 3.3 `A3` / `E1` spacing: increments `hop0_count` (and advances
+    ///   the `first_seen_s` counted-sighting anchor) ONLY when at least `NEIGHBOR_GRADUATION_MIN_GAP_S`
+    ///   (`570 s`) has elapsed since the previous counted sighting, graduating once `hop0_count >= 2`.
     pub fn refresh_existing(
         &mut self,
         node_id: [u8; 8],
@@ -1611,17 +1626,21 @@ impl<const CAP: usize> NeighborTable<CAP> {
                 }
                 if can_graduate {
                     if slot.hop0_count == 0 {
-                        // First real beacon sighting for an entry originally created by a probe.
+                        // First real beacon sighting for an entry originally created by a probe (`R5`).
                         slot.first_seen_s = cur_sec;
-                    }
-                    slot.hop0_count = slot.hop0_count.saturating_add(1);
-                    if !slot.is_established()
-                        && slot.hop0_count >= 2
-                        && cur_sec.saturating_sub(slot.first_seen_s)
-                            >= NEIGHBOR_GRADUATION_MIN_GAP_S
+                        slot.hop0_count = 1;
+                    } else if cur_sec.saturating_sub(slot.first_seen_s)
+                        >= NEIGHBOR_GRADUATION_MIN_GAP_S
                     {
-                        slot.set_established(true);
-                        return Some(NeighborOutcome::Graduated);
+                        // Draft 3.3 A3 (`R2`): count a sighting for graduation and tenure ONLY when
+                        // >= 570 s have elapsed since the previous counted sighting so rapid
+                        // beaconing cannot buy inflated tenure with airtime.
+                        slot.hop0_count = slot.hop0_count.saturating_add(1);
+                        slot.first_seen_s = cur_sec;
+                        if !slot.is_established() && slot.hop0_count >= 2 {
+                            slot.set_established(true);
+                            return Some(NeighborOutcome::Graduated);
+                        }
                     }
                 }
                 return Some(NeighborOutcome::Refreshed);
@@ -3214,5 +3233,113 @@ mod tests {
             (7..=25).contains(&honest_survivors),
             "M09: ground identities must not dominate unknown per-boot key (honest_survivors={honest_survivors}/32)"
         );
+    }
+
+    /// R2 (Draft 3.3 A3 tenure spacing rule) + R4 (`mark_awaiting_lora_confirm` strict `>`):
+    /// 1. 300 rapid beacons from a single identity accrue `hop0_count <= 1 + floor(elapsed / 570 s)`
+    ///    and its tombstone CANNOT displace long-lived honest watermarks in `WatermarkStore`.
+    /// 2. `mark_awaiting_lora_confirm` rejects equal `(epoch, seq)` (`>` vs `>=` mutant killer).
+    #[test]
+    fn r2_rapid_beacon_tenure_spacing_and_r4_mark_awaiting_strict_gt() {
+        let id = |n: u8| [n, 0xD2, 0, 0, 0, 0, 0, n];
+        let mut tbl = NeighborTable::<3>::new(NEIGHBOR_FRESH_MS);
+        let mut wm = WatermarkStore::<2>::new();
+
+        // Fill WatermarkStore<2> with 2 long-lived honest tombstones (`50 min` tenure = 5 spaced beacons).
+        wm.record_departure(id(1), 1, 5, 50);
+        wm.record_departure(id(2), 1, 5, 50);
+
+        // Rapid attacker `id(9)`: admits at t = 10 s, graduates at t = 610 s (hop0_count = 2),
+        // then sends 300 rapid beacons 1 s apart (t = 611 s .. 910 s -> only 300 s < 570 s elapsed!).
+        let (out_a, _) = tbl.admit_new_with_protected(
+            id(9),
+            1,
+            1,
+            NeighborRole::Unknown,
+            false,
+            true,
+            10_000,
+            &mut wm,
+            |_| false,
+        );
+        assert_eq!(out_a, NeighborOutcome::AdmittedProbationary);
+        assert_eq!(
+            tbl.refresh_existing(id(9), 1, 2, None, true, 610_000),
+            Some(NeighborOutcome::Graduated)
+        );
+        for seq in 3..=302u32 {
+            let now_ms = 610_000 + u64::from(seq - 2) * 1_000;
+            assert_eq!(
+                tbl.refresh_existing(id(9), 1, seq, None, true, now_ms),
+                Some(NeighborOutcome::Refreshed)
+            );
+        }
+        // Check `hop0_count` directly: must still be 2 (`<= 1 + floor(900 / 570)`), tenure = 20 min!
+        let attacker_entry = tbl
+            .entries
+            .iter()
+            .find(|e| e.is_used() && e.node_id == id(9))
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(
+            attacker_entry.hop0_count, 2,
+            "R2: 300 rapid beacons within <570s must NOT increment hop0_count"
+        );
+        assert_eq!(attacker_entry.tenure_min(), 20);
+
+        // Now let attacker expire (> 45 min after 910 s -> t = 3_700 s) and be evicted into `wm`:
+        // because attacker's tenure is 20 min (< 50 min of honest `id(1)` and `id(2)`), A3-4 MUST
+        // drop attacker's tombstone and preserve BOTH honest tombstones!
+        let _ = tbl.admit_new_with_protected(
+            id(10),
+            1,
+            1,
+            NeighborRole::Unknown,
+            false,
+            true,
+            3_700_000,
+            &mut wm,
+            |_| false,
+        );
+        let _ = tbl.admit_new_with_protected(
+            id(11),
+            1,
+            1,
+            NeighborRole::Unknown,
+            false,
+            true,
+            3_701_000,
+            &mut wm,
+            |_| false,
+        );
+        let _ = tbl.admit_new_with_protected(
+            id(12),
+            1,
+            1,
+            NeighborRole::Unknown,
+            false,
+            true,
+            3_702_000,
+            &mut wm,
+            |_| false,
+        );
+        assert!(
+            wm.contains(&id(1)) && wm.contains(&id(2)) && !wm.contains(&id(9)),
+            "R2: rapid-beacon attacker tombstone (20m) must NOT displace 50m honest tombstones"
+        );
+
+        // R4 (`mark_awaiting_lora_confirm` strict `>` vs `>=` mutant killer):
+        // `id(10)` currently has watermark `(epoch=1, seq=1)` -> equal `(1, 1)` MUST return `false`
+        // and MUST NOT arm `take_awaiting_lora_confirm`!
+        assert!(
+            !tbl.mark_awaiting_lora_confirm(id(10), 1, 1),
+            "R4: mark_awaiting_lora_confirm must reject equal (epoch, seq)"
+        );
+        assert!(tbl.take_awaiting_lora_confirm(&id(10), 1, 1).is_none());
+        // Strictly newer `(1, 2)` arms once and yields a single-use token.
+        assert!(tbl.mark_awaiting_lora_confirm(id(10), 1, 2));
+        let tok = tbl.take_awaiting_lora_confirm(&id(10), 1, 2);
+        assert!(tok.is_some());
+        assert!(tbl.take_awaiting_lora_confirm(&id(10), 1, 2).is_none());
+        assert!(tbl.apply_lora_confirm(tok.unwrap_or_else(|| unreachable!()), 3_705_000));
     }
 }

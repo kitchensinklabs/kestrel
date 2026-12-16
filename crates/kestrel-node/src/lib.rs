@@ -3416,38 +3416,40 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                     // Draft 3.2 A2 / ADM-3: BLE-first sibling LoRa confirmation path. Consume the
                     // one-shot `awaiting_lora_confirm` flag BEFORE `verify_beacon` so forged copies
                     // with matching headers cannot buy unlimited Ed25519 verifications.
-                    if consumes_rf_duty_cycle
-                        && is_hop0
-                        && self.neighbors.take_awaiting_lora_confirm(
+                    if consumes_rf_duty_cycle && is_hop0 {
+                        if let Some(confirm_tok) = self.neighbors.take_awaiting_lora_confirm(
                             &hdr.src_id,
                             hdr.epoch,
                             hdr.seq,
-                        )
-                    {
-                        #[cfg(test)]
-                        {
-                            self.beacon_verify_calls = self.beacon_verify_calls.saturating_add(1);
-                        }
-                        if let Ok(beacon) = verify_beacon(raw) {
-                            let id_conflict = matches!(
-                                self.keystore.check_beacon_identity(&beacon),
-                                Err(KeyStoreError::KeyConflict
-                                    | KeyStoreError::DuplicatePublicKey
-                                    | KeyStoreError::NodeIdMismatch
-                                    | KeyStoreError::WeakX25519Key)
-                            );
-                            if !id_conflict
-                                && self
-                                    .neighbors
-                                    .apply_lora_confirm(hdr.src_id, hdr.epoch, hdr.seq, now_ms)
+                        ) {
+                            #[cfg(test)]
                             {
-                                neighbor_outcome = NeighborOutcome::ConfirmedLora;
+                                self.beacon_verify_calls =
+                                    self.beacon_verify_calls.saturating_add(1);
                             }
-                            RxEvent::Dropped(DropReason::Replay)
+                            if let Ok(beacon) = verify_beacon(raw) {
+                                let id_conflict = matches!(
+                                    self.keystore.check_beacon_identity(&beacon),
+                                    Err(KeyStoreError::KeyConflict
+                                        | KeyStoreError::DuplicatePublicKey
+                                        | KeyStoreError::NodeIdMismatch
+                                        | KeyStoreError::WeakX25519Key)
+                                );
+                                if !id_conflict
+                                    && self.neighbors.apply_lora_confirm(confirm_tok, now_ms)
+                                {
+                                    neighbor_outcome = NeighborOutcome::ConfirmedLora;
+                                }
+                                RxEvent::Dropped(DropReason::Replay)
+                            } else {
+                                self.security_counters.auth_failures =
+                                    self.security_counters.auth_failures.saturating_add(1);
+                                RxEvent::Dropped(DropReason::AuthFailed)
+                            }
                         } else {
-                            self.security_counters.auth_failures =
-                                self.security_counters.auth_failures.saturating_add(1);
-                            RxEvent::Dropped(DropReason::AuthFailed)
+                            self.security_counters.replay_drops =
+                                self.security_counters.replay_drops.saturating_add(1);
+                            RxEvent::Dropped(DropReason::Replay)
                         }
                     } else {
                         self.security_counters.replay_drops =
@@ -3517,10 +3519,16 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                         self.security_counters.replay_drops.saturating_add(1);
                                     RxEvent::Dropped(DropReason::Replay)
                                 } else {
-                                    // Draft 3.2 A4: live established hop-0 LoRa neighbor refresh
-                                    // runs BEFORE and INDEPENDENT OF KA-25, KeyStore capacity, and
-                                    // replay-table capacity, guarded by its own per-entry watermark.
-                                    if is_hop0 && consumes_rf_duty_cycle && is_live_neighbor {
+                                    // Draft 3.3 A4 (`R1`): ANY resident hop-0 LoRa neighbor entry
+                                    // (probationary, established, or lapsed) with a strictly newer
+                                    // per-entry watermark refreshes the NeighborTable BEFORE and
+                                    // INDEPENDENT OF KA-25, KeyStore capacity, and replay-table
+                                    // capacity, with zero KA-25 charge.
+                                    // Note: `is_live_neighbor` was computed BEFORE this refresh so
+                                    // KA-25 exemption for KeyStore re-entry and the new-beacon
+                                    // relay cap remains strictly limited to live established
+                                    // (`< 45 min`) entries (`ADM-2`).
+                                    if is_hop0 && consumes_rf_duty_cycle && is_in_table {
                                         if let Some(outcome) = self.neighbors.refresh_existing(
                                             hdr.src_id, hdr.epoch, hdr.seq, None, true, now_ms,
                                         ) {
@@ -3564,54 +3572,41 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                 self.new_peers_in_window.saturating_add(1);
                                         }
 
-                                        // Draft 3.2 A1/A3/E2: hop-0 LoRa admission (or graduation /
-                                        // lapsed re-refresh) for non-live-established peers AFTER
-                                        // passing identity verdicts and KA-25.
-                                        if is_hop0 && consumes_rf_duty_cycle && !is_live_neighbor {
-                                            if is_in_table {
-                                                if let Some(outcome) =
-                                                    self.neighbors.refresh_existing(
-                                                        hdr.src_id, hdr.epoch, hdr.seq, None, true,
-                                                        now_ms,
-                                                    )
-                                                {
-                                                    neighbor_outcome = outcome;
-                                                }
-                                            } else {
-                                                let ks = &self.keystore;
-                                                let sess = &self.sessions;
-                                                let grps = &self.groups;
-                                                let (outcome, ev_stats) =
-                                                    self.neighbors.admit_new_with_protected(
-                                                        hdr.src_id,
-                                                        hdr.epoch,
-                                                        hdr.seq,
-                                                        NeighborRole::Unknown,
-                                                        is_protected,
-                                                        true,
-                                                        now_ms,
-                                                        &mut self.neighbor_tombstones,
-                                                        |pid| {
-                                                            Self::is_protected_peer_parts(
-                                                                ks, sess, grps, *pid,
-                                                            )
-                                                        },
-                                                    );
-                                                self.security_counters.neighbor_refusals = self
-                                                    .security_counters
-                                                    .neighbor_refusals
-                                                    .saturating_add(ev_stats.refusals);
-                                                self.security_counters.neighbor_evictions = self
-                                                    .security_counters
-                                                    .neighbor_evictions
-                                                    .saturating_add(ev_stats.evictions);
+                                        // Draft 3.3 A1/A3/E2: admit non-resident hop-0 LoRa peers
+                                        // AFTER passing identity verdicts and KA-25.
+                                        if is_hop0 && consumes_rf_duty_cycle && !is_in_table {
+                                            let ks = &self.keystore;
+                                            let sess = &self.sessions;
+                                            let grps = &self.groups;
+                                            let (outcome, ev_stats) =
+                                                self.neighbors.admit_new_with_protected(
+                                                    hdr.src_id,
+                                                    hdr.epoch,
+                                                    hdr.seq,
+                                                    NeighborRole::Unknown,
+                                                    is_protected,
+                                                    true,
+                                                    now_ms,
+                                                    &mut self.neighbor_tombstones,
+                                                    |pid| {
+                                                        Self::is_protected_peer_parts(
+                                                            ks, sess, grps, *pid,
+                                                        )
+                                                    },
+                                                );
+                                            self.security_counters.neighbor_refusals = self
+                                                .security_counters
+                                                .neighbor_refusals
+                                                .saturating_add(ev_stats.refusals);
+                                            self.security_counters.neighbor_evictions = self
+                                                .security_counters
+                                                .neighbor_evictions
+                                                .saturating_add(ev_stats.evictions);
+                                            self.security_counters.neighbor_probationary_churn =
                                                 self.security_counters
-                                                    .neighbor_probationary_churn = self
-                                                    .security_counters
                                                     .neighbor_probationary_churn
                                                     .saturating_add(ev_stats.probationary_churn);
-                                                neighbor_outcome = outcome;
-                                            }
+                                            neighbor_outcome = outcome;
                                         }
 
                                         let obs_res = self.keystore.observe_beacon_with_protected(
@@ -5000,5 +4995,89 @@ mod tests {
         );
         // Confirm `last_lora_s` did NOT advance to 1_501 s (at t = 2_701_000, 35m past 601 s -> 0).
         assert_eq!(a.lora_neighbor_count(2_701_000), Some(0));
+    }
+
+    /// R4 regression test: a duplicate BLE copy (`consumes_rf_duty_cycle == false`) MUST NOT
+    /// consume `awaiting_lora_confirm`, MUST NOT run `verify_beacon`, and MUST NOT advance
+    /// `last_lora_s`; the genuine LoRa sibling copy arriving afterward STILL confirms LoRa!
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    fn d31_r4_ble_copy_cannot_consume_confirm_lora_flag_or_advance_freshness() {
+        let a_id = NodeIdentity::from_seeds([0x61; 32], [0x62; 32]).unwrap();
+        let r_id = NodeIdentity::from_seeds([0x63; 32], [0x64; 32]).unwrap();
+        let mut a = KestrelNode::<16, 8, 2>::new(a_id, NodeRole::Client, 1, 1_000).unwrap();
+        let mut r = KestrelNode::<16, 8, 2>::new(r_id, NodeRole::RouterBackbone, 1, 1_000).unwrap();
+
+        let mut bbuf = [0u8; 255];
+        let mut pt = [0u8; 255];
+        let mut ack = [0u8; 255];
+        let mut rly = [0u8; 255];
+
+        let n1 = r.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+        let _ = a.on_rx_frame(&bbuf[..n1], 6.0, 1_000, &mut pt, &mut ack, &mut rly);
+        let n2 = r.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+        let _ = a.on_rx_frame(&bbuf[..n2], 6.0, 601_000, &mut pt, &mut ack, &mut rly);
+
+        // Beacon #3 arrives over BLE first at t = 1_501_000 ms -> arms `awaiting_lora_confirm`.
+        let n3 = r.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+        let ble1 = a.on_rx_frame_with_transport(
+            &bbuf[..n3],
+            6.0,
+            1_501_000,
+            255,
+            false,
+            &mut pt,
+            &mut ack,
+            &mut rly,
+        );
+        assert!(matches!(ble1.event, RxEvent::BeaconAccepted { .. }));
+
+        // Duplicate BLE copy (`consumes_rf_duty_cycle == false`): MUST NOT consume flag,
+        // MUST NOT call `verify_beacon`, and MUST NOT advance `last_lora_s`!
+        let calls_before_ble_dup = a.beacon_verify_calls();
+        let ble_dup = a.on_rx_frame_with_transport(
+            &bbuf[..n3],
+            6.0,
+            1_501_200,
+            255,
+            false,
+            &mut pt,
+            &mut ack,
+            &mut rly,
+        );
+        assert_eq!(ble_dup.event, RxEvent::Dropped(DropReason::Replay));
+        assert_eq!(
+            ble_dup.neighbor_outcome,
+            kestrel_core::routing::NeighborOutcome::None,
+            "R4: duplicate BLE copy must NEVER trigger ConfirmedLora"
+        );
+        assert_eq!(
+            a.beacon_verify_calls(),
+            calls_before_ble_dup,
+            "R4: duplicate BLE copy must not enter confirm-LoRa verify path"
+        );
+        assert_eq!(
+            a.lora_neighbor_count(2_701_000),
+            Some(0),
+            "R4: duplicate BLE copy must NOT advance last_lora_s"
+        );
+
+        // Genuine LoRa sibling copy arriving afterward STILL finds the flag intact and confirms!
+        let lora_ok = a.on_rx_frame_with_transport(
+            &bbuf[..n3],
+            6.0,
+            1_501_500,
+            255,
+            true,
+            &mut pt,
+            &mut ack,
+            &mut rly,
+        );
+        assert_eq!(
+            lora_ok.neighbor_outcome,
+            kestrel_core::routing::NeighborOutcome::ConfirmedLora,
+            "R4: flag must still be armed for the genuine LoRa sibling copy"
+        );
+        assert_eq!(a.lora_neighbor_count(2_701_000), Some(1));
     }
 }

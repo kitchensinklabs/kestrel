@@ -36,12 +36,10 @@ impl<const N: usize> ByteRing<N> {
     }
 
     /// Append one byte if free space exists (drops on full rather than overwriting unread bytes).
+    /// Delegates to [`Self::push_bytes`] so single-byte producers (`firmware/nrf52840`) share the
+    /// exact tested ring write path (`U3`).
     pub fn push(&mut self, b: u8) {
-        let next = (self.head + 1) % N;
-        if next != self.tail {
-            self.buf[self.head] = b;
-            self.head = next;
-        }
+        let _ = self.push_bytes(&[b]);
     }
 
     /// Append a slice of bytes, returning how many bytes were enqueued before the ring filled.

@@ -5627,43 +5627,35 @@ fn d31_t01_ka25_flood_with_worst_phase_loss_and_lapsed_recovery() {
 
     let mut t = 700_000u64;
     while t <= 8_500_000 {
-        // T-10: randomize arrival phase of lapsed beacons relative to Sybils within the 10.5 s
-        // window (never staging all lapsed beacons strictly ahead of Sybils).
+        // R6 / T-10: draw each lapsed beacon's arrival offset UNIFORMLY across the ENTIRE 10.5 s
+        // window `[0, 10_500)` while 8 Sybils arrive evenly across `[500, 8_200]`, then deliver
+        // every event in true chronological order (so lapsed beacons land both before and after
+        // the 8th Sybil's KA-25 cap across rounds).
         let fire_lapsed = t >= next_lapsed_t;
-        let lapsed_phase_slots: [u64; 4] = if fire_lapsed {
-            let mut slots = [0u64; 4];
-            for s in &mut slots {
+        let mut events: Vec<(u64, Option<usize>)> = Vec::with_capacity(12);
+        for k in 0..8u64 {
+            events.push((t + 500 + k * 1_100, None));
+        }
+        if fire_lapsed {
+            for idx in 0..lapsed_nbrs.len() {
                 phase_rng = phase_rng
                     .wrapping_mul(6_364_136_223_846_793_005)
                     .wrapping_add(1_442_695_040_888_963_407);
-                // Spread across offsets 0..=8 (interleaved before, between, and after Sybils).
-                *s = (phase_rng >> 33) % 9;
+                let offset_ms = (phase_rng >> 33) % 10_500;
+                events.push((t + offset_ms, Some(idx)));
             }
-            slots
-        } else {
-            [u64::MAX; 4]
-        };
+        }
+        events.sort_unstable_by_key(|&(ts, _)| ts);
 
-        // Interleave KA-25 Sybils (8 distinct Sybils per 10.5 s window) and randomized-phase
-        // lapsed beacons in chronological order within the window.
-        for slot in 0..9u64 {
-            if fire_lapsed {
-                for (idx, nid) in lapsed_nbrs.iter().enumerate() {
-                    if lapsed_phase_slots[idx] == slot {
-                        lapsed_seqs[idx] += 1;
-                        let b = make_signed_beacon(nid, 1, lapsed_seqs[idx], 0, 0);
-                        let _ = rx(&mut victim, &b, t + slot * 200 + (idx as u64) * 10);
-                    }
-                }
-            }
-            if slot < 8 {
+        for (ev_ts, maybe_lapsed) in events {
+            if let Some(idx) = maybe_lapsed {
+                lapsed_seqs[idx] += 1;
+                let b = make_signed_beacon(&lapsed_nbrs[idx], 1, lapsed_seqs[idx], 0, 0);
+                let _ = rx(&mut victim, &b, ev_ts);
+            } else {
                 let sid = make_id(&format!("d31-t01-flood-{sybil_idx}"));
                 sybil_idx += 1;
-                let _ = rx(
-                    &mut victim,
-                    &make_signed_beacon(&sid, 1, 1, 0, 0),
-                    t + slot * 200 + 100,
-                );
+                let _ = rx(&mut victim, &make_signed_beacon(&sid, 1, 1, 0, 0), ev_ts);
             }
         }
         if fire_lapsed {
@@ -6274,34 +6266,44 @@ fn d31_t09_keyed_reservoir_under_flood_and_not_oldest_first() {
     }
     assert_eq!(node.lora_neighbor_count(2_720_000), Some(8));
 
-    let newcomers: Vec<NodeIdentity> = (0..16u8)
+    let newcomers: Vec<NodeIdentity> = (0..24u8)
         .map(|i| make_id(&format!("d31-t09-new-{i}")))
         .collect();
     let mut t = 2_730_000u64;
-    // First beacons of 16 honest newcomers at start of flood (spaced to clear KA-25 alongside flood).
-    for (i, n) in newcomers.iter().enumerate() {
-        let _ = rx(
-            &mut node,
-            &make_signed_beacon(n, 1, 1, 0, 0),
-            t + (i as u64) * 1_500,
-        );
+    // First beacons of 24 honest newcomers at start of flood (spaced to clear KA-25 cleanly).
+    let mut admitted_new = 0usize;
+    for n in &newcomers {
+        let _ = rx(&mut node, &make_signed_beacon(n, 1, 1, 0, 0), t);
+        if node.neighbor_table().contains(n.node_id()) {
+            admitted_new += 1;
+        }
+        t += 1_500;
     }
-    t += 30_000;
+    assert_eq!(
+        admitted_new, 24,
+        "all 24 newcomers must enter probation before flood"
+    );
+    t += 15_000;
     // 600 single-beacon Sybils over 750 s (12.5 min > 11 min graduation window) at 0.8/s.
     for i in 0..600u32 {
         let sid = make_id(&format!("d31-t09-flood-{i}"));
         let _ = rx(&mut node, &make_signed_beacon(&sid, 1, 1, 0, 0), t);
         t += 1_250;
     }
+    let survived_reservoir = newcomers
+        .iter()
+        .filter(|n| node.neighbor_table().contains(n.node_id()))
+        .count();
+    assert!(
+        survived_reservoir >= 1,
+        "R6/T-09: keyed reservoir (120/624 ~= 19.2% per newcomer) must keep >= 1 of 24 honest newcomers"
+    );
     // Second beacons from honest newcomers (> 600 s after first): survivors in the reservoir graduate!
-    for (i, n) in newcomers.iter().enumerate() {
-        let _ = rx(
-            &mut node,
-            &make_signed_beacon(n, 1, 2, 0, 0),
-            t + (i as u64) * 1_500,
-        );
+    for n in &newcomers {
+        let _ = rx(&mut node, &make_signed_beacon(n, 1, 2, 0, 0), t);
+        t += 1_500;
     }
-    t += 30_000;
+    t += 15_000;
     // Confirm all 8 pre-established honest neighbors stayed intact (still within 30m of 2,710s).
     for h in &honest {
         assert!(
@@ -6311,8 +6313,8 @@ fn d31_t09_keyed_reservoir_under_flood_and_not_oldest_first() {
     }
     let count_after = node.lora_neighbor_count(t + 1_000).unwrap();
     assert!(
-        (8..=24).contains(&count_after),
-        "N must preserve all 8 pre-established peers and stay <= total honest peers (24), got {count_after}"
+        (9..=32).contains(&count_after),
+        "R6/T-09: N must preserve all 8 pre-established peers, graduate >= 1 honest newcomer (survived={survived_reservoir}), and stay <= 32, got {count_after}"
     );
     assert!(
         node.security_counters().neighbor_probationary_churn > 0,
@@ -7113,4 +7115,258 @@ fn d31_t17_probes_never_graduate_and_m12_ble_probe_ignored() {
             .contains(ble_prober.identity().node_id()),
         "M12: BLE LinkProbe must NEVER admit into NeighborTable"
     );
+}
+
+/// R1 (Draft 3.3 A4) regression test: resident probationary neighbors evicted from KeyStore MUST
+/// still graduate in `NeighborTable` on their >= 570 s hop-0 LoRa beacon even when the 10 s KA-25
+/// window is completely saturated by a stranger burst (0 -> 24 / 24 graduated!).
+#[test]
+fn d31_r1_keystore_evicted_probationary_graduates_through_saturated_ka25() {
+    let mut node = mk_node("d31-r1-node", NodeRole::Client);
+
+    // 1. Admit 24 unprotected probationary neighbors (spaced across KA-25 windows).
+    let probs: Vec<NodeIdentity> = (0..24u32)
+        .map(|i| make_id(&format!("d31-r1-prob-{i}")))
+        .collect();
+    let mut t = 1_000u64;
+    for pid in &probs {
+        let rep = rx(&mut node, &make_signed_beacon(pid, 1, 1, 0, 0), t);
+        assert!(matches!(rep.event, RxEvent::BeaconAccepted { .. }));
+        assert!(node.neighbor_table().contains(pid.node_id()));
+        assert!(!node.neighbor_table().is_established(pid.node_id()));
+        t += 1_500;
+    }
+
+    // 2. Evict all 24 from compact `KeyStore<16>` using 16 multi-hop beacons.
+    for i in 0..16u32 {
+        let fid = make_id(&format!("d31-r1-flush-{i}"));
+        let _ = rx(&mut node, &make_signed_beacon(&fid, 1, 1, 3, 3), t);
+        t += 1_500;
+    }
+    for pid in &probs {
+        assert!(node.keystore().get(pid.node_id()).is_none());
+    }
+
+    // 3. Advance >= 570 s past the last admission, then SATURATE the 10 s KA-25 window with 8
+    //    brand-new strangers BEFORE the 24 probationary peers send their graduating beacons!
+    t += 600_000;
+    for i in 0..8u32 {
+        let sid = make_id(&format!("d31-r1-burst-{i}"));
+        let rep = rx(
+            &mut node,
+            &make_signed_beacon(&sid, 1, 1, 0, 0),
+            t + u64::from(i) * 10,
+        );
+        assert!(matches!(rep.event, RxEvent::BeaconAccepted { .. }));
+    }
+
+    // 4. Fire all 24 graduating beacons inside the SAME saturated 10 s KA-25 window:
+    //    Draft 3.3 A4 (`R1`) refreshes resident entries BEFORE KA-25 -> ALL 24 graduate!
+    //    Yet KeyStore re-entry remains gated by KA-25 (all 24 dropped at KeyStoreRejected).
+    let mut graduated = 0usize;
+    let mut ks_accepted = 0usize;
+    for (i, pid) in probs.iter().enumerate() {
+        let rep = rx(
+            &mut node,
+            &make_signed_beacon(pid, 1, 2, 0, 0),
+            t + 200 + (i as u64) * 20,
+        );
+        if matches!(rep.event, RxEvent::BeaconAccepted { .. }) {
+            ks_accepted += 1;
+        }
+        if node.neighbor_table().is_established(pid.node_id()) {
+            graduated += 1;
+        }
+    }
+    assert_eq!(
+        graduated, 24,
+        "R1 (A4): all 24 KeyStore-evicted probationary residents must graduate even through a saturated KA-25 window, got {graduated}/24"
+    );
+    assert_eq!(
+        ks_accepted, 0,
+        "R1+ADM-2: KeyStore re-entry for probationary entries must still respect the saturated KA-25 window"
+    );
+}
+
+/// R3 (ADM-2c mutant killer): Graduate 12 Sybils (`is_established == true`), let all 12 lapse
+/// past 45 min, flush `KeyStore<16>`, then burst all 12 lapsed ESTABLISHED Sybils inside ONE 10 s
+/// window -> at most 8 are accepted by KA-25 (killing mutant ADM-2c: dropping `< fresh_s` from
+/// `is_live_established`).
+#[test]
+fn d31_r3_lapsed_established_entries_do_not_bypass_ka25() {
+    let mut node = mk_node("d31-r3-node", NodeRole::Client);
+    let sybils: Vec<NodeIdentity> = (0..12u32)
+        .map(|i| make_id(&format!("d31-r3-est-{i}")))
+        .collect();
+    let mut t = 1_000u64;
+    for sid in &sybils {
+        let _ = rx(&mut node, &make_signed_beacon(sid, 1, 1, 0, 0), t);
+        t += 1_500;
+    }
+    t += 600_000;
+    for sid in &sybils {
+        let _ = rx(&mut node, &make_signed_beacon(sid, 1, 2, 0, 0), t);
+        assert!(node.neighbor_table().is_established(sid.node_id()));
+        t += 1_500;
+    }
+
+    // Advance > 45 min so every established entry is now LAPSED (`age >= 45 min`).
+    t += 2_800_000;
+    // Flush KeyStore<16> with 16 multi-hop peers so none of `sybils` remain in KeyStore.
+    for i in 0..16u32 {
+        let fid = make_id(&format!("d31-r3-flush-{i}"));
+        let _ = rx(&mut node, &make_signed_beacon(&fid, 1, 1, 3, 3), t);
+        t += 1_500;
+    }
+    for sid in &sybils {
+        assert!(node.keystore().get(sid.node_id()).is_none());
+        assert!(node.neighbor_table().is_established(sid.node_id()));
+        assert!(!node.neighbor_table().is_live_established(sid.node_id(), t));
+    }
+
+    // Fresh KA-25 window: burst all 12 lapsed ESTABLISHED Sybils within 0.6 s -> <= 8 accepted!
+    t += 15_000;
+    let rl_before = node.security_counters().rate_limit_drops;
+    let mut accepted = 0usize;
+    for (i, sid) in sybils.iter().enumerate() {
+        let rep = rx(
+            &mut node,
+            &make_signed_beacon(sid, 1, 3, 0, 0),
+            t + (i as u64) * 50,
+        );
+        if matches!(rep.event, RxEvent::BeaconAccepted { .. }) {
+            accepted += 1;
+        }
+    }
+    assert_eq!(
+        accepted, 8,
+        "R3 (ADM-2c): 12 lapsed established Sybils evicted from KeyStore must be capped at 8/10s by KA-25, got {accepted}"
+    );
+    assert!(node.security_counters().rate_limit_drops >= rl_before + 4);
+}
+
+/// R5 (T-17b & NEW-3 mutant killers): An entry created by a `LINK_CONTROL` probe MUST NOT
+/// graduate early:
+/// - Case 1 (`T-17b`): probe at t=1s, then ONE hop-0 beacon 599 s later -> still NOT established.
+/// - Case 2 (`NEW-3`): probe at t=1s, then TWO hop-0 beacons 1 s apart at t=600s and t=601s ->
+///   still NOT established (because the first beacon resets `first_seen_s` when `hop0_count == 0`);
+///   a third beacon >= 570 s after t=600s DOES graduate.
+#[test]
+fn d31_r5_probe_created_entry_cannot_graduate_early() {
+    let mut bob = mk_node("d31-r5-bob", NodeRole::Client);
+    let mut p1 = mk_node("d31-r5-prober1", NodeRole::RouterBackbone);
+    let mut p2 = mk_node("d31-r5-prober2", NodeRole::RouterBackbone);
+    let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+
+    // Make both KeyStore-resident via multi-hop beacons (`hop_start=3`, NOT admitted to NeighborTable).
+    let m1 = p1.send_beacon(&[], 3, false, &mut buf).unwrap();
+    let _ = rx(&mut bob, &buf[..m1], 500);
+    let m2 = p2.send_beacon(&[], 3, false, &mut buf).unwrap();
+    let _ = rx(&mut bob, &buf[..m2], 600);
+    assert!(!bob.neighbor_table().contains(p1.identity().node_id()));
+    assert!(!bob.neighbor_table().contains(p2.identity().node_id()));
+
+    // Both enter NeighborTable via verified hop-0 LoRa LINK_CONTROL probes at t = 1_000..1_100 ms.
+    let lp1 = p1.send_link_probe(&mut buf).unwrap();
+    assert!(matches!(
+        rx(&mut bob, &buf[..lp1], 1_000).event,
+        RxEvent::LinkProbeAccepted { .. }
+    ));
+    let lp2 = p2.send_link_probe(&mut buf).unwrap();
+    assert!(matches!(
+        rx(&mut bob, &buf[..lp2], 1_100).event,
+        RxEvent::LinkProbeAccepted { .. }
+    ));
+    assert!(bob.neighbor_table().contains(p1.identity().node_id()));
+    assert!(bob.neighbor_table().contains(p2.identity().node_id()));
+
+    // Case 1 (`T-17b`): ONE hop-0 beacon 599 s after probe -> MUST NOT graduate!
+    let b1 = p1.send_beacon(&[], 0, false, &mut buf).unwrap();
+    let _ = rx(&mut bob, &buf[..b1], 600_000);
+    assert!(
+        !bob.neighbor_table().is_established(p1.identity().node_id()),
+        "R5 (T-17b): probe-created entry + 1 beacon 599 s later must NOT be established"
+    );
+
+    // Case 2 (`NEW-3`): TWO hop-0 beacons 1 s apart at t=600s and t=601s -> MUST NOT graduate!
+    let b2a = p2.send_beacon(&[], 0, false, &mut buf).unwrap();
+    let _ = rx(&mut bob, &buf[..b2a], 600_000);
+    let b2b = p2.send_beacon(&[], 0, false, &mut buf).unwrap();
+    let _ = rx(&mut bob, &buf[..b2b], 601_000);
+    assert!(
+        !bob.neighbor_table().is_established(p2.identity().node_id()),
+        "R5 (NEW-3): probe-created entry + 2 beacons 1 s apart must NOT graduate (first_seen_s must reset on 1st beacon)"
+    );
+
+    // A third beacon >= 570 s after the first beacon (`t = 1_171_000`) DOES graduate cleanly!
+    let b2c = p2.send_beacon(&[], 0, false, &mut buf).unwrap();
+    let _ = rx(&mut bob, &buf[..b2c], 1_171_000);
+    assert!(
+        bob.neighbor_table().is_established(p2.identity().node_id()),
+        "R5: probe-created entry must graduate once 2 hop-0 beacons are >= 570 s apart"
+    );
+}
+
+/// R2 (Draft 3.3 A3 rapid-beacon end-to-end probe): An attacker firing 300 rapid hop-0 beacons
+/// 1 s apart after graduating CANNOT inflate its tenure to displace 128 honest 50-min tombstones!
+#[test]
+fn d31_r2_rapid_beacons_end_to_end_cannot_displace_honest_tombstones() {
+    let mut node = mk_node("d31-r2-node", NodeRole::Client);
+
+    // 1. Graduate 128 honest neighbors with 5 beacons spaced 600 s apart (`tenure = 50 min` each),
+    //    then let them expire (> 45 min) and flush all 128 into `WatermarkStore<128>`!
+    let honest: Vec<NodeIdentity> = (0..128u32)
+        .map(|i| make_id(&format!("d31-r2-honest-{i}")))
+        .collect();
+    let mut t = 1_000u64;
+    for step in 1..=5u32 {
+        for (i, hid) in honest.iter().enumerate() {
+            let _ = rx(
+                &mut node,
+                &make_signed_beacon(hid, 1, step, 0, 0),
+                t + (i as u64) * 1_500,
+            );
+        }
+        t += 600_000;
+    }
+    // Advance > 45 min so all 128 honest peers expire, then admit 128 attackers (including `rapid`)
+    // to flush all 128 honest peers into `WatermarkStore<128>` (all with `tenure = 50 min`).
+    t += 3_000_000;
+    let rapid = make_id("d31-r2-rapid-attacker");
+    let _ = rx(&mut node, &make_signed_beacon(&rapid, 1, 1, 0, 0), t);
+    t += 1_500;
+    for i in 1..128u32 {
+        let pid = make_id(&format!("d31-r2-filler-{i}"));
+        let _ = rx(&mut node, &make_signed_beacon(&pid, 1, 1, 0, 0), t);
+        t += 1_500;
+    }
+    for hid in &honest {
+        assert!(node.neighbor_tombstones().contains(hid.node_id()));
+    }
+
+    // 2. Graduate `rapid` at +600 s (`hop0_count = 2`, `tenure = 20 min`), then fire 300 rapid
+    //    beacons 1 s apart (only 300 s < 570 s elapsed -> `tenure` stays `20 min`, NOT `2,550 min`!).
+    t += 600_000;
+    let _ = rx(&mut node, &make_signed_beacon(&rapid, 1, 2, 0, 0), t);
+    assert!(node.neighbor_table().is_established(rapid.node_id()));
+    for seq in 3..=302u32 {
+        t += 1_000;
+        let _ = rx(&mut node, &make_signed_beacon(&rapid, 1, seq, 0, 0), t);
+    }
+
+    // 3. Let `rapid` lapse (> 45 min) and evict it from NeighborTable -> its tombstone (`20 min`)
+    //    MUST be dropped by A3-4 and ALL 128 honest `50 min` tombstones MUST remain intact!
+    t += 3_000_000;
+    for i in 0..128u32 {
+        let ev = make_id(&format!("d31-r2-evictor-{i}"));
+        let _ = rx(&mut node, &make_signed_beacon(&ev, 1, 1, 0, 0), t);
+        t += 1_500;
+    }
+    assert!(
+        !node.neighbor_tombstones().contains(rapid.node_id()),
+        "R2: 300 rapid beacons within <570s must keep tenure at 20m and never displace 50m honest tombstones"
+    );
+    for hid in &honest {
+        assert!(node.neighbor_tombstones().contains(hid.node_id()));
+    }
 }

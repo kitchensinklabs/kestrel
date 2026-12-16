@@ -10481,13 +10481,23 @@ fn d31_t05_t13_lora_to_ble_hop0_ka54_attribution_status_and_usb_ring() {
         "[KESTREL STATUS] nbr_est=1 heap_free=48000 stack_hwm=6144\n",
     ];
     for round in 0..5usize {
-        for line in &burst {
+        for (line_idx, line) in burst.iter().enumerate() {
             let bytes = line.as_bytes();
-            let pushed = usb_tx_ring.push_bytes(bytes);
+            let before_len = usb_tx_ring.len();
+            // U3: drive through per-byte `push` (the exact path used by `firmware/nrf52840`)
+            // alongside `push_bytes` so neither API can silently drop bytes.
+            if (round + line_idx) % 2 == 0 {
+                for &b in bytes {
+                    usb_tx_ring.push(b);
+                }
+            } else {
+                let pushed = usb_tx_ring.push_bytes(bytes);
+                assert_eq!(pushed, bytes.len());
+            }
             assert_eq!(
-                pushed,
-                bytes.len(),
-                "M1/T-14: real nRF ByteRing<8192> dropped bytes on round {round} (len={})",
+                usb_tx_ring.len(),
+                before_len + bytes.len(),
+                "M1/T-14/U3: real nRF ByteRing<8192> dropped bytes on round {round} (len={})",
                 usb_tx_ring.len()
             );
             written.extend_from_slice(bytes);

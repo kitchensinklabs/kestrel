@@ -345,20 +345,27 @@ impl MonotonicClock for EspClock {
 }
 
 const STACK_PAINT_WORD: u32 = 0xA5A5_A5A5;
-/// Reserve 128 B past `_stack_end_cpu0` so stack painting never overwrites esp-hal's
-/// `__stack_chk_guard` (`0xDEADBEEF` at `_stack_end_cpu0 + 60`, `M1-PAINT-GUARD`).
-const STACK_GUARD_RESERVE_BYTES: usize = 128;
 
-/// Paint unused CPU0 stack RAM (`_stack_end_cpu0 + 128 .. sp - 512`) with `0xA5A5A5A5` at early
-/// boot so `read_stack_hwm()` reports measured stack high-water mark (`M1`).
+/// Compute the lowest safe 4-byte-aligned CPU0 stack paint address strictly past BOTH
+/// `_stack_end_cpu0` and esp-hal's `__stack_chk_guard` symbol (`M1-PAINT-GUARD`, zero magic offset).
+#[inline]
+fn cpu0_stack_paint_low() -> usize {
+    extern "C" {
+        static _stack_end_cpu0: u32;
+        static __stack_chk_guard: u32;
+    }
+    let stack_end = core::ptr::addr_of!(_stack_end_cpu0) as usize;
+    let past_guard = (core::ptr::addr_of!(__stack_chk_guard) as usize).saturating_add(4);
+    (stack_end.max(past_guard) + 3) & !3
+}
+
+/// Paint unused CPU0 stack RAM (`max(_stack_end_cpu0, &__stack_chk_guard + 4) .. sp - 512`) with
+/// `0xA5A5A5A5` at early boot so `read_stack_hwm()` reports measured stack high-water mark (`M1`).
 #[inline(never)]
 fn paint_cpu0_stack() {
-    extern "C" {
-        static mut _stack_end_cpu0: u32;
-    }
     let anchor: u32 = 0;
     let sp = (&anchor as *const u32) as usize;
-    let low = (core::ptr::addr_of!(_stack_end_cpu0) as usize + STACK_GUARD_RESERVE_BYTES + 3) & !3;
+    let low = cpu0_stack_paint_low();
     let high = sp.saturating_sub(512) & !3;
     if high <= low {
         return;
@@ -376,10 +383,9 @@ fn paint_cpu0_stack() {
 #[inline(never)]
 fn read_stack_hwm() -> (usize, usize) {
     extern "C" {
-        static _stack_end_cpu0: u32;
         static _stack_start_cpu0: u32;
     }
-    let low = (core::ptr::addr_of!(_stack_end_cpu0) as usize + STACK_GUARD_RESERVE_BYTES + 3) & !3;
+    let low = cpu0_stack_paint_low();
     let high = (core::ptr::addr_of!(_stack_start_cpu0) as usize) & !3;
     if high <= low {
         return (0, 0);
