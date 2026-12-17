@@ -646,6 +646,184 @@ def verify_10(data: dict) -> int:
     return 2
 
 
+def _bech32_polymod(values: list[int]) -> int:
+    gen = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
+    chk = 1
+    for v in values:
+        top = chk >> 25
+        chk = ((chk & 0x1FFFFFF) << 5) ^ v
+        for i in range(5):
+            if (top >> i) & 1:
+                chk ^= gen[i]
+    return chk
+
+
+def _bech32m_encode_ksrk1(entropy: bytes) -> str:
+    check(len(entropy) == 16, "ksrk1 entropy must be 16 bytes")
+    charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+    hrp = "ksrk"
+    hrp_exp = [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+    acc, bits, data5 = 0, 0, []
+    for b in entropy:
+        acc = (acc << 8) | b
+        bits += 8
+        while bits >= 5:
+            bits -= 5
+            data5.append((acc >> bits) & 31)
+    if bits > 0:
+        data5.append((acc << (5 - bits)) & 31)
+    pm = _bech32_polymod(hrp_exp + data5 + [0] * 6) ^ 0x2BC830A3
+    chk = [(pm >> (5 * (5 - i))) & 31 for i in range(6)]
+    raw = "KSRK1" + "".join(charset[v].upper() for v in (data5 + chk))
+    # Canonical grouping: KSRK1-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX
+    body = raw[5:]
+    return "KSRK1-" + "-".join(body[i : i + 4] for i in range(0, len(body), 4))
+
+
+def _hkdf_blake2s_expand_32(prk: bytes, info: bytes) -> bytes:
+    import hmac
+    import hashlib
+
+    return hmac.new(prk, info + b"\x01", hashlib.blake2s).digest()
+
+
+def verify_11(data: dict) -> int:
+    import base64
+    import hashlib
+    import struct
+    import unicodedata
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+
+    passed = 0
+    entropy = bytes.fromhex(data["entropy_hex"])
+    node_id = bytes.fromhex(data["node_id_hex"])
+    radio_s_pub = bytes.fromhex(data["radio_s_pub_hex"])
+    new_s_pub = bytes.fromhex(data["new_s_pub_hex"])
+    challenge = bytes.fromhex(data["challenge_hex"])
+    hhash = bytes.fromhex(data["handshake_hash_hex"])
+
+    # 1. Recovery keypair derivation (RFC-0005 §2.4) & canonical Bech32m KSRK1
+    r_seed = blake2s_256(b"kestrel-v1-recovery-anchor-ed25519-v1" + entropy)
+    check(r_seed.hex() == data["expected_r_seed_hex"], "vec11 r_seed mismatch")
+    ed_priv = Ed25519PrivateKey.from_private_bytes(r_seed)
+    r_pub = ed_priv.public_key().public_bytes_raw()
+    check(r_pub.hex() == data["expected_r_pub_hex"], "vec11 r_pub mismatch")
+    check(_bech32m_encode_ksrk1(entropy) == data["expected_ksrk1"], "vec11 KSRK1 mismatch")
+    passed += 1
+
+    # 2. Recovery PoP & challenge signatures (Ed25519)
+    pop_sig = ed_priv.sign(b"kestrel-v1-recovery-set-v1" + hhash)
+    check(pop_sig.hex() == data["expected_pop_sig_hex"], "vec11 pop_sig mismatch")
+    rec_sig = ed_priv.sign(
+        b"kestrel-v1-companion-recover-v1" + node_id + radio_s_pub + challenge + new_s_pub
+    )
+    check(rec_sig.hex() == data["expected_recover_sig_hex"], "vec11 recover_sig mismatch")
+    passed += 1
+
+    # 3. Canonical BIP-39 wordlist integrity & 7-word passphrase generation
+    wl_path = ROOT / "crates" / "kestrel-core" / "src" / "bip39_english.txt"
+    wl_raw = wl_path.read_bytes()
+    check(
+        hashlib.sha256(wl_raw).hexdigest()
+        == "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda",
+        "vec11 bip39_english.txt sha256 mismatch",
+    )
+    words = [w.strip() for w in wl_raw.decode("utf-8").splitlines() if w.strip()]
+    check(len(words) == 2048 and len({w[:4] for w in words}) == 2048, "vec11 bip39 2048 unique prefixes")
+    bip_rng = bytes.fromhex(data["bip39_rng_hex"])
+    bit_stream = int.from_bytes(bip_rng, "big")
+    chosen = [words[(bit_stream >> (128 - 11 * (i + 1))) & 0x7FF] for i in range(7)]
+    check(" ".join(chosen) == data["expected_bip39_passphrase"], "vec11 bip39 passphrase mismatch")
+    passed += 1
+
+    # 4. .ksrb binary layout, ASCII armor, and full Argon2id + HKDF-BLAKE2s + ChaCha20-Poly1305 KATs
+    try:
+        from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+    except ImportError:
+        Argon2id = None
+
+    def _check_ksrb_case(case: dict, passphrase_raw: str, armor: str | None = None) -> None:
+        expected = bytes.fromhex(case["expected_ksrb_hex"])
+        check(len(expected) == 129, "vec11 ksrb len != 129")
+        salt = bytes.fromhex(case["salt_hex"])
+        nonce = bytes.fromhex(case["nonce_hex"])
+        header = (
+            b"KSRB"
+            + bytes([1, 1])
+            + struct.pack("<IIB", case["m_kib"], case["t"], case["p"])
+            + salt
+            + bytes([1])
+            + nonce
+            + bytes([1])
+            + struct.pack("<I", case["anchor_epoch"])
+            + node_id
+            + radio_s_pub[:8]
+            + r_pub
+        )
+        check(len(header) == 97 and expected[:97] == header, "vec11 ksrb 97B header mismatch")
+        if armor is not None:
+            lines = armor.splitlines()
+            check(
+                lines[0] == "-----BEGIN KESTREL RECOVERY BACKUP-----"
+                and lines[-1] == "-----END KESTREL RECOVERY BACKUP-----",
+                "vec11 ksrb armor markers",
+            )
+            blank = lines.index("")
+            b64_body = "".join(lines[blank + 1 : -1])
+            pad = "=" * ((4 - (len(b64_body) % 4)) % 4)
+            decoded_armor = base64.urlsafe_b64decode(b64_body + pad)
+            check(decoded_armor == expected, "vec11 ksrb armor base64url mismatch")
+        if Argon2id is not None:
+            norm = unicodedata.normalize("NFKC", passphrase_raw).encode("utf-8")
+            argon_out = Argon2id(
+                salt=salt,
+                length=32,
+                iterations=case["t"],
+                lanes=case["p"],
+                memory_cost=case["m_kib"],
+            ).derive(norm)
+            aead_key = _hkdf_blake2s_expand_32(argon_out, b"kestrel-v1-recovery-backup-key")
+            ct_tag = ChaCha20Poly1305(aead_key).encrypt(nonce, entropy, header)
+            check(header + ct_tag == expected, "vec11 ksrb Argon2id+ChaCha20Poly1305 mismatch")
+            pt = ChaCha20Poly1305(aead_key).decrypt(nonce, expected[97:], header)
+            check(pt == entropy, "vec11 ksrb decrypt mismatch")
+
+    ascii_case = data["ksrb_ascii_case"]
+    _check_ksrb_case(ascii_case, ascii_case["passphrase"], ascii_case["expected_ksrb_armor"])
+    passed += 1
+
+    uni_case = data["ksrb_unicode_nfkc_no_trim_case"]
+    check(
+        unicodedata.normalize("NFKC", uni_case["passphrase_nfd"]) == uni_case["passphrase_nfkc"],
+        "vec11 NFKC normalization check",
+    )
+    _check_ksrb_case(uni_case, uni_case["passphrase_nfd"])
+    _check_ksrb_case(uni_case, uni_case["passphrase_nfkc"])
+    if Argon2id is not None:
+        trimmed_expected = bytes.fromhex(uni_case["expected_ksrb_hex"])
+        trimmed_out = Argon2id(
+            salt=bytes.fromhex(uni_case["salt_hex"]),
+            length=32,
+            iterations=uni_case["t"],
+            lanes=uni_case["p"],
+            memory_cost=uni_case["m_kib"],
+        ).derive(unicodedata.normalize("NFKC", uni_case["passphrase_trimmed"]).encode("utf-8"))
+        trimmed_key = _hkdf_blake2s_expand_32(trimmed_out, b"kestrel-v1-recovery-backup-key")
+        try:
+            ChaCha20Poly1305(trimmed_key).decrypt(
+                bytes.fromhex(uni_case["nonce_hex"]),
+                trimmed_expected[97:],
+                trimmed_expected[:97],
+            )
+            raise AssertionError("vec11 trimmed passphrase must fail AEAD (no-trim rule)")
+        except Exception as exc:
+            if isinstance(exc, AssertionError):
+                raise
+    passed += 1
+    return passed
+
+
 HANDLERS = {
     "01_wire_headers": verify_01,
     "02_deterministic_cbor": verify_02,
@@ -657,6 +835,7 @@ HANDLERS = {
     "08_companion_noise_xx": verify_08,
     "09_ble_piconet_and_gateway": verify_09,
     "10_companion_noise_xx_v2": verify_10,
+    "11_recovery_and_ksrb": verify_11,
 }
 
 

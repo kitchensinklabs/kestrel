@@ -4,10 +4,10 @@
 //! BIP-39 English 7-word passphrase generator / 4-char prefix lookup, and
 //! shared Version-3 ECC-M QR encoder for canonical `KSRK1` paper codes.
 //!
-//! Strictly `#![no_std]` + `alloc` (`#![forbid(unsafe_code)]`) so the exact same
-//! implementation compiles into both native `kestrel-cli` and `wasm32` browser
-//! workers (`kestrel-web-wasm`), while NEVER compiling into embedded firmware
-//! (feature `recovery-backup` is opt-in and host-only).
+//! Opt-in host/WASM module (`#![forbid(unsafe_code)]`, using `alloc` inside `kestrel-core`)
+//! so the exact same implementation compiles into both native `kestrel-cli` and `wasm32`
+//! browser workers (`kestrel-web-wasm`), while NEVER compiling into `#![no_std]` embedded
+//! firmware (feature `recovery-backup` is opt-in and host-only).
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -877,5 +877,228 @@ mod tests {
             ),
             Err(KsrbError::EmptyPassphrase)
         );
+    }
+
+    // --- PR 2b-ii first-pass audit probes (neon-2): K03..K11, K17, K18, K20, K22, K23 ---
+
+    #[test]
+    fn probe_pr2bii_kdf_param_bounds_floor_and_dos_caps() {
+        // Kills K01..K06: enforces RFC 9106 floors and DoS caps in both validate() and header decode.
+        for bad in [
+            KsrbKdfParams {
+                m_kib: KSRB_MIN_M_KIB - 1,
+                t: KSRB_MIN_T,
+                p: KSRB_MIN_P,
+            },
+            KsrbKdfParams {
+                m_kib: KSRB_MAX_M_KIB + 1,
+                t: KSRB_MIN_T,
+                p: KSRB_MIN_P,
+            },
+            KsrbKdfParams {
+                m_kib: KSRB_MIN_M_KIB,
+                t: KSRB_MIN_T - 1,
+                p: KSRB_MIN_P,
+            },
+            KsrbKdfParams {
+                m_kib: KSRB_MIN_M_KIB,
+                t: KSRB_MAX_T + 1,
+                p: KSRB_MIN_P,
+            },
+            KsrbKdfParams {
+                m_kib: KSRB_MIN_M_KIB,
+                t: KSRB_MIN_T,
+                p: 0,
+            },
+            KsrbKdfParams {
+                m_kib: KSRB_MIN_M_KIB,
+                t: KSRB_MIN_T,
+                p: KSRB_MAX_P + 1,
+            },
+        ] {
+            assert_eq!(bad.validate(), Err(KsrbError::InvalidKdfParams));
+            let hdr = KsrbHeader {
+                version: KSRB_VERSION,
+                kdf_id: KSRB_KDF_ARGON2ID,
+                kdf: bad,
+                salt: [0x11u8; 16],
+                aead_id: KSRB_AEAD_CHACHA20POLY1305,
+                nonce: [0x22u8; 12],
+                anchor_type: KRA_ANCHOR_TYPE_PAPER,
+                anchor_epoch: 1,
+                node_id: [0x01u8; 8],
+                key_fp: [0x02u8; 8],
+                r_pub: [0x03u8; 32],
+            };
+            let mut blob = [0u8; KSRB_BINARY_LEN];
+            blob[..KSRB_HEADER_LEN].copy_from_slice(&hdr.encode());
+            assert_eq!(parse_ksrb_header(&blob), Err(KsrbError::InvalidKdfParams));
+        }
+    }
+
+    #[test]
+    fn probe_pr2bii_header_magic_and_format_ids_fail_closed() {
+        // Kills K07..K11: verifies magic, version, kdf_id, aead_id, anchor_type, and exact length.
+        let hdr = KsrbHeader {
+            version: KSRB_VERSION,
+            kdf_id: KSRB_KDF_ARGON2ID,
+            kdf: KsrbKdfParams::FLOOR,
+            salt: [0x11u8; 16],
+            aead_id: KSRB_AEAD_CHACHA20POLY1305,
+            nonce: [0x22u8; 12],
+            anchor_type: KRA_ANCHOR_TYPE_PAPER,
+            anchor_epoch: 1,
+            node_id: [0x01u8; 8],
+            key_fp: [0x02u8; 8],
+            r_pub: [0x03u8; 32],
+        };
+        let mut base = [0u8; KSRB_BINARY_LEN];
+        base[..KSRB_HEADER_LEN].copy_from_slice(&hdr.encode());
+        assert_eq!(parse_ksrb_header(&base), Ok(hdr));
+        assert_eq!(
+            parse_ksrb_header(&base[..KSRB_BINARY_LEN - 1]),
+            Err(KsrbError::InvalidLength)
+        );
+
+        let mut bad_magic = base;
+        bad_magic[0] ^= 0x01;
+        assert_eq!(parse_ksrb_header(&bad_magic), Err(KsrbError::InvalidMagic));
+
+        for &off in &[4usize, 5, 31, 44] {
+            let mut bad = base;
+            if let Some(b) = bad.get_mut(off) {
+                *b = 2;
+            }
+            assert_eq!(
+                parse_ksrb_header(&bad),
+                Err(KsrbError::UnsupportedFormat),
+                "offset {off} must return UnsupportedFormat"
+            );
+        }
+    }
+
+    #[test]
+    fn probe_pr2bii_wrap_rejects_zero_salt_and_zero_nonce() {
+        // Kills K17 and K18: CSPRNG fault guard rejects all-zero salt or nonce.
+        let entropy = [0x42u8; 16];
+        let salt = [0x11u8; 16];
+        let nonce = [0x22u8; 12];
+        assert_eq!(
+            wrap_recovery_backup(
+                &entropy,
+                "correct horse battery staple",
+                KsrbKdfParams::FLOOR,
+                [0u8; 16],
+                nonce,
+                1,
+                [0x01u8; 8],
+                [0x02u8; 8],
+            ),
+            Err(KsrbError::ZeroSecretOrNonce)
+        );
+        assert_eq!(
+            wrap_recovery_backup(
+                &entropy,
+                "correct horse battery staple",
+                KsrbKdfParams::FLOOR,
+                salt,
+                [0u8; 12],
+                1,
+                [0x01u8; 8],
+                [0x02u8; 8],
+            ),
+            Err(KsrbError::ZeroSecretOrNonce)
+        );
+    }
+
+    #[test]
+    fn probe_pr2bii_unwrap_rejects_valid_aead_with_mismatched_r_pub() {
+        // Kills K20: crafts a validly AEAD-authenticated .ksrb whose header.r_pub disagrees
+        // with derive_recovery_keypair(plaintext), proving unwrap_recovery_backup enforces
+        // constant-time r_pub re-derivation after AEAD decryption succeeds.
+        let entropy = [0x33u8; 16];
+        let pass = "abandon ability able about above absent absorb";
+        let salt = [0x55u8; 16];
+        let nonce = [0x66u8; 12];
+        let (mut r_seed, mut wrong_r_pub) = derive_recovery_keypair(&entropy);
+        r_seed.zeroize();
+        wrong_r_pub[0] ^= 0xFF;
+
+        let forged_hdr = KsrbHeader {
+            version: KSRB_VERSION,
+            kdf_id: KSRB_KDF_ARGON2ID,
+            kdf: KsrbKdfParams::FLOOR,
+            salt,
+            aead_id: KSRB_AEAD_CHACHA20POLY1305,
+            nonce,
+            anchor_type: KRA_ANCHOR_TYPE_PAPER,
+            anchor_epoch: 1,
+            node_id: [0x01u8; 8],
+            key_fp: [0x02u8; 8],
+            r_pub: wrong_r_pub,
+        };
+        let hdr_bytes = forged_hdr.encode();
+        let aead_key = derive_ksrb_aead_key(pass, &salt, KsrbKdfParams::FLOOR)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let cipher = ChaCha20Poly1305::new((&*aead_key).into());
+        let mut ct = entropy;
+        let tag = cipher
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce), &hdr_bytes, &mut ct)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let mut forged_blob = [0u8; KSRB_BINARY_LEN];
+        forged_blob[..KSRB_HEADER_LEN].copy_from_slice(&hdr_bytes);
+        forged_blob[KSRB_HEADER_LEN..KSRB_HEADER_LEN + 16].copy_from_slice(&ct);
+        forged_blob[KSRB_HEADER_LEN + 16..KSRB_BINARY_LEN].copy_from_slice(tag.as_slice());
+
+        assert_eq!(
+            unwrap_recovery_backup(&forged_blob, pass),
+            Err(KsrbError::AnchorPubkeyMismatch)
+        );
+    }
+
+    #[test]
+    fn probe_pr2bii_armor_rejects_missing_end_and_non_base64url() {
+        // Kills K22 and K23: requires END marker and rejects standard base64 '+' / '/'.
+        let hdr = KsrbHeader {
+            version: KSRB_VERSION,
+            kdf_id: KSRB_KDF_ARGON2ID,
+            kdf: KsrbKdfParams::FLOOR,
+            salt: [0xFFu8; 16],
+            aead_id: KSRB_AEAD_CHACHA20POLY1305,
+            nonce: [0xFEu8; 12],
+            anchor_type: KRA_ANCHOR_TYPE_PAPER,
+            anchor_epoch: 1,
+            node_id: [0xFBu8; 8],
+            key_fp: [0xFCu8; 8],
+            r_pub: [0xFDu8; 32],
+        };
+        let mut blob = [0xFFu8; KSRB_BINARY_LEN];
+        blob[..KSRB_HEADER_LEN].copy_from_slice(&hdr.encode());
+        let armored = encode_ksrb_armor(&blob, None)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(decode_ksrb_armor(&armored), Ok(blob));
+
+        // Missing END line must fail (kills K22).
+        let no_end = armored.replace(KSRB_ARMOR_END, "");
+        assert_eq!(decode_ksrb_armor(&no_end), Err(KsrbError::InvalidArmor));
+
+        // Standard base64 '+' / '/' in the body must be rejected (kills K23).
+        let std_b64: String = armored
+            .lines()
+            .map(|l| {
+                if l.starts_with("-----") || l.contains(':') {
+                    l.to_string()
+                } else {
+                    l.replace('_', "/").replace('-', "+")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        assert_ne!(std_b64, armored);
+        assert_eq!(decode_ksrb_armor(&std_b64), Err(KsrbError::InvalidArmor));
     }
 }

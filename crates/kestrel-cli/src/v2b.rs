@@ -85,16 +85,23 @@ pub fn x25519_pub_from_priv(priv_bytes: &[u8; 32]) -> [u8; 32] {
     X25519Public::from(&secret).to_bytes()
 }
 
-/// Fill a fixed buffer from `OsCryptoRng` and reject all-zero output (CSPRNG fault guard).
-pub fn fill_nonzero_os_rng<const N: usize>() -> Result<Zeroizing<[u8; N]>, String> {
+/// Fill a fixed buffer from any `CryptoRng` and reject all-zero output (CSPRNG fault guard, `SF-5`).
+pub fn fill_nonzero_rng<const N: usize, R: CryptoRng>(
+    rng: &mut R,
+) -> Result<Zeroizing<[u8; N]>, String> {
     let mut buf = Zeroizing::new([0u8; N]);
-    let mut rng = OsCryptoRng;
     rng.fill_bytes(&mut *buf)
         .map_err(|_| "OS CSPRNG fault".to_string())?;
     if buf.iter().all(|&b| b == 0) {
         return Err("OS CSPRNG fault".to_string());
     }
     Ok(buf)
+}
+
+/// Fill a fixed buffer from `OsCryptoRng` and reject all-zero output (CSPRNG fault guard).
+pub fn fill_nonzero_os_rng<const N: usize>() -> Result<Zeroizing<[u8; N]>, String> {
+    let mut rng = OsCryptoRng;
+    fill_nonzero_rng(&mut rng)
 }
 
 fn find_kv<'a>(line: &'a str, key: &str) -> Option<&'a str> {
@@ -362,7 +369,7 @@ pub fn remove_pinned_radio(store_path: &Path, port_key: &str) -> Result<(), Stri
     };
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut f = OpenOptions::new()
             .create(true)
             .write(true)
@@ -370,6 +377,8 @@ pub fn remove_pinned_radio(store_path: &Path, port_key: &str) -> Result<(), Stri
             .mode(0o600)
             .open(store_path)
             .map_err(|e| format!("update known_radios: {e}"))?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod 0600 known_radios: {e}"))?;
         f.write_all(body.as_bytes())
             .map_err(|e| format!("update known_radios: {e}"))?;
         let _ = f.sync_all();
@@ -441,34 +450,6 @@ fn read_prompt_line(prompt: &str) -> Result<String, String> {
     Ok(line.trim().to_string())
 }
 
-fn write_ksrb_file_0600(path: &Path, armored: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| format!("create backup dir: {e}"))?;
-        }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| format!("write .ksrb backup {}: {e}", path.display()))?;
-        f.write_all(armored.as_bytes())
-            .map_err(|e| format!("write .ksrb backup {}: {e}", path.display()))?;
-        let _ = f.sync_all();
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, armored)
-            .map_err(|e| format!("write .ksrb backup {}: {e}", path.display()))?;
-    }
-    Ok(())
-}
-
 /// Parse a `.ksrb` file (accepts either ASCII-armored text or raw 129-byte binary).
 pub fn load_ksrb_blob(path: &Path) -> Result<[u8; KSRB_BINARY_LEN], String> {
     let raw = fs::read(path).map_err(|e| format!("read backup {}: {e}", path.display()))?;
@@ -483,8 +464,130 @@ pub fn load_ksrb_blob(path: &Path) -> Result<[u8; KSRB_BINARY_LEN], String> {
     decode_ksrb_armor(&text).map_err(|e| format!("invalid armored .ksrb: {e:?}"))
 }
 
+/// Staged `.ksrb` backup file written to a sibling `create_new` (`0600`) temp path and
+/// test-opened from disk BEFORE `enroll_commit 01` / `recovery_set 01` (`K-1`, `K-2`).
+///
+/// Call [`Self::commit`] strictly AFTER the radio confirms `ENROLL_OK` / `RECOVERY_OK` so a
+/// failed or cancelled rotation NEVER overwrites an existing backup at `final_path`. Dropping
+/// without committing automatically removes the temporary file.
+pub struct StagedBackupFile {
+    tmp_path: std::path::PathBuf,
+    final_path: std::path::PathBuf,
+    committed: bool,
+}
+
+impl StagedBackupFile {
+    /// Atomically move the verified `.ksrb` temp file into `final_path` after radio commit (`K-2`).
+    pub fn commit(mut self) -> Result<(), String> {
+        fs::rename(&self.tmp_path, &self.final_path).map_err(|e| {
+            format!(
+                "finalize .ksrb backup {} -> {}: {e}",
+                self.tmp_path.display(),
+                self.final_path.display()
+            )
+        })?;
+        self.committed = true;
+        println!(
+            "[kestrel-cli] Encrypted .ksrb backup committed (0600) to {}",
+            self.final_path.display()
+        );
+        Ok(())
+    }
+}
+
+impl Drop for StagedBackupFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+    }
+}
+
+/// Output of [`issue_recovery_anchor_interactive`]: public anchor + PoP + optional staged `.ksrb`.
+pub struct IssuedRecoveryAnchor {
+    /// Derived Ed25519 recovery public key (`r_pub`).
+    pub r_pub: [u8; 32],
+    /// Proof-of-possession signature over `handshake_hash`.
+    pub pop_sig: [u8; 64],
+    /// Verified on-disk staged `.ksrb` backup awaiting `ENROLL_OK` / `RECOVERY_OK` commit (`K-1`, `K-2`).
+    pub staged_backup: Option<StagedBackupFile>,
+}
+
+fn write_staged_ksrb_0600(final_path: &Path, armored: &str) -> Result<StagedBackupFile, String> {
+    if let Some(parent) = final_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("create backup dir: {e}"))?;
+        }
+    }
+    let rand_tag = fill_nonzero_os_rng::<8>()?;
+    let mut tmp_name = final_path.as_os_str().to_os_string();
+    tmp_name.push(format!(
+        ".tmp.{}.{}",
+        std::process::id(),
+        encode_hex(&*rand_tag)
+    ));
+    let tmp_path = std::path::PathBuf::from(tmp_name);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|e| format!("stage .ksrb backup {}: {e}", tmp_path.display()))?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod 0600 staged .ksrb {}: {e}", tmp_path.display()))?;
+        f.write_all(armored.as_bytes())
+            .map_err(|e| format!("write staged .ksrb {}: {e}", tmp_path.display()))?;
+        let _ = f.sync_all();
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("stage .ksrb backup {}: {e}", tmp_path.display()))?;
+        f.write_all(armored.as_bytes())
+            .map_err(|e| format!("write staged .ksrb {}: {e}", tmp_path.display()))?;
+        let _ = f.sync_all();
+    }
+    Ok(StagedBackupFile {
+        tmp_path,
+        final_path: final_path.to_path_buf(),
+        committed: false,
+    })
+}
+
+/// Read back a `.ksrb` file from disk, decode it, unwrap with `passphrase`, and verify both
+/// `entropy` and `r_pub` in constant time (`K-1`: design v0.3 "typed twice, test-open").
+fn test_open_staged_ksrb(
+    staged_path: &Path,
+    passphrase: &str,
+    expected_entropy: &[u8; 16],
+    expected_r_pub: &[u8; 32],
+) -> Result<(), String> {
+    let disk_blob = load_ksrb_blob(staged_path)
+        .map_err(|e| format!("backup test-open read/decode failed: {e}"))?;
+    let (hdr, unwrapped_entropy) = unwrap_recovery_backup(&disk_blob, passphrase)
+        .map_err(|e| format!("backup test-open unwrap failed: {e:?}"))?;
+    if !bool::from(unwrapped_entropy.ct_eq(expected_entropy))
+        || !bool::from(hdr.r_pub.ct_eq(expected_r_pub))
+    {
+        return Err(
+            "backup test-open verification mismatch (entropy or r_pub); aborting commit"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Interactive paper `KSRK1` + UTF-8 terminal QR + optional `.ksrb` wrapped backup ceremony.
-/// Returns `(r_pub, pop_sig)` after zeroizing all secret recovery material (`entropy`, `r_seed`, passphrase).
+///
+/// When `backup_out` is set, stages the encrypted `.ksrb` to a sibling `create_new` `0600` temp
+/// file and immediately performs a full disk read-back test-open (`K-1`, `K-2`) BEFORE returning
+/// `(r_pub, pop_sig)` so the caller commits the file strictly AFTER `ENROLL_OK` / `RECOVERY_OK`.
 pub fn issue_recovery_anchor_interactive(
     handshake_hash: &[u8; 32],
     node_id: [u8; 8],
@@ -493,7 +596,7 @@ pub fn issue_recovery_anchor_interactive(
     backup_out: Option<&Path>,
     kdf_params: KsrbKdfParams,
     skip_typeback_for_test: bool,
-) -> Result<([u8; 32], [u8; 64]), String> {
+) -> Result<IssuedRecoveryAnchor, String> {
     let entropy = fill_nonzero_os_rng::<16>()?;
     let (mut r_seed, r_pub) = derive_recovery_keypair(&entropy);
     let pop_sig = sign_recovery_pop(&r_seed, handshake_hash);
@@ -518,7 +621,7 @@ pub fn issue_recovery_anchor_interactive(
     println!("========================================================================\n");
     let _ = io::stdout().flush();
 
-    if let Some(out_path) = backup_out {
+    let staged_backup = if let Some(out_path) = backup_out {
         let pass_rng = fill_nonzero_os_rng::<16>()?;
         let gen_pass = generate_bip39_passphrase(&pass_rng)
             .map_err(|e| format!("BIP-39 passphrase gen failed: {e:?}"))?;
@@ -558,12 +661,19 @@ pub fn issue_recovery_anchor_interactive(
         .map_err(|e| format!("failed to wrap .ksrb backup: {e:?}"))?;
         let armored = encode_ksrb_armor(&blob, None)
             .map_err(|e| format!("failed to armor .ksrb backup: {e:?}"))?;
-        write_ksrb_file_0600(out_path, &armored)?;
+        let staged = write_staged_ksrb_0600(out_path, &armored)?;
+        // K-1: Read back from disk, decode armor, unwrap with chosen passphrase, and verify
+        // entropy + r_pub BEFORE sending `enroll_commit 01` or `recovery_set 01`.
+        println!("[kestrel-cli] Running mandatory on-disk .ksrb test-open verification...");
+        test_open_staged_ksrb(&staged.tmp_path, &chosen, &entropy, &r_pub)?;
         println!(
-            "[kestrel-cli] Encrypted .ksrb backup saved (0600) to {}",
+            "[kestrel-cli] Staged .ksrb backup verified on disk (will commit to {} after radio confirmation).",
             out_path.display()
         );
-    }
+        Some(staged)
+    } else {
+        None
+    };
 
     if !skip_typeback_for_test {
         let typed = read_prompt_line(
@@ -575,7 +685,11 @@ pub fn issue_recovery_anchor_interactive(
             );
         }
     }
-    Ok((r_pub, pop_sig))
+    Ok(IssuedRecoveryAnchor {
+        r_pub,
+        pop_sig,
+        staged_backup,
+    })
 }
 
 /// Execute unified guarded enrollment (`ENROLL_WINDOW` -> `Noise_XX` v2 -> `@KS PINNED enroll`
@@ -656,10 +770,11 @@ pub fn run_enroll_flow<R: BufRead, W: Write>(
         st.anchor_epoch.saturating_add(1).max(1)
     };
 
+    let mut staged_backup: Option<StagedBackupFile> = None;
     let mut commit_cmd = if no_recovery {
         "enroll_commit 00".to_string()
     } else {
-        let (r_pub, pop_sig) = issue_recovery_anchor_interactive(
+        let issued = issue_recovery_anchor_interactive(
             sess.handshake_hash(),
             st.node_id,
             st.key_fp,
@@ -668,10 +783,11 @@ pub fn run_enroll_flow<R: BufRead, W: Write>(
             kdf_params,
             non_interactive_test,
         )?;
+        staged_backup = issued.staged_backup;
         format!(
             "enroll_commit 01 {} {}",
-            encode_hex(&r_pub),
-            encode_hex(&pop_sig)
+            encode_hex(&issued.r_pub),
+            encode_hex(&issued.pop_sig)
         )
     };
 
@@ -686,6 +802,9 @@ pub fn run_enroll_flow<R: BufRead, W: Write>(
     }
     let ok_line = await_physical_action(reader, "ENROLL COMMIT", "ENROLL_OK")?;
     save_pinned_radio(radios_path, port_path, sess.remote_static_pub())?;
+    if let Some(staged) = staged_backup {
+        staged.commit()?;
+    }
     println!("[kestrel-cli] Enrollment complete: {ok_line}");
     Ok(ok_line)
 }
@@ -695,7 +814,17 @@ pub fn run_enroll_flow<R: BufRead, W: Write>(
 pub enum RecoverySecretInput {
     /// Decoded 16-byte recovery entropy from a canonical `KSRK1-...` paper code.
     PaperEntropy(Zeroizing<[u8; 16]>),
+    /// `.ksrb` backup ALREADY unwrapped via Argon2id BEFORE `@KS RECOVER_INIT` (`K-3`), so even
+    /// heavy Argon2id parameters (`m <= 2 GiB`, `t <= 64`) never race the `15 s` `T_RECOVER_CHAL`
+    /// window; `header` is still verified against `RECOVER_CHAL` before signing `RECOVER_PROOF`.
+    PreUnwrappedBackup {
+        /// Validated 97-byte `.ksrb` header metadata.
+        header: KsrbHeader,
+        /// Unwrapped 16-byte recovery entropy (zeroized on drop).
+        entropy: Zeroizing<[u8; 16]>,
+    },
     /// Parsed 129-byte `.ksrb` wrapped backup + user passphrase (header verified against `RECOVER_CHAL` before Argon2id unwrap).
+    #[cfg_attr(not(test), allow(dead_code))]
     WrappedBackup {
         /// Validated 129-byte `.ksrb` payload.
         blob: [u8; KSRB_BINARY_LEN],
@@ -704,8 +833,39 @@ pub enum RecoverySecretInput {
     },
 }
 
+/// Read `@KS` lines until `expected_prefix` (or `ERR `) arrives within `timeout_secs`,
+/// retrying serial read timeouts and skipping unrelated async `@KS` events (`SF-4`).
+fn read_ks_expected_line<R: BufRead>(
+    reader: &mut R,
+    expected_prefix: &str,
+    timeout_secs: u64,
+    err_context: &str,
+) -> Result<String, String> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    while Instant::now() < deadline {
+        match read_ks_line(reader) {
+            Ok(resp) if resp == expected_prefix || resp.starts_with(expected_prefix) => {
+                return Ok(resp);
+            }
+            Ok(resp) if resp.starts_with("ERR ") => {
+                return Err(format!("{err_context} rejected by device: {resp}"));
+            }
+            Ok(_) => {}
+            Err(e) if e.starts_with("timeout") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(format!("timed out waiting for @KS {expected_prefix}"))
+}
+
 /// Execute two-factor identity-keeping recovery (`RECOVER_INIT` -> `RECOVER_CHAL` -> `RECOVER_PROOF`
-/// -> `RECOVER_READY` -> physical button -> `RECOVER_OK`), then immediately re-bond `client_key`!
+/// -> `RECOVER_READY` -> physical button -> `RECOVER_OK`), then immediately re-bond `client_key`.
+///
+/// Note (`K-4`): when recovering a factory-anchored unit (`chal.epoch == 0`), the radio requires
+/// mandatory rotation away from the factory anchor via `enroll_commit 01`. Because Condition 3
+/// already authenticated the factory anchor, this flow passes `accept_existing = true` to carry
+/// forward any pre-existing radio state while rotating the anchor; operators who want a clean
+/// slate may run `kestrel-cli wipe` afterwards.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn run_recover_flow<R: BufRead, W: Write>(
     reader: &mut R,
@@ -727,11 +887,9 @@ pub fn run_recover_flow<R: BufRead, W: Write>(
         .and_then(|()| writer.flush())
         .map_err(|e| format!("write RECOVER_INIT failed: {e}"))?;
 
-    let chal_line = read_ks_line(reader)?;
-    if chal_line.starts_with("ERR ") {
-        return Err(format!("RECOVER_INIT rejected by device: {chal_line}"));
-    }
+    let chal_line = read_ks_expected_line(reader, "RECOVER_CHAL ", 10, "RECOVER_INIT")?;
     let chal = parse_recover_chal(&chal_line)?;
+    let radio_key64 = encode_hex(&chal.radio_s_pub);
     let radio_key16 = encode_hex(chal.radio_s_pub.get(..8).unwrap_or(&[]));
     println!(
         "[kestrel-cli] Recovery challenge received | Node-ID {} | KEY {radio_key16} | Anchor #{}",
@@ -760,6 +918,10 @@ pub fn run_recover_flow<R: BufRead, W: Write>(
             }
             ent
         }
+        RecoverySecretInput::PreUnwrappedBackup { header, entropy } => {
+            verify_ksrb_header_matches_challenge(&header, &chal)?;
+            entropy
+        }
         RecoverySecretInput::WrappedBackup { blob, passphrase } => {
             let hdr =
                 parse_ksrb_header(&blob).map_err(|e| format!("invalid .ksrb header: {e:?}"))?;
@@ -787,7 +949,7 @@ pub fn run_recover_flow<R: BufRead, W: Write>(
         .and_then(|()| writer.flush())
         .map_err(|e| format!("write RECOVER_PROOF failed: {e}"))?;
 
-    let ready_line = read_ks_line(reader)?;
+    let ready_line = read_ks_expected_line(reader, "RECOVER_READY", 10, "RECOVER_PROOF")?;
     if ready_line != "RECOVER_READY" {
         return Err(format!(
             "RECOVER_PROOF rejected by device (expected RECOVER_READY): {ready_line}"
@@ -796,11 +958,17 @@ pub fn run_recover_flow<R: BufRead, W: Write>(
     let rec_ok = await_physical_action(reader, "RECOVER UNPAIR", "RECOVER_OK")?;
     println!("[kestrel-cli] Radio unpaired for recovery ({rec_ok}); re-bonding now...");
 
-    // 5. Immediately run Noise_XX v2 re-bond with `client_key` (Condition 3 target matches `new_s_pub`).
+    // 5. Immediately run Noise_XX v2 re-bond with `client_key` (Condition 3 target matches `new_s_pub`),
+    //    pinning all 256 bits (64 hex chars) of `chal.radio_s_pub` (`SF-3`).
     let (mut sess, _was_bonded) =
-        connect_with_boot_retry(reader, writer, client_key, None, false, Some(&radio_key16))?;
+        connect_with_boot_retry(reader, writer, client_key, None, false, Some(&radio_key64))?;
     if chal.epoch == 0 {
-        // Factory-anchored unit: MUST run `enroll` flow to rotate away from factory anchor!
+        // Factory-anchored unit (`K-4`): MUST run `enroll` flow to rotate away from factory anchor!
+        println!(
+            "[kestrel-cli] Factory anchor (epoch 0) recovered: entering mandatory enrollment \
+             rotation (accept_existing=true; Condition 3 verified this radio's factory anchor — \
+             run `kestrel-cli wipe` if you want a clean slate)."
+        );
         return run_enroll_flow(
             reader,
             writer,
@@ -827,7 +995,7 @@ pub fn run_recover_flow<R: BufRead, W: Write>(
             .get(..8)
             .and_then(|s| s.try_into().ok())
             .unwrap_or([0u8; 8]);
-        let (rotated_r_pub, pop_sig) = issue_recovery_anchor_interactive(
+        let issued = issue_recovery_anchor_interactive(
             sess.handshake_hash(),
             chal.node_id,
             key_fp,
@@ -838,14 +1006,17 @@ pub fn run_recover_flow<R: BufRead, W: Write>(
         )?;
         let cmd = format!(
             "recovery_set 01 {} {}",
-            encode_hex(&rotated_r_pub),
-            encode_hex(&pop_sig)
+            encode_hex(&issued.r_pub),
+            encode_hex(&issued.pop_sig)
         );
         let reply = send_encrypted_cmd(reader, writer, &mut sess, &cmd)?;
         if reply != "ok confirm_on_device" {
             return Err(format!("recovery_set rejected: {reply}"));
         }
         let rot_ok = await_physical_action(reader, "ROTATE RECOVERY KEY", "RECOVERY_OK")?;
+        if let Some(staged) = issued.staged_backup {
+            staged.commit()?;
+        }
         println!("[kestrel-cli] Recovery key rotated: {rot_ok}");
         return Ok(rot_ok);
     }
@@ -853,8 +1024,20 @@ pub fn run_recover_flow<R: BufRead, W: Write>(
     Ok("RECOVER_OK".to_string())
 }
 
+/// Pre-unwrap a `.ksrb` backup file BEFORE opening serial / sending `@KS RECOVER_INIT` (`K-3`),
+/// so heavy Argon2id KDF parameters never race `T_RECOVER_CHAL = 15 s`.
+pub fn preunwrap_ksrb_backup(
+    backup_path: &Path,
+    passphrase: &str,
+) -> Result<RecoverySecretInput, String> {
+    let blob = load_ksrb_blob(backup_path)?;
+    let (header, entropy) = unwrap_recovery_backup(&blob, passphrase)
+        .map_err(|e| format!("failed to unwrap .ksrb backup: {e:?}"))?;
+    Ok(RecoverySecretInput::PreUnwrappedBackup { header, entropy })
+}
+
 /// Interactive helper to collect either a `KSRK1` paper code or a `.ksrb` wrapped backup + passphrase
-/// BEFORE sending `@KS RECOVER_INIT`.
+/// (and pre-unwrap Argon2id BEFORE sending `@KS RECOVER_INIT`, `K-3`).
 pub fn collect_recovery_secret_interactive(
     backup_path: Option<&Path>,
 ) -> Result<RecoverySecretInput, String> {
@@ -862,16 +1045,20 @@ pub fn collect_recovery_secret_interactive(
         let blob = load_ksrb_blob(p)?;
         let hdr = parse_ksrb_header(&blob).map_err(|e| format!("invalid .ksrb header: {e:?}"))?;
         println!(
-            "[kestrel-cli] Loaded .ksrb backup | Node-ID {} | Radio KEY {} | Recovery Key #{}",
+            "[kestrel-cli] Loaded .ksrb backup | Node-ID {} | Radio KEY {} | Recovery Key #{} | Argon2id m={} MiB t={} p={}",
             encode_hex(&hdr.node_id),
             encode_hex(&hdr.key_fp),
-            hdr.anchor_epoch
+            hdr.anchor_epoch,
+            hdr.kdf.m_kib / 1024,
+            hdr.kdf.t,
+            hdr.kdf.p
         );
         let passphrase = read_secret_line("Enter .ksrb backup passphrase: ")?;
         if passphrase.is_empty() {
             return Err("empty passphrase".to_string());
         }
-        return Ok(RecoverySecretInput::WrappedBackup { blob, passphrase });
+        println!("[kestrel-cli] Unwrapping .ksrb backup before RECOVER_INIT...");
+        return preunwrap_ksrb_backup(p, &passphrase);
     }
     let code = read_secret_line(
         "Enter canonical KSRK1 recovery code (KSRK1-XXXX-...; never auto-corrected): ",
@@ -928,11 +1115,16 @@ pub fn run_bonded_v2b_subcommand<R: BufRead, W: Write>(
         "ble-id" => send_encrypted_cmd(reader, writer, sess, "ble_id"),
         "bond-list" => send_encrypted_cmd(reader, writer, sess, "bond_list"),
         "unpair" => {
-            let cmd = match rest.first() {
-                Some(slot) => format!("unpair {slot}"),
-                None => "unpair".to_string(),
-            };
-            send_encrypted_cmd(reader, writer, sess, &cmd)
+            // MF-2: Firmware `unpair` takes no arguments and unconditionally unpairs the caller's
+            // own slot. Refuse positional arguments loudly so an operator never accidentally
+            // unpairs themselves when intending `bond-revoke <slot_id>`.
+            if !rest.is_empty() {
+                return Err(
+                    "unpair takes no arguments and unpairs this client's own slot; use 'bond-revoke <slot_id>' to revoke another slot"
+                        .to_string(),
+                );
+            }
+            send_encrypted_cmd(reader, writer, sess, "unpair")
         }
         "bond-add" => {
             let pk_hex = rest
@@ -994,7 +1186,7 @@ pub fn run_bonded_v2b_subcommand<R: BufRead, W: Write>(
             let st_reply = send_encrypted_cmd(reader, writer, sess, "enroll_status")?;
             let st = parse_enroll_status(&st_reply)?;
             let next_epoch = st.anchor_epoch.saturating_add(1).max(1);
-            let (new_r_pub, pop_sig) = issue_recovery_anchor_interactive(
+            let issued = issue_recovery_anchor_interactive(
                 sess.handshake_hash(),
                 st.node_id,
                 st.key_fp,
@@ -1005,14 +1197,18 @@ pub fn run_bonded_v2b_subcommand<R: BufRead, W: Write>(
             )?;
             let cmd = format!(
                 "recovery_set 01 {} {}",
-                encode_hex(&new_r_pub),
-                encode_hex(&pop_sig)
+                encode_hex(&issued.r_pub),
+                encode_hex(&issued.pop_sig)
             );
             let reply = send_encrypted_cmd(reader, writer, sess, &cmd)?;
             if reply != "ok confirm_on_device" {
                 return Err(format!("recovery_set rejected: {reply}"));
             }
-            await_physical_action(reader, "SET RECOVERY ANCHOR", "RECOVERY_OK")
+            let ok_line = await_physical_action(reader, "SET RECOVERY ANCHOR", "RECOVERY_OK")?;
+            if let Some(staged) = issued.staged_backup {
+                staged.commit()?;
+            }
+            Ok(ok_line)
         }
         "recovery-clear" => {
             let reply = send_encrypted_cmd(reader, writer, sess, "recovery_clear")?;
@@ -1850,5 +2046,730 @@ mod tests {
         assert_eq!(srv_w.join().ok(), Some(true));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- PR 2b-ii first-pass audit probes (neon-2): C06, C07, C11, C12, C15, C16, C19 ---
+
+    #[test]
+    fn probe_pr2bii_typeback_rejects_non_canonical_ksrk1_length() {
+        // Kills C06: canonical_ksrk1 shorter than 45 chars must always return false.
+        assert!(!verify_ksrk1_typeback("AAAA-BBBB", "AAAA-BBBB"));
+        assert!(!verify_ksrk1_typeback("KSRK1-AAAA-BBBB", "AAAA-BBBB"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn probe_pr2bii_enroll_rejects_no_local_confirm_and_persists_pin_on_ok() {
+        // Kills C07 (local_confirm=0 guard) and C11 (save_pinned_radio after ENROLL_OK).
+        let dir =
+            std::env::temp_dir().join(format!("kestrel_v2b_p_c07_c11_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let radios_p = dir.join("known_radios.txt");
+        let _ = fs::remove_file(&radios_p);
+
+        let radio_priv = [0x44u8; 32];
+        let radio_pub = x25519_pub_from_priv(&radio_priv);
+        let client_priv = [0x22u8; 32];
+        let nid = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let digest = [0x5Au8; 32];
+
+        // Part 1 (C07): local_confirm=0 aborts BEFORE issuing enroll_commit.
+        let (c1, s1) = UnixStream::pair().ok().unwrap_or_else(|| unreachable!());
+        let _ = s1.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = c1.set_read_timeout(Some(Duration::from_secs(5)));
+        let srv1 = std::thread::spawn(move || {
+            let Ok(mut wr) = s1.try_clone() else {
+                return false;
+            };
+            let mut rdr = BufReader::new(s1);
+            let Some(mut sess) = mock_server_accept_xx2(&mut rdr, &mut wr, radio_priv, false)
+            else {
+                return false;
+            };
+            let mut line = String::new();
+            if rdr.read_line(&mut line).is_err() || line.trim() != "@KS PINNED enroll" {
+                return false;
+            }
+            let _ = writeln!(wr, "@KS PIN_OK enrolling=1");
+            let _ = wr.flush();
+            if mock_server_recv_msg(&mut rdr, &mut sess).as_deref() != Some("enroll_status") {
+                return false;
+            }
+            let st_reply = format!(
+                "ok enrolled_before=0 fresh=1 factory_anchor=0 anchor_epoch=0 local_confirm=0 node_id={} key_fp={} trust_digest={}",
+                encode_hex(&nid),
+                encode_hex(&radio_pub[..8]),
+                encode_hex(&digest)
+            );
+            mock_server_send_msg(&mut wr, &mut sess, &st_reply);
+            // Client must abort without sending enroll_commit.
+            mock_server_recv_msg(&mut rdr, &mut sess).is_none()
+        });
+        let Ok(mut c1_wr) = c1.try_clone() else {
+            return;
+        };
+        let mut c1_rdr = BufReader::new(c1);
+        let hs1 = connect_with_boot_retry(&mut c1_rdr, &mut c1_wr, client_priv, None, false, None);
+        assert!(hs1.is_ok());
+        if let Ok((mut sess, false)) = hs1 {
+            let res = run_enroll_flow(
+                &mut c1_rdr,
+                &mut c1_wr,
+                &mut sess,
+                &radios_p,
+                "/dev/mock_p1",
+                true,
+                false,
+                None,
+                KsrbKdfParams::FLOOR,
+                true,
+            );
+            assert!(matches!(res, Err(ref e) if e.contains("no_safe_confirm_hw")));
+        }
+        drop(c1_rdr);
+        drop(c1_wr);
+        assert_eq!(srv1.join().ok(), Some(true));
+        assert!(!radios_p.exists());
+
+        // Part 2 (C11): successful enroll MUST persist radio_pub in known_radios.txt.
+        let (c2, s2) = UnixStream::pair().ok().unwrap_or_else(|| unreachable!());
+        let _ = s2.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = c2.set_read_timeout(Some(Duration::from_secs(5)));
+        let srv2 = std::thread::spawn(move || {
+            let Ok(mut wr) = s2.try_clone() else {
+                return false;
+            };
+            let mut rdr = BufReader::new(s2);
+            let Some(mut sess) = mock_server_accept_xx2(&mut rdr, &mut wr, radio_priv, false)
+            else {
+                return false;
+            };
+            let mut line = String::new();
+            if rdr.read_line(&mut line).is_err() || line.trim() != "@KS PINNED enroll" {
+                return false;
+            }
+            let _ = writeln!(wr, "@KS PIN_OK enrolling=1");
+            let _ = wr.flush();
+            if mock_server_recv_msg(&mut rdr, &mut sess).as_deref() != Some("enroll_status") {
+                return false;
+            }
+            let st_reply = format!(
+                "ok enrolled_before=0 fresh=1 factory_anchor=0 anchor_epoch=0 local_confirm=1 node_id={} key_fp={} trust_digest={}",
+                encode_hex(&nid),
+                encode_hex(&radio_pub[..8]),
+                encode_hex(&digest)
+            );
+            mock_server_send_msg(&mut wr, &mut sess, &st_reply);
+            if mock_server_recv_msg(&mut rdr, &mut sess).as_deref() != Some("enroll_commit 00") {
+                return false;
+            }
+            mock_server_send_msg(&mut wr, &mut sess, "ok confirm_on_device");
+            let _ = writeln!(wr, "@KS ENROLL_OK bonded=true anchor=0 epoch=0");
+            let _ = wr.flush();
+            true
+        });
+        let Ok(mut c2_wr) = c2.try_clone() else {
+            return;
+        };
+        let mut c2_rdr = BufReader::new(c2);
+        let hs2 = connect_with_boot_retry(&mut c2_rdr, &mut c2_wr, client_priv, None, false, None);
+        assert!(hs2.is_ok());
+        if let Ok((mut sess, false)) = hs2 {
+            let res = run_enroll_flow(
+                &mut c2_rdr,
+                &mut c2_wr,
+                &mut sess,
+                &radios_p,
+                "/dev/mock_p1",
+                true,
+                false,
+                None,
+                KsrbKdfParams::FLOOR,
+                true,
+            );
+            assert!(res.is_ok());
+        }
+        drop(c2_rdr);
+        drop(c2_wr);
+        assert_eq!(srv2.join().ok(), Some(true));
+        assert_eq!(
+            crate::lookup_pinned_radio(&radios_p, "/dev/mock_p1"),
+            Ok(Some(radio_pub))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn probe_pr2bii_recover_expect_radio_factory_rotation_and_owner_pin() {
+        // Kills C12 (expect_radio mismatch), C15 (epoch==0 mandatory factory rotation),
+        // and C19 (owner recovery persists pinned radio).
+        let dir =
+            std::env::temp_dir().join(format!("kestrel_v2b_p_c12_c15_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let radios_p = dir.join("known_radios.txt");
+        let _ = fs::remove_file(&radios_p);
+
+        let radio_priv = [0x53u8; 32];
+        let radio_pub = x25519_pub_from_priv(&radio_priv);
+        let client_priv = [0x63u8; 32];
+        let client_pub = x25519_pub_from_priv(&client_priv);
+        let nid = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0];
+        let digest = [0xA5u8; 32];
+        let chal_bytes = [0x88u8; 16];
+        let rec_ent = [0x39u8; 16];
+        let (_, r_pub) = derive_recovery_keypair(&rec_ent);
+
+        // Part 1 (C12): mismatched expect_radio aborts BEFORE sending RECOVER_PROOF.
+        let (c1, s1) = UnixStream::pair().ok().unwrap_or_else(|| unreachable!());
+        let _ = s1.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = c1.set_read_timeout(Some(Duration::from_secs(5)));
+        let srv1 = std::thread::spawn(move || {
+            let Ok(mut wr) = s1.try_clone() else {
+                return false;
+            };
+            let mut rdr = BufReader::new(s1);
+            let mut line = String::new();
+            if rdr.read_line(&mut line).is_err() {
+                return false;
+            }
+            let _ = writeln!(
+                wr,
+                "@KS RECOVER_CHAL {} {} {} 2 {}",
+                encode_hex(&chal_bytes),
+                encode_hex(&nid),
+                encode_hex(&radio_pub),
+                encode_hex(&r_pub)
+            );
+            let _ = wr.flush();
+            line.clear();
+            rdr.read_line(&mut line).unwrap_or(1) == 0
+        });
+        let Ok(mut c1_wr) = c1.try_clone() else {
+            return;
+        };
+        let mut c1_rdr = BufReader::new(c1);
+        let res1 = run_recover_flow(
+            &mut c1_rdr,
+            &mut c1_wr,
+            client_priv,
+            RecoverySecretInput::PaperEntropy(Zeroizing::new(rec_ent)),
+            &radios_p,
+            "/dev/mock_p2",
+            Some("0000000000000000"),
+            None,
+            false,
+            KsrbKdfParams::FLOOR,
+            true,
+        );
+        drop(c1_rdr);
+        drop(c1_wr);
+        assert!(matches!(res1, Err(ref e) if e.contains("FINGERPRINT MISMATCH")));
+        assert_eq!(srv1.join().ok(), Some(true));
+
+        // Part 2 (C15): factory-anchored (epoch=0) recovery MUST enter `@KS PINNED enroll` + `enroll_commit 01`.
+        let (c2, s2) = UnixStream::pair().ok().unwrap_or_else(|| unreachable!());
+        let _ = s2.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = c2.set_read_timeout(Some(Duration::from_secs(5)));
+        let srv2 = std::thread::spawn(move || {
+            let Ok(mut wr) = s2.try_clone() else {
+                return false;
+            };
+            let mut rdr = BufReader::new(s2);
+            let mut line = String::new();
+            if rdr.read_line(&mut line).is_err() {
+                return false;
+            }
+            let _ = writeln!(
+                wr,
+                "@KS RECOVER_CHAL {} {} {} 0 {}",
+                encode_hex(&chal_bytes),
+                encode_hex(&nid),
+                encode_hex(&radio_pub),
+                encode_hex(&r_pub)
+            );
+            let _ = wr.flush();
+            line.clear();
+            if rdr.read_line(&mut line).is_err() || !line.starts_with("@KS RECOVER_PROOF ") {
+                return false;
+            }
+            let _ = writeln!(wr, "@KS RECOVER_READY");
+            let _ = writeln!(wr, "@KS RECOVER_OK");
+            let _ = wr.flush();
+
+            let Some(mut sess) = mock_server_accept_xx2(&mut rdr, &mut wr, radio_priv, false)
+            else {
+                return false;
+            };
+            line.clear();
+            if rdr.read_line(&mut line).is_err() || line.trim() != "@KS PINNED enroll" {
+                return false;
+            }
+            let _ = writeln!(wr, "@KS PIN_OK enrolling=1");
+            let _ = wr.flush();
+            if mock_server_recv_msg(&mut rdr, &mut sess).as_deref() != Some("enroll_status") {
+                return false;
+            }
+            let st_reply = format!(
+                "ok enrolled_before=1 fresh=0 factory_anchor=1 anchor_epoch=0 local_confirm=1 node_id={} key_fp={} trust_digest={}",
+                encode_hex(&nid),
+                encode_hex(&radio_pub[..8]),
+                encode_hex(&digest)
+            );
+            mock_server_send_msg(&mut wr, &mut sess, &st_reply);
+            let Some(commit_cmd) = mock_server_recv_msg(&mut rdr, &mut sess) else {
+                return false;
+            };
+            if !commit_cmd.starts_with("enroll_commit 01 ") {
+                return false;
+            }
+            mock_server_send_msg(&mut wr, &mut sess, "ok confirm_on_device");
+            let _ = writeln!(wr, "@KS ENROLL_OK bonded=true anchor=1 epoch=1");
+            let _ = wr.flush();
+            true
+        });
+        let Ok(mut c2_wr) = c2.try_clone() else {
+            return;
+        };
+        let mut c2_rdr = BufReader::new(c2);
+        let res2 = run_recover_flow(
+            &mut c2_rdr,
+            &mut c2_wr,
+            client_priv,
+            RecoverySecretInput::PaperEntropy(Zeroizing::new(rec_ent)),
+            &radios_p,
+            "/dev/mock_p2_fac",
+            None,
+            None,
+            false,
+            KsrbKdfParams::FLOOR,
+            true,
+        );
+        drop(c2_rdr);
+        drop(c2_wr);
+        assert_eq!(
+            res2.as_deref(),
+            Ok("ENROLL_OK bonded=true anchor=1 epoch=1")
+        );
+        assert_eq!(srv2.join().ok(), Some(true));
+
+        // Part 3 (C19): owner-anchored (epoch=2, no rotation) recovery MUST persist pinned radio.
+        let (c3, s3) = UnixStream::pair().ok().unwrap_or_else(|| unreachable!());
+        let _ = s3.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = c3.set_read_timeout(Some(Duration::from_secs(5)));
+        let srv3 = std::thread::spawn(move || {
+            let Ok(mut wr) = s3.try_clone() else {
+                return false;
+            };
+            let mut rdr = BufReader::new(s3);
+            let mut line = String::new();
+            if rdr.read_line(&mut line).is_err()
+                || line.trim() != format!("@KS RECOVER_INIT {}", encode_hex(&client_pub))
+            {
+                return false;
+            }
+            let _ = writeln!(
+                wr,
+                "@KS RECOVER_CHAL {} {} {} 2 {}",
+                encode_hex(&chal_bytes),
+                encode_hex(&nid),
+                encode_hex(&radio_pub),
+                encode_hex(&r_pub)
+            );
+            let _ = wr.flush();
+            line.clear();
+            if rdr.read_line(&mut line).is_err() || !line.starts_with("@KS RECOVER_PROOF ") {
+                return false;
+            }
+            let _ = writeln!(wr, "@KS RECOVER_READY");
+            let _ = writeln!(wr, "@KS RECOVER_OK");
+            let _ = wr.flush();
+            let Some(_sess) = mock_server_accept_xx2(&mut rdr, &mut wr, radio_priv, false) else {
+                return false;
+            };
+            line.clear();
+            if rdr.read_line(&mut line).is_err() || line.trim() != "@KS PINNED" {
+                return false;
+            }
+            let _ = writeln!(wr, "@KS PIN_OK slot=0");
+            let _ = wr.flush();
+            true
+        });
+        let Ok(mut c3_wr) = c3.try_clone() else {
+            return;
+        };
+        let mut c3_rdr = BufReader::new(c3);
+        let res3 = run_recover_flow(
+            &mut c3_rdr,
+            &mut c3_wr,
+            client_priv,
+            RecoverySecretInput::PaperEntropy(Zeroizing::new(rec_ent)),
+            &radios_p,
+            "/dev/mock_p2_own",
+            None,
+            None,
+            false,
+            KsrbKdfParams::FLOOR,
+            true,
+        );
+        drop(c3_rdr);
+        drop(c3_wr);
+        assert_eq!(res3.as_deref(), Ok("RECOVER_OK"));
+        assert_eq!(srv3.join().ok(), Some(true));
+        assert_eq!(
+            crate::lookup_pinned_radio(&radios_p, "/dev/mock_p2_own"),
+            Ok(Some(radio_pub))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_pr2bii_bond_add_rejects_invalid_slot_label() {
+        // Kills C16: invalid label (spaces or >16 chars) rejected before sending bond_add.
+        let (c_sock, s_sock) = UnixStream::pair().ok().unwrap_or_else(|| unreachable!());
+        let _ = s_sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = c_sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let radio_priv = [0x73u8; 32];
+        let radio_pub = x25519_pub_from_priv(&radio_priv);
+        let client_priv = [0x83u8; 32];
+        let srv = std::thread::spawn(move || {
+            let Ok(mut wr) = s_sock.try_clone() else {
+                return false;
+            };
+            let mut rdr = BufReader::new(s_sock);
+            let Some(mut sess) = mock_server_accept_xx2(&mut rdr, &mut wr, radio_priv, true) else {
+                return false;
+            };
+            // Client must reject bad label locally and never send bond_add.
+            mock_server_recv_msg(&mut rdr, &mut sess).is_none()
+        });
+        let Ok(mut c_wr) = c_sock.try_clone() else {
+            return;
+        };
+        let mut c_rdr = BufReader::new(c_sock);
+        let hs = connect_with_boot_retry(
+            &mut c_rdr,
+            &mut c_wr,
+            client_priv,
+            Some(radio_pub),
+            false,
+            None,
+        );
+        assert!(hs.is_ok());
+        if let Ok((mut sess, true)) = hs {
+            let peer2 = encode_hex(&x25519_pub_from_priv(&[0x93u8; 32]));
+            let bad = run_bonded_v2b_subcommand(
+                &mut c_rdr,
+                &mut c_wr,
+                &mut sess,
+                "bond-add",
+                &[peer2, "bad label with spaces".to_string()],
+                Path::new("/tmp/unused_radios"),
+                "/dev/mock_lbl",
+                None,
+                KsrbKdfParams::FLOOR,
+                true,
+            );
+            assert!(matches!(bad, Err(ref e) if e.contains("invalid slot label")));
+        }
+        drop(c_rdr);
+        drop(c_wr);
+        assert_eq!(srv.join().ok(), Some(true));
+    }
+
+    // --- PR 2b-ii audit-delta regressions: C01 (SF-5), MF-2, SF-2, SF-4 ---
+
+    struct ZeroRng;
+    impl CryptoRng for ZeroRng {
+        fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), kestrel_hal::RngError> {
+            for b in dest {
+                *b = 0;
+            }
+            Ok(())
+        }
+    }
+
+    struct NonZeroRng;
+    impl CryptoRng for NonZeroRng {
+        fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), kestrel_hal::RngError> {
+            for (i, b) in dest.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_add(1);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn pr2bii_sf5_fill_nonzero_rng_kills_c01_zero_guard() {
+        let mut z = ZeroRng;
+        assert!(fill_nonzero_rng::<32, _>(&mut z).is_err());
+        let mut ok = NonZeroRng;
+        let out = fill_nonzero_rng::<32, _>(&mut ok);
+        assert!(out.is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pr2bii_mf2_unpair_rejects_positional_slot_arg() {
+        let (c_sock, s_sock) = UnixStream::pair().ok().unwrap_or_else(|| unreachable!());
+        let _ = s_sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = c_sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let radio_priv = [0x74u8; 32];
+        let radio_pub = x25519_pub_from_priv(&radio_priv);
+        let client_priv = [0x84u8; 32];
+        let srv = std::thread::spawn(move || {
+            let Ok(mut wr) = s_sock.try_clone() else {
+                return false;
+            };
+            let mut rdr = BufReader::new(s_sock);
+            let Some(mut sess) = mock_server_accept_xx2(&mut rdr, &mut wr, radio_priv, true) else {
+                return false;
+            };
+            // Client must reject `unpair 1` locally without sending any command.
+            mock_server_recv_msg(&mut rdr, &mut sess).is_none()
+        });
+        let Ok(mut c_wr) = c_sock.try_clone() else {
+            return;
+        };
+        let mut c_rdr = BufReader::new(c_sock);
+        let hs = connect_with_boot_retry(
+            &mut c_rdr,
+            &mut c_wr,
+            client_priv,
+            Some(radio_pub),
+            false,
+            None,
+        );
+        assert!(hs.is_ok());
+        if let Ok((mut sess, true)) = hs {
+            let err = run_bonded_v2b_subcommand(
+                &mut c_rdr,
+                &mut c_wr,
+                &mut sess,
+                "unpair",
+                &["1".to_string()],
+                Path::new("/tmp/unused_radios"),
+                "/dev/mock_unpair",
+                None,
+                KsrbKdfParams::FLOOR,
+                true,
+            );
+            assert!(matches!(err, Err(ref e) if e.contains("bond-revoke")));
+        }
+        drop(c_rdr);
+        drop(c_wr);
+        assert_eq!(srv.join().ok(), Some(true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pr2bii_sf2_k1_k2_staged_backup_test_open_and_atomic_commit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("kestrel_v2b_sf2_k1_k2_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let ksrb_p = dir.join("existing.ksrb");
+        let radios_p = dir.join("known_radios.txt");
+
+        // Pre-create with permissive 0644 mode and sentinel old backup content.
+        assert!(fs::write(&ksrb_p, "OLD-ANCHOR-BACKUP-DO-NOT-CLOBBER").is_ok());
+        assert!(fs::set_permissions(&ksrb_p, fs::Permissions::from_mode(0o644)).is_ok());
+        assert!(fs::write(&radios_p, "/dev/p1 1111\n/dev/p2 2222\n").is_ok());
+        assert!(fs::set_permissions(&radios_p, fs::Permissions::from_mode(0o644)).is_ok());
+
+        // SF-2: remove_pinned_radio tightens existing 0644 known_radios.txt to 0600.
+        assert!(remove_pinned_radio(&radios_p, "/dev/p1").is_ok());
+        let m_radios = fs::metadata(&radios_p).map(|m| m.permissions().mode() & 0o777);
+        assert_eq!(m_radios.ok(), Some(0o600));
+
+        // Build a real armored .ksrb payload to test K-1 (test-open) + K-2 (staged commit/drop).
+        let ent = [0x42u8; 16];
+        let (_, r_pub) = derive_recovery_keypair(&ent);
+        let blob = wrap_recovery_backup(
+            &ent,
+            "abandon ability able about above absent absorb",
+            KsrbKdfParams::FLOOR,
+            [0x11u8; 16],
+            [0x22u8; 12],
+            2,
+            [0x01u8; 8],
+            [0x02u8; 8],
+        )
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+        let armored = encode_ksrb_armor(&blob, None)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+
+        // K-2 (abort path): stage -> verify test-open (K-1) -> drop WITHOUT commit ->
+        // original backup MUST remain untouched and temp file MUST be deleted!
+        let tmp_copy = {
+            let staged = write_staged_ksrb_0600(&ksrb_p, &armored)
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+            let tmp_mode = fs::metadata(&staged.tmp_path).map(|m| m.permissions().mode() & 0o777);
+            assert_eq!(tmp_mode.ok(), Some(0o600));
+            assert!(test_open_staged_ksrb(
+                &staged.tmp_path,
+                "abandon ability able about above absent absorb",
+                &ent,
+                &r_pub,
+            )
+            .is_ok());
+            // K-1 negative checks: wrong passphrase or wrong expected entropy must fail test-open!
+            assert!(
+                test_open_staged_ksrb(&staged.tmp_path, "wrong passphrase", &ent, &r_pub).is_err()
+            );
+            let mut wrong_ent = ent;
+            wrong_ent[0] ^= 0xFF;
+            assert!(test_open_staged_ksrb(
+                &staged.tmp_path,
+                "abandon ability able about above absent absorb",
+                &wrong_ent,
+                &r_pub,
+            )
+            .is_err());
+            staged.tmp_path.clone()
+        };
+        assert!(
+            !tmp_copy.exists(),
+            "dropped staged .ksrb temp must be cleaned up"
+        );
+        assert_eq!(
+            fs::read_to_string(&ksrb_p).ok().as_deref(),
+            Some("OLD-ANCHOR-BACKUP-DO-NOT-CLOBBER"),
+            "aborted rotation must NEVER overwrite pre-existing .ksrb backup"
+        );
+
+        // K-2 (commit path): stage -> commit() -> atomically replaces target with 0600 file!
+        let staged2 = write_staged_ksrb_0600(&ksrb_p, &armored)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        assert!(staged2.commit().is_ok());
+        assert_eq!(
+            fs::metadata(&ksrb_p)
+                .map(|m| m.permissions().mode() & 0o777)
+                .ok(),
+            Some(0o600)
+        );
+        assert_eq!(load_ksrb_blob(&ksrb_p).ok(), Some(blob));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pr2bii_k3_preunwrap_ksrb_before_recover_init_verifies_header_without_kdf_in_window() {
+        let dir =
+            std::env::temp_dir().join(format!("kestrel_v2b_k3_preunwrap_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let ksrb_p = dir.join("backup.ksrb");
+        let radios_p = dir.join("known_radios.txt");
+
+        let radio_priv = [0x58u8; 32];
+        let radio_pub = x25519_pub_from_priv(&radio_priv);
+        let client_priv = [0x68u8; 32];
+        let nid = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
+        let chal_bytes = [0x77u8; 16];
+        let rec_ent = [0x49u8; 16];
+        let (_, r_pub) = derive_recovery_keypair(&rec_ent);
+
+        let key_fp: [u8; 8] = radio_pub[..8].try_into().unwrap_or([0u8; 8]);
+        let blob = wrap_recovery_backup(
+            &rec_ent,
+            "abandon ability able about above absent absorb",
+            KsrbKdfParams::FLOOR,
+            [0x31u8; 16],
+            [0x32u8; 12],
+            3,
+            nid,
+            key_fp,
+        )
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+        let armored = encode_ksrb_armor(&blob, None)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        assert!(fs::write(&ksrb_p, &armored).is_ok());
+
+        // K-3: Unwrap BEFORE opening serial / sending RECOVER_INIT.
+        let pre = preunwrap_ksrb_backup(&ksrb_p, "abandon ability able about above absent absorb")
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+
+        let (c_sock, s_sock) = UnixStream::pair().ok().unwrap_or_else(|| unreachable!());
+        let _ = s_sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = c_sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let srv = std::thread::spawn(move || {
+            let Ok(mut wr) = s_sock.try_clone() else {
+                return false;
+            };
+            let mut rdr = BufReader::new(s_sock);
+            let mut line = String::new();
+            if rdr.read_line(&mut line).is_err() || !line.starts_with("@KS RECOVER_INIT ") {
+                return false;
+            }
+            // Interleave async noise before RECOVER_CHAL and RECOVER_READY (also exercises SF-4).
+            let _ = writeln!(wr, "@KS BR_UP slot=0");
+            let _ = writeln!(
+                wr,
+                "@KS RECOVER_CHAL {} {} {} 3 {}",
+                encode_hex(&chal_bytes),
+                encode_hex(&nid),
+                encode_hex(&radio_pub),
+                encode_hex(&r_pub)
+            );
+            let _ = wr.flush();
+            line.clear();
+            if rdr.read_line(&mut line).is_err() || !line.starts_with("@KS RECOVER_PROOF ") {
+                return false;
+            }
+            let _ = writeln!(wr, "@KS BR_UP slot=0");
+            let _ = writeln!(wr, "@KS RECOVER_READY");
+            let _ = writeln!(wr, "@KS RECOVER_OK");
+            let _ = wr.flush();
+            let Some(_sess) = mock_server_accept_xx2(&mut rdr, &mut wr, radio_priv, false) else {
+                return false;
+            };
+            line.clear();
+            if rdr.read_line(&mut line).is_err() || line.trim() != "@KS PINNED" {
+                return false;
+            }
+            let _ = writeln!(wr, "@KS PIN_OK slot=0");
+            let _ = wr.flush();
+            true
+        });
+        let Ok(mut c_wr) = c_sock.try_clone() else {
+            return;
+        };
+        let mut c_rdr = BufReader::new(c_sock);
+        let res = run_recover_flow(
+            &mut c_rdr,
+            &mut c_wr,
+            client_priv,
+            pre,
+            &radios_p,
+            "/dev/mock_k3",
+            None,
+            None,
+            false,
+            KsrbKdfParams::FLOOR,
+            true,
+        );
+        drop(c_rdr);
+        drop(c_wr);
+        assert_eq!(res.as_deref(), Ok("RECOVER_OK"));
+        assert_eq!(srv.join().ok(), Some(true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr2bii_sf4_read_ks_expected_line_skips_unrelated_async_events() {
+        let mut cursor =
+            io::Cursor::new(b"[KESTREL] noise\n@KS BR_UP slot=0\n@KS RECOVER_READY\n".as_slice());
+        let got = read_ks_expected_line(&mut cursor, "RECOVER_READY", 2, "RECOVER_PROOF");
+        assert_eq!(got.as_deref(), Ok("RECOVER_READY"));
     }
 }

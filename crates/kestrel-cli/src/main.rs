@@ -540,7 +540,7 @@ fn print_usage() {
          Usage:\n  \
            kestrel-cli web [--host 127.0.0.1] [--port 8765]\n  \
            kestrel-cli ports\n  \
-           kestrel-cli --port <serial_dev> [--key <path>] [--yes] [--trust-bonded] [--expect-radio <16hex>] <enroll [--no-recovery] [--accept-existing] [--backup-out <path.ksrb>] | recover [--backup <path.ksrb>] [--no-rotate] [--backup-out <path.ksrb>] | session <status|chat|cmd <args...>> | pair | status | chat | cmd <args...> | ble-id | bond-list | bond-add <64hex> [label] | bond-revoke <slot_id> | session-add <64hex> | recovery-rotate [--backup-out <path.ksrb>] | recovery-clear | wipe | unpair [slot_id] | ble-bridge [on|off|status] | ble-bridge-allow [list|add <16hex>|del <16hex>|clear] | ble-uplink [on <16hex>|off|status] | mesh [auto|<8hex>|status] | ota-check <pub_hex_64> <board_id> <min_sec_ver> <manifest>>\n  \
+           kestrel-cli --port <serial_dev> [--key <path>] [--yes] [--trust-bonded] [--expect-radio <16hex>] <enroll [--no-recovery] [--accept-existing] [--backup-out <path.ksrb>] | recover [--backup <path.ksrb>] [--no-rotate] [--backup-out <path.ksrb>] | session <status|chat|cmd <args...>> | pair | status | chat | cmd <args...> | ble-id | bond-list | bond-add <64hex> [label] | bond-revoke <slot_id> | session-add <64hex> | recovery-rotate [--backup-out <path.ksrb>] | recovery-clear | wipe | unpair | ble-bridge [on|off|status] | ble-bridge-allow [list|add <16hex>|del <16hex>|clear] | ble-uplink [on <16hex>|off|status] | mesh [auto|<8hex>|status] | ota-check <pub_hex_64> <board_id> <min_sec_ver> <manifest>>\n  \
            kestrel-cli recovery-verify-backup <path.ksrb>\n  \
            kestrel-cli bridge <port_a> <port_b> [duration_secs]\n  \
            kestrel-cli monitor [--duration <secs>] <port1> [port2 ...]\n  \
@@ -1465,15 +1465,23 @@ fn run() -> Result<(), String> {
         None
     };
 
-    let resolved_key_path = match key_path {
-        Some(p) => p,
-        None => default_key_path()?,
-    };
-    let client_key = if subcmd == "session" {
-        // `D2` per-session ephemeral RAM-only static key (never written to disk).
-        v2b::fill_nonzero_os_rng::<32>()?
+    let (resolved_key_path, client_key) = if subcmd == "session" {
+        // SF-1: Honor explicit `--key <path>` for delegated `session-add` invocations;
+        // otherwise generate an ephemeral per-session RAM-only key (never written to disk).
+        if let Some(p) = key_path {
+            let key = load_or_create_client_key(&p)?;
+            (p, key)
+        } else {
+            let dummy_path = default_key_path().unwrap_or_default();
+            (dummy_path, v2b::fill_nonzero_os_rng::<32>()?)
+        }
     } else {
-        load_or_create_client_key(&resolved_key_path)?
+        let p = match key_path {
+            Some(p) => p,
+            None => default_key_path()?,
+        };
+        let key = load_or_create_client_key(&p)?;
+        (p, key)
     };
     let radios_path = known_radios_path(&resolved_key_path);
     let pinned_radio_pub = if matches!(subcmd, "session" | "recover") {
