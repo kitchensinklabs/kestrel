@@ -20,7 +20,9 @@
  * Run with: proverif formal/kestrel_companion_xx.pv
  *)
 
-set reconstructTrace = false.
+(* Trace reconstruction enabled so reachability sanity queries S1/S2 construct concrete
+ * pre-compromise honest execution traces (`is false.`) instead of `cannot be proved.`. *)
+set reconstructTrace = true.
 
 free c : channel.
 free sync_done : channel [private].
@@ -93,6 +95,20 @@ query pkC : dh_pub, pkR : dh_pub, eC : dh_pub, eR : dh_pub,
 query pkR : dh_pub, pkC : dh_pub, m : bitstring;
     event(RadioAcceptCmd(pkR, pkC, m))
     ==> event(ClientSendCmd(pkC, pkR, m)) || event(Compromise).
+
+(* --- Reachability Sanity Queries (Non-Vacuity Guard, PR 2a Follow-Up) ---
+ * Each query below MUST evaluate to `is false.`, proving ProVerif reconstructs a concrete
+ * pre-compromise (phase 0) honest run through XX1V2 -> XX2V2 -> XX3V2 -> SASV2 -> cmd.
+ * If a protocol modeling typo makes the honest run stall, these flip to `is true.` and fail CI. *)
+
+(* S1: Honest pre-compromise run reaches ClientVerifiedReveal *)
+query pkC : dh_pub, pkR : dh_pub, eC : dh_pub, eR : dh_pub,
+      cR : bitstring, nR : bitstring, nC : bitstring, s : bitstring;
+    event(ClientVerifiedReveal(pkC, pkR, eC, eR, cR, nR, nC, s)) ==> event(Compromise).
+
+(* S2: Honest pre-compromise run delivers secret_companion_cmd to RadioAcceptCmd *)
+query pkR : dh_pub, pkC : dh_pub;
+    event(RadioAcceptCmd(pkR, pkC, secret_companion_cmd)) ==> event(Compromise).
 
 (* --- Protocol Roles --- *)
 

@@ -9,7 +9,7 @@ This directory contains four ProVerif 2.05 applied pi-calculus models of Kestrel
 
 ## Verified Properties (Exact Scope, `KA-43`)
 
-All 10 queries verified by CI (`10/10 true`):
+All 10 safety/correspondence queries verified by CI (`10/10 true`), plus 2 pre-compromise reachability sanity queries (`2/2 is false.` — proving honest execution completes and safety proofs are non-vacuous):
 
 1. **DM Secrecy & Forward Secrecy (`kestrel_v1.pv`: `query attacker(secret_dm_msg)`):** Active Dolev-Yao adversary cannot recover `secret_dm_msg` even when both nodes' long-term static X25519 private keys (`skA`, `skB`) are leaked in `phase 1`.
 2. **DM Authentication Correspondence (`kestrel_v1.pv`: `event(RecvDM) ==> event(SendDM) || event(Compromise)`):** Non-injective correspondence under identity-bound Noise prologues in a single-session (unreplicated) run.
@@ -21,6 +21,11 @@ All 10 queries verified by CI (`10/10 true`):
 8. **Companion v2 Responder Commit-Before-Reveal (`kestrel_companion_xx.pv`: `RadioReveal ==> RadioCommit || Compromise`):** Radio only reveals `nonce_r` and derives SAS after committing `commit_r` in `msg2`.
 9. **Companion v2 Initiator Nonce-Before-Reveal (`kestrel_companion_xx.pv`: `RadioReveal ==> ClientCommitNonce || Compromise`):** Radio only reveals `nonce_r` and derives SAS after receiving the client's `nonce_c` committed against that exact `commit_r` in `msg3`.
 10. **Companion v2 Command Authenticity (`kestrel_companion_xx.pv`: `RadioAcceptCmd ==> ClientSendCmd || Compromise`):** Radio only accepts an encrypted companion command genuinely sent by the paired client prior to compromise.
+
+### Reachability Sanity Queries (Non-Vacuity Guard)
+
+11. **Companion v2 Honest Reveal Reachability (`kestrel_companion_xx.pv`: `ClientVerifiedReveal ==> Compromise`, expected `is false.`):** ProVerif reconstructs a concrete pre-compromise (`phase 0`) honest run reaching `ClientVerifiedReveal`.
+12. **Companion v2 Honest End-to-End Command Reachability (`kestrel_companion_xx.pv`: `RadioAcceptCmd(..., secret_companion_cmd) ==> Compromise`, expected `is false.`):** ProVerif reconstructs a concrete pre-compromise (`phase 0`) honest run delivering `secret_companion_cmd` through `XX1V2 -> XX2V2 -> XX3V2 -> SASV2 -> cmd` to `RadioAcceptCmd` (proving Q1–Q4 cannot pass vacuously due to a stalled handshake).
 
 ## Explicit Scope Boundaries (Not Modeled in These `.pv` Files)
 
