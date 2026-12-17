@@ -426,6 +426,11 @@ impl<const MAX_ADMINS: usize, const MAX_OTA_KEYS: usize> AdminController<MAX_ADM
         self.admin_pubkeys.iter().flatten().count()
     }
 
+    /// Iterate over all currently authorized remote admin Ed25519 public keys (public metadata only).
+    pub fn admin_pubkeys_iter(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
+        self.admin_pubkeys.iter().flatten().copied()
+    }
+
     /// Current monotonic OTA anti-rollback security version floor (`RFC-0005 §6`).
     #[must_use]
     pub const fn current_security_version(&self) -> u32 {

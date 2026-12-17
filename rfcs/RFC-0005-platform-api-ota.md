@@ -87,7 +87,47 @@ To eliminate offline 6-digit SAS grinding by an active cable or transport interp
 | Not `Authorized` | `@KS MSG <hex>` | — | Unchanged | `@KS ERR unauthorized` |
 | Any | Unknown `@KS <op>` | — | Unchanged | `@KS ERR unknown_op` |
 
-5. **Initiator State-Transition Table:** `Init` → send `@KS XX1V2` → `AwaitXx2` → receive `@KS XX2V2`, immediately send `@KS XX3V2` (zero user prompt) entering `AwaitReveal` (`CompanionPendingReveal`) → receive `@KS SASV2 <06d> <auth> <32hex nonce_r>`, call `verify_reveal(nonce_r)` (runs on **both** first pairing and bonded reconnect; mismatch zeroizes & aborts with no SAS shown) → `VerifiedSas` → if `auth == true` verify `known_radios` (mandatory typed `KEY` / `--expect-radio <16hex>` if local pin missing) → `Authorized`; if `auth == false` check `--expect-radio <16hex>` if set, display SAS + 16-hex `KEY` for comparison → `AwaitAuthOk` → on `@KS AUTH_OK` durably pin radio & send `@KS PINNED` (zero user prompt) → `AwaitPinOk` → on `@KS PIN_OK` → `Authorized`.
+5. **Initiator State-Transition Table:** `Init` → send `@KS XX1V2` → `AwaitXx2` → receive `@KS XX2V2`, immediately send `@KS XX3V2` (zero user prompt) entering `AwaitReveal` (`CompanionPendingReveal`) → receive `@KS SASV2 <06d> <auth> <32hex nonce_r>`, call `verify_reveal(nonce_r)` (runs on **both** first pairing and bonded reconnect; mismatch zeroizes & aborts with no SAS shown) → `VerifiedSas` → if `auth == true` verify `known_radios` (mandatory typed `KEY` / `--expect-radio <16hex>` if local pin missing) → `Authorized`; if `auth == false` check `--expect-radio <16hex>` if set, display SAS + 16-hex `KEY` for comparison → `AwaitAuthOk` → on `@KS AUTH_OK` durably pin radio & send `@KS PINNED [enroll|session]` (zero user prompt) → `AwaitPinOk` → on `@KS PIN_OK` → `Enrolling` / `EphemeralSession` / `Authorized`.
+
+### 2.3 Guarded Enrollment, Multi-Slot Bonds (`KCS1`), & Ephemeral Sessions (`D2`)
+1. **Guarded Physical Bootstrap (`ENROLL_WINDOW`, `E1`):**
+   - `ENROLL_WINDOW` (`120 s` human timer) opens **ONLY** via deliberate physical radio action (`3 s` button hold or UI menu **"Enroll Companion"**) and is **NEVER** auto-opened on power-on, reset, or USB plug-in.
+   - Gates unbonded `XX1V2` and `RECOVER_INIT` (returns `@KS ERR enroll_window_closed` outside window). Does NOT gate reconnects from stored `KCS1` slots or pre-authorized `bond_add` / delegated `session_add` targets.
+   - Closes immediately on entering `ENROLLING`, on `@KS PINNED session`, after `120 s`, or on explicit cancel.
+2. **Standalone Companion Lock (`KCL1`, `E2`):**
+   - Persisted in `KENC` (`companion_lock.bin`, `5 B`: `b"KCL1" || locked(0|1)`). Malformed records fail closed to `STORAGE FAULT`.
+   - While locked, `ENROLL_WINDOW`, unbonded `XX1V2`, and `RECOVER_INIT` fail closed with `@KS ERR companion_locked`. Unlock is **wipe-only** on headless and display-only boards; local UI unlock is permitted ONLY on self-sufficient UI boards (`T-Deck`, `T-Display-P4`).
+3. **RAM-Only `ENROLLING` Sandbox (`E3`, `R3`, `R4`):**
+   - On unbonded fresh or factory-anchored radios, plain `@KS PINNED` is refused (`enroll_required` / `factory_anchor_must_rotate`, `R4`). Host MUST send `@KS PINNED enroll` (closing `ENROLL_WINDOW`, zero flash write, `10 min` idle timer `T_ENROLLING_IDLE = 600 s`) or `@KS PINNED session` (`D2`).
+   - While `ENROLLING`, ONLY `enroll_status`, `ble_id`, `enroll_wipe`, and `enroll_commit` are permitted; every other command returns `err enrollment_incomplete`.
+   - Stray `@KS XX1V2` while `ENROLLING` is refused (`enroll_window_closed`) without disturbing `ENROLLING` (`R3`); a fresh physical `3 s` hold cancels `ENROLLING` cleanly and opens a fresh `120 s` `ENROLL_WINDOW`.
+4. **Canonical Public-Only `trust_digest` & `enrolled_before` (`E4`, `R2`):**
+   - `enroll_meta.bin` (`KEM1`, `6 B`: `b"KEM1" || ver(1) || flags(bit0=enrolled_before)`). Malformed records fail closed to `enrolled_before = true`.
+   - `trust_digest` (`32 B` `BLAKE2s-256` with domain `b"kestrel-v1-trust-digest-v1"`) covers ONLY public persisted trust/config metadata (`role`, `region`, `tx_drive_dbm`, `ble_uplink_target_id`, `configured_mesh_id`, sorted pinned `node_id`s, sorted `gw_peer` `node_id`s, sorted `KBC3` allow-list `(kind, flags, id)`, sorted public 4-byte `group_tag`s, sorted public remote `admin` Ed25519 pubkeys, and canonical public `gw_pol.bin` policy blob) — **ZERO secret key bytes**.
+   - Non-fresh radios (`!fresh`) refuse `enroll_commit` with `err not_factory_fresh` unless `accept_existing <64hex trust_digest>` matches the live digest in constant time.
+5. **Multi-Slot Companion Bonds (`KCS1`, `N = 4`, `E5`):**
+   - `companion_slots.bin` (`b"KCS1" || ver(1) || count(0..=4) || slots[count]`, `55 B` per slot: `slot_id(1) || flags(1=0) || created_epoch(4 LE) || s_pub(32) || label_len(1) || label(16)`). Two-pass strict validation on load; corrupt `KCS1` fails closed to `STORAGE FAULT`.
+   - Deterministic crash-safe one-time migration from legacy `companion_pub.bin` (`32 B`): writes `companion_slots.bin` (slot 0 `"primary"`) + `enroll_meta.bin` (`enrolled_before = true`) FIRST, then erases `companion_pub.bin` SECOND (`E9`).
+   - Bonded slot operations: `bond_list`, `bond_add <64hex> [label]` (physical `90 s` confirm → `120 s` target window), `bond_revoke <slot_id>` (physical `90 s` confirm for another slot; immediate for own slot / `unpair`).
+6. **Ephemeral `D2` Sessions — Strict Uniform Use-Only Allow-List (`E8`, `R1`):**
+   - Entered via unbonded `@KS PINNED session` (gated by `ENROLL_WINDOW` + Condition 3 if anchored) or bonded delegated `session_add <64hex>` (physical `90 s` confirm → `120 s` target window → `@KS PINNED session`). Zero flash writes; displays `"TEMP SESSION"` + `"KEY <16hex>"`.
+   - Applies a strict **use-only allow-list** uniformly across unbonded and delegated `D2`: ONLY `status`, `info`, `sec_counters`, `peers`, `tail`, `dm_init`, `dm`, `group <txt>` (non-empty text only), `beacon`, `ble_id`, `help`, and own `unpair` (RAM-only `ok session_ended`). Every other command returns `err ephemeral_session_restricted`.
+
+### 2.4 Recovery Anchor (`KRA1`) & Two-Factor Recovery (`E6`, `E7`, `E9`)
+1. **Single-Source-of-Truth `KRA1` Format (`recovery_anchor.bin`, `43 B`):**
+   - `b"KRA1" || ver(1) || anchor_type(1 = 0x01) || flags(1: bit0=KRA_FLAG_FACTORY) || epoch(4 LE) || r_pub(32)`.
+   - Invariant enforced on load & write: `flags & !0x01 == 0`, `(flags & 0x01 != 0) <=> (epoch == 0)`, and `r_pub` decompresses as a valid non-zero Ed25519 public key. Corrupt `KRA1` fails closed to `STORAGE FAULT`.
+   - Paper recovery code format `KSRK1`: canonical BIP-350 Bech32m over 128-bit entropy (`hrp = "ksrk"`, `derive_recovery_keypair(entropy)` via `BLAKE2s("kestrel-v1-recovery-seed-v1" || entropy)`).
+   - Factory anchor (`epoch == 0`, `factory == true`) mandates rotation during `enroll_commit 01 <new_r_pub> <pop_sig>` with `new_r_pub != factory_r_pub` (`factory_anchor_must_rotate`).
+2. **Recovery Proof-of-Possession & Challenge-Response (`E7`):**
+   - `enroll_commit 01` and `recovery_set 01` verify `Ed25519::verify_strict(r_pub, "kestrel-v1-recovery-set-v1" || noise_handshake_hash, pop_sig)` + physical `90 s` confirm.
+   - `@KS RECOVER_INIT <64hex new_s_pub>` (gated by `!companion_locked`, `ENROLL_WINDOW`, `anchor.is_some()`, `local_confirm_supported`, not in cooldown) issues a 1-use 16-byte TRNG challenge (`T_RECOVER_CHAL = 15 s` machine timer): `@KS RECOVER_CHAL <32hex chal> <16hex nid> <64hex radio_s_pub> <u32 epoch> <64hex r_pub>`.
+   - `@KS RECOVER_PROOF <128hex sig>` consumes the challenge immediately (2 invalid sigs → `30 s` cooldown), verifies `Ed25519::verify_strict(anchor.r_pub, "kestrel-v1-companion-recover-v1" || node_id[8] || radio_s_pub[32] || challenge[16] || new_s_pub[32], sig)`, and arms a `90 s` physical confirm (`"RECOVER UNPAIR?"` + `@KS RECOVER_READY`).
+3. **Conditions 1–4 & Crash-Safe Write Order (`E6`, `E9`):**
+   - **Condition 1:** Every privileged state change (`enroll_commit`, `enroll_wipe`, `recovery_set`, `recovery_clear`, `RECOVER_INIT`, `bond_add`, `bond_revoke` of another slot, `session_add`, `wipe`) requires `local_confirm_supported == true` (`no_safe_confirm_hw`) + physical button confirm (`90 s` / `95 s` hold grace).
+   - **Conditions 2 & 3:** While `slots.is_empty() && anchor.is_some()`, ANY unbonded `XX3V2` pairing (enroll OR `D2` session) fails with `recovery_required` (or `recovery_target_mismatch`) unless an unexpired `120 s` `recovery_target` matches `peer_static`.
+   - **Condition 4:** Every full wipe (`enroll_wipe`, bonded `wipe`, fault-mode wipe, admin `FactoryReset`) erases `companion_slots.bin`, `companion_pub.bin`, `recovery_anchor.bin`, `enroll_meta.bin`, and `companion_lock.bin`.
+   - **Crash-Safe Order (`E9`):** `enroll_commit` writes (1) `KRA1`, (2) `KEM1`, (3) `KCS1`; `RECOVER` confirm writes (1) clear `ble_cfg.bin` allow-list, (2) clear `KCS1`, (3) set RAM `recovery_target`; legacy migration writes (1) `KCS1` + `KEM1`, (2) erase `companion_pub.bin`.
 
 ---
 

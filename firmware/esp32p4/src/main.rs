@@ -807,6 +807,20 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                                 }
                                 _ => {}
                             }
+                        } else if !kb_open
+                            && !app_ref.has_pending_companion_pairing()
+                            && !app_ref.has_pending_confirm()
+                        {
+                            // RFC-0005 §2.3 `E1`: Continuous 3 s touch hold outside fault/keyboard
+                            // opens the physical `120 s` `ENROLL_WINDOW`.
+                            match fault_touch_down_since_ms {
+                                None => fault_touch_down_since_ms = Some(now),
+                                Some(t0) if now.saturating_sub(t0) >= 3_000 => {
+                                    fault_touch_down_since_ms = None;
+                                    let _ = app_ref.open_enroll_window();
+                                }
+                                _ => {}
+                            }
                         } else {
                             fault_touch_down_since_ms = None;
                         }
@@ -829,6 +843,8 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                                                 idle_armed_pair_sas = None;
                                                 let _ = app_ref.reject_companion_pairing();
                                             }
+                                        } else if app_ref.has_pending_confirm() {
+                                            let _ = app_ref.reject_pending_action();
                                         } else if now >= pair_end_guard_until_ms {
                                             app_ref.trigger_beacon();
                                         }

@@ -16,6 +16,7 @@ pub mod group;
 pub mod noise;
 pub mod ota;
 pub mod piconet;
+pub mod recovery;
 pub mod replay;
 pub mod routing;
 pub mod storage;

@@ -211,6 +211,7 @@ fn unhex(s: &str) -> Vec<u8> {
 }
 
 fn pair_comp(app: &mut A, sh: &Rc<Sh>, seed: u8) -> CompanionSession {
+    let _ = app.open_enroll_window();
     sh.out.borrow_mut().clear();
     let mut hs =
         CompanionHandshakeV2::new_initiator([seed; 32], [seed ^ 0x55; 32], [seed ^ 0xA5; 16])
@@ -246,17 +247,35 @@ fn pair_comp(app: &mut A, sh: &Rc<Sh>, seed: u8) -> CompanionSession {
         .expect("expected @KS SASV2")
         .to_string();
     let parts: Vec<&str> = sas_line.split_ascii_whitespace().collect();
+    let auth = parts[1] == "true";
     let reveal: [u8; 16] = unhex(parts[2]).try_into().expect("16-byte reveal nonce");
     let mut sess = pending.verify_reveal(reveal).expect("valid v2 reveal");
     assert_eq!(std::format!("{:06}", sess.sas_code()), parts[0]);
     sess.set_authorized(true);
-    assert!(app.confirm_companion_pairing(false));
-    assert!(sh.out.borrow().contains("@KS AUTH_OK"));
-    sh.out.borrow_mut().clear();
-    sh.input.borrow_mut().extend(b"@KS PINNED\n");
-    sh.now.set(sh.now.get() + 5);
-    app.poll();
-    assert!(sh.out.borrow().contains("@KS PIN_OK"));
+    if !auth {
+        assert!(app.confirm_companion_pairing(false));
+        assert!(sh.out.borrow().contains("@KS AUTH_OK"));
+        sh.out.borrow_mut().clear();
+        sh.input.borrow_mut().extend(b"@KS PINNED enroll\n");
+        sh.now.set(sh.now.get() + 5);
+        app.poll();
+        assert!(sh.out.borrow().contains("@KS PIN_OK enrolling=1"));
+        let est = comp_cmd(app, sh, &mut sess, "enroll_status");
+        let commit_cmd = if est.contains("fresh=1") {
+            std::string::String::from("enroll_commit 00")
+        } else {
+            let dig = est
+                .split_ascii_whitespace()
+                .find_map(|tok| tok.strip_prefix("trust_digest="))
+                .expect("enroll_status trust_digest");
+            std::format!("enroll_commit 00 accept_existing {}", dig)
+        };
+        let crep = comp_cmd(app, sh, &mut sess, &commit_cmd);
+        assert!(crep.contains("ok confirm_on_device"));
+        sh.out.borrow_mut().clear();
+        assert!(app.confirm_pending_action());
+        assert!(sh.out.borrow().contains("@KS ENROLL_OK bonded=true"));
+    }
     sh.out.borrow_mut().clear();
     sess
 }

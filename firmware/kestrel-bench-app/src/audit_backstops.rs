@@ -219,6 +219,7 @@ fn take_tx(sh: &Rc<Sh>) -> Vec<Vec<u8>> {
 }
 
 fn pair_comp(app: &mut A, sh: &Rc<Sh>, seed: u8) -> CompanionSession {
+    let _ = app.open_enroll_window();
     sh.out.borrow_mut().clear();
     let mut hs =
         CompanionHandshakeV2::new_initiator([seed; 32], [seed ^ 0x55; 32], [seed ^ 0xA5; 16])
@@ -254,17 +255,39 @@ fn pair_comp(app: &mut A, sh: &Rc<Sh>, seed: u8) -> CompanionSession {
         .expect("expected @KS SASV2")
         .to_string();
     let parts: Vec<&str> = sas_line.split_ascii_whitespace().collect();
+    let auth = parts[1] == "true";
     let reveal_bytes = unhex(parts[2]);
     let reveal: [u8; 16] = reveal_bytes.try_into().expect("16-byte reveal nonce");
     let mut sess = pending.verify_reveal(reveal).expect("valid v2 reveal");
     assert_eq!(std::format!("{:06}", sess.sas_code()), parts[0]);
     sess.set_authorized(true);
-    assert!(app.confirm_companion_pairing(false));
-    sh.out.borrow_mut().clear();
-    sh.input.borrow_mut().extend(b"@KS PINNED\n".iter());
-    sh.now.set(sh.now.get() + 5);
-    app.poll();
-    assert!(sh.out.borrow().contains("@KS PIN_OK"));
+    if !auth {
+        assert!(app.confirm_companion_pairing(false));
+        sh.out.borrow_mut().clear();
+        sh.input.borrow_mut().extend(b"@KS PINNED enroll\n".iter());
+        sh.now.set(sh.now.get() + 5);
+        app.poll();
+        assert!(sh.out.borrow().contains("@KS PIN_OK enrolling=1"));
+        let est = comp_cmd(app, sh, &mut sess, "enroll_status");
+        let commit_cmd = if est.contains("fresh=1") {
+            std::string::String::from("enroll_commit 00")
+        } else {
+            let dig = est
+                .split_ascii_whitespace()
+                .find_map(|tok| tok.strip_prefix("trust_digest="))
+                .expect("enroll_status trust_digest");
+            std::format!("enroll_commit 00 accept_existing {}", dig)
+        };
+        let crep = comp_cmd(app, sh, &mut sess, &commit_cmd);
+        assert!(
+            crep.contains("ok confirm_on_device"),
+            "unexpected enroll_commit reply: {}",
+            crep
+        );
+        sh.out.borrow_mut().clear();
+        assert!(app.confirm_pending_action());
+        assert!(sh.out.borrow().contains("@KS ENROLL_OK bonded=true"));
+    }
     sh.out.borrow_mut().clear();
     sess
 }
@@ -647,6 +670,7 @@ fn ab9_ks_sas_and_reject_emitted_before_display_flush() {
         St::default(),
     );
 
+    assert!(app.open_enroll_window());
     sh.out.borrow_mut().clear();
     let mut hs = CompanionHandshakeV2::new_initiator([0x33; 32], [0x66; 32], [0x99; 16]).unwrap();
     let mut m1 = [0u8; 32];
@@ -745,6 +769,7 @@ fn ab10_press_started_before_sas_visible_refused_on_release() {
     assert_eq!(app.pairing_sas_armed_on_press(), None);
 
     // Initiate Noise_XX v2 handshake while e-paper is mid-refresh (`refreshing == true`).
+    assert!(app.open_enroll_window());
     let mut hs = CompanionHandshakeV2::new_initiator([0x51; 32], [0xA2; 32], [0xC3; 16]).unwrap();
     let mut m1 = [0u8; 32];
     let n1 = hs.write_msg1(&mut m1).unwrap();
@@ -811,6 +836,7 @@ fn ab10_press_started_before_sas_visible_refused_on_release() {
 
     // 4. Headless board (`NoopDisplay`, `visible_pair_sas() == None`) still arms & approves cleanly.
     let (mut headless, hsh) = boot_with_seed(Some(1), [0x77; 32]);
+    assert!(headless.open_enroll_window());
     let mut hhs = CompanionHandshakeV2::new_initiator([0x61; 32], [0xB2; 32], [0xD4; 16]).unwrap();
     let n1 = hhs.write_msg1(&mut m1).unwrap();
     hsh.out.borrow_mut().clear();
@@ -886,6 +912,8 @@ fn ab9_pr16_pairing_hold_grace_straddling_60s_dwell_and_cooldown() {
                          sh: &Rc<Sh>,
                          seed: u8,
                          t0: u64| {
+        sh.now.set(t0);
+        assert!(app.open_enroll_window());
         let mut hs =
             CompanionHandshakeV2::new_initiator([seed; 32], [seed ^ 0x33; 32], [seed ^ 0x77; 16])
                 .unwrap();
@@ -950,10 +978,10 @@ fn ab9_pr16_pairing_hold_grace_straddling_60s_dwell_and_cooldown() {
         "session must stay unauthorized until host sends @KS PINNED"
     );
     sh.out.borrow_mut().clear();
-    sh.input.borrow_mut().extend(b"@KS PINNED\n".iter());
+    sh.input.borrow_mut().extend(b"@KS PINNED enroll\n".iter());
     sh.now.set(91_350);
     app.poll();
-    assert!(sh.out.borrow().contains("@KS PIN_OK"));
+    assert!(sh.out.borrow().contains("@KS PIN_OK enrolling=1"));
     assert!(app.companion.is_authorized());
     assert!(!app.companion.has_tentative_bond());
 
@@ -1230,6 +1258,7 @@ fn ab10_pr16_storage_honesty_non_short_circuit_reset_and_action_button_arm() {
     );
 
     // Minor fix: `trigger_action_button` must NOT confirm pending pairing while display hasn't shown SAS!
+    assert!(app.open_enroll_window());
     let mut hs = CompanionHandshakeV2::new_initiator([0x33; 32], [0x44; 32], [0x55; 16]).unwrap();
     let mut m1 = [0u8; 32];
     let n1 = hs.write_msg1(&mut m1).unwrap();

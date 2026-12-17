@@ -449,6 +449,7 @@ fn parse_sasv2_and_verify(
 }
 
 fn pair_companion(r: &mut Rig, client_seed: u8) -> CompanionSession {
+    let _ = r.app.open_enroll_window();
     r.clear_out();
     let mut hs = CompanionHandshakeV2::new_initiator(
         [client_seed; 32],
@@ -477,8 +478,27 @@ fn pair_companion(r: &mut Rig, client_seed: u8) -> CompanionSession {
         assert!(r.app.confirm_companion_pairing(false));
         assert!(r.out().contains("@KS AUTH_OK"));
         r.clear_out();
-        r.serial_line("@KS PINNED");
-        assert!(r.out().contains("@KS PIN_OK"));
+        r.serial_line("@KS PINNED enroll");
+        assert!(r.out().contains("@KS PIN_OK enrolling=1"));
+        let est = companion_cmd(r, &mut sess, "enroll_status");
+        let commit_cmd = if est.contains("fresh=1") {
+            String::from("enroll_commit 00")
+        } else {
+            let dig = est
+                .split_ascii_whitespace()
+                .find_map(|tok| tok.strip_prefix("trust_digest="))
+                .expect("enroll_status trust_digest");
+            format!("enroll_commit 00 accept_existing {}", dig)
+        };
+        let crep = companion_cmd(r, &mut sess, &commit_cmd);
+        assert!(
+            crep.contains("ok confirm_on_device"),
+            "unexpected enroll_commit reply: {}",
+            crep
+        );
+        r.clear_out();
+        assert!(r.app.confirm_pending_action());
+        assert!(r.out().contains("@KS ENROLL_OK bonded=true"));
         r.clear_out();
     }
     sess
@@ -945,6 +965,7 @@ fn ka30_ka39_ka40_pairing_timeout_ota_fail_closed_and_region_switch() {
     // KA-30 / RFC-0005 §2.2 `G8`: unconfirmed companion pairing stays pending until 90 s human
     // timer and auto-rejects once 90 s elapses.
     let mut r = rig("T-DECK", NodeRole::Client);
+    assert!(r.app.open_enroll_window());
     let mut hs = CompanionHandshakeV2::new_initiator([0x71; 32], [0x72; 32], [0x73; 16]).unwrap();
     let mut m1 = [0u8; 32];
     let n1 = hs.write_msg1(&mut m1).unwrap();
@@ -1058,6 +1079,7 @@ fn companion_pair_and_cmd<D: DisplaySink>(
     sh: &Rc<Shared>,
     client_seed: u8,
 ) -> CompanionSession {
+    let _ = app.open_enroll_window();
     sh.out.borrow_mut().clear();
     let mut hs = CompanionHandshakeV2::new_initiator(
         [client_seed; 32],
@@ -1088,16 +1110,32 @@ fn companion_pair_and_cmd<D: DisplaySink>(
         .extend(format!("@KS XX3V2 {}\n", hex(&m3[..n3])).bytes());
     sh.now.set(sh.now.get() + 1);
     app.poll();
-    let (sess, auth) = parse_sasv2_and_verify(&sh.out.borrow(), pending);
+    let (mut sess, auth) = parse_sasv2_and_verify(&sh.out.borrow(), pending);
     assert!(!auth);
     assert!(app.has_pending_companion_pairing());
     assert!(app.confirm_companion_pairing(false));
     assert!(sh.out.borrow().contains("@KS AUTH_OK"));
     sh.out.borrow_mut().clear();
-    sh.input.borrow_mut().extend(b"@KS PINNED\n");
+    sh.input.borrow_mut().extend(b"@KS PINNED enroll\n");
     sh.now.set(sh.now.get() + 1);
     app.poll();
-    assert!(sh.out.borrow().contains("@KS PIN_OK"));
+    assert!(sh.out.borrow().contains("@KS PIN_OK enrolling=1"));
+    sess.set_authorized(true);
+    let est = send_comp_cmd(app, sh, &mut sess, "enroll_status");
+    let commit_cmd = if est.contains("fresh=1") {
+        String::from("enroll_commit 00")
+    } else {
+        let dig = est
+            .split_ascii_whitespace()
+            .find_map(|tok| tok.strip_prefix("trust_digest="))
+            .expect("enroll_status trust_digest");
+        format!("enroll_commit 00 accept_existing {}", dig)
+    };
+    let crep = send_comp_cmd(app, sh, &mut sess, &commit_cmd);
+    assert!(crep.contains("ok confirm_on_device"));
+    sh.out.borrow_mut().clear();
+    assert!(app.confirm_pending_action());
+    assert!(sh.out.borrow().contains("@KS ENROLL_OK bonded=true"));
     sess
 }
 
@@ -4718,6 +4756,7 @@ fn pr8_pd2_pairing_pending_refusal_visibility_gate_and_stored_dark_theme() {
         sh.now.set(sh.now.get() + 10);
         app.poll();
     };
+    assert!(app.open_enroll_window());
     let mut hs_a = CompanionHandshakeV2::new_initiator([0x41; 32], [0x14; 32], [0x94; 16]).unwrap();
     let mut m1 = [0u8; 32];
     let n1 = hs_a.write_msg1(&mut m1).unwrap();
@@ -4784,12 +4823,54 @@ fn pr8_pd2_pairing_pending_refusal_visibility_gate_and_stored_dark_theme() {
     );
     assert!(sh.out.borrow().contains("@KS AUTH_OK"));
     sh.out.borrow_mut().clear();
-    send_line(&mut app, &sh, "@KS PINNED");
-    assert!(sh.out.borrow().contains("@KS PIN_OK"));
+    send_line(&mut app, &sh, "@KS PINNED enroll");
+    assert!(sh.out.borrow().contains("@KS PIN_OK enrolling=1"));
+    let mut ct = [0u8; 320];
+    let n_es = sess_a.encrypt_message(b"enroll_status", &mut ct).unwrap();
+    sh.out.borrow_mut().clear();
+    send_line(&mut app, &sh, &format!("@KS MSG {}", hex(&ct[..n_es])));
+    let es_hex = sh
+        .out
+        .borrow()
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS MSG "))
+        .expect("encrypted enroll_status")
+        .to_string();
+    let mut pt = [0u8; 512];
+    let n_es_pt = sess_a.decrypt_message(&unhex(&es_hex), &mut pt).unwrap();
+    let es_str = core::str::from_utf8(&pt[..n_es_pt]).unwrap();
+    let commit_a = if es_str.contains("fresh=1") {
+        String::from("enroll_commit 00")
+    } else {
+        let dig = es_str
+            .split_ascii_whitespace()
+            .find_map(|t| t.strip_prefix("trust_digest="))
+            .unwrap();
+        format!("enroll_commit 00 accept_existing {}", dig)
+    };
+    let n_ec = sess_a
+        .encrypt_message(commit_a.as_bytes(), &mut ct)
+        .unwrap();
+    sh.out.borrow_mut().clear();
+    send_line(&mut app, &sh, &format!("@KS MSG {}", hex(&ct[..n_ec])));
+    let ec_hex = sh
+        .out
+        .borrow()
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS MSG "))
+        .expect("encrypted enroll_commit reply")
+        .to_string();
+    let n_ec_pt = sess_a.decrypt_message(&unhex(&ec_hex), &mut pt).unwrap();
+    assert_eq!(
+        core::str::from_utf8(&pt[..n_ec_pt]).unwrap(),
+        "ok confirm_on_device"
+    );
+    sh.out.borrow_mut().clear();
+    assert!(app.confirm_pending_action());
+    assert!(sh.out.borrow().contains("@KS ENROLL_OK bonded=true"));
 
     // Companion `unpair` must clear the live session (NOT leave an unauth session stuck in
     // `pairing_pending` forever), revoke the old session, and allow an immediate fresh pairing.
-    let mut ct = [0u8; 256];
     let n_unpair = sess_a.encrypt_message(b"unpair", &mut ct).unwrap();
     sh.out.borrow_mut().clear();
     send_line(&mut app, &sh, &format!("@KS MSG {}", hex(&ct[..n_unpair])));
@@ -4800,11 +4881,15 @@ fn pr8_pd2_pairing_pending_refusal_visibility_gate_and_stored_dark_theme() {
         .find_map(|l| l.strip_prefix("@KS MSG "))
         .expect("encrypted unpair reply")
         .to_string();
-    let mut pt = [0u8; 512];
     let n_pt = sess_a
         .decrypt_message(&unhex(&unpair_rep_hex), &mut pt)
         .unwrap();
-    assert_eq!(core::str::from_utf8(&pt[..n_pt]).unwrap(), "ok unpaired");
+    assert!(
+        core::str::from_utf8(&pt[..n_pt])
+            .unwrap()
+            .starts_with("ok unpaired"),
+        "expected ok unpaired"
+    );
     assert!(
         !app.has_pending_companion_pairing(),
         "unpair must not leave a pending unauth session"
@@ -4818,7 +4903,8 @@ fn pr8_pd2_pairing_pending_refusal_visibility_gate_and_stored_dark_theme() {
         sh.out.borrow()
     );
 
-    // Fresh pairing from companion B immediately after unpair must succeed cleanly.
+    // Fresh pairing from companion B immediately after unpair must succeed cleanly (after opening ENROLL_WINDOW).
+    assert!(app.open_enroll_window());
     let mut hs_b2 =
         CompanionHandshakeV2::new_initiator([0x77; 32], [0x33; 32], [0x99; 16]).unwrap();
     let n1b2 = hs_b2.write_msg1(&mut m1).unwrap();
@@ -4849,8 +4935,45 @@ fn pr8_pd2_pairing_pending_refusal_visibility_gate_and_stored_dark_theme() {
     );
     assert!(sh.out.borrow().contains("@KS AUTH_OK"));
     sh.out.borrow_mut().clear();
-    send_line(&mut app, &sh, "@KS PINNED");
-    assert!(sh.out.borrow().contains("@KS PIN_OK"));
+    send_line(&mut app, &sh, "@KS PINNED enroll");
+    assert!(sh.out.borrow().contains("@KS PIN_OK enrolling=1"));
+    let n_es2 = sess_b2.encrypt_message(b"enroll_status", &mut ct).unwrap();
+    sh.out.borrow_mut().clear();
+    send_line(&mut app, &sh, &format!("@KS MSG {}", hex(&ct[..n_es2])));
+    let es2_hex = sh
+        .out
+        .borrow()
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS MSG "))
+        .expect("encrypted enroll_status b2")
+        .to_string();
+    let n_es2_pt = sess_b2.decrypt_message(&unhex(&es2_hex), &mut pt).unwrap();
+    let es2_str = core::str::from_utf8(&pt[..n_es2_pt]).unwrap();
+    let dig2 = es2_str
+        .split_ascii_whitespace()
+        .find_map(|t| t.strip_prefix("trust_digest="))
+        .unwrap();
+    let commit_b2 = format!("enroll_commit 00 accept_existing {}", dig2);
+    let n_ec2 = sess_b2
+        .encrypt_message(commit_b2.as_bytes(), &mut ct)
+        .unwrap();
+    sh.out.borrow_mut().clear();
+    send_line(&mut app, &sh, &format!("@KS MSG {}", hex(&ct[..n_ec2])));
+    let ec2_hex = sh
+        .out
+        .borrow()
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS MSG "))
+        .expect("encrypted enroll_commit b2 reply")
+        .to_string();
+    let n_ec2_pt = sess_b2.decrypt_message(&unhex(&ec2_hex), &mut pt).unwrap();
+    assert_eq!(
+        core::str::from_utf8(&pt[..n_ec2_pt]).unwrap(),
+        "ok confirm_on_device"
+    );
+    sh.out.borrow_mut().clear();
+    assert!(app.confirm_pending_action());
+    assert!(sh.out.borrow().contains("@KS ENROLL_OK bonded=true"));
     let n_st = sess_b2.encrypt_message(b"status", &mut ct).unwrap();
     sh.out.borrow_mut().clear();
     send_line(&mut app, &sh, &format!("@KS MSG {}", hex(&ct[..n_st])));
@@ -11511,6 +11634,7 @@ fn pr2a_companion_v2_commit_reveal_timers_key_display_and_legacy_refusal() {
     );
 
     // 2a. `T_XX2_XX3 = 10 s` timeout via poll(): handshake expires cleanly & rejects late XX3V2.
+    assert!(app.open_enroll_window());
     let mut hs_t1 =
         CompanionHandshakeV2::new_initiator([0x11; 32], [0x22; 32], [0x33; 16]).unwrap();
     let mut m1 = [0u8; 32];
@@ -11608,7 +11732,7 @@ fn pr2a_companion_v2_commit_reveal_timers_key_display_and_legacy_refusal() {
         40_050,
         &format!("@KS XX3V2 {}", hex(&m3[..n3])),
     );
-    let (sess_ok, auth_ok) = parse_sasv2_and_verify(&out_sas, pending_ok);
+    let (mut sess_ok, auth_ok) = parse_sasv2_and_verify(&out_sas, pending_ok);
     assert!(!auth_ok);
     let expected_key = format!("KEY {}", hex(&sess_ok.remote_static_pub()[..8]));
     assert_eq!(
@@ -11651,10 +11775,26 @@ fn pr2a_companion_v2_commit_reveal_timers_key_display_and_legacy_refusal() {
         );
     }
 
-    // Complete physical pairing + PINNED, then verify bonded reconnect also verifies reveal & shows KEY.
+    // Complete physical pairing + guarded enrollment, then verify bonded reconnect also verifies reveal & shows KEY.
     assert!(app.confirm_companion_pairing(false));
-    let out_pin = send_at(&mut app, &sh, 40_100, "@KS PINNED");
-    assert!(out_pin.contains("@KS PIN_OK"));
+    let out_pin = send_at(&mut app, &sh, 40_100, "@KS PINNED enroll");
+    assert!(out_pin.contains("@KS PIN_OK enrolling=1"));
+    sess_ok.set_authorized(true);
+    let est = send_comp_cmd(&mut app, &sh, &mut sess_ok, "enroll_status");
+    let commit_cmd = if est.contains("fresh=1") {
+        String::from("enroll_commit 00")
+    } else {
+        let dig = est
+            .split_ascii_whitespace()
+            .find_map(|t| t.strip_prefix("trust_digest="))
+            .unwrap();
+        format!("enroll_commit 00 accept_existing {}", dig)
+    };
+    let crep = send_comp_cmd(&mut app, &sh, &mut sess_ok, &commit_cmd);
+    assert!(crep.contains("ok confirm_on_device"));
+    sh.out.borrow_mut().clear();
+    assert!(app.confirm_pending_action());
+    assert!(sh.out.borrow().contains("@KS ENROLL_OK bonded=true"));
 
     let mut hs_re =
         CompanionHandshakeV2::new_initiator([0x44; 32], [0x59; 32], [0x6A; 16]).unwrap();
@@ -11684,5 +11824,1112 @@ fn pr2a_companion_v2_commit_reveal_timers_key_display_and_legacy_refusal() {
         let st = snap.borrow();
         assert_eq!(st.headline, "COMPANION LINK UP");
         assert_eq!(st.last_msg, expected_key);
+    }
+}
+
+// =========================================================================
+// PR 2b-i: Guarded Enrollment, Multi-Slot Bonds (D4), Recovery Anchor (D3),
+//          Ephemeral D2 (R1), Public Trust Digest (R2), & Power-Cut Matrix
+// =========================================================================
+
+fn rig_with_store(name: &'static str, role: NodeRole, store: Rc<RefCell<StoreState>>) -> Rig {
+    rig_with(name, role, RngMode::Good, store, false)
+}
+
+fn pr2bi_do_xx_to_sas(r: &mut Rig, seed: u8) -> (CompanionSession, bool) {
+    let mut hs = CompanionHandshakeV2::new_initiator(
+        [seed; 32],
+        [seed.wrapping_add(0x31); 32],
+        [seed.wrapping_add(0x73); 16],
+    )
+    .unwrap();
+    let mut m1 = [0u8; 32];
+    let n1 = hs.write_msg1(&mut m1).unwrap();
+    r.clear_out();
+    r.serial_line(&format!("@KS XX1V2 {}", hex(&m1[..n1])));
+    let out1 = r.out();
+    let xx2_hex = out1
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS XX2V2 "))
+        .unwrap_or_else(|| panic!("expected @KS XX2V2, got:\n{out1}"))
+        .to_string();
+    hs.read_msg2(&unhex(&xx2_hex)).unwrap();
+    let mut m3 = [0u8; 80];
+    let (n3, pending) = hs.write_msg3(&mut m3).unwrap();
+    r.clear_out();
+    r.serial_line(&format!("@KS XX3V2 {}", hex(&m3[..n3])));
+    let (mut sess, auth) = parse_sasv2_and_verify(&r.out(), pending);
+    sess.set_authorized(true);
+    r.clear_out();
+    (sess, auth)
+}
+
+fn pr2bi_try_xx(r: &mut Rig, seed: u8) -> Result<(CompanionSession, bool), String> {
+    let mut hs = CompanionHandshakeV2::new_initiator(
+        [seed; 32],
+        [seed.wrapping_add(0x41); 32],
+        [seed.wrapping_add(0x83); 16],
+    )
+    .unwrap();
+    let mut m1 = [0u8; 32];
+    let n1 = hs.write_msg1(&mut m1).unwrap();
+    r.clear_out();
+    r.serial_line(&format!("@KS XX1V2 {}", hex(&m1[..n1])));
+    let out1 = r.out();
+    let Some(xx2_hex) = out1
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS XX2V2 "))
+        .map(str::to_string)
+    else {
+        return Err(out1);
+    };
+    hs.read_msg2(&unhex(&xx2_hex)).unwrap();
+    let mut m3 = [0u8; 80];
+    let (n3, pending) = hs.write_msg3(&mut m3).unwrap();
+    r.clear_out();
+    r.serial_line(&format!("@KS XX3V2 {}", hex(&m3[..n3])));
+    let out3 = r.out();
+    if !out3.contains("@KS SASV2 ") {
+        return Err(out3);
+    }
+    let (mut sess, auth) = parse_sasv2_and_verify(&out3, pending);
+    sess.set_authorized(true);
+    r.clear_out();
+    Ok((sess, auth))
+}
+
+fn pr2bi_enter_enrolling(r: &mut Rig, seed: u8) -> CompanionSession {
+    assert!(r.app.open_enroll_window());
+    let (sess, auth) = pr2bi_do_xx_to_sas(r, seed);
+    assert!(!auth);
+    assert!(r.app.confirm_companion_pairing(false));
+    assert!(r.out().contains("@KS AUTH_OK"));
+    r.clear_out();
+    r.serial_line("@KS PINNED enroll");
+    assert!(r.out().contains("@KS PIN_OK enrolling=1"));
+    r.clear_out();
+    sess
+}
+
+/// PR 2b-i §3.1 (`E1`, `E2`): `ENROLL_WINDOW` is closed on boot, opens for 120 s on physical
+/// trigger, closes on expiry / `PINNED enroll` / `PINNED session`, and `companion_locked`
+/// persists fail-closed with local-UI unlock restricted strictly to `T-Deck` / `T-Display-P4`.
+#[test]
+fn pr2bi_guarded_bootstrap_window_and_companion_locked() {
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let mut r = rig_with_store("T3-S3", NodeRole::Client, store.clone());
+
+    // 1. Virgin boot: `ENROLL_WINDOW` is NEVER open on boot; unbonded XX1V2 & RECOVER_INIT refused.
+    assert!(!r.app.is_enroll_window_open(r.sh.now.get()));
+    assert_eq!(r.app.companion_status_badge(), "UNBONDED");
+    let err_xx = pr2bi_try_xx(&mut r, 0x11).err().expect("must fail closed");
+    assert!(
+        err_xx.contains("@KS ERR enroll_window_closed"),
+        "unbonded XX1V2 outside window must fail with enroll_window_closed, got: {err_xx}"
+    );
+    let pk1 = kestrel_core::crypto::x25519_public(&[0x11; 32]).unwrap();
+    r.clear_out();
+    r.serial_line(&format!("@KS RECOVER_INIT {}", hex(&pk1)));
+    assert!(r.out().contains("@KS ERR enroll_window_closed"));
+
+    // 2. Open `ENROLL_WINDOW` (120 s): expires cleanly at +120 s.
+    assert!(r.app.open_enroll_window());
+    let t0 = r.sh.now.get();
+    assert!(r.app.is_enroll_window_open(t0 + 119_999));
+    r.sh.now.set(t0 + 120_000);
+    r.app.poll();
+    assert!(!r.app.is_enroll_window_open(r.sh.now.get()));
+    let err_exp = pr2bi_try_xx(&mut r, 0x12).err().expect("expired window");
+    assert!(err_exp.contains("@KS ERR enroll_window_closed"));
+
+    // 3. `companion_locked` (`E2`): blocks `open_enroll_window`, `XX1V2`, `RECOVER_INIT`, persists across reboot.
+    assert!(r.app.set_companion_locked(true, true));
+    assert!(r.app.is_companion_locked());
+    assert_eq!(r.app.companion_status_badge(), "LOCKED");
+    assert!(!r.app.open_enroll_window());
+    let err_lock = pr2bi_try_xx(&mut r, 0x13).err().expect("locked");
+    assert!(err_lock.contains("@KS ERR companion_locked"));
+    r.clear_out();
+    r.serial_line(&format!("@KS RECOVER_INIT {}", hex(&pk1)));
+    assert!(r.out().contains("@KS ERR companion_locked"));
+
+    // Display-only / headless board (`T3-S3`) MUST refuse local UI unlock (wipe-only!).
+    assert!(
+        !r.app.set_companion_locked(false, true),
+        "T3-S3 must NOT allow local UI unlock"
+    );
+    assert!(r.app.is_companion_locked());
+
+    // Reboot preserves `companion_locked`.
+    let r_reboot = rig_with_store("T3-S3", NodeRole::Client, store.clone());
+    assert!(r_reboot.app.is_companion_locked());
+    assert_eq!(r_reboot.app.companion_status_badge(), "LOCKED");
+
+    // Self-sufficient UI boards (`T-DECK` and `P4`) allow local UI unlock (`via_local_ui = true`),
+    // while non-UI unlock (`via_local_ui = false`) is still refused!
+    let mut r_deck = rig_with_store("T-DECK", NodeRole::Client, store.clone());
+    assert!(r_deck.app.is_companion_locked());
+    assert!(!r_deck.app.set_companion_locked(false, false));
+    assert!(r_deck.app.set_companion_locked(false, true));
+    assert!(!r_deck.app.is_companion_locked());
+    assert_eq!(r_deck.app.companion_status_badge(), "UNBONDED");
+
+    // Re-lock and verify full wipe clears `companion_lock.bin` too.
+    assert!(r_deck.app.set_companion_locked(true, true));
+    assert!(r_deck.app.trigger_factory_reset_recovery());
+    assert!(!r_deck.app.is_companion_locked());
+    assert!(store.borrow().map.is_empty());
+}
+
+/// PR 2b-i §3.2 (`E3`, `R3`, `R4`): RAM-only `ENROLLING` 4-command sandbox, `R3` stray `XX1V2`
+/// refusal vs fresh `3 s` hold cancel, `R4` plain `PINNED` refusal, and `10 min` idle timeout.
+#[test]
+fn pr2bi_enrolling_sandbox_r3_stray_xx1v2_r4_plain_pinned_and_10min_idle() {
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let mut r = rig_with_store("T-DECK", NodeRole::Client, store.clone());
+
+    // 1. Plain `@KS PINNED` on unbonded fresh radio MUST fail closed (`R4`: `enroll_required`).
+    assert!(r.app.open_enroll_window());
+    let (mut sess, auth) = pr2bi_do_xx_to_sas(&mut r, 0x21);
+    assert!(!auth);
+    assert!(r.app.confirm_companion_pairing(false));
+    r.clear_out();
+    r.serial_line("@KS PINNED");
+    assert!(
+        r.out().contains("@KS ERR enroll_required"),
+        "plain PINNED on unbonded fresh radio must fail with enroll_required, got: {}",
+        r.out()
+    );
+    // Still in TentativePin: `@KS PINNED enroll` transitions to RAM-only `ENROLLING` & closes window!
+    r.clear_out();
+    r.serial_line("@KS PINNED enroll");
+    assert!(r.out().contains("@KS PIN_OK enrolling=1"));
+    assert!(!r.app.is_enroll_window_open(r.sh.now.get()));
+    assert_eq!(r.app.companion_status_badge(), "ENROLL");
+    assert!(
+        !store.borrow().map.contains_key("companion_slots.bin"),
+        "ENROLLING must write ZERO flash to companion_slots.bin"
+    );
+
+    // 2. Virgin boot check (`@claude-kestrel` note): in prod builds, never-paired unit reads `fresh=1`!
+    let es = companion_cmd(&mut r, &mut sess, "enroll_status");
+    assert!(
+        es.starts_with("ok enrolled_before=0 "),
+        "enroll_status: {es}"
+    );
+    #[cfg(not(feature = "insecure-bench-group"))]
+    assert!(
+        es.contains("fresh=1 "),
+        "never-paired prod radio must report fresh=1, got: {es}"
+    );
+    let ble_id = companion_cmd(&mut r, &mut sess, "ble_id");
+    assert!(ble_id.starts_with("ok ble_id="), "ble_id: {ble_id}");
+
+    // 3. Strict 4-command allow-list: every other command returns `err enrollment_incomplete`.
+    for blocked in [
+        "status",
+        "info",
+        "peers",
+        "pin 0102030405060708",
+        "gw_peer 0102030405060708",
+        "ble_bridge on",
+        "group hello",
+        "region us915",
+        "txpwr 10",
+        "bond_list",
+        "recovery_clear",
+        "wipe",
+        "unpair",
+    ] {
+        let rep = companion_cmd(&mut r, &mut sess, blocked);
+        assert_eq!(
+            rep, "err enrollment_incomplete",
+            "command `{blocked}` must be blocked in ENROLLING"
+        );
+    }
+
+    // 4. `R3`: stray `XX1V2` while `ENROLLING` is refused (`enroll_window_closed`) AND preserves `ENROLLING`!
+    let err_stray = pr2bi_try_xx(&mut r, 0x99)
+        .err()
+        .expect("stray XX1V2 refused");
+    assert!(err_stray.contains("@KS ERR enroll_window_closed"));
+    assert_eq!(r.app.companion_status_badge(), "ENROLL");
+    assert!(companion_cmd(&mut r, &mut sess, "enroll_status").starts_with("ok "));
+
+    // Fresh `3 s` hold (`open_enroll_window`) cancels `ENROLLING` cleanly & opens fresh 120 s window!
+    assert!(r.app.open_enroll_window());
+    assert_eq!(r.app.companion_status_badge(), "UNBONDED");
+    assert!(r.app.is_enroll_window_open(r.sh.now.get()));
+    assert!(!store.borrow().map.contains_key("companion_slots.bin"));
+
+    // 5. `10 min` (`600_000 ms`) idle timeout drops `ENROLLING` cleanly with zero flash write.
+    let _sess2 = pr2bi_enter_enrolling(&mut r, 0x22);
+    r.clear_out();
+    r.sh.now.set(r.sh.now.get() + 599_000);
+    r.app.poll();
+    assert_eq!(r.app.companion_status_badge(), "ENROLL");
+    r.sh.now.set(r.sh.now.get() + 2_000);
+    r.app.poll();
+    assert!(r.out().contains("@KS ERR enroll_timeout"));
+    assert_eq!(r.app.companion_status_badge(), "UNBONDED");
+    assert!(!store.borrow().map.contains_key("companion_slots.bin"));
+}
+
+/// PR 2b-i §3.2 (`E4`, `R2`): Exhaustive per-field `trust_digest` sensitivity across ALL 15
+/// included fields + non-fresh `accept_existing <digest>` enforcement + zero secret key leakage!
+#[test]
+fn pr2bi_r2_trust_digest_all_15_fields_and_zero_secret_leak() {
+    use kestrel_core::gateway::{net_family, BridgePolicyRule, KIND_MASK_TEXT};
+    use kestrel_core::group::{GroupChannel, GroupMode};
+
+    // Helper: fresh Rig with deterministic identity/store.
+    let make_fresh = || {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        rig_with_store("T-DECK", NodeRole::Client, store)
+    };
+
+    let base_rig = make_fresh();
+    let d0 = base_rig.app.compute_trust_digest();
+    #[cfg(not(feature = "insecure-bench-group"))]
+    assert!(
+        base_rig.app.is_factory_fresh(),
+        "virgin prod radio must be factory fresh"
+    );
+
+    // 1. role.bin (`role_configured` + `node_role`)
+    {
+        let st = Rc::new(RefCell::new(StoreState::default()));
+        st.borrow_mut().map.insert("role.bin".into(), vec![2]); // RouterBackbone
+        let r = rig_with_store("T-DECK", NodeRole::Client, st);
+        assert_ne!(r.app.compute_trust_digest(), d0, "role must change digest");
+        assert!(!r.app.is_factory_fresh());
+    }
+    // 2. region (`region_configured` + `region_code`) & 3. `tx_drive_dbm`
+    {
+        let mut r = make_fresh();
+        let mut sess = pair_companion(&mut r, 0x31);
+        let _ = companion_cmd(&mut r, &mut sess, "region us915");
+        let d_reg = r.app.compute_trust_digest();
+        assert_ne!(d_reg, d0, "region must change digest");
+        assert!(!r.app.is_factory_fresh());
+        let _ = companion_cmd(&mut r, &mut sess, "txpwr 12");
+        let d_tx = r.app.compute_trust_digest();
+        assert_ne!(d_tx, d_reg, "tx_drive_dbm must change digest");
+    }
+    // 4. `peers.bin` (pinned contact)
+    {
+        let st = Rc::new(RefCell::new(StoreState::default()));
+        let own_id = NodeIdentity::from_seeds([0x10; 32], [0x11; 32]).unwrap();
+        let peer_id = NodeIdentity::from_seeds([0x41; 32], [0x42; 32]).unwrap();
+        let mut n =
+            kestrel_node::KestrelNode::<16, 8, 2>::new(own_id, NodeRole::Client, 1, 0).unwrap();
+        n.keystore_mut()
+            .pin_peer(*peer_id.node_id(), *peer_id.ed_pub(), *peer_id.x_pub())
+            .unwrap();
+        n.save_keystore(&mut Store(st.clone())).unwrap();
+        let r = rig_with_store("T-DECK", NodeRole::Client, st);
+        assert_ne!(r.app.compute_trust_digest(), d0, "pin must change digest");
+        assert!(!r.app.is_factory_fresh());
+    }
+    // 5. `gw_peers.bin`, 6. `ble_bridge_en`, 7. `ble_allow`, 8. `ble_uplink_en`,
+    // 9. `ble_uplink_target`, 10. `mesh_id`, 11. `opaque_bridge_en`
+    {
+        let st = Rc::new(RefCell::new(StoreState::default()));
+        let own_id = NodeIdentity::from_seeds([0x10; 32], [0x11; 32]).unwrap();
+        let peer_id = NodeIdentity::from_seeds([0x51; 32], [0x52; 32]).unwrap();
+        let mut n =
+            kestrel_node::KestrelNode::<16, 8, 2>::new(own_id, NodeRole::Client, 1, 0).unwrap();
+        n.keystore_mut()
+            .pin_peer(*peer_id.node_id(), *peer_id.ed_pub(), *peer_id.x_pub())
+            .unwrap();
+        n.save_keystore(&mut Store(st.clone())).unwrap();
+        let mut r = rig_with_store("T-DECK", NodeRole::Client, st);
+        let mut sess = pair_companion(&mut r, 0x32);
+        let d_pin = r.app.compute_trust_digest();
+        assert_ne!(d_pin, d0);
+
+        let _ = companion_cmd(
+            &mut r,
+            &mut sess,
+            &format!("gw_peer {}", hex(peer_id.node_id())),
+        );
+        let d_gw = r.app.compute_trust_digest();
+        assert_ne!(d_gw, d_pin, "gw_peer must change digest");
+
+        let _ = companion_cmd(&mut r, &mut sess, "ble_bridge on");
+        let d_bb = r.app.compute_trust_digest();
+        assert_ne!(d_bb, d_gw, "ble_bridge_en must change digest");
+
+        let _ = companion_cmd(
+            &mut r,
+            &mut sess,
+            &format!("ble_bridge_allow add {}", hex(peer_id.node_id())),
+        );
+        let d_ba = r.app.compute_trust_digest();
+        assert_ne!(d_ba, d_bb, "ble_allow must change digest");
+
+        let _ = companion_cmd(
+            &mut r,
+            &mut sess,
+            &format!("ble_uplink on {}", hex(peer_id.node_id())),
+        );
+        let d_bu = r.app.compute_trust_digest();
+        assert_ne!(d_bu, d_ba, "ble_uplink_en + target must change digest");
+
+        let _ = companion_cmd(&mut r, &mut sess, "ble_uplink off");
+        let d_bu_off = r.app.compute_trust_digest();
+        assert_ne!(d_bu_off, d_bu, "ble_uplink_en off must change digest");
+
+        let _ = companion_cmd(&mut r, &mut sess, "mesh 12345678");
+        let d_mesh = r.app.compute_trust_digest();
+        assert_ne!(d_mesh, d_bu_off, "mesh_id must change digest");
+
+        let _ = companion_cmd(&mut r, &mut sess, "bridge on");
+        let d_br = r.app.compute_trust_digest();
+        assert_ne!(d_br, d_mesh, "opaque_bridge_en must change digest");
+    }
+    // 12. `admin.bin` (public admin Ed25519 key)
+    {
+        let st = Rc::new(RefCell::new(StoreState::default()));
+        let mut adm = kestrel_node::admin::AdminController::<4, 2>::new(true, 1, 13);
+        let adm_id = NodeIdentity::from_seeds([0x61; 32], [0x62; 32]).unwrap();
+        adm.add_admin_pubkey(*adm_id.ed_pub(), false).unwrap();
+        adm.save_state(&mut Store(st.clone())).unwrap();
+        let r = rig_with_store("T-DECK", NodeRole::Client, st);
+        assert_ne!(
+            r.app.compute_trust_digest(),
+            d0,
+            "admin_pubkey must change digest"
+        );
+        assert!(!r.app.is_factory_fresh());
+    }
+    // 13. `gw_pol.bin` (`gw_bridge_master` & 14. `gw_rule`)
+    {
+        let st = Rc::new(RefCell::new(StoreState::default()));
+        let mut pm = kestrel_node::piconet::PiconetManager::new();
+        pm.policy_mut().set_master_enabled(true);
+        pm.save_policy(&mut Store(st.clone())).unwrap();
+        let r_m = rig_with_store("T-DECK", NodeRole::Client, st.clone());
+        let d_m = r_m.app.compute_trust_digest();
+        assert_ne!(d_m, d0, "gw_bridge_master must change digest");
+        assert!(!r_m.app.is_factory_fresh());
+
+        let mut rule = BridgePolicyRule {
+            rule_id: 0,
+            enabled: true,
+            src_net_family: net_family::EXT_LORA_PSK,
+            src_net_tag: [0u8; 16],
+            src_net_tag_len: 1,
+            dst_net_family: net_family::KESTREL,
+            dst_net_tag: [0u8; 16],
+            dst_net_tag_len: 4,
+            allowed_kinds: KIND_MASK_TEXT,
+            max_trust_tier: 2,
+            max_bridge_hops: 1,
+            max_msgs_per_min: 10,
+        };
+        rule.src_net_tag[0] = b'*';
+        rule.dst_net_tag[..4].copy_from_slice(b"main");
+        pm.policy_mut().upsert_rule(rule).unwrap();
+        pm.save_policy(&mut Store(st.clone())).unwrap();
+        let r_rule = rig_with_store("T-DECK", NodeRole::Client, st);
+        assert_ne!(
+            r_rule.app.compute_trust_digest(),
+            d_m,
+            "gw_rule must change digest"
+        );
+    }
+    // 15. `groups.bin` (`group_id` public tag changes digest; changing group SECRET key does NOT!)
+    {
+        let gid = [0xABu8; 32];
+        let own_id1 = NodeIdentity::from_seeds([0x10; 32], [0x11; 32]).unwrap();
+        let st1 = Rc::new(RefCell::new(StoreState::default()));
+        let mut n1 =
+            kestrel_node::KestrelNode::<16, 8, 2>::new(own_id1, NodeRole::Client, 1, 0).unwrap();
+        let g1 = GroupChannel::<16>::new(gid, GroupMode::SymmetricGroup, Some([0x11; 32])).unwrap();
+        n1.install_group(g1).unwrap();
+        n1.save_groups(&mut Store(st1.clone())).unwrap();
+        let r1 = rig_with_store("T-DECK", NodeRole::Client, st1);
+        let d_g1 = r1.app.compute_trust_digest();
+        assert_ne!(d_g1, d0, "group_id must change digest");
+        assert!(!r1.app.is_factory_fresh());
+
+        let own_id2 = NodeIdentity::from_seeds([0x10; 32], [0x11; 32]).unwrap();
+        let st2 = Rc::new(RefCell::new(StoreState::default()));
+        let mut n2 =
+            kestrel_node::KestrelNode::<16, 8, 2>::new(own_id2, NodeRole::Client, 1, 0).unwrap();
+        let g2 = GroupChannel::<16>::new(gid, GroupMode::SymmetricGroup, Some([0xEE; 32])).unwrap();
+        n2.install_group(g2).unwrap();
+        n2.save_groups(&mut Store(st2.clone())).unwrap();
+        let r2 = rig_with_store("T-DECK", NodeRole::Client, st2);
+        let d_g2 = r2.app.compute_trust_digest();
+        assert_eq!(
+            d_g1, d_g2,
+            "changing group secret key with same public group_id MUST NOT leak secret bytes into trust_digest!"
+        );
+    }
+
+    // Non-fresh enforcement on `enroll_commit`: rejects missing or wrong digest, accepts exact digest!
+    {
+        let st = Rc::new(RefCell::new(StoreState::default()));
+        st.borrow_mut().map.insert("role.bin".into(), vec![2]);
+        let mut r = rig_with_store("T-DECK", NodeRole::Client, st);
+        let mut sess = pr2bi_enter_enrolling(&mut r, 0x33);
+        let es = companion_cmd(&mut r, &mut sess, "enroll_status");
+        assert!(es.contains("fresh=0 "), "expected fresh=0, got: {es}");
+        assert_eq!(
+            companion_cmd(&mut r, &mut sess, "enroll_commit 00"),
+            "err not_factory_fresh"
+        );
+        assert_eq!(
+            companion_cmd(
+                &mut r,
+                &mut sess,
+                &format!("enroll_commit 00 accept_existing {}", hex(&[0u8; 32]))
+            ),
+            "err not_factory_fresh"
+        );
+        let live_dig = hex(&r.app.compute_trust_digest());
+        assert_eq!(
+            companion_cmd(
+                &mut r,
+                &mut sess,
+                &format!("enroll_commit 00 accept_existing {live_dig}")
+            ),
+            "ok confirm_on_device"
+        );
+        assert!(r.app.confirm_pending_action());
+    }
+}
+
+/// PR 2b-i §3.3 (`E5`): Legacy `companion_pub.bin` migration, 4-slot `KCS1` `bond_add` /
+/// `bond_revoke` / `bond_list`, and fail-closed `STORAGE FAULT` on corrupt `KCS1`/`KRA1`/`KCL1`.
+#[test]
+fn pr2bi_kcs1_4_slots_bond_add_revoke_migration_and_corrupt_fault() {
+    use kestrel_core::crypto::x25519_public;
+
+    // 1. Legacy `companion_pub.bin` migrates once on boot to `KCS1` slot 0 (`primary`) + `KEM1`
+    //    and deletes `companion_pub.bin`.
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let pk0 = x25519_public(&[0x41; 32]).unwrap();
+    store
+        .borrow_mut()
+        .map
+        .insert("companion_pub.bin".into(), pk0.to_vec());
+    let mut r = rig_with_store("T-DECK", NodeRole::Client, store.clone());
+    assert!(r.app.fault_mode().is_none());
+    assert!(store.borrow().map.contains_key("companion_slots.bin"));
+    assert!(store.borrow().map.contains_key("enroll_meta.bin"));
+    assert!(
+        store
+            .borrow()
+            .map
+            .get("companion_pub.bin")
+            .is_none_or(Vec::is_empty),
+        "legacy companion_pub.bin must be erased after verified KCS1 migration"
+    );
+
+    // Migrated slot 0 reconnects without `ENROLL_WINDOW`!
+    let mut s0 = reconnect_companion(&mut r, 0x41);
+    let bl0 = companion_cmd(&mut r, &mut s0, "bond_list");
+    assert!(
+        bl0.contains("ok slots=1/4") && bl0.contains(":primary(self)"),
+        "{bl0}"
+    );
+
+    // 2. Add slots 1, 2, 3 via `bond_add` -> physical confirm -> new client pairs skipping ENROLL_WINDOW.
+    for (seed, label, expected_slot) in [
+        (0x42u8, "laptop2", 1u8),
+        (0x43, "tablet", 2),
+        (0x44, "desk", 3),
+    ] {
+        let pk = x25519_public(&[seed; 32]).unwrap();
+        assert_eq!(
+            companion_cmd(&mut r, &mut s0, &format!("bond_add {} {label}", hex(&pk))),
+            "ok confirm_on_device"
+        );
+        r.clear_out();
+        assert!(r.app.confirm_pending_action());
+        assert!(r.out().contains("@KS BOND_ADD_OK"));
+        // New host connects WITHOUT `open_enroll_window()`!
+        assert!(!r.app.is_enroll_window_open(r.sh.now.get()));
+        let (_s_new, auth) = pr2bi_do_xx_to_sas(&mut r, seed);
+        assert!(!auth);
+        assert!(r.app.confirm_companion_pairing(false));
+        r.clear_out();
+        r.serial_line("@KS PINNED");
+        assert!(
+            r.out()
+                .contains(&format!("@KS PIN_OK slot={expected_slot}")),
+            "expected slot={expected_slot}, got: {}",
+            r.out()
+        );
+        // Reconnect slot 0 to drive next bond_add
+        s0 = reconnect_companion(&mut r, 0x41);
+    }
+
+    // 5th slot refused (`slots_full`), duplicate refused, `bond_list` lists all 4 slots!
+    let pk5 = x25519_public(&[0x45; 32]).unwrap();
+    assert_eq!(
+        companion_cmd(&mut r, &mut s0, &format!("bond_add {} fifth", hex(&pk5))),
+        "err slots_full"
+    );
+    let bl4 = companion_cmd(&mut r, &mut s0, "bond_list");
+    assert!(
+        bl4.contains("ok slots=4/4") && bl4.contains("laptop2") && bl4.contains("desk"),
+        "{bl4}"
+    );
+
+    // 3. `bond_revoke` another slot requires physical confirm; revoking own slot needs NO button!
+    assert_eq!(
+        companion_cmd(&mut r, &mut s0, "bond_revoke 2"),
+        "ok confirm_on_device"
+    );
+    r.clear_out();
+    assert!(r.app.confirm_pending_action());
+    assert!(r.out().contains("@KS REVOKE_OK slot=2"));
+    assert!(
+        pr2bi_try_xx(&mut r, 0x43).is_err(),
+        "revoked slot 2 must be rejected"
+    );
+    s0 = reconnect_companion(&mut r, 0x41);
+    assert!(companion_cmd(&mut r, &mut s0, "bond_list").contains("ok slots=3/4"));
+
+    // Revoking own slot 0 needs NO button and drops session immediately while keeping slots 1 & 3 intact!
+    assert_eq!(
+        companion_cmd(&mut r, &mut s0, "bond_revoke 0"),
+        "ok revoked slot=0"
+    );
+    let mut s1 = reconnect_companion(&mut r, 0x42);
+    assert!(companion_cmd(&mut r, &mut s1, "bond_list").contains("ok slots=2/4"));
+
+    // 4. Corrupt `companion_slots.bin` (`KCS1`), `recovery_anchor.bin` (`KRA1`), and
+    //    `companion_lock.bin` (`KCL1`) MUST each fail closed to `STORAGE FAULT`!
+    for (fname, bad_bytes) in [
+        ("companion_slots.bin", b"KCS1\x01\x01\x00".as_slice()),
+        (
+            "recovery_anchor.bin",
+            b"KRA1\x01\x01\x01\x01\x00\x00\x00".as_slice(),
+        ),
+        ("companion_lock.bin", b"KCL1\x09".as_slice()),
+    ] {
+        let bad_st = Rc::new(RefCell::new(StoreState::default()));
+        bad_st
+            .borrow_mut()
+            .map
+            .insert(fname.into(), bad_bytes.to_vec());
+        let bad_r = rig_with_store("T-DECK", NodeRole::Client, bad_st);
+        assert_eq!(
+            bad_r.app.fault_mode(),
+            Some("STORAGE FAULT"),
+            "corrupt {fname} must fail closed to STORAGE FAULT"
+        );
+    }
+}
+
+/// PR 2b-i §3.4 (`E6`, `E7`): Factory `KRA1` anchor mandatory rotation, `RECOVER_INIT/PROOF`
+/// challenge-response (1-use, 15 s timeout, 2-fail 30 s cooldown), Condition 1 (Heltec Paper
+/// `no_safe_confirm_hw`), Condition 3 (unbonded anchored gate incl. D2 & post-unpair & expiry),
+/// and Condition 4 (wipe clears everything).
+#[test]
+fn pr2bi_kra1_factory_anchor_conditions_1_to_4_and_recover_flow() {
+    use kestrel_core::crypto::x25519_public;
+    use kestrel_core::recovery::{
+        derive_recovery_keypair, sign_recovery_challenge, sign_recovery_pop, RecoveryAnchor,
+    };
+
+    let (fac_seed, fac_pub) = derive_recovery_keypair(&[0xFA; 16]);
+    let (own_seed, own_pub) = derive_recovery_keypair(&[0xB1; 16]);
+    let fac_anchor = RecoveryAnchor::new(fac_pub, 0, true).unwrap();
+
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    store
+        .borrow_mut()
+        .map
+        .insert("recovery_anchor.bin".into(), fac_anchor.encode().to_vec());
+    let mut r = rig_with_store("T-DECK", NodeRole::Client, store.clone());
+
+    // 1. Condition 3 on unbonded factory-anchored radio: direct XX3V2 refused (`recovery_required`)!
+    assert!(r.app.open_enroll_window());
+    let err_c3 = pr2bi_try_xx(&mut r, 0x51)
+        .err()
+        .expect("must require recovery");
+    assert!(
+        err_c3.contains("@KS ERR recovery_required"),
+        "got: {err_c3}"
+    );
+
+    // 2. `RECOVER_INIT -> CHAL -> PROOF` error paths: 15 s timeout & 2 bad sigs -> 30 s cooldown.
+    let new_pk = x25519_public(&[0x51; 32]).unwrap();
+    r.clear_out();
+    r.serial_line(&format!("@KS RECOVER_INIT {}", hex(&new_pk)));
+    assert!(r.out().contains("@KS RECOVER_CHAL "));
+    // Advance 15 s -> `recover_timeout`!
+    r.clear_out();
+    r.sh.now.set(r.sh.now.get() + 15_000);
+    r.serial_line(&format!("@KS RECOVER_PROOF {}", hex(&[0u8; 64])));
+    assert!(r.out().contains("@KS ERR recover_timeout"));
+
+    // Two invalid sigs trigger 30 s cooldown (and 1-use challenge consumed on first bad sig!).
+    for attempt in 0..2 {
+        assert!(r.app.open_enroll_window());
+        r.clear_out();
+        r.serial_line(&format!("@KS RECOVER_INIT {}", hex(&new_pk)));
+        assert!(r.out().contains("@KS RECOVER_CHAL "));
+        r.clear_out();
+        r.serial_line(&format!("@KS RECOVER_PROOF {}", hex(&[0xEE; 64])));
+        assert!(r.out().contains("@KS ERR recovery_sig_invalid"));
+        if attempt == 0 {
+            // Replaying a second proof on the consumed 1-use challenge -> `no_recovery_challenge`!
+            r.clear_out();
+            r.serial_line(&format!("@KS RECOVER_PROOF {}", hex(&[0xDD; 64])));
+            assert!(r.out().contains("@KS ERR no_recover_challenge"));
+        }
+    }
+    // Now in 30 s cooldown!
+    r.clear_out();
+    r.serial_line(&format!("@KS RECOVER_INIT {}", hex(&new_pk)));
+    assert!(r.out().contains("@KS ERR pairing_cooldown"));
+    r.sh.now.set(r.sh.now.get() + 31_000);
+
+    // 3. Valid `RECOVER` with factory anchor -> physical confirm -> `RECOVER_OK` (`recovery_target` armed).
+    assert!(r.app.open_enroll_window());
+    r.clear_out();
+    r.serial_line(&format!("@KS RECOVER_INIT {}", hex(&new_pk)));
+    let chal_line = r
+        .out()
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS RECOVER_CHAL "))
+        .expect("RECOVER_CHAL")
+        .to_string();
+    let cp: Vec<&str> = chal_line.split_ascii_whitespace().collect();
+    let chal: [u8; 16] = unhex(cp[0]).try_into().unwrap();
+    let nid: [u8; 8] = unhex(cp[1]).try_into().unwrap();
+    let radio_spub: [u8; 32] = unhex(cp[2]).try_into().unwrap();
+    let sig = sign_recovery_challenge(&fac_seed, nid, &radio_spub, &chal, &new_pk);
+    r.clear_out();
+    r.serial_line(&format!("@KS RECOVER_PROOF {}", hex(&sig)));
+    assert!(r.out().contains("@KS RECOVER_READY"));
+    r.clear_out();
+    assert!(r.app.confirm_pending_action());
+    assert!(r.out().contains("@KS RECOVER_OK"));
+
+    // Condition 3: wrong client static key refused with `recovery_target_mismatch`!
+    let err_mm = pr2bi_try_xx(&mut r, 0x99).err().expect("mismatched key");
+    assert!(
+        err_mm.contains("@KS ERR recovery_target_mismatch"),
+        "got: {err_mm}"
+    );
+
+    // Matching client connects; plain `PINNED` refused (`R4`: `factory_anchor_must_rotate`);
+    // `enroll_commit 00` refused (`factory_anchor_must_rotate`); reusing `fac_pub` refused!
+    let (mut sess, auth) = pr2bi_do_xx_to_sas(&mut r, 0x51);
+    assert!(!auth);
+    assert!(r.app.confirm_companion_pairing(false));
+    r.clear_out();
+    r.serial_line("@KS PINNED");
+    assert!(r.out().contains("@KS ERR factory_anchor_must_rotate"));
+    r.clear_out();
+    r.serial_line("@KS PINNED enroll");
+    assert!(r.out().contains("@KS PIN_OK enrolling=1"));
+    let es = companion_cmd(&mut r, &mut sess, "enroll_status");
+    assert!(es.contains("factory_anchor=1 anchor_epoch=0"), "{es}");
+    assert_eq!(
+        companion_cmd(&mut r, &mut sess, "enroll_commit 00"),
+        "err factory_anchor_must_rotate"
+    );
+    let hh = *sess.handshake_hash();
+    let fac_pop = sign_recovery_pop(&fac_seed, &hh);
+    assert_eq!(
+        companion_cmd(
+            &mut r,
+            &mut sess,
+            &format!("enroll_commit 01 {} {}", hex(&fac_pub), hex(&fac_pop))
+        ),
+        "err factory_anchor_must_rotate"
+    );
+    // Rotating to a NEW owner anchor succeeds!
+    let own_pop = sign_recovery_pop(&own_seed, &hh);
+    let dig = hex(&r.app.compute_trust_digest());
+    let commit_cmd = if r.app.is_factory_fresh() {
+        format!("enroll_commit 01 {} {}", hex(&own_pub), hex(&own_pop))
+    } else {
+        format!(
+            "enroll_commit 01 {} {} accept_existing {dig}",
+            hex(&own_pub),
+            hex(&own_pop)
+        )
+    };
+    assert_eq!(
+        companion_cmd(&mut r, &mut sess, &commit_cmd),
+        "ok confirm_on_device"
+    );
+    r.clear_out();
+    assert!(r.app.confirm_pending_action());
+    assert!(r
+        .out()
+        .contains("@KS ENROLL_OK bonded=true anchor=1 epoch=1"));
+
+    // 4. Condition 1 (Heltec Paper: `local_confirm_supported == false`): EVERY privileged command refused!
+    r.app.set_local_pairing_confirm_supported(false);
+    let (rot_seed, rot_pub) = derive_recovery_keypair(&[0xC2; 16]);
+    let rot_pop = sign_recovery_pop(&rot_seed, &hh);
+    assert_eq!(
+        companion_cmd(
+            &mut r,
+            &mut sess,
+            &format!("recovery_set 01 {} {}", hex(&rot_pub), hex(&rot_pop))
+        ),
+        "err no_safe_confirm_hw"
+    );
+    assert_eq!(
+        companion_cmd(&mut r, &mut sess, "recovery_clear"),
+        "err no_safe_confirm_hw"
+    );
+    assert_eq!(
+        companion_cmd(&mut r, &mut sess, "wipe"),
+        "err no_safe_confirm_hw"
+    );
+    let pk2 = x25519_public(&[0x52; 32]).unwrap();
+    assert_eq!(
+        companion_cmd(&mut r, &mut sess, &format!("bond_add {} two", hex(&pk2))),
+        "err no_safe_confirm_hw"
+    );
+    assert_eq!(
+        companion_cmd(&mut r, &mut sess, &format!("session_add {}", hex(&pk2))),
+        "err no_safe_confirm_hw"
+    );
+    assert!(r.app.open_enroll_window());
+    r.clear_out();
+    r.serial_line(&format!("@KS RECOVER_INIT {}", hex(&pk2)));
+    assert!(r.out().contains("@KS ERR no_safe_confirm_hw"));
+    r.app.set_local_pairing_confirm_supported(true);
+
+    // 5. Condition 3 after `unpair` of last slot on anchored radio (blocks BOTH enroll AND D2 session!).
+    assert_eq!(
+        companion_cmd(&mut r, &mut sess, "unpair"),
+        "ok unpaired slot=0"
+    );
+    assert!(r.app.open_enroll_window());
+    let err_post_unpair = pr2bi_try_xx(&mut r, 0x52).err().expect("anchored unbonded");
+    assert!(err_post_unpair.contains("@KS ERR recovery_required"));
+
+    // Condition 3 also re-engages if `recovery_target` expires after 120 s!
+    r.clear_out();
+    r.serial_line(&format!("@KS RECOVER_INIT {}", hex(&pk2)));
+    let chal2_line = r
+        .out()
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS RECOVER_CHAL "))
+        .unwrap()
+        .to_string();
+    let cp2: Vec<&str> = chal2_line.split_ascii_whitespace().collect();
+    let sig2 = sign_recovery_challenge(
+        &own_seed,
+        unhex(cp2[1]).try_into().unwrap(),
+        &unhex(cp2[2]).try_into().unwrap(),
+        &unhex(cp2[0]).try_into().unwrap(),
+        &pk2,
+    );
+    r.serial_line(&format!("@KS RECOVER_PROOF {}", hex(&sig2)));
+    assert!(r.app.confirm_pending_action());
+    // Let 120 s target expire -> Condition 3 blocks again!
+    r.sh.now.set(r.sh.now.get() + 121_000);
+    r.app.poll();
+    assert!(r.app.open_enroll_window());
+    let err_exp = pr2bi_try_xx(&mut r, 0x52)
+        .err()
+        .expect("expired recovery_target");
+    assert!(err_exp.contains("@KS ERR recovery_required"));
+
+    // 6. Condition 4: bonded `wipe` erases KCS1, KRA1, KEM1, KCL1!
+    r.clear_out();
+    r.serial_line(&format!("@KS RECOVER_INIT {}", hex(&pk2)));
+    let chal3_line = r
+        .out()
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS RECOVER_CHAL "))
+        .unwrap()
+        .to_string();
+    let cp3: Vec<&str> = chal3_line.split_ascii_whitespace().collect();
+    let sig3 = sign_recovery_challenge(
+        &own_seed,
+        unhex(cp3[1]).try_into().unwrap(),
+        &unhex(cp3[2]).try_into().unwrap(),
+        &unhex(cp3[0]).try_into().unwrap(),
+        &pk2,
+    );
+    r.serial_line(&format!("@KS RECOVER_PROOF {}", hex(&sig3)));
+    assert!(r.app.confirm_pending_action());
+    let (mut s2, _) = pr2bi_do_xx_to_sas(&mut r, 0x52);
+    assert!(r.app.confirm_companion_pairing(false));
+    r.serial_line("@KS PINNED"); // Owner-anchored recovery allows plain PINNED!
+    assert!(r.out().contains("@KS PIN_OK slot=0"));
+    assert_eq!(
+        companion_cmd(&mut r, &mut s2, "wipe"),
+        "ok confirm_on_device"
+    );
+    r.clear_out();
+    assert!(r.app.confirm_pending_action());
+    assert!(r.out().contains("@KS WIPE_OK"));
+    assert!(store.borrow().map.is_empty());
+}
+
+/// PR 2b-i §3.5 (`E8`, `R1`): Strict use-only allow-list on BOTH unbonded `D2` (`@KS PINNED session`)
+/// and bonded delegated `D2` (`session_add` -> `@KS PINNED session`), with zero flash writes!
+#[test]
+fn pr2bi_d2_ephemeral_and_delegated_uniform_r1_use_only() {
+    use kestrel_core::crypto::x25519_public;
+
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let mut r = rig_with_store("T-DECK", NodeRole::Client, store.clone());
+
+    let verify_d2_session = |r: &mut Rig, sess: &mut CompanionSession| {
+        assert_eq!(r.app.companion_status_badge(), "TEMP");
+        // Allowed use-only commands succeed (not `ephemeral_session_restricted`).
+        for allowed in [
+            "status",
+            "info",
+            "sec_counters",
+            "peers",
+            "tail",
+            "ble_id",
+            "help",
+        ] {
+            let rep = companion_cmd(r, sess, allowed);
+            assert!(
+                !rep.contains("ephemeral_session_restricted"),
+                "allowed use-only cmd `{allowed}` must NOT be restricted, got: {rep}"
+            );
+        }
+        // `group <txt>` allowed; bare `group` (empty arg) & all group_* admin commands blocked!
+        let grp_rep = companion_cmd(r, sess, "group hello-temp");
+        assert!(
+            !grp_rep.contains("ephemeral_session_restricted"),
+            "{grp_rep}"
+        );
+        assert_eq!(
+            companion_cmd(r, sess, "group"),
+            "err ephemeral_session_restricted"
+        );
+        // EVERY config/admin/trust command blocked uniformly (`R1`).
+        for blocked in [
+            "pin 0102030405060708",
+            "gw_peer 0102030405060708",
+            "gw_peer_del 0102030405060708",
+            "ble_bridge on",
+            "ble_bridge_allow add 0102030405060708",
+            "ble_uplink on 0102030405060708",
+            "mesh 11223344",
+            "bridge on",
+            "group_create mode_a",
+            "group_add 0 0102030405060708",
+            "group_revoke 0 0102030405060708",
+            "rekey 0",
+            "region us915",
+            "txpwr 10",
+            "bond_list",
+            "bond_add 0000000000000000000000000000000000000000000000000000000000000000 x",
+            "bond_revoke 0",
+            "session_add 0000000000000000000000000000000000000000000000000000000000000000",
+            "recovery_clear",
+            "wipe",
+            "enroll_status",
+            "enroll_commit 00",
+        ] {
+            assert_eq!(
+                companion_cmd(r, sess, blocked),
+                "err ephemeral_session_restricted",
+                "cmd `{blocked}` must be blocked in ephemeral D2 session"
+            );
+        }
+        // Own `unpair` ends ONLY the ephemeral RAM session cleanly.
+        assert_eq!(companion_cmd(r, sess, "unpair"), "ok session_ended");
+    };
+
+    // 1. Unbonded `D2` (`@KS PINNED session`): zero flash writes to `companion_slots.bin`.
+    assert!(r.app.open_enroll_window());
+    let (mut d2_unb, auth) = pr2bi_do_xx_to_sas(&mut r, 0x61);
+    assert!(!auth);
+    assert!(r.app.confirm_companion_pairing(false));
+    r.clear_out();
+    r.serial_line("@KS PINNED session");
+    assert!(r.out().contains("@KS PIN_OK persisted=false session=1"));
+    assert!(!r.app.is_enroll_window_open(r.sh.now.get()));
+    assert!(!store.borrow().map.contains_key("companion_slots.bin"));
+    verify_d2_session(&mut r, &mut d2_unb);
+    assert!(!store.borrow().map.contains_key("companion_slots.bin"));
+
+    // 2. Bonded delegated `D2` (`session_add` -> physical confirm -> `@KS PINNED session`):
+    //    leaves existing `KCS1` slot 0 completely untouched!
+    let mut owner_s = pair_companion(&mut r, 0x62);
+    let slots_before = store.borrow().map.get("companion_slots.bin").cloned();
+    let temp_pk = x25519_public(&[0x63; 32]).unwrap();
+    assert_eq!(
+        companion_cmd(
+            &mut r,
+            &mut owner_s,
+            &format!("session_add {}", hex(&temp_pk))
+        ),
+        "ok confirm_on_device"
+    );
+    r.clear_out();
+    assert!(r.app.confirm_pending_action());
+    assert!(r.out().contains("@KS SESSION_ADD_OK"));
+    // Delegated host connects skipping `ENROLL_WINDOW`, sends `@KS PINNED session`!
+    let (mut d2_del, auth2) = pr2bi_do_xx_to_sas(&mut r, 0x63);
+    assert!(!auth2);
+    assert!(r.app.confirm_companion_pairing(false));
+    r.clear_out();
+    r.serial_line("@KS PINNED session");
+    assert!(r.out().contains("@KS PIN_OK persisted=false session=1"));
+    verify_d2_session(&mut r, &mut d2_del);
+    assert_eq!(
+        store.borrow().map.get("companion_slots.bin").cloned(),
+        slots_before,
+        "delegated D2 session must leave KCS1 slots untouched on flash"
+    );
+    let _owner_back = reconnect_companion(&mut r, 0x62);
+}
+
+/// PR 2b-i §3.6 (`E9`): All 3 crash-safe power-cut injection tests using `StoreState::fail_write_key`:
+/// (a) Power cut mid-`enroll_commit` (after `KRA1` before `KEM1`/`KCS1`, and after `KEM1` before `KCS1`),
+/// (b) Power cut mid-`RECOVER` confirm (after `ble_cfg.bin` clear before `KCS1` clear),
+/// (c) Power cut mid-`companion_pub.bin` migration (after `KCS1` write before `companion_pub.bin` erase).
+#[test]
+fn pr2bi_power_cut_crash_safe_write_order_matrix() {
+    use kestrel_core::crypto::x25519_public;
+    use kestrel_core::recovery::{derive_recovery_keypair, sign_recovery_pop};
+
+    // (a) Power cut mid-`enroll_commit`: fail write on `companion_slots.bin` AFTER `KRA1` & `KEM1` wrote!
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let mut r = rig_with_store("T-DECK", NodeRole::Client, store.clone());
+        let (r_seed, r_pub) = derive_recovery_keypair(&[0xA1; 16]);
+        let mut sess = pr2bi_enter_enrolling(&mut r, 0x71);
+        let pop = sign_recovery_pop(&r_seed, sess.handshake_hash());
+        let dig = hex(&r.app.compute_trust_digest());
+        let cmd = if r.app.is_factory_fresh() {
+            format!("enroll_commit 01 {} {}", hex(&r_pub), hex(&pop))
+        } else {
+            format!(
+                "enroll_commit 01 {} {} accept_existing {dig}",
+                hex(&r_pub),
+                hex(&pop)
+            )
+        };
+        assert_eq!(
+            companion_cmd(&mut r, &mut sess, &cmd),
+            "ok confirm_on_device"
+        );
+
+        // Inject power cut right at `companion_slots.bin` write!
+        store.borrow_mut().fail_write_key = Some("companion_slots.bin");
+        r.clear_out();
+        assert!(!r.app.confirm_pending_action());
+        assert!(r.out().contains("@KS ERR enroll_persist_failed"));
+        store.borrow_mut().fail_write_key = None;
+
+        // Reboot: radio MUST come up unbonded WITH owner's `KRA1` anchor & `KEM1` intact ->
+        // strangers are blocked by Condition 3 (`recovery_required`)!
+        let mut rebooted = rig_with_store("T-DECK", NodeRole::Client, store.clone());
+        assert!(rebooted.app.fault_mode().is_none());
+        assert!(store.borrow().map.contains_key("recovery_anchor.bin"));
+        assert!(store.borrow().map.contains_key("enroll_meta.bin"));
+        assert!(!store.borrow().map.contains_key("companion_slots.bin"));
+        assert!(rebooted.app.open_enroll_window());
+        let err = pr2bi_try_xx(&mut rebooted, 0x99)
+            .err()
+            .expect("stranger blocked");
+        assert!(err.contains("@KS ERR recovery_required"), "got: {err}");
+    }
+
+    // (b) Power cut mid-`RECOVER` confirm: fail write on `companion_slots.bin` AFTER `ble_cfg.bin` cleared!
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let mut r = rig_with_store("T-DECK", NodeRole::Client, store.clone());
+        let (r_seed, r_pub) = derive_recovery_keypair(&[0xB2; 16]);
+        let mut sess = pr2bi_enter_enrolling(&mut r, 0x72);
+        let pop = sign_recovery_pop(&r_seed, sess.handshake_hash());
+        let dig = hex(&r.app.compute_trust_digest());
+        let cmd = if r.app.is_factory_fresh() {
+            format!("enroll_commit 01 {} {}", hex(&r_pub), hex(&pop))
+        } else {
+            format!(
+                "enroll_commit 01 {} {} accept_existing {dig}",
+                hex(&r_pub),
+                hex(&pop)
+            )
+        };
+        assert_eq!(
+            companion_cmd(&mut r, &mut sess, &cmd),
+            "ok confirm_on_device"
+        );
+        assert!(r.app.confirm_pending_action());
+
+        let new_pk = x25519_public(&[0x73; 32]).unwrap();
+        assert!(r.app.open_enroll_window());
+        r.clear_out();
+        r.serial_line(&format!("@KS RECOVER_INIT {}", hex(&new_pk)));
+        let chal_line = r
+            .out()
+            .lines()
+            .find_map(|l| l.strip_prefix("@KS RECOVER_CHAL "))
+            .unwrap()
+            .to_string();
+        let cp: Vec<&str> = chal_line.split_ascii_whitespace().collect();
+        let sig = kestrel_core::recovery::sign_recovery_challenge(
+            &r_seed,
+            unhex(cp[1]).try_into().unwrap(),
+            &unhex(cp[2]).try_into().unwrap(),
+            &unhex(cp[0]).try_into().unwrap(),
+            &new_pk,
+        );
+        r.serial_line(&format!("@KS RECOVER_PROOF {}", hex(&sig)));
+
+        // Inject power cut on `companion_slots.bin` write!
+        store.borrow_mut().fail_write_key = Some("companion_slots.bin");
+        r.clear_out();
+        assert!(!r.app.confirm_pending_action());
+        assert!(r.out().contains("@KS ERR recover_persist_failed"));
+        store.borrow_mut().fail_write_key = None;
+
+        // Reboot: old slot 0 (`0x72`) MUST STILL BE INTACT (zero unauthorized unbond)!
+        let mut rebooted = rig_with_store("T-DECK", NodeRole::Client, store.clone());
+        let _old_slot_ok = reconnect_companion(&mut rebooted, 0x72);
+    }
+
+    // (c) Power cut mid-`companion_pub.bin` migration: fail erase of `companion_pub.bin` AFTER
+    //     `companion_slots.bin` + `enroll_meta.bin` wrote!
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let pk0 = x25519_public(&[0x74; 32]).unwrap();
+        store
+            .borrow_mut()
+            .map
+            .insert("companion_pub.bin".into(), pk0.to_vec());
+        store.borrow_mut().fail_write_key = Some("companion_pub.bin");
+        let r1 = rig_with_store("T-DECK", NodeRole::Client, store.clone());
+        assert!(r1.app.fault_mode().is_none());
+        assert!(store.borrow().map.contains_key("companion_slots.bin"));
+        // Stale `companion_pub.bin` still present because erase failed mid-power-cut!
+        assert_eq!(
+            store.borrow().map.get("companion_pub.bin").map(Vec::len),
+            Some(32)
+        );
+
+        // Next boot with healthy storage loads `companion_slots.bin` AND cleans up stale `companion_pub.bin`!
+        store.borrow_mut().fail_write_key = None;
+        let mut r2 = rig_with_store("T-DECK", NodeRole::Client, store.clone());
+        assert!(r2.app.fault_mode().is_none());
+        assert!(
+            store
+                .borrow()
+                .map
+                .get("companion_pub.bin")
+                .is_none_or(Vec::is_empty),
+            "next boot must clean up stale companion_pub.bin after mid-migration power cut"
+        );
+        let _ok = reconnect_companion(&mut r2, 0x74);
     }
 }

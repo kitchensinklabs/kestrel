@@ -110,7 +110,9 @@ use core::fmt::{self, Write};
 
 use kestrel_core::cbor::{CborReader, CborWriter};
 use kestrel_core::crypto::{hkdf_expand_32, x25519_public, NodeIdentity};
-use kestrel_core::gateway::{net_family, GatewayEnvelope, TrustTier, MAX_BRIDGE_RULES};
+use kestrel_core::gateway::{
+    net_family, GatewayEnvelope, TrustTier, MAX_BRIDGE_RULES, MAX_GW_POLICY_BLOB_BYTES,
+};
 #[cfg(feature = "debug-plaintext-cli")]
 use kestrel_core::gateway::{
     BridgePolicyRule, GatewayDir, GatewayPayloadKind, MAX_GATEWAY_PAYLOAD_LEN, MAX_NET_TAG_LEN,
@@ -124,6 +126,11 @@ use kestrel_core::piconet::{
     verify_ble_link_resp_and_derive, BleAuthFrameMeta, BleLinkAuthMsg, BleLinkHello,
     PiconetInfoRecord, PiconetRateLimiter, PiconetSeenRing, BLE_AUTH_MAX_FRAME_LEN,
     BLE_LINK_FLAG_RADIO_LESS, MAX_PICONET_FRAMES_PER_SEC, MAX_PICONET_PEERS, PICONET_SEEN_TTL_MS,
+};
+use kestrel_core::recovery::{
+    is_valid_slot_label, verify_recovery_pop, CompanionLock, CompanionSlot, CompanionSlots,
+    EnrollMeta, RecoveryAnchor, TrustDigestHasher, KCL1_LEN, KCS1_MAX_LEN, KEM1_LEN, KRA1_LEN,
+    MAX_COMPANION_SLOTS, MAX_SLOT_LABEL_LEN,
 };
 use kestrel_core::routing::{NodeRole, RegionId, RegionProfile, RelaySeenRing};
 use kestrel_core::wire::{
@@ -145,7 +152,9 @@ use kestrel_radio_sx126x::{Sx126xBus, Sx126xHardwareConfig, Sx126xRadio};
 use zeroize::Zeroize;
 
 use crate::companion_srv::{
-    decode_hex, encode_hex, CompanionReply, CompanionServer, MAX_COMPANION_BYTES, MAX_COMPANION_HEX,
+    decode_hex, encode_hex, is_enrolling_cmd_allowed, is_ephemeral_cmd_allowed,
+    CompanionGateContext, CompanionReply, CompanionServer, PinRequestKind, SessionMode,
+    TentativeKind, MAX_COMPANION_BYTES, MAX_COMPANION_HEX,
 };
 use crate::storage::{EphemeralStorage, PersistentStorage};
 
@@ -154,6 +163,10 @@ const ROLE_STORAGE_KEY: &str = "role.bin";
 const REGION_STORAGE_KEY: &str = "region.bin";
 const FLAVOUR_STORAGE_KEY: &str = "flavour.bin";
 const COMPANION_CLIENT_STORAGE_KEY: &str = "companion_pub.bin";
+const COMPANION_SLOTS_STORAGE_KEY: &str = "companion_slots.bin";
+const RECOVERY_ANCHOR_STORAGE_KEY: &str = "recovery_anchor.bin";
+const ENROLL_META_STORAGE_KEY: &str = "enroll_meta.bin";
+const COMPANION_LOCK_STORAGE_KEY: &str = "companion_lock.bin";
 const GW_PEERS_STORAGE_KEY: &str = "gw_peers.bin";
 const UI_PREFS_STORAGE_KEY: &str = "ui_prefs.bin";
 const BLE_CFG_STORAGE_KEY: &str = "ble_cfg.bin";
@@ -389,11 +402,22 @@ const COMPANION_XX2_XX3_TIMEOUT_MS: u64 = 10_000;
 /// Machine timer (`RFC-0005 §2.2` `G8`): max wait between `@KS AUTH_OK` and host `@KS PINNED`
 /// commit before rolling back the tentative bond without touching flash.
 const COMPANION_TENTATIVE_PIN_TIMEOUT_MS: u64 = 10_000;
+/// Machine timer (`RFC-0005 §2.4` `E10`): max wait between `@KS RECOVER_CHAL` and
+/// `@KS RECOVER_PROOF` (client collects code before `RECOVER_INIT`).
+const COMPANION_RECOVER_CHAL_TIMEOUT_MS: u64 = 15_000;
 /// Human timer (`RFC-0005 §2.2` `G8`): physical SAS + `KEY` comparison and confirm window (`90 s`).
 const COMPANION_PAIR_CONFIRM_TIMEOUT_MS: u64 = 90_000;
 /// Human hold-straddle grace (`90 s + 5 s`) when a physical hold armed before timeout is in flight.
 const COMPANION_PAIR_CONFIRM_GRACE_MS: u64 = 95_000;
-/// Cooldown after explicit reject or 2 consecutive pairing timeouts (`30 s`).
+/// Human timer (`RFC-0005 §2.3` `E1`): physical `3 s` hold / UI menu enrollment window (`120 s`).
+const COMPANION_ENROLL_WINDOW_MS: u64 = 120_000;
+/// Human timer (`RFC-0005 §2.4` `E10`): post-`RECOVER_OK` target pairing window (`120 s`).
+const COMPANION_RECOVERY_TARGET_MS: u64 = 120_000;
+/// Human timer (`RFC-0005 §2.3` `E10`): post-`BOND_ADD_OK` / `SESSION_ADD_OK` target window (`120 s`).
+const COMPANION_BOND_ADD_TARGET_MS: u64 = 120_000;
+/// Human timer (`RFC-0005 §2.3` `E3`): RAM-only `ENROLLING` session idle timeout (`10 min`).
+const COMPANION_ENROLLING_IDLE_MS: u64 = 600_000;
+/// Cooldown after explicit reject, 2 consecutive confirm timeouts, or 2 invalid recovery proofs (`30 s`).
 const COMPANION_PAIR_COOLDOWN_MS: u64 = 30_000;
 const _: () = assert!(
     MAX_COMPANION_BYTES >= COMPANION_REPLY_BUF_LEN + 16
@@ -754,6 +778,10 @@ pub struct DisplayState {
     pub pair_sas: Option<u32>,
     /// True when an unapproved companion pairing awaits explicit local accept/reject (`KA-30`).
     pub pending_pairing: bool,
+    /// True when an on-device physical action confirm (`ENROLL`/`RECOVER`/`BOND_ADD`/etc.) is armed.
+    pub pending_confirm: bool,
+    /// Short companion security badge (`"LOCKED"`, `"BONDED"`, `"ENROLL"`, `"TEMP"`, `"UNBONDED"`).
+    pub companion_badge: &'static str,
     /// True when built with insecure lab-only `bench-dev` features (`KA-31`, `KA-54`).
     pub dev_mode: bool,
     /// Cumulative security and reliability telemetry counters (`KA-53`).
@@ -1088,15 +1116,66 @@ struct PendingHandshake {
     initiated_ms: u64,
 }
 
+/// Single active on-device physical confirmation action (`RFC-0005 §2.3–§2.4`, `90 s` / `95 s` grace).
+/// Strictly one physical confirm (either SAS or one of these actions) may be armed at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingPhysicalConfirm {
+    EnrollCommit {
+        anchor: Option<[u8; 32]>,
+        peer_static: [u8; 32],
+    },
+    EnrollWipe,
+    BondedWipe,
+    RecoverySet {
+        new_r_pub: [u8; 32],
+    },
+    RecoveryClear,
+    RecoverUnpair {
+        new_s_pub: [u8; 32],
+    },
+    BondAdd {
+        new_s_pub: [u8; 32],
+        label: [u8; MAX_SLOT_LABEL_LEN],
+        label_len: u8,
+    },
+    BondRevoke {
+        slot_id: u8,
+    },
+    SessionAdd {
+        temp_s_pub: [u8; 32],
+    },
+}
+
+/// Returns `true` ONLY for self-sufficient local-UI boards (`T-Deck`, `T-Display-P4`) where
+/// `companion_locked` may be unlocked through local on-device UI (`RFC-0005 §2.3` `E2`).
+fn board_supports_local_ui_unlock(board_name: &str) -> bool {
+    fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
+        if needle.is_empty() || needle.len() > hay.len() {
+            return false;
+        }
+        hay.windows(needle.len()).any(|w| {
+            w.iter()
+                .zip(needle.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        })
+    }
+    let b = board_name.as_bytes();
+    contains_ci(b, b"t-deck") || contains_ci(b, b"p4")
+}
+
 struct BootPrep {
     identity: NodeIdentity,
     active_role: NodeRole,
+    role_configured: bool,
     epoch: u16,
     storage_ok: bool,
     fault_mode: Option<&'static str>,
     flavour_matched: bool,
     companion_s_priv: [u8; 32],
-    bonded_client: Option<[u8; 32]>,
+    companion_slots: CompanionSlots,
+    recovery_anchor: Option<RecoveryAnchor>,
+    enrolled_before: bool,
+    companion_locked: bool,
 }
 
 /// Storage-medium endurance profile governing the ordinary-traffic KENC flash budget (`KC-53`).
@@ -2055,11 +2134,37 @@ pub struct BenchApp<
     /// on ephemeral storage). While `false` on a LoRa-equipped board, the radio listens in RX-only
     /// mode and ALL LoRa RF transmissions are refused (`RFC-0004 §4`).
     region_configured: bool,
+    /// `true` once `role.bin` was explicitly persisted/changed from virgin build default (`E4` / `R2`).
+    role_configured: bool,
     node: KestrelNode<16, 8, 2>,
     companion: CompanionServer,
     /// Cached 16-char lowercase hex prefix (first 8 bytes) of this radio's Noise_XX static pubkey
     /// (computed once at boot to avoid X25519 scalar multiplies on every `flush_display`).
     companion_fp_hex: [u8; 16],
+    /// Persistent `KEM1` flag (`enroll_meta.bin`): true once radio has ever committed an enrollment.
+    enrolled_before: bool,
+    /// Persistent `KCL1` flag (`companion_lock.bin`): blocks `ENROLL_WINDOW`, unbonded `XX1V2`, & `RECOVER_INIT`.
+    companion_locked: bool,
+    /// Monotonic deadline (`ms`) for physical `ENROLL_WINDOW` (`0` = closed, NEVER open at boot).
+    enroll_window_until_ms: u64,
+    /// Monotonic start (`ms`) of RAM-only `ENROLLING` session (`T_ENROLLING_IDLE = 600 s`).
+    enrolling_started_ms: u64,
+    /// Monotonic start (`ms`) of pending 1-use `RECOVER_CHAL` (`T_RECOVER_CHAL = 15 s`).
+    recover_chal_started_ms: u64,
+    /// Monotonic deadline (`ms`) for post-`RECOVER_OK` `recovery_target` (`120 s`).
+    recovery_target_until_ms: u64,
+    /// Monotonic deadline (`ms`) for pre-authorized `bond_add` target (`120 s`).
+    bond_add_target_until_ms: u64,
+    /// Monotonic deadline (`ms`) for pre-authorized delegated `D2` `temp_session_target` (`120 s`).
+    temp_session_target_until_ms: u64,
+    /// Consecutive invalid `RECOVER_PROOF` signature counter (2 -> `30 s` cooldown).
+    recover_fail_streak: u8,
+    /// Active non-SAS physical confirmation action (`90 s` / `95 s` grace).
+    pending_confirm: Option<PendingPhysicalConfirm>,
+    /// Monotonic start (`ms`) of `pending_confirm`.
+    pending_confirm_started_ms: u64,
+    /// True while a physical hold armed on `pending_confirm` before 90 s is still in flight.
+    pending_confirm_hold_armed: bool,
     /// Monotonic timestamp when `@KS XX2V2` was emitted (expired after `10 s` if `@KS XX3V2` does
     /// not arrive, `RFC-0005 §2.2` `T_XX2_XX3`).
     pending_xx_started_ms: u64,
@@ -2376,7 +2481,11 @@ impl<
             &mut storage,
         );
         let boot_ms = clock.now_ms();
-        let companion = CompanionServer::new(prep.companion_s_priv, prep.bonded_client);
+        let companion = CompanionServer::new_with_slots(
+            prep.companion_s_priv,
+            prep.companion_slots,
+            prep.recovery_anchor,
+        );
         prep.companion_s_priv.zeroize();
         let comp_pub = companion.local_static_pub();
         let mut comp_fp8 = [0u8; 8];
@@ -2423,9 +2532,22 @@ impl<
             rf_power,
             region: listen_region,
             region_configured: false,
+            role_configured: prep.role_configured,
             node,
             companion,
             companion_fp_hex,
+            enrolled_before: prep.enrolled_before,
+            companion_locked: prep.companion_locked,
+            enroll_window_until_ms: 0,
+            enrolling_started_ms: 0,
+            recover_chal_started_ms: 0,
+            recovery_target_until_ms: 0,
+            bond_add_target_until_ms: 0,
+            temp_session_target_until_ms: 0,
+            recover_fail_streak: 0,
+            pending_confirm: None,
+            pending_confirm_started_ms: 0,
+            pending_confirm_hold_armed: false,
             pending_xx_started_ms: 0,
             pairing_requested_ms: 0,
             pairing_timeout_streak: 0,
@@ -2756,18 +2878,18 @@ impl<
 
         // 2. Restore persisted role if present, else default board role.
         let mut role_buf = [0u8; 4];
-        let active_role = if fault_mode.is_some() {
-            default_role
+        let (active_role, role_configured) = if fault_mode.is_some() {
+            (default_role, false)
         } else {
             match storage.read(ROLE_STORAGE_KEY, &mut role_buf) {
                 Ok(1) => match role_buf[0] {
-                    0 => NodeRole::Leaf,
-                    1 => NodeRole::Client,
-                    2 => NodeRole::RouterBackbone,
-                    3 => NodeRole::RouterFill,
-                    _ => default_role,
+                    0 => (NodeRole::Leaf, true),
+                    1 => (NodeRole::Client, true),
+                    2 => (NodeRole::RouterBackbone, true),
+                    3 => (NodeRole::RouterFill, true),
+                    _ => (default_role, false),
                 },
-                _ => default_role,
+                _ => (default_role, false),
             }
         };
 
@@ -2849,26 +2971,204 @@ impl<
 
         let companion_s_priv = hkdf_expand_32(&x_seed, &[b"kestrel-v1-companion-static"]);
         x_seed.zeroize();
-        let mut bonded_buf = [0u8; 32];
-        let bonded_client = if storage_ok && fault_mode.is_none() {
-            match storage.read(COMPANION_CLIENT_STORAGE_KEY, &mut bonded_buf) {
-                Ok(32) => Some(bonded_buf),
-                _ => None,
+
+        // 4. Load PR 2b-i companion security state (`KCL1`, `KEM1`, `KRA1`, `KCS1`) fail-closed
+        //    with crash-safe one-time legacy `companion_pub.bin` -> `KCS1` migration (`E2–E6`, `E9`).
+        let mut companion_locked = false;
+        let mut enrolled_before = false;
+        let mut recovery_anchor: Option<RecoveryAnchor> = None;
+        let mut companion_slots = CompanionSlots::new();
+
+        if storage_ok && fault_mode.is_none() {
+            // 4a. `companion_lock.bin` (`KCL1`, fail closed to `STORAGE FAULT` on corruption).
+            let mut lock_buf = [0u8; KCL1_LEN + 4];
+            match storage.read(COMPANION_LOCK_STORAGE_KEY, &mut lock_buf) {
+                Ok(0) | Err(StorageError::NotFound) => {}
+                Ok(n) => match CompanionLock::decode(lock_buf.get(..n).unwrap_or(&[])) {
+                    Ok(cl) => companion_locked = cl.locked,
+                    Err(_) => {
+                        storage_ok = false;
+                        fault_mode = Some("STORAGE FAULT");
+                        let _ = writeln!(
+                            ConsoleWriter(console),
+                            "[KESTREL FAULT] reason=companion_lock_corrupt mode=rx_only"
+                        );
+                    }
+                },
+                Err(_) => {
+                    storage_ok = false;
+                    fault_mode = Some("STORAGE FAULT");
+                    let _ = writeln!(
+                        ConsoleWriter(console),
+                        "[KESTREL FAULT] reason=companion_lock_read_err mode=rx_only"
+                    );
+                }
             }
-        } else {
-            None
-        };
+
+            // 4b. `enroll_meta.bin` (`KEM1`, malformed fails closed to `enrolled_before = true`).
+            let mut meta_buf = [0u8; KEM1_LEN + 4];
+            match storage.read(ENROLL_META_STORAGE_KEY, &mut meta_buf) {
+                Ok(0) | Err(StorageError::NotFound) => {}
+                Ok(n) => match EnrollMeta::decode(meta_buf.get(..n).unwrap_or(&[])) {
+                    Ok(em) => enrolled_before = em.enrolled_before,
+                    Err(_) => {
+                        enrolled_before = true;
+                        let _ = writeln!(
+                            ConsoleWriter(console),
+                            "[KESTREL WARN] enroll_meta_corrupt defaulting=non_fresh"
+                        );
+                    }
+                },
+                Err(_) => {
+                    enrolled_before = true;
+                }
+            }
+
+            // 4c. `recovery_anchor.bin` (`KRA1`, single source of truth; fail closed to `STORAGE FAULT`).
+            if fault_mode.is_none() {
+                let mut anc_buf = [0u8; KRA1_LEN + 4];
+                match storage.read(RECOVERY_ANCHOR_STORAGE_KEY, &mut anc_buf) {
+                    Ok(0) | Err(StorageError::NotFound) => {}
+                    Ok(n) => match RecoveryAnchor::decode(anc_buf.get(..n).unwrap_or(&[])) {
+                        Ok(anc) => recovery_anchor = Some(anc),
+                        Err(_) => {
+                            storage_ok = false;
+                            fault_mode = Some("STORAGE FAULT");
+                            let _ = writeln!(
+                                ConsoleWriter(console),
+                                "[KESTREL FAULT] reason=recovery_anchor_corrupt mode=rx_only"
+                            );
+                        }
+                    },
+                    Err(_) => {
+                        storage_ok = false;
+                        fault_mode = Some("STORAGE FAULT");
+                        let _ = writeln!(
+                            ConsoleWriter(console),
+                            "[KESTREL FAULT] reason=recovery_anchor_read_err mode=rx_only"
+                        );
+                    }
+                }
+            }
+
+            // 4d. `companion_slots.bin` (`KCS1`) + crash-safe one-time migration from `companion_pub.bin`.
+            if fault_mode.is_none() {
+                let mut slots_buf = [0u8; KCS1_MAX_LEN + 4];
+                match storage.read(COMPANION_SLOTS_STORAGE_KEY, &mut slots_buf) {
+                    Ok(n @ 1..) => {
+                        match CompanionSlots::decode(slots_buf.get(..n).unwrap_or(&[])) {
+                            Ok(slots) => {
+                                companion_slots = slots;
+                                if !companion_slots.is_empty() {
+                                    enrolled_before = true;
+                                }
+                                // Crash-safe migration completion (`E9`): if power failed after
+                                // writing `companion_slots.bin` and before erasing legacy
+                                // `companion_pub.bin`, clean up stale `companion_pub.bin` now.
+                                let mut legacy_probe = [0u8; 32];
+                                if matches!(
+                                    storage.read(COMPANION_CLIENT_STORAGE_KEY, &mut legacy_probe),
+                                    Ok(k) if k > 0
+                                ) {
+                                    let _ = storage.write(COMPANION_CLIENT_STORAGE_KEY, &[]);
+                                }
+                            }
+                            Err(_) => {
+                                storage_ok = false;
+                                fault_mode = Some("STORAGE FAULT");
+                                let _ = writeln!(
+                                    ConsoleWriter(console),
+                                    "[KESTREL FAULT] reason=companion_slots_corrupt mode=rx_only"
+                                );
+                            }
+                        }
+                    }
+                    Ok(0) | Err(StorageError::NotFound) => {
+                        let mut legacy_buf = [0u8; 36];
+                        match storage.read(COMPANION_CLIENT_STORAGE_KEY, &mut legacy_buf) {
+                            Ok(32) => {
+                                let mut pk = [0u8; 32];
+                                pk.copy_from_slice(&legacy_buf[..32]);
+                                match CompanionSlot::new(0, u32::from(epoch), pk, "primary") {
+                                    Ok(slot) => {
+                                        let mut migrated = CompanionSlots::new();
+                                        let _ = migrated.insert(slot);
+                                        let mut enc = [0u8; KCS1_MAX_LEN];
+                                        let enc_len = migrated.encode(&mut enc);
+                                        let w_slots = storage
+                                            .write(
+                                                COMPANION_SLOTS_STORAGE_KEY,
+                                                enc.get(..enc_len).unwrap_or(&[]),
+                                            )
+                                            .is_ok();
+                                        let meta = EnrollMeta {
+                                            enrolled_before: true,
+                                        }
+                                        .encode();
+                                        let w_meta =
+                                            storage.write(ENROLL_META_STORAGE_KEY, &meta).is_ok();
+                                        if w_slots && w_meta {
+                                            // ONLY erase legacy `companion_pub.bin` AFTER verified KCS1+KEM1 write (`E9`).
+                                            let _ =
+                                                storage.write(COMPANION_CLIENT_STORAGE_KEY, &[]);
+                                            companion_slots = migrated;
+                                            enrolled_before = true;
+                                        } else {
+                                            storage_ok = false;
+                                            fault_mode = Some("STORAGE FAULT");
+                                            let _ = writeln!(
+                                                ConsoleWriter(console),
+                                                "[KESTREL FAULT] reason=companion_migration_failed mode=rx_only"
+                                            );
+                                        }
+                                    }
+                                    Err(_) => {
+                                        storage_ok = false;
+                                        fault_mode = Some("STORAGE FAULT");
+                                        let _ = writeln!(
+                                            ConsoleWriter(console),
+                                            "[KESTREL FAULT] reason=legacy_companion_pub_invalid mode=rx_only"
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(0) | Err(StorageError::NotFound) => {}
+                            Ok(_) | Err(_) => {
+                                storage_ok = false;
+                                fault_mode = Some("STORAGE FAULT");
+                                let _ = writeln!(
+                                    ConsoleWriter(console),
+                                    "[KESTREL FAULT] reason=legacy_companion_pub_corrupt mode=rx_only"
+                                );
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        storage_ok = false;
+                        fault_mode = Some("STORAGE FAULT");
+                        let _ = writeln!(
+                            ConsoleWriter(console),
+                            "[KESTREL FAULT] reason=companion_slots_read_err mode=rx_only"
+                        );
+                    }
+                }
+            }
+        }
 
         (
             BootPrep {
                 identity,
                 active_role,
+                role_configured,
                 epoch,
                 storage_ok,
                 fault_mode,
                 flavour_matched,
                 companion_s_priv,
-                bonded_client,
+                companion_slots,
+                recovery_anchor,
+                enrolled_before,
+                companion_locked,
             },
             current_flavour_tag,
         )
@@ -3799,6 +4099,8 @@ impl<
             fault_reason: self.fault_mode,
             pair_sas: self.pair_sas,
             pending_pairing: self.companion.has_pending_unauth(),
+            pending_confirm: self.pending_confirm.is_some(),
+            companion_badge: self.companion_status_badge(),
             dev_mode: cfg!(any(
                 feature = "insecure-bench-group",
                 feature = "debug-plaintext-cli"
@@ -4541,8 +4843,678 @@ impl<
         self.confirm_companion_pairing(force_replace)
     }
 
-    /// Physically confirm an awaiting `Noise_XX` companion SAS pairing on-device (`KST-02`, `KA-30`).
+    /// Short companion security badge for boot/home display (`E2`, `E3`, `E8`).
+    #[must_use]
+    pub fn companion_status_badge(&self) -> &'static str {
+        if self.companion_locked {
+            "LOCKED"
+        } else if self.companion.is_ephemeral_session() {
+            "TEMP"
+        } else if self.companion.is_enrolling() {
+            "ENROLL"
+        } else if self.companion.is_bonded() {
+            "BONDED"
+        } else {
+            "UNBONDED"
+        }
+    }
+
+    /// True while the physical `120 s` `ENROLL_WINDOW` is open (`E1`).
+    #[must_use]
+    pub fn is_enroll_window_open(&self, now: u64) -> bool {
+        self.enroll_window_until_ms > 0 && now < self.enroll_window_until_ms
+    }
+
+    /// True when standalone companion lock (`KCL1`) is active (`E2`).
+    #[must_use]
+    pub const fn is_companion_locked(&self) -> bool {
+        self.companion_locked
+    }
+
+    /// True when a non-SAS physical confirmation action is armed on-device.
+    #[must_use]
+    pub const fn has_pending_confirm(&self) -> bool {
+        self.pending_confirm.is_some()
+    }
+
+    /// Open the physical `120 s` `ENROLL_WINDOW` (e.g. `3 s` button hold or UI menu, `E1`, `R3`).
+    ///
+    /// - Refuses when `companion_locked == true` (`E2`) or when a physical confirm is already armed.
+    /// - If currently in RAM-only `ENROLLING` (`R3`), cleanly cancels `ENROLLING` (zero flash write)
+    ///   and opens a fresh `120 s` `ENROLL_WINDOW`.
+    pub fn open_enroll_window(&mut self) -> bool {
+        let now = self.clock.now_ms();
+        if self.companion_locked {
+            self.set_headline("COMPANION LOCKED");
+            self.set_last_msg("Wipe or local UI unlock");
+            self.flush_display(now);
+            return false;
+        }
+        if self.pending_confirm.is_some() || self.companion.has_pending_unauth() {
+            return false;
+        }
+        if self.companion.is_enrolling() {
+            self.companion.end_active_session();
+            self.enrolling_started_ms = 0;
+            self.pair_sas = None;
+        }
+        self.enroll_window_until_ms = now.saturating_add(COMPANION_ENROLL_WINDOW_MS).max(1);
+        self.set_headline("ENROLL OPEN 120S");
+        self.set_last_msg("Connect companion now");
+        self.flush_display(now);
+        true
+    }
+
+    /// Explicitly close `ENROLL_WINDOW`.
+    pub fn close_enroll_window(&mut self) {
+        self.enroll_window_until_ms = 0;
+    }
+
+    /// Set or clear standalone `companion_locked` (`KCL1`, `E2`).
+    ///
+    /// Unlocking (`locked == false`) is permitted ONLY when `via_local_ui == true` on a
+    /// self-sufficient local-UI board (`T-Deck`, `T-Display-P4`); headless and display-only
+    /// boards are strictly wipe-only.
+    pub fn set_companion_locked(&mut self, locked: bool, via_local_ui: bool) -> bool {
+        let now = self.clock.now_ms();
+        if !locked
+            && self.companion_locked
+            && (!via_local_ui || !board_supports_local_ui_unlock(self.board_name))
+        {
+            return false;
+        }
+        let rec = CompanionLock { locked }.encode();
+        if self.storage_ok
+            && self
+                .storage
+                .write(COMPANION_LOCK_STORAGE_KEY, &rec)
+                .is_err()
+        {
+            return false;
+        }
+        self.companion_locked = locked;
+        if locked {
+            self.enroll_window_until_ms = 0;
+            let _ = self.companion.expire_pending_recover_chal();
+            self.recover_chal_started_ms = 0;
+            if self.companion.is_enrolling() || self.companion.has_pending_unauth() {
+                self.companion.end_active_session();
+                self.enrolling_started_ms = 0;
+                self.pairing_requested_ms = 0;
+                self.pair_sas = None;
+            }
+            self.set_headline("COMPANION LOCKED");
+            self.set_last_msg("Enroll & recover blocked");
+        } else {
+            self.set_headline("COMPANION UNLOCK");
+            self.set_last_msg("Enroll available");
+        }
+        self.flush_display(now);
+        true
+    }
+
+    /// Compute canonical public-only 32-byte BLAKE2s-256 `trust_digest` (`E4` / `R2`).
+    ///
+    /// Covers EVERY persisted trust & configuration field with ZERO secret key bytes.
+    #[must_use]
+    pub fn compute_trust_digest(&self) -> [u8; 32] {
+        let mut flags = 0u8;
+        if self.ble_lora_bridge_enabled {
+            flags |= 1 << 0;
+        }
+        if self.piconet.policy().is_master_enabled() {
+            flags |= 1 << 1;
+        }
+        if self.bridge_enabled || self.node.bridge_uplink_enabled() {
+            flags |= 1 << 2;
+        }
+        if self.region_configured {
+            flags |= 1 << 3;
+        }
+        if self.ble_uplink_enabled {
+            flags |= 1 << 4;
+        }
+        if self.ble_uplink_target_id.is_some() {
+            flags |= 1 << 5;
+        }
+        if self.configured_mesh_id.is_some() {
+            flags |= 1 << 6;
+        }
+        if self.role_configured {
+            flags |= 1 << 7;
+        }
+        let role_u8 = match self.node.role() {
+            NodeRole::Leaf => 0u8,
+            NodeRole::Client => 1u8,
+            NodeRole::RouterBackbone => 2u8,
+            NodeRole::RouterFill => 3u8,
+        };
+        // 0 = unset, 1..=5 = RegionId code + 1 (distinguishes unset from BenchUnlicensed=0).
+        let region_u8 = if self.region_configured {
+            region_id_to_u8(self.region.id).saturating_add(1)
+        } else {
+            0
+        };
+        let mut hasher = TrustDigestHasher::start(
+            flags,
+            role_u8,
+            region_u8,
+            self.lora_cfg.tx_power_dbm,
+            self.ble_uplink_target_id.unwrap_or([0u8; 8]),
+            self.configured_mesh_id.unwrap_or(0),
+        );
+
+        // Pinned contact IDs (sorted ascending; observed beacons excluded).
+        let mut pins = [[0u8; 8]; 16];
+        let mut pin_n = 0usize;
+        for rec in self.node.keystore().pinned_iter() {
+            if let Some(dst) = pins.get_mut(pin_n) {
+                *dst = rec.node_id;
+                pin_n += 1;
+            }
+        }
+        if let Some(sl) = pins.get_mut(..pin_n) {
+            sl.sort_unstable();
+            hasher.update_id8_list(sl);
+        }
+
+        // Designated gateway peer IDs (sorted ascending).
+        let mut gws = [[0u8; 8]; 4];
+        let mut gw_n = 0usize;
+        for pid in self.gateway_peers.iter().flatten() {
+            if let Some(dst) = gws.get_mut(gw_n) {
+                *dst = *pid;
+                gw_n += 1;
+            }
+        }
+        if let Some(sl) = gws.get_mut(..gw_n) {
+            sl.sort_unstable();
+            hasher.update_id8_list(sl);
+        }
+
+        // KBC3 BLE bridge allow-list entries (sorted ascending by (kind, flags, id)).
+        let mut ble_al = [(0u8, 0u8, [0u8; 8]); MAX_BLE_BRIDGE_ALLOWLIST];
+        let mut ble_n = 0usize;
+        for e in self
+            .ble_bridge_allowlist
+            .get(..self.ble_bridge_allow_len)
+            .unwrap_or(&[])
+        {
+            if let Some(dst) = ble_al.get_mut(ble_n) {
+                *dst = (
+                    BLE_ALLOW_KIND_NODE,
+                    if e.migrated_review {
+                        BLE_ALLOW_FLAG_MIGRATED_REVIEW
+                    } else {
+                        0
+                    },
+                    e.id,
+                );
+                ble_n += 1;
+            }
+        }
+        if let Some(sl) = ble_al.get_mut(..ble_n) {
+            sl.sort_unstable();
+            hasher.update_ble_allow_list(sl);
+        }
+
+        // Public 4-byte group_tags ONLY (ZERO secret key bytes!).
+        let mut gids = [[0u8; 4]; 2];
+        let mut grp_n = 0usize;
+        for idx in 0..2 {
+            if let Some(g) = self.node.group(idx) {
+                if let Some(dst) = gids.get_mut(grp_n) {
+                    *dst = *g.group_tag();
+                    grp_n += 1;
+                }
+            }
+        }
+        if let Some(sl) = gids.get_mut(..grp_n) {
+            sl.sort_unstable();
+            hasher.update_group_id_list(sl);
+        }
+
+        // Remote mesh-admin Ed25519 public keys (sorted ascending).
+        let mut admins = [[0u8; 32]; 4];
+        let mut adm_n = 0usize;
+        for pk in self.admin_gate.admin_pubkeys_iter() {
+            if let Some(dst) = admins.get_mut(adm_n) {
+                *dst = pk;
+                adm_n += 1;
+            }
+        }
+        if let Some(sl) = admins.get_mut(..adm_n) {
+            sl.sort_unstable();
+            hasher.update_admin_pubkeys(sl);
+        }
+
+        // Canonical public gateway bridge policy blob (`gw_pol.bin`, sorted by rule_id).
+        let mut pol_buf = [0u8; MAX_GW_POLICY_BLOB_BYTES];
+        let pol_len = self
+            .piconet
+            .policy()
+            .encode_policy_blob(&mut pol_buf)
+            .unwrap_or(0);
+        hasher.update_gw_policy_blob(pol_buf.get(..pol_len).unwrap_or(&[]));
+
+        hasher.finish()
+    }
+
+    /// True iff this radio has zero prior enrollment and zero persisted trust/config grants (`E4`/`R2`).
+    #[must_use]
+    pub fn is_factory_fresh(&self) -> bool {
+        !self.enrolled_before
+            && !self.role_configured
+            && !self.region_configured
+            && self.lora_cfg.tx_power_dbm == self.rf_power.initial_drive_dbm
+            && self.node.keystore().pinned_iter().next().is_none()
+            && self.gateway_peers.iter().all(Option::is_none)
+            && (0..2).all(|i| self.node.group(i).is_none())
+            && self.admin_gate.admin_count() == 0
+            && !self.piconet.policy().is_master_enabled()
+            && !self.bridge_enabled
+            && !self.node.bridge_uplink_enabled()
+            && self.piconet.policy().rule_count() == 0
+            && !self.ble_lora_bridge_enabled
+            && self.ble_bridge_allow_len == 0
+            && !self.ble_uplink_enabled
+            && self.ble_uplink_target_id.is_none()
+            && self.configured_mesh_id.is_none()
+    }
+
+    fn persist_companion_slots(&mut self, slots: &CompanionSlots) -> bool {
+        if !self.storage_ok {
+            return true;
+        }
+        let mut buf = [0u8; KCS1_MAX_LEN];
+        let len = slots.encode(&mut buf);
+        self.storage
+            .write(COMPANION_SLOTS_STORAGE_KEY, buf.get(..len).unwrap_or(&[]))
+            .is_ok()
+    }
+
+    fn arm_pending_confirm(
+        &mut self,
+        action: PendingPhysicalConfirm,
+        headline: &str,
+        detail: &str,
+        now: u64,
+    ) {
+        self.pending_confirm = Some(action);
+        self.pending_confirm_started_ms = now.max(1);
+        self.pending_confirm_hold_armed = false;
+        self.ui_page = 0;
+        self.set_headline(headline);
+        self.set_last_msg(detail);
+        self.flush_display(now);
+    }
+
+    /// Execute full Condition 4 factory wipe across KENC storage and RAM (`E6`).
+    fn execute_full_wipe(&mut self, now: u64) -> bool {
+        let ok = self.storage.factory_reset().is_ok();
+        self.storage_ok = false;
+        self.region_configured = false;
+        self.role_configured = false;
+        self.enrolled_before = false;
+        self.companion_locked = false;
+        self.enroll_window_until_ms = 0;
+        self.enrolling_started_ms = 0;
+        self.recover_chal_started_ms = 0;
+        self.recovery_target_until_ms = 0;
+        self.bond_add_target_until_ms = 0;
+        self.temp_session_target_until_ms = 0;
+        self.pending_confirm = None;
+        self.pending_confirm_started_ms = 0;
+        self.pending_confirm_hold_armed = false;
+        self.pair_sas = None;
+        self.pending_xx_started_ms = 0;
+        self.pairing_requested_ms = 0;
+        self.pairing_tentative_since_ms = 0;
+        self.companion.wipe_all_state();
+        self.ble_lora_bridge_enabled = false;
+        self.ble_bridge_allow_len = 0;
+        self.ble_uplink_enabled = false;
+        self.ble_uplink_target_id = None;
+        self.configured_mesh_id = None;
+        self.gateway_peers = [None; 4];
+        self.bridge_enabled = false;
+        self.node.clear_all_sessions();
+        self.node.set_lora_tx_enabled(false);
+        self.fault_mode = Some("FACTORY RESET");
+        self.set_headline(if ok {
+            "WIPE COMPLETE"
+        } else {
+            "FACTORY RESET ERR"
+        });
+        self.set_last_msg("Reboot to reprovision");
+        self.flush_display(now);
+        ok
+    }
+
+    /// Physically confirm an armed non-SAS action (`EnrollCommit`, `RecoverUnpair`, `BondAdd`,
+    /// `BondRevoke`, `SessionAdd`, `RecoverySet`, `RecoveryClear`, `EnrollWipe`, `BondedWipe`).
+    pub fn confirm_pending_action(&mut self) -> bool {
+        let Some(action) = self.pending_confirm else {
+            return false;
+        };
+        if !self.companion.local_confirm_supported() {
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "@KS ERR no_safe_confirm_hw"
+            );
+            return false;
+        }
+        let now = self.clock.now_ms();
+        let timeout_ms = if self.pending_confirm_hold_armed {
+            COMPANION_PAIR_CONFIRM_GRACE_MS
+        } else {
+            COMPANION_PAIR_CONFIRM_TIMEOUT_MS
+        };
+        if self.pending_confirm_started_ms > 0
+            && now.saturating_sub(self.pending_confirm_started_ms) >= timeout_ms
+        {
+            return false;
+        }
+        self.pending_confirm = None;
+        self.pending_confirm_started_ms = 0;
+        self.pending_confirm_hold_armed = false;
+        self.pairing_timeout_streak = 0;
+
+        match action {
+            PendingPhysicalConfirm::EnrollCommit {
+                anchor: new_r_pub_opt,
+                peer_static,
+            } => {
+                // Crash-safe write order (`E9`):
+                // (1) recovery_anchor.bin (if 01), (2) enroll_meta.bin, (3) companion_slots.bin.
+                let new_anchor = if let Some(r_pub) = new_r_pub_opt {
+                    let next_epoch = self
+                        .companion
+                        .anchor()
+                        .map_or(1, |a| a.epoch.saturating_add(1).max(1));
+                    let Ok(anc) = RecoveryAnchor::new(r_pub, next_epoch, false) else {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "@KS ERR recovery_anchor_invalid"
+                        );
+                        return false;
+                    };
+                    if self.storage_ok
+                        && self
+                            .storage
+                            .write(RECOVERY_ANCHOR_STORAGE_KEY, &anc.encode())
+                            .is_err()
+                    {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "@KS ERR enroll_persist_failed"
+                        );
+                        return false;
+                    }
+                    Some(anc)
+                } else {
+                    self.companion.anchor()
+                };
+
+                let meta_bytes = EnrollMeta {
+                    enrolled_before: true,
+                }
+                .encode();
+                if self.storage_ok
+                    && self
+                        .storage
+                        .write(ENROLL_META_STORAGE_KEY, &meta_bytes)
+                        .is_err()
+                {
+                    // Anchor (if written) remains intact on flash for crash-safe recovery (`E9`).
+                    if let Some(anc) = new_anchor {
+                        self.companion.set_anchor(Some(anc));
+                    }
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "@KS ERR enroll_persist_failed"
+                    );
+                    return false;
+                }
+
+                let Ok(slot) =
+                    CompanionSlot::new(0, u32::from(self.node.epoch()), peer_static, "primary")
+                else {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "@KS ERR enroll_slot_invalid"
+                    );
+                    return false;
+                };
+                let mut next_slots = *self.companion.slots();
+                if next_slots.insert(slot).is_err() || !self.persist_companion_slots(&next_slots) {
+                    if let Some(anc) = new_anchor {
+                        self.companion.set_anchor(Some(anc));
+                    }
+                    self.enrolled_before = true;
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "@KS ERR enroll_persist_failed"
+                    );
+                    return false;
+                }
+
+                self.companion.set_anchor(new_anchor);
+                self.enrolled_before = true;
+                let _ = self.companion.commit_bonded_slot(slot);
+                self.enrolling_started_ms = 0;
+                self.recovery_target_until_ms = 0;
+                self.enroll_window_until_ms = 0;
+                self.set_headline("COMPANION BONDED");
+                let mut key_line = FixedStr::<24>::new();
+                let _ = write!(
+                    key_line,
+                    "KEY {}",
+                    core::str::from_utf8(&self.companion_fp_hex).unwrap_or("?")
+                );
+                self.set_last_msg(key_line.as_str());
+                let (has_anc, ep) = match new_anchor {
+                    Some(a) => (1u8, a.epoch),
+                    None => (0u8, 0u32),
+                };
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "@KS ENROLL_OK bonded=true anchor={} epoch={}",
+                    has_anc,
+                    ep
+                );
+                self.flush_display(now);
+                true
+            }
+            PendingPhysicalConfirm::EnrollWipe | PendingPhysicalConfirm::BondedWipe => {
+                let ok = self.execute_full_wipe(now);
+                if ok {
+                    let _ = writeln!(ConsoleWriter(&mut self.console), "@KS WIPE_OK");
+                } else {
+                    let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR wipe_failed");
+                }
+                ok
+            }
+            PendingPhysicalConfirm::RecoverySet { new_r_pub } => {
+                let next_epoch = self
+                    .companion
+                    .anchor()
+                    .map_or(1, |a| a.epoch.saturating_add(1).max(1));
+                let Ok(anc) = RecoveryAnchor::new(new_r_pub, next_epoch, false) else {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "@KS ERR recovery_anchor_invalid"
+                    );
+                    return false;
+                };
+                if self.storage_ok
+                    && self
+                        .storage
+                        .write(RECOVERY_ANCHOR_STORAGE_KEY, &anc.encode())
+                        .is_err()
+                {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "@KS ERR recovery_persist_failed"
+                    );
+                    return false;
+                }
+                self.companion.set_anchor(Some(anc));
+                self.set_headline("RECOVERY UPDATED");
+                let mut msg = FixedStr::<24>::new();
+                let _ = write!(msg, "Anchor epoch #{}", anc.epoch);
+                self.set_last_msg(msg.as_str());
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "@KS RECOVERY_OK epoch={}",
+                    anc.epoch
+                );
+                self.flush_display(now);
+                true
+            }
+            PendingPhysicalConfirm::RecoveryClear => {
+                if self.storage_ok
+                    && self
+                        .storage
+                        .write(RECOVERY_ANCHOR_STORAGE_KEY, &[])
+                        .is_err()
+                {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "@KS ERR recovery_clear_failed"
+                    );
+                    return false;
+                }
+                self.companion.set_anchor(None);
+                self.set_headline("RECOVERY CLEARED");
+                self.set_last_msg("No recovery anchor");
+                let _ = writeln!(ConsoleWriter(&mut self.console), "@KS RECOVERY_CLEARED");
+                self.flush_display(now);
+                true
+            }
+            PendingPhysicalConfirm::RecoverUnpair { new_s_pub } => {
+                // Crash-safe erase order (`E9`):
+                // (1) Clear BLE bridge allow-list (`ble_cfg.bin`) FIRST; fail -> abort before unbonding!
+                // (2) Write empty `KCS1` (`companion_slots.bin`) & clear RAM slots.
+                // (3) Set RAM `recovery_target` (`120 s`).
+                let prev_allow = self.ble_bridge_allowlist;
+                let prev_allow_len = self.ble_bridge_allow_len;
+                let prev_ble_bridge = self.ble_lora_bridge_enabled;
+                self.ble_bridge_allow_len = 0;
+                self.ble_bridge_allowlist = [BleBridgeAllowEntry::EMPTY; MAX_BLE_BRIDGE_ALLOWLIST];
+                self.ble_lora_bridge_enabled = false;
+                if self.storage_ok && !self.save_ble_cfg() {
+                    // Roll back RAM BLE cfg; companion slots untouched!
+                    self.ble_bridge_allowlist = prev_allow;
+                    self.ble_bridge_allow_len = prev_allow_len;
+                    self.ble_lora_bridge_enabled = prev_ble_bridge;
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "@KS ERR recover_persist_failed"
+                    );
+                    return false;
+                }
+                let empty_slots = CompanionSlots::new();
+                if !self.persist_companion_slots(&empty_slots) {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "@KS ERR recover_persist_failed"
+                    );
+                    return false;
+                }
+                self.companion.clear_all_bonded_slots();
+                self.pair_sas = None;
+                self.pending_xx_started_ms = 0;
+                self.pairing_requested_ms = 0;
+                self.pairing_tentative_since_ms = 0;
+                self.enrolling_started_ms = 0;
+                self.companion.set_recovery_target(Some(new_s_pub));
+                self.recovery_target_until_ms =
+                    now.saturating_add(COMPANION_RECOVERY_TARGET_MS).max(1);
+                // Keep `ENROLL_WINDOW` open for the same 120 s so the authorized recovery host can connect immediately.
+                self.enroll_window_until_ms = self.recovery_target_until_ms;
+                self.set_headline("RECOVER UNPAIRED");
+                self.set_last_msg("Pair new companion 120s");
+                let _ = writeln!(ConsoleWriter(&mut self.console), "@KS RECOVER_OK");
+                self.flush_display(now);
+                true
+            }
+            PendingPhysicalConfirm::BondAdd {
+                new_s_pub,
+                label,
+                label_len,
+            } => {
+                self.companion
+                    .set_bond_add_target(Some((new_s_pub, label, label_len)));
+                self.bond_add_target_until_ms =
+                    now.saturating_add(COMPANION_BOND_ADD_TARGET_MS).max(1);
+                self.set_headline("BOND ADD READY");
+                self.set_last_msg("Connect 2nd host 120s");
+                let _ = writeln!(ConsoleWriter(&mut self.console), "@KS BOND_ADD_OK");
+                self.flush_display(now);
+                true
+            }
+            PendingPhysicalConfirm::BondRevoke { slot_id } => {
+                let mut next_slots = *self.companion.slots();
+                if next_slots.remove_by_id(slot_id).is_none() {
+                    let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR slot_not_found");
+                    return false;
+                }
+                if !self.persist_companion_slots(&next_slots) {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "@KS ERR revoke_persist_failed"
+                    );
+                    return false;
+                }
+                let _ = self.companion.remove_bonded_slot(slot_id);
+                self.set_headline("SLOT REVOKED");
+                let mut msg = FixedStr::<24>::new();
+                let _ = write!(msg, "Removed slot {}", slot_id);
+                self.set_last_msg(msg.as_str());
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "@KS REVOKE_OK slot={}",
+                    slot_id
+                );
+                self.flush_display(now);
+                true
+            }
+            PendingPhysicalConfirm::SessionAdd { temp_s_pub } => {
+                self.companion.set_temp_session_target(Some(temp_s_pub));
+                self.temp_session_target_until_ms =
+                    now.saturating_add(COMPANION_BOND_ADD_TARGET_MS).max(1);
+                self.set_headline("TEMP SESS READY");
+                self.set_last_msg("Connect temp host 120s");
+                let _ = writeln!(ConsoleWriter(&mut self.console), "@KS SESSION_ADD_OK");
+                self.flush_display(now);
+                true
+            }
+        }
+    }
+
+    /// Explicitly reject an armed non-SAS physical confirm action.
+    pub fn reject_pending_action(&mut self) -> bool {
+        if self.pending_confirm.take().is_none() {
+            return false;
+        }
+        let now = self.clock.now_ms();
+        self.pending_confirm_started_ms = 0;
+        self.pending_confirm_hold_armed = false;
+        self.pairing_timeout_streak = 0;
+        self.pairing_cooldown_until_ms = now.saturating_add(COMPANION_PAIR_COOLDOWN_MS);
+        self.set_headline("ACTION REJECTED");
+        let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR action_rejected");
+        self.flush_display(now);
+        true
+    }
+
+    /// Physically confirm an awaiting `Noise_XX` companion SAS pairing (or armed physical action)
+    /// on-device (`KST-02`, `KA-30`, `RFC-0005 §2.3–§2.4`).
     pub fn confirm_companion_pairing(&mut self, force_replace: bool) -> bool {
+        if !self.companion.has_pending_unauth() && self.pending_confirm.is_some() {
+            return self.confirm_pending_action();
+        }
         let now = self.clock.now_ms();
         let Some(sas) = self.companion.active_sas() else {
             return false;
@@ -4582,10 +5554,10 @@ impl<
         self.companion.set_local_confirm_supported(supported);
     }
 
-    /// Explicitly reject and drop an awaiting `Noise_XX` companion pairing (`KA-30`).
+    /// Explicitly reject and drop an awaiting `Noise_XX` companion pairing or pending action (`KA-30`).
     pub fn reject_companion_pairing(&mut self) -> bool {
         if !self.companion.has_pending_unauth() {
-            return false;
+            return self.reject_pending_action();
         }
         let now = self.clock.now_ms();
         self.companion.reject_pending_pairing();
@@ -4611,6 +5583,10 @@ impl<
         if self.companion.has_pending_unauth() {
             let armed = self.pairing_sas_armed_on_press();
             let _ = self.confirm_companion_pairing_if_armed(armed, false);
+            return;
+        }
+        if self.pending_confirm.is_some() {
+            let _ = self.confirm_pending_action();
             return;
         }
         let now = self.clock.now_ms();
@@ -4727,6 +5703,89 @@ impl<
                 ConsoleWriter(&mut self.console),
                 "@KS ERR pairing_not_completed"
             );
+            self.flush_display(now);
+        }
+
+        // PR 2b-i (`E1`, `E3`, `E7`, `E10`) timers:
+        // 1. `ENROLL_WINDOW` (120 s human timer)
+        if self.enroll_window_until_ms > 0 && now >= self.enroll_window_until_ms {
+            self.enroll_window_until_ms = 0;
+            self.display_dirty = true;
+        }
+        // 2. `T_RECOVER_CHAL` (15 s machine timer)
+        if self.companion.has_pending_recover_chal()
+            && self.recover_chal_started_ms > 0
+            && now.saturating_sub(self.recover_chal_started_ms) >= COMPANION_RECOVER_CHAL_TIMEOUT_MS
+        {
+            let _ = self.companion.expire_pending_recover_chal();
+            self.recover_chal_started_ms = 0;
+            let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR recover_timeout");
+        }
+        // 3. `T_RECOVERY_TARGET` (120 s human timer)
+        if self.recovery_target_until_ms > 0 && now >= self.recovery_target_until_ms {
+            self.recovery_target_until_ms = 0;
+            self.companion.set_recovery_target(None);
+        }
+        // 4. `T_BOND_ADD_TARGET` (120 s human timer)
+        if self.bond_add_target_until_ms > 0 && now >= self.bond_add_target_until_ms {
+            self.bond_add_target_until_ms = 0;
+            self.companion.set_bond_add_target(None);
+        }
+        // 5. Delegated `D2` `temp_session_target` (120 s human timer)
+        if self.temp_session_target_until_ms > 0 && now >= self.temp_session_target_until_ms {
+            self.temp_session_target_until_ms = 0;
+            self.companion.set_temp_session_target(None);
+        }
+        // 6. `T_ENROLLING_IDLE` (600 s = 10 min human timer)
+        if self.companion.is_enrolling()
+            && self.enrolling_started_ms > 0
+            && now.saturating_sub(self.enrolling_started_ms) >= COMPANION_ENROLLING_IDLE_MS
+        {
+            self.companion.end_active_session();
+            self.enrolling_started_ms = 0;
+            self.pair_sas = None;
+            if matches!(
+                self.pending_confirm,
+                Some(
+                    PendingPhysicalConfirm::EnrollCommit { .. }
+                        | PendingPhysicalConfirm::EnrollWipe
+                )
+            ) {
+                self.pending_confirm = None;
+                self.pending_confirm_started_ms = 0;
+                self.pending_confirm_hold_armed = false;
+            }
+            self.set_headline("ENROLL TIMEOUT");
+            self.set_last_msg("Enrollment dropped");
+            let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR enroll_timeout");
+            self.flush_display(now);
+        }
+        // 7. Non-SAS `PendingPhysicalConfirm` (90 s human / 95 s hold grace)
+        let pending_timeout = if self.pending_confirm_hold_armed {
+            COMPANION_PAIR_CONFIRM_GRACE_MS
+        } else {
+            COMPANION_PAIR_CONFIRM_TIMEOUT_MS
+        };
+        if self.pending_confirm.is_some()
+            && self.pending_confirm_started_ms > 0
+            && now.saturating_sub(self.pending_confirm_started_ms) >= pending_timeout
+        {
+            self.pending_confirm = None;
+            self.pending_confirm_started_ms = 0;
+            self.pending_confirm_hold_armed = false;
+            self.pairing_timeout_streak = self.pairing_timeout_streak.saturating_add(1);
+            if self.pairing_timeout_streak >= 2 {
+                self.pairing_timeout_streak = 0;
+                self.pairing_cooldown_until_ms = now.saturating_add(COMPANION_PAIR_COOLDOWN_MS);
+                self.set_headline("PAIR COOLDOWN 30S");
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "@KS ERR confirm_timeout cooldown=30s"
+                );
+            } else {
+                self.set_headline("CONFIRM TIMEOUT");
+                let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR confirm_timeout");
+            }
             self.flush_display(now);
         }
 
@@ -5111,6 +6170,10 @@ impl<
             if tx_empty || now >= halt_deadline {
                 self.pending_factory_reset_halt_ms = None;
                 self.node.clear_all_sessions();
+                self.companion.wipe_all_state();
+                self.enrolled_before = false;
+                self.companion_locked = false;
+                self.role_configured = false;
                 self.gateway_peers = [None; 4];
                 self.storage_ok = false;
                 self.region_configured = false;
@@ -5556,6 +6619,11 @@ impl<
         // storage_ok unconditionally so no subsequent write can ever seal under a zeroed DEK.
         self.storage_ok = false;
         self.region_configured = false;
+        self.role_configured = false;
+        self.enrolled_before = false;
+        self.companion_locked = false;
+        self.companion.wipe_all_state();
+        self.pending_confirm = None;
         self.node.set_lora_tx_enabled(false);
         if ok {
             self.set_headline("KENC ERASED - REBOOT");
@@ -9015,12 +10083,38 @@ impl<
     }
 
     fn handle_companion_line(&mut self, rest: &str, now: u64) {
-        // KA-30: Enforce cooldown after pairing timeout/rejection so an untrusted serial host
-        // cannot spam fresh pairing prompts back-to-back. Legacy v1 `XX1` bypasses cooldown so it
-        // always reports `@KS ERR companion_v2_required` deterministically (`RFC-0005 §2.2` `G6`).
+        // Inline expiry of time-bounded PR 2b-i windows/targets before gating any wire op,
+        // so expired windows or targets never slip through between `poll()` ticks.
+        if self.enroll_window_until_ms > 0 && now >= self.enroll_window_until_ms {
+            self.enroll_window_until_ms = 0;
+        }
+        if self.recovery_target_until_ms > 0 && now >= self.recovery_target_until_ms {
+            self.recovery_target_until_ms = 0;
+            self.companion.set_recovery_target(None);
+        }
+        if self.bond_add_target_until_ms > 0 && now >= self.bond_add_target_until_ms {
+            self.bond_add_target_until_ms = 0;
+            self.companion.set_bond_add_target(None);
+        }
+        if self.temp_session_target_until_ms > 0 && now >= self.temp_session_target_until_ms {
+            self.temp_session_target_until_ms = 0;
+            self.companion.set_temp_session_target(None);
+        }
+        if self.companion.is_enrolling()
+            && self.enrolling_started_ms > 0
+            && now.saturating_sub(self.enrolling_started_ms) >= COMPANION_ENROLLING_IDLE_MS
+        {
+            self.companion.end_active_session();
+            self.enrolling_started_ms = 0;
+            self.pair_sas = None;
+            let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR enroll_timeout");
+        }
+
+        // KA-30 / E7: Enforce cooldown after pairing timeout/rejection or invalid recovery proofs.
+        // Legacy v1 `XX1` bypasses cooldown so it always reports `@KS ERR companion_v2_required` (`G6`).
         let trimmed = rest.trim();
         let op = trimmed.split_ascii_whitespace().next().unwrap_or("");
-        if op == "XX1V2" && now < self.pairing_cooldown_until_ms {
+        if (op == "XX1V2" || op == "RECOVER_INIT") && now < self.pairing_cooldown_until_ms {
             let rem_s = self
                 .pairing_cooldown_until_ms
                 .saturating_sub(now)
@@ -9038,8 +10132,7 @@ impl<
             );
             return;
         }
-        // Inline `T_XX2_XX3` check: even if `poll()` did not tick between `XX2V2` and a late
-        // `XX3V2`, expire the handshake before processing `XX3V2`.
+        // Inline `T_XX2_XX3` check (`10 s`).
         if op == "XX3V2"
             && self.companion.has_pending_handshake()
             && self.pending_xx_started_ms > 0
@@ -9050,7 +10143,26 @@ impl<
             let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR xx_timeout");
             return;
         }
-        match self.companion.handle_line(rest, &mut self.rng) {
+        // Inline `T_RECOVER_CHAL` check (`15 s` machine timer).
+        if op == "RECOVER_PROOF"
+            && self.companion.has_pending_recover_chal()
+            && self.recover_chal_started_ms > 0
+            && now.saturating_sub(self.recover_chal_started_ms) >= COMPANION_RECOVER_CHAL_TIMEOUT_MS
+        {
+            let _ = self.companion.expire_pending_recover_chal();
+            self.recover_chal_started_ms = 0;
+            let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR recover_timeout");
+            return;
+        }
+
+        let gate = CompanionGateContext {
+            enroll_window_open: self.is_enroll_window_open(now),
+            companion_locked: self.companion_locked,
+            has_pending_confirm: self.pending_confirm.is_some(),
+            node_id: *self.node.identity().node_id(),
+        };
+
+        match self.companion.handle_line_gated(rest, &mut self.rng, gate) {
             CompanionReply::SendXx2 { buf, len } => {
                 self.pending_xx_started_ms = now.max(1);
                 let mut hex = [0u8; MAX_COMPANION_HEX];
@@ -9066,11 +10178,9 @@ impl<
                 sas,
                 peer_static: _,
                 authorized,
+                slot_id: _,
                 reveal_nonce,
             } => {
-                // KA-54 & KA-30: Keep companion pairing SAS strictly separate from DM Noise_IK SAS.
-                // Never reset `pairing_requested_ms` if an unapproved pairing is ALREADY pending,
-                // so a hostile host re-sending XX1V2/XX3V2 cannot defeat the 90 s timeout!
                 self.pending_xx_started_ms = 0;
                 self.pair_sas = Some(sas);
                 self.pairing_sas_visible_since = None;
@@ -9082,8 +10192,6 @@ impl<
                     if self.pairing_requested_ms == 0 {
                         self.pairing_requested_ms = now.max(1);
                     }
-                    // Switch to overview page 0 so BOTH `PAIR {:06}` banner and `KEY <16-hex>`
-                    // are immediately visible on glass regardless of the previously viewed page.
                     self.ui_page = 0;
                 }
                 self.set_headline(if authorized {
@@ -9092,8 +10200,6 @@ impl<
                     "VERIFY PAIR SAS"
                 });
                 if self.fault_mode.is_none() {
-                    // RFC-0005 §2.2 `G7`: display full 16-hex static key prefix (`KEY <16-hex>`)
-                    // on BOTH `"VERIFY PAIR SAS"` (first pairing) and `"COMPANION LINK UP"`.
                     let mut key_line = FixedStr::<24>::new();
                     let _ = write!(
                         key_line,
@@ -9102,9 +10208,6 @@ impl<
                     );
                     self.set_last_msg(key_line.as_str());
                 }
-                // Emit `@KS SASV2` (carrying `reveal_nonce` ONLY after `XX3V2` succeeded) BEFORE
-                // flushing the display so a slow or blocking e-paper refresh can never stall the
-                // Noise_XX v2 handshake reply past the host serial timeout.
                 let mut nonce_hex = [0u8; 32];
                 let nonce_s = encode_hex(&reveal_nonce, &mut nonce_hex)
                     .and_then(|n| core::str::from_utf8(nonce_hex.get(..n).unwrap_or(&[])).ok())
@@ -9119,7 +10222,11 @@ impl<
                 self.flush_display(now);
             }
             CompanionReply::TentativeApproved { .. } => {}
-            CompanionReply::Authorized { peer_static } => {
+            CompanionReply::PinRequested {
+                peer_static,
+                kind,
+                tentative_kind,
+            } => {
                 self.pending_xx_started_ms = 0;
                 self.pairing_requested_ms = 0;
                 self.pairing_tentative_since_ms = 0;
@@ -9127,54 +10234,669 @@ impl<
                 self.pairing_cooldown_until_ms = 0;
                 self.pairing_sas_visible_since = None;
                 self.pairing_hold_armed = None;
-                let persisted = self.storage_ok
-                    && self
-                        .storage
-                        .write(COMPANION_CLIENT_STORAGE_KEY, &peer_static)
-                        .is_ok();
-                let _ = self
-                    .companion
-                    .commit_tentative_bond(persisted || !self.storage_ok);
-                if persisted {
-                    self.set_headline("COMPANION BONDED");
-                    let _ = writeln!(ConsoleWriter(&mut self.console), "@KS PIN_OK");
-                } else {
-                    self.set_headline("COMPANION SESSION");
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "@KS PIN_OK persisted=false"
-                    );
+                match kind {
+                    PinRequestKind::Enroll => {
+                        // `E3`: Immediately close `ENROLL_WINDOW`, enter RAM-only `ENROLLING`
+                        // (zero flash write!), start 10 min idle timer.
+                        self.enroll_window_until_ms = 0;
+                        if self.companion.commit_enter_enrolling().is_some() {
+                            self.enrolling_started_ms = now.max(1);
+                            self.set_headline("ENROLLING RAM");
+                            self.set_last_msg("Complete enroll on host");
+                            let _ = writeln!(
+                                ConsoleWriter(&mut self.console),
+                                "@KS PIN_OK enrolling=1"
+                            );
+                        } else {
+                            let _ = writeln!(
+                                ConsoleWriter(&mut self.console),
+                                "@KS ERR pairing_not_completed"
+                            );
+                        }
+                    }
+                    PinRequestKind::Session => {
+                        // `E8` / `R1`: Zero flash writes; close `ENROLL_WINDOW`; display `"TEMP SESSION"`.
+                        self.enroll_window_until_ms = 0;
+                        if self.companion.commit_ephemeral_session().is_some() {
+                            self.temp_session_target_until_ms = 0;
+                            self.recovery_target_until_ms = 0;
+                            self.set_headline("TEMP SESSION");
+                            let mut key_line = FixedStr::<24>::new();
+                            let _ = write!(
+                                key_line,
+                                "KEY {}",
+                                core::str::from_utf8(&self.companion_fp_hex).unwrap_or("?")
+                            );
+                            self.set_last_msg(key_line.as_str());
+                            let _ = writeln!(
+                                ConsoleWriter(&mut self.console),
+                                "@KS PIN_OK persisted=false session=1"
+                            );
+                        } else {
+                            let _ = writeln!(
+                                ConsoleWriter(&mut self.console),
+                                "@KS ERR pairing_not_completed"
+                            );
+                        }
+                    }
+                    PinRequestKind::Plain => {
+                        // Valid ONLY for `BondAdd` or `UnbondedOwnerRecovery` (`R4`).
+                        let (label_bytes, label_len) = match tentative_kind {
+                            TentativeKind::BondAdd { label, label_len } => (label, label_len),
+                            _ => {
+                                let mut b = [0u8; MAX_SLOT_LABEL_LEN];
+                                b[..7].copy_from_slice(b"primary");
+                                (b, 7u8)
+                            }
+                        };
+                        let label_str = core::str::from_utf8(
+                            label_bytes
+                                .get(..usize::from(label_len))
+                                .unwrap_or(b"primary"),
+                        )
+                        .unwrap_or("primary");
+                        let Some(slot_id) = self.companion.slots().next_free_slot_id() else {
+                            self.companion.rollback_tentative_bond();
+                            let _ =
+                                writeln!(ConsoleWriter(&mut self.console), "@KS ERR slots_full");
+                            self.flush_display(now);
+                            return;
+                        };
+                        let Ok(slot) = CompanionSlot::new(
+                            slot_id,
+                            u32::from(self.node.epoch()),
+                            peer_static,
+                            label_str,
+                        ) else {
+                            self.companion.rollback_tentative_bond();
+                            let _ =
+                                writeln!(ConsoleWriter(&mut self.console), "@KS ERR slot_invalid");
+                            self.flush_display(now);
+                            return;
+                        };
+                        let mut next_slots = *self.companion.slots();
+                        let meta_ok = !self.storage_ok
+                            || self
+                                .storage
+                                .write(
+                                    ENROLL_META_STORAGE_KEY,
+                                    &EnrollMeta {
+                                        enrolled_before: true,
+                                    }
+                                    .encode(),
+                                )
+                                .is_ok();
+                        let persisted = next_slots.insert(slot).is_ok()
+                            && meta_ok
+                            && self.persist_companion_slots(&next_slots);
+                        if persisted && self.companion.commit_bonded_slot(slot) {
+                            self.enrolled_before = true;
+                            self.enroll_window_until_ms = 0;
+                            self.bond_add_target_until_ms = 0;
+                            self.recovery_target_until_ms = 0;
+                            self.set_headline("COMPANION BONDED");
+                            let _ = writeln!(
+                                ConsoleWriter(&mut self.console),
+                                "@KS PIN_OK slot={}",
+                                slot_id
+                            );
+                        } else {
+                            self.companion.rollback_tentative_bond();
+                            let _ = writeln!(
+                                ConsoleWriter(&mut self.console),
+                                "@KS ERR pin_persist_failed"
+                            );
+                        }
+                    }
                 }
                 self.flush_display(now);
             }
-            CompanionReply::DecryptedCommand { buf, len } => {
+            CompanionReply::RecoverChallenge {
+                challenge,
+                new_s_pub: _,
+            } => {
+                self.recover_chal_started_ms = now.max(1);
+                let mut chal_hex = [0u8; 32];
+                let chal_s = encode_hex(&challenge, &mut chal_hex)
+                    .and_then(|n| core::str::from_utf8(chal_hex.get(..n).unwrap_or(&[])).ok())
+                    .unwrap_or("");
+                let mut nid_hex = [0u8; 16];
+                encode_hex_8(self.node.identity().node_id(), &mut nid_hex);
+                let nid_s = core::str::from_utf8(&nid_hex).unwrap_or("?");
+                let radio_s_pub = self.companion.local_static_pub();
+                let mut rsp_hex = [0u8; 64];
+                let rsp_s = encode_hex(&radio_s_pub, &mut rsp_hex)
+                    .and_then(|n| core::str::from_utf8(rsp_hex.get(..n).unwrap_or(&[])).ok())
+                    .unwrap_or("");
+                let (epoch, r_pub) = match self.companion.anchor() {
+                    Some(a) => (a.epoch, a.r_pub),
+                    None => (0u32, [0u8; 32]),
+                };
+                let mut rpub_hex = [0u8; 64];
+                let rpub_s = encode_hex(&r_pub, &mut rpub_hex)
+                    .and_then(|n| core::str::from_utf8(rpub_hex.get(..n).unwrap_or(&[])).ok())
+                    .unwrap_or("");
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "@KS RECOVER_CHAL {} {} {} {} {}",
+                    chal_s,
+                    nid_s,
+                    rsp_s,
+                    epoch,
+                    rpub_s
+                );
+            }
+            CompanionReply::RecoverProofVerified { new_s_pub } => {
+                self.recover_chal_started_ms = 0;
+                self.recover_fail_streak = 0;
+                let mut fp8 = [0u8; 8];
+                fp8.copy_from_slice(&new_s_pub[..8]);
+                let mut fp_hex = [0u8; 16];
+                encode_hex_8(&fp8, &mut fp_hex);
+                let mut detail = FixedStr::<24>::new();
+                let _ = write!(
+                    detail,
+                    "NEW {}",
+                    core::str::from_utf8(&fp_hex).unwrap_or("?")
+                );
+                self.arm_pending_confirm(
+                    PendingPhysicalConfirm::RecoverUnpair { new_s_pub },
+                    "RECOVER UNPAIR?",
+                    detail.as_str(),
+                    now,
+                );
+                let _ = writeln!(ConsoleWriter(&mut self.console), "@KS RECOVER_READY");
+            }
+            CompanionReply::DecryptedCommand { buf, len, mode } => {
                 let cmd_line = core::str::from_utf8(buf.get(..len).unwrap_or(&[]))
                     .unwrap_or("")
                     .trim();
                 let (cmd, arg) = split_first_word(cmd_line);
                 let mut reply_buf = FixedStr::<COMPANION_REPLY_BUF_LEN>::new();
-                let mut unpair_after_reply = false;
-                match cmd {
-                    "status" | "info" => {
-                        let mut nid_hex = [0u8; 16];
-                        encode_hex_8(self.node.identity().node_id(), &mut nid_hex);
-                        let nid = core::str::from_utf8(&nid_hex).unwrap_or("?");
-                        let peers = self.node.keystore().pinned_iter().count()
-                            + self.node.keystore().observed_iter().count();
-                        let sc = self.node.security_counters();
-                        let out_s = format_tenths_dbm(self.output_power_tenths_dbm());
-                        let reg_s = self.reported_region_code("UNSET");
-                        let skd_stopped = skd_recovery_stopped_count(&self.skd_recovery_states);
-                        let mut nbr_est_s = FixedStr::<12>::new();
-                        match self.node.lora_neighbor_count(now) {
-                            Some(n) => {
-                                let _ = write!(nbr_est_s, "{}", n);
-                            }
-                            None => {
-                                let _ = write!(nbr_est_s, "unk");
+                let mut drop_slot_after_reply: Option<u8> = None;
+                let mut end_ephemeral_after_reply = false;
+
+                // Enforce strict mode sandboxes BEFORE dispatching any command (`E3`, `E8`/`R1`).
+                let sandbox_err: Option<&'static str> = match mode {
+                    SessionMode::Enrolling { .. } if !is_enrolling_cmd_allowed(cmd) => {
+                        Some("enrollment_incomplete")
+                    }
+                    SessionMode::EphemeralSession { .. } if !is_ephemeral_cmd_allowed(cmd, arg) => {
+                        Some("ephemeral_session_restricted")
+                    }
+                    _ => None,
+                };
+
+                if let Some(err_code) = sandbox_err {
+                    let _ = write!(reply_buf, "err {}", err_code);
+                } else {
+                    match cmd {
+                        "ble_id" => {
+                            let mut nid_hex = [0u8; 16];
+                            encode_hex_8(self.node.identity().node_id(), &mut nid_hex);
+                            let _ = write!(
+                                reply_buf,
+                                "ok ble_id={} key_fp={}",
+                                core::str::from_utf8(&nid_hex).unwrap_or("?"),
+                                core::str::from_utf8(&self.companion_fp_hex).unwrap_or("?")
+                            );
+                        }
+                        "enroll_status" => {
+                            let mut nid_hex = [0u8; 16];
+                            encode_hex_8(self.node.identity().node_id(), &mut nid_hex);
+                            let digest = self.compute_trust_digest();
+                            let mut dig_hex = [0u8; 64];
+                            let dig_s = encode_hex(&digest, &mut dig_hex)
+                                .and_then(|n| {
+                                    core::str::from_utf8(dig_hex.get(..n).unwrap_or(&[])).ok()
+                                })
+                                .unwrap_or("?");
+                            let fresh = self.is_factory_fresh();
+                            let (factory_anc, anc_ep) = match self.companion.anchor() {
+                                Some(a) => (u8::from(a.is_factory()), a.epoch),
+                                None => (0u8, 0u32),
+                            };
+                            let pins = self.node.keystore().pinned_iter().count();
+                            let gw_peers = self.gateway_peers.iter().flatten().count();
+                            let rules = self.piconet.policy().rule_count();
+                            let admins = self.admin_gate.admin_count();
+                            let groups = (0..2).filter(|&i| self.node.group(i).is_some()).count();
+                            let bridge_on = u8::from(
+                                self.bridge_enabled || self.piconet.policy().is_master_enabled(),
+                            );
+                            let _ = write!(
+                            reply_buf,
+                            "ok enrolled_before={} fresh={} factory_anchor={} anchor_epoch={} local_confirm={} node_id={} key_fp={} role={} pins={} gw_peers={} rules={} admins={} ble_allow={} ble_uplink={} groups={} bridge={} ble_bridge={} region={} txpwr={} trust_digest={}",
+                            u8::from(self.enrolled_before),
+                            u8::from(fresh),
+                            factory_anc,
+                            anc_ep,
+                            u8::from(self.companion.local_confirm_supported()),
+                            core::str::from_utf8(&nid_hex).unwrap_or("?"),
+                            core::str::from_utf8(&self.companion_fp_hex).unwrap_or("?"),
+                            role_name(self.node.role()),
+                            pins,
+                            gw_peers,
+                            rules,
+                            admins,
+                            self.ble_bridge_allow_len,
+                            u8::from(self.ble_uplink_enabled),
+                            groups,
+                            bridge_on,
+                            u8::from(self.ble_lora_bridge_enabled),
+                            self.reported_region_code("UNSET"),
+                            self.lora_cfg.tx_power_dbm,
+                            dig_s
+                        );
+                        }
+                        "enroll_wipe" => {
+                            if !matches!(mode, SessionMode::Enrolling { .. }) {
+                                let _ = write!(reply_buf, "err not_enrolling");
+                            } else if self.companion.anchor().is_some() {
+                                let _ = write!(reply_buf, "err recovery_required");
+                            } else if !self.companion.local_confirm_supported() {
+                                let _ = write!(reply_buf, "err no_safe_confirm_hw");
+                            } else if self.pending_confirm.is_some() {
+                                let _ = write!(reply_buf, "err confirm_pending");
+                            } else {
+                                self.arm_pending_confirm(
+                                    PendingPhysicalConfirm::EnrollWipe,
+                                    "CONFIRM FULL WIPE?",
+                                    "Hold button to wipe",
+                                    now,
+                                );
+                                let _ = write!(reply_buf, "ok confirm_on_device");
                             }
                         }
-                        let _ = write!(
+                        "enroll_commit" => {
+                            if let SessionMode::Enrolling {
+                                peer_static,
+                                handshake_hash,
+                                ..
+                            } = mode
+                            {
+                                if !self.companion.local_confirm_supported() {
+                                    let _ = write!(reply_buf, "err no_safe_confirm_hw");
+                                } else if self.pending_confirm.is_some() {
+                                    let _ = write!(reply_buf, "err confirm_pending");
+                                } else {
+                                    let (mode_tok, rem) = split_first_word(arg);
+                                    let mut parsed_anchor: Result<Option<[u8; 32]>, &'static str> =
+                                        Err("usage_enroll_commit");
+                                    let mut tail = rem;
+                                    if mode_tok == "00" {
+                                        if self.companion.anchor().is_some_and(|a| a.is_factory()) {
+                                            parsed_anchor = Err("factory_anchor_must_rotate");
+                                        } else {
+                                            parsed_anchor = Ok(None);
+                                        }
+                                    } else if mode_tok == "01" {
+                                        let (rpub_hex, rem2) = split_first_word(rem);
+                                        let (pop_hex, rem3) = split_first_word(rem2);
+                                        tail = rem3;
+                                        match (parse_hex_32(rpub_hex), parse_hex_64(pop_hex)) {
+                                            (Some(r_pub), Some(pop_sig)) => {
+                                                if verify_recovery_pop(
+                                                    &r_pub,
+                                                    &handshake_hash,
+                                                    &pop_sig,
+                                                )
+                                                .is_err()
+                                                {
+                                                    parsed_anchor = Err("recovery_pop_invalid");
+                                                } else if self.companion.anchor().is_some_and(|a| {
+                                                    a.is_factory() && ct_eq_32(&a.r_pub, &r_pub)
+                                                }) {
+                                                    parsed_anchor =
+                                                        Err("factory_anchor_must_rotate");
+                                                } else {
+                                                    parsed_anchor = Ok(Some(r_pub));
+                                                }
+                                            }
+                                            _ => parsed_anchor = Err("usage_enroll_commit"),
+                                        }
+                                    }
+
+                                    match parsed_anchor {
+                                        Err(e) => {
+                                            let _ = write!(reply_buf, "err {}", e);
+                                        }
+                                        Ok(new_anc_opt) => {
+                                            let fresh = self.is_factory_fresh();
+                                            let existing_ok = if fresh {
+                                                tail.is_empty()
+                                            } else {
+                                                let (kw, dig_hex) = split_first_word(tail);
+                                                if kw == "accept_existing" {
+                                                    parse_hex_32(dig_hex).is_some_and(|supplied| {
+                                                        ct_eq_32(
+                                                            &supplied,
+                                                            &self.compute_trust_digest(),
+                                                        )
+                                                    })
+                                                } else {
+                                                    false
+                                                }
+                                            };
+                                            if !existing_ok {
+                                                let _ = write!(reply_buf, "err not_factory_fresh");
+                                            } else {
+                                                let mut detail = FixedStr::<24>::new();
+                                                if let Some(rp) = new_anc_opt {
+                                                    let mut anc4 = [0u8; 8];
+                                                    let _ = encode_hex(&rp[..4], &mut anc4);
+                                                    let _ = write!(
+                                                        detail,
+                                                        "ANCHOR {}",
+                                                        core::str::from_utf8(&anc4).unwrap_or("?")
+                                                    );
+                                                } else {
+                                                    let _ = write!(detail, "NO ANCHOR");
+                                                }
+                                                self.arm_pending_confirm(
+                                                    PendingPhysicalConfirm::EnrollCommit {
+                                                        anchor: new_anc_opt,
+                                                        peer_static,
+                                                    },
+                                                    "CONFIRM ENROLL",
+                                                    detail.as_str(),
+                                                    now,
+                                                );
+                                                let _ = write!(reply_buf, "ok confirm_on_device");
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                let _ = write!(reply_buf, "err not_enrolling");
+                            }
+                        }
+                        "bond_list" => {
+                            let active_slot = match mode {
+                                SessionMode::Bonded { slot_id, .. } => Some(slot_id),
+                                _ => None,
+                            };
+                            let _ = write!(
+                                reply_buf,
+                                "ok slots={}/{}",
+                                self.companion.slots().len(),
+                                MAX_COMPANION_SLOTS
+                            );
+                            for s in self.companion.slots().as_slice() {
+                                let mut fp8 = [0u8; 8];
+                                fp8.copy_from_slice(&s.s_pub[..8]);
+                                let mut fp_hex = [0u8; 16];
+                                encode_hex_8(&fp8, &mut fp_hex);
+                                let self_tag = if active_slot == Some(s.slot_id) {
+                                    "(self)"
+                                } else {
+                                    ""
+                                };
+                                let _ = write!(
+                                    reply_buf,
+                                    " {}:{}:{}{}",
+                                    s.slot_id,
+                                    core::str::from_utf8(&fp_hex).unwrap_or("?"),
+                                    s.label_str(),
+                                    self_tag
+                                );
+                            }
+                        }
+                        "bond_add" => {
+                            if !self.companion.local_confirm_supported() {
+                                let _ = write!(reply_buf, "err no_safe_confirm_hw");
+                            } else if self.pending_confirm.is_some() {
+                                let _ = write!(reply_buf, "err confirm_pending");
+                            } else if self.companion.slots().len() >= MAX_COMPANION_SLOTS {
+                                let _ = write!(reply_buf, "err slots_full");
+                            } else {
+                                let (pk_hex, raw_lbl) = split_first_word(arg);
+                                let lbl_str = if raw_lbl.is_empty() {
+                                    "companion"
+                                } else {
+                                    raw_lbl
+                                };
+                                if let Some(new_s_pub) = parse_hex_32(pk_hex) {
+                                    if kestrel_core::crypto::is_low_order_x25519(&new_s_pub) {
+                                        let _ = write!(reply_buf, "err invalid_pubkey");
+                                    } else if self
+                                        .companion
+                                        .slots()
+                                        .find_by_pub(&new_s_pub)
+                                        .is_some()
+                                    {
+                                        let _ = write!(reply_buf, "err slot_already_bonded");
+                                    } else if !is_valid_slot_label(lbl_str.as_bytes()) {
+                                        let _ = write!(reply_buf, "err invalid_label");
+                                    } else {
+                                        let mut label = [0u8; MAX_SLOT_LABEL_LEN];
+                                        let lb = lbl_str.as_bytes();
+                                        if let Some(dst) = label.get_mut(..lb.len()) {
+                                            dst.copy_from_slice(lb);
+                                        }
+                                        let mut fp8 = [0u8; 8];
+                                        fp8.copy_from_slice(&new_s_pub[..8]);
+                                        let mut fp_hex = [0u8; 16];
+                                        encode_hex_8(&fp8, &mut fp_hex);
+                                        let mut detail = FixedStr::<24>::new();
+                                        let _ = write!(
+                                            detail,
+                                            "NEW {}",
+                                            core::str::from_utf8(&fp_hex).unwrap_or("?")
+                                        );
+                                        self.arm_pending_confirm(
+                                            PendingPhysicalConfirm::BondAdd {
+                                                new_s_pub,
+                                                label,
+                                                label_len: lb.len() as u8,
+                                            },
+                                            "ADD COMPANION?",
+                                            detail.as_str(),
+                                            now,
+                                        );
+                                        let _ = write!(reply_buf, "ok confirm_on_device");
+                                    }
+                                } else {
+                                    let _ = write!(reply_buf, "err usage_bond_add_64hex_label");
+                                }
+                            }
+                        }
+                        "bond_revoke" => {
+                            let active_slot = match mode {
+                                SessionMode::Bonded { slot_id, .. } => slot_id,
+                                _ => 255,
+                            };
+                            if let Ok(target_id) = arg.parse::<u8>() {
+                                if let Some(target_slot) =
+                                    self.companion.slots().find_by_id(target_id)
+                                {
+                                    if target_id == active_slot {
+                                        let mut next_slots = *self.companion.slots();
+                                        let _ = next_slots.remove_by_id(target_id);
+                                        if self.persist_companion_slots(&next_slots) {
+                                            drop_slot_after_reply = Some(target_id);
+                                            self.pair_sas = None;
+                                            self.pairing_requested_ms = 0;
+                                            self.display_dirty = true;
+                                            let _ =
+                                                write!(reply_buf, "ok revoked slot={}", target_id);
+                                        } else {
+                                            let _ = write!(reply_buf, "err revoke_persist_failed");
+                                        }
+                                    } else if !self.companion.local_confirm_supported() {
+                                        let _ = write!(reply_buf, "err no_safe_confirm_hw");
+                                    } else if self.pending_confirm.is_some() {
+                                        let _ = write!(reply_buf, "err confirm_pending");
+                                    } else {
+                                        let mut fp8 = [0u8; 8];
+                                        fp8.copy_from_slice(&target_slot.s_pub[..8]);
+                                        let mut fp_hex = [0u8; 16];
+                                        encode_hex_8(&fp8, &mut fp_hex);
+                                        let mut hl = FixedStr::<24>::new();
+                                        let _ = write!(hl, "REVOKE SLOT {}?", target_id);
+                                        let mut detail = FixedStr::<24>::new();
+                                        let _ = write!(
+                                            detail,
+                                            "KEY {}",
+                                            core::str::from_utf8(&fp_hex).unwrap_or("?")
+                                        );
+                                        self.arm_pending_confirm(
+                                            PendingPhysicalConfirm::BondRevoke {
+                                                slot_id: target_id,
+                                            },
+                                            hl.as_str(),
+                                            detail.as_str(),
+                                            now,
+                                        );
+                                        let _ = write!(reply_buf, "ok confirm_on_device");
+                                    }
+                                } else {
+                                    let _ = write!(reply_buf, "err slot_not_found");
+                                }
+                            } else {
+                                let _ = write!(reply_buf, "err usage_bond_revoke_slot_id");
+                            }
+                        }
+                        "session_add" => {
+                            if !self.companion.local_confirm_supported() {
+                                let _ = write!(reply_buf, "err no_safe_confirm_hw");
+                            } else if self.pending_confirm.is_some() {
+                                let _ = write!(reply_buf, "err confirm_pending");
+                            } else if let Some(temp_s_pub) = parse_hex_32(arg) {
+                                if kestrel_core::crypto::is_low_order_x25519(&temp_s_pub) {
+                                    let _ = write!(reply_buf, "err invalid_pubkey");
+                                } else {
+                                    let mut fp8 = [0u8; 8];
+                                    fp8.copy_from_slice(&temp_s_pub[..8]);
+                                    let mut fp_hex = [0u8; 16];
+                                    encode_hex_8(&fp8, &mut fp_hex);
+                                    let mut detail = FixedStr::<24>::new();
+                                    let _ = write!(
+                                        detail,
+                                        "NEW {}",
+                                        core::str::from_utf8(&fp_hex).unwrap_or("?")
+                                    );
+                                    self.arm_pending_confirm(
+                                        PendingPhysicalConfirm::SessionAdd { temp_s_pub },
+                                        "ALLOW TEMP SESS?",
+                                        detail.as_str(),
+                                        now,
+                                    );
+                                    let _ = write!(reply_buf, "ok confirm_on_device");
+                                }
+                            } else {
+                                let _ = write!(reply_buf, "err usage_session_add_64hex");
+                            }
+                        }
+                        "recovery_set" => {
+                            if let SessionMode::Bonded { handshake_hash, .. } = mode {
+                                if !self.companion.local_confirm_supported() {
+                                    let _ = write!(reply_buf, "err no_safe_confirm_hw");
+                                } else if self.pending_confirm.is_some() {
+                                    let _ = write!(reply_buf, "err confirm_pending");
+                                } else {
+                                    let (mode_tok, rem) = split_first_word(arg);
+                                    let (rpub_hex, pop_hex) = split_first_word(rem);
+                                    if mode_tok != "01" {
+                                        let _ =
+                                            write!(reply_buf, "err usage_recovery_set_01_rpub_pop");
+                                    } else if let (Some(new_r_pub), Some(pop_sig)) =
+                                        (parse_hex_32(rpub_hex), parse_hex_64(pop_hex))
+                                    {
+                                        if verify_recovery_pop(
+                                            &new_r_pub,
+                                            &handshake_hash,
+                                            &pop_sig,
+                                        )
+                                        .is_err()
+                                        {
+                                            let _ = write!(reply_buf, "err recovery_pop_invalid");
+                                        } else {
+                                            let next_ep = self
+                                                .companion
+                                                .anchor()
+                                                .map_or(1, |a| a.epoch.saturating_add(1).max(1));
+                                            let mut hl = FixedStr::<24>::new();
+                                            let _ = write!(hl, "SET RECOVERY #{}?", next_ep);
+                                            let mut fp8 = [0u8; 8];
+                                            fp8.copy_from_slice(&new_r_pub[..8]);
+                                            let mut fp_hex = [0u8; 16];
+                                            encode_hex_8(&fp8, &mut fp_hex);
+                                            let mut detail = FixedStr::<24>::new();
+                                            let _ = write!(
+                                                detail,
+                                                "ANC {}",
+                                                core::str::from_utf8(&fp_hex).unwrap_or("?")
+                                            );
+                                            self.arm_pending_confirm(
+                                                PendingPhysicalConfirm::RecoverySet { new_r_pub },
+                                                hl.as_str(),
+                                                detail.as_str(),
+                                                now,
+                                            );
+                                            let _ = write!(reply_buf, "ok confirm_on_device");
+                                        }
+                                    } else {
+                                        let _ =
+                                            write!(reply_buf, "err usage_recovery_set_01_rpub_pop");
+                                    }
+                                }
+                            } else {
+                                let _ = write!(reply_buf, "err not_bonded");
+                            }
+                        }
+                        "recovery_clear" => {
+                            if !self.companion.local_confirm_supported() {
+                                let _ = write!(reply_buf, "err no_safe_confirm_hw");
+                            } else if self.pending_confirm.is_some() {
+                                let _ = write!(reply_buf, "err confirm_pending");
+                            } else if self.companion.anchor().is_none() {
+                                let _ = write!(reply_buf, "err no_recovery_anchor");
+                            } else {
+                                self.arm_pending_confirm(
+                                    PendingPhysicalConfirm::RecoveryClear,
+                                    "CLEAR RECOVERY?",
+                                    "Hold button to clear",
+                                    now,
+                                );
+                                let _ = write!(reply_buf, "ok confirm_on_device");
+                            }
+                        }
+                        "wipe" => {
+                            if !self.companion.local_confirm_supported() {
+                                let _ = write!(reply_buf, "err no_safe_confirm_hw");
+                            } else if self.pending_confirm.is_some() {
+                                let _ = write!(reply_buf, "err confirm_pending");
+                            } else {
+                                self.arm_pending_confirm(
+                                    PendingPhysicalConfirm::BondedWipe,
+                                    "CONFIRM FULL WIPE?",
+                                    "Hold button to wipe",
+                                    now,
+                                );
+                                let _ = write!(reply_buf, "ok confirm_on_device");
+                            }
+                        }
+                        "status" | "info" => {
+                            let mut nid_hex = [0u8; 16];
+                            encode_hex_8(self.node.identity().node_id(), &mut nid_hex);
+                            let nid = core::str::from_utf8(&nid_hex).unwrap_or("?");
+                            let peers = self.node.keystore().pinned_iter().count()
+                                + self.node.keystore().observed_iter().count();
+                            let sc = self.node.security_counters();
+                            let out_s = format_tenths_dbm(self.output_power_tenths_dbm());
+                            let reg_s = self.reported_region_code("UNSET");
+                            let skd_stopped = skd_recovery_stopped_count(&self.skd_recovery_states);
+                            let mut nbr_est_s = FixedStr::<12>::new();
+                            match self.node.lora_neighbor_count(now) {
+                                Some(n) => {
+                                    let _ = write!(nbr_est_s, "{}", n);
+                                }
+                                None => {
+                                    let _ = write!(nbr_est_s, "unk");
+                                }
+                            }
+                            let _ = write!(
                             reply_buf,
                             "board={} build={} flav={} feats={} id={} ep={} kenc={} fault={} radio_ok={} region={} tx_ok={} peers={} rts={} nbr_est={} role={} drive={} out={} tx={} rx={} rly={} ble_brg={} ble_allow={} ble_br_drop={}/{} ble_auth={} ble_upl={} mesh={:08x} sec_auth={} sec_rpl={} sec_kc={} off_brand={} skd_fail={} skd_stopped={}",
                             self.board_name,
@@ -9211,32 +10933,32 @@ impl<
                             self.skd_save_fail_streak,
                             skd_stopped
                         );
-                    }
-                    "txpwr" => {
-                        // KA-55 §2.5: Authenticated Noise companion TX power control in default builds.
-                        if arg.is_empty() {
-                            let out_s = format_tenths_dbm(self.output_power_tenths_dbm());
-                            let _ = write!(
-                                reply_buf,
-                                "ok txpwr drive={} out={} max_drive={} pa_gain_tenths={}",
-                                self.lora_cfg.tx_power_dbm,
-                                out_s.as_str(),
-                                self.rf_power.max_drive_dbm,
-                                self.rf_power.pa_gain_tenths_db
-                            );
-                        } else if let Ok(dbm) = arg.parse::<i8>() {
-                            let ok = self.set_tx_power_dbm(dbm);
-                            let out_s = format_tenths_dbm(self.output_power_tenths_dbm());
-                            if ok {
+                        }
+                        "txpwr" => {
+                            // KA-55 §2.5: Authenticated Noise companion TX power control in default builds.
+                            if arg.is_empty() {
+                                let out_s = format_tenths_dbm(self.output_power_tenths_dbm());
                                 let _ = write!(
                                     reply_buf,
-                                    "ok txpwr drive={} out={} max_drive={}",
+                                    "ok txpwr drive={} out={} max_drive={} pa_gain_tenths={}",
                                     self.lora_cfg.tx_power_dbm,
                                     out_s.as_str(),
-                                    self.rf_power.max_drive_dbm
+                                    self.rf_power.max_drive_dbm,
+                                    self.rf_power.pa_gain_tenths_db
                                 );
-                            } else {
-                                let _ = write!(
+                            } else if let Ok(dbm) = arg.parse::<i8>() {
+                                let ok = self.set_tx_power_dbm(dbm);
+                                let out_s = format_tenths_dbm(self.output_power_tenths_dbm());
+                                if ok {
+                                    let _ = write!(
+                                        reply_buf,
+                                        "ok txpwr drive={} out={} max_drive={}",
+                                        self.lora_cfg.tx_power_dbm,
+                                        out_s.as_str(),
+                                        self.rf_power.max_drive_dbm
+                                    );
+                                } else {
+                                    let _ = write!(
                                     reply_buf,
                                     "err txpwr_failed req={} drive={} out={} max_drive={} radio_ok={}",
                                     dbm,
@@ -9245,18 +10967,18 @@ impl<
                                     self.rf_power.max_drive_dbm,
                                     self.radio_ready
                                 );
+                                }
+                            } else {
+                                let _ = write!(
+                                    reply_buf,
+                                    "err usage_txpwr_min_-9_max_{}",
+                                    self.rf_power.max_drive_dbm
+                                );
                             }
-                        } else {
-                            let _ = write!(
-                                reply_buf,
-                                "err usage_txpwr_min_-9_max_{}",
-                                self.rf_power.max_drive_dbm
-                            );
                         }
-                    }
-                    "sec_counters" => {
-                        let sc = self.node.security_counters();
-                        let _ = write!(
+                        "sec_counters" => {
+                            let sc = self.node.security_counters();
+                            let _ = write!(
                             reply_buf,
                             "auth={} replay={} key_conflict={} rate_limit={} duty={} table_full={} hs_err={} unauth_mbr={} nbr_ref={} nbr_ev={} nbr_pchurn={} nbr_col={}",
                             sc.auth_failures,
@@ -9272,357 +10994,372 @@ impl<
                             sc.neighbor_probationary_churn,
                             sc.neighbor_handle_collisions
                         );
-                    }
-                    "group_create" => {
-                        // KA-02 & KA-33: Create a fresh CSPRNG Mode A group with explicit allowlist.
-                        let mut gid = [0u8; 32];
-                        let mut own_ck = [0u8; 32];
-                        if self.rng.fill_bytes(&mut gid).is_ok()
-                            && self.rng.fill_bytes(&mut own_ck).is_ok()
-                            && !is_degenerate_seed(&gid)
-                            && !is_degenerate_seed(&own_ck)
-                        {
-                            let own_id = *self.node.identity().node_id();
-                            if let Ok(mut grp) =
-                                GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None)
+                        }
+                        "group_create" => {
+                            // KA-02 & KA-33: Create a fresh CSPRNG Mode A group with explicit allowlist.
+                            let mut gid = [0u8; 32];
+                            let mut own_ck = [0u8; 32];
+                            if self.rng.fill_bytes(&mut gid).is_ok()
+                                && self.rng.fill_bytes(&mut own_ck).is_ok()
+                                && !is_degenerate_seed(&gid)
+                                && !is_degenerate_seed(&own_ck)
                             {
-                                let _ = grp.allow_member(own_id);
-                                if grp.set_sender_chain(own_id, own_ck).is_ok() {
-                                    own_ck.zeroize();
-                                    match self.node.install_group(grp) {
-                                        Ok(idx) => {
-                                            let saved = if self.storage_ok
-                                                && self.node.save_groups(&mut self.storage).is_ok()
-                                            {
-                                                self.node.clear_groups_dirty();
-                                                self.last_groups_save_ms = now;
-                                                self.groups_ever_saved = true;
-                                                true
-                                            } else {
-                                                false
-                                            };
-                                            let mut gh = [0u8; 64];
-                                            let _ = encode_hex(&gid, &mut gh);
-                                            let gs = core::str::from_utf8(&gh).unwrap_or("?");
-                                            let _ = write!(
-                                                reply_buf,
-                                                "ok group_created idx={} gid={} saved={}",
-                                                idx, gs, saved
-                                            );
+                                let own_id = *self.node.identity().node_id();
+                                if let Ok(mut grp) =
+                                    GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None)
+                                {
+                                    let _ = grp.allow_member(own_id);
+                                    if grp.set_sender_chain(own_id, own_ck).is_ok() {
+                                        own_ck.zeroize();
+                                        match self.node.install_group(grp) {
+                                            Ok(idx) => {
+                                                let saved = if self.storage_ok
+                                                    && self
+                                                        .node
+                                                        .save_groups(&mut self.storage)
+                                                        .is_ok()
+                                                {
+                                                    self.node.clear_groups_dirty();
+                                                    self.last_groups_save_ms = now;
+                                                    self.groups_ever_saved = true;
+                                                    true
+                                                } else {
+                                                    false
+                                                };
+                                                let mut gh = [0u8; 64];
+                                                let _ = encode_hex(&gid, &mut gh);
+                                                let gs = core::str::from_utf8(&gh).unwrap_or("?");
+                                                let _ = write!(
+                                                    reply_buf,
+                                                    "ok group_created idx={} gid={} saved={}",
+                                                    idx, gs, saved
+                                                );
+                                            }
+                                            Err(e) => {
+                                                let _ =
+                                                    write!(reply_buf, "err group_create={:?}", e);
+                                            }
                                         }
-                                        Err(e) => {
-                                            let _ = write!(reply_buf, "err group_create={:?}", e);
-                                        }
+                                    } else {
+                                        own_ck.zeroize();
+                                        let _ = write!(reply_buf, "err chain_init");
                                     }
                                 } else {
                                     own_ck.zeroize();
-                                    let _ = write!(reply_buf, "err chain_init");
+                                    let _ = write!(reply_buf, "err group_init");
                                 }
                             } else {
                                 own_ck.zeroize();
-                                let _ = write!(reply_buf, "err group_init");
+                                let _ = write!(reply_buf, "err rng_failed");
                             }
-                        } else {
-                            own_ck.zeroize();
-                            let _ = write!(reply_buf, "err rng_failed");
                         }
-                    }
-                    "group_join" => {
-                        let mut gid = [0u8; 32];
-                        let mut own_ck = [0u8; 32];
-                        if decode_hex(arg, &mut gid) == Some(32)
-                            && self.rng.fill_bytes(&mut own_ck).is_ok()
-                            && !is_degenerate_seed(&own_ck)
-                        {
-                            let own_id = *self.node.identity().node_id();
-                            if let Ok(mut grp) =
-                                GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None)
+                        "group_join" => {
+                            let mut gid = [0u8; 32];
+                            let mut own_ck = [0u8; 32];
+                            if decode_hex(arg, &mut gid) == Some(32)
+                                && self.rng.fill_bytes(&mut own_ck).is_ok()
+                                && !is_degenerate_seed(&own_ck)
                             {
-                                let _ = grp.allow_member(own_id);
-                                if grp.set_sender_chain(own_id, own_ck).is_ok() {
-                                    own_ck.zeroize();
-                                    match self.node.install_group(grp) {
-                                        Ok(idx) => {
-                                            let saved = if self.storage_ok
-                                                && self.node.save_groups(&mut self.storage).is_ok()
-                                            {
-                                                self.node.clear_groups_dirty();
-                                                self.last_groups_save_ms = now;
-                                                self.groups_ever_saved = true;
-                                                true
-                                            } else {
-                                                false
-                                            };
-                                            let _ = write!(
-                                                reply_buf,
-                                                "ok group_joined idx={} saved={}",
-                                                idx, saved
-                                            );
+                                let own_id = *self.node.identity().node_id();
+                                if let Ok(mut grp) =
+                                    GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None)
+                                {
+                                    let _ = grp.allow_member(own_id);
+                                    if grp.set_sender_chain(own_id, own_ck).is_ok() {
+                                        own_ck.zeroize();
+                                        match self.node.install_group(grp) {
+                                            Ok(idx) => {
+                                                let saved = if self.storage_ok
+                                                    && self
+                                                        .node
+                                                        .save_groups(&mut self.storage)
+                                                        .is_ok()
+                                                {
+                                                    self.node.clear_groups_dirty();
+                                                    self.last_groups_save_ms = now;
+                                                    self.groups_ever_saved = true;
+                                                    true
+                                                } else {
+                                                    false
+                                                };
+                                                let _ = write!(
+                                                    reply_buf,
+                                                    "ok group_joined idx={} saved={}",
+                                                    idx, saved
+                                                );
+                                            }
+                                            Err(e) => {
+                                                let _ = write!(reply_buf, "err group_join={:?}", e);
+                                            }
                                         }
-                                        Err(e) => {
-                                            let _ = write!(reply_buf, "err group_join={:?}", e);
-                                        }
+                                    } else {
+                                        own_ck.zeroize();
+                                        let _ = write!(reply_buf, "err chain_init");
                                     }
                                 } else {
                                     own_ck.zeroize();
-                                    let _ = write!(reply_buf, "err chain_init");
+                                    let _ = write!(reply_buf, "err group_init");
                                 }
                             } else {
                                 own_ck.zeroize();
-                                let _ = write!(reply_buf, "err group_init");
+                                let _ = write!(reply_buf, "err usage_group_join_64hex");
                             }
-                        } else {
-                            own_ck.zeroize();
-                            let _ = write!(reply_buf, "err usage_group_join_64hex");
                         }
-                    }
-                    "group_add" => {
-                        let (idx_s, peer_s) = split_first_word(arg);
-                        if let (Ok(g_idx), Some(pid)) =
-                            (idx_s.parse::<usize>(), parse_hex_8(peer_s))
-                        {
-                            // KC-100: Use `allow_group_member` so re-adding a previously revoked
-                            // member clears its revocation tombstone and stale SKD watermark.
-                            let added = self.node.allow_group_member(g_idx, pid).is_ok();
-                            if added {
-                                // Clear any prior recovery backoff for this owner-added member so
-                                // immediate re-add after revoke heals without waiting (`KC-100`).
-                                skd_recovery_reset(&mut self.skd_recovery_states, g_idx, pid);
-                                let saved = if self.storage_ok {
-                                    let g_ok = self.node.save_groups(&mut self.storage).is_ok();
-                                    if g_ok {
-                                        self.node.clear_groups_dirty();
-                                        self.last_groups_save_ms = now;
-                                        self.groups_ever_saved = true;
+                        "group_add" => {
+                            let (idx_s, peer_s) = split_first_word(arg);
+                            if let (Ok(g_idx), Some(pid)) =
+                                (idx_s.parse::<usize>(), parse_hex_8(peer_s))
+                            {
+                                // KC-100: Use `allow_group_member` so re-adding a previously revoked
+                                // member clears its revocation tombstone and stale SKD watermark.
+                                let added = self.node.allow_group_member(g_idx, pid).is_ok();
+                                if added {
+                                    // Clear any prior recovery backoff for this owner-added member so
+                                    // immediate re-add after revoke heals without waiting (`KC-100`).
+                                    skd_recovery_reset(&mut self.skd_recovery_states, g_idx, pid);
+                                    let saved = if self.storage_ok {
+                                        let g_ok = self.node.save_groups(&mut self.storage).is_ok();
+                                        if g_ok {
+                                            self.node.clear_groups_dirty();
+                                            self.last_groups_save_ms = now;
+                                            self.groups_ever_saved = true;
+                                        }
+                                        // KC-09: Immediately persist `peers.bin` when adding a group
+                                        // member so the VERY FIRST reboot never forgets group members!
+                                        if self.node.save_keystore(&mut self.storage).is_ok() {
+                                            self.node.clear_keystore_dirty();
+                                            self.last_keystore_save_ms = now;
+                                        }
+                                        g_ok
+                                    } else {
+                                        false
+                                    };
+                                    // KA-02 / KC-100: Auto-send our SenderKeyDist AND request the
+                                    // peer's SenderKeyDist if we do not yet hold their chain!
+                                    let skd_sent = self.send_skd_for_group(g_idx, pid, now, false);
+                                    let missing_peer_chain = self
+                                        .node
+                                        .group(g_idx)
+                                        .is_some_and(|g| !g.has_sender_chain(pid));
+                                    if missing_peer_chain && self.node.has_dm_session(&pid) {
+                                        let _ = self.send_skd_req_for_group(
+                                            g_idx,
+                                            pid,
+                                            now.saturating_add(700),
+                                            false,
+                                        );
                                     }
-                                    // KC-09: Immediately persist `peers.bin` when adding a group
-                                    // member so the VERY FIRST reboot never forgets group members!
-                                    if self.node.save_keystore(&mut self.storage).is_ok() {
-                                        self.node.clear_keystore_dirty();
-                                        self.last_keystore_save_ms = now;
-                                    }
-                                    g_ok
+                                    let _ = write!(
+                                        reply_buf,
+                                        "ok member_added grp={} peer={} skd={} saved={}",
+                                        g_idx, peer_s, skd_sent, saved
+                                    );
+                                } else {
+                                    let _ = write!(reply_buf, "err group_or_full");
+                                }
+                            } else {
+                                let _ = write!(reply_buf, "err usage_group_add_idx_16hex");
+                            }
+                        }
+                        "group_revoke" => {
+                            let (idx_s, peer_s) = split_first_word(arg);
+                            if let (Ok(g_idx), Some(pid)) =
+                                (idx_s.parse::<usize>(), parse_hex_8(peer_s))
+                            {
+                                let _ = self.node.revoke_group_member(g_idx, pid);
+                                let mut new_ck = [0u8; 32];
+                                let rotated = self.rng.fill_bytes(&mut new_ck).is_ok()
+                                    && self.node.rotate_own_sender_key(g_idx, new_ck).is_ok();
+                                new_ck.zeroize();
+                                let saved = if self.storage_ok
+                                    && self.node.save_groups(&mut self.storage).is_ok()
+                                {
+                                    self.node.clear_groups_dirty();
+                                    self.last_groups_save_ms = now;
+                                    self.groups_ever_saved = true;
+                                    true
                                 } else {
                                     false
                                 };
-                                // KA-02 / KC-100: Auto-send our SenderKeyDist AND request the
-                                // peer's SenderKeyDist if we do not yet hold their chain!
-                                let skd_sent = self.send_skd_for_group(g_idx, pid, now, false);
-                                let missing_peer_chain = self
-                                    .node
-                                    .group(g_idx)
-                                    .is_some_and(|g| !g.has_sender_chain(pid));
-                                if missing_peer_chain && self.node.has_dm_session(&pid) {
-                                    let _ = self.send_skd_req_for_group(
-                                        g_idx,
-                                        pid,
-                                        now.saturating_add(700),
-                                        false,
-                                    );
-                                }
-                                let _ = write!(
-                                    reply_buf,
-                                    "ok member_added grp={} peer={} skd={} saved={}",
-                                    g_idx, peer_s, skd_sent, saved
-                                );
-                            } else {
-                                let _ = write!(reply_buf, "err group_or_full");
-                            }
-                        } else {
-                            let _ = write!(reply_buf, "err usage_group_add_idx_16hex");
-                        }
-                    }
-                    "group_revoke" => {
-                        let (idx_s, peer_s) = split_first_word(arg);
-                        if let (Ok(g_idx), Some(pid)) =
-                            (idx_s.parse::<usize>(), parse_hex_8(peer_s))
-                        {
-                            let _ = self.node.revoke_group_member(g_idx, pid);
-                            let mut new_ck = [0u8; 32];
-                            let rotated = self.rng.fill_bytes(&mut new_ck).is_ok()
-                                && self.node.rotate_own_sender_key(g_idx, new_ck).is_ok();
-                            new_ck.zeroize();
-                            let saved = if self.storage_ok
-                                && self.node.save_groups(&mut self.storage).is_ok()
-                            {
-                                self.node.clear_groups_dirty();
-                                self.last_groups_save_ms = now;
-                                self.groups_ever_saved = true;
-                                true
-                            } else {
-                                false
-                            };
-                            let dist_cnt = if rotated {
-                                self.reset_skd_reply_for_group(g_idx);
-                                self.redistribute_group_key_to_members(g_idx, now)
-                            } else {
-                                0
-                            };
-                            if self.is_tx_blocked_region_unset() {
-                                let _ = write!(
+                                let dist_cnt = if rotated {
+                                    self.reset_skd_reply_for_group(g_idx);
+                                    self.redistribute_group_key_to_members(g_idx, now)
+                                } else {
+                                    0
+                                };
+                                if self.is_tx_blocked_region_unset() {
+                                    let _ = write!(
                                     reply_buf,
                                     "ok revoked grp={} peer={} rotated={} skd_sent={} saved={} dist=deferred_rx_only",
                                     g_idx, peer_s, rotated, dist_cnt, saved
                                 );
+                                } else {
+                                    let _ = write!(
+                                        reply_buf,
+                                        "ok revoked grp={} peer={} rotated={} skd_sent={} saved={}",
+                                        g_idx, peer_s, rotated, dist_cnt, saved
+                                    );
+                                }
                             } else {
-                                let _ = write!(
-                                    reply_buf,
-                                    "ok revoked grp={} peer={} rotated={} skd_sent={} saved={}",
-                                    g_idx, peer_s, rotated, dist_cnt, saved
-                                );
+                                let _ = write!(reply_buf, "err usage_group_revoke_idx_16hex");
                             }
-                        } else {
-                            let _ = write!(reply_buf, "err usage_group_revoke_idx_16hex");
                         }
-                    }
-                    "skd" => {
-                        if let Some(pid) = parse_hex_8(arg) {
-                            let via_ble =
-                                self.ble_only || self.ble_target_slot_for(&pid, now).is_some();
-                            if !via_ble && self.is_tx_blocked_region_unset() {
+                        "skd" => {
+                            if let Some(pid) = parse_hex_8(arg) {
+                                let via_ble =
+                                    self.ble_only || self.ble_target_slot_for(&pid, now).is_some();
+                                if !via_ble && self.is_tx_blocked_region_unset() {
+                                    let _ = write!(reply_buf, "err region_unset_rx_only");
+                                } else {
+                                    skd_recovery_reset_peer(&mut self.skd_recovery_states, pid);
+                                    let cnt = self.distribute_shared_group_keys(pid, now, via_ble);
+                                    let _ = write!(
+                                        reply_buf,
+                                        "ok skd_queued peer={} count={}",
+                                        arg, cnt
+                                    );
+                                }
+                            } else if self.is_tx_blocked_region_unset() {
                                 let _ = write!(reply_buf, "err region_unset_rx_only");
                             } else {
-                                skd_recovery_reset_peer(&mut self.skd_recovery_states, pid);
-                                let cnt = self.distribute_shared_group_keys(pid, now, via_ble);
-                                let _ =
-                                    write!(reply_buf, "ok skd_queued peer={} count={}", arg, cnt);
+                                let _ = write!(reply_buf, "err usage_skd_16hex");
                             }
-                        } else if self.is_tx_blocked_region_unset() {
-                            let _ = write!(reply_buf, "err region_unset_rx_only");
-                        } else {
-                            let _ = write!(reply_buf, "err usage_skd_16hex");
                         }
-                    }
-                    "rekey" => {
-                        let mut new_ck = [0u8; 32];
-                        let rotated = self.rng.fill_bytes(&mut new_ck).is_ok()
-                            && self.node.rotate_own_sender_key(0, new_ck).is_ok();
-                        new_ck.zeroize();
-                        if rotated {
-                            skd_recovery_reset_group(&mut self.skd_recovery_states, 0);
-                            self.reset_skd_reply_for_group(0);
-                            let saved = if self.storage_ok
-                                && self.node.save_groups(&mut self.storage).is_ok()
-                            {
-                                self.node.clear_groups_dirty();
-                                self.last_groups_save_ms = now;
-                                self.groups_ever_saved = true;
-                                true
-                            } else {
-                                false
-                            };
-                            let cnt = self.redistribute_group_key_to_members(0, now);
-                            if self.is_tx_blocked_region_unset() {
-                                let _ = write!(
+                        "rekey" => {
+                            let mut new_ck = [0u8; 32];
+                            let rotated = self.rng.fill_bytes(&mut new_ck).is_ok()
+                                && self.node.rotate_own_sender_key(0, new_ck).is_ok();
+                            new_ck.zeroize();
+                            if rotated {
+                                skd_recovery_reset_group(&mut self.skd_recovery_states, 0);
+                                self.reset_skd_reply_for_group(0);
+                                let saved = if self.storage_ok
+                                    && self.node.save_groups(&mut self.storage).is_ok()
+                                {
+                                    self.node.clear_groups_dirty();
+                                    self.last_groups_save_ms = now;
+                                    self.groups_ever_saved = true;
+                                    true
+                                } else {
+                                    false
+                                };
+                                let cnt = self.redistribute_group_key_to_members(0, now);
+                                if self.is_tx_blocked_region_unset() {
+                                    let _ = write!(
                                     reply_buf,
                                     "ok rekeyed grp=0 skd_sent={} saved={} dist=deferred_rx_only",
                                     cnt, saved
                                 );
+                                } else {
+                                    let _ = write!(
+                                        reply_buf,
+                                        "ok rekeyed grp=0 skd_sent={} saved={}",
+                                        cnt, saved
+                                    );
+                                }
                             } else {
-                                let _ = write!(
-                                    reply_buf,
-                                    "ok rekeyed grp=0 skd_sent={} saved={}",
-                                    cnt, saved
-                                );
+                                let _ = write!(reply_buf, "err rekey_failed");
                             }
-                        } else {
-                            let _ = write!(reply_buf, "err rekey_failed");
                         }
-                    }
-                    "re_pair" => {
-                        if let Some(pid) = parse_hex_8(arg) {
-                            if self.is_tx_blocked_region_unset()
-                                && self.ble_target_slot_for(&pid, now).is_none()
-                            {
+                        "re_pair" => {
+                            if let Some(pid) = parse_hex_8(arg) {
+                                if self.is_tx_blocked_region_unset()
+                                    && self.ble_target_slot_for(&pid, now).is_none()
+                                {
+                                    let _ = write!(reply_buf, "err region_unset_rx_only");
+                                } else {
+                                    skd_recovery_reset_peer(&mut self.skd_recovery_states, pid);
+                                    self.node.remove_dm_session(&pid);
+                                    if self.initiate_dm_to(pid, now) {
+                                        let _ = write!(reply_buf, "ok re_pair_queued peer={}", arg);
+                                    } else {
+                                        let _ = write!(reply_buf, "err re_pair_failed");
+                                    }
+                                }
+                            } else if self.is_tx_blocked_region_unset() {
                                 let _ = write!(reply_buf, "err region_unset_rx_only");
                             } else {
-                                skd_recovery_reset_peer(&mut self.skd_recovery_states, pid);
-                                self.node.remove_dm_session(&pid);
-                                if self.initiate_dm_to(pid, now) {
-                                    let _ = write!(reply_buf, "ok re_pair_queued peer={}", arg);
-                                } else {
-                                    let _ = write!(reply_buf, "err re_pair_failed");
-                                }
+                                let _ = write!(reply_buf, "err usage_re_pair_16hex");
                             }
-                        } else if self.is_tx_blocked_region_unset() {
-                            let _ = write!(reply_buf, "err region_unset_rx_only");
-                        } else {
-                            let _ = write!(reply_buf, "err usage_re_pair_16hex");
                         }
-                    }
-                    "gw_peer" => {
-                        // KA-34 / KC-31: Explicitly designate a pinned peer as an authorized gateway
-                        // and persist `gw_peers.bin` in KENC flash across reboots.
-                        if let Some(pid) = parse_hex_8(arg) {
-                            let is_pinned =
-                                self.node.keystore().get(&pid).is_some_and(|r| r.pinned);
-                            if !is_pinned {
-                                let _ = write!(reply_buf, "err peer_must_be_pinned_first");
-                            } else if self.gateway_peers.contains(&Some(pid)) {
-                                let _ = write!(reply_buf, "ok gw_peer_already_authorized");
-                            } else if let Some(slot) =
-                                self.gateway_peers.iter_mut().find(|s| s.is_none())
-                            {
-                                *slot = Some(pid);
-                                let saved = self.save_gateway_peers();
+                        "gw_peer" => {
+                            // KA-34 / KC-31: Explicitly designate a pinned peer as an authorized gateway
+                            // and persist `gw_peers.bin` in KENC flash across reboots.
+                            if let Some(pid) = parse_hex_8(arg) {
+                                let is_pinned =
+                                    self.node.keystore().get(&pid).is_some_and(|r| r.pinned);
+                                if !is_pinned {
+                                    let _ = write!(reply_buf, "err peer_must_be_pinned_first");
+                                } else if self.gateway_peers.contains(&Some(pid)) {
+                                    let _ = write!(reply_buf, "ok gw_peer_already_authorized");
+                                } else if let Some(slot) =
+                                    self.gateway_peers.iter_mut().find(|s| s.is_none())
+                                {
+                                    *slot = Some(pid);
+                                    let saved = self.save_gateway_peers();
+                                    let _ = write!(
+                                        reply_buf,
+                                        "ok gw_peer_authorized={} saved={}",
+                                        arg, saved
+                                    );
+                                } else {
+                                    let _ = write!(reply_buf, "err gw_peer_table_full");
+                                }
+                            } else {
+                                let _ = write!(reply_buf, "err usage_gw_peer_16hex");
+                            }
+                        }
+                        "gw_peer_del" => {
+                            // KC-31: Withdraw a gateway peer designation and persist immediately.
+                            if let Some(pid) = parse_hex_8(arg) {
+                                let mut removed = false;
+                                for slot in &mut self.gateway_peers {
+                                    if *slot == Some(pid) {
+                                        *slot = None;
+                                        removed = true;
+                                    }
+                                }
+                                if removed {
+                                    let saved = self.save_gateway_peers();
+                                    let _ = write!(
+                                        reply_buf,
+                                        "ok gw_peer_removed={} saved={}",
+                                        arg, saved
+                                    );
+                                } else {
+                                    let _ = write!(reply_buf, "err gw_peer_not_found");
+                                }
+                            } else {
+                                let _ = write!(reply_buf, "err usage_gw_peer_del_16hex");
+                            }
+                        }
+                        "bridge" => {
+                            // KC-26: Allow authenticated companion to toggle opaque bridge uplink in default builds.
+                            if arg == "on" || arg == "1" {
+                                self.bridge_enabled = true;
+                                self.node.set_bridge_uplink_enabled(true);
+                                let _ = write!(reply_buf, "ok bridge=on");
+                            } else if arg == "off" || arg == "0" {
+                                self.bridge_enabled = false;
+                                self.node.set_bridge_uplink_enabled(false);
+                                let _ = write!(reply_buf, "ok bridge=off");
+                            } else {
                                 let _ = write!(
                                     reply_buf,
-                                    "ok gw_peer_authorized={} saved={}",
-                                    arg, saved
+                                    "ok bridge={}",
+                                    if self.node.bridge_uplink_enabled() {
+                                        "on"
+                                    } else {
+                                        "off"
+                                    }
                                 );
-                            } else {
-                                let _ = write!(reply_buf, "err gw_peer_table_full");
                             }
-                        } else {
-                            let _ = write!(reply_buf, "err usage_gw_peer_16hex");
                         }
-                    }
-                    "gw_peer_del" => {
-                        // KC-31: Withdraw a gateway peer designation and persist immediately.
-                        if let Some(pid) = parse_hex_8(arg) {
-                            let mut removed = false;
-                            for slot in &mut self.gateway_peers {
-                                if *slot == Some(pid) {
-                                    *slot = None;
-                                    removed = true;
-                                }
-                            }
-                            if removed {
-                                let saved = self.save_gateway_peers();
-                                let _ =
-                                    write!(reply_buf, "ok gw_peer_removed={} saved={}", arg, saved);
-                            } else {
-                                let _ = write!(reply_buf, "err gw_peer_not_found");
-                            }
-                        } else {
-                            let _ = write!(reply_buf, "err usage_gw_peer_del_16hex");
-                        }
-                    }
-                    "bridge" => {
-                        // KC-26: Allow authenticated companion to toggle opaque bridge uplink in default builds.
-                        if arg == "on" || arg == "1" {
-                            self.node.set_bridge_uplink_enabled(true);
-                            let _ = write!(reply_buf, "ok bridge=on");
-                        } else if arg == "off" || arg == "0" {
-                            self.node.set_bridge_uplink_enabled(false);
-                            let _ = write!(reply_buf, "ok bridge=off");
-                        } else {
-                            let _ = write!(
-                                reply_buf,
-                                "ok bridge={}",
-                                if self.node.bridge_uplink_enabled() {
-                                    "on"
-                                } else {
-                                    "off"
-                                }
-                            );
-                        }
-                    }
-                    "ble_bridge" => {
-                        let (sub, _) = split_first_word(arg);
-                        if sub.is_empty() || sub == "status" {
-                            let (used_ms, cap_ms) = self.node.ble_bridge_budget_ms();
-                            let _ = write!(
+                        "ble_bridge" => {
+                            let (sub, _) = split_first_word(arg);
+                            if sub.is_empty() || sub == "status" {
+                                let (used_ms, cap_ms) = self.node.ble_bridge_budget_ms();
+                                let _ = write!(
                                 reply_buf,
                                 "ok ble_bridge={} used_ms={} cap_ms={} allow={} migrated={} drop_duty={} drop_pol={} verified_peers={}",
                                 if self.ble_lora_bridge_enabled {
@@ -9638,196 +11375,215 @@ impl<
                                 self.ble_bridge_dropped_policy,
                                 self.piconet.verified_count()
                             );
-                        } else if sub == "on" || sub == "1" || sub == "true" {
-                            if self.set_ble_lora_bridge(true) {
-                                let (used_ms, cap_ms) = self.node.ble_bridge_budget_ms();
-                                let _ = write!(
-                                    reply_buf,
-                                    "ok ble_bridge=on saved={} used_ms={} cap_ms={} allow={}",
-                                    self.storage_ok, used_ms, cap_ms, self.ble_bridge_allow_len
-                                );
-                            } else {
-                                let _ = write!(reply_buf, "err ble_bridge_enable_failed");
-                            }
-                        } else if sub == "off" || sub == "0" || sub == "false" {
-                            if self.set_ble_lora_bridge(false) {
-                                let _ = write!(
-                                    reply_buf,
-                                    "ok ble_bridge=off saved={}",
-                                    self.storage_ok
-                                );
-                            } else {
-                                let _ = write!(reply_buf, "err ble_bridge_disable_failed");
-                            }
-                        } else {
-                            let _ = write!(reply_buf, "err usage_ble_bridge_on_off_status");
-                        }
-                    }
-                    "ble_bridge_allow" => {
-                        let (sub, rest_arg) = split_first_word(arg);
-                        if sub.is_empty() || sub == "list" {
-                            // Compact `*` marker + legend keeps worst-case 16 migrated entries
-                            // (337 B) well inside the 512 B `COMPANION_REPLY_BUF_LEN` budget.
-                            let migrated = self.ble_bridge_allow_migrated_count();
-                            let _ = write!(
-                                reply_buf,
-                                "ok allow_count={} migrated={}",
-                                self.ble_bridge_allow_len, migrated
-                            );
-                            for entry in self
-                                .ble_bridge_allowlist
-                                .get(..self.ble_bridge_allow_len)
-                                .unwrap_or(&[])
-                            {
-                                let mut h = [0u8; 16];
-                                encode_hex_8(&entry.id, &mut h);
-                                let s = core::str::from_utf8(&h).unwrap_or("?");
-                                if entry.migrated_review {
-                                    let _ = write!(reply_buf, " {}*", s);
-                                } else {
-                                    let _ = write!(reply_buf, " {}", s);
-                                }
-                            }
-                            if migrated > 0 {
-                                let _ = write!(reply_buf, " (*=migrated,review)");
-                            }
-                        } else if sub == "add" {
-                            if let Some(pid) = parse_hex_8(rest_arg) {
-                                if self.add_ble_bridge_allow(pid) {
+                            } else if sub == "on" || sub == "1" || sub == "true" {
+                                if self.set_ble_lora_bridge(true) {
+                                    let (used_ms, cap_ms) = self.node.ble_bridge_budget_ms();
                                     let _ = write!(
                                         reply_buf,
-                                        "ok ble_bridge_allow_added={} count={} saved={}",
-                                        rest_arg, self.ble_bridge_allow_len, self.storage_ok
+                                        "ok ble_bridge=on saved={} used_ms={} cap_ms={} allow={}",
+                                        self.storage_ok, used_ms, cap_ms, self.ble_bridge_allow_len
                                     );
                                 } else {
-                                    let _ = write!(reply_buf, "err ble_bridge_allow_full_or_zero");
+                                    let _ = write!(reply_buf, "err ble_bridge_enable_failed");
                                 }
-                            } else {
-                                let _ = write!(reply_buf, "err usage_ble_bridge_allow_add_16hex");
-                            }
-                        } else if sub == "del" {
-                            if let Some(pid) = parse_hex_8(rest_arg) {
-                                if self.del_ble_bridge_allow(pid) {
+                            } else if sub == "off" || sub == "0" || sub == "false" {
+                                if self.set_ble_lora_bridge(false) {
                                     let _ = write!(
                                         reply_buf,
-                                        "ok ble_bridge_allow_removed={} count={} saved={}",
-                                        rest_arg, self.ble_bridge_allow_len, self.storage_ok
+                                        "ok ble_bridge=off saved={}",
+                                        self.storage_ok
                                     );
                                 } else {
-                                    let _ = write!(reply_buf, "err ble_bridge_allow_not_found");
+                                    let _ = write!(reply_buf, "err ble_bridge_disable_failed");
                                 }
                             } else {
-                                let _ = write!(reply_buf, "err usage_ble_bridge_allow_del_16hex");
+                                let _ = write!(reply_buf, "err usage_ble_bridge_on_off_status");
                             }
-                        } else if sub == "clear" {
-                            if self.clear_ble_bridge_allow() {
-                                let _ = write!(
-                                    reply_buf,
-                                    "ok ble_bridge_allow_cleared saved={}",
-                                    self.storage_ok
-                                );
-                            } else {
-                                let _ = write!(reply_buf, "err ble_bridge_allow_clear_failed");
-                            }
-                        } else {
-                            let _ =
-                                write!(reply_buf, "err usage_ble_bridge_allow_list_add_del_clear");
                         }
-                    }
-                    "mesh" => {
-                        let (sub, _) = split_first_word(arg);
-                        if sub.is_empty() || sub == "status" {
-                            let _ = write!(
-                                reply_buf,
-                                "ok mesh={:08x} configured={}",
-                                self.effective_mesh_id(),
-                                self.configured_mesh_id.is_some()
-                            );
-                        } else if sub == "auto" {
-                            if self.set_configured_mesh_id(None) {
+                        "ble_bridge_allow" => {
+                            let (sub, rest_arg) = split_first_word(arg);
+                            if sub.is_empty() || sub == "list" {
+                                // Compact `*` marker + legend keeps worst-case 16 migrated entries
+                                // (337 B) well inside the 512 B `COMPANION_REPLY_BUF_LEN` budget.
+                                let migrated = self.ble_bridge_allow_migrated_count();
                                 let _ = write!(
                                     reply_buf,
-                                    "ok mesh={:08x} configured=false saved={}",
+                                    "ok allow_count={} migrated={}",
+                                    self.ble_bridge_allow_len, migrated
+                                );
+                                for entry in self
+                                    .ble_bridge_allowlist
+                                    .get(..self.ble_bridge_allow_len)
+                                    .unwrap_or(&[])
+                                {
+                                    let mut h = [0u8; 16];
+                                    encode_hex_8(&entry.id, &mut h);
+                                    let s = core::str::from_utf8(&h).unwrap_or("?");
+                                    if entry.migrated_review {
+                                        let _ = write!(reply_buf, " {}*", s);
+                                    } else {
+                                        let _ = write!(reply_buf, " {}", s);
+                                    }
+                                }
+                                if migrated > 0 {
+                                    let _ = write!(reply_buf, " (*=migrated,review)");
+                                }
+                            } else if sub == "add" {
+                                if let Some(pid) = parse_hex_8(rest_arg) {
+                                    if self.add_ble_bridge_allow(pid) {
+                                        let _ = write!(
+                                            reply_buf,
+                                            "ok ble_bridge_allow_added={} count={} saved={}",
+                                            rest_arg, self.ble_bridge_allow_len, self.storage_ok
+                                        );
+                                    } else {
+                                        let _ =
+                                            write!(reply_buf, "err ble_bridge_allow_full_or_zero");
+                                    }
+                                } else {
+                                    let _ =
+                                        write!(reply_buf, "err usage_ble_bridge_allow_add_16hex");
+                                }
+                            } else if sub == "del" {
+                                if let Some(pid) = parse_hex_8(rest_arg) {
+                                    if self.del_ble_bridge_allow(pid) {
+                                        let _ = write!(
+                                            reply_buf,
+                                            "ok ble_bridge_allow_removed={} count={} saved={}",
+                                            rest_arg, self.ble_bridge_allow_len, self.storage_ok
+                                        );
+                                    } else {
+                                        let _ = write!(reply_buf, "err ble_bridge_allow_not_found");
+                                    }
+                                } else {
+                                    let _ =
+                                        write!(reply_buf, "err usage_ble_bridge_allow_del_16hex");
+                                }
+                            } else if sub == "clear" {
+                                if self.clear_ble_bridge_allow() {
+                                    let _ = write!(
+                                        reply_buf,
+                                        "ok ble_bridge_allow_cleared saved={}",
+                                        self.storage_ok
+                                    );
+                                } else {
+                                    let _ = write!(reply_buf, "err ble_bridge_allow_clear_failed");
+                                }
+                            } else {
+                                let _ = write!(
+                                    reply_buf,
+                                    "err usage_ble_bridge_allow_list_add_del_clear"
+                                );
+                            }
+                        }
+                        "mesh" => {
+                            let (sub, _) = split_first_word(arg);
+                            if sub.is_empty() || sub == "status" {
+                                let _ = write!(
+                                    reply_buf,
+                                    "ok mesh={:08x} configured={}",
                                     self.effective_mesh_id(),
-                                    self.storage_ok
+                                    self.configured_mesh_id.is_some()
                                 );
-                            } else {
-                                let _ = write!(reply_buf, "err mesh_save_failed");
-                            }
-                        } else if sub.len() == 8 {
-                            if let Ok(val) = u32::from_str_radix(sub, 16) {
-                                if val != 0 && self.set_configured_mesh_id(Some(val)) {
+                            } else if sub == "auto" {
+                                if self.set_configured_mesh_id(None) {
                                     let _ = write!(
                                         reply_buf,
-                                        "ok mesh={:08x} configured=true saved={}",
-                                        val, self.storage_ok
+                                        "ok mesh={:08x} configured=false saved={}",
+                                        self.effective_mesh_id(),
+                                        self.storage_ok
                                     );
                                 } else {
-                                    let _ = write!(reply_buf, "err mesh_requires_nonzero_8hex");
+                                    let _ = write!(reply_buf, "err mesh_save_failed");
+                                }
+                            } else if sub.len() == 8 {
+                                if let Ok(val) = u32::from_str_radix(sub, 16) {
+                                    if val != 0 && self.set_configured_mesh_id(Some(val)) {
+                                        let _ = write!(
+                                            reply_buf,
+                                            "ok mesh={:08x} configured=true saved={}",
+                                            val, self.storage_ok
+                                        );
+                                    } else {
+                                        let _ = write!(reply_buf, "err mesh_requires_nonzero_8hex");
+                                    }
+                                } else {
+                                    let _ = write!(reply_buf, "err usage_mesh_8hex_or_auto");
                                 }
                             } else {
                                 let _ = write!(reply_buf, "err usage_mesh_8hex_or_auto");
                             }
-                        } else {
-                            let _ = write!(reply_buf, "err usage_mesh_8hex_or_auto");
                         }
-                    }
-                    "ble_uplink" => {
-                        let (sub, rest_arg) = split_first_word(arg);
-                        if sub.is_empty() || sub == "status" {
-                            let mut th = [0u8; 16];
-                            let t_str = if let Some(tid) = self.ble_uplink_target_id {
-                                encode_hex_8(&tid, &mut th);
-                                core::str::from_utf8(&th).unwrap_or("none")
-                            } else {
-                                "none"
-                            };
-                            let _ = write!(
-                                reply_buf,
-                                "ok ble_uplink={} connected={} verified={} target={}",
-                                if self.ble_uplink_enabled { "on" } else { "off" },
-                                self.ble_uplink_connected,
-                                self.ble_uplink_verified,
-                                t_str
-                            );
-                        } else if sub == "off" || sub == "0" || sub == "false" {
-                            if self.set_ble_uplink_target(false, None) {
+                        "ble_uplink" => {
+                            let (sub, rest_arg) = split_first_word(arg);
+                            if sub.is_empty() || sub == "status" {
+                                let mut th = [0u8; 16];
+                                let t_str = if let Some(tid) = self.ble_uplink_target_id {
+                                    encode_hex_8(&tid, &mut th);
+                                    core::str::from_utf8(&th).unwrap_or("none")
+                                } else {
+                                    "none"
+                                };
                                 let _ = write!(
                                     reply_buf,
-                                    "ok ble_uplink=off saved={}",
-                                    self.storage_ok
+                                    "ok ble_uplink={} connected={} verified={} target={}",
+                                    if self.ble_uplink_enabled { "on" } else { "off" },
+                                    self.ble_uplink_connected,
+                                    self.ble_uplink_verified,
+                                    t_str
                                 );
-                            } else {
-                                let _ = write!(reply_buf, "err ble_uplink_disable_failed");
-                            }
-                        } else if sub == "on" || sub == "1" || sub == "true" {
-                            let tid_arg = if rest_arg.is_empty() {
-                                None
-                            } else {
-                                match parse_hex_8(rest_arg) {
-                                    Some(id) => Some(id),
-                                    None => {
+                            } else if sub == "off" || sub == "0" || sub == "false" {
+                                if self.set_ble_uplink_target(false, None) {
+                                    let _ = write!(
+                                        reply_buf,
+                                        "ok ble_uplink=off saved={}",
+                                        self.storage_ok
+                                    );
+                                } else {
+                                    let _ = write!(reply_buf, "err ble_uplink_disable_failed");
+                                }
+                            } else if sub == "on" || sub == "1" || sub == "true" {
+                                let tid_arg = if rest_arg.is_empty() {
+                                    None
+                                } else {
+                                    match parse_hex_8(rest_arg) {
+                                        Some(id) => Some(id),
+                                        None => {
+                                            let _ = write!(
+                                                reply_buf,
+                                                "err usage_ble_uplink_on_16hex_node_id"
+                                            );
+                                            None
+                                        }
+                                    }
+                                };
+                                if reply_buf.as_str().is_empty() {
+                                    if self.set_ble_uplink_target(true, tid_arg) {
+                                        let mut th = [0u8; 16];
+                                        let t_str = if let Some(tid) = self.ble_uplink_target_id {
+                                            encode_hex_8(&tid, &mut th);
+                                            core::str::from_utf8(&th).unwrap_or("none")
+                                        } else {
+                                            "none"
+                                        };
                                         let _ = write!(
                                             reply_buf,
-                                            "err usage_ble_uplink_on_16hex_node_id"
+                                            "ok ble_uplink=on target={} saved={}",
+                                            t_str, self.storage_ok
                                         );
-                                        None
+                                    } else {
+                                        let _ = write!(
+                                            reply_buf,
+                                            "err ble_uplink_requires_nonzero_16hex_target"
+                                        );
                                     }
                                 }
-                            };
-                            if reply_buf.as_str().is_empty() {
-                                if self.set_ble_uplink_target(true, tid_arg) {
-                                    let mut th = [0u8; 16];
-                                    let t_str = if let Some(tid) = self.ble_uplink_target_id {
-                                        encode_hex_8(&tid, &mut th);
-                                        core::str::from_utf8(&th).unwrap_or("none")
-                                    } else {
-                                        "none"
-                                    };
+                            } else if let Some(id) = parse_hex_8(sub) {
+                                if self.set_ble_uplink_target(true, Some(id)) {
                                     let _ = write!(
                                         reply_buf,
                                         "ok ble_uplink=on target={} saved={}",
-                                        t_str, self.storage_ok
+                                        sub, self.storage_ok
                                     );
                                 } else {
                                     let _ = write!(
@@ -9835,227 +11591,227 @@ impl<
                                         "err ble_uplink_requires_nonzero_16hex_target"
                                     );
                                 }
-                            }
-                        } else if let Some(id) = parse_hex_8(sub) {
-                            if self.set_ble_uplink_target(true, Some(id)) {
-                                let _ = write!(
-                                    reply_buf,
-                                    "ok ble_uplink=on target={} saved={}",
-                                    sub, self.storage_ok
-                                );
                             } else {
-                                let _ = write!(
-                                    reply_buf,
-                                    "err ble_uplink_requires_nonzero_16hex_target"
-                                );
+                                let _ = write!(reply_buf, "err usage_ble_uplink_on_16hex_or_off");
                             }
-                        } else {
-                            let _ = write!(reply_buf, "err usage_ble_uplink_on_16hex_or_off");
                         }
-                    }
-                    "help" => {
-                        let _ = write!(
+                        "help" => {
+                            let _ = write!(
                             reply_buf,
-                            "ok cmds=status,beacon,peers,tail,dm_init,dm,re_pair,group,group_create,group_join,group_add,group_revoke,skd,rekey,pin,gw_peer,gw_peer_del,bridge,ble_bridge,ble_bridge_allow,ble_uplink,mesh,region,txpwr,unpair,ota_check"
+                            "ok cmds=status,beacon,peers,tail,dm_init,dm,re_pair,group,group_create,group_join,group_add,group_revoke,skd,rekey,pin,gw_peer,gw_peer_del,bridge,ble_bridge,ble_bridge_allow,ble_uplink,ble_id,mesh,region,txpwr,bond_list,bond_add,bond_revoke,session_add,recovery_set,recovery_clear,wipe,unpair,ota_check"
                         );
-                    }
-                    "beacon" => {
-                        if self.is_tx_blocked_region_unset() && self.piconet.verified_count() == 0 {
-                            let _ = write!(reply_buf, "err region_unset_rx_only");
-                        } else if self.queue_beacon(now) {
-                            let _ = write!(reply_buf, "ok beacon_queued");
-                        } else {
-                            let _ = write!(reply_buf, "err beacon_refused");
                         }
-                    }
-                    "off_branding" => match arg {
-                        "" => {
-                            let _ = write!(
-                                reply_buf,
-                                "ok off_branding={} persisted={}",
-                                if self.off_branding { "on" } else { "off" },
-                                self.storage_ok && !self.off_branding_dirty
-                            );
-                        }
-                        "on" | "1" | "true" => {
-                            let saved = self.set_off_branding(true);
-                            let _ = write!(
-                                reply_buf,
-                                "ok off_branding=on saved={} deferred={}",
-                                saved, self.off_branding_dirty
-                            );
-                        }
-                        "off" | "0" | "false" => {
-                            let saved = self.set_off_branding(false);
-                            let _ = write!(
-                                reply_buf,
-                                "ok off_branding=off saved={} deferred={}",
-                                saved, self.off_branding_dirty
-                            );
-                        }
-                        _ => {
-                            let _ = write!(reply_buf, "err usage_off_branding_on_or_off");
-                        }
-                    },
-                    "unpair" => {
-                        // KA-30: Allow the already-bonded authorized companion to cleanly release
-                        // the bond without requiring a full KENC wipe.
-                        let saved = !self.storage_ok
-                            || self
-                                .storage
-                                .write(COMPANION_CLIENT_STORAGE_KEY, &[])
-                                .is_ok();
-                        if saved {
-                            unpair_after_reply = true;
-                            self.pair_sas = None;
-                            self.pairing_requested_ms = 0;
-                            self.display_dirty = true;
-                            let _ = write!(reply_buf, "ok unpaired");
-                        } else {
-                            let _ = write!(reply_buf, "err unpair_persist_failed");
-                        }
-                    }
-                    "peers" => {
-                        let mut n_written = 0usize;
-                        for rec in self
-                            .node
-                            .keystore()
-                            .pinned_iter()
-                            .chain(self.node.keystore().observed_iter())
-                        {
-                            if n_written > 0 {
-                                let _ = write!(reply_buf, ",");
+                        "beacon" => {
+                            if self.is_tx_blocked_region_unset()
+                                && self.piconet.verified_count() == 0
+                            {
+                                let _ = write!(reply_buf, "err region_unset_rx_only");
+                            } else if self.queue_beacon(now) {
+                                let _ = write!(reply_buf, "ok beacon_queued");
+                            } else {
+                                let _ = write!(reply_buf, "err beacon_refused");
                             }
-                            let mut ph = [0u8; 16];
-                            encode_hex_8(&rec.node_id, &mut ph);
-                            let ps = core::str::from_utf8(&ph).unwrap_or("?");
-                            if let Some(sas) = self.node.dm_session_sas(&rec.node_id) {
+                        }
+                        "off_branding" => match arg {
+                            "" => {
                                 let _ = write!(
                                     reply_buf,
-                                    "{}:ep{}:sas{:06}",
-                                    ps, rec.last_beacon_epoch, sas
+                                    "ok off_branding={} persisted={}",
+                                    if self.off_branding { "on" } else { "off" },
+                                    self.storage_ok && !self.off_branding_dirty
                                 );
-                            } else {
-                                let _ = write!(reply_buf, "{}:ep{}", ps, rec.last_beacon_epoch);
                             }
-                            n_written += 1;
-                            if n_written >= 6 {
-                                break;
+                            "on" | "1" | "true" => {
+                                let saved = self.set_off_branding(true);
+                                let _ = write!(
+                                    reply_buf,
+                                    "ok off_branding=on saved={} deferred={}",
+                                    saved, self.off_branding_dirty
+                                );
                             }
-                        }
-                        if n_written == 0 {
-                            let _ = write!(reply_buf, "peers=none");
-                        }
-                    }
-                    "tail" => {
-                        if self.chat_count == 0 {
-                            let _ = write!(reply_buf, "chat=empty");
-                        } else {
-                            for i in 0..self.chat_count {
-                                if let Some(entry) = self.chat_log.get(i) {
-                                    if i > 0 {
-                                        let _ = write!(reply_buf, " | ");
+                            "off" | "0" | "false" => {
+                                let saved = self.set_off_branding(false);
+                                let _ = write!(
+                                    reply_buf,
+                                    "ok off_branding=off saved={} deferred={}",
+                                    saved, self.off_branding_dirty
+                                );
+                            }
+                            _ => {
+                                let _ = write!(reply_buf, "err usage_off_branding_on_or_off");
+                            }
+                        },
+                        "unpair" => {
+                            match mode {
+                                SessionMode::EphemeralSession { .. } => {
+                                    // `E8` / `R1`: End only the ephemeral RAM session without touching `KCS1`!
+                                    end_ephemeral_after_reply = true;
+                                    self.pair_sas = None;
+                                    self.display_dirty = true;
+                                    let _ = write!(reply_buf, "ok session_ended");
+                                }
+                                SessionMode::Bonded { slot_id, .. } => {
+                                    // `E5`: Remove ONLY own `slot_id` from `KCS1`; Condition 3 guards
+                                    // the radio automatically if this was the last slot on an anchored radio.
+                                    let mut next_slots = *self.companion.slots();
+                                    let _ = next_slots.remove_by_id(slot_id);
+                                    if self.persist_companion_slots(&next_slots) {
+                                        drop_slot_after_reply = Some(slot_id);
+                                        self.pair_sas = None;
+                                        self.pairing_requested_ms = 0;
+                                        self.display_dirty = true;
+                                        let _ = write!(reply_buf, "ok unpaired slot={}", slot_id);
+                                    } else {
+                                        let _ = write!(reply_buf, "err unpair_persist_failed");
                                     }
-                                    let tag =
-                                        core::str::from_utf8(&entry.tag).unwrap_or("?").trim();
-                                    let src = core::str::from_utf8(&entry.src_short)
-                                        .unwrap_or("?")
-                                        .trim();
-                                    let msg = core::str::from_utf8(
-                                        entry.text.get(..entry.text_len).unwrap_or(&[]),
-                                    )
-                                    .unwrap_or("");
-                                    let _ = write!(reply_buf, "[{}:{}] {}", tag, src, msg);
+                                }
+                                _ => {
+                                    let _ = write!(reply_buf, "err not_bonded");
                                 }
                             }
                         }
-                    }
-                    "dm_init" => {
-                        if let Some(pid) = parse_hex_8(arg) {
-                            if self.is_tx_blocked_region_unset()
-                                && self.ble_target_slot_for(&pid, now).is_none()
+                        "peers" => {
+                            let mut n_written = 0usize;
+                            for rec in self
+                                .node
+                                .keystore()
+                                .pinned_iter()
+                                .chain(self.node.keystore().observed_iter())
                             {
-                                let _ = write!(reply_buf, "err region_unset_rx_only");
-                            } else if self.initiate_dm_to(pid, now) {
-                                let _ = write!(reply_buf, "ok dm_hs_queued peer={}", arg);
-                            } else {
-                                let _ = write!(reply_buf, "err dm_init_failed");
-                            }
-                        } else if self.is_tx_blocked_region_unset() {
-                            let _ = write!(reply_buf, "err region_unset_rx_only");
-                        } else {
-                            let _ = write!(reply_buf, "err usage_dm_init_16hex");
-                        }
-                    }
-                    "dm" => {
-                        let (peer_hex, msg) = split_first_word(arg);
-                        if let Some(pid) = parse_hex_8(peer_hex) {
-                            if self.is_tx_blocked_region_unset()
-                                && self.ble_target_slot_for(&pid, now).is_none()
-                            {
-                                let _ = write!(reply_buf, "err region_unset_rx_only");
-                            } else if !msg.is_empty() && self.send_dm_to(pid, msg, now) {
-                                let _ = write!(reply_buf, "ok dm_queued to={}", peer_hex);
-                            } else {
-                                let _ = write!(reply_buf, "err dm_tx_failed");
-                            }
-                        } else if self.is_tx_blocked_region_unset() {
-                            let _ = write!(reply_buf, "err region_unset_rx_only");
-                        } else {
-                            let _ = write!(reply_buf, "err usage_dm_16hex_text");
-                        }
-                    }
-                    "group" if !arg.is_empty() => {
-                        let rx_only_ble = self.is_tx_blocked_region_unset();
-                        if self.fault_mode.is_some() {
-                            let _ = write!(reply_buf, "err fault_mode");
-                        } else if rx_only_ble && self.piconet.verified_count() == 0 {
-                            let _ = write!(reply_buf, "err region_unset_rx_only");
-                        } else {
-                            let mut cbor = [0u8; 160];
-                            if let Ok(cbor_len) = encode_text_cbor(1, arg, &mut cbor) {
-                                let payload = cbor.get(..cbor_len).unwrap_or(&[]);
-                                let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-                                // RX-ONLY gates LoRa RF TX only: verified BLE piconet sends are
-                                // allowed with 0 LoRa RF TX. On a region-configured board whose
-                                // LoRa duty cycle is exhausted, fail honestly (`LV-5`) instead of
-                                // silently dropping LoRa members.
-                                let send_res = if self.ble_only || rx_only_ble {
-                                    self.node
-                                        .send_group_via(0, payload, 3, false, true, &mut frame)
-                                        .map(|n| (n, false))
-                                } else {
-                                    self.node
-                                        .send_group(0, payload, 3, false, &mut frame)
-                                        .map(|n| (n, true))
-                                };
-                                if let Ok((n, send_lora)) = send_res {
-                                    if let Some(f) = frame.get(..n) {
-                                        let queued = if send_lora {
-                                            self.enqueue_tx(f, now, "GROUP_TX")
-                                        } else {
-                                            self.enqueue_ble_tx(f, "GROUP_TX")
-                                        };
-                                        if queued {
-                                            self.set_headline("GROUP TX");
-                                            self.set_last_msg(arg);
-                                            self.push_chat(*b"TX  ", *b"SELF", arg);
-                                            let _ = write!(reply_buf, "ok group_queued len={}", n);
-                                        } else {
-                                            let _ = write!(reply_buf, "err tx_queue_full");
-                                        }
-                                    }
-                                } else {
-                                    let _ = write!(reply_buf, "err group_tx_failed");
+                                if n_written > 0 {
+                                    let _ = write!(reply_buf, ",");
                                 }
-                            }
-                        }
-                    }
-                    "region" => {
-                        if let Some(prof) = RegionProfile::from_name(arg) {
-                            match self.set_region_profile(prof, now) {
-                                Ok(()) => {
+                                let mut ph = [0u8; 16];
+                                encode_hex_8(&rec.node_id, &mut ph);
+                                let ps = core::str::from_utf8(&ph).unwrap_or("?");
+                                if let Some(sas) = self.node.dm_session_sas(&rec.node_id) {
                                     let _ = write!(
+                                        reply_buf,
+                                        "{}:ep{}:sas{:06}",
+                                        ps, rec.last_beacon_epoch, sas
+                                    );
+                                } else {
+                                    let _ = write!(reply_buf, "{}:ep{}", ps, rec.last_beacon_epoch);
+                                }
+                                n_written += 1;
+                                if n_written >= 6 {
+                                    break;
+                                }
+                            }
+                            if n_written == 0 {
+                                let _ = write!(reply_buf, "peers=none");
+                            }
+                        }
+                        "tail" => {
+                            if self.chat_count == 0 {
+                                let _ = write!(reply_buf, "chat=empty");
+                            } else {
+                                for i in 0..self.chat_count {
+                                    if let Some(entry) = self.chat_log.get(i) {
+                                        if i > 0 {
+                                            let _ = write!(reply_buf, " | ");
+                                        }
+                                        let tag =
+                                            core::str::from_utf8(&entry.tag).unwrap_or("?").trim();
+                                        let src = core::str::from_utf8(&entry.src_short)
+                                            .unwrap_or("?")
+                                            .trim();
+                                        let msg = core::str::from_utf8(
+                                            entry.text.get(..entry.text_len).unwrap_or(&[]),
+                                        )
+                                        .unwrap_or("");
+                                        let _ = write!(reply_buf, "[{}:{}] {}", tag, src, msg);
+                                    }
+                                }
+                            }
+                        }
+                        "dm_init" => {
+                            if let Some(pid) = parse_hex_8(arg) {
+                                if self.is_tx_blocked_region_unset()
+                                    && self.ble_target_slot_for(&pid, now).is_none()
+                                {
+                                    let _ = write!(reply_buf, "err region_unset_rx_only");
+                                } else if self.initiate_dm_to(pid, now) {
+                                    let _ = write!(reply_buf, "ok dm_hs_queued peer={}", arg);
+                                } else {
+                                    let _ = write!(reply_buf, "err dm_init_failed");
+                                }
+                            } else if self.is_tx_blocked_region_unset() {
+                                let _ = write!(reply_buf, "err region_unset_rx_only");
+                            } else {
+                                let _ = write!(reply_buf, "err usage_dm_init_16hex");
+                            }
+                        }
+                        "dm" => {
+                            let (peer_hex, msg) = split_first_word(arg);
+                            if let Some(pid) = parse_hex_8(peer_hex) {
+                                if self.is_tx_blocked_region_unset()
+                                    && self.ble_target_slot_for(&pid, now).is_none()
+                                {
+                                    let _ = write!(reply_buf, "err region_unset_rx_only");
+                                } else if !msg.is_empty() && self.send_dm_to(pid, msg, now) {
+                                    let _ = write!(reply_buf, "ok dm_queued to={}", peer_hex);
+                                } else {
+                                    let _ = write!(reply_buf, "err dm_tx_failed");
+                                }
+                            } else if self.is_tx_blocked_region_unset() {
+                                let _ = write!(reply_buf, "err region_unset_rx_only");
+                            } else {
+                                let _ = write!(reply_buf, "err usage_dm_16hex_text");
+                            }
+                        }
+                        "group" if !arg.is_empty() => {
+                            let rx_only_ble = self.is_tx_blocked_region_unset();
+                            if self.fault_mode.is_some() {
+                                let _ = write!(reply_buf, "err fault_mode");
+                            } else if rx_only_ble && self.piconet.verified_count() == 0 {
+                                let _ = write!(reply_buf, "err region_unset_rx_only");
+                            } else {
+                                let mut cbor = [0u8; 160];
+                                if let Ok(cbor_len) = encode_text_cbor(1, arg, &mut cbor) {
+                                    let payload = cbor.get(..cbor_len).unwrap_or(&[]);
+                                    let mut frame = [0u8; LORA_MAX_FRAME_LEN];
+                                    // RX-ONLY gates LoRa RF TX only: verified BLE piconet sends are
+                                    // allowed with 0 LoRa RF TX. On a region-configured board whose
+                                    // LoRa duty cycle is exhausted, fail honestly (`LV-5`) instead of
+                                    // silently dropping LoRa members.
+                                    let send_res = if self.ble_only || rx_only_ble {
+                                        self.node
+                                            .send_group_via(0, payload, 3, false, true, &mut frame)
+                                            .map(|n| (n, false))
+                                    } else {
+                                        self.node
+                                            .send_group(0, payload, 3, false, &mut frame)
+                                            .map(|n| (n, true))
+                                    };
+                                    if let Ok((n, send_lora)) = send_res {
+                                        if let Some(f) = frame.get(..n) {
+                                            let queued = if send_lora {
+                                                self.enqueue_tx(f, now, "GROUP_TX")
+                                            } else {
+                                                self.enqueue_ble_tx(f, "GROUP_TX")
+                                            };
+                                            if queued {
+                                                self.set_headline("GROUP TX");
+                                                self.set_last_msg(arg);
+                                                self.push_chat(*b"TX  ", *b"SELF", arg);
+                                                let _ =
+                                                    write!(reply_buf, "ok group_queued len={}", n);
+                                            } else {
+                                                let _ = write!(reply_buf, "err tx_queue_full");
+                                            }
+                                        }
+                                    } else {
+                                        let _ = write!(reply_buf, "err group_tx_failed");
+                                    }
+                                }
+                            }
+                        }
+                        "region" => {
+                            if let Some(prof) = RegionProfile::from_name(arg) {
+                                match self.set_region_profile(prof, now) {
+                                    Ok(()) => {
+                                        let _ = write!(
                                         reply_buf,
                                         "ok region={} freq={} bw={} sf={} duty_pm={} dwell_ms={}",
                                         prof.code,
@@ -10065,50 +11821,51 @@ impl<
                                         prof.max_hourly_duty_permille,
                                         prof.max_dwell_ms
                                     );
+                                    }
+                                    Err(reason) => {
+                                        let _ = write!(reply_buf, "err {}", reason);
+                                    }
                                 }
-                                Err(reason) => {
-                                    let _ = write!(reply_buf, "err {}", reason);
-                                }
+                            } else {
+                                let _ = write!(
+                                    reply_buf,
+                                    "err usage_region_bench_us915_eu868_eu868_1_au915"
+                                );
                             }
-                        } else {
-                            let _ = write!(
-                                reply_buf,
-                                "err usage_region_bench_us915_eu868_eu868_1_au915"
-                            );
                         }
-                    }
-                    "ota_check" => {
-                        self.handle_companion_ota_check(arg, &mut reply_buf);
-                    }
-                    "pin" => {
-                        if let Some(pid) = parse_hex_8(arg) {
-                            match self.node.keystore_mut().promote_to_pinned(pid) {
-                                Ok(true) => {
-                                    let saved = if self.storage_ok {
-                                        self.node.save_keystore(&mut self.storage).is_ok()
-                                    } else {
-                                        false
-                                    };
-                                    self.display_dirty = true;
-                                    let _ = write!(
-                                        reply_buf,
-                                        "ok pinned peer={} persisted={}",
-                                        arg, saved
-                                    );
+                        "ota_check" => {
+                            self.handle_companion_ota_check(arg, &mut reply_buf);
+                        }
+                        "pin" => {
+                            if let Some(pid) = parse_hex_8(arg) {
+                                match self.node.keystore_mut().promote_to_pinned(pid) {
+                                    Ok(true) => {
+                                        let saved = if self.storage_ok {
+                                            self.node.save_keystore(&mut self.storage).is_ok()
+                                        } else {
+                                            false
+                                        };
+                                        self.display_dirty = true;
+                                        let _ = write!(
+                                            reply_buf,
+                                            "ok pinned peer={} persisted={}",
+                                            arg, saved
+                                        );
+                                    }
+                                    Ok(false) => {
+                                        let _ = write!(reply_buf, "err peer_not_found");
+                                    }
+                                    Err(e) => {
+                                        let _ = write!(reply_buf, "err pin_failed={:?}", e);
+                                    }
                                 }
-                                Ok(false) => {
-                                    let _ = write!(reply_buf, "err peer_not_found");
-                                }
-                                Err(e) => {
-                                    let _ = write!(reply_buf, "err pin_failed={:?}", e);
-                                }
+                            } else {
+                                let _ = write!(reply_buf, "err usage_pin_16hex");
                             }
-                        } else {
-                            let _ = write!(reply_buf, "err usage_pin_16hex");
                         }
-                    }
-                    _ => {
-                        let _ = write!(reply_buf, "err unknown_companion_cmd");
+                        _ => {
+                            let _ = write!(reply_buf, "err unknown_companion_cmd");
+                        }
                     }
                 }
                 let mut ct = [0u8; MAX_COMPANION_BYTES];
@@ -10128,8 +11885,13 @@ impl<
                         let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR {}", e);
                     }
                 }
-                if unpair_after_reply {
-                    self.companion.unpair_bonded_client();
+                if let Some(slot_id) = drop_slot_after_reply {
+                    let _ = self.companion.remove_bonded_slot(slot_id);
+                    self.pair_sas = None;
+                    self.pending_xx_started_ms = 0;
+                    self.pairing_requested_ms = 0;
+                } else if end_ephemeral_after_reply {
+                    self.companion.end_active_session();
                     self.pair_sas = None;
                     self.pending_xx_started_ms = 0;
                     self.pairing_requested_ms = 0;
@@ -10138,6 +11900,17 @@ impl<
             CompanionReply::Error(reason) => {
                 if !self.companion.has_pending_handshake() {
                     self.pending_xx_started_ms = 0;
+                }
+                if !self.companion.has_pending_recover_chal() {
+                    self.recover_chal_started_ms = 0;
+                }
+                if reason == "recovery_sig_invalid" {
+                    self.recover_fail_streak = self.recover_fail_streak.saturating_add(1);
+                    if self.recover_fail_streak >= 2 {
+                        self.recover_fail_streak = 0;
+                        self.pairing_cooldown_until_ms =
+                            now.saturating_add(COMPANION_PAIR_COOLDOWN_MS);
+                    }
                 }
                 let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR {}", reason);
             }
@@ -10267,6 +12040,7 @@ impl<
                 };
                 if let Some(r) = new_role {
                     self.node.set_role(r);
+                    self.role_configured = true;
                     let persisted = if self.storage_ok {
                         let code = match r {
                             NodeRole::Leaf => 0u8,
@@ -11171,11 +12945,13 @@ impl<
                 );
             }
             "pair_unpair" => {
-                let saved = !self.storage_ok
-                    || self
-                        .storage
-                        .write(COMPANION_CLIENT_STORAGE_KEY, &[])
-                        .is_ok();
+                let empty_slots = CompanionSlots::new();
+                let saved = self.persist_companion_slots(&empty_slots)
+                    && (!self.storage_ok
+                        || self
+                            .storage
+                            .write(COMPANION_CLIENT_STORAGE_KEY, &[])
+                            .is_ok());
                 if saved {
                     self.companion.unpair_bonded_client();
                     self.pair_sas = None;
@@ -12793,6 +14569,7 @@ impl<
             }
             Ok(AuthorizedAdminAction::SetRole { admin_id, role }) => {
                 self.node.set_role(role);
+                self.role_configured = true;
                 let persisted = if self.storage_ok {
                     let code = match role {
                         NodeRole::Leaf => 0u8,
@@ -13331,6 +15108,33 @@ fn parse_hex_8(s: &str) -> Option<[u8; 8]> {
         }
     }
     Some(out)
+}
+
+fn parse_hex_32(s: &str) -> Option<[u8; 32]> {
+    let mut out = [0u8; 32];
+    let n = decode_hex(s, &mut out)?;
+    if n == 32 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn parse_hex_64(s: &str) -> Option<[u8; 64]> {
+    let mut out = [0u8; 64];
+    let n = decode_hex(s, &mut out)?;
+    if n == 64 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (&x, &y)| acc | (x ^ y))
+        == 0
 }
 
 const fn hex_nibble(b: u8) -> Option<u8> {

@@ -2082,6 +2082,17 @@ async fn main(spawner: Spawner) {
                             let _ = app.reject_companion_pairing();
                             rgb_flash_until = Some(Instant::now() + Duration::from_millis(250));
                         }
+                    } else if held >= 400 && app.has_pending_confirm() {
+                        if app.confirm_pending_action() {
+                            rgb_flash_until = Some(Instant::now() + Duration::from_millis(500));
+                        }
+                    } else if held >= 35 && app.has_pending_confirm() {
+                        let _ = app.reject_pending_action();
+                        rgb_flash_until = Some(Instant::now() + Duration::from_millis(250));
+                    } else if held >= 3_000 {
+                        if app.open_enroll_window() {
+                            rgb_flash_until = Some(Instant::now() + Duration::from_millis(500));
+                        }
                     } else if held >= 35 {
                         app.trigger_beacon();
                         rgb_flash_until = Some(Instant::now() + Duration::from_millis(250));
@@ -2298,6 +2309,12 @@ async fn main(spawner: Spawner) {
                         if armed_sas.is_some() {
                             let _ = app.reject_companion_pairing();
                         }
+                    } else if held >= 400 && app.has_pending_confirm() {
+                        let _ = app.confirm_pending_action();
+                    } else if held >= 35 && app.has_pending_confirm() {
+                        let _ = app.reject_pending_action();
+                    } else if held >= 3_000 {
+                        let _ = app.open_enroll_window();
                     } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {
@@ -2522,6 +2539,12 @@ async fn main(spawner: Spawner) {
                         if armed_sas.is_some() {
                             let _ = app.reject_companion_pairing();
                         }
+                    } else if held >= 400 && app.has_pending_confirm() {
+                        let _ = app.confirm_pending_action();
+                    } else if held >= 35 && app.has_pending_confirm() {
+                        let _ = app.reject_pending_action();
+                    } else if held >= 3_000 {
+                        let _ = app.open_enroll_window();
                     } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {
