@@ -1,0 +1,1854 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! RFC-0005 §2.3–§2.4 host companion v2b flows:
+//! - Guarded enrollment (`@KS PINNED enroll`, `enroll_status`, `enroll_wipe`, `enroll_commit`)
+//! - Per-session RAM-only ephemeral mode (`D2`: `@KS PINNED session`)
+//! - Two-factor identity-keeping recovery (`@KS RECOVER_INIT` -> `RECOVER_CHAL` -> `RECOVER_PROOF` -> `RECOVER_READY` -> `RECOVER_OK`)
+//! - Multi-slot bond & recovery anchor management (`bond_list`, `bond_add`, `bond_revoke`, `session_add`, `recovery_set`, `recovery_clear`, `wipe`)
+//! - Dual-form `KSRK1` paper + UTF-8 terminal QR issuance (stdout only, zero plaintext secret written to disk) and `.ksrb` Argon2id-wrapped digital backup creation/verification.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use kestrel_core::companion::CompanionSession;
+use kestrel_core::recovery::{
+    decode_ksrk1, derive_recovery_keypair, encode_ksrk1, is_valid_slot_label,
+    sign_recovery_challenge, sign_recovery_pop, KSRK1_CANONICAL_LEN,
+};
+use kestrel_core::recovery_backup::{
+    decode_ksrb_armor, encode_ksrb_armor, generate_bip39_passphrase, parse_ksrb_header,
+    render_ksrk1_terminal_qr, unwrap_recovery_backup, wrap_recovery_backup, KsrbHeader,
+    KsrbKdfParams, KSRB_BINARY_LEN,
+};
+use kestrel_hal::CryptoRng;
+use kestrel_hal_std::OsCryptoRng;
+use subtle::ConstantTimeEq;
+use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::{
+    await_physical_pairing, connect_with_boot_retry, decode_hex, encode_hex, read_ks_line,
+    save_pinned_radio, send_encrypted_cmd, send_pinned_commit,
+};
+
+/// Operational privacy warning printed before every paper `KSRK1` + QR display (`RFC-0005 §2.4.2`).
+const PAPER_PRIVACY_WARNING: &str = "\
+[kestrel-cli] PRIVACY WARNING:\n\
+  - Network/OS print spoolers may cache printed pages.\n\
+  - Photographing a QR code with a phone may upload it to cloud photo backups.\n\
+  - Handwrite the KSRK1 code on paper and use the passphrase-wrapped .ksrb backup for digital/cloud storage.";
+
+/// Parsed fields of `@KS MSG enroll_status`.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnrollStatus {
+    /// Whether the radio was ever enrolled previously (`KEM1`).
+    pub enrolled_before: bool,
+    /// True iff radio is in clean factory-fresh state (`R2`).
+    pub fresh: bool,
+    /// True iff `KRA1` holds a factory anchor (`epoch == 0`) that MUST rotate during enrollment.
+    pub factory_anchor: bool,
+    /// Active recovery anchor epoch (`0` if none or factory).
+    pub anchor_epoch: u32,
+    /// Whether this hardware has host-isolated physical confirmation (false on Heltec Paper).
+    pub local_confirm: bool,
+    /// 8-byte radio `node_id`.
+    pub node_id: [u8; 8],
+    /// 8-byte radio companion static key fingerprint (`radio_s_pub[..8]`).
+    pub key_fp: [u8; 8],
+    /// 32-byte `trust_digest` (`R2`).
+    pub trust_digest: [u8; 32],
+    /// Raw status line for user-facing trust summary inspection.
+    pub raw: String,
+}
+
+/// Parsed `@KS RECOVER_CHAL <32hex chal> <16hex nid> <64hex radio_s_pub> <u32 epoch> <64hex r_pub>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoverChallenge {
+    /// Fresh 16-byte single-use TRNG challenge (`T_RECOVER_CHAL = 15 s`).
+    pub challenge: [u8; 16],
+    /// Radio `node_id` (`8` bytes).
+    pub node_id: [u8; 8],
+    /// Radio companion static X25519 public key (`32` bytes).
+    pub radio_s_pub: [u8; 32],
+    /// Active `KRA1` anchor epoch (`0` = factory anchor).
+    pub epoch: u32,
+    /// Active `KRA1` Ed25519 verifying public key (`32` bytes).
+    pub r_pub: [u8; 32],
+}
+
+/// Compute X25519 public key from a 32-byte static secret.
+pub fn x25519_pub_from_priv(priv_bytes: &[u8; 32]) -> [u8; 32] {
+    let secret = X25519Secret::from(*priv_bytes);
+    X25519Public::from(&secret).to_bytes()
+}
+
+/// Fill a fixed buffer from `OsCryptoRng` and reject all-zero output (CSPRNG fault guard).
+pub fn fill_nonzero_os_rng<const N: usize>() -> Result<Zeroizing<[u8; N]>, String> {
+    let mut buf = Zeroizing::new([0u8; N]);
+    let mut rng = OsCryptoRng;
+    rng.fill_bytes(&mut *buf)
+        .map_err(|_| "OS CSPRNG fault".to_string())?;
+    if buf.iter().all(|&b| b == 0) {
+        return Err("OS CSPRNG fault".to_string());
+    }
+    Ok(buf)
+}
+
+fn find_kv<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    for tok in line.split_whitespace() {
+        if let Some(v) = tok.strip_prefix(key) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Parse an encrypted `enroll_status` reply from PR 2b-i firmware.
+pub fn parse_enroll_status(reply: &str) -> Result<EnrollStatus, String> {
+    if !reply.starts_with("ok ") {
+        return Err(format!("enroll_status rejected: {reply}"));
+    }
+    let enrolled_before = find_kv(reply, "enrolled_before=") == Some("1");
+    let fresh = find_kv(reply, "fresh=") == Some("1");
+    let factory_anchor = find_kv(reply, "factory_anchor=") == Some("1");
+    let anchor_epoch = find_kv(reply, "anchor_epoch=")
+        .ok_or_else(|| format!("missing anchor_epoch in enroll_status: {reply}"))?
+        .parse::<u32>()
+        .map_err(|_| format!("invalid anchor_epoch in enroll_status: {reply}"))?;
+    let local_confirm = find_kv(reply, "local_confirm=") == Some("1");
+
+    let nid_hex = find_kv(reply, "node_id=")
+        .ok_or_else(|| format!("missing node_id in enroll_status: {reply}"))?;
+    let node_id: [u8; 8] = decode_hex(nid_hex)?
+        .try_into()
+        .map_err(|_| "invalid node_id length in enroll_status".to_string())?;
+
+    let fp_hex = find_kv(reply, "key_fp=")
+        .ok_or_else(|| format!("missing key_fp in enroll_status: {reply}"))?;
+    let key_fp: [u8; 8] = decode_hex(fp_hex)?
+        .try_into()
+        .map_err(|_| "invalid key_fp length in enroll_status".to_string())?;
+
+    let dig_hex = find_kv(reply, "trust_digest=")
+        .ok_or_else(|| format!("missing trust_digest in enroll_status: {reply}"))?;
+    let trust_digest: [u8; 32] = decode_hex(dig_hex)?
+        .try_into()
+        .map_err(|_| "invalid trust_digest length in enroll_status".to_string())?;
+
+    Ok(EnrollStatus {
+        enrolled_before,
+        fresh,
+        factory_anchor,
+        anchor_epoch,
+        local_confirm,
+        node_id,
+        key_fp,
+        trust_digest,
+        raw: reply.to_string(),
+    })
+}
+
+/// Parse a `@KS RECOVER_CHAL ...` payload (already stripped of `@KS `).
+pub fn parse_recover_chal(line: &str) -> Result<RecoverChallenge, String> {
+    let rest = line
+        .strip_prefix("RECOVER_CHAL ")
+        .ok_or_else(|| format!("expected RECOVER_CHAL, got: {line}"))?;
+    let mut parts = rest.split_whitespace();
+    let chal_hex = parts
+        .next()
+        .ok_or_else(|| "missing challenge in RECOVER_CHAL".to_string())?;
+    let nid_hex = parts
+        .next()
+        .ok_or_else(|| "missing node_id in RECOVER_CHAL".to_string())?;
+    let spub_hex = parts
+        .next()
+        .ok_or_else(|| "missing radio_s_pub in RECOVER_CHAL".to_string())?;
+    let epoch_str = parts
+        .next()
+        .ok_or_else(|| "missing epoch in RECOVER_CHAL".to_string())?;
+    let rpub_hex = parts
+        .next()
+        .ok_or_else(|| "missing r_pub in RECOVER_CHAL".to_string())?;
+    if parts.next().is_some() {
+        return Err("unexpected trailing tokens in RECOVER_CHAL".to_string());
+    }
+    let challenge: [u8; 16] = decode_hex(chal_hex)?
+        .try_into()
+        .map_err(|_| "invalid challenge length in RECOVER_CHAL".to_string())?;
+    let node_id: [u8; 8] = decode_hex(nid_hex)?
+        .try_into()
+        .map_err(|_| "invalid node_id length in RECOVER_CHAL".to_string())?;
+    let radio_s_pub: [u8; 32] = decode_hex(spub_hex)?
+        .try_into()
+        .map_err(|_| "invalid radio_s_pub length in RECOVER_CHAL".to_string())?;
+    let epoch = epoch_str
+        .parse::<u32>()
+        .map_err(|_| format!("invalid epoch in RECOVER_CHAL: {epoch_str}"))?;
+    let r_pub: [u8; 32] = decode_hex(rpub_hex)?
+        .try_into()
+        .map_err(|_| "invalid r_pub length in RECOVER_CHAL".to_string())?;
+    Ok(RecoverChallenge {
+        challenge,
+        node_id,
+        radio_s_pub,
+        epoch,
+        r_pub,
+    })
+}
+
+/// Verify that a `.ksrb` header's AAD-bound fields match a live radio's `RECOVER_CHAL`
+/// BEFORE running Argon2id or signing (`RFC-0005 §2.4.4`).
+pub fn verify_ksrb_header_matches_challenge(
+    hdr: &KsrbHeader,
+    chal: &RecoverChallenge,
+) -> Result<(), String> {
+    if hdr.node_id != chal.node_id {
+        return Err(format!(
+            "backup Node-ID ({}) does not match connected radio ({})",
+            encode_hex(&hdr.node_id),
+            encode_hex(&chal.node_id)
+        ));
+    }
+    let chal_fp = chal.radio_s_pub.get(..8).unwrap_or(&[]);
+    if hdr.key_fp.as_slice() != chal_fp {
+        return Err(format!(
+            "backup Radio KEY ({}) does not match connected radio ({})",
+            encode_hex(&hdr.key_fp),
+            encode_hex(chal_fp)
+        ));
+    }
+    if hdr.anchor_epoch != chal.epoch {
+        return Err(format!(
+            "backup recovery epoch #{} does not match radio's active epoch #{} (rotated out or wrong backup)",
+            hdr.anchor_epoch, chal.epoch
+        ));
+    }
+    if !bool::from(hdr.r_pub.ct_eq(&chal.r_pub)) {
+        return Err(
+            "backup recovery public key does not match radio's active recovery anchor".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Send `@KS PINNED enroll` and confirm `@KS PIN_OK enrolling=1`.
+pub fn send_pinned_enroll<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(), String> {
+    writeln!(writer, "@KS PINNED enroll")
+        .and_then(|()| writer.flush())
+        .map_err(|e| format!("write PINNED enroll failed: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match read_ks_line(reader) {
+            Ok(resp) if resp == "PIN_OK enrolling=1" => return Ok(()),
+            Ok(resp) if resp.starts_with("ERR ") => {
+                return Err(format!("enroll transition rejected by device: {resp}"));
+            }
+            Ok(_) => {}
+            Err(e) if e.starts_with("timeout") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err("timed out waiting for @KS PIN_OK enrolling=1".to_string())
+}
+
+/// Send `@KS PINNED session` (`D2` ephemeral RAM-only session) and confirm `@KS PIN_OK persisted=false session=1`.
+pub fn send_pinned_session<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(), String> {
+    writeln!(writer, "@KS PINNED session")
+        .and_then(|()| writer.flush())
+        .map_err(|e| format!("write PINNED session failed: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match read_ks_line(reader) {
+            Ok(resp) if resp == "PIN_OK persisted=false session=1" => return Ok(()),
+            Ok(resp) if resp.starts_with("ERR ") => {
+                return Err(format!("session transition rejected by device: {resp}"));
+            }
+            Ok(_) => {}
+            Err(e) if e.starts_with("timeout") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err("timed out waiting for @KS PIN_OK persisted=false session=1".to_string())
+}
+
+/// Wait up to `100 s` for a host-isolated physical confirmation outcome (`@KS <expected_prefix>...`).
+pub fn await_physical_action<R: BufRead>(
+    reader: &mut R,
+    action_label: &str,
+    expected_prefix: &str,
+) -> Result<String, String> {
+    const CONFIRM_WAIT_SECS: u64 = 100;
+    println!(
+        "[kestrel-cli] Confirm '{action_label}' physically on the radio button/screen (device window: 90 s)..."
+    );
+    let _ = io::stdout().flush();
+    let deadline = Instant::now() + Duration::from_secs(CONFIRM_WAIT_SECS);
+    let mut last_bucket = CONFIRM_WAIT_SECS / 10;
+    while Instant::now() < deadline {
+        match read_ks_line(reader) {
+            Ok(resp) if resp == expected_prefix || resp.starts_with(expected_prefix) => {
+                return Ok(resp);
+            }
+            Ok(resp) if resp.starts_with("ERR ") => {
+                return Err(format!("device rejected {action_label}: {resp}"));
+            }
+            Ok(_) => {}
+            Err(e) if e.starts_with("timeout") => {
+                let rem = deadline.saturating_duration_since(Instant::now()).as_secs();
+                let bucket = rem / 10;
+                if rem > 0 && bucket < last_bucket {
+                    last_bucket = bucket;
+                    println!(
+                        "[kestrel-cli] Waiting for physical confirmation of '{action_label}' (~{rem} s remaining)..."
+                    );
+                    let _ = io::stdout().flush();
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(format!(
+        "timed out waiting for physical confirmation of '{action_label}'"
+    ))
+}
+
+/// Verify that a user's type-back input matches the last 2 groups (`8` Bech32m chars) of `ksrk1`.
+pub fn verify_ksrk1_typeback(canonical_ksrk1: &str, typed: &str) -> bool {
+    if canonical_ksrk1.len() != KSRK1_CANONICAL_LEN {
+        return false;
+    }
+    // Canonical format: "KSRK1-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-GGGG-HHHH"
+    // Last 2 groups are the final 9 chars ("GGGG-HHHH"), or 8 chars without hyphen.
+    let expected_raw: String = canonical_ksrk1
+        .get(canonical_ksrk1.len().saturating_sub(9)..)
+        .unwrap_or("")
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let got_raw: String = typed
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    expected_raw.len() == 8 && bool::from(expected_raw.as_bytes().ct_eq(got_raw.as_bytes()))
+}
+
+/// Remove a port entry from `known_radios.txt` (e.g. after full wipe).
+pub fn remove_pinned_radio(store_path: &Path, port_key: &str) -> Result<(), String> {
+    let Ok(existing) = fs::read_to_string(store_path) else {
+        return Ok(());
+    };
+    let mut kept = Vec::new();
+    for line in existing.lines() {
+        let first = line.split_whitespace().next().unwrap_or("");
+        if !first.is_empty() && first != port_key {
+            kept.push(line.to_string());
+        }
+    }
+    let body = if kept.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", kept.join("\n"))
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(store_path)
+            .map_err(|e| format!("update known_radios: {e}"))?;
+        f.write_all(body.as_bytes())
+            .map_err(|e| format!("update known_radios: {e}"))?;
+        let _ = f.sync_all();
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(store_path, body).map_err(|e| format!("update known_radios: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Read a secret line from stdin, disabling terminal echo on Unix TTYs (`termios`).
+/// Does NOT trim spaces (preserving exact passphrase bytes per `RFC-0005 §2.4.4`).
+pub fn read_secret_line(prompt: &str) -> Result<Zeroizing<String>, String> {
+    eprint!("{prompt}");
+    let _ = io::stderr().flush();
+
+    // SAFETY: `STDIN_FILENO` is a valid fd and `tio` is zero-initialized before POSIX `tcgetattr`/`tcsetattr`.
+    #[cfg(unix)]
+    let saved_termios = unsafe {
+        let fd = libc::STDIN_FILENO;
+        if libc::isatty(fd) == 1 {
+            let mut tio: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(fd, &raw mut tio) == 0 {
+                let orig = tio;
+                tio.c_lflag &= !libc::ECHO;
+                let _ = libc::tcsetattr(fd, libc::TCSANOW, &raw const tio);
+                Some((fd, orig))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    let mut buf = Zeroizing::new(String::new());
+    let res = io::stdin()
+        .read_line(&mut buf)
+        .map_err(|e| format!("stdin read failed: {e}"));
+
+    #[cfg(unix)]
+    if let Some((fd, orig)) = saved_termios {
+        // SAFETY: restoring the exact `termios` structure saved from `tcgetattr` above.
+        unsafe {
+            let _ = libc::tcsetattr(fd, libc::TCSANOW, &raw const orig);
+        }
+        eprintln!();
+    }
+
+    res?;
+    // Strip ONLY the line terminator (`\n` or `\r\n`), NEVER leading/trailing spaces!
+    if buf.ends_with('\n') {
+        buf.pop();
+        if buf.ends_with('\r') {
+            buf.pop();
+        }
+    }
+    Ok(buf)
+}
+
+fn read_prompt_line(prompt: &str) -> Result<String, String> {
+    eprint!("{prompt}");
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| format!("stdin read failed: {e}"))?;
+    Ok(line.trim().to_string())
+}
+
+fn write_ksrb_file_0600(path: &Path, armored: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("create backup dir: {e}"))?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("write .ksrb backup {}: {e}", path.display()))?;
+        f.write_all(armored.as_bytes())
+            .map_err(|e| format!("write .ksrb backup {}: {e}", path.display()))?;
+        let _ = f.sync_all();
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, armored)
+            .map_err(|e| format!("write .ksrb backup {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Parse a `.ksrb` file (accepts either ASCII-armored text or raw 129-byte binary).
+pub fn load_ksrb_blob(path: &Path) -> Result<[u8; KSRB_BINARY_LEN], String> {
+    let raw = fs::read(path).map_err(|e| format!("read backup {}: {e}", path.display()))?;
+    if raw.len() == KSRB_BINARY_LEN && raw.starts_with(b"KSRB") {
+        let arr: [u8; KSRB_BINARY_LEN] = raw
+            .try_into()
+            .map_err(|_| "invalid binary .ksrb length".to_string())?;
+        let _ = parse_ksrb_header(&arr).map_err(|e| format!("invalid .ksrb header: {e:?}"))?;
+        return Ok(arr);
+    }
+    let text = String::from_utf8(raw).map_err(|_| "invalid UTF-8 in armored .ksrb".to_string())?;
+    decode_ksrb_armor(&text).map_err(|e| format!("invalid armored .ksrb: {e:?}"))
+}
+
+/// Interactive paper `KSRK1` + UTF-8 terminal QR + optional `.ksrb` wrapped backup ceremony.
+/// Returns `(r_pub, pop_sig)` after zeroizing all secret recovery material (`entropy`, `r_seed`, passphrase).
+pub fn issue_recovery_anchor_interactive(
+    handshake_hash: &[u8; 32],
+    node_id: [u8; 8],
+    key_fp: [u8; 8],
+    next_epoch: u32,
+    backup_out: Option<&Path>,
+    kdf_params: KsrbKdfParams,
+    skip_typeback_for_test: bool,
+) -> Result<([u8; 32], [u8; 64]), String> {
+    let entropy = fill_nonzero_os_rng::<16>()?;
+    let (mut r_seed, r_pub) = derive_recovery_keypair(&entropy);
+    let pop_sig = sign_recovery_pop(&r_seed, handshake_hash);
+    r_seed.zeroize();
+
+    let ksrk_bytes = Zeroizing::new(encode_ksrk1(&entropy));
+    let ksrk_str =
+        core::str::from_utf8(&*ksrk_bytes).map_err(|_| "internal KSRK1 UTF-8 error".to_string())?;
+    let qr_str = Zeroizing::new(
+        render_ksrk1_terminal_qr(ksrk_str).map_err(|e| format!("QR render failed: {e:?}"))?,
+    );
+
+    println!("\n==================== KESTREL RECOVERY KEY #{next_epoch} ====================");
+    println!(
+        "Radio Node-ID: {}   Radio KEY: {}",
+        encode_hex(&node_id),
+        encode_hex(&key_fp)
+    );
+    println!("{PAPER_PRIVACY_WARNING}\n");
+    println!("{}", *qr_str);
+    println!("Paper Recovery Code (typeable): {ksrk_str}");
+    println!("========================================================================\n");
+    let _ = io::stdout().flush();
+
+    if let Some(out_path) = backup_out {
+        let pass_rng = fill_nonzero_os_rng::<16>()?;
+        let gen_pass = generate_bip39_passphrase(&pass_rng)
+            .map_err(|e| format!("BIP-39 passphrase gen failed: {e:?}"))?;
+        println!(
+            "[kestrel-cli] Generated 7-word BIP-39 backup passphrase (77-bit, unique 4-letter prefixes):\n  {}",
+            *gen_pass
+        );
+        let chosen = if skip_typeback_for_test {
+            gen_pass
+        } else {
+            let custom = read_secret_line(
+                "Press Enter to use the generated 7-word passphrase, or type your own passphrase: ",
+            )?;
+            if custom.is_empty() {
+                gen_pass
+            } else {
+                let confirm = read_secret_line("Re-enter passphrase to confirm: ")?;
+                if *custom != *confirm {
+                    return Err(
+                        "passphrases did not match; aborting recovery anchor setup".to_string()
+                    );
+                }
+                custom
+            }
+        };
+        let salt = fill_nonzero_os_rng::<16>()?;
+        let nonce = fill_nonzero_os_rng::<12>()?;
+        println!(
+            "[kestrel-cli] Deriving Argon2id backup key (m={} MiB, t={}, p={})...",
+            kdf_params.m_kib / 1024,
+            kdf_params.t,
+            kdf_params.p
+        );
+        let blob = wrap_recovery_backup(
+            &entropy, &chosen, kdf_params, *salt, *nonce, next_epoch, node_id, key_fp,
+        )
+        .map_err(|e| format!("failed to wrap .ksrb backup: {e:?}"))?;
+        let armored = encode_ksrb_armor(&blob, None)
+            .map_err(|e| format!("failed to armor .ksrb backup: {e:?}"))?;
+        write_ksrb_file_0600(out_path, &armored)?;
+        println!(
+            "[kestrel-cli] Encrypted .ksrb backup saved (0600) to {}",
+            out_path.display()
+        );
+    }
+
+    if !skip_typeback_for_test {
+        let typed = read_prompt_line(
+            "Type back the LAST TWO groups of the KSRK1 code (e.g. CE6M-UA7L) to confirm you saved it: ",
+        )?;
+        if !verify_ksrk1_typeback(ksrk_str, &typed) {
+            return Err(
+                "KSRK1 type-back mismatch — aborting BEFORE committing anchor to radio".to_string(),
+            );
+        }
+    }
+    Ok((r_pub, pop_sig))
+}
+
+/// Execute unified guarded enrollment (`ENROLL_WINDOW` -> `Noise_XX` v2 -> `@KS PINNED enroll`
+/// -> `enroll_status` -> optional `enroll_wipe` -> `KSRK1`/`.ksrb` issuance -> `enroll_commit` -> physical confirm).
+#[allow(clippy::too_many_arguments)]
+pub fn run_enroll_flow<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    sess: &mut CompanionSession,
+    radios_path: &Path,
+    port_path: &str,
+    no_recovery: bool,
+    accept_existing: bool,
+    backup_out: Option<&Path>,
+    kdf_params: KsrbKdfParams,
+    non_interactive_test: bool,
+) -> Result<String, String> {
+    if !sess.is_authorized() {
+        await_physical_pairing(reader, sess)?;
+    }
+    send_pinned_enroll(reader, writer)?;
+
+    let status_reply = send_encrypted_cmd(reader, writer, sess, "enroll_status")?;
+    let st = parse_enroll_status(&status_reply)?;
+    println!("[kestrel-cli] Radio enroll_status: {}", st.raw);
+    if !st.local_confirm {
+        return Err(
+            "device does not support host-isolated physical confirmation (no_safe_confirm_hw)"
+                .to_string(),
+        );
+    }
+
+    // Non-fresh radio: show non-secret trust summary, default to Wipe Radio!
+    let mut use_accept_existing = false;
+    if !st.fresh {
+        println!(
+            "[kestrel-cli] WARNING: Radio is NOT factory-fresh (enrolled_before={}, trust_digest={}).",
+            st.enrolled_before,
+            encode_hex(&st.trust_digest)
+        );
+        if accept_existing {
+            use_accept_existing = true;
+        } else if !non_interactive_test {
+            let choice = read_prompt_line(
+                "Recommended: [W]ipe Radio before enrolling, or type ACCEPT to keep existing trust config [W/ACCEPT]: ",
+            )?;
+            if choice.eq_ignore_ascii_case("ACCEPT") {
+                use_accept_existing = true;
+            } else {
+                let w_reply = send_encrypted_cmd(reader, writer, sess, "enroll_wipe")?;
+                if w_reply != "ok confirm_on_device" {
+                    return Err(format!("enroll_wipe rejected: {w_reply}"));
+                }
+                let ok_line = await_physical_action(reader, "FULL RADIO WIPE", "WIPE_OK")?;
+                println!(
+                    "[kestrel-cli] Radio wiped ({ok_line}). Hold the radio button 3 s to re-open ENROLL_WINDOW and re-run `enroll`."
+                );
+                return Ok(ok_line);
+            }
+        } else {
+            return Err(format!(
+                "not_factory_fresh: pass --accept-existing to accept trust_digest={}",
+                encode_hex(&st.trust_digest)
+            ));
+        }
+    }
+
+    if st.factory_anchor && no_recovery {
+        return Err(
+            "factory_anchor_must_rotate: factory-anchored radio requires generating a new owner KSRK1 recovery key (cannot use --no-recovery)"
+                .to_string(),
+        );
+    }
+
+    let next_epoch = if st.factory_anchor {
+        1
+    } else {
+        st.anchor_epoch.saturating_add(1).max(1)
+    };
+
+    let mut commit_cmd = if no_recovery {
+        "enroll_commit 00".to_string()
+    } else {
+        let (r_pub, pop_sig) = issue_recovery_anchor_interactive(
+            sess.handshake_hash(),
+            st.node_id,
+            st.key_fp,
+            next_epoch,
+            backup_out,
+            kdf_params,
+            non_interactive_test,
+        )?;
+        format!(
+            "enroll_commit 01 {} {}",
+            encode_hex(&r_pub),
+            encode_hex(&pop_sig)
+        )
+    };
+
+    if use_accept_existing {
+        commit_cmd.push_str(" accept_existing ");
+        commit_cmd.push_str(&encode_hex(&st.trust_digest));
+    }
+
+    let reply = send_encrypted_cmd(reader, writer, sess, &commit_cmd)?;
+    if reply != "ok confirm_on_device" {
+        return Err(format!("enroll_commit rejected: {reply}"));
+    }
+    let ok_line = await_physical_action(reader, "ENROLL COMMIT", "ENROLL_OK")?;
+    save_pinned_radio(radios_path, port_path, sess.remote_static_pub())?;
+    println!("[kestrel-cli] Enrollment complete: {ok_line}");
+    Ok(ok_line)
+}
+
+/// Source of the 16-byte recovery secret collected BEFORE `@KS RECOVER_INIT`
+/// (ensuring `@KS RECOVER_PROOF` is sent well inside the `15 s` `T_RECOVER_CHAL` machine timer).
+pub enum RecoverySecretInput {
+    /// Decoded 16-byte recovery entropy from a canonical `KSRK1-...` paper code.
+    PaperEntropy(Zeroizing<[u8; 16]>),
+    /// Parsed 129-byte `.ksrb` wrapped backup + user passphrase (header verified against `RECOVER_CHAL` before Argon2id unwrap).
+    WrappedBackup {
+        /// Validated 129-byte `.ksrb` payload.
+        blob: [u8; KSRB_BINARY_LEN],
+        /// User passphrase (NFKC normalized inside `unwrap_recovery_backup`, zeroized on drop).
+        passphrase: Zeroizing<String>,
+    },
+}
+
+/// Execute two-factor identity-keeping recovery (`RECOVER_INIT` -> `RECOVER_CHAL` -> `RECOVER_PROOF`
+/// -> `RECOVER_READY` -> physical button -> `RECOVER_OK`), then immediately re-bond `client_key`!
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn run_recover_flow<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    client_key: [u8; 32],
+    secret_input: RecoverySecretInput,
+    radios_path: &Path,
+    port_path: &str,
+    expect_radio: Option<&str>,
+    rotate_backup_out: Option<&Path>,
+    rotate_after_recover: bool,
+    kdf_params: KsrbKdfParams,
+    non_interactive_test: bool,
+) -> Result<String, String> {
+    let new_s_pub = x25519_pub_from_priv(&client_key);
+
+    // 1. Send `@KS RECOVER_INIT <64hex new_s_pub>` (radio must have ENROLL_WINDOW open).
+    writeln!(writer, "@KS RECOVER_INIT {}", encode_hex(&new_s_pub))
+        .and_then(|()| writer.flush())
+        .map_err(|e| format!("write RECOVER_INIT failed: {e}"))?;
+
+    let chal_line = read_ks_line(reader)?;
+    if chal_line.starts_with("ERR ") {
+        return Err(format!("RECOVER_INIT rejected by device: {chal_line}"));
+    }
+    let chal = parse_recover_chal(&chal_line)?;
+    let radio_key16 = encode_hex(chal.radio_s_pub.get(..8).unwrap_or(&[]));
+    println!(
+        "[kestrel-cli] Recovery challenge received | Node-ID {} | KEY {radio_key16} | Anchor #{}",
+        encode_hex(&chal.node_id),
+        chal.epoch
+    );
+    if let Some(exp) = expect_radio {
+        let norm = exp.trim().to_ascii_lowercase();
+        if norm.len() < 16 || !encode_hex(&chal.radio_s_pub).starts_with(&norm) {
+            return Err(format!(
+                "RADIO FINGERPRINT MISMATCH during recovery: expected {norm}, got {radio_key16}"
+            ));
+        }
+    }
+
+    // 2. Resolve 16-byte entropy (checking `.ksrb` header against `RECOVER_CHAL` BEFORE Argon2id!).
+    let entropy: Zeroizing<[u8; 16]> = match secret_input {
+        RecoverySecretInput::PaperEntropy(ent) => {
+            let (mut r_seed, derived_pub) = derive_recovery_keypair(&ent);
+            r_seed.zeroize();
+            if !bool::from(derived_pub.ct_eq(&chal.r_pub)) {
+                return Err(
+                    "KSRK1 paper code does not match this radio's active recovery anchor (wrong radio or rotated-out code)"
+                        .to_string(),
+                );
+            }
+            ent
+        }
+        RecoverySecretInput::WrappedBackup { blob, passphrase } => {
+            let hdr =
+                parse_ksrb_header(&blob).map_err(|e| format!("invalid .ksrb header: {e:?}"))?;
+            verify_ksrb_header_matches_challenge(&hdr, &chal)?;
+            let (_hdr, ent) = unwrap_recovery_backup(&blob, &passphrase)
+                .map_err(|e| format!("failed to unwrap .ksrb backup: {e:?}"))?;
+            ent
+        }
+    };
+
+    // 3. Sign recovery challenge and IMMEDIATELY zeroize recovery seed & entropy.
+    let (mut r_seed, _r_pub) = derive_recovery_keypair(&entropy);
+    drop(entropy);
+    let sig = sign_recovery_challenge(
+        &r_seed,
+        chal.node_id,
+        &chal.radio_s_pub,
+        &chal.challenge,
+        &new_s_pub,
+    );
+    r_seed.zeroize();
+
+    // 4. Send `@KS RECOVER_PROOF <128hex sig>` -> expect `@KS RECOVER_READY` -> physical button -> `@KS RECOVER_OK`.
+    writeln!(writer, "@KS RECOVER_PROOF {}", encode_hex(&sig))
+        .and_then(|()| writer.flush())
+        .map_err(|e| format!("write RECOVER_PROOF failed: {e}"))?;
+
+    let ready_line = read_ks_line(reader)?;
+    if ready_line != "RECOVER_READY" {
+        return Err(format!(
+            "RECOVER_PROOF rejected by device (expected RECOVER_READY): {ready_line}"
+        ));
+    }
+    let rec_ok = await_physical_action(reader, "RECOVER UNPAIR", "RECOVER_OK")?;
+    println!("[kestrel-cli] Radio unpaired for recovery ({rec_ok}); re-bonding now...");
+
+    // 5. Immediately run Noise_XX v2 re-bond with `client_key` (Condition 3 target matches `new_s_pub`).
+    let (mut sess, _was_bonded) =
+        connect_with_boot_retry(reader, writer, client_key, None, false, Some(&radio_key16))?;
+    if chal.epoch == 0 {
+        // Factory-anchored unit: MUST run `enroll` flow to rotate away from factory anchor!
+        return run_enroll_flow(
+            reader,
+            writer,
+            &mut sess,
+            radios_path,
+            port_path,
+            false,
+            true,
+            rotate_backup_out,
+            kdf_params,
+            non_interactive_test,
+        );
+    }
+
+    // Owner-anchored unit: complete `@KS PINNED` to re-bond primary slot, then optionally rotate recovery key.
+    await_physical_pairing(reader, &mut sess)?;
+    save_pinned_radio(radios_path, port_path, sess.remote_static_pub())?;
+    send_pinned_commit(reader, writer)?;
+
+    if rotate_after_recover {
+        let next_epoch = chal.epoch.saturating_add(1).max(1);
+        let key_fp: [u8; 8] = chal
+            .radio_s_pub
+            .get(..8)
+            .and_then(|s| s.try_into().ok())
+            .unwrap_or([0u8; 8]);
+        let (rotated_r_pub, pop_sig) = issue_recovery_anchor_interactive(
+            sess.handshake_hash(),
+            chal.node_id,
+            key_fp,
+            next_epoch,
+            rotate_backup_out,
+            kdf_params,
+            non_interactive_test,
+        )?;
+        let cmd = format!(
+            "recovery_set 01 {} {}",
+            encode_hex(&rotated_r_pub),
+            encode_hex(&pop_sig)
+        );
+        let reply = send_encrypted_cmd(reader, writer, &mut sess, &cmd)?;
+        if reply != "ok confirm_on_device" {
+            return Err(format!("recovery_set rejected: {reply}"));
+        }
+        let rot_ok = await_physical_action(reader, "ROTATE RECOVERY KEY", "RECOVERY_OK")?;
+        println!("[kestrel-cli] Recovery key rotated: {rot_ok}");
+        return Ok(rot_ok);
+    }
+
+    Ok("RECOVER_OK".to_string())
+}
+
+/// Interactive helper to collect either a `KSRK1` paper code or a `.ksrb` wrapped backup + passphrase
+/// BEFORE sending `@KS RECOVER_INIT`.
+pub fn collect_recovery_secret_interactive(
+    backup_path: Option<&Path>,
+) -> Result<RecoverySecretInput, String> {
+    if let Some(p) = backup_path {
+        let blob = load_ksrb_blob(p)?;
+        let hdr = parse_ksrb_header(&blob).map_err(|e| format!("invalid .ksrb header: {e:?}"))?;
+        println!(
+            "[kestrel-cli] Loaded .ksrb backup | Node-ID {} | Radio KEY {} | Recovery Key #{}",
+            encode_hex(&hdr.node_id),
+            encode_hex(&hdr.key_fp),
+            hdr.anchor_epoch
+        );
+        let passphrase = read_secret_line("Enter .ksrb backup passphrase: ")?;
+        if passphrase.is_empty() {
+            return Err("empty passphrase".to_string());
+        }
+        return Ok(RecoverySecretInput::WrappedBackup { blob, passphrase });
+    }
+    let code = read_secret_line(
+        "Enter canonical KSRK1 recovery code (KSRK1-XXXX-...; never auto-corrected): ",
+    )?;
+    let entropy = Zeroizing::new(decode_ksrk1(&code).map_err(|e| {
+        format!("invalid KSRK1 recovery code (strict Bech32m check failed): {e:?}")
+    })?);
+    Ok(RecoverySecretInput::PaperEntropy(entropy))
+}
+
+/// Offline verification subcommand: `kestrel-cli recovery-verify-backup <path.ksrb>`.
+/// Unwraps and checks AEAD + `r_pub` derivation without printing plaintext `KSRK1`.
+pub fn run_verify_backup_offline(rest: &[String]) -> Result<(), String> {
+    let path_str = rest
+        .first()
+        .ok_or_else(|| "usage: kestrel-cli recovery-verify-backup <path.ksrb>".to_string())?;
+    let blob = load_ksrb_blob(Path::new(path_str))?;
+    let hdr = parse_ksrb_header(&blob).map_err(|e| format!("invalid .ksrb header: {e:?}"))?;
+    println!(
+        "[kestrel-cli] Backup header | Node-ID={} | Radio KEY={} | Recovery Key #{} | Argon2id m={} MiB t={} p={}",
+        encode_hex(&hdr.node_id),
+        encode_hex(&hdr.key_fp),
+        hdr.anchor_epoch,
+        hdr.kdf.m_kib / 1024,
+        hdr.kdf.t,
+        hdr.kdf.p
+    );
+    let passphrase = read_secret_line("Enter .ksrb backup passphrase: ")?;
+    let (verified_hdr, _entropy) = unwrap_recovery_backup(&blob, &passphrase)
+        .map_err(|e| format!("backup verification FAILED: {e:?}"))?;
+    println!(
+        "[kestrel-cli] BACKUP VERIFIED OK | r_pub={} (recovery secret verified and zeroized)",
+        encode_hex(&verified_hdr.r_pub)
+    );
+    Ok(())
+}
+
+/// Execute a bonded management command that may require physical confirmation (`bond-add`,
+/// `bond-revoke`, `session-add`, `recovery-rotate`, `recovery-clear`, `wipe`).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn run_bonded_v2b_subcommand<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    sess: &mut CompanionSession,
+    subcmd: &str,
+    rest: &[String],
+    radios_path: &Path,
+    port_path: &str,
+    backup_out: Option<&Path>,
+    kdf_params: KsrbKdfParams,
+    non_interactive_test: bool,
+) -> Result<String, String> {
+    match subcmd {
+        "ble-id" => send_encrypted_cmd(reader, writer, sess, "ble_id"),
+        "bond-list" => send_encrypted_cmd(reader, writer, sess, "bond_list"),
+        "unpair" => {
+            let cmd = match rest.first() {
+                Some(slot) => format!("unpair {slot}"),
+                None => "unpair".to_string(),
+            };
+            send_encrypted_cmd(reader, writer, sess, &cmd)
+        }
+        "bond-add" => {
+            let pk_hex = rest
+                .first()
+                .ok_or_else(|| "usage: bond-add <64hex_s_pub> [label]".to_string())?;
+            let pk = decode_hex(pk_hex)?;
+            if pk.len() != 32 {
+                return Err("bond-add pubkey must be 64 hex chars (32 bytes)".to_string());
+            }
+            let cmd = if let Some(lbl) = rest.get(1) {
+                if !is_valid_slot_label(lbl.as_bytes()) {
+                    return Err(
+                        "invalid slot label (printable ASCII 0..=16 chars, no spaces)".to_string(),
+                    );
+                }
+                format!("bond_add {} {lbl}", encode_hex(&pk))
+            } else {
+                format!("bond_add {}", encode_hex(&pk))
+            };
+            let reply = send_encrypted_cmd(reader, writer, sess, &cmd)?;
+            if reply != "ok confirm_on_device" {
+                return Err(format!("bond_add rejected: {reply}"));
+            }
+            await_physical_action(reader, "ADD COMPANION SLOT", "BOND_ADD_OK")
+        }
+        "bond-revoke" => {
+            let slot_str = rest
+                .first()
+                .ok_or_else(|| "usage: bond-revoke <slot_id>".to_string())?;
+            let slot_id = slot_str
+                .parse::<u8>()
+                .map_err(|_| format!("invalid slot_id: {slot_str}"))?;
+            let cmd = format!("bond_revoke {slot_id}");
+            let reply = send_encrypted_cmd(reader, writer, sess, &cmd)?;
+            if reply == "ok confirm_on_device" {
+                await_physical_action(reader, "REVOKE COMPANION SLOT", "REVOKE_OK")
+            } else if reply.starts_with("ok ") {
+                Ok(reply)
+            } else {
+                Err(format!("bond_revoke rejected: {reply}"))
+            }
+        }
+        "session-add" => {
+            let pk_hex = rest
+                .first()
+                .ok_or_else(|| "usage: session-add <64hex_temp_s_pub>".to_string())?;
+            let pk = decode_hex(pk_hex)?;
+            if pk.len() != 32 {
+                return Err("session-add pubkey must be 64 hex chars (32 bytes)".to_string());
+            }
+            let cmd = format!("session_add {}", encode_hex(&pk));
+            let reply = send_encrypted_cmd(reader, writer, sess, &cmd)?;
+            if reply != "ok confirm_on_device" {
+                return Err(format!("session_add rejected: {reply}"));
+            }
+            await_physical_action(reader, "ALLOW TEMPORARY SESSION", "SESSION_ADD_OK")
+        }
+        "recovery-rotate" => {
+            let st_reply = send_encrypted_cmd(reader, writer, sess, "enroll_status")?;
+            let st = parse_enroll_status(&st_reply)?;
+            let next_epoch = st.anchor_epoch.saturating_add(1).max(1);
+            let (new_r_pub, pop_sig) = issue_recovery_anchor_interactive(
+                sess.handshake_hash(),
+                st.node_id,
+                st.key_fp,
+                next_epoch,
+                backup_out,
+                kdf_params,
+                non_interactive_test,
+            )?;
+            let cmd = format!(
+                "recovery_set 01 {} {}",
+                encode_hex(&new_r_pub),
+                encode_hex(&pop_sig)
+            );
+            let reply = send_encrypted_cmd(reader, writer, sess, &cmd)?;
+            if reply != "ok confirm_on_device" {
+                return Err(format!("recovery_set rejected: {reply}"));
+            }
+            await_physical_action(reader, "SET RECOVERY ANCHOR", "RECOVERY_OK")
+        }
+        "recovery-clear" => {
+            let reply = send_encrypted_cmd(reader, writer, sess, "recovery_clear")?;
+            if reply != "ok confirm_on_device" {
+                return Err(format!("recovery_clear rejected: {reply}"));
+            }
+            await_physical_action(reader, "CLEAR RECOVERY ANCHOR", "RECOVERY_CLEARED")
+        }
+        "wipe" => {
+            let reply = send_encrypted_cmd(reader, writer, sess, "wipe")?;
+            if reply != "ok confirm_on_device" {
+                return Err(format!("wipe rejected: {reply}"));
+            }
+            let ok_line = await_physical_action(reader, "FULL RADIO WIPE", "WIPE_OK")?;
+            let _ = remove_pinned_radio(radios_path, port_path);
+            Ok(ok_line)
+        }
+        other => Err(format!("unknown v2b subcommand: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::BufReader;
+    #[cfg(unix)]
+    use std::os::unix::net::UnixStream;
+
+    use kestrel_core::companion::CompanionHandshakeV2;
+    use kestrel_core::recovery::{verify_recovery_challenge, verify_recovery_pop};
+
+    #[test]
+    fn ksrk1_typeback_and_parsers_enforce_strict_checks() {
+        let ent = [0x42u8; 16];
+        let code_bytes = encode_ksrk1(&ent);
+        let code = core::str::from_utf8(&code_bytes).unwrap_or("");
+        let last9 = code.get(code.len().saturating_sub(9)..).unwrap_or("");
+        assert!(verify_ksrk1_typeback(code, last9));
+        assert!(verify_ksrk1_typeback(code, &last9.to_ascii_lowercase()));
+        assert!(verify_ksrk1_typeback(code, &last9.replace('-', "")));
+        assert!(!verify_ksrk1_typeback(code, "0000-0000"));
+        assert!(!verify_ksrk1_typeback(code, "ABCD"));
+
+        let nid = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+        let radio_priv = [0x42u8; 32];
+        let radio_pub = x25519_pub_from_priv(&radio_priv);
+        let mut key_fp = [0u8; 8];
+        key_fp.copy_from_slice(&radio_pub[..8]);
+        let (_, r_pub) = derive_recovery_keypair(&ent);
+
+        let chal_line = format!(
+            "RECOVER_CHAL {} {} {} 3 {}",
+            encode_hex(&[0xAAu8; 16]),
+            encode_hex(&nid),
+            encode_hex(&radio_pub),
+            encode_hex(&r_pub)
+        );
+        let chal = parse_recover_chal(&chal_line).ok();
+        assert!(chal.is_some());
+        let Some(chal) = chal else { return };
+        assert_eq!(chal.epoch, 3);
+        assert_eq!(chal.node_id, nid);
+
+        // Header match check catches every mismatch field BEFORE running Argon2id.
+        let good_hdr = KsrbHeader {
+            version: 1,
+            kdf_id: 1,
+            kdf: KsrbKdfParams::FLOOR,
+            salt: [0x11u8; 16],
+            aead_id: 1,
+            nonce: [0x22u8; 12],
+            anchor_type: 1,
+            anchor_epoch: 3,
+            node_id: nid,
+            key_fp,
+            r_pub,
+        };
+        assert!(verify_ksrb_header_matches_challenge(&good_hdr, &chal).is_ok());
+
+        let mut bad_nid = good_hdr;
+        bad_nid.node_id[0] ^= 0xFF;
+        assert!(verify_ksrb_header_matches_challenge(&bad_nid, &chal).is_err());
+
+        let mut bad_fingerprint = good_hdr;
+        bad_fingerprint.key_fp[0] ^= 0xFF;
+        assert!(verify_ksrb_header_matches_challenge(&bad_fingerprint, &chal).is_err());
+
+        let mut bad_epoch = good_hdr;
+        bad_epoch.anchor_epoch = 2;
+        assert!(verify_ksrb_header_matches_challenge(&bad_epoch, &chal).is_err());
+
+        let mut bad_anchor_pub = good_hdr;
+        bad_anchor_pub.r_pub[0] ^= 0xFF;
+        assert!(verify_ksrb_header_matches_challenge(&bad_anchor_pub, &chal).is_err());
+    }
+
+    #[cfg(unix)]
+    fn mock_server_accept_xx2(
+        rdr: &mut BufReader<UnixStream>,
+        wr: &mut UnixStream,
+        radio_priv: [u8; 32],
+        remote_bonded: bool,
+    ) -> Option<CompanionSession> {
+        let mut line = String::new();
+        if rdr.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let xx1_hex = line.trim().strip_prefix("@KS XX1V2 ")?;
+        let xx1 = decode_hex(xx1_hex).ok()?;
+        let mut hs =
+            CompanionHandshakeV2::new_responder(radio_priv, [0x77u8; 32], [0x88u8; 16]).ok()?;
+        hs.read_msg1(&xx1).ok()?;
+        let mut m2 = [0u8; 128];
+        let m2_len = hs.write_msg2(&mut m2).ok()?;
+        writeln!(wr, "@KS XX2V2 {}", encode_hex(m2.get(..m2_len)?)).ok()?;
+        wr.flush().ok()?;
+
+        line.clear();
+        if rdr.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let xx3_hex = line.trim().strip_prefix("@KS XX3V2 ")?;
+        let xx3 = decode_hex(xx3_hex).ok()?;
+        let (mut sess, reveal) = hs.read_msg3(&xx3).ok()?;
+        writeln!(
+            wr,
+            "@KS SASV2 {:06} {remote_bonded} {}",
+            sess.sas_code(),
+            encode_hex(&reveal)
+        )
+        .ok()?;
+        wr.flush().ok()?;
+        if !remote_bonded {
+            writeln!(wr, "@KS AUTH_OK").ok()?;
+            wr.flush().ok()?;
+        }
+        sess.set_authorized(true);
+        Some(sess)
+    }
+
+    #[cfg(unix)]
+    fn mock_server_recv_msg(
+        rdr: &mut BufReader<UnixStream>,
+        sess: &mut CompanionSession,
+    ) -> Option<String> {
+        let mut line = String::new();
+        if rdr.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let ct_hex = line.trim().strip_prefix("@KS MSG ")?;
+        let ct = decode_hex(ct_hex).ok()?;
+        let mut pt = [0u8; 512];
+        let n = sess.decrypt_message(&ct, &mut pt).ok()?;
+        String::from_utf8(pt.get(..n)?.to_vec()).ok()
+    }
+
+    #[cfg(unix)]
+    fn mock_server_send_msg(wr: &mut UnixStream, sess: &mut CompanionSession, reply: &str) {
+        let mut ct = [0u8; 512];
+        if let Ok(n) = sess.encrypt_message(reply.as_bytes(), &mut ct) {
+            if let Some(sl) = ct.get(..n) {
+                let _ = writeln!(wr, "@KS MSG {}", encode_hex(sl));
+                let _ = wr.flush();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn mock_v2b_enroll_fresh_and_ksrb_backup_round_trip() {
+        let dir = std::env::temp_dir().join(format!("kestrel_v2b_enroll_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let radios_p = dir.join("known_radios.txt");
+        let backup_p = dir.join("radio_backup.ksrb");
+        let _ = fs::remove_file(&radios_p);
+        let _ = fs::remove_file(&backup_p);
+
+        let radio_priv = [0x42u8; 32];
+        let radio_pub = x25519_pub_from_priv(&radio_priv);
+        let client_priv = [0x24u8; 32];
+        let nid = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let digest = [0x5Au8; 32];
+
+        let (client_sock, server_sock) = UnixStream::pair().ok().unwrap_or_else(|| unreachable!());
+        let _ = server_sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = client_sock.set_read_timeout(Some(Duration::from_secs(5)));
+
+        let server = std::thread::spawn(move || {
+            let Ok(mut wr) = server_sock.try_clone() else {
+                return false;
+            };
+            let mut rdr = BufReader::new(server_sock);
+            let Some(mut sess) = mock_server_accept_xx2(&mut rdr, &mut wr, radio_priv, false)
+            else {
+                return false;
+            };
+            let mut line = String::new();
+            if rdr.read_line(&mut line).is_err() || line.trim() != "@KS PINNED enroll" {
+                return false;
+            }
+            let _ = writeln!(wr, "@KS PIN_OK enrolling=1");
+            let _ = wr.flush();
+
+            if mock_server_recv_msg(&mut rdr, &mut sess).as_deref() != Some("enroll_status") {
+                return false;
+            }
+            let st_reply = format!(
+                "ok enrolled_before=0 fresh=1 factory_anchor=0 anchor_epoch=0 local_confirm=1 node_id={} key_fp={} role=client pins=0 gw_peers=0 rules=0 admins=0 ble_allow=0 ble_uplink=0 groups=0 bridge=0 ble_bridge=0 region=UNSET txpwr=10 trust_digest={}",
+                encode_hex(&nid),
+                encode_hex(&radio_pub[..8]),
+                encode_hex(&digest)
+            );
+            mock_server_send_msg(&mut wr, &mut sess, &st_reply);
+
+            let Some(commit_cmd) = mock_server_recv_msg(&mut rdr, &mut sess) else {
+                return false;
+            };
+            let parts: Vec<&str> = commit_cmd.split_whitespace().collect();
+            let [Some(&"enroll_commit"), Some(&"01"), Some(&rp_hex), Some(&pop_hex)] =
+                [parts.first(), parts.get(1), parts.get(2), parts.get(3)]
+            else {
+                return false;
+            };
+            if parts.len() != 4 {
+                return false;
+            }
+            let Ok(rp_vec) = decode_hex(rp_hex) else {
+                return false;
+            };
+            let Ok(pop_vec) = decode_hex(pop_hex) else {
+                return false;
+            };
+            let Ok(r_pub): Result<[u8; 32], _> = rp_vec.try_into() else {
+                return false;
+            };
+            let Ok(pop_sig): Result<[u8; 64], _> = pop_vec.try_into() else {
+                return false;
+            };
+            if verify_recovery_pop(&r_pub, sess.handshake_hash(), &pop_sig).is_err() {
+                return false;
+            }
+            mock_server_send_msg(&mut wr, &mut sess, "ok confirm_on_device");
+            let _ = writeln!(wr, "@KS ENROLL_OK bonded=true anchor=1 epoch=1");
+            let _ = wr.flush();
+            true
+        });
+
+        let Ok(mut c_wr) = client_sock.try_clone() else {
+            return;
+        };
+        let mut c_rdr = BufReader::new(client_sock);
+        let hs_res = connect_with_boot_retry(&mut c_rdr, &mut c_wr, client_priv, None, false, None);
+        assert!(hs_res.is_ok());
+        if let Ok((mut sess, false)) = hs_res {
+            let res = run_enroll_flow(
+                &mut c_rdr,
+                &mut c_wr,
+                &mut sess,
+                &radios_p,
+                "/dev/mock0",
+                false,
+                false,
+                Some(&backup_p),
+                KsrbKdfParams::FLOOR,
+                true,
+            );
+            assert!(res.is_ok(), "enroll failed: {res:?}");
+        }
+        drop(c_rdr);
+        drop(c_wr);
+        assert_eq!(server.join().ok(), Some(true));
+
+        // Verify .ksrb backup exists, parses cleanly, and NEVER contains plaintext "KSRK1".
+        let raw_backup = fs::read_to_string(&backup_p).unwrap_or_default();
+        assert!(raw_backup.contains("-----BEGIN KESTREL RECOVERY BACKUP-----"));
+        assert!(!raw_backup.contains("KSRK1"));
+        let blob = load_ksrb_blob(&backup_p).ok();
+        assert!(blob.is_some());
+        if let Some(b) = blob {
+            let hdr = parse_ksrb_header(&b).ok();
+            assert!(hdr.is_some());
+            if let Some(h) = hdr {
+                assert_eq!(h.node_id, nid);
+                assert_eq!(h.key_fp, radio_pub[..8]);
+                assert_eq!(h.anchor_epoch, 1);
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn mock_v2b_recover_via_ksrb_and_reject_wrong_radio_before_proof() {
+        let dir = std::env::temp_dir().join(format!("kestrel_v2b_recover_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let radios_p = dir.join("known_radios.txt");
+        let _ = fs::remove_file(&radios_p);
+
+        let radio_priv = [0x51u8; 32];
+        let radio_pub = x25519_pub_from_priv(&radio_priv);
+        let client_priv = [0x61u8; 32];
+        let client_pub = x25519_pub_from_priv(&client_priv);
+        let nid = [0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04];
+        let mut key_fp = [0u8; 8];
+        key_fp.copy_from_slice(&radio_pub[..8]);
+        let chal_bytes = [0x99u8; 16];
+        let rec_entropy = [0x37u8; 16];
+        let (_, r_pub) = derive_recovery_keypair(&rec_entropy);
+        let pass = "abandon ability able about above absent absorb";
+
+        let blob = wrap_recovery_backup(
+            &rec_entropy,
+            pass,
+            KsrbKdfParams::FLOOR,
+            [0x12u8; 16],
+            [0x34u8; 12],
+            2,
+            nid,
+            key_fp,
+        )
+        .ok();
+        assert!(blob.is_some());
+        let Some(blob) = blob else { return };
+
+        // Case 1: Wrong-radio backup (epoch=2 vs radio epoch=5) MUST fail BEFORE sending RECOVER_PROOF.
+        let (c1, s1) = UnixStream::pair().ok().unwrap_or_else(|| unreachable!());
+        let _ = s1.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = c1.set_read_timeout(Some(Duration::from_secs(5)));
+        let srv1 = std::thread::spawn(move || {
+            let Ok(mut wr) = s1.try_clone() else {
+                return false;
+            };
+            let mut rdr = BufReader::new(s1);
+            let mut line = String::new();
+            if rdr.read_line(&mut line).is_err() {
+                return false;
+            }
+            let _ = writeln!(
+                wr,
+                "@KS RECOVER_CHAL {} {} {} 5 {}",
+                encode_hex(&chal_bytes),
+                encode_hex(&nid),
+                encode_hex(&radio_pub),
+                encode_hex(&r_pub)
+            );
+            let _ = wr.flush();
+            // Client must abort without sending RECOVER_PROOF -> server reads EOF (0 bytes).
+            line.clear();
+            rdr.read_line(&mut line).unwrap_or(1) == 0
+        });
+        let Ok(mut c1_wr) = c1.try_clone() else {
+            return;
+        };
+        let mut c1_rdr = BufReader::new(c1);
+        let wrong_res = run_recover_flow(
+            &mut c1_rdr,
+            &mut c1_wr,
+            client_priv,
+            RecoverySecretInput::WrappedBackup {
+                blob,
+                passphrase: Zeroizing::new(pass.to_string()),
+            },
+            &radios_p,
+            "/dev/mock1",
+            None,
+            None,
+            false,
+            KsrbKdfParams::FLOOR,
+            true,
+        );
+        drop(c1_rdr);
+        drop(c1_wr);
+        assert!(matches!(wrong_res, Err(ref e) if e.contains("epoch #2")));
+        assert_eq!(srv1.join().ok(), Some(true));
+
+        // Case 2: Valid .ksrb backup -> full RECOVER_INIT -> RECOVER_PROOF -> RECOVER_OK -> re-bond + rotation!
+        let (c2, s2) = UnixStream::pair().ok().unwrap_or_else(|| unreachable!());
+        let _ = s2.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = c2.set_read_timeout(Some(Duration::from_secs(5)));
+        let srv2 = std::thread::spawn(move || {
+            let Ok(mut wr) = s2.try_clone() else {
+                return false;
+            };
+            let mut rdr = BufReader::new(s2);
+            let mut line = String::new();
+            if rdr.read_line(&mut line).is_err() {
+                return false;
+            }
+            if line.trim() != format!("@KS RECOVER_INIT {}", encode_hex(&client_pub)) {
+                return false;
+            }
+            let _ = writeln!(
+                wr,
+                "@KS RECOVER_CHAL {} {} {} 2 {}",
+                encode_hex(&chal_bytes),
+                encode_hex(&nid),
+                encode_hex(&radio_pub),
+                encode_hex(&r_pub)
+            );
+            let _ = wr.flush();
+
+            line.clear();
+            if rdr.read_line(&mut line).is_err() {
+                return false;
+            }
+            let Some(sig_hex) = line.trim().strip_prefix("@KS RECOVER_PROOF ") else {
+                return false;
+            };
+            let Ok(sig_vec) = decode_hex(sig_hex) else {
+                return false;
+            };
+            let Ok(sig): Result<[u8; 64], _> = sig_vec.try_into() else {
+                return false;
+            };
+            if verify_recovery_challenge(&r_pub, nid, &radio_pub, &chal_bytes, &client_pub, &sig)
+                .is_err()
+            {
+                return false;
+            }
+            let _ = writeln!(wr, "@KS RECOVER_READY");
+            let _ = writeln!(wr, "@KS RECOVER_OK");
+            let _ = wr.flush();
+
+            // Client immediately runs Noise_XX v2 re-bond + PINNED + recovery_set 01 rotation!
+            let Some(mut sess) = mock_server_accept_xx2(&mut rdr, &mut wr, radio_priv, false)
+            else {
+                return false;
+            };
+            line.clear();
+            if rdr.read_line(&mut line).is_err() || line.trim() != "@KS PINNED" {
+                return false;
+            }
+            let _ = writeln!(wr, "@KS PIN_OK slot=0");
+            let _ = wr.flush();
+
+            let Some(rot_cmd) = mock_server_recv_msg(&mut rdr, &mut sess) else {
+                return false;
+            };
+            let parts: Vec<&str> = rot_cmd.split_whitespace().collect();
+            let [Some(&"recovery_set"), Some(&"01"), Some(&rp_hex), Some(&pop_hex)] =
+                [parts.first(), parts.get(1), parts.get(2), parts.get(3)]
+            else {
+                return false;
+            };
+            if parts.len() != 4 {
+                return false;
+            }
+            let Ok(rp_v) = decode_hex(rp_hex) else {
+                return false;
+            };
+            let Ok(new_rp): Result<[u8; 32], _> = rp_v.try_into() else {
+                return false;
+            };
+            let Ok(pop_v) = decode_hex(pop_hex) else {
+                return false;
+            };
+            let Ok(pop_sig): Result<[u8; 64], _> = pop_v.try_into() else {
+                return false;
+            };
+            if verify_recovery_pop(&new_rp, sess.handshake_hash(), &pop_sig).is_err() {
+                return false;
+            }
+            mock_server_send_msg(&mut wr, &mut sess, "ok confirm_on_device");
+            let _ = writeln!(wr, "@KS RECOVERY_OK epoch=3");
+            let _ = wr.flush();
+            true
+        });
+
+        let Ok(mut c2_wr) = c2.try_clone() else {
+            return;
+        };
+        let mut c2_rdr = BufReader::new(c2);
+        let ok_res = run_recover_flow(
+            &mut c2_rdr,
+            &mut c2_wr,
+            client_priv,
+            RecoverySecretInput::WrappedBackup {
+                blob,
+                passphrase: Zeroizing::new(pass.to_string()),
+            },
+            &radios_p,
+            "/dev/mock1",
+            None,
+            None,
+            true,
+            KsrbKdfParams::FLOOR,
+            true,
+        );
+        drop(c2_rdr);
+        drop(c2_wr);
+        assert_eq!(ok_res.as_deref(), Ok("RECOVERY_OK epoch=3"));
+        assert_eq!(srv2.join().ok(), Some(true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn mock_v2b_d2_session_and_bonded_mgmt_and_wipe_unpin() {
+        let dir = std::env::temp_dir().join(format!("kestrel_v2b_mgmt_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let radios_p = dir.join("known_radios.txt");
+        let radio_priv = [0x71u8; 32];
+        let radio_pub = x25519_pub_from_priv(&radio_priv);
+        let client_priv = [0x81u8; 32];
+        let _ = save_pinned_radio(&radios_p, "/dev/mock2", &radio_pub);
+
+        let (c_sock, s_sock) = UnixStream::pair().ok().unwrap_or_else(|| unreachable!());
+        let _ = s_sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = c_sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let srv = std::thread::spawn(move || {
+            let Ok(mut wr) = s_sock.try_clone() else {
+                return false;
+            };
+            let mut rdr = BufReader::new(s_sock);
+            let Some(mut sess) = mock_server_accept_xx2(&mut rdr, &mut wr, radio_priv, true) else {
+                return false;
+            };
+            // 1. bond_list
+            if mock_server_recv_msg(&mut rdr, &mut sess).as_deref() != Some("bond_list") {
+                return false;
+            }
+            mock_server_send_msg(
+                &mut wr,
+                &mut sess,
+                "ok slots=1/4 0:1122334455667788:primary(self)",
+            );
+            // 2. bond_add
+            let cmd_add = mock_server_recv_msg(&mut rdr, &mut sess).unwrap_or_default();
+            if !cmd_add.starts_with("bond_add ") || !cmd_add.ends_with(" laptop") {
+                return false;
+            }
+            mock_server_send_msg(&mut wr, &mut sess, "ok confirm_on_device");
+            let _ = writeln!(wr, "@KS BOND_ADD_OK");
+            let _ = wr.flush();
+            // 3. session_add
+            let cmd_sess = mock_server_recv_msg(&mut rdr, &mut sess).unwrap_or_default();
+            if !cmd_sess.starts_with("session_add ") {
+                return false;
+            }
+            mock_server_send_msg(&mut wr, &mut sess, "ok confirm_on_device");
+            let _ = writeln!(wr, "@KS SESSION_ADD_OK");
+            let _ = wr.flush();
+            // 4. wipe
+            if mock_server_recv_msg(&mut rdr, &mut sess).as_deref() != Some("wipe") {
+                return false;
+            }
+            mock_server_send_msg(&mut wr, &mut sess, "ok confirm_on_device");
+            let _ = writeln!(wr, "@KS WIPE_OK");
+            let _ = wr.flush();
+            true
+        });
+
+        let Ok(mut c_wr) = c_sock.try_clone() else {
+            return;
+        };
+        let mut c_rdr = BufReader::new(c_sock);
+        let hs = connect_with_boot_retry(
+            &mut c_rdr,
+            &mut c_wr,
+            client_priv,
+            Some(radio_pub),
+            false,
+            None,
+        );
+        assert!(hs.is_ok());
+        if let Ok((mut sess, true)) = hs {
+            let bl = run_bonded_v2b_subcommand(
+                &mut c_rdr,
+                &mut c_wr,
+                &mut sess,
+                "bond-list",
+                &[],
+                &radios_p,
+                "/dev/mock2",
+                None,
+                KsrbKdfParams::FLOOR,
+                true,
+            );
+            assert!(matches!(bl, Ok(ref s) if s.contains("slots=1/4")));
+
+            let peer2 = encode_hex(&x25519_pub_from_priv(&[0x92u8; 32]));
+            let ba = run_bonded_v2b_subcommand(
+                &mut c_rdr,
+                &mut c_wr,
+                &mut sess,
+                "bond-add",
+                &[peer2.clone(), "laptop".to_string()],
+                &radios_p,
+                "/dev/mock2",
+                None,
+                KsrbKdfParams::FLOOR,
+                true,
+            );
+            assert_eq!(ba.as_deref(), Ok("BOND_ADD_OK"));
+
+            let sa = run_bonded_v2b_subcommand(
+                &mut c_rdr,
+                &mut c_wr,
+                &mut sess,
+                "session-add",
+                &[peer2],
+                &radios_p,
+                "/dev/mock2",
+                None,
+                KsrbKdfParams::FLOOR,
+                true,
+            );
+            assert_eq!(sa.as_deref(), Ok("SESSION_ADD_OK"));
+
+            let wp = run_bonded_v2b_subcommand(
+                &mut c_rdr,
+                &mut c_wr,
+                &mut sess,
+                "wipe",
+                &[],
+                &radios_p,
+                "/dev/mock2",
+                None,
+                KsrbKdfParams::FLOOR,
+                true,
+            );
+            assert_eq!(wp.as_deref(), Ok("WIPE_OK"));
+        }
+        drop(c_rdr);
+        drop(c_wr);
+        assert_eq!(srv.join().ok(), Some(true));
+        // Wipe removed `/dev/mock2` from `known_radios.txt`.
+        assert_eq!(
+            crate::lookup_pinned_radio(&radios_p, "/dev/mock2"),
+            Ok(None)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    fn mock_v2b_enroll_non_fresh_factory_and_d2_session_guards() {
+        let dir = std::env::temp_dir().join(format!("kestrel_v2b_guards_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let radios_p = dir.join("known_radios.txt");
+        let _ = fs::remove_file(&radios_p);
+
+        let radio_priv = [0x63u8; 32];
+        let radio_pub = x25519_pub_from_priv(&radio_priv);
+        let client_priv = [0x36u8; 32];
+        let nid = [0xAA, 0xBB, 0xCC, 0xDD, 0x01, 0x02, 0x03, 0x04];
+        let digest = [0xC3u8; 32];
+
+        // 1. D2 ephemeral session: `@KS PINNED session` -> `@KS PIN_OK persisted=false session=1`, zero pin written.
+        let (c_s, s_s) = UnixStream::pair().ok().unwrap_or_else(|| unreachable!());
+        let _ = s_s.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = c_s.set_read_timeout(Some(Duration::from_secs(5)));
+        let srv_s = std::thread::spawn(move || {
+            let Ok(mut wr) = s_s.try_clone() else {
+                return false;
+            };
+            let mut rdr = BufReader::new(s_s);
+            let Some(mut sess) = mock_server_accept_xx2(&mut rdr, &mut wr, radio_priv, false)
+            else {
+                return false;
+            };
+            let mut line = String::new();
+            if rdr.read_line(&mut line).is_err() || line.trim() != "@KS PINNED session" {
+                return false;
+            }
+            let _ = writeln!(wr, "@KS PIN_OK persisted=false session=1");
+            let _ = wr.flush();
+            if mock_server_recv_msg(&mut rdr, &mut sess).as_deref() != Some("status") {
+                return false;
+            }
+            mock_server_send_msg(&mut wr, &mut sess, "ok mode=ephemeral");
+            true
+        });
+        let Ok(mut c_wr) = c_s.try_clone() else {
+            return;
+        };
+        let mut c_rdr = BufReader::new(c_s);
+        let hs = connect_with_boot_retry(&mut c_rdr, &mut c_wr, client_priv, None, false, None);
+        assert!(hs.is_ok());
+        if let Ok((mut sess, false)) = hs {
+            assert!(await_physical_pairing(&mut c_rdr, &mut sess).is_ok());
+            assert!(send_pinned_session(&mut c_rdr, &mut c_wr).is_ok());
+            assert_eq!(
+                send_encrypted_cmd(&mut c_rdr, &mut c_wr, &mut sess, "status").as_deref(),
+                Ok("ok mode=ephemeral")
+            );
+        }
+        drop(c_rdr);
+        drop(c_wr);
+        assert_eq!(srv_s.join().ok(), Some(true));
+        assert!(
+            !radios_p.exists(),
+            "D2 session must never write known_radios.txt"
+        );
+
+        // 2. Non-fresh + factory_anchor=1:
+        //    (a) no_recovery=true -> fails closed (`factory_anchor_must_rotate`),
+        //    (b) accept_existing=false -> fails closed (`not_factory_fresh`),
+        //    (c) accept_existing=true -> echoes exact `accept_existing <64hex trust_digest>` and succeeds!
+        for (no_rec, accept_ex, expect_ok) in [
+            (true, true, false),
+            (false, false, false),
+            (false, true, true),
+        ] {
+            let (c_e, s_e) = UnixStream::pair().ok().unwrap_or_else(|| unreachable!());
+            let _ = s_e.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = c_e.set_read_timeout(Some(Duration::from_secs(5)));
+            let srv_e = std::thread::spawn(move || {
+                let Ok(mut wr) = s_e.try_clone() else {
+                    return false;
+                };
+                let mut rdr = BufReader::new(s_e);
+                let Some(mut sess) = mock_server_accept_xx2(&mut rdr, &mut wr, radio_priv, false)
+                else {
+                    return false;
+                };
+                let mut line = String::new();
+                if rdr.read_line(&mut line).is_err() || line.trim() != "@KS PINNED enroll" {
+                    return false;
+                }
+                let _ = writeln!(wr, "@KS PIN_OK enrolling=1");
+                let _ = wr.flush();
+                if mock_server_recv_msg(&mut rdr, &mut sess).as_deref() != Some("enroll_status") {
+                    return false;
+                }
+                let st_reply = format!(
+                    "ok enrolled_before=1 fresh=0 factory_anchor=1 anchor_epoch=0 local_confirm=1 node_id={} key_fp={} role=client pins=1 gw_peers=0 rules=0 admins=0 ble_allow=0 ble_uplink=0 groups=0 bridge=0 ble_bridge=0 region=US915 txpwr=10 trust_digest={}",
+                    encode_hex(&nid),
+                    encode_hex(&radio_pub[..8]),
+                    encode_hex(&digest)
+                );
+                mock_server_send_msg(&mut wr, &mut sess, &st_reply);
+                if !expect_ok {
+                    return mock_server_recv_msg(&mut rdr, &mut sess).is_none();
+                }
+                let Some(commit_cmd) = mock_server_recv_msg(&mut rdr, &mut sess) else {
+                    return false;
+                };
+                let want_tail = format!(" accept_existing {}", encode_hex(&digest));
+                if !commit_cmd.starts_with("enroll_commit 01 ") || !commit_cmd.ends_with(&want_tail)
+                {
+                    return false;
+                }
+                mock_server_send_msg(&mut wr, &mut sess, "ok confirm_on_device");
+                let _ = writeln!(wr, "@KS ENROLL_OK bonded=true anchor=1 epoch=1");
+                let _ = wr.flush();
+                true
+            });
+            let Ok(mut ce_wr) = c_e.try_clone() else {
+                return;
+            };
+            let mut ce_rdr = BufReader::new(c_e);
+            let hs_e =
+                connect_with_boot_retry(&mut ce_rdr, &mut ce_wr, client_priv, None, false, None);
+            assert!(hs_e.is_ok());
+            if let Ok((mut sess, false)) = hs_e {
+                let res = run_enroll_flow(
+                    &mut ce_rdr,
+                    &mut ce_wr,
+                    &mut sess,
+                    &radios_p,
+                    "/dev/mock3",
+                    no_rec,
+                    accept_ex,
+                    None,
+                    KsrbKdfParams::FLOOR,
+                    true,
+                );
+                assert_eq!(
+                    res.is_ok(),
+                    expect_ok,
+                    "case ({no_rec},{accept_ex}) => {res:?}"
+                );
+            }
+            drop(ce_rdr);
+            drop(ce_wr);
+            assert_eq!(srv_e.join().ok(), Some(true));
+        }
+
+        // 3. Paper KSRK1 recovery on factory-anchored radio (epoch=0) -> rejects wrong KSRK1 before proof,
+        //    and valid KSRK1 completes RECOVER -> mandatory rotation enroll_commit 01!
+        let rec_ent = [0x7Bu8; 16];
+        let (_, r_pub) = derive_recovery_keypair(&rec_ent);
+        let wrong_ent = [0x7Cu8; 16];
+        let chal_bytes = [0x55u8; 16];
+
+        let (c_w, s_w) = UnixStream::pair().ok().unwrap_or_else(|| unreachable!());
+        let _ = s_w.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = c_w.set_read_timeout(Some(Duration::from_secs(5)));
+        let srv_w = std::thread::spawn(move || {
+            let Ok(mut wr) = s_w.try_clone() else {
+                return false;
+            };
+            let mut rdr = BufReader::new(s_w);
+            let mut line = String::new();
+            if rdr.read_line(&mut line).is_err() {
+                return false;
+            }
+            let _ = writeln!(
+                wr,
+                "@KS RECOVER_CHAL {} {} {} 0 {}",
+                encode_hex(&chal_bytes),
+                encode_hex(&nid),
+                encode_hex(&radio_pub),
+                encode_hex(&r_pub)
+            );
+            let _ = wr.flush();
+            line.clear();
+            rdr.read_line(&mut line).unwrap_or(1) == 0
+        });
+        let Ok(mut cw_wr) = c_w.try_clone() else {
+            return;
+        };
+        let mut cw_rdr = BufReader::new(c_w);
+        let bad_paper = run_recover_flow(
+            &mut cw_rdr,
+            &mut cw_wr,
+            client_priv,
+            RecoverySecretInput::PaperEntropy(Zeroizing::new(wrong_ent)),
+            &radios_p,
+            "/dev/mock3",
+            None,
+            None,
+            false,
+            KsrbKdfParams::FLOOR,
+            true,
+        );
+        drop(cw_rdr);
+        drop(cw_wr);
+        assert!(matches!(bad_paper, Err(ref e) if e.contains("does not match")));
+        assert_eq!(srv_w.join().ok(), Some(true));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

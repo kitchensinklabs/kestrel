@@ -1,0 +1,41 @@
+{
+  "bip39_rng_hex": "0123456789abcdef1032547698badcfe",
+  "challenge_hex": "22222222222222222222222222222222",
+  "entropy_hex": "00112233445566778899aabbccddeeff",
+  "expected_bip39_passphrase": "abuse boss fly battle rubber wasp dolphin",
+  "expected_ksrk1": "KSRK1-QQGJ-YV6Y-24N8-0ZYE-42AU-EH0W-LUKG-ESGN",
+  "expected_pop_sig_hex": "79daadadf79203d6c97a0eeddaac5b6bdd509454684b9581efbed4d23d8a5103111c48a85f85da21e8227e8bb30794d6395a3121898b06f6b4a059f60c22f509",
+  "expected_qr_blake2s_hex": "b156fccf9239750d1aae1c43f225334ad73ac827e3d8f2e239692ac723bec84f",
+  "expected_qr_size": 29,
+  "expected_r_pub_hex": "d3918d598f8e59b45cbf774db39a31f4457b6df29f6d0d02d7626586c1cc08ec",
+  "expected_r_seed_hex": "ffaee8ae43f11704b4b2830604bc4a25f170000b1ae4477e9c1e99ff1fedc155",
+  "expected_recover_sig_hex": "264334564077c6b9bb162f0f1d6ad6c5270b82ccfe98d6cb2840e4f474b00374f3c3554373bfd4dcb56d4b17f30d5867fc1de3bf17a50ee386942d3d75798808",
+  "handshake_hash_hex": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+  "ksrb_ascii_case": {
+    "anchor_epoch": 1,
+    "expected_ksrb_armor": "-----BEGIN KESTREL RECOVERY BACKUP-----\nRadio-KEY: 1111111111111111\nNode-ID: 0102030405060708\nRecovery-Key: #1\nCreated: 2026-12-16T00:00:00Z\n\nS1NSQgEBAAABAAMAAAABRERERERERERERERERERERAFVVVVVVVVVVVVVVVUBAQAA\nAAECAwQFBgcIERERERERERHTkY1Zj45ZtFy_d02zmjH0RXtt8p9tDQLXYmWGwcwI\n7Dq5D2ksixKU66M0kprUksoF-dXTGmicbVg4K85xi3fE\n-----END KESTREL RECOVERY BACKUP-----\n",
+    "expected_ksrb_hex": "4b53524201010000010003000000014444444444444444444444444444444401555555555555555555555555010100000001020304050607081111111111111111d3918d598f8e59b45cbf774db39a31f4457b6df29f6d0d02d7626586c1cc08ec3ab90f692c8b1294eba334929ad492ca05f9d5d31a689c6d58382bce718b77c4",
+    "m_kib": 65536,
+    "nonce_hex": "555555555555555555555555",
+    "p": 1,
+    "passphrase": "abandon ability able about above absent absorb",
+    "salt_hex": "44444444444444444444444444444444",
+    "t": 3
+  },
+  "ksrb_unicode_nfkc_no_trim_case": {
+    "anchor_epoch": 7,
+    "expected_ksrb_hex": "4b53524201010000010003000000016666666666666666666666666666666601777777777777777777777777010700000001020304050607081111111111111111d3918d598f8e59b45cbf774db39a31f4457b6df29f6d0d02d7626586c1cc08ecf3e40dc88a1b3d35cd9f6fc0cbdfc17960cf921e84a4e61e993d4db9b081b9ed",
+    "m_kib": 65536,
+    "nonce_hex": "777777777777777777777777",
+    "p": 1,
+    "passphrase_nfd": " café １２３ ",
+    "passphrase_nfkc": " café 123 ",
+    "passphrase_trimmed": "café 123",
+    "salt_hex": "66666666666666666666666666666666",
+    "t": 3
+  },
+  "new_s_pub_hex": "3333333333333333333333333333333333333333333333333333333333333333",
+  "node_id_hex": "0102030405060708",
+  "radio_s_pub_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+  "suite": "11_recovery_and_ksrb"
+}

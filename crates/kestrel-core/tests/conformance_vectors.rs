@@ -1452,3 +1452,133 @@ fn sec_pr9_crypto_and_gateway_hardening() {
         assert_eq!(verify_beacon(&bframe), Err(CryptoError::InvalidSignature));
     }
 }
+
+#[test]
+fn vec_11_recovery_and_ksrb() {
+    use kestrel_core::recovery::{
+        decode_ksrk1, derive_recovery_keypair, encode_ksrk1, sign_recovery_challenge,
+        sign_recovery_pop, verify_recovery_challenge, verify_recovery_pop,
+    };
+
+    let data = load_vector("11_recovery_and_ksrb.json");
+    let entropy: [u8; 16] = hex_to_arr(data["entropy_hex"].as_str().unwrap());
+    let ksrk_bytes = encode_ksrk1(&entropy);
+    let ksrk_str = core::str::from_utf8(&ksrk_bytes).unwrap();
+    assert_eq!(ksrk_str, data["expected_ksrk1"].as_str().unwrap());
+    assert_eq!(decode_ksrk1(ksrk_str).unwrap(), entropy);
+
+    let (r_seed, r_pub) = derive_recovery_keypair(&entropy);
+    assert_eq!(
+        hex::encode(r_seed),
+        data["expected_r_seed_hex"].as_str().unwrap()
+    );
+    assert_eq!(
+        hex::encode(r_pub),
+        data["expected_r_pub_hex"].as_str().unwrap()
+    );
+
+    let hh: [u8; 32] = hex_to_arr(data["handshake_hash_hex"].as_str().unwrap());
+    let pop_sig = sign_recovery_pop(&r_seed, &hh);
+    assert_eq!(
+        hex::encode(pop_sig),
+        data["expected_pop_sig_hex"].as_str().unwrap()
+    );
+    assert!(verify_recovery_pop(&r_pub, &hh, &pop_sig).is_ok());
+
+    let node_id: [u8; 8] = hex_to_arr(data["node_id_hex"].as_str().unwrap());
+    let radio_s_pub: [u8; 32] = hex_to_arr(data["radio_s_pub_hex"].as_str().unwrap());
+    let challenge: [u8; 16] = hex_to_arr(data["challenge_hex"].as_str().unwrap());
+    let new_s_pub: [u8; 32] = hex_to_arr(data["new_s_pub_hex"].as_str().unwrap());
+    let rec_sig = sign_recovery_challenge(&r_seed, node_id, &radio_s_pub, &challenge, &new_s_pub);
+    assert_eq!(
+        hex::encode(rec_sig),
+        data["expected_recover_sig_hex"].as_str().unwrap()
+    );
+    assert!(verify_recovery_challenge(
+        &r_pub,
+        node_id,
+        &radio_s_pub,
+        &challenge,
+        &new_s_pub,
+        &rec_sig
+    )
+    .is_ok());
+
+    #[cfg(feature = "recovery-backup")]
+    {
+        use kestrel_core::crypto::blake2s_256;
+        use kestrel_core::recovery_backup::{
+            decode_ksrb_armor, encode_ksrb_armor, generate_bip39_passphrase, ksrk1_qr_modules,
+            unwrap_recovery_backup, wrap_recovery_backup, KsrbError, KsrbKdfParams,
+        };
+
+        let bip_rng: [u8; 16] = hex_to_arr(data["bip39_rng_hex"].as_str().unwrap());
+        let pass7 = generate_bip39_passphrase(&bip_rng).unwrap();
+        assert_eq!(
+            pass7.as_str(),
+            data["expected_bip39_passphrase"].as_str().unwrap()
+        );
+
+        let (qr_size, qr_mods) = ksrk1_qr_modules(ksrk_str).unwrap();
+        assert_eq!(qr_size as u64, data["expected_qr_size"].as_u64().unwrap());
+        let mod_bytes: Vec<u8> = qr_mods.iter().map(|&b| u8::from(b)).collect();
+        assert_eq!(
+            hex::encode(blake2s_256(&mod_bytes)),
+            data["expected_qr_blake2s_hex"].as_str().unwrap()
+        );
+
+        let key_fp: [u8; 8] = radio_s_pub[..8].try_into().unwrap();
+        // Case 1: ASCII BIP-39 passphrase `.ksrb` binary + ASCII armor KAT.
+        let c1 = &data["ksrb_ascii_case"];
+        let salt1: [u8; 16] = hex_to_arr(c1["salt_hex"].as_str().unwrap());
+        let nonce1: [u8; 12] = hex_to_arr(c1["nonce_hex"].as_str().unwrap());
+        let kdf1 = KsrbKdfParams {
+            m_kib: c1["m_kib"].as_u64().unwrap() as u32,
+            t: c1["t"].as_u64().unwrap() as u32,
+            p: c1["p"].as_u64().unwrap() as u8,
+        };
+        let ep1 = c1["anchor_epoch"].as_u64().unwrap() as u32;
+        let pass1 = c1["passphrase"].as_str().unwrap();
+        let blob1 =
+            wrap_recovery_backup(&entropy, pass1, kdf1, salt1, nonce1, ep1, node_id, key_fp)
+                .unwrap();
+        assert_eq!(
+            hex::encode(blob1),
+            c1["expected_ksrb_hex"].as_str().unwrap()
+        );
+        let armor1 = encode_ksrb_armor(&blob1, Some("2026-12-16T00:00:00Z")).unwrap();
+        assert_eq!(armor1, c1["expected_ksrb_armor"].as_str().unwrap());
+        assert_eq!(decode_ksrb_armor(&armor1).unwrap(), blob1);
+        let (hdr1, pt1) = unwrap_recovery_backup(&blob1, pass1).unwrap();
+        assert_eq!(*pt1, entropy);
+        assert_eq!(hdr1.r_pub, r_pub);
+
+        // Case 2: Non-ASCII NFKC no-trim passphrase KAT.
+        let c2 = &data["ksrb_unicode_nfkc_no_trim_case"];
+        let salt2: [u8; 16] = hex_to_arr(c2["salt_hex"].as_str().unwrap());
+        let nonce2: [u8; 12] = hex_to_arr(c2["nonce_hex"].as_str().unwrap());
+        let kdf2 = KsrbKdfParams {
+            m_kib: c2["m_kib"].as_u64().unwrap() as u32,
+            t: c2["t"].as_u64().unwrap() as u32,
+            p: c2["p"].as_u64().unwrap() as u8,
+        };
+        let ep2 = c2["anchor_epoch"].as_u64().unwrap() as u32;
+        let pass_nfd = c2["passphrase_nfd"].as_str().unwrap();
+        let pass_nfkc = c2["passphrase_nfkc"].as_str().unwrap();
+        let pass_trimmed = c2["passphrase_trimmed"].as_str().unwrap();
+        let blob2 = wrap_recovery_backup(
+            &entropy, pass_nfd, kdf2, salt2, nonce2, ep2, node_id, key_fp,
+        )
+        .unwrap();
+        assert_eq!(
+            hex::encode(blob2),
+            c2["expected_ksrb_hex"].as_str().unwrap()
+        );
+        let (_hdr2, pt2) = unwrap_recovery_backup(&blob2, pass_nfkc).unwrap();
+        assert_eq!(*pt2, entropy);
+        assert_eq!(
+            unwrap_recovery_backup(&blob2, pass_trimmed),
+            Err(KsrbError::AuthFailed)
+        );
+    }
+}

@@ -23,11 +23,14 @@ use kestrel_core::ota::{
     encode_ota_manifest, sign_ota_manifest, verify_ota_image, verify_ota_manifest, OtaManifest,
     MAX_OTA_MANIFEST_LEN,
 };
+use kestrel_core::recovery_backup::KsrbKdfParams;
 use kestrel_core::wire::LORA_MAX_FRAME_LEN;
 use kestrel_hal::CryptoRng;
 use kestrel_hal_std::OsCryptoRng;
 use kestrel_node::bridge::{BridgeError, OpaqueBridge, DEFAULT_BRIDGE_MAX_HOPS};
 use zeroize::{Zeroize, Zeroizing};
+
+mod v2b;
 
 /// Encode bytes as lowercase hex string.
 fn encode_hex(bytes: &[u8]) -> String {
@@ -537,7 +540,8 @@ fn print_usage() {
          Usage:\n  \
            kestrel-cli web [--host 127.0.0.1] [--port 8765]\n  \
            kestrel-cli ports\n  \
-           kestrel-cli --port <serial_dev> [--key <path>] [--yes] <pair | status | chat | cmd <args...> | ble-bridge [on|off|status] | ble-bridge-allow [list|add <16hex>|del <16hex>|clear] | ble-uplink [on <16hex>|off|status] | mesh [auto|<8hex>|status] | ota-check <pub_hex_64> <board_id> <min_sec_ver> <manifest>>\n  \
+           kestrel-cli --port <serial_dev> [--key <path>] [--yes] [--trust-bonded] [--expect-radio <16hex>] <enroll [--no-recovery] [--accept-existing] [--backup-out <path.ksrb>] | recover [--backup <path.ksrb>] [--no-rotate] [--backup-out <path.ksrb>] | session <status|chat|cmd <args...>> | pair | status | chat | cmd <args...> | ble-id | bond-list | bond-add <64hex> [label] | bond-revoke <slot_id> | session-add <64hex> | recovery-rotate [--backup-out <path.ksrb>] | recovery-clear | wipe | unpair [slot_id] | ble-bridge [on|off|status] | ble-bridge-allow [list|add <16hex>|del <16hex>|clear] | ble-uplink [on <16hex>|off|status] | mesh [auto|<8hex>|status] | ota-check <pub_hex_64> <board_id> <min_sec_ver> <manifest>>\n  \
+           kestrel-cli recovery-verify-backup <path.ksrb>\n  \
            kestrel-cli bridge <port_a> <port_b> [duration_secs]\n  \
            kestrel-cli monitor [--duration <secs>] <port1> [port2 ...]\n  \
            kestrel-cli ota-keygen <seed_out_path>\n  \
@@ -1134,7 +1138,13 @@ fn send_pinned_commit<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> R
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         match read_ks_line(reader) {
-            Ok(resp) if resp == "PIN_OK" || resp == "PIN_OK persisted=true" => return Ok(()),
+            Ok(resp)
+                if resp == "PIN_OK"
+                    || resp == "PIN_OK persisted=true"
+                    || resp.starts_with("PIN_OK slot=") =>
+            {
+                return Ok(())
+            }
             Ok(resp) if resp.starts_with("PIN_OK ") => {
                 return Err(format!(
                     "device did not persist pairing bond to flash ({resp}); bond will be lost on reboot"
@@ -1387,6 +1397,7 @@ fn run() -> Result<(), String> {
             "monitor" => return run_monitor(tail),
             "web" => return run_web_server(tail),
             "ota-keygen" | "ota-sign" | "ota-verify" => return run_ota_subcommand(first, tail),
+            "recovery-verify-backup" => return v2b::run_verify_backup_offline(tail),
             _ => {}
         }
     }
@@ -1399,14 +1410,77 @@ fn run() -> Result<(), String> {
         print_usage();
         return Err("missing command".to_string());
     };
+    let sub_args = args.get(idx + 1..).unwrap_or(&[]);
+
+    // Parse optional subcommand flags (`--no-recovery`, `--accept-existing`, `--backup <p>`, `--backup-out <p>`, `--no-rotate`).
+    let mut no_recovery = false;
+    let mut accept_existing = false;
+    let mut no_rotate = false;
+    let mut backup_in: Option<PathBuf> = None;
+    let mut backup_out: Option<PathBuf> = None;
+    let mut pos_args: Vec<String> = Vec::new();
+    let mut si = 0usize;
+    while let Some(a) = sub_args.get(si) {
+        match a.as_str() {
+            "--no-recovery" if subcmd == "enroll" => {
+                no_recovery = true;
+                si += 1;
+            }
+            "--accept-existing" if subcmd == "enroll" => {
+                accept_existing = true;
+                si += 1;
+            }
+            "--no-rotate" if subcmd == "recover" => {
+                no_rotate = true;
+                si += 1;
+            }
+            "--backup" if subcmd == "recover" => {
+                let p = sub_args
+                    .get(si + 1)
+                    .ok_or_else(|| "missing path for --backup".to_string())?;
+                backup_in = Some(PathBuf::from(p));
+                si += 2;
+            }
+            "--backup-out" if matches!(subcmd, "enroll" | "recover" | "recovery-rotate") => {
+                let p = sub_args
+                    .get(si + 1)
+                    .ok_or_else(|| "missing path for --backup-out".to_string())?;
+                backup_out = Some(PathBuf::from(p));
+                si += 2;
+            }
+            _ => {
+                pos_args.push(a.clone());
+                si += 1;
+            }
+        }
+    }
+
+    // Collect recovery secret BEFORE opening serial / sending `@KS RECOVER_INIT`
+    // so `@KS RECOVER_PROOF` always beats `T_RECOVER_CHAL = 15 s`.
+    let precollected_recovery = if subcmd == "recover" {
+        Some(v2b::collect_recovery_secret_interactive(
+            backup_in.as_deref(),
+        )?)
+    } else {
+        None
+    };
 
     let resolved_key_path = match key_path {
         Some(p) => p,
         None => default_key_path()?,
     };
-    let client_key = load_or_create_client_key(&resolved_key_path)?;
+    let client_key = if subcmd == "session" {
+        // `D2` per-session ephemeral RAM-only static key (never written to disk).
+        v2b::fill_nonzero_os_rng::<32>()?
+    } else {
+        load_or_create_client_key(&resolved_key_path)?
+    };
     let radios_path = known_radios_path(&resolved_key_path);
-    let pinned_radio_pub = lookup_pinned_radio(&radios_path, &port_path)?;
+    let pinned_radio_pub = if matches!(subcmd, "session" | "recover") {
+        None
+    } else {
+        lookup_pinned_radio(&radios_path, &port_path)?
+    };
     let port_file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1424,6 +1498,24 @@ fn run() -> Result<(), String> {
         .and_then(|()| write_file.flush())
         .ok();
 
+    if let Some(secret_input) = precollected_recovery {
+        let ok = v2b::run_recover_flow(
+            &mut reader,
+            &mut write_file,
+            *client_key,
+            secret_input,
+            &radios_path,
+            &port_path,
+            expect_radio.as_deref(),
+            backup_out.as_deref(),
+            !no_rotate,
+            KsrbKdfParams::NATIVE_DEFAULT,
+            false,
+        )?;
+        println!("[kestrel-cli] Recovery flow finished: {ok}");
+        return Ok(());
+    }
+
     let (mut sess, was_bonded) = connect_with_boot_retry(
         &mut reader,
         &mut write_file,
@@ -1439,6 +1531,49 @@ fn run() -> Result<(), String> {
         encode_hex(sess.remote_static_pub().get(..8).unwrap_or(&[]))
     );
 
+    if subcmd == "enroll" {
+        if was_bonded {
+            return Err(
+                "radio already trusts this client key; use `recovery-rotate` or `bond-list` instead of `enroll`"
+                    .to_string(),
+            );
+        }
+        v2b::run_enroll_flow(
+            &mut reader,
+            &mut write_file,
+            &mut sess,
+            &radios_path,
+            &port_path,
+            no_recovery,
+            accept_existing,
+            backup_out.as_deref(),
+            KsrbKdfParams::NATIVE_DEFAULT,
+            false,
+        )?;
+        return Ok(());
+    }
+
+    if subcmd == "session" {
+        await_physical_pairing(&mut reader, &mut sess)?;
+        v2b::send_pinned_session(&mut reader, &mut write_file)?;
+        println!("[kestrel-cli] Ephemeral D2 session UP (use-only, RAM-only, not persisted)");
+        let inner = pos_args.first().map_or("status", String::as_str);
+        if inner == "chat" {
+            return run_interactive_chat(&mut reader, &mut write_file, &mut sess);
+        }
+        let remote_cmd = if inner == "cmd" {
+            pos_args.get(1..).map(|s| s.join(" ")).unwrap_or_default()
+        } else {
+            inner.to_string()
+        };
+        if remote_cmd.is_empty() {
+            return Err("empty session command".to_string());
+        }
+        let reply = send_encrypted_cmd(&mut reader, &mut write_file, &mut sess, &remote_cmd)?;
+        println!("[kestrel-cli] (D2 ephemeral reply) {reply}");
+        return Ok(());
+    }
+
     if !sess.is_authorized() {
         await_physical_pairing(&mut reader, &mut sess)?;
         save_pinned_radio(&radios_path, &port_path, sess.remote_static_pub())?;
@@ -1449,6 +1584,34 @@ fn run() -> Result<(), String> {
             "[kestrel-cli] Pinned already-bonded radio static key: {}",
             encode_hex(sess.remote_static_pub())
         );
+    }
+
+    if matches!(
+        subcmd,
+        "ble-id"
+            | "bond-list"
+            | "bond-add"
+            | "bond-revoke"
+            | "session-add"
+            | "recovery-rotate"
+            | "recovery-clear"
+            | "wipe"
+            | "unpair"
+    ) {
+        let reply = v2b::run_bonded_v2b_subcommand(
+            &mut reader,
+            &mut write_file,
+            &mut sess,
+            subcmd,
+            &pos_args,
+            &radios_path,
+            &port_path,
+            backup_out.as_deref(),
+            KsrbKdfParams::NATIVE_DEFAULT,
+            false,
+        )?;
+        println!("[kestrel-cli] (Noise_XX encrypted reply) {reply}");
+        return Ok(());
     }
 
     if subcmd == "chat" {
@@ -1858,6 +2021,8 @@ mod tests {
 
         let (client_sock, server_sock) =
             UnixStream::pair().map_err(|e| format!("unix pair: {e}"))?;
+        let _ = server_sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = client_sock.set_read_timeout(Some(Duration::from_secs(5)));
         let server_handle = std::thread::spawn(move || {
             let Ok(mut wr) = server_sock.try_clone() else {
                 return;
@@ -1936,6 +2101,10 @@ mod tests {
             trust_bonded,
             expect_prefix,
         );
+        // Drop client ends BEFORE joining the mock server so any early client error
+        // (e.g. OS CSPRNG fault before sending XX1V2) delivers immediate EOF instead of hanging.
+        drop(client_rdr);
+        drop(client_write_sock);
         let _ = server_handle.join();
         res
     }

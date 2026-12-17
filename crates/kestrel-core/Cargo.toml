@@ -14,13 +14,20 @@ workspace = true
 [features]
 default = []
 std = []
+# Host-only feature (NEVER enabled in embedded firmware builds):
+# `.ksrb` passphrase-wrapped recovery backups (Argon2id + HKDF-BLAKE2s + ChaCha20-Poly1305 + NFKC),
+# BIP-39 English 7-word passphrase generator, and Version-3 ECC-M QR encoder for `KSRK1` paper codes.
+recovery-backup = ["dep:argon2", "dep:qrcodegen", "dep:unicode-normalization", "zeroize/alloc"]
 
 [dependencies]
+argon2 = { version = "0.5", default-features = false, features = ["alloc"], optional = true }
 blake2 = { version = "0.10", default-features = false }
 chacha20poly1305 = { version = "0.10", default-features = false }
 ed25519-dalek = { version = "2", default-features = false, features = ["fast", "zeroize"] }
 hmac = { version = "0.12", default-features = false }
+qrcodegen = { version = "1.8", optional = true }
 subtle = { version = "2", default-features = false }
+unicode-normalization = { version = "0.1", default-features = false, optional = true }
 x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1.8", default-features = false, features = ["derive"] }
 

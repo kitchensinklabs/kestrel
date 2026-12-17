@@ -12,10 +12,12 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-kestrel-core = { version = "0.1.0", path = "../kestrel-core" }
+kestrel-core = { version = "0.1.0", path = "../kestrel-core", features = ["recovery-backup"] }
 kestrel-hal = { version = "0.1.0", path = "../kestrel-hal" }
 kestrel-hal-std = { version = "0.1.0", path = "../kestrel-hal-std" }
 kestrel-node = { version = "0.1.0", path = "../kestrel-node" }
+subtle = { version = "2", default-features = false }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = "1.8"
 
 [target.'cfg(unix)'.dependencies]

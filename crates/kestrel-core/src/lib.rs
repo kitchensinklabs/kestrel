@@ -8,6 +8,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "recovery-backup")]
+extern crate alloc;
+
 pub mod cbor;
 pub mod companion;
 pub mod crypto;
@@ -17,6 +20,8 @@ pub mod noise;
 pub mod ota;
 pub mod piconet;
 pub mod recovery;
+#[cfg(feature = "recovery-backup")]
+pub mod recovery_backup;
 pub mod replay;
 pub mod routing;
 pub mod storage;
