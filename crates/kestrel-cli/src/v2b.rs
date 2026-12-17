@@ -2765,6 +2765,97 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn pr2bii_d04_preunwrap_mismatched_header_aborts_before_recover_proof() {
+        // Kills D04: PreUnwrappedBackup whose header does NOT match RECOVER_CHAL
+        // (wrong node_id) MUST abort BEFORE sending RECOVER_PROOF.
+        let dir =
+            std::env::temp_dir().join(format!("kestrel_v2b_d04_preunwrap_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let ksrb_p = dir.join("backup.ksrb");
+        let radios_p = dir.join("known_radios.txt");
+
+        let radio_priv = [0x59u8; 32];
+        let radio_pub = x25519_pub_from_priv(&radio_priv);
+        let client_priv = [0x69u8; 32];
+        let nid = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
+        let wrong_nid = [0x99u8; 8];
+        let chal_bytes = [0x78u8; 16];
+        let rec_ent = [0x4Au8; 16];
+        let (_, r_pub) = derive_recovery_keypair(&rec_ent);
+
+        let key_fp: [u8; 8] = radio_pub[..8].try_into().unwrap_or([0u8; 8]);
+        let blob = wrap_recovery_backup(
+            &rec_ent,
+            "abandon ability able about above absent absorb",
+            KsrbKdfParams::FLOOR,
+            [0x33u8; 16],
+            [0x34u8; 12],
+            3,
+            nid,
+            key_fp,
+        )
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+        let armored = encode_ksrb_armor(&blob, None)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        assert!(fs::write(&ksrb_p, &armored).is_ok());
+
+        let pre_bad =
+            preunwrap_ksrb_backup(&ksrb_p, "abandon ability able about above absent absorb")
+                .ok()
+                .unwrap_or_else(|| unreachable!());
+        let (cli_sock, srv_sock) = UnixStream::pair().ok().unwrap_or_else(|| unreachable!());
+        let _ = srv_sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = cli_sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let srv_bad = std::thread::spawn(move || {
+            let Ok(mut wr) = srv_sock.try_clone() else {
+                return false;
+            };
+            let mut rdr = BufReader::new(srv_sock);
+            let mut line = String::new();
+            if rdr.read_line(&mut line).is_err() || !line.starts_with("@KS RECOVER_INIT ") {
+                return false;
+            }
+            let _ = writeln!(
+                wr,
+                "@KS RECOVER_CHAL {} {} {} 3 {}",
+                encode_hex(&chal_bytes),
+                encode_hex(&wrong_nid),
+                encode_hex(&radio_pub),
+                encode_hex(&r_pub)
+            );
+            let _ = wr.flush();
+            line.clear();
+            // Client must abort without sending RECOVER_PROOF.
+            rdr.read_line(&mut line).unwrap_or(1) == 0
+        });
+        let Ok(mut cli_wr) = cli_sock.try_clone() else {
+            return;
+        };
+        let mut cli_rdr = BufReader::new(cli_sock);
+        let res_bad = run_recover_flow(
+            &mut cli_rdr,
+            &mut cli_wr,
+            client_priv,
+            pre_bad,
+            &radios_p,
+            "/dev/mock_k3_bad",
+            None,
+            None,
+            false,
+            KsrbKdfParams::FLOOR,
+            true,
+        );
+        drop(cli_rdr);
+        drop(cli_wr);
+        assert!(matches!(res_bad, Err(ref e) if e.contains("does not match")));
+        assert_eq!(srv_bad.join().ok(), Some(true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn pr2bii_sf4_read_ks_expected_line_skips_unrelated_async_events() {
         let mut cursor =

@@ -66,6 +66,14 @@ def get_at(obj, path):
     return cur
 
 
+# Fields verified strictly by the Rust conformance test suite because Python CI intentionally
+# runs with stdlib + `cryptography` only (no Python QR library):
+# - `expected_qr_blake2s_hex` is verified in `crates/kestrel-core/tests/conformance_vectors.rs::vec_11_recovery_and_ksrb`.
+RUST_ONLY_EXPECTED_PATHS = {
+    ("11_recovery_and_ksrb.json", ("expected_qr_blake2s_hex",)),
+}
+
+
 def main() -> None:
     src_dir = ROOT / "tests" / "vectors"
     tested = 0
@@ -76,6 +84,8 @@ def main() -> None:
             original = json.loads(vf.read_text(encoding="utf-8"))
             paths = collect_expected_paths(original)
             for p in paths:
+                if (vf.name, p) in RUST_ONLY_EXPECTED_PATHS:
+                    continue
                 mutated = copy.deepcopy(original)
                 old_val = get_at(mutated, p)
                 new_val = mutate_value(old_val)

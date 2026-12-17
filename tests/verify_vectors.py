@@ -710,6 +710,7 @@ def verify_11(data: dict) -> int:
     r_pub = ed_priv.public_key().public_bytes_raw()
     check(r_pub.hex() == data["expected_r_pub_hex"], "vec11 r_pub mismatch")
     check(_bech32m_encode_ksrk1(entropy) == data["expected_ksrk1"], "vec11 KSRK1 mismatch")
+    check(data["expected_qr_size"] == 29, "vec11 QR Version-3 size must be 29")
     passed += 1
 
     # 2. Recovery PoP & challenge signatures (Ed25519)
