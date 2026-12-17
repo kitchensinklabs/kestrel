@@ -343,7 +343,23 @@ pub fn hit_test_touch(
     ui_page: u8,
     kb_open: bool,
     kb_layer: u8,
+    modal_active: bool,
 ) -> Option<TouchAction> {
+    // R-2 / A4 / H1: While ANY focus modal covers the screen, ONLY the modal's bottom `REJ` and
+    // `PAIR+`/`OK+` buttons are live (regardless of underlying `ui_page` or keyboard state). Every
+    // hidden dashboard zone (BLE pill, 5-tab bar, page cards, theme, brightness, keyboard) is dead.
+    if modal_active {
+        return match kestrel_bench_app::ui_modal::p4_modal_touch_zone(x, y) {
+            Some(kestrel_bench_app::ui_modal::P4ModalTouchZone::Reject) => {
+                Some(TouchAction::Beacon)
+            }
+            Some(kestrel_bench_app::ui_modal::P4ModalTouchZone::Confirm) => {
+                Some(TouchAction::ActionButton)
+            }
+            None => None,
+        };
+    }
+
     // Top Header Bar BLE status pill (`x = 416..548, y = 28..104`)
     if (416..=548).contains(&x) && (28..=104).contains(&y) {
         return Some(TouchAction::BlePill);
@@ -2071,8 +2087,12 @@ impl DisplaySink for Rm69a10Display<'_> {
                 }
 
                 draw_card(fb, 24, 794, WIDTH - 48, 280, p.green, &p);
-                let hl = core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[]))
-                    .unwrap_or("");
+                let hl = if s.tentative_pin {
+                    "PINNING..."
+                } else {
+                    core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[]))
+                        .unwrap_or("")
+                };
                 draw_text(fb, 44, 818, 4, hl, p.green, p.card);
 
                 let msg = core::str::from_utf8(s.last_msg.get(..s.last_msg_len).unwrap_or(&[]))

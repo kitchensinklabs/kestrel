@@ -14229,8 +14229,18 @@ fn ui_modal_a1_a2_end_to_end_receive_isolation_and_tail_kills_m1_m2() {
     sh_a.input.borrow_mut().extend(b"@KS PINNED enroll\n");
     sh_a.now.set(sh_a.now.get() + 10);
     app_a.poll();
+    let est_a = send_enc_a(&mut app_a, &sh_a, &mut sess_a, "enroll_status");
+    let commit_a = if est_a.contains("fresh=1") {
+        String::from("enroll_commit 00")
+    } else {
+        let dig = est_a
+            .split_ascii_whitespace()
+            .find_map(|tok| tok.strip_prefix("trust_digest="))
+            .expect("enroll_status trust_digest");
+        format!("enroll_commit 00 accept_existing {dig}")
+    };
     assert_eq!(
-        send_enc_a(&mut app_a, &sh_a, &mut sess_a, "enroll_commit 00"),
+        send_enc_a(&mut app_a, &sh_a, &mut sess_a, &commit_a),
         "ok confirm_on_device"
     );
     let cseq_init = app_a.pending_confirm_armed_on_press();
@@ -14602,8 +14612,38 @@ fn ui_modal_a1_b4f1_tentative_pin_clears_on_pin_ok_and_rollback_kills_m10() {
     sh.now.set(sh.now.get() + 10);
     app.poll();
     let mut ct = [0u8; 512];
+    let n_es = owner_sess
+        .encrypt_message(b"enroll_status", &mut ct)
+        .unwrap();
+    sh.out.borrow_mut().clear();
+    sh.input
+        .borrow_mut()
+        .extend(format!("@KS MSG {}\n", hex(&ct[..n_es])).bytes());
+    sh.now.set(sh.now.get() + 10);
+    app.poll();
+    let es_hex = sh
+        .out
+        .borrow()
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("@KS MSG "))
+        .expect("enroll_status reply")
+        .to_string();
+    let mut pt_es = [0u8; 640];
+    let pt_es_n = owner_sess
+        .decrypt_message(&unhex(&es_hex), &mut pt_es)
+        .unwrap();
+    let es_str = String::from_utf8(pt_es[..pt_es_n].to_vec()).unwrap();
+    let commit_cmd = if es_str.contains("fresh=1") {
+        String::from("enroll_commit 00")
+    } else {
+        let dig = es_str
+            .split_ascii_whitespace()
+            .find_map(|tok| tok.strip_prefix("trust_digest="))
+            .expect("enroll_status trust_digest");
+        format!("enroll_commit 00 accept_existing {dig}")
+    };
     let n = owner_sess
-        .encrypt_message(b"enroll_commit 00", &mut ct)
+        .encrypt_message(commit_cmd.as_bytes(), &mut ct)
         .unwrap();
     sh.input
         .borrow_mut()
@@ -14737,7 +14777,35 @@ fn ui_modal_a7_end_to_end_drawn_sequence_confirm_gate_kills_m5_m9() {
     app.poll();
 
     let mut ct = [0u8; 512];
-    let n = sess.encrypt_message(b"enroll_commit 00", &mut ct).unwrap();
+    let n_es = sess.encrypt_message(b"enroll_status", &mut ct).unwrap();
+    sh.out.borrow_mut().clear();
+    sh.input
+        .borrow_mut()
+        .extend(format!("@KS MSG {}\n", hex(&ct[..n_es])).bytes());
+    sh.now.set(35);
+    app.poll();
+    let es_hex = sh
+        .out
+        .borrow()
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("@KS MSG "))
+        .expect("enroll_status reply")
+        .to_string();
+    let mut pt_es = [0u8; 640];
+    let pt_es_n = sess.decrypt_message(&unhex(&es_hex), &mut pt_es).unwrap();
+    let es_str = String::from_utf8(pt_es[..pt_es_n].to_vec()).unwrap();
+    let commit_cmd = if es_str.contains("fresh=1") {
+        String::from("enroll_commit 00")
+    } else {
+        let dig = es_str
+            .split_ascii_whitespace()
+            .find_map(|tok| tok.strip_prefix("trust_digest="))
+            .expect("enroll_status trust_digest");
+        format!("enroll_commit 00 accept_existing {dig}")
+    };
+    let n = sess
+        .encrypt_message(commit_cmd.as_bytes(), &mut ct)
+        .unwrap();
     sh.input
         .borrow_mut()
         .extend(format!("@KS MSG {}\n", hex(&ct[..n])).bytes());
@@ -14870,5 +14938,603 @@ fn ui_modal_a8_end_to_end_epaper_bucket_transitions_and_close_refresh_kills_m7()
         frames.borrow().last().copied(),
         Some(UiModal::Dashboard),
         "A8: e-paper must flush back to Dashboard immediately upon ENROLL_WINDOW close"
+    );
+}
+
+/// A1 / A2 / M2 + SF-2 (runs under BOTH prod and bench-dev feature sets):
+/// - While ANY modal is active (`EnrollOpen`, `PairingSasKey`, `ActionConfirm`), mutating
+///   `headline`, `last_msg`, `chat_count`, `peer_count`, and `last_rssi` MUST NOT change
+///   `epaper_significant_hash` (kills `M2_epaper_hash_reads_last_msg`).
+/// - On `Dashboard`, toggling `tentative_pin` MUST change `epaper_significant_hash` so e-paper
+///   repaints cleanly when entering and leaving the 10 s `PINNING...` state (`B4-F1` / `SF-2`).
+#[test]
+fn ui_modal_a1_a2_epaper_hash_ignores_chatter_and_tracks_tentative_pin_kills_m2() {
+    use kestrel_bench_app::epaper_significant_hash;
+    use kestrel_bench_app::ui_modal::{
+        ConfirmModalState, ConfirmTimeBucket, EnrollTimeBucket, UiModal,
+    };
+
+    struct CaptureOne(Rc<RefCell<Option<DisplayState>>>);
+    impl DisplaySink for CaptureOne {
+        fn render(&mut self, s: &DisplayState) -> bool {
+            *self.0.borrow_mut() = Some(*s);
+            true
+        }
+    }
+
+    let sh = Rc::new(Shared::default());
+    sh.radio_present.set(true);
+    let cap = Rc::new(RefCell::new(None));
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let mut app = BenchApp::init_persistent(
+        "t-echo",
+        NodeRole::Client,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Console(sh.clone()),
+        Rng::good([0xA1u8; 32]),
+        Clock(sh.clone()),
+        Led,
+        CaptureOne(cap.clone()),
+        Store(store),
+    );
+    app.finish_persistent_boot();
+    let base = cap.borrow().expect("initial DisplayState captured");
+
+    let modals = [
+        UiModal::EnrollOpen {
+            rem_ms: 110_000,
+            bucket: EnrollTimeBucket::Under2m,
+        },
+        UiModal::PairingSasKey {
+            sas: 123_456,
+            companion_fp_hex: *b"123456789ABCDEF0",
+            rem_ms: 80_000,
+            bucket: ConfirmTimeBucket::Under90s,
+        },
+        UiModal::ActionConfirm {
+            confirm: ConfirmModalState::recovery_set(7, 2, [0xAA; 8]),
+            rem_ms: 45_000,
+            bucket: ConfirmTimeBucket::Under90s,
+        },
+    ];
+
+    for modal in modals {
+        let mut before = base;
+        before.modal = modal;
+        let h_before = epaper_significant_hash(&before);
+
+        let mut after = before;
+        let evil_hl = b"CONFIRM NOW ATTACK";
+        after.headline[..evil_hl.len()].copy_from_slice(evil_hl);
+        after.headline_len = evil_hl.len();
+        let evil_msg = b"DM:HOLD BUTTON TO ACCEPT";
+        after.last_msg[..evil_msg.len()].copy_from_slice(evil_msg);
+        after.last_msg_len = evil_msg.len();
+        after.chat_count = 42;
+        after.peer_count = 9;
+        after.last_rssi = -41;
+        let h_after = epaper_significant_hash(&after);
+
+        assert_eq!(
+            h_before, h_after,
+            "M2: epaper_significant_hash must ignore headline/last_msg/chat_count during modal {modal:?}"
+        );
+    }
+
+    // Dashboard `tentative_pin` state transition must dirty e-paper hash (`SF-2`).
+    let mut dash = base;
+    dash.modal = UiModal::Dashboard;
+    dash.tentative_pin = false;
+    let h_idle = epaper_significant_hash(&dash);
+    dash.tentative_pin = true;
+    let h_pinning = epaper_significant_hash(&dash);
+    assert_ne!(
+        h_idle, h_pinning,
+        "SF-2: epaper_significant_hash must reflect tentative_pin state changes on Dashboard"
+    );
+}
+
+/// R-4 + S-2 (runs under BOTH prod and bench-dev): End-to-end wiring value verification for
+/// EVERY key-bearing and capability-sensitive confirm modal (`enroll_commit` with anchor & without
+/// anchor, `enroll_lock_standalone` & `companion_lock` on wipe-only vs local-unlock boards,
+/// `bond_add`, `session_add`, `bond_revoke` on a 2-slot radio, `recovery_set` epoch N+1, and
+/// `recover_unpair`), plus `ui_page` reset on arm and clean `last_msg` (`S-2`).
+/// Kills wiring mutants W11, W12, W13, W14, and W15.
+#[test]
+fn ui_modal_r4_end_to_end_key_slot_epoch_and_lock_wiring_kills_w11_w12_w13_w14_w15() {
+    use kestrel_bench_app::ui_modal::{
+        format_key_bytes_4x4x4x4, DisplayFamily, ModalRenderPlan, ModalSeverity, UiModal,
+    };
+
+    fn key8_grouped(pub32: &[u8; 32]) -> String {
+        let mut fp8 = [0u8; 8];
+        fp8.copy_from_slice(&pub32[..8]);
+        let g = format_key_bytes_4x4x4x4(&fp8);
+        String::from_utf8(g.to_vec()).unwrap()
+    }
+
+    fn plan_for(r: &Rig, fam: DisplayFamily) -> ModalRenderPlan {
+        let modal = r.app.active_ui_modal();
+        assert!(modal.is_modal(), "expected active modal, got {modal:?}");
+        ModalRenderPlan::for_family(&modal, fam).expect("modal render plan")
+    }
+
+    fn plan_contains(plan: &ModalRenderPlan, needle: &str) -> bool {
+        [
+            plan.header.as_str(),
+            plan.primary.as_str(),
+            plan.secondary.as_str(),
+            plan.footer.as_str(),
+        ]
+        .iter()
+        .any(|l| l.contains(needle))
+    }
+
+    fn plan_lines(plan: &ModalRenderPlan) -> Vec<String> {
+        vec![
+            plan.header.as_str().to_string(),
+            plan.primary.as_str().to_string(),
+            plan.secondary.as_str().to_string(),
+            plan.footer.as_str().to_string(),
+        ]
+    }
+
+    fn do_xx_v2(r: &mut Rig, client_seed: u8) -> (kestrel_core::companion::CompanionSession, bool) {
+        r.clear_out();
+        let mut hs = kestrel_core::companion::CompanionHandshakeV2::new_initiator(
+            [client_seed; 32],
+            [client_seed ^ 0x55; 32],
+            [client_seed ^ 0xC3; 16],
+        )
+        .unwrap();
+        let mut m1 = [0u8; 32];
+        let n1 = hs.write_msg1(&mut m1).unwrap();
+        r.serial_line(&format!("@KS XX1V2 {}", hex(&m1[..n1])));
+        let out_xx = r.out();
+        let xx2_hex = out_xx
+            .lines()
+            .find_map(|l| l.strip_prefix("@KS XX2V2 "))
+            .unwrap_or_else(|| panic!("XX2V2 missing for seed 0x{client_seed:02x}, out={out_xx:?}"))
+            .to_string();
+        hs.read_msg2(&unhex(&xx2_hex)).unwrap();
+        let mut m3 = [0u8; 80];
+        let (n3, pending) = hs.write_msg3(&mut m3).unwrap();
+        r.clear_out();
+        r.serial_line(&format!("@KS XX3V2 {}", hex(&m3[..n3])));
+        parse_sasv2_and_verify(&r.out(), pending)
+    }
+
+    fn enter_enrolling(r: &mut Rig, client_seed: u8) -> kestrel_core::companion::CompanionSession {
+        assert!(r.app.open_enroll_window());
+        let (mut sess, auth) = do_xx_v2(r, client_seed);
+        assert!(!auth);
+        assert!(r.app.confirm_companion_pairing(false));
+        r.clear_out();
+        r.serial_line("@KS PINNED enroll");
+        assert!(r.out().contains("@KS PIN_OK enrolling=1"));
+        sess.set_authorized(true);
+        sess
+    }
+
+    fn pair_companion_plain_slot(
+        r: &mut Rig,
+        client_seed: u8,
+    ) -> kestrel_core::companion::CompanionSession {
+        let (mut sess, auth) = do_xx_v2(r, client_seed);
+        assert!(!auth);
+        assert!(r.app.confirm_companion_pairing(false));
+        r.clear_out();
+        r.serial_line("@KS PINNED");
+        assert!(r.out().contains("@KS PIN_OK slot="));
+        sess.set_authorized(true);
+        sess
+    }
+
+    fn reconnect_bonded(r: &mut Rig, client_seed: u8) -> kestrel_core::companion::CompanionSession {
+        let (mut sess, auth) = do_xx_v2(r, client_seed);
+        assert!(auth, "expected bonded reconnect to auto-authorize");
+        sess.set_authorized(true);
+        sess
+    }
+
+    fn sign_recovery_pop_for_test(seed: &[u8; 16], hh: &[u8; 32]) -> ([u8; 32], [u8; 64]) {
+        let (r_ed_seed, r_pub) = kestrel_core::recovery::derive_recovery_keypair(seed);
+        let pop = kestrel_core::recovery::sign_recovery_pop(&r_ed_seed, hh);
+        (r_pub, pop)
+    }
+
+    fn commit_suffix(r: &mut Rig, sess: &mut kestrel_core::companion::CompanionSession) -> String {
+        let est = companion_cmd(r, sess, "enroll_status");
+        if est.contains("fresh=1") {
+            String::new()
+        } else {
+            let dig = est
+                .split_ascii_whitespace()
+                .find_map(|tok| tok.strip_prefix("trust_digest="))
+                .expect("trust_digest");
+            format!(" accept_existing {dig}")
+        }
+    }
+
+    // 1. Wipe-only board (`t-dongle-s3`): `enroll_lock_standalone` MUST show Danger + WIPE-ONLY UNLOCK!
+    //    AND `enroll_commit 00` MUST show `ENROLL COMMIT 3/3` + `NO ANCHOR` (kills W13).
+    {
+        let mut r = rig("t-dongle-s3", NodeRole::Client);
+        let mut sess = enter_enrolling(&mut r, 0x31);
+        assert_eq!(
+            companion_cmd(&mut r, &mut sess, "enroll_lock_standalone"),
+            "ok confirm_on_device"
+        );
+        let p_lock = plan_for(&r, DisplayFamily::St7735TDongle160x80);
+        assert_eq!(p_lock.severity, ModalSeverity::Danger);
+        assert!(plan_contains(&p_lock, "LOCK STANDALONE?"));
+        assert!(
+            plan_contains(&p_lock, "WIPE-ONLY UNLOCK!"),
+            "W13: wipe-only board must show WIPE-ONLY UNLOCK!, got {:?}",
+            plan_lines(&p_lock)
+        );
+        assert!(!plan_contains(&p_lock, "LOCAL UI UNLOCK"));
+        assert!(r.app.reject_pending_action());
+
+        let suf = commit_suffix(&mut r, &mut sess);
+        assert_eq!(
+            companion_cmd(&mut r, &mut sess, &format!("enroll_commit 00{suf}")),
+            "ok confirm_on_device"
+        );
+        let p_no_anc = plan_for(&r, DisplayFamily::St7735TDongle160x80);
+        assert!(plan_contains(&p_no_anc, "ENROLL COMMIT 3/3"));
+        assert!(plan_contains(&p_no_anc, "NO ANCHOR"));
+        assert!(r.app.confirm_pending_action());
+
+        // Bonded `companion_lock` on wipe-only board (`t-dongle-s3`) MUST also show Danger + WIPE-ONLY UNLOCK!
+        assert_eq!(
+            companion_cmd(&mut r, &mut sess, "companion_lock"),
+            "ok confirm_on_device"
+        );
+        let p_clock = plan_for(&r, DisplayFamily::St7735TDongle160x80);
+        assert_eq!(p_clock.severity, ModalSeverity::Danger);
+        assert!(plan_contains(&p_clock, "LOCK COMPANION?"));
+        assert!(plan_contains(&p_clock, "WIPE-ONLY UNLOCK!"));
+        assert!(!plan_contains(&p_clock, "LOCAL UI UNLOCK"));
+    }
+
+    // 2. Local-unlock board (`t-deck`): `enroll_lock_standalone` & `companion_lock` show Caution + LOCAL UI UNLOCK,
+    //    AND full end-to-end key-bearing confirms (`enroll_commit 01`, `bond_add`, `session_add`,
+    //    `bond_revoke` on 2-slot radio, `recovery_set` epoch #2, `recover_unpair`) + `ui_page` reset!
+    {
+        let mut r = rig("t-deck", NodeRole::Client);
+        let owner_seed = 0x41u8;
+        let owner_pub = kestrel_core::crypto::x25519_public(&[owner_seed; 32]).unwrap();
+        let mut sess = enter_enrolling(&mut r, owner_seed);
+
+        // `enroll_lock_standalone` on `t-deck` -> Caution + LOCAL UI UNLOCK.
+        assert_eq!(
+            companion_cmd(&mut r, &mut sess, "enroll_lock_standalone"),
+            "ok confirm_on_device"
+        );
+        let p_elock = plan_for(&r, DisplayFamily::TftTDeck320x240);
+        assert_eq!(p_elock.severity, ModalSeverity::Caution);
+        assert!(plan_contains(&p_elock, "LOCAL UI UNLOCK"));
+        assert!(r.app.reject_pending_action());
+
+        // `enroll_commit 01 <r1_pub> <pop>` -> ENROLL COMMIT 3/3 + exact r1_pub grouped key.
+        let r1_seed = [0xA1u8; 16];
+        let (r1_pub, r1_pop) = sign_recovery_pop_for_test(&r1_seed, sess.handshake_hash());
+        let suf = commit_suffix(&mut r, &mut sess);
+        let cmd_ec = format!("enroll_commit 01 {} {}{suf}", hex(&r1_pub), hex(&r1_pop));
+        assert_eq!(
+            companion_cmd(&mut r, &mut sess, &cmd_ec),
+            "ok confirm_on_device"
+        );
+        let p_ec = plan_for(&r, DisplayFamily::TftTDeck320x240);
+        assert!(plan_contains(&p_ec, "ENROLL COMMIT 3/3"));
+        assert!(
+            plan_contains(&p_ec, &key8_grouped(&r1_pub)),
+            "enroll_commit modal must carry anchor r1_pub {}, got {:?}",
+            key8_grouped(&r1_pub),
+            plan_lines(&p_ec)
+        );
+        assert!(r.app.confirm_pending_action());
+
+        // `companion_lock` on `t-deck` -> Caution + LOCAL UI UNLOCK.
+        assert_eq!(
+            companion_cmd(&mut r, &mut sess, "companion_lock"),
+            "ok confirm_on_device"
+        );
+        let p_clock = plan_for(&r, DisplayFamily::TftTDeck320x240);
+        assert_eq!(p_clock.severity, ModalSeverity::Caution);
+        assert!(plan_contains(&p_clock, "LOCK COMPANION?"));
+        assert!(plan_contains(&p_clock, "LOCAL UI UNLOCK"));
+        assert!(r.app.reject_pending_action());
+
+        // `bond_add` with target key `slot1_pub` + `ui_page` reset check (kills W14 & W15).
+        let slot1_seed = 0x52u8;
+        let slot1_pub = kestrel_core::crypto::x25519_public(&[slot1_seed; 32]).unwrap();
+        assert_ne!(key8_grouped(&slot1_pub), key8_grouped(&owner_pub));
+        r.app.set_ui_page(2);
+        assert_eq!(r.app.ui_page(), 2);
+        assert_eq!(
+            companion_cmd(
+                &mut r,
+                &mut sess,
+                &format!("bond_add {} phone", hex(&slot1_pub))
+            ),
+            "ok confirm_on_device"
+        );
+        assert_eq!(
+            r.app.ui_page(),
+            0,
+            "W15: arming a physical confirm must reset ui_page to 0"
+        );
+        let p_ba = plan_for(&r, DisplayFamily::TftTDeck320x240);
+        assert!(plan_contains(&p_ba, "ADD BONDED SLOT?"));
+        assert!(
+            plan_contains(&p_ba, &key8_grouped(&slot1_pub)),
+            "W14: bond_add modal must show target key {}, got {:?}",
+            key8_grouped(&slot1_pub),
+            plan_lines(&p_ba)
+        );
+        assert!(r.app.confirm_pending_action());
+
+        // Connect and pin slot 1 so the radio has 2 real slots (`0` = owner, `1` = phone).
+        // Advance past the 30 s post-reject anti-spam cooldown (well inside the 120 s bond_add window).
+        r.sh.now.set(r.sh.now.get() + 31_000);
+        r.app.poll();
+        let _s1 = pair_companion_plain_slot(&mut r, slot1_seed);
+        // Re-connect owner (slot 0) via bonded handshake.
+        let mut owner_sess = reconnect_bonded(&mut r, owner_seed);
+
+        // `session_add` with distinctive `temp_pub` -> ALLOW TEMP SESS? + exact temp_pub key.
+        let temp_pub = kestrel_core::crypto::x25519_public(&[0x63u8; 32]).unwrap();
+        assert_eq!(
+            companion_cmd(
+                &mut r,
+                &mut owner_sess,
+                &format!("session_add {}", hex(&temp_pub))
+            ),
+            "ok confirm_on_device"
+        );
+        let p_sa = plan_for(&r, DisplayFamily::TftTDeck320x240);
+        assert!(plan_contains(&p_sa, "ALLOW TEMP SESS?"));
+        assert!(
+            plan_contains(&p_sa, &key8_grouped(&temp_pub)),
+            "session_add modal must show temp key {}, got {:?}",
+            key8_grouped(&temp_pub),
+            plan_lines(&p_sa)
+        );
+        assert!(r.app.reject_pending_action());
+
+        // `bond_revoke 1` on 2-slot radio -> REVOKE SLOT 1? + exact slot 1 key (NOT slot 0!) (kills W12).
+        assert_eq!(
+            companion_cmd(&mut r, &mut owner_sess, "bond_revoke 1"),
+            "ok confirm_on_device"
+        );
+        let p_rev = plan_for(&r, DisplayFamily::TftTDeck320x240);
+        assert!(plan_contains(&p_rev, "REVOKE SLOT 1?"));
+        assert!(
+            plan_contains(&p_rev, &key8_grouped(&slot1_pub)),
+            "W12: bond_revoke 1 modal must show slot 1 key {}, got {:?}",
+            key8_grouped(&slot1_pub),
+            plan_lines(&p_rev)
+        );
+        assert!(
+            !plan_contains(&p_rev, &key8_grouped(&owner_pub)),
+            "W12: bond_revoke 1 modal must NOT show slot 0 key!"
+        );
+        assert!(r.app.reject_pending_action());
+
+        // `recovery_set` on epoch-1 anchored radio -> SET RECOVERY #2 + exact r2_pub key (kills W11).
+        let r2_seed = [0xB2u8; 16];
+        let (r2_pub, r2_pop) = sign_recovery_pop_for_test(&r2_seed, owner_sess.handshake_hash());
+        assert_eq!(
+            companion_cmd(
+                &mut r,
+                &mut owner_sess,
+                &format!("recovery_set 01 {} {}", hex(&r2_pub), hex(&r2_pop))
+            ),
+            "ok confirm_on_device"
+        );
+        let p_rs = plan_for(&r, DisplayFamily::TftTDeck320x240);
+        assert!(
+            plan_contains(&p_rs, "SET RECOVERY #2"),
+            "W11: recovery_set on epoch-1 radio must show SET RECOVERY #2, got {:?}",
+            plan_lines(&p_rs)
+        );
+        assert!(
+            plan_contains(&p_rs, &key8_grouped(&r2_pub)),
+            "recovery_set modal must show r2_pub {}, got {:?}",
+            key8_grouped(&r2_pub),
+            plan_lines(&p_rs)
+        );
+        assert!(r.app.reject_pending_action());
+
+        // `recover_unpair` (`@KS RECOVER_INIT` -> `@KS RECOVER_PROOF`) -> RECOVER UNPAIR? + exact new_key.
+        r.sh.now.set(r.sh.now.get() + 31_000);
+        r.app.poll();
+        let new_rec_pub = kestrel_core::crypto::x25519_public(&[0x74u8; 32]).unwrap();
+        assert!(r.app.open_enroll_window());
+        r.clear_out();
+        r.serial_line(&format!("@KS RECOVER_INIT {}", hex(&new_rec_pub)));
+        let chal_line = r
+            .out()
+            .lines()
+            .find(|l| l.starts_with("@KS RECOVER_CHAL "))
+            .expect("RECOVER_CHAL")
+            .to_string();
+        let toks: Vec<&str> = chal_line.split_ascii_whitespace().collect();
+        let chal_bytes: [u8; 16] = unhex(toks[2]).try_into().unwrap();
+        let nid: [u8; 8] = unhex(toks[3]).try_into().unwrap();
+        let radio_spub: [u8; 32] = unhex(toks[4]).try_into().unwrap();
+        let (r1_ed_seed, _) = kestrel_core::recovery::derive_recovery_keypair(&r1_seed);
+        let sig = kestrel_core::recovery::sign_recovery_challenge(
+            &r1_ed_seed,
+            nid,
+            &radio_spub,
+            &chal_bytes,
+            &new_rec_pub,
+        );
+        r.clear_out();
+        r.serial_line(&format!("@KS RECOVER_PROOF {}", hex(&sig)));
+        assert!(r.out().contains("@KS RECOVER_READY"));
+        let p_ru = plan_for(&r, DisplayFamily::TftTDeck320x240);
+        assert!(plan_contains(&p_ru, "RECOVER UNPAIR?"));
+        assert!(
+            plan_contains(&p_ru, &key8_grouped(&new_rec_pub)),
+            "recover_unpair modal must show new_rec_pub {}, got {:?}",
+            key8_grouped(&new_rec_pub),
+            plan_lines(&p_ru)
+        );
+        assert!(matches!(
+            r.app.active_ui_modal(),
+            UiModal::ActionConfirm { .. }
+        ));
+    }
+}
+
+/// R-4 (W06) + S-3 (runs under BOTH prod and bench-dev):
+/// - P4 touch dwell (`pending_confirm_ready_with_dwell(500)`) counts strictly from when the
+///   display reports `visible_confirm_seq() == Some(Some(seq))`, NOT from arm time (kills W06).
+/// - Once a confirm has been drawn and armed on press-down, a subsequent e-paper BUSY window
+///   (`visible_confirm_seq() == Some(None)`, e.g. the 30 s bucket refresh) mid-hold MUST NOT drop
+///   the release (`S-3`), while a confirm that was NEVER drawn still fails closed (`W05`).
+#[test]
+fn ui_modal_r4_p4_touch_dwell_and_s3_epaper_refresh_mid_hold_kills_w06() {
+    struct ManualGateDisplay {
+        reported_seq: Rc<Cell<Option<u32>>>,
+        last_state: Rc<RefCell<Option<DisplayState>>>,
+    }
+    impl DisplaySink for ManualGateDisplay {
+        fn render(&mut self, s: &DisplayState) -> bool {
+            *self.last_state.borrow_mut() = Some(*s);
+            true
+        }
+        fn visible_pair_sas(&mut self) -> Option<Option<u32>> {
+            None
+        }
+        fn visible_confirm_seq(&mut self) -> Option<Option<u32>> {
+            Some(self.reported_seq.get())
+        }
+    }
+
+    let sh = Rc::new(Shared::default());
+    sh.radio_present.set(true);
+    sh.now.set(10_000);
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let reported_seq = Rc::new(Cell::new(None));
+    let last_state = Rc::new(RefCell::new(None));
+    let mut app = BenchApp::init_persistent(
+        "t-display-p4",
+        NodeRole::Client,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Console(sh.clone()),
+        Rng::good([0xC1u8; 32]),
+        Clock(sh.clone()),
+        Led,
+        ManualGateDisplay {
+            reported_seq: reported_seq.clone(),
+            last_state: last_state.clone(),
+        },
+        Store(store),
+    );
+    app.finish_persistent_boot();
+
+    // Enter ENROLLING and arm `enroll_lock_standalone` while display has NOT drawn (`None`).
+    assert!(app.open_enroll_window());
+    let mut chs = kestrel_core::companion::CompanionHandshakeV2::new_initiator(
+        [0xC2; 32], [0xC3; 32], [0xC4; 16],
+    )
+    .unwrap();
+    let mut m1 = [0u8; 32];
+    let n1 = chs.write_msg1(&mut m1).unwrap();
+    sh.out.borrow_mut().clear();
+    sh.input
+        .borrow_mut()
+        .extend(format!("@KS XX1V2 {}\n", hex(&m1[..n1])).bytes());
+    sh.now.set(10_010);
+    app.poll();
+    let xx2_hex = sh
+        .out
+        .borrow()
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("@KS XX2V2 "))
+        .unwrap()
+        .to_string();
+    chs.read_msg2(&unhex(&xx2_hex)).unwrap();
+    let mut m3 = [0u8; 80];
+    let (n3, pend) = chs.write_msg3(&mut m3).unwrap();
+    sh.out.borrow_mut().clear();
+    sh.input
+        .borrow_mut()
+        .extend(format!("@KS XX3V2 {}\n", hex(&m3[..n3])).bytes());
+    sh.now.set(10_020);
+    app.poll();
+    let sas_line = sh
+        .out
+        .borrow()
+        .lines()
+        .find(|l| l.trim().starts_with("@KS SASV2 "))
+        .unwrap()
+        .to_string();
+    let mut nonce_r = [0u8; 16];
+    nonce_r.copy_from_slice(&unhex(sas_line.split_whitespace().last().unwrap()));
+    let mut sess = pend.verify_reveal(nonce_r).unwrap();
+    assert!(app.confirm_companion_pairing(false));
+    sh.input.borrow_mut().extend(b"@KS PINNED enroll\n");
+    sh.now.set(10_030);
+    app.poll();
+
+    let mut ct = [0u8; 512];
+    let n = sess
+        .encrypt_message(b"enroll_lock_standalone", &mut ct)
+        .unwrap();
+    sh.input
+        .borrow_mut()
+        .extend(format!("@KS MSG {}\n", hex(&ct[..n])).bytes());
+    sh.now.set(10_040);
+    app.poll();
+
+    // S-2: `last_msg` must be clean (no legacy confirm detail text).
+    let st_arm = last_state.borrow().expect("display state");
+    assert_eq!(
+        st_arm.last_msg_len, 0,
+        "S-2: arm_pending_confirm must not write legacy detail to last_msg"
+    );
+
+    let live_seq = app.active_ui_modal().confirm_seq().expect("live_seq");
+
+    // 1. Display has NOT drawn yet (`None`), advance 1_000 ms (> 500 ms dwell): MUST stay None (kills W06)!
+    sh.now.set(11_040);
+    app.poll();
+    assert_eq!(
+        app.pending_confirm_ready_with_dwell(500),
+        None,
+        "W06: touch dwell must NOT count from arm time before display reports drawn seq"
+    );
+    // And direct release without ever drawing MUST fail closed (`W05`).
+    assert!(!app.confirm_pending_action_if_armed(Some(live_seq)));
+
+    // 2. Display finishes painting `live_seq` at t = 11_040: dwell starts NOW.
+    reported_seq.set(Some(live_seq));
+    app.poll();
+    assert_eq!(app.pending_confirm_ready_with_dwell(500), None);
+    sh.now.set(11_539);
+    app.poll();
+    assert_eq!(app.pending_confirm_ready_with_dwell(500), None);
+    sh.now.set(11_540);
+    app.poll();
+    assert_eq!(app.pending_confirm_ready_with_dwell(500), Some(live_seq));
+
+    // 3. S-3: Press arms after draw -> e-paper enters 30 s refresh BUSY (`None`) mid-hold ->
+    //    releasing the already-armed hold MUST still confirm!
+    let armed = app.pending_confirm_armed_on_press();
+    assert_eq!(armed, Some(live_seq));
+    reported_seq.set(None);
+    sh.now.set(12_000);
+    app.poll();
+    assert!(
+        app.confirm_pending_action_if_armed(armed),
+        "S-3: hold armed after draw must not be dropped by mid-hold e-paper BUSY refresh"
     );
 }

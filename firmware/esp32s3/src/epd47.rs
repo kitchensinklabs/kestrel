@@ -1192,8 +1192,12 @@ impl DisplaySink for Ed047Epaper {
 
                 // Bottom Wide Card: Latest Authenticated Activity
                 self.draw_box(8, 170, 464, 76, fg_w);
-                let hl = core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[]))
-                    .unwrap_or("KESTREL READY");
+                let hl = if s.tentative_pin {
+                    "PINNING..."
+                } else {
+                    core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[]))
+                        .unwrap_or("KESTREL READY")
+                };
                 self.draw_text(16, 178, 1, hl, fg_w, bg_w);
                 self.fill_rect(14, 190, 452, 1, fg_w);
 

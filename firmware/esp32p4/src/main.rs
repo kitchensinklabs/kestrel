@@ -807,6 +807,16 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
             }
             prev_confirm_active = confirm_now;
 
+            // R-2: Whenever ANY focus modal covers the display, force the hidden virtual keyboard
+            // closed immediately so stale compose state cannot leak beneath or intercept modal hits.
+            let modal_now = app_ref.active_ui_modal().is_modal();
+            if modal_now && kb_open {
+                kb_open = false;
+                kb_pressed = None;
+                bksp_held_since_ms = None;
+                app_ref.set_kb_ui(false, kb_layer, None);
+            }
+
             let touch_poll_interval = if kb_open { 15 } else { 25 };
             if has_gt9895_0x5d && now.saturating_sub(last_touch_poll_ms) >= touch_poll_interval {
                 last_touch_poll_ms = now;
@@ -844,6 +854,7 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                                 app_ref.ui_page(),
                                 kb_open,
                                 kb_layer,
+                                modal_now,
                             ) {
                                 match action {
                                     display::TouchAction::Beacon => {
@@ -858,7 +869,7 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                                                     Some(armed_seq),
                                                 );
                                             }
-                                        } else if now >= pair_end_guard_until_ms {
+                                        } else if !modal_now && now >= pair_end_guard_until_ms {
                                             app_ref.trigger_beacon();
                                         }
                                     }
@@ -873,7 +884,7 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                                                 confirm_touch_hold = Some((now, armed_seq));
                                                 app_ref.mark_pending_confirm_hold_armed(armed_seq);
                                             }
-                                        } else if now >= pair_end_guard_until_ms {
+                                        } else if !modal_now && now >= pair_end_guard_until_ms {
                                             app_ref.trigger_action_button(
                                                 "P4 AMOLED touch ping!",
                                                 "P4 Noise_IK DM ping!",
@@ -1086,7 +1097,8 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                                         ty,
                                         app_ref.ui_page(),
                                         kb_open,
-                                        kb_layer
+                                        kb_layer,
+                                        modal_now
                                     ),
                                     Some(display::TouchAction::ActionButton)
                                 );
@@ -1103,7 +1115,8 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                                         ty,
                                         app_ref.ui_page(),
                                         kb_open,
-                                        kb_layer
+                                        kb_layer,
+                                        modal_now
                                     ),
                                     Some(display::TouchAction::ActionButton)
                                 );
@@ -1116,6 +1129,7 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                             // target; fire strictly ONCE per touch-down and cancel on slide-off.
                             if let Some(t0) = enroll_touch_hold_since_ms {
                                 let still_on_enroll = !kb_open
+                                    && !modal_now
                                     && !app_ref.is_fault_mode()
                                     && !app_ref.has_pending_companion_pairing()
                                     && !app_ref.has_pending_confirm()
@@ -1125,7 +1139,8 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                                             ty,
                                             app_ref.ui_page(),
                                             kb_open,
-                                            kb_layer
+                                            kb_layer,
+                                            modal_now
                                         ),
                                         Some(display::TouchAction::EnrollWindow)
                                     );
@@ -1141,6 +1156,7 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                             // target; fire strictly ONCE per touch-down and cancel on slide-off.
                             if let Some(t0) = lock_touch_hold_since_ms {
                                 let still_on_lock = !kb_open
+                                    && !modal_now
                                     && !app_ref.is_fault_mode()
                                     && !app_ref.has_pending_companion_pairing()
                                     && !app_ref.has_pending_confirm()
@@ -1150,7 +1166,8 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                                             ty,
                                             app_ref.ui_page(),
                                             kb_open,
-                                            kb_layer
+                                            kb_layer,
+                                            modal_now
                                         ),
                                         Some(display::TouchAction::ToggleCompanionLock)
                                     );

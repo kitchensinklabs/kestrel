@@ -982,8 +982,12 @@ impl DisplaySink for Jd79656Epaper<'_> {
                 );
                 self.draw_text(4, 49, 1, l2.as_str(), fg_w, bg_w);
 
-                let hl = core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[]))
-                    .unwrap_or("KESTREL READY");
+                let hl = if s.tentative_pin {
+                    "PINNING..."
+                } else {
+                    core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[]))
+                        .unwrap_or("KESTREL READY")
+                };
                 self.draw_text(
                     4,
                     63,

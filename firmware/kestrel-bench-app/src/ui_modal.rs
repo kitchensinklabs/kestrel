@@ -1372,6 +1372,34 @@ fn push_str_32(buf: &mut [u8; MODAL_LINE_MAX_LEN], len: &mut usize, s: &str) {
     }
 }
 
+/// Exclusive touch zones live on the `568×1232` `T-Display-P4` AMOLED while ANY focus modal is
+/// active (`R-2` / `A4` / `H1`). Every hidden dashboard control (top BLE pill, 5-tab bar,
+/// virtual keyboard, page cards, theme/brightness pills, enroll/lock tiles) is strictly inert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum P4ModalTouchZone {
+    /// Bottom-left `REJ` button (`x = 20..=152, y = 1084..=1216`).
+    Reject,
+    /// Bottom-second `PAIR+` / `OK+` confirm button (`x = 154..=284, y = 1084..=1216`),
+    /// always active regardless of underlying `ui_page` or keyboard state.
+    Confirm,
+}
+
+/// Map a `(x, y)` touch coordinate on the `568×1232` `T-Display-P4` screen while a focus modal
+/// is covering the display (`R-2`). Returns `None` for every hidden dashboard zone on every page.
+#[must_use]
+pub const fn p4_modal_touch_zone(x: usize, y: usize) -> Option<P4ModalTouchZone> {
+    if y < 1084 || y > 1216 {
+        return None;
+    }
+    if x >= 20 && x <= 152 {
+        Some(P4ModalTouchZone::Reject)
+    } else if x >= 154 && x <= 284 {
+        Some(P4ModalTouchZone::Confirm)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1937,5 +1965,63 @@ mod tests {
         assert_eq!(DisplayFamily::from_board_name("nrf52840-dongle"), None);
         assert_eq!(DisplayFamily::from_board_name("dongle"), None);
         assert_eq!(DisplayFamily::from_board_name("unknown-board"), None);
+    }
+
+    /// R-2: Under any active focus modal on T-Display-P4, ONLY `REJ` and `PAIR+`/`OK+` are live;
+    /// every hidden dashboard control (BLE pill, 5-tab bar, page 0..4 cards, keyboard, theme,
+    /// brightness) is strictly inert regardless of page.
+    #[test]
+    fn ui_modal_r2_p4_modal_touch_zones_block_hidden_dashboard() {
+        // Modal buttons MUST hit cleanly (regardless of underlying ui_page).
+        assert_eq!(
+            p4_modal_touch_zone(86, 1150),
+            Some(P4ModalTouchZone::Reject)
+        );
+        assert_eq!(
+            p4_modal_touch_zone(20, 1084),
+            Some(P4ModalTouchZone::Reject)
+        );
+        assert_eq!(
+            p4_modal_touch_zone(152, 1216),
+            Some(P4ModalTouchZone::Reject)
+        );
+        assert_eq!(
+            p4_modal_touch_zone(219, 1150),
+            Some(P4ModalTouchZone::Confirm)
+        );
+        assert_eq!(
+            p4_modal_touch_zone(154, 1084),
+            Some(P4ModalTouchZone::Confirm)
+        );
+        assert_eq!(
+            p4_modal_touch_zone(284, 1216),
+            Some(P4ModalTouchZone::Confirm)
+        );
+
+        // Hidden dashboard targets MUST ALL return None under a modal:
+        let hidden_points = [
+            (480, 60),   // Top BLE status pill
+            (70, 140),   // Tab 0 (DASH)
+            (175, 140),  // Tab 1 (CHAT) — the R-2 stray-tap killer!
+            (280, 140),  // Tab 2 (PEERS)
+            (385, 140),  // Tab 3 (GW)
+            (490, 140),  // Tab 4 (RF)
+            (280, 880),  // Page 0 latest-msg card (OpenKeyboard)
+            (280, 1020), // Page 1 compose bar (OpenKeyboard)
+            (280, 340),  // Page 2 peer card
+            (280, 230),  // Page 3 bridge toggle
+            (400, 880),  // Page 4 EnrollWindow tile
+            (400, 1000), // Page 4 ToggleCompanionLock tile
+            (350, 1150), // Bottom bar ToggleTheme
+            (480, 1150), // Bottom bar CycleBrightness
+            (153, 1150), // Gutter between REJ and OK+
+        ];
+        for (x, y) in hidden_points {
+            assert_eq!(
+                p4_modal_touch_zone(x, y),
+                None,
+                "R-2: hidden P4 dashboard point ({x}, {y}) must be inert under a modal"
+            );
+        }
     }
 }

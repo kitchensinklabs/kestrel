@@ -308,14 +308,71 @@ impl PhysicalActionError {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static LAST_CONFIRM_BANNER: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Format the exact `Radio must show: ...` confirmation prompt banner (`A6`, `R-3`).
+pub fn format_confirm_prompt(
+    kind: kestrel_core::companion::ConfirmModalKind,
+    arg: u16,
+    expected_detail: Option<&str>,
+) -> String {
+    let title = kestrel_core::companion::confirm_title(kind, arg);
+    match expected_detail {
+        Some(detail) if !detail.is_empty() => {
+            format!("Radio must show: {} / {}", title.as_str(), detail)
+        }
+        _ => format!("Radio must show: {}", title.as_str()),
+    }
+}
+
+/// Format the leading 64 bits (8 bytes) of a 32-byte key as uppercase `XXXX-XXXX-XXXX-XXXX` (`A6`).
+pub fn format_key_fp_grouped(pub_key: &[u8]) -> String {
+    let mut fp8 = [0u8; 8];
+    if let Some(src) = pub_key.get(..8) {
+        fp8.copy_from_slice(src);
+    }
+    let grouped = kestrel_core::companion::format_key_bytes_4x4x4x4(&fp8);
+    String::from_utf8_lossy(&grouped).into_owned()
+}
+
+/// Extract the grouped 64-bit key (`XXXX-XXXX-XXXX-XXXX`) for `slot_id` from a `bond_list` reply.
+pub fn parse_bond_list_slot_key_grouped(reply: &str, slot_id: u8) -> Option<String> {
+    let prefix = format!("{slot_id}:");
+    for tok in reply.split_ascii_whitespace() {
+        if let Some(rest) = tok.strip_prefix(&prefix) {
+            let fp_hex = rest.split(':').next()?;
+            let b = fp_hex.as_bytes();
+            if b.len() == 16 && b.iter().all(u8::is_ascii_hexdigit) {
+                let mut arr = [0u8; 16];
+                arr.copy_from_slice(b);
+                let grouped = kestrel_core::companion::format_key_4x4x4x4(&arr);
+                return Some(String::from_utf8_lossy(&grouped).into_owned());
+            }
+        }
+    }
+    None
+}
+
 fn await_physical_action_classified<R: BufRead>(
     reader: &mut R,
-    action_label: &str,
+    kind: kestrel_core::companion::ConfirmModalKind,
+    arg: u16,
+    expected_detail: Option<&str>,
     expected_prefix: &str,
 ) -> Result<String, PhysicalActionError> {
     const CONFIRM_WAIT_SECS: u64 = 100;
+    let action_title = kestrel_core::companion::confirm_title(kind, arg);
+    let action_label = action_title.as_str();
+    let banner = format_confirm_prompt(kind, arg, expected_detail);
+    #[cfg(test)]
+    LAST_CONFIRM_BANNER.with(|slot| {
+        *slot.borrow_mut() = banner.clone();
+    });
     println!(
-        "[kestrel-cli] Confirm '{action_label}' physically on the radio button/screen (device window: 90 s)..."
+        "[kestrel-cli] {banner} — confirm physically on the radio button/screen (device window: 90 s)..."
     );
     let _ = io::stdout().flush();
     let deadline = Instant::now() + Duration::from_secs(CONFIRM_WAIT_SECS);
@@ -353,10 +410,12 @@ fn await_physical_action_classified<R: BufRead>(
 /// Wait up to `100 s` for a host-isolated physical confirmation outcome (`@KS <expected_prefix>...`).
 pub fn await_physical_action<R: BufRead>(
     reader: &mut R,
-    action_label: &str,
+    kind: kestrel_core::companion::ConfirmModalKind,
+    arg: u16,
+    expected_detail: Option<&str>,
     expected_prefix: &str,
 ) -> Result<String, String> {
-    await_physical_action_classified(reader, action_label, expected_prefix)
+    await_physical_action_classified(reader, kind, arg, expected_detail, expected_prefix)
         .map_err(PhysicalActionError::into_message)
 }
 
@@ -833,11 +892,9 @@ pub fn run_enroll_flow<R: BufRead, W: Write>(
                 }
                 let ok_line = await_physical_action(
                     reader,
-                    kestrel_core::companion::confirm_title(
-                        kestrel_core::companion::ConfirmModalKind::EnrollWipe,
-                        0,
-                    )
-                    .as_str(),
+                    kestrel_core::companion::ConfirmModalKind::EnrollWipe,
+                    0,
+                    None,
                     "WIPE_OK",
                 )?;
                 println!(
@@ -867,7 +924,9 @@ pub fn run_enroll_flow<R: BufRead, W: Write>(
     };
 
     let mut staged_backup: Option<StagedBackupFile> = None;
+    let commit_detail: String;
     let mut commit_cmd = if no_recovery {
+        commit_detail = "NO ANCHOR".to_string();
         "enroll_commit 00".to_string()
     } else {
         let issued = issue_recovery_anchor_interactive(
@@ -879,6 +938,7 @@ pub fn run_enroll_flow<R: BufRead, W: Write>(
             kdf_params,
             non_interactive_test,
         )?;
+        commit_detail = format_key_fp_grouped(&issued.r_pub);
         staged_backup = issued.staged_backup;
         format!(
             "enroll_commit 01 {} {}",
@@ -898,11 +958,9 @@ pub fn run_enroll_flow<R: BufRead, W: Write>(
     }
     let ok_line = match await_physical_action_classified(
         reader,
-        kestrel_core::companion::confirm_title(
-            kestrel_core::companion::ConfirmModalKind::EnrollCommit,
-            0,
-        )
-        .as_str(),
+        kestrel_core::companion::ConfirmModalKind::EnrollCommit,
+        0,
+        Some(commit_detail.as_str()),
         "ENROLL_OK",
     ) {
         Ok(line) => line,
@@ -1084,13 +1142,12 @@ pub fn run_recover_flow<R: BufRead, W: Write>(
             "RECOVER_PROOF rejected by device (expected RECOVER_READY): {ready_line}"
         ));
     }
+    let new_key_grouped = format_key_fp_grouped(&new_s_pub);
     let rec_ok = await_physical_action(
         reader,
-        kestrel_core::companion::confirm_title(
-            kestrel_core::companion::ConfirmModalKind::RecoverUnpair,
-            0,
-        )
-        .as_str(),
+        kestrel_core::companion::ConfirmModalKind::RecoverUnpair,
+        0,
+        Some(new_key_grouped.as_str()),
         "RECOVER_OK",
     )?;
     println!("[kestrel-cli] Radio unpaired for recovery ({rec_ok}); re-bonding now...");
@@ -1158,25 +1215,27 @@ pub fn run_recover_flow<R: BufRead, W: Write>(
         if reply != "ok confirm_on_device" {
             return Err(post_bond_note(format!("recovery_set rejected: {reply}")));
         }
-        let rot_title = kestrel_core::companion::confirm_title(
+        let rot_detail = format_key_fp_grouped(&issued.r_pub);
+        let rot_ok = match await_physical_action_classified(
+            reader,
             kestrel_core::companion::ConfirmModalKind::RecoverySet,
             next_epoch.min(u32::from(u16::MAX)) as u16,
-        );
-        let rot_ok =
-            match await_physical_action_classified(reader, rot_title.as_str(), "RECOVERY_OK") {
-                Ok(line) => line,
-                Err(PhysicalActionError::DeviceRejected(e)) => return Err(post_bond_note(e)),
-                Err(PhysicalActionError::UnknownOutcome(e)) => {
-                    if let Some(staged) = issued.staged_backup {
-                        let kept = staged.preserve();
-                        return Err(post_bond_note(format!(
-                            "{e} (staged 0600 backup preserved at {})",
-                            kept.display()
-                        )));
-                    }
-                    return Err(post_bond_note(e));
+            Some(rot_detail.as_str()),
+            "RECOVERY_OK",
+        ) {
+            Ok(line) => line,
+            Err(PhysicalActionError::DeviceRejected(e)) => return Err(post_bond_note(e)),
+            Err(PhysicalActionError::UnknownOutcome(e)) => {
+                if let Some(staged) = issued.staged_backup {
+                    let kept = staged.preserve();
+                    return Err(post_bond_note(format!(
+                        "{e} (staged 0600 backup preserved at {})",
+                        kept.display()
+                    )));
                 }
-            };
+                return Err(post_bond_note(e));
+            }
+        };
         if let Some(staged) = issued.staged_backup {
             staged.commit()?;
         }
@@ -1312,13 +1371,12 @@ pub fn run_bonded_v2b_subcommand<R: BufRead, W: Write>(
             if reply != "ok confirm_on_device" {
                 return Err(format!("bond_add rejected: {reply}"));
             }
+            let pk_grouped = format_key_fp_grouped(&pk);
             await_physical_action(
                 reader,
-                kestrel_core::companion::confirm_title(
-                    kestrel_core::companion::ConfirmModalKind::BondAdd,
-                    0,
-                )
-                .as_str(),
+                kestrel_core::companion::ConfirmModalKind::BondAdd,
+                0,
+                Some(pk_grouped.as_str()),
                 "BOND_ADD_OK",
             )
         }
@@ -1329,14 +1387,19 @@ pub fn run_bonded_v2b_subcommand<R: BufRead, W: Write>(
             let slot_id = slot_str
                 .parse::<u8>()
                 .map_err(|_| format!("invalid slot_id: {slot_str}"))?;
+            let slot_key_grouped = send_encrypted_cmd(reader, writer, sess, "bond_list")
+                .ok()
+                .and_then(|r| parse_bond_list_slot_key_grouped(&r, slot_id));
             let cmd = format!("bond_revoke {slot_id}");
             let reply = send_encrypted_cmd(reader, writer, sess, &cmd)?;
             if reply == "ok confirm_on_device" {
-                let rev_title = kestrel_core::companion::confirm_title(
+                await_physical_action(
+                    reader,
                     kestrel_core::companion::ConfirmModalKind::BondRevoke,
                     u16::from(slot_id),
-                );
-                await_physical_action(reader, rev_title.as_str(), "REVOKE_OK")
+                    slot_key_grouped.as_deref(),
+                    "REVOKE_OK",
+                )
             } else if reply.starts_with("ok ") {
                 Ok(reply)
             } else {
@@ -1356,13 +1419,12 @@ pub fn run_bonded_v2b_subcommand<R: BufRead, W: Write>(
             if reply != "ok confirm_on_device" {
                 return Err(format!("session_add rejected: {reply}"));
             }
+            let pk_grouped = format_key_fp_grouped(&pk);
             await_physical_action(
                 reader,
-                kestrel_core::companion::confirm_title(
-                    kestrel_core::companion::ConfirmModalKind::SessionAdd,
-                    0,
-                )
-                .as_str(),
+                kestrel_core::companion::ConfirmModalKind::SessionAdd,
+                0,
+                Some(pk_grouped.as_str()),
                 "SESSION_ADD_OK",
             )
         }
@@ -1388,25 +1450,27 @@ pub fn run_bonded_v2b_subcommand<R: BufRead, W: Write>(
             if reply != "ok confirm_on_device" {
                 return Err(format!("recovery_set rejected: {reply}"));
             }
-            let rot_title = kestrel_core::companion::confirm_title(
+            let rot_detail = format_key_fp_grouped(&issued.r_pub);
+            let ok_line = match await_physical_action_classified(
+                reader,
                 kestrel_core::companion::ConfirmModalKind::RecoverySet,
                 next_epoch.min(u32::from(u16::MAX)) as u16,
-            );
-            let ok_line =
-                match await_physical_action_classified(reader, rot_title.as_str(), "RECOVERY_OK") {
-                    Ok(line) => line,
-                    Err(PhysicalActionError::DeviceRejected(e)) => return Err(e),
-                    Err(PhysicalActionError::UnknownOutcome(e)) => {
-                        if let Some(staged) = issued.staged_backup {
-                            let kept = staged.preserve();
-                            return Err(format!(
-                                "{e} (staged 0600 backup preserved at {})",
-                                kept.display()
-                            ));
-                        }
-                        return Err(e);
+                Some(rot_detail.as_str()),
+                "RECOVERY_OK",
+            ) {
+                Ok(line) => line,
+                Err(PhysicalActionError::DeviceRejected(e)) => return Err(e),
+                Err(PhysicalActionError::UnknownOutcome(e)) => {
+                    if let Some(staged) = issued.staged_backup {
+                        let kept = staged.preserve();
+                        return Err(format!(
+                            "{e} (staged 0600 backup preserved at {})",
+                            kept.display()
+                        ));
                     }
-                };
+                    return Err(e);
+                }
+            };
             if let Some(staged) = issued.staged_backup {
                 staged.commit()?;
             }
@@ -1425,11 +1489,9 @@ pub fn run_bonded_v2b_subcommand<R: BufRead, W: Write>(
             }
             await_physical_action(
                 reader,
-                kestrel_core::companion::confirm_title(
-                    kestrel_core::companion::ConfirmModalKind::CompanionLock,
-                    0,
-                )
-                .as_str(),
+                kestrel_core::companion::ConfirmModalKind::CompanionLock,
+                0,
+                None,
                 "COMPANION_LOCKED",
             )
         }
@@ -1440,11 +1502,9 @@ pub fn run_bonded_v2b_subcommand<R: BufRead, W: Write>(
             }
             await_physical_action(
                 reader,
-                kestrel_core::companion::confirm_title(
-                    kestrel_core::companion::ConfirmModalKind::RecoveryClear,
-                    0,
-                )
-                .as_str(),
+                kestrel_core::companion::ConfirmModalKind::RecoveryClear,
+                0,
+                None,
                 "RECOVERY_CLEARED",
             )
         }
@@ -1455,11 +1515,9 @@ pub fn run_bonded_v2b_subcommand<R: BufRead, W: Write>(
             }
             let ok_line = await_physical_action(
                 reader,
-                kestrel_core::companion::confirm_title(
-                    kestrel_core::companion::ConfirmModalKind::BondedWipe,
-                    0,
-                )
-                .as_str(),
+                kestrel_core::companion::ConfirmModalKind::BondedWipe,
+                0,
+                None,
                 "WIPE_OK",
             )?;
             let _ = remove_pinned_radio(radios_path, port_path);
@@ -3733,7 +3791,7 @@ mod tests {
         // site MUST pass `confirm_title(...)` (never a raw string literal that could drift from
         // the `kestrel-core` modal title table).
         let prod_src = include_str!("v2b.rs")
-            .split("#[cfg(test)]")
+            .split("#[cfg(test)]\nmod tests")
             .next()
             .unwrap_or("");
         for stale in [
@@ -3770,11 +3828,354 @@ mod tests {
                 }
             }
         }
-        // And verify `confirm_title(` is wired at all 11 production call sites.
-        assert_eq!(
-            prod_src.matches("confirm_title(").count(),
-            11,
-            "M11: expected all 11 CLI confirm prompt sites to use kestrel_core::companion::confirm_title"
+        // And verify `ConfirmModalKind::` is wired at all 11 production confirm call sites
+        // (with `confirm_title` called centrally inside `format_confirm_prompt` / `await_physical_action_classified`).
+        assert!(
+            prod_src.matches("ConfirmModalKind::").count() >= 11,
+            "M11: expected all 11 CLI confirm prompt sites to pass typed ConfirmModalKind"
         );
+        assert_eq!(
+            parse_bond_list_slot_key_grouped(
+                "ok slots=2/4 0:0123456789abcdef:primary(self) 1:fedcba9876543210:phone",
+                1
+            )
+            .as_deref(),
+            Some("FEDC-BA98-7654-3210")
+        );
+    }
+
+    /// R-3 + W16 (A6 / M11): Execute EVERY CLI confirmation command path (`bond-add`,
+    /// `session-add`, `bond-revoke`, `recovery-rotate`, `companion-lock`, `recovery-clear`,
+    /// `wipe`, `enroll` with anchor & `--no-recovery`, `recover` unpair + rotate) against an
+    /// in-memory mock radio and assert the exact `Radio must show: <TITLE> / <XXXX-XXXX-XXXX-XXXX>`
+    /// banner emitted to the user. Kills W16 (wrong ConfirmModalKind on any command).
+    #[test]
+    #[allow(clippy::expect_used, clippy::indexing_slicing, clippy::too_many_lines)]
+    fn ui_modal_r3_w16_cli_executes_every_confirm_command_with_title_and_key() {
+        use std::os::unix::net::UnixStream;
+
+        fn last_banner() -> String {
+            LAST_CONFIRM_BANNER.with(|slot| slot.borrow().clone())
+        }
+        fn make_bonded_pair() -> (UnixStream, UnixStream, CompanionSession, CompanionSession) {
+            let (c_sock, s_sock) = UnixStream::pair().expect("pair");
+            let mut chs = CompanionHandshakeV2::new_initiator([0x31; 32], [0x32; 32], [0x33; 16])
+                .expect("init");
+            let mut nhs = CompanionHandshakeV2::new_responder([0x41; 32], [0x42; 32], [0x43; 16])
+                .expect("resp");
+            let mut m1 = [0u8; 32];
+            let n1 = chs.write_msg1(&mut m1).expect("m1");
+            nhs.read_msg1(&m1[..n1]).expect("r1");
+            let mut m2 = [0u8; 128];
+            let n2 = nhs.write_msg2(&mut m2).expect("m2");
+            chs.read_msg2(&m2[..n2]).expect("r2");
+            let mut m3 = [0u8; 80];
+            let (n3, pend) = chs.write_msg3(&mut m3).expect("m3");
+            let (mut s_sess, nonce_r) = nhs.read_msg3(&m3[..n3]).expect("r3");
+            let mut c_sess = pend.verify_reveal(nonce_r).expect("rev");
+            s_sess.set_authorized(true);
+            c_sess.set_authorized(true);
+            (c_sock, s_sock, c_sess, s_sess)
+        }
+
+        let dir = std::env::temp_dir().join(format!("kestrel_cli_r3_w16_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let radios_p = dir.join("known_radios.txt");
+
+        // 1. bond-add -> Radio must show: ADD BONDED SLOT? / 1122-3344-5566-7788
+        {
+            let target_pk = [
+                0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
+                0xFF, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D,
+                0x0E, 0x0F, 0x10, 0x20,
+            ];
+            let (c_sock, s_sock, mut c_sess, mut s_sess) = make_bonded_pair();
+            let srv = std::thread::spawn(move || {
+                let mut wr = s_sock.try_clone().expect("clone");
+                let mut rdr = BufReader::new(s_sock);
+                let cmd = mock_server_recv_msg(&mut rdr, &mut s_sess).expect("cmd");
+                assert!(cmd.starts_with("bond_add "));
+                mock_server_send_msg(&mut wr, &mut s_sess, "ok confirm_on_device");
+                let _ = writeln!(wr, "@KS BOND_ADD_OK");
+                let _ = wr.flush();
+            });
+            let mut c_wr = c_sock.try_clone().expect("clone");
+            let mut c_rdr = BufReader::new(c_sock);
+            let args = vec![encode_hex(&target_pk), "spare".to_string()];
+            let res = run_bonded_v2b_subcommand(
+                &mut c_rdr,
+                &mut c_wr,
+                &mut c_sess,
+                "bond-add",
+                &args,
+                &radios_p,
+                "/dev/mock_r3",
+                None,
+                KsrbKdfParams::FLOOR,
+                true,
+            );
+            assert!(res.is_ok(), "bond-add failed: {res:?}");
+            assert_eq!(
+                last_banner(),
+                "Radio must show: ADD BONDED SLOT? / 1122-3344-5566-7788"
+            );
+            assert!(srv.join().is_ok());
+        }
+
+        // 2. session-add -> Radio must show: ALLOW TEMP SESS? / AABB-CCDD-EEFF-0011
+        {
+            let temp_pk = [
+                0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+                0x88, 0x99, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C,
+                0x0D, 0x0E, 0x0F, 0x10,
+            ];
+            let (c_sock, s_sock, mut c_sess, mut s_sess) = make_bonded_pair();
+            let srv = std::thread::spawn(move || {
+                let mut wr = s_sock.try_clone().expect("clone");
+                let mut rdr = BufReader::new(s_sock);
+                let cmd = mock_server_recv_msg(&mut rdr, &mut s_sess).expect("cmd");
+                assert!(cmd.starts_with("session_add "));
+                mock_server_send_msg(&mut wr, &mut s_sess, "ok confirm_on_device");
+                let _ = writeln!(wr, "@KS SESSION_ADD_OK");
+                let _ = wr.flush();
+            });
+            let mut c_wr = c_sock.try_clone().expect("clone");
+            let mut c_rdr = BufReader::new(c_sock);
+            let args = vec![encode_hex(&temp_pk)];
+            let res = run_bonded_v2b_subcommand(
+                &mut c_rdr,
+                &mut c_wr,
+                &mut c_sess,
+                "session-add",
+                &args,
+                &radios_p,
+                "/dev/mock_r3",
+                None,
+                KsrbKdfParams::FLOOR,
+                true,
+            );
+            assert!(res.is_ok(), "session-add failed: {res:?}");
+            assert_eq!(
+                last_banner(),
+                "Radio must show: ALLOW TEMP SESS? / AABB-CCDD-EEFF-0011"
+            );
+            assert!(srv.join().is_ok());
+        }
+
+        // 3. bond-revoke 1 -> queries bond_list -> Radio must show: REVOKE SLOT 1? / FEDC-BA98-7654-3210
+        {
+            let (c_sock, s_sock, mut c_sess, mut s_sess) = make_bonded_pair();
+            let srv = std::thread::spawn(move || {
+                let mut wr = s_sock.try_clone().expect("clone");
+                let mut rdr = BufReader::new(s_sock);
+                let cmd1 = mock_server_recv_msg(&mut rdr, &mut s_sess).expect("cmd1");
+                assert_eq!(cmd1, "bond_list");
+                mock_server_send_msg(
+                    &mut wr,
+                    &mut s_sess,
+                    "ok slots=2/4 0:0123456789abcdef:primary(self) 1:fedcba9876543210:phone",
+                );
+                let cmd2 = mock_server_recv_msg(&mut rdr, &mut s_sess).expect("cmd2");
+                assert_eq!(cmd2, "bond_revoke 1");
+                mock_server_send_msg(&mut wr, &mut s_sess, "ok confirm_on_device");
+                let _ = writeln!(wr, "@KS REVOKE_OK slot=1");
+                let _ = wr.flush();
+            });
+            let mut c_wr = c_sock.try_clone().expect("clone");
+            let mut c_rdr = BufReader::new(c_sock);
+            let args = vec!["1".to_string()];
+            let res = run_bonded_v2b_subcommand(
+                &mut c_rdr,
+                &mut c_wr,
+                &mut c_sess,
+                "bond-revoke",
+                &args,
+                &radios_p,
+                "/dev/mock_r3",
+                None,
+                KsrbKdfParams::FLOOR,
+                true,
+            );
+            assert!(res.is_ok(), "bond-revoke failed: {res:?}");
+            assert_eq!(
+                last_banner(),
+                "Radio must show: REVOKE SLOT 1? / FEDC-BA98-7654-3210"
+            );
+            assert!(srv.join().is_ok());
+        }
+
+        // 4. recovery-rotate (epoch 1 -> #2) -> Radio must show: SET RECOVERY #2 / <r_pub grouped>
+        {
+            let (c_sock, s_sock, mut c_sess, mut s_sess) = make_bonded_pair();
+            let srv = std::thread::spawn(move || {
+                let mut wr = s_sock.try_clone().expect("clone");
+                let mut rdr = BufReader::new(s_sock);
+                let c1 = mock_server_recv_msg(&mut rdr, &mut s_sess).expect("c1");
+                assert_eq!(c1, "enroll_status");
+                let st = format!(
+                    "ok enrolled_before=1 fresh=0 factory_anchor=0 anchor_epoch=1 local_confirm=1 companion_locked=0 node_id={} key_fp={} role=client pins=0 gw_peers=0 rules=0 admins=0 ble_allow=0 ble_uplink=0 groups=0 bridge=0 ble_bridge=0 region=US915 txpwr=10 trust_digest={}",
+                    encode_hex(&[0x11u8; 8]),
+                    encode_hex(&[0x22u8; 8]),
+                    encode_hex(&[0x33u8; 32]),
+                );
+                mock_server_send_msg(&mut wr, &mut s_sess, &st);
+                let c2 = mock_server_recv_msg(&mut rdr, &mut s_sess).expect("c2");
+                let rpub_hex = c2
+                    .split_ascii_whitespace()
+                    .nth(2)
+                    .expect("r_pub")
+                    .to_string();
+                mock_server_send_msg(&mut wr, &mut s_sess, "ok confirm_on_device");
+                let _ = writeln!(wr, "@KS RECOVERY_OK epoch=2");
+                let _ = wr.flush();
+                rpub_hex
+            });
+            let mut c_wr = c_sock.try_clone().expect("clone");
+            let mut c_rdr = BufReader::new(c_sock);
+            let res = run_bonded_v2b_subcommand(
+                &mut c_rdr,
+                &mut c_wr,
+                &mut c_sess,
+                "recovery-rotate",
+                &[],
+                &radios_p,
+                "/dev/mock_r3",
+                None,
+                KsrbKdfParams::FLOOR,
+                true,
+            );
+            assert!(res.is_ok(), "recovery-rotate failed: {res:?}");
+            let rpub_hex = srv.join().expect("srv");
+            let rpub_bytes = decode_hex(&rpub_hex).expect("hex");
+            assert_eq!(
+                last_banner(),
+                format!(
+                    "Radio must show: SET RECOVERY #2 / {}",
+                    format_key_fp_grouped(&rpub_bytes)
+                )
+            );
+        }
+
+        // 5. companion-lock, recovery-clear, wipe -> exact titles with zero drift
+        for (subcmd, wire_cmd, ok_evt, expected_banner) in [
+            (
+                "companion-lock",
+                "companion_lock",
+                "@KS COMPANION_LOCKED",
+                "Radio must show: LOCK COMPANION?",
+            ),
+            (
+                "recovery-clear",
+                "recovery_clear",
+                "@KS RECOVERY_CLEARED",
+                "Radio must show: CLEAR RECOVERY?",
+            ),
+            (
+                "wipe",
+                "wipe",
+                "@KS WIPE_OK",
+                "Radio must show: CONFIRM FULL WIPE?",
+            ),
+        ] {
+            let (c_sock, s_sock, mut c_sess, mut s_sess) = make_bonded_pair();
+            let exp_wire = wire_cmd.to_string();
+            let evt = ok_evt.to_string();
+            let srv = std::thread::spawn(move || {
+                let mut wr = s_sock.try_clone().expect("clone");
+                let mut rdr = BufReader::new(s_sock);
+                let c = mock_server_recv_msg(&mut rdr, &mut s_sess).expect("cmd");
+                assert_eq!(c, exp_wire);
+                mock_server_send_msg(&mut wr, &mut s_sess, "ok confirm_on_device");
+                let _ = writeln!(wr, "{evt}");
+                let _ = wr.flush();
+            });
+            let mut c_wr = c_sock.try_clone().expect("clone");
+            let mut c_rdr = BufReader::new(c_sock);
+            let res = run_bonded_v2b_subcommand(
+                &mut c_rdr,
+                &mut c_wr,
+                &mut c_sess,
+                subcmd,
+                &[],
+                &radios_p,
+                "/dev/mock_r3",
+                None,
+                KsrbKdfParams::FLOOR,
+                true,
+            );
+            assert!(res.is_ok(), "{subcmd} failed: {res:?}");
+            assert_eq!(last_banner(), expected_banner);
+            assert!(srv.join().is_ok());
+        }
+
+        // 6. enroll_commit (with anchor AND --no-recovery) -> exact title + anchor key / NO ANCHOR
+        for no_rec in [false, true] {
+            let (c_sock, s_sock, mut c_sess, mut s_sess) = make_bonded_pair();
+            c_sess.set_authorized(false);
+            let srv = std::thread::spawn(move || {
+                let mut wr = s_sock.try_clone().expect("clone");
+                let mut rdr = BufReader::new(s_sock);
+                let _ = writeln!(wr, "@KS AUTH_OK");
+                let _ = wr.flush();
+                let mut pin_line = String::new();
+                let _ = rdr.read_line(&mut pin_line);
+                assert_eq!(pin_line.trim(), "@KS PINNED enroll");
+                let _ = writeln!(wr, "@KS PIN_OK enrolling=1");
+                let _ = wr.flush();
+                let c1 = mock_server_recv_msg(&mut rdr, &mut s_sess).expect("c1");
+                assert_eq!(c1, "enroll_status");
+                let st = format!(
+                    "ok enrolled_before=0 fresh=1 factory_anchor=0 anchor_epoch=0 local_confirm=1 companion_locked=0 node_id={} key_fp={} role=client pins=0 gw_peers=0 rules=0 admins=0 ble_allow=0 ble_uplink=0 groups=0 bridge=0 ble_bridge=0 region=UNSET txpwr=10 trust_digest={}",
+                    encode_hex(&[0x55u8; 8]),
+                    encode_hex(&[0x66u8; 8]),
+                    encode_hex(&[0x77u8; 32]),
+                );
+                mock_server_send_msg(&mut wr, &mut s_sess, &st);
+                let c2 = mock_server_recv_msg(&mut rdr, &mut s_sess).expect("c2");
+                mock_server_send_msg(&mut wr, &mut s_sess, "ok confirm_on_device");
+                let _ = writeln!(
+                    wr,
+                    "@KS ENROLL_OK bonded=true anchor={} epoch={}",
+                    u8::from(!no_rec),
+                    u8::from(!no_rec)
+                );
+                let _ = wr.flush();
+                c2
+            });
+            let mut c_wr = c_sock.try_clone().expect("clone");
+            let mut c_rdr = BufReader::new(c_sock);
+            let res = run_enroll_flow(
+                &mut c_rdr,
+                &mut c_wr,
+                &mut c_sess,
+                &radios_p,
+                "/dev/mock_r3_enroll",
+                no_rec,
+                false,
+                None,
+                KsrbKdfParams::FLOOR,
+                true,
+            );
+            assert!(res.is_ok(), "enroll(no_rec={no_rec}) failed: {res:?}");
+            let c2 = srv.join().expect("srv");
+            if no_rec {
+                assert_eq!(
+                    last_banner(),
+                    "Radio must show: ENROLL COMMIT 3/3 / NO ANCHOR"
+                );
+            } else {
+                let rpub_hex = c2.split_ascii_whitespace().nth(2).expect("r_pub");
+                let rpub_bytes = decode_hex(rpub_hex).expect("hex");
+                assert_eq!(
+                    last_banner(),
+                    format!(
+                        "Radio must show: ENROLL COMMIT 3/3 / {}",
+                        format_key_fp_grouped(&rpub_bytes)
+                    )
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

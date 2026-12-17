@@ -889,6 +889,7 @@ pub fn epaper_significant_hash(s: &DisplayState) -> u32 {
             u8::from(s.persisted),
             u8::from(s.pending_pairing),
             u8::from(s.pending_confirm),
+            u8::from(s.tentative_pin),
             u8::from(s.dev_mode),
             u8::from(s.ble_connected),
             u8::from(s.gw_bridge_master),
@@ -2209,6 +2210,11 @@ pub struct BenchApp<
     /// Monotonic timestamp when `display.visible_confirm_seq()` first confirmed the active
     /// non-SAS confirm modal on-glass (`A7`, mirrors `pairing_sas_visible_since`).
     pending_confirm_visible_since: Option<(u32, u64)>,
+    /// Latched sequence token once `display.visible_confirm_seq()` has confirmed drawing the
+    /// active confirm modal at least once (`S-3`: allows an already-armed hold that spans an
+    /// e-paper 30 s bucket refresh BUSY window to complete on release while still failing closed
+    /// for any confirm that was never drawn).
+    pending_confirm_ever_drawn: Option<u32>,
     /// Last `UiModal::epaper_hash_fingerprint()` flushed or observed in `poll()` (`A8`).
     last_modal_epaper_fp: u32,
     /// Monotonic timestamp when `@KS XX2V2` was emitted (expired after `10 s` if `@KS XX3V2` does
@@ -2596,6 +2602,7 @@ impl<
             pending_confirm_started_ms: 0,
             pending_confirm_hold_armed: false,
             pending_confirm_visible_since: None,
+            pending_confirm_ever_drawn: None,
             last_modal_epaper_fp: 0,
             pending_xx_started_ms: 0,
             pairing_requested_ms: 0,
@@ -5092,6 +5099,11 @@ impl<
         if !ui_modal::confirm_visible_matches(self.pending_confirm_seq, visible) {
             return None;
         }
+        self.pending_confirm_ever_drawn = Some(self.pending_confirm_seq);
+        if !matches!(self.pending_confirm_visible_since, Some((s, _)) if s == self.pending_confirm_seq)
+        {
+            self.pending_confirm_visible_since = Some((self.pending_confirm_seq, now));
+        }
         self.pending_confirm_hold_armed = true;
         Some(self.pending_confirm_seq)
     }
@@ -5141,8 +5153,9 @@ impl<
             self.pending_confirm_hold_armed = false;
             return false;
         }
+        let ever_drawn = self.pending_confirm_ever_drawn == Some(expected);
         let visible = self.display.visible_confirm_seq();
-        if !ui_modal::confirm_visible_matches(expected, visible) {
+        if !ever_drawn && !ui_modal::confirm_visible_matches(expected, visible) {
             self.pending_confirm_hold_armed = false;
             return false;
         }
@@ -5436,28 +5449,25 @@ impl<
             .is_ok()
     }
 
-    fn arm_pending_confirm(
-        &mut self,
-        action: PendingPhysicalConfirm,
-        headline: &str,
-        detail: &str,
-        now: u64,
-    ) {
+    fn arm_pending_confirm(&mut self, action: PendingPhysicalConfirm, now: u64) {
         let next_seq = self.pending_confirm_seq.wrapping_add(1);
         self.pending_confirm_seq = if next_seq == 0 { 1 } else { next_seq };
         self.pending_confirm = Some(action);
         self.pending_confirm_started_ms = now.max(1);
         self.pending_confirm_hold_armed = false;
         self.pending_confirm_visible_since = None;
+        self.pending_confirm_ever_drawn = None;
         self.ui_page = 0;
-        self.write_headline_raw(headline);
-        self.write_last_msg_raw(detail);
+        // S-2: never write legacy confirm details into `last_msg`; the pure-state `UiModal`
+        // is the sole source of confirm titles and 64-bit key fingerprints.
+        self.write_last_msg_raw("");
         self.flush_display(now);
         if ui_modal::confirm_visible_matches(
             self.pending_confirm_seq,
             self.display.visible_confirm_seq(),
         ) {
             self.pending_confirm_visible_since = Some((self.pending_confirm_seq, now));
+            self.pending_confirm_ever_drawn = Some(self.pending_confirm_seq);
         }
     }
 
@@ -5983,6 +5993,7 @@ impl<
         if self.pending_confirm.is_some() {
             let seq = self.pending_confirm_seq;
             if ui_modal::confirm_visible_matches(seq, self.display.visible_confirm_seq()) {
+                self.pending_confirm_ever_drawn = Some(seq);
                 if !matches!(self.pending_confirm_visible_since, Some((s, _)) if s == seq) {
                     self.pending_confirm_visible_since = Some((seq, now));
                 }
@@ -5991,6 +6002,7 @@ impl<
             }
         } else {
             self.pending_confirm_visible_since = None;
+            self.pending_confirm_ever_drawn = None;
         }
 
         // Machine timer (`RFC-0005 §2.2` `T_XX2_XX3`): expire any in-flight `XX2V2 -> XX3V2`
@@ -10775,20 +10787,8 @@ impl<
                 {
                     let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR pairing_pending");
                 } else {
-                    let mut fp8 = [0u8; 8];
-                    fp8.copy_from_slice(&new_s_pub[..8]);
-                    let mut fp_hex = [0u8; 16];
-                    encode_hex_8(&fp8, &mut fp_hex);
-                    let mut detail = FixedStr::<24>::new();
-                    let _ = write!(
-                        detail,
-                        "NEW {}",
-                        core::str::from_utf8(&fp_hex).unwrap_or("?")
-                    );
                     self.arm_pending_confirm(
                         PendingPhysicalConfirm::RecoverUnpair { new_s_pub },
-                        "RECOVER UNPAIR?",
-                        detail.as_str(),
                         now,
                     );
                     let _ = writeln!(ConsoleWriter(&mut self.console), "@KS RECOVER_READY");
@@ -10887,12 +10887,7 @@ impl<
                             } else if self.pending_confirm.is_some() {
                                 let _ = write!(reply_buf, "err confirm_pending");
                             } else {
-                                self.arm_pending_confirm(
-                                    PendingPhysicalConfirm::EnrollWipe,
-                                    "CONFIRM FULL WIPE?",
-                                    "Hold button to wipe",
-                                    now,
-                                );
+                                self.arm_pending_confirm(PendingPhysicalConfirm::EnrollWipe, now);
                                 let _ = write!(reply_buf, "ok confirm_on_device");
                             }
                         }
@@ -10969,25 +10964,11 @@ impl<
                                             if !existing_ok {
                                                 let _ = write!(reply_buf, "err not_factory_fresh");
                                             } else {
-                                                let mut detail = FixedStr::<24>::new();
-                                                if let Some(rp) = new_anc_opt {
-                                                    let mut anc4 = [0u8; 8];
-                                                    let _ = encode_hex(&rp[..4], &mut anc4);
-                                                    let _ = write!(
-                                                        detail,
-                                                        "ANCHOR {}",
-                                                        core::str::from_utf8(&anc4).unwrap_or("?")
-                                                    );
-                                                } else {
-                                                    let _ = write!(detail, "NO ANCHOR");
-                                                }
                                                 self.arm_pending_confirm(
                                                     PendingPhysicalConfirm::EnrollCommit {
                                                         anchor: new_anc_opt,
                                                         peer_static,
                                                     },
-                                                    "CONFIRM ENROLL",
-                                                    detail.as_str(),
                                                     now,
                                                 );
                                                 let _ = write!(reply_buf, "ok confirm_on_device");
@@ -11009,15 +10990,8 @@ impl<
                             } else if self.pending_confirm.is_some() {
                                 let _ = write!(reply_buf, "err confirm_pending");
                             } else {
-                                let detail = if board_supports_local_ui_unlock(self.board_name) {
-                                    "Local UI unlock"
-                                } else {
-                                    "Wipe-only unlock!"
-                                };
                                 self.arm_pending_confirm(
                                     PendingPhysicalConfirm::EnrollLockStandalone,
-                                    "LOCK STANDALONE?",
-                                    detail,
                                     now,
                                 );
                                 let _ = write!(reply_buf, "ok confirm_on_device");
@@ -11033,15 +11007,8 @@ impl<
                             } else if self.pending_confirm.is_some() {
                                 let _ = write!(reply_buf, "err confirm_pending");
                             } else {
-                                let detail = if board_supports_local_ui_unlock(self.board_name) {
-                                    "Local UI unlock"
-                                } else {
-                                    "Wipe-only unlock!"
-                                };
                                 self.arm_pending_confirm(
                                     PendingPhysicalConfirm::CompanionLock,
-                                    "LOCK COMPANION?",
-                                    detail,
                                     now,
                                 );
                                 let _ = write!(reply_buf, "ok confirm_on_device");
@@ -11114,24 +11081,12 @@ impl<
                                         if let Some(dst) = label.get_mut(..lb.len()) {
                                             dst.copy_from_slice(lb);
                                         }
-                                        let mut fp8 = [0u8; 8];
-                                        fp8.copy_from_slice(&new_s_pub[..8]);
-                                        let mut fp_hex = [0u8; 16];
-                                        encode_hex_8(&fp8, &mut fp_hex);
-                                        let mut detail = FixedStr::<24>::new();
-                                        let _ = write!(
-                                            detail,
-                                            "NEW {}",
-                                            core::str::from_utf8(&fp_hex).unwrap_or("?")
-                                        );
                                         self.arm_pending_confirm(
                                             PendingPhysicalConfirm::BondAdd {
                                                 new_s_pub,
                                                 label,
                                                 label_len: lb.len() as u8,
                                             },
-                                            "ADD COMPANION?",
-                                            detail.as_str(),
                                             now,
                                         );
                                         let _ = write!(reply_buf, "ok confirm_on_device");
@@ -11170,24 +11125,11 @@ impl<
                                     } else if self.pending_confirm.is_some() {
                                         let _ = write!(reply_buf, "err confirm_pending");
                                     } else {
-                                        let mut fp8 = [0u8; 8];
-                                        fp8.copy_from_slice(&target_slot.s_pub[..8]);
-                                        let mut fp_hex = [0u8; 16];
-                                        encode_hex_8(&fp8, &mut fp_hex);
-                                        let mut hl = FixedStr::<24>::new();
-                                        let _ = write!(hl, "REVOKE SLOT {}?", target_id);
-                                        let mut detail = FixedStr::<24>::new();
-                                        let _ = write!(
-                                            detail,
-                                            "KEY {}",
-                                            core::str::from_utf8(&fp_hex).unwrap_or("?")
-                                        );
+                                        let _ = target_slot;
                                         self.arm_pending_confirm(
                                             PendingPhysicalConfirm::BondRevoke {
                                                 slot_id: target_id,
                                             },
-                                            hl.as_str(),
-                                            detail.as_str(),
                                             now,
                                         );
                                         let _ = write!(reply_buf, "ok confirm_on_device");
@@ -11212,20 +11154,8 @@ impl<
                                 if kestrel_core::crypto::is_low_order_x25519(&temp_s_pub) {
                                     let _ = write!(reply_buf, "err invalid_pubkey");
                                 } else {
-                                    let mut fp8 = [0u8; 8];
-                                    fp8.copy_from_slice(&temp_s_pub[..8]);
-                                    let mut fp_hex = [0u8; 16];
-                                    encode_hex_8(&fp8, &mut fp_hex);
-                                    let mut detail = FixedStr::<24>::new();
-                                    let _ = write!(
-                                        detail,
-                                        "NEW {}",
-                                        core::str::from_utf8(&fp_hex).unwrap_or("?")
-                                    );
                                     self.arm_pending_confirm(
                                         PendingPhysicalConfirm::SessionAdd { temp_s_pub },
-                                        "ALLOW TEMP SESS?",
-                                        detail.as_str(),
                                         now,
                                     );
                                     let _ = write!(reply_buf, "ok confirm_on_device");
@@ -11258,26 +11188,8 @@ impl<
                                         {
                                             let _ = write!(reply_buf, "err recovery_pop_invalid");
                                         } else {
-                                            let next_ep = self
-                                                .companion
-                                                .anchor()
-                                                .map_or(1, |a| a.epoch.saturating_add(1).max(1));
-                                            let mut hl = FixedStr::<24>::new();
-                                            let _ = write!(hl, "SET RECOVERY #{}?", next_ep);
-                                            let mut fp8 = [0u8; 8];
-                                            fp8.copy_from_slice(&new_r_pub[..8]);
-                                            let mut fp_hex = [0u8; 16];
-                                            encode_hex_8(&fp8, &mut fp_hex);
-                                            let mut detail = FixedStr::<24>::new();
-                                            let _ = write!(
-                                                detail,
-                                                "ANC {}",
-                                                core::str::from_utf8(&fp_hex).unwrap_or("?")
-                                            );
                                             self.arm_pending_confirm(
                                                 PendingPhysicalConfirm::RecoverySet { new_r_pub },
-                                                hl.as_str(),
-                                                detail.as_str(),
                                                 now,
                                             );
                                             let _ = write!(reply_buf, "ok confirm_on_device");
@@ -11303,8 +11215,6 @@ impl<
                             } else {
                                 self.arm_pending_confirm(
                                     PendingPhysicalConfirm::RecoveryClear,
-                                    "CLEAR RECOVERY?",
-                                    "Hold button to clear",
                                     now,
                                 );
                                 let _ = write!(reply_buf, "ok confirm_on_device");
@@ -11318,12 +11228,7 @@ impl<
                             } else if self.pending_confirm.is_some() {
                                 let _ = write!(reply_buf, "err confirm_pending");
                             } else {
-                                self.arm_pending_confirm(
-                                    PendingPhysicalConfirm::BondedWipe,
-                                    "CONFIRM FULL WIPE?",
-                                    "Hold button to wipe",
-                                    now,
-                                );
+                                self.arm_pending_confirm(PendingPhysicalConfirm::BondedWipe, now);
                                 let _ = write!(reply_buf, "ok confirm_on_device");
                             }
                         }

@@ -838,8 +838,12 @@ impl DisplaySink for Ssd1681Epaper<'_> {
                 self.draw_text(4, 92, 1, l4.as_str(), fg_w, bg_w);
                 self.fill_rect(4, 102, WIDTH - 8, 1, fg_w);
 
-                let hl = core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[]))
-                    .unwrap_or("");
+                let hl = if s.tentative_pin {
+                    "PINNING..."
+                } else {
+                    core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[]))
+                        .unwrap_or("")
+                };
                 self.draw_text(4, 106, 1, hl, fg_w, bg_w);
 
                 let msg = core::str::from_utf8(s.last_msg.get(..s.last_msg_len).unwrap_or(&[]))

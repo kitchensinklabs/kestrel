@@ -2259,4 +2259,16 @@ mod tests {
             Ok((ref sess, true)) if sess.is_authorized()
         ));
     }
+
+    /// A6 / W17: `format_radio_key_grouped` must preserve all 64 bits (`16` uppercase hex chars,
+    /// `XXXX-XXXX-XXXX-XXXX`) with zero truncation of the trailing 16 bits.
+    #[test]
+    fn ui_modal_a6_format_radio_key_grouped_full_64_bits_kills_w17() {
+        let key = [
+            0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0xFE, 0xDC, 0xBA, 0x98,
+        ];
+        assert_eq!(format_radio_key_grouped(&key), "1234-5678-9ABC-DEF0");
+        let alt = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x13, 0x57];
+        assert_eq!(format_radio_key_grouped(&alt), "AABB-CCDD-EEFF-1357");
+    }
 }
