@@ -129,8 +129,9 @@ use kestrel_core::piconet::{
 };
 use kestrel_core::recovery::{
     is_valid_slot_label, verify_recovery_pop, CompanionLock, CompanionSlot, CompanionSlots,
-    EnrollMeta, RecoveryAnchor, TrustDigestHasher, KCL1_LEN, KCS1_MAX_LEN, KEM1_LEN, KRA1_LEN,
-    MAX_COMPANION_SLOTS, MAX_SLOT_LABEL_LEN,
+    EnrollMeta, RecoveryAnchor, TrustDigestHasher, COMPANION_LOCK_STORAGE_KEY,
+    COMPANION_SLOTS_STORAGE_KEY, ENROLL_META_STORAGE_KEY, KCL1_LEN, KCS1_MAX_LEN, KEM1_LEN,
+    KRA1_LEN, MAX_COMPANION_SLOTS, MAX_SLOT_LABEL_LEN, RECOVERY_ANCHOR_STORAGE_KEY,
 };
 use kestrel_core::routing::{NodeRole, RegionId, RegionProfile, RelaySeenRing};
 use kestrel_core::wire::{
@@ -163,11 +164,13 @@ const ROLE_STORAGE_KEY: &str = "role.bin";
 const REGION_STORAGE_KEY: &str = "region.bin";
 const FLAVOUR_STORAGE_KEY: &str = "flavour.bin";
 const COMPANION_CLIENT_STORAGE_KEY: &str = "companion_pub.bin";
-const COMPANION_SLOTS_STORAGE_KEY: &str = "companion_slots.bin";
-const RECOVERY_ANCHOR_STORAGE_KEY: &str = "recovery_anchor.bin";
-const ENROLL_META_STORAGE_KEY: &str = "enroll_meta.bin";
-const COMPANION_LOCK_STORAGE_KEY: &str = "companion_lock.bin";
 const GW_PEERS_STORAGE_KEY: &str = "gw_peers.bin";
+const BENCH_NODE_PEER_CAP: usize = 16;
+const BENCH_NODE_SESSION_CAP: usize = 8;
+const BENCH_NODE_GROUP_CAP: usize = 2;
+const BENCH_ADMIN_CAP: usize = 4;
+const BENCH_ADMIN_NONCE_CAP: usize = 2;
+const BENCH_GW_PEER_CAP: usize = 4;
 const UI_PREFS_STORAGE_KEY: &str = "ui_prefs.bin";
 const BLE_CFG_STORAGE_KEY: &str = "ble_cfg.bin";
 const BLE_CFG_MAGIC_V1: [u8; 4] = *b"KBC1";
@@ -867,6 +870,7 @@ pub fn epaper_significant_hash(s: &DisplayState) -> u32 {
             u8::from(s.radio_ok),
             u8::from(s.persisted),
             u8::from(s.pending_pairing),
+            u8::from(s.pending_confirm),
             u8::from(s.dev_mode),
             u8::from(s.ble_connected),
             u8::from(s.gw_bridge_master),
@@ -2136,7 +2140,7 @@ pub struct BenchApp<
     region_configured: bool,
     /// `true` once `role.bin` was explicitly persisted/changed from virgin build default (`E4` / `R2`).
     role_configured: bool,
-    node: KestrelNode<16, 8, 2>,
+    node: KestrelNode<BENCH_NODE_PEER_CAP, BENCH_NODE_SESSION_CAP, BENCH_NODE_GROUP_CAP>,
     companion: CompanionServer,
     /// Cached 16-char lowercase hex prefix (first 8 bytes) of this radio's Noise_XX static pubkey
     /// (computed once at boot to avoid X25519 scalar multiplies on every `flush_display`).
@@ -2161,6 +2165,9 @@ pub struct BenchApp<
     recover_fail_streak: u8,
     /// Active non-SAS physical confirmation action (`90 s` / `95 s` grace).
     pending_confirm: Option<PendingPhysicalConfirm>,
+    /// Monotonic generation token for `pending_confirm` so only a physical press that began
+    /// AFTER this exact confirmation prompt appeared can approve or reject it (`S-2`).
+    pending_confirm_seq: u32,
     /// Monotonic start (`ms`) of `pending_confirm`.
     pending_confirm_started_ms: u64,
     /// True while a physical hold armed on `pending_confirm` before 90 s is still in flight.
@@ -2272,7 +2279,7 @@ pub struct BenchApp<
     /// Tracks peers that explicitly delivered a custom Mode A `SenderKeyDist` in this session
     /// so bench-dev beacon/epoch refresh never overwrites a live custom SKD for the same epoch.
     peer_custom_skd: [bool; 16],
-    admin_gate: AdminController<4, 2>,
+    admin_gate: AdminController<BENCH_ADMIN_CAP, BENCH_ADMIN_NONCE_CAP>,
     last_admin_challenge: Option<([u8; 8], [u8; 16])>,
     bridge: OpaqueBridge<8>,
     bridge_enabled: bool,
@@ -2546,6 +2553,7 @@ impl<
             temp_session_target_until_ms: 0,
             recover_fail_streak: 0,
             pending_confirm: None,
+            pending_confirm_seq: 0,
             pending_confirm_started_ms: 0,
             pending_confirm_hold_armed: false,
             pending_xx_started_ms: 0,
@@ -4877,6 +4885,85 @@ impl<
         self.pending_confirm.is_some()
     }
 
+    /// Snapshot the active non-SAS confirmation generation token on button press-down (`S-2`).
+    ///
+    /// Returns `Some(seq)` ONLY when a non-SAS physical confirmation is already pending and
+    /// still within its `90 s` human window, latching `pending_confirm_hold_armed = true` so a
+    /// hold that starts before `90 s` gets the full `95 s` grace window to complete.
+    pub fn pending_confirm_armed_on_press(&mut self) -> Option<u32> {
+        if self.pending_confirm.is_none() || self.companion.has_pending_unauth() {
+            return None;
+        }
+        let now = self.clock.now_ms();
+        if self.pending_confirm_started_ms > 0
+            && now.saturating_sub(self.pending_confirm_started_ms)
+                >= COMPANION_PAIR_CONFIRM_TIMEOUT_MS
+        {
+            return None;
+        }
+        self.pending_confirm_hold_armed = true;
+        Some(self.pending_confirm_seq)
+    }
+
+    /// Snapshot the active non-SAS confirmation generation token for touchscreen boards ONLY
+    /// after the prompt has dwelled on-glass for at least `min_dwell_ms` (and within `90 s`).
+    #[must_use]
+    pub fn pending_confirm_ready_with_dwell(&self, min_dwell_ms: u64) -> Option<u32> {
+        if self.pending_confirm.is_none() || self.companion.has_pending_unauth() {
+            return None;
+        }
+        let now = self.clock.now_ms();
+        let elapsed = now.saturating_sub(self.pending_confirm_started_ms);
+        if self.pending_confirm_started_ms > 0 && elapsed >= COMPANION_PAIR_CONFIRM_TIMEOUT_MS {
+            return None;
+        }
+        if elapsed >= min_dwell_ms {
+            Some(self.pending_confirm_seq)
+        } else {
+            None
+        }
+    }
+
+    /// Latch `pending_confirm_hold_armed` when a touchscreen hold begins on an already
+    /// dwell-armed non-SAS confirmation prompt (engaging the `95 s` hold grace window).
+    pub fn mark_pending_confirm_hold_armed(&mut self, seq: u32) {
+        if self.pending_confirm.is_some() && self.pending_confirm_seq == seq {
+            self.pending_confirm_hold_armed = true;
+        }
+    }
+
+    /// Clear any active in-progress non-SAS confirm hold latch on release or slide-off.
+    pub fn clear_pending_confirm_hold_arm(&mut self) {
+        self.pending_confirm_hold_armed = false;
+    }
+
+    /// Physically confirm an awaiting non-SAS action ONLY if the button/touch press began AFTER
+    /// this exact confirmation prompt appeared (`S-2`).
+    pub fn confirm_pending_action_if_armed(&mut self, armed_seq: Option<u32>) -> bool {
+        let Some(expected) = armed_seq else {
+            self.pending_confirm_hold_armed = false;
+            return false;
+        };
+        if self.pending_confirm.is_none() || self.pending_confirm_seq != expected {
+            self.pending_confirm_hold_armed = false;
+            return false;
+        }
+        self.confirm_pending_action()
+    }
+
+    /// Explicitly reject an awaiting non-SAS action ONLY if the button/touch press began AFTER
+    /// this exact confirmation prompt appeared (`S-2`).
+    pub fn reject_pending_action_if_armed(&mut self, armed_seq: Option<u32>) -> bool {
+        self.pending_confirm_hold_armed = false;
+        let Some(expected) = armed_seq else {
+            return false;
+        };
+        if self.pending_confirm.is_none() || self.pending_confirm_seq != expected {
+            return false;
+        }
+        self.reject_pending_action()
+    }
+
     /// Open the physical `120 s` `ENROLL_WINDOW` (e.g. `3 s` button hold or UI menu, `E1`, `R3`).
     ///
     /// - Refuses when `companion_locked == true` (`E2`) or when a physical confirm is already armed.
@@ -5005,7 +5092,13 @@ impl<
         );
 
         // Pinned contact IDs (sorted ascending; observed beacons excluded).
-        let mut pins = [[0u8; 8]; 16];
+        const {
+            assert!(BENCH_NODE_PEER_CAP == 16);
+            assert!(BENCH_GW_PEER_CAP == 4);
+            assert!(BENCH_NODE_GROUP_CAP == 2);
+            assert!(BENCH_ADMIN_CAP == 4);
+        }
+        let mut pins = [[0u8; 8]; BENCH_NODE_PEER_CAP];
         let mut pin_n = 0usize;
         for rec in self.node.keystore().pinned_iter() {
             if let Some(dst) = pins.get_mut(pin_n) {
@@ -5019,7 +5112,7 @@ impl<
         }
 
         // Designated gateway peer IDs (sorted ascending).
-        let mut gws = [[0u8; 8]; 4];
+        let mut gws = [[0u8; 8]; BENCH_GW_PEER_CAP];
         let mut gw_n = 0usize;
         for pid in self.gateway_peers.iter().flatten() {
             if let Some(dst) = gws.get_mut(gw_n) {
@@ -5059,9 +5152,9 @@ impl<
         }
 
         // Public 4-byte group_tags ONLY (ZERO secret key bytes!).
-        let mut gids = [[0u8; 4]; 2];
+        let mut gids = [[0u8; 4]; BENCH_NODE_GROUP_CAP];
         let mut grp_n = 0usize;
-        for idx in 0..2 {
+        for idx in 0..BENCH_NODE_GROUP_CAP {
             if let Some(g) = self.node.group(idx) {
                 if let Some(dst) = gids.get_mut(grp_n) {
                     *dst = *g.group_tag();
@@ -5075,7 +5168,7 @@ impl<
         }
 
         // Remote mesh-admin Ed25519 public keys (sorted ascending).
-        let mut admins = [[0u8; 32]; 4];
+        let mut admins = [[0u8; 32]; BENCH_ADMIN_CAP];
         let mut adm_n = 0usize;
         for pk in self.admin_gate.admin_pubkeys_iter() {
             if let Some(dst) = admins.get_mut(adm_n) {
@@ -5140,6 +5233,8 @@ impl<
         detail: &str,
         now: u64,
     ) {
+        let next_seq = self.pending_confirm_seq.wrapping_add(1);
+        self.pending_confirm_seq = if next_seq == 0 { 1 } else { next_seq };
         self.pending_confirm = Some(action);
         self.pending_confirm_started_ms = now.max(1);
         self.pending_confirm_hold_armed = false;
@@ -10389,23 +10484,30 @@ impl<
             CompanionReply::RecoverProofVerified { new_s_pub } => {
                 self.recover_chal_started_ms = 0;
                 self.recover_fail_streak = 0;
-                let mut fp8 = [0u8; 8];
-                fp8.copy_from_slice(&new_s_pub[..8]);
-                let mut fp_hex = [0u8; 16];
-                encode_hex_8(&fp8, &mut fp_hex);
-                let mut detail = FixedStr::<24>::new();
-                let _ = write!(
-                    detail,
-                    "NEW {}",
-                    core::str::from_utf8(&fp_hex).unwrap_or("?")
-                );
-                self.arm_pending_confirm(
-                    PendingPhysicalConfirm::RecoverUnpair { new_s_pub },
-                    "RECOVER UNPAIR?",
-                    detail.as_str(),
-                    now,
-                );
-                let _ = writeln!(ConsoleWriter(&mut self.console), "@KS RECOVER_READY");
+                if self.pending_confirm.is_some()
+                    || self.companion.has_pending_unauth()
+                    || self.companion.has_tentative_bond()
+                {
+                    let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR pairing_pending");
+                } else {
+                    let mut fp8 = [0u8; 8];
+                    fp8.copy_from_slice(&new_s_pub[..8]);
+                    let mut fp_hex = [0u8; 16];
+                    encode_hex_8(&fp8, &mut fp_hex);
+                    let mut detail = FixedStr::<24>::new();
+                    let _ = write!(
+                        detail,
+                        "NEW {}",
+                        core::str::from_utf8(&fp_hex).unwrap_or("?")
+                    );
+                    self.arm_pending_confirm(
+                        PendingPhysicalConfirm::RecoverUnpair { new_s_pub },
+                        "RECOVER UNPAIR?",
+                        detail.as_str(),
+                        now,
+                    );
+                    let _ = writeln!(ConsoleWriter(&mut self.console), "@KS RECOVER_READY");
+                }
             }
             CompanionReply::DecryptedCommand { buf, len, mode } => {
                 let cmd_line = core::str::from_utf8(buf.get(..len).unwrap_or(&[]))
@@ -10643,7 +10745,9 @@ impl<
                             }
                         }
                         "bond_add" => {
-                            if !self.companion.local_confirm_supported() {
+                            if !matches!(mode, SessionMode::Bonded { .. }) {
+                                let _ = write!(reply_buf, "err not_bonded");
+                            } else if !self.companion.local_confirm_supported() {
                                 let _ = write!(reply_buf, "err no_safe_confirm_hw");
                             } else if self.pending_confirm.is_some() {
                                 let _ = write!(reply_buf, "err confirm_pending");
@@ -10706,7 +10810,9 @@ impl<
                                 SessionMode::Bonded { slot_id, .. } => slot_id,
                                 _ => 255,
                             };
-                            if let Ok(target_id) = arg.parse::<u8>() {
+                            if !matches!(mode, SessionMode::Bonded { .. }) {
+                                let _ = write!(reply_buf, "err not_bonded");
+                            } else if let Ok(target_id) = arg.parse::<u8>() {
                                 if let Some(target_slot) =
                                     self.companion.slots().find_by_id(target_id)
                                 {
@@ -10758,7 +10864,9 @@ impl<
                             }
                         }
                         "session_add" => {
-                            if !self.companion.local_confirm_supported() {
+                            if !matches!(mode, SessionMode::Bonded { .. }) {
+                                let _ = write!(reply_buf, "err not_bonded");
+                            } else if !self.companion.local_confirm_supported() {
                                 let _ = write!(reply_buf, "err no_safe_confirm_hw");
                             } else if self.pending_confirm.is_some() {
                                 let _ = write!(reply_buf, "err confirm_pending");
@@ -10846,7 +10954,9 @@ impl<
                             }
                         }
                         "recovery_clear" => {
-                            if !self.companion.local_confirm_supported() {
+                            if !matches!(mode, SessionMode::Bonded { .. }) {
+                                let _ = write!(reply_buf, "err not_bonded");
+                            } else if !self.companion.local_confirm_supported() {
                                 let _ = write!(reply_buf, "err no_safe_confirm_hw");
                             } else if self.pending_confirm.is_some() {
                                 let _ = write!(reply_buf, "err confirm_pending");
@@ -10863,7 +10973,9 @@ impl<
                             }
                         }
                         "wipe" => {
-                            if !self.companion.local_confirm_supported() {
+                            if !matches!(mode, SessionMode::Bonded { .. }) {
+                                let _ = write!(reply_buf, "err not_bonded");
+                            } else if !self.companion.local_confirm_supported() {
                                 let _ = write!(reply_buf, "err no_safe_confirm_hw");
                             } else if self.pending_confirm.is_some() {
                                 let _ = write!(reply_buf, "err confirm_pending");

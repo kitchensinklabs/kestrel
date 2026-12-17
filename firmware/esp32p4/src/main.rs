@@ -704,13 +704,21 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
         let mut brightness_idx: usize = 0;
         let mut touch_was_down = false;
         let mut fault_touch_down_since_ms: Option<u64> = None;
-        // PR #16 should-fix 1: sample pairing eligibility ONLY while no finger is on the glass
-        // (with >= 500 ms visual dwell on the SAS), then require a >= 400 ms hold on ActionButton
-        // and confirm strictly on release so a resting finger or tap-under-SAS race can never bond.
+        // S-3: Deliberate 3 s hold on the dedicated Page 4 `ENROLL` card only (latched once per
+        // touch-down, never repeating every 3 s while held, cancelled on slide-off).
+        let mut enroll_touch_hold_since_ms: Option<u64> = None;
+        let mut enroll_touch_fired = false;
+        // PR #16 should-fix 1 + PR 2b-i S-2: sample SAS & non-SAS confirm eligibility ONLY while
+        // no finger is on the glass (with >= 500 ms visual dwell), then require a >= 400 ms hold
+        // on ActionButton and confirm strictly on release so a resting finger or tap race never
+        // approves a pairing or privileged action.
         let mut idle_armed_pair_sas: Option<u32> = None;
         let mut pair_touch_hold: Option<(u64, u32)> = None;
+        let mut idle_armed_confirm_seq: Option<u32> = None;
+        let mut confirm_touch_hold: Option<(u64, u32)> = None;
         let mut no_finger_streak: u8 = 0;
         let mut prev_pairing_active = false;
+        let mut prev_confirm_active = false;
         let mut pair_end_guard_until_ms: u64 = 0;
         let mut last_poll_ms: u64 = 0;
         let mut last_touch_poll_ms: u64 = 0;
@@ -778,13 +786,22 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
 
             let pairing_now = app_ref.has_pending_companion_pairing();
             if prev_pairing_active && !pairing_now {
-                // Guard against a finger already descending to tap PAIR+/REJ right as the 60 s
+                // Guard against a finger already descending to tap PAIR+/REJ right as the 90 s
                 // timeout expires accidentally firing a LoRa TX or beacon.
                 pair_end_guard_until_ms = now.saturating_add(2_000);
                 idle_armed_pair_sas = None;
                 pair_touch_hold = None;
             }
             prev_pairing_active = pairing_now;
+
+            let confirm_now = app_ref.has_pending_confirm();
+            if prev_confirm_active && !confirm_now {
+                pair_end_guard_until_ms = now.saturating_add(2_000);
+                idle_armed_confirm_seq = None;
+                confirm_touch_hold = None;
+                app_ref.clear_pending_confirm_hold_arm();
+            }
+            prev_confirm_active = confirm_now;
 
             let touch_poll_interval = if kb_open { 15 } else { 25 };
             if has_gt9895_0x5d && now.saturating_sub(last_touch_poll_ms) >= touch_poll_interval {
@@ -799,25 +816,12 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                         // KC-10 (`KA-56`): On ESP32-P4, holding anywhere on the AMOLED touchscreen
                         // continuously for >= 5 s while in FAULT mode triggers KENC factory reset.
                         if app_ref.is_fault_mode() {
+                            enroll_touch_hold_since_ms = None;
                             match fault_touch_down_since_ms {
                                 None => fault_touch_down_since_ms = Some(now),
                                 Some(t0) if now.saturating_sub(t0) >= 5_000 => {
                                     fault_touch_down_since_ms = None;
                                     let _ = app_ref.trigger_factory_reset_recovery();
-                                }
-                                _ => {}
-                            }
-                        } else if !kb_open
-                            && !app_ref.has_pending_companion_pairing()
-                            && !app_ref.has_pending_confirm()
-                        {
-                            // RFC-0005 §2.3 `E1`: Continuous 3 s touch hold outside fault/keyboard
-                            // opens the physical `120 s` `ENROLL_WINDOW`.
-                            match fault_touch_down_since_ms {
-                                None => fault_touch_down_since_ms = Some(now),
-                                Some(t0) if now.saturating_sub(t0) >= 3_000 => {
-                                    fault_touch_down_since_ms = None;
-                                    let _ = app_ref.open_enroll_window();
                                 }
                                 _ => {}
                             }
@@ -844,7 +848,11 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                                                 let _ = app_ref.reject_companion_pairing();
                                             }
                                         } else if app_ref.has_pending_confirm() {
-                                            let _ = app_ref.reject_pending_action();
+                                            if let Some(armed_seq) = idle_armed_confirm_seq.take() {
+                                                let _ = app_ref.reject_pending_action_if_armed(
+                                                    Some(armed_seq),
+                                                );
+                                            }
                                         } else if now >= pair_end_guard_until_ms {
                                             app_ref.trigger_beacon();
                                         }
@@ -854,6 +862,11 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                                             if let Some(armed_sas) = idle_armed_pair_sas {
                                                 pair_touch_hold = Some((now, armed_sas));
                                                 app_ref.mark_pairing_hold_armed(armed_sas);
+                                            }
+                                        } else if app_ref.has_pending_confirm() {
+                                            if let Some(armed_seq) = idle_armed_confirm_seq {
+                                                confirm_touch_hold = Some((now, armed_seq));
+                                                app_ref.mark_pending_confirm_hold_armed(armed_seq);
                                             }
                                         } else if now >= pair_end_guard_until_ms {
                                             app_ref.trigger_action_button(
@@ -882,6 +895,16 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                                     }
                                     display::TouchAction::ToggleBridgeMaster => {
                                         app_ref.toggle_gw_bridge();
+                                    }
+                                    display::TouchAction::EnrollWindow => {
+                                        if !kb_open
+                                            && !app_ref.is_fault_mode()
+                                            && !app_ref.has_pending_companion_pairing()
+                                            && !app_ref.has_pending_confirm()
+                                        {
+                                            enroll_touch_hold_since_ms = Some(now);
+                                            enroll_touch_fired = false;
+                                        }
                                     }
                                     display::TouchAction::BlePill => {
                                         if kb_open {
@@ -1057,6 +1080,48 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                                     app_ref.clear_pairing_hold_arm();
                                 }
                             }
+                            // Cancel in-progress non-SAS confirm hold if finger slides off ActionButton.
+                            if confirm_touch_hold.is_some() {
+                                let still_on_action = matches!(
+                                    display::hit_test_touch(
+                                        tx,
+                                        ty,
+                                        app_ref.ui_page(),
+                                        kb_open,
+                                        kb_layer
+                                    ),
+                                    Some(display::TouchAction::ActionButton)
+                                );
+                                if !still_on_action {
+                                    confirm_touch_hold = None;
+                                    app_ref.clear_pending_confirm_hold_arm();
+                                }
+                            }
+                            // S-3: Track deliberate 3 s hold on Page 4 dedicated `EnrollWindow`
+                            // target; fire strictly ONCE per touch-down and cancel on slide-off.
+                            if let Some(t0) = enroll_touch_hold_since_ms {
+                                let still_on_enroll = !kb_open
+                                    && !app_ref.is_fault_mode()
+                                    && !app_ref.has_pending_companion_pairing()
+                                    && !app_ref.has_pending_confirm()
+                                    && matches!(
+                                        display::hit_test_touch(
+                                            tx,
+                                            ty,
+                                            app_ref.ui_page(),
+                                            kb_open,
+                                            kb_layer
+                                        ),
+                                        Some(display::TouchAction::EnrollWindow)
+                                    );
+                                if !still_on_enroll {
+                                    enroll_touch_hold_since_ms = None;
+                                } else if !enroll_touch_fired && now.saturating_sub(t0) >= 3_000 {
+                                    enroll_touch_fired = true;
+                                    enroll_touch_hold_since_ms = None;
+                                    let _ = app_ref.open_enroll_window();
+                                }
+                            }
                             if kb_open {
                                 // Hold-to-repeat on Backspace (`DEL`) after 420 ms initial hold
                                 if let Some(held_since) = bksp_held_since_ms {
@@ -1094,6 +1159,14 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                                     app_ref.clear_pairing_hold_arm();
                                 }
                             }
+                            if let Some((t0, armed_seq)) = confirm_touch_hold.take() {
+                                if now.saturating_sub(t0) >= 400 && app_ref.has_pending_confirm() {
+                                    let _ =
+                                        app_ref.confirm_pending_action_if_armed(Some(armed_seq));
+                                } else {
+                                    app_ref.clear_pending_confirm_hold_arm();
+                                }
+                            }
                             if kb_pressed.is_some() {
                                 kb_pressed = None;
                                 if kb_open {
@@ -1102,10 +1175,13 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                             }
                             bksp_held_since_ms = None;
                             fault_touch_down_since_ms = None;
+                            enroll_touch_hold_since_ms = None;
+                            enroll_touch_fired = false;
                             touch_was_down = false;
-                            // Capture pairing arm snapshot strictly after >= 2 consecutive
-                            // clean no-finger samples and >= 500 ms continuous on-glass SAS dwell.
+                            // Capture pairing & confirm arm snapshots strictly after >= 2 consecutive
+                            // clean no-finger samples and >= 500 ms continuous on-glass dwell.
                             idle_armed_pair_sas = app_ref.pairing_sas_ready_with_dwell(500);
+                            idle_armed_confirm_seq = app_ref.pending_confirm_ready_with_dwell(500);
                         }
                     }
                 }

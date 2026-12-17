@@ -1072,6 +1072,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
             let mut btn_down_since: Option<Instant> = None;
             let mut btn_pair_arm_sas: Option<u32> = None;
+            let mut btn_confirm_arm_seq: Option<u32> = None;
             let mut page: u8 = 0;
             loop {
                 while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
@@ -1127,10 +1128,12 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     if btn_down_since.is_none() {
                         btn_down_since = Some(Instant::now());
                         btn_pair_arm_sas = app.pairing_sas_armed_on_press();
+                        btn_confirm_arm_seq = app.pending_confirm_armed_on_press();
                     }
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
                     let armed_sas = btn_pair_arm_sas.take();
+                    let armed_confirm = btn_confirm_arm_seq.take();
                     app.clear_pairing_hold_arm();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
@@ -1142,9 +1145,10 @@ async fn kestrel_main(hw: BoardPeripherals) {
                             let _ = app.reject_companion_pairing();
                         }
                     } else if held >= 400 && app.has_pending_confirm() {
-                        let _ = app.confirm_pending_action();
+                        // S-2: only confirm if press began AFTER this prompt appeared (95 s grace).
+                        let _ = app.confirm_pending_action_if_armed(armed_confirm);
                     } else if held >= 35 && app.has_pending_confirm() {
-                        let _ = app.reject_pending_action();
+                        let _ = app.reject_pending_action_if_armed(armed_confirm);
                     } else if held >= 3_000 {
                         let _ = app.open_enroll_window();
                     } else if held >= 600 {
@@ -1153,6 +1157,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         page = (page + 1) % 3;
                         app.set_ui_page(page);
                     }
+                    app.clear_pending_confirm_hold_arm();
                 }
                 Timer::after(Duration::from_millis(2)).await;
             }
@@ -1308,6 +1313,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let mut last_touch_action = Instant::now();
         let mut tb_down_since: Option<Instant> = None;
         let mut tb_pair_arm_sas: Option<u32> = None;
+        let mut tb_confirm_arm_seq: Option<u32> = None;
         let mut last_tb_press = Instant::now();
         let mut tb_nav_prev = (
             tb_left.is_low(),
@@ -1520,10 +1526,12 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     if tb_down_since.is_none() {
                         tb_down_since = Some(Instant::now());
                         tb_pair_arm_sas = app.pairing_sas_armed_on_press();
+                        tb_confirm_arm_seq = app.pending_confirm_armed_on_press();
                     }
                 } else if let Some(t0) = tb_down_since.take() {
                     let held = t0.elapsed().as_millis();
                     let armed_sas = tb_pair_arm_sas.take();
+                    let armed_confirm = tb_confirm_arm_seq.take();
                     app.clear_pairing_hold_arm();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
@@ -1538,10 +1546,10 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         }
                         last_tb_press = Instant::now();
                     } else if held >= 400 && app.has_pending_confirm() {
-                        let _ = app.confirm_pending_action();
+                        let _ = app.confirm_pending_action_if_armed(armed_confirm);
                         last_tb_press = Instant::now();
                     } else if held >= 25 && app.has_pending_confirm() {
-                        let _ = app.reject_pending_action();
+                        let _ = app.reject_pending_action_if_armed(armed_confirm);
                         last_tb_press = Instant::now();
                     } else if held >= 3_000 {
                         let _ = app.open_enroll_window();
@@ -1555,6 +1563,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                             _ => app.trigger_beacon(),
                         }
                     }
+                    app.clear_pending_confirm_hold_arm();
                 }
 
                 // Trackball roll: Left/Right cycles all 5 pages; Up/Down acts per page
@@ -1687,6 +1696,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
             let mut btn_down_since: Option<Instant> = None;
             let mut btn_pair_arm_sas: Option<u32> = None;
+            let mut btn_confirm_arm_seq: Option<u32> = None;
             let mut page: u8 = 0;
             loop {
                 while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
@@ -1739,10 +1749,12 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     if btn_down_since.is_none() {
                         btn_down_since = Some(Instant::now());
                         btn_pair_arm_sas = app.pairing_sas_armed_on_press();
+                        btn_confirm_arm_seq = app.pending_confirm_armed_on_press();
                     }
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
                     let armed_sas = btn_pair_arm_sas.take();
+                    let armed_confirm = btn_confirm_arm_seq.take();
                     app.clear_pairing_hold_arm();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
@@ -1754,9 +1766,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
                             let _ = app.reject_companion_pairing();
                         }
                     } else if held >= 400 && app.has_pending_confirm() {
-                        let _ = app.confirm_pending_action();
+                        let _ = app.confirm_pending_action_if_armed(armed_confirm);
                     } else if held >= 35 && app.has_pending_confirm() {
-                        let _ = app.reject_pending_action();
+                        let _ = app.reject_pending_action_if_armed(armed_confirm);
                     } else if held >= 3_000 {
                         let _ = app.open_enroll_window();
                     } else if held >= 600 {
@@ -1765,6 +1777,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         page = (page + 1) % 5;
                         app.set_ui_page(page);
                     }
+                    app.clear_pending_confirm_hold_arm();
                 }
 
                 Timer::after(Duration::from_millis(2)).await;
@@ -1914,6 +1927,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
             let mut boot_down_since: Option<Instant> = None;
             let mut boot_pair_arm_sas: Option<u32> = None;
+            let mut boot_confirm_arm_seq: Option<u32> = None;
             let mut page: u8 = 0;
             loop {
                 while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
@@ -1963,10 +1977,12 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     if boot_down_since.is_none() {
                         boot_down_since = Some(Instant::now());
                         boot_pair_arm_sas = app.pairing_sas_armed_on_press();
+                        boot_confirm_arm_seq = app.pending_confirm_armed_on_press();
                     }
                 } else if let Some(t0) = boot_down_since.take() {
                     let held = t0.elapsed().as_millis();
                     let armed_sas = boot_pair_arm_sas.take();
+                    let armed_confirm = boot_confirm_arm_seq.take();
                     app.clear_pairing_hold_arm();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
@@ -1978,9 +1994,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
                             let _ = app.reject_companion_pairing();
                         }
                     } else if held >= 400 && app.has_pending_confirm() {
-                        let _ = app.confirm_pending_action();
+                        let _ = app.confirm_pending_action_if_armed(armed_confirm);
                     } else if held >= 35 && app.has_pending_confirm() {
-                        let _ = app.reject_pending_action();
+                        let _ = app.reject_pending_action_if_armed(armed_confirm);
                     } else if held >= 3_000 {
                         let _ = app.open_enroll_window();
                     } else if held >= 600 {
@@ -1989,6 +2005,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         page = (page + 1) % 5;
                         app.set_ui_page(page);
                     }
+                    app.clear_pending_confirm_hold_arm();
                 }
                 Timer::after(Duration::from_millis(2)).await;
             }
@@ -2113,6 +2130,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
             let mut btn_down_since: Option<Instant> = None;
             let mut btn_pair_arm_sas: Option<u32> = None;
+            let mut btn_confirm_arm_seq: Option<u32> = None;
             let mut page: u8 = 0;
             let mut nmea = gps::NmeaParser::new();
             let mut gps_uart_buf = [0u8; 64];
@@ -2195,10 +2213,12 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     if btn_down_since.is_none() {
                         btn_down_since = Some(Instant::now());
                         btn_pair_arm_sas = app.pairing_sas_armed_on_press();
+                        btn_confirm_arm_seq = app.pending_confirm_armed_on_press();
                     }
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
                     let armed_sas = btn_pair_arm_sas.take();
+                    let armed_confirm = btn_confirm_arm_seq.take();
                     app.clear_pairing_hold_arm();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
@@ -2210,9 +2230,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
                             let _ = app.reject_companion_pairing();
                         }
                     } else if held >= 400 && app.has_pending_confirm() {
-                        let _ = app.confirm_pending_action();
+                        let _ = app.confirm_pending_action_if_armed(armed_confirm);
                     } else if held >= 35 && app.has_pending_confirm() {
-                        let _ = app.reject_pending_action();
+                        let _ = app.reject_pending_action_if_armed(armed_confirm);
                     } else if held >= 3_000 {
                         let _ = app.open_enroll_window();
                     } else if held >= 600 {
@@ -2221,6 +2241,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         page = (page + 1) % 3;
                         app.set_ui_page(page);
                     }
+                    app.clear_pending_confirm_hold_arm();
                 }
 
                 Timer::after(Duration::from_millis(2)).await;
@@ -2640,6 +2661,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
             let mut btn_down_since: Option<Instant> = None;
             let mut btn_pair_arm_sas: Option<u32> = None;
+            let mut btn_confirm_arm_seq: Option<u32> = None;
             let mut page: u8 = 0;
             let mut last_led_update = Instant::now();
             let mut last_in_seq = display::st7735::INCOMING_MSG_SEQ.load(Ordering::Relaxed);
@@ -2820,10 +2842,12 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     if btn_down_since.is_none() {
                         btn_down_since = Some(Instant::now());
                         btn_pair_arm_sas = app.pairing_sas_armed_on_press();
+                        btn_confirm_arm_seq = app.pending_confirm_armed_on_press();
                     }
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
                     let armed_sas = btn_pair_arm_sas.take();
+                    let armed_confirm = btn_confirm_arm_seq.take();
                     app.clear_pairing_hold_arm();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
@@ -2835,9 +2859,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
                             let _ = app.reject_companion_pairing();
                         }
                     } else if held >= 400 && app.has_pending_confirm() {
-                        let _ = app.confirm_pending_action();
+                        let _ = app.confirm_pending_action_if_armed(armed_confirm);
                     } else if held >= 35 && app.has_pending_confirm() {
-                        let _ = app.reject_pending_action();
+                        let _ = app.reject_pending_action_if_armed(armed_confirm);
                     } else if held >= 3_000 {
                         let _ = app.open_enroll_window();
                     } else if held >= 600 {
@@ -2846,6 +2870,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         page = (page + 1) % 5;
                         app.set_ui_page(page);
                     }
+                    app.clear_pending_confirm_hold_arm();
                 }
 
                 Timer::after(Duration::from_millis(2)).await;

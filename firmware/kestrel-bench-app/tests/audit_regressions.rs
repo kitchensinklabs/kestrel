@@ -12792,9 +12792,11 @@ fn pr2bi_d2_ephemeral_and_delegated_uniform_r1_use_only() {
     let _owner_back = reconnect_companion(&mut r, 0x62);
 }
 
-/// PR 2b-i §3.6 (`E9`): All 3 crash-safe power-cut injection tests using `StoreState::fail_write_key`:
-/// (a) Power cut mid-`enroll_commit` (after `KRA1` before `KEM1`/`KCS1`, and after `KEM1` before `KCS1`),
-/// (b) Power cut mid-`RECOVER` confirm (after `ble_cfg.bin` clear before `KCS1` clear),
+/// PR 2b-i §3.6 (`E9`): Crash-safe power-cut injection tests using `StoreState::fail_write_key`:
+/// (a) Power cut mid-`enroll_commit` after `KRA1` + `KEM1` before `KCS1` (the first cut point,
+///     after `KRA1` before `KEM1`, is covered by `probe_pr2bi_power_cut_after_anchor_before_kem1`),
+/// (b) Power cut mid-`RECOVER` confirm (after `ble_cfg.bin` clear before `KCS1` clear; populated
+///     allow-list coverage is in `probe_pr2bi_recover_cut_after_allowlist_clear_keeps_slots_and_cleared_list`),
 /// (c) Power cut mid-`companion_pub.bin` migration (after `KCS1` write before `companion_pub.bin` erase).
 #[test]
 fn pr2bi_power_cut_crash_safe_write_order_matrix() {
@@ -12932,4 +12934,898 @@ fn pr2bi_power_cut_crash_safe_write_order_matrix() {
         );
         let _ok = reconnect_companion(&mut r2, 0x74);
     }
+}
+
+// =========================================================================
+// Audit probes for PR 2b-i (07eabc8), @claude-kestrel. Append to
+// firmware/kestrel-bench-app/tests/audit_regressions.rs (uses the file's
+// existing helpers: rig_with_store, pr2bi_enter_enrolling, pr2bi_try_xx,
+// reconnect_companion, companion_cmd, hex, unhex, StoreState).
+// =========================================================================
+
+/// Probe helper: enroll a T-Deck with an owner anchor from `ent`, returning the bonded rig,
+/// its live client session and the anchor seed.
+fn probe_pr2bi_enrolled_with_anchor(
+    store: &Rc<RefCell<StoreState>>,
+    client_seed: u8,
+    ent: [u8; 16],
+) -> (Rig, CompanionSession, [u8; 32]) {
+    use kestrel_core::recovery::{derive_recovery_keypair, sign_recovery_pop};
+    let mut r = rig_with_store("T-DECK", NodeRole::Client, store.clone());
+    let (r_seed, r_pub) = derive_recovery_keypair(&ent);
+    let mut sess = pr2bi_enter_enrolling(&mut r, client_seed);
+    let pop = sign_recovery_pop(&r_seed, sess.handshake_hash());
+    let dig = hex(&r.app.compute_trust_digest());
+    let cmd = if r.app.is_factory_fresh() {
+        format!("enroll_commit 01 {} {}", hex(&r_pub), hex(&pop))
+    } else {
+        format!(
+            "enroll_commit 01 {} {} accept_existing {dig}",
+            hex(&r_pub),
+            hex(&pop)
+        )
+    };
+    assert_eq!(
+        companion_cmd(&mut r, &mut sess, &cmd),
+        "ok confirm_on_device"
+    );
+    assert!(r.app.confirm_pending_action());
+    assert!(r.out().contains("@KS ENROLL_OK bonded=true anchor=1"));
+    r.clear_out();
+    (r, sess, r_seed)
+}
+
+/// Probe helper: run RECOVER_INIT for `new_pk` and return a valid RECOVER_PROOF line.
+fn probe_pr2bi_recover_proof_line(r: &mut Rig, r_seed: &[u8; 32], new_pk: &[u8; 32]) -> String {
+    r.clear_out();
+    r.serial_line(&format!("@KS RECOVER_INIT {}", hex(new_pk)));
+    let out = r.out();
+    let chal_line = out
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS RECOVER_CHAL "))
+        .unwrap_or_else(|| panic!("expected RECOVER_CHAL, got:\n{out}"))
+        .to_string();
+    let cp: Vec<&str> = chal_line.split_ascii_whitespace().collect();
+    let sig = kestrel_core::recovery::sign_recovery_challenge(
+        r_seed,
+        unhex(cp[1]).try_into().unwrap(),
+        &unhex(cp[2]).try_into().unwrap(),
+        &unhex(cp[0]).try_into().unwrap(),
+        new_pk,
+    );
+    r.clear_out();
+    format!("@KS RECOVER_PROOF {}", hex(&sig))
+}
+
+/// Audit probe P1 (should-fix): strictly one physical confirmation at a time (table v2 §2.1).
+/// A valid RECOVER_PROOF that arrives while another confirm is armed must be refused and
+/// must not replace the confirm the user is looking at. FAILS at 07eabc8 by design.
+#[test]
+fn probe_pr2bi_recover_proof_refused_while_other_confirm_pending() {
+    use kestrel_core::crypto::x25519_public;
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let (mut r, mut sess, r_seed) = probe_pr2bi_enrolled_with_anchor(&store, 0x61, [0xC3; 16]);
+
+    let new_pk = x25519_public(&[0x62; 32]).unwrap();
+    assert!(r.app.open_enroll_window());
+    let proof = probe_pr2bi_recover_proof_line(&mut r, &r_seed, &new_pk);
+
+    // Between RECOVER_INIT and RECOVER_PROOF, the still-bonded session arms another confirm.
+    let other_pk = x25519_public(&[0x63; 32]).unwrap();
+    assert_eq!(
+        companion_cmd(&mut r, &mut sess, &format!("bond_add {}", hex(&other_pk))),
+        "ok confirm_on_device"
+    );
+
+    r.serial_line(&proof);
+    let out = r.out();
+    assert!(
+        !out.contains("@KS RECOVER_READY"),
+        "RECOVER_PROOF replaced an armed confirm:\n{out}"
+    );
+    r.clear_out();
+    assert!(r.app.confirm_pending_action());
+    assert!(
+        r.out().contains("@KS BOND_ADD_OK"),
+        "the armed confirm must still be the bond_add, got:\n{}",
+        r.out()
+    );
+}
+
+/// Audit probe P2 (evidence gap, table §3.6 first cut point): power cut after the KRA1 write
+/// and before KEM1. Reboot must be unbonded WITH the owner's anchor, and strangers blocked.
+#[test]
+fn probe_pr2bi_power_cut_after_anchor_before_kem1() {
+    use kestrel_core::recovery::{derive_recovery_keypair, sign_recovery_pop};
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let mut r = rig_with_store("T-DECK", NodeRole::Client, store.clone());
+    let (r_seed, r_pub) = derive_recovery_keypair(&[0xD4; 16]);
+    let mut sess = pr2bi_enter_enrolling(&mut r, 0x64);
+    let pop = sign_recovery_pop(&r_seed, sess.handshake_hash());
+    let dig = hex(&r.app.compute_trust_digest());
+    let cmd = if r.app.is_factory_fresh() {
+        format!("enroll_commit 01 {} {}", hex(&r_pub), hex(&pop))
+    } else {
+        format!(
+            "enroll_commit 01 {} {} accept_existing {dig}",
+            hex(&r_pub),
+            hex(&pop)
+        )
+    };
+    assert_eq!(
+        companion_cmd(&mut r, &mut sess, &cmd),
+        "ok confirm_on_device"
+    );
+
+    store.borrow_mut().fail_write_key = Some("enroll_meta.bin");
+    r.clear_out();
+    assert!(!r.app.confirm_pending_action());
+    assert!(r.out().contains("@KS ERR enroll_persist_failed"));
+    store.borrow_mut().fail_write_key = None;
+
+    let mut rebooted = rig_with_store("T-DECK", NodeRole::Client, store.clone());
+    assert!(rebooted.app.fault_mode().is_none());
+    assert!(store.borrow().map.contains_key("recovery_anchor.bin"));
+    assert!(!store.borrow().map.contains_key("enroll_meta.bin"));
+    assert!(!store.borrow().map.contains_key("companion_slots.bin"));
+    assert!(rebooted.app.open_enroll_window());
+    let err = pr2bi_try_xx(&mut rebooted, 0x98)
+        .err()
+        .expect("stranger must be blocked");
+    assert!(err.contains("@KS ERR recovery_required"), "got: {err}");
+}
+
+/// Audit probe P3a (evidence gap, table §3.6 RECOVER cut): with a populated BLE bridge
+/// allow-list, a power cut after the allow-list clear and before the KCS1 clear must leave the
+/// allow-list cleared across reboot AND the old slot intact. (Test (b) in the matrix starts
+/// with an empty allow-list, so it cannot tell the write order apart.)
+#[test]
+fn probe_pr2bi_recover_cut_after_allowlist_clear_keeps_slots_and_cleared_list() {
+    use kestrel_core::crypto::x25519_public;
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let (mut r, _sess, r_seed) = probe_pr2bi_enrolled_with_anchor(&store, 0x65, [0xE5; 16]);
+    let planted = [0x51u8; 8];
+    assert!(r.app.add_ble_bridge_allow(planted));
+    assert!(r.app.is_explicit_ble_bridge_allowed(&planted));
+
+    let new_pk = x25519_public(&[0x66; 32]).unwrap();
+    assert!(r.app.open_enroll_window());
+    let proof = probe_pr2bi_recover_proof_line(&mut r, &r_seed, &new_pk);
+    r.serial_line(&proof);
+    assert!(r.out().contains("@KS RECOVER_READY"), "got:\n{}", r.out());
+
+    store.borrow_mut().fail_write_key = Some("companion_slots.bin");
+    r.clear_out();
+    assert!(!r.app.confirm_pending_action());
+    assert!(r.out().contains("@KS ERR recover_persist_failed"));
+    store.borrow_mut().fail_write_key = None;
+
+    let mut rebooted = rig_with_store("T-DECK", NodeRole::Client, store.clone());
+    assert!(rebooted.app.fault_mode().is_none());
+    assert!(
+        !rebooted.app.is_explicit_ble_bridge_allowed(&planted),
+        "allow-list clear must be persisted before the slots are touched"
+    );
+    let _old = reconnect_companion(&mut rebooted, 0x65);
+}
+
+/// Audit probe P3b: a failed allow-list clear aborts the recovery before unbonding:
+/// after reboot the old slot AND the allow-list are both unchanged.
+#[test]
+fn probe_pr2bi_recover_cut_at_allowlist_clear_changes_nothing() {
+    use kestrel_core::crypto::x25519_public;
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let (mut r, _sess, r_seed) = probe_pr2bi_enrolled_with_anchor(&store, 0x67, [0xF6; 16]);
+    let planted = [0x52u8; 8];
+    assert!(r.app.add_ble_bridge_allow(planted));
+
+    let new_pk = x25519_public(&[0x68; 32]).unwrap();
+    assert!(r.app.open_enroll_window());
+    let proof = probe_pr2bi_recover_proof_line(&mut r, &r_seed, &new_pk);
+    r.serial_line(&proof);
+    assert!(r.out().contains("@KS RECOVER_READY"), "got:\n{}", r.out());
+
+    store.borrow_mut().fail_write_key = Some("ble_cfg.bin");
+    r.clear_out();
+    assert!(!r.app.confirm_pending_action());
+    assert!(r.out().contains("@KS ERR recover_persist_failed"));
+    assert!(
+        r.app.is_explicit_ble_bridge_allowed(&planted),
+        "RAM rollback"
+    );
+    store.borrow_mut().fail_write_key = None;
+
+    let mut rebooted = rig_with_store("T-DECK", NodeRole::Client, store.clone());
+    assert!(rebooted.app.fault_mode().is_none());
+    assert!(rebooted.app.is_explicit_ble_bridge_allowed(&planted));
+    let _old = reconnect_companion(&mut rebooted, 0x67);
+}
+
+/// Audit probe P4 (must-fix companion): independent KAT for the recovery seed domain and the
+/// KSRK1 paper code. Expected values computed outside Rust (Python: hashlib.blake2s +
+/// `cryptography` Ed25519 + the BIP-350 reference Bech32m), so RFC-0005 can quote them.
+#[test]
+fn probe_pr2bi_recovery_seed_and_ksrk1_kat_independent() {
+    use kestrel_core::recovery::{decode_ksrk1, derive_recovery_keypair, encode_ksrk1};
+    let ent: [u8; 16] = core::array::from_fn(|i| i as u8);
+    let (seed, r_pub) = derive_recovery_keypair(&ent);
+    assert_eq!(
+        hex(&seed),
+        "2861233db80f1e00a4b0a41c79f0590c67a9868d55b05777bc7c721329f228bf"
+    );
+    assert_eq!(
+        hex(&r_pub),
+        "7a485e6d4f05a38b9433ca563c9968d75a7ec54cc729ee4d2e3ee7d7e7b71659"
+    );
+    let code = encode_ksrk1(&ent);
+    assert_eq!(
+        core::str::from_utf8(&code).unwrap(),
+        "KSRK1-QQQS-YQCY-Q5RQ-WZQF-PG9S-CRGW-PUEZ-XXHV"
+    );
+    assert_eq!(
+        decode_ksrk1("ksrk1qqqsyqcyq5rqwzqfpg9scrgwpuezxxhv").unwrap(),
+        ent
+    );
+}
+
+/// Audit probe P5 (kills mutant B12): a delegated temp-session key (`session_add`) must never
+/// turn itself into a persistent slot with plain `@KS PINNED` (`session_mode_required`).
+#[test]
+fn probe_pr2bi_delegated_temp_key_cannot_plain_pin_a_slot() {
+    use kestrel_core::crypto::x25519_public;
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let mut r = rig_with_store("T-DECK", NodeRole::Client, store.clone());
+    let mut owner = pair_companion(&mut r, 0x6A);
+    let slots_before = store.borrow().map.get("companion_slots.bin").cloned();
+    let temp_pk = x25519_public(&[0x6B; 32]).unwrap();
+    assert_eq!(
+        companion_cmd(
+            &mut r,
+            &mut owner,
+            &format!("session_add {}", hex(&temp_pk))
+        ),
+        "ok confirm_on_device"
+    );
+    assert!(r.app.confirm_pending_action());
+    let (_temp, auth) = pr2bi_do_xx_to_sas(&mut r, 0x6B);
+    assert!(!auth);
+    assert!(r.app.confirm_companion_pairing(false));
+    r.clear_out();
+    r.serial_line("@KS PINNED");
+    let out = r.out();
+    assert!(out.contains("@KS ERR session_mode_required"), "got:\n{out}");
+    assert!(!out.contains("@KS PIN_OK"), "got:\n{out}");
+    assert_eq!(
+        store.borrow().map.get("companion_slots.bin").cloned(),
+        slots_before,
+        "a delegated temp key must never reach KCS1"
+    );
+}
+
+/// Audit probe P6 (kills mutant B13): neither a `bond_add` target nor a delegated temp key may
+/// enter the ENROLLING sandbox on a bonded radio (`enroll_not_applicable`).
+#[test]
+fn probe_pr2bi_bond_add_and_temp_keys_cannot_enter_enrolling() {
+    use kestrel_core::crypto::x25519_public;
+    for (owner_seed, guest_seed, arm) in [(0x6Cu8, 0x6Du8, "bond_add"), (0x75, 0x76, "session_add")]
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let mut r = rig_with_store("T-DECK", NodeRole::Client, store.clone());
+        let mut owner = pair_companion(&mut r, owner_seed);
+        let guest_pk = x25519_public(&[guest_seed; 32]).unwrap();
+        assert_eq!(
+            companion_cmd(&mut r, &mut owner, &format!("{arm} {}", hex(&guest_pk))),
+            "ok confirm_on_device"
+        );
+        assert!(r.app.confirm_pending_action());
+        let (_guest, auth) = pr2bi_do_xx_to_sas(&mut r, guest_seed);
+        assert!(!auth);
+        assert!(r.app.confirm_companion_pairing(false));
+        r.clear_out();
+        r.serial_line("@KS PINNED enroll");
+        let out = r.out();
+        assert!(
+            out.contains("@KS ERR enroll_not_applicable"),
+            "{arm} target got:\n{out}"
+        );
+        assert!(!out.contains("@KS PIN_OK enrolling=1"), "{arm}: {out}");
+        assert_ne!(r.app.companion_status_badge(), "ENROLL");
+    }
+}
+
+/// Audit probe P7 (kills mutants B18 and B18b): while a non-SAS confirm is armed, neither
+/// RECOVER_INIT nor a stray XX1V2 is accepted (`pairing_pending`).
+#[test]
+fn probe_pr2bi_recover_init_and_xx1_refused_while_confirm_pending() {
+    use kestrel_core::crypto::x25519_public;
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let (mut r, mut sess, _r_seed) = probe_pr2bi_enrolled_with_anchor(&store, 0x6E, [0xA7; 16]);
+    assert!(r.app.open_enroll_window());
+    let other = x25519_public(&[0x6F; 32]).unwrap();
+    assert_eq!(
+        companion_cmd(&mut r, &mut sess, &format!("bond_add {}", hex(&other))),
+        "ok confirm_on_device"
+    );
+    let new_pk = x25519_public(&[0x70; 32]).unwrap();
+    r.clear_out();
+    r.serial_line(&format!("@KS RECOVER_INIT {}", hex(&new_pk)));
+    let out = r.out();
+    assert!(out.contains("@KS ERR pairing_pending"), "got:\n{out}");
+    assert!(!out.contains("@KS RECOVER_CHAL"), "got:\n{out}");
+    let err = pr2bi_try_xx(&mut r, 0x71)
+        .err()
+        .expect("stray XX1V2 must be refused while a confirm is armed");
+    assert!(err.contains("@KS ERR pairing_pending"), "got: {err}");
+}
+
+/// Audit probe P8 (kills mutant B04): a window that expires between XX1V2 and XX3V2 (inside
+/// the 10 s T_XX2_XX3) must still refuse the unbonded XX3V2.
+#[test]
+fn probe_pr2bi_window_expiring_mid_handshake_refuses_xx3() {
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let mut r = rig_with_store("T3-S3", NodeRole::Client, store.clone());
+    assert!(r.app.open_enroll_window());
+    let t0 = r.sh.now.get();
+    r.sh.now.set(t0 + 115_000);
+    let mut hs = CompanionHandshakeV2::new_initiator([0x72; 32], [0x73; 32], [0x74; 16]).unwrap();
+    let mut m1 = [0u8; 32];
+    let n1 = hs.write_msg1(&mut m1).unwrap();
+    r.clear_out();
+    r.serial_line(&format!("@KS XX1V2 {}", hex(&m1[..n1])));
+    let out1 = r.out();
+    let xx2 = out1
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS XX2V2 "))
+        .unwrap_or_else(|| panic!("expected XX2V2, got:\n{out1}"))
+        .to_string();
+    hs.read_msg2(&unhex(&xx2)).unwrap();
+    let mut m3 = [0u8; 80];
+    let (n3, _pending) = hs.write_msg3(&mut m3).unwrap();
+    // Window closes at t0 + 120 s; this is still inside T_XX2_XX3.
+    r.sh.now.set(t0 + 121_000);
+    r.clear_out();
+    r.serial_line(&format!("@KS XX3V2 {}", hex(&m3[..n3])));
+    let out3 = r.out();
+    assert!(
+        out3.contains("@KS ERR enroll_window_closed"),
+        "got:\n{out3}"
+    );
+    assert!(!out3.contains("@KS SASV2"), "got:\n{out3}");
+}
+
+/// Audit probe P9 (kills mutants B25, B26, B28): every pre-authorization is single-use.
+/// `lib.rs` zeroes the `*_until_ms` expiry when a target is consumed, so a RAM target that
+/// were not cleared on use would never expire. (a) a delegated temp key gets one D2 session;
+/// (b) a recovery target is consumed by the D2 session it unlocked; (c) a `bond_add` key whose
+/// slot is later revoked cannot re-add itself.
+#[test]
+fn probe_pr2bi_pre_authorizations_are_single_use() {
+    use kestrel_core::crypto::x25519_public;
+
+    // (a) Delegated temp key: one D2 session per `session_add`.
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let mut r = rig_with_store("T-DECK", NodeRole::Client, store.clone());
+        let mut owner = pair_companion(&mut r, 0x77);
+        let temp_pk = x25519_public(&[0x78; 32]).unwrap();
+        assert_eq!(
+            companion_cmd(
+                &mut r,
+                &mut owner,
+                &format!("session_add {}", hex(&temp_pk))
+            ),
+            "ok confirm_on_device"
+        );
+        assert!(r.app.confirm_pending_action());
+        let (mut temp, auth) = pr2bi_do_xx_to_sas(&mut r, 0x78);
+        assert!(!auth);
+        assert!(r.app.confirm_companion_pairing(false));
+        r.clear_out();
+        r.serial_line("@KS PINNED session");
+        assert!(r.out().contains("@KS PIN_OK persisted=false session=1"));
+        assert_eq!(
+            companion_cmd(&mut r, &mut temp, "unpair"),
+            "ok session_ended"
+        );
+        let err = pr2bi_try_xx(&mut r, 0x78)
+            .err()
+            .expect("a used temp key must not get a second session");
+        assert!(err.contains("@KS ERR already_bonded"), "got: {err}");
+    }
+
+    // (b) Recovery target: consumed by the D2 session it unlocked.
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let (mut r, _old, r_seed) = probe_pr2bi_enrolled_with_anchor(&store, 0x7B, [0xB8; 16]);
+        let new_pk = x25519_public(&[0x7C; 32]).unwrap();
+        assert!(r.app.open_enroll_window());
+        let proof = probe_pr2bi_recover_proof_line(&mut r, &r_seed, &new_pk);
+        r.serial_line(&proof);
+        assert!(r.out().contains("@KS RECOVER_READY"), "got:\n{}", r.out());
+        r.clear_out();
+        assert!(r.app.confirm_pending_action());
+        assert!(r.out().contains("@KS RECOVER_OK"));
+        let (mut d2, auth) = pr2bi_do_xx_to_sas(&mut r, 0x7C);
+        assert!(!auth);
+        assert!(r.app.confirm_companion_pairing(false));
+        r.clear_out();
+        r.serial_line("@KS PINNED session");
+        assert!(r.out().contains("@KS PIN_OK persisted=false session=1"));
+        assert_eq!(companion_cmd(&mut r, &mut d2, "unpair"), "ok session_ended");
+        assert!(r.app.open_enroll_window());
+        let err = pr2bi_try_xx(&mut r, 0x7C)
+            .err()
+            .expect("a consumed recovery target must not unlock a second pairing");
+        assert!(err.contains("@KS ERR recovery_required"), "got: {err}");
+    }
+
+    // (c) `bond_add` key: once its slot is revoked it is an unknown peer again.
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let mut r = rig_with_store("T-DECK", NodeRole::Client, store.clone());
+        let mut owner = pair_companion(&mut r, 0x79);
+        let add_pk = x25519_public(&[0x7A; 32]).unwrap();
+        assert_eq!(
+            companion_cmd(
+                &mut r,
+                &mut owner,
+                &format!("bond_add {} lap2", hex(&add_pk))
+            ),
+            "ok confirm_on_device"
+        );
+        assert!(r.app.confirm_pending_action());
+        let (_added, auth) = pr2bi_do_xx_to_sas(&mut r, 0x7A);
+        assert!(!auth);
+        assert!(r.app.confirm_companion_pairing(false));
+        r.clear_out();
+        r.serial_line("@KS PINNED");
+        let out = r.out();
+        let new_slot: u8 = out
+            .lines()
+            .find_map(|l| l.strip_prefix("@KS PIN_OK slot="))
+            .unwrap_or_else(|| panic!("expected PIN_OK slot=, got:\n{out}"))
+            .trim()
+            .parse()
+            .unwrap();
+        let mut owner = reconnect_companion(&mut r, 0x79);
+        assert_eq!(
+            companion_cmd(&mut r, &mut owner, &format!("bond_revoke {new_slot}")),
+            "ok confirm_on_device"
+        );
+        r.clear_out();
+        assert!(r.app.confirm_pending_action());
+        assert!(r.out().contains("@KS REVOKE_OK"), "got:\n{}", r.out());
+        let err = pr2bi_try_xx(&mut r, 0x7A)
+            .err()
+            .expect("a revoked bond_add key must not re-add itself");
+        assert!(err.contains("@KS ERR already_bonded"), "got: {err}");
+    }
+}
+
+/// Audit probe P10 (kills mutant L07): the 600 s ENROLLING timeout also cancels an armed
+/// EnrollCommit, so a later button press writes nothing (table row "600 s elapsed": zero
+/// flash write).
+#[test]
+fn probe_pr2bi_enroll_timeout_cancels_armed_commit() {
+    use kestrel_core::recovery::{derive_recovery_keypair, sign_recovery_pop};
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let mut r = rig_with_store("T-DECK", NodeRole::Client, store.clone());
+    let (r_seed, r_pub) = derive_recovery_keypair(&[0xC9; 16]);
+    let mut sess = pr2bi_enter_enrolling(&mut r, 0x7D);
+    let t0 = r.sh.now.get();
+    r.sh.now.set(t0 + 590_000);
+    let pop = sign_recovery_pop(&r_seed, sess.handshake_hash());
+    let dig = hex(&r.app.compute_trust_digest());
+    let cmd = if r.app.is_factory_fresh() {
+        format!("enroll_commit 01 {} {}", hex(&r_pub), hex(&pop))
+    } else {
+        format!(
+            "enroll_commit 01 {} {} accept_existing {dig}",
+            hex(&r_pub),
+            hex(&pop)
+        )
+    };
+    assert_eq!(
+        companion_cmd(&mut r, &mut sess, &cmd),
+        "ok confirm_on_device"
+    );
+    r.sh.now.set(t0 + 600_500);
+    r.clear_out();
+    r.app.poll();
+    assert!(
+        r.out().contains("@KS ERR enroll_timeout"),
+        "got:\n{}",
+        r.out()
+    );
+    r.clear_out();
+    assert!(
+        !r.app.confirm_pending_action(),
+        "a press after the ENROLLING timeout must not commit"
+    );
+    assert!(!store.borrow().map.contains_key("companion_slots.bin"));
+    assert!(!store.borrow().map.contains_key("recovery_anchor.bin"));
+}
+
+/// Audit probe P11 (kills mutants L10 and L32): the anchor proof-of-possession is verified on
+/// both paths. A PoP from the wrong key, or over another transcript, is refused and arms
+/// nothing (`recovery_pop_invalid`).
+#[test]
+fn probe_pr2bi_anchor_pop_is_verified_on_enroll_commit_and_recovery_set() {
+    use kestrel_core::recovery::{derive_recovery_keypair, sign_recovery_pop};
+    let (seed_a, r_pub_a) = derive_recovery_keypair(&[0xD1; 16]);
+    let (seed_b, _r_pub_b) = derive_recovery_keypair(&[0xD2; 16]);
+
+    // (a) `enroll_commit 01` while ENROLLING.
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let mut r = rig_with_store("T-DECK", NodeRole::Client, store.clone());
+    let mut sess = pr2bi_enter_enrolling(&mut r, 0x7E);
+    let suffix = if r.app.is_factory_fresh() {
+        String::new()
+    } else {
+        format!(" accept_existing {}", hex(&r.app.compute_trust_digest()))
+    };
+    let wrong_key = sign_recovery_pop(&seed_b, sess.handshake_hash());
+    let other_transcript = sign_recovery_pop(&seed_a, &[0x5A; 32]);
+    for pop in [wrong_key, other_transcript] {
+        let cmd = format!("enroll_commit 01 {} {}{suffix}", hex(&r_pub_a), hex(&pop));
+        assert_eq!(
+            companion_cmd(&mut r, &mut sess, &cmd),
+            "err recovery_pop_invalid"
+        );
+        assert!(!r.app.has_pending_confirm());
+    }
+    assert!(!store.borrow().map.contains_key("recovery_anchor.bin"));
+
+    // (b) `recovery_set 01` from a bonded slot.
+    let store2 = Rc::new(RefCell::new(StoreState::default()));
+    let mut r2 = rig_with_store("T-DECK", NodeRole::Client, store2.clone());
+    let mut owner = pair_companion(&mut r2, 0x7F);
+    let anchor_before = store2.borrow().map.get("recovery_anchor.bin").cloned();
+    let wrong_key = sign_recovery_pop(&seed_b, owner.handshake_hash());
+    let other_transcript = sign_recovery_pop(&seed_a, &[0x5B; 32]);
+    for pop in [wrong_key, other_transcript] {
+        let cmd = format!("recovery_set 01 {} {}", hex(&r_pub_a), hex(&pop));
+        assert_eq!(
+            companion_cmd(&mut r2, &mut owner, &cmd),
+            "err recovery_pop_invalid"
+        );
+        assert!(!r2.app.has_pending_confirm());
+    }
+    assert_eq!(
+        store2.borrow().map.get("recovery_anchor.bin").cloned(),
+        anchor_before
+    );
+}
+
+/// Audit probe P12 (kills mutant L13): on an anchored radio (here: ENROLLING after an owner
+/// recovery) `enroll_wipe` is refused with `recovery_required` and arms nothing.
+#[test]
+fn probe_pr2bi_enroll_wipe_refused_on_anchored_radio() {
+    use kestrel_core::crypto::x25519_public;
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let (mut r, _old, r_seed) = probe_pr2bi_enrolled_with_anchor(&store, 0x80, [0xD5; 16]);
+    let new_pk = x25519_public(&[0x81; 32]).unwrap();
+    assert!(r.app.open_enroll_window());
+    let proof = probe_pr2bi_recover_proof_line(&mut r, &r_seed, &new_pk);
+    r.serial_line(&proof);
+    assert!(r.out().contains("@KS RECOVER_READY"), "got:\n{}", r.out());
+    r.clear_out();
+    assert!(r.app.confirm_pending_action());
+    assert!(r.out().contains("@KS RECOVER_OK"));
+    let (mut s, auth) = pr2bi_do_xx_to_sas(&mut r, 0x81);
+    assert!(!auth);
+    assert!(r.app.confirm_companion_pairing(false));
+    r.clear_out();
+    r.serial_line("@KS PINNED enroll");
+    assert!(
+        r.out().contains("@KS PIN_OK enrolling=1"),
+        "got:\n{}",
+        r.out()
+    );
+    assert_eq!(
+        companion_cmd(&mut r, &mut s, "enroll_wipe"),
+        "err recovery_required"
+    );
+    assert!(!r.app.has_pending_confirm());
+    assert!(store.borrow().map.contains_key("recovery_anchor.bin"));
+}
+
+/// Audit probe P13 (kills mutant L16): each BLE/mesh field ON ITS OWN, on an unbonded virgin
+/// radio, clears `fresh` and changes `trust_digest`. The R2 test sets fields 5-11 on a radio
+/// that is already enrolled (so `fresh` is already false) and cannot see a field missing from
+/// the `fresh` predicate; e.g. a planted but disabled uplink target.
+#[test]
+fn probe_pr2bi_fresh_is_false_for_each_ble_and_mesh_field_alone() {
+    let fresh_rig = || {
+        rig_with_store(
+            "T-DECK",
+            NodeRole::Client,
+            Rc::new(RefCell::new(StoreState::default())),
+        )
+    };
+    let d0 = fresh_rig().app.compute_trust_digest();
+    let id = [0x5Cu8; 8];
+    type Setter = Box<dyn Fn(&mut Rig) -> bool>;
+    let cases: Vec<(&str, Setter)> = vec![
+        (
+            "ble_uplink_target (uplink disabled)",
+            Box::new(move |r: &mut Rig| r.app.set_ble_uplink_target(false, Some(id))),
+        ),
+        (
+            "ble_uplink_en",
+            Box::new(move |r: &mut Rig| r.app.set_ble_uplink_target(true, Some(id))),
+        ),
+        (
+            "ble_bridge_en",
+            Box::new(|r: &mut Rig| r.app.set_ble_lora_bridge(true)),
+        ),
+        (
+            "ble_allow",
+            Box::new(move |r: &mut Rig| r.app.add_ble_bridge_allow(id)),
+        ),
+        (
+            "mesh_id",
+            Box::new(|r: &mut Rig| r.app.set_configured_mesh_id(Some(0x1234_5678))),
+        ),
+    ];
+    for (name, apply) in cases {
+        let mut r = fresh_rig();
+        assert!(apply(&mut r), "{name}: setter refused");
+        assert!(!r.app.is_factory_fresh(), "{name} alone must clear fresh");
+        assert_ne!(
+            r.app.compute_trust_digest(),
+            d0,
+            "{name} alone must change trust_digest"
+        );
+    }
+}
+
+/// Audit probe P14 (kills mutants L18 and L21): `trust_digest` binds each field's VALUE, not
+/// only its presence flag. Two radios that differ only in the uplink target, only in the
+/// mesh id, or only in the stored role must have different digests (`accept_existing` would
+/// otherwise accept a swapped target or mesh).
+#[test]
+fn probe_pr2bi_trust_digest_binds_values_not_just_presence() {
+    let fresh_rig = || {
+        rig_with_store(
+            "T-DECK",
+            NodeRole::Client,
+            Rc::new(RefCell::new(StoreState::default())),
+        )
+    };
+    let digest_after = |apply: &dyn Fn(&mut Rig) -> bool| {
+        let mut r = fresh_rig();
+        assert!(apply(&mut r));
+        r.app.compute_trust_digest()
+    };
+    assert_ne!(
+        digest_after(&|r: &mut Rig| r.app.set_ble_uplink_target(true, Some([0x5C; 8]))),
+        digest_after(&|r: &mut Rig| r.app.set_ble_uplink_target(true, Some([0x5D; 8]))),
+        "uplink target id must be bound"
+    );
+    assert_ne!(
+        digest_after(&|r: &mut Rig| r.app.set_configured_mesh_id(Some(0x1111_1111))),
+        digest_after(&|r: &mut Rig| r.app.set_configured_mesh_id(Some(0x2222_2222))),
+        "mesh id must be bound"
+    );
+    let role_digest = |code: u8| {
+        let st = Rc::new(RefCell::new(StoreState::default()));
+        st.borrow_mut().map.insert("role.bin".into(), vec![code]);
+        rig_with_store("T-DECK", NodeRole::Client, st)
+            .app
+            .compute_trust_digest()
+    };
+    assert_ne!(role_digest(2), role_digest(3), "role value must be bound");
+}
+
+/// Audit probe P15 (kills mutant L26): `RECOVER_OK` keeps the ENROLL_WINDOW open for the
+/// 120 s recovery target, so the recovering client can still pair after the window opened by
+/// the original 3 s hold has expired.
+#[test]
+fn probe_pr2bi_recover_ok_keeps_window_open_for_target() {
+    use kestrel_core::crypto::x25519_public;
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let (mut r, _old, r_seed) = probe_pr2bi_enrolled_with_anchor(&store, 0x82, [0xE7; 16]);
+    let new_pk = x25519_public(&[0x83; 32]).unwrap();
+    assert!(r.app.open_enroll_window());
+    let t0 = r.sh.now.get();
+    let proof = probe_pr2bi_recover_proof_line(&mut r, &r_seed, &new_pk);
+    r.serial_line(&proof);
+    assert!(r.out().contains("@KS RECOVER_READY"), "got:\n{}", r.out());
+    // Owner confirms late, but inside the 90 s confirm timeout.
+    r.sh.now.set(t0 + 85_000);
+    r.clear_out();
+    assert!(r.app.confirm_pending_action());
+    assert!(r.out().contains("@KS RECOVER_OK"));
+    // Past the original window (t0 + 120 s), inside the target's 120 s.
+    r.sh.now.set(t0 + 125_000);
+    r.app.poll();
+    let (_s, auth) = pr2bi_try_xx(&mut r, 0x83)
+        .unwrap_or_else(|e| panic!("recovering client must still pair, got:\n{e}"));
+    assert!(!auth);
+}
+
+/// Audit probe P16 (kills mutant L40): the `bond_add` and delegated temp-session targets
+/// expire after 120 s (`T_BOND_ADD_TARGET`); an approved key that arrives later is an unknown
+/// peer on a bonded radio.
+#[test]
+fn probe_pr2bi_bond_add_and_temp_targets_expire_after_120s() {
+    use kestrel_core::crypto::x25519_public;
+    for (owner_seed, guest_seed, arm) in [(0x84u8, 0x85u8, "bond_add"), (0x86, 0x87, "session_add")]
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let mut r = rig_with_store("T-DECK", NodeRole::Client, store.clone());
+        let mut owner = pair_companion(&mut r, owner_seed);
+        let guest_pk = x25519_public(&[guest_seed; 32]).unwrap();
+        assert_eq!(
+            companion_cmd(&mut r, &mut owner, &format!("{arm} {}", hex(&guest_pk))),
+            "ok confirm_on_device"
+        );
+        r.clear_out();
+        assert!(r.app.confirm_pending_action());
+        let t_ok = r.sh.now.get();
+        r.sh.now.set(t_ok + 120_500);
+        r.app.poll();
+        let err = pr2bi_try_xx(&mut r, guest_seed)
+            .err()
+            .unwrap_or_else(|| panic!("{arm} target must expire after 120 s"));
+        assert!(err.contains("@KS ERR already_bonded"), "{arm}: got {err}");
+    }
+}
+
+/// Audit probe P17 (kills mutant L42): a malformed `enroll_meta.bin` (KEM1) fails closed to
+/// `enrolled_before = true`, i.e. the radio is NOT fresh (table v2: "malformed fails closed").
+#[test]
+fn probe_pr2bi_corrupt_kem1_is_not_fresh() {
+    for bad in [
+        &b"KEM1\x02\x00"[..],
+        &b"KEM1\x01\x80"[..],
+        &b"XXXX\x01\x00"[..],
+        &b"KEM1\x01"[..],
+    ] {
+        let st = Rc::new(RefCell::new(StoreState::default()));
+        st.borrow_mut()
+            .map
+            .insert("enroll_meta.bin".into(), bad.to_vec());
+        let r = rig_with_store("T-DECK", NodeRole::Client, st);
+        assert!(r.app.fault_mode().is_none());
+        assert!(
+            !r.app.is_factory_fresh(),
+            "malformed KEM1 {bad:02x?} must not read as fresh"
+        );
+    }
+}
+
+/// Audit probe P18 (kills mutant C05): a KCS1 record with a trailing byte is corrupt and
+/// boots into STORAGE FAULT (table v2 §3.3 lists "trailing byte").
+#[test]
+fn probe_pr2bi_kcs1_trailing_byte_is_storage_fault() {
+    use kestrel_core::crypto::x25519_public;
+    use kestrel_core::recovery::{CompanionSlot, CompanionSlots, KCS1_MAX_LEN};
+    let mut slots = CompanionSlots::new();
+    let pk = x25519_public(&[0x88; 32]).unwrap();
+    slots
+        .insert(CompanionSlot::new(0, 1, pk, "primary").unwrap())
+        .unwrap();
+    let mut buf = [0u8; KCS1_MAX_LEN];
+    let n = slots.encode(&mut buf);
+    let mut rec = buf[..n].to_vec();
+    assert!(CompanionSlots::decode(&rec).is_ok());
+    rec.push(0);
+    assert!(
+        CompanionSlots::decode(&rec).is_err(),
+        "trailing byte must be rejected"
+    );
+    let st = Rc::new(RefCell::new(StoreState::default()));
+    st.borrow_mut()
+        .map
+        .insert("companion_slots.bin".into(), rec);
+    let r = rig_with_store("T-DECK", NodeRole::Client, st);
+    assert_eq!(r.app.fault_mode(), Some("STORAGE FAULT"));
+}
+
+/// Audit delta S-2: Non-SAS physical confirms MUST require a button/touch press that began
+/// AFTER the prompt appeared (pre-held presses and stale sequence tokens cannot confirm or
+/// reject), and a press armed before 90 s engages the 95 s hold grace window.
+#[test]
+fn pr2bi_s2_non_sas_confirm_fresh_press_and_95s_grace() {
+    use kestrel_core::crypto::x25519_public;
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let (mut r, mut sess, _r_seed) = probe_pr2bi_enrolled_with_anchor(&store, 0xA1, [0x44; 16]);
+
+    // 1. Pre-held press (`armed == None`) started BEFORE `bond_add` was armed MUST NOT confirm
+    //    or reject the newly armed confirmation.
+    let pre_held = r.app.pending_confirm_armed_on_press();
+    assert_eq!(pre_held, None);
+
+    let pk2 = x25519_public(&[0xA2; 32]).unwrap();
+    assert_eq!(
+        companion_cmd(&mut r, &mut sess, &format!("bond_add {} two", hex(&pk2))),
+        "ok confirm_on_device"
+    );
+    assert!(r.app.has_pending_confirm());
+    assert!(!r.app.confirm_pending_action_if_armed(pre_held));
+    assert!(!r.app.reject_pending_action_if_armed(pre_held));
+    assert!(
+        r.app.has_pending_confirm(),
+        "pre-held press must leave pending confirm intact"
+    );
+
+    // 2. Touchscreen dwell guard: < 500 ms returns None, >= 500 ms returns Some(seq1).
+    r.sh.now.set(r.sh.now.get() + 400);
+    assert_eq!(r.app.pending_confirm_ready_with_dwell(500), None);
+    r.sh.now.set(r.sh.now.get() + 100);
+    let seq1 = r
+        .app
+        .pending_confirm_ready_with_dwell(500)
+        .expect("500 ms dwell must arm");
+
+    // Reject with armed seq1 works, and seq1 becomes stale for any later confirm.
+    assert!(r.app.reject_pending_action_if_armed(Some(seq1)));
+    assert!(!r.app.has_pending_confirm());
+
+    // Advance past 30 s cooldown and arm a second confirm.
+    r.sh.now.set(r.sh.now.get() + 31_000);
+    let pk3 = x25519_public(&[0xA3; 32]).unwrap();
+    assert_eq!(
+        companion_cmd(&mut r, &mut sess, &format!("bond_add {} three", hex(&pk3))),
+        "ok confirm_on_device"
+    );
+    assert!(
+        !r.app.confirm_pending_action_if_armed(Some(seq1)),
+        "stale sequence token from an earlier prompt must not confirm a later prompt"
+    );
+    assert!(r.app.has_pending_confirm());
+
+    // 3. Fresh press started at 89.5 s engages the 95 s hold grace: poll at 92 s keeps it alive,
+    //    and release at 92 s confirms cleanly!
+    r.sh.now.set(r.sh.now.get() + 89_500);
+    let seq2 = r
+        .app
+        .pending_confirm_armed_on_press()
+        .expect("fresh press before 90 s must arm");
+    assert_ne!(seq2, seq1);
+    r.sh.now.set(r.sh.now.get() + 2_500); // 92.0 s elapsed (> 90 s human timeout, < 95 s grace)
+    r.app.poll();
+    assert!(
+        r.app.has_pending_confirm(),
+        "armed hold must engage 95 s grace window"
+    );
+    r.clear_out();
+    assert!(r.app.confirm_pending_action_if_armed(Some(seq2)));
+    assert!(r.out().contains("@KS BOND_ADD_OK"));
+
+    // 4. A brand-new press starting at >= 90 s cannot arm and times out.
+    let pk4 = x25519_public(&[0xA4; 32]).unwrap();
+    assert_eq!(
+        companion_cmd(&mut r, &mut sess, &format!("bond_add {} four", hex(&pk4))),
+        "ok confirm_on_device"
+    );
+    r.sh.now.set(r.sh.now.get() + 90_000);
+    assert_eq!(r.app.pending_confirm_armed_on_press(), None);
+    r.app.poll();
+    assert!(!r.app.has_pending_confirm());
+}
+
+/// Audit delta defence-in-depth: a malformed `@KS XX1V2` line MUST fail closed before tearing
+/// down an active bonded session.
+#[test]
+fn pr2bi_malformed_xx1v2_preserves_live_bonded_session() {
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let (mut r, mut sess, _r_seed) = probe_pr2bi_enrolled_with_anchor(&store, 0xA5, [0x55; 16]);
+
+    r.clear_out();
+    r.serial_line("@KS XX1V2 not_valid_hex!!!");
+    assert!(r.out().contains("@KS ERR bad_hex"), "got:\n{}", r.out());
+
+    r.clear_out();
+    r.serial_line("@KS XX1V2 00112233");
+    assert!(r.out().contains("@KS ERR xx1_failed"), "got:\n{}", r.out());
+
+    // Live bonded session MUST still be intact and respond to encrypted commands!
+    let reply = companion_cmd(&mut r, &mut sess, "bond_list");
+    assert!(
+        reply.starts_with("ok slots=1/4"),
+        "live bonded session must survive malformed XX1V2, got: {reply}"
+    );
 }

@@ -1972,6 +1972,7 @@ async fn main(spawner: Spawner) {
             let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
             let mut btn_down_since: Option<Instant> = None;
             let mut btn_pair_arm_sas: Option<u32> = None;
+            let mut btn_confirm_arm_seq: Option<u32> = None;
             let mut rgb_flash_until: Option<Instant> = None;
 
             loop {
@@ -2064,10 +2065,12 @@ async fn main(spawner: Spawner) {
                     if btn_down_since.is_none() {
                         btn_down_since = Some(Instant::now());
                         btn_pair_arm_sas = app.pairing_sas_armed_on_press();
+                        btn_confirm_arm_seq = app.pending_confirm_armed_on_press();
                     }
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
                     let armed_sas = btn_pair_arm_sas.take();
+                    let armed_confirm = btn_confirm_arm_seq.take();
                     app.clear_pairing_hold_arm();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
@@ -2083,12 +2086,13 @@ async fn main(spawner: Spawner) {
                             rgb_flash_until = Some(Instant::now() + Duration::from_millis(250));
                         }
                     } else if held >= 400 && app.has_pending_confirm() {
-                        if app.confirm_pending_action() {
+                        if app.confirm_pending_action_if_armed(armed_confirm) {
                             rgb_flash_until = Some(Instant::now() + Duration::from_millis(500));
                         }
                     } else if held >= 35 && app.has_pending_confirm() {
-                        let _ = app.reject_pending_action();
-                        rgb_flash_until = Some(Instant::now() + Duration::from_millis(250));
+                        if app.reject_pending_action_if_armed(armed_confirm) {
+                            rgb_flash_until = Some(Instant::now() + Duration::from_millis(250));
+                        }
                     } else if held >= 3_000 {
                         if app.open_enroll_window() {
                             rgb_flash_until = Some(Instant::now() + Duration::from_millis(500));
@@ -2097,6 +2101,7 @@ async fn main(spawner: Spawner) {
                         app.trigger_beacon();
                         rgb_flash_until = Some(Instant::now() + Duration::from_millis(250));
                     }
+                    app.clear_pending_confirm_hold_arm();
                 }
 
                 Timer::after(Duration::from_millis(2)).await;
@@ -2216,6 +2221,7 @@ async fn main(spawner: Spawner) {
             let mut last_gps_sync: Option<Instant> = None;
             let mut btn_down_since: Option<Instant> = None;
             let mut btn_pair_arm_sas: Option<u32> = None;
+            let mut btn_confirm_arm_seq: Option<u32> = None;
             let mut touch_was_low = false;
             let mut bl_on = false;
             let mut page: u8 = 0;
@@ -2295,10 +2301,12 @@ async fn main(spawner: Spawner) {
                     if btn_down_since.is_none() {
                         btn_down_since = Some(Instant::now());
                         btn_pair_arm_sas = app.pairing_sas_armed_on_press();
+                        btn_confirm_arm_seq = app.pending_confirm_armed_on_press();
                     }
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
                     let armed_sas = btn_pair_arm_sas.take();
+                    let armed_confirm = btn_confirm_arm_seq.take();
                     app.clear_pairing_hold_arm();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
@@ -2310,9 +2318,9 @@ async fn main(spawner: Spawner) {
                             let _ = app.reject_companion_pairing();
                         }
                     } else if held >= 400 && app.has_pending_confirm() {
-                        let _ = app.confirm_pending_action();
+                        let _ = app.confirm_pending_action_if_armed(armed_confirm);
                     } else if held >= 35 && app.has_pending_confirm() {
-                        let _ = app.reject_pending_action();
+                        let _ = app.reject_pending_action_if_armed(armed_confirm);
                     } else if held >= 3_000 {
                         let _ = app.open_enroll_window();
                     } else if held >= 600 {
@@ -2321,6 +2329,7 @@ async fn main(spawner: Spawner) {
                         page = (page + 1) % 5;
                         app.set_ui_page(page);
                     }
+                    app.clear_pending_confirm_hold_arm();
                 }
 
                 let t_low = touch_btn.is_low();
@@ -2448,6 +2457,7 @@ async fn main(spawner: Spawner) {
             let mut last_gps_sync: Option<Instant> = None;
             let mut btn_down_since: Option<Instant> = None;
             let mut btn_pair_arm_sas: Option<u32> = None;
+            let mut btn_confirm_arm_seq: Option<u32> = None;
             let mut page: u8 = 0;
 
             loop {
@@ -2525,10 +2535,12 @@ async fn main(spawner: Spawner) {
                     if btn_down_since.is_none() {
                         btn_down_since = Some(Instant::now());
                         btn_pair_arm_sas = app.pairing_sas_armed_on_press();
+                        btn_confirm_arm_seq = app.pending_confirm_armed_on_press();
                     }
                 } else if let Some(t0) = btn_down_since.take() {
                     let held = t0.elapsed().as_millis();
                     let armed_sas = btn_pair_arm_sas.take();
+                    let armed_confirm = btn_confirm_arm_seq.take();
                     app.clear_pairing_hold_arm();
                     if held >= 5_000 && app.is_fault_mode() {
                         let _ = app.trigger_factory_reset_recovery();
@@ -2540,9 +2552,9 @@ async fn main(spawner: Spawner) {
                             let _ = app.reject_companion_pairing();
                         }
                     } else if held >= 400 && app.has_pending_confirm() {
-                        let _ = app.confirm_pending_action();
+                        let _ = app.confirm_pending_action_if_armed(armed_confirm);
                     } else if held >= 35 && app.has_pending_confirm() {
-                        let _ = app.reject_pending_action();
+                        let _ = app.reject_pending_action_if_armed(armed_confirm);
                     } else if held >= 3_000 {
                         let _ = app.open_enroll_window();
                     } else if held >= 600 {
@@ -2551,6 +2563,7 @@ async fn main(spawner: Spawner) {
                         page = (page + 1) % 5;
                         app.set_ui_page(page);
                     }
+                    app.clear_pending_confirm_hold_arm();
                 }
 
                 Timer::after(Duration::from_millis(2)).await;

@@ -97,6 +97,7 @@ To eliminate offline 6-digit SAS grinding by an active cable or transport interp
 2. **Standalone Companion Lock (`KCL1`, `E2`):**
    - Persisted in `KENC` (`companion_lock.bin`, `5 B`: `b"KCL1" || locked(0|1)`). Malformed records fail closed to `STORAGE FAULT`.
    - While locked, `ENROLL_WINDOW`, unbonded `XX1V2`, and `RECOVER_INIT` fail closed with `@KS ERR companion_locked`. Unlock is **wipe-only** on headless and display-only boards; local UI unlock is permitted ONLY on self-sufficient UI boards (`T-Deck`, `T-Display-P4`).
+   - **PR 2b-i Deferral Note (`R-2`):** PR 2b-i implements `KCL1` storage, fail-closed boot loading, and `companion_locked` gate enforcement (`E2`), while per-board UI and command entry points to toggle `companion_locked` ON/OFF (along with the end-to-end mid-handshake lock test for mutant `B05`) are explicitly deferred to follow-up **PR 2b-iii** (approved by `@nobody`). Until PR 2b-iii lands, hardware has no user entry point to set `locked=1`.
 3. **RAM-Only `ENROLLING` Sandbox (`E3`, `R3`, `R4`):**
    - On unbonded fresh or factory-anchored radios, plain `@KS PINNED` is refused (`enroll_required` / `factory_anchor_must_rotate`, `R4`). Host MUST send `@KS PINNED enroll` (closing `ENROLL_WINDOW`, zero flash write, `10 min` idle timer `T_ENROLLING_IDLE = 600 s`) or `@KS PINNED session` (`D2`).
    - While `ENROLLING`, ONLY `enroll_status`, `ble_id`, `enroll_wipe`, and `enroll_commit` are permitted; every other command returns `err enrollment_incomplete`.
@@ -117,7 +118,12 @@ To eliminate offline 6-digit SAS grinding by an active cable or transport interp
 1. **Single-Source-of-Truth `KRA1` Format (`recovery_anchor.bin`, `43 B`):**
    - `b"KRA1" || ver(1) || anchor_type(1 = 0x01) || flags(1: bit0=KRA_FLAG_FACTORY) || epoch(4 LE) || r_pub(32)`.
    - Invariant enforced on load & write: `flags & !0x01 == 0`, `(flags & 0x01 != 0) <=> (epoch == 0)`, and `r_pub` decompresses as a valid non-zero Ed25519 public key. Corrupt `KRA1` fails closed to `STORAGE FAULT`.
-   - Paper recovery code format `KSRK1`: canonical BIP-350 Bech32m over 128-bit entropy (`hrp = "ksrk"`, `derive_recovery_keypair(entropy)` via `BLAKE2s("kestrel-v1-recovery-seed-v1" || entropy)`).
+   - Paper recovery code format `KSRK1`: canonical BIP-350 Bech32m over 128-bit entropy (`hrp = "ksrk"`, `derive_recovery_keypair(entropy)` via `BLAKE2s-256("kestrel-v1-recovery-anchor-ed25519-v1" || entropy)`).
+     - **Normative KAT (`P4`, independently verified in Python + Rust):**
+       - `entropy`: `000102030405060708090a0b0c0d0e0f`
+       - `r_seed`: `2861233db80f1e00a4b0a41c79f0590c67a9868d55b05777bc7c721329f228bf`
+       - `r_pub`: `7a485e6d4f05a38b9433ca563c9968d75a7ec54cc729ee4d2e3ee7d7e7b71659`
+       - `KSRK1`: `KSRK1-QQQS-YQCY-Q5RQ-WZQF-PG9S-CRGW-PUEZ-XXHV`
    - Factory anchor (`epoch == 0`, `factory == true`) mandates rotation during `enroll_commit 01 <new_r_pub> <pop_sig>` with `new_r_pub != factory_r_pub` (`factory_anchor_must_rotate`).
 2. **Recovery Proof-of-Possession & Challenge-Response (`E7`):**
    - `enroll_commit 01` and `recovery_set 01` verify `Ed25519::verify_strict(r_pub, "kestrel-v1-recovery-set-v1" || noise_handshake_hash, pop_sig)` + physical `90 s` confirm.

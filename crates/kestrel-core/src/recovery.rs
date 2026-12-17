@@ -751,9 +751,11 @@ pub fn decode_ksrk1(input: &str) -> Result<[u8; 16], CryptoError> {
             continue;
         }
         if !b.is_ascii() {
+            cleaned.zeroize();
             return Err(CryptoError::InvalidMetadata);
         }
         if clen >= cleaned.len() {
+            cleaned.zeroize();
             return Err(CryptoError::InvalidMetadata);
         }
         if let Some(dst) = cleaned.get_mut(clen) {
@@ -822,7 +824,7 @@ pub fn decode_ksrk1(input: &str) -> Result<[u8; 16], CryptoError> {
 /// `flags`, `node_role`, `region_code`, `tx_drive_dbm`, `ble_uplink_target_id`,
 /// `configured_mesh_id`, sorted pinned `node_id`s, sorted `gw_peer` `node_id`s, sorted `KBC3`
 /// allowlist `(kind, flags, id)` entries, sorted public `group_id`s, sorted remote `admin`
-/// Ed25519 pubkeys, and sorted canonical `gw_rule` tuples.
+/// Ed25519 pubkeys, and the canonical public `gw_pol.bin` gateway policy blob.
 pub struct TrustDigestHasher {
     hasher: Blake2s256,
 }
@@ -879,17 +881,6 @@ impl TrustDigestHasher {
             .update((sorted_pubkeys.len() as u16).to_le_bytes());
         for pk in sorted_pubkeys {
             self.hasher.update(pk);
-        }
-    }
-
-    /// Feed a sorted list of canonical 18-byte gateway bridge rule tuples `(fam, dir, src[8], dst[8])`.
-    pub fn update_gw_rules(&mut self, sorted_rules: &[(u8, u8, [u8; 8], [u8; 8])]) {
-        self.hasher
-            .update((sorted_rules.len() as u16).to_le_bytes());
-        for &(fam, dir, src, dst) in sorted_rules {
-            self.hasher.update([fam, dir]);
-            self.hasher.update(src);
-            self.hasher.update(dst);
         }
     }
 

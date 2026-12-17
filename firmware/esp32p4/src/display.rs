@@ -134,6 +134,8 @@ pub enum TouchAction {
     SelectFilter(ChatFilter),
     /// Toggle the RFC-0006 selective cross-mesh bridge master switch on the `GW` page.
     ToggleBridgeMaster,
+    /// Dedicated `3 s` hold target on the `RF` Settings page to open `ENROLL_WINDOW` (`E1`, `S-3`).
+    EnrollWindow,
     /// Tap the top-right `BLE` status pill to rescan/reconnect or inspect piconet status.
     BlePill,
     /// Open the on-screen touchscreen QWERTY keyboard on the `CHAT` page.
@@ -412,8 +414,12 @@ pub fn hit_test_touch(
         }
     } else if ui_page == 3 && (24..=544).contains(&x) && (178..=296).contains(&y) {
         return Some(TouchAction::ToggleBridgeMaster);
-    } else if ui_page == 4 && (24..=544).contains(&x) && (816..=1026).contains(&y) {
-        return Some(TouchAction::ToggleTheme);
+    } else if ui_page == 4 && (816..=1068).contains(&y) {
+        if (24..=280).contains(&x) {
+            return Some(TouchAction::ToggleTheme);
+        } else if (288..=544).contains(&x) {
+            return Some(TouchAction::EnrollWindow);
+        }
     }
 
     // Bottom 4-button action bar (`y = 1084..1216`)
@@ -1714,29 +1720,25 @@ impl DisplaySink for Rm69a10Display<'_> {
                     p.card,
                 );
 
-                // Theme & Flash Persistence Toggle Card
-                draw_card(fb, 24, 816, WIDTH - 48, 210, p.cyan, &p);
-                draw_text(fb, 44, 834, 2, "DISPLAY THEME & STORAGE", p.muted, p.card);
-                let mut t1 = LineBuf::<24>::new();
-                let _ = write!(t1, "THEME: {}", s.theme.label());
-                draw_text(fb, 44, 874, 4, t1.as_str(), p.cyan, p.card);
-                let mut t2 = LineBuf::<34>::new();
-                let _ = write!(
-                    t2,
-                    "KENC FLASH:{}  EPOCH:{}",
-                    if s.persisted { "ACTIVE" } else { "RAM" },
-                    s.epoch
-                );
-                draw_text(fb, 44, 934, 2, t2.as_str(), p.text, p.card);
-                draw_text(
-                    fb,
-                    44,
-                    974,
-                    2,
-                    "TAP CARD TO SWITCH DARK/LIGHT",
-                    p.muted,
-                    p.card,
-                );
+                // Left Card: Theme & KENC Storage Toggle (`x = 24..280, y = 816..1068`)
+                draw_card(fb, 24, 816, 256, 252, p.cyan, &p);
+                draw_text(fb, 40, 834, 2, "THEME & KENC", p.muted, p.card);
+                draw_text(fb, 40, 874, 4, s.theme.label(), p.cyan, p.card);
+                let mut t2 = LineBuf::<20>::new();
+                let _ = write!(t2, "KENC:{}", if s.persisted { "ACTIVE" } else { "RAM" });
+                draw_text(fb, 40, 938, 2, t2.as_str(), p.text, p.card);
+                let mut t3 = LineBuf::<16>::new();
+                let _ = write!(t3, "EPOCH:{}", s.epoch);
+                draw_text(fb, 40, 974, 2, t3.as_str(), p.text, p.card);
+                draw_text(fb, 40, 1020, 2, "TAP TO SWITCH", p.muted, p.card);
+
+                // Right Card: Dedicated Companion Enroll Hold Target (`x = 288..544, y = 816..1068`, `S-3`)
+                draw_card(fb, 288, 816, 256, 252, p.amber, &p);
+                draw_text(fb, 304, 834, 2, "COMPANION", p.muted, p.card);
+                draw_text(fb, 304, 874, 4, "ENROLL", p.amber, p.card);
+                draw_text(fb, 304, 938, 2, s.companion_badge, p.text, p.card);
+                draw_text(fb, 304, 974, 2, "HOLD 3S HERE", p.cyan, p.card);
+                draw_text(fb, 304, 1020, 2, "OPEN 120S WIN", p.muted, p.card);
             }
             _ => {
                 // PAGE 0: Primary Telemetry Dashboard
@@ -1915,6 +1917,9 @@ impl DisplaySink for Rm69a10Display<'_> {
         if s.pending_pairing {
             draw_button(fb, 24, 1090, 124, 98, p.red, "REJ", &p);
             draw_button(fb, 156, 1090, 124, 98, p.green, "PAIR+", &p);
+        } else if s.pending_confirm {
+            draw_button(fb, 24, 1090, 124, 98, p.red, "REJ", &p);
+            draw_button(fb, 156, 1090, 124, 98, p.green, "OK+", &p);
         } else {
             draw_button(fb, 24, 1090, 124, 98, p.green, "BCN", &p);
             let (act_col, act_lbl) = if s.ui_page == 1 {

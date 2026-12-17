@@ -669,10 +669,8 @@ impl CompanionServer {
                 return CompanionReply::Error("enroll_window_closed");
             }
         }
-        // Start a fresh Noise_XX v2 commit-reveal responder handshake.
-        self.session = None;
-        self.pending = None;
-        self.mode = SessionMode::None;
+        // Parse and validate msg1 + build msg2 BEFORE tearing down any live bonded session so a
+        // malformed `XX1V2` line on the transport can never drop an active session.
         let mut raw = [0u8; 128];
         let Some(m1_len) = decode_hex(arg, &mut raw) else {
             return CompanionReply::Error("bad_hex");
@@ -708,6 +706,9 @@ impl CompanionServer {
         let Ok(m2_len) = hs.write_msg2(&mut m2_buf) else {
             return CompanionReply::Error("xx2_failed");
         };
+        // Start a fresh Noise_XX v2 commit-reveal responder handshake.
+        self.session = None;
+        self.mode = SessionMode::None;
         self.pending = Some(hs);
         CompanionReply::SendXx2 {
             buf: m2_buf,
@@ -909,6 +910,12 @@ impl CompanionServer {
         let Some(chal) = self.pending_recover_chal.take() else {
             return CompanionReply::Error("no_recover_challenge");
         };
+        // S-1 (table v2 §2.1): Strictly one physical confirmation at a time. Even after consuming
+        // the 1-use challenge, refuse if another confirm, SAS, or tentative pin was armed since
+        // `RECOVER_INIT`.
+        if gate.has_pending_confirm || self.has_pending_unauth() || self.has_tentative_bond() {
+            return CompanionReply::Error("pairing_pending");
+        }
         let Some(anchor) = self.anchor else {
             return CompanionReply::Error("no_recovery_anchor");
         };
