@@ -28,6 +28,10 @@ pub const COMPANION_V2_MSG1_LEN: usize = 32;
 pub const COMPANION_V2_MSG2_LEN: usize = 128;
 /// Exact byte length of v2 `msg3` (`XX3V2`: `enc(s_i)[48] || enc(nonce_c)[32]`).
 pub const COMPANION_V2_MSG3_LEN: usize = 80;
+/// Maximum plaintext length for a single `@KS MSG` companion command or reply (`RFC-0005 §2.2`).
+pub const COMPANION_MAX_PLAINTEXT_LEN: usize = 544;
+/// Maximum encrypted `@KS MSG` frame length (`COMPANION_MAX_PLAINTEXT_LEN + 16`-byte Poly1305 tag).
+pub const COMPANION_MAX_FRAME_LEN: usize = COMPANION_MAX_PLAINTEXT_LEN + 16;
 const NOISE_XX_PROTO: &[u8] = b"Noise_XX_25519_ChaChaPoly_BLAKE2s";
 
 /// Compute the session-bound responder SAS commitment (`RFC-0005 §2.2`, `G3`):

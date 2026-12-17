@@ -1507,14 +1507,14 @@ mod tests {
         }
         let ct_hex = line.trim().strip_prefix("@KS MSG ")?;
         let ct = decode_hex(ct_hex).ok()?;
-        let mut pt = [0u8; 512];
+        let mut pt = [0u8; kestrel_core::companion::COMPANION_MAX_FRAME_LEN];
         let n = sess.decrypt_message(&ct, &mut pt).ok()?;
         String::from_utf8(pt.get(..n)?.to_vec()).ok()
     }
 
     #[cfg(unix)]
     fn mock_server_send_msg(wr: &mut UnixStream, sess: &mut CompanionSession, reply: &str) {
-        let mut ct = [0u8; 512];
+        let mut ct = [0u8; kestrel_core::companion::COMPANION_MAX_FRAME_LEN];
         if let Ok(n) = sess.encrypt_message(reply.as_bytes(), &mut ct) {
             if let Some(sl) = ct.get(..n) {
                 let _ = writeln!(wr, "@KS MSG {}", encode_hex(sl));
@@ -3497,6 +3497,103 @@ mod tests {
         drop(c_rdr);
         drop(c_wr);
         assert_eq!(server.join().ok(), Some(true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Audit probe (2b-iii): firmware `COMPANION_REPLY_BUF_LEN` is now 544 B (worst-case `status`
+    /// grew past 512 B with `companion_locked=`), so the CLI must decrypt a full-length reply.
+    #[cfg(unix)]
+    #[test]
+    fn probe_pr2biii_cli_accepts_full_length_companion_reply() {
+        let (c_sock, s_sock) = UnixStream::pair().ok().unwrap_or_else(|| unreachable!());
+        let _ = s_sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = c_sock.set_read_timeout(Some(Duration::from_secs(5)));
+        let radio_priv = [0x75u8; 32];
+        let radio_pub = x25519_pub_from_priv(&radio_priv);
+        let client_priv = [0x85u8; 32];
+        let long_reply = format!("ok slots=1/4 {}", "x".repeat(544 - 13));
+        assert_eq!(long_reply.len(), 544);
+        let expected = long_reply.clone();
+        let srv = std::thread::spawn(move || {
+            let Ok(mut wr) = s_sock.try_clone() else {
+                return false;
+            };
+            let mut rdr = BufReader::new(s_sock);
+            let Some(mut sess) = mock_server_accept_xx2(&mut rdr, &mut wr, radio_priv, true) else {
+                return false;
+            };
+            if mock_server_recv_msg(&mut rdr, &mut sess).as_deref() != Some("bond_list") {
+                return false;
+            }
+            let mut ct = [0u8; 640];
+            let Ok(n) = sess.encrypt_message(long_reply.as_bytes(), &mut ct) else {
+                return false;
+            };
+            let _ = writeln!(wr, "@KS MSG {}", encode_hex(ct.get(..n).unwrap_or(&[])));
+            let _ = wr.flush();
+            true
+        });
+        let Ok(mut c_wr) = c_sock.try_clone() else {
+            return;
+        };
+        let mut c_rdr = BufReader::new(c_sock);
+        let hs = connect_with_boot_retry(
+            &mut c_rdr,
+            &mut c_wr,
+            client_priv,
+            Some(radio_pub),
+            false,
+            None,
+        );
+        assert!(matches!(hs, Ok((_, true))), "bonded mock handshake failed");
+        if let Ok((mut sess, true)) = hs {
+            let res = run_bonded_v2b_subcommand(
+                &mut c_rdr,
+                &mut c_wr,
+                &mut sess,
+                "bond-list",
+                &[],
+                Path::new("/tmp/unused_radios"),
+                "/dev/mock_long_reply",
+                None,
+                KsrbKdfParams::FLOOR,
+                true,
+            );
+            assert_eq!(
+                res.as_deref().ok(),
+                Some(expected.as_str()),
+                "CLI must decrypt a full 544 B companion reply, got: {res:?}"
+            );
+        }
+        drop(c_rdr);
+        drop(c_wr);
+        assert_eq!(srv.join().ok(), Some(true));
+    }
+
+    /// Audit probe (2b-iii, kills mutant K15): if the final rename fails after the radio has
+    /// committed, the encrypted staged backup is preserved on disk and never unlinked on drop.
+    #[cfg(unix)]
+    #[test]
+    fn probe_pr2biii_failed_rename_preserves_staged_backup() {
+        let dir = std::env::temp_dir().join(format!("kestrel_v2b_k15probe_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(fs::create_dir_all(&dir).is_ok());
+        // An existing directory at the final path makes rename(file -> dir) fail.
+        let final_p = dir.join("backup.ksrb");
+        assert!(fs::create_dir_all(&final_p).is_ok());
+        let staged = write_staged_ksrb_0600(&final_p, "ARMORED-PLACEHOLDER")
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let tmp = staged.tmp_path.clone();
+        assert!(tmp.exists());
+        assert!(
+            staged.commit().is_err(),
+            "rename onto a directory must fail"
+        );
+        assert!(
+            tmp.exists(),
+            "staged backup must be preserved when the final rename fails"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

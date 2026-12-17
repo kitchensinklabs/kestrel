@@ -14024,3 +14024,37 @@ fn pr2biii_b05_end_to_end_mid_handshake_lock_aborts_xx3v2() {
     assert!(!out.contains("@KS SASV2"));
     assert!(!r.app.has_pending_companion_pairing());
 }
+
+// =========================================================================
+// Audit probe for PR 2b-iii (828bf65), @claude-kestrel.
+// =========================================================================
+
+/// Audit probe (2b-iii, kills mutant K02): locking cancels every pre-authorized target, so
+/// none comes back after a local-UI unlock on a self-sufficient UI board. `lib.rs` zeroes the
+/// `*_until_ms` timers when locking, so a target left in RAM would never expire.
+#[test]
+fn probe_pr2biii_lock_cancels_targets_across_local_ui_unlock() {
+    use kestrel_core::crypto::x25519_public;
+    for (owner_seed, guest_seed, arm, ok_line) in [
+        (0x91u8, 0x92u8, "session_add", "@KS SESSION_ADD_OK"),
+        (0x93, 0x94, "bond_add", "@KS BOND_ADD_OK"),
+    ] {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let mut r = rig_with_store("T-DECK", NodeRole::Client, store.clone());
+        let mut owner = pair_companion(&mut r, owner_seed);
+        let guest_pk = x25519_public(&[guest_seed; 32]).unwrap();
+        assert_eq!(
+            companion_cmd(&mut r, &mut owner, &format!("{arm} {}", hex(&guest_pk))),
+            "ok confirm_on_device"
+        );
+        r.clear_out();
+        assert!(r.app.confirm_pending_action());
+        assert!(r.out().contains(ok_line), "{arm}: {}", r.out());
+        assert!(r.app.set_companion_locked(true, true));
+        assert!(r.app.set_companion_locked(false, true));
+        let err = pr2bi_try_xx(&mut r, guest_seed)
+            .err()
+            .unwrap_or_else(|| panic!("{arm} target must not survive a lock/unlock cycle"));
+        assert!(err.contains("@KS ERR already_bonded"), "{arm}: got {err}");
+    }
+}

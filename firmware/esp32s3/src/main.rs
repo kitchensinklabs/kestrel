@@ -1311,6 +1311,11 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let mut touch_was_down = false;
         let mut last_touch_seen = Instant::now();
         let mut last_touch_action = Instant::now();
+        // S-1 (PR 2b-iii): Deliberate 2 s hold on Page 4 `PORT` zone to toggle `companion_locked`
+        // (latched once per touch-down, cancelled on slide-off, never flipped by a single tap or
+        // trackball roll).
+        let mut lock_touch_hold_since: Option<Instant> = None;
+        let mut lock_touch_fired = false;
         let mut tb_down_since: Option<Instant> = None;
         let mut tb_pair_arm_sas: Option<u32> = None;
         let mut tb_confirm_arm_seq: Option<u32> = None;
@@ -1490,9 +1495,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
                                                         && !app.has_pending_companion_pairing()
                                                         && !app.has_pending_confirm()
                                                     {
-                                                        let next = !app.is_companion_locked();
-                                                        let _ =
-                                                            app.set_companion_locked(next, true);
+                                                        lock_touch_hold_since =
+                                                            Some(Instant::now());
+                                                        lock_touch_fired = false;
                                                     }
                                                 }
                                                 display::tft::TouchAction::CycleTarget => {
@@ -1517,14 +1522,44 @@ async fn kestrel_main(hw: BoardPeripherals) {
                                                 }
                                             }
                                         }
+                                    } else if touch_was_down {
+                                        if let Some(t0) = lock_touch_hold_since {
+                                            let still_on_lock = !app.is_fault_mode()
+                                                && !app.has_pending_companion_pairing()
+                                                && !app.has_pending_confirm()
+                                                && matches!(
+                                                    display::tft::hit_test_touch(
+                                                        tx,
+                                                        ty,
+                                                        app.ui_page()
+                                                    ),
+                                                    Some(
+                                                        display::tft::TouchAction::ToggleCompanionLock
+                                                    )
+                                                );
+                                            if !still_on_lock {
+                                                lock_touch_hold_since = None;
+                                            } else if !lock_touch_fired
+                                                && t0.elapsed().as_millis() >= 2_000
+                                            {
+                                                lock_touch_fired = true;
+                                                lock_touch_hold_since = None;
+                                                let next = !app.is_companion_locked();
+                                                let _ = app.set_companion_locked(next, true);
+                                            }
+                                        }
                                     }
                                     touch_was_down = true;
                                 } else {
                                     touch_was_down = false;
+                                    lock_touch_hold_since = None;
+                                    lock_touch_fired = false;
                                 }
                             } else if touch_was_down && last_touch_seen.elapsed().as_millis() >= 120
                             {
                                 touch_was_down = false;
+                                lock_touch_hold_since = None;
+                                lock_touch_fired = false;
                             }
                         }
                     }
@@ -1596,19 +1631,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         match app.ui_page() {
                             1 => app.cycle_chat_filter(),
                             3 => app.toggle_gw_bridge(),
-                            4 => {
-                                if nav_now.3 != tb_nav_prev.3 {
-                                    if !app.is_fault_mode()
-                                        && !app.has_pending_companion_pairing()
-                                        && !app.has_pending_confirm()
-                                    {
-                                        let next = !app.is_companion_locked();
-                                        let _ = app.set_companion_locked(next, true);
-                                    }
-                                } else {
-                                    app.toggle_ui_theme();
-                                }
-                            }
+                            4 => app.toggle_ui_theme(),
                             _ => app.cycle_target_peer(),
                         }
                         last_tb_nav = Instant::now();

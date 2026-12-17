@@ -398,7 +398,7 @@ const MAX_PENDING_TX: usize = 16;
 const RESERVED_LOCAL_TX: usize = 4;
 const MAX_CAD_DEFERRALS: u8 = 4;
 const CMD_BUF_LEN: usize = 1128;
-const COMPANION_REPLY_BUF_LEN: usize = 544;
+const COMPANION_REPLY_BUF_LEN: usize = kestrel_core::companion::COMPANION_MAX_PLAINTEXT_LEN;
 /// Machine timer (`RFC-0005 §2.2` `G8`): max wait between emitting `@KS XX2V2` and receiving
 /// `@KS XX3V2` before expiring and zeroizing the pending responder handshake.
 const COMPANION_XX2_XX3_TIMEOUT_MS: u64 = 10_000;

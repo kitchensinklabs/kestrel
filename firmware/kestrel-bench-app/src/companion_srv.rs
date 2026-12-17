@@ -12,8 +12,8 @@
 //! - Strict use-only allow-list on ephemeral `D2` sessions (`E8`, `R1`)
 
 use kestrel_core::companion::{
-    CompanionHandshakeV2, CompanionSession, COMPANION_V2_MSG1_LEN, COMPANION_V2_MSG2_LEN,
-    COMPANION_V2_MSG3_LEN, COMPANION_V2_NONCE_LEN,
+    CompanionHandshakeV2, CompanionSession, COMPANION_MAX_FRAME_LEN, COMPANION_V2_MSG1_LEN,
+    COMPANION_V2_MSG2_LEN, COMPANION_V2_MSG3_LEN, COMPANION_V2_NONCE_LEN,
 };
 use kestrel_core::crypto::is_low_order_x25519;
 use kestrel_core::recovery::{
@@ -25,7 +25,7 @@ use zeroize::Zeroize;
 /// Maximum plaintext/ciphertext payload size for a single companion frame
 /// (sized to carry full signed RFC-0005 §6 OTA manifests + 32-byte release pubkey and worst-case
 /// `status` replies + 16-byte Poly1305 tag over `@KS MSG`).
-pub const MAX_COMPANION_BYTES: usize = 560;
+pub const MAX_COMPANION_BYTES: usize = COMPANION_MAX_FRAME_LEN;
 /// Maximum hex-encoded frame payload length.
 pub const MAX_COMPANION_HEX: usize = MAX_COMPANION_BYTES * 2;
 

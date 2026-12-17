@@ -408,7 +408,7 @@ fn send_encrypted_cmd<R: BufRead, W: Write>(
     sess: &mut CompanionSession,
     cmd: &str,
 ) -> Result<String, String> {
-    let mut ct = [0u8; 448];
+    let mut ct = [0u8; kestrel_core::companion::COMPANION_MAX_FRAME_LEN];
     let ct_len = sess
         .encrypt_message(cmd.as_bytes(), &mut ct)
         .map_err(|e| format!("encrypt failed: {e:?}"))?;
@@ -422,7 +422,7 @@ fn send_encrypted_cmd<R: BufRead, W: Write>(
         .strip_prefix("MSG ")
         .ok_or_else(|| format!("node error: {resp_line}"))?;
     let resp_ct = decode_hex(resp_hex)?;
-    let mut pt = [0u8; 512];
+    let mut pt = [0u8; kestrel_core::companion::COMPANION_MAX_FRAME_LEN];
     let pt_len = sess
         .decrypt_message(&resp_ct, &mut pt)
         .map_err(|e| format!("decrypt failed: {e:?}"))?;

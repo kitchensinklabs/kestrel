@@ -764,7 +764,7 @@ pub mod tft {
         ToggleBridgeMaster,
         /// Tap theme/Geo-TZ card on RF to switch Dark/Light theme.
         ToggleTheme,
-        /// Tap companion port lock badge on RF to lock/unlock `companion_locked` (`E2`, Call B).
+        /// Deliberate 2 s touch hold on companion port lock badge on RF (`E2`, Call B, `S-1`).
         ToggleCompanionLock,
         /// Tap left side of bottom compose bar to cycle target (`GRP <-> peers`).
         CycleTarget,
@@ -1609,16 +1609,16 @@ pub mod tft {
                 draw_text_1x(c, 14, 158, g2.as_str(), 48, p.text, p.card);
                 let is_locked = s.companion_badge == "LOCKED";
                 let mut g3 = LineBuf::<24>::new();
-                let _ = write!(g3, "THEME:[{}] (UP)", s.theme.label());
+                let _ = write!(g3, "THEME:[{}] (UP/DN)", s.theme.label());
                 draw_text_1x(c, 14, 174, g3.as_str(), 24, p.cyan, p.card);
                 draw_text_1x(
                     c,
                     170,
                     174,
                     if is_locked {
-                        "PORT:LOCKED [DN/TAP]"
+                        "PORT:LOCKED [HOLD2S]"
                     } else {
-                        "PORT:OPEN   [DN/TAP]"
+                        "PORT:OPEN   [HOLD2S]"
                     },
                     22,
                     if is_locked { p.red } else { p.green },
