@@ -136,6 +136,8 @@ pub enum TouchAction {
     ToggleBridgeMaster,
     /// Dedicated `3 s` hold target on the `RF` Settings page to open `ENROLL_WINDOW` (`E1`, `S-3`).
     EnrollWindow,
+    /// Dedicated `2 s` hold target on the `RF` Settings page to toggle `companion_locked` (`E2`, Call B).
+    ToggleCompanionLock,
     /// Tap the top-right `BLE` status pill to rescan/reconnect or inspect piconet status.
     BlePill,
     /// Open the on-screen touchscreen QWERTY keyboard on the `CHAT` page.
@@ -418,7 +420,11 @@ pub fn hit_test_touch(
         if (24..=280).contains(&x) {
             return Some(TouchAction::ToggleTheme);
         } else if (288..=544).contains(&x) {
-            return Some(TouchAction::EnrollWindow);
+            if y <= 936 {
+                return Some(TouchAction::EnrollWindow);
+            } else if y >= 948 {
+                return Some(TouchAction::ToggleCompanionLock);
+            }
         }
     }
 
@@ -1732,13 +1738,74 @@ impl DisplaySink for Rm69a10Display<'_> {
                 draw_text(fb, 40, 974, 2, t3.as_str(), p.text, p.card);
                 draw_text(fb, 40, 1020, 2, "TAP TO SWITCH", p.muted, p.card);
 
-                // Right Card: Dedicated Companion Enroll Hold Target (`x = 288..544, y = 816..1068`, `S-3`)
-                draw_card(fb, 288, 816, 256, 252, p.amber, &p);
-                draw_text(fb, 304, 834, 2, "COMPANION", p.muted, p.card);
-                draw_text(fb, 304, 874, 4, "ENROLL", p.amber, p.card);
-                draw_text(fb, 304, 938, 2, s.companion_badge, p.text, p.card);
-                draw_text(fb, 304, 974, 2, "HOLD 3S HERE", p.cyan, p.card);
-                draw_text(fb, 304, 1020, 2, "OPEN 120S WIN", p.muted, p.card);
+                // Top-Right Card: Dedicated Companion Enroll Hold Target (`x = 288..544, y = 816..936`, `S-3`)
+                let is_locked = s.companion_badge == "LOCKED";
+                draw_card(
+                    fb,
+                    288,
+                    816,
+                    256,
+                    120,
+                    if is_locked { p.muted } else { p.amber },
+                    &p,
+                );
+                draw_text(fb, 304, 830, 2, "COMPANION", p.muted, p.card);
+                draw_text(
+                    fb,
+                    304,
+                    858,
+                    3,
+                    "ENROLL",
+                    if is_locked { p.muted } else { p.amber },
+                    p.card,
+                );
+                draw_text(
+                    fb,
+                    304,
+                    898,
+                    2,
+                    if is_locked {
+                        "UNLOCK FIRST"
+                    } else {
+                        "HOLD 3S (120S)"
+                    },
+                    p.cyan,
+                    p.card,
+                );
+
+                // Bottom-Right Card: Local UI Companion Port Lock Toggle (`x = 288..544, y = 948..1068`, `E2`)
+                draw_card(
+                    fb,
+                    288,
+                    948,
+                    256,
+                    120,
+                    if is_locked { p.red } else { p.green },
+                    &p,
+                );
+                draw_text(fb, 304, 962, 2, "COMPANION PORT", p.muted, p.card);
+                draw_text(
+                    fb,
+                    304,
+                    990,
+                    3,
+                    if is_locked { "LOCKED" } else { "OPEN" },
+                    if is_locked { p.red } else { p.green },
+                    p.card,
+                );
+                draw_text(
+                    fb,
+                    304,
+                    1030,
+                    2,
+                    if is_locked {
+                        "HOLD 2S UNLOCK"
+                    } else {
+                        "HOLD 2S LOCK"
+                    },
+                    p.text,
+                    p.card,
+                );
             }
             _ => {
                 // PAGE 0: Primary Telemetry Dashboard

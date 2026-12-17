@@ -25,16 +25,17 @@ use zeroize::Zeroize;
 /// Maximum plaintext/ciphertext payload size for a single companion frame
 /// (sized to carry full signed RFC-0005 §6 OTA manifests + 32-byte release pubkey and worst-case
 /// `status` replies + 16-byte Poly1305 tag over `@KS MSG`).
-pub const MAX_COMPANION_BYTES: usize = 528;
+pub const MAX_COMPANION_BYTES: usize = 560;
 /// Maximum hex-encoded frame payload length.
 pub const MAX_COMPANION_HEX: usize = MAX_COMPANION_BYTES * 2;
 
-/// Strict `E3` 4-command allow-list while in RAM-only `ENROLLING` state.
+/// Strict `E3` allow-list while in RAM-only `ENROLLING` state (`enroll_lock_standalone` allows
+/// 0-slot standalone lock on button-only boards without persisting a companion slot).
 #[must_use]
 pub fn is_enrolling_cmd_allowed(cmd: &str) -> bool {
     matches!(
         cmd,
-        "enroll_status" | "ble_id" | "enroll_wipe" | "enroll_commit"
+        "enroll_status" | "ble_id" | "enroll_wipe" | "enroll_commit" | "enroll_lock_standalone"
     )
 }
 
@@ -445,6 +446,24 @@ impl CompanionServer {
         self.mode = SessionMode::None;
     }
 
+    /// Cancel all in-flight handshakes, recovery challenges, and pre-authorized add/session targets
+    /// when `companion_locked` (`KCL1`) is enabled (`E2`, `B05`).
+    ///
+    /// Preserves an already-authenticated `Bonded` session so the "Bonded-then-Locked" workflow
+    /// (`companion_lock` from a bonded console) stays connected while freezing the companion set;
+    /// drops any unbonded, `ENROLLING`, tentative, or ephemeral session cleanly.
+    pub fn cancel_pending_for_lock(&mut self) {
+        self.pending = None;
+        self.pending_recover_chal = None;
+        self.recovery_target = None;
+        self.bond_add_target = None;
+        self.temp_session_target = None;
+        if !matches!(self.mode, SessionMode::Bonded { .. }) {
+            self.session = None;
+            self.mode = SessionMode::None;
+        }
+    }
+
     /// Remove a specific bonded slot ID from RAM; if it matches the live session, drop the session.
     pub fn remove_bonded_slot(&mut self, slot_id: u8) -> Option<CompanionSlot> {
         let removed = self.slots.remove_by_id(slot_id)?;
@@ -758,6 +777,10 @@ impl CompanionServer {
 
         // 2. Non-bonded peer: classify allowed `TentativeKind` under `E1`, `E2`, `E5`, `E6`, `E8`.
         let kind = if !self.slots.is_empty() {
+            if gate.companion_locked {
+                self.end_active_session();
+                return CompanionReply::Error("companion_locked");
+            }
             if let Some((target_pk, label, label_len)) = self.bond_add_target {
                 if constant_time_eq_32(&target_pk, &peer_static) {
                     TentativeKind::BondAdd { label, label_len }
@@ -1624,5 +1647,143 @@ mod tests {
             CompanionReply::Error("rng_fault")
         ));
         assert!(!srv.has_pending_recover_chal());
+    }
+
+    /// Kills mutant `B05` (`E2`): locking `companion_locked` mid-handshake (between `XX2V2` and
+    /// `XX3V2`) MUST fail closed with `companion_locked` on unbonded radios AND on pre-authorized
+    /// `bond_add`/`session_add` targets, while existing `KCS1` bonded slots still auto-reconnect.
+    #[test]
+    fn pr2biii_b05_handle_xx3v2_rejects_mid_handshake_companion_lock() {
+        let mut rng = FixedRng(0x71);
+        let radio_priv = [0x22u8; 32];
+        let mut srv = CompanionServer::new(radio_priv, None);
+
+        // 1. Unbonded radio: `XX1V2` arrives while unlocked + open window; lock flips BEFORE `XX3V2`.
+        let mut chs = CompanionHandshakeV2::new_initiator([0x11u8; 32], [0x44u8; 32], [0x77u8; 16])
+            .expect("init");
+        let mut m1 = [0u8; COMPANION_V2_MSG1_LEN];
+        let n1 = chs.write_msg1(&mut m1).expect("m1");
+        let mut h1 = [0u8; 64];
+        let hl1 = encode_hex(&m1[..n1], &mut h1).unwrap();
+        let mut l1 = [0u8; 80];
+        l1[..6].copy_from_slice(b"XX1V2 ");
+        l1[6..6 + hl1].copy_from_slice(&h1[..hl1]);
+
+        let gate_open = CompanionGateContext {
+            enroll_window_open: true,
+            companion_locked: false,
+            ..Default::default()
+        };
+        let m2_bytes = match srv.handle_line_gated(
+            core::str::from_utf8(&l1[..6 + hl1]).unwrap(),
+            &mut rng,
+            gate_open,
+        ) {
+            CompanionReply::SendXx2 { buf, len } => (buf, len),
+            _ => panic!("expected SendXx2"),
+        };
+        chs.read_msg2(&m2_bytes.0[..m2_bytes.1]).expect("read_msg2");
+        let mut m3 = [0u8; COMPANION_V2_MSG3_LEN];
+        let (n3, _pending) = chs.write_msg3(&mut m3).expect("m3");
+        let mut h3 = [0u8; 320];
+        let hl3 = encode_hex(&m3[..n3], &mut h3).unwrap();
+        let mut l3 = [0u8; 336];
+        l3[..6].copy_from_slice(b"XX3V2 ");
+        l3[6..6 + hl3].copy_from_slice(&h3[..hl3]);
+
+        // Mid-handshake lock: `companion_locked = true` (even if `enroll_window_open` still true!).
+        let gate_locked = CompanionGateContext {
+            enroll_window_open: true,
+            companion_locked: true,
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                srv.handle_line_gated(
+                    core::str::from_utf8(&l3[..6 + hl3]).unwrap(),
+                    &mut rng,
+                    gate_locked
+                ),
+                CompanionReply::Error("companion_locked")
+            ),
+            "B05: mid-handshake lock MUST reject unbonded XX3V2 with companion_locked"
+        );
+        assert!(!srv.has_pending_unauth() && !srv.is_authorized());
+
+        // 2. Existing bonded `KCS1` slot MUST still auto-reconnect while `companion_locked == true`!
+        let owner_priv = [0x33u8; 32];
+        let owner_pub = kestrel_core::crypto::x25519_public(&owner_priv).unwrap();
+        let mut slots = CompanionSlots::new();
+        slots
+            .insert(CompanionSlot::new(0, 1, owner_pub, "owner").unwrap())
+            .unwrap();
+        let mut bonded_srv = CompanionServer::new_with_slots(radio_priv, slots, None);
+        let mut chs_b = CompanionHandshakeV2::new_initiator(owner_priv, [0x45u8; 32], [0x78u8; 16])
+            .expect("init bonded");
+        let n1b = chs_b.write_msg1(&mut m1).expect("m1b");
+        let hl1b = encode_hex(&m1[..n1b], &mut h1).unwrap();
+        l1[6..6 + hl1b].copy_from_slice(&h1[..hl1b]);
+        let gate_locked_closed = CompanionGateContext {
+            enroll_window_open: false,
+            companion_locked: true,
+            ..Default::default()
+        };
+        let m2b = match bonded_srv.handle_line_gated(
+            core::str::from_utf8(&l1[..6 + hl1b]).unwrap(),
+            &mut rng,
+            gate_locked_closed,
+        ) {
+            CompanionReply::SendXx2 { buf, len } => (buf, len),
+            _ => panic!("bonded XX1V2 while locked failed"),
+        };
+        chs_b.read_msg2(&m2b.0[..m2b.1]).expect("read_msg2 bonded");
+        let (n3b, _) = chs_b.write_msg3(&mut m3).expect("m3b");
+        let hl3b = encode_hex(&m3[..n3b], &mut h3).unwrap();
+        l3[6..6 + hl3b].copy_from_slice(&h3[..hl3b]);
+        assert!(
+            matches!(
+                bonded_srv.handle_line_gated(
+                    core::str::from_utf8(&l3[..6 + hl3b]).unwrap(),
+                    &mut rng,
+                    gate_locked_closed
+                ),
+                CompanionReply::HandshakeComplete {
+                    authorized: true,
+                    slot_id: Some(0),
+                    ..
+                }
+            ),
+            "existing KCS1 bonded slot must still reconnect while companion_locked"
+        );
+
+        // 3. Even if a `bond_add` target was armed before lock, `XX3V2` while locked fails closed.
+        let guest_priv = [0x55u8; 32];
+        let guest_pub = kestrel_core::crypto::x25519_public(&guest_priv).unwrap();
+        bonded_srv.set_bond_add_target(Some((guest_pub, [0u8; MAX_SLOT_LABEL_LEN], 0)));
+        let mut chs_g = CompanionHandshakeV2::new_initiator(guest_priv, [0x46u8; 32], [0x79u8; 16])
+            .expect("init guest");
+        let n1g = chs_g.write_msg1(&mut m1).expect("m1g");
+        let hl1g = encode_hex(&m1[..n1g], &mut h1).unwrap();
+        l1[6..6 + hl1g].copy_from_slice(&h1[..hl1g]);
+        let m2g = match bonded_srv.handle_line_gated(
+            core::str::from_utf8(&l1[..6 + hl1g]).unwrap(),
+            &mut rng,
+            gate_locked_closed,
+        ) {
+            CompanionReply::SendXx2 { buf, len } => (buf, len),
+            _ => panic!("guest XX1V2 failed"),
+        };
+        chs_g.read_msg2(&m2g.0[..m2g.1]).expect("read_msg2 guest");
+        let (n3g, _) = chs_g.write_msg3(&mut m3).expect("m3g");
+        let hl3g = encode_hex(&m3[..n3g], &mut h3).unwrap();
+        l3[6..6 + hl3g].copy_from_slice(&h3[..hl3g]);
+        assert!(matches!(
+            bonded_srv.handle_line_gated(
+                core::str::from_utf8(&l3[..6 + hl3g]).unwrap(),
+                &mut rng,
+                gate_locked_closed
+            ),
+            CompanionReply::Error("companion_locked")
+        ));
     }
 }

@@ -741,8 +741,10 @@ def verify_11(data: dict) -> int:
     # 4. .ksrb binary layout, ASCII armor, and full Argon2id + HKDF-BLAKE2s + ChaCha20-Poly1305 KATs
     try:
         from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
-    except ImportError:
-        Argon2id = None
+    except ImportError as exc:
+        raise RuntimeError(
+            "cryptography>=46 with Argon2id is required to verify 11_recovery_and_ksrb.json (hard-fail; no silent skip)"
+        ) from exc
 
     def _check_ksrb_case(case: dict, passphrase_raw: str, armor: str | None = None) -> None:
         expected = bytes.fromhex(case["expected_ksrb_hex"])
@@ -775,20 +777,19 @@ def verify_11(data: dict) -> int:
             pad = "=" * ((4 - (len(b64_body) % 4)) % 4)
             decoded_armor = base64.urlsafe_b64decode(b64_body + pad)
             check(decoded_armor == expected, "vec11 ksrb armor base64url mismatch")
-        if Argon2id is not None:
-            norm = unicodedata.normalize("NFKC", passphrase_raw).encode("utf-8")
-            argon_out = Argon2id(
-                salt=salt,
-                length=32,
-                iterations=case["t"],
-                lanes=case["p"],
-                memory_cost=case["m_kib"],
-            ).derive(norm)
-            aead_key = _hkdf_blake2s_expand_32(argon_out, b"kestrel-v1-recovery-backup-key")
-            ct_tag = ChaCha20Poly1305(aead_key).encrypt(nonce, entropy, header)
-            check(header + ct_tag == expected, "vec11 ksrb Argon2id+ChaCha20Poly1305 mismatch")
-            pt = ChaCha20Poly1305(aead_key).decrypt(nonce, expected[97:], header)
-            check(pt == entropy, "vec11 ksrb decrypt mismatch")
+        norm = unicodedata.normalize("NFKC", passphrase_raw).encode("utf-8")
+        argon_out = Argon2id(
+            salt=salt,
+            length=32,
+            iterations=case["t"],
+            lanes=case["p"],
+            memory_cost=case["m_kib"],
+        ).derive(norm)
+        aead_key = _hkdf_blake2s_expand_32(argon_out, b"kestrel-v1-recovery-backup-key")
+        ct_tag = ChaCha20Poly1305(aead_key).encrypt(nonce, entropy, header)
+        check(header + ct_tag == expected, "vec11 ksrb Argon2id+ChaCha20Poly1305 mismatch")
+        pt = ChaCha20Poly1305(aead_key).decrypt(nonce, expected[97:], header)
+        check(pt == entropy, "vec11 ksrb decrypt mismatch")
 
     ascii_case = data["ksrb_ascii_case"]
     _check_ksrb_case(ascii_case, ascii_case["passphrase"], ascii_case["expected_ksrb_armor"])
@@ -801,26 +802,25 @@ def verify_11(data: dict) -> int:
     )
     _check_ksrb_case(uni_case, uni_case["passphrase_nfd"])
     _check_ksrb_case(uni_case, uni_case["passphrase_nfkc"])
-    if Argon2id is not None:
-        trimmed_expected = bytes.fromhex(uni_case["expected_ksrb_hex"])
-        trimmed_out = Argon2id(
-            salt=bytes.fromhex(uni_case["salt_hex"]),
-            length=32,
-            iterations=uni_case["t"],
-            lanes=uni_case["p"],
-            memory_cost=uni_case["m_kib"],
-        ).derive(unicodedata.normalize("NFKC", uni_case["passphrase_trimmed"]).encode("utf-8"))
-        trimmed_key = _hkdf_blake2s_expand_32(trimmed_out, b"kestrel-v1-recovery-backup-key")
-        try:
-            ChaCha20Poly1305(trimmed_key).decrypt(
-                bytes.fromhex(uni_case["nonce_hex"]),
-                trimmed_expected[97:],
-                trimmed_expected[:97],
-            )
-            raise AssertionError("vec11 trimmed passphrase must fail AEAD (no-trim rule)")
-        except Exception as exc:
-            if isinstance(exc, AssertionError):
-                raise
+    trimmed_expected = bytes.fromhex(uni_case["expected_ksrb_hex"])
+    trimmed_out = Argon2id(
+        salt=bytes.fromhex(uni_case["salt_hex"]),
+        length=32,
+        iterations=uni_case["t"],
+        lanes=uni_case["p"],
+        memory_cost=uni_case["m_kib"],
+    ).derive(unicodedata.normalize("NFKC", uni_case["passphrase_trimmed"]).encode("utf-8"))
+    trimmed_key = _hkdf_blake2s_expand_32(trimmed_out, b"kestrel-v1-recovery-backup-key")
+    try:
+        ChaCha20Poly1305(trimmed_key).decrypt(
+            bytes.fromhex(uni_case["nonce_hex"]),
+            trimmed_expected[97:],
+            trimmed_expected[:97],
+        )
+        raise AssertionError("vec11 trimmed passphrase must fail AEAD (no-trim rule)")
+    except Exception as exc:
+        if isinstance(exc, AssertionError):
+            raise
     passed += 1
     return passed
 

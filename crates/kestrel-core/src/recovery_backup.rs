@@ -643,10 +643,10 @@ pub fn ksrk1_qr_modules(ksrk_str: &str) -> Result<(usize, Vec<bool>), KsrbError>
 }
 
 /// Render a canonical `KSRK1` string as a UTF-8 half-block (`▀`/`▄`/`█`/` `) terminal QR code
-/// with a 2-module quiet zone (`RFC-0005 §2.4.2`). Output is strictly for terminal stdout.
+/// with a 4-module ISO/IEC 18004 quiet zone (`RFC-0005 §2.4.2`). Output is strictly for terminal stdout.
 pub fn render_ksrk1_terminal_qr(ksrk_str: &str) -> Result<String, KsrbError> {
     let (size, modules) = ksrk1_qr_modules(ksrk_str)?;
-    let border: usize = 2;
+    let border: usize = 4;
     let total = size + border * 2;
     let is_dark = |x: usize, y: usize| -> bool {
         if x < border || y < border || x >= size + border || y >= size + border {
@@ -751,8 +751,18 @@ mod tests {
         let term = render_ksrk1_terminal_qr(code);
         assert!(term.is_ok());
         if let Ok(s) = term {
-            // (29 + 4) = 33 rows -> ceil(33 / 2) = 17 terminal lines
-            assert_eq!(s.lines().count(), 17);
+            let lines: Vec<&str> = s.lines().collect();
+            // ISO/IEC 18004 4-module quiet zone: (29 + 8) = 37 rows -> ceil(37 / 2) = 19 lines,
+            // 37 columns wide, with 4 light modules on all 4 sides.
+            assert_eq!(lines.len(), 19);
+            assert!(lines.iter().all(|l| l.chars().count() == 37));
+            assert!(lines.first().is_some_and(|l| l.chars().all(|c| c == '█')));
+            assert!(lines.get(1).is_some_and(|l| l.chars().all(|c| c == '█')));
+            for line in &lines {
+                let chars: Vec<char> = line.chars().collect();
+                assert!(chars.get(..4).is_some_and(|s| s.iter().all(|&c| c == '█')));
+                assert!(chars.get(33..).is_some_and(|s| s.iter().all(|&c| c == '█')));
+            }
         }
         // Corrupt KSRK1 rejected before QR encoding.
         assert_eq!(

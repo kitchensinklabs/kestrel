@@ -540,7 +540,7 @@ fn print_usage() {
          Usage:\n  \
            kestrel-cli web [--host 127.0.0.1] [--port 8765]\n  \
            kestrel-cli ports\n  \
-           kestrel-cli --port <serial_dev> [--key <path>] [--yes] [--trust-bonded] [--expect-radio <16hex>] <enroll [--no-recovery] [--accept-existing] [--backup-out <path.ksrb>] | recover [--backup <path.ksrb>] [--no-rotate] [--backup-out <path.ksrb>] | session <status|chat|cmd <args...>> | pair | status | chat | cmd <args...> | ble-id | bond-list | bond-add <64hex> [label] | bond-revoke <slot_id> | session-add <64hex> | recovery-rotate [--backup-out <path.ksrb>] | recovery-clear | wipe | unpair | ble-bridge [on|off|status] | ble-bridge-allow [list|add <16hex>|del <16hex>|clear] | ble-uplink [on <16hex>|off|status] | mesh [auto|<8hex>|status] | ota-check <pub_hex_64> <board_id> <min_sec_ver> <manifest>>\n  \
+           kestrel-cli --port <serial_dev> [--key <path>] [--yes] [--trust-bonded] [--expect-radio <16hex>] <enroll [--no-recovery] [--accept-existing] [--backup-out <path.ksrb>] | recover [--backup <path.ksrb>] [--no-rotate] [--backup-out <path.ksrb>] | session <status|chat|cmd <args...>> | pair | status | chat | cmd <args...> | ble-id | bond-list | bond-add <64hex> [label] | bond-revoke <slot_id> | session-add <64hex> | companion-lock | recovery-rotate [--backup-out <path.ksrb>] | recovery-clear | wipe | unpair | ble-bridge [on|off|status] | ble-bridge-allow [list|add <16hex>|del <16hex>|clear] | ble-uplink [on <16hex>|off|status] | mesh [auto|<8hex>|status] | ota-check <pub_hex_64> <board_id> <min_sec_ver> <manifest>>\n  \
            kestrel-cli recovery-verify-backup <path.ksrb>\n  \
            kestrel-cli bridge <port_a> <port_b> [duration_secs]\n  \
            kestrel-cli monitor [--duration <secs>] <port1> [port2 ...]\n  \
@@ -1601,6 +1601,7 @@ fn run() -> Result<(), String> {
             | "bond-add"
             | "bond-revoke"
             | "session-add"
+            | "companion-lock"
             | "recovery-rotate"
             | "recovery-clear"
             | "wipe"

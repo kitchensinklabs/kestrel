@@ -397,8 +397,8 @@ const HS_STAGE_MSG2: u8 = 0x02;
 const MAX_PENDING_TX: usize = 16;
 const RESERVED_LOCAL_TX: usize = 4;
 const MAX_CAD_DEFERRALS: u8 = 4;
-const CMD_BUF_LEN: usize = 1064;
-const COMPANION_REPLY_BUF_LEN: usize = 512;
+const CMD_BUF_LEN: usize = 1128;
+const COMPANION_REPLY_BUF_LEN: usize = 544;
 /// Machine timer (`RFC-0005 §2.2` `G8`): max wait between emitting `@KS XX2V2` and receiving
 /// `@KS XX3V2` before expiring and zeroizing the pending responder handshake.
 const COMPANION_XX2_XX3_TIMEOUT_MS: u64 = 10_000;
@@ -1148,6 +1148,8 @@ enum PendingPhysicalConfirm {
     SessionAdd {
         temp_s_pub: [u8; 32],
     },
+    CompanionLock,
+    EnrollLockStandalone,
 }
 
 /// Returns `true` ONLY for self-sufficient local-UI boards (`T-Deck`, `T-Display-P4`) where
@@ -5022,16 +5024,27 @@ impl<
         self.companion_locked = locked;
         if locked {
             self.enroll_window_until_ms = 0;
-            let _ = self.companion.expire_pending_recover_chal();
+            self.companion.cancel_pending_for_lock();
             self.recover_chal_started_ms = 0;
-            if self.companion.is_enrolling() || self.companion.has_pending_unauth() {
-                self.companion.end_active_session();
-                self.enrolling_started_ms = 0;
-                self.pairing_requested_ms = 0;
-                self.pair_sas = None;
-            }
+            self.recovery_target_until_ms = 0;
+            self.bond_add_target_until_ms = 0;
+            self.temp_session_target_until_ms = 0;
+            self.pending_xx_started_ms = 0;
+            self.enrolling_started_ms = 0;
+            self.pairing_requested_ms = 0;
+            self.pairing_tentative_since_ms = 0;
+            self.pair_sas = None;
+            self.pairing_sas_visible_since = None;
+            self.pairing_hold_armed = None;
+            self.pending_confirm = None;
+            self.pending_confirm_started_ms = 0;
+            self.pending_confirm_hold_armed = false;
             self.set_headline("COMPANION LOCKED");
-            self.set_last_msg("Enroll & recover blocked");
+            if board_supports_local_ui_unlock(self.board_name) {
+                self.set_last_msg("Wipe or local UI unlock");
+            } else {
+                self.set_last_msg("Wipe-only unlock");
+            }
         } else {
             self.set_headline("COMPANION UNLOCK");
             self.set_last_msg("Enroll available");
@@ -5585,6 +5598,33 @@ impl<
                 self.flush_display(now);
                 true
             }
+            PendingPhysicalConfirm::CompanionLock => {
+                if self.set_companion_locked(true, false) {
+                    let _ = writeln!(ConsoleWriter(&mut self.console), "@KS COMPANION_LOCKED");
+                    true
+                } else {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "@KS ERR lock_persist_failed"
+                    );
+                    false
+                }
+            }
+            PendingPhysicalConfirm::EnrollLockStandalone => {
+                if self.set_companion_locked(true, false) {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "@KS COMPANION_LOCKED standalone=1"
+                    );
+                    true
+                } else {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "@KS ERR lock_persist_failed"
+                    );
+                    false
+                }
+            }
         }
     }
 
@@ -5681,7 +5721,8 @@ impl<
             return;
         }
         if self.pending_confirm.is_some() {
-            let _ = self.confirm_pending_action();
+            // S-2: Non-SAS physical confirmations MUST go through fresh-press/dwell-armed
+            // `confirm_pending_action_if_armed`; never approve unconditionally here.
             return;
         }
         let now = self.clock.now_ms();
@@ -10568,12 +10609,13 @@ impl<
                             );
                             let _ = write!(
                             reply_buf,
-                            "ok enrolled_before={} fresh={} factory_anchor={} anchor_epoch={} local_confirm={} node_id={} key_fp={} role={} pins={} gw_peers={} rules={} admins={} ble_allow={} ble_uplink={} groups={} bridge={} ble_bridge={} region={} txpwr={} trust_digest={}",
+                            "ok enrolled_before={} fresh={} factory_anchor={} anchor_epoch={} local_confirm={} companion_locked={} node_id={} key_fp={} role={} pins={} gw_peers={} rules={} admins={} ble_allow={} ble_uplink={} groups={} bridge={} ble_bridge={} region={} txpwr={} trust_digest={}",
                             u8::from(self.enrolled_before),
                             u8::from(fresh),
                             factory_anc,
                             anc_ep,
                             u8::from(self.companion.local_confirm_supported()),
+                            u8::from(self.companion_locked),
                             core::str::from_utf8(&nid_hex).unwrap_or("?"),
                             core::str::from_utf8(&self.companion_fp_hex).unwrap_or("?"),
                             role_name(self.node.role()),
@@ -10713,6 +10755,54 @@ impl<
                                 let _ = write!(reply_buf, "err not_enrolling");
                             }
                         }
+                        "enroll_lock_standalone" => {
+                            if !matches!(mode, SessionMode::Enrolling { .. }) {
+                                let _ = write!(reply_buf, "err not_enrolling");
+                            } else if self.companion_locked {
+                                let _ = write!(reply_buf, "err already_locked");
+                            } else if !self.companion.local_confirm_supported() {
+                                let _ = write!(reply_buf, "err no_safe_confirm_hw");
+                            } else if self.pending_confirm.is_some() {
+                                let _ = write!(reply_buf, "err confirm_pending");
+                            } else {
+                                let detail = if board_supports_local_ui_unlock(self.board_name) {
+                                    "Local UI unlock"
+                                } else {
+                                    "Wipe-only unlock!"
+                                };
+                                self.arm_pending_confirm(
+                                    PendingPhysicalConfirm::EnrollLockStandalone,
+                                    "LOCK STANDALONE?",
+                                    detail,
+                                    now,
+                                );
+                                let _ = write!(reply_buf, "ok confirm_on_device");
+                            }
+                        }
+                        "companion_lock" => {
+                            if !matches!(mode, SessionMode::Bonded { .. }) {
+                                let _ = write!(reply_buf, "err not_bonded");
+                            } else if self.companion_locked {
+                                let _ = write!(reply_buf, "err already_locked");
+                            } else if !self.companion.local_confirm_supported() {
+                                let _ = write!(reply_buf, "err no_safe_confirm_hw");
+                            } else if self.pending_confirm.is_some() {
+                                let _ = write!(reply_buf, "err confirm_pending");
+                            } else {
+                                let detail = if board_supports_local_ui_unlock(self.board_name) {
+                                    "Local UI unlock"
+                                } else {
+                                    "Wipe-only unlock!"
+                                };
+                                self.arm_pending_confirm(
+                                    PendingPhysicalConfirm::CompanionLock,
+                                    "LOCK COMPANION?",
+                                    detail,
+                                    now,
+                                );
+                                let _ = write!(reply_buf, "ok confirm_on_device");
+                            }
+                        }
                         "bond_list" => {
                             let active_slot = match mode {
                                 SessionMode::Bonded { slot_id, .. } => Some(slot_id),
@@ -10747,6 +10837,8 @@ impl<
                         "bond_add" => {
                             if !matches!(mode, SessionMode::Bonded { .. }) {
                                 let _ = write!(reply_buf, "err not_bonded");
+                            } else if self.companion_locked {
+                                let _ = write!(reply_buf, "err companion_locked");
                             } else if !self.companion.local_confirm_supported() {
                                 let _ = write!(reply_buf, "err no_safe_confirm_hw");
                             } else if self.pending_confirm.is_some() {
@@ -10866,6 +10958,8 @@ impl<
                         "session_add" => {
                             if !matches!(mode, SessionMode::Bonded { .. }) {
                                 let _ = write!(reply_buf, "err not_bonded");
+                            } else if self.companion_locked {
+                                let _ = write!(reply_buf, "err companion_locked");
                             } else if !self.companion.local_confirm_supported() {
                                 let _ = write!(reply_buf, "err no_safe_confirm_hw");
                             } else if self.pending_confirm.is_some() {
@@ -11010,7 +11104,7 @@ impl<
                             }
                             let _ = write!(
                             reply_buf,
-                            "board={} build={} flav={} feats={} id={} ep={} kenc={} fault={} radio_ok={} region={} tx_ok={} peers={} rts={} nbr_est={} role={} drive={} out={} tx={} rx={} rly={} ble_brg={} ble_allow={} ble_br_drop={}/{} ble_auth={} ble_upl={} mesh={:08x} sec_auth={} sec_rpl={} sec_kc={} off_brand={} skd_fail={} skd_stopped={}",
+                            "board={} build={} flav={} feats={} id={} ep={} kenc={} fault={} radio_ok={} region={} tx_ok={} peers={} rts={} nbr_est={} role={} drive={} out={} tx={} rx={} rly={} ble_brg={} ble_allow={} ble_br_drop={}/{} ble_auth={} ble_upl={} mesh={:08x} sec_auth={} sec_rpl={} sec_kc={} off_brand={} skd_fail={} skd_stopped={} companion_locked={}",
                             self.board_name,
                             BUILD_COMMIT,
                             BUILD_FLAVOUR,
@@ -11043,7 +11137,8 @@ impl<
                             sc.key_conflicts,
                             if self.off_branding { "on" } else { "off" },
                             self.skd_save_fail_streak,
-                            skd_stopped
+                            skd_stopped,
+                            u8::from(self.companion_locked)
                         );
                         }
                         "txpwr" => {
@@ -11710,7 +11805,7 @@ impl<
                         "help" => {
                             let _ = write!(
                             reply_buf,
-                            "ok cmds=status,beacon,peers,tail,dm_init,dm,re_pair,group,group_create,group_join,group_add,group_revoke,skd,rekey,pin,gw_peer,gw_peer_del,bridge,ble_bridge,ble_bridge_allow,ble_uplink,ble_id,mesh,region,txpwr,bond_list,bond_add,bond_revoke,session_add,recovery_set,recovery_clear,wipe,unpair,ota_check"
+                            "ok cmds=status,beacon,peers,tail,dm_init,dm,re_pair,group,group_create,group_join,group_add,group_revoke,skd,rekey,pin,gw_peer,gw_peer_del,bridge,ble_bridge,ble_bridge_allow,ble_uplink,ble_id,mesh,region,txpwr,bond_list,bond_add,bond_revoke,session_add,companion_lock,recovery_set,recovery_clear,wipe,unpair,ota_check"
                         );
                         }
                         "beacon" => {

@@ -764,6 +764,8 @@ pub mod tft {
         ToggleBridgeMaster,
         /// Tap theme/Geo-TZ card on RF to switch Dark/Light theme.
         ToggleTheme,
+        /// Tap companion port lock badge on RF to lock/unlock `companion_locked` (`E2`, Call B).
+        ToggleCompanionLock,
         /// Tap left side of bottom compose bar to cycle target (`GRP <-> peers`).
         CycleTarget,
         /// Tap right `SEND` zone of bottom compose bar to transmit / pair / beacon.
@@ -841,7 +843,9 @@ pub mod tft {
                 }
             }
             4 => {
-                if (125..=207).contains(&y) {
+                if (172..=207).contains(&y) && x >= 164 {
+                    Some(TouchAction::ToggleCompanionLock)
+                } else if (125..=207).contains(&y) {
                     Some(TouchAction::ToggleTheme)
                 } else {
                     None
@@ -1603,13 +1607,40 @@ pub mod tft {
                     );
                 }
                 draw_text_1x(c, 14, 158, g2.as_str(), 48, p.text, p.card);
-                let mut g3 = LineBuf::<48>::new();
-                let _ = write!(g3, "THEME:[{}] (CLICK/UP/DN TO SWITCH)", s.theme.label());
-                draw_text_1x(c, 14, 174, g3.as_str(), 48, p.cyan, p.card);
+                let is_locked = s.companion_badge == "LOCKED";
+                let mut g3 = LineBuf::<24>::new();
+                let _ = write!(g3, "THEME:[{}] (UP)", s.theme.label());
+                draw_text_1x(c, 14, 174, g3.as_str(), 24, p.cyan, p.card);
+                draw_text_1x(
+                    c,
+                    170,
+                    174,
+                    if is_locked {
+                        "PORT:LOCKED [DN/TAP]"
+                    } else {
+                        "PORT:OPEN   [DN/TAP]"
+                    },
+                    22,
+                    if is_locked { p.red } else { p.green },
+                    p.card,
+                );
                 let cfp = core::str::from_utf8(&s.companion_fp_hex).unwrap_or("?");
-                let mut g4 = LineBuf::<32>::new();
-                let _ = write!(g4, "COMPANION KEY:{}", cfp);
-                draw_text_1x(c, 14, 190, g4.as_str(), 48, p.muted, p.card);
+                let mut g4 = LineBuf::<24>::new();
+                let _ = write!(g4, "KEY:{}", cfp);
+                draw_text_1x(c, 14, 190, g4.as_str(), 24, p.muted, p.card);
+                draw_text_1x(
+                    c,
+                    170,
+                    190,
+                    if is_locked {
+                        "LOCAL UI UNLOCK OK"
+                    } else {
+                        "LOCK TO BLOCK ENROLL"
+                    },
+                    22,
+                    p.muted,
+                    p.card,
+                );
             }
             _ => {
                 // PAGE 0: Primary Telemetry Dashboard

@@ -2819,8 +2819,9 @@ fn pr6_m8_fxa_late_ack_d1e_u5_u7_and_status_length() {
         st.len() > 360
             && st.contains("off_brand=on")
             && st.contains("skd_fail=3")
-            && st.ends_with("skd_stopped=2"),
-        "MC1/MC2/MC3: worst-case status reply (>360 B) must include untruncated off_brand/skd_fail/skd_stopped; got ({} B): {st}",
+            && st.contains("skd_stopped=2")
+            && st.ends_with("companion_locked=0"),
+        "MC1/MC2/MC3: worst-case status reply (>360 B) must include untruncated off_brand/skd_fail/skd_stopped/companion_locked; got ({} B): {st}",
         st.len()
     );
     // Also verify MAX_COMPANION_BYTES handles a full COMPANION_REPLY_BUF_LEN reply without failing!
@@ -3536,7 +3537,10 @@ fn pr6_m9b_tx_cancel_gates_post_ack_and_status_width() {
             st.len(),
             st.len() + widen
         );
-        assert!(st.ends_with("skd_stopped=16"), "status truncated: {st}");
+        assert!(
+            st.contains("skd_stopped=16") && st.ends_with("companion_locked=0"),
+            "status truncated: {st}"
+        );
     }
 
     // --- 2h. PB10 (retry per-peer gate), PB12 (prebuild per-peer gate), and repeat honest re-needs ---

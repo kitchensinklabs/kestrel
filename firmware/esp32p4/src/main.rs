@@ -708,6 +708,10 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
         // touch-down, never repeating every 3 s while held, cancelled on slide-off).
         let mut enroll_touch_hold_since_ms: Option<u64> = None;
         let mut enroll_touch_fired = false;
+        // E2 (PR 2b-iii): Deliberate 2 s hold on the dedicated Page 4 `COMPANION PORT` card to
+        // lock or unlock `companion_locked` via local UI (T-Display-P4 is a self-sufficient UI board).
+        let mut lock_touch_hold_since_ms: Option<u64> = None;
+        let mut lock_touch_fired = false;
         // PR #16 should-fix 1 + PR 2b-i S-2: sample SAS & non-SAS confirm eligibility ONLY while
         // no finger is on the glass (with >= 500 ms visual dwell), then require a >= 400 ms hold
         // on ActionButton and confirm strictly on release so a resting finger or tap race never
@@ -817,6 +821,7 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                         // continuously for >= 5 s while in FAULT mode triggers KENC factory reset.
                         if app_ref.is_fault_mode() {
                             enroll_touch_hold_since_ms = None;
+                            lock_touch_hold_since_ms = None;
                             match fault_touch_down_since_ms {
                                 None => fault_touch_down_since_ms = Some(now),
                                 Some(t0) if now.saturating_sub(t0) >= 5_000 => {
@@ -904,6 +909,16 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                                         {
                                             enroll_touch_hold_since_ms = Some(now);
                                             enroll_touch_fired = false;
+                                        }
+                                    }
+                                    display::TouchAction::ToggleCompanionLock => {
+                                        if !kb_open
+                                            && !app_ref.is_fault_mode()
+                                            && !app_ref.has_pending_companion_pairing()
+                                            && !app_ref.has_pending_confirm()
+                                        {
+                                            lock_touch_hold_since_ms = Some(now);
+                                            lock_touch_fired = false;
                                         }
                                     }
                                     display::TouchAction::BlePill => {
@@ -1122,6 +1137,32 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                                     let _ = app_ref.open_enroll_window();
                                 }
                             }
+                            // E2 (PR 2b-iii): Track deliberate 2 s hold on Page 4 `ToggleCompanionLock`
+                            // target; fire strictly ONCE per touch-down and cancel on slide-off.
+                            if let Some(t0) = lock_touch_hold_since_ms {
+                                let still_on_lock = !kb_open
+                                    && !app_ref.is_fault_mode()
+                                    && !app_ref.has_pending_companion_pairing()
+                                    && !app_ref.has_pending_confirm()
+                                    && matches!(
+                                        display::hit_test_touch(
+                                            tx,
+                                            ty,
+                                            app_ref.ui_page(),
+                                            kb_open,
+                                            kb_layer
+                                        ),
+                                        Some(display::TouchAction::ToggleCompanionLock)
+                                    );
+                                if !still_on_lock {
+                                    lock_touch_hold_since_ms = None;
+                                } else if !lock_touch_fired && now.saturating_sub(t0) >= 2_000 {
+                                    lock_touch_fired = true;
+                                    lock_touch_hold_since_ms = None;
+                                    let next_lock = !app_ref.is_companion_locked();
+                                    let _ = app_ref.set_companion_locked(next_lock, true);
+                                }
+                            }
                             if kb_open {
                                 // Hold-to-repeat on Backspace (`DEL`) after 420 ms initial hold
                                 if let Some(held_since) = bksp_held_since_ms {
@@ -1177,6 +1218,8 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                             fault_touch_down_since_ms = None;
                             enroll_touch_hold_since_ms = None;
                             enroll_touch_fired = false;
+                            lock_touch_hold_since_ms = None;
+                            lock_touch_fired = false;
                             touch_was_down = false;
                             // Capture pairing & confirm arm snapshots strictly after >= 2 consecutive
                             // clean no-finger samples and >= 500 ms continuous on-glass dwell.

@@ -13829,3 +13829,198 @@ fn pr2bi_malformed_xx1v2_preserves_live_bonded_session() {
         "live bonded session must survive malformed XX1V2, got: {reply}"
     );
 }
+
+/// PR 2b-iii: Bonded-then-Locked workflow (`companion_lock`), `status`/`enroll_status` visibility,
+/// `bond_add`/`session_add` blocking while locked, existing `KCS1` slot reconnect across reboot,
+/// wipe-only unlock enforcement on display-only boards, and `trigger_action_button` S-2 refusal.
+#[test]
+fn pr2biii_bonded_then_locked_workflow_and_enforcement() {
+    use kestrel_core::crypto::x25519_public;
+    use kestrel_core::recovery::{derive_recovery_keypair, sign_recovery_pop};
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    // Display-only board (`T-ECHO`): local UI unlock MUST be forbidden (wipe-only).
+    let mut r = rig_with_store("T-ECHO", NodeRole::Client, store.clone());
+    let (r_seed, r_pub) = derive_recovery_keypair(&[0xB1; 16]);
+    let mut sess = pr2bi_enter_enrolling(&mut r, 0xB2);
+    let est0 = companion_cmd(&mut r, &mut sess, "enroll_status");
+    assert!(est0.contains("companion_locked=0"), "got: {est0}");
+    let pop = sign_recovery_pop(&r_seed, sess.handshake_hash());
+    let dig = hex(&r.app.compute_trust_digest());
+    let commit_cmd = if r.app.is_factory_fresh() {
+        format!("enroll_commit 01 {} {}", hex(&r_pub), hex(&pop))
+    } else {
+        format!(
+            "enroll_commit 01 {} {} accept_existing {dig}",
+            hex(&r_pub),
+            hex(&pop)
+        )
+    };
+    assert_eq!(
+        companion_cmd(&mut r, &mut sess, &commit_cmd),
+        "ok confirm_on_device"
+    );
+    let seq_en = r.app.pending_confirm_armed_on_press();
+    assert!(r.app.confirm_pending_action_if_armed(seq_en));
+
+    let st0 = companion_cmd(&mut r, &mut sess, "status");
+    assert!(st0.contains("companion_locked=0"), "got: {st0}");
+
+    // Arm `companion_lock` from the bonded console.
+    assert_eq!(
+        companion_cmd(&mut r, &mut sess, "companion_lock"),
+        "ok confirm_on_device"
+    );
+    assert!(r.app.has_pending_confirm());
+    // Carried-forward S-2 cleanup: `trigger_action_button` MUST NOT unconditionally confirm!
+    r.app.trigger_action_button("grp", "dm");
+    assert!(
+        r.app.has_pending_confirm() && !r.app.is_companion_locked(),
+        "trigger_action_button must never unconditionally confirm pending_confirm"
+    );
+
+    // Physically confirm via fresh-press arming.
+    r.clear_out();
+    let seq_lock = r.app.pending_confirm_armed_on_press();
+    assert!(r.app.confirm_pending_action_if_armed(seq_lock));
+    assert!(
+        r.out().contains("@KS COMPANION_LOCKED"),
+        "got:\n{}",
+        r.out()
+    );
+    assert!(r.app.is_companion_locked());
+
+    // Live bonded session stays connected; status & enroll_status report `companion_locked=1`.
+    let st1 = companion_cmd(&mut r, &mut sess, "status");
+    assert!(st1.contains("companion_locked=1"), "got: {st1}");
+    let est1 = companion_cmd(&mut r, &mut sess, "enroll_status");
+    assert!(est1.contains("companion_locked=1"), "got: {est1}");
+
+    // While locked: `bond_add`, `session_add`, duplicate `companion_lock`, and `open_enroll_window` fail closed.
+    let pk2 = x25519_public(&[0xB3; 32]).unwrap();
+    assert_eq!(
+        companion_cmd(&mut r, &mut sess, &format!("bond_add {} two", hex(&pk2))),
+        "err companion_locked"
+    );
+    assert_eq!(
+        companion_cmd(&mut r, &mut sess, &format!("session_add {}", hex(&pk2))),
+        "err companion_locked"
+    );
+    assert_eq!(
+        companion_cmd(&mut r, &mut sess, "companion_lock"),
+        "err already_locked"
+    );
+    assert!(!r.app.open_enroll_window());
+
+    // Display-only board (`T-ECHO`) refuses local UI unlock (strictly wipe-only).
+    assert!(!r.app.set_companion_locked(false, true));
+    assert!(r.app.is_companion_locked());
+
+    // Reboot: `KCL1` persists AND existing bonded slot 0 STILL reconnects cleanly!
+    let mut rebooted = rig_with_store("T-ECHO", NodeRole::Client, store.clone());
+    assert!(rebooted.app.is_companion_locked());
+    assert!(!rebooted.app.open_enroll_window());
+    let mut sess2 = reconnect_companion(&mut rebooted, 0xB2);
+    let st2 = companion_cmd(&mut rebooted, &mut sess2, "status");
+    assert!(st2.contains("companion_locked=1"), "got: {st2}");
+
+    // Condition 4 full `wipe` clears `KCL1`.
+    assert_eq!(
+        companion_cmd(&mut rebooted, &mut sess2, "wipe"),
+        "ok confirm_on_device"
+    );
+    let seq_w = rebooted.app.pending_confirm_armed_on_press();
+    assert!(rebooted.app.confirm_pending_action_if_armed(seq_w));
+    assert!(!rebooted.app.is_companion_locked());
+    assert!(rebooted.app.open_enroll_window());
+}
+
+/// PR 2b-iii: 0-slot `enroll_lock_standalone` inside `ENROLLING` + local UI lock/unlock on
+/// self-sufficient UI boards (`T-Deck`, `T-Display-P4`) + `Heltec Wireless Paper` fail-closed.
+#[test]
+fn pr2biii_enroll_lock_standalone_zero_slot_and_ui_unlock_boards() {
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let mut r = rig_with_store("T-ECHO", NodeRole::Client, store.clone());
+    let mut sess = pr2bi_enter_enrolling(&mut r, 0xB4);
+    assert_eq!(
+        companion_cmd(&mut r, &mut sess, "enroll_lock_standalone"),
+        "ok confirm_on_device"
+    );
+    r.clear_out();
+    let seq = r.app.pending_confirm_armed_on_press();
+    assert!(r.app.confirm_pending_action_if_armed(seq));
+    assert!(
+        r.out().contains("@KS COMPANION_LOCKED standalone=1"),
+        "got:\n{}",
+        r.out()
+    );
+    assert!(r.app.is_companion_locked());
+    assert!(
+        !store.borrow().map.contains_key("companion_slots.bin"),
+        "standalone lock must persist ZERO companion slots"
+    );
+    // Reboot: locked with zero slots; unbonded `XX1V2` and `open_enroll_window` blocked.
+    let mut rebooted = rig_with_store("T-ECHO", NodeRole::Client, store.clone());
+    assert!(rebooted.app.is_companion_locked());
+    assert!(!rebooted.app.open_enroll_window());
+    let err = pr2bi_try_xx(&mut rebooted, 0xB5)
+        .err()
+        .expect("locked radio must reject XX1V2");
+    assert!(err.contains("@KS ERR companion_locked"), "got: {err}");
+
+    // Self-sufficient local-UI boards (`T-DECK`, `T-DISPLAY-P4`): local UI can both lock & unlock,
+    // while non-UI unlock (`via_local_ui = false`) is still refused.
+    for board in ["T-DECK", "T-DISPLAY-P4"] {
+        let ui_store = Rc::new(RefCell::new(StoreState::default()));
+        let mut ui_rig = rig_with_store(board, NodeRole::Client, ui_store.clone());
+        assert!(ui_rig.app.set_companion_locked(true, true));
+        assert!(ui_rig.app.is_companion_locked());
+        assert!(!ui_rig.app.set_companion_locked(false, false));
+        assert!(ui_rig.app.set_companion_locked(false, true));
+        assert!(!ui_rig.app.is_companion_locked());
+        assert!(ui_rig.app.open_enroll_window());
+    }
+}
+
+/// PR 2b-iii (end-to-end `B05`): locking `companion_locked` mid-handshake (after `XX2V2`, before
+/// `XX3V2`) aborts the pending handshake and rejects `XX3V2` cleanly with zero session or SAS.
+#[test]
+fn pr2biii_b05_end_to_end_mid_handshake_lock_aborts_xx3v2() {
+    use kestrel_core::companion::{
+        CompanionHandshakeV2, COMPANION_V2_MSG1_LEN, COMPANION_V2_MSG3_LEN,
+    };
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let mut r = rig_with_store("T-DECK", NodeRole::Client, store);
+    assert!(r.app.open_enroll_window());
+
+    let mut chs =
+        CompanionHandshakeV2::new_initiator([0xB6; 32], [0xB7; 32], [0xB8; 16]).expect("init");
+    let mut m1 = [0u8; COMPANION_V2_MSG1_LEN];
+    let n1 = chs.write_msg1(&mut m1).expect("m1");
+    r.clear_out();
+    r.serial_line(&format!("@KS XX1V2 {}", hex(&m1[..n1])));
+    let xx2_hex = r
+        .out()
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("@KS XX2V2 "))
+        .expect("expected XX2V2")
+        .to_string();
+    let xx2 = unhex(&xx2_hex);
+    chs.read_msg2(&xx2).expect("read_msg2");
+    let mut m3 = [0u8; COMPANION_V2_MSG3_LEN];
+    let (n3, _pending) = chs.write_msg3(&mut m3).expect("m3");
+
+    // Operator locks the radio via local UI right before `XX3V2` arrives!
+    assert!(r.app.set_companion_locked(true, true));
+    assert!(r.app.is_companion_locked());
+    assert!(!r.app.is_enroll_window_open(r.sh.now.get()));
+
+    r.clear_out();
+    r.serial_line(&format!("@KS XX3V2 {}", hex(&m3[..n3])));
+    let out = r.out();
+    assert!(
+        out.contains("@KS ERR no_handshake") || out.contains("@KS ERR companion_locked"),
+        "B05: mid-handshake lock must fail closed on XX3V2, got:\n{out}"
+    );
+    assert!(!out.contains("@KS SASV2"));
+    assert!(!r.app.has_pending_companion_pairing());
+}

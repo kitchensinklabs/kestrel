@@ -1485,6 +1485,16 @@ async fn kestrel_main(hw: BoardPeripherals) {
                                                 display::tft::TouchAction::ToggleTheme => {
                                                     app.toggle_ui_theme();
                                                 }
+                                                display::tft::TouchAction::ToggleCompanionLock => {
+                                                    if !app.is_fault_mode()
+                                                        && !app.has_pending_companion_pairing()
+                                                        && !app.has_pending_confirm()
+                                                    {
+                                                        let next = !app.is_companion_locked();
+                                                        let _ =
+                                                            app.set_companion_locked(next, true);
+                                                    }
+                                                }
                                                 display::tft::TouchAction::CycleTarget => {
                                                     app.cycle_target_peer();
                                                 }
@@ -1586,7 +1596,19 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         match app.ui_page() {
                             1 => app.cycle_chat_filter(),
                             3 => app.toggle_gw_bridge(),
-                            4 => app.toggle_ui_theme(),
+                            4 => {
+                                if nav_now.3 != tb_nav_prev.3 {
+                                    if !app.is_fault_mode()
+                                        && !app.has_pending_companion_pairing()
+                                        && !app.has_pending_confirm()
+                                    {
+                                        let next = !app.is_companion_locked();
+                                        let _ = app.set_companion_locked(next, true);
+                                    }
+                                } else {
+                                    app.toggle_ui_theme();
+                                }
+                            }
                             _ => app.cycle_target_peer(),
                         }
                         last_tb_nav = Instant::now();
