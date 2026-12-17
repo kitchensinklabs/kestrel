@@ -174,6 +174,25 @@ mod tests {
         assert!(w.commit(1, 37)); // 63 behind -> accepted
         assert!(w.commit(2, 1)); // new epoch after sender reboot
         assert!(!w.commit(1, 200)); // old epoch rejected permanently
+
+        // Forward-shift 63-entry boundary: delta == 63 must preserve bit 0 at bit 63
+        // (kills `delta >= 64` -> `>= 63`, which would wipe the window and allow replay of seq 1).
+        let mut w_shift63 = ReplayWindow::new();
+        assert!(w_shift63.commit(1, 1));
+        assert!(w_shift63.commit(1, 64));
+        assert_eq!(w_shift63.check(1, 1), ReplayVerdict::RejectReplay);
+        assert!(!w_shift63.commit(1, 1));
+        assert_eq!(w_shift63.raw_parts(), (1, 64, (1u64 << 63) | 1));
+
+        // Forward-shift 64-entry boundary: delta == 64 must clear prior bits without shifting u64
+        // by 64 (kills `delta >= 64` -> `>= 65` in both debug overflow-check and release wrap).
+        let mut w_shift64 = ReplayWindow::new();
+        assert!(w_shift64.commit(1, 1));
+        assert!(w_shift64.commit(1, 2));
+        assert!(w_shift64.commit(1, 66)); // delta == 64 from max_seq == 2
+        assert_eq!(w_shift64.raw_parts(), (1, 66, 1));
+        assert_eq!(w_shift64.check(1, 65), ReplayVerdict::AcceptCandidate);
+        assert_eq!(w_shift64.check(1, 2), ReplayVerdict::RejectReplay);
     }
 
     #[test]
@@ -239,6 +258,13 @@ mod tests {
         }
         assert_eq!(w_ep.sack_bitmap_16(1, 9), 0);
         assert_eq!(w_ep.sack_bitmap_16(2, 8), 0x007F);
+
+        // Same-epoch SACK anchored above max_seq must still include max_seq itself
+        // (kills `target_seq <= self.max_seq` -> `< self.max_seq`).
+        let mut w_above = ReplayWindow::new();
+        assert!(w_above.commit(1, 1));
+        assert!(w_above.commit(1, 3));
+        assert_eq!(w_above.sack_bitmap_16(1, 4), 0b0000_0101);
     }
 
     #[test]

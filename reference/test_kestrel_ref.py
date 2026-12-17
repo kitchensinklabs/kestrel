@@ -182,9 +182,31 @@ class TestNeighborTableReference(unittest.TestCase):
         self.assertTrue(rw_shift.commit(1, 64))
         self.assertEqual(rw_shift.check(1, 1), ReplayVerdict.REJECT_REPLAY)
         self.assertFalse(rw_shift.commit(1, 1))
+        self.assertEqual(rw_shift.bitmap, (1 << 63) | 1)
+        # Forward-shift 64-entry boundary: delta == 64 clears all prior bits cleanly (Rust parity).
+        rw_shift64 = ReplayWindow()
+        self.assertTrue(rw_shift64.commit(1, 1))
+        self.assertTrue(rw_shift64.commit(1, 2))
+        self.assertTrue(rw_shift64.commit(1, 66))
+        self.assertEqual(rw_shift64.bitmap, 1)
+        self.assertEqual(rw_shift64.check(1, 65), ReplayVerdict.ACCEPT_CANDIDATE)
+        self.assertEqual(rw_shift64.check(1, 2), ReplayVerdict.REJECT_REPLAY)
         # Anchor at seq=6: seq 5 missing (bit0=0), seq 4 present (bit1=1), seq 3 missing (bit2=0),
         # seq 2 present (bit3=1), seq 1 present (bit4=1) -> 0b11010 = 0x1A.
         self.assertEqual(rw.sack_bitmap_16(1, 6), 0x001A)
+        # SACK 63-behind boundary: kills `diff < 64` -> `diff < 63` mutant (Rust parity).
+        rw_sack_edge = ReplayWindow()
+        self.assertTrue(rw_sack_edge.commit(1, 100))
+        self.assertTrue(rw_sack_edge.commit(1, 37))
+        self.assertTrue(rw_sack_edge.commit(1, 38))
+        self.assertEqual(rw_sack_edge.sack_bitmap_16(1, 37), 0)
+        self.assertEqual(rw_sack_edge.sack_bitmap_16(1, 38), 0x0001)
+        # Same-epoch SACK anchored above max_seq must still include max_seq itself
+        # (kills `target_seq <= self.max_seq` -> `< self.max_seq`).
+        rw_sack_above = ReplayWindow()
+        self.assertTrue(rw_sack_above.commit(1, 1))
+        self.assertTrue(rw_sack_above.commit(1, 3))
+        self.assertEqual(rw_sack_above.sack_bitmap_16(1, 4), 0b0000_0101)
 
 
 class TestProbeLoraConfirmToken(unittest.TestCase):
