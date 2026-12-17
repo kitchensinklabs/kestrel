@@ -290,6 +290,9 @@ fn establish_noise_xx<R: BufRead, W: Write>(
         .map_err(|_| "OS CSPRNG fault".to_string())?;
     rng.fill_bytes(&mut *nonce_c)
         .map_err(|_| "OS CSPRNG fault".to_string())?;
+    if e_priv.iter().all(|&b| b == 0) || nonce_c.iter().all(|&b| b == 0) {
+        return Err("OS CSPRNG fault".to_string());
+    }
 
     let mut hs = CompanionHandshakeV2::new_initiator(client_s_priv, *e_priv, *nonce_c)
         .map_err(|e| format!("handshake init failed: {e:?}"))?;
@@ -1838,6 +1841,7 @@ mod tests {
     enum MockServerMode {
         Normal,
         TamperReveal,
+        TamperWireSas,
         LegacyUnknownOp,
     }
 
@@ -1906,10 +1910,15 @@ mod tests {
             if matches!(mode, MockServerMode::TamperReveal) {
                 reveal[0] ^= 0x01;
             }
+            let wire_sas = if matches!(mode, MockServerMode::TamperWireSas) {
+                (sess.sas_code() + 1) % 1_000_000
+            } else {
+                sess.sas_code()
+            };
             let _ = writeln!(
                 wr,
                 "@KS SASV2 {:06} {remote_bonded} {}",
-                sess.sas_code(),
+                wire_sas,
                 encode_hex(&reveal)
             );
             let _ = wr.flush();
@@ -1983,6 +1992,18 @@ mod tests {
                 Err(ref e) if e.contains("COMMITMENT VERIFICATION FAILED")
             ));
         }
+        // Tampered wire SAS (valid reveal, altered wire SAS) -> fails closed (`A19`).
+        assert!(matches!(
+            run_mock_xx_case_opts(
+                radio_priv,
+                client_priv,
+                false,
+                false,
+                None,
+                MockServerMode::TamperWireSas
+            ),
+            Err(ref e) if e.contains("SAS mismatch")
+        ));
         // Legacy v1 radio returning ERR unknown_op -> clear firmware_too_old error (no downgrade).
         assert!(matches!(
             run_mock_xx_case_opts(

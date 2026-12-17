@@ -275,6 +275,11 @@ impl CompanionServer {
                     nonce_r.zeroize();
                     return CompanionReply::Error("rng_fault");
                 }
+                if e_priv.iter().all(|&b| b == 0) || nonce_r.iter().all(|&b| b == 0) {
+                    e_priv.zeroize();
+                    nonce_r.zeroize();
+                    return CompanionReply::Error("rng_fault");
+                }
                 let hs_res = CompanionHandshakeV2::new_responder(self.static_priv, e_priv, nonce_r);
                 e_priv.zeroize();
                 nonce_r.zeroize();
@@ -664,5 +669,103 @@ mod tests {
             .expect("bonded reveal verifies");
         assert_eq!(bsess.sas_code(), sas);
         assert!(bonded_srv.is_authorized());
+    }
+
+    // ---- Audit gap probes for PR 2a @ 9cc8be2 (claude-kestrel, 2026-12-17) ----
+
+    /// Kills A6: the radio's reveal nonce must come from the RNG on every handshake (never
+    /// all-zero, never repeated). A predictable `nonce_r` lets an interposer compute the radio's
+    /// SAS before committing msg3, which reopens B1 grinding.
+    #[test]
+    fn probe_pr2a_reveal_nonce_is_fresh_per_handshake() {
+        let mut rng = FixedRng(0x40);
+        let mut seen: [[u8; COMPANION_V2_NONCE_LEN]; 3] = [[0u8; COMPANION_V2_NONCE_LEN]; 3];
+        for (i, slot) in seen.iter_mut().enumerate() {
+            let mut srv = CompanionServer::new([0x22u8; 32], None);
+            let seed = 0x50u8.wrapping_add(i as u8);
+            let (r3, _pending) = build_v2_lines(
+                [seed; 32],
+                [seed ^ 0x0F; 32],
+                [seed; 16],
+                &mut srv,
+                &mut rng,
+            );
+            let CompanionReply::HandshakeComplete { reveal_nonce, .. } = r3 else {
+                panic!("expected HandshakeComplete");
+            };
+            assert_ne!(
+                reveal_nonce, [0u8; COMPANION_V2_NONCE_LEN],
+                "nonce_r must not be all-zero"
+            );
+            *slot = reveal_nonce;
+        }
+        assert_ne!(seen[0], seen[1], "nonce_r must differ between handshakes");
+        assert_ne!(seen[1], seen[2], "nonce_r must differ between handshakes");
+    }
+
+    /// Kills A4b: a legacy `XX1`/`XX3` line is refused with ZERO state change, so it can never
+    /// tear down an in-flight v2 handshake (table row "Any | @KS XX1 | Unchanged").
+    #[test]
+    fn probe_pr2a_legacy_xx1_does_not_disturb_pending_v2_handshake() {
+        let mut srv = CompanionServer::new([0x22u8; 32], None);
+        let mut rng = FixedRng(0x60);
+        let mut chs = CompanionHandshakeV2::new_initiator([0x11u8; 32], [0x44u8; 32], [0x77u8; 16])
+            .expect("init");
+        let mut m1 = [0u8; COMPANION_V2_MSG1_LEN];
+        let n1 = chs.write_msg1(&mut m1).expect("m1");
+        let mut h = [0u8; 64];
+        let hl = encode_hex(&m1[..n1], &mut h).unwrap();
+        let mut line = [0u8; 80];
+        line[..6].copy_from_slice(b"XX1V2 ");
+        line[6..6 + hl].copy_from_slice(&h[..hl]);
+        assert!(matches!(
+            srv.handle_line(core::str::from_utf8(&line[..6 + hl]).unwrap(), &mut rng),
+            CompanionReply::SendXx2 { .. }
+        ));
+        assert!(srv.has_pending_handshake());
+        assert!(matches!(
+            srv.handle_line(
+                "XX1 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+                &mut rng
+            ),
+            CompanionReply::Error("companion_v2_required")
+        ));
+        assert!(
+            srv.has_pending_handshake(),
+            "legacy XX1 must not drop the pending v2 handshake"
+        );
+    }
+
+    /// All-zero CSPRNG output for `nonce_r` (or `e_priv`) MUST fail closed with `rng_fault`.
+    #[test]
+    fn zero_rng_nonce_r_fails_closed() {
+        struct ZeroNonceRng(bool);
+        impl CryptoRng for ZeroNonceRng {
+            fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
+                if !self.0 {
+                    self.0 = true;
+                    dest.fill(0x5A);
+                } else {
+                    dest.fill(0x00);
+                }
+                Ok(())
+            }
+        }
+        let mut srv = CompanionServer::new([0x22u8; 32], None);
+        let mut chs = CompanionHandshakeV2::new_initiator([0x11u8; 32], [0x44u8; 32], [0x77u8; 16])
+            .expect("init");
+        let mut m1 = [0u8; COMPANION_V2_MSG1_LEN];
+        let n1 = chs.write_msg1(&mut m1).expect("m1");
+        let mut h = [0u8; 64];
+        let hl = encode_hex(&m1[..n1], &mut h).unwrap();
+        let mut line = [0u8; 80];
+        line[..6].copy_from_slice(b"XX1V2 ");
+        line[6..6 + hl].copy_from_slice(&h[..hl]);
+        let mut bad_rng = ZeroNonceRng(false);
+        assert!(matches!(
+            srv.handle_line(core::str::from_utf8(&line[..6 + hl]).unwrap(), &mut bad_rng),
+            CompanionReply::Error("rng_fault")
+        ));
+        assert!(!srv.has_pending_handshake());
     }
 }

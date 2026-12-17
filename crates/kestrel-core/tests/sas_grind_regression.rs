@@ -516,3 +516,24 @@ fn v2_nonce_dependence_prologue_separation_and_state_order() {
         Some(CryptoError::InvalidHandshakeState)
     );
 }
+
+/// Audit gap probe for PR 2a @ 9cc8be2 (claude-kestrel, 2026-12-17). Kills A15 at the API level:
+/// the responder must refuse an `XX3V2` with trailing bytes (exact 80 B, table §1).
+#[test]
+fn probe_pr2a_responder_rejects_msg3_with_trailing_bytes() {
+    let mut i = CompanionHandshakeV2::new_initiator(key(201, 1), key(202, 1), nonce16(203, 1))
+        .unwrap_or_else(|_| unreachable!());
+    let mut r = CompanionHandshakeV2::new_responder(key(204, 1), key(205, 1), nonce16(206, 1))
+        .unwrap_or_else(|_| unreachable!());
+    let mut buf = [0u8; 256];
+    let n1 = i.write_msg1(&mut buf).unwrap_or_else(|_| unreachable!());
+    r.read_msg1(buf.get(..n1).unwrap_or_default())
+        .unwrap_or_else(|_| unreachable!());
+    let n2 = r.write_msg2(&mut buf).unwrap_or_else(|_| unreachable!());
+    i.read_msg2(buf.get(..n2).unwrap_or_default())
+        .unwrap_or_else(|_| unreachable!());
+    let mut m3 = [0u8; 81];
+    let (n3, _p) = i.write_msg3(&mut m3).unwrap_or_else(|_| unreachable!());
+    assert_eq!(n3, COMPANION_V2_MSG3_LEN);
+    assert!(r.read_msg3(m3.get(..n3 + 1).unwrap_or_default()).is_err());
+}
