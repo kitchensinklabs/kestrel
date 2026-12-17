@@ -11,6 +11,7 @@
 pub mod companion_srv;
 pub mod splash;
 pub mod storage;
+pub mod ui_modal;
 
 /// nRF52840 USB-CDC TX ring capacity (`8 KiB`, `M1` SRAM trim; sized to hold the largest
 /// `@KS` companion reply plus a burst of diagnostic log lines without truncation).
@@ -977,6 +978,16 @@ pub trait DisplaySink {
         None
     }
 
+    /// Report the non-SAS confirmation modal sequence number currently finished and visible on
+    /// the physical display (`A7`, `M9`).
+    ///
+    /// **Fails closed by default (`Some(None)`)** so any display driver that omits drawn-sequence
+    /// reporting cannot silently bypass the `A7` visibility gate. Only genuinely headless boards
+    /// ([`NoopDisplay`]) explicitly override this to return `None`.
+    fn visible_confirm_seq(&mut self) -> Option<Option<u32>> {
+        ui_modal::DEFAULT_VISIBLE_CONFIRM_SEQ
+    }
+
     /// Optional hardware diagnostics & lossless framebuffer snapshot over serial console.
     fn dump_diagnostics(&mut self, _include_fb: bool, _emit: &mut dyn FnMut(&str)) {}
 }
@@ -987,6 +998,10 @@ pub struct NoopDisplay;
 impl DisplaySink for NoopDisplay {
     fn render(&mut self, _state: &DisplayState) -> bool {
         true
+    }
+
+    fn visible_confirm_seq(&mut self) -> Option<Option<u32>> {
+        None
     }
 }
 

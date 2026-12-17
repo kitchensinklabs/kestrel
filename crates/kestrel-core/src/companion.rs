@@ -34,6 +34,230 @@ pub const COMPANION_MAX_PLAINTEXT_LEN: usize = 544;
 pub const COMPANION_MAX_FRAME_LEN: usize = COMPANION_MAX_PLAINTEXT_LEN + 16;
 const NOISE_XX_PROTO: &[u8] = b"Noise_XX_25519_ChaChaPoly_BLAKE2s";
 
+/// Uppercase an ASCII hex nibble byte in `const` context (`'a'..='f'` -> `'A'..='F'`).
+#[inline]
+const fn ascii_hex_upper(b: u8) -> u8 {
+    if b >= b'a' && b <= b'f' {
+        b - b'a' + b'A'
+    } else {
+        b
+    }
+}
+
+/// Format a 16-byte ASCII hex companion key prefix into `XXXX-XXXX-XXXX-XXXX` (`[u8; 19]`),
+/// normalized to uppercase ASCII so radio screens and `kestrel-cli` print identical grouped
+/// fingerprints (`A5`, `A6`).
+#[must_use]
+pub const fn format_key_4x4x4x4(hex16: &[u8; 16]) -> [u8; 19] {
+    let &[a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3] = hex16;
+    [
+        ascii_hex_upper(a0),
+        ascii_hex_upper(a1),
+        ascii_hex_upper(a2),
+        ascii_hex_upper(a3),
+        b'-',
+        ascii_hex_upper(b0),
+        ascii_hex_upper(b1),
+        ascii_hex_upper(b2),
+        ascii_hex_upper(b3),
+        b'-',
+        ascii_hex_upper(c0),
+        ascii_hex_upper(c1),
+        ascii_hex_upper(c2),
+        ascii_hex_upper(c3),
+        b'-',
+        ascii_hex_upper(d0),
+        ascii_hex_upper(d1),
+        ascii_hex_upper(d2),
+        ascii_hex_upper(d3),
+    ]
+}
+
+/// Encode one 4-bit nibble (`0..=15`) as uppercase ASCII hex without indexing.
+#[inline]
+const fn hex_nibble_upper(n: u8) -> u8 {
+    let low = n & 0x0f;
+    if low < 10 {
+        b'0' + low
+    } else {
+        b'A' + (low - 10)
+    }
+}
+
+/// Encode 8 raw public-key prefix bytes directly into uppercase `XXXX-XXXX-XXXX-XXXX` (`[u8; 19]`).
+#[must_use]
+pub const fn format_key_bytes_4x4x4x4(key8: &[u8; 8]) -> [u8; 19] {
+    let &[k0, k1, k2, k3, k4, k5, k6, k7] = key8;
+    [
+        hex_nibble_upper(k0 >> 4),
+        hex_nibble_upper(k0),
+        hex_nibble_upper(k1 >> 4),
+        hex_nibble_upper(k1),
+        b'-',
+        hex_nibble_upper(k2 >> 4),
+        hex_nibble_upper(k2),
+        hex_nibble_upper(k3 >> 4),
+        hex_nibble_upper(k3),
+        b'-',
+        hex_nibble_upper(k4 >> 4),
+        hex_nibble_upper(k4),
+        hex_nibble_upper(k5 >> 4),
+        hex_nibble_upper(k5),
+        b'-',
+        hex_nibble_upper(k6 >> 4),
+        hex_nibble_upper(k6),
+        hex_nibble_upper(k7 >> 4),
+        hex_nibble_upper(k7),
+    ]
+}
+
+/// Format a 6-digit Noise_XX SAS code (`0..1_000_000`) into `"DDD DDD"` (`[u8; 7]`) for
+/// arm's-length comparison on radio displays and `kestrel-cli`.
+#[must_use]
+pub const fn format_sas_3x3(sas: u32) -> [u8; 7] {
+    let v = sas % 1_000_000;
+    [
+        b'0' + ((v / 100_000) % 10) as u8,
+        b'0' + ((v / 10_000) % 10) as u8,
+        b'0' + ((v / 1_000) % 10) as u8,
+        b' ',
+        b'0' + ((v / 100) % 10) as u8,
+        b'0' + ((v / 10) % 10) as u8,
+        b'0' + (v % 10) as u8,
+    ]
+}
+
+/// Maximum ASCII byte length of a shared confirmation modal title (`128×64` OLED 1-line budget).
+pub const CONFIRM_TITLE_MAX_LEN: usize = 21;
+
+/// All 11 on-device physical confirmation action kinds shared between firmware focus modals and
+/// `kestrel-cli` prompts (`RFC-0005 §2.3–§2.4`, `A4`, `A6`, `M6`).
+///
+/// Keeping this single title table in `kestrel-core` guarantees that every confirmation label
+/// `kestrel-cli` asks the user to verify matches the exact title rendered on the radio screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmModalKind {
+    /// Commit initial enrollment (primary bond + optional recovery anchor).
+    EnrollCommit,
+    /// Full factory wipe initiated during unbonded enrollment.
+    EnrollWipe,
+    /// Full factory wipe initiated from a bonded session.
+    BondedWipe,
+    /// Set or rotate the `KRA1` recovery anchor public key.
+    RecoverySet,
+    /// Clear the stored `KRA1` recovery anchor.
+    RecoveryClear,
+    /// Two-factor `KRA1` recovery unpair and replacement key authorization.
+    RecoverUnpair,
+    /// Authorize adding an additional bonded companion slot (`KCS1`).
+    BondAdd,
+    /// Revoke an existing bonded companion slot (`KCS1`).
+    BondRevoke,
+    /// Authorize a single-use RAM-only ephemeral `D2` companion session.
+    SessionAdd,
+    /// Lock the companion port while bonded (`KCL1`).
+    CompanionLock,
+    /// Lock the companion port in 0-slot standalone mode (`KCL1`).
+    EnrollLockStandalone,
+}
+
+impl ConfirmModalKind {
+    /// Complete ordered list of all 11 confirmation action kinds.
+    pub const ALL: [Self; 11] = [
+        Self::EnrollCommit,
+        Self::EnrollWipe,
+        Self::BondedWipe,
+        Self::RecoverySet,
+        Self::RecoveryClear,
+        Self::RecoverUnpair,
+        Self::BondAdd,
+        Self::BondRevoke,
+        Self::SessionAdd,
+        Self::CompanionLock,
+        Self::EnrollLockStandalone,
+    ];
+
+    /// Single-source-of-truth base modal title for each confirm kind (`<= 18` ASCII chars so every
+    /// title fits on a single `128×64` OLED row without wrapping, `A4`, `A6`).
+    ///
+    /// For parameterized titles, both firmware and `kestrel-cli` use
+    /// [`format_recovery_set_title`] (`"SET RECOVERY #<N>"`) and
+    /// [`format_bond_revoke_title`] (`"REVOKE SLOT <id>?"`).
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::EnrollCommit => "ENROLL COMMIT 3/3",
+            Self::EnrollWipe | Self::BondedWipe => "CONFIRM FULL WIPE?",
+            Self::RecoverySet => "SET RECOVERY KEY?",
+            Self::RecoveryClear => "CLEAR RECOVERY?",
+            Self::RecoverUnpair => "RECOVER UNPAIR?",
+            Self::BondAdd => "ADD BONDED SLOT?",
+            Self::BondRevoke => "REVOKE BOND SLOT?",
+            Self::SessionAdd => "ALLOW TEMP SESS?",
+            Self::CompanionLock => "LOCK COMPANION?",
+            Self::EnrollLockStandalone => "LOCK STANDALONE?",
+        }
+    }
+}
+
+fn push_ascii_21(buf: &mut [u8; CONFIRM_TITLE_MAX_LEN], len: &mut usize, s: &[u8]) {
+    for &b in s {
+        if *len >= CONFIRM_TITLE_MAX_LEN {
+            break;
+        }
+        if let Some(slot) = buf.get_mut(*len) {
+            *slot = b;
+        }
+        *len += 1;
+    }
+}
+
+fn push_u16_21(buf: &mut [u8; CONFIRM_TITLE_MAX_LEN], len: &mut usize, mut val: u16) {
+    let mut digits = [0u8; 5];
+    let mut count = 0usize;
+    if val == 0 {
+        if let Some(slot) = digits.get_mut(0) {
+            *slot = b'0';
+        }
+        count = 1;
+    } else {
+        while val > 0 && count < digits.len() {
+            if let Some(slot) = digits.get_mut(count) {
+                *slot = b'0' + (val % 10) as u8;
+            }
+            val /= 10;
+            count += 1;
+        }
+    }
+    while count > 0 {
+        count -= 1;
+        if let Some(&d) = digits.get(count) {
+            push_ascii_21(buf, len, &[d]);
+        }
+    }
+}
+
+/// Format the shared parameterized title `"SET RECOVERY #<epoch>"` (`A4`, `A6`).
+#[must_use]
+pub fn format_recovery_set_title(epoch: u16) -> ([u8; CONFIRM_TITLE_MAX_LEN], usize) {
+    let mut buf = [b' '; CONFIRM_TITLE_MAX_LEN];
+    let mut len = 0usize;
+    push_ascii_21(&mut buf, &mut len, b"SET RECOVERY #");
+    push_u16_21(&mut buf, &mut len, epoch);
+    (buf, len)
+}
+
+/// Format the shared parameterized title `"REVOKE SLOT <slot_id>?"` (`A4`, `A6`).
+#[must_use]
+pub fn format_bond_revoke_title(slot_id: u8) -> ([u8; CONFIRM_TITLE_MAX_LEN], usize) {
+    let mut buf = [b' '; CONFIRM_TITLE_MAX_LEN];
+    let mut len = 0usize;
+    push_ascii_21(&mut buf, &mut len, b"REVOKE SLOT ");
+    push_u16_21(&mut buf, &mut len, u16::from(slot_id));
+    push_ascii_21(&mut buf, &mut len, b"?");
+    (buf, len)
+}
+
 /// Compute the session-bound responder SAS commitment (`RFC-0005 §2.2`, `G3`):
 /// `BLAKE2s-256("kestrel-v2-sas-commit" || h_commit || nonce_r)`.
 #[must_use]
@@ -842,5 +1066,35 @@ impl CompanionPendingReveal {
             recv_cs,
             authorized: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+
+    #[test]
+    fn shared_key_4x4x4x4_and_sas_3x3_formatting() {
+        let hex_lower = *b"0123456789abcdef";
+        let hex_upper = *b"0123456789ABCDEF";
+        let raw8 = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
+        let expected = *b"0123-4567-89AB-CDEF";
+
+        assert_eq!(format_key_4x4x4x4(&hex_lower), expected);
+        assert_eq!(format_key_4x4x4x4(&hex_upper), expected);
+        assert_eq!(format_key_bytes_4x4x4x4(&raw8), expected);
+        assert_eq!(format_sas_3x3(0), *b"000 000");
+        assert_eq!(format_sas_3x3(2_594), *b"002 594");
+        assert_eq!(format_sas_3x3(999_999), *b"999 999");
+        assert_eq!(format_sas_3x3(1_002_594), *b"002 594");
+
+        let (rec_buf, rec_len) = format_recovery_set_title(2);
+        assert_eq!(rec_buf.get(..rec_len), Some(&b"SET RECOVERY #2"[..]));
+        let (slot_buf, slot_len) = format_bond_revoke_title(1);
+        assert_eq!(slot_buf.get(..slot_len), Some(&b"REVOKE SLOT 1?"[..]));
+        for kind in ConfirmModalKind::ALL {
+            assert_ne!(kind.title(), "");
+            assert!(kind.title().len() <= CONFIRM_TITLE_MAX_LEN);
+        }
     }
 }
