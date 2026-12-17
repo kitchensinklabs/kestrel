@@ -831,7 +831,15 @@ pub fn run_enroll_flow<R: BufRead, W: Write>(
                 if w_reply != "ok confirm_on_device" {
                     return Err(format!("enroll_wipe rejected: {w_reply}"));
                 }
-                let ok_line = await_physical_action(reader, "FULL RADIO WIPE", "WIPE_OK")?;
+                let ok_line = await_physical_action(
+                    reader,
+                    kestrel_core::companion::confirm_title(
+                        kestrel_core::companion::ConfirmModalKind::EnrollWipe,
+                        0,
+                    )
+                    .as_str(),
+                    "WIPE_OK",
+                )?;
                 println!(
                     "[kestrel-cli] Radio wiped ({ok_line}). Hold the radio button 3 s to re-open ENROLL_WINDOW and re-run `enroll`."
                 );
@@ -888,7 +896,15 @@ pub fn run_enroll_flow<R: BufRead, W: Write>(
     if reply != "ok confirm_on_device" {
         return Err(format!("enroll_commit rejected: {reply}"));
     }
-    let ok_line = match await_physical_action_classified(reader, "ENROLL COMMIT", "ENROLL_OK") {
+    let ok_line = match await_physical_action_classified(
+        reader,
+        kestrel_core::companion::confirm_title(
+            kestrel_core::companion::ConfirmModalKind::EnrollCommit,
+            0,
+        )
+        .as_str(),
+        "ENROLL_OK",
+    ) {
         Ok(line) => line,
         Err(PhysicalActionError::DeviceRejected(e)) => return Err(e),
         Err(PhysicalActionError::UnknownOutcome(e)) => {
@@ -993,14 +1009,24 @@ pub fn run_recover_flow<R: BufRead, W: Write>(
     let chal_line = read_ks_expected_line(reader, "RECOVER_CHAL ", 10, "RECOVER_INIT")?;
     let chal = parse_recover_chal(&chal_line)?;
     let radio_key64 = encode_hex(&chal.radio_s_pub);
-    let radio_key16 = encode_hex(chal.radio_s_pub.get(..8).unwrap_or(&[]));
+    let mut radio_fp8 = [0u8; 8];
+    if let Some(src) = chal.radio_s_pub.get(..8) {
+        radio_fp8.copy_from_slice(src);
+    }
+    let radio_key_grouped = kestrel_core::companion::format_key_bytes_4x4x4x4(&radio_fp8);
+    let radio_key16 = String::from_utf8_lossy(&radio_key_grouped);
     println!(
         "[kestrel-cli] Recovery challenge received | Node-ID {} | KEY {radio_key16} | Anchor #{}",
         encode_hex(&chal.node_id),
         chal.epoch
     );
     if let Some(exp) = expect_radio {
-        let norm = exp.trim().to_ascii_lowercase();
+        let norm: String = exp
+            .trim()
+            .bytes()
+            .filter(|&b| b != b'-' && b != b' ')
+            .map(|b| (b as char).to_ascii_lowercase())
+            .collect();
         if norm.len() < 16 || !encode_hex(&chal.radio_s_pub).starts_with(&norm) {
             return Err(format!(
                 "RADIO FINGERPRINT MISMATCH during recovery: expected {norm}, got {radio_key16}"
@@ -1058,7 +1084,15 @@ pub fn run_recover_flow<R: BufRead, W: Write>(
             "RECOVER_PROOF rejected by device (expected RECOVER_READY): {ready_line}"
         ));
     }
-    let rec_ok = await_physical_action(reader, "RECOVER UNPAIR", "RECOVER_OK")?;
+    let rec_ok = await_physical_action(
+        reader,
+        kestrel_core::companion::confirm_title(
+            kestrel_core::companion::ConfirmModalKind::RecoverUnpair,
+            0,
+        )
+        .as_str(),
+        "RECOVER_OK",
+    )?;
     println!("[kestrel-cli] Radio unpaired for recovery ({rec_ok}); re-bonding now...");
 
     // 5. Immediately run Noise_XX v2 re-bond with `client_key` (Condition 3 target matches `new_s_pub`),
@@ -1098,6 +1132,13 @@ pub fn run_recover_flow<R: BufRead, W: Write>(
             .get(..8)
             .and_then(|s| s.try_into().ok())
             .unwrap_or([0u8; 8]);
+        let post_bond_note = |err: String| -> String {
+            format!(
+                "{err}\n[kestrel-cli] IMPORTANT: The radio is ALREADY recovered and bonded to your new companion key. \
+                 Recovery anchor #{} (just used on this host) is still active — run `kestrel-cli recovery-rotate` now.",
+                chal.epoch
+            )
+        };
         let issued = issue_recovery_anchor_interactive(
             sess.handshake_hash(),
             chal.node_id,
@@ -1106,29 +1147,34 @@ pub fn run_recover_flow<R: BufRead, W: Write>(
             rotate_backup_out,
             kdf_params,
             non_interactive_test,
-        )?;
+        )
+        .map_err(post_bond_note)?;
         let cmd = format!(
             "recovery_set 01 {} {}",
             encode_hex(&issued.r_pub),
             encode_hex(&issued.pop_sig)
         );
-        let reply = send_encrypted_cmd(reader, writer, &mut sess, &cmd)?;
+        let reply = send_encrypted_cmd(reader, writer, &mut sess, &cmd).map_err(post_bond_note)?;
         if reply != "ok confirm_on_device" {
-            return Err(format!("recovery_set rejected: {reply}"));
+            return Err(post_bond_note(format!("recovery_set rejected: {reply}")));
         }
+        let rot_title = kestrel_core::companion::confirm_title(
+            kestrel_core::companion::ConfirmModalKind::RecoverySet,
+            next_epoch.min(u32::from(u16::MAX)) as u16,
+        );
         let rot_ok =
-            match await_physical_action_classified(reader, "ROTATE RECOVERY KEY", "RECOVERY_OK") {
+            match await_physical_action_classified(reader, rot_title.as_str(), "RECOVERY_OK") {
                 Ok(line) => line,
-                Err(PhysicalActionError::DeviceRejected(e)) => return Err(e),
+                Err(PhysicalActionError::DeviceRejected(e)) => return Err(post_bond_note(e)),
                 Err(PhysicalActionError::UnknownOutcome(e)) => {
                     if let Some(staged) = issued.staged_backup {
                         let kept = staged.preserve();
-                        return Err(format!(
+                        return Err(post_bond_note(format!(
                             "{e} (staged 0600 backup preserved at {})",
                             kept.display()
-                        ));
+                        )));
                     }
-                    return Err(e);
+                    return Err(post_bond_note(e));
                 }
             };
         if let Some(staged) = issued.staged_backup {
@@ -1161,10 +1207,11 @@ pub fn collect_recovery_secret_interactive(
     if let Some(p) = backup_path {
         let blob = load_ksrb_blob(p)?;
         let hdr = parse_ksrb_header(&blob).map_err(|e| format!("invalid .ksrb header: {e:?}"))?;
+        let key_grouped = kestrel_core::companion::format_key_bytes_4x4x4x4(&hdr.key_fp);
         println!(
             "[kestrel-cli] Loaded .ksrb backup | Node-ID {} | Radio KEY {} | Recovery Key #{} | Argon2id m={} MiB t={} p={}",
             encode_hex(&hdr.node_id),
-            encode_hex(&hdr.key_fp),
+            String::from_utf8_lossy(&key_grouped),
             hdr.anchor_epoch,
             hdr.kdf.m_kib / 1024,
             hdr.kdf.t,
@@ -1265,7 +1312,15 @@ pub fn run_bonded_v2b_subcommand<R: BufRead, W: Write>(
             if reply != "ok confirm_on_device" {
                 return Err(format!("bond_add rejected: {reply}"));
             }
-            await_physical_action(reader, "ADD COMPANION SLOT", "BOND_ADD_OK")
+            await_physical_action(
+                reader,
+                kestrel_core::companion::confirm_title(
+                    kestrel_core::companion::ConfirmModalKind::BondAdd,
+                    0,
+                )
+                .as_str(),
+                "BOND_ADD_OK",
+            )
         }
         "bond-revoke" => {
             let slot_str = rest
@@ -1277,7 +1332,11 @@ pub fn run_bonded_v2b_subcommand<R: BufRead, W: Write>(
             let cmd = format!("bond_revoke {slot_id}");
             let reply = send_encrypted_cmd(reader, writer, sess, &cmd)?;
             if reply == "ok confirm_on_device" {
-                await_physical_action(reader, "REVOKE COMPANION SLOT", "REVOKE_OK")
+                let rev_title = kestrel_core::companion::confirm_title(
+                    kestrel_core::companion::ConfirmModalKind::BondRevoke,
+                    u16::from(slot_id),
+                );
+                await_physical_action(reader, rev_title.as_str(), "REVOKE_OK")
             } else if reply.starts_with("ok ") {
                 Ok(reply)
             } else {
@@ -1297,7 +1356,15 @@ pub fn run_bonded_v2b_subcommand<R: BufRead, W: Write>(
             if reply != "ok confirm_on_device" {
                 return Err(format!("session_add rejected: {reply}"));
             }
-            await_physical_action(reader, "ALLOW TEMPORARY SESSION", "SESSION_ADD_OK")
+            await_physical_action(
+                reader,
+                kestrel_core::companion::confirm_title(
+                    kestrel_core::companion::ConfirmModalKind::SessionAdd,
+                    0,
+                )
+                .as_str(),
+                "SESSION_ADD_OK",
+            )
         }
         "recovery-rotate" => {
             let st_reply = send_encrypted_cmd(reader, writer, sess, "enroll_status")?;
@@ -1321,24 +1388,25 @@ pub fn run_bonded_v2b_subcommand<R: BufRead, W: Write>(
             if reply != "ok confirm_on_device" {
                 return Err(format!("recovery_set rejected: {reply}"));
             }
-            let ok_line = match await_physical_action_classified(
-                reader,
-                "SET RECOVERY ANCHOR",
-                "RECOVERY_OK",
-            ) {
-                Ok(line) => line,
-                Err(PhysicalActionError::DeviceRejected(e)) => return Err(e),
-                Err(PhysicalActionError::UnknownOutcome(e)) => {
-                    if let Some(staged) = issued.staged_backup {
-                        let kept = staged.preserve();
-                        return Err(format!(
-                            "{e} (staged 0600 backup preserved at {})",
-                            kept.display()
-                        ));
+            let rot_title = kestrel_core::companion::confirm_title(
+                kestrel_core::companion::ConfirmModalKind::RecoverySet,
+                next_epoch.min(u32::from(u16::MAX)) as u16,
+            );
+            let ok_line =
+                match await_physical_action_classified(reader, rot_title.as_str(), "RECOVERY_OK") {
+                    Ok(line) => line,
+                    Err(PhysicalActionError::DeviceRejected(e)) => return Err(e),
+                    Err(PhysicalActionError::UnknownOutcome(e)) => {
+                        if let Some(staged) = issued.staged_backup {
+                            let kept = staged.preserve();
+                            return Err(format!(
+                                "{e} (staged 0600 backup preserved at {})",
+                                kept.display()
+                            ));
+                        }
+                        return Err(e);
                     }
-                    return Err(e);
-                }
-            };
+                };
             if let Some(staged) = issued.staged_backup {
                 staged.commit()?;
             }
@@ -1355,21 +1423,45 @@ pub fn run_bonded_v2b_subcommand<R: BufRead, W: Write>(
             if reply != "ok confirm_on_device" {
                 return Err(format!("companion_lock rejected: {reply}"));
             }
-            await_physical_action(reader, "LOCK COMPANION PORT", "COMPANION_LOCKED")
+            await_physical_action(
+                reader,
+                kestrel_core::companion::confirm_title(
+                    kestrel_core::companion::ConfirmModalKind::CompanionLock,
+                    0,
+                )
+                .as_str(),
+                "COMPANION_LOCKED",
+            )
         }
         "recovery-clear" => {
             let reply = send_encrypted_cmd(reader, writer, sess, "recovery_clear")?;
             if reply != "ok confirm_on_device" {
                 return Err(format!("recovery_clear rejected: {reply}"));
             }
-            await_physical_action(reader, "CLEAR RECOVERY ANCHOR", "RECOVERY_CLEARED")
+            await_physical_action(
+                reader,
+                kestrel_core::companion::confirm_title(
+                    kestrel_core::companion::ConfirmModalKind::RecoveryClear,
+                    0,
+                )
+                .as_str(),
+                "RECOVERY_CLEARED",
+            )
         }
         "wipe" => {
             let reply = send_encrypted_cmd(reader, writer, sess, "wipe")?;
             if reply != "ok confirm_on_device" {
                 return Err(format!("wipe rejected: {reply}"));
             }
-            let ok_line = await_physical_action(reader, "FULL RADIO WIPE", "WIPE_OK")?;
+            let ok_line = await_physical_action(
+                reader,
+                kestrel_core::companion::confirm_title(
+                    kestrel_core::companion::ConfirmModalKind::BondedWipe,
+                    0,
+                )
+                .as_str(),
+                "WIPE_OK",
+            )?;
             let _ = remove_pinned_radio(radios_path, port_path);
             Ok(ok_line)
         }
@@ -3595,5 +3687,94 @@ mod tests {
             "staged backup must be preserved when the final rename fails"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A6 + M11 (rev 3): CLI confirmation prompt titles, grouped 64-bit KEY, and `DDD DDD` SAS
+    /// all come from the single `kestrel-core` table with zero drift against radio modals.
+    #[test]
+    fn ui_modal_a6_cli_titles_and_sas_key_parity_kills_m11() {
+        use kestrel_core::companion::{
+            confirm_title, format_key_4x4x4x4, format_key_bytes_4x4x4x4, format_sas_3x3,
+            ConfirmModalKind,
+        };
+
+        // 1. Exact shared key & SAS formatting parity (including all-distinct digits `123 456`).
+        let raw_fp = [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF];
+        let hex_fp = *b"0123456789abcdef";
+        assert_eq!(format_key_bytes_4x4x4x4(&raw_fp), *b"0123-4567-89AB-CDEF");
+        assert_eq!(format_key_4x4x4x4(&hex_fp), *b"0123-4567-89AB-CDEF");
+        assert_eq!(format_sas_3x3(123_456), *b"123 456");
+        assert_eq!(format_sas_3x3(2_594), *b"002 594");
+
+        // 2. Verify EVERY CLI confirmation action prompt in `v2b.rs` references `confirm_title`
+        //    (and matches the exact drawn title for all 11 kinds, killing M11).
+        let expected: [(ConfirmModalKind, u16, &str); 11] = [
+            (ConfirmModalKind::EnrollCommit, 0, "ENROLL COMMIT 3/3"),
+            (ConfirmModalKind::EnrollWipe, 0, "CONFIRM FULL WIPE?"),
+            (ConfirmModalKind::BondedWipe, 0, "CONFIRM FULL WIPE?"),
+            (ConfirmModalKind::RecoverySet, 2, "SET RECOVERY #2"),
+            (ConfirmModalKind::RecoveryClear, 0, "CLEAR RECOVERY?"),
+            (ConfirmModalKind::RecoverUnpair, 0, "RECOVER UNPAIR?"),
+            (ConfirmModalKind::BondAdd, 0, "ADD BONDED SLOT?"),
+            (ConfirmModalKind::BondRevoke, 1, "REVOKE SLOT 1?"),
+            (ConfirmModalKind::SessionAdd, 0, "ALLOW TEMP SESS?"),
+            (ConfirmModalKind::CompanionLock, 0, "LOCK COMPANION?"),
+            (
+                ConfirmModalKind::EnrollLockStandalone,
+                0,
+                "LOCK STANDALONE?",
+            ),
+        ];
+        for (kind, arg, exp) in expected {
+            assert_eq!(confirm_title(kind, arg).as_str(), exp);
+        }
+
+        // Structural M11 backstop on production `v2b.rs`: every `await_physical_action*` call
+        // site MUST pass `confirm_title(...)` (never a raw string literal that could drift from
+        // the `kestrel-core` modal title table).
+        let prod_src = include_str!("v2b.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        for stale in [
+            "FULL RADIO WIPE",
+            "ROTATE RECOVERY KEY",
+            "ADD COMPANION SLOT",
+            "REVOKE COMPANION SLOT",
+            "ALLOW TEMPORARY SESSION",
+            "SET RECOVERY ANCHOR",
+            "LOCK COMPANION PORT",
+            "CLEAR RECOVERY ANCHOR",
+        ] {
+            assert!(
+                !prod_src.contains(stale),
+                "M11: legacy hardcoded CLI confirm title `{stale}` found in production v2b.rs"
+            );
+        }
+        // Check every `await_physical_action(` / `await_physical_action_classified(` call in
+        // production code: its 2nd argument must NEVER be a string literal (`"..."`).
+        for needle in [
+            "await_physical_action(",
+            "await_physical_action_classified(",
+        ] {
+            let mut rest = prod_src;
+            while let Some(pos) = rest.find(needle) {
+                let after = &rest[pos + needle.len()..];
+                rest = after;
+                if let Some(comma) = after.find(',') {
+                    let arg2 = after[comma + 1..].trim_start();
+                    assert!(
+                        !arg2.starts_with('"'),
+                        "M11: await_physical_action call passed a literal instead of confirm_title(): {arg2:.60}"
+                    );
+                }
+            }
+        }
+        // And verify `confirm_title(` is wired at all 11 production call sites.
+        assert_eq!(
+            prod_src.matches("confirm_title(").count(),
+            11,
+            "M11: expected all 11 CLI confirm prompt sites to use kestrel_core::companion::confirm_title"
+        );
     }
 }

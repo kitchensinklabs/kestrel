@@ -2027,19 +2027,33 @@ async fn main(spawner: Spawner) {
                     }
                 }
 
-                // RGB LED2 visual feedback (active-low):
-                // - Slow Red pulse when in boot fault mode (BLE disabled)
-                // - Flash Cyan (G+B) on active BLE packet TX/RX
+                // RGB LED2 visual feedback (active-low, `H3` modal LED table takes strict priority):
+                // - Active modal (`Fault` / `ActionConfirm` / `PairingSasKey` / `EnrollOpen`):
+                //   sampled from `app.modal_led_pattern().sample_rgb(now_ms)` with 16-step soft PWM
+                // - Flash Cyan (G+B) on active BLE packet TX/RX or confirm release
                 // - Solid Green when BLE piconet connected
                 // - Gentle Blue pulse when scanning / advertising
                 let now = Instant::now();
-                if app.is_fault_mode() {
-                    rgb_g.set_high();
-                    rgb_b.set_high();
-                    if (now.as_millis() % 1_000) < 250 {
+                let now_ms = now.as_millis();
+                if let Some((mr, mg, mb)) = app.modal_led_pattern().sample_rgb(now_ms) {
+                    let pwm_slot = ((now_ms / 2) % 16) as u8;
+                    let r_on = (mr >> 4) > pwm_slot;
+                    let g_on = (mg >> 4) > pwm_slot;
+                    let b_on = (mb >> 4) > pwm_slot;
+                    if r_on {
                         rgb_r.set_low();
                     } else {
                         rgb_r.set_high();
+                    }
+                    if g_on {
+                        rgb_g.set_low();
+                    } else {
+                        rgb_g.set_high();
+                    }
+                    if b_on {
+                        rgb_b.set_low();
+                    } else {
+                        rgb_b.set_high();
                     }
                 } else if rgb_flash_until.is_some_and(|until| now < until) {
                     rgb_r.set_high();
@@ -2052,7 +2066,7 @@ async fn main(spawner: Spawner) {
                 } else {
                     rgb_r.set_high();
                     rgb_g.set_high();
-                    if (now.as_millis() % 1_200) < 250 {
+                    if (now_ms % 1_200) < 250 {
                         rgb_b.set_low();
                     } else {
                         rgb_b.set_high();
@@ -2116,7 +2130,7 @@ async fn main(spawner: Spawner) {
     {
         let _pwr_en = Output::new(p.P0_12, Level::High, OutputDrive::Standard);
         let _pwr_en1 = Output::new(p.P0_13, Level::High, OutputDrive::Standard);
-        let _red_led = Output::new(p.P1_03, Level::High, OutputDrive::Standard);
+        let mut red_led = Output::new(p.P1_03, Level::High, OutputDrive::Standard);
         let mut blue_led = Output::new(p.P1_14, Level::High, OutputDrive::Standard);
         let led = ActiveLowLed {
             pin: Output::new(p.P1_01, Level::High, OutputDrive::Standard),
@@ -2290,11 +2304,29 @@ async fn main(spawner: Spawner) {
                     }
                 }
 
-                // Blue LED indicates active BLE piconet link (active-low).
-                if app.is_ble_connected() {
-                    blue_led.set_low();
+                // Modal RGB LED feedback (`H3`) + immediate tactile pulse on confirm release
+                // (masks ~2 s e-paper refresh lag after user releases BOTTOM BTN).
+                let now = Instant::now();
+                let now_ms = now.as_millis();
+                if let Some((mr, _mg, mb)) = app.modal_led_pattern().sample_rgb(now_ms) {
+                    let pwm_slot = ((now_ms / 2) % 16) as u8;
+                    if (mr >> 4) > pwm_slot {
+                        red_led.set_low();
+                    } else {
+                        red_led.set_high();
+                    }
+                    if (mb >> 4) > pwm_slot {
+                        blue_led.set_low();
+                    } else {
+                        blue_led.set_high();
+                    }
                 } else {
-                    blue_led.set_high();
+                    red_led.set_high();
+                    if app.is_ble_connected() {
+                        blue_led.set_low();
+                    } else {
+                        blue_led.set_high();
+                    }
                 }
 
                 if user_btn.is_low() {
@@ -2356,7 +2388,7 @@ async fn main(spawner: Spawner) {
         let _rt9080_en = Output::new(p.P0_30, Level::High, OutputDrive::Standard);
         let _epd_bs1 = Output::new(p.P1_12, Level::Low, OutputDrive::Standard);
         let mut ble_led = Output::new(p.P1_05, Level::High, OutputDrive::Standard);
-        let _led3 = Output::new(p.P1_14, Level::High, OutputDrive::Standard);
+        let mut modal_led = Output::new(p.P1_14, Level::High, OutputDrive::Standard);
         let led = ActiveLowLed {
             pin: Output::new(p.P1_07, Level::High, OutputDrive::Standard),
         };
@@ -2524,11 +2556,28 @@ async fn main(spawner: Spawner) {
                     }
                 }
 
-                // Secondary LED indicates active BLE piconet link.
-                if app.is_ble_connected() {
-                    ble_led.set_low();
+                // Modal LED feedback (`H3`) + BLE piconet link LED.
+                let now_ms = Instant::now().as_millis();
+                if let Some((mr, mg, mb)) = app.modal_led_pattern().sample_rgb(now_ms) {
+                    let pwm_slot = ((now_ms / 2) % 16) as u8;
+                    let any_on = (mr.max(mg).max(mb) >> 4) > pwm_slot;
+                    if any_on {
+                        modal_led.set_low();
+                    } else {
+                        modal_led.set_high();
+                    }
+                    if (mb >> 4) > pwm_slot {
+                        ble_led.set_low();
+                    } else {
+                        ble_led.set_high();
+                    }
                 } else {
-                    ble_led.set_high();
+                    modal_led.set_high();
+                    if app.is_ble_connected() {
+                        ble_led.set_low();
+                    } else {
+                        ble_led.set_high();
+                    }
                 }
 
                 if user_btn.is_low() {

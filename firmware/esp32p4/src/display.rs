@@ -588,6 +588,7 @@ pub struct Rm69a10Display<'d> {
     fb_ptrs: [*const u8; 2],
     front_idx: usize,
     shown_pair_sas: Option<u32>,
+    shown_confirm_seq: Option<u32>,
 }
 
 impl<'d> Rm69a10Display<'d> {
@@ -598,6 +599,7 @@ impl<'d> Rm69a10Display<'d> {
             fb_ptrs: [core::ptr::null(), core::ptr::null()],
             front_idx: 0,
             shown_pair_sas: None,
+            shown_confirm_seq: None,
         }
     }
 
@@ -739,6 +741,7 @@ impl<'d> Rm69a10Display<'d> {
             fb_ptrs: [aligned0 as *const u8, aligned1 as *const u8],
             front_idx: 0,
             shown_pair_sas: None,
+            shown_confirm_seq: None,
         })
     }
 }
@@ -1145,6 +1148,8 @@ impl DisplaySink for Rm69a10Display<'_> {
         draw_boot_splash(fb);
         dpi.commit();
         self.front_idx ^= 1;
+        self.shown_pair_sas = None;
+        self.shown_confirm_seq = None;
         SplashOutcome::Shown
     }
 
@@ -1154,6 +1159,126 @@ impl DisplaySink for Rm69a10Display<'_> {
         };
         let p = palette_for(s.theme);
         let fb = dpi.framebuffer_mut();
+
+        // Full-screen pure-state focus modal (`D-1`, `A1`–`A8`): ignores dashboard/headline/last_msg.
+        let family = kestrel_bench_app::ui_modal::DisplayFamily::AmoledP4_568x1232;
+        if let Some(plan) =
+            kestrel_bench_app::ui_modal::ModalRenderPlan::for_family(&s.modal, family)
+        {
+            const HDR_WHITE: u16 = rgb565(255, 255, 255);
+            let geom = family.geometry();
+            let (accent, hdr_fg) = match plan.severity {
+                kestrel_bench_app::ui_modal::ModalSeverity::Danger => (p.red, HDR_WHITE),
+                kestrel_bench_app::ui_modal::ModalSeverity::Caution => {
+                    (p.amber, DARK_PALETTE.pill_fg)
+                }
+                kestrel_bench_app::ui_modal::ModalSeverity::Info => (p.cyan, DARK_PALETTE.pill_fg),
+            };
+            fill_rect(fb, 0, 0, WIDTH, HEIGHT, p.bg);
+
+            // Outer border frame (double border on Danger).
+            fill_rect(fb, 12, 12, WIDTH - 24, 4, accent);
+            fill_rect(fb, 12, HEIGHT - 16, WIDTH - 24, 4, accent);
+            fill_rect(fb, 12, 12, 4, HEIGHT - 24, accent);
+            fill_rect(fb, WIDTH - 16, 12, 4, HEIGHT - 24, accent);
+            if plan.severity == kestrel_bench_app::ui_modal::ModalSeverity::Danger {
+                fill_rect(fb, 20, 124, WIDTH - 40, 3, accent);
+                fill_rect(fb, 20, HEIGHT - 24, WIDTH - 40, 3, accent);
+                fill_rect(fb, 20, 124, 3, HEIGHT - 148, accent);
+                fill_rect(fb, WIDTH - 23, 124, 3, HEIGHT - 148, accent);
+            }
+
+            // Top severity banner (`y = 28..116`)
+            fill_rect(fb, 24, 28, WIDTH - 48, 88, accent);
+            let hdr_w = usize::from(plan.header.pixel_width(geom));
+            let hdr_x = WIDTH.saturating_sub(hdr_w) / 2;
+            draw_text(
+                fb,
+                hdr_x,
+                60,
+                usize::from(plan.header.scale),
+                plan.header.as_str(),
+                hdr_fg,
+                accent,
+            );
+
+            // Center focus card (`y = 220..760`)
+            fill_rect(fb, 28, 220, WIDTH - 56, 540, p.card);
+            fill_rect(fb, 28, 220, WIDTH - 56, 6, accent);
+
+            let pri_w = usize::from(plan.primary.pixel_width(geom));
+            let pri_x = WIDTH.saturating_sub(pri_w) / 2;
+            let pri_y = if plan.primary.scale >= 6 { 340 } else { 370 };
+            let pri_fg = if plan.severity == kestrel_bench_app::ui_modal::ModalSeverity::Danger {
+                p.red
+            } else {
+                p.text
+            };
+            draw_text(
+                fb,
+                pri_x,
+                pri_y,
+                usize::from(plan.primary.scale),
+                plan.primary.as_str(),
+                pri_fg,
+                p.card,
+            );
+
+            if !plan.secondary.is_empty() {
+                let sec_w = usize::from(plan.secondary.pixel_width(geom));
+                let sec_x = WIDTH.saturating_sub(sec_w) / 2;
+                let sec_fg = match plan.severity {
+                    kestrel_bench_app::ui_modal::ModalSeverity::Info => p.cyan,
+                    kestrel_bench_app::ui_modal::ModalSeverity::Caution
+                    | kestrel_bench_app::ui_modal::ModalSeverity::Danger => p.amber,
+                };
+                draw_text(
+                    fb,
+                    sec_x,
+                    540,
+                    usize::from(plan.secondary.scale),
+                    plan.secondary.as_str(),
+                    sec_fg,
+                    p.card,
+                );
+            }
+
+            // Control hint strip (`y = 950..1040`)
+            fill_rect(fb, 28, 950, WIDTH - 56, 84, p.card_alt);
+            let ftr_w = usize::from(plan.footer.pixel_width(geom));
+            let ftr_x = WIDTH.saturating_sub(ftr_w) / 2;
+            draw_text(
+                fb,
+                ftr_x,
+                984,
+                usize::from(plan.footer.scale),
+                plan.footer.as_str(),
+                p.text,
+                p.card_alt,
+            );
+
+            // Bottom touch targets aligned with `hit_test_touch` (`y = 1090..1188`).
+            match s.modal {
+                kestrel_bench_app::ui_modal::UiModal::PairingSasKey { .. } => {
+                    draw_button(fb, 24, 1090, 124, 98, p.red, "REJ", &p);
+                    draw_button(fb, 156, 1090, 124, 98, p.green, "PAIR+", &p);
+                }
+                kestrel_bench_app::ui_modal::UiModal::ActionConfirm { .. } => {
+                    draw_button(fb, 24, 1090, 124, 98, p.red, "REJ", &p);
+                    draw_button(fb, 156, 1090, 124, 98, p.green, "OK+", &p);
+                }
+                _ => {}
+            }
+
+            dpi.commit();
+            self.front_idx ^= 1;
+            self.shown_pair_sas = match s.modal {
+                kestrel_bench_app::ui_modal::UiModal::PairingSasKey { sas, .. } => Some(sas),
+                _ => None,
+            };
+            self.shown_confirm_seq = s.modal.confirm_seq();
+            return true;
+        }
 
         // Full background fill in active theme
         fill_rect(fb, 0, 0, WIDTH, HEIGHT, p.bg);
@@ -2019,13 +2144,22 @@ impl DisplaySink for Rm69a10Display<'_> {
 
         dpi.commit();
         self.front_idx ^= 1;
-        self.shown_pair_sas = if s.pending_pairing { s.pair_sas } else { None };
+        self.shown_pair_sas = None;
+        self.shown_confirm_seq = None;
         true
     }
 
     fn visible_pair_sas(&mut self) -> Option<Option<u32>> {
         Some(if self.dpi.is_some() {
             self.shown_pair_sas
+        } else {
+            None
+        })
+    }
+
+    fn visible_confirm_seq(&mut self) -> Option<Option<u32>> {
+        Some(if self.dpi.is_some() {
+            self.shown_confirm_seq
         } else {
             None
         })

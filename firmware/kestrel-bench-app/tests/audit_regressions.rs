@@ -14058,3 +14058,817 @@ fn probe_pr2biii_lock_cancels_targets_across_local_ui_unlock() {
         assert!(err.contains("@KS ERR already_bonded"), "{arm}: got {err}");
     }
 }
+
+// =========================================================================
+// UI Focus-Modal Acceptance Criteria Rev 3 (`A1`–`A9`, `M1`–`M11`, `B4-F1`)
+// =========================================================================
+
+/// A1 + A2 + M1 + M2 (end-to-end `BenchApp`): While ANY focus modal (`EnrollOpen`,
+/// `PairingSasKey`, `ActionConfirm`, `FaultWipe`) is active:
+/// - Injecting beacon verified, DM `"CONFIRM"`, group `"PRESS OK"` & `"WIPE"`, sender-key
+///   frame, BLE piconet peer connect, and gateway envelope leaves `headline`/`last_msg`
+///   untouched (`kills M1`), leaves `ModalRenderPlan` byte-identical across ALL 10 display
+///   families, and never renders attacker text (`kills M2`).
+/// - After the modal clears, `tail` / `chat_log` still preserves the received messages (`A2`).
+#[test]
+fn ui_modal_a1_a2_end_to_end_receive_isolation_and_tail_kills_m1_m2() {
+    use kestrel_bench_app::ui_modal::{DisplayFamily, ModalRenderPlan, UiModal};
+    use kestrel_core::piconet::{PiconetInfoRecord, KS_BLE_PROTO_VERSION};
+
+    #[derive(Clone, Default)]
+    struct ModalSnap {
+        last: Option<DisplayState>,
+        visible_pair_sas: Option<u32>,
+        visible_confirm_seq: Option<u32>,
+    }
+    struct ModalCaptureDisplay(Rc<RefCell<ModalSnap>>);
+    impl DisplaySink for ModalCaptureDisplay {
+        fn render(&mut self, s: &DisplayState) -> bool {
+            let mut st = self.0.borrow_mut();
+            st.last = Some(*s);
+            st.visible_pair_sas = match s.modal {
+                UiModal::PairingSasKey { sas, .. } => Some(sas),
+                _ => None,
+            };
+            st.visible_confirm_seq = s.modal.confirm_seq();
+            true
+        }
+        fn visible_pair_sas(&mut self) -> Option<Option<u32>> {
+            Some(self.0.borrow().visible_pair_sas)
+        }
+        fn visible_confirm_seq(&mut self) -> Option<Option<u32>> {
+            Some(self.0.borrow().visible_confirm_seq)
+        }
+    }
+
+    let snapshot_all_families = |st: &DisplayState| -> Vec<Option<ModalRenderPlan>> {
+        DisplayFamily::ALL
+            .iter()
+            .map(|&fam| ModalRenderPlan::for_family(&st.modal, fam))
+            .collect()
+    };
+    let assert_no_attacker_text = |plans: &[Option<ModalRenderPlan>]| {
+        for plan in plans.iter().flatten() {
+            for line in [
+                plan.header.as_str(),
+                plan.primary.as_str(),
+                plan.secondary.as_str(),
+                plan.footer.as_str(),
+            ] {
+                assert!(
+                    !line.contains("PRESS OK")
+                        && !line.contains("BEACON VERIFIED")
+                        && !line.contains("BLE UP"),
+                    "attacker/background text leaked into modal line: {line}"
+                );
+            }
+        }
+    };
+
+    // Helper for encrypted companion command on `app_a` / `app_b`.
+    let send_enc_a =
+        |app: &mut BenchApp<Bus, Console, Rng, Clock, Led, ModalCaptureDisplay, Store>,
+         sh: &Rc<Shared>,
+         sess: &mut kestrel_core::companion::CompanionSession,
+         cmd: &str|
+         -> String {
+            let mut ct = [0u8; 512];
+            let n = sess.encrypt_message(cmd.as_bytes(), &mut ct).unwrap();
+            sh.out.borrow_mut().clear();
+            sh.input
+                .borrow_mut()
+                .extend(format!("@KS MSG {}\n", hex(&ct[..n])).bytes());
+            sh.now.set(sh.now.get() + 10);
+            app.poll();
+            let reply_hex = sh
+                .out
+                .borrow()
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("@KS MSG "))
+                .expect("encrypted reply")
+                .to_string();
+            let mut pt = [0u8; 640];
+            let pn = sess.decrypt_message(&unhex(&reply_hex), &mut pt).unwrap();
+            String::from_utf8_lossy(&pt[..pn]).to_string()
+        };
+    let do_xx_a =
+        |app: &mut BenchApp<Bus, Console, Rng, Clock, Led, ModalCaptureDisplay, Store>,
+         sh: &Rc<Shared>,
+         seed: u8|
+         -> kestrel_core::companion::CompanionSession {
+            let mut chs = kestrel_core::companion::CompanionHandshakeV2::new_initiator(
+                [seed; 32],
+                [seed.wrapping_add(1); 32],
+                [seed.wrapping_add(2); 16],
+            )
+            .expect("init");
+            let mut m1 = [0u8; kestrel_core::companion::COMPANION_V2_MSG1_LEN];
+            let n1 = chs.write_msg1(&mut m1).unwrap();
+            sh.out.borrow_mut().clear();
+            sh.input
+                .borrow_mut()
+                .extend(format!("@KS XX1V2 {}\n", hex(&m1[..n1])).bytes());
+            sh.now.set(sh.now.get() + 10);
+            app.poll();
+            let xx2_hex = sh
+                .out
+                .borrow()
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("@KS XX2V2 "))
+                .unwrap_or_else(|| panic!("XX2V2 missing, out={}", sh.out.borrow()))
+                .to_string();
+            chs.read_msg2(&unhex(&xx2_hex)).unwrap();
+            let mut m3 = [0u8; kestrel_core::companion::COMPANION_V2_MSG3_LEN];
+            let (n3, pending) = chs.write_msg3(&mut m3).unwrap();
+            sh.out.borrow_mut().clear();
+            sh.input
+                .borrow_mut()
+                .extend(format!("@KS XX3V2 {}\n", hex(&m3[..n3])).bytes());
+            sh.now.set(sh.now.get() + 10);
+            app.poll();
+            let sas_line = sh
+                .out
+                .borrow()
+                .lines()
+                .find(|l| l.trim().starts_with("@KS SASV2 "))
+                .expect("SASV2")
+                .to_string();
+            let mut nonce_r = [0u8; 16];
+            nonce_r.copy_from_slice(&unhex(sas_line.split_whitespace().last().unwrap()));
+            pending.verify_reveal(nonce_r).unwrap()
+        };
+
+    // Build victim radio (A) fresh + peer sender radio (B) in US915.
+    let sh_a = Rc::new(Shared::default());
+    sh_a.radio_present.set(true);
+    let snap_a = Rc::new(RefCell::new(ModalSnap::default()));
+    let store_a = Rc::new(RefCell::new(StoreState::default()));
+    let mut app_a = BenchApp::init_persistent(
+        "t-dongle-s3",
+        NodeRole::Client,
+        Bus(sh_a.clone()),
+        Sx126xHardwareConfig::default(),
+        Console(sh_a.clone()),
+        Rng::good([0x41u8; 32]),
+        Clock(sh_a.clone()),
+        Led,
+        ModalCaptureDisplay(snap_a.clone()),
+        Store(store_a.clone()),
+    );
+    app_a.finish_persistent_boot();
+
+    let store_b = store_with_region(TEST_REGION_US915);
+    let mut rig_b = rig_with_store("t-deck", NodeRole::Client, store_b);
+    let mut sess_b = pair_companion(&mut rig_b, 0x49);
+
+    // Pair owner on A temporarily so we can configure a shared group channel + gw bridge + DM.
+    assert!(app_a.open_enroll_window());
+    let mut sess_a = do_xx_a(&mut app_a, &sh_a, 0x48);
+    let armed_init = app_a.pairing_sas_armed_on_press();
+    assert!(app_a.confirm_companion_pairing_if_armed(armed_init, false));
+    sh_a.input.borrow_mut().extend(b"@KS PINNED enroll\n");
+    sh_a.now.set(sh_a.now.get() + 10);
+    app_a.poll();
+    assert_eq!(
+        send_enc_a(&mut app_a, &sh_a, &mut sess_a, "enroll_commit 00"),
+        "ok confirm_on_device"
+    );
+    let cseq_init = app_a.pending_confirm_armed_on_press();
+    assert!(app_a.confirm_pending_action_if_armed(cseq_init));
+    assert!(send_enc_a(&mut app_a, &sh_a, &mut sess_a, "region us915").contains("ok region=US915"));
+
+    let step_pair =
+        |a: &mut BenchApp<Bus, Console, Rng, Clock, Led, ModalCaptureDisplay, Store>,
+         sa: &Rc<Shared>,
+         rb: &mut Rig| {
+            for _ in 0..24 {
+                sa.now.set(sa.now.get() + 250);
+                rb.sh.now.set(rb.sh.now.get() + 250);
+                a.poll();
+                rb.app.poll();
+                let a_tx: Vec<Vec<u8>> = sa.tx.borrow_mut().drain(..).collect();
+                for f in a_tx {
+                    rb.rf_rx(&f);
+                }
+                for f in rb.take_tx() {
+                    *sa.rx_payload.borrow_mut() = f;
+                    sa.irq.set(0x0002);
+                    sa.dio1.set(true);
+                    a.poll();
+                }
+            }
+        };
+
+    app_a.trigger_beacon();
+    rig_b.app.trigger_beacon();
+    step_pair(&mut app_a, &sh_a, &mut rig_b);
+
+    let id_a_hex = send_enc_a(&mut app_a, &sh_a, &mut sess_a, "status")
+        .split_whitespace()
+        .find_map(|t| t.strip_prefix("id="))
+        .unwrap()
+        .to_string();
+    let id_b_hex = companion_cmd(&mut rig_b, &mut sess_b, "status")
+        .split_whitespace()
+        .find_map(|t| t.strip_prefix("id="))
+        .unwrap()
+        .to_string();
+
+    let gc = send_enc_a(&mut app_a, &sh_a, &mut sess_a, "group_create");
+    let gid_hex = gc
+        .split_whitespace()
+        .find_map(|t| t.strip_prefix("gid="))
+        .unwrap()
+        .to_string();
+    assert!(
+        companion_cmd(&mut rig_b, &mut sess_b, &format!("group_join {gid_hex}")).contains("ok")
+    );
+    assert!(send_enc_a(
+        &mut app_a,
+        &sh_a,
+        &mut sess_a,
+        &format!("group_add 0 {id_b_hex}")
+    )
+    .contains("ok"));
+    assert!(
+        companion_cmd(&mut rig_b, &mut sess_b, &format!("group_add 0 {id_a_hex}")).contains("ok")
+    );
+    assert!(send_enc_a(&mut app_a, &sh_a, &mut sess_a, &format!("pin {id_b_hex}")).contains("ok"));
+    assert!(send_enc_a(
+        &mut app_a,
+        &sh_a,
+        &mut sess_a,
+        &format!("gw_peer {id_b_hex}")
+    )
+    .contains("ok"));
+    app_a.toggle_gw_bridge();
+
+    // Establish DM session + initial SKD exchange between B and A before entering modals.
+    rig_b.app.select_peer_by_index(Some(0));
+    rig_b.app.send_composed_message("init dm");
+    step_pair(&mut app_a, &sh_a, &mut rig_b);
+
+    // Helper: inject all 6 A1 receive/BLE events + attacker payloads into A while modal is active.
+    let inject_all_six_events =
+        |a: &mut BenchApp<Bus, Console, Rng, Clock, Led, ModalCaptureDisplay, Store>,
+         sa: &Rc<Shared>,
+         rb: &mut Rig,
+         sb: &mut kestrel_core::companion::CompanionSession,
+         tag_idx: u8| {
+            // 1. Beacon verified
+            rb.app.trigger_beacon();
+            // 2. DM containing `"CONFIRM"`
+            rb.app.select_peer_by_index(Some(0));
+            rb.app.send_composed_message("CONFIRM");
+            // 3. Group containing `"PRESS OK"` and `"WIPE"`
+            rb.app.select_peer_by_index(None);
+            rb.app.send_composed_message("PRESS OK");
+            rb.app.send_composed_message("WIPE");
+            // 4. Sender-key rotation (`group_rotate 0`)
+            let _ = companion_cmd(rb, sb, "group_rotate 0");
+            for _ in 0..24 {
+                rb.sh.now.set(rb.sh.now.get() + 250);
+                rb.app.poll();
+                for f in rb.take_tx() {
+                    *sa.rx_payload.borrow_mut() = f;
+                    sa.irq.set(0x0002);
+                    sa.dio1.set(true);
+                    sa.now.set(sa.now.get() + 10);
+                    a.poll();
+                }
+            }
+            // 5. BLE piconet peer connect
+            let info = PiconetInfoRecord {
+                proto_ver: KS_BLE_PROTO_VERSION,
+                node_id: [0x90 + tag_idx; 8],
+                role_flags: 0x0001,
+                gw_family_mask: 0x0001,
+                max_frame_len: 512,
+            };
+            a.set_ble_peer_connected(0, info, -55);
+            // 6. Gateway envelope delivered over BLE from B (`ble_gw` command -> B's BLE TX -> A's BLE RX)
+            let _ = companion_cmd(
+                rb,
+                sb,
+                &format!("ble_gw ext{} sender{} 1 CONFIRM", tag_idx, tag_idx),
+            );
+            let mut ble_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
+            while let Some((n, _, _)) = rb.app.pop_ble_tx_frame_routed(&mut ble_buf) {
+                sa.now.set(sa.now.get() + 10);
+                a.on_ble_rx_frame(0, &ble_buf[..n], -55);
+                a.poll();
+            }
+        };
+
+    // --- Modal 1: ActionConfirm (`CompanionLock` armed over bonded session) ---
+    assert_eq!(
+        send_enc_a(&mut app_a, &sh_a, &mut sess_a, "companion_lock"),
+        "ok confirm_on_device"
+    );
+    let before_c = snap_a.borrow().last.expect("confirm rendered");
+    assert!(matches!(before_c.modal, UiModal::ActionConfirm { .. }));
+    let hl_bc = (before_c.headline, before_c.headline_len);
+    let lm_bc = (before_c.last_msg, before_c.last_msg_len);
+    let plans_bc = snapshot_all_families(&before_c);
+    inject_all_six_events(&mut app_a, &sh_a, &mut rig_b, &mut sess_b, 1);
+    let after_c = snap_a.borrow().last.expect("confirm after");
+    assert_eq!(
+        snapshot_all_families(&after_c),
+        plans_bc,
+        "A1: ActionConfirm modal must be byte-identical across all 10 families after 6 RX/BLE events"
+    );
+    assert_eq!(
+        (after_c.headline, after_c.headline_len),
+        hl_bc,
+        "M1: receive handler must not overwrite headline during ActionConfirm"
+    );
+    assert_eq!(
+        (after_c.last_msg, after_c.last_msg_len),
+        lm_bc,
+        "M1: receive handler must not overwrite last_msg during ActionConfirm"
+    );
+    assert_no_attacker_text(&snapshot_all_families(&after_c));
+
+    // Reject `companion_lock` -> back to Dashboard; verify A2 `tail` / `chat_log` preserved messages!
+    let armed_c = app_a.pending_confirm_armed_on_press();
+    assert!(app_a.reject_pending_action_if_armed(armed_c));
+    let dash = snap_a.borrow().last.expect("dashboard");
+    assert_eq!(dash.modal, UiModal::Dashboard);
+    let mut seen_confirm = false;
+    let mut seen_press_ok = false;
+    let mut seen_wipe = false;
+    for entry in dash.chat_log.iter().take(dash.chat_count) {
+        let txt =
+            core::str::from_utf8(entry.text.get(..entry.text_len).unwrap_or(&[])).unwrap_or("");
+        if txt == "CONFIRM" {
+            seen_confirm = true;
+        } else if txt == "PRESS OK" {
+            seen_press_ok = true;
+        } else if txt == "WIPE" {
+            seen_wipe = true;
+        }
+    }
+    assert!(
+        seen_confirm && seen_press_ok && seen_wipe,
+        "A2: chat history / tail must preserve CONFIRM ({seen_confirm}), PRESS OK ({seen_press_ok}), WIPE ({seen_wipe})"
+    );
+
+    // --- Modal 2: PairingSasKey (advance past 30 s reject cooldown, arm `bond_add`, connect slot1) ---
+    sh_a.now.set(sh_a.now.get() + 31_000);
+    app_a.poll();
+    let slot1_pub = kestrel_core::crypto::x25519_public(&[0x55u8; 32]).unwrap();
+    assert_eq!(
+        send_enc_a(
+            &mut app_a,
+            &sh_a,
+            &mut sess_a,
+            &format!("bond_add {} guest", hex(&slot1_pub))
+        ),
+        "ok confirm_on_device"
+    );
+    let bseq = app_a.pending_confirm_armed_on_press();
+    assert!(app_a.confirm_pending_action_if_armed(bseq));
+
+    // --- Modal 3: PairingSasKey (slot1 connects -> SAS pending) ---
+    let _slot1_sess = do_xx_a(&mut app_a, &sh_a, 0x55);
+    let before_p = snap_a.borrow().last.expect("pairing rendered");
+    assert!(matches!(before_p.modal, UiModal::PairingSasKey { .. }));
+    let hl_bp = (before_p.headline, before_p.headline_len);
+    let lm_bp = (before_p.last_msg, before_p.last_msg_len);
+    let plans_bp = snapshot_all_families(&before_p);
+    inject_all_six_events(&mut app_a, &sh_a, &mut rig_b, &mut sess_b, 2);
+    let after_p = snap_a.borrow().last.expect("pairing after");
+    assert_eq!(
+        snapshot_all_families(&after_p),
+        plans_bp,
+        "A1: PairingSasKey modal must be byte-identical across all 10 families"
+    );
+    assert_eq!((after_p.headline, after_p.headline_len), hl_bp);
+    assert_eq!((after_p.last_msg, after_p.last_msg_len), lm_bp);
+    assert_no_attacker_text(&snapshot_all_families(&after_p));
+    assert!(app_a.reject_companion_pairing());
+
+    // --- Modal 4: EnrollOpen on fresh unbonded radio ---
+    assert!(app_a.trigger_factory_reset_recovery());
+    assert!(app_a.open_enroll_window());
+    let before_e = snap_a.borrow().last.expect("enroll rendered");
+    assert!(matches!(before_e.modal, UiModal::EnrollOpen { .. }));
+    let hl_be = (before_e.headline, before_e.headline_len);
+    let lm_be = (before_e.last_msg, before_e.last_msg_len);
+    let plans_be = snapshot_all_families(&before_e);
+    inject_all_six_events(&mut app_a, &sh_a, &mut rig_b, &mut sess_b, 3);
+    let after_e = snap_a.borrow().last.expect("enroll after");
+    assert_eq!(
+        snapshot_all_families(&after_e),
+        plans_be,
+        "A1: EnrollOpen modal must be byte-identical across all 10 families"
+    );
+    assert_eq!((after_e.headline, after_e.headline_len), hl_be);
+    assert_eq!((after_e.last_msg, after_e.last_msg_len), lm_be);
+    assert_no_attacker_text(&snapshot_all_families(&after_e));
+}
+
+/// A1 rev 3 (`B4-F1`, kills `M10`): `tentative_pin` comes purely from state, clears immediately
+/// on `@KS PIN_OK` AND on 10 s rollback, and no rendered field contains `"Awaiting CLI pin"`.
+#[test]
+fn ui_modal_a1_b4f1_tentative_pin_clears_on_pin_ok_and_rollback_kills_m10() {
+    use kestrel_bench_app::ui_modal::UiModal;
+
+    #[derive(Clone, Default)]
+    struct PinSnap {
+        last: Option<DisplayState>,
+        visible_pair_sas: Option<u32>,
+    }
+    struct PinDisplay(Rc<RefCell<PinSnap>>);
+    impl DisplaySink for PinDisplay {
+        fn render(&mut self, s: &DisplayState) -> bool {
+            let mut st = self.0.borrow_mut();
+            st.last = Some(*s);
+            st.visible_pair_sas = match s.modal {
+                UiModal::PairingSasKey { sas, .. } => Some(sas),
+                _ => None,
+            };
+            true
+        }
+        fn visible_pair_sas(&mut self) -> Option<Option<u32>> {
+            Some(self.0.borrow().visible_pair_sas)
+        }
+        fn visible_confirm_seq(&mut self) -> Option<Option<u32>> {
+            Some(self.0.borrow().last.and_then(|st| st.modal.confirm_seq()))
+        }
+    }
+
+    let make_app = |store: Rc<RefCell<StoreState>>| {
+        let sh = Rc::new(Shared::default());
+        sh.radio_present.set(true);
+        let snap = Rc::new(RefCell::new(PinSnap::default()));
+        let mut app = BenchApp::init_persistent(
+            "t-dongle-s3",
+            NodeRole::Client,
+            Bus(sh.clone()),
+            Sx126xHardwareConfig::default(),
+            Console(sh.clone()),
+            Rng::good([0x51u8; 32]),
+            Clock(sh.clone()),
+            Led,
+            PinDisplay(snap.clone()),
+            Store(store),
+        );
+        app.finish_persistent_boot();
+        (app, sh, snap)
+    };
+
+    let do_xx_to_sas = |app: &mut BenchApp<Bus, Console, Rng, Clock, Led, PinDisplay, Store>,
+                        sh: &Rc<Shared>,
+                        seed: u8| {
+        let mut chs = kestrel_core::companion::CompanionHandshakeV2::new_initiator(
+            [seed; 32],
+            [seed.wrapping_add(1); 32],
+            [seed.wrapping_add(2); 16],
+        )
+        .expect("init");
+        let mut m1 = [0u8; kestrel_core::companion::COMPANION_V2_MSG1_LEN];
+        let n1 = chs.write_msg1(&mut m1).expect("m1");
+        sh.out.borrow_mut().clear();
+        sh.input
+            .borrow_mut()
+            .extend(format!("@KS XX1V2 {}\n", hex(&m1[..n1])).bytes());
+        sh.now.set(sh.now.get() + 10);
+        app.poll();
+        let xx2_hex = sh
+            .out
+            .borrow()
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("@KS XX2V2 "))
+            .expect("XX2V2")
+            .to_string();
+        chs.read_msg2(&unhex(&xx2_hex)).expect("read_msg2");
+        let mut m3 = [0u8; kestrel_core::companion::COMPANION_V2_MSG3_LEN];
+        let (n3, pending) = chs.write_msg3(&mut m3).expect("m3");
+        sh.out.borrow_mut().clear();
+        sh.input
+            .borrow_mut()
+            .extend(format!("@KS XX3V2 {}\n", hex(&m3[..n3])).bytes());
+        sh.now.set(sh.now.get() + 10);
+        app.poll();
+        let sas_line = sh
+            .out
+            .borrow()
+            .lines()
+            .find(|l| l.trim().starts_with("@KS SASV2 "))
+            .expect("SASV2")
+            .to_string();
+        let mut nonce_r = [0u8; 16];
+        nonce_r.copy_from_slice(&unhex(sas_line.split_whitespace().last().unwrap()));
+        pending.verify_reveal(nonce_r).expect("reveal")
+    };
+
+    // Case 1: Rollback path — approve SAS (`tentative_pin = true`), then advance >10 s without PINNED.
+    let store1 = Rc::new(RefCell::new(StoreState::default()));
+    let (mut app, sh, snap) = make_app(store1.clone());
+    assert!(app.open_enroll_window());
+    let _ = do_xx_to_sas(&mut app, &sh, 0x61);
+    let armed = app.pairing_sas_armed_on_press();
+    assert!(app.confirm_companion_pairing_if_armed(armed, false));
+    let pinning = snap.borrow().last.expect("pinning state");
+    assert!(
+        pinning.tentative_pin,
+        "tentative_pin must be true after SAS confirm"
+    );
+    let lm_pin = core::str::from_utf8(&pinning.last_msg[..pinning.last_msg_len]).unwrap_or("");
+    assert!(
+        !lm_pin.contains("Awaiting CLI pin"),
+        "B4-F1: never store 'Awaiting CLI pin' in last_msg"
+    );
+
+    sh.now.set(sh.now.get() + 11_000);
+    app.poll();
+    let rolled = snap.borrow().last.expect("rolled back");
+    assert!(
+        !rolled.tentative_pin,
+        "tentative_pin must clear on rollback"
+    );
+    let hl_rb = core::str::from_utf8(&rolled.headline[..rolled.headline_len]).unwrap_or("");
+    let lm_rb = core::str::from_utf8(&rolled.last_msg[..rolled.last_msg_len]).unwrap_or("");
+    assert_eq!(hl_rb, "PAIR NOT COMPLETED");
+    assert!(!lm_rb.contains("Awaiting CLI pin"));
+
+    // Case 2: Bond-add slot commit (`@KS PIN_OK slot=1`) — exact B3/B4 path!
+    assert!(app.open_enroll_window());
+    let mut owner_sess = do_xx_to_sas(&mut app, &sh, 0x64);
+    let armed0 = app.pairing_sas_armed_on_press();
+    assert!(app.confirm_companion_pairing_if_armed(armed0, false));
+    sh.input.borrow_mut().extend(b"@KS PINNED enroll\n");
+    sh.now.set(sh.now.get() + 10);
+    app.poll();
+    let mut ct = [0u8; 512];
+    let n = owner_sess
+        .encrypt_message(b"enroll_commit 00", &mut ct)
+        .unwrap();
+    sh.input
+        .borrow_mut()
+        .extend(format!("@KS MSG {}\n", hex(&ct[..n])).bytes());
+    sh.now.set(sh.now.get() + 10);
+    app.poll();
+    let cseq = app.pending_confirm_armed_on_press();
+    assert!(app.confirm_pending_action_if_armed(cseq));
+
+    // Now add slot 1 via `bond_add` + plain `@KS PINNED` -> `@KS PIN_OK slot=1`.
+    let slot1_pub = kestrel_core::crypto::x25519_public(&[0x71u8; 32]).unwrap();
+    let cmd_ba = format!("bond_add {} slot1", hex(&slot1_pub));
+    let n_ba = owner_sess
+        .encrypt_message(cmd_ba.as_bytes(), &mut ct)
+        .unwrap();
+    sh.input
+        .borrow_mut()
+        .extend(format!("@KS MSG {}\n", hex(&ct[..n_ba])).bytes());
+    sh.now.set(sh.now.get() + 10);
+    app.poll();
+    let bseq = app.pending_confirm_armed_on_press();
+    assert!(app.confirm_pending_action_if_armed(bseq));
+
+    let _slot1_sess = do_xx_to_sas(&mut app, &sh, 0x71);
+    let armed1 = app.pairing_sas_armed_on_press();
+    assert!(app.confirm_companion_pairing_if_armed(armed1, false));
+    assert!(snap.borrow().last.expect("tentative").tentative_pin);
+
+    sh.out.borrow_mut().clear();
+    sh.input.borrow_mut().extend(b"@KS PINNED\n");
+    sh.now.set(sh.now.get() + 10);
+    app.poll();
+    assert!(sh.out.borrow().contains("@KS PIN_OK slot=1"));
+
+    let committed = snap.borrow().last.expect("committed");
+    assert!(
+        !committed.tentative_pin,
+        "M10: tentative_pin must clear immediately upon @KS PIN_OK"
+    );
+    let hl_ok = core::str::from_utf8(&committed.headline[..committed.headline_len]).unwrap_or("");
+    let lm_ok = core::str::from_utf8(&committed.last_msg[..committed.last_msg_len]).unwrap_or("");
+    assert_eq!(hl_ok, "COMPANION BONDED");
+    assert!(
+        !hl_ok.contains("Awaiting CLI pin") && !lm_ok.contains("Awaiting CLI pin"),
+        "M10: stale 'Awaiting CLI pin' must never appear after PIN_OK (hl={hl_ok:?}, lm={lm_ok:?})"
+    );
+}
+
+/// A7 + M5 + M9 (end-to-end `BenchApp`): non-SAS confirm arms ONLY after the display reports
+/// the exact matching `confirm_seq` as drawn on-glass.
+#[test]
+fn ui_modal_a7_end_to_end_drawn_sequence_confirm_gate_kills_m5_m9() {
+    struct ManualGateDisplay {
+        reported_seq: Rc<Cell<Option<u32>>>,
+    }
+    impl DisplaySink for ManualGateDisplay {
+        fn render(&mut self, _s: &DisplayState) -> bool {
+            true
+        }
+        fn visible_pair_sas(&mut self) -> Option<Option<u32>> {
+            None
+        }
+        fn visible_confirm_seq(&mut self) -> Option<Option<u32>> {
+            Some(self.reported_seq.get())
+        }
+    }
+
+    let sh = Rc::new(Shared::default());
+    sh.radio_present.set(true);
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let reported_seq = Rc::new(Cell::new(None));
+    let mut app = BenchApp::init_persistent(
+        "t-echo",
+        NodeRole::Client,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Console(sh.clone()),
+        Rng::good([0x81u8; 32]),
+        Clock(sh.clone()),
+        Led,
+        ManualGateDisplay {
+            reported_seq: reported_seq.clone(),
+        },
+        Store(store),
+    );
+    app.finish_persistent_boot();
+
+    // Enroll + arm `companion_lock` (seq 1 for enroll_commit, then seq 2 for companion_lock).
+    assert!(app.open_enroll_window());
+    let mut chs = kestrel_core::companion::CompanionHandshakeV2::new_initiator(
+        [0x82; 32], [0x83; 32], [0x84; 16],
+    )
+    .expect("init");
+    let mut m1 = [0u8; 32];
+    let n1 = chs.write_msg1(&mut m1).unwrap();
+    sh.out.borrow_mut().clear();
+    sh.input
+        .borrow_mut()
+        .extend(format!("@KS XX1V2 {}\n", hex(&m1[..n1])).bytes());
+    sh.now.set(10);
+    app.poll();
+    let xx2_hex = sh
+        .out
+        .borrow()
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("@KS XX2V2 "))
+        .unwrap()
+        .to_string();
+    chs.read_msg2(&unhex(&xx2_hex)).unwrap();
+    let mut m3 = [0u8; 80];
+    let (n3, pending) = chs.write_msg3(&mut m3).unwrap();
+    sh.out.borrow_mut().clear();
+    sh.input
+        .borrow_mut()
+        .extend(format!("@KS XX3V2 {}\n", hex(&m3[..n3])).bytes());
+    sh.now.set(20);
+    app.poll();
+    let sas_line = sh
+        .out
+        .borrow()
+        .lines()
+        .find(|l| l.trim().starts_with("@KS SASV2 "))
+        .unwrap()
+        .to_string();
+    let mut nonce_r = [0u8; 16];
+    nonce_r.copy_from_slice(&unhex(sas_line.split_whitespace().last().unwrap()));
+    let mut sess = pending.verify_reveal(nonce_r).unwrap();
+    assert!(app.confirm_companion_pairing(false));
+    sh.input.borrow_mut().extend(b"@KS PINNED enroll\n");
+    sh.now.set(30);
+    app.poll();
+
+    let mut ct = [0u8; 512];
+    let n = sess.encrypt_message(b"enroll_commit 00", &mut ct).unwrap();
+    sh.input
+        .borrow_mut()
+        .extend(format!("@KS MSG {}\n", hex(&ct[..n])).bytes());
+    sh.now.set(40);
+    app.poll();
+
+    let live_seq = app
+        .active_ui_modal()
+        .confirm_seq()
+        .expect("ActionConfirm must carry non-zero seq");
+
+    // 1. Display has NOT finished painting (`Some(None)`) -> press MUST NOT arm or confirm (`M5`).
+    reported_seq.set(None);
+    assert_eq!(app.pending_confirm_armed_on_press(), None);
+    assert!(!app.confirm_pending_action_if_armed(Some(live_seq)));
+
+    // 2. Display reports stale previous sequence -> press MUST NOT arm or confirm (`M5`).
+    reported_seq.set(Some(live_seq.wrapping_add(7)));
+    assert_eq!(app.pending_confirm_armed_on_press(), None);
+    assert!(!app.confirm_pending_action_if_armed(Some(live_seq)));
+
+    // 3. Display finishes painting exact `live_seq` -> press arms and confirms cleanly!
+    reported_seq.set(Some(live_seq));
+    let armed = app.pending_confirm_armed_on_press();
+    assert_eq!(armed, Some(live_seq));
+    assert!(app.confirm_pending_action_if_armed(armed));
+}
+
+/// A8 + M7 (end-to-end `BenchApp`): E-paper `ENROLL_WINDOW` milestone buckets transition at
+/// exact `60_000 ms`, `30_000 ms`, and `0 ms` remaining, triggering a display refresh on close so
+/// no stale `"ENROLL OPEN"` frame remains behind.
+#[test]
+fn ui_modal_a8_end_to_end_epaper_bucket_transitions_and_close_refresh_kills_m7() {
+    use kestrel_bench_app::ui_modal::{EnrollTimeBucket, UiModal};
+
+    struct BucketRecorder {
+        frames: Rc<RefCell<Vec<UiModal>>>,
+    }
+    impl DisplaySink for BucketRecorder {
+        fn render(&mut self, s: &DisplayState) -> bool {
+            self.frames.borrow_mut().push(s.modal);
+            true
+        }
+    }
+
+    let sh = Rc::new(Shared::default());
+    sh.radio_present.set(true);
+    sh.now.set(1_000);
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let frames = Rc::new(RefCell::new(Vec::new()));
+    let mut app = BenchApp::init_persistent(
+        "t-echo",
+        NodeRole::Client,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Console(sh.clone()),
+        Rng::good([0x91u8; 32]),
+        Clock(sh.clone()),
+        Led,
+        BucketRecorder {
+            frames: frames.clone(),
+        },
+        Store(store),
+    );
+    app.finish_persistent_boot();
+    frames.borrow_mut().clear();
+
+    // Open 120 s ENROLL_WINDOW at t = 1_000 ms -> closes at t = 121_000 ms.
+    assert!(app.open_enroll_window());
+    assert!(matches!(
+        frames.borrow().last(),
+        Some(UiModal::EnrollOpen {
+            bucket: EnrollTimeBucket::Under2m,
+            ..
+        })
+    ));
+
+    // At 60_001 ms remaining (`t = 60_999`): still `<2m`.
+    sh.now.set(60_999);
+    app.poll();
+    assert!(matches!(
+        app.active_ui_modal(),
+        UiModal::EnrollOpen {
+            bucket: EnrollTimeBucket::Under2m,
+            ..
+        }
+    ));
+
+    // At exact 60_000 ms remaining (`t = 61_000`): transitions to `<1m` and flushes!
+    frames.borrow_mut().clear();
+    sh.now.set(61_000);
+    app.poll();
+    assert!(matches!(
+        frames.borrow().last(),
+        Some(UiModal::EnrollOpen {
+            bucket: EnrollTimeBucket::Under1m,
+            ..
+        })
+    ));
+
+    // At 30_001 ms remaining (`t = 90_999`): still `<1m`.
+    sh.now.set(90_999);
+    app.poll();
+    assert!(matches!(
+        app.active_ui_modal(),
+        UiModal::EnrollOpen {
+            bucket: EnrollTimeBucket::Under1m,
+            ..
+        }
+    ));
+
+    // At exact 30_000 ms remaining (`t = 91_000`): transitions to `<30s` and flushes!
+    frames.borrow_mut().clear();
+    sh.now.set(91_000);
+    app.poll();
+    assert!(matches!(
+        frames.borrow().last(),
+        Some(UiModal::EnrollOpen {
+            bucket: EnrollTimeBucket::Under30s,
+            ..
+        })
+    ));
+
+    // At exact expiry (`t = 121_000`, `0 ms` remaining): MUST refresh to `Dashboard` immediately
+    // so no stale `"ENROLL OPEN"` frame is left on e-paper (`A8` / `H4`)!
+    frames.borrow_mut().clear();
+    sh.now.set(121_000);
+    app.poll();
+    assert_eq!(
+        frames.borrow().last().copied(),
+        Some(UiModal::Dashboard),
+        "A8: e-paper must flush back to Dashboard immediately upon ENROLL_WINDOW close"
+    );
+}

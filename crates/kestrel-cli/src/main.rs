@@ -212,6 +212,23 @@ fn configure_serial_port(port: &str) -> Result<(), String> {
 }
 
 /// Read lines until one begins with `@KS `, ignoring interleaved node RF log lines.
+fn format_radio_key_grouped(pub_key: &[u8]) -> String {
+    let mut fp8 = [0u8; 8];
+    if let Some(src) = pub_key.get(..8) {
+        fp8.copy_from_slice(src);
+    }
+    let grouped = kestrel_core::companion::format_key_bytes_4x4x4x4(&fp8);
+    String::from_utf8_lossy(&grouped).into_owned()
+}
+
+fn normalize_expect_radio_hex(raw: &str) -> String {
+    raw.trim()
+        .bytes()
+        .filter(|&b| b != b'-' && b != b' ')
+        .map(|b| (b as char).to_ascii_lowercase())
+        .collect()
+}
+
 fn read_ks_line<R: BufRead>(reader: &mut R) -> Result<String, String> {
     let mut line = String::new();
     for _ in 0..64 {
@@ -357,10 +374,10 @@ fn establish_noise_xx<R: BufRead, W: Write>(
     let remote_pub = *sess.remote_static_pub();
     let remote_hex = encode_hex(&remote_pub);
     if let Some(prefix) = expect_radio_prefix {
-        let norm = prefix.trim().to_ascii_lowercase();
+        let norm = normalize_expect_radio_hex(prefix);
         if norm.len() < 16 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(
-                "--expect-radio must be at least 16 hex chars (8 bytes) read from the radio screen (KEY <16-hex>)"
+                "--expect-radio must be at least 16 hex chars (8 bytes) read from the radio screen (KEY XXXX-XXXX-XXXX-XXXX)"
                     .to_string(),
             );
         }
@@ -1167,10 +1184,11 @@ fn await_physical_pairing<R: BufRead>(
     sess: &mut CompanionSession,
 ) -> Result<(), String> {
     const PAIRING_WAIT_SECS: u64 = 100;
-    let key16 = encode_hex(sess.remote_static_pub().get(..8).unwrap_or(&[]));
+    let key16 = format_radio_key_grouped(sess.remote_static_pub());
+    let sas_bytes = kestrel_core::companion::format_sas_3x3(sess.sas_code());
+    let sas_str = String::from_utf8_lossy(&sas_bytes);
     println!(
-        "[kestrel-cli] Verify BOTH 6-digit SAS {:06} AND KEY {key16} match the device screen, then confirm physically on the radio (device window: 90 s)...",
-        sess.sas_code()
+        "[kestrel-cli] Verify BOTH 6-digit SAS {sas_str} AND KEY {key16} match the device screen, then confirm physically on the radio (device window: 90 s)...",
     );
     let _ = io::stdout().flush();
     let deadline = Instant::now() + Duration::from_secs(PAIRING_WAIT_SECS);
@@ -1191,8 +1209,7 @@ fn await_physical_pairing<R: BufRead>(
                 if rem > 0 && bucket < last_announced_bucket {
                     last_announced_bucket = bucket;
                     println!(
-                        "[kestrel-cli] Waiting for physical SAS {:06} / KEY {key16} confirmation (~{rem} s remaining)...",
-                        sess.sas_code()
+                        "[kestrel-cli] Waiting for physical SAS {sas_str} / KEY {key16} confirmation (~{rem} s remaining)...",
                     );
                     let _ = io::stdout().flush();
                 }
@@ -1536,7 +1553,7 @@ fn run() -> Result<(), String> {
         "[kestrel-cli] Noise_XX v2 session UP | sas={:06} | bonded={} | KEY {}",
         sess.sas_code(),
         was_bonded,
-        encode_hex(sess.remote_static_pub().get(..8).unwrap_or(&[]))
+        format_radio_key_grouped(sess.remote_static_pub())
     );
 
     if subcmd == "enroll" {

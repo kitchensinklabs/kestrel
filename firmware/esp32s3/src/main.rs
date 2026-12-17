@@ -2848,34 +2848,32 @@ async fn kestrel_main(hw: BoardPeripherals) {
                             }
                         }
                         if msg_pulse.is_none() {
-                            let phase = (up_ms - 1_200) % 3_600;
-                            let tri = if phase < 1_800 { phase } else { 3_600 - phase };
-                            let eased = (tri * tri) / (1_800 * 1_800 / 255);
-                            let (r, g, b, bri) = if app.is_fault_mode() {
-                                ((14 + (eased * 170) / 255) as u8, 0, 0, 4)
-                            } else if app.has_pending_companion_pairing() {
-                                (
-                                    (20 + (eased * 180) / 255) as u8,
-                                    (10 + (eased * 95) / 255) as u8,
-                                    0,
-                                    4,
-                                )
-                            } else if display::st7735::BLE_LINKED.load(Ordering::Relaxed) {
-                                (
-                                    0,
-                                    (10 + (eased * 95) / 255) as u8,
-                                    (4 + (eased * 34) / 255) as u8,
-                                    3,
-                                )
+                            if let Some((mr, mg, mb)) =
+                                app.modal_led_pattern().sample_rgb(u64::from(up_ms))
+                            {
+                                apa_led.set_rgb(mr, mg, mb, 6);
                             } else {
-                                (
-                                    0,
-                                    (6 + (eased * 58) / 255) as u8,
-                                    (14 + (eased * 115) / 255) as u8,
-                                    3,
-                                )
-                            };
-                            apa_led.set_rgb(r, g, b, bri);
+                                let phase = (up_ms - 1_200) % 3_600;
+                                let tri = if phase < 1_800 { phase } else { 3_600 - phase };
+                                let eased = (tri * tri) / (1_800 * 1_800 / 255);
+                                let (r, g, b, bri) =
+                                    if display::st7735::BLE_LINKED.load(Ordering::Relaxed) {
+                                        (
+                                            0,
+                                            (10 + (eased * 95) / 255) as u8,
+                                            (4 + (eased * 34) / 255) as u8,
+                                            3,
+                                        )
+                                    } else {
+                                        (
+                                            0,
+                                            (6 + (eased * 58) / 255) as u8,
+                                            (14 + (eased * 115) / 255) as u8,
+                                            3,
+                                        )
+                                    };
+                                apa_led.set_rgb(r, g, b, bri);
+                            }
                         }
                     }
                 }

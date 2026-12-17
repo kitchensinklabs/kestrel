@@ -176,27 +176,67 @@ impl ConfirmModalKind {
         Self::CompanionLock,
         Self::EnrollLockStandalone,
     ];
+}
 
-    /// Single-source-of-truth base modal title for each confirm kind (`<= 18` ASCII chars so every
-    /// title fits on a single `128×64` OLED row without wrapping, `A4`, `A6`).
-    ///
-    /// For parameterized titles, both firmware and `kestrel-cli` use
-    /// [`format_recovery_set_title`] (`"SET RECOVERY #<N>"`) and
-    /// [`format_bond_revoke_title`] (`"REVOKE SLOT <id>?"`).
+/// Formatted ASCII confirmation modal title (`<= CONFIRM_TITLE_MAX_LEN` bytes, `A4`, `A6`, `M11`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfirmTitle {
+    buf: [u8; CONFIRM_TITLE_MAX_LEN],
+    len: u8,
+}
+
+impl ConfirmTitle {
+    /// Rendered title string (`<= 21` ASCII bytes).
     #[must_use]
-    pub const fn title(self) -> &'static str {
-        match self {
-            Self::EnrollCommit => "ENROLL COMMIT 3/3",
-            Self::EnrollWipe | Self::BondedWipe => "CONFIRM FULL WIPE?",
-            Self::RecoverySet => "SET RECOVERY KEY?",
-            Self::RecoveryClear => "CLEAR RECOVERY?",
-            Self::RecoverUnpair => "RECOVER UNPAIR?",
-            Self::BondAdd => "ADD BONDED SLOT?",
-            Self::BondRevoke => "REVOKE BOND SLOT?",
-            Self::SessionAdd => "ALLOW TEMP SESS?",
-            Self::CompanionLock => "LOCK COMPANION?",
-            Self::EnrollLockStandalone => "LOCK STANDALONE?",
+    pub fn as_str(&self) -> &str {
+        let slice = self.buf.get(..usize::from(self.len)).unwrap_or(&[]);
+        core::str::from_utf8(slice).unwrap_or("")
+    }
+
+    /// Fixed-size ASCII backing buffer and valid byte length.
+    #[must_use]
+    pub const fn raw(&self) -> ([u8; CONFIRM_TITLE_MAX_LEN], usize) {
+        (self.buf, self.len as usize)
+    }
+}
+
+/// Single-source-of-truth confirmation modal title for all 11 [`ConfirmModalKind`] actions (`A4`,
+/// `A6`, `M6`, `M11`).
+///
+/// This is the ONLY public title formatter in `kestrel-core` so firmware modals and `kestrel-cli`
+/// prompts cannot drift (including parameterized titles `"SET RECOVERY #<epoch>"` and
+/// `"REVOKE SLOT <slot_id>?"`). Pass `arg = 0` for non-parameterized kinds, `epoch` for
+/// [`ConfirmModalKind::RecoverySet`], and `u16::from(slot_id)` for [`ConfirmModalKind::BondRevoke`].
+#[must_use]
+pub fn confirm_title(kind: ConfirmModalKind, arg: u16) -> ConfirmTitle {
+    let mut buf = [b' '; CONFIRM_TITLE_MAX_LEN];
+    let mut len = 0usize;
+    match kind {
+        ConfirmModalKind::EnrollCommit => push_ascii_21(&mut buf, &mut len, b"ENROLL COMMIT 3/3"),
+        ConfirmModalKind::EnrollWipe | ConfirmModalKind::BondedWipe => {
+            push_ascii_21(&mut buf, &mut len, b"CONFIRM FULL WIPE?");
         }
+        ConfirmModalKind::RecoverySet => {
+            push_ascii_21(&mut buf, &mut len, b"SET RECOVERY #");
+            push_u16_21(&mut buf, &mut len, arg);
+        }
+        ConfirmModalKind::RecoveryClear => push_ascii_21(&mut buf, &mut len, b"CLEAR RECOVERY?"),
+        ConfirmModalKind::RecoverUnpair => push_ascii_21(&mut buf, &mut len, b"RECOVER UNPAIR?"),
+        ConfirmModalKind::BondAdd => push_ascii_21(&mut buf, &mut len, b"ADD BONDED SLOT?"),
+        ConfirmModalKind::BondRevoke => {
+            push_ascii_21(&mut buf, &mut len, b"REVOKE SLOT ");
+            push_u16_21(&mut buf, &mut len, arg);
+            push_ascii_21(&mut buf, &mut len, b"?");
+        }
+        ConfirmModalKind::SessionAdd => push_ascii_21(&mut buf, &mut len, b"ALLOW TEMP SESS?"),
+        ConfirmModalKind::CompanionLock => push_ascii_21(&mut buf, &mut len, b"LOCK COMPANION?"),
+        ConfirmModalKind::EnrollLockStandalone => {
+            push_ascii_21(&mut buf, &mut len, b"LOCK STANDALONE?");
+        }
+    }
+    ConfirmTitle {
+        buf,
+        len: len as u8,
     }
 }
 
@@ -235,27 +275,6 @@ fn push_u16_21(buf: &mut [u8; CONFIRM_TITLE_MAX_LEN], len: &mut usize, mut val: 
             push_ascii_21(buf, len, &[d]);
         }
     }
-}
-
-/// Format the shared parameterized title `"SET RECOVERY #<epoch>"` (`A4`, `A6`).
-#[must_use]
-pub fn format_recovery_set_title(epoch: u16) -> ([u8; CONFIRM_TITLE_MAX_LEN], usize) {
-    let mut buf = [b' '; CONFIRM_TITLE_MAX_LEN];
-    let mut len = 0usize;
-    push_ascii_21(&mut buf, &mut len, b"SET RECOVERY #");
-    push_u16_21(&mut buf, &mut len, epoch);
-    (buf, len)
-}
-
-/// Format the shared parameterized title `"REVOKE SLOT <slot_id>?"` (`A4`, `A6`).
-#[must_use]
-pub fn format_bond_revoke_title(slot_id: u8) -> ([u8; CONFIRM_TITLE_MAX_LEN], usize) {
-    let mut buf = [b' '; CONFIRM_TITLE_MAX_LEN];
-    let mut len = 0usize;
-    push_ascii_21(&mut buf, &mut len, b"REVOKE SLOT ");
-    push_u16_21(&mut buf, &mut len, u16::from(slot_id));
-    push_ascii_21(&mut buf, &mut len, b"?");
-    (buf, len)
 }
 
 /// Compute the session-bound responder SAS commitment (`RFC-0005 §2.2`, `G3`):
@@ -1085,16 +1104,23 @@ mod format_tests {
         assert_eq!(format_key_bytes_4x4x4x4(&raw8), expected);
         assert_eq!(format_sas_3x3(0), *b"000 000");
         assert_eq!(format_sas_3x3(2_594), *b"002 594");
+        assert_eq!(format_sas_3x3(123_456), *b"123 456");
+        assert_eq!(format_sas_3x3(987_654), *b"987 654");
         assert_eq!(format_sas_3x3(999_999), *b"999 999");
         assert_eq!(format_sas_3x3(1_002_594), *b"002 594");
 
-        let (rec_buf, rec_len) = format_recovery_set_title(2);
-        assert_eq!(rec_buf.get(..rec_len), Some(&b"SET RECOVERY #2"[..]));
-        let (slot_buf, slot_len) = format_bond_revoke_title(1);
-        assert_eq!(slot_buf.get(..slot_len), Some(&b"REVOKE SLOT 1?"[..]));
+        assert_eq!(
+            confirm_title(ConfirmModalKind::RecoverySet, 2).as_str(),
+            "SET RECOVERY #2"
+        );
+        assert_eq!(
+            confirm_title(ConfirmModalKind::BondRevoke, 1).as_str(),
+            "REVOKE SLOT 1?"
+        );
         for kind in ConfirmModalKind::ALL {
-            assert_ne!(kind.title(), "");
-            assert!(kind.title().len() <= CONFIRM_TITLE_MAX_LEN);
+            let t = confirm_title(kind, 1);
+            assert_ne!(t.as_str(), "");
+            assert!(t.as_str().len() <= CONFIRM_TITLE_MAX_LEN);
         }
     }
 }

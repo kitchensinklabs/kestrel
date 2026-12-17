@@ -155,7 +155,9 @@ pub struct Ssd1681Epaper<'d> {
     last_refresh: Option<Instant>,
     last_hash: u32,
     last_sig_hash: u32,
+    last_modal_fp: u32,
     last_pair_sas: Option<u32>,
+    last_confirm_seq: Option<u32>,
     last_page_theme: u8,
     spi_errors: u32,
     last_refresh_ms: u32,
@@ -184,7 +186,9 @@ impl<'d> Ssd1681Epaper<'d> {
             last_refresh: None,
             last_hash: 0,
             last_sig_hash: 0,
+            last_modal_fp: 0,
             last_pair_sas: None,
+            last_confirm_seq: None,
             last_page_theme: 0xFF,
             spi_errors: 0,
             last_refresh_ms: 0,
@@ -449,6 +453,9 @@ impl DisplaySink for Ssd1681Epaper<'_> {
             return SplashOutcome::Busy;
         }
         self.load_brand_splash_fb();
+        self.last_pair_sas = None;
+        self.last_confirm_seq = None;
+        self.last_modal_fp = 0;
         if self.flush_panel() {
             SplashOutcome::Shown
         } else {
@@ -468,17 +475,24 @@ impl DisplaySink for Ssd1681Epaper<'_> {
                 0x00
             };
         let sig_hash = kestrel_bench_app::epaper_significant_hash(s);
+        let modal_fp = s.modal.epaper_hash_fingerprint();
         let user_switched = page_theme != self.last_page_theme;
 
         // Avoid rasterizing the framebuffer when nothing significant changed (bare TX/RX/RLY
         // counter increments catch up at the next real event) or while BUSY / in cooldown.
-        if self.last_refresh.is_some() && sig_hash == self.last_sig_hash && !user_switched {
+        if self.last_refresh.is_some()
+            && sig_hash == self.last_sig_hash
+            && modal_fp == self.last_modal_fp
+            && !user_switched
+        {
             return true;
         }
-        let pairing_changed = s.pending_pairing && s.pair_sas != self.last_pair_sas;
+        let modal_changed = modal_fp != self.last_modal_fp;
+        let pairing_changed = (s.pending_pairing && s.pair_sas != self.last_pair_sas)
+            || (!s.pending_pairing && self.last_pair_sas.is_some());
         let should_flush = match self.last_refresh {
             None => true,
-            Some(_) if user_switched || pairing_changed => true,
+            Some(_) if user_switched || modal_changed || pairing_changed => true,
             Some(prev) => prev.elapsed() >= Duration::from_millis(15_000),
         };
         if !should_flush || self.busy.is_high() {
@@ -490,6 +504,112 @@ impl DisplaySink for Ssd1681Epaper<'_> {
         let fg_w = !bg_w;
 
         self.clear_fb(bg_w);
+
+        // Full-screen pure-state focus modal (`D-1`, `A1`–`A8`) with lower-side button pointer.
+        let family = if cfg!(feature = "techo-lite") {
+            kestrel_bench_app::ui_modal::DisplayFamily::EpaperTEchoLite192x176
+        } else {
+            kestrel_bench_app::ui_modal::DisplayFamily::EpaperTEcho200x200
+        };
+        if let Some(plan) =
+            kestrel_bench_app::ui_modal::ModalRenderPlan::for_family(&s.modal, family)
+        {
+            let geom = family.geometry();
+            // Outer border (double border on Danger).
+            self.fill_rect(0, 0, WIDTH, 2, fg_w);
+            self.fill_rect(0, HEIGHT - 2, WIDTH, 2, fg_w);
+            self.fill_rect(0, 0, 2, HEIGHT, fg_w);
+            self.fill_rect(WIDTH - 2, 0, 2, HEIGHT, fg_w);
+            if plan.severity == kestrel_bench_app::ui_modal::ModalSeverity::Danger {
+                self.fill_rect(4, 28, WIDTH - 8, 2, fg_w);
+                self.fill_rect(4, HEIGHT - 28, WIDTH - 8, 2, fg_w);
+                self.fill_rect(4, 28, 2, HEIGHT - 56, fg_w);
+                self.fill_rect(WIDTH - 6, 28, 2, HEIGHT - 56, fg_w);
+            }
+
+            // Inverted header bar (`y = 0..24`)
+            self.fill_rect(0, 0, WIDTH, 24, fg_w);
+            let hdr_x = WIDTH.saturating_sub(usize::from(plan.header.pixel_width(geom))) / 2;
+            self.draw_text(
+                hdr_x,
+                8,
+                usize::from(plan.header.scale),
+                plan.header.as_str(),
+                bg_w,
+                fg_w,
+            );
+
+            // Primary line (3x SAS `002 594` or 1x confirm key/detail)
+            let pri_w = usize::from(plan.primary.pixel_width(geom));
+            let pri_x = WIDTH.saturating_sub(pri_w) / 2;
+            let pri_y = if plan.primary.scale >= 3 { 42 } else { 52 };
+            self.draw_text(
+                pri_x,
+                pri_y,
+                usize::from(plan.primary.scale),
+                plan.primary.as_str(),
+                fg_w,
+                bg_w,
+            );
+
+            // Secondary line (`KEY:XXXX-XXXX-XXXX-XXXX` or `WINDOW <90s`)
+            if !plan.secondary.is_empty() {
+                let sec_w = usize::from(plan.secondary.pixel_width(geom));
+                let sec_x = WIDTH.saturating_sub(sec_w) / 2;
+                let sec_y = if plan.primary.scale >= 3 { 82 } else { 80 };
+                self.draw_text(
+                    sec_x,
+                    sec_y,
+                    usize::from(plan.secondary.scale),
+                    plan.secondary.as_str(),
+                    fg_w,
+                    bg_w,
+                );
+            }
+
+            // Lower-side-edge arrow pointing to the physical BOTTOM side user button (not top Reset).
+            if plan.control_pointer == kestrel_bench_app::ui_modal::ControlPointer::LowerSideEdge {
+                let py = HEIGHT.saturating_sub(48);
+                self.draw_text(10, py, 1, "BOTTOM SIDE BTN", fg_w, bg_w);
+                // Bold horizontal shaft + arrowhead pointing toward the lower side edge.
+                let ax = WIDTH.saturating_sub(42);
+                self.fill_rect(ax, py + 2, 26, 3, fg_w);
+                for step in 0..7usize {
+                    let h = 13usize.saturating_sub(step * 2);
+                    let y0 = py.saturating_sub(3) + step;
+                    self.fill_rect(ax + 26 + step, y0, 1, h, fg_w);
+                }
+            }
+
+            // Inverted bottom footer (`y = HEIGHT-22..HEIGHT`)
+            self.fill_rect(0, HEIGHT.saturating_sub(22), WIDTH, 22, fg_w);
+            let ftr_w = usize::from(plan.footer.pixel_width(geom));
+            let ftr_x = WIDTH.saturating_sub(ftr_w) / 2;
+            self.draw_text(
+                ftr_x,
+                HEIGHT.saturating_sub(15),
+                usize::from(plan.footer.scale),
+                plan.footer.as_str(),
+                bg_w,
+                fg_w,
+            );
+
+            let hash = self.fb_fnv1a();
+            if self.flush_panel() {
+                self.last_hash = hash;
+                self.last_sig_hash = sig_hash;
+                self.last_modal_fp = modal_fp;
+                self.last_pair_sas = match s.modal {
+                    kestrel_bench_app::ui_modal::UiModal::PairingSasKey { sas, .. } => Some(sas),
+                    _ => None,
+                };
+                self.last_confirm_seq = s.modal.confirm_seq();
+                self.last_page_theme = page_theme;
+                self.last_refresh = Some(Instant::now());
+                return true;
+            }
+            return false;
+        }
 
         // High-contrast inverted header banner (top 26 px) with bold scale-2 title.
         // Security: pending companion pairing SAS MUST ALWAYS take precedence over fault banners
@@ -758,7 +878,9 @@ impl DisplaySink for Ssd1681Epaper<'_> {
         if self.flush_panel() {
             self.last_hash = hash;
             self.last_sig_hash = sig_hash;
-            self.last_pair_sas = if s.pending_pairing { s.pair_sas } else { None };
+            self.last_modal_fp = modal_fp;
+            self.last_pair_sas = None;
+            self.last_confirm_seq = None;
             self.last_page_theme = page_theme;
             self.last_refresh = Some(Instant::now());
             true
@@ -773,6 +895,14 @@ impl DisplaySink for Ssd1681Epaper<'_> {
             None
         } else {
             self.last_pair_sas
+        })
+    }
+
+    fn visible_confirm_seq(&mut self) -> Option<Option<u32>> {
+        Some(if self.busy.is_high() {
+            None
+        } else {
+            self.last_confirm_seq
         })
     }
 

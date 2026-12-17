@@ -790,6 +790,16 @@ pub struct DisplayState {
     pub dev_mode: bool,
     /// Cumulative security and reliability telemetry counters (`KA-53`).
     pub security_counters: SecurityCounters,
+    /// Pure state-classified full-screen UI focus modal (`D-1`, `B1-F1`, `A1`–`A8`).
+    ///
+    /// Derived strictly from typed fault/confirm/pairing/enroll state and firmware deadlines
+    /// (never from `headline` or `last_msg`). Display drivers MUST render this modal whenever
+    /// `modal.is_modal()` is true, ignoring `headline`, `last_msg`, and `ui_page`.
+    pub modal: ui_modal::UiModal,
+    /// Transient tentative-pinning state (`B4-F1`, `A1` rev 3, `M10`): `true` strictly between
+    /// physical SAS approval (`@KS AUTH_OK`) and host `@KS PINNED` commit/rollback.
+    /// Drawn from state rather than `last_msg` so stale `"Awaiting CLI pin"` text can never linger.
+    pub tentative_pin: bool,
 }
 
 /// Uniform non-blocking boot splash hold duration across e-paper, OLED, and TFT/AMOLED displays
@@ -863,7 +873,14 @@ pub fn display_fault_key(s: &DisplayState) -> u32 {
 /// pairing/BLE/GW/RF-profile/GeoTZ change) triggers a redraw.
 #[must_use]
 pub fn epaper_significant_hash(s: &DisplayState) -> u32 {
+    // A1 / A8: while any focus modal is active, e-paper dirtiness depends ONLY on the pure
+    // modal fingerprint (which hashes modal variant, typed fields, and upper-bound milestone
+    // bucket — never `headline`, `last_msg`, `chat_count`, or RF chatter).
+    if s.modal.is_modal() {
+        return s.modal.epaper_hash_fingerprint();
+    }
     let mut h = 0x811C_9DC5u32;
+    h = fnv1a_update(h, &s.modal.epaper_hash_fingerprint().to_le_bytes());
     h = fnv1a_update(h, &[s.ui_page, s.theme as u8]);
     h = fnv1a_update(
         h,
@@ -2189,6 +2206,11 @@ pub struct BenchApp<
     pending_confirm_started_ms: u64,
     /// True while a physical hold armed on `pending_confirm` before 90 s is still in flight.
     pending_confirm_hold_armed: bool,
+    /// Monotonic timestamp when `display.visible_confirm_seq()` first confirmed the active
+    /// non-SAS confirm modal on-glass (`A7`, mirrors `pairing_sas_visible_since`).
+    pending_confirm_visible_since: Option<(u32, u64)>,
+    /// Last `UiModal::epaper_hash_fingerprint()` flushed or observed in `poll()` (`A8`).
+    last_modal_epaper_fp: u32,
     /// Monotonic timestamp when `@KS XX2V2` was emitted (expired after `10 s` if `@KS XX3V2` does
     /// not arrive, `RFC-0005 §2.2` `T_XX2_XX3`).
     pending_xx_started_ms: u64,
@@ -2573,6 +2595,8 @@ impl<
             pending_confirm_seq: 0,
             pending_confirm_started_ms: 0,
             pending_confirm_hold_armed: false,
+            pending_confirm_visible_since: None,
+            last_modal_epaper_fp: 0,
             pending_xx_started_ms: 0,
             pairing_requested_ms: 0,
             pairing_timeout_streak: 0,
@@ -3712,12 +3736,127 @@ impl<
         self.flush_display(boot_ms);
     }
 
-    fn set_headline(&mut self, s: &str) {
-        // KC-35 (`KA-19`): Never let routine UI/button/companion headlines overwrite an active
-        // boot fault headline (`STORAGE FAULT`, `EPOCH FAULT`, `ENTROPY FAULT`, `FLAVOUR FAULT`).
-        if self.fault_mode.is_some() && !s.contains("FAULT") && !s.contains("WIPE") {
-            return;
-        }
+    /// True whenever any full-screen focus modal (`FaultWipe`, `ActionConfirm`, `PairingSasKey`,
+    /// or `EnrollOpen`) is active (`D-1`, `A1`, `M1`).
+    fn has_active_modal(&self) -> bool {
+        let now = self.clock.now_ms();
+        self.fault_mode.is_some()
+            || self.pending_confirm.is_some()
+            || self.companion.has_pending_unauth()
+            || self.is_enroll_window_open(now)
+    }
+
+    /// Build the pure state-only [`ui_modal::ConfirmModalState`] for any active
+    /// `PendingPhysicalConfirm` using full 64-bit (8-byte) key prefixes (`A4`, `A5`, `M6`, `M8`).
+    fn active_confirm_modal_state(&self) -> Option<ui_modal::ConfirmModalState> {
+        let action = self.pending_confirm?;
+        let seq = self.pending_confirm_seq;
+        let first8 = |k: &[u8; 32]| -> [u8; 8] {
+            let mut out = [0u8; 8];
+            if let Some(src) = k.get(..8) {
+                out.copy_from_slice(src);
+            }
+            out
+        };
+        let local_unlock = board_supports_local_ui_unlock(self.board_name);
+        let state = match action {
+            PendingPhysicalConfirm::EnrollCommit { anchor, .. } => {
+                ui_modal::ConfirmModalState::enroll_commit(seq, anchor.as_ref().map(first8))
+            }
+            PendingPhysicalConfirm::EnrollWipe => ui_modal::ConfirmModalState::enroll_wipe(seq),
+            PendingPhysicalConfirm::BondedWipe => ui_modal::ConfirmModalState::bonded_wipe(seq),
+            PendingPhysicalConfirm::RecoverySet { new_r_pub } => {
+                let next_epoch = self
+                    .companion
+                    .anchor()
+                    .map_or(1u32, |a| a.epoch.saturating_add(1).max(1));
+                ui_modal::ConfirmModalState::recovery_set(
+                    seq,
+                    next_epoch.min(u32::from(u16::MAX)) as u16,
+                    first8(&new_r_pub),
+                )
+            }
+            PendingPhysicalConfirm::RecoveryClear => {
+                ui_modal::ConfirmModalState::recovery_clear(seq)
+            }
+            PendingPhysicalConfirm::RecoverUnpair { new_s_pub } => {
+                ui_modal::ConfirmModalState::recover_unpair(seq, first8(&new_s_pub))
+            }
+            PendingPhysicalConfirm::BondAdd { new_s_pub, .. } => {
+                ui_modal::ConfirmModalState::bond_add(seq, first8(&new_s_pub))
+            }
+            PendingPhysicalConfirm::BondRevoke { slot_id } => {
+                let slot_key8 = self
+                    .companion
+                    .slots()
+                    .as_slice()
+                    .iter()
+                    .find(|s| s.slot_id == slot_id)
+                    .map_or([0u8; 8], |s| first8(&s.s_pub));
+                ui_modal::ConfirmModalState::bond_revoke(seq, slot_id, slot_key8)
+            }
+            PendingPhysicalConfirm::SessionAdd { temp_s_pub } => {
+                ui_modal::ConfirmModalState::session_add(seq, first8(&temp_s_pub))
+            }
+            PendingPhysicalConfirm::CompanionLock => {
+                ui_modal::ConfirmModalState::companion_lock(seq, local_unlock)
+            }
+            PendingPhysicalConfirm::EnrollLockStandalone => {
+                ui_modal::ConfirmModalState::enroll_lock_standalone(seq, local_unlock)
+            }
+        };
+        Some(state)
+    }
+
+    /// Compute the pure state-classified [`ui_modal::UiModal`] at monotonic time `now` (`A1`, `A3`).
+    fn current_ui_modal(&self, now: u64) -> ui_modal::UiModal {
+        let confirm = self.active_confirm_modal_state();
+        let pending_confirm_rem_ms = if confirm.is_some() {
+            ui_modal::confirm_remaining_ms(
+                now,
+                self.pending_confirm_started_ms,
+                COMPANION_PAIR_CONFIRM_TIMEOUT_MS,
+            )
+        } else {
+            0
+        };
+        let pending_pairing = self.companion.has_pending_unauth();
+        let pending_pairing_rem_ms = if pending_pairing {
+            ui_modal::confirm_remaining_ms(
+                now,
+                self.pairing_requested_ms,
+                COMPANION_PAIR_CONFIRM_TIMEOUT_MS,
+            )
+        } else {
+            0
+        };
+        let enroll_window_rem_ms = ui_modal::enroll_remaining_ms(now, self.enroll_window_until_ms);
+        let input = ui_modal::UiModalInput {
+            fault_reason: self.fault_mode,
+            pending_confirm: confirm,
+            pending_confirm_rem_ms,
+            pending_pairing,
+            pair_sas: self.pair_sas,
+            companion_fp_hex: self.companion_fp_hex,
+            pending_pairing_rem_ms,
+            enroll_window_rem_ms,
+        };
+        ui_modal::classify_ui_modal(&input)
+    }
+
+    /// Active full-screen UI focus modal derived purely from typed state (`A1`, `A3`).
+    #[must_use]
+    pub fn active_ui_modal(&self) -> ui_modal::UiModal {
+        self.current_ui_modal(self.clock.now_ms())
+    }
+
+    /// Uniform RGB LED modal pattern for headless dongles and RGB display boards (`H3`).
+    #[must_use]
+    pub fn modal_led_pattern(&self) -> ui_modal::ModalLedPattern {
+        self.active_ui_modal().led_pattern()
+    }
+
+    fn write_headline_raw(&mut self, s: &str) {
         let bytes = s.as_bytes();
         let n = bytes.len().min(self.headline.len());
         if let (Some(src), Some(dst)) = (bytes.get(..n), self.headline.get_mut(..n)) {
@@ -3727,7 +3866,7 @@ impl<
         self.display_dirty = true;
     }
 
-    fn set_last_msg(&mut self, s: &str) {
+    fn write_last_msg_raw(&mut self, s: &str) {
         let bytes = s.as_bytes();
         let n = bytes.len().min(self.last_msg.len());
         if let (Some(src), Some(dst)) = (bytes.get(..n), self.last_msg.get_mut(..n)) {
@@ -3735,6 +3874,29 @@ impl<
         }
         self.last_msg_len = n;
         self.display_dirty = true;
+    }
+
+    fn set_headline(&mut self, s: &str) {
+        // Security (KC-35 / D-1 / A1 / M1): Never let background mesh/BLE/status headlines
+        // overwrite an active boot fault or focus modal (`ActionConfirm`, `PairingSasKey`,
+        // `EnrollOpen`). Modal-lifecycle transitions use `write_headline_raw` explicitly.
+        if self.fault_mode.is_some() && !s.contains("FAULT") && !s.contains("WIPE") {
+            return;
+        }
+        if self.has_active_modal() && self.fault_mode.is_none() {
+            return;
+        }
+        self.write_headline_raw(s);
+    }
+
+    fn set_last_msg(&mut self, s: &str) {
+        // Security (D-1 / A1 / A2 / M1): Never let incoming DM/group/beacon/BLE text mutate
+        // `last_msg` while a focus modal is active (incoming messages are still recorded in
+        // `chat_log` / `tail` via `push_chat_meta` with zero data loss).
+        if self.has_active_modal() {
+            return;
+        }
+        self.write_last_msg_raw(s);
     }
 
     fn save_ui_prefs(&mut self) -> bool {
@@ -3859,7 +4021,9 @@ impl<
                 *last_meta = ChatDmMeta::empty();
             }
         }
-        self.display_dirty = true;
+        if !self.has_active_modal() {
+            self.display_dirty = true;
+        }
     }
 
     fn push_outbound_dm_chat(
@@ -4131,11 +4295,15 @@ impl<
                 feature = "debug-plaintext-cli"
             )),
             security_counters: *self.node.security_counters(),
+            modal: self.current_ui_modal(now),
+            tentative_pin: self.companion.has_tentative_bond(),
         };
+        let modal_fp = state.modal.epaper_hash_fingerprint();
         let accepted = self.display.render(&state);
         if accepted {
             self.boot_splash = BootSplashState::Done;
             self.display_dirty = false;
+            self.last_modal_epaper_fp = modal_fp;
         } else {
             // Panel was busy or refused the frame; keep `display_dirty = true` so `poll()`
             // retries until the live status or fault screen is accepted.
@@ -4902,11 +5070,13 @@ impl<
         self.pending_confirm.is_some()
     }
 
-    /// Snapshot the active non-SAS confirmation generation token on button press-down (`S-2`).
+    /// Snapshot the active non-SAS confirmation generation token on button press-down (`S-2`, `A7`).
     ///
-    /// Returns `Some(seq)` ONLY when a non-SAS physical confirmation is already pending and
-    /// still within its `90 s` human window, latching `pending_confirm_hold_armed = true` so a
-    /// hold that starts before `90 s` gets the full `95 s` grace window to complete.
+    /// Returns `Some(seq)` ONLY when a non-SAS physical confirmation is already pending,
+    /// still within its `90 s` human window, AND the display has confirmed finishing painting
+    /// that exact modal sequence (`visible_confirm_seq()` matches `seq`, or headless `None`),
+    /// latching `pending_confirm_hold_armed = true` so a hold that starts before `90 s` gets the
+    /// full `95 s` grace window to complete.
     pub fn pending_confirm_armed_on_press(&mut self) -> Option<u32> {
         if self.pending_confirm.is_none() || self.companion.has_pending_unauth() {
             return None;
@@ -4918,12 +5088,17 @@ impl<
         {
             return None;
         }
+        let visible = self.display.visible_confirm_seq();
+        if !ui_modal::confirm_visible_matches(self.pending_confirm_seq, visible) {
+            return None;
+        }
         self.pending_confirm_hold_armed = true;
         Some(self.pending_confirm_seq)
     }
 
     /// Snapshot the active non-SAS confirmation generation token for touchscreen boards ONLY
-    /// after the prompt has dwelled on-glass for at least `min_dwell_ms` (and within `90 s`).
+    /// after the prompt has finished drawing (`A7`) and dwelled on-glass for at least
+    /// `min_dwell_ms` (and within `90 s`).
     #[must_use]
     pub fn pending_confirm_ready_with_dwell(&self, min_dwell_ms: u64) -> Option<u32> {
         if self.pending_confirm.is_none() || self.companion.has_pending_unauth() {
@@ -4934,7 +5109,8 @@ impl<
         if self.pending_confirm_started_ms > 0 && elapsed >= COMPANION_PAIR_CONFIRM_TIMEOUT_MS {
             return None;
         }
-        if elapsed >= min_dwell_ms {
+        let (vis_seq, vis_since) = self.pending_confirm_visible_since?;
+        if vis_seq == self.pending_confirm_seq && now.saturating_sub(vis_since) >= min_dwell_ms {
             Some(self.pending_confirm_seq)
         } else {
             None
@@ -4955,13 +5131,18 @@ impl<
     }
 
     /// Physically confirm an awaiting non-SAS action ONLY if the button/touch press began AFTER
-    /// this exact confirmation prompt appeared (`S-2`).
+    /// this exact confirmation prompt finished drawing (`S-2`, `A7`, `M5`).
     pub fn confirm_pending_action_if_armed(&mut self, armed_seq: Option<u32>) -> bool {
         let Some(expected) = armed_seq else {
             self.pending_confirm_hold_armed = false;
             return false;
         };
         if self.pending_confirm.is_none() || self.pending_confirm_seq != expected {
+            self.pending_confirm_hold_armed = false;
+            return false;
+        }
+        let visible = self.display.visible_confirm_seq();
+        if !ui_modal::confirm_visible_matches(expected, visible) {
             self.pending_confirm_hold_armed = false;
             return false;
         }
@@ -5003,8 +5184,8 @@ impl<
             self.pair_sas = None;
         }
         self.enroll_window_until_ms = now.saturating_add(COMPANION_ENROLL_WINDOW_MS).max(1);
-        self.set_headline("ENROLL OPEN 120S");
-        self.set_last_msg("Connect companion now");
+        self.write_headline_raw("ENROLL OPEN 120S");
+        self.write_last_msg_raw("Connect companion now");
         self.flush_display(now);
         true
     }
@@ -5012,6 +5193,7 @@ impl<
     /// Explicitly close `ENROLL_WINDOW`.
     pub fn close_enroll_window(&mut self) {
         self.enroll_window_until_ms = 0;
+        self.display_dirty = true;
     }
 
     /// Set or clear standalone `companion_locked` (`KCL1`, `E2`).
@@ -5266,10 +5448,17 @@ impl<
         self.pending_confirm = Some(action);
         self.pending_confirm_started_ms = now.max(1);
         self.pending_confirm_hold_armed = false;
+        self.pending_confirm_visible_since = None;
         self.ui_page = 0;
-        self.set_headline(headline);
-        self.set_last_msg(detail);
+        self.write_headline_raw(headline);
+        self.write_last_msg_raw(detail);
         self.flush_display(now);
+        if ui_modal::confirm_visible_matches(
+            self.pending_confirm_seq,
+            self.display.visible_confirm_seq(),
+        ) {
+            self.pending_confirm_visible_since = Some((self.pending_confirm_seq, now));
+        }
     }
 
     /// Execute full Condition 4 factory wipe across KENC storage and RAM (`E6`).
@@ -5653,7 +5842,7 @@ impl<
         self.pending_confirm_hold_armed = false;
         self.pairing_timeout_streak = 0;
         self.pairing_cooldown_until_ms = now.saturating_add(COMPANION_PAIR_COOLDOWN_MS);
-        self.set_headline("ACTION REJECTED");
+        self.write_headline_raw("ACTION REJECTED");
         let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR action_rejected");
         self.flush_display(now);
         true
@@ -5683,8 +5872,10 @@ impl<
                 self.pairing_sas_visible_since = None;
                 self.pairing_hold_armed = None;
                 self.pairing_tentative_since_ms = now.max(1);
-                self.set_headline("PAIRING PINNING");
-                self.set_last_msg("Awaiting CLI pin");
+                // B4-F1 / A1 rev 3: transient pinning status is rendered from `DisplayState::tentative_pin`
+                // (never stored as `"Awaiting CLI pin"` in `last_msg`), so `PIN_OK` / rollback clears it cleanly.
+                self.write_headline_raw("PINNING...");
+                self.write_last_msg_raw("");
                 // Emit `@KS AUTH_OK` BEFORE display flush so slow panels never stall the host.
                 let _ = writeln!(ConsoleWriter(&mut self.console), "@KS AUTH_OK");
                 self.flush_display(now);
@@ -5718,7 +5909,7 @@ impl<
         self.pairing_sas_visible_since = None;
         self.pairing_hold_armed = None;
         self.pairing_cooldown_until_ms = now.saturating_add(COMPANION_PAIR_COOLDOWN_MS);
-        self.set_headline("PAIRING REJECTED");
+        self.write_headline_raw("PAIRING REJECTED");
         let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR pairing_rejected");
         self.flush_display(now);
         true
@@ -5788,6 +5979,20 @@ impl<
             self.pairing_hold_armed = None;
         }
 
+        // A7: Track when the active non-SAS confirm modal first finished painting on-glass.
+        if self.pending_confirm.is_some() {
+            let seq = self.pending_confirm_seq;
+            if ui_modal::confirm_visible_matches(seq, self.display.visible_confirm_seq()) {
+                if !matches!(self.pending_confirm_visible_since, Some((s, _)) if s == seq) {
+                    self.pending_confirm_visible_since = Some((seq, now));
+                }
+            } else {
+                self.pending_confirm_visible_since = None;
+            }
+        } else {
+            self.pending_confirm_visible_since = None;
+        }
+
         // Machine timer (`RFC-0005 §2.2` `T_XX2_XX3`): expire any in-flight `XX2V2 -> XX3V2`
         // handshake after 10 s so an uncompleted commit-reveal handshake cannot linger.
         if self.companion.has_pending_handshake()
@@ -5824,14 +6029,14 @@ impl<
             if self.pairing_timeout_streak >= 2 {
                 self.pairing_timeout_streak = 0;
                 self.pairing_cooldown_until_ms = now.saturating_add(COMPANION_PAIR_COOLDOWN_MS);
-                self.set_headline("PAIR COOLDOWN 30S");
-                self.set_last_msg("Cooldown 30s");
+                self.write_headline_raw("PAIR COOLDOWN 30S");
+                self.write_last_msg_raw("Cooldown 30s");
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "@KS ERR pairing_timeout cooldown=30s"
                 );
             } else {
-                self.set_headline("PAIRING TIMEOUT");
+                self.write_headline_raw("PAIRING TIMEOUT");
                 let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR pairing_timeout");
             }
             self.flush_display(now);
@@ -5848,8 +6053,8 @@ impl<
             self.companion.rollback_tentative_bond();
             self.pair_sas = None;
             self.pairing_tentative_since_ms = 0;
-            self.set_headline("PAIR NOT COMPLETED");
-            self.set_last_msg("Host pin timed out");
+            self.write_headline_raw("PAIR NOT COMPLETED");
+            self.write_last_msg_raw("Host pin timed out");
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
                 "@KS ERR pairing_not_completed"
@@ -5858,10 +6063,11 @@ impl<
         }
 
         // PR 2b-i (`E1`, `E3`, `E7`, `E10`) timers:
-        // 1. `ENROLL_WINDOW` (120 s human timer)
+        // 1. `ENROLL_WINDOW` (120 s human timer) — flush immediately on close (`A8`).
         if self.enroll_window_until_ms > 0 && now >= self.enroll_window_until_ms {
             self.enroll_window_until_ms = 0;
-            self.display_dirty = true;
+            self.write_headline_raw("ENROLL CLOSED");
+            self.flush_display(now);
         }
         // 2. `T_RECOVER_CHAL` (15 s machine timer)
         if self.companion.has_pending_recover_chal()
@@ -5906,8 +6112,8 @@ impl<
                 self.pending_confirm_started_ms = 0;
                 self.pending_confirm_hold_armed = false;
             }
-            self.set_headline("ENROLL TIMEOUT");
-            self.set_last_msg("Enrollment dropped");
+            self.write_headline_raw("ENROLL TIMEOUT");
+            self.write_last_msg_raw("Enrollment dropped");
             let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR enroll_timeout");
             self.flush_display(now);
         }
@@ -5928,15 +6134,23 @@ impl<
             if self.pairing_timeout_streak >= 2 {
                 self.pairing_timeout_streak = 0;
                 self.pairing_cooldown_until_ms = now.saturating_add(COMPANION_PAIR_COOLDOWN_MS);
-                self.set_headline("PAIR COOLDOWN 30S");
+                self.write_headline_raw("PAIR COOLDOWN 30S");
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "@KS ERR confirm_timeout cooldown=30s"
                 );
             } else {
-                self.set_headline("CONFIRM TIMEOUT");
+                self.write_headline_raw("CONFIRM TIMEOUT");
                 let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR confirm_timeout");
             }
+            self.flush_display(now);
+        }
+
+        // A8: Trigger an immediate refresh whenever the active modal or its e-paper time bucket
+        // crosses a milestone boundary (`<2m` -> `<1m` -> `<30s` -> CLOSED, `<90s` -> `<30s` -> EXPIRED).
+        let modal_fp = self.current_ui_modal(now).epaper_hash_fingerprint();
+        if modal_fp != self.last_modal_epaper_fp {
+            self.display_dirty = true;
             self.flush_display(now);
         }
 
@@ -6777,14 +6991,14 @@ impl<
         self.pending_confirm = None;
         self.node.set_lora_tx_enabled(false);
         if ok {
-            self.set_headline("KENC ERASED - REBOOT");
+            self.write_headline_raw("KENC ERASED - REBOOT");
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
                 "[KESTREL RECOVERY] kenc_factory_reset=ok reboot_required=true"
             );
         } else {
-            self.set_headline("FACTORY RESET ERR");
-            self.set_last_msg("Erase failed - reboot");
+            self.write_headline_raw("FACTORY RESET ERR");
+            self.write_last_msg_raw("Erase failed - reboot");
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
                 "[KESTREL RECOVERY] kenc_factory_reset=err"
@@ -10345,7 +10559,7 @@ impl<
                     }
                     self.ui_page = 0;
                 }
-                self.set_headline(if authorized {
+                self.write_headline_raw(if authorized {
                     "COMPANION LINK UP"
                 } else {
                     "VERIFY PAIR SAS"
@@ -10357,7 +10571,7 @@ impl<
                         "KEY {}",
                         core::str::from_utf8(&self.companion_fp_hex).unwrap_or("?")
                     );
-                    self.set_last_msg(key_line.as_str());
+                    self.write_last_msg_raw(key_line.as_str());
                 }
                 let mut nonce_hex = [0u8; 32];
                 let nonce_s = encode_hex(&reveal_nonce, &mut nonce_hex)
@@ -10392,13 +10606,15 @@ impl<
                         self.enroll_window_until_ms = 0;
                         if self.companion.commit_enter_enrolling().is_some() {
                             self.enrolling_started_ms = now.max(1);
-                            self.set_headline("ENROLLING RAM");
-                            self.set_last_msg("Complete enroll on host");
+                            self.write_headline_raw("ENROLLING RAM");
+                            self.write_last_msg_raw("Complete enroll on host");
                             let _ = writeln!(
                                 ConsoleWriter(&mut self.console),
                                 "@KS PIN_OK enrolling=1"
                             );
                         } else {
+                            self.write_headline_raw("PAIR NOT COMPLETED");
+                            self.write_last_msg_raw("Enroll pin failed");
                             let _ = writeln!(
                                 ConsoleWriter(&mut self.console),
                                 "@KS ERR pairing_not_completed"
@@ -10411,19 +10627,22 @@ impl<
                         if self.companion.commit_ephemeral_session().is_some() {
                             self.temp_session_target_until_ms = 0;
                             self.recovery_target_until_ms = 0;
-                            self.set_headline("TEMP SESSION");
+                            self.write_headline_raw("TEMP SESSION");
+                            let grouped = ui_modal::format_key_4x4x4x4(&self.companion_fp_hex);
                             let mut key_line = FixedStr::<24>::new();
                             let _ = write!(
                                 key_line,
                                 "KEY {}",
-                                core::str::from_utf8(&self.companion_fp_hex).unwrap_or("?")
+                                core::str::from_utf8(&grouped).unwrap_or("?")
                             );
-                            self.set_last_msg(key_line.as_str());
+                            self.write_last_msg_raw(key_line.as_str());
                             let _ = writeln!(
                                 ConsoleWriter(&mut self.console),
                                 "@KS PIN_OK persisted=false session=1"
                             );
                         } else {
+                            self.write_headline_raw("PAIR NOT COMPLETED");
+                            self.write_last_msg_raw("Session pin failed");
                             let _ = writeln!(
                                 ConsoleWriter(&mut self.console),
                                 "@KS ERR pairing_not_completed"
@@ -10448,6 +10667,8 @@ impl<
                         .unwrap_or("primary");
                         let Some(slot_id) = self.companion.slots().next_free_slot_id() else {
                             self.companion.rollback_tentative_bond();
+                            self.write_headline_raw("PAIR NOT COMPLETED");
+                            self.write_last_msg_raw("Bond slots full");
                             let _ =
                                 writeln!(ConsoleWriter(&mut self.console), "@KS ERR slots_full");
                             self.flush_display(now);
@@ -10460,6 +10681,8 @@ impl<
                             label_str,
                         ) else {
                             self.companion.rollback_tentative_bond();
+                            self.write_headline_raw("PAIR NOT COMPLETED");
+                            self.write_last_msg_raw("Invalid bond slot");
                             let _ =
                                 writeln!(ConsoleWriter(&mut self.console), "@KS ERR slot_invalid");
                             self.flush_display(now);
@@ -10485,7 +10708,11 @@ impl<
                             self.enroll_window_until_ms = 0;
                             self.bond_add_target_until_ms = 0;
                             self.recovery_target_until_ms = 0;
-                            self.set_headline("COMPANION BONDED");
+                            // B4-F1: Clear tentative `"Awaiting CLI pin"` text immediately on `PIN_OK`.
+                            self.write_headline_raw("COMPANION BONDED");
+                            let mut slot_line = FixedStr::<24>::new();
+                            let _ = write!(slot_line, "Slot {} bonded", slot_id);
+                            self.write_last_msg_raw(slot_line.as_str());
                             let _ = writeln!(
                                 ConsoleWriter(&mut self.console),
                                 "@KS PIN_OK slot={}",
@@ -10493,6 +10720,8 @@ impl<
                             );
                         } else {
                             self.companion.rollback_tentative_bond();
+                            self.write_headline_raw("PAIR NOT COMPLETED");
+                            self.write_last_msg_raw("Pin persist failed");
                             let _ = writeln!(
                                 ConsoleWriter(&mut self.console),
                                 "@KS ERR pin_persist_failed"

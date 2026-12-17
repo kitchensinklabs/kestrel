@@ -243,7 +243,7 @@ impl<'a> Rle16B64Encoder<'a> {
 pub mod oled {
     use super::*;
     use esp_hal::{i2c::master::I2c, Blocking};
-    use kestrel_bench_app::{DisplaySink, SplashOutcome};
+    use kestrel_bench_app::{ui_modal, DisplaySink, SplashOutcome};
 
     const OLED_ADDR: u8 = 0x3C;
 
@@ -265,6 +265,7 @@ pub mod oled {
         controller: OledController,
         status_byte: u8,
         shown_pair_sas: Option<u32>,
+        shown_confirm_seq: Option<u32>,
     }
 
     impl<'d> Ssd1306Oled<'d> {
@@ -305,6 +306,7 @@ pub mod oled {
                 controller: OledController::Ssd1306,
                 status_byte: st[0],
                 shown_pair_sas: None,
+                shown_confirm_seq: None,
             };
             oled.flush();
             oled
@@ -347,6 +349,7 @@ pub mod oled {
                 controller: OledController::Sh1107,
                 status_byte: st[0],
                 shown_pair_sas: None,
+                shown_confirm_seq: None,
             };
             oled.flush();
             oled
@@ -360,6 +363,44 @@ pub mod oled {
         #[cfg(feature = "station-g2")]
         pub fn status_byte(&self) -> u8 {
             self.status_byte
+        }
+
+        fn set_pixel(&mut self, x: usize, y: usize, on: bool) {
+            if x >= 128 || y >= 64 {
+                return;
+            }
+            let idx = (y / 8) * 128 + x;
+            let bit = 1u8 << (y % 8);
+            if let Some(cell) = self.fb.get_mut(idx) {
+                if on {
+                    *cell |= bit;
+                } else {
+                    *cell &= !bit;
+                }
+            }
+        }
+
+        fn draw_text_scaled(&mut self, x0: usize, y0: usize, text: &str, scale: usize) {
+            let s = scale.max(1);
+            let mut x = x0;
+            for &ch in text.as_bytes() {
+                if x + 6 * s > 128 {
+                    break;
+                }
+                let g = glyph_5x7(ch);
+                for (col, &bits) in g.iter().enumerate() {
+                    for row in 0..7usize {
+                        if (bits & (1 << row)) != 0 {
+                            for dy in 0..s {
+                                for dx in 0..s {
+                                    self.set_pixel(x + col * s + dx, y0 + row * s + dy, true);
+                                }
+                            }
+                        }
+                    }
+                }
+                x += 6 * s;
+            }
         }
 
         fn draw_str_page(&mut self, page: usize, x0: usize, text: &str, invert: bool) {
@@ -451,6 +492,43 @@ pub mod oled {
                 return true;
             }
             self.fb.fill(0);
+
+            // Full-screen pure-state focus modal (`D-1`, `A1`–`A8`): ignores `headline`/`last_msg`/`ui_page`.
+            let family = ui_modal::DisplayFamily::from_board_name(s.board)
+                .unwrap_or(ui_modal::DisplayFamily::OledT3S3_128x64);
+            if let Some(plan) = ui_modal::ModalRenderPlan::for_family(&s.modal, family) {
+                let geom = family.geometry();
+                let hdr_x = usize::from(128u16.saturating_sub(plan.header.pixel_width(geom)) / 2);
+                self.draw_str_page(0, hdr_x, plan.header.as_str(), true);
+
+                let pri_w = usize::from(plan.primary.pixel_width(geom));
+                let pri_x = 128usize.saturating_sub(pri_w) / 2;
+                if plan.primary.scale >= 2 {
+                    self.draw_text_scaled(pri_x, 14, plan.primary.as_str(), 2);
+                } else {
+                    self.draw_str_page(2, pri_x, plan.primary.as_str(), false);
+                }
+
+                if !plan.secondary.is_empty() {
+                    let sec_w = usize::from(plan.secondary.pixel_width(geom));
+                    let sec_x = 128usize.saturating_sub(sec_w) / 2;
+                    self.draw_str_page(5, sec_x, plan.secondary.as_str(), false);
+                }
+
+                let ftr_w = usize::from(plan.footer.pixel_width(geom));
+                let ftr_x = 128usize.saturating_sub(ftr_w) / 2;
+                let invert_ftr = plan.severity == ui_modal::ModalSeverity::Danger;
+                self.draw_str_page(7, ftr_x, plan.footer.as_str(), invert_ftr);
+
+                self.flush();
+                self.shown_pair_sas = match s.modal {
+                    ui_modal::UiModal::PairingSasKey { sas, .. } => Some(sas),
+                    _ => None,
+                };
+                self.shown_confirm_seq = s.modal.confirm_seq();
+                return true;
+            }
+
             let oled_page = s.ui_page % 3;
 
             // Page 0: inverted title bar with fault / pairing / DEV MODE / BLE / clock / page
@@ -645,30 +723,43 @@ pub mod oled {
                 }
                 self.draw_str_page(4, 0, l4.as_str(), false);
 
-                let hl = core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[]))
-                    .unwrap_or("");
-                self.draw_str_page(5, 0, hl, false);
-
-                let msg = core::str::from_utf8(s.last_msg.get(..s.last_msg_len).unwrap_or(&[]))
-                    .unwrap_or("");
-                let line_a = msg.get(..msg.len().min(21)).unwrap_or("");
-                let line_b = if msg.len() > 21 {
-                    msg.get(21..msg.len().min(42)).unwrap_or("")
+                if s.tentative_pin {
+                    self.draw_str_page(5, 0, "PINNING...", false);
                 } else {
-                    ""
-                };
-                self.draw_str_page(6, 0, line_a, false);
-                self.draw_str_page(7, 0, line_b, false);
+                    let hl = core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[]))
+                        .unwrap_or("");
+                    self.draw_str_page(5, 0, hl, false);
+
+                    let msg = core::str::from_utf8(s.last_msg.get(..s.last_msg_len).unwrap_or(&[]))
+                        .unwrap_or("");
+                    let line_a = msg.get(..msg.len().min(21)).unwrap_or("");
+                    let line_b = if msg.len() > 21 {
+                        msg.get(21..msg.len().min(42)).unwrap_or("")
+                    } else {
+                        ""
+                    };
+                    self.draw_str_page(6, 0, line_a, false);
+                    self.draw_str_page(7, 0, line_b, false);
+                }
             }
 
             self.flush();
-            self.shown_pair_sas = if s.pending_pairing { s.pair_sas } else { None };
+            self.shown_pair_sas = None;
+            self.shown_confirm_seq = None;
             true
         }
 
         fn visible_pair_sas(&mut self) -> Option<Option<u32>> {
             Some(if self.present {
                 self.shown_pair_sas
+            } else {
+                None
+            })
+        }
+
+        fn visible_confirm_seq(&mut self) -> Option<Option<u32>> {
+            Some(if self.present {
+                self.shown_confirm_seq
             } else {
                 None
             })
@@ -739,7 +830,7 @@ pub mod tft {
         time::Rate,
         Blocking,
     };
-    use kestrel_bench_app::{DisplaySink, SplashOutcome, UiTheme};
+    use kestrel_bench_app::{ui_modal, DisplaySink, SplashOutcome, UiTheme};
     use kestrel_core::gateway::net_family;
 
     const WIDTH: u16 = 320;
@@ -921,6 +1012,8 @@ pub mod tft {
         dc: Output<'d>,
         _bl: Output<'d>,
         last_state: Option<DisplayState>,
+        shown_pair_sas: Option<u32>,
+        shown_confirm_seq: Option<u32>,
     }
 
     trait TftCanvas {
@@ -1101,7 +1194,152 @@ pub mod tft {
         }
     }
 
+    fn draw_text_scaled<C: TftCanvas>(
+        c: &mut C,
+        x0: u16,
+        y0: u16,
+        text: &str,
+        scale: u8,
+        fg: u16,
+        bg: u16,
+    ) {
+        if scale <= 1 {
+            draw_text_1x(c, x0, y0, text, text.len(), fg, bg);
+            return;
+        }
+        if scale == 2 {
+            draw_text_2x(c, x0, y0, text, text.len(), fg, bg);
+            return;
+        }
+        let s = u16::from(scale);
+        for (idx, &ch) in text.as_bytes().iter().enumerate() {
+            let cx = x0.saturating_add((idx as u16).saturating_mul(6 * s));
+            if cx.saturating_add(6 * s) > WIDTH {
+                break;
+            }
+            let g = glyph_5x7(ch);
+            for (col, &bits) in g.iter().enumerate() {
+                for row in 0..7u16 {
+                    if (bits & (1 << row)) != 0 {
+                        c.fill_rect(cx + (col as u16) * s, y0 + row * s, s, s, fg);
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_modal_screen<C: TftCanvas>(
+        c: &mut C,
+        s: &DisplayState,
+        plan: &ui_modal::ModalRenderPlan,
+    ) {
+        let p = palette_for(s.theme);
+        let geom = ui_modal::DisplayFamily::TftTDeck320x240.geometry();
+        const HDR_WHITE: u16 = rgb565(255, 255, 255);
+        let (accent, hdr_fg) = match plan.severity {
+            ui_modal::ModalSeverity::Danger => (p.red, HDR_WHITE),
+            ui_modal::ModalSeverity::Caution => (p.amber, DARK_PAL.pill_fg),
+            ui_modal::ModalSeverity::Info => (p.cyan, DARK_PAL.pill_fg),
+        };
+
+        // Full-screen opaque modal background (ignores dashboard chrome, tabs, headline, last_msg).
+        c.fill_rect(0, 0, WIDTH, HEIGHT, p.bg);
+        // Severity frame border (double border on Danger).
+        c.fill_rect(0, 0, WIDTH, 3, accent);
+        c.fill_rect(0, HEIGHT - 3, WIDTH, 3, accent);
+        c.fill_rect(0, 0, 3, HEIGHT, accent);
+        c.fill_rect(WIDTH - 3, 0, 3, HEIGHT, accent);
+        if plan.severity == ui_modal::ModalSeverity::Danger {
+            c.fill_rect(5, 36, WIDTH - 10, 2, accent);
+            c.fill_rect(5, HEIGHT - 7, WIDTH - 10, 2, accent);
+            c.fill_rect(5, 36, 2, HEIGHT - 43, accent);
+            c.fill_rect(WIDTH - 7, 36, 2, HEIGHT - 43, accent);
+        }
+
+        // Top severity banner (`y = 0..34`)
+        c.fill_rect(0, 0, WIDTH, 34, accent);
+        let hdr_x = WIDTH.saturating_sub(plan.header.pixel_width(geom)) / 2;
+        draw_text_scaled(
+            c,
+            hdr_x,
+            9,
+            plan.header.as_str(),
+            plan.header.scale,
+            hdr_fg,
+            accent,
+        );
+
+        // Primary focus text (4x SAS `002 594` or 2x confirm key/detail)
+        let pri_w = plan.primary.pixel_width(geom);
+        let pri_x = WIDTH.saturating_sub(pri_w) / 2;
+        let pri_y = if plan.primary.scale >= 4 { 56 } else { 72 };
+        let pri_fg = if plan.severity == ui_modal::ModalSeverity::Danger {
+            p.red
+        } else {
+            p.text
+        };
+        draw_text_scaled(
+            c,
+            pri_x,
+            pri_y,
+            plan.primary.as_str(),
+            plan.primary.scale,
+            pri_fg,
+            p.bg,
+        );
+
+        // Secondary text (2x full 64-bit grouped KEY or `WINDOW <90s`)
+        if !plan.secondary.is_empty() {
+            let sec_w = plan.secondary.pixel_width(geom);
+            let sec_x = WIDTH.saturating_sub(sec_w) / 2;
+            let sec_fg = match plan.severity {
+                ui_modal::ModalSeverity::Danger => p.amber,
+                ui_modal::ModalSeverity::Caution => p.amber,
+                ui_modal::ModalSeverity::Info => p.cyan,
+            };
+            draw_text_scaled(
+                c,
+                sec_x,
+                118,
+                plan.secondary.as_str(),
+                plan.secondary.scale,
+                sec_fg,
+                p.bg,
+            );
+        }
+
+        // Bottom control hint bar (`y = 182..218`) + downward trackball pointer (`BottomTrackball`)
+        c.fill_rect(8, 182, WIDTH - 16, 2, accent);
+        c.fill_rect(8, 184, WIDTH - 16, 34, p.card);
+        let ftr_w = plan.footer.pixel_width(geom);
+        let ftr_x = WIDTH.saturating_sub(ftr_w) / 2;
+        draw_text_scaled(
+            c,
+            ftr_x,
+            194,
+            plan.footer.as_str(),
+            plan.footer.scale,
+            p.text,
+            p.card,
+        );
+
+        if plan.control_pointer == ui_modal::ControlPointer::BottomTrackball {
+            // Downward chevron pointing toward the center trackball below the screen.
+            for row in 0..7u16 {
+                let half = 7 - row;
+                c.fill_rect(WIDTH / 2 - half, 222 + row, half * 2, 1, accent);
+            }
+        }
+    }
+
     fn render_dashboard<C: TftCanvas>(c: &mut C, s: &DisplayState, full_chrome: bool) {
+        if let Some(plan) = ui_modal::ModalRenderPlan::for_family(
+            &s.modal,
+            ui_modal::DisplayFamily::TftTDeck320x240,
+        ) {
+            render_modal_screen(c, s, &plan);
+            return;
+        }
         let p = palette_for(s.theme);
         const HDR_WHITE: u16 = rgb565(255, 255, 255);
 
@@ -1755,14 +1993,19 @@ pub mod tft {
                     p.border,
                     full_chrome,
                 );
-                let hl = core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[]))
-                    .unwrap_or("");
-                draw_text_2x(c, 14, 161, hl, 24, p.green, p.card);
+                if s.tentative_pin {
+                    draw_text_2x(c, 14, 161, "PINNING...", 24, p.amber, p.card);
+                    draw_text_2x(c, 14, 183, "", 24, p.text, p.card);
+                } else {
+                    let hl = core::str::from_utf8(s.headline.get(..s.headline_len).unwrap_or(&[]))
+                        .unwrap_or("");
+                    draw_text_2x(c, 14, 161, hl, 24, p.green, p.card);
 
-                let msg = core::str::from_utf8(s.last_msg.get(..s.last_msg_len).unwrap_or(&[]))
-                    .unwrap_or("");
-                let line_a = msg.get(..msg.len().min(24)).unwrap_or("");
-                draw_text_2x(c, 14, 183, line_a, 24, p.text, p.card);
+                    let msg = core::str::from_utf8(s.last_msg.get(..s.last_msg_len).unwrap_or(&[]))
+                        .unwrap_or("");
+                    let line_a = msg.get(..msg.len().min(24)).unwrap_or("");
+                    draw_text_2x(c, 14, 183, line_a, 24, p.text, p.card);
+                }
             }
         }
 
@@ -1801,7 +2044,11 @@ pub mod tft {
     }
 
     fn only_compose_changed(a: &DisplayState, b: &DisplayState) -> bool {
-        if a.theme != b.theme
+        if a.modal != b.modal
+            || a.modal.is_modal()
+            || b.modal.is_modal()
+            || a.tentative_pin != b.tentative_pin
+            || a.theme != b.theme
             || a.ui_page != b.ui_page
             || a.selected_peer != b.selected_peer
             || a.selected_peer_dm_ready != b.selected_peer_dm_ready
@@ -1877,7 +2124,9 @@ pub mod tft {
     }
 
     fn needs_full_chrome(prev: &DisplayState, next: &DisplayState) -> bool {
-        prev.ui_page != next.ui_page
+        prev.modal != next.modal
+            || prev.tentative_pin != next.tentative_pin
+            || prev.ui_page != next.ui_page
             || prev.theme != next.theme
             || prev.ble_connected != next.ble_connected
             || prev.region_code != next.region_code
@@ -1942,6 +2191,8 @@ pub mod tft {
                 dc,
                 _bl: bl,
                 last_state: None,
+                shown_pair_sas: None,
+                shown_confirm_seq: None,
             };
             tft.set_spi_fast(true);
             tft.write_cmd(0x01, &[]); // SWRESET
@@ -2147,6 +2398,8 @@ pub mod tft {
             self.draw_boot_splash();
             self.set_spi_fast(false);
             self.last_state = None;
+            self.shown_pair_sas = None;
+            self.shown_confirm_seq = None;
             SplashOutcome::Shown
         }
 
@@ -2180,29 +2433,39 @@ pub mod tft {
                         draw_compose_send_pill(self, s, p);
                     }
                     self.last_state = Some(*s);
+                    self.shown_pair_sas = None;
+                    self.shown_confirm_seq = None;
                     self.set_spi_fast(false);
                     return true;
                 }
                 let full_chrome = needs_full_chrome(&prev, s);
                 self.last_state = Some(*s);
                 render_dashboard(self, s, full_chrome);
+                self.shown_pair_sas = match s.modal {
+                    ui_modal::UiModal::PairingSasKey { sas, .. } => Some(sas),
+                    _ => None,
+                };
+                self.shown_confirm_seq = s.modal.confirm_seq();
                 self.set_spi_fast(false);
                 return true;
             }
             self.last_state = Some(*s);
             render_dashboard(self, s, true);
+            self.shown_pair_sas = match s.modal {
+                ui_modal::UiModal::PairingSasKey { sas, .. } => Some(sas),
+                _ => None,
+            };
+            self.shown_confirm_seq = s.modal.confirm_seq();
             self.set_spi_fast(false);
             true
         }
 
         fn visible_pair_sas(&mut self) -> Option<Option<u32>> {
-            Some(self.last_state.and_then(|st| {
-                if st.pending_pairing {
-                    st.pair_sas
-                } else {
-                    None
-                }
-            }))
+            Some(self.shown_pair_sas)
+        }
+
+        fn visible_confirm_seq(&mut self) -> Option<Option<u32>> {
+            Some(self.shown_confirm_seq)
         }
 
         fn dump_diagnostics(&mut self, include_fb: bool, emit: &mut dyn FnMut(&str)) {
@@ -2238,7 +2501,7 @@ pub mod st7735 {
     use super::*;
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
     use esp_hal::{delay::Delay, gpio::Output, spi::master::Spi, Blocking};
-    use kestrel_bench_app::{BleLinkUiState, DisplaySink, SplashOutcome, UiTheme};
+    use kestrel_bench_app::{ui_modal, BleLinkUiState, DisplaySink, SplashOutcome, UiTheme};
 
     const TDONGLE_SPLASH_RLE4: &[u8] =
         include_bytes!("../../../assets/brand/splash/splash_k-wing_t-dongle_160x80_rle4.bin");
@@ -2383,11 +2646,104 @@ pub mod st7735 {
                 self.draw_char_1x(x, y, ch, fg, bg);
             }
         }
+        fn draw_text_scaled(&mut self, x0: u16, y0: u16, text: &str, scale: u8, fg: u16, bg: u16) {
+            if scale <= 1 {
+                self.draw_text(x0, y0, text, text.len(), fg, bg);
+                return;
+            }
+            let s = u16::from(scale);
+            for (idx, &ch) in text.as_bytes().iter().enumerate() {
+                let cx = x0.saturating_add((idx as u16).saturating_mul(6 * s));
+                if cx.saturating_add(6 * s) > WIDTH {
+                    break;
+                }
+                let g = glyph_5x7(ch);
+                for (col, &bits) in g.iter().enumerate() {
+                    for row in 0..7u16 {
+                        if (bits & (1 << row)) != 0 {
+                            self.fill_rect(cx + (col as u16) * s, y0 + row * s, s, s, fg);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn render_band(c: &mut BandCanvas, s: &DisplayState) {
         let p = palette_for(s.theme);
         let hdr_fg = rgb565(245, 249, 255);
+
+        // Full-screen pure-state focus modal (`B1-F1`, `D-1`, `A1`–`A8`):
+        // never swallowed by `!s.radio_ok` and never reads `headline`/`last_msg`/`ui_page`.
+        if let Some(plan) = ui_modal::ModalRenderPlan::for_family(
+            &s.modal,
+            ui_modal::DisplayFamily::St7735TDongle160x80,
+        ) {
+            let geom = ui_modal::DisplayFamily::St7735TDongle160x80.geometry();
+            let (banner_bg, banner_fg) = match plan.severity {
+                ui_modal::ModalSeverity::Danger => (p.danger, hdr_fg),
+                ui_modal::ModalSeverity::Caution => (p.warn, rgb565(12, 16, 24)),
+                ui_modal::ModalSeverity::Info => (p.accent, rgb565(12, 16, 24)),
+            };
+            c.fill_rect(0, 0, WIDTH, 13, banner_bg);
+            let hdr_x = WIDTH.saturating_sub(plan.header.pixel_width(geom)) / 2;
+            c.draw_text(
+                hdr_x,
+                3,
+                plan.header.as_str(),
+                plan.header.len(),
+                banner_fg,
+                banner_bg,
+            );
+
+            let pri_w = plan.primary.pixel_width(geom);
+            let pri_x = WIDTH.saturating_sub(pri_w) / 2;
+            let pri_y = if plan.primary.scale >= 3 { 17 } else { 22 };
+            let pri_fg = if plan.severity == ui_modal::ModalSeverity::Danger {
+                p.danger
+            } else {
+                p.fg
+            };
+            c.draw_text_scaled(
+                pri_x,
+                pri_y,
+                plan.primary.as_str(),
+                plan.primary.scale,
+                pri_fg,
+                p.bg,
+            );
+
+            if !plan.secondary.is_empty() {
+                let sec_w = plan.secondary.pixel_width(geom);
+                let sec_x = WIDTH.saturating_sub(sec_w) / 2;
+                let sec_fg = match plan.severity {
+                    ui_modal::ModalSeverity::Info => p.accent,
+                    ui_modal::ModalSeverity::Caution | ui_modal::ModalSeverity::Danger => p.warn,
+                };
+                c.draw_text(
+                    sec_x,
+                    45,
+                    plan.secondary.as_str(),
+                    plan.secondary.len(),
+                    sec_fg,
+                    p.bg,
+                );
+            }
+
+            c.fill_rect(0, 62, WIDTH, 1, banner_bg);
+            c.fill_rect(0, 63, WIDTH, 17, p.footer);
+            let ftr_w = plan.footer.pixel_width(geom);
+            let ftr_x = WIDTH.saturating_sub(ftr_w) / 2;
+            c.draw_text(
+                ftr_x,
+                68,
+                plan.footer.as_str(),
+                plan.footer.len(),
+                p.fg,
+                p.footer,
+            );
+            return;
+        }
 
         let hdr_bg = if s.fault_reason.is_some() {
             p.danger
@@ -2530,15 +2886,20 @@ pub mod st7735 {
                 let mut i1 = LineBuf::<26>::new();
                 let _ = write!(i1, "ID:{}", node_hex);
                 c.draw_text(3, 27, i1.as_str(), 26, p.fg, p.bg);
+                let grouped = ui_modal::format_key_4x4x4x4(&s.companion_fp_hex);
+                let grouped_s = core::str::from_utf8(&grouped).unwrap_or("?");
                 let mut i2 = LineBuf::<26>::new();
                 let _ = write!(
                     i2,
-                    "EP:{} KENC:{}",
+                    "EP:{} {} {}",
                     s.epoch,
-                    if s.persisted { "OK" } else { "RAM" }
+                    if s.persisted { "OK" } else { "RAM" },
+                    s.companion_badge
                 );
                 c.draw_text(3, 38, i2.as_str(), 26, p.good, p.bg);
-                c.draw_text(3, 49, "KS-TDONG 4-SLOT BLE5", 26, p.muted, p.bg);
+                let mut i3 = LineBuf::<26>::new();
+                let _ = write!(i3, "KEY:{}", grouped_s);
+                c.draw_text(3, 49, i3.as_str(), 26, p.warn, p.bg);
             }
             _ => {
                 let mut l1 = LineBuf::<26>::new();
@@ -2586,7 +2947,9 @@ pub mod st7735 {
                     .unwrap_or("");
                 let lm = core::str::from_utf8(s.last_msg.get(..s.last_msg_len).unwrap_or(&[]))
                     .unwrap_or("");
-                let line4 = if !lm.is_empty() {
+                let line4 = if s.tentative_pin {
+                    "PINNING..."
+                } else if !lm.is_empty() {
                     lm
                 } else if !s.radio_ok {
                     if cfg!(feature = "ble-peripheral") {
@@ -2597,7 +2960,14 @@ pub mod st7735 {
                 } else {
                     hl
                 };
-                c.draw_text(3, 50, line4, 26, p.muted, p.bg);
+                c.draw_text(
+                    3,
+                    50,
+                    line4,
+                    26,
+                    if s.tentative_pin { p.warn } else { p.muted },
+                    p.bg,
+                );
             }
         }
 
@@ -2622,6 +2992,8 @@ pub mod st7735 {
         _bl: Output<'d>,
         last_state: Option<DisplayState>,
         last_chat_sig: u32,
+        shown_pair_sas: Option<u32>,
+        shown_confirm_seq: Option<u32>,
     }
 
     impl<'d> St7735Tft<'d> {
@@ -2651,6 +3023,8 @@ pub mod st7735 {
                 _bl: bl,
                 last_state: None,
                 last_chat_sig: 0,
+                shown_pair_sas: None,
+                shown_confirm_seq: None,
             };
 
             tft.write_cmd(0x01); // SWRESET
@@ -2810,6 +3184,8 @@ pub mod st7735 {
         fn render_boot_splash(&mut self) -> SplashOutcome {
             self.draw_boot_splash();
             self.last_state = None;
+            self.shown_pair_sas = None;
+            self.shown_confirm_seq = None;
             SplashOutcome::Shown
         }
 
@@ -2836,17 +3212,20 @@ pub mod st7735 {
                 }
                 y += BAND_ROWS;
             }
+            self.shown_pair_sas = match s.modal {
+                ui_modal::UiModal::PairingSasKey { sas, .. } => Some(sas),
+                _ => None,
+            };
+            self.shown_confirm_seq = s.modal.confirm_seq();
             true
         }
 
         fn visible_pair_sas(&mut self) -> Option<Option<u32>> {
-            Some(self.last_state.and_then(|st| {
-                if st.fault_reason.is_none() && st.pending_pairing {
-                    st.pair_sas
-                } else {
-                    None
-                }
-            }))
+            Some(self.shown_pair_sas)
+        }
+
+        fn visible_confirm_seq(&mut self) -> Option<Option<u32>> {
+            Some(self.shown_confirm_seq)
         }
 
         fn dump_diagnostics(&mut self, include_fb: bool, emit: &mut dyn FnMut(&str)) {

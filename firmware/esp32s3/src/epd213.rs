@@ -193,7 +193,9 @@ pub struct Jd79656Epaper<'d> {
     last_hash: u32,
     last_sig_hash: u32,
     last_fault_key: u32,
+    last_modal_fp: u32,
     last_pair_sas: Option<u32>,
+    last_confirm_seq: Option<u32>,
     last_page_theme: u8,
     spi_errors: u32,
     last_refresh_ms: u32,
@@ -237,7 +239,9 @@ impl<'d> Jd79656Epaper<'d> {
             last_hash: 0,
             last_sig_hash: 0,
             last_fault_key: 0,
+            last_modal_fp: 0,
             last_pair_sas: None,
+            last_confirm_seq: None,
             last_page_theme: 0xFF,
             spi_errors: 0,
             last_refresh_ms: 0,
@@ -637,6 +641,8 @@ impl DisplaySink for Jd79656Epaper<'_> {
         }
         self.load_brand_splash_fb();
         self.last_pair_sas = None;
+        self.last_confirm_seq = None;
+        self.last_modal_fp = 0;
         if self.flush_panel() {
             SplashOutcome::Shown
         } else {
@@ -658,17 +664,23 @@ impl DisplaySink for Jd79656Epaper<'_> {
             };
         let sig_hash = kestrel_bench_app::epaper_significant_hash(s);
         let fault_key = kestrel_bench_app::display_fault_key(s);
+        let modal_fp = s.modal.epaper_hash_fingerprint();
         let user_switched = page_theme != self.last_page_theme;
 
-        if self.last_refresh.is_some() && sig_hash == self.last_sig_hash && !user_switched {
+        if self.last_refresh.is_some()
+            && sig_hash == self.last_sig_hash
+            && modal_fp == self.last_modal_fp
+            && !user_switched
+        {
             return true;
         }
+        let modal_changed = modal_fp != self.last_modal_fp;
         let pairing_changed = (s.pending_pairing && s.pair_sas != self.last_pair_sas)
             || (!s.pending_pairing && self.last_pair_sas.is_some());
         let fault_changed = fault_key != self.last_fault_key;
         let should_flush = match self.last_refresh {
             None => true,
-            Some(_) if user_switched || pairing_changed || fault_changed => true,
+            Some(_) if user_switched || modal_changed || pairing_changed || fault_changed => true,
             Some(prev) => prev.elapsed() >= Duration::from_millis(15_000),
         };
         if !should_flush || self.is_hw_busy() {
@@ -680,6 +692,84 @@ impl DisplaySink for Jd79656Epaper<'_> {
         let fg_w = !bg_w;
 
         self.clear_fb(bg_w);
+
+        // Full-screen pure-state focus modal (`D-1`, `A1`–`A8`, `MUST 2` Heltec local-confirm guard).
+        let family = kestrel_bench_app::ui_modal::DisplayFamily::EpaperHeltec250x122;
+        if let Some(plan) =
+            kestrel_bench_app::ui_modal::ModalRenderPlan::for_family(&s.modal, family)
+        {
+            let geom = family.geometry();
+            if plan.severity == kestrel_bench_app::ui_modal::ModalSeverity::Danger {
+                self.fill_rect(0, 0, WIDTH, 2, fg_w);
+                self.fill_rect(0, HEIGHT - 2, WIDTH, 2, fg_w);
+                self.fill_rect(0, 0, 2, HEIGHT, fg_w);
+                self.fill_rect(WIDTH - 2, 0, 2, HEIGHT, fg_w);
+            }
+            self.fill_rect(0, 0, WIDTH, 18, fg_w);
+            let hdr_x = WIDTH.saturating_sub(usize::from(plan.header.pixel_width(geom))) / 2;
+            self.draw_text(
+                hdr_x,
+                5,
+                usize::from(plan.header.scale),
+                plan.header.as_str(),
+                bg_w,
+                fg_w,
+            );
+
+            let pri_w = usize::from(plan.primary.pixel_width(geom));
+            let pri_x = WIDTH.saturating_sub(pri_w) / 2;
+            let pri_y = if plan.primary.scale >= 3 { 28 } else { 36 };
+            self.draw_text(
+                pri_x,
+                pri_y,
+                usize::from(plan.primary.scale),
+                plan.primary.as_str(),
+                fg_w,
+                bg_w,
+            );
+
+            if !plan.secondary.is_empty() {
+                let sec_w = usize::from(plan.secondary.pixel_width(geom));
+                let sec_x = WIDTH.saturating_sub(sec_w) / 2;
+                self.draw_text(
+                    sec_x,
+                    66,
+                    usize::from(plan.secondary.scale),
+                    plan.secondary.as_str(),
+                    fg_w,
+                    bg_w,
+                );
+            }
+
+            self.fill_rect(0, HEIGHT.saturating_sub(16), WIDTH, 16, fg_w);
+            let ftr_w = usize::from(plan.footer.pixel_width(geom));
+            let ftr_x = WIDTH.saturating_sub(ftr_w) / 2;
+            self.draw_text(
+                ftr_x,
+                HEIGHT.saturating_sub(11),
+                usize::from(plan.footer.scale),
+                plan.footer.as_str(),
+                bg_w,
+                fg_w,
+            );
+
+            let hash = self.fb_fnv1a();
+            if self.flush_panel() {
+                self.last_hash = hash;
+                self.last_sig_hash = sig_hash;
+                self.last_fault_key = fault_key;
+                self.last_modal_fp = modal_fp;
+                self.last_pair_sas = match s.modal {
+                    kestrel_bench_app::ui_modal::UiModal::PairingSasKey { sas, .. } => Some(sas),
+                    _ => None,
+                };
+                self.last_confirm_seq = s.modal.confirm_seq();
+                self.last_page_theme = page_theme;
+                self.last_refresh = Some(Instant::now());
+                return true;
+            }
+            return false;
+        }
 
         // Top inverted header bar (18 px high on 250×122 landscape).
         // Security: pending companion pairing SAS MUST ALWAYS take precedence over fault banners
@@ -947,7 +1037,9 @@ impl DisplaySink for Jd79656Epaper<'_> {
             self.last_hash = hash;
             self.last_sig_hash = sig_hash;
             self.last_fault_key = fault_key;
-            self.last_pair_sas = if s.pending_pairing { s.pair_sas } else { None };
+            self.last_modal_fp = modal_fp;
+            self.last_pair_sas = None;
+            self.last_confirm_seq = None;
             self.last_page_theme = page_theme;
             self.last_refresh = Some(Instant::now());
             true
@@ -962,6 +1054,15 @@ impl DisplaySink for Jd79656Epaper<'_> {
             None
         } else {
             self.last_pair_sas
+        })
+    }
+
+    fn visible_confirm_seq(&mut self) -> Option<Option<u32>> {
+        self.finish_pending_jd_pof();
+        Some(if !self.is_panel_present() || self.is_hw_busy() {
+            None
+        } else {
+            self.last_confirm_seq
         })
     }
 

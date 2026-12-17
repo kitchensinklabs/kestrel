@@ -11,8 +11,8 @@
 //!   beacons, DMs, group text, BLE, or gateway events cannot spoof or overwrite any modal.
 //! - **Strict total priority (`A3`, `M3`):**
 //!   `FaultWipe > ActionConfirm > PairingSasKey > EnrollOpen > Dashboard`.
-//! - **Single shared title & KEY/SAS table (`A4`, `A5`, `A6`, `M4`, `M6`, `M8`):**
-//!   [`ConfirmModalKind`], [`format_recovery_set_title`], [`format_bond_revoke_title`],
+//! - **Single shared title & KEY/SAS table (`A4`, `A5`, `A6`, `M4`, `M6`, `M8`, `M11`):**
+//!   [`ConfirmModalKind`], [`ConfirmTitle`], [`confirm_title`],
 //!   [`format_key_4x4x4x4`], [`format_key_bytes_4x4x4x4`], and [`format_sas_3x3`] all live in
 //!   `kestrel_core::companion` and are re-exported here so firmware modals and `kestrel-cli`
 //!   prompts cannot drift. Every key-bearing confirm renders the full 64-bit (`16-hex`)
@@ -25,8 +25,8 @@
 //!   boundaries at `60_000`, `30_000`, and `0` ms remaining.
 
 pub use kestrel_core::companion::{
-    format_bond_revoke_title, format_key_4x4x4x4, format_key_bytes_4x4x4x4,
-    format_recovery_set_title, format_sas_3x3, ConfirmModalKind, CONFIRM_TITLE_MAX_LEN,
+    confirm_title, format_key_4x4x4x4, format_key_bytes_4x4x4x4, format_sas_3x3, ConfirmModalKind,
+    ConfirmTitle, CONFIRM_TITLE_MAX_LEN,
 };
 
 /// Maximum ASCII byte length of a [`ConfirmModalState`] title or identifying detail line.
@@ -146,10 +146,7 @@ impl ConfirmModalState {
     }
 
     fn static_title(kind: ConfirmModalKind) -> ([u8; CONFIRM_TEXT_MAX_LEN], usize) {
-        let mut buf = [b' '; CONFIRM_TEXT_MAX_LEN];
-        let mut len = 0usize;
-        push_str(&mut buf, &mut len, kind.title());
-        (buf, len)
+        confirm_title(kind, 0).raw()
     }
 
     fn key8_detail(key8: &[u8; 8]) -> ([u8; CONFIRM_TEXT_MAX_LEN], usize) {
@@ -224,7 +221,7 @@ impl ConfirmModalState {
     /// `XXXX-XXXX-XXXX-XXXX` anchor fingerprint (`A4`, `A6`, `M8`).
     #[must_use]
     pub fn recovery_set(seq: u32, epoch: u16, anchor_key8: [u8; 8]) -> Self {
-        let (t_buf, t_len) = format_recovery_set_title(epoch);
+        let (t_buf, t_len) = confirm_title(ConfirmModalKind::RecoverySet, epoch).raw();
         let (d_buf, d_len) = Self::key8_detail(&anchor_key8);
         Self::build(
             seq,
@@ -293,7 +290,7 @@ impl ConfirmModalState {
     /// `XXXX-XXXX-XXXX-XXXX` slot key (`A4`, `A6`, `M8`).
     #[must_use]
     pub fn bond_revoke(seq: u32, slot_id: u8, slot_key8: [u8; 8]) -> Self {
-        let (t_buf, t_len) = format_bond_revoke_title(slot_id);
+        let (t_buf, t_len) = confirm_title(ConfirmModalKind::BondRevoke, u16::from(slot_id)).raw();
         let (d_buf, d_len) = Self::key8_detail(&slot_key8);
         Self::build(
             seq,
@@ -1832,7 +1829,7 @@ mod tests {
         let rows: [(DisplayFamily, &str, &str, &str, &str, &str, ControlPointer); 10] = [
             (
                 DisplayFamily::St7735TDongle160x80,
-                "T-DONGLE-S3",
+                "t-dongle-s3",
                 "HOLD BTN 1S=OK | TAP=NO",
                 "HOLD BTN 1S=OK | TAP=NO",
                 "WAITING FOR CLI...",
@@ -1841,7 +1838,7 @@ mod tests {
             ),
             (
                 DisplayFamily::OledT3S3_128x64,
-                "T3-S3",
+                "t3-s3",
                 "HOLD BOOT 1S  TAP=NO",
                 "HOLD BOOT 1S  TAP=NO",
                 "WAITING FOR CLI...",
@@ -1850,7 +1847,7 @@ mod tests {
             ),
             (
                 DisplayFamily::OledXiaoS3_128x64,
-                "XIAO-S3",
+                "xiao-s3",
                 "HOLD D1 1S=OK  TAP=NO",
                 "HOLD D1 1S=OK  TAP=NO",
                 "WAITING FOR CLI...",
@@ -1859,7 +1856,7 @@ mod tests {
             ),
             (
                 DisplayFamily::OledStationG2_128x64,
-                "STATION-G2",
+                "station-g2",
                 "HOLD USER 1S  TAP=NO",
                 "HOLD USER 1S  TAP=NO",
                 "WAITING FOR CLI...",
@@ -1868,7 +1865,7 @@ mod tests {
             ),
             (
                 DisplayFamily::EpaperTEcho200x200,
-                "T-ECHO",
+                "t-echo",
                 "HOLD BOTTOM BTN 1S=OK | TAP=NO",
                 "HOLD BOTTOM BTN 1S=OK | TAP=NO",
                 "WAITING FOR COMPANION...",
@@ -1877,7 +1874,7 @@ mod tests {
             ),
             (
                 DisplayFamily::EpaperTEchoLite192x176,
-                "T-ECHO-L",
+                "t-echo-lite",
                 "HOLD BOTTOM BTN 1S=OK | TAP=NO",
                 "HOLD BOTTOM BTN 1S=OK | TAP=NO",
                 "WAITING FOR COMPANION...",
@@ -1886,7 +1883,7 @@ mod tests {
             ),
             (
                 DisplayFamily::EpaperHeltec250x122,
-                "HELTEC-PAPER",
+                "heltec-paper",
                 "LOCAL CONFIRM DISABLED",
                 "LOCAL CONFIRM DISABLED",
                 "WAITING FOR COMPANION...",
@@ -1895,7 +1892,7 @@ mod tests {
             ),
             (
                 DisplayFamily::EpaperT5S3Pro480x270,
-                "T5-S3 PRO",
+                "t5s3-pro",
                 "HOLD BOOT 1S=OK | TAP=NO",
                 "HOLD BOOT 1S=OK | TAP=NO",
                 "WAITING FOR COMPANION...",
@@ -1904,7 +1901,7 @@ mod tests {
             ),
             (
                 DisplayFamily::TftTDeck320x240,
-                "T-DECK",
+                "t-deck",
                 "HOLD BALL 1S=OK | TAP=NO",
                 "HOLD BALL 1S=OK | TAP=NO",
                 "WAITING FOR COMPANION...",
@@ -1913,7 +1910,7 @@ mod tests {
             ),
             (
                 DisplayFamily::AmoledP4_568x1232,
-                "T-DISPLAY-P4",
+                "t-display-p4",
                 "HOLD PAIR+ 1S | TAP REJ",
                 "HOLD OK+ 1S | TAP REJ",
                 "WAITING FOR COMPANION...",
@@ -1936,5 +1933,9 @@ mod tests {
             assert!(!conf.contains("TAP OK+"));
             assert!(!pair.contains("CLK"));
         }
+        // Headless and unknown board names must return None.
+        assert_eq!(DisplayFamily::from_board_name("nrf52840-dongle"), None);
+        assert_eq!(DisplayFamily::from_board_name("dongle"), None);
+        assert_eq!(DisplayFamily::from_board_name("unknown-board"), None);
     }
 }

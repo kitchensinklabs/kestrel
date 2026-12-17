@@ -607,7 +607,9 @@ pub struct Ed047Epaper {
     last_hash: u32,
     last_sig_hash: u32,
     last_fault_key: u32,
+    last_modal_fp: u32,
     last_pair_sas: Option<u32>,
+    last_confirm_seq: Option<u32>,
     last_page_theme: u8,
     tps_rev: u8,
     core1_running: bool,
@@ -647,7 +649,9 @@ impl Ed047Epaper {
             last_hash: 0,
             last_sig_hash: 0,
             last_fault_key: 0,
+            last_modal_fp: 0,
             last_pair_sas: None,
+            last_confirm_seq: None,
             last_page_theme: 0xFF,
             tps_rev,
             core1_running,
@@ -775,6 +779,8 @@ impl DisplaySink for Ed047Epaper {
         );
         self.last_hash = self.fb_fnv1a();
         self.last_pair_sas = None;
+        self.last_confirm_seq = None;
+        self.last_modal_fp = 0;
         if self.submit_frame() {
             SplashOutcome::Shown
         } else {
@@ -795,21 +801,106 @@ impl DisplaySink for Ed047Epaper {
             };
         let sig_hash = kestrel_bench_app::epaper_significant_hash(s);
         let fault_key = kestrel_bench_app::display_fault_key(s);
+        let modal_fp = s.modal.epaper_hash_fingerprint();
         let user_switched = page_theme != self.last_page_theme;
 
-        if self.last_refresh.is_some() && sig_hash == self.last_sig_hash && !user_switched {
+        if self.last_refresh.is_some()
+            && sig_hash == self.last_sig_hash
+            && modal_fp == self.last_modal_fp
+            && !user_switched
+        {
             return true;
         }
+        let modal_changed = modal_fp != self.last_modal_fp;
         let pairing_changed = (s.pending_pairing && s.pair_sas != self.last_pair_sas)
             || (!s.pending_pairing && self.last_pair_sas.is_some());
         let fault_changed = fault_key != self.last_fault_key;
         let should_flush = match self.last_refresh {
             None => true,
-            Some(_) if pairing_changed || fault_changed => true,
+            Some(_) if modal_changed || pairing_changed || fault_changed => true,
             Some(prev) if user_switched => prev.elapsed() >= Duration::from_millis(2_500),
             Some(prev) => prev.elapsed() >= Duration::from_millis(6_000),
         };
         if !should_flush || self.is_refreshing() {
+            return false;
+        }
+
+        // Full-screen pure-state focus modal (`D-1`, `A1`–`A8`) rendered before any dashboard chrome.
+        let family = kestrel_bench_app::ui_modal::DisplayFamily::EpaperT5S3Pro480x270;
+        if let Some(plan) =
+            kestrel_bench_app::ui_modal::ModalRenderPlan::for_family(&s.modal, family)
+        {
+            let geom = family.geometry();
+            let bg_w = s.theme == UiTheme::Light;
+            let fg_w = !bg_w;
+            self.clear_fb(bg_w);
+            self.draw_box(0, 0, LOGICAL_W, LOGICAL_H, fg_w);
+            if plan.severity == kestrel_bench_app::ui_modal::ModalSeverity::Danger {
+                self.draw_box(3, 3, LOGICAL_W - 6, LOGICAL_H - 6, fg_w);
+            }
+            self.fill_rect(0, 0, LOGICAL_W, 36, fg_w);
+            let hdr_x = LOGICAL_W.saturating_sub(usize::from(plan.header.pixel_width(geom))) / 2;
+            self.draw_text(
+                hdr_x,
+                11,
+                usize::from(plan.header.scale),
+                plan.header.as_str(),
+                bg_w,
+                fg_w,
+            );
+
+            let pri_w = usize::from(plan.primary.pixel_width(geom));
+            let pri_x = LOGICAL_W.saturating_sub(pri_w) / 2;
+            let pri_y = if plan.primary.scale >= 4 { 72 } else { 88 };
+            self.draw_text(
+                pri_x,
+                pri_y,
+                usize::from(plan.primary.scale),
+                plan.primary.as_str(),
+                fg_w,
+                bg_w,
+            );
+
+            if !plan.secondary.is_empty() {
+                let sec_w = usize::from(plan.secondary.pixel_width(geom));
+                let sec_x = LOGICAL_W.saturating_sub(sec_w) / 2;
+                self.draw_text(
+                    sec_x,
+                    146,
+                    usize::from(plan.secondary.scale),
+                    plan.secondary.as_str(),
+                    fg_w,
+                    bg_w,
+                );
+            }
+
+            self.fill_rect(0, LOGICAL_H - 36, LOGICAL_W, 36, fg_w);
+            let ftr_w = usize::from(plan.footer.pixel_width(geom));
+            let ftr_x = LOGICAL_W.saturating_sub(ftr_w) / 2;
+            self.draw_text(
+                ftr_x,
+                LOGICAL_H - 25,
+                usize::from(plan.footer.scale),
+                plan.footer.as_str(),
+                bg_w,
+                fg_w,
+            );
+
+            let hash = self.fb_fnv1a();
+            if self.submit_frame() {
+                self.last_hash = hash;
+                self.last_sig_hash = sig_hash;
+                self.last_fault_key = fault_key;
+                self.last_modal_fp = modal_fp;
+                self.last_page_theme = page_theme;
+                self.last_pair_sas = match s.modal {
+                    kestrel_bench_app::ui_modal::UiModal::PairingSasKey { sas, .. } => Some(sas),
+                    _ => None,
+                };
+                self.last_confirm_seq = s.modal.confirm_seq();
+                self.last_refresh = Some(Instant::now());
+                return true;
+            }
             return false;
         }
 
@@ -1141,8 +1232,10 @@ impl DisplaySink for Ed047Epaper {
             self.last_hash = hash;
             self.last_sig_hash = sig_hash;
             self.last_fault_key = fault_key;
+            self.last_modal_fp = modal_fp;
             self.last_page_theme = page_theme;
-            self.last_pair_sas = if s.pending_pairing { s.pair_sas } else { None };
+            self.last_pair_sas = None;
+            self.last_confirm_seq = None;
             self.last_refresh = Some(Instant::now());
             true
         } else {
@@ -1158,6 +1251,17 @@ impl DisplaySink for Ed047Epaper {
                 None
             } else {
                 self.last_pair_sas
+            },
+        )
+    }
+
+    fn visible_confirm_seq(&mut self) -> Option<Option<u32>> {
+        // A7: fail closed while Core 1 is still painting the confirm modal or HV rails failed PG.
+        Some(
+            if !self.core1_running || self.is_refreshing() || !EPD_LAST_OK.load(Ordering::Acquire) {
+                None
+            } else {
+                self.last_confirm_seq
             },
         )
     }
