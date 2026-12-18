@@ -201,13 +201,25 @@ impl CryptoRng for Rng {
     }
 }
 
-#[derive(Default)]
 struct StoreState {
     map: HashMap<String, Vec<u8>>,
     writes: Vec<String>,
     fail_write_key: Option<&'static str>,
     io_error_once_on_read: Option<&'static str>,
     fail_factory_reset: bool,
+    wipe_flush_state: kestrel_bench_app::storage::WipeFlushState,
+}
+impl Default for StoreState {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            writes: Vec::new(),
+            fail_write_key: None,
+            io_error_once_on_read: None,
+            fail_factory_reset: false,
+            wipe_flush_state: kestrel_bench_app::storage::WipeFlushState::Complete,
+        }
+    }
 }
 struct Store(Rc<RefCell<StoreState>>);
 impl SecureStorage for Store {
@@ -248,6 +260,9 @@ impl PersistentStorage for Store {
         }
         st.map.clear();
         Ok(())
+    }
+    fn factory_reset_flush_state(&self) -> kestrel_bench_app::storage::WipeFlushState {
+        self.0.borrow().wipe_flush_state
     }
 }
 
@@ -15902,5 +15917,158 @@ fn wipe_w1_w2_w3_w4_w5_auto_reboot_fail_closed_persist_and_wholeness() {
         assert!(ent.is_fault_mode());
         assert!(!ent.open_enroll_window());
         assert!(!ent.set_companion_locked(true, false));
+    }
+}
+
+/// W-6: On asynchronous mirrored flash backends (nRF52840 MPSL timeslot flash), `@KS WIPE_OK`
+/// and clean auto-reboot MUST NOT fire until physical flash erase + `0xFF` read-back completes
+/// (`WipeFlushState::Complete`). A flush fault (`Failed`) or flush timeout (`WIPE_FLUSH_TIMEOUT_MS`)
+/// MUST report `@KS ERR wipe_not_durable` and NEVER reboot cleanly with stale keys!
+#[test]
+fn wipe_w6_async_mirrored_flash_durability_gates_wipe_ok_and_reboot() {
+    use kestrel_bench_app::storage::WipeFlushState;
+    use kestrel_bench_app::{WIPE_AUTO_REBOOT_DELAY_MS, WIPE_FLUSH_TIMEOUT_MS};
+
+    // 1. Companion BondedWipe: Pending -> Complete (delayed durability)
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let mut r = rig_with_store("nrf52840-dongle", NodeRole::Client, store.clone());
+        let mut sess = pair_companion(&mut r, 0xD1);
+        store.borrow_mut().wipe_flush_state = WipeFlushState::Pending;
+
+        assert_eq!(
+            companion_cmd(&mut r, &mut sess, "wipe"),
+            "ok confirm_on_device"
+        );
+        r.clear_out();
+        let wseq = r.app.pending_confirm_armed_on_press();
+        assert!(r.app.confirm_pending_action_if_armed(wseq));
+
+        // Still Pending: NO `@KS WIPE_OK`, NO reboot even past `WIPE_AUTO_REBOOT_DELAY_MS`!
+        assert!(
+            !r.out().contains("@KS WIPE_OK"),
+            "W-6: must NOT emit @KS WIPE_OK while flash erase is Pending, got: {}",
+            r.out()
+        );
+        assert!(r.app.wipe_flush_pending());
+        assert!(!r.app.reboot_scheduled());
+        r.sh.now
+            .set(r.sh.now.get().saturating_add(WIPE_AUTO_REBOOT_DELAY_MS * 4));
+        r.app.poll();
+        assert!(!r.out().contains("@KS WIPE_OK"));
+        assert!(!r.app.reboot_scheduled() && !r.app.reboot_requested());
+
+        // Physical flash erase + 0xFF read-back finishes -> NOW emit `@KS WIPE_OK` & schedule reboot!
+        store.borrow_mut().wipe_flush_state = WipeFlushState::Complete;
+        r.sh.now.set(r.sh.now.get().saturating_add(10));
+        r.app.poll();
+        assert!(
+            r.out().contains("@KS WIPE_OK"),
+            "W-6: must emit @KS WIPE_OK once flash erase is Complete, got: {}",
+            r.out()
+        );
+        assert!(!r.app.wipe_flush_pending());
+        assert!(r.app.reboot_scheduled());
+        assert!(!r.app.reboot_requested());
+        r.sh.now
+            .set(r.sh.now.get().saturating_add(WIPE_AUTO_REBOOT_DELAY_MS));
+        assert!(r.app.reboot_requested());
+
+        // Late defense-in-depth firmware abort (`abort_pending_reboot`) must disarm reboot cleanly!
+        r.app.abort_pending_reboot();
+        assert!(!r.app.reboot_scheduled() && !r.app.reboot_requested());
+    }
+
+    // 2. Companion BondedWipe: Pending -> Failed (MPSL flush fault) -> `@KS ERR wipe_not_durable`, NO reboot!
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let mut r = rig_with_store("nrf52840-dongle", NodeRole::Client, store.clone());
+        let mut sess = pair_companion(&mut r, 0xD2);
+        store.borrow_mut().wipe_flush_state = WipeFlushState::Pending;
+
+        assert_eq!(
+            companion_cmd(&mut r, &mut sess, "wipe"),
+            "ok confirm_on_device"
+        );
+        r.clear_out();
+        let wseq = r.app.pending_confirm_armed_on_press();
+        assert!(r.app.confirm_pending_action_if_armed(wseq));
+        assert!(r.app.wipe_flush_pending());
+
+        store.borrow_mut().wipe_flush_state = WipeFlushState::Failed;
+        r.sh.now.set(r.sh.now.get().saturating_add(20));
+        r.app.poll();
+        assert!(
+            r.out().contains("@KS ERR wipe_not_durable"),
+            "W-6: flush fault must emit @KS ERR wipe_not_durable, got: {}",
+            r.out()
+        );
+        assert!(!r.out().contains("@KS WIPE_OK"));
+        assert!(!r.app.wipe_flush_pending());
+        r.sh.now
+            .set(r.sh.now.get().saturating_add(WIPE_AUTO_REBOOT_DELAY_MS * 4));
+        assert!(!r.app.reboot_scheduled() && !r.app.reboot_requested());
+    }
+
+    // 3. Companion BondedWipe: Pending -> Timeout (`WIPE_FLUSH_TIMEOUT_MS` BLE starvation) -> NO reboot!
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let mut r = rig_with_store("nrf52840-dongle", NodeRole::Client, store.clone());
+        let mut sess = pair_companion(&mut r, 0xD3);
+        store.borrow_mut().wipe_flush_state = WipeFlushState::Pending;
+
+        assert_eq!(
+            companion_cmd(&mut r, &mut sess, "wipe"),
+            "ok confirm_on_device"
+        );
+        r.clear_out();
+        let wseq = r.app.pending_confirm_armed_on_press();
+        assert!(r.app.confirm_pending_action_if_armed(wseq));
+
+        r.sh.now
+            .set(r.sh.now.get().saturating_add(WIPE_FLUSH_TIMEOUT_MS - 1));
+        r.app.poll();
+        assert!(r.app.wipe_flush_pending());
+        assert!(!r.out().contains("@KS WIPE_OK") && !r.out().contains("wipe_not_durable"));
+
+        r.sh.now.set(r.sh.now.get().saturating_add(1));
+        r.app.poll();
+        assert!(
+            r.out().contains("@KS ERR wipe_not_durable"),
+            "W-6: flush timeout must emit @KS ERR wipe_not_durable, got: {}",
+            r.out()
+        );
+        assert!(!r.out().contains("@KS WIPE_OK"));
+        assert!(!r.app.reboot_scheduled() && !r.app.reboot_requested());
+    }
+
+    // 4. 5 s physical `trigger_factory_reset_recovery`: Pending -> Complete & Pending -> Failed!
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let mut r = rig_with_store("nrf52840-dongle", NodeRole::Client, store.clone());
+        store.borrow_mut().wipe_flush_state = WipeFlushState::Pending;
+        r.clear_out();
+        assert!(r.app.trigger_factory_reset_recovery());
+        assert!(r.app.wipe_flush_pending());
+        assert!(!r.app.reboot_scheduled());
+        assert!(!r.out().contains("kenc_factory_reset=ok"));
+
+        store.borrow_mut().wipe_flush_state = WipeFlushState::Complete;
+        r.sh.now.set(r.sh.now.get().saturating_add(50));
+        r.app.poll();
+        assert!(r.out().contains("kenc_factory_reset=ok rebooting=true"));
+        assert!(r.app.reboot_scheduled());
+
+        // Failed recovery flush must NEVER reboot!
+        let store2 = Rc::new(RefCell::new(StoreState::default()));
+        let mut r2 = rig_with_store("nrf52840-dongle", NodeRole::Client, store2.clone());
+        store2.borrow_mut().wipe_flush_state = WipeFlushState::Pending;
+        r2.clear_out();
+        assert!(r2.app.trigger_factory_reset_recovery());
+        store2.borrow_mut().wipe_flush_state = WipeFlushState::Failed;
+        r2.sh.now.set(r2.sh.now.get().saturating_add(50));
+        r2.app.poll();
+        assert!(r2.out().contains("kenc_factory_reset=err"));
+        assert!(!r2.app.reboot_scheduled() && !r2.app.reboot_requested());
     }
 }

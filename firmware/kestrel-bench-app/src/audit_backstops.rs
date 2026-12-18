@@ -135,8 +135,20 @@ impl CryptoRng for Rng {
         Ok(())
     }
 }
-#[derive(Default)]
-struct St(Rc<RefCell<HashMap<String, Vec<u8>>>>);
+struct St(
+    Rc<RefCell<HashMap<String, Vec<u8>>>>,
+    Cell<bool>,
+    Cell<storage::WipeFlushState>,
+);
+impl Default for St {
+    fn default() -> Self {
+        Self(
+            Rc::new(RefCell::new(HashMap::new())),
+            Cell::new(false),
+            Cell::new(storage::WipeFlushState::Complete),
+        )
+    }
+}
 impl SecureStorage for St {
     fn read(&self, key: &str, out: &mut [u8]) -> Result<usize, StorageError> {
         let m = self.0.borrow();
@@ -157,8 +169,14 @@ impl PersistentStorage for St {
         0
     }
     fn factory_reset(&mut self) -> Result<(), StorageError> {
+        if self.1.get() {
+            return Err(StorageError::Io);
+        }
         self.0.borrow_mut().clear();
         Ok(())
+    }
+    fn factory_reset_flush_state(&self) -> storage::WipeFlushState {
+        self.2.get()
     }
 }
 
@@ -1948,4 +1966,444 @@ fn probe_v6_cad_busy_defers_exactly_four_times_with_min_backoff() {
             "V6: each deferral must wait >= 120 ms: {log:?}"
         );
     }
+}
+
+/// W-7 (audit X01, X03, X05, X10–X12): during `Admin::FactoryReset`'s 4 s TX-drain window
+/// (`storage_ok == false && fault_mode == None`), EVERY persistent mutation (`unpair`, armed
+/// `RecoveryClear` confirm, `set_configured_mesh_id`, `add_ble_bridge_allow`, `del_ble_bridge_allow`,
+/// `clear_ble_bridge_allow`, `set_ble_lora_bridge`, `set_ble_uplink_target`, `set_region_profile`)
+/// MUST fail closed with zero RAM mutation; AND a failed admin `FactoryReset` erase replies
+/// `ADMIN_ERR factory_reset_failed`, latches `FACTORY RESET`, and NEVER schedules auto-reboot!
+#[test]
+fn w7_drain_window_blocks_all_persistent_mutations_and_failed_admin_reset_no_reboot() {
+    let (mut app, sh) = boot(Some(0));
+    let mut admin = KestrelNode::<16, 8, 2>::new(
+        NodeIdentity::from_seeds([0x81; 32], [0x82; 32]).unwrap(),
+        NodeRole::Client,
+        1,
+        1_000,
+    )
+    .unwrap();
+    let admin_id = *admin.identity().node_id();
+
+    let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+    let bn = admin.send_beacon(&[], 0, false, &mut buf).unwrap();
+    rf_rx(&mut app, &sh, &buf[..bn]);
+    install_dm_pair_with_app(&mut admin, &mut app, 0x83);
+    app.node.keystore_mut().promote_to_pinned(admin_id).unwrap();
+    app.admin_gate
+        .add_admin_pubkey(*admin.identity().ed_pub(), false)
+        .unwrap();
+
+    // 1. Pair a bonded companion slot 0 (with recovery anchor) AND pre-seed 1 BLE allow-list peer.
+    assert!(app.open_enroll_window());
+    let mut hs = CompanionHandshakeV2::new_initiator([0x91; 32], [0x92; 32], [0x93; 16]).unwrap();
+    let mut m1 = [0u8; 32];
+    let n1 = hs.write_msg1(&mut m1).unwrap();
+    sh.out.borrow_mut().clear();
+    sh.input
+        .borrow_mut()
+        .extend(std::format!("@KS XX1V2 {}\n", hex_bytes(&m1[..n1])).bytes());
+    sh.now.set(2_000);
+    app.poll();
+    let xx2_hex = sh
+        .out
+        .borrow()
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("@KS XX2V2 "))
+        .unwrap()
+        .to_string();
+    hs.read_msg2(&unhex(&xx2_hex)).unwrap();
+    let mut m3 = [0u8; 80];
+    let (n3, pend) = hs.write_msg3(&mut m3).unwrap();
+    sh.out.borrow_mut().clear();
+    sh.input
+        .borrow_mut()
+        .extend(std::format!("@KS XX3V2 {}\n", hex_bytes(&m3[..n3])).bytes());
+    sh.now.set(2_010);
+    app.poll();
+    let sas_line = sh
+        .out
+        .borrow()
+        .lines()
+        .find(|l| l.trim().starts_with("@KS SASV2 "))
+        .unwrap()
+        .to_string();
+    let mut nonce_r = [0u8; 16];
+    nonce_r.copy_from_slice(&unhex(sas_line.split_whitespace().last().unwrap()));
+    let mut sess = pend.verify_reveal(nonce_r).unwrap();
+    assert!(app.confirm_companion_pairing(false));
+    sh.input.borrow_mut().extend(b"@KS PINNED enroll\n");
+    sh.now.set(2_020);
+    app.poll();
+
+    // Helper: send an encrypted companion command and return plaintext reply.
+    let send_comp = |app: &mut A, sh: &Rc<Sh>, sess: &mut CompanionSession, cmd: &str| -> String {
+        let mut ct = [0u8; 512];
+        let n = sess.encrypt_message(cmd.as_bytes(), &mut ct).unwrap();
+        sh.out.borrow_mut().clear();
+        sh.input
+            .borrow_mut()
+            .extend(std::format!("@KS MSG {}\n", hex_bytes(&ct[..n])).bytes());
+        sh.now.set(sh.now.get() + 10);
+        app.poll();
+        let rep_hex = sh
+            .out
+            .borrow()
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("@KS MSG "))
+            .unwrap_or_else(|| panic!("no companion reply for `{cmd}`, out={}", sh.out.borrow()))
+            .to_string();
+        let mut pt = [0u8; 512];
+        let pn = sess.decrypt_message(&unhex(&rep_hex), &mut pt).unwrap();
+        String::from_utf8_lossy(&pt[..pn]).into_owned()
+    };
+
+    // Commit enrollment (`enroll_commit 00`) so slot 0 is bonded and `sess` enters Bonded mode!
+    let digest_hex = hex_bytes(&app.compute_trust_digest());
+    let ec_rep = send_comp(
+        &mut app,
+        &sh,
+        &mut sess,
+        &std::format!("enroll_commit 00 accept_existing {digest_hex}"),
+    );
+    assert!(
+        ec_rep.contains("ok confirm_on_device"),
+        "enroll_commit must arm confirm, got: {ec_rep}"
+    );
+    assert!(app.confirm_pending_action());
+    assert_eq!(app.companion.slots().len(), 1);
+
+    // Install a recovery anchor and arm `PendingPhysicalConfirm::RecoveryClear` BEFORE storage
+    // goes down so we can test X03 (confirm-time fail-closed check) directly!
+    let anchor = RecoveryAnchor::new(*admin.identity().ed_pub(), 1, false).unwrap();
+    app.companion.set_anchor(Some(anchor));
+    app.arm_pending_confirm(PendingPhysicalConfirm::RecoveryClear, sh.now.get());
+    assert!(app.add_ble_bridge_allow([0x99u8; 8]));
+    assert_eq!(app.ble_bridge_allow_len, 1);
+    assert_eq!(app.configured_mesh_id, None);
+    assert!(!app.ble_lora_bridge_enabled);
+    assert!(!app.ble_uplink_enabled());
+    assert!(app.ble_uplink_target_id().is_none());
+
+    // 2. Request admin challenge, then inject a FAILED `Admin::FactoryReset` flash erase (`X05`)!
+    let mut chal_cbor = [0u8; 64];
+    let clen = encode_admin_command(AdminCommand::RequestChallenge, &mut chal_cbor).unwrap();
+    let mut dm = [0u8; LORA_MAX_FRAME_LEN];
+    let dlen = admin
+        .send_dm_directed(
+            app.node_id(),
+            &chal_cbor[..clen],
+            1,
+            false,
+            false,
+            None,
+            sh.now.get(),
+            false,
+            &mut dm,
+        )
+        .unwrap();
+    let _ = take_tx(&sh);
+    rf_rx(&mut app, &sh, &dm[..dlen]);
+    for _ in 0..8 {
+        sh.now.set(sh.now.get() + 500);
+        app.poll();
+    }
+    let mut chal = [0u8; 16];
+    let mut got_chal = false;
+    for tx_f in take_tx(&sh) {
+        let mut pt = [0u8; 256];
+        let mut ack = [0u8; LORA_MAX_FRAME_LEN];
+        let mut rly = [0u8; LORA_MAX_FRAME_LEN];
+        let rep = admin.on_rx_frame(&tx_f, 6.0, sh.now.get(), &mut pt, &mut ack, &mut rly);
+        if let RxEvent::DmDelivered { plaintext_len, .. } = rep.event {
+            let txt = extract_text_from_cbor(&pt[..plaintext_len]);
+            if let Some(h) = txt.strip_prefix("ADMIN_CHAL ") {
+                chal.copy_from_slice(&unhex(h));
+                got_chal = true;
+            }
+        }
+    }
+    assert!(got_chal, "must receive admin challenge");
+
+    // Re-arm `RecoveryClear` in case poll aged it and force `factory_reset()` to FAIL!
+    app.arm_pending_confirm(PendingPhysicalConfirm::RecoveryClear, sh.now.get());
+    app.storage.1.set(true);
+
+    let mut fr_cbor = [0u8; 160];
+    let fr_clen =
+        encode_admin_command(AdminCommand::FactoryReset { challenge: chal }, &mut fr_cbor).unwrap();
+    let mut fr_dm = [0u8; LORA_MAX_FRAME_LEN];
+    let fr_dlen = admin
+        .send_dm_directed(
+            app.node_id(),
+            &fr_cbor[..fr_clen],
+            1,
+            false,
+            false,
+            None,
+            sh.now.get(),
+            false,
+            &mut fr_dm,
+        )
+        .unwrap();
+    let _ = take_tx(&sh);
+    rf_rx(&mut app, &sh, &fr_dm[..fr_dlen]);
+
+    // 3. Inside the pre-halt TX-drain window (`storage_ok == false`, `fault_mode == None`):
+    //    drive EVERY persistent mutation and assert fail-closed + ZERO RAM mutation!
+    assert!(!app.is_fault_mode());
+    assert!(!app.storage_ok);
+
+    // X01: `unpair` MUST fail closed (`err unpair_persist_failed`) and keep slot 0 intact in RAM!
+    let unpair_rep = send_comp(&mut app, &sh, &mut sess, "unpair");
+    assert!(
+        unpair_rep.contains("err unpair_persist_failed"),
+        "X01: unpair must fail closed while flash is down, got: {unpair_rep}"
+    );
+    assert_eq!(
+        app.companion.slots().len(),
+        1,
+        "X01: failed unpair must not drop bonded slot in RAM"
+    );
+
+    // X03: Armed `RecoveryClear` physical confirm MUST fail closed and keep recovery anchor in RAM!
+    assert!(
+        !app.confirm_pending_action(),
+        "X03: RecoveryClear confirm must fail closed while flash is down"
+    );
+    assert!(
+        app.companion.anchor().is_some(),
+        "X03: failed RecoveryClear must not clear recovery anchor in RAM"
+    );
+
+    // X10, X11, X12 + all remaining `persist_ble_cfg_strict` setters: ALL fail closed, zero RAM change!
+    assert!(
+        !app.set_configured_mesh_id(Some(0x1234_5678)),
+        "X10: set_configured_mesh_id must fail closed"
+    );
+    assert_eq!(
+        app.configured_mesh_id, None,
+        "X10: RAM mesh_id must not change"
+    );
+
+    assert!(
+        !app.add_ble_bridge_allow([0xAAu8; 8]),
+        "X11: add_ble_bridge_allow must fail closed"
+    );
+    assert_eq!(
+        app.ble_bridge_allow_len, 1,
+        "X11: RAM allowlist must not grow"
+    );
+
+    assert!(
+        !app.del_ble_bridge_allow([0x99u8; 8]),
+        "del_ble_bridge_allow must fail closed"
+    );
+    assert_eq!(app.ble_bridge_allow_len, 1, "RAM allowlist must not shrink");
+
+    assert!(
+        !app.clear_ble_bridge_allow(),
+        "clear_ble_bridge_allow must fail closed"
+    );
+    assert_eq!(app.ble_bridge_allow_len, 1, "RAM allowlist must not clear");
+
+    assert!(
+        !app.set_ble_lora_bridge(true),
+        "set_ble_lora_bridge must fail closed"
+    );
+    assert!(
+        !app.ble_lora_bridge_enabled,
+        "RAM ble_lora_bridge must not flip"
+    );
+
+    assert!(
+        !app.set_ble_uplink_target(true, Some([0xBBu8; 8])),
+        "X12: set_ble_uplink_target must fail closed"
+    );
+    assert!(
+        !app.ble_uplink_enabled() && app.ble_uplink_target_id().is_none(),
+        "X12: RAM uplink config must not change"
+    );
+
+    // 4. X05: Drain past the 4 s admin reply deadline -> `ADMIN_ERR factory_reset_failed`,
+    //    `fault_mode` latched, and NO clean auto-reboot scheduled or requested!
+    for _ in 0..10 {
+        sh.now.set(sh.now.get() + 500);
+        app.poll();
+    }
+    let mut replies = Vec::new();
+    for tx_f in take_tx(&sh) {
+        let mut pt = [0u8; 256];
+        let mut ack = [0u8; LORA_MAX_FRAME_LEN];
+        let mut rly = [0u8; LORA_MAX_FRAME_LEN];
+        let rep = admin.on_rx_frame(&tx_f, 6.0, sh.now.get(), &mut pt, &mut ack, &mut rly);
+        if let RxEvent::DmDelivered { plaintext_len, .. } = rep.event {
+            replies.push(extract_text_from_cbor(&pt[..plaintext_len]).to_string());
+        }
+    }
+    assert!(
+        replies
+            .iter()
+            .any(|r| r.contains("ADMIN_ERR factory_reset_failed")),
+        "X05: failed admin FactoryReset must reply ADMIN_ERR, got {replies:?}"
+    );
+    assert!(
+        app.is_fault_mode(),
+        "X05: must latch fail-closed fault mode"
+    );
+    sh.now.set(sh.now.get() + WIPE_AUTO_REBOOT_DELAY_MS + 1_000);
+    app.poll();
+    assert!(
+        !app.reboot_scheduled() && !app.reboot_requested(),
+        "X05: failed admin FactoryReset must NEVER schedule or request auto-reboot"
+    );
+}
+
+/// W-6: Admin `FactoryReset` on an asynchronous flash backend (`Pending`) MUST NOT emit
+/// `ADMIN_OK factory_reset_erased` or schedule reboot until durability reaches `Complete`,
+/// and MUST emit `ADMIN_ERR factory_reset_failed` with NO reboot if flush reaches `Failed`.
+#[test]
+fn w6_admin_factory_reset_async_durability_gates_ok_and_reboot() {
+    for outcome_complete in [true, false] {
+        let (mut app, sh) = boot(Some(0));
+        let mut admin = KestrelNode::<16, 8, 2>::new(
+            NodeIdentity::from_seeds([0xA1; 32], [0xA2; 32]).unwrap(),
+            NodeRole::Client,
+            1,
+            1_000,
+        )
+        .unwrap();
+        let admin_id = *admin.identity().node_id();
+        let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+        let bn = admin.send_beacon(&[], 0, false, &mut buf).unwrap();
+        rf_rx(&mut app, &sh, &buf[..bn]);
+        install_dm_pair_with_app(&mut admin, &mut app, 0xA3);
+        app.node.keystore_mut().promote_to_pinned(admin_id).unwrap();
+        app.admin_gate
+            .add_admin_pubkey(*admin.identity().ed_pub(), false)
+            .unwrap();
+
+        let mut cbor = [0u8; 160];
+        let clen = encode_admin_command(AdminCommand::RequestChallenge, &mut cbor).unwrap();
+        let mut dm = [0u8; LORA_MAX_FRAME_LEN];
+        let dlen = admin
+            .send_dm_directed(
+                app.node_id(),
+                &cbor[..clen],
+                1,
+                false,
+                false,
+                None,
+                sh.now.get(),
+                false,
+                &mut dm,
+            )
+            .unwrap();
+        let _ = take_tx(&sh);
+        rf_rx(&mut app, &sh, &dm[..dlen]);
+        for _ in 0..8 {
+            sh.now.set(sh.now.get() + 500);
+            app.poll();
+        }
+        let mut chal = [0u8; 16];
+        for tx_f in take_tx(&sh) {
+            let mut pt = [0u8; 256];
+            let mut ack = [0u8; LORA_MAX_FRAME_LEN];
+            let mut rly = [0u8; LORA_MAX_FRAME_LEN];
+            let rep = admin.on_rx_frame(&tx_f, 6.0, sh.now.get(), &mut pt, &mut ack, &mut rly);
+            if let RxEvent::DmDelivered { plaintext_len, .. } = rep.event {
+                if let Some(h) =
+                    extract_text_from_cbor(&pt[..plaintext_len]).strip_prefix("ADMIN_CHAL ")
+                {
+                    chal.copy_from_slice(&unhex(h));
+                }
+            }
+        }
+
+        // Simulate nRF52840 MPSL async flash (`Pending` when `factory_reset()` returns).
+        app.storage.2.set(storage::WipeFlushState::Pending);
+        let fr_clen =
+            encode_admin_command(AdminCommand::FactoryReset { challenge: chal }, &mut cbor)
+                .unwrap();
+        let fr_dlen = admin
+            .send_dm_directed(
+                app.node_id(),
+                &cbor[..fr_clen],
+                1,
+                false,
+                false,
+                None,
+                sh.now.get(),
+                false,
+                &mut dm,
+            )
+            .unwrap();
+        let _ = take_tx(&sh);
+        rf_rx(&mut app, &sh, &dm[..fr_dlen]);
+
+        // While Pending: must NOT schedule reboot or send ADMIN_OK!
+        assert!(app.wipe_flush_pending());
+        for _ in 0..4 {
+            sh.now.set(sh.now.get() + 500);
+            app.poll();
+        }
+        assert!(!app.reboot_scheduled());
+        for tx_f in take_tx(&sh) {
+            let mut pt = [0u8; 256];
+            let mut ack = [0u8; LORA_MAX_FRAME_LEN];
+            let mut rly = [0u8; LORA_MAX_FRAME_LEN];
+            let rep = admin.on_rx_frame(&tx_f, 6.0, sh.now.get(), &mut pt, &mut ack, &mut rly);
+            if let RxEvent::DmDelivered { plaintext_len, .. } = rep.event {
+                let txt = extract_text_from_cbor(&pt[..plaintext_len]);
+                assert!(
+                    !txt.contains("ADMIN_OK"),
+                    "W-6: must NOT send ADMIN_OK while flash erase is Pending, got: {txt}"
+                );
+            }
+        }
+
+        // Resolve async flush to Complete or Failed.
+        app.storage.2.set(if outcome_complete {
+            storage::WipeFlushState::Complete
+        } else {
+            storage::WipeFlushState::Failed
+        });
+        for _ in 0..10 {
+            sh.now.set(sh.now.get() + 500);
+            app.poll();
+        }
+        let mut final_replies = Vec::new();
+        for tx_f in take_tx(&sh) {
+            let mut pt = [0u8; 256];
+            let mut ack = [0u8; LORA_MAX_FRAME_LEN];
+            let mut rly = [0u8; LORA_MAX_FRAME_LEN];
+            let rep = admin.on_rx_frame(&tx_f, 6.0, sh.now.get(), &mut pt, &mut ack, &mut rly);
+            if let RxEvent::DmDelivered { plaintext_len, .. } = rep.event {
+                final_replies.push(extract_text_from_cbor(&pt[..plaintext_len]).to_string());
+            }
+        }
+        if outcome_complete {
+            assert!(final_replies
+                .iter()
+                .any(|r| r.contains("ADMIN_OK factory_reset_erased")));
+            sh.now.set(sh.now.get() + WIPE_AUTO_REBOOT_DELAY_MS);
+            assert!(app.reboot_scheduled() && app.reboot_requested());
+        } else {
+            assert!(final_replies
+                .iter()
+                .any(|r| r.contains("ADMIN_ERR factory_reset_failed")));
+            sh.now.set(sh.now.get() + WIPE_AUTO_REBOOT_DELAY_MS + 1_000);
+            assert!(!app.reboot_scheduled() && !app.reboot_requested());
+        }
+    }
+}
+
+fn hex_bytes(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len() * 2);
+    for &byte in b {
+        use core::fmt::Write as _;
+        let _ = write!(s, "{byte:02x}");
+    }
+    s
 }

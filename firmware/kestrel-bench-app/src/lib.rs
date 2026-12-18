@@ -813,6 +813,31 @@ pub const BOOT_SPLASH_MAX_HOLD_MS: u64 = 6_000;
 /// firmware triggers a clean software reboot so `@KS WIPE_OK` and display state flush cleanly
 /// to the host before USB/UART resets (`W-1`, `W-4`).
 pub const WIPE_AUTO_REBOOT_DELAY_MS: u64 = 250;
+/// Maximum time (`10 s`) to wait for an asynchronous mirrored flash backend (e.g. nRF52840 MPSL
+/// timeslot flash) to finish physical erase + `0xFF` read-back verification before declaring the
+/// wipe non-durable (`W-6`).
+pub const WIPE_FLUSH_TIMEOUT_MS: u64 = 10_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingWipeKind {
+    Companion,
+    Recovery,
+    #[cfg(feature = "debug-plaintext-cli")]
+    DebugCli,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WipeOutcome {
+    Durable,
+    EraseErr,
+    NotDurable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingWipeFlush {
+    kind: PendingWipeKind,
+    deadline_ms: u64,
+}
 
 /// Bit 2 of `ui_prefs.bin` flags byte (`flags & 0x04`): owner opt-in for showing the K-wing brand
 /// mark once true soft power-off lands (Logo Ruling 4; defaults to `false` = blank off-state).
@@ -2276,10 +2301,14 @@ pub struct BenchApp<
     gateway_peers: [Option<[u8; 8]>; 4],
     /// Deadline to finalize admin `FactoryReset` (wipe RAM + latch fault) after the reply transmits (`KC-24`).
     pending_factory_reset_halt_ms: Option<u64>,
-    /// Whether the queued admin `FactoryReset` flash erase succeeded (`W-1`: auto-reboot only on clean erase).
+    /// Whether the queued admin `FactoryReset` flash erase succeeded durably (`W-1`, `W-6`).
     pending_factory_reset_erased: bool,
+    /// Deferred admin `FactoryReset` reply awaiting asynchronous physical flash durability (`W-6`).
+    pending_admin_wipe_flush: Option<([u8; 8], u64)>,
+    /// Deferred companion/recovery/debug wipe awaiting asynchronous physical flash durability (`W-6`).
+    pending_wipe_flush: Option<PendingWipeFlush>,
     /// Scheduled monotonic timestamp (`ms`) at which board firmware must perform a clean software
-    /// reboot after flushing `@KS WIPE_OK` / recovery status (`W-1`, `W-4`).
+    /// reboot after flushing `@KS WIPE_OK` / recovery status (`W-1`, `W-4`, `W-6`).
     pending_reboot_at_ms: Option<u64>,
     last_replay_save_ms: u64,
     replay_saves_hour_start_ms: u64,
@@ -2654,6 +2683,8 @@ impl<
             gateway_peers: [None; 4],
             pending_factory_reset_halt_ms: None,
             pending_factory_reset_erased: false,
+            pending_admin_wipe_flush: None,
+            pending_wipe_flush: None,
             pending_reboot_at_ms: None,
             last_replay_save_ms: boot_ms,
             replay_saves_hour_start_ms: boot_ms,
@@ -5491,8 +5522,18 @@ impl<
         self.pending_reboot_at_ms = Some(now.saturating_add(WIPE_AUTO_REBOOT_DELAY_MS).max(1));
     }
 
+    /// Abort a previously scheduled reboot if the board firmware's final pre-reset durability
+    /// check detects a late flash flush fault (`W-6`).
+    pub fn abort_pending_reboot(&mut self) {
+        self.pending_reboot_at_ms = None;
+        self.fault_mode = Some("FACTORY RESET");
+        self.write_headline_raw("FACTORY RESET ERR");
+        self.write_last_msg_raw("Erase failed - reboot");
+        self.display_dirty = true;
+    }
+
     /// Returns `true` once a post-wipe clean software reboot is due (after the bounded flush
-    /// delay so `@KS WIPE_OK` and display status finish flushing to the host, `W-1`/`W-4`).
+    /// delay so `@KS WIPE_OK` and display status finish flushing to the host, `W-1`/`W-4`/`W-6`).
     #[must_use]
     pub fn reboot_requested(&self) -> bool {
         self.pending_reboot_at_ms
@@ -5504,6 +5545,74 @@ impl<
     #[must_use]
     pub fn reboot_scheduled(&self) -> bool {
         self.pending_reboot_at_ms.is_some()
+    }
+
+    /// Returns `true` while an asynchronous flash backend is still flushing/verifying a wipe (`W-6`).
+    #[must_use]
+    pub fn wipe_flush_pending(&self) -> bool {
+        self.pending_wipe_flush.is_some() || self.pending_admin_wipe_flush.is_some()
+    }
+
+    fn finalize_wipe_outcome(&mut self, kind: PendingWipeKind, outcome: WipeOutcome, now: u64) {
+        match outcome {
+            WipeOutcome::Durable => {
+                self.schedule_clean_reboot(now);
+                match kind {
+                    PendingWipeKind::Companion => {
+                        self.write_headline_raw("WIPE OK");
+                        self.write_last_msg_raw("Rebooting clean...");
+                        let _ = writeln!(ConsoleWriter(&mut self.console), "@KS WIPE_OK");
+                    }
+                    PendingWipeKind::Recovery => {
+                        self.write_headline_raw("WIPE OK - REBOOTING");
+                        self.write_last_msg_raw("Starting fresh...");
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL RECOVERY] kenc_factory_reset=ok rebooting=true"
+                        );
+                    }
+                    #[cfg(feature = "debug-plaintext-cli")]
+                    PendingWipeKind::DebugCli => {
+                        self.write_headline_raw("WIPE OK");
+                        self.write_last_msg_raw("Rebooting clean...");
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL FACTORY_RESET] wiped=true rebooting=true"
+                        );
+                    }
+                }
+            }
+            WipeOutcome::EraseErr | WipeOutcome::NotDurable => {
+                self.pending_reboot_at_ms = None;
+                self.write_headline_raw("FACTORY RESET ERR");
+                self.write_last_msg_raw("Erase failed - reboot");
+                match kind {
+                    PendingWipeKind::Companion => {
+                        let tag = if outcome == WipeOutcome::NotDurable {
+                            "wipe_not_durable"
+                        } else {
+                            "wipe_failed"
+                        };
+                        let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR {}", tag);
+                    }
+                    PendingWipeKind::Recovery => {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL RECOVERY] kenc_factory_reset=err"
+                        );
+                    }
+                    #[cfg(feature = "debug-plaintext-cli")]
+                    PendingWipeKind::DebugCli => {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL FACTORY_RESET] wiped=false rebooting=false"
+                        );
+                    }
+                }
+            }
+        }
+        self.display_dirty = true;
+        self.flush_display(now);
     }
 
     fn persist_companion_slots(&mut self, slots: &CompanionSlots) -> bool {
@@ -5566,17 +5675,36 @@ impl<
         self.node.clear_all_sessions();
         self.node.set_lora_tx_enabled(false);
         self.fault_mode = Some("FACTORY RESET");
-        if ok {
-            self.schedule_clean_reboot(now);
-            self.write_headline_raw("WIPE OK");
-            self.write_last_msg_raw("Rebooting clean...");
-        } else {
-            self.pending_reboot_at_ms = None;
-            self.write_headline_raw("FACTORY RESET ERR");
-            self.write_last_msg_raw("Erase failed - reboot");
+        self.pending_reboot_at_ms = None;
+        self.pending_wipe_flush = None;
+        if !ok {
+            self.finalize_wipe_outcome(PendingWipeKind::Companion, WipeOutcome::EraseErr, now);
+            return false;
         }
-        self.flush_display(now);
-        ok
+        match self.storage.factory_reset_flush_state() {
+            storage::WipeFlushState::Complete => {
+                self.finalize_wipe_outcome(PendingWipeKind::Companion, WipeOutcome::Durable, now);
+                true
+            }
+            storage::WipeFlushState::Pending => {
+                self.pending_wipe_flush = Some(PendingWipeFlush {
+                    kind: PendingWipeKind::Companion,
+                    deadline_ms: now.saturating_add(WIPE_FLUSH_TIMEOUT_MS),
+                });
+                self.write_headline_raw("WIPING FLASH...");
+                self.write_last_msg_raw("Please wait...");
+                self.flush_display(now);
+                true
+            }
+            storage::WipeFlushState::Failed => {
+                self.finalize_wipe_outcome(
+                    PendingWipeKind::Companion,
+                    WipeOutcome::NotDurable,
+                    now,
+                );
+                false
+            }
+        }
     }
 
     /// Physically confirm an armed non-SAS action (`EnrollCommit`, `RecoverUnpair`, `BondAdd`,
@@ -5709,13 +5837,7 @@ impl<
                 true
             }
             PendingPhysicalConfirm::EnrollWipe | PendingPhysicalConfirm::BondedWipe => {
-                let ok = self.execute_full_wipe(now);
-                if ok {
-                    let _ = writeln!(ConsoleWriter(&mut self.console), "@KS WIPE_OK");
-                } else {
-                    let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR wipe_failed");
-                }
-                ok
+                self.execute_full_wipe(now)
             }
             PendingPhysicalConfirm::RecoverySet { new_r_pub } => {
                 let next_epoch = self
@@ -6605,12 +6727,80 @@ impl<
         // 3. Drain scheduled TX queue
         self.drain_tx_queue(now);
 
+        // W-6: Resolve any in-flight asynchronous physical flash wipe BEFORE emitting `WIPE_OK`
+        // or scheduling a clean reboot (nRF52840 MPSL timeslot flash).
+        if let Some(pw) = self.pending_wipe_flush {
+            match self.storage.factory_reset_flush_state() {
+                storage::WipeFlushState::Complete => {
+                    self.pending_wipe_flush = None;
+                    self.finalize_wipe_outcome(pw.kind, WipeOutcome::Durable, now);
+                }
+                storage::WipeFlushState::Failed => {
+                    self.pending_wipe_flush = None;
+                    self.finalize_wipe_outcome(pw.kind, WipeOutcome::NotDurable, now);
+                }
+                storage::WipeFlushState::Pending => {
+                    if now >= pw.deadline_ms {
+                        self.pending_wipe_flush = None;
+                        self.finalize_wipe_outcome(pw.kind, WipeOutcome::NotDurable, now);
+                    }
+                }
+            }
+        }
+        if let Some((admin_id, flush_deadline)) = self.pending_admin_wipe_flush {
+            match self.storage.factory_reset_flush_state() {
+                storage::WipeFlushState::Complete => {
+                    self.pending_admin_wipe_flush = None;
+                    self.pending_factory_reset_erased = true;
+                    self.pending_factory_reset_halt_ms = Some(now.saturating_add(4_000));
+                    self.send_dm_reply_delayed(
+                        admin_id,
+                        "ADMIN_OK factory_reset_erased",
+                        now.saturating_add(400),
+                        now,
+                    );
+                    self.set_headline("FACTORY RESETTING");
+                    self.set_last_msg("Sending admin ack");
+                }
+                storage::WipeFlushState::Failed => {
+                    self.pending_admin_wipe_flush = None;
+                    self.pending_factory_reset_erased = false;
+                    self.pending_factory_reset_halt_ms = Some(now.saturating_add(4_000));
+                    self.send_dm_reply_delayed(
+                        admin_id,
+                        "ADMIN_ERR factory_reset_failed",
+                        now.saturating_add(400),
+                        now,
+                    );
+                    self.set_headline("FACTORY RESET ERR");
+                    self.set_last_msg("Halting - reboot");
+                }
+                storage::WipeFlushState::Pending => {
+                    if now >= flush_deadline {
+                        self.pending_admin_wipe_flush = None;
+                        self.pending_factory_reset_erased = false;
+                        self.pending_factory_reset_halt_ms = Some(now.saturating_add(4_000));
+                        self.send_dm_reply_delayed(
+                            admin_id,
+                            "ADMIN_ERR factory_reset_failed",
+                            now.saturating_add(400),
+                            now,
+                        );
+                        self.set_headline("FACTORY RESET ERR");
+                        self.set_last_msg("Halting - reboot");
+                    }
+                }
+            }
+        }
+
         // KC-24: Once an admin `FactoryReset` has transmitted its ACK + `ADMIN_OK` reply
         // (or the short flush deadline expires), zeroize RAM sessions/groups and latch fault mode.
         if let Some(halt_deadline) = self.pending_factory_reset_halt_ms {
             let tx_empty = self.tx_queue.iter().all(|s| !s.used);
             if tx_empty || now >= halt_deadline {
-                let erased = self.pending_factory_reset_erased;
+                let erased = self.pending_factory_reset_erased
+                    && self.storage.factory_reset_flush_state()
+                        == storage::WipeFlushState::Complete;
                 self.pending_factory_reset_halt_ms = None;
                 self.pending_factory_reset_erased = false;
                 self.node.clear_all_sessions();
@@ -7081,25 +7271,33 @@ impl<
         self.pending_confirm = None;
         self.node.set_lora_tx_enabled(false);
         self.fault_mode = Some("FACTORY RESET");
-        if ok {
-            self.schedule_clean_reboot(now);
-            self.write_headline_raw("WIPE OK - REBOOTING");
-            self.write_last_msg_raw("Starting fresh...");
-            let _ = writeln!(
-                ConsoleWriter(&mut self.console),
-                "[KESTREL RECOVERY] kenc_factory_reset=ok rebooting=true"
-            );
-        } else {
-            self.pending_reboot_at_ms = None;
-            self.write_headline_raw("FACTORY RESET ERR");
-            self.write_last_msg_raw("Erase failed - reboot");
-            let _ = writeln!(
-                ConsoleWriter(&mut self.console),
-                "[KESTREL RECOVERY] kenc_factory_reset=err"
-            );
+        self.pending_reboot_at_ms = None;
+        self.pending_wipe_flush = None;
+        if !ok {
+            self.finalize_wipe_outcome(PendingWipeKind::Recovery, WipeOutcome::EraseErr, now);
+            return false;
         }
-        self.display_dirty = true;
-        ok
+        match self.storage.factory_reset_flush_state() {
+            storage::WipeFlushState::Complete => {
+                self.finalize_wipe_outcome(PendingWipeKind::Recovery, WipeOutcome::Durable, now);
+                true
+            }
+            storage::WipeFlushState::Pending => {
+                self.pending_wipe_flush = Some(PendingWipeFlush {
+                    kind: PendingWipeKind::Recovery,
+                    deadline_ms: now.saturating_add(WIPE_FLUSH_TIMEOUT_MS),
+                });
+                self.write_headline_raw("WIPING FLASH...");
+                self.write_last_msg_raw("Please wait...");
+                self.display_dirty = true;
+                self.flush_display(now);
+                true
+            }
+            storage::WipeFlushState::Failed => {
+                self.finalize_wipe_outcome(PendingWipeKind::Recovery, WipeOutcome::NotDurable, now);
+                false
+            }
+        }
     }
 
     /// Return this node's persisted 64-bit cryptographic `NodeId`.
@@ -12537,21 +12735,41 @@ impl<
                 self.region_configured = false;
                 self.node.set_lora_tx_enabled(false);
                 self.fault_mode = Some("FACTORY RESET");
-                if ok {
-                    self.schedule_clean_reboot(now);
-                    self.write_headline_raw("WIPE OK");
-                    self.write_last_msg_raw("Rebooting clean...");
+                self.pending_reboot_at_ms = None;
+                self.pending_wipe_flush = None;
+                if !ok {
+                    self.finalize_wipe_outcome(
+                        PendingWipeKind::DebugCli,
+                        WipeOutcome::EraseErr,
+                        now,
+                    );
                 } else {
-                    self.pending_reboot_at_ms = None;
-                    self.write_headline_raw("FACTORY RESET ERR");
-                    self.write_last_msg_raw("Erase failed - reboot");
+                    match self.storage.factory_reset_flush_state() {
+                        storage::WipeFlushState::Complete => {
+                            self.finalize_wipe_outcome(
+                                PendingWipeKind::DebugCli,
+                                WipeOutcome::Durable,
+                                now,
+                            );
+                        }
+                        storage::WipeFlushState::Pending => {
+                            self.pending_wipe_flush = Some(PendingWipeFlush {
+                                kind: PendingWipeKind::DebugCli,
+                                deadline_ms: now.saturating_add(WIPE_FLUSH_TIMEOUT_MS),
+                            });
+                            self.write_headline_raw("WIPING FLASH...");
+                            self.write_last_msg_raw("Please wait...");
+                            self.flush_display(now);
+                        }
+                        storage::WipeFlushState::Failed => {
+                            self.finalize_wipe_outcome(
+                                PendingWipeKind::DebugCli,
+                                WipeOutcome::NotDurable,
+                                now,
+                            );
+                        }
+                    }
                 }
-                let _ = writeln!(
-                    ConsoleWriter(&mut self.console),
-                    "[KESTREL FACTORY_RESET] wiped={} rebooting={}",
-                    ok,
-                    ok
-                );
             }
             "txpwr" => {
                 if let Ok(dbm) = rest.parse::<i8>() {
@@ -15130,33 +15348,54 @@ impl<
                 );
             }
             Ok(AuthorizedAdminAction::FactoryReset { admin_id }) => {
-                // KA-39 / KA-54 / KC-24: Erase KENC flash immediately, queue the encrypted
-                // `ADMIN_OK` reply (while `fault_mode` is still None so both the ACK and reply
-                // actually transmit!), then finalize RAM wipe + `FACTORY RESET` fault latch
-                // once the TX queue drains (or after a short 4 s deadline).
+                // KA-39 / KA-54 / KC-24 / W-6: Erase KENC flash immediately; only queue `ADMIN_OK`
+                // once physical flash erase is durable (`Complete`). For asynchronous backends
+                // (nRF52840 MPSL), hold `pending_admin_wipe_flush` until durability is verified.
                 let erased = self.storage.factory_reset().is_ok();
                 // Security: `factory_reset` zeroizes the KENC DEK and poisons flash even on
-                // failure; disable storage AND schedule the fail-closed halt unconditionally once
-                // the admin reply drains so TX/region/sessions never stay live on poisoned flash.
+                // failure; disable storage unconditionally so TX/region/sessions never stay live
+                // on poisoned flash.
                 self.storage_ok = false;
-                self.pending_factory_reset_erased = erased;
-                self.pending_factory_reset_halt_ms = Some(now.saturating_add(4_000));
-                self.send_dm_reply_delayed(
-                    admin_id,
-                    if erased {
-                        "ADMIN_OK factory_reset_erased"
-                    } else {
-                        "ADMIN_ERR factory_reset_failed"
-                    },
-                    now.saturating_add(400),
-                    now,
-                );
-                if erased {
-                    self.set_headline("FACTORY RESETTING");
-                    self.set_last_msg("Sending admin ack");
+                let flush_state = if erased {
+                    self.storage.factory_reset_flush_state()
                 } else {
-                    self.set_headline("FACTORY RESET ERR");
-                    self.set_last_msg("Halting - reboot");
+                    storage::WipeFlushState::Failed
+                };
+                match flush_state {
+                    storage::WipeFlushState::Complete => {
+                        self.pending_admin_wipe_flush = None;
+                        self.pending_factory_reset_erased = true;
+                        self.pending_factory_reset_halt_ms = Some(now.saturating_add(4_000));
+                        self.send_dm_reply_delayed(
+                            admin_id,
+                            "ADMIN_OK factory_reset_erased",
+                            now.saturating_add(400),
+                            now,
+                        );
+                        self.set_headline("FACTORY RESETTING");
+                        self.set_last_msg("Sending admin ack");
+                    }
+                    storage::WipeFlushState::Pending => {
+                        self.pending_factory_reset_erased = false;
+                        self.pending_factory_reset_halt_ms = None;
+                        self.pending_admin_wipe_flush =
+                            Some((admin_id, now.saturating_add(WIPE_FLUSH_TIMEOUT_MS)));
+                        self.set_headline("WIPING FLASH...");
+                        self.set_last_msg("Please wait...");
+                    }
+                    storage::WipeFlushState::Failed => {
+                        self.pending_admin_wipe_flush = None;
+                        self.pending_factory_reset_erased = false;
+                        self.pending_factory_reset_halt_ms = Some(now.saturating_add(4_000));
+                        self.send_dm_reply_delayed(
+                            admin_id,
+                            "ADMIN_ERR factory_reset_failed",
+                            now.saturating_add(400),
+                            now,
+                        );
+                        self.set_headline("FACTORY RESET ERR");
+                        self.set_last_msg("Halting - reboot");
+                    }
                 }
                 #[cfg(feature = "debug-plaintext-cli")]
                 let _ = writeln!(

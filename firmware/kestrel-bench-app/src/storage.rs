@@ -115,6 +115,23 @@ fn erase_slot_sectors<F: RawFlash>(
     }
 }
 
+/// Durability state of a `factory_reset()` physical flash erase (`W-6`).
+///
+/// Synchronous NOR flash backends (ESP32-S3, ESP32-P4) erase flash before `factory_reset()`
+/// returns and report [`Self::Complete`] immediately. Asynchronous/mirrored backends (nRF52840
+/// MPSL timeslot flash) return [`Self::Pending`] until the background flush task has erased AND
+/// verified (`0xFF` read-back) every KENC sector on physical flash, [`Self::Complete`] once
+/// verified durable, or [`Self::Failed`] on a flush fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WipeFlushState {
+    /// Erase is durably committed and verified on physical flash.
+    Complete,
+    /// Erase is still flushing asynchronously to physical flash; do NOT emit `WIPE_OK` or reboot.
+    Pending,
+    /// Async physical flash erase faulted; fail closed without rebooting cleanly.
+    Failed,
+}
+
 /// Minimal 4 KiB NOR flash abstraction implemented by board firmware (`esp-storage`).
 pub trait RawFlash {
     /// Read `buf.len()` bytes starting at absolute flash byte offset `offset`.
@@ -123,6 +140,11 @@ pub trait RawFlash {
     fn erase_sector(&mut self, offset: u32) -> Result<(), StorageError>;
     /// Program `data` bytes starting at `offset` (caller guarantees prior erase).
     fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError>;
+    /// Query whether a prior `factory_reset()` erase sequence is durably committed on physical
+    /// flash (`W-6`). Synchronous backends default to [`WipeFlushState::Complete`].
+    fn wipe_flush_state(&self) -> WipeFlushState {
+        WipeFlushState::Complete
+    }
 }
 
 /// Extension trait over `SecureStorage` adding factory reset and generation metadata.
@@ -133,6 +155,10 @@ pub trait PersistentStorage: SecureStorage {
     fn generation(&self) -> u64;
     /// Erase all persisted sectors (identity, epochs, role, DEK).
     fn factory_reset(&mut self) -> Result<(), StorageError>;
+    /// Check whether a prior `factory_reset()` erase is durably committed on physical flash (`W-6`).
+    fn factory_reset_flush_state(&self) -> WipeFlushState {
+        WipeFlushState::Complete
+    }
     /// Mirror the active committed snapshot to both redundant flash slots (`KA-15`) so a
     /// single-slot bit flip after a monotonic epoch advance can never roll back `(epoch, seq)`.
     fn commit_dual_slot(&mut self) -> Result<(), StorageError> {
@@ -151,6 +177,10 @@ impl<T: PersistentStorage + ?Sized> PersistentStorage for &mut T {
 
     fn factory_reset(&mut self) -> Result<(), StorageError> {
         (**self).factory_reset()
+    }
+
+    fn factory_reset_flush_state(&self) -> WipeFlushState {
+        (**self).factory_reset_flush_state()
     }
 
     fn commit_dual_slot(&mut self) -> Result<(), StorageError> {
@@ -1035,6 +1065,12 @@ impl<F: RawFlash, G: CryptoRng> PersistentStorage for KencFlashStorage<F, G> {
         }
     }
 
+    fn factory_reset_flush_state(&self) -> WipeFlushState {
+        self.flash
+            .as_ref()
+            .map_or(WipeFlushState::Failed, RawFlash::wipe_flush_state)
+    }
+
     #[inline(never)]
     fn commit_dual_slot(&mut self) -> Result<(), StorageError> {
         if self.poisoned || self.dek.iter().all(|&b| b == 0) {
@@ -1295,6 +1331,14 @@ impl<F: RawFlash, G: CryptoRng> PersistentStorage for ResilientFlashStorage<F, G
                 }
             }
             Self::FaultNoFlash(err) => Err(*err),
+        }
+    }
+
+    fn factory_reset_flush_state(&self) -> WipeFlushState {
+        match self {
+            Self::Ready(inner) => inner.factory_reset_flush_state(),
+            Self::Fault { flash, .. } => flash.wipe_flush_state(),
+            Self::FaultNoFlash(_) => WipeFlushState::Failed,
         }
     }
 
