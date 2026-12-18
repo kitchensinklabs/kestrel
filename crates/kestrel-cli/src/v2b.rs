@@ -356,6 +356,32 @@ pub fn parse_bond_list_slot_key_grouped(reply: &str, slot_id: u8) -> Option<Stri
     None
 }
 
+/// Total host wait budget for a physical confirmation outcome (`90 s` device confirm window
+/// + up to `10 s` asynchronous flash wipe durability flush + serial margin = `115 s`, `S-3`).
+pub(crate) const CONFIRM_WAIT_SECS: u64 = 115;
+
+/// Map a physical wipe confirmation error into plain-English guidance when the radio reports
+/// an incomplete or non-durable flash erase (`ERR wipe_failed` / `ERR wipe_not_durable`),
+/// dropping any stale local pin so the next session never hits a spurious key mismatch (`R-2`).
+fn map_wipe_action_error(err: PhysicalActionError, radios_path: &Path, port_path: &str) -> String {
+    if let PhysicalActionError::DeviceRejected(ref msg) = err {
+        let code = if msg.ends_with("ERR wipe_not_durable") {
+            Some("ERR wipe_not_durable")
+        } else if msg.ends_with("ERR wipe_failed") {
+            Some("ERR wipe_failed")
+        } else {
+            None
+        };
+        if let Some(code) = code {
+            let _ = remove_pinned_radio(radios_path, port_path);
+            return format!(
+                "The flash erase did not finish ({code}). The radio is restarting into WIPE INCOMPLETE. Keep it powered and hold the radio button for 5 s to finish the wipe; this erases nothing beyond the wipe you asked for. If it loses power first, it may come back with its old keys — run `wipe` again."
+            );
+        }
+    }
+    err.into_message()
+}
+
 fn await_physical_action_classified<R: BufRead>(
     reader: &mut R,
     kind: kestrel_core::companion::ConfirmModalKind,
@@ -363,7 +389,6 @@ fn await_physical_action_classified<R: BufRead>(
     expected_detail: Option<&str>,
     expected_prefix: &str,
 ) -> Result<String, PhysicalActionError> {
-    const CONFIRM_WAIT_SECS: u64 = 100;
     let action_title = kestrel_core::companion::confirm_title(kind, arg);
     let action_label = action_title.as_str();
     let banner = format_confirm_prompt(kind, arg, expected_detail);
@@ -407,7 +432,7 @@ fn await_physical_action_classified<R: BufRead>(
     )))
 }
 
-/// Wait up to `100 s` for a host-isolated physical confirmation outcome (`@KS <expected_prefix>...`).
+/// Wait up to [`CONFIRM_WAIT_SECS`] (`115 s`) for a host-isolated physical confirmation outcome (`@KS <expected_prefix>...`).
 pub fn await_physical_action<R: BufRead>(
     reader: &mut R,
     kind: kestrel_core::companion::ConfirmModalKind,
@@ -890,13 +915,14 @@ pub fn run_enroll_flow<R: BufRead, W: Write>(
                 if w_reply != "ok confirm_on_device" {
                     return Err(format!("enroll_wipe rejected: {w_reply}"));
                 }
-                let ok_line = await_physical_action(
+                let ok_line = await_physical_action_classified(
                     reader,
                     kestrel_core::companion::ConfirmModalKind::EnrollWipe,
                     0,
                     None,
                     "WIPE_OK",
-                )?;
+                )
+                .map_err(|e| map_wipe_action_error(e, radios_path, port_path))?;
                 println!(
                     "[kestrel-cli] Radio wiped ({ok_line}) — device is auto-rebooting into clean factory state (~2 s). Once back up, hold the radio button 3 s to open ENROLL_WINDOW and re-run `enroll`."
                 );
@@ -1513,13 +1539,14 @@ pub fn run_bonded_v2b_subcommand<R: BufRead, W: Write>(
             if reply != "ok confirm_on_device" {
                 return Err(format!("wipe rejected: {reply}"));
             }
-            let ok_line = await_physical_action(
+            let ok_line = await_physical_action_classified(
                 reader,
                 kestrel_core::companion::ConfirmModalKind::BondedWipe,
                 0,
                 None,
                 "WIPE_OK",
-            )?;
+            )
+            .map_err(|e| map_wipe_action_error(e, radios_path, port_path))?;
             let _ = remove_pinned_radio(radios_path, port_path);
             println!(
                 "[kestrel-cli] Radio wiped cleanly ({ok_line}) — device is auto-rebooting into fresh factory state (~2 s)."
@@ -4178,6 +4205,187 @@ mod tests {
                 );
             }
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// R-2 + S-3 (`Y23`): `ERR wipe_failed` and `ERR wipe_not_durable` map to plain-English
+    /// `WIPE INCOMPLETE` recovery guidance (never "device rejected CONFIRM FULL WIPE?"), drop
+    /// the stale local pin, preserve pins on genuine user rejection, and pin the >= 110 s
+    /// wipe confirm wait budget (`90 s` window + `10 s` async flush + margin).
+    #[test]
+    #[allow(clippy::expect_used, clippy::indexing_slicing, clippy::too_many_lines)]
+    fn r2_s3_wipe_failure_guidance_drops_pin_and_wait_budget() {
+        use crate::lookup_pinned_radio;
+        use std::os::unix::net::UnixStream;
+
+        // S-3 / Y23: device window (90 s) + async flush deadline (10 s) + margin (>= 110 s).
+        const {
+            assert!(
+                CONFIRM_WAIT_SECS >= 110,
+                "S-3/Y23: CONFIRM_WAIT_SECS must cover 90 s window + 10 s flush + margin"
+            );
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "kestrel_r2_wipe_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let radios_p = dir.join("radios.json");
+
+        let make_bonded_pair = || {
+            let (c_sock, s_sock) = UnixStream::pair().expect("pair");
+            let mut chs = CompanionHandshakeV2::new_initiator([0x31; 32], [0x32; 32], [0x33; 16])
+                .expect("init");
+            let mut nhs = CompanionHandshakeV2::new_responder([0x41; 32], [0x42; 32], [0x43; 16])
+                .expect("resp");
+            let mut m1 = [0u8; 32];
+            let n1 = chs.write_msg1(&mut m1).expect("m1");
+            nhs.read_msg1(&m1[..n1]).expect("r1");
+            let mut m2 = [0u8; 128];
+            let n2 = nhs.write_msg2(&mut m2).expect("m2");
+            chs.read_msg2(&m2[..n2]).expect("r2");
+            let mut m3 = [0u8; 80];
+            let (n3, pend) = chs.write_msg3(&mut m3).expect("m3");
+            let (mut s_sess, nonce_r) = nhs.read_msg3(&m3[..n3]).expect("r3");
+            let mut c_sess = pend.verify_reveal(nonce_r).expect("rev");
+            s_sess.set_authorized(true);
+            c_sess.set_authorized(true);
+            (c_sock, s_sock, c_sess, s_sess)
+        };
+
+        // 1. Both `ERR wipe_failed` and `ERR wipe_not_durable` on `wipe` (BondedWipe):
+        for (port_tag, err_code) in [
+            ("/dev/mock_r2_wipe_failed", "ERR wipe_failed"),
+            ("/dev/mock_r2_wipe_not_durable", "ERR wipe_not_durable"),
+        ] {
+            save_pinned_radio(&radios_p, port_tag, &[0xAAu8; 32]).expect("save pin");
+            assert!(
+                lookup_pinned_radio(&radios_p, port_tag)
+                    .expect("lookup")
+                    .is_some(),
+                "pin should exist before wipe"
+            );
+
+            let (c_sock, s_sock, mut c_sess, mut s_sess) = make_bonded_pair();
+            let code_owned = err_code.to_string();
+            let srv = std::thread::spawn(move || {
+                let mut wr = s_sock.try_clone().expect("clone");
+                let mut rdr = BufReader::new(s_sock);
+                let c = mock_server_recv_msg(&mut rdr, &mut s_sess).expect("cmd");
+                assert_eq!(c, "wipe");
+                mock_server_send_msg(&mut wr, &mut s_sess, "ok confirm_on_device");
+                let _ = writeln!(wr, "@KS {code_owned}");
+                let _ = wr.flush();
+            });
+            let mut c_wr = c_sock.try_clone().expect("clone");
+            let mut c_rdr = BufReader::new(c_sock);
+            let res = run_bonded_v2b_subcommand(
+                &mut c_rdr,
+                &mut c_wr,
+                &mut c_sess,
+                "wipe",
+                &[],
+                &radios_p,
+                port_tag,
+                None,
+                KsrbKdfParams::FLOOR,
+                true,
+            );
+            assert!(srv.join().is_ok());
+            let err_msg = res.expect_err("incomplete wipe must return Err");
+            assert!(
+                !err_msg.contains("device rejected"),
+                "R-2: must not misreport incomplete wipe as user rejection: {err_msg}"
+            );
+            assert!(err_msg.contains(err_code), "missing error code: {err_msg}");
+            assert!(
+                err_msg.contains("did not finish") && err_msg.contains("WIPE INCOMPLETE"),
+                "missing plain-English state: {err_msg}"
+            );
+            assert!(
+                err_msg.contains("5 s") && err_msg.contains("erases nothing beyond"),
+                "missing action/cost guidance: {err_msg}"
+            );
+            assert!(
+                err_msg.contains("loses power")
+                    && err_msg.contains("old keys")
+                    && err_msg.contains("wipe"),
+                "missing power-loss caveat: {err_msg}"
+            );
+            assert!(
+                lookup_pinned_radio(&radios_p, port_tag)
+                    .expect("lookup")
+                    .is_none(),
+                "R-2: stale pin must be dropped on {err_code}"
+            );
+        }
+
+        // 2. EnrollWipe path through `await_physical_action_classified` + `map_wipe_action_error`:
+        for err_code in ["ERR wipe_failed", "ERR wipe_not_durable"] {
+            let port_tag = "/dev/mock_r2_enroll_wipe";
+            save_pinned_radio(&radios_p, port_tag, &[0xBBu8; 32]).expect("save pin");
+            let wire = format!("@KS {err_code}\n");
+            let mut rdr = BufReader::new(wire.as_bytes());
+            let err_msg = await_physical_action_classified(
+                &mut rdr,
+                kestrel_core::companion::ConfirmModalKind::EnrollWipe,
+                0,
+                None,
+                "WIPE_OK",
+            )
+            .map_err(|e| map_wipe_action_error(e, &radios_p, port_tag))
+            .expect_err("enroll_wipe failure must return Err");
+            assert!(!err_msg.contains("device rejected"), "{err_msg}");
+            assert!(err_msg.contains(err_code) && err_msg.contains("WIPE INCOMPLETE"));
+            assert!(lookup_pinned_radio(&radios_p, port_tag)
+                .expect("lookup")
+                .is_none());
+        }
+
+        // 3. Genuine user rejection (`ERR confirm_rejected`) keeps the rejection wording and pin:
+        let rej_port = "/dev/mock_r2_rejected";
+        save_pinned_radio(&radios_p, rej_port, &[0xCCu8; 32]).expect("save pin");
+        let (c_sock, s_sock, mut c_sess, mut s_sess) = make_bonded_pair();
+        let srv = std::thread::spawn(move || {
+            let mut wr = s_sock.try_clone().expect("clone");
+            let mut rdr = BufReader::new(s_sock);
+            let c = mock_server_recv_msg(&mut rdr, &mut s_sess).expect("cmd");
+            assert_eq!(c, "wipe");
+            mock_server_send_msg(&mut wr, &mut s_sess, "ok confirm_on_device");
+            let _ = writeln!(wr, "@KS ERR confirm_rejected");
+            let _ = wr.flush();
+        });
+        let mut c_wr = c_sock.try_clone().expect("clone");
+        let mut c_rdr = BufReader::new(c_sock);
+        let rej_err = run_bonded_v2b_subcommand(
+            &mut c_rdr,
+            &mut c_wr,
+            &mut c_sess,
+            "wipe",
+            &[],
+            &radios_p,
+            rej_port,
+            None,
+            KsrbKdfParams::FLOOR,
+            true,
+        )
+        .expect_err("user rejection must return Err");
+        assert!(srv.join().is_ok());
+        assert!(
+            rej_err.contains("device rejected CONFIRM FULL WIPE?: ERR confirm_rejected"),
+            "unexpected rejection msg: {rej_err}"
+        );
+        assert!(
+            lookup_pinned_radio(&radios_p, rej_port)
+                .expect("lookup")
+                .is_some(),
+            "user rejection must preserve the local pin"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

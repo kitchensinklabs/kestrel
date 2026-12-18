@@ -1806,4 +1806,144 @@ mod tests {
         );
         assert!(s.write("role.bin", &[1]).is_err());
     }
+
+    /// S-2 (`Y15`, `Y16`): Verify `RawFlash::wipe_flush_state()` (`Pending`, `Failed`, `Complete`)
+    /// propagates faithfully through `KencFlashStorage::factory_reset_flush_state()` AND through
+    /// BOTH `ResilientFlashStorage::Ready` and `ResilientFlashStorage::Fault` (the nRF boot
+    /// `STORAGE FAULT` / `WIPE INCOMPLETE` 5 s hold path).
+    #[test]
+    fn s2_y15_y16_wipe_flush_state_propagates_kenc_and_resilient_ready_and_fault() {
+        extern crate std;
+        use core::cell::Cell;
+        use std::rc::Rc;
+
+        struct AsyncMockFlash {
+            mem: [u8; SECTOR_SIZE * 5],
+            flush_state: Rc<Cell<WipeFlushState>>,
+        }
+
+        impl RawFlash for AsyncMockFlash {
+            fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), StorageError> {
+                let off = offset as usize;
+                let end = off.checked_add(buf.len()).ok_or(StorageError::Io)?;
+                let src = self.mem.get(off..end).ok_or(StorageError::Io)?;
+                buf.copy_from_slice(src);
+                Ok(())
+            }
+
+            fn erase_sector(&mut self, offset: u32) -> Result<(), StorageError> {
+                let off = offset as usize;
+                let end = off.checked_add(SECTOR_SIZE).ok_or(StorageError::Io)?;
+                let dst = self.mem.get_mut(off..end).ok_or(StorageError::Io)?;
+                dst.fill(0xFF);
+                Ok(())
+            }
+
+            fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
+                let off = offset as usize;
+                let end = off.checked_add(data.len()).ok_or(StorageError::Io)?;
+                let dst = self.mem.get_mut(off..end).ok_or(StorageError::Io)?;
+                dst.copy_from_slice(data);
+                Ok(())
+            }
+
+            fn wipe_flush_state(&self) -> WipeFlushState {
+                self.flush_state.get()
+            }
+        }
+
+        let a = 0u32;
+        let b = (SECTOR_SIZE * 2) as u32;
+        let d = (SECTOR_SIZE * 4) as u32;
+
+        // 1. Y15: `KencFlashStorage::factory_reset_flush_state()` forwards `RawFlash::wipe_flush_state()`.
+        let state_k = Rc::new(Cell::new(WipeFlushState::Complete));
+        let mut ks = KencFlashStorage::new_unopened(
+            AsyncMockFlash {
+                mem: [0xFFu8; SECTOR_SIZE * 5],
+                flush_state: state_k.clone(),
+            },
+            DummyRng(0xA1),
+            a,
+            b,
+            d,
+        );
+        ks.init_in_place().expect("kenc open");
+        for expected in [
+            WipeFlushState::Pending,
+            WipeFlushState::Failed,
+            WipeFlushState::Complete,
+        ] {
+            state_k.set(expected);
+            assert_eq!(
+                ks.factory_reset_flush_state(),
+                expected,
+                "Y15: KencFlashStorage must forward WipeFlushState::{expected:?}"
+            );
+        }
+
+        // 2. Y16 (Ready): `ResilientFlashStorage::Ready` forwards `RawFlash::wipe_flush_state()`.
+        let state_r = Rc::new(Cell::new(WipeFlushState::Complete));
+        let mut rs = ResilientFlashStorage::new_unopened(
+            AsyncMockFlash {
+                mem: [0xFFu8; SECTOR_SIZE * 5],
+                flush_state: state_r.clone(),
+            },
+            DummyRng(0xA2),
+            a,
+            b,
+            d,
+        );
+        rs.open_in_place();
+        assert!(
+            matches!(rs, ResilientFlashStorage::Ready(_)),
+            "expected Ready variant"
+        );
+        for expected in [
+            WipeFlushState::Pending,
+            WipeFlushState::Failed,
+            WipeFlushState::Complete,
+        ] {
+            state_r.set(expected);
+            assert_eq!(
+                rs.factory_reset_flush_state(),
+                expected,
+                "Y16 (Ready): ResilientFlashStorage::Ready must forward WipeFlushState::{expected:?}"
+            );
+        }
+
+        // 3. Y16 (Fault): `ResilientFlashStorage::Fault` (corrupt KENC -> KA-16 boot STORAGE FAULT
+        //    recovery) MUST ALSO forward `RawFlash::wipe_flush_state()` after `factory_reset()`.
+        let state_f = Rc::new(Cell::new(WipeFlushState::Pending));
+        let mut corrupt_mem = [0xFFu8; SECTOR_SIZE * 5];
+        corrupt_mem[0..4].copy_from_slice(b"KSTF");
+        let mut rf = ResilientFlashStorage::new_unopened(
+            AsyncMockFlash {
+                mem: corrupt_mem,
+                flush_state: state_f.clone(),
+            },
+            DummyRng(0xA3),
+            a,
+            b,
+            d,
+        );
+        rf.open_in_place();
+        assert!(
+            matches!(rf, ResilientFlashStorage::Fault { .. }),
+            "expected Fault variant after KA-16 corrupt open"
+        );
+        assert!(rf.factory_reset().is_ok());
+        for expected in [
+            WipeFlushState::Pending,
+            WipeFlushState::Failed,
+            WipeFlushState::Complete,
+        ] {
+            state_f.set(expected);
+            assert_eq!(
+                rf.factory_reset_flush_state(),
+                expected,
+                "Y16 (Fault): ResilientFlashStorage::Fault must forward WipeFlushState::{expected:?}"
+            );
+        }
+    }
 }

@@ -627,11 +627,17 @@ impl UiModal {
         }
     }
 
-    /// Uniform RGB LED pattern for headless dongles and RGB display boards (`H3`).
+    /// Uniform RGB LED pattern for headless dongles and RGB display boards (`H3`, `S-1`).
     #[must_use]
     pub const fn led_pattern(&self) -> ModalLedPattern {
         match self {
-            Self::FaultWipe { .. } => ModalLedPattern::FaultRedFastBlink,
+            Self::FaultWipe { reason } => {
+                if bytes_eq(reason.as_bytes(), b"FLASH HW FAULT") {
+                    ModalLedPattern::FaultRedSolid
+                } else {
+                    ModalLedPattern::FaultRedFastBlink
+                }
+            }
             Self::ActionConfirm { confirm, .. } => match confirm.severity() {
                 ModalSeverity::Danger => ModalLedPattern::ConfirmDangerRedDoubleBlink,
                 ModalSeverity::Caution | ModalSeverity::Info => {
@@ -729,8 +735,26 @@ pub enum ModalLedPattern {
     /// `ACTION CONFIRM` (Danger, e.g. `WIPE-ONLY UNLOCK!`, `FULL WIPE`) — red double-blink
     /// (`150 ms` on, `150 ms` off, `150 ms` on, `850 ms` off = `1300 ms` period).
     ConfirmDangerRedDoubleBlink,
-    /// `FAULT / WIPE` — fast red blink (`250 ms` on, `250 ms` off = `500 ms` period).
+    /// `FAULT / WIPE` (`STORAGE FAULT`, `WIPE INCOMPLETE`, etc. — recoverable via 5 s hold)
+    /// — fast red blink (`250 ms` on, `250 ms` off = `500 ms` period).
     FaultRedFastBlink,
+    /// `FLASH HW FAULT` (recovery erase failed again — reflash or support, `S-1`)
+    /// — steady solid red `(255, 0, 0)`, distinct from every other LED state.
+    FaultRedSolid,
+}
+
+const fn bytes_eq(mut a: &[u8], mut b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    while let ([ha, ta @ ..], [hb, tb @ ..]) = (a, b) {
+        if *ha != *hb {
+            return false;
+        }
+        a = ta;
+        b = tb;
+    }
+    true
 }
 
 impl ModalLedPattern {
@@ -776,6 +800,7 @@ impl ModalLedPattern {
                     Some((0, 0, 0))
                 }
             }
+            Self::FaultRedSolid => Some((255, 0, 0)),
         }
     }
 }
@@ -2048,6 +2073,105 @@ mod tests {
                 None,
                 "R-2: hidden P4 dashboard point ({x}, {y}) must be inert under a modal"
             );
+        }
+    }
+
+    /// S-1 + FM6 + FM7 (`Y17` / `Y18`): Pin exact LED pattern, sampled RGB distinctness,
+    /// `ControlPointer`, and plain-English copy for every fault reason across all 10 display
+    /// families (`WIPE INCOMPLETE`, `FLASH HW FAULT`, `STORAGE FAULT`, `ENTROPY FAULT`).
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn ui_modal_s1_fault_reasons_pin_led_pointer_and_copy() {
+        let storage_fault = UiModal::FaultWipe {
+            reason: "STORAGE FAULT",
+        };
+        let wipe_incomplete = UiModal::FaultWipe {
+            reason: "WIPE INCOMPLETE",
+        };
+        let entropy_fault = UiModal::FaultWipe {
+            reason: "ENTROPY FAULT",
+        };
+        let hw_fault = UiModal::FaultWipe {
+            reason: "FLASH HW FAULT",
+        };
+
+        // 1. Distinct LED patterns: recoverable faults fast-blink red; unrecoverable FLASH HW FAULT is solid red.
+        assert_eq!(
+            storage_fault.led_pattern(),
+            ModalLedPattern::FaultRedFastBlink
+        );
+        assert_eq!(
+            wipe_incomplete.led_pattern(),
+            ModalLedPattern::FaultRedFastBlink
+        );
+        assert_eq!(
+            entropy_fault.led_pattern(),
+            ModalLedPattern::FaultRedFastBlink
+        );
+        assert_eq!(hw_fault.led_pattern(), ModalLedPattern::FaultRedSolid);
+        assert_ne!(hw_fault.led_pattern(), wipe_incomplete.led_pattern());
+
+        // Solid red stays lit across the entire 500 ms blink cycle (where fast-blink goes dark at 250..499 ms).
+        for t in [0u64, 100, 249, 250, 300, 499, 1_300] {
+            assert_eq!(
+                ModalLedPattern::FaultRedSolid.sample_rgb(t),
+                Some((255, 0, 0)),
+                "FLASH HW FAULT LED must stay steady solid red at t={t}"
+            );
+        }
+        assert_eq!(
+            ModalLedPattern::FaultRedFastBlink.sample_rgb(300),
+            Some((0, 0, 0)),
+            "WIPE INCOMPLETE / STORAGE FAULT LED must blink off in the second half of its 500 ms period"
+        );
+
+        // 2. Pin exact plain-English copy, footer, and ControlPointer across ALL 10 display families.
+        let check_fit = |plan: &ModalRenderPlan, geom: PanelGeometry, label: &str| {
+            assert!(
+                plan.header.pixel_width(geom) <= geom.width_px
+                    && plan.primary.pixel_width(geom) <= geom.width_px
+                    && plan.secondary.pixel_width(geom) <= geom.width_px
+                    && plan.footer.pixel_width(geom) <= geom.width_px
+                    && plan.total_glyph_height_px(geom) <= geom.height_px,
+                "{label} overflow on {geom:?}"
+            );
+        };
+        for fam in DisplayFamily::ALL {
+            let geom = fam.geometry();
+
+            // WIPE INCOMPLETE: points at the board's 5 s recovery button & carries safe-wipe copy.
+            let wi = ModalRenderPlan::for_family(&wipe_incomplete, fam).expect("wi content");
+            assert_eq!(wi.severity, ModalSeverity::Danger);
+            assert_eq!(wi.control_pointer, fam.control_pointer());
+            assert_eq!(wi.header.as_str(), "!WIPE INCOMPLETE");
+            assert_eq!(wi.primary.as_str(), "Erase didnt finish");
+            assert_eq!(wi.secondary.as_str(), "Safe: finishes wipe");
+            assert_eq!(wi.footer.as_str(), fam.fault_hint());
+            check_fit(&wi, geom, "WIPE INCOMPLETE");
+
+            // FLASH HW FAULT: suppresses recovery-button pointer (`ControlPointer::None`) and
+            // directs the user to reflash or contact support (kills FM6/FM7 = Y17/Y18).
+            let hw = ModalRenderPlan::for_family(&hw_fault, fam).expect("hw content");
+            assert_eq!(hw.severity, ModalSeverity::Danger);
+            assert_eq!(
+                hw.control_pointer,
+                ControlPointer::None,
+                "FLASH HW FAULT must suppress ControlPointer on {fam:?}"
+            );
+            assert_eq!(hw.header.as_str(), "!FLASH HW FAULT");
+            assert_eq!(hw.primary.as_str(), "Erase failed again");
+            assert_eq!(hw.secondary.as_str(), "If persists: support");
+            assert_eq!(hw.footer.as_str(), "REFLASH OR SUPPORT");
+            check_fit(&hw, geom, "FLASH HW FAULT");
+
+            // STORAGE FAULT: generic recoverable fault header + reason + board fault hint.
+            let sf = ModalRenderPlan::for_family(&storage_fault, fam).expect("sf content");
+            assert_eq!(sf.severity, ModalSeverity::Danger);
+            assert_eq!(sf.control_pointer, fam.control_pointer());
+            assert_eq!(sf.header.as_str(), "!STORAGE FAULT");
+            assert_eq!(sf.primary.as_str(), "STORAGE FAULT");
+            assert_eq!(sf.footer.as_str(), fam.fault_hint());
+            check_fit(&sf, geom, "STORAGE FAULT");
         }
     }
 }

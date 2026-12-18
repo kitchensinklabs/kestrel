@@ -1094,8 +1094,8 @@ fn rig_rf(
     (app, sh, disp)
 }
 
-fn companion_pair_and_cmd<D: DisplaySink>(
-    app: &mut BenchApp<Bus, Console, Rng, Clock, Led, D, Store>,
+fn companion_pair_and_cmd<D: DisplaySink, S: PersistentStorage>(
+    app: &mut BenchApp<Bus, Console, Rng, Clock, Led, D, S>,
     sh: &Rc<Shared>,
     client_seed: u8,
 ) -> CompanionSession {
@@ -1159,8 +1159,8 @@ fn companion_pair_and_cmd<D: DisplaySink>(
     sess
 }
 
-fn send_comp_cmd<D: DisplaySink>(
-    app: &mut BenchApp<Bus, Console, Rng, Clock, Led, D, Store>,
+fn send_comp_cmd<D: DisplaySink, S: PersistentStorage>(
+    app: &mut BenchApp<Bus, Console, Rng, Clock, Led, D, S>,
     sh: &Rc<Shared>,
     sess: &mut CompanionSession,
     cmd: &str,
@@ -15729,6 +15729,7 @@ fn wipe_w1_w2_w3_w4_w5_auto_reboot_fail_closed_persist_and_wholeness() {
         );
 
         // Execute Condition 4 BondedWipe.
+        use kestrel_bench_app::RebootReason;
         assert_eq!(
             companion_cmd(&mut r, &mut sess, "wipe"),
             "ok confirm_on_device"
@@ -15738,14 +15739,22 @@ fn wipe_w1_w2_w3_w4_w5_auto_reboot_fail_closed_persist_and_wholeness() {
         assert!(r.app.confirm_pending_action_if_armed(wseq));
         assert!(r.out().contains("@KS WIPE_OK"));
         assert!(r.app.is_fault_mode());
-        assert!(r.app.reboot_scheduled());
+        assert_eq!(
+            r.app.reboot_scheduled_reason(),
+            Some(RebootReason::CleanFactory),
+            "R-1 (Y21): durable BondedWipe must schedule CleanFactory reboot"
+        );
         // Must wait for the bounded flush delay before firing `reboot_requested()`.
         assert!(!r.app.reboot_requested());
         r.sh.now
             .set(r.sh.now.get().saturating_add(WIPE_AUTO_REBOOT_DELAY_MS - 1));
         assert!(!r.app.reboot_requested());
         r.sh.now.set(r.sh.now.get().saturating_add(1));
-        assert!(r.app.reboot_requested());
+        assert_eq!(
+            r.app.reboot_requested_reason(),
+            Some(RebootReason::CleanFactory),
+            "R-1 (Y21): durable BondedWipe must request CleanFactory reboot"
+        );
 
         // W-2 & W-3: Before rebooting, enroll window, lock, and recovery MUST fail closed!
         assert!(!r.app.open_enroll_window());
@@ -15808,10 +15817,18 @@ fn wipe_w1_w2_w3_w4_w5_auto_reboot_fail_closed_persist_and_wholeness() {
         let seq = r.app.pending_confirm_armed_on_press();
         assert!(r.app.confirm_pending_action_if_armed(seq));
         assert!(r.out().contains("@KS WIPE_OK"));
-        assert!(r.app.reboot_scheduled());
+        assert_eq!(
+            r.app.reboot_scheduled_reason(),
+            Some(kestrel_bench_app::RebootReason::CleanFactory),
+            "R-1 (Y21): durable EnrollWipe must schedule CleanFactory reboot"
+        );
         r.sh.now
             .set(r.sh.now.get().saturating_add(WIPE_AUTO_REBOOT_DELAY_MS));
-        assert!(r.app.reboot_requested());
+        assert_eq!(
+            r.app.reboot_requested_reason(),
+            Some(kestrel_bench_app::RebootReason::CleanFactory),
+            "R-1 (Y21): durable EnrollWipe must request CleanFactory reboot"
+        );
     }
 
     // 3. W-1 + failed-erase ruling: Failed initial companion wipe emits `@KS ERR wipe_failed` and
@@ -15905,13 +15922,21 @@ fn wipe_w1_w2_w3_w4_w5_auto_reboot_fail_closed_persist_and_wholeness() {
             reg_rep.contains("err "),
             "W-2 (WM15): companion `region eu868` must fail closed in STORAGE FAULT, got: {reg_rep}"
         );
-        // 5 s physical fault recovery wipes flash cleanly AND schedules auto-reboot!
+        // 5 s physical fault recovery wipes flash cleanly AND schedules CleanFactory auto-reboot!
         assert!(sf.app.trigger_factory_reset_recovery());
-        assert!(sf.app.reboot_scheduled());
+        assert_eq!(
+            sf.app.reboot_scheduled_reason(),
+            Some(kestrel_bench_app::RebootReason::CleanFactory),
+            "R-1 (Y22): durable 5 s recovery erase must schedule CleanFactory reboot"
+        );
         sf.sh
             .now
             .set(sf.sh.now.get().saturating_add(WIPE_AUTO_REBOOT_DELAY_MS));
-        assert!(sf.app.reboot_requested());
+        assert_eq!(
+            sf.app.reboot_requested_reason(),
+            Some(kestrel_bench_app::RebootReason::CleanFactory),
+            "R-1 (Y22): durable 5 s recovery erase must request CleanFactory reboot"
+        );
     }
 
     // 5. W-2 & W-3: Non-storage fault (`ENTROPY FAULT`) on non-persistent `NullStorage` STILL
@@ -15988,11 +16013,19 @@ fn wipe_w6_async_mirrored_flash_durability_gates_wipe_ok_and_reboot() {
             r.out()
         );
         assert!(!r.app.wipe_flush_pending());
-        assert!(r.app.reboot_scheduled());
+        assert_eq!(
+            r.app.reboot_scheduled_reason(),
+            Some(RebootReason::CleanFactory),
+            "R-1 (Y21): async Pending->Complete BondedWipe must schedule CleanFactory reboot"
+        );
         assert!(!r.app.reboot_requested());
         r.sh.now
             .set(r.sh.now.get().saturating_add(WIPE_AUTO_REBOOT_DELAY_MS));
-        assert!(r.app.reboot_requested());
+        assert_eq!(
+            r.app.reboot_requested_reason(),
+            Some(RebootReason::CleanFactory),
+            "R-1 (Y21): async Pending->Complete BondedWipe must request CleanFactory reboot"
+        );
 
         // Late defense-in-depth firmware abort (`abort_pending_reboot`) must disarm reboot cleanly!
         r.app.abort_pending_reboot();
@@ -16090,7 +16123,18 @@ fn wipe_w6_async_mirrored_flash_durability_gates_wipe_ok_and_reboot() {
         r.sh.now.set(r.sh.now.get().saturating_add(50));
         r.app.poll();
         assert!(r.out().contains("kenc_factory_reset=ok rebooting=true"));
-        assert!(r.app.reboot_scheduled());
+        assert_eq!(
+            r.app.reboot_scheduled_reason(),
+            Some(RebootReason::CleanFactory),
+            "R-1 (Y22): async Pending->Complete 5 s recovery erase must schedule CleanFactory reboot"
+        );
+        r.sh.now
+            .set(r.sh.now.get().saturating_add(WIPE_AUTO_REBOOT_DELAY_MS));
+        assert_eq!(
+            r.app.reboot_requested_reason(),
+            Some(RebootReason::CleanFactory),
+            "R-1 (Y22): async Pending->Complete 5 s recovery erase must request CleanFactory reboot"
+        );
 
         // Failed recovery flush must NEVER reboot!
         let store2 = Rc::new(RefCell::new(StoreState::default()));
@@ -16103,5 +16147,270 @@ fn wipe_w6_async_mirrored_flash_durability_gates_wipe_ok_and_reboot() {
         r2.app.poll();
         assert!(r2.out().contains("kenc_factory_reset=err"));
         assert!(!r2.app.reboot_scheduled() && !r2.app.reboot_requested());
+    }
+
+    // 5. S-2 (`Y19`): Companion BondedWipe & EnrollWipe where `factory_reset_flush_state()`
+    //    returns `WipeFlushState::Failed` IMMEDIATELY (pre-latched flush fault before wipe) ->
+    //    `@KS ERR wipe_not_durable`, NEVER `@KS WIPE_OK`, schedules `FaultRecovery`!
+    {
+        // BondedWipe immediate Failed:
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let mut r = rig_with_store("nrf52840-dongle", NodeRole::Client, store.clone());
+        let mut sess = pair_companion(&mut r, 0xD4);
+        store.borrow_mut().wipe_flush_state = WipeFlushState::Failed;
+        assert_eq!(
+            companion_cmd(&mut r, &mut sess, "wipe"),
+            "ok confirm_on_device"
+        );
+        r.clear_out();
+        let wseq = r.app.pending_confirm_armed_on_press();
+        assert!(!r.app.confirm_pending_action_if_armed(wseq));
+        assert!(
+            r.out().contains("@KS ERR wipe_not_durable"),
+            "Y19: immediate Failed on BondedWipe must emit @KS ERR wipe_not_durable, got: {}",
+            r.out()
+        );
+        assert!(!r.out().contains("@KS WIPE_OK"));
+        assert!(!r.app.wipe_flush_pending());
+        assert_eq!(
+            r.app.reboot_scheduled_reason(),
+            Some(RebootReason::FaultRecovery),
+            "Y19: immediate Failed on BondedWipe must schedule FaultRecovery"
+        );
+        r.sh.now
+            .set(r.sh.now.get().saturating_add(WIPE_AUTO_REBOOT_DELAY_MS));
+        assert_eq!(
+            r.app.reboot_requested_reason(),
+            Some(RebootReason::FaultRecovery)
+        );
+
+        // EnrollWipe immediate Failed:
+        let store_e = Rc::new(RefCell::new(StoreState::default()));
+        let mut re = rig_with_store("nrf52840-dongle", NodeRole::Client, store_e.clone());
+        let mut sess_e = pr2bi_enter_enrolling(&mut re, 0xD5);
+        store_e.borrow_mut().wipe_flush_state = WipeFlushState::Failed;
+        assert_eq!(
+            companion_cmd(&mut re, &mut sess_e, "enroll_wipe"),
+            "ok confirm_on_device"
+        );
+        re.clear_out();
+        let eseq = re.app.pending_confirm_armed_on_press();
+        assert!(!re.app.confirm_pending_action_if_armed(eseq));
+        assert!(
+            re.out().contains("@KS ERR wipe_not_durable"),
+            "Y19: immediate Failed on EnrollWipe must emit @KS ERR wipe_not_durable, got: {}",
+            re.out()
+        );
+        assert!(!re.out().contains("@KS WIPE_OK"));
+        assert_eq!(
+            re.app.reboot_scheduled_reason(),
+            Some(RebootReason::FaultRecovery),
+            "Y19: immediate Failed on EnrollWipe must schedule FaultRecovery"
+        );
+    }
+}
+
+/// S-2 (`Y07`, `Y08`) + R-1 (`Y22`): End-to-end firmware-mirrored `WIPE INCOMPLETE` boot path
+/// using real `ResilientFlashStorage`:
+/// - Boot 1 (`open_in_place`): persists a bonded companion, recovery anchor, `companion_locked`,
+///   and region `US915` into the 5-sector backing flash.
+/// - Boot 2 (`ResilientFlashStorage::new_unopened` with NO `open_in_place`, exact firmware
+///   `boot_wipe_incomplete` sequence -> `new_persistent_staged` -> `finish_persistent_boot` ->
+///   `latch_boot_wipe_incomplete`): asserts ZERO old bonds/lock/anchor load, TX stays off,
+///   companion commands are refused, then the 5 s physical hold erases flash cleanly and
+///   schedules `RebootReason::CleanFactory`.
+/// - Boot 3 (clean post-recovery `open_in_place`): asserts fresh identity (`node_id` rotated),
+///   `!is_fault_mode()`, `!is_companion_locked()`, and `kenc=true fault=none`.
+#[test]
+fn wipe_s2_y07_y08_unopened_boot_latch_blocks_old_identity_and_recovers_clean() {
+    use kestrel_bench_app::{RebootReason, WIPE_AUTO_REBOOT_DELAY_MS};
+
+    #[derive(Clone)]
+    struct SharedFlash(Rc<RefCell<Vec<u8>>>);
+    impl RawFlash for SharedFlash {
+        fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), StorageError> {
+            let off = offset as usize;
+            let mem = self.0.borrow();
+            buf.copy_from_slice(&mem[off..off + buf.len()]);
+            Ok(())
+        }
+        fn erase_sector(&mut self, offset: u32) -> Result<(), StorageError> {
+            let off = offset as usize;
+            self.0.borrow_mut()[off..off + SECTOR_SIZE].fill(0xFF);
+            Ok(())
+        }
+        fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
+            let off = offset as usize;
+            self.0.borrow_mut()[off..off + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    let flash = SharedFlash(Rc::new(RefCell::new(vec![0xFFu8; 5 * SECTOR_SIZE])));
+    let old_node_id: [u8; 8];
+
+    // Boot 1: Normal persistent boot -> enroll companion + lock + region US915.
+    {
+        let sh = Rc::new(Shared::default());
+        sh.radio_present.set(true);
+        let mut storage = ResilientFlashStorage::new_unopened(
+            flash.clone(),
+            Rng::good([0x41u8; 32]),
+            0x0000,
+            0x2000,
+            0x4000,
+        );
+        storage.open_in_place();
+        let mut app = BenchApp::new_persistent_staged(
+            "t3-s3",
+            NodeRole::Client,
+            Bus(sh.clone()),
+            Sx126xHardwareConfig::default(),
+            Console(sh.clone()),
+            Rng::good([0x42u8; 32]),
+            Clock(sh.clone()),
+            Led,
+            NoopDisplay,
+            storage,
+        );
+        app.finish_persistent_boot();
+        old_node_id = app.node_id();
+        let mut sess = companion_pair_and_cmd(&mut app, &sh, 0xE1);
+        let reg = send_comp_cmd(&mut app, &sh, &mut sess, "region us915");
+        assert!(reg.contains("ok"), "region us915 must succeed, got: {reg}");
+        assert!(app.set_companion_locked(true, false));
+        assert!(app.is_companion_locked());
+        let st = send_comp_cmd(&mut app, &sh, &mut sess, "status");
+        assert!(
+            st.contains("tx_ok=true") && st.contains("kenc=true") && st.contains("fault=none"),
+            "Boot 1 status expected healthy enrolled state, got: {st}"
+        );
+    }
+
+    // Boot 2: Firmware `boot_wipe_incomplete == true` path — skip `open_in_place()`, latch
+    // `WIPE INCOMPLETE`, verify zero stale identity/bonds/lock/TX, then finish via 5 s hold.
+    {
+        let sh = Rc::new(Shared::default());
+        sh.radio_present.set(true);
+        let storage = ResilientFlashStorage::new_unopened(
+            flash.clone(),
+            Rng::good([0x43u8; 32]),
+            0x0000,
+            0x2000,
+            0x4000,
+        );
+        // CRITICAL: intentionally DO NOT call `storage.open_in_place()` (mirrors firmware!).
+        let mut app = BenchApp::new_persistent_staged(
+            "t3-s3",
+            NodeRole::Client,
+            Bus(sh.clone()),
+            Sx126xHardwareConfig::default(),
+            Console(sh.clone()),
+            Rng::good([0x44u8; 32]),
+            Clock(sh.clone()),
+            Led,
+            NoopDisplay,
+            storage,
+        );
+        app.finish_persistent_boot();
+        app.latch_boot_wipe_incomplete();
+
+        assert!(app.is_fault_mode());
+        assert_eq!(
+            app.active_ui_modal(),
+            kestrel_bench_app::ui_modal::UiModal::FaultWipe {
+                reason: "WIPE INCOMPLETE"
+            }
+        );
+        assert!(
+            !app.is_companion_locked(),
+            "Y07/Y08: unopened WIPE INCOMPLETE boot must NOT load stale companion_locked"
+        );
+        assert_ne!(
+            app.node_id(),
+            old_node_id,
+            "Y07/Y08: unopened WIPE INCOMPLETE boot must NOT load stale node identity"
+        );
+        assert!(
+            !app.open_enroll_window(),
+            "Y07/Y08: enroll window must be refused while WIPE INCOMPLETE"
+        );
+        assert!(
+            !app.set_companion_locked(true, false),
+            "Y07/Y08: companion lock must be refused while WIPE INCOMPLETE"
+        );
+        let boot_out = sh.out.borrow().clone();
+        assert!(
+            boot_out.contains("reason=wipe_incomplete mode=tx_disabled"),
+            "Y07: boot log must confirm TX disabled in WIPE INCOMPLETE, got: {boot_out}"
+        );
+        sh.out.borrow_mut().clear();
+        sh.input
+            .borrow_mut()
+            .extend(format!("@KS RECOVER_INIT {}\n", hex(&[0x55u8; 32])).as_bytes());
+        app.poll();
+        assert!(
+            sh.out.borrow().contains("@KS ERR fault_mode"),
+            "Y07/Y08: companion recovery must be refused in WIPE INCOMPLETE, got: {}",
+            sh.out.borrow()
+        );
+        assert!(!app.reboot_scheduled());
+
+        // 5 s physical recovery hold erases all 5 sectors and schedules `CleanFactory` (`R-1`).
+        assert!(app.trigger_factory_reset_recovery());
+        assert_eq!(
+            app.reboot_scheduled_reason(),
+            Some(RebootReason::CleanFactory),
+            "R-1 (Y22): 5 s hold from unopened WIPE INCOMPLETE boot must schedule CleanFactory"
+        );
+        sh.now
+            .set(sh.now.get().saturating_add(WIPE_AUTO_REBOOT_DELAY_MS));
+        assert_eq!(
+            app.reboot_requested_reason(),
+            Some(RebootReason::CleanFactory)
+        );
+    }
+
+    // Boot 3: Clean post-recovery boot with `open_in_place()` -> fresh factory state, new KEY!
+    {
+        let sh = Rc::new(Shared::default());
+        sh.radio_present.set(true);
+        let mut storage = ResilientFlashStorage::new_unopened(
+            flash,
+            Rng::good([0x45u8; 32]),
+            0x0000,
+            0x2000,
+            0x4000,
+        );
+        storage.open_in_place();
+        let mut app = BenchApp::new_persistent_staged(
+            "t3-s3",
+            NodeRole::Client,
+            Bus(sh.clone()),
+            Sx126xHardwareConfig::default(),
+            Console(sh.clone()),
+            Rng::good([0x46u8; 32]),
+            Clock(sh.clone()),
+            Led,
+            NoopDisplay,
+            storage,
+        );
+        app.finish_persistent_boot();
+        assert!(!app.is_fault_mode(), "Boot 3 must clear fault mode");
+        assert!(!app.is_companion_locked(), "Boot 3 must clear stale lock");
+        if !cfg!(feature = "insecure-bench-group") {
+            assert!(app.is_factory_fresh(), "Boot 3 must be fresh=1");
+        }
+        assert_ne!(
+            app.node_id(),
+            old_node_id,
+            "Boot 3 must rotate to a brand-new radio identity"
+        );
+        let mut sess = companion_pair_and_cmd(&mut app, &sh, 0xE2);
+        let st = send_comp_cmd(&mut app, &sh, &mut sess, "status");
+        assert!(
+            st.contains("kenc=true") && st.contains("fault=none"),
+            "Boot 3 must be healthy with kenc=true fault=none, got: {st}"
+        );
     }
 }
