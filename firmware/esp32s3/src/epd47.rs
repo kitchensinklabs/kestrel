@@ -819,7 +819,7 @@ impl DisplaySink for Ed047Epaper {
             None => true,
             Some(_) if modal_changed || pairing_changed || fault_changed => true,
             Some(prev) if user_switched => prev.elapsed() >= Duration::from_millis(2_500),
-            Some(prev) => prev.elapsed() >= Duration::from_millis(6_000),
+            Some(prev) => prev.elapsed() >= Duration::from_millis(120_000),
         };
         if !should_flush || self.is_refreshing() {
             return false;

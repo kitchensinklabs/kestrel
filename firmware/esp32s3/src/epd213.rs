@@ -37,8 +37,16 @@ const HW_ROW_BYTES: usize = 16;
 /// JD79656 hardware RAM height (250 gate lines).
 const HW_ROWS: usize = 250;
 
-/// Static 1-bit logical framebuffer in `.bss` so `Jd79656Epaper` stays tiny on the Embassy stack.
+/// Static 1-bit logical framebuffers in `.bss` so `Jd79656Epaper` stays tiny on the Embassy stack.
+/// `EPD213_PREV_FB` tracks the last frame physically committed to the panel so JD79656's `0x10`
+/// (old-plane) RAM receives the true previous frame instead of inverted data (prevents brown/tan
+/// DC-imbalance over-drive on Heltec Wireless Paper V1.1 `LCMEN2R13EFC1`).
 static EPD213_FB: StaticCell<[u8; FB_BYTES]> = StaticCell::new();
+static EPD213_PREV_FB: StaticCell<[u8; FB_BYTES]> = StaticCell::new();
+
+/// Minimum interval between routine background dashboard refreshes (modals, pairing, faults, and
+/// manual page switches still flush immediately). Prevents wearing the e-paper panel on busy meshes.
+const STATUS_REFRESH_COOLDOWN_MS: u64 = 120_000;
 
 /// Compact 128×64 1-bit K-wing logo (`1 = ink`), centered on the `250×122` paper splash.
 const SPLASH_128X64_1BIT: &[u8] =
@@ -183,12 +191,16 @@ pub struct Jd79656Epaper<'d> {
     vext: Output<'d>,
     delay: Delay,
     fb: &'static mut [u8; FB_BYTES],
+    prev_fb: &'static mut [u8; FB_BYTES],
     panel_kind: PanelKind,
     probe_pd_high: bool,
     probe_pu_high: bool,
     init_step1_ms: u32,
     init_step2_ms: u32,
     pending_jd_pof: bool,
+    pof_count: u32,
+    hv_on_since: Option<Instant>,
+    last_hv_on_ms: u32,
     last_refresh: Option<Instant>,
     last_hash: u32,
     last_sig_hash: u32,
@@ -220,6 +232,7 @@ impl<'d> Jd79656Epaper<'d> {
         delay: Delay,
     ) -> Self {
         let fb = EPD213_FB.init([0xFFu8; FB_BYTES]);
+        let prev_fb = EPD213_PREV_FB.init([0xFFu8; FB_BYTES]);
         let mut epd = Self {
             spi,
             cs,
@@ -229,12 +242,16 @@ impl<'d> Jd79656Epaper<'d> {
             vext,
             delay,
             fb,
+            prev_fb,
             panel_kind: PanelKind::Missing,
             probe_pd_high: false,
             probe_pu_high: false,
             init_step1_ms: 0,
             init_step2_ms: 0,
             pending_jd_pof: false,
+            pof_count: 0,
+            hv_on_since: None,
+            last_hv_on_ms: 0,
             last_refresh: None,
             last_hash: 0,
             last_sig_hash: 0,
@@ -262,6 +279,12 @@ impl<'d> Jd79656Epaper<'d> {
     #[inline]
     pub fn is_panel_present(&self) -> bool {
         self.panel_kind != PanelKind::Missing
+    }
+
+    /// Number of completed `POF` (`0x02`) charge-pump shutdowns since boot.
+    #[inline]
+    pub fn pof_count(&self) -> u32 {
+        self.pof_count
     }
 
     /// Return `(probe_pd_high, probe_pu_high, init_step1_ms, init_step2_ms, busy_now)` for boot logs.
@@ -360,18 +383,15 @@ impl<'d> Jd79656Epaper<'d> {
             }
             PanelKind::Jd79656 => {
                 // Heltec Wireless Paper V1.1 (`LCMEN2R13EFC1` / JD79656) vendor init sequence.
-                // Note: Do NOT send `0x61` (TRES) on LCMEN2R13EFC1 — its OTP sets 122×250 and
-                // writing `0x61` locks up the refresh state machine on V1.1 silicon.
+                // Note: Do NOT send `0x61` (TRES) on LCMEN2R13EFC1 (locks the V1.1 refresh state
+                // machine), and do NOT overwrite `0x06` (BTST) so factory OTP booster drive
+                // strength for this glass stays intact.
                 self.send_cmd(0x4D);
                 self.send_data(&[0x55]);
                 self.send_cmd(0xA9);
                 self.send_data(&[0x25]);
                 self.send_cmd(0xF3);
                 self.send_data(&[0x0A]);
-
-                // Booster Soft Start (BTST, 0x06): standard 3-phase ramp.
-                self.send_cmd(0x06);
-                self.send_data(&[0x17, 0x17, 0x17]);
 
                 // Panel Setting (PSR, 0x00): 0xDF = OTP resolution & LUT, B/W, UD=1, SHL=1.
                 self.send_cmd(0x00);
@@ -532,10 +552,13 @@ impl<'d> Jd79656Epaper<'d> {
         h
     }
 
-    /// Stream logical landscape `250×122` framebuffer into JD79656 native `128×250` RAM,
+    /// Stream logical landscape `250×122` framebuffer into JD79656/SSD1680 native `128×250` RAM,
     /// oriented right-side-up with USB-C on the right (`py = (WIDTH - 1) - lx`, `px = ly`,
     /// padding source bits `122..128` to white).
-    fn write_ram(&mut self, cmd: u8, invert: bool) {
+    ///
+    /// When `use_prev` is `true`, streams `self.prev_fb` (the last frame physically committed to
+    /// the panel); otherwise streams `self.fb` (the new frame).
+    fn write_ram(&mut self, cmd: u8, use_prev: bool) {
         self.send_cmd(cmd);
         let mut row = [0xFFu8; HW_ROW_BYTES];
         self.dc.set_high();
@@ -549,7 +572,9 @@ impl<'d> Jd79656Epaper<'d> {
                     let px = base_px + bit;
                     let is_white = if px < HEIGHT {
                         let ly = px;
-                        self.get_px_white(lx, ly)
+                        let idx = ly * ROW_BYTES + (lx / 8);
+                        let src = if use_prev { &*self.prev_fb } else { &*self.fb };
+                        (src.get(idx).copied().unwrap_or(0xFF) & (0x80u8 >> (lx & 7))) != 0
                     } else {
                         true
                     };
@@ -557,7 +582,7 @@ impl<'d> Jd79656Epaper<'d> {
                         out |= 0x80u8 >> bit;
                     }
                 }
-                *dst = if invert { !out } else { out };
+                *dst = out;
             }
             if self.spi.write(&row).is_err() {
                 self.spi_errors = self.spi_errors.saturating_add(1);
@@ -570,6 +595,10 @@ impl<'d> Jd79656Epaper<'d> {
         if self.panel_kind == PanelKind::Jd79656 && self.pending_jd_pof && !self.is_hw_busy() {
             self.send_cmd(0x02);
             let _ = self.wait_idle(600);
+            if let Some(t_on) = self.hv_on_since.take() {
+                self.last_hv_on_ms = t_on.elapsed().as_millis() as u32;
+            }
+            self.pof_count = self.pof_count.saturating_add(1);
             self.pending_jd_pof = false;
         }
     }
@@ -585,15 +614,19 @@ impl<'d> Jd79656Epaper<'d> {
         let busy_asserted = match self.panel_kind {
             PanelKind::Missing => false,
             PanelKind::Jd79656 => {
-                // Power ON (`0x04`) BEFORE writing RAM planes (`0x10`/`0x13`) and triggering
-                // Display Refresh (`0x12`), then verify hardware `BUSY` actually asserts LOW
-                // within 150 ms (`M-B`); `POF` (`0x02`) runs once `BUSY` returns HIGH.
-                self.send_cmd(0x04); // PON
-                let _ = self.wait_idle(600);
-                self.send_cmd(0x50); // CDI
+                // Proven LCMEN2R13EFC1 / JD79656 sequence (never send `0x17 0xA5` AUTO, which
+                // hung BUSY low on V1.1 glass in `e70e64a`):
+                //   CDI (0x50) -> RAM 0x10 (true prev_fb) -> RAM 0x13 (fb) -> PON (0x04) -> DRF (0x12)
+                // followed by prompt POF (0x02) on the first app loop tick after BUSY releases.
+                // Uploading RAM before PON keeps HV rails off during the SPI transfer, and writing
+                // true un-inverted `prev_fb` to `0x10` prevents brown/tan DC-imbalance over-drive.
+                self.send_cmd(0x50); // CDI: white border, normal B/W
                 self.send_data(&[0x97]);
                 self.write_ram(0x10, true);
                 self.write_ram(0x13, false);
+                self.send_cmd(0x04); // PON
+                let _ = self.wait_idle(600);
+                self.hv_on_since = Some(Instant::now());
                 self.send_cmd(0x12); // DRF
                 if self.wait_busy_assert(150) {
                     self.pending_jd_pof = true;
@@ -601,6 +634,10 @@ impl<'d> Jd79656Epaper<'d> {
                 } else {
                     self.send_cmd(0x02); // POF fail-safe
                     let _ = self.wait_idle(600);
+                    if let Some(t_on) = self.hv_on_since.take() {
+                        self.last_hv_on_ms = t_on.elapsed().as_millis() as u32;
+                    }
+                    self.pof_count = self.pof_count.saturating_add(1);
                     false
                 }
             }
@@ -628,6 +665,7 @@ impl<'d> Jd79656Epaper<'d> {
             self.refresh_reject_count = self.refresh_reject_count.saturating_add(1);
             return false;
         }
+        self.prev_fb.copy_from_slice(self.fb);
         self.last_refresh_ms = t0.elapsed().as_millis() as u32;
         self.refresh_count = self.refresh_count.saturating_add(1);
         true
@@ -656,6 +694,9 @@ impl DisplaySink for Jd79656Epaper<'_> {
     }
 
     fn render(&mut self, s: &DisplayState) -> bool {
+        // Always complete any pending POF before early-returning so HV booster rails never
+        // remain energized when the dashboard is idle.
+        self.finish_pending_jd_pof();
         let page_theme = (s.ui_page & 0x0F)
             | if s.theme == UiTheme::Light {
                 0x80
@@ -681,7 +722,7 @@ impl DisplaySink for Jd79656Epaper<'_> {
         let should_flush = match self.last_refresh {
             None => true,
             Some(_) if user_switched || modal_changed || pairing_changed || fault_changed => true,
-            Some(prev) => prev.elapsed() >= Duration::from_millis(15_000),
+            Some(prev) => prev.elapsed() >= Duration::from_millis(STATUS_REFRESH_COOLDOWN_MS),
         };
         if !should_flush || self.is_hw_busy() {
             return false;
@@ -1037,6 +1078,16 @@ impl DisplaySink for Jd79656Epaper<'_> {
         self.draw_text(4, HEIGHT.saturating_sub(9), 1, footer, bg_w, fg_w);
 
         let hash = self.fb_fnv1a();
+        if self.last_refresh.is_some()
+            && hash == self.last_hash
+            && !user_switched
+            && !modal_changed
+            && !pairing_changed
+            && !fault_changed
+        {
+            self.last_sig_hash = sig_hash;
+            return true;
+        }
         if self.flush_panel() {
             self.last_hash = hash;
             self.last_sig_hash = sig_hash;
@@ -1071,10 +1122,10 @@ impl DisplaySink for Jd79656Epaper<'_> {
     }
 
     fn dump_diagnostics(&mut self, include_fb: bool, emit: &mut dyn FnMut(&str)) {
-        let mut line = LineBuf::<192>::new();
+        let mut line = LineBuf::<256>::new();
         let _ = writeln!(
             line,
-            "[KESTREL EPD_STAT] driver={} present={} pd={} pu={} init_ms={}/{} width={} height={} hash=0x{:08x} refreshes={} rej={} last_ms={} spi_err={} busy={}",
+            "[KESTREL EPD_STAT] driver={} present={} pd={} pu={} init_ms={}/{} width={} height={} hash=0x{:08x} refreshes={} rej={} last_ms={} pof={} hv_on_ms={} pof_pend={} spi_err={} busy={}",
             self.panel_kind.as_str(),
             self.is_panel_present(),
             self.probe_pd_high as u8,
@@ -1087,6 +1138,9 @@ impl DisplaySink for Jd79656Epaper<'_> {
             self.refresh_count,
             self.refresh_reject_count,
             self.last_refresh_ms,
+            self.pof_count,
+            self.last_hv_on_ms,
+            self.pending_jd_pof as u8,
             self.spi_errors,
             self.is_hw_busy()
         );

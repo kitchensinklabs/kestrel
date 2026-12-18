@@ -2526,7 +2526,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         );
         {
             use kestrel_bench_app::DisplaySink as _;
-            let mut diag: heapless::String<200> = heapless::String::new();
+            let mut diag: heapless::String<256> = heapless::String::new();
             app.display_mut().dump_diagnostics(false, &mut |s| {
                 let _ = diag.push_str(s);
             });
@@ -2597,6 +2597,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
             let mut btn_dtr_warned = false;
             let mut pairing_started_at: Option<Instant> = None;
             let mut page: u8 = 0;
+            let mut last_logged_pof: u32 = app.display_mut().pof_count();
             loop {
                 while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
                     match evt {
@@ -2620,6 +2621,16 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
                 app.poll();
+                let cur_pof = app.display_mut().pof_count();
+                if cur_pof != last_logged_pof {
+                    last_logged_pof = cur_pof;
+                    use kestrel_bench_app::DisplaySink as _;
+                    let mut diag: heapless::String<256> = heapless::String::new();
+                    app.display_mut().dump_diagnostics(false, &mut |s| {
+                        let _ = diag.push_str(s);
+                    });
+                    Uart0Console.write_str(diag.as_str());
+                }
                 if let Some(reason) = app.reboot_requested_reason() {
                     if reason == kestrel_bench_app::RebootReason::FaultRecovery {
                         mark_wipe_incomplete_flag();

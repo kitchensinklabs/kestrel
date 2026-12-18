@@ -493,7 +493,7 @@ impl DisplaySink for Ssd1681Epaper<'_> {
         let should_flush = match self.last_refresh {
             None => true,
             Some(_) if user_switched || modal_changed || pairing_changed => true,
-            Some(prev) => prev.elapsed() >= Duration::from_millis(15_000),
+            Some(prev) => prev.elapsed() >= Duration::from_millis(120_000),
         };
         if !should_flush || self.busy.is_high() {
             return false;
