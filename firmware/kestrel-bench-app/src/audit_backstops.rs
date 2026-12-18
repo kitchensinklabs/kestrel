@@ -2538,3 +2538,120 @@ fn hex_bytes(b: &[u8]) -> String {
     }
     s
 }
+
+#[derive(Default)]
+struct SpyDisplayState {
+    is_refreshing_calls: Cell<u32>,
+    last_sig_hash: Cell<u32>,
+    last_hhmm: Cell<Option<(u8, u8)>>,
+}
+
+struct SpyDisplay(Rc<SpyDisplayState>);
+
+impl DisplaySink for SpyDisplay {
+    fn render(&mut self, s: &DisplayState) -> bool {
+        self.0.last_sig_hash.set(epaper_significant_hash(s));
+        self.0.last_hhmm.set(s.geotz.local_hhmm);
+        true
+    }
+
+    fn is_refreshing(&mut self) -> bool {
+        self.0
+            .is_refreshing_calls
+            .set(self.0.is_refreshing_calls.get() + 1);
+        false
+    }
+}
+
+/// M1 (Heltec e-paper wear-guard): `epaper_significant_hash` MUST remain invariant across
+/// local clock minute ticks (`geotz.local_hhmm`) so quiet e-paper panels never perform
+/// minute-by-minute HV refreshes, while real GeoTZ offset changes still update the hash.
+#[test]
+fn epd_m1_epaper_significant_hash_ignores_clock_minute_ticks() {
+    let sh = Rc::new(Sh::default());
+    let spy = Rc::new(SpyDisplayState::default());
+    let mut app = BenchApp::init_persistent(
+        "HELTEC-PAPER",
+        NodeRole::Client,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh.clone()),
+        Rng([0x42; 32], 0),
+        Clk(sh.clone()),
+        Led,
+        SpyDisplay(spy.clone()),
+        St::default(),
+    );
+    sh.now.set(10_000);
+    app.geotz.set_manual_offset(0);
+    app.geotz.set_utc_clock(1_700_000_040, 10_000); // 22:14 UTC
+    app.flush_display(10_000);
+    let h_min0 = spy.last_sig_hash.get();
+    let t_min0 = spy.last_hhmm.get();
+    assert!(
+        t_min0.is_some(),
+        "precondition: local_hhmm must be populated"
+    );
+
+    // Advance 60 s to the next wall-clock minute with no other state change.
+    sh.now.set(70_000);
+    app.flush_display(70_000);
+    let h_min1 = spy.last_sig_hash.get();
+    let t_min1 = spy.last_hhmm.get();
+    assert_ne!(t_min0, t_min1, "precondition: local_hhmm must advance");
+    assert_eq!(
+        h_min0, h_min1,
+        "M1: epaper_significant_hash must ignore local_hhmm minute ticks"
+    );
+
+    // Real timezone offset change MUST still perturb epaper_significant_hash.
+    app.geotz.set_manual_offset(-480);
+    app.flush_display(70_000);
+    assert_ne!(
+        h_min1,
+        spy.last_sig_hash.get(),
+        "real GeoTZ offset change must change epaper_significant_hash"
+    );
+}
+
+/// M2 (Heltec JD79656 prompt HV POF): `BenchApp::poll()` MUST invoke `DisplaySink::is_refreshing()`
+/// on every loop tick even when `display_dirty == false` so pending `0x02` POF always completes
+/// promptly on a quiet screen.
+#[test]
+fn epd_m2_poll_ticks_is_refreshing_even_when_display_not_dirty() {
+    let sh = Rc::new(Sh::default());
+    let spy = Rc::new(SpyDisplayState::default());
+    let mut app = BenchApp::init_persistent(
+        "HELTEC-PAPER",
+        NodeRole::Client,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh.clone()),
+        Rng([0x43; 32], 0),
+        Clk(sh.clone()),
+        Led,
+        SpyDisplay(spy.clone()),
+        St::default(),
+    );
+    app.display_dirty = false;
+    let before = spy.is_refreshing_calls.get();
+
+    sh.now.set(1_000);
+    app.poll();
+    assert!(
+        !app.display_dirty,
+        "precondition: display should remain clean on quiet poll"
+    );
+    assert!(
+        spy.is_refreshing_calls.get() > before,
+        "M2: BenchApp::poll() must call DisplaySink::is_refreshing() even when display_dirty is false"
+    );
+
+    let mid = spy.is_refreshing_calls.get();
+    sh.now.set(1_002);
+    app.poll();
+    assert!(
+        spy.is_refreshing_calls.get() > mid,
+        "M2: every subsequent quiet BenchApp::poll() must keep ticking DisplaySink::is_refreshing()"
+    );
+}

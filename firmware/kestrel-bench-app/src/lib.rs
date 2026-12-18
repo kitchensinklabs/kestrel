@@ -967,9 +967,8 @@ pub fn epaper_significant_hash(s: &DisplayState) -> u32 {
         h,
         &[u8::from(s.geotz.dst_active), u8::from(s.geotz.has_coords)],
     );
-    if let Some((hh, mm)) = s.geotz.local_hhmm {
-        h = fnv1a_update(h, &[hh, mm]);
-    }
+    // Intentionally exclude `s.geotz.local_hhmm` so a quiet e-paper display never triggers
+    // minute-by-minute HV refreshes; the displayed clock catches up on the next real event.
     match s.ui_page {
         1 => {
             for e in s.chat_log.iter().take(s.chat_count) {
@@ -6922,6 +6921,9 @@ impl<
         if self.display_dirty && now.saturating_sub(self.last_display_ms) >= 150 {
             self.flush_display(now);
         }
+        // Always tick display refresh completion (e.g. prompt e-paper HV charge-pump POF on
+        // JD79656 as soon as BUSY releases) even when `display_dirty` is false on a quiet screen.
+        let _ = self.display.is_refreshing();
     }
 
     fn enqueue_tx(&mut self, frame: &[u8], send_at_ms: u64, tag: &'static str) -> bool {
