@@ -5568,12 +5568,12 @@ impl<
         self.fault_mode = Some("FACTORY RESET");
         if ok {
             self.schedule_clean_reboot(now);
-            self.set_headline("WIPE OK");
-            self.set_last_msg("Rebooting clean...");
+            self.write_headline_raw("WIPE OK");
+            self.write_last_msg_raw("Rebooting clean...");
         } else {
             self.pending_reboot_at_ms = None;
-            self.set_headline("FACTORY RESET ERR");
-            self.set_last_msg("Erase failed - reboot");
+            self.write_headline_raw("FACTORY RESET ERR");
+            self.write_last_msg_raw("Erase failed - reboot");
         }
         self.flush_display(now);
         ok
@@ -6625,12 +6625,12 @@ impl<
                 self.fault_mode = Some("FACTORY RESET");
                 if erased {
                     self.schedule_clean_reboot(now);
-                    self.set_headline("WIPE OK");
-                    self.set_last_msg("Rebooting clean...");
+                    self.write_headline_raw("WIPE OK");
+                    self.write_last_msg_raw("Rebooting clean...");
                 } else {
                     self.pending_reboot_at_ms = None;
-                    self.set_headline("FACTORY RESET ERR");
-                    self.set_last_msg("Erase failed - reboot");
+                    self.write_headline_raw("FACTORY RESET ERR");
+                    self.write_last_msg_raw("Erase failed - reboot");
                 }
                 self.display_dirty = true;
             }
@@ -12539,12 +12539,12 @@ impl<
                 self.fault_mode = Some("FACTORY RESET");
                 if ok {
                     self.schedule_clean_reboot(now);
-                    self.set_headline("WIPE OK");
-                    self.set_last_msg("Rebooting clean...");
+                    self.write_headline_raw("WIPE OK");
+                    self.write_last_msg_raw("Rebooting clean...");
                 } else {
                     self.pending_reboot_at_ms = None;
-                    self.set_headline("FACTORY RESET ERR");
-                    self.set_last_msg("Erase failed - reboot");
+                    self.write_headline_raw("FACTORY RESET ERR");
+                    self.write_last_msg_raw("Erase failed - reboot");
                 }
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
