@@ -46,7 +46,7 @@ static EPD213_PREV_FB: StaticCell<[u8; FB_BYTES]> = StaticCell::new();
 
 /// Minimum interval between routine background dashboard refreshes (modals, pairing, faults, and
 /// manual page switches still flush immediately). Prevents wearing the e-paper panel on busy meshes.
-const STATUS_REFRESH_COOLDOWN_MS: u64 = 120_000;
+const STATUS_REFRESH_COOLDOWN_MS: u64 = kestrel_bench_app::EPAPER_STATUS_REFRESH_COOLDOWN_MS;
 
 /// Compact 128×64 1-bit K-wing logo (`1 = ink`), centered on the `250×122` paper splash.
 const SPLASH_128X64_1BIT: &[u8] =
@@ -1078,13 +1078,15 @@ impl DisplaySink for Jd79656Epaper<'_> {
         self.draw_text(4, HEIGHT.saturating_sub(9), 1, footer, bg_w, fg_w);
 
         let hash = self.fb_fnv1a();
-        if self.last_refresh.is_some()
-            && hash == self.last_hash
-            && !user_switched
-            && !modal_changed
-            && !pairing_changed
-            && !fault_changed
-        {
+        if kestrel_bench_app::should_skip_epaper_pixel_flush(
+            self.last_refresh.is_some(),
+            hash,
+            self.last_hash,
+            user_switched,
+            modal_changed,
+            pairing_changed,
+            fault_changed,
+        ) {
             self.last_sig_hash = sig_hash;
             return true;
         }

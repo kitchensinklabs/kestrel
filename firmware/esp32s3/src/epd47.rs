@@ -819,7 +819,10 @@ impl DisplaySink for Ed047Epaper {
             None => true,
             Some(_) if modal_changed || pairing_changed || fault_changed => true,
             Some(prev) if user_switched => prev.elapsed() >= Duration::from_millis(2_500),
-            Some(prev) => prev.elapsed() >= Duration::from_millis(120_000),
+            Some(prev) => {
+                prev.elapsed()
+                    >= Duration::from_millis(kestrel_bench_app::EPAPER_STATUS_REFRESH_COOLDOWN_MS)
+            }
         };
         if !should_flush || self.is_refreshing() {
             return false;
@@ -1232,6 +1235,18 @@ impl DisplaySink for Ed047Epaper {
         );
 
         let hash = self.fb_fnv1a();
+        if kestrel_bench_app::should_skip_epaper_pixel_flush(
+            self.last_refresh.is_some(),
+            hash,
+            self.last_hash,
+            user_switched,
+            modal_changed,
+            pairing_changed,
+            fault_changed,
+        ) {
+            self.last_sig_hash = sig_hash;
+            return true;
+        }
         if self.submit_frame() {
             self.last_hash = hash;
             self.last_sig_hash = sig_hash;
