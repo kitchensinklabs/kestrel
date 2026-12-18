@@ -593,11 +593,15 @@ async fn flush_kenc_and_reset(
 }
 
 /// Clean software reboot into Kestrel application firmware after a Condition 4 / recovery wipe
-/// (`W-1`/`W-4`). Drains `USB_TX_RING` (bounded 300 ms so battery-powered boards without USB
-/// never stall), waits up to 3000 ms for pending MPSL timeslot `KENC` flash erases/flushes,
-/// explicitly clears `GPREGRET = 0` so Nordic/Adafruit bootloaders NEVER trap in DFU, and
-/// calls `SCB::sys_reset()`.
-async fn clean_soft_reboot_nrf52840() -> ! {
+/// (`W-1`/`W-4`/`W-6`). Drains `USB_TX_RING` (bounded 300 ms so battery-powered boards without
+/// USB never stall), re-verifies that the physical flash wipe is durably committed and `0xFF`
+/// read-back verified (`!KENC_FLUSH_FAULT && KENC_DIRTY_MASK == 0 && !KENC_FLUSH_BUSY &&
+/// KENC_WIPE_VERIFIED`), explicitly clears `GPREGRET = 0` so Nordic/Adafruit bootloaders NEVER
+/// trap in DFU, and calls `SCB::sys_reset()`.
+///
+/// Returns `false` (without rebooting) if the final durability check fails so the radio never
+/// reboots back into stale flash keys/bonds/lock.
+async fn try_clean_soft_reboot_nrf52840() -> bool {
     for _ in 0..30 {
         let empty = USB_TX_RING.lock(|r| r.borrow().is_empty());
         if empty {
@@ -605,12 +609,14 @@ async fn clean_soft_reboot_nrf52840() -> ! {
         }
         Timer::after(Duration::from_millis(10)).await;
     }
-    for _ in 0..150 {
-        if KENC_DIRTY_MASK.load(Ordering::Acquire) == 0 && !KENC_FLUSH_BUSY.load(Ordering::Acquire)
-        {
-            break;
-        }
-        Timer::after(Duration::from_millis(20)).await;
+    let durable = !KENC_MPSL_MODE.load(Ordering::Acquire)
+        || (!KENC_FLUSH_FAULT.load(Ordering::Acquire)
+            && KENC_DIRTY_MASK.load(Ordering::Acquire) == 0
+            && !KENC_FLUSH_BUSY.load(Ordering::Acquire)
+            && KENC_WIPE_VERIFIED.load(Ordering::Acquire));
+    if !durable {
+        console_log("[KESTREL ERR] aborting reboot: KENC wipe not durable on flash\r\n");
+        return false;
     }
     Timer::after(Duration::from_millis(50)).await;
     pac::POWER.gpregret().write(|w| w.set_gpregret(0));
@@ -749,6 +755,9 @@ static KENC_FLUSH_BUSY: AtomicBool = AtomicBool::new(false);
 static KENC_MPSL_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static KENC_FLUSH_FAULT: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+/// True strictly after `kenc_flash_flush_task` has flushed an all-`0xFF` wipe to physical flash
+/// AND verified all 5 KENC pages (Slot A, Slot B, DEK) read back `0xFF` (`W-6`).
+static KENC_WIPE_VERIFIED: AtomicBool = AtomicBool::new(false);
 
 fn nvmc_wait_ready() {
     let nvmc = embassy_nrf::pac::NVMC;
@@ -877,6 +886,7 @@ impl RawFlash for MpslMirroredFlash {
             };
             dst.fill(0xFF);
             if KENC_MPSL_MODE.load(Ordering::Acquire) {
+                KENC_WIPE_VERIFIED.store(false, Ordering::Release);
                 KENC_DIRTY_MASK.fetch_or(slot_bit_for_page(page), Ordering::Release);
             }
             true
@@ -907,6 +917,7 @@ impl RawFlash for MpslMirroredFlash {
             };
             dst.copy_from_slice(data);
             if KENC_MPSL_MODE.load(Ordering::Acquire) {
+                KENC_WIPE_VERIFIED.store(false, Ordering::Release);
                 let end_page = (end.saturating_sub(1)) / SECTOR_SIZE;
                 let mut mask = 0u8;
                 for p in page..=end_page {
@@ -920,6 +931,24 @@ impl RawFlash for MpslMirroredFlash {
             Ok(())
         } else {
             Err(StorageError::Io)
+        }
+    }
+
+    fn wipe_flush_state(&self) -> kestrel_bench_app::storage::WipeFlushState {
+        use kestrel_bench_app::storage::WipeFlushState;
+        if !KENC_MPSL_MODE.load(Ordering::Acquire) {
+            return WipeFlushState::Complete;
+        }
+        if KENC_FLUSH_FAULT.load(Ordering::Acquire) {
+            return WipeFlushState::Failed;
+        }
+        if KENC_DIRTY_MASK.load(Ordering::Acquire) == 0
+            && !KENC_FLUSH_BUSY.load(Ordering::Acquire)
+            && KENC_WIPE_VERIFIED.load(Ordering::Acquire)
+        {
+            WipeFlushState::Complete
+        } else {
+            WipeFlushState::Pending
         }
     }
 }
@@ -955,11 +984,11 @@ async fn flush_page_with_verify(
     expected: &[u8; SECTOR_SIZE],
     verify: &mut [u8; SECTOR_SIZE],
 ) -> bool {
+    let all_ff = expected.iter().all(|&b| b == 0xFF);
     for _ in 0..3u8 {
-        let ok = flash.erase(addr, addr + SECTOR_SIZE as u32).await.is_ok()
-            && flash.write(addr, expected).await.is_ok()
-            && flash.read(addr, verify).is_ok()
-            && verify == expected;
+        let erased = flash.erase(addr, addr + SECTOR_SIZE as u32).await.is_ok();
+        let written = erased && (all_ff || flash.write(addr, expected).await.is_ok());
+        let ok = written && flash.read(addr, verify).is_ok() && verify == expected;
         if ok {
             return true;
         }
@@ -987,6 +1016,33 @@ async fn kenc_flash_flush_task(mut flash: MpslFlash<'static>, mut flash_gens: [O
 
     loop {
         if KENC_FLUSH_FAULT.load(Ordering::Acquire) {
+            // W-6: When every dirty page has been flushed cleanly and the mirror represents a full
+            // factory wipe (all 5 pages 0xFF), explicitly read back all 5 physical flash pages
+            // (Slot A, Slot B, DEK) and verify every byte is 0xFF BEFORE marking `KENC_WIPE_VERIFIED`.
+            if !KENC_FLUSH_FAULT.load(Ordering::Acquire) {
+                let wipe_mirror_clean = KENC_MIRROR.lock(|m| {
+                    KENC_DIRTY_MASK.load(Ordering::Acquire) == 0
+                        && m.borrow().iter().all(|&b| b == 0xFF)
+                });
+                if wipe_mirror_clean {
+                    let mut all_pages_ff = true;
+                    for p in 0..KENC_PAGES {
+                        let addr = KENC_BASE_OFFSET + (p * SECTOR_SIZE) as u32;
+                        if flash.read(addr, verify).is_err() || !verify.iter().all(|&b| b == 0xFF) {
+                            all_pages_ff = false;
+                            break;
+                        }
+                    }
+                    if all_pages_ff && KENC_DIRTY_MASK.load(Ordering::Acquire) == 0 {
+                        KENC_WIPE_VERIFIED.store(true, Ordering::Release);
+                    } else if !all_pages_ff {
+                        KENC_FLUSH_FAULT.store(true, Ordering::Release);
+                        console_log(
+                            "[KESTREL ERR] KENC wipe 0xFF read-back verify failed — halting\r\n",
+                        );
+                    }
+                }
+            }
             KENC_FLUSH_BUSY.store(false, Ordering::Release);
             Timer::after(Duration::from_millis(80)).await;
             continue;
@@ -1092,6 +1148,33 @@ async fn kenc_flash_flush_task(mut flash: MpslFlash<'static>, mut flash_gens: [O
                             );
                             break;
                         }
+                    }
+                }
+            }
+            // W-6: When every dirty page has been flushed cleanly and the mirror represents a full
+            // factory wipe (all 5 pages 0xFF), explicitly read back all 5 physical flash pages
+            // (Slot A, Slot B, DEK) and verify every byte is 0xFF BEFORE marking `KENC_WIPE_VERIFIED`.
+            if !KENC_FLUSH_FAULT.load(Ordering::Acquire) {
+                let wipe_mirror_clean = KENC_MIRROR.lock(|m| {
+                    KENC_DIRTY_MASK.load(Ordering::Acquire) == 0
+                        && m.borrow().iter().all(|&b| b == 0xFF)
+                });
+                if wipe_mirror_clean {
+                    let mut all_pages_ff = true;
+                    for p in 0..KENC_PAGES {
+                        let addr = KENC_BASE_OFFSET + (p * SECTOR_SIZE) as u32;
+                        if flash.read(addr, verify).is_err() || !verify.iter().all(|&b| b == 0xFF) {
+                            all_pages_ff = false;
+                            break;
+                        }
+                    }
+                    if all_pages_ff && KENC_DIRTY_MASK.load(Ordering::Acquire) == 0 {
+                        KENC_WIPE_VERIFIED.store(true, Ordering::Release);
+                    } else if !all_pages_ff {
+                        KENC_FLUSH_FAULT.store(true, Ordering::Release);
+                        console_log(
+                            "[KESTREL ERR] KENC wipe 0xFF read-back verify failed — halting\r\n",
+                        );
                     }
                 }
             }
@@ -2029,8 +2112,8 @@ async fn main(spawner: Spawner) {
                 }
 
                 app.poll();
-                if app.reboot_requested() {
-                    clean_soft_reboot_nrf52840().await;
+                if app.reboot_requested() && !try_clean_soft_reboot_nrf52840().await {
+                    app.abort_pending_reboot();
                 }
 
                 while let Some(slot) = app.take_ble_disconnect_request() {
@@ -2310,8 +2393,8 @@ async fn main(spawner: Spawner) {
                 }
 
                 app.poll();
-                if app.reboot_requested() {
-                    clean_soft_reboot_nrf52840().await;
+                if app.reboot_requested() && !try_clean_soft_reboot_nrf52840().await {
+                    app.abort_pending_reboot();
                 }
 
                 while let Some(slot) = app.take_ble_disconnect_request() {
@@ -2565,8 +2648,8 @@ async fn main(spawner: Spawner) {
                 }
 
                 app.poll();
-                if app.reboot_requested() {
-                    clean_soft_reboot_nrf52840().await;
+                if app.reboot_requested() && !try_clean_soft_reboot_nrf52840().await {
+                    app.abort_pending_reboot();
                 }
 
                 while let Some(slot) = app.take_ble_disconnect_request() {
