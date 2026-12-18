@@ -541,6 +541,11 @@ fn ab6_factory_reset_relocks_lora_tx_immediately() {
     let before = sh.set_tx.get();
 
     assert!(app.trigger_factory_reset_recovery());
+    assert_eq!(
+        app.reboot_scheduled_reason(),
+        Some(RebootReason::CleanFactory),
+        "R-1 (Y22): successful 5 s recovery erase must schedule CleanFactory reboot"
+    );
     assert!(
         !app.region_configured,
         "factory_reset_recovery must clear region_configured"
@@ -634,6 +639,7 @@ fn ab7_hybrid_reactive_ble_dm_exhaustion_preserves_lora_session_and_zero_lora_tx
 #[cfg(feature = "debug-plaintext-cli")]
 #[test]
 fn ab8_bench_cli_factory_reset_relocks_lora_tx() {
+    // 1. Durable debug `factory_reset` -> CleanFactory reboot (`R-1`).
     let (mut app, sh) = boot(Some(1));
     assert!(app.region_configured);
     assert!(app.node.lora_tx_enabled());
@@ -643,6 +649,36 @@ fn ab8_bench_cli_factory_reset_relocks_lora_tx() {
     assert!(!app.region_configured);
     assert!(!app.node.lora_tx_enabled());
     assert!(!app.enqueue_tx(&[0x44u8; 40], 1_010, "BEACON"));
+    assert_eq!(
+        app.reboot_scheduled_reason(),
+        Some(RebootReason::CleanFactory),
+        "R-1: durable debug factory_reset must schedule CleanFactory reboot"
+    );
+    sh.now.set(1_000 + WIPE_AUTO_REBOOT_DELAY_MS);
+    assert_eq!(
+        app.reboot_requested_reason(),
+        Some(RebootReason::CleanFactory)
+    );
+
+    // 2. Failing debug `factory_reset` -> `WIPE INCOMPLETE` + `FaultRecovery` (`FM8`).
+    let (mut bad, sh2) = boot(Some(1));
+    bad.storage.1.set(true);
+    sh2.input.borrow_mut().extend(b"factory_reset\n");
+    sh2.now.set(2_000);
+    bad.poll();
+    assert!(!bad.region_configured);
+    assert!(!bad.node.lora_tx_enabled());
+    assert_eq!(bad.fault_mode, Some("WIPE INCOMPLETE"));
+    assert_eq!(
+        bad.reboot_scheduled_reason(),
+        Some(RebootReason::FaultRecovery),
+        "FM8: failed debug factory_reset must schedule FaultRecovery reboot"
+    );
+    sh2.now.set(2_000 + WIPE_AUTO_REBOOT_DELAY_MS);
+    assert_eq!(
+        bad.reboot_requested_reason(),
+        Some(RebootReason::FaultRecovery)
+    );
 }
 
 /// Pins that `@KS SASV2` and `@KS ERR pairing_rejected` are written to the serial console BEFORE
@@ -1778,9 +1814,15 @@ fn v3_handle_admin_dm_executes_persists_and_replies_and_denies_unauthorized() {
         app.is_fault_mode(),
         "V3: FactoryReset must latch fail-closed fault mode after reply drains"
     );
-    assert!(
-        app.reboot_scheduled() && app.reboot_requested(),
-        "W-1: Admin::FactoryReset must schedule and trigger clean auto-reboot after reply drains"
+    assert_eq!(
+        app.reboot_scheduled_reason(),
+        Some(RebootReason::CleanFactory),
+        "R-1 (Y21): durable Admin::FactoryReset must schedule CleanFactory reboot"
+    );
+    assert_eq!(
+        app.reboot_requested_reason(),
+        Some(RebootReason::CleanFactory),
+        "R-1 (Y21): durable Admin::FactoryReset must trigger CleanFactory reboot after reply drains"
     );
 }
 
@@ -2267,12 +2309,23 @@ fn w7_drain_window_blocks_all_persistent_mutations_and_failed_admin_reset_no_reb
     );
 }
 
-/// W-6: Admin `FactoryReset` on an asynchronous flash backend (`Pending`) MUST NOT emit
-/// `ADMIN_OK factory_reset_erased` or schedule reboot until durability reaches `Complete`,
-/// and MUST emit `ADMIN_ERR factory_reset_failed` with NO reboot if flush reaches `Failed`.
+/// W-6 + R-1 + S-2 (`Y12`): Admin `FactoryReset` on an asynchronous flash backend (`Pending`)
+/// MUST NOT emit `ADMIN_OK factory_reset_erased` or schedule reboot until durability reaches
+/// `Complete` (then `CleanFactory`), MUST emit `ADMIN_ERR factory_reset_failed` + `FaultRecovery`
+/// on `Failed`, AND MUST time out past `WIPE_FLUSH_TIMEOUT_MS` into `ADMIN_ERR` + `FaultRecovery`.
 #[test]
 fn w6_admin_factory_reset_async_durability_gates_ok_and_reboot() {
-    for outcome_complete in [true, false] {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AdminFlushOutcome {
+        Complete,
+        Failed,
+        Timeout,
+    }
+    for outcome in [
+        AdminFlushOutcome::Complete,
+        AdminFlushOutcome::Failed,
+        AdminFlushOutcome::Timeout,
+    ] {
         let (mut app, sh) = boot(Some(0));
         let mut admin = KestrelNode::<16, 8, 2>::new(
             NodeIdentity::from_seeds([0xA1; 32], [0xA2; 32]).unwrap(),
@@ -2370,12 +2423,20 @@ fn w6_admin_factory_reset_async_durability_gates_ok_and_reboot() {
             }
         }
 
-        // Resolve async flush to Complete or Failed.
-        app.storage.2.set(if outcome_complete {
-            storage::WipeFlushState::Complete
-        } else {
-            storage::WipeFlushState::Failed
-        });
+        // Resolve async flush to Complete, Failed, or Timeout (`Y12`).
+        match outcome {
+            AdminFlushOutcome::Complete => app.storage.2.set(storage::WipeFlushState::Complete),
+            AdminFlushOutcome::Failed => app.storage.2.set(storage::WipeFlushState::Failed),
+            AdminFlushOutcome::Timeout => {
+                // Stay `Pending` past `WIPE_FLUSH_TIMEOUT_MS` (`10 s`)!
+                sh.now.set(sh.now.get() + WIPE_FLUSH_TIMEOUT_MS);
+                app.poll();
+                assert!(
+                    !app.wipe_flush_pending(),
+                    "Y12: admin wipe flush must time out past WIPE_FLUSH_TIMEOUT_MS"
+                );
+            }
+        }
         for _ in 0..10 {
             sh.now.set(sh.now.get() + 500);
             app.poll();
@@ -2390,27 +2451,83 @@ fn w6_admin_factory_reset_async_durability_gates_ok_and_reboot() {
                 final_replies.push(extract_text_from_cbor(&pt[..plaintext_len]).to_string());
             }
         }
-        if outcome_complete {
-            assert!(final_replies
-                .iter()
-                .any(|r| r.contains("ADMIN_OK factory_reset_erased")));
-            sh.now.set(sh.now.get() + WIPE_AUTO_REBOOT_DELAY_MS);
-            assert_eq!(
-                app.reboot_requested_reason(),
-                Some(RebootReason::CleanFactory)
-            );
-        } else {
-            assert!(final_replies
-                .iter()
-                .any(|r| r.contains("ADMIN_ERR factory_reset_failed")));
-            sh.now.set(sh.now.get() + WIPE_AUTO_REBOOT_DELAY_MS + 1_000);
-            assert_eq!(
-                app.reboot_requested_reason(),
-                Some(RebootReason::FaultRecovery),
-                "W-6 + failed-erase ruling: failed async admin wipe must route to FaultRecovery, NEVER CleanFactory"
-            );
+        match outcome {
+            AdminFlushOutcome::Complete => {
+                assert!(final_replies
+                    .iter()
+                    .any(|r| r.contains("ADMIN_OK factory_reset_erased")));
+                assert_eq!(
+                    app.reboot_scheduled_reason(),
+                    Some(RebootReason::CleanFactory),
+                    "R-1: durable async admin wipe must schedule CleanFactory"
+                );
+                sh.now.set(sh.now.get() + WIPE_AUTO_REBOOT_DELAY_MS);
+                assert_eq!(
+                    app.reboot_requested_reason(),
+                    Some(RebootReason::CleanFactory)
+                );
+            }
+            AdminFlushOutcome::Failed | AdminFlushOutcome::Timeout => {
+                assert!(
+                    final_replies
+                        .iter()
+                        .any(|r| r.contains("ADMIN_ERR factory_reset_failed")),
+                    "Y12/W-6: failed/timed-out async admin wipe must reply ADMIN_ERR, got {final_replies:?}"
+                );
+                assert!(
+                    !final_replies.iter().any(|r| r.contains("ADMIN_OK")),
+                    "Y12/W-6: failed/timed-out async admin wipe must NEVER emit ADMIN_OK"
+                );
+                assert!(app.is_fault_mode());
+                assert_eq!(app.fault_mode, Some("WIPE INCOMPLETE"));
+                assert_eq!(
+                    app.reboot_scheduled_reason(),
+                    Some(RebootReason::FaultRecovery),
+                    "Y12/W-6: failed/timed-out async admin wipe must schedule FaultRecovery"
+                );
+                sh.now.set(sh.now.get() + WIPE_AUTO_REBOOT_DELAY_MS + 1_000);
+                assert_eq!(
+                    app.reboot_requested_reason(),
+                    Some(RebootReason::FaultRecovery),
+                    "W-6 + failed-erase ruling: failed/timed-out async admin wipe must route to FaultRecovery, NEVER CleanFactory"
+                );
+            }
         }
     }
+}
+
+/// S-2 (`Y07`, `Y08`): Direct invariant check on `latch_boot_wipe_incomplete()` starting from
+/// an active TX-enabled, storage-OK app so removing `storage_ok = false`, `region_configured = false`,
+/// or `node.set_lora_tx_enabled(false)` is immediately caught.
+#[test]
+fn s2_y07_y08_latch_boot_wipe_incomplete_disables_storage_and_tx() {
+    let (mut app, sh) = boot(Some(1));
+    assert!(app.storage_ok, "precondition: storage_ok must start true");
+    assert!(
+        app.region_configured && app.node.lora_tx_enabled(),
+        "precondition: LoRa TX must start enabled"
+    );
+
+    app.latch_boot_wipe_incomplete();
+
+    assert!(
+        !app.storage_ok,
+        "Y08: latch_boot_wipe_incomplete must clear storage_ok"
+    );
+    assert!(
+        !app.region_configured,
+        "Y07: latch_boot_wipe_incomplete must clear region_configured"
+    );
+    assert!(
+        !app.node.lora_tx_enabled(),
+        "Y07: latch_boot_wipe_incomplete must disable node.lora_tx_enabled"
+    );
+    assert_eq!(app.fault_mode, Some("WIPE INCOMPLETE"));
+    assert!(!app.reboot_scheduled());
+    assert!(
+        !app.enqueue_tx(&[0x55u8; 40], sh.now.get() + 10, "BEACON"),
+        "Y07: TX queue must reject frames while WIPE INCOMPLETE"
+    );
 }
 
 fn hex_bytes(b: &[u8]) -> String {
