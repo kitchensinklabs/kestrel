@@ -1277,6 +1277,26 @@ impl ModalRenderPlan {
                 })
             }
             UiModal::FaultWipe { reason } => {
+                if *reason == "WIPE INCOMPLETE" {
+                    return Some(Self {
+                        severity: ModalSeverity::Danger,
+                        control_pointer,
+                        header: ModalLine::from_str("!WIPE INCOMPLETE", geom.text_scale),
+                        primary: ModalLine::from_str("Erase didnt finish", geom.text_scale),
+                        secondary: ModalLine::from_str("Safe: finishes wipe", geom.text_scale),
+                        footer: ModalLine::from_str(family.fault_hint(), geom.footer_scale),
+                    });
+                }
+                if *reason == "FLASH HW FAULT" {
+                    return Some(Self {
+                        severity: ModalSeverity::Danger,
+                        control_pointer: ControlPointer::None,
+                        header: ModalLine::from_str("!FLASH HW FAULT", geom.text_scale),
+                        primary: ModalLine::from_str("Erase failed again", geom.text_scale),
+                        secondary: ModalLine::from_str("If persists: support", geom.text_scale),
+                        footer: ModalLine::from_str("REFLASH OR SUPPORT", geom.footer_scale),
+                    });
+                }
                 let header = ModalLine::from_str("!STORAGE FAULT", geom.text_scale);
                 let max_chars = usize::from(
                     geom.width_px
@@ -1664,7 +1684,13 @@ mod tests {
         let fault = UiModal::FaultWipe {
             reason: "KENC STORAGE CORRUPT",
         };
-        for modal in [enroll, fault] {
+        let wipe_incomplete = UiModal::FaultWipe {
+            reason: "WIPE INCOMPLETE",
+        };
+        let flash_hw_fault = UiModal::FaultWipe {
+            reason: "FLASH HW FAULT",
+        };
+        for modal in [enroll, fault, wipe_incomplete, flash_hw_fault] {
             for family in DisplayFamily::ALL {
                 let geom = family.geometry();
                 let plan = ModalRenderPlan::for_family(&modal, family);

@@ -95,6 +95,11 @@ const GPREGRET2_DIRTY_MASK: u8 =
 const GPREGRET2_HARDFAULT_FLAG: u8 = 1 << 5;
 const GPREGRET2_DEFAULT_IRQ_FLAG: u8 = 1 << 6;
 const GPREGRET2_PANIC_FLAG: u8 = 1 << 7;
+/// Impossible-for-single-fault 3-bit sentinel (`0xE0`) retained across `SCB::sys_reset()` in
+/// `POWER.GPREGRET2` when an initial wipe fails/times out so the next boot enters `WIPE INCOMPLETE`
+/// (skipping KENC load and BLE radio) without ever touching `GPREGRET` (never enters DFU).
+const GPREGRET2_WIPE_INCOMPLETE_SENTINEL: u8 =
+    GPREGRET2_HARDFAULT_FLAG | GPREGRET2_DEFAULT_IRQ_FLAG | GPREGRET2_PANIC_FLAG;
 
 /// Bitmask of the 6 `POWER` interrupt bits in the shared `POWER`/`CLOCK` `INTENSET`/`INTENCLR`
 /// register (`0x4000_0304`/`0x4000_0308`): POFWARN(2), SLEEPENTER(5), SLEEPEXIT(6),
@@ -592,16 +597,18 @@ async fn flush_kenc_and_reset(
     cortex_m::peripheral::SCB::sys_reset();
 }
 
-/// Clean software reboot into Kestrel application firmware after a Condition 4 / recovery wipe
-/// (`W-1`/`W-4`/`W-6`). Drains `USB_TX_RING` (bounded 300 ms so battery-powered boards without
-/// USB never stall), re-verifies that the physical flash wipe is durably committed and `0xFF`
-/// read-back verified (`!KENC_FLUSH_FAULT && KENC_DIRTY_MASK == 0 && !KENC_FLUSH_BUSY &&
-/// KENC_WIPE_VERIFIED`), explicitly clears `GPREGRET = 0` so Nordic/Adafruit bootloaders NEVER
-/// trap in DFU, and calls `SCB::sys_reset()`.
+/// Software reboot into Kestrel application firmware after a wipe (`W-1`/`W-4`/`W-6`, failed-erase
+/// ruling). Always drains `USB_TX_RING` (bounded 300 ms so battery-powered boards without USB
+/// never stall) and clears `GPREGRET = 0` so Nordic/Adafruit bootloaders NEVER trap in DFU.
 ///
-/// Returns `false` (without rebooting) if the final durability check fails so the radio never
-/// reboots back into stale flash keys/bonds/lock.
-async fn try_clean_soft_reboot_nrf52840() -> bool {
+/// - [`kestrel_bench_app::RebootReason::CleanFactory`]: re-verifies that physical flash wipe is
+///   durably committed and `0xFF` read-back verified (`!KENC_FLUSH_FAULT && KENC_DIRTY_MASK == 0
+///   && !KENC_FLUSH_BUSY && KENC_WIPE_VERIFIED`). If a late fault occurred, escalates to
+///   `FaultRecovery` so the radio NEVER reboots back into stale flash keys/bonds/lock.
+/// - [`kestrel_bench_app::RebootReason::FaultRecovery`]: latches `GPREGRET2_WIPE_INCOMPLETE_SENTINEL`
+///   (`0xE0`) so the next boot immediately enters the on-device `WIPE INCOMPLETE` recovery screen
+///   with KENC unopened and BLE disabled.
+async fn execute_reboot_nrf52840(reason: kestrel_bench_app::RebootReason) -> ! {
     for _ in 0..30 {
         let empty = USB_TX_RING.lock(|r| r.borrow().is_empty());
         if empty {
@@ -609,14 +616,27 @@ async fn try_clean_soft_reboot_nrf52840() -> bool {
         }
         Timer::after(Duration::from_millis(10)).await;
     }
-    let durable = !KENC_MPSL_MODE.load(Ordering::Acquire)
-        || (!KENC_FLUSH_FAULT.load(Ordering::Acquire)
-            && KENC_DIRTY_MASK.load(Ordering::Acquire) == 0
-            && !KENC_FLUSH_BUSY.load(Ordering::Acquire)
-            && KENC_WIPE_VERIFIED.load(Ordering::Acquire));
-    if !durable {
-        console_log("[KESTREL ERR] aborting reboot: KENC wipe not durable on flash\r\n");
-        return false;
+    let clean_durable = reason == kestrel_bench_app::RebootReason::CleanFactory
+        && (!KENC_MPSL_MODE.load(Ordering::Acquire)
+            || (!KENC_FLUSH_FAULT.load(Ordering::Acquire)
+                && KENC_DIRTY_MASK.load(Ordering::Acquire) == 0
+                && !KENC_FLUSH_BUSY.load(Ordering::Acquire)
+                && KENC_WIPE_VERIFIED.load(Ordering::Acquire)));
+    if clean_durable {
+        pac::POWER
+            .gpregret2()
+            .write_value(pac::power::regs::Gpregret2(0));
+    } else {
+        if reason == kestrel_bench_app::RebootReason::CleanFactory {
+            console_log(
+                "[KESTREL ERR] late KENC durability fault — escalating reboot to WIPE INCOMPLETE\r\n",
+            );
+        }
+        pac::POWER
+            .gpregret2()
+            .write_value(pac::power::regs::Gpregret2(u32::from(
+                GPREGRET2_WIPE_INCOMPLETE_SENTINEL,
+            )));
     }
     Timer::after(Duration::from_millis(50)).await;
     pac::POWER.gpregret().write(|w| w.set_gpregret(0));
@@ -1016,33 +1036,6 @@ async fn kenc_flash_flush_task(mut flash: MpslFlash<'static>, mut flash_gens: [O
 
     loop {
         if KENC_FLUSH_FAULT.load(Ordering::Acquire) {
-            // W-6: When every dirty page has been flushed cleanly and the mirror represents a full
-            // factory wipe (all 5 pages 0xFF), explicitly read back all 5 physical flash pages
-            // (Slot A, Slot B, DEK) and verify every byte is 0xFF BEFORE marking `KENC_WIPE_VERIFIED`.
-            if !KENC_FLUSH_FAULT.load(Ordering::Acquire) {
-                let wipe_mirror_clean = KENC_MIRROR.lock(|m| {
-                    KENC_DIRTY_MASK.load(Ordering::Acquire) == 0
-                        && m.borrow().iter().all(|&b| b == 0xFF)
-                });
-                if wipe_mirror_clean {
-                    let mut all_pages_ff = true;
-                    for p in 0..KENC_PAGES {
-                        let addr = KENC_BASE_OFFSET + (p * SECTOR_SIZE) as u32;
-                        if flash.read(addr, verify).is_err() || !verify.iter().all(|&b| b == 0xFF) {
-                            all_pages_ff = false;
-                            break;
-                        }
-                    }
-                    if all_pages_ff && KENC_DIRTY_MASK.load(Ordering::Acquire) == 0 {
-                        KENC_WIPE_VERIFIED.store(true, Ordering::Release);
-                    } else if !all_pages_ff {
-                        KENC_FLUSH_FAULT.store(true, Ordering::Release);
-                        console_log(
-                            "[KESTREL ERR] KENC wipe 0xFF read-back verify failed — halting\r\n",
-                        );
-                    }
-                }
-            }
             KENC_FLUSH_BUSY.store(false, Ordering::Release);
             Timer::after(Duration::from_millis(80)).await;
             continue;
@@ -1680,9 +1673,12 @@ async fn main(spawner: Spawner) {
     let gpregret2_raw = pac::POWER.gpregret2().read().0 as u8;
     let cleaned_from_dirty = (gpregret2_raw & GPREGRET2_CLEAN_RESET_DONE) != 0;
     let prev_dirty_bits = (gpregret2_raw & GPREGRET2_DIRTY_MASK) >> 1;
-    let prev_hardfault = (gpregret2_raw & GPREGRET2_HARDFAULT_FLAG) != 0;
-    let prev_default_irq = (gpregret2_raw & GPREGRET2_DEFAULT_IRQ_FLAG) != 0;
-    let prev_panic = (gpregret2_raw & GPREGRET2_PANIC_FLAG) != 0;
+    let boot_wipe_incomplete =
+        (gpregret2_raw & GPREGRET2_WIPE_INCOMPLETE_SENTINEL) == GPREGRET2_WIPE_INCOMPLETE_SENTINEL;
+    let prev_hardfault = !boot_wipe_incomplete && (gpregret2_raw & GPREGRET2_HARDFAULT_FLAG) != 0;
+    let prev_default_irq =
+        !boot_wipe_incomplete && (gpregret2_raw & GPREGRET2_DEFAULT_IRQ_FLAG) != 0;
+    let prev_panic = !boot_wipe_incomplete && (gpregret2_raw & GPREGRET2_PANIC_FLAG) != 0;
     let mut dirty_bits: u8 = 0;
     if nvic_iser0 != 0 {
         dirty_bits |= GPREGRET2_DIRTY_NVIC0;
@@ -1850,7 +1846,9 @@ async fn main(spawner: Spawner) {
         KENC_SLOT_B_OFFSET,
         KENC_DEK_OFFSET,
     );
-    storage.open_in_place();
+    if !boot_wipe_incomplete {
+        storage.open_in_place();
+    }
 
     let mpsl_p = MpslPeripherals::new(p.RTC0, p.TIMER0, p.TEMP, p.PPI_CH19, p.PPI_CH30, p.PPI_CH31);
     let sdc_p = SdcPeripherals::new(
@@ -2054,6 +2052,9 @@ async fn main(spawner: Spawner) {
         );
         app.set_ble_only_mode();
         app.finish_persistent_boot();
+        if boot_wipe_incomplete {
+            app.latch_boot_wipe_incomplete();
+        }
         app.set_flash_wear_profile(FlashWearProfile::Nvmc10k);
         let sdc =
             start_mpsl_usb_and_ble(spawner, mpsl_p, usbd_peri, nvmc_peri, sdc_p, sdc_rng).await;
@@ -2112,8 +2113,8 @@ async fn main(spawner: Spawner) {
                 }
 
                 app.poll();
-                if app.reboot_requested() && !try_clean_soft_reboot_nrf52840().await {
-                    app.abort_pending_reboot();
+                if let Some(reason) = app.reboot_requested_reason() {
+                    execute_reboot_nrf52840(reason).await;
                 }
 
                 while let Some(slot) = app.take_ble_disconnect_request() {
@@ -2315,6 +2316,9 @@ async fn main(spawner: Spawner) {
             &mut storage,
         );
         app.finish_persistent_boot();
+        if boot_wipe_incomplete {
+            app.latch_boot_wipe_incomplete();
+        }
         let sdc =
             start_mpsl_usb_and_ble(spawner, mpsl_p, usbd_peri, nvmc_peri, sdc_p, sdc_rng).await;
         if app.ui_theme() != UiTheme::Light {
@@ -2393,8 +2397,8 @@ async fn main(spawner: Spawner) {
                 }
 
                 app.poll();
-                if app.reboot_requested() && !try_clean_soft_reboot_nrf52840().await {
-                    app.abort_pending_reboot();
+                if let Some(reason) = app.reboot_requested_reason() {
+                    execute_reboot_nrf52840(reason).await;
                 }
 
                 while let Some(slot) = app.take_ble_disconnect_request() {
@@ -2572,6 +2576,9 @@ async fn main(spawner: Spawner) {
             &mut storage,
         );
         app.finish_persistent_boot();
+        if boot_wipe_incomplete {
+            app.latch_boot_wipe_incomplete();
+        }
         let sdc =
             start_mpsl_usb_and_ble(spawner, mpsl_p, usbd_peri, nvmc_peri, sdc_p, sdc_rng).await;
         if app.ui_theme() != UiTheme::Light {
@@ -2648,8 +2655,8 @@ async fn main(spawner: Spawner) {
                 }
 
                 app.poll();
-                if app.reboot_requested() && !try_clean_soft_reboot_nrf52840().await {
-                    app.abort_pending_reboot();
+                if let Some(reason) = app.reboot_requested_reason() {
+                    execute_reboot_nrf52840(reason).await;
                 }
 
                 while let Some(slot) = app.take_ble_disconnect_request() {

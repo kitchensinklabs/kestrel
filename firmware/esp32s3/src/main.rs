@@ -93,6 +93,29 @@ const KENC_SLOT_A_OFFSET: u32 = 0x9000;
 const KENC_SLOT_B_OFFSET: u32 = 0xB000;
 const KENC_DEK_OFFSET: u32 = 0xD000;
 
+const WIPE_INCOMPLETE_MAGIC: [u32; 2] = [0x4B53_5749, 0xA5C3_961E]; // "KSWI" + guard word
+
+#[esp_hal::ram(unstable(rtc_fast, persistent))]
+static mut WIPE_INCOMPLETE_TOKEN: [u32; 2] = [0, 0];
+
+fn take_wipe_incomplete_flag() -> bool {
+    unsafe {
+        let ptr = core::ptr::addr_of_mut!(WIPE_INCOMPLETE_TOKEN);
+        let cur = core::ptr::read_volatile(ptr);
+        core::ptr::write_volatile(ptr, [0, 0]);
+        cur == WIPE_INCOMPLETE_MAGIC
+    }
+}
+
+fn mark_wipe_incomplete_flag() {
+    unsafe {
+        core::ptr::write_volatile(
+            core::ptr::addr_of_mut!(WIPE_INCOMPLETE_TOKEN),
+            WIPE_INCOMPLETE_MAGIC,
+        );
+    }
+}
+
 struct EspRawFlash<'d>(FlashStorage<'d>);
 
 impl RawFlash for EspRawFlash<'_> {
@@ -976,6 +999,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         cad_before_tx: true,
         tx_timeout_ms: 8_000,
     };
+    let boot_wipe_incomplete = take_wipe_incomplete_flag();
 
     #[cfg(feature = "t3s3")]
     {
@@ -1038,7 +1062,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
         );
-        storage.open_in_place();
+        if !boot_wipe_incomplete {
+            storage.open_in_place();
+        }
 
         let mut app = BenchApp::new_persistent_staged(
             "t3-s3",
@@ -1053,6 +1079,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
             &mut storage,
         );
         app.finish_persistent_boot();
+        if boot_wipe_incomplete {
+            app.latch_boot_wipe_incomplete();
+        }
         #[cfg(feature = "ble-peripheral")]
         app.set_ble_hub_mode(true);
 
@@ -1098,7 +1127,10 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 }
                 app.set_ble_uplink_connected(ble_piconet::is_uplink_connected());
                 app.poll();
-                if app.reboot_requested() {
+                if let Some(reason) = app.reboot_requested_reason() {
+                    if reason == kestrel_bench_app::RebootReason::FaultRecovery {
+                        mark_wipe_incomplete_flag();
+                    }
                     Timer::after(Duration::from_millis(50)).await;
                     esp_hal::system::software_reset();
                 }
@@ -1278,7 +1310,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
         );
-        storage.open_in_place();
+        if !boot_wipe_incomplete {
+            storage.open_in_place();
+        }
 
         let mut app = BenchApp::new_persistent_staged(
             "t-deck",
@@ -1293,6 +1327,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
             &mut storage,
         );
         app.finish_persistent_boot();
+        if boot_wipe_incomplete {
+            app.latch_boot_wipe_incomplete();
+        }
         #[cfg(feature = "ble-peripheral")]
         app.set_ble_hub_mode(true);
 
@@ -1355,7 +1392,10 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
                 app.poll();
-                if app.reboot_requested() {
+                if let Some(reason) = app.reboot_requested_reason() {
+                    if reason == kestrel_bench_app::RebootReason::FaultRecovery {
+                        mark_wipe_incomplete_flag();
+                    }
                     Timer::after(Duration::from_millis(50)).await;
                     esp_hal::system::software_reset();
                 }
@@ -1736,7 +1776,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
         );
-        storage.open_in_place();
+        if !boot_wipe_incomplete {
+            storage.open_in_place();
+        }
 
         let mut app = BenchApp::new_persistent_staged(
             "xiao-s3",
@@ -1751,6 +1793,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
             &mut storage,
         );
         app.finish_persistent_boot();
+        if boot_wipe_incomplete {
+            app.latch_boot_wipe_incomplete();
+        }
         #[cfg(feature = "ble-peripheral")]
         app.set_ble_hub_mode(true);
 
@@ -1795,7 +1840,10 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
                 app.poll();
-                if app.reboot_requested() {
+                if let Some(reason) = app.reboot_requested_reason() {
+                    if reason == kestrel_bench_app::RebootReason::FaultRecovery {
+                        mark_wipe_incomplete_flag();
+                    }
                     Timer::after(Duration::from_millis(50)).await;
                     esp_hal::system::software_reset();
                 }
@@ -1968,7 +2016,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
         );
-        storage.open_in_place();
+        if !boot_wipe_incomplete {
+            storage.open_in_place();
+        }
 
         // Move ED047TC1 hardware permanently onto ESP32-S3 Core 1 so boot splash and every live
         // refresh run completely off Core 0 (zero blocking of LoRa, BLE, or USB-JTAG).
@@ -1988,6 +2038,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
         );
         app.set_default_ui_theme(UiTheme::Light);
         app.finish_persistent_boot();
+        if boot_wipe_incomplete {
+            app.latch_boot_wipe_incomplete();
+        }
 
         let local_info = PiconetInfoRecord {
             proto_ver: KS_BLE_PROTO_VERSION,
@@ -2030,7 +2083,10 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
                 app.poll();
-                if app.reboot_requested() {
+                if let Some(reason) = app.reboot_requested_reason() {
+                    if reason == kestrel_bench_app::RebootReason::FaultRecovery {
+                        mark_wipe_incomplete_flag();
+                    }
                     Timer::after(Duration::from_millis(50)).await;
                     esp_hal::system::software_reset();
                 }
@@ -2173,7 +2229,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
         );
-        storage.open_in_place();
+        if !boot_wipe_incomplete {
+            storage.open_in_place();
+        }
 
         // External high-power PA (+18.5 dB stated gain, 35 dBm P1dB, hardware max SX1262 drive = 19 dBm):
         // pass `BoardRfPower::STATION_G2` so the radio starts directly at +2 dBm chip drive
@@ -2193,6 +2251,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
             &mut storage,
         );
         app.finish_persistent_boot();
+        if boot_wipe_incomplete {
+            app.latch_boot_wipe_incomplete();
+        }
         #[cfg(feature = "ble-peripheral")]
         app.set_ble_hub_mode(true);
 
@@ -2242,7 +2303,10 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
                 app.poll();
-                if app.reboot_requested() {
+                if let Some(reason) = app.reboot_requested_reason() {
+                    if reason == kestrel_bench_app::RebootReason::FaultRecovery {
+                        mark_wipe_incomplete_flag();
+                    }
                     Timer::after(Duration::from_millis(50)).await;
                     esp_hal::system::software_reset();
                 }
@@ -2431,7 +2495,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
         );
-        storage.open_in_place();
+        if !boot_wipe_incomplete {
+            storage.open_in_place();
+        }
 
         let mut app = BenchApp::new_persistent_staged(
             "heltec-paper",
@@ -2452,6 +2518,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
         // self-approve companion pairing.
         app.set_local_pairing_confirm_supported(false);
         app.finish_persistent_boot();
+        if boot_wipe_incomplete {
+            app.latch_boot_wipe_incomplete();
+        }
         Uart0Console.write_str(
             "[KESTREL SEC] heltec-paper local GPIO0 pairing disabled (CP2102 DTR shares GPIO0)\r\n",
         );
@@ -2551,7 +2620,10 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
                 app.poll();
-                if app.reboot_requested() {
+                if let Some(reason) = app.reboot_requested_reason() {
+                    if reason == kestrel_bench_app::RebootReason::FaultRecovery {
+                        mark_wipe_incomplete_flag();
+                    }
                     Timer::after(Duration::from_millis(50)).await;
                     esp_hal::system::software_reset();
                 }
@@ -2708,7 +2780,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
             KENC_SLOT_B_OFFSET,
             KENC_DEK_OFFSET,
         );
-        storage.open_in_place();
+        if !boot_wipe_incomplete {
+            storage.open_in_place();
+        }
 
         let mut app = BenchApp::new_persistent_staged(
             "t-dongle-s3",
@@ -2728,6 +2802,9 @@ async fn kestrel_main(hw: BoardPeripherals) {
             app.set_ble_hub_mode(true);
         }
         app.finish_persistent_boot();
+        if boot_wipe_incomplete {
+            app.latch_boot_wipe_incomplete();
+        }
 
         #[cfg(feature = "ble-peripheral")]
         let role_flags = ROLE_FLAG_HANDHELD | ROLE_FLAG_ROUTER | ROLE_FLAG_GATEWAY;
@@ -2792,7 +2869,10 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 }
                 app.set_ble_uplink_connected(ul_up);
                 app.poll();
-                if app.reboot_requested() {
+                if let Some(reason) = app.reboot_requested_reason() {
+                    if reason == kestrel_bench_app::RebootReason::FaultRecovery {
+                        mark_wipe_incomplete_flag();
+                    }
                     Timer::after(Duration::from_millis(50)).await;
                     esp_hal::system::software_reset();
                 }

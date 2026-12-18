@@ -1337,8 +1337,9 @@ fn ab10_pr16_storage_honesty_non_short_circuit_reset_and_action_button_arm() {
         );
     }
 
-    // MUST 1 guard: failing factory reset sets visible "FACTORY RESET ERR" headline AND poisons
-    // `storage_ok = false` unconditionally so no subsequent write can seal under a zeroed DEK.
+    // MUST 1 guard + failed-erase ruling: failing physical fault-recovery reset sets visible
+    // "FLASH HW FAULT" headline (no auto-reboot loop) AND poisons `storage_ok = false`
+    // unconditionally so no subsequent write can seal under a zeroed DEK.
     assert!(!app.trigger_factory_reset_recovery());
     assert!(
         !app.storage_ok,
@@ -1346,7 +1347,7 @@ fn ab10_pr16_storage_honesty_non_short_circuit_reset_and_action_button_arm() {
     );
     assert_eq!(
         core::str::from_utf8(&app.headline[..app.headline_len]).unwrap(),
-        "FACTORY RESET ERR"
+        "FLASH HW FAULT"
     );
 }
 
@@ -2252,11 +2253,17 @@ fn w7_drain_window_blocks_all_persistent_mutations_and_failed_admin_reset_no_reb
         app.is_fault_mode(),
         "X05: must latch fail-closed fault mode"
     );
+    assert_eq!(
+        app.reboot_scheduled_reason(),
+        Some(RebootReason::FaultRecovery),
+        "X05 + failed-erase ruling: failed admin FactoryReset must schedule FaultRecovery (NEVER CleanFactory)"
+    );
     sh.now.set(sh.now.get() + WIPE_AUTO_REBOOT_DELAY_MS + 1_000);
     app.poll();
-    assert!(
-        !app.reboot_scheduled() && !app.reboot_requested(),
-        "X05: failed admin FactoryReset must NEVER schedule or request auto-reboot"
+    assert_eq!(
+        app.reboot_requested_reason(),
+        Some(RebootReason::FaultRecovery),
+        "X05: failed admin FactoryReset must NEVER request CleanFactory reboot"
     );
 }
 
@@ -2388,13 +2395,20 @@ fn w6_admin_factory_reset_async_durability_gates_ok_and_reboot() {
                 .iter()
                 .any(|r| r.contains("ADMIN_OK factory_reset_erased")));
             sh.now.set(sh.now.get() + WIPE_AUTO_REBOOT_DELAY_MS);
-            assert!(app.reboot_scheduled() && app.reboot_requested());
+            assert_eq!(
+                app.reboot_requested_reason(),
+                Some(RebootReason::CleanFactory)
+            );
         } else {
             assert!(final_replies
                 .iter()
                 .any(|r| r.contains("ADMIN_ERR factory_reset_failed")));
             sh.now.set(sh.now.get() + WIPE_AUTO_REBOOT_DELAY_MS + 1_000);
-            assert!(!app.reboot_scheduled() && !app.reboot_requested());
+            assert_eq!(
+                app.reboot_requested_reason(),
+                Some(RebootReason::FaultRecovery),
+                "W-6 + failed-erase ruling: failed async admin wipe must route to FaultRecovery, NEVER CleanFactory"
+            );
         }
     }
 }

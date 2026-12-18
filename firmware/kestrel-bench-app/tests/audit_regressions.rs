@@ -15814,9 +15814,12 @@ fn wipe_w1_w2_w3_w4_w5_auto_reboot_fail_closed_persist_and_wholeness() {
         assert!(r.app.reboot_requested());
     }
 
-    // 3. W-1: Failed flash hardware erase MUST NOT schedule auto-reboot (prevents boot-loop on
-    //    dead flash) and MUST stay fail-closed.
+    // 3. W-1 + failed-erase ruling: Failed initial companion wipe emits `@KS ERR wipe_failed` and
+    //    schedules `RebootReason::FaultRecovery` (NEVER `CleanFactory`) so the board boots cleanly
+    //    into `WIPE INCOMPLETE` recovery; if physical 5 s recovery ALSO fails, it halts in honest
+    //    `FLASH HW FAULT` with NO auto-reboot loop!
     {
+        use kestrel_bench_app::RebootReason;
         let bad_erase = Rc::new(RefCell::new(StoreState::default()));
         let mut r = rig_with_store("T3-S3", NodeRole::Client, bad_erase.clone());
         let mut sess = pair_companion(&mut r, 0xC5);
@@ -15830,16 +15833,33 @@ fn wipe_w1_w2_w3_w4_w5_auto_reboot_fail_closed_persist_and_wholeness() {
         assert!(!r.app.confirm_pending_action_if_armed(seq));
         assert!(r.out().contains("@KS ERR wipe_failed"));
         assert!(r.app.is_fault_mode());
-        assert!(
-            !r.app.reboot_scheduled(),
-            "failed hardware erase must not auto-reboot"
+        assert_eq!(
+            r.app.reboot_scheduled_reason(),
+            Some(RebootReason::FaultRecovery),
+            "failed initial wipe must schedule FaultRecovery (NEVER CleanFactory)"
         );
         assert!(!r.app.open_enroll_window());
-        // Physical 5 s fault-recovery erase failure must ALSO stay fail-closed with no reboot loop.
+        // Simulate boot into `WIPE INCOMPLETE` recovery screen (retention flag consumed).
+        r.app.latch_boot_wipe_incomplete();
+        assert_eq!(
+            r.app.active_ui_modal(),
+            kestrel_bench_app::ui_modal::UiModal::FaultWipe {
+                reason: "WIPE INCOMPLETE"
+            }
+        );
+        assert!(!r.app.reboot_scheduled());
+        // Second failure during physical 5 s fault-recovery MUST stay halted in `FLASH HW FAULT`
+        // with NO auto-reboot loop!
         assert!(!r.app.trigger_factory_reset_recovery());
+        assert_eq!(
+            r.app.active_ui_modal(),
+            kestrel_bench_app::ui_modal::UiModal::FaultWipe {
+                reason: "FLASH HW FAULT"
+            }
+        );
         assert!(
             !r.app.reboot_scheduled(),
-            "failed trigger_factory_reset_recovery must not auto-reboot"
+            "failed trigger_factory_reset_recovery must NEVER auto-reboot (no boot loop)"
         );
     }
 
@@ -15927,7 +15947,7 @@ fn wipe_w1_w2_w3_w4_w5_auto_reboot_fail_closed_persist_and_wholeness() {
 #[test]
 fn wipe_w6_async_mirrored_flash_durability_gates_wipe_ok_and_reboot() {
     use kestrel_bench_app::storage::WipeFlushState;
-    use kestrel_bench_app::{WIPE_AUTO_REBOOT_DELAY_MS, WIPE_FLUSH_TIMEOUT_MS};
+    use kestrel_bench_app::{RebootReason, WIPE_AUTO_REBOOT_DELAY_MS, WIPE_FLUSH_TIMEOUT_MS};
 
     // 1. Companion BondedWipe: Pending -> Complete (delayed durability)
     {
@@ -16005,12 +16025,21 @@ fn wipe_w6_async_mirrored_flash_durability_gates_wipe_ok_and_reboot() {
         );
         assert!(!r.out().contains("@KS WIPE_OK"));
         assert!(!r.app.wipe_flush_pending());
+        assert_eq!(
+            r.app.reboot_scheduled_reason(),
+            Some(RebootReason::FaultRecovery),
+            "W-6 + failed-erase ruling: flush fault must route to FaultRecovery, NEVER CleanFactory"
+        );
         r.sh.now
             .set(r.sh.now.get().saturating_add(WIPE_AUTO_REBOOT_DELAY_MS * 4));
-        assert!(!r.app.reboot_scheduled() && !r.app.reboot_requested());
+        assert_eq!(
+            r.app.reboot_requested_reason(),
+            Some(RebootReason::FaultRecovery)
+        );
     }
 
-    // 3. Companion BondedWipe: Pending -> Timeout (`WIPE_FLUSH_TIMEOUT_MS` BLE starvation) -> NO reboot!
+    // 3. Companion BondedWipe: Pending -> Timeout (`WIPE_FLUSH_TIMEOUT_MS` BLE starvation) ->
+    //    `@KS ERR wipe_not_durable` + `FaultRecovery` (NEVER `CleanFactory`)!
     {
         let store = Rc::new(RefCell::new(StoreState::default()));
         let mut r = rig_with_store("nrf52840-dongle", NodeRole::Client, store.clone());
@@ -16039,7 +16068,11 @@ fn wipe_w6_async_mirrored_flash_durability_gates_wipe_ok_and_reboot() {
             r.out()
         );
         assert!(!r.out().contains("@KS WIPE_OK"));
-        assert!(!r.app.reboot_scheduled() && !r.app.reboot_requested());
+        assert_eq!(
+            r.app.reboot_scheduled_reason(),
+            Some(RebootReason::FaultRecovery),
+            "W-6 + failed-erase ruling: flush timeout must route to FaultRecovery, NEVER CleanFactory"
+        );
     }
 
     // 4. 5 s physical `trigger_factory_reset_recovery`: Pending -> Complete & Pending -> Failed!
