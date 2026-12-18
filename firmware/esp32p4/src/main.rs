@@ -766,6 +766,10 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
             if ble_activity || now.saturating_sub(last_poll_ms) >= 2 {
                 last_poll_ms = now;
                 app_ref.poll();
+                if app_ref.reboot_requested() {
+                    Delay::new().delay_millis(50);
+                    esp_hal::system::software_reset();
+                }
                 // Keep local kb_open in sync if toggled remotely via debug CLI (`kb open`/`kb close`)
                 kb_open = app_ref.kb_open();
             }

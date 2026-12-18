@@ -1686,12 +1686,17 @@ fn v3_handle_admin_dm_executes_persists_and_replies_and_denies_unauthorized() {
         "V3-fr-noerase: FactoryReset must actually erase persistent storage (left {:?})",
         app.storage.0.borrow().keys().collect::<Vec<_>>()
     );
-    // Advance past 4 s halt deadline -> fail-closed fault latch activates.
+    // Advance past 4 s halt deadline -> fail-closed fault latch activates and clean reboot triggers
+    // after the `ADMIN_OK` reply drains and `WIPE_AUTO_REBOOT_DELAY_MS` elapses.
     sh.now.set(sh.now.get() + 5_000);
     app.poll();
     assert!(
         app.is_fault_mode(),
         "V3: FactoryReset must latch fail-closed fault mode after reply drains"
+    );
+    assert!(
+        app.reboot_scheduled() && app.reboot_requested(),
+        "W-1: Admin::FactoryReset must schedule and trigger clean auto-reboot after reply drains"
     );
 }
 

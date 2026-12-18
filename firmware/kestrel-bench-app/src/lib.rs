@@ -809,6 +809,10 @@ pub const BOOT_SPLASH_HOLD_MS: u64 = 1_000;
 /// Upper bound on splash hold extension while `DisplaySink::is_refreshing()` stays true
 /// (prevents a stuck e-paper BUSY pin from holding the logo forever).
 pub const BOOT_SPLASH_MAX_HOLD_MS: u64 = 6_000;
+/// Bounded flush window (`250 ms`) after a successful Condition 4 / recovery wipe before the
+/// firmware triggers a clean software reboot so `@KS WIPE_OK` and display state flush cleanly
+/// to the host before USB/UART resets (`W-1`, `W-4`).
+pub const WIPE_AUTO_REBOOT_DELAY_MS: u64 = 250;
 
 /// Bit 2 of `ui_prefs.bin` flags byte (`flags & 0x04`): owner opt-in for showing the K-wing brand
 /// mark once true soft power-off lands (Logo Ruling 4; defaults to `false` = blank off-state).
@@ -2272,6 +2276,11 @@ pub struct BenchApp<
     gateway_peers: [Option<[u8; 8]>; 4],
     /// Deadline to finalize admin `FactoryReset` (wipe RAM + latch fault) after the reply transmits (`KC-24`).
     pending_factory_reset_halt_ms: Option<u64>,
+    /// Whether the queued admin `FactoryReset` flash erase succeeded (`W-1`: auto-reboot only on clean erase).
+    pending_factory_reset_erased: bool,
+    /// Scheduled monotonic timestamp (`ms`) at which board firmware must perform a clean software
+    /// reboot after flushing `@KS WIPE_OK` / recovery status (`W-1`, `W-4`).
+    pending_reboot_at_ms: Option<u64>,
     last_replay_save_ms: u64,
     replay_saves_hour_start_ms: u64,
     replay_saves_this_hour: u8,
@@ -2644,6 +2653,8 @@ impl<
             pair_sas: None,
             gateway_peers: [None; 4],
             pending_factory_reset_halt_ms: None,
+            pending_factory_reset_erased: false,
+            pending_reboot_at_ms: None,
             last_replay_save_ms: boot_ms,
             replay_saves_hour_start_ms: boot_ms,
             replay_saves_this_hour: 0,
@@ -5183,9 +5194,16 @@ impl<
     ///   and opens a fresh `120 s` `ENROLL_WINDOW`.
     pub fn open_enroll_window(&mut self) -> bool {
         let now = self.clock.now_ms();
+        if self.storage_write_blocked() {
+            return false;
+        }
         if self.companion_locked {
             self.set_headline("COMPANION LOCKED");
-            self.set_last_msg("Wipe or local UI unlock");
+            self.set_last_msg(if board_supports_local_ui_unlock(self.board_name) {
+                "Wipe or local UI unlock"
+            } else {
+                "Wipe required to unlock"
+            });
             self.flush_display(now);
             return false;
         }
@@ -5224,12 +5242,7 @@ impl<
             return false;
         }
         let rec = CompanionLock { locked }.encode();
-        if self.storage_ok
-            && self
-                .storage
-                .write(COMPANION_LOCK_STORAGE_KEY, &rec)
-                .is_err()
-        {
+        if !self.persist_record_strict(COMPANION_LOCK_STORAGE_KEY, &rec) {
             return false;
         }
         self.companion_locked = locked;
@@ -5439,15 +5452,64 @@ impl<
             && self.configured_mesh_id.is_none()
     }
 
-    fn persist_companion_slots(&mut self, slots: &CompanionSlots) -> bool {
+    /// True iff this radio uses persistent flash (`is_persistent() == true`) whose storage
+    /// substrate is unavailable (wiped or faulted) or any `fault_mode` is latched (`W-2`).
+    ///
+    /// Never conflates RAM-only host tests (`!storage.is_persistent()`) with a wiped/faulted
+    /// flash-backed device so trust/enrollment/lock/recovery mutations can NEVER silently succeed
+    /// into volatile RAM.
+    #[must_use]
+    fn storage_write_blocked(&self) -> bool {
+        self.fault_mode.is_some() || (self.storage.is_persistent() && !self.storage_ok)
+    }
+
+    /// Persist `data` under `key` strictly:
+    /// - Fails closed (`false`) if `fault_mode` is latched or a persistent flash backend is down.
+    /// - Succeeds (`true`) without writing ONLY for non-persistent RAM test backends.
+    /// - Otherwise requires `self.storage.write(key, data).is_ok()`.
+    fn persist_record_strict(&mut self, key: &str, data: &[u8]) -> bool {
+        if self.storage_write_blocked() {
+            return false;
+        }
         if !self.storage_ok {
             return true;
         }
+        self.storage.write(key, data).is_ok()
+    }
+
+    fn persist_ble_cfg_strict(&mut self) -> bool {
+        if self.storage_write_blocked() {
+            return false;
+        }
+        if !self.storage_ok {
+            return true;
+        }
+        self.save_ble_cfg()
+    }
+
+    fn schedule_clean_reboot(&mut self, now: u64) {
+        self.pending_reboot_at_ms = Some(now.saturating_add(WIPE_AUTO_REBOOT_DELAY_MS).max(1));
+    }
+
+    /// Returns `true` once a post-wipe clean software reboot is due (after the bounded flush
+    /// delay so `@KS WIPE_OK` and display status finish flushing to the host, `W-1`/`W-4`).
+    #[must_use]
+    pub fn reboot_requested(&self) -> bool {
+        self.pending_reboot_at_ms
+            .is_some_and(|at| self.clock.now_ms() >= at)
+    }
+
+    /// Returns `true` as soon as a clean software reboot has been scheduled (even during the
+    /// bounded flush window before [`Self::reboot_requested`] fires).
+    #[must_use]
+    pub fn reboot_scheduled(&self) -> bool {
+        self.pending_reboot_at_ms.is_some()
+    }
+
+    fn persist_companion_slots(&mut self, slots: &CompanionSlots) -> bool {
         let mut buf = [0u8; KCS1_MAX_LEN];
         let len = slots.encode(&mut buf);
-        self.storage
-            .write(COMPANION_SLOTS_STORAGE_KEY, buf.get(..len).unwrap_or(&[]))
-            .is_ok()
+        self.persist_record_strict(COMPANION_SLOTS_STORAGE_KEY, buf.get(..len).unwrap_or(&[]))
     }
 
     fn arm_pending_confirm(&mut self, action: PendingPhysicalConfirm, now: u64) {
@@ -5504,12 +5566,15 @@ impl<
         self.node.clear_all_sessions();
         self.node.set_lora_tx_enabled(false);
         self.fault_mode = Some("FACTORY RESET");
-        self.set_headline(if ok {
-            "WIPE COMPLETE"
+        if ok {
+            self.schedule_clean_reboot(now);
+            self.set_headline("WIPE OK");
+            self.set_last_msg("Rebooting clean...");
         } else {
-            "FACTORY RESET ERR"
-        });
-        self.set_last_msg("Reboot to reprovision");
+            self.pending_reboot_at_ms = None;
+            self.set_headline("FACTORY RESET ERR");
+            self.set_last_msg("Erase failed - reboot");
+        }
         self.flush_display(now);
         ok
     }
@@ -5548,6 +5613,10 @@ impl<
                 anchor: new_r_pub_opt,
                 peer_static,
             } => {
+                if self.storage_write_blocked() {
+                    let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR fault_mode");
+                    return false;
+                }
                 // Crash-safe write order (`E9`):
                 // (1) recovery_anchor.bin (if 01), (2) enroll_meta.bin, (3) companion_slots.bin.
                 let new_anchor = if let Some(r_pub) = new_r_pub_opt {
@@ -5562,12 +5631,7 @@ impl<
                         );
                         return false;
                     };
-                    if self.storage_ok
-                        && self
-                            .storage
-                            .write(RECOVERY_ANCHOR_STORAGE_KEY, &anc.encode())
-                            .is_err()
-                    {
+                    if !self.persist_record_strict(RECOVERY_ANCHOR_STORAGE_KEY, &anc.encode()) {
                         let _ = writeln!(
                             ConsoleWriter(&mut self.console),
                             "@KS ERR enroll_persist_failed"
@@ -5583,12 +5647,7 @@ impl<
                     enrolled_before: true,
                 }
                 .encode();
-                if self.storage_ok
-                    && self
-                        .storage
-                        .write(ENROLL_META_STORAGE_KEY, &meta_bytes)
-                        .is_err()
-                {
+                if !self.persist_record_strict(ENROLL_META_STORAGE_KEY, &meta_bytes) {
                     // Anchor (if written) remains intact on flash for crash-safe recovery (`E9`).
                     if let Some(anc) = new_anchor {
                         self.companion.set_anchor(Some(anc));
@@ -5670,12 +5729,7 @@ impl<
                     );
                     return false;
                 };
-                if self.storage_ok
-                    && self
-                        .storage
-                        .write(RECOVERY_ANCHOR_STORAGE_KEY, &anc.encode())
-                        .is_err()
-                {
+                if !self.persist_record_strict(RECOVERY_ANCHOR_STORAGE_KEY, &anc.encode()) {
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
                         "@KS ERR recovery_persist_failed"
@@ -5696,12 +5750,7 @@ impl<
                 true
             }
             PendingPhysicalConfirm::RecoveryClear => {
-                if self.storage_ok
-                    && self
-                        .storage
-                        .write(RECOVERY_ANCHOR_STORAGE_KEY, &[])
-                        .is_err()
-                {
+                if !self.persist_record_strict(RECOVERY_ANCHOR_STORAGE_KEY, &[]) {
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
                         "@KS ERR recovery_clear_failed"
@@ -5716,6 +5765,13 @@ impl<
                 true
             }
             PendingPhysicalConfirm::RecoverUnpair { new_s_pub } => {
+                if self.storage_write_blocked() {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "@KS ERR recover_persist_failed"
+                    );
+                    return false;
+                }
                 // Crash-safe erase order (`E9`):
                 // (1) Clear BLE bridge allow-list (`ble_cfg.bin`) FIRST; fail -> abort before unbonding!
                 // (2) Write empty `KCS1` (`companion_slots.bin`) & clear RAM slots.
@@ -5726,7 +5782,7 @@ impl<
                 self.ble_bridge_allow_len = 0;
                 self.ble_bridge_allowlist = [BleBridgeAllowEntry::EMPTY; MAX_BLE_BRIDGE_ALLOWLIST];
                 self.ble_lora_bridge_enabled = false;
-                if self.storage_ok && !self.save_ble_cfg() {
+                if !self.persist_ble_cfg_strict() {
                     // Roll back RAM BLE cfg; companion slots untouched!
                     self.ble_bridge_allowlist = prev_allow;
                     self.ble_bridge_allow_len = prev_allow_len;
@@ -5767,6 +5823,10 @@ impl<
                 label,
                 label_len,
             } => {
+                if self.storage_write_blocked() {
+                    let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR fault_mode");
+                    return false;
+                }
                 self.companion
                     .set_bond_add_target(Some((new_s_pub, label, label_len)));
                 self.bond_add_target_until_ms =
@@ -5804,6 +5864,10 @@ impl<
                 true
             }
             PendingPhysicalConfirm::SessionAdd { temp_s_pub } => {
+                if self.storage_write_blocked() {
+                    let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR fault_mode");
+                    return false;
+                }
                 self.companion.set_temp_session_target(Some(temp_s_pub));
                 self.temp_session_target_until_ms =
                     now.saturating_add(COMPANION_BOND_ADD_TARGET_MS).max(1);
@@ -6546,7 +6610,9 @@ impl<
         if let Some(halt_deadline) = self.pending_factory_reset_halt_ms {
             let tx_empty = self.tx_queue.iter().all(|s| !s.used);
             if tx_empty || now >= halt_deadline {
+                let erased = self.pending_factory_reset_erased;
                 self.pending_factory_reset_halt_ms = None;
+                self.pending_factory_reset_erased = false;
                 self.node.clear_all_sessions();
                 self.companion.wipe_all_state();
                 self.enrolled_before = false;
@@ -6557,8 +6623,15 @@ impl<
                 self.region_configured = false;
                 self.node.set_lora_tx_enabled(false);
                 self.fault_mode = Some("FACTORY RESET");
-                self.set_headline("FACTORY RESET DONE");
-                self.set_last_msg("Reboot to reprovision");
+                if erased {
+                    self.schedule_clean_reboot(now);
+                    self.set_headline("WIPE OK");
+                    self.set_last_msg("Rebooting clean...");
+                } else {
+                    self.pending_reboot_at_ms = None;
+                    self.set_headline("FACTORY RESET ERR");
+                    self.set_last_msg("Erase failed - reboot");
+                }
                 self.display_dirty = true;
             }
         }
@@ -6992,6 +7065,7 @@ impl<
     /// Erases ONLY the `KENC` sectors (never any separate PKI trust-floor region) so the device
     /// can cleanly provision fresh state on the next reboot.
     pub fn trigger_factory_reset_recovery(&mut self) -> bool {
+        let now = self.clock.now_ms();
         let ok = self.storage.factory_reset().is_ok();
         // Security: `factory_reset` zeroizes the KENC DEK even on partial/failed erase; poison
         // storage_ok unconditionally so no subsequent write can ever seal under a zeroed DEK.
@@ -7000,16 +7074,23 @@ impl<
         self.role_configured = false;
         self.enrolled_before = false;
         self.companion_locked = false;
+        self.enroll_window_until_ms = 0;
+        self.enrolling_started_ms = 0;
+        self.pair_sas = None;
         self.companion.wipe_all_state();
         self.pending_confirm = None;
         self.node.set_lora_tx_enabled(false);
+        self.fault_mode = Some("FACTORY RESET");
         if ok {
-            self.write_headline_raw("KENC ERASED - REBOOT");
+            self.schedule_clean_reboot(now);
+            self.write_headline_raw("WIPE OK - REBOOTING");
+            self.write_last_msg_raw("Starting fresh...");
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
-                "[KESTREL RECOVERY] kenc_factory_reset=ok reboot_required=true"
+                "[KESTREL RECOVERY] kenc_factory_reset=ok rebooting=true"
             );
         } else {
+            self.pending_reboot_at_ms = None;
             self.write_headline_raw("FACTORY RESET ERR");
             self.write_last_msg_raw("Erase failed - reboot");
             let _ = writeln!(
@@ -7389,11 +7470,8 @@ impl<
         }
         // KC-62: Persist region BEFORE flipping `region_configured = true` or reporting `ok`!
         // If persistence fails on a persistent store, roll back radio & return error.
-        let persist_ok = !self.storage_ok
-            || self
-                .storage
-                .write(REGION_STORAGE_KEY, &[region_id_to_u8(prof.id)])
-                .is_ok();
+        let persist_ok =
+            self.persist_record_strict(REGION_STORAGE_KEY, &[region_id_to_u8(prof.id)]);
         if !persist_ok {
             if !self.ble_only && self.radio.configure(&self.lora_cfg).is_err() {
                 self.radio_ready = false;
@@ -7640,7 +7718,7 @@ impl<
                 if let Some(entry) = self.ble_bridge_allowlist.get_mut(pos) {
                     entry.migrated_review = false;
                 }
-                if self.storage_ok && !self.save_ble_cfg() {
+                if !self.persist_ble_cfg_strict() {
                     if let Some(entry) = self.ble_bridge_allowlist.get_mut(pos) {
                         entry.migrated_review = true;
                     }
@@ -7665,7 +7743,7 @@ impl<
             migrated_review: false,
         };
         self.ble_bridge_allow_len += 1;
-        if self.storage_ok && !self.save_ble_cfg() {
+        if !self.persist_ble_cfg_strict() {
             self.ble_bridge_allow_len = self.ble_bridge_allow_len.saturating_sub(1);
             if let Some(slot) = self.ble_bridge_allowlist.get_mut(self.ble_bridge_allow_len) {
                 *slot = BleBridgeAllowEntry::EMPTY;
@@ -7711,7 +7789,7 @@ impl<
             *tail = BleBridgeAllowEntry::EMPTY;
         }
         self.ble_bridge_allow_len = last;
-        if self.storage_ok && !self.save_ble_cfg() {
+        if !self.persist_ble_cfg_strict() {
             self.ble_bridge_allowlist = prev;
             self.ble_bridge_allow_len = prev_len;
             return false;
@@ -7744,7 +7822,7 @@ impl<
         let prev_len = self.ble_bridge_allow_len;
         self.ble_bridge_allowlist = [BleBridgeAllowEntry::EMPTY; MAX_BLE_BRIDGE_ALLOWLIST];
         self.ble_bridge_allow_len = 0;
-        if self.storage_ok && !self.save_ble_cfg() {
+        if !self.persist_ble_cfg_strict() {
             self.ble_bridge_allowlist = prev;
             self.ble_bridge_allow_len = prev_len;
             return false;
@@ -7772,7 +7850,7 @@ impl<
         }
         let prev = self.configured_mesh_id;
         self.configured_mesh_id = mesh_id;
-        if self.storage_ok && !self.save_ble_cfg() {
+        if !self.persist_ble_cfg_strict() {
             self.configured_mesh_id = prev;
             return false;
         }
@@ -7844,7 +7922,7 @@ impl<
         }
         let prev = self.ble_lora_bridge_enabled;
         self.ble_lora_bridge_enabled = enabled;
-        if self.storage_ok && !self.save_ble_cfg() {
+        if !self.persist_ble_cfg_strict() {
             self.ble_lora_bridge_enabled = prev;
             return false;
         }
@@ -7929,7 +8007,7 @@ impl<
         let prev_target = self.ble_uplink_target_id;
         self.ble_uplink_target_id = next_target;
         self.ble_uplink_enabled = enabled;
-        if self.storage_ok && !self.save_ble_cfg() {
+        if !self.persist_ble_cfg_strict() {
             self.ble_uplink_enabled = prev_en;
             self.ble_uplink_target_id = prev_target;
             return false;
@@ -10492,6 +10570,12 @@ impl<
         // Legacy v1 `XX1` bypasses cooldown so it always reports `@KS ERR companion_v2_required` (`G6`).
         let trimmed = rest.trim();
         let op = trimmed.split_ascii_whitespace().next().unwrap_or("");
+        // W-3: Never allow recovery proofs or unbonded recovery initiation while fault_mode is
+        // latched or persistent flash is wiped/unavailable.
+        if (op == "RECOVER_INIT" || op == "RECOVER_PROOF") && self.storage_write_blocked() {
+            let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR fault_mode");
+            return;
+        }
         if (op == "XX1V2" || op == "RECOVER_INIT") && now < self.pairing_cooldown_until_ms {
             let rem_s = self
                 .pairing_cooldown_until_ms
@@ -10702,17 +10786,13 @@ impl<
                             return;
                         };
                         let mut next_slots = *self.companion.slots();
-                        let meta_ok = !self.storage_ok
-                            || self
-                                .storage
-                                .write(
-                                    ENROLL_META_STORAGE_KEY,
-                                    &EnrollMeta {
-                                        enrolled_before: true,
-                                    }
-                                    .encode(),
-                                )
-                                .is_ok();
+                        let meta_ok = self.persist_record_strict(
+                            ENROLL_META_STORAGE_KEY,
+                            &EnrollMeta {
+                                enrolled_before: true,
+                            }
+                            .encode(),
+                        );
                         let persisted = next_slots.insert(slot).is_ok()
                             && meta_ok
                             && self.persist_companion_slots(&next_slots);
@@ -10893,7 +10973,9 @@ impl<
                             }
                         }
                         "enroll_commit" => {
-                            if let SessionMode::Enrolling {
+                            if self.storage_write_blocked() {
+                                let _ = write!(reply_buf, "err fault_mode");
+                            } else if let SessionMode::Enrolling {
                                 peer_static,
                                 handshake_hash,
                                 ..
@@ -10982,7 +11064,9 @@ impl<
                             }
                         }
                         "enroll_lock_standalone" => {
-                            if !matches!(mode, SessionMode::Enrolling { .. }) {
+                            if self.storage_write_blocked() {
+                                let _ = write!(reply_buf, "err fault_mode");
+                            } else if !matches!(mode, SessionMode::Enrolling { .. }) {
                                 let _ = write!(reply_buf, "err not_enrolling");
                             } else if self.companion_locked {
                                 let _ = write!(reply_buf, "err already_locked");
@@ -10999,7 +11083,9 @@ impl<
                             }
                         }
                         "companion_lock" => {
-                            if !matches!(mode, SessionMode::Bonded { .. }) {
+                            if self.storage_write_blocked() {
+                                let _ = write!(reply_buf, "err fault_mode");
+                            } else if !matches!(mode, SessionMode::Bonded { .. }) {
                                 let _ = write!(reply_buf, "err not_bonded");
                             } else if self.companion_locked {
                                 let _ = write!(reply_buf, "err already_locked");
@@ -11047,7 +11133,9 @@ impl<
                             }
                         }
                         "bond_add" => {
-                            if !matches!(mode, SessionMode::Bonded { .. }) {
+                            if self.storage_write_blocked() {
+                                let _ = write!(reply_buf, "err fault_mode");
+                            } else if !matches!(mode, SessionMode::Bonded { .. }) {
                                 let _ = write!(reply_buf, "err not_bonded");
                             } else if self.companion_locked {
                                 let _ = write!(reply_buf, "err companion_locked");
@@ -11102,7 +11190,9 @@ impl<
                                 SessionMode::Bonded { slot_id, .. } => slot_id,
                                 _ => 255,
                             };
-                            if !matches!(mode, SessionMode::Bonded { .. }) {
+                            if self.storage_write_blocked() {
+                                let _ = write!(reply_buf, "err fault_mode");
+                            } else if !matches!(mode, SessionMode::Bonded { .. }) {
                                 let _ = write!(reply_buf, "err not_bonded");
                             } else if let Ok(target_id) = arg.parse::<u8>() {
                                 if let Some(target_slot) =
@@ -11143,7 +11233,9 @@ impl<
                             }
                         }
                         "session_add" => {
-                            if !matches!(mode, SessionMode::Bonded { .. }) {
+                            if self.storage_write_blocked() {
+                                let _ = write!(reply_buf, "err fault_mode");
+                            } else if !matches!(mode, SessionMode::Bonded { .. }) {
                                 let _ = write!(reply_buf, "err not_bonded");
                             } else if self.companion_locked {
                                 let _ = write!(reply_buf, "err companion_locked");
@@ -11166,7 +11258,9 @@ impl<
                             }
                         }
                         "recovery_set" => {
-                            if let SessionMode::Bonded { handshake_hash, .. } = mode {
+                            if self.storage_write_blocked() {
+                                let _ = write!(reply_buf, "err fault_mode");
+                            } else if let SessionMode::Bonded { handshake_hash, .. } = mode {
                                 if !self.companion.local_confirm_supported() {
                                     let _ = write!(reply_buf, "err no_safe_confirm_hw");
                                 } else if self.pending_confirm.is_some() {
@@ -11205,7 +11299,9 @@ impl<
                             }
                         }
                         "recovery_clear" => {
-                            if !matches!(mode, SessionMode::Bonded { .. }) {
+                            if self.storage_write_blocked() {
+                                let _ = write!(reply_buf, "err fault_mode");
+                            } else if !matches!(mode, SessionMode::Bonded { .. }) {
                                 let _ = write!(reply_buf, "err not_bonded");
                             } else if !self.companion.local_confirm_supported() {
                                 let _ = write!(reply_buf, "err no_safe_confirm_hw");
@@ -12440,16 +12536,20 @@ impl<
                 self.storage_ok = false;
                 self.region_configured = false;
                 self.node.set_lora_tx_enabled(false);
+                self.fault_mode = Some("FACTORY RESET");
                 if ok {
-                    self.set_headline("FACTORY RESET");
-                    self.set_last_msg("Reboot to re-provision");
+                    self.schedule_clean_reboot(now);
+                    self.set_headline("WIPE OK");
+                    self.set_last_msg("Rebooting clean...");
                 } else {
+                    self.pending_reboot_at_ms = None;
                     self.set_headline("FACTORY RESET ERR");
                     self.set_last_msg("Erase failed - reboot");
                 }
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL FACTORY_RESET] wiped={} (reboot device to generate new KENC identity)",
+                    "[KESTREL FACTORY_RESET] wiped={} rebooting={}",
+                    ok,
                     ok
                 );
             }
@@ -15039,6 +15139,7 @@ impl<
                 // failure; disable storage AND schedule the fail-closed halt unconditionally once
                 // the admin reply drains so TX/region/sessions never stay live on poisoned flash.
                 self.storage_ok = false;
+                self.pending_factory_reset_erased = erased;
                 self.pending_factory_reset_halt_ms = Some(now.saturating_add(4_000));
                 self.send_dm_reply_delayed(
                     admin_id,

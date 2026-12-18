@@ -898,7 +898,7 @@ pub fn run_enroll_flow<R: BufRead, W: Write>(
                     "WIPE_OK",
                 )?;
                 println!(
-                    "[kestrel-cli] Radio wiped ({ok_line}). Hold the radio button 3 s to re-open ENROLL_WINDOW and re-run `enroll`."
+                    "[kestrel-cli] Radio wiped ({ok_line}) — device is auto-rebooting into clean factory state (~2 s). Once back up, hold the radio button 3 s to open ENROLL_WINDOW and re-run `enroll`."
                 );
                 return Ok(ok_line);
             }
@@ -1521,6 +1521,9 @@ pub fn run_bonded_v2b_subcommand<R: BufRead, W: Write>(
                 "WIPE_OK",
             )?;
             let _ = remove_pinned_radio(radios_path, port_path);
+            println!(
+                "[kestrel-cli] Radio wiped cleanly ({ok_line}) — device is auto-rebooting into fresh factory state (~2 s)."
+            );
             Ok(ok_line)
         }
         other => Err(format!("unknown v2b subcommand: {other}")),
