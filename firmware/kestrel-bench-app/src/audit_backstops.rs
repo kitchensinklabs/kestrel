@@ -2750,3 +2750,60 @@ fn phase_a2_nrf52840_wipe_incomplete_retention_and_sticky_rearm() {
     g2 = 0;
     assert!(!eval_nrf_wipe_incomplete_boot(ram, g2).0);
 }
+
+/// Exhaustive 64-row truth table for the shared e-paper dashboard pixel-hash skip gate
+/// (`epd213.rs`, `epaper.rs`, `epd47.rs`). Kills any mutation that drops `has_prior_refresh`,
+/// `hash == last_hash`, `!user_switched`, `!modal_changed`, `!pairing_changed`, or
+/// `!fault_changed`, and pins `EPAPER_STATUS_REFRESH_COOLDOWN_MS == 120_000`.
+#[test]
+fn epd_m3_shared_pixel_hash_skip_truth_table_and_cooldown_floor() {
+    assert_eq!(
+        crate::EPAPER_STATUS_REFRESH_COOLDOWN_MS,
+        120_000,
+        "all e-paper drivers must share the 120 s routine status wear floor"
+    );
+
+    let mut skipped_rows = 0u32;
+    for bits in 0u8..64 {
+        let has_prior_refresh = (bits & 0x01) != 0;
+        let hash_matches = (bits & 0x02) != 0;
+        let user_switched = (bits & 0x04) != 0;
+        let modal_changed = (bits & 0x08) != 0;
+        let pairing_changed = (bits & 0x10) != 0;
+        let fault_changed = (bits & 0x20) != 0;
+
+        let last_hash = 0xDEAD_BEEFu32;
+        let hash = if hash_matches {
+            last_hash
+        } else {
+            last_hash ^ 1
+        };
+        let expected = has_prior_refresh
+            && hash_matches
+            && !user_switched
+            && !modal_changed
+            && !pairing_changed
+            && !fault_changed;
+        let actual = crate::should_skip_epaper_pixel_flush(
+            has_prior_refresh,
+            hash,
+            last_hash,
+            user_switched,
+            modal_changed,
+            pairing_changed,
+            fault_changed,
+        );
+        assert_eq!(
+            actual, expected,
+            "truth-table mismatch for prior={has_prior_refresh} match={hash_matches} \
+             user={user_switched} modal={modal_changed} pair={pairing_changed} fault={fault_changed}"
+        );
+        if actual {
+            skipped_rows += 1;
+        }
+    }
+    assert_eq!(
+        skipped_rows, 1,
+        "exactly 1 of 64 input combinations may skip a dashboard e-paper flush"
+    );
+}

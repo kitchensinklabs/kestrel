@@ -155,6 +155,7 @@ pub struct Ssd1681Epaper<'d> {
     last_refresh: Option<Instant>,
     last_hash: u32,
     last_sig_hash: u32,
+    last_fault_key: u32,
     last_modal_fp: u32,
     last_pair_sas: Option<u32>,
     last_confirm_seq: Option<u32>,
@@ -186,6 +187,7 @@ impl<'d> Ssd1681Epaper<'d> {
             last_refresh: None,
             last_hash: 0,
             last_sig_hash: 0,
+            last_fault_key: 0,
             last_modal_fp: 0,
             last_pair_sas: None,
             last_confirm_seq: None,
@@ -475,6 +477,7 @@ impl DisplaySink for Ssd1681Epaper<'_> {
                 0x00
             };
         let sig_hash = kestrel_bench_app::epaper_significant_hash(s);
+        let fault_key = kestrel_bench_app::display_fault_key(s);
         let modal_fp = s.modal.epaper_hash_fingerprint();
         let user_switched = page_theme != self.last_page_theme;
 
@@ -490,10 +493,14 @@ impl DisplaySink for Ssd1681Epaper<'_> {
         let modal_changed = modal_fp != self.last_modal_fp;
         let pairing_changed = (s.pending_pairing && s.pair_sas != self.last_pair_sas)
             || (!s.pending_pairing && self.last_pair_sas.is_some());
+        let fault_changed = fault_key != self.last_fault_key;
         let should_flush = match self.last_refresh {
             None => true,
-            Some(_) if user_switched || modal_changed || pairing_changed => true,
-            Some(prev) => prev.elapsed() >= Duration::from_millis(120_000),
+            Some(_) if user_switched || modal_changed || pairing_changed || fault_changed => true,
+            Some(prev) => {
+                prev.elapsed()
+                    >= Duration::from_millis(kestrel_bench_app::EPAPER_STATUS_REFRESH_COOLDOWN_MS)
+            }
         };
         if !should_flush || self.busy.is_high() {
             return false;
@@ -598,6 +605,7 @@ impl DisplaySink for Ssd1681Epaper<'_> {
             if self.flush_panel() {
                 self.last_hash = hash;
                 self.last_sig_hash = sig_hash;
+                self.last_fault_key = fault_key;
                 self.last_modal_fp = modal_fp;
                 self.last_pair_sas = match s.modal {
                     kestrel_bench_app::ui_modal::UiModal::PairingSasKey { sas, .. } => Some(sas),
@@ -879,9 +887,22 @@ impl DisplaySink for Ssd1681Epaper<'_> {
         );
 
         let hash = self.fb_fnv1a();
+        if kestrel_bench_app::should_skip_epaper_pixel_flush(
+            self.last_refresh.is_some(),
+            hash,
+            self.last_hash,
+            user_switched,
+            modal_changed,
+            pairing_changed,
+            fault_changed,
+        ) {
+            self.last_sig_hash = sig_hash;
+            return true;
+        }
         if self.flush_panel() {
             self.last_hash = hash;
             self.last_sig_hash = sig_hash;
+            self.last_fault_key = fault_key;
             self.last_modal_fp = modal_fp;
             self.last_pair_sas = None;
             self.last_confirm_seq = None;

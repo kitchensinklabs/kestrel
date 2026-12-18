@@ -987,6 +987,42 @@ fn fnv1a_update(mut h: u32, bytes: &[u8]) -> u32 {
     h
 }
 
+/// Shared routine status refresh cooldown floor across all e-paper drivers (`epd213`, `epaper`,
+/// `epd47`) to prevent unnecessary high-voltage booster cycling during quiet BLE/RF chatter.
+/// User page/theme switches, modal transitions, pairing prompts, and fault changes bypass this
+/// cooldown immediately.
+pub const EPAPER_STATUS_REFRESH_COOLDOWN_MS: u64 = 120_000;
+
+/// Pure dashboard pixel-hash skip gate shared across all e-paper drivers (`epd213`, `epaper`,
+/// `epd47`).
+///
+/// Returns `true` ONLY when:
+/// - at least one prior frame has been flushed (`has_prior_refresh`),
+/// - the rendered framebuffer hash matches the last flushed hash (`hash == last_hash`), AND
+/// - none of the immediate-update transitions occurred (`user_switched`, `modal_changed`,
+///   `pairing_changed`, `fault_changed`).
+///
+/// Full-screen modal render paths flush unconditionally before reaching this gate; keeping
+/// `modal_changed` exempt here also guarantees modal-exit transitions onto a matching dashboard
+/// framebuffer can never be suppressed.
+#[must_use]
+pub const fn should_skip_epaper_pixel_flush(
+    has_prior_refresh: bool,
+    hash: u32,
+    last_hash: u32,
+    user_switched: bool,
+    modal_changed: bool,
+    pairing_changed: bool,
+    fault_changed: bool,
+) -> bool {
+    has_prior_refresh
+        && hash == last_hash
+        && !user_switched
+        && !modal_changed
+        && !pairing_changed
+        && !fault_changed
+}
+
 /// Non-zero FNV-1a signature identifying the active fault banner shown on screen (`0` = healthy).
 ///
 /// Used by e-paper drivers to bypass refresh cooldown **only** when a fault first appears or
