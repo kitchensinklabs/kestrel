@@ -1547,11 +1547,14 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 // companion pairing/action confirm (`KA-30`), or contextual primary action when
                 // no focus modal is active.
                 if trackball_click.is_low() {
+                    let modal_now = app.active_ui_modal().is_modal();
                     if tb_down_since.is_none() {
                         tb_down_since = Some(Instant::now());
                         tb_pair_arm_sas = app.pairing_sas_armed_on_press();
                         tb_confirm_arm_seq = app.pending_confirm_armed_on_press();
-                        tb_pressed_under_modal = app.active_ui_modal().is_modal();
+                        tb_pressed_under_modal = modal_now;
+                    } else {
+                        tb_pressed_under_modal |= modal_now;
                     }
                 } else if let Some(t0) = tb_down_since.take() {
                     let held = t0.elapsed().as_millis();

@@ -1116,6 +1116,25 @@ mod tests {
             classify_tdeck_click_release(3_500, expired_modal_ctx),
             TDeckClickAction::None
         );
+        // Audit T14 nit: modal appeared after press-down (modal_active=true, pressed_under_modal=false)
+        // must STILL suppress dashboard fall-through at release.
+        let appeared_modal_ctx = TDeckClickContext {
+            ui_page: 3,
+            modal_active: true,
+            pressed_under_modal: false,
+            fault_mode: false,
+            pending_pairing: false,
+            pending_confirm: false,
+            since_last_press_ms: 1_000,
+        };
+        assert_eq!(
+            classify_tdeck_click_release(100, appeared_modal_ctx),
+            TDeckClickAction::None
+        );
+        assert_eq!(
+            classify_tdeck_click_release(3_500, appeared_modal_ctx),
+            TDeckClickAction::None
+        );
         // Active confirm/pairing/fault-wipe gestures remain unaffected when pressed_under_modal=true.
         let pairing_ctx = TDeckClickContext {
             ui_page: 3,
