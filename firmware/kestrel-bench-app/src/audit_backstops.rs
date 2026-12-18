@@ -1658,8 +1658,9 @@ fn v3_handle_admin_dm_executes_persists_and_replies_and_denies_unauthorized() {
         "V3-rot-nosave: RotateKeys must write updated groups.bin to storage"
     );
 
-    // 6. Fresh challenge + `FactoryReset` -> erases flash, replies `ADMIN_OK factory_reset_erased`,
-    //    and schedules fail-closed halt!
+    // 6. Fresh challenge + `FactoryReset` -> erases flash, blocks all persistent mutations during
+    //    the pre-halt TX-drain window (`storage_ok == false && fault_mode == None`, killing WM07 /
+    //    WM09 / WM15), replies `ADMIN_OK factory_reset_erased`, and schedules clean auto-reboot!
     let chal2_replies = send_admin(&mut admin, &mut app, &sh, AdminCommand::RequestChallenge);
     let chal2_hex = chal2_replies
         .iter()
@@ -1667,14 +1668,78 @@ fn v3_handle_admin_dm_executes_persists_and_replies_and_denies_unauthorized() {
         .expect("V3: second RequestChallenge must return ADMIN_CHAL");
     let mut challenge2 = [0u8; 16];
     challenge2.copy_from_slice(&unhex(chal2_hex));
-    let fr_replies = send_admin(
-        &mut admin,
-        &mut app,
-        &sh,
+    let mut fr_cbor = [0u8; 160];
+    let fr_clen = encode_admin_command(
         AdminCommand::FactoryReset {
             challenge: challenge2,
         },
+        &mut fr_cbor,
+    )
+    .unwrap();
+    let mut fr_dm = [0u8; LORA_MAX_FRAME_LEN];
+    let fr_dlen = admin
+        .send_dm_directed(
+            app.node_id(),
+            &fr_cbor[..fr_clen],
+            1,
+            false,
+            false,
+            None,
+            sh.now.get(),
+            false,
+            &mut fr_dm,
+        )
+        .unwrap();
+    sh.out.borrow_mut().clear();
+    let _ = take_tx(&sh);
+    rf_rx(&mut app, &sh, &fr_dm[..fr_dlen]);
+
+    // Pre-halt TX-drain window: flash is erased (`storage_ok == false`) while `fault_mode` is
+    // still `None` so the `ADMIN_OK` reply can transmit. Every persistent mutation MUST fail closed!
+    assert!(
+        !app.is_fault_mode(),
+        "pre-halt window keeps fault_mode None for reply TX"
     );
+    assert!(
+        !app.storage_ok,
+        "FactoryReset must mark storage_ok false immediately"
+    );
+    assert!(
+        !app.set_ble_lora_bridge(true),
+        "W-2 (WM07/WM09): BLE cfg persist must fail closed while storage_ok is false"
+    );
+    assert!(
+        app.set_region_profile(
+            RegionProfile::for_region(RegionId::Us915Wide500k),
+            sh.now.get()
+        )
+        .is_err(),
+        "W-2 (WM07/WM15): region persist must fail closed while storage_ok is false"
+    );
+    assert!(
+        !app.set_companion_locked(true, false),
+        "W-2 (WM07): companion lock persist must fail closed while storage_ok is false"
+    );
+    assert!(
+        !app.open_enroll_window(),
+        "W-3 (WM07): enroll window must fail closed while storage_ok is false"
+    );
+
+    // Now advance past the delayed admin reply window and collect `ADMIN_OK factory_reset_erased`.
+    for _ in 0..8 {
+        sh.now.set(sh.now.get() + 500);
+        app.poll();
+    }
+    let mut fr_replies = Vec::new();
+    for tx_f in take_tx(&sh) {
+        let mut pt = [0u8; 256];
+        let mut ack = [0u8; LORA_MAX_FRAME_LEN];
+        let mut rly = [0u8; LORA_MAX_FRAME_LEN];
+        let rep = admin.on_rx_frame(&tx_f, 6.0, sh.now.get(), &mut pt, &mut ack, &mut rly);
+        if let RxEvent::DmDelivered { plaintext_len, .. } = rep.event {
+            fr_replies.push(extract_text_from_cbor(&pt[..plaintext_len]).to_string());
+        }
+    }
     assert!(
         fr_replies
             .iter()

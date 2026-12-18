@@ -15844,11 +15844,15 @@ fn wipe_w1_w2_w3_w4_w5_auto_reboot_fail_closed_persist_and_wholeness() {
         assert!(sf.app.is_fault_mode());
         let mut sess = reconnect_companion(&mut sf, 0xC6);
         let dummy_pub = hex(&[0x44u8; 32]);
+        let dummy_sig = hex(&[0x66u8; 64]);
         for cmd in [
+            "enroll_commit 00".to_string(),
+            "enroll_lock_standalone".to_string(),
             format!("bond_add {dummy_pub} test"),
             "bond_revoke 0".to_string(),
             format!("session_add {dummy_pub}"),
             "companion_lock".to_string(),
+            format!("recovery_set 01 {dummy_pub} {dummy_sig}"),
             "recovery_clear".to_string(),
         ] {
             let rep = companion_cmd(&mut sf, &mut sess, &cmd);
@@ -15857,6 +15861,15 @@ fn wipe_w1_w2_w3_w4_w5_auto_reboot_fail_closed_persist_and_wholeness() {
                 "W-2/W-3: `{cmd}` must fail closed in STORAGE FAULT, got: {rep}"
             );
         }
+        assert!(
+            !sf.app.set_ble_lora_bridge(true),
+            "W-2: BLE bridge config must fail closed in STORAGE FAULT"
+        );
+        let reg_rep = companion_cmd(&mut sf, &mut sess, "region eu868");
+        assert!(
+            reg_rep.contains("err "),
+            "W-2 (WM15): companion `region eu868` must fail closed in STORAGE FAULT, got: {reg_rep}"
+        );
         // 5 s physical fault recovery wipes flash cleanly AND schedules auto-reboot!
         assert!(sf.app.trigger_factory_reset_recovery());
         assert!(sf.app.reboot_scheduled());
