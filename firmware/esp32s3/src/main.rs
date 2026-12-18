@@ -1308,24 +1308,19 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let mut compose_len: usize = 0;
         let mut last_kb_poll = Instant::now();
         let mut last_touch_poll = Instant::now();
-        let mut touch_was_down = false;
-        let mut last_touch_seen = Instant::now();
-        let mut last_touch_action = Instant::now();
-        // S-1 (PR 2b-iii): Deliberate 2 s hold on Page 4 `PORT` zone to toggle `companion_locked`
-        // (latched once per touch-down, cancelled on slide-off, never flipped by a single tap or
-        // trackball roll).
-        let mut lock_touch_hold_since: Option<Instant> = None;
-        let mut lock_touch_fired = false;
+        // B5-F1 & modal touch isolation: pure state machine owns GT911 debounced release,
+        // per-tick 2 s `PORT` hold timing, release-inside-tile >= 80 ms taps, and modal lockout.
+        let mut touch_sm = kestrel_bench_app::tdeck_input::TDeckTouchMachine::new();
         let mut tb_down_since: Option<Instant> = None;
         let mut tb_pair_arm_sas: Option<u32> = None;
         let mut tb_confirm_arm_seq: Option<u32> = None;
         let mut last_tb_press = Instant::now();
-        let mut tb_nav_prev = (
-            tb_left.is_low(),
-            tb_right.is_low(),
-            tb_up.is_low(),
-            tb_down.is_low(),
-        );
+        let mut tb_nav_prev = kestrel_bench_app::tdeck_input::TDeckRollPins {
+            left: tb_left.is_low(),
+            right: tb_right.is_low(),
+            up: tb_up.is_low(),
+            down: tb_down.is_low(),
+        };
         let mut last_tb_nav = Instant::now();
         let mut tdeck_page: u8 = 0;
 
@@ -1377,10 +1372,12 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
 
-                // Poll T-Deck I2C keyboard (`0x55`) every 10 ms and drain up to 8 queued keystrokes
-                // per tick so rapid typing never drops characters even across full page repaints.
+                // Poll T-Deck I2C keyboard (`0x55`) every 10 ms and ALWAYS drain up to 8 queued
+                // keystrokes per tick (even under an active focus modal so buffered `Enter` keys
+                // cannot flush out and trigger `SEND` when the modal closes).
                 if last_kb_poll.elapsed().as_millis() >= 10 {
                     last_kb_poll = Instant::now();
+                    let modal_active = app.active_ui_modal().is_modal();
                     let mut compose_dirty = false;
                     for _ in 0..8 {
                         let mut key = [0u8; 1];
@@ -1388,15 +1385,18 @@ async fn kestrel_main(hw: BoardPeripherals) {
                             break;
                         }
                         let ch = key[0];
-                        match ch {
-                            0x00 => break,
-                            0x08 | 0x7F => {
+                        if ch == 0x00 {
+                            break;
+                        }
+                        match kestrel_bench_app::tdeck_input::filter_tdeck_key(ch, modal_active) {
+                            None => {}
+                            Some(kestrel_bench_app::tdeck_input::TDeckKeyEvent::Backspace) => {
                                 if compose_len > 0 {
                                     compose_len -= 1;
                                     compose_dirty = true;
                                 }
                             }
-                            0x0D | 0x0A => {
+                            Some(kestrel_bench_app::tdeck_input::TDeckKeyEvent::Enter) => {
                                 compose_dirty = false;
                                 if compose_len > 0 {
                                     if let Ok(msg) = core::str::from_utf8(
@@ -1413,14 +1413,13 @@ async fn kestrel_main(hw: BoardPeripherals) {
                                 }
                                 break;
                             }
-                            0x20..=0x7E => {
+                            Some(kestrel_bench_app::tdeck_input::TDeckKeyEvent::Printable(c)) => {
                                 if let Some(dst) = compose_buf.get_mut(compose_len) {
-                                    *dst = ch;
+                                    *dst = c;
                                     compose_len += 1;
                                     compose_dirty = true;
                                 }
                             }
-                            _ => {}
                         }
                     }
                     if compose_dirty {
@@ -1432,8 +1431,15 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 if let Some(t_addr) = gt911_addr {
                     if last_touch_poll.elapsed().as_millis() >= 20 {
                         last_touch_poll = Instant::now();
+                        let now_ms = last_touch_poll.duration_since_epoch().as_millis();
+                        let modal_active = app.active_ui_modal().is_modal();
+                        let lock_allowed = !modal_active
+                            && !app.is_fault_mode()
+                            && !app.has_pending_companion_pairing()
+                            && !app.has_pending_confirm();
                         let mut st = [0u8; 1];
-                        if kb_i2c.write_read(t_addr, &[0x81, 0x4E], &mut st).is_ok() {
+                        let touch_out = if kb_i2c.write_read(t_addr, &[0x81, 0x4E], &mut st).is_ok()
+                        {
                             let status = st[0];
                             if (status & 0x80) != 0 {
                                 let count = status & 0x0F;
@@ -1444,129 +1450,101 @@ async fn kestrel_main(hw: BoardPeripherals) {
                                 // CRITICAL: Always clear GT911 buffer-ready flag (`0x814E = 0`)
                                 let _ = kb_i2c.write(t_addr, &[0x81, 0x4E, 0x00]);
                                 if got_pt {
-                                    last_touch_seen = Instant::now();
                                     let raw_x = u16::from_le_bytes([pt[1], pt[2]]);
                                     let raw_y = u16::from_le_bytes([pt[3], pt[4]]);
-                                    // Official LilyGO T-Deck landscape mapping (MADCTL=0x60):
-                                    // swapXY(true) + mirrorXY(false, true) over 320x240
-                                    let tx = raw_y.min(319);
-                                    let ty = 239u16.saturating_sub(raw_x.min(239));
-                                    if !touch_was_down
-                                        && last_touch_action.elapsed().as_millis() >= 220
-                                    {
-                                        last_touch_action = Instant::now();
-                                        if let Some(action) =
-                                            display::tft::hit_test_touch(tx, ty, app.ui_page())
-                                        {
-                                            match action {
-                                                display::tft::TouchAction::SelectPage(page) => {
-                                                    tdeck_page = page;
-                                                    app.set_ui_page(page);
-                                                }
-                                                display::tft::TouchAction::BlePill => {
-                                                    tdeck_page =
-                                                        if app.ui_page() == 3 { 2 } else { 3 };
-                                                    app.set_ui_page(tdeck_page);
-                                                }
-                                                display::tft::TouchAction::TriggerBeacon => {
-                                                    app.trigger_beacon();
-                                                }
-                                                display::tft::TouchAction::CycleChatFilter => {
-                                                    app.cycle_chat_filter();
-                                                }
-                                                display::tft::TouchAction::SelectPeer(idx) => {
-                                                    app.select_peer_by_index(Some(idx));
-                                                }
-                                                display::tft::TouchAction::PeerSummaryTap => {
-                                                    if app.selected_peer().is_some() {
-                                                        app.initiate_selected_dm();
-                                                    } else {
-                                                        app.select_peer_by_index(None);
-                                                    }
-                                                }
-                                                display::tft::TouchAction::ToggleBridgeMaster => {
-                                                    app.toggle_gw_bridge();
-                                                }
-                                                display::tft::TouchAction::ToggleTheme => {
-                                                    app.toggle_ui_theme();
-                                                }
-                                                display::tft::TouchAction::ToggleCompanionLock => {
-                                                    if !app.is_fault_mode()
-                                                        && !app.has_pending_companion_pairing()
-                                                        && !app.has_pending_confirm()
-                                                    {
-                                                        lock_touch_hold_since =
-                                                            Some(Instant::now());
-                                                        lock_touch_fired = false;
-                                                    }
-                                                }
-                                                display::tft::TouchAction::CycleTarget => {
-                                                    app.cycle_target_peer();
-                                                }
-                                                display::tft::TouchAction::SendOrAction => {
-                                                    if compose_len > 0 {
-                                                        if let Ok(msg) = core::str::from_utf8(
-                                                            compose_buf
-                                                                .get(..compose_len)
-                                                                .unwrap_or(&[]),
-                                                        ) {
-                                                            app.send_composed_message(msg);
-                                                        }
-                                                        compose_len = 0;
-                                                        app.set_compose_text(&[]);
-                                                    } else if app.selected_peer().is_some() {
-                                                        app.initiate_selected_dm();
-                                                    } else {
-                                                        app.trigger_beacon();
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    } else if touch_was_down {
-                                        if let Some(t0) = lock_touch_hold_since {
-                                            let still_on_lock = !app.is_fault_mode()
-                                                && !app.has_pending_companion_pairing()
-                                                && !app.has_pending_confirm()
-                                                && matches!(
-                                                    display::tft::hit_test_touch(
-                                                        tx,
-                                                        ty,
-                                                        app.ui_page()
-                                                    ),
-                                                    Some(
-                                                        display::tft::TouchAction::ToggleCompanionLock
-                                                    )
-                                                );
-                                            if !still_on_lock {
-                                                lock_touch_hold_since = None;
-                                            } else if !lock_touch_fired
-                                                && t0.elapsed().as_millis() >= 2_000
-                                            {
-                                                lock_touch_fired = true;
-                                                lock_touch_hold_since = None;
-                                                let next = !app.is_companion_locked();
-                                                let _ = app.set_companion_locked(next, true);
-                                            }
+                                    let (tx, ty) =
+                                        kestrel_bench_app::tdeck_input::map_gt911_landscape(
+                                            raw_x, raw_y,
+                                        );
+                                    touch_sm.on_gt911_point(
+                                        tx,
+                                        ty,
+                                        now_ms,
+                                        app.ui_page(),
+                                        modal_active,
+                                        lock_allowed,
+                                    )
+                                } else {
+                                    touch_sm.on_gt911_lift(now_ms, app.ui_page(), modal_active)
+                                }
+                            } else {
+                                touch_sm.on_poll_tick(
+                                    now_ms,
+                                    app.ui_page(),
+                                    modal_active,
+                                    lock_allowed,
+                                )
+                            }
+                        } else {
+                            touch_sm.on_poll_tick(now_ms, app.ui_page(), modal_active, lock_allowed)
+                        };
+
+                        match touch_out {
+                            kestrel_bench_app::tdeck_input::TDeckTouchOutput::None => {}
+                            kestrel_bench_app::tdeck_input::TDeckTouchOutput::TriggerCompanionLockToggle => {
+                                let next = !app.is_companion_locked();
+                                let _ = app.set_companion_locked(next, true);
+                            }
+                            kestrel_bench_app::tdeck_input::TDeckTouchOutput::Tap(action) => {
+                                match action {
+                                    display::tft::TouchAction::SelectPage(page) => {
+                                        tdeck_page = page;
+                                        app.set_ui_page(page);
+                                    }
+                                    display::tft::TouchAction::BlePill => {
+                                        tdeck_page = if app.ui_page() == 3 { 2 } else { 3 };
+                                        app.set_ui_page(tdeck_page);
+                                    }
+                                    display::tft::TouchAction::TriggerBeacon => {
+                                        app.trigger_beacon();
+                                    }
+                                    display::tft::TouchAction::CycleChatFilter => {
+                                        app.cycle_chat_filter();
+                                    }
+                                    display::tft::TouchAction::SelectPeer(idx) => {
+                                        app.select_peer_by_index(Some(idx));
+                                    }
+                                    display::tft::TouchAction::PeerSummaryTap => {
+                                        if app.selected_peer().is_some() {
+                                            app.initiate_selected_dm();
+                                        } else {
+                                            app.select_peer_by_index(None);
                                         }
                                     }
-                                    touch_was_down = true;
-                                } else {
-                                    touch_was_down = false;
-                                    lock_touch_hold_since = None;
-                                    lock_touch_fired = false;
+                                    display::tft::TouchAction::ToggleBridgeMaster => {
+                                        app.toggle_gw_bridge();
+                                    }
+                                    display::tft::TouchAction::ToggleTheme => {
+                                        app.toggle_ui_theme();
+                                    }
+                                    display::tft::TouchAction::ToggleCompanionLock => {}
+                                    display::tft::TouchAction::CycleTarget => {
+                                        app.cycle_target_peer();
+                                    }
+                                    display::tft::TouchAction::SendOrAction => {
+                                        if compose_len > 0 {
+                                            if let Ok(msg) = core::str::from_utf8(
+                                                compose_buf.get(..compose_len).unwrap_or(&[]),
+                                            ) {
+                                                app.send_composed_message(msg);
+                                            }
+                                            compose_len = 0;
+                                            app.set_compose_text(&[]);
+                                        } else if app.selected_peer().is_some() {
+                                            app.initiate_selected_dm();
+                                        } else {
+                                            app.trigger_beacon();
+                                        }
+                                    }
                                 }
-                            } else if touch_was_down && last_touch_seen.elapsed().as_millis() >= 120
-                            {
-                                touch_was_down = false;
-                                lock_touch_hold_since = None;
-                                lock_touch_fired = false;
                             }
                         }
                     }
                 }
 
                 // Trackball center click (GPIO0 active-LOW): 5s fault wipe (`KA-56`), physical
-                // companion pairing approval (`KA-30`), or contextual primary action per page.
+                // companion pairing/action confirm (`KA-30`), or contextual primary action when
+                // no focus modal is active.
                 if trackball_click.is_low() {
                     if tb_down_since.is_none() {
                         tb_down_since = Some(Instant::now());
@@ -1578,62 +1556,98 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     let armed_sas = tb_pair_arm_sas.take();
                     let armed_confirm = tb_confirm_arm_seq.take();
                     app.clear_pairing_hold_arm();
-                    if held >= 5_000 && app.is_fault_mode() {
-                        let _ = app.trigger_factory_reset_recovery();
-                        last_tb_press = Instant::now();
-                    } else if held >= 400 && app.has_pending_companion_pairing() {
-                        // KA-30 / Step 2.3: only approve if press began AFTER SAS finished drawing.
-                        let _ = app.confirm_companion_pairing_if_armed(armed_sas, false);
-                        last_tb_press = Instant::now();
-                    } else if held >= 25 && app.has_pending_companion_pairing() {
-                        if armed_sas.is_some() {
-                            let _ = app.reject_companion_pairing();
+                    let click_ctx = kestrel_bench_app::tdeck_input::TDeckClickContext {
+                        ui_page: app.ui_page(),
+                        modal_active: app.active_ui_modal().is_modal(),
+                        fault_mode: app.is_fault_mode(),
+                        pending_pairing: app.has_pending_companion_pairing(),
+                        pending_confirm: app.has_pending_confirm(),
+                        since_last_press_ms: last_tb_press.elapsed().as_millis(),
+                    };
+                    match kestrel_bench_app::tdeck_input::classify_tdeck_click_release(
+                        held, click_ctx,
+                    ) {
+                        kestrel_bench_app::tdeck_input::TDeckClickAction::None => {}
+                        kestrel_bench_app::tdeck_input::TDeckClickAction::FactoryResetWipe => {
+                            let _ = app.trigger_factory_reset_recovery();
+                            last_tb_press = Instant::now();
                         }
-                        last_tb_press = Instant::now();
-                    } else if held >= 400 && app.has_pending_confirm() {
-                        let _ = app.confirm_pending_action_if_armed(armed_confirm);
-                        last_tb_press = Instant::now();
-                    } else if held >= 25 && app.has_pending_confirm() {
-                        let _ = app.reject_pending_action_if_armed(armed_confirm);
-                        last_tb_press = Instant::now();
-                    } else if held >= 3_000 {
-                        let _ = app.open_enroll_window();
-                        last_tb_press = Instant::now();
-                    } else if held >= 25 && last_tb_press.elapsed().as_millis() >= 250 {
-                        last_tb_press = Instant::now();
-                        match app.ui_page() {
-                            2 if app.selected_peer().is_some() => app.initiate_selected_dm(),
-                            3 => app.toggle_gw_bridge(),
-                            4 => app.toggle_ui_theme(),
-                            _ => app.trigger_beacon(),
+                        kestrel_bench_app::tdeck_input::TDeckClickAction::ConfirmPairing => {
+                            let _ = app.confirm_companion_pairing_if_armed(armed_sas, false);
+                            last_tb_press = Instant::now();
+                        }
+                        kestrel_bench_app::tdeck_input::TDeckClickAction::RejectPairing => {
+                            if armed_sas.is_some() {
+                                let _ = app.reject_companion_pairing();
+                            }
+                            last_tb_press = Instant::now();
+                        }
+                        kestrel_bench_app::tdeck_input::TDeckClickAction::ConfirmPendingAction => {
+                            let _ = app.confirm_pending_action_if_armed(armed_confirm);
+                            last_tb_press = Instant::now();
+                        }
+                        kestrel_bench_app::tdeck_input::TDeckClickAction::RejectPendingAction => {
+                            let _ = app.reject_pending_action_if_armed(armed_confirm);
+                            last_tb_press = Instant::now();
+                        }
+                        kestrel_bench_app::tdeck_input::TDeckClickAction::OpenEnrollWindow => {
+                            let _ = app.open_enroll_window();
+                            last_tb_press = Instant::now();
+                        }
+                        kestrel_bench_app::tdeck_input::TDeckClickAction::DashboardClick(page) => {
+                            last_tb_press = Instant::now();
+                            match page {
+                                2 if app.selected_peer().is_some() => app.initiate_selected_dm(),
+                                3 => app.toggle_gw_bridge(),
+                                4 => app.toggle_ui_theme(),
+                                _ => app.trigger_beacon(),
+                            }
                         }
                     }
                     app.clear_pending_confirm_hold_arm();
                 }
 
-                // Trackball roll: Left/Right cycles all 5 pages; Up/Down acts per page
-                let nav_now = (
-                    tb_left.is_low(),
-                    tb_right.is_low(),
-                    tb_up.is_low(),
-                    tb_down.is_low(),
-                );
-                if nav_now != tb_nav_prev && last_tb_nav.elapsed().as_millis() >= 280 {
-                    if nav_now.1 != tb_nav_prev.1 {
-                        tdeck_page = (tdeck_page + 1) % 5;
+                // Trackball roll: Left/Right cycles all 5 pages; Up/Down acts per page.
+                // Strictly locked out under ANY active focus modal (`tb_nav_prev` still tracks
+                // live pins so edges accumulated during a modal never fire upon modal exit).
+                let nav_now = kestrel_bench_app::tdeck_input::TDeckRollPins {
+                    left: tb_left.is_low(),
+                    right: tb_right.is_low(),
+                    up: tb_up.is_low(),
+                    down: tb_down.is_low(),
+                };
+                match kestrel_bench_app::tdeck_input::classify_tdeck_roll(
+                    tb_nav_prev,
+                    nav_now,
+                    app.ui_page(),
+                    app.active_ui_modal().is_modal(),
+                    last_tb_nav.elapsed().as_millis(),
+                ) {
+                    kestrel_bench_app::tdeck_input::TDeckRollAction::None => {}
+                    kestrel_bench_app::tdeck_input::TDeckRollAction::NextPage => {
+                        tdeck_page = (app.ui_page() + 1) % 5;
                         app.set_ui_page(tdeck_page);
                         last_tb_nav = Instant::now();
-                    } else if nav_now.0 != tb_nav_prev.0 {
-                        tdeck_page = (tdeck_page + 4) % 5;
+                    }
+                    kestrel_bench_app::tdeck_input::TDeckRollAction::PrevPage => {
+                        tdeck_page = (app.ui_page() + 4) % 5;
                         app.set_ui_page(tdeck_page);
                         last_tb_nav = Instant::now();
-                    } else if nav_now.2 != tb_nav_prev.2 || nav_now.3 != tb_nav_prev.3 {
-                        match app.ui_page() {
-                            1 => app.cycle_chat_filter(),
-                            3 => app.toggle_gw_bridge(),
-                            4 => app.toggle_ui_theme(),
-                            _ => app.cycle_target_peer(),
-                        }
+                    }
+                    kestrel_bench_app::tdeck_input::TDeckRollAction::CycleChatFilter => {
+                        app.cycle_chat_filter();
+                        last_tb_nav = Instant::now();
+                    }
+                    kestrel_bench_app::tdeck_input::TDeckRollAction::ToggleBridgeMaster => {
+                        app.toggle_gw_bridge();
+                        last_tb_nav = Instant::now();
+                    }
+                    kestrel_bench_app::tdeck_input::TDeckRollAction::ToggleTheme => {
+                        app.toggle_ui_theme();
+                        last_tb_nav = Instant::now();
+                    }
+                    kestrel_bench_app::tdeck_input::TDeckRollAction::CycleTargetPeer => {
+                        app.cycle_target_peer();
                         last_tb_nav = Instant::now();
                     }
                 }
