@@ -34,9 +34,12 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use cortex_m::peripheral::{NVIC, SCB, SYST};
 use embassy_executor::Spawner;
-use embassy_nrf::gpio::{Input, Level, Output, OutputDrive, Pull};
+use embassy_nrf::gpio::{Input, Level, Output, OutputDrive, Pin as GpioPin, Pull};
 use embassy_nrf::interrupt::InterruptExt as _;
 use embassy_nrf::pac;
+use embassy_nrf::pwm::{
+    CounterMode, DutyCycle, Instance as PwmInstance, Prescaler, SimpleConfig, SimplePwm,
+};
 use embassy_nrf::rng::Rng;
 #[cfg(not(feature = "dongle"))]
 use embassy_nrf::spim::{self, Spim};
@@ -44,7 +47,7 @@ use embassy_nrf::spim::{self, Spim};
 use embassy_nrf::uarte::{self, UarteRx};
 use embassy_nrf::usb::vbus_detect::SoftwareVbusDetect;
 use embassy_nrf::usb::{self, Driver as UsbDriver};
-use embassy_nrf::{bind_interrupts, peripherals};
+use embassy_nrf::{bind_interrupts, peripherals, Peri};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_time::{Duration, Instant, Timer};
@@ -1286,6 +1289,78 @@ impl StatusLed for ActiveLowLed<'_> {
     }
 }
 
+/// Flicker-free active-low hardware PWM driver (`PWM0`, 16 MHz / 8 / 255 = 7.84 kHz) for modal
+/// RGB/LED breathing (`H3`).
+///
+/// Caches the last written duty tuple so `SimplePwm::set_all_duties()` (one 128 us EasyDMA reload)
+/// is only invoked when target LED brightness actually changes.
+struct ActiveLowPwmLeds<'d> {
+    pwm: SimplePwm<'d>,
+    last: Option<[u8; 3]>,
+}
+
+impl<'d> ActiveLowPwmLeds<'d> {
+    fn config() -> SimpleConfig {
+        let mut cfg = SimpleConfig::default();
+        cfg.counter_mode = CounterMode::Up;
+        cfg.prescaler = Prescaler::Div8; // 16 MHz / 8 = 2 MHz -> 2 MHz / 255 = 7,843 Hz
+        cfg.max_duty = 255;
+        cfg.ch0_idle_level = Level::High; // Active-low LEDs: High = OFF
+        cfg.ch1_idle_level = Level::High;
+        cfg.ch2_idle_level = Level::High;
+        cfg.ch3_idle_level = Level::High;
+        cfg
+    }
+
+    #[cfg(feature = "dongle")]
+    fn new_3ch<T: PwmInstance>(
+        pwm: Peri<'d, T>,
+        ch0: Peri<'d, impl GpioPin>,
+        ch1: Peri<'d, impl GpioPin>,
+        ch2: Peri<'d, impl GpioPin>,
+    ) -> Self {
+        let cfg = Self::config();
+        Self {
+            pwm: SimplePwm::new_3ch(pwm, ch0, ch1, ch2, &cfg),
+            last: None,
+        }
+    }
+
+    #[cfg(not(feature = "dongle"))]
+    fn new_2ch<T: PwmInstance>(
+        pwm: Peri<'d, T>,
+        ch0: Peri<'d, impl GpioPin>,
+        ch1: Peri<'d, impl GpioPin>,
+    ) -> Self {
+        let cfg = Self::config();
+        Self {
+            pwm: SimplePwm::new_2ch(pwm, ch0, ch1, &cfg),
+            last: None,
+        }
+    }
+
+    fn set_rgb(&mut self, c0: u8, c1: u8, c2: u8) {
+        let target = [c0, c1, c2];
+        if self.last == Some(target) {
+            return;
+        }
+        // `DutyCycle::normal(val)` drives LOW for `0..val` and HIGH for `val..255`: exact
+        // active-low brightness (`0` = 100% HIGH = OFF, `255` = 100% LOW = ON).
+        self.pwm.set_all_duties([
+            DutyCycle::normal(u16::from(c0)),
+            DutyCycle::normal(u16::from(c1)),
+            DutyCycle::normal(u16::from(c2)),
+            DutyCycle::normal(0),
+        ]);
+        self.last = Some(target);
+    }
+
+    #[cfg(not(feature = "dongle"))]
+    fn set_pair(&mut self, c0: u8, c1: u8) {
+        self.set_rgb(c0, c1, 0);
+    }
+}
+
 #[cfg(not(feature = "dongle"))]
 struct NrfSx1262Bus<'d> {
     spi: Spim<'d>,
@@ -2098,9 +2173,7 @@ async fn main(spawner: Spawner) {
         let led1_green = ActiveLowLed {
             pin: Output::new(p.P0_06, Level::High, OutputDrive::Standard),
         };
-        let mut rgb_r = Output::new(p.P0_08, Level::High, OutputDrive::Standard);
-        let mut rgb_g = Output::new(p.P1_09, Level::High, OutputDrive::Standard);
-        let mut rgb_b = Output::new(p.P0_12, Level::High, OutputDrive::Standard);
+        let mut rgb_leds = ActiveLowPwmLeds::new_3ch(p.PWM0, p.P0_08, p.P1_09, p.P0_12);
         let user_btn = Input::new(p.P1_06, Pull::Up);
 
         let mut console = UsbCdcConsole;
@@ -2220,50 +2293,24 @@ async fn main(spawner: Spawner) {
                     }
                 }
 
-                // RGB LED2 visual feedback (active-low, `H3` modal LED table takes strict priority):
+                // RGB LED2 visual feedback (active-low hardware PWM0 at 7.84 kHz; `H3` modal LED
+                // table takes strict priority):
                 // - Active modal (`Fault` / `ActionConfirm` / `PairingSasKey` / `EnrollOpen`):
-                //   sampled from `app.modal_led_pattern().sample_rgb(now_ms)` with 16-step soft PWM
+                //   sampled from `app.modal_led_pattern().sample_rgb(now_ms)` (full 8-bit duty)
                 // - Flash Cyan (G+B) on active BLE packet TX/RX or confirm release
                 // - Solid Green when BLE piconet connected
                 // - Gentle Blue pulse when scanning / advertising
                 let now = Instant::now();
                 let now_ms = now.as_millis();
                 if let Some((mr, mg, mb)) = app.modal_led_pattern().sample_rgb(now_ms) {
-                    let pwm_slot = ((now_ms / 2) % 16) as u8;
-                    let r_on = (mr >> 4) > pwm_slot;
-                    let g_on = (mg >> 4) > pwm_slot;
-                    let b_on = (mb >> 4) > pwm_slot;
-                    if r_on {
-                        rgb_r.set_low();
-                    } else {
-                        rgb_r.set_high();
-                    }
-                    if g_on {
-                        rgb_g.set_low();
-                    } else {
-                        rgb_g.set_high();
-                    }
-                    if b_on {
-                        rgb_b.set_low();
-                    } else {
-                        rgb_b.set_high();
-                    }
+                    rgb_leds.set_rgb(mr, mg, mb);
                 } else if rgb_flash_until.is_some_and(|until| now < until) {
-                    rgb_r.set_high();
-                    rgb_g.set_low();
-                    rgb_b.set_low();
+                    rgb_leds.set_rgb(0, 255, 255);
                 } else if app.is_ble_connected() {
-                    rgb_r.set_high();
-                    rgb_g.set_low();
-                    rgb_b.set_high();
+                    rgb_leds.set_rgb(0, 255, 0);
                 } else {
-                    rgb_r.set_high();
-                    rgb_g.set_high();
-                    if (now_ms % 1_200) < 250 {
-                        rgb_b.set_low();
-                    } else {
-                        rgb_b.set_high();
-                    }
+                    let blue = if (now_ms % 1_200) < 250 { 255 } else { 0 };
+                    rgb_leds.set_rgb(0, 0, blue);
                 }
 
                 // User switch SW1 (P1.06 active-low): 5s fault wipe (`KA-56`), physical companion
@@ -2323,8 +2370,7 @@ async fn main(spawner: Spawner) {
     {
         let _pwr_en = Output::new(p.P0_12, Level::High, OutputDrive::Standard);
         let _pwr_en1 = Output::new(p.P0_13, Level::High, OutputDrive::Standard);
-        let mut red_led = Output::new(p.P1_03, Level::High, OutputDrive::Standard);
-        let mut blue_led = Output::new(p.P1_14, Level::High, OutputDrive::Standard);
+        let mut modal_leds = ActiveLowPwmLeds::new_2ch(p.PWM0, p.P1_03, p.P1_14);
         let led = ActiveLowLed {
             pin: Output::new(p.P1_01, Level::High, OutputDrive::Standard),
         };
@@ -2503,29 +2549,14 @@ async fn main(spawner: Spawner) {
                     }
                 }
 
-                // Modal RGB LED feedback (`H3`) + immediate tactile pulse on confirm release
-                // (masks ~2 s e-paper refresh lag after user releases BOTTOM BTN).
-                let now = Instant::now();
-                let now_ms = now.as_millis();
+                // Modal RGB LED feedback (`H3`, hardware PWM0 at 7.84 kHz) + immediate tactile
+                // pulse on confirm release (masks ~2 s e-paper refresh lag after user releases
+                // BOTTOM BTN).
+                let now_ms = Instant::now().as_millis();
                 if let Some((mr, _mg, mb)) = app.modal_led_pattern().sample_rgb(now_ms) {
-                    let pwm_slot = ((now_ms / 2) % 16) as u8;
-                    if (mr >> 4) > pwm_slot {
-                        red_led.set_low();
-                    } else {
-                        red_led.set_high();
-                    }
-                    if (mb >> 4) > pwm_slot {
-                        blue_led.set_low();
-                    } else {
-                        blue_led.set_high();
-                    }
+                    modal_leds.set_pair(mr, mb);
                 } else {
-                    red_led.set_high();
-                    if app.is_ble_connected() {
-                        blue_led.set_low();
-                    } else {
-                        blue_led.set_high();
-                    }
+                    modal_leds.set_pair(0, if app.is_ble_connected() { 255 } else { 0 });
                 }
 
                 if user_btn.is_low() {
@@ -2586,8 +2617,7 @@ async fn main(spawner: Spawner) {
     {
         let _rt9080_en = Output::new(p.P0_30, Level::High, OutputDrive::Standard);
         let _epd_bs1 = Output::new(p.P1_12, Level::Low, OutputDrive::Standard);
-        let mut ble_led = Output::new(p.P1_05, Level::High, OutputDrive::Standard);
-        let mut modal_led = Output::new(p.P1_14, Level::High, OutputDrive::Standard);
+        let mut modal_leds = ActiveLowPwmLeds::new_2ch(p.PWM0, p.P1_14, p.P1_05);
         let led = ActiveLowLed {
             pin: Output::new(p.P1_07, Level::High, OutputDrive::Standard),
         };
@@ -2761,28 +2791,12 @@ async fn main(spawner: Spawner) {
                     }
                 }
 
-                // Modal LED feedback (`H3`) + BLE piconet link LED.
+                // Modal LED feedback (`H3`, hardware PWM0 at 7.84 kHz) + BLE piconet link LED.
                 let now_ms = Instant::now().as_millis();
                 if let Some((mr, mg, mb)) = app.modal_led_pattern().sample_rgb(now_ms) {
-                    let pwm_slot = ((now_ms / 2) % 16) as u8;
-                    let any_on = (mr.max(mg).max(mb) >> 4) > pwm_slot;
-                    if any_on {
-                        modal_led.set_low();
-                    } else {
-                        modal_led.set_high();
-                    }
-                    if (mb >> 4) > pwm_slot {
-                        ble_led.set_low();
-                    } else {
-                        ble_led.set_high();
-                    }
+                    modal_leds.set_pair(mr.max(mg).max(mb), mb);
                 } else {
-                    modal_led.set_high();
-                    if app.is_ble_connected() {
-                        ble_led.set_low();
-                    } else {
-                        ble_led.set_high();
-                    }
+                    modal_leds.set_pair(0, if app.is_ble_connected() { 255 } else { 0 });
                 }
 
                 if user_btn.is_low() {

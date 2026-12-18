@@ -3253,3 +3253,191 @@ fn n2_1b_bench_app_all_non_air_refund_paths_and_multi_slot_latch() {
         );
     }
 }
+
+struct AsyncEpaperMockState {
+    sh: Rc<Sh>,
+    busy_until_ms: Cell<u64>,
+    refresh_duration_ms: Cell<u64>,
+    stuck_busy: Cell<bool>,
+    rendered_faults: RefCell<Vec<String>>,
+}
+
+struct AsyncEpaperMock(Rc<AsyncEpaperMockState>);
+
+impl DisplaySink for AsyncEpaperMock {
+    fn render(&mut self, s: &DisplayState) -> bool {
+        if self.is_refreshing() {
+            return false;
+        }
+        if let Some(reason) = s.fault_reason {
+            self.0.rendered_faults.borrow_mut().push(reason.to_string());
+        }
+        let dur = self.0.refresh_duration_ms.get();
+        if dur > 0 {
+            self.0
+                .busy_until_ms
+                .set(self.0.sh.now.get().saturating_add(dur));
+        }
+        true
+    }
+
+    fn is_refreshing(&mut self) -> bool {
+        if self.0.stuck_busy.get() {
+            return true;
+        }
+        self.0.sh.now.get() < self.0.busy_until_ms.get()
+    }
+}
+
+/// Regression backstop for the post-wipe reboot display wait:
+/// 1. Synchronous / instant displays still reboot at exact `WIPE_AUTO_REBOOT_DELAY_MS` (`250 ms`).
+/// 2. Idle async e-paper panels (`SSD1681` / `JD79656` / `ED047TC1`) hold reboot while
+///    `is_refreshing()` is true so `FACTORY RESET` finishes drawing before reset.
+/// 3. Already-busy async e-paper panels hold reboot across the prior refresh AND the retry draw
+///    of `FACTORY RESET` until both `display_dirty == false` and `!is_refreshing()`.
+/// 4. Stuck-busy panels still reboot unconditionally at `WIPE_REBOOT_DISPLAY_MAX_WAIT_MS`.
+#[test]
+fn epd_wipe_reboot_waits_for_async_refresh_with_hard_ceiling() {
+    use crate::{RebootReason, WIPE_AUTO_REBOOT_DELAY_MS, WIPE_REBOOT_DISPLAY_MAX_WAIT_MS};
+
+    let mk_app = |refresh_ms: u64, initial_busy_until: u64, stuck_busy: bool| {
+        let sh = Rc::new(Sh::default());
+        sh.now.set(10_000);
+        let disp = Rc::new(AsyncEpaperMockState {
+            sh: sh.clone(),
+            busy_until_ms: Cell::new(initial_busy_until),
+            refresh_duration_ms: Cell::new(refresh_ms),
+            stuck_busy: Cell::new(stuck_busy),
+            rendered_faults: RefCell::new(Vec::new()),
+        });
+        let mut app = BenchApp::init_persistent(
+            "t-echo",
+            NodeRole::Client,
+            Bus(sh.clone()),
+            Sx126xHardwareConfig::default(),
+            Con(sh.clone()),
+            Rng([0x55; 32], 0),
+            Clk(sh.clone()),
+            Led,
+            AsyncEpaperMock(disp.clone()),
+            St::default(),
+        );
+        app.boot_splash = crate::BootSplashState::Done;
+        app.fault_mode = Some("FACTORY RESET");
+        disp.busy_until_ms.set(initial_busy_until);
+        disp.rendered_faults.borrow_mut().clear();
+        (sh, disp, app)
+    };
+
+    // Case 1: Instant / non-async display -> exact 250 ms reboot (unchanged).
+    {
+        let (sh, disp, mut app) = mk_app(0, 0, false);
+        app.finalize_wipe_outcome(
+            crate::PendingWipeKind::Companion,
+            crate::WipeOutcome::Durable,
+            10_000,
+        );
+        assert_eq!(disp.rendered_faults.borrow().as_slice(), ["FACTORY RESET"]);
+        sh.now.set(10_000 + WIPE_AUTO_REBOOT_DELAY_MS - 1);
+        assert_eq!(app.reboot_requested_reason(), None);
+        sh.now.set(10_000 + WIPE_AUTO_REBOOT_DELAY_MS);
+        assert_eq!(
+            app.reboot_requested_reason(),
+            Some(RebootReason::CleanFactory)
+        );
+    }
+
+    // Case 2: Idle async e-paper (2,000 ms refresh) -> waits until BUSY clears at +2,000 ms.
+    {
+        let (sh, disp, mut app) = mk_app(2_000, 0, false);
+        app.finalize_wipe_outcome(
+            crate::PendingWipeKind::Companion,
+            crate::WipeOutcome::Durable,
+            10_000,
+        );
+        assert_eq!(disp.rendered_faults.borrow().as_slice(), ["FACTORY RESET"]);
+
+        sh.now.set(10_000 + WIPE_AUTO_REBOOT_DELAY_MS);
+        app.poll();
+        assert_eq!(
+            app.reboot_requested_reason(),
+            None,
+            "must NOT reboot at 250 ms while e-paper is still painting FACTORY RESET"
+        );
+
+        sh.now.set(11_999);
+        app.poll();
+        assert_eq!(app.reboot_requested_reason(), None);
+
+        sh.now.set(12_000);
+        app.poll();
+        assert_eq!(
+            app.reboot_requested_reason(),
+            Some(RebootReason::CleanFactory),
+            "must reboot promptly once e-paper BUSY clears"
+        );
+    }
+
+    // Case 3: E-paper ALREADY busy until 11,200 ms -> rejects initial draw, retries on poll(),
+    // starts 2,000 ms FACTORY RESET draw at 11,200 ms, and reboots only once it completes at 13,200 ms.
+    {
+        let (sh, disp, mut app) = mk_app(2_000, 11_200, false);
+        app.finalize_wipe_outcome(
+            crate::PendingWipeKind::Companion,
+            crate::WipeOutcome::Durable,
+            10_000,
+        );
+        assert!(
+            disp.rendered_faults.borrow().is_empty(),
+            "busy panel must reject the initial FACTORY RESET draw"
+        );
+
+        sh.now.set(10_000 + WIPE_AUTO_REBOOT_DELAY_MS);
+        app.poll();
+        assert_eq!(app.reboot_requested_reason(), None);
+
+        // Prior refresh finishes at 11,200 ms; poll() retries flush_display() -> accepts FACTORY RESET
+        // and immediately re-enters busy until 13,200 ms.
+        sh.now.set(11_200);
+        app.poll();
+        assert_eq!(disp.rendered_faults.borrow().as_slice(), ["FACTORY RESET"]);
+        assert_eq!(
+            app.reboot_requested_reason(),
+            None,
+            "must NOT reboot between prior refresh end and the newly started FACTORY RESET refresh"
+        );
+
+        sh.now.set(13_199);
+        app.poll();
+        assert_eq!(app.reboot_requested_reason(), None);
+
+        sh.now.set(13_200);
+        app.poll();
+        assert_eq!(
+            app.reboot_requested_reason(),
+            Some(RebootReason::CleanFactory)
+        );
+    }
+
+    // Case 4: Stuck BUSY pin -> hard ceiling guarantees reboot at WIPE_REBOOT_DISPLAY_MAX_WAIT_MS.
+    {
+        let (sh, _disp, mut app) = mk_app(2_000, 0, true);
+        app.finalize_wipe_outcome(
+            crate::PendingWipeKind::Companion,
+            crate::WipeOutcome::Durable,
+            10_000,
+        );
+
+        sh.now.set(10_000 + WIPE_REBOOT_DISPLAY_MAX_WAIT_MS - 1);
+        app.poll();
+        assert_eq!(app.reboot_requested_reason(), None);
+
+        sh.now.set(10_000 + WIPE_REBOOT_DISPLAY_MAX_WAIT_MS);
+        app.poll();
+        assert_eq!(
+            app.reboot_requested_reason(),
+            Some(RebootReason::CleanFactory),
+            "stuck display must never stall post-wipe reboot past WIPE_REBOOT_DISPLAY_MAX_WAIT_MS"
+        );
+    }
+}
