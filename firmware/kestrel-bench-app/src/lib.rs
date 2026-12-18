@@ -813,6 +813,11 @@ pub const BOOT_SPLASH_MAX_HOLD_MS: u64 = 6_000;
 /// firmware triggers a clean software reboot so `@KS WIPE_OK` and display state flush cleanly
 /// to the host before USB/UART resets (`W-1`, `W-4`).
 pub const WIPE_AUTO_REBOOT_DELAY_MS: u64 = 250;
+/// Hard upper bound (`6_000 ms`) a scheduled post-wipe reboot may wait for an asynchronous
+/// display (e.g. SSD1681 / JD79656 / ED047TC1 e-paper) to accept and complete painting the
+/// `FACTORY RESET` / `WIPE INCOMPLETE` banner before resetting anyway so a stuck BUSY pin can
+/// never stall reboot.
+pub const WIPE_REBOOT_DISPLAY_MAX_WAIT_MS: u64 = 6_000;
 /// Maximum time (`10 s`) to wait for an asynchronous mirrored flash backend (e.g. nRF52840 MPSL
 /// timeslot flash) to finish physical erase + `0xFF` read-back verification before declaring the
 /// wipe non-durable (`W-6`).
@@ -951,6 +956,13 @@ enum WipeOutcome {
 struct PendingWipeFlush {
     kind: PendingWipeKind,
     deadline_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingReboot {
+    earliest_at_ms: u64,
+    max_at_ms: u64,
+    reason: RebootReason,
 }
 
 /// Bit 2 of `ui_prefs.bin` flags byte (`flags & 0x04`): owner opt-in for showing the K-wing brand
@@ -2458,9 +2470,10 @@ pub struct BenchApp<
     pending_admin_wipe_flush: Option<([u8; 8], u64)>,
     /// Deferred companion/recovery/debug wipe awaiting asynchronous physical flash durability (`W-6`).
     pending_wipe_flush: Option<PendingWipeFlush>,
-    /// Scheduled monotonic timestamp (`ms`) and typed reason at which board firmware must perform
-    /// a software reboot after flushing `@KS WIPE_OK` / error status (`W-1`, `W-4`, `W-6`).
-    pending_reboot: Option<(u64, RebootReason)>,
+    /// Scheduled monotonic timestamps (`earliest_at_ms` / `max_at_ms`) and typed reason at which
+    /// board firmware must perform a software reboot after flushing `@KS WIPE_OK` / error status
+    /// and finishing any in-flight asynchronous display refresh (`W-1`, `W-4`, `W-6`).
+    pending_reboot: Option<PendingReboot>,
     last_replay_save_ms: u64,
     replay_saves_hour_start_ms: u64,
     replay_saves_this_hour: u8,
@@ -2550,6 +2563,10 @@ pub struct BenchApp<
     ble_rx_count: u32,
     ble_tx_count: u32,
     display_dirty: bool,
+    /// Most recent `DisplaySink::is_refreshing()` observation (updated by `flush_display()` and
+    /// `poll()`) so `reboot_requested_reason(&self)` can wait for asynchronous e-paper refreshes
+    /// of wipe banners without needing `&mut self`.
+    display_refreshing: bool,
     last_display_ms: u64,
     boot_splash: BootSplashState,
     off_branding: bool,
@@ -2918,6 +2935,7 @@ impl<
             ble_rx_count: 0,
             ble_tx_count: 0,
             display_dirty: true,
+            display_refreshing: false,
             last_display_ms: 0,
             boot_splash: BootSplashState::Pending,
             off_branding: false,
@@ -4510,6 +4528,7 @@ impl<
             // retries until the live status or fault screen is accepted.
             self.display_dirty = true;
         }
+        self.display_refreshing = self.display.is_refreshing();
         self.last_display_ms = now;
     }
 
@@ -5670,7 +5689,15 @@ impl<
     }
 
     fn schedule_reboot(&mut self, now: u64, reason: RebootReason) {
-        self.pending_reboot = Some((now.saturating_add(WIPE_AUTO_REBOOT_DELAY_MS).max(1), reason));
+        let earliest_at_ms = now.saturating_add(WIPE_AUTO_REBOOT_DELAY_MS).max(1);
+        let max_at_ms = now
+            .saturating_add(WIPE_REBOOT_DISPLAY_MAX_WAIT_MS)
+            .max(earliest_at_ms);
+        self.pending_reboot = Some(PendingReboot {
+            earliest_at_ms,
+            max_at_ms,
+            reason,
+        });
     }
 
     fn schedule_clean_reboot(&mut self, now: u64) {
@@ -5709,11 +5736,20 @@ impl<
     }
 
     /// Returns `Some(reason)` once a scheduled post-wipe software reboot is due (after the
-    /// bounded flush delay so `@KS WIPE_OK` / error status finishes flushing to the host).
+    /// bounded flush delay so `@KS WIPE_OK` / error status finishes flushing to the host AND
+    /// any asynchronous display refresh painting the wipe banner completes, bounded by
+    /// [`WIPE_REBOOT_DISPLAY_MAX_WAIT_MS`] so a stuck display can never stall reboot).
     #[must_use]
     pub fn reboot_requested_reason(&self) -> Option<RebootReason> {
-        self.pending_reboot
-            .and_then(|(at, reason)| (self.clock.now_ms() >= at).then_some(reason))
+        let pending = self.pending_reboot?;
+        let now = self.clock.now_ms();
+        if now < pending.earliest_at_ms {
+            return None;
+        }
+        if (self.display_dirty || self.display_refreshing) && now < pending.max_at_ms {
+            return None;
+        }
+        Some(pending.reason)
     }
 
     /// Returns `true` once any post-wipe software reboot is due.
@@ -5726,7 +5762,7 @@ impl<
     /// bounded flush window before [`Self::reboot_requested_reason`] fires).
     #[must_use]
     pub fn reboot_scheduled_reason(&self) -> Option<RebootReason> {
-        self.pending_reboot.map(|(_, reason)| reason)
+        self.pending_reboot.map(|p| p.reason)
     }
 
     /// Returns `true` as soon as a software reboot has been scheduled.
@@ -7024,6 +7060,7 @@ impl<
                     self.write_last_msg_raw("Rebooting to recovery...");
                 }
                 self.display_dirty = true;
+                self.flush_display(now);
             }
         }
 
@@ -7051,18 +7088,26 @@ impl<
         }
 
         // 4. Refresh attached OLED/TFT display when state changes or local clock minute ticks
-        if let Some((dt, _)) = self.geotz.local_datetime(now) {
-            if self.last_clock_minute != Some(dt.minute) {
-                self.last_clock_minute = Some(dt.minute);
-                self.display_dirty = true;
+        if self.pending_reboot.is_none() {
+            if let Some((dt, _)) = self.geotz.local_datetime(now) {
+                if self.last_clock_minute != Some(dt.minute) {
+                    self.last_clock_minute = Some(dt.minute);
+                    self.display_dirty = true;
+                }
             }
         }
-        if self.display_dirty && now.saturating_sub(self.last_display_ms) >= 150 {
+        let display_retry_ms = if self.pending_reboot.is_some() {
+            50
+        } else {
+            150
+        };
+        if self.display_dirty && now.saturating_sub(self.last_display_ms) >= display_retry_ms {
             self.flush_display(now);
         }
         // Always tick display refresh completion (e.g. prompt e-paper HV charge-pump POF on
-        // JD79656 as soon as BUSY releases) even when `display_dirty` is false on a quiet screen.
-        let _ = self.display.is_refreshing();
+        // JD79656 as soon as BUSY releases) even when `display_dirty` is false on a quiet screen,
+        // and cache the result so `reboot_requested_reason()` waits cleanly for wipe-banner draws.
+        self.display_refreshing = self.display.is_refreshing();
     }
 
     fn enqueue_tx(&mut self, frame: &[u8], send_at_ms: u64, tag: &'static str) -> bool {

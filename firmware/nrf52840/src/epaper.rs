@@ -574,18 +574,20 @@ impl DisplaySink for Ssd1681Epaper<'_> {
                 );
             }
 
-            // Lower-side-edge arrow pointing to the physical BOTTOM side user button (not top Reset).
+            // Lower-side-edge arrow pointing to the physical BOTTOM side user button (left bezel
+            // on upright T-Echo / T-Echo Lite, below the top Reset button).
             if plan.control_pointer == kestrel_bench_app::ui_modal::ControlPointer::LowerSideEdge {
                 let py = HEIGHT.saturating_sub(48);
-                self.draw_text(10, py, 1, "BOTTOM SIDE BTN", fg_w, bg_w);
-                // Bold horizontal shaft + arrowhead pointing toward the lower side edge.
-                let ax = WIDTH.saturating_sub(42);
-                self.fill_rect(ax, py + 2, 26, 3, fg_w);
+                // Bold arrowhead + horizontal shaft anchored near the left bezel (`x = 10..43`),
+                // pointing LEFT toward the physical lower-side user button.
+                let tip_x = 10usize;
                 for step in 0..7usize {
-                    let h = 13usize.saturating_sub(step * 2);
-                    let y0 = py.saturating_sub(3) + step;
-                    self.fill_rect(ax + 26 + step, y0, 1, h, fg_w);
+                    let h = 1usize + step * 2;
+                    let y0 = (py + 3).saturating_sub(step);
+                    self.fill_rect(tip_x + step, y0, 1, h, fg_w);
                 }
+                self.fill_rect(tip_x + 7, py + 2, 26, 3, fg_w);
+                self.draw_text(tip_x + 39, py, 1, "BOTTOM SIDE BTN", fg_w, bg_w);
             }
 
             // Inverted bottom footer (`y = HEIGHT-22..HEIGHT`)
