@@ -592,6 +592,32 @@ async fn flush_kenc_and_reset(
     cortex_m::peripheral::SCB::sys_reset();
 }
 
+/// Clean software reboot into Kestrel application firmware after a Condition 4 / recovery wipe
+/// (`W-1`/`W-4`). Drains `USB_TX_RING` (bounded 300 ms so battery-powered boards without USB
+/// never stall), waits up to 3000 ms for pending MPSL timeslot `KENC` flash erases/flushes,
+/// explicitly clears `GPREGRET = 0` so Nordic/Adafruit bootloaders NEVER trap in DFU, and
+/// calls `SCB::sys_reset()`.
+async fn clean_soft_reboot_nrf52840() -> ! {
+    for _ in 0..30 {
+        let empty = USB_TX_RING.lock(|r| r.borrow().is_empty());
+        if empty {
+            break;
+        }
+        Timer::after(Duration::from_millis(10)).await;
+    }
+    for _ in 0..150 {
+        if KENC_DIRTY_MASK.load(Ordering::Acquire) == 0 && !KENC_FLUSH_BUSY.load(Ordering::Acquire)
+        {
+            break;
+        }
+        Timer::after(Duration::from_millis(20)).await;
+    }
+    Timer::after(Duration::from_millis(50)).await;
+    pac::POWER.gpregret().write(|w| w.set_gpregret(0));
+    cortex_m::asm::dsb();
+    cortex_m::peripheral::SCB::sys_reset();
+}
+
 // ---------------- Lock-free-style Byte Ring Buffers for USB-CDC SerialConsole ----------------
 
 use kestrel_bench_app::{ByteRing, NRF_USB_TX_RING_CAP};
@@ -2003,6 +2029,9 @@ async fn main(spawner: Spawner) {
                 }
 
                 app.poll();
+                if app.reboot_requested() {
+                    clean_soft_reboot_nrf52840().await;
+                }
 
                 while let Some(slot) = app.take_ble_disconnect_request() {
                     ble_piconet::request_disconnect(slot);
@@ -2281,6 +2310,9 @@ async fn main(spawner: Spawner) {
                 }
 
                 app.poll();
+                if app.reboot_requested() {
+                    clean_soft_reboot_nrf52840().await;
+                }
 
                 while let Some(slot) = app.take_ble_disconnect_request() {
                     ble_piconet::request_disconnect(slot);
@@ -2533,6 +2565,9 @@ async fn main(spawner: Spawner) {
                 }
 
                 app.poll();
+                if app.reboot_requested() {
+                    clean_soft_reboot_nrf52840().await;
+                }
 
                 while let Some(slot) = app.take_ble_disconnect_request() {
                     ble_piconet::request_disconnect(slot);

@@ -1098,6 +1098,10 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 }
                 app.set_ble_uplink_connected(ble_piconet::is_uplink_connected());
                 app.poll();
+                if app.reboot_requested() {
+                    Timer::after(Duration::from_millis(50)).await;
+                    esp_hal::system::software_reset();
+                }
                 if let Some((en, target_id)) = app.take_ble_uplink_request() {
                     ble_piconet::configure_uplink(en, target_id);
                 }
@@ -1351,6 +1355,10 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
                 app.poll();
+                if app.reboot_requested() {
+                    Timer::after(Duration::from_millis(50)).await;
+                    esp_hal::system::software_reset();
+                }
                 while let Some(slot) = app.take_ble_disconnect_request() {
                     ble_piconet::request_disconnect(slot);
                 }
@@ -1787,6 +1795,10 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
                 app.poll();
+                if app.reboot_requested() {
+                    Timer::after(Duration::from_millis(50)).await;
+                    esp_hal::system::software_reset();
+                }
                 while let Some(slot) = app.take_ble_disconnect_request() {
                     ble_piconet::request_disconnect(slot);
                 }
@@ -2018,6 +2030,10 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
                 app.poll();
+                if app.reboot_requested() {
+                    Timer::after(Duration::from_millis(50)).await;
+                    esp_hal::system::software_reset();
+                }
                 while let Some(slot) = app.take_ble_disconnect_request() {
                     ble_piconet::request_disconnect(slot);
                 }
@@ -2226,6 +2242,10 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
                 app.poll();
+                if app.reboot_requested() {
+                    Timer::after(Duration::from_millis(50)).await;
+                    esp_hal::system::software_reset();
+                }
                 while let Some(slot) = app.take_ble_disconnect_request() {
                     ble_piconet::request_disconnect(slot);
                 }
@@ -2531,6 +2551,10 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                 }
                 app.poll();
+                if app.reboot_requested() {
+                    Timer::after(Duration::from_millis(50)).await;
+                    esp_hal::system::software_reset();
+                }
                 while let Some(slot) = app.take_ble_disconnect_request() {
                     ble_piconet::request_disconnect(slot);
                 }
@@ -2768,6 +2792,10 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 }
                 app.set_ble_uplink_connected(ul_up);
                 app.poll();
+                if app.reboot_requested() {
+                    Timer::after(Duration::from_millis(50)).await;
+                    esp_hal::system::software_reset();
+                }
                 if let Some((en, target_id)) = app.take_ble_uplink_request() {
                     ble_piconet::configure_uplink(en, target_id);
                 }

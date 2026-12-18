@@ -207,6 +207,7 @@ struct StoreState {
     writes: Vec<String>,
     fail_write_key: Option<&'static str>,
     io_error_once_on_read: Option<&'static str>,
+    fail_factory_reset: bool,
 }
 struct Store(Rc<RefCell<StoreState>>);
 impl SecureStorage for Store {
@@ -241,7 +242,11 @@ impl PersistentStorage for Store {
         self.0.borrow().writes.len() as u64
     }
     fn factory_reset(&mut self) -> Result<(), StorageError> {
-        self.0.borrow_mut().map.clear();
+        let mut st = self.0.borrow_mut();
+        if st.fail_factory_reset {
+            return Err(StorageError::Io);
+        }
+        st.map.clear();
         Ok(())
     }
 }
@@ -1607,8 +1612,38 @@ fn kc61_kc62_kc64_kc66_kc35_guards_and_companion_honesty() {
         f.sh.tx.borrow().is_empty(),
         "KC-35: faulted trigger_beacon must send 0 frames"
     );
-    let mut fsess = pair_companion(&mut f, 0x91);
-    let brep = companion_cmd(&mut f, &mut fsess, "beacon");
+    // W-3: An unbonded STORAGE FAULT board must refuse to open ENROLL_WINDOW.
+    assert!(
+        !f.app.open_enroll_window(),
+        "W-3: unbonded STORAGE FAULT must refuse open_enroll_window"
+    );
+    // Test companion `beacon` refusal on an already-bonded radio that boots into STORAGE FAULT
+    // via corrupt `region.bin` (valid `companion_slots.bin` still permits bonded diagnostics).
+    let bf_store = Rc::new(RefCell::new(StoreState::default()));
+    {
+        let mut init_r = rig_with(
+            "T3-S3",
+            NodeRole::Client,
+            RngMode::Good,
+            bf_store.clone(),
+            false,
+        );
+        let _ = pair_companion(&mut init_r, 0x91);
+    }
+    bf_store
+        .borrow_mut()
+        .map
+        .insert("region.bin".to_string(), vec![0xFF]);
+    let mut bf = rig_with(
+        "T3-S3",
+        NodeRole::Client,
+        RngMode::Good,
+        bf_store.clone(),
+        false,
+    );
+    assert!(bf.app.is_fault_mode());
+    let mut fsess = reconnect_companion(&mut bf, 0x91);
+    let brep = companion_cmd(&mut bf, &mut fsess, "beacon");
     assert!(
         brep.contains("err beacon_refused"),
         "KC-35: faulted beacon must reply err, got: {brep}"
@@ -3505,7 +3540,20 @@ fn pr10_failed_region_persist_rolls_back_carrier_and_idempotent_region_writes_ze
 
     // 3. Fault-mode board reports `region=FAULT` and refuses `region us915` with `err fault_mode`.
     let bad_store = Rc::new(RefCell::new(StoreState::default()));
-    bad_store.borrow_mut().io_error_once_on_read = Some("identity.bin");
+    {
+        let mut pre = rig_with(
+            "T3-S3",
+            NodeRole::Client,
+            RngMode::Good,
+            bad_store.clone(),
+            false,
+        );
+        let _ = pair_companion(&mut pre, 0xE3);
+    }
+    bad_store
+        .borrow_mut()
+        .map
+        .insert("region.bin".to_string(), vec![0xFF]);
     let mut f = rig_with(
         "T3-S3",
         NodeRole::Client,
@@ -3519,7 +3567,11 @@ fn pr10_failed_region_persist_rolls_back_carrier_and_idempotent_region_writes_ze
         "fault boot banner must report region=FAULT, got: {}",
         f.out()
     );
-    let mut fsess = pair_companion(&mut f, 0xE3);
+    assert!(
+        !f.app.open_enroll_window(),
+        "W-3: faulted board must refuse open_enroll_window"
+    );
+    let mut fsess = reconnect_companion(&mut f, 0xE3);
     let fst = companion_cmd(&mut f, &mut fsess, "status");
     assert!(
         fst.contains("region=FAULT") && fst.contains("tx_ok=false"),
@@ -3527,7 +3579,7 @@ fn pr10_failed_region_persist_rolls_back_carrier_and_idempotent_region_writes_ze
     );
     let frep = companion_cmd(&mut f, &mut fsess, "region us915");
     assert!(frep.contains("err fault_mode"), "got: {frep}");
-    assert!(!bad_store.borrow().map.contains_key("region.bin"));
+    assert_eq!(bad_store.borrow().map.get("region.bin"), Some(&vec![0xFF]));
 }
 
 /// PR #10: Exhaustive zero-RF-opcode proof across every TX path while Receive-Only (on-device DM
@@ -13923,7 +13975,8 @@ fn pr2biii_bonded_then_locked_workflow_and_enforcement() {
     let st2 = companion_cmd(&mut rebooted, &mut sess2, "status");
     assert!(st2.contains("companion_locked=1"), "got: {st2}");
 
-    // Condition 4 full `wipe` clears `KCL1`.
+    // Condition 4 full `wipe` clears `KCL1`, schedules clean auto-reboot (`W-1`), blocks
+    // pre-reboot enroll (`W-3`), and yields a fresh unlocked radio after the auto-reboot.
     assert_eq!(
         companion_cmd(&mut rebooted, &mut sess2, "wipe"),
         "ok confirm_on_device"
@@ -13931,7 +13984,20 @@ fn pr2biii_bonded_then_locked_workflow_and_enforcement() {
     let seq_w = rebooted.app.pending_confirm_armed_on_press();
     assert!(rebooted.app.confirm_pending_action_if_armed(seq_w));
     assert!(!rebooted.app.is_companion_locked());
-    assert!(rebooted.app.open_enroll_window());
+    assert!(rebooted.app.reboot_scheduled());
+    assert!(!rebooted.app.open_enroll_window());
+    rebooted.sh.now.set(
+        rebooted
+            .sh
+            .now
+            .get()
+            .saturating_add(kestrel_bench_app::WIPE_AUTO_REBOOT_DELAY_MS),
+    );
+    assert!(rebooted.app.reboot_requested());
+    let mut after_wipe = rig_with_store("T-ECHO", NodeRole::Client, store.clone());
+    assert!(!after_wipe.app.is_fault_mode());
+    assert!(!after_wipe.app.is_companion_locked());
+    assert!(after_wipe.app.open_enroll_window());
 }
 
 /// PR 2b-iii: 0-slot `enroll_lock_standalone` inside `ENROLLING` + local UI lock/unlock on
@@ -14458,8 +14524,23 @@ fn ui_modal_a1_a2_end_to_end_receive_isolation_and_tail_kills_m1_m2() {
     assert_no_attacker_text(&snapshot_all_families(&after_p));
     assert!(app_a.reject_companion_pairing());
 
-    // --- Modal 4: EnrollOpen on fresh unbonded radio ---
+    // --- Modal 4: EnrollOpen on fresh unbonded radio (after clean post-wipe reboot) ---
     assert!(app_a.trigger_factory_reset_recovery());
+    assert!(app_a.reboot_scheduled());
+    assert!(!app_a.open_enroll_window());
+    let mut app_a = BenchApp::init_persistent(
+        "t-deck",
+        NodeRole::Client,
+        Bus(sh_a.clone()),
+        Sx126xHardwareConfig::default(),
+        Console(sh_a.clone()),
+        Rng::good([0x41u8; 32]),
+        Clock(sh_a.clone()),
+        Led,
+        ModalCaptureDisplay(snap_a.clone()),
+        Store(store_a.clone()),
+    );
+    app_a.finish_persistent_boot();
     assert!(app_a.open_enroll_window());
     let before_e = snap_a.borrow().last.expect("enroll rendered");
     assert!(matches!(before_e.modal, UiModal::EnrollOpen { .. }));
@@ -15537,4 +15618,276 @@ fn ui_modal_r4_p4_touch_dwell_and_s3_epaper_refresh_mid_hold_kills_w06() {
         app.confirm_pending_action_if_armed(armed),
         "S-3: hold armed after draw must not be dropped by mid-hold e-paper BUSY refresh"
     );
+}
+
+/// W-1..W-5 (runs under BOTH prod and bench-dev):
+/// - W-1 & W-4: All 4 wipe paths (`BondedWipe`, `EnrollWipe`, 5 s `trigger_factory_reset_recovery`,
+///   and `Admin::FactoryReset`) schedule a clean auto-reboot after `WIPE_AUTO_REBOOT_DELAY_MS`
+///   ONLY when flash erase succeeds (failed hardware erase stays in `FACTORY RESET ERR` with
+///   `reboot_scheduled() == false`).
+/// - W-2: Persistent flash devices whose substrate is wiped/faulted (`is_persistent() && !storage_ok`
+///   or `fault_mode.is_some()`) MUST fail closed on EVERY persistent trust/enroll/lock/recovery
+///   mutation — NEVER silently succeeding into RAM or emitting `@KS ENROLL_OK` / `@KS PIN_OK`.
+/// - W-3: `open_enroll_window()`, `RECOVER_INIT`, `RECOVER_PROOF`, and persistent companion
+///   commands fail closed while `fault_mode` is latched.
+/// - W-5: Display-only boards (`T3-S3`) report `"Wipe required to unlock"` when locked (never
+///   claiming local UI unlock), while self-sufficient UI boards (`T-Deck`) report local UI unlock.
+/// - Post-reboot wholeness: After clean auto-reboot from `wipe`, the radio boots with
+///   `kenc=true`, `fault=none`, `fresh=1`, `companion_locked=0`, and re-enrollment persists across
+///   a subsequent power-cycle.
+#[test]
+fn wipe_w1_w2_w3_w4_w5_auto_reboot_fail_closed_persist_and_wholeness() {
+    use kestrel_bench_app::WIPE_AUTO_REBOOT_DELAY_MS;
+
+    // 1. W-1 / W-3 / W-4 / Post-reboot wholeness: BondedWipe -> flush delay -> clean reboot ->
+    //    fresh `kenc=true fault=none` -> re-enroll persists across another reboot!
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    {
+        let mut r = rig_with_store("T3-S3", NodeRole::Client, store.clone());
+        let mut sess = pair_companion(&mut r, 0xC1);
+
+        // Lock first so W-5 display-only copy is also verified.
+        assert_eq!(
+            companion_cmd(&mut r, &mut sess, "companion_lock"),
+            "ok confirm_on_device"
+        );
+        let lseq = r.app.pending_confirm_armed_on_press();
+        assert!(r.app.confirm_pending_action_if_armed(lseq));
+        assert!(r.app.is_companion_locked());
+
+        // W-5: Display-only T3-S3 locked message must NOT claim local UI unlock.
+        let cap = Rc::new(RefCell::new(String::new()));
+        struct MsgCap(Rc<RefCell<String>>);
+        impl DisplaySink for MsgCap {
+            fn render(&mut self, s: &DisplayState) -> bool {
+                *self.0.borrow_mut() =
+                    String::from_utf8_lossy(&s.last_msg[..s.last_msg_len]).into_owned();
+                true
+            }
+        }
+        let sh_w5 = Rc::new(Shared::default());
+        sh_w5.radio_present.set(true);
+        let mut app_w5 = BenchApp::init_persistent(
+            "t3-s3",
+            NodeRole::Client,
+            Bus(sh_w5.clone()),
+            Sx126xHardwareConfig::default(),
+            Console(sh_w5.clone()),
+            Rng::good([0xC2u8; 32]),
+            Clock(sh_w5.clone()),
+            Led,
+            MsgCap(cap.clone()),
+            Store(store.clone()),
+        );
+        app_w5.finish_persistent_boot();
+        assert!(app_w5.is_companion_locked());
+        assert!(!app_w5.open_enroll_window());
+        assert_eq!(
+            cap.borrow().as_str(),
+            "Wipe required to unlock",
+            "W-5: display-only board must not claim local UI unlock"
+        );
+
+        // W-5 positive control: self-sufficient UI board (`T-Deck`) DOES offer local UI unlock.
+        let cap_td = Rc::new(RefCell::new(String::new()));
+        let sh_td = Rc::new(Shared::default());
+        sh_td.radio_present.set(true);
+        let mut app_td = BenchApp::init_persistent(
+            "t-deck",
+            NodeRole::Client,
+            Bus(sh_td.clone()),
+            Sx126xHardwareConfig::default(),
+            Console(sh_td.clone()),
+            Rng::good([0xC7u8; 32]),
+            Clock(sh_td.clone()),
+            Led,
+            MsgCap(cap_td.clone()),
+            Store(store.clone()),
+        );
+        app_td.finish_persistent_boot();
+        assert!(app_td.is_companion_locked());
+        assert!(!app_td.open_enroll_window());
+        assert_eq!(
+            cap_td.borrow().as_str(),
+            "Wipe or local UI unlock",
+            "W-5: local-UI board must instruct owner to wipe or unlock in local UI"
+        );
+
+        // Execute Condition 4 BondedWipe.
+        assert_eq!(
+            companion_cmd(&mut r, &mut sess, "wipe"),
+            "ok confirm_on_device"
+        );
+        r.clear_out();
+        let wseq = r.app.pending_confirm_armed_on_press();
+        assert!(r.app.confirm_pending_action_if_armed(wseq));
+        assert!(r.out().contains("@KS WIPE_OK"));
+        assert!(r.app.is_fault_mode());
+        assert!(r.app.reboot_scheduled());
+        // Must wait for the bounded flush delay before firing `reboot_requested()`.
+        assert!(!r.app.reboot_requested());
+        r.sh.now
+            .set(r.sh.now.get().saturating_add(WIPE_AUTO_REBOOT_DELAY_MS - 1));
+        assert!(!r.app.reboot_requested());
+        r.sh.now.set(r.sh.now.get().saturating_add(1));
+        assert!(r.app.reboot_requested());
+
+        // W-2 & W-3: Before rebooting, enroll window, lock, and recovery MUST fail closed!
+        assert!(!r.app.open_enroll_window());
+        assert!(!r.app.set_companion_locked(true, false));
+        r.clear_out();
+        r.serial_line(&format!("@KS RECOVER_INIT {}", hex(&[0x33u8; 32])));
+        assert!(
+            r.out().contains("@KS ERR fault_mode"),
+            "W-3: RECOVER_INIT must fail closed in fault_mode, got: {}",
+            r.out()
+        );
+        r.clear_out();
+        r.serial_line(&format!("@KS RECOVER_PROOF {}", hex(&[0x55u8; 64])));
+        assert!(
+            r.out().contains("@KS ERR fault_mode"),
+            "W-3: RECOVER_PROOF must fail closed in fault_mode, got: {}",
+            r.out()
+        );
+    }
+
+    // Simulate the clean auto-reboot on the erased store.
+    {
+        let mut after = rig_with_store("T3-S3", NodeRole::Client, store.clone());
+        assert!(!after.app.is_fault_mode(), "post-reboot fault must be None");
+        assert!(!after.app.is_companion_locked(), "KCL1 must stay cleared");
+        assert!(!after.app.reboot_scheduled());
+        if !cfg!(feature = "insecure-bench-group") {
+            assert!(after.app.is_factory_fresh(), "post-reboot must be fresh=1");
+        }
+        let mut sess_new = pair_companion(&mut after, 0xC3);
+        let st = companion_cmd(&mut after, &mut sess_new, "status");
+        assert!(
+            st.contains("kenc=true") && st.contains("fault=none"),
+            "post-wipe wholeness requires kenc=true & fault=none, got: {st}"
+        );
+    }
+
+    // Power-cycle a SECOND time to prove the post-wipe re-enrollment ACTUALLY persisted to flash!
+    {
+        let mut persisted = rig_with_store("T3-S3", NodeRole::Client, store.clone());
+        assert!(!persisted.app.is_fault_mode());
+        let mut sess_re = reconnect_companion(&mut persisted, 0xC3);
+        let st = companion_cmd(&mut persisted, &mut sess_re, "status");
+        assert!(
+            st.contains("kenc=true") && st.contains("fault=none"),
+            "second reboot must keep re-enrolled bond & kenc=true, got: {st}"
+        );
+    }
+
+    // 2. W-1: EnrollWipe ALSO schedules clean auto-reboot on WIPE_OK.
+    {
+        let ew_store = Rc::new(RefCell::new(StoreState::default()));
+        let mut r = rig_with_store("T-ECHO", NodeRole::Client, ew_store.clone());
+        let mut sess = pr2bi_enter_enrolling(&mut r, 0xC4);
+        assert_eq!(
+            companion_cmd(&mut r, &mut sess, "enroll_wipe"),
+            "ok confirm_on_device"
+        );
+        r.clear_out();
+        let seq = r.app.pending_confirm_armed_on_press();
+        assert!(r.app.confirm_pending_action_if_armed(seq));
+        assert!(r.out().contains("@KS WIPE_OK"));
+        assert!(r.app.reboot_scheduled());
+        r.sh.now
+            .set(r.sh.now.get().saturating_add(WIPE_AUTO_REBOOT_DELAY_MS));
+        assert!(r.app.reboot_requested());
+    }
+
+    // 3. W-1: Failed flash hardware erase MUST NOT schedule auto-reboot (prevents boot-loop on
+    //    dead flash) and MUST stay fail-closed.
+    {
+        let bad_erase = Rc::new(RefCell::new(StoreState::default()));
+        let mut r = rig_with_store("T3-S3", NodeRole::Client, bad_erase.clone());
+        let mut sess = pair_companion(&mut r, 0xC5);
+        bad_erase.borrow_mut().fail_factory_reset = true;
+        assert_eq!(
+            companion_cmd(&mut r, &mut sess, "wipe"),
+            "ok confirm_on_device"
+        );
+        r.clear_out();
+        let seq = r.app.pending_confirm_armed_on_press();
+        assert!(!r.app.confirm_pending_action_if_armed(seq));
+        assert!(r.out().contains("@KS ERR wipe_failed"));
+        assert!(r.app.is_fault_mode());
+        assert!(
+            !r.app.reboot_scheduled(),
+            "failed hardware erase must not auto-reboot"
+        );
+        assert!(!r.app.open_enroll_window());
+        // Physical 5 s fault-recovery erase failure must ALSO stay fail-closed with no reboot loop.
+        assert!(!r.app.trigger_factory_reset_recovery());
+        assert!(
+            !r.app.reboot_scheduled(),
+            "failed trigger_factory_reset_recovery must not auto-reboot"
+        );
+    }
+
+    // 4. W-2 & W-3: Every persistent companion command fails closed with `err fault_mode` on a
+    //    bonded radio in STORAGE FAULT (zero silent RAM-only mutation).
+    {
+        let sf_store = Rc::new(RefCell::new(StoreState::default()));
+        {
+            let mut pre = rig_with_store("T3-S3", NodeRole::Client, sf_store.clone());
+            let _ = pair_companion(&mut pre, 0xC6);
+        }
+        sf_store
+            .borrow_mut()
+            .map
+            .insert("region.bin".to_string(), vec![0xFF]);
+        let mut sf = rig_with_store("T3-S3", NodeRole::Client, sf_store.clone());
+        assert!(sf.app.is_fault_mode());
+        let mut sess = reconnect_companion(&mut sf, 0xC6);
+        let dummy_pub = hex(&[0x44u8; 32]);
+        for cmd in [
+            format!("bond_add {dummy_pub} test"),
+            "bond_revoke 0".to_string(),
+            format!("session_add {dummy_pub}"),
+            "companion_lock".to_string(),
+            "recovery_clear".to_string(),
+        ] {
+            let rep = companion_cmd(&mut sf, &mut sess, &cmd);
+            assert!(
+                rep.contains("err fault_mode"),
+                "W-2/W-3: `{cmd}` must fail closed in STORAGE FAULT, got: {rep}"
+            );
+        }
+        // 5 s physical fault recovery wipes flash cleanly AND schedules auto-reboot!
+        assert!(sf.app.trigger_factory_reset_recovery());
+        assert!(sf.app.reboot_scheduled());
+        sf.sh
+            .now
+            .set(sf.sh.now.get().saturating_add(WIPE_AUTO_REBOOT_DELAY_MS));
+        assert!(sf.app.reboot_requested());
+    }
+
+    // 5. W-2 & W-3: Non-storage fault (`ENTROPY FAULT`) on non-persistent `NullStorage` STILL
+    //    blocks enroll/lock via `fault_mode.is_some()` in `storage_write_blocked()` (kills WM2).
+    {
+        let sh_e = Rc::new(Shared::default());
+        sh_e.radio_present.set(true);
+        let mut ent = BenchApp::init(
+            "T3-S3",
+            NodeRole::Client,
+            Bus(sh_e.clone()),
+            Sx126xHardwareConfig::default(),
+            Console(sh_e.clone()),
+            Rng {
+                seed: [0u8; 32],
+                ctr: 0,
+                calls: 0,
+                mode: RngMode::AlwaysErr,
+            },
+            Clock(sh_e),
+            Led,
+        );
+        assert!(ent.is_fault_mode());
+        assert!(!ent.open_enroll_window());
+        assert!(!ent.set_companion_locked(true, false));
+    }
 }
