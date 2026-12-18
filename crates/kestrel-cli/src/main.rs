@@ -71,6 +71,88 @@ fn hex_nibble(c: u8) -> Result<u8, String> {
     }
 }
 
+/// Load an existing 32-byte host companion static X25519 private key without creating a new one.
+fn load_existing_client_key(key_path: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
+    let mut bytes = match fs::read(key_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(format!(
+                "companion key not found at {}; pass --init to generate a new 0600 companion key",
+                key_path.display()
+            ));
+        }
+        Err(e) => {
+            return Err(format!("read companion key {}: {e}", key_path.display()));
+        }
+    };
+    if bytes.len() == 32 {
+        let mut key = Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(&bytes);
+        bytes.zeroize();
+        return Ok(key);
+    }
+    bytes.zeroize();
+    Err(format!(
+        "corrupt companion key file at {} (expected 32 bytes)",
+        key_path.display()
+    ))
+}
+
+/// Format this host's own companion public key in both full 64-hex (for `bond-add` / `session-add`)
+/// and exact 64-bit `XXXX-XXXX-XXXX-XXXX` modal form (`A6`, compromised-host verification).
+fn format_own_key_report(pub_key: &[u8; 32], key_path: &Path) -> String {
+    let grouped = v2b::format_key_fp_grouped(pub_key);
+    let full_hex = encode_hex(pub_key);
+    format!(
+        "Key file: {}\nCompanion pubkey (64-hex): {full_hex}\nRadio modal KEY (64-bit):  {grouped}\n",
+        key_path.display()
+    )
+}
+
+/// Offline `key-id` subcommand: print this device's own companion public key in full 64-hex and
+/// grouped `XXXX-XXXX-XXXX-XXXX` form so an owner can compare a radio's `ADD BONDED SLOT?` or
+/// `ALLOW TEMP SESS?` modal directly against the device being added.
+fn run_key_id_subcommand(
+    global_key_path: Option<PathBuf>,
+    tail: &[String],
+) -> Result<String, String> {
+    let mut init = false;
+    let mut key_path = global_key_path;
+    let mut i = 0usize;
+    while let Some(arg) = tail.get(i) {
+        match arg.as_str() {
+            "--init" => {
+                init = true;
+                i += 1;
+            }
+            "--key" => {
+                let p = tail.get(i + 1).ok_or_else(|| {
+                    "usage: kestrel-cli [--key <path>] key-id [--init]".to_string()
+                })?;
+                key_path = Some(PathBuf::from(p));
+                i += 2;
+            }
+            other => {
+                return Err(format!(
+                    "unknown argument for key-id: {other} (usage: kestrel-cli [--key <path>] key-id [--init])"
+                ));
+            }
+        }
+    }
+    let resolved = match key_path {
+        Some(p) => p,
+        None => default_key_path()?,
+    };
+    let priv_key = if init {
+        load_or_create_client_key(&resolved)?
+    } else {
+        load_existing_client_key(&resolved)?
+    };
+    let pub_key = kestrel_core::crypto::x25519_public(&priv_key)
+        .map_err(|e| format!("invalid companion X25519 key: {e:?}"))?;
+    Ok(format_own_key_report(&pub_key, &resolved))
+}
+
 /// Load or generate a persistent 32-byte host companion static X25519 private key (`KST-20`).
 fn load_or_create_client_key(key_path: &PathBuf) -> Result<Zeroizing<[u8; 32]>, String> {
     if let Ok(mut bytes) = fs::read(key_path) {
@@ -557,6 +639,7 @@ fn print_usage() {
          Usage:\n  \
            kestrel-cli web [--host 127.0.0.1] [--port 8765]\n  \
            kestrel-cli ports\n  \
+           kestrel-cli [--key <path>] key-id [--init]\n  \
            kestrel-cli --port <serial_dev> [--key <path>] [--yes] [--trust-bonded] [--expect-radio <16hex>] <enroll [--no-recovery] [--accept-existing] [--backup-out <path.ksrb>] | recover [--backup <path.ksrb>] [--no-rotate] [--backup-out <path.ksrb>] | session <status|chat|cmd <args...>> | pair | status | chat | cmd <args...> | ble-id | bond-list | bond-add <64hex> [label] | bond-revoke <slot_id> | session-add <64hex> | companion-lock | recovery-rotate [--backup-out <path.ksrb>] | recovery-clear | wipe | unpair | ble-bridge [on|off|status] | ble-bridge-allow [list|add <16hex>|del <16hex>|clear] | ble-uplink [on <16hex>|off|status] | mesh [auto|<8hex>|status] | ota-check <pub_hex_64> <board_id> <min_sec_ver> <manifest>>\n  \
            kestrel-cli recovery-verify-backup <path.ksrb>\n  \
            kestrel-cli bridge <port_a> <port_b> [duration_secs]\n  \
@@ -1408,6 +1491,11 @@ fn run() -> Result<(), String> {
             }
             "ports" => {
                 run_list_ports();
+                return Ok(());
+            }
+            "key-id" => {
+                let report = run_key_id_subcommand(key_path, tail)?;
+                print!("{report}");
                 return Ok(());
             }
             "bridge" => return run_bridge_daemon(tail),
@@ -2270,5 +2358,134 @@ mod tests {
         assert_eq!(format_radio_key_grouped(&key), "1234-5678-9ABC-DEF0");
         let alt = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x13, 0x57];
         assert_eq!(format_radio_key_grouped(&alt), "AABB-CCDD-EEFF-1357");
+    }
+
+    /// Follow-up A6 (compromised-host defence): `key-id` must fail closed when no key exists
+    /// (never silently creating a key at a typo path), create a 0600 key only with `--init`,
+    /// print both full 64-hex pubkey and exact 64-bit `XXXX-XXXX-XXXX-XXXX` modal fingerprint
+    /// matching `ADD BONDED SLOT?`, and never leak private-key bytes.
+    #[test]
+    fn key_id_fails_closed_when_missing_and_init_creates_0600_key_without_secret_leak(
+    ) -> Result<(), String> {
+        let mut dir = env::temp_dir();
+        dir.push(format!(
+            "kestrel_cli_key_id_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let key_path = dir.join("companion_key.bin");
+
+        // 1. Missing key without `--init` must fail closed and NOT create the file.
+        let err = match run_key_id_subcommand(Some(key_path.clone()), &[]) {
+            Err(e) => e,
+            Ok(out) => return Err(format!("missing key without --init succeeded: {out}")),
+        };
+        assert!(err.contains("companion key not found"), "got: {err}");
+        assert!(err.contains("--init"), "got: {err}");
+        assert!(!key_path.exists());
+
+        // 2. With `--init`, creates 32-byte key (0600 on Unix) and prints matching pubkey + KEY.
+        let out_init = run_key_id_subcommand(
+            None,
+            &[
+                "--key".into(),
+                key_path.display().to_string(),
+                "--init".into(),
+            ],
+        )?;
+        assert!(key_path.exists());
+        let raw_priv = fs::read(&key_path).map_err(|e| format!("read created key: {e}"))?;
+        assert_eq!(raw_priv.len(), 32);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = fs::metadata(&key_path).map_err(|e| format!("meta: {e}"))?;
+            let mode = meta.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "companion key must be 0600");
+        }
+        let mut priv_arr = [0u8; 32];
+        priv_arr.copy_from_slice(&raw_priv);
+        let priv_hex = encode_hex(&priv_arr);
+        let pub_arr = kestrel_core::crypto::x25519_public(&priv_arr)
+            .map_err(|e| format!("x25519_public: {e:?}"))?;
+        let expected_hex = encode_hex(&pub_arr);
+        let expected_grouped = v2b::format_key_fp_grouped(&pub_arr);
+
+        assert!(out_init.contains(&expected_hex));
+        assert!(out_init.contains(&expected_grouped));
+        assert!(
+            !out_init.to_ascii_lowercase().contains(&priv_hex),
+            "private key scalar must NEVER appear in key-id output"
+        );
+
+        // 3. Re-running without `--init` reads the same key and prints the exact same output.
+        let out_read = run_key_id_subcommand(Some(key_path), &[])?;
+        assert_eq!(out_read, out_init);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Follow-up A6: `key-id` output matches the exact grouped 64-bit key shown in `ADD BONDED SLOT?`
+    /// (`bond-add`) and rejects corrupt key files or unknown flags fail-closed.
+    #[test]
+    fn key_id_matches_bond_add_modal_key_and_rejects_corrupt_or_bad_args() -> Result<(), String> {
+        let mut dir = env::temp_dir();
+        dir.push(format!(
+            "kestrel_cli_key_id_kat_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
+        let key_path = dir.join("known_key.bin");
+        let priv_bytes = [
+            0x42, 0x19, 0x7A, 0x3C, 0x91, 0x05, 0xE8, 0x2F, 0x64, 0xD1, 0x8B, 0x47, 0x55, 0xC3,
+            0x10, 0x9E, 0x77, 0xA2, 0x38, 0x6B, 0xF0, 0x14, 0x83, 0x5D, 0x29, 0xCE, 0x41, 0xB6,
+            0x08, 0x93, 0xDA, 0x51,
+        ];
+        fs::write(&key_path, priv_bytes).map_err(|e| format!("write key: {e}"))?;
+
+        let expected_pub = kestrel_core::crypto::x25519_public(&priv_bytes)
+            .map_err(|e| format!("x25519_public: {e:?}"))?;
+        let expected_grouped = v2b::format_key_fp_grouped(&expected_pub);
+        let expected_banner = v2b::format_confirm_prompt(
+            kestrel_core::companion::ConfirmModalKind::BondAdd,
+            0,
+            Some(&expected_grouped),
+        );
+
+        let report = run_key_id_subcommand(Some(key_path.clone()), &[])?;
+        // Verify full 64-bit (19-char XXXX-XXXX-XXXX-XXXX) parity with `ADD BONDED SLOT?`.
+        let key_line = report
+            .lines()
+            .find(|l| l.starts_with("Radio modal KEY (64-bit):"))
+            .ok_or_else(|| "missing Radio modal KEY line".to_string())?;
+        let (_, rhs) = key_line
+            .split_once(':')
+            .ok_or_else(|| "missing colon".to_string())?;
+        let printed_key = rhs.trim();
+        assert_eq!(printed_key.len(), 19);
+        assert_eq!(printed_key, expected_grouped);
+        assert!(expected_banner.ends_with(printed_key));
+
+        // Corrupt 31-byte key file must fail closed.
+        let bad_path = dir.join("corrupt.bin");
+        fs::write(&bad_path, [0xAAu8; 31]).map_err(|e| format!("write corrupt: {e}"))?;
+        let bad_err = match run_key_id_subcommand(Some(bad_path), &[]) {
+            Err(e) => e,
+            Ok(out) => return Err(format!("corrupt 31-byte key succeeded: {out}")),
+        };
+        assert!(bad_err.contains("corrupt companion key"), "got: {bad_err}");
+
+        // Unknown flags and missing `--key` value must fail closed.
+        assert!(run_key_id_subcommand(Some(key_path.clone()), &["--bogus".into()]).is_err());
+        assert!(run_key_id_subcommand(Some(key_path), &["--key".into()]).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }
