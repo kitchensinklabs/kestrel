@@ -1314,6 +1314,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         let mut tb_down_since: Option<Instant> = None;
         let mut tb_pair_arm_sas: Option<u32> = None;
         let mut tb_confirm_arm_seq: Option<u32> = None;
+        let mut tb_pressed_under_modal = false;
         let mut last_tb_press = Instant::now();
         let mut tb_nav_prev = kestrel_bench_app::tdeck_input::TDeckRollPins {
             left: tb_left.is_low(),
@@ -1550,15 +1551,18 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         tb_down_since = Some(Instant::now());
                         tb_pair_arm_sas = app.pairing_sas_armed_on_press();
                         tb_confirm_arm_seq = app.pending_confirm_armed_on_press();
+                        tb_pressed_under_modal = app.active_ui_modal().is_modal();
                     }
                 } else if let Some(t0) = tb_down_since.take() {
                     let held = t0.elapsed().as_millis();
                     let armed_sas = tb_pair_arm_sas.take();
                     let armed_confirm = tb_confirm_arm_seq.take();
+                    let pressed_under_modal = core::mem::take(&mut tb_pressed_under_modal);
                     app.clear_pairing_hold_arm();
                     let click_ctx = kestrel_bench_app::tdeck_input::TDeckClickContext {
                         ui_page: app.ui_page(),
                         modal_active: app.active_ui_modal().is_modal(),
+                        pressed_under_modal,
                         fault_mode: app.is_fault_mode(),
                         pending_pairing: app.has_pending_companion_pairing(),
                         pending_confirm: app.has_pending_confirm(),
