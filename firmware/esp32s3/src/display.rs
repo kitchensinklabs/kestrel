@@ -830,121 +830,13 @@ pub mod tft {
         time::Rate,
         Blocking,
     };
-    use kestrel_bench_app::{ui_modal, DisplaySink, SplashOutcome, UiTheme};
+    use kestrel_bench_app::{tdeck_input, ui_modal, DisplaySink, SplashOutcome, UiTheme};
     use kestrel_core::gateway::net_family;
 
-    const WIDTH: u16 = 320;
-    const HEIGHT: u16 = 240;
+    const WIDTH: u16 = tdeck_input::TDECK_WIDTH;
+    const HEIGHT: u16 = tdeck_input::TDECK_HEIGHT;
 
-    /// Direct-tap touch actions for LilyGO T-Deck's 320×240 GT911 capacitive screen.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum TouchAction {
-        /// Jump directly to a specific UI tab (`0=DASH, 1=CHAT, 2=PEERS, 3=GW, 4=RF`).
-        SelectPage(u8),
-        /// Tap top-right BLE pill to inspect piconet/bridge pages.
-        BlePill,
-        /// Tap top status card on DASH to broadcast an immediate signed beacon.
-        TriggerBeacon,
-        /// Tap filter strip on CHAT to cycle (`ALL -> KS -> EXT -> BLE -> ALL`).
-        CycleChatFilter,
-        /// Tap a peer row (`0..4`) on PEERS to select/deselect it as DM target.
-        SelectPeer(usize),
-        /// Tap summary header on PEERS (pair if unpaired DM target, else return to GRP).
-        PeerSummaryTap,
-        /// Tap bridge card on GW to toggle the RFC-0006 selective bridge master switch.
-        ToggleBridgeMaster,
-        /// Tap theme/Geo-TZ card on RF to switch Dark/Light theme.
-        ToggleTheme,
-        /// Deliberate 2 s touch hold on companion port lock badge on RF (`E2`, Call B, `S-1`).
-        ToggleCompanionLock,
-        /// Tap left side of bottom compose bar to cycle target (`GRP <-> peers`).
-        CycleTarget,
-        /// Tap right `SEND` zone of bottom compose bar to transmit / pair / beacon.
-        SendOrAction,
-    }
-
-    /// Map a landscape panel coordinate `(x, y)` in `0..320 × 0..240` to a T-Deck UI action.
-    pub fn hit_test_touch(x: u16, y: u16, ui_page: u8) -> Option<TouchAction> {
-        // Top Header BLE pill (`x = 256..320, y = 0..24`)
-        if y <= 24 {
-            if x >= 256 {
-                return Some(TouchAction::BlePill);
-            }
-            return None;
-        }
-
-        // 5-Tab Navigation Strip (`y = 25..42`)
-        if (25..=42).contains(&y) {
-            let tab = match x {
-                0..=66 => 0,
-                67..=128 => 1,
-                129..=190 => 2,
-                191..=252 => 3,
-                _ => 4,
-            };
-            return Some(TouchAction::SelectPage(tab));
-        }
-
-        // Bottom Compose Bar (`y = 208..239`)
-        if y >= 208 {
-            return if x >= 248 {
-                Some(TouchAction::SendOrAction)
-            } else {
-                Some(TouchAction::CycleTarget)
-            };
-        }
-
-        // Page-specific direct-tap zones (`y = 43..207`)
-        match ui_page {
-            0 => {
-                if (43..=102).contains(&y) {
-                    Some(TouchAction::TriggerBeacon)
-                } else if (155..=207).contains(&y) {
-                    Some(TouchAction::SelectPage(1))
-                } else {
-                    None
-                }
-            }
-            1 => {
-                if (43..=62).contains(&y) {
-                    Some(TouchAction::CycleChatFilter)
-                } else {
-                    None
-                }
-            }
-            2 => {
-                if (43..=70).contains(&y) {
-                    Some(TouchAction::PeerSummaryTap)
-                } else if (71..=202).contains(&y) {
-                    let idx = usize::from((y - 71) / 32);
-                    if idx < 4 {
-                        Some(TouchAction::SelectPeer(idx))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-            3 => {
-                if (43..=84).contains(&y) {
-                    Some(TouchAction::ToggleBridgeMaster)
-                } else {
-                    None
-                }
-            }
-            4 => {
-                if (172..=207).contains(&y) && x >= 164 {
-                    Some(TouchAction::ToggleCompanionLock)
-                } else if (125..=207).contains(&y) {
-                    Some(TouchAction::ToggleTheme)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
+    pub use kestrel_bench_app::tdeck_input::TDeckTouchAction as TouchAction;
 
     const fn rgb565(r: u8, g: u8, b: u8) -> u16 {
         (((r as u16) & 0xF8) << 8) | (((g as u16) & 0xFC) << 3) | ((b as u16) >> 3)
@@ -1799,12 +1691,14 @@ pub mod tft {
                 );
                 draw_text_1x(c, 14, 92, r3.as_str(), 48, p.text, p.card);
 
+                // Non-interactive GeoTZ/POS telemetry card (`y = 124..165`), visually separated
+                // from the two explicit bordered action tiles below (`y = 168..205`).
                 draw_card(
                     c,
                     6,
-                    125,
+                    124,
                     WIDTH - 12,
-                    82,
+                    41,
                     p.violet,
                     p.card,
                     p.border,
@@ -1825,7 +1719,7 @@ pub mod tft {
                 } else {
                     let _ = write!(g1, "GEOTZ UTC{}", off_s);
                 }
-                draw_text_2x(c, 14, 132, g1.as_str(), 24, p.violet, p.card);
+                draw_text_2x(c, 14, 128, g1.as_str(), 24, p.violet, p.card);
                 let mut g2 = LineBuf::<48>::new();
                 if s.geotz.has_coords {
                     let _ = write!(
@@ -1844,34 +1738,78 @@ pub mod tft {
                         if s.persisted { "OK" } else { "RAM" }
                     );
                 }
-                draw_text_1x(c, 14, 158, g2.as_str(), 48, p.text, p.card);
-                let is_locked = s.companion_badge == "LOCKED";
-                let mut g3 = LineBuf::<24>::new();
-                let _ = write!(g3, "THEME:[{}] (UP/DN)", s.theme.label());
-                draw_text_1x(c, 14, 174, g3.as_str(), 24, p.cyan, p.card);
+                draw_text_1x(c, 14, 151, g2.as_str(), 48, p.text, p.card);
+
+                // Separate bordered THEME tap tile (`TDECK_RF_THEME_BOX`) + 12 px dead gutter +
+                // separate bordered PORT 2 s hold tile (`TDECK_RF_PORT_BOX`).
+                let theme_box = tdeck_input::TDECK_RF_THEME_BOX;
+                let port_box = tdeck_input::TDECK_RF_PORT_BOX;
+                draw_card(
+                    c,
+                    theme_box.x0,
+                    theme_box.y0,
+                    theme_box.width(),
+                    theme_box.height(),
+                    p.cyan,
+                    p.card,
+                    p.border,
+                    full_chrome,
+                );
+                let mut g3 = LineBuf::<22>::new();
+                let _ = write!(g3, "THEME:[{:<5}] TAP", s.theme.label());
                 draw_text_1x(
                     c,
-                    170,
-                    174,
+                    theme_box.x0 + 8,
+                    theme_box.y0 + 7,
+                    g3.as_str(),
+                    21,
+                    p.cyan,
+                    p.card,
+                );
+                let cfp = core::str::from_utf8(&s.companion_fp_hex).unwrap_or("?");
+                let mut g4 = LineBuf::<22>::new();
+                let _ = write!(g4, "KEY:{}", cfp);
+                draw_text_1x(
+                    c,
+                    theme_box.x0 + 8,
+                    theme_box.y0 + 23,
+                    g4.as_str(),
+                    21,
+                    p.muted,
+                    p.card,
+                );
+
+                let is_locked = s.companion_badge == "LOCKED";
+                draw_card(
+                    c,
+                    port_box.x0,
+                    port_box.y0,
+                    port_box.width(),
+                    port_box.height(),
+                    if is_locked { p.red } else { p.green },
+                    p.card,
+                    p.border,
+                    full_chrome,
+                );
+                draw_text_1x(
+                    c,
+                    port_box.x0 + 8,
+                    port_box.y0 + 7,
                     if is_locked {
-                        "PORT:LOCKED [HOLD2S]"
+                        tdeck_input::TDECK_PORT_LABEL_LOCKED
                     } else {
-                        "PORT:OPEN   [HOLD2S]"
+                        tdeck_input::TDECK_PORT_LABEL_OPEN
                     },
                     22,
                     if is_locked { p.red } else { p.green },
                     p.card,
                 );
-                let cfp = core::str::from_utf8(&s.companion_fp_hex).unwrap_or("?");
-                let mut g4 = LineBuf::<24>::new();
-                let _ = write!(g4, "KEY:{}", cfp);
-                draw_text_1x(c, 14, 190, g4.as_str(), 24, p.muted, p.card);
                 draw_text_1x(
                     c,
-                    170,
-                    190,
+                    port_box.x0 + 8,
+                    port_box.y0 + 23,
                     if is_locked {
-                        "LOCAL UI UNLOCK OK"
+                        "LOCAL UI UNLOCK OK  "
                     } else {
                         "LOCK TO BLOCK ENROLL"
                     },
