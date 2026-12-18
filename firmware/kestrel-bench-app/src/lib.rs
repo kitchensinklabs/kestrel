@@ -11,6 +11,7 @@
 pub mod companion_srv;
 pub mod splash;
 pub mod storage;
+pub mod tdeck_input;
 pub mod ui_modal;
 
 /// nRF52840 USB-CDC TX ring capacity (`8 KiB`, `M1` SRAM trim; sized to hold the largest
