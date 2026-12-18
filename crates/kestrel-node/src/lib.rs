@@ -25,13 +25,13 @@ use kestrel_core::replay::{ReplayVerdict, ReplayWindow};
 use kestrel_core::routing::{
     compute_ack_hop_budget, csma_rebroadcast_window, lora_airtime_ms, should_emit_error_or_ack,
     DutyCycleTracker, HandshakeRateLimiter, Ka25Decision, Ka25Gate, NeighborOutcome, NeighborRole,
-    NeighborTable, NextHopTable, NodeRole, OpaqueRelayLimiter, RelaySeenRing, ReliableDmQueue,
-    ReliableRetryTx, SlotWindow, WatermarkStore, KA25_WINDOW_MS, MAX_LOCAL_PENDING_DM,
-    MAX_NEIGHBORS, MAX_WATERMARK_TOMBSTONES, NEIGHBOR_FRESH_MS, NEIGHBOR_ROUTE_TTL_MS,
-    ROUTE_TTL_MS,
+    NeighborTable, NextHopTable, NodeRole, OpaqueRelayLimiter, RelayGrant, RelaySeenRing,
+    ReliableDmQueue, ReliableRetryTx, SlotWindow, WatermarkStore, KA25_WINDOW_MS,
+    MAX_LOCAL_PENDING_DM, MAX_NEIGHBORS, MAX_WATERMARK_TOMBSTONES, NEIGHBOR_FRESH_MS,
+    NEIGHBOR_ROUTE_TTL_MS, ROUTE_TTL_MS,
 };
 use kestrel_core::wire::{
-    node_handle, FrameHeader, FrameType, WireError, HEADER_LEN, LORA_MAX_FRAME_LEN,
+    node_handle, FrameHeader, FrameType, WireError, HEADER_LEN, LORA_MAX_FRAME_LEN, LORA_MAX_HOPS,
     TRANSIT_FALLBACK_FLOOD,
 };
 use kestrel_hal::{SecureStorage, StorageError};
@@ -243,6 +243,14 @@ pub struct RxReport {
     /// Neighbor-table admission/refresh outcome for hop-0 frames (`Draft 3.1 A4`), kept separate
     /// from `RxEvent` so beacon relay, bridge, BLE-first, and KA-54 paths remain unchanged.
     pub neighbor_outcome: NeighborOutcome,
+    /// `RelaySeenRing` allowance granted when admitting `relay_out` (`N2-1`), so callers can
+    /// call [`KestrelNode::rollback_relay_grant`] if the queued relay is cancelled or dropped
+    /// before transmitting.
+    pub relay_grant: RelayGrant,
+    /// True iff `relay_len > 0` and the inbound frame was explicitly directed to our handle
+    /// (`inbound hdr.next_hop == our_handle` without `TRANSIT_FALLBACK_FLOOD`, `N2-2`), meaning
+    /// we are the sole designated carrier and must not cancel this relay on overheard copies.
+    pub relay_directed_to_us: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -339,10 +347,22 @@ impl Default for LoRaAirtimeParams {
     }
 }
 
-/// Minimum cooldown (ms) between duplicate re-ACK emissions for the same DM (`KA-06`).
+/// Minimum cooldown (ms) between duplicate re-ACK emissions for a direct 0-hop DM (`KA-06`).
 const REACK_COOLDOWN_MS: u64 = 1_500;
+/// Additional per-hop re-ACK cooldown (ms) for multi-hop DMs (`N2-4`) so an attacker near the
+/// receiver cannot burn both `MAX_REACKS` allowances in `~3.1 s` before honest multi-hop retries.
+const REACK_PER_HOP_COOLDOWN_MS: u64 = 2_000;
 /// Maximum number of additional re-ACKs emitted for a single already-delivered DM (`KA-06`).
 const MAX_REACKS: u8 = 2;
+
+const fn reack_cooldown_for_hops(hops_obs: u8) -> u64 {
+    let clamped = if hops_obs > LORA_MAX_HOPS {
+        LORA_MAX_HOPS
+    } else {
+        hops_obs
+    };
+    REACK_COOLDOWN_MS.saturating_add((clamped as u64).saturating_mul(REACK_PER_HOP_COOLDOWN_MS))
+}
 
 #[derive(Clone, Copy)]
 struct RecentAckEntry {
@@ -353,6 +373,7 @@ struct RecentAckEntry {
     digest: [u8; 12],
     last_ack_ms: u64,
     reack_count: u8,
+    hops_obs: u8,
 }
 
 impl RecentAckEntry {
@@ -365,6 +386,7 @@ impl RecentAckEntry {
             digest: [0u8; 12],
             last_ack_ms: 0,
             reack_count: 0,
+            hops_obs: 0,
         }
     }
 }
@@ -400,6 +422,19 @@ struct SessionSlot {
     decrypt_failures: u8,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelayAuthClass {
+    /// Unauthenticated transit frame (opaque DM/ACK/handshake/foreign group): subject to
+    /// `opaque_limiter` with known-vs-unknown global split (`N2-3b`, narrowed not closed).
+    Opaque,
+    /// Locally decrypted insider group frame (`GroupDelivered`): dedicated `group_relay_limiter`
+    /// isolated from both unauthenticated opaque floods and self-certifying beacons (`N2-3a`).
+    Group,
+    /// Locally signature-verified beacon (`BeaconAccepted`): dedicated `beacon_relay_limiter`
+    /// (`1/60s` per source, `20/60s` global) isolated from both opaque and group traffic (`N2-3a`).
+    Beacon,
+}
+
 /// Unified zero-heap Kestrel mesh node state machine.
 #[allow(clippy::struct_excessive_bools)]
 pub struct KestrelNode<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize> {
@@ -428,6 +463,8 @@ pub struct KestrelNode<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const 
     recently_acked: [RecentAckEntry; MAX_PEERS],
     recent_ack_cursor: usize,
     opaque_limiter: OpaqueRelayLimiter<MAX_PEERS>,
+    group_relay_limiter: OpaqueRelayLimiter<16>,
+    beacon_relay_limiter: OpaqueRelayLimiter<24>,
     hs_limiter: HandshakeRateLimiter<MAX_PEERS>,
     outbound: [OutboundEcho; 32],
     outbound_cursor: usize,
@@ -565,6 +602,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             recently_acked: const { [RecentAckEntry::empty(); MAX_PEERS] },
             recent_ack_cursor: 0,
             opaque_limiter: const { OpaqueRelayLimiter::rfc_default() },
+            group_relay_limiter: const { OpaqueRelayLimiter::rfc_default() },
+            beacon_relay_limiter: const { OpaqueRelayLimiter::new(60_000, 1, 20) },
             hs_limiter: const { HandshakeRateLimiter::rfc_default() },
             outbound: const { [OutboundEcho::empty(); 32] },
             outbound_cursor: 0,
@@ -3297,54 +3336,94 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         Ok(n)
     }
 
+    /// Roll back a queued `RelaySeenRing` grant (`Fallback`, `Retry`, or `HopUpgrade`) when the
+    /// caller cancels or drops a queued relay before transmitting it on air (`N2-1`).
+    pub fn rollback_relay_grant(&mut self, frame: &[u8], grant: RelayGrant) -> bool {
+        self.relay_ring.rollback_grant(frame, grant)
+    }
+
     fn maybe_build_relay(
         &mut self,
         hdr: &FrameHeader,
         raw: &[u8],
         snr_db: f32,
         now_ms: u64,
+        auth_class: RelayAuthClass,
         relay_out: &mut [u8],
-    ) -> (usize, Option<SlotWindow>) {
+    ) -> (usize, Option<SlotWindow>, RelayGrant, bool) {
         if !self.lora_tx_enabled
             || self.role == NodeRole::Leaf
             || hdr.hop_limit == 0
             || hdr.src_id == *self.identity.node_id()
             || hdr.frame_type == FrameType::LinkControl
         {
-            return (0, None);
+            return (0, None, RelayGrant::None, false);
         }
         // Directed next-hop filter (RFC-0004 §2.2 #3): if directed to another 16-bit handle
         // without TRANSIT_FALLBACK_FLOOD, do not immediately flood.
         let our_handle = node_handle(self.identity.node_id());
-        if hdr.next_hop != 0
-            && hdr.next_hop != our_handle
-            && (hdr.transit_flags & TRANSIT_FALLBACK_FLOOD) == 0
-        {
-            return (0, None);
+        let is_fallback = (hdr.transit_flags & TRANSIT_FALLBACK_FLOOD) != 0;
+        if hdr.next_hop != 0 && hdr.next_hop != our_handle && !is_fallback {
+            return (0, None, RelayGrant::None, false);
         }
+        let directed_to_us = hdr.next_hop == our_handle && !is_fallback;
         // Security (KST-17, KA-37): check read-only dedup suppression first (so duplicate copies
-        // cannot drain a legitimate peer's limiter tokens), then enforce opaque relay rate limits
-        // BEFORE inserting any new digest into `relay_ring`.
+        // cannot drain a legitimate peer's limiter tokens), then enforce class-isolated relay rate
+        // limits BEFORE inserting any new digest into `relay_ring`.
         if self.relay_ring.would_suppress(raw, now_ms) {
-            return (0, None);
+            return (0, None, RelayGrant::None, false);
         }
-        // RFC-0004 §2.2 #4: per-source and global opaque relay limiters inside relay admission.
-        if !self.opaque_limiter.allow(hdr.src_id, now_ms) {
+        // RFC-0004 §2.2 #4 + N2-3:
+        // - N2-3a (closed): route locally authenticated `GroupDelivered` and `BeaconAccepted`
+        //   relays through dedicated, mutually isolated limiters (`group_relay_limiter` at
+        //   4/src & 20/global per 10 s; `beacon_relay_limiter` at 1/src & 20/global per 60 s) so
+        //   neither opaque garbage nor self-certifying beacon minters can starve insider groups
+        //   or amplify beacons without bound.
+        // - N2-3b (narrowed, not closed): partition `opaque_limiter`'s global budget into known
+        //   (any keystore-known peer including multi-hop beacon-observed peers, active DM session,
+        //   authorized group member, or live established neighbor) vs unknown sources so random-ID
+        //   opaque floods cannot starve honest direct or multi-hop transit at a bridge. Spoofing
+        //   public `src_id`s of known peers (or minting fresh keys through KA-25) can still
+        //   consume the known reserve for opaque transit without hop-layer auth.
+        let allowed = match auth_class {
+            RelayAuthClass::Group => self.group_relay_limiter.allow(hdr.src_id, now_ms),
+            RelayAuthClass::Beacon => self.beacon_relay_limiter.allow(hdr.src_id, now_ms),
+            RelayAuthClass::Opaque => {
+                let is_known_source = self.keystore.get(&hdr.src_id).is_some()
+                    || self
+                        .sessions
+                        .iter()
+                        .flatten()
+                        .any(|s| s.peer_id == hdr.src_id)
+                    || self
+                        .groups
+                        .iter()
+                        .flatten()
+                        .any(|g| g.is_member_allowed(hdr.src_id))
+                    || self.neighbors.is_live_established(&hdr.src_id, now_ms);
+                self.opaque_limiter
+                    .allow_classified(hdr.src_id, is_known_source, now_ms)
+            }
+        };
+        if !allowed {
             self.security_counters.rate_limit_drops =
                 self.security_counters.rate_limit_drops.saturating_add(1);
-            return (0, None);
+            return (0, None, RelayGrant::None, false);
         }
-        if !self.relay_ring.evaluate_relay(raw, now_ms) {
-            return (0, None);
+        let grant = self.relay_ring.evaluate_relay_with_grant(raw, now_ms);
+        if grant == RelayGrant::None {
+            return (0, None, RelayGrant::None, false);
         }
         let airtime = self.estimate_airtime_ms(raw.len());
         if !self.duty_cycle.can_transmit(airtime, false) {
+            let _ = self.relay_ring.rollback_grant(raw, grant);
             self.security_counters.duty_cycle_refusals =
                 self.security_counters.duty_cycle_refusals.saturating_add(1);
-            return (0, None);
+            return (0, None, RelayGrant::None, false);
         }
         let Some(dst) = relay_out.get_mut(..raw.len()) else {
-            return (0, None);
+            let _ = self.relay_ring.rollback_grant(raw, grant);
+            return (0, None, RelayGrant::None, false);
         };
         dst.copy_from_slice(raw);
         // Mutate ONLY the mutable prefix: hop_limit - 1, multi-hop next_hop rewrite (KA-05),
@@ -3352,7 +3431,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         if let Some(h) = dst.first_mut() {
             *h = hdr.hop_limit.saturating_sub(1);
         }
-        if (hdr.transit_flags & TRANSIT_FALLBACK_FLOOD) != 0 {
+        if is_fallback {
             if let Some(nh) = dst.get_mut(2..4) {
                 nh.copy_from_slice(&0u16.to_le_bytes());
             }
@@ -3384,7 +3463,12 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         if !self.defer_tx_accounting {
             self.duty_cycle.record_tx(airtime);
         }
-        (raw.len(), csma_rebroadcast_window(self.role, snr_db))
+        (
+            raw.len(),
+            csma_rebroadcast_window(self.role, snr_db),
+            grant,
+            directed_to_us,
+        )
     }
 
     /// Process one inbound RF/bridge frame deterministically (zero heap, zero hidden I/O).
@@ -3439,6 +3523,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 group_key_sync_needed: None,
                 ack_cleared_count: 0,
                 neighbor_outcome: NeighborOutcome::None,
+                relay_grant: RelayGrant::None,
+                relay_directed_to_us: false,
             };
         };
 
@@ -3452,6 +3538,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                 group_key_sync_needed: None,
                 ack_cleared_count: 0,
                 neighbor_outcome: NeighborOutcome::None,
+                relay_grant: RelayGrant::None,
+                relay_directed_to_us: false,
             };
         }
 
@@ -3838,7 +3926,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                     && e.seq == hdr.seq
                                     && e.digest == dup_digest
                                     && e.reack_count < MAX_REACKS
-                                    && now_ms.saturating_sub(e.last_ack_ms) >= REACK_COOLDOWN_MS
+                                    && now_ms.saturating_sub(e.last_ack_ms)
+                                        >= reack_cooldown_for_hops(e.hops_obs)
                             });
                             let sess_idx = self
                                 .sessions
@@ -3912,9 +4001,11 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                         // peer's dedicated per-slot `pending` responder session exists, try
                         // promoting it ONLY on valid AEAD decrypt!
                         let mut promoted = false;
+                        let mut prior_last_rx_hops: Option<u8> = None;
                         let dec_res = if let Some(st) =
                             self.sessions.get_mut(idx).and_then(Option::as_mut)
                         {
+                            prior_last_rx_hops = st.last_rx_hops;
                             match st.active.decrypt_dm_at_with_mtu(
                                 raw,
                                 now_ms,
@@ -3996,7 +4087,16 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                 if should_emit_error_or_ack(&hdr, self.identity.node_id()) {
                                     // Record recently-delivered want_ack DM for throttled re-ACK (KA-06)
                                     // even if the first ACK fails duty budget or is lost in flight.
+                                    // N2-4 (narrowed): scale re-ACK cooldown by
+                                    // `max(hops_obs, prior_last_rx_hops)` so replays cannot shrink the
+                                    // cooldown and a racing `hop_limit = hop_start` attacker must win
+                                    // consecutive DM races (first-delivery race residual remains
+                                    // without hop-layer authentication).
                                     if let Some(dm_digest) = RelaySeenRing::<1>::frame_digest(raw) {
+                                        let hops_obs = hdr
+                                            .hop_start
+                                            .saturating_sub(hdr.hop_limit)
+                                            .max(prior_last_rx_hops.unwrap_or(0));
                                         let slot_idx = self.recent_ack_cursor % MAX_PEERS.max(1);
                                         if let Some(slot) = self.recently_acked.get_mut(slot_idx) {
                                             *slot = RecentAckEntry {
@@ -4007,6 +4107,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
                                                 digest: dm_digest,
                                                 last_ack_ms: now_ms,
                                                 reack_count: 0,
+                                                hops_obs,
                                             };
                                             self.recent_ack_cursor =
                                                 self.recent_ack_cursor.wrapping_add(1);
@@ -4799,15 +4900,20 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
         }
         // KA-32: Oversized BLE frames (> 255 B) and non-RF transports do not trigger LoRa RF relay
         // or charge the LoRa regional duty-cycle budget.
-        let (relay_len, relay_window) = if addressed_to_us
+        let auth_class = match event {
+            RxEvent::GroupDelivered { .. } => RelayAuthClass::Group,
+            RxEvent::BeaconAccepted { .. } => RelayAuthClass::Beacon,
+            _ => RelayAuthClass::Opaque,
+        };
+        let (relay_len, relay_window, relay_grant, relay_directed_to_us) = if addressed_to_us
             || (!allow_forward && !ble_first_lora_relay)
             || suppress_new_beacon_relay
             || !consumes_rf_duty_cycle
             || raw.len() > LORA_MAX_FRAME_LEN
         {
-            (0, None)
+            (0, None, RelayGrant::None, false)
         } else {
-            self.maybe_build_relay(&hdr, raw, snr_db, now_ms, relay_out)
+            self.maybe_build_relay(&hdr, raw, snr_db, now_ms, auth_class, relay_out)
         };
         let bridge_uplink_allowed = self.bridge_uplink_enabled && hdr.ok_to_bridge && allow_forward;
 
@@ -4822,6 +4928,8 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             group_key_sync_needed,
             ack_cleared_count,
             neighbor_outcome,
+            relay_grant,
+            relay_directed_to_us,
         }
     }
 }

@@ -2807,3 +2807,449 @@ fn epd_m3_shared_pixel_hash_skip_truth_table_and_cooldown_floor() {
         "exactly 1 of 64 input combinations may skip a dashboard e-paper flush"
     );
 }
+
+/// N2-1 & N2-2 BenchApp-level verification:
+/// 1. N2-2: A relay admitted because inbound `hdr.next_hop == our_handle` queues as
+///    `"RELAY_DIRECTED"` and is NOT cancelled by an overheard flood copy before TX.
+/// 2. N2-1: Replaying a reliable DM at `t >= hop-scaled cooldown` followed immediately by a forged
+///    cancel rolls back `retry_relays` / `fallback_relayed` in `RelaySeenRing`, so honest Attempt 2
+///    and Attempt 3 `TRANSIT_FALLBACK_FLOOD` both still queue and transmit on air.
+#[test]
+fn n2_1_n2_2_bench_app_directed_non_cancellable_and_cancel_rollback() {
+    use kestrel_core::wire::{node_handle, FrameHeader, FrameType, TRANSIT_FALLBACK_FLOOD};
+
+    let (mut app, sh) = boot(Some(1));
+    sh.now.set(100_000);
+    let _ = take_tx(&sh);
+
+    let our_h = node_handle(&app.node_id());
+    let mk_dm = |hop_limit: u8, next_hop: u16, relay_id: u16, transit_flags: u8, seq: u32| {
+        let hdr = FrameHeader {
+            hop_limit,
+            transit_flags,
+            next_hop,
+            relay_id,
+            frame_type: FrameType::DmData,
+            hop_start: 3,
+            want_ack: true,
+            ok_to_bridge: false,
+            is_broadcast: false,
+            qos_class: 1,
+            src_id: [0x41u8; 8],
+            dst_tag: [0x99u8; 4],
+            epoch: 1,
+            seq,
+        };
+        let mut buf = [0u8; 48];
+        hdr.encode(&mut buf).unwrap();
+        buf[HEADER_LEN..48].fill(seq as u8);
+        buf
+    };
+
+    let count_dm_tx = |txs: Vec<Vec<u8>>| {
+        txs.into_iter()
+            .filter(|f| {
+                FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                    .is_ok_and(|h| h.frame_type == FrameType::DmData)
+            })
+            .count()
+    };
+
+    // 1. N2-2: Frame explicitly directed to `our_h` queues as `"RELAY_DIRECTED"` and survives
+    //    an overheard flood copy from another relay.
+    let dir_frame = mk_dm(3, our_h, 0x1234, 0, 1);
+    rf_rx(&mut app, &sh, &dir_frame);
+    let overheard = mk_dm(2, 0, 0x5678, 0, 1);
+    sh.now.set(sh.now.get() + 50);
+    rf_rx(&mut app, &sh, &overheard);
+    for _ in 0..40 {
+        sh.now.set(sh.now.get() + 100);
+        app.poll();
+    }
+    assert_eq!(
+        count_dm_tx(take_tx(&sh)),
+        1,
+        "N2-2: RELAY_DIRECTED must NOT be cancelled by an overheard copy"
+    );
+
+    // 2. N2-1: Flood Attempt 1 transmits; then 2 attacker replay+forged-cancel cycles roll back
+    //    `retry_relays`, and 1 attacker fallback+forged-cancel rolls back `fallback_relayed`, so
+    //    honest Attempt 2 and Attempt 3 fallback BOTH transmit on air!
+    sh.now.set(200_000);
+    let att1 = mk_dm(3, 0, 0, 0, 2);
+    rf_rx(&mut app, &sh, &att1);
+    for _ in 0..40 {
+        sh.now.set(sh.now.get() + 100);
+        app.poll();
+    }
+    assert_eq!(count_dm_tx(take_tx(&sh)), 1, "Attempt 1 must transmit");
+
+    // Two attacker replay + immediate forged-cancel cycles (each past 4.5 s hop-3 cooldown)
+    for step in 0..2u64 {
+        sh.now.set(206_000 + step * 5_000);
+        rf_rx(&mut app, &sh, &att1);
+        let forged_cancel = mk_dm(2, 0, 0x7001 + step as u16, 0, 2);
+        sh.now.set(sh.now.get() + 10);
+        rf_rx(&mut app, &sh, &forged_cancel);
+        for _ in 0..40 {
+            sh.now.set(sh.now.get() + 100);
+            app.poll();
+        }
+        assert_eq!(
+            count_dm_tx(take_tx(&sh)),
+            0,
+            "forged cancel suppressed queued attacker replay #{step}"
+        );
+    }
+
+    // Attacker fallback + forged cancel cycle
+    let att3_fb = mk_dm(3, 0, 0, TRANSIT_FALLBACK_FLOOD, 2);
+    sh.now.set(218_000);
+    rf_rx(&mut app, &sh, &att3_fb);
+    let forged_fb_cancel = mk_dm(2, 0, 0x7099, TRANSIT_FALLBACK_FLOOD, 2);
+    sh.now.set(sh.now.get() + 10);
+    rf_rx(&mut app, &sh, &forged_fb_cancel);
+    for _ in 0..40 {
+        sh.now.set(sh.now.get() + 100);
+        app.poll();
+    }
+    assert_eq!(
+        count_dm_tx(take_tx(&sh)),
+        0,
+        "forged cancel suppressed queued attacker fallback"
+    );
+
+    // Honest Attempt 2 & Attempt 3 fallback BOTH transmit because rolled-back grants were restored!
+    sh.now.set(226_000);
+    rf_rx(&mut app, &sh, &att1);
+    for _ in 0..40 {
+        sh.now.set(sh.now.get() + 100);
+        app.poll();
+    }
+    assert_eq!(
+        count_dm_tx(take_tx(&sh)),
+        1,
+        "N2-1: honest Attempt 2 MUST transmit after attacker replay+cancel rollbacks"
+    );
+
+    sh.now.set(236_000);
+    rf_rx(&mut app, &sh, &att3_fb);
+    for _ in 0..40 {
+        sh.now.set(sh.now.get() + 100);
+        app.poll();
+    }
+    assert_eq!(
+        count_dm_tx(take_tx(&sh)),
+        1,
+        "N2-1: honest Attempt 3 FALLBACK_FLOOD MUST transmit after attacker fallback+cancel rollback"
+    );
+}
+
+/// N2-1b comprehensive non-air refund & multi-slot latch coverage (checklist items 2 & 7):
+/// Kills deletion of EVERY non-air `rollback_relay_grant` site in `kestrel-bench-app`:
+/// 1. Multi-slot deferred cancel latch (`Initial` in slot 0 + `HopUpgrade` in slot 1 cancelled by
+///    one forged copy -> `HopUpgrade` is rolled back, not shadowed by `Initial`).
+/// 2. `TX_ERR` (5th-busy CAD drop) refund.
+/// 3. `region_dwell_exceeded` drop refund.
+/// 4. `duty_cycle_exceeded` drop refund (`drain_tx_queue` deferred duty refusal).
+/// 5. Queue-eviction victim refund (local TX preempting a queued relay).
+/// 6. Enqueue-failure refund (relay dropped because `tx_queue` is full of non-evictable local TX).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn n2_1b_bench_app_all_non_air_refund_paths_and_multi_slot_latch() {
+    use kestrel_core::wire::{FrameHeader, FrameType, TRANSIT_FALLBACK_FLOOD};
+
+    let mk_dm = |src_byte: u8, hop_limit: u8, relay_id: u16, transit_flags: u8, seq: u32| {
+        let hdr = FrameHeader {
+            hop_limit,
+            transit_flags,
+            next_hop: 0,
+            relay_id,
+            frame_type: FrameType::DmData,
+            hop_start: 3,
+            want_ack: false,
+            ok_to_bridge: false,
+            is_broadcast: false,
+            qos_class: 1,
+            src_id: [src_byte; 8],
+            dst_tag: [0x99u8; 4],
+            epoch: 1,
+            seq,
+        };
+        let mut buf = [0u8; 48];
+        hdr.encode(&mut buf).unwrap();
+        buf[HEADER_LEN..48].fill(seq as u8);
+        buf
+    };
+    let count_dm_seq = |txs: Vec<Vec<u8>>, seq: u32| {
+        txs.into_iter()
+            .filter(|f| {
+                FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                    .is_ok_and(|h| h.frame_type == FrameType::DmData && h.seq == seq)
+            })
+            .count()
+    };
+    let drain = |app: &mut A, sh: &Rc<Sh>| {
+        for _ in 0..40 {
+            sh.now.set(sh.now.get() + 100);
+            app.poll();
+        }
+    };
+
+    // 1. Multi-slot deferred cancel latch (`Initial` + `HopUpgrade` co-queued, 1 forged cancel):
+    {
+        let (mut app, sh) = boot(Some(1));
+        sh.now.set(100_000);
+        app.poll();
+        let _ = take_tx(&sh);
+
+        let att_h2 = mk_dm(0x51, 2, 0x1001, 0, 10);
+        let att_h3 = mk_dm(0x51, 3, 0x1002, 0, 10);
+        let forged_cancel = mk_dm(0x51, 1, 0x7777, 0, 10);
+
+        rf_rx(&mut app, &sh, &att_h2); // slot 0: RelayGrant::Initial (q_hop = 1)
+        sh.now.set(100_010);
+        rf_rx(&mut app, &sh, &att_h3); // slot 1: RelayGrant::HopUpgrade (q_hop = 2)
+        sh.now.set(100_020);
+        rf_rx(&mut app, &sh, &forged_cancel); // cancels BOTH slots (`1 <= 1` and `1 <= 2`)
+        drain(&mut app, &sh);
+        assert_eq!(
+            count_dm_seq(take_tx(&sh), 10),
+            0,
+            "both Initial and HopUpgrade slots must be cancelled before TX"
+        );
+
+        // Honest `hop_limit = 3` copy arriving 100 ms later MUST STILL transmit because
+        // `RelayGrant::HopUpgrade` was rolled back instead of shadowed by `Initial`!
+        sh.now.set(105_000);
+        rf_rx(&mut app, &sh, &att_h3);
+        drain(&mut app, &sh);
+        assert_eq!(
+            count_dm_seq(take_tx(&sh), 10),
+            1,
+            "Item 2/7: HopUpgrade MUST be rolled back when co-queued with Initial"
+        );
+    }
+
+    // 2. `TX_ERR` (5th-busy CAD drop) refund:
+    {
+        let sh = Rc::new(Sh::default());
+        let st = St::default();
+        st.0.borrow_mut()
+            .insert("region.bin".to_string(), std::vec![1u8]);
+        let hw = Sx126xHardwareConfig {
+            cad_before_tx: true,
+            ..Sx126xHardwareConfig::default()
+        };
+        let mut app = BenchApp::init_persistent(
+            "T-DECK",
+            NodeRole::Client,
+            Bus(sh.clone()),
+            hw,
+            Con(sh.clone()),
+            Rng([9u8; 32], 0),
+            Clk(sh.clone()),
+            Led,
+            NoopDisplay,
+            st,
+        );
+        sh.now.set(100_000);
+        app.poll();
+        let _ = take_tx(&sh);
+
+        let att1 = mk_dm(0x52, 3, 0, 0, 20);
+        let fb = mk_dm(0x52, 3, 0, TRANSIT_FALLBACK_FLOOD, 20);
+        rf_rx(&mut app, &sh, &att1);
+        drain(&mut app, &sh);
+        assert_eq!(count_dm_seq(take_tx(&sh), 20), 1);
+
+        // Force persistent CAD busy so `fb` drops with `TX_ERR ChannelBusy` -> rolls back Fallback!
+        sh.cad_busy.set(true);
+        sh.out.borrow_mut().clear();
+        sh.now.set(110_000);
+        rf_rx(&mut app, &sh, &fb);
+        for _ in 0..80 {
+            sh.now.set(sh.now.get() + 100);
+            app.poll();
+        }
+        assert_eq!(count_dm_seq(take_tx(&sh), 20), 0);
+        assert!(
+            sh.out.borrow().contains("ChannelBusy"),
+            "must fail specifically via CAD ChannelBusy TX_ERR"
+        );
+
+        // Clear CAD busy and re-feed `fb` -> MUST transmit!
+        sh.cad_busy.set(false);
+        sh.now.set(125_000);
+        rf_rx(&mut app, &sh, &fb);
+        drain(&mut app, &sh);
+        assert_eq!(
+            count_dm_seq(take_tx(&sh), 20),
+            1,
+            "Item 7: TX_ERR / 5th-busy CAD drop MUST roll back RelayGrant::Fallback"
+        );
+    }
+
+    // 3. `region_dwell_exceeded` drop refund:
+    {
+        let (mut app, sh) = boot(Some(1));
+        sh.now.set(100_000);
+        let _ = take_tx(&sh);
+
+        let att1 = mk_dm(0x53, 3, 0, 0, 30);
+        let fb = mk_dm(0x53, 3, 0, TRANSIT_FALLBACK_FLOOD, 30);
+        rf_rx(&mut app, &sh, &att1);
+        drain(&mut app, &sh);
+        assert_eq!(count_dm_seq(take_tx(&sh), 30), 1);
+
+        // Temporarily tighten `region.max_dwell_ms = 1` so `drain_tx_queue` drops `fb` on dwell!
+        let saved_dwell = app.region.max_dwell_ms;
+        app.region.max_dwell_ms = 1;
+        sh.out.borrow_mut().clear();
+        sh.now.set(110_000);
+        rf_rx(&mut app, &sh, &fb);
+        drain(&mut app, &sh);
+        assert_eq!(count_dm_seq(take_tx(&sh), 30), 0);
+        assert!(
+            sh.out.borrow().contains("region_dwell_exceeded"),
+            "must drop specifically on region_dwell_exceeded"
+        );
+
+        app.region.max_dwell_ms = saved_dwell;
+        sh.now.set(120_000);
+        rf_rx(&mut app, &sh, &fb);
+        drain(&mut app, &sh);
+        assert_eq!(
+            count_dm_seq(take_tx(&sh), 30),
+            1,
+            "Item 7: region_dwell_exceeded drop MUST roll back RelayGrant::Fallback"
+        );
+    }
+
+    // 4. `duty_cycle_exceeded` drop refund (`drain_tx_queue` deferred duty refusal):
+    {
+        // Region index 2 = EU868 1% duty (`10 permille`, 25,200 ms/hr relay share).
+        let (mut app, sh) = boot(Some(2));
+        sh.now.set(10_000);
+        app.poll();
+        let _ = take_tx(&sh);
+
+        // Pre-burn ~80% of minute 0's relay duty via TX airtime accounting (20,000 ms).
+        app.node.tick(10_000);
+        while app.node.lora_duty_budget_ms().0 < 20_000 {
+            app.node.record_tx_airtime(200);
+        }
+
+        // Advance to minute 58 (`3_480_000`), where minute 0's airtime is STILL active, leaving
+        // room for `att1` to air and `fb` to enqueue!
+        sh.now.set(3_480_000);
+        app.node.tick(3_480_000);
+        let att1 = mk_dm(0x54, 3, 0, 0, 40);
+        let fb = mk_dm(0x54, 3, 0, TRANSIT_FALLBACK_FLOOD, 40);
+        rf_rx(&mut app, &sh, &att1);
+        drain(&mut app, &sh);
+        assert_eq!(count_dm_seq(take_tx(&sh), 40), 1);
+
+        // Enqueue `fb` (passes `maybe_build_relay`'s pre-check while budget remains), then burn
+        // the rest of the relay share BEFORE `drain_tx_queue` pops `fb`!
+        sh.now.set(3_490_000);
+        rf_rx(&mut app, &sh, &fb);
+        while app.node.lora_duty_budget_ms().0 < app.node.lora_duty_budget_ms().1 {
+            app.node.record_tx_airtime(200);
+        }
+        sh.out.borrow_mut().clear();
+        drain(&mut app, &sh);
+        assert_eq!(count_dm_seq(take_tx(&sh), 40), 0);
+        assert!(
+            sh.out.borrow().contains("duty_cycle_exceeded"),
+            "must drop specifically on drain_tx_queue duty_cycle_exceeded"
+        );
+
+        // Advance to minute 62 (`3_720_000`, `240 s < 600 s` ring TTL): minute 0's 20,000 ms ages
+        // out, so re-feeding `fb` MUST transmit!
+        sh.now.set(3_720_000);
+        app.node.tick(3_720_000);
+        rf_rx(&mut app, &sh, &fb);
+        drain(&mut app, &sh);
+        assert_eq!(
+            count_dm_seq(take_tx(&sh), 40),
+            1,
+            "Item 7: drain_tx_queue duty_cycle_exceeded drop MUST roll back RelayGrant::Fallback"
+        );
+    }
+
+    // 5. Queue-eviction victim refund (local TX preempting a queued relay):
+    {
+        let (mut app, sh) = boot(Some(1));
+        sh.now.set(100_000);
+        let _ = take_tx(&sh);
+
+        let att1 = mk_dm(0x55, 3, 0, 0, 50);
+        let fb = mk_dm(0x55, 3, 0, TRANSIT_FALLBACK_FLOOD, 50);
+        rf_rx(&mut app, &sh, &att1);
+        drain(&mut app, &sh);
+        assert_eq!(count_dm_seq(take_tx(&sh), 50), 1);
+
+        // Queue `fb` (its CSMA backoff puts `send_at_ms > now`), then pack ALL remaining slots
+        // with future local frames + 1 extra local frame to evict `fb`!
+        sh.now.set(110_000);
+        rf_rx(&mut app, &sh, &fb);
+        let dummy_local = [0xAAu8; 24];
+        for _ in 0..MAX_PENDING_TX {
+            assert!(app.enqueue_tx(&dummy_local, 112_000, "LOCAL_PREEMPT"));
+        }
+        drain(&mut app, &sh);
+        assert_eq!(
+            count_dm_seq(take_tx(&sh), 50),
+            0,
+            "fb must have been evicted by local preemption before airing"
+        );
+
+        // Re-feed `fb` -> MUST transmit because eviction rolled back `RelayGrant::Fallback`!
+        sh.now.set(125_000);
+        rf_rx(&mut app, &sh, &fb);
+        drain(&mut app, &sh);
+        assert_eq!(
+            count_dm_seq(take_tx(&sh), 50),
+            1,
+            "Item 7: queue-eviction victim MUST roll back RelayGrant::Fallback"
+        );
+    }
+
+    // 6. Enqueue-failure refund (`tx_queue` full of non-evictable local TX):
+    {
+        let (mut app, sh) = boot(Some(1));
+        sh.now.set(100_000);
+        let _ = take_tx(&sh);
+
+        let att1 = mk_dm(0x56, 3, 0, 0, 60);
+        let fb = mk_dm(0x56, 3, 0, TRANSIT_FALLBACK_FLOOD, 60);
+        rf_rx(&mut app, &sh, &att1);
+        drain(&mut app, &sh);
+        assert_eq!(count_dm_seq(take_tx(&sh), 60), 1);
+
+        // Fill ALL `MAX_PENDING_TX` slots with non-evictable local frames BEFORE `fb` arrives!
+        sh.now.set(110_000);
+        let dummy_local = [0xBBu8; 24];
+        for _ in 0..MAX_PENDING_TX {
+            assert!(app.enqueue_tx(&dummy_local, 112_000, "LOCAL_FULL"));
+        }
+        rf_rx(&mut app, &sh, &fb); // `maybe_build_relay` grants Fallback, `enqueue_tx` fails -> rolls back!
+        drain(&mut app, &sh);
+        assert_eq!(
+            count_dm_seq(take_tx(&sh), 60),
+            0,
+            "fb must have been dropped on full local tx_queue"
+        );
+
+        // Re-feed `fb` now that `tx_queue` is empty -> MUST transmit!
+        sh.now.set(125_000);
+        rf_rx(&mut app, &sh, &fb);
+        drain(&mut app, &sh);
+        assert_eq!(
+            count_dm_seq(take_tx(&sh), 60),
+            1,
+            "Item 7: enqueue failure MUST roll back RelayGrant::Fallback"
+        );
+    }
+}

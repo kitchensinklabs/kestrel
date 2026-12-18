@@ -135,7 +135,7 @@ use kestrel_core::recovery::{
     COMPANION_SLOTS_STORAGE_KEY, ENROLL_META_STORAGE_KEY, KCL1_LEN, KCS1_MAX_LEN, KEM1_LEN,
     KRA1_LEN, MAX_COMPANION_SLOTS, MAX_SLOT_LABEL_LEN, RECOVERY_ANCHOR_STORAGE_KEY,
 };
-use kestrel_core::routing::{NodeRole, RegionId, RegionProfile, RelaySeenRing};
+use kestrel_core::routing::{NodeRole, RegionId, RegionProfile, RelayGrant, RelaySeenRing};
 use kestrel_core::wire::{
     node_handle, FrameHeader, FrameType, BLE_MAX_FRAME_LEN, HEADER_LEN, LORA_MAX_FRAME_LEN,
 };
@@ -1262,6 +1262,7 @@ struct PendingTx {
     send_at_ms: u64,
     len: usize,
     tag: &'static str,
+    relay_grant: RelayGrant,
     buf: [u8; LORA_MAX_FRAME_LEN],
 }
 
@@ -1277,6 +1278,7 @@ impl PendingTx {
             send_at_ms: 0,
             len: 0,
             tag: "",
+            relay_grant: RelayGrant::None,
             buf: [0u8; LORA_MAX_FRAME_LEN],
         }
     }
@@ -7064,12 +7066,35 @@ impl<
     }
 
     fn enqueue_tx(&mut self, frame: &[u8], send_at_ms: u64, tag: &'static str) -> bool {
-        let class = if tag == "RELAY" || tag == "RELAY_LOCAL" {
+        let class = if tag == "RELAY" || tag == "RELAY_LOCAL" || tag == "RELAY_DIRECTED" {
             TxClass::Relay
         } else {
             TxClass::Local
         };
         self.enqueue_tx_class(frame, send_at_ms, tag, class)
+    }
+
+    fn enqueue_relay_tx(
+        &mut self,
+        frame: &[u8],
+        send_at_ms: u64,
+        tag: &'static str,
+        relay_grant: RelayGrant,
+    ) -> bool {
+        let queued = self.enqueue_tx_inner(
+            frame,
+            send_at_ms,
+            tag,
+            TxClass::Relay,
+            [0u8; 8],
+            0,
+            false,
+            relay_grant,
+        );
+        if !queued {
+            let _ = self.node.rollback_relay_grant(frame, relay_grant);
+        }
+        queued
     }
 
     fn enqueue_bridge_tx(&mut self, frame: &[u8], send_at_ms: u64) -> bool {
@@ -7083,7 +7108,16 @@ impl<
         tag: &'static str,
         tx_class: TxClass,
     ) -> bool {
-        self.enqueue_tx_inner(frame, send_at_ms, tag, tx_class, [0u8; 8], 0, false)
+        self.enqueue_tx_inner(
+            frame,
+            send_at_ms,
+            tag,
+            tx_class,
+            [0u8; 8],
+            0,
+            false,
+            RelayGrant::None,
+        )
     }
 
     fn enqueue_recovery_reply(
@@ -7103,6 +7137,7 @@ impl<
             dst_peer_id,
             reply_group_idx,
             reply_want_ack,
+            RelayGrant::None,
         )
     }
 
@@ -7116,6 +7151,7 @@ impl<
         dst_peer_id: [u8; 8],
         reply_group_idx: u8,
         reply_want_ack: bool,
+        relay_grant: RelayGrant,
     ) -> bool {
         if self.fault_mode.is_some()
             || self.is_tx_blocked_region_unset()
@@ -7160,6 +7196,7 @@ impl<
                 slot.send_at_ms = send_at_ms;
                 slot.len = frame.len();
                 slot.tag = tag;
+                slot.relay_grant = relay_grant;
                 if let Some(dst) = slot.buf.get_mut(..frame.len()) {
                     dst.copy_from_slice(frame);
                 }
@@ -7177,7 +7214,20 @@ impl<
                 }
             }
             if let Some(vi) = victim_idx {
+                let mut victim_copy = [0u8; LORA_MAX_FRAME_LEN];
+                let mut victim_len = 0usize;
+                let mut victim_grant = RelayGrant::None;
                 if let Some(slot) = self.tx_queue.get_mut(vi) {
+                    if slot.relay_grant != RelayGrant::None {
+                        victim_len = slot.len;
+                        victim_grant = slot.relay_grant;
+                        if let (Some(src), Some(dst)) = (
+                            slot.buf.get(..victim_len),
+                            victim_copy.get_mut(..victim_len),
+                        ) {
+                            dst.copy_from_slice(src);
+                        }
+                    }
                     slot.used = true;
                     slot.tx_class = tx_class;
                     slot.cad_retries = 0;
@@ -7187,8 +7237,14 @@ impl<
                     slot.send_at_ms = send_at_ms;
                     slot.len = frame.len();
                     slot.tag = tag;
+                    slot.relay_grant = relay_grant;
                     if let Some(dst) = slot.buf.get_mut(..frame.len()) {
                         dst.copy_from_slice(frame);
+                    }
+                    if let Some(vf) = victim_copy.get(..victim_len) {
+                        if victim_grant != RelayGrant::None {
+                            let _ = self.node.rollback_relay_grant(vf, victim_grant);
+                        }
                     }
                     return true;
                 }
@@ -7217,31 +7273,42 @@ impl<
         }
         if let Some(idx) = ready_idx {
             let mut copy = [0u8; LORA_MAX_FRAME_LEN];
-            let (len, tag, tx_class, cad_retries, dst_peer_id, reply_group_idx, reply_want_ack) =
-                if let Some(slot) = self.tx_queue.get_mut(idx) {
-                    let len = slot.len;
-                    let tag = slot.tag;
-                    let tx_class = slot.tx_class;
-                    let cad_retries = slot.cad_retries;
-                    let dst_peer_id = slot.dst_peer_id;
-                    let reply_group_idx = slot.reply_group_idx;
-                    let reply_want_ack = slot.reply_want_ack;
-                    if let (Some(src), Some(dst)) = (slot.buf.get(..len), copy.get_mut(..len)) {
-                        dst.copy_from_slice(src);
-                    }
-                    slot.used = false;
-                    (
-                        len,
-                        tag,
-                        tx_class,
-                        cad_retries,
-                        dst_peer_id,
-                        reply_group_idx,
-                        reply_want_ack,
-                    )
-                } else {
-                    return;
-                };
+            let (
+                len,
+                tag,
+                tx_class,
+                cad_retries,
+                dst_peer_id,
+                reply_group_idx,
+                reply_want_ack,
+                relay_grant,
+            ) = if let Some(slot) = self.tx_queue.get_mut(idx) {
+                let len = slot.len;
+                let tag = slot.tag;
+                let tx_class = slot.tx_class;
+                let cad_retries = slot.cad_retries;
+                let dst_peer_id = slot.dst_peer_id;
+                let reply_group_idx = slot.reply_group_idx;
+                let reply_want_ack = slot.reply_want_ack;
+                let relay_grant = slot.relay_grant;
+                if let (Some(src), Some(dst)) = (slot.buf.get(..len), copy.get_mut(..len)) {
+                    dst.copy_from_slice(src);
+                }
+                slot.used = false;
+                slot.relay_grant = RelayGrant::None;
+                (
+                    len,
+                    tag,
+                    tx_class,
+                    cad_retries,
+                    dst_peer_id,
+                    reply_group_idx,
+                    reply_want_ack,
+                    relay_grant,
+                )
+            } else {
+                return;
+            };
             let is_local = tx_class.is_local();
             let is_bridge = tx_class.is_bridge();
             if let Some(frame) = copy.get(..len) {
@@ -7267,6 +7334,7 @@ impl<
                             self.node.cancel_reliable_recovery_reply(&dst_peer_id);
                         }
                     }
+                    let _ = self.node.rollback_relay_grant(frame, relay_grant);
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
                         "[KESTREL WARN] region_dwell_exceeded region={} tag={} len={}",
@@ -7348,6 +7416,7 @@ impl<
                             self.node.cancel_reliable_recovery_reply(&dst_peer_id);
                         }
                     }
+                    let _ = self.node.rollback_relay_grant(frame, relay_grant);
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
                         "[KESTREL WARN] duty_cycle_exceeded tag={} len={}",
@@ -7387,7 +7456,7 @@ impl<
                             }
                         }
                         self.led_activity_until_ms = self.clock.now_ms().saturating_add(220);
-                        if tag == "RELAY" {
+                        if tag == "RELAY" || tag == "RELAY_DIRECTED" {
                             self.relay_count = self.relay_count.saturating_add(1);
                             self.set_headline("BLIND RELAY TX");
                         } else if tag == "RELAY_LOCAL" || tag == "BLE_BRIDGE" {
@@ -7422,12 +7491,14 @@ impl<
                             slot.send_at_ms = now.saturating_add(defer_ms);
                             slot.len = len;
                             slot.tag = tag;
+                            slot.relay_grant = relay_grant;
                             if let Some(dst) = slot.buf.get_mut(..len) {
                                 dst.copy_from_slice(frame);
                             }
                         }
                     }
                     Err(e) => {
+                        let _ = self.node.rollback_relay_grant(frame, relay_grant);
                         let _ = writeln!(
                             ConsoleWriter(&mut self.console),
                             "[KESTREL TX_ERR] tag={} err={:?}",
@@ -9226,6 +9297,15 @@ impl<
         // relays the frame over LoRa (never on a BLE copy, which is not heard by LoRa neighbors!).
         // Also cancel any pending `BLE_BRIDGE` LoRa TX if a sibling radio board already transmitted
         // that exact frame onto LoRa (two radio boards on one hub -> one LoRa TX, not two).
+        // Security (N2-2): never cancel a `"RELAY_DIRECTED"` slot admitted because inbound
+        // `hdr.next_hop == our_handle` (we are the sole designated carrier).
+        // Security (N2-1b): collect ALL cancelled non-Initial grants (`Retry`/`Fallback`/
+        // `HopUpgrade`) into a fixed stack array and roll them back LIFO right AFTER
+        // `on_rx_frame_with_transport` processes this canceling duplicate (skipping `Initial` so
+        // an `Initial` slot in `tx_queue` can never shadow a co-queued `HopUpgrade`/`Retry`/
+        // `Fallback` grant, and ensuring the canceling copy cannot self-admit in the same tick).
+        let mut deferred_rollbacks = [RelayGrant::None; MAX_PENDING_TX];
+        let mut deferred_rollback_count = 0usize;
         if !via_ble {
             let our_role = self.node.role();
             for slot in &mut self.tx_queue {
@@ -9244,7 +9324,18 @@ impl<
                                 q_frame, frame, our_role,
                             )
                         {
+                            if !matches!(slot.relay_grant, RelayGrant::None | RelayGrant::Initial)
+                                && deferred_rollback_count < deferred_rollbacks.len()
+                            {
+                                if let Some(dst) =
+                                    deferred_rollbacks.get_mut(deferred_rollback_count)
+                                {
+                                    *dst = slot.relay_grant;
+                                    deferred_rollback_count += 1;
+                                }
+                            }
                             slot.used = false;
+                            slot.relay_grant = RelayGrant::None;
                             let _ = writeln!(
                                 ConsoleWriter(&mut self.console),
                                 "[KESTREL RELAY_CANCEL] duplicate_overheard type={:?} src={} tag={}",
@@ -9272,6 +9363,14 @@ impl<
             &mut ack_out,
             &mut relay_out,
         );
+        for &grant in deferred_rollbacks
+            .get(..deferred_rollback_count)
+            .unwrap_or(&[])
+            .iter()
+            .rev()
+        {
+            let _ = self.node.rollback_relay_grant(frame, grant);
+        }
 
         // In bench-dev mode (`insecure-bench-group`), if a known peer's `GroupData` frame fails
         // AEAD decryption (e.g. peer rebooted into a higher epoch before its beacon arrived, or
@@ -10188,7 +10287,9 @@ impl<
                     .saturating_add(offset_ms)
                     .saturating_add(sub_jitter)
             };
-            let relay_tag = if matches!(
+            let relay_tag = if report.relay_directed_to_us {
+                "RELAY_DIRECTED"
+            } else if matches!(
                 report.event,
                 RxEvent::GroupDelivered { .. } | RxEvent::BeaconAccepted { .. }
             ) {
@@ -10205,7 +10306,12 @@ impl<
                     hdr.hop_limit.saturating_sub(1),
                     delay_ms
                 );
-                self.enqueue_tx(rf, now.saturating_add(delay_ms), relay_tag);
+                let _ = self.enqueue_relay_tx(
+                    rf,
+                    now.saturating_add(delay_ms),
+                    relay_tag,
+                    report.relay_grant,
+                );
             }
         }
 

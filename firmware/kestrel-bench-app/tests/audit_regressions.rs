@@ -6248,9 +6248,9 @@ fn pr7_ble_first_copy_never_suppresses_lora_relay() {
         if b.out().contains("[KESTREL BEACON]") {
             b_received += 1;
         }
-        // Step past beacon min interval cleanly.
-        a.sh.now.set(a.sh.now.get() + 2_000);
-        b.sh.now.set(b.sh.now.get() + 2_000);
+        // Step past N2-3a per-source beacon relay window (60 s) cleanly.
+        a.sh.now.set(a.sh.now.get() + 56_000);
+        b.sh.now.set(b.sh.now.get() + 56_000);
     }
     assert_eq!(
         relayed_total, 8,
@@ -6270,6 +6270,7 @@ fn pr7_ble_first_copy_never_suppresses_lora_relay() {
     let (unauth_id, _) = build_signed_beacon_frame([0xB4; 32], 1, 1, 3, 3, 0);
     a.app
         .set_ble_peer_connected(1, ble_piconet_info(*unauth_id.node_id()), -48);
+    a.sh.now.set(a.sh.now.get() + 60_000);
     let (_c2_id, c_frame_9) = build_signed_beacon_frame([0xC1; 32], 1, 9, 3, 3, 0);
     a.app.on_ble_rx_frame(1, &c_frame_9, -48);
     a.run(50);
