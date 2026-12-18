@@ -3230,10 +3230,11 @@ fn zero_wire_echo_relay_dead_relay_and_fallback_flood_never_drop_ack() {
         RxEvent::AckVerified(_)
     ));
 
-    // Step 4: Two replays of DM #3 separated by `REACK_COOLDOWN_MS` BOTH emit flooded re-ACKs
-    // (`next_hop == 0`) and NEVER evict or charge Bob's cached `next_hops` (even though 2 directed
-    // failures would otherwise evict a route)!
-    for t_re in [T0 + 95_000u64, T0 + 96_500u64] {
+    // Step 4: Two replays of 1-hop DM #3 separated by N2-4 hop-scaled re-ACK cooldown
+    // (`1_500 + 2_000 * 1 = 3_500 ms`) BOTH emit flooded re-ACKs (`next_hop == 0`) and NEVER
+    // evict or charge Bob's cached `next_hops` (even though 2 directed failures would otherwise
+    // evict a route)!
+    for t_re in [T0 + 95_000u64, T0 + 98_500u64] {
         let re = rx(&mut bob, &r_h_dm3.relay, t_re);
         assert_eq!(re.event, RxEvent::Dropped(DropReason::Replay));
         assert_ne!(re.ack.len(), 0);
@@ -7919,5 +7920,643 @@ fn probe_v4sess_forged_ack_does_not_reset_unacked_failures() {
     assert!(
         alice.note_dm_delivery_failure(bob_id.node_id()),
         "V4-sess: a forged ACK must not reset unacked_failures (2nd failure must report session loss)"
+    );
+}
+
+/// N2-1, N2-3, and N2-4 end-to-end hardening regression on `KestrelNode`:
+/// - N2-1a (`fallback_best_hop_limit`): degraded `hop_limit = 1` `TRANSIT_FALLBACK_FLOOD` cannot
+///   burn higher-hop (`hop_limit = 2`/`3`) honest fallback; direct->1-hop fade (`3` then `2`)
+///   admits cleanly while bounding fallback to `<= LORA_MAX_HOPS` ascending steps.
+/// - N2-1b: `rollback_relay_grant` restores retry/fallback allowances on cancel.
+/// - N2-1c: withdrawn (flat `1,500 ms` relay cooldown preserved so `r = 0` retries never drop).
+/// - N2-3a (closed): locally verified `GroupDelivered` and `BeaconAccepted` relays use dedicated,
+///   mutually isolated limiters (`group_relay_limiter`, `beacon_relay_limiter`) instead of sharing
+///   `opaque_limiter`.
+/// - N2-3b (narrowed, not closed): `opaque_limiter` partitions global budget into known (pinned,
+///   active session, authorized group member, or live established neighbor) vs unknown sources so
+///   unknown-source floods cannot starve known peers. Spoofing public `src_id`s of known peers can
+///   still consume the known reserve for opaque DM/ACK transit without hop-layer auth.
+/// - N2-4 (narrowed): multi-hop DM (`max(hops_obs, prior_last_rx_hops)`) scales re-ACK cooldown
+///   (`5,500 ms` at 2 hops) so replays at +1.55 s and +3.1 s cannot exhaust `MAX_REACKS`, and a
+///   racing `hop_limit = hop_start` attacker on a subsequent DM still faces the prior hop count
+///   (first-delivery `hop_limit` race residual remains without hop-layer authentication).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn n2_1_n2_3_n2_4_relay_hardening_e2e() {
+    use kestrel_core::group::{GroupChannel, GroupMode};
+    use kestrel_core::wire::{FrameHeader, FrameType, TRANSIT_FALLBACK_FLOOD};
+
+    let alice_id = make_id("n2-alice");
+    let bob_id = make_id("n2-bob");
+    let mut alice = mk_node("n2-alice", NodeRole::Client);
+    let mut bob = mk_node("n2-bob", NodeRole::Client);
+    let mut relay = mk_node("n2-relay", NodeRole::Client);
+
+    pin(&mut alice, &bob_id);
+    pin(&mut bob, &alice_id);
+    pin(&mut relay, &alice_id);
+    pin(&mut relay, &bob_id);
+
+    let (sa, sb) = handshake(&alice_id, &bob_id, "n2-dm");
+    alice.install_dm_session(*bob_id.node_id(), sa).unwrap();
+    bob.install_dm_session(*alice_id.node_id(), sb).unwrap();
+
+    // Install shared Mode B group on Alice and Relay so Relay locally authenticates Alice's group frame.
+    let grp_psk = kestrel_core::crypto::blake2s_256(b"n2-group-psk");
+    let gid = [0x42u8; 32];
+    let g_idx_a = alice
+        .install_group(
+            GroupChannel::<16>::new(gid, GroupMode::SymmetricGroup, Some(grp_psk)).unwrap(),
+        )
+        .unwrap();
+    let g_idx_r = relay
+        .install_group(
+            GroupChannel::<16>::new(gid, GroupMode::SymmetricGroup, Some(grp_psk)).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(g_idx_a, g_idx_r);
+
+    // --- N2-3: 4 spoofed garbage `DmData` frames with `src_id = Alice` + 20 unknown garbage frames ---
+    let mk_garbage_dm = |src_id: [u8; 8], seq: u32| {
+        let hdr = FrameHeader {
+            hop_limit: 2,
+            transit_flags: 0,
+            next_hop: 0,
+            relay_id: 0,
+            frame_type: FrameType::DmData,
+            hop_start: 2,
+            want_ack: false,
+            ok_to_bridge: false,
+            is_broadcast: false,
+            qos_class: 1,
+            src_id,
+            dst_tag: [0xDE, 0xAD, 0xBE, 0xEF],
+            epoch: 1,
+            seq,
+        };
+        let mut frame = [0u8; 48];
+        hdr.encode(&mut frame).unwrap();
+        frame[kestrel_core::wire::HEADER_LEN..48].fill(seq as u8);
+        frame
+    };
+    for seq in 1..=4u32 {
+        let g = mk_garbage_dm(*alice_id.node_id(), seq);
+        let _ = rx(&mut relay, &g, 10_000 + u64::from(seq));
+    }
+    // 20 unknown-source garbage frames across 5 random `src_id`s
+    let mut unknown_relayed = 0u32;
+    for s in 0..5u8 {
+        let src = [0xC0 + s; 8];
+        for seq in 1..=4u32 {
+            let g = mk_garbage_dm(src, seq);
+            if !rx(&mut relay, &g, 10_100).relay.is_empty() {
+                unknown_relayed += 1;
+            }
+        }
+    }
+    assert!(
+        unknown_relayed <= 10,
+        "N2-3b (narrowed, not closed): unknown-source flood capped at <=10/20 global tokens, got {unknown_relayed}"
+    );
+    // Alice's locally authenticated GroupData MUST still relay despite her opaque bucket being full!
+    let mut grp_frame = [0u8; LORA_MAX_FRAME_LEN];
+    let glen = alice
+        .send_group(g_idx_a, &text_cbor("n2-group"), 2, false, &mut grp_frame)
+        .unwrap();
+    let r_grp = rx(&mut relay, &grp_frame[..glen], 10_250);
+    assert!(matches!(r_grp.event, RxEvent::GroupDelivered { .. }));
+    assert!(
+        !r_grp.relay.is_empty(),
+        "N2-3a: locally verified GroupDelivered uses isolated group_relay_limiter"
+    );
+    // Known pinned peer Bob's opaque DM relay MUST still pass (unknown flood left reserved capacity)!
+    let bob_opaque = mk_garbage_dm(*bob_id.node_id(), 1);
+    let r_bob = rx(&mut relay, &bob_opaque, 10_300);
+    assert!(
+        !r_bob.relay.is_empty(),
+        "N2-3b: known peer opaque relay must survive unknown-source global flood"
+    );
+
+    // --- N2-1a/b: Ascending fallback_best_hop_limit + rollback restores retry on cancel ---
+    let mut dm = [0u8; LORA_MAX_FRAME_LEN];
+    let n = alice
+        .send_dm_directed(
+            *bob_id.node_id(),
+            &text_cbor("n2-dm-payload"),
+            3,
+            true,
+            false,
+            None,
+            30_000,
+            false,
+            &mut dm,
+        )
+        .unwrap();
+    let mut pt = [0u8; 256];
+    let mut ack = [0u8; LORA_MAX_FRAME_LEN];
+    let mut rly = [0u8; LORA_MAX_FRAME_LEN];
+    let rep1 = relay.on_rx_frame(&dm[..n], 6.0, 30_100, &mut pt, &mut ack, &mut rly);
+    assert!(rep1.relay_len > 0);
+    // Degraded `hop_limit = 1` + `TRANSIT_FALLBACK_FLOOD` advances `fallback_best_hop_limit` only to 1
+    // (duplicate `hop_limit = 1` suppressed) and MUST NOT block honest 1-hop (`hop_limit = 2`) or
+    // direct (`hop_limit = 3`) fallback!
+    let mut bad_fb1 = dm[..n].to_vec();
+    bad_fb1[0] = (bad_fb1[0] & 0xF0) | 1;
+    bad_fb1[1] |= TRANSIT_FALLBACK_FLOOD;
+    let rep_bad1 = relay.on_rx_frame(&bad_fb1, 6.0, 32_000, &mut pt, &mut ack, &mut rly);
+    assert!(rep_bad1.relay_len > 0);
+    let rep_bad1_dup = relay.on_rx_frame(&bad_fb1, 6.0, 34_000, &mut pt, &mut ack, &mut rly);
+    assert_eq!(
+        rep_bad1_dup.relay_len, 0,
+        "N2-1a: duplicate hop_limit=1 fallback must be suppressed"
+    );
+    // Honest 1-hop fallback (`hop_limit = 2`) STILL admits (`2 > 1`) — also proves direct->1-hop fade!
+    let mut hon_fb2 = dm[..n].to_vec();
+    hon_fb2[0] = (hon_fb2[0] & 0xF0) | 2;
+    hon_fb2[1] |= TRANSIT_FALLBACK_FLOOD;
+    let rep_fb2 = relay.on_rx_frame(&hon_fb2, 6.0, 36_000, &mut pt, &mut ack, &mut rly);
+    assert!(
+        rep_fb2.relay_len > 0,
+        "N2-1a: honest hop_limit=2 fallback MUST admit after degraded hop_limit=1 and hop_limit=3 Attempt 1"
+    );
+    // Simulated attacker retry + cancel rollback -> rolls back grant cleanly!
+    let rep_r1 = relay.on_rx_frame(&dm[..n], 6.0, 38_000, &mut pt, &mut ack, &mut rly);
+    assert!(rep_r1.relay_len > 0);
+    assert!(relay.rollback_relay_grant(&dm[..n], rep_r1.relay_grant));
+    // Honest Attempt 2 & Attempt 3 (`hop_limit = 3`) fallback both still relay cleanly!
+    let rep_att2 = relay.on_rx_frame(&dm[..n], 6.0, 42_000, &mut pt, &mut ack, &mut rly);
+    assert!(
+        rep_att2.relay_len > 0,
+        "N2-1b: honest Attempt 2 must still relay"
+    );
+    let mut hon_fb3 = dm[..n].to_vec();
+    hon_fb3[1] |= TRANSIT_FALLBACK_FLOOD;
+    let rep_att3 = relay.on_rx_frame(&hon_fb3, 6.0, 46_000, &mut pt, &mut ack, &mut rly);
+    assert!(
+        rep_att3.relay_len > 0,
+        "N2-1a: honest Attempt 3 hop_limit=3 fallback must still relay"
+    );
+
+    // --- N2-4 (narrowed): 2-hop DM scales re-ACK cooldown to 5,500 ms -> rapid replays cannot burn MAX_REACKS ---
+    let mut dm_2hop = dm[..n].to_vec();
+    dm_2hop[0] = (dm_2hop[0] & 0xF0) | 1; // hop_start=3, hop_limit=1 => hops_obs=2
+    let b1 = rx(&mut bob, &dm_2hop, 60_000);
+    assert!(matches!(b1.event, RxEvent::DmDelivered { .. }));
+    assert_ne!(b1.ack.len(), 0);
+    // Attacker replays at +1.55 s and +3.10 s -> BOTH blocked by 5.5 s 2-hop cooldown!
+    assert!(
+        rx(&mut bob, &dm_2hop, 61_550).ack.is_empty(),
+        "N2-4: +1.55 s replay must not burn 2-hop re-ACK"
+    );
+    assert!(
+        rx(&mut bob, &dm_2hop, 63_100).ack.is_empty(),
+        "N2-4: +3.10 s replay must not burn 2-hop re-ACK"
+    );
+    // Honest Attempt 2 (+8 s) and Attempt 3 (+15 s) BOTH receive flooded re-ACKs!
+    assert!(
+        !rx(&mut bob, &dm_2hop, 68_000).ack.is_empty(),
+        "N2-4: honest Attempt 2 at +8 s must receive re-ACK #1"
+    );
+    assert!(
+        !rx(&mut bob, &dm_2hop, 75_000).ack.is_empty(),
+        "N2-4: honest Attempt 3 at +15 s must receive re-ACK #2"
+    );
+    // N2-4 prior_last_rx_hops carry: next DM raced with inflated `hop_limit = hop_start` (`hops_obs=0`)
+    // still inherits `prior_last_rx_hops = 2` (5,500 ms cooldown) on that DM!
+    let mut dm2 = [0u8; LORA_MAX_FRAME_LEN];
+    let n2 = alice
+        .send_dm_directed(
+            *bob_id.node_id(),
+            &text_cbor("n2-dm-raced"),
+            3,
+            true,
+            false,
+            None,
+            80_000,
+            false,
+            &mut dm2,
+        )
+        .unwrap();
+    let b2 = rx(&mut bob, &dm2[..n2], 80_050);
+    assert!(matches!(b2.event, RxEvent::DmDelivered { .. }));
+    assert!(
+        rx(&mut bob, &dm2[..n2], 81_600).ack.is_empty(),
+        "N2-4: prior_last_rx_hops=2 blocks +1.55 s replay even if attacker raced hop_limit=hop_start"
+    );
+    assert!(
+        !rx(&mut bob, &dm2[..n2], 86_000).ack.is_empty(),
+        "N2-4: honest retry past 5.5 s still receives re-ACK"
+    );
+}
+
+/// N2-3a & N2-3b regression (blocking #1 + multi-identity minter + unpinned KA-25 boundary):
+/// 1. Single freshly minted Ed25519 identity sending 25 rising-`seq` signed beacons in 500 ms is
+///    strictly capped at `1` relayed per 60 s (`beacon_relay_limiter`), closing the beacon amplifier.
+/// 2. Multi-identity beacon minters filling `beacon_relay_limiter` MUST NOT starve insider
+///    `GroupDelivered` relays (`group_relay_limiter` is completely isolated).
+/// 3. Unpinned KA-25-admitted beacon probationers do NOT count as `is_known_source` in
+///    `opaque_limiter` (5 unpinned KA-25 peers flooding opaque garbage are capped at `<= 10/20`,
+///    leaving the known-source reserve intact for pinned peers).
+///    N2-3b remains narrowed, not closed (spoofing public `src_id`s of known peers can still fill
+///    the known reserve without hop-layer authentication).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn n2_3a_beacon_amplifier_capped_and_isolated_from_group_and_multihop_known_reserve() {
+    use kestrel_core::group::{GroupChannel, GroupMode};
+    use kestrel_core::wire::{FrameHeader, FrameType};
+
+    let alice_id = make_id("n23a-alice");
+    let bob_id = make_id("n23a-bob");
+    let mut alice = mk_node("n23a-alice", NodeRole::Client);
+    let mut relay = mk_node("n23a-relay", NodeRole::Client);
+    pin(&mut relay, &alice_id);
+    pin(&mut relay, &bob_id);
+
+    let grp_psk = kestrel_core::crypto::blake2s_256(b"n23a-group-psk");
+    let gid = [0x53u8; 32];
+    let g_a = alice
+        .install_group(
+            GroupChannel::<16>::new(gid, GroupMode::SymmetricGroup, Some(grp_psk)).unwrap(),
+        )
+        .unwrap();
+    let _g_r = relay
+        .install_group(
+            GroupChannel::<16>::new(gid, GroupMode::SymmetricGroup, Some(grp_psk)).unwrap(),
+        )
+        .unwrap();
+
+    // 1. Single freshly minted Ed25519 identity streams 25 rising-`seq` signed beacons in 500 ms ->
+    //    `beacon_relay_limiter` (1 / 60 s per source) caps relay count to at most 1!
+    let mut single_minter = mk_node("n23a-single-minter", NodeRole::Client);
+    let mut bbuf = [0u8; LORA_MAX_FRAME_LEN];
+    let mut single_relayed = 0u32;
+    for i in 0..25u64 {
+        let blen = single_minter.send_beacon(&[], 3, false, &mut bbuf).unwrap();
+        let rep = rx(&mut relay, &bbuf[..blen], 20_000 + i * 20);
+        if !rep.relay.is_empty() {
+            single_relayed += 1;
+        }
+    }
+    assert_eq!(
+        single_relayed, 1,
+        "N2-3a: single-identity beacon amplifier must be strictly capped at 1/60s, got {single_relayed}"
+    );
+
+    // 2. Multi-identity beacon minter: admit 22 distinct minted identities across KA-25 windows
+    //    (each sending 1 signed beacon), then trigger a burst of 22 beacons inside ONE 60 s window
+    //    to saturate `beacon_relay_limiter` (global cap 20/60s) -> insider `GroupDelivered` MUST
+    //    STILL relay because `group_relay_limiter` is completely isolated!
+    let mut minters: Vec<_> = (0..22u32)
+        .map(|i| mk_node(&format!("n23a-minter-{i}"), NodeRole::Client))
+        .collect();
+    // Spread initial admissions across 30 s windows so all 22 pass KA-25 cleanly into keystore.
+    for (idx, m) in minters.iter_mut().enumerate() {
+        let t = 100_000 + (idx as u64) * 5_000;
+        let blen = m.send_beacon(&[], 3, false, &mut bbuf).unwrap();
+        let _ = rx(&mut relay, &bbuf[..blen], t);
+    }
+    // Now burst all 22 admitted minters inside a single 60 s window (`t = 300_000..301_100`).
+    let mut burst_relayed = 0u32;
+    for (idx, m) in minters.iter_mut().enumerate() {
+        let blen = m.send_beacon(&[], 3, false, &mut bbuf).unwrap();
+        let rep = rx(&mut relay, &bbuf[..blen], 300_000 + (idx as u64) * 50);
+        if !rep.relay.is_empty() {
+            burst_relayed += 1;
+        }
+    }
+    assert!(
+        burst_relayed <= 20,
+        "N2-3a: multi-identity beacon minter must hit global 20/60s cap, got {burst_relayed}"
+    );
+    let mut gbuf = [0u8; LORA_MAX_FRAME_LEN];
+    let glen = alice
+        .send_group(
+            g_a,
+            &text_cbor("insider-survives-minter"),
+            3,
+            false,
+            &mut gbuf,
+        )
+        .unwrap();
+    let grp_rep = rx(&mut relay, &gbuf[..glen], 301_500);
+    assert!(matches!(grp_rep.event, RxEvent::GroupDelivered { .. }));
+    assert!(
+        !grp_rep.relay.is_empty(),
+        "N2-3a: multi-identity beacon flood MUST NOT starve insider GroupDelivered relay"
+    );
+
+    // 3. Unknown random-ID opaque flood is capped at <= 10/20 (half global budget) while BOTH
+    //    pinned peers AND honest unpinned multi-hop peers observed in `keystore` (e.g. a 2-hop
+    //    source whose signed beacon propagated to a bridge, not a hop-0 neighbor) survive in the
+    //    known reserve.
+    let mut remote_honest = mk_node("n23b-multihop-honest", NodeRole::Client);
+    let remote_honest_id = *remote_honest.identity().node_id();
+    let rh_len = remote_honest.send_beacon(&[], 3, false, &mut bbuf).unwrap();
+    // Decrement hop_limit by 1 to simulate a 2-hop relayed beacon (observed in keystore, NOT hop-0).
+    let mut rh_hdr = FrameHeader::decode(&bbuf[..rh_len], LORA_MAX_FRAME_LEN).unwrap();
+    rh_hdr.hop_limit = 2;
+    rh_hdr.encode(&mut bbuf).unwrap();
+    let rh_rep = rx(&mut relay, &bbuf[..rh_len], 380_000);
+    assert!(matches!(rh_rep.event, RxEvent::BeaconAccepted { .. }));
+    assert!(
+        relay.keystore().get(&remote_honest_id).is_some(),
+        "precondition: honest multi-hop sender must be keystore-observed"
+    );
+    assert!(
+        !relay.keystore().get(&remote_honest_id).unwrap().pinned,
+        "precondition: honest multi-hop sender is unpinned"
+    );
+
+    let mk_opaque = |src_id: [u8; 8], seq: u32| {
+        let hdr = FrameHeader {
+            hop_limit: 2,
+            transit_flags: 0,
+            next_hop: 0,
+            relay_id: 0,
+            frame_type: FrameType::DmData,
+            hop_start: 2,
+            want_ack: false,
+            ok_to_bridge: false,
+            is_broadcast: false,
+            qos_class: 1,
+            src_id,
+            dst_tag: [0xBA, 0xAD, 0xF0, 0x0D],
+            epoch: 1,
+            seq,
+        };
+        let mut frame = [0u8; 48];
+        hdr.encode(&mut frame).unwrap();
+        frame[kestrel_core::wire::HEADER_LEN..48].fill(seq as u8);
+        frame
+    };
+    let mut unknown_opaque_relayed = 0u32;
+    for idx in 0..5u32 {
+        let mut unk_id = [0xE0u8; 8];
+        unk_id[7] = idx as u8;
+        for seq in 1..=4u32 {
+            let f = mk_opaque(unk_id, seq + idx * 10);
+            if !rx(&mut relay, &f, 400_000).relay.is_empty() {
+                unknown_opaque_relayed += 1;
+            }
+        }
+    }
+    assert_eq!(
+        unknown_opaque_relayed, 10,
+        "N2-3b: unknown random-ID flood must saturate exactly the 10/20 unknown half, got {unknown_opaque_relayed}"
+    );
+    let remote_f = mk_opaque(remote_honest_id, 98);
+    assert!(
+        !rx(&mut relay, &remote_f, 400_050).relay.is_empty(),
+        "N2-3b: unpinned multi-hop keystore-observed peer must survive unknown-ID flood at bridge"
+    );
+    let bob_f = mk_opaque(*bob_id.node_id(), 99);
+    assert!(
+        !rx(&mut relay, &bob_f, 400_100).relay.is_empty(),
+        "N2-3b: pinned Bob opaque relay must survive unknown-ID opaque flood"
+    );
+}
+
+/// N2-3a dedicated `group_relay_limiter` enforcement (`RelayAuthClass::Group`):
+/// - Single group insider sending 5 frames within 10 s: first 4 relay, 5th is dropped (4/src cap).
+/// - Five distinct group insiders sending 4 frames each within 10 s (20 total) saturate the global
+///   20/10s cap so a 6th idle insider's 1st frame is dropped, then relays again once the 10 s
+///   window expires. Kills `RelayAuthClass::Group => true`.
+#[test]
+fn n2_3a_group_relay_limiter_enforces_per_source_and_global_caps() {
+    let mut relay = mk_node("n23a-grp-relay", NodeRole::Client);
+    let grp_psk = kestrel_core::crypto::blake2s_256(b"n23a-grp-cap-psk");
+    let gid = [0x54u8; 32];
+    relay
+        .install_group(
+            GroupChannel::<16>::new(gid, GroupMode::SymmetricGroup, Some(grp_psk)).unwrap(),
+        )
+        .unwrap();
+
+    let mut members: Vec<(Node, usize)> = (0..6u32)
+        .map(|i| {
+            let tag = format!("n23a-grp-m{i}");
+            let id = make_id(&tag);
+            pin(&mut relay, &id);
+            let mut n = mk_node(&tag, NodeRole::Client);
+            let g = n
+                .install_group(
+                    GroupChannel::<16>::new(gid, GroupMode::SymmetricGroup, Some(grp_psk)).unwrap(),
+                )
+                .unwrap();
+            (n, g)
+        })
+        .collect();
+
+    let mut gbuf = [0u8; LORA_MAX_FRAME_LEN];
+
+    // 1. Per-source cap (4 / 10 s): 1st..4th frames from member 0 relay; 5th is dropped.
+    let mut m0_relayed = 0u32;
+    for i in 0..5u64 {
+        let (m0, g0) = &mut members[0];
+        let len = m0
+            .send_group(
+                *g0,
+                &text_cbor(&format!("m0-burst-{i}")),
+                3,
+                false,
+                &mut gbuf,
+            )
+            .unwrap();
+        let rep = rx(&mut relay, &gbuf[..len], 50_000 + i * 20);
+        assert!(
+            matches!(rep.event, RxEvent::GroupDelivered { .. }),
+            "frame {i} must still deliver locally"
+        );
+        if !rep.relay.is_empty() {
+            m0_relayed += 1;
+        }
+        if i < 4 {
+            assert!(
+                !rep.relay.is_empty(),
+                "N2-3a group cap: frame {i} of 4 must relay"
+            );
+        } else {
+            assert!(
+                rep.relay.is_empty(),
+                "N2-3a group cap: 5th frame from one member in 10 s must NOT relay"
+            );
+        }
+    }
+    assert_eq!(m0_relayed, 4);
+
+    // 2. Global cap (20 / 10 s): after the 10 s window rolls, 5 members send 4 frames each (20
+    //    total); a 6th member with 0 prior frames is blocked by the global 20/10s cap.
+    let mut global_relayed = 0u32;
+    let mut t = 70_000u64;
+    for (idx, (member, g_idx)) in members.iter_mut().take(5).enumerate() {
+        for seq in 0..4u32 {
+            let len = member
+                .send_group(
+                    *g_idx,
+                    &text_cbor(&format!("global-{idx}-{seq}")),
+                    3,
+                    false,
+                    &mut gbuf,
+                )
+                .unwrap();
+            let rep = rx(&mut relay, &gbuf[..len], t);
+            t += 20;
+            assert!(matches!(rep.event, RxEvent::GroupDelivered { .. }));
+            assert!(
+                !rep.relay.is_empty(),
+                "N2-3a global group cap: frame ({idx},{seq}) within 20/10s budget must relay"
+            );
+            global_relayed += 1;
+        }
+    }
+    assert_eq!(global_relayed, 20);
+
+    let (m5, g5) = &mut members[5];
+    let len_21 = m5
+        .send_group(*g5, &text_cbor("global-21st-dropped"), 3, false, &mut gbuf)
+        .unwrap();
+    let rep_21 = rx(&mut relay, &gbuf[..len_21], t);
+    assert!(matches!(rep_21.event, RxEvent::GroupDelivered { .. }));
+    assert!(
+        rep_21.relay.is_empty(),
+        "N2-3a global group cap: 21st group frame within 10 s must NOT relay"
+    );
+
+    // 3. Recovery after 10 s window expires: member 5 relays again cleanly.
+    let len_after = m5
+        .send_group(*g5, &text_cbor("global-after-window"), 3, false, &mut gbuf)
+        .unwrap();
+    let rep_after = rx(&mut relay, &gbuf[..len_after], t + 10_001);
+    assert!(matches!(rep_after.event, RxEvent::GroupDelivered { .. }));
+    assert!(
+        !rep_after.relay.is_empty(),
+        "N2-3a group cap must recover once the 10 s window rolls"
+    );
+}
+
+/// N2-1c withdrawal + node-side `maybe_build_relay` duty-refusal rollback (checklist items 4 & 7):
+/// 1. Direct `r = 0` (`last_rx_hops = Some(0)`, `hop_start = 3`) sender retry fired via
+///    `poll_reliable_dm_retry` at `< 4,500 ms` MUST be admitted by a relay (`N2-1c` withdrawn).
+/// 2. When `KestrelNode::maybe_build_relay` refuses a `Fallback` / `Retry` relay because the
+///    70% relay duty share is exhausted, it rolls back the `RelaySeenRing` grant so the exact
+///    same frame STILL relays once the hourly duty window rolls forward!
+#[test]
+#[allow(clippy::too_many_lines)]
+fn n2_1_r0_direct_attempt2_and_node_duty_refusal_rollback() {
+    use kestrel_core::wire::TRANSIT_FALLBACK_FLOOD;
+
+    let alice_id = make_id("n2r0-alice");
+    let bob_id = make_id("n2r0-bob");
+    let mut alice = mk_node("n2r0-alice", NodeRole::Client);
+    let mut bob = mk_node("n2r0-bob", NodeRole::Client);
+    let mut relay = mk_node("n2r0-relay", NodeRole::Client);
+
+    pin(&mut alice, &bob_id);
+    pin(&mut bob, &alice_id);
+    let (sa, sb) = handshake(&alice_id, &bob_id, "n2r0-dm");
+    alice.install_dm_session(*bob_id.node_id(), sa).unwrap();
+    bob.install_dm_session(*alice_id.node_id(), sb).unwrap();
+
+    // Teach Alice `last_rx_hops = Some(0)` by receiving one direct 0-hop DM from Bob.
+    let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+    let b0_len = bob
+        .send_dm_directed(
+            *alice_id.node_id(),
+            &text_cbor("hi-direct"),
+            3,
+            false,
+            false,
+            None,
+            1_000,
+            false,
+            &mut buf,
+        )
+        .unwrap();
+    assert!(matches!(
+        rx(&mut alice, &buf[..b0_len], 1_050).event,
+        RxEvent::DmDelivered { .. }
+    ));
+
+    // Alice sends reliable DM Attempt 1 (`hop_start = 3`, `effective_relays == 0`) -> relay airs it.
+    let dm_len = alice
+        .send_dm_directed(
+            *bob_id.node_id(),
+            &text_cbor("r0-retry-check"),
+            3,
+            true,
+            false,
+            None,
+            10_000,
+            false,
+            &mut buf,
+        )
+        .unwrap();
+    let att1 = buf[..dm_len].to_vec();
+    let r1 = rx(&mut relay, &att1, 10_100);
+    assert!(!r1.relay.is_empty(), "Attempt 1 must relay cleanly");
+
+    // Poll Alice's real `poll_reliable_dm_retry` until Attempt 2 fires -> must fire < 4,500 ms
+    // AND relay MUST admit Attempt 2 (`N2-1c` withdrawn)!
+    let mut retry_buf = [0u8; LORA_MAX_FRAME_LEN];
+    let mut t = 10_500u64;
+    let att2 = loop {
+        if let Some(rtx) = alice.poll_reliable_dm_retry(t, &mut retry_buf) {
+            break rtx;
+        }
+        t += 50;
+        assert!(t < 14_500, "r=0 Attempt 2 must fire before 4,500 ms");
+    };
+    assert_eq!(att2.attempt, 2);
+    let r2 = rx(&mut relay, &retry_buf[..att2.frame_len], t + 100);
+    assert!(
+        !r2.relay.is_empty(),
+        "N2-1c withdrawn: relay MUST admit honest r=0 Attempt 2 fired at Δt={} ms",
+        (t + 100) - 10_100
+    );
+
+    // --- Item 7: Node-side `maybe_build_relay` duty-refusal rollback ---
+    // EU 1% duty (`10 permille` -> 36,000 ms/hr total, 25,200 ms/hr relay share).
+    // Fill ~95% of relay share in minutes 0..2, admit `att1` at minute 58 (`3_480_000`), top off
+    // the remaining relay share so `fb` is duty-refused inside minute 59, then advance to minute 63
+    // (`3_780_000`: minute 0..2 rotates out while `300 s < 600 s` stays strictly inside
+    // `RelaySeenRing` TTL!).
+    let mut eu_relay =
+        KestrelNode::<16, 8, 2>::new(make_id("n2-eu-duty-relay"), NodeRole::Client, 1, 10).unwrap();
+    eu_relay.set_lora_tx_enabled(true);
+    let mut pt = [0u8; 256];
+    let mut ack = [0u8; LORA_MAX_FRAME_LEN];
+    let mut rly = [0u8; LORA_MAX_FRAME_LEN];
+    let mut fb = att1.clone();
+    fb[1] |= TRANSIT_FALLBACK_FLOOD;
+
+    eu_relay.tick(1_000);
+    while eu_relay.lora_duty_budget_ms().0 < 20_000 {
+        eu_relay.record_tx_airtime(200);
+    }
+    let t_att1 = 3_480_000u64;
+    eu_relay.tick(t_att1);
+    let r_a1 = eu_relay.on_rx_frame(&att1, 6.0, t_att1, &mut pt, &mut ack, &mut rly);
+    assert!(r_a1.relay_len > 0, "att1 must admit before duty exhaustion");
+    while eu_relay.lora_duty_budget_ms().0 < eu_relay.lora_duty_budget_ms().1 {
+        eu_relay.record_tx_airtime(200);
+    }
+    let ref_b = eu_relay.security_counters().duty_cycle_refusals;
+    let r_fb_refused = eu_relay.on_rx_frame(&fb, 6.0, t_att1 + 10_000, &mut pt, &mut ack, &mut rly);
+    assert_eq!(r_fb_refused.relay_len, 0);
+    assert!(
+        eu_relay.security_counters().duty_cycle_refusals > ref_b,
+        "fallback must be refused specifically by duty_cycle"
+    );
+
+    eu_relay.tick(3_780_000);
+    let r_fb_after = eu_relay.on_rx_frame(&fb, 6.0, 3_780_000, &mut pt, &mut ack, &mut rly);
+    assert!(
+        r_fb_after.relay_len > 0
+            && matches!(
+                r_fb_after.relay_grant,
+                kestrel_core::routing::RelayGrant::Fallback { .. }
+            ),
+        "Item 7: maybe_build_relay duty refusal MUST roll back RelayGrant::Fallback inside ring TTL (got {:?})",
+        r_fb_after.relay_grant
     );
 }

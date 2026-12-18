@@ -595,19 +595,63 @@ pub fn lora_airtime_ms(
 }
 
 /// Minimum cooldown (ms) before a relay forwards a timed retry of the same `want_ack` DM digest (`KA-04`).
+///
+/// Kept flat at `1,500 ms` (`N2-1c` hop-scaling withdrawn so `r = 0` direct-link Attempt 2 retries
+/// at `2,200 + 2*airtime + jitter` are never suppressed; `N2-1a` `fallback_best_hop_limit` +
+/// `N2-1b` rollback carry anti-burn protection).
 pub const RETRY_RELAY_COOLDOWN_MS: u64 = 1_500;
 /// Hard cap on timed retry re-forwards per digest in `RelaySeenRing` (`KA-04`).
 pub const MAX_RETRY_RELAYS: u8 = 2;
 
+/// Classification of the `RelaySeenRing` allowance granted when admitting a relay frame (`N2-1`).
+///
+/// Carried on queued TX slots so cancelling or dropping a queued relay before it actually goes
+/// on air can roll back unspent retry / fallback / hop-upgrade allowances via
+/// [`RelaySeenRing::rollback_grant`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayGrant {
+    /// No relay allowance was granted (or non-relay frame).
+    None,
+    /// Initial admission of a new digest (or expired-TTL refresh).
+    Initial,
+    /// Single anti-eclipse hop-limit upgrade (`KA-37`).
+    HopUpgrade {
+        /// Prior `best_hop_limit` before this upgrade.
+        prev_best_hop_limit: u8,
+        /// Prior `relayed` flag before this upgrade.
+        prev_relayed: bool,
+        /// Prior `last_relay_ms` before this upgrade.
+        prev_last_relay_ms: u64,
+    },
+    /// Ascending `TRANSIT_FALLBACK_FLOOD` allowance (`KA-04` / `KC-58` / `N2-1a`).
+    Fallback {
+        /// Prior `fallback_best_hop_limit` before this fallback grant.
+        prev_fallback_best_hop_limit: u8,
+        /// Prior `relayed` flag before this fallback grant.
+        prev_relayed: bool,
+        /// Prior `last_relay_ms` before this fallback grant.
+        prev_last_relay_ms: u64,
+    },
+    /// Bounded timed retry allowance for `want_ack` `DM_DATA` (`KA-04`).
+    Retry {
+        /// Prior `last_relay_ms` before this retry grant.
+        prev_last_relay_ms: u64,
+    },
+}
+
 #[derive(Clone, Copy)]
-#[allow(clippy::struct_excessive_bools)]
 struct RelaySeenEntry {
     used: bool,
     digest: [u8; 12],
     best_hop_limit: u8,
+    /// Highest `hop_limit` already relayed with `TRANSIT_FALLBACK_FLOOD` (`0` = none yet,
+    /// `<= LORA_MAX_HOPS`). Replaces 1-bit `fallback_relayed` (`N2-1a`) so degraded `hop_limit=1`
+    /// copies cannot burn higher-hop honest fallback, pre-race inflated Attempt 1 cannot block
+    /// honest 1-hop fallback, and direct->1-hop fade works while bounding fallback to `<= 3`
+    /// strictly ascending steps.
+    fallback_best_hop_limit: u8,
     relayed: bool,
     hop_upgraded: bool,
-    fallback_relayed: bool,
     retry_relays: u8,
     last_ms: u64,
     last_relay_ms: u64,
@@ -619,9 +663,9 @@ impl RelaySeenEntry {
             used: false,
             digest: [0u8; 12],
             best_hop_limit: 0,
+            fallback_best_hop_limit: 0,
             relayed: false,
             hop_upgraded: false,
-            fallback_relayed: false,
             retry_relays: 0,
             last_ms: 0,
             last_relay_ms: 0,
@@ -690,7 +734,9 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                         return false;
                     }
                     if is_fallback
-                        && !e.fallback_relayed
+                        && hdr.hop_limit > e.fallback_best_hop_limit
+                        && hdr.hop_limit <= hdr.hop_start
+                        && hdr.hop_limit <= LORA_MAX_HOPS
                         && (!e.relayed
                             || now_ms.saturating_sub(e.last_relay_ms) >= RETRY_RELAY_COOLDOWN_MS)
                     {
@@ -702,7 +748,7 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                         // Longer-path timed retry: require >= 6 s separation so immediate
                         // downstream rebroadcast echoes (< 4 s) stay suppressed (`KC-07`), while
                         // genuine longer-path retries still forward (`KA-04`, `KC-58`).
-                        RETRY_RELAY_COOLDOWN_MS.max(6_000)
+                        6_000
                     };
                     if hdr.frame_type == FrameType::DmData
                         && hdr.want_ack
@@ -720,16 +766,23 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
 
     /// Evaluate whether `frame` should be relayed (new frame, anti-eclipse hop upgrade,
     /// single `TRANSIT_FALLBACK_FLOOD` transition, or bounded timed `want_ack` DM retry).
-    #[allow(clippy::too_many_lines)]
     pub fn evaluate_relay(&mut self, frame: &[u8], now_ms: u64) -> bool {
+        self.evaluate_relay_with_grant(frame, now_ms) != RelayGrant::None
+    }
+
+    /// Like [`Self::evaluate_relay`], returning the exact [`RelayGrant`] admitted so callers
+    /// that queue relays behind CSMA backoff can call [`Self::rollback_grant`] if the queued
+    /// relay is cancelled or dropped before transmitting (`N2-1`).
+    #[allow(clippy::too_many_lines)]
+    pub fn evaluate_relay_with_grant(&mut self, frame: &[u8], now_ms: u64) -> RelayGrant {
         let Ok(hdr) = FrameHeader::decode(frame, LORA_MAX_FRAME_LEN) else {
-            return false;
+            return RelayGrant::None;
         };
         if hdr.frame_type == FrameType::LinkControl {
-            return false;
+            return RelayGrant::None;
         }
         let Some(digest) = Self::frame_digest(frame) else {
-            return false;
+            return RelayGrant::None;
         };
         let is_fallback = (hdr.transit_flags & TRANSIT_FALLBACK_FLOOD) != 0;
 
@@ -748,57 +801,80 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                 if now_ms.saturating_sub(e.last_ms) >= self.ttl_ms {
                     let can_relay = hdr.hop_limit > 0;
                     e.best_hop_limit = hdr.hop_limit;
+                    e.fallback_best_hop_limit = if can_relay && is_fallback {
+                        hdr.hop_limit.min(LORA_MAX_HOPS)
+                    } else {
+                        0
+                    };
                     e.relayed = can_relay;
                     e.hop_upgraded = false;
-                    e.fallback_relayed = can_relay && is_fallback;
                     e.retry_relays = 0;
                     e.last_ms = now_ms;
                     if can_relay {
                         e.last_relay_ms = now_ms;
+                        return RelayGrant::Initial;
                     }
-                    return can_relay;
+                    return RelayGrant::None;
                 }
                 // Anti-eclipse hop upgrade (KA-37, bounded to once per digest so an attacker
-                // cannot repeatedly trigger relays, burn `fallback_relayed`, or reset
+                // cannot repeatedly trigger relays, burn fallback allowance, or reset
                 // `last_relay_ms` to starve honest attempt 2 / attempt 3 retries — KC-58).
                 if !e.hop_upgraded
                     && hdr.hop_limit > e.best_hop_limit
                     && hdr.hop_limit <= hdr.hop_start
                     && hdr.hop_limit > 0
                 {
-                    let was_relayed = e.relayed;
+                    let prev_best_hop_limit = e.best_hop_limit;
+                    let prev_relayed = e.relayed;
+                    let prev_last_relay_ms = e.last_relay_ms;
                     e.best_hop_limit = hdr.hop_limit;
                     e.hop_upgraded = true;
                     e.relayed = true;
                     e.last_ms = now_ms;
-                    if !was_relayed {
+                    if !prev_relayed {
                         e.last_relay_ms = now_ms;
                     }
-                    return true;
+                    return RelayGrant::HopUpgrade {
+                        prev_best_hop_limit,
+                        prev_relayed,
+                        prev_last_relay_ms,
+                    };
                 }
-                // KA-04 / KC-58: permit ONE additional relay when TRANSIT_FALLBACK_FLOOD transitions
-                // 0->1 after the retry cooldown (so an early injected fallback copy immediately
-                // after attempt 1 cannot consume the fallback allowance before attempt 3!).
+                // KA-04 / KC-58 / N2-1a: admit `TRANSIT_FALLBACK_FLOOD` strictly on ascending
+                // `hop_limit > e.fallback_best_hop_limit` (capped at `<= LORA_MAX_HOPS`, flat
+                // `1,500 ms` cooldown). Degraded `hop_limit = 1` replays cannot burn higher-hop
+                // (`2`/`3`) honest fallbacks, pre-race inflated `hop_limit = 3` on Attempt 1 cannot
+                // block honest 1-hop fallback (`hop_limit = 2`), and direct->1-hop fade works while
+                // fallback remains strictly bounded (`<= 3` ascending steps).
                 if is_fallback
-                    && !e.fallback_relayed
                     && hdr.hop_limit > 0
+                    && hdr.hop_limit > e.fallback_best_hop_limit
+                    && hdr.hop_limit <= hdr.hop_start
+                    && hdr.hop_limit <= LORA_MAX_HOPS
                     && (!e.relayed
                         || now_ms.saturating_sub(e.last_relay_ms) >= RETRY_RELAY_COOLDOWN_MS)
                 {
-                    e.fallback_relayed = true;
+                    let prev_fallback_best_hop_limit = e.fallback_best_hop_limit;
+                    let prev_relayed = e.relayed;
+                    let prev_last_relay_ms = e.last_relay_ms;
+                    e.fallback_best_hop_limit = hdr.hop_limit;
                     e.relayed = true;
                     e.last_ms = now_ms;
                     e.last_relay_ms = now_ms;
-                    return true;
+                    return RelayGrant::Fallback {
+                        prev_fallback_best_hop_limit,
+                        prev_relayed,
+                        prev_last_relay_ms,
+                    };
                 }
-                // KA-04 / KC-07 / KC-58: permit bounded timed retries for reliable `want_ack`
-                // DM_DATA frames. Immediate downstream rebroadcast echoes (< 6 s with lower
-                // `hop_limit`) are still rejected (`KC-07`), while honest longer-path retries
-                // arriving >= 6 s later are forwarded (`KA-04`).
+                // KA-04 / KC-07 / KC-58 / N2-1: permit bounded timed retries for reliable
+                // `want_ack` DM_DATA frames. Immediate downstream rebroadcast echoes (< 6 s with
+                // lower `hop_limit`) stay suppressed (`KC-07`), while honest longer-path retries
+                // arriving >= 6 s later still forward (`KA-04`).
                 let retry_cooldown = if hdr.hop_limit >= e.best_hop_limit {
                     RETRY_RELAY_COOLDOWN_MS
                 } else {
-                    RETRY_RELAY_COOLDOWN_MS.max(6_000)
+                    6_000
                 };
                 if hdr.frame_type == FrameType::DmData
                     && hdr.want_ack
@@ -806,20 +882,25 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                     && e.retry_relays < MAX_RETRY_RELAYS
                     && now_ms.saturating_sub(e.last_relay_ms) >= retry_cooldown
                 {
+                    let prev_last_relay_ms = e.last_relay_ms;
                     e.retry_relays = e.retry_relays.saturating_add(1);
                     e.relayed = true;
                     e.last_ms = now_ms;
                     e.last_relay_ms = now_ms;
-                    return true;
+                    return RelayGrant::Retry { prev_last_relay_ms };
                 }
                 e.last_ms = now_ms;
-                return false;
+                return RelayGrant::None;
             }
         }
 
         let can_relay = hdr.hop_limit > 0;
         if CAP == 0 {
-            return can_relay;
+            return if can_relay {
+                RelayGrant::Initial
+            } else {
+                RelayGrant::None
+            };
         }
         if self.len >= CAP {
             self.entries.copy_within(1.., 0);
@@ -830,16 +911,73 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                 used: true,
                 digest,
                 best_hop_limit: hdr.hop_limit,
+                fallback_best_hop_limit: if can_relay && is_fallback {
+                    hdr.hop_limit.min(LORA_MAX_HOPS)
+                } else {
+                    0
+                },
                 relayed: can_relay,
                 hop_upgraded: false,
-                fallback_relayed: can_relay && is_fallback,
                 retry_relays: 0,
                 last_ms: now_ms,
                 last_relay_ms: if can_relay { now_ms } else { 0 },
             };
             self.len += 1;
         }
-        can_relay
+        if can_relay {
+            RelayGrant::Initial
+        } else {
+            RelayGrant::None
+        }
+    }
+
+    /// Roll back a `Fallback`, `Retry`, or `HopUpgrade` allowance when a queued relay is
+    /// cancelled or dropped before reaching the air (`N2-1`). `Initial` admissions stay
+    /// recorded so immediate duplicate echoes cannot re-flood Attempt 1.
+    pub fn rollback_grant(&mut self, frame: &[u8], grant: RelayGrant) -> bool {
+        if matches!(grant, RelayGrant::None | RelayGrant::Initial) {
+            return false;
+        }
+        let Some(digest) = Self::frame_digest(frame) else {
+            return false;
+        };
+        for i in 0..self.len {
+            if let Some(e) = self.entries.get_mut(i) {
+                if e.used && e.digest == digest {
+                    match grant {
+                        RelayGrant::None | RelayGrant::Initial => return false,
+                        RelayGrant::HopUpgrade {
+                            prev_best_hop_limit,
+                            prev_relayed,
+                            prev_last_relay_ms,
+                        } => {
+                            e.hop_upgraded = false;
+                            e.best_hop_limit = e.best_hop_limit.min(prev_best_hop_limit);
+                            e.relayed = e.relayed && prev_relayed;
+                            e.last_relay_ms = e.last_relay_ms.min(prev_last_relay_ms);
+                            return true;
+                        }
+                        RelayGrant::Fallback {
+                            prev_fallback_best_hop_limit,
+                            prev_relayed,
+                            prev_last_relay_ms,
+                        } => {
+                            e.fallback_best_hop_limit =
+                                e.fallback_best_hop_limit.min(prev_fallback_best_hop_limit);
+                            e.relayed = e.relayed && prev_relayed;
+                            e.last_relay_ms = e.last_relay_ms.min(prev_last_relay_ms);
+                            return true;
+                        }
+                        RelayGrant::Retry { prev_last_relay_ms } => {
+                            e.retry_relays = e.retry_relays.saturating_sub(1);
+                            e.last_relay_ms = e.last_relay_ms.min(prev_last_relay_ms);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// RFC-0004 §3.1 Duplicate Relay Cancellation check.
@@ -871,6 +1009,15 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
             return false;
         }
         if o_hdr.hop_limit > q_hdr.hop_limit {
+            return false;
+        }
+        // N2-2: An overheard copy directed to a different (or dead) handle without
+        // `TRANSIT_FALLBACK_FLOOD` will be dropped by non-matching listeners and must never
+        // cancel a queued managed flood (`q_hdr.next_hop == 0`) or a different directed relay.
+        if o_hdr.next_hop != 0
+            && (o_hdr.transit_flags & TRANSIT_FALLBACK_FLOOD) == 0
+            && o_hdr.next_hop != q_hdr.next_hop
+        {
             return false;
         }
         matches!(
@@ -2353,6 +2500,7 @@ pub struct OpaqueRelayLimiter<const MAX_SOURCES: usize> {
     max_global: u16,
     global_window_start_ms: u64,
     global_count: u16,
+    unknown_global_count: u16,
     sources: [RateBucket; MAX_SOURCES],
 }
 
@@ -2366,6 +2514,7 @@ impl<const MAX_SOURCES: usize> OpaqueRelayLimiter<MAX_SOURCES> {
             max_global,
             global_window_start_ms: 0,
             global_count: 0,
+            unknown_global_count: 0,
             sources: [RateBucket::empty(); MAX_SOURCES],
         }
     }
@@ -2376,19 +2525,41 @@ impl<const MAX_SOURCES: usize> OpaqueRelayLimiter<MAX_SOURCES> {
         Self::new(10_000, 4, 20)
     }
 
-    /// Evaluate and consume 1 relay token for `src_id` at `now_ms`.
+    /// Evaluate and consume 1 relay token for `src_id` at `now_ms` (treats source as known).
     pub fn allow(&mut self, src_id: [u8; 8], now_ms: u64) -> bool {
+        self.allow_classified(src_id, true, now_ms)
+    }
+
+    /// Evaluate and consume 1 relay token for `src_id` at `now_ms`, partitioning `max_global`
+    /// so unknown-source floods cannot consume more than half the global budget (`N2-3` / `KST-17`
+    /// precedent), reserving at least half exclusively for known/established sources.
+    pub fn allow_classified(
+        &mut self,
+        src_id: [u8; 8],
+        is_known_source: bool,
+        now_ms: u64,
+    ) -> bool {
         if self.global_count == 0
             || now_ms.saturating_sub(self.global_window_start_ms) >= self.window_ms
         {
             self.global_window_start_ms = now_ms;
             self.global_count = 0;
+            self.unknown_global_count = 0;
         }
         if self.global_count >= self.max_global {
             return false;
         }
+        if !is_known_source {
+            let unknown_cap = (self.max_global / 2).max(1);
+            if self.unknown_global_count >= unknown_cap {
+                return false;
+            }
+        }
         if MAX_SOURCES == 0 {
             self.global_count = self.global_count.saturating_add(1);
+            if !is_known_source {
+                self.unknown_global_count = self.unknown_global_count.saturating_add(1);
+            }
             return true;
         }
 
@@ -2404,6 +2575,9 @@ impl<const MAX_SOURCES: usize> OpaqueRelayLimiter<MAX_SOURCES> {
                 }
                 slot.count = slot.count.saturating_add(1);
                 self.global_count = self.global_count.saturating_add(1);
+                if !is_known_source {
+                    self.unknown_global_count = self.unknown_global_count.saturating_add(1);
+                }
                 return true;
             }
         }
@@ -2433,6 +2607,9 @@ impl<const MAX_SOURCES: usize> OpaqueRelayLimiter<MAX_SOURCES> {
             };
         }
         self.global_count = self.global_count.saturating_add(1);
+        if !is_known_source {
+            self.unknown_global_count = self.unknown_global_count.saturating_add(1);
+        }
         true
     }
 }
@@ -3918,5 +4095,255 @@ mod tests {
             !(applied && second.is_some()),
             "R4-g: one arming must not yield both a confirm and a second token"
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn n2_1_degraded_fallback_cannot_burn_allowance_and_rollback_restores_grants() {
+        let mut ring = RelaySeenRing::<16>::new(600_000);
+        let mk_dm = |hop_limit: u8, transit_flags: u8| {
+            let hdr = FrameHeader {
+                hop_limit,
+                transit_flags,
+                next_hop: 0,
+                relay_id: 0,
+                frame_type: FrameType::DmData,
+                hop_start: 3,
+                want_ack: true,
+                ok_to_bridge: false,
+                is_broadcast: false,
+                qos_class: 1,
+                src_id: [0x11u8; 8],
+                dst_tag: [0x22u8; 4],
+                epoch: 1,
+                seq: 7,
+            };
+            let mut buf = [0u8; 48];
+            hdr.encode(&mut buf).unwrap_or_else(|_| unreachable!());
+            buf[HEADER_LEN..48].fill(0x5A);
+            buf
+        };
+
+        let att1 = mk_dm(3, 0);
+        assert_eq!(
+            ring.evaluate_relay_with_grant(&att1, 10_000),
+            RelayGrant::Initial
+        );
+
+        // N2-1(a): Degraded `hop_limit = 1` + `TRANSIT_FALLBACK_FLOOD` only raises
+        // `fallback_best_hop_limit` to `1` (duplicate `hop_limit = 1` suppressed) and MUST NOT
+        // block higher-hop honest fallback (`hop_limit = 2` or `3`)!
+        let bad_fb1 = mk_dm(1, TRANSIT_FALLBACK_FLOOD);
+        assert!(ring.would_suppress(&bad_fb1, 11_000)); // < 1,500 ms cooldown
+        let g_fb1 = ring.evaluate_relay_with_grant(&bad_fb1, 11_600);
+        assert!(matches!(
+            g_fb1,
+            RelayGrant::Fallback {
+                prev_fallback_best_hop_limit: 0,
+                prev_relayed: true,
+                prev_last_relay_ms: 10_000
+            }
+        ));
+        // Duplicate `hop_limit = 1` fallback is now suppressed.
+        assert!(ring.would_suppress(&bad_fb1, 15_000));
+        // Rollback restores `fallback_best_hop_limit = 0` and `last_relay_ms = 10_000`.
+        assert!(ring.rollback_grant(&bad_fb1, g_fb1));
+
+        // Even if degraded `hop_limit = 1` fallback actually airs (not rolled back), honest
+        // 1-hop (`hop_limit = 2`) and direct (`hop_limit = 3`) fallbacks BOTH still admit!
+        assert!(matches!(
+            ring.evaluate_relay_with_grant(&bad_fb1, 11_600),
+            RelayGrant::Fallback { .. }
+        ));
+        let fb_h2 = mk_dm(2, TRANSIT_FALLBACK_FLOOD);
+        assert!(!ring.would_suppress(&fb_h2, 13_200));
+        let g_fb2 = ring.evaluate_relay_with_grant(&fb_h2, 13_200);
+        assert!(matches!(
+            g_fb2,
+            RelayGrant::Fallback {
+                prev_fallback_best_hop_limit: 1,
+                ..
+            }
+        ));
+        // Roll back `fb_h2` and `bad_fb1` in LIFO order -> restores `0` cleanly.
+        assert!(ring.rollback_grant(&fb_h2, g_fb2));
+        assert!(ring.rollback_grant(&bad_fb1, g_fb1));
+
+        // N2-1(b): Retry admitted at flat 1,500 ms (`N2-1c` withdrawn) and rolled back on cancel
+        // restores allowance AND `last_relay_ms`; repeated replay+cancel cannot exhaust Attempt 2
+        // or Attempt 3 fallback.
+        for t in [11_600u64, 12_000, 13_000] {
+            let g = ring.evaluate_relay_with_grant(&att1, t);
+            assert!(matches!(
+                g,
+                RelayGrant::Retry {
+                    prev_last_relay_ms: 10_000
+                }
+            ));
+            assert!(ring.rollback_grant(&att1, g));
+        }
+        let fb_full = mk_dm(3, TRANSIT_FALLBACK_FLOOD);
+        let g_fb = ring.evaluate_relay_with_grant(&fb_full, 13_500);
+        assert!(matches!(
+            g_fb,
+            RelayGrant::Fallback {
+                prev_fallback_best_hop_limit: 0,
+                prev_relayed: true,
+                prev_last_relay_ms: 10_000
+            }
+        ));
+        assert!(ring.rollback_grant(&fb_full, g_fb));
+
+        // Honest Attempt 2 & Attempt 3 fallback both admit cleanly; once `hop_limit = 3` fallback
+        // airs, no further fallback step is permitted (`<= LORA_MAX_HOPS` ascending bound).
+        assert!(!ring.would_suppress(&att1, 14_000));
+        assert!(matches!(
+            ring.evaluate_relay_with_grant(&att1, 14_000),
+            RelayGrant::Retry { .. }
+        ));
+        assert!(!ring.would_suppress(&fb_full, 16_000));
+        assert!(matches!(
+            ring.evaluate_relay_with_grant(&fb_full, 16_000),
+            RelayGrant::Fallback { .. }
+        ));
+        // Second `fb_full` does NOT get another `Fallback` grant (falls through to remaining
+        // `Retry` #2 slot only); once `retry_relays == MAX_RETRY_RELAYS`, fully suppressed!
+        assert!(matches!(
+            ring.evaluate_relay_with_grant(&fb_full, 20_000),
+            RelayGrant::Retry { .. }
+        ));
+        assert!(ring.would_suppress(&fb_full, 25_000));
+
+        // Direct->1-hop fade & pre-race inflated Attempt 1 (`hop_limit = 3` first, then honest
+        // 1-hop `TRANSIT_FALLBACK_FLOOD` at `hop_limit = 2` -> MUST admit!).
+        let mut ring_fade = RelaySeenRing::<8>::new(600_000);
+        assert_eq!(
+            ring_fade.evaluate_relay_with_grant(&att1, 1_000),
+            RelayGrant::Initial
+        );
+        assert!(!ring_fade.would_suppress(&fb_h2, 3_000));
+        assert!(matches!(
+            ring_fade.evaluate_relay_with_grant(&fb_h2, 3_000),
+            RelayGrant::Fallback {
+                prev_fallback_best_hop_limit: 0,
+                ..
+            }
+        ));
+
+        // KC-58 preservation: initial hop_limit = 2, attacker bumps best_hop_limit -> 3 via
+        // hop_upgrade, honest Attempt 3 fallback at hop_limit = 2 still admits.
+        let mut ring2 = RelaySeenRing::<8>::new(600_000);
+        let h2 = mk_dm(2, 0);
+        let h3_upg = mk_dm(3, 0);
+        let h2_fb = mk_dm(2, TRANSIT_FALLBACK_FLOOD);
+        assert_eq!(
+            ring2.evaluate_relay_with_grant(&h2, 1_000),
+            RelayGrant::Initial
+        );
+        assert!(matches!(
+            ring2.evaluate_relay_with_grant(&h3_upg, 1_100),
+            RelayGrant::HopUpgrade { .. }
+        ));
+        assert!(!ring2.would_suppress(&h2_fb, 10_000));
+        assert!(matches!(
+            ring2.evaluate_relay_with_grant(&h2_fb, 10_000),
+            RelayGrant::Fallback { .. }
+        ));
+    }
+
+    #[test]
+    fn n2_2_overheard_directed_copy_cannot_cancel_queued_flood_or_other_next_hop() {
+        let mk = |next_hop: u16, relay_id: u16, transit_flags: u8| {
+            let hdr = FrameHeader {
+                hop_limit: 2,
+                transit_flags,
+                next_hop,
+                relay_id,
+                frame_type: FrameType::DmData,
+                hop_start: 3,
+                want_ack: true,
+                ok_to_bridge: false,
+                is_broadcast: false,
+                qos_class: 1,
+                src_id: [0x33u8; 8],
+                dst_tag: [0x44u8; 4],
+                epoch: 1,
+                seq: 9,
+            };
+            let mut buf = [0u8; 48];
+            hdr.encode(&mut buf).unwrap_or_else(|_| unreachable!());
+            buf[HEADER_LEN..48].fill(0xA5);
+            buf
+        };
+
+        let q_flood = mk(0, 0x1001, 0);
+        let o_dead_dir = mk(0xDEAD, 0x2002, 0);
+        let o_flood = mk(0, 0x2002, 0);
+        let o_fallback = mk(0xDEAD, 0x2002, TRANSIT_FALLBACK_FLOOD);
+        assert!(
+            !RelaySeenRing::<1>::should_cancel_queued_relay(
+                &q_flood,
+                &o_dead_dir,
+                NodeRole::Client
+            ),
+            "N2-2: directed copy to 0xDEAD must NOT cancel a queued flood"
+        );
+        assert!(
+            RelaySeenRing::<1>::should_cancel_queued_relay(&q_flood, &o_flood, NodeRole::Client),
+            "legitimate overheard flood still cancels queued Client flood"
+        );
+        assert!(
+            RelaySeenRing::<1>::should_cancel_queued_relay(&q_flood, &o_fallback, NodeRole::Client),
+            "TRANSIT_FALLBACK_FLOOD copy floods all listeners and may cancel queued flood"
+        );
+
+        let q_dir = mk(0x1111, 0x1001, 0);
+        let o_other_dir = mk(0x2222, 0x2002, 0);
+        let o_same_dir = mk(0x1111, 0x2002, 0);
+        assert!(
+            !RelaySeenRing::<1>::should_cancel_queued_relay(&q_dir, &o_other_dir, NodeRole::Client),
+            "N2-2: copy directed to a different handle must NOT cancel queued directed relay"
+        );
+        assert!(RelaySeenRing::<1>::should_cancel_queued_relay(
+            &q_dir,
+            &o_same_dir,
+            NodeRole::Client
+        ));
+    }
+
+    #[test]
+    fn n2_3_opaque_limiter_reserves_half_global_budget_for_known_sources() {
+        let mut lim = OpaqueRelayLimiter::<16>::rfc_default();
+        // 5 unknown spoofed sources flood 20 frames in 10 s -> capped at 10 (half of max_global=20).
+        let mut unknown_ok = 0u32;
+        for s in 0..5u8 {
+            let src = [0xE0 + s; 8];
+            for _ in 0..4 {
+                if lim.allow_classified(src, false, 1_000) {
+                    unknown_ok += 1;
+                }
+            }
+        }
+        assert_eq!(
+            unknown_ok, 10,
+            "unknown sources capped at half of max_global=20"
+        );
+        assert!(!lim.allow_classified([0xFF; 8], false, 1_000));
+
+        // Known sources STILL retain the remaining 10/20 global tokens in the same 10 s window!
+        let mut known_ok = 0u32;
+        for s in 0..3u8 {
+            let src = [0x10 + s; 8];
+            for _ in 0..4 {
+                if lim.allow_classified(src, true, 1_000) {
+                    known_ok += 1;
+                }
+            }
+        }
+        assert_eq!(
+            known_ok, 10,
+            "known sources keep reserved 10/20 global capacity"
+        );
+        assert!(!lim.allow_classified([0x20; 8], true, 1_000));
     }
 }
