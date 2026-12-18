@@ -651,6 +651,10 @@ pub const fn classify_tdeck_roll(
 pub struct TDeckClickContext {
     pub ui_page: u8,
     pub modal_active: bool,
+    /// Latched at trackball press-down (`true` if any focus modal was active when `GPIO0` went
+    /// low). Prevents a press begun under a modal (e.g. `EnrollOpen`) from falling through to a
+    /// dashboard action (`GW BRIDGE`) if the modal expires before the thumb lifts (`T-1`).
+    pub pressed_under_modal: bool,
     pub fault_mode: bool,
     pub pending_pairing: bool,
     pub pending_confirm: bool,
@@ -706,8 +710,9 @@ pub const fn classify_tdeck_click_release(
         } else {
             TDeckClickAction::None
         }
-    } else if ctx.modal_active {
-        // Under FaultWipe (< 5 s) or EnrollOpen, ball clicks NEVER leak to dashboard controls.
+    } else if ctx.modal_active || ctx.pressed_under_modal {
+        // Under FaultWipe (< 5 s), EnrollOpen, or a press that started under a modal which
+        // expired before release (`T-1`), ball clicks NEVER leak to dashboard controls.
         TDeckClickAction::None
     } else if held_ms >= TDECK_CLICK_ENROLL_HOLD_MS {
         TDeckClickAction::OpenEnrollWindow
@@ -1015,6 +1020,7 @@ mod tests {
         let confirm_ctx = TDeckClickContext {
             ui_page: 3,
             modal_active: true,
+            pressed_under_modal: true,
             fault_mode: false,
             pending_pairing: false,
             pending_confirm: true,
@@ -1036,6 +1042,7 @@ mod tests {
         let enroll_modal_ctx = TDeckClickContext {
             ui_page: 3,
             modal_active: true,
+            pressed_under_modal: true,
             fault_mode: false,
             pending_pairing: false,
             pending_confirm: false,
@@ -1053,6 +1060,7 @@ mod tests {
         let fault_ctx = TDeckClickContext {
             ui_page: 3,
             modal_active: true,
+            pressed_under_modal: true,
             fault_mode: true,
             pending_pairing: false,
             pending_confirm: false,
@@ -1070,6 +1078,7 @@ mod tests {
         let dash_ctx = TDeckClickContext {
             ui_page: 3,
             modal_active: false,
+            pressed_under_modal: false,
             fault_mode: false,
             pending_pairing: false,
             pending_confirm: false,
@@ -1082,6 +1091,48 @@ mod tests {
         assert_eq!(
             classify_tdeck_click_release(3_000, dash_ctx),
             TDeckClickAction::OpenEnrollWindow
+        );
+    }
+
+    #[test]
+    fn tdeck_t1_press_started_under_modal_never_leaks_after_modal_expires() {
+        // Audit T-1: thumb pressed on BALL while EnrollOpen (or any modal) is active on Page 3
+        // (GW), modal expires before thumb releases -> must NEVER fall through to GW BRIDGE or
+        // OpenEnrollWindow!
+        let expired_modal_ctx = TDeckClickContext {
+            ui_page: 3,
+            modal_active: false,
+            pressed_under_modal: true,
+            fault_mode: false,
+            pending_pairing: false,
+            pending_confirm: false,
+            since_last_press_ms: 1_000,
+        };
+        assert_eq!(
+            classify_tdeck_click_release(100, expired_modal_ctx),
+            TDeckClickAction::None
+        );
+        assert_eq!(
+            classify_tdeck_click_release(3_500, expired_modal_ctx),
+            TDeckClickAction::None
+        );
+        // Active confirm/pairing/fault-wipe gestures remain unaffected when pressed_under_modal=true.
+        let pairing_ctx = TDeckClickContext {
+            ui_page: 3,
+            modal_active: true,
+            pressed_under_modal: true,
+            fault_mode: false,
+            pending_pairing: true,
+            pending_confirm: false,
+            since_last_press_ms: 1_000,
+        };
+        assert_eq!(
+            classify_tdeck_click_release(450, pairing_ctx),
+            TDeckClickAction::ConfirmPairing
+        );
+        assert_eq!(
+            classify_tdeck_click_release(80, pairing_ctx),
+            TDeckClickAction::RejectPairing
         );
     }
 
