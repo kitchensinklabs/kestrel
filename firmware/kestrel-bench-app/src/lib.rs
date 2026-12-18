@@ -831,6 +831,107 @@ pub enum RebootReason {
     FaultRecovery,
 }
 
+/// Boot-retained `WIPE INCOMPLETE` state machine for nRF52840 (`dongle-nordic` Nordic PCA10059
+/// Open USB Bootloader + `techo`/`techo-lite` Adafruit nRF52 Bootloader).
+///
+/// The Nordic PCA10059 Open USB Bootloader masks `POWER.GPREGRET2` with `~0xA8`
+/// (`BOOTLOADER_DFU_GPREGRET2 = 0xA8`, clearing bits 7, 5, 3). Therefore `WIPE INCOMPLETE`
+/// retention uses a retained `.uninit` RAM [`WipeIncompleteRecord`] (96-bit magic + guard +
+/// checksum) corroborated by a 4-bit non-`0xA8` `POWER.GPREGRET2` sentinel (`0x56`), and
+/// sticky-re-arms on every `WIPE INCOMPLETE` boot until `RebootReason::CleanFactory` clears it.
+pub mod wipe_retention {
+    /// Bits cleared by the Nordic PCA10059 Open USB Bootloader (`BOOTLOADER_DFU_GPREGRET2`).
+    pub const NRF_GPREGRET2_NORDIC_CLEARED_MASK: u8 = 0xA8;
+
+    /// 4-bit corroborating sentinel (`0b0101_0110`: bits 6, 4, 2, 1) with zero overlap with
+    /// [`NRF_GPREGRET2_NORDIC_CLEARED_MASK`] (`0xA8`) and zero overlap with bit 0
+    /// (`CLEAN_RESET_DONE`). Requiring 4 bits prevents any single fault flag (such as bit 6
+    /// `DEFAULT_IRQ_FLAG = 0x40` alone) from ever matching.
+    pub const NRF_GPREGRET2_WIPE_SENTINEL: u8 = (1 << 6) | (1 << 4) | (1 << 2) | (1 << 1);
+
+    /// Primary `.uninit` RAM magic word (`"KSWI"`).
+    pub const WIPE_INCOMPLETE_MAGIC: u32 = 0x4B53_5749;
+    /// Secondary `.uninit` RAM guard word.
+    pub const WIPE_INCOMPLETE_GUARD: u32 = 0xA5C3_961E;
+
+    /// Retained `.uninit` RAM record for `WIPE INCOMPLETE` recovery across resets.
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct WipeIncompleteRecord {
+        pub magic: u32,
+        pub guard: u32,
+        pub boots: u32,
+        pub checksum: u32,
+    }
+
+    impl WipeIncompleteRecord {
+        /// Deterministic 32-bit integrity tag over `(magic, guard, boots)`.
+        #[must_use]
+        pub const fn compute_checksum(magic: u32, guard: u32, boots: u32) -> u32 {
+            (magic ^ guard ^ boots).wrapping_add(0x9E37_79B9)
+        }
+
+        /// Construct an armed record for `boots` (clamped to `>= 1`).
+        #[must_use]
+        pub const fn armed(boots: u32) -> Self {
+            let b = if boots == 0 { 1 } else { boots };
+            Self {
+                magic: WIPE_INCOMPLETE_MAGIC,
+                guard: WIPE_INCOMPLETE_GUARD,
+                boots: b,
+                checksum: Self::compute_checksum(WIPE_INCOMPLETE_MAGIC, WIPE_INCOMPLETE_GUARD, b),
+            }
+        }
+
+        /// Construct an explicitly cleared record (used on `CleanFactory` and normal boots).
+        #[must_use]
+        pub const fn cleared() -> Self {
+            Self {
+                magic: 0,
+                guard: 0,
+                boots: 0,
+                checksum: 0,
+            }
+        }
+
+        /// Returns `true` iff magic, guard, non-zero boot counter, and checksum all match.
+        #[must_use]
+        pub const fn is_valid(&self) -> bool {
+            self.magic == WIPE_INCOMPLETE_MAGIC
+                && self.guard == WIPE_INCOMPLETE_GUARD
+                && self.boots >= 1
+                && self.checksum == Self::compute_checksum(self.magic, self.guard, self.boots)
+        }
+    }
+
+    /// Evaluate nRF52840 boot-time `WIPE INCOMPLETE` retention from both `.uninit` RAM and
+    /// `POWER.GPREGRET2`.
+    ///
+    /// Returns `(boot_wipe_incomplete, next_record, next_gpregret2)`:
+    /// - When BOTH `ram_rec.is_valid()` AND `(gpregret2_raw & 0x56) == 0x56` hold, returns
+    ///   `true` with a sticky-re-armed record (`boots + 1`) and `NRF_GPREGRET2_WIPE_SENTINEL`
+    ///   so any subsequent `RESET`, watchdog, crash, or console `reboot` stays in
+    ///   `WIPE INCOMPLETE` until an on-device recovery hold completes `CleanFactory`.
+    /// - Otherwise returns `(false, cleared, 0)`.
+    #[must_use]
+    pub const fn eval_nrf_wipe_incomplete_boot(
+        ram_rec: WipeIncompleteRecord,
+        gpregret2_raw: u8,
+    ) -> (bool, WipeIncompleteRecord, u8) {
+        let ram_ok = ram_rec.is_valid();
+        let gpreg_ok = (gpregret2_raw & NRF_GPREGRET2_WIPE_SENTINEL) == NRF_GPREGRET2_WIPE_SENTINEL;
+        if ram_ok && gpreg_ok {
+            (
+                true,
+                WipeIncompleteRecord::armed(ram_rec.boots.saturating_add(1)),
+                NRF_GPREGRET2_WIPE_SENTINEL,
+            )
+        } else {
+            (false, WipeIncompleteRecord::cleared(), 0)
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingWipeKind {
     Companion,

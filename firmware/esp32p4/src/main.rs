@@ -58,12 +58,20 @@ const WIPE_INCOMPLETE_MAGIC: [u32; 2] = [0x4B53_5749, 0xA5C3_961E]; // "KSWI" + 
 #[esp_hal::ram(unstable(rtc_fast, persistent))]
 static mut WIPE_INCOMPLETE_TOKEN: [u32; 2] = [0, 0];
 
-fn take_wipe_incomplete_flag() -> bool {
+/// Check whether `WIPE_INCOMPLETE` is armed in retained RAM.
+///
+/// Sticky across resets: when armed, leaves `WIPE_INCOMPLETE_MAGIC` intact until an on-device
+/// 5 s recovery hold succeeds and calls [`clear_wipe_incomplete_flag`].
+fn is_wipe_incomplete_flag_set() -> bool {
     unsafe {
         let ptr = core::ptr::addr_of_mut!(WIPE_INCOMPLETE_TOKEN);
         let cur = core::ptr::read_volatile(ptr);
-        core::ptr::write_volatile(ptr, [0, 0]);
-        cur == WIPE_INCOMPLETE_MAGIC
+        if cur == WIPE_INCOMPLETE_MAGIC {
+            true
+        } else {
+            core::ptr::write_volatile(ptr, [0, 0]);
+            false
+        }
     }
 }
 
@@ -73,6 +81,12 @@ fn mark_wipe_incomplete_flag() {
             core::ptr::addr_of_mut!(WIPE_INCOMPLETE_TOKEN),
             WIPE_INCOMPLETE_MAGIC,
         );
+    }
+}
+
+fn clear_wipe_incomplete_flag() {
+    unsafe {
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(WIPE_INCOMPLETE_TOKEN), [0, 0]);
     }
 }
 
@@ -643,7 +657,7 @@ fn main() -> ! {
     // Open KENC flash and complete the boot-epoch NOR sector erase BEFORE starting
     // MIPI-DSI VDMA scanout so the ~70 ms flash erase cannot stall DW-GDMA mid-scanline
     // and introduce a permanent horizontal pixel-stream phase offset.
-    let boot_wipe_incomplete = take_wipe_incomplete_flag();
+    let boot_wipe_incomplete = is_wipe_incomplete_flag_set();
     let flash = EspRawFlash(FlashStorage::new(peripherals.FLASH));
     let mut storage = ResilientFlashStorage::new_unopened(
         flash,
@@ -798,6 +812,8 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                 if let Some(reason) = app_ref.reboot_requested_reason() {
                     if reason == kestrel_bench_app::RebootReason::FaultRecovery {
                         mark_wipe_incomplete_flag();
+                    } else {
+                        clear_wipe_incomplete_flag();
                     }
                     Delay::new().delay_millis(50);
                     esp_hal::system::software_reset();

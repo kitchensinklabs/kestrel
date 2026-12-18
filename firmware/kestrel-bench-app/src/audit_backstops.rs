@@ -2655,3 +2655,98 @@ fn epd_m2_poll_ticks_is_refreshing_even_when_display_not_dirty() {
         "M2: every subsequent quiet BenchApp::poll() must keep ticking DisplaySink::is_refreshing()"
     );
 }
+
+/// Phase A.2 Nordic PCA10059 Open Bootloader stop-line backstop:
+/// - `NRF_GPREGRET2_WIPE_SENTINEL` (`0x56`) has zero overlap with Nordic's `0xA8` mask AND
+///   zero overlap with bit 0 (`CLEAN_RESET_DONE`).
+/// - Both `.uninit` RAM `WipeIncompleteRecord` AND non-`0xA8` `GPREGRET2` sentinel must match.
+/// - Single fault flags (such as bit 6 `0x40` alone), dirty-boot flags, or corrupt/cold RAM
+///   never trigger `WIPE INCOMPLETE`.
+/// - Every `WIPE INCOMPLETE` boot sticky-re-arms across repeated resets (including Nordic's
+///   `~0xA8` mask on every reset) until explicitly cleared for `CleanFactory`.
+#[test]
+fn phase_a2_nrf52840_wipe_incomplete_retention_and_sticky_rearm() {
+    use crate::wipe_retention::{
+        eval_nrf_wipe_incomplete_boot, WipeIncompleteRecord, NRF_GPREGRET2_NORDIC_CLEARED_MASK,
+        NRF_GPREGRET2_WIPE_SENTINEL,
+    };
+
+    // 1. Sentinel must survive Nordic PCA10059 Open Bootloader `~0xA8` masking verbatim and
+    //    stay disjoint from bit 0 (`CLEAN_RESET_DONE`).
+    assert_eq!(
+        NRF_GPREGRET2_WIPE_SENTINEL & NRF_GPREGRET2_NORDIC_CLEARED_MASK,
+        0,
+        "wipe sentinel must not use any bit cleared by Nordic Open Bootloader (0xA8)"
+    );
+    assert_eq!(
+        NRF_GPREGRET2_WIPE_SENTINEL & 0x01,
+        0,
+        "wipe sentinel must stay disjoint from GPREGRET2_CLEAN_RESET_DONE (bit 0)"
+    );
+    assert!(
+        NRF_GPREGRET2_WIPE_SENTINEL.count_ones() >= 2,
+        "wipe sentinel must never be a single bit (cannot collide with DefaultHandler bit 6 alone)"
+    );
+
+    // 2. Cold boot / zero state -> false.
+    let (armed, next_rec, next_g2) =
+        eval_nrf_wipe_incomplete_boot(WipeIncompleteRecord::cleared(), 0);
+    assert!(!armed);
+    assert!(!next_rec.is_valid());
+    assert_eq!(next_g2, 0);
+
+    // 3. Single DefaultHandler bit 6 (0x40) alone — even alongside valid RAM — MUST NOT trigger.
+    let valid_rec = WipeIncompleteRecord::armed(1);
+    let (armed, _, _) = eval_nrf_wipe_incomplete_boot(valid_rec, 1 << 6);
+    assert!(
+        !armed,
+        "bit 6 (DEFAULT_IRQ_FLAG) alone must never corroborate WIPE INCOMPLETE"
+    );
+
+    // 4. Dirty-boot flags alone (bits 0..4, no bit 6) MUST NOT trigger.
+    let (armed, _, _) = eval_nrf_wipe_incomplete_boot(valid_rec, 0x1F);
+    assert!(!armed, "dirty-boot GPREGRET2 flags must never trigger");
+
+    // 5. Corrupt or cleared RAM alongside GPREGRET2 sentinel MUST NOT trigger.
+    let mut bad_crc = valid_rec;
+    bad_crc.checksum ^= 1;
+    assert!(!eval_nrf_wipe_incomplete_boot(bad_crc, NRF_GPREGRET2_WIPE_SENTINEL).0);
+    assert!(
+        !eval_nrf_wipe_incomplete_boot(
+            WipeIncompleteRecord::cleared(),
+            NRF_GPREGRET2_WIPE_SENTINEL
+        )
+        .0
+    );
+
+    // 6. Full FaultRecovery -> Nordic `~0xA8` mask -> sticky re-arm across 3 resets -> CleanFactory.
+    let mut ram = WipeIncompleteRecord::armed(1);
+    let mut g2 = NRF_GPREGRET2_WIPE_SENTINEL;
+    for expected_boot in 1u32..=3 {
+        // Simulate Nordic PCA10059 Open Bootloader clearing bits in 0xA8 on every reset.
+        g2 &= !NRF_GPREGRET2_NORDIC_CLEARED_MASK;
+        let (is_wipe, next_r, next_g) = eval_nrf_wipe_incomplete_boot(ram, g2);
+        assert!(
+            is_wipe,
+            "WIPE INCOMPLETE must survive Nordic ~0xA8 mask on sticky boot {expected_boot}"
+        );
+        assert_eq!(ram.boots, expected_boot);
+        assert_eq!(next_r.boots, expected_boot + 1);
+        assert_eq!(next_g, NRF_GPREGRET2_WIPE_SENTINEL);
+        ram = next_r;
+        g2 = next_g;
+    }
+
+    // 7. Also survives if a dirty-boot clean self-reset ORs bit 0 (`CLEAN_RESET_DONE`) into GPREGRET2.
+    let (is_wipe_with_bit0, _, _) =
+        eval_nrf_wipe_incomplete_boot(ram, (g2 | 0x01) & !NRF_GPREGRET2_NORDIC_CLEARED_MASK);
+    assert!(
+        is_wipe_with_bit0,
+        "WIPE INCOMPLETE must still match if CLEAN_RESET_DONE bit 0 is set alongside sentinel"
+    );
+
+    // 8. CleanFactory clears both -> next boot is normal.
+    ram = WipeIncompleteRecord::cleared();
+    g2 = 0;
+    assert!(!eval_nrf_wipe_incomplete_boot(ram, g2).0);
+}
