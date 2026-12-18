@@ -98,12 +98,21 @@ const WIPE_INCOMPLETE_MAGIC: [u32; 2] = [0x4B53_5749, 0xA5C3_961E]; // "KSWI" + 
 #[esp_hal::ram(unstable(rtc_fast, persistent))]
 static mut WIPE_INCOMPLETE_TOKEN: [u32; 2] = [0, 0];
 
-fn take_wipe_incomplete_flag() -> bool {
+/// Check whether `WIPE_INCOMPLETE` is armed in RTC-fast RAM.
+///
+/// Sticky across resets: when armed, leaves `WIPE_INCOMPLETE_MAGIC` intact so `RESET`, watchdog,
+/// crash, or console `reboot` stays in `WIPE INCOMPLETE` until an on-device 5 s recovery hold
+/// succeeds and calls [`clear_wipe_incomplete_flag`].
+fn is_wipe_incomplete_flag_set() -> bool {
     unsafe {
         let ptr = core::ptr::addr_of_mut!(WIPE_INCOMPLETE_TOKEN);
         let cur = core::ptr::read_volatile(ptr);
-        core::ptr::write_volatile(ptr, [0, 0]);
-        cur == WIPE_INCOMPLETE_MAGIC
+        if cur == WIPE_INCOMPLETE_MAGIC {
+            true
+        } else {
+            core::ptr::write_volatile(ptr, [0, 0]);
+            false
+        }
     }
 }
 
@@ -113,6 +122,12 @@ fn mark_wipe_incomplete_flag() {
             core::ptr::addr_of_mut!(WIPE_INCOMPLETE_TOKEN),
             WIPE_INCOMPLETE_MAGIC,
         );
+    }
+}
+
+fn clear_wipe_incomplete_flag() {
+    unsafe {
+        core::ptr::write_volatile(core::ptr::addr_of_mut!(WIPE_INCOMPLETE_TOKEN), [0, 0]);
     }
 }
 
@@ -999,7 +1014,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
         cad_before_tx: true,
         tx_timeout_ms: 8_000,
     };
-    let boot_wipe_incomplete = take_wipe_incomplete_flag();
+    let boot_wipe_incomplete = is_wipe_incomplete_flag_set();
 
     #[cfg(feature = "t3s3")]
     {
@@ -1130,6 +1145,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 if let Some(reason) = app.reboot_requested_reason() {
                     if reason == kestrel_bench_app::RebootReason::FaultRecovery {
                         mark_wipe_incomplete_flag();
+                    } else {
+                        clear_wipe_incomplete_flag();
                     }
                     Timer::after(Duration::from_millis(50)).await;
                     esp_hal::system::software_reset();
@@ -1395,6 +1412,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 if let Some(reason) = app.reboot_requested_reason() {
                     if reason == kestrel_bench_app::RebootReason::FaultRecovery {
                         mark_wipe_incomplete_flag();
+                    } else {
+                        clear_wipe_incomplete_flag();
                     }
                     Timer::after(Duration::from_millis(50)).await;
                     esp_hal::system::software_reset();
@@ -1843,6 +1862,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 if let Some(reason) = app.reboot_requested_reason() {
                     if reason == kestrel_bench_app::RebootReason::FaultRecovery {
                         mark_wipe_incomplete_flag();
+                    } else {
+                        clear_wipe_incomplete_flag();
                     }
                     Timer::after(Duration::from_millis(50)).await;
                     esp_hal::system::software_reset();
@@ -2086,6 +2107,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 if let Some(reason) = app.reboot_requested_reason() {
                     if reason == kestrel_bench_app::RebootReason::FaultRecovery {
                         mark_wipe_incomplete_flag();
+                    } else {
+                        clear_wipe_incomplete_flag();
                     }
                     Timer::after(Duration::from_millis(50)).await;
                     esp_hal::system::software_reset();
@@ -2306,6 +2329,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 if let Some(reason) = app.reboot_requested_reason() {
                     if reason == kestrel_bench_app::RebootReason::FaultRecovery {
                         mark_wipe_incomplete_flag();
+                    } else {
+                        clear_wipe_incomplete_flag();
                     }
                     Timer::after(Duration::from_millis(50)).await;
                     esp_hal::system::software_reset();
@@ -2634,6 +2659,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 if let Some(reason) = app.reboot_requested_reason() {
                     if reason == kestrel_bench_app::RebootReason::FaultRecovery {
                         mark_wipe_incomplete_flag();
+                    } else {
+                        clear_wipe_incomplete_flag();
                     }
                     Timer::after(Duration::from_millis(50)).await;
                     esp_hal::system::software_reset();
@@ -2883,6 +2910,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 if let Some(reason) = app.reboot_requested_reason() {
                     if reason == kestrel_bench_app::RebootReason::FaultRecovery {
                         mark_wipe_incomplete_flag();
+                    } else {
+                        clear_wipe_incomplete_flag();
                     }
                     Timer::after(Duration::from_millis(50)).await;
                     esp_hal::system::software_reset();

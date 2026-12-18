@@ -95,11 +95,12 @@ const GPREGRET2_DIRTY_MASK: u8 =
 const GPREGRET2_HARDFAULT_FLAG: u8 = 1 << 5;
 const GPREGRET2_DEFAULT_IRQ_FLAG: u8 = 1 << 6;
 const GPREGRET2_PANIC_FLAG: u8 = 1 << 7;
-/// Impossible-for-single-fault 3-bit sentinel (`0xE0`) retained across `SCB::sys_reset()` in
-/// `POWER.GPREGRET2` when an initial wipe fails/times out so the next boot enters `WIPE INCOMPLETE`
-/// (skipping KENC load and BLE radio) without ever touching `GPREGRET` (never enters DFU).
+/// Non-`0xA8` 4-bit corroborating sentinel (`0x56`) retained across `SCB::sys_reset()` in
+/// `POWER.GPREGRET2` alongside [`WIPE_INCOMPLETE_RECORD`] in `.uninit` RAM so `WIPE INCOMPLETE`
+/// survives BOTH the Nordic PCA10059 Open USB Bootloader (which masks `GPREGRET2` with `~0xA8`)
+/// and the Adafruit nRF52 Bootloader without ever touching `GPREGRET` (never enters DFU).
 const GPREGRET2_WIPE_INCOMPLETE_SENTINEL: u8 =
-    GPREGRET2_HARDFAULT_FLAG | GPREGRET2_DEFAULT_IRQ_FLAG | GPREGRET2_PANIC_FLAG;
+    kestrel_bench_app::wipe_retention::NRF_GPREGRET2_WIPE_SENTINEL;
 
 /// Bitmask of the 6 `POWER` interrupt bits in the shared `POWER`/`CLOCK` `INTENSET`/`INTENCLR`
 /// register (`0x4000_0304`/`0x4000_0308`): POFWARN(2), SLEEPENTER(5), SLEEPEXIT(6),
@@ -273,6 +274,11 @@ static mut DIRTY_BOOT_SNAPSHOT: core::mem::MaybeUninit<DirtyBootSnapshot> =
 #[link_section = ".uninit.kestrel_fault_record"]
 static mut FAULT_RECORD: core::mem::MaybeUninit<FaultRecord> = core::mem::MaybeUninit::uninit();
 
+#[link_section = ".uninit.kestrel_wipe_incomplete"]
+static mut WIPE_INCOMPLETE_RECORD: core::mem::MaybeUninit<
+    kestrel_bench_app::wipe_retention::WipeIncompleteRecord,
+> = core::mem::MaybeUninit::uninit();
+
 fn read_power_events_mask() -> u32 {
     let pwr = pac::POWER;
     let mut m = 0u32;
@@ -402,13 +408,16 @@ fn log_nrf_boot_diag(
     prev_default_irq: bool,
     prev_panic: bool,
     usbreg: u32,
+    wipe_ram: bool,
+    wipe_gpreg: bool,
+    wipe_boots: u32,
     prev_raw_snap: Option<DirtyBootSnapshot>,
     prev_fault_ram: Option<FaultRecord>,
 ) {
     let mut boot_diag = heapless::String::<512>::new();
     let _ = write!(
         boot_diag,
-        "[KESTREL NRF_BOOT] resetreas=0x{:08x} iser0=0x{:08x} iser1=0x{:08x} pwrclk_ien=0x{:08x} usbd_en={} cleaned={} prev_dirty=0x{:x} prev_hf={} prev_dirq={} prev_panic={} usbreg=0x{:02x}",
+        "[KESTREL NRF_BOOT] resetreas=0x{:08x} iser0=0x{:08x} iser1=0x{:08x} pwrclk_ien=0x{:08x} usbd_en={} cleaned={} prev_dirty=0x{:x} prev_hf={} prev_dirq={} prev_panic={} usbreg=0x{:02x} wipe_ram={} wipe_gpreg={} wipe_boots={}",
         resetreas,
         nvic_iser0,
         nvic_iser1,
@@ -419,7 +428,10 @@ fn log_nrf_boot_diag(
         prev_hardfault as u8,
         prev_default_irq as u8,
         prev_panic as u8,
-        usbreg
+        usbreg,
+        wipe_ram as u8,
+        wipe_gpreg as u8,
+        wipe_boots
     );
     match prev_fault_ram {
         Some(f) if f.kind == FAULT_KIND_HARDFAULT => {
@@ -603,12 +615,16 @@ async fn flush_kenc_and_reset(
 ///
 /// - [`kestrel_bench_app::RebootReason::CleanFactory`]: re-verifies that physical flash wipe is
 ///   durably committed and `0xFF` read-back verified (`!KENC_FLUSH_FAULT && KENC_DIRTY_MASK == 0
-///   && !KENC_FLUSH_BUSY && KENC_WIPE_VERIFIED`). If a late fault occurred, escalates to
-///   `FaultRecovery` so the radio NEVER reboots back into stale flash keys/bonds/lock.
-/// - [`kestrel_bench_app::RebootReason::FaultRecovery`]: latches `GPREGRET2_WIPE_INCOMPLETE_SENTINEL`
-///   (`0xE0`) so the next boot immediately enters the on-device `WIPE INCOMPLETE` recovery screen
-///   with KENC unopened and BLE disabled.
+///   && !KENC_FLUSH_BUSY && KENC_WIPE_VERIFIED`). Clears both `.uninit` [`WIPE_INCOMPLETE_RECORD`]
+///   and `POWER.GPREGRET2`. If a late fault occurred, escalates to `FaultRecovery` so the radio
+///   NEVER reboots back into stale flash keys/bonds/lock.
+/// - [`kestrel_bench_app::RebootReason::FaultRecovery`]: waits up to `1500 ms` (`KC-122`) for any
+///   in-flight KENC erase/write to finish, then latches BOTH `.uninit` [`WIPE_INCOMPLETE_RECORD`]
+///   and non-`0xA8` `POWER.GPREGRET2` sentinel (`0x56`) so the next boot immediately enters the
+///   on-device `WIPE INCOMPLETE` recovery screen with KENC unopened and BLE disabled.
 async fn execute_reboot_nrf52840(reason: kestrel_bench_app::RebootReason) -> ! {
+    use kestrel_bench_app::wipe_retention::WipeIncompleteRecord;
+
     for _ in 0..30 {
         let empty = USB_TX_RING.lock(|r| r.borrow().is_empty());
         if empty {
@@ -623,6 +639,12 @@ async fn execute_reboot_nrf52840(reason: kestrel_bench_app::RebootReason) -> ! {
                 && !KENC_FLUSH_BUSY.load(Ordering::Acquire)
                 && KENC_WIPE_VERIFIED.load(Ordering::Acquire)));
     if clean_durable {
+        unsafe {
+            core::ptr::write_volatile(
+                core::ptr::addr_of_mut!(WIPE_INCOMPLETE_RECORD).cast::<WipeIncompleteRecord>(),
+                WipeIncompleteRecord::cleared(),
+            );
+        }
         pac::POWER
             .gpregret2()
             .write_value(pac::power::regs::Gpregret2(0));
@@ -631,6 +653,30 @@ async fn execute_reboot_nrf52840(reason: kestrel_bench_app::RebootReason) -> ! {
             console_log(
                 "[KESTREL ERR] late KENC durability fault — escalating reboot to WIPE INCOMPLETE\r\n",
             );
+        }
+        // KC-122: Bounded <= 1500 ms wait for any in-flight MPSL KENC flash erase/write to finish
+        // before resetting into WIPE INCOMPLETE so an already-started DEK/slot erase can complete.
+        if KENC_MPSL_MODE.load(Ordering::Acquire) {
+            for _ in 0..75 {
+                if KENC_FLUSH_FAULT.load(Ordering::Acquire)
+                    || (KENC_DIRTY_MASK.load(Ordering::Acquire) == 0
+                        && !KENC_FLUSH_BUSY.load(Ordering::Acquire))
+                {
+                    break;
+                }
+                Timer::after(Duration::from_millis(20)).await;
+            }
+        }
+        unsafe {
+            let ptr =
+                core::ptr::addr_of_mut!(WIPE_INCOMPLETE_RECORD).cast::<WipeIncompleteRecord>();
+            let cur = core::ptr::read_volatile(ptr);
+            let next = if cur.is_valid() {
+                cur
+            } else {
+                WipeIncompleteRecord::armed(1)
+            };
+            core::ptr::write_volatile(ptr, next);
         }
         pac::POWER
             .gpregret2()
@@ -1671,10 +1717,31 @@ async fn main(spawner: Spawner) {
     let usbd_enable = pac::USBD.enable().read().enable();
     let usbd_inten = pac::USBD.inten().read().0;
     let gpregret2_raw = pac::POWER.gpregret2().read().0 as u8;
-    let cleaned_from_dirty = (gpregret2_raw & GPREGRET2_CLEAN_RESET_DONE) != 0;
-    let prev_dirty_bits = (gpregret2_raw & GPREGRET2_DIRTY_MASK) >> 1;
-    let boot_wipe_incomplete =
+    let wipe_ram_rec = unsafe {
+        core::ptr::read_volatile(
+            core::ptr::addr_of!(WIPE_INCOMPLETE_RECORD)
+                .cast::<kestrel_bench_app::wipe_retention::WipeIncompleteRecord>(),
+        )
+    };
+    let wipe_ram_valid = wipe_ram_rec.is_valid();
+    let wipe_gpreg_valid =
         (gpregret2_raw & GPREGRET2_WIPE_INCOMPLETE_SENTINEL) == GPREGRET2_WIPE_INCOMPLETE_SENTINEL;
+    let (boot_wipe_incomplete, next_wipe_rec, next_wipe_gpreg) =
+        kestrel_bench_app::wipe_retention::eval_nrf_wipe_incomplete_boot(
+            wipe_ram_rec,
+            gpregret2_raw,
+        );
+    let wipe_boots = if boot_wipe_incomplete {
+        wipe_ram_rec.boots
+    } else {
+        0
+    };
+    let cleaned_from_dirty = (gpregret2_raw & GPREGRET2_CLEAN_RESET_DONE) != 0;
+    let prev_dirty_bits = if boot_wipe_incomplete {
+        0
+    } else {
+        (gpregret2_raw & GPREGRET2_DIRTY_MASK) >> 1
+    };
     let prev_hardfault = !boot_wipe_incomplete && (gpregret2_raw & GPREGRET2_HARDFAULT_FLAG) != 0;
     let prev_default_irq =
         !boot_wipe_incomplete && (gpregret2_raw & GPREGRET2_DEFAULT_IRQ_FLAG) != 0;
@@ -1753,10 +1820,20 @@ async fn main(spawner: Spawner) {
             .resetreas()
             .write_value(pac::power::regs::Resetreas(resetreas));
     }
-    if gpregret2_raw != 0 {
+    // Persist sticky re-arm on WIPE INCOMPLETE boots (cleared ONLY when 5 s recovery hold
+    // completes `CleanFactory`), or explicitly zero both `.uninit` RAM and `GPREGRET2` on
+    // normal boots.
+    unsafe {
+        core::ptr::write_volatile(
+            core::ptr::addr_of_mut!(WIPE_INCOMPLETE_RECORD)
+                .cast::<kestrel_bench_app::wipe_retention::WipeIncompleteRecord>(),
+            next_wipe_rec,
+        );
+    }
+    if gpregret2_raw != next_wipe_gpreg {
         pac::POWER
             .gpregret2()
-            .write_value(pac::power::regs::Gpregret2(0));
+            .write_value(pac::power::regs::Gpregret2(u32::from(next_wipe_gpreg)));
     }
     pac::POWER.intenclr().write(|w| w.0 = 0xFFFF_FFFF);
     pac::POWER.events_pofwarn().write_value(0);
@@ -1813,6 +1890,9 @@ async fn main(spawner: Spawner) {
         prev_default_irq,
         prev_panic,
         pac::POWER.usbregstatus().read().0,
+        wipe_ram_valid,
+        wipe_gpreg_valid,
+        wipe_boots,
         prev_raw_snap,
         prev_fault_ram,
     );
