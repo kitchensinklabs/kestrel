@@ -53,6 +53,29 @@ const KENC_SLOT_A_OFFSET: u32 = 0x9000;
 const KENC_SLOT_B_OFFSET: u32 = 0xB000;
 const KENC_DEK_OFFSET: u32 = 0xD000;
 
+const WIPE_INCOMPLETE_MAGIC: [u32; 2] = [0x4B53_5749, 0xA5C3_961E]; // "KSWI" + guard word
+
+#[esp_hal::ram(unstable(rtc_fast, persistent))]
+static mut WIPE_INCOMPLETE_TOKEN: [u32; 2] = [0, 0];
+
+fn take_wipe_incomplete_flag() -> bool {
+    unsafe {
+        let ptr = core::ptr::addr_of_mut!(WIPE_INCOMPLETE_TOKEN);
+        let cur = core::ptr::read_volatile(ptr);
+        core::ptr::write_volatile(ptr, [0, 0]);
+        cur == WIPE_INCOMPLETE_MAGIC
+    }
+}
+
+fn mark_wipe_incomplete_flag() {
+    unsafe {
+        core::ptr::write_volatile(
+            core::ptr::addr_of_mut!(WIPE_INCOMPLETE_TOKEN),
+            WIPE_INCOMPLETE_MAGIC,
+        );
+    }
+}
+
 struct EspRawFlash<'d>(FlashStorage<'d>);
 
 impl RawFlash for EspRawFlash<'_> {
@@ -620,6 +643,7 @@ fn main() -> ! {
     // Open KENC flash and complete the boot-epoch NOR sector erase BEFORE starting
     // MIPI-DSI VDMA scanout so the ~70 ms flash erase cannot stall DW-GDMA mid-scanline
     // and introduce a permanent horizontal pixel-stream phase offset.
+    let boot_wipe_incomplete = take_wipe_incomplete_flag();
     let flash = EspRawFlash(FlashStorage::new(peripherals.FLASH));
     let mut storage = ResilientFlashStorage::new_unopened(
         flash,
@@ -628,7 +652,9 @@ fn main() -> ! {
         KENC_SLOT_B_OFFSET,
         KENC_DEK_OFFSET,
     );
-    storage.open_in_place();
+    if !boot_wipe_incomplete {
+        storage.open_in_place();
+    }
 
     let mut app = BenchApp::new_persistent_staged(
         "t-display-p4",
@@ -643,6 +669,9 @@ fn main() -> ! {
         &mut storage,
     );
     app.finish_persistent_boot();
+    if boot_wipe_incomplete {
+        app.latch_boot_wipe_incomplete();
+    }
     let (hwm_avail, hwm_used) = read_stack_hwm();
     let hwm_pct = hwm_used.saturating_mul(100) / hwm_avail.max(1);
     esp_println::println!(
@@ -766,7 +795,10 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
             if ble_activity || now.saturating_sub(last_poll_ms) >= 2 {
                 last_poll_ms = now;
                 app_ref.poll();
-                if app_ref.reboot_requested() {
+                if let Some(reason) = app_ref.reboot_requested_reason() {
+                    if reason == kestrel_bench_app::RebootReason::FaultRecovery {
+                        mark_wipe_incomplete_flag();
+                    }
                     Delay::new().delay_millis(50);
                     esp_hal::system::software_reset();
                 }

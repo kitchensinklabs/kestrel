@@ -818,6 +818,19 @@ pub const WIPE_AUTO_REBOOT_DELAY_MS: u64 = 250;
 /// wipe non-durable (`W-6`).
 pub const WIPE_FLUSH_TIMEOUT_MS: u64 = 10_000;
 
+/// Typed intent for a firmware-initiated software reboot (`W-1`, `W-4`, `W-6`, failed-erase ruling).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RebootReason {
+    /// Physical flash erase completed and verified (`0xFF` read-back on nRF52840); reboot cleanly
+    /// into fresh factory state (`GPREGRET = 0`, `WIPE_INCOMPLETE` retention cleared).
+    CleanFactory,
+    /// An initial wipe command failed or timed out; reboot ONCE with the board's `WIPE_INCOMPLETE`
+    /// retention flag set so boot immediately enters the on-device `STORAGE FAULT` recovery screen
+    /// (skipping KENC load and BLE radio so the 5 s hold runs uncontended). NEVER scheduled on a
+    /// second failure during physical recovery (`trigger_factory_reset_recovery`).
+    FaultRecovery,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingWipeKind {
     Companion,
@@ -2307,9 +2320,9 @@ pub struct BenchApp<
     pending_admin_wipe_flush: Option<([u8; 8], u64)>,
     /// Deferred companion/recovery/debug wipe awaiting asynchronous physical flash durability (`W-6`).
     pending_wipe_flush: Option<PendingWipeFlush>,
-    /// Scheduled monotonic timestamp (`ms`) at which board firmware must perform a clean software
-    /// reboot after flushing `@KS WIPE_OK` / recovery status (`W-1`, `W-4`, `W-6`).
-    pending_reboot_at_ms: Option<u64>,
+    /// Scheduled monotonic timestamp (`ms`) and typed reason at which board firmware must perform
+    /// a software reboot after flushing `@KS WIPE_OK` / error status (`W-1`, `W-4`, `W-6`).
+    pending_reboot: Option<(u64, RebootReason)>,
     last_replay_save_ms: u64,
     replay_saves_hour_start_ms: u64,
     replay_saves_this_hour: u8,
@@ -2685,7 +2698,7 @@ impl<
             pending_factory_reset_erased: false,
             pending_admin_wipe_flush: None,
             pending_wipe_flush: None,
-            pending_reboot_at_ms: None,
+            pending_reboot: None,
             last_replay_save_ms: boot_ms,
             replay_saves_hour_start_ms: boot_ms,
             replay_saves_this_hour: 0,
@@ -5518,33 +5531,70 @@ impl<
         self.save_ble_cfg()
     }
 
-    fn schedule_clean_reboot(&mut self, now: u64) {
-        self.pending_reboot_at_ms = Some(now.saturating_add(WIPE_AUTO_REBOOT_DELAY_MS).max(1));
+    fn schedule_reboot(&mut self, now: u64, reason: RebootReason) {
+        self.pending_reboot = Some((now.saturating_add(WIPE_AUTO_REBOOT_DELAY_MS).max(1), reason));
     }
 
-    /// Abort a previously scheduled reboot if the board firmware's final pre-reset durability
-    /// check detects a late flash flush fault (`W-6`).
+    fn schedule_clean_reboot(&mut self, now: u64) {
+        self.schedule_reboot(now, RebootReason::CleanFactory);
+    }
+
+    /// Latch the boot-time `WIPE INCOMPLETE` recovery state after a failed wipe auto-rebooted
+    /// with the board's retention flag set. Caller MUST skip `storage.open_in_place()` so zero
+    /// stale keys, bonds, or lock state can load, while keeping `RawFlash` available for the
+    /// on-device 5 s recovery wipe gesture.
+    pub fn latch_boot_wipe_incomplete(&mut self) {
+        let now = self.clock.now_ms();
+        self.storage_ok = false;
+        self.region_configured = false;
+        self.node.set_lora_tx_enabled(false);
+        self.fault_mode = Some("WIPE INCOMPLETE");
+        self.pending_reboot = None;
+        self.write_headline_raw("WIPE INCOMPLETE");
+        self.write_last_msg_raw("Hold 5s to finish wipe");
+        let _ = writeln!(
+            ConsoleWriter(&mut self.console),
+            "[KESTREL FAULT] reason=wipe_incomplete mode=tx_disabled action=hold_5s_to_finish_wipe"
+        );
+        self.display_dirty = true;
+        self.flush_display(now);
+    }
+
+    /// Abort a previously scheduled reboot if the board firmware's final pre-reset check
+    /// encounters an unrecoverable hardware fault (`W-6`).
     pub fn abort_pending_reboot(&mut self) {
-        self.pending_reboot_at_ms = None;
-        self.fault_mode = Some("FACTORY RESET");
-        self.write_headline_raw("FACTORY RESET ERR");
-        self.write_last_msg_raw("Erase failed - reboot");
+        self.pending_reboot = None;
+        self.fault_mode = Some("FLASH HW FAULT");
+        self.write_headline_raw("FLASH HW FAULT");
+        self.write_last_msg_raw("If persists: support");
         self.display_dirty = true;
     }
 
-    /// Returns `true` once a post-wipe clean software reboot is due (after the bounded flush
-    /// delay so `@KS WIPE_OK` and display status finish flushing to the host, `W-1`/`W-4`/`W-6`).
+    /// Returns `Some(reason)` once a scheduled post-wipe software reboot is due (after the
+    /// bounded flush delay so `@KS WIPE_OK` / error status finishes flushing to the host).
     #[must_use]
-    pub fn reboot_requested(&self) -> bool {
-        self.pending_reboot_at_ms
-            .is_some_and(|at| self.clock.now_ms() >= at)
+    pub fn reboot_requested_reason(&self) -> Option<RebootReason> {
+        self.pending_reboot
+            .and_then(|(at, reason)| (self.clock.now_ms() >= at).then_some(reason))
     }
 
-    /// Returns `true` as soon as a clean software reboot has been scheduled (even during the
-    /// bounded flush window before [`Self::reboot_requested`] fires).
+    /// Returns `true` once any post-wipe software reboot is due.
+    #[must_use]
+    pub fn reboot_requested(&self) -> bool {
+        self.reboot_requested_reason().is_some()
+    }
+
+    /// Returns `Some(reason)` as soon as a software reboot has been scheduled (even during the
+    /// bounded flush window before [`Self::reboot_requested_reason`] fires).
+    #[must_use]
+    pub fn reboot_scheduled_reason(&self) -> Option<RebootReason> {
+        self.pending_reboot.map(|(_, reason)| reason)
+    }
+
+    /// Returns `true` as soon as a software reboot has been scheduled.
     #[must_use]
     pub fn reboot_scheduled(&self) -> bool {
-        self.pending_reboot_at_ms.is_some()
+        self.pending_reboot.is_some()
     }
 
     /// Returns `true` while an asynchronous flash backend is still flushing/verifying a wipe (`W-6`).
@@ -5582,34 +5632,46 @@ impl<
                     }
                 }
             }
-            WipeOutcome::EraseErr | WipeOutcome::NotDurable => {
-                self.pending_reboot_at_ms = None;
-                self.write_headline_raw("FACTORY RESET ERR");
-                self.write_last_msg_raw("Erase failed - reboot");
-                match kind {
-                    PendingWipeKind::Companion => {
-                        let tag = if outcome == WipeOutcome::NotDurable {
-                            "wipe_not_durable"
-                        } else {
-                            "wipe_failed"
-                        };
-                        let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR {}", tag);
-                    }
-                    PendingWipeKind::Recovery => {
-                        let _ = writeln!(
-                            ConsoleWriter(&mut self.console),
-                            "[KESTREL RECOVERY] kenc_factory_reset=err"
-                        );
-                    }
-                    #[cfg(feature = "debug-plaintext-cli")]
-                    PendingWipeKind::DebugCli => {
-                        let _ = writeln!(
-                            ConsoleWriter(&mut self.console),
-                            "[KESTREL FACTORY_RESET] wiped=false rebooting=false"
-                        );
-                    }
+            WipeOutcome::EraseErr | WipeOutcome::NotDurable => match kind {
+                PendingWipeKind::Companion => {
+                    // Failed-erase ruling: auto-reboot ONCE into boot `WIPE INCOMPLETE` recovery
+                    // screen (with retention flag so stale keys never load and BLE stays off) so
+                    // the user can finish erasing on-device without unplugging or reflashing.
+                    self.schedule_reboot(now, RebootReason::FaultRecovery);
+                    self.fault_mode = Some("WIPE INCOMPLETE");
+                    self.write_headline_raw("WIPE INCOMPLETE");
+                    self.write_last_msg_raw("Rebooting to recovery...");
+                    let tag = if outcome == WipeOutcome::NotDurable {
+                        "wipe_not_durable"
+                    } else {
+                        "wipe_failed"
+                    };
+                    let _ = writeln!(ConsoleWriter(&mut self.console), "@KS ERR {}", tag);
                 }
-            }
+                PendingWipeKind::Recovery => {
+                    // Recovery erase ALSO failed: stay halted in honest `FLASH HW FAULT` with NO
+                    // auto-reboot loop and NO silent retries.
+                    self.pending_reboot = None;
+                    self.fault_mode = Some("FLASH HW FAULT");
+                    self.write_headline_raw("FLASH HW FAULT");
+                    self.write_last_msg_raw("If persists: support");
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL RECOVERY] kenc_factory_reset=err hardware_fault=true (reflash or contact support)"
+                    );
+                }
+                #[cfg(feature = "debug-plaintext-cli")]
+                PendingWipeKind::DebugCli => {
+                    self.schedule_reboot(now, RebootReason::FaultRecovery);
+                    self.fault_mode = Some("WIPE INCOMPLETE");
+                    self.write_headline_raw("WIPE INCOMPLETE");
+                    self.write_last_msg_raw("Rebooting to recovery...");
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL FACTORY_RESET] wiped=false rebooting=fault_recovery"
+                    );
+                }
+            },
         }
         self.display_dirty = true;
         self.flush_display(now);
@@ -5675,7 +5737,7 @@ impl<
         self.node.clear_all_sessions();
         self.node.set_lora_tx_enabled(false);
         self.fault_mode = Some("FACTORY RESET");
-        self.pending_reboot_at_ms = None;
+        self.pending_reboot = None;
         self.pending_wipe_flush = None;
         if !ok {
             self.finalize_wipe_outcome(PendingWipeKind::Companion, WipeOutcome::EraseErr, now);
@@ -6818,9 +6880,10 @@ impl<
                     self.write_headline_raw("WIPE OK");
                     self.write_last_msg_raw("Rebooting clean...");
                 } else {
-                    self.pending_reboot_at_ms = None;
-                    self.write_headline_raw("FACTORY RESET ERR");
-                    self.write_last_msg_raw("Erase failed - reboot");
+                    self.schedule_reboot(now, RebootReason::FaultRecovery);
+                    self.fault_mode = Some("WIPE INCOMPLETE");
+                    self.write_headline_raw("WIPE INCOMPLETE");
+                    self.write_last_msg_raw("Rebooting to recovery...");
                 }
                 self.display_dirty = true;
             }
@@ -7271,7 +7334,7 @@ impl<
         self.pending_confirm = None;
         self.node.set_lora_tx_enabled(false);
         self.fault_mode = Some("FACTORY RESET");
-        self.pending_reboot_at_ms = None;
+        self.pending_reboot = None;
         self.pending_wipe_flush = None;
         if !ok {
             self.finalize_wipe_outcome(PendingWipeKind::Recovery, WipeOutcome::EraseErr, now);
@@ -12735,7 +12798,7 @@ impl<
                 self.region_configured = false;
                 self.node.set_lora_tx_enabled(false);
                 self.fault_mode = Some("FACTORY RESET");
-                self.pending_reboot_at_ms = None;
+                self.pending_reboot = None;
                 self.pending_wipe_flush = None;
                 if !ok {
                     self.finalize_wipe_outcome(
