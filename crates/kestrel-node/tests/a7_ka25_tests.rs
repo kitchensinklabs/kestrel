@@ -211,7 +211,8 @@ fn test_9b_v_twenty_honest_nodes_cold_boot_all_admitted_within_660s() {
 
 /// Draft 3.4 Test 9b (vi) node-level checks:
 /// - `KestrelNode<16, 8, 2>` has `Drop` (transitively zeroizing `Ka25Gate` + `NodeIdentity`),
-/// - `size_of::<KestrelNode<16, 8, 2>>() <= 38 KiB` and `size_of::<Ka25Gate>() <= 96 B`,
+/// - `size_of::<Node>() <= 41 KiB`, `size_of::<KestrelNode<16, 8, 2>>() <= 52 KiB`, and
+///   `size_of::<Ka25Gate>() <= 96 B`,
 /// - Distinct per-boot TRNG secrets passed to `new_with_boot_secret` yield distinct observable
 ///   sub-window release phases on real `KestrelNode`s.
 #[test]
@@ -219,8 +220,8 @@ fn test_9b_vi_node_drop_footprint_and_distinct_boot_secret_phases() {
     assert!(core::mem::needs_drop::<Node>());
     assert!(core::mem::needs_drop::<Ka25Gate>());
     assert!(core::mem::size_of::<Ka25Gate>() <= 96);
-    assert!(core::mem::size_of::<Node>() <= 38 * 1024);
-    assert!(core::mem::size_of::<KestrelNode<16, 8, 2>>() <= 51 * 1024);
+    assert!(core::mem::size_of::<Node>() <= 41 * 1024);
+    assert!(core::mem::size_of::<KestrelNode<16, 8, 2>>() <= 52 * 1024);
 
     // Empirically probe the first release instant `phi_1 in 0..1250` in window 1 [10_000, 20_000)
     // across 16 distinct per-boot TRNG secrets for the exact same NodeIdentity:

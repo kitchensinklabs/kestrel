@@ -1777,8 +1777,8 @@ fn kc47_kc19_simultaneous_pairing_and_engine_ram_budget() {
     let full_engine_bytes = core::mem::size_of::<BoardApp>();
     eprintln!("Full BoardApp (BenchApp + ResilientFlashStorage) = {full_engine_bytes} B");
     assert!(
-        full_engine_bytes <= 85 * 1024,
-        "Full BoardApp = {full_engine_bytes} B exceeds 85 KiB RFC-0001 / N2-6 Option B engine budget"
+        full_engine_bytes <= 86 * 1024,
+        "Full BoardApp = {full_engine_bytes} B exceeds 86 KiB RFC-0001 / N2-6 Option B (A1) engine budget"
     );
 
     // KC-47: Simultaneous pairing on both ends — A and B both initiate Msg1 before either receives

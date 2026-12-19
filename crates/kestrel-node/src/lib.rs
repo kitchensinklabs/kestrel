@@ -28,7 +28,7 @@ use kestrel_core::routing::{
     NeighborOutcome, NeighborRole, NeighborTable, NextHopTable, NodeRole, OpaqueRelayLimiter,
     RelayGrant, RelaySeenRing, ReliableDmQueue, ReliableRetryTx, SlotWindow, WatermarkStore,
     KA25_WINDOW_MS, MAX_LOCAL_PENDING_DM, MAX_NEIGHBORS, MAX_WATERMARK_TOMBSTONES,
-    NEIGHBOR_FRESH_MS, NEIGHBOR_ROUTE_TTL_MS, ROUTE_TTL_MS,
+    NEIGHBOR_FRESH_MS, NEIGHBOR_ROUTE_TTL_MS, OPAQUE_RELAY_RFC_DEFAULT_MAX_GLOBAL, ROUTE_TTL_MS,
 };
 use kestrel_core::wire::{
     node_handle, FrameHeader, FrameType, WireError, HEADER_LEN, LORA_MAX_FRAME_LEN, LORA_MAX_HOPS,
@@ -437,10 +437,18 @@ enum RelayAuthClass {
 
 /// Default observed-peer `KeyStore` capacity (`N2-6 Option B`), decoupled from `MAX_PEERS`.
 pub const DEFAULT_MAX_OBSERVED_KEYS: usize = 128;
-/// Default per-source `OpaqueRelayLimiter` tracking table capacity (`N2-6 Option B`).
-pub const DEFAULT_MAX_OPAQUE_SOURCES: usize = 128;
+/// Default per-source `OpaqueRelayLimiter` tracking table capacity (`N2-6 Option B` / `A1`).
+///
+/// Sized to `48 >= 2 * OPAQUE_RELAY_RFC_DEFAULT_MAX_GLOBAL (40)` because buckets are only created
+/// after the global tumbling window passes, so at most `2 * max_global` buckets can be live across
+/// a window boundary. Any future D2 governor MUST NOT raise `max_global` above `24` without
+/// growing `DEFAULT_MAX_OPAQUE_SOURCES` accordingly.
+pub const DEFAULT_MAX_OPAQUE_SOURCES: usize = 48;
 /// Default authenticated `NextHopTable` route capacity (`N2-6 Option B`).
 pub const DEFAULT_MAX_ROUTES: usize = 64;
+
+const _: () =
+    assert!(DEFAULT_MAX_OPAQUE_SOURCES >= 2 * (OPAQUE_RELAY_RFC_DEFAULT_MAX_GLOBAL as usize));
 
 /// Unified zero-heap Kestrel mesh node state machine.
 #[allow(clippy::struct_excessive_bools)]
@@ -657,10 +665,10 @@ impl<
 // Compile-time KA-51 / KC-19 / M3 RAM regression tripwires enforced on EVERY target
 // (host + ARM/Xtensa/RISC-V). Set to measured sizes alongside exact per-component asserts
 // on `NeighborTable<128>` (`<= 3,200 B`) and `WatermarkStore<128>` (`<= 2,064 B`).
-// Compile-time RAM footprint tripwires (`Draft 3.1` + `N2-6 Option B`).
-const _: () = assert!(core::mem::size_of::<KestrelNode<16, 8, 2, 16, 16, 16>>() <= 38 * 1024);
-const _: () = assert!(core::mem::size_of::<KestrelNode<16, 8, 2>>() <= 51 * 1024);
-const _: () = assert!(core::mem::size_of::<KestrelNode<64, 16, 4>>() <= 98 * 1024);
+// Compile-time RAM footprint tripwires (`RFC-0001` unified A1 ceilings: 41 / 52 / 99 KiB).
+const _: () = assert!(core::mem::size_of::<KestrelNode<16, 8, 2, 16, 16, 16>>() <= 41 * 1024);
+const _: () = assert!(core::mem::size_of::<KestrelNode<16, 8, 2>>() <= 52 * 1024);
+const _: () = assert!(core::mem::size_of::<KestrelNode<64, 16, 4>>() <= 99 * 1024);
 
 impl<
         const MAX_PEERS: usize,

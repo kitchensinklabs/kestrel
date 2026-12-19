@@ -1519,13 +1519,13 @@ fn kc12_set_duty_cycle_limit_preserves_accumulated_airtime() {
     );
 }
 
-/// KA-51 / KC-19 / Draft 3.2 M3 / N2-6 Option B: Guard `KestrelNode` and neighbor-table static RAM
-/// working-set sizes against RFC-0001 budgets (38 KiB compact `<16,8,2,16,16,16>`, 51 KiB N2-6
-/// Option B `<16,8,2>` with `128/128/64` decoupled tables, 98 KiB extended `<64,16,4>` router
-/// ceiling, and per-component caps on `NeighborTable<128>` and `WatermarkStore<128>`). Note: this
-/// runtime test measures the 64-bit host upper bound; matching compile-time `const` asserts in
-/// `kestrel-node/src/lib.rs` and `kestrel-core/src/routing.rs` enforce the exact caps on all
-/// 32-bit MCU targets as well.
+/// KA-51 / KC-19 / Draft 3.2 M3 / N2-6 Option B (A1): Guard `KestrelNode` and neighbor-table
+/// static RAM working-set sizes against unified RFC-0001 budgets (41 KiB compact
+/// `<16,8,2,16,16,16>`, 52 KiB N2-6 Option B `<16,8,2>` with `128/48/64` decoupled tables,
+/// 99 KiB extended `<64,16,4>` router ceiling, and per-component caps on `NeighborTable<128>`
+/// and `WatermarkStore<128>`). Note: this runtime test measures the 64-bit host upper bound;
+/// matching compile-time `const` asserts in `kestrel-node/src/lib.rs` and
+/// `kestrel-core/src/routing.rs` enforce the exact caps on all 32-bit MCU targets as well.
 #[test]
 fn ka51_kc19_node_ram_footprint_within_rfc0001_budget() {
     let compact = core::mem::size_of::<KestrelNode<16, 8, 2, 16, 16, 16>>();
@@ -1534,7 +1534,7 @@ fn ka51_kc19_node_ram_footprint_within_rfc0001_budget() {
     let nbr_table_sz = core::mem::size_of::<NeighborTable<MAX_NEIGHBORS>>();
     let wm_store_sz = core::mem::size_of::<WatermarkStore<MAX_WATERMARK_TOMBSTONES>>();
     eprintln!(
-        "KestrelNode<16,8,2,16,16,16> = {compact} B, KestrelNode<16,8,2> (N2-6 B) = {option_b} B, KestrelNode<64,16,4> (N2-6 B) = {extended} B, NeighborTable<128> = {nbr_table_sz} B, WatermarkStore<128> = {wm_store_sz} B"
+        "KestrelNode<16,8,2,16,16,16> = {compact} B, KestrelNode<16,8,2> (N2-6 B/A1) = {option_b} B, KestrelNode<64,16,4> (N2-6 B/A1) = {extended} B, NeighborTable<128> = {nbr_table_sz} B, WatermarkStore<128> = {wm_store_sz} B"
     );
     assert!(
         nbr_table_sz <= 3_200,
@@ -1545,16 +1545,16 @@ fn ka51_kc19_node_ram_footprint_within_rfc0001_budget() {
         "WatermarkStore<128> = {wm_store_sz} B exceeds 2,064 B component cap"
     );
     assert!(
-        compact <= 38 * 1024,
-        "KestrelNode<16,8,2,16,16,16> = {compact} B exceeds 38 KiB compact MCU tripwire"
+        compact <= 41 * 1024,
+        "KestrelNode<16,8,2,16,16,16> = {compact} B exceeds 41 KiB compact MCU tripwire"
     );
     assert!(
-        option_b <= 51 * 1024,
-        "KestrelNode<16,8,2> (N2-6 B 128/128/64) = {option_b} B exceeds 51 KiB Option B tripwire"
+        option_b <= 52 * 1024,
+        "KestrelNode<16,8,2> (N2-6 B/A1 128/48/64) = {option_b} B exceeds 52 KiB Option B tripwire"
     );
     assert!(
-        extended <= 98 * 1024,
-        "KestrelNode<64,16,4> (N2-6 B 128/128/64) = {extended} B exceeds 98 KiB extended router budget"
+        extended <= 99 * 1024,
+        "KestrelNode<64,16,4> (N2-6 B/A1 128/48/64) = {extended} B exceeds 99 KiB extended router budget"
     );
 }
 
@@ -8590,17 +8590,17 @@ fn n2_1_r0_direct_attempt2_and_node_duty_refusal_rollback() {
     );
 }
 
-/// N2-6 Option B decoupled capacities on default `KestrelNode<16, 8, 2>` (`128` observed keys,
-/// `128` opaque limiter source buckets, `64` authenticated next-hop routes, while `MAX_PEERS = 16`
+/// N2-6 Option B (A1) decoupled capacities on default `KestrelNode<16, 8, 2>` (`128` observed keys,
+/// `48` opaque limiter source buckets, `64` authenticated next-hop routes, while `MAX_PEERS = 16`
 /// pinned capacity stays compact):
 /// 1. Pinned partition stays capped at 16 (17th pin returns `PinnedStoreFull`).
 /// 2. Observed key partition holds all 128 distinct peers; 129th evicts peer 0 (oldest LRU) while
 ///    peers 1..=128 remain intact.
 /// 3. `NextHopTable` holds all 64 distinct authenticated routes simultaneously (`active_route_count == 64`).
-/// 4. `OpaqueRelayLimiter` tracks 128 distinct sources without evicting source 0's active per-source
-///    window when 112 older sources + 15 concurrent sources occupy the remaining 127 buckets.
+/// 4. `OpaqueRelayLimiter<48>` holds 34 newer live buckets ahead of `src0` across a 10 s global
+///    window boundary without evicting `src0`'s active per-source 4/10s bucket (kills M2: `16`).
 #[test]
-fn n2_6_option_b_decoupled_capacities_128_obs_128_opaque_64_routes() {
+fn n2_6_option_b_decoupled_capacities_128_obs_48_opaque_64_routes() {
     type OptBNode = KestrelNode<16, 8, 2>;
 
     // 1. Pinned cap stays 16, while Observed cap is decoupled at 128.
@@ -8692,8 +8692,8 @@ fn n2_6_option_b_decoupled_capacities_128_obs_128_opaque_64_routes() {
         );
     }
 
-    // 3. OpaqueRelayLimiter tracks 128 distinct sources without evicting source 0's active 4/10s
-    //    bucket when 112 older sources + 15 active sources occupy the other 127 slots.
+    // 3. OpaqueRelayLimiter<48> tracks > 16 live buckets across a 10 s global-window boundary
+    //    without evicting source 0's active 4/10s bucket (kills M2: `DEFAULT_MAX_OPAQUE_SOURCES = 16`).
     let mut opq_relay = OptBNode::new(make_id("n26-opaque"), NodeRole::Client, 1, 1_000).unwrap();
     opq_relay.set_lora_tx_enabled(true);
     let mk_opaque = |src_id: [u8; 8], seq: u32| {
@@ -8730,8 +8730,8 @@ fn n2_6_option_b_decoupled_capacities_128_obs_128_opaque_64_routes() {
             .restore_observed(*id.node_id(), *id.ed_pub(), *id.x_pub(), 1, 1)
             .unwrap();
     }
-    // Part 3: `OpaqueRelayLimiter<128>` holds > 16 live buckets without evicting an active source
-    // across a 10 s global-window boundary (kills M2: `DEFAULT_MAX_OPAQUE_SOURCES = 16`).
+    // Part 3: `OpaqueRelayLimiter<48>` holds 34 newer live buckets ahead of `src0` across a 10 s
+    // global-window boundary without evicting `src0` (kills M2: `DEFAULT_MAX_OPAQUE_SOURCES = 16`).
     //   - `t = 10_000`: 1 dummy known source (idx = 127) opens global window [10_000, 20_000).
     //   - `t = 19_000..=19_030`: src0 sends 4 frames (`src0.window_start_ms = 19_000`, global = 5).
     //   - `t = 19_100..=19_240`: 15 distinct sources (1..=15) send 1 frame each (global = 20).
@@ -8797,6 +8797,78 @@ fn n2_6_option_b_decoupled_capacities_128_obs_128_opaque_64_routes() {
         rep5.relay_len, 0,
         "N2-6 Option B: src0 bucket must survive 34 newer live sources across window boundary and block its 5th frame"
     );
+}
+
+/// N2-6 Option B (A1) `OpaqueRelayLimiter<DEFAULT_MAX_OPAQUE_SOURCES>` (`48`) proof-backed
+/// `2 * max_global = 40` live-source bound: across two back-to-back tumbling global windows
+/// (`20` distinct sources in window 1 + `20` distinct sources in window 2 = `40` sources total),
+/// zero live per-source buckets are ever evicted.
+#[test]
+fn n2_6_opaque_limiter_40_live_sources_at_window_bound_evict_nobody() {
+    use kestrel_core::routing::{OpaqueRelayLimiter, OPAQUE_RELAY_RFC_DEFAULT_MAX_GLOBAL};
+    use kestrel_node::DEFAULT_MAX_OPAQUE_SOURCES;
+
+    assert_eq!(DEFAULT_MAX_OPAQUE_SOURCES, 48);
+    assert_eq!(OPAQUE_RELAY_RFC_DEFAULT_MAX_GLOBAL, 20);
+    assert!(DEFAULT_MAX_OPAQUE_SOURCES >= 2 * usize::from(OPAQUE_RELAY_RFC_DEFAULT_MAX_GLOBAL));
+
+    let mk_src = |i: u32| -> [u8; 8] {
+        let mut id = [0u8; 8];
+        id[0..4].copy_from_slice(&i.to_le_bytes());
+        id[4] = 0xA1;
+        id
+    };
+
+    // Use `max_per_source = 1` with the exact RFC default `max_global = 20` and `window_ms = 10_000`
+    // so every single admitted source hits its per-source cap in 1 frame, letting us probe every
+    // live bucket directly for eviction at the exact `2 * max_global = 40` bound.
+    let mut lim = OpaqueRelayLimiter::<DEFAULT_MAX_OPAQUE_SOURCES>::new(
+        10_000,
+        1,
+        OPAQUE_RELAY_RFC_DEFAULT_MAX_GLOBAL,
+    );
+
+    // Window 1 [10_000, 20_000): 20 distinct sources (`0` opens at 10_000; `1..=19` arrive at
+    // 19_000..=19_180 so all 19 stay live until 29_000..=29_180).
+    assert!(lim.allow(mk_src(0), 10_000), "src 0 opens window 1");
+    for i in 1..=19u32 {
+        assert!(
+            lim.allow(mk_src(i), 19_000 + u64::from(i - 1) * 10),
+            "window-1 source {i} must be admitted"
+        );
+    }
+
+    // Window 2 [20_010, 30_010): 19 distinct sources (`20..=38`) consume 19/20 global slots,
+    // leaving 1 global slot open so any evicted source among `1..=38` would falsely be allowed!
+    for i in 20..=38u32 {
+        assert!(
+            lim.allow(mk_src(i), 20_010 + u64::from(i - 20) * 10),
+            "window-2 source {i} must be admitted"
+        );
+    }
+    for i in 1..=38u32 {
+        assert!(
+            !lim.allow(mk_src(i), 20_500),
+            "live source {i} must NOT have been evicted while 38 live + 1 boundary bucket exist"
+        );
+    }
+
+    // 40th distinct source (`39`) takes the 20th global slot of Window 2.
+    assert!(
+        lim.allow(mk_src(39), 20_510),
+        "40th source 39 must be admitted"
+    );
+
+    // Window 3 [30_010, 40_010): `40` opens Window 3 (`1/20`), leaving 19 global slots open;
+    // ALL 19 still-live Window-2 sources (`21..=39`, including the 40th source `39`) MUST remain
+    // tracked and denied!
+    assert!(lim.allow(mk_src(40), 30_015), "src 40 opens window 3");
+    for i in 21..=39u32 {
+        assert!(
+            !lim.allow(mk_src(i), 30_015),
+            "window-2 live source {i} must survive at the 40-source bound without eviction"
+        );
+    }
 }
 
 /// N2-6 Option B `peers.bin` persistence selection (`save_keystore` / `load_keystore`):

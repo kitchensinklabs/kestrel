@@ -2715,6 +2715,14 @@ impl RateBucket {
     }
 }
 
+/// Default RFC-0004 §2.2 global opaque relay budget (`20` frames / `10 s`).
+///
+/// Exported as a named `const` so node capacity constants can enforce
+/// `DEFAULT_MAX_OPAQUE_SOURCES >= 2 * OPAQUE_RELAY_RFC_DEFAULT_MAX_GLOBAL` at compile time
+/// (buckets are only created after the global tumbling window passes, so at most
+/// `2 * max_global` buckets can be live simultaneously across a window boundary).
+pub const OPAQUE_RELAY_RFC_DEFAULT_MAX_GLOBAL: u16 = 20;
+
 /// RFC-0004 §2.2 fixed-size per-source and global opaque/blind relay token bucket.
 ///
 /// Default RFC parameters: max `4` frames / `10s` per `src_id`, max `20` frames / `10s` global.
@@ -2747,7 +2755,7 @@ impl<const MAX_SOURCES: usize> OpaqueRelayLimiter<MAX_SOURCES> {
     /// Default RFC-0004 §2.2 limits: `4` opaque relays / `10s` per source, `20` / `10s` global.
     #[must_use]
     pub const fn rfc_default() -> Self {
-        Self::new(10_000, 4, 20)
+        Self::new(10_000, 4, OPAQUE_RELAY_RFC_DEFAULT_MAX_GLOBAL)
     }
 
     /// Evaluate and consume 1 relay token for `src_id` at `now_ms` (treats source as known).
