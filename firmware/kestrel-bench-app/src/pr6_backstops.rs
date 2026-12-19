@@ -296,7 +296,7 @@ fn comp_cmd(app: &mut A, sh: &Rc<Sh>, sess: &mut CompanionSession, cmd: &str) ->
         .find_map(|l| l.strip_prefix("@KS MSG "))
         .unwrap()
         .to_string();
-    let mut pt = [0u8; 512];
+    let mut pt = [0u8; COMPANION_REPLY_BUF_LEN];
     let pn = sess.decrypt_message(&unhex(&rep), &mut pt).unwrap();
     String::from_utf8(pt[..pn].to_vec()).unwrap()
 }
@@ -3530,7 +3530,8 @@ fn pr6_m9b_tx_cancel_gates_post_ack_and_status_width() {
             + 3usize.saturating_sub(field("ble_upl="))
             + 16usize.saturating_sub(field("build="))
             + 9usize.saturating_sub(field("flav="))
-            + 40usize.saturating_sub(field("feats="));
+            + 40usize.saturating_sub(field("feats="))
+            + 4usize.saturating_sub(field("chan_util10="));
         assert!(
             st.len() + widen <= COMPANION_REPLY_BUF_LEN,
             "worst-case fault status line ({} + {widen} = {} B) must fit COMPANION_REPLY_BUF_LEN ({COMPANION_REPLY_BUF_LEN})",

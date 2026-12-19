@@ -380,6 +380,139 @@ impl DutyCycleTracker {
     }
 }
 
+/// Rolling LoRa channel occupancy observation window in milliseconds (`RFC-0004 §3.2`).
+pub const CHANNEL_OCCUPANCY_WINDOW_MS: u64 = 60_000;
+/// Number of sub-buckets partitioning [`CHANNEL_OCCUPANCY_WINDOW_MS`] (`12 × 5 s`).
+pub const CHANNEL_OCCUPANCY_BUCKETS: usize = 12;
+/// Duration of one occupancy sub-bucket in milliseconds (`5,000 ms`).
+pub const CHANNEL_OCCUPANCY_BUCKET_MS: u64 =
+    CHANNEL_OCCUPANCY_WINDOW_MS / CHANNEL_OCCUPANCY_BUCKETS as u64;
+
+/// Sliding-window LoRa RX channel occupancy meter (`RFC-0004 §3.2`).
+///
+/// Tracks incoming LoRa PHY airtime (valid `RxDone` frames, `HeaderValid | CrcErr` frames,
+/// and `HeaderErr` header-floor airtime) over a rolling `60 s` window partitioned into
+/// `12 × 5 s` sub-buckets. Strictly excludes local TX and non-LoRa transports (e.g. BLE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelOccupancyMeter {
+    buckets_ms: [u16; CHANNEL_OCCUPANCY_BUCKETS],
+    last_bucket_tick: u64,
+    current_bucket: u8,
+    initialized: bool,
+}
+
+const _: () = assert!(core::mem::size_of::<ChannelOccupancyMeter>() <= 40);
+
+impl Default for ChannelOccupancyMeter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChannelOccupancyMeter {
+    /// Construct an empty occupancy meter (`0.0%`).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            buckets_ms: [0u16; CHANNEL_OCCUPANCY_BUCKETS],
+            last_bucket_tick: 0,
+            current_bucket: 0,
+            initialized: false,
+        }
+    }
+
+    /// Clear all accumulated RX occupancy (called on RF channel/modem switch).
+    pub fn reset(&mut self) {
+        self.buckets_ms = [0u16; CHANNEL_OCCUPANCY_BUCKETS];
+        self.last_bucket_tick = 0;
+        self.current_bucket = 0;
+        self.initialized = false;
+    }
+
+    fn advance(&mut self, now_ms: u64) {
+        let tick = now_ms / CHANNEL_OCCUPANCY_BUCKET_MS;
+        if !self.initialized {
+            self.last_bucket_tick = tick;
+            self.current_bucket = 0;
+            self.initialized = true;
+            return;
+        }
+        if tick <= self.last_bucket_tick {
+            return;
+        }
+        let delta = tick - self.last_bucket_tick;
+        self.last_bucket_tick = tick;
+        if delta >= CHANNEL_OCCUPANCY_BUCKETS as u64 {
+            self.buckets_ms = [0u16; CHANNEL_OCCUPANCY_BUCKETS];
+            self.current_bucket = 0;
+            return;
+        }
+        let steps = delta as usize;
+        let mut idx = usize::from(self.current_bucket);
+        for _ in 0..steps {
+            idx = (idx + 1) % CHANNEL_OCCUPANCY_BUCKETS;
+            if let Some(slot) = self.buckets_ms.get_mut(idx) {
+                *slot = 0;
+            }
+        }
+        self.current_bucket = idx as u8;
+    }
+
+    /// Record completed or aborted incoming LoRa PHY RX airtime (`airtime_ms`) at `now_ms`.
+    ///
+    /// Own TX and non-LoRa transports MUST NOT call this method.
+    pub fn record_rx_airtime(&mut self, airtime_ms: u32, now_ms: u64) {
+        if airtime_ms == 0 {
+            return;
+        }
+        self.advance(now_ms);
+        let add = u16::try_from(airtime_ms).unwrap_or(u16::MAX);
+        let idx = usize::from(self.current_bucket);
+        if let Some(slot) = self.buckets_ms.get_mut(idx) {
+            *slot = slot.saturating_add(add);
+        }
+    }
+
+    /// Occupied LoRa RX airtime (ms) across the active `60 s` window at `now_ms`, clamped to
+    /// `0..=60_000 ms`. Projects bucket expiry without mutating internal state.
+    #[must_use]
+    pub fn occupied_ms(&self, now_ms: u64) -> u32 {
+        if !self.initialized {
+            return 0;
+        }
+        let tick = now_ms / CHANNEL_OCCUPANCY_BUCKET_MS;
+        let expired = tick.saturating_sub(self.last_bucket_tick);
+        if expired >= CHANNEL_OCCUPANCY_BUCKETS as u64 {
+            return 0;
+        }
+        let keep = CHANNEL_OCCUPANCY_BUCKETS - (expired as usize);
+        let cur = usize::from(self.current_bucket);
+        let mut sum = 0u32;
+        for back in 0..keep {
+            let idx = (cur + CHANNEL_OCCUPANCY_BUCKETS - back) % CHANNEL_OCCUPANCY_BUCKETS;
+            if let Some(&bucket) = self.buckets_ms.get(idx) {
+                sum = sum.saturating_add(u32::from(bucket));
+            }
+        }
+        sum.min(CHANNEL_OCCUPANCY_WINDOW_MS as u32)
+    }
+
+    /// Channel RX utilization in tenths of a percent (`0..=1000`, e.g. `125` = `12.5%`).
+    #[must_use]
+    pub fn util_tenths_pct(&self, now_ms: u64) -> u16 {
+        let occ = u64::from(self.occupied_ms(now_ms));
+        let tenths = (occ * 1_000 + CHANNEL_OCCUPANCY_WINDOW_MS / 2) / CHANNEL_OCCUPANCY_WINDOW_MS;
+        tenths.min(1_000) as u16
+    }
+
+    /// Channel RX utilization percentage (`0.0..=100.0`).
+    #[must_use]
+    pub fn util_pct(&self, now_ms: u64) -> f32 {
+        let occ = self.occupied_ms(now_ms) as f32;
+        (occ * (100.0 / CHANNEL_OCCUPANCY_WINDOW_MS as f32)).clamp(0.0, 100.0)
+    }
+}
+
 /// Kestrel US915 500 kHz DTS channel-0 center frequency (`RFC-0004 §4.1`).
 pub const KESTREL_US915_CHANNEL_BASE_HZ: u32 = 902_750_000;
 /// Kestrel US915 DTS channel spacing (`500 kHz`, FCC Part 15.247(a)(2)).
@@ -557,6 +690,22 @@ pub fn lora_should_enable_ldro(sf: u8, bw_khz: f32) -> bool {
     }
     let sym_ms = f32::from(1u16 << u32::from(sf)) / bw_khz;
     sym_ms >= 16.38
+}
+
+/// Minimum explicit-header LoRa PHY header floor airtime in milliseconds: preamble +
+/// `4.25` sync symbols + `8` explicit-header symbols (`RFC-0004 §3.2`).
+///
+/// Credited on `IRQ_HEADER_ERR` or out-of-range RX lengths where FIFO length cannot be trusted,
+/// ensuring malformed-header floods cannot report `0%` channel occupancy while never over-counting.
+#[must_use]
+pub fn lora_header_floor_airtime_ms(sf: u8, bw_khz: f32, preamble_syms: u16) -> Option<u32> {
+    if !(5..=12).contains(&sf) || !bw_khz.is_finite() || bw_khz <= 0.0 {
+        return None;
+    }
+    let t_sym_ms = (1u32 << sf) as f32 / bw_khz;
+    let total_syms = f32::from(preamble_syms) + 4.25 + 8.0;
+    let ms = total_syms * t_sym_ms;
+    Some((ms + 0.5) as u32)
 }
 
 /// Semtech AN1200.13 explicit-header + CRC LoRa airtime in milliseconds.
@@ -4345,5 +4494,95 @@ mod tests {
             "known sources keep reserved 10/20 global capacity"
         );
         assert!(!lim.allow_classified([0x20; 8], true, 1_000));
+    }
+
+    #[test]
+    fn lora_header_floor_airtime_matches_sf11_bw250_and_never_exceeds_frame_airtime() {
+        // SF11 / BW250 / 16-sym preamble: T_sym = 8.192 ms, (16 + 4.25 + 8) * 8.192 = 231.424 -> 231 ms.
+        assert_eq!(lora_header_floor_airtime_ms(11, 250.0, 16), Some(231));
+        assert_eq!(lora_header_floor_airtime_ms(4, 250.0, 16), None);
+        assert_eq!(lora_header_floor_airtime_ms(13, 250.0, 16), None);
+        assert_eq!(lora_header_floor_airtime_ms(9, 0.0, 16), None);
+        assert_eq!(lora_header_floor_airtime_ms(9, f32::NAN, 16), None);
+
+        for sf in 5..=12u8 {
+            for bw in [125.0f32, 250.0, 500.0] {
+                let floor_opt = lora_header_floor_airtime_ms(sf, bw, 16);
+                let frame_1b_opt = lora_airtime_ms(1, sf, bw, 5, 16);
+                let frame_255b_opt = lora_airtime_ms(255, sf, bw, 8, 16);
+                assert!(floor_opt.is_some() && frame_1b_opt.is_some() && frame_255b_opt.is_some());
+                if let (Some(floor), Some(frame_1b), Some(frame_255b)) =
+                    (floor_opt, frame_1b_opt, frame_255b_opt)
+                {
+                    assert!(
+                        floor > 0 && floor <= frame_1b && frame_1b <= frame_255b,
+                        "sf={sf} bw={bw}: floor={floor} frame_1b={frame_1b} frame_255b={frame_255b}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn channel_occupancy_meter_sliding_window_decay_straddle_clamp_and_reset() {
+        assert!(core::mem::size_of::<ChannelOccupancyMeter>() <= 40);
+        let mut m = ChannelOccupancyMeter::new();
+        assert_eq!(m.occupied_ms(0), 0);
+        assert_eq!(m.util_tenths_pct(0), 0);
+        assert_eq!(m.util_pct(0), 0.0);
+
+        // Zero airtime is a no-op.
+        m.record_rx_airtime(0, 1_000);
+        assert_eq!(m.occupied_ms(1_000), 0);
+
+        // Bucket 0 [0..5s): record 3,000 ms (5.0% of 60 s).
+        m.record_rx_airtime(3_000, 1_000);
+        assert_eq!(m.occupied_ms(1_000), 3_000);
+        assert_eq!(m.util_tenths_pct(1_000), 50);
+        assert!((m.util_pct(1_000) - 5.0).abs() < 0.01);
+
+        // Bucket 1 [5s..10s): two long frames straddling bucket edge totaling 5,400 ms (> 5 s)
+        // must NOT be truncated at 5,000 ms per bucket before summing into the 60 s window.
+        m.record_rx_airtime(2_700, 5_100);
+        m.record_rx_airtime(2_700, 9_900);
+        assert_eq!(m.occupied_ms(9_900), 8_400);
+        assert_eq!(m.util_tenths_pct(9_900), 140); // 14.0%
+
+        // Still inside 60 s of bucket 0 at t = 59,999 ms (tick 11): both buckets retained.
+        assert_eq!(m.occupied_ms(59_999), 8_400);
+
+        // At t = 60,000 ms (tick 12): bucket 0 [0..5s) expires via read-only projection,
+        // bucket 1 [5s..10s) remains.
+        assert_eq!(m.occupied_ms(60_000), 5_400);
+        assert_eq!(m.util_tenths_pct(60_000), 90); // 9.0%
+
+        // At t = 65,000 ms (tick 13): bucket 1 also expires cleanly to 0% without any new RX.
+        assert_eq!(m.occupied_ms(65_000), 0);
+        assert_eq!(m.util_tenths_pct(65_000), 0);
+        assert_eq!(m.util_pct(65_000), 0.0);
+
+        // Backwards clock never panics or loses current state.
+        m.record_rx_airtime(6_000, 100_000);
+        assert_eq!(m.occupied_ms(100_000), 6_000);
+        assert_eq!(m.occupied_ms(50_000), 6_000);
+        m.record_rx_airtime(600, 90_000);
+        assert_eq!(m.occupied_ms(100_000), 6_600);
+
+        // Huge idle jump clears in O(12) and never hangs or overflows.
+        m.record_rx_airtime(1_200, 100_000 + 86_400_000);
+        assert_eq!(m.occupied_ms(100_000 + 86_400_000), 1_200);
+
+        // Saturation clamp at 60,000 ms / 1000 tenths / 100.0%.
+        for i in 0..20u64 {
+            m.record_rx_airtime(10_000, 200_000 + i * 500);
+        }
+        assert_eq!(m.occupied_ms(210_000), 60_000);
+        assert_eq!(m.util_tenths_pct(210_000), 1_000);
+        assert_eq!(m.util_pct(210_000), 100.0);
+
+        // Reset clears all occupancy cleanly.
+        m.reset();
+        assert_eq!(m.occupied_ms(210_000), 0);
+        assert_eq!(m.util_tenths_pct(210_000), 0);
     }
 }

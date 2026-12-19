@@ -3441,3 +3441,189 @@ fn epd_wipe_reboot_waits_for_async_refresh_with_hard_ceiling() {
         );
     }
 }
+
+#[test]
+fn rfc0004_bench_app_channel_occupancy_end_to_end_and_cross_check() {
+    use kestrel_core::routing::{lora_airtime_ms, lora_header_floor_airtime_ms as core_floor_ms};
+    use kestrel_hal::LoRaConfig;
+    use kestrel_radio_sx126x::{
+        lora_frame_airtime_ms as radio_frame_ms, lora_header_floor_airtime_ms as radio_floor_ms,
+        IRQ_CRC_ERR, IRQ_HEADER_ERR, IRQ_HEADER_VALID, IRQ_RX_DONE,
+    };
+
+    // 1. Cross-check driver airtime formulas against kestrel-core across all SF/BW/CR/lengths.
+    for sf in 5..=12u8 {
+        for bw in [125.0f32, 250.0, 500.0] {
+            for cr in 5..=8u8 {
+                let cfg = LoRaConfig {
+                    frequency_hz: 917_250_000,
+                    bandwidth_khz: bw,
+                    spreading_factor: sf,
+                    coding_rate_denom: cr,
+                    sync_word_16: 0x5464,
+                    preamble_syms: 16,
+                    tx_power_dbm: 14,
+                };
+                assert_eq!(
+                    Some(radio_floor_ms(&cfg)),
+                    core_floor_ms(sf, bw, 16),
+                    "header floor mismatch sf={sf} bw={bw}"
+                );
+                for len in [1usize, 16, 60, 120, 255] {
+                    assert_eq!(
+                        Some(radio_frame_ms(&cfg, len)),
+                        lora_airtime_ms(len, sf, bw, cr, 16),
+                        "frame airtime mismatch sf={sf} bw={bw} cr={cr} len={len}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Boot BenchApp on EU868 (869.525 MHz, BW 125 kHz, SF 9, CR 4/5, preamble 16).
+    let (mut app, sh) = boot(Some(2));
+    sh.now.set(1_000);
+    app.poll();
+    let cfg = app.lora_cfg;
+    let floor_ms = radio_floor_ms(&cfg);
+    let rx60_ms = radio_frame_ms(&cfg, 60);
+    let rx120_ms = radio_frame_ms(&cfg, 120);
+    assert!(floor_ms > 0 && rx60_ms > floor_ms && rx120_ms > rx60_ms);
+
+    // 3. Own TX MUST NOT credit channel occupancy.
+    app.queue_beacon(1_000);
+    for step in 1..=40u64 {
+        sh.now.set(1_000 + step * 50);
+        app.poll();
+    }
+    assert!(sh.set_tx.get() >= 1, "expected local beacon TX");
+    let now_after_tx = sh.now.get();
+    assert_eq!(app.channel_util_tenths_pct(now_after_tx), 0);
+    assert_eq!(app.channel_util_pct(now_after_tx), 0.0);
+
+    // 4. HEADER_ERR-only flood MUST read above 0% (header floor, ignoring stale rx len).
+    *sh.rx.borrow_mut() = std::vec![0xFF; 255];
+    for _ in 0..4 {
+        sh.irq.set(IRQ_HEADER_ERR);
+        sh.dio1.set(true);
+        sh.now.set(sh.now.get() + 10);
+        app.poll();
+    }
+    let t_hdr = sh.now.get();
+    assert_eq!(
+        app.node.channel_occupancy().occupied_ms(t_hdr),
+        floor_ms * 4,
+        "HEADER_ERR flood must credit exactly 4x header floor without stale FIFO length"
+    );
+    assert!(
+        app.channel_util_pct(t_hdr) > 0.0 && app.channel_util_tenths_pct(t_hdr) > 0,
+        "HEADER_ERR-only flood must report > 0% channel occupancy"
+    );
+
+    // 5. Driver-rejected RX_DONE (payload_len == 0 -> FrameTooLarge) MUST still be counted.
+    let before_rej = app.node.channel_occupancy().occupied_ms(t_hdr);
+    sh.rx.borrow_mut().clear();
+    sh.irq.set(IRQ_HEADER_VALID | IRQ_RX_DONE);
+    sh.dio1.set(true);
+    sh.now.set(sh.now.get() + 10);
+    app.poll();
+    let t_rej = sh.now.get();
+    assert_eq!(
+        app.node.channel_occupancy().occupied_ms(t_rej),
+        before_rej + floor_ms,
+        "driver-rejected RX_DONE (len=0) must still credit header floor via single choke point"
+    );
+
+    // 6. HeaderValid | CrcErr (no HeaderErr) credits decoded payload length airtime.
+    let before_crc = app.node.channel_occupancy().occupied_ms(t_rej);
+    *sh.rx.borrow_mut() = std::vec![0xAA; 120];
+    sh.irq.set(IRQ_HEADER_VALID | IRQ_CRC_ERR);
+    sh.dio1.set(true);
+    sh.now.set(sh.now.get() + 10);
+    app.poll();
+    let t_crc = sh.now.get();
+    assert_eq!(
+        app.node.channel_occupancy().occupied_ms(t_crc),
+        before_crc + rx120_ms,
+        "HeaderValid|CrcErr must credit full header-decoded payload airtime"
+    );
+
+    // 7. Valid RX_DONE credits exact frame airtime.
+    let before_rx = app.node.channel_occupancy().occupied_ms(t_crc);
+    *sh.rx.borrow_mut() = std::vec![0x55; 60];
+    sh.irq.set(IRQ_HEADER_VALID | IRQ_RX_DONE);
+    sh.dio1.set(true);
+    sh.now.set(sh.now.get() + 10);
+    app.poll();
+    let t_rx = sh.now.get();
+    assert_eq!(
+        app.node.channel_occupancy().occupied_ms(t_rx),
+        before_rx + rx60_ms
+    );
+
+    // 8. BLE RX frame MUST NOT credit LoRa channel occupancy.
+    let occ_before_ble = app.node.channel_occupancy().occupied_ms(t_rx);
+    app.on_ble_rx_frame(0, &[0x42; 100], -50);
+    sh.now.set(sh.now.get() + 10);
+    app.poll();
+    let t_ble = sh.now.get();
+    assert_eq!(
+        app.node.channel_occupancy().occupied_ms(t_ble),
+        occ_before_ble,
+        "BLE RX must never credit LoRa occupancy"
+    );
+
+    // 9. Authenticated Noise_XX companion `status` (`chan_util10=`) and dev-CLI `[KESTREL STATS]`
+    // / `json_state` (`chan_util_tenths`) expose live channel occupancy tenths without altering
+    // existing fields.
+    let t_info = sh.now.get() + 10;
+    sh.now.set(t_info);
+    #[cfg(feature = "debug-plaintext-cli")]
+    {
+        sh.out.borrow_mut().clear();
+        app.handle_command("info", t_info);
+        let expected_tenths = app.channel_util_tenths_pct(t_info);
+        let expected_tag = std::format!("chan_util_tenths={expected_tenths}");
+        assert!(
+            sh.out.borrow().contains(&expected_tag),
+            "info output missing {expected_tag}: {}",
+            sh.out.borrow()
+        );
+        sh.out.borrow_mut().clear();
+        app.handle_command("json_state", t_info);
+        let expected_json = std::format!("\"chan_util_tenths\":{expected_tenths}");
+        assert!(
+            sh.out.borrow().contains(&expected_json),
+            "json_state output missing {expected_json}: {}",
+            sh.out.borrow()
+        );
+    }
+    let mut comp = pair_comp(&mut app, &sh, 0x77);
+    let st = comp_cmd(&mut app, &sh, &mut comp, "status");
+    let expected_comp_tag =
+        std::format!("chan_util10={}", app.channel_util_tenths_pct(sh.now.get()));
+    assert!(
+        st.contains(&expected_comp_tag),
+        "companion status missing {expected_comp_tag}: {st}"
+    );
+
+    // 10. Region / RF channel switch resets channel occupancy to 0%.
+    assert!(app
+        .set_region_profile(
+            RegionProfile::for_region(RegionId::Us915Wide500k),
+            t_info + 10
+        )
+        .is_ok());
+    assert_eq!(app.channel_util_tenths_pct(t_info + 10), 0);
+    assert_eq!(app.channel_util_pct(t_info + 10), 0.0);
+
+    // 11. Occupancy decays cleanly to 0% after 60 s of silence without new RX.
+    let t_us = t_info + 20;
+    sh.now.set(t_us);
+    *sh.rx.borrow_mut() = std::vec![0x77; 120];
+    sh.irq.set(IRQ_HEADER_VALID | IRQ_RX_DONE);
+    sh.dio1.set(true);
+    app.poll();
+    assert!(app.channel_util_pct(t_us) > 0.0);
+    assert_eq!(app.channel_util_pct(t_us + 65_000), 0.0);
+}

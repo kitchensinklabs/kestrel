@@ -24,11 +24,11 @@ use kestrel_core::noise::{DmSession, PendingDmSession, VerifiedAck, SKIPPED_KEY_
 use kestrel_core::replay::{ReplayVerdict, ReplayWindow};
 use kestrel_core::routing::{
     compute_ack_hop_budget, csma_rebroadcast_window, lora_airtime_ms, should_emit_error_or_ack,
-    DutyCycleTracker, HandshakeRateLimiter, Ka25Decision, Ka25Gate, NeighborOutcome, NeighborRole,
-    NeighborTable, NextHopTable, NodeRole, OpaqueRelayLimiter, RelayGrant, RelaySeenRing,
-    ReliableDmQueue, ReliableRetryTx, SlotWindow, WatermarkStore, KA25_WINDOW_MS,
-    MAX_LOCAL_PENDING_DM, MAX_NEIGHBORS, MAX_WATERMARK_TOMBSTONES, NEIGHBOR_FRESH_MS,
-    NEIGHBOR_ROUTE_TTL_MS, ROUTE_TTL_MS,
+    ChannelOccupancyMeter, DutyCycleTracker, HandshakeRateLimiter, Ka25Decision, Ka25Gate,
+    NeighborOutcome, NeighborRole, NeighborTable, NextHopTable, NodeRole, OpaqueRelayLimiter,
+    RelayGrant, RelaySeenRing, ReliableDmQueue, ReliableRetryTx, SlotWindow, WatermarkStore,
+    KA25_WINDOW_MS, MAX_LOCAL_PENDING_DM, MAX_NEIGHBORS, MAX_WATERMARK_TOMBSTONES,
+    NEIGHBOR_FRESH_MS, NEIGHBOR_ROUTE_TTL_MS, ROUTE_TTL_MS,
 };
 use kestrel_core::wire::{
     node_handle, FrameHeader, FrameType, WireError, HEADER_LEN, LORA_MAX_FRAME_LEN, LORA_MAX_HOPS,
@@ -474,6 +474,7 @@ pub struct KestrelNode<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const 
     revoked_group_members: [Option<(u8, [u8; 8])>; MAX_PEERS],
     airtime_params: LoRaAirtimeParams,
     duty_cycle: DutyCycleTracker,
+    channel_occupancy: ChannelOccupancyMeter,
     last_duty_tick_ms: Option<u64>,
     defer_tx_accounting: bool,
     lora_tx_enabled: bool,
@@ -613,6 +614,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
             revoked_group_members: const { [None; MAX_PEERS] },
             airtime_params: LoRaAirtimeParams::default(),
             duty_cycle: DutyCycleTracker::new(max_hourly_duty_permille, 70),
+            channel_occupancy: ChannelOccupancyMeter::new(),
             last_duty_tick_ms: Some(0),
             defer_tx_accounting: false,
             lora_tx_enabled: true,
@@ -1988,6 +1990,42 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
     #[must_use]
     pub const fn duty_cycle(&self) -> &DutyCycleTracker {
         &self.duty_cycle
+    }
+
+    /// Borrow the rolling 60 s LoRa RX channel occupancy meter (`RFC-0004 §3.2`).
+    #[must_use]
+    pub const fn channel_occupancy(&self) -> &ChannelOccupancyMeter {
+        &self.channel_occupancy
+    }
+
+    /// Record incoming LoRa PHY RX airtime (ms) into the rolling 60 s occupancy meter (`RFC-0004 §3.2`).
+    ///
+    /// Own TX and non-LoRa transports (e.g. BLE) MUST NOT call this method.
+    pub fn record_channel_rx_airtime_ms(&mut self, airtime_ms: u32, now_ms: u64) {
+        self.channel_occupancy.record_rx_airtime(airtime_ms, now_ms);
+    }
+
+    /// Record incoming LoRa RX frame bytes using the node's active `LoRaAirtimeParams`.
+    pub fn record_lora_rx_bytes(&mut self, frame_len: usize, now_ms: u64) {
+        let airtime_ms = self.lora_airtime_ms(frame_len);
+        self.channel_occupancy.record_rx_airtime(airtime_ms, now_ms);
+    }
+
+    /// Clear accumulated LoRa RX channel occupancy (called when switching RF channel/modem).
+    pub fn reset_channel_occupancy(&mut self) {
+        self.channel_occupancy.reset();
+    }
+
+    /// Rolling 60 s LoRa RX channel utilization in tenths of a percent (`0..=1000`, `RFC-0004 §3.2`).
+    #[must_use]
+    pub fn channel_util_tenths_pct(&self, now_ms: u64) -> u16 {
+        self.channel_occupancy.util_tenths_pct(now_ms)
+    }
+
+    /// Rolling 60 s LoRa RX channel utilization percentage (`0.0..=100.0`, `RFC-0004 §3.2`).
+    #[must_use]
+    pub fn channel_util_pct(&self, now_ms: u64) -> f32 {
+        self.channel_occupancy.util_pct(now_ms)
     }
 
     /// Look up an authenticated ACK-learned 16-bit next-hop handle for `dest_id`.
@@ -5441,5 +5479,62 @@ mod tests {
         let r_p2 = victim.on_rx_frame(&bbuf[..n_p2], 6.0, 33_000, &mut pt, &mut ack, &mut rly);
         assert!(matches!(r_p2.event, RxEvent::BeaconAccepted { .. }));
         assert_eq!(victim.ka25_gate().avail(), 0);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    fn rfc0004_node_channel_occupancy_excludes_own_tx_and_ble_and_decays_cleanly() {
+        let mut node = KestrelNode::<16, 8, 2>::new(
+            NodeIdentity::from_seeds([1u8; 32], [11u8; 32]).unwrap(),
+            NodeRole::Client,
+            1,
+            100,
+        )
+        .unwrap();
+        let mut peer = KestrelNode::<16, 8, 2>::new(
+            NodeIdentity::from_seeds([2u8; 32], [22u8; 32]).unwrap(),
+            NodeRole::Client,
+            1,
+            100,
+        )
+        .unwrap();
+        let mut bbuf = [0u8; 255];
+
+        // Own TX must never credit channel occupancy.
+        let n_own = node.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+        assert!(n_own > 0);
+        assert_eq!(node.channel_util_tenths_pct(1_000), 0);
+        assert_eq!(node.channel_util_pct(1_000), 0.0);
+
+        // BLE RX frame (`consumes_rf_duty_cycle = false`) must never credit LoRa channel occupancy.
+        let n_peer = peer.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+        let mut pt = [0u8; 255];
+        let mut ack = [0u8; 255];
+        let mut rly = [0u8; 255];
+        let res = node.on_rx_frame_with_transport(
+            &bbuf[..n_peer],
+            6.0,
+            1_000,
+            512,
+            false,
+            &mut pt,
+            &mut ack,
+            &mut rly,
+        );
+        assert!(matches!(res.event, RxEvent::BeaconAccepted { .. }));
+        assert_eq!(node.channel_util_tenths_pct(1_000), 0);
+        assert_eq!(node.channel_util_pct(1_000), 0.0);
+
+        // LoRa RX airtime updates occupancy, decays after 60 s, and clears on reset.
+        node.record_channel_rx_airtime_ms(6_000, 1_000);
+        assert_eq!(node.channel_util_tenths_pct(1_000), 100); // 10.0%
+        assert!((node.channel_util_pct(1_000) - 10.0).abs() < 0.01);
+        assert_eq!(node.channel_util_tenths_pct(61_000), 0);
+
+        node.record_lora_rx_bytes(120, 70_000);
+        assert!(node.channel_util_pct(70_000) > 0.0);
+        node.reset_channel_occupancy();
+        assert_eq!(node.channel_util_tenths_pct(70_000), 0);
+        assert_eq!(node.channel_util_pct(70_000), 0.0);
     }
 }
