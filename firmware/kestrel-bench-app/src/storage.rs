@@ -2070,6 +2070,10 @@ mod tests {
         );
 
         // 4. Flash read error on first, middle, or final chunk fails verification.
+        //    Also test uniform pages (all-0x00 on chunk 0 where `chunk` starts zeroed, and
+        //    all-0xFF on middle/final chunks where the prior chunk left identical 0xFF bytes in
+        //    the reused stack buffer) with a mock that returns `Err` WITHOUT touching `dst`, so
+        //    ignoring `read_chunk(...).is_err()` cannot accidentally fail via stale-buffer mismatch.
         for fail_chunk in [0usize, 7, (SECTOR_SIZE / VERIFY_CHUNK_SIZE) - 1] {
             let mut idx = 0usize;
             assert!(
@@ -2084,6 +2088,27 @@ mod tests {
                     Ok(())
                 }),
                 "flash read error on chunk {fail_chunk} must fail"
+            );
+        }
+        let all_zero = [0x00u8; SECTOR_SIZE];
+        assert!(
+            !verify_page_chunked(BASE, &all_zero, |_addr, _dst| -> Result<(), ()> { Err(()) }),
+            "read error on chunk 0 without touching zero-initialized buffer must fail"
+        );
+        let all_ff = [0xFFu8; SECTOR_SIZE];
+        for fail_chunk in [1usize, 7, (SECTOR_SIZE / VERIFY_CHUNK_SIZE) - 1] {
+            let mut idx = 0usize;
+            assert!(
+                !verify_page_chunked(BASE, &all_ff, |_addr, dst| -> Result<(), ()> {
+                    let cur = idx;
+                    idx += 1;
+                    if cur == fail_chunk {
+                        return Err(());
+                    }
+                    dst.fill(0xFF);
+                    Ok(())
+                }),
+                "read error on uniform all-0xFF chunk {fail_chunk} without touching buffer must fail"
             );
         }
 
@@ -2110,10 +2135,11 @@ mod tests {
             }
         ));
 
-        // 6. Address overflow fails closed without wrapping.
+        // 6. Address overflow fails closed without wrapping (expected matches `dst.fill(0)` so
+        //    only `checked_add` rejects the wraparound on chunk 1).
         assert!(!verify_page_chunked(
             u32::MAX - 128,
-            &page[..VERIFY_CHUNK_SIZE + 1],
+            &[0u8; VERIFY_CHUNK_SIZE + 1],
             |_addr, dst| -> Result<(), ()> {
                 dst.fill(0);
                 Ok(())
