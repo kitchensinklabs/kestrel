@@ -6640,7 +6640,15 @@ impl<
         // 1. Poll SX1262 RX
         if self.radio_ready {
             let mut rx_buf = [0u8; LORA_MAX_FRAME_LEN];
-            match self.radio.try_receive(&mut rx_buf) {
+            let rx_res = self.radio.try_receive(&mut rx_buf);
+            // Single RFC-0004 §3.2 PHY RX occupancy drain across Ok(Some), Ok(None), and Err(_):
+            // accounts valid RxDone (including driver-rejected frames), HeaderValid|CrcErr, and
+            // HeaderErr header-floor airtime while excluding own TX and BLE.
+            let rx_airtime_ms = self.radio.take_rx_airtime_ms();
+            if rx_airtime_ms > 0 {
+                self.node.record_channel_rx_airtime_ms(rx_airtime_ms, now);
+            }
+            match rx_res {
                 Ok(Some((len, meta))) => {
                     if let Some(frame) = rx_buf.get(..len) {
                         self.handle_rx_frame(frame, meta.rssi_dbm, meta.snr_db, now);
@@ -7624,6 +7632,18 @@ impl<
         *self.node.identity().node_id()
     }
 
+    /// Rolling 60 s LoRa RX channel utilization in tenths of a percent (`0..=1000`, `RFC-0004 §3.2`).
+    #[must_use]
+    pub fn channel_util_tenths_pct(&self, now: u64) -> u16 {
+        self.node.channel_util_tenths_pct(now)
+    }
+
+    /// Rolling 60 s LoRa RX channel utilization percentage (`0.0..=100.0`, `RFC-0004 §3.2`).
+    #[must_use]
+    pub fn channel_util_pct(&self, now: u64) -> f32 {
+        self.node.channel_util_pct(now)
+    }
+
     /// Return this node's effective non-zero `mesh_id` (owner-configured, or derived from LoRa
     /// profile / radio-less node identity so `mesh_id == 0` is never overloaded).
     #[must_use]
@@ -7996,11 +8016,20 @@ impl<
             return Err("region_persist_failed");
         }
         let was_unconfigured = !self.region_configured;
+        let rf_changed = new_cfg.frequency_hz != self.lora_cfg.frequency_hz
+            || (new_cfg.bandwidth_khz - self.lora_cfg.bandwidth_khz).abs() > 0.01
+            || new_cfg.spreading_factor != self.lora_cfg.spreading_factor
+            || new_cfg.coding_rate_denom != self.lora_cfg.coding_rate_denom
+            || new_cfg.sync_word_16 != self.lora_cfg.sync_word_16
+            || new_cfg.preamble_syms != self.lora_cfg.preamble_syms;
         self.lora_cfg = new_cfg;
         self.region = prof;
         self.region_configured = true;
         if !self.ble_only {
             self.radio_ready = true;
+        }
+        if rf_changed {
+            self.node.reset_channel_occupancy();
         }
         self.node.set_lora_airtime_params(LoRaAirtimeParams {
             sf: new_cfg.spreading_factor,
@@ -11901,7 +11930,7 @@ impl<
                             }
                             let _ = write!(
                             reply_buf,
-                            "board={} build={} flav={} feats={} id={} ep={} kenc={} fault={} radio_ok={} region={} tx_ok={} peers={} rts={} nbr_est={} role={} drive={} out={} tx={} rx={} rly={} ble_brg={} ble_allow={} ble_br_drop={}/{} ble_auth={} ble_upl={} mesh={:08x} sec_auth={} sec_rpl={} sec_kc={} off_brand={} skd_fail={} skd_stopped={} companion_locked={}",
+                            "board={} build={} flav={} feats={} id={} ep={} kenc={} fault={} radio_ok={} region={} tx_ok={} peers={} rts={} nbr_est={} role={} drive={} out={} tx={} rx={} rly={} chan_util10={} ble_brg={} ble_allow={} ble_br_drop={}/{} ble_auth={} ble_upl={} mesh={:08x} sec_auth={} sec_rpl={} sec_kc={} off_brand={} skd_fail={} skd_stopped={} companion_locked={}",
                             self.board_name,
                             BUILD_COMMIT,
                             BUILD_FLAVOUR,
@@ -11922,6 +11951,7 @@ impl<
                             self.radio.tx_count(),
                             self.radio.rx_count(),
                             self.relay_count,
+                            self.node.channel_util_tenths_pct(now),
                             if self.ble_lora_bridge_enabled { "on" } else { "off" },
                             self.ble_bridge_allow_len,
                             self.ble_bridge_dropped_duty,
@@ -12972,12 +13002,13 @@ impl<
                 self.print_boot_banner();
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL STATS] tx={} rx={} crc_err={} require_relayed={} uptime_ms={}",
+                    "[KESTREL STATS] tx={} rx={} crc_err={} require_relayed={} uptime_ms={} chan_util_tenths={}",
                     self.radio.tx_count(),
                     self.radio.rx_count(),
                     self.radio.rx_crc_errors(),
                     self.require_relayed,
-                    now
+                    now,
+                    self.node.channel_util_tenths_pct(now)
                 );
             }
             "beacon" => {
@@ -15306,7 +15337,7 @@ impl<
         let mut w = ConsoleWriter(&mut self.console);
         let _ = write!(
             w,
-            "[KESTREL_JSON] {{\"type\":\"state\",\"board\":\"{}\",\"build\":\"{}\",\"flavour\":\"{}\",\"node_id\":\"{}\",\"role\":\"{}\",\"epoch\":{},\"kenc\":{},\"uptime_ms\":{},\"theme\":\"{}\",\"ui_page\":{},\"chat_filter\":\"{}\",\"radio\":{{\"ok\":{},\"region\":\"{}\",\"region_set\":{},\"tx_ok\":{},\"duty_pm\":{},\"silicon\":\"{}\",\"freq_hz\":{},\"sf\":{},\"bw_khz\":{},\"cr\":{},\"sync\":\"0x{:04x}\",\"tx_dbm\":{},\"tx_drive_dbm\":{},\"tx_out_tenths\":{},\"pa_gain_tenths\":{},\"tx_max_drive_dbm\":{},\"tx\":{},\"rx\":{},\"relay\":{},\"crc_err\":{},\"rssi\":{},\"snr10\":{},\"wd_base2\":{},\"wd_inst2\":{},\"wd_floor\":{},\"wd_pre\":{},\"wd_deaf_ms\":{}}},\"geotz\":{{\"has_coords\":{},\"lat_e5\":{},\"lon_e5\":{},\"offset_min\":{},\"utc\":\"{}\",\"dst\":{},\"manual\":{},\"hh\":{},\"mm\":{}}},\"ble\":{{\"connected\":{},\"only\":{},\"hub\":{},\"slots_max\":4,\"verified\":{},\"bridge_en\":{},\"bridge_used_ms\":{},\"bridge_cap_ms\":{},\"uplink_en\":{},\"uplink_up\":{},\"uplink_verified\":{},\"uplink_target\":\"",
+            "[KESTREL_JSON] {{\"type\":\"state\",\"board\":\"{}\",\"build\":\"{}\",\"flavour\":\"{}\",\"node_id\":\"{}\",\"role\":\"{}\",\"epoch\":{},\"kenc\":{},\"uptime_ms\":{},\"theme\":\"{}\",\"ui_page\":{},\"chat_filter\":\"{}\",\"radio\":{{\"ok\":{},\"region\":\"{}\",\"region_set\":{},\"tx_ok\":{},\"duty_pm\":{},\"silicon\":\"{}\",\"freq_hz\":{},\"sf\":{},\"bw_khz\":{},\"cr\":{},\"sync\":\"0x{:04x}\",\"tx_dbm\":{},\"tx_drive_dbm\":{},\"tx_out_tenths\":{},\"pa_gain_tenths\":{},\"tx_max_drive_dbm\":{},\"tx\":{},\"rx\":{},\"relay\":{},\"crc_err\":{},\"rssi\":{},\"snr10\":{},\"wd_base2\":{},\"wd_inst2\":{},\"wd_floor\":{},\"wd_pre\":{},\"wd_deaf_ms\":{},\"chan_util_tenths\":{}}},\"geotz\":{{\"has_coords\":{},\"lat_e5\":{},\"lon_e5\":{},\"offset_min\":{},\"utc\":\"{}\",\"dst\":{},\"manual\":{},\"hh\":{},\"mm\":{}}},\"ble\":{{\"connected\":{},\"only\":{},\"hub\":{},\"slots_max\":4,\"verified\":{},\"bridge_en\":{},\"bridge_used_ms\":{},\"bridge_cap_ms\":{},\"uplink_en\":{},\"uplink_up\":{},\"uplink_verified\":{},\"uplink_target\":\"",
             self.board_name,
             BUILD_COMMIT,
             BUILD_FLAVOUR,
@@ -15345,6 +15376,7 @@ impl<
             wd.restarts_floor,
             wd.restarts_preamble,
             wd.deaf_ms,
+            self.node.channel_util_tenths_pct(now),
             coords.is_some(),
             coords.map_or(0, |(la, _)| la),
             coords.map_or(0, |(_, lo)| lo),

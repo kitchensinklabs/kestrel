@@ -292,6 +292,7 @@ pub struct Sx126xRadio<B: Sx126xBus> {
     tx_count: u32,
     rx_count: u32,
     rx_crc_errors: u32,
+    pending_rx_airtime_ms: u32,
     watchdog: RxWatchdogState,
 }
 
@@ -305,6 +306,7 @@ impl<B: Sx126xBus> Sx126xRadio<B> {
             tx_count: 0,
             rx_count: 0,
             rx_crc_errors: 0,
+            pending_rx_airtime_ms: 0,
             watchdog: RxWatchdogState::new(),
         }
     }
@@ -337,6 +339,17 @@ impl<B: Sx126xBus> Sx126xRadio<B> {
     /// Total received frames dropped due to PHY CRC or header error.
     pub fn rx_crc_errors(&self) -> u32 {
         self.rx_crc_errors
+    }
+
+    /// Drain accumulated LoRa PHY RX airtime (ms) since the previous call (`RFC-0004 §3.2`).
+    ///
+    /// Includes valid `RxDone` frames (even if later rejected by the driver for length or FIFO
+    /// read errors), `HeaderValid | CrcErr` frames, and `HeaderErr` header-floor airtime;
+    /// strictly excludes local TX.
+    pub fn take_rx_airtime_ms(&mut self) -> u32 {
+        let ms = self.pending_rx_airtime_ms;
+        self.pending_rx_airtime_ms = 0;
+        ms
     }
 
     /// Snapshot of continuous-RX watchdog telemetry and restart counters.
@@ -871,6 +884,9 @@ impl<B: Sx126xBus> PacketRadio for Sx126xRadio<B> {
         let irq_mask = dio1_irqs | IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID;
         self.set_dio_irq_params(irq_mask, dio1_irqs)?;
 
+        if self.lora.is_some_and(|prev| !same_rf_channel(&prev, cfg)) {
+            self.pending_rx_airtime_ms = 0;
+        }
         self.lora = Some(*cfg);
         self.watchdog.reset_tuning();
         self.enter_continuous_rx()
@@ -969,9 +985,9 @@ impl<B: Sx126xBus> PacketRadio for Sx126xRadio<B> {
     }
 
     fn try_receive(&mut self, buf: &mut [u8]) -> Result<Option<(usize, RxMeta)>, RadioError> {
-        if self.lora.is_none() {
+        let Some(cfg) = self.lora else {
             return Err(RadioError::HardwareFault);
-        }
+        };
         if !self.bus.is_dio1_high()? {
             return Ok(None);
         }
@@ -980,7 +996,43 @@ impl<B: Sx126xBus> PacketRadio for Sx126xRadio<B> {
         self.clear_irq_status(irq)?;
         self.watchdog.reset_transient();
 
-        if (irq & (IRQ_CRC_ERR | IRQ_HEADER_ERR)) != 0 {
+        // Single RFC-0004 §3.2 PHY RX occupancy choke point: account every completed or aborted
+        // LoRa reception immediately after clearing the IRQ so malformed-header floods, CRC
+        // collisions, and driver-rejected RxDone frames cannot hide channel congestion.
+        if (irq & IRQ_HEADER_ERR) != 0 {
+            // Header CRC failed: GetRxBufferStatus may hold stale length from a prior packet.
+            // Credit only the PHY header floor (preamble + sync + 8 explicit-header symbols).
+            self.pending_rx_airtime_ms = self
+                .pending_rx_airtime_ms
+                .saturating_add(lora_header_floor_airtime_ms(&cfg));
+            self.rx_crc_errors = self.rx_crc_errors.saturating_add(1);
+            return Ok(None);
+        }
+
+        if (irq & IRQ_CRC_ERR) != 0 {
+            let airtime_ms = if (irq & IRQ_HEADER_VALID) != 0 {
+                let mut status_cmd = [CMD_GET_RX_BUFFER_STATUS, 0x00, 0x00, 0x00];
+                match self.transfer(&mut status_cmd) {
+                    Ok(()) => {
+                        let payload_len = usize::from(status_cmd[2]);
+                        if (1..=MAX_LORA_PAYLOAD).contains(&payload_len) {
+                            lora_frame_airtime_ms(&cfg, payload_len)
+                        } else {
+                            lora_header_floor_airtime_ms(&cfg)
+                        }
+                    }
+                    Err(e) => {
+                        self.pending_rx_airtime_ms = self
+                            .pending_rx_airtime_ms
+                            .saturating_add(lora_header_floor_airtime_ms(&cfg));
+                        self.rx_crc_errors = self.rx_crc_errors.saturating_add(1);
+                        return Err(e);
+                    }
+                }
+            } else {
+                lora_header_floor_airtime_ms(&cfg)
+            };
+            self.pending_rx_airtime_ms = self.pending_rx_airtime_ms.saturating_add(airtime_ms);
             self.rx_crc_errors = self.rx_crc_errors.saturating_add(1);
             return Ok(None);
         }
@@ -991,9 +1043,24 @@ impl<B: Sx126xBus> PacketRadio for Sx126xRadio<B> {
 
         // Query RX buffer length and start offset (DS §13.5.2).
         let mut status_cmd = [CMD_GET_RX_BUFFER_STATUS, 0x00, 0x00, 0x00];
-        self.transfer(&mut status_cmd)?;
+        if let Err(e) = self.transfer(&mut status_cmd) {
+            self.pending_rx_airtime_ms = self
+                .pending_rx_airtime_ms
+                .saturating_add(lora_header_floor_airtime_ms(&cfg));
+            return Err(e);
+        }
         let payload_len = usize::from(status_cmd[2]);
         let start_offset = status_cmd[3];
+
+        let airtime_ms = if (1..=MAX_LORA_PAYLOAD).contains(&payload_len) {
+            lora_frame_airtime_ms(&cfg, payload_len)
+        } else {
+            lora_header_floor_airtime_ms(&cfg)
+        };
+        // Latch RX airtime BEFORE length/buf-capacity rejection or FIFO read so driver-rejected
+        // RxDone frames (`payload_len == 0`, `> MAX_LORA_PAYLOAD`, `> buf.len()`, or SPI read
+        // failure) are still accounted per RFC-0004 §3.2.
+        self.pending_rx_airtime_ms = self.pending_rx_airtime_ms.saturating_add(airtime_ms);
 
         if payload_len == 0 || payload_len > MAX_LORA_PAYLOAD || payload_len > buf.len() {
             return Err(RadioError::FrameTooLarge);
@@ -1085,6 +1152,65 @@ pub fn should_enable_ldro(spreading_factor: u8, bandwidth_khz: f32) -> bool {
     sym_ms >= 16.38
 }
 
+/// Return `true` when two `LoRaConfig` values select the same RF channel and PHY timing.
+#[inline]
+fn same_rf_channel(a: &LoRaConfig, b: &LoRaConfig) -> bool {
+    a.frequency_hz == b.frequency_hz
+        && (a.bandwidth_khz - b.bandwidth_khz).abs() <= 0.01
+        && a.spreading_factor == b.spreading_factor
+        && a.coding_rate_denom == b.coding_rate_denom
+        && a.sync_word_16 == b.sync_word_16
+        && a.preamble_syms == b.preamble_syms
+}
+
+/// Compute explicit-header LoRa PHY header floor airtime (ms): preamble + `4.25` sync
+/// symbols + `8` explicit-header symbols (`RFC-0004 §3.2`).
+///
+/// Must stay identical to `kestrel_core::routing::lora_header_floor_airtime_ms`.
+#[must_use]
+pub fn lora_header_floor_airtime_ms(cfg: &LoRaConfig) -> u32 {
+    if !(5..=12).contains(&cfg.spreading_factor)
+        || !cfg.bandwidth_khz.is_finite()
+        || cfg.bandwidth_khz <= 0.0
+    {
+        return 0;
+    }
+    let t_sym_ms = (1u32 << cfg.spreading_factor) as f32 / cfg.bandwidth_khz;
+    let total_syms = f32::from(cfg.preamble_syms) + 4.25 + 8.0;
+    let ms = total_syms * t_sym_ms;
+    (ms + 0.5) as u32
+}
+
+/// Compute Semtech AN1200.13 explicit-header + CRC LoRa airtime (ms) for `cfg`.
+///
+/// Must stay identical to `kestrel_core::routing::lora_airtime_ms`.
+#[must_use]
+pub fn lora_frame_airtime_ms(cfg: &LoRaConfig, payload_bytes: usize) -> u32 {
+    if payload_bytes > MAX_LORA_PAYLOAD
+        || !(5..=12).contains(&cfg.spreading_factor)
+        || !cfg.bandwidth_khz.is_finite()
+        || cfg.bandwidth_khz <= 0.0
+        || cfg.coding_rate_denom < 5
+    {
+        return lora_header_floor_airtime_ms(cfg);
+    }
+    let t_sym_ms = (1u32 << cfg.spreading_factor) as f32 / cfg.bandwidth_khz;
+    let de: i32 = i32::from(should_enable_ldro(cfg.spreading_factor, cfg.bandwidth_khz));
+    let num = 8 * (payload_bytes as i32) - 4 * i32::from(cfg.spreading_factor) + 28 + 16;
+    let denom = 4 * (i32::from(cfg.spreading_factor) - 2 * de);
+    if denom <= 0 {
+        return lora_header_floor_airtime_ms(cfg);
+    }
+    let payload_syms = if num <= 0 {
+        8
+    } else {
+        8 + ((num + denom - 1) / denom) * i32::from(cfg.coding_rate_denom)
+    };
+    let total_syms = f32::from(cfg.preamble_syms) + 4.25 + (payload_syms as f32);
+    let ms = total_syms * t_sym_ms;
+    (ms + 0.5) as u32
+}
+
 fn encode_bandwidth_khz(bw_khz: f32) -> Result<u8, RadioError> {
     if (bw_khz - 7.8).abs() < 0.2 {
         Ok(0x00)
@@ -1152,6 +1278,7 @@ mod tests {
         rx_snr_raw: u8,
         rssi_inst_raw: u8,
         auto_tx_done: bool,
+        fail_read_buffer: bool,
     }
 
     impl MockSx1262Bus {
@@ -1167,6 +1294,7 @@ mod tests {
                 rx_snr_raw: 28,     // +7.0 dB
                 rssi_inst_raw: 184, // -92 dBm quiet floor
                 auto_tx_done: true,
+                fail_read_buffer: false,
             }
         }
     }
@@ -1210,6 +1338,9 @@ mod tests {
                     buf[3] = 0x20;
                 }
                 CMD_READ_BUFFER => {
+                    if self.fail_read_buffer {
+                        return Err(RadioError::HardwareFault);
+                    }
                     let n = self.rx_payload.len();
                     buf[3..3 + n].copy_from_slice(&self.rx_payload);
                 }
@@ -1504,6 +1635,174 @@ mod tests {
                 .iter()
                 .any(|c| c.first().copied() == Some(CMD_SET_CAD)),
             "KC-57: bare IRQ_PREAMBLE_DETECTED must run CAD instead of starving TX"
+        );
+    }
+
+    #[test]
+    fn rfc0004_rx_airtime_choke_point_accounts_valid_crc_err_header_err_and_rejected_rxdone() {
+        let cfg = LoRaConfig {
+            frequency_hz: 869_525_000,
+            bandwidth_khz: 250.0,
+            spreading_factor: 11,
+            coding_rate_denom: 5,
+            sync_word_16: 0x5464,
+            preamble_syms: 16,
+            tx_power_dbm: 14,
+        };
+        let floor_ms = lora_header_floor_airtime_ms(&cfg);
+        assert_eq!(floor_ms, 231, "SF11/BW250/16-sym header floor is 231 ms");
+        let frame60_ms = lora_frame_airtime_ms(&cfg, 60);
+        let frame120_ms = lora_frame_airtime_ms(&cfg, 120);
+        assert!(frame120_ms > frame60_ms && frame60_ms > floor_ms);
+
+        let mut radio = Sx126xRadio::new(MockSx1262Bus::new(), Sx126xHardwareConfig::default());
+        radio.configure(&cfg).unwrap();
+        let mut rx_buf = [0u8; 255];
+
+        // 1. Own TX MUST NOT credit RX occupancy airtime.
+        radio.transmit(&[0xAA; 60]).unwrap();
+        assert_eq!(radio.take_rx_airtime_ms(), 0, "own TX must be excluded");
+
+        // 2. Valid RX_DONE credits exact frame airtime.
+        radio.bus_mut().rx_payload = std::vec![0x11; 60];
+        radio.bus_mut().irq_status = IRQ_HEADER_VALID | IRQ_RX_DONE;
+        radio.bus_mut().dio1_high = true;
+        assert!(radio.try_receive(&mut rx_buf).unwrap().is_some());
+        assert_eq!(radio.take_rx_airtime_ms(), frame60_ms);
+        assert_eq!(radio.take_rx_airtime_ms(), 0, "drain clears accumulator");
+
+        // 3. HeaderValid | CrcErr (no HeaderErr) reads GetRxBufferStatus and credits frame airtime.
+        radio.bus_mut().rx_payload = std::vec![0x22; 120];
+        radio.bus_mut().irq_status = IRQ_HEADER_VALID | IRQ_CRC_ERR;
+        radio.bus_mut().dio1_high = true;
+        radio.bus_mut().tx_log.clear();
+        assert_eq!(radio.try_receive(&mut rx_buf).unwrap(), None);
+        assert!(
+            radio
+                .bus()
+                .tx_log
+                .iter()
+                .any(|c| c.first().copied() == Some(CMD_GET_RX_BUFFER_STATUS)),
+            "HeaderValid | CrcErr must query GetRxBufferStatus for header-decoded length"
+        );
+        assert_eq!(radio.take_rx_airtime_ms(), frame120_ms);
+
+        // 4. HEADER_ERR flood MUST credit header floor WITHOUT reading stale FIFO length!
+        radio.bus_mut().rx_payload = std::vec![0xFF; 255]; // stale large buffer
+        radio.bus_mut().tx_log.clear();
+        for _ in 0..5 {
+            radio.bus_mut().irq_status = IRQ_HEADER_ERR;
+            radio.bus_mut().dio1_high = true;
+            assert_eq!(radio.try_receive(&mut rx_buf).unwrap(), None);
+        }
+        assert!(
+            !radio
+                .bus()
+                .tx_log
+                .iter()
+                .any(|c| c.first().copied() == Some(CMD_GET_RX_BUFFER_STATUS)),
+            "IRQ_HEADER_ERR must NOT read stale GetRxBufferStatus"
+        );
+        assert_eq!(radio.take_rx_airtime_ms(), floor_ms * 5);
+
+        // 5. HEADER_ERR | CRC_ERR together also fails closed to header floor (no stale length read).
+        radio.bus_mut().tx_log.clear();
+        radio.bus_mut().irq_status = IRQ_HEADER_ERR | IRQ_CRC_ERR | IRQ_HEADER_VALID;
+        radio.bus_mut().dio1_high = true;
+        assert_eq!(radio.try_receive(&mut rx_buf).unwrap(), None);
+        assert!(!radio
+            .bus()
+            .tx_log
+            .iter()
+            .any(|c| c.first().copied() == Some(CMD_GET_RX_BUFFER_STATUS)));
+        assert_eq!(radio.take_rx_airtime_ms(), floor_ms);
+
+        // 6. Bare CRC_ERR without HeaderValid credits header floor (no stale length read).
+        radio.bus_mut().tx_log.clear();
+        radio.bus_mut().irq_status = IRQ_CRC_ERR;
+        radio.bus_mut().dio1_high = true;
+        assert_eq!(radio.try_receive(&mut rx_buf).unwrap(), None);
+        assert!(!radio
+            .bus()
+            .tx_log
+            .iter()
+            .any(|c| c.first().copied() == Some(CMD_GET_RX_BUFFER_STATUS)));
+        assert_eq!(radio.take_rx_airtime_ms(), floor_ms);
+    }
+
+    #[test]
+    fn rfc0004_rx_airtime_accounts_rejected_rxdone_and_resets_only_on_channel_change() {
+        let cfg = LoRaConfig {
+            frequency_hz: 869_525_000,
+            bandwidth_khz: 250.0,
+            spreading_factor: 11,
+            coding_rate_denom: 5,
+            sync_word_16: 0x5464,
+            preamble_syms: 16,
+            tx_power_dbm: 14,
+        };
+        let floor_ms = lora_header_floor_airtime_ms(&cfg);
+        let frame60_ms = lora_frame_airtime_ms(&cfg, 60);
+        let mut radio = Sx126xRadio::new(MockSx1262Bus::new(), Sx126xHardwareConfig::default());
+        radio.configure(&cfg).unwrap();
+        let mut rx_buf = [0u8; 255];
+
+        // 7. Driver-rejected RX_DONE: payload_len == 0 still credits header floor.
+        radio.bus_mut().rx_payload.clear();
+        radio.bus_mut().irq_status = IRQ_HEADER_VALID | IRQ_RX_DONE;
+        radio.bus_mut().dio1_high = true;
+        assert_eq!(
+            radio.try_receive(&mut rx_buf),
+            Err(RadioError::FrameTooLarge)
+        );
+        assert_eq!(radio.take_rx_airtime_ms(), floor_ms);
+
+        // 8. Driver-rejected RX_DONE: payload_len > buf.len() still credits full frame airtime.
+        radio.bus_mut().rx_payload = std::vec![0x33; 60];
+        radio.bus_mut().irq_status = IRQ_HEADER_VALID | IRQ_RX_DONE;
+        radio.bus_mut().dio1_high = true;
+        let mut tiny_buf = [0u8; 16];
+        assert_eq!(
+            radio.try_receive(&mut tiny_buf),
+            Err(RadioError::FrameTooLarge)
+        );
+        assert_eq!(radio.take_rx_airtime_ms(), frame60_ms);
+
+        // 9. Driver-rejected RX_DONE: FIFO read SPI failure still credits full frame airtime.
+        radio.bus_mut().rx_payload = std::vec![0x44; 60];
+        radio.bus_mut().fail_read_buffer = true;
+        radio.bus_mut().irq_status = IRQ_HEADER_VALID | IRQ_RX_DONE;
+        radio.bus_mut().dio1_high = true;
+        assert_eq!(
+            radio.try_receive(&mut rx_buf),
+            Err(RadioError::HardwareFault)
+        );
+        assert_eq!(radio.take_rx_airtime_ms(), frame60_ms);
+        radio.bus_mut().fail_read_buffer = false;
+
+        // 10. Channel change resets undrained pending airtime; same-channel TX power change keeps it.
+        radio.bus_mut().rx_payload = std::vec![0x55; 60];
+        radio.bus_mut().irq_status = IRQ_HEADER_VALID | IRQ_RX_DONE;
+        radio.bus_mut().dio1_high = true;
+        assert!(radio.try_receive(&mut rx_buf).unwrap().is_some());
+        let mut pwr_cfg = cfg;
+        pwr_cfg.tx_power_dbm = 10;
+        radio.configure(&pwr_cfg).unwrap();
+        assert_eq!(
+            radio.take_rx_airtime_ms(),
+            frame60_ms,
+            "same-channel tx power update must preserve pending RX airtime"
+        );
+        radio.bus_mut().irq_status = IRQ_HEADER_VALID | IRQ_RX_DONE;
+        radio.bus_mut().dio1_high = true;
+        assert!(radio.try_receive(&mut rx_buf).unwrap().is_some());
+        let mut other_ch = cfg;
+        other_ch.frequency_hz = 917_250_000;
+        radio.configure(&other_ch).unwrap();
+        assert_eq!(
+            radio.take_rx_airtime_ms(),
+            0,
+            "RF channel change must clear undrained pending RX airtime"
         );
     }
 }
