@@ -8730,55 +8730,72 @@ fn n2_6_option_b_decoupled_capacities_128_obs_128_opaque_64_routes() {
             .restore_observed(*id.node_id(), *id.ed_pub(), *id.x_pub(), 1, 1)
             .unwrap();
     }
-    // Fill slots 0..112 with 112 distinct older sources across separate 10 s windows.
-    for idx in 1..=112u32 {
-        let win = u64::from((idx - 1) / 16);
-        let t = 10_000 + win * 11_000 + u64::from(idx % 16) * 20;
-        let f = mk_opaque(mk_src_id(idx), 1);
-        let rep = opq_relay.on_rx_frame(&f, 8.0, t, &mut pt, &mut ack, &mut rly);
-        assert!(
-            rep.relay_len > 0,
-            "older source {idx} must populate its bucket"
-        );
-    }
-    // In a fresh 10 s window (`t = 200_000`), source 0 uses all 4 of its per-source tokens.
+    // Part 3: `OpaqueRelayLimiter<128>` holds > 16 live buckets without evicting an active source
+    // across a 10 s global-window boundary (kills M2: `DEFAULT_MAX_OPAQUE_SOURCES = 16`).
+    //   - `t = 10_000`: 1 dummy known source (idx = 127) opens global window [10_000, 20_000).
+    //   - `t = 19_000..=19_030`: src0 sends 4 frames (`src0.window_start_ms = 19_000`, global = 5).
+    //   - `t = 19_100..=19_240`: 15 distinct sources (1..=15) send 1 frame each (global = 20).
+    //   - `t = 20_010..=20_190`: global window rolls to [20_010, 30_010); 19 distinct sources
+    //     (16..=34) send 1 frame each (global = 19 < 20), creating 34 newer live buckets ahead of
+    //     src0 while src0's [19_000, 29_000) per-source window is still active.
+    //   - `t = 20_500`: src0's 5th frame MUST be blocked strictly by src0's surviving 4/10s bucket
+    //     (if MAX_OPAQUE were reverted to 16, src0 would have been evicted and frame 5 would relay!).
+    let f_seed = mk_opaque(mk_src_id(127), 1);
+    assert!(
+        opq_relay
+            .on_rx_frame(&f_seed, 8.0, 10_000, &mut pt, &mut ack, &mut rly)
+            .relay_len
+            > 0,
+        "seed source 127 must open global window 1"
+    );
     let src0 = mk_src_id(0);
     for seq in 1..=4u32 {
         let f = mk_opaque(src0, seq);
         let rep = opq_relay.on_rx_frame(
             &f,
             8.0,
-            200_000 + u64::from(seq) * 10,
+            19_000 + u64::from(seq - 1) * 10,
             &mut pt,
             &mut ack,
             &mut rly,
         );
         assert!(rep.relay_len > 0, "src0 frame {seq}/4 must relay");
     }
-    // 15 more distinct sources (113..=127) each send 1 frame in the same 10 s window (total 19/20
-    // global, filling all 128 opaque source buckets without evicting src0!).
-    for idx in 113..=127u32 {
+    for idx in 1..=15u32 {
         let f = mk_opaque(mk_src_id(idx), 1);
         let rep = opq_relay.on_rx_frame(
             &f,
             8.0,
-            200_100 + u64::from(idx - 113) * 10,
+            19_100 + u64::from(idx - 1) * 10,
             &mut pt,
             &mut ack,
             &mut rly,
         );
         assert!(
             rep.relay_len > 0,
-            "concurrent source {idx} must relay within 19/20 global"
+            "window-1 source {idx} must relay within 20/10s global cap"
         );
     }
-    // Global count is 19 < 20, so src0's 5th frame MUST be refused strictly by src0's surviving
-    // 4/10s bucket (fails if MAX_OPAQUE were reverted to 16 and src0 had been evicted!).
+    for idx in 16..=34u32 {
+        let f = mk_opaque(mk_src_id(idx), 1);
+        let rep = opq_relay.on_rx_frame(
+            &f,
+            8.0,
+            20_010 + u64::from(idx - 16) * 10,
+            &mut pt,
+            &mut ack,
+            &mut rly,
+        );
+        assert!(
+            rep.relay_len > 0,
+            "window-2 source {idx} must relay within 19/20 global cap"
+        );
+    }
     let f5 = mk_opaque(src0, 5);
-    let rep5 = opq_relay.on_rx_frame(&f5, 8.0, 200_500, &mut pt, &mut ack, &mut rly);
+    let rep5 = opq_relay.on_rx_frame(&f5, 8.0, 20_500, &mut pt, &mut ack, &mut rly);
     assert_eq!(
         rep5.relay_len, 0,
-        "N2-6 Option B: src0 bucket must survive 127 other distinct sources and block its 5th frame"
+        "N2-6 Option B: src0 bucket must survive 34 newer live sources across window boundary and block its 5th frame"
     );
 }
 
@@ -8816,17 +8833,30 @@ fn n2_6_save_keystore_tiered_mru_selection_and_recency_preservation() {
             .unwrap();
     }
 
-    // Tier 2: make 3 OLD observed peers active via each of the 3 predicates:
+    // Tier 2: make 4 OLD observed peers active via every predicate:
     // - O2: active DM session
     let (sa, _sb) = handshake(node.identity(), &obs[2], "n26-tier2-dm");
     node.install_dm_session(*obs[2].node_id(), sa).unwrap();
 
-    // - O5: authorized group member
+    // - O5: authorized group member (`is_member_allowed`)
     let gid = [0x66u8; 32];
     let psk = blake2s_256(b"n26-tier2-grp-psk");
     let mut grp = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, Some(psk)).unwrap();
     grp.allow_member(*obs[5].node_id()).unwrap();
     node.install_group(grp).unwrap();
+
+    // - O6: installed sender chain WITHOUT allowlist entry (`has_sender_chain && !is_member_allowed`,
+    //   kills M8: dropping `|| g.has_sender_chain(pid)` in save_keystore Tier 2)
+    let gid2 = [0x77u8; 32];
+    let psk2 = blake2s_256(b"n26-tier2-grp2-psk");
+    let mut grp2 = GroupChannel::<16>::new(gid2, GroupMode::SymmetricGroup, Some(psk2)).unwrap();
+    grp2.set_sender_chain(*obs[6].node_id(), [0x5A; 32])
+        .unwrap();
+    assert!(
+        grp2.has_sender_chain(*obs[6].node_id()) && !grp2.is_member_allowed(*obs[6].node_id()),
+        "precondition: O6 must have sender chain without allowlist entry"
+    );
+    node.install_group(grp2).unwrap();
 
     // - O8: established hop-0 neighbor (graduated via 2 beacons >= 570 s apart, then O9..O39
     //   refreshed afterwards so O8 is strictly older in `observed` LRU order!).
@@ -8892,7 +8922,8 @@ fn n2_6_save_keystore_tiered_mru_selection_and_recency_preservation() {
         .get(p1.node_id())
         .is_some_and(|r| r.pinned));
 
-    // Tier 2: all 3 old active observed peers (DM, group, neighbor) restored!
+    // Tier 2: all 4 old active observed peers (DM, allowlisted group, sender-chain-only group,
+    // established neighbor) restored across reboot!
     assert!(
         restored.keystore().get(obs[2].node_id()).is_some(),
         "Tier 2: active DM observed peer O2 must survive reboot"
@@ -8902,26 +8933,31 @@ fn n2_6_save_keystore_tiered_mru_selection_and_recency_preservation() {
         "Tier 2: group-member observed peer O5 must survive reboot"
     );
     assert!(
+        restored.keystore().get(obs[6].node_id()).is_some(),
+        "Tier 2: sender-chain-only observed peer O6 must survive reboot (kills M8)"
+    );
+    assert!(
         restored.keystore().get(obs[8].node_id()).is_some(),
         "Tier 2: established-neighbor observed peer O8 must survive reboot"
     );
 
-    // Tier 3: the 11 MOST RECENT remaining observed peers (O29..=O39) restored, NOT oldest O0/O1/O3!
-    for (i, peer) in obs.iter().enumerate().skip(29) {
+    // Tier 3: the 10 MOST RECENT remaining observed peers (O30..=O39) restored, NOT oldest O0..O29!
+    for (i, peer) in obs.iter().enumerate().skip(30) {
         assert!(
             restored.keystore().get(peer.node_id()).is_some(),
             "Tier 3: recent MRU observed peer O{i} must survive reboot"
         );
     }
-    for &stale in &[0usize, 1, 3, 4, 6, 7, 9, 28] {
+    for &stale in &[0usize, 1, 3, 4, 7, 9, 28, 29] {
         assert!(
             restored.keystore().get(obs[stale].node_id()).is_none(),
             "stale inactive observed peer O{stale} must not displace recent/active peers"
         );
     }
 
-    // Recency preservation: restored observed_iter() is LRU -> MRU, so O29 is at [0] (oldest of
-    // the persisted set) and Tier 2 / newest peers sit at the MRU tail (NOT reversed backwards!).
+    // Recency preservation: restored observed_iter() is LRU -> MRU, so O30 is at [0] (oldest of
+    // the persisted set), Tier 3 ascends O30..O39, and Tier 2 sits at the MRU tail in exact
+    // ascending LRU -> MRU order (O2 < O5 < O6 < O8).
     let restored_obs: Vec<[u8; 8]> = restored
         .keystore()
         .observed_iter()
@@ -8930,23 +8966,144 @@ fn n2_6_save_keystore_tiered_mru_selection_and_recency_preservation() {
     assert_eq!(restored_obs.len(), 14);
     assert_eq!(
         restored_obs[0],
-        *obs[29].node_id(),
-        "oldest persisted Tier-3 peer O29 must sit at LRU index 0 after load"
+        *obs[30].node_id(),
+        "oldest persisted Tier-3 peer O30 must sit at LRU index 0 after load"
     );
-    let pos_o29 = restored_obs
-        .iter()
-        .position(|id| id == obs[29].node_id())
-        .unwrap();
-    let pos_o39 = restored_obs
-        .iter()
-        .position(|id| id == obs[39].node_id())
-        .unwrap();
-    let pos_o8 = restored_obs
-        .iter()
-        .position(|id| id == obs[8].node_id())
-        .unwrap();
+    let pos = |idx: usize| {
+        restored_obs
+            .iter()
+            .position(|id| id == obs[idx].node_id())
+            .unwrap()
+    };
     assert!(
-        pos_o29 < pos_o39 && pos_o39 < pos_o8,
-        "LRU -> MRU write order must preserve recency (O29 < O39 < Tier-2 O8 at MRU tail)"
+        pos(30) < pos(39) && pos(39) < pos(2) && pos(2) < pos(5) && pos(5) < pos(6) && pos(6) < pos(8),
+        "LRU -> MRU write order must preserve exact recency across Tier 3 and Tier 2 (O30 < O39 < O2 < O5 < O6 < O8)"
+    );
+}
+
+/// N2-6 Option B Tier-2 overflow backstop (kills M10: Tier-2 LRU-first selection):
+/// With 2 pinned peers and 20 active Tier-2 peers (established hop-0 neighbors in oldest -> newest
+/// KeyStore order A0..A19), `save_keystore` -> `load_keystore` must keep both pinned peers plus
+/// the 14 NEWEST active peers (A6..=A19) in LRU -> MRU order and drop the 6 OLDEST (A0..=A5).
+#[test]
+fn n2_6_save_keystore_tier2_overflow_keeps_newest_active_peers() {
+    type OptBNode = KestrelNode<16, 8, 2>;
+
+    let mut node = OptBNode::new(make_id("n26-t2-ovf"), NodeRole::Client, 1, 1_000).unwrap();
+
+    // Tier 1: 2 pinned peers -> leaves 14 slots in the 16-entry KPRS v1 cap.
+    let p0 = make_id("n26-ovf-p0");
+    let p1 = make_id("n26-ovf-p1");
+    node.keystore_mut()
+        .pin_peer(*p0.node_id(), *p0.ed_pub(), *p0.x_pub())
+        .unwrap();
+    node.keystore_mut()
+        .pin_peer(*p1.node_id(), *p1.ed_pub(), *p1.x_pub())
+        .unwrap();
+
+    // 20 active Tier-2 peers A0..A19: graduate each via two hop-0 beacons >= 570 s apart so all 20
+    // become established neighbors, then refresh A0..A19 in exact ascending order so KeyStore
+    // observed order is strictly A0 (oldest) -> A19 (newest).
+    let active: Vec<NodeIdentity> = (0..20u32)
+        .map(|i| make_id(&format!("n26-ovf-act-{i}")))
+        .collect();
+    let mut bbuf = [0u8; LORA_MAX_FRAME_LEN];
+    let mut pt = [0u8; 256];
+    let mut ack = [0u8; LORA_MAX_FRAME_LEN];
+    let mut rly = [0u8; LORA_MAX_FRAME_LEN];
+
+    // First hop-0 beacon for all 20 peers (spaced >= 12 s apart to stay well within KA-25).
+    for i in 0..20u32 {
+        let mut peer = OptBNode::new(
+            make_id(&format!("n26-ovf-act-{i}")),
+            NodeRole::Client,
+            1,
+            1_000,
+        )
+        .unwrap();
+        let blen = peer.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+        let rep = node.on_rx_frame(
+            &bbuf[..blen],
+            8.0,
+            10_000 + u64::from(i) * 15_000,
+            &mut pt,
+            &mut ack,
+            &mut rly,
+        );
+        assert!(
+            matches!(rep.event, RxEvent::BeaconAccepted { .. }),
+            "first hop-0 beacon for A{i} must be admitted"
+        );
+    }
+    // Second hop-0 beacon >= 600 s later graduates every peer A0..A19 in exact order A0 -> A19,
+    // leaving KeyStore observed order strictly A0 (LRU) .. A19 (MRU).
+    for i in 0..20u32 {
+        let mut peer = OptBNode::new(
+            make_id(&format!("n26-ovf-act-{i}")),
+            NodeRole::Client,
+            2,
+            1_000,
+        )
+        .unwrap();
+        let blen = peer.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+        let rep = node.on_rx_frame(
+            &bbuf[..blen],
+            8.0,
+            700_000 + u64::from(i) * 15_000,
+            &mut pt,
+            &mut ack,
+            &mut rly,
+        );
+        assert!(
+            matches!(rep.event, RxEvent::BeaconAccepted { .. }),
+            "graduating beacon for A{i} must be admitted"
+        );
+        assert!(
+            node.neighbor_table()
+                .is_established(active[i as usize].node_id()),
+            "precondition: A{i} must be an established Tier-2 neighbor"
+        );
+    }
+
+    let mut store = MemStore::default();
+    node.save_keystore(&mut store).unwrap();
+
+    let mut restored = OptBNode::new(make_id("n26-t2-ovf"), NodeRole::Client, 1, 1_000).unwrap();
+    assert_eq!(restored.load_keystore(&mut store).unwrap(), 16);
+
+    // Tier 1 survives.
+    assert!(restored
+        .keystore()
+        .get(p0.node_id())
+        .is_some_and(|r| r.pinned));
+    assert!(restored
+        .keystore()
+        .get(p1.node_id())
+        .is_some_and(|r| r.pinned));
+
+    // Tier 2 overflow: 14 NEWEST active peers (A6..=A19) survive; 6 OLDEST (A0..=A5) evicted!
+    for (i, peer) in active.iter().enumerate().take(6) {
+        assert!(
+            restored.keystore().get(peer.node_id()).is_none(),
+            "Tier-2 overflow: oldest active peer A{i} must be evicted (kills M10)"
+        );
+    }
+    for (i, peer) in active.iter().enumerate().skip(6) {
+        assert!(
+            restored.keystore().get(peer.node_id()).is_some(),
+            "Tier-2 overflow: newest active peer A{i} must survive reboot (kills M10)"
+        );
+    }
+
+    // Restored LRU -> MRU order is exact A6..=A19.
+    let restored_obs: Vec<[u8; 8]> = restored
+        .keystore()
+        .observed_iter()
+        .map(|r| r.node_id)
+        .collect();
+    let expected_obs: Vec<[u8; 8]> = active[6..20].iter().map(|id| *id.node_id()).collect();
+    assert_eq!(
+        restored_obs, expected_obs,
+        "Tier-2 overflow must preserve exact LRU -> MRU order A6..=A19"
     );
 }
