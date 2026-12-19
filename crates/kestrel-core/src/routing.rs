@@ -5384,16 +5384,17 @@ mod tests {
             ));
         }
 
-        // Named property B: `LastHopEvidence` eviction fails safe (keeps queued relay).
-        // Fill CAP=4: (dst_tag, R1=0x3001) at t=10s, plus 3 newer pairs at t=20s/30s/40s.
+        // Named property B: `LastHopEvidence` least-recently-written (LRU) refresh + eviction fails
+        // safe (keeps queued relay). Kills M06 (omitting `slot.seen_s = cur_sec` on duplicate-pair
+        // refresh) and M07 (always evicting slot 0 instead of minimum `seen_s`).
         let mut ev = LastHopEvidence::<4>::new();
         assert!(ev.record(dst_tag, 0x3001, 0x9999, 10_000));
         assert!(ev.record([1, 2, 3, 4], 0x3002, 0x9999, 20_000));
         assert!(ev.record([5, 6, 7, 8], 0x3003, 0x9999, 30_000));
         assert!(ev.record([9, 10, 11, 12], 0x3004, 0x9999, 40_000));
-        // Duplicate refresh keeps pair in-place without consuming a new slot; verify via refreshing
-        // slot 1 (`0x3002`) so `0x3001` stays oldest.
-        assert!(ev.record([1, 2, 3, 4], 0x3002, 0x9999, 45_000));
+        // Refresh slot 0 (`dst_tag, 0x3001`) at t=45s -> moves its `seen_s` from 10s to 45s in
+        // place, making slot 1 (`[1,2,3,4], 0x3002` at 20s) the oldest entry!
+        assert!(ev.record(dst_tag, 0x3001, 0x9999, 45_000));
         let o_r1 = mk_d1a_frame(FrameType::DmData, false, dst_tag, 2, 0x3001, 0);
         assert!(RelaySeenRing::<1>::should_cancel_queued_relay_guarded(
             &q_flood,
@@ -5403,21 +5404,29 @@ mod tests {
             &ev,
             45_000,
         ));
-        // 5th distinct pair at t=50s evicts oldest `(dst_tag, 0x3001)` -> fail-safe keeps relay!
+        // 5th distinct pair at t=50s MUST evict slot 1 (`0x3002`, oldest at 20s), NOT slot 0!
         assert!(ev.record([13, 14, 15, 16], 0x3005, 0x9999, 50_000));
-        assert!(!ev.has_fresh(dst_tag, 0x3001, 55_000));
+        assert!(!ev.has_fresh([1, 2, 3, 4], 0x3002, 55_000));
+        // Slot 0 survived AND its refreshed `seen_s = 45s` stays fresh at 645s (600s inclusive)
+        // and expires at 646s (kills M06 + M07).
+        assert!(ev.has_fresh(dst_tag, 0x3001, 645_000));
+        assert!(!ev.has_fresh(dst_tag, 0x3001, 646_000));
+        assert!(ev.has_fresh([5, 6, 7, 8], 0x3003, 55_000));
+        assert!(ev.has_fresh([9, 10, 11, 12], 0x3004, 55_000));
+        assert!(ev.has_fresh([13, 14, 15, 16], 0x3005, 55_000));
+        // Three more newer entries (60s/70s/80s) evict 0x3003 (30s), 0x3004 (40s), and then
+        // `(dst_tag, 0x3001)` (45s) -> eviction fails safe by keeping the queued relay!
+        assert!(ev.record([17, 18, 19, 20], 0x3006, 0x9999, 60_000));
+        assert!(ev.record([21, 22, 23, 24], 0x3007, 0x9999, 70_000));
+        assert!(ev.record([25, 26, 27, 28], 0x3008, 0x9999, 80_000));
+        assert!(!ev.has_fresh(dst_tag, 0x3001, 85_000));
         assert!(!RelaySeenRing::<1>::should_cancel_queued_relay_guarded(
             &q_flood,
             &o_r1,
             NodeRole::Client,
             &neighbors,
             &ev,
-            55_000,
+            85_000,
         ));
-        // Newer entries 2..=5 all remain intact.
-        assert!(ev.has_fresh([1, 2, 3, 4], 0x3002, 55_000));
-        assert!(ev.has_fresh([5, 6, 7, 8], 0x3003, 55_000));
-        assert!(ev.has_fresh([9, 10, 11, 12], 0x3004, 55_000));
-        assert!(ev.has_fresh([13, 14, 15, 16], 0x3005, 55_000));
     }
 }
