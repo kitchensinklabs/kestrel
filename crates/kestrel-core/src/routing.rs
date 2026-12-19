@@ -4561,6 +4561,28 @@ mod tests {
         assert_eq!(m.util_tenths_pct(65_000), 0);
         assert_eq!(m.util_pct(65_000), 0.0);
 
+        // Ring wraparound via small steps (`1 <= delta < 12`) onto a previously populated bucket
+        // MUST clear stale airtime in every stepped bucket (kills M1: omitting `*slot = 0`).
+        let mut wrap = ChannelOccupancyMeter::new();
+        wrap.record_rx_airtime(3_000, 1_000); // tick 0 -> bucket 0 = 3,000
+        wrap.record_rx_airtime(1_000, 56_000); // tick 11 (delta = 11 < 12) -> bucket 11 = 1,000
+        assert_eq!(wrap.occupied_ms(56_000), 4_000);
+        wrap.record_rx_airtime(500, 61_000); // tick 12 (delta = 1) wraps onto bucket 0 -> must clear old 3,000!
+        assert_eq!(
+            wrap.occupied_ms(61_000),
+            1_500,
+            "wraparound step onto bucket 0 must clear stale 3,000 ms (got old + new if uncleared)"
+        );
+        // Also verify an intermediate skipped bucket is cleared when stepping `delta = 3`.
+        wrap.record_rx_airtime(2_000, 66_000); // tick 13 -> bucket 1 = 2,000
+        wrap.record_rx_airtime(400, 121_000); // tick 24 (delta = 11) -> bucket 0 = 400 (clears 500 at tick 24)
+        wrap.record_rx_airtime(300, 136_000); // tick 27 (delta = 3) -> skips over bucket 1 (2,000) and clears it!
+        assert_eq!(
+            wrap.occupied_ms(136_000),
+            700,
+            "multi-bucket advance (delta = 3) must clear skipped intermediate bucket 1"
+        );
+
         // Backwards clock never panics or loses current state.
         m.record_rx_airtime(6_000, 100_000);
         assert_eq!(m.occupied_ms(100_000), 6_000);
