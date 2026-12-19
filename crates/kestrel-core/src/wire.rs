@@ -135,15 +135,22 @@ pub struct FrameHeader {
     pub seq: u32,
 }
 
-/// Derive the non-zero 16-bit wire routing handle for a 64-bit `NodeId`.
+/// Derive the non-zero 16-bit wire routing handle directly from a 32-bit `dst_tag` / `NodeId`
+/// prefix (`node_id[..4]`). Guaranteed identical to [`node_handle`] for every `NodeId`.
 #[must_use]
-pub const fn node_handle(node_id: &[u8; 8]) -> u16 {
-    let raw = u16::from_le_bytes([node_id[0], node_id[1]]);
+pub const fn node_handle_from_tag(tag: [u8; 4]) -> u16 {
+    let raw = u16::from_le_bytes([tag[0], tag[1]]);
     if raw == 0 {
         1
     } else {
         raw
     }
+}
+
+/// Derive the non-zero 16-bit wire routing handle for a 64-bit `NodeId`.
+#[must_use]
+pub const fn node_handle(node_id: &[u8; 8]) -> u16 {
+    node_handle_from_tag([node_id[0], node_id[1], node_id[2], node_id[3]])
 }
 
 impl FrameHeader {

@@ -3647,3 +3647,138 @@ fn rfc0004_bench_app_channel_occupancy_end_to_end_and_cross_check() {
         "BenchApp::poll must drain HeaderValid watchdog stall floor into ChannelOccupancyMeter"
     );
 }
+
+#[test]
+fn d1a_bench_app_guarded_relay_cancel_and_ble_isolation() {
+    use kestrel_core::crypto::NodeIdentity;
+    use kestrel_core::wire::{
+        node_handle, node_handle_from_tag, FrameHeader, FrameType, HEADER_LEN,
+    };
+    use kestrel_node::KestrelNode;
+
+    let (mut app, sh) = boot(Some(1));
+    sh.now.set(100_000);
+    app.poll();
+    let _ = take_tx(&sh);
+
+    // 1. Peer `D` broadcasts a signed hop-0 LoRa beacon -> `app` hears `D` directly!
+    let d_id = NodeIdentity::from_seeds([0xD1; 32], [0xD2; 32]).unwrap();
+    let mut peer_d = KestrelNode::<16, 8, 2>::new(d_id, NodeRole::Client, 1, 1_000).unwrap();
+    let mut bcn = [0u8; 256];
+    let bcn_len = peer_d.send_beacon(&[], 0, false, &mut bcn).unwrap();
+    rf_rx(&mut app, &sh, &bcn[..bcn_len]);
+    let d_tag = [
+        peer_d.identity().node_id()[0],
+        peer_d.identity().node_id()[1],
+        peer_d.identity().node_id()[2],
+        peer_d.identity().node_id()[3],
+    ];
+    let d_handle = node_handle_from_tag(d_tag);
+    assert!(app.node.hears_dst_tag(d_tag, 100_000));
+
+    let mk_dm = |src_byte: u8, dst_tag: [u8; 4], hop_limit: u8, relay_id: u16, seq: u32| {
+        let hdr = FrameHeader {
+            hop_limit,
+            transit_flags: 0,
+            next_hop: 0,
+            relay_id,
+            frame_type: FrameType::DmData,
+            hop_start: 3,
+            want_ack: true,
+            ok_to_bridge: false,
+            is_broadcast: false,
+            qos_class: 1,
+            src_id: [src_byte; 8],
+            dst_tag,
+            epoch: 1,
+            seq,
+        };
+        let mut buf = [0x55u8; 48];
+        hdr.encode(&mut buf).unwrap();
+        buf[HEADER_LEN..48].fill(seq as u8);
+        buf
+    };
+    let count_dm_seq = |txs: Vec<Vec<u8>>, seq: u32| {
+        txs.into_iter()
+            .filter(|f| {
+                FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                    .is_ok_and(|h| h.frame_type == FrameType::DmData && h.seq == seq)
+            })
+            .count()
+    };
+    let drain = |app: &mut A, sh: &Rc<Sh>| {
+        for _ in 0..40 {
+            sh.now.set(sh.now.get() + 100);
+            app.poll();
+        }
+    };
+
+    // 2. Queue a unicast relay addressed to `D` (`seq=20`), then inject BOTH an unknown-relay
+    //    duplicate (`0x6111`) AND a `relay_id == dst` forged cancel (`d_handle`). Neither may
+    //    cancel the queued relay -> MUST transmit on air!
+    let dm_in = mk_dm(0x71, d_tag, 3, 0x1001, 20);
+    let dup_unknown = mk_dm(0x71, d_tag, 2, 0x6111, 20);
+    let dup_dst = mk_dm(0x71, d_tag, 2, d_handle, 20);
+    sh.now.set(101_000);
+    rf_rx(&mut app, &sh, &dm_in);
+    sh.now.set(101_010);
+    rf_rx(&mut app, &sh, &dup_unknown);
+    sh.now.set(101_020);
+    rf_rx(&mut app, &sh, &dup_dst);
+    drain(&mut app, &sh);
+    assert_eq!(
+        count_dm_seq(take_tx(&sh), 20),
+        1,
+        "D1(a): BenchApp MUST keep queued relay to heard dst when overhearing unlearned or dst-named relay"
+    );
+
+    // 3. Teach `(D, R_honest = 0x6222)` via a strictly first-relayed LoRa RF frame from `D`.
+    //    Now an overheard duplicate from `R_honest` MUST cancel the queued relay (`seq=21`)!
+    let r_honest = 0x6222u16;
+    assert_ne!(r_honest, node_handle(app.node.identity().node_id()));
+    let mut teach_hdr = FrameHeader {
+        hop_limit: 2,
+        transit_flags: 0,
+        next_hop: 0,
+        relay_id: r_honest,
+        frame_type: FrameType::DmData,
+        hop_start: 3,
+        want_ack: false,
+        ok_to_bridge: false,
+        is_broadcast: false,
+        qos_class: 1,
+        src_id: *peer_d.identity().node_id(),
+        dst_tag: [0x99; 4],
+        epoch: 1,
+        seq: 5,
+    };
+    let mut teach_frame = [0x33u8; 48];
+    teach_hdr.encode(&mut teach_frame).unwrap();
+    sh.now.set(110_000);
+    rf_rx(&mut app, &sh, &teach_frame);
+    assert!(app
+        .node
+        .has_fresh_last_hop_evidence(d_tag, r_honest, 110_000));
+
+    let dm2_in = mk_dm(0x72, d_tag, 3, 0x1002, 21);
+    let dup_honest = mk_dm(0x72, d_tag, 2, r_honest, 21);
+    sh.now.set(111_000);
+    rf_rx(&mut app, &sh, &dm2_in);
+    sh.now.set(111_010);
+    rf_rx(&mut app, &sh, &dup_honest);
+    drain(&mut app, &sh);
+    assert_eq!(
+        count_dm_seq(take_tx(&sh), 21),
+        0,
+        "D1(a): BenchApp MUST cancel queued relay once honest last-hop relay is learned"
+    );
+
+    // 4. BLE-delivered first-relay MUST NOT teach `LastHopEvidence` or cancel a queued LoRa relay.
+    let r_ble = 0x6333u16;
+    teach_hdr.relay_id = r_ble;
+    teach_hdr.seq = 6;
+    teach_hdr.encode(&mut teach_frame).unwrap();
+    sh.now.set(120_000);
+    app.on_ble_rx_frame(0, &teach_frame, -50);
+    assert!(!app.node.has_fresh_last_hop_evidence(d_tag, r_ble, 120_000));
+}

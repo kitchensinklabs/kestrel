@@ -847,6 +847,155 @@ pub struct RelaySeenRing<const CAP: usize> {
     ttl_ms: u64,
 }
 
+/// Returns `true` when `hdr` is a unicast frame subject to the D1(a) `relay_id == dst` check and
+/// self-learned cancel guard (`DmData`, `AckReceipt`, `DmHandshake`, `!is_broadcast`, non-zero
+/// `dst_tag`). Broadcast frames (`GroupData`, `BeaconIdentity`) keep the unguarded cancel rule.
+#[inline]
+const fn is_unicast_cancel_frame(hdr: &FrameHeader) -> bool {
+    !hdr.is_broadcast
+        && !matches!(hdr.dst_tag, [0, 0, 0, 0])
+        && matches!(
+            hdr.frame_type,
+            FrameType::DmData | FrameType::AckReceipt | FrameType::DmHandshake
+        )
+}
+
+/// D1(a) self-learned last-hop relay evidence freshness window (`600 s`, inclusive).
+pub const LAST_HOP_EVIDENCE_TTL_S: u32 = 600;
+/// Default fixed capacity for [`LastHopEvidence`] (`64` entries = `768 B` RAM, approved A1 pick).
+pub const DEFAULT_LAST_HOP_EVIDENCE_CAP: usize = 64;
+
+#[derive(Clone, Copy)]
+struct LastHopEntry {
+    seen_s: u32,
+    dst_tag: [u8; 4],
+    relay_id: u16,
+    used: bool,
+}
+
+const _: () = assert!(
+    core::mem::size_of::<LastHopEntry>() == 12 && core::mem::align_of::<LastHopEntry>() == 4
+);
+
+impl LastHopEntry {
+    const fn empty() -> Self {
+        Self {
+            seen_s: 0,
+            dst_tag: [0u8; 4],
+            relay_id: 0,
+            used: false,
+        }
+    }
+}
+
+/// D1(a) volatile fixed-size last-hop relay evidence table (`arm B` self-learned cancel guard).
+///
+/// Records `(origin_tag, relay_id, seen_s)` pairs observed on strictly first-relayed LoRa RF
+/// frames (`hop_limit + 1 == hop_start && hop_start > 0`). When full, evicts the entry with the
+/// smallest `seen_s` (expired entries naturally first, then oldest fresh entry); eviction fails
+/// safe because missing evidence causes the cancel guard to keep the queued relay.
+#[derive(Clone)]
+pub struct LastHopEvidence<const CAP: usize> {
+    entries: [LastHopEntry; CAP],
+}
+
+const _: () =
+    assert!(core::mem::size_of::<LastHopEvidence<DEFAULT_LAST_HOP_EVIDENCE_CAP>>() == 768);
+
+impl<const CAP: usize> LastHopEvidence<CAP> {
+    /// Create an empty volatile last-hop evidence table.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: [LastHopEntry::empty(); CAP],
+        }
+    }
+
+    /// Clear all volatile last-hop evidence entries.
+    pub fn clear(&mut self) {
+        for slot in &mut self.entries {
+            *slot = LastHopEntry::empty();
+        }
+    }
+
+    /// Record or refresh an observed `(origin_tag, relay_id)` first-relay pair at `now_ms`.
+    ///
+    /// Rejects `CAP == 0`, all-zero `origin_tag`, `relay_id == 0`, `relay_id == our_handle`, and
+    /// `relay_id == node_handle_from_tag(origin_tag)` (a destination never relays its own frame).
+    pub fn record(
+        &mut self,
+        origin_tag: [u8; 4],
+        relay_id: u16,
+        our_handle: u16,
+        now_ms: u64,
+    ) -> bool {
+        if CAP == 0
+            || origin_tag == [0u8; 4]
+            || relay_id == 0
+            || relay_id == our_handle
+            || relay_id == crate::wire::node_handle_from_tag(origin_tag)
+        {
+            return false;
+        }
+        let cur_sec = ms_to_s(now_ms);
+        // 1. Refresh existing pair in place (no duplicates).
+        for slot in &mut self.entries {
+            if slot.used && slot.dst_tag == origin_tag && slot.relay_id == relay_id {
+                slot.seen_s = cur_sec;
+                return true;
+            }
+        }
+        // 2. Claim first free slot, otherwise evict oldest `seen_s` (expired naturally first).
+        let mut target_idx = 0usize;
+        let mut oldest_s = u32::MAX;
+        for (i, slot) in self.entries.iter().enumerate() {
+            if !slot.used {
+                target_idx = i;
+                break;
+            }
+            if slot.seen_s < oldest_s {
+                oldest_s = slot.seen_s;
+                target_idx = i;
+            }
+        }
+        if let Some(slot) = self.entries.get_mut(target_idx) {
+            *slot = LastHopEntry {
+                seen_s: cur_sec,
+                dst_tag: origin_tag,
+                relay_id,
+                used: true,
+            };
+            return true;
+        }
+        false
+    }
+
+    /// Returns `true` iff `(dst_tag, relay_id)` has a fresh sighting within
+    /// `LAST_HOP_EVIDENCE_TTL_S` (`<= 600 s`, inclusive) and `relay_id` does not name `dst_tag`.
+    #[must_use]
+    pub fn has_fresh(&self, dst_tag: [u8; 4], relay_id: u16, now_ms: u64) -> bool {
+        if dst_tag == [0u8; 4]
+            || relay_id == 0
+            || relay_id == crate::wire::node_handle_from_tag(dst_tag)
+        {
+            return false;
+        }
+        let cur_sec = ms_to_s(now_ms);
+        self.entries.iter().any(|slot| {
+            slot.used
+                && slot.dst_tag == dst_tag
+                && slot.relay_id == relay_id
+                && cur_sec.saturating_sub(slot.seen_s) <= LAST_HOP_EVIDENCE_TTL_S
+        })
+    }
+}
+
+impl<const CAP: usize> Default for LastHopEvidence<CAP> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<const CAP: usize> RelaySeenRing<CAP> {
     /// Create a new relay deduplication ring with the given expiry TTL.
     #[must_use]
@@ -1245,10 +1394,52 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
         {
             return false;
         }
+        // D1(a) unconditional `relay_id == dst` fix: a destination never relays a unicast frame
+        // addressed to itself; refuse any cancel copy whose `relay_id` names `q_hdr.dst_tag`.
+        if is_unicast_cancel_frame(&q_hdr)
+            && o_hdr.relay_id == crate::wire::node_handle_from_tag(q_hdr.dst_tag)
+        {
+            return false;
+        }
         matches!(
             (Self::frame_digest(queued_frame), Self::frame_digest(overheard_frame)),
             (Some(a), Some(b)) if a == b
         )
+    }
+
+    /// D1(a) `arm B` self-learned cancel guard, strictly AND-ed with
+    /// [`Self::should_cancel_queued_relay`] (`existing_rule && guard`).
+    ///
+    /// When this `Client` directly hears `q_hdr.dst_tag` over 1-hop LoRa RF (any role including
+    /// `Leaf`, probationary or established, age `< 1,800 s`), a unicast queued relay is cancelled
+    /// ONLY if `evidence` holds a fresh (`<= 600 s`) first-relay sighting for
+    /// `(q_hdr.dst_tag, o_hdr.relay_id)`. Missing, expired, or evicted evidence fails safe by
+    /// keeping the queued relay; poisoned evidence degrades at worst to `G0 + relay_id == dst`.
+    #[must_use]
+    pub fn should_cancel_queued_relay_guarded<const NBR_CAP: usize, const EV_CAP: usize>(
+        queued_frame: &[u8],
+        overheard_frame: &[u8],
+        our_role: NodeRole,
+        neighbors: &NeighborTable<NBR_CAP>,
+        evidence: &LastHopEvidence<EV_CAP>,
+        now_ms: u64,
+    ) -> bool {
+        if !Self::should_cancel_queued_relay(queued_frame, overheard_frame, our_role) {
+            return false;
+        }
+        let (Ok(q_hdr), Ok(o_hdr)) = (
+            FrameHeader::decode(queued_frame, LORA_MAX_FRAME_LEN),
+            FrameHeader::decode(overheard_frame, LORA_MAX_FRAME_LEN),
+        ) else {
+            return false;
+        };
+        if !is_unicast_cancel_frame(&q_hdr) {
+            return true;
+        }
+        if !neighbors.hears_dst_tag(q_hdr.dst_tag, now_ms) {
+            return true;
+        }
+        evidence.has_fresh(q_hdr.dst_tag, o_hdr.relay_id, now_ms)
     }
 }
 
@@ -2312,6 +2503,27 @@ impl<const CAP: usize> NeighborTable<CAP> {
     #[must_use]
     pub fn is_fresh_relay_handle(&self, handle: u16, now_ms: u64) -> bool {
         self.check_fresh_relay_handle(handle, now_ms).0
+    }
+
+    /// Returns `true` iff any fresh hop-0 1-hop LoRa neighbor (`age < route_ttl_s`, `1,800 s`,
+    /// any role including `Leaf`, probationary or established) matches the 32-bit `dst_tag`
+    /// (`node_id[..4]`). Used strictly by the D1(a) self-learned cancel guard (`KA-36` untouched).
+    #[must_use]
+    pub fn hears_dst_tag(&self, dst_tag: [u8; 4], now_ms: u64) -> bool {
+        if dst_tag == [0u8; 4] {
+            return false;
+        }
+        let cur_sec = ms_to_s(now_ms);
+        self.entries.iter().any(|slot| {
+            slot.is_used()
+                && [
+                    slot.node_id[0],
+                    slot.node_id[1],
+                    slot.node_id[2],
+                    slot.node_id[3],
+                ] == dst_tag
+                && cur_sec.saturating_sub(slot.last_lora_s) < self.route_ttl_s
+        })
     }
 
     /// Count of established direct neighbors heard within `route_ttl_s` (`30 min`, `Draft 3.2 E3`
@@ -4944,5 +5156,268 @@ mod tests {
         assert!(ring5.rollback_grant(&w_fb1, g_w1));
         // Full 64-bit `prev_last_relay_ms` (`base`) restored -> fb2 admits at `base + 1_600`.
         assert!(!ring5.would_suppress(&w_fb2, base + 1_600));
+    }
+
+    fn mk_d1a_frame(
+        frame_type: FrameType,
+        is_broadcast: bool,
+        dst_tag: [u8; 4],
+        hop_limit: u8,
+        relay_id: u16,
+        next_hop: u16,
+    ) -> [u8; 40] {
+        let hdr = FrameHeader {
+            hop_limit,
+            transit_flags: 0,
+            next_hop,
+            relay_id,
+            frame_type,
+            hop_start: 3,
+            want_ack: frame_type == FrameType::DmData,
+            ok_to_bridge: false,
+            is_broadcast,
+            qos_class: 1,
+            src_id: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+            dst_tag,
+            epoch: 1,
+            seq: 42,
+        };
+        let mut buf = [0x6Au8; 40];
+        let _ = hdr.encode(&mut buf);
+        buf
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn d1a_cancel_guard_core_rules_hears_dst_tag_and_relay_id_eq_dst() {
+        use crate::wire::{node_handle, node_handle_from_tag};
+
+        // 1. `node_handle_from_tag` matches `node_handle` on regular and zero-prefix IDs.
+        let zero_id = [0x00, 0x00, 0xAA, 0xBB, 0x11, 0x22, 0x33, 0x44];
+        assert_eq!(node_handle_from_tag([0x00, 0x00, 0xAA, 0xBB]), 1);
+        assert_eq!(
+            node_handle_from_tag([0x00, 0x00, 0xAA, 0xBB]),
+            node_handle(&zero_id)
+        );
+        let dst_id = [0x34, 0x12, 0x78, 0x56, 0x9A, 0xBC, 0xDE, 0xF0];
+        let dst_tag = [0x34, 0x12, 0x78, 0x56];
+        let dst_handle = node_handle_from_tag(dst_tag);
+        assert_eq!(dst_handle, 0x1234);
+        assert_eq!(dst_handle, node_handle(&dst_id));
+        assert_eq!(core::mem::size_of::<LastHopEvidence<64>>(), 768);
+
+        // 2. Unconditional `relay_id == dst` fix on DmData, AckReceipt, and DmHandshake
+        //    (even when `hears_dst_tag == false`), while broadcast GroupData/BeaconIdentity
+        //    keep the existing unguarded rule.
+        let mut neighbors = NeighborTable::<8>::new_with_windows(2_700_000, 1_800_000);
+        let mut evidence = LastHopEvidence::<8>::new();
+        for ft in [
+            FrameType::DmData,
+            FrameType::AckReceipt,
+            FrameType::DmHandshake,
+        ] {
+            let q = mk_d1a_frame(ft, false, dst_tag, 2, 0x2222, 0);
+            let o_dst = mk_d1a_frame(ft, false, dst_tag, 2, dst_handle, 0);
+            let o_other = mk_d1a_frame(ft, false, dst_tag, 2, 0x3333, 0);
+            assert!(!RelaySeenRing::<1>::should_cancel_queued_relay(
+                &q,
+                &o_dst,
+                NodeRole::Client
+            ));
+            assert!(!RelaySeenRing::<1>::should_cancel_queued_relay_guarded(
+                &q,
+                &o_dst,
+                NodeRole::Client,
+                &neighbors,
+                &evidence,
+                100_000,
+            ));
+            assert!(RelaySeenRing::<1>::should_cancel_queued_relay_guarded(
+                &q,
+                &o_other,
+                NodeRole::Client,
+                &neighbors,
+                &evidence,
+                100_000,
+            ));
+        }
+
+        // Write/read guards on `LastHopEvidence`: reject zero tag, relay=0, relay=our_handle,
+        // and relay=dst_handle.
+        assert!(!evidence.record([0; 4], 0x3333, 0x9999, 100_000));
+        assert!(!evidence.record(dst_tag, 0, 0x9999, 100_000));
+        assert!(!evidence.record(dst_tag, 0x9999, 0x9999, 100_000));
+        assert!(!evidence.record(dst_tag, dst_handle, 0x9999, 100_000));
+        assert!(!evidence.has_fresh(dst_tag, dst_handle, 100_000));
+
+        // 3. `hears_dst_tag`: probationary `NeighborRole::Leaf` entry counts (< 1,800 s) while
+        //    leaving `KA-36` `is_fresh_relay_handle` strictly false!
+        let mut tombstones = WatermarkStore::<8>::new();
+        let (out, _) = neighbors.admit_new(
+            dst_id,
+            1,
+            1,
+            NeighborRole::Leaf,
+            false,
+            true,
+            100_000,
+            &mut tombstones,
+        );
+        assert_eq!(out, NeighborOutcome::AdmittedProbationary);
+        assert!(!neighbors.hears_dst_tag([0; 4], 100_000));
+        assert!(neighbors.hears_dst_tag(dst_tag, 100_000));
+        assert!(!neighbors.is_fresh_relay_handle(dst_handle, 100_000)); // KA-36 untouched!
+        assert!(neighbors.hears_dst_tag(dst_tag, 100_000 + 1_799_000));
+        assert!(!neighbors.hears_dst_tag(dst_tag, 100_000 + 1_800_000));
+
+        // 4. With `hears_dst_tag == true`: unicast cancel refused without evidence, allowed with
+        //    fresh evidence up to exact 600 s inclusive, refused at 601 s; RouterBackbone never
+        //    cancels; broadcast GroupData/BeaconIdentity ignore the guard.
+        let q_dm = mk_d1a_frame(FrameType::DmData, false, dst_tag, 2, 0x2222, 0);
+        let o_dm = mk_d1a_frame(FrameType::DmData, false, dst_tag, 2, 0x3333, 0);
+        assert!(!RelaySeenRing::<1>::should_cancel_queued_relay_guarded(
+            &q_dm,
+            &o_dm,
+            NodeRole::Client,
+            &neighbors,
+            &evidence,
+            100_000,
+        ));
+        assert!(evidence.record(dst_tag, 0x3333, 0x9999, 100_000));
+        assert!(RelaySeenRing::<1>::should_cancel_queued_relay_guarded(
+            &q_dm,
+            &o_dm,
+            NodeRole::Client,
+            &neighbors,
+            &evidence,
+            100_000 + 600_000,
+        ));
+        assert!(!RelaySeenRing::<1>::should_cancel_queued_relay_guarded(
+            &q_dm,
+            &o_dm,
+            NodeRole::Client,
+            &neighbors,
+            &evidence,
+            100_000 + 601_000,
+        ));
+        assert!(!RelaySeenRing::<1>::should_cancel_queued_relay_guarded(
+            &q_dm,
+            &o_dm,
+            NodeRole::RouterBackbone,
+            &neighbors,
+            &evidence,
+            100_000,
+        ));
+        for ft in [FrameType::GroupData, FrameType::BeaconIdentity] {
+            let q_bc = mk_d1a_frame(ft, true, dst_tag, 2, 0x2222, 0);
+            let o_bc = mk_d1a_frame(ft, true, dst_tag, 2, dst_handle, 0);
+            assert!(RelaySeenRing::<1>::should_cancel_queued_relay_guarded(
+                &q_bc,
+                &o_bc,
+                NodeRole::Client,
+                &neighbors,
+                &evidence,
+                100_000,
+            ));
+        }
+    }
+
+    #[test]
+    fn d1a_cancel_guard_eviction_fails_safe_and_poisoning_degrades_at_worst_to_g0_plus_nodst() {
+        use crate::wire::node_handle_from_tag;
+
+        let dst_id = [0x78, 0x56, 0x34, 0x12, 0xAA, 0xBB, 0xCC, 0xDD];
+        let dst_tag = [0x78, 0x56, 0x34, 0x12];
+        let dst_handle = node_handle_from_tag(dst_tag);
+
+        let mut neighbors = NeighborTable::<8>::new_with_windows(2_700_000, 1_800_000);
+        let mut tombstones = WatermarkStore::<8>::new();
+        let _ = neighbors.admit_new(
+            dst_id,
+            1,
+            1,
+            NeighborRole::Relay,
+            false,
+            true,
+            10_000,
+            &mut tombstones,
+        );
+
+        // Named property A: `existing_rule && guard` strictly AND-ed — even when evidence is
+        // poisoned with `(dst_tag, attacker)`, EVERY existing cancel refusal still holds!
+        let mut poisoned = LastHopEvidence::<4>::new();
+        let attacker = 0x4444u16;
+        assert!(poisoned.record(dst_tag, attacker, 0x9999, 10_000));
+        let q_flood = mk_d1a_frame(FrameType::DmData, false, dst_tag, 2, 0x2222, 0);
+        // Same relay_id -> refused.
+        let o_same = mk_d1a_frame(FrameType::DmData, false, dst_tag, 2, 0x2222, 0);
+        // relay_id == 0 -> refused.
+        let o_zero = mk_d1a_frame(FrameType::DmData, false, dst_tag, 2, 0, 0);
+        // KC-07 hop_limit == 0 -> refused.
+        let o_hop0 = mk_d1a_frame(FrameType::DmData, false, dst_tag, 0, attacker, 0);
+        // Higher hop_limit -> refused.
+        let o_higher = mk_d1a_frame(FrameType::DmData, false, dst_tag, 3, attacker, 0);
+        // N2-2 directed copy to another handle -> refused.
+        let o_directed = mk_d1a_frame(FrameType::DmData, false, dst_tag, 2, attacker, 0x7777);
+        // `relay_id == dst` -> refused.
+        let o_dst = mk_d1a_frame(FrameType::DmData, false, dst_tag, 2, dst_handle, 0);
+        // Mismatched body digest -> refused.
+        let mut o_diff_body = mk_d1a_frame(FrameType::DmData, false, dst_tag, 2, attacker, 0);
+        o_diff_body[39] ^= 0xFF;
+
+        for o in [
+            &o_same,
+            &o_zero,
+            &o_hop0,
+            &o_higher,
+            &o_directed,
+            &o_dst,
+            &o_diff_body,
+        ] {
+            assert!(!RelaySeenRing::<1>::should_cancel_queued_relay_guarded(
+                &q_flood,
+                o,
+                NodeRole::Client,
+                &neighbors,
+                &poisoned,
+                15_000,
+            ));
+        }
+
+        // Named property B: `LastHopEvidence` eviction fails safe (keeps queued relay).
+        // Fill CAP=4: (dst_tag, R1=0x3001) at t=10s, plus 3 newer pairs at t=20s/30s/40s.
+        let mut ev = LastHopEvidence::<4>::new();
+        assert!(ev.record(dst_tag, 0x3001, 0x9999, 10_000));
+        assert!(ev.record([1, 2, 3, 4], 0x3002, 0x9999, 20_000));
+        assert!(ev.record([5, 6, 7, 8], 0x3003, 0x9999, 30_000));
+        assert!(ev.record([9, 10, 11, 12], 0x3004, 0x9999, 40_000));
+        // Duplicate refresh keeps pair in-place without consuming a new slot; verify via refreshing
+        // slot 1 (`0x3002`) so `0x3001` stays oldest.
+        assert!(ev.record([1, 2, 3, 4], 0x3002, 0x9999, 45_000));
+        let o_r1 = mk_d1a_frame(FrameType::DmData, false, dst_tag, 2, 0x3001, 0);
+        assert!(RelaySeenRing::<1>::should_cancel_queued_relay_guarded(
+            &q_flood,
+            &o_r1,
+            NodeRole::Client,
+            &neighbors,
+            &ev,
+            45_000,
+        ));
+        // 5th distinct pair at t=50s evicts oldest `(dst_tag, 0x3001)` -> fail-safe keeps relay!
+        assert!(ev.record([13, 14, 15, 16], 0x3005, 0x9999, 50_000));
+        assert!(!ev.has_fresh(dst_tag, 0x3001, 55_000));
+        assert!(!RelaySeenRing::<1>::should_cancel_queued_relay_guarded(
+            &q_flood,
+            &o_r1,
+            NodeRole::Client,
+            &neighbors,
+            &ev,
+            55_000,
+        ));
+        // Newer entries 2..=5 all remain intact.
+        assert!(ev.has_fresh([1, 2, 3, 4], 0x3002, 55_000));
+        assert!(ev.has_fresh([5, 6, 7, 8], 0x3003, 55_000));
+        assert!(ev.has_fresh([9, 10, 11, 12], 0x3004, 55_000));
+        assert!(ev.has_fresh([13, 14, 15, 16], 0x3005, 55_000));
     }
 }
