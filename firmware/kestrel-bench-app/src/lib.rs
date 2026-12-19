@@ -6640,15 +6640,7 @@ impl<
         // 1. Poll SX1262 RX
         if self.radio_ready {
             let mut rx_buf = [0u8; LORA_MAX_FRAME_LEN];
-            let rx_res = self.radio.try_receive(&mut rx_buf);
-            // Single RFC-0004 §3.2 PHY RX occupancy drain across Ok(Some), Ok(None), and Err(_):
-            // accounts valid RxDone (including driver-rejected frames), HeaderValid|CrcErr, and
-            // HeaderErr header-floor airtime while excluding own TX and BLE.
-            let rx_airtime_ms = self.radio.take_rx_airtime_ms();
-            if rx_airtime_ms > 0 {
-                self.node.record_channel_rx_airtime_ms(rx_airtime_ms, now);
-            }
-            match rx_res {
+            match self.radio.try_receive(&mut rx_buf) {
                 Ok(Some((len, meta))) => {
                     if let Some(frame) = rx_buf.get(..len) {
                         self.handle_rx_frame(frame, meta.rssi_dbm, meta.snr_db, now);
@@ -6678,6 +6670,14 @@ impl<
                     );
                     let _ = self.radio.restart_rx_via_standby();
                 }
+            }
+            // Single RFC-0004 §3.2 PHY RX occupancy drain across Ok(Some), Ok(None) (including
+            // HeaderValid watchdog stalls), and Err(_): accounts valid RxDone (including
+            // driver-rejected frames), HeaderValid|CrcErr, and HeaderErr header-floor airtime
+            // while excluding own TX and BLE.
+            let rx_airtime_ms = self.radio.take_rx_airtime_ms();
+            if rx_airtime_ms > 0 {
+                self.node.record_channel_rx_airtime_ms(rx_airtime_ms, now);
             }
         }
 
