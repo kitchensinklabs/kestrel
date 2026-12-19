@@ -9,7 +9,7 @@ use kestrel_core::routing::{
 use kestrel_core::wire::LORA_MAX_FRAME_LEN;
 use kestrel_node::{DropReason, KestrelNode, RxEvent, RxReport};
 
-type Node = KestrelNode<16, 8, 2>;
+type Node = KestrelNode<16, 8, 2, 16, 16, 16>;
 
 fn make_id(tag: &str) -> NodeIdentity {
     NodeIdentity::from_seeds(

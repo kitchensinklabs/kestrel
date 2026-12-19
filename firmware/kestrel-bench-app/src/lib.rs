@@ -170,6 +170,9 @@ const GW_PEERS_STORAGE_KEY: &str = "gw_peers.bin";
 const BENCH_NODE_PEER_CAP: usize = 16;
 const BENCH_NODE_SESSION_CAP: usize = 8;
 const BENCH_NODE_GROUP_CAP: usize = 2;
+const BENCH_NODE_OBSERVED_CAP: usize = kestrel_node::DEFAULT_MAX_OBSERVED_KEYS;
+const BENCH_NODE_OPAQUE_CAP: usize = kestrel_node::DEFAULT_MAX_OPAQUE_SOURCES;
+const BENCH_NODE_ROUTE_CAP: usize = kestrel_node::DEFAULT_MAX_ROUTES;
 const BENCH_ADMIN_CAP: usize = 4;
 const BENCH_ADMIN_NONCE_CAP: usize = 2;
 const BENCH_GW_PEER_CAP: usize = 4;
@@ -2368,7 +2371,14 @@ pub struct BenchApp<
     region_configured: bool,
     /// `true` once `role.bin` was explicitly persisted/changed from virgin build default (`E4` / `R2`).
     role_configured: bool,
-    node: KestrelNode<BENCH_NODE_PEER_CAP, BENCH_NODE_SESSION_CAP, BENCH_NODE_GROUP_CAP>,
+    node: KestrelNode<
+        BENCH_NODE_PEER_CAP,
+        BENCH_NODE_SESSION_CAP,
+        BENCH_NODE_GROUP_CAP,
+        BENCH_NODE_OBSERVED_CAP,
+        BENCH_NODE_OPAQUE_CAP,
+        BENCH_NODE_ROUTE_CAP,
+    >,
     companion: CompanionServer,
     /// Cached 16-char lowercase hex prefix (first 8 bytes) of this radio's Noise_XX static pubkey
     /// (computed once at boot to avoid X25519 scalar multiplies on every `flush_display`).
