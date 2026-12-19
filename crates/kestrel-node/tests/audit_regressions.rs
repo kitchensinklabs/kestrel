@@ -9317,13 +9317,21 @@ fn d1a_node_self_learned_cancel_guard_end_to_end() {
     ));
     assert!(!node_x.has_fresh_last_hop_evidence(d_tag, r_bad_sig, 102_000));
 
-    //    d) `relay_id == dst_handle` and `relay_id == x_handle` MUST NOT teach.
+    //    d) `relay_id == dst_handle`, `relay_id == x_handle`, and self-originated frames
+    //       (`src_id == node_x.identity().node_id()`, bypassing `is_own_echo` because not in
+    //       `outbound`, kills M20) MUST NOT teach.
     let f_self_dst = mk_dm(*d_id.node_id(), [0xAA; 4], 3, 2, d_handle, 12);
     let f_self_x = mk_dm(*d_id.node_id(), [0xAA; 4], 3, 2, x_handle, 13);
+    let r_self_src = 0x5777u16;
+    let x_id = *node_x.identity().node_id();
+    let x_tag = [x_id[0], x_id[1], x_id[2], x_id[3]];
+    let f_self_src = mk_dm(x_id, [0xAA; 4], 3, 2, r_self_src, 99);
     let _ = node_x.on_rx_frame(&f_self_dst, 8.0, 102_500, &mut pt, &mut ack, &mut rly);
     let _ = node_x.on_rx_frame(&f_self_x, 8.0, 102_600, &mut pt, &mut ack, &mut rly);
+    let _ = node_x.on_rx_frame(&f_self_src, 8.0, 102_700, &mut pt, &mut ack, &mut rly);
     assert!(!node_x.has_fresh_last_hop_evidence(d_tag, d_handle, 102_600));
     assert!(!node_x.has_fresh_last_hop_evidence(d_tag, x_handle, 102_600));
+    assert!(!node_x.has_fresh_last_hop_evidence(x_tag, r_self_src, 102_700));
 
     // 4. Honest first-relay of `D`'s beacon (`hop_start=2, hop_limit=1`, arriving after `X` already
     //    heard `D`'s hop-0 copy of the same beacon -> `Dropped(Replay)`) STILL teaches `(D, R)`.
