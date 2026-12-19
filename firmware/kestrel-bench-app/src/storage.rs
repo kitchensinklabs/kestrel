@@ -288,6 +288,75 @@ fn compute_dek_mac(dek: &[u8; 32]) -> [u8; 32] {
     hkdf_expand_32(dek, &[b"kestrel-v1-flash-dek-check"])
 }
 
+/// Chunk size used by stack-bounded flash page read-back verification (`256 B`).
+/// Divides [`SECTOR_SIZE`] (`4096 B`) evenly so every 4 KiB page is verified in 16 synchronous
+/// stack chunks without holding a static 4 KiB buffer in `.bss` or crossing an `.await` boundary.
+pub const VERIFY_CHUNK_SIZE: usize = 256;
+
+const _: () = assert!(SECTOR_SIZE.is_multiple_of(VERIFY_CHUNK_SIZE));
+
+/// Verify that `expected.len()` bytes starting at flash byte address `addr` match `expected`,
+/// reading synchronously in [`VERIFY_CHUNK_SIZE`]-byte stack chunks.
+///
+/// Returns `true` only if every chunk read succeeds and matches `expected` byte-for-byte;
+/// returns `false` on any flash read error, address overflow, or byte mismatch in any chunk.
+pub fn verify_page_chunked<E>(
+    addr: u32,
+    expected: &[u8],
+    mut read_chunk: impl FnMut(u32, &mut [u8]) -> Result<(), E>,
+) -> bool {
+    let mut chunk = [0u8; VERIFY_CHUNK_SIZE];
+    let mut pos = 0usize;
+    while pos < expected.len() {
+        let take = (expected.len() - pos).min(chunk.len());
+        let Ok(pos_u32) = u32::try_from(pos) else {
+            return false;
+        };
+        let Some(read_addr) = addr.checked_add(pos_u32) else {
+            return false;
+        };
+        let (Some(dst), Some(exp)) = (chunk.get_mut(..take), expected.get(pos..pos + take)) else {
+            return false;
+        };
+        if read_chunk(read_addr, dst).is_err() || dst != exp {
+            return false;
+        }
+        pos += take;
+    }
+    true
+}
+
+/// Verify that `len` bytes starting at flash byte address `addr` are all erased (`0xFF`),
+/// reading synchronously in [`VERIFY_CHUNK_SIZE`]-byte stack chunks.
+///
+/// Returns `true` only if every chunk read succeeds and every byte equals `0xFF`; returns `false`
+/// on any flash read error, address overflow, or non-`0xFF` byte in any chunk.
+pub fn verify_erased_chunked<E>(
+    addr: u32,
+    len: usize,
+    mut read_chunk: impl FnMut(u32, &mut [u8]) -> Result<(), E>,
+) -> bool {
+    let mut chunk = [0u8; VERIFY_CHUNK_SIZE];
+    let mut pos = 0usize;
+    while pos < len {
+        let take = (len - pos).min(chunk.len());
+        let Ok(pos_u32) = u32::try_from(pos) else {
+            return false;
+        };
+        let Some(read_addr) = addr.checked_add(pos_u32) else {
+            return false;
+        };
+        let Some(dst) = chunk.get_mut(..take) else {
+            return false;
+        };
+        if read_chunk(read_addr, dst).is_err() || !dst.iter().all(|&b| b == 0xFF) {
+            return false;
+        }
+        pos += take;
+    }
+    true
+}
+
 fn verify_flash_readback<F: RawFlash>(
     flash: &mut F,
     offset: u32,
@@ -1945,5 +2014,181 @@ mod tests {
                 "Y16 (Fault): ResilientFlashStorage::Fault must forward WipeFlushState::{expected:?}"
             );
         }
+    }
+
+    #[test]
+    fn chunked_verify_page_and_erased_catch_bad_bytes_wrong_offsets_and_read_errors() {
+        const BASE: u32 = 0x000F_A000;
+        // Distinct non-repeating pattern across all 16 chunks of a 4 KiB page so reading the
+        // wrong chunk offset (e.g. always reading offset 0) can never accidentally match.
+        let mut page = [0u8; SECTOR_SIZE];
+        for (i, b) in page.iter_mut().enumerate() {
+            *b = ((i as u32).wrapping_mul(37).wrapping_add((i >> 8) as u32) & 0xFF) as u8;
+        }
+
+        // 1. Happy path: reads every 256-byte chunk at exact base + offset and returns true.
+        let mut seen_addrs = [0u32; SECTOR_SIZE / VERIFY_CHUNK_SIZE];
+        let mut seen_count = 0usize;
+        assert!(verify_page_chunked(
+            BASE,
+            &page,
+            |addr, dst| -> Result<(), ()> {
+                assert_eq!(dst.len(), VERIFY_CHUNK_SIZE);
+                let off = usize::try_from(addr.checked_sub(BASE).ok_or(())?).map_err(|_| ())?;
+                seen_addrs[seen_count] = addr;
+                seen_count += 1;
+                dst.copy_from_slice(&page[off..off + dst.len()]);
+                Ok(())
+            }
+        ));
+        assert_eq!(seen_count, SECTOR_SIZE / VERIFY_CHUNK_SIZE);
+        for (idx, &addr) in seen_addrs.iter().enumerate() {
+            assert_eq!(addr, BASE + (idx * VERIFY_CHUNK_SIZE) as u32);
+        }
+
+        // 2. Single-bit flip in chunk 0, chunk boundary, mid-page, and final byte (4095) all fail.
+        for bad_idx in [0usize, 1, 255, 256, 2048, 3840, SECTOR_SIZE - 1] {
+            let mut corrupt = page;
+            corrupt[bad_idx] ^= 0x01;
+            assert!(
+                !verify_page_chunked(BASE, &page, |addr, dst| -> Result<(), ()> {
+                    let off = usize::try_from(addr - BASE).unwrap();
+                    dst.copy_from_slice(&corrupt[off..off + dst.len()]);
+                    Ok(())
+                }),
+                "must detect mismatch at byte offset {bad_idx}"
+            );
+        }
+
+        // 3. Wrong-offset reader (always serving chunk 0) fails on chunk 1 even though chunk 0 matches.
+        assert!(
+            !verify_page_chunked(BASE, &page, |_addr, dst| -> Result<(), ()> {
+                dst.copy_from_slice(&page[..dst.len()]);
+                Ok(())
+            }),
+            "wrong chunk offset must fail verification"
+        );
+
+        // 4. Flash read error on first, middle, or final chunk fails verification.
+        for fail_chunk in [0usize, 7, (SECTOR_SIZE / VERIFY_CHUNK_SIZE) - 1] {
+            let mut idx = 0usize;
+            assert!(
+                !verify_page_chunked(BASE, &page, |addr, dst| -> Result<(), ()> {
+                    let cur = idx;
+                    idx += 1;
+                    if cur == fail_chunk {
+                        return Err(());
+                    }
+                    let off = usize::try_from(addr - BASE).unwrap();
+                    dst.copy_from_slice(&page[off..off + dst.len()]);
+                    Ok(())
+                }),
+                "flash read error on chunk {fail_chunk} must fail"
+            );
+        }
+
+        // 5. Non-multiple-of-256 tail length checks the trailing byte.
+        let mut tail_corrupt = [0u8; VERIFY_CHUNK_SIZE + 1];
+        tail_corrupt.copy_from_slice(&page[..VERIFY_CHUNK_SIZE + 1]);
+        tail_corrupt[VERIFY_CHUNK_SIZE] ^= 0x80;
+        assert!(verify_page_chunked(
+            BASE,
+            &page[..VERIFY_CHUNK_SIZE + 1],
+            |addr, dst| -> Result<(), ()> {
+                let off = usize::try_from(addr - BASE).unwrap();
+                dst.copy_from_slice(&page[off..off + dst.len()]);
+                Ok(())
+            }
+        ));
+        assert!(!verify_page_chunked(
+            BASE,
+            &page[..VERIFY_CHUNK_SIZE + 1],
+            |addr, dst| -> Result<(), ()> {
+                let off = usize::try_from(addr - BASE).unwrap();
+                dst.copy_from_slice(&tail_corrupt[off..off + dst.len()]);
+                Ok(())
+            }
+        ));
+
+        // 6. Address overflow fails closed without wrapping.
+        assert!(!verify_page_chunked(
+            u32::MAX - 128,
+            &page[..VERIFY_CHUNK_SIZE + 1],
+            |_addr, dst| -> Result<(), ()> {
+                dst.fill(0);
+                Ok(())
+            }
+        ));
+
+        // 7. `verify_erased_chunked`: all-0xFF page passes and visits every chunk offset.
+        let erased = [0xFFu8; SECTOR_SIZE];
+        let mut erased_addrs = [0u32; SECTOR_SIZE / VERIFY_CHUNK_SIZE];
+        let mut erased_count = 0usize;
+        assert!(verify_erased_chunked(
+            BASE,
+            SECTOR_SIZE,
+            |addr, dst| -> Result<(), ()> {
+                assert_eq!(dst.len(), VERIFY_CHUNK_SIZE);
+                let off = usize::try_from(addr.checked_sub(BASE).ok_or(())?).map_err(|_| ())?;
+                erased_addrs[erased_count] = addr;
+                erased_count += 1;
+                dst.copy_from_slice(&erased[off..off + dst.len()]);
+                Ok(())
+            }
+        ));
+        assert_eq!(erased_count, SECTOR_SIZE / VERIFY_CHUNK_SIZE);
+        for (idx, &addr) in erased_addrs.iter().enumerate() {
+            assert_eq!(addr, BASE + (idx * VERIFY_CHUNK_SIZE) as u32);
+        }
+
+        // 8. `verify_erased_chunked`: single non-0xFF byte anywhere in the page fails.
+        for bad_idx in [0usize, 255, 256, 2048, 3840, SECTOR_SIZE - 1] {
+            let mut dirty = erased;
+            dirty[bad_idx] = 0xFE;
+            assert!(
+                !verify_erased_chunked(BASE, SECTOR_SIZE, |addr, dst| -> Result<(), ()> {
+                    let off = usize::try_from(addr - BASE).unwrap();
+                    dst.copy_from_slice(&dirty[off..off + dst.len()]);
+                    Ok(())
+                }),
+                "must detect non-0xFF byte at offset {bad_idx}"
+            );
+        }
+
+        // 9. `verify_erased_chunked`: read error on chunk 0, mid, or final fails; tail & overflow fail.
+        for fail_chunk in [0usize, 7, (SECTOR_SIZE / VERIFY_CHUNK_SIZE) - 1] {
+            let mut idx = 0usize;
+            assert!(
+                !verify_erased_chunked(BASE, SECTOR_SIZE, |_addr, dst| -> Result<(), ()> {
+                    let cur = idx;
+                    idx += 1;
+                    if cur == fail_chunk {
+                        return Err(());
+                    }
+                    dst.fill(0xFF);
+                    Ok(())
+                }),
+                "erased verify read error on chunk {fail_chunk} must fail"
+            );
+        }
+        let mut tail_dirty = [0xFFu8; VERIFY_CHUNK_SIZE + 1];
+        tail_dirty[VERIFY_CHUNK_SIZE] = 0x00;
+        assert!(!verify_erased_chunked(
+            BASE,
+            VERIFY_CHUNK_SIZE + 1,
+            |addr, dst| -> Result<(), ()> {
+                let off = usize::try_from(addr - BASE).unwrap();
+                dst.copy_from_slice(&tail_dirty[off..off + dst.len()]);
+                Ok(())
+            }
+        ));
+        assert!(!verify_erased_chunked(
+            u32::MAX - 128,
+            VERIFY_CHUNK_SIZE + 1,
+            |_addr, dst| -> Result<(), ()> {
+                dst.fill(0xFF);
+                Ok(())
+            }
+        ));
     }
 }

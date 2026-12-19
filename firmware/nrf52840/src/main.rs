@@ -54,8 +54,8 @@ use embassy_time::{Duration, Instant, Timer};
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State as CdcState};
 use embassy_usb::Builder as UsbBuilder;
 use kestrel_bench_app::storage::{
-    next_slot_to_flush, slot_header_generation, RawFlash, ResilientFlashStorage, FLUSH_DIRTY_A,
-    FLUSH_DIRTY_B, MAX_SLOT_SIZE, SECTOR_SIZE,
+    next_slot_to_flush, slot_header_generation, verify_erased_chunked, verify_page_chunked,
+    RawFlash, ResilientFlashStorage, FLUSH_DIRTY_A, FLUSH_DIRTY_B, MAX_SLOT_SIZE, SECTOR_SIZE,
 };
 #[cfg(feature = "dongle")]
 use kestrel_bench_app::NoopDisplay;
@@ -1051,13 +1051,14 @@ async fn flush_page_with_verify(
     flash: &mut MpslFlash<'static>,
     addr: u32,
     expected: &[u8; SECTOR_SIZE],
-    verify: &mut [u8; SECTOR_SIZE],
 ) -> bool {
     let all_ff = expected.iter().all(|&b| b == 0xFF);
     for _ in 0..3u8 {
         let erased = flash.erase(addr, addr + SECTOR_SIZE as u32).await.is_ok();
         let written = erased && (all_ff || flash.write(addr, expected).await.is_ok());
-        let ok = written && flash.read(addr, verify).is_ok() && verify == expected;
+        // Synchronous 256 B stack-chunked read-back strictly between `.await` points so no
+        // static 4 KiB `.bss` verify buffer is needed and no chunk buffer sits in the future.
+        let ok = written && verify_page_chunked(addr, expected, |off, buf| flash.read(off, buf));
         if ok {
             return true;
         }
@@ -1073,9 +1074,7 @@ async fn kenc_flash_flush_task(mut flash: MpslFlash<'static>, mut flash_gens: [O
     // physical slot holding the highest durable generation remains untouched throughout every
     // erase/program cycle.
     static STAGE_SLOT: StaticCell<[u8; MAX_SLOT_SIZE]> = StaticCell::new();
-    static VERIFY: StaticCell<[u8; SECTOR_SIZE]> = StaticCell::new();
     let stage = STAGE_SLOT.init([0xFFu8; MAX_SLOT_SIZE]);
-    let verify = VERIFY.init([0xFFu8; SECTOR_SIZE]);
 
     enum FlushWork {
         None,
@@ -1147,7 +1146,7 @@ async fn kenc_flash_flush_task(mut flash: MpslFlash<'static>, mut flash_gens: [O
                             break;
                         };
                         let addr = KENC_BASE_OFFSET + off as u32;
-                        if !flush_page_with_verify(&mut flash, addr, page_buf, verify).await {
+                        if !flush_page_with_verify(&mut flash, addr, page_buf).await {
                             KENC_FLUSH_FAULT.store(true, Ordering::Release);
                             console_log(
                                 "[KESTREL ERR] KENC DEK flush fault latched — halting further writes\r\n",
@@ -1171,9 +1170,8 @@ async fn kenc_flash_flush_task(mut flash: MpslFlash<'static>, mut flash_gens: [O
                         };
                         let addr0 = KENC_BASE_OFFSET + slot_off as u32;
                         let addr1 = addr0 + SECTOR_SIZE as u32;
-                        let ok0 = flush_page_with_verify(&mut flash, addr0, p0, verify).await;
-                        let ok1 =
-                            ok0 && flush_page_with_verify(&mut flash, addr1, p1, verify).await;
+                        let ok0 = flush_page_with_verify(&mut flash, addr0, p0).await;
+                        let ok1 = ok0 && flush_page_with_verify(&mut flash, addr1, p1).await;
                         if ok1 {
                             if let Some(fg) = flash_gens.get_mut(slot_idx) {
                                 *fg = staged_gen;
@@ -1205,7 +1203,9 @@ async fn kenc_flash_flush_task(mut flash: MpslFlash<'static>, mut flash_gens: [O
                     let mut all_pages_ff = true;
                     for p in 0..KENC_PAGES {
                         let addr = KENC_BASE_OFFSET + (p * SECTOR_SIZE) as u32;
-                        if flash.read(addr, verify).is_err() || !verify.iter().all(|&b| b == 0xFF) {
+                        if !verify_erased_chunked(addr, SECTOR_SIZE, |off, buf| {
+                            flash.read(off, buf)
+                        }) {
                             all_pages_ff = false;
                             break;
                         }
@@ -1685,10 +1685,21 @@ fn build_sdc(
 ) -> Option<SoftdeviceController<'static>> {
     use core::fmt::Write as _;
 
+    // Sized from Nordic SoftDevice Controller's measured `builder.required_memory()` boot logs
+    // (`[KESTREL BLE_SDC] ok mem_req=14568` for 4-slot peripheral `buffer_cfg(251, 251, 4, 4)`;
+    // `mem_req=5960` for central), keeping >1.8 KiB headroom while reclaiming 8 KiB of dead `.bss`.
+    // `builder.build(...)` checks exact `required_memory()` at boot and fails closed with
+    // `[KESTREL BLE_SDC] err=build_failed` if the controller ever needs more.
     #[cfg(feature = "ble-peripheral")]
-    const SDC_MEM_SIZE: usize = 24_576;
-    #[cfg(not(feature = "ble-peripheral"))]
+    const SDC_MEASURED_MEM_REQ: usize = 14_568;
+    #[cfg(feature = "ble-peripheral")]
     const SDC_MEM_SIZE: usize = 16_384;
+    #[cfg(not(feature = "ble-peripheral"))]
+    const SDC_MEASURED_MEM_REQ: usize = 5_960;
+    #[cfg(not(feature = "ble-peripheral"))]
+    const SDC_MEM_SIZE: usize = 8_192;
+
+    const _: () = assert!(SDC_MEM_SIZE >= SDC_MEASURED_MEM_REQ + 1_024);
 
     static SDC_MEM: StaticCell<sdc::Mem<SDC_MEM_SIZE>> = StaticCell::new();
     let sdc_mem = SDC_MEM.init(sdc::Mem::new());
