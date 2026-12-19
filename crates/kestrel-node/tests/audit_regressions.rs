@@ -9179,3 +9179,198 @@ fn n2_6_save_keystore_tier2_overflow_keeps_newest_active_peers() {
         "Tier-2 overflow must preserve exact LRU -> MRU order A6..=A19"
     );
 }
+
+/// D1(a) end-to-end `KestrelNode` self-learned cancel guard (`arm B`, `CAP = 64`) + `relay_id == dst`:
+/// - Direct hop-0 LoRa beacon from `D` sets `hears_dst_tag(D) == true` (probationary included).
+/// - Unicast relay queued to `D` refuses cancel from unknown relays AND from `relay_id == dst_handle`.
+/// - BLE frames, hop-0 frames, 2nd-hop (`hop_limit + 1 < hop_start`) frames, bad-signature beacons,
+///   `relay_id == dst_handle`, and `relay_id == own_handle` NEVER teach `LastHopEvidence`.
+/// - Honest first-relayed LoRa beacon from `D` via `R_honest` (even when `X` already heard `D` at
+///   hop-0 so replay returns `Dropped(Replay)`) AND opaque first-relayed LoRa DM from `D` via
+///   `R_opaque` (`gw65` arm B) BOTH teach `LastHopEvidence` and permit cancel for `<= 600 s`.
+/// - Evidence expires at `601 s` and is wiped by `clear_all_sessions()`.
+#[test]
+fn d1a_node_self_learned_cancel_guard_end_to_end() {
+    use kestrel_core::wire::{node_handle, node_handle_from_tag, LORA_MAX_FRAME_LEN};
+
+    let d_id = make_id("d1a-dst-D");
+    let s_id = make_id("d1a-src-S");
+    let mut node_d = mk_node("d1a-dst-D", NodeRole::Client);
+    let mut node_x = mk_node("d1a-client-X", NodeRole::Client);
+    let x_handle = node_handle(node_x.identity().node_id());
+    let d_tag = [
+        d_id.node_id()[0],
+        d_id.node_id()[1],
+        d_id.node_id()[2],
+        d_id.node_id()[3],
+    ];
+    let d_handle = node_handle_from_tag(d_tag);
+    assert_eq!(d_handle, node_handle(d_id.node_id()));
+
+    let mut pt = [0u8; 256];
+    let mut ack = [0u8; 256];
+    let mut rly = [0u8; 256];
+
+    // 1. `D` sends a signed hop-0 LoRa beacon -> `X` hears `D` directly (probationary entry).
+    let mut bcn_hop0 = [0u8; 256];
+    let bcn0_len = node_d.send_beacon(&[], 0, false, &mut bcn_hop0).unwrap();
+    let rep_b0 = node_x.on_rx_frame(
+        &bcn_hop0[..bcn0_len],
+        8.0,
+        100_000,
+        &mut pt,
+        &mut ack,
+        &mut rly,
+    );
+    assert!(matches!(rep_b0.event, RxEvent::BeaconAccepted { .. }));
+    assert!(node_x.hears_dst_tag(d_tag, 100_000));
+
+    // Build queued unicast DM addressed to `D` (relayed by `X`) + candidate cancel copies.
+    let mk_dm =
+        |src: [u8; 8], dst: [u8; 4], hop_start: u8, hop_limit: u8, relay_id: u16, seq: u32| {
+            let hdr = FrameHeader {
+                hop_limit,
+                transit_flags: 0,
+                next_hop: 0,
+                relay_id,
+                frame_type: FrameType::DmData,
+                hop_start,
+                want_ack: true,
+                ok_to_bridge: false,
+                is_broadcast: false,
+                qos_class: 1,
+                src_id: src,
+                dst_tag: dst,
+                epoch: 1,
+                seq,
+            };
+            let mut f = [0x42u8; 48];
+            hdr.encode(&mut f).unwrap();
+            f[HEADER_LEN..48].fill((seq & 0xFF) as u8);
+            f
+        };
+
+    let q_dm = mk_dm(*s_id.node_id(), d_tag, 3, 2, x_handle, 7);
+    let r_unknown = 0x5111u16;
+    let r_ble = 0x5222u16;
+    let r_hop2 = 0x5333u16;
+    let r_bad_sig = 0x5444u16;
+    let r_honest_bcn = 0x5555u16;
+    let r_opaque = 0x5666u16;
+
+    // 2. Without evidence: unknown relay AND `relay_id == d_handle` are BOTH refused.
+    assert!(!node_x.should_cancel_queued_relay(
+        &q_dm,
+        &mk_dm(*s_id.node_id(), d_tag, 3, 2, r_unknown, 7),
+        100_500,
+    ));
+    assert!(!node_x.should_cancel_queued_relay(
+        &q_dm,
+        &mk_dm(*s_id.node_id(), d_tag, 3, 2, d_handle, 7),
+        100_500,
+    ));
+
+    // 3. Non-teaching paths:
+    //    a) BLE first-relay (`consumes_rf_duty_cycle = false`) MUST NOT teach.
+    let f_ble = mk_dm(*d_id.node_id(), [0xAA; 4], 3, 2, r_ble, 10);
+    let _ = node_x.on_rx_frame_with_transport(
+        &f_ble,
+        8.0,
+        101_000,
+        LORA_MAX_FRAME_LEN,
+        false,
+        &mut pt,
+        &mut ack,
+        &mut rly,
+    );
+    assert!(!node_x.has_fresh_last_hop_evidence(d_tag, r_ble, 101_000));
+    assert!(!node_x.should_cancel_queued_relay(
+        &q_dm,
+        &mk_dm(*s_id.node_id(), d_tag, 3, 2, r_ble, 7),
+        101_000,
+    ));
+
+    //    b) 2nd-hop (`hop_start=3, hop_limit=1`, hops_taken=2) MUST NOT teach.
+    let f_hop2 = mk_dm(*d_id.node_id(), [0xAA; 4], 3, 1, r_hop2, 11);
+    let _ = node_x.on_rx_frame(&f_hop2, 8.0, 101_500, &mut pt, &mut ack, &mut rly);
+    assert!(!node_x.has_fresh_last_hop_evidence(d_tag, r_hop2, 101_500));
+
+    //    c) Bad-signature first-relayed beacon (`Dropped(AuthFailed)`) MUST NOT teach.
+    let mut bcn_bad = [0u8; 256];
+    let bcn_bad_len = node_d.send_beacon(&[], 2, false, &mut bcn_bad).unwrap();
+    // Simulate first-relay header mutation (`hop_limit: 2 -> 1`, `relay_id = r_bad_sig`) and
+    // corrupt the Ed25519 signature byte so `verify_beacon` fails with `AuthFailed`.
+    bcn_bad[0] = (bcn_bad[0] & 0xF8) | 1;
+    bcn_bad[4..6].copy_from_slice(&r_bad_sig.to_le_bytes());
+    bcn_bad[bcn_bad_len - 1] ^= 0xFF;
+    let rep_bad = node_x.on_rx_frame(
+        &bcn_bad[..bcn_bad_len],
+        8.0,
+        102_000,
+        &mut pt,
+        &mut ack,
+        &mut rly,
+    );
+    assert!(matches!(
+        rep_bad.event,
+        RxEvent::Dropped(DropReason::AuthFailed)
+    ));
+    assert!(!node_x.has_fresh_last_hop_evidence(d_tag, r_bad_sig, 102_000));
+
+    //    d) `relay_id == dst_handle` and `relay_id == x_handle` MUST NOT teach.
+    let f_self_dst = mk_dm(*d_id.node_id(), [0xAA; 4], 3, 2, d_handle, 12);
+    let f_self_x = mk_dm(*d_id.node_id(), [0xAA; 4], 3, 2, x_handle, 13);
+    let _ = node_x.on_rx_frame(&f_self_dst, 8.0, 102_500, &mut pt, &mut ack, &mut rly);
+    let _ = node_x.on_rx_frame(&f_self_x, 8.0, 102_600, &mut pt, &mut ack, &mut rly);
+    assert!(!node_x.has_fresh_last_hop_evidence(d_tag, d_handle, 102_600));
+    assert!(!node_x.has_fresh_last_hop_evidence(d_tag, x_handle, 102_600));
+
+    // 4. Honest first-relay of `D`'s beacon (`hop_start=2, hop_limit=1`, arriving after `X` already
+    //    heard `D`'s hop-0 copy of the same beacon -> `Dropped(Replay)`) STILL teaches `(D, R)`.
+    let mut bcn2 = [0u8; 256];
+    let bcn2_len = node_d.send_beacon(&[], 2, false, &mut bcn2).unwrap();
+    // `X` hears `D`'s direct hop-0 copy first (commits replay).
+    let rep_b2_direct =
+        node_x.on_rx_frame(&bcn2[..bcn2_len], 8.0, 103_000, &mut pt, &mut ack, &mut rly);
+    assert!(matches!(
+        rep_b2_direct.event,
+        RxEvent::BeaconAccepted { .. }
+    ));
+    // `R_honest_bcn` relays `D`'s beacon 200 ms later (`hop_limit: 2 -> 1`).
+    bcn2[0] = (bcn2[0] & 0xF8) | 1;
+    bcn2[4..6].copy_from_slice(&r_honest_bcn.to_le_bytes());
+    let rep_b2_rly =
+        node_x.on_rx_frame(&bcn2[..bcn2_len], 8.0, 103_200, &mut pt, &mut ack, &mut rly);
+    assert!(matches!(
+        rep_b2_rly.event,
+        RxEvent::Dropped(DropReason::Replay)
+    ));
+    assert!(node_x.has_fresh_last_hop_evidence(d_tag, r_honest_bcn, 103_200));
+    assert!(node_x.should_cancel_queued_relay(
+        &q_dm,
+        &mk_dm(*s_id.node_id(), d_tag, 3, 2, r_honest_bcn, 7),
+        103_200,
+    ));
+
+    // 5. Opaque first-relayed DM from `D` via `R_opaque` (`gw65` arm B learn-any) teaches `(D, R_opaque)`,
+    //    allows cancel up to `600 s`, and expires at `601 s`.
+    let f_opq = mk_dm(*d_id.node_id(), [0xBB; 4], 3, 2, r_opaque, 14);
+    let rep_opq = node_x.on_rx_frame(&f_opq, 8.0, 200_000, &mut pt, &mut ack, &mut rly);
+    assert!(matches!(rep_opq.event, RxEvent::OpaqueTransit));
+    assert!(node_x.has_fresh_last_hop_evidence(d_tag, r_opaque, 200_000));
+    assert!(node_x.should_cancel_queued_relay(
+        &q_dm,
+        &mk_dm(*s_id.node_id(), d_tag, 3, 2, r_opaque, 7),
+        200_000 + 600_000,
+    ));
+    assert!(!node_x.should_cancel_queued_relay(
+        &q_dm,
+        &mk_dm(*s_id.node_id(), d_tag, 3, 2, r_opaque, 7),
+        200_000 + 601_000,
+    ));
+
+    // 6. `clear_all_sessions()` wipes volatile `LastHopEvidence`.
+    node_x.clear_all_sessions();
+    assert!(!node_x.has_fresh_last_hop_evidence(d_tag, r_opaque, 200_000));
+    assert!(!node_x.has_fresh_last_hop_evidence(d_tag, r_honest_bcn, 103_200));
+}

@@ -25,10 +25,11 @@ use kestrel_core::replay::{ReplayVerdict, ReplayWindow};
 use kestrel_core::routing::{
     compute_ack_hop_budget, csma_rebroadcast_window, lora_airtime_ms, should_emit_error_or_ack,
     ChannelOccupancyMeter, DutyCycleTracker, HandshakeRateLimiter, Ka25Decision, Ka25Gate,
-    NeighborOutcome, NeighborRole, NeighborTable, NextHopTable, NodeRole, OpaqueRelayLimiter,
-    RelayGrant, RelaySeenRing, ReliableDmQueue, ReliableRetryTx, SlotWindow, WatermarkStore,
-    KA25_WINDOW_MS, MAX_LOCAL_PENDING_DM, MAX_NEIGHBORS, MAX_WATERMARK_TOMBSTONES,
-    NEIGHBOR_FRESH_MS, NEIGHBOR_ROUTE_TTL_MS, OPAQUE_RELAY_RFC_DEFAULT_MAX_GLOBAL, ROUTE_TTL_MS,
+    LastHopEvidence, NeighborOutcome, NeighborRole, NeighborTable, NextHopTable, NodeRole,
+    OpaqueRelayLimiter, RelayGrant, RelaySeenRing, ReliableDmQueue, ReliableRetryTx, SlotWindow,
+    WatermarkStore, DEFAULT_LAST_HOP_EVIDENCE_CAP, KA25_WINDOW_MS, MAX_LOCAL_PENDING_DM,
+    MAX_NEIGHBORS, MAX_WATERMARK_TOMBSTONES, NEIGHBOR_FRESH_MS, NEIGHBOR_ROUTE_TTL_MS,
+    OPAQUE_RELAY_RFC_DEFAULT_MAX_GLOBAL, ROUTE_TTL_MS,
 };
 use kestrel_core::wire::{
     node_handle, FrameHeader, FrameType, WireError, HEADER_LEN, LORA_MAX_FRAME_LEN, LORA_MAX_HOPS,
@@ -478,6 +479,7 @@ pub struct KestrelNode<
     ka25_gate: Ka25Gate,
     new_peer_relays_in_window: u8,
     relay_ring: RelaySeenRing<128>,
+    last_hop_evidence: LastHopEvidence<DEFAULT_LAST_HOP_EVIDENCE_CAP>,
     neighbors: NeighborTable<MAX_NEIGHBORS>,
     neighbor_tombstones: WatermarkStore<MAX_WATERMARK_TOMBSTONES>,
     next_hops: NextHopTable<MAX_ROUTES>,
@@ -622,6 +624,7 @@ impl<
             ka25_gate: Ka25Gate::new(ka25_secret),
             new_peer_relays_in_window: 0,
             relay_ring: const { RelaySeenRing::new(600_000) },
+            last_hop_evidence: const { LastHopEvidence::new() },
             neighbors: const {
                 NeighborTable::new_with_windows(NEIGHBOR_FRESH_MS, NEIGHBOR_ROUTE_TTL_MS)
             },
@@ -662,10 +665,10 @@ impl<
     }
 }
 
-// Compile-time KA-51 / KC-19 / M3 RAM regression tripwires enforced on EVERY target
-// (host + ARM/Xtensa/RISC-V). Set to measured sizes alongside exact per-component asserts
-// on `NeighborTable<128>` (`<= 3,200 B`) and `WatermarkStore<128>` (`<= 2,064 B`).
-// Compile-time RAM footprint tripwires (`RFC-0001` unified A1 ceilings: 41 / 52 / 99 KiB).
+// Compile-time KA-51 / KC-19 / M3 / RFC-0001 unified A1 RAM tripwires enforced on EVERY target
+// (host + ARM/Xtensa/RISC-V): 41 / 52 / 99 KiB, alongside per-component asserts on
+// `NeighborTable<128>` (`<= 3,200 B`), `WatermarkStore<128>` (`<= 2,064 B`), and
+// `LastHopEvidence<64>` (`== 768 B`).
 const _: () = assert!(core::mem::size_of::<KestrelNode<16, 8, 2, 16, 16, 16>>() <= 41 * 1024);
 const _: () = assert!(core::mem::size_of::<KestrelNode<16, 8, 2>>() <= 52 * 1024);
 const _: () = assert!(core::mem::size_of::<KestrelNode<64, 16, 4>>() <= 99 * 1024);
@@ -2593,6 +2596,7 @@ impl<
         for grp in &mut self.groups {
             *grp = None;
         }
+        self.last_hop_evidence.clear();
     }
 
     /// Returns `true` when the active DM session with `peer_id` should trigger a fresh X25519 DH
@@ -3479,6 +3483,43 @@ impl<
     /// caller cancels or drops a queued relay before transmitting it on air (`N2-1`).
     pub fn rollback_relay_grant(&mut self, frame: &[u8], grant: RelayGrant) -> bool {
         self.relay_ring.rollback_grant(frame, grant)
+    }
+
+    /// Evaluate the D1(a) guarded duplicate-relay cancellation check (`existing_rule && guard`)
+    /// using this node's role, live 1-hop `NeighborTable<128>`, and volatile `LastHopEvidence<64>`.
+    #[must_use]
+    pub fn should_cancel_queued_relay(
+        &self,
+        queued_frame: &[u8],
+        overheard_frame: &[u8],
+        now_ms: u64,
+    ) -> bool {
+        RelaySeenRing::<1>::should_cancel_queued_relay_guarded(
+            queued_frame,
+            overheard_frame,
+            self.role,
+            &self.neighbors,
+            &self.last_hop_evidence,
+            now_ms,
+        )
+    }
+
+    /// Returns `true` iff this node directly hears `dst_tag` over 1-hop LoRa RF within `1,800 s`.
+    #[must_use]
+    pub fn hears_dst_tag(&self, dst_tag: [u8; 4], now_ms: u64) -> bool {
+        self.neighbors.hears_dst_tag(dst_tag, now_ms)
+    }
+
+    /// Returns `true` iff volatile D1(a) last-hop evidence has a fresh (`<= 600 s`) first-relay
+    /// sighting for `(dst_tag, relay_id)`.
+    #[must_use]
+    pub fn has_fresh_last_hop_evidence(
+        &self,
+        dst_tag: [u8; 4],
+        relay_id: u16,
+        now_ms: u64,
+    ) -> bool {
+        self.last_hop_evidence.has_fresh(dst_tag, relay_id, now_ms)
     }
 
     fn maybe_build_relay(
@@ -4844,6 +4885,34 @@ impl<
                 }
             }
         };
+
+        // D1(a) Arm B (`self-learned` cancel guard): learn `(origin_tag, relay_id)` from any
+        // structurally valid, non-auth-failed LoRa RF strictly-first-relay frame (`hops_taken == 1`,
+        // `hop_start > 0`). Includes `OpaqueTransit` and `Replay`/`StaleBeacon` (so when we heard D
+        // directly at hop 0 and relay R forwards D's beacon/group/DM at hop 1, R still teaches us
+        // `(D, R)`), while refusing cryptographically invalid frames and never learning from BLE
+        // (`!consumes_rf_duty_cycle`), hop-0, or 2nd+ hop copies.
+        if consumes_rf_duty_cycle
+            && hdr.hop_start > 0
+            && hdr.hop_limit.saturating_add(1) == hdr.hop_start
+            && hdr.src_id != *self.identity.node_id()
+            && !matches!(
+                event,
+                RxEvent::Dropped(
+                    DropReason::InvalidHeader
+                        | DropReason::AuthFailed
+                        | DropReason::KeyStoreRejected
+                        | DropReason::KeyConflict
+                        | DropReason::DuplicateKey
+                        | DropReason::UnauthorizedMember
+                )
+            )
+        {
+            let origin_tag = [hdr.src_id[0], hdr.src_id[1], hdr.src_id[2], hdr.src_id[3]];
+            let own_handle = node_handle(self.identity.node_id());
+            self.last_hop_evidence
+                .record(origin_tag, hdr.relay_id, own_handle, now_ms);
+        }
 
         // Security (KST-05): Evaluate relay & bridge uplink ONLY AFTER authentication/replay checks!
         // Dropped frames (AuthFailed / Replay / KeyStoreRejected / UnknownContext) are NEVER relayed

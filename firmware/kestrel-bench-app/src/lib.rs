@@ -9391,7 +9391,6 @@ impl<
         let mut deferred_rollbacks = [RelayGrant::None; MAX_PENDING_TX];
         let mut deferred_rollback_count = 0usize;
         if !via_ble {
-            let our_role = self.node.role();
             for slot in &mut self.tx_queue {
                 if slot.used
                     && (slot.tag == "RELAY"
@@ -9404,9 +9403,7 @@ impl<
                             && FrameHeader::decode(q_frame, LORA_MAX_FRAME_LEN)
                                 .is_ok_and(|qh| hdr.hop_limit <= qh.hop_limit);
                         if cancel_bridge
-                            || RelaySeenRing::<1>::should_cancel_queued_relay(
-                                q_frame, frame, our_role,
-                            )
+                            || self.node.should_cancel_queued_relay(q_frame, frame, now)
                         {
                             if !matches!(slot.relay_grant, RelayGrant::None | RelayGrant::Initial)
                                 && deferred_rollback_count < deferred_rollbacks.len()
