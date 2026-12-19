@@ -30,7 +30,7 @@ use kestrel_core::routing::{
 use kestrel_core::wire::LORA_MAX_FRAME_LEN;
 use kestrel_node::{DropReason, KestrelNode, RxEvent, RxReport};
 
-type Node = KestrelNode<16, 8, 2>;
+type Node = KestrelNode<16, 8, 2, 16, 16, 16>;
 
 fn make_id(tag: &str) -> NodeIdentity {
     let k1 = hkdf_expand_32(&[0x41u8; 32], &[b"kestrel-a7-test-ed", tag.as_bytes()]);
@@ -220,6 +220,7 @@ fn test_9b_vi_node_drop_footprint_and_distinct_boot_secret_phases() {
     assert!(core::mem::needs_drop::<Ka25Gate>());
     assert!(core::mem::size_of::<Ka25Gate>() <= 96);
     assert!(core::mem::size_of::<Node>() <= 38 * 1024);
+    assert!(core::mem::size_of::<KestrelNode<16, 8, 2>>() <= 51 * 1024);
 
     // Empirically probe the first release instant `phi_1 in 0..1250` in window 1 [10_000, 20_000)
     // across 16 distinct per-boot TRNG secrets for the exact same NodeIdentity:

@@ -1210,6 +1210,16 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
             .flatten()
     }
 
+    /// Iterate over all LRU `Observed` peer records in MRU-first order (newest to oldest).
+    pub fn observed_iter_mru(&self) -> impl Iterator<Item = &PeerRecord> {
+        self.observed
+            .get(..self.observed_len)
+            .unwrap_or(&[])
+            .iter()
+            .rev()
+            .flatten()
+    }
+
     /// Restore a verified `Observed` peer record from authenticated `KENC` v1 storage (`RFC-0003 §2.3`).
     ///
     /// Re-verifies self-certifying `NodeId` binding, rejects low-order X25519 keys, and enforces
