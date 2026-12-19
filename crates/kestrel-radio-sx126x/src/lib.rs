@@ -408,6 +408,14 @@ impl<B: Sx126xBus> Sx126xRadio<B> {
         if in_frame {
             let start = *self.watchdog.preamble_since_ms.get_or_insert(now_ms);
             if now_ms.saturating_sub(start) > u64::from(max_frame_airtime_ms(&cfg)) {
+                // RFC-0004 §3.2: if a valid explicit PHY header was decoded before the stall,
+                // credit the header floor before clearing IRQ_ALL; bare preamble-only stalls
+                // stay uncredited because IRQ_PREAMBLE_DETECTED can latch on noise (KC-57).
+                if (irq & IRQ_HEADER_VALID) != 0 {
+                    self.pending_rx_airtime_ms = self
+                        .pending_rx_airtime_ms
+                        .saturating_add(lora_header_floor_airtime_ms(&cfg));
+                }
                 self.watchdog.restarts_preamble = self.watchdog.restarts_preamble.saturating_add(1);
                 self.restart_rx_via_standby()?;
                 return Ok(Some(RxWatchdogRestart::PreambleStall));
@@ -1278,7 +1286,7 @@ mod tests {
         rx_snr_raw: u8,
         rssi_inst_raw: u8,
         auto_tx_done: bool,
-        fail_read_buffer: bool,
+        fail_opcode: Option<u8>,
     }
 
     impl MockSx1262Bus {
@@ -1294,7 +1302,7 @@ mod tests {
                 rx_snr_raw: 28,     // +7.0 dB
                 rssi_inst_raw: 184, // -92 dBm quiet floor
                 auto_tx_done: true,
-                fail_read_buffer: false,
+                fail_opcode: None,
             }
         }
     }
@@ -1334,11 +1342,14 @@ mod tests {
                     }
                 }
                 CMD_GET_RX_BUFFER_STATUS => {
+                    if self.fail_opcode == Some(CMD_GET_RX_BUFFER_STATUS) {
+                        return Err(RadioError::HardwareFault);
+                    }
                     buf[2] = self.rx_payload.len() as u8;
                     buf[3] = 0x20;
                 }
                 CMD_READ_BUFFER => {
-                    if self.fail_read_buffer {
+                    if self.fail_opcode == Some(CMD_READ_BUFFER) {
                         return Err(RadioError::HardwareFault);
                     }
                     let n = self.rx_payload.len();
@@ -1770,7 +1781,7 @@ mod tests {
 
         // 9. Driver-rejected RX_DONE: FIFO read SPI failure still credits full frame airtime.
         radio.bus_mut().rx_payload = std::vec![0x44; 60];
-        radio.bus_mut().fail_read_buffer = true;
+        radio.bus_mut().fail_opcode = Some(CMD_READ_BUFFER);
         radio.bus_mut().irq_status = IRQ_HEADER_VALID | IRQ_RX_DONE;
         radio.bus_mut().dio1_high = true;
         assert_eq!(
@@ -1778,7 +1789,32 @@ mod tests {
             Err(RadioError::HardwareFault)
         );
         assert_eq!(radio.take_rx_airtime_ms(), frame60_ms);
-        radio.bus_mut().fail_read_buffer = false;
+
+        // 9b. Driver-rejected RX_DONE & HeaderValid|CrcErr: GetRxBufferStatus SPI failure credits floor.
+        radio.bus_mut().fail_opcode = Some(CMD_GET_RX_BUFFER_STATUS);
+        radio.bus_mut().irq_status = IRQ_HEADER_VALID | IRQ_RX_DONE;
+        radio.bus_mut().dio1_high = true;
+        assert_eq!(
+            radio.try_receive(&mut rx_buf),
+            Err(RadioError::HardwareFault)
+        );
+        assert_eq!(
+            radio.take_rx_airtime_ms(),
+            floor_ms,
+            "GetRxBufferStatus SPI failure on RX_DONE must still credit header floor"
+        );
+        radio.bus_mut().irq_status = IRQ_HEADER_VALID | IRQ_CRC_ERR;
+        radio.bus_mut().dio1_high = true;
+        assert_eq!(
+            radio.try_receive(&mut rx_buf),
+            Err(RadioError::HardwareFault)
+        );
+        assert_eq!(
+            radio.take_rx_airtime_ms(),
+            floor_ms,
+            "GetRxBufferStatus SPI failure on HeaderValid|CrcErr must still credit header floor"
+        );
+        radio.bus_mut().fail_opcode = None;
 
         // 10. Channel change resets undrained pending airtime; same-channel TX power change keeps it.
         radio.bus_mut().rx_payload = std::vec![0x55; 60];
@@ -1803,6 +1839,50 @@ mod tests {
             radio.take_rx_airtime_ms(),
             0,
             "RF channel change must clear undrained pending RX airtime"
+        );
+    }
+
+    #[test]
+    fn rfc0004_watchdog_header_valid_stall_credits_floor_and_bare_preamble_credits_zero() {
+        let cfg = LoRaConfig {
+            frequency_hz: 869_525_000,
+            bandwidth_khz: 250.0,
+            spreading_factor: 11,
+            coding_rate_denom: 5,
+            sync_word_16: 0x5464,
+            preamble_syms: 16,
+            tx_power_dbm: 14,
+        };
+        let floor_ms = lora_header_floor_airtime_ms(&cfg);
+        let max_air = u64::from(max_frame_airtime_ms(&cfg));
+        let mut radio = Sx126xRadio::new(MockSx1262Bus::new(), Sx126xHardwareConfig::default());
+        radio.configure(&cfg).unwrap();
+
+        // Stall with IRQ_HEADER_VALID set: header really occupied the air -> credit header floor.
+        radio.bus_mut().dio1_high = false;
+        radio.bus_mut().irq_status = IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID;
+        assert_eq!(radio.poll_rx_watchdog(10_000).unwrap(), None);
+        assert_eq!(
+            radio.poll_rx_watchdog(10_000 + max_air + 1).unwrap(),
+            Some(RxWatchdogRestart::PreambleStall)
+        );
+        assert_eq!(
+            radio.take_rx_airtime_ms(),
+            floor_ms,
+            "watchdog stall with IRQ_HEADER_VALID must credit header floor"
+        );
+
+        // Bare IRQ_PREAMBLE_DETECTED stall without IRQ_HEADER_VALID: uncredited (KC-57).
+        radio.bus_mut().irq_status = IRQ_PREAMBLE_DETECTED;
+        assert_eq!(radio.poll_rx_watchdog(50_000).unwrap(), None);
+        assert_eq!(
+            radio.poll_rx_watchdog(50_000 + max_air + 1).unwrap(),
+            Some(RxWatchdogRestart::PreambleStall)
+        );
+        assert_eq!(
+            radio.take_rx_airtime_ms(),
+            0,
+            "bare IRQ_PREAMBLE_DETECTED stall must not credit occupancy (KC-57)"
         );
     }
 }

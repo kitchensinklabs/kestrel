@@ -3626,4 +3626,24 @@ fn rfc0004_bench_app_channel_occupancy_end_to_end_and_cross_check() {
     app.poll();
     assert!(app.channel_util_pct(t_us) > 0.0);
     assert_eq!(app.channel_util_pct(t_us + 65_000), 0.0);
+
+    // 12. Watchdog stall with IRQ_HEADER_VALID drains floor airtime through BenchApp::poll().
+    let t_wd = t_us + 70_000;
+    app.next_beacon_ms = u64::MAX; // prevent periodic beacon TX from clearing mock IRQ mid-stall
+    let us_floor_ms = radio_floor_ms(&app.lora_cfg);
+    let us_max_air = u64::from(kestrel_radio_sx126x::max_frame_airtime_ms(&app.lora_cfg));
+    sh.dio1.set(false);
+    sh.irq
+        .set(kestrel_radio_sx126x::IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID);
+    sh.now.set(t_wd);
+    app.poll();
+    sh.now.set(t_wd + us_max_air + 1);
+    app.poll();
+    assert_eq!(
+        app.node
+            .channel_occupancy()
+            .occupied_ms(t_wd + us_max_air + 1),
+        us_floor_ms,
+        "BenchApp::poll must drain HeaderValid watchdog stall floor into ChannelOccupancyMeter"
+    );
 }
