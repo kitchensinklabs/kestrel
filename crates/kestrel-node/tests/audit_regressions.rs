@@ -27,7 +27,7 @@ use kestrel_core::wire::{
 use kestrel_hal::{SecureStorage, StorageError};
 use kestrel_node::{DropReason, KestrelNode, NodeError, RxEvent};
 
-type Node = KestrelNode<16, 8, 2>;
+type Node = KestrelNode<16, 8, 2, 16, 16, 16>;
 const T0: u64 = 600_000;
 
 fn text_cbor(msg: &str) -> Vec<u8> {
@@ -54,7 +54,17 @@ fn mk_node(tag: &str, role: NodeRole) -> Node {
     Node::new(make_id(tag), role, 1, 1000).unwrap()
 }
 
-fn pin(node: &mut Node, peer: &NodeIdentity) {
+fn pin<
+    const P: usize,
+    const S: usize,
+    const G: usize,
+    const O: usize,
+    const Q: usize,
+    const R: usize,
+>(
+    node: &mut KestrelNode<P, S, G, O, Q, R>,
+    peer: &NodeIdentity,
+) {
     node.keystore_mut()
         .pin_peer(*peer.node_id(), *peer.ed_pub(), *peer.x_pub())
         .unwrap();
@@ -162,7 +172,18 @@ struct Rx {
     relay: Vec<u8>,
 }
 
-fn rx(node: &mut Node, frame: &[u8], now: u64) -> Rx {
+fn rx<
+    const P: usize,
+    const S: usize,
+    const G: usize,
+    const O: usize,
+    const Q: usize,
+    const R: usize,
+>(
+    node: &mut KestrelNode<P, S, G, O, Q, R>,
+    frame: &[u8],
+    now: u64,
+) -> Rx {
     let mut pt = [0u8; 255];
     let mut ack = [0u8; 255];
     let mut rel = [0u8; 255];
@@ -1498,19 +1519,22 @@ fn kc12_set_duty_cycle_limit_preserves_accumulated_airtime() {
     );
 }
 
-/// KA-51 / KC-19 / Draft 3.2 M3: Guard `KestrelNode` and neighbor-table static RAM working-set
-/// sizes against RFC-0001 budgets (38 KiB compact tripwire, 92 KiB extended ceiling, per-component
-/// caps on `NeighborTable<128>` and `WatermarkStore<128>`). Note: this runtime test measures the
-/// 64-bit host upper bound; matching compile-time `const` asserts in `kestrel-node/src/lib.rs` and
-/// `kestrel-core/src/routing.rs` enforce the exact caps on all 32-bit MCU targets as well.
+/// KA-51 / KC-19 / Draft 3.2 M3 / N2-6 Option B: Guard `KestrelNode` and neighbor-table static RAM
+/// working-set sizes against RFC-0001 budgets (38 KiB compact `<16,8,2,16,16,16>`, 51 KiB N2-6
+/// Option B `<16,8,2>` with `128/128/64` decoupled tables, 98 KiB extended `<64,16,4>` router
+/// ceiling, and per-component caps on `NeighborTable<128>` and `WatermarkStore<128>`). Note: this
+/// runtime test measures the 64-bit host upper bound; matching compile-time `const` asserts in
+/// `kestrel-node/src/lib.rs` and `kestrel-core/src/routing.rs` enforce the exact caps on all
+/// 32-bit MCU targets as well.
 #[test]
 fn ka51_kc19_node_ram_footprint_within_rfc0001_budget() {
-    let compact = core::mem::size_of::<KestrelNode<16, 8, 2>>();
+    let compact = core::mem::size_of::<KestrelNode<16, 8, 2, 16, 16, 16>>();
+    let option_b = core::mem::size_of::<KestrelNode<16, 8, 2>>();
     let extended = core::mem::size_of::<KestrelNode<64, 16, 4>>();
     let nbr_table_sz = core::mem::size_of::<NeighborTable<MAX_NEIGHBORS>>();
     let wm_store_sz = core::mem::size_of::<WatermarkStore<MAX_WATERMARK_TOMBSTONES>>();
     eprintln!(
-        "KestrelNode<16,8,2> = {compact} B, KestrelNode<64,16,4> = {extended} B, NeighborTable<128> = {nbr_table_sz} B, WatermarkStore<128> = {wm_store_sz} B"
+        "KestrelNode<16,8,2,16,16,16> = {compact} B, KestrelNode<16,8,2> (N2-6 B) = {option_b} B, KestrelNode<64,16,4> (N2-6 B) = {extended} B, NeighborTable<128> = {nbr_table_sz} B, WatermarkStore<128> = {wm_store_sz} B"
     );
     assert!(
         nbr_table_sz <= 3_200,
@@ -1522,11 +1546,15 @@ fn ka51_kc19_node_ram_footprint_within_rfc0001_budget() {
     );
     assert!(
         compact <= 38 * 1024,
-        "KestrelNode<16,8,2> = {compact} B exceeds 38 KiB compact MCU tripwire"
+        "KestrelNode<16,8,2,16,16,16> = {compact} B exceeds 38 KiB compact MCU tripwire"
     );
     assert!(
-        extended <= 92 * 1024,
-        "KestrelNode<64,16,4> = {extended} B exceeds 92 KiB extended router budget"
+        option_b <= 51 * 1024,
+        "KestrelNode<16,8,2> (N2-6 B 128/128/64) = {option_b} B exceeds 51 KiB Option B tripwire"
+    );
+    assert!(
+        extended <= 98 * 1024,
+        "KestrelNode<64,16,4> (N2-6 B 128/128/64) = {extended} B exceeds 98 KiB extended router budget"
     );
 }
 
@@ -7638,7 +7666,8 @@ fn v1_node_beacon_identity_verdicts_refuse_and_count() {
     //    Fill a `MAX_PEERS = 2` node's Observed partition with 2 group-protected peers so the 3rd
     //    cannot evict any Observed slot (`node/lib.rs` `observe_beacon` error arm).
     let mut small =
-        KestrelNode::<2, 4, 2>::new(make_id("v1-small"), NodeRole::Client, 1, 1000).unwrap();
+        KestrelNode::<2, 4, 2, 2, 2, 2>::new(make_id("v1-small"), NodeRole::Client, 1, 1000)
+            .unwrap();
     let p_a = make_id("v1-small-a");
     let p_b = make_id("v1-small-b");
     let p_c = make_id("v1-small-c");
@@ -8558,5 +8587,366 @@ fn n2_1_r0_direct_attempt2_and_node_duty_refusal_rollback() {
             ),
         "Item 7: maybe_build_relay duty refusal MUST roll back RelayGrant::Fallback inside ring TTL (got {:?})",
         r_fb_after.relay_grant
+    );
+}
+
+/// N2-6 Option B decoupled capacities on default `KestrelNode<16, 8, 2>` (`128` observed keys,
+/// `128` opaque limiter source buckets, `64` authenticated next-hop routes, while `MAX_PEERS = 16`
+/// pinned capacity stays compact):
+/// 1. Pinned partition stays capped at 16 (17th pin returns `PinnedStoreFull`).
+/// 2. Observed key partition holds all 128 distinct peers; 129th evicts peer 0 (oldest LRU) while
+///    peers 1..=128 remain intact.
+/// 3. `NextHopTable` holds all 64 distinct authenticated routes simultaneously (`active_route_count == 64`).
+/// 4. `OpaqueRelayLimiter` tracks 128 distinct sources without evicting source 0's active per-source
+///    window when 112 older sources + 15 concurrent sources occupy the remaining 127 buckets.
+#[test]
+fn n2_6_option_b_decoupled_capacities_128_obs_128_opaque_64_routes() {
+    type OptBNode = KestrelNode<16, 8, 2>;
+
+    // 1. Pinned cap stays 16, while Observed cap is decoupled at 128.
+    let mut node = OptBNode::new(make_id("n26-node"), NodeRole::Client, 1, 1_000).unwrap();
+    node.set_lora_tx_enabled(true);
+    for i in 0..16u32 {
+        let id = make_id(&format!("n26-pin-{i}"));
+        node.keystore_mut()
+            .pin_peer(*id.node_id(), *id.ed_pub(), *id.x_pub())
+            .unwrap();
+    }
+    let pin17 = make_id("n26-pin-16");
+    assert!(
+        node.keystore_mut()
+            .pin_peer(*pin17.node_id(), *pin17.ed_pub(), *pin17.x_pub())
+            .is_err(),
+        "N2-6 Option B: pinned capacity must remain 16"
+    );
+
+    let obs_ids: Vec<NodeIdentity> = (0..129u32)
+        .map(|i| make_id(&format!("n26-obs-{i}")))
+        .collect();
+    for id in obs_ids.iter().take(128) {
+        node.keystore_mut()
+            .restore_observed(*id.node_id(), *id.ed_pub(), *id.x_pub(), 1, 1)
+            .unwrap();
+    }
+    assert_eq!(
+        node.keystore().observed_iter().count(),
+        128,
+        "N2-6 Option B: default KestrelNode<16,8,2> must hold 128 observed keys"
+    );
+    for id in obs_ids.iter().take(128) {
+        assert!(node.keystore().get(id.node_id()).is_some());
+    }
+    // 129th observed peer evicts oldest (#0) and retains #1..=#128.
+    node.keystore_mut()
+        .restore_observed(
+            *obs_ids[128].node_id(),
+            *obs_ids[128].ed_pub(),
+            *obs_ids[128].x_pub(),
+            1,
+            1,
+        )
+        .unwrap();
+    assert_eq!(node.keystore().observed_iter().count(), 128);
+    assert!(node.keystore().get(obs_ids[0].node_id()).is_none());
+    assert!(node.keystore().get(obs_ids[1].node_id()).is_some());
+    assert!(node.keystore().get(obs_ids[128].node_id()).is_some());
+
+    // 2. Authenticated NextHopTable capacity is 64 (learned via signed 1-hop LinkControl probes
+    //    from 64 distinct observed peers).
+    let mut r_node = OptBNode::new(make_id("n26-routes"), NodeRole::Client, 1, 1_000).unwrap();
+    r_node.set_lora_tx_enabled(true);
+    let mut pt = [0u8; 256];
+    let mut ack = [0u8; LORA_MAX_FRAME_LEN];
+    let mut rly = [0u8; LORA_MAX_FRAME_LEN];
+    let mut probe_buf = [0u8; LORA_MAX_FRAME_LEN];
+    let mut route_peers = Vec::with_capacity(64);
+    for i in 0..64u32 {
+        let mut p =
+            OptBNode::new(make_id(&format!("n26-rp-{i}")), NodeRole::Client, 1, 1_000).unwrap();
+        let pid = *p.identity().node_id();
+        r_node
+            .keystore_mut()
+            .restore_observed(pid, *p.identity().ed_pub(), *p.identity().x_pub(), 1, 1)
+            .unwrap();
+        let plen = p.send_link_probe(&mut probe_buf).unwrap();
+        let rep = r_node.on_rx_frame(
+            &probe_buf[..plen],
+            8.0,
+            50_000 + u64::from(i) * 10,
+            &mut pt,
+            &mut ack,
+            &mut rly,
+        );
+        assert!(matches!(rep.event, RxEvent::LinkProbeAccepted { .. }));
+        route_peers.push(pid);
+    }
+    assert_eq!(
+        r_node.active_route_count(60_000),
+        64,
+        "N2-6 Option B: NextHopTable must hold all 64 authenticated routes simultaneously"
+    );
+    for pid in &route_peers {
+        assert!(
+            r_node.next_hop_for(*pid, 60_000).is_some(),
+            "route for every one of the 64 peers must resolve"
+        );
+    }
+
+    // 3. OpaqueRelayLimiter tracks 128 distinct sources without evicting source 0's active 4/10s
+    //    bucket when 112 older sources + 15 active sources occupy the other 127 slots.
+    let mut opq_relay = OptBNode::new(make_id("n26-opaque"), NodeRole::Client, 1, 1_000).unwrap();
+    opq_relay.set_lora_tx_enabled(true);
+    let mk_opaque = |src_id: [u8; 8], seq: u32| {
+        let hdr = FrameHeader {
+            hop_limit: 2,
+            transit_flags: 0,
+            next_hop: 0,
+            relay_id: 0,
+            frame_type: FrameType::DmData,
+            hop_start: 2,
+            want_ack: false,
+            ok_to_bridge: false,
+            is_broadcast: false,
+            qos_class: 1,
+            src_id,
+            dst_tag: [0xCA, 0xFE, 0xBA, 0xBE],
+            epoch: 1,
+            seq,
+        };
+        let mut frame = [0u8; 48];
+        hdr.encode(&mut frame).unwrap();
+        frame[HEADER_LEN..48].fill((seq & 0xFF) as u8);
+        frame
+    };
+    let mk_src_id = |idx: u32| -> [u8; 8] {
+        let id = make_id(&format!("n26-opq-src-{idx}"));
+        *id.node_id()
+    };
+    // Admit all 128 sources into `keystore` so they use the full 20/10s known budget cleanly.
+    for idx in 0..128u32 {
+        let id = make_id(&format!("n26-opq-src-{idx}"));
+        opq_relay
+            .keystore_mut()
+            .restore_observed(*id.node_id(), *id.ed_pub(), *id.x_pub(), 1, 1)
+            .unwrap();
+    }
+    // Fill slots 0..112 with 112 distinct older sources across separate 10 s windows.
+    for idx in 1..=112u32 {
+        let win = u64::from((idx - 1) / 16);
+        let t = 10_000 + win * 11_000 + u64::from(idx % 16) * 20;
+        let f = mk_opaque(mk_src_id(idx), 1);
+        let rep = opq_relay.on_rx_frame(&f, 8.0, t, &mut pt, &mut ack, &mut rly);
+        assert!(
+            rep.relay_len > 0,
+            "older source {idx} must populate its bucket"
+        );
+    }
+    // In a fresh 10 s window (`t = 200_000`), source 0 uses all 4 of its per-source tokens.
+    let src0 = mk_src_id(0);
+    for seq in 1..=4u32 {
+        let f = mk_opaque(src0, seq);
+        let rep = opq_relay.on_rx_frame(
+            &f,
+            8.0,
+            200_000 + u64::from(seq) * 10,
+            &mut pt,
+            &mut ack,
+            &mut rly,
+        );
+        assert!(rep.relay_len > 0, "src0 frame {seq}/4 must relay");
+    }
+    // 15 more distinct sources (113..=127) each send 1 frame in the same 10 s window (total 19/20
+    // global, filling all 128 opaque source buckets without evicting src0!).
+    for idx in 113..=127u32 {
+        let f = mk_opaque(mk_src_id(idx), 1);
+        let rep = opq_relay.on_rx_frame(
+            &f,
+            8.0,
+            200_100 + u64::from(idx - 113) * 10,
+            &mut pt,
+            &mut ack,
+            &mut rly,
+        );
+        assert!(
+            rep.relay_len > 0,
+            "concurrent source {idx} must relay within 19/20 global"
+        );
+    }
+    // Global count is 19 < 20, so src0's 5th frame MUST be refused strictly by src0's surviving
+    // 4/10s bucket (fails if MAX_OPAQUE were reverted to 16 and src0 had been evicted!).
+    let f5 = mk_opaque(src0, 5);
+    let rep5 = opq_relay.on_rx_frame(&f5, 8.0, 200_500, &mut pt, &mut ack, &mut rly);
+    assert_eq!(
+        rep5.relay_len, 0,
+        "N2-6 Option B: src0 bucket must survive 127 other distinct sources and block its 5th frame"
+    );
+}
+
+/// N2-6 Option B `peers.bin` persistence selection (`save_keystore` / `load_keystore`):
+/// With `MAX_OBSERVED = 128` and the `KPRS` v1 flash cap held at 16 entries (1,270 B):
+/// - Tier 1: all Pinned peers survive reboot.
+/// - Tier 2: older Observed peers that are active (DM session, group membership, or established
+///   hop-0 neighbor) survive reboot ahead of newer inactive observed peers.
+/// - Tier 3: remaining slots go to the MOST RECENT (MRU) observed peers, NOT the oldest LRU peers.
+/// - Recency preservation: `load_keystore` restores observed entries in LRU -> MRU order so the
+///   newest/active peers sit at the MRU tail after reboot.
+#[test]
+fn n2_6_save_keystore_tiered_mru_selection_and_recency_preservation() {
+    type OptBNode = KestrelNode<16, 8, 2>;
+
+    let mut node = OptBNode::new(make_id("n26-persist"), NodeRole::Client, 1, 1_000).unwrap();
+
+    // Tier 1: 2 pinned peers.
+    let p0 = make_id("n26-p0");
+    let p1 = make_id("n26-p1");
+    node.keystore_mut()
+        .pin_peer(*p0.node_id(), *p0.ed_pub(), *p0.x_pub())
+        .unwrap();
+    node.keystore_mut()
+        .pin_peer(*p1.node_id(), *p1.ed_pub(), *p1.x_pub())
+        .unwrap();
+
+    // 40 observed peers O0..O39 inserted oldest (O0) -> newest (O39).
+    let obs: Vec<NodeIdentity> = (0..40u32)
+        .map(|i| make_id(&format!("n26-pers-obs-{i}")))
+        .collect();
+    for id in &obs {
+        node.keystore_mut()
+            .restore_observed(*id.node_id(), *id.ed_pub(), *id.x_pub(), 1, 1)
+            .unwrap();
+    }
+
+    // Tier 2: make 3 OLD observed peers active via each of the 3 predicates:
+    // - O2: active DM session
+    let (sa, _sb) = handshake(node.identity(), &obs[2], "n26-tier2-dm");
+    node.install_dm_session(*obs[2].node_id(), sa).unwrap();
+
+    // - O5: authorized group member
+    let gid = [0x66u8; 32];
+    let psk = blake2s_256(b"n26-tier2-grp-psk");
+    let mut grp = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, Some(psk)).unwrap();
+    grp.allow_member(*obs[5].node_id()).unwrap();
+    node.install_group(grp).unwrap();
+
+    // - O8: established hop-0 neighbor (graduated via 2 beacons >= 570 s apart, then O9..O39
+    //   refreshed afterwards so O8 is strictly older in `observed` LRU order!).
+    let mut nbr8 = OptBNode::new(make_id("n26-pers-obs-8"), NodeRole::Client, 2, 1_000).unwrap();
+    let mut bbuf = [0u8; LORA_MAX_FRAME_LEN];
+    let mut pt = [0u8; 256];
+    let mut ack = [0u8; LORA_MAX_FRAME_LEN];
+    let mut rly = [0u8; LORA_MAX_FRAME_LEN];
+    let n1 = nbr8.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+    let _ = node.on_rx_frame(&bbuf[..n1], 8.0, 10_000, &mut pt, &mut ack, &mut rly);
+    let n2 = nbr8.send_beacon(&[], 0, false, &mut bbuf).unwrap();
+    let _ = node.on_rx_frame(&bbuf[..n2], 8.0, 600_000, &mut pt, &mut ack, &mut rly);
+    assert!(
+        node.neighbor_table().is_established(obs[8].node_id()),
+        "precondition: O8 must be an established neighbor"
+    );
+    // Refresh O9..O39 via observed beacons so O8 is strictly older than O9..O39 in KeyStore LRU!
+    for idx in 9..obs.len() {
+        let mut peer = OptBNode::new(
+            make_id(&format!("n26-pers-obs-{idx}")),
+            NodeRole::Client,
+            2,
+            1_000,
+        )
+        .unwrap();
+        let blen = peer.send_beacon(&[], 2, false, &mut bbuf).unwrap();
+        let mut hdr = FrameHeader::decode(&bbuf[..blen], LORA_MAX_FRAME_LEN).unwrap();
+        hdr.hop_limit = 1; // multi-hop so it does NOT enter NeighborTable
+        hdr.encode(&mut bbuf).unwrap();
+        let _ = node.on_rx_frame(
+            &bbuf[..blen],
+            8.0,
+            610_000 + (idx as u64) * 5_000,
+            &mut pt,
+            &mut ack,
+            &mut rly,
+        );
+    }
+
+    // Save `peers.bin` and verify exact KPRS v1 size (<= 1,270 B, 16 entries).
+    let mut store = MemStore::default();
+    node.save_keystore(&mut store).unwrap();
+    let mut raw = [0u8; 2048];
+    let raw_len = store.read("peers.bin", &mut raw).unwrap();
+    assert_eq!(
+        raw_len,
+        6 + 16 * 79,
+        "peers.bin must stay exact KPRS v1 16-entry cap"
+    );
+
+    // Load into a fresh node and verify Tier 1, Tier 2, Tier 3, and recency order!
+    let mut restored = OptBNode::new(make_id("n26-persist"), NodeRole::Client, 1, 1_000).unwrap();
+    let count = restored.load_keystore(&mut store).unwrap();
+    assert_eq!(count, 16);
+
+    // Tier 1: both pinned peers restored as pinned.
+    assert!(restored
+        .keystore()
+        .get(p0.node_id())
+        .is_some_and(|r| r.pinned));
+    assert!(restored
+        .keystore()
+        .get(p1.node_id())
+        .is_some_and(|r| r.pinned));
+
+    // Tier 2: all 3 old active observed peers (DM, group, neighbor) restored!
+    assert!(
+        restored.keystore().get(obs[2].node_id()).is_some(),
+        "Tier 2: active DM observed peer O2 must survive reboot"
+    );
+    assert!(
+        restored.keystore().get(obs[5].node_id()).is_some(),
+        "Tier 2: group-member observed peer O5 must survive reboot"
+    );
+    assert!(
+        restored.keystore().get(obs[8].node_id()).is_some(),
+        "Tier 2: established-neighbor observed peer O8 must survive reboot"
+    );
+
+    // Tier 3: the 11 MOST RECENT remaining observed peers (O29..=O39) restored, NOT oldest O0/O1/O3!
+    for (i, peer) in obs.iter().enumerate().skip(29) {
+        assert!(
+            restored.keystore().get(peer.node_id()).is_some(),
+            "Tier 3: recent MRU observed peer O{i} must survive reboot"
+        );
+    }
+    for &stale in &[0usize, 1, 3, 4, 6, 7, 9, 28] {
+        assert!(
+            restored.keystore().get(obs[stale].node_id()).is_none(),
+            "stale inactive observed peer O{stale} must not displace recent/active peers"
+        );
+    }
+
+    // Recency preservation: restored observed_iter() is LRU -> MRU, so O29 is at [0] (oldest of
+    // the persisted set) and Tier 2 / newest peers sit at the MRU tail (NOT reversed backwards!).
+    let restored_obs: Vec<[u8; 8]> = restored
+        .keystore()
+        .observed_iter()
+        .map(|r| r.node_id)
+        .collect();
+    assert_eq!(restored_obs.len(), 14);
+    assert_eq!(
+        restored_obs[0],
+        *obs[29].node_id(),
+        "oldest persisted Tier-3 peer O29 must sit at LRU index 0 after load"
+    );
+    let pos_o29 = restored_obs
+        .iter()
+        .position(|id| id == obs[29].node_id())
+        .unwrap();
+    let pos_o39 = restored_obs
+        .iter()
+        .position(|id| id == obs[39].node_id())
+        .unwrap();
+    let pos_o8 = restored_obs
+        .iter()
+        .position(|id| id == obs[8].node_id())
+        .unwrap();
+    assert!(
+        pos_o29 < pos_o39 && pos_o39 < pos_o8,
+        "LRU -> MRU write order must preserve recency (O29 < O39 < Tier-2 O8 at MRU tail)"
     );
 }

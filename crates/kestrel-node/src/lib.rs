@@ -14,7 +14,7 @@ pub mod piconet;
 
 use kestrel_core::crypto::{
     hkdf_expand_32, verify_beacon, verify_link_probe, CryptoError, KeyStore, KeyStoreError,
-    NodeIdentity, BLE_FIRST_RELAY_MARK_TTL_SECS,
+    NodeIdentity, PeerRecord, BLE_FIRST_RELAY_MARK_TTL_SECS,
 };
 use kestrel_core::group::{
     GroupChannel, GroupMode, SenderKeyDist, SenderKeyReq, MAX_SENDER_KEY_DIST_CBOR_LEN,
@@ -435,16 +435,30 @@ enum RelayAuthClass {
     Beacon,
 }
 
+/// Default observed-peer `KeyStore` capacity (`N2-6 Option B`), decoupled from `MAX_PEERS`.
+pub const DEFAULT_MAX_OBSERVED_KEYS: usize = 128;
+/// Default per-source `OpaqueRelayLimiter` tracking table capacity (`N2-6 Option B`).
+pub const DEFAULT_MAX_OPAQUE_SOURCES: usize = 128;
+/// Default authenticated `NextHopTable` route capacity (`N2-6 Option B`).
+pub const DEFAULT_MAX_ROUTES: usize = 64;
+
 /// Unified zero-heap Kestrel mesh node state machine.
 #[allow(clippy::struct_excessive_bools)]
-pub struct KestrelNode<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize> {
+pub struct KestrelNode<
+    const MAX_PEERS: usize,
+    const MAX_SESSIONS: usize,
+    const MAX_GROUPS: usize,
+    const MAX_OBSERVED: usize = DEFAULT_MAX_OBSERVED_KEYS,
+    const MAX_OPAQUE: usize = DEFAULT_MAX_OPAQUE_SOURCES,
+    const MAX_ROUTES: usize = DEFAULT_MAX_ROUTES,
+> {
     identity: NodeIdentity,
     role: NodeRole,
     epoch: u16,
     next_seq: u32,
     local_max_hops: u8,
     bridge_uplink_enabled: bool,
-    keystore: KeyStore<MAX_PEERS, MAX_PEERS>,
+    keystore: KeyStore<MAX_PEERS, MAX_OBSERVED>,
     replay: [ReplaySlot; REPLAY_TABLE_CAP],
     replay_clock: u32,
     replay_dirty: bool,
@@ -458,11 +472,11 @@ pub struct KestrelNode<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const 
     relay_ring: RelaySeenRing<128>,
     neighbors: NeighborTable<MAX_NEIGHBORS>,
     neighbor_tombstones: WatermarkStore<MAX_WATERMARK_TOMBSTONES>,
-    next_hops: NextHopTable<MAX_PEERS>,
+    next_hops: NextHopTable<MAX_ROUTES>,
     reliable_dm: ReliableDmQueue<MAX_LOCAL_PENDING_DM>,
     recently_acked: [RecentAckEntry; MAX_PEERS],
     recent_ack_cursor: usize,
-    opaque_limiter: OpaqueRelayLimiter<MAX_PEERS>,
+    opaque_limiter: OpaqueRelayLimiter<MAX_OPAQUE>,
     group_relay_limiter: OpaqueRelayLimiter<16>,
     beacon_relay_limiter: OpaqueRelayLimiter<24>,
     hs_limiter: HandshakeRateLimiter<MAX_PEERS>,
@@ -487,8 +501,14 @@ pub struct KestrelNode<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const 
     ka25_test_override: Option<(u16, u32)>,
 }
 
-impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
-    KestrelNode<MAX_PEERS, MAX_SESSIONS, MAX_GROUPS>
+impl<
+        const MAX_PEERS: usize,
+        const MAX_SESSIONS: usize,
+        const MAX_GROUPS: usize,
+        const MAX_OBSERVED: usize,
+        const MAX_OPAQUE: usize,
+        const MAX_ROUTES: usize,
+    > KestrelNode<MAX_PEERS, MAX_SESSIONS, MAX_GROUPS, MAX_OBSERVED, MAX_OPAQUE, MAX_ROUTES>
 {
     /// Create a node with an explicit initial `epoch` (must be `>= 1`).
     pub fn new(
@@ -635,11 +655,19 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
 // Compile-time KA-51 / KC-19 / M3 RAM regression tripwires enforced on EVERY target
 // (host + ARM/Xtensa/RISC-V). Set to measured sizes alongside exact per-component asserts
 // on `NeighborTable<128>` (`<= 3,200 B`) and `WatermarkStore<128>` (`<= 2,064 B`).
-const _: () = assert!(core::mem::size_of::<KestrelNode<16, 8, 2>>() <= 38 * 1024);
-const _: () = assert!(core::mem::size_of::<KestrelNode<64, 16, 4>>() <= 92 * 1024);
+// Compile-time RAM footprint tripwires (`Draft 3.1` + `N2-6 Option B`).
+const _: () = assert!(core::mem::size_of::<KestrelNode<16, 8, 2, 16, 16, 16>>() <= 38 * 1024);
+const _: () = assert!(core::mem::size_of::<KestrelNode<16, 8, 2>>() <= 51 * 1024);
+const _: () = assert!(core::mem::size_of::<KestrelNode<64, 16, 4>>() <= 98 * 1024);
 
-impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
-    KestrelNode<MAX_PEERS, MAX_SESSIONS, MAX_GROUPS>
+impl<
+        const MAX_PEERS: usize,
+        const MAX_SESSIONS: usize,
+        const MAX_GROUPS: usize,
+        const MAX_OBSERVED: usize,
+        const MAX_OPAQUE: usize,
+        const MAX_ROUTES: usize,
+    > KestrelNode<MAX_PEERS, MAX_SESSIONS, MAX_GROUPS, MAX_OBSERVED, MAX_OPAQUE, MAX_ROUTES>
 {
     /// Return immutable security and reliability telemetry counters (`KA-53`).
     #[must_use]
@@ -1205,7 +1233,7 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
     }
 
     fn is_protected_peer_parts(
-        keystore: &KeyStore<MAX_PEERS, MAX_PEERS>,
+        keystore: &KeyStore<MAX_PEERS, MAX_OBSERVED>,
         sessions: &[Option<SessionSlot>; MAX_SESSIONS],
         groups: &[Option<GroupChannel<MAX_PEERS>>; MAX_GROUPS],
         peer_id: [u8; 8],
@@ -1715,20 +1743,85 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
 
     /// Persist verified `KeyStore` entries (`Pinned` and `Observed`) into `KENC` v1 storage
     /// so rebooted nodes recognize verified peers immediately at `t = 0 ms` (`RFC-0003 §2.3`).
+    ///
+    /// Selection priority within the 16-entry `KPRS` v1 flash cap (`N2-6 Option B`):
+    /// 1. **Tier 1:** all `Pinned` peers (non-evictable).
+    /// 2. **Tier 2:** `Observed` peers with an active `DmSession`, group membership/sender chain,
+    ///    or established `NeighborTable` entry, selected MRU-first.
+    /// 3. **Tier 3:** remaining `Observed` peers, selected MRU-first.
+    ///
+    /// Selected `Observed` entries are serialized in LRU -> MRU order (reverse of selection
+    /// order) so [`Self::load_keystore`]'s `restore_observed` appends preserve exact recency
+    /// across reboot with zero flash-format change.
     pub fn save_keystore<S: SecureStorage>(&self, storage: &mut S) -> Result<(), NodeError> {
+        const MAX_PERSISTED_PEERS: usize = 16;
         // Cap serialized peers to 16 (1,270 bytes, safely inside a 4 KiB flash slot).
-        let mut buf = [0u8; 6 + 16 * PEER_ENTRY_BYTES];
+        let mut buf = [0u8; 6 + MAX_PERSISTED_PEERS * PEER_ENTRY_BYTES];
         if let Some(hdr) = buf.get_mut(0..4) {
             hdr.copy_from_slice(&PEERS_BLOB_MAGIC);
         }
+        let mut selected: [Option<&PeerRecord>; MAX_PERSISTED_PEERS] = [None; MAX_PERSISTED_PEERS];
+        let mut sel_len = 0usize;
+
+        // Tier 1: all pinned peers.
+        for rec in self.keystore.pinned_iter() {
+            if sel_len >= MAX_PERSISTED_PEERS {
+                break;
+            }
+            if let Some(slot) = selected.get_mut(sel_len) {
+                *slot = Some(rec);
+                sel_len += 1;
+            }
+        }
+        let obs_start = sel_len;
+
+        let is_active_observed = |pid: [u8; 8]| -> bool {
+            self.sessions.iter().flatten().any(|st| st.peer_id == pid)
+                || self
+                    .groups
+                    .iter()
+                    .flatten()
+                    .any(|g| g.is_member_allowed(pid) || g.has_sender_chain(pid))
+                || self.neighbors.is_established(&pid)
+        };
+
+        // Tier 2: active observed peers (DM session, group membership/chain, or established
+        // neighbor), selected MRU-first.
+        for rec in self.keystore.observed_iter_mru() {
+            if sel_len >= MAX_PERSISTED_PEERS {
+                break;
+            }
+            if is_active_observed(rec.node_id) {
+                if let Some(slot) = selected.get_mut(sel_len) {
+                    *slot = Some(rec);
+                    sel_len += 1;
+                }
+            }
+        }
+
+        // Tier 3: remaining observed peers, selected MRU-first.
+        for rec in self.keystore.observed_iter_mru() {
+            if sel_len >= MAX_PERSISTED_PEERS {
+                break;
+            }
+            if !is_active_observed(rec.node_id) {
+                if let Some(slot) = selected.get_mut(sel_len) {
+                    *slot = Some(rec);
+                    sel_len += 1;
+                }
+            }
+        }
+
+        // Emit selected observed records LRU -> MRU so `restore_observed` on boot restores
+        // highest-priority / most-recently-seen peers at the MRU tail.
+        if let Some(obs_slice) = selected.get_mut(obs_start..sel_len) {
+            obs_slice.reverse();
+        }
+
         let mut count: u16 = 0;
         let mut offset = 6usize;
-        for rec in self
-            .keystore
-            .pinned_iter()
-            .chain(self.keystore.observed_iter())
-        {
-            if usize::from(count) >= 16 || offset + PEER_ENTRY_BYTES > buf.len() {
+        for rec in selected.get(..sel_len).unwrap_or(&[]).iter().flatten() {
+            if offset + PEER_ENTRY_BYTES > buf.len() {
                 break;
             }
             if let Some(entry) = buf.get_mut(offset..offset + PEER_ENTRY_BYTES) {
@@ -1964,12 +2057,12 @@ impl<const MAX_PEERS: usize, const MAX_SESSIONS: usize, const MAX_GROUPS: usize>
 
     /// Borrow this node's partitioned key store.
     #[must_use]
-    pub const fn keystore(&self) -> &KeyStore<MAX_PEERS, MAX_PEERS> {
+    pub const fn keystore(&self) -> &KeyStore<MAX_PEERS, MAX_OBSERVED> {
         &self.keystore
     }
 
     /// Mutable access to this node's partitioned key store (e.g., for explicit `pin_peer`).
-    pub fn keystore_mut(&mut self) -> &mut KeyStore<MAX_PEERS, MAX_PEERS> {
+    pub fn keystore_mut(&mut self) -> &mut KeyStore<MAX_PEERS, MAX_OBSERVED> {
         &mut self.keystore
     }
 

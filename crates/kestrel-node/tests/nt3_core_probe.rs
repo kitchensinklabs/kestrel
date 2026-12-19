@@ -209,7 +209,7 @@ fn p_r4f_take_requires_exact_watermark_core() {
 
 // ---- node-level behaviour for the confirm-LoRa mutants ----
 
-type N = KestrelNode<16, 8, 2>;
+type N = KestrelNode<16, 8, 2, 16, 16, 16>;
 
 fn nid(a: u8) -> NodeIdentity {
     NodeIdentity::from_seeds([a; 32], [a.wrapping_add(1); 32]).unwrap()
