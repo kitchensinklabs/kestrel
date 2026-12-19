@@ -767,8 +767,12 @@ pub enum RelayGrant {
     HopUpgrade {
         /// Prior `best_hop_limit` before this upgrade.
         prev_best_hop_limit: u8,
+        /// `best_hop_limit` written by this upgrade (compare-and-restore guard).
+        granted_best_hop_limit: u8,
         /// Prior `relayed` flag before this upgrade.
         prev_relayed: bool,
+        /// Low 32 bits of `last_relay_ms` written when `!prev_relayed` (`0` otherwise).
+        granted_ms_lo: u32,
         /// Prior `last_relay_ms` before this upgrade.
         prev_last_relay_ms: u64,
     },
@@ -776,17 +780,29 @@ pub enum RelayGrant {
     Fallback {
         /// Prior `fallback_best_hop_limit` before this fallback grant.
         prev_fallback_best_hop_limit: u8,
+        /// `fallback_best_hop_limit` written by this fallback grant (compare-and-restore guard).
+        granted_fallback_best_hop_limit: u8,
         /// Prior `relayed` flag before this fallback grant.
         prev_relayed: bool,
+        /// Low 32 bits of `last_relay_ms` written by this fallback grant.
+        granted_ms_lo: u32,
         /// Prior `last_relay_ms` before this fallback grant.
         prev_last_relay_ms: u64,
     },
     /// Bounded timed retry allowance for `want_ack` `DM_DATA` (`KA-04`).
     Retry {
+        /// Prior `relayed` flag before this retry grant.
+        prev_relayed: bool,
+        /// Low 32 bits of `last_relay_ms` written by this retry grant.
+        granted_ms_lo: u32,
         /// Prior `last_relay_ms` before this retry grant.
         prev_last_relay_ms: u64,
     },
 }
+
+// Pin `RelayGrant` at exactly 16 B so the compare-and-restore fields reuse existing enum padding
+// with `+0 B` RAM impact across `KestrelNode` and `BenchApp` TX queues.
+const _: () = assert!(core::mem::size_of::<RelayGrant>() == 16);
 
 #[derive(Clone, Copy)]
 struct RelaySeenEntry {
@@ -983,9 +999,13 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                     if !prev_relayed {
                         e.last_relay_ms = now_ms;
                     }
+                    #[allow(clippy::cast_possible_truncation)]
+                    let granted_ms_lo = if prev_relayed { 0 } else { now_ms as u32 };
                     return RelayGrant::HopUpgrade {
                         prev_best_hop_limit,
+                        granted_best_hop_limit: hdr.hop_limit,
                         prev_relayed,
+                        granted_ms_lo,
                         prev_last_relay_ms,
                     };
                 }
@@ -1010,9 +1030,13 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                     e.relayed = true;
                     e.last_ms = now_ms;
                     e.last_relay_ms = now_ms;
+                    #[allow(clippy::cast_possible_truncation)]
+                    let granted_ms_lo = now_ms as u32;
                     return RelayGrant::Fallback {
                         prev_fallback_best_hop_limit,
+                        granted_fallback_best_hop_limit: hdr.hop_limit,
                         prev_relayed,
+                        granted_ms_lo,
                         prev_last_relay_ms,
                     };
                 }
@@ -1031,12 +1055,19 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                     && e.retry_relays < MAX_RETRY_RELAYS
                     && now_ms.saturating_sub(e.last_relay_ms) >= retry_cooldown
                 {
+                    let prev_relayed = e.relayed;
                     let prev_last_relay_ms = e.last_relay_ms;
                     e.retry_relays = e.retry_relays.saturating_add(1);
                     e.relayed = true;
                     e.last_ms = now_ms;
                     e.last_relay_ms = now_ms;
-                    return RelayGrant::Retry { prev_last_relay_ms };
+                    #[allow(clippy::cast_possible_truncation)]
+                    let granted_ms_lo = now_ms as u32;
+                    return RelayGrant::Retry {
+                        prev_relayed,
+                        granted_ms_lo,
+                        prev_last_relay_ms,
+                    };
                 }
                 e.last_ms = now_ms;
                 return RelayGrant::None;
@@ -1083,6 +1114,11 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
     /// Roll back a `Fallback`, `Retry`, or `HopUpgrade` allowance when a queued relay is
     /// cancelled or dropped before reaching the air (`N2-1`). `Initial` admissions stay
     /// recorded so immediate duplicate echoes cannot re-flood Attempt 1.
+    ///
+    /// Uses compare-and-restore against the granted hop-limit and low-32-bit grant timestamp so
+    /// out-of-order rollbacks never clobber a newer live grant's `relayed`, `last_relay_ms`,
+    /// `best_hop_limit`, or `fallback_best_hop_limit`. Returns `true` iff at least one field was
+    /// restored.
     pub fn rollback_grant(&mut self, frame: &[u8], grant: RelayGrant) -> bool {
         if matches!(grant, RelayGrant::None | RelayGrant::Initial) {
             return false;
@@ -1093,34 +1129,74 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
         for i in 0..self.len {
             if let Some(e) = self.entries.get_mut(i) {
                 if e.used && e.digest == digest {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let cur_ms_lo = e.last_relay_ms as u32;
+                    let mut restored = false;
                     match grant {
                         RelayGrant::None | RelayGrant::Initial => return false,
                         RelayGrant::HopUpgrade {
                             prev_best_hop_limit,
+                            granted_best_hop_limit,
                             prev_relayed,
+                            granted_ms_lo,
                             prev_last_relay_ms,
                         } => {
-                            e.hop_upgraded = false;
-                            e.best_hop_limit = e.best_hop_limit.min(prev_best_hop_limit);
-                            e.relayed = e.relayed && prev_relayed;
-                            e.last_relay_ms = e.last_relay_ms.min(prev_last_relay_ms);
-                            return true;
+                            if e.hop_upgraded && e.best_hop_limit == granted_best_hop_limit {
+                                e.hop_upgraded = false;
+                                e.best_hop_limit = prev_best_hop_limit;
+                                restored = true;
+                            }
+                            if !prev_relayed
+                                && (e.relayed != prev_relayed
+                                    || e.last_relay_ms != prev_last_relay_ms)
+                                && e.last_relay_ms >= prev_last_relay_ms
+                                && cur_ms_lo == granted_ms_lo
+                            {
+                                e.relayed = false;
+                                e.last_relay_ms = prev_last_relay_ms;
+                                restored = true;
+                            }
+                            return restored;
                         }
                         RelayGrant::Fallback {
                             prev_fallback_best_hop_limit,
+                            granted_fallback_best_hop_limit,
                             prev_relayed,
+                            granted_ms_lo,
                             prev_last_relay_ms,
                         } => {
-                            e.fallback_best_hop_limit =
-                                e.fallback_best_hop_limit.min(prev_fallback_best_hop_limit);
-                            e.relayed = e.relayed && prev_relayed;
-                            e.last_relay_ms = e.last_relay_ms.min(prev_last_relay_ms);
-                            return true;
+                            if e.fallback_best_hop_limit == granted_fallback_best_hop_limit {
+                                e.fallback_best_hop_limit = prev_fallback_best_hop_limit;
+                                restored = true;
+                            }
+                            if (e.relayed != prev_relayed || e.last_relay_ms != prev_last_relay_ms)
+                                && e.last_relay_ms >= prev_last_relay_ms
+                                && cur_ms_lo == granted_ms_lo
+                            {
+                                e.relayed = prev_relayed;
+                                e.last_relay_ms = prev_last_relay_ms;
+                                restored = true;
+                            }
+                            return restored;
                         }
-                        RelayGrant::Retry { prev_last_relay_ms } => {
-                            e.retry_relays = e.retry_relays.saturating_sub(1);
-                            e.last_relay_ms = e.last_relay_ms.min(prev_last_relay_ms);
-                            return true;
+                        RelayGrant::Retry {
+                            prev_relayed,
+                            granted_ms_lo,
+                            prev_last_relay_ms,
+                        } => {
+                            if e.retry_relays > 0 {
+                                e.retry_relays -= 1;
+                                restored = true;
+                            }
+                            if (e.relayed != prev_relayed || e.last_relay_ms != prev_last_relay_ms)
+                                && e.last_relay_ms >= prev_last_relay_ms
+                                && cur_ms_lo == granted_ms_lo
+                            {
+                                e.relayed = prev_relayed;
+                                e.last_relay_ms = prev_last_relay_ms;
+                                restored = true;
+                            }
+                            return restored;
                         }
                     }
                 }
@@ -4289,8 +4365,10 @@ mod tests {
             g_fb1,
             RelayGrant::Fallback {
                 prev_fallback_best_hop_limit: 0,
+                granted_fallback_best_hop_limit: 1,
                 prev_relayed: true,
-                prev_last_relay_ms: 10_000
+                granted_ms_lo: 11_600,
+                prev_last_relay_ms: 10_000,
             }
         ));
         // Duplicate `hop_limit = 1` fallback is now suppressed.
@@ -4311,6 +4389,7 @@ mod tests {
             g_fb2,
             RelayGrant::Fallback {
                 prev_fallback_best_hop_limit: 1,
+                granted_fallback_best_hop_limit: 2,
                 ..
             }
         ));
@@ -4323,12 +4402,16 @@ mod tests {
         // or Attempt 3 fallback.
         for t in [11_600u64, 12_000, 13_000] {
             let g = ring.evaluate_relay_with_grant(&att1, t);
-            assert!(matches!(
+            #[allow(clippy::cast_possible_truncation)]
+            let t_lo = t as u32;
+            assert_eq!(
                 g,
                 RelayGrant::Retry {
-                    prev_last_relay_ms: 10_000
+                    prev_relayed: true,
+                    granted_ms_lo: t_lo,
+                    prev_last_relay_ms: 10_000,
                 }
-            ));
+            );
             assert!(ring.rollback_grant(&att1, g));
         }
         let fb_full = mk_dm(3, TRANSIT_FALLBACK_FLOOD);
@@ -4337,8 +4420,10 @@ mod tests {
             g_fb,
             RelayGrant::Fallback {
                 prev_fallback_best_hop_limit: 0,
+                granted_fallback_best_hop_limit: 3,
                 prev_relayed: true,
-                prev_last_relay_ms: 10_000
+                granted_ms_lo: 13_500,
+                prev_last_relay_ms: 10_000,
             }
         ));
         assert!(ring.rollback_grant(&fb_full, g_fb));
@@ -4606,5 +4691,250 @@ mod tests {
         m.reset();
         assert_eq!(m.occupied_ms(210_000), 0);
         assert_eq!(m.util_tenths_pct(210_000), 0);
+    }
+
+    fn mk_cas_dm_frame(hop_limit: u8, transit_flags: u8, seq: u32) -> [u8; 40] {
+        let hdr = FrameHeader {
+            hop_limit,
+            transit_flags,
+            next_hop: 0,
+            relay_id: 0x1111,
+            frame_type: FrameType::DmData,
+            hop_start: 3,
+            want_ack: true,
+            ok_to_bridge: false,
+            is_broadcast: false,
+            qos_class: 1,
+            src_id: [0x5Au8; 8],
+            dst_tag: [0xA5u8; 4],
+            epoch: 2,
+            seq,
+        };
+        let mut frame = [0x33u8; 40];
+        let _ = hdr.encode(&mut frame);
+        frame
+    }
+
+    #[test]
+    fn rollback_grant_compare_and_restore_fallback_and_retry() {
+        assert_eq!(core::mem::size_of::<RelayGrant>(), 16);
+
+        // 1. Out-of-order Fallback #1 (hop=1) rollback after higher live Fallback #2 (hop=2) aired:
+        //    MUST be a complete no-op (`false`), preserving `fallback_best_hop_limit = 2` AND
+        //    `last_relay_ms = 13_200` (so hop=2 stays suppressed and hop=3 obeys cooldown from 13_200).
+        let mut ring = RelaySeenRing::<8>::new(600_000);
+        let att1 = mk_cas_dm_frame(3, 0, 1);
+        let fb_h1 = mk_cas_dm_frame(1, TRANSIT_FALLBACK_FLOOD, 1);
+        let fb_h2 = mk_cas_dm_frame(2, TRANSIT_FALLBACK_FLOOD, 1);
+        let fb_h3 = mk_cas_dm_frame(3, TRANSIT_FALLBACK_FLOOD, 1);
+        assert_eq!(
+            ring.evaluate_relay_with_grant(&att1, 10_000),
+            RelayGrant::Initial
+        );
+        let g_fb1 = ring.evaluate_relay_with_grant(&fb_h1, 11_600);
+        let g_fb2 = ring.evaluate_relay_with_grant(&fb_h2, 13_200);
+        assert!(matches!(g_fb1, RelayGrant::Fallback { .. }));
+        assert!(matches!(g_fb2, RelayGrant::Fallback { .. }));
+        assert!(!ring.rollback_grant(&fb_h1, g_fb1));
+        // At t=15_000 (`1_800 ms >= 1_500 ms` fallback cooldown, `< 6_000 ms` lower-hop retry
+        // cooldown), both `fb_h1` and `fb_h2` stay suppressed because `fallback_best_hop_limit`
+        // remained `2` (had it been clobbered to `0`, both would admit as Fallback!).
+        assert!(ring.would_suppress(&fb_h1, 15_000));
+        assert!(ring.would_suppress(&fb_h2, 15_000));
+        // `last_relay_ms` stayed 13_200 -> fb_h3 suppressed at 14_000 (< 1_500 ms), admitted at 14_800.
+        assert!(ring.would_suppress(&fb_h3, 14_000));
+        assert!(!ring.would_suppress(&fb_h3, 14_800));
+
+        // 2. Out-of-order Fallback rollback after a newer Retry aired: refunds
+        //    `fallback_best_hop_limit` (`2 -> 0`, returning `true`) WITHOUT clobbering newer
+        //    `last_relay_ms` (`13_200`); second rollback is idempotent (`false`).
+        let mut ring2 = RelaySeenRing::<8>::new(600_000);
+        let r2_dm = mk_cas_dm_frame(3, 0, 2);
+        let r2_fb = mk_cas_dm_frame(2, TRANSIT_FALLBACK_FLOOD, 2);
+        assert_eq!(
+            ring2.evaluate_relay_with_grant(&r2_dm, 10_000),
+            RelayGrant::Initial
+        );
+        let g_fb = ring2.evaluate_relay_with_grant(&r2_fb, 11_600);
+        assert!(matches!(
+            g_fb,
+            RelayGrant::Fallback {
+                prev_fallback_best_hop_limit: 0,
+                granted_fallback_best_hop_limit: 2,
+                prev_relayed: true,
+                granted_ms_lo: 11_600,
+                prev_last_relay_ms: 10_000,
+            }
+        ));
+        let g_retry = ring2.evaluate_relay_with_grant(&r2_dm, 13_200);
+        assert!(matches!(g_retry, RelayGrant::Retry { .. }));
+        assert!(ring2.rollback_grant(&r2_fb, g_fb));
+        // `last_relay_ms` stayed `13_200` -> suppressed at 14_000 (< 1_500 ms).
+        assert!(ring2.would_suppress(&r2_fb, 14_000));
+        // `fallback_best_hop_limit` was refunded -> admits again at 14_800 (>= 1_500 ms).
+        assert!(!ring2.would_suppress(&r2_fb, 14_800));
+        assert!(!ring2.rollback_grant(&r2_fb, g_fb));
+
+        // 3. Out-of-order Retry #1 rollback after Retry #2 aired: decrements `retry_relays`
+        //    (`2 -> 1`, returning `true`) WITHOUT clobbering Retry #2's `last_relay_ms` (`14_000`).
+        let mut ring3 = RelaySeenRing::<8>::new(600_000);
+        let dm3 = mk_cas_dm_frame(3, 0, 3);
+        assert_eq!(
+            ring3.evaluate_relay_with_grant(&dm3, 10_000),
+            RelayGrant::Initial
+        );
+        let g_r1 = ring3.evaluate_relay_with_grant(&dm3, 12_000);
+        let g_r2 = ring3.evaluate_relay_with_grant(&dm3, 14_000);
+        assert!(matches!(g_r1, RelayGrant::Retry { .. }));
+        assert!(matches!(g_r2, RelayGrant::Retry { .. }));
+        assert!(ring3.would_suppress(&dm3, 20_000)); // retry_relays == MAX_RETRY_RELAYS
+        assert!(ring3.rollback_grant(&dm3, g_r1));
+        assert!(ring3.would_suppress(&dm3, 14_500)); // cooldown still anchored at Retry #2 (14_000)
+        assert!(!ring3.would_suppress(&dm3, 15_600)); // 1 refunded retry slot admits after cooldown
+
+        // 4. Normal LIFO Retry rollback restores `retry_relays` (`1 -> 0`) AND `last_relay_ms`
+        //    (`12_000 -> 10_000`); re-rolling back when `retry_relays == 0` returns `false`.
+        let mut ring4 = RelaySeenRing::<8>::new(600_000);
+        let d4_dm = mk_cas_dm_frame(3, 0, 4);
+        assert_eq!(
+            ring4.evaluate_relay_with_grant(&d4_dm, 10_000),
+            RelayGrant::Initial
+        );
+        let g_r = ring4.evaluate_relay_with_grant(&d4_dm, 12_000);
+        assert!(matches!(
+            g_r,
+            RelayGrant::Retry {
+                prev_relayed: true,
+                granted_ms_lo: 12_000,
+                prev_last_relay_ms: 10_000,
+            }
+        ));
+        assert!(ring4.rollback_grant(&d4_dm, g_r));
+        assert!(!ring4.rollback_grant(&d4_dm, g_r));
+        // `last_relay_ms` restored to `10_000` -> admits immediately at t=12_100 (`2_100 ms >= 1_500 ms`).
+        assert!(!ring4.would_suppress(&d4_dm, 12_100));
+    }
+
+    #[test]
+    fn rollback_grant_compare_and_restore_hop_upgrade_and_edge_cases() {
+        // 1. Out-of-order HopUpgrade (prev_relayed=false) rollback after live Fallback aired:
+        //    refunds `hop_upgraded` & `best_hop_limit` (`2 -> 0`) WITHOUT clobbering Fallback's
+        //    `relayed = true` / `last_relay_ms = 3_100`; second rollback returns `false`.
+        let mut ring = RelaySeenRing::<8>::new(600_000);
+        let h0 = mk_cas_dm_frame(0, 0, 10);
+        let h1 = mk_cas_dm_frame(1, 0, 10);
+        let h2 = mk_cas_dm_frame(2, 0, 10);
+        let fb_h2 = mk_cas_dm_frame(2, TRANSIT_FALLBACK_FLOOD, 10);
+        let fb_h3 = mk_cas_dm_frame(3, TRANSIT_FALLBACK_FLOOD, 10);
+        assert_eq!(ring.evaluate_relay_with_grant(&h0, 1_000), RelayGrant::None);
+        let g_up = ring.evaluate_relay_with_grant(&h2, 1_500);
+        assert!(matches!(
+            g_up,
+            RelayGrant::HopUpgrade {
+                prev_best_hop_limit: 0,
+                granted_best_hop_limit: 2,
+                prev_relayed: false,
+                granted_ms_lo: 1_500,
+                prev_last_relay_ms: 0,
+            }
+        ));
+        let g_fb = ring.evaluate_relay_with_grant(&fb_h2, 3_100);
+        assert!(matches!(g_fb, RelayGrant::Fallback { .. }));
+        assert!(ring.rollback_grant(&h2, g_up));
+        // `hop_upgraded` / `best_hop_limit` refunded -> h1 (> 0) admits as HopUpgrade, AND its
+        // returned grant proves Fallback's `relayed = true` and `last_relay_ms = 3_100` survived!
+        assert!(matches!(
+            ring.evaluate_relay_with_grant(&h1, 3_200),
+            RelayGrant::HopUpgrade {
+                prev_best_hop_limit: 0,
+                granted_best_hop_limit: 1,
+                prev_relayed: true,
+                granted_ms_lo: 0,
+                prev_last_relay_ms: 3_100,
+            }
+        ));
+        // With `hop_upgraded` consumed, fb_h3 obeys Fallback's intact `last_relay_ms = 3_100`:
+        // suppressed at 3_500 (< 1_500 ms), admitted at 4_700 (>= 1_500 ms).
+        assert!(ring.would_suppress(&fb_h3, 3_500));
+        assert!(!ring.would_suppress(&fb_h3, 4_700));
+        // Stale re-rollback of `g_up` (granted_best_hop_limit=2 != current 1) MUST NOT clobber h1!
+        assert!(!ring.rollback_grant(&h2, g_up));
+        assert!(ring.would_suppress(&h2, 3_700)); // h1's `hop_upgraded = true` stayed intact
+
+        // 2. Normal LIFO HopUpgrade rollback when `prev_relayed == false` restores BOTH
+        //    `relayed = false` and `last_relay_ms = 0` (directly verified via re-admission grant).
+        let mut ring2 = RelaySeenRing::<8>::new(600_000);
+        let b_h0 = mk_cas_dm_frame(0, 0, 11);
+        let b_h2 = mk_cas_dm_frame(2, 0, 11);
+        assert_eq!(
+            ring2.evaluate_relay_with_grant(&b_h0, 1_000),
+            RelayGrant::None
+        );
+        let g_up2 = ring2.evaluate_relay_with_grant(&b_h2, 1_500);
+        assert!(ring2.rollback_grant(&b_h2, g_up2));
+        assert!(!ring2.rollback_grant(&b_h2, g_up2));
+        assert_eq!(
+            ring2.evaluate_relay_with_grant(&b_h2, 1_600),
+            RelayGrant::HopUpgrade {
+                prev_best_hop_limit: 0,
+                granted_best_hop_limit: 2,
+                prev_relayed: false,
+                granted_ms_lo: 1_600,
+                prev_last_relay_ms: 0,
+            }
+        );
+
+        // 3. Low-32-bit zero edge cases: `HopUpgrade` (`prev_relayed = true` at `t = 0`,
+        //    `granted_ms_lo = 0`) and `Fallback` right at the 32-bit wrap boundary (`t = 1 << 32`,
+        //    `granted_ms_lo = 0`): first rollback restores, second rollback MUST return `false`.
+        let mut ring3 = RelaySeenRing::<8>::new(600_000);
+        let z_h1 = mk_cas_dm_frame(1, 0, 12);
+        let z_h3 = mk_cas_dm_frame(3, 0, 12);
+        assert_eq!(
+            ring3.evaluate_relay_with_grant(&z_h1, 0),
+            RelayGrant::Initial
+        );
+        let zero_upgrade = ring3.evaluate_relay_with_grant(&z_h3, 500);
+        assert!(ring3.rollback_grant(&z_h3, zero_upgrade));
+        assert!(!ring3.rollback_grant(&z_h3, zero_upgrade));
+
+        let mut ring4 = RelaySeenRing::<8>::new(600_000);
+        let wrap_boundary = 1u64 << 32;
+        let z_dm = mk_cas_dm_frame(3, 0, 13);
+        let z_fb = mk_cas_dm_frame(2, TRANSIT_FALLBACK_FLOOD, 13);
+        assert_eq!(
+            ring4.evaluate_relay_with_grant(&z_dm, wrap_boundary - 2_000),
+            RelayGrant::Initial
+        );
+        let zero_fallback = ring4.evaluate_relay_with_grant(&z_fb, wrap_boundary);
+        assert!(matches!(
+            zero_fallback,
+            RelayGrant::Fallback {
+                granted_ms_lo: 0,
+                ..
+            }
+        ));
+        assert!(ring4.rollback_grant(&z_fb, zero_fallback));
+        assert!(!ring4.rollback_grant(&z_fb, zero_fallback));
+
+        // 4. Timestamps above `u32::MAX` (49.7-day wrap) compare cleanly, and `None`/`Initial`/
+        //    unknown digest return `false`.
+        let mut ring5 = RelaySeenRing::<8>::new(600_000);
+        let base = (1u64 << 32) + 10_000;
+        let w_dm = mk_cas_dm_frame(3, 0, 14);
+        let w_fb1 = mk_cas_dm_frame(1, TRANSIT_FALLBACK_FLOOD, 14);
+        let w_fb2 = mk_cas_dm_frame(2, TRANSIT_FALLBACK_FLOOD, 14);
+        let w_unknown = mk_cas_dm_frame(3, 0, 99);
+        assert_eq!(
+            ring5.evaluate_relay_with_grant(&w_dm, base),
+            RelayGrant::Initial
+        );
+        assert!(!ring5.rollback_grant(&w_dm, RelayGrant::None));
+        assert!(!ring5.rollback_grant(&w_dm, RelayGrant::Initial));
+        let g_w1 = ring5.evaluate_relay_with_grant(&w_fb1, base + 1_600);
+        assert!(!ring5.rollback_grant(&w_unknown, g_w1));
+        assert!(ring5.rollback_grant(&w_fb1, g_w1));
+        // Full 64-bit `prev_last_relay_ms` (`base`) restored -> fb2 admits at `base + 1_600`.
+        assert!(!ring5.would_suppress(&w_fb2, base + 1_600));
     }
 }

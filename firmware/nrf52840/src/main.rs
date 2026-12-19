@@ -1293,7 +1293,9 @@ impl StatusLed for ActiveLowLed<'_> {
 /// RGB/LED breathing (`H3`).
 ///
 /// Caches the last written duty tuple so `SimplePwm::set_all_duties()` (one 128 us EasyDMA reload)
-/// is only invoked when target LED brightness actually changes.
+/// is only invoked when target LED brightness actually changes, and disables `PWM0` (`ENABLE = 0`)
+/// whenever all channels are dark (`0, 0, 0`) so idle devices release the 16 MHz HFCLK request
+/// while GPIO output latches remain at `Level::High` (active-low OFF).
 struct ActiveLowPwmLeds<'d> {
     pwm: SimplePwm<'d>,
     last: Option<[u8; 3]>,
@@ -1320,9 +1322,13 @@ impl<'d> ActiveLowPwmLeds<'d> {
         ch2: Peri<'d, impl GpioPin>,
     ) -> Self {
         let cfg = Self::config();
+        let pwm = SimplePwm::new_3ch(pwm, ch0, ch1, ch2, &cfg);
+        // `SimplePwm::new_3ch` sets connected pins to `Level::High` (OFF) and enables `PWM0`;
+        // disable immediately until a non-zero duty is requested so idle current stays low.
+        pwm.disable();
         Self {
-            pwm: SimplePwm::new_3ch(pwm, ch0, ch1, ch2, &cfg),
-            last: None,
+            pwm,
+            last: Some([0, 0, 0]),
         }
     }
 
@@ -1333,9 +1339,13 @@ impl<'d> ActiveLowPwmLeds<'d> {
         ch1: Peri<'d, impl GpioPin>,
     ) -> Self {
         let cfg = Self::config();
+        let pwm = SimplePwm::new_2ch(pwm, ch0, ch1, &cfg);
+        // `SimplePwm::new_2ch` sets connected pins to `Level::High` (OFF) and enables `PWM0`;
+        // disable immediately until a non-zero duty is requested so idle current stays low.
+        pwm.disable();
         Self {
-            pwm: SimplePwm::new_2ch(pwm, ch0, ch1, &cfg),
-            last: None,
+            pwm,
+            last: Some([0, 0, 0]),
         }
     }
 
@@ -1343,6 +1353,20 @@ impl<'d> ActiveLowPwmLeds<'d> {
         let target = [c0, c1, c2];
         if self.last == Some(target) {
             return;
+        }
+        if target == [0, 0, 0] {
+            // Zero duties while `PWM0` is still enabled so `events_seqend(0)` completes and pins
+            // settle at `Level::High` (OFF), then disable `PWM0` to release the 16 MHz clock.
+            if self.pwm.is_enabled() {
+                self.pwm.set_all_duties([DutyCycle::normal(0); 4]);
+                self.pwm.disable();
+            }
+            self.last = Some(target);
+            return;
+        }
+        // Enable `PWM0` before `set_all_duties()` so EasyDMA runs and `events_seqend(0)` fires.
+        if !self.pwm.is_enabled() {
+            self.pwm.enable();
         }
         // `DutyCycle::normal(val)` drives LOW for `0..val` and HIGH for `val..255`: exact
         // active-low brightness (`0` = 100% HIGH = OFF, `255` = 100% LOW = ON).
