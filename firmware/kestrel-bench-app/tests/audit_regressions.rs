@@ -322,7 +322,7 @@ type FlashApp =
     BenchApp<Bus, Console, Rng, Clock, Led, NoopDisplay, ResilientFlashStorage<RamFlash, Rng>>;
 
 struct Rig {
-    app: App,
+    app: Box<App>,
     sh: Rc<Shared>,
 }
 
@@ -339,7 +339,7 @@ fn rig_with(
         cad_before_tx: cad,
         ..Default::default()
     };
-    let app = BenchApp::init_persistent(
+    let app = Box::new(BenchApp::init_persistent(
         name,
         role,
         Bus(sh.clone()),
@@ -355,7 +355,7 @@ fn rig_with(
         Led,
         NoopDisplay,
         Store(store),
-    );
+    ));
     Rig { app, sh }
 }
 
@@ -1777,8 +1777,8 @@ fn kc47_kc19_simultaneous_pairing_and_engine_ram_budget() {
     let full_engine_bytes = core::mem::size_of::<BoardApp>();
     eprintln!("Full BoardApp (BenchApp + ResilientFlashStorage) = {full_engine_bytes} B");
     assert!(
-        full_engine_bytes <= 72 * 1024,
-        "Full BoardApp = {full_engine_bytes} B exceeds 72 KiB RFC-0001 engine budget"
+        full_engine_bytes <= 85 * 1024,
+        "Full BoardApp = {full_engine_bytes} B exceeds 85 KiB RFC-0001 / N2-6 Option B engine budget"
     );
 
     // KC-47: Simultaneous pairing on both ends — A and B both initiate Msg1 before either receives
@@ -4245,7 +4245,7 @@ fn pr8_boot_splash_fault_gate_busy_retry_and_off_state_branding() {
         store: Rc<RefCell<StoreState>>,
         splash_refresh_ms: u64,
         initial_refusals: u32,
-    ) -> (PanelApp, Rc<Shared>, Rc<RefCell<PanelState>>) {
+    ) -> (Box<PanelApp>, Rc<Shared>, Rc<RefCell<PanelState>>) {
         let sh = Rc::new(Shared::default());
         sh.radio_present.set(radio_present);
         let st = Rc::new(RefCell::new(PanelState {
@@ -4259,7 +4259,7 @@ fn pr8_boot_splash_fault_gate_busy_retry_and_off_state_branding() {
             last_headline: String::new(),
             last_state: None,
         }));
-        let app = BenchApp::init_persistent(
+        let app = Box::new(BenchApp::init_persistent(
             name,
             NodeRole::Client,
             Bus(sh.clone()),
@@ -4278,7 +4278,7 @@ fn pr8_boot_splash_fault_gate_busy_retry_and_off_state_branding() {
                 st: st.clone(),
             },
             Store(store),
-        );
+        ));
         (app, sh, st)
     }
 

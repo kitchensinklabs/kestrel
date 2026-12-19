@@ -14,7 +14,7 @@ use kestrel_core::routing::{
 use kestrel_core::wire::LORA_MAX_FRAME_LEN;
 use kestrel_node::{KestrelNode, RxEvent};
 
-type Node = KestrelNode<16, 8, 2>;
+type Node = KestrelNode<16, 8, 2, 16, 16, 16>;
 
 fn make_id(tag: &str) -> NodeIdentity {
     NodeIdentity::from_seeds(
@@ -33,8 +33,15 @@ fn bcn(id: &NodeIdentity, epoch: u16, seq: u32, hs: u8, hl: u8) -> Vec<u8> {
     buf[..n].to_vec()
 }
 
-fn rx<const P: usize, const S: usize, const G: usize>(
-    node: &mut KestrelNode<P, S, G>,
+fn rx<
+    const P: usize,
+    const S: usize,
+    const G: usize,
+    const O: usize,
+    const Q: usize,
+    const R: usize,
+>(
+    node: &mut KestrelNode<P, S, G, O, Q, R>,
     f: &[u8],
     now: u64,
 ) -> RxEvent {
