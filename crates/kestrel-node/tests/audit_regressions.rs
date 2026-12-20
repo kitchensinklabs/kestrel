@@ -9614,6 +9614,15 @@ fn n2_3a_beacon_relay_limiter_cross_window_boundary_never_evicts_live_source() {
         );
     }
 
+    // 21st distinct beacon inside Window 1 MUST verify locally and be refused relay at the
+    // `BEACON_RELAY_MAX_GLOBAL = 20` cap (returns before allocating a source bucket, so `b20`
+    // still relays cleanly in Window 2; kills literal-`21` bypass `M10`).
+    assert_eq!(
+        send_bcn_and_rx(20, 359_500),
+        (true, false),
+        "N2-3a: 21st distinct beacon inside 60 s window must be dropped at global 20/60s cap"
+    );
+
     // Window 2 [360_000, 420_000): `b0` re-admits at `360_000` (rolls global window + refreshes
     // `b0`), then 18 fresh senders `b20..=b37` relay 1 signed beacon each (`global_count = 19`,
     // 1 global slot open, 38 distinct live beacon buckets simultaneously).
