@@ -447,9 +447,24 @@ pub const DEFAULT_MAX_OBSERVED_KEYS: usize = 128;
 pub const DEFAULT_MAX_OPAQUE_SOURCES: usize = 48;
 /// Default authenticated `NextHopTable` route capacity (`N2-6 Option B`).
 pub const DEFAULT_MAX_ROUTES: usize = 64;
+/// Global beacon relay cap (`20` frames / `60 s`, `N2-3a`).
+pub const BEACON_RELAY_MAX_GLOBAL: u16 = 20;
+/// Per-source `group_relay_limiter` tracking table capacity (`N2-3a` / PR #30 follow-up).
+///
+/// Sized to `40 == 2 * OPAQUE_RELAY_RFC_DEFAULT_MAX_GLOBAL` so at most `2 * max_global` live
+/// buckets across a `10 s` tumbling window boundary can never evict an active source early.
+pub const DEFAULT_MAX_GROUP_RELAY_SOURCES: usize = 40;
+/// Per-source `beacon_relay_limiter` tracking table capacity (`N2-3a` / PR #30 follow-up).
+///
+/// Sized to `40 == 2 * BEACON_RELAY_MAX_GLOBAL` so at most `2 * max_global` live buckets across a
+/// `60 s` tumbling window boundary can never evict an active source early.
+pub const DEFAULT_MAX_BEACON_RELAY_SOURCES: usize = 40;
 
 const _: () =
     assert!(DEFAULT_MAX_OPAQUE_SOURCES >= 2 * (OPAQUE_RELAY_RFC_DEFAULT_MAX_GLOBAL as usize));
+const _: () =
+    assert!(DEFAULT_MAX_GROUP_RELAY_SOURCES >= 2 * (OPAQUE_RELAY_RFC_DEFAULT_MAX_GLOBAL as usize));
+const _: () = assert!(DEFAULT_MAX_BEACON_RELAY_SOURCES >= 2 * (BEACON_RELAY_MAX_GLOBAL as usize));
 
 /// Unified zero-heap Kestrel mesh node state machine.
 #[allow(clippy::struct_excessive_bools)]
@@ -487,8 +502,8 @@ pub struct KestrelNode<
     recently_acked: [RecentAckEntry; MAX_PEERS],
     recent_ack_cursor: usize,
     opaque_limiter: OpaqueRelayLimiter<MAX_OPAQUE>,
-    group_relay_limiter: OpaqueRelayLimiter<16>,
-    beacon_relay_limiter: OpaqueRelayLimiter<24>,
+    group_relay_limiter: OpaqueRelayLimiter<DEFAULT_MAX_GROUP_RELAY_SOURCES>,
+    beacon_relay_limiter: OpaqueRelayLimiter<DEFAULT_MAX_BEACON_RELAY_SOURCES>,
     hs_limiter: HandshakeRateLimiter<MAX_PEERS>,
     outbound: [OutboundEcho; 32],
     outbound_cursor: usize,
@@ -635,7 +650,7 @@ impl<
             recent_ack_cursor: 0,
             opaque_limiter: const { OpaqueRelayLimiter::rfc_default() },
             group_relay_limiter: const { OpaqueRelayLimiter::rfc_default() },
-            beacon_relay_limiter: const { OpaqueRelayLimiter::new(60_000, 1, 20) },
+            beacon_relay_limiter: const { OpaqueRelayLimiter::new(60_000, 1, BEACON_RELAY_MAX_GLOBAL) },
             hs_limiter: const { HandshakeRateLimiter::rfc_default() },
             outbound: const { [OutboundEcho::empty(); 32] },
             outbound_cursor: 0,

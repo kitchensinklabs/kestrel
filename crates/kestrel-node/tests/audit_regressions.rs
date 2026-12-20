@@ -9382,3 +9382,259 @@ fn d1a_node_self_learned_cancel_guard_end_to_end() {
     assert!(!node_x.has_fresh_last_hop_evidence(d_tag, r_opaque, 200_000));
     assert!(!node_x.has_fresh_last_hop_evidence(d_tag, r_honest_bcn, 103_200));
 }
+
+/// PR #30 / N2-3a follow-up: `group_relay_limiter` (`DEFAULT_MAX_GROUP_RELAY_SOURCES = 40`,
+/// `>= 2 * OPAQUE_RELAY_RFC_DEFAULT_MAX_GLOBAL`) cross-window live-bucket retention.
+///
+/// 1. Direct `OpaqueRelayLimiter<DEFAULT_MAX_GROUP_RELAY_SOURCES>` check at the exact 38-live-source
+///    pigeonhole bound across two back-to-back `10 s` windows (`19 + 19` live sources with 1 global
+///    token left): zero live buckets are evicted (`CAP <= 37` is killed).
+/// 2. End-to-end `KestrelNode<64, 16, 4>` `RelayAuthClass::Group` check at the exact 35-live-member
+///    worst case (`4/10s` per source, `20/10s` global): `m1` exhausts its `4/10s` cap in window 1,
+///    `34` other live members consume window 1 + window 2 slots while `1` global slot remains open,
+///    and `m1`'s 5th group frame MUST still be rate-limited (kills `group_relay_limiter` cap `<= 34`,
+///    including the former `<16>`).
+#[test]
+fn n2_3a_group_relay_limiter_cross_window_boundary_never_evicts_live_source() {
+    use kestrel_core::routing::{OpaqueRelayLimiter, OPAQUE_RELAY_RFC_DEFAULT_MAX_GLOBAL};
+    use kestrel_node::DEFAULT_MAX_GROUP_RELAY_SOURCES;
+    type BigNode = KestrelNode<64, 16, 4>;
+
+    assert_eq!(OPAQUE_RELAY_RFC_DEFAULT_MAX_GLOBAL, 20);
+    assert_eq!(DEFAULT_MAX_GROUP_RELAY_SOURCES, 40);
+    assert!(
+        DEFAULT_MAX_GROUP_RELAY_SOURCES >= 2 * usize::from(OPAQUE_RELAY_RFC_DEFAULT_MAX_GLOBAL)
+    );
+
+    let mk_src = |i: u32| -> [u8; 8] {
+        let mut id = [0u8; 8];
+        id[0..4].copy_from_slice(&i.to_le_bytes());
+        id[4] = 0x61;
+        id
+    };
+
+    // Part 1: exact 38-live-bucket tumbling-window bound on `DEFAULT_MAX_GROUP_RELAY_SOURCES`.
+    let mut lim = OpaqueRelayLimiter::<DEFAULT_MAX_GROUP_RELAY_SOURCES>::new(
+        10_000,
+        1,
+        OPAQUE_RELAY_RFC_DEFAULT_MAX_GLOBAL,
+    );
+    assert!(lim.allow(mk_src(0), 10_000));
+    for i in 1..=19u32 {
+        assert!(lim.allow(mk_src(i), 19_000 + u64::from(i - 1) * 10));
+    }
+    // Re-admit `0` at `20_000` so ALL 20 buckets are live, then admit 18 fresh sources (`20..=37`)
+    // leaving 1 global token open with 38 live sources tracked simultaneously.
+    assert!(lim.allow(mk_src(0), 20_000));
+    for i in 20..=37u32 {
+        assert!(lim.allow(mk_src(i), 20_010 + u64::from(i - 20) * 10));
+    }
+    for i in 1..=19u32 {
+        assert!(
+            !lim.allow(mk_src(i), 20_500),
+            "group limiter live source {i} must not be evicted at 38 live buckets"
+        );
+    }
+
+    // Part 2: end-to-end `KestrelNode` `group_relay_limiter` at the exact 35-live-member bound.
+    let mut relay = BigNode::new(make_id("n23a-grp40-relay"), NodeRole::Client, 1_000, 1_000)
+        .expect("relay init");
+    let grp_psk = kestrel_core::crypto::blake2s_256(b"n23a-grp40-psk");
+    let gid = [0x62u8; 32];
+    relay
+        .install_group(
+            GroupChannel::<64>::new(gid, GroupMode::SymmetricGroup, Some(grp_psk)).unwrap(),
+        )
+        .unwrap();
+
+    let mut members: Vec<(Node, usize)> = (0..35u32)
+        .map(|i| {
+            let tag = format!("n23a-grp40-m{i}");
+            let id = make_id(&tag);
+            relay
+                .keystore_mut()
+                .pin_peer(*id.node_id(), *id.ed_pub(), *id.x_pub())
+                .unwrap();
+            let mut n = mk_node(&tag, NodeRole::Client);
+            let g = n
+                .install_group(
+                    GroupChannel::<16>::new(gid, GroupMode::SymmetricGroup, Some(grp_psk)).unwrap(),
+                )
+                .unwrap();
+            (n, g)
+        })
+        .collect();
+
+    let mut gbuf = [0u8; LORA_MAX_FRAME_LEN];
+    let mut pt = [0u8; LORA_MAX_FRAME_LEN];
+    let mut ack = [0u8; LORA_MAX_FRAME_LEN];
+    let mut rly = [0u8; LORA_MAX_FRAME_LEN];
+    let mut send_and_rx = |idx: usize, label: &str, now_ms: u64| -> (bool, bool) {
+        let (sender, gidx) = &mut members[idx];
+        let glen = sender
+            .send_group(*gidx, &text_cbor(label), 3, false, &mut gbuf)
+            .unwrap();
+        let rep = relay.on_rx_frame(&gbuf[..glen], 8.0, now_ms, &mut pt, &mut ack, &mut rly);
+        let delivered = matches!(rep.event, RxEvent::GroupDelivered { .. });
+        let relayed = rep.relay_len > 0;
+        (delivered, relayed)
+    };
+
+    // Window 1 [10_000, 20_000): `m0` opens window 1 (1), `m1` uses all 4 per-source relays
+    // (`19_001..=19_004`, total 5), and `m2..=m16` (15 members) fill remaining 15 global slots.
+    assert_eq!(send_and_rx(0, "w1-m0", 10_000), (true, true));
+    for k in 0..4u64 {
+        assert_eq!(
+            send_and_rx(1, &format!("w1-m1-{k}"), 19_001 + k),
+            (true, true),
+            "m1 frame {k} must relay inside its 4/10s cap"
+        );
+    }
+    for i in 2..=16usize {
+        assert_eq!(
+            send_and_rx(i, &format!("w1-m{i}"), 19_010 + (i as u64) * 5),
+            (true, true),
+            "window-1 member {i} must relay"
+        );
+    }
+
+    // Window 2 [20_000, 30_000): `m0` re-admits at `20_000` (rolls global window + refreshes `m0`),
+    // then 18 fresh members `m17..=m34` relay 1 frame each (`global_count = 19`, 1 global slot open,
+    // 35 distinct live group buckets simultaneously).
+    assert_eq!(send_and_rx(0, "w2-m0", 20_000), (true, true));
+    for i in 17..=34usize {
+        assert_eq!(
+            send_and_rx(i, &format!("w2-m{i}"), 20_010 + (i as u64) * 5),
+            (true, true),
+            "window-2 member {i} must relay"
+        );
+    }
+
+    // `m1` sends a 5th frame at `20_500` (still inside `[19_001, 29_001)`): MUST deliver locally
+    // and MUST NOT relay (per-source 4/10s cap retained without eviction).
+    let (delivered_5th, relayed_5th) = send_and_rx(1, "w2-m1-5th", 20_500);
+    assert!(delivered_5th, "m1 5th group frame still decrypts locally");
+    assert!(
+        !relayed_5th,
+        "N2-3a: m1's group_relay_limiter bucket must survive 34 newer live members without eviction"
+    );
+
+    // Once `m1`'s 10 s window expires (`t = 30_000`), `m1` relays cleanly again.
+    assert_eq!(send_and_rx(1, "w3-m1-ok", 30_000), (true, true));
+}
+
+/// PR #30 / N2-3a follow-up: `beacon_relay_limiter` (`DEFAULT_MAX_BEACON_RELAY_SOURCES = 40`,
+/// `>= 2 * BEACON_RELAY_MAX_GLOBAL`) cross-window live-bucket retention.
+///
+/// 1. Direct `OpaqueRelayLimiter<DEFAULT_MAX_BEACON_RELAY_SOURCES>` check at the exact 38-live-source
+///    pigeonhole bound across two back-to-back `60 s` windows (`CAP <= 37` is killed).
+/// 2. End-to-end `KestrelNode<64, 16, 4>` `RelayAuthClass::Beacon` check at the exact 38-live-sender
+///    worst case (`1/60s` per source, `20/60s` global): `b1` relays 1 signed beacon in window 1,
+///    `37` other live senders consume window 1 + window 2 slots while `1` global slot remains open,
+///    and `b1`'s 2nd signed beacon MUST still be rate-limited (kills `beacon_relay_limiter` cap
+///    `<= 37`, including the former `<24>`).
+#[test]
+fn n2_3a_beacon_relay_limiter_cross_window_boundary_never_evicts_live_source() {
+    use kestrel_core::routing::OpaqueRelayLimiter;
+    use kestrel_node::{BEACON_RELAY_MAX_GLOBAL, DEFAULT_MAX_BEACON_RELAY_SOURCES};
+    type OptBNode = KestrelNode<16, 8, 2>;
+
+    assert_eq!(BEACON_RELAY_MAX_GLOBAL, 20);
+    assert_eq!(DEFAULT_MAX_BEACON_RELAY_SOURCES, 40);
+    assert!(DEFAULT_MAX_BEACON_RELAY_SOURCES >= 2 * usize::from(BEACON_RELAY_MAX_GLOBAL));
+
+    let mk_src = |i: u32| -> [u8; 8] {
+        let mut id = [0u8; 8];
+        id[0..4].copy_from_slice(&i.to_le_bytes());
+        id[4] = 0xB1;
+        id
+    };
+
+    // Part 1: exact 38-live-bucket tumbling-window bound on `DEFAULT_MAX_BEACON_RELAY_SOURCES`.
+    let mut lim = OpaqueRelayLimiter::<DEFAULT_MAX_BEACON_RELAY_SOURCES>::new(
+        60_000,
+        1,
+        BEACON_RELAY_MAX_GLOBAL,
+    );
+    assert!(lim.allow(mk_src(0), 10_000));
+    for i in 1..=19u32 {
+        assert!(lim.allow(mk_src(i), 69_000 + u64::from(i - 1) * 10));
+    }
+    assert!(lim.allow(mk_src(0), 70_000));
+    for i in 20..=37u32 {
+        assert!(lim.allow(mk_src(i), 70_010 + u64::from(i - 20) * 10));
+    }
+    for i in 1..=19u32 {
+        assert!(
+            !lim.allow(mk_src(i), 70_500),
+            "beacon limiter live source {i} must not be evicted at 38 live buckets"
+        );
+    }
+
+    // Part 2: end-to-end `KestrelNode<16, 8, 2>` (Option B) `beacon_relay_limiter` at the exact
+    // 38-live-sender bound. Use 38 unpinned observed senders (fitting cleanly in `MAX_OBSERVED=128`
+    // without saturating the 32-slot protected-replay reservation for pinned peers).
+    let mut relay = OptBNode::new(make_id("n23a-bcn40-relay"), NodeRole::Client, 1_000, 1_000)
+        .expect("relay init");
+
+    let mut senders: Vec<Node> = (0..38u32)
+        .map(|i| mk_node(&format!("n23a-bcn40-b{i}"), NodeRole::Client))
+        .collect();
+
+    let mut bbuf = [0u8; LORA_MAX_FRAME_LEN];
+    let mut pt = [0u8; LORA_MAX_FRAME_LEN];
+    let mut ack = [0u8; LORA_MAX_FRAME_LEN];
+    let mut rly = [0u8; LORA_MAX_FRAME_LEN];
+    let mut send_bcn_and_rx = |idx: usize, now_ms: u64| -> (bool, bool) {
+        let blen = senders[idx].send_beacon(&[], 3, false, &mut bbuf).unwrap();
+        let rep = relay.on_rx_frame(&bbuf[..blen], 8.0, now_ms, &mut pt, &mut ack, &mut rly);
+        let accepted = matches!(rep.event, RxEvent::BeaconAccepted { .. });
+        let relayed = rep.relay_len > 0;
+        (accepted, relayed)
+    };
+
+    // Pre-admit all 38 senders into `keystore` spaced across KA-25 windows (`t = 10_000..=195_000`),
+    // then let the 60 s beacon window expire completely before Window 1 (`t = 300_000`).
+    for i in 0..38usize {
+        let (acc, _) = send_bcn_and_rx(i, 10_000 + (i as u64) * 5_000);
+        assert!(
+            acc,
+            "pre-admit beacon sender {i} must verify and enter keystore"
+        );
+    }
+
+    // Window 1 [300_000, 360_000): `b0` opens window 1 at `300_000`, `b1..=b19` relay 1 signed
+    // beacon each at `359_000..=359_180` (`global_count = 20`, every sender exhausted at `1/60s`).
+    assert_eq!(send_bcn_and_rx(0, 300_000), (true, true));
+    for i in 1..=19usize {
+        assert_eq!(
+            send_bcn_and_rx(i, 359_000 + ((i - 1) as u64) * 10),
+            (true, true),
+            "window-1 beacon sender {i} must relay"
+        );
+    }
+
+    // Window 2 [360_000, 420_000): `b0` re-admits at `360_000` (rolls global window + refreshes
+    // `b0`), then 18 fresh senders `b20..=b37` relay 1 signed beacon each (`global_count = 19`,
+    // 1 global slot open, 38 distinct live beacon buckets simultaneously).
+    assert_eq!(send_bcn_and_rx(0, 360_000), (true, true));
+    for i in 20..=37usize {
+        assert_eq!(
+            send_bcn_and_rx(i, 360_010 + ((i - 20) as u64) * 10),
+            (true, true),
+            "window-2 beacon sender {i} must relay"
+        );
+    }
+
+    // `b1` sends a 2nd signed beacon at `360_500` (still inside `[359_000, 419_000)`): MUST accept
+    // locally and MUST NOT relay (`1/60s` per-source cap retained without eviction).
+    let (accepted_2nd, relayed_2nd) = send_bcn_and_rx(1, 360_500);
+    assert!(accepted_2nd, "b1 2nd signed beacon still verifies locally");
+    assert!(
+        !relayed_2nd,
+        "N2-3a: b1's beacon_relay_limiter bucket must survive 37 newer live senders without eviction"
+    );
+
+    // Once `b1`'s 60 s window expires (`t = 421_000`), `b1`'s next signed beacon relays cleanly again.
+    assert_eq!(send_bcn_and_rx(1, 421_000), (true, true));
+}

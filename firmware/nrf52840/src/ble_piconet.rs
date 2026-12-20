@@ -29,13 +29,14 @@ use trouble_host::prelude::*;
 
 #[cfg(feature = "ble-peripheral")]
 pub const CONNECTIONS_MAX: usize = 4;
-#[cfg(feature = "ble-peripheral")]
-pub const L2CAP_CHANNELS_MAX: usize = 9;
+/// Kestrel `KS-BLE-1` uses pure GATT/ATT (fixed CID `0x0004` in `ConnectionStorage`) and never
+/// opens dynamic L2CAP Connection-Oriented Channels (CID `>= 0x0040`). Setting `L2CAP_CHANNELS_MAX`
+/// to `0` reclaims the unused `[ChannelStorage; N]` array from `HOST_RESOURCES` while failing
+/// closed (`Error::NoChannelAvailable`) on any dynamic CoC request.
+pub const L2CAP_CHANNELS_MAX: usize = 0;
 
 #[cfg(not(feature = "ble-peripheral"))]
 pub const CONNECTIONS_MAX: usize = 1;
-#[cfg(not(feature = "ble-peripheral"))]
-pub const L2CAP_CHANNELS_MAX: usize = 3;
 
 /// Complete Kestrel wire frame passed between the BLE GATT task and `BenchApp`.
 #[derive(Clone, Copy)]
