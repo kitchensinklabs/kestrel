@@ -8,12 +8,19 @@ import {
   BLE_CHANNEL_AUTH_WIRE,
   KS_BLE_UUIDS,
   BleChunkReassembler,
+  chooseMapScaleMetersPerPx,
   decodeKestrelHeader,
   decodeKslfSummary,
   decodePiconetInfo,
   familyMeta,
+  formatNiceScaleBar,
   formatUtcOffset,
+  haversineMeters,
+  metersToPx,
+  parseGnssReply,
   parseSerialLine,
+  projectLocalEquirectangular,
+  sanitizeGnssState,
   sanitizeUtcOffset,
   trustMeta,
 } from "./kestrel-proto.js";
@@ -94,6 +101,25 @@ const state = {
     manual: false,
     hh: -1,
     mm: -1,
+  },
+  gnss: {
+    ubx: false,
+    fix: 0,
+    fix_ok: false,
+    sv: 0,
+    hacc_mm: 0,
+    spoof: "unk",
+    jam: "unk",
+    jam_ind: 0,
+    rx_err: 0,
+    rx_ovf: 0,
+  },
+  map: {
+    breadcrumbs: [],
+    maxBreadcrumbs: 200,
+    zoomFactor: 1.0,
+    // Typed peer-position rendering model (empty until RFC-0002 §4.2 lands with consent).
+    peerPositions: [],
   },
   ble: {
     connected: false,
@@ -332,6 +358,16 @@ function applyJsonState(obj) {
       mm: finiteNum(obj.geotz.mm, state.geotz.mm),
     };
   }
+  if (obj.gnss && typeof obj.gnss === "object") {
+    state.gnss = sanitizeGnssState(obj.gnss, state.gnss);
+  }
+  if (state.geotz.has_coords) {
+    recordBreadcrumb(
+      state.geotz.lat_e5 / 1e5,
+      state.geotz.lon_e5 / 1e5,
+      state.gnss.hacc_mm > 0 ? state.gnss.hacc_mm / 1000 : 0,
+    );
+  }
   if (obj.ble && typeof obj.ble === "object") {
     const rawTarget = safePeerId(obj.ble.uplink_target);
     state.ble = {
@@ -539,6 +575,12 @@ function handleParsedSerial(parsed) {
       const safeTgt = safePeerId(kv.target);
       if (safeTgt.length === 16) state.ble.uplink_target = safeTgt;
       renderAll();
+    } else if (tag === "GNSS") {
+      const parsedGnss = parseGnssReply(parsed.line);
+      if (parsedGnss) {
+        applyGnssTelemetry(parsedGnss);
+        renderAll();
+      }
     } else if (tag === "RX_WATCHDOG" && kv.inst_half_db) {
       const inst = Number(kv.inst_half_db) / 2;
       const base = Number(kv.baseline_half_db || 0) / 2;
@@ -550,6 +592,59 @@ function handleParsedSerial(parsed) {
       recordRssiPoint(inst, base);
       renderRadio();
     }
+  } else if (parsed.source === "raw") {
+    const parsedGnss = parseGnssReply(parsed.line);
+    if (parsedGnss) {
+      applyGnssTelemetry(parsedGnss);
+      renderAll();
+    }
+  }
+}
+
+function resetGnssAndMapSession() {
+  state.gnss = sanitizeGnssState(null);
+  state.map.breadcrumbs.length = 0;
+  state.map.peerPositions.length = 0;
+  state.map.zoomFactor = 1.0;
+}
+
+function recordBreadcrumb(latDeg, lonDeg, haccMeters = 0) {
+  if (!Number.isFinite(latDeg) || !Number.isFinite(lonDeg)) return false;
+  if (latDeg < -90 || latDeg > 90 || lonDeg < -180 || lonDeg > 180) return false;
+  const trail = state.map.breadcrumbs;
+  if (trail.length > 0) {
+    const prev = trail[trail.length - 1];
+    if (haversineMeters(prev.lat, prev.lon, latDeg, lonDeg) < 2.0) {
+      prev.hacc_m = Number.isFinite(haccMeters) && haccMeters >= 0 ? haccMeters : prev.hacc_m;
+      return false;
+    }
+  }
+  trail.push({
+    lat: latDeg,
+    lon: lonDeg,
+    hacc_m: Number.isFinite(haccMeters) && haccMeters >= 0 ? haccMeters : 0,
+    ts: Date.now(),
+  });
+  while (trail.length > state.map.maxBreadcrumbs) trail.shift();
+  return true;
+}
+
+function applyGnssTelemetry(parsedGnss) {
+  if (!parsedGnss) return;
+  state.gnss = sanitizeGnssState(parsedGnss.gnss, state.gnss);
+  if (parsedGnss.has_coords) {
+    state.geotz.has_coords = true;
+    state.geotz.lat_e5 = parsedGnss.lat_e5;
+    state.geotz.lon_e5 = parsedGnss.lon_e5;
+    if (parsedGnss.tz_min !== null) {
+      state.geotz.offset_min = parsedGnss.tz_min;
+      state.geotz.utc = formatUtcOffset(parsedGnss.tz_min);
+    }
+    recordBreadcrumb(
+      parsedGnss.lat_e5 / 1e5,
+      parsedGnss.lon_e5 / 1e5,
+      state.gnss.hacc_mm > 0 ? state.gnss.hacc_mm / 1000 : 0,
+    );
   }
 }
 
@@ -656,6 +751,7 @@ async function connectBle() {
       bleTxChar = null;
       bleRxChar = null;
       bleReassembler.reset();
+      resetGnssAndMapSession();
       setConnectionUi("none", "Disconnected");
       renderAll();
     });
@@ -784,6 +880,18 @@ function startSimulator() {
         hh: now.getHours(),
         mm: now.getMinutes(),
       },
+      gnss: {
+        ubx: true,
+        fix: 3,
+        fix_ok: true,
+        sv: 14,
+        hacc_mm: 1850,
+        spoof: "ok",
+        jam: "ok",
+        jam_ind: 14,
+        rx_err: 0,
+        rx_ovf: 0,
+      },
       ble: {
         connected: true,
         only: false,
@@ -830,8 +938,10 @@ function startSimulator() {
     pushMessage({ kind: "gw_rx", fam: 3, net: "rns-0", tier: 1, ble: true, hops: 1, rssi: -61, snr10: 84, from: "RNS-9F", text: "Reticulum LXMF gateway heartbeat OK." });
 
     logConsole("Live Multi-Mesh Simulator started (Kestrel + Meshtastic + MeshCore + Reticulum)");
+    let simStep = 0;
     simTimer = setInterval(() => {
       if (state.transport !== "sim") return;
+      simStep += 1;
       const jitter = (Math.random() - 0.5) * 2.4;
       const inst = -96.5 + jitter;
       state.radio.wd_inst2 = Math.round(inst * 2);
@@ -839,8 +949,13 @@ function startSimulator() {
       const d = new Date();
       state.geotz.hh = d.getHours();
       state.geotz.mm = d.getMinutes();
+      // Gentle simulated car-node movement for Map View v1 demo (in-memory only).
+      state.geotz.lat_e5 += Math.round(6 * Math.cos(simStep * 0.18));
+      state.geotz.lon_e5 += Math.round(7 * Math.sin(simStep * 0.14) + 5);
+      recordBreadcrumb(state.geotz.lat_e5 / 1e5, state.geotz.lon_e5 / 1e5, state.gnss.hacc_mm / 1000);
       recordRssiPoint(inst, -97.0);
       renderHeader();
+      if (state.activeView === "map") renderMap();
     }, 1400);
   });
 }
@@ -996,6 +1111,13 @@ function handleSimCommand(cmd) {
       logConsole(`[KESTREL REGION] region=${state.radio.region} tx_ok=true`);
       renderAll();
     }
+  } else if (c === "gnss") {
+    const g = state.gnss;
+    const tz = state.geotz;
+    logConsole(
+      `[KESTREL GNSS] ubx=${g.ubx} fix=${g.fix} fix_ok=${g.fix_ok} sv=${g.sv} hacc_mm=${g.hacc_mm} spoof=${g.spoof} jam=${g.jam} jam_ind=${g.jam_ind} rx_err=${g.rx_err} rx_ovf=${g.rx_ovf} has_coords=${tz.has_coords} lat_e5=${tz.lat_e5} lon_e5=${tz.lon_e5} tz_min=${tz.offset_min}`,
+    );
+    renderMap();
   } else if (c === "theme" && parts[1]) {
     state.node.theme = parts[1];
     logConsole(`[KESTREL THEME] theme=${parts[1]} persisted=true`);
@@ -1010,7 +1132,9 @@ async function disconnectAll() {
   if (serialPort) { try { await serialPort.close(); } catch {} serialPort = null; }
   if (bleDevice && bleDevice.gatt.connected) { try { bleDevice.gatt.disconnect(); } catch {} }
   bleDevice = null; bleTxChar = null; bleRxChar = null;
+  resetGnssAndMapSession();
   setConnectionUi("none", "Disconnected");
+  renderMap();
 }
 
 // ---------------------------------------------------------------------------
@@ -1659,10 +1783,328 @@ function renderSparkline() {
   ctx.stroke();
 }
 
+function gnssBadgeClass(kind, val) {
+  if (val === "ok") return "gnss-badge gnss-ok";
+  if (val === "warn") return "gnss-badge gnss-warn";
+  if ((kind === "spoof" && val === "alert") || (kind === "jam" && val === "crit")) {
+    return "gnss-badge gnss-alert";
+  }
+  return "gnss-badge gnss-unk";
+}
+
+function fixTypeLabel(fix) {
+  switch (fix) {
+    case 3: return "3D Fix";
+    case 4: return "GNSS + DR";
+    case 2: return "2D (Gated)";
+    case 1: return "DR Only";
+    case 5: return "Time Only";
+    default: return "No Fix";
+  }
+}
+
+function renderMap() {
+  const g = state.gnss;
+  const tz = state.geotz;
+  const badge = $("badgeGnss");
+  if (badge) {
+    if (g.spoof === "warn" || g.spoof === "alert") badge.textContent = "!SPF";
+    else if (g.jam === "warn" || g.jam === "crit") badge.textContent = "!JAM";
+    else if (g.fix_ok && (g.fix === 3 || g.fix === 4) && g.sv > 0) badge.textContent = `3D:${g.sv}`;
+    else if (tz.has_coords) badge.textContent = "FIX";
+    else badge.textContent = "NO FIX";
+  }
+
+  const mapFix = $("mapFix");
+  if (mapFix) mapFix.textContent = g.fix_ok ? fixTypeLabel(g.fix) : (g.fix >= 3 ? `${fixTypeLabel(g.fix)} (Gated)` : fixTypeLabel(g.fix));
+  const mapSv = $("mapSv");
+  if (mapSv) mapSv.textContent = String(g.sv);
+  const mapHacc = $("mapHacc");
+  if (mapHacc) mapHacc.textContent = g.hacc_mm > 0 ? `${(g.hacc_mm / 1000).toFixed(2)} m` : "—";
+  const mapUbx = $("mapUbx");
+  if (mapUbx) mapUbx.textContent = g.ubx ? `ACTIVE (err:${g.rx_err} ovf:${g.rx_ovf})` : "OFF";
+
+  const mapSpoof = $("mapSpoof");
+  if (mapSpoof) {
+    mapSpoof.className = gnssBadgeClass("spoof", g.spoof);
+    mapSpoof.textContent = g.spoof.toUpperCase();
+  }
+  const mapJam = $("mapJam");
+  if (mapJam) {
+    mapJam.className = gnssBadgeClass("jam", g.jam);
+    mapJam.textContent = g.jam === "unk" ? "UNK" : `${g.jam.toUpperCase()} (${g.jam_ind})`;
+  }
+  const mapLat = $("mapLat");
+  if (mapLat) mapLat.textContent = tz.has_coords ? (tz.lat_e5 / 1e5).toFixed(5) : "—";
+  const mapLon = $("mapLon");
+  if (mapLon) mapLon.textContent = tz.has_coords ? (tz.lon_e5 / 1e5).toFixed(5) : "—";
+  const mapTrailCount = $("mapTrailCount");
+  if (mapTrailCount) mapTrailCount.textContent = `${state.map.breadcrumbs.length} (RAM only)`;
+
+  // Render typed shared peer positions pane (empty until RFC-0002 §4.2 lands; NO consent toggles).
+  const peerListEl = $("mapPeerList");
+  if (peerListEl) {
+    const peers = state.map.peerPositions;
+    if (!peers.length) {
+      peerListEl.replaceChildren(
+        el(
+          "div",
+          null,
+          "No shared peer positions. Peer location sharing is disabled until RFC-0002 §4.2 (encrypted DmData/GroupData with local opt-in consent) ships.",
+        ),
+      );
+    } else {
+      const items = peers.map((p) =>
+        el(
+          "div",
+          { className: "kv mono", style: "margin-bottom:4px;" },
+          el("span", null, String(p.label || p.id || "peer")),
+          el("strong", null, `${Number(p.lat).toFixed(4)}, ${Number(p.lon).toFixed(4)}`),
+        ),
+      );
+      peerListEl.replaceChildren(...items);
+    }
+  }
+
+  const svg = $("mapSvg");
+  if (!svg) return;
+  const W = 760;
+  const H = 440;
+  const nodes = [];
+
+  // Subtle background grid
+  for (let gx = 95; gx < W; gx += 95) {
+    nodes.push(
+      svgEl("line", {
+        x1: gx,
+        y1: 0,
+        x2: gx,
+        y2: H,
+        stroke: "var(--border)",
+        "stroke-width": 1,
+        "stroke-dasharray": "3 4",
+      }),
+    );
+  }
+  for (let gy = 73; gy < H; gy += 73) {
+    nodes.push(
+      svgEl("line", {
+        x1: 0,
+        y1: gy,
+        x2: W,
+        y2: gy,
+        stroke: "var(--border)",
+        "stroke-width": 1,
+        "stroke-dasharray": "3 4",
+      }),
+    );
+  }
+
+  const scaleLabel = $("mapScaleLabel");
+  if (!tz.has_coords) {
+    if (scaleLabel) scaleLabel.textContent = "Awaiting GNSS fix";
+    nodes.push(
+      svgEl(
+        "text",
+        {
+          x: W / 2,
+          y: H / 2 - 6,
+          "text-anchor": "middle",
+          fill: "var(--text-dim)",
+          "font-size": 14,
+          "font-family": "ui-monospace, monospace",
+        },
+        "No advisory GNSS fix yet",
+      ),
+    );
+    nodes.push(
+      svgEl(
+        "text",
+        {
+          x: W / 2,
+          y: H / 2 + 16,
+          "text-anchor": "middle",
+          fill: "var(--text-faint)",
+          "font-size": 11.5,
+          "font-family": "ui-monospace, monospace",
+        },
+        "Connect a GNSS-equipped node or click Live Demo · Zero third-party tiles",
+      ),
+    );
+    svg.replaceChildren(...nodes);
+    return;
+  }
+
+  const ownLat = tz.lat_e5 / 1e5;
+  const ownLon = tz.lon_e5 / 1e5;
+  const hAccM = g.hacc_mm > 0 ? g.hacc_mm / 1000 : 0;
+  const allPts = [
+    ...state.map.breadcrumbs,
+    ...state.map.peerPositions.filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lon)),
+    { lat: ownLat, lon: ownLon },
+  ];
+  const mpp = chooseMapScaleMetersPerPx(allPts, hAccM, W, H, state.map.zoomFactor);
+  const scaleBar = formatNiceScaleBar(mpp, 110);
+  if (scaleLabel) {
+    scaleLabel.textContent = `${ownLat.toFixed(5)}, ${ownLon.toFixed(5)} · ${mpp.toFixed(2)} m/px`;
+  }
+
+  // Breadcrumb trail polyline (in-memory only)
+  if (state.map.breadcrumbs.length >= 2) {
+    const ptsStr = state.map.breadcrumbs
+      .map((pt) => {
+        const p = projectLocalEquirectangular(pt.lat, pt.lon, ownLat, ownLon, mpp, W, H);
+        return `${p.x.toFixed(1)},${p.y.toFixed(1)}`;
+      })
+      .join(" ");
+    nodes.push(
+      svgEl("polyline", {
+        points: ptsStr,
+        fill: "none",
+        stroke: "#38bdf8",
+        "stroke-width": 2.2,
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+      }),
+    );
+  }
+
+  // Typed peer-position markers (scaffolded; empty until RFC-0002 §4.2 lands)
+  for (const peer of state.map.peerPositions) {
+    if (!Number.isFinite(peer.lat) || !Number.isFinite(peer.lon)) continue;
+    const pp = projectLocalEquirectangular(peer.lat, peer.lon, ownLat, ownLon, mpp, W, H);
+    if (Number.isFinite(peer.hacc_m) && peer.hacc_m > 0) {
+      nodes.push(
+        svgEl("circle", {
+          cx: pp.x.toFixed(1),
+          cy: pp.y.toFixed(1),
+          r: Math.max(4, Math.min(180, metersToPx(peer.hacc_m, mpp))).toFixed(1),
+          fill: "rgba(34, 197, 94, 0.08)",
+          stroke: "#22c55e",
+          "stroke-width": 1.2,
+          "stroke-dasharray": "4 3",
+        }),
+      );
+    }
+    nodes.push(
+      svgEl("circle", {
+        cx: pp.x.toFixed(1),
+        cy: pp.y.toFixed(1),
+        r: 5.5,
+        fill: "#22c55e",
+        stroke: "var(--bg)",
+        "stroke-width": 1.5,
+      }),
+    );
+    nodes.push(
+      svgEl(
+        "text",
+        {
+          x: (pp.x + 8).toFixed(1),
+          y: (pp.y + 4).toFixed(1),
+          fill: "var(--text)",
+          "font-size": 11,
+          "font-family": "ui-monospace, monospace",
+        },
+        String(peer.label || peer.id || "peer").slice(0, 24),
+      ),
+    );
+  }
+
+  // Own hAcc ring + marker at viewport center
+  const cx = W / 2;
+  const cy = H / 2;
+  if (hAccM > 0) {
+    const rPx = Math.max(6, Math.min(180, metersToPx(hAccM, mpp)));
+    nodes.push(
+      svgEl("circle", {
+        cx,
+        cy,
+        r: rPx.toFixed(1),
+        fill: "rgba(200, 98, 46, 0.12)",
+        stroke: "var(--accent, #c8622e)",
+        "stroke-width": 1.5,
+        "stroke-dasharray": "5 4",
+      }),
+    );
+  }
+  nodes.push(
+    svgEl("circle", {
+      cx,
+      cy,
+      r: 7,
+      fill: "var(--accent, #c8622e)",
+      stroke: "var(--bg)",
+      "stroke-width": 2,
+    }),
+  );
+  nodes.push(
+    svgEl(
+      "text",
+      {
+        x: cx + 11,
+        y: cy + 4,
+        fill: "var(--text)",
+        "font-size": 11.5,
+        "font-weight": 700,
+        "font-family": "ui-monospace, monospace",
+      },
+      `SELF${hAccM > 0 ? ` ±${hAccM.toFixed(1)}m` : ""}`,
+    ),
+  );
+
+  // North indicator (top-right)
+  nodes.push(
+    svgEl(
+      "text",
+      {
+        x: W - 26,
+        y: 26,
+        "text-anchor": "middle",
+        fill: "var(--text-dim)",
+        "font-size": 12,
+        "font-weight": 700,
+        "font-family": "ui-monospace, monospace",
+      },
+      "N ↑",
+    ),
+  );
+
+  // Metric scale bar (bottom-left)
+  const sbX = 20;
+  const sbY = H - 22;
+  nodes.push(
+    svgEl("line", {
+      x1: sbX,
+      y1: sbY,
+      x2: (sbX + scaleBar.px).toFixed(1),
+      y2: sbY,
+      stroke: "var(--text)",
+      "stroke-width": 2.2,
+    }),
+  );
+  nodes.push(
+    svgEl(
+      "text",
+      {
+        x: sbX,
+        y: sbY - 6,
+        fill: "var(--text-dim)",
+        "font-size": 11,
+        "font-family": "ui-monospace, monospace",
+      },
+      scaleBar.label,
+    ),
+  );
+
+  svg.replaceChildren(...nodes);
+}
+
 function renderAll() {
   renderHeader();
   renderChat();
   renderTopology();
+  renderMap();
   renderBridge();
   renderRadio();
 }
@@ -1679,6 +2121,7 @@ function switchView(name) {
   if (mainPane) mainPane.scrollTop = 0;
   if (name === "radio") renderSparkline();
   if (name === "topology") renderTopology();
+  if (name === "map") renderMap();
 }
 
 // ---------------------------------------------------------------------------
@@ -1896,6 +2339,32 @@ function init() {
   $("btnRekey").onclick = () => sendCommand("rekey");
   $("btnDsiStat").onclick = () => sendCommand("dsi_stat");
 
+  if ($("btnQueryGnss")) $("btnQueryGnss").onclick = () => sendCommand("gnss");
+  if ($("btnMapZoomIn")) {
+    $("btnMapZoomIn").onclick = () => {
+      state.map.zoomFactor = Math.max(0.15, state.map.zoomFactor * 0.65);
+      renderMap();
+    };
+  }
+  if ($("btnMapZoomOut")) {
+    $("btnMapZoomOut").onclick = () => {
+      state.map.zoomFactor = Math.min(20.0, state.map.zoomFactor * 1.5);
+      renderMap();
+    };
+  }
+  if ($("btnMapAutoFit")) {
+    $("btnMapAutoFit").onclick = () => {
+      state.map.zoomFactor = 1.0;
+      renderMap();
+    };
+  }
+  if ($("btnMapClearTrail")) {
+    $("btnMapClearTrail").onclick = () => {
+      state.map.breadcrumbs.length = 0;
+      renderMap();
+    };
+  }
+
   $("consoleToggle").onclick = () => $("consoleDrawer").classList.toggle("open");
   $("rawCmdForm").addEventListener("submit", (ev) => {
     ev.preventDefault();
@@ -1917,10 +2386,13 @@ export const __testHooks = {
   applyJsonState,
   handleParsedSerial,
   pushMessage,
+  recordBreadcrumb,
+  disconnectAll,
   renderHeader,
   renderChat,
   renderInspector,
   renderTopology,
+  renderMap,
   renderBridge,
   renderRadio,
   renderAll,

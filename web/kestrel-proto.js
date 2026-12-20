@@ -380,3 +380,182 @@ export function sanitizeUtcOffset(v) {
   if (totalMin < -720 || totalMin > 840) return "+00:00";
   return s;
 }
+
+export const GNSS_SPOOF_STATES = new Set(["unk", "ok", "warn", "alert"]);
+export const GNSS_JAM_STATES = new Set(["unk", "ok", "warn", "crit"]);
+
+export function sanitizeGnssState(raw, fallback = null) {
+  const base = fallback || {
+    ubx: false,
+    fix: 0,
+    fix_ok: false,
+    sv: 0,
+    hacc_mm: 0,
+    spoof: "unk",
+    jam: "unk",
+    jam_ind: 0,
+    rx_err: 0,
+    rx_ovf: 0,
+  };
+  if (!raw || typeof raw !== "object") return { ...base };
+  const clampInt = (v, min, max, dflt) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return dflt;
+    return Math.min(max, Math.max(min, Math.trunc(n)));
+  };
+  const parseBool = (v, dflt) =>
+    v !== undefined ? (v === true || v === 1 || v === "1" || v === "true") : dflt;
+  const spoofRaw = typeof raw.spoof === "string" ? raw.spoof.trim().toLowerCase() : base.spoof;
+  const jamRaw = typeof raw.jam === "string" ? raw.jam.trim().toLowerCase() : base.jam;
+  const fix = clampInt(raw.fix, 0, 5, base.fix);
+  return {
+    ubx: parseBool(raw.ubx, base.ubx),
+    fix,
+    fix_ok: raw.fix_ok !== undefined ? parseBool(raw.fix_ok, base.fix_ok) : (fix === 3 || fix === 4),
+    sv: clampInt(raw.sv, 0, 255, base.sv),
+    hacc_mm: clampInt(raw.hacc_mm, 0, 1_000_000_000, base.hacc_mm),
+    spoof: GNSS_SPOOF_STATES.has(spoofRaw) ? spoofRaw : "unk",
+    jam: GNSS_JAM_STATES.has(jamRaw) ? jamRaw : "unk",
+    jam_ind: clampInt(raw.jam_ind, 0, 255, base.jam_ind),
+    rx_err: clampInt(raw.rx_err, 0, 65535, base.rx_err),
+    rx_ovf: clampInt(raw.rx_ovf, 0, 65535, base.rx_ovf),
+  };
+}
+
+/**
+ * Parse a PR #38 GNSS telemetry reply from either the bonded companion (`ok gnss ...`)
+ * or debug serial console (`[KESTREL GNSS] ...`).
+ */
+export function parseGnssReply(rawLine) {
+  const line = String(rawLine || "").trim();
+  let rest = null;
+  if (line.startsWith("ok gnss ")) {
+    rest = line.slice("ok gnss ".length);
+  } else if (line.startsWith("[KESTREL GNSS] ")) {
+    rest = line.slice("[KESTREL GNSS] ".length);
+  } else {
+    return null;
+  }
+  const kv = {};
+  for (const tok of rest.split(/\s+/)) {
+    const eq = tok.indexOf("=");
+    if (eq > 0) kv[tok.slice(0, eq)] = tok.slice(eq + 1);
+  }
+  if (kv.fix === undefined && kv.ubx === undefined) return null;
+  const gnss = sanitizeGnssState(kv);
+  const hasCoords = kv.has_coords === "1" || kv.has_coords === "true";
+  const latE5 = Number(kv.lat_e5);
+  const lonE5 = Number(kv.lon_e5);
+  const tzMin = Number(kv.tz_min);
+  const coordsValid =
+    hasCoords &&
+    Number.isFinite(latE5) &&
+    Number.isFinite(lonE5) &&
+    latE5 >= -9_000_000 &&
+    latE5 <= 9_000_000 &&
+    lonE5 >= -18_000_000 &&
+    lonE5 <= 18_000_000;
+  return {
+    gnss,
+    has_coords: coordsValid,
+    lat_e5: coordsValid ? Math.trunc(latE5) : 0,
+    lon_e5: coordsValid ? Math.trunc(lonE5) : 0,
+    tz_min: Number.isFinite(tzMin) && tzMin >= -720 && tzMin <= 840 ? Math.trunc(tzMin) : null,
+  };
+}
+
+const EARTH_RADIUS_M = 6_371_000;
+const DEG_TO_RAD = Math.PI / 180;
+
+/**
+ * Great-circle Haversine distance in meters between two WGS-84 coordinates.
+ */
+export function haversineMeters(lat1Deg, lon1Deg, lat2Deg, lon2Deg) {
+  if (
+    !Number.isFinite(lat1Deg) ||
+    !Number.isFinite(lon1Deg) ||
+    !Number.isFinite(lat2Deg) ||
+    !Number.isFinite(lon2Deg)
+  ) {
+    return 0;
+  }
+  const dLat = (lat2Deg - lat1Deg) * DEG_TO_RAD;
+  const dLon = (lon2Deg - lon1Deg) * DEG_TO_RAD;
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(lat1Deg * DEG_TO_RAD) * Math.cos(lat2Deg * DEG_TO_RAD) * Math.sin(dLon / 2) ** 2;
+  return 2 * EARTH_RADIUS_M * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
+}
+
+/**
+ * Local tangent-plane equirectangular projection centered on `(originLatDeg, originLonDeg)`.
+ * Returns SVG viewport coordinates `{ x, y, eastMeters, northMeters }`.
+ */
+export function projectLocalEquirectangular(
+  latDeg,
+  lonDeg,
+  originLatDeg,
+  originLonDeg,
+  metersPerPx,
+  width,
+  height,
+) {
+  const mpp = Number.isFinite(metersPerPx) && metersPerPx > 0 ? metersPerPx : 1;
+  const clampedOriginLat = Math.max(-85, Math.min(85, Number(originLatDeg) || 0));
+  const cosLat = Math.cos(clampedOriginLat * DEG_TO_RAD);
+  let dLon = (Number(lonDeg) || 0) - (Number(originLonDeg) || 0);
+  if (dLon > 180) dLon -= 360;
+  if (dLon < -180) dLon += 360;
+  const dLat = (Number(latDeg) || 0) - (Number(originLatDeg) || 0);
+  const northMeters = dLat * DEG_TO_RAD * EARTH_RADIUS_M;
+  const eastMeters = dLon * DEG_TO_RAD * EARTH_RADIUS_M * cosLat;
+  return {
+    x: width / 2 + eastMeters / mpp,
+    y: height / 2 - northMeters / mpp,
+    eastMeters,
+    northMeters,
+  };
+}
+
+export function metersToPx(meters, metersPerPx) {
+  if (!Number.isFinite(meters) || meters <= 0) return 0;
+  if (!Number.isFinite(metersPerPx) || metersPerPx <= 0) return 0;
+  return meters / metersPerPx;
+}
+
+/**
+ * Choose an automatic meters-per-pixel scale fitting all points + accuracy radius cleanly.
+ */
+export function chooseMapScaleMetersPerPx(points, hAccMeters, width, height, zoomFactor = 1.0) {
+  const safeW = Math.max(120, Number(width) || 760);
+  const safeH = Math.max(120, Number(height) || 440);
+  const halfSpanPx = Math.min(safeW, safeH) * 0.38;
+  const pts = Array.isArray(points) ? points : [];
+  let maxRadiusM = Math.max(25, (Number.isFinite(hAccMeters) ? hAccMeters : 0) * 2.5);
+  if (pts.length >= 2) {
+    const origin = pts[pts.length - 1];
+    for (const pt of pts) {
+      const d = haversineMeters(origin.lat, origin.lon, pt.lat, pt.lon);
+      if (d * 1.25 > maxRadiusM) maxRadiusM = d * 1.25;
+    }
+  }
+  const baseMpp = maxRadiusM / halfSpanPx;
+  const zf = Number.isFinite(zoomFactor) && zoomFactor > 0 ? zoomFactor : 1.0;
+  return Math.min(500, Math.max(0.1, baseMpp * zf));
+}
+
+export function formatNiceScaleBar(metersPerPx, targetPx = 110) {
+  const mpp = Number.isFinite(metersPerPx) && metersPerPx > 0 ? metersPerPx : 1;
+  const rawMeters = mpp * targetPx;
+  const steps = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000, 10000, 20000, 50000];
+  let best = steps[steps.length - 1];
+  for (const s of steps) {
+    if (s >= rawMeters * 0.65) {
+      best = s;
+      break;
+    }
+  }
+  const px = Math.max(24, Math.min(180, best / mpp));
+  const label = best >= 1000 ? `${best / 1000} km` : `${best} m`;
+  return { meters: best, px, label };
+}

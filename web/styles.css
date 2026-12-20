@@ -545,6 +545,77 @@ th { color: var(--text-dim); font-weight: 700; font-size: 11px; text-transform: 
   border: 1px solid var(--border);
 }
 
+/* Local Tactical Map View (zero external tiles / CSP intact) */
+.map-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 310px;
+  gap: 14px;
+  align-items: start;
+}
+
+.map-canvas-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.map-svg {
+  width: 100%;
+  height: 440px;
+  display: block;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.map-legend {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.map-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  margin-right: 5px;
+  vertical-align: -1px;
+}
+
+.swatch-own { background: var(--accent, #c8622e); }
+.swatch-hacc { border: 1.5px dashed var(--accent, #c8622e); background: transparent; }
+.swatch-trail { background: #38bdf8; }
+
+.map-side {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.map-kv-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.gnss-badge {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.gnss-ok { background: rgba(34, 197, 94, 0.16); color: #22c55e; }
+.gnss-warn { background: rgba(245, 158, 11, 0.18); color: #f59e0b; }
+.gnss-alert { background: rgba(239, 68, 68, 0.2); color: #ef4444; }
+.gnss-unk { background: rgba(148, 163, 184, 0.15); color: var(--text-dim); }
+
 /* Console Drawer */
 .console-drawer {
   background: var(--bg-elev);
@@ -590,6 +661,6 @@ th { color: var(--text-dim); font-weight: 700; font-size: 11px; text-transform: 
   .nav-label { display: none; }
   .node-card-mini { display: none; }
   .view.active { height: auto; }
-  .chat-layout, .topo-wrap, .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; flex: none; }
+  .chat-layout, .topo-wrap, .map-layout, .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; flex: none; }
   .msg-list { max-height: 380px; }
 }

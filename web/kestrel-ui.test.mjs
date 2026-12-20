@@ -107,8 +107,10 @@ function installMockDom() {
   const ids = [
     "connText", "connDot", "btnDisconnect", "btnTheme", "clockChip", "rfChip",
     "miniBoard", "miniBuild", "miniId", "miniRole", "miniKenc", "miniTxRx", "miniBle",
-    "badgeChat", "badgePeers", "badgeRules", "badgeEpoch", "badgeWd",
-    "msgList", "dmTargetSelect", "inspectorBody", "topoSvg", "piconetHubCard",
+    "badgeChat", "badgePeers", "badgeGnss", "badgeRules", "badgeEpoch", "badgeWd",
+    "msgList", "dmTargetSelect", "inspectorBody", "topoSvg", "mapSvg", "mapScaleLabel",
+    "mapFix", "mapSv", "mapHacc", "mapUbx", "mapSpoof", "mapJam", "mapLat", "mapLon",
+    "mapTrailCount", "mapPeerList", "piconetHubCard",
     "uplinkTargetInput", "btnToggleBleUplink", "hubSummaryText", "piconetSlotsGrid",
     "bleLoraBridgeCard", "bleBridgeBudgetText", "btnToggleBleLoraBridge",
     "peerTableBody", "peerDetailBody", "statGwMaster", "btnToggleGwMaster",
@@ -175,6 +177,77 @@ test("static security audit: web/index.html enforces CSP + Trusted Types, AU915 
     assert.equal(u, "http://www.w3.org/2000/svg", `index.html must not reference remote URL: ${u}`);
   }
   assert.equal(/\son[a-z]+\s*=/i.test(html), false, "index.html must not contain inline event handlers");
+});
+
+test("Map View v1: web/index.html CSP policy is strictly unchanged (zero loosening) and contains no fake peer consent toggles", () => {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const expectedCsp =
+    `<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script';" />`;
+  assert.ok(html.includes(expectedCsp), "CSP meta tag must remain strictly unchanged");
+
+  // Extract view-map section and ensure zero consent checkboxes/toggles exist before RFC-0002 §4.2.
+  const mapStart = html.indexOf('id="view-map"');
+  const mapEnd = html.indexOf("</section>", mapStart);
+  assert.ok(mapStart > 0 && mapEnd > mapStart);
+  const mapSection = html.slice(mapStart, mapEnd);
+  assert.equal(/<input\b/i.test(mapSection), false, "view-map must not add pre-RFC-0002 consent toggle inputs");
+  assert.match(mapSection, /RFC-0002 §4\.2/);
+});
+
+test("Map View v1: renders own fix, hAcc ring, in-memory breadcrumb trail, XSS-safe peer scaffold, and wipes trail on disconnect", async () => {
+  await __testHooks.disconnectAll();
+  assert.equal(__testHooks.state.map.breadcrumbs.length, 0);
+
+  // Feed PR #38 companion `ok gnss` reply + second moved fix -> builds 2-point breadcrumb trail.
+  __testHooks.handleParsedSerial({
+    source: "raw",
+    line: "ok gnss ubx=1 fix=3 fix_ok=1 sv=14 hacc_mm=1850 spoof=warn jam=crit jam_ind=210 rx_err=2 rx_ovf=1 has_coords=1 lat_e5=3780440 lon_e5=-12227120 tz_min=-480",
+  });
+  __testHooks.handleParsedSerial({
+    source: "raw",
+    line: "ok gnss ubx=1 fix=3 fix_ok=1 sv=15 hacc_mm=1500 spoof=warn jam=crit jam_ind=215 rx_err=2 rx_ovf=1 has_coords=1 lat_e5=3780540 lon_e5=-12227020 tz_min=-480",
+  });
+  assert.equal(__testHooks.state.map.breadcrumbs.length, 2);
+  assert.equal(byId.get("badgeGnss").textContent, "!SPF");
+  assert.equal(byId.get("mapFix").textContent, "3D Fix");
+  assert.equal(byId.get("mapSv").textContent, "15");
+  assert.equal(byId.get("mapHacc").textContent, "1.50 m");
+  assert.equal(byId.get("mapUbx").textContent, "ACTIVE (err:2 ovf:1)");
+  assert.equal(byId.get("mapSpoof").textContent, "WARN");
+  assert.equal(byId.get("mapJam").textContent, "CRIT (215)");
+
+  // Inject an XSS payload into the typed peerPositions scaffold to prove strict textContent rendering.
+  const xssLabel = `<img src=x onerror=alert(1)>`;
+  __testHooks.state.map.peerPositions.push({
+    id: "peer1",
+    label: xssLabel,
+    lat: 37.8049,
+    lon: -122.2707,
+    hacc_m: 12,
+  });
+  __testHooks.renderMap();
+
+  const svgElems = collectElements(byId.get("mapSvg"));
+  assert.ok(svgElems.some((n) => n.tagName === "POLYLINE"), "mapSvg must draw breadcrumb polyline");
+  assert.ok(svgElems.some((n) => n.tagName === "CIRCLE"), "mapSvg must draw own marker and hAcc ring");
+  for (const containerId of ["mapSvg", "mapPeerList"]) {
+    for (const node of collectElements(byId.get(containerId))) {
+      assert.equal(
+        ["SCRIPT", "IMG", "IFRAME", "OBJECT", "EMBED", "A"].includes(node.tagName),
+        false,
+        `forbidden <${node.tagName}> in #${containerId}`,
+      );
+    }
+  }
+  assert.ok(byId.get("mapPeerList").textContent.includes(xssLabel));
+
+  // Disconnect MUST wipe in-memory breadcrumbs, peer positions, and GNSS telemetry.
+  await __testHooks.disconnectAll();
+  assert.equal(__testHooks.state.map.breadcrumbs.length, 0);
+  assert.equal(__testHooks.state.map.peerPositions.length, 0);
+  assert.equal(__testHooks.state.gnss.ubx, false);
+  assert.equal(__testHooks.state.gnss.fix, 0);
+  assert.equal(byId.get("mapTrailCount").textContent, "0 (RAM only)");
 });
 
 test("mesh-sourced XSS payloads render strictly as text nodes with zero injected elements", () => {

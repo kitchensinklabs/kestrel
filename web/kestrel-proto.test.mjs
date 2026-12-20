@@ -16,13 +16,20 @@ import {
   BLE_MAX_FRAME_LEN,
   BleChunkReassembler,
   KS_BLE_UUIDS,
+  chooseMapScaleMetersPerPx,
   chunkBleFrame,
   decodeKestrelHeader,
   decodeKslfSummary,
   decodePiconetInfo,
   familyMeta,
+  formatNiceScaleBar,
   formatUtcOffset,
+  haversineMeters,
+  metersToPx,
+  parseGnssReply,
   parseSerialLine,
+  projectLocalEquirectangular,
+  sanitizeGnssState,
   sanitizeUtcOffset,
   trustMeta,
 } from "./kestrel-proto.js";
@@ -290,4 +297,110 @@ test("RFC-0005 §2.2 v2 commit-reveal KAT vector parity (10_companion_noise_xx_v
     .digest("hex");
   assert.equal(commit, vec.expected_commit_r_hex);
   assert.ok(Number.isInteger(vec.expected_sas_code) && vec.expected_sas_code >= 0 && vec.expected_sas_code < 1_000_000);
+});
+
+test("Map View v1: parseGnssReply handles bonded companion & bench-dev formats and rejects hostile values", () => {
+  const comp = parseGnssReply(
+    "ok gnss ubx=1 fix=3 fix_ok=1 sv=14 hacc_mm=1850 spoof=warn jam=crit jam_ind=215 rx_err=3 rx_ovf=1 has_coords=1 lat_e5=3777490 lon_e5=-12241940 tz_min=-480",
+  );
+  assert.deepEqual(comp, {
+    gnss: {
+      ubx: true,
+      fix: 3,
+      fix_ok: true,
+      sv: 14,
+      hacc_mm: 1850,
+      spoof: "warn",
+      jam: "crit",
+      jam_ind: 215,
+      rx_err: 3,
+      rx_ovf: 1,
+    },
+    has_coords: true,
+    lat_e5: 3777490,
+    lon_e5: -12241940,
+    tz_min: -480,
+  });
+
+  const dbg = parseGnssReply(
+    "[KESTREL GNSS] ubx=true fix=4 fix_ok=true sv=11 hacc_mm=920 spoof=ok jam=ok jam_ind=8 rx_err=0 rx_ovf=0 has_coords=true lat_e5=3780440 lon_e5=-12227120 tz_min=-420",
+  );
+  assert.equal(dbg.gnss.ubx, true);
+  assert.equal(dbg.gnss.fix, 4);
+  assert.equal(dbg.gnss.fix_ok, true);
+  assert.equal(dbg.gnss.spoof, "ok");
+  assert.equal(dbg.has_coords, true);
+
+  // Hostile/invalid spoof/jam strings and out-of-range coordinates fail closed.
+  const hostile = parseGnssReply(
+    "ok gnss ubx=1 fix=99 fix_ok=0 sv=999 hacc_mm=-50 spoof=<script> jam=evil jam_ind=500 rx_err=-2 rx_ovf=99999 has_coords=1 lat_e5=99999999 lon_e5=-12241940 tz_min=9999",
+  );
+  assert.equal(hostile.gnss.fix, 5);
+  assert.equal(hostile.gnss.fix_ok, false);
+  assert.equal(hostile.gnss.sv, 255);
+  assert.equal(hostile.gnss.hacc_mm, 0);
+  assert.equal(hostile.gnss.spoof, "unk");
+  assert.equal(hostile.gnss.jam, "unk");
+  assert.equal(hostile.gnss.jam_ind, 255);
+  assert.equal(hostile.gnss.rx_err, 0);
+  assert.equal(hostile.gnss.rx_ovf, 65535);
+  assert.equal(hostile.has_coords, false);
+  assert.equal(hostile.tz_min, null);
+
+  assert.equal(parseGnssReply("[KESTREL BOOT] board=t3-s3"), null);
+  assert.deepEqual(sanitizeGnssState(null), {
+    ubx: false,
+    fix: 0,
+    fix_ok: false,
+    sv: 0,
+    hacc_mm: 0,
+    spoof: "unk",
+    jam: "unk",
+    jam_ind: 0,
+    rx_err: 0,
+    rx_ovf: 0,
+  });
+});
+
+test("Map View v1: local equirectangular projection, antimeridian wrap, haversine, and scale bar", () => {
+  // Origin projects to exact viewport center.
+  const center = projectLocalEquirectangular(37.8044, -122.2712, 37.8044, -122.2712, 2.0, 760, 440);
+  assert.equal(center.x, 380);
+  assert.equal(center.y, 220);
+
+  // Moving ~0.001 deg north (~111.19 m) decreases SVG y by ~55.6 px at 2 m/px.
+  const north = projectLocalEquirectangular(37.8054, -122.2712, 37.8044, -122.2712, 2.0, 760, 440);
+  assert.ok(Math.abs(north.x - 380) < 1e-6);
+  assert.ok(north.northMeters > 110 && north.northMeters < 112.5);
+  assert.ok(Math.abs(220 - north.y - north.northMeters / 2.0) < 1e-6);
+
+  // Moving +0.001 deg east at lat 37.8 deg scales by cos(lat) (~87.8 m).
+  const east = projectLocalEquirectangular(37.8044, -122.2702, 37.8044, -122.2712, 2.0, 760, 440);
+  assert.ok(east.eastMeters > 86 && east.eastMeters < 90);
+  assert.ok(east.x > 380);
+
+  // Antimeridian wrap: +179.999 -> -179.999 is +0.002 deg east, NOT -359.998 deg west.
+  const wrap = projectLocalEquirectangular(0, -179.999, 0, 179.999, 10.0, 760, 440);
+  assert.ok(wrap.eastMeters > 200 && wrap.eastMeters < 240);
+
+  // Haversine 1 deg meridian ~ 111.195 km.
+  const d1deg = haversineMeters(0, 0, 1, 0);
+  assert.ok(d1deg > 111_000 && d1deg < 111_400);
+
+  assert.equal(metersToPx(10, 2.5), 4);
+  assert.equal(metersToPx(-5, 2.5), 0);
+
+  const mpp = chooseMapScaleMetersPerPx(
+    [
+      { lat: 37.8044, lon: -122.2712 },
+      { lat: 37.8054, lon: -122.2702 },
+    ],
+    2.0,
+    760,
+    440,
+  );
+  assert.ok(mpp >= 0.1 && mpp <= 500);
+  const bar = formatNiceScaleBar(mpp, 110);
+  assert.ok(bar.meters >= 1 && bar.px >= 24 && bar.px <= 180);
+  assert.match(bar.label, /^\d+(?:\.\d+)? (?:m|km)$/);
 });
