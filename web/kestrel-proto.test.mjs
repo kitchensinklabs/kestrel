@@ -347,6 +347,13 @@ test("Map View v1: parseGnssReply handles bonded companion & bench-dev formats a
   assert.equal(hostile.has_coords, false);
   assert.equal(hostile.tz_min, null);
 
+  // Omitted fix_ok MUST fail closed (false), never infer fix_ok=true from fix=3/4.
+  const omittedFixOk = parseGnssReply("ok gnss ubx=1 fix=3 sv=12 hacc_mm=1200 __proto__=polluted");
+  assert.equal(omittedFixOk.gnss.fix, 3);
+  assert.equal(omittedFixOk.gnss.fix_ok, false);
+  assert.equal(({}).polluted, undefined);
+  assert.equal(sanitizeGnssState({ fix: 4 }).fix_ok, false);
+
   assert.equal(parseGnssReply("[KESTREL BOOT] board=t3-s3"), null);
   assert.deepEqual(sanitizeGnssState(null), {
     ubx: false,
@@ -380,8 +387,11 @@ test("Map View v1: local equirectangular projection, antimeridian wrap, haversin
   assert.ok(east.x > 380);
 
   // Antimeridian wrap: +179.999 -> -179.999 is +0.002 deg east, NOT -359.998 deg west.
-  const wrap = projectLocalEquirectangular(0, -179.999, 0, 179.999, 10.0, 760, 440);
-  assert.ok(wrap.eastMeters > 200 && wrap.eastMeters < 240);
+  const wrapEast = projectLocalEquirectangular(0, -179.999, 0, 179.999, 10.0, 760, 440);
+  assert.ok(wrapEast.eastMeters > 200 && wrapEast.eastMeters < 240);
+  // Reverse antimeridian wrap: -179.999 -> +179.999 is -0.002 deg west, NOT +359.998 deg east.
+  const wrapWest = projectLocalEquirectangular(0, 179.999, 0, -179.999, 10.0, 760, 440);
+  assert.ok(wrapWest.eastMeters < -200 && wrapWest.eastMeters > -240);
 
   // Haversine 1 deg meridian ~ 111.195 km.
   const d1deg = haversineMeters(0, 0, 1, 0);

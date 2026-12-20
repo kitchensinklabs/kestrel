@@ -346,10 +346,23 @@ function applyJsonState(obj) {
     }
   }
   if (obj.geotz && typeof obj.geotz === "object") {
+    const rawHasCoords = Boolean(obj.geotz.has_coords ?? state.geotz.has_coords);
+    const rawLat =
+      obj.geotz.lat_e5 !== undefined ? finiteNum(obj.geotz.lat_e5, Number.NaN) : state.geotz.lat_e5;
+    const rawLon =
+      obj.geotz.lon_e5 !== undefined ? finiteNum(obj.geotz.lon_e5, Number.NaN) : state.geotz.lon_e5;
+    const coordsInRange =
+      rawHasCoords &&
+      Number.isFinite(rawLat) &&
+      Number.isFinite(rawLon) &&
+      rawLat >= -9_000_000 &&
+      rawLat <= 9_000_000 &&
+      rawLon >= -18_000_000 &&
+      rawLon <= 18_000_000;
     state.geotz = {
-      has_coords: Boolean(obj.geotz.has_coords ?? state.geotz.has_coords),
-      lat_e5: finiteNum(obj.geotz.lat_e5, state.geotz.lat_e5),
-      lon_e5: finiteNum(obj.geotz.lon_e5, state.geotz.lon_e5),
+      has_coords: coordsInRange,
+      lat_e5: coordsInRange ? Math.trunc(rawLat) : 0,
+      lon_e5: coordsInRange ? Math.trunc(rawLon) : 0,
       offset_min: finiteNum(obj.geotz.offset_min, state.geotz.offset_min),
       utc: obj.geotz.utc !== undefined ? sanitizeUtcOffset(obj.geotz.utc) : state.geotz.utc,
       dst: Boolean(obj.geotz.dst ?? state.geotz.dst),
@@ -603,6 +616,11 @@ function handleParsedSerial(parsed) {
 
 function resetGnssAndMapSession() {
   state.gnss = sanitizeGnssState(null);
+  state.geotz.has_coords = false;
+  state.geotz.lat_e5 = 0;
+  state.geotz.lon_e5 = 0;
+  if ($("geoLat")) $("geoLat").value = "";
+  if ($("geoLon")) $("geoLon").value = "";
   state.map.breadcrumbs.length = 0;
   state.map.peerPositions.length = 0;
   state.map.zoomFactor = 1.0;
@@ -690,14 +708,15 @@ async function connectSerial() {
 
     const decoder = new TextDecoderStream();
     serialPort.readable.pipeTo(decoder.writable).catch(() => {});
-    serialReader = decoder.readable.getReader();
+    const reader = decoder.readable.getReader();
+    serialReader = reader;
 
     // Read loop
     (async () => {
       let buf = "";
       try {
         while (true) {
-          const { value, done } = await serialReader.read();
+          const { value, done } = await reader.read();
           if (done) break;
           buf += value;
           let nl;
@@ -716,6 +735,10 @@ async function connectSerial() {
         }
       } catch (e) {
         logConsole(`Serial closed: ${e.message || e}`);
+      } finally {
+        if (state.transport === "serial" && serialReader === reader) {
+          await disconnectAll();
+        }
       }
     })();
 
@@ -1127,14 +1150,21 @@ function handleSimCommand(cmd) {
 async function disconnectAll() {
   if (serialPollTimer) { clearInterval(serialPollTimer); serialPollTimer = null; }
   if (simTimer) { clearInterval(simTimer); simTimer = null; }
-  if (serialReader) { try { await serialReader.cancel(); } catch {} serialReader = null; }
-  if (serialWriter) { try { serialWriter.releaseLock(); } catch {} serialWriter = null; }
-  if (serialPort) { try { await serialPort.close(); } catch {} serialPort = null; }
-  if (bleDevice && bleDevice.gatt.connected) { try { bleDevice.gatt.disconnect(); } catch {} }
+  const reader = serialReader;
+  serialReader = null;
+  const writer = serialWriter;
+  serialWriter = null;
+  const port = serialPort;
+  serialPort = null;
+  const dev = bleDevice;
   bleDevice = null; bleTxChar = null; bleRxChar = null;
   resetGnssAndMapSession();
   setConnectionUi("none", "Disconnected");
-  renderMap();
+  renderAll();
+  if (reader) { try { await reader.cancel(); } catch {} }
+  if (writer) { try { writer.releaseLock(); } catch {} }
+  if (port) { try { await port.close(); } catch {} }
+  if (dev && dev.gatt && dev.gatt.connected) { try { dev.gatt.disconnect(); } catch {} }
 }
 
 // ---------------------------------------------------------------------------
@@ -2387,6 +2417,7 @@ export const __testHooks = {
   handleParsedSerial,
   pushMessage,
   recordBreadcrumb,
+  connectSerial,
   disconnectAll,
   renderHeader,
   renderChat,

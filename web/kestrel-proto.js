@@ -411,7 +411,7 @@ export function sanitizeGnssState(raw, fallback = null) {
   return {
     ubx: parseBool(raw.ubx, base.ubx),
     fix,
-    fix_ok: raw.fix_ok !== undefined ? parseBool(raw.fix_ok, base.fix_ok) : (fix === 3 || fix === 4),
+    fix_ok: parseBool(raw.fix_ok, base.fix_ok),
     sv: clampInt(raw.sv, 0, 255, base.sv),
     hacc_mm: clampInt(raw.hacc_mm, 0, 1_000_000_000, base.hacc_mm),
     spoof: GNSS_SPOOF_STATES.has(spoofRaw) ? spoofRaw : "unk",
@@ -436,7 +436,7 @@ export function parseGnssReply(rawLine) {
   } else {
     return null;
   }
-  const kv = {};
+  const kv = Object.create(null);
   for (const tok of rest.split(/\s+/)) {
     const eq = tok.indexOf("=");
     if (eq > 0) kv[tok.slice(0, eq)] = tok.slice(eq + 1);

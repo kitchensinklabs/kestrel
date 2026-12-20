@@ -241,13 +241,133 @@ test("Map View v1: renders own fix, hAcc ring, in-memory breadcrumb trail, XSS-s
   }
   assert.ok(byId.get("mapPeerList").textContent.includes(xssLabel));
 
-  // Disconnect MUST wipe in-memory breadcrumbs, peer positions, and GNSS telemetry.
+  // Disconnect MUST wipe in-memory breadcrumbs, peer positions, GNSS telemetry, and geotz coords.
   await __testHooks.disconnectAll();
   assert.equal(__testHooks.state.map.breadcrumbs.length, 0);
   assert.equal(__testHooks.state.map.peerPositions.length, 0);
   assert.equal(__testHooks.state.gnss.ubx, false);
   assert.equal(__testHooks.state.gnss.fix, 0);
+  assert.equal(__testHooks.state.gnss.fix_ok, false);
+  assert.equal(__testHooks.state.geotz.has_coords, false);
+  assert.equal(__testHooks.state.geotz.lat_e5, 0);
+  assert.equal(__testHooks.state.geotz.lon_e5, 0);
   assert.equal(byId.get("mapTrailCount").textContent, "0 (RAM only)");
+  assert.equal(byId.get("mapLat").textContent, "—");
+  assert.equal(byId.get("mapLon").textContent, "—");
+  assert.equal(byId.get("geoLat").value, "");
+  assert.equal(byId.get("geoLon").value, "");
+});
+
+test("Map View v1: breadcrumb bounds (J7), 2 m dedup (J8), 200-point cap (J2), and applyJsonState range guard", async () => {
+  await __testHooks.disconnectAll();
+
+  // J7 + applyJsonState range guard: hostile out-of-range JSON state fails closed in both state.geotz and trail.
+  __testHooks.applyJsonState({
+    type: "state",
+    geotz: { has_coords: true, lat_e5: 99999999, lon_e5: -12227120, offset_min: -480, utc: "-08:00" },
+  });
+  __testHooks.renderMap();
+  assert.equal(__testHooks.state.geotz.has_coords, false);
+  assert.equal(__testHooks.state.geotz.lat_e5, 0);
+  assert.equal(__testHooks.state.map.breadcrumbs.length, 0);
+  assert.equal(byId.get("mapLat").textContent, "—");
+
+  // Direct defense-in-depth range checks inside recordBreadcrumb (kills J7 directly).
+  assert.equal(__testHooks.recordBreadcrumb(999.99999, -122.2712, 1.5), false);
+  assert.equal(__testHooks.recordBreadcrumb(-90.1, 0, 1.5), false);
+  assert.equal(__testHooks.recordBreadcrumb(37.8, 180.1, 1.5), false);
+  assert.equal(__testHooks.recordBreadcrumb(37.8, -180.1, 1.5), false);
+  assert.equal(__testHooks.state.map.breadcrumbs.length, 0);
+
+  // J8: 2 m de-duplication drops a second fix ~1 m away and keeps a fix ~11 m away.
+  assert.equal(__testHooks.recordBreadcrumb(37.8044, -122.2712, 2.0), true);
+  assert.equal(__testHooks.recordBreadcrumb(37.804409, -122.2712, 1.8), false); // ~1.0 m north
+  assert.equal(__testHooks.state.map.breadcrumbs.length, 1);
+  assert.equal(__testHooks.recordBreadcrumb(37.8045, -122.2712, 1.5), true); // ~11.1 m north
+  assert.equal(__testHooks.state.map.breadcrumbs.length, 2);
+
+  // J2: 200-point in-memory ring cap (250 distinct points > 2 m apart -> capped at 200, newest retained).
+  await __testHooks.disconnectAll();
+  for (let i = 0; i < 250; i++) {
+    const lat = 37.0 + i * 0.0001; // ~11.1 m per step
+    assert.equal(__testHooks.recordBreadcrumb(lat, -122.0, 1.0), true);
+  }
+  assert.equal(__testHooks.state.map.breadcrumbs.length, 200);
+  assert.ok(Math.abs(__testHooks.state.map.breadcrumbs[0].lat - (37.0 + 50 * 0.0001)) < 1e-9);
+  assert.ok(Math.abs(__testHooks.state.map.breadcrumbs[199].lat - (37.0 + 249 * 0.0001)) < 1e-9);
+  await __testHooks.disconnectAll();
+});
+
+test("Map View v1: physical USB serial unplug (stream error or EOF) wipes breadcrumbs and coordinates", async () => {
+  await __testHooks.disconnectAll();
+  const prevDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+
+  const runUnplugCase = async (mode) => {
+    let streamController;
+    const encoder = new TextEncoder();
+    const readable = new ReadableStream({
+      start(controller) {
+        streamController = controller;
+      },
+    });
+    const writable = new WritableStream({ write() {} });
+    const fakePort = {
+      readable,
+      writable,
+      open: async () => {},
+      close: async () => {},
+    };
+    Object.defineProperty(globalThis, "navigator", {
+      value: { serial: { requestPort: async () => fakePort } },
+      configurable: true,
+    });
+
+    await __testHooks.connectSerial();
+    assert.equal(__testHooks.state.transport, "serial");
+
+    // Stream a live GNSS fix over serial and wait for it to be processed.
+    streamController.enqueue(
+      encoder.encode(
+        "ok gnss ubx=1 fix=3 fix_ok=1 sv=14 hacc_mm=1500 spoof=ok jam=ok jam_ind=8 rx_err=0 rx_ovf=0 has_coords=1 lat_e5=3780440 lon_e5=-12227120 tz_min=-480\n",
+      ),
+    );
+    for (let i = 0; i < 20 && __testHooks.state.map.breadcrumbs.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(__testHooks.state.map.breadcrumbs.length, 1);
+    assert.equal(__testHooks.state.geotz.has_coords, true);
+
+    // Simulate physical USB cable yank (error) or clean serial EOF (close).
+    if (mode === "error") {
+      streamController.error(new Error("The device has been lost."));
+    } else {
+      streamController.close();
+    }
+    for (let i = 0; i < 30 && __testHooks.state.transport !== "none"; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(__testHooks.state.transport, "none");
+    assert.equal(__testHooks.state.map.breadcrumbs.length, 0);
+    assert.equal(__testHooks.state.geotz.has_coords, false);
+    assert.equal(__testHooks.state.geotz.lat_e5, 0);
+    assert.equal(__testHooks.state.geotz.lon_e5, 0);
+    assert.equal(__testHooks.state.gnss.ubx, false);
+    assert.equal(__testHooks.state.gnss.fix_ok, false);
+    assert.equal(byId.get("mapTrailCount").textContent, "0 (RAM only)");
+    assert.equal(byId.get("mapLat").textContent, "—");
+  };
+
+  try {
+    await runUnplugCase("error");
+    await runUnplugCase("eof");
+  } finally {
+    await __testHooks.disconnectAll();
+    if (prevDesc) {
+      Object.defineProperty(globalThis, "navigator", prevDesc);
+    } else {
+      delete globalThis.navigator;
+    }
+  }
 });
 
 test("mesh-sourced XSS payloads render strictly as text nodes with zero injected elements", () => {
