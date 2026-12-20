@@ -1028,7 +1028,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
     #[cfg(feature = "t3s3")]
     {
         use esp_hal::i2c::master::{Config as I2cConfig, I2c};
-        use esp_hal::uart::{Config as UartConfig, Uart};
+        use esp_hal::uart::{Config as UartConfig, RxError, Uart};
         use kestrel_bench_app::ubx::{
             build_ram_valset_uart1_telemetry, UbxConfigWatchdog, UbxEvent, UbxParser,
             WatchdogAction, M9N_UART1_DEFAULT_BAUD,
@@ -1233,11 +1233,25 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 // UBX (preferred: hAcc, spoofing, jamming) and NMEA fallback into advisory geotz.
                 for _ in 0..4 {
                     if !gps_uart.read_ready() {
-                        let _ = gps_uart.check_for_rx_errors();
+                        if let Err(err) = gps_uart.check_for_rx_errors() {
+                            gnss_health.rx_err = gnss_health.rx_err.saturating_add(1);
+                            if matches!(err, RxError::FifoOverflowed) {
+                                gnss_health.rx_ovf = gnss_health.rx_ovf.saturating_add(1);
+                            }
+                            app.update_gnss_health(gnss_health);
+                        }
                         break;
                     }
-                    let Ok(n) = gps_uart.read_buffered(&mut gps_uart_buf) else {
-                        continue;
+                    let n = match gps_uart.read_buffered(&mut gps_uart_buf) {
+                        Ok(n) => n,
+                        Err(err) => {
+                            gnss_health.rx_err = gnss_health.rx_err.saturating_add(1);
+                            if matches!(err, RxError::FifoOverflowed) {
+                                gnss_health.rx_ovf = gnss_health.rx_ovf.saturating_add(1);
+                            }
+                            app.update_gnss_health(gnss_health);
+                            continue;
+                        }
                     };
                     if n == 0 {
                         break;
@@ -1249,6 +1263,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                                     ubx_wd.on_nav_pvt(gnss_boot.elapsed().as_millis());
                                     gnss_health.ubx_active = true;
                                     gnss_health.fix_type = pvt.fix_type;
+                                    gnss_health.fix_ok = pvt.fix_ok;
                                     gnss_health.num_sv = pvt.num_sv;
                                     gnss_health.h_acc_mm = pvt.h_acc_mm;
                                     app.update_gnss_health(gnss_health);

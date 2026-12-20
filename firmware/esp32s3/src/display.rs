@@ -661,7 +661,7 @@ pub mod oled {
                         let _ = write!(l4, "TZ:{} !SPOOF", off_s);
                     } else if jam {
                         let _ = write!(l4, "TZ:{} !JAM", off_s);
-                    } else if matches!(s.gnss.fix_type, 3 | 4) {
+                    } else if s.gnss.fix_ok && matches!(s.gnss.fix_type, 3 | 4) {
                         let _ = write!(l4, "TZ:{} 3D:{}", off_s, s.gnss.num_sv);
                     } else {
                         let _ = write!(l4, "TZ:{} G:NO", off_s);
