@@ -42,4 +42,9 @@ name = "companion_srv_line"
 path = "fuzz_targets/companion_srv_line.rs"
 doc = false
 
+[[bin]]
+name = "gnss_ubx"
+path = "fuzz_targets/gnss_ubx.rs"
+doc = false
+
 [workspace]

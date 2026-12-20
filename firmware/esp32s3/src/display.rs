@@ -652,12 +652,28 @@ pub mod oled {
                 let off_b = format_utc_offset(s.geotz.offset_min);
                 let off_s = core::str::from_utf8(&off_b).unwrap_or("+00:00");
                 let mut l4 = LineBuf::<22>::new();
-                let _ = write!(
-                    l4,
-                    "TZ:{} {}",
-                    off_s,
-                    if s.geotz.dst_active { "DST" } else { "STD" }
-                );
+                if s.gnss.ubx_active {
+                    let spf = s.gnss.spoof_state.is_flagged();
+                    let jam = s.gnss.jamming_state.is_flagged();
+                    if spf && jam {
+                        let _ = write!(l4, "TZ:{} !SPF!JAM", off_s);
+                    } else if spf {
+                        let _ = write!(l4, "TZ:{} !SPOOF", off_s);
+                    } else if jam {
+                        let _ = write!(l4, "TZ:{} !JAM", off_s);
+                    } else if matches!(s.gnss.fix_type, 3 | 4) {
+                        let _ = write!(l4, "TZ:{} 3D:{}", off_s, s.gnss.num_sv);
+                    } else {
+                        let _ = write!(l4, "TZ:{} G:NO", off_s);
+                    }
+                } else {
+                    let _ = write!(
+                        l4,
+                        "TZ:{} {}",
+                        off_s,
+                        if s.geotz.dst_active { "DST" } else { "STD" }
+                    );
+                }
                 self.draw_str_page(4, 0, l4.as_str(), false);
 
                 let mut l5 = LineBuf::<22>::new();

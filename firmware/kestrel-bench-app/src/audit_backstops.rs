@@ -3782,3 +3782,74 @@ fn d1a_bench_app_guarded_relay_cancel_and_ble_isolation() {
     app.on_ble_rx_frame(0, &teach_frame, -50);
     assert!(!app.node.has_fresh_last_hop_evidence(d_tag, r_ble, 120_000));
 }
+
+#[test]
+fn gnss_ubx_advisory_health_spoof_jam_edge_warnings_and_companion_query() {
+    use crate::ubx::{GnssHealth, JammingState, SpoofState};
+
+    let (mut app, sh) = boot(Some(1));
+    sh.now.set(50_000);
+    let epoch_before = app.node.epoch();
+
+    // 1. Advisory GPS fix updates geotz without touching epoch or monotonic clock.
+    app.set_gps_location_and_utc(37.7749, -122.4194, Some(1_797_751_800));
+    assert_eq!(app.node.epoch(), epoch_before);
+    assert_eq!(sh.now.get(), 50_000);
+
+    // 2. Spoofing & jamming warnings are edge-triggered (log ONCE, no steady-state spam).
+    sh.out.borrow_mut().clear();
+    let mut h = GnssHealth {
+        h_acc_mm: 1850,
+        fix_type: 3,
+        num_sv: 14,
+        spoof_state: SpoofState::Ok,
+        jamming_state: JammingState::Ok,
+        jam_ind: 12,
+        ubx_active: true,
+    };
+    app.update_gnss_health(h);
+    assert!(
+        !sh.out.borrow().contains("[KESTREL GNSS WARN]"),
+        "healthy GNSS must not warn"
+    );
+
+    // Trigger spoofing warning twice -> only ONE log line.
+    h.spoof_state = SpoofState::Warning;
+    app.update_gnss_health(h);
+    h.h_acc_mm = 1920;
+    app.update_gnss_health(h);
+    let out1 = sh.out.borrow().clone();
+    assert_eq!(
+        out1.matches("[KESTREL GNSS WARN] spoofing=warn").count(),
+        1,
+        "spoofing warning must log once on transition: {out1}"
+    );
+
+    // Trigger jamming critical twice -> only ONE jamming log line.
+    h.jamming_state = JammingState::Critical;
+    h.jam_ind = 210;
+    app.update_gnss_health(h);
+    h.jam_ind = 215;
+    app.update_gnss_health(h);
+    let out2 = sh.out.borrow().clone();
+    assert_eq!(
+        out2.matches("[KESTREL GNSS WARN] jamming=crit").count(),
+        1,
+        "jamming warning must log once on transition: {out2}"
+    );
+
+    // 3. Bonded companion `gnss` query reports full telemetry accurately, while
+    //    unbonded/ephemeral `D2` sessions do NOT gain access to `gnss`.
+    assert!(
+        !crate::companion_srv::is_ephemeral_cmd_allowed("gnss", ""),
+        "gnss must remain bonded-only, never widening D2 ephemeral allowlist"
+    );
+    let mut comp = pair_comp(&mut app, &sh, 0x88);
+    let rep = comp_cmd(&mut app, &sh, &mut comp, "gnss");
+    assert!(
+        rep.contains(
+            "ok gnss ubx=1 fix=3 sv=14 hacc_mm=1920 spoof=warn jam=crit jam_ind=215 has_coords=1"
+        ),
+        "unexpected companion gnss reply: {rep}"
+    );
+}
