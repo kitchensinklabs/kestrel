@@ -53,6 +53,10 @@
             <span>Mesh &amp; Piconet</span>
             <span class="nav-badge" id="badgePeers">0</span>
           </button>
+          <button class="nav-item" data-view="map">
+            <span>Position &amp; Map</span>
+            <span class="nav-badge" id="badgeGnss">NO FIX</span>
+          </button>
           <button class="nav-item" data-view="bridge">
             <span>Gateways &amp; Bridge</span>
             <span class="nav-badge" id="badgeRules">0</span>
@@ -434,6 +438,62 @@
                   <input type="range" id="txPwrSlider" min="-9" max="14" value="0" style="width:100%;" />
                 </label>
                 <button class="btn sm" id="btnApplyTxPwr">Apply TX Power</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 2B: POSITION & TACTICAL GRID MAP (OWN GNSS + DARK PEER LAYER) -->
+        <section class="view" id="view-map">
+          <div class="section-head">
+            <div>
+              <h2>Position &amp; Local Tactical Map</h2>
+              <div class="section-sub">Own-node advisory GNSS fix, hAcc ring, in-memory breadcrumb trail, and spoofing/jamming badges. Zero third-party tiles or external requests.</div>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <button class="btn sm primary" id="btnQueryGnss">Query GNSS</button>
+              <button class="btn sm" id="btnMapZoomIn" title="Zoom in">Zoom +</button>
+              <button class="btn sm" id="btnMapZoomOut" title="Zoom out">Zoom −</button>
+              <button class="btn sm" id="btnMapAutoFit" title="Auto-fit trail and accuracy ring">Auto Fit</button>
+              <button class="btn sm" id="btnMapClearTrail" title="Clear in-memory breadcrumb trail">Clear Trail</button>
+            </div>
+          </div>
+
+          <div class="map-layout">
+            <div class="card map-canvas-card">
+              <div class="card-title" style="display:flex;justify-content:space-between;align-items:center;">
+                <span>Local Equirectangular Grid (Offline / Same-Origin Only)</span>
+                <span class="mono" id="mapScaleLabel" style="font-size:11px;color:var(--text-dim);">No fix</span>
+              </div>
+              <svg class="map-svg" id="mapSvg" viewBox="0 0 760 440" role="img" aria-label="Local GNSS tactical grid map"></svg>
+              <div class="map-legend mono">
+                <span><span class="map-swatch swatch-own"></span>Own Fix</span>
+                <span><span class="map-swatch swatch-hacc"></span>hAcc Ring</span>
+                <span><span class="map-swatch swatch-trail"></span>In-Memory Trail (cleared on disconnect)</span>
+              </div>
+            </div>
+
+            <div class="map-side">
+              <div class="card">
+                <div class="card-title">Own GNSS Telemetry (Advisory)</div>
+                <div class="map-kv-grid mono">
+                  <div class="kv"><span>Fix</span><strong id="mapFix">No Fix</strong></div>
+                  <div class="kv"><span>Satellites</span><strong id="mapSv">0</strong></div>
+                  <div class="kv"><span>hAcc</span><strong id="mapHacc">—</strong></div>
+                  <div class="kv"><span>UBX Stream</span><strong id="mapUbx">OFF</strong></div>
+                  <div class="kv"><span>Spoofing</span><span class="gnss-badge gnss-unk" id="mapSpoof">UNK</span></div>
+                  <div class="kv"><span>RF Jamming</span><span class="gnss-badge gnss-unk" id="mapJam">UNK</span></div>
+                  <div class="kv"><span>Latitude</span><strong id="mapLat">—</strong></div>
+                  <div class="kv"><span>Longitude</span><strong id="mapLon">—</strong></div>
+                  <div class="kv"><span>Trail Points</span><strong id="mapTrailCount">0 (RAM only)</strong></div>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-title">Shared Peer Positions</div>
+                <div id="mapPeerList" style="font-size:12px;color:var(--text-dim);line-height:1.45;">
+                  No shared peer positions. Peer location sharing is disabled until RFC-0002 §4.2 (encrypted DmData/GroupData with local opt-in consent) ships.
+                </div>
               </div>
             </div>
           </div>
