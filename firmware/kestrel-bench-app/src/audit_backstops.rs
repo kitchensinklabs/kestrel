@@ -3801,8 +3801,13 @@ fn gnss_ubx_advisory_health_spoof_jam_edge_warnings_and_companion_query() {
     sh.out.borrow_mut().clear();
     let mut h = GnssHealth {
         h_acc_mm: 1850,
+        baud_rate: 115_200,
         rx_err: 3,
         rx_ovf: 1,
+        rx_ring_ovf: 2,
+        alt_m: 42,
+        speed_cms: 1345,
+        heading_deg10: 2745,
         fix_type: 3,
         fix_ok: true,
         num_sv: 14,
@@ -3870,7 +3875,7 @@ fn gnss_ubx_advisory_health_spoof_jam_edge_warnings_and_companion_query() {
     assert!(
         rep.contains(
             "ok gnss ubx=1 fix=3 fix_ok=1 sv=14 hacc_mm=1920 spoof=alert jam=crit jam_ind=215 rx_err=3 rx_ovf=1 has_coords=1"
-        ),
+        ) && rep.contains("baud=115200 rx_ring_ovf=2 alt_m=42 spd_cms=1345 hdg_d10=2745"),
         "unexpected companion gnss reply: {rep}"
     );
 }

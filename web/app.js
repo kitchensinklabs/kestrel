@@ -102,18 +102,7 @@ const state = {
     hh: -1,
     mm: -1,
   },
-  gnss: {
-    ubx: false,
-    fix: 0,
-    fix_ok: false,
-    sv: 0,
-    hacc_mm: 0,
-    spoof: "unk",
-    jam: "unk",
-    jam_ind: 0,
-    rx_err: 0,
-    rx_ovf: 0,
-  },
+  gnss: sanitizeGnssState(null),
   map: {
     breadcrumbs: [],
     maxBreadcrumbs: 200,
@@ -914,6 +903,11 @@ function startSimulator() {
         jam_ind: 14,
         rx_err: 0,
         rx_ovf: 0,
+        baud: 115200,
+        rx_ring_ovf: 0,
+        alt_m: 18,
+        spd_cms: 1250,
+        hdg_d10: 625,
       },
       ble: {
         connected: true,
@@ -1138,7 +1132,7 @@ function handleSimCommand(cmd) {
     const g = state.gnss;
     const tz = state.geotz;
     logConsole(
-      `[KESTREL GNSS] ubx=${g.ubx} fix=${g.fix} fix_ok=${g.fix_ok} sv=${g.sv} hacc_mm=${g.hacc_mm} spoof=${g.spoof} jam=${g.jam} jam_ind=${g.jam_ind} rx_err=${g.rx_err} rx_ovf=${g.rx_ovf} has_coords=${tz.has_coords} lat_e5=${tz.lat_e5} lon_e5=${tz.lon_e5} tz_min=${tz.offset_min}`,
+      `[KESTREL GNSS] ubx=${g.ubx} fix=${g.fix} fix_ok=${g.fix_ok} sv=${g.sv} hacc_mm=${g.hacc_mm} spoof=${g.spoof} jam=${g.jam} jam_ind=${g.jam_ind} rx_err=${g.rx_err} rx_ovf=${g.rx_ovf} has_coords=${tz.has_coords} lat_e5=${tz.lat_e5} lon_e5=${tz.lon_e5} tz_min=${tz.offset_min} baud=${g.baud} rx_ring_ovf=${g.rx_ring_ovf} alt_m=${g.alt_m} spd_cms=${g.spd_cms} hdg_d10=${g.hdg_d10}`,
     );
     renderMap();
   } else if (c === "theme" && parts[1]) {
@@ -1852,7 +1846,12 @@ function renderMap() {
   const mapHacc = $("mapHacc");
   if (mapHacc) mapHacc.textContent = g.hacc_mm > 0 ? `${(g.hacc_mm / 1000).toFixed(2)} m` : "—";
   const mapUbx = $("mapUbx");
-  if (mapUbx) mapUbx.textContent = g.ubx ? `ACTIVE (err:${g.rx_err} ovf:${g.rx_ovf})` : "OFF";
+  if (mapUbx) {
+    const baudTag = g.baud > 0 ? ` @ ${g.baud}` : "";
+    mapUbx.textContent = g.ubx
+      ? `ACTIVE${baudTag} (err:${g.rx_err} ovf:${g.rx_ovf} ring:${g.rx_ring_ovf})`
+      : "OFF";
+  }
 
   const mapSpoof = $("mapSpoof");
   if (mapSpoof) {
@@ -1868,6 +1867,12 @@ function renderMap() {
   if (mapLat) mapLat.textContent = tz.has_coords ? (tz.lat_e5 / 1e5).toFixed(5) : "—";
   const mapLon = $("mapLon");
   if (mapLon) mapLon.textContent = tz.has_coords ? (tz.lon_e5 / 1e5).toFixed(5) : "—";
+  const mapAlt = $("mapAlt");
+  if (mapAlt) mapAlt.textContent = g.fix_ok ? `${g.alt_m} m` : "—";
+  const mapSpeed = $("mapSpeed");
+  if (mapSpeed) mapSpeed.textContent = g.fix_ok ? `${(g.spd_cms * 0.036).toFixed(1)} km/h` : "—";
+  const mapHeading = $("mapHeading");
+  if (mapHeading) mapHeading.textContent = g.fix_ok && g.hdg_d10 >= 0 ? `${(g.hdg_d10 / 10).toFixed(1)}°` : "—";
   const mapTrailCount = $("mapTrailCount");
   if (mapTrailCount) mapTrailCount.textContent = `${state.map.breadcrumbs.length} (RAM only)`;
 

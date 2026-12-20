@@ -301,7 +301,7 @@ test("RFC-0005 §2.2 v2 commit-reveal KAT vector parity (10_companion_noise_xx_v
 
 test("Map View v1: parseGnssReply handles bonded companion & bench-dev formats and rejects hostile values", () => {
   const comp = parseGnssReply(
-    "ok gnss ubx=1 fix=3 fix_ok=1 sv=14 hacc_mm=1850 spoof=warn jam=crit jam_ind=215 rx_err=3 rx_ovf=1 has_coords=1 lat_e5=3777490 lon_e5=-12241940 tz_min=-480",
+    "ok gnss ubx=1 fix=3 fix_ok=1 sv=14 hacc_mm=1850 spoof=warn jam=crit jam_ind=215 rx_err=3 rx_ovf=1 has_coords=1 lat_e5=3777490 lon_e5=-12241940 tz_min=-480 baud=115200 rx_ring_ovf=2 alt_m=42 spd_cms=1345 hdg_d10=2745",
   );
   assert.deepEqual(comp, {
     gnss: {
@@ -315,6 +315,11 @@ test("Map View v1: parseGnssReply handles bonded companion & bench-dev formats a
       jam_ind: 215,
       rx_err: 3,
       rx_ovf: 1,
+      baud: 115200,
+      rx_ring_ovf: 2,
+      alt_m: 42,
+      spd_cms: 1345,
+      hdg_d10: 2745,
     },
     has_coords: true,
     lat_e5: 3777490,
@@ -333,7 +338,7 @@ test("Map View v1: parseGnssReply handles bonded companion & bench-dev formats a
 
   // Hostile/invalid spoof/jam strings and out-of-range coordinates fail closed.
   const hostile = parseGnssReply(
-    "ok gnss ubx=1 fix=99 fix_ok=0 sv=999 hacc_mm=-50 spoof=<script> jam=evil jam_ind=500 rx_err=-2 rx_ovf=99999 has_coords=1 lat_e5=99999999 lon_e5=-12241940 tz_min=9999",
+    "ok gnss ubx=1 fix=99 fix_ok=0 sv=999 hacc_mm=-50 spoof=<script> jam=evil jam_ind=500 rx_err=-2 rx_ovf=99999 has_coords=1 lat_e5=99999999 lon_e5=-12241940 tz_min=9999 baud=99999999 rx_ring_ovf=99999 alt_m=99999 spd_cms=99999 hdg_d10=4000",
   );
   assert.equal(hostile.gnss.fix, 5);
   assert.equal(hostile.gnss.fix_ok, false);
@@ -344,6 +349,11 @@ test("Map View v1: parseGnssReply handles bonded companion & bench-dev formats a
   assert.equal(hostile.gnss.jam_ind, 255);
   assert.equal(hostile.gnss.rx_err, 0);
   assert.equal(hostile.gnss.rx_ovf, 65535);
+  assert.equal(hostile.gnss.baud, 921600);
+  assert.equal(hostile.gnss.rx_ring_ovf, 65535);
+  assert.equal(hostile.gnss.alt_m, 30000);
+  assert.equal(hostile.gnss.spd_cms, 65535);
+  assert.equal(hostile.gnss.hdg_d10, -1);
   assert.equal(hostile.has_coords, false);
   assert.equal(hostile.tz_min, null);
 
@@ -366,7 +376,26 @@ test("Map View v1: parseGnssReply handles bonded companion & bench-dev formats a
     jam_ind: 0,
     rx_err: 0,
     rx_ovf: 0,
+    baud: 0,
+    rx_ring_ovf: 0,
+    alt_m: 0,
+    spd_cms: 0,
+    hdg_d10: -1,
   });
+
+  // Partial fallback (e.g. pre-car-mode object missing new fields) must merge defaults cleanly.
+  const partialMerged = sanitizeGnssState(
+    { ubx: true, fix: 3, fix_ok: true },
+    { ubx: false, fix: 0, fix_ok: false },
+  );
+  assert.equal(partialMerged.ubx, true);
+  assert.equal(partialMerged.fix, 3);
+  assert.equal(partialMerged.fix_ok, true);
+  assert.equal(partialMerged.baud, 0);
+  assert.equal(partialMerged.rx_ring_ovf, 0);
+  assert.equal(partialMerged.alt_m, 0);
+  assert.equal(partialMerged.spd_cms, 0);
+  assert.equal(partialMerged.hdg_d10, -1);
 });
 
 test("Map View v1: local equirectangular projection, antimeridian wrap, haversine, and scale bar", () => {

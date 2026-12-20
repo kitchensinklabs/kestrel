@@ -110,6 +110,7 @@ function installMockDom() {
     "badgeChat", "badgePeers", "badgeGnss", "badgeRules", "badgeEpoch", "badgeWd",
     "msgList", "dmTargetSelect", "inspectorBody", "topoSvg", "mapSvg", "mapScaleLabel",
     "mapFix", "mapSv", "mapHacc", "mapUbx", "mapSpoof", "mapJam", "mapLat", "mapLon",
+    "mapAlt", "mapSpeed", "mapHeading",
     "mapTrailCount", "mapPeerList", "piconetHubCard",
     "uplinkTargetInput", "btnToggleBleUplink", "hubSummaryText", "piconetSlotsGrid",
     "bleLoraBridgeCard", "bleBridgeBudgetText", "btnToggleBleLoraBridge",
@@ -205,14 +206,17 @@ test("Map View v1: renders own fix, hAcc ring, in-memory breadcrumb trail, XSS-s
   });
   __testHooks.handleParsedSerial({
     source: "raw",
-    line: "ok gnss ubx=1 fix=3 fix_ok=1 sv=15 hacc_mm=1500 spoof=warn jam=crit jam_ind=215 rx_err=2 rx_ovf=1 has_coords=1 lat_e5=3780540 lon_e5=-12227020 tz_min=-480",
+    line: "ok gnss ubx=1 fix=3 fix_ok=1 sv=15 hacc_mm=1500 spoof=warn jam=crit jam_ind=215 rx_err=2 rx_ovf=1 has_coords=1 lat_e5=3780540 lon_e5=-12227020 tz_min=-480 baud=115200 rx_ring_ovf=3 alt_m=42 spd_cms=1000 hdg_d10=2745",
   });
   assert.equal(__testHooks.state.map.breadcrumbs.length, 2);
   assert.equal(byId.get("badgeGnss").textContent, "!SPF");
   assert.equal(byId.get("mapFix").textContent, "3D Fix");
   assert.equal(byId.get("mapSv").textContent, "15");
   assert.equal(byId.get("mapHacc").textContent, "1.50 m");
-  assert.equal(byId.get("mapUbx").textContent, "ACTIVE (err:2 ovf:1)");
+  assert.equal(byId.get("mapUbx").textContent, "ACTIVE @ 115200 (err:2 ovf:1 ring:3)");
+  assert.equal(byId.get("mapAlt").textContent, "42 m");
+  assert.equal(byId.get("mapSpeed").textContent, "36.0 km/h");
+  assert.equal(byId.get("mapHeading").textContent, "274.5°");
   assert.equal(byId.get("mapSpoof").textContent, "WARN");
   assert.equal(byId.get("mapJam").textContent, "CRIT (215)");
 
@@ -254,6 +258,9 @@ test("Map View v1: renders own fix, hAcc ring, in-memory breadcrumb trail, XSS-s
   assert.equal(byId.get("mapTrailCount").textContent, "0 (RAM only)");
   assert.equal(byId.get("mapLat").textContent, "—");
   assert.equal(byId.get("mapLon").textContent, "—");
+  assert.equal(byId.get("mapAlt").textContent, "—");
+  assert.equal(byId.get("mapSpeed").textContent, "—");
+  assert.equal(byId.get("mapHeading").textContent, "—");
   assert.equal(byId.get("geoLat").value, "");
   assert.equal(byId.get("geoLon").value, "");
 });
