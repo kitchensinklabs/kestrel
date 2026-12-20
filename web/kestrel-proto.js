@@ -384,19 +384,29 @@ export function sanitizeUtcOffset(v) {
 export const GNSS_SPOOF_STATES = new Set(["unk", "ok", "warn", "alert"]);
 export const GNSS_JAM_STATES = new Set(["unk", "ok", "warn", "crit"]);
 
+const DEFAULT_GNSS_STATE = Object.freeze({
+  ubx: false,
+  fix: 0,
+  fix_ok: false,
+  sv: 0,
+  hacc_mm: 0,
+  spoof: "unk",
+  jam: "unk",
+  jam_ind: 0,
+  rx_err: 0,
+  rx_ovf: 0,
+  baud: 0,
+  rx_ring_ovf: 0,
+  alt_m: 0,
+  spd_cms: 0,
+  hdg_d10: -1,
+});
+
 export function sanitizeGnssState(raw, fallback = null) {
-  const base = fallback || {
-    ubx: false,
-    fix: 0,
-    fix_ok: false,
-    sv: 0,
-    hacc_mm: 0,
-    spoof: "unk",
-    jam: "unk",
-    jam_ind: 0,
-    rx_err: 0,
-    rx_ovf: 0,
-  };
+  const base =
+    fallback && typeof fallback === "object"
+      ? { ...DEFAULT_GNSS_STATE, ...fallback }
+      : DEFAULT_GNSS_STATE;
   if (!raw || typeof raw !== "object") return { ...base };
   const clampInt = (v, min, max, dflt) => {
     const n = Number(v);
@@ -408,6 +418,9 @@ export function sanitizeGnssState(raw, fallback = null) {
   const spoofRaw = typeof raw.spoof === "string" ? raw.spoof.trim().toLowerCase() : base.spoof;
   const jamRaw = typeof raw.jam === "string" ? raw.jam.trim().toLowerCase() : base.jam;
   const fix = clampInt(raw.fix, 0, 5, base.fix);
+  const hdgRaw = raw.hdg_d10 !== undefined ? Number(raw.hdg_d10) : base.hdg_d10;
+  const hdg_d10 =
+    Number.isFinite(hdgRaw) && hdgRaw >= 0 && hdgRaw < 3600 ? Math.trunc(hdgRaw) : -1;
   return {
     ubx: parseBool(raw.ubx, base.ubx),
     fix,
@@ -419,6 +432,11 @@ export function sanitizeGnssState(raw, fallback = null) {
     jam_ind: clampInt(raw.jam_ind, 0, 255, base.jam_ind),
     rx_err: clampInt(raw.rx_err, 0, 65535, base.rx_err),
     rx_ovf: clampInt(raw.rx_ovf, 0, 65535, base.rx_ovf),
+    baud: clampInt(raw.baud, 0, 921_600, base.baud),
+    rx_ring_ovf: clampInt(raw.rx_ring_ovf, 0, 65535, base.rx_ring_ovf),
+    alt_m: clampInt(raw.alt_m, -1000, 30_000, base.alt_m),
+    spd_cms: clampInt(raw.spd_cms, 0, 65535, base.spd_cms),
+    hdg_d10,
   };
 }
 

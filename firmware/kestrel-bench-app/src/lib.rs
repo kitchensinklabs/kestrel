@@ -12085,9 +12085,14 @@ impl<
                                 Some((la, lo)) => (1u8, la, lo),
                                 None => (0u8, 0, 0),
                             };
+                            let hdg_d10: i32 = if g.heading_deg10 == ubx::HEADING_UNKNOWN {
+                                -1
+                            } else {
+                                i32::from(g.heading_deg10)
+                            };
                             let _ = write!(
                                 reply_buf,
-                                "ok gnss ubx={} fix={} fix_ok={} sv={} hacc_mm={} spoof={} jam={} jam_ind={} rx_err={} rx_ovf={} has_coords={} lat_e5={} lon_e5={} tz_min={}",
+                                "ok gnss ubx={} fix={} fix_ok={} sv={} hacc_mm={} spoof={} jam={} jam_ind={} rx_err={} rx_ovf={} has_coords={} lat_e5={} lon_e5={} tz_min={} baud={} rx_ring_ovf={} alt_m={} spd_cms={} hdg_d10={}",
                                 u8::from(g.ubx_active),
                                 g.fix_type,
                                 u8::from(g.fix_ok),
@@ -12101,7 +12106,12 @@ impl<
                                 has_coords,
                                 lat_e5,
                                 lon_e5,
-                                tz.total_offset_min
+                                tz.total_offset_min,
+                                g.baud_rate,
+                                g.rx_ring_ovf,
+                                g.alt_m,
+                                g.speed_cms,
+                                hdg_d10
                             );
                         }
                         "sec_counters" => {
@@ -14055,9 +14065,14 @@ impl<
                     Some((la, lo)) => (true, la, lo),
                     None => (false, 0, 0),
                 };
+                let hdg_d10: i32 = if g.heading_deg10 == ubx::HEADING_UNKNOWN {
+                    -1
+                } else {
+                    i32::from(g.heading_deg10)
+                };
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL GNSS] ubx={} fix={} fix_ok={} sv={} hacc_mm={} spoof={} jam={} jam_ind={} rx_err={} rx_ovf={} has_coords={} lat_e5={} lon_e5={} tz_min={}",
+                    "[KESTREL GNSS] ubx={} fix={} fix_ok={} sv={} hacc_mm={} spoof={} jam={} jam_ind={} rx_err={} rx_ovf={} has_coords={} lat_e5={} lon_e5={} tz_min={} baud={} rx_ring_ovf={} alt_m={} spd_cms={} hdg_d10={}",
                     g.ubx_active,
                     g.fix_type,
                     g.fix_ok,
@@ -14071,7 +14086,12 @@ impl<
                     has_coords,
                     lat_e5,
                     lon_e5,
-                    tz.total_offset_min
+                    tz.total_offset_min,
+                    g.baud_rate,
+                    g.rx_ring_ovf,
+                    g.alt_m,
+                    g.speed_cms,
+                    hdg_d10
                 );
             }
             "rx_watchdog" => {
@@ -15457,7 +15477,7 @@ impl<
         let mut w = ConsoleWriter(&mut self.console);
         let _ = write!(
             w,
-            "[KESTREL_JSON] {{\"type\":\"state\",\"board\":\"{}\",\"build\":\"{}\",\"flavour\":\"{}\",\"node_id\":\"{}\",\"role\":\"{}\",\"epoch\":{},\"kenc\":{},\"uptime_ms\":{},\"theme\":\"{}\",\"ui_page\":{},\"chat_filter\":\"{}\",\"radio\":{{\"ok\":{},\"region\":\"{}\",\"region_set\":{},\"tx_ok\":{},\"duty_pm\":{},\"silicon\":\"{}\",\"freq_hz\":{},\"sf\":{},\"bw_khz\":{},\"cr\":{},\"sync\":\"0x{:04x}\",\"tx_dbm\":{},\"tx_drive_dbm\":{},\"tx_out_tenths\":{},\"pa_gain_tenths\":{},\"tx_max_drive_dbm\":{},\"tx\":{},\"rx\":{},\"relay\":{},\"crc_err\":{},\"rssi\":{},\"snr10\":{},\"wd_base2\":{},\"wd_inst2\":{},\"wd_floor\":{},\"wd_pre\":{},\"wd_deaf_ms\":{},\"chan_util_tenths\":{}}},\"geotz\":{{\"has_coords\":{},\"lat_e5\":{},\"lon_e5\":{},\"offset_min\":{},\"utc\":\"{}\",\"dst\":{},\"manual\":{},\"hh\":{},\"mm\":{}}},\"gnss\":{{\"ubx\":{},\"fix\":{},\"fix_ok\":{},\"sv\":{},\"hacc_mm\":{},\"spoof\":\"{}\",\"jam\":\"{}\",\"jam_ind\":{},\"rx_err\":{},\"rx_ovf\":{}}},\"ble\":{{\"connected\":{},\"only\":{},\"hub\":{},\"slots_max\":4,\"verified\":{},\"bridge_en\":{},\"bridge_used_ms\":{},\"bridge_cap_ms\":{},\"uplink_en\":{},\"uplink_up\":{},\"uplink_verified\":{},\"uplink_target\":\"",
+            "[KESTREL_JSON] {{\"type\":\"state\",\"board\":\"{}\",\"build\":\"{}\",\"flavour\":\"{}\",\"node_id\":\"{}\",\"role\":\"{}\",\"epoch\":{},\"kenc\":{},\"uptime_ms\":{},\"theme\":\"{}\",\"ui_page\":{},\"chat_filter\":\"{}\",\"radio\":{{\"ok\":{},\"region\":\"{}\",\"region_set\":{},\"tx_ok\":{},\"duty_pm\":{},\"silicon\":\"{}\",\"freq_hz\":{},\"sf\":{},\"bw_khz\":{},\"cr\":{},\"sync\":\"0x{:04x}\",\"tx_dbm\":{},\"tx_drive_dbm\":{},\"tx_out_tenths\":{},\"pa_gain_tenths\":{},\"tx_max_drive_dbm\":{},\"tx\":{},\"rx\":{},\"relay\":{},\"crc_err\":{},\"rssi\":{},\"snr10\":{},\"wd_base2\":{},\"wd_inst2\":{},\"wd_floor\":{},\"wd_pre\":{},\"wd_deaf_ms\":{},\"chan_util_tenths\":{}}},\"geotz\":{{\"has_coords\":{},\"lat_e5\":{},\"lon_e5\":{},\"offset_min\":{},\"utc\":\"{}\",\"dst\":{},\"manual\":{},\"hh\":{},\"mm\":{}}},\"gnss\":{{\"ubx\":{},\"fix\":{},\"fix_ok\":{},\"sv\":{},\"hacc_mm\":{},\"spoof\":\"{}\",\"jam\":\"{}\",\"jam_ind\":{},\"rx_err\":{},\"rx_ovf\":{},\"baud\":{},\"rx_ring_ovf\":{},\"alt_m\":{},\"spd_cms\":{},\"hdg_d10\":{}}},\"ble\":{{\"connected\":{},\"only\":{},\"hub\":{},\"slots_max\":4,\"verified\":{},\"bridge_en\":{},\"bridge_used_ms\":{},\"bridge_cap_ms\":{},\"uplink_en\":{},\"uplink_up\":{},\"uplink_verified\":{},\"uplink_target\":\"",
             self.board_name,
             BUILD_COMMIT,
             BUILD_FLAVOUR,
@@ -15516,6 +15536,15 @@ impl<
             self.gnss_health.jam_ind,
             self.gnss_health.rx_err,
             self.gnss_health.rx_ovf,
+            self.gnss_health.baud_rate,
+            self.gnss_health.rx_ring_ovf,
+            self.gnss_health.alt_m,
+            self.gnss_health.speed_cms,
+            if self.gnss_health.heading_deg10 == ubx::HEADING_UNKNOWN {
+                -1i32
+            } else {
+                i32::from(self.gnss_health.heading_deg10)
+            },
             self.piconet.connected_count() > 0,
             self.ble_only,
             self.ble_hub_mode,

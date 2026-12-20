@@ -986,6 +986,136 @@ fn main() -> ! {
     })
 }
 
+#[cfg(feature = "t3s3")]
+mod gnss_irq {
+    use core::cell::RefCell;
+    use embassy_sync::blocking_mutex::CriticalSectionMutex;
+    use esp_hal::uart::{
+        ClockSource, Config as UartConfig, RxConfig, RxError, Uart, UartInterrupt,
+    };
+    use kestrel_bench_app::ubx::{RxRingStats, UbxRxRing};
+
+    /// Static 2,048-byte IRQ RX ring buffer (>1.35x worst-case 4-constellation outdoor epoch burst).
+    const GNSS_RX_RING_CAP: usize = 2048;
+
+    static UART1: CriticalSectionMutex<RefCell<Option<Uart<'static, esp_hal::Blocking>>>> =
+        CriticalSectionMutex::new(RefCell::new(None));
+    static CURRENT_BAUD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    static RX_RING: CriticalSectionMutex<RefCell<UbxRxRing<GNSS_RX_RING_CAP>>> =
+        CriticalSectionMutex::new(RefCell::new(UbxRxRing::new()));
+
+    pub fn rx_config(baud: u32) -> UartConfig {
+        UartConfig::default()
+            .with_clock_source(ClockSource::Xtal)
+            .with_baudrate(baud)
+            .with_rx(
+                RxConfig::default()
+                    .with_fifo_full_threshold(64)
+                    .with_timeout(4),
+            )
+    }
+
+    pub fn install(mut uart: Uart<'static, esp_hal::Blocking>, initial_baud: u32) {
+        CURRENT_BAUD.store(initial_baud, core::sync::atomic::Ordering::Relaxed);
+        uart.set_interrupt_handler(gnss_uart1_isr);
+        UART1.lock(|slot| {
+            uart.listen(UartInterrupt::RxFifoFull | UartInterrupt::RxTimeout);
+            *slot.borrow_mut() = Some(uart);
+        });
+    }
+
+    pub fn set_baud_if_changed(baud: u32) -> bool {
+        if CURRENT_BAUD.load(core::sync::atomic::Ordering::Relaxed) == baud {
+            return false;
+        }
+        UART1.lock(|u_slot| {
+            RX_RING.lock(|r_slot| {
+                if let Some(uart) = u_slot.borrow_mut().as_mut() {
+                    let mut junk = [0u8; 64];
+                    for _ in 0..3 {
+                        if !uart.read_ready() {
+                            break;
+                        }
+                        if uart.read_buffered(&mut junk).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = uart.apply_config(&rx_config(baud));
+                    let pending = uart.interrupts();
+                    uart.clear_interrupts(pending);
+                    uart.listen(UartInterrupt::RxFifoFull | UartInterrupt::RxTimeout);
+                    r_slot.borrow_mut().clear_data();
+                    CURRENT_BAUD.store(baud, core::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        });
+        true
+    }
+
+    pub fn write_frame(bytes: &[u8]) -> usize {
+        UART1.lock(|u_slot| {
+            if let Some(uart) = u_slot.borrow_mut().as_mut() {
+                uart.write(bytes).unwrap_or(0)
+            } else {
+                0
+            }
+        })
+    }
+
+    pub fn drain_into(out: &mut [u8]) -> (usize, RxRingStats) {
+        RX_RING.lock(|r_slot| {
+            let mut ring = r_slot.borrow_mut();
+            let n = ring.pop_slice(out);
+            (n, ring.stats())
+        })
+    }
+
+    #[esp_hal::handler]
+    fn gnss_uart1_isr() {
+        UART1.lock(|u_slot| {
+            let mut u_ref = u_slot.borrow_mut();
+            let Some(uart) = u_ref.as_mut() else {
+                return;
+            };
+            let mut tmp = [0u8; 64];
+            RX_RING.lock(|r_slot| {
+                let mut ring = r_slot.borrow_mut();
+                for _ in 0..4 {
+                    if !uart.read_ready() {
+                        if let Err(err) = uart.check_for_rx_errors() {
+                            ring.record_hw_error(matches!(err, RxError::FifoOverflowed));
+                        }
+                        break;
+                    }
+                    match uart.read_buffered(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if let Some(slice) = tmp.get(..n) {
+                                let _ = ring.push_slice(slice);
+                            }
+                        }
+                        Err(err) => {
+                            ring.record_hw_error(matches!(err, RxError::FifoOverflowed));
+                        }
+                    }
+                }
+            });
+            let pending = uart.interrupts();
+            uart.clear_interrupts(pending);
+        });
+    }
+}
+
+#[cfg(feature = "t3s3")]
+fn log_gnss_lock(app: &mut impl FnMut(&str), baud: u32) {
+    let mut line = heapless::String::<96>::new();
+    let _ = core::fmt::write(
+        &mut line,
+        format_args!("[KESTREL GNSS] UBX locked on UART1 (GPIO21/10 @ {baud} bps, RAM-only)"),
+    );
+    app(line.as_str());
+}
+
 #[embassy_executor::task]
 async fn kestrel_main(hw: BoardPeripherals) {
     let delay = Delay::new();
@@ -1028,10 +1158,11 @@ async fn kestrel_main(hw: BoardPeripherals) {
     #[cfg(feature = "t3s3")]
     {
         use esp_hal::i2c::master::{Config as I2cConfig, I2c};
-        use esp_hal::uart::{Config as UartConfig, RxError, Uart};
+        use esp_hal::uart::Uart;
         use kestrel_bench_app::ubx::{
-            build_ram_valset_uart1_telemetry, UbxConfigWatchdog, UbxEvent, UbxParser,
-            WatchdogAction, M9N_UART1_DEFAULT_BAUD,
+            build_ram_valset_car_mode, build_ram_valset_uart1_baud, AutobaudAction, AutobaudCmd,
+            UbxAutobaudWatchdog, UbxEvent, UbxParser, HEADING_UNKNOWN, M9N_CAR_MEAS_RATE_MS,
+            M9N_MAX_MEAS_RATE_MS, M9N_UART1_DEFAULT_BAUD, M9N_UART1_ROADMAP_BAUD,
         };
         use kestrel_bench_app::GnssHealth;
         console.write_str(
@@ -1043,16 +1174,14 @@ async fn kestrel_main(hw: BoardPeripherals) {
             pin: Output::new(hw.gpio37, Level::Low, OutputConfig::default()),
         };
 
-        // Optional external u-blox NEO-M9N GNSS receiver on UART1 (RX=GPIO21, TX=GPIO10 @ 38400).
-        // Leaves factory 38400 8N1 and NMEA untouched for co-listening MCUs; RAM-only CFG-VALSET.
+        // Optional external u-blox NEO-M9N GNSS receiver on UART1 (RX=GPIO21, TX=GPIO10).
+        // Interrupt-driven 2,048 B RX ring buffer + RAM-only autobaud (115200 -> 38400 fallback).
         #[allow(clippy::expect_used)] // Boot-time UART1 GNSS hardware init: fail-fast.
-        let mut gps_uart = Uart::new(
-            hw.uart1,
-            UartConfig::default().with_baudrate(M9N_UART1_DEFAULT_BAUD),
-        )
-        .expect("UART1 GNSS init")
-        .with_rx(hw.gpio21)
-        .with_tx(hw.gpio10);
+        let gps_uart = Uart::new(hw.uart1, gnss_irq::rx_config(M9N_UART1_ROADMAP_BAUD))
+            .expect("UART1 GNSS init")
+            .with_rx(hw.gpio21)
+            .with_tx(hw.gpio10);
+        gnss_irq::install(gps_uart, M9N_UART1_ROADMAP_BAUD);
 
         #[allow(clippy::expect_used)] // Boot-time I2C0 hardware init: fail-fast.
         let i2c = I2c::new(
@@ -1147,10 +1276,13 @@ async fn kestrel_main(hw: BoardPeripherals) {
             let mut page: u8 = 0;
             let mut nmea = gps::NmeaParser::new();
             let mut ubx = UbxParser::new();
-            let mut ubx_wd = UbxConfigWatchdog::new();
-            let valset_ram_frame = build_ram_valset_uart1_telemetry();
+            let mut ubx_wd = UbxAutobaudWatchdog::new();
+            let valset_baud_frame = build_ram_valset_uart1_baud(M9N_UART1_ROADMAP_BAUD);
+            let valset_revert_frame = build_ram_valset_uart1_baud(M9N_UART1_DEFAULT_BAUD);
+            let valset_car_frame = build_ram_valset_car_mode(M9N_CAR_MEAS_RATE_MS);
+            let valset_fallback_frame = build_ram_valset_car_mode(M9N_MAX_MEAS_RATE_MS);
             let mut gnss_health = GnssHealth::default();
-            let mut gps_uart_buf = [0u8; 64];
+            let mut gps_uart_buf = [0u8; 128];
             let gnss_boot = Instant::now();
             let mut last_gps_apply = Instant::now();
             let mut last_ubx_fix_at: Option<Instant> = None;
@@ -1214,45 +1346,48 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         let _ = BLE_TX_QUEUE.try_send(pkt);
                     }
                 }
-                // Exponential-backoff RAM-only UBX configuration watchdog (never touches BBR/Flash).
+                // RAM-only autobaud (115200 -> 38400 fallback) & brownout recovery watchdog.
                 let gnss_now_ms = gnss_boot.elapsed().as_millis();
                 match ubx_wd.poll(gnss_now_ms) {
-                    WatchdogAction::None => {}
-                    WatchdogAction::SendConfig => {
-                        let _ = gps_uart.write(&valset_ram_frame);
+                    AutobaudAction::None => {}
+                    AutobaudAction::SetBaudAndSend { baud, cmd } => {
+                        let frame: Option<&[u8]> = match cmd {
+                            None => None,
+                            Some(AutobaudCmd::SwitchToHighBaud) => Some(&valset_baud_frame),
+                            Some(AutobaudCmd::RevertToDefaultBaud) => Some(&valset_revert_frame),
+                            Some(AutobaudCmd::CarModeTelemetry) => Some(&valset_car_frame),
+                            Some(AutobaudCmd::FallbackDefaultTelemetry) => {
+                                Some(&valset_fallback_frame)
+                            }
+                        };
+                        ubx.reset();
+                        nmea = gps::NmeaParser::new();
+                        if gnss_irq::set_baud_if_changed(baud) {
+                            Timer::after(Duration::from_millis(5)).await;
+                        }
+                        if let Some(bytes) = frame {
+                            let _ = gnss_irq::write_frame(bytes);
+                        }
                     }
-                    WatchdogAction::SendConfigAndLogAbsent => {
-                        let _ = gps_uart.write(&valset_ram_frame);
+                    AutobaudAction::LogAbsent => {
                         app.log_line(
                             "[KESTREL GNSS] NEO-M9N UBX not responding on UART1; backing off",
                         );
                     }
                 }
 
-                // Drain external GNSS UART1 (GPIO21 RX / GPIO10 TX @ 38400): co-stream both
-                // UBX (preferred: hAcc, spoofing, jamming) and NMEA fallback into advisory geotz.
+                // Drain static 2,048 B interrupt-driven RX ring buffer (up to 512 B/tick).
                 for _ in 0..4 {
-                    if !gps_uart.read_ready() {
-                        if let Err(err) = gps_uart.check_for_rx_errors() {
-                            gnss_health.rx_err = gnss_health.rx_err.saturating_add(1);
-                            if matches!(err, RxError::FifoOverflowed) {
-                                gnss_health.rx_ovf = gnss_health.rx_ovf.saturating_add(1);
-                            }
-                            app.update_gnss_health(gnss_health);
-                        }
-                        break;
+                    let (n, ring_st) = gnss_irq::drain_into(&mut gps_uart_buf);
+                    if ring_st.hw_err != gnss_health.rx_err
+                        || ring_st.hw_ovf != gnss_health.rx_ovf
+                        || ring_st.ring_ovf != gnss_health.rx_ring_ovf
+                    {
+                        gnss_health.rx_err = ring_st.hw_err;
+                        gnss_health.rx_ovf = ring_st.hw_ovf;
+                        gnss_health.rx_ring_ovf = ring_st.ring_ovf;
+                        app.update_gnss_health(gnss_health);
                     }
-                    let n = match gps_uart.read_buffered(&mut gps_uart_buf) {
-                        Ok(n) => n,
-                        Err(err) => {
-                            gnss_health.rx_err = gnss_health.rx_err.saturating_add(1);
-                            if matches!(err, RxError::FifoOverflowed) {
-                                gnss_health.rx_ovf = gnss_health.rx_ovf.saturating_add(1);
-                            }
-                            app.update_gnss_health(gnss_health);
-                            continue;
-                        }
-                    };
                     if n == 0 {
                         break;
                     }
@@ -1260,17 +1395,26 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         if let Some(evt) = ubx.push_byte(b) {
                             match evt {
                                 UbxEvent::NavPvt(pvt) => {
-                                    ubx_wd.on_nav_pvt(gnss_boot.elapsed().as_millis());
+                                    let locked_now =
+                                        ubx_wd.on_nav_pvt(gnss_boot.elapsed().as_millis());
+                                    if let Some(locked_baud) = locked_now {
+                                        log_gnss_lock(&mut |s| app.log_line(s), locked_baud);
+                                    }
                                     gnss_health.ubx_active = true;
+                                    gnss_health.baud_rate = ubx_wd.locked_baud().unwrap_or(0);
                                     gnss_health.fix_type = pvt.fix_type;
                                     gnss_health.fix_ok = pvt.fix_ok;
                                     gnss_health.num_sv = pvt.num_sv;
                                     gnss_health.h_acc_mm = pvt.h_acc_mm;
+                                    gnss_health.alt_m = pvt.alt_m();
+                                    gnss_health.speed_cms = pvt.speed_cms();
+                                    gnss_health.heading_deg10 =
+                                        pvt.heading_deg10().unwrap_or(HEADING_UNKNOWN);
                                     app.update_gnss_health(gnss_health);
                                     if pvt.fix_ok {
                                         last_ubx_fix_at = Some(Instant::now());
                                         if !has_gps_fix
-                                            || last_gps_apply.elapsed().as_millis() >= 30_000
+                                            || last_gps_apply.elapsed().as_millis() >= 1_000
                                         {
                                             app.set_gps_location_and_utc(
                                                 pvt.lat_deg(),
@@ -1314,11 +1458,11 @@ async fn kestrel_main(hw: BoardPeripherals) {
                     }
                     if !gps_ubx_logged && ubx.valid_frames() > 0 {
                         gps_ubx_logged = true;
-                        app.log_line("[KESTREL GNSS] UBX detected on UART1 (GPIO21/10 @ 38400)");
+                        app.log_line("[KESTREL GNSS] UBX detected on UART1 (GPIO21/10)");
                     }
                     if !gps_nmea_logged && nmea.valid_sentences() > 0 {
                         gps_nmea_logged = true;
-                        app.log_line("[KESTREL GPS] NMEA detected on UART1 (GPIO21/10 @ 38400)");
+                        app.log_line("[KESTREL GPS] NMEA detected on UART1 (GPIO21/10)");
                     }
                 }
 

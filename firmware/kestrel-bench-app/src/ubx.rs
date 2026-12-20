@@ -13,11 +13,29 @@
 //!   (`layers = 0x01`), never BBR or Flash, never alters UART1 baud rate (`38400 8N1` in v1),
 //!   and never disables existing NMEA output so co-listening MCUs (e.g. Yokai) stay in sync.
 
-/// Default v1 UART1 baud rate matching NEO-M9N SPG 4.04 factory defaults (`38400 8N1`).
+/// Default factory UART1 baud rate matching NEO-M9N SPG 4.04 (`38400 8N1`).
 pub const M9N_UART1_DEFAULT_BAUD: u32 = 38_400;
 
-/// Roadmapped high-speed UART1 baud rate for the future coordinated commissioning step.
+/// High-speed car-mode UART1 baud rate applied strictly to volatile RAM (`115200 8N1`).
 pub const M9N_UART1_ROADMAP_BAUD: u32 = 115_200;
+
+/// Default car-mode navigation measurement period in ms (2 Hz = 500 ms; verified against measured UART1 load).
+pub const M9N_CAR_MEAS_RATE_MS: u16 = 500;
+
+/// Minimum supported measurement period in ms (5 Hz = 200 ms).
+pub const M9N_MIN_MEAS_RATE_MS: u16 = 200;
+
+/// Maximum supported measurement period in ms (1 Hz = 1000 ms).
+pub const M9N_MAX_MEAS_RATE_MS: u16 = 1_000;
+
+/// u-blox `CFG-NAVSPG-DYNMODEL` value for Automotive dynamics (`4`).
+pub const DYNMODEL_AUTOMOTIVE: u8 = 4;
+
+/// Sentinel value for [`GnssHealth::heading_deg10`] when heading is unavailable or stationary.
+pub const HEADING_UNKNOWN: u16 = u16::MAX;
+
+/// Minimum 2D ground speed (mm/s) required before trusting `NAV-PVT` `headMot` (`0.5 m/s` = 1.8 km/h).
+pub const HEADING_MIN_SPEED_MMS: i32 = 500;
 
 /// Maximum UBX payload accepted by [`UbxParser`] (`UBX-NAV-PVT` = 92 B, `UBX-MON-RF` <= 100 B).
 pub const MAX_UBX_PAYLOAD: usize = 128;
@@ -42,11 +60,19 @@ pub const UBX_ID_MON_RF: u8 = 0x38;
 /// `UBX-CFG-VALSET` layer bitmask: RAM layer ONLY (BBR=0x02 and Flash=0x04 strictly clear).
 pub const CFG_VALSET_LAYER_RAM_ONLY: u8 = 0x01;
 
+/// `CFG-UART1-BAUDRATE` (U4, baud rate in bps).
+pub const KEY_UART1_BAUDRATE: u32 = 0x4052_0001;
+/// `CFG-NAVSPG-DYNMODEL` (E1, `4` = Automotive).
+pub const KEY_NAVSPG_DYNMODEL: u32 = 0x2011_0021;
+/// `CFG-RATE-MEAS` (U2, nominal time between GNSS measurements in ms).
+pub const KEY_RATE_MEAS: u32 = 0x3021_0001;
+/// `CFG-RATE-NAV` (U2, ratio of measurements to navigation solutions; `1`).
+pub const KEY_RATE_NAV: u32 = 0x3021_0002;
 /// `CFG-MSGOUT-UBX_NAV_PVT_UART1` (U1, 1 = output every nav epoch).
 pub const KEY_MSGOUT_NAV_PVT_UART1: u32 = 0x2091_0007;
-/// `CFG-MSGOUT-UBX_NAV_STATUS_UART1` (U1, 1 = output every nav epoch).
+/// `CFG-MSGOUT-UBX_NAV_STATUS_UART1` (U1, divider per nav epoch).
 pub const KEY_MSGOUT_NAV_STATUS_UART1: u32 = 0x2091_001B;
-/// `CFG-MSGOUT-UBX_MON_RF_UART1` (U1, 5 = output every 5th nav epoch = 0.2 Hz at 1 Hz nav).
+/// `CFG-MSGOUT-UBX_MON_RF_UART1` (U1, divider per nav epoch).
 pub const KEY_MSGOUT_MON_RF_UART1: u32 = 0x2091_035A;
 
 /// Spoofing detection state reported by `UBX-NAV-STATUS` (`flags2` bits `4:3`).
@@ -139,15 +165,25 @@ impl JammingState {
     }
 }
 
-/// Compact 16-byte GNSS health summary carried inside `BenchApp` and `DisplayState`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Compact GNSS health & car-mode telemetry summary carried inside `BenchApp` and `DisplayState`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GnssHealth {
     /// Horizontal accuracy estimate in millimeters (`0` when unknown / NMEA-only).
     pub h_acc_mm: u32,
-    /// Cumulative UART RX framing/glitch/overflow errors observed on the GNSS port (saturating).
+    /// Active confirmed UART1 baud rate (`115_200` or `38_400`; `0` before UBX lock).
+    pub baud_rate: u32,
+    /// Cumulative UART RX hardware framing/glitch/overflow errors (saturating).
     pub rx_err: u16,
-    /// Cumulative UART RX FIFO overflows observed on the GNSS port (saturating).
+    /// Cumulative UART RX hardware FIFO overflows (saturating).
     pub rx_ovf: u16,
+    /// Cumulative software IRQ RX ring buffer overflows (saturating).
+    pub rx_ring_ovf: u16,
+    /// Altitude above mean sea level in meters (`0` when `!fix_ok`).
+    pub alt_m: i16,
+    /// 2D ground speed in cm/s (`0` when `!fix_ok`).
+    pub speed_cms: u16,
+    /// Heading of motion in tenths of a degree (`0..=3599`; [`HEADING_UNKNOWN`] when stationary or `!fix_ok`).
+    pub heading_deg10: u16,
     /// GNSS fix type (`0`=none, `1`=DR, `2`=2D, `3`=3D, `4`=GNSS+DR, `5`=time-only).
     pub fix_type: u8,
     /// `true` only when the latest `NAV-PVT` satisfied full 3D/GNSS+DR + `gnssFixOK` + `invalidLlh==0` + range gating.
@@ -164,6 +200,28 @@ pub struct GnssHealth {
     pub ubx_active: bool,
 }
 
+impl Default for GnssHealth {
+    fn default() -> Self {
+        Self {
+            h_acc_mm: 0,
+            baud_rate: 0,
+            rx_err: 0,
+            rx_ovf: 0,
+            rx_ring_ovf: 0,
+            alt_m: 0,
+            speed_cms: 0,
+            heading_deg10: HEADING_UNKNOWN,
+            fix_type: 0,
+            fix_ok: false,
+            num_sv: 0,
+            spoof_state: SpoofState::Unknown,
+            jamming_state: JammingState::Unknown,
+            jam_ind: 0,
+            ubx_active: false,
+        }
+    }
+}
+
 /// Validated `UBX-NAV-PVT` telemetry payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NavPvt {
@@ -178,8 +236,14 @@ pub struct NavPvt {
     pub lat_e7: i32,
     /// Longitude in `1e-7` degrees (`-1_800_000_000..=1_800_000_000` when `fix_ok`).
     pub lon_e7: i32,
-    /// Horizontal accuracy estimate in millimeters.
+    /// Height above mean sea level in millimeters (`hMSL`, offset 36).
+    pub h_msl_mm: i32,
+    /// Horizontal accuracy estimate in millimeters (`hAcc`, offset 40).
     pub h_acc_mm: u32,
+    /// 2D ground speed in millimeters per second (`gSpeed`, offset 60).
+    pub g_speed_mms: i32,
+    /// 2D heading of motion in `1e-5` degrees (`headMot`, offset 64).
+    pub head_mot_e5: i32,
     /// Validated advisory UTC Unix timestamp in seconds (`None` if date/time invalid).
     pub unix_secs: Option<i64>,
 }
@@ -195,6 +259,50 @@ impl NavPvt {
     #[must_use]
     pub fn lon_deg(&self) -> f64 {
         f64::from(self.lon_e7) / 10_000_000.0
+    }
+
+    /// Altitude above mean sea level in whole meters (`0` when `!fix_ok`, clamped to `[-1000, 30000]`).
+    #[must_use]
+    pub const fn alt_m(&self) -> i16 {
+        if !self.fix_ok {
+            return 0;
+        }
+        let m = self.h_msl_mm / 1_000;
+        if m < -1_000 {
+            -1_000
+        } else if m > 30_000 {
+            30_000
+        } else {
+            m as i16
+        }
+    }
+
+    /// 2D ground speed in centimeters per second (`0` when `!fix_ok` or negative).
+    #[must_use]
+    pub const fn speed_cms(&self) -> u16 {
+        if !self.fix_ok || self.g_speed_mms <= 0 {
+            return 0;
+        }
+        let cms = self.g_speed_mms / 10;
+        if cms > u16::MAX as i32 {
+            u16::MAX
+        } else {
+            cms as u16
+        }
+    }
+
+    /// Heading of motion in tenths of a degree (`0..=3599`), gated on `fix_ok`,
+    /// `g_speed_mms >= HEADING_MIN_SPEED_MMS`, and `0 <= head_mot_e5 <= 36_000_000`.
+    #[must_use]
+    pub const fn heading_deg10(&self) -> Option<u16> {
+        if !self.fix_ok
+            || self.g_speed_mms < HEADING_MIN_SPEED_MMS
+            || self.head_mot_e5 < 0
+            || self.head_mot_e5 > 36_000_000
+        {
+            return None;
+        }
+        Some(((self.head_mot_e5 / 10_000) % 3_600) as u16)
     }
 }
 
@@ -305,6 +413,120 @@ pub fn build_ram_valset_uart1_telemetry() -> [u8; 27] {
     frame
 }
 
+/// Build the 20-byte RAM-layer-only `UBX-CFG-VALSET` frame setting `CFG-UART1-BAUDRATE`
+/// strictly in volatile RAM (`layers = 0x01`, BBR/Flash strictly untouched).
+#[must_use]
+pub fn build_ram_valset_uart1_baud(baud: u32) -> [u8; 20] {
+    let k_baud = KEY_UART1_BAUDRATE.to_le_bytes();
+    let v_baud = baud.to_le_bytes();
+    let mut frame = [
+        UBX_SYNC1,
+        UBX_SYNC2,
+        UBX_CLASS_CFG,
+        UBX_ID_CFG_VALSET,
+        12,
+        0,
+        0x00, // version = 0
+        CFG_VALSET_LAYER_RAM_ONLY,
+        0x00,
+        0x00,
+        k_baud[0],
+        k_baud[1],
+        k_baud[2],
+        k_baud[3],
+        v_baud[0],
+        v_baud[1],
+        v_baud[2],
+        v_baud[3],
+        0x00,
+        0x00,
+    ];
+    if let Some(body) = frame.get(2..18) {
+        let (ck_a, ck_b) = ubx_checksum(body);
+        frame[18] = ck_a;
+        frame[19] = ck_b;
+    }
+    frame
+}
+
+/// Build the 44-byte RAM-layer-only `UBX-CFG-VALSET` frame configuring car-mode GNSS strictly
+/// in volatile RAM (`layers = 0x01`, BBR/Flash strictly untouched):
+/// - `CFG-NAVSPG-DYNMODEL = 4` (Automotive)
+/// - `CFG-RATE-MEAS = meas_rate_ms.clamp(200, 1000)` (1..=5 Hz)
+/// - `CFG-RATE-NAV = 1`
+/// - `CFG-MSGOUT-UBX_NAV_PVT_UART1 = 1` (every nav epoch)
+/// - `CFG-MSGOUT-UBX_NAV_STATUS_UART1 = hz` (~1 Hz)
+/// - `CFG-MSGOUT-UBX_MON_RF_UART1 = hz * 5` (~0.2 Hz, every 5 s)
+#[must_use]
+pub fn build_ram_valset_car_mode(meas_rate_ms: u16) -> [u8; 44] {
+    let clamped_ms = meas_rate_ms.clamp(M9N_MIN_MEAS_RATE_MS, M9N_MAX_MEAS_RATE_MS);
+    let hz = ((1_000u16 / clamped_ms).clamp(1, 5)) as u8;
+    let status_div = hz;
+    let mon_rf_div = hz.saturating_mul(5);
+
+    let k_dyn = KEY_NAVSPG_DYNMODEL.to_le_bytes();
+    let k_meas = KEY_RATE_MEAS.to_le_bytes();
+    let v_meas = clamped_ms.to_le_bytes();
+    let k_nav = KEY_RATE_NAV.to_le_bytes();
+    let k_pvt = KEY_MSGOUT_NAV_PVT_UART1.to_le_bytes();
+    let k_sts = KEY_MSGOUT_NAV_STATUS_UART1.to_le_bytes();
+    let k_rf = KEY_MSGOUT_MON_RF_UART1.to_le_bytes();
+
+    // Payload = 4 + 5 + 6 + 6 + 5 + 5 + 5 = 36 bytes; total frame = 44 bytes.
+    let mut frame = [
+        UBX_SYNC1,
+        UBX_SYNC2,
+        UBX_CLASS_CFG,
+        UBX_ID_CFG_VALSET,
+        36,
+        0,
+        0x00, // version = 0
+        CFG_VALSET_LAYER_RAM_ONLY,
+        0x00,
+        0x00,
+        k_dyn[0],
+        k_dyn[1],
+        k_dyn[2],
+        k_dyn[3],
+        DYNMODEL_AUTOMOTIVE,
+        k_meas[0],
+        k_meas[1],
+        k_meas[2],
+        k_meas[3],
+        v_meas[0],
+        v_meas[1],
+        k_nav[0],
+        k_nav[1],
+        k_nav[2],
+        k_nav[3],
+        1,
+        0,
+        k_pvt[0],
+        k_pvt[1],
+        k_pvt[2],
+        k_pvt[3],
+        1,
+        k_sts[0],
+        k_sts[1],
+        k_sts[2],
+        k_sts[3],
+        status_div,
+        k_rf[0],
+        k_rf[1],
+        k_rf[2],
+        k_rf[3],
+        mon_rf_div,
+        0x00,
+        0x00,
+    ];
+    if let Some(body) = frame.get(2..42) {
+        let (ck_a, ck_b) = ubx_checksum(body);
+        frame[42] = ck_a;
+        frame[43] = ck_b;
+    }
+    frame
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ParseState {
     WaitSync1,
@@ -372,6 +594,13 @@ impl UbxParser {
     #[must_use]
     pub const fn bad_checksums(&self) -> u32 {
         self.bad_checksums
+    }
+
+    /// Reset frame parser state (e.g. on UART baud rate switch) while preserving error counters.
+    pub fn reset(&mut self) {
+        self.state = ParseState::WaitSync1;
+        self.payload_len = 0;
+        self.payload_pos = 0;
     }
 
     /// Total frames aborted immediately because declared length exceeded [`MAX_UBX_PAYLOAD`].
@@ -588,7 +817,10 @@ fn decode_nav_pvt(p: &[u8]) -> Option<NavPvt> {
     let num_sv = *p.get(23)?;
     let lon_e7 = read_i32_le(p, 24)?;
     let lat_e7 = read_i32_le(p, 28)?;
+    let h_msl_mm = read_i32_le(p, 36)?;
     let h_acc_mm = read_u32_le(p, 40)?;
+    let g_speed_mms = read_i32_le(p, 60)?;
+    let head_mot_e5 = read_i32_le(p, 64)?;
     let flags3 = read_u16_le(p, 78)?;
 
     // Require validDate (0x01), validTime (0x02), AND fullyResolved (0x04) before trusting UTC.
@@ -612,7 +844,10 @@ fn decode_nav_pvt(p: &[u8]) -> Option<NavPvt> {
         num_sv,
         lat_e7,
         lon_e7,
+        h_msl_mm,
         h_acc_mm,
+        g_speed_mms,
+        head_mot_e5,
         unix_secs,
     })
 }
@@ -765,6 +1000,408 @@ impl UbxConfigWatchdog {
             WatchdogAction::SendConfigAndLogAbsent
         } else {
             WatchdogAction::SendConfig
+        }
+    }
+}
+
+/// Snapshot of [`UbxRxRing`] counters and occupancy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RxRingStats {
+    /// Bytes currently buffered in the ring.
+    pub len: usize,
+    /// Cumulative UART hardware errors (framing/parity/glitch/FIFO overflow), saturating.
+    pub hw_err: u16,
+    /// Cumulative UART hardware FIFO overflows, saturating.
+    pub hw_ovf: u16,
+    /// Cumulative bytes dropped because the software IRQ ring was full, saturating.
+    pub ring_ovf: u16,
+    /// Total bytes accepted into the ring (monotonic).
+    pub total_bytes: u64,
+}
+
+/// Zero-heap, `#![forbid(unsafe_code)]` byte ring buffer for interrupt-driven UART1 GNSS RX.
+///
+/// Sized statically (`UbxRxRing<2048>` on ESP32-S3) to hold more than a full 4-constellation
+/// outdoor NMEA+UBX epoch burst without dropping bytes during OLED I2C / LoRa SPI / flash stalls.
+pub struct UbxRxRing<const N: usize> {
+    buf: [u8; N],
+    head: usize,
+    tail: usize,
+    len: usize,
+    hw_err: u16,
+    hw_ovf: u16,
+    ring_ovf: u16,
+    total_bytes: u64,
+}
+
+impl<const N: usize> Default for UbxRxRing<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> UbxRxRing<N> {
+    /// Construct an empty ring buffer.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            head: 0,
+            tail: 0,
+            len: 0,
+            hw_err: 0,
+            hw_ovf: 0,
+            ring_ovf: 0,
+            total_bytes: 0,
+        }
+    }
+
+    /// Push bytes from the UART ISR. Returns number of bytes stored; any excess bytes
+    /// are dropped and counted in `ring_ovf` (saturating).
+    pub fn push_slice(&mut self, data: &[u8]) -> usize {
+        if N == 0 {
+            self.ring_ovf = self
+                .ring_ovf
+                .saturating_add(u16::try_from(data.len()).unwrap_or(u16::MAX));
+            return 0;
+        }
+        let mut pushed = 0usize;
+        for &b in data {
+            if self.len >= N {
+                self.ring_ovf = self.ring_ovf.saturating_add(1);
+                continue;
+            }
+            if let Some(slot) = self.buf.get_mut(self.head) {
+                *slot = b;
+                self.head += 1;
+                if self.head >= N {
+                    self.head = 0;
+                }
+                self.len += 1;
+                self.total_bytes = self.total_bytes.saturating_add(1);
+                pushed += 1;
+            }
+        }
+        pushed
+    }
+
+    /// Pop up to `out.len()` buffered bytes in FIFO order. Returns bytes copied.
+    pub fn pop_slice(&mut self, out: &mut [u8]) -> usize {
+        if N == 0 || self.len == 0 || out.is_empty() {
+            return 0;
+        }
+        let mut popped = 0usize;
+        for dst in out.iter_mut() {
+            if self.len == 0 {
+                break;
+            }
+            if let Some(&b) = self.buf.get(self.tail) {
+                *dst = b;
+                self.tail += 1;
+                if self.tail >= N {
+                    self.tail = 0;
+                }
+                self.len -= 1;
+                popped += 1;
+            } else {
+                break;
+            }
+        }
+        popped
+    }
+
+    /// Record a hardware UART RX error (`is_fifo_ovf == true` also increments `hw_ovf`).
+    pub fn record_hw_error(&mut self, is_fifo_ovf: bool) {
+        self.hw_err = self.hw_err.saturating_add(1);
+        if is_fifo_ovf {
+            self.hw_ovf = self.hw_ovf.saturating_add(1);
+        }
+    }
+
+    /// Discard buffered bytes (e.g. on baud rate switch) while preserving cumulative error counters.
+    pub fn clear_data(&mut self) {
+        self.head = 0;
+        self.tail = 0;
+        self.len = 0;
+    }
+
+    /// Return current occupancy and cumulative counters.
+    #[must_use]
+    pub const fn stats(&self) -> RxRingStats {
+        RxRingStats {
+            len: self.len,
+            hw_err: self.hw_err,
+            hw_ovf: self.hw_ovf,
+            ring_ovf: self.ring_ovf,
+            total_bytes: self.total_bytes,
+        }
+    }
+}
+
+/// RAM-only `CFG-VALSET` command requested by [`UbxAutobaudWatchdog`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutobaudCmd {
+    /// Switch NEO-M9N `UART1` to `115_200` baud in volatile RAM only (sent at `38_400`).
+    SwitchToHighBaud,
+    /// Revert NEO-M9N `UART1` back to `38_400` baud in volatile RAM only (sent at `115_200`)
+    /// so an unconfirmed high-baud link never leaves the receiver stranded at `115_200`.
+    RevertToDefaultBaud,
+    /// Enable car-mode (`DYNMODEL=4`, measured nav rate, `NAV-PVT`/`NAV-STATUS`/`MON-RF`) in RAM only.
+    CarModeTelemetry,
+    /// Fallback 38,400 safe 1 Hz car-mode (`DYNMODEL=4`, 1 Hz `NAV-PVT`/`NAV-STATUS`, 0.2 Hz `MON-RF`) in RAM only.
+    FallbackDefaultTelemetry,
+}
+
+/// Hardware action requested by [`UbxAutobaudWatchdog::poll`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutobaudAction {
+    /// No UART reconfiguration or transmission required on this tick.
+    None,
+    /// Reconfigure local UART1 to `baud`, discard stale RX ring bytes, reset UBX parser,
+    /// and transmit `cmd` (if `Some`).
+    SetBaudAndSend {
+        /// Target local UART1 baud rate (`115_200` or `38_400`).
+        baud: u32,
+        /// Optional RAM-only `CFG-VALSET` command to transmit after switching local baud.
+        cmd: Option<AutobaudCmd>,
+    },
+    /// Emit one-shot absent warning log when entering exponential backoff.
+    LogAbsent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutobaudState {
+    Init,
+    ProbeHigh { deadline_ms: u64 },
+    WaitBaudTx { deadline_ms: u64 },
+    ConfirmHigh { deadline_ms: u64 },
+    WaitRevertTx { deadline_ms: u64 },
+    FallbackDefault { deadline_ms: u64 },
+    Locked { baud: u32, last_nav_pvt_ms: u64 },
+    Backoff { next_attempt_ms: u64 },
+}
+
+/// Deterministic RAM-only autobaud (`115200 -> 38400 -> 115200` confirmed via fresh `NAV-PVT`)
+/// with clean `38400` fallback, brownout recovery, and exponential backoff (`5 s -> 300 s`).
+///
+/// Tolerates a lost `UBX-ACK-ACK` on `CFG-UART1-BAUDRATE`: high-baud operation is confirmed
+/// strictly by receiving a fresh checksum-valid `UBX-NAV-PVT` AFTER switching local UART1 to
+/// `115_200`. If unconfirmed, falls back cleanly to `38_400`.
+#[derive(Clone, Copy, Debug)]
+pub struct UbxAutobaudWatchdog {
+    state: AutobaudState,
+    retry_count: u8,
+    absent_logged: bool,
+}
+
+impl Default for UbxAutobaudWatchdog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UbxAutobaudWatchdog {
+    /// Window to detect an M9N already running at `115_200` (e.g. after ESP32-S3 soft-reboot).
+    pub const PROBE_HIGH_TIMEOUT_MS: u64 = 2_000;
+    /// Delay after writing the 20-byte `CFG-UART1-BAUDRATE=115200` frame at `38_400` (5.2 ms wire time).
+    pub const BAUD_SETTLE_MS: u64 = 30;
+    /// Window to confirm a fresh checksum-valid `NAV-PVT` at `115_200` after switching baud.
+    pub const CONFIRM_HIGH_TIMEOUT_MS: u64 = 2_500;
+    /// Window to confirm a fresh checksum-valid `NAV-PVT` at fallback `38_400`.
+    pub const FALLBACK_CONFIRM_MS: u64 = 2_500;
+    /// Silence window while locked before assuming M9N power-cycle/brownout (10 s).
+    pub const HEARTBEAT_TIMEOUT_MS: u64 = 10_000;
+    /// Initial retry backoff after an unanswered probe cycle (5 s).
+    pub const INITIAL_BACKOFF_MS: u64 = 5_000;
+    /// Maximum retry backoff cap (5 min).
+    pub const MAX_BACKOFF_MS: u64 = 300_000;
+
+    /// Construct a fresh autobaud controller.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            state: AutobaudState::Init,
+            retry_count: 0,
+            absent_logged: false,
+        }
+    }
+
+    /// Currently confirmed baud rate (`Some(115_200)` or `Some(38_400)`) if locked, else `None`.
+    #[must_use]
+    pub const fn locked_baud(&self) -> Option<u32> {
+        match self.state {
+            AutobaudState::Locked { baud, .. } => Some(baud),
+            _ => None,
+        }
+    }
+
+    /// Current exponential backoff delay (ms) for `retry_count`.
+    #[must_use]
+    pub const fn current_backoff_ms(&self) -> u64 {
+        if self.retry_count == 0 {
+            return 0;
+        }
+        let shift = self.retry_count.saturating_sub(1);
+        if shift >= 6 {
+            Self::MAX_BACKOFF_MS
+        } else {
+            let d = Self::INITIAL_BACKOFF_MS << shift;
+            if d > Self::MAX_BACKOFF_MS {
+                Self::MAX_BACKOFF_MS
+            } else {
+                d
+            }
+        }
+    }
+
+    /// Record receipt of a fresh checksum-valid `UBX-NAV-PVT` frame at monotonic `now_ms`.
+    /// Returns `Some(baud)` on a new lock transition (useful for one-shot lock logging).
+    pub fn on_nav_pvt(&mut self, now_ms: u64) -> Option<u32> {
+        match self.state {
+            AutobaudState::ProbeHigh { .. } | AutobaudState::ConfirmHigh { .. } => {
+                self.state = AutobaudState::Locked {
+                    baud: M9N_UART1_ROADMAP_BAUD,
+                    last_nav_pvt_ms: now_ms,
+                };
+                self.retry_count = 0;
+                self.absent_logged = false;
+                Some(M9N_UART1_ROADMAP_BAUD)
+            }
+            AutobaudState::FallbackDefault { .. } => {
+                self.state = AutobaudState::Locked {
+                    baud: M9N_UART1_DEFAULT_BAUD,
+                    last_nav_pvt_ms: now_ms,
+                };
+                self.retry_count = 0;
+                self.absent_logged = false;
+                Some(M9N_UART1_DEFAULT_BAUD)
+            }
+            AutobaudState::Locked { baud, .. } => {
+                self.state = AutobaudState::Locked {
+                    baud,
+                    last_nav_pvt_ms: now_ms,
+                };
+                None
+            }
+            AutobaudState::Backoff { .. } => {
+                // M9N came back while parked at 38400: trigger immediate upgrade probe on next poll.
+                self.state = AutobaudState::Init;
+                self.retry_count = 0;
+                self.absent_logged = false;
+                None
+            }
+            AutobaudState::Init
+            | AutobaudState::WaitBaudTx { .. }
+            | AutobaudState::WaitRevertTx { .. } => None,
+        }
+    }
+
+    /// Poll the autobaud state machine at monotonic `now_ms`.
+    #[must_use]
+    pub fn poll(&mut self, now_ms: u64) -> AutobaudAction {
+        match self.state {
+            AutobaudState::Init => {
+                self.state = AutobaudState::ProbeHigh {
+                    deadline_ms: now_ms.saturating_add(Self::PROBE_HIGH_TIMEOUT_MS),
+                };
+                AutobaudAction::SetBaudAndSend {
+                    baud: M9N_UART1_ROADMAP_BAUD,
+                    cmd: Some(AutobaudCmd::CarModeTelemetry),
+                }
+            }
+            AutobaudState::ProbeHigh { deadline_ms } => {
+                if now_ms < deadline_ms {
+                    return AutobaudAction::None;
+                }
+                self.state = AutobaudState::WaitBaudTx {
+                    deadline_ms: now_ms.saturating_add(Self::BAUD_SETTLE_MS),
+                };
+                AutobaudAction::SetBaudAndSend {
+                    baud: M9N_UART1_DEFAULT_BAUD,
+                    cmd: Some(AutobaudCmd::SwitchToHighBaud),
+                }
+            }
+            AutobaudState::WaitBaudTx { deadline_ms } => {
+                if now_ms < deadline_ms {
+                    return AutobaudAction::None;
+                }
+                self.state = AutobaudState::ConfirmHigh {
+                    deadline_ms: now_ms.saturating_add(Self::CONFIRM_HIGH_TIMEOUT_MS),
+                };
+                AutobaudAction::SetBaudAndSend {
+                    baud: M9N_UART1_ROADMAP_BAUD,
+                    cmd: Some(AutobaudCmd::CarModeTelemetry),
+                }
+            }
+            AutobaudState::ConfirmHigh { deadline_ms } => {
+                if now_ms < deadline_ms {
+                    return AutobaudAction::None;
+                }
+                // High-baud confirmation failed (no fresh NAV-PVT): actively command the M9N back
+                // to 38,400 at 115,200 first so it is never left stranded at an unusable baud rate.
+                self.state = AutobaudState::WaitRevertTx {
+                    deadline_ms: now_ms.saturating_add(Self::BAUD_SETTLE_MS),
+                };
+                AutobaudAction::SetBaudAndSend {
+                    baud: M9N_UART1_ROADMAP_BAUD,
+                    cmd: Some(AutobaudCmd::RevertToDefaultBaud),
+                }
+            }
+            AutobaudState::WaitRevertTx { deadline_ms } => {
+                if now_ms < deadline_ms {
+                    return AutobaudAction::None;
+                }
+                self.state = AutobaudState::FallbackDefault {
+                    deadline_ms: now_ms.saturating_add(Self::FALLBACK_CONFIRM_MS),
+                };
+                AutobaudAction::SetBaudAndSend {
+                    baud: M9N_UART1_DEFAULT_BAUD,
+                    cmd: Some(AutobaudCmd::FallbackDefaultTelemetry),
+                }
+            }
+            AutobaudState::FallbackDefault { deadline_ms } => {
+                if now_ms < deadline_ms {
+                    return AutobaudAction::None;
+                }
+                self.retry_count = self.retry_count.saturating_add(1);
+                let delay = self.current_backoff_ms();
+                self.state = AutobaudState::Backoff {
+                    next_attempt_ms: now_ms.saturating_add(delay),
+                };
+                if !self.absent_logged {
+                    self.absent_logged = true;
+                    AutobaudAction::LogAbsent
+                } else {
+                    AutobaudAction::None
+                }
+            }
+            AutobaudState::Backoff { next_attempt_ms } => {
+                if now_ms < next_attempt_ms {
+                    return AutobaudAction::None;
+                }
+                self.state = AutobaudState::ProbeHigh {
+                    deadline_ms: now_ms.saturating_add(Self::PROBE_HIGH_TIMEOUT_MS),
+                };
+                AutobaudAction::SetBaudAndSend {
+                    baud: M9N_UART1_ROADMAP_BAUD,
+                    cmd: Some(AutobaudCmd::CarModeTelemetry),
+                }
+            }
+            AutobaudState::Locked {
+                last_nav_pvt_ms, ..
+            } => {
+                if now_ms.saturating_sub(last_nav_pvt_ms) < Self::HEARTBEAT_TIMEOUT_MS {
+                    return AutobaudAction::None;
+                }
+                // M9N went silent (brownout / power cycle): re-enter probe & re-apply RAM config.
+                self.state = AutobaudState::ProbeHigh {
+                    deadline_ms: now_ms.saturating_add(Self::PROBE_HIGH_TIMEOUT_MS),
+                };
+                AutobaudAction::SetBaudAndSend {
+                    baud: M9N_UART1_ROADMAP_BAUD,
+                    cmd: Some(AutobaudCmd::CarModeTelemetry),
+                }
+            }
         }
     }
 }
@@ -1258,6 +1895,316 @@ mod tests {
                 cls: UBX_CLASS_CFG,
                 id: UBX_ID_CFG_VALSET
             })
+        );
+    }
+
+    #[test]
+    fn ram_valset_baud_and_car_mode_builders_are_strictly_ram_only() {
+        let fb = build_ram_valset_uart1_baud(M9N_UART1_ROADMAP_BAUD);
+        assert_eq!(fb.len(), 20);
+        assert_eq!(fb[0], UBX_SYNC1);
+        assert_eq!(fb[1], UBX_SYNC2);
+        assert_eq!(fb[2], UBX_CLASS_CFG);
+        assert_eq!(fb[3], UBX_ID_CFG_VALSET);
+        assert_eq!(u16::from_le_bytes([fb[4], fb[5]]), 12);
+        assert_eq!(fb[6], 0x00);
+        assert_eq!(fb[7], CFG_VALSET_LAYER_RAM_ONLY);
+        assert_eq!(fb[7] & 0x06, 0x00, "BBR and Flash layer bits must be clear");
+        assert_eq!(
+            u32::from_le_bytes([fb[10], fb[11], fb[12], fb[13]]),
+            KEY_UART1_BAUDRATE
+        );
+        assert_eq!(
+            u32::from_le_bytes([fb[14], fb[15], fb[16], fb[17]]),
+            115_200
+        );
+        let (cka, ckb) = ubx_checksum(&fb[2..18]);
+        assert_eq!((fb[18], fb[19]), (cka, ckb));
+
+        // Car-mode VALSET across 1 Hz, 2 Hz, 5 Hz + out-of-bounds clamping.
+        for (req_ms, exp_ms, exp_sts, exp_rf) in [
+            (100u16, 200u16, 5u8, 25u8), // clamped to 200 ms (5 Hz)
+            (200, 200, 5, 25),
+            (250, 250, 4, 20),
+            (500, 500, 2, 10),
+            (1_000, 1_000, 1, 5),
+            (5_000, 1_000, 1, 5), // clamped to 1000 ms (1 Hz)
+        ] {
+            let fc = build_ram_valset_car_mode(req_ms);
+            assert_eq!(fc.len(), 44);
+            assert_eq!(u16::from_le_bytes([fc[4], fc[5]]), 36);
+            assert_eq!(fc[7], 0x01, "RAM-only layer bit must equal literal 0x01");
+            assert_eq!(fc[7], CFG_VALSET_LAYER_RAM_ONLY);
+            assert_eq!(fc[7] & 0x06, 0x00, "BBR and Flash layer bits must be clear");
+            assert_eq!(
+                u32::from_le_bytes([fc[10], fc[11], fc[12], fc[13]]),
+                KEY_NAVSPG_DYNMODEL
+            );
+            assert_eq!(DYNMODEL_AUTOMOTIVE, 4, "u-blox Automotive dynModel is 4");
+            assert_eq!(fc[14], 4, "CFG-NAVSPG-DYNMODEL wire byte must be literal 4");
+            assert_eq!(
+                u32::from_le_bytes([fc[15], fc[16], fc[17], fc[18]]),
+                KEY_RATE_MEAS
+            );
+            assert_eq!(u16::from_le_bytes([fc[19], fc[20]]), exp_ms);
+            assert_eq!(
+                u32::from_le_bytes([fc[21], fc[22], fc[23], fc[24]]),
+                KEY_RATE_NAV
+            );
+            assert_eq!(u16::from_le_bytes([fc[25], fc[26]]), 1);
+            assert_eq!(fc[31], 1); // NAV-PVT every epoch
+            assert_eq!(fc[36], exp_sts);
+            assert_eq!(fc[41], exp_rf);
+            let (ca, cb) = ubx_checksum(&fc[2..42]);
+            assert_eq!((fc[42], fc[43]), (ca, cb));
+        }
+    }
+
+    #[test]
+    fn nav_pvt_car_telemetry_offsets_clamping_and_gating() {
+        assert_eq!(GnssHealth::default().heading_deg10, HEADING_UNKNOWN);
+
+        let mut p = sample_nav_pvt_payload();
+        p[36..40].copy_from_slice(&42_700i32.to_le_bytes()); // hMSL = 42.7 m -> 42 m
+        p[60..64].copy_from_slice(&13_450i32.to_le_bytes()); // gSpeed = 13.45 m/s -> 1345 cm/s
+        p[64..68].copy_from_slice(&27_450_000i32.to_le_bytes()); // headMot = 274.5 deg -> 2745
+        let pvt = decode_nav_pvt(&p).unwrap();
+        assert!(pvt.fix_ok);
+        assert_eq!(pvt.h_msl_mm, 42_700);
+        assert_eq!(pvt.g_speed_mms, 13_450);
+        assert_eq!(pvt.head_mot_e5, 27_450_000);
+        assert_eq!(pvt.alt_m(), 42);
+        assert_eq!(pvt.speed_cms(), 1345);
+        assert_eq!(pvt.heading_deg10(), Some(2745));
+
+        // Stationary speed (< 500 mm/s) masks heading to None; exact 500 mm/s unlocks heading.
+        p[60..64].copy_from_slice(&499i32.to_le_bytes());
+        assert_eq!(decode_nav_pvt(&p).unwrap().heading_deg10(), None);
+        p[60..64].copy_from_slice(&500i32.to_le_bytes());
+        assert_eq!(decode_nav_pvt(&p).unwrap().heading_deg10(), Some(2745));
+
+        // 360.00000 deg wraps to 0; negative or > 360 deg rejected.
+        p[64..68].copy_from_slice(&36_000_000i32.to_le_bytes());
+        assert_eq!(decode_nav_pvt(&p).unwrap().heading_deg10(), Some(0));
+        p[64..68].copy_from_slice(&(-1i32).to_le_bytes());
+        assert_eq!(decode_nav_pvt(&p).unwrap().heading_deg10(), None);
+        p[64..68].copy_from_slice(&36_000_001i32.to_le_bytes());
+        assert_eq!(decode_nav_pvt(&p).unwrap().heading_deg10(), None);
+
+        // Altitude clamping (tight 1 m outside boundaries + extreme values) and negative speed clamping.
+        p[36..40].copy_from_slice(&(-1_000_000i32).to_le_bytes());
+        assert_eq!(decode_nav_pvt(&p).unwrap().alt_m(), -1_000);
+        p[36..40].copy_from_slice(&(-1_001_000i32).to_le_bytes());
+        assert_eq!(decode_nav_pvt(&p).unwrap().alt_m(), -1_000);
+        p[36..40].copy_from_slice(&(-5_000_000i32).to_le_bytes());
+        assert_eq!(decode_nav_pvt(&p).unwrap().alt_m(), -1_000);
+        p[36..40].copy_from_slice(&30_000_000i32.to_le_bytes());
+        assert_eq!(decode_nav_pvt(&p).unwrap().alt_m(), 30_000);
+        p[36..40].copy_from_slice(&30_001_000i32.to_le_bytes());
+        assert_eq!(decode_nav_pvt(&p).unwrap().alt_m(), 30_000);
+        p[36..40].copy_from_slice(&50_000_000i32.to_le_bytes());
+        assert_eq!(decode_nav_pvt(&p).unwrap().alt_m(), 30_000);
+        p[60..64].copy_from_slice(&(-100i32).to_le_bytes());
+        assert_eq!(decode_nav_pvt(&p).unwrap().speed_cms(), 0);
+
+        // Unaccepted fix masks alt/speed/heading to 0/0/None.
+        p[20] = 2; // 2D only -> fix_ok = false
+        p[36..40].copy_from_slice(&42_700i32.to_le_bytes());
+        p[60..64].copy_from_slice(&13_450i32.to_le_bytes());
+        p[64..68].copy_from_slice(&9_000_000i32.to_le_bytes());
+        let bad = decode_nav_pvt(&p).unwrap();
+        assert!(!bad.fix_ok);
+        assert_eq!(bad.alt_m(), 0);
+        assert_eq!(bad.speed_cms(), 0);
+        assert_eq!(bad.heading_deg10(), None);
+    }
+
+    #[test]
+    fn rx_ring_fifo_wraparound_overflow_and_error_persistence() {
+        let mut r: UbxRxRing<8> = UbxRxRing::new();
+        assert_eq!(r.push_slice(&[1, 2, 3, 4, 5]), 5);
+        assert_eq!(r.stats().len, 5);
+        assert_eq!(r.stats().ring_ovf, 0);
+
+        let mut out = [0u8; 3];
+        assert_eq!(r.pop_slice(&mut out), 3);
+        assert_eq!(out, [1, 2, 3]);
+        assert_eq!(r.stats().len, 2);
+
+        // Wrap around the 8-byte ring and overflow by 2 bytes.
+        assert_eq!(r.push_slice(&[6, 7, 8, 9, 10, 11, 12, 13]), 6);
+        assert_eq!(r.stats().len, 8);
+        assert_eq!(r.stats().ring_ovf, 2);
+        assert_eq!(r.stats().total_bytes, 11);
+
+        let mut all = [0u8; 10];
+        assert_eq!(r.pop_slice(&mut all), 8);
+        assert_eq!(&all[..8], &[4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(r.stats().len, 0);
+
+        // Hardware error accounting & clear_data preserves cumulative counters.
+        r.record_hw_error(false);
+        r.record_hw_error(true);
+        assert_eq!(r.push_slice(&[0xAA, 0xBB]), 2);
+        r.clear_data();
+        let st = r.stats();
+        assert_eq!(st.len, 0);
+        assert_eq!(st.hw_err, 2);
+        assert_eq!(st.hw_ovf, 1);
+        assert_eq!(st.ring_ovf, 2);
+        assert_eq!(st.total_bytes, 13);
+    }
+
+    #[test]
+    fn autobaud_watchdog_covers_warm_cold_fallback_brownout_and_backoff() {
+        // 1. Warm reboot: M9N already at 115200 -> locks immediately during ProbeHigh.
+        let mut warm = UbxAutobaudWatchdog::new();
+        assert_eq!(warm.locked_baud(), None);
+        assert_eq!(
+            warm.poll(0),
+            AutobaudAction::SetBaudAndSend {
+                baud: M9N_UART1_ROADMAP_BAUD,
+                cmd: Some(AutobaudCmd::CarModeTelemetry),
+            }
+        );
+        assert_eq!(warm.poll(500), AutobaudAction::None);
+        assert_eq!(warm.on_nav_pvt(600), Some(M9N_UART1_ROADMAP_BAUD));
+        assert_eq!(warm.locked_baud(), Some(M9N_UART1_ROADMAP_BAUD));
+        assert_eq!(warm.on_nav_pvt(1_100), None); // steady state returns None
+
+        // 2. Cold start (M9N at 38400, lost ACK on baud switch) -> confirmed strictly by fresh NAV-PVT at 115200.
+        let mut cold = UbxAutobaudWatchdog::new();
+        assert_eq!(
+            cold.poll(100),
+            AutobaudAction::SetBaudAndSend {
+                baud: 115_200,
+                cmd: Some(AutobaudCmd::CarModeTelemetry),
+            }
+        );
+        assert_eq!(cold.poll(2_099), AutobaudAction::None);
+        assert_eq!(
+            cold.poll(2_100),
+            AutobaudAction::SetBaudAndSend {
+                baud: 38_400,
+                cmd: Some(AutobaudCmd::SwitchToHighBaud),
+            }
+        );
+        // Stale NAV-PVT during 30 ms baud TX settle MUST NOT lock prematurely.
+        assert_eq!(cold.on_nav_pvt(2_110), None);
+        assert_eq!(cold.locked_baud(), None);
+        assert_eq!(cold.poll(2_129), AutobaudAction::None);
+        assert_eq!(
+            cold.poll(2_130),
+            AutobaudAction::SetBaudAndSend {
+                baud: 115_200,
+                cmd: Some(AutobaudCmd::CarModeTelemetry),
+            }
+        );
+        assert_eq!(cold.on_nav_pvt(2_600), Some(115_200));
+        assert_eq!(cold.locked_baud(), Some(115_200));
+
+        // 3. Mid-run M9N brownout (10 s silence) -> re-enters ProbeHigh and recovers.
+        assert_eq!(cold.poll(12_599), AutobaudAction::None);
+        assert_eq!(
+            cold.poll(12_600),
+            AutobaudAction::SetBaudAndSend {
+                baud: 115_200,
+                cmd: Some(AutobaudCmd::CarModeTelemetry),
+            }
+        );
+        assert_eq!(cold.locked_baud(), None);
+
+        // 4. Clean 38400 fallback when ConfirmHigh sees no NAV-PVT at 115200:
+        //    actively reverts M9N to 38400 at 115200 first, settles 30 ms, then confirms at 38400.
+        let mut fb = UbxAutobaudWatchdog::new();
+        let _ = fb.poll(0); // ProbeHigh (0..2000)
+        let _ = fb.poll(2_000); // WaitBaudTx (2000..2030)
+        let _ = fb.poll(2_030); // ConfirmHigh (2030..4530)
+        assert_eq!(fb.poll(4_529), AutobaudAction::None);
+        assert_eq!(
+            fb.poll(4_530),
+            AutobaudAction::SetBaudAndSend {
+                baud: 115_200,
+                cmd: Some(AutobaudCmd::RevertToDefaultBaud),
+            }
+        );
+        assert_eq!(fb.on_nav_pvt(4_540), None); // ignored during WaitRevertTx
+        assert_eq!(fb.poll(4_559), AutobaudAction::None);
+        assert_eq!(
+            fb.poll(4_560),
+            AutobaudAction::SetBaudAndSend {
+                baud: 38_400,
+                cmd: Some(AutobaudCmd::FallbackDefaultTelemetry),
+            }
+        );
+        assert_eq!(fb.on_nav_pvt(5_100), Some(38_400));
+        assert_eq!(fb.locked_baud(), Some(38_400));
+
+        // 5. Unplugged/silent M9N -> logs absent once, exponential backoff 5s->10s->...->300s cap.
+        let mut absent = UbxAutobaudWatchdog::new();
+        let mut t = 0u64;
+        let expected_backoffs = [
+            5_000u64, 10_000, 20_000, 40_000, 80_000, 160_000, 300_000, 300_000,
+        ];
+        for (cycle, &exp_bo) in expected_backoffs.iter().enumerate() {
+            assert_eq!(
+                absent.poll(t),
+                AutobaudAction::SetBaudAndSend {
+                    baud: 115_200,
+                    cmd: Some(AutobaudCmd::CarModeTelemetry),
+                }
+            );
+            t += UbxAutobaudWatchdog::PROBE_HIGH_TIMEOUT_MS;
+            assert_eq!(
+                absent.poll(t),
+                AutobaudAction::SetBaudAndSend {
+                    baud: 38_400,
+                    cmd: Some(AutobaudCmd::SwitchToHighBaud),
+                }
+            );
+            t += UbxAutobaudWatchdog::BAUD_SETTLE_MS;
+            assert_eq!(
+                absent.poll(t),
+                AutobaudAction::SetBaudAndSend {
+                    baud: 115_200,
+                    cmd: Some(AutobaudCmd::CarModeTelemetry),
+                }
+            );
+            t += UbxAutobaudWatchdog::CONFIRM_HIGH_TIMEOUT_MS;
+            assert_eq!(
+                absent.poll(t),
+                AutobaudAction::SetBaudAndSend {
+                    baud: 115_200,
+                    cmd: Some(AutobaudCmd::RevertToDefaultBaud),
+                }
+            );
+            t += UbxAutobaudWatchdog::BAUD_SETTLE_MS;
+            assert_eq!(
+                absent.poll(t),
+                AutobaudAction::SetBaudAndSend {
+                    baud: 38_400,
+                    cmd: Some(AutobaudCmd::FallbackDefaultTelemetry),
+                }
+            );
+            t += UbxAutobaudWatchdog::FALLBACK_CONFIRM_MS;
+            let end_act = absent.poll(t);
+            if cycle == 0 {
+                assert_eq!(end_act, AutobaudAction::LogAbsent);
+            } else {
+                assert_eq!(end_act, AutobaudAction::None);
+            }
+            assert_eq!(absent.current_backoff_ms(), exp_bo);
+            assert_eq!(absent.poll(t + exp_bo - 1), AutobaudAction::None);
+            t += exp_bo;
+        }
+        // Re-plug during backoff triggers immediate upgrade probe on next poll.
+        assert_eq!(absent.on_nav_pvt(t - 10), None);
+        assert_eq!(
+            absent.poll(t - 10),
+            AutobaudAction::SetBaudAndSend {
+                baud: 115_200,
+                cmd: Some(AutobaudCmd::CarModeTelemetry),
+            }
         );
     }
 }
