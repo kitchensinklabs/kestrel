@@ -12,7 +12,10 @@ pub mod companion_srv;
 pub mod splash;
 pub mod storage;
 pub mod tdeck_input;
+pub mod ubx;
 pub mod ui_modal;
+
+pub use ubx::{GnssHealth, JammingState, SpoofState};
 
 /// nRF52840 USB-CDC TX ring capacity (`8 KiB`, `M1` SRAM trim; sized to hold the largest
 /// `@KS` companion reply plus a burst of diagnostic log lines without truncation).
@@ -772,6 +775,8 @@ pub struct DisplayState {
     pub watchdog: WatchdogDisplayStats,
     /// Embedded `kestrel-geotz` local clock & timezone state.
     pub geotz: GeoTzDisplayState,
+    /// Compact advisory GNSS telemetry health (UBX `NAV-PVT` / `NAV-STATUS` / `MON-RF`).
+    pub gnss: GnssHealth,
     /// SX1262 chip TX drive power in dBm.
     pub tx_power_dbm: i8,
     /// Estimated connector TX output power in tenths of a dBm (`drive * 10 + pa_gain_tenths_db`, `KA-55`).
@@ -1117,7 +1122,14 @@ pub fn epaper_significant_hash(s: &DisplayState) -> u32 {
     h = fnv1a_update(h, &s.geotz.offset_min.to_le_bytes());
     h = fnv1a_update(
         h,
-        &[u8::from(s.geotz.dst_active), u8::from(s.geotz.has_coords)],
+        &[
+            u8::from(s.geotz.dst_active),
+            u8::from(s.geotz.has_coords),
+            u8::from(s.gnss.ubx_active),
+            s.gnss.fix_type,
+            s.gnss.spoof_state as u8,
+            s.gnss.jamming_state as u8,
+        ],
     );
     // Intentionally exclude `s.geotz.local_hhmm` so a quiet e-paper display never triggers
     // minute-by-minute HV refreshes; the displayed clock catches up on the next real event.
@@ -2525,6 +2537,7 @@ pub struct BenchApp<
     chat_dm_meta: [ChatDmMeta; 6],
     chat_count: usize,
     geotz: GeoTzResolver,
+    gnss_health: GnssHealth,
     last_clock_minute: Option<u8>,
     last_saved_ui_prefs: Option<[u8; 12]>,
     /// Standard (non-DST) offset and region ID of the last persisted `ui_prefs` fix (`KC-111`),
@@ -2903,6 +2916,7 @@ impl<
             chat_dm_meta: const { [ChatDmMeta::empty(); 6] },
             chat_count: 0,
             geotz: GeoTzResolver::new(),
+            gnss_health: GnssHealth::default(),
             last_clock_minute: None,
             last_saved_ui_prefs: None,
             last_saved_tz_key: None,
@@ -4510,6 +4524,7 @@ impl<
             gw_drop_count: self.piconet.policy().policy_drop_count(),
             watchdog,
             geotz: geotz_state,
+            gnss: self.gnss_health,
             tx_power_dbm: self.lora_cfg.tx_power_dbm,
             tx_output_tenths_dbm: self.output_power_tenths_dbm(),
             pa_gain_tenths_db: self.rf_power.pa_gain_tenths_db,
@@ -5003,6 +5018,49 @@ impl<
             let _ = self.save_ui_prefs();
         }
         self.flush_display(now);
+    }
+
+    /// Update advisory GNSS telemetry health (`hAcc`, fix/SVs, spoofing, RF jamming).
+    ///
+    /// Strictly advisory: never touches monotonic clocks, replay windows, epochs, or KA-25.
+    /// Emits a one-shot console warning when spoofing or RF jamming transitions into a flagged
+    /// state, and only marks the display dirty on discrete status transitions.
+    pub fn update_gnss_health(&mut self, health: GnssHealth) {
+        let prev = self.gnss_health;
+        self.gnss_health = health;
+        if !prev.spoof_state.is_flagged() && health.spoof_state.is_flagged() {
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL GNSS WARN] spoofing={} fix={} sv={} hacc_mm={}",
+                health.spoof_state.as_str(),
+                health.fix_type,
+                health.num_sv,
+                health.h_acc_mm
+            );
+        }
+        if !prev.jamming_state.is_flagged() && health.jamming_state.is_flagged() {
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL GNSS WARN] jamming={} jam_ind={} fix={} sv={}",
+                health.jamming_state.as_str(),
+                health.jam_ind,
+                health.fix_type,
+                health.num_sv
+            );
+        }
+        if prev.ubx_active != health.ubx_active
+            || prev.fix_type != health.fix_type
+            || prev.spoof_state != health.spoof_state
+            || prev.jamming_state != health.jamming_state
+        {
+            self.display_dirty = true;
+        }
+    }
+
+    /// Return current advisory GNSS telemetry health snapshot.
+    #[must_use]
+    pub const fn gnss_health(&self) -> GnssHealth {
+        self.gnss_health
     }
 
     /// Return the currently selected direct-DM target peer (`None` = Mode A Group broadcast).
@@ -12017,6 +12075,29 @@ impl<
                                 );
                             }
                         }
+                        "gnss" => {
+                            let g = self.gnss_health;
+                            let tz = self.geotz.resolve(now);
+                            let (has_coords, lat_e5, lon_e5) = match self.geotz.coords_e5() {
+                                Some((la, lo)) => (1u8, la, lo),
+                                None => (0u8, 0, 0),
+                            };
+                            let _ = write!(
+                                reply_buf,
+                                "ok gnss ubx={} fix={} sv={} hacc_mm={} spoof={} jam={} jam_ind={} has_coords={} lat_e5={} lon_e5={} tz_min={}",
+                                u8::from(g.ubx_active),
+                                g.fix_type,
+                                g.num_sv,
+                                g.h_acc_mm,
+                                g.spoof_state.as_str(),
+                                g.jamming_state.as_str(),
+                                g.jam_ind,
+                                has_coords,
+                                lat_e5,
+                                lon_e5,
+                                tz.total_offset_min
+                            );
+                        }
                         "sec_counters" => {
                             let sc = self.node.security_counters();
                             let _ = write!(
@@ -13961,6 +14042,29 @@ impl<
                     saved
                 );
             }
+            "gnss" => {
+                let g = self.gnss_health;
+                let tz = self.geotz.resolve(now);
+                let (has_coords, lat_e5, lon_e5) = match self.geotz.coords_e5() {
+                    Some((la, lo)) => (true, la, lo),
+                    None => (false, 0, 0),
+                };
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL GNSS] ubx={} fix={} sv={} hacc_mm={} spoof={} jam={} jam_ind={} has_coords={} lat_e5={} lon_e5={} tz_min={}",
+                    g.ubx_active,
+                    g.fix_type,
+                    g.num_sv,
+                    g.h_acc_mm,
+                    g.spoof_state.as_str(),
+                    g.jamming_state.as_str(),
+                    g.jam_ind,
+                    has_coords,
+                    lat_e5,
+                    lon_e5,
+                    tz.total_offset_min
+                );
+            }
             "rx_watchdog" => {
                 let st = self.radio.rx_watchdog_stats();
                 let _ = writeln!(
@@ -15344,7 +15448,7 @@ impl<
         let mut w = ConsoleWriter(&mut self.console);
         let _ = write!(
             w,
-            "[KESTREL_JSON] {{\"type\":\"state\",\"board\":\"{}\",\"build\":\"{}\",\"flavour\":\"{}\",\"node_id\":\"{}\",\"role\":\"{}\",\"epoch\":{},\"kenc\":{},\"uptime_ms\":{},\"theme\":\"{}\",\"ui_page\":{},\"chat_filter\":\"{}\",\"radio\":{{\"ok\":{},\"region\":\"{}\",\"region_set\":{},\"tx_ok\":{},\"duty_pm\":{},\"silicon\":\"{}\",\"freq_hz\":{},\"sf\":{},\"bw_khz\":{},\"cr\":{},\"sync\":\"0x{:04x}\",\"tx_dbm\":{},\"tx_drive_dbm\":{},\"tx_out_tenths\":{},\"pa_gain_tenths\":{},\"tx_max_drive_dbm\":{},\"tx\":{},\"rx\":{},\"relay\":{},\"crc_err\":{},\"rssi\":{},\"snr10\":{},\"wd_base2\":{},\"wd_inst2\":{},\"wd_floor\":{},\"wd_pre\":{},\"wd_deaf_ms\":{},\"chan_util_tenths\":{}}},\"geotz\":{{\"has_coords\":{},\"lat_e5\":{},\"lon_e5\":{},\"offset_min\":{},\"utc\":\"{}\",\"dst\":{},\"manual\":{},\"hh\":{},\"mm\":{}}},\"ble\":{{\"connected\":{},\"only\":{},\"hub\":{},\"slots_max\":4,\"verified\":{},\"bridge_en\":{},\"bridge_used_ms\":{},\"bridge_cap_ms\":{},\"uplink_en\":{},\"uplink_up\":{},\"uplink_verified\":{},\"uplink_target\":\"",
+            "[KESTREL_JSON] {{\"type\":\"state\",\"board\":\"{}\",\"build\":\"{}\",\"flavour\":\"{}\",\"node_id\":\"{}\",\"role\":\"{}\",\"epoch\":{},\"kenc\":{},\"uptime_ms\":{},\"theme\":\"{}\",\"ui_page\":{},\"chat_filter\":\"{}\",\"radio\":{{\"ok\":{},\"region\":\"{}\",\"region_set\":{},\"tx_ok\":{},\"duty_pm\":{},\"silicon\":\"{}\",\"freq_hz\":{},\"sf\":{},\"bw_khz\":{},\"cr\":{},\"sync\":\"0x{:04x}\",\"tx_dbm\":{},\"tx_drive_dbm\":{},\"tx_out_tenths\":{},\"pa_gain_tenths\":{},\"tx_max_drive_dbm\":{},\"tx\":{},\"rx\":{},\"relay\":{},\"crc_err\":{},\"rssi\":{},\"snr10\":{},\"wd_base2\":{},\"wd_inst2\":{},\"wd_floor\":{},\"wd_pre\":{},\"wd_deaf_ms\":{},\"chan_util_tenths\":{}}},\"geotz\":{{\"has_coords\":{},\"lat_e5\":{},\"lon_e5\":{},\"offset_min\":{},\"utc\":\"{}\",\"dst\":{},\"manual\":{},\"hh\":{},\"mm\":{}}},\"gnss\":{{\"ubx\":{},\"fix\":{},\"sv\":{},\"hacc_mm\":{},\"spoof\":\"{}\",\"jam\":\"{}\",\"jam_ind\":{}}},\"ble\":{{\"connected\":{},\"only\":{},\"hub\":{},\"slots_max\":4,\"verified\":{},\"bridge_en\":{},\"bridge_used_ms\":{},\"bridge_cap_ms\":{},\"uplink_en\":{},\"uplink_up\":{},\"uplink_verified\":{},\"uplink_target\":\"",
             self.board_name,
             BUILD_COMMIT,
             BUILD_FLAVOUR,
@@ -15393,6 +15497,13 @@ impl<
             self.geotz.is_manual(),
             local_dt.map_or(-1i16, |d| i16::from(d.hour)),
             local_dt.map_or(-1i16, |d| i16::from(d.minute)),
+            self.gnss_health.ubx_active,
+            self.gnss_health.fix_type,
+            self.gnss_health.num_sv,
+            self.gnss_health.h_acc_mm,
+            self.gnss_health.spoof_state.as_str(),
+            self.gnss_health.jamming_state.as_str(),
+            self.gnss_health.jam_ind,
             self.piconet.connected_count() > 0,
             self.ble_only,
             self.ble_hub_mode,

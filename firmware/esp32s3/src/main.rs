@@ -32,7 +32,7 @@ mod display;
 mod epd213;
 #[cfg(feature = "t5s3-pro")]
 mod epd47;
-#[cfg(feature = "station-g2")]
+#[cfg(any(feature = "station-g2", feature = "t3s3"))]
 mod gps;
 
 #[cfg(not(feature = "tdongle-s3"))]
@@ -479,15 +479,18 @@ struct BoardPeripherals {
     flash: esp_hal::peripherals::FLASH<'static>,
     spi2: esp_hal::peripherals::SPI2<'static>,
     i2c0: esp_hal::peripherals::I2C0<'static>,
+    uart1: esp_hal::peripherals::UART1<'static>,
     gpio0: esp_hal::peripherals::GPIO0<'static>,
     gpio3: esp_hal::peripherals::GPIO3<'static>,
     gpio5: esp_hal::peripherals::GPIO5<'static>,
     gpio6: esp_hal::peripherals::GPIO6<'static>,
     gpio7: esp_hal::peripherals::GPIO7<'static>,
     gpio8: esp_hal::peripherals::GPIO8<'static>,
+    gpio10: esp_hal::peripherals::GPIO10<'static>,
     gpio13: esp_hal::peripherals::GPIO13<'static>,
     gpio17: esp_hal::peripherals::GPIO17<'static>,
     gpio18: esp_hal::peripherals::GPIO18<'static>,
+    gpio21: esp_hal::peripherals::GPIO21<'static>,
     gpio33: esp_hal::peripherals::GPIO33<'static>,
     gpio34: esp_hal::peripherals::GPIO34<'static>,
     gpio37: esp_hal::peripherals::GPIO37<'static>,
@@ -792,15 +795,18 @@ fn main() -> ! {
         flash: peripherals.FLASH,
         spi2: peripherals.SPI2,
         i2c0: peripherals.I2C0,
+        uart1: peripherals.UART1,
         gpio0: peripherals.GPIO0,
         gpio3: peripherals.GPIO3,
         gpio5: peripherals.GPIO5,
         gpio6: peripherals.GPIO6,
         gpio7: peripherals.GPIO7,
         gpio8: peripherals.GPIO8,
+        gpio10: peripherals.GPIO10,
         gpio13: peripherals.GPIO13,
         gpio17: peripherals.GPIO17,
         gpio18: peripherals.GPIO18,
+        gpio21: peripherals.GPIO21,
         gpio33: peripherals.GPIO33,
         gpio34: peripherals.GPIO34,
         gpio37: peripherals.GPIO37,
@@ -1022,13 +1028,31 @@ async fn kestrel_main(hw: BoardPeripherals) {
     #[cfg(feature = "t3s3")]
     {
         use esp_hal::i2c::master::{Config as I2cConfig, I2c};
-        console
-            .write_str("\r\n[KESTREL] Starting LilyGO T3-S3 V1.x (ESP32-S3 Xtensa + OLED)...\r\n");
+        use esp_hal::uart::{Config as UartConfig, Uart};
+        use kestrel_bench_app::ubx::{
+            build_ram_valset_uart1_telemetry, UbxConfigWatchdog, UbxEvent, UbxParser,
+            WatchdogAction, M9N_UART1_DEFAULT_BAUD,
+        };
+        use kestrel_bench_app::GnssHealth;
+        console.write_str(
+            "\r\n[KESTREL] Starting LilyGO T3-S3 V1.x (ESP32-S3 Xtensa + OLED + GNSS)...\r\n",
+        );
         let _sd_cs = Output::new(hw.gpio13, Level::High, OutputConfig::default());
         let boot_btn = Input::new(hw.gpio0, InputConfig::default().with_pull(Pull::Up));
         let led = GpioLed {
             pin: Output::new(hw.gpio37, Level::Low, OutputConfig::default()),
         };
+
+        // Optional external u-blox NEO-M9N GNSS receiver on UART1 (RX=GPIO21, TX=GPIO10 @ 38400).
+        // Leaves factory 38400 8N1 and NMEA untouched for co-listening MCUs; RAM-only CFG-VALSET.
+        #[allow(clippy::expect_used)] // Boot-time UART1 GNSS hardware init: fail-fast.
+        let mut gps_uart = Uart::new(
+            hw.uart1,
+            UartConfig::default().with_baudrate(M9N_UART1_DEFAULT_BAUD),
+        )
+        .expect("UART1 GNSS init")
+        .with_rx(hw.gpio21)
+        .with_tx(hw.gpio10);
 
         #[allow(clippy::expect_used)] // Boot-time I2C0 hardware init: fail-fast.
         let i2c = I2c::new(
@@ -1121,6 +1145,18 @@ async fn kestrel_main(hw: BoardPeripherals) {
             let mut btn_pair_arm_sas: Option<u32> = None;
             let mut btn_confirm_arm_seq: Option<u32> = None;
             let mut page: u8 = 0;
+            let mut nmea = gps::NmeaParser::new();
+            let mut ubx = UbxParser::new();
+            let mut ubx_wd = UbxConfigWatchdog::new();
+            let valset_ram_frame = build_ram_valset_uart1_telemetry();
+            let mut gnss_health = GnssHealth::default();
+            let mut gps_uart_buf = [0u8; 64];
+            let gnss_boot = Instant::now();
+            let mut last_gps_apply = Instant::now();
+            let mut last_ubx_fix_at: Option<Instant> = None;
+            let mut has_gps_fix = false;
+            let mut gps_nmea_logged = false;
+            let mut gps_ubx_logged = false;
             loop {
                 while let Ok(evt) = BLE_EVENT_QUEUE.try_receive() {
                     match evt {
@@ -1178,6 +1214,99 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         let _ = BLE_TX_QUEUE.try_send(pkt);
                     }
                 }
+                // Exponential-backoff RAM-only UBX configuration watchdog (never touches BBR/Flash).
+                let gnss_now_ms = gnss_boot.elapsed().as_millis();
+                match ubx_wd.poll(gnss_now_ms) {
+                    WatchdogAction::None => {}
+                    WatchdogAction::SendConfig => {
+                        let _ = gps_uart.write(&valset_ram_frame);
+                    }
+                    WatchdogAction::SendConfigAndLogAbsent => {
+                        let _ = gps_uart.write(&valset_ram_frame);
+                        app.log_line(
+                            "[KESTREL GNSS] NEO-M9N UBX not responding on UART1; backing off",
+                        );
+                    }
+                }
+
+                // Drain external GNSS UART1 (GPIO21 RX / GPIO10 TX @ 38400): co-stream both
+                // UBX (preferred: hAcc, spoofing, jamming) and NMEA fallback into advisory geotz.
+                for _ in 0..4 {
+                    if !gps_uart.read_ready() {
+                        let _ = gps_uart.check_for_rx_errors();
+                        break;
+                    }
+                    let Ok(n) = gps_uart.read_buffered(&mut gps_uart_buf) else {
+                        continue;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    for &b in gps_uart_buf.get(..n).unwrap_or(&[]) {
+                        if let Some(evt) = ubx.push_byte(b) {
+                            match evt {
+                                UbxEvent::NavPvt(pvt) => {
+                                    ubx_wd.on_nav_pvt(gnss_boot.elapsed().as_millis());
+                                    gnss_health.ubx_active = true;
+                                    gnss_health.fix_type = pvt.fix_type;
+                                    gnss_health.num_sv = pvt.num_sv;
+                                    gnss_health.h_acc_mm = pvt.h_acc_mm;
+                                    app.update_gnss_health(gnss_health);
+                                    if pvt.fix_ok {
+                                        last_ubx_fix_at = Some(Instant::now());
+                                        if !has_gps_fix
+                                            || last_gps_apply.elapsed().as_millis() >= 30_000
+                                        {
+                                            app.set_gps_location_and_utc(
+                                                pvt.lat_deg(),
+                                                pvt.lon_deg(),
+                                                pvt.unix_secs,
+                                            );
+                                            has_gps_fix = true;
+                                            last_gps_apply = Instant::now();
+                                        }
+                                    }
+                                }
+                                UbxEvent::NavStatus(st) => {
+                                    gnss_health.ubx_active = true;
+                                    gnss_health.spoof_state = st.spoof_state;
+                                    app.update_gnss_health(gnss_health);
+                                }
+                                UbxEvent::MonRf(rf) => {
+                                    gnss_health.ubx_active = true;
+                                    gnss_health.jamming_state = rf.jamming_state;
+                                    gnss_health.jam_ind = rf.max_jam_ind;
+                                    app.update_gnss_health(gnss_health);
+                                }
+                                UbxEvent::Ack { .. } | UbxEvent::Nak { .. } => {}
+                            }
+                        }
+                        if let Some(fix) = nmea.push_byte(b) {
+                            let ubx_fresh =
+                                last_ubx_fix_at.is_some_and(|t| t.elapsed().as_millis() < 15_000);
+                            if !ubx_fresh
+                                && (!has_gps_fix || last_gps_apply.elapsed().as_millis() >= 30_000)
+                            {
+                                app.set_gps_location_and_utc(
+                                    fix.lat_deg,
+                                    fix.lon_deg,
+                                    Some(fix.unix_secs as i64),
+                                );
+                                has_gps_fix = true;
+                                last_gps_apply = Instant::now();
+                            }
+                        }
+                    }
+                    if !gps_ubx_logged && ubx.valid_frames() > 0 {
+                        gps_ubx_logged = true;
+                        app.log_line("[KESTREL GNSS] UBX detected on UART1 (GPIO21/10 @ 38400)");
+                    }
+                    if !gps_nmea_logged && nmea.valid_sentences() > 0 {
+                        gps_nmea_logged = true;
+                        app.log_line("[KESTREL GPS] NMEA detected on UART1 (GPIO21/10 @ 38400)");
+                    }
+                }
+
                 // T3-S3 BOOT/USER button (GPIO0 active-low): physical companion pairing approval
                 // (`KA-30`), 5s fault wipe (`KA-56`), long=beacon, short=OLED page cycle.
                 if boot_btn.is_low() {
