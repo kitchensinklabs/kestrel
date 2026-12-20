@@ -139,13 +139,19 @@ impl JammingState {
     }
 }
 
-/// Compact 12-byte GNSS health summary carried inside `BenchApp` and `DisplayState`.
+/// Compact 16-byte GNSS health summary carried inside `BenchApp` and `DisplayState`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GnssHealth {
     /// Horizontal accuracy estimate in millimeters (`0` when unknown / NMEA-only).
     pub h_acc_mm: u32,
+    /// Cumulative UART RX framing/glitch/overflow errors observed on the GNSS port (saturating).
+    pub rx_err: u16,
+    /// Cumulative UART RX FIFO overflows observed on the GNSS port (saturating).
+    pub rx_ovf: u16,
     /// GNSS fix type (`0`=none, `1`=DR, `2`=2D, `3`=3D, `4`=GNSS+DR, `5`=time-only).
     pub fix_type: u8,
+    /// `true` only when the latest `NAV-PVT` satisfied full 3D/GNSS+DR + `gnssFixOK` + `invalidLlh==0` + range gating.
+    pub fix_ok: bool,
     /// Number of satellites used in the navigation solution.
     pub num_sv: u8,
     /// Spoofing detector state from `UBX-NAV-STATUS`.
@@ -1174,9 +1180,16 @@ mod tests {
             assert_eq!(dec.spoof_state.is_flagged(), flagged);
         }
 
-        // 5. MON-RF version/nBlocks/len guards & reverse-order worst jamming selection.
+        // 5. MON-RF version/nBlocks/len guards (including U14 exact length: 27 B and 29 B rejected)
+        //    & reverse-order worst jamming selection.
         assert!(decode_mon_rf(&[0u8; 3]).is_none());
         assert!(decode_mon_rf(&[0, 0, 0, 0]).is_none());
+        let mut mon_short = [0u8; 27];
+        mon_short[1] = 1;
+        assert!(decode_mon_rf(&mon_short).is_none());
+        let mut mon_trailing = [0u8; 29];
+        mon_trailing[1] = 1;
+        assert!(decode_mon_rf(&mon_trailing).is_none());
         let mut bad_ver = [0u8; 28];
         bad_ver[0] = 1;
         bad_ver[1] = 1;
@@ -1194,5 +1207,57 @@ mod tests {
         assert!(!JammingState::Ok.is_flagged());
         assert!(!JammingState::Unknown.is_flagged());
         assert!(JammingState::Warning.is_flagged());
+
+        // 6. U04: Oversized frame with len_hi == 0xB5 immediately followed by 0x62 valid frame resyncs.
+        let mut p_u04 = UbxParser::new();
+        let ack_ok = make_frame(
+            UBX_CLASS_ACK,
+            UBX_ID_ACK_ACK,
+            &[UBX_CLASS_CFG, UBX_ID_CFG_VALSET],
+        );
+        for &b in &[UBX_SYNC1, UBX_SYNC2, 0x01, 0x07, 0x00, UBX_SYNC1] {
+            assert!(p_u04.push_byte(b).is_none());
+        }
+        assert_eq!(p_u04.oversized_drops(), 1);
+        let mut got_u04 = None;
+        for &b in &ack_ok[1..10] {
+            if let Some(e) = p_u04.push_byte(b) {
+                got_u04 = Some(e);
+            }
+        }
+        assert_eq!(
+            got_u04,
+            Some(UbxEvent::Ack {
+                cls: UBX_CLASS_CFG,
+                id: UBX_ID_CFG_VALSET
+            })
+        );
+
+        // 7. U07: Bad-checksum frame whose ck_b == 0xB5 immediately followed by 0x62 valid frame resyncs.
+        let mut p_u07 = UbxParser::new();
+        let mut bad_b5 = make_frame(
+            UBX_CLASS_ACK,
+            UBX_ID_ACK_ACK,
+            &[UBX_CLASS_CFG, UBX_ID_CFG_VALSET],
+        );
+        bad_b5[8] ^= 0xFF; // guarantee checksum mismatch
+        bad_b5[9] = UBX_SYNC1; // ck_b IS 0xB5 (start of next frame)
+        for &b in &bad_b5[..10] {
+            assert!(p_u07.push_byte(b).is_none());
+        }
+        assert_eq!(p_u07.bad_checksums(), 1);
+        let mut got_u07 = None;
+        for &b in &ack_ok[1..10] {
+            if let Some(e) = p_u07.push_byte(b) {
+                got_u07 = Some(e);
+            }
+        }
+        assert_eq!(
+            got_u07,
+            Some(UbxEvent::Ack {
+                cls: UBX_CLASS_CFG,
+                id: UBX_ID_CFG_VALSET
+            })
+        );
     }
 }

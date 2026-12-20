@@ -1126,6 +1126,7 @@ pub fn epaper_significant_hash(s: &DisplayState) -> u32 {
             u8::from(s.geotz.dst_active),
             u8::from(s.geotz.has_coords),
             u8::from(s.gnss.ubx_active),
+            u8::from(s.gnss.fix_ok),
             s.gnss.fix_type,
             s.gnss.spoof_state as u8,
             s.gnss.jamming_state as u8,
@@ -5020,15 +5021,16 @@ impl<
         self.flush_display(now);
     }
 
-    /// Update advisory GNSS telemetry health (`hAcc`, fix/SVs, spoofing, RF jamming).
+    /// Update advisory GNSS telemetry health (`hAcc`, fix/SVs, spoofing, RF jamming, RX errors).
     ///
     /// Strictly advisory: never touches monotonic clocks, replay windows, epochs, or KA-25.
-    /// Emits a one-shot console warning when spoofing or RF jamming transitions into a flagged
-    /// state, and only marks the display dirty on discrete status transitions.
+    /// Emits a one-shot console warning on each upward severity escalation into a flagged state
+    /// (`ok -> warn -> alert` / `ok -> warn -> crit`), and only marks the display dirty on
+    /// discrete status transitions (never on RX error counters or `hAcc`/`jam_ind` jitter).
     pub fn update_gnss_health(&mut self, health: GnssHealth) {
         let prev = self.gnss_health;
         self.gnss_health = health;
-        if !prev.spoof_state.is_flagged() && health.spoof_state.is_flagged() {
+        if health.spoof_state.is_flagged() && health.spoof_state > prev.spoof_state {
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
                 "[KESTREL GNSS WARN] spoofing={} fix={} sv={} hacc_mm={}",
@@ -5038,7 +5040,7 @@ impl<
                 health.h_acc_mm
             );
         }
-        if !prev.jamming_state.is_flagged() && health.jamming_state.is_flagged() {
+        if health.jamming_state.is_flagged() && health.jamming_state > prev.jamming_state {
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
                 "[KESTREL GNSS WARN] jamming={} jam_ind={} fix={} sv={}",
@@ -5049,6 +5051,7 @@ impl<
             );
         }
         if prev.ubx_active != health.ubx_active
+            || prev.fix_ok != health.fix_ok
             || prev.fix_type != health.fix_type
             || prev.spoof_state != health.spoof_state
             || prev.jamming_state != health.jamming_state
@@ -12084,14 +12087,17 @@ impl<
                             };
                             let _ = write!(
                                 reply_buf,
-                                "ok gnss ubx={} fix={} sv={} hacc_mm={} spoof={} jam={} jam_ind={} has_coords={} lat_e5={} lon_e5={} tz_min={}",
+                                "ok gnss ubx={} fix={} fix_ok={} sv={} hacc_mm={} spoof={} jam={} jam_ind={} rx_err={} rx_ovf={} has_coords={} lat_e5={} lon_e5={} tz_min={}",
                                 u8::from(g.ubx_active),
                                 g.fix_type,
+                                u8::from(g.fix_ok),
                                 g.num_sv,
                                 g.h_acc_mm,
                                 g.spoof_state.as_str(),
                                 g.jamming_state.as_str(),
                                 g.jam_ind,
+                                g.rx_err,
+                                g.rx_ovf,
                                 has_coords,
                                 lat_e5,
                                 lon_e5,
@@ -14051,14 +14057,17 @@ impl<
                 };
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL GNSS] ubx={} fix={} sv={} hacc_mm={} spoof={} jam={} jam_ind={} has_coords={} lat_e5={} lon_e5={} tz_min={}",
+                    "[KESTREL GNSS] ubx={} fix={} fix_ok={} sv={} hacc_mm={} spoof={} jam={} jam_ind={} rx_err={} rx_ovf={} has_coords={} lat_e5={} lon_e5={} tz_min={}",
                     g.ubx_active,
                     g.fix_type,
+                    g.fix_ok,
                     g.num_sv,
                     g.h_acc_mm,
                     g.spoof_state.as_str(),
                     g.jamming_state.as_str(),
                     g.jam_ind,
+                    g.rx_err,
+                    g.rx_ovf,
                     has_coords,
                     lat_e5,
                     lon_e5,
@@ -15448,7 +15457,7 @@ impl<
         let mut w = ConsoleWriter(&mut self.console);
         let _ = write!(
             w,
-            "[KESTREL_JSON] {{\"type\":\"state\",\"board\":\"{}\",\"build\":\"{}\",\"flavour\":\"{}\",\"node_id\":\"{}\",\"role\":\"{}\",\"epoch\":{},\"kenc\":{},\"uptime_ms\":{},\"theme\":\"{}\",\"ui_page\":{},\"chat_filter\":\"{}\",\"radio\":{{\"ok\":{},\"region\":\"{}\",\"region_set\":{},\"tx_ok\":{},\"duty_pm\":{},\"silicon\":\"{}\",\"freq_hz\":{},\"sf\":{},\"bw_khz\":{},\"cr\":{},\"sync\":\"0x{:04x}\",\"tx_dbm\":{},\"tx_drive_dbm\":{},\"tx_out_tenths\":{},\"pa_gain_tenths\":{},\"tx_max_drive_dbm\":{},\"tx\":{},\"rx\":{},\"relay\":{},\"crc_err\":{},\"rssi\":{},\"snr10\":{},\"wd_base2\":{},\"wd_inst2\":{},\"wd_floor\":{},\"wd_pre\":{},\"wd_deaf_ms\":{},\"chan_util_tenths\":{}}},\"geotz\":{{\"has_coords\":{},\"lat_e5\":{},\"lon_e5\":{},\"offset_min\":{},\"utc\":\"{}\",\"dst\":{},\"manual\":{},\"hh\":{},\"mm\":{}}},\"gnss\":{{\"ubx\":{},\"fix\":{},\"sv\":{},\"hacc_mm\":{},\"spoof\":\"{}\",\"jam\":\"{}\",\"jam_ind\":{}}},\"ble\":{{\"connected\":{},\"only\":{},\"hub\":{},\"slots_max\":4,\"verified\":{},\"bridge_en\":{},\"bridge_used_ms\":{},\"bridge_cap_ms\":{},\"uplink_en\":{},\"uplink_up\":{},\"uplink_verified\":{},\"uplink_target\":\"",
+            "[KESTREL_JSON] {{\"type\":\"state\",\"board\":\"{}\",\"build\":\"{}\",\"flavour\":\"{}\",\"node_id\":\"{}\",\"role\":\"{}\",\"epoch\":{},\"kenc\":{},\"uptime_ms\":{},\"theme\":\"{}\",\"ui_page\":{},\"chat_filter\":\"{}\",\"radio\":{{\"ok\":{},\"region\":\"{}\",\"region_set\":{},\"tx_ok\":{},\"duty_pm\":{},\"silicon\":\"{}\",\"freq_hz\":{},\"sf\":{},\"bw_khz\":{},\"cr\":{},\"sync\":\"0x{:04x}\",\"tx_dbm\":{},\"tx_drive_dbm\":{},\"tx_out_tenths\":{},\"pa_gain_tenths\":{},\"tx_max_drive_dbm\":{},\"tx\":{},\"rx\":{},\"relay\":{},\"crc_err\":{},\"rssi\":{},\"snr10\":{},\"wd_base2\":{},\"wd_inst2\":{},\"wd_floor\":{},\"wd_pre\":{},\"wd_deaf_ms\":{},\"chan_util_tenths\":{}}},\"geotz\":{{\"has_coords\":{},\"lat_e5\":{},\"lon_e5\":{},\"offset_min\":{},\"utc\":\"{}\",\"dst\":{},\"manual\":{},\"hh\":{},\"mm\":{}}},\"gnss\":{{\"ubx\":{},\"fix\":{},\"fix_ok\":{},\"sv\":{},\"hacc_mm\":{},\"spoof\":\"{}\",\"jam\":\"{}\",\"jam_ind\":{},\"rx_err\":{},\"rx_ovf\":{}}},\"ble\":{{\"connected\":{},\"only\":{},\"hub\":{},\"slots_max\":4,\"verified\":{},\"bridge_en\":{},\"bridge_used_ms\":{},\"bridge_cap_ms\":{},\"uplink_en\":{},\"uplink_up\":{},\"uplink_verified\":{},\"uplink_target\":\"",
             self.board_name,
             BUILD_COMMIT,
             BUILD_FLAVOUR,
@@ -15499,11 +15508,14 @@ impl<
             local_dt.map_or(-1i16, |d| i16::from(d.minute)),
             self.gnss_health.ubx_active,
             self.gnss_health.fix_type,
+            self.gnss_health.fix_ok,
             self.gnss_health.num_sv,
             self.gnss_health.h_acc_mm,
             self.gnss_health.spoof_state.as_str(),
             self.gnss_health.jamming_state.as_str(),
             self.gnss_health.jam_ind,
+            self.gnss_health.rx_err,
+            self.gnss_health.rx_ovf,
             self.piconet.connected_count() > 0,
             self.ble_only,
             self.ble_hub_mode,

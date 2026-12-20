@@ -3796,11 +3796,15 @@ fn gnss_ubx_advisory_health_spoof_jam_edge_warnings_and_companion_query() {
     assert_eq!(app.node.epoch(), epoch_before);
     assert_eq!(sh.now.get(), 50_000);
 
-    // 2. Spoofing & jamming warnings are edge-triggered (log ONCE, no steady-state spam).
+    // 2. Spoofing & jamming warnings are edge-triggered on upward severity escalation
+    //    (log ONCE per upward step, zero steady-state spam).
     sh.out.borrow_mut().clear();
     let mut h = GnssHealth {
         h_acc_mm: 1850,
+        rx_err: 3,
+        rx_ovf: 1,
         fix_type: 3,
+        fix_ok: true,
         num_sv: 14,
         spoof_state: SpoofState::Ok,
         jamming_state: JammingState::Ok,
@@ -3813,10 +3817,13 @@ fn gnss_ubx_advisory_health_spoof_jam_edge_warnings_and_companion_query() {
         "healthy GNSS must not warn"
     );
 
-    // Trigger spoofing warning twice -> only ONE log line.
+    // Trigger spoofing warning twice -> only ONE log line, then escalate warn -> alert -> ONE alert line.
     h.spoof_state = SpoofState::Warning;
     app.update_gnss_health(h);
     h.h_acc_mm = 1920;
+    app.update_gnss_health(h);
+    h.spoof_state = SpoofState::Alert;
+    app.update_gnss_health(h);
     app.update_gnss_health(h);
     let out1 = sh.out.borrow().clone();
     assert_eq!(
@@ -3824,8 +3831,17 @@ fn gnss_ubx_advisory_health_spoof_jam_edge_warnings_and_companion_query() {
         1,
         "spoofing warning must log once on transition: {out1}"
     );
+    assert_eq!(
+        out1.matches("[KESTREL GNSS WARN] spoofing=alert").count(),
+        1,
+        "spoofing escalation warn->alert must log once: {out1}"
+    );
 
-    // Trigger jamming critical twice -> only ONE jamming log line.
+    // Trigger jamming warn -> crit escalation (each logs once, steady-state repeats log 0).
+    h.jamming_state = JammingState::Warning;
+    h.jam_ind = 110;
+    app.update_gnss_health(h);
+    app.update_gnss_health(h);
     h.jamming_state = JammingState::Critical;
     h.jam_ind = 210;
     app.update_gnss_health(h);
@@ -3833,13 +3849,18 @@ fn gnss_ubx_advisory_health_spoof_jam_edge_warnings_and_companion_query() {
     app.update_gnss_health(h);
     let out2 = sh.out.borrow().clone();
     assert_eq!(
+        out2.matches("[KESTREL GNSS WARN] jamming=warn").count(),
+        1,
+        "jamming warn must log once: {out2}"
+    );
+    assert_eq!(
         out2.matches("[KESTREL GNSS WARN] jamming=crit").count(),
         1,
-        "jamming warning must log once on transition: {out2}"
+        "jamming escalation warn->crit must log once: {out2}"
     );
 
-    // 3. Bonded companion `gnss` query reports full telemetry accurately, while
-    //    unbonded/ephemeral `D2` sessions do NOT gain access to `gnss`.
+    // 3. Bonded companion `gnss` query reports full telemetry accurately (including fix_ok, rx_err, rx_ovf),
+    //    while unbonded/ephemeral `D2` sessions do NOT gain access to `gnss`.
     assert!(
         !crate::companion_srv::is_ephemeral_cmd_allowed("gnss", ""),
         "gnss must remain bonded-only, never widening D2 ephemeral allowlist"
@@ -3848,7 +3869,7 @@ fn gnss_ubx_advisory_health_spoof_jam_edge_warnings_and_companion_query() {
     let rep = comp_cmd(&mut app, &sh, &mut comp, "gnss");
     assert!(
         rep.contains(
-            "ok gnss ubx=1 fix=3 sv=14 hacc_mm=1920 spoof=warn jam=crit jam_ind=215 has_coords=1"
+            "ok gnss ubx=1 fix=3 fix_ok=1 sv=14 hacc_mm=1920 spoof=alert jam=crit jam_ind=215 rx_err=3 rx_ovf=1 has_coords=1"
         ),
         "unexpected companion gnss reply: {rep}"
     );
