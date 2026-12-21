@@ -5458,6 +5458,12 @@ impl<
         self.enroll_window_until_ms > 0 && now < self.enroll_window_until_ms
     }
 
+    /// True while the physical `120 s` `ENROLL_WINDOW` is open at the current clock timestamp.
+    #[must_use]
+    pub fn is_enroll_window_open_now(&self) -> bool {
+        self.is_enroll_window_open(self.clock.now_ms())
+    }
+
     /// True when standalone companion lock (`KCL1`) is active (`E2`).
     #[must_use]
     pub const fn is_companion_locked(&self) -> bool {
@@ -5607,6 +5613,31 @@ impl<
     pub fn close_enroll_window(&mut self) {
         self.enroll_window_until_ms = 0;
         self.display_dirty = true;
+    }
+
+    /// Cancel an open `ENROLL_WINDOW` via a local short-tap on the user control.
+    ///
+    /// Returns `true` when an active enroll window was closed (logging
+    /// `[KESTREL ENROLL] window=closed reason=user_cancel` and repainting immediately), and
+    /// `false` if no enroll window is open or if a SAS / action confirmation is already armed.
+    pub fn cancel_enroll_window(&mut self) -> bool {
+        let now = self.clock.now_ms();
+        if !self.is_enroll_window_open(now)
+            || self.companion.has_pending_unauth()
+            || self.pending_confirm.is_some()
+        {
+            return false;
+        }
+        self.enroll_window_until_ms = 0;
+        self.write_headline_raw("ENROLL CANCELLED");
+        self.write_last_msg_raw("Window closed");
+        let _ = writeln!(
+            ConsoleWriter(&mut self.console),
+            "[KESTREL ENROLL] window=closed reason=user_cancel"
+        );
+        self.display_dirty = true;
+        self.flush_display(now);
+        true
     }
 
     /// Set or clear standalone `companion_locked` (`KCL1`, `E2`).
@@ -5960,6 +5991,7 @@ impl<
     fn finalize_wipe_outcome(&mut self, kind: PendingWipeKind, outcome: WipeOutcome, now: u64) {
         match outcome {
             WipeOutcome::Durable => {
+                self.fault_mode = Some("FACTORY RESET");
                 self.schedule_clean_reboot(now);
                 match kind {
                     PendingWipeKind::Companion => {
@@ -6103,12 +6135,14 @@ impl<
                 true
             }
             storage::WipeFlushState::Pending => {
+                self.fault_mode = Some("WIPING FLASH");
                 self.pending_wipe_flush = Some(PendingWipeFlush {
                     kind: PendingWipeKind::Companion,
                     deadline_ms: now.saturating_add(WIPE_FLUSH_TIMEOUT_MS),
                 });
                 self.write_headline_raw("WIPING FLASH...");
                 self.write_last_msg_raw("Please wait...");
+                self.display_dirty = true;
                 self.flush_display(now);
                 true
             }
@@ -7789,6 +7823,7 @@ impl<
                 true
             }
             storage::WipeFlushState::Pending => {
+                self.fault_mode = Some("WIPING FLASH");
                 self.pending_wipe_flush = Some(PendingWipeFlush {
                     kind: PendingWipeKind::Recovery,
                     deadline_ms: now.saturating_add(WIPE_FLUSH_TIMEOUT_MS),
@@ -13351,12 +13386,14 @@ impl<
                             );
                         }
                         storage::WipeFlushState::Pending => {
+                            self.fault_mode = Some("WIPING FLASH");
                             self.pending_wipe_flush = Some(PendingWipeFlush {
                                 kind: PendingWipeKind::DebugCli,
                                 deadline_ms: now.saturating_add(WIPE_FLUSH_TIMEOUT_MS),
                             });
                             self.write_headline_raw("WIPING FLASH...");
                             self.write_last_msg_raw("Please wait...");
+                            self.display_dirty = true;
                             self.flush_display(now);
                         }
                         storage::WipeFlushState::Failed => {

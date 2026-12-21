@@ -7,7 +7,7 @@
 //!   MISO=P0.23, CS=P0.24, RST=P0.25, BUSY=P0.17, DIO1=P0.20`, SSD1681 200x200 E-Paper
 //!   `SCK=P0.31, MOSI=P0.29, CS=P0.30, DC=P0.28, RST=P0.02, BUSY=P0.03, BL=P1.11`,
 //!   L76K GPS `RX=P1.09, TX=P1.08, WAKE=P1.02, RST=P1.05`, UserBtn `P1.10`, Touch `P0.11`,
-//!   RGB LED `G=P1.01, R=P1.03, B=P1.14`, PowerEn `P0.12/P0.13`, BLE 5.0 `KS-BLE-1`).
+//!   RGB LED `G=P1.01, R=P1.03, B=P0.14`, PowerEn `P0.12/P0.13`, BLE 5.0 `KS-BLE-1`).
 //! - `--features techo-lite`: **LilyGO T-Echo Lite** (RT9080_EN `P0.30`, SX1262 S62F
 //!   `SCK=P0.13, MOSI=P0.15, MISO=P0.17, CS=P0.11, RST=P0.07, BUSY=P0.14, DIO1=P1.08`,
 //!   AcSiP Mode A external RF switch `VC1=P0.27, VC2=P1.01`, SSD1681 192x176 E-Paper
@@ -2422,6 +2422,8 @@ async fn main(spawner: Spawner) {
                         if app.open_enroll_window() {
                             rgb_flash_until = Some(Instant::now() + Duration::from_millis(500));
                         }
+                    } else if held >= 35 && app.cancel_enroll_window() {
+                        rgb_flash_until = Some(Instant::now() + Duration::from_millis(250));
                     } else if held >= 35 {
                         app.trigger_beacon();
                         rgb_flash_until = Some(Instant::now() + Duration::from_millis(250));
@@ -2441,7 +2443,7 @@ async fn main(spawner: Spawner) {
     {
         let _pwr_en = Output::new(p.P0_12, Level::High, OutputDrive::Standard);
         let _pwr_en1 = Output::new(p.P0_13, Level::High, OutputDrive::Standard);
-        let mut modal_leds = ActiveLowPwmLeds::new_2ch(p.PWM0, p.P1_03, p.P1_14);
+        let mut modal_leds = ActiveLowPwmLeds::new_2ch(p.PWM0, p.P1_03, p.P0_14);
         let led = ActiveLowLed {
             pin: Output::new(p.P1_01, Level::High, OutputDrive::Standard),
         };
@@ -2656,6 +2658,8 @@ async fn main(spawner: Spawner) {
                         let _ = app.reject_pending_action_if_armed(armed_confirm);
                     } else if held >= 3_000 {
                         let _ = app.open_enroll_window();
+                    } else if held >= 35 && app.cancel_enroll_window() {
+                        // Short tap during ENROLL OPEN cancels the enroll window cleanly.
                     } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {
@@ -2896,6 +2900,8 @@ async fn main(spawner: Spawner) {
                         let _ = app.reject_pending_action_if_armed(armed_confirm);
                     } else if held >= 3_000 {
                         let _ = app.open_enroll_window();
+                    } else if held >= 35 && app.cancel_enroll_window() {
+                        // Short tap during ENROLL OPEN cancels the enroll window cleanly.
                     } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {

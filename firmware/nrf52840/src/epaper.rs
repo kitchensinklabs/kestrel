@@ -574,20 +574,48 @@ impl DisplaySink for Ssd1681Epaper<'_> {
                 );
             }
 
-            // Lower-side-edge arrow pointing to the physical BOTTOM side user button (left bezel
-            // on upright T-Echo / T-Echo Lite, below the top Reset button).
-            if plan.control_pointer == kestrel_bench_app::ui_modal::ControlPointer::LowerSideEdge {
-                let py = HEIGHT.saturating_sub(48);
-                // Bold arrowhead + horizontal shaft anchored near the left bezel (`x = 10..43`),
-                // pointing LEFT toward the physical lower-side user button.
-                let tip_x = 10usize;
-                for step in 0..7usize {
-                    let h = 1usize + step * 2;
-                    let y0 = (py + 3).saturating_sub(step);
-                    self.fill_rect(tip_x + step, y0, 1, h, fg_w);
+            // Positional button pointer:
+            // - `LowerSideEdge` (T-Echo v1): leftward arrow pointing to the lower-left side user
+            //   button (below the top Reset button on the left bezel).
+            // - `BottomLeftEdge` (T-Echo Lite): downward arrow anchored near the bottom-left
+            //   corner pointing toward the underside User/Boot button beneath the screen.
+            match plan.control_pointer {
+                kestrel_bench_app::ui_modal::ControlPointer::LowerSideEdge => {
+                    let py = HEIGHT.saturating_sub(48);
+                    // Bold arrowhead + horizontal shaft anchored near the left bezel (`x = 10..43`),
+                    // pointing LEFT toward the physical lower-side user button.
+                    let tip_x = 10usize;
+                    for step in 0..7usize {
+                        let h = 1usize + step * 2;
+                        let y0 = (py + 3).saturating_sub(step);
+                        self.fill_rect(tip_x + step, y0, 1, h, fg_w);
+                    }
+                    self.fill_rect(tip_x + 7, py + 2, 26, 3, fg_w);
+                    self.draw_text(tip_x + 39, py, 1, "BOTTOM SIDE BTN", fg_w, bg_w);
                 }
-                self.fill_rect(tip_x + 7, py + 2, 26, 3, fg_w);
-                self.draw_text(tip_x + 39, py, 1, "BOTTOM SIDE BTN", fg_w, bg_w);
+                kestrel_bench_app::ui_modal::ControlPointer::BottomLeftEdge => {
+                    // Bold downward shaft + triangular arrowhead anchored at bottom-left (`x = 20`)
+                    // above the footer (`y = HEIGHT-50..HEIGHT-26`), pointing straight DOWN toward
+                    // the physical underside User/Boot button on T-Echo Lite.
+                    let cx = 20usize;
+                    let shaft_top = HEIGHT.saturating_sub(50);
+                    let tip_y = HEIGHT.saturating_sub(26);
+                    let head_top = tip_y.saturating_sub(6);
+                    self.fill_rect(
+                        cx.saturating_sub(1),
+                        shaft_top,
+                        3,
+                        head_top - shaft_top,
+                        fg_w,
+                    );
+                    for step in 0..7usize {
+                        let half = 6usize - step;
+                        let w = 1usize + half * 2;
+                        self.fill_rect(cx.saturating_sub(half), head_top + step, w, 1, fg_w);
+                    }
+                    self.draw_text(cx + 14, shaft_top + 8, 1, "BOTTOM USER BTN", fg_w, bg_w);
+                }
+                _ => {}
             }
 
             // Inverted bottom footer (`y = HEIGHT-22..HEIGHT`)

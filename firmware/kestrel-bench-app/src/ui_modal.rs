@@ -610,7 +610,15 @@ impl UiModal {
     #[must_use]
     pub const fn severity(&self) -> Option<ModalSeverity> {
         match self {
-            Self::FaultWipe { .. } => Some(ModalSeverity::Danger),
+            Self::FaultWipe { reason } => {
+                if bytes_eq(reason.as_bytes(), b"FACTORY RESET") {
+                    Some(ModalSeverity::Info)
+                } else if bytes_eq(reason.as_bytes(), b"WIPING FLASH") {
+                    Some(ModalSeverity::Caution)
+                } else {
+                    Some(ModalSeverity::Danger)
+                }
+            }
             Self::ActionConfirm { confirm, .. } => Some(confirm.severity()),
             Self::PairingSasKey { .. } => Some(ModalSeverity::Caution),
             Self::EnrollOpen { .. } => Some(ModalSeverity::Info),
@@ -632,7 +640,11 @@ impl UiModal {
     pub const fn led_pattern(&self) -> ModalLedPattern {
         match self {
             Self::FaultWipe { reason } => {
-                if bytes_eq(reason.as_bytes(), b"FLASH HW FAULT") {
+                if bytes_eq(reason.as_bytes(), b"FACTORY RESET") {
+                    ModalLedPattern::Normal
+                } else if bytes_eq(reason.as_bytes(), b"WIPING FLASH") {
+                    ModalLedPattern::PairingAmberBreathe
+                } else if bytes_eq(reason.as_bytes(), b"FLASH HW FAULT") {
                     ModalLedPattern::FaultRedSolid
                 } else {
                     ModalLedPattern::FaultRedFastBlink
@@ -806,14 +818,18 @@ impl ModalLedPattern {
 }
 
 /// Positional edge/control indicator for boards where the confirm control sits near look-alike
-/// buttons (e.g. `T-Echo` / `T-Echo Lite`, where the top side button is Reset and the bottom
-/// side button is the user confirm button).
+/// buttons (e.g. `T-Echo`, where the top side button is Reset and the lower side button is the
+/// user confirm button; and `T-Echo Lite`, where the User/Boot button sits on the bottom-left
+/// edge beneath the display).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlPointer {
     /// No positional edge arrow required (distinctly labelled or single user button).
     None,
-    /// Draw an edge arrow/chevron pointing to the lower side button (`T-Echo`, `T-Echo Lite`).
+    /// Draw a leftward edge arrow/chevron pointing to the lower side button (`T-Echo`).
     LowerSideEdge,
+    /// Draw a downward arrow/chevron anchored near the bottom-left corner pointing toward the
+    /// underside User/Boot button (`T-Echo Lite`).
+    BottomLeftEdge,
     /// Draw a downward indicator toward the trackball center click (`T-Deck`).
     BottomTrackball,
     /// Active touch buttons along the bottom bar (`T-Display-P4`).
@@ -1070,11 +1086,15 @@ impl DisplayFamily {
     #[must_use]
     pub const fn enroll_hint(self) -> &'static str {
         match self {
-            Self::St7735TDongle160x80
-            | Self::OledT3S3_128x64
-            | Self::OledXiaoS3_128x64
-            | Self::OledStationG2_128x64 => "WAITING FOR CLI...",
-            _ => "WAITING FOR COMPANION...",
+            Self::St7735TDongle160x80 => "TAP BTN TO CANCEL",
+            Self::OledT3S3_128x64 => "TAP BOOT TO CANCEL",
+            Self::OledXiaoS3_128x64 => "TAP D1 TO CANCEL",
+            Self::OledStationG2_128x64 => "TAP USER TO CANCEL",
+            Self::EpaperTEcho200x200 | Self::EpaperTEchoLite192x176 => "TAP BOTTOM BTN=CANCEL",
+            Self::EpaperT5S3Pro480x270 => "TAP BOOT TO CANCEL",
+            Self::TftTDeck320x240 => "TAP BALL TO CANCEL",
+            Self::AmoledP4_568x1232 => "TAP REJ TO CANCEL",
+            Self::EpaperHeltec250x122 => "WAITING FOR COMPANION...",
         }
     }
 
@@ -1097,13 +1117,13 @@ impl DisplayFamily {
     }
 
     /// Positional indicator pointing toward the board's confirm control (Helm ruling: show WHICH
-    /// button in the board's own geometry on look-alike-button hardware such as `T-Echo`).
+    /// button in the board's own geometry on look-alike-button hardware such as `T-Echo` and
+    /// `T-Echo Lite`).
     #[must_use]
     pub const fn control_pointer(self) -> ControlPointer {
         match self {
-            Self::EpaperTEcho200x200 | Self::EpaperTEchoLite192x176 => {
-                ControlPointer::LowerSideEdge
-            }
+            Self::EpaperTEcho200x200 => ControlPointer::LowerSideEdge,
+            Self::EpaperTEchoLite192x176 => ControlPointer::BottomLeftEdge,
             Self::TftTDeck320x240 => ControlPointer::BottomTrackball,
             Self::AmoledP4_568x1232 => ControlPointer::BottomTouchBar,
             Self::St7735TDongle160x80
@@ -1320,6 +1340,26 @@ impl ModalRenderPlan {
                         primary: ModalLine::from_str("Erase failed again", geom.text_scale),
                         secondary: ModalLine::from_str("If persists: support", geom.text_scale),
                         footer: ModalLine::from_str("REFLASH OR SUPPORT", geom.footer_scale),
+                    });
+                }
+                if *reason == "WIPING FLASH" {
+                    return Some(Self {
+                        severity: ModalSeverity::Caution,
+                        control_pointer: ControlPointer::None,
+                        header: ModalLine::from_str("FACTORY RESET", geom.text_scale),
+                        primary: ModalLine::from_str("WIPING FLASH...", geom.text_scale),
+                        secondary: ModalLine::from_str("DO NOT UNPLUG", geom.text_scale),
+                        footer: ModalLine::from_str("PLEASE WAIT...", geom.footer_scale),
+                    });
+                }
+                if *reason == "FACTORY RESET" {
+                    return Some(Self {
+                        severity: ModalSeverity::Info,
+                        control_pointer: ControlPointer::None,
+                        header: ModalLine::from_str("FACTORY RESET", geom.text_scale),
+                        primary: ModalLine::from_str("DONE", geom.text_scale),
+                        secondary: ModalLine::from_str("REBOOTING...", geom.text_scale),
+                        footer: ModalLine::from_str("STARTING FRESH", geom.footer_scale),
                     });
                 }
                 let header = ModalLine::from_str("!STORAGE FAULT", geom.text_scale);
@@ -1911,7 +1951,7 @@ mod tests {
                 "t-dongle-s3",
                 "HOLD BTN 1S=OK | TAP=NO",
                 "HOLD BTN 1S=OK | TAP=NO",
-                "WAITING FOR CLI...",
+                "TAP BTN TO CANCEL",
                 "HOLD BTN 5S TO WIPE",
                 ControlPointer::None,
             ),
@@ -1920,7 +1960,7 @@ mod tests {
                 "t3-s3",
                 "HOLD BOOT 1S  TAP=NO",
                 "HOLD BOOT 1S  TAP=NO",
-                "WAITING FOR CLI...",
+                "TAP BOOT TO CANCEL",
                 "HOLD BOOT 5S TO WIPE",
                 ControlPointer::None,
             ),
@@ -1929,7 +1969,7 @@ mod tests {
                 "xiao-s3",
                 "HOLD D1 1S=OK  TAP=NO",
                 "HOLD D1 1S=OK  TAP=NO",
-                "WAITING FOR CLI...",
+                "TAP D1 TO CANCEL",
                 "HOLD D1 5S TO WIPE",
                 ControlPointer::None,
             ),
@@ -1938,7 +1978,7 @@ mod tests {
                 "station-g2",
                 "HOLD USER 1S  TAP=NO",
                 "HOLD USER 1S  TAP=NO",
-                "WAITING FOR CLI...",
+                "TAP USER TO CANCEL",
                 "HOLD USER 5S TO WIPE",
                 ControlPointer::None,
             ),
@@ -1947,7 +1987,7 @@ mod tests {
                 "t-echo",
                 "HOLD BOTTOM BTN 1S=OK | TAP=NO",
                 "HOLD BOTTOM BTN 1S=OK | TAP=NO",
-                "WAITING FOR COMPANION...",
+                "TAP BOTTOM BTN=CANCEL",
                 "HOLD BOTTOM BTN 5S TO WIPE",
                 ControlPointer::LowerSideEdge,
             ),
@@ -1956,9 +1996,9 @@ mod tests {
                 "t-echo-lite",
                 "HOLD BOTTOM BTN 1S=OK | TAP=NO",
                 "HOLD BOTTOM BTN 1S=OK | TAP=NO",
-                "WAITING FOR COMPANION...",
+                "TAP BOTTOM BTN=CANCEL",
                 "HOLD BOTTOM BTN 5S TO WIPE",
-                ControlPointer::LowerSideEdge,
+                ControlPointer::BottomLeftEdge,
             ),
             (
                 DisplayFamily::EpaperHeltec250x122,
@@ -1974,7 +2014,7 @@ mod tests {
                 "t5s3-pro",
                 "HOLD BOOT 1S=OK | TAP=NO",
                 "HOLD BOOT 1S=OK | TAP=NO",
-                "WAITING FOR COMPANION...",
+                "TAP BOOT TO CANCEL",
                 "HOLD BOOT 5S TO WIPE",
                 ControlPointer::None,
             ),
@@ -1983,7 +2023,7 @@ mod tests {
                 "t-deck",
                 "HOLD BALL 1S=OK | TAP=NO",
                 "HOLD BALL 1S=OK | TAP=NO",
-                "WAITING FOR COMPANION...",
+                "TAP BALL TO CANCEL",
                 "HOLD BALL 5S TO WIPE",
                 ControlPointer::BottomTrackball,
             ),
@@ -1992,7 +2032,7 @@ mod tests {
                 "t-display-p4",
                 "HOLD PAIR+ 1S | TAP REJ",
                 "HOLD OK+ 1S | TAP REJ",
-                "WAITING FOR COMPANION...",
+                "TAP REJ TO CANCEL",
                 "HOLD SCREEN 5S TO WIPE",
                 ControlPointer::BottomTouchBar,
             ),
@@ -2172,6 +2212,51 @@ mod tests {
             assert_eq!(sf.primary.as_str(), "STORAGE FAULT");
             assert_eq!(sf.footer.as_str(), fam.fault_hint());
             check_fit(&sf, geom, "STORAGE FAULT");
+
+            // WIPING FLASH (async MPSL erase in progress): calm Caution banner, no wipe chrome,
+            // never claims DONE before erase verifies.
+            let wiping = UiModal::FaultWipe {
+                reason: "WIPING FLASH",
+            };
+            assert_eq!(wiping.severity(), Some(ModalSeverity::Caution));
+            assert_eq!(wiping.led_pattern(), ModalLedPattern::PairingAmberBreathe);
+            let wp = ModalRenderPlan::for_family(&wiping, fam).expect("wiping content");
+            assert_eq!(wp.severity, ModalSeverity::Caution);
+            assert_eq!(wp.control_pointer, ControlPointer::None);
+            assert_eq!(wp.header.as_str(), "FACTORY RESET");
+            assert_eq!(wp.primary.as_str(), "WIPING FLASH...");
+            assert_eq!(wp.secondary.as_str(), "DO NOT UNPLUG");
+            assert_eq!(wp.footer.as_str(), "PLEASE WAIT...");
+            assert!(!wp.header.as_str().contains("STORAGE FAULT"));
+            assert!(!wp.footer.as_str().contains("WIPE"));
+            check_fit(&wp, geom, "WIPING FLASH");
+
+            // FACTORY RESET (erase verified, rebooting clean): dedicated Info modal with NO
+            // `!STORAGE FAULT` header, NO `HOLD 5S TO WIPE` footer, and NO button pointer.
+            let done = UiModal::FaultWipe {
+                reason: "FACTORY RESET",
+            };
+            assert_eq!(done.severity(), Some(ModalSeverity::Info));
+            assert_eq!(done.led_pattern(), ModalLedPattern::Normal);
+            let fr = ModalRenderPlan::for_family(&done, fam).expect("factory reset content");
+            assert_eq!(fr.severity, ModalSeverity::Info);
+            assert_eq!(fr.control_pointer, ControlPointer::None);
+            assert_eq!(fr.header.as_str(), "FACTORY RESET");
+            assert_eq!(fr.primary.as_str(), "DONE");
+            assert_eq!(fr.secondary.as_str(), "REBOOTING...");
+            assert_eq!(fr.footer.as_str(), "STARTING FRESH");
+            assert!(!fr.header.as_str().contains("STORAGE FAULT"));
+            assert!(!fr.footer.as_str().contains("HOLD"));
+            assert!(!fr.footer.as_str().contains("WIPE"));
+            check_fit(&fr, geom, "FACTORY RESET");
+
+            // ENROLL OPEN footer must fit every display family cleanly with short-tap cancel copy.
+            let enroll = UiModal::EnrollOpen {
+                rem_ms: 90_000,
+                bucket: EnrollTimeBucket::Under2m,
+            };
+            let ep = ModalRenderPlan::for_family(&enroll, fam).expect("enroll content");
+            check_fit(&ep, geom, "ENROLL OPEN");
         }
     }
 }

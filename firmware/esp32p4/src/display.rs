@@ -1283,6 +1283,9 @@ impl DisplaySink for Rm69a10Display<'_> {
                     draw_button(fb, 24, 1090, 124, 98, p.red, "REJ", &p);
                     draw_button(fb, 156, 1090, 124, 98, p.green, "OK+", &p);
                 }
+                kestrel_bench_app::ui_modal::UiModal::EnrollOpen { .. } => {
+                    draw_button(fb, 24, 1090, 124, 98, p.red, "REJ", &p);
+                }
                 _ => {}
             }
 

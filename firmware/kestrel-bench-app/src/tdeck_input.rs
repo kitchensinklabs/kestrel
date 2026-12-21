@@ -658,13 +658,16 @@ pub struct TDeckClickContext {
     pub fault_mode: bool,
     pub pending_pairing: bool,
     pub pending_confirm: bool,
+    /// `true` when `ENROLL OPEN` is currently active (permits short-tap cancel without leaking to
+    /// dashboard actions).
+    pub enroll_open: bool,
     pub since_last_press_ms: u64,
 }
 
 /// Action dispatched when T-Deck's trackball center click (`GPIO0`) is released.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TDeckClickAction {
-    /// No action (short bounce, cooldown, or non-confirm modal like `EnrollOpen` / short `FaultWipe`).
+    /// No action (short bounce, cooldown, or non-confirm modal like short `FaultWipe`).
     None,
     /// `FaultWipe` `>= 5 s` continuous hold -> trigger factory reset recovery.
     FactoryResetWipe,
@@ -676,6 +679,8 @@ pub enum TDeckClickAction {
     ConfirmPendingAction,
     /// `ActionConfirm` `25..400 ms` tap -> reject pending physical confirm (if armed after draw).
     RejectPendingAction,
+    /// `EnrollOpen` short tap (`25..3000 ms`) -> cancel enrollment window and return to dashboard.
+    CancelEnrollWindow,
     /// Dashboard (`!modal_active`) `>= 3 s` hold -> open enrollment window.
     OpenEnrollWindow,
     /// Dashboard (`!modal_active`) short click (`>= 25 ms`, cooldown satisfied) on `ui_page`.
@@ -686,7 +691,8 @@ pub enum TDeckClickAction {
 ///
 /// While ANY focus modal is active (`ctx.modal_active == true`), dashboard actions
 /// (`OpenEnrollWindow`, `DashboardClick` including Page 3 `GW BRIDGE`) are strictly unreachable:
-/// only `FaultWipe` (`>= 5 s`), `PairingSasKey`, and `ActionConfirm` modal gestures can fire.
+/// only `FaultWipe` (`>= 5 s`), `PairingSasKey`, `ActionConfirm`, and `EnrollOpen` short-tap
+/// cancel modal gestures can fire.
 #[must_use]
 pub const fn classify_tdeck_click_release(
     held_ms: u64,
@@ -710,9 +716,15 @@ pub const fn classify_tdeck_click_release(
         } else {
             TDeckClickAction::None
         }
+    } else if ctx.enroll_open && !ctx.fault_mode {
+        if held_ms >= TDECK_CLICK_MIN_MS && held_ms < TDECK_CLICK_ENROLL_HOLD_MS {
+            TDeckClickAction::CancelEnrollWindow
+        } else {
+            TDeckClickAction::None
+        }
     } else if ctx.modal_active || ctx.pressed_under_modal {
-        // Under FaultWipe (< 5 s), EnrollOpen, or a press that started under a modal which
-        // expired before release (`T-1`), ball clicks NEVER leak to dashboard controls.
+        // Under FaultWipe (< 5 s) or a press that started under a modal which expired before
+        // release (`T-1`), ball clicks NEVER leak to dashboard controls.
         TDeckClickAction::None
     } else if held_ms >= TDECK_CLICK_ENROLL_HOLD_MS {
         TDeckClickAction::OpenEnrollWindow
@@ -1024,6 +1036,7 @@ mod tests {
             fault_mode: false,
             pending_pairing: false,
             pending_confirm: true,
+            enroll_open: false,
             since_last_press_ms: 1_000,
         };
         assert_eq!(
@@ -1039,6 +1052,8 @@ mod tests {
             TDeckClickAction::None
         );
 
+        // Under EnrollOpen, short tap cancels the enroll window cleanly (never leaking to Page 3
+        // GW BRIDGE!), while bounce (< 25 ms) and >= 3 s hold stay None.
         let enroll_modal_ctx = TDeckClickContext {
             ui_page: 3,
             modal_active: true,
@@ -1046,10 +1061,27 @@ mod tests {
             fault_mode: false,
             pending_pairing: false,
             pending_confirm: false,
+            enroll_open: true,
             since_last_press_ms: 1_000,
         };
         assert_eq!(
+            classify_tdeck_click_release(24, enroll_modal_ctx),
+            TDeckClickAction::None
+        );
+        assert_eq!(
+            classify_tdeck_click_release(25, enroll_modal_ctx),
+            TDeckClickAction::CancelEnrollWindow
+        );
+        assert_eq!(
             classify_tdeck_click_release(100, enroll_modal_ctx),
+            TDeckClickAction::CancelEnrollWindow
+        );
+        assert_eq!(
+            classify_tdeck_click_release(2_999, enroll_modal_ctx),
+            TDeckClickAction::CancelEnrollWindow
+        );
+        assert_eq!(
+            classify_tdeck_click_release(3_000, enroll_modal_ctx),
             TDeckClickAction::None
         );
         assert_eq!(
@@ -1064,6 +1096,7 @@ mod tests {
             fault_mode: true,
             pending_pairing: false,
             pending_confirm: false,
+            enroll_open: false,
             since_last_press_ms: 1_000,
         };
         assert_eq!(
@@ -1074,6 +1107,15 @@ mod tests {
             classify_tdeck_click_release(5_000, fault_ctx),
             TDeckClickAction::FactoryResetWipe
         );
+        // Fault mode takes strict precedence even if enroll_open were ever passed true.
+        let fault_with_enroll = TDeckClickContext {
+            enroll_open: true,
+            ..fault_ctx
+        };
+        assert_eq!(
+            classify_tdeck_click_release(100, fault_with_enroll),
+            TDeckClickAction::None
+        );
 
         let dash_ctx = TDeckClickContext {
             ui_page: 3,
@@ -1082,6 +1124,7 @@ mod tests {
             fault_mode: false,
             pending_pairing: false,
             pending_confirm: false,
+            enroll_open: false,
             since_last_press_ms: 250,
         };
         assert_eq!(
@@ -1106,6 +1149,7 @@ mod tests {
             fault_mode: false,
             pending_pairing: false,
             pending_confirm: false,
+            enroll_open: false,
             since_last_press_ms: 1_000,
         };
         assert_eq!(
@@ -1125,6 +1169,7 @@ mod tests {
             fault_mode: false,
             pending_pairing: false,
             pending_confirm: false,
+            enroll_open: false,
             since_last_press_ms: 1_000,
         };
         assert_eq!(
@@ -1143,6 +1188,7 @@ mod tests {
             fault_mode: false,
             pending_pairing: true,
             pending_confirm: false,
+            enroll_open: true,
             since_last_press_ms: 1_000,
         };
         assert_eq!(
