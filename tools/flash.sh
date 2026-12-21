@@ -182,9 +182,24 @@ case "$BOARD" in
     FEATS="${BOARD}"
     [[ "$BENCH_DEV" -eq 1 ]] && FEATS="${BOARD},bench-dev"
     echo "[flash.sh] Building nRF52840 release firmware (--features ${FEATS})..."
-    (cd "${ROOT_DIR}/firmware/nrf52840" && cargo build --release --no-default-features --features "${FEATS}")
+    # Strip build-host home/workspace/Cargo-registry prefixes from shipped `.rodata` panic paths.
+    # Passed via `--config` array concatenation (NEVER `RUSTFLAGS`, which would replace `-Tlink.x`).
+    # `rustc --remap-path-prefix` is last-match-wins: broadest ($HOME) first, most specific last.
+    CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
+    NRF_REMAP_FLAGS="\"--remap-path-prefix=${HOME}=/h\", \"--remap-path-prefix=${ROOT_DIR}=/k\", \"--remap-path-prefix=${CARGO_HOME_DIR}/registry/src=/c\""
+    for idx in "${CARGO_HOME_DIR}"/registry/src/*; do
+      [[ -d "$idx" ]] && NRF_REMAP_FLAGS="${NRF_REMAP_FLAGS}, \"--remap-path-prefix=${idx}=/c\""
+    done
+    (cd "${ROOT_DIR}/firmware/nrf52840" && cargo build --release --no-default-features --features "${FEATS}" \
+      --config "target.thumbv7em-none-eabihf.rustflags=[${NRF_REMAP_FLAGS}]")
     NRF_TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/firmware/nrf52840/target}"
     ELF="${NRF_TARGET_DIR}/thumbv7em-none-eabihf/release/kestrel-fw-nrf52840"
+    if command -v strings >/dev/null 2>&1; then
+      if strings "$ELF" | grep -qE '/home/|/Users/|\.cargo/registry'; then
+        echo "[flash.sh] ERROR: build-host path leaked into nRF52840 ELF ($ELF)" >&2
+        exit 1
+      fi
+    fi
     TMP_DIR="$(mktemp -d)"
     trap 'rm -rf "$TMP_DIR"' EXIT
     OBJCOPY="$(command -v objcopy || command -v arm-none-eabi-objcopy || command -v llvm-objcopy || find "${HOME}/.rustup" -name llvm-objcopy 2>/dev/null | head -n 1 || true)"

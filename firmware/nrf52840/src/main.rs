@@ -111,10 +111,11 @@ const GPREGRET2_WIPE_INCOMPLETE_SENTINEL: u8 =
 const POWER_INTEN_MASK: u32 = 0x0000_03E4;
 
 const DIRTY_BOOT_MAGIC: u32 = 0x4B53_4432; // "KSD2" (56-byte layout with ICSR/ISPR/IABR)
-const FAULT_RECORD_MAGIC: u32 = 0x4B53_4652; // "KSFR"
-const FAULT_KIND_HARDFAULT: u32 = 1;
-const FAULT_KIND_DEFAULT_IRQ: u32 = 2;
-const FAULT_KIND_PANIC: u32 = 3;
+
+use kestrel_bench_app::fault_record::{
+    DtrBootDiagGate, DtrEdgeTracker, FaultRecord, CDC_REQ_SET_CONTROL_LINE_STATE,
+    FAULT_KIND_DEFAULT_IRQ, FAULT_KIND_HARDFAULT, FAULT_KIND_PANIC,
+};
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -236,37 +237,6 @@ impl DirtyBootSnapshot {
     }
 }
 
-/// Best-effort diagnostic record in `.uninit` RAM (`KC-121`) so fault kind/IRQ may remain
-/// readable on the next boot when RAM survives a reset and is not overwritten by a bootloader.
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct FaultRecord {
-    magic: u32,
-    kind: u32,
-    irqn: i32,
-    checksum: u32,
-}
-
-impl FaultRecord {
-    const fn compute_checksum(magic: u32, kind: u32, irqn: i32) -> u32 {
-        (magic ^ kind ^ (irqn as u32)).wrapping_add(0x85EB_CA6B)
-    }
-
-    const fn new(kind: u32, irqn: i32) -> Self {
-        Self {
-            magic: FAULT_RECORD_MAGIC,
-            kind,
-            irqn,
-            checksum: Self::compute_checksum(FAULT_RECORD_MAGIC, kind, irqn),
-        }
-    }
-
-    const fn is_valid(&self) -> bool {
-        self.magic == FAULT_RECORD_MAGIC
-            && self.checksum == Self::compute_checksum(self.magic, self.kind, self.irqn)
-    }
-}
-
 /// Retained across `SCB::sys_reset()` in `.uninit` (untouched by `cortex-m-rt` `.bss` zeroing)
 /// so the post-cleanup boot banner reports exact raw handover registers (`KC-112`). `GPREGRET2`
 /// bits remain the hardware loop-guard record even if a bootloader overwrites RAM.
@@ -306,12 +276,11 @@ fn read_power_events_mask() -> u32 {
     m
 }
 
-fn fault_halt_with_flag(flag: u8, kind: u32, irqn: i32) -> ! {
+fn fault_halt_with_record(flag: u8, rec: FaultRecord) -> ! {
     cortex_m::interrupt::disable();
-    // Record fault marker in BOTH `.uninit` RAM (`KC-121`, best-effort across soft reset when RAM
-    // is retained) and `GPREGRET2`, and drop the USB D+ pull-up so a halted processor cleanly
+    // Record fault marker in BOTH `.uninit` RAM (`KC-121`, best-effort across soft/pin reset when
+    // RAM is retained) and `GPREGRET2`, and drop the USB D+ pull-up so a halted processor cleanly
     // disconnects instead of leaving a stale host device handle.
-    let rec = FaultRecord::new(kind, irqn);
     unsafe {
         core::ptr::write_volatile(
             core::ptr::addr_of_mut!(FAULT_RECORD).cast::<FaultRecord>(),
@@ -330,21 +299,29 @@ fn fault_halt_with_flag(flag: u8, kind: u32, irqn: i32) -> ! {
 }
 
 #[panic_handler]
-fn kestrel_panic(_info: &core::panic::PanicInfo<'_>) -> ! {
-    fault_halt_with_flag(GPREGRET2_PANIC_FLAG, FAULT_KIND_PANIC, 0)
+fn kestrel_panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    // Minimal panic path: zero formatting, zero allocation, copies sanitized inline file + line/col
+    // (or line=0 when location is unavailable) into `.uninit` `FAULT_RECORD`.
+    let rec = match info.location() {
+        Some(loc) => FaultRecord::panic(Some(loc.file()), loc.line(), loc.column()),
+        None => FaultRecord::panic(None, 0, 0),
+    };
+    fault_halt_with_record(GPREGRET2_PANIC_FLAG, rec)
 }
 
 #[cortex_m_rt::exception]
 unsafe fn HardFault(_ef: &cortex_m_rt::ExceptionFrame) -> ! {
-    fault_halt_with_flag(GPREGRET2_HARDFAULT_FLAG, FAULT_KIND_HARDFAULT, -13)
+    fault_halt_with_record(
+        GPREGRET2_HARDFAULT_FLAG,
+        FaultRecord::new_non_panic(FAULT_KIND_HARDFAULT, -13),
+    )
 }
 
 #[cortex_m_rt::exception]
 unsafe fn DefaultHandler(irqn: i16) {
-    fault_halt_with_flag(
+    fault_halt_with_record(
         GPREGRET2_DEFAULT_IRQ_FLAG,
-        FAULT_KIND_DEFAULT_IRQ,
-        i32::from(irqn),
+        FaultRecord::new_non_panic(FAULT_KIND_DEFAULT_IRQ, i32::from(irqn)),
     )
 }
 
@@ -393,8 +370,11 @@ impl embassy_nrf::interrupt::typelevel::Handler<embassy_nrf::interrupt::typeleve
 
 static USB_CONFIGURED: AtomicBool = AtomicBool::new(false);
 static USB_RECOVER_COUNT: AtomicU32 = AtomicU32::new(0);
-#[cfg(feature = "dev-1200-dfu")]
-static NRF_BOOT_DIAG: Mutex<CriticalSectionRawMutex, RefCell<heapless::String<512>>> =
+static USB_DTR_RISING_EDGES: AtomicU32 = AtomicU32::new(0);
+/// Dedicated boot-diagnostic buffer (`[KESTREL NRF_BOOT]`, held across the entire boot and
+/// re-emitted on every caught USB-CDC DTR `false -> true` port-open edge so post-halt `file:line`
+/// sites never drop before the host opens `/dev/ttyACM*`).
+static NRF_BOOT_DIAG: Mutex<CriticalSectionRawMutex, RefCell<heapless::String<640>>> =
     Mutex::new(RefCell::new(heapless::String::new()));
 
 #[inline(never)]
@@ -417,7 +397,7 @@ fn log_nrf_boot_diag(
     prev_raw_snap: Option<DirtyBootSnapshot>,
     prev_fault_ram: Option<FaultRecord>,
 ) {
-    let mut boot_diag = heapless::String::<512>::new();
+    let mut boot_diag = heapless::String::<640>::new();
     let _ = write!(
         boot_diag,
         "[KESTREL NRF_BOOT] resetreas=0x{:08x} iser0=0x{:08x} iser1=0x{:08x} pwrclk_ien=0x{:08x} usbd_en={} cleaned={} prev_dirty=0x{:x} prev_hf={} prev_dirq={} prev_panic={} usbreg=0x{:02x} wipe_ram={} wipe_gpreg={} wipe_boots={}",
@@ -444,7 +424,17 @@ fn log_nrf_boot_diag(
             let _ = write!(boot_diag, " fault_ram=dirq({})", f.irqn);
         }
         Some(f) if f.kind == FAULT_KIND_PANIC => {
-            let _ = write!(boot_diag, " fault_ram=panic");
+            if let Some(file) = f.file_str() {
+                let _ = write!(
+                    boot_diag,
+                    " fault_ram=panic loc={}:{}:{}",
+                    file, f.line, f.col
+                );
+            } else if f.line != 0 {
+                let _ = write!(boot_diag, " fault_ram=panic loc=?:{}:{}", f.line, f.col);
+            } else {
+                let _ = write!(boot_diag, " fault_ram=panic");
+            }
         }
         _ => {}
     }
@@ -469,13 +459,11 @@ fn log_nrf_boot_diag(
         let _ = write!(boot_diag, " prev_raw=lost");
     }
     let _ = write!(boot_diag, "\r\n");
-    #[cfg(feature = "dev-1200-dfu")]
     NRF_BOOT_DIAG.lock(|d| {
         let mut slot = d.borrow_mut();
         slot.clear();
         let _ = slot.push_str(boot_diag.as_str());
     });
-    console_log(boot_diag.as_str());
 }
 
 /// Force nRF52840 USBD out of `LOWPOWER` back to `ForceNormal` using the Nordic Errata 171
@@ -512,16 +500,48 @@ fn usbd_force_normal_wakeup() {
     }
 }
 
-struct KestrelUsbHandler;
+struct KestrelUsbHandler {
+    dtr_tracker: DtrEdgeTracker,
+}
+
+impl KestrelUsbHandler {
+    const fn new() -> Self {
+        Self {
+            dtr_tracker: DtrEdgeTracker::new(),
+        }
+    }
+}
 
 impl embassy_usb::Handler for KestrelUsbHandler {
     fn reset(&mut self) {
         USB_CONFIGURED.store(false, Ordering::Release);
+        self.dtr_tracker.on_usb_reset();
         usbd_force_normal_wakeup();
     }
 
     fn configured(&mut self, configured: bool) {
         USB_CONFIGURED.store(configured, Ordering::Release);
+        if !configured {
+            self.dtr_tracker.on_usb_reset();
+        }
+    }
+
+    fn control_out(
+        &mut self,
+        req: embassy_usb::control::Request,
+        _data: &[u8],
+    ) -> Option<embassy_usb::control::OutResponse> {
+        // Registered before `CdcAcmClass` so every `SET_CONTROL_LINE_STATE` (0x22) is observed
+        // synchronously at arrival (catching sub-millisecond `open() -> TIOCMBIC` pulses while
+        // ignoring RTS-only toggles), then returns `None` so `CdcAcmClass` accepts it normally.
+        if req.request_type == embassy_usb::control::RequestType::Class
+            && req.recipient == embassy_usb::control::Recipient::Interface
+            && req.request == CDC_REQ_SET_CONTROL_LINE_STATE
+            && self.dtr_tracker.on_control_line_state(req.value)
+        {
+            USB_DTR_RISING_EDGES.fetch_add(1, Ordering::Release);
+        }
+        None
     }
 
     fn suspended(&mut self, suspended: bool) {
@@ -1569,8 +1589,10 @@ async fn usb_cdc_io_task(
     let mut rx_buf = [0u8; 64];
     let mut tx_buf = [0u8; 64];
     let mut cmd_line = [0u8; 24];
+    let mut tx_gate = DtrBootDiagGate::new();
     loop {
         cdc.wait_connection().await;
+        tx_gate.on_usb_disconnect();
         let mut cmd_len: usize = 0;
         loop {
             // Security (KST-10): silent 1200-baud auto-DFU is enabled only with `dev-1200-dfu`
@@ -1581,15 +1603,22 @@ async fn usb_cdc_io_task(
                 flush_kenc_and_reset(&mut cdc, Some(DFU_MAGIC_DEFAULT)).await;
             }
 
-            let (tx_n, more_pending) = USB_TX_RING.lock(|r| {
-                let mut ring = r.borrow_mut();
-                let n = ring.pop_chunk(&mut tx_buf);
-                let more = !ring.is_empty();
-                (n, more)
+            // Hold initial boot TX until the first caught DTR rising edge (or any RX byte),
+            // re-emitting `NRF_BOOT_DIAG` intact on every caught `false -> true` DTR edge and
+            // never withholding `USB_TX_RING` after release (including when `kestrel-cli` clears
+            // DTR/RTS via `TIOCMBIC` immediately after `open()`).
+            let edges = USB_DTR_RISING_EDGES.load(Ordering::Acquire);
+            let (tx_n, more_pending) = NRF_BOOT_DIAG.lock(|d| {
+                let diag = d.borrow();
+                USB_TX_RING.lock(|r| {
+                    let mut ring = r.borrow_mut();
+                    tx_gate.next_tx_chunk(edges, diag.as_bytes(), &mut ring, &mut tx_buf)
+                })
             });
             if tx_n > 0 {
                 if let Some(chunk) = tx_buf.get(..tx_n) {
                     if cdc.write_packet(chunk).await.is_err() {
+                        tx_gate.on_usb_disconnect();
                         break;
                     }
                 }
@@ -1600,11 +1629,14 @@ async fn usb_cdc_io_task(
 
             match embassy_futures::select::select(
                 cdc.read_packet(&mut rx_buf),
-                Timer::after(Duration::from_millis(8)),
+                Timer::after(Duration::from_millis(if more_pending { 1 } else { 8 })),
             )
             .await
             {
                 embassy_futures::select::Either::First(Ok(n)) => {
+                    if n > 0 {
+                        tx_gate.on_rx_activity();
+                    }
                     let rx_slice = rx_buf.get(..n).unwrap_or(&[]);
                     let mut trigger_reset: Option<Option<u8>> = None;
                     let mut print_nrf_boot = false;
@@ -2173,7 +2205,7 @@ async fn main(spawner: Spawner) {
             &mut [],
             CONTROL_BUF.init([0u8; 64]),
         );
-        builder.handler(USB_HANDLER.init(KestrelUsbHandler));
+        builder.handler(USB_HANDLER.init(KestrelUsbHandler::new()));
         let cdc = CdcAcmClass::new(&mut builder, CDC_STATE.init(CdcState::new()), 64);
         let usb = builder.build();
         #[allow(clippy::expect_used)] // Boot-time USB task spawn: fail-fast.
