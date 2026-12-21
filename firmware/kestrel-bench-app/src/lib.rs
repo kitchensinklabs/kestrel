@@ -9,7 +9,15 @@
 #![forbid(unsafe_code)]
 
 pub mod companion_srv;
+pub mod fault_record;
 pub mod splash;
+
+#[cfg(feature = "debug-plaintext-cli")]
+#[inline(never)]
+#[allow(clippy::panic)]
+fn trigger_panic_test() -> ! {
+    panic!("kestrel_panic_test");
+}
 pub mod storage;
 pub mod tdeck_input;
 pub mod ubx;
@@ -14300,6 +14308,11 @@ impl<
                 // Handled directly by the nRF52840 USB-CDC transport (`dev-1200-dfu`); accepted
                 // silently here so the board transport can forward every console byte losslessly
                 // without emitting `unknown_cmd=nrf_boot`.
+            }
+            "panic_test" => {
+                // Bench-dev-only panic-location verification trigger (`debug-plaintext-cli`);
+                // compiled completely out of `prod` builds (verified 0 hits in prod ELF).
+                trigger_panic_test();
             }
             _ => {
                 let _ = writeln!(

@@ -92,8 +92,31 @@ jobs:
           for feat in techo "techo,ble-peripheral" "techo-lite,ble-peripheral" "dongle,ble-peripheral" "dongle-nordic,ble-peripheral" "techo,bench-dev"; do
             (cd firmware/nrf52840 && BINDGEN_EXTRA_CLANG_ARGS="-isystem /usr/include/newlib" cargo clippy --locked --no-default-features --features "$feat" -- -D warnings)
           done
+          # Reusable shipped-image privacy gate (extended to ESP32-S3/P4 in follow-up PR).
+          check_no_host_paths() {
+            local label="$1"
+            local elf_path="$2"
+            local ro_tmp
+            ro_tmp=$(mktemp)
+            llvm-objcopy -O binary --only-section=.rodata "$elf_path" "$ro_tmp"
+            if strings "$ro_tmp" | grep -qE '/home/|/Users/|\.cargo/registry'; then
+              echo "PRIVACY FAIL ($label): build-host path leaked into .rodata"
+              rm -f "$ro_tmp"
+              exit 1
+            fi
+            rm -f "$ro_tmp"
+            if strings "$elf_path" | grep -qE '/home/|/Users/|\.cargo/registry'; then
+              echo "PRIVACY FAIL ($label): build-host path leaked into ELF"
+              exit 1
+            fi
+          }
+          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          NRF_REMAP_FLAGS="\"--remap-path-prefix=${HOME}=/h\", \"--remap-path-prefix=${PWD}=/k\", \"--remap-path-prefix=${CARGO_HOME_DIR}/registry/src=/c\""
+          for idx in "${CARGO_HOME_DIR}"/registry/src/*; do
+            [ -d "$idx" ] && NRF_REMAP_FLAGS="${NRF_REMAP_FLAGS}, \"--remap-path-prefix=${idx}=/c\""
+          done
           for feat in techo techo-lite dongle dongle-nordic "techo,bench-dev" "techo-lite,bench-dev" "dongle,bench-dev" "dongle,ble-peripheral" "dongle-nordic,ble-peripheral" "techo,ble-peripheral" "techo-lite,ble-peripheral"; do
-            (cd firmware/nrf52840 && BINDGEN_EXTRA_CLANG_ARGS="-isystem /usr/include/newlib" cargo rustc --locked --release --no-default-features --features "$feat" --config profile.release.strip=false --config profile.release.debug=1 -- -D warnings)
+            (cd firmware/nrf52840 && BINDGEN_EXTRA_CLANG_ARGS="-isystem /usr/include/newlib" cargo rustc --locked --release --no-default-features --features "$feat" --config "target.thumbv7em-none-eabihf.rustflags=[${NRF_REMAP_FLAGS}]" --config profile.release.strip=false --config profile.release.debug=1 -- -D warnings)
             elf="firmware/nrf52840/target/thumbv7em-none-eabihf/release/kestrel-fw-nrf52840"
             python3 tools/check_stack_frames.py --max-pct 25 --min-stack-region-bytes 81920 "$elf"
             # KC-96: Verify exact .vector_table link address (0x00001000 for dongle-nordic*, 0x00026000 for Adafruit targets).
@@ -106,6 +129,16 @@ jobs:
               echo "KC-96 FAIL ($feat): .vector_table address is 0x$vt_addr, expected 0x$expected"
               exit 1
             fi
+            check_no_host_paths "nrf52840:$feat" "$elf"
+            case "$feat" in
+              *bench-dev*) ;;
+              *)
+                if strings "$elf" | grep -qE 'panic_test|kestrel_panic_test'; then
+                  echo "PROD GATE FAIL ($feat): panic_test leaked into prod ELF"
+                  exit 1
+                fi
+                ;;
+            esac
             echo "[PASS] $feat .vector_table=0x$vt_addr"
           done
           (cd firmware/esp32p4 && cargo clippy --locked -- -D warnings && cargo clippy --locked --features bench-dev -- -D warnings)

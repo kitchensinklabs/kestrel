@@ -16415,3 +16415,31 @@ fn wipe_s2_y07_y08_unopened_boot_latch_blocks_old_identity_and_recovers_clean() 
         );
     }
 }
+
+#[cfg(not(feature = "debug-plaintext-cli"))]
+#[test]
+fn panic_info_pr_prod_refuses_panic_test_and_nrf_boot_plaintext() {
+    let mut r = rig("t-echo", NodeRole::Client);
+    r.clear_out();
+    r.serial_line("panic_test");
+    assert!(
+        r.out().contains("plaintext_cli_disabled"),
+        "prod must refuse panic_test without panicking; out={}",
+        r.out()
+    );
+    r.clear_out();
+    r.serial_line("nrf_boot");
+    assert!(
+        r.out().contains("plaintext_cli_disabled"),
+        "prod must refuse nrf_boot plaintext command; out={}",
+        r.out()
+    );
+}
+
+#[cfg(feature = "debug-plaintext-cli")]
+#[test]
+#[should_panic(expected = "kestrel_panic_test")]
+fn panic_info_pr_bench_dev_panic_test_triggers_panic() {
+    let mut r = rig("t-echo", NodeRole::Client);
+    r.serial_line("panic_test");
+}
