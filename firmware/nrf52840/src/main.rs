@@ -817,8 +817,11 @@ fn slot_bit_for_page(page: usize) -> u8 {
     }
 }
 
+/// RAM mirror of the 5 KENC NVMC pages (`20 KiB`). Zero-initialized so it resides in `.bss`
+/// (saving `20,480 B` of `.data` FLASH) and populated from physical flash by
+/// `enable_mpsl_runtime_flash()` before `KENC_MPSL_MODE` is ever enabled.
 static KENC_MIRROR: Mutex<CriticalSectionRawMutex, RefCell<[u8; KENC_TOTAL_BYTES]>> =
-    Mutex::new(RefCell::new([0xFFu8; KENC_TOTAL_BYTES]));
+    Mutex::new(RefCell::new([0u8; KENC_TOTAL_BYTES]));
 static KENC_DIRTY_MASK: AtomicU8 = AtomicU8::new(0);
 static KENC_FLUSH_BUSY: AtomicBool = AtomicBool::new(false);
 static KENC_MPSL_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -1026,6 +1029,7 @@ fn enable_mpsl_runtime_flash(spawner: Spawner, mut flash: MpslFlash<'static>) {
     let mut initial_flash_gens = [None, None];
     KENC_MIRROR.lock(|m| {
         let mut mirror = m.borrow_mut();
+        mirror.fill(0xFF);
         if flash.read(KENC_BASE_OFFSET, &mut mirror[..]).is_err() {
             KENC_FLUSH_FAULT.store(true, Ordering::Release);
         } else {
