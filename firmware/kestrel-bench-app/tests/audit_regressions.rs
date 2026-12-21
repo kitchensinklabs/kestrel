@@ -16443,3 +16443,171 @@ fn panic_info_pr_bench_dev_panic_test_triggers_panic() {
     let mut r = rig("t-echo", NodeRole::Client);
     r.serial_line("panic_test");
 }
+
+#[test]
+fn polish_batch_enroll_short_tap_cancel_and_factory_reset_modals() {
+    use kestrel_bench_app::ui_modal::{
+        ControlPointer, DisplayFamily, ModalLedPattern, ModalRenderPlan, ModalSeverity, UiModal,
+    };
+
+    // 1. ENROLL OPEN short-tap cancel closes the window, logs user_cancel, and returns to Dashboard.
+    let mut r = rig("t-echo-lite", NodeRole::Client);
+    assert!(!r.app.is_enroll_window_open_now());
+    assert!(!r.app.cancel_enroll_window());
+    assert!(r.app.open_enroll_window());
+    assert!(r.app.is_enroll_window_open_now());
+    assert!(matches!(
+        r.app.active_ui_modal(),
+        UiModal::EnrollOpen { .. }
+    ));
+
+    r.clear_out();
+    assert!(r.app.cancel_enroll_window());
+    assert!(!r.app.is_enroll_window_open_now());
+    assert_eq!(r.app.active_ui_modal(), UiModal::Dashboard);
+    assert!(
+        r.out()
+            .contains("[KESTREL ENROLL] window=closed reason=user_cancel"),
+        "cancel_enroll_window must log user_cancel; out={}",
+        r.out()
+    );
+    // Repeated cancel when already closed must return false.
+    assert!(!r.app.cancel_enroll_window());
+
+    // 2. While a pairing SAS handshake is active inside the enroll window, cancel_enroll_window
+    //    must refuse (leaving the pairing modal intact so SAS reject/confirm owns the button).
+    assert!(r.app.open_enroll_window());
+    let mut hs = CompanionHandshakeV2::new_initiator([0x51; 32], [0x52; 32], [0x53; 16]).unwrap();
+    let mut m1 = [0u8; 32];
+    let n1 = hs.write_msg1(&mut m1).unwrap();
+    r.serial_line(&format!("@KS XX1V2 {}", hex(&m1[..n1])));
+    let out = r.out();
+    let xx2_hex = out
+        .lines()
+        .find_map(|l| l.strip_prefix("@KS XX2V2 "))
+        .expect("expected @KS XX2V2");
+    let m2 = unhex(xx2_hex);
+    hs.read_msg2(&m2).unwrap();
+    let mut m3 = [0u8; 80];
+    let (n3, _reveal) = hs.write_msg3(&mut m3).unwrap();
+    r.serial_line(&format!("@KS XX3V2 {}", hex(&m3[..n3])));
+    assert!(r.app.has_pending_companion_pairing());
+    assert!(
+        !r.app.cancel_enroll_window(),
+        "cancel_enroll_window must not fire while SAS pairing is pending"
+    );
+    assert!(r.app.has_pending_companion_pairing());
+
+    // 2b (kills P2): While a non-SAS physical confirm (`ActionConfirm`, e.g. `BondedWipe`) is
+    //    armed inside an open enroll window, `cancel_enroll_window` MUST refuse and leave both
+    //    the confirm modal and the enroll window intact.
+    {
+        let mut r2 = rig("t-echo-lite", NodeRole::Client);
+        let mut sess = pair_companion(&mut r2, 0x54);
+        assert!(r2.app.open_enroll_window());
+        assert!(r2.app.is_enroll_window_open_now());
+        assert_eq!(
+            companion_cmd(&mut r2, &mut sess, "wipe"),
+            "ok confirm_on_device"
+        );
+        assert!(r2.app.has_pending_confirm());
+        assert!(r2.app.is_enroll_window_open_now());
+        assert!(
+            !r2.app.cancel_enroll_window(),
+            "P2: cancel_enroll_window must refuse while non-SAS pending_confirm is armed"
+        );
+        assert!(r2.app.is_enroll_window_open_now());
+        assert!(matches!(
+            r2.app.active_ui_modal(),
+            UiModal::ActionConfirm { .. }
+        ));
+    }
+
+    // 3. Async MPSL wipe progression: Pending -> WIPING FLASH (Caution, never DONE / never STORAGE
+    //    FAULT) -> Complete -> FACTORY RESET (Info, DONE / REBOOTING..., no !STORAGE FAULT / WIPE)
+    //    across Recovery, Companion (kills P13), and debug-CLI wipe paths.
+    let store = Rc::new(RefCell::new(StoreState::default()));
+    let mut rw = rig_with_store("t-echo-lite", NodeRole::Client, store.clone());
+    store.borrow_mut().wipe_flush_state = kestrel_bench_app::storage::WipeFlushState::Pending;
+    assert!(rw.app.trigger_factory_reset_recovery());
+    assert_eq!(rw.app.fault_mode(), Some("WIPING FLASH"));
+    let wiping_modal = rw.app.active_ui_modal();
+    let wiping_plan =
+        ModalRenderPlan::for_family(&wiping_modal, DisplayFamily::EpaperTEchoLite192x176)
+            .expect("wiping modal plan");
+    assert_eq!(wiping_plan.severity, ModalSeverity::Caution);
+    assert_eq!(wiping_plan.control_pointer, ControlPointer::None);
+    assert_eq!(wiping_plan.header.as_str(), "FACTORY RESET");
+    assert_eq!(wiping_plan.primary.as_str(), "WIPING FLASH...");
+    assert!(!wiping_plan.primary.as_str().contains("DONE"));
+
+    store.borrow_mut().wipe_flush_state = kestrel_bench_app::storage::WipeFlushState::Complete;
+    rw.sh.now.set(rw.sh.now.get().saturating_add(50));
+    rw.app.poll();
+    assert_eq!(rw.app.fault_mode(), Some("FACTORY RESET"));
+    let done_modal = rw.app.active_ui_modal();
+    assert_eq!(done_modal.led_pattern(), ModalLedPattern::Normal);
+    let done_plan = ModalRenderPlan::for_family(&done_modal, DisplayFamily::EpaperTEchoLite192x176)
+        .expect("factory reset done plan");
+    assert_eq!(done_plan.severity, ModalSeverity::Info);
+    assert_eq!(done_plan.control_pointer, ControlPointer::None);
+    assert_eq!(done_plan.header.as_str(), "FACTORY RESET");
+    assert_eq!(done_plan.primary.as_str(), "DONE");
+    assert_eq!(done_plan.secondary.as_str(), "REBOOTING...");
+    assert_eq!(done_plan.footer.as_str(), "STARTING FRESH");
+
+    // 3b (kills P13): Companion BondedWipe Pending -> WIPING FLASH -> Complete -> FACTORY RESET.
+    {
+        let cstore = Rc::new(RefCell::new(StoreState::default()));
+        let mut rc = rig_with_store("t-echo-lite", NodeRole::Client, cstore.clone());
+        let mut sess = pair_companion(&mut rc, 0x55);
+        cstore.borrow_mut().wipe_flush_state = kestrel_bench_app::storage::WipeFlushState::Pending;
+        assert_eq!(
+            companion_cmd(&mut rc, &mut sess, "wipe"),
+            "ok confirm_on_device"
+        );
+        let wseq = rc.app.pending_confirm_armed_on_press();
+        assert!(rc.app.confirm_pending_action_if_armed(wseq));
+        assert_eq!(
+            rc.app.fault_mode(),
+            Some("WIPING FLASH"),
+            "P13: companion Pending wipe must show WIPING FLASH before erase verifies"
+        );
+        let wp = ModalRenderPlan::for_family(
+            &rc.app.active_ui_modal(),
+            DisplayFamily::EpaperTEchoLite192x176,
+        )
+        .expect("companion wiping plan");
+        assert_eq!(wp.primary.as_str(), "WIPING FLASH...");
+
+        cstore.borrow_mut().wipe_flush_state = kestrel_bench_app::storage::WipeFlushState::Complete;
+        rc.sh.now.set(rc.sh.now.get().saturating_add(50));
+        rc.app.poll();
+        assert_eq!(rc.app.fault_mode(), Some("FACTORY RESET"));
+        let dp = ModalRenderPlan::for_family(
+            &rc.app.active_ui_modal(),
+            DisplayFamily::EpaperTEchoLite192x176,
+        )
+        .expect("companion done plan");
+        assert_eq!(dp.primary.as_str(), "DONE");
+        assert_eq!(dp.secondary.as_str(), "REBOOTING...");
+    }
+
+    // 3c: Debug-CLI `factory_reset` Pending -> WIPING FLASH -> Complete -> FACTORY RESET.
+    #[cfg(feature = "debug-plaintext-cli")]
+    {
+        let dstore = Rc::new(RefCell::new(StoreState::default()));
+        let mut rd = rig_with_store("t-echo-lite", NodeRole::Client, dstore.clone());
+        dstore.borrow_mut().wipe_flush_state = kestrel_bench_app::storage::WipeFlushState::Pending;
+        rd.serial_line("factory_reset");
+        assert_eq!(
+            rd.app.fault_mode(),
+            Some("WIPING FLASH"),
+            "debug-CLI Pending wipe must show WIPING FLASH before erase verifies"
+        );
+        dstore.borrow_mut().wipe_flush_state = kestrel_bench_app::storage::WipeFlushState::Complete;
+        rd.sh.now.set(rd.sh.now.get().saturating_add(50));
+        rd.app.poll();
+        assert_eq!(rd.app.fault_mode(), Some("FACTORY RESET"));
+    }
+}

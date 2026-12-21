@@ -1495,6 +1495,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         let _ = app.reject_pending_action_if_armed(armed_confirm);
                     } else if held >= 3_000 {
                         let _ = app.open_enroll_window();
+                    } else if held >= 35 && app.cancel_enroll_window() {
+                        // Short tap during ENROLL OPEN cancels the enroll window cleanly.
                     } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {
@@ -1927,6 +1929,7 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         fault_mode: app.is_fault_mode(),
                         pending_pairing: app.has_pending_companion_pairing(),
                         pending_confirm: app.has_pending_confirm(),
+                        enroll_open: app.is_enroll_window_open_now(),
                         since_last_press_ms: last_tb_press.elapsed().as_millis(),
                     };
                     match kestrel_bench_app::tdeck_input::classify_tdeck_click_release(
@@ -1953,6 +1956,10 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         }
                         kestrel_bench_app::tdeck_input::TDeckClickAction::RejectPendingAction => {
                             let _ = app.reject_pending_action_if_armed(armed_confirm);
+                            last_tb_press = Instant::now();
+                        }
+                        kestrel_bench_app::tdeck_input::TDeckClickAction::CancelEnrollWindow => {
+                            let _ = app.cancel_enroll_window();
                             last_tb_press = Instant::now();
                         }
                         kestrel_bench_app::tdeck_input::TDeckClickAction::OpenEnrollWindow => {
@@ -2209,6 +2216,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         let _ = app.reject_pending_action_if_armed(armed_confirm);
                     } else if held >= 3_000 {
                         let _ = app.open_enroll_window();
+                    } else if held >= 35 && app.cancel_enroll_window() {
+                        // Short tap during ENROLL OPEN cancels the enroll window cleanly.
                     } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {
@@ -2451,6 +2460,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         let _ = app.reject_pending_action_if_armed(armed_confirm);
                     } else if held >= 3_000 {
                         let _ = app.open_enroll_window();
+                    } else if held >= 35 && app.cancel_enroll_window() {
+                        // Short tap during ENROLL OPEN cancels the enroll window cleanly.
                     } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {
@@ -2701,6 +2712,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         let _ = app.reject_pending_action_if_armed(armed_confirm);
                     } else if held >= 3_000 {
                         let _ = app.open_enroll_window();
+                    } else if held >= 35 && app.cancel_enroll_window() {
+                        // Short tap during ENROLL OPEN cancels the enroll window cleanly.
                     } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {
@@ -3367,6 +3380,8 @@ async fn kestrel_main(hw: BoardPeripherals) {
                         let _ = app.reject_pending_action_if_armed(armed_confirm);
                     } else if held >= 3_000 {
                         let _ = app.open_enroll_window();
+                    } else if held >= 35 && app.cancel_enroll_window() {
+                        // Short tap during ENROLL OPEN cancels the enroll window cleanly.
                     } else if held >= 600 {
                         app.trigger_beacon();
                     } else if held >= 35 {

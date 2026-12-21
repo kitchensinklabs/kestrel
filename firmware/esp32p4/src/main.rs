@@ -921,6 +921,8 @@ fn run_event_loop<L: StatusLed, S: kestrel_bench_app::storage::PersistentStorage
                                                     Some(armed_seq),
                                                 );
                                             }
+                                        } else if app_ref.cancel_enroll_window() {
+                                            // Tap left modal bar during ENROLL OPEN cancels cleanly.
                                         } else if !modal_now && now >= pair_end_guard_until_ms {
                                             app_ref.trigger_beacon();
                                         }
