@@ -17,6 +17,107 @@ pub mod ui_modal;
 
 pub use ubx::{GnssHealth, JammingState, SpoofState};
 
+/// Fixed-point 2-decimal formatter for `snr_db` (`f32`), avoiding `core::fmt::float`
+/// (`dragon`/`grisu` ~14.5 KiB FLASH) while matching `format!("{v:.2}")` across all 256 SX126x
+/// quarter-dB inputs.
+struct FmtDec2(f32);
+
+impl core::fmt::Display for FmtDec2 {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let v = if self.0.is_finite() {
+            self.0.clamp(-100_000.0, 100_000.0)
+        } else {
+            0.0
+        };
+        let scaled = if v < 0.0 {
+            (v * 100.0 - 0.5) as i64
+        } else {
+            (v * 100.0 + 0.5) as i64
+        };
+        let neg = scaled < 0;
+        let abs = scaled.unsigned_abs();
+        if neg {
+            f.write_str("-")?;
+        }
+        write!(f, "{}.{:02}", abs / 100, abs % 100)
+    }
+}
+
+/// Exact IEEE-754 integer-decomposition 4-decimal formatter for `lat`/`lon` (`f64`), avoiding
+/// `core::fmt::float` (`dragon`/`grisu`) while matching `format!("{v:.4}")` bit-for-bit
+/// (exact round-half-to-even at `10^-4`, plus `NaN`, `inf`, `-inf`, `-0.0`, and subnormals).
+#[cfg(any(feature = "debug-plaintext-cli", test))]
+struct FmtDec4(f64);
+
+#[cfg(any(feature = "debug-plaintext-cli", test))]
+impl core::fmt::Display for FmtDec4 {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0.is_nan() {
+            return f.write_str("NaN");
+        }
+        let bits = self.0.to_bits();
+        let neg = (bits >> 63) != 0;
+        let exp_raw = ((bits >> 52) & 0x7FF) as i32;
+        if exp_raw == 0x7FF {
+            return f.write_str(if neg { "-inf" } else { "inf" });
+        }
+        if neg {
+            f.write_str("-")?;
+        }
+        let frac = bits & ((1u64 << 52) - 1);
+        if exp_raw == 0 {
+            // Zero or subnormal: |v| < 2^-1022 << 0.5e-4, always rounds to 0.0000.
+            return f.write_str("0.0000");
+        }
+        let exp = exp_raw - 1023;
+        // Exact magnitude = m * 2^(exp - 52) with 2^52 <= m < 2^53.
+        let m = (1u128 << 52) | u128::from(frac);
+        if exp > 52 {
+            let sh = (exp - 52) as u32;
+            let whole = if sh < 75 { m << sh } else { u128::MAX };
+            return write!(f, "{whole}.0000");
+        }
+        let shift = (52 - exp) as u32;
+        let quot: u128 = if shift >= 128 {
+            0
+        } else if shift == 0 {
+            m * 10_000
+        } else {
+            // Exact round-half-to-even of (m * 10_000) / 2^shift (`m * 10_000 < 2^67`).
+            let num = m * 10_000;
+            let q = num >> shift;
+            let mask = (1u128 << shift) - 1;
+            let rem = num & mask;
+            let half = 1u128 << (shift - 1);
+            if rem > half || (rem == half && (q & 1) == 1) {
+                q + 1
+            } else {
+                q
+            }
+        };
+        write!(f, "{}.{:04}", quot / 10_000, quot % 10_000)
+    }
+}
+
+/// Fixed-point LoRa bandwidth formatter (`500`, `250`, `125`, `62.5`) matching `f32` `Display`
+/// without pulling in `core::fmt::float`.
+struct FmtBwKhz(f32);
+
+impl core::fmt::Display for FmtBwKhz {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let tenths = if self.0.is_finite() && self.0 >= 0.0 {
+            (self.0 * 10.0 + 0.5) as u32
+        } else {
+            0
+        };
+        if tenths.is_multiple_of(10) {
+            write!(f, "{}", tenths / 10)
+        } else {
+            write!(f, "{}.{}", tenths / 10, tenths % 10)
+        }
+    }
+}
+
 /// nRF52840 USB-CDC TX ring capacity (`8 KiB`, `M1` SRAM trim; sized to hold the largest
 /// `@KS` companion reply plus a burst of diagnostic log lines without truncation).
 pub const NRF_USB_TX_RING_CAP: usize = 8192;
@@ -8138,7 +8239,7 @@ impl<
             prof.code,
             !self.ble_only,
             prof.frequency_hz,
-            prof.bandwidth_khz,
+            FmtBwKhz(prof.bandwidth_khz),
             prof.spreading_factor
         );
         Ok(())
@@ -9397,10 +9498,10 @@ impl<
         let Ok(hdr) = FrameHeader::decode(frame, rx_mtu) else {
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
-                "[KESTREL DROP] reason=InvalidHeader len={} rssi={} snr={:.2}",
+                "[KESTREL DROP] reason=InvalidHeader len={} rssi={} snr={}",
                 frame.len(),
                 rssi_dbm,
-                snr_db
+                FmtDec2(snr_db)
             );
             return;
         };
@@ -9414,11 +9515,11 @@ impl<
         if self.require_relayed && hops_taken == 0 {
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
-                "[KESTREL FILTER] ignored_direct_0hop type={:?} src={} rssi={} snr={:.2}",
+                "[KESTREL FILTER] ignored_direct_0hop type={:?} src={} rssi={} snr={}",
                 hdr.frame_type,
                 src_str,
                 rssi_dbm,
-                snr_db
+                FmtDec2(snr_db)
             );
             return;
         }
@@ -9686,11 +9787,11 @@ impl<
                 }
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL BEACON] peer={} hops={} rssi={} snr={:.2}",
+                    "[KESTREL BEACON] peer={} hops={} rssi={} snr={}",
                     src_str,
                     hops_taken,
                     rssi_dbm,
-                    snr_db
+                    FmtDec2(snr_db)
                 );
                 // KA-54: Only attribute the BLE piconet peer's NodeId from a direct 0-hop beacon
                 // arriving over BLE with immutable signed `hop_start == 0 && hop_limit == 0`
@@ -9770,12 +9871,12 @@ impl<
                         let mut w = ConsoleWriter(&mut self.console);
                         let _ = write!(
                             w,
-                            "[KESTREL DM_RX] transport={} from={} hops={} rssi={} snr={:.2} text=",
+                            "[KESTREL DM_RX] transport={} from={} hops={} rssi={} snr={} text=",
                             if via_ble { "BLE" } else { "LORA" },
                             src_str,
                             hops_taken,
                             rssi_dbm,
-                            snr_db
+                            FmtDec2(snr_db)
                         );
                         write_sanitized_log(&mut w, text);
                         let _ = writeln!(w);
@@ -9784,11 +9885,11 @@ impl<
                     {
                         let _ = writeln!(
                             ConsoleWriter(&mut self.console),
-                            "[KESTREL DM_RX] transport={} hops={} rssi={} snr={:.2}",
+                            "[KESTREL DM_RX] transport={} hops={} rssi={} snr={}",
                             if via_ble { "BLE" } else { "LORA" },
                             hops_taken,
                             rssi_dbm,
-                            snr_db
+                            FmtDec2(snr_db)
                         );
                     }
                     self.emit_json_chat_event(
@@ -10046,23 +10147,23 @@ impl<
                 #[cfg(feature = "debug-plaintext-cli")]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL SKD_RX] from={} grp={} sender_epoch={} hops={} rssi={} snr={:.2}",
+                    "[KESTREL SKD_RX] from={} grp={} sender_epoch={} hops={} rssi={} snr={}",
                     src_str,
                     group_idx,
                     sender_epoch,
                     hops_taken,
                     rssi_dbm,
-                    snr_db
+                    FmtDec2(snr_db)
                 );
                 #[cfg(not(feature = "debug-plaintext-cli"))]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL SKD_RX] grp={} sender_epoch={} hops={} rssi={} snr={:.2}",
+                    "[KESTREL SKD_RX] grp={} sender_epoch={} hops={} rssi={} snr={}",
                     group_idx,
                     sender_epoch,
                     hops_taken,
                     rssi_dbm,
-                    snr_db
+                    FmtDec2(snr_db)
                 );
             }
             RxEvent::SenderKeyUnchanged {
@@ -10185,29 +10286,30 @@ impl<
                         let mut w = ConsoleWriter(&mut self.console);
                         let _ = write!(
                             w,
-                            "[KESTREL GROUP_RX] transport={} from={} grp={} mode={} hops={} rssi={} snr={:.2} text=",
+                            "[KESTREL GROUP_RX] transport={} from={} grp={} mode={} hops={} rssi={} snr={} text=",
                             if via_ble { "BLE" } else { "LORA" },
                             src_str,
                             group_idx,
                             if individually_signed { "A-Ed25519" } else { "B-Sym" },
                             hops_taken,
                             rssi_dbm,
-                            snr_db
+                            FmtDec2(snr_db)
                         );
                         write_sanitized_log(&mut w, text);
                         let _ = writeln!(w);
                     }
                     #[cfg(not(feature = "debug-plaintext-cli"))]
                     {
-                        let _ = writeln!(
+                        let _ =
+                            writeln!(
                             ConsoleWriter(&mut self.console),
-                            "[KESTREL GROUP_RX] transport={} grp={} mode={} hops={} rssi={} snr={:.2}",
+                            "[KESTREL GROUP_RX] transport={} grp={} mode={} hops={} rssi={} snr={}",
                             if via_ble { "BLE" } else { "LORA" },
                             group_idx,
                             if individually_signed { "A-Ed25519" } else { "B-Sym" },
                             hops_taken,
                             rssi_dbm,
-                            snr_db
+                            FmtDec2(snr_db)
                         );
                     }
                     self.emit_json_chat_event(
@@ -10240,7 +10342,7 @@ impl<
                 #[cfg(feature = "debug-plaintext-cli")]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL ACK_RX] from={} ack_epoch={} ack_seq={} sack=0x{:04x} cleared={} hops_obs={} rx_hops={} rssi={} snr={:.2}",
+                    "[KESTREL ACK_RX] from={} ack_epoch={} ack_seq={} sack=0x{:04x} cleared={} hops_obs={} rx_hops={} rssi={} snr={}",
                     src_str,
                     v_ack.acked_epoch,
                     v_ack.acked_seq,
@@ -10249,17 +10351,17 @@ impl<
                     v_ack.hops_observed,
                     hops_taken,
                     rssi_dbm,
-                    snr_db
+                    FmtDec2(snr_db)
                 );
                 #[cfg(not(feature = "debug-plaintext-cli"))]
                 {
                     let _ = v_ack;
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
-                        "[KESTREL ACK_RX] cleared={} rssi={} snr={:.2}",
+                        "[KESTREL ACK_RX] cleared={} rssi={} snr={}",
                         report.ack_cleared_count,
                         rssi_dbm,
-                        snr_db
+                        FmtDec2(snr_db)
                     );
                 }
             }
@@ -10270,12 +10372,12 @@ impl<
             } => {
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL LINK_PROBE] peer={} handle=0x{:04x} role={} rssi={} snr={:.2}",
+                    "[KESTREL LINK_PROBE] peer={} handle=0x{:04x} role={} rssi={} snr={}",
                     src_str,
                     peer_handle,
                     peer_role_byte,
                     rssi_dbm,
-                    snr_db
+                    FmtDec2(snr_db)
                 );
             }
             RxEvent::OwnEcho => {
@@ -10289,25 +10391,25 @@ impl<
             RxEvent::OpaqueTransit => {
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL TRANSIT] type={:?} src={} hops={} relay_len={} rssi={} snr={:.2}",
+                    "[KESTREL TRANSIT] type={:?} src={} hops={} relay_len={} rssi={} snr={}",
                     hdr.frame_type,
                     src_str,
                     hops_taken,
                     report.relay_len,
                     rssi_dbm,
-                    snr_db
+                    FmtDec2(snr_db)
                 );
             }
             RxEvent::Dropped(reason) => {
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL DROP] reason={:?} type={:?} src={} hops={} rssi={} snr={:.2}",
+                    "[KESTREL DROP] reason={:?} type={:?} src={} hops={} rssi={} snr={}",
                     reason,
                     hdr.frame_type,
                     src_str,
                     hops_taken,
                     rssi_dbm,
-                    snr_db
+                    FmtDec2(snr_db)
                 );
             }
         }
@@ -10965,20 +11067,20 @@ impl<
                 #[cfg(feature = "debug-plaintext-cli")]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL DM_ESTABLISHED] peer={} role=responder sas={:06} hops={} rssi={} snr={:.2}",
+                    "[KESTREL DM_ESTABLISHED] peer={} role=responder sas={:06} hops={} rssi={} snr={}",
                     src_str,
                     sas,
                     hops_taken,
                     rssi_dbm,
-                    snr_db
+                    FmtDec2(snr_db)
                 );
                 #[cfg(not(feature = "debug-plaintext-cli"))]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL DM_ESTABLISHED] role=responder hops={} rssi={} snr={:.2}",
+                    "[KESTREL DM_ESTABLISHED] role=responder hops={} rssi={} snr={}",
                     hops_taken,
                     rssi_dbm,
-                    snr_db
+                    FmtDec2(snr_db)
                 );
             }
 
@@ -11090,20 +11192,20 @@ impl<
                     #[cfg(feature = "debug-plaintext-cli")]
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
-                        "[KESTREL DM_ESTABLISHED] peer={} role=initiator sas={:06} hops={} rssi={} snr={:.2}",
+                        "[KESTREL DM_ESTABLISHED] peer={} role=initiator sas={:06} hops={} rssi={} snr={}",
                         src_str,
                         sas,
                         hops_taken,
                         rssi_dbm,
-                        snr_db
+                        FmtDec2(snr_db)
                     );
                     #[cfg(not(feature = "debug-plaintext-cli"))]
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
-                        "[KESTREL DM_ESTABLISHED] role=initiator hops={} rssi={} snr={:.2}",
+                        "[KESTREL DM_ESTABLISHED] role=initiator hops={} rssi={} snr={}",
                         hops_taken,
                         rssi_dbm,
-                        snr_db
+                        FmtDec2(snr_db)
                     );
                     // KA-02: Automatically distribute Mode A sender keys for authorized shared
                     // groups on normal handshakes. Skip reliable SKD push on background recovery
@@ -14001,9 +14103,9 @@ impl<
                 let off_s = core::str::from_utf8(&off_b).unwrap_or("+00:00");
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL GEOTZ] lat={:.4} lon={:.4} offset_min={} utc={} dst={} manual={} persisted={}",
-                    lat,
-                    lon,
+                    "[KESTREL GEOTZ] lat={} lon={} offset_min={} utc={} dst={} manual={} persisted={}",
+                    FmtDec4(lat),
+                    FmtDec4(lon),
                     tz.total_offset_min,
                     off_s,
                     tz.dst_active,
@@ -15738,11 +15840,11 @@ impl<
                 #[cfg(feature = "debug-plaintext-cli")]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL ADMIN_EXEC] from={} op=GetStatus hops={} rssi={} snr={:.2}",
+                    "[KESTREL ADMIN_EXEC] from={} op=GetStatus hops={} rssi={} snr={}",
                     src_str,
                     hops_taken,
                     rssi_dbm,
-                    snr_db
+                    FmtDec2(snr_db)
                 );
                 #[cfg(not(feature = "debug-plaintext-cli"))]
                 {
@@ -15774,11 +15876,11 @@ impl<
                 #[cfg(feature = "debug-plaintext-cli")]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL ADMIN_EXEC] from={} op=RequestChallenge hops={} rssi={} snr={:.2}",
+                    "[KESTREL ADMIN_EXEC] from={} op=RequestChallenge hops={} rssi={} snr={}",
                     src_str,
                     hops_taken,
                     rssi_dbm,
-                    snr_db
+                    FmtDec2(snr_db)
                 );
                 #[cfg(not(feature = "debug-plaintext-cli"))]
                 let _ = writeln!(
@@ -15818,13 +15920,13 @@ impl<
                 #[cfg(feature = "debug-plaintext-cli")]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL ADMIN_EXEC] from={} op=SetRole role={} persisted={} hops={} rssi={} snr={:.2}",
+                    "[KESTREL ADMIN_EXEC] from={} op=SetRole role={} persisted={} hops={} rssi={} snr={}",
                     src_str,
                     role_name(role),
                     persisted,
                     hops_taken,
                     rssi_dbm,
-                    snr_db
+                    FmtDec2(snr_db)
                 );
                 #[cfg(not(feature = "debug-plaintext-cli"))]
                 let _ = writeln!(
@@ -16429,3 +16531,122 @@ impl<const N: usize> Write for FixedStr<N> {
 mod audit_backstops;
 #[cfg(test)]
 mod pr6_backstops;
+
+#[cfg(test)]
+mod fixed_fmt_tests {
+    extern crate std;
+    use super::{FmtBwKhz, FmtDec2, FmtDec4};
+    use std::fmt::Write as _;
+    use std::{format, string::String};
+
+    #[test]
+    fn fixed_point_formatters_match_std_float_display() {
+        for q in i8::MIN..=i8::MAX {
+            let v = f32::from(q) / 4.0;
+            assert_eq!(format!("{}", FmtDec2(v)), format!("{v:.2}"), "q={q}");
+        }
+        // Tie-point & special-value exactness for FmtDec4 (including 37.00015 +/- 4 ULP).
+        let special = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            -0.0,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            -f64::from_bits(1),
+            0.00005,
+            -0.00005,
+            0.00015,
+            -0.00015,
+            37.00015,
+            -37.00015,
+            37.7749,
+            -122.4194,
+            180.0,
+            -180.0,
+            1_000_000.0,
+            -1_000_000.0,
+        ];
+        for &c in &special {
+            assert_eq!(format!("{}", FmtDec4(c)), format!("{c:.4}"), "c={c:?}");
+            if c.is_finite() {
+                let center = c.to_bits();
+                for d in -4i64..=4 {
+                    let v = f64::from_bits(center.wrapping_add(d as u64));
+                    assert_eq!(
+                        format!("{}", FmtDec4(v)),
+                        format!("{v:.4}"),
+                        "c={c:?} d={d} v={v:?}"
+                    );
+                }
+            }
+        }
+        // Dense sweep across critical 1e-5 & tie-point neighborhood around 0, 37, and 180 deg.
+        let mut a = String::with_capacity(32);
+        let mut b = String::with_capacity(32);
+        for &base_k in &[0i64, 370_000, 1_799_000] {
+            for off in 0..=1000i64 {
+                let k = base_k + off;
+                let tie = (k as f64 + 0.5) / 10_000.0;
+                for &sign in &[1.0_f64, -1.0_f64] {
+                    let center = (tie * sign).to_bits();
+                    for d in -4i64..=4 {
+                        let v = f64::from_bits(center.wrapping_add(d as u64));
+                        a.clear();
+                        b.clear();
+                        let _ = write!(a, "{}", FmtDec4(v));
+                        let _ = write!(b, "{v:.4}");
+                        assert_eq!(a, b, "k={k} sign={sign} d={d} v={v:?}");
+                    }
+                }
+            }
+        }
+        for &bw in &[500.0_f32, 250.0, 125.0, 62.5] {
+            assert_eq!(format!("{}", FmtBwKhz(bw)), format!("{bw}"), "bw={bw}");
+        }
+        assert_eq!(format!("{}", FmtDec2(f32::NAN)), "0.00");
+        assert_eq!(format!("{}", FmtBwKhz(f32::NAN)), "0");
+    }
+
+    /// Full exhaustive audit gate for `FmtDec4` (`cargo test --release -- --ignored`):
+    /// - every tie point `(k + 0.5) / 10^4` across +-180 deg with +-4 ULP neighbors (32.4M),
+    /// - every `1e-5` step across +-180 deg (36.0M),
+    /// - `10^8` random `f64` values across +-180 deg.
+    #[test]
+    #[ignore]
+    fn fmt_dec4_exhaustive_168m_parity() {
+        let mut a = String::with_capacity(32);
+        let mut b = String::with_capacity(32);
+        let mut check = |v: f64| {
+            a.clear();
+            b.clear();
+            let _ = write!(a, "{}", FmtDec4(v));
+            let _ = write!(b, "{v:.4}");
+            assert_eq!(a, b, "mismatch for v={v:?} bits=0x{:016x}", v.to_bits());
+        };
+        for k in 0i64..=1_800_000 {
+            let base = (k as f64 + 0.5) / 10_000.0;
+            for &sign in &[1.0_f64, -1.0_f64] {
+                let center = (base * sign).to_bits();
+                for d in -4i64..=4 {
+                    check(f64::from_bits(center.wrapping_add(d as u64)));
+                }
+            }
+        }
+        for k in -18_000_000i64..=18_000_000 {
+            check((k as f64) / 100_000.0);
+        }
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..100_000_000u64 {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let unit = ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+            check((unit * 360.0) - 180.0);
+        }
+    }
+}
