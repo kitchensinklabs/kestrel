@@ -190,7 +190,7 @@ cargo run -p kestrel-cli -- bridge /dev/ttyACM0 /dev/ttyACM1
 | Board | Physical Controls |
 | :--- | :--- |
 | **T-Display-P4** (`568×1232` AMOLED) | Tap `DASH \| CHAT \| PEER \| GW \| RF` tabs; tap top-right `BLE` pill to rescan/reconnect; tap bottom bar `BCN` (beacon), `PING`, `LITE`/`DARK` (theme), `BR100` (brightness). |
-| **T-Deck** (`320×240` TFT + KB) | Type on keyboard + Enter to send; Trackball Left/Right switches pages; Up/Down selects target/filter/theme; Click broadcasts a beacon. |
+| **T-Deck** (`320×240` TFT + KB) | Type on keyboard + Enter to send; Trackball Left/Right switches pages; Up/Down selects target/filter (Pages 0–2); Click broadcasts a beacon (or toggles GW/theme on Pages 3–4). |
 | **T5-S3 4.7" E-Paper Pro** (`960×540`) | `BOOT` button: short press cycles pages (`DASH`–`RF`); hold ≥600 ms broadcasts a beacon. |
 | **T-Echo v1 / T-Echo Lite** (E-Paper) | User button: short press cycles pages (`DASH`–`RF`); hold ≥600 ms broadcasts a beacon. Capacitive touch on T-Echo v1 toggles the frontlight. |
 | **T3-S3 / XIAO ESP32-S3** (`128×64` OLED) | User/`BOOT` button: short press cycles OLED pages (`1/3`–`3/3`); hold ≥600 ms broadcasts a beacon. |
