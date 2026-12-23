@@ -1662,18 +1662,21 @@ async fn kestrel_main(hw: BoardPeripherals) {
         // B5-F1 & modal touch isolation: pure state machine owns GT911 debounced release,
         // per-tick 2 s `PORT` hold timing, release-inside-tile >= 80 ms taps, and modal lockout.
         let mut touch_sm = kestrel_bench_app::tdeck_input::TDeckTouchMachine::new();
-        let mut tb_down_since: Option<Instant> = None;
+        let mut tb_click_debouncer = kestrel_bench_app::tdeck_input::TDeckClickDebouncer::new();
+        let mut tb_press_page: u8 = 0;
+        let mut tb_recent_roll = false;
         let mut tb_pair_arm_sas: Option<u32> = None;
         let mut tb_confirm_arm_seq: Option<u32> = None;
         let mut tb_pressed_under_modal = false;
         let mut last_tb_press = Instant::now();
-        let mut tb_nav_prev = kestrel_bench_app::tdeck_input::TDeckRollPins {
-            left: tb_left.is_low(),
-            right: tb_right.is_low(),
-            up: tb_up.is_low(),
-            down: tb_down.is_low(),
-        };
-        let mut last_tb_nav = Instant::now();
+        let mut tb_roll_filter = kestrel_bench_app::tdeck_input::TDeckRollFilter::new(
+            kestrel_bench_app::tdeck_input::TDeckRollPins {
+                left: tb_left.is_low(),
+                right: tb_right.is_low(),
+                up: tb_up.is_low(),
+                down: tb_down.is_low(),
+            },
+        );
         let mut tdeck_page: u8 = 0;
 
         let ble_fut = ble_piconet::run_ble_piconet(bt_connector, local_info, !app.is_fault_mode());
@@ -1906,124 +1909,125 @@ async fn kestrel_main(hw: BoardPeripherals) {
                 // Trackball center click (GPIO0 active-LOW): 5s fault wipe (`KA-56`), physical
                 // companion pairing/action confirm (`KA-30`), or contextual primary action when
                 // no focus modal is active.
-                if trackball_click.is_low() {
-                    let modal_now = app.active_ui_modal().is_modal();
-                    if tb_down_since.is_none() {
-                        tb_down_since = Some(Instant::now());
+                let tb_now_ms = Instant::now().duration_since_epoch().as_millis();
+                match tb_click_debouncer.poll(trackball_click.is_low(), tb_now_ms) {
+                    kestrel_bench_app::tdeck_input::TDeckClickEvent::Idle => {}
+                    kestrel_bench_app::tdeck_input::TDeckClickEvent::Pressed => {
+                        let modal_now = app.active_ui_modal().is_modal();
+                        tb_press_page = app.ui_page();
+                        tb_recent_roll = tb_roll_filter.click_guard_active(tb_now_ms);
                         tb_pair_arm_sas = app.pairing_sas_armed_on_press();
                         tb_confirm_arm_seq = app.pending_confirm_armed_on_press();
                         tb_pressed_under_modal = modal_now;
-                    } else {
-                        tb_pressed_under_modal |= modal_now;
                     }
-                } else if let Some(t0) = tb_down_since.take() {
-                    let held = t0.elapsed().as_millis();
-                    let armed_sas = tb_pair_arm_sas.take();
-                    let armed_confirm = tb_confirm_arm_seq.take();
-                    let pressed_under_modal = core::mem::take(&mut tb_pressed_under_modal);
-                    app.clear_pairing_hold_arm();
-                    let click_ctx = kestrel_bench_app::tdeck_input::TDeckClickContext {
-                        ui_page: app.ui_page(),
-                        modal_active: app.active_ui_modal().is_modal(),
-                        pressed_under_modal,
-                        fault_mode: app.is_fault_mode(),
-                        pending_pairing: app.has_pending_companion_pairing(),
-                        pending_confirm: app.has_pending_confirm(),
-                        enroll_open: app.is_enroll_window_open_now(),
-                        since_last_press_ms: last_tb_press.elapsed().as_millis(),
-                    };
-                    match kestrel_bench_app::tdeck_input::classify_tdeck_click_release(
-                        held, click_ctx,
-                    ) {
-                        kestrel_bench_app::tdeck_input::TDeckClickAction::None => {}
-                        kestrel_bench_app::tdeck_input::TDeckClickAction::FactoryResetWipe => {
-                            let _ = app.trigger_factory_reset_recovery();
-                            last_tb_press = Instant::now();
-                        }
-                        kestrel_bench_app::tdeck_input::TDeckClickAction::ConfirmPairing => {
-                            let _ = app.confirm_companion_pairing_if_armed(armed_sas, false);
-                            last_tb_press = Instant::now();
-                        }
-                        kestrel_bench_app::tdeck_input::TDeckClickAction::RejectPairing => {
-                            if armed_sas.is_some() {
-                                let _ = app.reject_companion_pairing();
-                            }
-                            last_tb_press = Instant::now();
-                        }
-                        kestrel_bench_app::tdeck_input::TDeckClickAction::ConfirmPendingAction => {
-                            let _ = app.confirm_pending_action_if_armed(armed_confirm);
-                            last_tb_press = Instant::now();
-                        }
-                        kestrel_bench_app::tdeck_input::TDeckClickAction::RejectPendingAction => {
-                            let _ = app.reject_pending_action_if_armed(armed_confirm);
-                            last_tb_press = Instant::now();
-                        }
-                        kestrel_bench_app::tdeck_input::TDeckClickAction::CancelEnrollWindow => {
-                            let _ = app.cancel_enroll_window();
-                            last_tb_press = Instant::now();
-                        }
-                        kestrel_bench_app::tdeck_input::TDeckClickAction::OpenEnrollWindow => {
-                            let _ = app.open_enroll_window();
-                            last_tb_press = Instant::now();
-                        }
-                        kestrel_bench_app::tdeck_input::TDeckClickAction::DashboardClick(page) => {
-                            last_tb_press = Instant::now();
-                            match page {
-                                2 if app.selected_peer().is_some() => app.initiate_selected_dm(),
-                                3 => app.toggle_gw_bridge(),
-                                4 => app.toggle_ui_theme(),
-                                _ => app.trigger_beacon(),
-                            }
-                        }
+                    kestrel_bench_app::tdeck_input::TDeckClickEvent::Holding => {
+                        tb_pressed_under_modal |= app.active_ui_modal().is_modal();
                     }
-                    app.clear_pending_confirm_hold_arm();
+                    kestrel_bench_app::tdeck_input::TDeckClickEvent::Released {
+                        held_ms: held,
+                        max_low_run_ms,
+                        total_low_ms,
+                    } => {
+                        let armed_sas = tb_pair_arm_sas.take();
+                        let armed_confirm = tb_confirm_arm_seq.take();
+                        let pressed_under_modal = core::mem::take(&mut tb_pressed_under_modal);
+                        let recent_roll = core::mem::take(&mut tb_recent_roll);
+                        app.clear_pairing_hold_arm();
+                        let click_ctx = kestrel_bench_app::tdeck_input::TDeckClickContext {
+                            ui_page: app.ui_page(),
+                            press_page: tb_press_page,
+                            max_low_run_ms,
+                            total_low_ms,
+                            modal_active: app.active_ui_modal().is_modal(),
+                            pressed_under_modal,
+                            recent_roll,
+                            fault_mode: app.is_fault_mode(),
+                            pending_pairing: app.has_pending_companion_pairing(),
+                            pending_confirm: app.has_pending_confirm(),
+                            enroll_open: app.is_enroll_window_open_now(),
+                            since_last_press_ms: last_tb_press.elapsed().as_millis(),
+                        };
+                        match kestrel_bench_app::tdeck_input::classify_tdeck_click_release(
+                            held, click_ctx,
+                        ) {
+                            kestrel_bench_app::tdeck_input::TDeckClickAction::None => {}
+                            kestrel_bench_app::tdeck_input::TDeckClickAction::FactoryResetWipe => {
+                                let _ = app.trigger_factory_reset_recovery();
+                                last_tb_press = Instant::now();
+                            }
+                            kestrel_bench_app::tdeck_input::TDeckClickAction::ConfirmPairing => {
+                                let _ = app.confirm_companion_pairing_if_armed(armed_sas, false);
+                                last_tb_press = Instant::now();
+                            }
+                            kestrel_bench_app::tdeck_input::TDeckClickAction::RejectPairing => {
+                                if armed_sas.is_some() {
+                                    let _ = app.reject_companion_pairing();
+                                }
+                                last_tb_press = Instant::now();
+                            }
+                            kestrel_bench_app::tdeck_input::TDeckClickAction::ConfirmPendingAction => {
+                                let _ = app.confirm_pending_action_if_armed(armed_confirm);
+                                last_tb_press = Instant::now();
+                            }
+                            kestrel_bench_app::tdeck_input::TDeckClickAction::RejectPendingAction => {
+                                let _ = app.reject_pending_action_if_armed(armed_confirm);
+                                last_tb_press = Instant::now();
+                            }
+                            kestrel_bench_app::tdeck_input::TDeckClickAction::CancelEnrollWindow => {
+                                let _ = app.cancel_enroll_window();
+                                last_tb_press = Instant::now();
+                            }
+                            kestrel_bench_app::tdeck_input::TDeckClickAction::OpenEnrollWindow => {
+                                let _ = app.open_enroll_window();
+                                last_tb_press = Instant::now();
+                            }
+                            kestrel_bench_app::tdeck_input::TDeckClickAction::DashboardClick(page) => {
+                                last_tb_press = Instant::now();
+                                match page {
+                                    2 if app.selected_peer().is_some() => app.initiate_selected_dm(),
+                                    3 => app.toggle_gw_bridge(),
+                                    4 => app.toggle_ui_theme(),
+                                    _ => app.trigger_beacon(),
+                                }
+                            }
+                        }
+                        app.clear_pending_confirm_hold_arm();
+                    }
                 }
 
-                // Trackball roll: Left/Right cycles all 5 pages; Up/Down acts per page.
-                // Strictly locked out under ANY active focus modal (`tb_nav_prev` still tracks
-                // live pins so edges accumulated during a modal never fire upon modal exit).
+                // Trackball roll: press-filtered (`TDeckRollFilter`) — locked out under any active
+                // modal, while `GPIO0` is held (debounced), and for 350 ms after click release;
+                // requires 4 same-direction Hall edges (2 full pulses) + 60 ms pre-click settle;
+                // never flips GW bridge or theme on vertical micro-rolls.
                 let nav_now = kestrel_bench_app::tdeck_input::TDeckRollPins {
                     left: tb_left.is_low(),
                     right: tb_right.is_low(),
                     up: tb_up.is_low(),
                     down: tb_down.is_low(),
                 };
-                match kestrel_bench_app::tdeck_input::classify_tdeck_roll(
-                    tb_nav_prev,
+                match tb_roll_filter.poll(
                     nav_now,
+                    tb_now_ms,
                     app.ui_page(),
                     app.active_ui_modal().is_modal(),
-                    last_tb_nav.elapsed().as_millis(),
+                    tb_click_debouncer.is_held(),
                 ) {
                     kestrel_bench_app::tdeck_input::TDeckRollAction::None => {}
                     kestrel_bench_app::tdeck_input::TDeckRollAction::NextPage => {
                         tdeck_page = (app.ui_page() + 1) % 5;
                         app.set_ui_page(tdeck_page);
-                        last_tb_nav = Instant::now();
                     }
                     kestrel_bench_app::tdeck_input::TDeckRollAction::PrevPage => {
                         tdeck_page = (app.ui_page() + 4) % 5;
                         app.set_ui_page(tdeck_page);
-                        last_tb_nav = Instant::now();
                     }
                     kestrel_bench_app::tdeck_input::TDeckRollAction::CycleChatFilter => {
                         app.cycle_chat_filter();
-                        last_tb_nav = Instant::now();
-                    }
-                    kestrel_bench_app::tdeck_input::TDeckRollAction::ToggleBridgeMaster => {
-                        app.toggle_gw_bridge();
-                        last_tb_nav = Instant::now();
-                    }
-                    kestrel_bench_app::tdeck_input::TDeckRollAction::ToggleTheme => {
-                        app.toggle_ui_theme();
-                        last_tb_nav = Instant::now();
                     }
                     kestrel_bench_app::tdeck_input::TDeckRollAction::CycleTargetPeer => {
                         app.cycle_target_peer();
-                        last_tb_nav = Instant::now();
                     }
                 }
-                tb_nav_prev = nav_now;
 
                 Timer::after(Duration::from_millis(2)).await;
             }

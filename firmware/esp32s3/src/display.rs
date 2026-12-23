@@ -1533,15 +1533,7 @@ pub mod tft {
                     }
                 );
                 draw_text_2x(c, 14, 48, m1.as_str(), 24, m_col, p.card);
-                draw_text_1x(
-                    c,
-                    14,
-                    68,
-                    "CLICK OR UP/DN TO TOGGLE MASTER",
-                    44,
-                    p.muted,
-                    p.card,
-                );
+                draw_text_1x(c, 14, 68, "CLICK TO TOGGLE MASTER", 44, p.muted, p.card);
 
                 draw_card(
                     c,
