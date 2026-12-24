@@ -35,6 +35,12 @@ Keying relay deduplication solely on `(src_id, seq)` or a short body prefix lets
   1. **Fallback-Flood Transition:** Exactly **one** additional forward per digest when `transit_flags & FALLBACK_FLOOD != 0` and `fallback_relayed == false` (with `hop_limit > 0`).
   2. **Timed `want_ack` Retry:** At most **2** additional forwards per digest for `DM_DATA` frames with `want_ack == 1` and `hop_limit >= best_hop_limit` arriving at least `RETRY_RELAY_COOLDOWN = 1500 ms` after `last_relay_ms` (preventing downstream neighbor rebroadcast echoes with lower `hop_limit` from being re-relayed, `KC-07`).
 
+### 1.3 Isolated Open/SOS Deduplication (`distress_dedup` & `text_dedup`)
+To satisfy `RFC-0001 SG-9`, `OPEN` (`frame_type = 0x6`) frames NEVER enter `AuthReplayTable`, `KeyStore`, `NeighborTable`, or `NextHopTable`:
+- Nodes maintain two separate RAM-only open deduplication tables keyed on `(open_pub, epoch, seq)`: `distress_dedup` (protected from `TEXT` floods) and `text_dedup`.
+- Both `RelaySeenRing` and open dedup MUST be checked **read-only** before `Ed25519::verify_strict` and **committed strictly after** signature verification succeeds, preventing forged copies from pre-poisoning dedup for a real SOS (`KA-37` pattern).
+- Relays MUST NEVER forward an unverified `OPEN` frame. Verify CPU budget is split into dedicated per-class limiters (`2 verifies/s` reserved for `DISTRESS` fair-queued round-robin per `open_pub`; `2 verifies/s` for `TEXT`/`URGENT`/`INTERROGATE`; global `OPEN` cap).
+
 ---
 
 ## 2. Routing Architecture: Managed Flooding + Authenticated Next-Hop
@@ -118,6 +124,8 @@ All CSMA/CA backoff calculations MUST use integer or NaN-safe clamped arithmetic
 - **Reserved Local Origination Headroom:**
   1. **TX Queue Partitioning (`TX_QUEUE_CAP = 16`):** At least **4 slots** are strictly reserved for locally originated frames (`is_local == true`); relayed traffic may use at most 12 slots and can never evict a local packet.
   2. **Duty-Cycle Sub-Budgeting:** In duty-cycle-regulated regions (e.g., ETSI EU_868 1% / 10%), relayed traffic is capped at **70% of the hourly TX duty-cycle budget**, permanently preserving **30%** for locally originated messages, emergency alerts, and `ACK_RECEIPT`s.
+     - **Open / DISTRESS Relay Carve-Out (`RFC-0001 SG-9`):** Within the `70%` relayed cap, the `DISTRESS` family holds a dedicated **10% reserved relay sub-budget** ranked above keyed background traffic, while `TEXT`/`URGENT` are shed first. Per-origin `DISTRESS` relays use a post-verify token bucket of **burst = `6` frames, refill = `1 / min`** (carrying activation bursts, first-fix updates, and opportunistic `DISTRESS_KEY` pairs). When the `DISTRESS` reserve saturates, relays shed strictly in reverse priority order: (1) `DISTRESS_CANCEL` (highest, always carried), (2) first frames of a new incident, (3) changed frames (new/better position, first `DISTRESS_KEY`, challenge echo), (4) unchanged keep-alives (including repeat `DISTRESS_KEY`) round-robin per `open_pub` at most once per `5 min`, (5) `URGENT`, then `TEXT` (shed first).
+     - **Originator Active-DISTRESS Rules:** An active `DISTRESS` originator switches to `LEAF` (zero relaying for others), ranks `DISTRESS` first in its `30%` local reserve, persists its active incident (`open_sos.bin`) so reboots resume automatically, and enforces dedicated interrogation answer caps (`<= 1/min` overall, `<= 1/5 min` per requester, `<= 20%` local TX budget, suppressed if a scheduled beacon is due within `30 s` — folding the echo into the beacon). Private beacons and group replies stay live (`Line 8`).
   3. **Accurate Ring Indexing:** Hourly TX duty-cycle windows use a 60-minute ring buffer indexed cleanly from `(current_minute + 1) % 60` when calculating quiet-time recovery.
 - **LBT / Preamble-Hold Bound:** Continuous preamble-hold deferral MUST be bounded per TX attempt (e.g., max 2 consecutive preamble holds per slot) so periodic low-duty-cycle preamble bursts cannot permanently starve transmission.
 
@@ -133,6 +141,17 @@ Every LoRa-equipped Kestrel board without a persisted `region.bin` record (wheth
 - **Listen-Only RX & Honest Telemetry:** The SX126x receiver remains active on listen-only `US915` wideband parameters (`917.250 MHz`, `BW 500 kHz`, `SF9`, `CR 4/5`) so operators can hear and verify ambient `US915` traffic while pairing and selecting a region. (Note: because Receive-Only listens at `BW 500 kHz`, it cannot demodulate legacy `BENCH` `BW 250 kHz` transmitters or non-US bands until the matching region is selected.) Boot banners, companion `status`, and every on-device display report `UNSET(RX-ONLY)` / `RX-ONLY` and `tx_ok=false` until a region is persisted.
 - **No Boot-to-`BENCH` TX Default:** `BenchUnlicensed` (`BENCH`, single-carrier `250 kHz`, 100% duty) is never the default TX profile when `region.bin` is absent and MUST be opted into explicitly for conducted/shielded lab testing.
 - **BLE Exempt on Hybrid & BLE-Only Boards:** Receive-Only gates sub-GHz LoRa RF only. Radio-less BLE piconet dongles (`ble_only == true`, reported as `BLE-ONLY`) and the KS-BLE-1 transport (`via_ble == true`) on hybrid LoRa+BLE boards continue operating normally before a LoRa region is set, and BLE reliable-DM retries MUST stay strictly on BLE and never fall back onto LoRa RF.
+
+### 4.0a Scoped `DISTRESS` Exception & Hardware Band Policy
+§4.0 remains absolute for all ordinary traffic (`BEACON_IDENTITY`, `GROUP_DATA`, `DM_*`, `ACK_RECEIPT`, `LINK_CONTROL`, `OPEN TEXT`, `OPEN URGENT`, and all relaying). **Sole exception — active `DISTRESS` family only:**
+1. **Evidence Cascade (strictly ordered; outer bound `60 s`, or `~15 s` without GNSS/peers; never a fixed delay):**
+   - Step 0: Immediate `DISTRESS` over BLE (exempt under §4.0) under a `"NO REGION: BLE ONLY"` hazard banner.
+   - Step 1: Authenticated companion phone region claim (1a) or strict-majority quorum of KSLA v2-verified piconet peers carrying a persisted user-set region (1b; assumed regions are never propagated).
+   - Step 2: Fresh local 3D GNSS fix mapped to a regulatory region (`Ambiguous`/`Unknown` within ~20 km of borders falls through).
+   - Step 3: Explicit manual region pick (writes `region.bin`).
+   - Step 4 (Distress Exception): On outer-bound expiry with nothing resolved, transmit `DISTRESS` on the immutable rendezvous of `SKU_DEFAULT_REGION` (manifest-verified per-SKU build constant; generic/DIY builds carry `None` and stay BLE-only + manual picker).
+2. **Incident-Only Scoping:** Auto-resolved regions (Steps 1, 2, 4) persist ONLY as `(assumed_region, assumed_source)` inside `open_sos.bin` — NEVER in `region.bin` — so reboots mid-incident keep beaconing while ordinary LoRa TX stays locked (`LEAF` mode, `DISTRESS` family only, rendezvous only). Cleared on cancel with an explicit post-incident prompt to confirm a region.
+3. **No Policy-Gated Silence (Late GPS & `hw_band`):** Late GNSS evidence outranks assumed/stored regions for `DISTRESS` (moving the incident to that region's rendezvous on capable `SubGhz868_915` front-end hardware; ordinary TX still refuses on mismatch). Each board declares its RF front-end family (`HwBand`: `SubGhz868_915`, `SubGhz433` via opt-in `band-433`, `SubGhz470`, or `BleOnly`, printed as `hw_band=` in the boot banner). On cross-family mismatch (e.g., `SubGhz433` hardware in 868/915 territory), the device STILL transmits `DISTRESS` on its native band's rendezvous with BLE in parallel and an honest on-screen notice stating which band is transmitting and that no local rendezvous is guaranteed there. *(Legal footing: ITU Radio Regulations Article 4 / No. 4.9 distress provision; per-market legal review required before shipping Step 4 and cross-band operation.)*
 
 ### 4.1 US 915 MHz (`US915` / FCC Part 15.247 DTS)
 - **Band & Regulatory Basis:** US `902.000–928.000 MHz` ISM band under **47 CFR § 15.247(a)(2)** Digital Transmission System (DTS) rules: single-channel wideband operation requires a minimum 6 dB occupied bandwidth of `>= 500 kHz`, permits up to `1 W` (`+30 dBm`) peak conducted output power (§ 15.247(b)(3); SX1262 bare PA ceiling is `+22 dBm`), enforces a peak power spectral density of `<= +8 dBm` in any `3 kHz` band (§ 15.247(e)), and requires `-20 dBc` out-of-band attenuation outside `902–928 MHz` (§ 15.247(d)).
@@ -152,4 +171,15 @@ Every LoRa-equipped Kestrel board without a persisted `region.bin` record (wheth
 - **Primary (`EU868_G3`, `869.525 MHz` / `869_525_000 Hz`, `BW 125 kHz`, `10%` duty, Kestrel LBT policy):** Uniquely determined by regulatory geometry — the exact midpoint `(869.400 + 869.650) / 2 = 869.525 MHz` of ETSI EN 300 220-2 Annex B Band P (v3.2.1; Band O in v3.3.1) / ERC Rec 70-03 `h1.6` (`869.400–869.650 MHz`, `500 mW` ERP, `<= 10%` duty cycle), giving symmetric `62.5 kHz` guard bands at `BW = 125 kHz` (`869.4625–869.5875 MHz`).
 - **Secondary (`EU868_G1`, `868.100 MHz` / `868_100_000 Hz`, `BW 125 kHz`, `1%` duty, Kestrel LBT policy):** Fallback profile in ETSI EN 300 220-2 Annex B **Band M** / ERC Rec 70-03 `h1.4` (`868.000–868.600 MHz`, `25 mW` / `+14 dBm` ERP, `<= 1%` duty cycle).
 - **LBT / CAD Policy:** When Kestrel's hourly duty-cycle caps (`10%` / `1%`) are enforced, ETSI EN 300 220-2 does not additionally require Listen-Before-Talk; `require_lbt = true` is enforced as **Kestrel coexistence policy** on top of the duty-cycle ceiling.
+
+### 4.3 Immutable Per-Region SOS Rendezvous Presets
+All `DISTRESS`-family frames (`0x81..=0x84`, unknown `0x85..=0xFF`) transmit on the active region's immutable SOS rendezvous preset regardless of the node's home channel. Once shipped, these frequencies and modulations MUST NEVER move:
+
+| Region / Band | Rendezvous Frequency | Bandwidth | SF | CR | Preamble | Max Duty | 255 B Airtime | Notes |
+|---|---:|---:|---:|---|---:|---:|---:|---|
+| **`US915`** (`SubGhz868_915`) | `917.250 MHz` (ch 29) | `500 kHz` | `SF9` | `4/5` | `16` | `100%` (400 ms policy) | `321 ms` | Fits 400 ms policy dwell with `79 ms` margin; zero SX1262 PLL error |
+| **`AU915`** (`SubGhz868_915`) | `916.800 MHz` | `500 kHz` | `SF9` | `4/5` | `16` | `100%` (400 ms policy) | `321 ms` | Matches `Au915Wide500k` profile |
+| **`EU868_G3` & `EU868_G1`** (`SubGhz868_915`) | `869.525 MHz` (sub-band G3) | `125 kHz` | `SF9` | `4/5` | `16` | `10%` (`360 s/hr`) | `1,284 ms` | Both EU868 profiles rendezvous on G3 (`10%`, `500 mW` ERP); G1 (`1%`) cannot sustain relay reserves |
+| **`SubGhz433`** (native 433 SKUs) | `434.475 MHz` | `125 kHz` | `SF10` | `4/5` | `16` | `10%` (`10 mW` ERP) | `2,363 ms` | `434.4125–434.5375 MHz`: `>490 kHz` clear of `433.92 MHz` OOK fobs, clear of EU433 LoRaWAN & 70 cm FM repeaters, `>250 kHz` inside `434.790 MHz` (CEPT ECC/DEC/(04)02 Annex 1; pending field noise-floor check before freeze) |
+| **`BENCH`** (lab only) | `917.250 MHz` | `250 kHz` | `SF9` | `4/5` | `16` | `100%` | `642 ms` | Conducted/shielded bench testing only |
 

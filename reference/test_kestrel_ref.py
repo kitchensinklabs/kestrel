@@ -256,5 +256,97 @@ class TestProbeLoraConfirmToken(unittest.TestCase):
         self.assertFalse(applied and second is not None)
 
 
+class TestOpenSosReference(unittest.TestCase):
+    def test_pinned_open_sos_vectors_and_rejections(self) -> None:
+        from reference.kestrel_ref.crypto import CryptoError
+        from reference.kestrel_ref.open import (
+            OPEN_KIND_DISTRESS,
+            OPEN_KIND_DISTRESS_CANCEL,
+            OPEN_KIND_INTERROGATE,
+            OPEN_KIND_TEXT,
+            POS_SRC_GNSS,
+            OpenIdentity,
+            OpenPosition,
+            verify_open_frame,
+        )
+        from reference.kestrel_ref.wire import OPEN_TAG, FrameType
+
+        self.assertEqual(int(FrameType.OPEN), 0x6)
+        self.assertEqual(OPEN_TAG.hex(), "75637842")
+
+        ed = bytes([0x11] * 32)
+        x = bytes([0x22] * 32)
+        id0 = OpenIdentity.derive_from_seeds(ed, x, 0)
+        self.assertEqual(
+            id0.open_pub.hex(),
+            "f3232348c925d61c60034598505b98abfcc6892ad641c086e85b7a2f42a8838e",
+        )
+        self.assertEqual(id0.open_src_id.hex(), "35ac6cd8c308f2f1")
+        self.assertEqual(id0.pow_bits, 5)
+
+        id12 = OpenIdentity.derive_from_seeds(ed, x, 326)
+        self.assertEqual(id12.pow_bits, 12)
+        self.assertEqual(id12.open_src_id.hex(), "567cec661d376cb1")
+
+        # DISTRESS (gen 0, 5 PoW bits) passes 12-bit non-urgent floor because DISTRESS floor is 0.
+        pos = OpenPosition(377749295, -1224194155, 1200, 5, 3, POS_SRC_GNSS, 0)
+        fr = id0.build_frame(
+            epoch=1,
+            seq=2,
+            hop_start=7,
+            kind=OPEN_KIND_DISTRESS,
+            incident_id=bytes.fromhex("a1a2a3a4a5a6a7a8"),
+            secs_since_activation=300,
+            batt_pct=78,
+            triage=bytes([2, 1]),
+            ext=bytes.fromhex("deadbeef"),
+            position=pos,
+            gps_utc=1798155000,
+            challenge_echo=0x13572468,
+            text="Ankle injury ridge",
+            include_dh_key=True,
+        )
+        v = verify_open_frame(fr, non_urgent_pow_floor=12)
+        self.assertEqual(v.text, "Ankle injury ridge")
+        self.assertEqual(v.ext, bytes.fromhex("deadbeef"))
+
+        # Low-PoW TEXT rejected under 12-bit floor.
+        low_text = id0.build_frame(
+            epoch=1, seq=1, hop_start=3, kind=OPEN_KIND_TEXT, batt_pct=90, text="hi"
+        )
+        with self.assertRaises(CryptoError):
+            verify_open_frame(low_text, non_urgent_pow_floor=12)
+
+        # High-PoW TEXT and INTERROGATE pass, CANCEL passes.
+        ok_text = id12.build_frame(
+            epoch=1, seq=1, hop_start=3, kind=OPEN_KIND_TEXT, batt_pct=92, text="Trailhead clear"
+        )
+        self.assertEqual(verify_open_frame(ok_text, non_urgent_pow_floor=12).text, "Trailhead clear")
+
+        ok_interr = id12.build_frame(
+            epoch=1,
+            seq=4,
+            hop_start=3,
+            kind=OPEN_KIND_INTERROGATE,
+            incident_id=bytes.fromhex("a1a2a3a4a5a6a7a8"),
+            batt_pct=88,
+            challenge_echo=0xCAFEBABE,
+            text="SAR-1 copy?",
+        )
+        self.assertEqual(verify_open_frame(ok_interr, non_urgent_pow_floor=12).challenge_echo, 0xCAFEBABE)
+
+        ok_cancel = id0.build_frame(
+            epoch=1,
+            seq=3,
+            hop_start=7,
+            kind=OPEN_KIND_DISTRESS_CANCEL,
+            incident_id=bytes.fromhex("a1a2a3a4a5a6a7a8"),
+            secs_since_activation=900,
+            batt_pct=75,
+            text="Safe with SAR",
+        )
+        self.assertEqual(verify_open_frame(ok_cancel, non_urgent_pow_floor=12).text, "Safe with SAR")
+
+
 if __name__ == "__main__":
     unittest.main()

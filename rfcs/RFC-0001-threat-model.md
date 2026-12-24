@@ -53,20 +53,29 @@ Kestrel assumes a Dolev-Yao network adversary operating across five distinct sur
 ## 4. Security Goals (Normative Requirements)
 
 1. **SG-1 — End-to-End Confidentiality & Integrity:** Every data and control payload MUST be protected by a 128-bit AEAD (`ChaCha20-Poly1305`, RFC 8439). Plaintext channel or DM transmission is prohibited.
-2. **SG-2 — Immutable Header Authentication:** Every immutable header field (`version`, `frame_type`, `hop_start`, `want_ack`, `ok_to_bridge`, `is_broadcast`, `qos_class`, `src_id`, `dst_tag`, `epoch`, `seq`) plus implicit full-width `dst_id`/`group_id` MUST be authenticated in AEAD AAD. Relays MUST NOT be able to forge `hop_start`, `want_ack`, `ok_to_bridge`, or transplant packets across groups/recipients.
+   - *Exception:* The **Open class** (`frame_type = 0x6`, `RFC-0002 §2.3–§2.4`) carries only Open-class kinds in clear. It provides integrity and sender continuity, but no confidentiality. It MUST satisfy **SG-9**. No other frame type may be sent in clear.
+2. **SG-2 — Immutable Header Authentication:** Every immutable header field (`version`, `frame_type`, `hop_start`, `want_ack`, `ok_to_bridge`, `is_broadcast`, `qos_class`, `src_id`, `dst_tag`, `epoch`, `seq`) plus implicit full-width `dst_id`/`group_id` MUST be authenticated in AEAD AAD. For `OPEN` (`frame_type = 0x6`), every immutable header field (`frame[6..26]`) plus the full body is covered by the sender's Ed25519 signature instead of AEAD AAD. Relays MUST NOT be able to forge `hop_start`, `want_ack`, `ok_to_bridge`, or transplant packets across groups/recipients.
 3. **SG-3 — Per-Sender Attribution Inside Groups:** Holding a shared group secret MUST NOT allow impersonating another group member. Group messages MUST authenticate individual senders via per-sender ratcheted keys bound to the sender's Ed25519 identity key.
 4. **SG-4 — Forward Secrecy (FS) & Post-Compromise Security (PCS) for Direct Messages:** Direct messages MUST use ephemeral-key handshakes (`Noise_IK` / `Noise_XX`) with symmetric chain ratcheting per message and periodic DH ratcheting. Compromise of a long-term static key MUST NOT decrypt previously completed ratcheted sessions.
 5. **SG-5 — Cryptographic Self-Certifying Identity:** Node identities (`NodeId`, 64-bit) MUST be derived via cryptographic hash (`BLAKE2s-256`) of the node's Ed25519 public key. First-contact identity beacons MUST be self-signed, binding `NodeId`, Ed25519 key, and X25519 static key atomically.
 6. **SG-6 — Persistent Anti-Replay:** Receivers MUST reject replayed frames both within an active session and across node reboots via persisted monotonic `epoch` counters and per-peer sliding replay windows.
 7. **SG-7 — Zero-Amplification & Routing Resilience:**
    - Broadcast packets MUST NEVER elicit unicast error/NAK replies.
-   - No unauthenticated frame may evict authenticated deduplication records, outbound echo tracking, or pinned peer keys.
+   - No unauthenticated frame (including `OPEN` frames) may evict authenticated deduplication records, outbound echo tracking, or pinned peer keys.
    - Next-hop routes MUST be learned only from cryptographically authenticated frames and MUST expire automatically.
    - Relayed traffic MUST NOT starve locally originated transmissions (reserved TX queue slots and duty-cycle sub-budget).
 8. **SG-8 — Authenticated Companion, Bridge, & OTA Boundaries:**
    - Local companion links (BLE, USB, TCP, WebSocket) MUST authenticate via a Noise session (no unauthenticated admin endpoints, no wildcard CORS, no BLE JustWorks downgrade).
-   - IP/MQTT bridges MUST require TLS 1.2/1.3 with CA certificate verification and MUST forward only end-to-end encrypted envelopes where `ok_to_bridge == 1`.
+   - IP/MQTT bridges MUST require TLS 1.2/1.3 with CA certificate verification and MUST forward only end-to-end encrypted envelopes where `ok_to_bridge == 1`. `OPEN` (`frame_type = 0x6`) is NEVER IP-bridged in v1 (`ok_to_bridge` semantics for `OPEN` are reserved for a later DISTRESS-to-dispatch amendment).
    - Firmware updates MUST verify an Ed25519 signature over a versioned manifest before flashing.
+9. **SG-9 — Open-Class Isolation (`frame_type = 0x6`):**
+   1. Every `OPEN` frame MUST carry a strict Ed25519 signature (`verify_strict`, rejecting small-order keys) under the reserved `kestrel-v1-open-` domain prefix with cryptographic `src_id` binding (`BLAKE2s-256("kestrel-v1-open-nodeid" || open_pub)[0..8]`). No deduplication, replay, or quota state may be recorded before signature verification succeeds, and relays MUST NEVER forward an unverified `OPEN` frame.
+   2. `OPEN` MUST carry Open-class kinds only — never application ports, control commands, key-distribution (`SenderKeyDist`), admin (`Admin`), or state-changing payloads.
+   3. Receiving an `OPEN` frame MUST NOT alter trust, key-store, routing (`NeighborTable`/`NextHopTable`), or group state and MUST NOT elicit an automatic reply. *Sole exception:* a device in active `DISTRESS` mode MAY answer signature-verified, incident-matched `INTERROGATE` requests with a broadcast `DISTRESS` frame within dedicated originator/relay caps, and the scheduled `DISTRESS` beacon cadence always takes precedence.
+   4. `OPEN` traffic MUST be displayed as public and unverified (amber/hazard treatment, never green), strictly separated from keyed traffic, with deliberate user gestures required to transmit (`OPEN` compose mode never sticks).
+   5. `OPEN` traffic MUST be metered under dedicated budgets isolated from keyed traffic: `TEXT` is shed first under load, while the `DISTRESS` family holds a reserved relay share ranked above keyed background traffic.
+   6. The open identity (`open_ik`, `open_x25519`, open `src_id`, and open `(epoch, seq)` counters) MUST be cryptographically unlinkable to the node's private `NodeId` unless the user performs an explicit scoped link grant.
+   7. No received frame of any kind — verified or unverified — may stop, pause, or lengthen an active `DISTRESS` transmit schedule; only a deliberate local user cancel terminates `DISTRESS`.
 
 ---
 
