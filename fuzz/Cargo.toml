@@ -47,4 +47,9 @@ name = "gnss_ubx"
 path = "fuzz_targets/gnss_ubx.rs"
 doc = false
 
+[[bin]]
+name = "open_frame"
+path = "fuzz_targets/open_frame.rs"
+doc = false
+
 [workspace]

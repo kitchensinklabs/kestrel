@@ -17,6 +17,7 @@ pub mod crypto;
 pub mod gateway;
 pub mod group;
 pub mod noise;
+pub mod open;
 pub mod ota;
 pub mod piconet;
 pub mod recovery;
