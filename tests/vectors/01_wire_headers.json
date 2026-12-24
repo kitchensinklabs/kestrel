@@ -32,8 +32,23 @@
     },
     {
       "expected_error": "UnknownFrameType",
-      "frame_hex": "030034120000168b0102030405060708aabbccdd07002a000000",
-      "name": "unknown_frame_type_6"
+      "frame_hex": "030034120000178b0102030405060708aabbccdd07002a000000",
+      "name": "unknown_frame_type_7"
+    },
+    {
+      "expected_error": "InvalidFieldCombination",
+      "frame_hex": "07000000000016c735ac6cd8c308f2f175637842010002000000",
+      "name": "open_non_broadcast"
+    },
+    {
+      "expected_error": "InvalidFieldCombination",
+      "frame_hex": "07000000000016ef35ac6cd8c308f2f175637842010002000000",
+      "name": "open_want_ack"
+    },
+    {
+      "expected_error": "InvalidFieldCombination",
+      "frame_hex": "07000000000016e735ac6cd8c308f2f1ffffffff010002000000",
+      "name": "open_wrong_dst_tag"
     },
     {
       "expected_error": "InvalidSourceId",
@@ -118,6 +133,18 @@
       "expected_seq": 99,
       "expected_want_ack": false,
       "name": "link_control_zero_hop"
+    },
+    {
+      "encoded_hex": "07000000000016e735ac6cd8c308f2f175637842010002000000",
+      "expected_epoch": 1,
+      "expected_frame_type": 6,
+      "expected_hop_limit": 7,
+      "expected_hop_start": 7,
+      "expected_immutable_aad_prefix_hex": "16e735ac6cd8c308f2f175637842010002000000",
+      "expected_ok_to_bridge": false,
+      "expected_seq": 2,
+      "expected_want_ack": false,
+      "name": "open_sos_broadcast"
     }
   ]
 }

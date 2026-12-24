@@ -25,6 +25,7 @@ from kestrel_ref import (  # noqa: E402
     HEADER_LEN,
     KeyStore,
     LORA_MAX_FRAME_LEN,
+    OPEN_TAG,
     NextHopTable,
     NodeIdentity,
     NodeRole,
@@ -124,6 +125,24 @@ def gen_01_wire_headers() -> dict:
     )
     link_raw = link_hdr.encode()
 
+    open_hdr = FrameHeader(
+        hop_limit=7,
+        transit_flags=0,
+        next_hop=0,
+        relay_id=0,
+        frame_type=FrameType.OPEN,
+        hop_start=7,
+        want_ack=False,
+        ok_to_bridge=False,
+        is_broadcast=True,
+        qos_class=3,
+        src_id=bytes.fromhex("35ac6cd8c308f2f1"),
+        dst_tag=OPEN_TAG,
+        epoch=1,
+        seq=2,
+    )
+    open_raw = open_hdr.encode()
+
     # Construct malformed wire buffers explicitly
     bad_hop_gt_start = bytearray(dm_raw)
     bad_hop_gt_start[0] = 4  # hop_limit=4 > hop_start=3
@@ -138,7 +157,16 @@ def gen_01_wire_headers() -> dict:
     bad_version[6] = (0x2 << 4) | int(FrameType.DM_DATA)
 
     bad_type = bytearray(dm_raw)
-    bad_type[6] = (0x1 << 4) | 0x06
+    bad_type[6] = (0x1 << 4) | 0x07
+
+    bad_open_non_broadcast = bytearray(open_raw)
+    bad_open_non_broadcast[7] &= ~0x20
+
+    bad_open_want_ack = bytearray(open_raw)
+    bad_open_want_ack[7] |= 0x08
+
+    bad_open_dst_tag = bytearray(open_raw)
+    bad_open_dst_tag[16:20] = b"\xff\xff\xff\xff"
 
     bad_zero_src = bytearray(dm_raw)
     bad_zero_src[8:16] = b"\x00" * 8
@@ -202,6 +230,18 @@ def gen_01_wire_headers() -> dict:
                 "expected_epoch": 5,
                 "expected_seq": 99,
             },
+            {
+                "name": "open_sos_broadcast",
+                "encoded_hex": hx(open_raw),
+                "expected_immutable_aad_prefix_hex": hx(immutable_header_slice(open_raw)),
+                "expected_frame_type": int(FrameType.OPEN),
+                "expected_hop_limit": 7,
+                "expected_hop_start": 7,
+                "expected_want_ack": False,
+                "expected_ok_to_bridge": False,
+                "expected_epoch": 1,
+                "expected_seq": 2,
+            },
         ],
         "node_handles": [
             {
@@ -222,7 +262,10 @@ def gen_01_wire_headers() -> dict:
             {"name": "reserved_hop_high_nibble", "frame_hex": hx(bytes(bad_reserved_hop_hi)), "expected_error": "ReservedBitsSet"},
             {"name": "reserved_transit_bits", "frame_hex": hx(bytes(bad_reserved_transit)), "expected_error": "ReservedBitsSet"},
             {"name": "unsupported_version_2", "frame_hex": hx(bytes(bad_version)), "expected_error": "UnsupportedVersion"},
-            {"name": "unknown_frame_type_6", "frame_hex": hx(bytes(bad_type)), "expected_error": "UnknownFrameType"},
+            {"name": "unknown_frame_type_7", "frame_hex": hx(bytes(bad_type)), "expected_error": "UnknownFrameType"},
+            {"name": "open_non_broadcast", "frame_hex": hx(bytes(bad_open_non_broadcast)), "expected_error": "InvalidFieldCombination"},
+            {"name": "open_want_ack", "frame_hex": hx(bytes(bad_open_want_ack)), "expected_error": "InvalidFieldCombination"},
+            {"name": "open_wrong_dst_tag", "frame_hex": hx(bytes(bad_open_dst_tag)), "expected_error": "InvalidFieldCombination"},
             {"name": "zero_src_id", "frame_hex": hx(bytes(bad_zero_src)), "expected_error": "InvalidSourceId"},
             {"name": "zero_epoch", "frame_hex": hx(bytes(bad_zero_epoch)), "expected_error": "ZeroReplayCounter"},
             {"name": "zero_seq", "frame_hex": hx(bytes(bad_zero_seq)), "expected_error": "ZeroReplayCounter"},

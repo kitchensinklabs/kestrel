@@ -676,6 +676,130 @@ impl RegionProfile {
         )
         .is_some_and(|ms| ms <= self.max_dwell_ms)
     }
+
+    /// Return the immutable per-region SOS rendezvous preset (`RFC-0004 §4.3`).
+    ///
+    /// Note: Both `EU868_G3` and `EU868_G1` rendezvous on `EU868_G3` (`869.525 MHz`, `10%` duty)
+    /// because G1 (`1%` duty) cannot sustain DISTRESS relay reserves.
+    #[must_use]
+    pub const fn sos_rendezvous(&self) -> SosRendezvousPreset {
+        match self.id {
+            RegionId::Us915Wide500k => SosRendezvousPreset {
+                frequency_hz: KESTREL_US915_DEFAULT_FREQ_HZ,
+                bandwidth_khz: 500.0,
+                spreading_factor: 9,
+                coding_rate_denom: 5,
+                preamble_syms: 16,
+                max_tx_power_dbm: 22,
+                max_hourly_duty_permille: 1000,
+                max_dwell_ms: 400,
+                hw_band: HwBand::SubGhz868_915,
+            },
+            RegionId::Au915Wide500k => SosRendezvousPreset {
+                frequency_hz: 916_800_000,
+                bandwidth_khz: 500.0,
+                spreading_factor: 9,
+                coding_rate_denom: 5,
+                preamble_syms: 16,
+                max_tx_power_dbm: 22,
+                max_hourly_duty_permille: 1000,
+                max_dwell_ms: 400,
+                hw_band: HwBand::SubGhz868_915,
+            },
+            RegionId::Eu868SubG3 | RegionId::Eu868SubG1 => SosRendezvousPreset {
+                frequency_hz: 869_525_000,
+                bandwidth_khz: 125.0,
+                spreading_factor: 9,
+                coding_rate_denom: 5,
+                preamble_syms: 16,
+                max_tx_power_dbm: 14,
+                max_hourly_duty_permille: 100,
+                max_dwell_ms: 0,
+                hw_band: HwBand::SubGhz868_915,
+            },
+            RegionId::BenchUnlicensed => SosRendezvousPreset {
+                frequency_hz: KESTREL_US915_DEFAULT_FREQ_HZ,
+                bandwidth_khz: 250.0,
+                spreading_factor: 9,
+                coding_rate_denom: 5,
+                preamble_syms: 16,
+                max_tx_power_dbm: 14,
+                max_hourly_duty_permille: 1000,
+                max_dwell_ms: 0,
+                hw_band: HwBand::SubGhz868_915,
+            },
+        }
+    }
+}
+
+/// Hardware RF front-end band family (`RFC-0004 §4.0a`).
+///
+/// Reflects physical RF matching and filter network (not raw transceiver silicon tuning range).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HwBand {
+    /// Shared 868/915 MHz sub-GHz RF front end (US915, EU868, AU915).
+    SubGhz868_915,
+    /// Dedicated 433 MHz sub-GHz RF front end (opt-in `band-433` SKU builds).
+    SubGhz433,
+    /// Reserved CN470 RF front end.
+    SubGhz470,
+    /// Radio-less BLE-only board (no sub-GHz LoRa transceiver).
+    BleOnly,
+}
+
+impl HwBand {
+    /// Short ASCII identifier printed as `hw_band=` in boot banners.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SubGhz868_915 => "868_915",
+            Self::SubGhz433 => "433",
+            Self::SubGhz470 => "470",
+            Self::BleOnly => "ble_only",
+        }
+    }
+}
+
+/// Immutable per-region / per-band SOS rendezvous LoRa preset (`RFC-0004 §4.3`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SosRendezvousPreset {
+    /// Rendezvous center frequency in Hz.
+    pub frequency_hz: u32,
+    /// Bandwidth in kHz.
+    pub bandwidth_khz: f32,
+    /// Spreading factor (`7..=12`).
+    pub spreading_factor: u8,
+    /// Coding rate denominator (`5..=8`).
+    pub coding_rate_denom: u8,
+    /// Preamble symbol count.
+    pub preamble_syms: u16,
+    /// Maximum conducted TX power in dBm.
+    pub max_tx_power_dbm: i8,
+    /// Hourly TX duty-cycle cap in permille.
+    pub max_hourly_duty_permille: u32,
+    /// Maximum single-frame dwell cap in ms (`0` = uncapped).
+    pub max_dwell_ms: u32,
+    /// Hardware RF front-end family serving this preset.
+    pub hw_band: HwBand,
+}
+
+impl SosRendezvousPreset {
+    /// Native `SubGhz433` DISTRESS rendezvous preset (`RFC-0004 §4.3`):
+    /// `434.475 MHz / BW 125 kHz / SF10 / CR 4/5`, `10 mW` ERP / `<= 10%` duty.
+    #[must_use]
+    pub const fn for_433_native() -> Self {
+        Self {
+            frequency_hz: 434_475_000,
+            bandwidth_khz: 125.0,
+            spreading_factor: 10,
+            coding_rate_denom: 5,
+            preamble_syms: 16,
+            max_tx_power_dbm: 10,
+            max_hourly_duty_permille: 100,
+            max_dwell_ms: 0,
+            hw_band: HwBand::SubGhz433,
+        }
+    }
 }
 
 /// Determine whether LoRa Low Data Rate Optimization must be enabled

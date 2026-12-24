@@ -4899,6 +4899,13 @@ impl<
                     RxEvent::OpaqueTransit
                 }
             }
+            FrameType::Open => {
+                // PR 1 fail-closed backstop: `FrameType::Open` (`0x6`) is wired in `kestrel-core`
+                // first and MUST NEVER enter `KeyStore`, `NeighborTable`, `AuthReplayTable`,
+                // `last_hop_evidence`, or opaque relay (`RFC-0001 SG-9`). PR 2 connects the
+                // dedicated verify-before-record Open/SOS receive & relay pipeline.
+                RxEvent::Dropped(DropReason::UnknownContext)
+            }
         };
 
         // D1(a) Arm B (`self-learned` cancel guard): learn `(origin_tag, relay_id)` from any
@@ -4908,6 +4915,7 @@ impl<
         // `(D, R)`), while refusing cryptographically invalid frames and never learning from BLE
         // (`!consumes_rf_duty_cycle`), hop-0, or 2nd+ hop copies.
         if consumes_rf_duty_cycle
+            && hdr.frame_type != FrameType::Open
             && hdr.hop_start > 0
             && hdr.hop_limit.saturating_add(1) == hdr.hop_start
             && hdr.src_id != *self.identity.node_id()
