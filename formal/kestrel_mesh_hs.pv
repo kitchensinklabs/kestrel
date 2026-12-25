@@ -101,8 +101,9 @@ fun kdf_dhcross(key, key, key) : key.
 fun kdf_step_ck(key) : key.
 fun kdf_step_mk(key) : key.
 
-(* --- Type Converters for Transcript Mixing --- *)
+(* --- Type Converters & Immutable Header Constructor (`PV-15`) --- *)
 fun dh_pub_to_bs(dh_pub) : bitstring [typeConverter].
+fun make_imm(bitstring, bitstring, node_id, bitstring, epoch, seq_num) : bitstring [data].
 (* === END KESTREL_MESH_PRELUDE === *)
 
 (* --- Synchronization & Secrets --- *)
@@ -220,17 +221,18 @@ let InitiatorRole(
     let tagR = dst_tag_of(idR) in
     let pkI = pk(skI) in
     let prologue = (TAG_HS_PROLOGUE, idI, idR, edI, edR) in
+    let hdr_flags_hs = (HOP_3, FLAG_0, FLAG_0, FLAG_0, QOS_NORM) in
+    let hdr_flags_dm = (HOP_3, FLAG_1, FLAG_0, FLAG_0, QOS_NORM) in
 
     (* Msg1: mix_hash(imm1), e, es, enc(s_i), ss, enc(payload) *)
-    let imm1 = (TAG_DM_HS, HOP_3, FLAG_0, FLAG_0, FLAG_0, QOS_NORM,
-                idI, tagR, epI, SEQ1) in
+    let imm1 = make_imm(TAG_DM_HS, hdr_flags_hs, idI, tagR, epI, SEQ1) in
     new eI : scalar;
     let eI_pub = pk(eI) in
     let t_m1_s = (prologue, pkR, imm1, eI_pub) in
     let es = dh(eI, pkR) in
     let k1 = kdf_m1_s(t_m1_s, es) in
     let s_ct = aead_enc(dh_pub_to_bs(pkI), k1, t_m1_s) in
-    let t_m1_p = (t_m1_s, s_ct) in
+    let t_m1_p = (prologue, pkR, pkI, imm1, eI_pub) in
     let ss = dh(skI, pkR) in
     let k2 = kdf_m1_p(t_m1_p, es, ss) in
     let p1_ct = aead_enc(HS_PAYLOAD, k2, t_m1_p) in
@@ -240,26 +242,23 @@ let InitiatorRole(
 
     (* Msg2: read_msg2_bound(imm2) -> mix_hash(imm2), e_r, ee, se, dec(payload), split() *)
     in(c, (imm2 : bitstring, eR_pub : dh_pub, p2_ct : bitstring));
-    let (=TAG_DM_HS, hop2 : bitstring, wa2 : bitstring, ob2 : bitstring,
-         ib2 : bitstring, q2 : bitstring, =idR, =tagI, epR : epoch, sq2 : seq_num) = imm2 in
-    let t_m2 = (t_m1_p, p1_ct, imm2, eR_pub) in
+    let make_imm(=TAG_DM_HS, f2 : bitstring, =idR, =tagI, epR : epoch, sq2 : seq_num) = imm2 in
+    let t_m2 = (prologue, pkR, pkI, imm1, eI_pub, imm2, eR_pub) in
     let ee = dh(eI, eR_pub) in
     let se = dh(skI, eR_pub) in
     let k3 = kdf_m2_p(t_m2, es, ss, ee, se) in
     let (=HS_PAYLOAD) = aead_dec(p2_ct, k3, t_m2) in
-    let h_final = (t_m2, p2_ct) in
 
     event InitiatorAcceptMsg2(idI, idR, epI, epR, imm1, imm2);
 
     (* split() — separate directional transport & ACK keys *)
-    let ck_i2r = split_ck_i2r(h_final, es, ss, ee, se) in
-    let ck_r2i = split_ck_r2i(h_final, es, ss, ee, se) in
-    let ack_i2r = split_ack_i2r(h_final, es, ss, ee, se) in
-    let ack_r2i = split_ack_r2i(h_final, es, ss, ee, se) in
+    let ck_i2r = split_ck_i2r(t_m2, es, ss, ee, se) in
+    let ck_r2i = split_ck_r2i(t_m2, es, ss, ee, se) in
+    let ack_i2r = split_ack_i2r(t_m2, es, ss, ee, se) in
+    let ack_r2i = split_ack_r2i(t_m2, es, ss, ee, se) in
 
     (* Send DM #1 (I -> R) with full 20 B imm_dm authenticated in AAD *)
-    let imm_dm1 = (TAG_DM_DATA, HOP_3, FLAG_1, FLAG_0, FLAG_0, QOS_NORM,
-                   idI, tagR, epI, SEQ2) in
+    let imm_dm1 = make_imm(TAG_DM_DATA, hdr_flags_dm, idI, tagR, epI, SEQ2) in
     let mk_i2r = kdf_step_mk(ck_i2r) in
     let aad_i2r = (TAG_UNICAST_AAD, imm_dm1, idR, DIR_I2R, DH_GEN_0) in
     let dm1_ct = aead_enc(dm_payload, mk_i2r, aad_i2r) in
@@ -270,8 +269,7 @@ let InitiatorRole(
     (
         (* Receive authenticated ACK_RECEIPT (R -> I) *)
         in(c, (imm_ack : bitstring, ack_ct : bitstring));
-        let (=TAG_ACK_RECEIPT, ha : bitstring, waa : bitstring, oba : bitstring,
-             iba : bitstring, qa : bitstring, =idR, =tagI, a_ep_hdr : epoch, a_sq_hdr : seq_num) = imm_ack in
+        let make_imm(=TAG_ACK_RECEIPT, fa : bitstring, =idR, =tagI, a_ep_hdr : epoch, a_sq_hdr : seq_num) = imm_ack in
         let (acked_ep : epoch, acked_sq : seq_num, st : bitstring) =
             aead_dec(ack_ct, ack_r2i, (TAG_UNICAST_AAD, imm_ack, idI, DIR_R2I)) in
         event AcceptAck(idI, idR, acked_ep, acked_sq, st);
@@ -281,13 +279,11 @@ let InitiatorRole(
     ) | (
         (* Receive Responder -> Initiator DM (R -> I) and send ACK_RECEIPT (I -> R) *)
         in(c, (imm_dm2 : bitstring, dm2_ct : bitstring));
-        let (=TAG_DM_DATA, h2d : bitstring, wa2d : bitstring, ob2d : bitstring,
-             ib2d : bitstring, q2d : bitstring, =idR, =tagI, ep_dm2 : epoch, sq_dm2 : seq_num) = imm_dm2 in
+        let make_imm(=TAG_DM_DATA, f2d : bitstring, =idR, =tagI, ep_dm2 : epoch, sq_dm2 : seq_num) = imm_dm2 in
         let mk_r2i = kdf_step_mk(ck_r2i) in
         let m2 = aead_dec(dm2_ct, mk_r2i, (TAG_UNICAST_AAD, imm_dm2, idI, DIR_R2I, DH_GEN_0)) in
         event RecvDM(idI, idR, imm_dm2, m2);
-        let imm_ack2 = (TAG_ACK_RECEIPT, HOP_3, FLAG_0, FLAG_0, FLAG_0, QOS_NORM,
-                        idI, tagR, epI, SEQ2) in
+        let imm_ack2 = make_imm(TAG_ACK_RECEIPT, hdr_flags_hs, idI, tagR, epI, SEQ2) in
         let ack2_ct = aead_enc((ep_dm2, sq_dm2, STATUS_OK), ack_i2r,
                                (TAG_UNICAST_AAD, imm_ack2, idR, DIR_I2R)) in
         event SendAck(idI, idR, ep_dm2, sq_dm2, STATUS_OK);
@@ -310,16 +306,17 @@ let ResponderRole(
     let pkI_bs = dh_pub_to_bs(pkI_expected) in
     let pkR = pk(skR) in
     let prologue = (TAG_HS_PROLOGUE, idI, idR, edI, edR) in
+    let hdr_flags_hs = (HOP_3, FLAG_0, FLAG_0, FLAG_0, QOS_NORM) in
+    let hdr_flags_dm = (HOP_3, FLAG_1, FLAG_0, FLAG_0, QOS_NORM) in
 
     (* Msg1: read_msg1_bound(imm1) -> verify encrypted s_i matches keystore pkI_expected *)
     in(c, (imm1 : bitstring, eI_pub : dh_pub, s_ct : bitstring, p1_ct : bitstring));
-    let (=TAG_DM_HS, hop1 : bitstring, wa1 : bitstring, ob1 : bitstring,
-         ib1 : bitstring, q1 : bitstring, =idI, =tagR, epI : epoch, sq1 : seq_num) = imm1 in
+    let make_imm(=TAG_DM_HS, f1 : bitstring, =idI, =tagR, epI : epoch, sq1 : seq_num) = imm1 in
     let t_m1_s = (prologue, pkR, imm1, eI_pub) in
     let es = dh(skR, eI_pub) in
     let k1 = kdf_m1_s(t_m1_s, es) in
     let (=pkI_bs) = aead_dec(s_ct, k1, t_m1_s) in
-    let t_m1_p = (t_m1_s, s_ct) in
+    let t_m1_p = (prologue, pkR, pkI_expected, imm1, eI_pub) in
     let ss = dh(skR, pkI_expected) in
     let k2 = kdf_m1_p(t_m1_p, es, ss) in
     let (=HS_PAYLOAD) = aead_dec(p1_ct, k2, t_m1_p) in
@@ -330,30 +327,27 @@ let ResponderRole(
     event ResponderReplaceOrPending(idR, idI, epI);
 
     (* Msg2: write_msg2_bound(imm2) -> e_r, ee, se, enc(payload), split() *)
-    let imm2 = (TAG_DM_HS, HOP_3, FLAG_0, FLAG_0, FLAG_0, QOS_NORM,
-                idR, tagI, epR, SEQ1) in
+    let imm2 = make_imm(TAG_DM_HS, hdr_flags_hs, idR, tagI, epR, SEQ1) in
     new eR : scalar;
     let eR_pub = pk(eR) in
-    let t_m2 = (t_m1_p, p1_ct, imm2, eR_pub) in
+    let t_m2 = (prologue, pkR, pkI_expected, imm1, eI_pub, imm2, eR_pub) in
     let ee = dh(eR, eI_pub) in
     let se = dh(eR, pkI_expected) in
     let k3 = kdf_m2_p(t_m2, es, ss, ee, se) in
     let p2_ct = aead_enc(HS_PAYLOAD, k3, t_m2) in
-    let h_final = (t_m2, p2_ct) in
 
     event ResponderSendMsg2(idR, idI, epI, epR, imm1, imm2);
     out(c, (imm2, eR_pub, p2_ct));
 
-    let ck_i2r = split_ck_i2r(h_final, es, ss, ee, se) in
-    let ck_r2i = split_ck_r2i(h_final, es, ss, ee, se) in
-    let ack_i2r = split_ack_i2r(h_final, es, ss, ee, se) in
-    let ack_r2i = split_ack_r2i(h_final, es, ss, ee, se) in
+    let ck_i2r = split_ck_i2r(t_m2, es, ss, ee, se) in
+    let ck_r2i = split_ck_r2i(t_m2, es, ss, ee, se) in
+    let ack_i2r = split_ack_i2r(t_m2, es, ss, ee, se) in
+    let ack_r2i = split_ack_r2i(t_m2, es, ss, ee, se) in
 
     (
         (* Receive Initiator -> Responder DM #1 (promotes pending / confirms active) & send ACK *)
         in(c, (imm_dm1 : bitstring, dm1_ct : bitstring));
-        let (=TAG_DM_DATA, hd : bitstring, wad : bitstring, obd : bitstring,
-             ibd : bitstring, qd : bitstring, =idI, =tagR, ep_dm1 : epoch, sq_dm1 : seq_num) = imm_dm1 in
+        let make_imm(=TAG_DM_DATA, fd : bitstring, =idI, =tagR, ep_dm1 : epoch, sq_dm1 : seq_num) = imm_dm1 in
         let mk_i2r = kdf_step_mk(ck_i2r) in
         let m1 = aead_dec(dm1_ct, mk_i2r, (TAG_UNICAST_AAD, imm_dm1, idR, DIR_I2R, DH_GEN_0)) in
         event RecvDM(idR, idI, imm_dm1, m1);
@@ -362,8 +356,7 @@ let ResponderRole(
             (if is_kci_victim = true then event KciRecvDM(idR, idI, imm_dm1, m1))
           | (if record_kc06_on_ep2 = true && epI = EP2 then event ReachableKc06RebootReplace(idR, idI))
           | (
-                let imm_ack = (TAG_ACK_RECEIPT, HOP_3, FLAG_0, FLAG_0, FLAG_0, QOS_NORM,
-                               idR, tagI, epR, SEQ2) in
+                let imm_ack = make_imm(TAG_ACK_RECEIPT, hdr_flags_hs, idR, tagI, epR, SEQ2) in
                 let ack_ct = aead_enc((ep_dm1, sq_dm1, STATUS_OK), ack_r2i,
                                       (TAG_UNICAST_AAD, imm_ack, idI, DIR_R2I)) in
                 event SendAck(idR, idI, ep_dm1, sq_dm1, STATUS_OK);
@@ -373,16 +366,14 @@ let ResponderRole(
         )
     ) | (
         (* Send Responder -> Initiator DM and receive ACK_RECEIPT (I -> R) *)
-        let imm_dm2 = (TAG_DM_DATA, HOP_3, FLAG_1, FLAG_0, FLAG_0, QOS_NORM,
-                       idR, tagI, epR, SEQ2) in
+        let imm_dm2 = make_imm(TAG_DM_DATA, hdr_flags_dm, idR, tagI, epR, SEQ2) in
         let mk_r2i = kdf_step_mk(ck_r2i) in
         let dm2_ct = aead_enc(reply_payload, mk_r2i,
                               (TAG_UNICAST_AAD, imm_dm2, idI, DIR_R2I, DH_GEN_0)) in
         event SendDM(idR, idI, imm_dm2, reply_payload);
         out(c, (imm_dm2, dm2_ct));
         in(c, (imm_ack2 : bitstring, ack2_ct : bitstring));
-        let (=TAG_ACK_RECEIPT, ha2 : bitstring, waa2 : bitstring, oba2 : bitstring,
-             iba2 : bitstring, qa2 : bitstring, =idI, =tagR, a2_ep : epoch, a2_sq : seq_num) = imm_ack2 in
+        let make_imm(=TAG_ACK_RECEIPT, fa2 : bitstring, =idI, =tagR, a2_ep : epoch, a2_sq : seq_num) = imm_ack2 in
         let (acked_ep2 : epoch, acked_sq2 : seq_num, st2 : bitstring) =
             aead_dec(ack2_ct, ack_i2r, (TAG_UNICAST_AAD, imm_ack2, idR, DIR_I2R)) in
         event AcceptAck(idR, idI, acked_ep2, acked_sq2, st2);

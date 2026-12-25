@@ -105,8 +105,9 @@ fun kdf_dhcross(key, key, key) : key.
 fun kdf_step_ck(key) : key.
 fun kdf_step_mk(key) : key.
 
-(* --- Type Converters for Transcript Mixing --- *)
+(* --- Type Converters & Immutable Header Constructor (`PV-15`) --- *)
 fun dh_pub_to_bs(dh_pub) : bitstring [typeConverter].
+fun make_imm(bitstring, bitstring, node_id, bitstring, epoch, seq_num) : bitstring [data].
 (* === END KESTREL_MESH_PRELUDE === *)
 
 (* --- Private Passive-During-Healing Pubkey Channels (PV-04) --- *)
