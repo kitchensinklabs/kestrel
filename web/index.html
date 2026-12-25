@@ -49,6 +49,10 @@
             <span>Multi-Mesh Chat</span>
             <span class="nav-badge" id="badgeChat">0</span>
           </button>
+          <button class="nav-item" data-view="open_sos">
+            <span>Open / SOS</span>
+            <span class="nav-badge" id="badgeOpenSos">0</span>
+          </button>
           <button class="nav-item" data-view="topology">
             <span>Mesh &amp; Piconet</span>
             <span class="nav-badge" id="badgePeers">0</span>
@@ -152,6 +156,59 @@
                 Select any message in the feed to inspect its origin mesh family, non-downgrade RFC-0006 trust tier, transport, hop count, RSSI/SNR, and delivery receipt.
               </div>
             </aside>
+          </div>
+        </section>
+
+        <!-- VIEW 1B: AMBER OPEN / SOS (STRICTLY ISOLATED FROM PRIVATE CHAT) -->
+        <section class="view" id="view-open_sos">
+          <div class="section-head">
+            <div>
+              <h2>Open / SOS Channel (Amber · Unencrypted Signed)</h2>
+              <div class="section-sub">Strictly isolated from private encrypted chats (RFC-0001 SG-9). Open messages are public plaintext signed by your unlinkable open identity; only genuine 0x81 DISTRESS raises an alarm.</div>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <button class="btn sm" id="btnOpenStatus">Status</button>
+              <button class="btn sm" id="btnOpenSilence">Silence Alarm</button>
+            </div>
+          </div>
+
+          <div class="open-sos-banner" id="openSosAlarmBanner">
+            <strong id="openSosBannerTitle">NO ACTIVE SOS ALARM</strong>
+            <span id="openSosBannerSub">DISTRESS_TEST drills and standalone DISTRESS_KEY companions remain silent.</span>
+          </div>
+
+          <div class="grid-2" style="margin-top:12px;">
+            <div class="card open-sos-card">
+              <div class="card-title">Verified Open / SOS Inbox</div>
+              <div class="msg-list" id="openSosList"></div>
+              <form class="composer" id="openComposeForm" style="margin-top:10px;">
+                <div class="composer-top">
+                  <label class="toggle-label" title="One-shot Open compose — automatically resets after every send (never sticks)">
+                    <input type="checkbox" id="chkOpenArmOnce" />
+                    <span>Arm one-shot OPEN send (resets after send)</span>
+                  </label>
+                  <label class="toggle-label">
+                    <input type="checkbox" id="chkOpenUrgent" />
+                    <span>URGENT</span>
+                  </label>
+                </div>
+                <div class="composer-row">
+                  <input type="text" id="openComposeInput" maxlength="96" placeholder="Public signed Open message (requires region set)…" autocomplete="off" />
+                  <button type="submit" class="btn amber" id="btnOpenSend">Send Open</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="card open-sos-card">
+              <div class="card-title">Local SOS Controls (10 s Cancelable Countdown)</div>
+              <div class="section-sub" style="margin-bottom:10px;">Arming starts a 10-second cancelable countdown before any RF frame is transmitted. Abort cancels with zero RF emitted.</div>
+              <div style="display:flex;flex-wrap:wrap;gap:8px;">
+                <button class="btn danger" id="btnSosArm">Arm SOS (10 s)</button>
+                <button class="btn amber" id="btnSosArmTest">Arm Drill (DISTRESS_TEST)</button>
+                <button class="btn" id="btnSosAbort">Abort Countdown</button>
+                <button class="btn" id="btnSosCancel">Cancel Active SOS</button>
+              </div>
+            </div>
           </div>
         </section>
 

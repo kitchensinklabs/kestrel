@@ -10,6 +10,7 @@
 
 pub mod companion_srv;
 pub mod fault_record;
+pub mod open_sos;
 pub mod splash;
 
 #[cfg(feature = "debug-plaintext-cli")]
@@ -234,6 +235,10 @@ use kestrel_core::gateway::{
 };
 use kestrel_core::group::{GroupChannel, GroupMode};
 use kestrel_core::noise::NoiseHandshake;
+use kestrel_core::open::{
+    parse_open_pre_verify, DistressBuildOutcome, OpenFrameParams, OpenIdentity, OpenPosition,
+    OPEN_KIND_INTERROGATE, OPEN_KIND_TEXT, OPEN_KIND_URGENT, OPEN_TEXT_POW_MIN_BITS, POS_SRC_GNSS,
+};
 use kestrel_core::ota::MAX_OTA_MANIFEST_LEN;
 use kestrel_core::piconet::{
     derive_ble_mesh_id, derive_rf_mesh_id, is_ble_auth_frame, verify_ble_link_confirm_and_derive,
@@ -247,6 +252,7 @@ use kestrel_core::recovery::{
     COMPANION_SLOTS_STORAGE_KEY, ENROLL_META_STORAGE_KEY, KCL1_LEN, KCS1_MAX_LEN, KEM1_LEN,
     KRA1_LEN, MAX_COMPANION_SLOTS, MAX_SLOT_LABEL_LEN, RECOVERY_ANCHOR_STORAGE_KEY,
 };
+use kestrel_core::routing::{HwBand, SosRendezvousPreset};
 use kestrel_core::routing::{NodeRole, RegionId, RegionProfile, RelayGrant, RelaySeenRing};
 use kestrel_core::wire::{
     node_handle, FrameHeader, FrameType, BLE_MAX_FRAME_LEN, HEADER_LEN, LORA_MAX_FRAME_LEN,
@@ -259,11 +265,19 @@ use kestrel_hal::{CryptoRng, LoRaConfig, MonotonicClock, PacketRadio, RadioError
 use kestrel_node::admin::{encode_admin_command, AdminCommand};
 use kestrel_node::admin::{AdminController, AuthorizedAdminAction, APP_PORT_ADMIN};
 use kestrel_node::bridge::{OpaqueBridge, DEFAULT_BRIDGE_MAX_HOPS};
+use kestrel_node::open_sos::{
+    distress_relay_budget_allows, interrogate_answer_budget_allows, AssumedRegionSource,
+    InterrogateAction, OpenRxOutcome, OpenSosEngine,
+};
 use kestrel_node::piconet::PiconetManager;
 #[cfg(feature = "insecure-bench-group")]
 use kestrel_node::DropReason;
 use kestrel_node::{KestrelNode, LoRaAirtimeParams, NodeError, RxEvent, SecurityCounters};
 use kestrel_radio_sx126x::{Sx126xBus, Sx126xHardwareConfig, Sx126xRadio};
+use open_sos::{
+    dio1_light_sleep_window_ms, evaluate_distress_cascade, strip_bidi_controls,
+    DistressCascadeInput, DistressRfResolution, OpenComposeMode, OpenInboxRing, SosArmState,
+};
 use zeroize::Zeroize;
 
 use crate::companion_srv::{
@@ -2705,6 +2719,21 @@ pub struct BenchApp<
     off_branding: bool,
     off_branding_dirty: bool,
     off_branding_save_ts: [Option<u64>; OFF_BRANDING_MAX_SAVES_PER_HOUR as usize],
+    // Open / SOS (`RFC-0001 SG-9`, `RFC-0004 §4.0a`, PR 3): strictly standalone beside KestrelNode.
+    hw_band: HwBand,
+    sku_default_region: Option<RegionId>,
+    open_sos: OpenSosEngine,
+    open_identity: Option<OpenIdentity>,
+    sos_arm: SosArmState,
+    sos_activated_ms: u64,
+    open_compose: OpenComposeMode,
+    open_inbox: OpenInboxRing<8>,
+    open_distress_relay_hour_start_ms: u64,
+    open_distress_relay_used_ms: u64,
+    open_interrogate_hour_start_ms: u64,
+    open_interrogate_used_ms: u64,
+    open_mint_steps_since_ckpt: u8,
+    last_open_rot_tick_ms: u64,
 }
 
 impl<B: Sx126xBus, C: SerialConsole, G: CryptoRng, T: MonotonicClock, L: StatusLed>
@@ -3075,6 +3104,24 @@ impl<
             off_branding: false,
             off_branding_dirty: false,
             off_branding_save_ts: [None; OFF_BRANDING_MAX_SAVES_PER_HOUR as usize],
+            hw_band: if cfg!(feature = "band-433") {
+                HwBand::SubGhz433
+            } else {
+                HwBand::SubGhz868_915
+            },
+            sku_default_region: None,
+            open_sos: OpenSosEngine::new(),
+            open_identity: None,
+            sos_arm: SosArmState::Idle,
+            sos_activated_ms: 0,
+            open_compose: OpenComposeMode::Private,
+            open_inbox: OpenInboxRing::new(),
+            open_distress_relay_hour_start_ms: boot_ms,
+            open_distress_relay_used_ms: 0,
+            open_interrogate_hour_start_ms: boot_ms,
+            open_interrogate_used_ms: 0,
+            open_mint_steps_since_ckpt: 0,
+            last_open_rot_tick_ms: boot_ms,
         }
     }
 
@@ -3814,6 +3861,29 @@ impl<
         self.groups_saves_hour_start_ms = boot_ms;
         self.skd_saves_hour_start_ms = boot_ms;
         self.ordinary_commits_day_start_ms = boot_ms;
+
+        // Open/SOS boot restore (`RFC-0001 SG-9`, `RFC-0004 §4.0a`):
+        // - Loads `open_sos.bin`, increments & persists `open_epoch` BEFORE any Open TX.
+        // - Resumes any active `DISTRESS` incident automatically across reboots/brownouts.
+        // - Derives `open_identity` from `identity.bin` (immediately zeroizing temporary seeds).
+        if self.fault_mode.is_none() {
+            if self.storage_ok && self.storage.is_persistent() {
+                if let Ok(eng) =
+                    OpenSosEngine::boot_from_storage(&mut self.storage, &mut self.rng, boot_ms)
+                {
+                    let _ = self.storage.commit_dual_slot();
+                    if eng.is_distress_active() {
+                        self.sos_arm = SosArmState::Active;
+                        self.sos_activated_ms = boot_ms;
+                    }
+                    self.open_sos = eng;
+                }
+            }
+            self.refresh_open_identity_from_storage();
+            self.open_distress_relay_hour_start_ms = boot_ms;
+            self.open_interrogate_hour_start_ms = boot_ms;
+            self.last_open_rot_tick_ms = boot_ms;
+        }
 
         // Welcome boot indicator pulse: 3 crisp flashes if radio initialized cleanly.
         if self.radio_ready {
@@ -4689,7 +4759,7 @@ impl<
         if self.ble_only {
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
-                "[KESTREL BOOT] board={} build={} flavour={} features={} node_id={} epoch={} kenc_flash={} gen={} peers={} grps={} admins={} sec_ver={} role={} radio_ok=false silicon={} region={} tx_ok=false transport=BLE5.0 hub={} ble_bridge={} ble_uplink={}",
+                "[KESTREL BOOT] board={} build={} flavour={} features={} node_id={} epoch={} kenc_flash={} gen={} peers={} grps={} admins={} sec_ver={} role={} radio_ok=false silicon={} hw_band={} region={} tx_ok=false transport=BLE5.0 hub={} ble_bridge={} ble_uplink={}",
                 self.board_name,
                 BUILD_COMMIT,
                 BUILD_FLAVOUR,
@@ -4705,6 +4775,7 @@ impl<
                 self.admin_gate.current_security_version(),
                 role_str,
                 sil_str,
+                self.hw_band.as_str(),
                 region_str,
                 self.ble_hub_mode,
                 self.ble_lora_bridge_enabled,
@@ -4713,7 +4784,7 @@ impl<
         } else {
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
-                "[KESTREL BOOT] board={} build={} flavour={} features={} node_id={} epoch={} kenc_flash={} gen={} peers={} grps={} admins={} sec_ver={} role={} radio_ok={} silicon={} dev_err=0x{:04x} region={} tx_ok={} freq={} bw={} sf={} cr=4/{} sync=0x{:04x} txpwr={} txpwr_out={} ble_bridge={}",
+                "[KESTREL BOOT] board={} build={} flavour={} features={} node_id={} epoch={} kenc_flash={} gen={} peers={} grps={} admins={} sec_ver={} role={} radio_ok={} silicon={} hw_band={} dev_err=0x{:04x} region={} tx_ok={} freq={} bw={} sf={} cr=4/{} sync=0x{:04x} txpwr={} txpwr_out={} ble_bridge={}",
                 self.board_name,
                 BUILD_COMMIT,
                 BUILD_FLAVOUR,
@@ -4730,6 +4801,7 @@ impl<
                 role_str,
                 self.radio_ready,
                 sil_str,
+                self.hw_band.as_str(),
                 dev_err,
                 region_str,
                 tx_ok,
@@ -5166,6 +5238,9 @@ impl<
             || prev.jamming_state != health.jamming_state
         {
             self.display_dirty = true;
+        }
+        if !prev.fix_ok && health.fix_ok && health.fix_type >= 3 {
+            self.open_sos.notify_first_fix();
         }
     }
 
@@ -6992,6 +7067,7 @@ impl<
         // 2a. Poll KSLA v2 link-auth resend timers & 10 s unverified-slot timeouts.
         if self.fault_mode.is_none() {
             self.poll_ble_link_auth(now);
+            self.poll_open_sos(now);
         }
 
         // 2b. Per-medium ordinary-traffic flash wear budget (`KC-53`, `KA-10`, `KA-22`, `KC-14`):
@@ -7809,6 +7885,7 @@ impl<
         self.pair_sas = None;
         self.companion.wipe_all_state();
         self.pending_confirm = None;
+        self.clear_open_sos_state();
         self.node.set_lora_tx_enabled(false);
         self.fault_mode = Some("FACTORY RESET");
         self.pending_reboot = None;
@@ -8292,6 +8369,7 @@ impl<
     /// directly onto connected BLE piconet links.
     pub fn set_ble_only_mode(&mut self) {
         self.ble_only = true;
+        self.hw_band = HwBand::BleOnly;
         self.silicon_ver = *b"BLE5.0";
         self.radio_ready = false;
         self.node.set_lora_tx_enabled(false);
@@ -9576,6 +9654,10 @@ impl<
                     return;
                 }
             }
+        }
+        if hdr.frame_type == FrameType::Open {
+            self.handle_open_rx_frame(frame, rssi_dbm, snr_db, now, via_ble);
+            return;
         }
         if hdr.frame_type == FrameType::DmHandshake && !hdr.is_broadcast && hdr.dst_tag == our_tag {
             self.handle_dm_handshake(&hdr, frame, rssi_dbm, snr_db, hops_taken, now, ble_slot);
@@ -12277,6 +12359,75 @@ impl<
                             sc.neighbor_probationary_churn,
                             sc.neighbor_handle_collisions
                         );
+                        }
+                        "open_status" => {
+                            let st = self.open_sos.persisted_state();
+                            let arm_s = match self.sos_arm {
+                                SosArmState::Idle => "idle",
+                                SosArmState::Countdown { .. } => "countdown",
+                                SosArmState::Active => "active",
+                            };
+                            let _ = write!(
+                                reply_buf,
+                                "ok open hw_band={} gen={} ep={} active={} test={} arm={} alarms={} rx={} relay_q={}",
+                                self.hw_band.as_str(),
+                                st.open_id_gen,
+                                st.open_epoch,
+                                u8::from(st.incident_active),
+                                u8::from(st.incident_is_test),
+                                arm_s,
+                                u8::from(self.open_inbox.has_active_alarm()),
+                                self.open_inbox.total_rx(),
+                                self.open_sos.pending_relay_count()
+                            );
+                        }
+                        "open_tx" => {
+                            if arg.trim().is_empty() {
+                                let _ = write!(reply_buf, "err empty_open_text");
+                            } else if self.send_open_text(arg.trim(), false, now) {
+                                let _ = write!(reply_buf, "ok open_tx");
+                            } else {
+                                let _ = write!(reply_buf, "err open_tx_blocked");
+                            }
+                        }
+                        "open_urgent" => {
+                            if arg.trim().is_empty() {
+                                let _ = write!(reply_buf, "err empty_open_text");
+                            } else if self.send_open_text(arg.trim(), true, now) {
+                                let _ = write!(reply_buf, "ok open_urgent");
+                            } else {
+                                let _ = write!(reply_buf, "err open_tx_blocked");
+                            }
+                        }
+                        "sos_arm" => {
+                            let is_test = arg.trim().eq_ignore_ascii_case("test");
+                            if self.arm_sos_countdown(is_test, now) {
+                                let _ = write!(
+                                    reply_buf,
+                                    "ok sos_countdown secs=10 test={}",
+                                    u8::from(is_test)
+                                );
+                            } else {
+                                let _ = write!(reply_buf, "err sos_arm_rejected");
+                            }
+                        }
+                        "sos_abort" => {
+                            if self.abort_sos_countdown(now) {
+                                let _ = write!(reply_buf, "ok sos_countdown_aborted");
+                            } else {
+                                let _ = write!(reply_buf, "err no_countdown");
+                            }
+                        }
+                        "sos_cancel" => {
+                            if self.cancel_sos_incident(now) {
+                                let _ = write!(reply_buf, "ok sos_cancelled");
+                            } else {
+                                let _ = write!(reply_buf, "err no_active_sos");
+                            }
+                        }
+                        "open_silence" => {
+                            self.silence_open_alarms();
+                            let _ = write!(reply_buf, "ok open_alarms_silenced");
                         }
                         "group_create" => {
                             // KA-02 & KA-33: Create a fresh CSPRNG Mode A group with explicit allowlist.
@@ -16314,6 +16465,655 @@ impl<
                     "[KESTREL BRIDGE_DN] ok=false err={:?}",
                     e
                 );
+            }
+        }
+    }
+
+    // =========================================================================
+    // Open / SOS Integration (`RFC-0001 SG-9`, `RFC-0004 §4.0a`, PR 3)
+    // =========================================================================
+
+    /// Configure board hardware RF front-end band (`HwBand`).
+    pub fn set_hw_band(&mut self, band: HwBand) {
+        self.hw_band = band;
+    }
+
+    /// Configure immutable per-SKU default regulatory region (`None` on generic/DIY builds).
+    pub fn set_sku_default_region(&mut self, region: Option<RegionId>) {
+        self.sku_default_region = region;
+    }
+
+    /// Current board hardware RF front-end band.
+    #[must_use]
+    pub const fn hw_band(&self) -> HwBand {
+        self.hw_band
+    }
+
+    /// Borrow standalone `OpenSosEngine`.
+    #[must_use]
+    pub const fn open_sos(&self) -> &OpenSosEngine {
+        &self.open_sos
+    }
+
+    /// Borrow isolated amber Open/SOS inbox ring.
+    #[must_use]
+    pub const fn open_inbox(&self) -> &OpenInboxRing<8> {
+        &self.open_inbox
+    }
+
+    /// Current hold-to-arm / 10 s cancelable SOS countdown state.
+    #[must_use]
+    pub const fn sos_arm_state(&self) -> SosArmState {
+        self.sos_arm
+    }
+
+    /// Current never-sticks Open compose mode (`Private` or one-shot `OpenOnce`).
+    #[must_use]
+    pub const fn open_compose_mode(&self) -> OpenComposeMode {
+        self.open_compose
+    }
+
+    /// Arm one-shot Open compose mode (automatically reverts to `Private` on send or exit).
+    pub fn arm_open_compose_once(&mut self) {
+        self.open_compose.arm_once();
+        self.display_dirty = true;
+    }
+
+    /// Reset Open compose mode back to `Private`.
+    pub fn reset_open_compose(&mut self) {
+        self.open_compose.reset();
+        self.display_dirty = true;
+    }
+
+    /// Acknowledge/silence all sounding inbound `DISTRESS` alarms without erasing entries.
+    pub fn silence_open_alarms(&mut self) {
+        self.open_inbox.silence_alarms();
+        self.display_dirty = true;
+    }
+
+    /// Compute ESP32-S3 DIO1 + timer light-sleep window (`None` if USB/BLE/TX/display busy).
+    #[must_use]
+    pub fn esp32s3_light_sleep_window_ms(&self, usb_active: bool, now: u64) -> Option<u64> {
+        let tx_pending = self.tx_queue.iter().any(|s| s.used);
+        dio1_light_sleep_window_ms(
+            usb_active,
+            self.piconet.connected_count() > 0,
+            tx_pending,
+            self.display_refreshing,
+            None,
+            now,
+        )
+    }
+
+    /// Begin the mandatory 10-second cancelable SOS countdown after hold-to-arm (zero RF emitted).
+    pub fn arm_sos_countdown(&mut self, is_test: bool, now: u64) -> bool {
+        if self.fault_mode.is_some() {
+            return false;
+        }
+        if !self.sos_arm.arm(now, is_test) {
+            return false;
+        }
+        self.display_dirty = true;
+        let _ = writeln!(
+            ConsoleWriter(&mut self.console),
+            "[KESTREL OPEN] sos_countdown_armed test={} secs=10",
+            is_test
+        );
+        true
+    }
+
+    /// Abort a pending 10-second SOS countdown cleanly before any RF frame is emitted.
+    pub fn abort_sos_countdown(&mut self, _now: u64) -> bool {
+        if !self.sos_arm.abort_countdown() {
+            return false;
+        }
+        self.display_dirty = true;
+        let _ = writeln!(
+            ConsoleWriter(&mut self.console),
+            "[KESTREL OPEN] sos_countdown_aborted"
+        );
+        true
+    }
+
+    /// Deliberate local cancel of an active SOS incident: clears active + assumed region and
+    /// schedules `3 × 60 s` signed `DISTRESS_CANCEL` frames.
+    pub fn cancel_sos_incident(&mut self, now: u64) -> bool {
+        let cancelled = self
+            .open_sos
+            .cancel_incident(now, &mut self.storage)
+            .unwrap_or(false);
+        if cancelled {
+            let _ = self.storage.commit_dual_slot();
+            self.sos_arm = SosArmState::Idle;
+            self.display_dirty = true;
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL OPEN] sos_incident_cancelled"
+            );
+        }
+        cancelled
+    }
+
+    /// Send a one-shot signed Open `TEXT` or `URGENT` message (`Draft 5 §11`: compose mode never
+    /// sticks; strictly fail-closed when regulatory region is unset on LoRa boards).
+    pub fn send_open_text(&mut self, text: &str, urgent: bool, now: u64) -> bool {
+        // Never-sticks rule: unconditionally revert compose mode to Private on every send attempt.
+        let _ = self.open_compose.take_for_send();
+        self.display_dirty = true;
+
+        if self.fault_mode.is_some() || self.is_tx_blocked_region_unset() {
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL OPEN_TX] blocked reason=region_unset_or_fault"
+            );
+            return false;
+        }
+        if self.open_identity.is_none() {
+            self.refresh_open_identity_from_storage();
+        }
+        let Some(ref id) = self.open_identity else {
+            return false;
+        };
+        let min_pow = OPEN_TEXT_POW_MIN_BITS;
+        if id.pow_bits() < min_pow {
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL OPEN_TX] blocked reason=pow_minting_in_progress pow={} need={}",
+                id.pow_bits(),
+                min_pow
+            );
+            return false;
+        }
+        let kind = if urgent {
+            OPEN_KIND_URGENT
+        } else {
+            OPEN_KIND_TEXT
+        };
+        let state = self.open_sos.persisted_state();
+        let Ok(seq) = self.node.alloc_wire_seq() else {
+            return false;
+        };
+        let params = OpenFrameParams {
+            epoch: state.open_epoch,
+            seq,
+            hop_start: 3,
+            kind,
+            incident_id: [0u8; 8],
+            secs_since_activation: 0,
+            batt_pct: 0xFF,
+            battery_critical: false,
+            triage: [0, 0],
+            ext: &[],
+            position: None,
+            gps_utc: None,
+            challenge_echo: None,
+            text,
+            include_dh_key: false,
+        };
+        let mut frame = [0u8; LORA_MAX_FRAME_LEN];
+        let Ok(n) = id.build_frame(&params, LORA_MAX_FRAME_LEN, &mut frame) else {
+            return false;
+        };
+        if let Some(slice) = frame.get(..n) {
+            if self.ble_only {
+                self.enqueue_ble_tx(slice, "OPEN_TX")
+            } else {
+                self.enqueue_tx(slice, now, "OPEN_TX")
+            }
+        } else {
+            false
+        }
+    }
+
+    /// Derive (or refresh) `open_identity` from KENC-protected `identity.bin` at the current
+    /// `open_id_gen`, immediately zeroizing temporary key material on stack.
+    fn refresh_open_identity_from_storage(&mut self) {
+        let mut id_buf = [0u8; 64];
+        if let Ok(64) = self.storage.read(IDENTITY_STORAGE_KEY, &mut id_buf) {
+            let mut ed = [0u8; 32];
+            let mut xs = [0u8; 32];
+            ed.copy_from_slice(&id_buf[0..32]);
+            xs.copy_from_slice(&id_buf[32..64]);
+            id_buf.zeroize();
+            let gen = self.open_sos.persisted_state().open_id_gen;
+            self.open_identity = OpenIdentity::derive_from_seeds(&ed, &xs, gen).ok();
+            ed.zeroize();
+            xs.zeroize();
+        } else {
+            id_buf.zeroize();
+        }
+    }
+
+    fn clear_open_sos_state(&mut self) {
+        self.open_sos = OpenSosEngine::new();
+        self.open_identity = None;
+        self.sos_arm = SosArmState::Idle;
+        self.sos_activated_ms = 0;
+        self.open_compose.reset();
+        self.open_inbox.clear();
+        self.open_mint_steps_since_ckpt = 0;
+    }
+
+    fn current_open_position(&self) -> Option<OpenPosition> {
+        if !self.gnss_health.fix_ok || self.gnss_health.fix_type < 3 {
+            return None;
+        }
+        let (lat_e5, lon_e5) = self.geotz.coords_e5()?;
+        let alt_i16 = self.gnss_health.alt_m;
+        let acc_m = (self.gnss_health.h_acc_mm / 1_000).min(u32::from(u16::MAX)) as u16;
+        let pos = OpenPosition {
+            lat_e7: lat_e5.saturating_mul(100),
+            lon_e7: lon_e5.saturating_mul(100),
+            alt_m: alt_i16,
+            acc_m,
+            fix_age_s: 0,
+            src: POS_SRC_GNSS,
+            precision_flags: 0,
+        };
+        if pos.validate().is_ok() {
+            Some(pos)
+        } else {
+            None
+        }
+    }
+
+    fn current_distress_rf_resolution(&mut self, now: u64) -> DistressRfResolution {
+        let fresh_gnss_e5 = if self.gnss_health.fix_ok && self.gnss_health.fix_type >= 3 {
+            self.geotz.coords_e5()
+        } else {
+            None
+        };
+        let input = DistressCascadeInput {
+            hw_band: self.hw_band,
+            user_region: if self.region_configured {
+                Some(self.region.id)
+            } else {
+                None
+            },
+            current_assumed: self.open_sos.assumed_region(),
+            companion_region: None,
+            piconet_quorum_region: None,
+            fresh_gnss_e5,
+            sku_default_region: self.sku_default_region,
+            has_gnss_or_peers: self.gnss_health.ubx_active || self.piconet.verified_count() > 0,
+            elapsed_since_activate_ms: now.saturating_sub(self.sos_activated_ms),
+        };
+        let res = evaluate_distress_cascade(input);
+        if let DistressRfResolution::RegionRendezvous { region, source, .. } = res {
+            if source != AssumedRegionSource::None
+                && self.open_sos.assumed_region() != Some((region, source))
+            {
+                let _ = self
+                    .open_sos
+                    .set_assumed_region(region, source, &mut self.storage);
+                let _ = self.storage.commit_dual_slot();
+            }
+        }
+        res
+    }
+
+    fn enqueue_open_distress_frame(
+        &mut self,
+        frame: &[u8],
+        resolution: DistressRfResolution,
+        now: u64,
+        tag: &'static str,
+    ) -> bool {
+        if self.fault_mode.is_some() || frame.is_empty() || frame.len() > LORA_MAX_FRAME_LEN {
+            return false;
+        }
+        let mut sent_any = false;
+        if self.ble_only || self.piconet.connected_count() > 0 {
+            sent_any |= self.enqueue_ble_tx(frame, tag);
+        }
+        let preset_opt: Option<SosRendezvousPreset> = match resolution {
+            DistressRfResolution::BleOnly => None,
+            DistressRfResolution::RegionRendezvous { preset, .. }
+            | DistressRfResolution::CrossBandNativeFallback { preset, .. } => Some(preset),
+        };
+        if let Some(preset) = preset_opt {
+            if !self.ble_only {
+                let need_retune = self.lora_cfg.frequency_hz != preset.frequency_hz
+                    || self.lora_cfg.spreading_factor != preset.spreading_factor
+                    || (self.lora_cfg.bandwidth_khz - preset.bandwidth_khz).abs() > 0.1;
+                if need_retune {
+                    let mut rcfg = self.lora_cfg;
+                    rcfg.frequency_hz = preset.frequency_hz;
+                    rcfg.bandwidth_khz = preset.bandwidth_khz;
+                    rcfg.spreading_factor = preset.spreading_factor;
+                    rcfg.coding_rate_denom = preset.coding_rate_denom;
+                    if self.radio.configure(&rcfg).is_ok() {
+                        self.lora_cfg = rcfg;
+                        self.radio_ready = true;
+                    }
+                }
+                if self.radio_ready {
+                    for slot in &mut self.tx_queue {
+                        if !slot.used {
+                            slot.used = true;
+                            slot.tx_class = TxClass::Local;
+                            slot.cad_retries = 0;
+                            slot.reply_group_idx = 0;
+                            slot.reply_want_ack = false;
+                            slot.dst_peer_id = [0u8; 8];
+                            slot.relay_grant = RelayGrant::None;
+                            slot.len = frame.len();
+                            slot.send_at_ms = now;
+                            slot.tag = tag;
+                            if let Some(dst) = slot.buf.get_mut(..frame.len()) {
+                                dst.copy_from_slice(frame);
+                            }
+                            sent_any = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        sent_any
+    }
+
+    fn poll_open_sos(&mut self, now: u64) {
+        // 1. Fire 10 s cancelable SOS countdown if expired.
+        if let Some(is_test) = self.sos_arm.poll_fire(now) {
+            let mut inc_id = [0u8; 8];
+            let ok = self.rng.fill_bytes(&mut inc_id).is_ok();
+            if !ok || inc_id == [0u8; 8] {
+                inc_id = [0xA5, 0x5A, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+            }
+            if self
+                .open_sos
+                .activate_incident(inc_id, is_test, now, &mut self.storage)
+                .is_ok()
+            {
+                let _ = self.storage.commit_dual_slot();
+                self.sos_activated_ms = now;
+                self.display_dirty = true;
+                let mut inc_hex = [0u8; 16];
+                encode_hex_8(&inc_id, &mut inc_hex);
+                let inc_s = core::str::from_utf8(&inc_hex).unwrap_or("?");
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL OPEN] sos_activated inc={} test={}",
+                    inc_s,
+                    is_test
+                );
+            }
+        }
+
+        // 2. Advance 72 h post-incident identity rotation lock while inactive.
+        let dt_ms = now.saturating_sub(self.last_open_rot_tick_ms);
+        if dt_ms >= 1_000 {
+            let elapsed_s = (dt_ms / 1_000).min(u64::from(u32::MAX)) as u32;
+            self.last_open_rot_tick_ms = now;
+            self.open_sos.tick_rotation_lock(elapsed_s);
+        }
+
+        // 3. Reset rolling 1-hour Open relay & interrogate airtime windows.
+        if now.saturating_sub(self.open_distress_relay_hour_start_ms) >= 3_600_000 {
+            self.open_distress_relay_hour_start_ms = now;
+            self.open_distress_relay_used_ms = 0;
+        }
+        if now.saturating_sub(self.open_interrogate_hour_start_ms) >= 3_600_000 {
+            self.open_interrogate_hour_start_ms = now;
+            self.open_interrogate_used_ms = 0;
+        }
+
+        // 4. Emit scheduled `DISTRESS` (or `DISTRESS_TEST`) beacons when active.
+        if self.open_sos.is_distress_active() {
+            let resolution = self.current_distress_rf_resolution(now);
+            if self.open_identity.is_none() {
+                self.refresh_open_identity_from_storage();
+            }
+            let pos = self.current_open_position();
+            let mut f1 = [0u8; LORA_MAX_FRAME_LEN];
+            let mut f2 = [0u8; LORA_MAX_FRAME_LEN];
+            let outcome = if let Some(ref id) = self.open_identity {
+                self.open_sos
+                    .poll_scheduled_distress_tx(
+                        id,
+                        now,
+                        7,
+                        0xFF,
+                        [0, 0],
+                        pos,
+                        None,
+                        "",
+                        &mut f1,
+                        &mut f2,
+                        &mut self.storage,
+                    )
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            if let Some(out) = outcome {
+                match out {
+                    DistressBuildOutcome::Single { frame1_len: n1, .. } => {
+                        if let Some(s1) = f1.get(..n1) {
+                            let _ = self.enqueue_open_distress_frame(s1, resolution, now, "SOS_TX");
+                        }
+                    }
+                    DistressBuildOutcome::Pair {
+                        frame1_len,
+                        frame2_len,
+                    } => {
+                        if let Some(s1) = f1.get(..frame1_len) {
+                            let _ = self.enqueue_open_distress_frame(s1, resolution, now, "SOS_TX");
+                        }
+                        if let Some(s2) = f2.get(..frame2_len) {
+                            let _ = self.enqueue_open_distress_frame(
+                                s2,
+                                resolution,
+                                now.saturating_add(300),
+                                "SOS_KEY",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Emit scheduled repeated `DISTRESS_CANCEL` frames (`3 × 60 s`).
+        let mut cancel_buf = [0u8; LORA_MAX_FRAME_LEN];
+        let cancel_len = if let Some(ref id) = self.open_identity {
+            self.open_sos
+                .poll_cancel_tx(id, now, 7, 0xFF, "", &mut cancel_buf)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        if let Some(n) = cancel_len {
+            if let Some(slice) = cancel_buf.get(..n) {
+                let res = self.current_distress_rf_resolution(now);
+                let _ = self.enqueue_open_distress_frame(slice, res, now, "SOS_CANCEL");
+            }
+        }
+
+        // 6. Drain priority-queued Open relays (strictly subject to region-set & 10% DISTRESS cap).
+        if !self.is_tx_blocked_region_unset() && !self.open_sos.is_leaf_forced() {
+            let regional_budget_ms = u64::from(self.region.max_hourly_duty_permille) * 3_600;
+            if let Some(relay) = self.open_sos.pop_next_relay() {
+                let est_airtime_ms = 250u64;
+                if distress_relay_budget_allows(
+                    self.open_distress_relay_used_ms,
+                    est_airtime_ms,
+                    regional_budget_ms.max(36_000),
+                ) {
+                    let queued = if self.ble_only {
+                        self.enqueue_ble_tx(relay.frame_bytes(), "OPEN_RELAY")
+                    } else {
+                        self.enqueue_tx_class(
+                            relay.frame_bytes(),
+                            now.saturating_add(120),
+                            "OPEN_RELAY",
+                            TxClass::Relay,
+                        )
+                    };
+                    if queued {
+                        self.open_distress_relay_used_ms = self
+                            .open_distress_relay_used_ms
+                            .saturating_add(est_airtime_ms);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_open_rx_frame(
+        &mut self,
+        frame: &[u8],
+        rssi_dbm: i16,
+        snr_db: f32,
+        now: u64,
+        via_ble: bool,
+    ) {
+        let max_mtu = if via_ble {
+            BLE_MAX_FRAME_LEN
+        } else {
+            LORA_MAX_FRAME_LEN
+        };
+        let own_id = *self.node.identity().node_id();
+        let regional_budget_ms =
+            (u64::from(self.region.max_hourly_duty_permille) * 3_600).max(36_000);
+        let interrogate_ok = interrogate_answer_budget_allows(
+            self.open_interrogate_used_ms,
+            250,
+            regional_budget_ms,
+        );
+        let role = if self.open_sos.is_leaf_forced() {
+            NodeRole::Leaf
+        } else {
+            self.node.role()
+        };
+        match self
+            .open_sos
+            .on_rx_open_frame(frame, max_mtu, now, role, &own_id, interrogate_ok)
+        {
+            OpenRxOutcome::Dropped(reason) => {
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL OPEN_DROP] reason={:?} len={} rssi={} snr={}",
+                    reason,
+                    frame.len(),
+                    rssi_dbm,
+                    FmtDec2(snr_db)
+                );
+            }
+            OpenRxOutcome::Verified {
+                kind,
+                src_id,
+                incident_id,
+                pow_bits,
+                relay_queued: relay_enqueued,
+                interrogate_action,
+                ..
+            } => {
+                let parsed_opt = parse_open_pre_verify(frame, max_mtu).ok();
+                let (secs, batt_pct, pos, raw_text) = match parsed_opt {
+                    Some(ref p) => (p.secs_since_activation, p.batt_pct, p.position, p.text),
+                    None => (0, 0xFF, None, ""),
+                };
+                let alarm = self.open_inbox.push_verified(
+                    kind,
+                    src_id,
+                    incident_id,
+                    pow_bits,
+                    secs,
+                    batt_pct,
+                    pos,
+                    raw_text,
+                    now,
+                );
+                let mut clean_buf = [0u8; 96];
+                let clean_len = strip_bidi_controls(raw_text, &mut clean_buf);
+                let clean_text =
+                    core::str::from_utf8(clean_buf.get(..clean_len).unwrap_or(&[])).unwrap_or("");
+                let mut src_hex = [0u8; 16];
+                encode_hex_8(&src_id, &mut src_hex);
+                let src_s = core::str::from_utf8(&src_hex).unwrap_or("?");
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL OPEN_RX] kind=0x{:02x} src={} pow={} alarm={} relay={} rssi={} text={}",
+                    kind,
+                    src_s,
+                    pow_bits,
+                    alarm,
+                    relay_enqueued,
+                    rssi_dbm,
+                    clean_text
+                );
+                // Answer verified INTERROGATE immediately using cached fix only (`Draft 5 §8`).
+                if let InterrogateAction::EmitImmediateAnswer {
+                    nonce: challenge_nonce,
+                } = interrogate_action
+                {
+                    if kind == OPEN_KIND_INTERROGATE {
+                        let cached_pos = self.current_open_position();
+                        let res = self.current_distress_rf_resolution(now);
+                        let mut f1 = [0u8; LORA_MAX_FRAME_LEN];
+                        let mut f2 = [0u8; LORA_MAX_FRAME_LEN];
+                        let built = if let Some(ref id) = self.open_identity {
+                            self.open_sos
+                                .build_interrogate_answer(
+                                    id,
+                                    now,
+                                    7,
+                                    0xFF,
+                                    [0, 0],
+                                    cached_pos,
+                                    None,
+                                    challenge_nonce,
+                                    "",
+                                    &mut f1,
+                                    &mut f2,
+                                )
+                                .ok()
+                        } else {
+                            None
+                        };
+                        if let Some(out) = built {
+                            self.open_interrogate_used_ms =
+                                self.open_interrogate_used_ms.saturating_add(250);
+                            match out {
+                                DistressBuildOutcome::Single { frame1_len: n1, .. } => {
+                                    if let Some(s1) = f1.get(..n1) {
+                                        let _ = self.enqueue_open_distress_frame(
+                                            s1,
+                                            res,
+                                            now,
+                                            "SOS_INTERR",
+                                        );
+                                    }
+                                }
+                                DistressBuildOutcome::Pair {
+                                    frame1_len,
+                                    frame2_len,
+                                } => {
+                                    if let Some(s1) = f1.get(..frame1_len) {
+                                        let _ = self.enqueue_open_distress_frame(
+                                            s1,
+                                            res,
+                                            now,
+                                            "SOS_INTERR",
+                                        );
+                                    }
+                                    if let Some(s2) = f2.get(..frame2_len) {
+                                        let _ = self.enqueue_open_distress_frame(
+                                            s2,
+                                            res,
+                                            now.saturating_add(300),
+                                            "SOS_KEY",
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                self.display_dirty = true;
             }
         }
     }

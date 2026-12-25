@@ -18,10 +18,12 @@ import {
   haversineMeters,
   metersToPx,
   parseGnssReply,
+  parseOpenRxLog,
   parseSerialLine,
   projectLocalEquirectangular,
   sanitizeGnssState,
   sanitizeUtcOffset,
+  stripBidiControls,
   trustMeta,
 } from "./kestrel-proto.js";
 
@@ -49,6 +51,10 @@ const state = {
   chatSearch: "",
   selectedMsgId: null,
   selectedPeerId: null,
+  openSos: {
+    entries: [],
+    alarmActive: false,
+  },
 
   node: {
     board: "—",
@@ -505,6 +511,21 @@ function handleParsedSerial(parsed) {
         }
       }
       renderAll();
+    } else if (tag === "OPEN_RX") {
+      const rec = parseOpenRxLog(parsed);
+      if (rec) {
+        state.openSos.entries.unshift({
+          ...rec,
+          ts: Date.now(),
+        });
+        if (state.openSos.entries.length > 64) {
+          state.openSos.entries.length = 64;
+        }
+        if (rec.alarm) {
+          state.openSos.alarmActive = true;
+        }
+        renderOpenSos();
+      }
     } else if (tag === "TXPWR") {
       if (kv.drive !== undefined && Number.isFinite(Number(kv.drive))) {
         state.radio.tx_dbm = Number(kv.drive);
@@ -2135,9 +2156,57 @@ function renderMap() {
   svg.replaceChildren(...nodes);
 }
 
+function renderOpenSos() {
+  const badge = $("badgeOpenSos");
+  if (badge) badge.textContent = String(state.openSos.entries.length);
+  const banner = $("openSosAlarmBanner");
+  const bTitle = $("openSosBannerTitle");
+  const bSub = $("openSosBannerSub");
+  if (banner) {
+    banner.className = state.openSos.alarmActive ? "open-sos-banner alarm" : "open-sos-banner";
+  }
+  if (bTitle) {
+    bTitle.textContent = state.openSos.alarmActive
+      ? "ACTIVE SOS DISTRESS ALARM (0x81)"
+      : "NO ACTIVE SOS ALARM";
+  }
+  if (bSub) {
+    bSub.textContent = state.openSos.alarmActive
+      ? "Verified 0x81 DISTRESS received. Click Silence Alarm to acknowledge."
+      : "DISTRESS_TEST drills and standalone DISTRESS_KEY companions remain silent.";
+  }
+  const list = $("openSosList");
+  if (!list) return;
+  while (list.firstChild) list.removeChild(list.firstChild);
+  if (state.openSos.entries.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "section-sub";
+    empty.textContent = "No verified Open/SOS frames received yet.";
+    list.appendChild(empty);
+    return;
+  }
+  for (const e of state.openSos.entries) {
+    const row = document.createElement("div");
+    row.className = e.alarm
+      ? "open-sos-item alarm"
+      : e.isDrill
+        ? "open-sos-item drill"
+        : "open-sos-item";
+    const meta = document.createElement("div");
+    meta.className = "mono";
+    meta.textContent = `[${e.kindName}] src=${e.srcId} pow=${e.powBits} rssi=${e.rssi}`;
+    const body = document.createElement("div");
+    body.textContent = stripBidiControls(e.text || "");
+    row.appendChild(meta);
+    row.appendChild(body);
+    list.appendChild(row);
+  }
+}
+
 function renderAll() {
   renderHeader();
   renderChat();
+  renderOpenSos();
   renderTopology();
   renderMap();
   renderBridge();
@@ -2400,6 +2469,36 @@ function init() {
     };
   }
 
+  if ($("btnOpenStatus")) $("btnOpenStatus").onclick = () => sendCommand("open_status");
+  if ($("btnOpenSilence")) {
+    $("btnOpenSilence").onclick = () => {
+      state.openSos.alarmActive = false;
+      renderOpenSos();
+      sendCommand("open_silence");
+    };
+  }
+  if ($("btnSosArm")) $("btnSosArm").onclick = () => sendCommand("sos_arm");
+  if ($("btnSosArmTest")) $("btnSosArmTest").onclick = () => sendCommand("sos_arm test");
+  if ($("btnSosAbort")) $("btnSosAbort").onclick = () => sendCommand("sos_abort");
+  if ($("btnSosCancel")) $("btnSosCancel").onclick = () => sendCommand("sos_cancel");
+  if ($("openComposeForm")) {
+    $("openComposeForm").addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const armChk = $("chkOpenArmOnce");
+      const urgChk = $("chkOpenUrgent");
+      const inp = $("openComposeInput");
+      if (!armChk || !armChk.checked || !inp) return;
+      const text = stripBidiControls(inp.value).trim();
+      const isUrgent = Boolean(urgChk && urgChk.checked);
+      // Never-sticks rule: unconditionally clear one-shot arm checkbox on every submit!
+      armChk.checked = false;
+      if (urgChk) urgChk.checked = false;
+      if (!text) return;
+      sendCommand(isUrgent ? `open_urgent ${text}` : `open_tx ${text}`);
+      inp.value = "";
+    });
+  }
+
   $("consoleToggle").onclick = () => $("consoleDrawer").classList.toggle("open");
   $("rawCmdForm").addEventListener("submit", (ev) => {
     ev.preventDefault();
@@ -2426,6 +2525,7 @@ export const __testHooks = {
   disconnectAll,
   renderHeader,
   renderChat,
+  renderOpenSos,
   renderInspector,
   renderTopology,
   renderMap,

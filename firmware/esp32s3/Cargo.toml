@@ -17,6 +17,7 @@ station-g2 = ["esp-println/jtag-serial"]
 heltec-paper = ["esp-println/uart"]
 tdongle-s3 = ["ble-peripheral", "esp-println/jtag-serial"]
 ble-peripheral = []
+band-433 = ["kestrel-bench-app/band-433"]
 bench-dev = ["kestrel-bench-app/insecure-bench-group", "kestrel-bench-app/debug-plaintext-cli"]
 
 [dependencies]

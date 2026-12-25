@@ -654,6 +654,55 @@ th { color: var(--text-dim); font-weight: 700; font-size: 11px; text-transform: 
   margin-bottom: 8px;
 }
 
+.open-sos-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.1);
+  color: var(--text);
+}
+
+.open-sos-banner.alarm {
+  border-color: rgba(239, 68, 68, 0.85);
+  background: rgba(239, 68, 68, 0.18);
+}
+
+.open-sos-card {
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+.open-sos-item {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.08);
+  margin-bottom: 6px;
+}
+
+.open-sos-item.alarm {
+  border-color: rgba(239, 68, 68, 0.8);
+  background: rgba(239, 68, 68, 0.14);
+}
+
+.open-sos-item.drill {
+  border-style: dashed;
+}
+
+.btn.amber {
+  background: #d97706;
+  border-color: #f59e0b;
+  color: #fff;
+}
+
+.btn.danger {
+  background: #dc2626;
+  border-color: #ef4444;
+  color: #fff;
+}
+
 @media (max-width: 1040px) {
   .workspace { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
   .sidebar { flex-direction: row; flex-wrap: wrap; border-right: none; border-bottom: 1px solid var(--border); padding: 10px; gap: 10px; max-height: none; overflow: visible; }
