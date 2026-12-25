@@ -205,6 +205,8 @@ query r : node_id, s : node_id, aep : epoch, aseq : seq_num, st : bitstring;
 
 (* Role 1: Replicated Honest Initiator A (initiates to B@EP1, B@EP2, D@EP1, E@EP1) *)
 let InitiatorA(edA : sign_pub, skA : scalar) =
+    new eI : scalar;
+    let eI_pub = pk(eI) in
     get peer_for_A(edR : sign_pub, pkR : dh_pub, epI : epoch,
                    dm_payload : bitstring, assert_honest : bool, do_bidir : bool) in
     let idA = nodeid_of(edA) in
@@ -216,8 +218,6 @@ let InitiatorA(edA : sign_pub, skA : scalar) =
 
     (* Msg1: mix_hash(imm1), e, es, s, ss, enc(payload) *)
     let imm1 = make_imm(TAG_DM_HS, HDR_FLAGS_HS, idA, tagR, epI, SEQ1) in
-    new eI : scalar;
-    let eI_pub = pk(eI) in
     let t_m1 = (prologue, pkR, pkA, imm1, eI_pub) in
     let es = dh(eI, pkR) in
     let ss = dh(skA, pkR) in
@@ -278,6 +278,8 @@ let InitiatorA(edA : sign_pub, skA : scalar) =
 
 (* Role 2: Replicated Honest Responder B (accepts A@EP1, A@EP2 KC-06 reboot, and dishonest E) *)
 let ResponderB(edB : sign_pub, skB : scalar) =
+    new eR : scalar;
+    let eR_pub = pk(eR) in
     get peer_for_B(edI : sign_pub, pkI : dh_pub, is_honest_A : bool) in
     let idI = nodeid_of(edI) in
     let idB = nodeid_of(edB) in
@@ -299,8 +301,6 @@ let ResponderB(edB : sign_pub, skB : scalar) =
 
     (* Msg2: write_msg2_bound(imm2) *)
     let imm2 = make_imm(TAG_DM_HS, HDR_FLAGS_HS, idB, tagI, EP1, SEQ1) in
-    new eR : scalar;
-    let eR_pub = pk(eR) in
     let t_m2 = (t_m1, imm2, eR_pub) in
     let ee = dh(eR, eI_pub) in
     let se = dh(eR, pkI) in
@@ -358,6 +358,8 @@ let ResponderVictimD(
     edD : sign_pub, skD : scalar,
     edA : sign_pub, pkA : dh_pub
 ) =
+    new eR : scalar;
+    let eR_pub = pk(eR) in
     let idA = nodeid_of(edA) in
     let idD = nodeid_of(edD) in
     let tagA = dst_tag_of(idA) in
@@ -376,8 +378,6 @@ let ResponderVictimD(
     event ResponderReplaceOrPending(idD, idA, epI);
 
     let imm2 = make_imm(TAG_DM_HS, HDR_FLAGS_HS, idD, tagA, EP1, SEQ1) in
-    new eR : scalar;
-    let eR_pub = pk(eR) in
     let t_m2 = (t_m1, imm2, eR_pub) in
     let ee = dh(eR, eI_pub) in
     let se = dh(eR, pkA) in
