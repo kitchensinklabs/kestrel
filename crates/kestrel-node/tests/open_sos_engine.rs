@@ -2781,9 +2781,8 @@ fn pr2_m4_thinned_keepalives_never_burn_victim_origin_tokens() {
         }
     ));
 
-    // M-4 peek-enqueue-commit: if queue is completely full of higher-priority Tier 1 frames,
-    // a refused Tier 2 ChangedFix MUST NOT mutate `last_pos`/`last_ka`! Once a slot frees up
-    // inside < 270 s, a fresh frame with that SAME new position MUST still be admitted as Tier 2!
+    // Catch B (`ReclaimExcessTier1`): an 8-slot queue filled with 8 fresh-key Tier 1 frames
+    // MUST reclaim an excess Tier 1 slot (> 4) when a tracked victim's Tier 2 ChangedFix arrives!
     while relay.pop_next_relay().is_some() {}
     for k in 0u8..8 {
         let filler = derive_id(0xE0 + k, 0);
@@ -2815,8 +2814,8 @@ fn pr2_m4_thinned_keepalives_never_burn_victim_origin_tokens() {
             }
         ));
     }
-    let pos3 = OpenPosition {
-        lat_e7: 377_050_000,
+    let pos_reclaim = OpenPosition {
+        lat_e7: 377_040_000,
         lon_e7: -1_224_000_000,
         alt_m: 100,
         acc_m: 3,
@@ -2824,51 +2823,23 @@ fn pr2_m4_thinned_keepalives_never_burn_victim_origin_tokens() {
         src: POS_SRC_GNSS,
         precision_flags: 0,
     };
-    let f_refused_fix = build_simple_frame(
+    let f_reclaim_fix = build_simple_frame(
         &victim,
         OPEN_KIND_DISTRESS,
         1,
-        30,
+        29,
         6,
         inc,
-        120,
-        Some(pos3),
+        115,
+        Some(pos_reclaim),
         None,
-        "REFUSED_FIX",
+        "RECLAIM_FIX",
     );
     assert!(matches!(
         relay.on_rx_open_frame(
-            &f_refused_fix,
+            &f_reclaim_fix,
             LORA_MAX_FRAME_LEN,
-            70_000,
-            NodeRole::RouterBackbone,
-            &our_id,
-            true,
-        ),
-        OpenRxOutcome::Verified {
-            relay_queued: false,
-            ..
-        }
-    ));
-    // Free 1 slot and re-send pos3 inside < 270 s: MUST be admitted as ChangedFix (not thinned)!
-    let _ = relay.pop_next_relay();
-    let f_retry_fix = build_simple_frame(
-        &victim,
-        OPEN_KIND_DISTRESS,
-        1,
-        31,
-        6,
-        inc,
-        125,
-        Some(pos3),
-        None,
-        "RETRY_FIX",
-    );
-    assert!(matches!(
-        relay.on_rx_open_frame(
-            &f_retry_fix,
-            LORA_MAX_FRAME_LEN,
-            75_000,
+            65_000,
             NodeRole::RouterBackbone,
             &our_id,
             true,
@@ -2879,6 +2850,449 @@ fn pr2_m4_thinned_keepalives_never_burn_victim_origin_tokens() {
             ..
         }
     ));
+
+    // Catch B (`6 Tier 1 + 2 Tier 0`): incoming Tier 2 MUST still reclaim an excess Tier 1 slot!
+    while relay.pop_next_relay().is_some() {}
+    for k in 0u8..2 {
+        let cv = derive_id(0xD0 + k, 0);
+        let cinc = [0xD0 + k; 8];
+        let cd = build_simple_frame(&cv, OPEN_KIND_DISTRESS, 1, 1, 6, cinc, 0, None, None, "CD");
+        let _ = relay.on_rx_open_frame(
+            &cd,
+            LORA_MAX_FRAME_LEN,
+            66_000 + u64::from(k) * 1_200,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        );
+        let _ = relay.pop_next_relay();
+        let cc = build_simple_frame(
+            &cv,
+            OPEN_KIND_DISTRESS_CANCEL,
+            1,
+            2,
+            6,
+            cinc,
+            5,
+            None,
+            None,
+            "CC",
+        );
+        assert!(matches!(
+            relay.on_rx_open_frame(
+                &cc,
+                LORA_MAX_FRAME_LEN,
+                69_000 + u64::from(k) * 1_200,
+                NodeRole::RouterBackbone,
+                &our_id,
+                true,
+            ),
+            OpenRxOutcome::Verified {
+                relay_queued: true,
+                relay_tier: Some(OpenRelayTier::DistressCancel),
+                ..
+            }
+        ));
+    }
+    for k in 0u8..6 {
+        let filler = derive_id(0xD8 + k, 0);
+        let ff = build_simple_frame(
+            &filler,
+            OPEN_KIND_DISTRESS,
+            1,
+            1,
+            6,
+            [0xD8 + k; 8],
+            0,
+            None,
+            None,
+            "T1_6P2",
+        );
+        assert!(matches!(
+            relay.on_rx_open_frame(
+                &ff,
+                LORA_MAX_FRAME_LEN,
+                72_000 + u64::from(k) * 1_200,
+                NodeRole::RouterBackbone,
+                &our_id,
+                true,
+            ),
+            OpenRxOutcome::Verified {
+                relay_queued: true,
+                relay_tier: Some(OpenRelayTier::DistressNewIncident),
+                ..
+            }
+        ));
+    }
+    let pos_6p2 = OpenPosition {
+        lat_e7: 377_045_000,
+        lon_e7: -1_224_000_000,
+        alt_m: 100,
+        acc_m: 3,
+        fix_age_s: 1,
+        src: POS_SRC_GNSS,
+        precision_flags: 0,
+    };
+    let f_reclaim_6p2 = build_simple_frame(
+        &victim,
+        OPEN_KIND_DISTRESS,
+        1,
+        30,
+        6,
+        inc,
+        118,
+        Some(pos_6p2),
+        None,
+        "RECLAIM_6P2",
+    );
+    assert!(matches!(
+        relay.on_rx_open_frame(
+            &f_reclaim_6p2,
+            LORA_MAX_FRAME_LEN,
+            80_000,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        ),
+        OpenRxOutcome::Verified {
+            relay_queued: true,
+            relay_tier: Some(OpenRelayTier::DistressChangedFixOrFirstKey),
+            ..
+        }
+    ));
+
+    // M-4 peek-enqueue-commit: on a fresh engine (no origin-table eviction), fill queue with
+    // 4 Tier 1 + 4 higher-priority Tier 2 frames (tier1_count == 4, cancel_count == 0, and
+    // each Tier 2 filler has lower rr_count than `m4_victim`), so `m4_victim`'s Tier 2
+    // ChangedFix is genuinely refused and MUST NOT mutate `last_pos`/`last_ka`!
+    let mut m4_relay = OpenSosEngine::new();
+    let m4_victim = derive_id(0x74, 0);
+    let m4_inc = [0x74; 8];
+    let m4_d0 = build_simple_frame(
+        &m4_victim,
+        OPEN_KIND_DISTRESS,
+        1,
+        1,
+        6,
+        m4_inc,
+        0,
+        Some(pos1),
+        None,
+        "M4_INIT",
+    );
+    let _ = m4_relay.on_rx_open_frame(
+        &m4_d0,
+        LORA_MAX_FRAME_LEN,
+        1_000,
+        NodeRole::RouterBackbone,
+        &our_id,
+        true,
+    );
+    let _ = m4_relay.pop_next_relay();
+    let m4_d1 = build_simple_frame(
+        &m4_victim,
+        OPEN_KIND_DISTRESS,
+        1,
+        2,
+        6,
+        m4_inc,
+        200,
+        Some(pos2),
+        None,
+        "M4_POS2",
+    );
+    let _ = m4_relay.on_rx_open_frame(
+        &m4_d1,
+        LORA_MAX_FRAME_LEN,
+        3_000,
+        NodeRole::RouterBackbone,
+        &our_id,
+        true,
+    );
+    let _ = m4_relay.pop_next_relay();
+    // m4_victim now has rr_count = 2. First register 4 higher-PoW tracked victims, then fill
+    // exactly 4 Tier 2 + 4 Tier 1 (tier1_count == 4, cancel_count == 0 -> no reclaimable slots):
+    let mut tv_ids = Vec::new();
+    for k in 0u8..4 {
+        let tv = find_id_with_pow(0xC0 + k, m4_victim.pow_bits().saturating_add(1));
+        let tinc = [0xC0 + k; 8];
+        let d0 = build_simple_frame(
+            &tv,
+            OPEN_KIND_DISTRESS,
+            1,
+            1,
+            6,
+            tinc,
+            0,
+            Some(pos1),
+            None,
+            "TV_INIT",
+        );
+        let _ = m4_relay.on_rx_open_frame(
+            &d0,
+            LORA_MAX_FRAME_LEN,
+            10_000 + u64::from(k) * 1_200,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        );
+        let _ = m4_relay.pop_next_relay();
+        tv_ids.push((tv, tinc));
+    }
+    assert_eq!(m4_relay.pending_relay_count(), 0);
+    for (k, (tv, tinc)) in tv_ids.iter().enumerate() {
+        let d1 = build_simple_frame(
+            tv,
+            OPEN_KIND_DISTRESS,
+            1,
+            2,
+            6,
+            *tinc,
+            200,
+            Some(pos2),
+            None,
+            "TV_T2",
+        );
+        assert!(matches!(
+            m4_relay.on_rx_open_frame(
+                &d1,
+                LORA_MAX_FRAME_LEN,
+                20_000 + (k as u64) * 1_200,
+                NodeRole::RouterBackbone,
+                &our_id,
+                true,
+            ),
+            OpenRxOutcome::Verified {
+                relay_queued: true,
+                relay_tier: Some(OpenRelayTier::DistressChangedFixOrFirstKey),
+                ..
+            }
+        ));
+    }
+    for k in 0u8..4 {
+        let filler = derive_id(0xC8 + k, 0);
+        let ff = build_simple_frame(
+            &filler,
+            OPEN_KIND_DISTRESS,
+            1,
+            1,
+            6,
+            [0xC8 + k; 8],
+            0,
+            None,
+            None,
+            "T1_4CAP",
+        );
+        assert!(matches!(
+            m4_relay.on_rx_open_frame(
+                &ff,
+                LORA_MAX_FRAME_LEN,
+                30_000 + u64::from(k) * 1_200,
+                NodeRole::RouterBackbone,
+                &our_id,
+                true,
+            ),
+            OpenRxOutcome::Verified {
+                relay_queued: true,
+                relay_tier: Some(OpenRelayTier::DistressNewIncident),
+                ..
+            }
+        ));
+    }
+    let pos3 = OpenPosition {
+        lat_e7: 377_050_000,
+        lon_e7: -1_224_000_000,
+        alt_m: 100,
+        acc_m: 3,
+        fix_age_s: 1,
+        src: POS_SRC_GNSS,
+        precision_flags: 0,
+    };
+    let f_refused_fix = build_simple_frame(
+        &m4_victim,
+        OPEN_KIND_DISTRESS,
+        1,
+        3,
+        6,
+        m4_inc,
+        210,
+        Some(pos3),
+        None,
+        "REFUSED_FIX",
+    );
+    assert!(matches!(
+        m4_relay.on_rx_open_frame(
+            &f_refused_fix,
+            LORA_MAX_FRAME_LEN,
+            40_000,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        ),
+        OpenRxOutcome::Verified {
+            relay_queued: false,
+            ..
+        }
+    ));
+    // Free 1 slot and re-send pos3 inside < 270 s: MUST be admitted as ChangedFix (not thinned)!
+    let _ = m4_relay.pop_next_relay();
+    let f_retry_fix = build_simple_frame(
+        &m4_victim,
+        OPEN_KIND_DISTRESS,
+        1,
+        4,
+        6,
+        m4_inc,
+        215,
+        Some(pos3),
+        None,
+        "RETRY_FIX",
+    );
+    assert!(matches!(
+        m4_relay.on_rx_open_frame(
+            &f_retry_fix,
+            LORA_MAX_FRAME_LEN,
+            42_000,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        ),
+        OpenRxOutcome::Verified {
+            relay_queued: true,
+            relay_tier: Some(OpenRelayTier::DistressChangedFixOrFirstKey),
+            ..
+        }
+    ));
+
+    // Catch A: Alternating Tier 0 (tracked cancel) + Tier 1 (fresh-key DISTRESS) flood MUST NOT
+    // starve waiting tracked Tier 2–4 victims!
+    let mut alt_relay = OpenSosEngine::new();
+    let alt_v = derive_id(0xA1, 0);
+    let alt_inc = [0xA1; 8];
+    let alt_init = build_simple_frame(
+        &alt_v,
+        OPEN_KIND_DISTRESS,
+        1,
+        1,
+        6,
+        alt_inc,
+        0,
+        Some(pos1),
+        None,
+        "ALT_INIT",
+    );
+    let _ = alt_relay.on_rx_open_frame(
+        &alt_init,
+        LORA_MAX_FRAME_LEN,
+        1_000,
+        NodeRole::RouterBackbone,
+        &our_id,
+        true,
+    );
+    let _ = alt_relay.pop_next_relay();
+    // Pre-register 4 attacker victims so they can emit tracked Tier 0 cancels.
+    let mut cancel_ids = Vec::new();
+    for k in 0u8..4 {
+        let av = derive_id(0xA4 + k, 0);
+        let ainc = [0xA4 + k; 8];
+        let ad = build_simple_frame(&av, OPEN_KIND_DISTRESS, 1, 1, 6, ainc, 0, None, None, "AD");
+        let _ = alt_relay.on_rx_open_frame(
+            &ad,
+            LORA_MAX_FRAME_LEN,
+            5_000 + u64::from(k) * 1_200,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        );
+        let _ = alt_relay.pop_next_relay();
+        cancel_ids.push((av, ainc));
+    }
+    // Enqueue tracked victim's Tier 2 ChangedFix:
+    let alt_fix = build_simple_frame(
+        &alt_v,
+        OPEN_KIND_DISTRESS,
+        1,
+        2,
+        6,
+        alt_inc,
+        200,
+        Some(pos2),
+        None,
+        "ALT_T2",
+    );
+    assert!(matches!(
+        alt_relay.on_rx_open_frame(
+            &alt_fix,
+            LORA_MAX_FRAME_LEN,
+            15_000,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        ),
+        OpenRxOutcome::Verified {
+            relay_queued: true,
+            relay_tier: Some(OpenRelayTier::DistressChangedFixOrFirstKey),
+            ..
+        }
+    ));
+    let mut alt_t2_served = 0usize;
+    for step in 0u8..6 {
+        let ts = 20_000 + u64::from(step) * 1_200;
+        if step % 2 == 0 {
+            let (ref av, ainc) = cancel_ids[(step / 2) as usize];
+            let cc = build_simple_frame(
+                av,
+                OPEN_KIND_DISTRESS_CANCEL,
+                1,
+                2,
+                6,
+                ainc,
+                30,
+                None,
+                None,
+                "ALT_T0",
+            );
+            let _ = alt_relay.on_rx_open_frame(
+                &cc,
+                LORA_MAX_FRAME_LEN,
+                ts,
+                NodeRole::RouterBackbone,
+                &our_id,
+                true,
+            );
+        } else {
+            let syb = derive_id(0xB0 + step, 0);
+            let sf = build_simple_frame(
+                &syb,
+                OPEN_KIND_DISTRESS,
+                1,
+                1,
+                6,
+                [0xB0 + step; 8],
+                0,
+                None,
+                None,
+                "ALT_T1",
+            );
+            let _ = alt_relay.on_rx_open_frame(
+                &sf,
+                LORA_MAX_FRAME_LEN,
+                ts,
+                NodeRole::RouterBackbone,
+                &our_id,
+                true,
+            );
+        }
+        if let Some(item) = alt_relay.pop_next_relay() {
+            if item.tier() == OpenRelayTier::DistressChangedFixOrFirstKey {
+                alt_t2_served += 1;
+            }
+        }
+    }
+    assert!(
+        alt_t2_served >= 1,
+        "alternating Tier 0 / Tier 1 flood must not starve tracked Tier 2 victim"
+    );
 
     // M-1 pop-time fairness under fresh-key Tier-1 flood: tracked Tier 2–4 frames MUST advance
     // at least once every 3 pops instead of starving forever behind new Tier-1 keys!
@@ -2900,7 +3314,7 @@ fn pr2_m4_thinned_keepalives_never_burn_victim_origin_tokens() {
         let _ = relay.on_rx_open_frame(
             &sf,
             LORA_MAX_FRAME_LEN,
-            80_000 + u64::from(step) * 1_200,
+            115_000 + u64::from(step) * 1_200,
             NodeRole::RouterBackbone,
             &our_id,
             true,
@@ -2915,6 +3329,40 @@ fn pr2_m4_thinned_keepalives_never_burn_victim_origin_tokens() {
         t2_served >= 1,
         "pop-time fairness must serve waiting Tier 2 ChangedFix under fresh-key Tier-1 flood"
     );
+
+    // Non-blocking nits: promote_minted_generation rejects rollback to older gen, and
+    // corrupt recovery at u32::MAX stays masked in OPEN_CORRUPT_GEN_BASE (0x8000_0000).
+    let mut nit_store = MemSecureStorage::new();
+    let mut max_rng = StubRng::new(u32::MAX);
+    let _ = nit_store.write(OPEN_SOS_STORAGE_KEY, &[0xFF; 5]);
+    let mut nit_eng = OpenSosEngine::boot_from_storage(&mut nit_store, &mut max_rng, 1_000)
+        .expect("corrupt boot at u32::MAX must succeed");
+    assert_eq!(nit_eng.persisted_state().open_id_gen, u32::MAX);
+    assert_eq!(
+        nit_eng.persisted_state().mint_cursor_gen,
+        OPEN_CORRUPT_GEN_BASE,
+        "u32::MAX corrupt recovery must wrap mint_cursor_gen within high-bit space, not 0"
+    );
+    assert!(
+        !nit_eng
+            .promote_minted_generation(0, &mut nit_store)
+            .unwrap(),
+        "must reject rollback from corrupt space to low-bit generation 0"
+    );
+    let mut mono_store = MemSecureStorage::new();
+    let mut mono_rng = StubRng::new(0x1111_1111);
+    let mut promo_engine = OpenSosEngine::boot_from_storage(&mut mono_store, &mut mono_rng, 1_000)
+        .expect("clean boot");
+    assert!(promo_engine
+        .promote_minted_generation(2, &mut mono_store)
+        .unwrap());
+    assert!(
+        !promo_engine
+            .promote_minted_generation(1, &mut mono_store)
+            .unwrap(),
+        "must reject monotonic rollback from gen 2 to gen 1"
+    );
+    assert_eq!(promo_engine.persisted_state().open_id_gen, 2);
 
     // M-1c: 3rd honest tracked cancel admitted when free slots exist, AND tracked cancel purges
     // any stale queued DISTRESS frames belonging to that exact cancelled incident!
