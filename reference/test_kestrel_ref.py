@@ -347,6 +347,19 @@ class TestOpenSosReference(unittest.TestCase):
         )
         self.assertEqual(verify_open_frame(ok_cancel, non_urgent_pow_floor=12).text, "Safe with SAR")
 
+        # SG-8: ok_to_bridge bit on FrameType.OPEN MUST be rejected at header validation.
+        from reference.kestrel_ref.wire import WireError
+
+        bad_bridge = bytearray(ok_cancel)
+        bad_bridge[7] |= 0x10
+        with self.assertRaises(WireError):
+            verify_open_frame(bytes(bad_bridge), non_urgent_pow_floor=0)
+
+        # MTU parity: > 255 B OPEN frames MUST be rejected even if caller passes max_mtu=512.
+        oversize = ok_cancel + b"\x00" * (260 - len(ok_cancel))
+        with self.assertRaises(WireError):
+            verify_open_frame(oversize, max_mtu=512, non_urgent_pow_floor=0)
+
 
 if __name__ == "__main__":
     unittest.main()

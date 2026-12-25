@@ -179,7 +179,7 @@ All `DISTRESS`-family frames (`0x81..=0x84`, unknown `0x85..=0xFF`) transmit on 
 |---|---:|---:|---:|---|---:|---:|---:|---|
 | **`US915`** (`SubGhz868_915`) | `917.250 MHz` (ch 29) | `500 kHz` | `SF9` | `4/5` | `16` | `100%` (400 ms policy) | `321 ms` | Fits 400 ms policy dwell with `79 ms` margin; zero SX1262 PLL error |
 | **`AU915`** (`SubGhz868_915`) | `916.800 MHz` | `500 kHz` | `SF9` | `4/5` | `16` | `100%` (400 ms policy) | `321 ms` | Matches `Au915Wide500k` profile |
-| **`EU868_G3` & `EU868_G1`** (`SubGhz868_915`) | `869.525 MHz` (sub-band G3) | `125 kHz` | `SF9` | `4/5` | `16` | `10%` (`360 s/hr`) | `1,284 ms` | Both EU868 profiles rendezvous on G3 (`10%`, `500 mW` ERP); G1 (`1%`) cannot sustain relay reserves |
-| **`SubGhz433`** (native 433 SKUs) | `434.475 MHz` | `125 kHz` | `SF10` | `4/5` | `16` | `10%` (`10 mW` ERP) | `2,363 ms` | `434.4125–434.5375 MHz`: `>490 kHz` clear of `433.92 MHz` OOK fobs, clear of EU433 LoRaWAN & 70 cm FM repeaters, `>250 kHz` inside `434.790 MHz` (CEPT ECC/DEC/(04)02 Annex 1; pending field noise-floor check before freeze) |
+| **`EU868_G3` & `EU868_G1`** (`SubGhz868_915`) | `869.525 MHz` (sub-band G3) | `125 kHz` | `SF9` | `4/5` | `16` | `10%` (`360 s/hr`) | `1,283 ms` | Both EU868 profiles rendezvous on G3 (`10%`, `500 mW` ERP); G1 (`1%`) cannot sustain relay reserves |
+| **`SubGhz433`** (native 433 SKUs) | `434.475 MHz` | `125 kHz` | `SF10` | `4/5` | `16` | `10%` (`10 mW` ERP) | `2,361 ms` | `434.4125–434.5375 MHz`: `>490 kHz` clear of `433.92 MHz` OOK fobs, clear of EU433 LoRaWAN & 70 cm FM repeaters, `>250 kHz` inside `434.790 MHz` (CEPT ECC/DEC/(04)02 Annex 1; pending field noise-floor check before freeze) |
 | **`BENCH`** (lab only) | `917.250 MHz` | `250 kHz` | `SF9` | `4/5` | `16` | `100%` | `642 ms` | Conducted/shielded bench testing only |
 

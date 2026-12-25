@@ -483,6 +483,19 @@ pub struct VerifiedOpenFrame<'a> {
     pub parsed: ParsedOpenPreVerify<'a>,
 }
 
+fn derive_open_ikm(ed_seed: &[u8; 32], x_seed: &[u8; 32]) -> [u8; 32] {
+    let mut ikm_concat = [0u8; 64];
+    if let Some(dst) = ikm_concat.get_mut(..32) {
+        dst.copy_from_slice(ed_seed);
+    }
+    if let Some(dst) = ikm_concat.get_mut(32..) {
+        dst.copy_from_slice(x_seed);
+    }
+    let open_ikm = hkdf_extract(DOMAIN_OPEN_IKM, &ikm_concat);
+    ikm_concat.zeroize();
+    open_ikm
+}
+
 impl OpenIdentity {
     /// Derive generation `generation` of the unlinkable open identity from persisted
     /// `(ed_seed, x_seed)` (`RFC-0003 §6.1`).
@@ -494,56 +507,16 @@ impl OpenIdentity {
         if ed_seed.ct_eq(x_seed).unwrap_u8() != 0 {
             return Err(CryptoError::KeyReuseForbidden);
         }
-        let mut ikm_concat = [0u8; 64];
-        if let Some(dst) = ikm_concat.get_mut(..32) {
-            dst.copy_from_slice(ed_seed);
-        }
-        if let Some(dst) = ikm_concat.get_mut(32..) {
-            dst.copy_from_slice(x_seed);
-        }
-        let mut open_ikm = hkdf_extract(DOMAIN_OPEN_IKM, &ikm_concat);
-        ikm_concat.zeroize();
-
+        let mut open_ikm = derive_open_ikm(ed_seed, x_seed);
         let gen_le = generation.to_le_bytes();
-        let mut open_ed_priv = hkdf_expand_32(&open_ikm, &[DOMAIN_OPEN_ID, &gen_le]);
-        let mut open_x_priv = hkdf_expand_32(&open_ikm, &[DOMAIN_OPEN_DH, &gen_le]);
-        open_ikm.zeroize();
-
-        if open_ed_priv.ct_eq(&open_x_priv).unwrap_u8() != 0 {
-            open_ed_priv.zeroize();
-            open_x_priv.zeroize();
-            return Err(CryptoError::KeyReuseForbidden);
-        }
-
+        let open_ed_priv = hkdf_expand_32(&open_ikm, &[DOMAIN_OPEN_ID, &gen_le]);
         let signing = SigningKey::from_bytes(&open_ed_priv);
         let open_pub = signing.verifying_key().to_bytes();
-        let open_x25519 = match x25519_public(&open_x_priv) {
-            Ok(pk) => pk,
-            Err(e) => {
-                open_ed_priv.zeroize();
-                open_x_priv.zeroize();
-                return Err(e);
-            }
-        };
-        let open_src_id = match derive_open_src_id(&open_pub) {
-            Ok(id) => id,
-            Err(e) => {
-                open_ed_priv.zeroize();
-                open_x_priv.zeroize();
-                return Err(e);
-            }
-        };
         let pow_bits = open_pow_leading_zeros(&open_pub);
-
-        Ok(Self {
-            generation,
-            open_ed_priv,
-            open_pub,
-            open_x_priv,
-            open_x25519,
-            open_src_id,
-            pow_bits,
-        })
+        let res =
+            Self::finish_from_ikm_and_ed(&open_ikm, generation, open_ed_priv, open_pub, pow_bits);
+        open_ikm.zeroize();
+        res
     }
 
     /// Checkpointed incremental background key-ground PoW minter (`RFC-0003 §6.2`).
@@ -562,20 +535,75 @@ impl OpenIdentity {
         if ed_seed.ct_eq(x_seed).unwrap_u8() != 0 {
             return Err(CryptoError::KeyReuseForbidden);
         }
+        let mut open_ikm = derive_open_ikm(ed_seed, x_seed);
         let mut gen = start_gen;
         for _ in 0..max_steps {
-            match Self::derive_from_seeds(ed_seed, x_seed, gen) {
-                Ok(id) => {
-                    if id.pow_bits >= target_bits {
+            let gen_le = gen.to_le_bytes();
+            let mut open_ed_priv = hkdf_expand_32(&open_ikm, &[DOMAIN_OPEN_ID, &gen_le]);
+            let signing = SigningKey::from_bytes(&open_ed_priv);
+            let open_pub = signing.verifying_key().to_bytes();
+            let pow_bits = open_pow_leading_zeros(&open_pub);
+            if pow_bits >= target_bits {
+                match Self::finish_from_ikm_and_ed(&open_ikm, gen, open_ed_priv, open_pub, pow_bits)
+                {
+                    Ok(id) => {
+                        open_ikm.zeroize();
                         return Ok((Some(id), gen));
                     }
+                    Err(CryptoError::DegenerateNodeId | CryptoError::WeakX25519Key) => {}
+                    Err(e) => {
+                        open_ikm.zeroize();
+                        return Err(e);
+                    }
                 }
-                Err(CryptoError::DegenerateNodeId | CryptoError::WeakX25519Key) => {}
-                Err(e) => return Err(e),
+            } else {
+                open_ed_priv.zeroize();
             }
             gen = gen.wrapping_add(1);
         }
+        open_ikm.zeroize();
         Ok((None, gen))
+    }
+
+    fn finish_from_ikm_and_ed(
+        open_ikm: &[u8; 32],
+        generation: u32,
+        mut open_ed_priv: [u8; 32],
+        open_pub: [u8; 32],
+        pow_bits: u8,
+    ) -> Result<Self, CryptoError> {
+        let gen_le = generation.to_le_bytes();
+        let mut open_x_priv = hkdf_expand_32(open_ikm, &[DOMAIN_OPEN_DH, &gen_le]);
+        if open_ed_priv.ct_eq(&open_x_priv).unwrap_u8() != 0 {
+            open_ed_priv.zeroize();
+            open_x_priv.zeroize();
+            return Err(CryptoError::KeyReuseForbidden);
+        }
+        let open_x25519 = match x25519_public(&open_x_priv) {
+            Ok(pk) => pk,
+            Err(e) => {
+                open_ed_priv.zeroize();
+                open_x_priv.zeroize();
+                return Err(e);
+            }
+        };
+        let open_src_id = match derive_open_src_id(&open_pub) {
+            Ok(id) => id,
+            Err(e) => {
+                open_ed_priv.zeroize();
+                open_x_priv.zeroize();
+                return Err(e);
+            }
+        };
+        Ok(Self {
+            generation,
+            open_ed_priv,
+            open_pub,
+            open_x_priv,
+            open_x25519,
+            open_src_id,
+            pow_bits,
+        })
     }
 
     /// Generation counter for this open identity.
@@ -908,15 +936,15 @@ pub fn parse_open_pre_verify(
     frame: &[u8],
     max_mtu: usize,
 ) -> Result<ParsedOpenPreVerify<'_>, CryptoError> {
-    let hdr = FrameHeader::decode(frame, max_mtu).map_err(|_| CryptoError::TruncatedFrame)?;
+    let hdr = FrameHeader::decode(frame, max_mtu.min(LORA_MAX_FRAME_LEN))
+        .map_err(|_| CryptoError::TruncatedFrame)?;
     if hdr.frame_type != FrameType::Open {
         return Err(CryptoError::WrongFrameType);
     }
-    if frame.len() < OPEN_MIN_FRAME_LEN {
-        return Err(CryptoError::TruncatedFrame);
-    }
     let body = frame.get(HEADER_LEN..).ok_or(CryptoError::TruncatedFrame)?;
-    if body.len() < OPEN_PREFIX_LEN + OPEN_PUB_LEN + OPEN_SIG_LEN {
+    if frame.len() < OPEN_MIN_FRAME_LEN
+        || body.len() < OPEN_PREFIX_LEN + OPEN_PUB_LEN + OPEN_SIG_LEN
+    {
         return Err(CryptoError::TruncatedFrame);
     }
 

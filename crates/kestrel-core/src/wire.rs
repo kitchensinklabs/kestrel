@@ -203,7 +203,11 @@ impl FrameHeader {
                 }
             }
             FrameType::Open => {
-                if !self.is_broadcast || self.want_ack || self.dst_tag != OPEN_TAG {
+                if !self.is_broadcast
+                    || self.want_ack
+                    || self.ok_to_bridge
+                    || self.dst_tag != OPEN_TAG
+                {
                     return Err(WireError::InvalidFieldCombination);
                 }
             }

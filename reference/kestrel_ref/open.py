@@ -371,7 +371,8 @@ def verify_open_frame(
     max_mtu: int = LORA_MAX_FRAME_LEN,
     non_urgent_pow_floor: int = OPEN_TEXT_POW_MIN_BITS,
 ) -> VerifiedOpenFrame:
-    hdr = FrameHeader.decode(frame, max_mtu=max_mtu)
+    eff_mtu = min(max_mtu, LORA_MAX_FRAME_LEN)
+    hdr = FrameHeader.decode(frame, max_mtu=eff_mtu)
     if hdr.frame_type != FrameType.OPEN:
         raise CryptoError("WrongFrameType")
     if len(frame) < OPEN_MIN_FRAME_LEN:
