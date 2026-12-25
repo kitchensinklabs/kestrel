@@ -403,20 +403,23 @@ let RevokedInsiderScenario(
     new ck_a_rot : key;
     let r_a_rot_e2 = kdf_epoch_root(kdf_epoch_init(ck_a_rot)) in
 
-    (* E1 distribution: A distributes E1 SKD to B, C, and E; C distributes E1 SKD to E *)
-    out(dm_AB_init, (TAG_SKD, gid_rev, EP1, ck_a_e1_p0, r_a_e2));
-    out(dm_AC_init, (TAG_SKD, gid_rev, EP1, ck_a_e1_p0, r_a_e2));
-    out(dm_AE, (TAG_SKD, gid_rev, EP1, ck_a_e1_p0, r_a_e2));
-    out(dm_CE, (TAG_SKD, gid_rev, EP1, ck_c_e1_p0, r_c_e2));
-
+    (* E1 distribution in parallel so synchronous private channels never deadlock *)
     new m_a_e1_p0 : bitstring;
     new m_a_e1_p1 : bitstring;
     new m_a_e2_p0 : bitstring;
     new m_a_e3_p0 : bitstring;
 
     (
-        (* A sends E1(P0, P1) and reboots E1 -> E2(P0) -> E3(P0) without new SKD *)
-        ModeASendOne(skA, gid_rev, EP1, P0, ck_a_e1_p0, m_a_e1_p0)
+        out(dm_AB_init, (TAG_SKD, gid_rev, EP1, ck_a_e1_p0, r_a_e2))
+      | out(dm_AC_init, (TAG_SKD, gid_rev, EP1, ck_a_e1_p0, r_a_e2))
+      | out(dm_AE, (TAG_SKD, gid_rev, EP1, ck_a_e1_p0, r_a_e2))
+      | out(dm_CE, (TAG_SKD, gid_rev, EP1, ck_c_e1_p0, r_c_e2))
+      | (
+            in(dm_AC_init, (=TAG_SKD, =gid_rev, =EP1, ck_ac : key, r_ac : key));
+            !ModeARecvAuth(idC, pkA, gid_rev, EP1, P0, ck_ac)
+        )
+      (* A sends E1(P0, P1) and reboots E1 -> E2(P0) -> E3(P0) without new SKD *)
+      | ModeASendOne(skA, gid_rev, EP1, P0, ck_a_e1_p0, m_a_e1_p0)
       | ModeASendOne(skA, gid_rev, EP1, P1, ck_a_e1_p1, m_a_e1_p1)
       | ModeASendOne(skA, gid_rev, EP2, P0, ck_a_e2_p0, m_a_e2_p0)
       | ModeASendOne(skA, gid_rev, EP3, P0, ck_a_e3_p0, m_a_e3_p0)
@@ -461,10 +464,10 @@ let RevokedInsiderScenario(
       (* --- A locally revokes E, rotates chain, and runs all 4 production SKD paths --- *)
       | (
             event LocalRevoke(idA, idE, gid_rev);
-            out(sync_after_revoke, TAG_REVOKED_SYNC);
             (
-                (* A transmits post-rotation secret on gid_rev *)
-                ModeASendOne(skA, gid_rev, EP1, P0, ck_a_rot, secret_post_revoke_msg)
+                out(sync_after_revoke, TAG_REVOKED_SYNC)
+              (* A transmits post-rotation secret on gid_rev *)
+              | ModeASendOne(skA, gid_rev, EP1, P0, ck_a_rot, secret_post_revoke_msg)
 
               (* Path 1: Direct redistribution on revoke to allowlisted B with live DM *)
               | (
