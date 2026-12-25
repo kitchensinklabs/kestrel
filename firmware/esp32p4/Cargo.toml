@@ -9,6 +9,7 @@ description = "Kestrel v1 bare-metal Rust firmware for LilyGO T-Display-P4 V1 (E
 
 [features]
 default = []
+band-433 = ["kestrel-bench-app/band-433"]
 bench-dev = ["kestrel-bench-app/insecure-bench-group", "kestrel-bench-app/debug-plaintext-cli"]
 
 [dependencies]

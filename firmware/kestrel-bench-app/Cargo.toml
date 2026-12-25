@@ -13,6 +13,8 @@ description = "Shared no_std interactive RF bench firmware core for Kestrel hard
 default = []
 insecure-bench-group = []
 debug-plaintext-cli = []
+# Opt-in native 433 MHz front-end hardware band (`RFC-0004 §4.0a`, `§4.3`).
+band-433 = []
 
 [dependencies]
 kestrel-core = { path = "../../crates/kestrel-core" }

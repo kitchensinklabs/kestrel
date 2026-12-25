@@ -502,3 +502,43 @@ test("W4 & W7: exact [KESTREL ERR] plaintext_cli_disabled surfaces prod notice (
   assert.equal(last.text, "");
   assert.equal(last.tier, 3);
 });
+
+test("Open/SOS (0x6) SPA view: isolated from private chat, drill/key silent, 0x81 alarms & strips bidi/XSS", async () => {
+  const { parseSerialLine } = await import("./kestrel-proto.js");
+  // Ensure Open/SOS DOM nodes exist in the shared mock DOM.
+  for (const id of ["badgeOpenSos", "openSosAlarmBanner", "openSosBannerTitle", "openSosBannerSub", "openSosList"]) {
+    if (!byId.has(id)) {
+      byId.set(id, new MockElement("div"));
+    }
+  }
+
+  __testHooks.state.messages.length = 0;
+  __testHooks.state.openSos.entries.length = 0;
+  __testHooks.state.openSos.alarmActive = false;
+
+  // 1. DISTRESS_TEST (0x84) drill and DISTRESS_KEY (0x82) stay silent and never enter private chat.
+  __testHooks.handleParsedSerial(
+    parseSerialLine("[KESTREL OPEN_RX] kind=0x84 src=0102030405060708 pow=0 alarm=true relay=false rssi=-85 text=DRILL"),
+  );
+  __testHooks.handleParsedSerial(
+    parseSerialLine("[KESTREL OPEN_RX] kind=0x82 src=0102030405060708 pow=0 alarm=true relay=false rssi=-85 text="),
+  );
+  assert.equal(__testHooks.state.openSos.alarmActive, false);
+  assert.equal(__testHooks.state.messages.length, 0);
+
+  // 2. Genuine DISTRESS (0x81) sets alarm, strips bidi override U+202E, and renders XSS strictly as text.
+  __testHooks.handleParsedSerial(
+    parseSerialLine(
+      "[KESTREL OPEN_RX] kind=0x81 src=aabbccddeeff0011 pow=0 alarm=true relay=true rssi=-92 text=<img src=x onerror=alert(1)>\u202ESOS",
+    ),
+  );
+  assert.equal(__testHooks.state.openSos.alarmActive, true);
+  assert.equal(__testHooks.state.messages.length, 0);
+  const openList = byId.get("openSosList");
+  assert.ok(openList);
+  assert.equal(openList.children.length, 3);
+  const rendered = openList.textContent;
+  assert.ok(rendered.includes("<img src=x onerror=alert(1)>SOS"));
+  assert.equal(rendered.includes("\u202E"), false);
+  assert.equal(byId.get("openSosBannerTitle").textContent, "ACTIVE SOS DISTRESS ALARM (0x81)");
+});

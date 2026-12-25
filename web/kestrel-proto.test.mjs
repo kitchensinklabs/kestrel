@@ -27,7 +27,10 @@ import {
   haversineMeters,
   metersToPx,
   parseGnssReply,
+  parseOpenRxLog,
   parseSerialLine,
+  stripBidiControls,
+  triggersDistressAlarm,
   projectLocalEquirectangular,
   sanitizeGnssState,
   sanitizeUtcOffset,
@@ -219,13 +222,26 @@ test("W5 parity: decodeKestrelHeader enforces all RFC-0002 §2.3 pre-crypto rule
   r2b[1] |= 0x04;
   assert.equal(decodeKestrelHeader(r2b), null);
 
-  // Rule 3: bad version / bad frame type
+  // Rule 3: bad version / bad frame type (0x6 is OPEN; 0x7+ reserved)
   const r3a = mkValidGroup();
   r3a[6] = 0x20;
   assert.equal(decodeKestrelHeader(r3a), null);
   const r3b = mkValidGroup();
-  r3b[6] = 0x16;
+  r3b[6] = 0x17;
   assert.equal(decodeKestrelHeader(r3b), null);
+  // OPEN (0x6) requires is_broadcast=1, want_ack=0, ok_to_bridge=0
+  const rOpenOk = mkValidGroup();
+  rOpenOk[6] = 0x16;
+  rOpenOk[7] = 2 | 0x20; // hop_start=2, broadcast=1, want_ack=0, ok_to_bridge=0
+  assert.equal(decodeKestrelHeader(rOpenOk)?.frameTypeName, "OPEN");
+  const rOpenBadBridge = mkValidGroup();
+  rOpenBadBridge[6] = 0x16;
+  rOpenBadBridge[7] = 2 | 0x20 | 0x10;
+  assert.equal(decodeKestrelHeader(rOpenBadBridge), null);
+  const rOpenBadAck = mkValidGroup();
+  rOpenBadAck[6] = 0x16;
+  rOpenBadAck[7] = 2 | 0x20 | 0x08;
+  assert.equal(decodeKestrelHeader(rOpenBadAck), null);
 
   // Rule 4: hop_limit > hop_start
   const r4 = mkValidGroup();
@@ -442,4 +458,47 @@ test("Map View v1: local equirectangular projection, antimeridian wrap, haversin
   const bar = formatNiceScaleBar(mpp, 110);
   assert.ok(bar.meters >= 1 && bar.px >= 24 && bar.px <= 180);
   assert.match(bar.label, /^\d+(?:\.\d+)? (?:m|km)$/);
+});
+
+test("Open/SOS (0x6): bidi sanitizer, alarm guard (0x81 only), and OPEN_RX parser", () => {
+  assert.equal(triggersDistressAlarm(0x81), true);
+  assert.equal(triggersDistressAlarm(0x82), false); // standalone DISTRESS_KEY never alarms
+  assert.equal(triggersDistressAlarm(0x83), false); // DISTRESS_CANCEL never alarms
+  assert.equal(triggersDistressAlarm(0x84), false); // DISTRESS_TEST drill never alarms
+  assert.equal(triggersDistressAlarm(0x01), false);
+  assert.equal(triggersDistressAlarm(0x02), false);
+
+  assert.equal(
+    stripBidiControls("SOS\u202EELAS\u2066\u200F\r\n\t\x07OK"),
+    "SOSELAS   OK",
+  );
+
+  const distressLine = parseSerialLine(
+    "[KESTREL OPEN_RX] kind=0x81 src=0102030405060708 pow=0 alarm=true relay=true rssi=-95 text=NEED\u202EHELP",
+  );
+  const d = parseOpenRxLog(distressLine);
+  assert.ok(d);
+  assert.equal(d.kind, 0x81);
+  assert.equal(d.kindName, "DISTRESS");
+  assert.equal(d.alarm, true);
+  assert.equal(d.isDrill, false);
+  assert.equal(d.text, "NEEDHELP");
+
+  // Even if a spoofed/malformed line claims alarm=true on DISTRESS_TEST (0x84) or DISTRESS_KEY (0x82),
+  // parseOpenRxLog enforces triggersDistressAlarm(kind) === false!
+  const drillLine = parseSerialLine(
+    "[KESTREL OPEN_RX] kind=0x84 src=aabbccddeeff0011 pow=12 alarm=true relay=false rssi=-88 text=DRILL",
+  );
+  const dr = parseOpenRxLog(drillLine);
+  assert.ok(dr);
+  assert.equal(dr.kindName, "DISTRESS_TEST");
+  assert.equal(dr.alarm, false);
+  assert.equal(dr.isDrill, true);
+
+  const keyLine = parseSerialLine(
+    "[KESTREL OPEN_RX] kind=0x82 src=aabbccddeeff0011 pow=0 alarm=true relay=false rssi=-88 text=",
+  );
+  const dk = parseOpenRxLog(keyLine);
+  assert.ok(dk);
+  assert.equal(dk.alarm, false);
 });

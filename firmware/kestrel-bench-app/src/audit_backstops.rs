@@ -3879,3 +3879,157 @@ fn gnss_ubx_advisory_health_spoof_jam_edge_warnings_and_companion_query() {
         "unexpected companion gnss reply: {rep}"
     );
 }
+
+#[test]
+fn pr3_open_sos_end_to_end_backstops() {
+    use kestrel_core::open::{
+        OpenFrameParams, OpenIdentity, OPEN_KIND_DISTRESS, OPEN_KIND_DISTRESS_KEY,
+        OPEN_KIND_DISTRESS_TEST,
+    };
+
+    // 1. Fresh board with unset region: send_open_text fails closed AND compose mode never sticks!
+    let (mut app, sh) = boot_with_seed(None, [0x31; 32]);
+    app.arm_open_compose_once();
+    assert_eq!(app.open_compose_mode(), OpenComposeMode::OpenOnce);
+    assert!(
+        !app.send_open_text("hello open", false, sh.now.get()),
+        "TEXT must fail closed while region is unset"
+    );
+    assert_eq!(
+        app.open_compose_mode(),
+        OpenComposeMode::Private,
+        "never-sticks Open compose must revert to Private even on blocked send"
+    );
+    assert!(
+        take_tx(&sh).is_empty(),
+        "unset region must emit zero RF for Open TEXT"
+    );
+
+    // 2. Hold-to-arm 10 s countdown abort emits ZERO RF!
+    let t0 = sh.now.get();
+    assert!(app.arm_sos_countdown(false, t0));
+    assert_eq!(app.sos_arm_state().countdown_remaining_s(t0), Some(10));
+    sh.now.set(t0 + 9_500);
+    app.poll();
+    assert!(
+        !app.open_sos().is_distress_active(),
+        "incident must not fire before 10 s"
+    );
+    assert!(app.abort_sos_countdown(sh.now.get()));
+    assert_eq!(app.sos_arm_state(), SosArmState::Idle);
+    sh.now.set(t0 + 15_000);
+    app.poll();
+    assert!(
+        !app.open_sos().is_distress_active() && take_tx(&sh).is_empty(),
+        "aborted countdown must emit zero RF"
+    );
+
+    // 3. Bonded companion `open_status`, `sos_arm`, `sos_abort`, and `open_silence` work cleanly.
+    let mut comp = pair_comp(&mut app, &sh, 0x77);
+    let st_rep = comp_cmd(&mut app, &sh, &mut comp, "open_status");
+    assert!(
+        st_rep.contains("ok open hw_band=868_915") && st_rep.contains("active=0 test=0 arm=idle"),
+        "unexpected open_status reply: {st_rep}"
+    );
+    let arm_rep = comp_cmd(&mut app, &sh, &mut comp, "sos_arm test");
+    assert!(
+        arm_rep.contains("ok sos_countdown secs=10 test=1"),
+        "unexpected sos_arm reply: {arm_rep}"
+    );
+    let abort_rep = comp_cmd(&mut app, &sh, &mut comp, "sos_abort");
+    assert!(
+        abort_rep.contains("ok sos_countdown_aborted"),
+        "unexpected sos_abort reply: {abort_rep}"
+    );
+
+    // 4. Verified inbound RX: DISTRESS_TEST (drill) and standalone DISTRESS_KEY NEVER fire alarm,
+    //    while genuine DISTRESS (0x81) DOES fire alarm and strips bidi overrides!
+    let peer_id = OpenIdentity::derive_from_seeds(&[0x55; 32], &[0x66; 32], 0).unwrap();
+    let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+    let drill_params = OpenFrameParams {
+        epoch: 1,
+        seq: 1,
+        hop_start: 7,
+        kind: OPEN_KIND_DISTRESS_TEST,
+        incident_id: [0x11; 8],
+        secs_since_activation: 0,
+        batt_pct: 90,
+        battery_critical: false,
+        triage: [0, 0],
+        ext: &[],
+        position: None,
+        gps_utc: None,
+        challenge_echo: None,
+        text: "DRILL\u{202E}ONLY",
+        include_dh_key: false,
+    };
+    let n_drill = peer_id
+        .build_frame(&drill_params, LORA_MAX_FRAME_LEN, &mut buf)
+        .unwrap();
+    rf_rx(&mut app, &sh, &buf[..n_drill]);
+    assert!(
+        !app.open_inbox().has_active_alarm(),
+        "DISTRESS_TEST drill must NEVER fire loud SOS alarm"
+    );
+
+    let key_params = OpenFrameParams {
+        seq: 2,
+        kind: OPEN_KIND_DISTRESS_KEY,
+        text: "",
+        include_dh_key: true,
+        ..drill_params
+    };
+    let n_key = peer_id
+        .build_frame(&key_params, LORA_MAX_FRAME_LEN, &mut buf)
+        .unwrap();
+    rf_rx(&mut app, &sh, &buf[..n_key]);
+    assert!(
+        !app.open_inbox().has_active_alarm(),
+        "standalone DISTRESS_KEY must NEVER fire loud SOS alarm"
+    );
+
+    let sos_params = OpenFrameParams {
+        seq: 3,
+        kind: OPEN_KIND_DISTRESS,
+        incident_id: [0x22; 8],
+        text: "HELP\u{202E}ME",
+        include_dh_key: false,
+        ..drill_params
+    };
+    let n_sos = peer_id
+        .build_frame(&sos_params, LORA_MAX_FRAME_LEN, &mut buf)
+        .unwrap();
+    // Advance past the 1 s DISTRESS verify-rate window (2/s) after drill + key frames.
+    sh.now.set(sh.now.get() + 1_100);
+    rf_rx(&mut app, &sh, &buf[..n_sos]);
+    assert!(
+        app.open_inbox().has_active_alarm(),
+        "genuine verified DISTRESS (0x81) MUST fire SOS alarm"
+    );
+    assert!(
+        app.open_inbox().iter().any(|e| e.text() == "HELPME"),
+        "bidi override U+202E must be stripped from stored Open inbox text"
+    );
+    app.silence_open_alarms();
+    assert!(!app.open_inbox().has_active_alarm());
+
+    // 5. Armed SOS fires at 10 s with SKU default fallback / GNSS without mutating `region.bin`,
+    //    and deliberate cancel clears active state cleanly.
+    app.set_sku_default_region(Some(RegionId::Us915Wide500k));
+    let t1 = sh.now.get();
+    assert!(app.arm_sos_countdown(false, t1));
+    sh.now.set(t1 + 10_005);
+    app.poll();
+    assert!(app.open_sos().is_distress_active());
+    assert!(
+        !app.region_configured,
+        "DISTRESS activation must NEVER write region.bin or flip region_configured"
+    );
+    assert!(app.cancel_sos_incident(sh.now.get()));
+    assert!(!app.open_sos().is_distress_active());
+
+    // 6. Factory reset wipes Open/SOS state & inbox cleanly.
+    assert!(app.trigger_factory_reset_recovery());
+    assert_eq!(app.open_inbox().iter().count(), 0);
+    assert!(!app.open_sos().is_distress_active());
+}

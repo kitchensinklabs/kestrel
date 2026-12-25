@@ -53,7 +53,55 @@ export const FRAME_TYPES = {
   3: "BEACON_IDENTITY",
   4: "ACK_RECEIPT",
   5: "LINK_CONTROL",
+  6: "OPEN",
 };
+
+export const OPEN_KINDS = {
+  0x01: "TEXT",
+  0x02: "URGENT",
+  0x03: "INTERROGATE",
+  0x81: "DISTRESS",
+  0x82: "DISTRESS_KEY",
+  0x83: "DISTRESS_CANCEL",
+  0x84: "DISTRESS_TEST",
+};
+
+/**
+ * Only genuine `OPEN_KIND_DISTRESS` (0x81) may trigger a loud SOS alarm.
+ * Standalone `DISTRESS_KEY` (0x82), `DISTRESS_CANCEL` (0x83), and `DISTRESS_TEST` (0x84)
+ * drills MUST NEVER raise an audible alarm (`Draft 5 §11`).
+ */
+export function triggersDistressAlarm(kind) {
+  return Number(kind) === 0x81;
+}
+
+/**
+ * Strip Unicode bidirectional override/isolate/mark characters and C0/DEL/C1 controls from
+ * untrusted Open/SOS display text (`Draft 5 §11`).
+ */
+export function stripBidiControls(raw) {
+  let out = "";
+  for (const ch of String(raw ?? "")) {
+    const cp = ch.codePointAt(0);
+    if (
+      cp === 0x061c ||
+      cp === 0x200e ||
+      cp === 0x200f ||
+      (cp >= 0x202a && cp <= 0x202e) ||
+      (cp >= 0x2066 && cp <= 0x2069)
+    ) {
+      continue;
+    }
+    if (cp === 0x0a || cp === 0x0d || cp === 0x09) {
+      out += " ";
+    } else if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) {
+      continue;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
 
 export function familyMeta(famId, tag = "") {
   if (NET_FAMILIES[famId]) return NET_FAMILIES[famId];
@@ -277,7 +325,7 @@ export function decodeKestrelHeader(raw, maxMtu = BLE_MAX_FRAME_LEN) {
   const version = (verType >> 4) & 0x0f;
   if (version !== 1) return null;
   const frameType = verType & 0x0f;
-  if (frameType > 5) return null;
+  if (frameType > 6) return null;
   const imm = dv.getUint8(7);
   const hopStart = imm & 0x07;
   if (hopLimit > hopStart) return null;
@@ -288,10 +336,11 @@ export function decodeKestrelHeader(raw, maxMtu = BLE_MAX_FRAME_LEN) {
   // Rule 7: LINK_CONTROL must be 0-hop.
   if (frameType === 5 && (hopStart !== 0 || hopLimit !== 0)) return null;
   // Rule 8: is_broadcast must match frame type requirement in RFC-0002 §2.3.
-  if ((frameType === 0 || frameType === 3) && !isBroadcast) return null;
+  if ((frameType === 0 || frameType === 3 || frameType === 6) && !isBroadcast) return null;
   if ((frameType === 1 || frameType === 2 || frameType === 4) && isBroadcast) return null;
-  // Rule 9: ACK_RECEIPT must never set want_ack.
+  // Rule 9: ACK_RECEIPT and OPEN must never set want_ack; OPEN must never set ok_to_bridge.
   if (frameType === 4 && wantAck) return null;
+  if (frameType === 6 && (wantAck || okToBridge)) return null;
   const srcBytes = bytes.subarray(8, 16);
   // Rule 5: src_id must not be all-0x00 or all-0xFF.
   let allZero = true;
@@ -358,6 +407,31 @@ export function parseSerialLine(rawLine) {
     if (eq > 0) kv[tok.slice(0, eq)] = tok.slice(eq + 1);
   }
   return { source: "log", tag, kv, line };
+}
+
+/**
+ * Parse a verified `[KESTREL OPEN_RX]` log line into a sanitized Open/SOS inbox record.
+ */
+export function parseOpenRxLog(parsed) {
+  if (!parsed || parsed.source !== "log" || parsed.tag !== "OPEN_RX") return null;
+  const kv = parsed.kv || {};
+  const kind = Number.parseInt(String(kv.kind || ""), 16);
+  if (!Number.isFinite(kind) || !OPEN_KINDS[kind]) return null;
+  const srcId = String(kv.src || "").toLowerCase();
+  if (!/^[0-9a-f]{16}$/.test(srcId)) return null;
+  const powBits = Number.parseInt(String(kv.pow || "0"), 10);
+  const rssi = Number.parseInt(String(kv.rssi || "0"), 10);
+  return {
+    kind,
+    kindName: OPEN_KINDS[kind],
+    srcId,
+    powBits: Number.isFinite(powBits) ? powBits : 0,
+    alarm: triggersDistressAlarm(kind),
+    isDrill: kind === 0x84,
+    relay: kv.relay === "true",
+    rssi: Number.isFinite(rssi) ? rssi : 0,
+    text: stripBidiControls(kv.text || ""),
+  };
 }
 
 export function formatUtcOffset(offsetMin) {
