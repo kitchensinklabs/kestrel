@@ -1,0 +1,447 @@
+(* SPDX-License-Identifier: Apache-2.0 OR MIT *)
+(*
+ * Kestrel v1 Symbolic Security Model — Replicated Multi-Identity Noise_IK
+ * Handshake, `_bound` 20 B Immutable Headers, Session Table & KCI (`main` `1202a87`)
+ *
+ * Stated Modeling Assumptions:
+ *  1. Beacon & Keystore Identity Binding (PV-07): Out-of-band / beacon keystore
+ *     registration faithfully binds `NodeId = BLAKE2s("kestrel-v1-nodeid" || ed_pub)[0..8]`
+ *     (`core/crypto.rs:281-288`), with `BEACON_IDENTITY` signatures covering domain label,
+ *     immutable header, both public keys (`ed_pub`, `x_pub`), and metadata.
+ *  2. Handshake-to-Ratchet Seam (NEW-3): This file verifies replicated `Noise_IK`
+ *     session establishment, `_bound` 20 B immutable header integrity, session-table
+ *     `KC-06` higher-epoch replacement, `ACK_RECEIPT` authenticity, and `R11` KCI
+ *     properties. Post-establishment one-sided DH ratcheting, `kestrel-v1-dhcross`
+ *     crossing reconciliation, and full active-state leak PCS/non-ratcheting `ack_key`
+ *     are verified in companion `formal/kestrel_mesh_ratchet.pv` sharing the exact
+ *     byte-identical cryptographic prelude below (enforced by CI).
+ *  3. Pre-Compromised Victim Isolation (PV-01, NEW-1): Honest peers `A` and `B` leak
+ *     their static keys only in `phase 1` after `sync_done` (so `MS-Q1a/b` forward
+ *     secrecy stays clean); separate victim `D` leaks `skD` in `phase 0` (`MS-Q6a/b`,
+ *     `MS-F2`); dishonest keystore peer `E` emits `Compromise(idE)` at startup.
+ *     Honest peers send `secret_dm_i2r` / `secret_dm_r2i` only in `A <-> B` sessions.
+ *
+ * Run with: proverif formal/kestrel_mesh_hs.pv
+ *)
+
+(* === BEGIN KESTREL_MESH_PRELUDE === *)
+set reconstructTrace = true.
+
+free c : channel.
+
+(* --- Cryptographic Types --- *)
+type scalar.
+type dh_pub.
+type dh_shared.
+type key.
+type sign_priv.
+type sign_pub.
+type node_id.
+type epoch.
+type seq_num.
+
+(* --- Canonical Non-Recursive X25519 DH Algebra --- *)
+fun pk(scalar) : dh_pub.
+fun dh(scalar, dh_pub) : dh_shared.
+equation forall a : scalar, b : scalar;
+    dh(a, pk(b)) = dh(b, pk(a)).
+
+(* --- Identity Binding (`PV-07`) --- *)
+fun spk(sign_priv) : sign_pub.
+fun nodeid_of(sign_pub) : node_id.
+fun dst_tag_of(node_id) : bitstring.
+
+(* --- ChaCha20-Poly1305 AEAD with Explicit AAD --- *)
+fun aead_enc(bitstring, key, bitstring) : bitstring.
+reduc forall m : bitstring, k : key, aad : bitstring;
+    aead_dec(aead_enc(m, k, aad), k, aad) = m.
+
+(* --- Wire & Protocol Domain Constants --- *)
+const TAG_DM_HS : bitstring.
+const TAG_DM_DATA : bitstring.
+const TAG_ACK_RECEIPT : bitstring.
+const TAG_HS_PROLOGUE : bitstring.
+const TAG_UNICAST_AAD : bitstring.
+
+const DIR_I2R : bitstring.
+const DIR_R2I : bitstring.
+
+const EP1 : epoch.
+const EP2 : epoch.
+const SEQ1 : seq_num.
+const SEQ2 : seq_num.
+
+const HOP_3 : bitstring.
+const FLAG_0 : bitstring.
+const FLAG_1 : bitstring.
+const QOS_NORM : bitstring.
+const STATUS_OK : bitstring.
+
+const DH_GEN_0 : bitstring.
+const DH_GEN_1 : bitstring.
+const DH_GEN_2 : bitstring.
+
+(* --- Noise_IK_25519_ChaChaPoly_BLAKE2s Schedule (`core/noise.rs:248-600`) --- *)
+(* Flat domain-separated ROM KDFs matching the exact transcript & DH inputs of Noise_IK
+ * (same pattern as `kestrel_companion_xx.pv`) for fast Horn-clause termination under `!P`. *)
+fun kdf_m1_s(bitstring, dh_shared) : key.
+fun kdf_m1_p(bitstring, dh_shared, dh_shared) : key.
+fun kdf_m2_p(bitstring, dh_shared, dh_shared, dh_shared, dh_shared) : key.
+
+fun split_rk(bitstring, dh_shared, dh_shared, dh_shared, dh_shared) : key.
+fun split_ck_i2r(bitstring, dh_shared, dh_shared, dh_shared, dh_shared) : key.
+fun split_ck_r2i(bitstring, dh_shared, dh_shared, dh_shared, dh_shared) : key.
+fun split_ack_i2r(bitstring, dh_shared, dh_shared, dh_shared, dh_shared) : key.
+fun split_ack_r2i(bitstring, dh_shared, dh_shared, dh_shared, dh_shared) : key.
+
+(* --- One-Sided DH Ratchet & `kestrel-v1-dhcross` (`core/noise.rs:1048-1423`) --- *)
+fun kdf_dhrk(key, dh_shared) : key.
+fun kdf_dhck(key, dh_shared) : key.
+fun kdf_dhcross(key, key, key) : key.
+fun kdf_step_ck(key) : key.
+fun kdf_step_mk(key) : key.
+
+(* --- Type Converters for Transcript Mixing --- *)
+fun dh_pub_to_bs(dh_pub) : bitstring [typeConverter].
+(* === END KESTREL_MESH_PRELUDE === *)
+
+(* --- Synchronization & Secrets --- *)
+free sync_done : channel [private].
+const DONE_SIG : bitstring.
+const HS_PAYLOAD : bitstring.
+
+free secret_dm_i2r : bitstring [private].
+free secret_dm_r2i : bitstring [private].
+free secret_d_to_a : bitstring [private].
+
+(* --- Security & Reachability Events --- *)
+event Compromise(node_id).
+event Phase1Leak.
+
+event InitHandshake(node_id, node_id, epoch, bitstring).
+event InitHandshakePeer(node_id, node_id, epoch).
+event ResponderAcceptMsg1(node_id, node_id, epoch, bitstring).
+event ResponderReplaceOrPending(node_id, node_id, epoch).
+event ResponderSendMsg2(node_id, node_id, epoch, epoch, bitstring, bitstring).
+event InitiatorAcceptMsg2(node_id, node_id, epoch, epoch, bitstring, bitstring).
+
+event SendDM(node_id, node_id, bitstring, bitstring).
+event RecvDM(node_id, node_id, bitstring, bitstring).
+event InitiatorSendDM1(node_id, node_id, epoch, epoch, bitstring, bitstring).
+event ResponderRecvDM1(node_id, node_id, epoch, epoch, bitstring, bitstring).
+event KciRecvDM(node_id, node_id, bitstring, bitstring).
+
+event SendAck(node_id, node_id, epoch, seq_num, bitstring).
+event AcceptAck(node_id, node_id, epoch, seq_num, bitstring).
+
+event ReachableHsDmAck(node_id, node_id, epoch, seq_num, bitstring).
+event ReachableKc06RebootReplace(node_id, node_id).
+
+(* ========================================================================= *)
+(*  SAFETY QUERIES (8 expected `is true.`)                                   *)
+(* ========================================================================= *)
+
+(* MS-Q1a: Initiator -> Responder DM Secrecy & Forward Secrecy (phase 1 leak of skA, skB) *)
+query attacker(secret_dm_i2r).
+
+(* MS-Q1b: Responder -> Initiator DM Secrecy & Forward Secrecy (phase 1 leak of skA, skB) *)
+query attacker(secret_dm_r2i).
+
+(* MS-Q2: Bidirectional Mutual DM Auth + 20 B Immutable Header Integrity + UKS Resistance *)
+query r : node_id, s : node_id, imm : bitstring, m : bitstring;
+    event(RecvDM(r, s, imm, m))
+    ==> event(SendDM(s, r, imm, m)) || event(Compromise(s)) || event(Compromise(r)).
+
+(* MS-Q3a: Initiator-Side Handshake Injectivity (PV-02) *)
+query s : node_id, r : node_id, epI : epoch, epR : epoch, imm1 : bitstring, imm2 : bitstring;
+    inj-event(InitiatorAcceptMsg2(s, r, epI, epR, imm1, imm2))
+    ==> inj-event(ResponderSendMsg2(r, s, epI, epR, imm1, imm2))
+     || event(Compromise(s)) || event(Compromise(r)).
+
+(* MS-Q3b: Responder-Side Post-Confirmation Injectivity on DM #1 (PV-02) *)
+query r : node_id, s : node_id, epI : epoch, epR : epoch, imm : bitstring, m : bitstring;
+    inj-event(ResponderRecvDM1(r, s, epI, epR, imm, m))
+    ==> inj-event(InitiatorSendDM1(s, r, epI, epR, imm, m))
+     || event(Compromise(s)) || event(Compromise(r)).
+
+(* MS-Q4: Bidirectional ACK_RECEIPT Authenticity Bound to (acked_ep, acked_seq, status) (PV-18) *)
+query r : node_id, s : node_id, aep : epoch, aseq : seq_num, st : bitstring;
+    event(AcceptAck(r, s, aep, aseq, st))
+    ==> event(SendAck(s, r, aep, aseq, st)) || event(Compromise(s)) || event(Compromise(r)).
+
+(* MS-Q6a: KCI Transport Auth on Pre-Compromised Victim D (skD leaked phase 0; no Compromise(d)!) *)
+query d : node_id, a : node_id, imm : bitstring, m : bitstring;
+    event(KciRecvDM(d, a, imm, m))
+    ==> event(SendDM(a, d, imm, m)) || event(Compromise(a)).
+
+(* MS-Q6b: KCI D -> A DM Secrecy Survives Phase 0 skD Leak + Phase 1 skA Leak (PV-01) *)
+query attacker(secret_d_to_a).
+
+(* ========================================================================= *)
+(*  DOCUMENTED FALSIFICATION QUERIES (2 expected `is false.`)                *)
+(* ========================================================================= *)
+
+(* MS-Q3c (PV-02/03): Msg1 carries no responder nonce -> non-injective under !Responder *)
+query r : node_id, s : node_id, epI : epoch, imm1 : bitstring;
+    inj-event(ResponderAcceptMsg1(r, s, epI, imm1))
+    ==> inj-event(InitHandshake(s, r, epI, imm1)) || event(Compromise(s)) || event(Compromise(r)).
+
+(* MS-F2 (R11, PV-01): Phase 0 skD leak lets attacker forge A->D Msg1 & trigger session replacement *)
+query d : node_id, a : node_id, epI : epoch;
+    event(ResponderReplaceOrPending(d, a, epI))
+    ==> event(InitHandshakePeer(a, d, epI)) || event(Compromise(a)).
+
+(* ========================================================================= *)
+(*  NON-VACUITY REACHABILITY GUARDS (2 expected `is false.`)                 *)
+(* ========================================================================= *)
+
+(* MS-S1: Honest phase 0 A <-> B handshake + bidirectional DM + ACK completes *)
+query r : node_id, s : node_id, aep : epoch, aseq : seq_num, st : bitstring;
+    event(ReachableHsDmAck(r, s, aep, aseq, st)) ==> event(Phase1Leak).
+
+(* MS-S4: Honest phase 0 reboot (EP1 -> EP2) + KC-06 higher-epoch replacement completes *)
+query r : node_id, s : node_id;
+    event(ReachableKc06RebootReplace(r, s)) ==> event(Phase1Leak).
+
+(* ========================================================================= *)
+(*  NOISE_IK_25519_CHACHAPOLY_BLAKE2S ROLES (`_bound` 20 B Immutable Header) *)
+(* ========================================================================= *)
+
+let InitiatorRole(
+    edI : sign_pub, skI : scalar,
+    edR : sign_pub, pkR : dh_pub,
+    epI : epoch,
+    dm_payload : bitstring,
+    emit_sync : bool
+) =
+    let idI = nodeid_of(edI) in
+    let idR = nodeid_of(edR) in
+    let tagI = dst_tag_of(idI) in
+    let tagR = dst_tag_of(idR) in
+    let pkI = pk(skI) in
+    let prologue = (TAG_HS_PROLOGUE, idI, idR, edI, edR) in
+
+    (* Msg1: mix_hash(imm1), e, es, enc(s_i), ss, enc(payload) *)
+    let imm1 = (TAG_DM_HS, HOP_3, FLAG_0, FLAG_0, FLAG_0, QOS_NORM,
+                idI, tagR, epI, SEQ1) in
+    new eI : scalar;
+    let eI_pub = pk(eI) in
+    let t_m1_s = (prologue, pkR, imm1, eI_pub) in
+    let es = dh(eI, pkR) in
+    let k1 = kdf_m1_s(t_m1_s, es) in
+    let s_ct = aead_enc(dh_pub_to_bs(pkI), k1, t_m1_s) in
+    let t_m1_p = (t_m1_s, s_ct) in
+    let ss = dh(skI, pkR) in
+    let k2 = kdf_m1_p(t_m1_p, es, ss) in
+    let p1_ct = aead_enc(HS_PAYLOAD, k2, t_m1_p) in
+    event InitHandshake(idI, idR, epI, imm1);
+    event InitHandshakePeer(idI, idR, epI);
+    out(c, (imm1, eI_pub, s_ct, p1_ct));
+
+    (* Msg2: read_msg2_bound(imm2) -> mix_hash(imm2), e_r, ee, se, dec(payload), split() *)
+    in(c, (imm2 : bitstring, eR_pub : dh_pub, p2_ct : bitstring));
+    let (=TAG_DM_HS, hop2 : bitstring, wa2 : bitstring, ob2 : bitstring,
+         ib2 : bitstring, q2 : bitstring, =idR, =tagI, epR : epoch, sq2 : seq_num) = imm2 in
+    let t_m2 = (t_m1_p, p1_ct, imm2, eR_pub) in
+    let ee = dh(eI, eR_pub) in
+    let se = dh(skI, eR_pub) in
+    let k3 = kdf_m2_p(t_m2, es, ss, ee, se) in
+    let (=HS_PAYLOAD) = aead_dec(p2_ct, k3, t_m2) in
+    let h_final = (t_m2, p2_ct) in
+
+    event InitiatorAcceptMsg2(idI, idR, epI, epR, imm1, imm2);
+
+    (* split() — separate directional transport & ACK keys *)
+    let ck_i2r = split_ck_i2r(h_final, es, ss, ee, se) in
+    let ck_r2i = split_ck_r2i(h_final, es, ss, ee, se) in
+    let ack_i2r = split_ack_i2r(h_final, es, ss, ee, se) in
+    let ack_r2i = split_ack_r2i(h_final, es, ss, ee, se) in
+
+    (* Send DM #1 (I -> R) with full 20 B imm_dm authenticated in AAD *)
+    let imm_dm1 = (TAG_DM_DATA, HOP_3, FLAG_1, FLAG_0, FLAG_0, QOS_NORM,
+                   idI, tagR, epI, SEQ2) in
+    let mk_i2r = kdf_step_mk(ck_i2r) in
+    let aad_i2r = (TAG_UNICAST_AAD, imm_dm1, idR, DIR_I2R, DH_GEN_0) in
+    let dm1_ct = aead_enc(dm_payload, mk_i2r, aad_i2r) in
+    event SendDM(idI, idR, imm_dm1, dm_payload);
+    event InitiatorSendDM1(idI, idR, epI, epR, imm_dm1, dm_payload);
+    out(c, (imm_dm1, dm1_ct));
+
+    (
+        (* Receive authenticated ACK_RECEIPT (R -> I) *)
+        in(c, (imm_ack : bitstring, ack_ct : bitstring));
+        let (=TAG_ACK_RECEIPT, ha : bitstring, waa : bitstring, oba : bitstring,
+             iba : bitstring, qa : bitstring, =idR, =tagI, a_ep_hdr : epoch, a_sq_hdr : seq_num) = imm_ack in
+        let (acked_ep : epoch, acked_sq : seq_num, st : bitstring) =
+            aead_dec(ack_ct, ack_r2i, (TAG_UNICAST_AAD, imm_ack, idI, DIR_R2I)) in
+        event AcceptAck(idI, idR, acked_ep, acked_sq, st);
+        event ReachableHsDmAck(idI, idR, acked_ep, acked_sq, st);
+        if emit_sync = true then
+            out(sync_done, DONE_SIG)
+    ) | (
+        (* Receive Responder -> Initiator DM (R -> I) and send ACK_RECEIPT (I -> R) *)
+        in(c, (imm_dm2 : bitstring, dm2_ct : bitstring));
+        let (=TAG_DM_DATA, h2d : bitstring, wa2d : bitstring, ob2d : bitstring,
+             ib2d : bitstring, q2d : bitstring, =idR, =tagI, ep_dm2 : epoch, sq_dm2 : seq_num) = imm_dm2 in
+        let mk_r2i = kdf_step_mk(ck_r2i) in
+        let m2 = aead_dec(dm2_ct, mk_r2i, (TAG_UNICAST_AAD, imm_dm2, idI, DIR_R2I, DH_GEN_0)) in
+        event RecvDM(idI, idR, imm_dm2, m2);
+        let imm_ack2 = (TAG_ACK_RECEIPT, HOP_3, FLAG_0, FLAG_0, FLAG_0, QOS_NORM,
+                        idI, tagR, epI, SEQ2) in
+        let ack2_ct = aead_enc((ep_dm2, sq_dm2, STATUS_OK), ack_i2r,
+                               (TAG_UNICAST_AAD, imm_ack2, idR, DIR_I2R)) in
+        event SendAck(idI, idR, ep_dm2, sq_dm2, STATUS_OK);
+        out(c, (imm_ack2, ack2_ct));
+        0
+    ).
+
+let ResponderRole(
+    edR : sign_pub, skR : scalar,
+    edI : sign_pub, pkI_expected : dh_pub,
+    epR : epoch,
+    reply_payload : bitstring,
+    is_kci_victim : bool,
+    record_kc06_on_ep2 : bool
+) =
+    let idI = nodeid_of(edI) in
+    let idR = nodeid_of(edR) in
+    let tagI = dst_tag_of(idI) in
+    let tagR = dst_tag_of(idR) in
+    let pkI_bs = dh_pub_to_bs(pkI_expected) in
+    let pkR = pk(skR) in
+    let prologue = (TAG_HS_PROLOGUE, idI, idR, edI, edR) in
+
+    (* Msg1: read_msg1_bound(imm1) -> verify encrypted s_i matches keystore pkI_expected *)
+    in(c, (imm1 : bitstring, eI_pub : dh_pub, s_ct : bitstring, p1_ct : bitstring));
+    let (=TAG_DM_HS, hop1 : bitstring, wa1 : bitstring, ob1 : bitstring,
+         ib1 : bitstring, q1 : bitstring, =idI, =tagR, epI : epoch, sq1 : seq_num) = imm1 in
+    let t_m1_s = (prologue, pkR, imm1, eI_pub) in
+    let es = dh(skR, eI_pub) in
+    let k1 = kdf_m1_s(t_m1_s, es) in
+    let (=pkI_bs) = aead_dec(s_ct, k1, t_m1_s) in
+    let t_m1_p = (t_m1_s, s_ct) in
+    let ss = dh(skR, pkI_expected) in
+    let k2 = kdf_m1_p(t_m1_p, es, ss) in
+    let (=HS_PAYLOAD) = aead_dec(p1_ct, k2, t_m1_p) in
+
+    event ResponderAcceptMsg1(idR, idI, epI, imm1);
+    (* Session-table install: no-slot direct install or KC-06 strictly higher peer_epoch > peer_hs_epoch
+       replaces active immediately; non-higher overwrites pending (`node:2546-2569`). *)
+    event ResponderReplaceOrPending(idR, idI, epI);
+
+    (* Msg2: write_msg2_bound(imm2) -> e_r, ee, se, enc(payload), split() *)
+    let imm2 = (TAG_DM_HS, HOP_3, FLAG_0, FLAG_0, FLAG_0, QOS_NORM,
+                idR, tagI, epR, SEQ1) in
+    new eR : scalar;
+    let eR_pub = pk(eR) in
+    let t_m2 = (t_m1_p, p1_ct, imm2, eR_pub) in
+    let ee = dh(eR, eI_pub) in
+    let se = dh(eR, pkI_expected) in
+    let k3 = kdf_m2_p(t_m2, es, ss, ee, se) in
+    let p2_ct = aead_enc(HS_PAYLOAD, k3, t_m2) in
+    let h_final = (t_m2, p2_ct) in
+
+    event ResponderSendMsg2(idR, idI, epI, epR, imm1, imm2);
+    out(c, (imm2, eR_pub, p2_ct));
+
+    let ck_i2r = split_ck_i2r(h_final, es, ss, ee, se) in
+    let ck_r2i = split_ck_r2i(h_final, es, ss, ee, se) in
+    let ack_i2r = split_ack_i2r(h_final, es, ss, ee, se) in
+    let ack_r2i = split_ack_r2i(h_final, es, ss, ee, se) in
+
+    (
+        (* Receive Initiator -> Responder DM #1 (promotes pending / confirms active) & send ACK *)
+        in(c, (imm_dm1 : bitstring, dm1_ct : bitstring));
+        let (=TAG_DM_DATA, hd : bitstring, wad : bitstring, obd : bitstring,
+             ibd : bitstring, qd : bitstring, =idI, =tagR, ep_dm1 : epoch, sq_dm1 : seq_num) = imm_dm1 in
+        let mk_i2r = kdf_step_mk(ck_i2r) in
+        let m1 = aead_dec(dm1_ct, mk_i2r, (TAG_UNICAST_AAD, imm_dm1, idR, DIR_I2R, DH_GEN_0)) in
+        event RecvDM(idR, idI, imm_dm1, m1);
+        event ResponderRecvDM1(idR, idI, epI, epR, imm_dm1, m1);
+        (
+            (if is_kci_victim = true then event KciRecvDM(idR, idI, imm_dm1, m1))
+          | (if record_kc06_on_ep2 = true && epI = EP2 then event ReachableKc06RebootReplace(idR, idI))
+          | (
+                let imm_ack = (TAG_ACK_RECEIPT, HOP_3, FLAG_0, FLAG_0, FLAG_0, QOS_NORM,
+                               idR, tagI, epR, SEQ2) in
+                let ack_ct = aead_enc((ep_dm1, sq_dm1, STATUS_OK), ack_r2i,
+                                      (TAG_UNICAST_AAD, imm_ack, idI, DIR_R2I)) in
+                event SendAck(idR, idI, ep_dm1, sq_dm1, STATUS_OK);
+                out(c, (imm_ack, ack_ct));
+                0
+            )
+        )
+    ) | (
+        (* Send Responder -> Initiator DM and receive ACK_RECEIPT (I -> R) *)
+        let imm_dm2 = (TAG_DM_DATA, HOP_3, FLAG_1, FLAG_0, FLAG_0, QOS_NORM,
+                       idR, tagI, epR, SEQ2) in
+        let mk_r2i = kdf_step_mk(ck_r2i) in
+        let dm2_ct = aead_enc(reply_payload, mk_r2i,
+                              (TAG_UNICAST_AAD, imm_dm2, idI, DIR_R2I, DH_GEN_0)) in
+        event SendDM(idR, idI, imm_dm2, reply_payload);
+        out(c, (imm_dm2, dm2_ct));
+        in(c, (imm_ack2 : bitstring, ack2_ct : bitstring));
+        let (=TAG_ACK_RECEIPT, ha2 : bitstring, waa2 : bitstring, oba2 : bitstring,
+             iba2 : bitstring, qa2 : bitstring, =idI, =tagR, a2_ep : epoch, a2_sq : seq_num) = imm_ack2 in
+        let (acked_ep2 : epoch, acked_sq2 : seq_num, st2 : bitstring) =
+            aead_dec(ack2_ct, ack_i2r, (TAG_UNICAST_AAD, imm_ack2, idR, DIR_I2R)) in
+        event AcceptAck(idR, idI, acked_ep2, acked_sq2, st2);
+        0
+    ).
+
+(* ========================================================================= *)
+(*  MAIN PROCESS: Multi-Identity Replicated A, B, Pre-Compromised D, Dishonest E *)
+(* ========================================================================= *)
+
+process
+    (* Honest identities A and B (static keys leaked only in phase 1 after sync_done) *)
+    new ikA : sign_priv; let edA = spk(ikA) in let idA = nodeid_of(edA) in
+    new skA : scalar;    let pkA = pk(skA) in
+
+    new ikB : sign_priv; let edB = spk(ikB) in let idB = nodeid_of(edB) in
+    new skB : scalar;    let pkB = pk(skB) in
+
+    (* Separate pre-compromised victim D: skD leaked in phase 0 (PV-01, R11 KCI) *)
+    new ikD : sign_priv; let edD = spk(ikD) in let idD = nodeid_of(edD) in
+    new skD : scalar;    let pkD = pk(skD) in
+
+    (* Dishonest keystore peer E: emits Compromise(idE) & leaks skE in phase 0 (NEW-1) *)
+    new ikE : sign_priv; let edE = spk(ikE) in let idE = nodeid_of(edE) in
+    new skE : scalar;    let pkE = pk(skE) in
+    event Compromise(idE);
+
+    out(c, (edA, pkA, edB, pkB, edD, pkD, skD, edE, pkE, skE));
+
+    new m_ae : bitstring;
+    new m_be : bitstring;
+    new m_ad_pub : bitstring;
+    new m_reboot : bitstring;
+
+    (
+        (* Replicated honest A <-> B sessions at EP1 (carries secret_dm_i2r / secret_dm_r2i) *)
+        InitiatorRole(edA, skA, edB, pkB, EP1, secret_dm_i2r, true)
+      | (!InitiatorRole(edA, skA, edB, pkB, EP1, secret_dm_i2r, false))
+      | (!ResponderRole(edB, skB, edA, pkA, EP1, secret_dm_r2i, false, false))
+
+      (* Honest A reboot EP1 -> EP2 -> B (KC-06 strictly higher epoch replaces active) *)
+      | InitiatorRole(edA, skA, edB, pkB, EP2, m_reboot, false)
+      | ResponderRole(edB, skB, edA, pkA, EP2, m_reboot, false, true)
+
+      (* Honest peers interacting with dishonest keystore peer E (public payloads only, NEW-1) *)
+      | InitiatorRole(edA, skA, edE, pkE, EP1, m_ae, false)
+      | ResponderRole(edB, skB, edE, pkE, EP1, m_be, false, false)
+
+      (* Separate pre-compromised victim D <-> honest A (skD leaked phase 0: MS-Q6a/b & MS-F2) *)
+      | InitiatorRole(edA, skA, edD, pkD, EP1, m_ad_pub, false)
+      | (!ResponderRole(edD, skD, edA, pkA, EP1, secret_d_to_a, true, false))
+
+      (* Phase 1 static-key compromise of honest A & B after honest run sync_done *)
+      | (
+            in(sync_done, =DONE_SIG);
+            phase 1;
+            event Phase1Leak;
+            event Compromise(idA);
+            event Compromise(idB);
+            out(c, (skA, skB))
+        )
+    )

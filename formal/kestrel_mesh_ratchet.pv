@@ -1,0 +1,381 @@
+(* SPDX-License-Identifier: Apache-2.0 OR MIT *)
+(*
+ * Kestrel v1 Symbolic Security Model — One-Sided DH Ratchet, `kestrel-v1-dhcross`
+ * Crossing Reconciliation, Full Active-State Leak PCS & Non-Ratcheting `ack_key` (`main` `1202a87`)
+ *
+ * Stated Modeling Assumptions:
+ *  1. Handshake-to-Ratchet Seam (NEW-3): This file starts from an established `DmSession`
+ *     state `(rk, prev_root_key, ck_i2r, ck_r2i, ack_i2r, ack_r2i, dh_priv, prev_dh_priv,
+ *     peer_dh_pub)` and relies on companion `formal/kestrel_mesh_hs.pv` for initial `Noise_IK`
+ *     session establishment, beacon/keystore identity binding (`PV-07`), and `_bound` header
+ *     authentication. Both files share the exact byte-identical cryptographic prelude below
+ *     (enforced by CI).
+ *  2. Full Active-State Leak Set (PV-04, `core/noise.rs:805-822`): Leaks the complete
+ *     in-RAM session record `(rk, prev_root_key, ck_send, ck_recv, ack_i2r, ack_r2i,
+ *     dh_priv, prev_dh_priv)` onto public channel `c`.
+ *  3. Explicit Passive-During-Healing vs. Active-During-Healing Phases (PV-04):
+ *     - `MS-Q5a` / `MS-Q5b` (passive during healing): honest post-leak DH public keys are
+ *       delivered authentically over private healing channels while also output on public `c`
+ *       (attacker observes every `dh_pub` and ciphertext and may still tamper with ciphertexts
+ *       on `c`, testing both PCS confidentiality and PCS authentication).
+ *     - `MS-F4` (active during healing): attacker may inject its own `dh_pub` on `c`
+ *       immediately after `rk` leak, falsifying active-MITM PCS healing.
+ *  4. Crossing Reconciliation & ACK Window (`core/noise.rs:1200, 1323-1423, 1608-1609`):
+ *     Models simultaneous DH stepping where `has_prev_dh` stays open across ACKs (`KC-21`)
+ *     and both peers reconcile via `kestrel-v1-dhcross(prev_rk, rk_i, rk_r)` on `attempt == 1`
+ *     before taking a post-cross DH step bounded within the `KST-16` 16-send window.
+ *
+ * Run with: proverif formal/kestrel_mesh_ratchet.pv
+ *)
+
+(* === BEGIN KESTREL_MESH_PRELUDE === *)
+set reconstructTrace = true.
+
+free c : channel.
+
+(* --- Cryptographic Types --- *)
+type scalar.
+type dh_pub.
+type dh_shared.
+type key.
+type sign_priv.
+type sign_pub.
+type node_id.
+type epoch.
+type seq_num.
+
+(* --- Canonical Non-Recursive X25519 DH Algebra --- *)
+fun pk(scalar) : dh_pub.
+fun dh(scalar, dh_pub) : dh_shared.
+equation forall a : scalar, b : scalar;
+    dh(a, pk(b)) = dh(b, pk(a)).
+
+(* --- Identity Binding (`PV-07`) --- *)
+fun spk(sign_priv) : sign_pub.
+fun nodeid_of(sign_pub) : node_id.
+fun dst_tag_of(node_id) : bitstring.
+
+(* --- ChaCha20-Poly1305 AEAD with Explicit AAD --- *)
+fun aead_enc(bitstring, key, bitstring) : bitstring.
+reduc forall m : bitstring, k : key, aad : bitstring;
+    aead_dec(aead_enc(m, k, aad), k, aad) = m.
+
+(* --- Wire & Protocol Domain Constants --- *)
+const TAG_DM_HS : bitstring.
+const TAG_DM_DATA : bitstring.
+const TAG_ACK_RECEIPT : bitstring.
+const TAG_HS_PROLOGUE : bitstring.
+const TAG_UNICAST_AAD : bitstring.
+
+const DIR_I2R : bitstring.
+const DIR_R2I : bitstring.
+
+const EP1 : epoch.
+const EP2 : epoch.
+const SEQ1 : seq_num.
+const SEQ2 : seq_num.
+
+const HOP_3 : bitstring.
+const FLAG_0 : bitstring.
+const FLAG_1 : bitstring.
+const QOS_NORM : bitstring.
+const STATUS_OK : bitstring.
+
+const DH_GEN_0 : bitstring.
+const DH_GEN_1 : bitstring.
+const DH_GEN_2 : bitstring.
+
+(* --- Noise_IK_25519_ChaChaPoly_BLAKE2s Schedule (`core/noise.rs:248-600`) --- *)
+(* Flat domain-separated ROM KDFs matching the exact transcript & DH inputs of Noise_IK
+ * (same pattern as `kestrel_companion_xx.pv`) for fast Horn-clause termination under `!P`. *)
+fun kdf_m1_s(bitstring, dh_shared) : key.
+fun kdf_m1_p(bitstring, dh_shared, dh_shared) : key.
+fun kdf_m2_p(bitstring, dh_shared, dh_shared, dh_shared, dh_shared) : key.
+
+fun split_rk(bitstring, dh_shared, dh_shared, dh_shared, dh_shared) : key.
+fun split_ck_i2r(bitstring, dh_shared, dh_shared, dh_shared, dh_shared) : key.
+fun split_ck_r2i(bitstring, dh_shared, dh_shared, dh_shared, dh_shared) : key.
+fun split_ack_i2r(bitstring, dh_shared, dh_shared, dh_shared, dh_shared) : key.
+fun split_ack_r2i(bitstring, dh_shared, dh_shared, dh_shared, dh_shared) : key.
+
+(* --- One-Sided DH Ratchet & `kestrel-v1-dhcross` (`core/noise.rs:1048-1423`) --- *)
+fun kdf_dhrk(key, dh_shared) : key.
+fun kdf_dhck(key, dh_shared) : key.
+fun kdf_dhcross(key, key, key) : key.
+fun kdf_step_ck(key) : key.
+fun kdf_step_mk(key) : key.
+
+(* --- Type Converters for Transcript Mixing --- *)
+fun dh_pub_to_bs(dh_pub) : bitstring [typeConverter].
+(* === END KESTREL_MESH_PRELUDE === *)
+
+(* --- Private Passive-During-Healing Pubkey Channels (PV-04) --- *)
+free heal_norm_ab : channel [private].
+free heal_norm_ba : channel [private].
+free heal_cross_ab : channel [private].
+free heal_cross_ba : channel [private].
+free heal_cross_ab2 : channel [private].
+
+(* --- Secrets --- *)
+free secret_healed_normal : bitstring [private].
+free secret_healed_cross : bitstring [private].
+free secret_active_mitm : bitstring [private].
+
+(* --- Security & Reachability Events --- *)
+event SendHealedNormal(node_id, node_id, bitstring).
+event RecvHealedNormal(node_id, node_id, bitstring).
+event SendHealedCross(node_id, node_id, bitstring).
+event RecvHealedCross(node_id, node_id, bitstring).
+
+event SendPostHealAck(node_id, node_id, epoch, seq_num).
+event AcceptPostHealAck(node_id, node_id, epoch, seq_num).
+
+event ReachableNormalHeal(node_id, node_id).
+event ReachableCrossHeal(node_id, node_id).
+
+(* ========================================================================= *)
+(*  SAFETY QUERIES (4 expected `is true.`)                                   *)
+(* ========================================================================= *)
+
+(* MS-Q5a-sec: Normal one-sided DH ratchet restores confidentiality after full state leak *)
+query attacker(secret_healed_normal).
+
+(* MS-Q5a-auth: Normal one-sided DH ratchet restores DM authentication after full state leak *)
+query a : node_id, b : node_id, m : bitstring;
+    event(RecvHealedNormal(a, b, m)) ==> event(SendHealedNormal(b, a, m)).
+
+(* MS-Q5b-sec: `kestrel-v1-dhcross` crossing ratchet restores confidentiality after full state leak *)
+query attacker(secret_healed_cross).
+
+(* MS-Q5b-auth: `kestrel-v1-dhcross` crossing ratchet restores authentication after full state leak *)
+query b : node_id, a : node_id, m : bitstring;
+    event(RecvHealedCross(b, a, m)) ==> event(SendHealedCross(a, b, m)).
+
+(* ========================================================================= *)
+(*  DOCUMENTED FALSIFICATION QUERIES (2 expected `is false.`)                *)
+(* ========================================================================= *)
+
+(* MS-F1: Non-ratcheting `ack_key` (`noise.rs:591-592, 1556, 1590`) remains forgeable post-heal *)
+query a : node_id, b : node_id, ep : epoch, sq : seq_num;
+    event(AcceptPostHealAck(a, b, ep, sq)) ==> event(SendPostHealAck(b, a, ep, sq)).
+
+(* MS-F4 (PV-04): Active MITM injecting its own dh_pub after rk leak prevents PCS healing *)
+query attacker(secret_active_mitm).
+
+(* ========================================================================= *)
+(*  NON-VACUITY REACHABILITY GUARDS (2 expected `is false.`)                 *)
+(* ========================================================================= *)
+
+(* MS-S2: Honest normal one-sided DH ratchet + post-leak healed DM succeeds *)
+query a : node_id, b : node_id;
+    event(ReachableNormalHeal(a, b)).
+
+(* MS-S3: Honest `attempt == 1` `kestrel-v1-dhcross` crossing branch + healed DM succeeds *)
+query b : node_id, a : node_id;
+    event(ReachableCrossHeal(b, a)).
+
+(* ========================================================================= *)
+(*  SCENARIO 1: NORMAL ONE-SIDED RATCHET PCS + NON-RATCHETING `ack_key`      *)
+(* ========================================================================= *)
+
+let NormalRatchetScenario(idA : node_id, idB : node_id) =
+    let tagA = dst_tag_of(idA) in
+    let tagB = dst_tag_of(idB) in
+    (* Established DmSession state before full active-state leak (`noise.rs:805-822`) *)
+    new rk0 : key;
+    new prev_rk0 : key;
+    new ck_i2r0 : key;
+    new ck_r2i0 : key;
+    new ack_i2r : key;
+    new ack_r2i : key;
+    new dhA0 : scalar;
+    new prev_dhA0 : scalar;
+    new dhB0 : scalar;
+
+    (* Full active-state leak onto public channel c (PV-04) *)
+    out(c, (rk0, prev_rk0, ck_i2r0, ck_r2i0, ack_i2r, ack_r2i, dhA0, prev_dhA0, dhB0));
+
+    (
+        (* A: Step 1 one-sided DH ratchet -> B; then receive B's healed Step 2 DM & post-heal ACK *)
+        new dhA1 : scalar;
+        let pubA1 = pk(dhA1) in
+        let dh1 = dh(dhA1, pk(dhB0)) in
+        let rk1 = kdf_dhrk(rk0, dh1) in
+        let ck_a1 = kdf_dhck(rk0, dh1) in
+        let mk_a1 = kdf_step_mk(ck_a1) in
+        new m_step1 : bitstring;
+        let imm1 = (TAG_DM_DATA, HOP_3, FLAG_1, FLAG_0, FLAG_0, QOS_NORM,
+                    idA, tagB, EP1, SEQ1) in
+        let aad1 = (TAG_UNICAST_AAD, imm1, idB, DIR_I2R, DH_GEN_1, pubA1) in
+        let ct1 = aead_enc(m_step1, mk_a1, aad1) in
+        out(c, (imm1, pubA1, ct1));
+        (
+            out(heal_norm_ab, pubA1)
+          | (
+                (* Passive-during-healing delivery of B's fresh pubB1; ciphertext arrives on public c *)
+                in(heal_norm_ba, pubB1 : dh_pub);
+                let dh2 = dh(dhA1, pubB1) in
+                let rk2 = kdf_dhrk(rk1, dh2) in
+                let ck_b1 = kdf_dhck(rk1, dh2) in
+                let mk_b1 = kdf_step_mk(ck_b1) in
+                in(c, (imm2 : bitstring, ct2 : bitstring));
+                let (=TAG_DM_DATA, h2 : bitstring, wa2 : bitstring, ob2 : bitstring,
+                     ib2 : bitstring, q2 : bitstring, =idB, =tagA, ep2 : epoch, sq2 : seq_num) = imm2 in
+                let aad2 = (TAG_UNICAST_AAD, imm2, idA, DIR_R2I, DH_GEN_1, pubB1) in
+                let m2 = aead_dec(ct2, mk_b1, aad2) in
+                event RecvHealedNormal(idA, idB, m2);
+                event ReachableNormalHeal(idA, idB);
+                (* Post-heal ACK_RECEIPT still uses unratcheted ack_r2i (MS-F1) *)
+                in(c, (imm_ack : bitstring, ack_ct : bitstring));
+                let (=TAG_ACK_RECEIPT, ha : bitstring, waa : bitstring, oba : bitstring,
+                     iba : bitstring, qa : bitstring, =idB, =tagA, aep : epoch, asq : seq_num) = imm_ack in
+                let (acked_ep : epoch, acked_sq : seq_num, =STATUS_OK) =
+                    aead_dec(ack_ct, ack_r2i, (TAG_UNICAST_AAD, imm_ack, idA, DIR_R2I)) in
+                event AcceptPostHealAck(idA, idB, acked_ep, acked_sq);
+                0
+            )
+        )
+    ) | (
+        (* B: Receive A's pubA1 passively, advance rk1, then step with fresh dhB1 -> healed DM *)
+        in(heal_norm_ab, pubA1 : dh_pub);
+        let dh1 = dh(dhB0, pubA1) in
+        let rk1 = kdf_dhrk(rk0, dh1) in
+        new dhB1 : scalar;
+        let pubB1 = pk(dhB1) in
+        let dh2 = dh(dhB1, pubA1) in
+        let rk2 = kdf_dhrk(rk1, dh2) in
+        let ck_b1 = kdf_dhck(rk1, dh2) in
+        let mk_b1 = kdf_step_mk(ck_b1) in
+        let imm2 = (TAG_DM_DATA, HOP_3, FLAG_1, FLAG_0, FLAG_0, QOS_NORM,
+                    idB, tagA, EP1, SEQ2) in
+        let aad2 = (TAG_UNICAST_AAD, imm2, idA, DIR_R2I, DH_GEN_1, pubB1) in
+        let ct2 = aead_enc(secret_healed_normal, mk_b1, aad2) in
+        event SendHealedNormal(idB, idA, secret_healed_normal);
+        out(c, (imm2, pubB1, ct2));
+        out(heal_norm_ba, pubB1);
+        0
+    ).
+
+(* ========================================================================= *)
+(*  SCENARIO 2: SIMULTANEOUS `kestrel-v1-dhcross` CROSSING BRANCH (`MS-Q5b`) *)
+(* ========================================================================= *)
+
+let CrossingRatchetScenario(idA : node_id, idB : node_id) =
+    let tagB = dst_tag_of(idB) in
+    (* Established DmSession state before full active-state leak (PV-04) *)
+    new rk_c0 : key;
+    new prev_rk_c0 : key;
+    new ck_ci0 : key;
+    new ck_cr0 : key;
+    new ack_ci : key;
+    new ack_cr : key;
+    new dhAc0 : scalar;
+    new prev_dhAc0 : scalar;
+    new dhBc0 : scalar;
+
+    (* Full active-state leak onto public channel c *)
+    out(c, (rk_c0, prev_rk_c0, ck_ci0, ck_cr0, ack_ci, ack_cr, dhAc0, prev_dhAc0, dhBc0));
+
+    (
+        (* A (initiator): steps with fresh dhAc1 while keeping prev_root = rk_c0, prev_dh = dhAc0
+           open across ACKs (`noise.rs:1608-1609`), reconciles crossing via `kestrel-v1-dhcross`,
+           then takes post-cross DH step dhAc2 against B's fresh pubBc1 -> healed DM! *)
+        new dhAc1 : scalar;
+        let pubAc1 = pk(dhAc1) in
+        let rk_a_branch = kdf_dhrk(rk_c0, dh(dhAc1, pk(dhBc0))) in
+        out(c, pubAc1);
+        (
+            out(heal_cross_ab, pubAc1)
+          | (
+                in(heal_cross_ba, pubBc1 : dh_pub);
+                (* attempt == 1 crossing branch (`noise.rs:1331-1423`): uses prev_dh = dhAc0 *)
+                let cand_rk_b = kdf_dhrk(rk_c0, dh(dhAc0, pubBc1)) in
+                (* Initiator-first canonical ordering (`noise.rs:1410-1418`) *)
+                let rk_cross = kdf_dhcross(rk_c0, rk_a_branch, cand_rk_b) in
+
+                (* Next post-cross DH step using fresh dhAc2 and B's fresh pubBc1 *)
+                new dhAc2 : scalar;
+                let pubAc2 = pk(dhAc2) in
+                let dh_heal = dh(dhAc2, pubBc1) in
+                let rk_healed = kdf_dhrk(rk_cross, dh_heal) in
+                let ck_healed = kdf_dhck(rk_cross, dh_heal) in
+                let mk_healed = kdf_step_mk(ck_healed) in
+                let imm_x = (TAG_DM_DATA, HOP_3, FLAG_1, FLAG_0, FLAG_0, QOS_NORM,
+                             idA, tagB, EP2, SEQ1) in
+                let aad_x = (TAG_UNICAST_AAD, imm_x, idB, DIR_I2R, DH_GEN_2, pubAc2) in
+                let ct_x = aead_enc(secret_healed_cross, mk_healed, aad_x) in
+                event SendHealedCross(idA, idB, secret_healed_cross);
+                out(c, (imm_x, pubAc2, ct_x));
+                out(heal_cross_ab2, pubAc2);
+                0
+            )
+        )
+    ) | (
+        (* B (responder): simultaneously steps with fresh dhBc1 keeping prev_root = rk_c0,
+           prev_dh = dhBc0, reconciles crossing via `kestrel-v1-dhcross`, and receives A's healed DM *)
+        new dhBc1 : scalar;
+        let pubBc1 = pk(dhBc1) in
+        let rk_b_branch = kdf_dhrk(rk_c0, dh(dhBc1, pk(dhAc0))) in
+        out(c, pubBc1);
+        (
+            out(heal_cross_ba, pubBc1)
+          | (
+                in(heal_cross_ab, pubAc1 : dh_pub);
+                (* attempt == 1 crossing branch (`noise.rs:1331-1423`): uses prev_dh = dhBc0 *)
+                let cand_rk_a = kdf_dhrk(rk_c0, dh(dhBc0, pubAc1)) in
+                (* Responder canonical initiator-first ordering (`noise.rs:1413-1416`): (cand_rk_a, rk_b_branch) *)
+                let rk_cross = kdf_dhcross(rk_c0, cand_rk_a, rk_b_branch) in
+
+                in(heal_cross_ab2, pubAc2 : dh_pub);
+                let dh_heal = dh(dhBc1, pubAc2) in
+                let rk_healed = kdf_dhrk(rk_cross, dh_heal) in
+                let ck_healed = kdf_dhck(rk_cross, dh_heal) in
+                let mk_healed = kdf_step_mk(ck_healed) in
+                in(c, (imm_x : bitstring, ct_x : bitstring));
+                let (=TAG_DM_DATA, hx : bitstring, wax : bitstring, obx : bitstring,
+                     ibx : bitstring, qx : bitstring, =idA, =tagB, epx : epoch, sqx : seq_num) = imm_x in
+                let aad_x = (TAG_UNICAST_AAD, imm_x, idB, DIR_I2R, DH_GEN_2, pubAc2) in
+                let m_x = aead_dec(ct_x, mk_healed, aad_x) in
+                event RecvHealedCross(idB, idA, m_x);
+                event ReachableCrossHeal(idB, idA);
+                0
+            )
+        )
+    ).
+
+(* ========================================================================= *)
+(*  SCENARIO 3: ACTIVE-DURING-HEALING MITM LIMIT (`MS-F4`, `PV-04`)          *)
+(* ========================================================================= *)
+
+let ActiveMitmScenario(idA : node_id, idB : node_id) =
+    new rk_act0 : key;
+    new dhB_act0 : scalar;
+    out(c, (rk_act0, dhB_act0));
+
+    (* Active attacker injects attacker-chosen peer_pub on public channel c during healing *)
+    in(c, peer_pub_injected : dh_pub);
+    let rk_act1 = kdf_dhrk(rk_act0, dh(dhB_act0, peer_pub_injected)) in
+    new dhB_act1 : scalar;
+    let pubB_act1 = pk(dhB_act1) in
+    let dh_act2 = dh(dhB_act1, peer_pub_injected) in
+    let ck_act = kdf_dhck(rk_act1, dh_act2) in
+    let mk_act = kdf_step_mk(ck_act) in
+    let imm_act = (TAG_DM_DATA, HOP_3, FLAG_1, FLAG_0, FLAG_0, QOS_NORM,
+                   idB, dst_tag_of(idA), EP1, SEQ2) in
+    let aad_act = (TAG_UNICAST_AAD, imm_act, idA, DIR_R2I, DH_GEN_1, pubB_act1) in
+    out(c, (imm_act, pubB_act1, aead_enc(secret_active_mitm, mk_act, aad_act)));
+    0.
+
+(* ========================================================================= *)
+(*  MAIN PROCESS                                                             *)
+(* ========================================================================= *)
+
+process
+    new ikA : sign_priv; let idA = nodeid_of(spk(ikA)) in
+    new ikB : sign_priv; let idB = nodeid_of(spk(ikB)) in
+    out(c, (spk(ikA), spk(ikB)));
+    (
+        NormalRatchetScenario(idA, idB)
+      | CrossingRatchetScenario(idA, idB)
+      | ActiveMitmScenario(idA, idB)
+    )
