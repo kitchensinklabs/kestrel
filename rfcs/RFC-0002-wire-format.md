@@ -116,7 +116,7 @@ Receivers MUST reject frames before allocating crypto or dedup state if any of t
 | | `triage` | `2` | `[u8; 2]` compact coded triage fields (people count, injury, mobility; `[0, 0]` when unused). |
 | | `ext_len` | `1` | Length `L` (`0..=255`) of opaque append-only extension block immediately following `ext_len`. **v1 parsers MUST skip `ext[..L]` cleanly**; the extension bytes ARE covered by the Ed25519 signature. |
 | Extension (`L B`) | `ext` | `L` | Opaque versioned extension bytes (future fields append here). |
-| Optional (`16 B`) | `position` | `16` | Present iff `HAS_POSITION == 1`. Fixed layout: `lat_e7 (i32 LE)` \|\| `lon_e7 (i32 LE)` \|\| `alt_m (i16 LE)` \|\| `acc_m (u16 LE)` \|\| `fix_age_s (u16 LE)` \|\| `src (u8: 0=none, 1=GNSS, 2=manual)` \|\| `precision_flags (u8: fix quality/staleness flags only; never coarsens DISTRESS)`. Lat MUST lie in `-900_000_000..=900_000_000` and lon in `-1_800_000_000..=1_800_000_000`. |
+| Optional (`16 B`) | `position` | `16` | Present iff `HAS_POSITION == 1`. Fixed layout: `lat_e7 (i32 LE)` \|\| `lon_e7 (i32 LE)` \|\| `alt_m (i16 LE)` \|\| `acc_m (u16 LE)` \|\| `fix_age_s (u16 LE)` \|\| `src (u8: 0=none, 1=GNSS, 2=manual)` \|\| `precision_flags (u8: fix quality/staleness flags only; never coarsens DISTRESS)`. **Receiver rule:** a bad position field (`src == 0`, `src > 2`, or lat/lon outside `-900_000_000..=900_000_000` / `-1_800_000_000..=1_800_000_000`) costs the position (`position = None`, rendered as "no location", never `0,0`), **NEVER** the whole frame. |
 | Optional (`4 B`) | `gps_utc` | `4` | Present iff `HAS_GPS_TIME == 1`. `u32` LE UTC Unix timestamp. |
 | Optional (`4 B`) | `challenge_echo` | `4` | Present iff `HAS_CHALLENGE_ECHO == 1`. `u32` LE echoed responder liveness nonce (for `INTERROGATE`, carries the responder's challenge nonce). |
 | Variable | `text` | `0..N` | Bounded UTF-8 bytes (`core::str::from_utf8` MUST succeed). |
@@ -132,10 +132,10 @@ Receivers MUST reject frames before allocating crypto or dedup state if any of t
 | `0x02` | `URGENT` | `0` | `1` (Normal) | `<= 3` | `HAS_DH_KEY == 0`, `incident_id == 0` |
 | `0x03` | `INTERROGATE` | `0` | `1` (Normal) | `<= 3` | `HAS_CHALLENGE_ECHO == 1`, `HAS_DH_KEY == 0`, `incident_id != 0` |
 | `0x04` | `RESPONDER_ATTESTED` | `0` | `0` (Background) | `<= 3` | Reserved for future SAR-org attestation |
-| `0x81` | `DISTRESS` | `1` | `3` (Urgent) | `<= 7` (region max) | `incident_id != 0`; uses full `255 B` LoRa MTU; carries `open_x25519` inline whenever it fits |
-| `0x82` | `DISTRESS_KEY` | `1` | `3` (Urgent) | `<= 7` (region max) | `incident_id != 0`, `HAS_DH_KEY == 1`; opportunistic Frame 2 companion (`173 B` minimal) |
-| `0x83` | `DISTRESS_CANCEL` | `1` | `3` (Urgent) | `<= 7` (region max) | `incident_id != 0`; honest signed cancel bound to `incident_id` |
-| `0x84` | `DISTRESS_TEST` | `1` | `3` (Urgent) | `<= 7` (region max) | `incident_id != 0`; drill frame, same relay path, no loud alarm |
+| `0x81` | `DISTRESS` | `1` | `3` (Urgent) | Senders set `7`; receivers accept `<= 7` | `incident_id != 0`; uses full `255 B` LoRa MTU; carries `open_x25519` inline whenever it fits; oversized text truncates cleanly on a UTF-8 boundary so SOS never fails to build |
+| `0x82` | `DISTRESS_KEY` | `1` | `3` (Urgent) | Senders set `7`; receivers accept `<= 7` | `incident_id != 0`, `HAS_DH_KEY == 1`; opportunistic Frame 2 companion (`173 B` minimal) for real `DISTRESS` only |
+| `0x83` | `DISTRESS_CANCEL` | `1` | `3` (Urgent) | Senders set `7`; receivers accept `<= 7` | `incident_id != 0`; honest signed cancel bound to `incident_id` |
+| `0x84` | `DISTRESS_TEST` | `1` | `3` (Urgent) | Senders set `7`; receivers accept `<= 7` | `incident_id != 0`; drill frame, same relay path, no loud alarm, **never splits into a 2-frame `DISTRESS_KEY` pair** |
 | Other `0x05..=0x7F` | Unknown Non-Urgent | `0` | `0` or `1` | `<= 3` | Verified frames relayed within TEXT/OPEN budget; not rendered |
 | Other `0x85..=0xFF` | Unknown Urgent | `1` | `3` (Urgent) | `<= 7` | Verified frames relayed within DISTRESS budget; shown as "unknown distress-class message" |
 
