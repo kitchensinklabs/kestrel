@@ -1769,7 +1769,12 @@ fn pr2_m2_post_sos_dm_window_retry_timeout_and_established_protection() {
     assert!(engine.dm_window_mut().try_admit_handshake(spoofer, 10_000));
     assert!(!engine.dm_window_mut().try_admit_handshake(sar, 50_000));
 
-    // After uncompleted pending handshake TTL (120 s), SAR takes over cleanly (no permanent lockout!).
+    // Spoofer resending Msg1 at +119 s MUST NOT slide `pending_since_ms` forward!
+    assert!(engine
+        .dm_window_mut()
+        .try_admit_handshake(spoofer, 10_000 + POST_SOS_PENDING_HS_TTL_MS - 1_000));
+
+    // After uncompleted pending handshake TTL (120 s from FIRST admission), SAR takes over cleanly!
     let t_after_ttl = 10_000 + POST_SOS_PENDING_HS_TTL_MS;
     assert!(engine.dm_window_mut().try_admit_handshake(sar, t_after_ttl));
     assert_eq!(
