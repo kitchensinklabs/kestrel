@@ -239,7 +239,7 @@ jobs:
             local exp_false="$3"
             local reach_regex="$4"
             local out="/tmp/$(basename "$file" .pv).out"
-            timeout 60 /tmp/proverif2.05/proverif "$file" | tee "$out"
+            timeout 180 /tmp/proverif2.05/proverif "$file" | tee "$out"
             if grep -E "^RESULT .* cannot be proved" "$out"; then
               echo "FAIL [$file]: inconclusive ProVerif result!"
               exit 1

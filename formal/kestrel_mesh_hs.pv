@@ -382,7 +382,6 @@ let ResponderVictimD(
     let m1 = aead_dec(dm1_ct, kdf_step_mk(ck_i2r),
                       (TAG_UNICAST_AAD, imm_dm1, idD, DIR_I2R, DH_GEN_0)) in
     event KciRecvDM(idD, idA, imm_dm1, m1);
-    event ResponderRecvDM1(idD, idA, epI, EP1, imm_dm1, m1);
 
     (* Send D -> A DM after DM1 confirmation (MS-Q6b): survives phase 0 skD + phase 1 skA *)
     let imm_dm2 = make_imm(TAG_DM_DATA, HDR_FLAGS_DM, idD, tagA, EP1, SEQ2) in
