@@ -113,6 +113,12 @@ table peer_for_B(sign_pub, dh_pub, bool).
 
 const HS_PAYLOAD : bitstring.
 
+(* Sound ProVerif selection heuristics: avoid eager attacker(dh(...))/KDF expansion before
+ * ciphertext/event matching during replicated inj-event saturation (Blanchet manual §4.2.2). *)
+nounif a : scalar, b : dh_pub; attacker(dh(a, b)).
+nounif a : dh_shared, b : dh_shared; attacker(kdf_m1(a, b)).
+nounif a : dh_shared, b : dh_shared, d : dh_shared, e : dh_shared; attacker(kdf_ck_hs(a, b, d, e)).
+
 free secret_dm_i2r : bitstring [private].
 free secret_dm_r2i : bitstring [private].
 free secret_d_to_a : bitstring [private].
@@ -173,17 +179,20 @@ query r : node_id, s : node_id, imm : bitstring, m : bitstring,
 (*  INJECTIVE QUERIES (2 safety `is true.` + 1 documented `is false.`)       *)
 (* ========================================================================= *)
 
-query s : node_id, r : node_id, epI : epoch, epR : epoch,
-      imm1 : bitstring, imm2 : bitstring, imm : bitstring, m : bitstring;
-    (* MS-Q3a (expected `is true.`): Initiator-Side Handshake Injectivity (PV-02) *)
+(* MS-Q3a (expected `is true.`): Initiator-Side Handshake Injectivity (PV-02) *)
+query s : node_id, r : node_id, epI : epoch, epR : epoch, imm1 : bitstring, imm2 : bitstring;
     inj-event(InitiatorAcceptMsg2(s, r, epI, epR, imm1, imm2))
     ==> inj-event(ResponderSendMsg2(r, s, epI, epR, imm1, imm2))
-     || event(Compromise(s)) || event(Compromise(r));
-    (* MS-Q3b (expected `is true.`): Responder-Side Post-Confirmation Injectivity on DM #1 (PV-02) *)
+     || event(Compromise(s)) || event(Compromise(r)).
+
+(* MS-Q3b (expected `is true.`): Responder-Side Post-Confirmation Injectivity on DM #1 (PV-02) *)
+query r : node_id, s : node_id, epI : epoch, epR : epoch, imm : bitstring, m : bitstring;
     inj-event(ResponderRecvDM1(r, s, epI, epR, imm, m))
     ==> inj-event(InitiatorSendDM1(s, r, epI, epR, imm, m))
-     || event(Compromise(s)) || event(Compromise(r));
-    (* MS-Q3c (PV-02/03, expected `is false.`): Msg1 carries no responder nonce -> non-injective *)
+     || event(Compromise(s)) || event(Compromise(r)).
+
+(* MS-Q3c (PV-02/03, expected `is false.`): Msg1 carries no responder nonce -> non-injective *)
+query r : node_id, s : node_id, epI : epoch, imm1 : bitstring;
     inj-event(ResponderAcceptMsg1(r, s, epI, imm1))
     ==> inj-event(InitHandshake(s, r, epI, imm1))
      || event(Compromise(s)) || event(Compromise(r)).
