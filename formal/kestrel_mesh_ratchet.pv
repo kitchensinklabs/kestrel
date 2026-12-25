@@ -85,11 +85,11 @@ const DH_GEN_2 : bitstring.
 
 (* --- Noise_IK_25519_ChaChaPoly_BLAKE2s Schedule (`core/noise.rs:248-600`) --- *)
 (* Exact Kestrel split() schedule: `ck_hs` mixes DH outputs (`es, ss, ee, se`),
- * and `split()` expands `(ck_hs, h_final)` into `root_key`, `ck_i2r/r2i`, `ack_i2r/r2i`
- * (`core/noise.rs:574-580`). *)
+ * `split_m2_key` derives the Msg2 AEAD key from `ck_hs`, and `split_*` expand
+ * `(ck_hs, h_final)` into `root_key`, `ck_i2r/r2i`, `ack_i2r/r2i` (`core/noise.rs:550-580`). *)
 fun kdf_m1(dh_shared, dh_shared) : key.
-fun kdf_m2(dh_shared, dh_shared, dh_shared, dh_shared) : key.
 fun kdf_ck_hs(dh_shared, dh_shared, dh_shared, dh_shared) : key.
+fun split_m2_key(key) : key.
 
 fun split_rk(key, bitstring) : key.
 fun split_ck_i2r(key, bitstring) : key.
