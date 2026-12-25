@@ -345,8 +345,23 @@ class OpenIdentity:
         if not is_valid_open_kind(kind):
             raise CryptoError("InvalidMetadata")
         urgent = is_distress_kind(kind)
+        if kind in (
+            OPEN_KIND_DISTRESS,
+            OPEN_KIND_DISTRESS_KEY,
+            OPEN_KIND_DISTRESS_CANCEL,
+            OPEN_KIND_DISTRESS_TEST,
+        ):
+            hop_start = LORA_MAX_HOPS
         if (not urgent and hop_start > OPEN_NON_URGENT_MAX_HOPS) or hop_start > LORA_MAX_HOPS:
             raise CryptoError("InvalidMetadata")
+        if position is not None:
+            if position.src == POS_SRC_NONE:
+                position = None
+            elif urgent:
+                try:
+                    position.validate()
+                except CryptoError:
+                    position = None
         if len(incident_id) != 8 or len(triage) != 2 or len(ext) > 255:
             raise CryptoError("InvalidMetadata")
         if batt_pct > 100 and batt_pct != 0xFF:
