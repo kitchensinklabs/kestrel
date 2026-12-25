@@ -1,0 +1,2075 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! RFC-0001 SG-9, RFC-0003 §6, and RFC-0004 §1.3 / §3.2 / §4.0a Open / SOS node engine.
+//!
+//! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap allocation, zero panics/indexing.
+//! Designed to live **beside** `KestrelNode` (keeping `KestrelNode<16, 8, 2>` below its 38 KiB
+//! compile-time static RAM tripwire) while enforcing complete SG-9 isolation from `KeyStore`,
+//! `NeighborTable`, `NextHopTable`, and `AuthReplayTable`.
+
+use kestrel_core::crypto::{blake2s_256_parts, CryptoError};
+use kestrel_core::open::{
+    is_distress_kind, min_pow_bits_for_kind, parse_open_pre_verify, verify_open_signature,
+    DistressBuildOutcome, OpenFrameParams, OpenIdentity, OpenPosition,
+    OPEN_FLAG_HAS_CHALLENGE_ECHO, OPEN_KIND_DISTRESS, OPEN_KIND_DISTRESS_CANCEL,
+    OPEN_KIND_DISTRESS_KEY, OPEN_KIND_DISTRESS_TEST, OPEN_KIND_INTERROGATE, OPEN_KIND_URGENT,
+    OPEN_TEXT_POW_MIN_BITS,
+};
+use kestrel_core::routing::{NodeRole, RegionId};
+use kestrel_core::wire::{
+    node_handle, FrameHeader, HEADER_LEN, LORA_MAX_FRAME_LEN, MUTABLE_PREFIX_LEN,
+};
+use kestrel_hal::{SecureStorage, StorageError};
+use subtle::ConstantTimeEq;
+
+/// KENC storage key for Open/SOS persisted identity generation, epoch, and active incident state.
+/// Strictly separate from `region.bin` (`RFC-0004 §4.0a`).
+pub const OPEN_SOS_STORAGE_KEY: &str = "open_sos.bin";
+const OPEN_SOS_MAGIC: [u8; 4] = *b"KOS1";
+const OPEN_SOS_RECORD_LEN: usize = 36;
+
+/// Activation burst schedule in seconds (`Draft 5 §8`: 0, 30, 60, 120, 180 s), then steady 300 s.
+pub const DISTRESS_ACTIVATION_OFFSETS_S: [u32; 5] = [0, 30, 60, 120, 180];
+/// Steady-state maximum interval between `DISTRESS` beacons (`5 min = 300 s`, never stretches).
+pub const DISTRESS_STEADY_INTERVAL_MS: u64 = 300_000;
+/// `DISTRESS_CANCEL` repeat count and spacing (`3 × 60 s`).
+pub const DISTRESS_CANCEL_REPEATS: u8 = 3;
+/// Spacing between repeated `DISTRESS_CANCEL` frames (`60 s`).
+pub const DISTRESS_CANCEL_SPACING_MS: u64 = 60_000;
+/// Identity rotation lock window after a `DISTRESS` incident (`72 h = 259,200 s`).
+pub const OPEN_ROTATION_LOCK_SECS: u32 = 72 * 3600;
+/// Post-SOS `Noise_IK` DM window anchored to the last `DISTRESS` TX (`30 min = 1,800,000 ms`).
+pub const POST_SOS_DM_WINDOW_MS: u64 = 1_800_000;
+
+/// Originator interrogation answer caps (`Draft 5 §8`, Line 8).
+pub const INTERROGATE_MIN_GLOBAL_GAP_MS: u64 = 60_000;
+/// Per-requester minimum spacing between interrogation answers (`5 min`).
+pub const INTERROGATE_MIN_PER_PEER_GAP_MS: u64 = 300_000;
+/// Maximum interrogation answers per rolling hour.
+pub const INTERROGATE_MAX_PER_HOUR: usize = 6;
+/// Window within which an imminent scheduled beacon absorbs the challenge echo instead of
+/// emitting a separate answer frame (`30 s`, reconciling Draft 5 lines 294 & 531).
+pub const INTERROGATE_FOLD_WINDOW_MS: u64 = 30_000;
+
+/// Relay verify-rate limits (`Draft 5 §6`: 2/s DISTRESS, 2/s non-urgent, 4/s global).
+pub const OPEN_VERIFY_WINDOW_MS: u64 = 1_000;
+/// Reserved per-second Ed25519 verifications for DISTRESS family.
+pub const OPEN_DISTRESS_VERIFIES_PER_SEC: u8 = 2;
+/// Per-second Ed25519 verifications for TEXT/URGENT/INTERROGATE.
+pub const OPEN_TEXT_VERIFIES_PER_SEC: u8 = 2;
+/// Global per-second Ed25519 verification ceiling across all OPEN classes.
+pub const OPEN_GLOBAL_VERIFIES_PER_SEC: u8 = 4;
+
+/// Per-origin DISTRESS relay token bucket (`burst = 6, refill = 1 / 60 s`, Draft 5 lines 108, 212).
+pub const DISTRESS_ORIGIN_BUCKET_BURST: u8 = 6;
+/// Refill interval per DISTRESS relay token (`60 s`).
+pub const DISTRESS_ORIGIN_BUCKET_REFILL_MS: u64 = 60_000;
+/// Per-origin non-urgent relay token bucket (`burst = 2, refill = 1 / 120 s`).
+pub const NON_URGENT_ORIGIN_BUCKET_BURST: u8 = 2;
+/// Refill interval per non-urgent relay token (`120 s`).
+pub const NON_URGENT_ORIGIN_BUCKET_REFILL_MS: u64 = 120_000;
+
+/// Unchanged keep-alive thinning floor per incident (`270 s` = 5 min minus 10% jitter margin).
+pub const DISTRESS_KEEPALIVE_THIN_MS: u64 = 270_000;
+/// First-frames window for new incidents (`180 s` claimed age, Draft 5 §7).
+pub const DISTRESS_FIRST_FRAMES_WINDOW_S: u32 = 180;
+
+/// Regional airtime budget share reserved for `DISTRESS` relays (`10%`, `RFC-0004 §3.2`).
+pub const DISTRESS_RELAY_BUDGET_SHARE_PCT: u64 = 10;
+/// Originator local airtime budget share ceiling for `INTERROGATE` answers (`20%`, `RFC-0004 §3.2`).
+pub const INTERROGATE_ANSWER_BUDGET_SHARE_PCT: u64 = 20;
+
+/// Returns `true` iff a verified Open frame of `kind` should trigger an audible/loud SOS alarm.
+///
+/// Only genuine `OPEN_KIND_DISTRESS` (`0x81`) fires an alarm: standalone `OPEN_KIND_DISTRESS_KEY`
+/// (`0x82`) companions (which may belong to a split `DISTRESS_TEST` drill if Frame 2 arrives
+/// first), `OPEN_KIND_DISTRESS_TEST` (`0x84`) drills, and `OPEN_KIND_DISTRESS_CANCEL` (`0x83`)
+/// MUST NEVER fire a loud alarm.
+#[must_use]
+pub const fn triggers_distress_alarm(kind: u8) -> bool {
+    kind == OPEN_KIND_DISTRESS
+}
+
+/// Returns `true` iff `distress_relay_used_ms + next_airtime_ms` stays within the `10%`
+/// reserved `DISTRESS` relay share of `regional_budget_ms` (`RFC-0004 §3.2`).
+#[must_use]
+pub const fn distress_relay_budget_allows(
+    distress_relay_used_ms: u64,
+    next_airtime_ms: u64,
+    regional_budget_ms: u64,
+) -> bool {
+    let cap = regional_budget_ms / (100 / DISTRESS_RELAY_BUDGET_SHARE_PCT);
+    distress_relay_used_ms.saturating_add(next_airtime_ms) <= cap
+}
+
+/// Returns `true` iff `interrogate_used_ms + next_airtime_ms` stays within the `20%`
+/// originator interrogation answer share of `local_budget_ms` (`RFC-0004 §3.2`).
+#[must_use]
+pub const fn interrogate_answer_budget_allows(
+    interrogate_used_ms: u64,
+    next_airtime_ms: u64,
+    local_budget_ms: u64,
+) -> bool {
+    let cap = regional_budget_ms_share(local_budget_ms, INTERROGATE_ANSWER_BUDGET_SHARE_PCT);
+    interrogate_used_ms.saturating_add(next_airtime_ms) <= cap
+}
+
+const fn regional_budget_ms_share(budget_ms: u64, pct: u64) -> u64 {
+    budget_ms.saturating_mul(pct) / 100
+}
+
+const OPEN_SEEN_RING_CAP: usize = 64;
+const OPEN_DEDUP_CAP: usize = 32;
+const OPEN_ORIGIN_CAP: usize = 16;
+const OPEN_INCIDENT_TRACK_CAP: usize = 12;
+const OPEN_RELAY_QUEUE_CAP: usize = 8;
+const INTERROGATE_PEER_CAP: usize = 8;
+
+/// Provenance of an incident-scoped assumed region (`RFC-0004 §4.0a`).
+/// Stored strictly inside `open_sos.bin`, NEVER in `region.bin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AssumedRegionSource {
+    /// No assumed region active.
+    None = 0,
+    /// Authenticated paired companion phone (Step 1a).
+    Companion = 1,
+    /// Strict-majority quorum of KSLA v2-verified piconet peers (Step 1b).
+    PiconetQuorum = 2,
+    /// Fresh local 3D GNSS fix (Step 2 / Late Evidence).
+    Gnss = 3,
+    /// Per-SKU immutable market default exception (Step 4).
+    SkuDefault = 4,
+}
+
+impl AssumedRegionSource {
+    const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::None),
+            1 => Some(Self::Companion),
+            2 => Some(Self::PiconetQuorum),
+            3 => Some(Self::Gnss),
+            4 => Some(Self::SkuDefault),
+            _ => None,
+        }
+    }
+}
+
+const fn encode_region_opt(reg: Option<RegionId>) -> u8 {
+    match reg {
+        None => 0,
+        Some(RegionId::BenchUnlicensed) => 1,
+        Some(RegionId::Us915Wide500k) => 2,
+        Some(RegionId::Eu868SubG3) => 3,
+        Some(RegionId::Eu868SubG1) => 4,
+        Some(RegionId::Au915Wide500k) => 5,
+    }
+}
+
+const fn decode_region_opt(code: u8) -> Result<Option<RegionId>, StorageError> {
+    match code {
+        0 => Ok(None),
+        1 => Ok(Some(RegionId::BenchUnlicensed)),
+        2 => Ok(Some(RegionId::Us915Wide500k)),
+        3 => Ok(Some(RegionId::Eu868SubG3)),
+        4 => Ok(Some(RegionId::Eu868SubG1)),
+        5 => Ok(Some(RegionId::Au915Wide500k)),
+        _ => Err(StorageError::Corrupt),
+    }
+}
+
+/// Persisted Open/SOS state stored in `open_sos.bin` (36 bytes, KENC-protected).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersistedOpenState {
+    /// Active open identity generation counter.
+    pub open_id_gen: u32,
+    /// Background key-ground PoW mint cursor (resumes cleanly across brownouts).
+    pub mint_cursor_gen: u32,
+    /// Persisted monotonic open boot epoch (`>= 1`).
+    pub open_epoch: u16,
+    /// Whether an active `DISTRESS` incident must resume automatically on boot.
+    pub incident_active: bool,
+    /// Whether the active incident is a `DISTRESS_TEST` drill.
+    pub incident_is_test: bool,
+    /// Active 64-bit random `incident_id` (`[0; 8]` when inactive).
+    pub incident_id: [u8; 8],
+    /// Accumulated elapsed seconds since incident activation (persisted across reboots).
+    pub secs_since_activation: u32,
+    /// Incident-scoped assumed region (NEVER written to `region.bin`).
+    pub assumed_region: Option<RegionId>,
+    /// Evidence source for `assumed_region`.
+    pub assumed_source: AssumedRegionSource,
+    /// Monotonic post-incident rotation lock remaining seconds (72 h unless resolved).
+    pub rotation_lock_remaining_s: u32,
+}
+
+impl Default for PersistedOpenState {
+    fn default() -> Self {
+        Self {
+            open_id_gen: 0,
+            mint_cursor_gen: 0,
+            open_epoch: 1,
+            incident_active: false,
+            incident_is_test: false,
+            incident_id: [0u8; 8],
+            secs_since_activation: 0,
+            assumed_region: None,
+            assumed_source: AssumedRegionSource::None,
+            rotation_lock_remaining_s: 0,
+        }
+    }
+}
+
+impl PersistedOpenState {
+    /// Serialize into exact 36-byte fixed record (`KOS1`).
+    #[must_use]
+    pub fn encode(&self) -> [u8; OPEN_SOS_RECORD_LEN] {
+        let mut out = [0u8; OPEN_SOS_RECORD_LEN];
+        let flags = (u8::from(self.incident_active)) | (u8::from(self.incident_is_test) << 1);
+        let gen_b = self.open_id_gen.to_le_bytes();
+        let cur_b = self.mint_cursor_gen.to_le_bytes();
+        let ep_b = self.open_epoch.to_le_bytes();
+        let secs_b = self.secs_since_activation.to_le_bytes();
+        let lock_b = self.rotation_lock_remaining_s.to_le_bytes();
+        let reg_code = encode_region_opt(self.assumed_region);
+        let src_code = self.assumed_source as u8;
+
+        if let Some(s) = out.get_mut(0..4) {
+            s.copy_from_slice(&OPEN_SOS_MAGIC);
+        }
+        if let Some(b) = out.get_mut(4) {
+            *b = flags;
+        }
+        if let Some(b) = out.get_mut(5) {
+            *b = reg_code;
+        }
+        if let Some(b) = out.get_mut(6) {
+            *b = src_code;
+        }
+        if let Some(b) = out.get_mut(7) {
+            *b = 0; // reserved
+        }
+        if let Some(s) = out.get_mut(8..12) {
+            s.copy_from_slice(&gen_b);
+        }
+        if let Some(s) = out.get_mut(12..16) {
+            s.copy_from_slice(&cur_b);
+        }
+        if let Some(s) = out.get_mut(16..18) {
+            s.copy_from_slice(&ep_b);
+        }
+        if let Some(s) = out.get_mut(18..26) {
+            s.copy_from_slice(&self.incident_id);
+        }
+        if let Some(s) = out.get_mut(26..30) {
+            s.copy_from_slice(&secs_b);
+        }
+        if let Some(s) = out.get_mut(30..34) {
+            s.copy_from_slice(&lock_b);
+        }
+        out
+    }
+
+    /// Decode and validate a 36-byte `KOS1` record.
+    pub fn decode(raw: &[u8]) -> Result<Self, StorageError> {
+        if raw.len() != OPEN_SOS_RECORD_LEN {
+            return Err(StorageError::Corrupt);
+        }
+        if raw.get(0..4) != Some(&OPEN_SOS_MAGIC[..]) {
+            return Err(StorageError::Corrupt);
+        }
+        let flags = *raw.get(4).ok_or(StorageError::Corrupt)?;
+        if (flags & !0x03) != 0 {
+            return Err(StorageError::Corrupt);
+        }
+        let assumed_region = decode_region_opt(*raw.get(5).ok_or(StorageError::Corrupt)?)?;
+        let assumed_source =
+            AssumedRegionSource::from_u8(*raw.get(6).ok_or(StorageError::Corrupt)?)
+                .ok_or(StorageError::Corrupt)?;
+        if *raw.get(7).ok_or(StorageError::Corrupt)? != 0 {
+            return Err(StorageError::Corrupt);
+        }
+        let gen_b: [u8; 4] = raw
+            .get(8..12)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(StorageError::Corrupt)?;
+        let cur_b: [u8; 4] = raw
+            .get(12..16)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(StorageError::Corrupt)?;
+        let ep_b: [u8; 2] = raw
+            .get(16..18)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(StorageError::Corrupt)?;
+        let mut incident_id = [0u8; 8];
+        incident_id.copy_from_slice(raw.get(18..26).ok_or(StorageError::Corrupt)?);
+        let secs_b: [u8; 4] = raw
+            .get(26..30)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(StorageError::Corrupt)?;
+        let lock_b: [u8; 4] = raw
+            .get(30..34)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(StorageError::Corrupt)?;
+        let open_epoch = u16::from_le_bytes(ep_b);
+        if open_epoch == 0 {
+            return Err(StorageError::Corrupt);
+        }
+        let incident_active = (flags & 0x01) != 0;
+        if incident_active && incident_id == [0u8; 8] {
+            return Err(StorageError::Corrupt);
+        }
+        Ok(Self {
+            open_id_gen: u32::from_le_bytes(gen_b),
+            mint_cursor_gen: u32::from_le_bytes(cur_b),
+            open_epoch,
+            incident_active,
+            incident_is_test: (flags & 0x02) != 0,
+            incident_id,
+            secs_since_activation: u32::from_le_bytes(secs_b),
+            assumed_region,
+            assumed_source,
+            rotation_lock_remaining_s: u32::from_le_bytes(lock_b),
+        })
+    }
+}
+
+/// Reason an inbound `OPEN` (`0x6`) frame was dropped before delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenDropReason {
+    /// Failed pre-verify gate, framing, UTF-8, `src_id` binding, or low-order X25519 check.
+    InvalidFrame,
+    /// Failed class key-ground PoW floor (`TEXT`/`URGENT`/`INTERROGATE`).
+    InsufficientPow,
+    /// Exact frame already seen in `open_seen_ring` at equal or better `hop_limit`.
+    RingDuplicate,
+    /// Already committed in `distress_dedup` or `text_dedup`.
+    ReplayDuplicate,
+    /// Dropped by per-class or global Ed25519 verify rate limiter before `verify_strict`.
+    VerifyRateLimited,
+    /// Failed `Ed25519::verify_strict` (zero state mutated).
+    InvalidSignature,
+}
+
+/// Relay priority tier (`0` = highest, `6` = shed first under load, `RFC-0004 §3.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum OpenRelayTier {
+    /// `DISTRESS_CANCEL` — always carried, never bucket-dropped.
+    DistressCancel = 0,
+    /// First frames of a newly observed incident (`<= 180 s` claimed age or first 2 frames).
+    DistressNewIncident = 1,
+    /// Changed position (new/better fix) or first `DISTRESS_KEY` for this incident.
+    DistressChangedFixOrFirstKey = 2,
+    /// Changed challenge echo (interrogation answer).
+    DistressChallengeEcho = 3,
+    /// Unchanged keep-alive (or repeat `DISTRESS_KEY`), thinned to `1 / 270 s`, newest-first RR.
+    DistressKeepAlive = 4,
+    /// `URGENT` and `INTERROGATE` (relayed from non-urgent share ahead of `TEXT`).
+    UrgentOrInterrogate = 5,
+    /// `TEXT` and unknown non-urgent (shed first).
+    Text = 6,
+}
+
+/// Action requested for an inbound verified `INTERROGATE` matching our active incident.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterrogateAction {
+    /// Not an interrogation for our active incident (or rate-limited).
+    None,
+    /// A scheduled `DISTRESS` beacon is due within `30 s` — echo folded into that beacon.
+    FoldedIntoScheduledBeacon {
+        /// Responder nonce stored for the imminent beacon.
+        nonce: u32,
+    },
+    /// Emit an immediate `DISTRESS`-tier broadcast answer carrying cached position + `nonce`.
+    EmitImmediateAnswer {
+        /// Responder nonce to echo in `challenge_echo`.
+        nonce: u32,
+    },
+}
+
+/// Outcome of processing one inbound `OPEN` (`frame_type = 0x6`) frame through `OpenSosEngine`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenRxOutcome {
+    /// Rejected before delivery (for `InvalidSignature`, zero dedup/ring/quota state was mutated).
+    Dropped(OpenDropReason),
+    /// Cryptographically verified (`Ed25519::verify_strict`) and delivered locally.
+    Verified {
+        /// Verified frame kind byte.
+        kind: u8,
+        /// Verified sender 64-bit open `src_id`.
+        src_id: [u8; 8],
+        /// Verified 32-byte sender Ed25519 public key.
+        open_pub: [u8; 32],
+        /// 64-bit incident ID (`[0; 8]` for `TEXT`/`URGENT`).
+        incident_id: [u8; 8],
+        /// Computed key-ground PoW bits of `open_pub`.
+        pow_bits: u8,
+        /// Whether the verified frame was admitted into the Open relay queue.
+        relay_queued: bool,
+        /// Relay tier if admitted.
+        relay_tier: Option<OpenRelayTier>,
+        /// Interrogation action if this verified `INTERROGATE` matched our active incident.
+        interrogate_action: InterrogateAction,
+    },
+}
+
+/// Pending verified `OPEN` frame queued for relay transmission.
+#[derive(Clone, Copy)]
+pub struct QueuedOpenRelay {
+    pub_hash: [u8; 16],
+    rr_seq: u32,
+    enqueued_order: u32,
+    tier: OpenRelayTier,
+    pow_bits: u8,
+    frame_len: u8,
+    used: bool,
+    frame: [u8; LORA_MAX_FRAME_LEN],
+}
+
+impl QueuedOpenRelay {
+    const fn empty() -> Self {
+        Self {
+            pub_hash: [0u8; 16],
+            rr_seq: 0,
+            enqueued_order: 0,
+            tier: OpenRelayTier::Text,
+            pow_bits: 0,
+            frame_len: 0,
+            used: false,
+            frame: [0u8; LORA_MAX_FRAME_LEN],
+        }
+    }
+
+    /// Priority tier of this queued relay.
+    #[must_use]
+    pub const fn tier(&self) -> OpenRelayTier {
+        self.tier
+    }
+
+    /// Wire bytes ready for transmission (hop_limit already decremented, relay_id stamped).
+    #[must_use]
+    pub fn frame_bytes(&self) -> &[u8] {
+        self.frame.get(..usize::from(self.frame_len)).unwrap_or(&[])
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SeenRingEntry {
+    digest: [u8; 12],
+    last_order: u32,
+    best_hop_limit: u8,
+    used: bool,
+}
+
+impl SeenRingEntry {
+    const fn empty() -> Self {
+        Self {
+            digest: [0u8; 12],
+            last_order: 0,
+            best_hop_limit: 0,
+            used: false,
+        }
+    }
+}
+
+/// Compact 20-byte cryptographic dedup entry binding full `(open_pub, epoch, seq)` via
+/// 128-bit domain-separated BLAKE2s-256 digest (`last_order == 0` means unused).
+#[derive(Clone, Copy)]
+struct OpenDedupEntry {
+    key_digest: [u8; 16],
+    last_order: u32,
+}
+
+impl OpenDedupEntry {
+    const fn empty() -> Self {
+        Self {
+            key_digest: [0u8; 16],
+            last_order: 0,
+        }
+    }
+
+    const fn is_used(&self) -> bool {
+        self.last_order != 0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OriginBucket {
+    pub_hash: [u8; 16],
+    distress_last_ms: u64,
+    non_urgent_last_ms: u64,
+    last_order: u32,
+    rr_count: u32,
+    distress_tokens: u8,
+    non_urgent_tokens: u8,
+    used: bool,
+}
+
+impl OriginBucket {
+    const fn empty() -> Self {
+        Self {
+            pub_hash: [0u8; 16],
+            distress_last_ms: 0,
+            non_urgent_last_ms: 0,
+            last_order: 0,
+            rr_count: 0,
+            distress_tokens: DISTRESS_ORIGIN_BUCKET_BURST,
+            non_urgent_tokens: NON_URGENT_ORIGIN_BUCKET_BURST,
+            used: false,
+        }
+    }
+}
+
+const INCIDENT_FLAG_USED: u8 = 0x01;
+const INCIDENT_FLAG_KEY_SEEN: u8 = 0x02;
+const INCIDENT_FLAG_HAS_POS: u8 = 0x04;
+const INCIDENT_FLAG_HAS_ECHO: u8 = 0x08;
+
+#[derive(Clone, Copy)]
+struct IncidentTrack {
+    pub_hash: [u8; 16],
+    incident_id: [u8; 8],
+    last_ka_relay_ms: u64,
+    last_order: u32,
+    last_pos_lat: i32,
+    last_pos_lon: i32,
+    last_echo: u32,
+    frames_relayed: u16,
+    last_pos_acc: u16,
+    flags: u8,
+}
+
+impl IncidentTrack {
+    const fn empty() -> Self {
+        Self {
+            pub_hash: [0u8; 16],
+            incident_id: [0u8; 8],
+            last_ka_relay_ms: 0,
+            last_order: 0,
+            last_pos_lat: 0,
+            last_pos_lon: 0,
+            last_echo: 0,
+            frames_relayed: 0,
+            last_pos_acc: 0,
+            flags: 0,
+        }
+    }
+
+    const fn is_used(&self) -> bool {
+        (self.flags & INCIDENT_FLAG_USED) != 0
+    }
+
+    const fn key_frame_seen(&self) -> bool {
+        (self.flags & INCIDENT_FLAG_KEY_SEEN) != 0
+    }
+
+    const fn last_pos(&self) -> Option<(i32, i32, u16)> {
+        if (self.flags & INCIDENT_FLAG_HAS_POS) != 0 {
+            Some((self.last_pos_lat, self.last_pos_lon, self.last_pos_acc))
+        } else {
+            None
+        }
+    }
+
+    const fn last_echo(&self) -> Option<u32> {
+        if (self.flags & INCIDENT_FLAG_HAS_ECHO) != 0 {
+            Some(self.last_echo)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct InterrogatePeerMark {
+    pub_hash: [u8; 16],
+    last_answer_ms: u64,
+}
+
+impl InterrogatePeerMark {
+    const fn empty() -> Self {
+        Self {
+            pub_hash: [0u8; 16],
+            last_answer_ms: u64::MAX,
+        }
+    }
+
+    const fn is_used(&self) -> bool {
+        self.last_answer_ms != u64::MAX
+    }
+}
+
+/// Post-SOS `Noise_IK` escalation window state (`Draft 5 §10`, fixes Departure A11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PostSosDmWindow {
+    open: bool,
+    anchor_last_distress_ms: u64,
+    admitted_responder: Option<[u8; 8]>,
+    dm_established: bool,
+}
+
+impl PostSosDmWindow {
+    const fn closed() -> Self {
+        Self {
+            open: false,
+            anchor_last_distress_ms: 0,
+            admitted_responder: None,
+            dm_established: false,
+        }
+    }
+
+    /// Anchor or extend the post-SOS DM window on a `DISTRESS` transmission.
+    pub fn on_distress_tx(&mut self, now_ms: u64) {
+        if !self.dm_established {
+            self.open = true;
+            self.anchor_last_distress_ms = now_ms;
+        }
+    }
+
+    /// Returns `true` iff the window is currently open at `now_ms`.
+    #[must_use]
+    pub const fn is_open(&self, now_ms: u64) -> bool {
+        self.open
+            && !self.dm_established
+            && now_ms.saturating_sub(self.anchor_last_distress_ms) <= POST_SOS_DM_WINDOW_MS
+    }
+
+    /// Attempt to admit a responder `Noise_IK` Msg1 addressed to `open_x25519`.
+    /// Admits the first responder only; rejects additional initiators and rejects after
+    /// expiry or once a DM is established (fixing Departure A11).
+    pub fn try_admit_handshake(&mut self, responder_id: [u8; 8], now_ms: u64) -> bool {
+        if !self.is_open(now_ms) {
+            self.open = false;
+            return false;
+        }
+        if self.admitted_responder.is_some() {
+            return false;
+        }
+        self.admitted_responder = Some(responder_id);
+        true
+    }
+
+    /// Mark the post-SOS DM established — immediately closes the window to any further Msg1.
+    pub fn on_dm_established(&mut self, responder_id: [u8; 8]) -> bool {
+        if self.admitted_responder == Some(responder_id) {
+            self.dm_established = true;
+            self.open = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Protected responder `NodeId` whose `Observed` keystore entry must be shielded from LRU
+    /// eviction while the post-SOS window is open.
+    #[must_use]
+    pub const fn protected_responder_id(&self, now_ms: u64) -> Option<[u8; 8]> {
+        if self.is_open(now_ms) {
+            self.admitted_responder
+        } else {
+            None
+        }
+    }
+
+    /// Reset when a brand-new incident activates.
+    pub fn reset_for_new_incident(&mut self, now_ms: u64) {
+        self.open = true;
+        self.anchor_last_distress_ms = now_ms;
+        self.admitted_responder = None;
+        self.dm_established = false;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FirstDistressVerify {
+    None,
+    Attempted([u8; 16]),
+    Verified([u8; 16]),
+}
+
+/// Standalone zero-heap Open/SOS node engine (`RFC-0001 SG-9`).
+pub struct OpenSosEngine {
+    persisted: PersistedOpenState,
+    open_seq: u32,
+    non_urgent_pow_floor: u8,
+    // Active incident runtime scheduling
+    boot_base_ms: u64,
+    activation_burst_idx: usize,
+    next_beacon_due_ms: Option<u64>,
+    pending_first_fix_beacon: bool,
+    pending_challenge_echo: Option<u32>,
+    battery_critical: bool,
+    cancel_repeats_remaining: u8,
+    next_cancel_due_ms: Option<u64>,
+    last_cancel_incident_id: [u8; 8],
+    last_cancel_secs: u32,
+    // Originator interrogation rate caps
+    last_interrogate_answer_ms: Option<u64>,
+    interrogate_hour_ts: [u64; INTERROGATE_MAX_PER_HOUR],
+    interrogate_hour_count: usize,
+    interrogate_peers: [InterrogatePeerMark; INTERROGATE_PEER_CAP],
+    // Post-SOS DM escalation window
+    dm_window: PostSosDmWindow,
+    // Verify-rate limiter window (per-origin round-robin inside 2/s DISTRESS reserve)
+    verify_window_start_ms: u64,
+    verify_distress_count: u8,
+    verify_text_count: u8,
+    verify_first_distress: FirstDistressVerify,
+    // Monotonic LRU / enqueue ordering counter (starts at 1; 0 reserved for unused dedup slots)
+    order_clock: u32,
+    // Isolated Open dedup & seen-ring (strictly separate from keyed tables)
+    seen_ring: [SeenRingEntry; OPEN_SEEN_RING_CAP],
+    distress_dedup: [OpenDedupEntry; OPEN_DEDUP_CAP],
+    text_dedup: [OpenDedupEntry; OPEN_DEDUP_CAP],
+    origins: [OriginBucket; OPEN_ORIGIN_CAP],
+    incidents: [IncidentTrack; OPEN_INCIDENT_TRACK_CAP],
+    relay_queue: [QueuedOpenRelay; OPEN_RELAY_QUEUE_CAP],
+    // Telemetry / audit counters
+    verify_calls: u32,
+    corrupt_epoch_bumps: u32,
+}
+
+impl OpenSosEngine {
+    /// Create a fresh in-RAM Open/SOS engine (call [`Self::boot_from_storage`] on real nodes).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            persisted: PersistedOpenState {
+                open_id_gen: 0,
+                mint_cursor_gen: 0,
+                open_epoch: 1,
+                incident_active: false,
+                incident_is_test: false,
+                incident_id: [0u8; 8],
+                secs_since_activation: 0,
+                assumed_region: None,
+                assumed_source: AssumedRegionSource::None,
+                rotation_lock_remaining_s: 0,
+            },
+            open_seq: 0,
+            non_urgent_pow_floor: OPEN_TEXT_POW_MIN_BITS,
+            boot_base_ms: 0,
+            activation_burst_idx: 0,
+            next_beacon_due_ms: None,
+            pending_first_fix_beacon: false,
+            pending_challenge_echo: None,
+            battery_critical: false,
+            cancel_repeats_remaining: 0,
+            next_cancel_due_ms: None,
+            last_cancel_incident_id: [0u8; 8],
+            last_cancel_secs: 0,
+            last_interrogate_answer_ms: None,
+            interrogate_hour_ts: [0u64; INTERROGATE_MAX_PER_HOUR],
+            interrogate_hour_count: 0,
+            interrogate_peers: [InterrogatePeerMark::empty(); INTERROGATE_PEER_CAP],
+            dm_window: PostSosDmWindow::closed(),
+            verify_window_start_ms: 0,
+            verify_distress_count: 0,
+            verify_text_count: 0,
+            verify_first_distress: FirstDistressVerify::None,
+            order_clock: 0,
+            seen_ring: [SeenRingEntry::empty(); OPEN_SEEN_RING_CAP],
+            distress_dedup: [OpenDedupEntry::empty(); OPEN_DEDUP_CAP],
+            text_dedup: [OpenDedupEntry::empty(); OPEN_DEDUP_CAP],
+            origins: [OriginBucket::empty(); OPEN_ORIGIN_CAP],
+            incidents: [IncidentTrack::empty(); OPEN_INCIDENT_TRACK_CAP],
+            relay_queue: [QueuedOpenRelay::empty(); OPEN_RELAY_QUEUE_CAP],
+            verify_calls: 0,
+            corrupt_epoch_bumps: 0,
+        }
+    }
+
+    /// Boot Open/SOS engine from KENC `SecureStorage` (`Draft 5 §8` Reboot or brownout):
+    /// - Loads `open_sos.bin` if present.
+    /// - Increments `open_epoch` and persists BEFORE any Open TX is permitted.
+    /// - On `StorageError::Corrupt`, refuses to restart at `epoch = 1` on the old key: bumps
+    ///   `open_id_gen` (`+1`) with `open_epoch = 1` and persists cleanly so receivers never drop
+    ///   post-corruption SOS frames as replays.
+    /// - If an incident was active before reboot, resumes it automatically (`next_beacon_due_ms = Some(now_ms)`).
+    pub fn boot_from_storage<S: SecureStorage>(
+        storage: &mut S,
+        now_ms: u64,
+    ) -> Result<Self, StorageError> {
+        let mut engine = Self::new();
+        engine.boot_base_ms = now_ms;
+        let mut buf = [0u8; OPEN_SOS_RECORD_LEN];
+        match storage.read(OPEN_SOS_STORAGE_KEY, &mut buf) {
+            Ok(n) => match PersistedOpenState::decode(buf.get(..n).unwrap_or(&[])) {
+                Ok(mut st) => {
+                    if st.open_epoch == u16::MAX {
+                        // Epoch exhaustion: bump open identity generation cleanly.
+                        st.open_id_gen = st.open_id_gen.wrapping_add(1);
+                        st.open_epoch = 1;
+                    } else {
+                        st.open_epoch += 1;
+                    }
+                    engine.persisted = st;
+                }
+                Err(StorageError::Corrupt) => {
+                    // Draft 5 line 316: unreadable/corrupt open epoch store MUST NOT reuse
+                    // epoch 1 on generation 0 — bump generation instead!
+                    engine.persisted.open_id_gen = engine.persisted.open_id_gen.wrapping_add(1);
+                    engine.persisted.open_epoch = 1;
+                    engine.corrupt_epoch_bumps = 1;
+                }
+                Err(e) => return Err(e),
+            },
+            Err(StorageError::NotFound) => {
+                engine.persisted.open_epoch = 1;
+            }
+            Err(StorageError::Corrupt) => {
+                engine.persisted.open_id_gen = engine.persisted.open_id_gen.wrapping_add(1);
+                engine.persisted.open_epoch = 1;
+                engine.corrupt_epoch_bumps = 1;
+            }
+            Err(e) => return Err(e),
+        }
+
+        // Persist bumped epoch BEFORE first TX after boot.
+        let encoded = engine.persisted.encode();
+        storage.write(OPEN_SOS_STORAGE_KEY, &encoded)?;
+
+        if engine.persisted.incident_active {
+            // Auto-resume active incident on boot immediately at steady cadence!
+            engine.activation_burst_idx = DISTRESS_ACTIVATION_OFFSETS_S.len();
+            engine.next_beacon_due_ms = Some(now_ms);
+            engine.dm_window.on_distress_tx(now_ms);
+        }
+        Ok(engine)
+    }
+
+    /// Persist current state to `open_sos.bin`.
+    pub fn persist<S: SecureStorage>(&self, storage: &mut S) -> Result<(), StorageError> {
+        let encoded = self.persisted.encode();
+        storage.write(OPEN_SOS_STORAGE_KEY, &encoded)
+    }
+
+    /// Current persisted state snapshot.
+    #[must_use]
+    pub const fn persisted_state(&self) -> PersistedOpenState {
+        self.persisted
+    }
+
+    /// Configure non-urgent (`TEXT`/`URGENT`/`INTERROGATE`) PoW bit floor (`DISTRESS` is always 0).
+    pub fn set_non_urgent_pow_floor(&mut self, bits: u8) {
+        self.non_urgent_pow_floor = bits;
+    }
+
+    /// Returns `true` iff a `DISTRESS` incident is active.
+    #[must_use]
+    pub const fn is_distress_active(&self) -> bool {
+        self.persisted.incident_active
+    }
+
+    /// Active incident forces `LEAF` mode (stops relaying for others to save battery/airtime).
+    #[must_use]
+    pub const fn is_leaf_forced(&self) -> bool {
+        self.persisted.incident_active
+    }
+
+    /// Current incident-scoped assumed region (never stored in `region.bin`).
+    #[must_use]
+    pub const fn assumed_region(&self) -> Option<(RegionId, AssumedRegionSource)> {
+        match self.persisted.assumed_region {
+            Some(r) => Some((r, self.persisted.assumed_source)),
+            None => None,
+        }
+    }
+
+    /// Set or update the incident-scoped assumed region (e.g., Step 1/2/4 cascade or late GNSS).
+    pub fn set_assumed_region<S: SecureStorage>(
+        &mut self,
+        region: RegionId,
+        source: AssumedRegionSource,
+        storage: &mut S,
+    ) -> Result<(), StorageError> {
+        if !self.persisted.incident_active {
+            return Ok(());
+        }
+        self.persisted.assumed_region = Some(region);
+        self.persisted.assumed_source = source;
+        self.persist(storage)
+    }
+
+    /// Returns `true` iff user-triggered open-identity rotation is permitted right now
+    /// (blocked during active incident and for 72 h after unless resolved, Draft 5 line 54).
+    #[must_use]
+    pub const fn can_rotate_identity(&self) -> bool {
+        !self.persisted.incident_active && self.persisted.rotation_lock_remaining_s == 0
+    }
+
+    /// Explicitly mark the post-incident period resolved, lifting the 72 h rotation lock.
+    pub fn resolve_post_incident_lock<S: SecureStorage>(
+        &mut self,
+        storage: &mut S,
+    ) -> Result<(), StorageError> {
+        if !self.persisted.incident_active {
+            self.persisted.rotation_lock_remaining_s = 0;
+            self.persist(storage)?;
+        }
+        Ok(())
+    }
+
+    /// Advance the post-incident 72 h rotation lock countdown by `elapsed_s` while inactive.
+    pub fn tick_rotation_lock(&mut self, elapsed_s: u32) {
+        if !self.persisted.incident_active && self.persisted.rotation_lock_remaining_s > 0 {
+            self.persisted.rotation_lock_remaining_s = self
+                .persisted
+                .rotation_lock_remaining_s
+                .saturating_sub(elapsed_s);
+        }
+    }
+
+    /// Promote a newly minted background PoW generation (strictly forbidden mid-incident).
+    pub fn promote_minted_generation<S: SecureStorage>(
+        &mut self,
+        winning_gen: u32,
+        storage: &mut S,
+    ) -> Result<bool, StorageError> {
+        if !self.can_rotate_identity() {
+            return Ok(false);
+        }
+        self.persisted.open_id_gen = winning_gen;
+        self.persisted.mint_cursor_gen = winning_gen;
+        self.persisted.open_epoch = 1;
+        self.open_seq = 0;
+        self.persist(storage)?;
+        Ok(true)
+    }
+
+    /// Checkpoint background PoW mint cursor without touching active `open_id_gen`.
+    pub fn checkpoint_mint_cursor<S: SecureStorage>(
+        &mut self,
+        cursor_gen: u32,
+        storage: &mut S,
+    ) -> Result<(), StorageError> {
+        self.persisted.mint_cursor_gen = cursor_gen;
+        self.persist(storage)
+    }
+
+    /// Activate a new persistent `DISTRESS` (or `DISTRESS_TEST`) incident and persist to `open_sos.bin`.
+    pub fn activate_incident<S: SecureStorage>(
+        &mut self,
+        incident_id: [u8; 8],
+        is_test: bool,
+        now_ms: u64,
+        storage: &mut S,
+    ) -> Result<(), StorageError> {
+        if incident_id == [0u8; 8] {
+            return Err(StorageError::Corrupt);
+        }
+        self.persisted.incident_active = true;
+        self.persisted.incident_is_test = is_test;
+        self.persisted.incident_id = incident_id;
+        self.persisted.secs_since_activation = 0;
+        self.persisted.rotation_lock_remaining_s = OPEN_ROTATION_LOCK_SECS;
+        self.boot_base_ms = now_ms;
+        self.activation_burst_idx = 0;
+        self.next_beacon_due_ms = Some(now_ms);
+        self.pending_first_fix_beacon = false;
+        self.pending_challenge_echo = None;
+        self.cancel_repeats_remaining = 0;
+        self.next_cancel_due_ms = None;
+        self.dm_window.reset_for_new_incident(now_ms);
+        self.persist(storage)
+    }
+
+    /// Deliberate local user cancel (`§17 Line 7` honest cancel): clears `active` + `assumed_region`,
+    /// persists to `open_sos.bin`, and schedules 3 signed `DISTRESS_CANCEL` frames spaced 60 s apart.
+    pub fn cancel_incident<S: SecureStorage>(
+        &mut self,
+        now_ms: u64,
+        storage: &mut S,
+    ) -> Result<bool, StorageError> {
+        if !self.persisted.incident_active {
+            return Ok(false);
+        }
+        let elapsed = self.current_secs_since_activation(now_ms);
+        self.last_cancel_incident_id = self.persisted.incident_id;
+        self.last_cancel_secs = elapsed;
+        self.persisted.incident_active = false;
+        self.persisted.incident_is_test = false;
+        self.persisted.incident_id = [0u8; 8];
+        self.persisted.secs_since_activation = 0;
+        self.persisted.assumed_region = None;
+        self.persisted.assumed_source = AssumedRegionSource::None;
+        self.persisted.rotation_lock_remaining_s = OPEN_ROTATION_LOCK_SECS;
+        self.next_beacon_due_ms = None;
+        self.pending_first_fix_beacon = false;
+        self.pending_challenge_echo = None;
+        self.cancel_repeats_remaining = DISTRESS_CANCEL_REPEATS;
+        self.next_cancel_due_ms = Some(now_ms);
+        self.persist(storage)?;
+        Ok(true)
+    }
+
+    /// Notify that a first GNSS fix arrived during an active incident (triggers 1 immediate beacon).
+    pub fn notify_first_fix(&mut self) {
+        if self.persisted.incident_active {
+            self.pending_first_fix_beacon = true;
+        }
+    }
+
+    /// Set battery-critical / last-gasp flag (reverts opportunistic DISTRESS to single frame).
+    pub fn set_battery_critical(&mut self, critical: bool) {
+        self.battery_critical = critical;
+    }
+
+    /// Current elapsed seconds since incident activation (persisted base + uptime since boot/activate).
+    #[must_use]
+    pub const fn current_secs_since_activation(&self, now_ms: u64) -> u32 {
+        let delta_s = now_ms.saturating_sub(self.boot_base_ms) / 1_000;
+        let capped = if delta_s > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            delta_s as u32
+        };
+        self.persisted.secs_since_activation.saturating_add(capped)
+    }
+
+    /// Post-SOS `Noise_IK` DM window handle.
+    #[must_use]
+    pub const fn dm_window(&self) -> &PostSosDmWindow {
+        &self.dm_window
+    }
+
+    /// Mutable Post-SOS `Noise_IK` DM window handle.
+    pub fn dm_window_mut(&mut self) -> &mut PostSosDmWindow {
+        &mut self.dm_window
+    }
+
+    /// Total `Ed25519::verify_strict` calls executed (diagnostic/audit metric).
+    #[must_use]
+    pub const fn verify_calls(&self) -> u32 {
+        self.verify_calls
+    }
+
+    /// Number of corrupt-epoch generation bumps recorded on boot.
+    #[must_use]
+    pub const fn corrupt_epoch_bumps(&self) -> u32 {
+        self.corrupt_epoch_bumps
+    }
+
+    /// Allocate next monotonic `open_seq` (`>= 1`).
+    fn alloc_seq(&mut self) -> Result<u32, CryptoError> {
+        let next = self
+            .open_seq
+            .checked_add(1)
+            .ok_or(CryptoError::FrameTooLarge)?;
+        self.open_seq = next;
+        Ok(next)
+    }
+
+    /// Poll and build any due scheduled `DISTRESS` (or first-fix) beacon, advancing the cadence
+    /// (`0, 30, 60, 120, 180 s`, then steady `300 s`, never stretching) and persisting updated
+    /// `secs_since_activation`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn poll_scheduled_distress_tx<S: SecureStorage>(
+        &mut self,
+        id: &OpenIdentity,
+        now_ms: u64,
+        hop_start: u8,
+        batt_pct: u8,
+        triage: [u8; 2],
+        position: Option<OpenPosition>,
+        gps_utc: Option<u32>,
+        text: &str,
+        frame1_out: &mut [u8],
+        frame2_out: &mut [u8],
+        storage: &mut S,
+    ) -> Result<Option<DistressBuildOutcome>, CryptoError> {
+        if !self.persisted.incident_active {
+            return Ok(None);
+        }
+        let due_by_schedule = self.next_beacon_due_ms.is_some_and(|t| now_ms >= t);
+        if !due_by_schedule && !self.pending_first_fix_beacon {
+            return Ok(None);
+        }
+        let seq = self.alloc_seq()?;
+        let secs = self.current_secs_since_activation(now_ms);
+        let kind = if self.persisted.incident_is_test {
+            OPEN_KIND_DISTRESS_TEST
+        } else {
+            OPEN_KIND_DISTRESS
+        };
+        let echo = self.pending_challenge_echo.take();
+        let params = OpenFrameParams {
+            epoch: self.persisted.open_epoch,
+            seq,
+            hop_start,
+            kind,
+            incident_id: self.persisted.incident_id,
+            secs_since_activation: secs,
+            batt_pct,
+            battery_critical: self.battery_critical,
+            triage,
+            ext: &[],
+            position,
+            gps_utc,
+            challenge_echo: echo,
+            text,
+            include_dh_key: true,
+        };
+        let outcome = id.build_distress_opportunistic(&params, frame1_out, frame2_out)?;
+        if matches!(outcome, DistressBuildOutcome::Pair { .. }) {
+            // Frame 2 consumed `seq + 1`; keep `open_seq` monotonic.
+            self.open_seq = seq.saturating_add(1);
+        }
+
+        self.pending_first_fix_beacon = false;
+        if due_by_schedule {
+            self.advance_distress_schedule(now_ms);
+        }
+        self.dm_window.on_distress_tx(now_ms);
+
+        // Persist latest elapsed seconds so a brownout right after TX resumes accurately.
+        self.persisted.secs_since_activation = secs;
+        self.boot_base_ms = now_ms;
+        let _ = self.persist(storage);
+        Ok(Some(outcome))
+    }
+
+    fn advance_distress_schedule(&mut self, now_ms: u64) {
+        if self.activation_burst_idx + 1 < DISTRESS_ACTIVATION_OFFSETS_S.len() {
+            let cur = DISTRESS_ACTIVATION_OFFSETS_S
+                .get(self.activation_burst_idx)
+                .copied()
+                .unwrap_or(0);
+            self.activation_burst_idx += 1;
+            let next = DISTRESS_ACTIVATION_OFFSETS_S
+                .get(self.activation_burst_idx)
+                .copied()
+                .unwrap_or(cur);
+            let gap_ms = u64::from(next.saturating_sub(cur)) * 1_000;
+            self.next_beacon_due_ms = Some(now_ms.saturating_add(gap_ms));
+        } else {
+            self.activation_burst_idx = DISTRESS_ACTIVATION_OFFSETS_S.len();
+            self.next_beacon_due_ms = Some(now_ms.saturating_add(DISTRESS_STEADY_INTERVAL_MS));
+        }
+    }
+
+    /// Build an immediate `DISTRESS`-tier broadcast answer to a verified `INTERROGATE` (Line 8).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_interrogate_answer(
+        &mut self,
+        id: &OpenIdentity,
+        now_ms: u64,
+        hop_start: u8,
+        batt_pct: u8,
+        triage: [u8; 2],
+        cached_position: Option<OpenPosition>,
+        cached_gps_utc: Option<u32>,
+        challenge_nonce: u32,
+        text: &str,
+        frame1_out: &mut [u8],
+        frame2_out: &mut [u8],
+    ) -> Result<DistressBuildOutcome, CryptoError> {
+        if !self.persisted.incident_active {
+            return Err(CryptoError::InvalidHandshakeState);
+        }
+        let seq = self.alloc_seq()?;
+        let secs = self.current_secs_since_activation(now_ms);
+        let kind = if self.persisted.incident_is_test {
+            OPEN_KIND_DISTRESS_TEST
+        } else {
+            OPEN_KIND_DISTRESS
+        };
+        let params = OpenFrameParams {
+            epoch: self.persisted.open_epoch,
+            seq,
+            hop_start,
+            kind,
+            incident_id: self.persisted.incident_id,
+            secs_since_activation: secs,
+            batt_pct,
+            battery_critical: self.battery_critical,
+            triage,
+            ext: &[],
+            position: cached_position,
+            gps_utc: cached_gps_utc,
+            challenge_echo: Some(challenge_nonce),
+            text,
+            include_dh_key: true,
+        };
+        let outcome = id.build_distress_opportunistic(&params, frame1_out, frame2_out)?;
+        if matches!(outcome, DistressBuildOutcome::Pair { .. }) {
+            self.open_seq = seq.saturating_add(1);
+        }
+        self.dm_window.on_distress_tx(now_ms);
+        Ok(outcome)
+    }
+
+    /// Poll and build any due repeated signed `DISTRESS_CANCEL` frame (`3 × 60 s`).
+    pub fn poll_cancel_tx(
+        &mut self,
+        id: &OpenIdentity,
+        now_ms: u64,
+        hop_start: u8,
+        batt_pct: u8,
+        text: &str,
+        out: &mut [u8],
+    ) -> Result<Option<usize>, CryptoError> {
+        if self.cancel_repeats_remaining == 0 {
+            return Ok(None);
+        }
+        if self.next_cancel_due_ms.is_none_or(|t| now_ms < t) {
+            return Ok(None);
+        }
+        let seq = self.alloc_seq()?;
+        let params = OpenFrameParams {
+            epoch: self.persisted.open_epoch,
+            seq,
+            hop_start,
+            kind: OPEN_KIND_DISTRESS_CANCEL,
+            incident_id: self.last_cancel_incident_id,
+            secs_since_activation: self.last_cancel_secs,
+            batt_pct,
+            battery_critical: false,
+            triage: [0, 0],
+            ext: &[],
+            position: None,
+            gps_utc: None,
+            challenge_echo: None,
+            text,
+            include_dh_key: false,
+        };
+        let n = id.build_frame(&params, LORA_MAX_FRAME_LEN, out)?;
+        self.cancel_repeats_remaining -= 1;
+        if self.cancel_repeats_remaining > 0 {
+            self.next_cancel_due_ms = Some(now_ms.saturating_add(DISTRESS_CANCEL_SPACING_MS));
+        } else {
+            self.next_cancel_due_ms = None;
+        }
+        Ok(Some(n))
+    }
+
+    /// Strict SG-9 verify-before-record RX & relay admission pipeline (`RFC-0003 §6.3`, `RFC-0004 §1.3`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_rx_open_frame(
+        &mut self,
+        raw: &[u8],
+        max_mtu: usize,
+        now_ms: u64,
+        node_role: NodeRole,
+        our_node_id: &[u8; 8],
+        local_tx_interrogate_budget_ok: bool,
+    ) -> OpenRxOutcome {
+        // Step 1: Cheap pre-verify gate + structural bounds + UTF-8 + low-order X25519 + src_id + PoW.
+        let Ok(parsed) = parse_open_pre_verify(raw, max_mtu) else {
+            return OpenRxOutcome::Dropped(OpenDropReason::InvalidFrame);
+        };
+
+        // Step 2: Class PoW floor BEFORE verify_strict (`DISTRESS` floor == 0).
+        let min_pow = min_pow_bits_for_kind(parsed.kind, self.non_urgent_pow_floor);
+        if parsed.pow_bits < min_pow {
+            return OpenRxOutcome::Dropped(OpenDropReason::InsufficientPow);
+        }
+
+        // Step 3: Read-only `open_seen_ring` check (multi-path echoes never spend verify budget).
+        let digest = compute_open_frame_digest(raw);
+        if self.seen_ring_has_equal_or_better(&digest, parsed.header.hop_limit) {
+            return OpenRxOutcome::Dropped(OpenDropReason::RingDuplicate);
+        }
+
+        // Step 4: Read-only isolated class dedup check (`distress_dedup` vs `text_dedup`).
+        let urgent = is_distress_kind(parsed.kind);
+        let pub_hash = compute_open_pub_hash(&parsed.open_pub);
+        let dedup_key =
+            compute_open_dedup_key(&parsed.open_pub, parsed.header.epoch, parsed.header.seq);
+        if self.dedup_contains(urgent, &dedup_key) {
+            return OpenRxOutcome::Dropped(OpenDropReason::ReplayDuplicate);
+        }
+
+        // Step 5: Split per-class Ed25519 verify-rate limiter (DISTRESS 2/s RR, non-urgent 2/s, global 4/s).
+        if !self.try_admit_verify_budget(urgent, parsed.kind, &pub_hash, now_ms) {
+            return OpenRxOutcome::Dropped(OpenDropReason::VerifyRateLimited);
+        }
+
+        // Step 6: Strict Ed25519 verification (`verify_strict`, rejects small-order keys).
+        self.verify_calls = self.verify_calls.saturating_add(1);
+        if verify_open_signature(&parsed, raw).is_err() {
+            return OpenRxOutcome::Dropped(OpenDropReason::InvalidSignature);
+        }
+        if urgent && self.verify_distress_count == 1 {
+            if let FirstDistressVerify::Attempted(first_pub) = self.verify_first_distress {
+                if first_pub == pub_hash {
+                    self.verify_first_distress = FirstDistressVerify::Verified(pub_hash);
+                }
+            }
+        }
+
+        // Step 7: ONLY AFTER valid signature — commit seen-ring & class dedup!
+        self.record_seen_ring(digest, parsed.header.hop_limit);
+        self.record_dedup(urgent, dedup_key);
+
+        // Interrogation handling (SG-9.3 sole automatic reply exception; NEVER alters active schedule!).
+        let interrogate_action = if parsed.kind == OPEN_KIND_INTERROGATE {
+            self.handle_verified_interrogate(
+                &pub_hash,
+                parsed.incident_id,
+                parsed.challenge_echo,
+                now_ms,
+                local_tx_interrogate_budget_ok,
+            )
+        } else {
+            InterrogateAction::None
+        };
+
+        // Relay decision: active incident forces LEAF (no relaying); LEAF role never relays;
+        // hop_limit == 0 never relays.
+        let mut relay_queued = false;
+        let mut relay_tier = None;
+        let can_relay = !self.is_leaf_forced()
+            && node_role != NodeRole::Leaf
+            && parsed.header.hop_limit > 0
+            && raw.len() <= LORA_MAX_FRAME_LEN;
+        if can_relay {
+            if let Some(tier) = self.admit_relay_policy(&parsed, &pub_hash, now_ms) {
+                if self.enqueue_verified_relay(
+                    raw,
+                    &parsed.header,
+                    pub_hash,
+                    tier,
+                    parsed.pow_bits,
+                    now_ms,
+                    node_handle(our_node_id),
+                ) {
+                    relay_queued = true;
+                    relay_tier = Some(tier);
+                }
+            }
+        }
+
+        OpenRxOutcome::Verified {
+            kind: parsed.kind,
+            src_id: parsed.header.src_id,
+            open_pub: parsed.open_pub,
+            incident_id: parsed.incident_id,
+            pow_bits: parsed.pow_bits,
+            relay_queued,
+            relay_tier,
+            interrogate_action,
+        }
+    }
+
+    /// Pop the highest-priority verified Open relay ready for TX (`0 = CANCEL` first, `6 = TEXT` last;
+    /// within the same tier, higher `pow_bits` first, then round-robin fairness, and newest-first
+    /// for keep-alives per Draft 5 line 238 / Departure C6).
+    pub fn pop_next_relay(&mut self) -> Option<QueuedOpenRelay> {
+        let mut best_idx: Option<usize> = None;
+        for (i, slot) in self.relay_queue.iter().enumerate() {
+            if !slot.used {
+                continue;
+            }
+            let better = match best_idx.and_then(|b| self.relay_queue.get(b)) {
+                None => true,
+                Some(cur) => is_higher_relay_priority(slot, cur),
+            };
+            if better {
+                best_idx = Some(i);
+            }
+        }
+        let idx = best_idx?;
+        let slot = self.relay_queue.get_mut(idx)?;
+        let out = *slot;
+        slot.used = false;
+        Some(out)
+    }
+
+    /// Current number of pending verified relays queued.
+    #[must_use]
+    pub fn pending_relay_count(&self) -> usize {
+        self.relay_queue.iter().filter(|s| s.used).count()
+    }
+
+    fn next_order(&mut self) -> u32 {
+        self.order_clock = self.order_clock.wrapping_add(1);
+        if self.order_clock == 0 {
+            self.order_clock = 1;
+        }
+        self.order_clock
+    }
+
+    fn handle_verified_interrogate(
+        &mut self,
+        requester_pub_hash: &[u8; 16],
+        incident_id: [u8; 8],
+        challenge_nonce: Option<u32>,
+        now_ms: u64,
+        local_tx_budget_ok: bool,
+    ) -> InterrogateAction {
+        if !self.persisted.incident_active || !local_tx_budget_ok {
+            return InterrogateAction::None;
+        }
+        if incident_id.ct_eq(&self.persisted.incident_id).unwrap_u8() == 0 {
+            return InterrogateAction::None;
+        }
+        let Some(nonce) = challenge_nonce else {
+            return InterrogateAction::None;
+        };
+
+        // Draft 5 lines 294 & 531 reconciled: if a scheduled beacon is due within 30 s,
+        // fold the challenge echo into that imminent beacon instead of emitting a separate answer.
+        // First verified requester wins the imminent slot so later frames cannot clobber it.
+        if let Some(due_ms) = self.next_beacon_due_ms {
+            if due_ms.saturating_sub(now_ms) <= INTERROGATE_FOLD_WINDOW_MS {
+                if self.pending_challenge_echo.is_none() {
+                    self.pending_challenge_echo = Some(nonce);
+                    return InterrogateAction::FoldedIntoScheduledBeacon { nonce };
+                }
+                return InterrogateAction::None;
+            }
+        }
+
+        // Global 1/min cap.
+        if let Some(last) = self.last_interrogate_answer_ms {
+            if now_ms.saturating_sub(last) < INTERROGATE_MIN_GLOBAL_GAP_MS {
+                return InterrogateAction::None;
+            }
+        }
+        // Per-requester 1/5min cap.
+        for peer in &self.interrogate_peers {
+            if peer.is_used()
+                && peer.pub_hash == *requester_pub_hash
+                && now_ms.saturating_sub(peer.last_answer_ms) < INTERROGATE_MIN_PER_PEER_GAP_MS
+            {
+                return InterrogateAction::None;
+            }
+        }
+        // Rolling 6/hour cap.
+        let recent = self
+            .interrogate_hour_ts
+            .iter()
+            .take(self.interrogate_hour_count)
+            .filter(|&&ts| now_ms.saturating_sub(ts) < 3_600_000)
+            .count();
+        if recent >= INTERROGATE_MAX_PER_HOUR {
+            return InterrogateAction::None;
+        }
+
+        // Record answer marks.
+        self.last_interrogate_answer_ms = Some(now_ms);
+        if self.interrogate_hour_count < INTERROGATE_MAX_PER_HOUR {
+            if let Some(slot) = self
+                .interrogate_hour_ts
+                .get_mut(self.interrogate_hour_count)
+            {
+                *slot = now_ms;
+                self.interrogate_hour_count += 1;
+            }
+        } else {
+            // Evict oldest hourly timestamp.
+            let mut oldest_idx = 0usize;
+            let mut oldest_ts = u64::MAX;
+            for (i, &ts) in self.interrogate_hour_ts.iter().enumerate() {
+                if ts < oldest_ts {
+                    oldest_ts = ts;
+                    oldest_idx = i;
+                }
+            }
+            if let Some(slot) = self.interrogate_hour_ts.get_mut(oldest_idx) {
+                *slot = now_ms;
+            }
+        }
+        self.record_interrogate_peer(*requester_pub_hash, now_ms);
+
+        InterrogateAction::EmitImmediateAnswer { nonce }
+    }
+
+    fn record_interrogate_peer(&mut self, pub_hash: [u8; 16], now_ms: u64) {
+        if let Some(slot) = self
+            .interrogate_peers
+            .iter_mut()
+            .find(|p| p.is_used() && p.pub_hash == pub_hash)
+        {
+            slot.last_answer_ms = now_ms;
+            return;
+        }
+        let target_idx = self
+            .interrogate_peers
+            .iter()
+            .position(|p| !p.is_used())
+            .unwrap_or_else(|| {
+                self.interrogate_peers
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, p)| p.last_answer_ms)
+                    .map_or(0, |(i, _)| i)
+            });
+        if let Some(slot) = self.interrogate_peers.get_mut(target_idx) {
+            *slot = InterrogatePeerMark {
+                pub_hash,
+                last_answer_ms: now_ms,
+            };
+        }
+    }
+
+    fn try_admit_verify_budget(
+        &mut self,
+        urgent: bool,
+        kind: u8,
+        pub_hash: &[u8; 16],
+        now_ms: u64,
+    ) -> bool {
+        if now_ms.saturating_sub(self.verify_window_start_ms) >= OPEN_VERIFY_WINDOW_MS {
+            self.verify_window_start_ms = now_ms;
+            self.verify_distress_count = 0;
+            self.verify_text_count = 0;
+            self.verify_first_distress = FirstDistressVerify::None;
+        }
+        let total = self
+            .verify_distress_count
+            .saturating_add(self.verify_text_count);
+        if total >= OPEN_GLOBAL_VERIFIES_PER_SEC {
+            return false;
+        }
+        if urgent {
+            if self.verify_distress_count >= OPEN_DISTRESS_VERIFIES_PER_SEC {
+                return false;
+            }
+            // Per-origin round-robin fairness inside the 2/s DISTRESS reserve (Draft 5 line 203):
+            // a single origin cannot consume both slots in the same second EXCEPT for a companion
+            // `DISTRESS_KEY` immediately following its own verified `DISTRESS` frame.
+            if self.verify_distress_count == 1 {
+                let blocked_same_origin = match self.verify_first_distress {
+                    FirstDistressVerify::None => false,
+                    FirstDistressVerify::Attempted(first_pub) => first_pub == *pub_hash,
+                    FirstDistressVerify::Verified(first_pub) => {
+                        first_pub == *pub_hash && kind != OPEN_KIND_DISTRESS_KEY
+                    }
+                };
+                if blocked_same_origin {
+                    return false;
+                }
+            }
+            if self.verify_distress_count == 0 {
+                self.verify_first_distress = FirstDistressVerify::Attempted(*pub_hash);
+            }
+            self.verify_distress_count += 1;
+            true
+        } else {
+            if self.verify_text_count >= OPEN_TEXT_VERIFIES_PER_SEC {
+                return false;
+            }
+            self.verify_text_count += 1;
+            true
+        }
+    }
+
+    fn seen_ring_has_equal_or_better(&self, digest: &[u8; 12], hop_limit: u8) -> bool {
+        self.seen_ring
+            .iter()
+            .any(|e| e.used && e.digest == *digest && e.best_hop_limit >= hop_limit)
+    }
+
+    fn record_seen_ring(&mut self, digest: [u8; 12], hop_limit: u8) {
+        let ord = self.next_order();
+        if let Some(slot) = self
+            .seen_ring
+            .iter_mut()
+            .find(|e| e.used && e.digest == digest)
+        {
+            if hop_limit > slot.best_hop_limit {
+                slot.best_hop_limit = hop_limit;
+            }
+            slot.last_order = ord;
+            return;
+        }
+        let idx = self
+            .seen_ring
+            .iter()
+            .position(|e| !e.used)
+            .unwrap_or_else(|| {
+                self.seen_ring
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.last_order)
+                    .map_or(0, |(i, _)| i)
+            });
+        if let Some(slot) = self.seen_ring.get_mut(idx) {
+            *slot = SeenRingEntry {
+                digest,
+                last_order: ord,
+                best_hop_limit: hop_limit,
+                used: true,
+            };
+        }
+    }
+
+    fn dedup_contains(&self, urgent: bool, key_digest: &[u8; 16]) -> bool {
+        let table = if urgent {
+            &self.distress_dedup
+        } else {
+            &self.text_dedup
+        };
+        table
+            .iter()
+            .any(|e| e.is_used() && e.key_digest == *key_digest)
+    }
+
+    fn record_dedup(&mut self, urgent: bool, key_digest: [u8; 16]) {
+        let ord = self.next_order();
+        let table = if urgent {
+            &mut self.distress_dedup
+        } else {
+            &mut self.text_dedup
+        };
+        if let Some(slot) = table
+            .iter_mut()
+            .find(|e| e.is_used() && e.key_digest == key_digest)
+        {
+            slot.last_order = ord;
+            return;
+        }
+        let idx = table.iter().position(|e| !e.is_used()).unwrap_or_else(|| {
+            table
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_order)
+                .map_or(0, |(i, _)| i)
+        });
+        if let Some(slot) = table.get_mut(idx) {
+            *slot = OpenDedupEntry {
+                key_digest,
+                last_order: ord,
+            };
+        }
+    }
+
+    fn get_or_insert_origin_idx(&mut self, pub_hash: [u8; 16], now_ms: u64) -> usize {
+        let ord = self.next_order();
+        if let Some(idx) = self
+            .origins
+            .iter()
+            .position(|o| o.used && o.pub_hash == pub_hash)
+        {
+            if let Some(slot) = self.origins.get_mut(idx) {
+                slot.last_order = ord;
+            }
+            return idx;
+        }
+        let idx = self
+            .origins
+            .iter()
+            .position(|o| !o.used)
+            .unwrap_or_else(|| {
+                self.origins
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, o)| o.last_order)
+                    .map_or(0, |(i, _)| i)
+            });
+        if let Some(slot) = self.origins.get_mut(idx) {
+            *slot = OriginBucket {
+                pub_hash,
+                distress_last_ms: now_ms,
+                non_urgent_last_ms: now_ms,
+                last_order: ord,
+                rr_count: 0,
+                distress_tokens: DISTRESS_ORIGIN_BUCKET_BURST,
+                non_urgent_tokens: NON_URGENT_ORIGIN_BUCKET_BURST,
+                used: true,
+            };
+        }
+        idx
+    }
+
+    fn consume_origin_token(&mut self, pub_hash: [u8; 16], urgent: bool, now_ms: u64) -> bool {
+        let idx = self.get_or_insert_origin_idx(pub_hash, now_ms);
+        let Some(bucket) = self.origins.get_mut(idx) else {
+            return false;
+        };
+        if urgent {
+            let elapsed = now_ms.saturating_sub(bucket.distress_last_ms);
+            let refill = (elapsed / DISTRESS_ORIGIN_BUCKET_REFILL_MS)
+                .min(u64::from(DISTRESS_ORIGIN_BUCKET_BURST)) as u8;
+            if refill > 0 {
+                bucket.distress_tokens = bucket
+                    .distress_tokens
+                    .saturating_add(refill)
+                    .min(DISTRESS_ORIGIN_BUCKET_BURST);
+                bucket.distress_last_ms = bucket
+                    .distress_last_ms
+                    .saturating_add(u64::from(refill) * DISTRESS_ORIGIN_BUCKET_REFILL_MS);
+            }
+            if bucket.distress_tokens == 0 {
+                return false;
+            }
+            bucket.distress_tokens -= 1;
+            true
+        } else {
+            let elapsed = now_ms.saturating_sub(bucket.non_urgent_last_ms);
+            let refill = (elapsed / NON_URGENT_ORIGIN_BUCKET_REFILL_MS)
+                .min(u64::from(NON_URGENT_ORIGIN_BUCKET_BURST)) as u8;
+            if refill > 0 {
+                bucket.non_urgent_tokens = bucket
+                    .non_urgent_tokens
+                    .saturating_add(refill)
+                    .min(NON_URGENT_ORIGIN_BUCKET_BURST);
+                bucket.non_urgent_last_ms = bucket
+                    .non_urgent_last_ms
+                    .saturating_add(u64::from(refill) * NON_URGENT_ORIGIN_BUCKET_REFILL_MS);
+            }
+            if bucket.non_urgent_tokens == 0 {
+                return false;
+            }
+            bucket.non_urgent_tokens -= 1;
+            true
+        }
+    }
+
+    fn admit_relay_policy(
+        &mut self,
+        parsed: &kestrel_core::open::ParsedOpenPreVerify<'_>,
+        pub_hash: &[u8; 16],
+        now_ms: u64,
+    ) -> Option<OpenRelayTier> {
+        // 1. DISTRESS_CANCEL is ALWAYS carried (Draft 5 line 235, fixes Departure C5).
+        if parsed.kind == OPEN_KIND_DISTRESS_CANCEL {
+            return Some(OpenRelayTier::DistressCancel);
+        }
+
+        let urgent = is_distress_kind(parsed.kind);
+        // 2. Non-urgent kinds: URGENT & INTERROGATE ahead of TEXT (Departure B1).
+        if !urgent {
+            if !self.consume_origin_token(*pub_hash, false, now_ms) {
+                return None;
+            }
+            return if parsed.kind == OPEN_KIND_URGENT || parsed.kind == OPEN_KIND_INTERROGATE {
+                Some(OpenRelayTier::UrgentOrInterrogate)
+            } else {
+                Some(OpenRelayTier::Text)
+            };
+        }
+
+        // 3. DISTRESS family: charge per-origin token bucket (burst=6, refill=1/min).
+        if !self.consume_origin_token(*pub_hash, true, now_ms) {
+            return None;
+        }
+
+        let tr_idx = self.get_or_insert_incident_track(*pub_hash, parsed.incident_id);
+        let tr = self.incidents.get_mut(tr_idx)?;
+
+        // First frames of a new incident (`<= 180 s` claimed age and `< 2` frames relayed).
+        if tr.frames_relayed == 0
+            || (tr.frames_relayed < 2
+                && parsed.secs_since_activation <= DISTRESS_FIRST_FRAMES_WINDOW_S)
+        {
+            tr.frames_relayed = tr.frames_relayed.saturating_add(1);
+            if parsed.kind == OPEN_KIND_DISTRESS_KEY {
+                tr.flags |= INCIDENT_FLAG_KEY_SEEN;
+            }
+            if let Some(p) = parsed.position {
+                tr.last_pos_lat = p.lat_e7;
+                tr.last_pos_lon = p.lon_e7;
+                tr.last_pos_acc = p.acc_m;
+                tr.flags |= INCIDENT_FLAG_HAS_POS;
+            }
+            if let Some(e) = parsed.challenge_echo {
+                tr.last_echo = e;
+                tr.flags |= INCIDENT_FLAG_HAS_ECHO;
+            }
+            tr.last_ka_relay_ms = now_ms;
+            return Some(OpenRelayTier::DistressNewIncident);
+        }
+
+        // Opportunistic DISTRESS_KEY: first key frame rides at changed priority; repeat copies
+        // fall into unchanged keep-alive tier (Draft 5 line 109).
+        if parsed.kind == OPEN_KIND_DISTRESS_KEY {
+            tr.frames_relayed = tr.frames_relayed.saturating_add(1);
+            if !tr.key_frame_seen() {
+                tr.flags |= INCIDENT_FLAG_KEY_SEEN;
+                return Some(OpenRelayTier::DistressChangedFixOrFirstKey);
+            }
+            if now_ms.saturating_sub(tr.last_ka_relay_ms) < DISTRESS_KEEPALIVE_THIN_MS {
+                return None;
+            }
+            tr.last_ka_relay_ms = now_ms;
+            return Some(OpenRelayTier::DistressKeepAlive);
+        }
+
+        // Changed position (new or improved accuracy) ranks ahead of challenge echo (Departure C7).
+        let pos_changed = parsed.position.is_some_and(|p| match tr.last_pos() {
+            None => true,
+            Some((lat, lon, acc)) => p.lat_e7 != lat || p.lon_e7 != lon || p.acc_m < acc,
+        });
+        if pos_changed {
+            if let Some(p) = parsed.position {
+                tr.last_pos_lat = p.lat_e7;
+                tr.last_pos_lon = p.lon_e7;
+                tr.last_pos_acc = p.acc_m;
+                tr.flags |= INCIDENT_FLAG_HAS_POS;
+            }
+            tr.frames_relayed = tr.frames_relayed.saturating_add(1);
+            tr.last_ka_relay_ms = now_ms;
+            return Some(OpenRelayTier::DistressChangedFixOrFirstKey);
+        }
+
+        // Fresh challenge echo (interrogation answer, Line 8).
+        let echo_changed = (parsed.flags & OPEN_FLAG_HAS_CHALLENGE_ECHO) != 0
+            && parsed.challenge_echo.is_some()
+            && parsed.challenge_echo != tr.last_echo();
+        if echo_changed {
+            if let Some(e) = parsed.challenge_echo {
+                tr.last_echo = e;
+                tr.flags |= INCIDENT_FLAG_HAS_ECHO;
+            }
+            tr.frames_relayed = tr.frames_relayed.saturating_add(1);
+            tr.last_ka_relay_ms = now_ms;
+            return Some(OpenRelayTier::DistressChallengeEcho);
+        }
+
+        // Unchanged keep-alive: thin to at most once per 270 s per incident.
+        if now_ms.saturating_sub(tr.last_ka_relay_ms) < DISTRESS_KEEPALIVE_THIN_MS {
+            return None;
+        }
+        tr.frames_relayed = tr.frames_relayed.saturating_add(1);
+        tr.last_ka_relay_ms = now_ms;
+        Some(OpenRelayTier::DistressKeepAlive)
+    }
+
+    fn get_or_insert_incident_track(&mut self, pub_hash: [u8; 16], incident_id: [u8; 8]) -> usize {
+        let ord = self.next_order();
+        if let Some(idx) = self
+            .incidents
+            .iter()
+            .position(|t| t.is_used() && t.pub_hash == pub_hash && t.incident_id == incident_id)
+        {
+            if let Some(slot) = self.incidents.get_mut(idx) {
+                slot.last_order = ord;
+            }
+            return idx;
+        }
+        let idx = self
+            .incidents
+            .iter()
+            .position(|t| !t.is_used())
+            .unwrap_or_else(|| {
+                self.incidents
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, t)| t.last_order)
+                    .map_or(0, |(i, _)| i)
+            });
+        if let Some(slot) = self.incidents.get_mut(idx) {
+            *slot = IncidentTrack {
+                pub_hash,
+                incident_id,
+                last_ka_relay_ms: 0,
+                last_order: ord,
+                last_pos_lat: 0,
+                last_pos_lon: 0,
+                last_echo: 0,
+                frames_relayed: 0,
+                last_pos_acc: 0,
+                flags: INCIDENT_FLAG_USED,
+            };
+        }
+        idx
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_verified_relay(
+        &mut self,
+        raw: &[u8],
+        hdr: &FrameHeader,
+        pub_hash: [u8; 16],
+        tier: OpenRelayTier,
+        pow_bits: u8,
+        now_ms: u64,
+        our_handle: u16,
+    ) -> bool {
+        if raw.len() < HEADER_LEN || raw.len() > LORA_MAX_FRAME_LEN || hdr.hop_limit == 0 {
+            return false;
+        }
+        let enqueued_order = self.next_order();
+        let origin_idx = self.get_or_insert_origin_idx(pub_hash, now_ms);
+        let rr_seq = self.origins.get_mut(origin_idx).map_or(0, |b| {
+            let s = b.rr_count;
+            b.rr_count = b.rr_count.wrapping_add(1);
+            s
+        });
+
+        let mut candidate = QueuedOpenRelay {
+            pub_hash,
+            rr_seq,
+            enqueued_order,
+            tier,
+            pow_bits,
+            frame_len: raw.len() as u8,
+            used: true,
+            frame: [0u8; LORA_MAX_FRAME_LEN],
+        };
+        if let Some(dst) = candidate.frame.get_mut(..raw.len()) {
+            dst.copy_from_slice(raw);
+        } else {
+            return false;
+        }
+        // Mutate ONLY the mutable per-hop prefix (frame[0..6]); frame[6..] stays byte-identical!
+        if let Some(b0) = candidate.frame.first_mut() {
+            *b0 = hdr.hop_limit - 1;
+        }
+        let rh = our_handle.to_le_bytes();
+        if let Some(dst) = candidate.frame.get_mut(4..6) {
+            dst.copy_from_slice(&rh);
+        }
+
+        // 0. For unchanged keep-alives from an origin that already has a queued keep-alive,
+        // supersede the stale keep-alive in place (newest first within an origin, preserving its
+        // round-robin turn across origins — Draft 5 line 238 / Departure C6).
+        if matches!(tier, OpenRelayTier::DistressKeepAlive) {
+            if let Some(existing) = self.relay_queue.iter_mut().find(|s| {
+                s.used
+                    && matches!(s.tier, OpenRelayTier::DistressKeepAlive)
+                    && s.pub_hash == pub_hash
+            }) {
+                candidate.rr_seq = existing.rr_seq;
+                *existing = candidate;
+                return true;
+            }
+        }
+
+        // 1. Free slot?
+        if let Some(idx) = self.relay_queue.iter().position(|s| !s.used) {
+            if let Some(slot) = self.relay_queue.get_mut(idx) {
+                *slot = candidate;
+                return true;
+            }
+        }
+
+        // 2. Queue full: evict strictly lowest-priority resident ONLY if candidate outranks it!
+        let mut worst_idx: Option<usize> = None;
+        for (i, slot) in self.relay_queue.iter().enumerate() {
+            if !slot.used {
+                continue;
+            }
+            let is_worse = match worst_idx.and_then(|w| self.relay_queue.get(w)) {
+                None => true,
+                Some(cur_worst) => is_higher_relay_priority(cur_worst, slot),
+            };
+            if is_worse {
+                worst_idx = Some(i);
+            }
+        }
+        if let Some(w_idx) = worst_idx {
+            if let Some(worst) = self.relay_queue.get_mut(w_idx) {
+                if is_higher_relay_priority(&candidate, worst) {
+                    *worst = candidate;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+impl Default for OpenSosEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn compute_open_frame_digest(raw: &[u8]) -> [u8; 12] {
+    let imm = raw.get(MUTABLE_PREFIX_LEN..).unwrap_or(&[]);
+    let full = blake2s_256_parts(&[imm]);
+    let mut out = [0u8; 12];
+    if let Some(src) = full.get(..12) {
+        out.copy_from_slice(src);
+    }
+    out
+}
+
+fn compute_open_pub_hash(open_pub: &[u8; 32]) -> [u8; 16] {
+    let full = blake2s_256_parts(&[b"kestrel-v1-open-pub", open_pub]);
+    let mut out = [0u8; 16];
+    if let Some(src) = full.get(..16) {
+        out.copy_from_slice(src);
+    }
+    out
+}
+
+fn compute_open_dedup_key(open_pub: &[u8; 32], epoch: u16, seq: u32) -> [u8; 16] {
+    let ep = epoch.to_le_bytes();
+    let sq = seq.to_le_bytes();
+    let full = blake2s_256_parts(&[b"kestrel-v1-open-dedup", open_pub, &ep, &sq]);
+    let mut out = [0u8; 16];
+    if let Some(src) = full.get(..16) {
+        out.copy_from_slice(src);
+    }
+    out
+}
+
+/// Returns `true` iff `a` strictly outranks `b` in the Open/SOS saturation relay queue:
+/// 1. Lower numeric `tier` (`DistressCancel=0` > ... > `Text=6`)
+/// 2. Higher `pow_bits` within the same tier (Line 6)
+/// 3. For keep-alives from the same origin, newest first (`enqueued_order` descending,
+///    Draft 5 line 238 / Departure C6); across origins, lower `rr_seq` (round-robin fairness).
+/// 4. Otherwise oldest first (`enqueued_order` ascending).
+fn is_higher_relay_priority(a: &QueuedOpenRelay, b: &QueuedOpenRelay) -> bool {
+    if (a.tier as u8) != (b.tier as u8) {
+        return (a.tier as u8) < (b.tier as u8);
+    }
+    if a.pow_bits != b.pow_bits {
+        return a.pow_bits > b.pow_bits;
+    }
+    if matches!(a.tier, OpenRelayTier::DistressKeepAlive) && a.pub_hash == b.pub_hash {
+        return a.enqueued_order > b.enqueued_order;
+    }
+    if a.rr_seq != b.rr_seq {
+        return a.rr_seq < b.rr_seq;
+    }
+    if matches!(a.tier, OpenRelayTier::DistressKeepAlive) {
+        a.enqueued_order > b.enqueued_order
+    } else {
+        a.enqueued_order < b.enqueued_order
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persisted_open_state_round_trip_and_corrupt_rejection() {
+        let st = PersistedOpenState {
+            open_id_gen: 326,
+            mint_cursor_gen: 400,
+            open_epoch: 7,
+            incident_active: true,
+            incident_is_test: false,
+            incident_id: [0xA1; 8],
+            secs_since_activation: 905,
+            assumed_region: Some(RegionId::Eu868SubG3),
+            assumed_source: AssumedRegionSource::Gnss,
+            rotation_lock_remaining_s: OPEN_ROTATION_LOCK_SECS,
+        };
+        let enc = st.encode();
+        assert_eq!(enc.len(), OPEN_SOS_RECORD_LEN);
+        assert_eq!(PersistedOpenState::decode(&enc), Ok(st));
+
+        // Corrupt magic rejected.
+        let mut bad = enc;
+        bad[0] ^= 0xFF;
+        assert_eq!(PersistedOpenState::decode(&bad), Err(StorageError::Corrupt));
+
+        // Zero epoch rejected.
+        let mut bad_ep = enc;
+        bad_ep[16] = 0;
+        bad_ep[17] = 0;
+        assert_eq!(
+            PersistedOpenState::decode(&bad_ep),
+            Err(StorageError::Corrupt)
+        );
+    }
+
+    #[test]
+    fn open_sos_engine_static_footprint_is_bounded() {
+        let sz = core::mem::size_of::<OpenSosEngine>();
+        assert!(
+            sz <= 7168,
+            "OpenSosEngine static footprint grew unexpectedly: {sz} bytes"
+        );
+    }
+}
