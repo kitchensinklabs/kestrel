@@ -8,8 +8,9 @@
 //! - `slot_a_offset` (e.g. `0x9000`): 4096 B atomic snapshot slot A
 //! - `slot_b_offset` (e.g. `0xA000`): 4096 B atomic snapshot slot B
 //! - `dek_offset`    (e.g. `0xB000`): 4096 B sector storing hardware-TRNG DEK
-//!   (protected by hardware XTS-AES Flash Encryption in production; bench dev
-//!   boards do not burn irreversible eFuses).
+//!   in plaintext flash today; nothing in this repository enables ESP32 hardware
+//!   XTS-AES Flash Encryption or burns eFuses (`R02` — physical flash readout
+//!   recovers the DEK unless external flash encryption is provisioned separately).
 
 use kestrel_core::crypto::{blake2s_256_parts, hkdf_expand_32};
 use kestrel_core::storage::{kenc_open, kenc_seal, KENC_MAX_FILENAME_LEN, KENC_OVERHEAD};
