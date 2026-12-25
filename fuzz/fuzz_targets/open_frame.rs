@@ -4,9 +4,7 @@
 
 use libfuzzer_sys::fuzz_target;
 
-use kestrel_core::open::{
-    parse_open_pre_verify, verify_open_frame, OpenFrameParams, OpenIdentity,
-};
+use kestrel_core::open::{parse_open_pre_verify, verify_open_frame, OpenFrameParams, OpenIdentity};
 use kestrel_core::wire::{FrameHeader, FrameType, LORA_MAX_FRAME_LEN};
 
 fuzz_target!(|data: &[u8]| {
