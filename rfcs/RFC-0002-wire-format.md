@@ -98,7 +98,7 @@ Receivers MUST reject frames before allocating crypto or dedup state if any of t
 7. `frame_type == LINK_CONTROL` and (`hop_start != 0` or `hop_limit != 0`).
 8. `is_broadcast` bit does not match the frame type's requirement in §2.3 (e.g., `DM_DATA` or `ACK_RECEIPT` with `is_broadcast == 1` -> DROP; `OPEN` with `is_broadcast == 0` -> DROP).
 9. `frame_type == ACK_RECEIPT` and `want_ack == 1` -> DROP (prevents ACK-to-ACK loops at wire validation).
-10. `frame_type == OPEN` and (`want_ack == 1` or `dst_tag != OPEN_TAG`) -> DROP (`OPEN_TAG = [0x75, 0x63, 0x78, 0x42]`).
+10. `frame_type == OPEN` and (`want_ack == 1` or `ok_to_bridge == 1` or `dst_tag != OPEN_TAG`) -> DROP (`OPEN_TAG = [0x75, 0x63, 0x78, 0x42]`; `ok_to_bridge == 1` is forbidden in v1 per `RFC-0001 SG-8`).
 
 ### 2.4 Open / SOS Wire Body Layout (`frame_type = 0x6`, `open_ver = 0x01`)
 `OPEN` frames are versioned and append-only from day one so SAR relays across firmware generations remain compatible (`RFC-0001 SG-9`). No variable CBOR parser is exposed to unauthenticated RF input.

@@ -47,6 +47,11 @@
     },
     {
       "expected_error": "InvalidFieldCombination",
+      "frame_hex": "07000000000016f735ac6cd8c308f2f175637842010002000000",
+      "name": "open_ok_to_bridge"
+    },
+    {
+      "expected_error": "InvalidFieldCombination",
       "frame_hex": "07000000000016e735ac6cd8c308f2f1ffffffff010002000000",
       "name": "open_wrong_dst_tag"
     },
