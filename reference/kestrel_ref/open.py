@@ -7,7 +7,6 @@ from dataclasses import dataclass
 import struct
 from typing import Optional
 
-from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
 from cryptography.hazmat.primitives.serialization import (
     Encoding,
@@ -80,20 +79,112 @@ MAX_LAT_E7 = 900_000_000
 MIN_LON_E7 = -1_800_000_000
 MAX_LON_E7 = 1_800_000_000
 
-# Canonical small-order Ed25519 points (order 1, 2, 4, 8) rejected by verify_strict.
-_SMALL_ORDER_ED25519: frozenset[bytes] = frozenset(
-    bytes.fromhex(h)
-    for h in (
-        "0100000000000000000000000000000000000000000000000000000000000000",
-        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
-        "0000000000000000000000000000000000000000000000000000000000000000",
-        "0000000000000000000000000000000000000000000000000000000000000080",
-        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
-        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
-        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
-        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
-    )
-)
+# Strict Ed25519 (RFC 8032 cofactorless + canonical A/R/S + small-order A/R rejection)
+# matching `ed25519_dalek::VerifyingKey::verify_strict` (B-1).
+_ED25519_P = (1 << 255) - 19
+_ED25519_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED25519_D = (-121665 * pow(121666, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+_ED25519_I = pow(2, (_ED25519_P - 1) // 4, _ED25519_P)
+_ED25519_BY = (4 * pow(5, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+_ED25519_BX = 15112221349535400772501151409588531511454012693041857206046113283949847762202
+_ED25519_BASE = (_ED25519_BX, _ED25519_BY, 1, (_ED25519_BX * _ED25519_BY) % _ED25519_P)
+_ED25519_IDENT = (0, 1, 1, 0)
+
+
+def _ed_point_add(
+    p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]
+) -> tuple[int, int, int, int]:
+    p = _ED25519_P
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % p
+    b = ((y1 + x1) * (y2 + x2)) % p
+    c = (t1 * 2 * _ED25519_D * t2) % p
+    d = (z1 * 2 * z2) % p
+    e = (b - a) % p
+    f = (d - c) % p
+    g = (d + c) % p
+    h = (b + a) % p
+    return ((e * f) % p, (g * h) % p, (f * g) % p, (e * h) % p)
+
+
+def _ed_point_mul(k: int, pt: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    res = _ED25519_IDENT
+    addend = pt
+    while k > 0:
+        if k & 1:
+            res = _ed_point_add(res, addend)
+        addend = _ed_point_add(addend, addend)
+        k >>= 1
+    return res
+
+
+def _ed_point_eq(p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]) -> bool:
+    p = _ED25519_P
+    x1, y1, z1, _ = p1
+    x2, y2, z2, _ = p2
+    return (x1 * z2 - x2 * z1) % p == 0 and (y1 * z2 - y2 * z1) % p == 0
+
+
+def _ed_decode_point_strict(enc: bytes) -> tuple[int, int, int, int]:
+    """Strictly decode a 32-byte Ed25519 point: canonical y < p, on curve, canonical x==0 sign,
+    and NOT small-order ([8]P != O)."""
+    if len(enc) != 32:
+        raise CryptoError("InvalidSignature")
+    p = _ED25519_P
+    y = int.from_bytes(enc, "little") & ((1 << 255) - 1)
+    x_sign = (enc[31] >> 7) & 1
+    if y >= p:
+        raise CryptoError("InvalidSignature")
+    y2 = (y * y) % p
+    u = (y2 - 1) % p
+    v = (_ED25519_D * y2 + 1) % p
+    v_inv = pow(v, p - 2, p)
+    x2 = (u * v_inv) % p
+    x = pow(x2, (p + 3) // 8, p)
+    if (x * x - x2) % p != 0:
+        x = (x * _ED25519_I) % p
+        if (x * x - x2) % p != 0:
+            raise CryptoError("InvalidSignature")
+    if x == 0 and x_sign == 1:
+        raise CryptoError("InvalidSignature")
+    if (x & 1) != x_sign:
+        x = p - x
+    pt = (x, y, 1, (x * y) % p)
+    # Reject all small-order points (order dividing 8), matching verify_strict.
+    if _ed_point_eq(_ed_point_mul(8, pt), _ED25519_IDENT):
+        raise CryptoError("InvalidSignature")
+    return pt
+
+
+def verify_ed25519_strict(open_pub: bytes, msg: bytes, sig: bytes) -> None:
+    """Strict Ed25519 verification matching `ed25519_dalek::VerifyingKey::verify_strict`:
+    canonical non-small-order A & R, canonical S < L, and exact cofactorless [S]B == R + [k]A."""
+    import hashlib
+
+    if len(open_pub) != 32 or len(sig) != 64:
+        raise CryptoError("InvalidSignature")
+    r_bytes = sig[:32]
+    s = int.from_bytes(sig[32:64], "little")
+    if s >= _ED25519_L:
+        raise CryptoError("InvalidSignature")
+    pt_a = _ed_decode_point_strict(open_pub)
+    pt_r = _ed_decode_point_strict(r_bytes)
+    k = int.from_bytes(hashlib.sha512(r_bytes + open_pub + msg).digest(), "little") % _ED25519_L
+    lhs = _ed_point_mul(s, _ED25519_BASE)
+    rhs = _ed_point_add(pt_r, _ed_point_mul(k, pt_a))
+    if not _ed_point_eq(lhs, rhs):
+        raise CryptoError("InvalidSignature")
+
+
+def _truncate_utf8_to_bytes(text: str, max_bytes: int) -> bytes:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return raw
+    end = max_bytes
+    while end > 0 and (raw[end] & 0xC0) == 0x80:
+        end -= 1
+    return raw[:end]
 
 
 def is_distress_kind(kind: int) -> bool:
@@ -330,13 +421,29 @@ class OpenIdentity:
             body.extend(struct.pack("<I", gps_utc))
         if challenge_echo is not None:
             body.extend(struct.pack("<I", challenge_echo))
-        body.extend(text.encode("utf-8"))
+        text_bytes = text.encode("utf-8")
+        fixed_overhead = (
+            len(hdr)
+            + len(body)
+            + (OPEN_DH_KEY_LEN if include_dh_key else 0)
+            + OPEN_PUB_LEN
+            + OPEN_SIG_LEN
+        )
+        eff_mtu = min(max_mtu, LORA_MAX_FRAME_LEN)
+        if fixed_overhead > eff_mtu:
+            raise CryptoError("FrameTooLarge")
+        max_text_len = eff_mtu - fixed_overhead
+        if len(text_bytes) > max_text_len:
+            if not urgent:
+                raise CryptoError("FrameTooLarge")
+            text_bytes = _truncate_utf8_to_bytes(text, max_text_len)
+        body.extend(text_bytes)
         if include_dh_key:
             body.extend(self.open_x25519)
         body.extend(self.open_pub)
 
         total = len(hdr) + len(body) + OPEN_SIG_LEN
-        if total > max_mtu or total > LORA_MAX_FRAME_LEN:
+        if total > eff_mtu:
             raise CryptoError("FrameTooLarge")
 
         sig_msg = DOMAIN_OPEN_SIG + immutable_header_slice(hdr) + bytes(body)
@@ -436,7 +543,14 @@ def verify_open_frame(
     if has_pos:
         if content_end - pos < OPEN_POSITION_LEN:
             raise CryptoError("TruncatedFrame")
-        position = OpenPosition.decode(body[pos : pos + OPEN_POSITION_LEN])
+        # @nobody PR 1 ruling: a bad or `src == POS_SRC_NONE` position block costs the position
+        # (`position = None`, never rendered as 0,0), NEVER the whole frame!
+        try:
+            cand = OpenPosition.decode(body[pos : pos + OPEN_POSITION_LEN])
+            if cand.src != POS_SRC_NONE:
+                position = cand
+        except CryptoError:
+            position = None
         pos += OPEN_POSITION_LEN
 
     gps_utc = None
@@ -477,14 +591,8 @@ def verify_open_frame(
     if pow_bits < min_pow:
         raise CryptoError("InvalidSignature")
 
-    if open_pub in _SMALL_ORDER_ED25519:
-        raise CryptoError("InvalidSignature")
-
     sig_msg = DOMAIN_OPEN_SIG + immutable_header_slice(frame) + frame[HEADER_LEN : len(frame) - OPEN_SIG_LEN]
-    try:
-        ed25519.Ed25519PublicKey.from_public_bytes(open_pub).verify(sig, sig_msg)
-    except (InvalidSignature, ValueError) as exc:
-        raise CryptoError("InvalidSignature") from exc
+    verify_ed25519_strict(open_pub, sig_msg, sig)
 
     return VerifiedOpenFrame(
         header=hdr,

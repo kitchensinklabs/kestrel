@@ -690,6 +690,7 @@ impl RegionProfile {
                 spreading_factor: 9,
                 coding_rate_denom: 5,
                 preamble_syms: 16,
+                sync_word_16: crate::wire::LORA_SYNC_WORD_SX126X,
                 max_tx_power_dbm: 22,
                 max_hourly_duty_permille: 1000,
                 max_dwell_ms: 400,
@@ -701,6 +702,7 @@ impl RegionProfile {
                 spreading_factor: 9,
                 coding_rate_denom: 5,
                 preamble_syms: 16,
+                sync_word_16: crate::wire::LORA_SYNC_WORD_SX126X,
                 max_tx_power_dbm: 22,
                 max_hourly_duty_permille: 1000,
                 max_dwell_ms: 400,
@@ -712,6 +714,7 @@ impl RegionProfile {
                 spreading_factor: 9,
                 coding_rate_denom: 5,
                 preamble_syms: 16,
+                sync_word_16: crate::wire::LORA_SYNC_WORD_SX126X,
                 max_tx_power_dbm: 14,
                 max_hourly_duty_permille: 100,
                 max_dwell_ms: 0,
@@ -723,6 +726,7 @@ impl RegionProfile {
                 spreading_factor: 9,
                 coding_rate_denom: 5,
                 preamble_syms: 16,
+                sync_word_16: crate::wire::LORA_SYNC_WORD_SX126X,
                 max_tx_power_dbm: 14,
                 max_hourly_duty_permille: 1000,
                 max_dwell_ms: 0,
@@ -773,6 +777,8 @@ pub struct SosRendezvousPreset {
     pub coding_rate_denom: u8,
     /// Preamble symbol count.
     pub preamble_syms: u16,
+    /// SX126x 16-bit LoRa sync word (`LORA_SYNC_WORD_SX126X = 0x5464`).
+    pub sync_word_16: u16,
     /// Maximum conducted TX power in dBm.
     pub max_tx_power_dbm: i8,
     /// Hourly TX duty-cycle cap in permille.
@@ -794,6 +800,7 @@ impl SosRendezvousPreset {
             spreading_factor: 10,
             coding_rate_denom: 5,
             preamble_syms: 16,
+            sync_word_16: crate::wire::LORA_SYNC_WORD_SX126X,
             max_tx_power_dbm: 10,
             max_hourly_duty_permille: 100,
             max_dwell_ms: 0,

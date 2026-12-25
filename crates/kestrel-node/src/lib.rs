@@ -1095,6 +1095,7 @@ impl<
         if hdr.hop_limit == 0
             || hdr.src_id == *self.identity.node_id()
             || hdr.frame_type == FrameType::LinkControl
+            || hdr.frame_type == FrameType::Open
         {
             return (0, None);
         }
@@ -3551,6 +3552,7 @@ impl<
             || hdr.hop_limit == 0
             || hdr.src_id == *self.identity.node_id()
             || hdr.frame_type == FrameType::LinkControl
+            || hdr.frame_type == FrameType::Open
         {
             return (0, None, RelayGrant::None, false);
         }

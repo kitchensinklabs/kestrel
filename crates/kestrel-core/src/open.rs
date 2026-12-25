@@ -321,6 +321,51 @@ impl OpenPosition {
         Ok(())
     }
 
+    /// Decode a 16-byte position block for receiver intake (`RFC-0002 §2.4` / `@nobody` ruling):
+    /// a truncated buffer still returns `Err(CryptoError::TruncatedFrame)`, whereas an out-of-range
+    /// coordinate, unknown `src > POS_SRC_MANUAL`, or `src == POS_SRC_NONE (0)` costs only the
+    /// position (`Ok(None)`, rendered as "no location", never `0,0`) and NEVER drops the frame.
+    pub fn decode_for_rx(bytes: &[u8]) -> Result<Option<Self>, CryptoError> {
+        let Some(b) = bytes.get(..OPEN_POSITION_LEN) else {
+            return Err(CryptoError::TruncatedFrame);
+        };
+        let lat_bytes: [u8; 4] = b
+            .get(0..4)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(CryptoError::TruncatedFrame)?;
+        let lon_bytes: [u8; 4] = b
+            .get(4..8)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(CryptoError::TruncatedFrame)?;
+        let alt_bytes: [u8; 2] = b
+            .get(8..10)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(CryptoError::TruncatedFrame)?;
+        let acc_bytes: [u8; 2] = b
+            .get(10..12)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(CryptoError::TruncatedFrame)?;
+        let age_bytes: [u8; 2] = b
+            .get(12..14)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(CryptoError::TruncatedFrame)?;
+        let src = *b.get(14).ok_or(CryptoError::TruncatedFrame)?;
+        let precision_flags = *b.get(15).ok_or(CryptoError::TruncatedFrame)?;
+        let pos = Self {
+            lat_e7: i32::from_le_bytes(lat_bytes),
+            lon_e7: i32::from_le_bytes(lon_bytes),
+            alt_m: i16::from_le_bytes(alt_bytes),
+            acc_m: u16::from_le_bytes(acc_bytes),
+            fix_age_s: u16::from_le_bytes(age_bytes),
+            src,
+            precision_flags,
+        };
+        if pos.src == POS_SRC_NONE || pos.validate().is_err() {
+            return Ok(None);
+        }
+        Ok(Some(pos))
+    }
+
     /// Decode and validate from 16 little-endian bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, CryptoError> {
         let Some(b) = bytes.get(..OPEN_POSITION_LEN) else {
@@ -630,9 +675,10 @@ impl OpenIdentity {
         &self.open_x25519
     }
 
-    /// 32-byte X25519 private scalar (internal crate/node use for post-SOS `Noise_IK` window).
+    /// 32-byte X25519 private scalar (crate-internal only; used for post-SOS `Noise_IK` window).
     #[must_use]
-    pub const fn open_x_priv(&self) -> &[u8; 32] {
+    #[allow(dead_code)]
+    pub(crate) const fn open_x_priv(&self) -> &[u8; 32] {
         &self.open_x_priv
     }
 
@@ -650,11 +696,25 @@ impl OpenIdentity {
     }
 
     /// Build and sign a single `OPEN` (`frame_type = 0x6`) wire frame into `out`.
+    ///
+    /// For `DISTRESS`-family kinds (`bit 7 == 1`), overly long UTF-8 text is cleanly truncated at
+    /// a valid UTF-8 character boundary so emergency transmissions never fail to build due to text
+    /// length (`RFC-0002 §2.4`). Non-urgent kinds return `Err(CryptoError::FrameTooLarge)`.
     pub fn build_frame(
         &self,
         params: &OpenFrameParams<'_>,
         max_mtu: usize,
         out: &mut [u8],
+    ) -> Result<usize, CryptoError> {
+        self.build_frame_inner(params, max_mtu, out, is_distress_kind(params.kind))
+    }
+
+    fn build_frame_inner(
+        &self,
+        params: &OpenFrameParams<'_>,
+        max_mtu: usize,
+        out: &mut [u8],
+        allow_text_truncation: bool,
     ) -> Result<usize, CryptoError> {
         validate_open_kind_invariants(
             params.kind,
@@ -708,16 +768,28 @@ impl OpenIdentity {
         } else {
             0
         });
-        let total = HEADER_LEN
+        let overhead = HEADER_LEN
             .checked_add(OPEN_PREFIX_LEN)
             .and_then(|n| n.checked_add(params.ext.len()))
             .and_then(|n| n.checked_add(opt_len))
-            .and_then(|n| n.checked_add(params.text.len()))
             .and_then(|n| n.checked_add(OPEN_PUB_LEN + OPEN_SIG_LEN))
             .ok_or(CryptoError::FrameTooLarge)?;
-        if total > max_mtu || total > LORA_MAX_FRAME_LEN || total > out.len() {
+        let budget = max_mtu.min(LORA_MAX_FRAME_LEN).min(out.len());
+        if overhead > budget {
             return Err(CryptoError::FrameTooLarge);
         }
+        let max_text_len = budget - overhead;
+        let effective_text = if params.text.len() > max_text_len {
+            if !allow_text_truncation {
+                return Err(CryptoError::FrameTooLarge);
+            }
+            truncate_utf8_to_bytes(params.text, max_text_len)
+        } else {
+            params.text
+        };
+        let total = overhead
+            .checked_add(effective_text.len())
+            .ok_or(CryptoError::FrameTooLarge)?;
 
         let hdr = FrameHeader {
             hop_limit: params.hop_start,
@@ -737,7 +809,9 @@ impl OpenIdentity {
         };
         hdr.encode(out).map_err(|_| CryptoError::FrameTooLarge)?;
 
-        let pos = write_open_body_without_sig(self, params, flags, out)?;
+        let mut eff_params = *params;
+        eff_params.text = effective_text;
+        let pos = write_open_body_without_sig(self, &eff_params, flags, out)?;
         debug_assert_eq!(pos + OPEN_SIG_LEN, total);
 
         let sig = sign_open_transcript(self, out.get(..pos).ok_or(CryptoError::FrameTooLarge)?)?;
@@ -749,11 +823,16 @@ impl OpenIdentity {
     }
 
     /// Build a `DISTRESS` transmission with §17 Line 5 opportunistic `open_x25519` carriage:
-    /// - If `battery_critical == true` (last gasp): emits a single frame (inline DH only if it fits,
-    ///   never splitting into a 2-frame pair so endurance outranks escalation).
-    /// - Otherwise, attempts to fit `open_x25519` inline in Frame 1 (`255 B` LoRa MTU).
-    /// - If text requires the space, emits Frame 1 (`DISTRESS` without DH, `seq`) followed by a
-    ///   bound Frame 2 (`DISTRESS_KEY` with `open_x25519`, same `incident_id`, `seq + 1`).
+    /// - First attempts to fit full text + `open_x25519` inline in Frame 1 (`255 B` LoRa MTU)
+    ///   without truncating text.
+    /// - If text requires the space, emits Frame 1 without DH (truncating text cleanly at a UTF-8
+    ///   char boundary only if text alone exceeds the `255 B` Frame-1 budget, so `DISTRESS` never
+    ///   fails to build).
+    /// - If `battery_critical == true` (last gasp) or `kind == OPEN_KIND_DISTRESS_TEST` (drill
+    ///   ruling): stays single-frame (`Single { dh_inline: false }`) and never emits a 2-frame
+    ///   `DISTRESS_KEY` pair.
+    /// - Otherwise emits bound Frame 2 (`DISTRESS_KEY` with `open_x25519`, same `incident_id`,
+    ///   `seq + 1`).
     pub fn build_distress_opportunistic(
         &self,
         params: &OpenFrameParams<'_>,
@@ -765,20 +844,21 @@ impl OpenIdentity {
         }
         let mut with_dh = *params;
         with_dh.include_dh_key = true;
-        if let Ok(len) = self.build_frame(&with_dh, LORA_MAX_FRAME_LEN, frame1_out) {
+        if let Ok(len) = self.build_frame_inner(&with_dh, LORA_MAX_FRAME_LEN, frame1_out, false) {
             return Ok(DistressBuildOutcome::Single {
                 frame1_len: len,
                 dh_inline: true,
             });
         }
 
-        // Inline DH did not fit; build Frame 1 without DH (never truncating user text).
+        // Inline DH did not fit with full text; build Frame 1 without DH (UTF-8 char-boundary
+        // truncation only if text alone exceeds the 255 B LoRa frame budget).
         let mut no_dh = *params;
         no_dh.include_dh_key = false;
-        let frame1_len = self.build_frame(&no_dh, LORA_MAX_FRAME_LEN, frame1_out)?;
+        let frame1_len = self.build_frame_inner(&no_dh, LORA_MAX_FRAME_LEN, frame1_out, true)?;
 
-        // At battery floor / last-gasp, stay single-frame.
-        if params.battery_critical {
+        // At battery floor / last-gasp, or for DISTRESS_TEST drills, stay single-frame.
+        if params.battery_critical || params.kind == OPEN_KIND_DISTRESS_TEST {
             return Ok(DistressBuildOutcome::Single {
                 frame1_len,
                 dh_inline: false,
@@ -812,6 +892,17 @@ impl OpenIdentity {
             frame2_len,
         })
     }
+}
+
+fn truncate_utf8_to_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.get(..end).unwrap_or("")
 }
 
 fn write_open_body_without_sig(
@@ -1080,12 +1171,12 @@ fn parse_open_optional_content(
         if content_end - pos < OPEN_POSITION_LEN {
             return Err(CryptoError::TruncatedFrame);
         }
-        let p = OpenPosition::decode(
+        let p = OpenPosition::decode_for_rx(
             body.get(pos..pos + OPEN_POSITION_LEN)
                 .ok_or(CryptoError::TruncatedFrame)?,
         )?;
         pos += OPEN_POSITION_LEN;
-        Some(p)
+        p
     } else {
         None
     };

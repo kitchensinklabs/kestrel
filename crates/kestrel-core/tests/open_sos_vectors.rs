@@ -16,15 +16,16 @@
 
 use kestrel_core::crypto::CryptoError;
 use kestrel_core::open::{
-    compute_open_tag, parse_open_pre_verify, verify_open_frame, DistressBuildOutcome,
-    OpenFrameParams, OpenIdentity, OpenPosition, OPEN_FLAG_HAS_DH_KEY, OPEN_FLAG_HAS_POSITION,
-    OPEN_KIND_DISTRESS, OPEN_KIND_DISTRESS_CANCEL, OPEN_KIND_DISTRESS_KEY, OPEN_KIND_DISTRESS_TEST,
-    OPEN_KIND_INTERROGATE, OPEN_KIND_TEXT, OPEN_KIND_URGENT, OPEN_TEXT_POW_MIN_BITS, POS_SRC_GNSS,
-    POS_SRC_MANUAL,
+    compute_open_tag, derive_open_src_id, parse_open_pre_verify, verify_open_frame,
+    DistressBuildOutcome, OpenFrameParams, OpenIdentity, OpenPosition, OPEN_FLAG_HAS_DH_KEY,
+    OPEN_FLAG_HAS_POSITION, OPEN_KIND_DISTRESS, OPEN_KIND_DISTRESS_CANCEL, OPEN_KIND_DISTRESS_KEY,
+    OPEN_KIND_DISTRESS_TEST, OPEN_KIND_INTERROGATE, OPEN_KIND_TEXT, OPEN_KIND_URGENT,
+    OPEN_PREFIX_LEN, OPEN_TEXT_POW_MIN_BITS, POS_SRC_GNSS, POS_SRC_MANUAL, POS_SRC_NONE,
 };
 use kestrel_core::routing::{HwBand, RegionId, RegionProfile, SosRendezvousPreset};
 use kestrel_core::wire::{
-    FrameHeader, FrameType, WireError, HEADER_LEN, LORA_MAX_FRAME_LEN, OPEN_TAG,
+    immutable_header_slice, FrameHeader, FrameType, WireError, HEADER_LEN, LORA_MAX_FRAME_LEN,
+    LORA_SYNC_WORD_SX126X, OPEN_TAG,
 };
 
 const ED_SEED: [u8; 32] = [0x11u8; 32];
@@ -515,11 +516,13 @@ fn immutable_sos_rendezvous_presets_and_hw_band_table() {
     assert_eq!(us.bandwidth_khz, 500.0);
     assert_eq!(us.spreading_factor, 9);
     assert_eq!(us.max_dwell_ms, 400);
+    assert_eq!(us.sync_word_16, LORA_SYNC_WORD_SX126X);
     assert_eq!(us.hw_band, HwBand::SubGhz868_915);
 
     let au = RegionProfile::for_region(RegionId::Au915Wide500k).sos_rendezvous();
     assert_eq!(au.frequency_hz, 916_800_000);
     assert_eq!(au.bandwidth_khz, 500.0);
+    assert_eq!(au.sync_word_16, LORA_SYNC_WORD_SX126X);
     assert_eq!(au.hw_band, HwBand::SubGhz868_915);
 
     // Both EU868_G3 and EU868_G1 MUST rendezvous on EU868_G3 (869.525 MHz, 10% duty).
@@ -529,15 +532,306 @@ fn immutable_sos_rendezvous_presets_and_hw_band_table() {
     assert_eq!(eu3.frequency_hz, 869_525_000);
     assert_eq!(eu3.bandwidth_khz, 125.0);
     assert_eq!(eu3.max_hourly_duty_permille, 100);
+    assert_eq!(eu3.sync_word_16, LORA_SYNC_WORD_SX126X);
 
     let b433 = SosRendezvousPreset::for_433_native();
     assert_eq!(b433.frequency_hz, 434_475_000);
     assert_eq!(b433.bandwidth_khz, 125.0);
     assert_eq!(b433.spreading_factor, 10);
     assert_eq!(b433.max_hourly_duty_permille, 100);
+    assert_eq!(b433.sync_word_16, LORA_SYNC_WORD_SX126X);
     assert_eq!(b433.hw_band, HwBand::SubGhz433);
+    assert_eq!(
+        RegionProfile::for_region(RegionId::BenchUnlicensed)
+            .sos_rendezvous()
+            .sync_word_16,
+        LORA_SYNC_WORD_SX126X
+    );
     assert_eq!(HwBand::SubGhz868_915.as_str(), "868_915");
     assert_eq!(HwBand::SubGhz433.as_str(), "433");
     assert_eq!(HwBand::SubGhz470.as_str(), "470");
     assert_eq!(HwBand::BleOnly.as_str(), "ble_only");
+}
+
+#[test]
+fn pr1_b1_strict_ed25519_negative_vectors_and_spec_rulings() {
+    let id0 = OpenIdentity::derive_from_seeds(&ED_SEED, &X_SEED, 0).unwrap();
+    let id12 = OpenIdentity::derive_from_seeds(&ED_SEED, &X_SEED, POW12_GEN).unwrap();
+    let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+
+    let n_base = id12
+        .build_frame(
+            &OpenFrameParams {
+                epoch: 1,
+                seq: 1,
+                hop_start: 3,
+                kind: OPEN_KIND_TEXT,
+                incident_id: [0; 8],
+                secs_since_activation: 0,
+                batt_pct: 90,
+                battery_critical: false,
+                triage: [0, 0],
+                ext: &[],
+                position: None,
+                gps_utc: None,
+                challenge_echo: None,
+                text: "b1-strict",
+                include_dh_key: false,
+            },
+            LORA_MAX_FRAME_LEN,
+            &mut buf,
+        )
+        .unwrap();
+    let base = &buf[..n_base];
+    assert!(verify_open_frame(base, LORA_MAX_FRAME_LEN, OPEN_TEXT_POW_MIN_BITS).is_ok());
+
+    // B-1 vector 1: Order-2 small-order torsion point A = T2, R = T2, S = 0.
+    // Loose cofactored verifiers (8*[S]B == 8*R + 8*[k]A == O) accept this; verify_strict MUST reject!
+    let mut order2 = [0xFFu8; 32];
+    order2[0] = 0xEC;
+    order2[31] = 0x7F;
+    let src_t2 = derive_open_src_id(&order2).unwrap();
+    let mut forged_t2 = base.to_vec();
+    forged_t2[8..16].copy_from_slice(&src_t2);
+    let pub_off = forged_t2.len() - 96;
+    forged_t2[pub_off..pub_off + 32].copy_from_slice(&order2);
+    forged_t2[pub_off + 32..pub_off + 64].copy_from_slice(&order2);
+    forged_t2[pub_off + 64..].fill(0);
+    assert!(parse_open_pre_verify(&forged_t2, LORA_MAX_FRAME_LEN).is_ok());
+    assert_eq!(
+        verify_open_frame(&forged_t2, LORA_MAX_FRAME_LEN, 0),
+        Err(CryptoError::InvalidSignature)
+    );
+
+    // B-1 vector 2: Valid open_pub with small-order R = order-2 torsion point.
+    let mut bad_r_small = base.to_vec();
+    bad_r_small[pub_off + 32..pub_off + 64].copy_from_slice(&order2);
+    assert_eq!(
+        verify_open_frame(&bad_r_small, LORA_MAX_FRAME_LEN, 0),
+        Err(CryptoError::InvalidSignature)
+    );
+
+    // B-1 vector 3: Valid open_pub with non-canonical R (y == p = 2^255 - 19).
+    let mut non_canon_y = [0xFFu8; 32];
+    non_canon_y[0] = 0xED;
+    non_canon_y[31] = 0x7F;
+    let mut bad_r_canon = base.to_vec();
+    bad_r_canon[pub_off + 32..pub_off + 64].copy_from_slice(&non_canon_y);
+    assert_eq!(
+        verify_open_frame(&bad_r_canon, LORA_MAX_FRAME_LEN, 0),
+        Err(CryptoError::InvalidSignature)
+    );
+
+    // B-1 vector 4: Non-canonical S >= L (set top bits so S > L; also test S_valid + L).
+    let l_le: [u8; 32] = [
+        0xED, 0xD3, 0xF5, 0x5C, 0x1A, 0x63, 0x12, 0x58, 0xD6, 0x9C, 0xF7, 0xA2, 0xDE, 0xF9, 0xDE,
+        0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x10,
+    ];
+    let mut bad_s = base.to_vec();
+    let mut carry = 0u16;
+    for i in 0..32 {
+        let sum = u16::from(bad_s[pub_off + 64 + i]) + u16::from(l_le[i]) + carry;
+        bad_s[pub_off + 64 + i] = (sum & 0xFF) as u8;
+        carry = sum >> 8;
+    }
+    assert_eq!(
+        verify_open_frame(&bad_s, LORA_MAX_FRAME_LEN, 0),
+        Err(CryptoError::InvalidSignature)
+    );
+
+    // Ruling: DISTRESS_TEST (0x84) NEVER emits a 2-frame DISTRESS_KEY pair even when
+    // battery_critical == false and text exceeds the inline-DH budget!
+    let mut f1 = [0u8; LORA_MAX_FRAME_LEN];
+    let mut f2 = [0u8; LORA_MAX_FRAME_LEN];
+    let drill_text = "Field drill long text exceeding inline DH budget on 255 byte LoRa MTU!!!";
+    let valid_pos = OpenPosition {
+        lat_e7: 377_749_295,
+        lon_e7: -1_224_194_155,
+        alt_m: 1200,
+        acc_m: 5,
+        fix_age_s: 3,
+        src: POS_SRC_GNSS,
+        precision_flags: 0,
+    };
+    let drill_out = id0
+        .build_distress_opportunistic(
+            &OpenFrameParams {
+                epoch: 1,
+                seq: 20,
+                hop_start: 7,
+                kind: OPEN_KIND_DISTRESS_TEST,
+                incident_id: [0xD4; 8],
+                secs_since_activation: 0,
+                batt_pct: 95,
+                battery_critical: false,
+                triage: [0, 0],
+                ext: &[],
+                position: Some(valid_pos),
+                gps_utc: Some(1_798_155_000),
+                challenge_echo: None,
+                text: drill_text,
+                include_dh_key: true,
+            },
+            &mut f1,
+            &mut f2,
+        )
+        .unwrap();
+    match drill_out {
+        DistressBuildOutcome::Single {
+            frame1_len,
+            dh_inline,
+        } => {
+            assert!(!dh_inline);
+            let vd = verify_open_frame(&f1[..frame1_len], LORA_MAX_FRAME_LEN, 12).unwrap();
+            assert_eq!(vd.parsed.kind, OPEN_KIND_DISTRESS_TEST);
+            assert_eq!(vd.parsed.text, drill_text);
+            assert!(vd.parsed.open_x25519.is_none());
+        }
+        DistressBuildOutcome::Pair { .. } => {
+            panic!("DISTRESS_TEST drills must never emit a 2-frame DISTRESS_KEY pair");
+        }
+    }
+
+    // Ruling: DISTRESS with 300-byte multibyte UTF-8 text MUST NOT fail to build; cleanly
+    // truncates at a valid UTF-8 character boundary and verifies cleanly.
+    let mut long_utf8 = String::new();
+    for _ in 0..80 {
+        long_utf8.push_str("🚨SOS");
+    }
+    assert!(long_utf8.len() > 300);
+    let trunc_out = id0
+        .build_distress_opportunistic(
+            &OpenFrameParams {
+                epoch: 1,
+                seq: 21,
+                hop_start: 7,
+                kind: OPEN_KIND_DISTRESS,
+                incident_id: [0xE5; 8],
+                secs_since_activation: 60,
+                batt_pct: 50,
+                battery_critical: false,
+                triage: [1, 1],
+                ext: &[],
+                position: Some(valid_pos),
+                gps_utc: Some(1_798_155_060),
+                challenge_echo: None,
+                text: &long_utf8,
+                include_dh_key: true,
+            },
+            &mut f1,
+            &mut f2,
+        )
+        .unwrap();
+    match trunc_out {
+        DistressBuildOutcome::Pair {
+            frame1_len,
+            frame2_len,
+        } => {
+            assert!(frame1_len <= LORA_MAX_FRAME_LEN);
+            assert_eq!(frame2_len, 173);
+            let v1 = verify_open_frame(&f1[..frame1_len], LORA_MAX_FRAME_LEN, 12).unwrap();
+            assert_ne!(v1.parsed.text, "");
+            assert!(long_utf8.starts_with(v1.parsed.text));
+        }
+        DistressBuildOutcome::Single { .. } => {
+            panic!("expected truncated Frame 1 + DISTRESS_KEY Frame 2 pair");
+        }
+    }
+
+    // Ruling: DISTRESS receiver accepts hop_start <= 7 (e.g. 5).
+    let n_hop5 = id0
+        .build_frame(
+            &OpenFrameParams {
+                epoch: 1,
+                seq: 22,
+                hop_start: 5,
+                kind: OPEN_KIND_DISTRESS,
+                incident_id: [0xF6; 8],
+                secs_since_activation: 0,
+                batt_pct: 70,
+                battery_critical: false,
+                triage: [0, 0],
+                ext: &[],
+                position: None,
+                gps_utc: None,
+                challenge_echo: None,
+                text: "hop5",
+                include_dh_key: false,
+            },
+            LORA_MAX_FRAME_LEN,
+            &mut buf,
+        )
+        .unwrap();
+    assert_eq!(
+        verify_open_frame(&buf[..n_hop5], LORA_MAX_FRAME_LEN, 12)
+            .unwrap()
+            .parsed
+            .header
+            .hop_start,
+        5
+    );
+
+    // Ruling: Bad position block (src == POS_SRC_NONE, src == 9, or out-of-range lat_e7)
+    // costs the position (position == None, never 0,0) and NEVER drops the signed frame!
+    let n_pos_base = id0
+        .build_frame(
+            &OpenFrameParams {
+                epoch: 1,
+                seq: 23,
+                hop_start: 7,
+                kind: OPEN_KIND_DISTRESS,
+                incident_id: [0xAB; 8],
+                secs_since_activation: 10,
+                batt_pct: 60,
+                battery_critical: false,
+                triage: [0, 0],
+                ext: &[],
+                position: Some(valid_pos),
+                gps_utc: None,
+                challenge_echo: None,
+                text: "keep-frame",
+                include_dh_key: false,
+            },
+            LORA_MAX_FRAME_LEN,
+            &mut buf,
+        )
+        .unwrap();
+    let pos_off = HEADER_LEN + OPEN_PREFIX_LEN;
+    for (desc, mutate) in [
+        (
+            "src=NONE",
+            Box::new(|p: &mut [u8]| {
+                p[14] = POS_SRC_NONE;
+            }) as Box<dyn Fn(&mut [u8])>,
+        ),
+        (
+            "src=9",
+            Box::new(|p: &mut [u8]| {
+                p[14] = 9;
+            }),
+        ),
+        (
+            "lat>90deg",
+            Box::new(|p: &mut [u8]| {
+                p[0..4].copy_from_slice(&900_000_001i32.to_le_bytes());
+            }),
+        ),
+    ] {
+        let mut frame = buf[..n_pos_base].to_vec();
+        mutate(&mut frame[pos_off..pos_off + 16]);
+        // Re-sign the mutated frame legitimately with id0 to emulate a buggy sender.
+        let sig_off = frame.len() - 64;
+        let mut msg = Vec::new();
+        msg.extend_from_slice(b"kestrel-v1-open-sig");
+        msg.extend_from_slice(immutable_header_slice(&frame).unwrap());
+        msg.extend_from_slice(&frame[HEADER_LEN..sig_off]);
+        let sig = id0.sign(&msg);
+        frame[sig_off..].copy_from_slice(&sig);
+
+        let v = verify_open_frame(&frame, LORA_MAX_FRAME_LEN, 12)
+            .unwrap_or_else(|e| panic!("bad position ({desc}) must not drop frame: {e:?}"));
+        assert_eq!(v.parsed.position, None, "case {desc} must yield None");
+        assert_eq!(v.parsed.text, "keep-frame");
+    }
 }
