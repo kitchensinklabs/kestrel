@@ -70,7 +70,7 @@ This exact 20-byte slice (`&frame[6..26]`) is authenticated verbatim as part of 
 | `6` | `ver_type` | `u8` | Bits `7..4`: protocol `version` (`0x1` for Kestrel v1; any other value -> DROP). Bits `3..0`: `frame_type` (see §2.3). |
 | `7` | `imm_flags` | `u8` | Bits `0..2`: `hop_start` (`0..7`). Bit `3`: `want_ack` (`0x08`). Bit `4`: `ok_to_bridge` (`0x10`). Bit `5`: `is_broadcast` (`0x20`). Bits `6..7`: `qos_class` (`0`=Background, `1`=Normal, `2`=High, `3`=Urgent). |
 | `8..15` | `src_id` | `[u8; 8]` | 64-bit cryptographic `NodeId` of originator (`RFC-0003 §2`). MUST NOT be `0x00*8` or `0xFF*8` (else DROP). |
-| `16..19` | `dst_tag` | `[u8; 4]` | Unicast (`DM_*`, `ACK_RECEIPT`, `LINK_CONTROL`): `dst_id[0..4]`. Group (`GROUP_DATA`): `BLAKE2s-256("kestrel-v1-group-tag" \|\| group_id)[0..4]`. Broadcast Beacon: `0xFFFFFFFF`. |
+| `16..19` | `dst_tag` | `[u8; 4]` | Unicast (`DM_*`, `ACK_RECEIPT`, `LINK_CONTROL`): `dst_id[0..4]`. Group (`GROUP_DATA`): `BLAKE2s-256("kestrel-v1-group-tag" \|\| group_id)[0..4]`. Broadcast Beacon: `0xFFFFFFFF`. Open/SOS (`OPEN`): `OPEN_TAG = BLAKE2s-256("kestrel-v1-open-tag")[0..4] = [0x75, 0x63, 0x78, 0x42]`. |
 | `20..21` | `epoch` | `u16` LE | Originator's persisted monotonic epoch counter (`1..65535`). `epoch == 0` is INVALID and MUST be dropped on RX. |
 | `22..25` | `seq` | `u32` LE | Originator's monotonic per-epoch sequence counter (`1..2^32-1`). `seq == 0` is INVALID and MUST be dropped on RX. |
 
@@ -84,19 +84,65 @@ This exact 20-byte slice (`&frame[6..26]`) is authenticated verbatim as part of 
 | `0x3` | `BEACON_IDENTITY` | `1` (required) | `ed25519_pub(32) \|\| x25519_pub(32) \|\| meta_cbor(0..101) \|\| ed25519_sig(64)` | 0..101 B metadata |
 | `0x4` | `ACK_RECEIPT` | `0` (required) | `ciphertext(ack_body) \|\| tag(16)` | Fixed 10–24 B plaintext |
 | `0x5` | `LINK_CONTROL` | `0` or `1` | `probe_body(1) \|\| ed25519_sig(64)` (91 B total; `hop_start == 0, hop_limit == 0` required) | 1 B probe type (`0x01`) + 64 B Ed25519 sig |
-| `0x6..0xF` | Reserved | — | MUST be dropped by v1 nodes | — |
+| `0x6` | `OPEN` | `1` (required) | Fixed-layout v1 Open/SOS core + optional blocks + `ext` + UTF-8 `text` + `[open_x25519(32)] \|\| open_pub(32) \|\| ed25519_sig(64)` (§2.4) | Up to 255 B LoRa MTU (`DISTRESS`); 141..255 B total |
+| `0x7..0xF` | Reserved | — | MUST be dropped by v1 nodes | — |
 
 **Strict Header Cross-Field Validation (Pre-Crypto Gate):**
 Receivers MUST reject frames before allocating crypto or dedup state if any of the following fail:
 1. `frame.len() < 26` or `frame.len() > profile_mtu`.
 2. `(frame[0] & 0xF0) != 0` or `(frame[1] & 0xFC) != 0`.
-3. `(frame[6] >> 4) != 0x1` or `(frame[6] & 0x0F) > 0x5`.
+3. `(frame[6] >> 4) != 0x1` or `(frame[6] & 0x0F) > 0x6`.
 4. `hop_limit > hop_start`.
 5. `src_id == [0; 8]` or `src_id == [0xFF; 8]`.
 6. `epoch == 0` or `seq == 0`.
 7. `frame_type == LINK_CONTROL` and (`hop_start != 0` or `hop_limit != 0`).
-8. `is_broadcast` bit does not match the frame type's requirement in §2.3 (e.g., `DM_DATA` or `ACK_RECEIPT` with `is_broadcast == 1` -> DROP).
+8. `is_broadcast` bit does not match the frame type's requirement in §2.3 (e.g., `DM_DATA` or `ACK_RECEIPT` with `is_broadcast == 1` -> DROP; `OPEN` with `is_broadcast == 0` -> DROP).
 9. `frame_type == ACK_RECEIPT` and `want_ack == 1` -> DROP (prevents ACK-to-ACK loops at wire validation).
+10. `frame_type == OPEN` and (`want_ack == 1` or `ok_to_bridge == 1` or `dst_tag != OPEN_TAG`) -> DROP (`OPEN_TAG = [0x75, 0x63, 0x78, 0x42]`; `ok_to_bridge == 1` is forbidden in v1 per `RFC-0001 SG-8`).
+
+### 2.4 Open / SOS Wire Body Layout (`frame_type = 0x6`, `open_ver = 0x01`)
+`OPEN` frames are versioned and append-only from day one so SAR relays across firmware generations remain compatible (`RFC-0001 SG-9`). No variable CBOR parser is exposed to unauthenticated RF input.
+
+**Fixed-Order Body Layout (`frame[26..]`):**
+
+| Section | Field | Size (B) | Encoding & Normative Rules |
+|---|---|---:|---|
+| Mandatory Prefix (`19 B`) | `open_ver` | `1` | `0x01` (any other version -> DROP). |
+| | `kind` | `1` | Bit 7 (`0x80`) = DISTRESS-family urgent class. Defined kinds below; `0x00` and `0x80` are invalid (-> DROP). |
+| | `flags` | `1` | Bit 0 (`0x01`): `HAS_POSITION`. Bit 1 (`0x02`): `HAS_GPS_TIME`. Bit 2 (`0x04`): `BATTERY_CRITICAL`. Bit 3 (`0x08`): `HAS_CHALLENGE_ECHO`. Bit 4 (`0x10`): `HAS_DH_KEY`. Bits `5..7` (`0xE0`): reserved, MUST be `0` in `open_ver == 0x01` (-> DROP). |
+| | `incident_id` | `8` | Random 64-bit identifier per `DISTRESS` activation (non-zero for DISTRESS family and `INTERROGATE`; MUST be `0` for `TEXT` and `URGENT`). |
+| | `secs_since_activation` | `4` | `u32` LE elapsed seconds since incident activation (persisted across reboots for active `DISTRESS`; `0` for `TEXT`/`URGENT`). |
+| | `batt_pct` | `1` | `0..=100` percent, or `0xFF` = unknown. |
+| | `triage` | `2` | `[u8; 2]` compact coded triage fields (people count, injury, mobility; `[0, 0]` when unused). |
+| | `ext_len` | `1` | Length `L` (`0..=255`) of opaque append-only extension block immediately following `ext_len`. **v1 parsers MUST skip `ext[..L]` cleanly**; the extension bytes ARE covered by the Ed25519 signature. |
+| Extension (`L B`) | `ext` | `L` | Opaque versioned extension bytes (future fields append here). |
+| Optional (`16 B`) | `position` | `16` | Present iff `HAS_POSITION == 1`. Fixed layout: `lat_e7 (i32 LE)` \|\| `lon_e7 (i32 LE)` \|\| `alt_m (i16 LE)` \|\| `acc_m (u16 LE)` \|\| `fix_age_s (u16 LE)` \|\| `src (u8: 0=none, 1=GNSS, 2=manual)` \|\| `precision_flags (u8: fix quality/staleness flags only; never coarsens DISTRESS)`. **Receiver rule:** a bad position field (`src == 0`, `src > 2`, or lat/lon outside `-900_000_000..=900_000_000` / `-1_800_000_000..=1_800_000_000`) costs the position (`position = None`, rendered as "no location", never `0,0`), **NEVER** the whole frame. |
+| Optional (`4 B`) | `gps_utc` | `4` | Present iff `HAS_GPS_TIME == 1`. `u32` LE UTC Unix timestamp. |
+| Optional (`4 B`) | `challenge_echo` | `4` | Present iff `HAS_CHALLENGE_ECHO == 1`. `u32` LE echoed responder liveness nonce (for `INTERROGATE`, carries the responder's challenge nonce). |
+| Variable | `text` | `0..N` | Bounded UTF-8 bytes (`core::str::from_utf8` MUST succeed). |
+| Trailer (`96` or `128 B`) | `open_x25519` | `32` | Present iff `HAS_DH_KEY == 1` (permitted on DISTRESS-family frames only; MUST pass RFC 7748 low-order rejection). |
+| | `open_pub` | `32` | Sender's Ed25519 open public key (`RFC-0003 §6`). |
+| | `sig` | `64` | `Ed25519(open_ik, "kestrel-v1-open-sig" \|\| frame[6..26] \|\| frame[26..frame.len()-64])`. |
+
+**Defined `kind` Codes & Pre-Crypto Gate Coupling:**
+
+| Code | Name | Urgent (`bit 7`) | Required `qos_class` | `hop_start` Bound | Kind-Specific Invariants |
+|---:|---|---:|---:|---|---|
+| `0x01` | `TEXT` | `0` | `0` (Background) | `<= 3` | `HAS_POSITION == 0`, `HAS_DH_KEY == 0`, `incident_id == 0` |
+| `0x02` | `URGENT` | `0` | `1` (Normal) | `<= 3` | `HAS_DH_KEY == 0`, `incident_id == 0` |
+| `0x03` | `INTERROGATE` | `0` | `1` (Normal) | `<= 3` | `HAS_CHALLENGE_ECHO == 1`, `HAS_DH_KEY == 0`, `incident_id != 0` |
+| `0x04` | `RESPONDER_ATTESTED` | `0` | `0` (Background) | `<= 3` | Reserved for future SAR-org attestation |
+| `0x81` | `DISTRESS` | `1` | `3` (Urgent) | Senders set `7`; receivers accept `<= 7` | `incident_id != 0`; uses full `255 B` LoRa MTU; carries `open_x25519` inline whenever it fits; oversized text truncates cleanly on a UTF-8 boundary so SOS never fails to build |
+| `0x82` | `DISTRESS_KEY` | `1` | `3` (Urgent) | Senders set `7`; receivers accept `<= 7` | `incident_id != 0`, `HAS_DH_KEY == 1`; opportunistic Frame 2 companion (`173 B` minimal) for real `DISTRESS` only |
+| `0x83` | `DISTRESS_CANCEL` | `1` | `3` (Urgent) | Senders set `7`; receivers accept `<= 7` | `incident_id != 0`; honest signed cancel bound to `incident_id` |
+| `0x84` | `DISTRESS_TEST` | `1` | `3` (Urgent) | Senders set `7`; receivers accept `<= 7` | `incident_id != 0`; drill frame, same relay path, no loud alarm, **never splits into a 2-frame `DISTRESS_KEY` pair** |
+| Other `0x05..=0x7F` | Unknown Non-Urgent | `0` | `0` or `1` | `<= 3` | Verified frames relayed within TEXT/OPEN budget; not rendered |
+| Other `0x85..=0xFF` | Unknown Urgent | `1` | `3` (Urgent) | `<= 7` | Verified frames relayed within DISTRESS budget; shown as "unknown distress-class message" |
+
+**Exact LoRa Byte Budgets (`26 B header + 19 B prefix + 32 B open_pub + 64 B sig = 141 B` base):**
+- `TEXT` (no optional blocks): `141 B` overhead (`81 B` text at `222 B` cap; `114 B` at `255 B` MTU).
+- `DISTRESS` with position (`16 B`) + `gps_utc` (`4 B`): `161 B` without DH (`61 B` text at `222 B`, `94 B` at `255 B`), `193 B` with `open_x25519` (`62 B` text at `255 B`; `58 B` with `4 B` `challenge_echo`).
+- `DISTRESS_KEY` companion (no pos/gps/echo/text, `HAS_DH_KEY = 1`): `173 B` (`229 ms` on `US500/SF9`, `914 ms` on `EU125/SF9`).
 
 ---
 

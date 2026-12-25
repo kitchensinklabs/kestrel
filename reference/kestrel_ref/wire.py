@@ -35,6 +35,10 @@ DIR_GROUP_OR_LINK = 0x0000
 DIR_INIT_TO_RESP = 0x0001
 DIR_RESP_TO_INIT = 0x0002
 
+# Canonical 32-bit dst_tag for OPEN frames (RFC-0002 §2.2):
+# BLAKE2s-256("kestrel-v1-open-tag")[0..4]
+OPEN_TAG = bytes((0x75, 0x63, 0x78, 0x42))
+
 
 class FrameType(IntEnum):
     GROUP_DATA = 0x0
@@ -43,6 +47,7 @@ class FrameType(IntEnum):
     BEACON_IDENTITY = 0x3
     ACK_RECEIPT = 0x4
     LINK_CONTROL = 0x5
+    OPEN = 0x6
 
 
 class WireError(ValueError):
@@ -107,6 +112,9 @@ class FrameHeader:
                 raise WireError("InvalidFieldCombination")
         elif self.frame_type == FrameType.LINK_CONTROL:
             if self.hop_start != 0 or self.hop_limit != 0:
+                raise WireError("InvalidFieldCombination")
+        elif self.frame_type == FrameType.OPEN:
+            if not self.is_broadcast or self.want_ack or self.ok_to_bridge or self.dst_tag != OPEN_TAG:
                 raise WireError("InvalidFieldCombination")
 
     def encode(self) -> bytes:

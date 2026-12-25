@@ -28,7 +28,8 @@ Every primitive in Kestrel v1 is constant-time in pure software across ARM Corte
 
 ## 2. Node Identity, Self-Certifying Beacons & Key Store Trust Model
 
-### 2.1 Cryptographic `NodeId` Derivation
+### 2.1 Cryptographic `NodeId` Derivation & Identity Seed Storage
+Every Kestrel node draws two independent 32-byte TRNG seeds (`ed_seed`, `x_seed`, `ed_seed != x_seed`) and persists them together in encrypted KENC storage (`identity.bin`, `RFC-0005`). From `ed_seed` it derives its Ed25519 signing key (`ik_priv`, `ik_pub`), from `x_seed` its X25519 static key (`sk_priv`, `sk_pub`), and its 64-bit private `NodeId`:
 ```text
 NodeId = BLAKE2s-256("kestrel-v1-nodeid" || ik_pub)[0..8]
 ```
@@ -110,7 +111,7 @@ The sender computes all ratchet/chain updates into candidate buffers and commits
 
 **Out-of-Order Tolerance (Bounded Static Storage):** Each active peer session stores up to `MAX_SKIPPED_KEYS = 16` skipped `(dh_gen, step, mk)` entries in a fixed static ring buffer, evicted after `SKIP_TTL = 15 min` or capacity (with `zeroize` on eviction). Receivers MUST reject packets requiring more than `MAX_SKIP_ADVANCE = 32` ratchet steps in a single jump (CPU-burn protection).
 
-**Small-Order Ed25519 Key Rejection:** Every Ed25519 verification path (`verify_beacon`, `verify_link_probe`, Mode A `GROUP_DATA`, OTA manifest verification) MUST reject small-order public keys (all 8 points of order 1, 2, 4, or 8, including non-canonical encodings) before or via strict verification (`verify_strict`), preventing trivial `R = identity, S = 0` signature forgeries.
+**Small-Order Ed25519 Key Rejection:** Every Ed25519 verification path (`verify_beacon`, `verify_link_probe`, Mode A `GROUP_DATA`, `OPEN` `frame_type = 0x6`, OTA manifest verification) MUST reject small-order public keys (all 8 points of order 1, 2, 4, or 8, including non-canonical encodings) before or via strict verification (`verify_strict`), preventing trivial `R = identity, S = 0` signature forgeries.
 
 ### 3.4 Out-of-Band Key Verification (SAS — Zero Offline Brute-Force Surface)
 Unlike hash-over-the-air verification protocols where a short numeric code can be brute-forced offline by an eavesdropper, Kestrel derives its **Short Authentication String (SAS)** directly from the authenticated Noise handshake hash `h`:
@@ -179,3 +180,52 @@ Kestrel provides two explicit group security modes, configured per group via its
   - Per-sender key derived as `k_sender = HKDF-Expand(group_secret, "kestrel-v1-symgrp" || group_id || src_id, 32)` (preventing cross-sender nonce collisions even under a shared group secret).
   - **Hard Guard:** `group_secret` MUST be a high-entropy 256-bit key (no 1-byte or well-known default PSKs exist in Kestrel). Mode B groups MUST NEVER accept `Admin` (`app_port = 4`) or `SenderKeyDist` (`app_port = 3`), and UI/API layers MUST mark Mode B messages as `group_authenticated_only` (not individually signed).
   - **Nonce Monotonicity & Replay Window:** Because Mode B derives a static per-sender key `k_sender`, `GroupChannel` MUST enforce strictly monotonic `(epoch, seq)` on transmission (refusing repeats/regressions; nodes MUST persist and increment `epoch` in flash across reboots before resetting `seq`), and MUST maintain a per-sender sliding replay window (at least 64 sequences per epoch) rejecting replayed or old-epoch frames before delivery.
+
+---
+
+## 6. Open / SOS Class Cryptography (`frame_type = 0x6`, `RFC-0001 SG-9`)
+
+### 6.1 Unlinkable Open Identity Derivation (`kestrel-v1-open-*`)
+To keep Open/SOS traffic cryptographically unlinkable to a node's private `NodeId` without adding a separate 64-byte root secret, the open identity for generation `gen: u32` (persisted as a 4-byte LE counter alongside `identity.bin` and included in `.ksrb` recovery backups so both identities restore atomically or neither) is derived via HKDF-BLAKE2s from the persisted identity seeds `(ed_seed, x_seed)`:
+```text
+open_ikm       = HKDF-Extract(salt = "kestrel-v1-open-ikm", ikm = ed_seed || x_seed)
+open_ed_seed   = HKDF-Expand(open_ikm, "kestrel-v1-open-id" || gen_u32_le, 32)
+open_x_seed    = HKDF-Expand(open_ikm, "kestrel-v1-open-dh" || gen_u32_le, 32)
+open_ik        = Ed25519::from_seed(open_ed_seed)
+open_pub       = open_ik.public_key()
+open_x25519    = X25519::public_key(open_x_seed)   // MUST reject low-order points
+open_src_id    = BLAKE2s-256("kestrel-v1-open-nodeid" || open_pub)[0..8]
+```
+- Distinct Ed25519 (`open_ik`) and X25519 (`open_x25519`) keys preserve §1 Invariant 1 (zero key reuse).
+- If `open_src_id` equals `0x00*8` or `0xFF*8` or `open_x25519` is low-order, that generation `gen` is skipped (`gen + 1`).
+- The open identity maintains its own persisted monotonic `(open_epoch, open_seq)` counters completely separate from the node's private `(epoch, seq)` counters so counter values cannot correlate the two identities.
+- **Rotation:** strictly a deliberate user action (never timer-driven), applies to new sends only, and MUST be blocked while a `DISTRESS` incident is active and for `72 h` thereafter unless the user explicitly resolves the incident. The prior generation stays valid for receive, dedup, and any open post-SOS DM window until those close. Factory reset destroys both identities together.
+
+### 6.2 Key-Ground Open Proof-of-Work (Zero Wire Bytes, Option A)
+Open identities carry device-class churn resistance and pre-verify filtering with **zero wire overhead**:
+```text
+pow_digest = BLAKE2s-256("kestrel-v1-open-pow" || open_pub)
+pow_bits   = count_leading_zero_bits(pow_digest)   // 0..=256 (MSB-first)
+```
+- At first boot (or user rotation), a low-priority checkpointed background task steps `gen` (persisting the last tried `gen` so brownouts never restart from `0`) until `pow_bits >= target_bits` (calibrated to ~60 s mean mint time on the weakest supported board — `D ≈ 13–14` on nRF52840 / T-Echo, pinned by on-hardware benchmark). Background minting MUST pause during active `DISTRESS` and MUST NEVER switch `open_pub` mid-incident.
+- **Class Floors (checked in `~45 µs` before `Ed25519::verify_strict`):**
+  - `DISTRESS` family (`(kind & 0x80) != 0`): **floor = `0` bits** (no SOS ever waits on minting; relays rank higher-work frames first within the same saturation tier).
+  - `TEXT`, `URGENT`, and `INTERROGATE`: **floor = `OPEN_TEXT_POW_MIN_BITS`** (`12` bits default, tuned 2 bits below the `~60 s` target).
+
+### 6.3 Open Frame Signature & Verification Order
+Every `OPEN` frame signs the exact immutable header slice plus body bytes preceding the 64-byte signature:
+```text
+sig_msg = "kestrel-v1-open-sig" || frame[6..26] || frame[26..frame.len()-64]
+sig(64) = Ed25519.Sign(open_ik, sig_msg)
+```
+Receivers MUST validate in strict order before mutating any state:
+1. Header gate (`RFC-0002 §2.3–§2.4`) + body structural bounds + UTF-8 check + `ext_len` skip + optional `open_x25519` low-order check.
+2. Cheap `src_id` binding check: `BLAKE2s-256("kestrel-v1-open-nodeid" || open_pub)[0..8] == hdr.src_id`.
+3. Class PoW floor check (`pow_bits >= 0` for DISTRESS family; `>= OPEN_TEXT_POW_MIN_BITS` for non-urgent classes).
+4. Read-only `RelaySeenRing` check, verify-rate class bucket, and read-only open dedup check (`distress_dedup` vs `text_dedup`).
+5. `Ed25519::verify_strict(open_pub, sig_msg, sig)` (rejecting small-order keys).
+6. **Only after step 5 succeeds:** commit open dedup + `RelaySeenRing` + per-origin quota, then deliver/relay.
+
+### 6.4 Opportunistic DH Key Carriage & Post-SOS DM Window
+- In `DISTRESS` (`0x81`) frames, `open_x25519` (`FLAG_HAS_DH_KEY = 1`) rides inline whenever mandatory fields + text fit within `LORA_MAX_FRAME_LEN = 255 B`. If text requires the room, the sender emits the `DISTRESS` text frame first and follows after `150–300 ms` + CAD with a bound `DISTRESS_KEY` (`kind = 0x82`, same `incident_id`, signed by `open_ik`). At battery-critical / last-gasp, **and for all `DISTRESS_TEST` (`0x84`) drills**, a single frame is sent (drills never emit a standalone `DISTRESS_KEY` companion).
+- While a `DISTRESS` incident is active and for a bounded window **anchored to the most recent `DISTRESS` TX**, the originator accepts a single `Noise_IK` handshake addressed to `open_x25519` (`open_src_id`), protecting the responder's `Observed` keystore entry against LRU eviction while the window is open. The resulting DM is marked unverified/amber until out-of-band SAS confirmation and never creates a `Pinned` entry automatically.

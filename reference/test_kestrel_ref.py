@@ -256,5 +256,307 @@ class TestProbeLoraConfirmToken(unittest.TestCase):
         self.assertFalse(applied and second is not None)
 
 
+class TestOpenSosReference(unittest.TestCase):
+    def test_pinned_open_sos_vectors_and_rejections(self) -> None:
+        from reference.kestrel_ref.crypto import CryptoError
+        from reference.kestrel_ref.open import (
+            OPEN_KIND_DISTRESS,
+            OPEN_KIND_DISTRESS_CANCEL,
+            OPEN_KIND_INTERROGATE,
+            OPEN_KIND_TEXT,
+            POS_SRC_GNSS,
+            OpenIdentity,
+            OpenPosition,
+            verify_open_frame,
+        )
+        from reference.kestrel_ref.wire import OPEN_TAG, FrameType
+
+        self.assertEqual(int(FrameType.OPEN), 0x6)
+        self.assertEqual(OPEN_TAG.hex(), "75637842")
+
+        ed = bytes([0x11] * 32)
+        x = bytes([0x22] * 32)
+        id0 = OpenIdentity.derive_from_seeds(ed, x, 0)
+        self.assertEqual(
+            id0.open_pub.hex(),
+            "f3232348c925d61c60034598505b98abfcc6892ad641c086e85b7a2f42a8838e",
+        )
+        self.assertEqual(id0.open_src_id.hex(), "35ac6cd8c308f2f1")
+        self.assertEqual(id0.pow_bits, 5)
+
+        id12 = OpenIdentity.derive_from_seeds(ed, x, 326)
+        self.assertEqual(id12.pow_bits, 12)
+        self.assertEqual(id12.open_src_id.hex(), "567cec661d376cb1")
+
+        # DISTRESS (gen 0, 5 PoW bits) passes 12-bit non-urgent floor because DISTRESS floor is 0.
+        pos = OpenPosition(377749295, -1224194155, 1200, 5, 3, POS_SRC_GNSS, 0)
+        fr = id0.build_frame(
+            epoch=1,
+            seq=2,
+            hop_start=7,
+            kind=OPEN_KIND_DISTRESS,
+            incident_id=bytes.fromhex("a1a2a3a4a5a6a7a8"),
+            secs_since_activation=300,
+            batt_pct=78,
+            triage=bytes([2, 1]),
+            ext=bytes.fromhex("deadbeef"),
+            position=pos,
+            gps_utc=1798155000,
+            challenge_echo=0x13572468,
+            text="Ankle injury ridge",
+            include_dh_key=True,
+        )
+        v = verify_open_frame(fr, non_urgent_pow_floor=12)
+        self.assertEqual(v.text, "Ankle injury ridge")
+        self.assertEqual(v.ext, bytes.fromhex("deadbeef"))
+
+        # Low-PoW TEXT rejected under 12-bit floor.
+        low_text = id0.build_frame(
+            epoch=1, seq=1, hop_start=3, kind=OPEN_KIND_TEXT, batt_pct=90, text="hi"
+        )
+        with self.assertRaises(CryptoError):
+            verify_open_frame(low_text, non_urgent_pow_floor=12)
+
+        # High-PoW TEXT and INTERROGATE pass, CANCEL passes.
+        ok_text = id12.build_frame(
+            epoch=1, seq=1, hop_start=3, kind=OPEN_KIND_TEXT, batt_pct=92, text="Trailhead clear"
+        )
+        self.assertEqual(verify_open_frame(ok_text, non_urgent_pow_floor=12).text, "Trailhead clear")
+
+        ok_interr = id12.build_frame(
+            epoch=1,
+            seq=4,
+            hop_start=3,
+            kind=OPEN_KIND_INTERROGATE,
+            incident_id=bytes.fromhex("a1a2a3a4a5a6a7a8"),
+            batt_pct=88,
+            challenge_echo=0xCAFEBABE,
+            text="SAR-1 copy?",
+        )
+        self.assertEqual(verify_open_frame(ok_interr, non_urgent_pow_floor=12).challenge_echo, 0xCAFEBABE)
+
+        ok_cancel = id0.build_frame(
+            epoch=1,
+            seq=3,
+            hop_start=7,
+            kind=OPEN_KIND_DISTRESS_CANCEL,
+            incident_id=bytes.fromhex("a1a2a3a4a5a6a7a8"),
+            secs_since_activation=900,
+            batt_pct=75,
+            text="Safe with SAR",
+        )
+        self.assertEqual(verify_open_frame(ok_cancel, non_urgent_pow_floor=12).text, "Safe with SAR")
+
+        # SG-8: ok_to_bridge bit on FrameType.OPEN MUST be rejected at header validation.
+        from reference.kestrel_ref.wire import WireError
+
+        bad_bridge = bytearray(ok_cancel)
+        bad_bridge[7] |= 0x10
+        with self.assertRaises(WireError):
+            verify_open_frame(bytes(bad_bridge), non_urgent_pow_floor=0)
+
+        # MTU parity: > 255 B OPEN frames MUST be rejected even if caller passes max_mtu=512.
+        oversize = ok_cancel + b"\x00" * (260 - len(ok_cancel))
+        with self.assertRaises(WireError):
+            verify_open_frame(oversize, max_mtu=512, non_urgent_pow_floor=0)
+
+    def test_pr1_b1_strict_ed25519_and_rulings(self) -> None:
+        import struct
+        from reference.kestrel_ref.crypto import CryptoError
+        from reference.kestrel_ref.open import (
+            DOMAIN_OPEN_SIG,
+            OPEN_KIND_DISTRESS,
+            OPEN_KIND_TEXT,
+            OPEN_PREFIX_LEN,
+            POS_SRC_GNSS,
+            POS_SRC_NONE,
+            OpenIdentity,
+            OpenPosition,
+            _ED25519_L,
+            derive_open_src_id,
+            verify_open_frame,
+        )
+        from reference.kestrel_ref.wire import HEADER_LEN, LORA_MAX_FRAME_LEN, immutable_header_slice
+
+        ed = bytes([0x11] * 32)
+        x = bytes([0x22] * 32)
+        id0 = OpenIdentity.derive_from_seeds(ed, x, 0)
+        id12 = OpenIdentity.derive_from_seeds(ed, x, 326)
+        base = id12.build_frame(
+            epoch=1, seq=1, hop_start=3, kind=OPEN_KIND_TEXT, batt_pct=90, text="b1-strict"
+        )
+        self.assertEqual(verify_open_frame(base, non_urgent_pow_floor=12).text, "b1-strict")
+
+        pub_off = len(base) - 96
+
+        # B-1 vector 1: Small-order identity point A = I, R = I, S = 0.
+        ident = b"\x01" + b"\x00" * 31
+        forged_id = bytearray(base)
+        forged_id[8:16] = derive_open_src_id(ident)
+        forged_id[pub_off : pub_off + 32] = ident
+        forged_id[pub_off + 32 : pub_off + 64] = ident
+        forged_id[pub_off + 64 :] = b"\x00" * 32
+        with self.assertRaises(CryptoError):
+            verify_open_frame(bytes(forged_id), non_urgent_pow_floor=0)
+
+        # B-1 vector 2: Small-order torsion point A = T2, R = T2, S = 0 (cofactored verifier accepts!).
+        order2 = bytes([0xEC] + [0xFF] * 30 + [0x7F])
+        forged_t2 = bytearray(base)
+        forged_t2[8:16] = derive_open_src_id(order2)
+        forged_t2[pub_off : pub_off + 32] = order2
+        forged_t2[pub_off + 32 : pub_off + 64] = order2
+        forged_t2[pub_off + 64 :] = b"\x00" * 32
+        with self.assertRaises(CryptoError):
+            verify_open_frame(bytes(forged_t2), non_urgent_pow_floor=0)
+
+        # B-1 vector 3: Valid open_pub with small-order R = T2.
+        bad_r_small = bytearray(base)
+        bad_r_small[pub_off + 32 : pub_off + 64] = order2
+        with self.assertRaises(CryptoError):
+            verify_open_frame(bytes(bad_r_small), non_urgent_pow_floor=0)
+
+        # B-1 vector 4: Valid open_pub with non-canonical R (y == p = 2^255 - 19).
+        non_canon_y = bytes([0xED] + [0xFF] * 30 + [0x7F])
+        bad_r_canon = bytearray(base)
+        bad_r_canon[pub_off + 32 : pub_off + 64] = non_canon_y
+        with self.assertRaises(CryptoError):
+            verify_open_frame(bytes(bad_r_canon), non_urgent_pow_floor=0)
+
+        # B-1 vector 5: Valid signature with non-canonical S = S + L (S >= L).
+        bad_s = bytearray(base)
+        s_val = int.from_bytes(bad_s[pub_off + 64 :], "little")
+        bad_s[pub_off + 64 :] = (s_val + _ED25519_L).to_bytes(32, "little")
+        with self.assertRaises(CryptoError):
+            verify_open_frame(bytes(bad_s), non_urgent_pow_floor=0)
+
+        # B-1 pinned downgrade vectors: plain Ed25519 (OpenSSL/cryptography) ACCEPTS both;
+        # verify_ed25519_strict MUST REJECT both directly (not masked by PoW floor).
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        from reference.kestrel_ref.open import (
+            OPEN_FLAG_HAS_POSITION,
+            OPEN_KIND_DISTRESS_CANCEL,
+            OPEN_KIND_DISTRESS_KEY,
+            OPEN_KIND_DISTRESS_TEST,
+            verify_ed25519_strict,
+        )
+
+        vec_a_pub = bytes.fromhex(
+            "ce1468214f376bc910700f4e0d9dc32ac6ed7e31c48469c143cfb0af4549e315"
+        )
+        vec_a_sig = bytes.fromhex(
+            "0100000000000000000000000000000000000000000000000000000000000000"
+            "a87f176a2ba4c5365e38370bc39ac286af6555c33d3e0943b6e19cf258f8fa0f"
+        )
+        self.assertEqual(id12.open_pub, vec_a_pub)
+        msg_a = DOMAIN_OPEN_SIG + immutable_header_slice(base) + base[HEADER_LEN : len(base) - 64]
+        Ed25519PublicKey.from_public_bytes(vec_a_pub).verify(vec_a_sig, msg_a)
+        with self.assertRaises(CryptoError):
+            verify_ed25519_strict(vec_a_pub, msg_a, vec_a_sig)
+
+        vec_b_pub = bytes.fromhex(
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+        )
+        vec_b_sig = bytes.fromhex(
+            "5866666666666666666666666666666666666666666666666666666666666666"
+            "0100000000000000000000000000000000000000000000000000000000000000"
+        )
+        frame_b = bytearray(base)
+        frame_b[8:16] = derive_open_src_id(vec_b_pub)
+        frame_b[pub_off : pub_off + 32] = vec_b_pub
+        frame_b[pub_off + 32 :] = vec_b_sig
+        msg_b = (
+            DOMAIN_OPEN_SIG
+            + immutable_header_slice(bytes(frame_b))
+            + bytes(frame_b[HEADER_LEN : len(frame_b) - 64])
+        )
+        Ed25519PublicKey.from_public_bytes(vec_b_pub).verify(vec_b_sig, msg_b)
+        with self.assertRaises(CryptoError):
+            verify_ed25519_strict(vec_b_pub, msg_b, vec_b_sig)
+
+        # Ruling (sender half): for 0x81..=0x84, caller hop_start 0..=7 MUST all produce hop_start=7!
+        for knd in (
+            OPEN_KIND_DISTRESS,
+            OPEN_KIND_DISTRESS_KEY,
+            OPEN_KIND_DISTRESS_CANCEL,
+            OPEN_KIND_DISTRESS_TEST,
+        ):
+            for caller_hop in range(8):
+                fr_h = id0.build_frame(
+                    epoch=1,
+                    seq=22 + caller_hop,
+                    hop_start=caller_hop,
+                    kind=knd,
+                    incident_id=bytes([0xF6] * 8),
+                    batt_pct=70,
+                    text="" if knd == OPEN_KIND_DISTRESS_KEY else "hop-force-7",
+                    include_dh_key=(knd == OPEN_KIND_DISTRESS_KEY),
+                )
+                vh = verify_open_frame(fr_h, non_urgent_pow_floor=12)
+                self.assertEqual(vh.header.hop_start, 7)
+                self.assertEqual(vh.header.hop_limit, 7)
+
+        # Sender position hygiene: invalid or src=NONE position on DISTRESS drops position (never fails).
+        for bad_pos in (
+            OpenPosition(900_000_001, 0, 0, 1, 0, POS_SRC_GNSS, 0),
+            OpenPosition(0, 0, 0, 0, 0, POS_SRC_NONE, 0),
+        ):
+            fr_bp = id0.build_frame(
+                epoch=1,
+                seq=36,
+                hop_start=7,
+                kind=OPEN_KIND_DISTRESS,
+                incident_id=bytes([0xAC] * 8),
+                batt_pct=60,
+                position=bad_pos,
+                text="sos-still-builds",
+            )
+            vbp = verify_open_frame(fr_bp, non_urgent_pow_floor=12)
+            self.assertIsNone(vbp.position)
+            self.assertEqual(vbp.flags & OPEN_FLAG_HAS_POSITION, 0)
+            self.assertEqual(vbp.text, "sos-still-builds")
+
+        # Ruling: DISTRESS with 300+ B multibyte UTF-8 text truncates cleanly on char boundary.
+        long_utf8 = "🚨SOS" * 80
+        fr_trunc = id0.build_frame(
+            epoch=1,
+            seq=21,
+            hop_start=7,
+            kind=OPEN_KIND_DISTRESS,
+            incident_id=bytes([0xE5] * 8),
+            batt_pct=50,
+            text=long_utf8,
+        )
+        self.assertLessEqual(len(fr_trunc), LORA_MAX_FRAME_LEN)
+        vt = verify_open_frame(fr_trunc, non_urgent_pow_floor=12)
+        self.assertTrue(len(vt.text) > 0 and long_utf8.startswith(vt.text))
+
+        # Ruling: Bad position block (src=NONE, src=9, lat>90deg) costs position (None), never frame.
+        pos = OpenPosition(377749295, -1224194155, 1200, 5, 3, POS_SRC_GNSS, 0)
+        fr_pos = id0.build_frame(
+            epoch=1,
+            seq=23,
+            hop_start=7,
+            kind=OPEN_KIND_DISTRESS,
+            incident_id=bytes([0xAB] * 8),
+            batt_pct=60,
+            position=pos,
+            text="keep-frame",
+        )
+        pos_off = HEADER_LEN + OPEN_PREFIX_LEN
+        for mut in (
+            lambda b: b.__setitem__(pos_off + 14, POS_SRC_NONE),
+            lambda b: b.__setitem__(pos_off + 14, 9),
+            lambda b: b.__setitem__(slice(pos_off, pos_off + 4), struct.pack("<i", 900_000_001)),
+        ):
+            m = bytearray(fr_pos)
+            mut(m)
+            sig_off = len(m) - 64
+            sig_msg = DOMAIN_OPEN_SIG + immutable_header_slice(bytes(m)) + bytes(m[HEADER_LEN:sig_off])
+            m[sig_off:] = id0.sign(sig_msg)
+            v = verify_open_frame(bytes(m), non_urgent_pow_floor=12)
+            self.assertIsNone(v.position)
+            self.assertEqual(v.text, "keep-frame")
+
+
 if __name__ == "__main__":
     unittest.main()

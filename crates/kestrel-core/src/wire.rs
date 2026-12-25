@@ -46,6 +46,10 @@ pub const IMM_OK_TO_BRIDGE: u8 = 0x10;
 /// Immutable flag: broadcast/group addressing bit.
 pub const IMM_IS_BROADCAST: u8 = 0x20;
 
+/// Canonical 32-bit `dst_tag` for `OPEN` frames (`RFC-0002 §2.2`):
+/// `BLAKE2s-256("kestrel-v1-open-tag")[0..4]`.
+pub const OPEN_TAG: [u8; 4] = [0x75, 0x63, 0x78, 0x42];
+
 /// Frame type discriminator (`ver_type & 0x0F`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -62,6 +66,8 @@ pub enum FrameType {
     AckReceipt = 0x4,
     /// 1-hop pairwise neighbor/link control probe (`0x5`).
     LinkControl = 0x5,
+    /// Signed clear Open / SOS broadcast frame (`0x6`, `RFC-0001 SG-9`, `RFC-0002 §2.4`).
+    Open = 0x6,
 }
 
 impl FrameType {
@@ -74,6 +80,7 @@ impl FrameType {
             0x3 => Ok(Self::BeaconIdentity),
             0x4 => Ok(Self::AckReceipt),
             0x5 => Ok(Self::LinkControl),
+            0x6 => Ok(Self::Open),
             _ => Err(WireError::UnknownFrameType),
         }
     }
@@ -192,6 +199,15 @@ impl FrameHeader {
             }
             FrameType::LinkControl => {
                 if self.hop_start != 0 || self.hop_limit != 0 {
+                    return Err(WireError::InvalidFieldCombination);
+                }
+            }
+            FrameType::Open => {
+                if !self.is_broadcast
+                    || self.want_ack
+                    || self.ok_to_bridge
+                    || self.dst_tag != OPEN_TAG
+                {
                     return Err(WireError::InvalidFieldCombination);
                 }
             }
