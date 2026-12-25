@@ -622,7 +622,71 @@ fn pr1_b1_strict_ed25519_negative_vectors_and_spec_rulings() {
         Err(CryptoError::InvalidSignature)
     );
 
-    // B-1 vector 4: Non-canonical S >= L (set top bits so S > L; also test S_valid + L).
+    // B-1 pinned downgrade vectors: verify BOTH directly against plain Ed25519 vs strict
+    // (bypassing PoW floor so InvalidSignature is proven to come from verify_strict!).
+    // Vector (a): honest id12 key (pow >= 12), R = identity (01 00..00), S = k * a mod L.
+    let honest_r_id_pub_hex = "ce1468214f376bc910700f4e0d9dc32ac6ed7e31c48469c143cfb0af4549e315";
+    let honest_r_id_sig_hex = "0100000000000000000000000000000000000000000000000000000000000000a87f176a2ba4c5365e38370bc39ac286af6555c33d3e0943b6e19cf258f8fa0f";
+    // Vector (b): non-canonical small-order A = ee ff..ff 7f, R = B, S = 1.
+    let noncanon_a_pub_hex = "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f";
+    let noncanon_a_sig_hex = "58666666666666666666666666666666666666666666666666666666666666660100000000000000000000000000000000000000000000000000000000000000";
+
+    let decode_hex = |s: &str| -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    };
+
+    // Pin Vector (a): plain ed25519_dalek::VerifyingKey::verify() ACCEPTS it; strict REJECTS it!
+    let honest_r_id_pub: [u8; 32] = decode_hex(honest_r_id_pub_hex).try_into().unwrap();
+    let honest_r_id_sig: [u8; 64] = decode_hex(honest_r_id_sig_hex).try_into().unwrap();
+    assert_eq!(id12.open_pub(), &honest_r_id_pub);
+    let mut frame_a = base.to_vec();
+    frame_a[pub_off + 32..].copy_from_slice(&honest_r_id_sig);
+    let mut msg_a = Vec::new();
+    msg_a.extend_from_slice(b"kestrel-v1-open-sig");
+    msg_a.extend_from_slice(immutable_header_slice(&frame_a).unwrap());
+    msg_a.extend_from_slice(&frame_a[HEADER_LEN..frame_a.len() - 64]);
+    let vk_a = ed25519_dalek::VerifyingKey::from_bytes(&honest_r_id_pub).unwrap();
+    let sig_a = ed25519_dalek::Signature::from_bytes(&honest_r_id_sig);
+    assert!(
+        <ed25519_dalek::VerifyingKey as ed25519_dalek::Verifier<_>>::verify(&vk_a, &msg_a, &sig_a)
+            .is_ok(),
+        "plain verify() MUST accept pinned Vector (a) so this test catches any downgrade from verify_strict"
+    );
+    let parsed_a = parse_open_pre_verify(&frame_a, LORA_MAX_FRAME_LEN).unwrap();
+    assert_eq!(
+        kestrel_core::open::verify_open_signature(&parsed_a, &frame_a),
+        Err(CryptoError::InvalidSignature)
+    );
+
+    // Pin Vector (b): non-canonical small-order A with R = B, S = 1; strict rejects directly!
+    let noncanon_a_pub: [u8; 32] = decode_hex(noncanon_a_pub_hex).try_into().unwrap();
+    let noncanon_a_sig: [u8; 64] = decode_hex(noncanon_a_sig_hex).try_into().unwrap();
+    let mut frame_b = base.to_vec();
+    let b_src = kestrel_core::open::derive_open_src_id(&noncanon_a_pub).unwrap();
+    frame_b[8..16].copy_from_slice(&b_src);
+    frame_b[pub_off..pub_off + 32].copy_from_slice(&noncanon_a_pub);
+    frame_b[pub_off + 32..].copy_from_slice(&noncanon_a_sig);
+    let mut msg_b = Vec::new();
+    msg_b.extend_from_slice(b"kestrel-v1-open-sig");
+    msg_b.extend_from_slice(immutable_header_slice(&frame_b).unwrap());
+    msg_b.extend_from_slice(&frame_b[HEADER_LEN..frame_b.len() - 64]);
+    let vk_b = ed25519_dalek::VerifyingKey::from_bytes(&noncanon_a_pub).unwrap();
+    let sig_b = ed25519_dalek::Signature::from_bytes(&noncanon_a_sig);
+    assert!(
+        <ed25519_dalek::VerifyingKey as ed25519_dalek::Verifier<_>>::verify(&vk_b, &msg_b, &sig_b)
+            .is_ok(),
+        "plain verify() MUST accept pinned Vector (b) so this test catches any downgrade from verify_strict"
+    );
+    let parsed_b = parse_open_pre_verify(&frame_b, LORA_MAX_FRAME_LEN).unwrap();
+    assert_eq!(
+        kestrel_core::open::verify_open_signature(&parsed_b, &frame_b),
+        Err(CryptoError::InvalidSignature)
+    );
+
+    // B-1 vector 4: Non-canonical S >= L (both top-bits S > L and S_valid + L).
     let l_le: [u8; 32] = [
         0xED, 0xD3, 0xF5, 0x5C, 0x1A, 0x63, 0x12, 0x58, 0xD6, 0x9C, 0xF7, 0xA2, 0xDE, 0xF9, 0xDE,
         0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -637,6 +701,12 @@ fn pr1_b1_strict_ed25519_negative_vectors_and_spec_rulings() {
     }
     assert_eq!(
         verify_open_frame(&bad_s, LORA_MAX_FRAME_LEN, 0),
+        Err(CryptoError::InvalidSignature)
+    );
+    let mut bad_s_top = base.to_vec();
+    bad_s_top[pub_off + 95] |= 0x80;
+    assert_eq!(
+        verify_open_frame(&bad_s_top, LORA_MAX_FRAME_LEN, 0),
         Err(CryptoError::InvalidSignature)
     );
 
@@ -739,13 +809,70 @@ fn pr1_b1_strict_ed25519_negative_vectors_and_spec_rulings() {
         }
     }
 
-    // Ruling: DISTRESS receiver accepts hop_start <= 7 (e.g. 5).
-    let n_hop5 = id0
+    // Helper to derive id0's Ed25519 signing key directly inside the test (since OpenIdentity::sign
+    // is crate-internal to prevent external arbitrary-message signing oracle misuse).
+    let sign_id0_msg = |msg: &[u8]| -> [u8; 64] {
+        use ed25519_dalek::Signer as _;
+        let mut ikm_in = [0u8; 64];
+        ikm_in[..32].copy_from_slice(&[0x11u8; 32]);
+        ikm_in[32..].copy_from_slice(&[0x22u8; 32]);
+        let open_ikm = kestrel_core::crypto::hkdf_extract(b"kestrel-v1-open-ikm", &ikm_in);
+        let gen0 = 0u32.to_le_bytes();
+        let ed_priv =
+            kestrel_core::crypto::hkdf_expand_32(&open_ikm, &[b"kestrel-v1-open-id", &gen0]);
+        ed25519_dalek::SigningKey::from_bytes(&ed_priv)
+            .sign(msg)
+            .to_bytes()
+    };
+
+    // Ruling (sender half): for 0x81..=0x84, caller hop_start inputs 0..=7 MUST ALL emit hop_start=7!
+    for kind in [
+        OPEN_KIND_DISTRESS,
+        OPEN_KIND_DISTRESS_KEY,
+        OPEN_KIND_DISTRESS_CANCEL,
+        OPEN_KIND_DISTRESS_TEST,
+    ] {
+        for caller_hop in 0u8..=7 {
+            let n_h = id0
+                .build_frame(
+                    &OpenFrameParams {
+                        epoch: 1,
+                        seq: 22 + u32::from(caller_hop),
+                        hop_start: caller_hop,
+                        kind,
+                        incident_id: [0xF6; 8],
+                        secs_since_activation: 0,
+                        batt_pct: 70,
+                        battery_critical: false,
+                        triage: [0, 0],
+                        ext: &[],
+                        position: None,
+                        gps_utc: None,
+                        challenge_echo: None,
+                        text: if kind == OPEN_KIND_DISTRESS_KEY {
+                            ""
+                        } else {
+                            "hop-force-7"
+                        },
+                        include_dh_key: kind == OPEN_KIND_DISTRESS_KEY,
+                    },
+                    LORA_MAX_FRAME_LEN,
+                    &mut buf,
+                )
+                .unwrap();
+            let vh = verify_open_frame(&buf[..n_h], LORA_MAX_FRAME_LEN, 12).unwrap();
+            assert_eq!(vh.parsed.header.hop_start, 7);
+            assert_eq!(vh.parsed.header.hop_limit, 7);
+        }
+    }
+
+    // Ruling (receiver half): DISTRESS receiver still accepts a validly signed frame with hop_start=5 <= 7.
+    let n_hop7 = id0
         .build_frame(
             &OpenFrameParams {
                 epoch: 1,
-                seq: 22,
-                hop_start: 5,
+                seq: 35,
+                hop_start: 7,
                 kind: OPEN_KIND_DISTRESS,
                 incident_id: [0xF6; 8],
                 secs_since_activation: 0,
@@ -756,21 +883,83 @@ fn pr1_b1_strict_ed25519_negative_vectors_and_spec_rulings() {
                 position: None,
                 gps_utc: None,
                 challenge_echo: None,
-                text: "hop5",
+                text: "hop5-rx",
                 include_dh_key: false,
             },
             LORA_MAX_FRAME_LEN,
             &mut buf,
         )
         .unwrap();
+    let mut hop5_frame = buf[..n_hop7].to_vec();
+    let mut hdr5 = FrameHeader::decode(&hop5_frame, LORA_MAX_FRAME_LEN).unwrap();
+    hdr5.hop_start = 5;
+    hdr5.hop_limit = 5;
+    hdr5.encode(&mut hop5_frame).unwrap();
+    let sig_off5 = hop5_frame.len() - 64;
+    let mut msg5 = Vec::new();
+    msg5.extend_from_slice(b"kestrel-v1-open-sig");
+    msg5.extend_from_slice(immutable_header_slice(&hop5_frame).unwrap());
+    msg5.extend_from_slice(&hop5_frame[HEADER_LEN..sig_off5]);
+    hop5_frame[sig_off5..].copy_from_slice(&sign_id0_msg(&msg5));
     assert_eq!(
-        verify_open_frame(&buf[..n_hop5], LORA_MAX_FRAME_LEN, 12)
+        verify_open_frame(&hop5_frame, LORA_MAX_FRAME_LEN, 12)
             .unwrap()
             .parsed
             .header
             .hop_start,
         5
     );
+
+    // Sender position hygiene: invalid or src=POS_SRC_NONE position on DISTRESS drops the position
+    // (never fails the SOS build and never wastes a 16 B position block!).
+    for bad_p in [
+        OpenPosition {
+            lat_e7: 900_000_001,
+            lon_e7: 0,
+            alt_m: 0,
+            acc_m: 1,
+            fix_age_s: 0,
+            src: POS_SRC_GNSS,
+            precision_flags: 0,
+        },
+        OpenPosition {
+            lat_e7: 0,
+            lon_e7: 0,
+            alt_m: 0,
+            acc_m: 0,
+            fix_age_s: 0,
+            src: POS_SRC_NONE,
+            precision_flags: 0,
+        },
+    ] {
+        let n_bp = id0
+            .build_frame(
+                &OpenFrameParams {
+                    epoch: 1,
+                    seq: 36,
+                    hop_start: 7,
+                    kind: OPEN_KIND_DISTRESS,
+                    incident_id: [0xAC; 8],
+                    secs_since_activation: 5,
+                    batt_pct: 60,
+                    battery_critical: false,
+                    triage: [0, 0],
+                    ext: &[],
+                    position: Some(bad_p),
+                    gps_utc: None,
+                    challenge_echo: None,
+                    text: "sos-still-builds",
+                    include_dh_key: false,
+                },
+                LORA_MAX_FRAME_LEN,
+                &mut buf,
+            )
+            .unwrap();
+        let vbp = verify_open_frame(&buf[..n_bp], LORA_MAX_FRAME_LEN, 12).unwrap();
+        assert_eq!(vbp.parsed.position, None);
+        assert_eq!(vbp.parsed.flags & OPEN_FLAG_HAS_POSITION, 0);
+        assert_eq!(vbp.parsed.text, "sos-still-builds");
+    }
 
     // Ruling: Bad position block (src == POS_SRC_NONE, src == 9, or out-of-range lat_e7)
     // costs the position (position == None, never 0,0) and NEVER drops the signed frame!
@@ -826,7 +1015,7 @@ fn pr1_b1_strict_ed25519_negative_vectors_and_spec_rulings() {
         msg.extend_from_slice(b"kestrel-v1-open-sig");
         msg.extend_from_slice(immutable_header_slice(&frame).unwrap());
         msg.extend_from_slice(&frame[HEADER_LEN..sig_off]);
-        let sig = id0.sign(&msg);
+        let sig = sign_id0_msg(&msg);
         frame[sig_off..].copy_from_slice(&sig);
 
         let v = verify_open_frame(&frame, LORA_MAX_FRAME_LEN, 12)
