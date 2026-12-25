@@ -26,7 +26,7 @@ fn open_frame_is_strictly_isolated_from_keyed_tables_and_opaque_relay() {
             &OpenFrameParams {
                 epoch: 1,
                 seq: 1,
-                hop_start: 3,
+                hop_start: 7,
                 kind: OPEN_KIND_DISTRESS,
                 incident_id: [0x5A; 8],
                 secs_since_activation: 0,
@@ -46,7 +46,8 @@ fn open_frame_is_strictly_isolated_from_keyed_tables_and_opaque_relay() {
         .unwrap();
 
     // Simulate a 1-hop relayed copy so `hops_taken == 1` would trigger `last_hop_evidence` if unguarded.
-    frame[0] = 2; // hop_limit = 2 (< hop_start = 3)
+    assert_eq!(frame[0], 7);
+    frame[0] = 6; // hop_limit = 6 (< hop_start = 7, so hops_taken == 1)
     frame[4] = 0x34;
     frame[5] = 0x12; // relay_id = 0x1234
 

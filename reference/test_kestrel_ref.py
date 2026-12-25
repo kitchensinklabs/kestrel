@@ -429,6 +429,92 @@ class TestOpenSosReference(unittest.TestCase):
         with self.assertRaises(CryptoError):
             verify_open_frame(bytes(bad_s), non_urgent_pow_floor=0)
 
+        # B-1 pinned downgrade vectors: plain Ed25519 (OpenSSL/cryptography) ACCEPTS both;
+        # verify_ed25519_strict MUST REJECT both directly (not masked by PoW floor).
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        from reference.kestrel_ref.open import (
+            OPEN_FLAG_HAS_POSITION,
+            OPEN_KIND_DISTRESS_CANCEL,
+            OPEN_KIND_DISTRESS_KEY,
+            OPEN_KIND_DISTRESS_TEST,
+            verify_ed25519_strict,
+        )
+
+        vec_a_pub = bytes.fromhex(
+            "ce1468214f376bc910700f4e0d9dc32ac6ed7e31c48469c143cfb0af4549e315"
+        )
+        vec_a_sig = bytes.fromhex(
+            "0100000000000000000000000000000000000000000000000000000000000000"
+            "a87f176a2ba4c5365e38370bc39ac286af6555c33d3e0943b6e19cf258f8fa0f"
+        )
+        self.assertEqual(id12.open_pub, vec_a_pub)
+        msg_a = DOMAIN_OPEN_SIG + immutable_header_slice(base) + base[HEADER_LEN : len(base) - 64]
+        Ed25519PublicKey.from_public_bytes(vec_a_pub).verify(vec_a_sig, msg_a)
+        with self.assertRaises(CryptoError):
+            verify_ed25519_strict(vec_a_pub, msg_a, vec_a_sig)
+
+        vec_b_pub = bytes.fromhex(
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+        )
+        vec_b_sig = bytes.fromhex(
+            "5866666666666666666666666666666666666666666666666666666666666666"
+            "0100000000000000000000000000000000000000000000000000000000000000"
+        )
+        frame_b = bytearray(base)
+        frame_b[8:16] = derive_open_src_id(vec_b_pub)
+        frame_b[pub_off : pub_off + 32] = vec_b_pub
+        frame_b[pub_off + 32 :] = vec_b_sig
+        msg_b = (
+            DOMAIN_OPEN_SIG
+            + immutable_header_slice(bytes(frame_b))
+            + bytes(frame_b[HEADER_LEN : len(frame_b) - 64])
+        )
+        Ed25519PublicKey.from_public_bytes(vec_b_pub).verify(vec_b_sig, msg_b)
+        with self.assertRaises(CryptoError):
+            verify_ed25519_strict(vec_b_pub, msg_b, vec_b_sig)
+
+        # Ruling (sender half): for 0x81..=0x84, caller hop_start 0..=7 MUST all produce hop_start=7!
+        for knd in (
+            OPEN_KIND_DISTRESS,
+            OPEN_KIND_DISTRESS_KEY,
+            OPEN_KIND_DISTRESS_CANCEL,
+            OPEN_KIND_DISTRESS_TEST,
+        ):
+            for caller_hop in range(8):
+                fr_h = id0.build_frame(
+                    epoch=1,
+                    seq=22 + caller_hop,
+                    hop_start=caller_hop,
+                    kind=knd,
+                    incident_id=bytes([0xF6] * 8),
+                    batt_pct=70,
+                    text="" if knd == OPEN_KIND_DISTRESS_KEY else "hop-force-7",
+                    include_dh_key=(knd == OPEN_KIND_DISTRESS_KEY),
+                )
+                vh = verify_open_frame(fr_h, non_urgent_pow_floor=12)
+                self.assertEqual(vh.header.hop_start, 7)
+                self.assertEqual(vh.header.hop_limit, 7)
+
+        # Sender position hygiene: invalid or src=NONE position on DISTRESS drops position (never fails).
+        for bad_pos in (
+            OpenPosition(900_000_001, 0, 0, 1, 0, POS_SRC_GNSS, 0),
+            OpenPosition(0, 0, 0, 0, 0, POS_SRC_NONE, 0),
+        ):
+            fr_bp = id0.build_frame(
+                epoch=1,
+                seq=36,
+                hop_start=7,
+                kind=OPEN_KIND_DISTRESS,
+                incident_id=bytes([0xAC] * 8),
+                batt_pct=60,
+                position=bad_pos,
+                text="sos-still-builds",
+            )
+            vbp = verify_open_frame(fr_bp, non_urgent_pow_floor=12)
+            self.assertIsNone(vbp.position)
+            self.assertEqual(vbp.flags & OPEN_FLAG_HAS_POSITION, 0)
+            self.assertEqual(vbp.text, "sos-still-builds")
+
         # Ruling: DISTRESS with 300+ B multibyte UTF-8 text truncates cleanly on char boundary.
         long_utf8 = "🚨SOS" * 80
         fr_trunc = id0.build_frame(

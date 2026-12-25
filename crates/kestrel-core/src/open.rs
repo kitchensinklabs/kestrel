@@ -688,18 +688,20 @@ impl OpenIdentity {
         self.pow_bits
     }
 
-    /// Sign `msg` using `open_ed_priv`.
+    /// Sign `msg` using `open_ed_priv` (crate-internal only so callers cannot use an
+    /// `OpenIdentity` as an arbitrary signing oracle outside `kestrel-v1-open-sig`, N6/IC-9).
     #[must_use]
-    pub fn sign(&self, msg: &[u8]) -> [u8; 64] {
+    pub(crate) fn sign(&self, msg: &[u8]) -> [u8; 64] {
         let sk = SigningKey::from_bytes(&self.open_ed_priv);
         sk.sign(msg).to_bytes()
     }
 
     /// Build and sign a single `OPEN` (`frame_type = 0x6`) wire frame into `out`.
     ///
-    /// For `DISTRESS`-family kinds (`bit 7 == 1`), overly long UTF-8 text is cleanly truncated at
-    /// a valid UTF-8 character boundary so emergency transmissions never fail to build due to text
-    /// length (`RFC-0002 §2.4`). Non-urgent kinds return `Err(CryptoError::FrameTooLarge)`.
+    /// For `DISTRESS`-family kinds (`0x81..=0x84`), `hop_start` is forced to `7` (`LORA_MAX_HOPS`)
+    /// per `RFC-0002 §2.4`, invalid or `POS_SRC_NONE` positions are dropped rather than failing
+    /// the SOS build, and overly long UTF-8 text is cleanly truncated at a valid UTF-8 character
+    /// boundary. Non-urgent kinds return `Err(CryptoError::FrameTooLarge)` on overflow.
     pub fn build_frame(
         &self,
         params: &OpenFrameParams<'_>,
@@ -716,11 +718,31 @@ impl OpenIdentity {
         out: &mut [u8],
         allow_text_truncation: bool,
     ) -> Result<usize, CryptoError> {
+        // RFC-0002 §2.4 sender ruling: defined DISTRESS-family kinds (`0x81..=0x84`) MUST always
+        // transmit with `hop_start = 7` (forced rather than rejected so SOS never fails to build).
+        let effective_hop_start = if matches!(
+            params.kind,
+            OPEN_KIND_DISTRESS
+                | OPEN_KIND_DISTRESS_KEY
+                | OPEN_KIND_DISTRESS_CANCEL
+                | OPEN_KIND_DISTRESS_TEST
+        ) {
+            LORA_MAX_HOPS
+        } else {
+            params.hop_start
+        };
+        // Drop `POS_SRC_NONE` (never waste 16 B on an empty position block) and, for DISTRESS
+        // kinds, drop invalid positions rather than failing the emergency build.
+        let effective_position = match params.position {
+            Some(p) if p.src == POS_SRC_NONE => None,
+            Some(p) if is_distress_kind(params.kind) && p.validate().is_err() => None,
+            other => other,
+        };
         validate_open_kind_invariants(
             params.kind,
-            params.hop_start,
+            effective_hop_start,
             params.incident_id,
-            params.position.is_some(),
+            effective_position.is_some(),
             params.challenge_echo.is_some(),
             params.include_dh_key,
         )?;
@@ -729,45 +751,7 @@ impl OpenIdentity {
             return Err(CryptoError::InvalidMetadata);
         }
 
-        let flags = (if params.position.is_some() {
-            OPEN_FLAG_HAS_POSITION
-        } else {
-            0
-        }) | (if params.gps_utc.is_some() {
-            OPEN_FLAG_HAS_GPS_TIME
-        } else {
-            0
-        }) | (if params.battery_critical {
-            OPEN_FLAG_BATTERY_CRITICAL
-        } else {
-            0
-        }) | (if params.challenge_echo.is_some() {
-            OPEN_FLAG_HAS_CHALLENGE_ECHO
-        } else {
-            0
-        }) | (if params.include_dh_key {
-            OPEN_FLAG_HAS_DH_KEY
-        } else {
-            0
-        });
-
-        let opt_len = (if params.position.is_some() {
-            OPEN_POSITION_LEN
-        } else {
-            0
-        }) + (if params.gps_utc.is_some() {
-            OPEN_GPS_UTC_LEN
-        } else {
-            0
-        }) + (if params.challenge_echo.is_some() {
-            OPEN_CHALLENGE_ECHO_LEN
-        } else {
-            0
-        }) + (if params.include_dh_key {
-            OPEN_DH_KEY_LEN
-        } else {
-            0
-        });
+        let (flags, opt_len) = compute_open_flags_and_opt_len(params, effective_position.is_some());
         let overhead = HEADER_LEN
             .checked_add(OPEN_PREFIX_LEN)
             .and_then(|n| n.checked_add(params.ext.len()))
@@ -792,12 +776,12 @@ impl OpenIdentity {
             .ok_or(CryptoError::FrameTooLarge)?;
 
         let hdr = FrameHeader {
-            hop_limit: params.hop_start,
+            hop_limit: effective_hop_start,
             transit_flags: 0,
             next_hop: 0,
             relay_id: 0,
             frame_type: FrameType::Open,
-            hop_start: params.hop_start,
+            hop_start: effective_hop_start,
             want_ack: false,
             ok_to_bridge: false,
             is_broadcast: true,
@@ -810,6 +794,8 @@ impl OpenIdentity {
         hdr.encode(out).map_err(|_| CryptoError::FrameTooLarge)?;
 
         let mut eff_params = *params;
+        eff_params.hop_start = effective_hop_start;
+        eff_params.position = effective_position;
         eff_params.text = effective_text;
         let pos = write_open_body_without_sig(self, &eff_params, flags, out)?;
         debug_assert_eq!(pos + OPEN_SIG_LEN, total);
@@ -892,6 +878,40 @@ impl OpenIdentity {
             frame2_len,
         })
     }
+}
+
+const fn compute_open_flags_and_opt_len(
+    params: &OpenFrameParams<'_>,
+    has_pos: bool,
+) -> (u8, usize) {
+    let has_gps = params.gps_utc.is_some();
+    let has_echo = params.challenge_echo.is_some();
+    let flags = (if has_pos { OPEN_FLAG_HAS_POSITION } else { 0 })
+        | (if has_gps { OPEN_FLAG_HAS_GPS_TIME } else { 0 })
+        | (if params.battery_critical {
+            OPEN_FLAG_BATTERY_CRITICAL
+        } else {
+            0
+        })
+        | (if has_echo {
+            OPEN_FLAG_HAS_CHALLENGE_ECHO
+        } else {
+            0
+        })
+        | (if params.include_dh_key {
+            OPEN_FLAG_HAS_DH_KEY
+        } else {
+            0
+        });
+    let opt_len = (if has_pos { OPEN_POSITION_LEN } else { 0 })
+        + (if has_gps { OPEN_GPS_UTC_LEN } else { 0 })
+        + (if has_echo { OPEN_CHALLENGE_ECHO_LEN } else { 0 })
+        + (if params.include_dh_key {
+            OPEN_DH_KEY_LEN
+        } else {
+            0
+        });
+    (flags, opt_len)
 }
 
 fn truncate_utf8_to_bytes(s: &str, max_bytes: usize) -> &str {
