@@ -14,7 +14,7 @@
  * Run with: proverif formal/kestrel_v1.pv
  *)
 
-set reconstructTrace = false.
+set reconstructTrace = true.
 
 free c : channel.
 free sync_done : channel [private].
@@ -69,6 +69,10 @@ query a : node_id, b : node_id, m : bitstring;
 (* Q3: End-to-End ACK_RECEIPT Unforgeability prior to Phase 1 compromise *)
 query a : node_id, b : node_id, tag : bitstring;
     event(AcceptAck(a, b, tag)) ==> event(SendAck(b, a, tag)) || event(Compromise).
+
+(* S1: Non-vacuity reachability guard — honest pre-compromise run reaches AcceptAck (`is false.`) *)
+query a : node_id, b : node_id, tag : bitstring;
+    event(AcceptAck(a, b, tag)) ==> event(Compromise).
 
 (* --- Protocol Roles --- *)
 
