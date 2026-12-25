@@ -687,7 +687,8 @@ impl PostSosDmWindow {
         }
         if let Some(cur) = self.admitted_responder {
             if cur == responder_id {
-                self.pending_since_ms = now_ms;
+                // Keep `pending_since_ms` anchored to first admission so a slow spoofer
+                // cannot slide the 120 s pending TTL forward indefinitely by resending Msg1.
                 return true;
             }
             if now_ms.saturating_sub(self.pending_since_ms) < POST_SOS_PENDING_HS_TTL_MS {
