@@ -118,6 +118,12 @@ const HS_PAYLOAD : bitstring.
 nounif a : scalar, b : dh_pub; attacker(dh(a, b)).
 nounif a : dh_shared, b : dh_shared; attacker(kdf_m1(a, b)).
 nounif a : dh_shared, b : dh_shared, d : dh_shared, e : dh_shared; attacker(kdf_ck_hs(a, b, d, e)).
+nounif k : key; attacker(split_m2_key(k)).
+nounif k : key, h : bitstring; attacker(split_ck_i2r(k, h)).
+nounif k : key, h : bitstring; attacker(split_ck_r2i(k, h)).
+nounif k : key, h : bitstring; attacker(split_ack_i2r(k, h)).
+nounif k : key, h : bitstring; attacker(split_ack_r2i(k, h)).
+nounif k : key; attacker(kdf_step_mk(k)).
 
 free secret_dm_i2r : bitstring [private].
 free secret_dm_r2i : bitstring [private].
