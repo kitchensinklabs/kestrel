@@ -151,13 +151,12 @@ query attacker(secret_dm_i2r);
 (* MS-Q2: Bidirectional Mutual DM Auth + 20 B Immutable Header Integrity + UKS Resistance *)
 (* MS-Q4: Bidirectional ACK_RECEIPT Authenticity Bound to (acked_ep, acked_seq, status) (PV-18) *)
 (* MS-Q6a: KCI Transport Auth on Pre-Compromised Victim D (skD leaked phase 0; no Compromise(d)!) *)
-query r : node_id, s : node_id, imm : bitstring, m : bitstring;
+query r : node_id, s : node_id, imm : bitstring, m : bitstring,
+      aep : epoch, aseq : seq_num, st : bitstring, d : node_id, a : node_id;
     event(RecvDM(r, s, imm, m))
     ==> event(SendDM(s, r, imm, m)) || event(Compromise(s)) || event(Compromise(r));
-      r : node_id, s : node_id, aep : epoch, aseq : seq_num, st : bitstring;
     event(AcceptAck(r, s, aep, aseq, st))
     ==> event(SendAck(s, r, aep, aseq, st)) || event(Compromise(s)) || event(Compromise(r));
-      d : node_id, a : node_id, imm : bitstring, m : bitstring;
     event(KciRecvDM(d, a, imm, m))
     ==> event(SendDM(a, d, imm, m)) || event(Compromise(a)).
 
@@ -195,7 +194,6 @@ query d : node_id, a : node_id, epI : epoch;
 (* MS-S4: Honest phase 0 reboot (EP1 -> EP2) + KC-06 higher-epoch replacement completes *)
 query r : node_id, s : node_id, aep : epoch, aseq : seq_num, st : bitstring;
     event(ReachableHsDmAck(r, s, aep, aseq, st)) ==> event(Phase1Leak);
-      r : node_id, s : node_id;
     event(ReachableKc06RebootReplace(r, s)) ==> event(Phase1Leak).
 
 (* ========================================================================= *)
