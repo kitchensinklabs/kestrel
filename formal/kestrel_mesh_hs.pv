@@ -107,10 +107,11 @@ fun dh_pub_to_bs(dh_pub) : bitstring [typeConverter].
 fun make_imm(bitstring, bitstring, node_id, bitstring, epoch, seq_num) : bitstring [data].
 (* === END KESTREL_MESH_PRELUDE === *)
 
-(* --- Internal Session Handoff Channels (mirrors `NoiseHandshake::split()` -> `DmSession`) --- *)
+(* --- Keystore Tables & Synchronization --- *)
+table peer_for_A(sign_pub, dh_pub, epoch, bitstring, bool, bool).
+table peer_for_B(sign_pub, dh_pub, bool).
+
 free sync_done : channel [private].
-free ch_init_post : channel [private].
-free ch_resp_post : channel [private].
 const DONE_SIG : bitstring.
 const HS_PAYLOAD : bitstring.
 
@@ -199,154 +200,113 @@ query r : node_id, s : node_id, aep : epoch, aseq : seq_num, st : bitstring;
     event(ReachableKc06RebootReplace(r, s)) ==> event(Phase1Leak).
 
 (* ========================================================================= *)
-(*  POST-HANDSHAKE SESSION HANDLERS (ZERO DH TERMS -> NO CLAUSE BLOWUP)      *)
+(*  NOISE_IK_25519_CHACHAPOLY_BLAKE2S ROLES (3 Parameterized Roles)          *)
 (* ========================================================================= *)
 
-let InitPostHandler() =
-    in(ch_init_post, (idA : node_id, idB : node_id, epA : epoch,
-                      ck_r2i : key, ack_i2r : key, ack_r2i : key));
-    let tagA = dst_tag_of(idA) in
-    let tagB = dst_tag_of(idB) in
-
-    (* Receive authenticated ACK #1 (B -> A) *)
-    in(c, (imm_ack1 : bitstring, ack1_ct : bitstring));
-    let make_imm(=TAG_ACK_RECEIPT, fa1 : bitstring, =idB, =tagA, a1_ep : epoch, a1_sq : seq_num) = imm_ack1 in
-    let (acked_ep1 : epoch, acked_sq1 : seq_num, st1 : bitstring) =
-        aead_dec(ack1_ct, ack_r2i, (TAG_UNICAST_AAD, imm_ack1, idA, DIR_R2I)) in
-    event AcceptAck(idA, idB, acked_ep1, acked_sq1, st1);
-
-    (* Receive Responder -> Initiator DM #2 (B -> A) *)
-    in(c, (imm_dm2 : bitstring, dm2_ct : bitstring));
-    let make_imm(=TAG_DM_DATA, f2d : bitstring, =idB, =tagA, ep_dm2 : epoch, sq_dm2 : seq_num) = imm_dm2 in
-    let m2 = aead_dec(dm2_ct, kdf_step_mk(ck_r2i),
-                      (TAG_UNICAST_AAD, imm_dm2, idA, DIR_R2I, DH_GEN_0)) in
-    event RecvDM(idA, idB, imm_dm2, m2);
-
-    (* Send authenticated ACK #2 (A -> B) *)
-    let imm_ack2 = make_imm(TAG_ACK_RECEIPT, HDR_FLAGS_HS, idA, tagB, epA, SEQ2) in
-    let ack2_ct = aead_enc((ep_dm2, sq_dm2, STATUS_OK), ack_i2r,
-                           (TAG_UNICAST_AAD, imm_ack2, idB, DIR_I2R)) in
-    event SendAck(idA, idB, ep_dm2, sq_dm2, STATUS_OK);
-    out(c, (imm_ack2, ack2_ct));
-    0.
-
-let RespPostHandler() =
-    in(ch_resp_post, (idB : node_id, idA : node_id, epB : epoch,
-                      ep_dm1 : epoch, sq_dm1 : seq_num,
-                      ck_r2i : key, ack_i2r : key, ack_r2i : key));
-    let tagA = dst_tag_of(idA) in
-    let tagB = dst_tag_of(idB) in
-
-    (* Send ACK #1 (B -> A) *)
-    let imm_ack1 = make_imm(TAG_ACK_RECEIPT, HDR_FLAGS_HS, idB, tagA, epB, SEQ2) in
-    let ack1_ct = aead_enc((ep_dm1, sq_dm1, STATUS_OK), ack_r2i,
-                           (TAG_UNICAST_AAD, imm_ack1, idA, DIR_R2I)) in
-    event SendAck(idB, idA, ep_dm1, sq_dm1, STATUS_OK);
-    out(c, (imm_ack1, ack1_ct));
-
-    (* Send DM #2 (B -> A) *)
-    let imm_dm2 = make_imm(TAG_DM_DATA, HDR_FLAGS_DM, idB, tagA, epB, SEQ2) in
-    let dm2_ct = aead_enc(secret_dm_r2i, kdf_step_mk(ck_r2i),
-                          (TAG_UNICAST_AAD, imm_dm2, idA, DIR_R2I, DH_GEN_0)) in
-    event SendDM(idB, idA, imm_dm2, secret_dm_r2i);
-    out(c, (imm_dm2, dm2_ct));
-
-    (* Receive ACK #2 (A -> B) -> full bidirectional run complete *)
-    in(c, (imm_ack2 : bitstring, ack2_ct : bitstring));
-    let make_imm(=TAG_ACK_RECEIPT, fa2 : bitstring, =idA, =tagB, a2_ep : epoch, a2_sq : seq_num) = imm_ack2 in
-    let (acked_ep2 : epoch, acked_sq2 : seq_num, st2 : bitstring) =
-        aead_dec(ack2_ct, ack_i2r, (TAG_UNICAST_AAD, imm_ack2, idB, DIR_I2R)) in
-    event AcceptAck(idB, idA, acked_ep2, acked_sq2, st2);
-    event ReachableHsDmAck(idB, idA, acked_ep2, acked_sq2, st2);
-    out(sync_done, DONE_SIG);
-    0.
-
-(* ========================================================================= *)
-(*  NOISE_IK_25519_CHACHAPOLY_BLAKE2S ROLES (`_bound` 20 B Immutable Header) *)
-(* ========================================================================= *)
-
-(* Replicated Honest Initiator A <-> B *)
-let InitiatorAB(
-    edA : sign_pub, skA : scalar,
-    edB : sign_pub, pkB : dh_pub
-) =
+(* Role 1: Replicated Honest Initiator A (initiates to B@EP1, B@EP2, D@EP1, E@EP1) *)
+let InitiatorA(edA : sign_pub, skA : scalar) =
+    get peer_for_A(edR : sign_pub, pkR : dh_pub, epI : epoch,
+                   dm_payload : bitstring, assert_honest : bool, do_bidir : bool) in
     let idA = nodeid_of(edA) in
-    let idB = nodeid_of(edB) in
+    let idR = nodeid_of(edR) in
     let tagA = dst_tag_of(idA) in
-    let tagB = dst_tag_of(idB) in
+    let tagR = dst_tag_of(idR) in
     let pkA = pk(skA) in
-    let prologue = (TAG_HS_PROLOGUE, idA, idB, edA, edB) in
+    let prologue = (TAG_HS_PROLOGUE, idA, idR, edA, edR) in
 
     (* Msg1: mix_hash(imm1), e, es, s, ss, enc(payload) *)
-    let imm1 = make_imm(TAG_DM_HS, HDR_FLAGS_HS, idA, tagB, EP1, SEQ1) in
+    let imm1 = make_imm(TAG_DM_HS, HDR_FLAGS_HS, idA, tagR, epI, SEQ1) in
     new eI : scalar;
     let eI_pub = pk(eI) in
-    let t_m1 = (prologue, pkB, pkA, imm1, eI_pub) in
-    let es = dh(eI, pkB) in
-    let ss = dh(skA, pkB) in
+    let t_m1 = (prologue, pkR, pkA, imm1, eI_pub) in
+    let es = dh(eI, pkR) in
+    let ss = dh(skA, pkR) in
     let m1_ct = aead_enc((dh_pub_to_bs(pkA), HS_PAYLOAD), kdf_m1(es, ss), t_m1) in
-    event InitHandshake(idA, idB, EP1, imm1);
-    event InitHandshakePeer(idA, idB, EP1);
+    event InitHandshake(idA, idR, epI, imm1);
+    event InitHandshakePeer(idA, idR, epI);
     out(c, (imm1, eI_pub, m1_ct));
 
     (* Msg2: read_msg2_bound(imm2) -> mix_hash(imm2), e_r, ee, se, dec(payload), split() *)
     in(c, (imm2 : bitstring, eR_pub : dh_pub, p2_ct : bitstring));
-    let make_imm(=TAG_DM_HS, f2 : bitstring, =idB, =tagA, epR : epoch, sq2 : seq_num) = imm2 in
+    let make_imm(=TAG_DM_HS, f2 : bitstring, =idR, =tagA, epR : epoch, sq2 : seq_num) = imm2 in
     let t_m2 = (t_m1, imm2, eR_pub) in
     let ee = dh(eI, eR_pub) in
     let se = dh(skA, eR_pub) in
     let ck_hs = kdf_ck_hs(es, ss, ee, se) in
     let (=HS_PAYLOAD) = aead_dec(p2_ct, split_m2_key(ck_hs), t_m2) in
-    event InitiatorAcceptMsg2(idA, idB, EP1, epR, imm1, imm2);
+    (
+        (if assert_honest = true then event InitiatorAcceptMsg2(idA, idR, epI, epR, imm1, imm2))
+      | (
+            let ck_i2r = split_ck_i2r(ck_hs, t_m2) in
+            let ck_r2i = split_ck_r2i(ck_hs, t_m2) in
+            let ack_i2r = split_ack_i2r(ck_hs, t_m2) in
+            let ack_r2i = split_ack_r2i(ck_hs, t_m2) in
 
-    let ck_i2r = split_ck_i2r(ck_hs, t_m2) in
-    let ck_r2i = split_ck_r2i(ck_hs, t_m2) in
-    let ack_i2r = split_ack_i2r(ck_hs, t_m2) in
-    let ack_r2i = split_ack_r2i(ck_hs, t_m2) in
+            (* Send DM #1 (A -> R) *)
+            let imm_dm1 = make_imm(TAG_DM_DATA, HDR_FLAGS_DM, idA, tagR, epI, SEQ2) in
+            let dm1_ct = aead_enc(dm_payload, kdf_step_mk(ck_i2r),
+                                  (TAG_UNICAST_AAD, imm_dm1, idR, DIR_I2R, DH_GEN_0)) in
+            event SendDM(idA, idR, imm_dm1, dm_payload);
+            event InitiatorSendDM1(idA, idR, epI, epR, imm_dm1, dm_payload);
+            out(c, (imm_dm1, dm1_ct));
 
-    (* Send DM #1 (A -> B) and hand session keys off to post-handshake handler *)
-    let imm_dm1 = make_imm(TAG_DM_DATA, HDR_FLAGS_DM, idA, tagB, EP1, SEQ2) in
-    let dm1_ct = aead_enc(secret_dm_i2r, kdf_step_mk(ck_i2r),
-                          (TAG_UNICAST_AAD, imm_dm1, idB, DIR_I2R, DH_GEN_0)) in
-    event SendDM(idA, idB, imm_dm1, secret_dm_i2r);
-    event InitiatorSendDM1(idA, idB, EP1, epR, imm_dm1, secret_dm_i2r);
-    out(c, (imm_dm1, dm1_ct));
-    out(ch_init_post, (idA, idB, EP1, ck_r2i, ack_i2r, ack_r2i));
-    0.
+            if do_bidir = true then
+            (
+                (* Branch 1: Receive authenticated ACK #1 (B -> A) *)
+                in(c, (imm_ack1 : bitstring, ack1_ct : bitstring));
+                let make_imm(=TAG_ACK_RECEIPT, fa1 : bitstring, =idR, =tagA, a1_ep : epoch, a1_sq : seq_num) = imm_ack1 in
+                let (acked_ep1 : epoch, acked_sq1 : seq_num, st1 : bitstring) =
+                    aead_dec(ack1_ct, ack_r2i, (TAG_UNICAST_AAD, imm_ack1, idA, DIR_R2I)) in
+                event AcceptAck(idA, idR, acked_ep1, acked_sq1, st1);
+                0
+            ) | (
+                (* Branch 2: Receive B -> A DM #2 and send authenticated ACK #2 (A -> B) *)
+                in(c, (imm_dm2 : bitstring, dm2_ct : bitstring));
+                let make_imm(=TAG_DM_DATA, f2d : bitstring, =idR, =tagA, ep_dm2 : epoch, sq_dm2 : seq_num) = imm_dm2 in
+                let m2 = aead_dec(dm2_ct, kdf_step_mk(ck_r2i),
+                                  (TAG_UNICAST_AAD, imm_dm2, idA, DIR_R2I, DH_GEN_0)) in
+                event RecvDM(idA, idR, imm_dm2, m2);
+                let imm_ack2 = make_imm(TAG_ACK_RECEIPT, HDR_FLAGS_HS, idA, tagR, epI, SEQ2) in
+                let ack2_ct = aead_enc((ep_dm2, sq_dm2, STATUS_OK), ack_i2r,
+                                       (TAG_UNICAST_AAD, imm_ack2, idR, DIR_I2R)) in
+                event SendAck(idA, idR, ep_dm2, sq_dm2, STATUS_OK);
+                out(c, (imm_ack2, ack2_ct));
+                0
+            )
+        )
+    ).
 
-(* Replicated Honest Responder B <- A (handles EP1 and EP2 KC-06 reboot replacement) *)
-let ResponderBA(
-    edB : sign_pub, skB : scalar,
-    edA : sign_pub, pkA : dh_pub
-) =
-    let idA = nodeid_of(edA) in
+(* Role 2: Replicated Honest Responder B (accepts A@EP1, A@EP2 KC-06 reboot, and dishonest E) *)
+let ResponderB(edB : sign_pub, skB : scalar) =
+    get peer_for_B(edI : sign_pub, pkI : dh_pub, is_honest_A : bool) in
+    let idI = nodeid_of(edI) in
     let idB = nodeid_of(edB) in
-    let tagA = dst_tag_of(idA) in
+    let tagI = dst_tag_of(idI) in
     let tagB = dst_tag_of(idB) in
-    let pkA_bs = dh_pub_to_bs(pkA) in
+    let pkI_bs = dh_pub_to_bs(pkI) in
     let pkB = pk(skB) in
-    let prologue = (TAG_HS_PROLOGUE, idA, idB, edA, edB) in
+    let prologue = (TAG_HS_PROLOGUE, idI, idB, edI, edB) in
 
     (* Msg1: read_msg1_bound(imm1) *)
     in(c, (imm1 : bitstring, eI_pub : dh_pub, m1_ct : bitstring));
-    let make_imm(=TAG_DM_HS, f1 : bitstring, =idA, =tagB, epI : epoch, sq1 : seq_num) = imm1 in
-    let t_m1 = (prologue, pkB, pkA, imm1, eI_pub) in
+    let make_imm(=TAG_DM_HS, f1 : bitstring, =idI, =tagB, epI : epoch, sq1 : seq_num) = imm1 in
+    let t_m1 = (prologue, pkB, pkI, imm1, eI_pub) in
     let es = dh(skB, eI_pub) in
-    let ss = dh(skB, pkA) in
-    let (=pkA_bs, =HS_PAYLOAD) = aead_dec(m1_ct, kdf_m1(es, ss), t_m1) in
-    event ResponderAcceptMsg1(idB, idA, epI, imm1);
-    event ResponderReplaceOrPending(idB, idA, epI);
+    let ss = dh(skB, pkI) in
+    let (=pkI_bs, =HS_PAYLOAD) = aead_dec(m1_ct, kdf_m1(es, ss), t_m1) in
+    event ResponderAcceptMsg1(idB, idI, epI, imm1);
+    event ResponderReplaceOrPending(idB, idI, epI);
 
     (* Msg2: write_msg2_bound(imm2) *)
-    let imm2 = make_imm(TAG_DM_HS, HDR_FLAGS_HS, idB, tagA, EP1, SEQ1) in
+    let imm2 = make_imm(TAG_DM_HS, HDR_FLAGS_HS, idB, tagI, EP1, SEQ1) in
     new eR : scalar;
     let eR_pub = pk(eR) in
     let t_m2 = (t_m1, imm2, eR_pub) in
     let ee = dh(eR, eI_pub) in
-    let se = dh(eR, pkA) in
+    let se = dh(eR, pkI) in
     let ck_hs = kdf_ck_hs(es, ss, ee, se) in
     let p2_ct = aead_enc(HS_PAYLOAD, split_m2_key(ck_hs), t_m2) in
-    event ResponderSendMsg2(idB, idA, epI, EP1, imm1, imm2);
+    event ResponderSendMsg2(idB, idI, epI, EP1, imm1, imm2);
     out(c, (imm2, eR_pub, p2_ct));
 
     let ck_i2r = split_ck_i2r(ck_hs, t_m2) in
@@ -354,105 +314,46 @@ let ResponderBA(
     let ack_i2r = split_ack_i2r(ck_hs, t_m2) in
     let ack_r2i = split_ack_r2i(ck_hs, t_m2) in
 
-    (* Receive DM #1 (A -> B) — promotes pending / confirms active (KC-06 on EP2) *)
+    (* Receive DM #1 (I -> B) — promotes pending / confirms active (KC-06 on EP2) *)
     in(c, (imm_dm1 : bitstring, dm1_ct : bitstring));
-    let make_imm(=TAG_DM_DATA, fd : bitstring, =idA, =tagB, ep_dm1 : epoch, sq_dm1 : seq_num) = imm_dm1 in
+    let make_imm(=TAG_DM_DATA, fd : bitstring, =idI, =tagB, ep_dm1 : epoch, sq_dm1 : seq_num) = imm_dm1 in
     let m1 = aead_dec(dm1_ct, kdf_step_mk(ck_i2r),
                       (TAG_UNICAST_AAD, imm_dm1, idB, DIR_I2R, DH_GEN_0)) in
-    event RecvDM(idB, idA, imm_dm1, m1);
-    event ResponderRecvDM1(idB, idA, epI, EP1, imm_dm1, m1);
+    event RecvDM(idB, idI, imm_dm1, m1);
+    event ResponderRecvDM1(idB, idI, epI, EP1, imm_dm1, m1);
+
+    if is_honest_A = true then
     (
-        (if epI = EP2 then event ReachableKc06RebootReplace(idB, idA))
-      | out(ch_resp_post, (idB, idA, EP1, ep_dm1, sq_dm1, ck_r2i, ack_i2r, ack_r2i))
-    ).
-
-(* Single-Shot Lightweight Initiator for EP2 Reboot, Dishonest Peer E, or Pre-Compromised D *)
-let InitiatorLight(
-    edI : sign_pub, skI : scalar,
-    edR : sign_pub, pkR : dh_pub,
-    epI : epoch,
-    dm_payload : bitstring,
-    assert_peer_honest : bool
-) =
-    let idI = nodeid_of(edI) in
-    let idR = nodeid_of(edR) in
-    let tagI = dst_tag_of(idI) in
-    let tagR = dst_tag_of(idR) in
-    let pkI = pk(skI) in
-    let prologue = (TAG_HS_PROLOGUE, idI, idR, edI, edR) in
-
-    let imm1 = make_imm(TAG_DM_HS, HDR_FLAGS_HS, idI, tagR, epI, SEQ1) in
-    new eI : scalar;
-    let eI_pub = pk(eI) in
-    let t_m1 = (prologue, pkR, pkI, imm1, eI_pub) in
-    let es = dh(eI, pkR) in
-    let ss = dh(skI, pkR) in
-    let m1_ct = aead_enc((dh_pub_to_bs(pkI), HS_PAYLOAD), kdf_m1(es, ss), t_m1) in
-    event InitHandshake(idI, idR, epI, imm1);
-    event InitHandshakePeer(idI, idR, epI);
-    out(c, (imm1, eI_pub, m1_ct));
-
-    in(c, (imm2 : bitstring, eR_pub : dh_pub, p2_ct : bitstring));
-    let make_imm(=TAG_DM_HS, f2 : bitstring, =idR, =tagI, epR : epoch, sq2 : seq_num) = imm2 in
-    let t_m2 = (t_m1, imm2, eR_pub) in
-    let ee = dh(eI, eR_pub) in
-    let se = dh(skI, eR_pub) in
-    let ck_hs = kdf_ck_hs(es, ss, ee, se) in
-    let (=HS_PAYLOAD) = aead_dec(p2_ct, split_m2_key(ck_hs), t_m2) in
-    (
-        (if assert_peer_honest = true then event InitiatorAcceptMsg2(idI, idR, epI, epR, imm1, imm2))
+        (if epI = EP2 then event ReachableKc06RebootReplace(idB, idI))
       | (
-            let ck_i2r = split_ck_i2r(ck_hs, t_m2) in
-            let imm_dm1 = make_imm(TAG_DM_DATA, HDR_FLAGS_DM, idI, tagR, epI, SEQ2) in
-            let dm1_ct = aead_enc(dm_payload, kdf_step_mk(ck_i2r),
-                                  (TAG_UNICAST_AAD, imm_dm1, idR, DIR_I2R, DH_GEN_0)) in
-            event SendDM(idI, idR, imm_dm1, dm_payload);
-            event InitiatorSendDM1(idI, idR, epI, epR, imm_dm1, dm_payload);
-            out(c, (imm_dm1, dm1_ct));
+            (* Send ACK #1 (B -> A) *)
+            let imm_ack1 = make_imm(TAG_ACK_RECEIPT, HDR_FLAGS_HS, idB, tagI, EP1, SEQ2) in
+            let ack1_ct = aead_enc((ep_dm1, sq_dm1, STATUS_OK), ack_r2i,
+                                   (TAG_UNICAST_AAD, imm_ack1, idI, DIR_R2I)) in
+            event SendAck(idB, idI, ep_dm1, sq_dm1, STATUS_OK);
+            out(c, (imm_ack1, ack1_ct));
+            0
+        )
+      | (
+            (* Send DM #2 (B -> A) and receive ACK #2 (A -> B) *)
+            let imm_dm2 = make_imm(TAG_DM_DATA, HDR_FLAGS_DM, idB, tagI, EP1, SEQ2) in
+            let dm2_ct = aead_enc(secret_dm_r2i, kdf_step_mk(ck_r2i),
+                                  (TAG_UNICAST_AAD, imm_dm2, idI, DIR_R2I, DH_GEN_0)) in
+            event SendDM(idB, idI, imm_dm2, secret_dm_r2i);
+            out(c, (imm_dm2, dm2_ct));
+
+            in(c, (imm_ack2 : bitstring, ack2_ct : bitstring));
+            let make_imm(=TAG_ACK_RECEIPT, fa2 : bitstring, =idI, =tagB, a2_ep : epoch, a2_sq : seq_num) = imm_ack2 in
+            let (acked_ep2 : epoch, acked_sq2 : seq_num, st2 : bitstring) =
+                aead_dec(ack2_ct, ack_i2r, (TAG_UNICAST_AAD, imm_ack2, idB, DIR_I2R)) in
+            event AcceptAck(idB, idI, acked_ep2, acked_sq2, st2);
+            event ReachableHsDmAck(idB, idI, acked_ep2, acked_sq2, st2);
+            out(sync_done, DONE_SIG);
             0
         )
     ).
 
-(* Lightweight Responder for Dishonest Peer E (B <- E, tests UKS/isolation) *)
-let ResponderFromE(
-    edB : sign_pub, skB : scalar,
-    edE : sign_pub, pkE : dh_pub
-) =
-    let idE = nodeid_of(edE) in
-    let idB = nodeid_of(edB) in
-    let tagE = dst_tag_of(idE) in
-    let tagB = dst_tag_of(idB) in
-    let pkE_bs = dh_pub_to_bs(pkE) in
-    let pkB = pk(skB) in
-    let prologue = (TAG_HS_PROLOGUE, idE, idB, edE, edB) in
-
-    in(c, (imm1 : bitstring, eI_pub : dh_pub, m1_ct : bitstring));
-    let make_imm(=TAG_DM_HS, f1 : bitstring, =idE, =tagB, epI : epoch, sq1 : seq_num) = imm1 in
-    let t_m1 = (prologue, pkB, pkE, imm1, eI_pub) in
-    let es = dh(skB, eI_pub) in
-    let ss = dh(skB, pkE) in
-    let (=pkE_bs, =HS_PAYLOAD) = aead_dec(m1_ct, kdf_m1(es, ss), t_m1) in
-
-    let imm2 = make_imm(TAG_DM_HS, HDR_FLAGS_HS, idB, tagE, EP1, SEQ1) in
-    new eR : scalar;
-    let eR_pub = pk(eR) in
-    let t_m2 = (t_m1, imm2, eR_pub) in
-    let ee = dh(eR, eI_pub) in
-    let se = dh(eR, pkE) in
-    let ck_hs = kdf_ck_hs(es, ss, ee, se) in
-    let p2_ct = aead_enc(HS_PAYLOAD, split_m2_key(ck_hs), t_m2) in
-    event ResponderSendMsg2(idB, idE, epI, EP1, imm1, imm2);
-    out(c, (imm2, eR_pub, p2_ct));
-
-    let ck_i2r = split_ck_i2r(ck_hs, t_m2) in
-    in(c, (imm_dm1 : bitstring, dm1_ct : bitstring));
-    let make_imm(=TAG_DM_DATA, fd : bitstring, =idE, =tagB, ep_dm1 : epoch, sq_dm1 : seq_num) = imm_dm1 in
-    let m1 = aead_dec(dm1_ct, kdf_step_mk(ck_i2r),
-                      (TAG_UNICAST_AAD, imm_dm1, idB, DIR_I2R, DH_GEN_0)) in
-    event RecvDM(idB, idE, imm_dm1, m1);
-    0.
-
-(* Pre-Compromised KCI Victim Responder D <- A (skD leaked phase 0: MS-Q6a, MS-Q6b, MS-F2) *)
+(* Role 3: Pre-Compromised KCI Victim Responder D <- A (skD leaked phase 0: MS-Q6a, MS-Q6b, MS-F2) *)
 let ResponderVictimD(
     edD : sign_pub, skD : scalar,
     edA : sign_pub, pkA : dh_pub
@@ -530,25 +431,18 @@ process
     new m_ad_pub : bitstring;
     new m_reboot : bitstring;
 
+    insert peer_for_A(edB, pkB, EP1, secret_dm_i2r, true, true);
+    insert peer_for_A(edB, pkB, EP2, m_reboot, true, false);
+    insert peer_for_A(edD, pkD, EP1, m_ad_pub, false, false);
+    insert peer_for_A(edE, pkE, EP1, m_ae, true, false);
+
+    insert peer_for_B(edA, pkA, true);
+    insert peer_for_B(edE, pkE, false);
+
     (
-        (* Replicated honest A <-> B bidirectional sessions at EP1 (and EP2 on ResponderBA) *)
-        (!InitiatorAB(edA, skA, edB, pkB))
-      | (!ResponderBA(edB, skB, edA, pkA))
-      | (!InitPostHandler())
-      | (!RespPostHandler())
-
-      (* Honest A reboot EP1 -> EP2 -> B (KC-06 strictly higher epoch replaces active) *)
-      | InitiatorLight(edA, skA, edB, pkB, EP2, m_reboot, true)
-
-      (* Honest peers interacting with dishonest keystore peer E (public payloads only, NEW-1) *)
-      | InitiatorLight(edA, skA, edE, pkE, EP1, m_ae, true)
-      | ResponderFromE(edB, skB, edE, pkE)
-
-      (* Separate pre-compromised victim D <-> honest A (skD leaked phase 0: MS-Q6a/b & MS-F2) *)
-      | InitiatorLight(edA, skA, edD, pkD, EP1, m_ad_pub, false)
+        (!InitiatorA(edA, skA))
+      | (!ResponderB(edB, skB))
       | (!ResponderVictimD(edD, skD, edA, pkA))
-
-      (* Phase 1 static-key compromise of honest A & B after honest run sync_done *)
       | (
             in(sync_done, =DONE_SIG);
             phase 1;
