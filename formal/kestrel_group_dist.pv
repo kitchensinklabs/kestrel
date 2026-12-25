@@ -1,0 +1,652 @@
+(* SPDX-License-Identifier: Apache-2.0 OR MIT *)
+(*
+ * Kestrel v1 Symbolic Security Model — Mode A Group Distribution, One-Way
+ * `epoch_root` Ratchet, and Local-Only Revocation (`main` `1202a87`)
+ *
+ * Stated Modeling Assumptions:
+ *  1. Beacon & Keystore Identity Binding (PV-07): Out-of-band / beacon keystore
+ *     registration faithfully binds `NodeId = BLAKE2s("kestrel-v1-nodeid" || ed_pub)[0..8]`
+ *     (`core/crypto.rs:281-288`), with `BEACON_IDENTITY` signatures covering domain label,
+ *     immutable header, both public keys (`ed_pub`, `x_pub`), and metadata.
+ *  2. Ideal DM Channel (PV-08): `SenderKeyDist` (`app_port = 3`) and `SenderKeyReq`
+ *     transport are modeled over idealized authenticated, confidential DM channels between
+ *     paired nodes (private channels between honest peers `A`, `B`, `C`; attacker-accessible
+ *     DM channels for compromised member `E`), rather than composing the full `Noise_IK`
+ *     handshake inside this file. DM session security is separately verified by
+ *     `formal/kestrel_mesh_hs.pv` and `formal/kestrel_mesh_ratchet.pv` (planned in Milestone 2).
+ *  3. Production Outbound Allowlist Gate (PV-13): `GD-Q4` models production builds where
+ *     `send_skd_for_group_opts` (`firmware/kestrel-bench-app/src/lib.rs:14755-14761`) checks
+ *     `is_member_allowed(peer_id)` before sending any `SenderKeyDist` DM (excluding
+ *     `bench-dev`-only manual console debug commands).
+ *  4. Separate Outsider vs. Revoked-Insider Scenarios (NEW-2): `gid_out` models a clean
+ *     non-member scenario where attacker-controlled `E` is never allowlisted (`GD-Q2a/b`);
+ *     `gid_rev` models the revoked-insider scenario `A-A3-REVOKED` where `E` is initially
+ *     admitted in Epoch `E1` and then locally revoked by `A` (`GD-Q1/Q4/Q5/Q6/F1a/F1b`);
+ *     `gid_readd` exercises `KC-100` explicit re-add clearing a tombstone without
+ *     contaminating `GD-Q4`; dedicated forward-secrecy chains verify `GD-Q3a` and `GD-Q3b`.
+ *
+ * Modeled Surface (`core/group.rs`, `node/lib.rs`, `firmware/kestrel-bench-app/src/lib.rs`):
+ *  - Mode A per-sender chain (`kestrel-v1-grp-mk` / `kestrel-v1-grp-ck`), bounded to 2
+ *    message positions `(P0, P1)` per epoch.
+ *  - One-way `epoch_root` reboot ratchet (`advance_epoch_root_one_way`, storing `R_{E+1}`
+ *    per `KC-59`, `group.rs:100-117, 1228-1240`), bounded to 3 sender boot epochs `E1 -> E2 -> E3`.
+ *  - Exact Mode A AAD (`"kestrel-v1-grp" || imm_hdr_20 || group_id`, `group.rs:119-124`)
+ *    and signature (`"kestrel-v1-grp-sig" || imm_hdr_20 || group_id || ct`, `group.rs:1290-1300`).
+ *  - `check_group_allowed_port` rejecting `PORT_SKD` (`app_port = 3`), `PORT_ADMIN`, and
+ *    `PORT_GW_CTRL` inside `GROUP_DATA` (`group.rs:157-163`).
+ *  - All four production SKD delivery paths (`PV-06`):
+ *      1. Direct redistribution on revoke to allowlisted members with live DM (`fw:12469, 14853`)
+ *      2. `KC-98` `SenderKeyReq` recovery honoring revoked-requester refusal (`node:4518-4549`)
+ *      3. `KA-02` auto-distribution on new DM session (`fw:10466, 11150, 14827`)
+ *      4. `KC-103` reciprocation on incoming `SenderKeyDist` (`fw:10172-10187`)
+ *  - Local-only revocation (`group.rs:527-548`, `fw:12452-12469`): `A` tombstones `E` and
+ *    rotates `A`'s `(ck, epoch_root)` without notifying `C` (`R04` falsification `GD-F1a/b`).
+ *
+ * Run with: proverif formal/kestrel_group_dist.pv
+ *)
+
+set reconstructTrace = true.
+
+(* --- Public Network & Idealized DM Channels --- *)
+free c : channel.
+
+(* Idealized authenticated, confidential DM channels between honest peers (PV-08) *)
+free dm_AB_out : channel [private].
+free dm_AB_init : channel [private].
+free dm_AC_init : channel [private].
+free dm_AB_live : channel [private].
+free dm_AB_kc98 : channel [private].
+free dm_AB_ka02 : channel [private].
+free dm_AB_kc103 : channel [private].
+free sync_after_revoke : channel [private].
+
+(* Attacker-controlled peer E's authenticated DM sessions with A and C *)
+free dm_AE : channel.
+free dm_CE : channel.
+
+(* --- Types & Protocol Constants --- *)
+type key.
+type sign_priv.
+type sign_pub.
+type node_id.
+type epoch.
+type seq_num.
+type port_num.
+
+const EP1 : epoch.
+const EP2 : epoch.
+const EP3 : epoch.
+
+const P0 : seq_num.
+const P1 : seq_num.
+
+const PORT_TEXT : port_num.
+const PORT_SKD : port_num.
+const PORT_ADMIN : port_num.
+const PORT_GW_CTRL : port_num.
+
+const TAG_GROUP_DATA : bitstring.
+const TAG_GRP_AAD : bitstring.
+const TAG_GRP_SIG : bitstring.
+const TAG_SKD : bitstring.
+const TAG_SKREQ : bitstring.
+const TAG_NEW_DM : bitstring.
+const TAG_REVOKED_SYNC : bitstring.
+
+(* Default header flag values used by honest senders *)
+const HOP_3 : bitstring.
+const FLAG_0 : bitstring.
+const FLAG_1 : bitstring.
+const QOS_NORM : bitstring.
+
+(* Distinct group IDs isolating outsider, revoked-insider, FS, and KC-100 re-add scenarios *)
+free gid_out : bitstring.
+free gid_rev : bitstring.
+free gid_fs_a : bitstring.
+free gid_fs_b : bitstring.
+free gid_readd : bitstring.
+
+(* --- Cryptographic Primitives (`core/group.rs:100-1300`) --- *)
+fun spk(sign_priv) : sign_pub.
+fun sign(bitstring, sign_priv) : bitstring.
+reduc forall m : bitstring, sk : sign_priv;
+    verify(m, sign(m, sk), spk(sk)) = true.
+
+fun nodeid_of(sign_pub) : node_id.
+fun group_tag(bitstring) : bitstring.
+
+(* Mode A per-message chain & one-way epoch_root KDFs (`group.rs:100-117, 1239-1240`) *)
+fun kdf_grp_mk(key, epoch, seq_num) : key.
+fun kdf_grp_ck(key) : key.
+fun kdf_epoch_init(key) : key.
+fun kdf_epoch_root(key) : key.
+fun kdf_epoch_chain(key) : key.
+
+(* ChaCha20-Poly1305 AEAD with Explicit AAD (`kestrel-v1-grp || imm_hdr_20 || group_id`) *)
+fun aead_enc(bitstring, key, bitstring) : bitstring.
+reduc forall m : bitstring, k : key, aad : bitstring;
+    aead_dec(aead_enc(m, k, aad), k, aad) = m.
+
+(* --- Secrets --- *)
+free secret_outsider_msg : bitstring [private].
+free secret_outsider_skd_ck : key [private].
+free secret_fs_e1_p0 : bitstring [private].
+free secret_fs_e2_p0 : bitstring [private].
+free secret_fs_r2_e1 : bitstring [private].
+free secret_post_revoke_msg : bitstring [private].
+free secret_c_e2_unrotated : bitstring [private].
+
+(* --- Security & Reachability Events --- *)
+event Compromise(node_id).
+event SendGroupMsg(node_id, bitstring, bitstring, bitstring).
+event RecvGroupMsg(node_id, node_id, bitstring, bitstring, bitstring).
+
+event LocalRevoke(node_id, node_id, bitstring).
+event ExplicitReAdd(node_id, node_id, bitstring).
+event AcceptAfterLocalRevoke(node_id, node_id, bitstring).
+event RecvFromPeerUnnotified(node_id, node_id, bitstring).
+
+event HadLiveDmAtRevoke(node_id, node_id).
+event Kc98Recovered(node_id, node_id).
+event Ka02AutoDist(node_id, node_id).
+event Kc103Reciprocated(node_id, node_id).
+event RecvRotatedGrp(node_id, node_id, bitstring).
+
+(* Non-vacuity reachability witnesses *)
+event ReachableE1Recv(node_id, node_id, bitstring).
+event ReachableEpochJumpRecv(node_id, node_id, bitstring).
+event ReachableKc98Recv(node_id, node_id).
+event ReachableKa02Recv(node_id, node_id).
+event ReachableKc103Recv(node_id, node_id).
+event ReachablePostRevokeLiveRecv(node_id, node_id).
+
+(* ========================================================================= *)
+(*  SAFETY QUERIES (9 expected `is true.`)                                   *)
+(* ========================================================================= *)
+
+(* GD-Q1: Mode A Sender Authenticity under A-A3-REVOKED + 20 B Immutable Header Binding *)
+query r : node_id, s : node_id, imm : bitstring, g : bitstring, m : bitstring;
+    event(RecvGroupMsg(r, s, imm, g, m))
+    ==> event(SendGroupMsg(s, imm, g, m)) || event(Compromise(s)).
+
+(* GD-Q2a: Outsider Group Payload Confidentiality (Dedicated Non-Member Group, NEW-2) *)
+query attacker(secret_outsider_msg).
+
+(* GD-Q2b: Outsider SenderKeyDist Chain-Key Confidentiality (Dedicated Non-Member Group, NEW-2) *)
+query attacker(secret_outsider_skd_ck).
+
+(* GD-Q3a (past epoch): Leaking persisted (ck(E2, P1), R_E3) does NOT recover Epoch E1 (PV-05) *)
+query attacker(secret_fs_e1_p0).
+
+(* GD-Q3a (past position): Leaking persisted (ck(E2, P1), R_E3) does NOT recover (E2, P0) (PV-05) *)
+query attacker(secret_fs_e2_p0).
+
+(* GD-Q3b: Leaking R_{E2} alone does NOT recover Epoch E1 message (PV-05) *)
+query attacker(secret_fs_r2_e1).
+
+(* GD-Q4: Post-Revocation Confidentiality of Revoker's Rotated Chain — Production Gate (PV-13) *)
+query attacker(secret_post_revoke_msg).
+
+(* GD-Q5: Local Revocation & Tombstone Enforcement (reject GROUP_DATA & SKD unless KC-100 re-add) *)
+query a : node_id, s : node_id, g : bitstring;
+    event(AcceptAfterLocalRevoke(a, s, g)) ==> event(ExplicitReAdd(a, s, g)).
+
+(* GD-Q6: Rotated-Key Delivery Causal Ordering across All Four Production Paths (PV-06) *)
+query b : node_id, a : node_id, m : bitstring;
+    event(RecvRotatedGrp(b, a, m))
+    ==> event(HadLiveDmAtRevoke(b, a))
+     || event(Kc98Recovered(b, a))
+     || event(Ka02AutoDist(b, a))
+     || event(Kc103Reciprocated(b, a)).
+
+(* ========================================================================= *)
+(*  EXPLICIT FALSIFICATION QUERIES (2 expected `is false.` — R04 Boundary)   *)
+(* ========================================================================= *)
+
+(* GD-F1a (R04): False global-revocation claim — after A locally revokes E without notifying C,
+ * un-notified peer C still accepts E's GROUP_DATA without ExplicitReAdd (expected `is false.`). *)
+query c_id : node_id, e_id : node_id, g : bitstring;
+    event(RecvFromPeerUnnotified(c_id, e_id, g)) ==> event(ExplicitReAdd(c_id, e_id, g)).
+
+(* GD-F1b (R04): Un-notified C does not rotate; E decrypts C's post-reboot E2 frame via R_C(E2) *)
+query attacker(secret_c_e2_unrotated).
+
+(* ========================================================================= *)
+(*  NON-VACUITY REACHABILITY GUARDS (7 expected `is false.`)                 *)
+(* ========================================================================= *)
+
+(* GD-S1: Honest DM SenderKeyDist -> Epoch E1 Mode A send/receive *)
+query b : node_id, a : node_id, g : bitstring;
+    event(ReachableE1Recv(b, a, g)).
+
+(* GD-S2: Honest sender reboot + epoch_root jump (E1 -> E2 -> E3) without new SKD *)
+query b : node_id, a : node_id, g : bitstring;
+    event(ReachableEpochJumpRecv(b, a, g)).
+
+(* GD-S3a: KC-98 SenderKeyReq rotated-key recovery witness *)
+query b : node_id, a : node_id;
+    event(ReachableKc98Recv(b, a)).
+
+(* GD-S3b: KA-02 auto-distribution on new DM witness *)
+query b : node_id, a : node_id;
+    event(ReachableKa02Recv(b, a)).
+
+(* GD-S3c: KC-103 reciprocation witness *)
+query b : node_id, a : node_id;
+    event(ReachableKc103Recv(b, a)).
+
+(* GD-S4: Honest A local revoke of E + rotation -> A -> B via live DM succeeds *)
+query b : node_id, a : node_id;
+    event(ReachablePostRevokeLiveRecv(b, a)).
+
+(* GD-S5: KC-100 ExplicitReAdd clears tombstone so AcceptAfterLocalRevoke is reachable (non-vacuity for GD-Q5) *)
+query a : node_id, s : node_id, g : bitstring;
+    event(AcceptAfterLocalRevoke(a, s, g)).
+
+(* ========================================================================= *)
+(*  HELPER SUBPROCESSES: Mode A Send, Receive & Post-Revoke Gate             *)
+(* ========================================================================= *)
+
+(* Emit one signed, AEAD-protected Mode A GROUP_DATA frame bound to exact 20 B imm_hdr *)
+let ModeASendOne(
+    skS : sign_priv,
+    gid : bitstring,
+    ep : epoch,
+    sq : seq_num,
+    ck : key,
+    payload : bitstring
+) =
+    let idS = nodeid_of(spk(skS)) in
+    let gt = group_tag(gid) in
+    let imm = (TAG_GROUP_DATA, HOP_3, FLAG_0, FLAG_0, FLAG_1, QOS_NORM,
+               idS, gt, ep, sq) in
+    let aad = (TAG_GRP_AAD, imm, gid) in
+    let mk = kdf_grp_mk(ck, ep, sq) in
+    let ct = aead_enc((PORT_TEXT, payload), mk, aad) in
+    let sig = sign((TAG_GRP_SIG, imm, gid, ct), skS) in
+    event SendGroupMsg(idS, imm, gid, payload);
+    out(c, (imm, ct, sig));
+    0.
+
+(* Replicated generic Mode A verifier checking Ed25519 sig, 20 B imm_hdr, AEAD, and port gate *)
+let ModeARecvAuth(
+    idR : node_id,
+    pkS : sign_pub,
+    gid : bitstring,
+    ep : epoch,
+    sq : seq_num,
+    ck : key
+) =
+    let idS = nodeid_of(pkS) in
+    let gt = group_tag(gid) in
+    in(c, (imm : bitstring, ct : bitstring, sig : bitstring));
+    let (=TAG_GROUP_DATA, hop_s : bitstring, wa : bitstring, ob : bitstring,
+         ib : bitstring, qos : bitstring, =idS, =gt, =ep, =sq) = imm in
+    if verify((TAG_GRP_SIG, imm, gid, ct), sig, pkS) = true then
+        let aad = (TAG_GRP_AAD, imm, gid) in
+        let mk = kdf_grp_mk(ck, ep, sq) in
+        let (port : port_num, m : bitstring) = aead_dec(ct, mk, aad) in
+        (* `check_group_allowed_port` (`group.rs:157-163`): reject DM-only ports *)
+        if port <> PORT_SKD && port <> PORT_ADMIN && port <> PORT_GW_CTRL then
+            if port = PORT_TEXT then
+                event RecvGroupMsg(idR, idS, imm, gid, m);
+                0.
+
+(* Shared post-revoke handler for A enforcing allowlist + tombstone (`node:1237, 4531`, `group.rs:527-548, 1369`) *)
+let A_PostRevokeHandler(
+    idA : node_id,
+    pkE : sign_pub,
+    idE : node_id,
+    gid : bitstring,
+    is_allowed : bool,
+    is_tombstoned : bool,
+    own_ck : key,
+    own_r_next : key,
+    ck_e_pre : key
+) =
+    let gt = group_tag(gid) in
+    (
+        (* Incoming SenderKeyReq from E on dm_AE (`node:4518-4549`) *)
+        !(
+            in(dm_AE, (=TAG_SKREQ, =gid));
+            if is_allowed = true && is_tombstoned = false then
+                out(dm_AE, (TAG_SKD, gid, EP1, own_ck, own_r_next));
+                0
+        )
+    ) | (
+        (* Incoming SenderKeyDist + GROUP_DATA from E (`node:1237, 1375-1387`, `group.rs:1369`) *)
+        !(
+            in(dm_AE, (=TAG_SKD, =gid, =EP1, ck_e_in : key, r_e_in : key));
+            if is_allowed = true && is_tombstoned = false then
+                in(c, (imm : bitstring, ct : bitstring, sig : bitstring));
+                let (=TAG_GROUP_DATA, h : bitstring, wa : bitstring, ob : bitstring,
+                     ib : bitstring, q : bitstring, =idE, =gt, =EP1, =P0) = imm in
+                if verify((TAG_GRP_SIG, imm, gid, ct), sig, pkE) = true then
+                    let (pt : port_num, m : bitstring) =
+                        aead_dec(ct, kdf_grp_mk(ck_e_in, EP1, P0), (TAG_GRP_AAD, imm, gid)) in
+                    if pt = PORT_TEXT then
+                        event RecvGroupMsg(idA, idE, imm, gid, m);
+                        event AcceptAfterLocalRevoke(idA, idE, gid);
+                        0
+        )
+    ) | (
+        (* Incoming GROUP_DATA from E under pre-revocation E1 key (`group.rs:527-548` chain zeroize + allowlist) *)
+        !(
+            in(c, (imm : bitstring, ct : bitstring, sig : bitstring));
+            if is_allowed = true && is_tombstoned = false then
+                let (=TAG_GROUP_DATA, h : bitstring, wa : bitstring, ob : bitstring,
+                     ib : bitstring, q : bitstring, =idE, =gt, =EP1, =P0) = imm in
+                if verify((TAG_GRP_SIG, imm, gid, ct), sig, pkE) = true then
+                    let (pt : port_num, m : bitstring) =
+                        aead_dec(ct, kdf_grp_mk(ck_e_pre, EP1, P0), (TAG_GRP_AAD, imm, gid)) in
+                    if pt = PORT_TEXT then
+                        event RecvGroupMsg(idA, idE, imm, gid, m);
+                        event AcceptAfterLocalRevoke(idA, idE, gid);
+                        0
+        )
+    ).
+
+(* ========================================================================= *)
+(*  SCENARIO 1: OUTSIDER CONFIDENTIALITY (`gid_out`, `NEW-2`)                *)
+(* ========================================================================= *)
+
+let OutsiderScenario(skA : sign_priv, pkA : sign_pub, idA : node_id, idB : node_id, pkE : sign_pub, idE : node_id) =
+    let r_out_e2 = kdf_epoch_root(kdf_epoch_init(secret_outsider_skd_ck)) in
+    new ck_e_unused : key;
+    (
+        (* A distributes gid_out SKD ONLY to allowlisted B over private DM *)
+        out(dm_AB_out, (TAG_SKD, gid_out, EP1, secret_outsider_skd_ck, r_out_e2));
+        ModeASendOne(skA, gid_out, EP1, P0, secret_outsider_skd_ck, secret_outsider_msg)
+    ) | (
+        (* E is never allowlisted in gid_out; SenderKeyReq from E on dm_AE is refused *)
+        A_PostRevokeHandler(idA, pkE, idE, gid_out, false, false, secret_outsider_skd_ck, r_out_e2, ck_e_unused)
+    ) | (
+        (* B receives gid_out SKD and verifies/decrypts A's GROUP_DATA *)
+        in(dm_AB_out, (=TAG_SKD, =gid_out, =EP1, ck_ab : key, r_ab : key));
+        !ModeARecvAuth(idB, pkA, gid_out, EP1, P0, ck_ab)
+    ).
+
+(* ========================================================================= *)
+(*  SCENARIO 2: FORWARD SECRECY OF PERSISTED RECORD & R_{E2} (`PV-05`)       *)
+(* ========================================================================= *)
+
+let ForwardSecrecyScenario(skA : sign_priv) =
+    (* GD-Q3a: E1(P0) -> reboot E2(P0) -> advance to (E2, P1) -> leak (ck(E2,P1), R_E3) *)
+    (
+        new ck_fs_e1_p0 : key;
+        let r_fs_e2 = kdf_epoch_root(kdf_epoch_init(ck_fs_e1_p0)) in
+        let ck_fs_e2_p0 = kdf_epoch_chain(r_fs_e2) in
+        let r_fs_e3 = kdf_epoch_root(r_fs_e2) in
+        let ck_fs_e2_p1 = kdf_grp_ck(ck_fs_e2_p0) in
+        let ck_fs_e3_p0 = kdf_epoch_chain(r_fs_e3) in
+        new m_fs_e2_p1 : bitstring;
+        new m_fs_e3_p0 : bitstring;
+        (* Leak persisted groups.bin / mid-chain SKD record at (E2, P1) *)
+        out(c, (ck_fs_e2_p1, r_fs_e3));
+        (
+            ModeASendOne(skA, gid_fs_a, EP1, P0, ck_fs_e1_p0, secret_fs_e1_p0)
+          | ModeASendOne(skA, gid_fs_a, EP2, P0, ck_fs_e2_p0, secret_fs_e2_p0)
+          | ModeASendOne(skA, gid_fs_a, EP2, P1, ck_fs_e2_p1, m_fs_e2_p1)
+          | ModeASendOne(skA, gid_fs_a, EP3, P0, ck_fs_e3_p0, m_fs_e3_p0)
+        )
+    ) | (
+        (* GD-Q3b: E1(P0) sent, then R_{E2} alone leaked *)
+        new ck_r2_e1_p0 : key;
+        let r2_only = kdf_epoch_root(kdf_epoch_init(ck_r2_e1_p0)) in
+        out(c, r2_only);
+        ModeASendOne(skA, gid_fs_b, EP1, P0, ck_r2_e1_p0, secret_fs_r2_e1)
+    ).
+
+(* ========================================================================= *)
+(*  SCENARIO 3: REVOKED-INSIDER `A-A3-REVOKED` (`gid_rev`) + `KC-100`        *)
+(* ========================================================================= *)
+
+let RevokedInsiderScenario(
+    skA : sign_priv, pkA : sign_pub, idA : node_id,
+    skB : sign_priv, pkB : sign_pub, idB : node_id,
+    skC : sign_priv, pkC : sign_pub, idC : node_id,
+    pkE : sign_pub, idE : node_id
+) =
+    let gt_rev = group_tag(gid_rev) in
+
+    (* --- Initial Epoch E1 chains (E is legitimately admitted in E1) --- *)
+    new ck_a_e1_p0 : key;
+    let r_a_e2 = kdf_epoch_root(kdf_epoch_init(ck_a_e1_p0)) in
+    let ck_a_e1_p1 = kdf_grp_ck(ck_a_e1_p0) in
+    let ck_a_e2_p0 = kdf_epoch_chain(r_a_e2) in
+    let r_a_e3 = kdf_epoch_root(r_a_e2) in
+    let ck_a_e3_p0 = kdf_epoch_chain(r_a_e3) in
+
+    new ck_c_e1_p0 : key;
+    let r_c_e2 = kdf_epoch_root(kdf_epoch_init(ck_c_e1_p0)) in
+    let ck_c_e2_p0 = kdf_epoch_chain(r_c_e2) in
+
+    (* Post-revocation rotated chain created by A after locally revoking E *)
+    new ck_a_rot : key;
+    let r_a_rot_e2 = kdf_epoch_root(kdf_epoch_init(ck_a_rot)) in
+
+    (* E's pre-revocation E1 chain key already held by A prior to LocalRevoke *)
+    new ck_e_pre_rev : key;
+    new ck_e_pre_readd : key;
+
+    (* E1 distribution in parallel so synchronous private channels never deadlock *)
+    new m_a_e1_p0 : bitstring;
+    new m_a_e1_p1 : bitstring;
+    new m_a_e2_p0 : bitstring;
+    new m_a_e3_p0 : bitstring;
+
+    (
+        out(c, (ck_e_pre_rev, ck_e_pre_readd))
+      | out(dm_AB_init, (TAG_SKD, gid_rev, EP1, ck_a_e1_p0, r_a_e2))
+      | out(dm_AC_init, (TAG_SKD, gid_rev, EP1, ck_a_e1_p0, r_a_e2))
+      | out(dm_AE, (TAG_SKD, gid_rev, EP1, ck_a_e1_p0, r_a_e2))
+      | out(dm_CE, (TAG_SKD, gid_rev, EP1, ck_c_e1_p0, r_c_e2))
+      | (
+            in(dm_AC_init, (=TAG_SKD, =gid_rev, =EP1, ck_ac : key, r_ac : key));
+            !ModeARecvAuth(idC, pkA, gid_rev, EP1, P0, ck_ac)
+        )
+      (* A sends E1(P0, P1) and reboots E1 -> E2(P0) -> E3(P0) without new SKD *)
+      | ModeASendOne(skA, gid_rev, EP1, P0, ck_a_e1_p0, m_a_e1_p0)
+      | ModeASendOne(skA, gid_rev, EP1, P1, ck_a_e1_p1, m_a_e1_p1)
+      | ModeASendOne(skA, gid_rev, EP2, P0, ck_a_e2_p0, m_a_e2_p0)
+      | ModeASendOne(skA, gid_rev, EP3, P0, ck_a_e3_p0, m_a_e3_p0)
+
+      (* B receives E1 SKD, decrypts E1(P0) [GD-S1], and advances epoch_root E1->E2->E3 [GD-S2] *)
+      | (
+            in(dm_AB_init, (=TAG_SKD, =gid_rev, =EP1, ck1 : key, r2 : key));
+            let ck1_p1 = kdf_grp_ck(ck1) in
+            let ck2 = kdf_epoch_chain(r2) in
+            let r3 = kdf_epoch_root(r2) in
+            let ck3 = kdf_epoch_chain(r3) in
+            (
+                (
+                    in(c, (imm1 : bitstring, ct1 : bitstring, sig1 : bitstring));
+                    let (=TAG_GROUP_DATA, h1 : bitstring, wa1 : bitstring, ob1 : bitstring,
+                         ib1 : bitstring, q1 : bitstring, =idA, =gt_rev, =EP1, =P0) = imm1 in
+                    if verify((TAG_GRP_SIG, imm1, gid_rev, ct1), sig1, pkA) = true then
+                        let (pt1 : port_num, m1 : bitstring) =
+                            aead_dec(ct1, kdf_grp_mk(ck1, EP1, P0), (TAG_GRP_AAD, imm1, gid_rev)) in
+                        if pt1 = PORT_TEXT then
+                            event RecvGroupMsg(idB, idA, imm1, gid_rev, m1);
+                            event ReachableE1Recv(idB, idA, gid_rev);
+                            0
+                )
+              | (
+                    in(c, (imm3 : bitstring, ct3 : bitstring, sig3 : bitstring));
+                    let (=TAG_GROUP_DATA, h3 : bitstring, wa3 : bitstring, ob3 : bitstring,
+                         ib3 : bitstring, q3 : bitstring, =idA, =gt_rev, =EP3, =P0) = imm3 in
+                    if verify((TAG_GRP_SIG, imm3, gid_rev, ct3), sig3, pkA) = true then
+                        let (pt3 : port_num, m3 : bitstring) =
+                            aead_dec(ct3, kdf_grp_mk(ck3, EP3, P0), (TAG_GRP_AAD, imm3, gid_rev)) in
+                        if pt3 = PORT_TEXT then
+                            event RecvGroupMsg(idB, idA, imm3, gid_rev, m3);
+                            event ReachableEpochJumpRecv(idB, idA, gid_rev);
+                            0
+                )
+              | (!ModeARecvAuth(idB, pkA, gid_rev, EP1, P1, ck1_p1))
+              | (!ModeARecvAuth(idB, pkA, gid_rev, EP2, P0, ck2))
+            )
+        )
+
+      (* --- A locally revokes E, rotates chain, and runs all 4 production SKD paths --- *)
+      | (
+            event LocalRevoke(idA, idE, gid_rev);
+            (
+                out(sync_after_revoke, TAG_REVOKED_SYNC)
+              (* A transmits post-rotation secret on gid_rev *)
+              | ModeASendOne(skA, gid_rev, EP1, P0, ck_a_rot, secret_post_revoke_msg)
+
+              (* Path 1: Direct redistribution on revoke to allowlisted B with live DM *)
+              | (
+                    event HadLiveDmAtRevoke(idB, idA);
+                    out(dm_AB_live, (TAG_SKD, gid_rev, EP1, ck_a_rot, r_a_rot_e2));
+                    0
+                )
+
+              (* Path 2: KC-98 SenderKeyReq handler (allowlisted B succeeds; revoked E refused) *)
+              | (
+                    in(dm_AB_kc98, (=TAG_SKREQ, =gid_rev));
+                    event Kc98Recovered(idB, idA);
+                    out(dm_AB_kc98, (TAG_SKD, gid_rev, EP1, ck_a_rot, r_a_rot_e2));
+                    0
+                )
+
+              (* Path 3: KA-02 auto-distribution on new DM with allowlisted B *)
+              | (
+                    in(dm_AB_ka02, (=TAG_NEW_DM, =gid_rev));
+                    event Ka02AutoDist(idB, idA);
+                    out(dm_AB_ka02, (TAG_SKD, gid_rev, EP1, ck_a_rot, r_a_rot_e2));
+                    0
+                )
+
+              (* Path 4: KC-103 reciprocation on incoming SKD from allowlisted B *)
+              | (
+                    in(dm_AB_kc103, (=TAG_SKD, =gid_rev, =EP1, ck_b_in : key, r_b_in : key));
+                    event Kc103Reciprocated(idB, idA);
+                    out(dm_AB_kc103, (TAG_SKD, gid_rev, EP1, ck_a_rot, r_a_rot_e2));
+                    0
+                )
+
+              (* A's post-revoke enforcement against E on gid_rev (is_allowed=false, is_tombstoned=true) *)
+              | A_PostRevokeHandler(idA, pkE, idE, gid_rev, false, true, ck_a_rot, r_a_rot_e2, ck_e_pre_rev)
+            )
+        )
+
+      (* --- B's 4 Rotated-Key Delivery Receivers (verifying GD-Q6 + GD-S4/S3a/S3b/S3c) --- *)
+      | (
+            (* B Path 1: Live DM at revoke *)
+            in(dm_AB_live, (=TAG_SKD, =gid_rev, =EP1, ck_r : key, r_r : key));
+            in(c, (imm : bitstring, ct : bitstring, sig : bitstring));
+            let (=TAG_GROUP_DATA, h : bitstring, wa : bitstring, ob : bitstring,
+                 ib : bitstring, q : bitstring, =idA, =gt_rev, =EP1, =P0) = imm in
+            if verify((TAG_GRP_SIG, imm, gid_rev, ct), sig, pkA) = true then
+                let (pt : port_num, m : bitstring) =
+                    aead_dec(ct, kdf_grp_mk(ck_r, EP1, P0), (TAG_GRP_AAD, imm, gid_rev)) in
+                if pt = PORT_TEXT then
+                    event RecvGroupMsg(idB, idA, imm, gid_rev, m);
+                    event RecvRotatedGrp(idB, idA, m);
+                    event ReachablePostRevokeLiveRecv(idB, idA);
+                    0
+        )
+      | (
+            (* B Path 2: KC-98 SenderKeyReq recovery *)
+            out(dm_AB_kc98, (TAG_SKREQ, gid_rev));
+            in(dm_AB_kc98, (=TAG_SKD, =gid_rev, =EP1, ck_r : key, r_r : key));
+            in(c, (imm : bitstring, ct : bitstring, sig : bitstring));
+            let (=TAG_GROUP_DATA, h : bitstring, wa : bitstring, ob : bitstring,
+                 ib : bitstring, q : bitstring, =idA, =gt_rev, =EP1, =P0) = imm in
+            if verify((TAG_GRP_SIG, imm, gid_rev, ct), sig, pkA) = true then
+                let (pt : port_num, m : bitstring) =
+                    aead_dec(ct, kdf_grp_mk(ck_r, EP1, P0), (TAG_GRP_AAD, imm, gid_rev)) in
+                if pt = PORT_TEXT then
+                    event RecvGroupMsg(idB, idA, imm, gid_rev, m);
+                    event RecvRotatedGrp(idB, idA, m);
+                    event ReachableKc98Recv(idB, idA);
+                    0
+        )
+      | (
+            (* B Path 3: KA-02 auto-distribution on new DM *)
+            out(dm_AB_ka02, (TAG_NEW_DM, gid_rev));
+            in(dm_AB_ka02, (=TAG_SKD, =gid_rev, =EP1, ck_r : key, r_r : key));
+            in(c, (imm : bitstring, ct : bitstring, sig : bitstring));
+            let (=TAG_GROUP_DATA, h : bitstring, wa : bitstring, ob : bitstring,
+                 ib : bitstring, q : bitstring, =idA, =gt_rev, =EP1, =P0) = imm in
+            if verify((TAG_GRP_SIG, imm, gid_rev, ct), sig, pkA) = true then
+                let (pt : port_num, m : bitstring) =
+                    aead_dec(ct, kdf_grp_mk(ck_r, EP1, P0), (TAG_GRP_AAD, imm, gid_rev)) in
+                if pt = PORT_TEXT then
+                    event RecvGroupMsg(idB, idA, imm, gid_rev, m);
+                    event RecvRotatedGrp(idB, idA, m);
+                    event ReachableKa02Recv(idB, idA);
+                    0
+        )
+      | (
+            (* B Path 4: KC-103 reciprocation *)
+            new ck_b_own : key;
+            let r_b_own = kdf_epoch_root(kdf_epoch_init(ck_b_own)) in
+            out(dm_AB_kc103, (TAG_SKD, gid_rev, EP1, ck_b_own, r_b_own));
+            in(dm_AB_kc103, (=TAG_SKD, =gid_rev, =EP1, ck_r : key, r_r : key));
+            in(c, (imm : bitstring, ct : bitstring, sig : bitstring));
+            let (=TAG_GROUP_DATA, h : bitstring, wa : bitstring, ob : bitstring,
+                 ib : bitstring, q : bitstring, =idA, =gt_rev, =EP1, =P0) = imm in
+            if verify((TAG_GRP_SIG, imm, gid_rev, ct), sig, pkA) = true then
+                let (pt : port_num, m : bitstring) =
+                    aead_dec(ct, kdf_grp_mk(ck_r, EP1, P0), (TAG_GRP_AAD, imm, gid_rev)) in
+                if pt = PORT_TEXT then
+                    event RecvGroupMsg(idB, idA, imm, gid_rev, m);
+                    event RecvRotatedGrp(idB, idA, m);
+                    event ReachableKc103Recv(idB, idA);
+                    0
+        )
+
+      (* --- Un-notified Peer C (`R04` Local-Only Revoke Boundary: GD-F1a & GD-F1b) --- *)
+      | (
+            in(sync_after_revoke, =TAG_REVOKED_SYNC);
+            (
+                (* GD-F1b: C did not revoke E or rotate; C reboots E1 -> E2 using R_C(E2) *)
+                ModeASendOne(skC, gid_rev, EP2, P0, ck_c_e2_p0, secret_c_e2_unrotated)
+              | (
+                    (* GD-F1a: C still has E allowlisted and accepts E's SKD + GROUP_DATA *)
+                    in(dm_CE, (=TAG_SKD, =gid_rev, =EP1, ck_e_in : key, r_e_in : key));
+                    in(c, (imm : bitstring, ct : bitstring, sig : bitstring));
+                    let (=TAG_GROUP_DATA, h : bitstring, wa : bitstring, ob : bitstring,
+                         ib : bitstring, q : bitstring, =idE, =gt_rev, =EP1, =P0) = imm in
+                    if verify((TAG_GRP_SIG, imm, gid_rev, ct), sig, pkE) = true then
+                        let (pt : port_num, m : bitstring) =
+                            aead_dec(ct, kdf_grp_mk(ck_e_in, EP1, P0), (TAG_GRP_AAD, imm, gid_rev)) in
+                        if pt = PORT_TEXT then
+                            event RecvGroupMsg(idC, idE, imm, gid_rev, m);
+                            event RecvFromPeerUnnotified(idC, idE, gid_rev);
+                            0
+                )
+            )
+        )
+
+      (* --- KC-100 Explicit Re-Add (`gid_readd`, clearing tombstone without tainting GD-Q4) --- *)
+      | (
+            new ck_readd_own : key;
+            let r_readd_own = kdf_epoch_root(kdf_epoch_init(ck_readd_own)) in
+            event LocalRevoke(idA, idE, gid_readd);
+            event ExplicitReAdd(idA, idE, gid_readd);
+            A_PostRevokeHandler(idA, pkE, idE, gid_readd, true, false, ck_readd_own, r_readd_own, ck_e_pre_readd)
+        )
+    ).
+
+(* ========================================================================= *)
+(*  MAIN PROCESS                                                             *)
+(* ========================================================================= *)
+
+process
+    (* Honest identities A, B, C *)
+    new skA : sign_priv; let pkA = spk(skA) in let idA = nodeid_of(pkA) in
+    new skB : sign_priv; let pkB = spk(skB) in let idB = nodeid_of(pkB) in
+    new skC : sign_priv; let pkC = spk(skC) in let idC = nodeid_of(pkC) in
+    (* Attacker-controlled peer E (emits Compromise(idE) and exposes skE) *)
+    new skE : sign_priv; let pkE = spk(skE) in let idE = nodeid_of(pkE) in
+    event Compromise(idE);
+    out(c, (pkA, pkB, pkC, pkE, skE));
+    (
+        OutsiderScenario(skA, pkA, idA, idB, pkE, idE)
+      | ForwardSecrecyScenario(skA)
+      | RevokedInsiderScenario(skA, pkA, idA, skB, pkB, idB, skC, pkC, idC, pkE, idE)
+    )
