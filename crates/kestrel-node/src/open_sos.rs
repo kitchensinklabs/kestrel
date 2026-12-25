@@ -19,7 +19,7 @@ use kestrel_core::routing::{NodeRole, RegionId};
 use kestrel_core::wire::{
     node_handle, FrameHeader, HEADER_LEN, LORA_MAX_FRAME_LEN, MUTABLE_PREFIX_LEN,
 };
-use kestrel_hal::{SecureStorage, StorageError};
+use kestrel_hal::{CryptoRng, SecureStorage, StorageError};
 use subtle::ConstantTimeEq;
 
 /// KENC storage key for Open/SOS persisted identity generation, epoch, and active incident state.
@@ -40,8 +40,8 @@ pub const DISTRESS_CANCEL_SPACING_MS: u64 = 60_000;
 pub const OPEN_ROTATION_LOCK_SECS: u32 = 72 * 3600;
 /// Post-SOS `Noise_IK` DM window anchored to the last `DISTRESS` TX (`30 min = 1,800,000 ms`).
 pub const POST_SOS_DM_WINDOW_MS: u64 = 1_800_000;
-/// Uncompleted pending `Noise_IK` handshake TTL inside the post-SOS window (`120 s`), preventing
-/// a single spoofed Msg1 or lost Msg2 from permanently locking out SAR responders.
+/// Uncompleted pending `Noise_IK` handshake TTL inside the post-SOS window (`120 s`), anchored to
+/// first admission so a single responder cannot slide the TTL forward indefinitely via retries.
 pub const POST_SOS_PENDING_HS_TTL_MS: u64 = 120_000;
 /// High-bit disjoint generation range used for TRNG corrupt-epoch recovery (`>= 0x8000_0000`),
 /// strictly disjoint from sequential/mined generations (`0..0x7FFF_FFFF`).
@@ -81,9 +81,19 @@ pub const NON_URGENT_ORIGIN_BUCKET_REFILL_MS: u64 = 120_000;
 pub const DISTRESS_CANCEL_ORIGIN_BURST: u8 = 3;
 /// Refill interval per `DISTRESS_CANCEL` origin token (`300 s`).
 pub const DISTRESS_CANCEL_ORIGIN_REFILL_MS: u64 = 300_000;
-/// Maximum simultaneous Tier 0 `DISTRESS_CANCEL` slots inside `relay_queue` (`2` of `8`),
-/// ensuring even a multi-key Sybil cancel flood can never evict all `DISTRESS` victim slots.
+/// Maximum simultaneous `DISTRESS_CANCEL` slots protected/capped when the relay queue is under
+/// load (`2` of `8`), and cancels never evict queued `DISTRESS` (`Tiers 1..=4`) frames.
 pub const MAX_QUEUED_DISTRESS_CANCELS: usize = 2;
+/// Maximum consecutive `DISTRESS_CANCEL` pops before yielding a turn to waiting `DISTRESS` frames.
+pub const MAX_CONSECUTIVE_CANCEL_POPS: u8 = 2;
+/// Maximum consecutive Tier 1 (`DistressNewIncident`) pops before yielding a turn to waiting
+/// tracked-incident `DISTRESS` Tiers 2..=4 (`ChangedFixOrFirstKey`, `ChallengeEcho`, `KeepAlive`).
+pub const MAX_CONSECUTIVE_TIER1_POPS: u8 = 2;
+/// Maximum Tier 1 (`DistressNewIncident`) slots allowed to evict tracked-incident `DISTRESS`
+/// Tiers 2..=4 (`6` of `8`), reserving up to 2 slots so a fresh-key Tier-1 flood cannot evict
+/// waiting tracked victims' changed fixes, challenge echoes, or keep-alives before pop-time
+/// fairness runs. When no Tier 2..=4 frames are waiting, all 8 slots remain available to Tier 1.
+pub const MAX_QUEUED_TIER1_NEW_INCIDENTS: usize = 6;
 
 /// Unchanged keep-alive thinning floor per incident (`270 s` = 5 min minus 10% jitter margin).
 pub const DISTRESS_KEEPALIVE_THIN_MS: u64 = 270_000;
@@ -378,11 +388,12 @@ pub enum OpenDropReason {
     InvalidSignature,
 }
 
-/// Relay priority tier (`0` = highest, `6` = shed first under load, `RFC-0004 §3.2`).
+/// Relay priority tier (`0` = highest, `7` = shed first under load, `RFC-0004 §3.2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum OpenRelayTier {
-    /// `DISTRESS_CANCEL` — always carried, never bucket-dropped.
+    /// `DISTRESS_CANCEL` for an incident already tracked by this relay (bypasses the DISTRESS
+    /// origin bucket; bounded by dedicated cancel bucket, non-eviction of DISTRESS, and pop fairness).
     DistressCancel = 0,
     /// First frames of a newly observed incident (`<= 180 s` claimed age or first 2 frames).
     DistressNewIncident = 1,
@@ -392,10 +403,13 @@ pub enum OpenRelayTier {
     DistressChallengeEcho = 3,
     /// Unchanged keep-alive (or repeat `DISTRESS_KEY`), thinned to `1 / 270 s`, newest-first RR.
     DistressKeepAlive = 4,
+    /// `DISTRESS_CANCEL` for an incident this relay has never tracked (ranked below all `DISTRESS`
+    /// tiers so Sybil fresh-key cancels cannot preempt or evict genuine victim frames).
+    DistressCancelUntracked = 5,
     /// `URGENT` and `INTERROGATE` (relayed from non-urgent share ahead of `TEXT`).
-    UrgentOrInterrogate = 5,
+    UrgentOrInterrogate = 6,
     /// `TEXT` and unknown non-urgent (shed first).
-    Text = 6,
+    Text = 7,
 }
 
 /// Action requested for an inbound verified `INTERROGATE` matching our active incident.
@@ -676,10 +690,15 @@ impl PostSosDmWindow {
     }
 
     /// Attempt to admit a responder `Noise_IK` Msg1 addressed to `open_x25519`.
+    ///
+    /// **Caller contract (M-2b):**
+    /// - `responder_id` MUST be the cryptographically authenticated `NodeId` returned after
+    ///   `NoiseHandshake::read_msg1` succeeds (never the cleartext wire `src_id`).
     /// - Rejects if the window is closed/expired or a rescue DM is already established.
-    /// - Allows idempotent Msg1 retries from the SAME pending responder (lost Msg2 recovery).
-    /// - Expires an uncompleted pending responder after `POST_SOS_PENDING_HS_TTL_MS` (`120 s`)
-    ///   so a single spoofed Msg1 cannot permanently lock out legitimate SAR responders.
+    /// - Allows idempotent Msg1 retries from the SAME pending responder (lost Msg2 recovery)
+    ///   while keeping `pending_since_ms` anchored to first admission so one key cannot slide
+    ///   the `120 s` pending TTL forward indefinitely.
+    /// - Expires an uncompleted pending responder after `POST_SOS_PENDING_HS_TTL_MS` (`120 s`).
     pub fn try_admit_handshake(&mut self, responder_id: [u8; 8], now_ms: u64) -> bool {
         if !self.is_open(now_ms) {
             self.open = false;
@@ -697,7 +716,7 @@ impl PostSosDmWindow {
         }
         self.admitted_responder = Some(responder_id);
         self.pending_since_ms = now_ms;
-        self.protected_until_ms = now_ms.saturating_add(POST_SOS_DM_WINDOW_MS);
+        self.protected_until_ms = 0;
         true
     }
 
@@ -711,6 +730,10 @@ impl PostSosDmWindow {
 
     /// Mark the post-SOS DM established — immediately closes the window to any further Msg1
     /// while preserving keystore LRU protection for the established rescue responder.
+    ///
+    /// **Caller contract (M-2b):** Call ONLY once the first authenticated `DM_DATA` decrypt
+    /// succeeds (promoting the pending responder session) — NOT when sending Msg2, so a lost
+    /// Msg2 on LoRa still permits an idempotent Msg1 retry from the honest responder.
     pub fn on_dm_established(&mut self, responder_id: [u8; 8], now_ms: u64) -> bool {
         if self.admitted_responder == Some(responder_id) {
             self.dm_established = true;
@@ -722,11 +745,29 @@ impl PostSosDmWindow {
         }
     }
 
-    /// Explicitly release responder keystore protection (e.g., once pinned or incident resolved).
+    /// Explicitly release responder keystore protection once the responder is pinned or the
+    /// incident is resolved. Does NOT close an open pending window if no DM was established.
     pub fn release_protection(&mut self) {
+        if self.dm_established {
+            self.admitted_responder = None;
+            self.protected_until_ms = 0;
+            self.open = false;
+        } else {
+            self.admitted_responder = None;
+            self.pending_since_ms = 0;
+            self.protected_until_ms = 0;
+        }
+    }
+
+    /// Victim-side explicit action to drop the current (pending or established) rescue responder
+    /// and reopen the post-SOS DM window anchored at `now_ms`.
+    pub fn drop_responder_and_reopen(&mut self, now_ms: u64) {
         self.admitted_responder = None;
+        self.pending_since_ms = 0;
+        self.dm_established = false;
         self.protected_until_ms = 0;
-        self.open = false;
+        self.anchor_last_distress_ms = now_ms;
+        self.open = true;
     }
 
     /// Protected responder `NodeId` whose `Observed` keystore entry must be shielded from LRU
@@ -802,6 +843,10 @@ pub struct OpenSosEngine {
     origins: [OriginBucket; OPEN_ORIGIN_CAP],
     incidents: [IncidentTrack; OPEN_INCIDENT_TRACK_CAP],
     relay_queue: [QueuedOpenRelay; OPEN_RELAY_QUEUE_CAP],
+    // Pop-time fairness counters preventing Tier 0 cancels or fresh-key Tier 1 floods from
+    // starving queued DISTRESS / tracked-incident frames.
+    consecutive_cancel_pops: u8,
+    consecutive_tier1_pops: u8,
     // Telemetry / audit counters
     verify_calls: u32,
     corrupt_epoch_bumps: u32,
@@ -852,6 +897,8 @@ impl OpenSosEngine {
             origins: [OriginBucket::empty(); OPEN_ORIGIN_CAP],
             incidents: [IncidentTrack::empty(); OPEN_INCIDENT_TRACK_CAP],
             relay_queue: [QueuedOpenRelay::empty(); OPEN_RELAY_QUEUE_CAP],
+            consecutive_cancel_pops: 0,
+            consecutive_tier1_pops: 0,
             verify_calls: 0,
             corrupt_epoch_bumps: 0,
         }
@@ -860,19 +907,23 @@ impl OpenSosEngine {
     /// Boot Open/SOS engine from KENC `SecureStorage` (`Draft 5 §8` Reboot or brownout):
     /// - Loads `open_sos.bin` if present.
     /// - Increments `open_epoch` and persists BEFORE any Open TX is permitted.
-    /// - On `StorageError::Corrupt`, refuses to restart at `epoch = 1` on any previously used
-    ///   sequential/mined generation: selects a TRNG generation in the disjoint high-bit space
-    ///   `0x8000_0000 | (corrupt_fallback_rng & 0x7FFF_FFFF)` and aligns `mint_cursor_gen` so
-    ///   receivers never drop post-corruption SOS frames as `ReplayDuplicate`.
+    /// - On `StorageError::Corrupt` (either storage read failure or decode failure), draws 32 bits
+    ///   of hardware TRNG from `rng` (failing closed with `StorageError::IoError` if RNG fails)
+    ///   into the disjoint high-bit generation space `0x8000_0000 | (rng & 0x7FFF_FFFF)` and sets
+    ///   `mint_cursor_gen = corrupt_gen.wrapping_add(1)` ("next to try") so receivers never drop
+    ///   post-corruption SOS frames as `ReplayDuplicate`.
+    /// - **Wiring contract (M-3b):** On dual-slot flash backends (such as `KencFlashStore`), the
+    ///   caller MUST call `commit_dual_slot()` immediately after `boot_from_storage` returns `Ok`
+    ///   (mirroring `node_epoch.bin` commit in firmware boot) so a power loss cannot roll back to
+    ///   an older valid A/B slot.
     /// - If an incident was active before reboot, resumes it automatically (`next_beacon_due_ms = Some(now_ms)`).
-    pub fn boot_from_storage<S: SecureStorage>(
+    pub fn boot_from_storage<S: SecureStorage, R: CryptoRng>(
         storage: &mut S,
+        rng: &mut R,
         now_ms: u64,
-        corrupt_fallback_rng: u32,
     ) -> Result<Self, StorageError> {
         let mut engine = Self::new();
         engine.boot_base_ms = now_ms;
-        let corrupt_gen = OPEN_CORRUPT_GEN_BASE | (corrupt_fallback_rng & 0x7FFF_FFFF);
         let mut buf = [0u8; OPEN_SOS_RECORD_LEN];
         match storage.read(OPEN_SOS_STORAGE_KEY, &mut buf) {
             Ok(n) => match PersistedOpenState::decode(buf.get(..n).unwrap_or(&[])) {
@@ -889,8 +940,9 @@ impl OpenSosEngine {
                 Err(StorageError::Corrupt) => {
                     // Draft 5 line 316: unreadable/corrupt open epoch store MUST NOT reuse
                     // epoch 1 on any previously used key — jump into TRNG disjoint space!
+                    let corrupt_gen = draw_corrupt_recovery_gen(rng)?;
                     engine.persisted.open_id_gen = corrupt_gen;
-                    engine.persisted.mint_cursor_gen = corrupt_gen;
+                    engine.persisted.mint_cursor_gen = corrupt_gen.wrapping_add(1);
                     engine.persisted.open_epoch = 1;
                     engine.corrupt_epoch_bumps = 1;
                 }
@@ -900,8 +952,9 @@ impl OpenSosEngine {
                 engine.persisted.open_epoch = 1;
             }
             Err(StorageError::Corrupt) => {
+                let corrupt_gen = draw_corrupt_recovery_gen(rng)?;
                 engine.persisted.open_id_gen = corrupt_gen;
-                engine.persisted.mint_cursor_gen = corrupt_gen;
+                engine.persisted.mint_cursor_gen = corrupt_gen.wrapping_add(1);
                 engine.persisted.open_epoch = 1;
                 engine.corrupt_epoch_bumps = 1;
             }
@@ -960,12 +1013,17 @@ impl OpenSosEngine {
     }
 
     /// Set or update the incident-scoped assumed region (e.g., Step 1/2/4 cascade or late GNSS).
+    /// Refuses `AssumedRegionSource::None` so `open_sos.bin` can never persist an inconsistent
+    /// `(Some(region), None)` state that `PersistedOpenState::decode` would reject on reboot (N-1).
     pub fn set_assumed_region<S: SecureStorage>(
         &mut self,
         region: RegionId,
         source: AssumedRegionSource,
         storage: &mut S,
     ) -> Result<(), StorageError> {
+        if source == AssumedRegionSource::None {
+            return Err(StorageError::Corrupt);
+        }
         if !self.persisted.incident_active {
             return Ok(());
         }
@@ -1003,17 +1061,18 @@ impl OpenSosEngine {
         }
     }
 
-    /// Promote a newly minted background PoW generation (strictly forbidden mid-incident).
+    /// Promote a newly minted background PoW generation (strictly forbidden mid-incident and
+    /// refuses re-promoting the already-live generation so `(open_epoch, open_seq)` cannot reset).
     pub fn promote_minted_generation<S: SecureStorage>(
         &mut self,
         winning_gen: u32,
         storage: &mut S,
     ) -> Result<bool, StorageError> {
-        if !self.can_rotate_identity() {
+        if !self.can_rotate_identity() || winning_gen == self.persisted.open_id_gen {
             return Ok(false);
         }
         self.persisted.open_id_gen = winning_gen;
-        self.persisted.mint_cursor_gen = winning_gen;
+        self.persisted.mint_cursor_gen = winning_gen.wrapping_add(1);
         self.persisted.open_epoch = 1;
         self.open_seq = 0;
         self.persist(storage)?;
@@ -1196,7 +1255,17 @@ impl OpenSosEngine {
             text,
             include_dh_key: true,
         };
-        let outcome = id.build_distress_opportunistic(&params, frame1_out, frame2_out)?;
+        let outcome = match id.build_distress_opportunistic(&params, frame1_out, frame2_out) {
+            Ok(out) => out,
+            Err(_) if echo.is_some() => {
+                // M-3 fallback: a folded INTERROGATE challenge_echo must NEVER stall scheduled
+                // SOS beacons even if caller buffer/overhead constraints reject the +4 B echo.
+                let mut no_echo = params;
+                no_echo.challenge_echo = None;
+                id.build_distress_opportunistic(&no_echo, frame1_out, frame2_out)?
+            }
+            Err(e) => return Err(e),
+        };
         // Commit sequence, echo consumption, and schedule ONLY after build succeeds.
         self.open_seq = if matches!(outcome, DistressBuildOutcome::Pair { .. }) {
             seq.saturating_add(1)
@@ -1413,7 +1482,7 @@ impl OpenSosEngine {
             && parsed.header.hop_limit > 0
             && raw.len() <= LORA_MAX_FRAME_LEN;
         if can_relay {
-            if let Some(tier) = self.admit_relay_policy(&parsed, &pub_hash, now_ms) {
+            if let Some(tier) = self.peek_relay_admission(&parsed, &pub_hash, now_ms) {
                 if self.enqueue_verified_relay(
                     raw,
                     &parsed.header,
@@ -1424,6 +1493,7 @@ impl OpenSosEngine {
                     now_ms,
                     node_handle(our_node_id),
                 ) {
+                    self.commit_relay_admission(&parsed, &pub_hash, tier, now_ms);
                     relay_queued = true;
                     relay_tier = Some(tier);
                 }
@@ -1442,13 +1512,40 @@ impl OpenSosEngine {
         }
     }
 
-    /// Pop the highest-priority verified Open relay ready for TX (`0 = CANCEL` first, `6 = TEXT` last;
-    /// within the same tier, higher `pow_bits` first, then round-robin fairness, and newest-first
-    /// for keep-alives per Draft 5 line 238 / Departure C6).
+    /// Pop the highest-priority verified Open relay ready for TX (`0 = tracked CANCEL` first,
+    /// `7 = TEXT` last; within the same tier, higher `pow_bits` first, then round-robin fairness,
+    /// and newest-first for keep-alives per Draft 5 line 238 / Departure C6).
+    ///
+    /// Enforces pop-time fairness caps (M-1):
+    /// - After `MAX_CONSECUTIVE_CANCEL_POPS` (`2`) consecutive cancel pops, yields a turn to any
+    ///   waiting `DISTRESS` (`Tiers 1..=4`) frame so a 1-cancel-per-pop flood cannot starve SOS.
+    /// - After `MAX_CONSECUTIVE_TIER1_POPS` (`2`) consecutive `DistressNewIncident` pops, yields
+    ///   a turn to any waiting tracked-incident `DISTRESS` (`Tiers 2..=4`) frame so a fresh-key
+    ///   Tier-1 flood cannot starve changed fixes, challenge echoes, or keep-alives.
     pub fn pop_next_relay(&mut self) -> Option<QueuedOpenRelay> {
+        let has_distress = self
+            .relay_queue
+            .iter()
+            .any(|s| s.used && is_active_distress_tier(s.tier));
+        let has_tracked_distress_2_4 = self
+            .relay_queue
+            .iter()
+            .any(|s| s.used && is_tracked_distress_2_4_tier(s.tier));
+        let yield_cancel =
+            self.consecutive_cancel_pops >= MAX_CONSECUTIVE_CANCEL_POPS && has_distress;
+        let yield_tier1 = !yield_cancel
+            && self.consecutive_tier1_pops >= MAX_CONSECUTIVE_TIER1_POPS
+            && has_tracked_distress_2_4;
+
         let mut best_idx: Option<usize> = None;
         for (i, slot) in self.relay_queue.iter().enumerate() {
             if !slot.used {
+                continue;
+            }
+            if yield_cancel && is_cancel_tier(slot.tier) {
+                continue;
+            }
+            if yield_tier1 && matches!(slot.tier, OpenRelayTier::DistressNewIncident) {
                 continue;
             }
             let better = match best_idx.and_then(|b| self.relay_queue.get(b)) {
@@ -1463,6 +1560,16 @@ impl OpenSosEngine {
         let slot = self.relay_queue.get_mut(idx)?;
         let out = *slot;
         slot.used = false;
+        if is_cancel_tier(out.tier) {
+            self.consecutive_cancel_pops = self.consecutive_cancel_pops.saturating_add(1);
+            self.consecutive_tier1_pops = 0;
+        } else if matches!(out.tier, OpenRelayTier::DistressNewIncident) {
+            self.consecutive_tier1_pops = self.consecutive_tier1_pops.saturating_add(1);
+            self.consecutive_cancel_pops = 0;
+        } else {
+            self.consecutive_cancel_pops = 0;
+            self.consecutive_tier1_pops = 0;
+        }
         Some(out)
     }
 
@@ -1766,95 +1873,121 @@ impl OpenSosEngine {
         idx
     }
 
-    fn consume_cancel_token(&mut self, pub_hash: [u8; 16], now_ms: u64) -> bool {
-        let idx = self.get_or_insert_origin_idx(pub_hash, now_ms);
-        let Some(bucket) = self.origins.get_mut(idx) else {
-            return false;
+    fn peek_cancel_token(&self, pub_hash: &[u8; 16], now_ms: u64) -> bool {
+        let Some(bucket) = self
+            .origins
+            .iter()
+            .find(|o| o.used && o.pub_hash == *pub_hash)
+        else {
+            return true;
         };
-        let elapsed = now_ms.saturating_sub(bucket.cancel_last_ms);
-        let refill = (elapsed / DISTRESS_CANCEL_ORIGIN_REFILL_MS)
-            .min(u64::from(DISTRESS_CANCEL_ORIGIN_BURST)) as u8;
-        if refill > 0 {
-            bucket.cancel_tokens = bucket
-                .cancel_tokens
-                .saturating_add(refill)
-                .min(DISTRESS_CANCEL_ORIGIN_BURST);
-            bucket.cancel_last_ms = bucket
-                .cancel_last_ms
-                .saturating_add(u64::from(refill) * DISTRESS_CANCEL_ORIGIN_REFILL_MS);
-        }
-        if bucket.cancel_tokens == 0 {
-            return false;
-        }
-        bucket.cancel_tokens -= 1;
-        true
+        let (tokens, _) = compute_refilled_bucket(
+            bucket.cancel_tokens,
+            bucket.cancel_last_ms,
+            now_ms,
+            DISTRESS_CANCEL_ORIGIN_BURST,
+            DISTRESS_CANCEL_ORIGIN_REFILL_MS,
+        );
+        tokens > 0
     }
 
-    fn consume_origin_token(&mut self, pub_hash: [u8; 16], urgent: bool, now_ms: u64) -> bool {
+    fn consume_cancel_token(&mut self, pub_hash: [u8; 16], now_ms: u64) {
         let idx = self.get_or_insert_origin_idx(pub_hash, now_ms);
-        let Some(bucket) = self.origins.get_mut(idx) else {
-            return false;
+        if let Some(bucket) = self.origins.get_mut(idx) {
+            let (tokens, last_ms) = compute_refilled_bucket(
+                bucket.cancel_tokens,
+                bucket.cancel_last_ms,
+                now_ms,
+                DISTRESS_CANCEL_ORIGIN_BURST,
+                DISTRESS_CANCEL_ORIGIN_REFILL_MS,
+            );
+            bucket.cancel_last_ms = last_ms;
+            bucket.cancel_tokens = tokens.saturating_sub(1);
+        }
+    }
+
+    fn peek_origin_token(&self, pub_hash: &[u8; 16], urgent: bool, now_ms: u64) -> bool {
+        let Some(bucket) = self
+            .origins
+            .iter()
+            .find(|o| o.used && o.pub_hash == *pub_hash)
+        else {
+            return true;
         };
         if urgent {
-            let elapsed = now_ms.saturating_sub(bucket.distress_last_ms);
-            let refill = (elapsed / DISTRESS_ORIGIN_BUCKET_REFILL_MS)
-                .min(u64::from(DISTRESS_ORIGIN_BUCKET_BURST)) as u8;
-            if refill > 0 {
-                bucket.distress_tokens = bucket
-                    .distress_tokens
-                    .saturating_add(refill)
-                    .min(DISTRESS_ORIGIN_BUCKET_BURST);
-                bucket.distress_last_ms = bucket
-                    .distress_last_ms
-                    .saturating_add(u64::from(refill) * DISTRESS_ORIGIN_BUCKET_REFILL_MS);
-            }
-            if bucket.distress_tokens == 0 {
-                return false;
-            }
-            bucket.distress_tokens -= 1;
-            true
+            let (tokens, _) = compute_refilled_bucket(
+                bucket.distress_tokens,
+                bucket.distress_last_ms,
+                now_ms,
+                DISTRESS_ORIGIN_BUCKET_BURST,
+                DISTRESS_ORIGIN_BUCKET_REFILL_MS,
+            );
+            tokens > 0
         } else {
-            let elapsed = now_ms.saturating_sub(bucket.non_urgent_last_ms);
-            let refill = (elapsed / NON_URGENT_ORIGIN_BUCKET_REFILL_MS)
-                .min(u64::from(NON_URGENT_ORIGIN_BUCKET_BURST)) as u8;
-            if refill > 0 {
-                bucket.non_urgent_tokens = bucket
-                    .non_urgent_tokens
-                    .saturating_add(refill)
-                    .min(NON_URGENT_ORIGIN_BUCKET_BURST);
-                bucket.non_urgent_last_ms = bucket
-                    .non_urgent_last_ms
-                    .saturating_add(u64::from(refill) * NON_URGENT_ORIGIN_BUCKET_REFILL_MS);
-            }
-            if bucket.non_urgent_tokens == 0 {
-                return false;
-            }
-            bucket.non_urgent_tokens -= 1;
-            true
+            let (tokens, _) = compute_refilled_bucket(
+                bucket.non_urgent_tokens,
+                bucket.non_urgent_last_ms,
+                now_ms,
+                NON_URGENT_ORIGIN_BUCKET_BURST,
+                NON_URGENT_ORIGIN_BUCKET_REFILL_MS,
+            );
+            tokens > 0
         }
     }
 
-    fn admit_relay_policy(
-        &mut self,
+    fn consume_origin_token(&mut self, pub_hash: [u8; 16], urgent: bool, now_ms: u64) {
+        let idx = self.get_or_insert_origin_idx(pub_hash, now_ms);
+        if let Some(bucket) = self.origins.get_mut(idx) {
+            if urgent {
+                let (tokens, last_ms) = compute_refilled_bucket(
+                    bucket.distress_tokens,
+                    bucket.distress_last_ms,
+                    now_ms,
+                    DISTRESS_ORIGIN_BUCKET_BURST,
+                    DISTRESS_ORIGIN_BUCKET_REFILL_MS,
+                );
+                bucket.distress_last_ms = last_ms;
+                bucket.distress_tokens = tokens.saturating_sub(1);
+            } else {
+                let (tokens, last_ms) = compute_refilled_bucket(
+                    bucket.non_urgent_tokens,
+                    bucket.non_urgent_last_ms,
+                    now_ms,
+                    NON_URGENT_ORIGIN_BUCKET_BURST,
+                    NON_URGENT_ORIGIN_BUCKET_REFILL_MS,
+                );
+                bucket.non_urgent_last_ms = last_ms;
+                bucket.non_urgent_tokens = tokens.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Pure read-only relay admission peek (M-1b, M-1c, M-4): classifies tier, enforces `< 270 s`
+    /// thinning, checks tracked-incident cancel seen-check, and checks origin token availability
+    /// WITHOUT charging tokens or mutating `IncidentTrack` until enqueue succeeds.
+    fn peek_relay_admission(
+        &self,
         parsed: &kestrel_core::open::ParsedOpenPreVerify<'_>,
         pub_hash: &[u8; 16],
         now_ms: u64,
     ) -> Option<OpenRelayTier> {
-        // 1. DISTRESS_CANCEL bypasses the DISTRESS bucket (Departure C5) so an exhausted victim
-        //    can ALWAYS send its 3×60 s honest cancel, while enforcing a dedicated per-origin
-        //    cancel bucket (`burst = 3, refill = 1 / 300 s`) to stop Tier 0 flood DoS.
         if parsed.kind == OPEN_KIND_DISTRESS_CANCEL {
-            return if self.consume_cancel_token(*pub_hash, now_ms) {
-                Some(OpenRelayTier::DistressCancel)
+            if !self.peek_cancel_token(pub_hash, now_ms) {
+                return None;
+            }
+            let tracked = self.incidents.iter().any(|t| {
+                t.is_used() && t.pub_hash == *pub_hash && t.incident_id == parsed.incident_id
+            });
+            return Some(if tracked {
+                OpenRelayTier::DistressCancel
             } else {
-                None
-            };
+                OpenRelayTier::DistressCancelUntracked
+            });
         }
 
         let urgent = is_distress_kind(parsed.kind);
-        // 2. Non-urgent kinds: URGENT & INTERROGATE ahead of TEXT (Departure B1).
         if !urgent {
-            if !self.consume_origin_token(*pub_hash, false, now_ms) {
+            if !self.peek_origin_token(pub_hash, false, now_ms) {
                 return None;
             }
             return if parsed.kind == OPEN_KIND_URGENT || parsed.kind == OPEN_KIND_INTERROGATE {
@@ -1864,23 +1997,39 @@ impl OpenSosEngine {
             };
         }
 
-        // 3. DISTRESS family: classify tier & check `< 270 s` thinning FIRST (read-only peek)
-        //    so thinned keep-alives / repeat DISTRESS_KEY never burn origin tokens!
-        let existing_track = self
-            .incidents
-            .iter()
-            .find(|t| t.is_used() && t.pub_hash == *pub_hash && t.incident_id == parsed.incident_id)
-            .copied();
-        let tier = classify_distress_relay_tier(parsed, existing_track.as_ref(), now_ms)?;
-
-        // Charge per-origin DISTRESS token bucket (burst=6, refill=1/min) ONLY once admitted.
-        if !self.consume_origin_token(*pub_hash, true, now_ms) {
+        let existing_track = self.incidents.iter().find(|t| {
+            t.is_used() && t.pub_hash == *pub_hash && t.incident_id == parsed.incident_id
+        });
+        let tier = classify_distress_relay_tier(parsed, existing_track, now_ms)?;
+        if !self.peek_origin_token(pub_hash, true, now_ms) {
             return None;
         }
+        Some(tier)
+    }
 
-        // Commit IncidentTrack updates now that both thinning and token bucket passed.
+    /// Commit origin token debit and `IncidentTrack` updates ONLY AFTER `enqueue_verified_relay`
+    /// actually admitted the frame (M-1c, M-4).
+    fn commit_relay_admission(
+        &mut self,
+        parsed: &kestrel_core::open::ParsedOpenPreVerify<'_>,
+        pub_hash: &[u8; 16],
+        tier: OpenRelayTier,
+        now_ms: u64,
+    ) {
+        if parsed.kind == OPEN_KIND_DISTRESS_CANCEL {
+            self.consume_cancel_token(*pub_hash, now_ms);
+            return;
+        }
+        let urgent = is_distress_kind(parsed.kind);
+        if !urgent {
+            self.consume_origin_token(*pub_hash, false, now_ms);
+            return;
+        }
+        self.consume_origin_token(*pub_hash, true, now_ms);
         let tr_idx = self.get_or_insert_incident_track(*pub_hash, parsed.incident_id);
-        let tr = self.incidents.get_mut(tr_idx)?;
+        let Some(tr) = self.incidents.get_mut(tr_idx) else {
+            return;
+        };
         tr.frames_relayed = tr.frames_relayed.saturating_add(1);
         if parsed.kind == OPEN_KIND_DISTRESS_KEY {
             tr.flags |= INCIDENT_FLAG_KEY_SEEN;
@@ -1914,7 +2063,6 @@ impl OpenSosEngine {
         ) {
             tr.last_ka_relay_ms = now_ms;
         }
-        Some(tier)
     }
 
     fn get_or_insert_incident_track(&mut self, pub_hash: [u8; 16], incident_id: [u8; 8]) -> usize {
@@ -2013,58 +2161,137 @@ impl OpenSosEngine {
             }
         }
 
-        // 0b. Supersede an already-queued `DistressCancel` for the same `(pub_hash, incident_id)`
+        // 0b. Supersede an already-queued cancel for the same `(pub_hash, incident_id)`
         //     in place so repeated cancels never occupy multiple queue slots.
-        if matches!(tier, OpenRelayTier::DistressCancel) {
+        if is_cancel_tier(tier) {
             if let Some(existing) = self.relay_queue.iter_mut().find(|s| {
                 s.used
-                    && matches!(s.tier, OpenRelayTier::DistressCancel)
+                    && is_cancel_tier(s.tier)
                     && s.pub_hash == pub_hash
                     && s.incident_id == incident_id
             }) {
                 candidate.rr_seq = existing.rr_seq;
+                candidate.enqueued_order = existing.enqueued_order;
                 *existing = candidate;
                 return true;
             }
         }
 
-        // Allocate round-robin sequence ONLY for non-superseding insertions.
-        let origin_idx = self.get_or_insert_origin_idx(pub_hash, now_ms);
-        candidate.rr_seq = self.origins.get_mut(origin_idx).map_or(0, |b| {
-            let s = b.rr_count;
-            b.rr_count = b.rr_count.wrapping_add(1);
-            s
-        });
-
-        // 0c. Cap simultaneous Tier 0 `DistressCancel` occupancy at `MAX_QUEUED_DISTRESS_CANCELS`
-        //     (`2` of `8`) so even a multi-key Sybil cancel flood can never evict all victim DISTRESS slots.
+        // 0c. When a tracked `DistressCancel` arrives, purge any stale queued `DISTRESS`
+        //     frames (`Tiers 1..=4`) belonging to that exact cancelled `(pub_hash, incident_id)`.
         if matches!(tier, OpenRelayTier::DistressCancel) {
+            self.purge_cancelled_incident_relays(&pub_hash, incident_id);
+        }
+
+        // Read candidate `rr_seq` without bumping `rr_count` until insertion actually succeeds!
+        candidate.rr_seq = self
+            .origins
+            .iter()
+            .find(|o| o.used && o.pub_hash == pub_hash)
+            .map_or(0, |b| b.rr_count);
+
+        let inserted = self.insert_or_replace_relay_slot(&candidate);
+        if inserted {
+            let origin_idx = self.get_or_insert_origin_idx(pub_hash, now_ms);
+            if let Some(b) = self.origins.get_mut(origin_idx) {
+                b.rr_count = b.rr_count.wrapping_add(1);
+            }
+        }
+        inserted
+    }
+
+    fn purge_cancelled_incident_relays(&mut self, pub_hash: &[u8; 16], incident_id: [u8; 8]) {
+        for slot in &mut self.relay_queue {
+            if slot.used
+                && is_active_distress_tier(slot.tier)
+                && slot.pub_hash == *pub_hash
+                && slot.incident_id == incident_id
+            {
+                slot.used = false;
+            }
+        }
+    }
+
+    fn insert_or_replace_relay_slot(&mut self, candidate: &QueuedOpenRelay) -> bool {
+        let tier = candidate.tier;
+        if is_cancel_tier(tier) {
             let cancel_count = self
                 .relay_queue
                 .iter()
-                .filter(|s| s.used && matches!(s.tier, OpenRelayTier::DistressCancel))
+                .filter(|s| s.used && is_cancel_tier(s.tier))
                 .count();
-            if cancel_count >= MAX_QUEUED_DISTRESS_CANCELS {
-                return self.try_replace_worst_relay(&candidate, true);
+            if let Some(idx) = self.relay_queue.iter().position(|s| !s.used) {
+                if matches!(tier, OpenRelayTier::DistressCancel)
+                    || cancel_count < MAX_QUEUED_DISTRESS_CANCELS
+                {
+                    if let Some(slot) = self.relay_queue.get_mut(idx) {
+                        *slot = *candidate;
+                        return true;
+                    }
+                    return false;
+                }
+                return self
+                    .try_replace_worst_relay(candidate, RelayReplacePolicy::CancelOrNonUrgent);
             }
+            // Queue full: cancels may ONLY replace another cancel or non-urgent frame,
+            // NEVER a queued DISTRESS (`Tiers 1..=4`) frame!
+            return self.try_replace_worst_relay(candidate, RelayReplacePolicy::CancelOrNonUrgent);
         }
 
-        // 1. Free slot?
         if let Some(idx) = self.relay_queue.iter().position(|s| !s.used) {
             if let Some(slot) = self.relay_queue.get_mut(idx) {
-                *slot = candidate;
+                *slot = *candidate;
                 return true;
             }
+            return false;
         }
-
-        // 2. Queue full: evict strictly lowest-priority resident ONLY if candidate outranks it!
-        self.try_replace_worst_relay(&candidate, false)
+        // Queue full for DISTRESS or non-urgent: if excess cancels (> 2) occupy slots, a
+        // DISTRESS frame may reclaim the worst cancel slot; otherwise normal strict priority.
+        let cancel_count = self
+            .relay_queue
+            .iter()
+            .filter(|s| s.used && is_cancel_tier(s.tier))
+            .count();
+        if is_active_distress_tier(tier) && cancel_count > MAX_QUEUED_DISTRESS_CANCELS {
+            self.try_replace_worst_relay(candidate, RelayReplacePolicy::ReclaimExcessCancel)
+        } else if matches!(tier, OpenRelayTier::DistressNewIncident) {
+            let tier1_count = self
+                .relay_queue
+                .iter()
+                .filter(|s| s.used && matches!(s.tier, OpenRelayTier::DistressNewIncident))
+                .count();
+            if tier1_count >= MAX_QUEUED_TIER1_NEW_INCIDENTS {
+                self.try_replace_worst_relay(
+                    candidate,
+                    RelayReplacePolicy::ProtectTrackedDistress24,
+                )
+            } else {
+                self.try_replace_worst_relay(candidate, RelayReplacePolicy::StrictPriority)
+            }
+        } else {
+            self.try_replace_worst_relay(candidate, RelayReplacePolicy::StrictPriority)
+        }
     }
 
-    fn try_replace_worst_relay(&mut self, candidate: &QueuedOpenRelay, cancel_only: bool) -> bool {
+    fn try_replace_worst_relay(
+        &mut self,
+        candidate: &QueuedOpenRelay,
+        policy: RelayReplacePolicy,
+    ) -> bool {
         let mut worst_idx: Option<usize> = None;
         for (i, slot) in self.relay_queue.iter().enumerate() {
-            if !slot.used || (cancel_only && !matches!(slot.tier, OpenRelayTier::DistressCancel)) {
+            if !slot.used {
+                continue;
+            }
+            let eligible = match policy {
+                RelayReplacePolicy::StrictPriority => true,
+                RelayReplacePolicy::CancelOrNonUrgent => !is_active_distress_tier(slot.tier),
+                RelayReplacePolicy::ReclaimExcessCancel => is_cancel_tier(slot.tier),
+                RelayReplacePolicy::ProtectTrackedDistress24 => {
+                    !is_tracked_distress_2_4_tier(slot.tier)
+                }
+            };
+            if !eligible {
                 continue;
             }
             let is_worse = match worst_idx.and_then(|w| self.relay_queue.get(w)) {
@@ -2077,7 +2304,15 @@ impl OpenSosEngine {
         }
         if let Some(w_idx) = worst_idx {
             if let Some(worst) = self.relay_queue.get_mut(w_idx) {
-                if is_higher_relay_priority(candidate, worst) {
+                let allowed = match policy {
+                    RelayReplacePolicy::ReclaimExcessCancel => true,
+                    RelayReplacePolicy::StrictPriority
+                    | RelayReplacePolicy::CancelOrNonUrgent
+                    | RelayReplacePolicy::ProtectTrackedDistress24 => {
+                        is_higher_relay_priority(candidate, worst)
+                    }
+                };
+                if allowed {
                     *worst = *candidate;
                     return true;
                 }
@@ -2085,6 +2320,70 @@ impl OpenSosEngine {
         }
         false
     }
+}
+
+#[derive(Clone, Copy)]
+enum RelayReplacePolicy {
+    StrictPriority,
+    CancelOrNonUrgent,
+    ReclaimExcessCancel,
+    ProtectTrackedDistress24,
+}
+
+const fn is_cancel_tier(tier: OpenRelayTier) -> bool {
+    matches!(
+        tier,
+        OpenRelayTier::DistressCancel | OpenRelayTier::DistressCancelUntracked
+    )
+}
+
+const fn is_active_distress_tier(tier: OpenRelayTier) -> bool {
+    matches!(
+        tier,
+        OpenRelayTier::DistressNewIncident
+            | OpenRelayTier::DistressChangedFixOrFirstKey
+            | OpenRelayTier::DistressChallengeEcho
+            | OpenRelayTier::DistressKeepAlive
+    )
+}
+
+const fn is_tracked_distress_2_4_tier(tier: OpenRelayTier) -> bool {
+    matches!(
+        tier,
+        OpenRelayTier::DistressChangedFixOrFirstKey
+            | OpenRelayTier::DistressChallengeEcho
+            | OpenRelayTier::DistressKeepAlive
+    )
+}
+
+fn compute_refilled_bucket(
+    tokens: u8,
+    last_ms: u64,
+    now_ms: u64,
+    burst: u8,
+    refill_ms: u64,
+) -> (u8, u64) {
+    if tokens >= burst {
+        return (burst, now_ms);
+    }
+    let elapsed = now_ms.saturating_sub(last_ms);
+    let refill = (elapsed / refill_ms).min(u64::from(burst)) as u8;
+    if refill == 0 {
+        return (tokens, last_ms);
+    }
+    let next_tokens = tokens.saturating_add(refill).min(burst);
+    let next_last = if next_tokens >= burst {
+        now_ms
+    } else {
+        last_ms.saturating_add(u64::from(refill) * refill_ms)
+    };
+    (next_tokens, next_last)
+}
+
+fn draw_corrupt_recovery_gen<R: CryptoRng>(rng: &mut R) -> Result<u32, StorageError> {
+    let mut raw = [0u8; 4];
+    rng.fill_bytes(&mut raw).map_err(|_| StorageError::Io)?;
+    Ok(OPEN_CORRUPT_GEN_BASE | (u32::from_le_bytes(raw) & 0x7FFF_FFFF))
 }
 
 /// Pure read-only tier classification & `< 270 s` thinning check for DISTRESS-family frames
@@ -2170,8 +2469,8 @@ fn compute_open_dedup_key(open_pub: &[u8; 32], epoch: u16, seq: u32) -> [u8; 16]
     out
 }
 
-/// Strict total order for Open/SOS saturation relay priority:
-/// 1. Lower numeric `tier` (`DistressCancel=0` > ... > `Text=6`)
+/// Strict weak order (total among live queue slots because `enqueued_order` is unique):
+/// 1. Lower numeric `tier` (`DistressCancel=0` > ... > `Text=7`)
 /// 2. Higher `pow_bits` within the same tier (Line 6)
 /// 3. Lower `rr_seq` (round-robin fairness across origins; in-place supersede guarantees at most
 ///    one queued keep-alive per origin, keeping newest first within an origin without cycles)

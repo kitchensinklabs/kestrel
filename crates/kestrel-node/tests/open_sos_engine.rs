@@ -23,14 +23,78 @@ use kestrel_core::open::{
 };
 use kestrel_core::routing::{NodeRole, RegionId};
 use kestrel_core::wire::{node_handle, LORA_MAX_FRAME_LEN, MUTABLE_PREFIX_LEN};
-use kestrel_hal::{SecureStorage, StorageError};
+use kestrel_hal::{CryptoRng, RngError, SecureStorage, StorageError};
 use kestrel_node::open_sos::{
     distress_relay_budget_allows, interrogate_answer_budget_allows, triggers_distress_alarm,
     AssumedRegionSource, InterrogateAction, OpenDropReason, OpenRelayTier, OpenRxOutcome,
-    OpenSosEngine, DISTRESS_KEEPALIVE_THIN_MS, MAX_QUEUED_DISTRESS_CANCELS, OPEN_CORRUPT_GEN_BASE,
-    OPEN_ROTATION_LOCK_SECS, OPEN_SOS_STORAGE_KEY, POST_SOS_DM_WINDOW_MS,
+    OpenSosEngine, DISTRESS_CANCEL_ORIGIN_BURST, DISTRESS_CANCEL_ORIGIN_REFILL_MS,
+    DISTRESS_KEEPALIVE_THIN_MS, DISTRESS_ORIGIN_BUCKET_BURST, MAX_QUEUED_DISTRESS_CANCELS,
+    OPEN_CORRUPT_GEN_BASE, OPEN_ROTATION_LOCK_SECS, OPEN_SOS_STORAGE_KEY, POST_SOS_DM_WINDOW_MS,
     POST_SOS_PENDING_HS_TTL_MS,
 };
+
+struct StubRng {
+    next_u32: u32,
+    fail: bool,
+}
+
+impl StubRng {
+    const fn new(seed: u32) -> Self {
+        Self {
+            next_u32: seed,
+            fail: false,
+        }
+    }
+
+    const fn failing() -> Self {
+        Self {
+            next_u32: 0,
+            fail: true,
+        }
+    }
+}
+
+impl CryptoRng for StubRng {
+    fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
+        if self.fail {
+            return Err(RngError);
+        }
+        let bytes = self.next_u32.to_le_bytes();
+        for (i, b) in dest.iter_mut().enumerate() {
+            *b = bytes[i % 4];
+        }
+        self.next_u32 = self.next_u32.wrapping_add(0x0101_0101);
+        Ok(())
+    }
+}
+
+struct CorruptReadStorage {
+    inner: MemSecureStorage,
+    corrupt_read_key: Option<String>,
+}
+
+impl CorruptReadStorage {
+    fn new(key: &str) -> Self {
+        Self {
+            inner: MemSecureStorage::new(),
+            corrupt_read_key: Some(key.to_string()),
+        }
+    }
+}
+
+impl SecureStorage for CorruptReadStorage {
+    fn read(&self, key: &str, out: &mut [u8]) -> Result<usize, StorageError> {
+        if self.corrupt_read_key.as_deref() == Some(key) {
+            return Err(StorageError::Corrupt);
+        }
+        self.inner.read(key, out)
+    }
+
+    fn write(&mut self, key: &str, value: &[u8]) -> Result<(), StorageError> {
+        self.corrupt_read_key = None;
+        self.inner.write(key, value)
+    }
+}
 
 struct MemSecureStorage {
     map: BTreeMap<String, Vec<u8>>,
@@ -121,7 +185,8 @@ fn a1_reboot_persistence_auto_resume_and_corrupt_epoch_recovery() {
     // Pre-populate unrelated region.bin to prove Open/SOS never mutates it.
     storage.write("region.bin", b"USER-REGION").unwrap();
 
-    let mut engine = OpenSosEngine::boot_from_storage(&mut storage, 1_000, 0x1111_2222).unwrap();
+    let mut rng = StubRng::new(0x1111_2222);
+    let mut engine = OpenSosEngine::boot_from_storage(&mut storage, &mut rng, 1_000).unwrap();
     assert_eq!(engine.persisted_state().open_epoch, 1);
     assert_eq!(engine.persisted_state().open_id_gen, 0);
     assert!(!engine.is_distress_active());
@@ -178,7 +243,9 @@ fn a1_reboot_persistence_auto_resume_and_corrupt_epoch_recovery() {
     assert!(out2.is_some());
 
     // Simulate power loss & reboot at fresh clock t = 5_000 ms.
-    let mut rebooted = OpenSosEngine::boot_from_storage(&mut storage, 5_000, 0x3333_4444).unwrap();
+    let mut rng_boot = StubRng::new(0x3333_4444);
+    let mut rebooted =
+        OpenSosEngine::boot_from_storage(&mut storage, &mut rng_boot, 5_000).unwrap();
     assert_eq!(rebooted.persisted_state().open_epoch, 2);
     assert_eq!(rebooted.persisted_state().open_id_gen, 0);
     assert!(rebooted.is_distress_active());
@@ -222,23 +289,70 @@ fn a1_reboot_persistence_auto_resume_and_corrupt_epoch_recovery() {
     let rn = storage.read("region.bin", &mut reg_buf).unwrap();
     assert_eq!(&reg_buf[..rn], b"USER-REGION");
 
-    // Corrupt open_sos.bin -> MUST jump into TRNG disjoint high-bit generation space
-    // (>= 0x8000_0000) and align mint_cursor_gen rather than replaying gen 0 or gen 1!
+    // Corrupt open_sos.bin (decode error arm) -> MUST jump into TRNG disjoint high-bit
+    // generation space (>= 0x8000_0000) and set mint_cursor_gen = gen + 1!
     storage.write(OPEN_SOS_STORAGE_KEY, b"CORRUPT!").unwrap();
-    let recovered = OpenSosEngine::boot_from_storage(&mut storage, 100, 0x1234_5678).unwrap();
+    let mut rng1 = StubRng::new(0x1234_5678);
+    let recovered = OpenSosEngine::boot_from_storage(&mut storage, &mut rng1, 100).unwrap();
     let expected_gen = OPEN_CORRUPT_GEN_BASE | (0x1234_5678 & 0x7FFF_FFFF);
     assert_eq!(recovered.persisted_state().open_id_gen, expected_gen);
-    assert_eq!(recovered.persisted_state().mint_cursor_gen, expected_gen);
+    assert_eq!(
+        recovered.persisted_state().mint_cursor_gen,
+        expected_gen.wrapping_add(1)
+    );
     assert_eq!(recovered.persisted_state().open_epoch, 1);
     assert_eq!(recovered.corrupt_epoch_bumps(), 1);
 
-    // Second corruption with distinct TRNG value -> distinct disjoint generation (never collides with gen 1!).
+    // Second corruption with distinct TRNG value -> distinct disjoint generation.
     storage.write(OPEN_SOS_STORAGE_KEY, b"CORRUPT2").unwrap();
-    let recovered2 = OpenSosEngine::boot_from_storage(&mut storage, 200, 0x2222_3333).unwrap();
+    let mut rng2 = StubRng::new(0x2222_3333);
+    let recovered2 = OpenSosEngine::boot_from_storage(&mut storage, &mut rng2, 200).unwrap();
     let expected_gen2 = OPEN_CORRUPT_GEN_BASE | (0x2222_3333 & 0x7FFF_FFFF);
     assert_eq!(recovered2.persisted_state().open_id_gen, expected_gen2);
     assert_ne!(recovered2.persisted_state().open_id_gen, expected_gen);
-    assert_eq!(recovered2.persisted_state().mint_cursor_gen, expected_gen2);
+    assert_eq!(
+        recovered2.persisted_state().mint_cursor_gen,
+        expected_gen2.wrapping_add(1)
+    );
+
+    // Storage-read Err(StorageError::Corrupt) arm (kills M3a-read / M3b-read mutations!).
+    let mut corrupt_read_store = CorruptReadStorage::new(OPEN_SOS_STORAGE_KEY);
+    let mut rng3 = StubRng::new(0x4444_5555);
+    let recovered_read =
+        OpenSosEngine::boot_from_storage(&mut corrupt_read_store, &mut rng3, 300).unwrap();
+    let expected_gen3 = OPEN_CORRUPT_GEN_BASE | (0x4444_5555 & 0x7FFF_FFFF);
+    assert_eq!(recovered_read.persisted_state().open_id_gen, expected_gen3);
+    assert_eq!(
+        recovered_read.persisted_state().mint_cursor_gen,
+        expected_gen3.wrapping_add(1)
+    );
+    assert_eq!(recovered_read.persisted_state().open_epoch, 1);
+    assert_eq!(recovered_read.corrupt_epoch_bumps(), 1);
+
+    // Failing hardware TRNG on corrupt recovery MUST fail closed with StorageError::Io.
+    let mut corrupt_read_fail = CorruptReadStorage::new(OPEN_SOS_STORAGE_KEY);
+    let mut bad_rng = StubRng::failing();
+    assert!(matches!(
+        OpenSosEngine::boot_from_storage(&mut corrupt_read_fail, &mut bad_rng, 400),
+        Err(StorageError::Io)
+    ));
+
+    // N-1: set_assumed_region MUST refuse AssumedRegionSource::None so decode cannot fail on reboot!
+    let mut n1_store = MemSecureStorage::new();
+    let mut n1_rng = StubRng::new(0x0102_0304);
+    let mut n1_engine = OpenSosEngine::boot_from_storage(&mut n1_store, &mut n1_rng, 0).unwrap();
+    n1_engine
+        .activate_incident([0xAA; 8], false, 100, &mut n1_store)
+        .unwrap();
+    assert_eq!(
+        n1_engine.set_assumed_region(
+            RegionId::Us915Wide500k,
+            AssumedRegionSource::None,
+            &mut n1_store
+        ),
+        Err(StorageError::Corrupt)
+    );
+    assert!(n1_engine.assumed_region().is_none());
 }
 
 #[test]
@@ -860,14 +974,87 @@ fn relay_priority_saturation_all_seven_tiers_cancel_always_carried_and_pow_ranki
         None,
         "NEW",
     );
-    // DISTRESS_CANCEL from V (even after V's origin bucket is exhausted!):
+    // Separate tracked victim `v_cancel` whose DISTRESS origin bucket (burst=6) is ACTUALLY
+    // exhausted before cancelling, proving tracked DISTRESS_CANCEL bypasses the DISTRESS bucket
+    // AND does not purge unrelated victim `v`'s queued frames!
+    let v_cancel = derive_id(0x63, 0);
+    let inc_cancel = [0x93; 8];
+    for s in 1u32..=6 {
+        let p = OpenPosition {
+            lat_e7: 377_000_000 + (s as i32) * 1_000,
+            lon_e7: -1_224_000_000,
+            alt_m: 100,
+            acc_m: 10,
+            fix_age_s: 1,
+            src: POS_SRC_GNSS,
+            precision_flags: 0,
+        };
+        let fc = build_simple_frame(
+            &v_cancel,
+            OPEN_KIND_DISTRESS,
+            1,
+            s,
+            6,
+            inc_cancel,
+            s * 2,
+            Some(p),
+            None,
+            "EXHAUST",
+        );
+        let _ = relay.on_rx_open_frame(
+            &fc,
+            LORA_MAX_FRAME_LEN,
+            t_ka - 10_000 + u64::from(s) * 1_200,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        );
+        let _ = relay.pop_next_relay();
+    }
+    // Verify v_cancel's DISTRESS bucket is truly exhausted (7th changed fix refused).
+    let f_exhausted = build_simple_frame(
+        &v_cancel,
+        OPEN_KIND_DISTRESS,
+        1,
+        7,
+        6,
+        inc_cancel,
+        30,
+        Some(OpenPosition {
+            lat_e7: 377_099_000,
+            lon_e7: -1_224_000_000,
+            alt_m: 100,
+            acc_m: 10,
+            fix_age_s: 1,
+            src: POS_SRC_GNSS,
+            precision_flags: 0,
+        }),
+        None,
+        "DENIED",
+    );
+    assert!(matches!(
+        relay.on_rx_open_frame(
+            &f_exhausted,
+            LORA_MAX_FRAME_LEN,
+            t_ka - 1_000,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true
+        ),
+        OpenRxOutcome::Verified {
+            relay_queued: false,
+            ..
+        }
+    ));
+
+    // Tracked DISTRESS_CANCEL from v_cancel MUST still be carried even with 0 DISTRESS tokens!
     let f_cancel = build_simple_frame(
-        &v,
+        &v_cancel,
         OPEN_KIND_DISTRESS_CANCEL,
         1,
         8,
         6,
-        inc_v,
+        inc_cancel,
         420,
         None,
         None,
@@ -1087,7 +1274,8 @@ fn relay_priority_saturation_all_seven_tiers_cancel_always_carried_and_pow_ranki
 #[test]
 fn sg9_7_hard_no_external_silence_and_leaf_forcing_during_active_distress() {
     let mut storage = MemSecureStorage::new();
-    let mut node = OpenSosEngine::boot_from_storage(&mut storage, 0, 0x5555_6666).unwrap();
+    let mut rng = StubRng::new(0x5555_6666);
+    let mut node = OpenSosEngine::boot_from_storage(&mut storage, &mut rng, 0).unwrap();
     let id = derive_id(0x71, 0);
     let inc = [0xC1; 8];
     node.activate_incident(inc, false, 0, &mut storage).unwrap();
@@ -1198,7 +1386,8 @@ fn sg9_7_hard_no_external_silence_and_leaf_forcing_during_active_distress() {
 #[test]
 fn sg9_3_interrogation_answer_caps_and_30s_beacon_fold() {
     let mut storage = MemSecureStorage::new();
-    let mut victim_node = OpenSosEngine::boot_from_storage(&mut storage, 0, 0x7777_8888).unwrap();
+    let mut rng = StubRng::new(0x7777_8888);
+    let mut victim_node = OpenSosEngine::boot_from_storage(&mut storage, &mut rng, 0).unwrap();
     victim_node.set_non_urgent_pow_floor(0);
     let victim_id = derive_id(0x81, 0);
     let inc = [0xE1; 8];
@@ -1552,7 +1741,8 @@ fn sg9_3_interrogation_answer_caps_and_30s_beacon_fold() {
 #[test]
 fn a11_post_sos_dm_window_rotation_lock_and_airtime_shares() {
     let mut storage = MemSecureStorage::new();
-    let mut engine = OpenSosEngine::boot_from_storage(&mut storage, 0, 0x9999_AAAA).unwrap();
+    let mut rng = StubRng::new(0x9999_AAAA);
+    let mut engine = OpenSosEngine::boot_from_storage(&mut storage, &mut rng, 0).unwrap();
     let inc = [0xF1; 8];
     engine
         .activate_incident(inc, false, 10_000, &mut storage)
@@ -1592,6 +1782,8 @@ fn a11_post_sos_dm_window_rotation_lock_and_airtime_shares() {
     assert!(engine.promote_minted_generation(42, &mut storage).unwrap());
     assert_eq!(engine.persisted_state().open_id_gen, 42);
     assert_eq!(engine.persisted_state().open_epoch, 1);
+    // Re-promoting the already-live generation MUST be refused so (epoch, seq) cannot reset!
+    assert!(!engine.promote_minted_generation(42, &mut storage).unwrap());
 
     // Also test explicit resolve_post_incident_lock and 30 min DM window timeout.
     engine
@@ -1631,7 +1823,133 @@ fn pr2_m1_distress_cancel_flood_cannot_evict_victim_distress_or_exceed_cancel_ca
     let mut relay = OpenSosEngine::new();
     let our_id = [0x88; 8];
 
-    // Enqueue 6 genuine victims' new DISTRESS frames into the 8-slot queue.
+    // 0. Fill ALL 8 relay queue slots with genuine victims' DISTRESS frames:
+    //    neither untracked Sybil cancels nor tracked cancels for other incidents may evict ANY!
+    let mut full_relay = OpenSosEngine::new();
+    let tracked_victim = derive_id(0x01, 0);
+    let tracked_inc = [0x01; 8];
+    let first_tv = build_simple_frame(
+        &tracked_victim,
+        OPEN_KIND_DISTRESS,
+        1,
+        1,
+        6,
+        tracked_inc,
+        0,
+        None,
+        None,
+        "TV",
+    );
+    let _ = full_relay.on_rx_open_frame(
+        &first_tv,
+        LORA_MAX_FRAME_LEN,
+        100,
+        NodeRole::RouterBackbone,
+        &our_id,
+        true,
+    );
+    let _ = full_relay.pop_next_relay(); // tracked_victim is now tracked, queue is empty!
+
+    for i in 0u8..8 {
+        let v = derive_id(0x10 + i, 0);
+        let f = build_simple_frame(
+            &v,
+            OPEN_KIND_DISTRESS,
+            1,
+            1,
+            6,
+            [0xA0 + i; 8],
+            0,
+            None,
+            None,
+            "FULL8",
+        );
+        assert!(matches!(
+            full_relay.on_rx_open_frame(
+                &f,
+                LORA_MAX_FRAME_LEN,
+                1_000 + u64::from(i) * 1_000,
+                NodeRole::RouterBackbone,
+                &our_id,
+                true,
+            ),
+            OpenRxOutcome::Verified {
+                relay_queued: true,
+                relay_tier: Some(OpenRelayTier::DistressNewIncident),
+                ..
+            }
+        ));
+    }
+    assert_eq!(full_relay.pending_relay_count(), 8);
+
+    // Send 2 untracked Sybil cancels + 1 tracked cancel while all 8 slots hold DISTRESS:
+    // ZERO of the 8 victim DISTRESS frames may be evicted!
+    for k in 0u8..2 {
+        let syb = derive_id(0xC0 + k, 0);
+        let c = build_simple_frame(
+            &syb,
+            OPEN_KIND_DISTRESS_CANCEL,
+            1,
+            1,
+            6,
+            [0xF0 + k; 8],
+            10,
+            None,
+            None,
+            "SYB_FULL",
+        );
+        assert!(matches!(
+            full_relay.on_rx_open_frame(
+                &c,
+                LORA_MAX_FRAME_LEN,
+                20_000 + u64::from(k) * 1_000,
+                NodeRole::RouterBackbone,
+                &our_id,
+                true,
+            ),
+            OpenRxOutcome::Verified {
+                relay_queued: false,
+                ..
+            }
+        ));
+    }
+    let tv_cancel = build_simple_frame(
+        &tracked_victim,
+        OPEN_KIND_DISTRESS_CANCEL,
+        1,
+        2,
+        6,
+        tracked_inc,
+        20,
+        None,
+        None,
+        "TV_CANCEL",
+    );
+    assert!(matches!(
+        full_relay.on_rx_open_frame(
+            &tv_cancel,
+            LORA_MAX_FRAME_LEN,
+            25_000,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        ),
+        OpenRxOutcome::Verified {
+            relay_queued: false,
+            ..
+        }
+    ));
+    let mut full8_victims = 0usize;
+    while let Some(item) = full_relay.pop_next_relay() {
+        assert_eq!(item.tier(), OpenRelayTier::DistressNewIncident);
+        full8_victims += 1;
+    }
+    assert_eq!(
+        full8_victims, 8,
+        "all 8 queued DISTRESS victims must survive cancel attempts on a full queue"
+    );
+
+    // 1. Enqueue 6 genuine victims' new DISTRESS frames into the 8-slot queue.
     for i in 0u8..6 {
         let v = derive_id(0x10 + i, 0);
         let f = build_simple_frame(
@@ -1665,9 +1983,11 @@ fn pr2_m1_distress_cancel_flood_cannot_evict_victim_distress_or_exceed_cancel_ca
     }
     assert_eq!(relay.pending_relay_count(), 6);
 
-    // 1. Single attacker key floods 5 self-signed cancels for same incident:
+    // 2. Single attacker key floods 5 untracked self-signed cancels for same incident:
+    //    - Ranked `DistressCancelUntracked` (below DISTRESS tiers!).
     //    - First 3 pass cancel bucket (superseding in-place in 1 slot!).
-    //    - 4th+5th are rejected by dedicated cancel origin bucket (burst=3).
+    //    - 4th+5th rejected by dedicated cancel origin bucket (burst=3); 6th at +299s still rejected,
+    //      7th at +300s admitted (pins exact 300 s cancel refill interval!).
     let att0 = derive_id(0xB0, 0);
     for seq in 1u32..=5 {
         let c = build_simple_frame(
@@ -1695,7 +2015,7 @@ fn pr2_m1_distress_cancel_flood_cannot_evict_victim_distress_or_exceed_cancel_ca
                 r,
                 OpenRxOutcome::Verified {
                     relay_queued: true,
-                    relay_tier: Some(OpenRelayTier::DistressCancel),
+                    relay_tier: Some(OpenRelayTier::DistressCancelUntracked),
                     ..
                 }
             ));
@@ -1709,10 +2029,62 @@ fn pr2_m1_distress_cancel_flood_cannot_evict_victim_distress_or_exceed_cancel_ca
             ));
         }
     }
-    // In-place supersede kept att0's cancels in a single slot (6 victims + 1 cancel = 7)!
     assert_eq!(relay.pending_relay_count(), 7);
+    let c_early = build_simple_frame(
+        &att0,
+        OPEN_KIND_DISTRESS_CANCEL,
+        1,
+        6,
+        6,
+        [0xFE; 8],
+        310,
+        None,
+        None,
+        "EARLY",
+    );
+    assert!(matches!(
+        relay.on_rx_open_frame(
+            &c_early,
+            LORA_MAX_FRAME_LEN,
+            21_000 + DISTRESS_CANCEL_ORIGIN_REFILL_MS - 1_000,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        ),
+        OpenRxOutcome::Verified {
+            relay_queued: false,
+            ..
+        }
+    ));
+    let c_refilled = build_simple_frame(
+        &att0,
+        OPEN_KIND_DISTRESS_CANCEL,
+        1,
+        7,
+        6,
+        [0xFE; 8],
+        330,
+        None,
+        None,
+        "REFILLED",
+    );
+    assert!(matches!(
+        relay.on_rx_open_frame(
+            &c_refilled,
+            LORA_MAX_FRAME_LEN,
+            23_000 + DISTRESS_CANCEL_ORIGIN_REFILL_MS,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        ),
+        OpenRxOutcome::Verified {
+            relay_queued: true,
+            relay_tier: Some(OpenRelayTier::DistressCancelUntracked),
+            ..
+        }
+    ));
 
-    // 2. Multi-key Sybil cancel flood (5 distinct attacker keys) CANNOT exceed
+    // 3. Multi-key Sybil cancel flood (5 distinct attacker keys) CANNOT exceed
     //    MAX_QUEUED_DISTRESS_CANCELS (2) slots and CANNOT evict any of the 6 victim DISTRESS slots!
     for k in 1u8..=5 {
         let sybil = derive_id(0xB0 + k, 0);
@@ -1731,33 +2103,256 @@ fn pr2_m1_distress_cancel_flood_cannot_evict_victim_distress_or_exceed_cancel_ca
         let _ = relay.on_rx_open_frame(
             &c,
             LORA_MAX_FRAME_LEN,
-            40_000 + u64::from(k) * 1_000,
+            400_000 + u64::from(k) * 1_000,
             NodeRole::RouterBackbone,
             &our_id,
             true,
         );
     }
 
-    let mut cancel_popped = 0usize;
-    let mut victim_popped = 0usize;
+    // All 6 victim DISTRESS frames MUST pop BEFORE the 2 untracked cancels!
+    let mut tiers = Vec::new();
     while let Some(item) = relay.pop_next_relay() {
-        match item.tier() {
-            OpenRelayTier::DistressCancel => cancel_popped += 1,
-            OpenRelayTier::DistressNewIncident => victim_popped += 1,
-            other => panic!("unexpected tier {other:?}"),
+        tiers.push(item.tier());
+    }
+    assert_eq!(tiers.len(), 6 + MAX_QUEUED_DISTRESS_CANCELS);
+    assert!(tiers[..6]
+        .iter()
+        .all(|t| *t == OpenRelayTier::DistressNewIncident));
+    assert!(tiers[6..]
+        .iter()
+        .all(|t| *t == OpenRelayTier::DistressCancelUntracked));
+
+    // 4. Pop-time fairness under sustained 1-tracked-cancel-per-pop flood AND fresh-key Tier-1 flood!
+    let mut fair_relay = OpenSosEngine::new();
+    // Seed 3 victims whose incidents are tracked + 3 queued DISTRESS frames.
+    for i in 0u8..3 {
+        let v = derive_id(0x30 + i, 0);
+        let f = build_simple_frame(
+            &v,
+            OPEN_KIND_DISTRESS,
+            1,
+            1,
+            6,
+            [0x30 + i; 8],
+            0,
+            None,
+            None,
+            "WAIT_SOS",
+        );
+        let _ = fair_relay.on_rx_open_frame(
+            &f,
+            LORA_MAX_FRAME_LEN,
+            1_000 + u64::from(i) * 1_000,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        );
+    }
+    // Seed 12 tracked attacker incidents (then pop them so they are tracked, leaving 3 victims queued).
+    let mut att_ids = Vec::new();
+    for k in 0u8..9 {
+        let a = derive_id(0x70 + k, 0);
+        let f = build_simple_frame(
+            &a,
+            OPEN_KIND_DISTRESS,
+            1,
+            1,
+            6,
+            [0x70 + k; 8],
+            0,
+            None,
+            None,
+            "SEED_A",
+        );
+        let _ = fair_relay.on_rx_open_frame(
+            &f,
+            LORA_MAX_FRAME_LEN,
+            10_000 + u64::from(k) * 1_000,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        );
+        // Drain only the newly inserted attacker seed (keep 3 victims queued by re-seeding below).
+        att_ids.push(a);
+    }
+    while fair_relay.pop_next_relay().is_some() {}
+    // Queue 4 victim DISTRESS frames (Tier 1) that wait while 1 tracked cancel arrives before every pop.
+    for i in 0u8..4 {
+        let v = derive_id(0x40 + i, 0);
+        let f = build_simple_frame(
+            &v,
+            OPEN_KIND_DISTRESS,
+            1,
+            1,
+            6,
+            [0x40 + i; 8],
+            0,
+            None,
+            None,
+            "V_FAIR",
+        );
+        let _ = fair_relay.on_rx_open_frame(
+            &f,
+            LORA_MAX_FRAME_LEN,
+            30_000 + u64::from(i) * 1_000,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        );
+    }
+    let mut distress_served = 0usize;
+    let mut cancel_served = 0usize;
+    for (step, att_id) in att_ids.iter().enumerate().take(9) {
+        let c = build_simple_frame(
+            att_id,
+            OPEN_KIND_DISTRESS_CANCEL,
+            1,
+            2,
+            6,
+            [0x70 + step as u8; 8],
+            20,
+            None,
+            None,
+            "C_FLOOD",
+        );
+        let _ = fair_relay.on_rx_open_frame(
+            &c,
+            LORA_MAX_FRAME_LEN,
+            50_000 + (step as u64) * 1_200,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        );
+        if let Some(popped) = fair_relay.pop_next_relay() {
+            if popped.tier() == OpenRelayTier::DistressCancel {
+                cancel_served += 1;
+            } else {
+                distress_served += 1;
+            }
         }
     }
-    assert_eq!(cancel_popped, MAX_QUEUED_DISTRESS_CANCELS);
-    assert_eq!(
-        victim_popped, 6,
-        "all 6 genuine victim DISTRESS frames must survive multi-key Tier 0 cancel flood"
+    assert!(
+        distress_served >= 3,
+        "pop-time fairness must yield to waiting DISTRESS frames under cancel flood (got {distress_served} distress, {cancel_served} cancel)"
     );
+
+    // 5. Idle 24 h bucket anchor lag fix (M-1b): after 24 h idle, origin can burst AT MOST
+    //    DISTRESS_CANCEL_ORIGIN_BURST (3) cancels and DISTRESS_ORIGIN_BUCKET_BURST (6) distress!
+    let mut idle_relay = OpenSosEngine::new();
+    let idle_id = derive_id(0xD9, 0);
+    let first_c = build_simple_frame(
+        &idle_id,
+        OPEN_KIND_DISTRESS_CANCEL,
+        1,
+        1,
+        6,
+        [0xD9; 8],
+        10,
+        None,
+        None,
+        "C1",
+    );
+    let _ = idle_relay.on_rx_open_frame(
+        &first_c,
+        LORA_MAX_FRAME_LEN,
+        1_000,
+        NodeRole::RouterBackbone,
+        &our_id,
+        true,
+    );
+    let _ = idle_relay.pop_next_relay();
+    // Advance 24 hours (86,400,000 ms) and try to burst 10 cancels back-to-back!
+    let t_24h = 86_401_000u64;
+    let mut admitted_after_24h = 0u8;
+    for seq in 2u32..=11 {
+        let c = build_simple_frame(
+            &idle_id,
+            OPEN_KIND_DISTRESS_CANCEL,
+            1,
+            seq,
+            6,
+            [0xD9; 8],
+            10 + seq,
+            None,
+            None,
+            "IDLE_BURST",
+        );
+        let r = idle_relay.on_rx_open_frame(
+            &c,
+            LORA_MAX_FRAME_LEN,
+            t_24h + u64::from(seq) * 1_200,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        );
+        if matches!(
+            r,
+            OpenRxOutcome::Verified {
+                relay_queued: true,
+                ..
+            }
+        ) {
+            admitted_after_24h += 1;
+            let _ = idle_relay.pop_next_relay();
+        }
+    }
+    assert_eq!(
+        admitted_after_24h, DISTRESS_CANCEL_ORIGIN_BURST,
+        "24 h idle bucket must burst at most DISTRESS_CANCEL_ORIGIN_BURST (3), never 98!"
+    );
+
+    // Same 24 h idle check for DISTRESS origin bucket (max burst == 6).
+    let mut distress_after_24h = 0u8;
+    for seq in 1u32..=10 {
+        let p = OpenPosition {
+            lat_e7: 377_000_000 + (seq as i32) * 10_000,
+            lon_e7: -1_224_000_000,
+            alt_m: 100,
+            acc_m: 10,
+            fix_age_s: 1,
+            src: POS_SRC_GNSS,
+            precision_flags: 0,
+        };
+        let d = build_simple_frame(
+            &idle_id,
+            OPEN_KIND_DISTRESS,
+            1,
+            100 + seq,
+            6,
+            [0xDA; 8],
+            seq,
+            Some(p),
+            None,
+            "IDLE_D",
+        );
+        let r = idle_relay.on_rx_open_frame(
+            &d,
+            LORA_MAX_FRAME_LEN,
+            t_24h + 20_000 + u64::from(seq) * 1_200,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        );
+        if matches!(
+            r,
+            OpenRxOutcome::Verified {
+                relay_queued: true,
+                ..
+            }
+        ) {
+            distress_after_24h += 1;
+            let _ = idle_relay.pop_next_relay();
+        }
+    }
+    assert_eq!(distress_after_24h, DISTRESS_ORIGIN_BUCKET_BURST);
 }
 
 #[test]
 fn pr2_m2_post_sos_dm_window_retry_timeout_and_established_protection() {
     let mut storage = MemSecureStorage::new();
-    let mut engine = OpenSosEngine::boot_from_storage(&mut storage, 0, 0x1010_2020).unwrap();
+    let mut rng = StubRng::new(0x1010_2020);
+    let mut engine = OpenSosEngine::boot_from_storage(&mut storage, &mut rng, 0).unwrap();
     engine
         .activate_incident([0xD2; 8], false, 10_000, &mut storage)
         .unwrap();
@@ -1768,8 +2363,21 @@ fn pr2_m2_post_sos_dm_window_retry_timeout_and_established_protection() {
     // Spoofer sends a single Msg1 -> admitted temporarily, blocking SAR during TTL.
     assert!(engine.dm_window_mut().try_admit_handshake(spoofer, 10_000));
     assert!(!engine.dm_window_mut().try_admit_handshake(sar, 50_000));
+    // Pending protection TTL pinned (kills M2b-prot mutation!): active at +119_999 ms, gone at +120_000 ms.
+    assert_eq!(
+        engine
+            .dm_window()
+            .protected_responder_id(10_000 + POST_SOS_PENDING_HS_TTL_MS - 1),
+        Some(spoofer)
+    );
+    assert_eq!(
+        engine
+            .dm_window()
+            .protected_responder_id(10_000 + POST_SOS_PENDING_HS_TTL_MS),
+        None
+    );
 
-    // Spoofer resending Msg1 at +119 s MUST NOT slide `pending_since_ms` forward!
+    // Spoofer resending Msg1 at +119 s MUST NOT slide `pending_since_ms` forward (kills M2d!).
     assert!(engine
         .dm_window_mut()
         .try_admit_handshake(spoofer, 10_000 + POST_SOS_PENDING_HS_TTL_MS - 1_000));
@@ -1783,6 +2391,13 @@ fn pr2_m2_post_sos_dm_window_retry_timeout_and_established_protection() {
             .protected_responder_id(t_after_ttl + 1_000),
         Some(sar)
     );
+
+    // release_protection() while pending clears pending slot WITHOUT closing open window (M-2b).
+    engine.dm_window_mut().release_protection();
+    assert!(engine.dm_window().is_open(t_after_ttl + 2_000));
+    assert!(engine
+        .dm_window_mut()
+        .try_admit_handshake(sar, t_after_ttl + 3_000));
 
     // Lost Msg2 on LoRa: SAR retries Msg1 idempotently -> MUST be accepted!
     assert!(engine
@@ -1824,6 +2439,202 @@ fn pr2_m2_post_sos_dm_window_retry_timeout_and_established_protection() {
             .protected_responder_id(t_after_ttl + 300_000 + POST_SOS_DM_WINDOW_MS),
         Some(sar)
     );
+    // Victim-side explicit drop_responder_and_reopen() reopens the window for another responder!
+    engine
+        .dm_window_mut()
+        .drop_responder_and_reopen(t_after_ttl + 310_000);
+    assert!(engine.dm_window().is_open(t_after_ttl + 310_001));
+    assert!(engine
+        .dm_window_mut()
+        .try_admit_handshake([0x99; 8], t_after_ttl + 310_002));
+}
+
+#[test]
+fn pr2_m3_folded_interrogate_echo_never_stalls_scheduled_distress_beacons() {
+    let mut storage = MemSecureStorage::new();
+    let mut rng = StubRng::new(0x3141_5926);
+    let mut victim = OpenSosEngine::boot_from_storage(&mut storage, &mut rng, 0).unwrap();
+    victim.set_non_urgent_pow_floor(0);
+    let vid = derive_id(0x88, 0);
+    let inc = [0x88; 8];
+    victim
+        .activate_incident(inc, false, 0, &mut storage)
+        .unwrap();
+
+    // Advance into steady 300 s cadence -> next beacon due at 480_000 ms.
+    let mut f1 = [0u8; LORA_MAX_FRAME_LEN];
+    let mut f2 = [0u8; LORA_MAX_FRAME_LEN];
+    for t in [0u64, 30_000, 60_000, 120_000, 180_000] {
+        assert!(victim
+            .poll_scheduled_distress_tx(
+                &vid,
+                t,
+                7,
+                80,
+                [1, 0],
+                None,
+                None,
+                "SOS",
+                &mut f1,
+                &mut f2,
+                &mut storage,
+            )
+            .unwrap()
+            .is_some());
+    }
+
+    // Responder sends INTERROGATE 20 s before due (t = 460_000 ms) -> folded into imminent beacon!
+    let resp = derive_id(0x89, 0);
+    let interr = build_simple_frame(
+        &resp,
+        OPEN_KIND_INTERROGATE,
+        1,
+        1,
+        3,
+        inc,
+        0,
+        None,
+        Some(0xCAFE_1234),
+        "COPY?",
+    );
+    assert!(matches!(
+        victim.on_rx_open_frame(
+            &interr,
+            LORA_MAX_FRAME_LEN,
+            460_000,
+            NodeRole::Client,
+            &[0x11; 8],
+            true,
+        ),
+        OpenRxOutcome::Verified {
+            interrogate_action: InterrogateAction::FoldedIntoScheduledBeacon { nonce: 0xCAFE_1234 },
+            ..
+        }
+    ));
+
+    // Exact 91 B text + position + GPS time (previously overflowed 255 B when +4 B echo folded!):
+    // MUST succeed at due t = 480_000 ms, include echo (cleanly truncating text), and advance schedule!
+    let pos = OpenPosition {
+        lat_e7: 377_749_295,
+        lon_e7: -1_224_194_155,
+        alt_m: 1200,
+        acc_m: 5,
+        fix_age_s: 3,
+        src: POS_SRC_GNSS,
+        precision_flags: 0,
+    };
+    let text_91 = "A".repeat(91);
+    let res = victim
+        .poll_scheduled_distress_tx(
+            &vid,
+            480_000,
+            7,
+            75,
+            [1, 1],
+            Some(pos),
+            Some(1_798_200_000),
+            &text_91,
+            &mut f1,
+            &mut f2,
+            &mut storage,
+        )
+        .unwrap()
+        .expect("folded echo with 91 B text must NEVER stall scheduled DISTRESS");
+    let f1_len = match res {
+        DistressBuildOutcome::Single { frame1_len, .. }
+        | DistressBuildOutcome::Pair { frame1_len, .. } => frame1_len,
+    };
+    let parsed = parse_open_pre_verify(&f1[..f1_len], LORA_MAX_FRAME_LEN).unwrap();
+    assert_eq!(parsed.challenge_echo, Some(0xCAFE_1234));
+    verify_open_signature(&parsed, &f1[..f1_len]).unwrap();
+
+    // Schedule MUST have advanced (next due at 780_000 ms, so 480_001 ms returns None).
+    assert!(victim
+        .poll_scheduled_distress_tx(
+            &vid,
+            480_001,
+            7,
+            75,
+            [1, 1],
+            Some(pos),
+            Some(1_798_200_001),
+            &text_91,
+            &mut f1,
+            &mut f2,
+            &mut storage,
+        )
+        .unwrap()
+        .is_none());
+
+    // Also pin N3a (atomic seq/echo commit on genuine build error) + M-3 fallback without echo:
+    // Fold a second echo at t = 760_000 ms, then pass a tiny 100 B buffer that fails even without
+    // echo -> must return Err and preserve open_seq and pending_challenge_echo so next valid poll
+    // STILL delivers the echo!
+    let interr2 = build_simple_frame(
+        &resp,
+        OPEN_KIND_INTERROGATE,
+        1,
+        2,
+        3,
+        inc,
+        0,
+        None,
+        Some(0xBEEF_5678),
+        "COPY2?",
+    );
+    assert!(matches!(
+        victim.on_rx_open_frame(
+            &interr2,
+            LORA_MAX_FRAME_LEN,
+            760_000,
+            NodeRole::Client,
+            &[0x11; 8],
+            true,
+        ),
+        OpenRxOutcome::Verified {
+            interrogate_action: InterrogateAction::FoldedIntoScheduledBeacon { nonce: 0xBEEF_5678 },
+            ..
+        }
+    ));
+    let mut tiny = [0u8; 100];
+    assert!(victim
+        .poll_scheduled_distress_tx(
+            &vid,
+            780_000,
+            7,
+            75,
+            [1, 1],
+            Some(pos),
+            Some(1_798_200_300),
+            "SHORT",
+            &mut tiny,
+            &mut f2,
+            &mut storage,
+        )
+        .is_err());
+    // Retry immediately with a normal buffer -> echo 0xBEEF_5678 MUST still be delivered!
+    let retry_outcome = victim
+        .poll_scheduled_distress_tx(
+            &vid,
+            780_001,
+            7,
+            75,
+            [1, 1],
+            Some(pos),
+            Some(1_798_200_301),
+            "SHORT",
+            &mut f1,
+            &mut f2,
+            &mut storage,
+        )
+        .unwrap()
+        .expect("retry after build error must still deliver preserved echo");
+    let f1_len2 = match retry_outcome {
+        DistressBuildOutcome::Single { frame1_len, .. }
+        | DistressBuildOutcome::Pair { frame1_len, .. } => frame1_len,
+    };
+    let parsed2 = parse_open_pre_verify(&f1[..f1_len2], LORA_MAX_FRAME_LEN).unwrap();
+    assert_eq!(parsed2.challenge_echo, Some(0xBEEF_5678));
 }
 
 #[test]
@@ -1969,4 +2780,202 @@ fn pr2_m4_thinned_keepalives_never_burn_victim_origin_tokens() {
             ..
         }
     ));
+
+    // M-4 peek-enqueue-commit: if queue is completely full of higher-priority Tier 1 frames,
+    // a refused Tier 2 ChangedFix MUST NOT mutate `last_pos`/`last_ka`! Once a slot frees up
+    // inside < 270 s, a fresh frame with that SAME new position MUST still be admitted as Tier 2!
+    while relay.pop_next_relay().is_some() {}
+    for k in 0u8..8 {
+        let filler = derive_id(0xE0 + k, 0);
+        let ff = build_simple_frame(
+            &filler,
+            OPEN_KIND_DISTRESS,
+            1,
+            1,
+            6,
+            [0xE0 + k; 8],
+            0,
+            None,
+            None,
+            "T1_FULL",
+        );
+        assert!(matches!(
+            relay.on_rx_open_frame(
+                &ff,
+                LORA_MAX_FRAME_LEN,
+                50_000 + u64::from(k) * 1_200,
+                NodeRole::RouterBackbone,
+                &our_id,
+                true,
+            ),
+            OpenRxOutcome::Verified {
+                relay_queued: true,
+                relay_tier: Some(OpenRelayTier::DistressNewIncident),
+                ..
+            }
+        ));
+    }
+    let pos3 = OpenPosition {
+        lat_e7: 377_050_000,
+        lon_e7: -1_224_000_000,
+        alt_m: 100,
+        acc_m: 3,
+        fix_age_s: 1,
+        src: POS_SRC_GNSS,
+        precision_flags: 0,
+    };
+    let f_refused_fix = build_simple_frame(
+        &victim,
+        OPEN_KIND_DISTRESS,
+        1,
+        30,
+        6,
+        inc,
+        120,
+        Some(pos3),
+        None,
+        "REFUSED_FIX",
+    );
+    assert!(matches!(
+        relay.on_rx_open_frame(
+            &f_refused_fix,
+            LORA_MAX_FRAME_LEN,
+            70_000,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        ),
+        OpenRxOutcome::Verified {
+            relay_queued: false,
+            ..
+        }
+    ));
+    // Free 1 slot and re-send pos3 inside < 270 s: MUST be admitted as ChangedFix (not thinned)!
+    let _ = relay.pop_next_relay();
+    let f_retry_fix = build_simple_frame(
+        &victim,
+        OPEN_KIND_DISTRESS,
+        1,
+        31,
+        6,
+        inc,
+        125,
+        Some(pos3),
+        None,
+        "RETRY_FIX",
+    );
+    assert!(matches!(
+        relay.on_rx_open_frame(
+            &f_retry_fix,
+            LORA_MAX_FRAME_LEN,
+            75_000,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        ),
+        OpenRxOutcome::Verified {
+            relay_queued: true,
+            relay_tier: Some(OpenRelayTier::DistressChangedFixOrFirstKey),
+            ..
+        }
+    ));
+
+    // M-1 pop-time fairness under fresh-key Tier-1 flood: tracked Tier 2–4 frames MUST advance
+    // at least once every 3 pops instead of starving forever behind new Tier-1 keys!
+    let mut t2_served = 0usize;
+    for step in 0u8..9 {
+        let syb = derive_id(0x90 + step, 0);
+        let sf = build_simple_frame(
+            &syb,
+            OPEN_KIND_DISTRESS,
+            1,
+            1,
+            6,
+            [0x90 + step; 8],
+            0,
+            None,
+            None,
+            "T1_FLOOD",
+        );
+        let _ = relay.on_rx_open_frame(
+            &sf,
+            LORA_MAX_FRAME_LEN,
+            80_000 + u64::from(step) * 1_200,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        );
+        if let Some(item) = relay.pop_next_relay() {
+            if item.tier() == OpenRelayTier::DistressChangedFixOrFirstKey {
+                t2_served += 1;
+            }
+        }
+    }
+    assert!(
+        t2_served >= 1,
+        "pop-time fairness must serve waiting Tier 2 ChangedFix under fresh-key Tier-1 flood"
+    );
+
+    // M-1c: 3rd honest tracked cancel admitted when free slots exist, AND tracked cancel purges
+    // any stale queued DISTRESS frames belonging to that exact cancelled incident!
+    let mut clean_relay = OpenSosEngine::new();
+    for k in 0u8..3 {
+        let hv = derive_id(0x50 + k, 0);
+        let inc_k = [0x50 + k; 8];
+        let d = build_simple_frame(
+            &hv,
+            OPEN_KIND_DISTRESS,
+            1,
+            1,
+            6,
+            inc_k,
+            0,
+            None,
+            None,
+            "H_SOS",
+        );
+        let _ = clean_relay.on_rx_open_frame(
+            &d,
+            LORA_MAX_FRAME_LEN,
+            1_000 + u64::from(k) * 1_200,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        );
+        let c = build_simple_frame(
+            &hv,
+            OPEN_KIND_DISTRESS_CANCEL,
+            1,
+            2,
+            6,
+            inc_k,
+            10,
+            None,
+            None,
+            "H_CANCEL",
+        );
+        assert!(matches!(
+            clean_relay.on_rx_open_frame(
+                &c,
+                LORA_MAX_FRAME_LEN,
+                10_000 + u64::from(k) * 1_200,
+                NodeRole::RouterBackbone,
+                &our_id,
+                true,
+            ),
+            OpenRxOutcome::Verified {
+                relay_queued: true,
+                relay_tier: Some(OpenRelayTier::DistressCancel),
+                ..
+            }
+        ));
+    }
+    // All 3 honest victims' stale DISTRESS frames were purged; only their 3 tracked cancels remain!
+    assert_eq!(clean_relay.pending_relay_count(), 3);
+    for _ in 0..3 {
+        assert_eq!(
+            clean_relay.pop_next_relay().unwrap().tier(),
+            OpenRelayTier::DistressCancel
+        );
+    }
 }
