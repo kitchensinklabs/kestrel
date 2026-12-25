@@ -5146,7 +5146,10 @@ impl<
         } else {
             self.maybe_build_relay(&hdr, raw, snr_db, now_ms, auth_class, relay_out)
         };
-        let bridge_uplink_allowed = self.bridge_uplink_enabled && hdr.ok_to_bridge && allow_forward;
+        let bridge_uplink_allowed = self.bridge_uplink_enabled
+            && hdr.ok_to_bridge
+            && allow_forward
+            && hdr.frame_type != FrameType::Open;
 
         // Ensure unused bytes in header cannot leak if raw was shorter
         let _ = HEADER_LEN;

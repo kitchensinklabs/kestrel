@@ -165,6 +165,9 @@ def gen_01_wire_headers() -> dict:
     bad_open_want_ack = bytearray(open_raw)
     bad_open_want_ack[7] |= 0x08
 
+    bad_open_ok_to_bridge = bytearray(open_raw)
+    bad_open_ok_to_bridge[7] |= 0x10
+
     bad_open_dst_tag = bytearray(open_raw)
     bad_open_dst_tag[16:20] = b"\xff\xff\xff\xff"
 
@@ -265,6 +268,7 @@ def gen_01_wire_headers() -> dict:
             {"name": "unknown_frame_type_7", "frame_hex": hx(bytes(bad_type)), "expected_error": "UnknownFrameType"},
             {"name": "open_non_broadcast", "frame_hex": hx(bytes(bad_open_non_broadcast)), "expected_error": "InvalidFieldCombination"},
             {"name": "open_want_ack", "frame_hex": hx(bytes(bad_open_want_ack)), "expected_error": "InvalidFieldCombination"},
+            {"name": "open_ok_to_bridge", "frame_hex": hx(bytes(bad_open_ok_to_bridge)), "expected_error": "InvalidFieldCombination"},
             {"name": "open_wrong_dst_tag", "frame_hex": hx(bytes(bad_open_dst_tag)), "expected_error": "InvalidFieldCombination"},
             {"name": "zero_src_id", "frame_hex": hx(bytes(bad_zero_src)), "expected_error": "InvalidSourceId"},
             {"name": "zero_epoch", "frame_hex": hx(bytes(bad_zero_epoch)), "expected_error": "ZeroReplayCounter"},

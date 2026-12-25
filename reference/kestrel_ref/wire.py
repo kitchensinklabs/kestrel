@@ -114,7 +114,7 @@ class FrameHeader:
             if self.hop_start != 0 or self.hop_limit != 0:
                 raise WireError("InvalidFieldCombination")
         elif self.frame_type == FrameType.OPEN:
-            if not self.is_broadcast or self.want_ack or self.dst_tag != OPEN_TAG:
+            if not self.is_broadcast or self.want_ack or self.ok_to_bridge or self.dst_tag != OPEN_TAG:
                 raise WireError("InvalidFieldCombination")
 
     def encode(self) -> bytes:
