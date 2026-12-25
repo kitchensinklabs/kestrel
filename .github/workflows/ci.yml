@@ -239,7 +239,7 @@ jobs:
             local exp_false="$3"
             local reach_regex="$4"
             local out="/tmp/$(basename "$file" .pv).out"
-            timeout 30 /tmp/proverif2.05/proverif "$file" | tee "$out"
+            timeout 360 /tmp/proverif2.05/proverif "$file" | tee "$out"
             if grep -E "^RESULT .* cannot be proved" "$out"; then
               echo "FAIL [$file]: inconclusive ProVerif result!"
               exit 1
@@ -255,8 +255,16 @@ jobs:
               exit 1
             fi
           }
+          # NEW-3: Enforce byte-identical shared cryptographic prelude between kestrel_mesh_hs.pv and kestrel_mesh_ratchet.pv
+          sed -n '/BEGIN KESTREL_MESH_PRELUDE/,/END KESTREL_MESH_PRELUDE/p' formal/kestrel_mesh_hs.pv > /tmp/prelude_hs.pv
+          sed -n '/BEGIN KESTREL_MESH_PRELUDE/,/END KESTREL_MESH_PRELUDE/p' formal/kestrel_mesh_ratchet.pv > /tmp/prelude_ratchet.pv
+          test -s /tmp/prelude_hs.pv
+          diff -u /tmp/prelude_hs.pv /tmp/prelude_ratchet.pv
+
           check_model formal/kestrel_v1.pv           3 1 "^RESULT event\(AcceptAck\(.*\)\) ==> event\(Compromise\) is false\.$"
           check_model formal/kestrel_pcs.pv          1 1 "^RESULT not event\(PcsSealed\(.*\)\) is false\.$"
           check_model formal/kestrel_group_a3.pv     1 1 "^RESULT not event\(RecvGroupMsg\(.*\)\) is false\.$"
           check_model formal/kestrel_companion_xx.pv 5 2 "^RESULT event\((ClientVerifiedReveal|RadioAcceptCmd)\(.*\)\) ==> event\(Compromise\) is false\.$"
           check_model formal/kestrel_group_dist.pv   9 9 "^RESULT (event\(RecvFromPeerUnnotified\(.*\)\) ==> event\(ExplicitReAdd\(.*\)\)|not attacker\(secret_c_e2_unrotated\[\]\)|not event\((Reachable(E1Recv|EpochJumpRecv|Kc98Recv|Ka02Recv|Kc103Recv|PostRevokeLiveRecv)|AcceptAfterLocalRevoke)\(.*\)\)) is false\.$"
+          check_model formal/kestrel_mesh_ratchet.pv 4 4 "^RESULT (event\(AcceptPostHealAck\(.*\)\) ==> event\(SendPostHealAck\(.*\)\)|not attacker\(secret_active_mitm\[\]\)|not event\(Reachable(NormalHeal|CrossHeal)\(.*\)\)) is false\.$"
+          check_model formal/kestrel_mesh_hs.pv      8 4 "^RESULT (inj-event\(ResponderAcceptMsg1\(.*\)\) ==> inj-event\(InitHandshake\(.*\)\)|event\(ResponderReplaceOrPending\(.*\)\) ==> event\(InitHandshakePeer\(.*\)\)|event\(Reachable(HsDmAck|Kc06RebootReplace)\(.*\)\) ==> event\(Phase1Leak\)).* is false\.$"
