@@ -107,12 +107,10 @@ fun dh_pub_to_bs(dh_pub) : bitstring [typeConverter].
 fun make_imm(bitstring, bitstring, node_id, bitstring, epoch, seq_num) : bitstring [data].
 (* === END KESTREL_MESH_PRELUDE === *)
 
-(* --- Keystore Tables & Synchronization --- *)
+(* --- Keystore Tables & Protocol Constants --- *)
 table peer_for_A(sign_pub, dh_pub, epoch, bitstring, bool, bool).
 table peer_for_B(sign_pub, dh_pub, bool).
 
-free sync_done : channel [private].
-const DONE_SIG : bitstring.
 const HS_PAYLOAD : bitstring.
 
 free secret_dm_i2r : bitstring [private].
@@ -143,61 +141,52 @@ event ReachableHsDmAck(node_id, node_id, epoch, seq_num, bitstring).
 event ReachableKc06RebootReplace(node_id, node_id).
 
 (* ========================================================================= *)
-(*  SAFETY QUERIES (8 expected `is true.`)                                   *)
+(*  NON-INJECTIVE QUERIES (6 safety `is true.` + 1 falsification + 2 reach)  *)
+(*  Grouped into a single `query` block so ProVerif shares one saturation.   *)
 (* ========================================================================= *)
 
-(* MS-Q1a, MS-Q1b, MS-Q6b: Secrecy & Forward Secrecy (shared saturation) *)
-query attacker(secret_dm_i2r);
-      attacker(secret_dm_r2i);
-      attacker(secret_d_to_a).
-
-(* MS-Q2: Bidirectional Mutual DM Auth + 20 B Immutable Header Integrity + UKS Resistance *)
-(* MS-Q4: Bidirectional ACK_RECEIPT Authenticity Bound to (acked_ep, acked_seq, status) (PV-18) *)
-(* MS-Q6a: KCI Transport Auth on Pre-Compromised Victim D (skD leaked phase 0; no Compromise(d)!) *)
 query r : node_id, s : node_id, imm : bitstring, m : bitstring,
-      aep : epoch, aseq : seq_num, st : bitstring, d : node_id, a : node_id;
+      aep : epoch, aseq : seq_num, st : bitstring,
+      d : node_id, a : node_id, epI : epoch;
+    (* MS-Q1a, MS-Q1b, MS-Q6b: Secrecy & Forward Secrecy *)
+    attacker(secret_dm_i2r);
+    attacker(secret_dm_r2i);
+    attacker(secret_d_to_a);
+    (* MS-Q2: Bidirectional Mutual DM Auth + 20 B Immutable Header Integrity + UKS Resistance *)
     event(RecvDM(r, s, imm, m))
     ==> event(SendDM(s, r, imm, m)) || event(Compromise(s)) || event(Compromise(r));
+    (* MS-Q4: Bidirectional ACK_RECEIPT Authenticity Bound to (acked_ep, acked_seq, status) (PV-18) *)
     event(AcceptAck(r, s, aep, aseq, st))
     ==> event(SendAck(s, r, aep, aseq, st)) || event(Compromise(s)) || event(Compromise(r));
+    (* MS-Q6a: KCI Transport Auth on Pre-Compromised Victim D (skD leaked phase 0; no Compromise(d)!) *)
     event(KciRecvDM(d, a, imm, m))
-    ==> event(SendDM(a, d, imm, m)) || event(Compromise(a)).
+    ==> event(SendDM(a, d, imm, m)) || event(Compromise(a));
+    (* MS-F2 (R11, PV-01, expected `is false.`): Phase 0 skD leak lets attacker forge A->D Msg1 *)
+    event(ResponderReplaceOrPending(d, a, epI))
+    ==> event(InitHandshakePeer(a, d, epI)) || event(Compromise(a));
+    (* MS-S1 (expected `is false.`): Honest phase 0 A <-> B handshake + bidirectional DM + ACK *)
+    event(ReachableHsDmAck(r, s, aep, aseq, st)) ==> event(Phase1Leak);
+    (* MS-S4 (expected `is false.`): Honest phase 0 reboot (EP1 -> EP2) + KC-06 replacement *)
+    event(ReachableKc06RebootReplace(r, s)) ==> event(Phase1Leak).
 
-(* MS-Q3a: Initiator-Side Handshake Injectivity (PV-02) *)
-query s : node_id, r : node_id, epI : epoch, epR : epoch, imm1 : bitstring, imm2 : bitstring;
+(* ========================================================================= *)
+(*  INJECTIVE QUERIES (2 safety `is true.` + 1 documented `is false.`)       *)
+(* ========================================================================= *)
+
+query s : node_id, r : node_id, epI : epoch, epR : epoch,
+      imm1 : bitstring, imm2 : bitstring, imm : bitstring, m : bitstring;
+    (* MS-Q3a (expected `is true.`): Initiator-Side Handshake Injectivity (PV-02) *)
     inj-event(InitiatorAcceptMsg2(s, r, epI, epR, imm1, imm2))
     ==> inj-event(ResponderSendMsg2(r, s, epI, epR, imm1, imm2))
-     || event(Compromise(s)) || event(Compromise(r)).
-
-(* MS-Q3b: Responder-Side Post-Confirmation Injectivity on DM #1 (PV-02) *)
-query r : node_id, s : node_id, epI : epoch, epR : epoch, imm : bitstring, m : bitstring;
+     || event(Compromise(s)) || event(Compromise(r));
+    (* MS-Q3b (expected `is true.`): Responder-Side Post-Confirmation Injectivity on DM #1 (PV-02) *)
     inj-event(ResponderRecvDM1(r, s, epI, epR, imm, m))
     ==> inj-event(InitiatorSendDM1(s, r, epI, epR, imm, m))
-     || event(Compromise(s)) || event(Compromise(r)).
-
-(* ========================================================================= *)
-(*  DOCUMENTED FALSIFICATION QUERIES (2 expected `is false.`)                *)
-(* ========================================================================= *)
-
-(* MS-Q3c (PV-02/03): Msg1 carries no responder nonce -> non-injective under !Responder *)
-query r : node_id, s : node_id, epI : epoch, imm1 : bitstring;
+     || event(Compromise(s)) || event(Compromise(r));
+    (* MS-Q3c (PV-02/03, expected `is false.`): Msg1 carries no responder nonce -> non-injective *)
     inj-event(ResponderAcceptMsg1(r, s, epI, imm1))
-    ==> inj-event(InitHandshake(s, r, epI, imm1)) || event(Compromise(s)) || event(Compromise(r)).
-
-(* MS-F2 (R11, PV-01): Phase 0 skD leak lets attacker forge A->D Msg1 & trigger session replacement *)
-query d : node_id, a : node_id, epI : epoch;
-    event(ResponderReplaceOrPending(d, a, epI))
-    ==> event(InitHandshakePeer(a, d, epI)) || event(Compromise(a)).
-
-(* ========================================================================= *)
-(*  NON-VACUITY REACHABILITY GUARDS (2 expected `is false.`)                 *)
-(* ========================================================================= *)
-
-(* MS-S1: Honest phase 0 A <-> B handshake + bidirectional DM + ACK completes *)
-(* MS-S4: Honest phase 0 reboot (EP1 -> EP2) + KC-06 higher-epoch replacement completes *)
-query r : node_id, s : node_id, aep : epoch, aseq : seq_num, st : bitstring;
-    event(ReachableHsDmAck(r, s, aep, aseq, st)) ==> event(Phase1Leak);
-    event(ReachableKc06RebootReplace(r, s)) ==> event(Phase1Leak).
+    ==> inj-event(InitHandshake(s, r, epI, imm1))
+     || event(Compromise(s)) || event(Compromise(r)).
 
 (* ========================================================================= *)
 (*  NOISE_IK_25519_CHACHAPOLY_BLAKE2S ROLES (3 Parameterized Roles)          *)
@@ -348,7 +337,6 @@ let ResponderB(edB : sign_pub, skB : scalar) =
                 aead_dec(ack2_ct, ack_i2r, (TAG_UNICAST_AAD, imm_ack2, idB, DIR_I2R)) in
             event AcceptAck(idB, idI, acked_ep2, acked_sq2, st2);
             event ReachableHsDmAck(idB, idI, acked_ep2, acked_sq2, st2);
-            out(sync_done, DONE_SIG);
             0
         )
     ).
@@ -444,7 +432,6 @@ process
       | (!ResponderB(edB, skB))
       | (!ResponderVictimD(edD, skD, edA, pkA))
       | (
-            in(sync_done, =DONE_SIG);
             phase 1;
             event Phase1Leak;
             event Compromise(idA);
