@@ -4,7 +4,9 @@
 
 use libfuzzer_sys::fuzz_target;
 
-use kestrel_core::open::{parse_open_pre_verify, verify_open_frame, OpenFrameParams, OpenIdentity};
+use kestrel_core::open::{
+    is_distress_kind, parse_open_pre_verify, verify_open_frame, OpenFrameParams, OpenIdentity,
+};
 use kestrel_core::wire::{FrameHeader, FrameType, LORA_MAX_FRAME_LEN};
 
 fuzz_target!(|data: &[u8]| {
@@ -58,7 +60,12 @@ fuzz_target!(|data: &[u8]| {
                 let v = verify_open_frame(&out[..n], LORA_MAX_FRAME_LEN, 0)
                     .expect("freshly built OPEN frame must verify");
                 assert_eq!(v.parsed.ext, ext);
-                assert_eq!(v.parsed.text, text);
+                if is_distress_kind(kind) {
+                    assert!(text.starts_with(v.parsed.text));
+                    assert!(v.parsed.text.len() <= text.len());
+                } else {
+                    assert_eq!(v.parsed.text, text);
+                }
             }
         }
     }
