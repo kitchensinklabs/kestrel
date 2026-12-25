@@ -75,10 +75,8 @@ const EP2 : epoch.
 const SEQ1 : seq_num.
 const SEQ2 : seq_num.
 
-const HOP_3 : bitstring.
-const FLAG_0 : bitstring.
-const FLAG_1 : bitstring.
-const QOS_NORM : bitstring.
+const HDR_FLAGS_HS : bitstring.
+const HDR_FLAGS_DM : bitstring.
 const STATUS_OK : bitstring.
 
 const DH_GEN_0 : bitstring.
@@ -86,17 +84,18 @@ const DH_GEN_1 : bitstring.
 const DH_GEN_2 : bitstring.
 
 (* --- Noise_IK_25519_ChaChaPoly_BLAKE2s Schedule (`core/noise.rs:248-600`) --- *)
-(* Flat domain-separated ROM KDFs matching the exact transcript & DH inputs of Noise_IK
- * (same pattern as `kestrel_companion_xx.pv`) for fast Horn-clause termination under `!P`. *)
-fun kdf_m1_s(bitstring, dh_shared) : key.
-fun kdf_m1_p(bitstring, dh_shared, dh_shared) : key.
-fun kdf_m2_p(bitstring, dh_shared, dh_shared, dh_shared, dh_shared) : key.
+(* Exact Kestrel split() schedule: `ck_hs` mixes DH outputs (`es, ss, ee, se`),
+ * and `split()` expands `(ck_hs, h_final)` into `root_key`, `ck_i2r/r2i`, `ack_i2r/r2i`
+ * (`core/noise.rs:574-580`). *)
+fun kdf_m1(dh_shared, dh_shared) : key.
+fun kdf_m2(dh_shared, dh_shared, dh_shared, dh_shared) : key.
+fun kdf_ck_hs(dh_shared, dh_shared, dh_shared, dh_shared) : key.
 
-fun split_rk(bitstring, dh_shared, dh_shared, dh_shared, dh_shared) : key.
-fun split_ck_i2r(bitstring, dh_shared, dh_shared, dh_shared, dh_shared) : key.
-fun split_ck_r2i(bitstring, dh_shared, dh_shared, dh_shared, dh_shared) : key.
-fun split_ack_i2r(bitstring, dh_shared, dh_shared, dh_shared, dh_shared) : key.
-fun split_ack_r2i(bitstring, dh_shared, dh_shared, dh_shared, dh_shared) : key.
+fun split_rk(key, bitstring) : key.
+fun split_ck_i2r(key, bitstring) : key.
+fun split_ck_r2i(key, bitstring) : key.
+fun split_ack_i2r(key, bitstring) : key.
+fun split_ack_r2i(key, bitstring) : key.
 
 (* --- One-Sided DH Ratchet & `kestrel-v1-dhcross` (`core/noise.rs:1048-1423`) --- *)
 fun kdf_dhrk(key, dh_shared) : key.
@@ -205,8 +204,7 @@ let NormalRatchetScenario(idA : node_id, idB : node_id) =
         let ck_a1 = kdf_dhck(rk0, dh1) in
         let mk_a1 = kdf_step_mk(ck_a1) in
         new m_step1 : bitstring;
-        let imm1 = (TAG_DM_DATA, HOP_3, FLAG_1, FLAG_0, FLAG_0, QOS_NORM,
-                    idA, tagB, EP1, SEQ1) in
+        let imm1 = make_imm(TAG_DM_DATA, HDR_FLAGS_DM, idA, tagB, EP1, SEQ1) in
         let aad1 = (TAG_UNICAST_AAD, imm1, idB, DIR_I2R, DH_GEN_1, pubA1) in
         let ct1 = aead_enc(m_step1, mk_a1, aad1) in
         out(c, (imm1, pubA1, ct1));
@@ -220,16 +218,14 @@ let NormalRatchetScenario(idA : node_id, idB : node_id) =
                 let ck_b1 = kdf_dhck(rk1, dh2) in
                 let mk_b1 = kdf_step_mk(ck_b1) in
                 in(c, (imm2 : bitstring, ct2 : bitstring));
-                let (=TAG_DM_DATA, h2 : bitstring, wa2 : bitstring, ob2 : bitstring,
-                     ib2 : bitstring, q2 : bitstring, =idB, =tagA, ep2 : epoch, sq2 : seq_num) = imm2 in
+                let make_imm(=TAG_DM_DATA, f2 : bitstring, =idB, =tagA, ep2 : epoch, sq2 : seq_num) = imm2 in
                 let aad2 = (TAG_UNICAST_AAD, imm2, idA, DIR_R2I, DH_GEN_1, pubB1) in
                 let m2 = aead_dec(ct2, mk_b1, aad2) in
                 event RecvHealedNormal(idA, idB, m2);
                 event ReachableNormalHeal(idA, idB);
                 (* Post-heal ACK_RECEIPT still uses unratcheted ack_r2i (MS-F1) *)
                 in(c, (imm_ack : bitstring, ack_ct : bitstring));
-                let (=TAG_ACK_RECEIPT, ha : bitstring, waa : bitstring, oba : bitstring,
-                     iba : bitstring, qa : bitstring, =idB, =tagA, aep : epoch, asq : seq_num) = imm_ack in
+                let make_imm(=TAG_ACK_RECEIPT, fa : bitstring, =idB, =tagA, aep : epoch, asq : seq_num) = imm_ack in
                 let (acked_ep : epoch, acked_sq : seq_num, =STATUS_OK) =
                     aead_dec(ack_ct, ack_r2i, (TAG_UNICAST_AAD, imm_ack, idA, DIR_R2I)) in
                 event AcceptPostHealAck(idA, idB, acked_ep, acked_sq);
@@ -247,8 +243,7 @@ let NormalRatchetScenario(idA : node_id, idB : node_id) =
         let rk2 = kdf_dhrk(rk1, dh2) in
         let ck_b1 = kdf_dhck(rk1, dh2) in
         let mk_b1 = kdf_step_mk(ck_b1) in
-        let imm2 = (TAG_DM_DATA, HOP_3, FLAG_1, FLAG_0, FLAG_0, QOS_NORM,
-                    idB, tagA, EP1, SEQ2) in
+        let imm2 = make_imm(TAG_DM_DATA, HDR_FLAGS_DM, idB, tagA, EP1, SEQ2) in
         let aad2 = (TAG_UNICAST_AAD, imm2, idA, DIR_R2I, DH_GEN_1, pubB1) in
         let ct2 = aead_enc(secret_healed_normal, mk_b1, aad2) in
         event SendHealedNormal(idB, idA, secret_healed_normal);
@@ -301,8 +296,7 @@ let CrossingRatchetScenario(idA : node_id, idB : node_id) =
                 let rk_healed = kdf_dhrk(rk_cross, dh_heal) in
                 let ck_healed = kdf_dhck(rk_cross, dh_heal) in
                 let mk_healed = kdf_step_mk(ck_healed) in
-                let imm_x = (TAG_DM_DATA, HOP_3, FLAG_1, FLAG_0, FLAG_0, QOS_NORM,
-                             idA, tagB, EP2, SEQ1) in
+                let imm_x = make_imm(TAG_DM_DATA, HDR_FLAGS_DM, idA, tagB, EP2, SEQ1) in
                 let aad_x = (TAG_UNICAST_AAD, imm_x, idB, DIR_I2R, DH_GEN_2, pubAc2) in
                 let ct_x = aead_enc(secret_healed_cross, mk_healed, aad_x) in
                 event SendHealedCross(idA, idB, secret_healed_cross);
@@ -333,8 +327,7 @@ let CrossingRatchetScenario(idA : node_id, idB : node_id) =
                 let ck_healed = kdf_dhck(rk_cross, dh_heal) in
                 let mk_healed = kdf_step_mk(ck_healed) in
                 in(c, (imm_x : bitstring, ct_x : bitstring));
-                let (=TAG_DM_DATA, hx : bitstring, wax : bitstring, obx : bitstring,
-                     ibx : bitstring, qx : bitstring, =idA, =tagB, epx : epoch, sqx : seq_num) = imm_x in
+                let make_imm(=TAG_DM_DATA, fx : bitstring, =idA, =tagB, epx : epoch, sqx : seq_num) = imm_x in
                 let aad_x = (TAG_UNICAST_AAD, imm_x, idB, DIR_I2R, DH_GEN_2, pubAc2) in
                 let m_x = aead_dec(ct_x, mk_healed, aad_x) in
                 event RecvHealedCross(idB, idA, m_x);
@@ -361,8 +354,7 @@ let ActiveMitmScenario(idA : node_id, idB : node_id) =
     let dh_act2 = dh(dhB_act1, peer_pub_injected) in
     let ck_act = kdf_dhck(rk_act1, dh_act2) in
     let mk_act = kdf_step_mk(ck_act) in
-    let imm_act = (TAG_DM_DATA, HOP_3, FLAG_1, FLAG_0, FLAG_0, QOS_NORM,
-                   idB, dst_tag_of(idA), EP1, SEQ2) in
+    let imm_act = make_imm(TAG_DM_DATA, HDR_FLAGS_DM, idB, dst_tag_of(idA), EP1, SEQ2) in
     let aad_act = (TAG_UNICAST_AAD, imm_act, idA, DIR_R2I, DH_GEN_1, pubB_act1) in
     out(c, (imm_act, pubB_act1, aead_enc(secret_active_mitm, mk_act, aad_act)));
     0.
