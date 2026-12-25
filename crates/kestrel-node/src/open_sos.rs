@@ -86,14 +86,17 @@ pub const DISTRESS_CANCEL_ORIGIN_REFILL_MS: u64 = 300_000;
 pub const MAX_QUEUED_DISTRESS_CANCELS: usize = 2;
 /// Maximum consecutive `DISTRESS_CANCEL` pops before yielding a turn to waiting `DISTRESS` frames.
 pub const MAX_CONSECUTIVE_CANCEL_POPS: u8 = 2;
-/// Maximum consecutive Tier 1 (`DistressNewIncident`) pops before yielding a turn to waiting
-/// tracked-incident `DISTRESS` Tiers 2..=4 (`ChangedFixOrFirstKey`, `ChallengeEcho`, `KeepAlive`).
-pub const MAX_CONSECUTIVE_TIER1_POPS: u8 = 2;
-/// Maximum Tier 1 (`DistressNewIncident`) slots allowed to evict tracked-incident `DISTRESS`
-/// Tiers 2..=4 (`6` of `8`), reserving up to 2 slots so a fresh-key Tier-1 flood cannot evict
-/// waiting tracked victims' changed fixes, challenge echoes, or keep-alives before pop-time
-/// fairness runs. When no Tier 2..=4 frames are waiting, all 8 slots remain available to Tier 1.
-pub const MAX_QUEUED_TIER1_NEW_INCIDENTS: usize = 6;
+/// Maximum consecutive Tier 0 (`DISTRESS_CANCEL`) + Tier 1 (`DistressNewIncident`) pops combined
+/// before yielding a turn directly to waiting tracked-incident `DISTRESS` Tiers 2..=4
+/// (`ChangedFixOrFirstKey`, `ChallengeEcho`, `KeepAlive`). Counting Tier 0 and Tier 1 together
+/// eliminates any alternating Tier 0 / Tier 1 starvation cycle against tracked victims.
+pub const MAX_CONSECUTIVE_TIER01_POPS: u8 = 2;
+/// Maximum Tier 1 (`DistressNewIncident`) slots protected against tracked-incident `DISTRESS`
+/// Tiers 2..=4 (`4` of `8`), so even `2` Tier 0 cancels + `4` Tier 1 new-incident frames still
+/// leave `2` reclaimable slots for tracked victims' changed fixes, challenge echoes, or
+/// keep-alives. When no Tier 2..=4 frames are waiting, all 8 slots remain available to Tier 1,
+/// and incoming Tier 2..=4 frames reclaim excess Tier 1 slots (`> 4`) via `ReclaimExcessTier1`.
+pub const MAX_QUEUED_TIER1_NEW_INCIDENTS: usize = 4;
 
 /// Unchanged keep-alive thinning floor per incident (`270 s` = 5 min minus 10% jitter margin).
 pub const DISTRESS_KEEPALIVE_THIN_MS: u64 = 270_000;
@@ -846,7 +849,7 @@ pub struct OpenSosEngine {
     // Pop-time fairness counters preventing Tier 0 cancels or fresh-key Tier 1 floods from
     // starving queued DISTRESS / tracked-incident frames.
     consecutive_cancel_pops: u8,
-    consecutive_tier1_pops: u8,
+    consecutive_tier01_pops: u8,
     // Telemetry / audit counters
     verify_calls: u32,
     corrupt_epoch_bumps: u32,
@@ -898,7 +901,7 @@ impl OpenSosEngine {
             incidents: [IncidentTrack::empty(); OPEN_INCIDENT_TRACK_CAP],
             relay_queue: [QueuedOpenRelay::empty(); OPEN_RELAY_QUEUE_CAP],
             consecutive_cancel_pops: 0,
-            consecutive_tier1_pops: 0,
+            consecutive_tier01_pops: 0,
             verify_calls: 0,
             corrupt_epoch_bumps: 0,
         }
@@ -908,10 +911,10 @@ impl OpenSosEngine {
     /// - Loads `open_sos.bin` if present.
     /// - Increments `open_epoch` and persists BEFORE any Open TX is permitted.
     /// - On `StorageError::Corrupt` (either storage read failure or decode failure), draws 32 bits
-    ///   of hardware TRNG from `rng` (failing closed with `StorageError::IoError` if RNG fails)
+    ///   of hardware TRNG from `rng` (failing closed with `StorageError::Io` if RNG fails)
     ///   into the disjoint high-bit generation space `0x8000_0000 | (rng & 0x7FFF_FFFF)` and sets
-    ///   `mint_cursor_gen = corrupt_gen.wrapping_add(1)` ("next to try") so receivers never drop
-    ///   post-corruption SOS frames as `ReplayDuplicate`.
+    ///   `mint_cursor_gen = OPEN_CORRUPT_GEN_BASE | (corrupt_gen.wrapping_add(1) & 0x7FFF_FFFF)`
+    ///   ("next to try") so receivers never drop post-corruption SOS frames as `ReplayDuplicate`.
     /// - **Wiring contract (M-3b):** On dual-slot flash backends (such as `KencFlashStore`), the
     ///   caller MUST call `commit_dual_slot()` immediately after `boot_from_storage` returns `Ok`
     ///   (mirroring `node_epoch.bin` commit in firmware boot) so a power loss cannot roll back to
@@ -942,7 +945,8 @@ impl OpenSosEngine {
                     // epoch 1 on any previously used key — jump into TRNG disjoint space!
                     let corrupt_gen = draw_corrupt_recovery_gen(rng)?;
                     engine.persisted.open_id_gen = corrupt_gen;
-                    engine.persisted.mint_cursor_gen = corrupt_gen.wrapping_add(1);
+                    engine.persisted.mint_cursor_gen =
+                        OPEN_CORRUPT_GEN_BASE | (corrupt_gen.wrapping_add(1) & 0x7FFF_FFFF);
                     engine.persisted.open_epoch = 1;
                     engine.corrupt_epoch_bumps = 1;
                 }
@@ -954,7 +958,8 @@ impl OpenSosEngine {
             Err(StorageError::Corrupt) => {
                 let corrupt_gen = draw_corrupt_recovery_gen(rng)?;
                 engine.persisted.open_id_gen = corrupt_gen;
-                engine.persisted.mint_cursor_gen = corrupt_gen.wrapping_add(1);
+                engine.persisted.mint_cursor_gen =
+                    OPEN_CORRUPT_GEN_BASE | (corrupt_gen.wrapping_add(1) & 0x7FFF_FFFF);
                 engine.persisted.open_epoch = 1;
                 engine.corrupt_epoch_bumps = 1;
             }
@@ -1062,17 +1067,22 @@ impl OpenSosEngine {
     }
 
     /// Promote a newly minted background PoW generation (strictly forbidden mid-incident and
-    /// refuses re-promoting the already-live generation so `(open_epoch, open_seq)` cannot reset).
+    /// requires monotonic advancement `winning_gen > open_id_gen` so `(open_epoch, open_seq)`
+    /// can never reset on a live or previously used generation).
     pub fn promote_minted_generation<S: SecureStorage>(
         &mut self,
         winning_gen: u32,
         storage: &mut S,
     ) -> Result<bool, StorageError> {
-        if !self.can_rotate_identity() || winning_gen == self.persisted.open_id_gen {
+        if !self.can_rotate_identity() || winning_gen <= self.persisted.open_id_gen {
             return Ok(false);
         }
         self.persisted.open_id_gen = winning_gen;
-        self.persisted.mint_cursor_gen = winning_gen.wrapping_add(1);
+        self.persisted.mint_cursor_gen = if winning_gen & OPEN_CORRUPT_GEN_BASE != 0 {
+            OPEN_CORRUPT_GEN_BASE | (winning_gen.wrapping_add(1) & 0x7FFF_FFFF)
+        } else {
+            winning_gen.wrapping_add(1)
+        };
         self.persisted.open_epoch = 1;
         self.open_seq = 0;
         self.persist(storage)?;
@@ -1531,21 +1541,24 @@ impl OpenSosEngine {
             .relay_queue
             .iter()
             .any(|s| s.used && is_tracked_distress_2_4_tier(s.tier));
-        let yield_cancel =
-            self.consecutive_cancel_pops >= MAX_CONSECUTIVE_CANCEL_POPS && has_distress;
-        let yield_tier1 = !yield_cancel
-            && self.consecutive_tier1_pops >= MAX_CONSECUTIVE_TIER1_POPS
-            && has_tracked_distress_2_4;
+        let yield_tier01 =
+            self.consecutive_tier01_pops >= MAX_CONSECUTIVE_TIER01_POPS && has_tracked_distress_2_4;
+        let yield_cancel = !yield_tier01
+            && self.consecutive_cancel_pops >= MAX_CONSECUTIVE_CANCEL_POPS
+            && has_distress;
 
         let mut best_idx: Option<usize> = None;
         for (i, slot) in self.relay_queue.iter().enumerate() {
             if !slot.used {
                 continue;
             }
-            if yield_cancel && is_cancel_tier(slot.tier) {
+            if yield_tier01
+                && (is_cancel_tier(slot.tier)
+                    || matches!(slot.tier, OpenRelayTier::DistressNewIncident))
+            {
                 continue;
             }
-            if yield_tier1 && matches!(slot.tier, OpenRelayTier::DistressNewIncident) {
+            if yield_cancel && is_cancel_tier(slot.tier) {
                 continue;
             }
             let better = match best_idx.and_then(|b| self.relay_queue.get(b)) {
@@ -1562,13 +1575,13 @@ impl OpenSosEngine {
         slot.used = false;
         if is_cancel_tier(out.tier) {
             self.consecutive_cancel_pops = self.consecutive_cancel_pops.saturating_add(1);
-            self.consecutive_tier1_pops = 0;
+            self.consecutive_tier01_pops = self.consecutive_tier01_pops.saturating_add(1);
         } else if matches!(out.tier, OpenRelayTier::DistressNewIncident) {
-            self.consecutive_tier1_pops = self.consecutive_tier1_pops.saturating_add(1);
             self.consecutive_cancel_pops = 0;
+            self.consecutive_tier01_pops = self.consecutive_tier01_pops.saturating_add(1);
         } else {
             self.consecutive_cancel_pops = 0;
-            self.consecutive_tier1_pops = 0;
+            self.consecutive_tier01_pops = 0;
         }
         Some(out)
     }
@@ -2252,14 +2265,17 @@ impl OpenSosEngine {
             .iter()
             .filter(|s| s.used && is_cancel_tier(s.tier))
             .count();
+        let tier1_count = self
+            .relay_queue
+            .iter()
+            .filter(|s| s.used && matches!(s.tier, OpenRelayTier::DistressNewIncident))
+            .count();
         if is_active_distress_tier(tier) && cancel_count > MAX_QUEUED_DISTRESS_CANCELS {
             self.try_replace_worst_relay(candidate, RelayReplacePolicy::ReclaimExcessCancel)
+        } else if is_tracked_distress_2_4_tier(tier) && tier1_count > MAX_QUEUED_TIER1_NEW_INCIDENTS
+        {
+            self.try_replace_worst_relay(candidate, RelayReplacePolicy::ReclaimExcessTier1)
         } else if matches!(tier, OpenRelayTier::DistressNewIncident) {
-            let tier1_count = self
-                .relay_queue
-                .iter()
-                .filter(|s| s.used && matches!(s.tier, OpenRelayTier::DistressNewIncident))
-                .count();
             if tier1_count >= MAX_QUEUED_TIER1_NEW_INCIDENTS {
                 self.try_replace_worst_relay(
                     candidate,
@@ -2287,6 +2303,9 @@ impl OpenSosEngine {
                 RelayReplacePolicy::StrictPriority => true,
                 RelayReplacePolicy::CancelOrNonUrgent => !is_active_distress_tier(slot.tier),
                 RelayReplacePolicy::ReclaimExcessCancel => is_cancel_tier(slot.tier),
+                RelayReplacePolicy::ReclaimExcessTier1 => {
+                    matches!(slot.tier, OpenRelayTier::DistressNewIncident)
+                }
                 RelayReplacePolicy::ProtectTrackedDistress24 => {
                     !is_tracked_distress_2_4_tier(slot.tier)
                 }
@@ -2305,7 +2324,8 @@ impl OpenSosEngine {
         if let Some(w_idx) = worst_idx {
             if let Some(worst) = self.relay_queue.get_mut(w_idx) {
                 let allowed = match policy {
-                    RelayReplacePolicy::ReclaimExcessCancel => true,
+                    RelayReplacePolicy::ReclaimExcessCancel
+                    | RelayReplacePolicy::ReclaimExcessTier1 => true,
                     RelayReplacePolicy::StrictPriority
                     | RelayReplacePolicy::CancelOrNonUrgent
                     | RelayReplacePolicy::ProtectTrackedDistress24 => {
@@ -2327,6 +2347,7 @@ enum RelayReplacePolicy {
     StrictPriority,
     CancelOrNonUrgent,
     ReclaimExcessCancel,
+    ReclaimExcessTier1,
     ProtectTrackedDistress24,
 }
 
