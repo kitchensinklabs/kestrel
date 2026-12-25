@@ -1,15 +1,16 @@
 # Kestrel v1 Formal Verification Models
 
-This directory contains four ProVerif 2.05 applied pi-calculus models of Kestrel v1's core cryptographic protocols (`RFC-0003`, `RFC-0005`):
+This directory contains five ProVerif 2.05 applied pi-calculus models of Kestrel v1's core cryptographic protocols (`RFC-0003`, `RFC-0005`):
 
 - [kestrel_v1.pv](kestrel_v1.pv) — single-session `Noise_IK` DM secrecy/forward secrecy (`phase 1` static X25519 key leak), `A → B` DM authentication correspondence, and `B → A` `ACK_RECEIPT` authentication correspondence.
 - [kestrel_pcs.pv](kestrel_pcs.pv) — passive root-key leak (`rk0`) followed by a fresh two-scalar ephemeral DH step proving confidentiality of the post-step ciphertext (zero attacker inputs; see scope boundaries below).
 - [kestrel_group_a3.pv](kestrel_group_a3.pv) — replicated Mode A group sender authenticity under Adversary A3 (compromised fellow group member holding Alice's static symmetric chain key `grp_ckA`).
 - [kestrel_companion_xx.pv](kestrel_companion_xx.pv) — `RFC-0005 §2.2` `Noise_XX` v2 commit-reveal companion handshake (pinned/bonded path): command forward secrecy (`phase 1` static key leak), commit-before-reveal causal ordering, mutual reveal correspondence, and command authenticity.
+- [kestrel_group_dist.pv](kestrel_group_dist.pv) — Mode A group distribution, per-sender chain + bounded one-way `epoch_root` reboot ratchet (`E1 → E2 → E3`, `KC-59`), all four production SKD delivery paths (`live DM`, `KC-98`, `KA-02`, `KC-103`), `KC-100` explicit re-add, and local-only revocation (`R04` falsification) under an idealized DM channel assumption (`PV-07`/`PV-08`).
 
 ## Verified Properties (Exact Scope, `KA-43`)
 
-All 10 safety/correspondence queries verified by CI (`10/10 is true.`), plus 5 non-vacuity reachability sanity queries (`5/5 is false.` — proving honest execution completes in every model so safety proofs cannot pass vacuously), enforced per model with `set -euo pipefail`:
+All 19 safety/correspondence queries verified by CI (`19/19 is true.`), plus 2 documented `R04` falsification queries (`2/2 is false.`) and 11 non-vacuity reachability sanity queries (`11/11 is false.` — proving honest execution completes in every model so safety proofs cannot pass vacuously), enforced per model with `set -euo pipefail`:
 
 1. **DM Secrecy & Forward Secrecy (`kestrel_v1.pv`: `query attacker(secret_dm_msg)`):** Active Dolev-Yao adversary cannot recover `secret_dm_msg` even when both nodes' long-term static X25519 private keys (`skA`, `skB`) are leaked in `phase 1`.
 2. **`A → B` DM Authentication Correspondence (`kestrel_v1.pv`: `event(RecvDM) ==> event(SendDM) || event(Compromise)`):** Non-injective correspondence under identity-bound Noise prologues in a single-session (unreplicated) run (`B → A` authentication rests on Q3 below).
@@ -21,23 +22,39 @@ All 10 safety/correspondence queries verified by CI (`10/10 is true.`), plus 5 n
 8. **Companion v2 Responder Commit-Before-Reveal (`kestrel_companion_xx.pv`: `RadioReveal ==> RadioCommit || Compromise`):** Radio only reveals `nonce_r` and derives SAS after committing `commit_r` in `msg2`.
 9. **Companion v2 Initiator Nonce-Before-Reveal (`kestrel_companion_xx.pv`: `RadioReveal ==> ClientCommitNonce || Compromise`):** Radio only reveals `nonce_r` and derives SAS after receiving the client's `nonce_c` committed against that exact `commit_r` in `msg3`.
 10. **Companion v2 Command Authenticity (`kestrel_companion_xx.pv`: `RadioAcceptCmd ==> ClientSendCmd || Compromise`):** Radio only accepts an encrypted companion command genuinely sent by the paired client prior to compromise.
+11. **Mode A Authenticity under `A-A3-REVOKED` + 20 B Immutable Header Binding (`kestrel_group_dist.pv`: `GD-Q1`):** Even when compromised member `E` holds `A`'s Epoch `E1` chain key, `R_A(E2)`, and `skE`, no honest receiver accepts `(imm_hdr_20, gid, m)` attributed to `A` unless `A` signed and sent that exact tuple (`check_group_allowed_port` rejects `PORT_SKD`, `PORT_ADMIN`, `PORT_GW_CTRL`).
+12. **Outsider Group & SKD Confidentiality (`kestrel_group_dist.pv`: `GD-Q2a/b`):** In a dedicated non-member group (`gid_out`, `NEW-2`) where `E` is never allowlisted, neither `SenderKeyDist` chain keys nor Mode A payloads leak.
+13. **Forward Secrecy of Persisted Record `(ck(E2, P1), R_E3)` & `R_E2` Alone (`kestrel_group_dist.pv`: `GD-Q3a-ep`, `GD-Q3a-pos`, `GD-Q3b`):** Leaking persisted `groups.bin` / mid-chain SKD state `(ck(E2, P1), R_E3)` does not recover `(E2, P0)` or Epoch `E1`, and leaking `R_E2` alone does not recover Epoch `E1` (`KC-59`).
+14. **Post-Revocation Confidentiality (`kestrel_group_dist.pv`: `GD-Q4`):** After `A` locally revokes `E` and rotates `(ck, epoch_root)` behind production `send_skd_for_group_opts` (`fw:14755–14761`), `E` cannot recover `A`'s post-rotation messages (including via forged `SenderKeyReq` or replayed SKD).
+15. **Local Revocation & Tombstone Enforcement (`kestrel_group_dist.pv`: `GD-Q5`):** After `LocalRevoke(A, E, g)`, `A` rejects both `SenderKeyDist` and `GROUP_DATA` from `E` unless `ExplicitReAdd(A, E, g)` (`KC-100`) clears the tombstone.
+16. **Rotated-Key Delivery Causal Ordering (`kestrel_group_dist.pv`: `GD-Q6`):** `B` receives `A`'s rotated group traffic only after one of the four production delivery paths (`HadLiveDmAtRevoke`, `Kc98Recovered`, `Ka02AutoDist`, `Kc103Reciprocated`).
+
+### Documented Falsification Queries (Expected `is false.` — Explicit Protocol Boundaries)
+
+17. **`kestrel_group_dist.pv` `GD-F1a` (`R04` Local-Only Revoke Asymmetry, expected `is false.`):** After `A` locally revokes `E` without notifying `C`, un-notified peer `C` still accepts `E`'s `GROUP_DATA`.
+18. **`kestrel_group_dist.pv` `GD-F1b` (`R04` Unrotated Peer `epoch_root`, expected `is false.`):** Un-notified peer `C` does not rotate its sender chain; `E` decrypts `C`'s post-reboot Epoch `E2` frame using `C`'s previously distributed `R_C(E2)`.
 
 ### Reachability Sanity Queries (Non-Vacuity Guard — Every Model)
 
-11. **`kestrel_v1.pv` S1 (`AcceptAck ==> Compromise`, expected `is false.`):** Proves an honest pre-compromise (`phase 0`) run completes handshake, DM #1, and `ACK_RECEIPT`.
-12. **`kestrel_pcs.pv` S1 (`event(PcsSealed)`, expected `is false.`):** Proves the PCS process reaches ciphertext sealing.
-13. **`kestrel_group_a3.pv` S1 (`event(RecvGroupMsg)`, expected `is false.`):** Proves an honest Mode A signed group message verifies and decrypts.
-14. **`kestrel_companion_xx.pv` S1 (`ClientVerifiedReveal ==> Compromise`, expected `is false.`):** ProVerif reconstructs a concrete pre-compromise (`phase 0`) honest run reaching `ClientVerifiedReveal`.
-15. **`kestrel_companion_xx.pv` S2 (`RadioAcceptCmd(..., secret_companion_cmd) ==> Compromise`, expected `is false.`):** ProVerif reconstructs a concrete pre-compromise (`phase 0`) honest run delivering `secret_companion_cmd` through `XX1V2 -> XX2V2 -> XX3V2 -> SASV2 -> cmd` to `RadioAcceptCmd`.
+19. **`kestrel_v1.pv` S1 (`AcceptAck ==> Compromise`, expected `is false.`):** Proves an honest pre-compromise (`phase 0`) run completes handshake, DM #1, and `ACK_RECEIPT`.
+20. **`kestrel_pcs.pv` S1 (`event(PcsSealed)`, expected `is false.`):** Proves the PCS process reaches ciphertext sealing.
+21. **`kestrel_group_a3.pv` S1 (`event(RecvGroupMsg)`, expected `is false.`):** Proves an honest Mode A signed group message verifies and decrypts.
+22. **`kestrel_companion_xx.pv` S1 (`ClientVerifiedReveal ==> Compromise`, expected `is false.`):** ProVerif reconstructs a concrete pre-compromise (`phase 0`) honest run reaching `ClientVerifiedReveal`.
+23. **`kestrel_companion_xx.pv` S2 (`RadioAcceptCmd(..., secret_companion_cmd) ==> Compromise`, expected `is false.`):** ProVerif reconstructs a concrete pre-compromise (`phase 0`) honest run delivering `secret_companion_cmd` through `XX1V2 -> XX2V2 -> XX3V2 -> SASV2 -> cmd` to `RadioAcceptCmd`.
+24. **`kestrel_group_dist.pv` `GD-S1`, `GD-S2`, `GD-S3a/b/c`, `GD-S4` (6 queries, expected `is false.`):** ProVerif reconstructs concrete honest witness traces for Epoch `E1` receive, `E1 → E2 → E3` `epoch_root` reboot jump without new SKD, and all four post-rotation delivery paths (`live DM`, `KC-98`, `KA-02`, `KC-103`).
 
-## Explicit Scope Boundaries (Not Modeled in These 4 Baseline `.pv` Files)
+## Explicit Scope Boundaries (Not Modeled in These 5 `.pv` Files)
 
-The following protocol and implementation mechanisms are outside these four baseline models (with expanded ProVerif models for Mode A group distribution/`epoch_root` and replicated multi-identity `Noise_IK` + active crossing DH ratchet scoped in Milestones 1–2, while arithmetic/numeric mechanisms remain in Rust/Python/fuzz suites):
-- Multi-session replication (`!P`) in `kestrel_v1.pv` and `kestrel_companion_xx.pv` (only `kestrel_group_a3.pv` currently uses `!P`), dishonest keystore peers, injective correspondence (`inj-event`), and per-peer `AuthReplayTable` / `(epoch, seq)` watermarks.
+The following protocol and implementation mechanisms are outside these five models (with replicated multi-identity `Noise_IK` + active crossing DH ratchet scoped in Milestone 2, while arithmetic/numeric mechanisms remain in Rust/Python/fuzz suites):
+- Multi-session replication (`!P`) in `kestrel_v1.pv` and `kestrel_companion_xx.pv` (only `kestrel_group_a3.pv` and `kestrel_group_dist.pv` currently use `!P`), dishonest keystore peers, injective correspondence (`inj-event`), and per-peer `AuthReplayTable` / `(epoch, seq)` watermarks.
 - One-sided DH ratchet stepping, active-attacker PCS healing, full active-state leak (including `prev_root_key` and non-ratcheting `ack_key`), and `kestrel-v1-dhcross` crossing reconciliation (`core/noise.rs`).
-- Per-message Mode A chain stepping, one-way `epoch_root` reboot ratcheting, DM-only `SenderKeyDist`, `SenderKeyReq`/`KC-98` recovery, and local-only group revocation (`core/group.rs`).
+- Joint composition of full `Noise_IK` DM establishment inside `kestrel_group_dist.pv` (`kestrel_group_dist.pv` assumes idealized DM channels for SKD/SKReq, `PV-08`, and beacon/keystore binding, `PV-07`).
 - Unbonded first-time companion `Noise_XX` v2 enrollment and the quantitative `10^-6` per-attempt SAS-grinding probability bound (verified empirically by `crates/kestrel-core/tests/sas_grind_regression.rs`, `N = 20,000`).
 - Frame-header hash binding for `DM_HANDSHAKE` (`*_bound`, `RFC-0003 §3.1`, `KA-11`), `KSLA` v2 BLE link authentication, KENC storage, and admin challenge-response.
+
+## CI Provenance Note
+
+`.github/workflows/ci.yml` verifies `proverif2.05.tar.gz` against SHA-256 `4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4` (pinned from the official OCaml opam / Inria ProVerif 2.05 release tarball; TOFU against the upstream release archive, verified in CI via `sha256sum -c`).
 
 ## Running Locally
 
@@ -46,4 +63,5 @@ proverif formal/kestrel_v1.pv
 proverif formal/kestrel_pcs.pv
 proverif formal/kestrel_group_a3.pv
 proverif formal/kestrel_companion_xx.pv
+proverif formal/kestrel_group_dist.pv
 ```

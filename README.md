@@ -3,7 +3,7 @@
 # Kestrel Mesh Protocol & Firmware Stack
 
 > **Repository:** `https://github.com/kitchensinklabs/kestrel`  
-> **Release Status:** Active `main` (post-`v0.1.0-rc1`) — 11 Supported Hardware Targets (9 SX1262 LoRa Boards + 2 BLE 5.0 USB Dongles; ESP32-P4, ESP32-S3, nRF52840), ProVerif 2.05 Formally Verified (4 Models: 10 Safety Queries + 5 Reachability Guards in CI; see [formal/README.md](formal/README.md))  
+> **Release Status:** Active `main` (post-`v0.1.0-rc1`) — 11 Supported Hardware Targets (9 SX1262 LoRa Boards + 2 BLE 5.0 USB Dongles; ESP32-P4, ESP32-S3, nRF52840), ProVerif 2.05 Formally Verified (5 Models: 19 Safety Queries + 2 Documented R04 Falsifications + 11 Reachability Guards in CI; see [formal/README.md](formal/README.md))  
 > **License:** Dual-licensed under **Apache-2.0 OR MIT**  
 > **Primary Targets:** ESP32-P4 (RISC-V), ESP32-S3 (Xtensa), ARM Cortex-M (`nRF52840`, `nRF54L`, `STM32WL`, `RP2350`), and Linux/POSIX
 
@@ -22,7 +22,7 @@ No single mesh protocol is optimal for every use case. Below is an honest engine
 | **Primary Niche** | Security-hardened bare-metal LoRa handhelds & local BLE piconets | Broad consumer/community off-grid LoRa mesh & telemetry | Structured multi-hop LoRa repeater & room-server networks | General-purpose, transport-agnostic cryptographic internetwork |
 | **DM Cryptography** | `Noise_IK` + symmetric/DH ratchet (**forward-secret + PCS**, 6-digit SAS) | Static X25519/Curve25519 PKC (no per-message forward secrecy) | Static X25519 ECDH shared secret (no per-message forward secrecy) | Ephemeral X25519 Links (forward-secret) + Ed25519 identity |
 | **Group Spoofing Defense** | **Mode A Ed25519-signed Sender Keys** (blocks intra-group spoofing) | Shared AES-CTR channel PSK (any channel holder can spoof any sender) | Shared channel key (no per-sender Ed25519 group signature) | Primarily point-to-point Links / LXMF & propagation nodes |
-| **Formal Crypto Verification** | **ProVerif 2.05 (4 models, 10 safety + 5 reachability queries in CI)** | None | None | Independent security audits (no formal ProVerif model in CI) |
+| **Formal Crypto Verification** | **ProVerif 2.05 (5 models, 19 safety + 2 R04 falsification + 11 reachability queries in CI)** | None | None | Independent security audits (no formal ProVerif model in CI) |
 | **Bare-Metal MCU Footprint** | `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap core (~220 KB nRF52840 – ~1.2 MB ESP32 w/ BLE+UI) | C++ firmware across 50+ MCUs | C++ firmware across ESP32/nRF52/RP2040 | Reference stack is Python/Linux (MCUs typically act as RNode TNCs or run minimal ports) |
 | **LoRa Payload Overhead** | **Higher on Mode A groups** (26 B header + 16 B tag + 64 B Ed25519 sig) | Low (compact header, no per-packet Ed25519 group sig) | Very low (compact header + path bytes, no group Ed25519 sig) | Medium (designed for 500 B MTU; efficient over RNode/multi-transport) |
 | **Transport Scope** | LoRa + Encrypted BLE Piconet (`RFC-0006`) + Serial/IP opaque bridge | LoRa + BLE/Wi-Fi companion + MQTT | LoRa + BLE/USB/Wi-Fi companion | **Broadest:** LoRa/RNode, Wi-Fi, TCP/UDP, I2P, packet radio, serial, multi-hop auto-routing |
@@ -379,7 +379,8 @@ kestrel/
 │   ├── kestrel_v1.pv                  # ProVerif 2.05 model: single-session Noise_IK FS, DM/ACK auth
 │   ├── kestrel_pcs.pv                 # ProVerif 2.05 model: passive rk0-leak post-DH secrecy
 │   ├── kestrel_group_a3.pv            # ProVerif 2.05 model: replicated Mode A A3 unforgeability
-│   └── kestrel_companion_xx.pv        # ProVerif 2.05 model: Noise_XX v2 commit-reveal companion
+│   ├── kestrel_companion_xx.pv        # ProVerif 2.05 model: Noise_XX v2 commit-reveal companion
+│   └── kestrel_group_dist.pv          # ProVerif 2.05 model: Mode A group SKD, epoch_root & revoke
 ├── docs/
 │   ├── HARDWARE_VALIDATION.md         # Complete multi-board RF & display bring-up record
 │   └── images/                        # Kestrel Console & lossless on-device fb_snap screenshots

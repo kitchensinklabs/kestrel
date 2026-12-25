@@ -259,3 +259,4 @@ jobs:
           check_model formal/kestrel_pcs.pv          1 1 "^RESULT not event\(PcsSealed\(.*\)\) is false\.$"
           check_model formal/kestrel_group_a3.pv     1 1 "^RESULT not event\(RecvGroupMsg\(.*\)\) is false\.$"
           check_model formal/kestrel_companion_xx.pv 5 2 "^RESULT event\((ClientVerifiedReveal|RadioAcceptCmd)\(.*\)\) ==> event\(Compromise\) is false\.$"
+          check_model formal/kestrel_group_dist.pv   9 8 "^RESULT (event\(RecvFromPeerUnnotified\(.*\)\) ==> event\(LocalRevoke\(.*\)\)|not attacker\(secret_c_e2_unrotated\[\]\)|not event\(Reachable(E1Recv|EpochJumpRecv|Kc98Recv|Ka02Recv|Kc103Recv|PostRevokeLiveRecv)\(.*\)\)) is false\.$"
