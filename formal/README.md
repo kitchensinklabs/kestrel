@@ -10,7 +10,7 @@ This directory contains five ProVerif 2.05 applied pi-calculus models of Kestrel
 
 ## Verified Properties (Exact Scope, `KA-43`)
 
-All 19 safety/correspondence queries verified by CI (`19/19 is true.`), plus 2 documented `R04` falsification queries (`2/2 is false.`) and 11 non-vacuity reachability sanity queries (`11/11 is false.` — proving honest execution completes in every model so safety proofs cannot pass vacuously), enforced per model with `set -euo pipefail`:
+All 19 safety/correspondence queries verified by CI (`19/19 is true.`), plus 2 documented `R04` falsification queries (`2/2 is false.`) and 12 non-vacuity reachability sanity queries (`12/12 is false.` — proving honest execution completes in every model so safety proofs cannot pass vacuously), enforced per model with `set -euo pipefail`:
 
 1. **DM Secrecy & Forward Secrecy (`kestrel_v1.pv`: `query attacker(secret_dm_msg)`):** Active Dolev-Yao adversary cannot recover `secret_dm_msg` even when both nodes' long-term static X25519 private keys (`skA`, `skB`) are leaked in `phase 1`.
 2. **`A → B` DM Authentication Correspondence (`kestrel_v1.pv`: `event(RecvDM) ==> event(SendDM) || event(Compromise)`):** Non-injective correspondence under identity-bound Noise prologues in a single-session (unreplicated) run (`B → A` authentication rests on Q3 below).
@@ -41,7 +41,7 @@ All 19 safety/correspondence queries verified by CI (`19/19 is true.`), plus 2 d
 21. **`kestrel_group_a3.pv` S1 (`event(RecvGroupMsg)`, expected `is false.`):** Proves an honest Mode A signed group message verifies and decrypts.
 22. **`kestrel_companion_xx.pv` S1 (`ClientVerifiedReveal ==> Compromise`, expected `is false.`):** ProVerif reconstructs a concrete pre-compromise (`phase 0`) honest run reaching `ClientVerifiedReveal`.
 23. **`kestrel_companion_xx.pv` S2 (`RadioAcceptCmd(..., secret_companion_cmd) ==> Compromise`, expected `is false.`):** ProVerif reconstructs a concrete pre-compromise (`phase 0`) honest run delivering `secret_companion_cmd` through `XX1V2 -> XX2V2 -> XX3V2 -> SASV2 -> cmd` to `RadioAcceptCmd`.
-24. **`kestrel_group_dist.pv` `GD-S1`, `GD-S2`, `GD-S3a/b/c`, `GD-S4` (6 queries, expected `is false.`):** ProVerif reconstructs concrete honest witness traces for Epoch `E1` receive, `E1 → E2 → E3` `epoch_root` reboot jump without new SKD, and all four post-rotation delivery paths (`live DM`, `KC-98`, `KA-02`, `KC-103`).
+24. **`kestrel_group_dist.pv` `GD-S1`, `GD-S2`, `GD-S3a/b/c`, `GD-S4`, `GD-S5` (7 queries, expected `is false.`):** ProVerif reconstructs concrete honest witness traces for Epoch `E1` receive, `E1 → E2 → E3` `epoch_root` reboot jump without new SKD, all four post-rotation delivery paths (`live DM`, `KC-98`, `KA-02`, `KC-103`), and `KC-100` `ExplicitReAdd` clearing a tombstone (`AcceptAfterLocalRevoke` non-vacuity guard for `GD-Q5`).
 
 ## Explicit Scope Boundaries (Not Modeled in These 5 `.pv` Files)
 

@@ -13,7 +13,7 @@
  *     paired nodes (private channels between honest peers `A`, `B`, `C`; attacker-accessible
  *     DM channels for compromised member `E`), rather than composing the full `Noise_IK`
  *     handshake inside this file. DM session security is separately verified by
- *     `formal/kestrel_mesh_hs.pv` and `formal/kestrel_mesh_ratchet.pv`.
+ *     `formal/kestrel_mesh_hs.pv` and `formal/kestrel_mesh_ratchet.pv` (planned in Milestone 2).
  *  3. Production Outbound Allowlist Gate (PV-13): `GD-Q4` models production builds where
  *     `send_skd_for_group_opts` (`firmware/kestrel-bench-app/src/lib.rs:14755-14761`) checks
  *     `is_member_allowed(peer_id)` before sending any `SenderKeyDist` DM (excluding
@@ -203,15 +203,16 @@ query b : node_id, a : node_id, m : bitstring;
 (*  EXPLICIT FALSIFICATION QUERIES (2 expected `is false.` — R04 Boundary)   *)
 (* ========================================================================= *)
 
-(* GD-F1a (R04): After A locally revokes E without notifying C, C still accepts E's GROUP_DATA *)
+(* GD-F1a (R04): False global-revocation claim — after A locally revokes E without notifying C,
+ * un-notified peer C still accepts E's GROUP_DATA without ExplicitReAdd (expected `is false.`). *)
 query c_id : node_id, e_id : node_id, g : bitstring;
-    event(RecvFromPeerUnnotified(c_id, e_id, g)) ==> event(LocalRevoke(c_id, e_id, g)).
+    event(RecvFromPeerUnnotified(c_id, e_id, g)) ==> event(ExplicitReAdd(c_id, e_id, g)).
 
 (* GD-F1b (R04): Un-notified C does not rotate; E decrypts C's post-reboot E2 frame via R_C(E2) *)
 query attacker(secret_c_e2_unrotated).
 
 (* ========================================================================= *)
-(*  NON-VACUITY REACHABILITY GUARDS (6 expected `is false.`)                 *)
+(*  NON-VACUITY REACHABILITY GUARDS (7 expected `is false.`)                 *)
 (* ========================================================================= *)
 
 (* GD-S1: Honest DM SenderKeyDist -> Epoch E1 Mode A send/receive *)
@@ -237,6 +238,10 @@ query b : node_id, a : node_id;
 (* GD-S4: Honest A local revoke of E + rotation -> A -> B via live DM succeeds *)
 query b : node_id, a : node_id;
     event(ReachablePostRevokeLiveRecv(b, a)).
+
+(* GD-S5: KC-100 ExplicitReAdd clears tombstone so AcceptAfterLocalRevoke is reachable (non-vacuity for GD-Q5) *)
+query a : node_id, s : node_id, g : bitstring;
+    event(AcceptAfterLocalRevoke(a, s, g)).
 
 (* ========================================================================= *)
 (*  HELPER SUBPROCESSES: Mode A Send, Receive & Post-Revoke Gate             *)
@@ -287,7 +292,7 @@ let ModeARecvAuth(
                 event RecvGroupMsg(idR, idS, imm, gid, m);
                 0.
 
-(* Shared post-revoke handler for A enforcing allowlist + tombstone (`node:1237, 4531`, `group.rs:1369`) *)
+(* Shared post-revoke handler for A enforcing allowlist + tombstone (`node:1237, 4531`, `group.rs:527-548, 1369`) *)
 let A_PostRevokeHandler(
     idA : node_id,
     pkE : sign_pub,
@@ -296,7 +301,8 @@ let A_PostRevokeHandler(
     is_allowed : bool,
     is_tombstoned : bool,
     own_ck : key,
-    own_r_next : key
+    own_r_next : key,
+    ck_e_pre : key
 ) =
     let gt = group_tag(gid) in
     (
@@ -323,6 +329,21 @@ let A_PostRevokeHandler(
                         event AcceptAfterLocalRevoke(idA, idE, gid);
                         0
         )
+    ) | (
+        (* Incoming GROUP_DATA from E under pre-revocation E1 key (`group.rs:527-548` chain zeroize + allowlist) *)
+        !(
+            in(c, (imm : bitstring, ct : bitstring, sig : bitstring));
+            if is_allowed = true && is_tombstoned = false then
+                let (=TAG_GROUP_DATA, h : bitstring, wa : bitstring, ob : bitstring,
+                     ib : bitstring, q : bitstring, =idE, =gt, =EP1, =P0) = imm in
+                if verify((TAG_GRP_SIG, imm, gid, ct), sig, pkE) = true then
+                    let (pt : port_num, m : bitstring) =
+                        aead_dec(ct, kdf_grp_mk(ck_e_pre, EP1, P0), (TAG_GRP_AAD, imm, gid)) in
+                    if pt = PORT_TEXT then
+                        event RecvGroupMsg(idA, idE, imm, gid, m);
+                        event AcceptAfterLocalRevoke(idA, idE, gid);
+                        0
+        )
     ).
 
 (* ========================================================================= *)
@@ -331,13 +352,14 @@ let A_PostRevokeHandler(
 
 let OutsiderScenario(skA : sign_priv, pkA : sign_pub, idA : node_id, idB : node_id, pkE : sign_pub, idE : node_id) =
     let r_out_e2 = kdf_epoch_root(kdf_epoch_init(secret_outsider_skd_ck)) in
+    new ck_e_unused : key;
     (
         (* A distributes gid_out SKD ONLY to allowlisted B over private DM *)
         out(dm_AB_out, (TAG_SKD, gid_out, EP1, secret_outsider_skd_ck, r_out_e2));
         ModeASendOne(skA, gid_out, EP1, P0, secret_outsider_skd_ck, secret_outsider_msg)
     ) | (
         (* E is never allowlisted in gid_out; SenderKeyReq from E on dm_AE is refused *)
-        A_PostRevokeHandler(idA, pkE, idE, gid_out, false, false, secret_outsider_skd_ck, r_out_e2)
+        A_PostRevokeHandler(idA, pkE, idE, gid_out, false, false, secret_outsider_skd_ck, r_out_e2, ck_e_unused)
     ) | (
         (* B receives gid_out SKD and verifies/decrypts A's GROUP_DATA *)
         in(dm_AB_out, (=TAG_SKD, =gid_out, =EP1, ck_ab : key, r_ab : key));
@@ -403,6 +425,10 @@ let RevokedInsiderScenario(
     new ck_a_rot : key;
     let r_a_rot_e2 = kdf_epoch_root(kdf_epoch_init(ck_a_rot)) in
 
+    (* E's pre-revocation E1 chain key already held by A prior to LocalRevoke *)
+    new ck_e_pre_rev : key;
+    new ck_e_pre_readd : key;
+
     (* E1 distribution in parallel so synchronous private channels never deadlock *)
     new m_a_e1_p0 : bitstring;
     new m_a_e1_p1 : bitstring;
@@ -410,7 +436,8 @@ let RevokedInsiderScenario(
     new m_a_e3_p0 : bitstring;
 
     (
-        out(dm_AB_init, (TAG_SKD, gid_rev, EP1, ck_a_e1_p0, r_a_e2))
+        out(c, (ck_e_pre_rev, ck_e_pre_readd))
+      | out(dm_AB_init, (TAG_SKD, gid_rev, EP1, ck_a_e1_p0, r_a_e2))
       | out(dm_AC_init, (TAG_SKD, gid_rev, EP1, ck_a_e1_p0, r_a_e2))
       | out(dm_AE, (TAG_SKD, gid_rev, EP1, ck_a_e1_p0, r_a_e2))
       | out(dm_CE, (TAG_SKD, gid_rev, EP1, ck_c_e1_p0, r_c_e2))
@@ -501,7 +528,7 @@ let RevokedInsiderScenario(
                 )
 
               (* A's post-revoke enforcement against E on gid_rev (is_allowed=false, is_tombstoned=true) *)
-              | A_PostRevokeHandler(idA, pkE, idE, gid_rev, false, true, ck_a_rot, r_a_rot_e2)
+              | A_PostRevokeHandler(idA, pkE, idE, gid_rev, false, true, ck_a_rot, r_a_rot_e2, ck_e_pre_rev)
             )
         )
 
@@ -601,7 +628,7 @@ let RevokedInsiderScenario(
             let r_readd_own = kdf_epoch_root(kdf_epoch_init(ck_readd_own)) in
             event LocalRevoke(idA, idE, gid_readd);
             event ExplicitReAdd(idA, idE, gid_readd);
-            A_PostRevokeHandler(idA, pkE, idE, gid_readd, true, false, ck_readd_own, r_readd_own)
+            A_PostRevokeHandler(idA, pkE, idE, gid_readd, true, false, ck_readd_own, r_readd_own, ck_e_pre_readd)
         )
     ).
 
