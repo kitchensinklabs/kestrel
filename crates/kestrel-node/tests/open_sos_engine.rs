@@ -27,8 +27,9 @@ use kestrel_hal::{SecureStorage, StorageError};
 use kestrel_node::open_sos::{
     distress_relay_budget_allows, interrogate_answer_budget_allows, triggers_distress_alarm,
     AssumedRegionSource, InterrogateAction, OpenDropReason, OpenRelayTier, OpenRxOutcome,
-    OpenSosEngine, DISTRESS_KEEPALIVE_THIN_MS, OPEN_ROTATION_LOCK_SECS, OPEN_SOS_STORAGE_KEY,
-    POST_SOS_DM_WINDOW_MS,
+    OpenSosEngine, DISTRESS_KEEPALIVE_THIN_MS, MAX_QUEUED_DISTRESS_CANCELS, OPEN_CORRUPT_GEN_BASE,
+    OPEN_ROTATION_LOCK_SECS, OPEN_SOS_STORAGE_KEY, POST_SOS_DM_WINDOW_MS,
+    POST_SOS_PENDING_HS_TTL_MS,
 };
 
 struct MemSecureStorage {
@@ -120,7 +121,7 @@ fn a1_reboot_persistence_auto_resume_and_corrupt_epoch_recovery() {
     // Pre-populate unrelated region.bin to prove Open/SOS never mutates it.
     storage.write("region.bin", b"USER-REGION").unwrap();
 
-    let mut engine = OpenSosEngine::boot_from_storage(&mut storage, 1_000).unwrap();
+    let mut engine = OpenSosEngine::boot_from_storage(&mut storage, 1_000, 0x1111_2222).unwrap();
     assert_eq!(engine.persisted_state().open_epoch, 1);
     assert_eq!(engine.persisted_state().open_id_gen, 0);
     assert!(!engine.is_distress_active());
@@ -177,7 +178,7 @@ fn a1_reboot_persistence_auto_resume_and_corrupt_epoch_recovery() {
     assert!(out2.is_some());
 
     // Simulate power loss & reboot at fresh clock t = 5_000 ms.
-    let mut rebooted = OpenSosEngine::boot_from_storage(&mut storage, 5_000).unwrap();
+    let mut rebooted = OpenSosEngine::boot_from_storage(&mut storage, 5_000, 0x3333_4444).unwrap();
     assert_eq!(rebooted.persisted_state().open_epoch, 2);
     assert_eq!(rebooted.persisted_state().open_id_gen, 0);
     assert!(rebooted.is_distress_active());
@@ -221,12 +222,23 @@ fn a1_reboot_persistence_auto_resume_and_corrupt_epoch_recovery() {
     let rn = storage.read("region.bin", &mut reg_buf).unwrap();
     assert_eq!(&reg_buf[..rn], b"USER-REGION");
 
-    // Corrupt open_sos.bin -> MUST bump open_id_gen (+1) instead of replaying (gen 0, epoch 1).
+    // Corrupt open_sos.bin -> MUST jump into TRNG disjoint high-bit generation space
+    // (>= 0x8000_0000) and align mint_cursor_gen rather than replaying gen 0 or gen 1!
     storage.write(OPEN_SOS_STORAGE_KEY, b"CORRUPT!").unwrap();
-    let recovered = OpenSosEngine::boot_from_storage(&mut storage, 100).unwrap();
-    assert_eq!(recovered.persisted_state().open_id_gen, 1);
+    let recovered = OpenSosEngine::boot_from_storage(&mut storage, 100, 0x1234_5678).unwrap();
+    let expected_gen = OPEN_CORRUPT_GEN_BASE | (0x1234_5678 & 0x7FFF_FFFF);
+    assert_eq!(recovered.persisted_state().open_id_gen, expected_gen);
+    assert_eq!(recovered.persisted_state().mint_cursor_gen, expected_gen);
     assert_eq!(recovered.persisted_state().open_epoch, 1);
     assert_eq!(recovered.corrupt_epoch_bumps(), 1);
+
+    // Second corruption with distinct TRNG value -> distinct disjoint generation (never collides with gen 1!).
+    storage.write(OPEN_SOS_STORAGE_KEY, b"CORRUPT2").unwrap();
+    let recovered2 = OpenSosEngine::boot_from_storage(&mut storage, 200, 0x2222_3333).unwrap();
+    let expected_gen2 = OPEN_CORRUPT_GEN_BASE | (0x2222_3333 & 0x7FFF_FFFF);
+    assert_eq!(recovered2.persisted_state().open_id_gen, expected_gen2);
+    assert_ne!(recovered2.persisted_state().open_id_gen, expected_gen);
+    assert_eq!(recovered2.persisted_state().mint_cursor_gen, expected_gen2);
 }
 
 #[test]
@@ -1075,7 +1087,7 @@ fn relay_priority_saturation_all_seven_tiers_cancel_always_carried_and_pow_ranki
 #[test]
 fn sg9_7_hard_no_external_silence_and_leaf_forcing_during_active_distress() {
     let mut storage = MemSecureStorage::new();
-    let mut node = OpenSosEngine::boot_from_storage(&mut storage, 0).unwrap();
+    let mut node = OpenSosEngine::boot_from_storage(&mut storage, 0, 0x5555_6666).unwrap();
     let id = derive_id(0x71, 0);
     let inc = [0xC1; 8];
     node.activate_incident(inc, false, 0, &mut storage).unwrap();
@@ -1186,7 +1198,7 @@ fn sg9_7_hard_no_external_silence_and_leaf_forcing_during_active_distress() {
 #[test]
 fn sg9_3_interrogation_answer_caps_and_30s_beacon_fold() {
     let mut storage = MemSecureStorage::new();
-    let mut victim_node = OpenSosEngine::boot_from_storage(&mut storage, 0).unwrap();
+    let mut victim_node = OpenSosEngine::boot_from_storage(&mut storage, 0, 0x7777_8888).unwrap();
     victim_node.set_non_urgent_pow_floor(0);
     let victim_id = derive_id(0x81, 0);
     let inc = [0xE1; 8];
@@ -1540,7 +1552,7 @@ fn sg9_3_interrogation_answer_caps_and_30s_beacon_fold() {
 #[test]
 fn a11_post_sos_dm_window_rotation_lock_and_airtime_shares() {
     let mut storage = MemSecureStorage::new();
-    let mut engine = OpenSosEngine::boot_from_storage(&mut storage, 0).unwrap();
+    let mut engine = OpenSosEngine::boot_from_storage(&mut storage, 0, 0x9999_AAAA).unwrap();
     let inc = [0xF1; 8];
     engine
         .activate_incident(inc, false, 10_000, &mut storage)
@@ -1560,11 +1572,14 @@ fn a11_post_sos_dm_window_rotation_lock_and_airtime_shares() {
     assert!(engine.dm_window_mut().try_admit_handshake(r1, 20_000));
     assert_eq!(engine.dm_window().protected_responder_id(20_000), Some(r1));
     assert!(!engine.dm_window_mut().try_admit_handshake(r2, 20_001));
-    assert!(engine.dm_window_mut().on_dm_established(r1));
+    assert!(engine.dm_window_mut().on_dm_established(r1, 20_001));
     assert!(!engine.dm_window().is_open(20_002));
-    assert_eq!(engine.dm_window().protected_responder_id(20_002), None);
+    // Responder keystore protection MUST stay active across the established rescue DM!
+    assert_eq!(engine.dm_window().protected_responder_id(20_002), Some(r1));
     // Repeat Msg1 even from r1 is rejected once established (Departure A11)!
     assert!(!engine.dm_window_mut().try_admit_handshake(r1, 20_003));
+    engine.dm_window_mut().release_protection();
+    assert_eq!(engine.dm_window().protected_responder_id(20_004), None);
 
     // Separate expiry check on fresh incident: expires cleanly after 30 min.
     engine.cancel_incident(30_000, &mut storage).unwrap();
@@ -1609,4 +1624,344 @@ fn a11_post_sos_dm_window_rotation_lock_and_airtime_shares() {
     assert!(!triggers_distress_alarm(OPEN_KIND_TEXT));
     assert!(!triggers_distress_alarm(OPEN_KIND_URGENT));
     assert!(!triggers_distress_alarm(OPEN_KIND_INTERROGATE));
+}
+
+#[test]
+fn pr2_m1_distress_cancel_flood_cannot_evict_victim_distress_or_exceed_cancel_cap() {
+    let mut relay = OpenSosEngine::new();
+    let our_id = [0x88; 8];
+
+    // Enqueue 6 genuine victims' new DISTRESS frames into the 8-slot queue.
+    for i in 0u8..6 {
+        let v = derive_id(0x10 + i, 0);
+        let f = build_simple_frame(
+            &v,
+            OPEN_KIND_DISTRESS,
+            1,
+            1,
+            6,
+            [0xA0 + i; 8],
+            0,
+            None,
+            None,
+            "VICTIM",
+        );
+        let r = relay.on_rx_open_frame(
+            &f,
+            LORA_MAX_FRAME_LEN,
+            1_000 + u64::from(i) * 1_000,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        );
+        assert!(matches!(
+            r,
+            OpenRxOutcome::Verified {
+                relay_queued: true,
+                relay_tier: Some(OpenRelayTier::DistressNewIncident),
+                ..
+            }
+        ));
+    }
+    assert_eq!(relay.pending_relay_count(), 6);
+
+    // 1. Single attacker key floods 5 self-signed cancels for same incident:
+    //    - First 3 pass cancel bucket (superseding in-place in 1 slot!).
+    //    - 4th+5th are rejected by dedicated cancel origin bucket (burst=3).
+    let att0 = derive_id(0xB0, 0);
+    for seq in 1u32..=5 {
+        let c = build_simple_frame(
+            &att0,
+            OPEN_KIND_DISTRESS_CANCEL,
+            1,
+            seq,
+            6,
+            [0xFE; 8],
+            10,
+            None,
+            None,
+            "SPAM_C",
+        );
+        let r = relay.on_rx_open_frame(
+            &c,
+            LORA_MAX_FRAME_LEN,
+            20_000 + u64::from(seq) * 1_000,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        );
+        if seq <= 3 {
+            assert!(matches!(
+                r,
+                OpenRxOutcome::Verified {
+                    relay_queued: true,
+                    relay_tier: Some(OpenRelayTier::DistressCancel),
+                    ..
+                }
+            ));
+        } else {
+            assert!(matches!(
+                r,
+                OpenRxOutcome::Verified {
+                    relay_queued: false,
+                    ..
+                }
+            ));
+        }
+    }
+    // In-place supersede kept att0's cancels in a single slot (6 victims + 1 cancel = 7)!
+    assert_eq!(relay.pending_relay_count(), 7);
+
+    // 2. Multi-key Sybil cancel flood (5 distinct attacker keys) CANNOT exceed
+    //    MAX_QUEUED_DISTRESS_CANCELS (2) slots and CANNOT evict any of the 6 victim DISTRESS slots!
+    for k in 1u8..=5 {
+        let sybil = derive_id(0xB0 + k, 0);
+        let c = build_simple_frame(
+            &sybil,
+            OPEN_KIND_DISTRESS_CANCEL,
+            1,
+            1,
+            6,
+            [0xE0 + k; 8],
+            10,
+            None,
+            None,
+            "SYBIL_C",
+        );
+        let _ = relay.on_rx_open_frame(
+            &c,
+            LORA_MAX_FRAME_LEN,
+            40_000 + u64::from(k) * 1_000,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        );
+    }
+
+    let mut cancel_popped = 0usize;
+    let mut victim_popped = 0usize;
+    while let Some(item) = relay.pop_next_relay() {
+        match item.tier() {
+            OpenRelayTier::DistressCancel => cancel_popped += 1,
+            OpenRelayTier::DistressNewIncident => victim_popped += 1,
+            other => panic!("unexpected tier {other:?}"),
+        }
+    }
+    assert_eq!(cancel_popped, MAX_QUEUED_DISTRESS_CANCELS);
+    assert_eq!(
+        victim_popped, 6,
+        "all 6 genuine victim DISTRESS frames must survive multi-key Tier 0 cancel flood"
+    );
+}
+
+#[test]
+fn pr2_m2_post_sos_dm_window_retry_timeout_and_established_protection() {
+    let mut storage = MemSecureStorage::new();
+    let mut engine = OpenSosEngine::boot_from_storage(&mut storage, 0, 0x1010_2020).unwrap();
+    engine
+        .activate_incident([0xD2; 8], false, 10_000, &mut storage)
+        .unwrap();
+
+    let spoofer = [0xEE; 8];
+    let sar = [0x5A; 8];
+
+    // Spoofer sends a single Msg1 -> admitted temporarily, blocking SAR during TTL.
+    assert!(engine.dm_window_mut().try_admit_handshake(spoofer, 10_000));
+    assert!(!engine.dm_window_mut().try_admit_handshake(sar, 50_000));
+
+    // After uncompleted pending handshake TTL (120 s), SAR takes over cleanly (no permanent lockout!).
+    let t_after_ttl = 10_000 + POST_SOS_PENDING_HS_TTL_MS;
+    assert!(engine.dm_window_mut().try_admit_handshake(sar, t_after_ttl));
+    assert_eq!(
+        engine
+            .dm_window()
+            .protected_responder_id(t_after_ttl + 1_000),
+        Some(sar)
+    );
+
+    // Lost Msg2 on LoRa: SAR retries Msg1 idempotently -> MUST be accepted!
+    assert!(engine
+        .dm_window_mut()
+        .try_admit_handshake(sar, t_after_ttl + 5_000));
+
+    // Explicit handshake failure helper releases immediately if SAR fails before completion.
+    engine.dm_window_mut().on_handshake_failed(sar);
+    assert_eq!(
+        engine
+            .dm_window()
+            .protected_responder_id(t_after_ttl + 6_000),
+        None
+    );
+
+    // Re-admit SAR and establish rescue DM -> window closes to new Msg1, protection STAYS active!
+    assert!(engine
+        .dm_window_mut()
+        .try_admit_handshake(sar, t_after_ttl + 10_000));
+    assert!(engine
+        .dm_window_mut()
+        .on_dm_established(sar, t_after_ttl + 12_000));
+    assert!(!engine.dm_window().is_open(t_after_ttl + 12_001));
+    assert!(!engine
+        .dm_window_mut()
+        .try_admit_handshake(sar, t_after_ttl + 12_002));
+    assert_eq!(
+        engine
+            .dm_window()
+            .protected_responder_id(t_after_ttl + 12_002),
+        Some(sar)
+    );
+    // Subsequent DISTRESS TX extends rescue responder protection without re-opening Msg1 window.
+    engine.dm_window_mut().on_distress_tx(t_after_ttl + 300_000);
+    assert!(!engine.dm_window().is_open(t_after_ttl + 300_001));
+    assert_eq!(
+        engine
+            .dm_window()
+            .protected_responder_id(t_after_ttl + 300_000 + POST_SOS_DM_WINDOW_MS),
+        Some(sar)
+    );
+}
+
+#[test]
+fn pr2_m4_thinned_keepalives_never_burn_victim_origin_tokens() {
+    let mut relay = OpenSosEngine::new();
+    let our_id = [0x77; 8];
+    let victim = derive_id(0xC5, 0);
+    let inc = [0xC5; 8];
+    let pos1 = OpenPosition {
+        lat_e7: 377_000_000,
+        lon_e7: -1_224_000_000,
+        alt_m: 100,
+        acc_m: 30,
+        fix_age_s: 2,
+        src: POS_SRC_GNSS,
+        precision_flags: 0,
+    };
+    let pos2 = OpenPosition {
+        lat_e7: 377_010_000,
+        lon_e7: -1_224_000_000,
+        alt_m: 100,
+        acc_m: 5,
+        fix_age_s: 1,
+        src: POS_SRC_GNSS,
+        precision_flags: 0,
+    };
+
+    // Prime 2 initial frames (2 tokens consumed out of burst=6 -> 4 tokens left).
+    for seq in 1u32..=2 {
+        let f = build_simple_frame(
+            &victim,
+            OPEN_KIND_DISTRESS,
+            1,
+            seq,
+            6,
+            inc,
+            (seq - 1) * 30,
+            Some(pos1),
+            None,
+            "INIT",
+        );
+        assert!(matches!(
+            relay.on_rx_open_frame(
+                &f,
+                LORA_MAX_FRAME_LEN,
+                1_000 + u64::from(seq) * 2_000,
+                NodeRole::RouterBackbone,
+                &our_id,
+                true,
+            ),
+            OpenRxOutcome::Verified {
+                relay_queued: true,
+                relay_tier: Some(OpenRelayTier::DistressNewIncident),
+                ..
+            }
+        ));
+    }
+
+    // Send 10 unchanged keep-alives inside < 270 s (all thinned & NOT relayed).
+    // These MUST burn ZERO DISTRESS origin tokens!
+    for seq in 3u32..=12 {
+        let f = build_simple_frame(
+            &victim,
+            OPEN_KIND_DISTRESS,
+            1,
+            seq,
+            6,
+            inc,
+            60 + seq * 2,
+            Some(pos1),
+            None,
+            "THINNED",
+        );
+        assert!(matches!(
+            relay.on_rx_open_frame(
+                &f,
+                LORA_MAX_FRAME_LEN,
+                10_000 + u64::from(seq) * 2_000,
+                NodeRole::RouterBackbone,
+                &our_id,
+                true,
+            ),
+            OpenRxOutcome::Verified {
+                relay_queued: false,
+                ..
+            }
+        ));
+    }
+
+    // Now send a genuine changed GPS fix (Tier 2) and challenge echo (Tier 3) right after:
+    // BOTH MUST BE ADMITTED because thinned frames didn't burn the victim's token bucket!
+    let f_fix = build_simple_frame(
+        &victim,
+        OPEN_KIND_DISTRESS,
+        1,
+        20,
+        6,
+        inc,
+        100,
+        Some(pos2),
+        None,
+        "FIX",
+    );
+    assert!(matches!(
+        relay.on_rx_open_frame(
+            &f_fix,
+            LORA_MAX_FRAME_LEN,
+            40_000,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        ),
+        OpenRxOutcome::Verified {
+            relay_queued: true,
+            relay_tier: Some(OpenRelayTier::DistressChangedFixOrFirstKey),
+            ..
+        }
+    ));
+    let f_echo = build_simple_frame(
+        &victim,
+        OPEN_KIND_DISTRESS,
+        1,
+        21,
+        6,
+        inc,
+        105,
+        Some(pos2),
+        Some(0xBEEF_CAFE),
+        "ECHO",
+    );
+    assert!(matches!(
+        relay.on_rx_open_frame(
+            &f_echo,
+            LORA_MAX_FRAME_LEN,
+            42_000,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        ),
+        OpenRxOutcome::Verified {
+            relay_queued: true,
+            relay_tier: Some(OpenRelayTier::DistressChallengeEcho),
+            ..
+        }
+    ));
 }
