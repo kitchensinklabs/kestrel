@@ -270,7 +270,7 @@ pub struct BoardProfile {
     pub supports_argon2id: bool,
 }
 
-/// ESP32-S3 (Xtensa LX7, Secure Boot v2 + XTS-AES-256 Flash Encryption).
+/// ESP32-S3 (Xtensa LX7; silicon supports Secure Boot v2 + XTS-AES-256 Flash Encryption, not provisioned/enabled by this repo — R02).
 pub const BOARD_ESP32_S3: BoardProfile = BoardProfile {
     board_id: 0x3203_0001,
     name: "esp32-s3",
@@ -278,7 +278,7 @@ pub const BOARD_ESP32_S3: BoardProfile = BoardProfile {
     supports_argon2id: true,
 };
 
-/// ESP32-P4 (RISC-V, Secure Boot v2 + Flash Encryption + eFuse HMAC KEK).
+/// ESP32-P4 (RISC-V; silicon supports Secure Boot v2 + Flash Encryption + eFuse HMAC KEK, not provisioned/enabled by this repo — R02).
 pub const BOARD_ESP32_P4: BoardProfile = BoardProfile {
     board_id: 0x3204_0001,
     name: "esp32-p4",

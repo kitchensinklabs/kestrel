@@ -3,11 +3,11 @@
 //! Crash-safe A/B ping-pong NOR flash store wrapping every record in an
 //! RFC-0005 §4 `KENC` v1 (`ChaCha20-Poly1305`) authenticated envelope.
 //!
-//! Layout across three 4096-byte flash sectors (inside the standard `nvs`
+//! Layout across five 4096-byte flash sectors (inside the standard `nvs`
 //! partition at `0x9000..0xF000` on ESP32-S3 and ESP32-P4):
-//! - `slot_a_offset` (e.g. `0x9000`): 4096 B atomic snapshot slot A
-//! - `slot_b_offset` (e.g. `0xA000`): 4096 B atomic snapshot slot B
-//! - `dek_offset`    (e.g. `0xB000`): 4096 B sector storing hardware-TRNG DEK
+//! - `slot_a_offset` (e.g. `0x9000`): 8192 B (two 4 KiB sectors) atomic snapshot slot A
+//! - `slot_b_offset` (e.g. `0xB000`): 8192 B (two 4 KiB sectors) atomic snapshot slot B
+//! - `dek_offset`    (e.g. `0xD000`): 4096 B sector storing hardware-TRNG DEK
 //!   in plaintext flash today; nothing in this repository enables ESP32 hardware
 //!   XTS-AES Flash Encryption or burns eFuses (`R02` — physical flash readout
 //!   recovers the DEK unless external flash encryption is provisioned separately).
