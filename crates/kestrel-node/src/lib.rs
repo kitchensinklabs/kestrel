@@ -10,6 +10,7 @@
 
 pub mod admin;
 pub mod bridge;
+pub mod open_sos;
 pub mod piconet;
 
 use kestrel_core::crypto::{
