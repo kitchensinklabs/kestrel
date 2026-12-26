@@ -2585,6 +2585,20 @@ impl<
             .map(|_| ())
     }
 
+    /// Promote an existing DM session for `peer_id` to locally engaged (`Tier 3`), shielding it
+    /// from Tier 1 / Tier 2 unsolicited-stranger eviction (e.g., an SOS rescue responder explicitly
+    /// promoted via `PostSosDmWindow`).
+    pub fn mark_dm_session_local_engaged(&mut self, peer_id: &[u8; 8], now_ms: u64) -> bool {
+        for st in self.sessions.iter_mut().flatten() {
+            if &st.peer_id == peer_id {
+                st.local_engaged = true;
+                st.last_activity_ms = st.last_activity_ms.max(now_ms);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Remove an active/stale DM session for `peer_id` and purge queued reliable DMs for it
     /// (`KA-09`, `KC-46`).
     pub fn remove_dm_session(&mut self, peer_id: &[u8; 8]) -> bool {

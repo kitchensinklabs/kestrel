@@ -1773,12 +1773,15 @@ fn kc47_kc19_simultaneous_pairing_and_engine_ram_budget() {
         }
     }
     // Host-only 64-bit upper bound on full embedded `BoardApp` size (target 32-bit MCUs are
-    // strictly <= this measurement; `KestrelNode` also enforces compile-time `const` asserts).
+    // strictly <= this measurement; `KestrelNode` and `OpenSosEngine` also enforce compile-time /
+    // unit static-footprint tripwires, and all 11 nRF52840 targets enforce `>= 80 KiB` free stack).
+    // Budget accounts for `86 KiB` pre-SOS baseline + standalone `OpenSosEngine` (`<= 7 KiB`, PR #49)
+    // + `OpenInboxRing<4>` minus `2.2 KiB` reclaimed via `PiconetManager<0>` -> `91 KiB` ceiling.
     let full_engine_bytes = core::mem::size_of::<BoardApp>();
     eprintln!("Full BoardApp (BenchApp + ResilientFlashStorage) = {full_engine_bytes} B");
     assert!(
-        full_engine_bytes <= 86 * 1024,
-        "Full BoardApp = {full_engine_bytes} B exceeds 86 KiB RFC-0001 / N2-6 Option B (A1) engine budget"
+        full_engine_bytes <= 91 * 1024,
+        "Full BoardApp = {full_engine_bytes} B exceeds 91 KiB RFC-0001 / Open-SOS (PR 3) engine budget"
     );
 
     // KC-47: Simultaneous pairing on both ends — A and B both initiate Msg1 before either receives
