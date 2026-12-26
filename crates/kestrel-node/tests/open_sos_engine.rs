@@ -30,7 +30,7 @@ use kestrel_node::open_sos::{
     OpenSosEngine, DISTRESS_CANCEL_ORIGIN_BURST, DISTRESS_CANCEL_ORIGIN_REFILL_MS,
     DISTRESS_KEEPALIVE_THIN_MS, DISTRESS_ORIGIN_BUCKET_BURST, MAX_QUEUED_DISTRESS_CANCELS,
     OPEN_CORRUPT_GEN_BASE, OPEN_ROTATION_LOCK_SECS, OPEN_SOS_STORAGE_KEY, POST_SOS_DM_WINDOW_MS,
-    POST_SOS_PENDING_HS_TTL_MS,
+    POST_SOS_PENDING_HS_TTL_MS, POST_SOS_PENDING_SLOTS, POST_SOS_RESPONDER_COOLDOWN_MS,
 };
 
 struct StubRng {
@@ -1755,17 +1755,26 @@ fn a11_post_sos_dm_window_rotation_lock_and_airtime_shares() {
     assert_eq!(engine.persisted_state().mint_cursor_gen, 123);
     assert_eq!(engine.persisted_state().open_id_gen, 0);
 
-    // Post-SOS DM window: admits first responder only, protects it while open, closes on establishment!
+    // Post-SOS DM window (`K = 2` approved M-2 hybrid): admits up to 2 concurrent pending
+    // responders, rejects a 3rd while both are live, protects both while pending, and closes on
+    // first establishment while clearing the other pending slot!
+    assert_eq!(POST_SOS_PENDING_SLOTS, 2);
     let r1 = [0x01; 8];
     let r2 = [0x02; 8];
+    let r3 = [0x03; 8];
     assert!(engine.dm_window().is_open(10_000));
     assert!(engine.dm_window_mut().try_admit_handshake(r1, 20_000));
     assert_eq!(engine.dm_window().protected_responder_id(20_000), Some(r1));
-    assert!(!engine.dm_window_mut().try_admit_handshake(r2, 20_001));
+    assert!(engine.dm_window_mut().try_admit_handshake(r2, 20_001));
+    assert!(engine.dm_window().is_protected_responder(r1, 20_001));
+    assert!(engine.dm_window().is_protected_responder(r2, 20_001));
+    assert!(!engine.dm_window_mut().try_admit_handshake(r3, 20_001));
     assert!(engine.dm_window_mut().on_dm_established(r1, 20_001));
     assert!(!engine.dm_window().is_open(20_002));
-    // Responder keystore protection MUST stay active across the established rescue DM!
+    // Responder keystore protection MUST stay active across the established rescue DM, while r2 is cleared!
     assert_eq!(engine.dm_window().protected_responder_id(20_002), Some(r1));
+    assert!(!engine.dm_window().is_protected_responder(r2, 20_002));
+    assert!(!engine.dm_window_mut().on_dm_established(r2, 20_002));
     // Repeat Msg1 even from r1 is rejected once established (Departure A11)!
     assert!(!engine.dm_window_mut().try_admit_handshake(r1, 20_003));
     engine.dm_window_mut().release_protection();
@@ -2357,18 +2366,18 @@ fn pr2_m2_post_sos_dm_window_retry_timeout_and_established_protection() {
         .activate_incident([0xD2; 8], false, 10_000, &mut storage)
         .unwrap();
 
-    let spoofer = [0xEE; 8];
+    let spoofer1 = [0xEE; 8];
+    let spoofer2 = [0xED; 8];
     let sar = [0x5A; 8];
 
-    // Spoofer sends a single Msg1 -> admitted temporarily, blocking SAR during TTL.
-    assert!(engine.dm_window_mut().try_admit_handshake(spoofer, 10_000));
-    assert!(!engine.dm_window_mut().try_admit_handshake(sar, 50_000));
+    // Approved M-2 hybrid (K = 2): a single squatter occupies slot 0 while slot 1 stays free!
+    assert!(engine.dm_window_mut().try_admit_handshake(spoofer1, 10_000));
     // Pending protection TTL pinned (kills M2b-prot mutation!): active at +119_999 ms, gone at +120_000 ms.
     assert_eq!(
         engine
             .dm_window()
             .protected_responder_id(10_000 + POST_SOS_PENDING_HS_TTL_MS - 1),
-        Some(spoofer)
+        Some(spoofer1)
     );
     assert_eq!(
         engine
@@ -2377,108 +2386,130 @@ fn pr2_m2_post_sos_dm_window_retry_timeout_and_established_protection() {
         None
     );
 
-    // Spoofer resending Msg1 at +119 s MUST NOT slide `pending_since_ms` forward (kills M2d!).
+    // Second squatter fills slot 1 (`K = 2` full) -> 3rd responder (`sar`) blocked while both live.
+    assert!(engine.dm_window_mut().try_admit_handshake(spoofer2, 30_000));
+    assert!(engine.dm_window().is_protected_responder(spoofer1, 50_000));
+    assert!(engine.dm_window().is_protected_responder(spoofer2, 50_000));
+    assert!(!engine.dm_window_mut().try_admit_handshake(sar, 50_000));
+
+    // Spoofer1 resending Msg1 at +119 s MUST NOT slide `pending_since_ms` forward (kills M2d!).
     assert!(engine
         .dm_window_mut()
-        .try_admit_handshake(spoofer, 10_000 + POST_SOS_PENDING_HS_TTL_MS - 1_000));
+        .try_admit_handshake(spoofer1, 10_000 + POST_SOS_PENDING_HS_TTL_MS - 1_000));
 
-    // After uncompleted pending handshake TTL (120 s from FIRST admission), SAR takes over cleanly!
+    // After uncompleted pending handshake TTL (120 s from FIRST admission), spoofer1 expires onto
+    // 300 s per-peer cooldown AND SAR takes slot 0 cleanly while spoofer2 is still live in slot 1!
     let t_after_ttl = 10_000 + POST_SOS_PENDING_HS_TTL_MS;
+    assert!(engine.dm_window().is_on_cooldown(spoofer1, t_after_ttl));
     assert!(engine.dm_window_mut().try_admit_handshake(sar, t_after_ttl));
-    assert_eq!(
-        engine
-            .dm_window()
-            .protected_responder_id(t_after_ttl + 1_000),
-        Some(sar)
-    );
-
-    // release_protection() while pending clears pending slot WITHOUT closing open window (M-2b).
-    engine.dm_window_mut().release_protection();
-    assert!(engine.dm_window().is_open(t_after_ttl + 2_000));
     assert!(engine
-        .dm_window_mut()
-        .try_admit_handshake(sar, t_after_ttl + 3_000));
+        .dm_window()
+        .is_protected_responder(sar, t_after_ttl + 1_000));
+    assert!(!engine
+        .dm_window()
+        .is_protected_responder(spoofer1, t_after_ttl + 1_000));
 
-    // Lost Msg2 on LoRa: SAR retries Msg1 idempotently -> MUST be accepted!
-    assert!(engine
-        .dm_window_mut()
-        .try_admit_handshake(sar, t_after_ttl + 5_000));
-
-    // Explicit handshake failure helper MUST ignore wrong responder IDs (kills mutant ignoring id),
-    // and releases immediately only when called for the tracked pending responder.
-    engine.dm_window_mut().on_handshake_failed([0xBB; 8]);
-    assert_eq!(
-        engine
-            .dm_window()
-            .protected_responder_id(t_after_ttl + 5_500),
-        Some(sar)
-    );
+    // Once spoofer2 ALSO expires (at 30_000 + 120_000 = 150_000), a slot is open — yet spoofer1
+    // MUST remain blocked by its 300 s per-peer cooldown!
+    let t_after_s2 = 30_000 + POST_SOS_PENDING_HS_TTL_MS;
     assert!(!engine
         .dm_window_mut()
-        .try_admit_handshake([0xCC; 8], t_after_ttl + 5_600));
-    engine.dm_window_mut().on_handshake_failed(sar);
-    assert_eq!(
-        engine
-            .dm_window()
-            .protected_responder_id(t_after_ttl + 6_000),
-        None
-    );
+        .try_admit_handshake(spoofer1, t_after_s2 + 1_000));
 
-    // Re-admit SAR and establish rescue DM -> window closes to new Msg1, protection STAYS active!
+    // release_protection() while pending clears pending slots WITHOUT closing open window (M-2b).
+    engine.dm_window_mut().release_protection();
+    assert!(engine.dm_window().is_open(t_after_s2 + 2_000));
     assert!(engine
         .dm_window_mut()
-        .try_admit_handshake(sar, t_after_ttl + 10_000));
+        .try_admit_handshake(sar, t_after_s2 + 3_000));
+
+    // Lost Msg2 on LoRa: SAR retries Msg1 idempotently -> MUST be accepted without consuming slot 1!
+    assert!(engine
+        .dm_window_mut()
+        .try_admit_handshake(sar, t_after_s2 + 5_000));
+
+    // Fill slot 1 with another responder `[0xBB; 8]`, then pin that `on_handshake_failed` ignores
+    // unknown IDs and clears ONLY the named pending slot.
+    let other_pending = [0xBB; 8];
+    assert!(engine
+        .dm_window_mut()
+        .try_admit_handshake(other_pending, t_after_s2 + 5_100));
+    assert!(!engine
+        .dm_window_mut()
+        .try_admit_handshake([0xCC; 8], t_after_s2 + 5_200));
+    engine.dm_window_mut().on_handshake_failed([0xDD; 8]);
+    assert!(engine
+        .dm_window()
+        .is_protected_responder(sar, t_after_s2 + 5_500));
+    assert!(!engine
+        .dm_window_mut()
+        .try_admit_handshake([0xCC; 8], t_after_s2 + 5_600));
+    engine.dm_window_mut().on_handshake_failed(sar);
+    assert!(!engine
+        .dm_window()
+        .is_protected_responder(sar, t_after_s2 + 6_000));
+    assert!(engine
+        .dm_window()
+        .is_protected_responder(other_pending, t_after_s2 + 6_000));
+
+    // Re-admit SAR alongside `other_pending` and establish rescue DM -> window closes to new Msg1,
+    // `other_pending` is cleared cleanly, and `sar` protection STAYS active!
+    assert!(engine
+        .dm_window_mut()
+        .try_admit_handshake(sar, t_after_s2 + 10_000));
     // Un-admitted responder ID MUST be refused by on_dm_established without closing the window!
     assert!(!engine
         .dm_window_mut()
-        .on_dm_established([0xEE; 8], t_after_ttl + 11_000));
-    assert!(engine.dm_window().is_open(t_after_ttl + 11_001));
-    assert_eq!(
-        engine
-            .dm_window()
-            .protected_responder_id(t_after_ttl + 11_001),
-        Some(sar)
-    );
+        .on_dm_established([0xEE; 8], t_after_s2 + 11_000));
+    assert!(engine.dm_window().is_open(t_after_s2 + 11_001));
+    assert!(engine
+        .dm_window()
+        .is_protected_responder(sar, t_after_s2 + 11_001));
     assert!(engine
         .dm_window_mut()
-        .on_dm_established(sar, t_after_ttl + 12_000));
-    assert!(!engine.dm_window().is_open(t_after_ttl + 12_001));
+        .on_dm_established(sar, t_after_s2 + 12_000));
+    assert!(!engine.dm_window().is_open(t_after_s2 + 12_001));
     assert!(!engine
         .dm_window_mut()
-        .try_admit_handshake(sar, t_after_ttl + 12_002));
+        .try_admit_handshake(sar, t_after_s2 + 12_002));
+    assert!(!engine
+        .dm_window()
+        .is_protected_responder(other_pending, t_after_s2 + 12_002));
     assert_eq!(
         engine
             .dm_window()
-            .protected_responder_id(t_after_ttl + 12_002),
+            .protected_responder_id(t_after_s2 + 12_002),
         Some(sar)
     );
     // Subsequent DISTRESS TX extends rescue responder protection without re-opening Msg1 window.
-    engine.dm_window_mut().on_distress_tx(t_after_ttl + 300_000);
-    assert!(!engine.dm_window().is_open(t_after_ttl + 300_001));
+    engine.dm_window_mut().on_distress_tx(t_after_s2 + 200_000);
+    assert!(!engine.dm_window().is_open(t_after_s2 + 200_001));
     assert_eq!(
         engine
             .dm_window()
-            .protected_responder_id(t_after_ttl + 300_000 + POST_SOS_DM_WINDOW_MS),
+            .protected_responder_id(t_after_s2 + 200_000 + POST_SOS_DM_WINDOW_MS),
         Some(sar)
     );
-    // Victim-side explicit drop_responder_and_reopen() removes the responder and reopens the window!
-    engine
-        .dm_window_mut()
-        .drop_responder_and_reopen(t_after_ttl + 310_000);
-    // Pin immediately that `sar` was cleared (kills mutant keeping responder even when TTL elapsed).
-    assert!(!engine
-        .dm_window_mut()
-        .on_dm_established(sar, t_after_ttl + 310_001));
-    assert_eq!(
-        engine
-            .dm_window()
-            .protected_responder_id(t_after_ttl + 310_001),
-        None
-    );
-    assert!(engine.dm_window().is_open(t_after_ttl + 310_001));
+    // Victim-side explicit drop_responder_and_reopen() at 400_000 (< spoofer1 cooldown end 430_000)
+    // drops `sar`, places `sar` on 300 s cooldown, and reopens the window!
+    let t_drop = 400_000;
+    engine.dm_window_mut().drop_responder_and_reopen(t_drop);
+    assert!(!engine.dm_window_mut().on_dm_established(sar, t_drop + 1));
+    assert_eq!(engine.dm_window().protected_responder_id(t_drop + 1), None);
+    assert!(engine.dm_window().is_open(t_drop + 1));
+    // Dropped responder `sar` is blocked by 300 s cooldown, while fresh responder `[0x99; 8]` is admitted!
+    assert!(!engine.dm_window_mut().try_admit_handshake(sar, t_drop + 2));
     assert!(engine
         .dm_window_mut()
-        .try_admit_handshake([0x99; 8], t_after_ttl + 310_002));
+        .try_admit_handshake([0x99; 8], t_drop + 2));
+    // Exact spoofer1 cooldown boundary (`t_after_ttl + 300_000 = 430_000`): refused at -1 ms, admitted at +0 ms!
+    let t_s1_cd_end = t_after_ttl + POST_SOS_RESPONDER_COOLDOWN_MS;
+    assert!(!engine
+        .dm_window_mut()
+        .try_admit_handshake(spoofer1, t_s1_cd_end - 1));
+    assert!(engine
+        .dm_window_mut()
+        .try_admit_handshake(spoofer1, t_s1_cd_end));
 }
 
 #[test]
@@ -4029,7 +4060,8 @@ fn pr2_m4_thinned_keepalives_never_burn_victim_origin_tokens() {
         ));
     }
     assert_eq!(cap_relay.pending_relay_count(), 8);
-    // 4th Tier-2 MUST succeed by reclaiming excess Tier-1 (5 -> 4), killing cap 4 -> 6 mutant!
+    // 4th Tier-2 MUST reclaim excess Tier-1 (5 -> 4); the drained 4 x T1 + 4 x T2 asserts below
+    // pin the exact slot counts and kill the MAX_QUEUED_TIER1_NEW_INCIDENTS 4 -> 6 mutant.
     let vid_3 = derive_id(0x23, 0);
     let f2_fourth = build_simple_frame(
         &vid_3,
