@@ -473,17 +473,44 @@ class TestOpenSosReference(unittest.TestCase):
         with self.assertRaises(CryptoError):
             verify_ed25519_strict(vec_b_pub, msg_b, vec_b_sig)
 
-        # Ruling (sender half): for 0x81..=0x84, caller hop_start 0..=7 MUST all produce hop_start=7!
+        # Pin verify_open_frame call site itself (catches downgrade at open.py verify_open_frame).
+        frame_a = base[: len(base) - 64] + vec_a_sig
+        for forged in (frame_a, bytes(frame_b)):
+            with self.assertRaises(CryptoError) as cm:
+                verify_open_frame(forged, non_urgent_pow_floor=0)
+            self.assertEqual(cm.exception.code, "InvalidSignature")
+
+        # B-1 Vector (c): canonical small-order identity A = 01 00..00, R = B, S = 1.
+        # Passes canonical-encoding check on A; pins the small-order check on A alone.
+        vec_c_pub = b"\x01" + b"\x00" * 31
+        vec_c_sig = vec_b_sig
+        frame_c = bytearray(base)
+        frame_c[8:16] = derive_open_src_id(vec_c_pub)
+        frame_c[pub_off : pub_off + 32] = vec_c_pub
+        frame_c[pub_off + 32 :] = vec_c_sig
+        msg_c = (
+            DOMAIN_OPEN_SIG
+            + immutable_header_slice(bytes(frame_c))
+            + bytes(frame_c[HEADER_LEN : len(frame_c) - 64])
+        )
+        with self.assertRaises(CryptoError) as cm:
+            verify_ed25519_strict(vec_c_pub, msg_c, vec_c_sig)
+        self.assertEqual(cm.exception.code, "InvalidSignature")
+        with self.assertRaises(CryptoError) as cm:
+            verify_open_frame(bytes(frame_c), non_urgent_pow_floor=0)
+        self.assertEqual(cm.exception.code, "InvalidSignature")
+
+        # Ruling (sender half): for 0x81..=0x84, caller hop_start 0..=7 (and 8, 255) all produce hop_start=7!
         for knd in (
             OPEN_KIND_DISTRESS,
             OPEN_KIND_DISTRESS_KEY,
             OPEN_KIND_DISTRESS_CANCEL,
             OPEN_KIND_DISTRESS_TEST,
         ):
-            for caller_hop in range(8):
+            for caller_hop in (0, 1, 2, 3, 4, 5, 6, 7, 8, 255):
                 fr_h = id0.build_frame(
                     epoch=1,
-                    seq=22 + caller_hop,
+                    seq=22 + (caller_hop & 0xFF),
                     hop_start=caller_hop,
                     kind=knd,
                     incident_id=bytes([0xF6] * 8),
@@ -494,6 +521,57 @@ class TestOpenSosReference(unittest.TestCase):
                 vh = verify_open_frame(fr_h, non_urgent_pow_floor=12)
                 self.assertEqual(vh.header.hop_start, 7)
                 self.assertEqual(vh.header.hop_limit, 7)
+
+        # Non-urgent kinds MUST still reject hop_start > 3 (including 8 and 255).
+        for bad_hop in (4, 8, 255):
+            with self.assertRaises(CryptoError) as cm:
+                id12.build_frame(
+                    epoch=1,
+                    seq=90,
+                    hop_start=bad_hop,
+                    kind=OPEN_KIND_TEXT,
+                    text="bad-hop",
+                )
+            self.assertEqual(cm.exception.code, "InvalidMetadata")
+
+        # Ruling (receiver half): DISTRESS receiver still accepts validly signed frame with hop_start=5 <= 7.
+        fr_hop7 = id0.build_frame(
+            epoch=1,
+            seq=35,
+            hop_start=7,
+            kind=OPEN_KIND_DISTRESS,
+            incident_id=bytes([0xF6] * 8),
+            batt_pct=70,
+            text="hop5-rx",
+        )
+        from dataclasses import replace as dc_replace
+        from reference.kestrel_ref.wire import FrameHeader
+
+        hop5_frame = bytearray(fr_hop7)
+        hdr5 = dc_replace(FrameHeader.decode(bytes(hop5_frame)), hop_start=5, hop_limit=5)
+        hop5_frame[:HEADER_LEN] = hdr5.encode()
+        msg5 = (
+            DOMAIN_OPEN_SIG
+            + immutable_header_slice(bytes(hop5_frame))
+            + bytes(hop5_frame[HEADER_LEN : len(hop5_frame) - 64])
+        )
+        hop5_frame[len(hop5_frame) - 64 :] = id0.sign(msg5)
+        self.assertEqual(
+            verify_open_frame(bytes(hop5_frame), non_urgent_pow_floor=12).header.hop_start,
+            5,
+        )
+
+        # Non-DISTRESS TEXT with POS_SRC_NONE position MUST fail with InvalidMetadata (not silently drop).
+        with self.assertRaises(CryptoError) as cm:
+            id12.build_frame(
+                epoch=1,
+                seq=37,
+                hop_start=3,
+                kind=OPEN_KIND_TEXT,
+                position=OpenPosition(0, 0, 0, 0, 0, POS_SRC_NONE, 0),
+                text="no-pos-on-text",
+            )
+        self.assertEqual(cm.exception.code, "InvalidMetadata")
 
         # Sender position hygiene: invalid or src=NONE position on DISTRESS drops position (never fails).
         for bad_pos in (

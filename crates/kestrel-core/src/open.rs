@@ -431,7 +431,7 @@ pub struct OpenFrameParams<'a> {
     pub epoch: u16,
     /// Open-identity monotonic sequence number (`>= 1`).
     pub seq: u32,
-    /// Hop budget (`<= 3` for non-urgent kinds; `<= 7` for DISTRESS family).
+    /// Hop budget (`<= 3` for non-urgent kinds; forced to `7` for defined DISTRESS kinds `0x81..=0x84`; `<= 7` for unknown `0x85..=0xFF` kinds).
     pub hop_start: u8,
     /// Frame kind (`OPEN_KIND_*`, or unknown future kind).
     pub kind: u8,
@@ -698,10 +698,11 @@ impl OpenIdentity {
 
     /// Build and sign a single `OPEN` (`frame_type = 0x6`) wire frame into `out`.
     ///
-    /// For `DISTRESS`-family kinds (`0x81..=0x84`), `hop_start` is forced to `7` (`LORA_MAX_HOPS`)
-    /// per `RFC-0002 §2.4`, invalid or `POS_SRC_NONE` positions are dropped rather than failing
-    /// the SOS build, and overly long UTF-8 text is cleanly truncated at a valid UTF-8 character
-    /// boundary. Non-urgent kinds return `Err(CryptoError::FrameTooLarge)` on overflow.
+    /// For defined `DISTRESS`-family kinds (`0x81..=0x84`), `hop_start` is forced to `7`
+    /// (`LORA_MAX_HOPS`) per `RFC-0002 §2.4` and invalid or `POS_SRC_NONE` positions are dropped
+    /// rather than failing the SOS build. All bit-7 `DISTRESS`-class kinds cleanly truncate overly
+    /// long UTF-8 text at a valid UTF-8 character boundary. Non-urgent kinds return
+    /// `Err(CryptoError::FrameTooLarge)` on overflow.
     pub fn build_frame(
         &self,
         params: &OpenFrameParams<'_>,
@@ -719,23 +720,24 @@ impl OpenIdentity {
         allow_text_truncation: bool,
     ) -> Result<usize, CryptoError> {
         // RFC-0002 §2.4 sender ruling: defined DISTRESS-family kinds (`0x81..=0x84`) MUST always
-        // transmit with `hop_start = 7` (forced rather than rejected so SOS never fails to build).
-        let effective_hop_start = if matches!(
+        // transmit with `hop_start = 7` (forced rather than rejected so SOS never fails to build)
+        // and drop `POS_SRC_NONE` or invalid positions rather than failing the emergency build.
+        let is_defined_distress = matches!(
             params.kind,
             OPEN_KIND_DISTRESS
                 | OPEN_KIND_DISTRESS_KEY
                 | OPEN_KIND_DISTRESS_CANCEL
                 | OPEN_KIND_DISTRESS_TEST
-        ) {
+        );
+        let effective_hop_start = if is_defined_distress {
             LORA_MAX_HOPS
         } else {
             params.hop_start
         };
-        // Drop `POS_SRC_NONE` (never waste 16 B on an empty position block) and, for DISTRESS
-        // kinds, drop invalid positions rather than failing the emergency build.
         let effective_position = match params.position {
-            Some(p) if p.src == POS_SRC_NONE => None,
-            Some(p) if is_distress_kind(params.kind) && p.validate().is_err() => None,
+            Some(p) if is_defined_distress && (p.src == POS_SRC_NONE || p.validate().is_err()) => {
+                None
+            }
             other => other,
         };
         validate_open_kind_invariants(
