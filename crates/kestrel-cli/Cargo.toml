@@ -12,7 +12,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-kestrel-core = { version = "0.1.0", path = "../kestrel-core", features = ["recovery-backup"] }
+kestrel-core = { version = "0.1.0", path = "../kestrel-core", features = ["recovery-backup", "fast-ed25519"] }
 kestrel-hal = { version = "0.1.0", path = "../kestrel-hal" }
 kestrel-hal-std = { version = "0.1.0", path = "../kestrel-hal-std" }
 kestrel-node = { version = "0.1.0", path = "../kestrel-node" }

@@ -147,27 +147,43 @@ impl PiconetPeerSlot {
 }
 
 /// Zero-heap BLE piconet connection manager + `KENC`-persisted selective bridge controller.
-pub struct PiconetManager {
+///
+/// `REASM_SLOTS` defaults to `MAX_PICONET_PEERS` (`4`) for standalone callers that invoke
+/// [`Self::push_ble_chunk`]; firmware targets whose BLE task reassembles chunks before handing
+/// complete frames to `BenchApp::on_ble_rx_frame` may instantiate `PiconetManager<0>` to reclaim
+/// `4 × size_of::<BleChunkReassembler>()` (`~2.2 KiB`) of unused static RAM.
+pub struct PiconetManager<const REASM_SLOTS: usize = MAX_PICONET_PEERS> {
     peers: [PiconetPeerSlot; MAX_PICONET_PEERS],
     auth: [BleSlotAuthState; MAX_PICONET_PEERS],
-    reassemblers: [BleChunkReassembler; MAX_PICONET_PEERS],
+    reassemblers: [BleChunkReassembler; REASM_SLOTS],
     policy: BridgePolicyEngine,
 }
 
-impl Default for PiconetManager {
-    fn default() -> Self {
-        Self::new()
+impl PiconetManager<MAX_PICONET_PEERS> {
+    /// Create an empty piconet manager with fail-closed `BridgePolicyEngine` and `MAX_PICONET_PEERS`
+    /// inline BLE chunk reassemblers.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::new_with_reassemblers()
     }
 }
 
-impl PiconetManager {
-    /// Create an empty piconet manager with fail-closed `BridgePolicyEngine`.
+impl<const REASM_SLOTS: usize> Default for PiconetManager<REASM_SLOTS> {
+    fn default() -> Self {
+        Self::new_with_reassemblers()
+    }
+}
+
+impl<const REASM_SLOTS: usize> PiconetManager<REASM_SLOTS> {
+    /// Create an empty piconet manager with fail-closed `BridgePolicyEngine` and `REASM_SLOTS`
+    /// inline BLE chunk reassemblers (use `PiconetManager::<0>::new_with_reassemblers()` when
+    /// chunk reassembly lives in a dedicated firmware BLE task).
     #[must_use]
-    pub const fn new() -> Self {
+    pub const fn new_with_reassemblers() -> Self {
         Self {
             peers: [PiconetPeerSlot::empty(); MAX_PICONET_PEERS],
             auth: [const { BleSlotAuthState::Idle }; MAX_PICONET_PEERS],
-            reassemblers: [const { BleChunkReassembler::new() }; MAX_PICONET_PEERS],
+            reassemblers: [const { BleChunkReassembler::new() }; REASM_SLOTS],
             policy: BridgePolicyEngine::new(),
         }
     }

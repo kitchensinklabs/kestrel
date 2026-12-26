@@ -1419,6 +1419,103 @@ impl<F: RawFlash, G: CryptoRng> PersistentStorage for ResilientFlashStorage<F, G
     }
 }
 
+/// Compact RAM mirror size for the KENC DEK sector (`256 B` covering primary `0..72` and
+/// backup `128..200`, reclaiming `3,840 B` of guaranteed-`0xFF` tail padding on nRF52840).
+pub const KENC_DEK_MIRROR_BYTES: usize = 256;
+const _: () = assert!(
+    KENC_DEK_MIRROR_BYTES >= (DEK_BACKUP_OFFSET as usize) + DEK_RECORD_LEN
+        && KENC_DEK_MIRROR_BYTES <= SECTOR_SIZE
+);
+/// Total compact KENC RAM mirror bytes: Slot A (`8 KiB`) + Slot B (`8 KiB`) + DEK head (`256 B`).
+pub const KENC_COMPACT_MIRROR_BYTES: usize = 2 * MAX_SLOT_SIZE + KENC_DEK_MIRROR_BYTES;
+/// Total logical KENC flash span across 5 sectors (`20 KiB`: Slot A + Slot B + DEK sector).
+pub const KENC_LOGICAL_FLASH_BYTES: usize = 2 * MAX_SLOT_SIZE + SECTOR_SIZE;
+
+/// Read `dst.len()` bytes at relative KENC offset `rel` from a compact mirror (`16,640 B`),
+/// synthesizing `0xFF` for the unmirrored DEK sector tail (`256..4096`).
+pub fn compact_mirror_read(
+    mirror: &[u8; KENC_COMPACT_MIRROR_BYTES],
+    rel: usize,
+    dst: &mut [u8],
+) -> Result<(), StorageError> {
+    let end = rel.checked_add(dst.len()).ok_or(StorageError::Io)?;
+    if end > KENC_LOGICAL_FLASH_BYTES {
+        return Err(StorageError::Io);
+    }
+    let mirrored_end = end.min(KENC_COMPACT_MIRROR_BYTES);
+    if rel < mirrored_end {
+        let copy_len = mirrored_end - rel;
+        let src = mirror.get(rel..mirrored_end).ok_or(StorageError::Io)?;
+        let out = dst.get_mut(..copy_len).ok_or(StorageError::Io)?;
+        out.copy_from_slice(src);
+        if let Some(tail) = dst.get_mut(copy_len..) {
+            tail.fill(0xFF);
+        }
+    } else {
+        dst.fill(0xFF);
+    }
+    Ok(())
+}
+
+/// Write `src` at relative KENC offset `rel` into a compact mirror (`16,640 B`).
+///
+/// Fails closed with `StorageError::Io` (mutating zero bytes) if any byte targeting the
+/// unmirrored DEK sector tail (`256..4096`) is not `0xFF`.
+pub fn compact_mirror_write(
+    mirror: &mut [u8; KENC_COMPACT_MIRROR_BYTES],
+    rel: usize,
+    src: &[u8],
+) -> Result<(), StorageError> {
+    let end = rel.checked_add(src.len()).ok_or(StorageError::Io)?;
+    if end > KENC_LOGICAL_FLASH_BYTES {
+        return Err(StorageError::Io);
+    }
+    let mirrored_end = end.min(KENC_COMPACT_MIRROR_BYTES);
+    let tail_start = mirrored_end.saturating_sub(rel);
+    if let Some(tail) = src.get(tail_start..) {
+        if tail.iter().any(|&b| b != 0xFF) {
+            return Err(StorageError::Io);
+        }
+    }
+    if rel < mirrored_end {
+        let copy_len = mirrored_end - rel;
+        let dst = mirror.get_mut(rel..mirrored_end).ok_or(StorageError::Io)?;
+        let head = src.get(..copy_len).ok_or(StorageError::Io)?;
+        dst.copy_from_slice(head);
+    }
+    Ok(())
+}
+
+/// Erase one 4 KiB logical KENC page (`0..=3` Slots A/B, `4` DEK head) to `0xFF` in a compact mirror.
+pub fn compact_mirror_erase_page(
+    mirror: &mut [u8; KENC_COMPACT_MIRROR_BYTES],
+    page: usize,
+) -> Result<(), StorageError> {
+    let range = match page {
+        0..=3 => page * SECTOR_SIZE..(page + 1) * SECTOR_SIZE,
+        4 => 2 * MAX_SLOT_SIZE..KENC_COMPACT_MIRROR_BYTES,
+        _ => return Err(StorageError::Io),
+    };
+    let dst = mirror.get_mut(range).ok_or(StorageError::Io)?;
+    dst.fill(0xFF);
+    Ok(())
+}
+
+/// Expand the compact DEK head (`256 B`) into a full 4 KiB flash page (`0xFF`-padded tail) for
+/// `flush_page_with_verify`.
+pub fn compact_mirror_stage_dek(
+    mirror: &[u8; KENC_COMPACT_MIRROR_BYTES],
+    stage_page: &mut [u8; SECTOR_SIZE],
+) {
+    stage_page.fill(0xFF);
+    if let (Some(dst), Some(src)) = (
+        stage_page.get_mut(..KENC_DEK_MIRROR_BYTES),
+        mirror.get(2 * MAX_SLOT_SIZE..KENC_COMPACT_MIRROR_BYTES),
+    ) {
+        dst.copy_from_slice(src);
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -2216,5 +2313,75 @@ mod tests {
                 Ok(())
             }
         ));
+    }
+
+    #[test]
+    fn compact_kenc_mirror_handles_slots_dek_head_and_fail_closed_tail() {
+        let mut mirror = [0xFFu8; KENC_COMPACT_MIRROR_BYTES];
+        let dek_off = 2 * MAX_SLOT_SIZE;
+
+        // Slot A/B read/write + erase round-trip.
+        compact_mirror_write(&mut mirror, 0, &[0x11, 0x22, 0x33, 0x44]).unwrap();
+        compact_mirror_write(&mut mirror, MAX_SLOT_SIZE + 4, &[0xAA, 0xBB]).unwrap();
+        let mut out4 = [0u8; 4];
+        compact_mirror_read(&mirror, 0, &mut out4).unwrap();
+        assert_eq!(out4, [0x11, 0x22, 0x33, 0x44]);
+
+        // DEK primary (0..72) and backup (128..200) inside mirrored head + 0xFF tail read.
+        let dek_rec = [0x5Au8; DEK_RECORD_LEN];
+        compact_mirror_write(&mut mirror, dek_off, &dek_rec).unwrap();
+        compact_mirror_write(&mut mirror, dek_off + DEK_BACKUP_OFFSET as usize, &dek_rec).unwrap();
+        let mut full_dek = [0u8; SECTOR_SIZE];
+        compact_mirror_read(&mirror, dek_off, &mut full_dek).unwrap();
+        assert_eq!(&full_dek[..DEK_RECORD_LEN], &dek_rec);
+        assert_eq!(
+            &full_dek[DEK_BACKUP_OFFSET as usize..DEK_BACKUP_OFFSET as usize + DEK_RECORD_LEN],
+            &dek_rec
+        );
+        assert!(full_dek[KENC_DEK_MIRROR_BYTES..].iter().all(|&b| b == 0xFF));
+
+        // Cross-boundary write with 0xFF tail succeeds; non-0xFF tail fails closed with ZERO mutation.
+        let mut cross_ok = [0xFFu8; 16];
+        cross_ok[..4].copy_from_slice(&[1, 2, 3, 4]);
+        compact_mirror_write(&mut mirror, KENC_COMPACT_MIRROR_BYTES - 4, &cross_ok).unwrap();
+        let mut chk = [0u8; 8];
+        compact_mirror_read(&mirror, KENC_COMPACT_MIRROR_BYTES - 4, &mut chk).unwrap();
+        assert_eq!(chk, [1, 2, 3, 4, 0xFF, 0xFF, 0xFF, 0xFF]);
+
+        let mut cross_bad = [0xFFu8; 16];
+        cross_bad[..4].copy_from_slice(&[9, 9, 9, 9]);
+        cross_bad[8] = 0x00;
+        assert_eq!(
+            compact_mirror_write(&mut mirror, KENC_COMPACT_MIRROR_BYTES - 4, &cross_bad),
+            Err(StorageError::Io)
+        );
+        compact_mirror_read(&mirror, KENC_COMPACT_MIRROR_BYTES - 4, &mut chk).unwrap();
+        assert_eq!(
+            chk,
+            [1, 2, 3, 4, 0xFF, 0xFF, 0xFF, 0xFF],
+            "failed tail write must not partially mutate mirrored DEK head"
+        );
+
+        // Stage DEK page produces exact 4 KiB image with 0xFF tail.
+        let mut staged = [0u8; SECTOR_SIZE];
+        compact_mirror_stage_dek(&mirror, &mut staged);
+        assert_eq!(&staged[..DEK_RECORD_LEN], &dek_rec);
+        assert!(staged[KENC_DEK_MIRROR_BYTES..].iter().all(|&b| b == 0xFF));
+
+        // Erase DEK page (page 4) + out-of-bounds page (page 5) + overflow checks.
+        compact_mirror_erase_page(&mut mirror, 4).unwrap();
+        assert!(mirror[dek_off..].iter().all(|&b| b == 0xFF));
+        assert_eq!(
+            compact_mirror_erase_page(&mut mirror, 5),
+            Err(StorageError::Io)
+        );
+        assert_eq!(
+            compact_mirror_read(&mirror, KENC_LOGICAL_FLASH_BYTES, &mut [0u8; 1]),
+            Err(StorageError::Io)
+        );
+        assert_eq!(
+            compact_mirror_write(&mut mirror, usize::MAX, &[0xFF]),
+            Err(StorageError::Io)
+        );
     }
 }
