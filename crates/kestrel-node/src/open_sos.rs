@@ -40,9 +40,18 @@ pub const DISTRESS_CANCEL_SPACING_MS: u64 = 60_000;
 pub const OPEN_ROTATION_LOCK_SECS: u32 = 72 * 3600;
 /// Post-SOS `Noise_IK` DM window anchored to the last `DISTRESS` TX (`30 min = 1,800,000 ms`).
 pub const POST_SOS_DM_WINDOW_MS: u64 = 1_800_000;
+/// Maximum concurrent uncompleted pending `Noise_IK` responder slots inside the post-SOS window
+/// (`K = 2`, approved M-2 hybrid: defeats single-key squatting and lets two honest SAR units race
+/// cleanly while bounding unpinned `SessionSlot` usage to `2/8`).
+pub const POST_SOS_PENDING_SLOTS: usize = 2;
 /// Uncompleted pending `Noise_IK` handshake TTL inside the post-SOS window (`120 s`), anchored to
 /// first admission so a single responder cannot slide the TTL forward indefinitely via retries.
 pub const POST_SOS_PENDING_HS_TTL_MS: u64 = 120_000;
+/// Per-peer cooldown (`300 s`) applied after a pending responder's `120 s` TTL expires without
+/// completing `DM_DATA` or after the victim explicitly drops that responder via
+/// [`PostSosDmWindow::drop_responder_and_reopen`].
+pub const POST_SOS_RESPONDER_COOLDOWN_MS: u64 = 300_000;
+const POST_SOS_COOLDOWN_CAP: usize = 8;
 /// High-bit disjoint generation range used for TRNG corrupt-epoch recovery (`>= 0x8000_0000`),
 /// strictly disjoint from sequential/mined generations (`0..0x7FFF_FFFF`).
 pub const OPEN_CORRUPT_GEN_BASE: u32 = 0x8000_0000;
@@ -92,7 +101,7 @@ pub const MAX_CONSECUTIVE_CANCEL_POPS: u8 = 2;
 /// before `yield_tier01` so `C-C-A` patterns cannot starve new-incident Tier 1, a `C, C, N`
 /// sequence yields 3 consecutive Tier 0/1 pops before the T2..=4 turn — guaranteeing tracked
 /// Tiers 2..=4 receive at least 1 of every 4 pops under mixed cancel + Tier 1 floods (and 1 of
-/// every 3 pops under pure Tier 1 or alternating Tier 0 / Tier 1 floods).
+/// every 3 pops under pure Tier 1 or pure Tier 0 floods).
 pub const MAX_CONSECUTIVE_TIER01_POPS: u8 = 2;
 /// Maximum Tier 1 (`DistressNewIncident`) slots protected against tracked-incident `DISTRESS`
 /// Tiers 2..=4 (`4` of `8`), so even `2` Tier 0 cancels + `4` Tier 1 new-incident frames still
@@ -653,14 +662,49 @@ impl InterrogatePeerMark {
     }
 }
 
-/// Post-SOS `Noise_IK` escalation window state (`Draft 5 §10`, fixes Departure A11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingResponderSlot {
+    responder_id: [u8; 8],
+    pending_since_ms: u64,
+    used: bool,
+}
+
+impl PendingResponderSlot {
+    const fn empty() -> Self {
+        Self {
+            responder_id: [0u8; 8],
+            pending_since_ms: 0,
+            used: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResponderCooldown {
+    responder_id: [u8; 8],
+    /// Expiry timestamp (`0` = unused).
+    until_ms: u64,
+}
+
+impl ResponderCooldown {
+    const fn empty() -> Self {
+        Self {
+            responder_id: [0u8; 8],
+            until_ms: 0,
+        }
+    }
+}
+
+/// Post-SOS `Noise_IK` escalation window state (`Draft 5 §10`, approved M-2 hybrid `(a)+(b)+(d)`
+/// with `K = 2` concurrent pending responder slots, anchored `120 s` TTL, `300 s` per-peer
+/// cooldown on uncompleted expiry / victim drop, and first-completion establishment).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PostSosDmWindow {
     open: bool,
     anchor_last_distress_ms: u64,
-    admitted_responder: Option<[u8; 8]>,
-    pending_since_ms: u64,
-    dm_established: bool,
+    pending: [PendingResponderSlot; POST_SOS_PENDING_SLOTS],
+    cooldowns: [ResponderCooldown; POST_SOS_COOLDOWN_CAP],
+    established_responder: Option<[u8; 8]>,
     protected_until_ms: u64,
 }
 
@@ -669,17 +713,97 @@ impl PostSosDmWindow {
         Self {
             open: false,
             anchor_last_distress_ms: 0,
-            admitted_responder: None,
-            pending_since_ms: 0,
-            dm_established: false,
+            pending: [PendingResponderSlot::empty(); POST_SOS_PENDING_SLOTS],
+            cooldowns: [ResponderCooldown::empty(); POST_SOS_COOLDOWN_CAP],
+            established_responder: None,
             protected_until_ms: 0,
         }
+    }
+
+    fn record_cooldown(&mut self, responder_id: [u8; 8], until_ms: u64, now_ms: u64) {
+        let clamped_until = until_ms.max(1);
+        for entry in &mut self.cooldowns {
+            if entry.until_ms != 0 && entry.responder_id == responder_id {
+                entry.until_ms = entry.until_ms.max(clamped_until);
+                return;
+            }
+        }
+        // Prefer an unused or already-expired slot, otherwise evict the earliest-expiring entry.
+        let mut target_idx = 0usize;
+        let mut earliest_until = u64::MAX;
+        for (i, entry) in self.cooldowns.iter().enumerate() {
+            if entry.until_ms == 0 || now_ms >= entry.until_ms {
+                target_idx = i;
+                break;
+            }
+            if entry.until_ms < earliest_until {
+                earliest_until = entry.until_ms;
+                target_idx = i;
+            }
+        }
+        if let Some(slot) = self.cooldowns.get_mut(target_idx) {
+            slot.responder_id = responder_id;
+            slot.until_ms = clamped_until;
+        }
+    }
+
+    fn sweep_expired_pending(&mut self, now_ms: u64) {
+        for i in 0..POST_SOS_PENDING_SLOTS {
+            let expired = self.pending.get(i).and_then(|slot| {
+                if slot.used
+                    && now_ms.saturating_sub(slot.pending_since_ms) >= POST_SOS_PENDING_HS_TTL_MS
+                {
+                    let expiry_ms = slot
+                        .pending_since_ms
+                        .saturating_add(POST_SOS_PENDING_HS_TTL_MS);
+                    Some((
+                        slot.responder_id,
+                        expiry_ms.saturating_add(POST_SOS_RESPONDER_COOLDOWN_MS),
+                    ))
+                } else {
+                    None
+                }
+            });
+            if let Some((rid, until_ms)) = expired {
+                if let Some(slot) = self.pending.get_mut(i) {
+                    *slot = PendingResponderSlot::empty();
+                }
+                self.record_cooldown(rid, until_ms, now_ms);
+            }
+        }
+    }
+
+    /// Returns `true` iff `responder_id` is currently blocked by per-peer cooldown at `now_ms`.
+    #[must_use]
+    pub fn is_on_cooldown(&self, responder_id: [u8; 8], now_ms: u64) -> bool {
+        if self
+            .cooldowns
+            .iter()
+            .any(|c| c.until_ms != 0 && c.responder_id == responder_id && now_ms < c.until_ms)
+        {
+            return true;
+        }
+        // Account for an expired-but-not-yet-swept pending slot for read-only queries.
+        self.pending.iter().any(|slot| {
+            if slot.used
+                && slot.responder_id == responder_id
+                && now_ms.saturating_sub(slot.pending_since_ms) >= POST_SOS_PENDING_HS_TTL_MS
+            {
+                let until_ms = slot
+                    .pending_since_ms
+                    .saturating_add(POST_SOS_PENDING_HS_TTL_MS)
+                    .saturating_add(POST_SOS_RESPONDER_COOLDOWN_MS);
+                now_ms < until_ms
+            } else {
+                false
+            }
+        })
     }
 
     /// Anchor or extend the post-SOS DM window on a `DISTRESS` transmission.
     pub fn on_distress_tx(&mut self, now_ms: u64) {
         self.anchor_last_distress_ms = now_ms;
-        if self.dm_established {
+        if self.established_responder.is_some() {
             // Keep the established rescue DM responder shielded while the incident stays live.
             self.protected_until_ms = now_ms.saturating_add(POST_SOS_DM_WINDOW_MS);
         } else {
@@ -691,7 +815,7 @@ impl PostSosDmWindow {
     #[must_use]
     pub const fn is_open(&self, now_ms: u64) -> bool {
         self.open
-            && !self.dm_established
+            && self.established_responder.is_none()
             && now_ms.saturating_sub(self.anchor_last_distress_ms) <= POST_SOS_DM_WINDOW_MS
     }
 
@@ -700,55 +824,77 @@ impl PostSosDmWindow {
     /// **Caller contract (M-2b):**
     /// - `responder_id` MUST be the cryptographically authenticated `NodeId` returned after
     ///   `NoiseHandshake::read_msg1` succeeds (never the cleartext wire `src_id`).
-    /// - Rejects if the window is closed/expired or a rescue DM is already established.
-    /// - Allows idempotent Msg1 retries from the SAME pending responder (lost Msg2 recovery)
+    /// - Rejects if the window is closed/expired, a rescue DM is already established, or
+    ///   `responder_id` is on per-peer cooldown (`300 s`).
+    /// - Allows up to `POST_SOS_PENDING_SLOTS` (`K = 2`) concurrent pending responders.
+    /// - Allows idempotent Msg1 retries from an ALREADY-pending responder (lost Msg2 recovery)
     ///   while keeping `pending_since_ms` anchored to first admission so one key cannot slide
     ///   the `120 s` pending TTL forward indefinitely.
-    /// - Expires an uncompleted pending responder after `POST_SOS_PENDING_HS_TTL_MS` (`120 s`).
+    /// - Expires uncompleted pending slots after `POST_SOS_PENDING_HS_TTL_MS` (`120 s`) and
+    ///   records a `POST_SOS_RESPONDER_COOLDOWN_MS` (`300 s`) cooldown for each expired peer.
     pub fn try_admit_handshake(&mut self, responder_id: [u8; 8], now_ms: u64) -> bool {
         if !self.is_open(now_ms) {
             self.open = false;
             return false;
         }
-        if let Some(cur) = self.admitted_responder {
-            if cur == responder_id {
-                // Keep `pending_since_ms` anchored to first admission so a slow spoofer
-                // cannot slide the 120 s pending TTL forward indefinitely by resending Msg1.
-                return true;
-            }
-            if now_ms.saturating_sub(self.pending_since_ms) < POST_SOS_PENDING_HS_TTL_MS {
-                return false;
-            }
+        self.sweep_expired_pending(now_ms);
+        // Idempotent retry from an already-live pending responder keeps `pending_since_ms` anchored.
+        if self
+            .pending
+            .iter()
+            .any(|s| s.used && s.responder_id == responder_id)
+        {
+            return true;
         }
-        self.admitted_responder = Some(responder_id);
-        self.pending_since_ms = now_ms;
-        self.protected_until_ms = 0;
-        true
+        if self.is_on_cooldown(responder_id, now_ms) {
+            return false;
+        }
+        if let Some(slot) = self.pending.iter_mut().find(|s| !s.used) {
+            slot.responder_id = responder_id;
+            slot.pending_since_ms = now_ms;
+            slot.used = true;
+            self.protected_until_ms = 0;
+            return true;
+        }
+        false
     }
 
-    /// Release an uncompleted pending handshake slot immediately on handshake failure/timeout.
+    /// Release an uncompleted pending handshake slot immediately on local handshake failure/timeout.
     ///
     /// **Caller contract:** Call ONLY from a local handshake timeout or local authenticated
     /// session failure for the tracked `responder_id` — NEVER trigger from an unauthenticated
     /// wire frame (so a third party cannot clear an honest responder's pending slot).
     pub fn on_handshake_failed(&mut self, responder_id: [u8; 8]) {
-        if !self.dm_established && self.admitted_responder == Some(responder_id) {
-            self.admitted_responder = None;
-            self.pending_since_ms = 0;
+        if self.established_responder.is_none() {
+            for slot in &mut self.pending {
+                if slot.used && slot.responder_id == responder_id {
+                    *slot = PendingResponderSlot::empty();
+                }
+            }
         }
     }
 
-    /// Mark the post-SOS DM established — immediately closes the window to any further Msg1
-    /// while preserving keystore LRU protection for the established rescue responder.
+    /// Mark the post-SOS DM established — immediately closes the window to any further Msg1,
+    /// clears any other pending slots, and preserves keystore LRU protection for the established
+    /// rescue responder.
     ///
     /// **Caller contract (M-2b):** Call ONLY once the first authenticated `DM_DATA` decrypt
-    /// succeeds (promoting the pending responder session) — NOT when sending Msg2, so a lost
+    /// succeeds (promoting a live pending responder session) — NOT when sending Msg2, so a lost
     /// Msg2 on LoRa still permits an idempotent Msg1 retry from the honest responder.
     pub fn on_dm_established(&mut self, responder_id: [u8; 8], now_ms: u64) -> bool {
-        if self.admitted_responder == Some(responder_id) {
-            self.dm_established = true;
+        if self.established_responder.is_some() {
+            return false;
+        }
+        self.sweep_expired_pending(now_ms);
+        if self
+            .pending
+            .iter()
+            .any(|s| s.used && s.responder_id == responder_id)
+        {
+            self.established_responder = Some(responder_id);
             self.open = false;
             self.protected_until_ms = now_ms.saturating_add(POST_SOS_DM_WINDOW_MS);
+            self.pending = [PendingResponderSlot::empty(); POST_SOS_PENDING_SLOTS];
             true
         } else {
             false
@@ -758,53 +904,98 @@ impl PostSosDmWindow {
     /// Explicitly release responder keystore protection once the responder is pinned or the
     /// incident is resolved. Does NOT close an open pending window if no DM was established.
     pub fn release_protection(&mut self) {
-        if self.dm_established {
-            self.admitted_responder = None;
+        if self.established_responder.is_some() {
+            self.established_responder = None;
             self.protected_until_ms = 0;
             self.open = false;
         } else {
-            self.admitted_responder = None;
-            self.pending_since_ms = 0;
+            self.pending = [PendingResponderSlot::empty(); POST_SOS_PENDING_SLOTS];
             self.protected_until_ms = 0;
         }
     }
 
-    /// Victim-side explicit action to drop the current (pending or established) rescue responder
-    /// and reopen the post-SOS DM window anchored at `now_ms`.
+    /// Victim-side explicit action (`M-2d`) to drop the current established (or any pending)
+    /// rescue responder, place dropped responder(s) on `300 s` cooldown, and reopen the post-SOS
+    /// DM window anchored at `now_ms`.
     pub fn drop_responder_and_reopen(&mut self, now_ms: u64) {
-        self.admitted_responder = None;
-        self.pending_since_ms = 0;
-        self.dm_established = false;
+        let until_ms = now_ms.saturating_add(POST_SOS_RESPONDER_COOLDOWN_MS);
+        if let Some(id) = self.established_responder.take() {
+            self.record_cooldown(id, until_ms, now_ms);
+        }
+        for i in 0..POST_SOS_PENDING_SLOTS {
+            let active_id = self
+                .pending
+                .get(i)
+                .and_then(|s| s.used.then_some(s.responder_id));
+            if let Some(id) = active_id {
+                if let Some(slot) = self.pending.get_mut(i) {
+                    *slot = PendingResponderSlot::empty();
+                }
+                self.record_cooldown(id, until_ms, now_ms);
+            }
+        }
         self.protected_until_ms = 0;
         self.anchor_last_distress_ms = now_ms;
         self.open = true;
     }
 
-    /// Protected responder `NodeId` whose `Observed` keystore entry must be shielded from LRU
-    /// eviction while the handshake is pending OR the established rescue DM stays within window.
+    /// All responder `NodeId`s whose `Observed` keystore entries must be shielded from LRU
+    /// eviction at `now_ms` (either the single established rescue responder, or up to `K = 2`
+    /// live pending handshake responders).
     #[must_use]
-    pub const fn protected_responder_id(&self, now_ms: u64) -> Option<[u8; 8]> {
-        if let Some(id) = self.admitted_responder {
-            if self.dm_established {
-                if now_ms <= self.protected_until_ms {
-                    return Some(id);
+    pub fn protected_responder_ids(
+        &self,
+        now_ms: u64,
+    ) -> [Option<[u8; 8]>; POST_SOS_PENDING_SLOTS] {
+        let mut out = [None; POST_SOS_PENDING_SLOTS];
+        if let Some(id) = self.established_responder {
+            if now_ms <= self.protected_until_ms {
+                if let Some(slot) = out.get_mut(0) {
+                    *slot = Some(id);
                 }
-            } else if self.is_open(now_ms)
-                && now_ms.saturating_sub(self.pending_since_ms) < POST_SOS_PENDING_HS_TTL_MS
-            {
-                return Some(id);
+            }
+            return out;
+        }
+        if !self.is_open(now_ms) {
+            return out;
+        }
+        let mut idx = 0usize;
+        for s in &self.pending {
+            if s.used && now_ms.saturating_sub(s.pending_since_ms) < POST_SOS_PENDING_HS_TTL_MS {
+                if let Some(slot) = out.get_mut(idx) {
+                    *slot = Some(s.responder_id);
+                    idx += 1;
+                }
             }
         }
-        None
+        out
+    }
+
+    /// Returns `true` iff `responder_id` is shielded from `Observed` keystore LRU eviction at `now_ms`.
+    #[must_use]
+    pub fn is_protected_responder(&self, responder_id: [u8; 8], now_ms: u64) -> bool {
+        self.protected_responder_ids(now_ms)
+            .contains(&Some(responder_id))
+    }
+
+    /// Primary protected responder `NodeId` (established responder if active, otherwise first live
+    /// pending responder). Use [`Self::protected_responder_ids`] or [`Self::is_protected_responder`]
+    /// to cover all `K = 2` concurrent pending slots.
+    #[must_use]
+    pub fn protected_responder_id(&self, now_ms: u64) -> Option<[u8; 8]> {
+        self.protected_responder_ids(now_ms)
+            .into_iter()
+            .next()
+            .flatten()
     }
 
     /// Reset when a brand-new incident activates.
     pub fn reset_for_new_incident(&mut self, now_ms: u64) {
         self.open = true;
         self.anchor_last_distress_ms = now_ms;
-        self.admitted_responder = None;
-        self.pending_since_ms = 0;
-        self.dm_established = false;
+        self.pending = [PendingResponderSlot::empty(); POST_SOS_PENDING_SLOTS];
+        self.cooldowns = [ResponderCooldown::empty(); POST_SOS_COOLDOWN_CAP];
+        self.established_responder = None;
         self.protected_until_ms = 0;
     }
 }
@@ -1536,9 +1727,10 @@ impl OpenSosEngine {
     /// Enforces pop-time fairness caps (M-1):
     /// - After `MAX_CONSECUTIVE_CANCEL_POPS` (`2`) consecutive cancel pops, yields a turn to any
     ///   waiting `DISTRESS` (`Tiers 1..=4`) frame so a 1-cancel-per-pop flood cannot starve SOS.
-    /// - After `MAX_CONSECUTIVE_TIER1_POPS` (`2`) consecutive `DistressNewIncident` pops, yields
-    ///   a turn to any waiting tracked-incident `DISTRESS` (`Tiers 2..=4`) frame so a fresh-key
-    ///   Tier-1 flood cannot starve changed fixes, challenge echoes, or keep-alives.
+    /// - After `MAX_CONSECUTIVE_TIER01_POPS` (`2`) consecutive Tier 0 + Tier 1 pops, yields a
+    ///   turn to any waiting tracked-incident `DISTRESS` (`Tiers 2..=4`) frame so fresh-key
+    ///   Tier-1 or mixed cancel + Tier-1 floods cannot starve changed fixes, challenge echoes,
+    ///   or keep-alives.
     pub fn pop_next_relay(&mut self) -> Option<QueuedOpenRelay> {
         let has_distress = self
             .relay_queue
