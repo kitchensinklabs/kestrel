@@ -1363,10 +1363,13 @@ impl<C: SerialConsole> Write for ConsoleWriter<'_, C> {
 }
 
 /// Explicit TX queue traffic class preventing boolean-flag collisions across PRs
-/// (`Local`, `Relay`, `Bridge`, `Recovery`, `RecoveryReply`).
+/// (`Local`, `SosEmergency`, `Relay`, `Bridge`, `Recovery`, `RecoveryReply`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TxClass {
     Local,
+    /// Active SOS rendezvous emergency frame (`DISTRESS`, `DISTRESS_KEY`, `DISTRESS_CANCEL`,
+    /// `INTERROGATE` answer, or post-SOS rescue DM Msg2 under resolved `§4.0a` assumed region).
+    SosEmergency,
     Relay,
     Bridge,
     Recovery,
@@ -1376,7 +1379,15 @@ pub(crate) enum TxClass {
 impl TxClass {
     #[inline]
     const fn is_local(self) -> bool {
-        matches!(self, Self::Local | Self::Recovery | Self::RecoveryReply)
+        matches!(
+            self,
+            Self::Local | Self::SosEmergency | Self::Recovery | Self::RecoveryReply
+        )
+    }
+
+    #[inline]
+    const fn is_sos_emergency(self) -> bool {
+        matches!(self, Self::SosEmergency)
     }
 
     #[inline]
@@ -7593,14 +7604,28 @@ impl<
     }
 
     fn drain_tx_queue(&mut self, now: u64) {
-        if self.fault_mode.is_some()
-            || (!self.ble_only && (!self.radio_ready || !self.region_configured))
-        {
+        if self.fault_mode.is_some() || (!self.ble_only && !self.radio_ready) {
+            return;
+        }
+        // RFC-0004 §4.0 / §4.0a defense-in-depth:
+        // When `region_configured == false` on a LoRa board, ALL ordinary frames (`Local`,
+        // `Relay`, `Bridge`, `Recovery`, `RecoveryReply`) remain 100% receive-only blocked.
+        // ONLY `TxClass::SosEmergency` frames from an active SOS incident / pending cancel with a
+        // resolved §4.0a rendezvous preset may drain on LoRa!
+        let sos_assumed_rf_ok = !self.ble_only
+            && !self.region_configured
+            && (self.open_sos.is_distress_active()
+                || self.open_sos.has_pending_cancel()
+                || self.open_sos.assumed_region().is_some());
+        if !self.ble_only && !self.region_configured && !sos_assumed_rf_ok {
             return;
         }
         let mut ready_idx = None;
         for (i, slot) in self.tx_queue.iter().enumerate() {
-            if slot.used && now >= slot.send_at_ms {
+            if slot.used
+                && now >= slot.send_at_ms
+                && (self.ble_only || self.region_configured || slot.tx_class.is_sos_emergency())
+            {
                 ready_idx = Some(i);
                 break;
             }
@@ -7654,10 +7679,15 @@ impl<
                     }
                     return;
                 }
-                if !self
-                    .region
-                    .allows_frame_dwell(frame.len(), self.lora_cfg.preamble_syms)
-                {
+                let effective_region = if !self.region_configured && tx_class.is_sos_emergency() {
+                    self.open_sos.assumed_region().map_or(
+                        RegionProfile::for_region(RegionId::Us915Wide500k),
+                        |(r, _)| RegionProfile::for_region(r),
+                    )
+                } else {
+                    self.region
+                };
+                if !effective_region.allows_frame_dwell(frame.len(), self.lora_cfg.preamble_syms) {
                     if tx_class.is_recovery_reply() && reply_want_ack {
                         let match_g = (tag == "SKD_DM").then_some(reply_group_idx);
                         if skd_reply_ledger_on_cancel(
@@ -7722,7 +7752,12 @@ impl<
                     );
                     return;
                 }
-                let budget_ok = if is_bridge {
+                let budget_ok = if !self.region_configured && tx_class.is_sos_emergency() {
+                    // RFC-0004 §4.0a: board has no persisted `region.bin` (`lora_tx_enabled == false`)
+                    // so ordinary traffic stays blocked, while resolved SOS emergency TX proceeds on
+                    // the rendezvous preset (still subject to dwell check above and CAD below).
+                    true
+                } else if is_bridge {
                     self.node.can_transmit_ble_bridge_airtime(frame.len())
                 } else {
                     self.node.can_transmit_airtime(frame.len(), is_local)
@@ -9931,8 +9966,11 @@ impl<
                 plaintext_len,
             } => {
                 // Post-SOS DM escalation (M-2b): close pending window & promote rescue responder
-                // protection ONLY on first authenticated DM_DATA decrypt (never on Msg2 send).
-                let _ = self.open_sos.dm_window_mut().on_dm_established(src_id, now);
+                // protection ONLY on first authenticated DM_DATA decrypt (never on Msg2 send),
+                // and elevate its DM session to Tier 3 (`local_engaged`) so strangers cannot evict it.
+                if self.open_sos.dm_window_mut().on_dm_established(src_id, now) {
+                    let _ = self.node.mark_dm_session_local_engaged(&src_id, now);
+                }
                 // Any authenticated DM_DATA from `src_id` proves bidirectional DM liveness; clear
                 // any stale `unacked_reply` downgrade (SenderKeyRequested is a separate RxEvent
                 // variant, so spamming SenderKeyReq cannot clear the mark).
@@ -11016,7 +11054,10 @@ impl<
         let msg = body.get(1..).unwrap_or(&[]);
 
         if stage == HS_STAGE_MSG1 {
-            if reply_slot.is_none() && self.is_tx_blocked_region_unset() {
+            let sos_assumed_dm_ok = self.open_sos.is_distress_active()
+                && self.open_sos.assumed_region().is_some()
+                && self.open_sos.dm_window().is_open(now);
+            if reply_slot.is_none() && self.is_tx_blocked_region_unset() && !sos_assumed_dm_ok {
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL RX_ONLY] ignored_dm_hs_msg1 peer={} reason=region_unset",
@@ -11053,23 +11094,6 @@ impl<
                 );
                 return;
             };
-            // Post-SOS DM escalation window (`RFC-0001 SG-9`, `M-2`): while the victim's post-SOS
-            // window is open, gate unpinned responder Msg1 admissions through `PostSosDmWindow`
-            // (pinned peers always bypass the window).
-            if self.open_sos.dm_window().is_open(now)
-                && !peer.pinned
-                && !self
-                    .open_sos
-                    .dm_window_mut()
-                    .try_admit_handshake(peer.node_id, now)
-            {
-                let _ = writeln!(
-                    ConsoleWriter(&mut self.console),
-                    "[KESTREL HS_ERR] post_sos_window_busy peer={}",
-                    src_str
-                );
-                return;
-            }
             let mut e_priv = [0u8; 32];
             if self.rng.fill_bytes(&mut e_priv).is_err() {
                 return;
@@ -11092,6 +11116,8 @@ impl<
             // Security (`KA-11`, `KA-45`): bind immutable frame header `frame[6..26]` (including
             // `epoch` and `seq`) into Noise_IK handshake hash so an A2 replayer cannot rewrite
             // `(epoch, seq)` on a recorded Msg1 to bypass the replay watermark!
+            // Verify Msg1 AEAD BEFORE touching `PostSosDmWindow` so unauthenticated spoofing of
+            // an honest rescuer's `src_id` can NEVER occupy a pending slot or trigger a cooldown.
             if hs.read_msg1_bound(imm_hdr, msg, &mut pt).is_err() {
                 e_priv.zeroize();
                 self.node.record_handshake_error();
@@ -11103,6 +11129,27 @@ impl<
                 return;
             }
             e_priv.zeroize();
+
+            // Post-SOS DM escalation window (`RFC-0001 SG-9`, `M-2`): while the victim's post-SOS
+            // window is open, gate authenticated unpinned responder Msg1 admissions through
+            // `PostSosDmWindow` (pinned peers always bypass the window).
+            // Note: we deliberately do NOT call `on_handshake_failed` on local `TableFull` or
+            // CAD-busy drops so an honest SAR is never put on a 300 s cooldown for the victim's
+            // own local resource or radio state.
+            if self.open_sos.dm_window().is_open(now)
+                && !peer.pinned
+                && !self
+                    .open_sos
+                    .dm_window_mut()
+                    .try_admit_handshake(peer.node_id, now)
+            {
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL HS_ERR] post_sos_window_busy peer={}",
+                    src_str
+                );
+                return;
+            }
 
             // KC-47: Simultaneous pairing tie-breaker across both owner and recovery handshake
             // slots. If both sides initiated Msg1 within one RTT, compare NodeIds deterministically:
@@ -11234,6 +11281,25 @@ impl<
                     let _ = self.enqueue_ble_tx_target(rs, f, "BLE_HS_MSG2");
                 } else if !self.is_tx_blocked_region_unset() {
                     self.enqueue_tx(f, now.saturating_add(780), "DM_HS_MSG2");
+                } else if sos_assumed_dm_ok && self.radio_ready {
+                    for slot in &mut self.tx_queue {
+                        if !slot.used {
+                            slot.used = true;
+                            slot.tx_class = TxClass::SosEmergency;
+                            slot.cad_retries = 0;
+                            slot.reply_group_idx = 0;
+                            slot.reply_want_ack = false;
+                            slot.dst_peer_id = peer.node_id;
+                            slot.relay_grant = RelayGrant::None;
+                            slot.len = f.len();
+                            slot.send_at_ms = now.saturating_add(780);
+                            slot.tag = "SOS_DM_MSG2";
+                            if let Some(dst) = slot.buf.get_mut(..f.len()) {
+                                dst.copy_from_slice(f);
+                            }
+                            break;
+                        }
+                    }
                 }
             }
             // KA-02 / KC-06: Only distribute Mode A sender keys immediately if this session is
@@ -16548,7 +16614,14 @@ impl<
 
     /// Victim-side explicit action to drop the current rescue responder and reopen the post-SOS DM window.
     pub fn drop_sos_responder_and_reopen(&mut self, now: u64) {
+        let prev_est = self.open_sos.dm_window().established_responder();
         self.open_sos.dm_window_mut().drop_responder_and_reopen(now);
+        if let Some(prev_id) = prev_est {
+            let pinned = self.node.keystore().get(&prev_id).is_some_and(|r| r.pinned);
+            if !pinned {
+                let _ = self.node.remove_dm_session(&prev_id);
+            }
+        }
         self.display_dirty = true;
         let _ = writeln!(
             ConsoleWriter(&mut self.console),
@@ -16817,7 +16890,7 @@ impl<
                     for slot in &mut self.tx_queue {
                         if !slot.used {
                             slot.used = true;
-                            slot.tx_class = TxClass::Local;
+                            slot.tx_class = TxClass::SosEmergency;
                             slot.cad_retries = 0;
                             slot.reply_group_idx = 0;
                             slot.reply_want_ack = false;
@@ -16972,6 +17045,35 @@ impl<
             if let Some(slice) = cancel_buf.get(..n) {
                 let res = self.current_distress_rf_resolution(now);
                 let _ = self.enqueue_open_distress_frame(slice, res, now, "SOS_CANCEL");
+            }
+        }
+
+        // 5b. Restore configured normal LoRa preset once SOS & all cancel repeats have finished.
+        if !self.ble_only
+            && self.region_configured
+            && !self.open_sos.is_distress_active()
+            && !self.open_sos.has_pending_cancel()
+            && !self
+                .tx_queue
+                .iter()
+                .any(|s| s.used && s.tx_class.is_sos_emergency())
+        {
+            let target_freq = self.region.frequency_hz;
+            let target_sf = self.region.spreading_factor;
+            let target_bw = self.region.bandwidth_khz;
+            if self.lora_cfg.frequency_hz != target_freq
+                || self.lora_cfg.spreading_factor != target_sf
+                || (self.lora_cfg.bandwidth_khz - target_bw).abs() > 0.1
+            {
+                let mut rcfg = self.lora_cfg;
+                rcfg.frequency_hz = target_freq;
+                rcfg.bandwidth_khz = target_bw;
+                rcfg.spreading_factor = target_sf;
+                rcfg.coding_rate_denom = self.region.coding_rate_denom;
+                if self.radio.configure(&rcfg).is_ok() {
+                    self.lora_cfg = rcfg;
+                    self.radio_ready = true;
+                }
             }
         }
 

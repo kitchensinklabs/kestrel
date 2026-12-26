@@ -54,7 +54,8 @@ pub const POST_SOS_RESPONDER_COOLDOWN_MS: u64 = 300_000;
 /// Minimum spacing (`10 s`) between idempotent same-ID `Noise_IK` Msg1 retries inside a live
 /// pending slot, bounding single-ID Msg2 amplification while preserving lost-Msg2 recovery.
 pub const POST_SOS_PENDING_RETRY_MIN_GAP_MS: u64 = 10_000;
-const POST_SOS_COOLDOWN_CAP: usize = POST_SOS_PENDING_SLOTS * 4;
+/// Bounded per-peer cooldown table capacity (`4 × K`, = 8 entries at `K = 2`).
+pub const POST_SOS_COOLDOWN_CAP: usize = POST_SOS_PENDING_SLOTS * 4;
 /// High-bit disjoint generation range used for TRNG corrupt-epoch recovery (`>= 0x8000_0000`),
 /// strictly disjoint from sequential/mined generations (`0..0x7FFF_FFFF`).
 pub const OPEN_CORRUPT_GEN_BASE: u32 = 0x8000_0000;
@@ -706,6 +707,7 @@ impl ResponderCooldown {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PostSosDmWindow {
     open: bool,
+    dm_established: bool,
     anchor_last_distress_ms: u64,
     pending: [PendingResponderSlot; POST_SOS_PENDING_SLOTS],
     cooldowns: [ResponderCooldown; POST_SOS_COOLDOWN_CAP],
@@ -717,6 +719,7 @@ impl PostSosDmWindow {
     const fn closed() -> Self {
         Self {
             open: false,
+            dm_established: false,
             anchor_last_distress_ms: 0,
             pending: [PendingResponderSlot::empty(); POST_SOS_PENDING_SLOTS],
             cooldowns: [ResponderCooldown::empty(); POST_SOS_COOLDOWN_CAP],
@@ -806,11 +809,18 @@ impl PostSosDmWindow {
     }
 
     /// Anchor or extend the post-SOS DM window on a `DISTRESS` transmission.
+    ///
+    /// Once a rescue DM has been established during this incident (`dm_established == true`),
+    /// subsequent `DISTRESS` transmissions NEVER reopen the window — even after
+    /// [`Self::release_protection`] clears Observed-partition protection (only an explicit
+    /// [`Self::drop_responder_and_reopen`] or a brand-new incident reopens it).
     pub fn on_distress_tx(&mut self, now_ms: u64) {
         self.anchor_last_distress_ms = now_ms;
-        if self.established_responder.is_some() {
-            // Keep the established rescue DM responder shielded while the incident stays live.
-            self.protected_until_ms = now_ms.saturating_add(POST_SOS_DM_WINDOW_MS);
+        if self.dm_established {
+            // Keep the established rescue DM responder shielded while protection is still active.
+            if self.established_responder.is_some() {
+                self.protected_until_ms = now_ms.saturating_add(POST_SOS_DM_WINDOW_MS);
+            }
         } else {
             self.open = true;
         }
@@ -820,7 +830,7 @@ impl PostSosDmWindow {
     #[must_use]
     pub const fn is_open(&self, now_ms: u64) -> bool {
         self.open
-            && self.established_responder.is_none()
+            && !self.dm_established
             && now_ms.saturating_sub(self.anchor_last_distress_ms) <= POST_SOS_DM_WINDOW_MS
     }
 
@@ -879,7 +889,7 @@ impl PostSosDmWindow {
     /// session failure for the tracked `responder_id` — NEVER trigger from an unauthenticated
     /// wire frame (so a third party cannot clear or cool down an honest responder's pending slot).
     pub fn on_handshake_failed(&mut self, responder_id: [u8; 8], now_ms: u64) {
-        if self.established_responder.is_some() {
+        if self.dm_established {
             return;
         }
         self.sweep_expired_pending(now_ms);
@@ -918,6 +928,7 @@ impl PostSosDmWindow {
             .iter()
             .any(|s| s.used && s.responder_id == responder_id)
         {
+            self.dm_established = true;
             self.established_responder = Some(responder_id);
             self.open = false;
             self.protected_until_ms = now_ms.saturating_add(POST_SOS_DM_WINDOW_MS);
@@ -928,10 +939,16 @@ impl PostSosDmWindow {
         }
     }
 
-    /// Explicitly release responder keystore protection once the responder is pinned or the
-    /// incident is resolved. Does NOT close an open pending window if no DM was established.
+    /// Explicitly release responder keystore protection once the responder is pinned in
+    /// `KeyStore` or the incident is resolved.
+    ///
+    /// **Contrast with [`Self::drop_responder_and_reopen`]:** `release_protection` is the
+    /// non-punitive path (applies **no** `300 s` cooldown). If a rescue DM was established, it
+    /// clears only `established_responder` and `protected_until_ms` while keeping `dm_established`
+    /// set and `open = false` so subsequent `DISTRESS` transmissions NEVER reopen the window.
+    /// Use [`Self::drop_responder_and_reopen`] when the victim actively rejects a responder.
     pub fn release_protection(&mut self) {
-        if self.established_responder.is_some() {
+        if self.dm_established {
             self.established_responder = None;
             self.protected_until_ms = 0;
             self.open = false;
@@ -939,6 +956,23 @@ impl PostSosDmWindow {
             self.pending = [PendingResponderSlot::empty(); POST_SOS_PENDING_SLOTS];
             self.protected_until_ms = 0;
         }
+    }
+
+    /// Close the post-SOS DM escalation window on deliberate local incident cancel (`cancel_incident`).
+    /// Clears pending slots and prevents further unpinned Msg1 admissions while preserving any
+    /// already-installed DM session in `KestrelNode`.
+    pub fn close_on_cancel(&mut self) {
+        self.open = false;
+        self.dm_established = false;
+        self.pending = [PendingResponderSlot::empty(); POST_SOS_PENDING_SLOTS];
+        self.established_responder = None;
+        self.protected_until_ms = 0;
+    }
+
+    /// Currently established rescue responder `NodeId`, if any.
+    #[must_use]
+    pub const fn established_responder(&self) -> Option<[u8; 8]> {
+        self.established_responder
     }
 
     /// Victim-side explicit action (`M-2d`) to drop the current established (or any still-live
@@ -965,6 +999,7 @@ impl PostSosDmWindow {
                 self.record_cooldown(id, until_ms, now_ms);
             }
         }
+        self.dm_established = false;
         self.protected_until_ms = 0;
         self.anchor_last_distress_ms = now_ms;
         self.open = true;
@@ -979,10 +1014,12 @@ impl PostSosDmWindow {
         now_ms: u64,
     ) -> [Option<[u8; 8]>; POST_SOS_PENDING_SLOTS] {
         let mut out = [None; POST_SOS_PENDING_SLOTS];
-        if let Some(id) = self.established_responder {
-            if now_ms <= self.protected_until_ms {
-                if let Some(slot) = out.get_mut(0) {
-                    *slot = Some(id);
+        if self.dm_established {
+            if let Some(id) = self.established_responder {
+                if now_ms <= self.protected_until_ms {
+                    if let Some(slot) = out.get_mut(0) {
+                        *slot = Some(id);
+                    }
                 }
             }
             return out;
@@ -1023,6 +1060,7 @@ impl PostSosDmWindow {
     /// Reset when a brand-new incident activates.
     pub fn reset_for_new_incident(&mut self, now_ms: u64) {
         self.open = true;
+        self.dm_established = false;
         self.anchor_last_distress_ms = now_ms;
         self.pending = [PendingResponderSlot::empty(); POST_SOS_PENDING_SLOTS];
         self.cooldowns = [ResponderCooldown::empty(); POST_SOS_COOLDOWN_CAP];
@@ -1380,8 +1418,15 @@ impl OpenSosEngine {
         self.pending_challenge_echo = None;
         self.cancel_repeats_remaining = DISTRESS_CANCEL_REPEATS;
         self.next_cancel_due_ms = Some(now_ms);
+        self.dm_window.close_on_cancel();
         self.persist(storage)?;
         Ok(true)
+    }
+
+    /// Returns `true` while signed `DISTRESS_CANCEL` repeats are still scheduled for TX.
+    #[must_use]
+    pub const fn has_pending_cancel(&self) -> bool {
+        self.cancel_repeats_remaining > 0
     }
 
     /// Notify that a first GNSS fix arrived during an active incident (triggers 1 immediate beacon).

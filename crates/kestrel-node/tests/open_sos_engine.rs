@@ -29,9 +29,9 @@ use kestrel_node::open_sos::{
     AssumedRegionSource, InterrogateAction, OpenDropReason, OpenRelayTier, OpenRxOutcome,
     OpenSosEngine, DISTRESS_CANCEL_ORIGIN_BURST, DISTRESS_CANCEL_ORIGIN_REFILL_MS,
     DISTRESS_KEEPALIVE_THIN_MS, DISTRESS_ORIGIN_BUCKET_BURST, MAX_QUEUED_DISTRESS_CANCELS,
-    OPEN_CORRUPT_GEN_BASE, OPEN_ROTATION_LOCK_SECS, OPEN_SOS_STORAGE_KEY, POST_SOS_DM_WINDOW_MS,
-    POST_SOS_PENDING_HS_TTL_MS, POST_SOS_PENDING_RETRY_MIN_GAP_MS, POST_SOS_PENDING_SLOTS,
-    POST_SOS_RESPONDER_COOLDOWN_MS,
+    OPEN_CORRUPT_GEN_BASE, OPEN_ROTATION_LOCK_SECS, OPEN_SOS_STORAGE_KEY, POST_SOS_COOLDOWN_CAP,
+    POST_SOS_DM_WINDOW_MS, POST_SOS_PENDING_HS_TTL_MS, POST_SOS_PENDING_RETRY_MIN_GAP_MS,
+    POST_SOS_PENDING_SLOTS, POST_SOS_RESPONDER_COOLDOWN_MS,
 };
 
 struct StubRng {
@@ -2360,6 +2360,13 @@ fn pr2_m1_distress_cancel_flood_cannot_evict_victim_distress_or_exceed_cancel_ca
 
 #[test]
 fn pr2_m2_post_sos_dm_window_retry_timeout_and_established_protection() {
+    // Pin ruled M-2 hybrid constants as exact literals so accidental parameter drift fails fast.
+    assert_eq!(POST_SOS_PENDING_SLOTS, 2);
+    assert_eq!(POST_SOS_PENDING_HS_TTL_MS, 120_000);
+    assert_eq!(POST_SOS_RESPONDER_COOLDOWN_MS, 300_000);
+    assert_eq!(POST_SOS_PENDING_RETRY_MIN_GAP_MS, 10_000);
+    assert_eq!(POST_SOS_COOLDOWN_CAP, 8);
+
     let mut storage = MemSecureStorage::new();
     let mut rng = StubRng::new(0x1010_2020);
     let mut engine = OpenSosEngine::boot_from_storage(&mut storage, &mut rng, 0).unwrap();
@@ -2582,6 +2589,96 @@ fn pr2_m2_post_sos_dm_window_retry_timeout_and_established_protection() {
         edge_engine.dm_window().protected_responder_id(t_past_30m),
         None
     );
+
+    // Pin PR #49 follow-ups:
+    // (1) Establishing slot 0 clears slot 1 WITHOUT applying cooldown to slot 1 — verified by
+    //     calling drop_responder_and_reopen while slot 1 would still be < 120 s old if not cleared
+    //     (kills any mutant that omits clearing `self.pending` inside `on_dm_established`!).
+    // (2) Exercise slot 1 directly for BOTH `on_dm_established` (clearing slot 0) AND
+    //     `on_handshake_failed` (cooling down slot 1 while keeping slot 0 protected).
+    // (3) Deliberate `cancel_incident` closes the post-SOS DM window immediately.
+    let mut slot_eng = OpenSosEngine::boot_from_storage(&mut storage, &mut rng, 0).unwrap();
+    slot_eng
+        .activate_incident([0xD4; 8], false, 1_000, &mut storage)
+        .unwrap();
+    let r_slot0 = [0xB0; 8];
+    let r_slot1 = [0xB1; 8];
+    let r_slot1b = [0xB2; 8];
+    assert!(slot_eng.dm_window_mut().try_admit_handshake(r_slot0, 2_000));
+    assert!(slot_eng.dm_window_mut().try_admit_handshake(r_slot1, 3_000));
+    assert!(slot_eng.dm_window_mut().on_dm_established(r_slot0, 5_000));
+    // Reopen at t = 10_000 (r_slot1 was admitted at 3_000, only 7 s ago!). If on_dm_established
+    // failed to clear pending slot 1, drop_responder_and_reopen would slap r_slot1 with a 300 s cooldown!
+    slot_eng.dm_window_mut().drop_responder_and_reopen(10_000);
+    assert!(slot_eng.dm_window().is_on_cooldown(r_slot0, 10_001));
+    assert!(
+        !slot_eng.dm_window().is_on_cooldown(r_slot1, 10_001),
+        "on_dm_established must clear other pending slots so later reopen never cools them down"
+    );
+    // Now fill slot 0 (`r_slot1`) and slot 1 (`r_slot1b`), fail slot 1 directly, and verify
+    // slot 0 stays protected while slot 1 enters 300 s cooldown.
+    assert!(slot_eng
+        .dm_window_mut()
+        .try_admit_handshake(r_slot1, 11_000));
+    assert!(slot_eng
+        .dm_window_mut()
+        .try_admit_handshake(r_slot1b, 12_000));
+    slot_eng
+        .dm_window_mut()
+        .on_handshake_failed(r_slot1b, 15_000);
+    assert!(slot_eng.dm_window().is_protected_responder(r_slot1, 15_001));
+    assert!(!slot_eng
+        .dm_window()
+        .is_protected_responder(r_slot1b, 15_001));
+    assert!(slot_eng.dm_window().is_on_cooldown(r_slot1b, 15_001));
+    // Now admit a fresh responder `[0xB3; 8]` into slot 1 and establish FROM SLOT 1!
+    let r_slot1_win = [0xB3; 8];
+    assert!(slot_eng
+        .dm_window_mut()
+        .try_admit_handshake(r_slot1_win, 16_000));
+    assert!(slot_eng
+        .dm_window_mut()
+        .on_dm_established(r_slot1_win, 18_000));
+    assert_eq!(
+        slot_eng.dm_window().established_responder(),
+        Some(r_slot1_win)
+    );
+    assert!(!slot_eng.dm_window().is_protected_responder(r_slot1, 18_001));
+    // Reopen at t = 20_000: slot 0 (`r_slot1`) must NOT be on cooldown (it was cleared on slot-1 establish!).
+    slot_eng.dm_window_mut().drop_responder_and_reopen(20_000);
+    assert!(!slot_eng.dm_window().is_on_cooldown(r_slot1, 20_001));
+    assert!(slot_eng.dm_window().is_on_cooldown(r_slot1_win, 20_001));
+    assert!(slot_eng.dm_window().is_open(20_001));
+    // Pin C-8 regression fix: establish -> release_protection() -> on_distress_tx(t) MUST keep
+    // the window closed so a later DISTRESS beacon cannot reopen admission to a new responder!
+    let mut rel_eng = OpenSosEngine::boot_from_storage(&mut storage, &mut rng, 0).unwrap();
+    rel_eng
+        .activate_incident([0xD5; 8], false, 1_000, &mut storage)
+        .unwrap();
+    let r_pin = [0xC0; 8];
+    let r_intruder = [0xC1; 8];
+    assert!(rel_eng.dm_window_mut().try_admit_handshake(r_pin, 2_000));
+    assert!(rel_eng.dm_window_mut().on_dm_established(r_pin, 3_000));
+    rel_eng.dm_window_mut().release_protection();
+    rel_eng.dm_window_mut().on_distress_tx(10_000);
+    assert!(
+        !rel_eng.dm_window().is_open(10_001),
+        "on_distress_tx after release_protection MUST NOT reopen an already-established incident window"
+    );
+    assert!(!rel_eng
+        .dm_window_mut()
+        .try_admit_handshake(r_intruder, 10_002));
+    assert_eq!(rel_eng.dm_window().protected_responder_id(10_002), None);
+    assert!(!rel_eng
+        .dm_window_mut()
+        .on_dm_established(r_intruder, 10_003));
+
+    // Deliberate cancel_incident MUST close the post-SOS DM window immediately!
+    assert!(slot_eng.cancel_incident(25_000, &mut storage).unwrap());
+    assert!(!slot_eng.dm_window().is_open(25_001));
+    assert!(!slot_eng
+        .dm_window_mut()
+        .try_admit_handshake([0xB4; 8], 25_002));
 }
 
 #[test]

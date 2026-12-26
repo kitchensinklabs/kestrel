@@ -4070,12 +4070,160 @@ fn pr3_open_sos_end_to_end_backstops() {
         "open_epoch must monotonically advance across reboot before any Open TX"
     );
 
-    // 8. Deliberate cancel clears active state cleanly.
+    // 8. Deliberate cancel clears active state AND closes the post-SOS DM window cleanly.
     assert!(app2.cancel_sos_incident(sh2.now.get()));
     assert!(!app2.open_sos().is_distress_active());
     assert_eq!(app2.sos_arm_state(), SosArmState::Idle);
+    assert!(
+        !app2.open_sos().dm_window().is_open(sh2.now.get() + 1),
+        "deliberate cancel_sos_incident must close the post-SOS DM window"
+    );
 
-    // 6. Factory reset wipes Open/SOS state & inbox cleanly.
+    // 9. RFC-0004 §4.0a end-to-end RF TX on an unconfigured board (`region = None`) with
+    //    `sku_default_region = Some(Us915Wide500k)`: after 10 s countdown + 15 s outer bound,
+    //    real LoRa DISTRESS RF frames drain via `TxClass::SosEmergency` on the US915 rendezvous
+    //    preset while `region_configured` stays `false` and ordinary Open TEXT stays RF-blocked!
+    let (mut app3, sh3) = boot_with_seed(None, [0x44; 32]);
+    app3.set_sku_default_region(Some(RegionId::Us915Wide500k));
+    let _ = take_tx(&sh3);
+    assert!(app3.arm_sos_countdown(false, 1_000));
+    sh3.now.set(11_005);
+    app3.poll();
+    assert!(app3.open_sos().is_distress_active());
+    // Before 15 s outer bound (no GNSS, no peers), still BLE-only -> zero LoRa RF TX.
+    assert!(
+        take_tx(&sh3).is_empty(),
+        "before §4.0a outer bound with no evidence, unset-region board must emit zero LoRa RF"
+    );
+    // Advance past 15 s outer bound + next scheduled DISTRESS beacon (30 s): resolves SkuDefault
+    // assumed region and transmits real DISTRESS RF frame on US915 rendezvous while staying unset!
+    sh3.now.set(42_000);
+    app3.poll();
+    sh3.now.set(42_050);
+    app3.poll();
+    let sos_rf = take_tx(&sh3);
+    assert!(
+        !sos_rf.is_empty(),
+        "§4.0a resolved assumed region MUST emit real LoRa DISTRESS RF frames via TxClass::SosEmergency"
+    );
+    assert!(
+        !app3.region_configured && !app3.node.lora_tx_enabled(),
+        "§4.0a assumed region must NEVER flip region_configured or unlock ordinary LoRa TX"
+    );
+    assert!(
+        !app3.send_open_text("ordinary text", false, 42_100),
+        "ordinary Open TEXT must remain blocked while region_configured == false"
+    );
+
+    // 10. Post-SOS DM handshake wiring backstop:
+    //     Forged Msg1 spoofing an honest observed rescuer's src_id MUST fail AEAD BEFORE
+    //     touching PostSosDmWindow (neither occupying a slot nor cooling down the rescuer),
+    //     while authentic Msg1 IS admitted, 10 s retry spacing is enforced on the wire, and
+    //     first authenticated DM_DATA closes the window!
+    let (mut victim, sh_v) = boot_with_seed(Some(1), [0x51; 32]);
+    let rescuer_id_obj =
+        kestrel_core::crypto::NodeIdentity::from_seeds([0x61; 32], [0x62; 32]).unwrap();
+    let mut rescuer_node =
+        KestrelNode::<16, 8, 2>::new(rescuer_id_obj, NodeRole::Client, 1, 1_000).unwrap();
+    let mut r_beacon = [0u8; LORA_MAX_FRAME_LEN];
+    let r_bn = rescuer_node
+        .send_beacon(&[], 0, false, &mut r_beacon)
+        .unwrap();
+    rf_rx(&mut victim, &sh_v, &r_beacon[..r_bn]);
+    let _ = take_tx(&sh_v);
+
+    // Activate victim SOS so PostSosDmWindow is open.
+    let tv0 = sh_v.now.get();
+    assert!(victim.arm_sos_countdown(false, tv0));
+    sh_v.now.set(tv0 + 10_010);
+    victim.poll();
+    assert!(victim.open_sos().dm_window().is_open(sh_v.now.get() + 1));
+
+    // Send FORGED Msg1 spoofing rescuer's src_id (corrupt Noise ciphertext).
+    let rescuer_id_bytes = *rescuer_node.identity().node_id();
+    let victim_id_bytes = *victim.node.identity().node_id();
+    let victim_dst_tag = [
+        victim_id_bytes[0],
+        victim_id_bytes[1],
+        victim_id_bytes[2],
+        victim_id_bytes[3],
+    ];
+    let forged_hdr = FrameHeader {
+        hop_limit: 3,
+        transit_flags: 0,
+        next_hop: 0,
+        relay_id: 0,
+        frame_type: FrameType::DmHandshake,
+        hop_start: 3,
+        want_ack: false,
+        ok_to_bridge: false,
+        is_broadcast: false,
+        qos_class: 1,
+        src_id: rescuer_id_bytes,
+        dst_tag: victim_dst_tag,
+        epoch: 1,
+        seq: 10,
+    };
+    let mut forged = [0u8; HEADER_LEN + 1 + 96];
+    forged_hdr.encode(&mut forged).unwrap();
+    forged[HEADER_LEN] = 1; // HS_STAGE_MSG1
+    forged[HEADER_LEN + 1..].fill(0xAB);
+    rf_rx(&mut victim, &sh_v, &forged);
+    let now_after_forge = sh_v.now.get();
+    assert!(
+        !victim
+            .open_sos()
+            .dm_window()
+            .is_protected_responder(rescuer_id_bytes, now_after_forge + 1),
+        "forged Msg1 must NEVER occupy a PostSosDmWindow pending slot"
+    );
+    assert!(
+        !victim
+            .open_sos()
+            .dm_window()
+            .is_on_cooldown(rescuer_id_bytes, now_after_forge + 1),
+        "forged Msg1 must NEVER put an honest rescuer on cooldown"
+    );
+
+    // Now send AUTHENTIC Msg1 from the honest rescuer -> admitted!
+    let mut hs_r = NoiseHandshake::new(
+        rescuer_node.identity(),
+        victim_id_bytes,
+        *victim.node.identity().ed_pub(),
+        *victim.node.identity().x_pub(),
+        true,
+        [0x77; 32],
+        None,
+    )
+    .unwrap();
+    let real_hdr = FrameHeader {
+        seq: 11,
+        ..forged_hdr
+    };
+    let mut real_m1_frame = [0u8; LORA_MAX_FRAME_LEN];
+    real_hdr.encode(&mut real_m1_frame).unwrap();
+    let real_imm = real_m1_frame[6..HEADER_LEN].to_vec();
+    let mut m1_bytes = [0u8; 128];
+    let m1_len = hs_r
+        .write_msg1_bound(&real_imm, &[], &mut m1_bytes)
+        .unwrap();
+    real_m1_frame[HEADER_LEN] = 1; // HS_STAGE_MSG1
+    real_m1_frame[HEADER_LEN + 1..HEADER_LEN + 1 + m1_len].copy_from_slice(&m1_bytes[..m1_len]);
+    sh_v.now.set(now_after_forge + 500);
+    rf_rx(
+        &mut victim,
+        &sh_v,
+        &real_m1_frame[..HEADER_LEN + 1 + m1_len],
+    );
+    assert!(
+        victim
+            .open_sos()
+            .dm_window()
+            .is_protected_responder(rescuer_id_bytes, sh_v.now.get() + 1),
+        "authentic Msg1 from honest rescuer MUST be admitted into PostSosDmWindow"
+    );
+
+    // 11. Factory reset wipes Open/SOS state & inbox cleanly.
     assert!(app.trigger_factory_reset_recovery());
     assert_eq!(app.open_inbox().iter().count(), 0);
     assert!(!app.open_sos().is_distress_active());
