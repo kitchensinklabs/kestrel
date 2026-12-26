@@ -660,6 +660,11 @@ fn pr1_b1_strict_ed25519_negative_vectors_and_spec_rulings() {
         kestrel_core::open::verify_open_signature(&parsed_a, &frame_a),
         Err(CryptoError::InvalidSignature)
     );
+    // Also route Vector (a) through verify_open_frame at the real text PoW floor (id12 has >= 12 bits).
+    assert_eq!(
+        verify_open_frame(&frame_a, LORA_MAX_FRAME_LEN, OPEN_TEXT_POW_MIN_BITS),
+        Err(CryptoError::InvalidSignature)
+    );
 
     // Pin Vector (b): non-canonical small-order A with R = B, S = 1; strict rejects directly!
     let noncanon_a_pub: [u8; 32] = decode_hex(noncanon_a_pub_hex).try_into().unwrap();
@@ -683,6 +688,57 @@ fn pr1_b1_strict_ed25519_negative_vectors_and_spec_rulings() {
     let parsed_b = parse_open_pre_verify(&frame_b, LORA_MAX_FRAME_LEN).unwrap();
     assert_eq!(
         kestrel_core::open::verify_open_signature(&parsed_b, &frame_b),
+        Err(CryptoError::InvalidSignature)
+    );
+    // Also route Vector (b) inside a DISTRESS (0x81, PoW floor = 0) frame through verify_open_frame!
+    let mut db_buf = [0u8; LORA_MAX_FRAME_LEN];
+    let n_dist_b = id0
+        .build_frame(
+            &OpenFrameParams {
+                epoch: 1,
+                seq: 19,
+                hop_start: 7,
+                kind: OPEN_KIND_DISTRESS,
+                incident_id: [0xB1; 8],
+                secs_since_activation: 0,
+                batt_pct: 50,
+                battery_critical: false,
+                triage: [0, 0],
+                ext: &[],
+                position: None,
+                gps_utc: None,
+                challenge_echo: None,
+                text: "vec-b-distress",
+                include_dh_key: false,
+            },
+            LORA_MAX_FRAME_LEN,
+            &mut db_buf,
+        )
+        .unwrap();
+    let mut distress_frame_b = db_buf[..n_dist_b].to_vec();
+    let pub_off_db = distress_frame_b.len() - 96;
+    distress_frame_b[8..16].copy_from_slice(&b_src);
+    distress_frame_b[pub_off_db..pub_off_db + 32].copy_from_slice(&noncanon_a_pub);
+    distress_frame_b[pub_off_db + 32..].copy_from_slice(&noncanon_a_sig);
+    let mut distress_sig_msg = Vec::new();
+    distress_sig_msg.extend_from_slice(b"kestrel-v1-open-sig");
+    distress_sig_msg.extend_from_slice(immutable_header_slice(&distress_frame_b).unwrap());
+    distress_sig_msg.extend_from_slice(&distress_frame_b[HEADER_LEN..distress_frame_b.len() - 64]);
+    assert!(
+        <ed25519_dalek::VerifyingKey as ed25519_dalek::Verifier<_>>::verify(
+            &vk_b,
+            &distress_sig_msg,
+            &sig_b
+        )
+        .is_ok(),
+        "plain verify() MUST accept Vector (b) inside DISTRESS frame"
+    );
+    assert_eq!(
+        verify_open_frame(
+            &distress_frame_b,
+            LORA_MAX_FRAME_LEN,
+            OPEN_TEXT_POW_MIN_BITS
+        ),
         Err(CryptoError::InvalidSignature)
     );
 
@@ -825,14 +881,14 @@ fn pr1_b1_strict_ed25519_negative_vectors_and_spec_rulings() {
             .to_bytes()
     };
 
-    // Ruling (sender half): for 0x81..=0x84, caller hop_start inputs 0..=7 MUST ALL emit hop_start=7!
+    // Ruling (sender half): for 0x81..=0x84, caller hop_start inputs 0..=7 (and 8, 255) MUST ALL emit hop_start=7!
     for kind in [
         OPEN_KIND_DISTRESS,
         OPEN_KIND_DISTRESS_KEY,
         OPEN_KIND_DISTRESS_CANCEL,
         OPEN_KIND_DISTRESS_TEST,
     ] {
-        for caller_hop in 0u8..=7 {
+        for caller_hop in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 255] {
             let n_h = id0
                 .build_frame(
                     &OpenFrameParams {
@@ -865,6 +921,183 @@ fn pr1_b1_strict_ed25519_negative_vectors_and_spec_rulings() {
             assert_eq!(vh.parsed.header.hop_limit, 7);
         }
     }
+
+    // Ruling (sender half — opportunistic SOS pair builder): all 3 outcomes (Single inline-DH,
+    // Pair Frame 1 + Frame 2, and Single battery-critical) force hop_start=7 across caller hops 0..=7 & 8, 255.
+    for caller_hop in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 255] {
+        let mut p_f1 = [0u8; LORA_MAX_FRAME_LEN];
+        let mut p_f2 = [0u8; LORA_MAX_FRAME_LEN];
+        // Outcome 1: Single with inline DH (short text).
+        let out_inline = id0
+            .build_distress_opportunistic(
+                &OpenFrameParams {
+                    epoch: 1,
+                    seq: 200 + u32::from(caller_hop),
+                    hop_start: caller_hop,
+                    kind: OPEN_KIND_DISTRESS,
+                    incident_id: [0xC1; 8],
+                    secs_since_activation: 0,
+                    batt_pct: 80,
+                    battery_critical: false,
+                    triage: [0, 0],
+                    ext: &[],
+                    position: None,
+                    gps_utc: None,
+                    challenge_echo: None,
+                    text: "short",
+                    include_dh_key: true,
+                },
+                &mut p_f1,
+                &mut p_f2,
+            )
+            .unwrap();
+        match out_inline {
+            DistressBuildOutcome::Single {
+                frame1_len,
+                dh_inline: true,
+            } => {
+                let v = verify_open_frame(&p_f1[..frame1_len], LORA_MAX_FRAME_LEN, 12).unwrap();
+                assert_eq!(v.parsed.header.hop_start, 7);
+                assert_eq!(v.parsed.header.hop_limit, 7);
+            }
+            other => panic!("expected Single(dh_inline=true), got {other:?}"),
+        }
+        // Outcome 2: Pair (Frame 1 + DISTRESS_KEY Frame 2).
+        let out_pair = id0
+            .build_distress_opportunistic(
+                &OpenFrameParams {
+                    epoch: 1,
+                    seq: 460 + u32::from(caller_hop),
+                    hop_start: caller_hop,
+                    kind: OPEN_KIND_DISTRESS,
+                    incident_id: [0xC2; 8],
+                    secs_since_activation: 0,
+                    batt_pct: 80,
+                    battery_critical: false,
+                    triage: [0, 0],
+                    ext: &[],
+                    position: Some(valid_pos),
+                    gps_utc: Some(1_798_155_000),
+                    challenge_echo: None,
+                    text: drill_text,
+                    include_dh_key: true,
+                },
+                &mut p_f1,
+                &mut p_f2,
+            )
+            .unwrap();
+        match out_pair {
+            DistressBuildOutcome::Pair {
+                frame1_len,
+                frame2_len,
+            } => {
+                let v1 = verify_open_frame(&p_f1[..frame1_len], LORA_MAX_FRAME_LEN, 12).unwrap();
+                let v2 = verify_open_frame(&p_f2[..frame2_len], LORA_MAX_FRAME_LEN, 12).unwrap();
+                assert_eq!(v1.parsed.header.hop_start, 7);
+                assert_eq!(v1.parsed.header.hop_limit, 7);
+                assert_eq!(v2.parsed.header.hop_start, 7);
+                assert_eq!(v2.parsed.header.hop_limit, 7);
+            }
+            other @ DistressBuildOutcome::Single { .. } => {
+                panic!("expected Pair, got {other:?}");
+            }
+        }
+        // Outcome 3: Single last-gasp (battery_critical omits DH).
+        let out_crit = id0
+            .build_distress_opportunistic(
+                &OpenFrameParams {
+                    epoch: 1,
+                    seq: 720 + u32::from(caller_hop),
+                    hop_start: caller_hop,
+                    kind: OPEN_KIND_DISTRESS,
+                    incident_id: [0xC3; 8],
+                    secs_since_activation: 0,
+                    batt_pct: 5,
+                    battery_critical: true,
+                    triage: [0, 0],
+                    ext: &[],
+                    position: Some(valid_pos),
+                    gps_utc: None,
+                    challenge_echo: None,
+                    text: drill_text,
+                    include_dh_key: true,
+                },
+                &mut p_f1,
+                &mut p_f2,
+            )
+            .unwrap();
+        match out_crit {
+            DistressBuildOutcome::Single {
+                frame1_len,
+                dh_inline: false,
+            } => {
+                let v = verify_open_frame(&p_f1[..frame1_len], LORA_MAX_FRAME_LEN, 12).unwrap();
+                assert_eq!(v.parsed.header.hop_start, 7);
+                assert_eq!(v.parsed.header.hop_limit, 7);
+            }
+            other => panic!("expected Single(dh_inline=false), got {other:?}"),
+        }
+    }
+
+    // Non-urgent TEXT MUST still reject hop_start > 3 (including 8 and 255) and POS_SRC_NONE position.
+    for bad_hop in [4u8, 8, 255] {
+        assert_eq!(
+            id12.build_frame(
+                &OpenFrameParams {
+                    epoch: 1,
+                    seq: 90,
+                    hop_start: bad_hop,
+                    kind: OPEN_KIND_TEXT,
+                    incident_id: [0u8; 8],
+                    secs_since_activation: 0,
+                    batt_pct: 0xFF,
+                    battery_critical: false,
+                    triage: [0, 0],
+                    ext: &[],
+                    position: None,
+                    gps_utc: None,
+                    challenge_echo: None,
+                    text: "bad-hop",
+                    include_dh_key: false,
+                },
+                LORA_MAX_FRAME_LEN,
+                &mut buf,
+            ),
+            Err(CryptoError::InvalidMetadata)
+        );
+    }
+    assert_eq!(
+        id12.build_frame(
+            &OpenFrameParams {
+                epoch: 1,
+                seq: 91,
+                hop_start: 3,
+                kind: OPEN_KIND_TEXT,
+                incident_id: [0u8; 8],
+                secs_since_activation: 0,
+                batt_pct: 0xFF,
+                battery_critical: false,
+                triage: [0, 0],
+                ext: &[],
+                position: Some(OpenPosition {
+                    lat_e7: 0,
+                    lon_e7: 0,
+                    alt_m: 0,
+                    acc_m: 0,
+                    fix_age_s: 0,
+                    src: POS_SRC_NONE,
+                    precision_flags: 0,
+                }),
+                gps_utc: None,
+                challenge_echo: None,
+                text: "no-pos-on-text",
+                include_dh_key: false,
+            },
+            LORA_MAX_FRAME_LEN,
+            &mut buf,
+        ),
+        Err(CryptoError::InvalidMetadata)
+    );
 
     // Ruling (receiver half): DISTRESS receiver still accepts a validly signed frame with hop_start=5 <= 7.
     let n_hop7 = id0
