@@ -106,6 +106,14 @@ free gid_fs_a : bitstring.
 free gid_fs_b : bitstring.
 free gid_readd : bitstring.
 
+(* Explicit allowlist, tombstone, and KC-100 re-add clearance state tables
+ * (`group.rs:527-548, 1369`, `node:1237, 4531`). ProVerif `get` matches only entries
+ * inserted earlier in the execution trace, enforcing genuine revoke -> re-add causal
+ * ordering without hardcoded per-call boolean flags. *)
+table grp_allowlist(node_id, bitstring, node_id).
+table grp_tombstone(node_id, bitstring, node_id).
+table grp_readd_cleared(node_id, bitstring, node_id).
+
 (* --- Cryptographic Primitives (`core/group.rs:100-1300`) --- *)
 fun spk(sign_priv) : sign_pub.
 fun sign(bitstring, sign_priv) : bitstring.
@@ -292,14 +300,14 @@ let ModeARecvAuth(
                 event RecvGroupMsg(idR, idS, imm, gid, m);
                 0.
 
-(* Shared post-revoke handler for A enforcing allowlist + tombstone (`node:1237, 4531`, `group.rs:527-548, 1369`) *)
+(* Shared post-revoke handler for A enforcing table-backed tombstone & re-add state
+ * (`node:1237, 4531`, `group.rs:527-548, 1369`). Runs concurrently with the lifecycle
+ * process so ProVerif checks actual trace order via `grp_tombstone` and `grp_readd_cleared`. *)
 let A_PostRevokeHandler(
     idA : node_id,
     pkE : sign_pub,
     idE : node_id,
     gid : bitstring,
-    is_allowed : bool,
-    is_tombstoned : bool,
     own_ck : key,
     own_r_next : key,
     ck_e_pre : key
@@ -309,40 +317,43 @@ let A_PostRevokeHandler(
         (* Incoming SenderKeyReq from E on dm_AE (`node:4518-4549`) *)
         !(
             in(dm_AE, (=TAG_SKREQ, =gid));
-            if is_allowed = true && is_tombstoned = false then
-                out(dm_AE, (TAG_SKD, gid, EP1, own_ck, own_r_next));
-                0
+            get grp_tombstone(=idA, =gid, =idE) in
+            get grp_readd_cleared(=idA, =gid, =idE) in
+            out(dm_AE, (TAG_SKD, gid, EP1, own_ck, own_r_next));
+            0
         )
     ) | (
         (* Incoming SenderKeyDist + GROUP_DATA from E (`node:1237, 1375-1387`, `group.rs:1369`) *)
         !(
             in(dm_AE, (=TAG_SKD, =gid, =EP1, ck_e_in : key, r_e_in : key));
-            if is_allowed = true && is_tombstoned = false then
-                in(c, (imm : bitstring, ct : bitstring, sig : bitstring));
-                let (=TAG_GROUP_DATA, h : bitstring, wa : bitstring, ob : bitstring,
-                     ib : bitstring, q : bitstring, =idE, =gt, =EP1, =P0) = imm in
-                if verify((TAG_GRP_SIG, imm, gid, ct), sig, pkE) = true then
-                    let (pt : port_num, m : bitstring) =
-                        aead_dec(ct, kdf_grp_mk(ck_e_in, EP1, P0), (TAG_GRP_AAD, imm, gid)) in
-                    if pt = PORT_TEXT then
-                        event RecvGroupMsg(idA, idE, imm, gid, m);
-                        event AcceptAfterLocalRevoke(idA, idE, gid);
-                        0
+            get grp_tombstone(=idA, =gid, =idE) in
+            get grp_readd_cleared(=idA, =gid, =idE) in
+            in(c, (imm : bitstring, ct : bitstring, sig : bitstring));
+            let (=TAG_GROUP_DATA, h : bitstring, wa : bitstring, ob : bitstring,
+                 ib : bitstring, q : bitstring, =idE, =gt, =EP1, =P0) = imm in
+            if verify((TAG_GRP_SIG, imm, gid, ct), sig, pkE) = true then
+                let (pt : port_num, m : bitstring) =
+                    aead_dec(ct, kdf_grp_mk(ck_e_in, EP1, P0), (TAG_GRP_AAD, imm, gid)) in
+                if pt = PORT_TEXT then
+                    event RecvGroupMsg(idA, idE, imm, gid, m);
+                    event AcceptAfterLocalRevoke(idA, idE, gid);
+                    0
         )
     ) | (
         (* Incoming GROUP_DATA from E under pre-revocation E1 key (`group.rs:527-548` chain zeroize + allowlist) *)
         !(
             in(c, (imm : bitstring, ct : bitstring, sig : bitstring));
-            if is_allowed = true && is_tombstoned = false then
-                let (=TAG_GROUP_DATA, h : bitstring, wa : bitstring, ob : bitstring,
-                     ib : bitstring, q : bitstring, =idE, =gt, =EP1, =P0) = imm in
-                if verify((TAG_GRP_SIG, imm, gid, ct), sig, pkE) = true then
-                    let (pt : port_num, m : bitstring) =
-                        aead_dec(ct, kdf_grp_mk(ck_e_pre, EP1, P0), (TAG_GRP_AAD, imm, gid)) in
-                    if pt = PORT_TEXT then
-                        event RecvGroupMsg(idA, idE, imm, gid, m);
-                        event AcceptAfterLocalRevoke(idA, idE, gid);
-                        0
+            get grp_tombstone(=idA, =gid, =idE) in
+            get grp_readd_cleared(=idA, =gid, =idE) in
+            let (=TAG_GROUP_DATA, h : bitstring, wa : bitstring, ob : bitstring,
+                 ib : bitstring, q : bitstring, =idE, =gt, =EP1, =P0) = imm in
+            if verify((TAG_GRP_SIG, imm, gid, ct), sig, pkE) = true then
+                let (pt : port_num, m : bitstring) =
+                    aead_dec(ct, kdf_grp_mk(ck_e_pre, EP1, P0), (TAG_GRP_AAD, imm, gid)) in
+                if pt = PORT_TEXT then
+                    event RecvGroupMsg(idA, idE, imm, gid, m);
+                    event AcceptAfterLocalRevoke(idA, idE, gid);
+                    0
         )
     ).
 
@@ -353,13 +364,24 @@ let A_PostRevokeHandler(
 let OutsiderScenario(skA : sign_priv, pkA : sign_pub, idA : node_id, idB : node_id, pkE : sign_pub, idE : node_id) =
     let r_out_e2 = kdf_epoch_root(kdf_epoch_init(secret_outsider_skd_ck)) in
     new ck_e_unused : key;
+    (* B is allowlisted on gid_out; outsider E is never inserted into grp_allowlist *)
+    insert grp_allowlist(idA, gid_out, idB);
     (
         (* A distributes gid_out SKD ONLY to allowlisted B over private DM *)
+        get grp_allowlist(=idA, =gid_out, =idB) in
         out(dm_AB_out, (TAG_SKD, gid_out, EP1, secret_outsider_skd_ck, r_out_e2));
         ModeASendOne(skA, gid_out, EP1, P0, secret_outsider_skd_ck, secret_outsider_msg)
     ) | (
-        (* E is never allowlisted in gid_out; SenderKeyReq from E on dm_AE is refused *)
-        A_PostRevokeHandler(idA, pkE, idE, gid_out, false, false, secret_outsider_skd_ck, r_out_e2, ck_e_unused)
+        (* Outsider E SenderKeyReq gated on grp_allowlist (never satisfied for E on gid_out) *)
+        !(
+            in(dm_AE, (=TAG_SKREQ, =gid_out));
+            get grp_allowlist(=idA, =gid_out, =idE) in
+            out(dm_AE, (TAG_SKD, gid_out, EP1, secret_outsider_skd_ck, r_out_e2));
+            0
+        )
+    ) | (
+        (* E also has no tombstone/re-add entry on gid_out *)
+        A_PostRevokeHandler(idA, pkE, idE, gid_out, secret_outsider_skd_ck, r_out_e2, ck_e_unused)
     ) | (
         (* B receives gid_out SKD and verifies/decrypts A's GROUP_DATA *)
         in(dm_AB_out, (=TAG_SKD, =gid_out, =EP1, ck_ab : key, r_ab : key));
@@ -488,9 +510,11 @@ let RevokedInsiderScenario(
             )
         )
 
-      (* --- A locally revokes E, rotates chain, and runs all 4 production SKD paths --- *)
+      (* --- A locally revokes E, tombstones E in table, rotates chain, and runs all 4 SKD paths --- *)
       | (
+            insert grp_allowlist(idA, gid_rev, idB);
             event LocalRevoke(idA, idE, gid_rev);
+            insert grp_tombstone(idA, gid_rev, idE);
             (
                 out(sync_after_revoke, TAG_REVOKED_SYNC)
               (* A transmits post-rotation secret on gid_rev *)
@@ -498,6 +522,7 @@ let RevokedInsiderScenario(
 
               (* Path 1: Direct redistribution on revoke to allowlisted B with live DM *)
               | (
+                    get grp_allowlist(=idA, =gid_rev, =idB) in
                     event HadLiveDmAtRevoke(idB, idA);
                     out(dm_AB_live, (TAG_SKD, gid_rev, EP1, ck_a_rot, r_a_rot_e2));
                     0
@@ -506,6 +531,7 @@ let RevokedInsiderScenario(
               (* Path 2: KC-98 SenderKeyReq handler (allowlisted B succeeds; revoked E refused) *)
               | (
                     in(dm_AB_kc98, (=TAG_SKREQ, =gid_rev));
+                    get grp_allowlist(=idA, =gid_rev, =idB) in
                     event Kc98Recovered(idB, idA);
                     out(dm_AB_kc98, (TAG_SKD, gid_rev, EP1, ck_a_rot, r_a_rot_e2));
                     0
@@ -514,6 +540,7 @@ let RevokedInsiderScenario(
               (* Path 3: KA-02 auto-distribution on new DM with allowlisted B *)
               | (
                     in(dm_AB_ka02, (=TAG_NEW_DM, =gid_rev));
+                    get grp_allowlist(=idA, =gid_rev, =idB) in
                     event Ka02AutoDist(idB, idA);
                     out(dm_AB_ka02, (TAG_SKD, gid_rev, EP1, ck_a_rot, r_a_rot_e2));
                     0
@@ -522,15 +549,15 @@ let RevokedInsiderScenario(
               (* Path 4: KC-103 reciprocation on incoming SKD from allowlisted B *)
               | (
                     in(dm_AB_kc103, (=TAG_SKD, =gid_rev, =EP1, ck_b_in : key, r_b_in : key));
+                    get grp_allowlist(=idA, =gid_rev, =idB) in
                     event Kc103Reciprocated(idB, idA);
                     out(dm_AB_kc103, (TAG_SKD, gid_rev, EP1, ck_a_rot, r_a_rot_e2));
                     0
                 )
-
-              (* A's post-revoke enforcement against E on gid_rev (is_allowed=false, is_tombstoned=true) *)
-              | A_PostRevokeHandler(idA, pkE, idE, gid_rev, false, true, ck_a_rot, r_a_rot_e2, ck_e_pre_rev)
             )
         )
+      (* Concurrent post-revoke handler for gid_rev: grp_tombstone inserted, grp_readd_cleared NEVER inserted *)
+      | A_PostRevokeHandler(idA, pkE, idE, gid_rev, ck_a_rot, r_a_rot_e2, ck_e_pre_rev)
 
       (* --- B's 4 Rotated-Key Delivery Receivers (verifying GD-Q6 + GD-S4/S3a/S3b/S3c) --- *)
       | (
@@ -622,13 +649,20 @@ let RevokedInsiderScenario(
             )
         )
 
-      (* --- KC-100 Explicit Re-Add (`gid_readd`, clearing tombstone without tainting GD-Q4) --- *)
+      (* --- KC-100 Explicit Re-Add (`gid_readd`, clearing tombstone via table state) --- *)
       | (
             new ck_readd_own : key;
             let r_readd_own = kdf_epoch_root(kdf_epoch_init(ck_readd_own)) in
-            event LocalRevoke(idA, idE, gid_readd);
-            event ExplicitReAdd(idA, idE, gid_readd);
-            A_PostRevokeHandler(idA, pkE, idE, gid_readd, true, false, ck_readd_own, r_readd_own, ck_e_pre_readd)
+            (
+                event LocalRevoke(idA, idE, gid_readd);
+                insert grp_tombstone(idA, gid_readd, idE);
+                event ExplicitReAdd(idA, idE, gid_readd);
+                insert grp_readd_cleared(idA, gid_readd, idE);
+                0
+            ) | (
+                (* Concurrent handler — only accepts after grp_tombstone AND grp_readd_cleared exist *)
+                A_PostRevokeHandler(idA, pkE, idE, gid_readd, ck_readd_own, r_readd_own, ck_e_pre_readd)
+            )
         )
     ).
 
