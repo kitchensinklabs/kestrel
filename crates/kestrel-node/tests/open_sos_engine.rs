@@ -2404,7 +2404,18 @@ fn pr2_m2_post_sos_dm_window_retry_timeout_and_established_protection() {
         .dm_window_mut()
         .try_admit_handshake(sar, t_after_ttl + 5_000));
 
-    // Explicit handshake failure helper releases immediately if SAR fails before completion.
+    // Explicit handshake failure helper MUST ignore wrong responder IDs (kills mutant ignoring id),
+    // and releases immediately only when called for the tracked pending responder.
+    engine.dm_window_mut().on_handshake_failed([0xBB; 8]);
+    assert_eq!(
+        engine
+            .dm_window()
+            .protected_responder_id(t_after_ttl + 5_500),
+        Some(sar)
+    );
+    assert!(!engine
+        .dm_window_mut()
+        .try_admit_handshake([0xCC; 8], t_after_ttl + 5_600));
     engine.dm_window_mut().on_handshake_failed(sar);
     assert_eq!(
         engine
@@ -2454,6 +2465,10 @@ fn pr2_m2_post_sos_dm_window_retry_timeout_and_established_protection() {
     engine
         .dm_window_mut()
         .drop_responder_and_reopen(t_after_ttl + 310_000);
+    // Pin immediately that `sar` was cleared (kills mutant keeping responder even when TTL elapsed).
+    assert!(!engine
+        .dm_window_mut()
+        .on_dm_established(sar, t_after_ttl + 310_001));
     assert_eq!(
         engine
             .dm_window()
@@ -3613,4 +3628,462 @@ fn pr2_m4_thinned_keepalives_never_burn_victim_origin_tokens() {
         honest_t1_popped, 2,
         "yield_cancel before yield_tier01 must pop both queued honest Tier-1 frames within 8 pops under C-C-A"
     );
+
+    // Blocker regression (ReclaimExcessTier1 vs TEXT):
+    // Queue 5 x Tier-1 + 3 x TEXT (full 8 slots). When a Tier-2 arrives, a TEXT slot MUST be
+    // evicted (NOT an honest Tier-1!), leaving all 5 Tier-1 + 1 Tier-2 + 2 TEXT!
+    let mut t1_text_relay = OpenSosEngine::new();
+    t1_text_relay.set_non_urgent_pow_floor(0);
+    // Seed a tracked incident first and pop its initial SOS so its follow-up is Tier-2.
+    let v_t2 = derive_id(0xF0, 0);
+    let inc_t2 = [0xF0; 8];
+    let p_a = OpenPosition {
+        lat_e7: 377_000_000,
+        lon_e7: -1_224_000_000,
+        alt_m: 10,
+        acc_m: 10,
+        fix_age_s: 1,
+        src: POS_SRC_GNSS,
+        precision_flags: 0,
+    };
+    let p_b = OpenPosition {
+        lat_e7: 377_100_000,
+        ..p_a
+    };
+    let f_t2_seed = build_simple_frame(
+        &v_t2,
+        OPEN_KIND_DISTRESS,
+        1,
+        1,
+        6,
+        inc_t2,
+        0,
+        Some(p_a),
+        None,
+        "SEED_T2_TXT",
+    );
+    let _ = t1_text_relay.on_rx_open_frame(
+        &f_t2_seed,
+        LORA_MAX_FRAME_LEN,
+        1_000,
+        NodeRole::RouterBackbone,
+        &our_id,
+        true,
+    );
+    let _ = t1_text_relay.pop_next_relay();
+    // Fill 5 x Tier-1 + 3 x TEXT.
+    for k in 0u8..5 {
+        let id_k = derive_id(0xF1 + k, 0);
+        let f_k = build_simple_frame(
+            &id_k,
+            OPEN_KIND_DISTRESS,
+            1,
+            1,
+            6,
+            [0xF1 + k; 8],
+            0,
+            None,
+            None,
+            "T1_SLOT",
+        );
+        assert!(matches!(
+            t1_text_relay.on_rx_open_frame(
+                &f_k,
+                LORA_MAX_FRAME_LEN,
+                3_000 + u64::from(k) * 1_200,
+                NodeRole::RouterBackbone,
+                &our_id,
+                true,
+            ),
+            OpenRxOutcome::Verified {
+                relay_queued: true,
+                relay_tier: Some(OpenRelayTier::DistressNewIncident),
+                ..
+            }
+        ));
+    }
+    for k in 0u8..3 {
+        let id_txt = derive_id(0xA1 + k, 0);
+        let f_txt = build_simple_frame(
+            &id_txt,
+            OPEN_KIND_TEXT,
+            1,
+            1,
+            3,
+            [0u8; 8],
+            0,
+            None,
+            None,
+            "TXT_SLOT",
+        );
+        assert!(matches!(
+            t1_text_relay.on_rx_open_frame(
+                &f_txt,
+                LORA_MAX_FRAME_LEN,
+                12_000 + u64::from(k) * 1_200,
+                NodeRole::RouterBackbone,
+                &our_id,
+                true,
+            ),
+            OpenRxOutcome::Verified {
+                relay_queued: true,
+                relay_tier: Some(OpenRelayTier::Text),
+                ..
+            }
+        ));
+    }
+    assert_eq!(t1_text_relay.pending_relay_count(), 8);
+    // Arriving Tier-2 MUST evict a TEXT, keeping all 5 Tier-1 frames intact!
+    let f_t2_arr = build_simple_frame(
+        &v_t2,
+        OPEN_KIND_DISTRESS,
+        1,
+        2,
+        6,
+        inc_t2,
+        200,
+        Some(p_b),
+        None,
+        "T2_ARRIVE",
+    );
+    assert!(matches!(
+        t1_text_relay.on_rx_open_frame(
+            &f_t2_arr,
+            LORA_MAX_FRAME_LEN,
+            20_000,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        ),
+        OpenRxOutcome::Verified {
+            relay_queued: true,
+            relay_tier: Some(OpenRelayTier::DistressChangedFixOrFirstKey),
+            ..
+        }
+    ));
+    let mut popped_tiers = Vec::new();
+    while let Some(item) = t1_text_relay.pop_next_relay() {
+        popped_tiers.push(item.tier());
+    }
+    assert_eq!(
+        popped_tiers
+            .iter()
+            .filter(|t| **t == OpenRelayTier::DistressNewIncident)
+            .count(),
+        5,
+        "arriving T2 must evict TEXT before reclaiming excess Tier 1"
+    );
+    assert_eq!(
+        popped_tiers
+            .iter()
+            .filter(|t| **t == OpenRelayTier::DistressChangedFixOrFirstKey)
+            .count(),
+        1
+    );
+    assert_eq!(
+        popped_tiers
+            .iter()
+            .filter(|t| **t == OpenRelayTier::Text)
+            .count(),
+        2,
+        "exactly one TEXT slot must have been evicted"
+    );
+    // Also pin exact Tier 0/1 pop yield at consecutive_tier01_pops == 2 (kills 2 -> 3 mutant):
+    // Seed pop was Tier-1 (#1), popped_tiers[0] is Tier-1 (#2), so popped_tiers[1] MUST yield to T2!
+    assert_eq!(popped_tiers[0], OpenRelayTier::DistressNewIncident);
+    assert_eq!(
+        popped_tiers[1],
+        OpenRelayTier::DistressChangedFixOrFirstKey,
+        "yield_tier01 must yield to waiting T2 after exact 2 consecutive Tier-1 pops (not 3)"
+    );
+
+    // Same priority rule for ReclaimExcessCancel vs TEXT:
+    // Queue 3 x tracked Cancel + 5 x TEXT (full 8 slots). Arriving T1 MUST evict a TEXT, keeping all 3 Cancels!
+    let mut cancel_text_relay = OpenSosEngine::new();
+    cancel_text_relay.set_non_urgent_pow_floor(0);
+    for k in 0u8..3 {
+        let cid = derive_id(0x31 + k, 0);
+        let cinc = [0x31 + k; 8];
+        let sd = build_simple_frame(
+            &cid,
+            OPEN_KIND_DISTRESS,
+            1,
+            1,
+            6,
+            cinc,
+            0,
+            None,
+            None,
+            "SEED_CT",
+        );
+        let _ = cancel_text_relay.on_rx_open_frame(
+            &sd,
+            LORA_MAX_FRAME_LEN,
+            1_000 + u64::from(k) * 1_200,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        );
+        let _ = cancel_text_relay.pop_next_relay();
+    }
+    for k in 0u8..3 {
+        let cid = derive_id(0x31 + k, 0);
+        let cinc = [0x31 + k; 8];
+        let cf = build_simple_frame(
+            &cid,
+            OPEN_KIND_DISTRESS_CANCEL,
+            1,
+            2,
+            6,
+            cinc,
+            20,
+            None,
+            None,
+            "CT_CANCEL",
+        );
+        assert!(matches!(
+            cancel_text_relay.on_rx_open_frame(
+                &cf,
+                LORA_MAX_FRAME_LEN,
+                10_000 + u64::from(k) * 1_200,
+                NodeRole::RouterBackbone,
+                &our_id,
+                true,
+            ),
+            OpenRxOutcome::Verified {
+                relay_queued: true,
+                relay_tier: Some(OpenRelayTier::DistressCancel),
+                ..
+            }
+        ));
+    }
+    for k in 0u8..5 {
+        let id_txt = derive_id(0x41 + k, 0);
+        let f_txt = build_simple_frame(
+            &id_txt,
+            OPEN_KIND_TEXT,
+            1,
+            1,
+            3,
+            [0u8; 8],
+            0,
+            None,
+            None,
+            "CT_TXT",
+        );
+        assert!(matches!(
+            cancel_text_relay.on_rx_open_frame(
+                &f_txt,
+                LORA_MAX_FRAME_LEN,
+                20_000 + u64::from(k) * 1_200,
+                NodeRole::RouterBackbone,
+                &our_id,
+                true,
+            ),
+            OpenRxOutcome::Verified {
+                relay_queued: true,
+                relay_tier: Some(OpenRelayTier::Text),
+                ..
+            }
+        ));
+    }
+    let hv_ct = derive_id(0x4F, 0);
+    let f_ct_t1 = build_simple_frame(
+        &hv_ct,
+        OPEN_KIND_DISTRESS,
+        1,
+        1,
+        6,
+        [0x4F; 8],
+        0,
+        None,
+        None,
+        "CT_T1",
+    );
+    assert!(matches!(
+        cancel_text_relay.on_rx_open_frame(
+            &f_ct_t1,
+            LORA_MAX_FRAME_LEN,
+            30_000,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        ),
+        OpenRxOutcome::Verified {
+            relay_queued: true,
+            relay_tier: Some(OpenRelayTier::DistressNewIncident),
+            ..
+        }
+    ));
+    let mut ct_tiers = Vec::new();
+    while let Some(item) = cancel_text_relay.pop_next_relay() {
+        ct_tiers.push(item.tier());
+    }
+    assert_eq!(
+        ct_tiers
+            .iter()
+            .filter(|t| **t == OpenRelayTier::DistressCancel)
+            .count(),
+        3,
+        "arriving DISTRESS must evict TEXT before reclaiming excess cancels"
+    );
+    assert_eq!(
+        ct_tiers
+            .iter()
+            .filter(|t| **t == OpenRelayTier::Text)
+            .count(),
+        4
+    );
+
+    // Exact Tier-1 cap pin (kills MAX_QUEUED_TIER1_NEW_INCIDENTS 4 -> 6 mutant):
+    // Fill 5 x Tier-1 + 3 x Tier-2 (ZERO non-DISTRESS slots). Arriving 4th Tier-2 MUST reclaim
+    // the 5th Tier-1 (leaving 4 x T1 + 4 x T2), and then a lower-priority Tier-4 keep-alive MUST
+    // NOT reclaim below cap 4!
+    let mut cap_relay = OpenSosEngine::new();
+    // Seed 5 tracked incidents and pop their initial SOS so their follow-ups are Tier-2 / Tier-4.
+    for k in 0u8..5 {
+        let vid_k = derive_id(0x20 + k, 0);
+        let inc_k = [0x20 + k; 8];
+        let sd = build_simple_frame(
+            &vid_k,
+            OPEN_KIND_DISTRESS,
+            1,
+            1,
+            6,
+            inc_k,
+            0,
+            Some(p_a),
+            None,
+            "CAP_SEED",
+        );
+        let _ = cap_relay.on_rx_open_frame(
+            &sd,
+            LORA_MAX_FRAME_LEN,
+            1_000 + u64::from(k) * 1_200,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        );
+        let _ = cap_relay.pop_next_relay();
+    }
+    // Enqueue 5 x Tier-1 + 3 x Tier-2 (full 8 slots, zero TEXT/URGENT).
+    for k in 0u8..5 {
+        let nt1 = derive_id(0x2A + k, 0);
+        let f = build_simple_frame(
+            &nt1,
+            OPEN_KIND_DISTRESS,
+            1,
+            1,
+            6,
+            [0x2A + k; 8],
+            0,
+            None,
+            None,
+            "CAP_T1",
+        );
+        assert!(matches!(
+            cap_relay.on_rx_open_frame(
+                &f,
+                LORA_MAX_FRAME_LEN,
+                10_000 + u64::from(k) * 1_200,
+                NodeRole::RouterBackbone,
+                &our_id,
+                true,
+            ),
+            OpenRxOutcome::Verified {
+                relay_queued: true,
+                relay_tier: Some(OpenRelayTier::DistressNewIncident),
+                ..
+            }
+        ));
+    }
+    for k in 0u8..3 {
+        let vid_k = derive_id(0x20 + k, 0);
+        let inc_k = [0x20 + k; 8];
+        let f2 = build_simple_frame(
+            &vid_k,
+            OPEN_KIND_DISTRESS,
+            1,
+            2,
+            6,
+            inc_k,
+            200,
+            Some(p_b),
+            None,
+            "CAP_T2",
+        );
+        assert!(matches!(
+            cap_relay.on_rx_open_frame(
+                &f2,
+                LORA_MAX_FRAME_LEN,
+                20_000 + u64::from(k) * 1_200,
+                NodeRole::RouterBackbone,
+                &our_id,
+                true,
+            ),
+            OpenRxOutcome::Verified {
+                relay_queued: true,
+                relay_tier: Some(OpenRelayTier::DistressChangedFixOrFirstKey),
+                ..
+            }
+        ));
+    }
+    assert_eq!(cap_relay.pending_relay_count(), 8);
+    // 4th Tier-2 MUST succeed by reclaiming excess Tier-1 (5 -> 4), killing cap 4 -> 6 mutant!
+    let vid_3 = derive_id(0x23, 0);
+    let f2_fourth = build_simple_frame(
+        &vid_3,
+        OPEN_KIND_DISTRESS,
+        1,
+        2,
+        6,
+        [0x23; 8],
+        200,
+        Some(p_b),
+        None,
+        "CAP_T2_4TH",
+    );
+    assert!(matches!(
+        cap_relay.on_rx_open_frame(
+            &f2_fourth,
+            LORA_MAX_FRAME_LEN,
+            30_000,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        ),
+        OpenRxOutcome::Verified {
+            relay_queued: true,
+            relay_tier: Some(OpenRelayTier::DistressChangedFixOrFirstKey),
+            ..
+        }
+    ));
+    // Now queue holds 4 x T1 + 4 x T2: a lower-priority Tier-4 keep-alive MUST NOT reclaim below cap 4!
+    let vid_4 = derive_id(0x24, 0);
+    let f4_ka = build_simple_frame(
+        &vid_4,
+        OPEN_KIND_DISTRESS,
+        1,
+        2,
+        6,
+        [0x24; 8],
+        300,
+        Some(p_a),
+        None,
+        "CAP_T4_KA",
+    );
+    assert!(matches!(
+        cap_relay.on_rx_open_frame(
+            &f4_ka,
+            LORA_MAX_FRAME_LEN,
+            350_000,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        ),
+        OpenRxOutcome::Verified {
+            relay_queued: false,
+            ..
+        }
+    ));
 }
