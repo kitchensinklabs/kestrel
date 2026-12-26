@@ -23,7 +23,7 @@
  *       the `attempt == 1` pre-step `has_prev_dh` fallback — see `formal/README.md`).
  *     - `MS-F4` (active during healing): attacker may inject its own `dh_pub` on `c`
  *       immediately after `rk` leak, falsifying active-MITM PCS healing.
- *  4. Crossing Reconciliation & Post-Cross Step (`core/noise.rs:1200, 1323-1423, 1608-1609`):
+ *  4. Crossing Reconciliation & Post-Cross Step (`core/noise.rs:1200, 1408-1423, 1608-1609`):
  *     Models simultaneous DH stepping where both peers reconcile via `kestrel-v1-dhcross`
  *     root merge on an authentic peer DH public key before taking a post-cross DH step
  *     (note: the code's `attempt == 1` pre-step `has_prev_dh` fallback is register P3 and
