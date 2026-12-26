@@ -86,10 +86,11 @@ pub const DISTRESS_CANCEL_ORIGIN_REFILL_MS: u64 = 300_000;
 pub const MAX_QUEUED_DISTRESS_CANCELS: usize = 2;
 /// Maximum consecutive `DISTRESS_CANCEL` pops before yielding a turn to waiting `DISTRESS` frames.
 pub const MAX_CONSECUTIVE_CANCEL_POPS: u8 = 2;
-/// Maximum consecutive Tier 0 (`DISTRESS_CANCEL`) + Tier 1 (`DistressNewIncident`) pops combined
+/// Threshold of consecutive Tier 0 (`DISTRESS_CANCEL`) + Tier 1 (`DistressNewIncident`) pops
 /// before yielding a turn directly to waiting tracked-incident `DISTRESS` Tiers 2..=4
 /// (`ChangedFixOrFirstKey`, `ChallengeEcho`, `KeepAlive`). Because `yield_cancel` is checked
-/// before `yield_tier01` so `C-C-A` patterns cannot starve new-incident Tier 1, tracked
+/// before `yield_tier01` so `C-C-A` patterns cannot starve new-incident Tier 1, a `C, C, N`
+/// sequence yields 3 consecutive Tier 0/1 pops before the T2..=4 turn — guaranteeing tracked
 /// Tiers 2..=4 receive at least 1 of every 4 pops under mixed cancel + Tier 1 floods (and 1 of
 /// every 3 pops under pure Tier 1 or alternating Tier 0 / Tier 1 floods).
 pub const MAX_CONSECUTIVE_TIER01_POPS: u8 = 2;

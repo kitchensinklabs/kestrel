@@ -4086,4 +4086,201 @@ fn pr2_m4_thinned_keepalives_never_burn_victim_origin_tokens() {
             ..
         }
     ));
+    let mut cap_tiers = Vec::new();
+    while let Some(item) = cap_relay.pop_next_relay() {
+        cap_tiers.push(item.tier());
+    }
+    assert_eq!(cap_tiers.len(), 8);
+    assert_eq!(
+        cap_tiers
+            .iter()
+            .filter(|t| **t == OpenRelayTier::DistressNewIncident)
+            .count(),
+        4,
+        "4th Tier-2 must reclaim excess Tier-1 down to MAX_QUEUED_TIER1_NEW_INCIDENTS (4)"
+    );
+    assert_eq!(
+        cap_tiers
+            .iter()
+            .filter(|t| **t == OpenRelayTier::DistressChangedFixOrFirstKey)
+            .count(),
+        4,
+        "queue must retain all 4 Tier-2 frames (kills MAX_QUEUED_TIER1_NEW_INCIDENTS 4 -> 6 mutant)"
+    );
+
+    // Pin Tier-5 untracked cancel eviction via NonDistressOnly BEFORE ReclaimExcessTier1:
+    // Fill 5 x Tier-1 + 2 x Tier-2 + 1 x Tier-5 (untracked cancel, cancel_count = 1 <= 2).
+    // An arriving 3rd Tier-2 MUST evict the untracked Tier-5 cancel (leaving 5 x T1 + 3 x T2 + 0 x T5)
+    // rather than skipping T5 and reclaiming one of the 5 Tier-1 new-incident frames.
+    let mut t5_relay = OpenSosEngine::new();
+    for k in 0u8..3 {
+        let vid_k = derive_id(0x60 + k, 0);
+        let inc_k = [0x60 + k; 8];
+        let sd = build_simple_frame(
+            &vid_k,
+            OPEN_KIND_DISTRESS,
+            1,
+            1,
+            6,
+            inc_k,
+            0,
+            Some(p_a),
+            None,
+            "T5_SEED",
+        );
+        let _ = t5_relay.on_rx_open_frame(
+            &sd,
+            LORA_MAX_FRAME_LEN,
+            1_000 + u64::from(k) * 1_200,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        );
+        let _ = t5_relay.pop_next_relay();
+    }
+    for k in 0u8..5 {
+        let nt1 = derive_id(0x68 + k, 0);
+        let f = build_simple_frame(
+            &nt1,
+            OPEN_KIND_DISTRESS,
+            1,
+            1,
+            6,
+            [0x68 + k; 8],
+            0,
+            None,
+            None,
+            "T5_T1",
+        );
+        assert!(matches!(
+            t5_relay.on_rx_open_frame(
+                &f,
+                LORA_MAX_FRAME_LEN,
+                10_000 + u64::from(k) * 1_200,
+                NodeRole::RouterBackbone,
+                &our_id,
+                true,
+            ),
+            OpenRxOutcome::Verified {
+                relay_queued: true,
+                relay_tier: Some(OpenRelayTier::DistressNewIncident),
+                ..
+            }
+        ));
+    }
+    for k in 0u8..2 {
+        let vid_k = derive_id(0x60 + k, 0);
+        let f2 = build_simple_frame(
+            &vid_k,
+            OPEN_KIND_DISTRESS,
+            1,
+            2,
+            6,
+            [0x60 + k; 8],
+            200,
+            Some(p_b),
+            None,
+            "T5_T2",
+        );
+        assert!(matches!(
+            t5_relay.on_rx_open_frame(
+                &f2,
+                LORA_MAX_FRAME_LEN,
+                20_000 + u64::from(k) * 1_200,
+                NodeRole::RouterBackbone,
+                &our_id,
+                true,
+            ),
+            OpenRxOutcome::Verified {
+                relay_queued: true,
+                relay_tier: Some(OpenRelayTier::DistressChangedFixOrFirstKey),
+                ..
+            }
+        ));
+    }
+    let untracked_id = derive_id(0x6F, 0);
+    let f_t5 = build_simple_frame(
+        &untracked_id,
+        OPEN_KIND_DISTRESS_CANCEL,
+        1,
+        1,
+        7,
+        [0x6F; 8],
+        0,
+        None,
+        None,
+        "T5_UNTRACKED",
+    );
+    assert!(matches!(
+        t5_relay.on_rx_open_frame(
+            &f_t5,
+            LORA_MAX_FRAME_LEN,
+            25_000,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        ),
+        OpenRxOutcome::Verified {
+            relay_queued: true,
+            relay_tier: Some(OpenRelayTier::DistressCancelUntracked),
+            ..
+        }
+    ));
+    assert_eq!(t5_relay.pending_relay_count(), 8);
+    let vid_2 = derive_id(0x62, 0);
+    let f2_third = build_simple_frame(
+        &vid_2,
+        OPEN_KIND_DISTRESS,
+        1,
+        2,
+        6,
+        [0x62; 8],
+        200,
+        Some(p_b),
+        None,
+        "T5_T2_3RD",
+    );
+    assert!(matches!(
+        t5_relay.on_rx_open_frame(
+            &f2_third,
+            LORA_MAX_FRAME_LEN,
+            30_000,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        ),
+        OpenRxOutcome::Verified {
+            relay_queued: true,
+            relay_tier: Some(OpenRelayTier::DistressChangedFixOrFirstKey),
+            ..
+        }
+    ));
+    let mut t5_tiers = Vec::new();
+    while let Some(item) = t5_relay.pop_next_relay() {
+        t5_tiers.push(item.tier());
+    }
+    assert_eq!(t5_tiers.len(), 8);
+    assert_eq!(
+        t5_tiers
+            .iter()
+            .filter(|t| **t == OpenRelayTier::DistressCancelUntracked)
+            .count(),
+        0,
+        "arriving DISTRESS must evict untracked T5 cancel before reclaiming excess Tier-1"
+    );
+    assert_eq!(
+        t5_tiers
+            .iter()
+            .filter(|t| **t == OpenRelayTier::DistressNewIncident)
+            .count(),
+        5,
+        "all 5 Tier-1 new-incident frames must survive when an untracked T5 cancel is available to evict"
+    );
+    assert_eq!(
+        t5_tiers
+            .iter()
+            .filter(|t| **t == OpenRelayTier::DistressChangedFixOrFirstKey)
+            .count(),
+        3
+    );
 }
