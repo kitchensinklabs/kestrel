@@ -10,7 +10,7 @@
  * Run with: proverif formal/kestrel_group_a3.pv
  *)
 
-set reconstructTrace = false.
+set reconstructTrace = true.
 
 free c : channel.
 
@@ -38,6 +38,10 @@ event RecvGroupMsg(node_id, bitstring, bitstring).
 (* Q5: Mode A Ed25519 Sender-Key Non-Forgeability under Adversary A3 *)
 query a : node_id, g : bitstring, m : bitstring;
     event(RecvGroupMsg(a, g, m)) ==> event(SendGroupMsg(a, g, m)).
+
+(* S1: Non-vacuity reachability guard — honest Mode A group receive is reachable (`is false.`) *)
+query a : node_id, g : bitstring, m : bitstring;
+    event(RecvGroupMsg(a, g, m)).
 
 let GroupSender(ikA : sign_priv, grp_ckA : key) =
     let idA = nodeid_of(spk(ikA)) in

@@ -10,7 +10,7 @@
  * Run with: proverif formal/kestrel_pcs.pv
  *)
 
-set reconstructTrace = false.
+set reconstructTrace = true.
 
 free c : channel.
 
@@ -31,9 +31,14 @@ reduc forall m : bitstring, k : key, aad : bitstring;
     aead_dec(aead_enc(m, k, aad), k, aad) = m.
 
 free secret_pcs_msg : bitstring [private].
+event PcsSealed(dh_pub, dh_pub).
 
 (* Q4: Post-Compromise Security after prior root key (rk0) leakage *)
 query attacker(secret_pcs_msg).
+
+(* S1: Non-vacuity reachability guard — process reaches PcsSealed (`is false.`) *)
+query p1 : dh_pub, p2 : dh_pub;
+    event(PcsSealed(p1, p2)).
 
 process
     new rk0 : key;
@@ -45,4 +50,5 @@ process
     let pubB2 = pk(dhB2) in
     out(c, (pubA2, pubB2));
     let k_pcs = kdf_pcs(rk0, dh(dhA2, pubB2)) in
+    event PcsSealed(pubA2, pubB2);
     out(c, aead_enc(secret_pcs_msg, k_pcs, (pubA2, pubB2)))

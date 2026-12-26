@@ -223,40 +223,39 @@ jobs:
           GIT_DEFAULT_HASH: sha256
       - name: Build ProVerif 2.05 (headless OCaml)
         run: |
+          set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq ocaml
-          # TODO(C10 online): add sha256sum -c verification for proverif2.05.tar.gz once online.
           curl -fsSL https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz -o /tmp/proverif.tar.gz
+          echo "4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4  /tmp/proverif.tar.gz" | sha256sum -c -
           tar -xzf /tmp/proverif.tar.gz -C /tmp
           (cd /tmp/proverif2.05 && ./build -nointeract)
-      - name: Verify ProVerif formal security proofs (Noise_IK/FS, PCS, Mode A A3, Companion v2)
+      - name: Verify ProVerif formal security proofs (per-model exact safety & non-vacuity gates)
         run: |
-          timeout 30 /tmp/proverif2.05/proverif formal/kestrel_group_a3.pv | tee /tmp/proverif_grp.out
-          timeout 30 /tmp/proverif2.05/proverif formal/kestrel_pcs.pv | tee /tmp/proverif_pcs.out
-          timeout 30 /tmp/proverif2.05/proverif formal/kestrel_v1.pv | tee /tmp/proverif_dm.out
-          timeout 30 /tmp/proverif2.05/proverif formal/kestrel_companion_xx.pv | tee /tmp/proverif_xx.out
-          cat /tmp/proverif_dm.out /tmp/proverif_pcs.out /tmp/proverif_grp.out /tmp/proverif_xx.out > /tmp/proverif.out
-          true_count=$(grep -cE "^RESULT .* is true\.$" /tmp/proverif.out || true)
-          echo "ProVerif verified $true_count/10 safety queries true"
-          if [ "$true_count" -ne 10 ]; then
-            echo "Expected 10 proven safety queries!"
-            exit 1
-          fi
-          if grep -E "^RESULT .* cannot be proved" /tmp/proverif.out; then
-            echo "ProVerif query inconclusive!"
-            exit 1
-          fi
-          # Companion v2 non-vacuity reachability sanity queries (S1/S2) must both be `is false.`
-          # (concrete pre-compromise honest execution reaches ClientVerifiedReveal & RadioAcceptCmd).
-          reach_count=$(grep -cE "^RESULT event\((ClientVerifiedReveal|RadioAcceptCmd)\(.*\)\) ==> event\(Compromise\) is false\.$" /tmp/proverif_xx.out || true)
-          echo "ProVerif verified $reach_count/2 companion v2 reachability sanity queries reachable (is false.)"
-          if [ "$reach_count" -ne 2 ]; then
-            echo "Expected 2 companion v2 reachability sanity queries to be reachable (is false.)!"
-            exit 1
-          fi
-          false_count=$(grep -cE "^RESULT .* is false\.$" /tmp/proverif.out || true)
-          if [ "$false_count" -ne 2 ]; then
-            echo "Unexpected ProVerif false result (expected only the 2 reachability sanity queries)!"
-            grep -E "^RESULT .* is false\.$" /tmp/proverif.out
-            exit 1
-          fi
+          set -euo pipefail
+          check_model() {
+            local file="$1"
+            local exp_true="$2"
+            local exp_false="$3"
+            local reach_regex="$4"
+            local out="/tmp/$(basename "$file" .pv).out"
+            timeout 30 /tmp/proverif2.05/proverif "$file" | tee "$out"
+            if grep -E "^RESULT .* cannot be proved" "$out"; then
+              echo "FAIL [$file]: inconclusive ProVerif result!"
+              exit 1
+            fi
+            local got_true got_false got_reach
+            got_true=$(grep -cE "^RESULT .* is true\.$" "$out" || true)
+            got_false=$(grep -cE "^RESULT .* is false\.$" "$out" || true)
+            got_reach=$(grep -cE "$reach_regex" "$out" || true)
+            echo "[$file] true=${got_true}/${exp_true} false=${got_false}/${exp_false} named_false=${got_reach}/${exp_false}"
+            if [ "$got_true" -ne "$exp_true" ] || [ "$got_false" -ne "$exp_false" ] || [ "$got_reach" -ne "$exp_false" ]; then
+              echo "FAIL [$file]: unexpected ProVerif result counts!"
+              grep -E "^RESULT " "$out" || true
+              exit 1
+            fi
+          }
+          check_model formal/kestrel_v1.pv           3 1 "^RESULT event\(AcceptAck\(.*\)\) ==> event\(Compromise\) is false\.$"
+          check_model formal/kestrel_pcs.pv          1 1 "^RESULT not event\(PcsSealed\(.*\)\) is false\.$"
+          check_model formal/kestrel_group_a3.pv     1 1 "^RESULT not event\(RecvGroupMsg\(.*\)\) is false\.$"
+          check_model formal/kestrel_companion_xx.pv 5 2 "^RESULT event\((ClientVerifiedReveal|RadioAcceptCmd)\(.*\)\) ==> event\(Compromise\) is false\.$"

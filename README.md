@@ -3,7 +3,7 @@
 # Kestrel Mesh Protocol & Firmware Stack
 
 > **Repository:** `https://github.com/kitchensinklabs/kestrel`  
-> **Release Status:** Active `main` (post-`v0.1.0-rc1`) — 11 Supported Hardware Targets (9 SX1262 LoRa Boards + 2 BLE 5.0 USB Dongles; ESP32-P4, ESP32-S3, nRF52840), ProVerif 2.05 Formally Verified (5/5 Queries)  
+> **Release Status:** Active `main` (post-`v0.1.0-rc1`) — 11 Supported Hardware Targets (9 SX1262 LoRa Boards + 2 BLE 5.0 USB Dongles; ESP32-P4, ESP32-S3, nRF52840), ProVerif 2.05 Formally Verified (4 Models: 10 Safety Queries + 5 Reachability Guards in CI; see [formal/README.md](formal/README.md))  
 > **License:** Dual-licensed under **Apache-2.0 OR MIT**  
 > **Primary Targets:** ESP32-P4 (RISC-V), ESP32-S3 (Xtensa), ARM Cortex-M (`nRF52840`, `nRF54L`, `STM32WL`, `RP2350`), and Linux/POSIX
 
@@ -22,7 +22,7 @@ No single mesh protocol is optimal for every use case. Below is an honest engine
 | **Primary Niche** | Security-hardened bare-metal LoRa handhelds & local BLE piconets | Broad consumer/community off-grid LoRa mesh & telemetry | Structured multi-hop LoRa repeater & room-server networks | General-purpose, transport-agnostic cryptographic internetwork |
 | **DM Cryptography** | `Noise_IK` + symmetric/DH ratchet (**forward-secret + PCS**, 6-digit SAS) | Static X25519/Curve25519 PKC (no per-message forward secrecy) | Static X25519 ECDH shared secret (no per-message forward secrecy) | Ephemeral X25519 Links (forward-secret) + Ed25519 identity |
 | **Group Spoofing Defense** | **Mode A Ed25519-signed Sender Keys** (blocks intra-group spoofing) | Shared AES-CTR channel PSK (any channel holder can spoof any sender) | Shared channel key (no per-sender Ed25519 group signature) | Primarily point-to-point Links / LXMF & propagation nodes |
-| **Formal Crypto Verification** | **ProVerif 2.05 (5/5 queries in CI)** | None | None | Independent security audits (no formal ProVerif model in CI) |
+| **Formal Crypto Verification** | **ProVerif 2.05 (4 models, 10 safety + 5 reachability queries in CI)** | None | None | Independent security audits (no formal ProVerif model in CI) |
 | **Bare-Metal MCU Footprint** | `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap core (~220 KB nRF52840 – ~1.2 MB ESP32 w/ BLE+UI) | C++ firmware across 50+ MCUs | C++ firmware across ESP32/nRF52/RP2040 | Reference stack is Python/Linux (MCUs typically act as RNode TNCs or run minimal ports) |
 | **LoRa Payload Overhead** | **Higher on Mode A groups** (26 B header + 16 B tag + 64 B Ed25519 sig) | Low (compact header, no per-packet Ed25519 group sig) | Very low (compact header + path bytes, no group Ed25519 sig) | Medium (designed for 500 B MTU; efficient over RNode/multi-transport) |
 | **Transport Scope** | LoRa + Encrypted BLE Piconet (`RFC-0006`) + Serial/IP opaque bridge | LoRa + BLE/Wi-Fi companion + MQTT | LoRa + BLE/USB/Wi-Fi companion | **Broadest:** LoRa/RNode, Wi-Fi, TCP/UDP, I2P, packet radio, serial, multi-hop auto-routing |
@@ -34,7 +34,7 @@ No single mesh protocol is optimal for every use case. Below is an honest engine
 ### Kestrel vs. Meshtastic
 
 #### Where Kestrel is better than Meshtastic
-- **End-to-end cryptographic rigor:** Kestrel DMs use `Noise_IK` with forward secrecy and post-compromise ratcheting (verified in ProVerif 2.05) plus 6-digit SAS verification. Compromise of a node later does not decrypt past DM traffic.
+- **End-to-end cryptographic rigor:** Kestrel DMs use `Noise_IK` with forward secrecy and post-compromise DH ratcheting plus 6-digit SAS verification (baseline `Noise_IK` static-key forward secrecy, passive post-DH-step secrecy, Mode A Ed25519 sender authenticity, and pinned `Noise_XX` v2 commit-reveal are machine-checked in ProVerif 2.05; see [formal/README.md](formal/README.md) for exact scope boundaries). Compromise of a node's static X25519 key later does not decrypt past completed DM traffic.
 - **No intra-group impersonation:** Meshtastic channels rely on a shared symmetric PSK, so anyone holding the channel key (including a single captured radio) can forge messages claiming to come from any other node on that channel. Kestrel Mode A groups authenticate every sender with Ed25519-signed ratcheted Sender Keys and support DM-based key rotation / member revocation.
 - **Zero-trust boundaries by default:** Kestrel eliminates plaintext BLE/USB companion access (requiring `Noise_XX`/`Noise_IK`), removes shared-PSK/open MQTT plaintext decryption (opaque E2E forwarding gated by immutable `ok_to_bridge`), protects persisted state at rest in `KENC` v1 AEAD flash, enforces Ed25519 anti-rollback OTA manifests, and gates remote admin behind DM-only 1-use hardware-TRNG challenges.
 - **Memory safety & deterministic parsing:** `#![forbid(unsafe_code)]`, zero-heap packet paths, and strict Deterministic CBOR validation eliminate entire classes of C/C++ buffer overflow and protobuf parser bugs.
@@ -308,7 +308,7 @@ cc -std=c11 -Wall -Wextra -Werror \
 Security and reliability invariants are built into the wire format and state machines from commit zero rather than retrofitted:
 
 1. **Authenticated Envelopes Everywhere:** Every data and control frame is protected with RFC 8439 `ChaCha20-Poly1305` (full 128-bit tag) whose AAD covers the entire 20-byte immutable wire header plus implicit full-width recipient/group context (`RFC-0002`).
-2. **Formally Verified Forward-Secret DMs & Authenticated Groups:** Direct messages use `Noise_IK_25519_ChaChaPoly_BLAKE2s` with symmetric/DH ratcheting and 6-digit out-of-band SAS confirmation. Default Mode A group channels use per-sender ratcheted Sender Keys signed with each sender's Ed25519 identity key, preventing intra-group spoofing even by compromised group members (`RFC-0003`, verified in ProVerif 2.05).
+2. **Formally Checked Forward-Secret DMs & Authenticated Groups:** Direct messages use `Noise_IK_25519_ChaChaPoly_BLAKE2s` with symmetric/DH ratcheting and 6-digit out-of-band SAS confirmation. Default Mode A group channels use per-sender ratcheted Sender Keys signed with each sender's Ed25519 identity key, preventing intra-group spoofing even by compromised group members (`RFC-0003`; see [formal/README.md](formal/README.md) for exact ProVerif 2.05 model coverage and scope boundaries).
 3. **Self-Certifying Identity & Persistent Anti-Replay:** Node IDs are 64-bit cryptographic hashes (`BLAKE2s-256`) of Ed25519 public keys. Persisted `(epoch, sliding-window)` tracking closes both cache-eviction and post-reboot replay windows.
 4. **Adversary-Resistant Routing & Zero Amplification:** Broadcasts never trigger unicast NAKs or error replies. Next-hop routes are learned exclusively from cryptographically authenticated frames using 16-bit neighbor handles, bounded static queues, role-separated SNR-weighted CSMA/CA, and 70/30 regional duty-cycle enforcement (`RFC-0004`).
 5. **Zero-Trust Companion, Storage, Bridge, & OTA Boundaries:** Companion transports require a `Noise_XX`/`Noise_IK` authenticated session. On-device state is persisted in filename-bound `KENC` v1 AEAD flash records. Remote admin is DM-only with 1-use hardware-TRNG challenges. IP/serial bridges forward opaque E2E ciphertext only when `ok_to_bridge` is set. OTA manifests require Ed25519 signatures, full-image BLAKE2s-256 digests, board-ID binding, and monotonic anti-rollback version floors (`RFC-0005`).
@@ -375,9 +375,11 @@ kestrel/
 │   ├── flash.sh                       # One-command build & flash helper for all 11 board targets
 │   └── nrf52_dfu.py                   # Nordic Legacy Serial DFU (pyserial) & stdlib UF2 generator
 ├── formal/
-│   ├── kestrel_v1.pv                  # ProVerif 2.05 model: Noise_IK secrecy, auth, FS
-│   ├── kestrel_pcs.pv                 # ProVerif 2.05 model: Post-Compromise Security (PCS)
-│   └── kestrel_group_a3.pv            # ProVerif 2.05 model: Mode A A3 unforgeability
+│   ├── README.md                      # Exact ProVerif 2.05 query inventory & scope boundaries
+│   ├── kestrel_v1.pv                  # ProVerif 2.05 model: single-session Noise_IK FS, DM/ACK auth
+│   ├── kestrel_pcs.pv                 # ProVerif 2.05 model: passive rk0-leak post-DH secrecy
+│   ├── kestrel_group_a3.pv            # ProVerif 2.05 model: replicated Mode A A3 unforgeability
+│   └── kestrel_companion_xx.pv        # ProVerif 2.05 model: Noise_XX v2 commit-reveal companion
 ├── docs/
 │   ├── HARDWARE_VALIDATION.md         # Complete multi-board RF & display bring-up record
 │   └── images/                        # Kestrel Console & lossless on-device fb_snap screenshots
