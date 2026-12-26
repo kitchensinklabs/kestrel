@@ -48,10 +48,13 @@ pub const POST_SOS_PENDING_SLOTS: usize = 2;
 /// first admission so a single responder cannot slide the TTL forward indefinitely via retries.
 pub const POST_SOS_PENDING_HS_TTL_MS: u64 = 120_000;
 /// Per-peer cooldown (`300 s`) applied after a pending responder's `120 s` TTL expires without
-/// completing `DM_DATA` or after the victim explicitly drops that responder via
-/// [`PostSosDmWindow::drop_responder_and_reopen`].
+/// completing `DM_DATA`, after local handshake failure (`on_handshake_failed`), or after the
+/// victim explicitly drops that responder via [`PostSosDmWindow::drop_responder_and_reopen`].
 pub const POST_SOS_RESPONDER_COOLDOWN_MS: u64 = 300_000;
-const POST_SOS_COOLDOWN_CAP: usize = 8;
+/// Minimum spacing (`10 s`) between idempotent same-ID `Noise_IK` Msg1 retries inside a live
+/// pending slot, bounding single-ID Msg2 amplification while preserving lost-Msg2 recovery.
+pub const POST_SOS_PENDING_RETRY_MIN_GAP_MS: u64 = 10_000;
+const POST_SOS_COOLDOWN_CAP: usize = POST_SOS_PENDING_SLOTS * 4;
 /// High-bit disjoint generation range used for TRNG corrupt-epoch recovery (`>= 0x8000_0000`),
 /// strictly disjoint from sequential/mined generations (`0..0x7FFF_FFFF`).
 pub const OPEN_CORRUPT_GEN_BASE: u32 = 0x8000_0000;
@@ -666,6 +669,7 @@ impl InterrogatePeerMark {
 struct PendingResponderSlot {
     responder_id: [u8; 8],
     pending_since_ms: u64,
+    last_admit_ms: u64,
     used: bool,
 }
 
@@ -674,6 +678,7 @@ impl PendingResponderSlot {
         Self {
             responder_id: [0u8; 8],
             pending_since_ms: 0,
+            last_admit_ms: 0,
             used: false,
         }
     }
@@ -828,8 +833,9 @@ impl PostSosDmWindow {
     ///   `responder_id` is on per-peer cooldown (`300 s`).
     /// - Allows up to `POST_SOS_PENDING_SLOTS` (`K = 2`) concurrent pending responders.
     /// - Allows idempotent Msg1 retries from an ALREADY-pending responder (lost Msg2 recovery)
-    ///   while keeping `pending_since_ms` anchored to first admission so one key cannot slide
-    ///   the `120 s` pending TTL forward indefinitely.
+    ///   at most once per `POST_SOS_PENDING_RETRY_MIN_GAP_MS` (`10 s`) while keeping
+    ///   `pending_since_ms` anchored to first admission so one key cannot slide the `120 s`
+    ///   pending TTL forward or draw Msg2 bursts at 4/s.
     /// - Expires uncompleted pending slots after `POST_SOS_PENDING_HS_TTL_MS` (`120 s`) and
     ///   records a `POST_SOS_RESPONDER_COOLDOWN_MS` (`300 s`) cooldown for each expired peer.
     pub fn try_admit_handshake(&mut self, responder_id: [u8; 8], now_ms: u64) -> bool {
@@ -838,12 +844,17 @@ impl PostSosDmWindow {
             return false;
         }
         self.sweep_expired_pending(now_ms);
-        // Idempotent retry from an already-live pending responder keeps `pending_since_ms` anchored.
-        if self
+        // Idempotent retry from an already-live pending responder keeps `pending_since_ms` anchored
+        // and enforces `POST_SOS_PENDING_RETRY_MIN_GAP_MS` (10 s) spacing between Msg2 draws.
+        if let Some(slot) = self
             .pending
-            .iter()
-            .any(|s| s.used && s.responder_id == responder_id)
+            .iter_mut()
+            .find(|s| s.used && s.responder_id == responder_id)
         {
+            if now_ms.saturating_sub(slot.last_admit_ms) < POST_SOS_PENDING_RETRY_MIN_GAP_MS {
+                return false;
+            }
+            slot.last_admit_ms = now_ms;
             return true;
         }
         if self.is_on_cooldown(responder_id, now_ms) {
@@ -852,6 +863,7 @@ impl PostSosDmWindow {
         if let Some(slot) = self.pending.iter_mut().find(|s| !s.used) {
             slot.responder_id = responder_id;
             slot.pending_since_ms = now_ms;
+            slot.last_admit_ms = now_ms;
             slot.used = true;
             self.protected_until_ms = 0;
             return true;
@@ -859,18 +871,31 @@ impl PostSosDmWindow {
         false
     }
 
-    /// Release an uncompleted pending handshake slot immediately on local handshake failure/timeout.
+    /// Release an uncompleted pending handshake slot immediately on local handshake failure/timeout
+    /// and apply the `POST_SOS_RESPONDER_COOLDOWN_MS` (`300 s`) per-peer cooldown so a fast-failing
+    /// squatter cannot bypass cooldown and immediately re-admit with a fresh `120 s` TTL.
     ///
     /// **Caller contract:** Call ONLY from a local handshake timeout or local authenticated
     /// session failure for the tracked `responder_id` — NEVER trigger from an unauthenticated
-    /// wire frame (so a third party cannot clear an honest responder's pending slot).
-    pub fn on_handshake_failed(&mut self, responder_id: [u8; 8]) {
-        if self.established_responder.is_none() {
-            for slot in &mut self.pending {
-                if slot.used && slot.responder_id == responder_id {
-                    *slot = PendingResponderSlot::empty();
-                }
+    /// wire frame (so a third party cannot clear or cool down an honest responder's pending slot).
+    pub fn on_handshake_failed(&mut self, responder_id: [u8; 8], now_ms: u64) {
+        if self.established_responder.is_some() {
+            return;
+        }
+        self.sweep_expired_pending(now_ms);
+        let mut cleared = false;
+        for slot in &mut self.pending {
+            if slot.used && slot.responder_id == responder_id {
+                *slot = PendingResponderSlot::empty();
+                cleared = true;
             }
+        }
+        if cleared {
+            self.record_cooldown(
+                responder_id,
+                now_ms.saturating_add(POST_SOS_RESPONDER_COOLDOWN_MS),
+                now_ms,
+            );
         }
     }
 
@@ -879,10 +904,12 @@ impl PostSosDmWindow {
     /// rescue responder.
     ///
     /// **Caller contract (M-2b):** Call ONLY once the first authenticated `DM_DATA` decrypt
-    /// succeeds (promoting a live pending responder session) — NOT when sending Msg2, so a lost
-    /// Msg2 on LoRa still permits an idempotent Msg1 retry from the honest responder.
+    /// succeeds (promoting a live pending responder session while the 30-min post-SOS window is
+    /// still open) — NOT when sending Msg2, so a lost Msg2 on LoRa still permits an idempotent
+    /// Msg1 retry from the honest responder.
     pub fn on_dm_established(&mut self, responder_id: [u8; 8], now_ms: u64) -> bool {
-        if self.established_responder.is_some() {
+        if !self.is_open(now_ms) {
+            self.open = false;
             return false;
         }
         self.sweep_expired_pending(now_ms);
@@ -914,10 +941,14 @@ impl PostSosDmWindow {
         }
     }
 
-    /// Victim-side explicit action (`M-2d`) to drop the current established (or any pending)
-    /// rescue responder, place dropped responder(s) on `300 s` cooldown, and reopen the post-SOS
-    /// DM window anchored at `now_ms`.
+    /// Victim-side explicit action (`M-2d`) to drop the current established (or any still-live
+    /// pending) rescue responder, place dropped responder(s) on `300 s` cooldown, and reopen the
+    /// post-SOS DM window anchored at `now_ms`.
+    ///
+    /// Sweeps already-expired pending slots first so stale slots receive only their anchored
+    /// `expiry_ms + 300 s` cooldown rather than a fresh `now_ms + 300 s` cooldown.
     pub fn drop_responder_and_reopen(&mut self, now_ms: u64) {
+        self.sweep_expired_pending(now_ms);
         let until_ms = now_ms.saturating_add(POST_SOS_RESPONDER_COOLDOWN_MS);
         if let Some(id) = self.established_responder.take() {
             self.record_cooldown(id, until_ms, now_ms);

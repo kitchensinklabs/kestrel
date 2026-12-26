@@ -30,7 +30,8 @@ use kestrel_node::open_sos::{
     OpenSosEngine, DISTRESS_CANCEL_ORIGIN_BURST, DISTRESS_CANCEL_ORIGIN_REFILL_MS,
     DISTRESS_KEEPALIVE_THIN_MS, DISTRESS_ORIGIN_BUCKET_BURST, MAX_QUEUED_DISTRESS_CANCELS,
     OPEN_CORRUPT_GEN_BASE, OPEN_ROTATION_LOCK_SECS, OPEN_SOS_STORAGE_KEY, POST_SOS_DM_WINDOW_MS,
-    POST_SOS_PENDING_HS_TTL_MS, POST_SOS_PENDING_SLOTS, POST_SOS_RESPONDER_COOLDOWN_MS,
+    POST_SOS_PENDING_HS_TTL_MS, POST_SOS_PENDING_RETRY_MIN_GAP_MS, POST_SOS_PENDING_SLOTS,
+    POST_SOS_RESPONDER_COOLDOWN_MS,
 };
 
 struct StubRng {
@@ -2423,71 +2424,102 @@ fn pr2_m2_post_sos_dm_window_retry_timeout_and_established_protection() {
         .dm_window_mut()
         .try_admit_handshake(sar, t_after_s2 + 3_000));
 
-    // Lost Msg2 on LoRa: SAR retries Msg1 idempotently -> MUST be accepted without consuming slot 1!
+    // Lost Msg2 on LoRa: same-ID retry MUST enforce `POST_SOS_PENDING_RETRY_MIN_GAP_MS` (10 s)
+    // spacing (blocking 4/s Msg2 amplification) while allowing honest retry at >= 10 s without
+    // consuming slot 1 or sliding `pending_since_ms`.
+    let t_sar_admit = t_after_s2 + 3_000;
+    assert!(!engine
+        .dm_window_mut()
+        .try_admit_handshake(sar, t_sar_admit + POST_SOS_PENDING_RETRY_MIN_GAP_MS - 1));
     assert!(engine
         .dm_window_mut()
-        .try_admit_handshake(sar, t_after_s2 + 5_000));
+        .try_admit_handshake(sar, t_sar_admit + POST_SOS_PENDING_RETRY_MIN_GAP_MS));
 
     // Fill slot 1 with another responder `[0xBB; 8]`, then pin that `on_handshake_failed` ignores
-    // unknown IDs and clears ONLY the named pending slot.
+    // unknown IDs (neither clearing nor cooling them down), and when called for a live pending ID
+    // clears ONLY that slot AND applies the 300 s cooldown (blocking fast-fail re-admission bypass!).
     let other_pending = [0xBB; 8];
+    let t_retry = t_sar_admit + POST_SOS_PENDING_RETRY_MIN_GAP_MS;
     assert!(engine
         .dm_window_mut()
-        .try_admit_handshake(other_pending, t_after_s2 + 5_100));
+        .try_admit_handshake(other_pending, t_retry + 100));
     assert!(!engine
         .dm_window_mut()
-        .try_admit_handshake([0xCC; 8], t_after_s2 + 5_200));
-    engine.dm_window_mut().on_handshake_failed([0xDD; 8]);
+        .try_admit_handshake([0xCC; 8], t_retry + 200));
+    engine
+        .dm_window_mut()
+        .on_handshake_failed([0xDD; 8], t_retry + 500);
+    assert!(!engine.dm_window().is_on_cooldown([0xDD; 8], t_retry + 501));
     assert!(engine
         .dm_window()
-        .is_protected_responder(sar, t_after_s2 + 5_500));
+        .is_protected_responder(sar, t_retry + 500));
     assert!(!engine
         .dm_window_mut()
-        .try_admit_handshake([0xCC; 8], t_after_s2 + 5_600));
-    engine.dm_window_mut().on_handshake_failed(sar);
+        .try_admit_handshake([0xCC; 8], t_retry + 600));
+    let t_fail_other = t_retry + 1_000;
+    engine
+        .dm_window_mut()
+        .on_handshake_failed(other_pending, t_fail_other);
     assert!(!engine
         .dm_window()
-        .is_protected_responder(sar, t_after_s2 + 6_000));
+        .is_protected_responder(other_pending, t_fail_other + 1));
     assert!(engine
         .dm_window()
-        .is_protected_responder(other_pending, t_after_s2 + 6_000));
+        .is_protected_responder(sar, t_fail_other + 1));
+    // Fast-fail squatter (`other_pending`) MUST be blocked by 300 s cooldown even with a free slot!
+    assert!(!engine
+        .dm_window_mut()
+        .try_admit_handshake(other_pending, t_fail_other + 2));
+    assert!(engine.dm_window().is_on_cooldown(
+        other_pending,
+        t_fail_other + POST_SOS_RESPONDER_COOLDOWN_MS - 1
+    ));
+    assert!(!engine
+        .dm_window()
+        .is_on_cooldown(other_pending, t_fail_other + POST_SOS_RESPONDER_COOLDOWN_MS));
 
-    // Re-admit SAR alongside `other_pending` and establish rescue DM -> window closes to new Msg1,
-    // `other_pending` is cleared cleanly, and `sar` protection STAYS active!
+    // Admit a fresh second pending responder `[0xCC; 8]` alongside `sar`, then establish `sar` ->
+    // window closes, `[0xCC; 8]` is cleared cleanly without cooldown, and `sar` protection STAYS active!
+    let other_live = [0xCC; 8];
     assert!(engine
         .dm_window_mut()
-        .try_admit_handshake(sar, t_after_s2 + 10_000));
+        .try_admit_handshake(other_live, t_fail_other + 1_000));
     // Un-admitted responder ID MUST be refused by on_dm_established without closing the window!
     assert!(!engine
         .dm_window_mut()
-        .on_dm_established([0xEE; 8], t_after_s2 + 11_000));
-    assert!(engine.dm_window().is_open(t_after_s2 + 11_001));
+        .on_dm_established([0xEE; 8], t_fail_other + 2_000));
+    assert!(engine.dm_window().is_open(t_fail_other + 2_001));
     assert!(engine
         .dm_window()
-        .is_protected_responder(sar, t_after_s2 + 11_001));
+        .is_protected_responder(sar, t_fail_other + 2_001));
     assert!(engine
         .dm_window_mut()
-        .on_dm_established(sar, t_after_s2 + 12_000));
-    assert!(!engine.dm_window().is_open(t_after_s2 + 12_001));
+        .on_dm_established(sar, t_fail_other + 3_000));
+    assert!(!engine.dm_window().is_open(t_fail_other + 3_001));
     assert!(!engine
         .dm_window_mut()
-        .try_admit_handshake(sar, t_after_s2 + 12_002));
+        .try_admit_handshake(sar, t_fail_other + 3_002));
     assert!(!engine
         .dm_window()
-        .is_protected_responder(other_pending, t_after_s2 + 12_002));
+        .is_protected_responder(other_live, t_fail_other + 3_002));
+    assert!(!engine
+        .dm_window()
+        .is_on_cooldown(other_live, t_fail_other + 3_002));
     assert_eq!(
         engine
             .dm_window()
-            .protected_responder_id(t_after_s2 + 12_002),
+            .protected_responder_id(t_fail_other + 3_002),
         Some(sar)
     );
     // Subsequent DISTRESS TX extends rescue responder protection without re-opening Msg1 window.
-    engine.dm_window_mut().on_distress_tx(t_after_s2 + 200_000);
-    assert!(!engine.dm_window().is_open(t_after_s2 + 200_001));
+    engine
+        .dm_window_mut()
+        .on_distress_tx(t_fail_other + 200_000);
+    assert!(!engine.dm_window().is_open(t_fail_other + 200_001));
     assert_eq!(
         engine
             .dm_window()
-            .protected_responder_id(t_after_s2 + 200_000 + POST_SOS_DM_WINDOW_MS),
+            .protected_responder_id(t_fail_other + 200_000 + POST_SOS_DM_WINDOW_MS),
         Some(sar)
     );
     // Victim-side explicit drop_responder_and_reopen() at 400_000 (< spoofer1 cooldown end 430_000)
@@ -2510,6 +2542,46 @@ fn pr2_m2_post_sos_dm_window_retry_timeout_and_established_protection() {
     assert!(engine
         .dm_window_mut()
         .try_admit_handshake(spoofer1, t_s1_cd_end));
+
+    // Pin Catch 2 (`drop_responder_and_reopen` sweeps stale already-expired pending slots first so
+    // an expired slot past its anchored `expiry + 300 s` cooldown is NOT slapped with a brand-new
+    // `now + 300 s` cooldown) AND Catch 3 (`on_dm_established` fails closed at `anchor + 30 min + 1`
+    // matching `is_open` and `protected_responder_ids` even if `pending_since` is < 120 s old).
+    let mut edge_engine = OpenSosEngine::boot_from_storage(&mut storage, &mut rng, 0).unwrap();
+    edge_engine
+        .activate_incident([0xD3; 8], false, 1_000, &mut storage)
+        .unwrap();
+    let stale_r = [0xA1; 8];
+    assert!(edge_engine
+        .dm_window_mut()
+        .try_admit_handshake(stale_r, 10_000));
+    // Never swept; call drop_responder_and_reopen AFTER stale_r's anchored expiry+cooldown (430_000).
+    let t_late_drop = 10_000 + POST_SOS_PENDING_HS_TTL_MS + POST_SOS_RESPONDER_COOLDOWN_MS;
+    edge_engine
+        .dm_window_mut()
+        .drop_responder_and_reopen(t_late_drop);
+    assert!(
+        !edge_engine.dm_window().is_on_cooldown(stale_r, t_late_drop + 1),
+        "stale already-expired pending slot must get anchored expiry+300s cooldown, not fresh now+300s"
+    );
+    // Admit a late responder 10 s before the 30-min anchor expires; at anchor + 30 min + 1 ms,
+    // both `protected_responder_ids` AND `on_dm_established` MUST fail closed consistently!
+    let late_r = [0xA2; 8];
+    let t_before_30m = t_late_drop + POST_SOS_DM_WINDOW_MS - 10_000;
+    assert!(edge_engine
+        .dm_window_mut()
+        .try_admit_handshake(late_r, t_before_30m));
+    let t_past_30m = t_late_drop + POST_SOS_DM_WINDOW_MS + 1;
+    assert!(!edge_engine
+        .dm_window()
+        .is_protected_responder(late_r, t_past_30m));
+    assert!(!edge_engine
+        .dm_window_mut()
+        .on_dm_established(late_r, t_past_30m));
+    assert_eq!(
+        edge_engine.dm_window().protected_responder_id(t_past_30m),
+        None
+    );
 }
 
 #[test]
