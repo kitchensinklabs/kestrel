@@ -2727,7 +2727,7 @@ pub struct BenchApp<
     sos_arm: SosArmState,
     sos_activated_ms: u64,
     open_compose: OpenComposeMode,
-    open_inbox: OpenInboxRing<8>,
+    open_inbox: OpenInboxRing<4>,
     open_distress_relay_hour_start_ms: u64,
     open_distress_relay_used_ms: u64,
     open_interrogate_hour_start_ms: u64,
@@ -3110,12 +3110,12 @@ impl<
                 HwBand::SubGhz868_915
             },
             sku_default_region: None,
-            open_sos: OpenSosEngine::new(),
+            open_sos: const { OpenSosEngine::new() },
             open_identity: None,
             sos_arm: SosArmState::Idle,
             sos_activated_ms: 0,
             open_compose: OpenComposeMode::Private,
-            open_inbox: OpenInboxRing::new(),
+            open_inbox: const { OpenInboxRing::new() },
             open_distress_relay_hour_start_ms: boot_ms,
             open_distress_relay_used_ms: 0,
             open_interrogate_hour_start_ms: boot_ms,
@@ -3863,22 +3863,10 @@ impl<
         self.ordinary_commits_day_start_ms = boot_ms;
 
         // Open/SOS boot restore (`RFC-0001 SG-9`, `RFC-0004 §4.0a`):
-        // - Loads `open_sos.bin`, increments & persists `open_epoch` BEFORE any Open TX.
-        // - Resumes any active `DISTRESS` incident automatically across reboots/brownouts.
-        // - Derives `open_identity` from `identity.bin` (immediately zeroizing temporary seeds).
+        // Isolated in an `#[inline(never)]` helper so `OpenSosEngine`'s temporary return value
+        // never inflates `finish_persistent_boot`'s static stack frame on nRF52840 / ESP32-S3!
         if self.fault_mode.is_none() {
-            if self.storage_ok && self.storage.is_persistent() {
-                if let Ok(eng) =
-                    OpenSosEngine::boot_from_storage(&mut self.storage, &mut self.rng, boot_ms)
-                {
-                    let _ = self.storage.commit_dual_slot();
-                    if eng.is_distress_active() {
-                        self.sos_arm = SosArmState::Active;
-                        self.sos_activated_ms = boot_ms;
-                    }
-                    self.open_sos = eng;
-                }
-            }
+            self.restore_open_sos_from_storage(boot_ms);
             self.refresh_open_identity_from_storage();
             self.open_distress_relay_hour_start_ms = boot_ms;
             self.open_interrogate_hour_start_ms = boot_ms;
@@ -9939,6 +9927,9 @@ impl<
                 src_id,
                 plaintext_len,
             } => {
+                // Post-SOS DM escalation (M-2b): close pending window & promote rescue responder
+                // protection ONLY on first authenticated DM_DATA decrypt (never on Msg2 send).
+                let _ = self.open_sos.dm_window_mut().on_dm_established(src_id, now);
                 // Any authenticated DM_DATA from `src_id` proves bidirectional DM liveness; clear
                 // any stale `unacked_reply` downgrade (SenderKeyRequested is a separate RxEvent
                 // variant, so spamming SenderKeyReq cannot clear the mark).
@@ -11059,6 +11050,23 @@ impl<
                 );
                 return;
             };
+            // Post-SOS DM escalation window (`RFC-0001 SG-9`, `M-2`): while the victim's post-SOS
+            // window is open, gate unpinned responder Msg1 admissions through `PostSosDmWindow`
+            // (pinned peers always bypass the window).
+            if self.open_sos.dm_window().is_open(now)
+                && !peer.pinned
+                && !self
+                    .open_sos
+                    .dm_window_mut()
+                    .try_admit_handshake(peer.node_id, now)
+            {
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL HS_ERR] post_sos_window_busy peer={}",
+                    src_str
+                );
+                return;
+            }
             let mut e_priv = [0u8; 32];
             if self.rng.fill_bytes(&mut e_priv).is_err() {
                 return;
@@ -12428,6 +12436,10 @@ impl<
                         "open_silence" => {
                             self.silence_open_alarms();
                             let _ = write!(reply_buf, "ok open_alarms_silenced");
+                        }
+                        "sos_drop_responder" => {
+                            self.drop_sos_responder_and_reopen(now);
+                            let _ = write!(reply_buf, "ok sos_responder_dropped");
                         }
                         "group_create" => {
                             // KA-02 & KA-33: Create a fresh CSPRNG Mode A group with explicit allowlist.
@@ -16497,7 +16509,7 @@ impl<
 
     /// Borrow isolated amber Open/SOS inbox ring.
     #[must_use]
-    pub const fn open_inbox(&self) -> &OpenInboxRing<8> {
+    pub const fn open_inbox(&self) -> &OpenInboxRing<4> {
         &self.open_inbox
     }
 
@@ -16529,6 +16541,16 @@ impl<
     pub fn silence_open_alarms(&mut self) {
         self.open_inbox.silence_alarms();
         self.display_dirty = true;
+    }
+
+    /// Victim-side explicit action to drop the current rescue responder and reopen the post-SOS DM window.
+    pub fn drop_sos_responder_and_reopen(&mut self, now: u64) {
+        self.open_sos.dm_window_mut().drop_responder_and_reopen(now);
+        self.display_dirty = true;
+        let _ = writeln!(
+            ConsoleWriter(&mut self.console),
+            "[KESTREL OPEN] sos_responder_dropped_window_reopened"
+        );
     }
 
     /// Compute ESP32-S3 DIO1 + timer light-sleep window (`None` if USB/BLE/TX/display busy).
@@ -16596,6 +16618,7 @@ impl<
 
     /// Send a one-shot signed Open `TEXT` or `URGENT` message (`Draft 5 §11`: compose mode never
     /// sticks; strictly fail-closed when regulatory region is unset on LoRa boards).
+    #[inline(never)]
     pub fn send_open_text(&mut self, text: &str, urgent: bool, now: u64) -> bool {
         // Never-sticks rule: unconditionally revert compose mode to Private on every send attempt.
         let _ = self.open_compose.take_for_send();
@@ -16813,6 +16836,23 @@ impl<
         sent_any
     }
 
+    #[inline(never)]
+    fn restore_open_sos_from_storage(&mut self, boot_ms: u64) {
+        if self.storage_ok && self.storage.is_persistent() {
+            if let Ok(eng) =
+                OpenSosEngine::boot_from_storage(&mut self.storage, &mut self.rng, boot_ms)
+            {
+                let _ = self.storage.commit_dual_slot();
+                if eng.is_distress_active() {
+                    self.sos_arm = SosArmState::Active;
+                    self.sos_activated_ms = boot_ms;
+                }
+                self.open_sos = eng;
+            }
+        }
+    }
+
+    #[inline(never)]
     fn poll_open_sos(&mut self, now: u64) {
         // 1. Fire 10 s cancelable SOS countdown if expired.
         if let Some(is_test) = self.sos_arm.poll_fire(now) {
@@ -16962,6 +17002,7 @@ impl<
         }
     }
 
+    #[inline(never)]
     fn handle_open_rx_frame(
         &mut self,
         frame: &[u8],
