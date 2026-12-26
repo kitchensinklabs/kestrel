@@ -55,7 +55,7 @@ The following protocol and implementation mechanisms are outside these five mode
 
 ## CI Provenance Note
 
-`.github/workflows/ci.yml` verifies `proverif2.05.tar.gz` against TOFU-pinned SHA-256 `4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4` (from the upstream Inria ProVerif 2.05 release tarball, verified in CI via `sha256sum -c`). The OCaml compiler is installed from Ubuntu `apt` without a separate digest pin (per Milestone 0).
+`.github/workflows/ci.yml` verifies `proverif2.05.tar.gz` against TOFU-pinned SHA-256 `4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4` (downloaded from Inria `bblanche.gitlabpages.inria.fr` with fallback to the official OCaml `opam.ocaml.org` content-addressed SHA-256 cache, verified in CI via `sha256sum -c`). The OCaml compiler is installed from Ubuntu `apt` without a separate digest pin (per Milestone 0).
 
 ## Running Locally
 
