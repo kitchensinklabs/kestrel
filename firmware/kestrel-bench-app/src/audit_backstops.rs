@@ -4014,9 +4014,11 @@ fn pr3_open_sos_end_to_end_backstops() {
     assert!(!app.open_inbox().has_active_alarm());
 
     // 5. Armed SOS fires at 10 s with SKU default fallback / GNSS without mutating `region.bin`,
-    //    and deliberate cancel clears active state cleanly.
+    //    persists across simulated reboot (`open_epoch` incremented, `SosArmState::Active` restored),
+    //    gates PostSosDmWindow via `sos_drop_responder`, and deliberate cancel clears active state!
     app.set_sku_default_region(Some(RegionId::Us915Wide500k));
     let t1 = sh.now.get();
+    let ep_before = app.open_sos().persisted_state().open_epoch;
     assert!(app.arm_sos_countdown(false, t1));
     sh.now.set(t1 + 10_005);
     app.poll();
@@ -4025,8 +4027,53 @@ fn pr3_open_sos_end_to_end_backstops() {
         !app.region_configured,
         "DISTRESS activation must NEVER write region.bin or flip region_configured"
     );
-    assert!(app.cancel_sos_incident(sh.now.get()));
-    assert!(!app.open_sos().is_distress_active());
+    let inc_active = app.open_sos().persisted_state().incident_id;
+    assert_ne!(inc_active, [0u8; 8]);
+
+    // 6. PostSosDmWindow victim-side explicit `sos_drop_responder` via companion command reopens window.
+    let drop_rep = comp_cmd(&mut app, &sh, &mut comp, "sos_drop_responder");
+    assert!(
+        drop_rep.contains("ok sos_responder_dropped"),
+        "unexpected sos_drop_responder reply: {drop_rep}"
+    );
+    assert!(app.open_sos().dm_window().is_open(sh.now.get() + 1));
+
+    // 7. Simulate power-cycle reboot with the SAME persisted KENC storage:
+    //    `open_sos.bin` MUST auto-resume the active SOS incident and bump `open_epoch`!
+    let saved_st = St(
+        app.storage.0.clone(),
+        Cell::new(false),
+        Cell::new(storage::WipeFlushState::Complete),
+    );
+    let sh2 = Rc::new(Sh::default());
+    sh2.now.set(sh.now.get() + 5_000);
+    let mut app2 = BenchApp::init_persistent(
+        "T-DECK",
+        NodeRole::Client,
+        Bus(sh2.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh2.clone()),
+        Rng([0x31; 32], 0),
+        Clk(sh2.clone()),
+        Led,
+        NoopDisplay,
+        saved_st,
+    );
+    assert!(
+        app2.open_sos().is_distress_active(),
+        "active SOS incident MUST auto-resume after power-cycle reboot"
+    );
+    assert_eq!(app2.sos_arm_state(), SosArmState::Active);
+    assert_eq!(app2.open_sos().persisted_state().incident_id, inc_active);
+    assert!(
+        app2.open_sos().persisted_state().open_epoch > ep_before,
+        "open_epoch must monotonically advance across reboot before any Open TX"
+    );
+
+    // 8. Deliberate cancel clears active state cleanly.
+    assert!(app2.cancel_sos_incident(sh2.now.get()));
+    assert!(!app2.open_sos().is_distress_active());
+    assert_eq!(app2.sos_arm_state(), SosArmState::Idle);
 
     // 6. Factory reset wipes Open/SOS state & inbox cleanly.
     assert!(app.trigger_factory_reset_recovery());

@@ -384,7 +384,7 @@ pub struct OpenInboxEntry {
     /// Sanitized UTF-8 text length.
     text_len: u8,
     /// Sanitized UTF-8 text bytes (bidi & control stripped).
-    text_buf: [u8; 96],
+    text_buf: [u8; 64],
 }
 
 impl OpenInboxEntry {
@@ -404,7 +404,7 @@ impl OpenInboxEntry {
             alarm_active: false,
             cancelled: false,
             text_len: 0,
-            text_buf: [0u8; 96],
+            text_buf: [0u8; 64],
         }
     }
 
@@ -470,7 +470,7 @@ impl<const N: usize> OpenInboxRing<N> {
             }
         }
 
-        let mut text_buf = [0u8; 96];
+        let mut text_buf = [0u8; 64];
         let text_len = strip_bidi_controls(raw_text, &mut text_buf) as u8;
         let alarm_active = triggers_distress_alarm(kind);
 
