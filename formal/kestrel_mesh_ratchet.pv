@@ -24,11 +24,12 @@
  *     - `MS-F4` (active during healing): attacker may inject its own `dh_pub` on `c`
  *       immediately after `rk` leak, falsifying active-MITM PCS healing.
  *  4. Crossing Reconciliation & Post-Cross Step (`core/noise.rs:1200, 1323-1423, 1608-1609`):
- *     Models simultaneous DH stepping where `has_prev_dh` stays open across ACKs (`KC-21`)
- *     and both peers reconcile via `kestrel-v1-dhcross(prev_rk, rk_i, rk_r)` on `attempt == 1`
- *     before taking a post-cross DH step (note: in code at `main 1202a87`, the crossing branch
- *     does not re-arm immediate stepping, so the next step waits for 32 sends, 24 h, or a peer
- *     step — register P4).
+ *     Models simultaneous DH stepping where both peers reconcile via `kestrel-v1-dhcross`
+ *     root merge on an authentic peer DH public key before taking a post-cross DH step
+ *     (note: the code's `attempt == 1` pre-step `has_prev_dh` fallback is register P3 and
+ *     is outside this model; in code at `main 1202a87`, the crossing branch also does not
+ *     re-arm immediate stepping, so the next step waits for 32 sends, 24 h, or a peer step
+ *     — register P4).
  *
  * Run with: proverif formal/kestrel_mesh_ratchet.pv
  *)
@@ -175,7 +176,7 @@ query attacker(secret_active_mitm).
 query a : node_id, b : node_id;
     event(ReachableNormalHeal(a, b)).
 
-(* MS-S3: Honest `attempt == 1` `kestrel-v1-dhcross` crossing branch + healed DM succeeds *)
+(* MS-S3: Honest `kestrel-v1-dhcross` crossing root-merge branch + healed DM succeeds *)
 query b : node_id, a : node_id;
     event(ReachableCrossHeal(b, a)).
 
@@ -289,7 +290,7 @@ let CrossingRatchetScenario(idA : node_id, idB : node_id) =
             out(heal_cross_ab, pubAc1)
           | (
                 in(heal_cross_ba, pubBc1 : dh_pub);
-                (* attempt == 1 crossing branch (`noise.rs:1331-1423`): uses prev_dh = dhAc0 *)
+                (* `kestrel-v1-dhcross` crossing root merge on authentic peer pub (`noise.rs:1408-1423`): uses prev_dh = dhAc0 *)
                 let cand_rk_b = kdf_dhrk(rk_c0, dh(dhAc0, pubBc1)) in
                 (* Initiator-first canonical ordering (`noise.rs:1410-1418`) *)
                 let rk_cross = kdf_dhcross(rk_c0, rk_a_branch, cand_rk_b) in
@@ -321,7 +322,7 @@ let CrossingRatchetScenario(idA : node_id, idB : node_id) =
             out(heal_cross_ba, pubBc1)
           | (
                 in(heal_cross_ab, pubAc1 : dh_pub);
-                (* attempt == 1 crossing branch (`noise.rs:1331-1423`): uses prev_dh = dhBc0 *)
+                (* `kestrel-v1-dhcross` crossing root merge on authentic peer pub (`noise.rs:1408-1423`): uses prev_dh = dhBc0 *)
                 let cand_rk_a = kdf_dhrk(rk_c0, dh(dhBc0, pubAc1)) in
                 (* Responder canonical initiator-first ordering (`noise.rs:1413-1416`): (cand_rk_a, rk_b_branch) *)
                 let rk_cross = kdf_dhcross(rk_c0, cand_rk_a, rk_b_branch) in
