@@ -724,6 +724,10 @@ impl PostSosDmWindow {
     }
 
     /// Release an uncompleted pending handshake slot immediately on handshake failure/timeout.
+    ///
+    /// **Caller contract:** Call ONLY from a local handshake timeout or local authenticated
+    /// session failure for the tracked `responder_id` — NEVER trigger from an unauthenticated
+    /// wire frame (so a third party cannot clear an honest responder's pending slot).
     pub fn on_handshake_failed(&mut self, responder_id: [u8; 8]) {
         if !self.dm_established && self.admitted_responder == Some(responder_id) {
             self.admitted_responder = None;
@@ -1541,11 +1545,11 @@ impl OpenSosEngine {
             .relay_queue
             .iter()
             .any(|s| s.used && is_tracked_distress_2_4_tier(s.tier));
-        let yield_tier01 =
-            self.consecutive_tier01_pops >= MAX_CONSECUTIVE_TIER01_POPS && has_tracked_distress_2_4;
-        let yield_cancel = !yield_tier01
-            && self.consecutive_cancel_pops >= MAX_CONSECUTIVE_CANCEL_POPS
-            && has_distress;
+        let yield_cancel =
+            self.consecutive_cancel_pops >= MAX_CONSECUTIVE_CANCEL_POPS && has_distress;
+        let yield_tier01 = !yield_cancel
+            && self.consecutive_tier01_pops >= MAX_CONSECUTIVE_TIER01_POPS
+            && has_tracked_distress_2_4;
 
         let mut best_idx: Option<usize> = None;
         for (i, slot) in self.relay_queue.iter().enumerate() {
