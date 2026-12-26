@@ -12,23 +12,29 @@
  *     transport are modeled over idealized authenticated, confidential DM channels between
  *     paired nodes (private channels between honest peers `A`, `B`, `C`; attacker-accessible
  *     DM channels for compromised member `E`), rather than composing the full `Noise_IK`
- *     handshake inside this file. DM session security is assumed (`PV-08`); to be discharged
- *     by the Milestone 2 models (PR #48). Note: a DM-state leak would expose `A`'s `chain_key`
- *     and `epoch_root`, because a `SenderKeyDist` carries both (`node:3336-3346`).
+ *     handshake inside this file. DM session security is assumed (`PV-08`). PR #48 models
+ *     the DM handshake and ratchet separately and does not discharge this assumption (and
+ *     in firmware, `KA-02` sends SKDs before `DM1` at `fw:11146-11156`). Note: a DM-state
+ *     leak would expose `A`'s `chain_key` and `epoch_root`, because a `SenderKeyDist`
+ *     carries both (`node:3336-3346`).
  *  3. Production Outbound Allowlist Gate (PV-13): `GD-Q4` models production builds where
  *     `send_skd_for_group_opts` (`firmware/kestrel-bench-app/src/lib.rs:14755-14761`) checks
  *     `is_member_allowed(peer_id)` before sending any `SenderKeyDist` DM (excluding
  *     `bench-dev`-only manual console debug commands).
- *  4. Rotation & Persistence Assumption: `group_revoke` rotates best-effort (`fw:12452-12472`),
- *     a revocation persists across reboot only if the subsequent `groups.bin` save succeeds,
- *     and the comment at `group.rs:93-96` is inaccurate relative to the implementation; this
- *     model assumes both rotation and persistence succeed.
+ *  4. Tombstone, Rotation & Persistence Assumption: `group_revoke` inserts the tombstone
+ *     best-effort (`TableFull` returns no tombstone at `node:1248-1260`, and `fw:12452`
+ *     discards the result with `let _`), rotates best-effort (`fw:12452-12472`), a revocation
+ *     persists across reboot only if the subsequent `groups.bin` save succeeds, and the
+ *     comment at `group.rs:93-96` is inaccurate relative to the implementation; this model
+ *     assumes tombstone insertion, rotation, and persistence all succeed.
  *  5. Separate Outsider vs. Revoked-Insider Scenarios (NEW-2): `gid_out` models a clean
  *     non-member scenario where attacker-controlled `E` is never allowlisted (`GD-Q2a/b`);
  *     `gid_rev` models the revoked-insider scenario `A-A3-REVOKED` where `E` is initially
  *     admitted in Epoch `E1` and then locally revoked by `A` (`GD-Q1/Q4/Q5/Q6/F1a/F1b`);
- *     `gid_readd` exercises `KC-100` explicit re-add clearing a tombstone without
- *     contaminating `GD-Q4`; dedicated forward-secrecy chains verify `GD-Q3a` and `GD-Q3b`.
+ *     `gid_readd` exercises `KC-100` explicit re-add by inserting a `grp_readd_cleared`
+ *     marker (ProVerif tables are insert-only; after re-add this model also allows E's
+ *     pre-revocation E1 chain, whereas production code zeroizes it at revoke, `group.rs:536-547`)
+ *     without contaminating `GD-Q4`; dedicated forward-secrecy chains verify `GD-Q3a/b`.
  *
  * Modeled Surface (`core/group.rs`, `node/lib.rs`, `firmware/kestrel-bench-app/src/lib.rs`):
  *  - Mode A per-sender chain (`kestrel-v1-grp-mk` / `kestrel-v1-grp-ck`), bounded to 2
@@ -47,10 +53,11 @@
  *      2. `KC-98` `SenderKeyReq` recovery honoring revoked-requester refusal (`node:4518-4549`)
  *      3. `KA-02` auto-distribution on new DM session (`fw:10466, 11150, 14827`)
  *      4. `KC-103` reciprocation on incoming `SenderKeyDist` (`fw:10172-10187`)
- *  - Local-only revocation (`group.rs:527-548`, `fw:12452-12469`, no revocation message exists
- *    in the protocol): `A` tombstones `E` and rotates `A`'s `(ck, epoch_root)` locally while
- *    peer `C` remains unaware (`R04` falsification `GD-F1a/b`; `R_C(E2)` exposes `C`'s `E2`
- *    and all subsequent epochs).
+ *  - Local-only revocation (`group.rs:527-548` `revoke_member`, tombstone written at
+ *    `node:1248-1256`, `fw:12452-12469`; no revocation message exists in the protocol):
+ *    `A` tombstones `E` and rotates `A`'s `(ck, epoch_root)` locally while peer `C`
+ *    remains unaware (`R04` falsification `GD-F1a/b`; `R_C(E2)` exposes `C`'s `E2` and
+ *    all subsequent epochs).
  *
  * Run with: proverif formal/kestrel_group_dist.pv
  *)
@@ -116,10 +123,10 @@ free gid_fs_a : bitstring.
 free gid_fs_b : bitstring.
 free gid_readd : bitstring.
 
-(* Explicit allowlist, tombstone, and KC-100 re-add clearance state tables
- * (`group.rs:527-548, 1369`, `node:1237, 4531`). ProVerif `get` matches only entries
- * inserted earlier in the execution trace, enforcing genuine revoke -> re-add causal
- * ordering without hardcoded per-call boolean flags. *)
+(* Allowlist, tombstone, and KC-100 re-add marker tables (`group.rs:527-548, 1369`,
+ * `node:1248-1256, 4385, 4525`). ProVerif tables are insert-only; these tables encode
+ * the scenario predicate (tombstoned and re-added) rather than the production allowlist
+ * and tombstone deletion checks. *)
 table grp_allowlist(node_id, bitstring, node_id).
 table grp_tombstone(node_id, bitstring, node_id).
 table grp_readd_cleared(node_id, bitstring, node_id).
@@ -193,10 +200,10 @@ query attacker(secret_outsider_msg).
 (* GD-Q2b: Outsider SenderKeyDist Chain-Key Confidentiality (Dedicated Non-Member Group, NEW-2) *)
 query attacker(secret_outsider_skd_ck).
 
-(* GD-Q3a (past epoch): Leaking persisted (ck(E2, P1), R_E3) does NOT recover Epoch E1 (PV-05) *)
+(* GD-Q3a (past epoch): Leaking sender state snapshot (ck(E2, P1), R_E3) does NOT recover Epoch E1 (PV-05) *)
 query attacker(secret_fs_e1_p0).
 
-(* GD-Q3a (past position): Leaking persisted (ck(E2, P1), R_E3) does NOT recover (E2, P0) (PV-05) *)
+(* GD-Q3a (past position): Leaking sender state snapshot (ck(E2, P1), R_E3) does NOT recover (E2, P0) (PV-05) *)
 query attacker(secret_fs_e2_p0).
 
 (* GD-Q3b: Leaking R_{E2} alone does NOT recover Epoch E1 message (PV-05) *)
@@ -205,7 +212,7 @@ query attacker(secret_fs_r2_e1).
 (* GD-Q4: Post-Revocation Confidentiality of Revoker's Rotated Chain — Production Gate (PV-13) *)
 query attacker(secret_post_revoke_msg).
 
-(* GD-Q5: Local Revocation & Tombstone Enforcement (reject GROUP_DATA & SKD unless KC-100 re-add) *)
+(* GD-Q5: Checks that every accepting branch of A's post-revoke handler requires the KC-100 re-add marker *)
 query a : node_id, s : node_id, g : bitstring;
     event(AcceptAfterLocalRevoke(a, s, g)) ==> event(ExplicitReAdd(a, s, g)).
 
@@ -257,7 +264,7 @@ query b : node_id, a : node_id;
 query b : node_id, a : node_id;
     event(ReachablePostRevokeLiveRecv(b, a)).
 
-(* GD-S5: KC-100 ExplicitReAdd clears tombstone so AcceptAfterLocalRevoke is reachable (non-vacuity for GD-Q5) *)
+(* GD-S5: KC-100 ExplicitReAdd inserts re-add marker so AcceptAfterLocalRevoke is reachable (non-vacuity for GD-Q5) *)
 query a : node_id, s : node_id, g : bitstring;
     event(AcceptAfterLocalRevoke(a, s, g)).
 
@@ -310,9 +317,9 @@ let ModeARecvAuth(
                 event RecvGroupMsg(idR, idS, imm, gid, m);
                 0.
 
-(* Shared post-revoke handler for A enforcing table-backed tombstone & re-add state
- * (`node:1237, 4531`, `group.rs:527-548, 1369`). Runs concurrently with the lifecycle
- * process so ProVerif checks actual trace order via `grp_tombstone` and `grp_readd_cleared`. *)
+(* Shared post-revoke handler for A gating acceptance on the scenario's tombstone & re-add
+ * marker tables (`node:4385, 4525`, `group.rs:527-548, 1369`). Note: the SKReq branch emits
+ * no event, so GD-Q5 does not observe SKReq refusal. *)
 let A_PostRevokeHandler(
     idA : node_id,
     pkE : sign_pub,
@@ -333,7 +340,7 @@ let A_PostRevokeHandler(
             0
         )
     ) | (
-        (* Incoming SenderKeyDist + GROUP_DATA from E (`node:1237, 1375-1387`, `group.rs:1369`) *)
+        (* Incoming SenderKeyDist + GROUP_DATA from E (`node:4385`, `group.rs:1369`) *)
         !(
             in(dm_AE, (=TAG_SKD, =gid, =EP1, ck_e_in : key, r_e_in : key));
             get grp_tombstone(=idA, =gid, =idE) in
@@ -399,7 +406,7 @@ let OutsiderScenario(skA : sign_priv, pkA : sign_pub, idA : node_id, idB : node_
     ).
 
 (* ========================================================================= *)
-(*  SCENARIO 2: FORWARD SECRECY OF PERSISTED RECORD & R_{E2} (`PV-05`)       *)
+(*  SCENARIO 2: FORWARD SECRECY OF SENDER STATE SNAPSHOT & R_{E2} (`PV-05`)  *)
 (* ========================================================================= *)
 
 let ForwardSecrecyScenario(skA : sign_priv) =
@@ -413,7 +420,7 @@ let ForwardSecrecyScenario(skA : sign_priv) =
         let ck_fs_e3_p0 = kdf_epoch_chain(r_fs_e3) in
         new m_fs_e2_p1 : bitstring;
         new m_fs_e3_p0 : bitstring;
-        (* Leak persisted groups.bin / mid-chain SKD record at (E2, P1) *)
+        (* Leak sender state snapshot / mid-chain SKD record at (E2, P1) *)
         out(c, (ck_fs_e2_p1, r_fs_e3));
         (
             ModeASendOne(skA, gid_fs_a, EP1, P0, ck_fs_e1_p0, secret_fs_e1_p0)
@@ -659,7 +666,7 @@ let RevokedInsiderScenario(
             )
         )
 
-      (* --- KC-100 Explicit Re-Add (`gid_readd`, clearing tombstone via table state) --- *)
+      (* --- KC-100 Explicit Re-Add (`gid_readd`, inserting re-add marker in insert-only table) --- *)
       | (
             new ck_readd_own : key;
             let r_readd_own = kdf_epoch_root(kdf_epoch_init(ck_readd_own)) in
