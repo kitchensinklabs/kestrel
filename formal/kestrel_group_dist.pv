@@ -12,13 +12,18 @@
  *     transport are modeled over idealized authenticated, confidential DM channels between
  *     paired nodes (private channels between honest peers `A`, `B`, `C`; attacker-accessible
  *     DM channels for compromised member `E`), rather than composing the full `Noise_IK`
- *     handshake inside this file. DM session security is separately verified by
- *     `formal/kestrel_mesh_hs.pv` and `formal/kestrel_mesh_ratchet.pv` (planned in Milestone 2).
+ *     handshake inside this file. DM session security is assumed (`PV-08`); to be discharged
+ *     by the Milestone 2 models (PR #48). Note: a DM-state leak would expose `A`'s `chain_key`
+ *     and `epoch_root`, because a `SenderKeyDist` carries both (`node:3336-3346`).
  *  3. Production Outbound Allowlist Gate (PV-13): `GD-Q4` models production builds where
  *     `send_skd_for_group_opts` (`firmware/kestrel-bench-app/src/lib.rs:14755-14761`) checks
  *     `is_member_allowed(peer_id)` before sending any `SenderKeyDist` DM (excluding
  *     `bench-dev`-only manual console debug commands).
- *  4. Separate Outsider vs. Revoked-Insider Scenarios (NEW-2): `gid_out` models a clean
+ *  4. Rotation & Persistence Assumption: `group_revoke` rotates best-effort (`fw:12452-12472`),
+ *     a revocation persists across reboot only if the subsequent `groups.bin` save succeeds,
+ *     and the comment at `group.rs:93-96` is inaccurate relative to the implementation; this
+ *     model assumes both rotation and persistence succeed.
+ *  5. Separate Outsider vs. Revoked-Insider Scenarios (NEW-2): `gid_out` models a clean
  *     non-member scenario where attacker-controlled `E` is never allowlisted (`GD-Q2a/b`);
  *     `gid_rev` models the revoked-insider scenario `A-A3-REVOKED` where `E` is initially
  *     admitted in Epoch `E1` and then locally revoked by `A` (`GD-Q1/Q4/Q5/Q6/F1a/F1b`);
@@ -32,15 +37,20 @@
  *    per `KC-59`, `group.rs:100-117, 1228-1240`), bounded to 3 sender boot epochs `E1 -> E2 -> E3`.
  *  - Exact Mode A AAD (`"kestrel-v1-grp" || imm_hdr_20 || group_id`, `group.rs:119-124`)
  *    and signature (`"kestrel-v1-grp-sig" || imm_hdr_20 || group_id || ct`, `group.rs:1290-1300`).
- *  - `check_group_allowed_port` rejecting `PORT_SKD` (`app_port = 3`), `PORT_ADMIN`, and
- *    `PORT_GW_CTRL` inside `GROUP_DATA` (`group.rs:157-163`).
- *  - All four production SKD delivery paths (`PV-06`):
+ *  - `check_group_allowed_port` denylist (`group.rs:157-163`, rejecting `PORT_SKD`, `PORT_ADMIN`,
+ *    `PORT_GW_CTRL`) — in this model the receiver also checks `port = PORT_TEXT`, which implies
+ *    the denylist check.
+ *  - Four protocol-triggered SKD delivery paths (`PV-06`); operator/admin commands (`group_add`
+ *    `fw:12422`, `skd <peer>` `fw:12498`, `rekey` `fw:12529`, admin `RotateKeys` `fw:16008`)
+ *    are additional production triggers through the same gated sender (`fw:14755-14761`):
  *      1. Direct redistribution on revoke to allowlisted members with live DM (`fw:12469, 14853`)
  *      2. `KC-98` `SenderKeyReq` recovery honoring revoked-requester refusal (`node:4518-4549`)
  *      3. `KA-02` auto-distribution on new DM session (`fw:10466, 11150, 14827`)
  *      4. `KC-103` reciprocation on incoming `SenderKeyDist` (`fw:10172-10187`)
- *  - Local-only revocation (`group.rs:527-548`, `fw:12452-12469`): `A` tombstones `E` and
- *    rotates `A`'s `(ck, epoch_root)` without notifying `C` (`R04` falsification `GD-F1a/b`).
+ *  - Local-only revocation (`group.rs:527-548`, `fw:12452-12469`, no revocation message exists
+ *    in the protocol): `A` tombstones `E` and rotates `A`'s `(ck, epoch_root)` locally while
+ *    peer `C` remains unaware (`R04` falsification `GD-F1a/b`; `R_C(E2)` exposes `C`'s `E2`
+ *    and all subsequent epochs).
  *
  * Run with: proverif formal/kestrel_group_dist.pv
  *)
@@ -199,7 +209,7 @@ query attacker(secret_post_revoke_msg).
 query a : node_id, s : node_id, g : bitstring;
     event(AcceptAfterLocalRevoke(a, s, g)) ==> event(ExplicitReAdd(a, s, g)).
 
-(* GD-Q6: Rotated-Key Delivery Causal Ordering across All Four Production Paths (PV-06) *)
+(* GD-Q6: Model-wiring causal ordering check across the four protocol-triggered SKD paths (PV-06) *)
 query b : node_id, a : node_id, m : bitstring;
     event(RecvRotatedGrp(b, a, m))
     ==> event(HadLiveDmAtRevoke(b, a))
@@ -211,12 +221,12 @@ query b : node_id, a : node_id, m : bitstring;
 (*  EXPLICIT FALSIFICATION QUERIES (2 expected `is false.` — R04 Boundary)   *)
 (* ========================================================================= *)
 
-(* GD-F1a (R04): False global-revocation claim — after A locally revokes E without notifying C,
- * un-notified peer C still accepts E's GROUP_DATA without ExplicitReAdd (expected `is false.`). *)
+(* GD-F1a (R04): False global-revocation claim — because revocation is local-only (no revocation
+ * message exists in the protocol), peer C still accepts E's GROUP_DATA without ExplicitReAdd. *)
 query c_id : node_id, e_id : node_id, g : bitstring;
     event(RecvFromPeerUnnotified(c_id, e_id, g)) ==> event(ExplicitReAdd(c_id, e_id, g)).
 
-(* GD-F1b (R04): Un-notified C does not rotate; E decrypts C's post-reboot E2 frame via R_C(E2) *)
+(* GD-F1b (R04): Peer C does not rotate; E decrypts C's post-reboot E2 frame (and all later epochs) via R_C(E2) *)
 query attacker(secret_c_e2_unrotated).
 
 (* ========================================================================= *)
