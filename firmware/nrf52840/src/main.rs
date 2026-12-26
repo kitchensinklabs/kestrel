@@ -54,8 +54,10 @@ use embassy_time::{Duration, Instant, Timer};
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State as CdcState};
 use embassy_usb::Builder as UsbBuilder;
 use kestrel_bench_app::storage::{
+    compact_mirror_erase_page, compact_mirror_read, compact_mirror_stage_dek, compact_mirror_write,
     next_slot_to_flush, slot_header_generation, verify_erased_chunked, verify_page_chunked,
-    RawFlash, ResilientFlashStorage, FLUSH_DIRTY_A, FLUSH_DIRTY_B, MAX_SLOT_SIZE, SECTOR_SIZE,
+    RawFlash, ResilientFlashStorage, FLUSH_DIRTY_A, FLUSH_DIRTY_B, KENC_COMPACT_MIRROR_BYTES,
+    KENC_DEK_MIRROR_BYTES, MAX_SLOT_SIZE, SECTOR_SIZE,
 };
 #[cfg(feature = "dongle")]
 use kestrel_bench_app::NoopDisplay;
@@ -837,11 +839,12 @@ fn slot_bit_for_page(page: usize) -> u8 {
     }
 }
 
-/// RAM mirror of the 5 KENC NVMC pages (`20 KiB`). Zero-initialized so it resides in `.bss`
-/// (saving `20,480 B` of `.data` FLASH) and populated from physical flash by
-/// `enable_mpsl_runtime_flash()` before `KENC_MPSL_MODE` is ever enabled.
-static KENC_MIRROR: Mutex<CriticalSectionRawMutex, RefCell<[u8; KENC_TOTAL_BYTES]>> =
-    Mutex::new(RefCell::new([0u8; KENC_TOTAL_BYTES]));
+/// Compact RAM mirror of KENC NVMC storage (`16,640 B`: Slot A 8 KiB + Slot B 8 KiB + DEK
+/// head 256 B; DEK tail `256..4096` is guaranteed `0xFF`, reclaiming `3,840 B` of dead `.bss`).
+/// Zero-initialized in `.bss` and populated from physical flash by `enable_mpsl_runtime_flash()`
+/// before `KENC_MPSL_MODE` is ever enabled.
+static KENC_MIRROR: Mutex<CriticalSectionRawMutex, RefCell<[u8; KENC_COMPACT_MIRROR_BYTES]>> =
+    Mutex::new(RefCell::new([0u8; KENC_COMPACT_MIRROR_BYTES]));
 static KENC_DIRTY_MASK: AtomicU8 = AtomicU8::new(0);
 static KENC_FLUSH_BUSY: AtomicBool = AtomicBool::new(false);
 static KENC_MPSL_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -944,20 +947,10 @@ impl RawFlash for MpslMirroredFlash {
             }
             return Ok(());
         }
-        let ok = KENC_MIRROR.lock(|m| {
+        KENC_MIRROR.lock(|m| {
             let mirror = m.borrow();
-            if let Some(src) = mirror.get(rel..end) {
-                buf.copy_from_slice(src);
-                true
-            } else {
-                false
-            }
-        });
-        if ok {
-            Ok(())
-        } else {
-            Err(StorageError::Io)
-        }
+            compact_mirror_read(&mirror, rel, buf)
+        })
     }
 
     fn erase_sector(&mut self, offset: u32) -> Result<(), StorageError> {
@@ -971,23 +964,15 @@ impl RawFlash for MpslMirroredFlash {
         if !KENC_MPSL_MODE.load(Ordering::Acquire) {
             nvmc_sync_erase_page(offset)?;
         }
-        let ok = KENC_MIRROR.lock(|m| {
+        KENC_MIRROR.lock(|m| {
             let mut mirror = m.borrow_mut();
-            let Some(dst) = mirror.get_mut(rel..rel + SECTOR_SIZE) else {
-                return false;
-            };
-            dst.fill(0xFF);
+            compact_mirror_erase_page(&mut mirror, page)?;
             if KENC_MPSL_MODE.load(Ordering::Acquire) {
                 KENC_WIPE_VERIFIED.store(false, Ordering::Release);
                 KENC_DIRTY_MASK.fetch_or(slot_bit_for_page(page), Ordering::Release);
             }
-            true
-        });
-        if ok {
             Ok(())
-        } else {
-            Err(StorageError::Io)
-        }
+        })
     }
 
     fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
@@ -1002,12 +987,9 @@ impl RawFlash for MpslMirroredFlash {
         if !KENC_MPSL_MODE.load(Ordering::Acquire) {
             nvmc_sync_write(offset, data)?;
         }
-        let ok = KENC_MIRROR.lock(|m| {
+        KENC_MIRROR.lock(|m| {
             let mut mirror = m.borrow_mut();
-            let Some(dst) = mirror.get_mut(rel..end) else {
-                return false;
-            };
-            dst.copy_from_slice(data);
+            compact_mirror_write(&mut mirror, rel, data)?;
             if KENC_MPSL_MODE.load(Ordering::Acquire) {
                 KENC_WIPE_VERIFIED.store(false, Ordering::Release);
                 let end_page = (end.saturating_sub(1)) / SECTOR_SIZE;
@@ -1017,13 +999,8 @@ impl RawFlash for MpslMirroredFlash {
                 }
                 KENC_DIRTY_MASK.fetch_or(mask, Ordering::Release);
             }
-            true
-        });
-        if ok {
             Ok(())
-        } else {
-            Err(StorageError::Io)
-        }
+        })
     }
 
     fn wipe_flush_state(&self) -> kestrel_bench_app::storage::WipeFlushState {
@@ -1050,7 +1027,17 @@ fn enable_mpsl_runtime_flash(spawner: Spawner, mut flash: MpslFlash<'static>) {
     KENC_MIRROR.lock(|m| {
         let mut mirror = m.borrow_mut();
         mirror.fill(0xFF);
-        if flash.read(KENC_BASE_OFFSET, &mut mirror[..]).is_err() {
+        let slots_ok = mirror
+            .get_mut(..2 * MAX_SLOT_SIZE)
+            .is_some_and(|dst| flash.read(KENC_BASE_OFFSET, dst).is_ok());
+        let dek_ok = mirror
+            .get_mut(2 * MAX_SLOT_SIZE..2 * MAX_SLOT_SIZE + KENC_DEK_MIRROR_BYTES)
+            .is_some_and(|dst| {
+                flash
+                    .read(KENC_BASE_OFFSET + (2 * MAX_SLOT_SIZE) as u32, dst)
+                    .is_ok()
+            });
+        if !slots_ok || !dek_ok {
             KENC_FLUSH_FAULT.store(true, Ordering::Release);
         } else {
             // Mirror == physical flash here; record the generations verified on physical flash
@@ -1127,12 +1114,11 @@ async fn kenc_flash_flush_task(mut flash: MpslFlash<'static>, mut flash_gens: [O
                     }
                     let mirror = m.borrow();
                     if (mask & DIRTY_SLOT_DEK) != 0 {
-                        let off = 4 * SECTOR_SIZE;
-                        if let (Some(dst), Some(src)) = (
-                            stage.get_mut(..SECTOR_SIZE),
-                            mirror.get(off..off + SECTOR_SIZE),
-                        ) {
-                            dst.copy_from_slice(src);
+                        if let Some(dst) = stage
+                            .get_mut(..SECTOR_SIZE)
+                            .and_then(|s| <&mut [u8; SECTOR_SIZE]>::try_from(s).ok())
+                        {
+                            compact_mirror_stage_dek(&mirror, dst);
                             KENC_DIRTY_MASK.fetch_and(!DIRTY_SLOT_DEK, Ordering::AcqRel);
                             return FlushWork::Dek;
                         }

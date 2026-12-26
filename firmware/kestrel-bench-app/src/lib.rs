@@ -2681,7 +2681,10 @@ pub struct BenchApp<
     bridge_dn_window_ms: u64,
     bridge_dn_airtime_ms: u32,
     fault_mode: Option<&'static str>,
-    piconet: PiconetManager,
+    /// Firmware BLE tasks (`nrf52840`, `esp32s3`, `esp32p4`) reassemble `KS-BLE-1` chunks
+    /// inside their own BLE task before calling `on_ble_rx_frame`, so `BenchApp` omits the
+    /// duplicate 4-slot chunk reassembler array (`~2.2 KiB` static SRAM saved).
+    piconet: PiconetManager<0>,
     ble_ui_state: BleLinkUiState,
     ble_hub_mode: bool,
     ble_lora_bridge_enabled: bool,
@@ -3069,7 +3072,7 @@ impl<
             bridge_dn_window_ms: 0,
             bridge_dn_airtime_ms: 0,
             fault_mode: prep.fault_mode,
-            piconet: PiconetManager::new(),
+            piconet: PiconetManager::new_with_reassemblers(),
             ble_ui_state: BleLinkUiState::Idle,
             ble_hub_mode: false,
             ble_lora_bridge_enabled: false,

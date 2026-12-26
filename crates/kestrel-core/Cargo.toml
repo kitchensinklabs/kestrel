@@ -14,6 +14,9 @@ workspace = true
 [features]
 default = []
 std = []
+# Opt-in 30 KiB precomputed Ed25519 basepoint table (`ed25519-dalek/fast`) enabled on multi-MB
+# flash targets (`esp32s3`, `esp32p4`, `kestrel-cli`) and omitted on 776 KiB flash nRF52840.
+fast-ed25519 = ["ed25519-dalek/fast"]
 # Host-only feature (NEVER enabled in embedded firmware builds):
 # `.ksrb` passphrase-wrapped recovery backups (Argon2id + HKDF-BLAKE2s + ChaCha20-Poly1305 + NFKC),
 # BIP-39 English 7-word passphrase generator, and Version-3 ECC-M QR encoder for `KSRK1` paper codes.
@@ -23,7 +26,7 @@ recovery-backup = ["dep:argon2", "dep:qrcodegen", "dep:unicode-normalization", "
 argon2 = { version = "0.5", default-features = false, features = ["alloc"], optional = true }
 blake2 = { version = "0.10", default-features = false }
 chacha20poly1305 = { version = "0.10", default-features = false }
-ed25519-dalek = { version = "2", default-features = false, features = ["fast", "zeroize"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
 hmac = { version = "0.12", default-features = false }
 qrcodegen = { version = "1.8", optional = true }
 subtle = { version = "2", default-features = false }
