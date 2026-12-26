@@ -1207,7 +1207,7 @@ fn relay_priority_saturation_all_seven_tiers_cancel_always_carried_and_pow_ranki
         &popped[0].2[MUTABLE_PREFIX_LEN..],
         &f_cancel[MUTABLE_PREFIX_LEN..]
     );
-    assert_eq!(popped[0].2[0], 5); // hop_limit decremented 6 -> 5
+    assert_eq!(popped[0].2[0], 6); // hop_limit decremented 7 -> 6 (0x83 forced hop_start=7 per RFC-0002 §2.4)
 
     // Verify keep-alive newest-first superseding within an origin (Departure C6):
     let ka_old = build_simple_frame(
@@ -2417,6 +2417,17 @@ fn pr2_m2_post_sos_dm_window_retry_timeout_and_established_protection() {
     assert!(engine
         .dm_window_mut()
         .try_admit_handshake(sar, t_after_ttl + 10_000));
+    // Un-admitted responder ID MUST be refused by on_dm_established without closing the window!
+    assert!(!engine
+        .dm_window_mut()
+        .on_dm_established([0xEE; 8], t_after_ttl + 11_000));
+    assert!(engine.dm_window().is_open(t_after_ttl + 11_001));
+    assert_eq!(
+        engine
+            .dm_window()
+            .protected_responder_id(t_after_ttl + 11_001),
+        Some(sar)
+    );
     assert!(engine
         .dm_window_mut()
         .on_dm_established(sar, t_after_ttl + 12_000));
@@ -2439,10 +2450,16 @@ fn pr2_m2_post_sos_dm_window_retry_timeout_and_established_protection() {
             .protected_responder_id(t_after_ttl + 300_000 + POST_SOS_DM_WINDOW_MS),
         Some(sar)
     );
-    // Victim-side explicit drop_responder_and_reopen() reopens the window for another responder!
+    // Victim-side explicit drop_responder_and_reopen() removes the responder and reopens the window!
     engine
         .dm_window_mut()
         .drop_responder_and_reopen(t_after_ttl + 310_000);
+    assert_eq!(
+        engine
+            .dm_window()
+            .protected_responder_id(t_after_ttl + 310_001),
+        None
+    );
     assert!(engine.dm_window().is_open(t_after_ttl + 310_001));
     assert!(engine
         .dm_window_mut()
@@ -3426,4 +3443,174 @@ fn pr2_m4_thinned_keepalives_never_burn_victim_origin_tokens() {
             OpenRelayTier::DistressCancel
         );
     }
+
+    // C-2 regression: checking yield_cancel BEFORE yield_tier01 prevents a C-C-A attacker pattern
+    // (2 tracked cancels + 1 tracked Tier-2 frame every 3 pops) from starving queued honest
+    // new-incident Tier-1 frames! Both queued honest Tier-1 frames MUST pop within 8 pops.
+    let mut cca_relay = OpenSosEngine::new();
+    // Seed an attacker tracked incident whose Tier-2 ChangedFix frames can be fed on 'A' steps.
+    let att_t2 = derive_id(0xD0, 0);
+    let att_t2_inc = [0xD0; 8];
+    let att_pos0 = OpenPosition {
+        lat_e7: 377_000_000,
+        lon_e7: -1_224_000_000,
+        alt_m: 10,
+        acc_m: 10,
+        fix_age_s: 1,
+        src: POS_SRC_GNSS,
+        precision_flags: 0,
+    };
+    let seed_t2 = build_simple_frame(
+        &att_t2,
+        OPEN_KIND_DISTRESS,
+        1,
+        1,
+        6,
+        att_t2_inc,
+        0,
+        Some(att_pos0),
+        None,
+        "SEED_T2",
+    );
+    let _ = cca_relay.on_rx_open_frame(
+        &seed_t2,
+        LORA_MAX_FRAME_LEN,
+        1_000,
+        NodeRole::RouterBackbone,
+        &our_id,
+        true,
+    );
+    let _ = cca_relay.pop_next_relay();
+
+    // Seed 6 attacker tracked incidents for tracked cancels ('C' steps), draining their initial SOS.
+    for k in 0u8..6 {
+        let cid = derive_id(0xD1 + k, 0);
+        let cinc = [0xD1 + k; 8];
+        let df = build_simple_frame(
+            &cid,
+            OPEN_KIND_DISTRESS,
+            1,
+            1,
+            6,
+            cinc,
+            0,
+            None,
+            None,
+            "SEED_C",
+        );
+        let _ = cca_relay.on_rx_open_frame(
+            &df,
+            LORA_MAX_FRAME_LEN,
+            2_500 + u64::from(k) * 1_200,
+            NodeRole::RouterBackbone,
+            &our_id,
+            true,
+        );
+        let _ = cca_relay.pop_next_relay();
+    }
+
+    // Queue 2 honest new-incident Tier-1 SOS frames.
+    let hv1 = derive_id(0xE1, 0);
+    let hv2 = derive_id(0xE2, 0);
+    for (idx, (hv, inc)) in [(&hv1, [0xE1; 8]), (&hv2, [0xE2; 8])]
+        .into_iter()
+        .enumerate()
+    {
+        let hf = build_simple_frame(
+            hv,
+            OPEN_KIND_DISTRESS,
+            1,
+            1,
+            6,
+            inc,
+            0,
+            None,
+            None,
+            "HONEST_NEW_SOS",
+        );
+        assert!(matches!(
+            cca_relay.on_rx_open_frame(
+                &hf,
+                LORA_MAX_FRAME_LEN,
+                20_000 + (idx as u64) * 1_200,
+                NodeRole::RouterBackbone,
+                &our_id,
+                true,
+            ),
+            OpenRxOutcome::Verified {
+                relay_queued: true,
+                relay_tier: Some(OpenRelayTier::DistressNewIncident),
+                ..
+            }
+        ));
+    }
+
+    // Feed C, C, A pattern every 3 pops for 8 pops: both honest new-incident Tier-1 frames MUST pop!
+    let mut honest_t1_popped = 0usize;
+    let mut cca_cancel_cursor = 0u8;
+    let mut t2_seq = 2u32;
+    for pop_idx in 0usize..8 {
+        let ts = 30_000 + (pop_idx as u64) * 1_200;
+        if pop_idx % 3 < 2 {
+            let cid = derive_id(0xD1 + cca_cancel_cursor, 0);
+            let cinc = [0xD1 + cca_cancel_cursor; 8];
+            cca_cancel_cursor += 1;
+            let cf = build_simple_frame(
+                &cid,
+                OPEN_KIND_DISTRESS_CANCEL,
+                1,
+                2,
+                6,
+                cinc,
+                20,
+                None,
+                None,
+                "CCA_C",
+            );
+            let _ = cca_relay.on_rx_open_frame(
+                &cf,
+                LORA_MAX_FRAME_LEN,
+                ts,
+                NodeRole::RouterBackbone,
+                &our_id,
+                true,
+            );
+        } else {
+            let mut pos_chg = att_pos0;
+            pos_chg.lat_e7 += (t2_seq as i32) * 50_000;
+            let af = build_simple_frame(
+                &att_t2,
+                OPEN_KIND_DISTRESS,
+                1,
+                t2_seq,
+                6,
+                att_t2_inc,
+                t2_seq * 30,
+                Some(pos_chg),
+                None,
+                "CCA_A",
+            );
+            t2_seq += 1;
+            let _ = cca_relay.on_rx_open_frame(
+                &af,
+                LORA_MAX_FRAME_LEN,
+                ts,
+                NodeRole::RouterBackbone,
+                &our_id,
+                true,
+            );
+        }
+        if let Some(popped) = cca_relay.pop_next_relay() {
+            if popped.tier() == OpenRelayTier::DistressNewIncident
+                && (popped.frame_bytes().get(8..16) == Some(&hv1.open_src_id()[..])
+                    || popped.frame_bytes().get(8..16) == Some(&hv2.open_src_id()[..]))
+            {
+                honest_t1_popped += 1;
+            }
+        }
+    }
+    assert_eq!(
+        honest_t1_popped, 2,
+        "yield_cancel before yield_tier01 must pop both queued honest Tier-1 frames within 8 pops under C-C-A"
+    );
 }
