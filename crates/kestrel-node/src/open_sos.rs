@@ -88,8 +88,10 @@ pub const MAX_QUEUED_DISTRESS_CANCELS: usize = 2;
 pub const MAX_CONSECUTIVE_CANCEL_POPS: u8 = 2;
 /// Maximum consecutive Tier 0 (`DISTRESS_CANCEL`) + Tier 1 (`DistressNewIncident`) pops combined
 /// before yielding a turn directly to waiting tracked-incident `DISTRESS` Tiers 2..=4
-/// (`ChangedFixOrFirstKey`, `ChallengeEcho`, `KeepAlive`). Counting Tier 0 and Tier 1 together
-/// eliminates any alternating Tier 0 / Tier 1 starvation cycle against tracked victims.
+/// (`ChangedFixOrFirstKey`, `ChallengeEcho`, `KeepAlive`). Because `yield_cancel` is checked
+/// before `yield_tier01` so `C-C-A` patterns cannot starve new-incident Tier 1, tracked
+/// Tiers 2..=4 receive at least 1 of every 4 pops under mixed cancel + Tier 1 floods (and 1 of
+/// every 3 pops under pure Tier 1 or alternating Tier 0 / Tier 1 floods).
 pub const MAX_CONSECUTIVE_TIER01_POPS: u8 = 2;
 /// Maximum Tier 1 (`DistressNewIncident`) slots protected against tracked-incident `DISTRESS`
 /// Tiers 2..=4 (`4` of `8`), so even `2` Tier 0 cancels + `4` Tier 1 new-incident frames still
@@ -2262,8 +2264,11 @@ impl OpenSosEngine {
             }
             return false;
         }
-        // Queue full for DISTRESS or non-urgent: if excess cancels (> 2) occupy slots, a
-        // DISTRESS frame may reclaim the worst cancel slot; otherwise normal strict priority.
+        // Queue full for DISTRESS or non-urgent:
+        // 1. For any active DISTRESS arrival, ALWAYS evict a lower-priority non-DISTRESS slot
+        //    (URGENT, TEXT, or untracked cancel) BEFORE reclaiming excess tracked cancels (> 2)
+        //    or excess Tier 1 (> 4), so an honest new-incident SOS or tracked cancel is never
+        //    evicted while URGENT/TEXT frames remain queued.
         let cancel_count = self
             .relay_queue
             .iter()
@@ -2274,23 +2279,28 @@ impl OpenSosEngine {
             .iter()
             .filter(|s| s.used && matches!(s.tier, OpenRelayTier::DistressNewIncident))
             .count();
-        if is_active_distress_tier(tier) && cancel_count > MAX_QUEUED_DISTRESS_CANCELS {
-            self.try_replace_worst_relay(candidate, RelayReplacePolicy::ReclaimExcessCancel)
-        } else if is_tracked_distress_2_4_tier(tier) && tier1_count > MAX_QUEUED_TIER1_NEW_INCIDENTS
-        {
-            self.try_replace_worst_relay(candidate, RelayReplacePolicy::ReclaimExcessTier1)
-        } else if matches!(tier, OpenRelayTier::DistressNewIncident) {
-            if tier1_count >= MAX_QUEUED_TIER1_NEW_INCIDENTS {
-                self.try_replace_worst_relay(
+        if is_active_distress_tier(tier) {
+            if self.try_replace_worst_relay(candidate, RelayReplacePolicy::NonDistressOnly) {
+                return true;
+            }
+            if cancel_count > MAX_QUEUED_DISTRESS_CANCELS {
+                return self
+                    .try_replace_worst_relay(candidate, RelayReplacePolicy::ReclaimExcessCancel);
+            }
+            if is_tracked_distress_2_4_tier(tier) && tier1_count > MAX_QUEUED_TIER1_NEW_INCIDENTS {
+                return self
+                    .try_replace_worst_relay(candidate, RelayReplacePolicy::ReclaimExcessTier1);
+            }
+            if matches!(tier, OpenRelayTier::DistressNewIncident)
+                && tier1_count >= MAX_QUEUED_TIER1_NEW_INCIDENTS
+            {
+                return self.try_replace_worst_relay(
                     candidate,
                     RelayReplacePolicy::ProtectTrackedDistress24,
-                )
-            } else {
-                self.try_replace_worst_relay(candidate, RelayReplacePolicy::StrictPriority)
+                );
             }
-        } else {
-            self.try_replace_worst_relay(candidate, RelayReplacePolicy::StrictPriority)
         }
+        self.try_replace_worst_relay(candidate, RelayReplacePolicy::StrictPriority)
     }
 
     fn try_replace_worst_relay(
@@ -2306,6 +2316,10 @@ impl OpenSosEngine {
             let eligible = match policy {
                 RelayReplacePolicy::StrictPriority => true,
                 RelayReplacePolicy::CancelOrNonUrgent => !is_active_distress_tier(slot.tier),
+                RelayReplacePolicy::NonDistressOnly => {
+                    !is_active_distress_tier(slot.tier)
+                        && !matches!(slot.tier, OpenRelayTier::DistressCancel)
+                }
                 RelayReplacePolicy::ReclaimExcessCancel => is_cancel_tier(slot.tier),
                 RelayReplacePolicy::ReclaimExcessTier1 => {
                     matches!(slot.tier, OpenRelayTier::DistressNewIncident)
@@ -2332,6 +2346,7 @@ impl OpenSosEngine {
                     | RelayReplacePolicy::ReclaimExcessTier1 => true,
                     RelayReplacePolicy::StrictPriority
                     | RelayReplacePolicy::CancelOrNonUrgent
+                    | RelayReplacePolicy::NonDistressOnly
                     | RelayReplacePolicy::ProtectTrackedDistress24 => {
                         is_higher_relay_priority(candidate, worst)
                     }
@@ -2350,6 +2365,7 @@ impl OpenSosEngine {
 enum RelayReplacePolicy {
     StrictPriority,
     CancelOrNonUrgent,
+    NonDistressOnly,
     ReclaimExcessCancel,
     ReclaimExcessTier1,
     ProtectTrackedDistress24,
