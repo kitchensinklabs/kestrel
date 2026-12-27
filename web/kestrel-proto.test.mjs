@@ -229,12 +229,15 @@ test("W5 parity: decodeKestrelHeader enforces all RFC-0002 §2.3 pre-crypto rule
   const r3b = mkValidGroup();
   r3b[6] = 0x17;
   assert.equal(decodeKestrelHeader(r3b), null);
-  // OPEN (0x6) requires is_broadcast=1, want_ack=0, ok_to_bridge=0, and dst_tag="OPEN" (4f50454e)
+  // OPEN (0x6) requires is_broadcast=1, want_ack=0, ok_to_bridge=0, and dst_tag=OPEN_TAG (75637842)
   const rOpenOk = mkValidGroup();
   rOpenOk[6] = 0x16;
   rOpenOk[7] = 2 | 0x20; // hop_start=2, broadcast=1, want_ack=0, ok_to_bridge=0
-  rOpenOk.set([0x4f, 0x50, 0x45, 0x4e], 16);
+  rOpenOk.set([0x75, 0x63, 0x78, 0x42], 16);
   assert.equal(decodeKestrelHeader(rOpenOk)?.frameTypeName, "OPEN");
+  const rOpenLegacyAscii = new Uint8Array(rOpenOk);
+  rOpenLegacyAscii.set([0x4f, 0x50, 0x45, 0x4e], 16);
+  assert.equal(decodeKestrelHeader(rOpenLegacyAscii), null);
   const rOpenBadTag = mkValidGroup();
   rOpenBadTag[6] = 0x16;
   rOpenBadTag[7] = 2 | 0x20;

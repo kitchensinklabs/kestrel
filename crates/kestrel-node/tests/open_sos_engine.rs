@@ -435,9 +435,10 @@ fn sg9_1_verify_before_record_forged_frame_cannot_poison_dedup_or_ring() {
     );
     assert_eq!(relay.verify_calls(), 2);
 
-    // Same immutable payload arriving with strictly HIGHER valid hop_limit (6 <= hop_start=6)
-    // -> bypasses seen-ring, caught by read-only distress_dedup WITHOUT spending verify_strict.
-    let res_replay = relay.on_rx_open_frame(
+    // Single KA-37 anti-eclipse hop upgrade (5 -> 6 <= hop_start=6) is allowed once...
+    let mut genuine_4hop = genuine.clone();
+    genuine_4hop[0] = 4;
+    let res_upgrade = relay.on_rx_open_frame(
         &genuine,
         LORA_MAX_FRAME_LEN,
         2_100,
@@ -445,11 +446,87 @@ fn sg9_1_verify_before_record_forged_frame_cannot_poison_dedup_or_ring() {
         &[0x99; 8],
         true,
     );
+    assert!(matches!(
+        res_upgrade,
+        OpenRxOutcome::Verified {
+            relay_queued: true,
+            ..
+        }
+    ));
+    assert_eq!(relay.verify_calls(), 3);
+
+    // ...and any further copy (even after seen-ring eviction or higher hop_limit) is caught by
+    // read-only distress_dedup WITHOUT spending verify_strict.
+    let res_replay = relay.on_rx_open_frame(
+        &genuine_4hop,
+        LORA_MAX_FRAME_LEN,
+        2_150,
+        NodeRole::RouterBackbone,
+        &[0x99; 8],
+        true,
+    );
     assert_eq!(
         res_replay,
+        OpenRxOutcome::Dropped(OpenDropReason::RingDuplicate)
+    );
+    assert_eq!(relay.verify_calls(), 3);
+
+    // Verify a second strictly higher hop upgrade (4 -> 5 -> 6) is blocked pre-crypto by
+    // read-only distress_dedup once the single KA-37 upgrade has been consumed.
+    let genuine2 = build_simple_frame(
+        &victim,
+        OPEN_KIND_DISTRESS,
+        1,
+        2,
+        6,
+        [0xAB; 8],
+        10,
+        None,
+        None,
+        "HELP2",
+    );
+    let mut g2_h4 = genuine2.clone();
+    g2_h4[0] = 4;
+    let mut g2_h5 = genuine2.clone();
+    g2_h5[0] = 5;
+    assert!(matches!(
+        relay.on_rx_open_frame(
+            &g2_h4,
+            LORA_MAX_FRAME_LEN,
+            4_000,
+            NodeRole::RouterBackbone,
+            &[0x99; 8],
+            true
+        ),
+        OpenRxOutcome::Verified { .. }
+    ));
+    assert!(matches!(
+        relay.on_rx_open_frame(
+            &g2_h5,
+            LORA_MAX_FRAME_LEN,
+            4_100,
+            NodeRole::RouterBackbone,
+            &[0x99; 8],
+            true
+        ),
+        OpenRxOutcome::Verified { .. }
+    ));
+    let calls_before_second_upgrade = relay.verify_calls();
+    // Third copy with strictly higher hop_limit (6 > 5) bypasses seen_ring -> MUST be caught
+    // pre-crypto by read-only distress_dedup WITHOUT spending verify_strict!
+    let res_second_upgrade = relay.on_rx_open_frame(
+        &genuine2,
+        LORA_MAX_FRAME_LEN,
+        4_200,
+        NodeRole::RouterBackbone,
+        &[0x99; 8],
+        true,
+    );
+    assert_eq!(
+        res_second_upgrade,
         OpenRxOutcome::Dropped(OpenDropReason::ReplayDuplicate)
     );
-    assert_eq!(relay.verify_calls(), 2);
+    assert_eq!(relay.verify_calls(), calls_before_second_upgrade);
 }
 
 #[test]
@@ -470,10 +547,10 @@ fn c1_separate_distress_and_text_dedup_tables_resist_text_flood_eviction() {
         None,
         "SOS",
     );
-    let mut sos_1hop = sos.clone();
-    sos_1hop[0] = 4;
+    let mut sos_2hop = sos.clone();
+    sos_2hop[0] = 3;
     let r = relay.on_rx_open_frame(
-        &sos_1hop,
+        &sos_2hop,
         LORA_MAX_FRAME_LEN,
         1_000,
         NodeRole::RouterBackbone,
@@ -481,6 +558,17 @@ fn c1_separate_distress_and_text_dedup_tables_resist_text_flood_eviction() {
         true,
     );
     assert!(matches!(r, OpenRxOutcome::Verified { .. }));
+    let mut sos_1hop = sos.clone();
+    sos_1hop[0] = 4;
+    let r_up = relay.on_rx_open_frame(
+        &sos_1hop,
+        LORA_MAX_FRAME_LEN,
+        1_100,
+        NodeRole::RouterBackbone,
+        &[0x10; 8],
+        true,
+    );
+    assert!(matches!(r_up, OpenRxOutcome::Verified { .. }));
 
     // Flood 40 distinct verified TEXT frames (> OPEN_DEDUP_CAP = 32) across 40 seconds.
     for i in 0u32..40 {
@@ -4514,4 +4602,85 @@ fn pr2_m4_thinned_keepalives_never_burn_victim_origin_tokens() {
             .count(),
         3
     );
+
+    // Hop-0 dedup pre-emption fix (claude-kestrel #5 / KA-37-style hop-aware Open dedup):
+    // A hop-0 replay of a genuine DISTRESS MUST NOT suppress relaying of a subsequent higher-hop
+    // copy of the same signed frame, while equal-or-lower subsequent copies remain suppressed.
+    let mut hop_relay = OpenSosEngine::new();
+    let hop_v = OpenIdentity::derive_from_seeds(&[0xE1; 32], &[0xE2; 32], 0).unwrap();
+    let mut hop_f = [0u8; LORA_MAX_FRAME_LEN];
+    let hop_params = OpenFrameParams {
+        epoch: 1,
+        seq: 1,
+        hop_start: 3,
+        kind: OPEN_KIND_DISTRESS,
+        incident_id: [0xE3; 8],
+        secs_since_activation: 0,
+        batt_pct: 80,
+        battery_critical: false,
+        triage: [0, 0],
+        ext: &[],
+        position: None,
+        gps_utc: None,
+        challenge_echo: None,
+        text: "hop0 dedup test",
+        include_dh_key: false,
+    };
+    let hop_n = hop_v
+        .build_frame(&hop_params, LORA_MAX_FRAME_LEN, &mut hop_f)
+        .unwrap();
+    let mut hop0_copy = hop_f[..hop_n].to_vec();
+    hop0_copy[0] &= 0xF0; // spoofed/degraded hop_limit = 0
+    let r0 = hop_relay.on_rx_open_frame(
+        &hop0_copy,
+        LORA_MAX_FRAME_LEN,
+        1_000,
+        NodeRole::Client,
+        &[0x99; 8],
+        true,
+    );
+    assert!(matches!(
+        r0,
+        OpenRxOutcome::Verified {
+            relay_queued: false,
+            ..
+        }
+    ));
+    let mut hop2_copy = hop_f[..hop_n].to_vec();
+    hop2_copy[0] = (hop2_copy[0] & 0xF0) | 2; // genuine hop_limit = 2
+    let r2 = hop_relay.on_rx_open_frame(
+        &hop2_copy,
+        LORA_MAX_FRAME_LEN,
+        1_100,
+        NodeRole::Client,
+        &[0x99; 8],
+        true,
+    );
+    assert!(
+        matches!(
+            r2,
+            OpenRxOutcome::Verified {
+                relay_queued: true,
+                ..
+            }
+        ),
+        "higher-hop copy MUST NOT be pre-empted by an earlier hop-0 copy, got {r2:?}"
+    );
+    let mut hop3_copy = hop_f[..hop_n].to_vec();
+    hop3_copy[0] = (hop3_copy[0] & 0xF0) | 3; // second strictly higher hop_limit (bypasses seen_ring)
+    let calls_before_third = hop_relay.verify_calls();
+    let r3_dup = hop_relay.on_rx_open_frame(
+        &hop3_copy,
+        LORA_MAX_FRAME_LEN,
+        1_200,
+        NodeRole::Client,
+        &[0x99; 8],
+        true,
+    );
+    assert_eq!(
+        r3_dup,
+        OpenRxOutcome::Dropped(OpenDropReason::ReplayDuplicate),
+        "single KA-37 hop upgrade MUST cap further higher-hop replays pre-crypto"
+    );
+    assert_eq!(hop_relay.verify_calls(), calls_before_third);
 }

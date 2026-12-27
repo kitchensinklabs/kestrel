@@ -536,23 +536,48 @@ impl SeenRingEntry {
 }
 
 /// Compact 20-byte cryptographic dedup entry binding full `(open_pub, epoch, seq)` via
-/// 128-bit domain-separated BLAKE2s-256 digest (`last_order == 0` means unused).
+/// 128-bit domain-separated BLAKE2s-256 digest. Low 27 bits hold `last_order` (`0` = unused),
+/// bit 27 holds `hop_upgraded` (at most ONE `KA-37` anti-eclipse hop upgrade per entry), and
+/// top 4 bits pack `best_hop_limit` (`0..=15`) so a hop-0 or low-hop replay can never pre-empt
+/// a genuine higher-hop copy (zero extra RAM).
 #[derive(Clone, Copy)]
 struct OpenDedupEntry {
     key_digest: [u8; 16],
-    last_order: u32,
+    last_order_and_hop: u32,
 }
 
 impl OpenDedupEntry {
+    const ORDER_MASK: u32 = 0x07FF_FFFF;
+    const UPGRADED_BIT: u32 = 0x0800_0000;
+
     const fn empty() -> Self {
         Self {
             key_digest: [0u8; 16],
-            last_order: 0,
+            last_order_and_hop: 0,
         }
     }
 
+    fn pack(order: u32, hop_limit: u8, hop_upgraded: bool) -> u32 {
+        let ord = order & Self::ORDER_MASK;
+        let ord_nz = if ord == 0 { 1 } else { ord };
+        let up = if hop_upgraded { Self::UPGRADED_BIT } else { 0 };
+        ord_nz | up | (u32::from(hop_limit.min(15)) << 28)
+    }
+
     const fn is_used(&self) -> bool {
-        self.last_order != 0
+        (self.last_order_and_hop & Self::ORDER_MASK) != 0
+    }
+
+    const fn order(&self) -> u32 {
+        self.last_order_and_hop & Self::ORDER_MASK
+    }
+
+    const fn hop_upgraded(&self) -> bool {
+        (self.last_order_and_hop & Self::UPGRADED_BIT) != 0
+    }
+
+    const fn best_hop_limit(&self) -> u8 {
+        (self.last_order_and_hop >> 28) as u8
     }
 }
 
@@ -1134,6 +1159,9 @@ pub struct OpenSosEngine {
     // starving queued DISTRESS / tracked-incident frames.
     consecutive_cancel_pops: u8,
     consecutive_tier01_pops: u8,
+    /// `true` once `open_sos.bin` exists in persistent storage (lazy creation on first Open/SOS TX
+    /// decouples `open_epoch` from private `node.epoch` across non-SOS boots, `NEW-E1`).
+    persisted_on_disk: bool,
     // Telemetry / audit counters
     verify_calls: u32,
     corrupt_epoch_bumps: u32,
@@ -1186,6 +1214,7 @@ impl OpenSosEngine {
             relay_queue: [QueuedOpenRelay::empty(); OPEN_RELAY_QUEUE_CAP],
             consecutive_cancel_pops: 0,
             consecutive_tier01_pops: 0,
+            persisted_on_disk: false,
             verify_calls: 0,
             corrupt_epoch_bumps: 0,
         }
@@ -1212,6 +1241,7 @@ impl OpenSosEngine {
         let mut engine = Self::new();
         engine.boot_base_ms = now_ms;
         let mut buf = [0u8; OPEN_SOS_RECORD_LEN];
+        let mut should_write = true;
         match storage.read(OPEN_SOS_STORAGE_KEY, &mut buf) {
             Ok(n) => match PersistedOpenState::decode(buf.get(..n).unwrap_or(&[])) {
                 Ok(mut st) => {
@@ -1237,7 +1267,11 @@ impl OpenSosEngine {
                 Err(e) => return Err(e),
             },
             Err(StorageError::NotFound) => {
+                // Lazy persistence (`NEW-E1`): do NOT create `open_sos.bin` on virgin non-SOS
+                // boots so `open_epoch` never mirrors private `node.epoch` in lockstep (and non-SOS
+                // boots incur zero extra KENC flash wear). Persisted before first Open/SOS TX.
                 engine.persisted.open_epoch = 1;
+                should_write = false;
             }
             Err(StorageError::Corrupt) => {
                 let corrupt_gen = draw_corrupt_recovery_gen(rng)?;
@@ -1250,9 +1284,12 @@ impl OpenSosEngine {
             Err(e) => return Err(e),
         }
 
-        // Persist bumped epoch BEFORE first TX after boot.
-        let encoded = engine.persisted.encode();
-        storage.write(OPEN_SOS_STORAGE_KEY, &encoded)?;
+        if should_write {
+            // Persist bumped epoch BEFORE first TX after boot.
+            let encoded = engine.persisted.encode();
+            storage.write(OPEN_SOS_STORAGE_KEY, &encoded)?;
+            engine.persisted_on_disk = true;
+        }
 
         if engine.persisted.incident_active {
             // Auto-resume active incident on boot immediately at steady cadence!
@@ -1267,6 +1304,27 @@ impl OpenSosEngine {
     pub fn persist<S: SecureStorage>(&self, storage: &mut S) -> Result<(), StorageError> {
         let encoded = self.persisted.encode();
         storage.write(OPEN_SOS_STORAGE_KEY, &encoded)
+    }
+
+    /// Returns `true` if `boot_from_storage` wrote `open_sos.bin` on boot (false on virgin
+    /// non-SOS boots where `open_sos.bin` is persisted lazily before the first Open/SOS TX).
+    #[must_use]
+    pub const fn was_persisted_on_boot(&self) -> bool {
+        self.persisted_on_disk
+    }
+
+    /// Lazily persist `open_sos.bin` before the first Open/SOS TX if it does not yet exist on
+    /// flash (`NEW-E1`), returning `Ok(true)` when a new write occurred.
+    pub fn ensure_persisted<S: SecureStorage>(
+        &mut self,
+        storage: &mut S,
+    ) -> Result<bool, StorageError> {
+        if self.persisted_on_disk {
+            return Ok(false);
+        }
+        self.persist(storage)?;
+        self.persisted_on_disk = true;
+        Ok(true)
     }
 
     /// Current persisted state snapshot.
@@ -1407,7 +1465,9 @@ impl OpenSosEngine {
         self.cancel_repeats_remaining = 0;
         self.next_cancel_due_ms = None;
         self.dm_window.reset_for_new_incident(now_ms);
-        self.persist(storage)
+        self.persist(storage)?;
+        self.persisted_on_disk = true;
+        Ok(())
     }
 
     /// Deliberate local user cancel (`§17 Line 7` honest cancel): clears `active` + `assumed_region`,
@@ -1737,17 +1797,21 @@ impl OpenSosEngine {
             return OpenRxOutcome::Dropped(OpenDropReason::RingDuplicate);
         }
 
-        // Step 4: Read-only isolated class dedup check (`distress_dedup` vs `text_dedup`).
+        // Step 4: Read-only isolated class dedup check (`distress_dedup` vs `text_dedup`),
+        // with single `KA-37` anti-eclipse hop upgrade so a hop-0 or low-hop replay can never
+        // pre-empt a genuine higher-hop copy while subsequent replays stay suppressed pre-crypto.
         let urgent = is_distress_kind(parsed.kind);
         let pub_hash = compute_open_pub_hash(&parsed.open_pub);
         let dedup_key =
             compute_open_dedup_key(&parsed.open_pub, parsed.header.epoch, parsed.header.seq);
-        if self.dedup_contains(urgent, &dedup_key) {
+        if self.dedup_has_equal_or_better(urgent, &dedup_key, parsed.header.hop_limit) {
             return OpenRxOutcome::Dropped(OpenDropReason::ReplayDuplicate);
         }
+        let is_hop_upgrade = self.seen_ring_has_lower_hop(&digest, parsed.header.hop_limit)
+            && self.dedup_is_hop_upgrade(urgent, &dedup_key, parsed.header.hop_limit);
 
         // Step 5: Split per-class Ed25519 verify-rate limiter (DISTRESS 2/s RR, non-urgent 2/s, global 4/s).
-        if !self.try_admit_verify_budget(urgent, parsed.kind, &pub_hash, now_ms) {
+        if !self.try_admit_verify_budget(urgent, parsed.kind, &pub_hash, is_hop_upgrade, now_ms) {
             return OpenRxOutcome::Dropped(OpenDropReason::VerifyRateLimited);
         }
 
@@ -1766,7 +1830,7 @@ impl OpenSosEngine {
 
         // Step 7: ONLY AFTER valid signature — commit seen-ring & class dedup!
         self.record_seen_ring(digest, parsed.header.hop_limit);
-        self.record_dedup(urgent, dedup_key);
+        self.record_dedup(urgent, dedup_key, parsed.header.hop_limit);
 
         // Interrogation handling (SG-9.3 sole automatic reply exception; NEVER alters active schedule!).
         let interrogate_action = if parsed.kind == OPEN_KIND_INTERROGATE {
@@ -2018,6 +2082,7 @@ impl OpenSosEngine {
         urgent: bool,
         kind: u8,
         pub_hash: &[u8; 16],
+        is_hop_upgrade: bool,
         now_ms: u64,
     ) -> bool {
         if now_ms.saturating_sub(self.verify_window_start_ms) >= OPEN_VERIFY_WINDOW_MS {
@@ -2038,13 +2103,14 @@ impl OpenSosEngine {
             }
             // Per-origin round-robin fairness inside the 2/s DISTRESS reserve (Draft 5 line 203):
             // a single origin cannot consume both slots in the same second EXCEPT for a companion
-            // `DISTRESS_KEY` immediately following its own verified `DISTRESS` frame.
+            // `DISTRESS_KEY` immediately following its own verified `DISTRESS` frame, OR a single
+            // `KA-37` anti-eclipse hop upgrade of an already-verified frame (`is_hop_upgrade`).
             if self.verify_distress_count == 1 {
                 let blocked_same_origin = match self.verify_first_distress {
                     FirstDistressVerify::None => false,
                     FirstDistressVerify::Attempted(first_pub) => first_pub == *pub_hash,
                     FirstDistressVerify::Verified(first_pub) => {
-                        first_pub == *pub_hash && kind != OPEN_KIND_DISTRESS_KEY
+                        first_pub == *pub_hash && kind != OPEN_KIND_DISTRESS_KEY && !is_hop_upgrade
                     }
                 };
                 if blocked_same_origin {
@@ -2069,6 +2135,12 @@ impl OpenSosEngine {
         self.seen_ring
             .iter()
             .any(|e| e.used && e.digest == *digest && e.best_hop_limit >= hop_limit)
+    }
+
+    fn seen_ring_has_lower_hop(&self, digest: &[u8; 12], hop_limit: u8) -> bool {
+        self.seen_ring
+            .iter()
+            .any(|e| e.used && e.digest == *digest && e.best_hop_limit < hop_limit)
     }
 
     fn record_seen_ring(&mut self, digest: [u8; 12], hop_limit: u8) {
@@ -2105,18 +2177,39 @@ impl OpenSosEngine {
         }
     }
 
-    fn dedup_contains(&self, urgent: bool, key_digest: &[u8; 16]) -> bool {
+    fn dedup_has_equal_or_better(
+        &self,
+        urgent: bool,
+        key_digest: &[u8; 16],
+        hop_limit: u8,
+    ) -> bool {
         let table = if urgent {
             &self.distress_dedup
         } else {
             &self.text_dedup
         };
-        table
-            .iter()
-            .any(|e| e.is_used() && e.key_digest == *key_digest)
+        table.iter().any(|e| {
+            e.is_used()
+                && e.key_digest == *key_digest
+                && (e.hop_upgraded() || e.best_hop_limit() >= hop_limit)
+        })
     }
 
-    fn record_dedup(&mut self, urgent: bool, key_digest: [u8; 16]) {
+    fn dedup_is_hop_upgrade(&self, urgent: bool, key_digest: &[u8; 16], hop_limit: u8) -> bool {
+        let table = if urgent {
+            &self.distress_dedup
+        } else {
+            &self.text_dedup
+        };
+        table.iter().any(|e| {
+            e.is_used()
+                && e.key_digest == *key_digest
+                && !e.hop_upgraded()
+                && hop_limit > e.best_hop_limit()
+        })
+    }
+
+    fn record_dedup(&mut self, urgent: bool, key_digest: [u8; 16], hop_limit: u8) {
         let ord = self.next_order();
         let table = if urgent {
             &mut self.distress_dedup
@@ -2127,20 +2220,22 @@ impl OpenSosEngine {
             .iter_mut()
             .find(|e| e.is_used() && e.key_digest == key_digest)
         {
-            slot.last_order = ord;
+            let upgraded = slot.hop_upgraded() || hop_limit > slot.best_hop_limit();
+            let best = slot.best_hop_limit().max(hop_limit);
+            slot.last_order_and_hop = OpenDedupEntry::pack(ord, best, upgraded);
             return;
         }
         let idx = table.iter().position(|e| !e.is_used()).unwrap_or_else(|| {
             table
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, e)| e.last_order)
+                .min_by_key(|(_, e)| e.order())
                 .map_or(0, |(i, _)| i)
         });
         if let Some(slot) = table.get_mut(idx) {
             *slot = OpenDedupEntry {
                 key_digest,
-                last_order: ord,
+                last_order_and_hop: OpenDedupEntry::pack(ord, hop_limit, false),
             };
         }
     }

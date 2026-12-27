@@ -862,7 +862,7 @@ impl<
         // KC-02 / KC-48: Never drop a fresh pending responder session when the OLD active session
         // hits the 1-hour idle TTL — promote the fresh pending session instead, and only reap the
         // slot when BOTH active and pending are idle >= 1 hour.
-        let mut reaped_peers: [[u8; 8]; MAX_SESSIONS] = [[0u8; 8]; MAX_SESSIONS];
+        let mut reaped_peers: [([u8; 8], bool); MAX_SESSIONS] = [([0u8; 8], false); MAX_SESSIONS];
         let mut reaped_len = 0usize;
         for slot in &mut self.sessions {
             let mut drop_slot = false;
@@ -888,7 +888,7 @@ impl<
                             st.unacked_failures = 0;
                             st.decrypt_failures = 0;
                             if let Some(dst) = reaped_peers.get_mut(reaped_len) {
-                                *dst = st.peer_id;
+                                *dst = (st.peer_id, st.is_open_rescue);
                                 reaped_len += 1;
                             }
                         }
@@ -900,14 +900,14 @@ impl<
             if drop_slot {
                 if let Some(st) = slot.take() {
                     if let Some(dst) = reaped_peers.get_mut(reaped_len) {
-                        *dst = st.peer_id;
+                        *dst = (st.peer_id, st.is_open_rescue);
                         reaped_len += 1;
                     }
                 }
             }
         }
-        for &pid in reaped_peers.get(..reaped_len).unwrap_or(&[]) {
-            self.reliable_dm.purge_peer(&pid);
+        for &(pid, is_rescue) in reaped_peers.get(..reaped_len).unwrap_or(&[]) {
+            self.reliable_dm.purge_peer_kind(&pid, is_rescue);
         }
     }
 
@@ -2342,21 +2342,21 @@ impl<
             .any(|st| &st.peer_id == peer_id && st.pending.is_some())
     }
 
-    /// Record the peer's authenticated handshake epoch on its active session slot (`KC-06`).
+    /// Record the peer's authenticated handshake epoch on its private session slot (`KC-06`).
     pub fn set_peer_hs_epoch(&mut self, peer_id: &[u8; 8], peer_epoch: u16) {
         for st in self.sessions.iter_mut().flatten() {
-            if &st.peer_id == peer_id {
+            if &st.peer_id == peer_id && !st.is_open_rescue {
                 st.peer_hs_epoch = peer_epoch;
                 return;
             }
         }
     }
 
-    /// Record the peer's observed hop count (`0` = direct link, `1..=3` = relayed) from an
-    /// authenticated handshake/DM/ACK so reliable DM retry timers match path length (`KC-03`, `KC-51`).
+    /// Record the peer's observed hop count (`0` = direct link, `1..=3` = relayed) on its private
+    /// session slot so reliable DM retry timers match path length (`KC-03`, `KC-51`).
     pub fn set_peer_rx_hops(&mut self, peer_id: &[u8; 8], hops: u8) {
         for st in self.sessions.iter_mut().flatten() {
-            if &st.peer_id == peer_id {
+            if &st.peer_id == peer_id && !st.is_open_rescue {
                 st.last_rx_hops = Some(hops);
                 return;
             }
@@ -2453,8 +2453,8 @@ impl<
                     st.exchanged_dm = false;
                     st.unacked_failures = 0;
                     st.decrypt_failures = 0;
-                    // KC-46: Purge stale queued DMs encrypted under the replaced session.
-                    self.reliable_dm.purge_peer(&peer_id);
+                    // KC-46: Purge stale queued DMs encrypted under the replaced session (kind-scoped).
+                    self.reliable_dm.purge_peer_kind(&peer_id, is_open_rescue);
                     return Ok(());
                 }
             }
@@ -2486,7 +2486,7 @@ impl<
                         unacked_failures: 0,
                         decrypt_failures: 0,
                     });
-                    self.reliable_dm.purge_peer(&peer_id);
+                    self.reliable_dm.purge_peer_kind(&peer_id, is_open_rescue);
                     return Ok(());
                 }
             }
@@ -2596,10 +2596,10 @@ impl<
             .or_else(|| tier3_expired_oldest.map(|(i, _)| i))
             .or_else(|| tier3_recent_victim.map(|(i, _)| i));
         if let Some(vi) = victim_idx {
-            let mut evicted_peer = None;
+            let mut evicted_peer: Option<([u8; 8], bool)> = None;
             if let Some(slot) = self.sessions.get_mut(vi) {
                 if let Some(old) = slot.as_ref() {
-                    evicted_peer = Some(old.peer_id);
+                    evicted_peer = Some((old.peer_id, old.is_open_rescue));
                 }
                 *slot = Some(SessionSlot {
                     peer_id,
@@ -2617,10 +2617,10 @@ impl<
                     decrypt_failures: 0,
                 });
             }
-            if let Some(ep) = evicted_peer {
-                self.reliable_dm.purge_peer(&ep);
+            if let Some((ep, ep_rescue)) = evicted_peer {
+                self.reliable_dm.purge_peer_kind(&ep, ep_rescue);
             }
-            self.reliable_dm.purge_peer(&peer_id);
+            self.reliable_dm.purge_peer_kind(&peer_id, is_open_rescue);
             return Ok(());
         }
         self.security_counters.table_full_drops =
@@ -2687,7 +2687,7 @@ impl<
                 }
             }
             if promoted_existing {
-                self.reliable_dm.purge_peer(&peer_id);
+                self.reliable_dm.purge_peer_kind(&peer_id, is_open_rescue);
                 return Ok(true);
             }
             return Ok(false);
@@ -2905,22 +2905,23 @@ impl<
         Err(NodeError::TableFull)
     }
 
-    /// Check whether an active `Noise_IK` `DmSession` is established with `peer_id`.
+    /// Check whether an active private node-identity `Noise_IK` `DmSession` is established with
+    /// `peer_id` (excludes isolated RFC-0003 §6.4 `open_x25519` rescue sessions).
     #[must_use]
     pub fn has_dm_session(&self, peer_id: &[u8; 8]) -> bool {
         self.sessions
             .iter()
             .flatten()
-            .any(|st| &st.peer_id == peer_id)
+            .any(|st| &st.peer_id == peer_id && !st.is_open_rescue)
     }
 
-    /// Return the 6-digit SAS code for an established `DmSession` with `peer_id`, if any.
+    /// Return the 6-digit SAS code for an established private `DmSession` with `peer_id`, if any.
     #[must_use]
     pub fn dm_session_sas(&self, peer_id: &[u8; 8]) -> Option<u32> {
         self.sessions
             .iter()
             .flatten()
-            .find(|st| &st.peer_id == peer_id)
+            .find(|st| &st.peer_id == peer_id && !st.is_open_rescue)
             .map(|st| st.active.sas_code())
     }
 
@@ -4542,7 +4543,8 @@ impl<
                             None
                         };
                         if promoted {
-                            self.reliable_dm.purge_peer(&hdr.src_id);
+                            self.reliable_dm
+                                .purge_peer_kind(&hdr.src_id, addressed_to_open);
                             self.last_promoted_peer = Some(hdr.src_id);
                         }
                         #[allow(clippy::single_match_else)]
@@ -4945,11 +4947,12 @@ impl<
                             // (RFC-0003 §4, RFC-0004 §2.4): primary `(acked_epoch, acked_seq)` plus
                             // same-epoch 16-bit `sack_bitmap`. Route confirmation/learning below
                             // stays strictly once per verified ACK frame (never once per SACKed DM).
-                            ack_cleared_count = self.reliable_dm.acknowledge_with_sack(
+                            ack_cleared_count = self.reliable_dm.acknowledge_with_sack_kind(
                                 hdr.src_id,
                                 v_ack.acked_epoch,
                                 v_ack.acked_seq,
                                 v_ack.sack_bitmap,
+                                addressed_to_open,
                             );
                             #[cfg(test)]
                             {

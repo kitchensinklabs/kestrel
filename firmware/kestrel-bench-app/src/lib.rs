@@ -2834,6 +2834,9 @@ pub struct BenchApp<
     sos_rendezvous_bucket_idx: u8,
     sos_rendezvous_last_tick_ms: u64,
     active_sos_duty_permille: u16,
+    /// Monotonic second timestamp (`now_ms / 1000`) for next bounded F-09 radio self-recovery
+    /// attempt after a transient SOS retune/restore `radio.configure()` failure.
+    sos_radio_recovery_next_s: u32,
     last_rescue_rehs_ms: u64,
 }
 
@@ -3233,6 +3236,7 @@ impl<
             sos_rendezvous_bucket_idx: 0,
             sos_rendezvous_last_tick_ms: boot_ms,
             active_sos_duty_permille: 0,
+            sos_radio_recovery_next_s: 0,
             last_rescue_rehs_ms: 0,
         }
     }
@@ -5497,15 +5501,21 @@ impl<
         match self.selected_peer {
             None => self.send_group_text(trimmed),
             Some(peer_id) => {
+                let is_unset_sos_rescue =
+                    self.active_unset_sos_rescue_peer(&peer_id, now).is_some();
+                let is_active_rescue_peer = self.node.has_open_rescue_dm_session(&peer_id)
+                    && self.open_sos.is_distress_active()
+                    && self.open_sos.dm_window().established_responder() == Some(peer_id);
                 if self.is_tx_blocked_region_unset()
                     && self.ble_target_slot_for(&peer_id, now).is_none()
+                    && !is_unset_sos_rescue
                 {
                     self.set_headline("SET REGION (RX)");
                     self.set_last_msg("RX-ONLY: set @KS region");
                     self.flush_display(now);
                     return;
                 }
-                if !self.node.has_dm_session(&peer_id) {
+                if !is_active_rescue_peer && !self.node.has_dm_session(&peer_id) {
                     if self.initiate_dm_to(peer_id, now) {
                         self.set_headline("DM HANDSHAKE TX");
                         self.set_last_msg("Pairing Noise_IK... retry msg");
@@ -6761,13 +6771,21 @@ impl<
         match self.selected_peer {
             None => self.send_group_text(group_ping),
             Some(peer_id) => {
-                if self.is_tx_blocked_region_unset() {
+                let is_unset_sos_rescue =
+                    self.active_unset_sos_rescue_peer(&peer_id, now).is_some();
+                let is_active_rescue_peer = self.node.has_open_rescue_dm_session(&peer_id)
+                    && self.open_sos.is_distress_active()
+                    && self.open_sos.dm_window().established_responder() == Some(peer_id);
+                if self.is_tx_blocked_region_unset()
+                    && self.ble_target_slot_for(&peer_id, now).is_none()
+                    && !is_unset_sos_rescue
+                {
                     self.set_headline("SET REGION (RX)");
                     self.set_last_msg("RX-ONLY: set @KS region");
                     self.flush_display(now);
                     return;
                 }
-                if self.node.has_dm_session(&peer_id) {
+                if is_active_rescue_peer || self.node.has_dm_session(&peer_id) {
                     let _ = self.send_dm_to(peer_id, dm_ping, now);
                     self.flush_display(now);
                 } else {
@@ -8051,6 +8069,7 @@ impl<
                         None
                     };
                     if !self.ensure_sos_rendezvous_configured(preset) {
+                        let _ = self.node.rollback_relay_grant(frame, relay_grant);
                         return;
                     }
                     saved_home
@@ -8165,6 +8184,8 @@ impl<
                             });
                         } else {
                             self.radio_ready = false;
+                            let now_s = (now / 1_000).min(u64::from(u32::MAX)) as u32;
+                            self.sos_radio_recovery_next_s = now_s.saturating_add(5);
                             self.set_headline("RADIO FAULT");
                             self.display_dirty = true;
                             let _ = writeln!(
@@ -16092,6 +16113,7 @@ impl<
             && self.open_sos.dm_window().established_responder() == Some(peer_id);
         if self.fault_mode.is_some()
             || (!via_ble && self.is_tx_blocked_region_unset() && rescue_rf.is_none())
+            || (use_rescue_session && !via_ble && rescue_rf.is_none())
             || (via_ble && self.piconet.verified_count() == 0)
         {
             return false;
@@ -16190,6 +16212,8 @@ impl<
             self.enqueue_ble_tx(f, "BLE_DM")
         } else if let Some(sos_res) = rescue_rf {
             self.enqueue_open_sos_frame(f, sos_res, now, "SOS_DM_DATA", TxClass::SosRescueDm)
+        } else if use_rescue_session {
+            return false;
         } else {
             self.enqueue_tx(f, now, "DM_DATA")
         };
@@ -17273,6 +17297,18 @@ impl<
                 let _ = self.node.remove_open_rescue_dm_session(&prev_id);
             }
             self.last_rescue_rehs_ms = 0;
+            // D6: Purge any queued pre-cancel `DISTRESS` / `DISTRESS_KEY` / rescue DM slots so
+            // cancelled beacons or stale rescue replies never air after explicit user cancel
+            // (preserving any `SOS_CANCEL` frames).
+            for slot in &mut self.tx_queue {
+                if slot.used
+                    && (slot.tx_class.is_sos_rescue_dm()
+                        || slot.tag == "SOS_TX"
+                        || slot.tag == "SOS_KEY")
+                {
+                    *slot = PendingTx::empty();
+                }
+            }
             self.sync_sos_protected_peers(now);
             self.cancel_rf_target = cancel_target;
             self.sos_arm = SosArmState::Idle;
@@ -17322,6 +17358,11 @@ impl<
         } else {
             OPEN_KIND_TEXT
         };
+        if self.storage_ok && self.storage.is_persistent() {
+            if let Ok(true) = self.open_sos.ensure_persisted(&mut self.storage) {
+                let _ = self.storage.commit_dual_slot();
+            }
+        }
         let state = self.open_sos.persisted_state();
         // F-22: Allocate Open frame sequence numbers strictly from `OpenSosEngine`'s isolated
         // counter (`open_seq`), NEVER from `KestrelNode::alloc_wire_seq()`, so an observer cannot
@@ -17987,8 +18028,12 @@ impl<
                 });
             } else {
                 // F-09: Fail closed if hardware reconfigure fails mid-sequence so we never emit
-                // on a partially-reprogrammed radio; keep BLE delivery available below.
+                // on a partially-reprogrammed radio; keep BLE delivery available below and arm
+                // bounded 5 s self-recovery in `poll_open_sos` so transient SPI glitches never
+                // permanently brick LoRa until reboot.
                 self.radio_ready = false;
+                let now_s = (self.clock.now_ms() / 1_000).min(u64::from(u32::MAX)) as u32;
+                self.sos_radio_recovery_next_s = now_s.saturating_add(5);
                 self.set_headline("RADIO FAULT");
                 self.display_dirty = true;
                 let _ = writeln!(
@@ -18079,7 +18124,9 @@ impl<
             if let Ok(eng) =
                 OpenSosEngine::boot_from_storage(&mut self.storage, &mut self.rng, boot_ms)
             {
-                let _ = self.storage.commit_dual_slot();
+                if eng.was_persisted_on_boot() {
+                    let _ = self.storage.commit_dual_slot();
+                }
                 if eng.is_distress_active() {
                     self.sos_arm = SosArmState::Active;
                     self.sos_activated_ms = boot_ms;
@@ -18145,9 +18192,54 @@ impl<
             self.open_interrogate_hour_start_ms = now;
             self.open_interrogate_used_ms = 0;
         }
-        // Rolling 60-minute rendezvous duty ledger (`12 × 5-min` buckets; never reset on SOS
-        // cancel/re-activate so both >1 h SOS decay and anti-reset regulatory ceiling hold).
+        // Rolling 60..65-minute rendezvous duty ledger (`13 × 5-min` buckets = 12 closed + 1 open;
+        // never reset on SOS cancel/re-activate so both >1 h SOS decay and anti-reset compliance hold).
         self.tick_sos_rendezvous_ledger(now);
+
+        // F-09 bounded self-recovery: if a transient SOS retune/restore `radio.configure()` failed,
+        // stay fail-closed (`radio_ready = false`) during the failed attempt and retry restoring
+        // home configuration every 5 s so transient SPI errors never brick LoRa until reboot.
+        if !self.radio_ready
+            && !self.ble_only
+            && self.fault_mode.is_none()
+            && self.pre_sos_lora_restore.is_some()
+        {
+            let now_s = (now / 1_000).min(u64::from(u32::MAX)) as u32;
+            if now_s >= self.sos_radio_recovery_next_s {
+                let (orig_tx_pwr, orig_preamble) = self
+                    .pre_sos_lora_restore
+                    .unwrap_or((self.lora_cfg.tx_power_dbm, self.lora_cfg.preamble_syms));
+                let mut rcfg = self.lora_cfg;
+                if self.region_configured {
+                    rcfg.frequency_hz = self.region.frequency_hz;
+                    rcfg.bandwidth_khz = self.region.bandwidth_khz;
+                    rcfg.spreading_factor = self.region.spreading_factor;
+                    rcfg.coding_rate_denom = self.region.coding_rate_denom;
+                }
+                rcfg.tx_power_dbm = orig_tx_pwr;
+                rcfg.preamble_syms = orig_preamble;
+                if self.radio.configure(&rcfg).is_ok() {
+                    self.lora_cfg = rcfg;
+                    self.radio_ready = true;
+                    self.pre_sos_lora_restore = None;
+                    self.sos_radio_recovery_next_s = 0;
+                    self.node.set_lora_airtime_params(LoRaAirtimeParams {
+                        sf: rcfg.spreading_factor,
+                        bw_khz: rcfg.bandwidth_khz,
+                        cr_denom: rcfg.coding_rate_denom,
+                        preamble_syms: rcfg.preamble_syms,
+                    });
+                    self.display_dirty = true;
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL OPEN] sos_radio_recovered freq={}",
+                        rcfg.frequency_hz
+                    );
+                } else {
+                    self.sos_radio_recovery_next_s = now_s.saturating_add(5);
+                }
+            }
+        }
 
         // 4. Emit scheduled `DISTRESS` (or `DISTRESS_TEST`) beacons when active.
         if self.open_sos.is_distress_active() {
@@ -18268,8 +18360,11 @@ impl<
                             preamble_syms: rcfg.preamble_syms,
                         });
                     } else {
-                        // F-09: Fail closed if restoring home preset fails mid-sequence.
+                        // F-09: Fail closed if restoring home preset fails mid-sequence; bounded
+                        // 5 s self-recovery in `poll_open_sos` keeps retrying safely.
                         self.radio_ready = false;
+                        let now_s = (now / 1_000).min(u64::from(u32::MAX)) as u32;
+                        self.sos_radio_recovery_next_s = now_s.saturating_add(5);
                         self.set_headline("RADIO FAULT");
                         self.display_dirty = true;
                         let _ = writeln!(
@@ -18281,8 +18376,11 @@ impl<
                 } else {
                     self.pre_sos_lora_restore = None;
                 }
-            } else {
-                self.pre_sos_lora_restore = None;
+            } else if let Some((orig_tx_pwr, orig_preamble)) = self.pre_sos_lora_restore.take() {
+                // NEW-3: Restore pre-SOS drive and preamble on unset boards too so a subsequent
+                // `set_region_profile` never inherits the 14 dBm SOS rendezvous drive.
+                self.lora_cfg.tx_power_dbm = orig_tx_pwr;
+                self.lora_cfg.preamble_syms = orig_preamble;
             }
         }
 
