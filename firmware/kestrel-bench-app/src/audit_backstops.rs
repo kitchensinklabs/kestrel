@@ -7040,3 +7040,234 @@ fn pr51_bench_findings_b_c_d_e_end_to_end() {
         "SF-17: ephemeral boot resume MUST NEVER alter open_sos.bin on flash"
     );
 }
+
+/// SF-17b killer & `(a)` double-fault pinning test (bench):
+/// 1. `commit_dual_slot()` failure during boot auto-resume with an active incident MUST switch
+///    to RAM-only ephemeral mode (`SOS LIVE (UNSAVED)`), derive a fresh TRNG generation in
+///    `0x8000_0000`, and emit signed DISTRESS beacons at epoch 1.
+/// 2. `(a)` double-fault pin: if BOTH `commit_dual_slot()` AND hardware TRNG fail during boot
+///    auto-resume, the radio still continues beaconing under the stored key at the written-but-
+///    uncommitted epoch (with `is_restore_failed() == true` and `"SOS FLASH FAULT"`).
+#[test]
+fn pr51_sf17b_boot_commit_failure_resumes_ephemeral() {
+    use kestrel_core::open::OPEN_KIND_DISTRESS;
+    struct CommitFailOnOpenSosBootSt {
+        inner: St,
+        commit_calls: Cell<u8>,
+        trip_trng_on_fail: Option<Rc<Cell<bool>>>,
+    }
+    impl SecureStorage for CommitFailOnOpenSosBootSt {
+        fn read(&self, key: &str, out: &mut [u8]) -> Result<usize, StorageError> {
+            self.inner.read(key, out)
+        }
+        fn write(&mut self, key: &str, value: &[u8]) -> Result<(), StorageError> {
+            self.inner.write(key, value)
+        }
+    }
+    impl PersistentStorage for CommitFailOnOpenSosBootSt {
+        fn is_persistent(&self) -> bool {
+            true
+        }
+        fn generation(&self) -> u64 {
+            0
+        }
+        fn factory_reset(&mut self) -> Result<(), StorageError> {
+            self.inner.factory_reset()
+        }
+        fn factory_reset_flush_state(&self) -> storage::WipeFlushState {
+            self.inner.factory_reset_flush_state()
+        }
+        fn commit_dual_slot(&mut self) -> Result<(), StorageError> {
+            let n = self.commit_calls.get().saturating_add(1);
+            self.commit_calls.set(n);
+            // Call 1 commits `node_epoch.bin`; call 2 commits `open_sos.bin` auto-resume -> fail!
+            if n >= 2 {
+                if let Some(ref flag) = self.trip_trng_on_fail {
+                    flag.set(true);
+                }
+                Err(StorageError::Io)
+            } else {
+                Ok(())
+            }
+        }
+    }
+    struct TripRng {
+        inner: Rng,
+        fail: Rc<Cell<bool>>,
+    }
+    impl CryptoRng for TripRng {
+        fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
+            if self.fail.get() {
+                return Err(RngError);
+            }
+            self.inner.fill_bytes(dest)
+        }
+    }
+
+    // Boot 1: activate a real persisted SOS incident on flash.
+    let backing = Rc::new(RefCell::new(HashMap::new()));
+    backing
+        .borrow_mut()
+        .insert("region.bin".to_string(), std::vec![1u8]);
+    let sh1 = Rc::new(Sh::default());
+    let st1 = St(
+        backing.clone(),
+        Cell::new(false),
+        Cell::new(storage::WipeFlushState::Complete),
+        Cell::new(false),
+        Cell::new(false),
+        Cell::new(false),
+    );
+    let mut app1 = BenchApp::init_persistent(
+        "T-DECK",
+        NodeRole::Client,
+        Bus(sh1.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh1.clone()),
+        Rng([0xC8; 32], 0),
+        Clk(sh1.clone()),
+        Led,
+        NoopDisplay,
+        st1,
+    );
+    assert!(app1.arm_sos_countdown(false, 1_000));
+    sh1.now.set(11_100);
+    app1.poll();
+    assert!(app1.open_sos.is_distress_active() && !app1.open_sos.is_ephemeral_sos());
+    let saved_inc_id = app1.open_sos.persisted_state().incident_id;
+    let old_pub = *app1.open_identity.as_ref().unwrap().open_pub();
+    let backing_for_corner_a = Rc::new(RefCell::new(backing.borrow().clone()));
+    drop(app1);
+
+    // Boot 2 (SF-17b): `open_sos.bin` writes OK on boot auto-resume, then `commit_dual_slot()`
+    // fails while TRNG works -> MUST switch to RAM-only ephemeral mode and emit signed DISTRESS!
+    let sh2 = Rc::new(Sh::default());
+    let st2 = CommitFailOnOpenSosBootSt {
+        inner: St(
+            backing,
+            Cell::new(false),
+            Cell::new(storage::WipeFlushState::Complete),
+            Cell::new(false),
+            Cell::new(false),
+            Cell::new(false),
+        ),
+        commit_calls: Cell::new(0),
+        trip_trng_on_fail: None,
+    };
+    let mut app2 = BenchApp::init_persistent(
+        "T-DECK",
+        NodeRole::Client,
+        Bus(sh2.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh2.clone()),
+        Rng([0xC9; 32], 0),
+        Clk(sh2.clone()),
+        Led,
+        NoopDisplay,
+        st2,
+    );
+    assert!(
+        app2.open_sos.is_distress_active() && app2.open_sos.is_ephemeral_sos(),
+        "SF-17b: commit_dual_slot failure during boot auto-resume MUST enter ephemeral SOS mode"
+    );
+    assert_eq!(app2.sos_arm, crate::open_sos::SosArmState::Active);
+    assert_ne!(
+        app2.open_sos.persisted_state().open_id_gen & 0x8000_0000,
+        0,
+        "SF-17b: ephemeral generation must live in disjoint TRNG space"
+    );
+    assert_eq!(app2.open_sos.persisted_state().open_epoch, 1);
+    let hl2 = core::str::from_utf8(&app2.headline[..app2.headline_len]).unwrap_or("");
+    assert!(
+        hl2.contains("UNSAVED"),
+        "SF-17b: commit-fault ephemeral resume must loudly display UNSAVED (got {hl2})"
+    );
+    assert!(
+        sh2.out.borrow().contains("sos_resumed_ephemeral_unsaved"),
+        "SF-17b: commit-fault ephemeral resume must log sos_resumed_ephemeral_unsaved"
+    );
+    let sf17b_pub = *app2.open_identity.as_ref().unwrap().open_pub();
+    assert_ne!(sf17b_pub, old_pub);
+    let _ = take_tx(&sh2);
+    sh2.now.set(2_000);
+    app2.poll();
+    sh2.now.set(3_500);
+    app2.poll();
+    let txs_sf17b = take_tx(&sh2);
+    assert!(
+        txs_sf17b.iter().any(|f| {
+            kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok_and(|p| {
+                p.kind == OPEN_KIND_DISTRESS
+                    && p.open_pub == sf17b_pub
+                    && p.header.epoch == 1
+                    && p.incident_id == saved_inc_id
+                    && kestrel_core::open::verify_open_signature(&p, f).is_ok()
+            })
+        }),
+        "SF-17b: commit-fault resumed ephemeral SOS must emit signed DISTRESS under fresh TRNG key"
+    );
+    drop(app2);
+
+    // Boot 3 (`(a)` double-fault corner pin): BOTH `commit_dual_slot()` AND hardware TRNG fail
+    // during boot auto-resume -> device stays flagged (`is_restore_failed()`, `SOS FLASH FAULT`)
+    // and continues beaconing signed DISTRESS under the stored key at the written-but-uncommitted
+    // bumped epoch rather than going silent!
+    let trng_fail_flag = Rc::new(Cell::new(false));
+    let sh3 = Rc::new(Sh::default());
+    let st3 = CommitFailOnOpenSosBootSt {
+        inner: St(
+            backing_for_corner_a,
+            Cell::new(false),
+            Cell::new(storage::WipeFlushState::Complete),
+            Cell::new(false),
+            Cell::new(false),
+            Cell::new(false),
+        ),
+        commit_calls: Cell::new(0),
+        trip_trng_on_fail: Some(trng_fail_flag.clone()),
+    };
+    let mut app3 = BenchApp::init_persistent(
+        "T-DECK",
+        NodeRole::Client,
+        Bus(sh3.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh3.clone()),
+        TripRng {
+            inner: Rng([0xCA; 32], 0),
+            fail: trng_fail_flag,
+        },
+        Clk(sh3.clone()),
+        Led,
+        NoopDisplay,
+        st3,
+    );
+    assert!(
+        app3.open_sos.is_distress_active()
+            && app3.open_sos.is_restore_failed()
+            && !app3.open_sos.is_ephemeral_sos(),
+        "(a): commit+TRNG double fault keeps active incident flagged restore_failed on stored key"
+    );
+    let hl3 = core::str::from_utf8(&app3.headline[..app3.headline_len]).unwrap_or("");
+    assert_eq!(
+        hl3, "SOS FLASH FAULT",
+        "(a): commit+TRNG double fault must surface SOS FLASH FAULT on screen"
+    );
+    let _ = take_tx(&sh3);
+    sh3.now.set(2_000);
+    app3.poll();
+    sh3.now.set(3_500);
+    app3.poll();
+    let txs_a = take_tx(&sh3);
+    assert!(
+        txs_a.iter().any(|f| {
+            kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok_and(|p| {
+                p.kind == OPEN_KIND_DISTRESS
+                    && p.open_pub == old_pub
+                    && p.header.epoch == 2
+                    && p.incident_id == saved_inc_id
+                    && kestrel_core::open::verify_open_signature(&p, f).is_ok()
+            })
+        }),
+        "(a): on commit+TRNG double fault, beacons must continue under stored key at written epoch=2"
+    );
+}
