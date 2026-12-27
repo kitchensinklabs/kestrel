@@ -31,6 +31,11 @@ struct Sh {
     now: Cell<u64>,
     set_tx: Cell<u32>,
     tx: RefCell<Vec<Vec<u8>>>,
+    /// SPI-level `(rf_freq_reg, tx_power_dbm, preamble_syms)` active at each `SetTx` (`A5 / R-03`).
+    cur_rf_freq: Cell<u32>,
+    cur_tx_power: Cell<i8>,
+    cur_preamble: Cell<u16>,
+    tx_rf_params: RefCell<Vec<(u32, i8, u16)>>,
     rx: RefCell<Vec<u8>>,
     out: RefCell<String>,
     input: RefCell<VecDeque<u8>>,
@@ -49,9 +54,27 @@ impl Sx126xBus for Bus {
                     buf[4..10].copy_from_slice(b"SX1261");
                 }
             }
+            0x86 if buf.len() >= 5 => {
+                self.0
+                    .cur_rf_freq
+                    .set(u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]));
+            }
+            0x8E if buf.len() >= 2 => {
+                self.0.cur_tx_power.set(buf[1] as i8);
+            }
+            0x8C if buf.len() >= 3 => {
+                self.0
+                    .cur_preamble
+                    .set(u16::from_be_bytes([buf[1], buf[2]]));
+            }
             0x0E => self.0.tx.borrow_mut().push(buf[2..].to_vec()),
             0x83 | 0xD1 | 0xD2 => {
                 self.0.set_tx.set(self.0.set_tx.get() + 1);
+                self.0.tx_rf_params.borrow_mut().push((
+                    self.0.cur_rf_freq.get(),
+                    self.0.cur_tx_power.get(),
+                    self.0.cur_preamble.get(),
+                ));
                 self.0.irq.set(0x0001);
                 self.0.dio1.set(true);
             }
@@ -4125,28 +4148,35 @@ fn pr3_open_sos_end_to_end_backstops() {
         kestrel_core::crypto::NodeIdentity::from_seeds([0x61; 32], [0x62; 32]).unwrap();
     let mut rescuer_node =
         KestrelNode::<16, 8, 2>::new(rescuer_id_obj, NodeRole::Client, 1, 1_000).unwrap();
-    let mut r_beacon = [0u8; LORA_MAX_FRAME_LEN];
-    let r_bn = rescuer_node
-        .send_beacon(&[], 0, false, &mut r_beacon)
-        .unwrap();
-    rf_rx(&mut victim, &sh_v, &r_beacon[..r_bn]);
     let _ = take_tx(&sh_v);
 
-    // Activate victim SOS so PostSosDmWindow is open.
+    // Activate victim SOS so PostSosDmWindow is open and `open_identity` is derived (NOTE:
+    // rescuer NEVER sent a beacon and is NOT in victim's keystore — pure R-01 stranger SAR!).
     let tv0 = sh_v.now.get();
     assert!(victim.arm_sos_countdown(false, tv0));
     sh_v.now.set(tv0 + 10_010);
     victim.poll();
     assert!(victim.open_sos().dm_window().is_open(sh_v.now.get() + 1));
-
-    // Send FORGED Msg1 spoofing rescuer's src_id (corrupt Noise ciphertext).
     let rescuer_id_bytes = *rescuer_node.identity().node_id();
     let victim_id_bytes = *victim.node.identity().node_id();
-    let victim_dst_tag = [
-        victim_id_bytes[0],
-        victim_id_bytes[1],
-        victim_id_bytes[2],
-        victim_id_bytes[3],
+    assert!(
+        victim.node.keystore().get(&rescuer_id_bytes).is_none(),
+        "R-01: stranger SAR must NOT be in victim keystore before open_x25519 rescue handshake"
+    );
+    let (victim_open_src_id, victim_open_ed_pub, victim_open_x_pub) = {
+        let oid = victim
+            .open_identity
+            .as_ref()
+            .expect("active SOS must derive open_identity");
+        (*oid.open_src_id(), *oid.open_pub(), *oid.open_x25519())
+    };
+    let victim_incident_id = victim.open_sos().persisted_state().incident_id;
+    let victim_open_epoch = victim.open_sos().persisted_state().open_epoch;
+    let victim_open_tag = [
+        victim_open_src_id[0],
+        victim_open_src_id[1],
+        victim_open_src_id[2],
+        victim_open_src_id[3],
     ];
     let forged_hdr = FrameHeader {
         hop_limit: 3,
@@ -4160,15 +4190,142 @@ fn pr3_open_sos_end_to_end_backstops() {
         is_broadcast: false,
         qos_class: 1,
         src_id: rescuer_id_bytes,
-        dst_tag: victim_dst_tag,
+        dst_tag: victim_open_tag,
         epoch: 1,
         seq: 10,
     };
-    let mut forged = [0u8; HEADER_LEN + 1 + 96];
+    // Send FORGED open_x25519 Msg1 spoofing rescuer's src_id (corrupt Noise ciphertext).
+    let mut forged = [0u8; HEADER_LEN + 1 + 192];
     forged_hdr.encode(&mut forged).unwrap();
     forged[HEADER_LEN] = 1; // HS_STAGE_MSG1
     forged[HEADER_LEN + 1..].fill(0xAB);
     rf_rx(&mut victim, &sh_v, &forged);
+
+    // R-01 pre-window-admission negative binding tests (`@claude-kestrel` 1798331726504 #3):
+    // Construct cryptographically valid Noise_IK Msg1 frames that fail the Ed25519 self-certifying
+    // binding in 4 distinct ways — EVERY one must fail BEFORE PostSosDmWindow admission (0 slots,
+    // 0 cooldown, 0 keystore insert) and never spend SAR's per-source bucket:
+    //   (a) corrupted bind_sig (1-bit flip)
+    //   (b) mismatched ed_pub / x_pub (bind_sig signs wrong x_pub)
+    //   (c) wrong victim_open_src_id in bind_msg
+    //   (d) wrong incident_id in bind_msg
+    struct BadBindProbe {
+        label: &'static str,
+        seq_num: u32,
+        ed_pub: [u8; 32],
+        signed_x_pub: [u8; 32],
+        signed_open_id: [u8; 8],
+        signed_inc_id: [u8; 8],
+        flip_sig: bool,
+    }
+    let other_id_obj =
+        kestrel_core::crypto::NodeIdentity::from_seeds([0x41; 32], [0x42; 32]).unwrap();
+    let bad_binding_cases = [
+        BadBindProbe {
+            label: "corrupted_bind_sig",
+            seq_num: 101,
+            ed_pub: *rescuer_node.identity().ed_pub(),
+            signed_x_pub: *rescuer_node.identity().x_pub(),
+            signed_open_id: victim_open_src_id,
+            signed_inc_id: victim_incident_id,
+            flip_sig: true,
+        },
+        BadBindProbe {
+            label: "mismatched_ed_pub_x_pub",
+            seq_num: 102,
+            ed_pub: *rescuer_node.identity().ed_pub(),
+            signed_x_pub: *other_id_obj.x_pub(),
+            signed_open_id: victim_open_src_id,
+            signed_inc_id: victim_incident_id,
+            flip_sig: false,
+        },
+        BadBindProbe {
+            label: "wrong_victim_open_src_id",
+            seq_num: 103,
+            ed_pub: *rescuer_node.identity().ed_pub(),
+            signed_x_pub: *rescuer_node.identity().x_pub(),
+            signed_open_id: [0xDE; 8],
+            signed_inc_id: victim_incident_id,
+            flip_sig: false,
+        },
+        BadBindProbe {
+            label: "wrong_incident_id",
+            seq_num: 104,
+            ed_pub: *rescuer_node.identity().ed_pub(),
+            signed_x_pub: *rescuer_node.identity().x_pub(),
+            signed_open_id: victim_open_src_id,
+            signed_inc_id: [
+                victim_incident_id[0] ^ 0xFF,
+                victim_incident_id[1],
+                victim_incident_id[2],
+                victim_incident_id[3],
+                victim_incident_id[4],
+                victim_incident_id[5],
+                victim_incident_id[6],
+                victim_incident_id[7],
+            ],
+            flip_sig: false,
+        },
+    ];
+    for (idx, p) in bad_binding_cases.iter().enumerate() {
+        let mut hs_bad = NoiseHandshake::new_open_rescue_initiator(
+            rescuer_node.identity(),
+            victim_open_src_id,
+            victim_incident_id,
+            victim_open_ed_pub,
+            victim_open_x_pub,
+            [0x61u8.wrapping_add(idx as u8); 32],
+        )
+        .unwrap();
+        let bad_hdr = FrameHeader {
+            seq: p.seq_num,
+            ..forged_hdr
+        };
+        let mut bad_frame = [0u8; LORA_MAX_FRAME_LEN];
+        bad_hdr.encode(&mut bad_frame).unwrap();
+        let bad_imm = bad_frame[6..HEADER_LEN].to_vec();
+        let mut bind_msg = [0u8; 19 + 32 + 8 + 8];
+        bind_msg[0..19].copy_from_slice(b"kestrel-v1-sos-bind");
+        bind_msg[19..51].copy_from_slice(&p.signed_x_pub);
+        bind_msg[51..59].copy_from_slice(&p.signed_open_id);
+        bind_msg[59..67].copy_from_slice(&p.signed_inc_id);
+        let mut sig = rescuer_node.identity().sign(&bind_msg);
+        if p.flip_sig {
+            sig[0] ^= 0x01;
+        }
+        let mut bad_payload = [0u8; 96];
+        bad_payload[0..32].copy_from_slice(&p.ed_pub);
+        bad_payload[32..96].copy_from_slice(&sig);
+        let mut bad_m1 = [0u8; 220];
+        let bad_len = hs_bad
+            .write_msg1_bound(&bad_imm, &bad_payload, &mut bad_m1)
+            .unwrap();
+        bad_frame[HEADER_LEN] = 1;
+        bad_frame[HEADER_LEN + 1..HEADER_LEN + 1 + bad_len].copy_from_slice(&bad_m1[..bad_len]);
+        sh_v.now.set(sh_v.now.get() + 1_100);
+        rf_rx(&mut victim, &sh_v, &bad_frame[..HEADER_LEN + 1 + bad_len]);
+        let now_chk = sh_v.now.get();
+        let label = p.label;
+        assert!(
+            !victim
+                .open_sos()
+                .dm_window()
+                .is_protected_responder(rescuer_id_bytes, now_chk + 1),
+            "bad binding ({label}) must NEVER occupy a PostSosDmWindow slot"
+        );
+        assert!(
+            !victim
+                .open_sos()
+                .dm_window()
+                .is_on_cooldown(rescuer_id_bytes, now_chk + 1),
+            "bad binding ({label}) must NEVER put rescuer on cooldown"
+        );
+        assert!(
+            victim.node.keystore().get(&rescuer_id_bytes).is_none(),
+            "bad binding ({label}) must NEVER insert into KeyStore"
+        );
+    }
+
     let now_after_forge = sh_v.now.get();
     assert!(
         !victim
@@ -4185,15 +4342,16 @@ fn pr3_open_sos_end_to_end_backstops() {
         "forged Msg1 must NEVER put an honest rescuer on cooldown"
     );
 
-    // Now send AUTHENTIC Msg1 from the honest rescuer -> admitted!
-    let mut hs_r = NoiseHandshake::new(
+    // Immediately (<10 s after spoof & bad-binding probes!) send AUTHENTIC R-01 `open_x25519`
+    // Msg1 from stranger SAR! Verifies stranger admission (no prior beacon/keystore) AND that
+    // pre-auth spoof/bad-binding probes did NOT spend SAR's per-source 10 s bucket!
+    let mut hs_r = NoiseHandshake::new_open_rescue_initiator(
         rescuer_node.identity(),
-        victim_id_bytes,
-        *victim.node.identity().ed_pub(),
-        *victim.node.identity().x_pub(),
-        true,
+        victim_open_src_id,
+        victim_incident_id,
+        victim_open_ed_pub,
+        victim_open_x_pub,
         [0x77; 32],
-        None,
     )
     .unwrap();
     let real_hdr = FrameHeader {
@@ -4203,10 +4361,11 @@ fn pr3_open_sos_end_to_end_backstops() {
     let mut real_m1_frame = [0u8; LORA_MAX_FRAME_LEN];
     real_hdr.encode(&mut real_m1_frame).unwrap();
     let real_imm = real_m1_frame[6..HEADER_LEN].to_vec();
-    let mut m1_bytes = [0u8; 128];
+    let mut m1_bytes = [0u8; 220];
     let m1_len = hs_r
-        .write_msg1_bound(&real_imm, &[], &mut m1_bytes)
+        .write_open_rescue_msg1_bound(rescuer_node.identity(), &real_imm, &mut m1_bytes)
         .unwrap();
+    assert_eq!(HEADER_LEN + 1 + m1_len, 219);
     real_m1_frame[HEADER_LEN] = 1; // HS_STAGE_MSG1
     real_m1_frame[HEADER_LEN + 1..HEADER_LEN + 1 + m1_len].copy_from_slice(&m1_bytes[..m1_len]);
     sh_v.now.set(now_after_forge + 500);
@@ -4220,11 +4379,1083 @@ fn pr3_open_sos_end_to_end_backstops() {
             .open_sos()
             .dm_window()
             .is_protected_responder(rescuer_id_bytes, sh_v.now.get() + 1),
-        "authentic Msg1 from honest rescuer MUST be admitted into PostSosDmWindow"
+        "R-01: authentic open_x25519 Msg1 from stranger SAR MUST be admitted immediately"
+    );
+    assert!(
+        victim
+            .node
+            .keystore()
+            .get(&rescuer_id_bytes)
+            .is_some_and(|r| !r.pinned),
+        "R-01: authenticated stranger SAR must be Observed (NEVER auto-pinned)"
+    );
+    assert!(
+        victim.node.has_open_rescue_dm_session(&rescuer_id_bytes),
+        "R-01: rescue session must be installed with is_open_rescue = true"
     );
 
-    // 11. Factory reset wipes Open/SOS state & inbox cleanly.
+    // 10b. F-08 end-to-end rescue DM establishment:
+    //      - Drain victim's SOS_DM_MSG2 (src_id == victim_open_src_id, queued at +780 ms).
+    //      - Verify <10 s retry from same rescuer is refused with ZERO second Msg2.
+    //      - Complete Noise_IK on rescuer, deliver authenticated DM_DATA -> closes window, sets
+    //        established_responder == Some, promotes Tier 3 local_engaged, AND survives >10 min
+    //        idle + 8 stranger handshakes (F-05 + M15 kill!).
+    //      - Explicit drop removes isolated rescue session, cools rescuer for 300 s, reopens
+    //        window; after cancel, drop returns false (F-04) and window stays closed!
+    let t_m1 = sh_v.now.get();
+    sh_v.now.set(t_m1 + 850);
+    victim.poll();
+    let v_tx_m2 = take_tx(&sh_v);
+    let m2_frame = v_tx_m2
+        .iter()
+        .find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN).is_ok_and(|h| {
+                h.frame_type == FrameType::DmHandshake
+                    && h.src_id == victim_open_src_id
+                    && h.epoch == victim_open_epoch
+                    && f.get(HEADER_LEN) == Some(&2)
+            })
+        })
+        .expect("victim must transmit SOS_DM_MSG2 under (open_src_id, open_epoch) for admitted stranger SAR")
+        .clone();
+
+    // Retry <10 s later (seq 12) must be rejected by PostSosDmWindow (no second Msg2!).
+    let mut hs_retry = NoiseHandshake::new_open_rescue_initiator(
+        rescuer_node.identity(),
+        victim_open_src_id,
+        victim_incident_id,
+        victim_open_ed_pub,
+        victim_open_x_pub,
+        [0x78; 32],
+    )
+    .unwrap();
+    let retry_hdr = FrameHeader {
+        seq: 12,
+        ..forged_hdr
+    };
+    let mut retry_frame = [0u8; LORA_MAX_FRAME_LEN];
+    retry_hdr.encode(&mut retry_frame).unwrap();
+    let retry_imm = retry_frame[6..HEADER_LEN].to_vec();
+    let mut retry_m1 = [0u8; 220];
+    let retry_len = hs_retry
+        .write_open_rescue_msg1_bound(rescuer_node.identity(), &retry_imm, &mut retry_m1)
+        .unwrap();
+    retry_frame[HEADER_LEN] = 1;
+    retry_frame[HEADER_LEN + 1..HEADER_LEN + 1 + retry_len].copy_from_slice(&retry_m1[..retry_len]);
+    sh_v.now.set(t_m1 + 2_000);
+    rf_rx(
+        &mut victim,
+        &sh_v,
+        &retry_frame[..HEADER_LEN + 1 + retry_len],
+    );
+    sh_v.now.set(t_m1 + 2_900);
+    victim.poll();
+    let retry_tx = take_tx(&sh_v);
+    assert!(
+        !retry_tx.iter().any(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN).is_ok_and(|h| {
+                h.frame_type == FrameType::DmHandshake && f.get(HEADER_LEN) == Some(&2)
+            })
+        }),
+        "rescuer retry within <10 s MUST be refused with zero second SOS_DM_MSG2"
+    );
+
+    // Complete Noise_IK on rescuer from victim's Msg2 and send authenticated DM_DATA to open_src_id!
+    let mut m2_pt = [0u8; 64];
+    let (_, rescuer_sess) = hs_r
+        .try_read_msg2_bound(
+            &m2_frame[6..HEADER_LEN],
+            &m2_frame[HEADER_LEN + 1..],
+            &mut m2_pt,
+        )
+        .expect("rescuer must authenticate victim's SOS_DM_MSG2");
+    rescuer_node
+        .install_dm_session_at(victim_open_src_id, rescuer_sess, t_m1 + 3_000)
+        .unwrap();
+    let mut dm_frame = [0u8; LORA_MAX_FRAME_LEN];
+    let dm_len = rescuer_node
+        .send_dm(
+            victim_open_src_id,
+            b"SAR team inbound",
+            3,
+            false,
+            false,
+            None,
+            &mut dm_frame,
+        )
+        .unwrap();
+    sh_v.now.set(t_m1 + 3_100);
+    rf_rx(&mut victim, &sh_v, &dm_frame[..dm_len]);
+    let t_est = sh_v.now.get();
+    assert!(
+        !victim.open_sos().dm_window().is_open(t_est + 1),
+        "first authenticated open_x25519 DM_DATA MUST close PostSosDmWindow"
+    );
+    assert_eq!(
+        victim.open_sos().dm_window().established_responder(),
+        Some(rescuer_id_bytes),
+        "established_responder MUST record authenticated rescuer"
+    );
+    assert!(
+        victim.chat_log.iter().any(|c| c.tag == *b"SOS?"),
+        "F-06: unverified rescue DM MUST be tagged SOS? (unverified/amber)"
+    );
+    assert!(
+        victim.node.dm_session_sas(&rescuer_id_bytes).is_some(),
+        "rescuer DM session must be installed on victim"
+    );
+
+    // F-05 + M15 kill: Advance >10 min idle (past RECENT_UNPINNED_SESSION_PROTECT_MS) and flood
+    // 8 stranger sessions -> SOS-protected rescuer session & keystore entry MUST survive!
+    let t_idle = t_est + 650_000;
+    sh_v.now.set(t_idle);
+    victim.poll();
+    for s_idx in 0..8u8 {
+        let s_id =
+            kestrel_core::crypto::NodeIdentity::from_seeds([0x80 + s_idx; 32], [0x90 + s_idx; 32])
+                .unwrap();
+        let mut s_node = KestrelNode::<16, 8, 2>::new(s_id, NodeRole::Client, 1, 1_000).unwrap();
+        let mut sb = [0u8; LORA_MAX_FRAME_LEN];
+        let sbn = s_node.send_beacon(&[], 0, false, &mut sb).unwrap();
+        rf_rx(&mut victim, &sh_v, &sb[..sbn]);
+        let mut hs_s = NoiseHandshake::new(
+            s_node.identity(),
+            victim_id_bytes,
+            *victim.node.identity().ed_pub(),
+            *victim.node.identity().x_pub(),
+            true,
+            [0xA0 + s_idx; 32],
+            None,
+        )
+        .unwrap();
+        let mut sm1 = [0u8; 128];
+        let sm1_len = hs_s.write_msg1(&[], &mut sm1).unwrap();
+        let mut hs_v = NoiseHandshake::new(
+            victim.node.identity(),
+            *s_node.identity().node_id(),
+            *s_node.identity().ed_pub(),
+            *s_node.identity().x_pub(),
+            false,
+            [0xB0 + s_idx; 32],
+            None,
+        )
+        .unwrap();
+        let mut spt = [0u8; 64];
+        let _ = hs_v.read_msg1(&sm1[..sm1_len], &mut spt).unwrap();
+        let mut sm2 = [0u8; 128];
+        let (_, v_sess) = hs_v.write_msg2(&[], &mut sm2).unwrap();
+        let _ = victim.node.install_responder_dm_session(
+            *s_node.identity().node_id(),
+            1,
+            v_sess,
+            t_idle + u64::from(s_idx) * 100,
+        );
+    }
+    assert!(
+        victim.node.dm_session_sas(&rescuer_id_bytes).is_some(),
+        "F-05: SOS-protected rescuer session MUST survive >10 min idle + stranger flood"
+    );
+    assert!(
+        victim.node.keystore().get(&rescuer_id_bytes).is_some(),
+        "F-05: SOS-protected rescuer Observed keystore entry MUST survive stranger flood"
+    );
+
+    // Explicit victim drop removes unpinned rescuer session, cools rescuer 300 s, reopens window.
+    assert!(victim.drop_sos_responder_and_reopen(t_idle + 2_000));
+    assert!(
+        victim.node.dm_session_sas(&rescuer_id_bytes).is_none(),
+        "drop_sos_responder_and_reopen must remove unpinned rescuer DM session"
+    );
+    assert!(
+        victim
+            .open_sos()
+            .dm_window()
+            .is_on_cooldown(rescuer_id_bytes, t_idle + 2_001),
+        "dropped rescuer must enter 300 s cooldown"
+    );
+    assert!(victim.open_sos().dm_window().is_open(t_idle + 2_001));
+
+    // F-04: Cancel closes window, and drop_sos_responder_and_reopen MUST fail closed (false)!
+    assert!(victim.cancel_sos_incident(t_idle + 3_000));
+    assert!(
+        !victim.drop_sos_responder_and_reopen(t_idle + 3_100),
+        "F-04: drop_sos_responder_and_reopen must refuse when no SOS incident is active"
+    );
+    assert!(
+        !victim.open_sos().dm_window().is_open(t_idle + 3_101),
+        "F-04: post-cancel drop must NEVER reopen PostSosDmWindow"
+    );
+
+    // Factory reset wipes Open/SOS state & inbox cleanly.
     assert!(app.trigger_factory_reset_recovery());
     assert_eq!(app.open_inbox().iter().count(), 0);
     assert!(!app.open_sos().is_distress_active());
+}
+
+#[test]
+fn pr3_open_sos_rf_cancel_power_leaf_backstops() {
+    // 11. Neon-2 Catch 1: Deliberate cancel on unset-region board MUST emit all 3 DISTRESS_CANCEL
+    //     LoRa frames using volatile RAM-only `cancel_rf_target`, NEVER re-persist `assumed_region`
+    //     to `open_sos.bin`, and leave `cancel_rf_target == None` after the 3rd cancel drains!
+    let (mut app3, sh3) = boot_with_seed(None, [0x44; 32]);
+    app3.set_sku_default_region(Some(RegionId::Us915Wide500k));
+    let _ = take_tx(&sh3);
+    assert!(app3.arm_sos_countdown(false, 1_000));
+    sh3.now.set(11_005);
+    app3.poll();
+    sh3.now.set(42_000);
+    app3.poll();
+    sh3.now.set(42_050);
+    app3.poll();
+    let _ = take_tx(&sh3);
+    assert!(app3.open_sos().assumed_region().is_some());
+    assert!(app3.cancel_sos_incident(43_000));
+    assert!(
+        app3.open_sos().assumed_region().is_none(),
+        "cancel_sos_incident must clear assumed_region immediately"
+    );
+    let mut cancel_tx_count = 0usize;
+    for step_ms in [
+        43_010u64, 43_060, 103_010, 103_060, 163_010, 163_060, 163_200,
+    ] {
+        sh3.now.set(step_ms);
+        app3.poll();
+        cancel_tx_count += take_tx(&sh3).len();
+    }
+    assert_eq!(
+        cancel_tx_count, 3,
+        "all 3 DISTRESS_CANCEL repeats must transmit on LoRa via volatile cancel_rf_target"
+    );
+    assert!(
+        app3.open_sos().assumed_region().is_none(),
+        "poll_open_sos Step 5 MUST NEVER re-persist assumed_region after cancel"
+    );
+    assert!(
+        app3.cancel_rf_target.is_none(),
+        "volatile cancel_rf_target must clear once all 3 DISTRESS_CANCEL frames have drained"
+    );
+
+    // 12. Neon-2 Catch 2: Regulatory TX power & preamble clamp (US915 22 dBm -> EU868 14 dBm,
+    //     PA Station G2 +18.5 dB -> -5 dBm drive = +13.5 <= 14.0 dBm, SubGhz433 -> 10 dBm) AND
+    //     Step 5b full restore (tx_power_dbm + preamble_syms + freq/SF/BW) after cancel completes!
+    let high_bare = BoardRfPower {
+        pa_gain_tenths_db: 0,
+        max_drive_dbm: 22,
+        initial_drive_dbm: 22,
+    };
+    assert_eq!(high_bare.clamp_drive_for_max_tx_dbm(14), 14);
+    assert_eq!(high_bare.clamp_drive_for_max_tx_dbm(10), 10);
+    assert_eq!(BoardRfPower::STATION_G2.clamp_drive_for_max_tx_dbm(14), -5);
+    assert!(BoardRfPower::STATION_G2.output_tenths_dbm(-5) <= 140);
+    assert_eq!(BoardRfPower::STATION_G2.clamp_drive_for_max_tx_dbm(10), -9);
+    assert!(BoardRfPower::STATION_G2.output_tenths_dbm(-9) <= 100);
+    assert_eq!(BoardRfPower::STATION_G2.clamp_drive_for_max_tx_dbm(22), 3);
+    assert!(BoardRfPower::STATION_G2.output_tenths_dbm(3) <= 220);
+
+    // US915 board with 22 dBm drive & default preamble_syms=8 enqueuing an EU868_G3 rendezvous
+    // SOS frame (`A5 / R-03`):
+    //   - MUST NOT park on rendezvous at enqueue time (stays on home US915 preset so beacons /
+    //     group / ordinary DMs never move!).
+    //   - At TX drain, retunes per SOS slot to EU868_G3 (869.525 MHz, <= 14 dBm ETSI cap,
+    //     preamble_syms = 16), charges ONLY the rendezvous duty ledger (never home duty!), and
+    //     immediately returns to home US915 freq/22 dBm/orig_preamble right after transmit!
+    let (mut us_board, sh_u) = boot_with_seed(Some(1), [0x58; 32]);
+    let _ = take_tx(&sh_u);
+    sh_u.tx_rf_params.borrow_mut().clear();
+    us_board.rf_power = high_bare;
+    us_board.lora_cfg.tx_power_dbm = 22;
+    let orig_preamble = us_board.lora_cfg.preamble_syms;
+    let orig_freq = us_board.lora_cfg.frequency_hz;
+    let home_used_before = us_board.node.duty_cycle().total_tx_ms();
+    let eu_preset = RegionProfile::for_region(RegionId::Eu868SubG3).sos_rendezvous();
+    let eu_res = DistressRfResolution::RegionRendezvous {
+        region: RegionId::Eu868SubG3,
+        source: AssumedRegionSource::Gnss,
+        preset: eu_preset,
+    };
+    assert!(us_board.enqueue_open_distress_frame(b"SOS-FRAME-TEST", eu_res, 1_000, "SOS_TX"));
+    // A5 (`R-03`): No park-on-rendezvous! Radio stays on home preset while queued.
+    assert_eq!(
+        us_board.lora_cfg.frequency_hz, orig_freq,
+        "A5 (R-03): configured node MUST NOT park on rendezvous preset at enqueue time"
+    );
+    assert_eq!(us_board.lora_cfg.tx_power_dbm, 22);
+    assert_eq!(us_board.lora_cfg.preamble_syms, orig_preamble);
+
+    // Drain SOS_TX -> verify SPI-level TX ran on EU868_G3 at 14 dBm / preamble 16, charged ONLY
+    // the rendezvous ledger (NOT home duty!), and returned immediately to home US915 preset!
+    sh_u.now.set(1_050);
+    us_board.poll();
+    let rf_log = sh_u.tx_rf_params.borrow().clone();
+    let expected_eu_reg = ((869_525_000u64 * (1u64 << 25)) / 32_000_000u64) as u32;
+    assert!(
+        rf_log
+            .iter()
+            .any(|&(reg, pwr, pre)| reg == expected_eu_reg && pwr == 14 && pre == 16),
+        "A5 (R-03): SOS slot MUST transmit on EU868_G3 at clamped 14 dBm / 16-sym preamble, got {rf_log:?}"
+    );
+    assert_eq!(
+        us_board.lora_cfg.frequency_hz, orig_freq,
+        "A5 (R-03): configured node MUST return immediately to home freq after SOS TX"
+    );
+    assert_eq!(us_board.lora_cfg.tx_power_dbm, 22);
+    assert_eq!(us_board.lora_cfg.preamble_syms, orig_preamble);
+    assert_eq!(
+        us_board.node.duty_cycle().total_tx_ms(),
+        home_used_before,
+        "A5 (R-03): rendezvous SOS TX MUST NOT charge the home preset's duty ledger"
+    );
+    assert!(
+        us_board.open_sos_unset_used_ms > 0,
+        "A5 (R-03): rendezvous SOS TX MUST charge the rendezvous preset's own duty ledger"
+    );
+
+    // Honest `src` & `fix_age_s` check (`@muse` 1798333651256): manual `set_location_and_utc`
+    // MUST report `POS_SRC_MANUAL` with real elapsed `fix_age_s` (never hard-coded 0 or GNSS),
+    // and live `set_gps_location_and_utc` + 3D GNSS health reports `POS_SRC_GNSS` with real age.
+    sh_u.now.set(10_000);
+    let _ = us_board.set_location_and_utc(37.7749, -122.4194, None);
+    let p_manual = us_board
+        .current_open_position(45_000)
+        .expect("manual location must populate OpenPosition");
+    assert_eq!(p_manual.src, kestrel_core::open::POS_SRC_MANUAL);
+    assert_eq!(p_manual.fix_age_s, 35);
+
+    sh_u.now.set(50_000);
+    us_board.gnss_health.fix_ok = true;
+    us_board.gnss_health.fix_type = 3;
+    us_board.gnss_health.h_acc_mm = 4_000;
+    us_board.gnss_health.alt_m = 120;
+    us_board.set_gps_location_and_utc(37.7750, -122.4195, Some(1_700_000_000));
+    let p_gnss = us_board
+        .current_open_position(62_500)
+        .expect("3D GNSS fix must populate OpenPosition");
+    assert_eq!(p_gnss.src, kestrel_core::open::POS_SRC_GNSS);
+    assert_eq!(p_gnss.fix_age_s, 12);
+    assert_eq!(p_gnss.acc_m, 4);
+    assert_eq!(p_gnss.alt_m, 120);
+
+    // 13. Neon-2 Catch 3 & 4: Real EU868 DISTRESS airtime is > 900 ms (not 250 ms), AND full
+    //     tx_queue with queued relays MUST preempt a relay slot for own SOS_TX instead of dropping!
+    let eu_air = kestrel_core::routing::lora_airtime_ms(193, 9, 125.0, 5, 16).unwrap();
+    assert!(
+        eu_air > 900,
+        "EU868 SF9/125kHz 193 B DISTRESS airtime must reflect real physics (>900 ms, got {eu_air})"
+    );
+    let (mut q_app, sh_q) = boot_with_seed(Some(1), [0x59; 32]);
+    let _ = take_tx(&sh_q);
+    for i in 0..12 {
+        assert!(q_app.enqueue_tx_class(
+            &[0x10 + i as u8; 32],
+            50_000 + (i as u64) * 100,
+            "RELAY",
+            TxClass::Relay,
+        ));
+    }
+    for i in 0..4 {
+        assert!(q_app.enqueue_tx_class(
+            &[0x40 + i as u8; 32],
+            60_000 + (i as u64) * 100,
+            "LOCAL",
+            TxClass::Local,
+        ));
+    }
+    assert!(
+        q_app.tx_queue.iter().all(|s| s.used),
+        "all 16 tx_queue slots must be full before SOS preemption check"
+    );
+    let us_preset = RegionProfile::for_region(RegionId::Us915Wide500k).sos_rendezvous();
+    let us_res = DistressRfResolution::RegionRendezvous {
+        region: RegionId::Us915Wide500k,
+        source: AssumedRegionSource::None,
+        preset: us_preset,
+    };
+    assert!(
+        q_app.enqueue_open_distress_frame(b"URGENT-SOS-PREEMPT", us_res, 1_000, "SOS_TX"),
+        "own SOS_TX MUST preempt a queued relay slot when tx_queue is full"
+    );
+    assert!(
+        q_app
+            .tx_queue
+            .iter()
+            .any(|s| s.used && s.tx_class.is_sos_emergency() && s.tag == "SOS_TX"),
+        "preempted slot must hold our TxClass::SosEmergency SOS_TX frame"
+    );
+
+    // 14. Blocker 6 (RFC-0004 §3.2): active DISTRESS originator switches to NodeRole::Leaf and
+    //     relays zero third-party beacons/DMs/groups; deliberate cancel restores original role!
+    let (mut leaf_app, sh_l) = boot_with_seed(Some(1), [0x5A; 32]);
+    assert_eq!(leaf_app.node.role(), NodeRole::Client);
+    let tl0 = sh_l.now.get();
+    assert!(leaf_app.arm_sos_countdown(false, tl0));
+    sh_l.now.set(tl0 + 10_010);
+    leaf_app.poll();
+    assert!(leaf_app.open_sos().is_distress_active());
+    assert_eq!(
+        leaf_app.node.role(),
+        NodeRole::Leaf,
+        "RFC-0004 §3.2: active DISTRESS originator must switch KestrelNode to NodeRole::Leaf"
+    );
+    // Drain own SOS TX, then receive a hop-3 third-party beacon -> must NOT queue any relay!
+    sh_l.now.set(tl0 + 10_100);
+    leaf_app.poll();
+    let _ = take_tx(&sh_l);
+    let peer_other_id =
+        kestrel_core::crypto::NodeIdentity::from_seeds([0x71; 32], [0x72; 32]).unwrap();
+    let mut peer_other =
+        KestrelNode::<16, 8, 2>::new(peer_other_id, NodeRole::Client, 1, 1_000).unwrap();
+    let mut ob = [0u8; LORA_MAX_FRAME_LEN];
+    let ob_len = peer_other.send_beacon(&[], 3, false, &mut ob).unwrap();
+    rf_rx(&mut leaf_app, &sh_l, &ob[..ob_len]);
+    assert!(
+        !leaf_app
+            .tx_queue
+            .iter()
+            .any(|s| s.used && s.tx_class == TxClass::Relay),
+        "active DISTRESS originator must NOT queue third-party beacon/DM/group relays"
+    );
+    assert!(leaf_app.cancel_sos_incident(sh_l.now.get() + 100));
+    assert_eq!(
+        leaf_app.node.role(),
+        NodeRole::Client,
+        "deliberate cancel_sos_incident must restore pre-SOS NodeRole::Client"
+    );
+}
+
+#[test]
+fn pr3_open_sos_review_regression_backstops() {
+    let (mut app, sh) = boot_with_seed(None, [0x33; 32]);
+    let mut comp = pair_comp(&mut app, &sh, 0x22);
+    let rescuer_id_obj =
+        kestrel_core::crypto::NodeIdentity::from_seeds([0x61; 32], [0x62; 32]).unwrap();
+    let mut rescuer_node =
+        KestrelNode::<16, 8, 2>::new(rescuer_id_obj, NodeRole::Client, 1, 1_000).unwrap();
+    let rescuer_id_bytes = *rescuer_node.identity().node_id();
+    let mut r_beacon = [0u8; LORA_MAX_FRAME_LEN];
+    let _r_bn = rescuer_node
+        .send_beacon(&[], 0, false, &mut r_beacon)
+        .unwrap();
+    let forged_hdr = FrameHeader {
+        hop_limit: 3,
+        transit_flags: 0,
+        next_hop: 0,
+        relay_id: 0,
+        frame_type: FrameType::DmHandshake,
+        hop_start: 3,
+        want_ack: false,
+        ok_to_bridge: false,
+        is_broadcast: false,
+        qos_class: 1,
+        src_id: rescuer_id_bytes,
+        dst_tag: [0; 4],
+        epoch: 1,
+        seq: 10,
+    };
+
+    // 15. F-01 / R-01 node-identity backstop: Unset-region board (`region = None`) with active SOS
+    //     + assumed region MUST still ignore private node-identity `our_tag` LoRa Msg1!
+    let (mut unset_dm, sh_udm) = boot_with_seed(None, [0x5B; 32]);
+    unset_dm.set_sku_default_region(Some(RegionId::Eu868SubG3));
+    let mut rb_udm = [0u8; LORA_MAX_FRAME_LEN];
+    let rbn_udm = rescuer_node
+        .send_beacon(&[], 0, false, &mut rb_udm)
+        .unwrap();
+    rf_rx(&mut unset_dm, &sh_udm, &rb_udm[..rbn_udm]);
+    assert!(unset_dm.arm_sos_countdown(false, 1_000));
+    sh_udm.now.set(11_010);
+    unset_dm.poll();
+    sh_udm.now.set(42_000);
+    unset_dm.poll();
+    sh_udm.now.set(42_100);
+    unset_dm.poll();
+    assert!(unset_dm.open_sos().assumed_region().is_some());
+    assert!(unset_dm.open_sos().dm_window().is_open(42_101));
+    let _ = take_tx(&sh_udm);
+    let udm_id = *unset_dm.node.identity().node_id();
+    let mut hs_u = NoiseHandshake::new(
+        rescuer_node.identity(),
+        udm_id,
+        *unset_dm.node.identity().ed_pub(),
+        *unset_dm.node.identity().x_pub(),
+        true,
+        [0x79; 32],
+        None,
+    )
+    .unwrap();
+    let u_hdr = FrameHeader {
+        dst_tag: [udm_id[0], udm_id[1], udm_id[2], udm_id[3]],
+        seq: 55,
+        ..forged_hdr
+    };
+    let mut u_m1 = [0u8; LORA_MAX_FRAME_LEN];
+    u_hdr.encode(&mut u_m1).unwrap();
+    let u_imm = u_m1[6..HEADER_LEN].to_vec();
+    let mut u_m1_b = [0u8; 128];
+    let u_m1_len = hs_u.write_msg1_bound(&u_imm, &[], &mut u_m1_b).unwrap();
+    u_m1[HEADER_LEN] = 1;
+    u_m1[HEADER_LEN + 1..HEADER_LEN + 1 + u_m1_len].copy_from_slice(&u_m1_b[..u_m1_len]);
+    sh_udm.now.set(42_200);
+    rf_rx(&mut unset_dm, &sh_udm, &u_m1[..HEADER_LEN + 1 + u_m1_len]);
+    sh_udm.now.set(43_100);
+    unset_dm.poll();
+    assert!(
+        take_tx(&sh_udm).is_empty(),
+        "private node-identity Msg1 MUST remain ignored on unset-region LoRa (only open_x25519 rescue is widened)"
+    );
+
+    // 16. F-03 TableFull no-cooldown pin on R-01 `open_x25519`: when all 8 DM session slots are
+    //     occupied by pinned peers, an honest stranger SAR hitting TableFull MUST be released
+    //     cleanly with ZERO pending slot leak and ZERO 300 s cooldown even after >120 s!
+    let (mut full_v, sh_fv) = boot_with_seed(Some(1), [0x5C; 32]);
+    let fv_id = *full_v.node.identity().node_id();
+    for i in 0..8u8 {
+        let p_id =
+            kestrel_core::crypto::NodeIdentity::from_seeds([0xC0 + i; 32], [0xD0 + i; 32]).unwrap();
+        let mut p_node = KestrelNode::<16, 8, 2>::new(p_id, NodeRole::Client, 1, 1_000).unwrap();
+        let mut pb = [0u8; LORA_MAX_FRAME_LEN];
+        let pbn = p_node.send_beacon(&[], 0, false, &mut pb).unwrap();
+        rf_rx(&mut full_v, &sh_fv, &pb[..pbn]);
+        let pid = *p_node.identity().node_id();
+        full_v
+            .node
+            .keystore_mut()
+            .pin_peer(pid, *p_node.identity().ed_pub(), *p_node.identity().x_pub())
+            .unwrap();
+        let mut hp = NoiseHandshake::new(
+            p_node.identity(),
+            fv_id,
+            *full_v.node.identity().ed_pub(),
+            *full_v.node.identity().x_pub(),
+            true,
+            [0xE0 + i; 32],
+            None,
+        )
+        .unwrap();
+        let mut pm1 = [0u8; 128];
+        let pm1_len = hp.write_msg1(&[], &mut pm1).unwrap();
+        let mut hv = NoiseHandshake::new(
+            full_v.node.identity(),
+            pid,
+            *p_node.identity().ed_pub(),
+            *p_node.identity().x_pub(),
+            false,
+            [0xF0 + i; 32],
+            None,
+        )
+        .unwrap();
+        let mut ppt = [0u8; 64];
+        let _ = hv.read_msg1(&pm1[..pm1_len], &mut ppt).unwrap();
+        let mut pm2 = [0u8; 128];
+        let (_, psess) = hv.write_msg2(&[], &mut pm2).unwrap();
+        full_v
+            .node
+            .install_dm_session_at(pid, psess, 1_000)
+            .unwrap();
+    }
+    assert!(full_v.arm_sos_countdown(false, 2_000));
+    sh_fv.now.set(12_010);
+    full_v.poll();
+    let (fv_open_id, fv_open_ed, fv_open_x) = {
+        let oid = full_v.open_identity.as_ref().unwrap();
+        (*oid.open_src_id(), *oid.open_pub(), *oid.open_x25519())
+    };
+    let fv_incident_id = full_v.open_sos().persisted_state().incident_id;
+    let mut hs_tf = NoiseHandshake::new_open_rescue_initiator(
+        rescuer_node.identity(),
+        fv_open_id,
+        fv_incident_id,
+        fv_open_ed,
+        fv_open_x,
+        [0x7A; 32],
+    )
+    .unwrap();
+    let tf_hdr = FrameHeader {
+        dst_tag: [fv_open_id[0], fv_open_id[1], fv_open_id[2], fv_open_id[3]],
+        seq: 77,
+        ..forged_hdr
+    };
+    let mut tf_frame = [0u8; LORA_MAX_FRAME_LEN];
+    tf_hdr.encode(&mut tf_frame).unwrap();
+    let tf_imm = tf_frame[6..HEADER_LEN].to_vec();
+    let mut tf_m1 = [0u8; 220];
+    let tf_m1_len = hs_tf
+        .write_open_rescue_msg1_bound(rescuer_node.identity(), &tf_imm, &mut tf_m1)
+        .unwrap();
+    tf_frame[HEADER_LEN] = 1;
+    tf_frame[HEADER_LEN + 1..HEADER_LEN + 1 + tf_m1_len].copy_from_slice(&tf_m1[..tf_m1_len]);
+    sh_fv.now.set(12_500);
+    rf_rx(&mut full_v, &sh_fv, &tf_frame[..HEADER_LEN + 1 + tf_m1_len]);
+    assert!(
+        !full_v
+            .open_sos()
+            .dm_window()
+            .is_protected_responder(rescuer_id_bytes, 12_501),
+        "F-03: TableFull must release pending slot immediately"
+    );
+    assert!(
+        !full_v
+            .open_sos()
+            .dm_window()
+            .is_on_cooldown(rescuer_id_bytes, 140_000),
+        "F-03: TableFull must NEVER cause a 300 s cooldown after 120 s TTL"
+    );
+
+    // 17. F-02(b) purge on set_region_profile, R-06 drill BleOnly on unset board, F-13 SosEmergency
+    //     preempts Local & drains first, N-05 strict sos_arm arg + F-04 companion err no_active_sos.
+    let (mut drill_app, sh_dr) = boot_with_seed(None, [0x5D; 32]);
+    drill_app.set_sku_default_region(Some(RegionId::Us915Wide500k));
+    let _ = take_tx(&sh_dr);
+    assert!(drill_app.arm_sos_countdown(true, 1_000));
+    sh_dr.now.set(11_010);
+    drill_app.poll();
+    sh_dr.now.set(45_000);
+    drill_app.poll();
+    sh_dr.now.set(45_100);
+    drill_app.poll();
+    assert!(
+        take_tx(&sh_dr).is_empty(),
+        "R-06: DISTRESS_TEST drill on unset-region board MUST stay BleOnly with zero LoRa RF"
+    );
+
+    // F-02(b): queued SosEmergency slot is purged when set_region_profile configures a region.
+    let (mut purge_app, sh_pg) = boot_with_seed(None, [0x5E; 32]);
+    assert!(purge_app.enqueue_tx_class(b"STALE-SOS", 100_000, "SOS_CANCEL", TxClass::SosEmergency));
+    assert!(purge_app
+        .set_region_profile(RegionProfile::for_region(RegionId::Eu868SubG1), 10_000)
+        .is_ok());
+    assert!(
+        !purge_app
+            .tx_queue
+            .iter()
+            .any(|s| s.used && s.tx_class.is_sos_emergency()),
+        "F-02(b): set_region_profile must purge stale queued SosEmergency slots"
+    );
+    let _ = sh_pg;
+
+    // F-13: 16 Local slots full -> SosEmergency preempts a Local slot AND drains ahead of Local!
+    let (mut prio_app, sh_pr) = boot_with_seed(Some(1), [0x5F; 32]);
+    let _ = take_tx(&sh_pr);
+    for i in 0..MAX_PENDING_TX {
+        assert!(prio_app.enqueue_tx_class(&[0x20 + i as u8; 32], 5_000, "LOCAL", TxClass::Local,));
+    }
+    let us_res = DistressRfResolution::RegionRendezvous {
+        region: RegionId::Us915Wide500k,
+        source: AssumedRegionSource::None,
+        preset: RegionProfile::for_region(RegionId::Us915Wide500k).sos_rendezvous(),
+    };
+    assert!(
+        prio_app.enqueue_open_distress_frame(b"SOS-PRIO-FIRST", us_res, 5_000, "SOS_TX"),
+        "F-13: SosEmergency must preempt a non-SOS Local slot when all 16 slots are Local"
+    );
+    sh_pr.now.set(5_050);
+    prio_app.drain_tx_queue(5_050);
+    let first_tx = take_tx(&sh_pr);
+    assert_eq!(first_tx.len(), 1);
+    assert_eq!(
+        first_tx[0].as_slice(),
+        b"SOS-PRIO-FIRST",
+        "F-13: drain_tx_queue must transmit ready SosEmergency ahead of lower-index Local slots"
+    );
+
+    // N-05 & F-04 companion protocol checks: invalid sos_arm arg rejected; drop after cancel fails!
+    let bad_arm = comp_cmd(&mut app, &sh, &mut comp, "sos_arm typo");
+    assert!(
+        bad_arm.contains("err invalid_sos_arm_arg"),
+        "N-05: invalid sos_arm argument must fail closed, got: {bad_arm}"
+    );
+    let _ = comp_cmd(&mut app, &sh, &mut comp, "sos_cancel");
+    let bad_drop = comp_cmd(&mut app, &sh, &mut comp, "sos_drop_responder");
+    assert!(
+        bad_drop.contains("err no_active_sos"),
+        "F-04: companion sos_drop_responder after cancel must reply err no_active_sos, got: {bad_drop}"
+    );
+
+    // F-22: OpenSosEngine::alloc_open_seq() is decoupled from KestrelNode private wire seq.
+    let seq_before = prio_app.node.alloc_wire_seq().unwrap();
+    let o1 = prio_app.open_sos.alloc_open_seq().unwrap();
+    let o2 = prio_app.open_sos.alloc_open_seq().unwrap();
+    assert_eq!(o2, o1 + 1);
+    let seq_after = prio_app.node.alloc_wire_seq().unwrap();
+    assert_eq!(
+        seq_after,
+        seq_before + 1,
+        "F-22: allocating Open frame seq must NEVER advance KestrelNode private next_seq"
+    );
+
+    // 18. Factory reset wipes Open/SOS state & inbox cleanly.
+    assert!(app.trigger_factory_reset_recovery());
+    assert_eq!(app.open_inbox().iter().count(), 0);
+    assert!(!app.open_sos().is_distress_active());
+}
+
+#[test]
+fn pr3_open_sos_widened_4_0a_and_r01_open_x25519_backstops() {
+    // End-to-end verification of John's confirmed RFC-0004 §4.0a WIDEN + R-01 (`open_x25519`)
+    // rulings against all 7 gate items:
+    //   1. Non-gating region prompt (`region_prompt=1`), activates anyway at 10 s on EU868_G3.
+    //   2. Pinned contact goes through PostSosDmWindow pre-region (NO pinned bypass).
+    //   3. Stranger SAR (zero prior beacon/keystore) runs full two-way rescue conversation on
+    //      869.525 MHz (`Msg1 -> SOS_DM_MSG2 -> DM_DATA(want_ack) -> SOS_ACK -> victim reply`).
+    //   4. Non-responder DM refused at both BenchApp & KestrelNode layers (`lora_tx_enabled=false`).
+    //   5. Established responder re-handshakes after reboot (epoch=2) while window is closed!
+    //   6. Rendezvous duty ledger exhaustion (>= 80% EU868 10% cap) refuses rescue DM while
+    //      DISTRESS still transmits in the 20% reserved floor and preempts SosRescueDm slots!
+    let (mut victim, sh) = boot_with_seed(None, [0x6A; 32]);
+    victim.set_sku_default_region(Some(RegionId::Eu868SubG3));
+    let mut comp = pair_comp(&mut victim, &sh, 0x2B);
+
+    // Gate 0: Non-gating region prompt on unset board (`region_prompt=1`), activates at 10 s!
+    sh.now.set(1_000);
+    let arm_rep = comp_cmd(&mut victim, &sh, &mut comp, "sos_arm");
+    assert!(
+        arm_rep.contains("ok sos_countdown secs=10 test=0 region_prompt=1"),
+        "unset SOS arm must emit non-gating region_prompt=1, got: {arm_rep}"
+    );
+    sh.now.set(11_010);
+    victim.poll();
+    sh.now.set(42_000);
+    victim.poll();
+    sh.now.set(42_050);
+    victim.poll();
+    let init_tx = take_tx(&sh);
+    assert!(
+        !init_tx.is_empty(),
+        "EU868_G3 DISTRESS must air past outer bound"
+    );
+    assert_eq!(
+        victim.lora_cfg.frequency_hz, 869_525_000,
+        "EU868_G3 rendezvous MUST retune radio to 869.525 MHz"
+    );
+    assert!(!victim.region_configured && !victim.node.lora_tx_enabled());
+    let (v_open_id, v_open_ed, v_open_x) = {
+        let oid = victim.open_identity.as_ref().unwrap();
+        (*oid.open_src_id(), *oid.open_pub(), *oid.open_x25519())
+    };
+    let v_incident_id = victim.open_sos().persisted_state().incident_id;
+    let v_open_epoch = victim.open_sos().persisted_state().open_epoch;
+    let v_open_tag = [v_open_id[0], v_open_id[1], v_open_id[2], v_open_id[3]];
+
+    // Gate 2: Pinned contact pre-region goes through PostSosDmWindow (no pinned bypass!).
+    let pinned_id_obj =
+        kestrel_core::crypto::NodeIdentity::from_seeds([0xA1; 32], [0xA2; 32]).unwrap();
+    let pinned_id = *pinned_id_obj.node_id();
+    victim
+        .node
+        .keystore_mut()
+        .pin_peer(pinned_id, *pinned_id_obj.ed_pub(), *pinned_id_obj.x_pub())
+        .unwrap();
+    let mut hs_pin = NoiseHandshake::new_open_rescue_initiator(
+        &pinned_id_obj,
+        v_open_id,
+        v_incident_id,
+        v_open_ed,
+        v_open_x,
+        [0xA3; 32],
+    )
+    .unwrap();
+    let pin_hdr = FrameHeader {
+        hop_limit: 3,
+        transit_flags: 0,
+        next_hop: 0,
+        relay_id: 0,
+        frame_type: FrameType::DmHandshake,
+        hop_start: 3,
+        want_ack: false,
+        ok_to_bridge: false,
+        is_broadcast: false,
+        qos_class: 1,
+        src_id: pinned_id,
+        dst_tag: v_open_tag,
+        epoch: 1,
+        seq: 1,
+    };
+    let mut pin_f = [0u8; LORA_MAX_FRAME_LEN];
+    pin_hdr.encode(&mut pin_f).unwrap();
+    let pin_imm = pin_f[6..HEADER_LEN].to_vec();
+    let mut pin_m1 = [0u8; 220];
+    let pin_m1_len = hs_pin
+        .write_open_rescue_msg1_bound(&pinned_id_obj, &pin_imm, &mut pin_m1)
+        .unwrap();
+    pin_f[HEADER_LEN] = 1;
+    pin_f[HEADER_LEN + 1..HEADER_LEN + 1 + pin_m1_len].copy_from_slice(&pin_m1[..pin_m1_len]);
+    sh.now.set(42_500);
+    rf_rx(&mut victim, &sh, &pin_f[..HEADER_LEN + 1 + pin_m1_len]);
+    assert!(
+        victim
+            .open_sos()
+            .dm_window()
+            .is_protected_responder(pinned_id, 42_501),
+        "Gate 2: pinned contact MUST go through PostSosDmWindow pre-region"
+    );
+    // Victim drops pinned pending responder to test stranger SAR cleanly.
+    assert!(victim.drop_sos_responder_and_reopen(43_000));
+    let _ = take_tx(&sh);
+
+    // Gate 1, 3, 6: Brand-new stranger SAR (not in keystore) completes FULL two-way pre-region
+    // rescue conversation on 869.525 MHz: Msg1 -> SOS_DM_MSG2 -> DM_DATA(want_ack) -> SOS_ACK ->
+    // victim reply DM_DATA -> rescuer decrypts!
+    let sar_id_obj =
+        kestrel_core::crypto::NodeIdentity::from_seeds([0xB1; 32], [0xB2; 32]).unwrap();
+    let mut sar_node =
+        KestrelNode::<16, 8, 2>::new(sar_id_obj, NodeRole::Client, 1, 1_000).unwrap();
+    let sar_id = *sar_node.identity().node_id();
+    assert!(victim.node.keystore().get(&sar_id).is_none());
+
+    let mut hs_sar = NoiseHandshake::new_open_rescue_initiator(
+        sar_node.identity(),
+        v_open_id,
+        v_incident_id,
+        v_open_ed,
+        v_open_x,
+        [0xB3; 32],
+    )
+    .unwrap();
+    let sar_m1_hdr = FrameHeader {
+        src_id: sar_id,
+        seq: 10,
+        ..pin_hdr
+    };
+    let mut sar_m1_f = [0u8; LORA_MAX_FRAME_LEN];
+    sar_m1_hdr.encode(&mut sar_m1_f).unwrap();
+    let sar_imm = sar_m1_f[6..HEADER_LEN].to_vec();
+    let mut sar_m1_b = [0u8; 220];
+    let sar_m1_len = hs_sar
+        .write_open_rescue_msg1_bound(sar_node.identity(), &sar_imm, &mut sar_m1_b)
+        .unwrap();
+    sar_m1_f[HEADER_LEN] = 1;
+    sar_m1_f[HEADER_LEN + 1..HEADER_LEN + 1 + sar_m1_len].copy_from_slice(&sar_m1_b[..sar_m1_len]);
+    let used_before_m2 = victim.open_sos_unset_used_ms;
+    sh.now.set(44_000);
+    rf_rx(&mut victim, &sh, &sar_m1_f[..HEADER_LEN + 1 + sar_m1_len]);
+    sh.now.set(44_900);
+    victim.poll();
+    let m2_txs = take_tx(&sh);
+    let sar_m2 = m2_txs
+        .iter()
+        .find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN).is_ok_and(|h| {
+                h.frame_type == FrameType::DmHandshake
+                    && h.src_id == v_open_id
+                    && h.dst_tag == [sar_id[0], sar_id[1], sar_id[2], sar_id[3]]
+                    && f.get(HEADER_LEN) == Some(&2)
+            })
+        })
+        .expect("pre-region victim MUST emit SOS_DM_MSG2 on 869.525 MHz")
+        .clone();
+    assert_eq!(victim.lora_cfg.frequency_hz, 869_525_000);
+    assert!(
+        victim.open_sos_unset_used_ms > used_before_m2,
+        "Gate 4: SOS_DM_MSG2 MUST be charged to the rendezvous hourly duty ledger"
+    );
+
+    // SAR authenticates Msg2 and sends reliable DM_DATA (`want_ack = true`)!
+    let mut m2_pt = [0u8; 64];
+    let (_, sar_sess) = hs_sar
+        .try_read_msg2_bound(
+            &sar_m2[6..HEADER_LEN],
+            &sar_m2[HEADER_LEN + 1..],
+            &mut m2_pt,
+        )
+        .unwrap();
+    sar_node
+        .install_dm_session_at(v_open_id, sar_sess, 45_000)
+        .unwrap();
+    let mut sar_dm = [0u8; LORA_MAX_FRAME_LEN];
+    let sar_dm_len = sar_node
+        .send_dm_directed(
+            v_open_id,
+            b"SAR: are you injured?",
+            3,
+            true,
+            false,
+            None,
+            45_100,
+            false,
+            &mut sar_dm,
+        )
+        .unwrap();
+    sh.now.set(45_200);
+    rf_rx(&mut victim, &sh, &sar_dm[..sar_dm_len]);
+    assert!(!victim.open_sos().dm_window().is_open(45_201));
+    assert_eq!(
+        victim.open_sos().dm_window().established_responder(),
+        Some(sar_id)
+    );
+    // Drain victim's `SOS_ACK` (+80..140 ms) and verify SAR authenticates it!
+    sh.now.set(45_400);
+    victim.poll();
+    let ack_txs = take_tx(&sh);
+    let sos_ack = ack_txs
+        .iter()
+        .find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN).is_ok_and(|h| {
+                h.frame_type == FrameType::AckReceipt
+                    && h.src_id == v_open_id
+                    && h.epoch == v_open_epoch
+            })
+        })
+        .expect("Gate 6: pre-region victim MUST emit SOS_ACK under (open_src_id, open_epoch) on 869.525 MHz")
+        .clone();
+    let mut sar_pt = [0u8; LORA_MAX_FRAME_LEN];
+    let mut sar_ack_out = [0u8; LORA_MAX_FRAME_LEN];
+    let mut sar_rel_out = [0u8; LORA_MAX_FRAME_LEN];
+    let ack_rep = sar_node.on_rx_frame(
+        &sos_ack,
+        5.0,
+        45_500,
+        &mut sar_pt,
+        &mut sar_ack_out,
+        &mut sar_rel_out,
+    );
+    assert!(
+        matches!(ack_rep.event, RxEvent::AckVerified(_)),
+        "SAR must cryptographically verify victim's pre-region SOS_ACK, got {:?}",
+        ack_rep.event
+    );
+
+    // Victim replies two-way via companion `dm <sar_id> ...` -> emits `SOS_DM_DATA` on 869.525 MHz!
+    let mut sar_hex_b = [0u8; 16];
+    encode_hex_8(&sar_id, &mut sar_hex_b);
+    let sar_hex = core::str::from_utf8(&sar_hex_b).unwrap();
+    sh.now.set(46_000);
+    let dm_cmd = std::format!("dm {sar_hex} North ridge, twisted ankle");
+    let dm_rep = comp_cmd(&mut victim, &sh, &mut comp, &dm_cmd);
+    assert!(
+        dm_rep.contains("ok dm_queued"),
+        "Gate 6: victim reply DM to established rescue responder must succeed pre-region, got: {dm_rep}"
+    );
+    sh.now.set(46_100);
+    victim.poll();
+    let reply_txs = take_tx(&sh);
+    let v_dm = reply_txs
+        .iter()
+        .find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN).is_ok_and(|h| {
+                h.frame_type == FrameType::DmData
+                    && h.src_id == v_open_id
+                    && h.epoch == v_open_epoch
+            })
+        })
+        .expect("Gate 6: victim reply SOS_DM_DATA must transmit under (open_src_id, open_epoch) on 869.525 MHz")
+        .clone();
+    assert_eq!(victim.lora_cfg.frequency_hz, 869_525_000);
+    let dm_rep_sar = sar_node.on_rx_frame(
+        &v_dm,
+        5.0,
+        46_200,
+        &mut sar_pt,
+        &mut sar_ack_out,
+        &mut sar_rel_out,
+    );
+    match dm_rep_sar.event {
+        RxEvent::DmDelivered { plaintext_len, .. } => {
+            let txt = extract_text_from_cbor(&sar_pt[..plaintext_len]);
+            assert_eq!(txt, "North ridge, twisted ankle");
+        }
+        other => panic!("SAR must decrypt victim's pre-region SOS_DM_DATA, got {other:?}"),
+    }
+
+    // Gate 1 & 5: Non-responder DM MUST remain strictly refused pre-region at BOTH BenchApp and
+    // KestrelNode layers!
+    let mut pin_hex_b = [0u8; 16];
+    encode_hex_8(&pinned_id, &mut pin_hex_b);
+    let pin_hex = core::str::from_utf8(&pin_hex_b).unwrap();
+    let non_resp_rep = comp_cmd(
+        &mut victim,
+        &sh,
+        &mut comp,
+        &std::format!("dm {pin_hex} ordinary msg"),
+    );
+    assert!(
+        non_resp_rep.contains("err region_unset_rx_only"),
+        "Gate 1: non-responder DM MUST stay refused pre-region, got: {non_resp_rep}"
+    );
+    let mut dummy_out = [0u8; LORA_MAX_FRAME_LEN];
+    assert!(
+        victim
+            .node
+            .send_sos_rescue_dm(pinned_id, b"nope", 3, false, None, 46_300, &mut dummy_out)
+            .is_err(),
+        "Gate 5: KestrelNode::send_sos_rescue_dm must refuse non-protected peers at node layer"
+    );
+
+    // Gate 6: Established responder re-handshakes after reboot (epoch=2, +12 s) while window is
+    // CLOSED -> victim accepts without needing `sos_drop_responder` and emits SOS_DM_MSG2!
+    let mut hs_rehs = NoiseHandshake::new_open_rescue_initiator(
+        sar_node.identity(),
+        v_open_id,
+        v_incident_id,
+        v_open_ed,
+        v_open_x,
+        [0xB9; 32],
+    )
+    .unwrap();
+    let rehs_hdr = FrameHeader {
+        src_id: sar_id,
+        epoch: 2,
+        seq: 1,
+        ..pin_hdr
+    };
+    let mut rehs_f = [0u8; LORA_MAX_FRAME_LEN];
+    rehs_hdr.encode(&mut rehs_f).unwrap();
+    let rehs_imm = rehs_f[6..HEADER_LEN].to_vec();
+    let mut rehs_m1_b = [0u8; 220];
+    let rehs_m1_len = hs_rehs
+        .write_open_rescue_msg1_bound(sar_node.identity(), &rehs_imm, &mut rehs_m1_b)
+        .unwrap();
+    rehs_f[HEADER_LEN] = 1;
+    rehs_f[HEADER_LEN + 1..HEADER_LEN + 1 + rehs_m1_len].copy_from_slice(&rehs_m1_b[..rehs_m1_len]);
+    sh.now.set(58_000);
+    rf_rx(&mut victim, &sh, &rehs_f[..HEADER_LEN + 1 + rehs_m1_len]);
+    sh.now.set(58_900);
+    victim.poll();
+    let rehs_tx = take_tx(&sh);
+    assert!(
+        rehs_tx.iter().any(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN).is_ok_and(|h| {
+                h.frame_type == FrameType::DmHandshake
+                    && h.src_id == v_open_id
+                    && f.get(HEADER_LEN) == Some(&2)
+            })
+        }),
+        "Gate 6: established responder re-handshake after reboot MUST succeed while window is closed"
+    );
+
+    // Gate 4 & 7: Rendezvous duty ledger exhaustion (>= 80% of EU868 360_000 ms cap):
+    // rescue DM is refused by the 80% ceiling, while DISTRESS still transmits inside the 20%
+    // reserved floor AND preempts queued SosRescueDm slots!
+    let eu_res = DistressRfResolution::RegionRendezvous {
+        region: RegionId::Eu868SubG3,
+        source: AssumedRegionSource::SkuDefault,
+        preset: RegionProfile::for_region(RegionId::Eu868SubG3).sos_rendezvous(),
+    };
+    victim.open_sos_unset_used_ms = 295_000; // 81.9% of 360_000 ms (> 80% rescue cap, < 100% SOS cap)
+    assert!(victim.enqueue_open_sos_frame(
+        b"RESCUE-OVER-80PCT",
+        eu_res,
+        59_000,
+        "SOS_DM_DATA",
+        TxClass::SosRescueDm,
+    ));
+    sh.now.set(59_050);
+    victim.drain_tx_queue(59_050);
+    assert!(
+        take_tx(&sh).is_empty(),
+        "Gate 4/7: rescue DM MUST be refused once rendezvous hourly ledger exceeds 80%"
+    );
+    assert!(victim.enqueue_open_distress_frame(
+        b"DISTRESS-RESERVED-20PCT",
+        eu_res,
+        59_100,
+        "SOS_TX"
+    ));
+    sh.now.set(59_150);
+    victim.drain_tx_queue(59_150);
+    let distress_tx = take_tx(&sh);
+    assert_eq!(distress_tx.len(), 1);
+    assert_eq!(
+        distress_tx[0].as_slice(),
+        b"DISTRESS-RESERVED-20PCT",
+        "Gate 4/7: DISTRESS MUST still transmit inside the 20% reserved rendezvous duty floor"
+    );
 }

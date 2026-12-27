@@ -2477,10 +2477,20 @@ function init() {
       sendCommand("open_silence");
     };
   }
-  if ($("btnSosArm")) $("btnSosArm").onclick = () => sendCommand("sos_arm");
+  if ($("btnSosArm")) {
+    $("btnSosArm").onclick = () => {
+      if (!state.region || state.region === "UNSET") {
+        appendConsole(
+          "[KESTREL OPEN] Region is UNSET — select your region now if able; SOS activates automatically after 10 s if unanswered.",
+        );
+      }
+      sendCommand("sos_arm");
+    };
+  }
   if ($("btnSosArmTest")) $("btnSosArmTest").onclick = () => sendCommand("sos_arm test");
   if ($("btnSosAbort")) $("btnSosAbort").onclick = () => sendCommand("sos_abort");
   if ($("btnSosCancel")) $("btnSosCancel").onclick = () => sendCommand("sos_cancel");
+  if ($("btnSosDrop")) $("btnSosDrop").onclick = () => sendCommand("sos_drop_responder");
   if ($("openComposeForm")) {
     $("openComposeForm").addEventListener("submit", (ev) => {
       ev.preventDefault();

@@ -781,9 +781,10 @@ fn main() -> ! {
     // `_trng_source` remains alive for the entire `'static` lifetime of `main() -> !`.
     let _trng_source = TrngSource::new(peripherals.RNG, peripherals.ADC1);
     // Bench `[KESTREL HEAP_STATS]` peaks at `max_used = 35,724..35,872 B` across ESP32-S3 targets
-    // (and `t5s3-pro` e-paper framebuffers live in static `.bss`, not heap). A 64 KiB heap leaves
-    // ~44% free headroom (>= 25% RFC-0001 M2 bar) while reclaiming 8 KiB of internal DRAM.
-    esp_alloc::heap_allocator!(size: 64 * 1024);
+    // (and `t5s3-pro` e-paper framebuffers live in static `.bss`, not heap). A 56 KiB heap leaves
+    // ~37.4% free headroom (>= 25% RFC-0001 M2 bar) while reclaiming 8 KiB of internal DRAM so
+    // `t5s3-pro` (prod + bench-dev) stays comfortably above the 80 KiB stack-region floor with Open/SOS.
+    esp_alloc::heap_allocator!(size: 56 * 1024);
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);

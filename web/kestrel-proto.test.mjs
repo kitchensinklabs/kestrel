@@ -229,18 +229,26 @@ test("W5 parity: decodeKestrelHeader enforces all RFC-0002 §2.3 pre-crypto rule
   const r3b = mkValidGroup();
   r3b[6] = 0x17;
   assert.equal(decodeKestrelHeader(r3b), null);
-  // OPEN (0x6) requires is_broadcast=1, want_ack=0, ok_to_bridge=0
+  // OPEN (0x6) requires is_broadcast=1, want_ack=0, ok_to_bridge=0, and dst_tag="OPEN" (4f50454e)
   const rOpenOk = mkValidGroup();
   rOpenOk[6] = 0x16;
   rOpenOk[7] = 2 | 0x20; // hop_start=2, broadcast=1, want_ack=0, ok_to_bridge=0
+  rOpenOk.set([0x4f, 0x50, 0x45, 0x4e], 16);
   assert.equal(decodeKestrelHeader(rOpenOk)?.frameTypeName, "OPEN");
+  const rOpenBadTag = mkValidGroup();
+  rOpenBadTag[6] = 0x16;
+  rOpenBadTag[7] = 2 | 0x20;
+  rOpenBadTag.set([0xde, 0xad, 0xbe, 0xef], 16);
+  assert.equal(decodeKestrelHeader(rOpenBadTag), null);
   const rOpenBadBridge = mkValidGroup();
   rOpenBadBridge[6] = 0x16;
   rOpenBadBridge[7] = 2 | 0x20 | 0x10;
+  rOpenBadBridge.set([0x4f, 0x50, 0x45, 0x4e], 16);
   assert.equal(decodeKestrelHeader(rOpenBadBridge), null);
   const rOpenBadAck = mkValidGroup();
   rOpenBadAck[6] = 0x16;
   rOpenBadAck[7] = 2 | 0x20 | 0x08;
+  rOpenBadAck.set([0x4f, 0x50, 0x45, 0x4e], 16);
   assert.equal(decodeKestrelHeader(rOpenBadAck), null);
 
   // Rule 4: hop_limit > hop_start

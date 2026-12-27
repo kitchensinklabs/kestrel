@@ -31,6 +31,8 @@ from kestrel_ref import (  # noqa: E402
     NodeIdentity,
     NodeRole,
     NoiseHandshake,
+    OpenIdentity,
+    OpenRescueHandshake,
     OpaqueRateLimiter,
     OutboundEchoRing,
     RelaySeenRing,
@@ -825,6 +827,117 @@ def verify_11(data: dict) -> int:
     return passed
 
 
+def verify_12(data: dict) -> int:
+    passed = 0
+    victim_open = OpenIdentity.derive_from_seeds(
+        bytes.fromhex(data["victim_ed_seed_hex"]),
+        bytes.fromhex(data["victim_x_seed_hex"]),
+        generation=data["victim_open_gen"],
+    )
+    check(victim_open.open_src_id.hex() == data["expected_victim_open_src_id_hex"], "vec12 open_src_id")
+    check(victim_open.open_pub.hex() == data["expected_victim_open_pub_hex"], "vec12 open_pub")
+    check(victim_open.open_x25519.hex() == data["expected_victim_open_x25519_hex"], "vec12 open_x25519")
+
+    sar = NodeIdentity.from_seeds(
+        bytes.fromhex(data["sar_ed_seed_hex"]),
+        bytes.fromhex(data["sar_x_seed_hex"]),
+    )
+    check(sar.node_id.hex() == data["expected_sar_node_id_hex"], "vec12 sar node_id")
+    incident_id = bytes.fromhex(data["incident_id_hex"])
+    e_sar = bytes.fromhex(data["e_sar_hex"])
+    e_victim = bytes.fromhex(data["e_victim_hex"])
+
+    exp_m1 = bytes.fromhex(data["expected_msg1_frame_hex"])
+    exp_m2 = bytes.fromhex(data["expected_msg2_frame_hex"])
+    check(len(exp_m1) == 219 and data["expected_msg1_frame_len"] == 219, "vec12 msg1 len")
+    check(len(exp_m2) == 75 and data["expected_msg2_frame_len"] == 75, "vec12 msg2 len")
+    m1_hdr = FrameHeader(
+        hop_limit=3,
+        transit_flags=0,
+        next_hop=0,
+        relay_id=0,
+        frame_type=FrameType.DM_HANDSHAKE,
+        hop_start=3,
+        want_ack=False,
+        ok_to_bridge=False,
+        is_broadcast=False,
+        qos_class=1,
+        src_id=sar.node_id,
+        dst_tag=victim_open.open_src_id[:4],
+        epoch=1,
+        seq=1,
+    ).encode()
+    m1_imm = immutable_header_slice(m1_hdr)
+    m2_hdr = FrameHeader(
+        hop_limit=3,
+        transit_flags=0,
+        next_hop=0,
+        relay_id=0,
+        frame_type=FrameType.DM_HANDSHAKE,
+        hop_start=3,
+        want_ack=False,
+        ok_to_bridge=False,
+        is_broadcast=False,
+        qos_class=1,
+        src_id=victim_open.open_src_id,
+        dst_tag=sar.node_id[:4],
+        epoch=1,
+        seq=1,
+    ).encode()
+    m2_imm = immutable_header_slice(m2_hdr)
+
+    hs_i = OpenRescueHandshake.new_initiator(
+        sar, victim_open.open_src_id, incident_id, victim_open.open_pub, victim_open.open_x25519, e_sar
+    )
+    hs_r = OpenRescueHandshake.new_responder(victim_open, incident_id, sar.node_id, e_victim)
+    m1_body = hs_i.write_open_rescue_msg1_bound(sar, m1_imm)
+    check(m1_hdr + b"\x01" + m1_body == exp_m1, "vec12 msg1 bytes")
+    obs_ed, obs_x = hs_r.read_open_rescue_msg1_bound(m1_imm, m1_body)
+    check(obs_ed == sar.ed_pub and obs_x == sar.x_pub, "vec12 self-cert keys")
+
+    m2_body, sess_r = hs_r.write_msg2_bound(m2_imm, b"")
+    check(m2_hdr + b"\x02" + m2_body == exp_m2, "vec12 msg2 bytes")
+    pt2, sess_i = hs_i.read_msg2_bound(m2_imm, m2_body)
+    check(pt2 == b"", "vec12 msg2 empty pt")
+    check(sess_i.handshake_hash.hex() == data["expected_handshake_hash_hex"] == sess_r.handshake_hash.hex(), "vec12 h")
+    check(sess_i.sas_code == data["expected_sas_code"] == sess_r.sas_code, "vec12 sas")
+    check(sess_i.ck_send.hex() == data["expected_ck_i2r_hex"] == sess_r.ck_recv.hex(), "vec12 ck_i2r")
+    check(sess_i.ck_recv.hex() == data["expected_ck_r2i_hex"] == sess_r.ck_send.hex(), "vec12 ck_r2i")
+
+    dm_cbor = cbor_encode({0: APP_PORT_TEXT, 1: "SAR inbound"})
+    dm_frame = sess_i.encrypt_dm(epoch=1, seq=2, payload_cbor=dm_cbor, want_ack=True)
+    check(dm_frame.hex() == data["expected_dm_frame_hex"], "vec12 dm_frame")
+    _, dm_pt = sess_r.decrypt_dm(dm_frame)
+    check(dm_pt == dm_cbor and cbor_decode(dm_pt)[1] == "SAR inbound", "vec12 dm decrypt")
+    passed += 1
+
+    # Negative binding checks: corrupted sig, mismatched ed/x, wrong victim_open_src_id, wrong incident_id.
+    other = NodeIdentity.from_seeds(blake2s_256(b"vec12-other-ed"), blake2s_256(b"vec12-other-x"))
+    bad_cases = [
+        ("bad_sig", sar.ed_pub, sar.x_pub, victim_open.open_src_id, incident_id, True, "InvalidSignature"),
+        ("mismatched_x", sar.ed_pub, other.x_pub, victim_open.open_src_id, incident_id, False, "InvalidSignature"),
+        ("wrong_open_id", sar.ed_pub, sar.x_pub, b"\xde" * 8, incident_id, False, "InvalidSignature"),
+        ("wrong_incident", sar.ed_pub, sar.x_pub, victim_open.open_src_id, bytes([incident_id[0] ^ 0xFF]) + incident_id[1:], False, "InvalidSignature"),
+        ("wrong_ed_pub", other.ed_pub, sar.x_pub, victim_open.open_src_id, incident_id, False, "NodeIdMismatch"),
+    ]
+    for label, ed_p, x_p, open_id, inc_id, flip, exp_code in bad_cases:
+        hi = OpenRescueHandshake.new_initiator(
+            sar, victim_open.open_src_id, incident_id, victim_open.open_pub, victim_open.open_x25519, e_sar
+        )
+        hr = OpenRescueHandshake.new_responder(victim_open, incident_id, sar.node_id, e_victim)
+        sig = bytearray(sar.sign(b"kestrel-v1-sos-bind" + x_p + open_id + inc_id))
+        if flip:
+            sig[0] ^= 0x01
+        bad_m1 = hi.write_msg1_bound_raw(m1_imm, ed_p + bytes(sig))
+        try:
+            hr.read_open_rescue_msg1_bound(m1_imm, bad_m1)
+            raise AssertionError(f"vec12 {label} must fail")
+        except CryptoError as err:
+            check(err.code == exp_code, f"vec12 {label} expected {exp_code}, got {err.code}")
+    passed += 1
+    return passed
+
+
 HANDLERS = {
     "01_wire_headers": verify_01,
     "02_deterministic_cbor": verify_02,
@@ -837,6 +950,7 @@ HANDLERS = {
     "09_ble_piconet_and_gateway": verify_09,
     "10_companion_noise_xx_v2": verify_10,
     "11_recovery_and_ksrb": verify_11,
+    "12_open_rescue_handshake": verify_12,
 }
 
 

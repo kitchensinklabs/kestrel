@@ -15,10 +15,15 @@ from cryptography.hazmat.primitives.serialization import (
 
 from .crypto import (
     CryptoError,
+    DmSession,
+    NodeIdentity,
+    _SymmetricState,
     blake2s_256,
+    derive_node_id,
     hkdf_expand,
     hkdf_extract,
     is_low_order_x25519,
+    x25519_dh,
 )
 from .wire import (
     HEADER_LEN,
@@ -39,6 +44,8 @@ DOMAIN_OPEN_DH = b"kestrel-v1-open-dh"
 DOMAIN_OPEN_NODEID = b"kestrel-v1-open-nodeid"
 DOMAIN_OPEN_POW = b"kestrel-v1-open-pow"
 DOMAIN_OPEN_SIG = b"kestrel-v1-open-sig"
+DOMAIN_SOS_HS_PROLOGUE = b"kestrel-v1-sos-h"
+DOMAIN_SOS_BIND = b"kestrel-v1-sos-bind"
 
 OPEN_PREFIX_LEN = 19
 OPEN_POSITION_LEN = 16
@@ -515,8 +522,8 @@ def verify_open_frame(
     incident_id = body[3:11]
     secs_since_activation = struct.unpack("<I", body[11:15])[0]
     batt_pct = body[15]
-    if batt_pct > 100 and batt_pct != 0xFF:
-        raise CryptoError("InvalidMetadata")
+    # A2 ruling: batt_pct in 101..=254 is accepted on receive (signature authenticates the frame);
+    # record raw value and clamp to 100 for display.
     triage = body[16:18]
     ext_len = body[18]
 
@@ -629,3 +636,198 @@ def verify_open_frame(
         sig=sig,
         pow_bits=pow_bits,
     )
+
+
+class OpenRescueHandshake:
+    """RFC-0003 §6.4 (`R-01`) post-SOS `open_x25519` Noise_IK rescue handshake.
+
+    Matches `kestrel_core::noise::NoiseHandshake::new_open_rescue_{initiator,responder}` byte-for-byte.
+    """
+
+    def __init__(
+        self,
+        *,
+        local_node_id: bytes,
+        remote_node_id: bytes,
+        incident_id: bytes,
+        local_x_priv: bytes,
+        local_x_pub: bytes,
+        remote_x_pub: bytes,
+        victim_open_ed_pub: bytes,
+        victim_open_x_pub: bytes,
+        initiator: bool,
+        ephemeral_priv: bytes,
+    ) -> None:
+        if len(incident_id) != 8:
+            raise CryptoError("InvalidMetadata")
+        if is_low_order_x25519(victim_open_x_pub):
+            raise CryptoError("WeakX25519Key")
+        self.local_node_id = local_node_id
+        self.remote_node_id = remote_node_id
+        self.incident_id = incident_id
+        self.local_x_priv = local_x_priv
+        self.local_x_pub = local_x_pub
+        self.remote_x_pub = remote_x_pub
+        self.initiator = initiator
+        self.e_priv = ephemeral_priv
+        self.e_pub = (
+            x25519.X25519PrivateKey.from_private_bytes(ephemeral_priv)
+            .public_key()
+            .public_bytes(Encoding.Raw, PublicFormat.Raw)
+        )
+        self.re_pub: bytes | None = None
+        self.ss = _SymmetricState(b"Noise_IK_25519_ChaChaPoly_BLAKE2s")
+        init_id = local_node_id if initiator else remote_node_id
+        resp_id = remote_node_id if initiator else local_node_id
+        prologue = DOMAIN_SOS_HS_PROLOGUE + init_id + resp_id + incident_id + victim_open_ed_pub
+        assert len(prologue) == 72
+        self.ss.mix_hash(prologue)
+        self.ss.mix_hash(victim_open_x_pub)
+
+    @classmethod
+    def new_initiator(
+        cls,
+        local: NodeIdentity,
+        victim_open_src_id: bytes,
+        incident_id: bytes,
+        victim_open_ed_pub: bytes,
+        victim_open_x_pub: bytes,
+        ephemeral_priv: bytes,
+    ) -> OpenRescueHandshake:
+        return cls(
+            local_node_id=local.node_id,
+            remote_node_id=victim_open_src_id,
+            incident_id=incident_id,
+            local_x_priv=local.x_priv,
+            local_x_pub=local.x_pub,
+            remote_x_pub=victim_open_x_pub,
+            victim_open_ed_pub=victim_open_ed_pub,
+            victim_open_x_pub=victim_open_x_pub,
+            initiator=True,
+            ephemeral_priv=ephemeral_priv,
+        )
+
+    @classmethod
+    def new_responder(
+        cls,
+        victim_open: OpenIdentity,
+        incident_id: bytes,
+        remote_node_id: bytes,
+        ephemeral_priv: bytes,
+    ) -> OpenRescueHandshake:
+        return cls(
+            local_node_id=victim_open.open_src_id,
+            remote_node_id=remote_node_id,
+            incident_id=incident_id,
+            local_x_priv=victim_open.open_x_priv,
+            local_x_pub=victim_open.open_x25519,
+            remote_x_pub=b"\x00" * 32,
+            victim_open_ed_pub=victim_open.open_pub,
+            victim_open_x_pub=victim_open.open_x25519,
+            initiator=False,
+            ephemeral_priv=ephemeral_priv,
+        )
+
+    def write_msg1_bound_raw(self, imm_hdr_20: bytes, payload: bytes) -> bytes:
+        if not self.initiator or len(imm_hdr_20) != 20:
+            raise CryptoError("InvalidState")
+        self.ss.mix_hash(imm_hdr_20)
+        out = bytearray()
+        out.extend(self.e_pub)
+        self.ss.mix_hash(self.e_pub)
+        self.ss.mix_key(x25519_dh(self.e_priv, self.remote_x_pub))
+        out.extend(self.ss.encrypt_and_hash(self.local_x_pub))
+        self.ss.mix_key(x25519_dh(self.local_x_priv, self.remote_x_pub))
+        out.extend(self.ss.encrypt_and_hash(payload))
+        return bytes(out)
+
+    def write_open_rescue_msg1_bound(self, local: NodeIdentity, imm_hdr_20: bytes) -> bytes:
+        bind_msg = DOMAIN_SOS_BIND + local.x_pub + self.remote_node_id + self.incident_id
+        assert len(bind_msg) == 67
+        sig = local.sign(bind_msg)
+        return self.write_msg1_bound_raw(imm_hdr_20, local.ed_pub + sig)
+
+    def read_open_rescue_msg1_bound(self, imm_hdr_20: bytes, msg: bytes) -> tuple[bytes, bytes]:
+        if self.initiator or len(imm_hdr_20) != 20 or len(msg) < 32 + 48 + 96 + 16:
+            raise CryptoError("InvalidHandshakeMessage")
+        re = msg[:32]
+        if is_low_order_x25519(re):
+            raise CryptoError("WeakX25519Key")
+        cand = _SymmetricState(b"Noise_IK_25519_ChaChaPoly_BLAKE2s")
+        cand.h = self.ss.h
+        cand.ck = self.ss.ck
+        cand.cs.k = self.ss.cs.k
+        cand.cs.n = self.ss.cs.n
+
+        cand.mix_hash(imm_hdr_20)
+        cand.mix_hash(re)
+        cand.mix_key(x25519_dh(self.local_x_priv, re))
+        rs_dec = cand.decrypt_and_hash(msg[32:80])
+        if len(rs_dec) != 32 or is_low_order_x25519(rs_dec):
+            raise CryptoError("WeakX25519Key")
+        cand.mix_key(x25519_dh(self.local_x_priv, rs_dec))
+        payload = cand.decrypt_and_hash(msg[80:])
+        if len(payload) != 96:
+            raise CryptoError("TruncatedFrame")
+        remote_ed_pub = payload[:32]
+        sig_bytes = payload[32:96]
+        if derive_node_id(remote_ed_pub) != self.remote_node_id:
+            raise CryptoError("NodeIdMismatch")
+        bind_msg = DOMAIN_SOS_BIND + rs_dec + self.local_node_id + self.incident_id
+        verify_ed25519_strict(remote_ed_pub, bind_msg, sig_bytes)
+        self.remote_x_pub = rs_dec
+        self.re_pub = re
+        self.ss = cand
+        return remote_ed_pub, rs_dec
+
+    def write_msg2_bound(self, imm_hdr_20: bytes, payload: bytes = b"") -> tuple[bytes, DmSession]:
+        if self.initiator or self.re_pub is None or len(imm_hdr_20) != 20:
+            raise CryptoError("InvalidState")
+        self.ss.mix_hash(imm_hdr_20)
+        out = bytearray()
+        out.extend(self.e_pub)
+        self.ss.mix_hash(self.e_pub)
+        self.ss.mix_key(x25519_dh(self.e_priv, self.re_pub))
+        self.ss.mix_key(x25519_dh(self.e_priv, self.remote_x_pub))
+        out.extend(self.ss.encrypt_and_hash(payload))
+        return bytes(out), self._split()
+
+    def read_msg2_bound(self, imm_hdr_20: bytes, msg: bytes) -> tuple[bytes, DmSession]:
+        if not self.initiator or len(imm_hdr_20) != 20 or len(msg) < 32 + 16:
+            raise CryptoError("InvalidHandshakeMessage")
+        re = msg[:32]
+        if is_low_order_x25519(re):
+            raise CryptoError("WeakX25519Key")
+        self.ss.mix_hash(imm_hdr_20)
+        self.re_pub = re
+        self.ss.mix_hash(re)
+        self.ss.mix_key(x25519_dh(self.e_priv, re))
+        self.ss.mix_key(x25519_dh(self.local_x_priv, re))
+        pt = self.ss.decrypt_and_hash(msg[32:])
+        return pt, self._split()
+
+    def _split(self) -> DmSession:
+        ck_hs = self.ss.ck
+        h = self.ss.h
+        root_key = hkdf_expand(ck_hs, b"kestrel-v1-rk" + h, 32)
+        ck_i2r = hkdf_expand(ck_hs, b"kestrel-v1-i2r" + h, 32)
+        ck_r2i = hkdf_expand(ck_hs, b"kestrel-v1-r2i" + h, 32)
+        ack_i2r = hkdf_expand(ck_hs, b"kestrel-v1-ack-i2r" + h, 32)
+        ack_r2i = hkdf_expand(ck_hs, b"kestrel-v1-ack-r2i" + h, 32)
+        sas_bytes = hkdf_expand(ck_hs, b"kestrel-v1-sas" + h, 4)
+        sas_code = struct.unpack("<I", sas_bytes)[0] % 1_000_000
+        return DmSession(
+            local_node_id=self.local_node_id,
+            remote_node_id=self.remote_node_id,
+            is_initiator=self.initiator,
+            root_key=root_key,
+            ck_send=ck_i2r if self.initiator else ck_r2i,
+            ck_recv=ck_r2i if self.initiator else ck_i2r,
+            ack_key_send=ack_i2r if self.initiator else ack_r2i,
+            ack_key_recv=ack_r2i if self.initiator else ack_i2r,
+            sas_code=sas_code,
+            handshake_hash=h,
+            dh_priv=self.e_priv,
+            dh_pub=self.e_pub,
+            peer_dh_pub=self.re_pub or self.remote_x_pub,
+        )

@@ -675,9 +675,9 @@ impl OpenIdentity {
         &self.open_x25519
     }
 
-    /// 32-byte X25519 private scalar (crate-internal only; used for post-SOS `Noise_IK` window).
+    /// 32-byte X25519 private scalar (crate-internal only; used for RFC-0003 §6.4 `open_x25519`
+    /// post-SOS `Noise_IK` rescue handshake).
     #[must_use]
-    #[allow(dead_code)]
     pub(crate) const fn open_x_priv(&self) -> &[u8; 32] {
         &self.open_x_priv
     }
@@ -1086,9 +1086,9 @@ pub fn parse_open_pre_verify(
         .ok_or(CryptoError::TruncatedFrame)?;
     let secs_since_activation = u32::from_le_bytes(secs_bytes);
     let batt_pct = *body.get(15).ok_or(CryptoError::TruncatedFrame)?;
-    if batt_pct > 100 && batt_pct != 0xFF {
-        return Err(CryptoError::InvalidMetadata);
-    }
+    // A2 ruling: `batt_pct` in `101..=254` is accepted on receive (authenticity comes from the
+    // Ed25519 signature, not a range check on an advisory field); record the raw value and clamp
+    // to `100` for display.
     let triage = [
         *body.get(16).ok_or(CryptoError::TruncatedFrame)?,
         *body.get(17).ok_or(CryptoError::TruncatedFrame)?,

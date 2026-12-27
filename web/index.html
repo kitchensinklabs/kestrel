@@ -201,12 +201,13 @@
 
             <div class="card open-sos-card">
               <div class="card-title">Local SOS Controls (10 s Cancelable Countdown)</div>
-              <div class="section-sub" style="margin-bottom:10px;">Arming starts a 10-second cancelable countdown before any RF frame is transmitted. Abort cancels with zero RF emitted.</div>
+              <div class="section-sub" style="margin-bottom:10px;">Arming starts a 10-second cancelable countdown before any RF frame is transmitted. Abort cancels with zero RF emitted. (USB serial buttons work on bench-dev builds; production boards require bonded <code>kestrel-cli</code> <code>@KS</code> commands.)</div>
               <div style="display:flex;flex-wrap:wrap;gap:8px;">
                 <button class="btn danger" id="btnSosArm">Arm SOS (10 s)</button>
                 <button class="btn amber" id="btnSosArmTest">Arm Drill (DISTRESS_TEST)</button>
                 <button class="btn" id="btnSosAbort">Abort Countdown</button>
                 <button class="btn" id="btnSosCancel">Cancel Active SOS</button>
+                <button class="btn" id="btnSosDrop">Drop Responder &amp; Reopen</button>
               </div>
             </div>
           </div>

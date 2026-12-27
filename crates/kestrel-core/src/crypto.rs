@@ -1088,6 +1088,69 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
         Ok(())
     }
 
+    /// Observe an authenticated RFC-0003 §6.4 (`R-01`) post-SOS rescue responder's self-certified
+    /// `(node_id, ed_pub, x_pub)` into the `Observed` partition without auto-pinning (`pinned: false`),
+    /// shielding protected entries from LRU eviction. If `node_id` is already known, verifies exact
+    /// key equality without mutating pin status.
+    pub fn observe_open_rescue_peer_with_protected<F>(
+        &mut self,
+        node_id: [u8; 8],
+        ed_pub: [u8; 32],
+        x_pub: [u8; 32],
+        is_protected: F,
+    ) -> Result<(), KeyStoreError>
+    where
+        F: Fn(&[u8; 8]) -> bool,
+    {
+        if derive_node_id(&ed_pub) != Ok(node_id) {
+            return Err(KeyStoreError::NodeIdMismatch);
+        }
+        if is_low_order_x25519(&x_pub) {
+            return Err(KeyStoreError::WeakX25519Key);
+        }
+        if let Some(existing) = self.get(&node_id) {
+            if existing.ed_pub != ed_pub || existing.x_pub != x_pub {
+                return Err(KeyStoreError::KeyConflict);
+            }
+            return Ok(());
+        }
+        self.check_duplicate_keys_for_observe(node_id, &ed_pub, &x_pub)?;
+        if MAX_OBSERVED == 0 {
+            return Ok(());
+        }
+        if self.observed_len >= MAX_OBSERVED {
+            let mut evict_idx = None;
+            for i in 0..self.observed_len {
+                if let Some(Some(rec)) = self.observed.get(i) {
+                    if !is_protected(&rec.node_id) {
+                        evict_idx = Some(i);
+                        break;
+                    }
+                }
+            }
+            let Some(ei) = evict_idx else {
+                return Err(KeyStoreError::ObservedStoreFull);
+            };
+            if let Some(slice) = self.observed.get_mut(..self.observed_len) {
+                slice.copy_within(ei + 1.., ei);
+            }
+            self.observed_len = self.observed_len.saturating_sub(1);
+        }
+        if let Some(slot) = self.observed.get_mut(self.observed_len) {
+            *slot = Some(PeerRecord {
+                node_id,
+                ed_pub,
+                x_pub,
+                pinned: false,
+                last_beacon_epoch: 0,
+                last_beacon_seq: 0,
+                ble_beacon_relay_marked_s: 0,
+            });
+            self.observed_len += 1;
+        }
+        Ok(())
+    }
+
     /// Mark that `node_id`'s latest beacon `(epoch, seq)` arrived over BLE first and still
     /// owes a single LoRa relay evaluation within [`BLE_FIRST_RELAY_MARK_TTL_SECS`] (60 s).
     pub fn mark_ble_beacon_relay_pending(

@@ -881,6 +881,23 @@ impl PostSosDmWindow {
         false
     }
 
+    /// Release a pending handshake slot immediately WITHOUT applying a `300 s` cooldown.
+    ///
+    /// **Caller contract (`F-03`):** Call ONLY when an already-admitted responder Msg1 aborts on a
+    /// local victim-side resource error (e.g. `TableFull`, `KC-47` simultaneous tie-break, or
+    /// local encode error) so an honest SAR responder is never leaked for 120 s or falsely put on
+    /// a 300 s cooldown for the victim's own local resource state.
+    pub fn release_pending_no_cooldown(&mut self, responder_id: [u8; 8]) {
+        if self.dm_established {
+            return;
+        }
+        for slot in &mut self.pending {
+            if slot.used && slot.responder_id == responder_id {
+                *slot = PendingResponderSlot::empty();
+            }
+        }
+    }
+
     /// Release an uncompleted pending handshake slot immediately on local handshake failure/timeout
     /// and apply the `POST_SOS_RESPONDER_COOLDOWN_MS` (`300 s`) per-peer cooldown so a fast-failing
     /// squatter cannot bypass cooldown and immediately re-admit with a fresh `120 s` TTL.
@@ -960,10 +977,10 @@ impl PostSosDmWindow {
 
     /// Close the post-SOS DM escalation window on deliberate local incident cancel (`cancel_incident`).
     /// Clears pending slots and prevents further unpinned Msg1 admissions while preserving any
-    /// already-installed DM session in `KestrelNode`.
+    /// already-installed DM session in `KestrelNode` (does not clear `dm_established`, matching
+    /// the ruling that only `drop_responder_and_reopen` and `reset_for_new_incident` clear it).
     pub fn close_on_cancel(&mut self) {
         self.open = false;
-        self.dm_established = false;
         self.pending = [PendingResponderSlot::empty(); POST_SOS_PENDING_SLOTS];
         self.established_responder = None;
         self.protected_until_ms = 0;
@@ -1451,6 +1468,13 @@ impl OpenSosEngine {
             delta_s as u32
         };
         self.persisted.secs_since_activation.saturating_add(capped)
+    }
+
+    /// Allocate the next monotonic Open-channel sequence number (`open_seq`), strictly isolated
+    /// from `KestrelNode`'s private `next_seq` so `open_pub` frames can never be correlated with
+    /// private `node_id` traffic (`F-22`, `SG-9`).
+    pub fn alloc_open_seq(&mut self) -> Result<u32, CryptoError> {
+        self.alloc_seq()
     }
 
     /// Post-SOS `Noise_IK` DM window handle.

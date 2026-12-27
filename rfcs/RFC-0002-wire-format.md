@@ -79,7 +79,7 @@ This exact 20-byte slice (`&frame[6..26]`) is authenticated verbatim as part of 
 | Code | Name | Broadcast Flag | Body Format | LoRa Payload Capacity |
 |---:|---|---|---|---|
 | `0x0` | `GROUP_DATA` | `1` (required) | `ciphertext \|\| tag(16)` | 1..213 B plaintext |
-| `0x1` | `DM_HANDSHAKE` | `0` (required) | Noise handshake message (`Noise_IK` / `Noise_XX`) | Up to 229 B Noise frame |
+| `0x1` | `DM_HANDSHAKE` | `0` (required) | `stage(1)` (`1`=Msg1, `2`=Msg2) \|\| Noise_IK body. Standard node-identity: `123 B` Msg1 (`96 B` body) / `75 B` Msg2 (`48 B` body). Post-SOS `open_x25519` rescue (`RFC-0003 §6.4`): `dst_tag = victim_open_src_id[0..4]`, `219 B` Msg1 (`192 B` body: `e(32) \|\| enc(s)(48) \|\| enc(ed_pub \|\| bind_sig)(112)`) / `75 B` Msg2 (`src_id = victim_open_src_id`, `48 B` body) | Up to 229 B Noise frame (`123 B` std / `219 B` rescue Msg1) |
 | `0x2` | `DM_DATA` | `0` (required) | `ratchet_hdr(4 or 36) \|\| ciphertext \|\| tag(16)` | 1..209 B (sym) / 1..177 B (DH) |
 | `0x3` | `BEACON_IDENTITY` | `1` (required) | `ed25519_pub(32) \|\| x25519_pub(32) \|\| meta_cbor(0..101) \|\| ed25519_sig(64)` | 0..101 B metadata |
 | `0x4` | `ACK_RECEIPT` | `0` (required) | `ciphertext(ack_body) \|\| tag(16)` | Fixed 10–24 B plaintext |
@@ -112,7 +112,7 @@ Receivers MUST reject frames before allocating crypto or dedup state if any of t
 | | `flags` | `1` | Bit 0 (`0x01`): `HAS_POSITION`. Bit 1 (`0x02`): `HAS_GPS_TIME`. Bit 2 (`0x04`): `BATTERY_CRITICAL`. Bit 3 (`0x08`): `HAS_CHALLENGE_ECHO`. Bit 4 (`0x10`): `HAS_DH_KEY`. Bits `5..7` (`0xE0`): reserved, MUST be `0` in `open_ver == 0x01` (-> DROP). |
 | | `incident_id` | `8` | Random 64-bit identifier per `DISTRESS` activation (non-zero for DISTRESS family and `INTERROGATE`; MUST be `0` for `TEXT` and `URGENT`). |
 | | `secs_since_activation` | `4` | `u32` LE elapsed seconds since incident activation (persisted across reboots for active `DISTRESS`; `0` for `TEXT`/`URGENT`). |
-| | `batt_pct` | `1` | `0..=100` percent, or `0xFF` = unknown. |
+| | `batt_pct` | `1` | `0..=100` percent, or `0xFF` = unknown. **Receiver rule (A2):** `101..=254` MUST be accepted (authenticity comes from the signature, not a range check on an advisory field); record the raw value and clamp to `100` for display. |
 | | `triage` | `2` | `[u8; 2]` compact coded triage fields (people count, injury, mobility; `[0, 0]` when unused). |
 | | `ext_len` | `1` | Length `L` (`0..=255`) of opaque append-only extension block immediately following `ext_len`. **v1 parsers MUST skip `ext[..L]` cleanly**; the extension bytes ARE covered by the Ed25519 signature. |
 | Extension (`L B`) | `ext` | `L` | Opaque versioned extension bytes (future fields append here). |

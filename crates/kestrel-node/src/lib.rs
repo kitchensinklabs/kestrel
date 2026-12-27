@@ -398,6 +398,7 @@ enum DmTrafficKind {
     User,
     ControlSkd,
     RecoverySkdReply,
+    SosRescue,
 }
 
 struct SessionSlot {
@@ -416,6 +417,10 @@ struct SessionSlot {
     /// owner-authorized this peer in a shared group (`KC-44`, `KC-97`).
     local_engaged: bool,
     exchanged_dm: bool,
+    /// `true` iff this session was established on the RFC-0003 §6.4 (`R-01`) `open_x25519`
+    /// post-SOS rescue identity rather than the private node identity. Strictly isolated from
+    /// node-identity sessions on both RX dispatch and TX encryption.
+    is_open_rescue: bool,
     /// Peer's authenticated wire epoch from its most recent handshake (`KC-06`).
     peer_hs_epoch: u16,
     /// Most recent authenticated hop count observed from this peer (`0` = direct link, `KC-03`, `KC-51`).
@@ -519,6 +524,19 @@ pub struct KestrelNode<
     defer_tx_accounting: bool,
     lora_tx_enabled: bool,
     last_promoted_peer: Option<[u8; 8]>,
+    /// Optional caller-supplied protected peer IDs (e.g., active post-SOS rescue responders)
+    /// shielded from `KeyStore` `Observed` LRU eviction, `NeighborTable` eviction, and DM session
+    /// eviction/idle reaping (`F-05`, zero coupling to `open_sos`).
+    sos_protected_peers: [Option<[u8; 8]>; 2],
+    /// Optional unlinkable `open_src_id` for RFC-0003 §6.4 (`R-01`) `open_x25519` rescue DM
+    /// dispatch (`dst_tag == open_src_id[0..4]` routes strictly to `is_open_rescue == true` slots).
+    open_src_id: Option<[u8; 8]>,
+    /// Unlinkable `open_epoch` paired with `open_src_id` so rescue unicast headers (`Msg2`,
+    /// `DM_DATA`, `ACK_RECEIPT`) NEVER leak private `self.epoch` or `self.next_seq`.
+    open_epoch: u16,
+    /// Strictly monotonic unicast sequence counter for `open_src_id` rescue frames under
+    /// `open_epoch` (completely independent of private `self.next_seq`).
+    open_rescue_seq: u32,
     security_counters: SecurityCounters,
     #[cfg(test)]
     ack_route_effect_calls: u32,
@@ -666,6 +684,10 @@ impl<
             defer_tx_accounting: false,
             lora_tx_enabled: true,
             last_promoted_peer: None,
+            sos_protected_peers: [None; 2],
+            open_src_id: None,
+            open_epoch: 1,
+            open_rescue_seq: 0,
             security_counters: SecurityCounters::default(),
             #[cfg(test)]
             ack_route_effect_calls: 0,
@@ -847,7 +869,9 @@ impl<
             if let Some(st) = slot.as_mut() {
                 st.active.expire_skipped_keys(now_ms, SKIPPED_KEY_TTL_MS);
                 let pinned = self.keystore.get(&st.peer_id).is_some_and(|r| r.pinned);
+                let sos_protected = self.sos_protected_peers.contains(&Some(st.peer_id));
                 if !pinned
+                    && !sos_protected
                     && st.last_activity_ms > 0
                     && now_ms.saturating_sub(st.last_activity_ms) >= IDLE_UNPINNED_SESSION_TTL_MS
                 {
@@ -1266,8 +1290,12 @@ impl<
         keystore: &KeyStore<MAX_PEERS, MAX_OBSERVED>,
         sessions: &[Option<SessionSlot>; MAX_SESSIONS],
         groups: &[Option<GroupChannel<MAX_PEERS>>; MAX_GROUPS],
+        sos_protected: &[Option<[u8; 8]>; 2],
         peer_id: [u8; 8],
     ) -> bool {
+        if sos_protected.contains(&Some(peer_id)) {
+            return true;
+        }
         let pinned = keystore.get(&peer_id).is_some_and(|r| r.pinned);
         let has_dm = sessions.iter().flatten().any(|st| st.peer_id == peer_id);
         // KA-22 & KA-25: protect Mode A group allowlisted/chain members too so their
@@ -1280,17 +1308,24 @@ impl<
     }
 
     fn is_protected_replay_peer(&self, peer_id: [u8; 8]) -> bool {
-        Self::is_protected_peer_parts(&self.keystore, &self.sessions, &self.groups, peer_id)
+        Self::is_protected_peer_parts(
+            &self.keystore,
+            &self.sessions,
+            &self.groups,
+            &self.sos_protected_peers,
+            peer_id,
+        )
     }
 
     fn check_fresh_relay_handle(&mut self, handle: u16, now_ms: u64) -> bool {
         let keystore = &self.keystore;
         let sessions = &self.sessions;
         let groups = &self.groups;
+        let sos_protected = &self.sos_protected_peers;
         let (matched, collided) =
             self.neighbors
                 .check_fresh_relay_handle_with(handle, now_ms, |pid| {
-                    Self::is_protected_peer_parts(keystore, sessions, groups, *pid)
+                    Self::is_protected_peer_parts(keystore, sessions, groups, sos_protected, *pid)
                 });
         if collided {
             self.security_counters.neighbor_handle_collisions = self
@@ -2173,6 +2208,62 @@ impl<
         self.hs_limiter.allow(src_id, is_known, now_ms)
     }
 
+    /// Global unknown-source X25519 DoS ceiling for RFC-0003 §6.4 (`R-01`) `open_x25519` rescue
+    /// handshakes before AEAD verification (never consumes a per-source bucket pre-auth).
+    pub fn allow_open_rescue_global_handshake(&mut self, now_ms: u64) -> bool {
+        self.hs_limiter.allow_global_unknown(now_ms)
+    }
+
+    /// Configure the active unlinkable `(open_src_id, open_epoch)` for RFC-0003 §6.4 (`R-01`)
+    /// rescue DM dispatch (`dst_tag == open_src_id[0..4]`). Resets the isolated `open_rescue_seq`
+    /// counter whenever the open identity or open epoch changes so private `node.epoch` and
+    /// `node.next_seq` are never exposed on rescue wire headers.
+    pub fn set_open_identity(&mut self, open_src_id: Option<[u8; 8]>, open_epoch: u16) {
+        let ep = open_epoch.max(1);
+        if self.open_src_id != open_src_id || self.open_epoch != ep {
+            self.open_src_id = open_src_id;
+            self.open_epoch = ep;
+            self.open_rescue_seq = 0;
+        }
+    }
+
+    /// Active unlinkable `open_epoch` used on rescue unicast frames (`Msg2`, `DM_DATA`, `ACK`).
+    #[must_use]
+    pub const fn open_epoch(&self) -> u16 {
+        self.open_epoch
+    }
+
+    /// Allocate the next strictly monotonic sequence number for an unlinkable `open_src_id`
+    /// rescue unicast frame (`Msg2`, `DM_DATA`, `ACK_RECEIPT`) without touching private `next_seq`.
+    pub fn alloc_open_rescue_seq(&mut self) -> Result<u32, NodeError> {
+        let next = self
+            .open_rescue_seq
+            .checked_add(1)
+            .ok_or(NodeError::CounterExhausted)?;
+        self.open_rescue_seq = next;
+        Ok(next)
+    }
+
+    /// Observe an authenticated RFC-0003 §6.4 (`R-01`) rescue responder into `KeyStore`
+    /// (`Observed`, `pinned = false`) while shielding pinned, active-DM, group, and SOS-protected
+    /// peers from LRU eviction.
+    pub fn observe_open_rescue_peer(
+        &mut self,
+        node_id: [u8; 8],
+        ed_pub: [u8; 32],
+        x_pub: [u8; 32],
+    ) -> Result<(), kestrel_core::crypto::KeyStoreError> {
+        let sessions = &self.sessions;
+        let groups = &self.groups;
+        let sos_protected = &self.sos_protected_peers;
+        self.keystore
+            .observe_open_rescue_peer_with_protected(node_id, ed_pub, x_pub, |pid| {
+                sessions.iter().flatten().any(|st| st.peer_id == *pid)
+                    || groups.iter().flatten().any(|g| g.is_member_allowed(*pid))
+                    || sos_protected.contains(&Some(*pid))
+            })
+    }
+
     /// Count currently unacknowledged reliable DMs waiting for an authenticated `ACK_RECEIPT`.
     #[must_use]
     pub fn pending_reliable_dm_count(&self) -> usize {
@@ -2309,7 +2400,7 @@ impl<
         session: DmSession,
         now_ms: u64,
     ) -> Result<(), NodeError> {
-        self.install_dm_session_inner(peer_id, session, now_ms, true)
+        self.install_dm_session_inner(peer_id, session, now_ms, true, false)
     }
 
     /// Install an established `DmSession` resulting from an automated background sender-key
@@ -2322,7 +2413,7 @@ impl<
         session: DmSession,
         now_ms: u64,
     ) -> Result<(), NodeError> {
-        self.install_dm_session_inner(peer_id, session, now_ms, false)
+        self.install_dm_session_inner(peer_id, session, now_ms, false, false)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2332,18 +2423,20 @@ impl<
         session: DmSession,
         now_ms: u64,
         allow_owner_evict: bool,
+        is_open_rescue: bool,
     ) -> Result<(), NodeError> {
-        let in_owner_group = self
-            .groups
-            .iter()
-            .flatten()
-            .any(|g| g.is_member_owner_added(peer_id));
+        let in_owner_group = !is_open_rescue
+            && self
+                .groups
+                .iter()
+                .flatten()
+                .any(|g| g.is_member_owner_added(peer_id));
         let is_owner_initiated = session.is_initiator() && allow_owner_evict;
         let engaged = is_owner_initiated || in_owner_group;
 
         for slot in &mut self.sessions {
             if let Some(st) = slot.as_mut() {
-                if st.peer_id == peer_id {
+                if st.peer_id == peer_id && st.is_open_rescue == is_open_rescue {
                     st.active = session;
                     st.pending = None;
                     st.created_ms = now_ms;
@@ -2379,6 +2472,7 @@ impl<
                         user_dm_activity_ms: 0,
                         local_engaged: engaged,
                         exchanged_dm: false,
+                        is_open_rescue,
                         peer_hs_epoch: 0,
                         last_rx_hops: None,
                         unacked_failures: 0,
@@ -2417,7 +2511,8 @@ impl<
         for (i, slot) in self.sessions.iter().enumerate() {
             if let Some(st) = slot {
                 let st_pinned = self.keystore.get(&st.peer_id).is_some_and(|r| r.pinned);
-                if st_pinned {
+                let st_sos_protected = self.sos_protected_peers.contains(&Some(st.peer_id));
+                if st_pinned || st_sos_protected {
                     continue;
                 }
                 if !st.local_engaged && !st.exchanged_dm {
@@ -2507,6 +2602,7 @@ impl<
                     user_dm_activity_ms: 0,
                     local_engaged: engaged,
                     exchanged_dm: false,
+                    is_open_rescue,
                     peer_hs_epoch: 0,
                     last_rx_hops: None,
                     unacked_failures: 0,
@@ -2538,10 +2634,33 @@ impl<
         session: DmSession,
         now_ms: u64,
     ) -> Result<bool, NodeError> {
-        let existing_idx = self
-            .sessions
-            .iter()
-            .position(|slot| matches!(slot, Some(st) if st.peer_id == peer_id));
+        self.install_responder_dm_session_inner(peer_id, peer_epoch, session, now_ms, false)
+    }
+
+    /// Install an RFC-0003 §6.4 (`R-01`) `open_x25519` post-SOS rescue responder session
+    /// (`is_open_rescue = true`), strictly isolated from any private node-identity session for the
+    /// same `peer_id`.
+    pub fn install_open_rescue_dm_session(
+        &mut self,
+        peer_id: [u8; 8],
+        peer_epoch: u16,
+        session: DmSession,
+        now_ms: u64,
+    ) -> Result<bool, NodeError> {
+        self.install_responder_dm_session_inner(peer_id, peer_epoch, session, now_ms, true)
+    }
+
+    fn install_responder_dm_session_inner(
+        &mut self,
+        peer_id: [u8; 8],
+        peer_epoch: u16,
+        session: DmSession,
+        now_ms: u64,
+        is_open_rescue: bool,
+    ) -> Result<bool, NodeError> {
+        let existing_idx = self.sessions.iter().position(|slot| {
+            matches!(slot, Some(st) if st.peer_id == peer_id && st.is_open_rescue == is_open_rescue)
+        });
         if let Some(idx) = existing_idx {
             let mut promoted_existing = false;
             if let Some(st) = self.sessions.get_mut(idx).and_then(Option::as_mut) {
@@ -2565,11 +2684,41 @@ impl<
             }
             return Ok(false);
         }
-        self.install_dm_session_at(peer_id, session, now_ms)?;
+        self.install_dm_session_inner(peer_id, session, now_ms, !is_open_rescue, is_open_rescue)?;
         if peer_epoch > 0 {
-            self.set_peer_hs_epoch(&peer_id, peer_epoch);
+            for st in self.sessions.iter_mut().flatten() {
+                if st.peer_id == peer_id && st.is_open_rescue == is_open_rescue {
+                    st.peer_hs_epoch = peer_epoch;
+                    break;
+                }
+            }
         }
         Ok(true)
+    }
+
+    /// Returns `true` iff an isolated RFC-0003 §6.4 (`R-01`) `open_x25519` rescue DM session is
+    /// currently installed for `peer_id`.
+    #[must_use]
+    pub fn has_open_rescue_dm_session(&self, peer_id: &[u8; 8]) -> bool {
+        self.sessions
+            .iter()
+            .flatten()
+            .any(|st| &st.peer_id == peer_id && st.is_open_rescue)
+    }
+
+    /// Remove ONLY the isolated `open_x25519` rescue DM session for `peer_id` (leaving any
+    /// private node-identity session untouched).
+    pub fn remove_open_rescue_dm_session(&mut self, peer_id: &[u8; 8]) -> bool {
+        for slot in &mut self.sessions {
+            if let Some(st) = slot {
+                if &st.peer_id == peer_id && st.is_open_rescue {
+                    *slot = None;
+                    self.reliable_dm.purge_peer(peer_id);
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Install a responder `DmSession` safely (`KA-11`): if an active session ALREADY exists for
@@ -2585,6 +2734,13 @@ impl<
             .map(|_| ())
     }
 
+    /// Update caller-supplied protected peer IDs (e.g. `PostSosDmWindow::protected_responder_ids`)
+    /// shielded from `KeyStore` `Observed` LRU eviction, `NeighborTable` eviction, and DM session
+    /// eviction/reaping (`F-05`).
+    pub fn set_sos_protected_peers(&mut self, peers: [Option<[u8; 8]>; 2]) {
+        self.sos_protected_peers = peers;
+    }
+
     /// Promote an existing DM session for `peer_id` to locally engaged (`Tier 3`), shielding it
     /// from Tier 1 / Tier 2 unsolicited-stranger eviction (e.g., an SOS rescue responder explicitly
     /// promoted via `PostSosDmWindow`).
@@ -2593,6 +2749,18 @@ impl<
             if &st.peer_id == peer_id {
                 st.local_engaged = true;
                 st.last_activity_ms = st.last_activity_ms.max(now_ms);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Demote `local_engaged` on an existing DM session (e.g., when a post-SOS incident is
+    /// cancelled so Tier-3 protection does not outlive the incident, `F-07`).
+    pub fn clear_dm_session_local_engaged(&mut self, peer_id: &[u8; 8]) -> bool {
+        for st in self.sessions.iter_mut().flatten() {
+            if &st.peer_id == peer_id {
+                st.local_engaged = false;
                 return true;
             }
         }
@@ -3087,6 +3255,40 @@ impl<
         )
     }
 
+    /// Encrypt a forward-secret RFC-0004 §4.0a / RFC-0003 §6.4 rescue `DM_DATA` frame strictly on
+    /// an isolated `is_open_rescue == true` session for an actively SOS-protected responder
+    /// (`self.sos_protected_peers`). Refuses non-protected peers at the node layer
+    /// (`NodeError::NotFound`) and forces `ok_to_bridge = false` while leaving `lora_tx_enabled`
+    /// untouched so ordinary traffic remains strictly locked pre-region.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_sos_rescue_dm(
+        &mut self,
+        peer_id: [u8; 8],
+        payload_cbor: &[u8],
+        hop_start: u8,
+        want_ack: bool,
+        new_dh_priv: Option<[u8; 32]>,
+        now_ms: u64,
+        out: &mut [u8],
+    ) -> Result<usize, NodeError> {
+        if !self.sos_protected_peers.contains(&Some(peer_id)) {
+            return Err(NodeError::NotFound);
+        }
+        self.send_dm_directed_inner(
+            peer_id,
+            payload_cbor,
+            hop_start,
+            want_ack,
+            false,
+            new_dh_priv,
+            now_ms,
+            false,
+            false,
+            DmTrafficKind::SosRescue,
+            out,
+        )
+    }
+
     #[allow(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -3120,15 +3322,21 @@ impl<
                 self.security_counters.table_full_drops.saturating_add(1);
             return Err(NodeError::TableFull);
         }
+        let is_sos_rescue = kind == DmTrafficKind::SosRescue;
         let est_len = (26 + 36 + payload_cbor.len() + 16).min(LORA_MAX_FRAME_LEN);
-        let _ = self.check_local_tx_budget_via(est_len, via_ble)?;
-        let seq = self.alloc_seq()?;
-        let epoch = self.epoch;
+        if !is_sos_rescue {
+            let _ = self.check_local_tx_budget_via(est_len, via_ble)?;
+        }
+        let (epoch, seq) = if is_sos_rescue {
+            (self.open_epoch, self.alloc_open_rescue_seq()?)
+        } else {
+            (self.epoch, self.alloc_seq()?)
+        };
         // Best-effort (`want_ack = false`) DMs only use confirmed (`ACK_RECEIPT`/`LINK_CONTROL`)
         // routes so DM-learned reverse routes can never blackhole fire-and-forget traffic;
         // reliable (`want_ack = true`) DMs also use `dm_only` reverse routes and self-evict after
         // 2 failures.
-        let learned_nh = if !via_ble && !force_fallback_flood && now_ms > 0 {
+        let learned_nh = if !via_ble && !is_sos_rescue && !force_fallback_flood && now_ms > 0 {
             if want_ack {
                 self.next_hops.lookup(peer_id, now_ms)
             } else {
@@ -3141,7 +3349,7 @@ impl<
             .sessions
             .iter_mut()
             .flatten()
-            .find(|st| st.peer_id == peer_id)
+            .find(|st| st.peer_id == peer_id && st.is_open_rescue == is_sos_rescue)
             .ok_or(NodeError::NotFound)?;
         let did_dh_step = new_dh_priv.is_some();
         let n = st
@@ -3161,7 +3369,7 @@ impl<
         st.local_engaged = true;
         if now_ms > 0 {
             st.last_activity_ms = now_ms;
-            if kind == DmTrafficKind::User {
+            if matches!(kind, DmTrafficKind::User | DmTrafficKind::SosRescue) {
                 st.user_dm_activity_ms = now_ms;
             }
             if did_dh_step {
@@ -3181,7 +3389,9 @@ impl<
                 nh_slice.copy_from_slice(&nh.to_le_bytes());
             }
         }
-        self.check_and_record_local_tx_via(n, via_ble)?;
+        if !is_sos_rescue {
+            self.check_and_record_local_tx_via(n, via_ble)?;
+        }
         if let Some(frame) = out.get(..n) {
             self.record_outbound(epoch, seq, frame);
             if want_ack && now_ms > 0 {
@@ -3761,7 +3971,14 @@ impl<
             self.identity.node_id()[2],
             self.identity.node_id()[3],
         ];
-        let addressed_to_us = !hdr.is_broadcast && hdr.dst_tag == our_tag;
+        let our_open_tag = self.open_src_id.map(|id| [id[0], id[1], id[2], id[3]]);
+        let addressed_to_open = !hdr.is_broadcast && our_open_tag.is_some_and(|t| hdr.dst_tag == t);
+        let addressed_to_us = (!hdr.is_broadcast && hdr.dst_tag == our_tag) || addressed_to_open;
+        let local_ack_id: [u8; 8] = if addressed_to_open {
+            self.open_src_id.unwrap_or(*self.identity.node_id())
+        } else {
+            *self.identity.node_id()
+        };
 
         let mut ack_len = 0usize;
         let mut ack_cleared_count = 0u8;
@@ -3983,6 +4200,7 @@ impl<
                                             let ks = &self.keystore;
                                             let sess = &self.sessions;
                                             let grps = &self.groups;
+                                            let sos_prot = &self.sos_protected_peers;
                                             let (outcome, ev_stats) =
                                                 self.neighbors.admit_new_with_protected(
                                                     hdr.src_id,
@@ -3995,7 +4213,7 @@ impl<
                                                     &mut self.neighbor_tombstones,
                                                     |pid| {
                                                         Self::is_protected_peer_parts(
-                                                            ks, sess, grps, *pid,
+                                                            ks, sess, grps, sos_prot, *pid,
                                                         )
                                                     },
                                                 );
@@ -4028,10 +4246,12 @@ impl<
                                         let obs_res = self.keystore.observe_beacon_with_protected(
                                             &beacon,
                                             |pid| {
-                                                self.sessions
-                                                    .iter()
-                                                    .flatten()
-                                                    .any(|st| st.peer_id == *pid)
+                                                self.sos_protected_peers.contains(&Some(*pid))
+                                                    || self
+                                                        .sessions
+                                                        .iter()
+                                                        .flatten()
+                                                        .any(|st| st.peer_id == *pid)
                                                     || self.groups.iter().flatten().any(|g| {
                                                         g.is_member_allowed(*pid)
                                                             || g.has_sender_chain(*pid)
@@ -4129,7 +4349,7 @@ impl<
                     // RFC-0004 §2.4 #3 (`KA-06`): If a duplicate `want_ack` DM matches our
                     // recently-ACKed exact frame digest and cooldown has elapsed, re-emit a
                     // throttled fresh-`seq` ACK_RECEIPT (at most MAX_REACKS) WITHOUT redelivering.
-                    if should_emit_error_or_ack(&hdr, self.identity.node_id()) {
+                    if should_emit_error_or_ack(&hdr, &local_ack_id) {
                         if let Some(dup_digest) = RelaySeenRing::<1>::frame_digest(raw) {
                             let reack_idx = self.recently_acked.iter().position(|e| {
                                 e.used
@@ -4141,16 +4361,27 @@ impl<
                                     && now_ms.saturating_sub(e.last_ack_ms)
                                         >= reack_cooldown_for_hops(e.hops_obs)
                             });
-                            let sess_idx = self
-                                .sessions
-                                .iter()
-                                .position(|s| matches!(s, Some(st) if st.peer_id == hdr.src_id));
+                            let sess_idx = self.sessions.iter().position(|s| {
+                                matches!(s, Some(st) if st.peer_id == hdr.src_id && st.is_open_rescue == addressed_to_open)
+                            });
                             if let (Some(r_idx), Some(s_idx)) = (reack_idx, sess_idx) {
                                 let est_ack = 64;
+                                let sos_unset_ack = addressed_to_open && !self.lora_tx_enabled;
                                 if !consumes_rf_duty_cycle
+                                    || sos_unset_ack
                                     || self.check_local_tx_budget(est_ack).is_ok()
                                 {
-                                    if let Ok(ack_seq) = self.alloc_seq() {
+                                    let ack_epoch = if addressed_to_open {
+                                        self.open_epoch
+                                    } else {
+                                        self.epoch
+                                    };
+                                    let ack_seq_res = if addressed_to_open {
+                                        self.alloc_open_rescue_seq()
+                                    } else {
+                                        self.alloc_seq()
+                                    };
+                                    if let Ok(ack_seq) = ack_seq_res {
                                         // Re-ACK path ONLY: use `min(hdr.hop_start, local_max_hops)`
                                         // (`3` on current firmware) rather than observed hops taken
                                         // on the triggering duplicate copy, so an asymmetric link
@@ -4168,7 +4399,7 @@ impl<
                                             .and_then(|st| {
                                                 st.active
                                                     .build_ack_receipt_with_sack(
-                                                        self.epoch,
+                                                        ack_epoch,
                                                         ack_seq,
                                                         hdr.epoch,
                                                         hdr.seq,
@@ -4182,11 +4413,12 @@ impl<
                                             });
                                         if let Some(n) = ack_res {
                                             if !consumes_rf_duty_cycle
+                                                || sos_unset_ack
                                                 || self.check_and_record_local_tx(n).is_ok()
                                             {
                                                 ack_len = n;
                                                 if let Some(af) = ack_out.get(..n) {
-                                                    self.record_outbound(self.epoch, ack_seq, af);
+                                                    self.record_outbound(ack_epoch, ack_seq, af);
                                                 }
                                                 if let Some(ent) =
                                                     self.recently_acked.get_mut(r_idx)
@@ -4204,10 +4436,9 @@ impl<
                     }
                     RxEvent::Dropped(DropReason::Replay)
                 } else {
-                    let sess_idx = self
-                        .sessions
-                        .iter()
-                        .position(|s| matches!(s, Some(st) if st.peer_id == hdr.src_id));
+                    let sess_idx = self.sessions.iter().position(|s| {
+                        matches!(s, Some(st) if st.peer_id == hdr.src_id && st.is_open_rescue == addressed_to_open)
+                    });
                     if let Some(idx) = sess_idx {
                         // KA-11 / KC-02 / KC-43: Try `active` session first; if it fails and this
                         // peer's dedicated per-slot `pending` responder session exists, try
@@ -4296,7 +4527,7 @@ impl<
                                         now_ms,
                                     );
                                 }
-                                if should_emit_error_or_ack(&hdr, self.identity.node_id()) {
+                                if should_emit_error_or_ack(&hdr, &local_ack_id) {
                                     // Record recently-delivered want_ack DM for throttled re-ACK (KA-06)
                                     // even if the first ACK fails duty budget or is lost in flight.
                                     // N2-4 (narrowed): scale re-ACK cooldown by
@@ -4325,10 +4556,22 @@ impl<
                                                 self.recent_ack_cursor.wrapping_add(1);
                                         }
                                     }
+                                    let sos_unset_ack = addressed_to_open && !self.lora_tx_enabled;
                                     if !consumes_rf_duty_cycle
+                                        || sos_unset_ack
                                         || self.check_local_tx_budget(64).is_ok()
                                     {
-                                        if let Ok(ack_seq) = self.alloc_seq() {
+                                        let ack_epoch = if addressed_to_open {
+                                            self.open_epoch
+                                        } else {
+                                            self.epoch
+                                        };
+                                        let ack_seq_res = if addressed_to_open {
+                                            self.alloc_open_rescue_seq()
+                                        } else {
+                                            self.alloc_seq()
+                                        };
+                                        if let Ok(ack_seq) = ack_seq_res {
                                             let ack_hops =
                                                 compute_ack_hop_budget(&hdr, self.local_max_hops);
                                             let hops_obs =
@@ -4354,7 +4597,7 @@ impl<
                                                 .and_then(|st| {
                                                     st.active
                                                         .build_ack_receipt_with_sack(
-                                                            self.epoch,
+                                                            ack_epoch,
                                                             ack_seq,
                                                             hdr.epoch,
                                                             hdr.seq,
@@ -4373,12 +4616,13 @@ impl<
                                                     }
                                                 }
                                                 if !consumes_rf_duty_cycle
+                                                    || sos_unset_ack
                                                     || self.check_and_record_local_tx(n).is_ok()
                                                 {
                                                     ack_len = n;
                                                     if let Some(af) = ack_out.get(..n) {
                                                         self.record_outbound(
-                                                            self.epoch, ack_seq, af,
+                                                            ack_epoch, ack_seq, af,
                                                         );
                                                     }
                                                 }
@@ -4387,55 +4631,58 @@ impl<
                                     }
                                 }
                                 // Auto-install Mode A SenderKeyDist (app_port = 3) when delivered over DM (RFC-0003 §5.1).
-                                // Security (KST-14, KC-60): ALWAYS zeroize `pt_out` and NEVER fall
-                                // through to `RxEvent::DmDelivered` when payload decodes as a
-                                // `SenderKeyDist` control frame!
+                                // Security (KST-14, KC-60, R-01): NEVER process private group SKD
+                                // control frames over an `open_x25519` rescue DM session, and ALWAYS
+                                // zeroize `pt_out` when payload decodes as SKD.
                                 let mut skd_event: Option<RxEvent> = None;
-                                if let Some(pt_slice) = pt_out.get(..pt_len) {
-                                    if let Ok(dist) = SenderKeyDist::decode_cbor(pt_slice) {
-                                        let mut outcome: Option<RxEvent> = None;
-                                        for (g_idx, g_opt) in self.groups.iter_mut().enumerate() {
-                                            if let Some(grp) = g_opt {
-                                                if grp.mode() == GroupMode::SignedSenderKeys
-                                                    && *grp.group_id() == dist.group_id
-                                                {
-                                                    let is_revoked =
-                                                        u8::try_from(g_idx).is_ok_and(|g_u8| {
-                                                            self.revoked_group_members
-                                                                .contains(&Some((g_u8, hdr.src_id)))
-                                                        });
-                                                    if is_revoked
-                                                        || !grp.is_member_allowed(hdr.src_id)
+                                if !addressed_to_open {
+                                    if let Some(pt_slice) = pt_out.get(..pt_len) {
+                                        if let Ok(dist) = SenderKeyDist::decode_cbor(pt_slice) {
+                                            let mut outcome: Option<RxEvent> = None;
+                                            for (g_idx, g_opt) in self.groups.iter_mut().enumerate()
+                                            {
+                                                if let Some(grp) = g_opt {
+                                                    if grp.mode() == GroupMode::SignedSenderKeys
+                                                        && *grp.group_id() == dist.group_id
                                                     {
-                                                        self.security_counters
-                                                            .unauthorized_members = self
-                                                            .security_counters
-                                                            .unauthorized_members
-                                                            .saturating_add(1);
-                                                        outcome = Some(RxEvent::Dropped(
-                                                            DropReason::UnauthorizedMember,
-                                                        ));
-                                                        break;
-                                                    }
-                                                    let g_u8 =
-                                                        g_idx.min(usize::from(u8::MAX)) as u8;
-                                                    let is_stale_skd =
-                                                        self.skd_watermarks.iter().any(|w| {
-                                                            w.used
-                                                                && w.group_idx == g_u8
-                                                                && w.peer_id == hdr.src_id
-                                                                && (
-                                                                    dist.sender_epoch,
-                                                                    dist.chain_seq,
-                                                                ) <= (
-                                                                    w.sender_epoch,
-                                                                    w.chain_seq,
+                                                        let is_revoked = u8::try_from(g_idx)
+                                                            .is_ok_and(|g_u8| {
+                                                                self.revoked_group_members.contains(
+                                                                    &Some((g_u8, hdr.src_id)),
                                                                 )
-                                                        });
-                                                    // KC-59: `epoch_root` carries `next_epoch_root`
-                                                    // (`R_{E+1}`). For legacy SKDs without key 5,
-                                                    // derive `R_{E+1} = HKDF(HKDF(ck, init), root)`.
-                                                    let target_root =
+                                                            });
+                                                        if is_revoked
+                                                            || !grp.is_member_allowed(hdr.src_id)
+                                                        {
+                                                            self.security_counters
+                                                                .unauthorized_members = self
+                                                                .security_counters
+                                                                .unauthorized_members
+                                                                .saturating_add(1);
+                                                            outcome = Some(RxEvent::Dropped(
+                                                                DropReason::UnauthorizedMember,
+                                                            ));
+                                                            break;
+                                                        }
+                                                        let g_u8 =
+                                                            g_idx.min(usize::from(u8::MAX)) as u8;
+                                                        let is_stale_skd =
+                                                            self.skd_watermarks.iter().any(|w| {
+                                                                w.used
+                                                                    && w.group_idx == g_u8
+                                                                    && w.peer_id == hdr.src_id
+                                                                    && (
+                                                                        dist.sender_epoch,
+                                                                        dist.chain_seq,
+                                                                    ) <= (
+                                                                        w.sender_epoch,
+                                                                        w.chain_seq,
+                                                                    )
+                                                            });
+                                                        // KC-59: `epoch_root` carries `next_epoch_root`
+                                                        // (`R_{E+1}`). For legacy SKDs without key 5,
+                                                        // derive `R_{E+1} = HKDF(HKDF(ck, init), root)`.
+                                                        let target_root =
                                                         dist.epoch_root.unwrap_or_else(|| {
                                                             let mut init = kestrel_core::crypto::hkdf_expand_32(
                                                                 &dist.chain_key,
@@ -4448,131 +4695,137 @@ impl<
                                                             zeroize::Zeroize::zeroize(&mut init);
                                                             next
                                                         });
-                                                    // KC-60 / KC-98: Treat both exact matches AND
-                                                    // same-(epoch, epoch_root) chains already
-                                                    // reachable within 32 forward steps as
-                                                    // unchanged so reciprocated SKDs after a few
-                                                    // missed frames do not burn repeat-save caps
-                                                    // or discard skipped-key reachability.
-                                                    let unchanged = grp.is_chain_reachable_within(
-                                                        &hdr.src_id,
-                                                        dist.sender_epoch,
-                                                        &dist.chain_key,
-                                                        &target_root,
-                                                        32,
-                                                    );
-                                                    if unchanged || is_stale_skd {
-                                                        // KC-16 & KC-60: Identical or stale SKD ->
-                                                        // zero flash write, zeroize key buffer,
-                                                        // never deliver as a user DM!
-                                                        outcome =
-                                                            Some(RxEvent::SenderKeyUnchanged {
-                                                                group_idx: g_idx,
-                                                                src_id: hdr.src_id,
-                                                                sender_epoch: dist.sender_epoch,
-                                                            });
+                                                        // KC-60 / KC-98: Treat both exact matches AND
+                                                        // same-(epoch, epoch_root) chains already
+                                                        // reachable within 32 forward steps as
+                                                        // unchanged so reciprocated SKDs after a few
+                                                        // missed frames do not burn repeat-save caps
+                                                        // or discard skipped-key reachability.
+                                                        let unchanged = grp
+                                                            .is_chain_reachable_within(
+                                                                &hdr.src_id,
+                                                                dist.sender_epoch,
+                                                                &dist.chain_key,
+                                                                &target_root,
+                                                                32,
+                                                            );
+                                                        if unchanged || is_stale_skd {
+                                                            // KC-16 & KC-60: Identical or stale SKD ->
+                                                            // zero flash write, zeroize key buffer,
+                                                            // never deliver as a user DM!
+                                                            outcome =
+                                                                Some(RxEvent::SenderKeyUnchanged {
+                                                                    group_idx: g_idx,
+                                                                    src_id: hdr.src_id,
+                                                                    sender_epoch: dist.sender_epoch,
+                                                                });
+                                                            break;
+                                                        }
+                                                        if grp
+                                                            .set_sender_chain_with_epoch(
+                                                                hdr.src_id,
+                                                                dist.sender_epoch,
+                                                                dist.chain_key,
+                                                                target_root,
+                                                            )
+                                                            .is_ok()
+                                                        {
+                                                            self.groups_dirty = true;
+                                                            let mut updated_wm = false;
+                                                            for w in &mut self.skd_watermarks {
+                                                                if w.used
+                                                                    && w.group_idx == g_u8
+                                                                    && w.peer_id == hdr.src_id
+                                                                {
+                                                                    w.sender_epoch =
+                                                                        dist.sender_epoch;
+                                                                    w.chain_seq = dist.chain_seq;
+                                                                    updated_wm = true;
+                                                                    break;
+                                                                }
+                                                            }
+                                                            if !updated_wm {
+                                                                if let Some(w) = self
+                                                                    .skd_watermarks
+                                                                    .iter_mut()
+                                                                    .find(|w| !w.used)
+                                                                {
+                                                                    *w = SkdWatermark {
+                                                                        used: true,
+                                                                        group_idx: g_u8,
+                                                                        peer_id: hdr.src_id,
+                                                                        sender_epoch: dist
+                                                                            .sender_epoch,
+                                                                        chain_seq: dist.chain_seq,
+                                                                    };
+                                                                }
+                                                            }
+                                                            outcome =
+                                                                Some(RxEvent::SenderKeyInstalled {
+                                                                    group_idx: g_idx,
+                                                                    src_id: hdr.src_id,
+                                                                    sender_epoch: dist.sender_epoch,
+                                                                });
+                                                        } else {
+                                                            outcome = Some(RxEvent::Dropped(
+                                                                DropReason::UnauthorizedMember,
+                                                            ));
+                                                        }
                                                         break;
                                                     }
-                                                    if grp
-                                                        .set_sender_chain_with_epoch(
-                                                            hdr.src_id,
-                                                            dist.sender_epoch,
-                                                            dist.chain_key,
-                                                            target_root,
-                                                        )
-                                                        .is_ok()
-                                                    {
-                                                        self.groups_dirty = true;
-                                                        let mut updated_wm = false;
-                                                        for w in &mut self.skd_watermarks {
-                                                            if w.used
-                                                                && w.group_idx == g_u8
-                                                                && w.peer_id == hdr.src_id
-                                                            {
-                                                                w.sender_epoch = dist.sender_epoch;
-                                                                w.chain_seq = dist.chain_seq;
-                                                                updated_wm = true;
-                                                                break;
-                                                            }
-                                                        }
-                                                        if !updated_wm {
-                                                            if let Some(w) = self
-                                                                .skd_watermarks
-                                                                .iter_mut()
-                                                                .find(|w| !w.used)
-                                                            {
-                                                                *w = SkdWatermark {
-                                                                    used: true,
-                                                                    group_idx: g_u8,
-                                                                    peer_id: hdr.src_id,
-                                                                    sender_epoch: dist.sender_epoch,
-                                                                    chain_seq: dist.chain_seq,
-                                                                };
-                                                            }
-                                                        }
-                                                        outcome =
-                                                            Some(RxEvent::SenderKeyInstalled {
-                                                                group_idx: g_idx,
-                                                                src_id: hdr.src_id,
-                                                                sender_epoch: dist.sender_epoch,
-                                                            });
-                                                    } else {
-                                                        outcome = Some(RxEvent::Dropped(
-                                                            DropReason::UnauthorizedMember,
-                                                        ));
-                                                    }
-                                                    break;
                                                 }
                                             }
-                                        }
-                                        // KC-60: Unconditionally wipe key material from caller buffer.
-                                        if let Some(w) = pt_out.get_mut(..pt_len) {
-                                            w.fill(0);
-                                        }
-                                        skd_event = Some(outcome.unwrap_or(RxEvent::Dropped(
-                                            DropReason::UnknownContext,
-                                        )));
-                                    } else if let Ok(req) = SenderKeyReq::decode_cbor(pt_slice) {
-                                        let mut outcome: Option<RxEvent> = None;
-                                        for (g_idx, g_opt) in self.groups.iter().enumerate() {
-                                            if let Some(grp) = g_opt {
-                                                if grp.mode() == GroupMode::SignedSenderKeys
-                                                    && *grp.group_id() == req.group_id
-                                                {
-                                                    let is_revoked = self
-                                                        .revoked_group_members
-                                                        .contains(&Some((
-                                                            g_idx.min(usize::from(u8::MAX)) as u8,
-                                                            hdr.src_id,
-                                                        )));
-                                                    if is_revoked
-                                                        || !grp.is_member_allowed(hdr.src_id)
+                                            // KC-60: Unconditionally wipe key material from caller buffer.
+                                            if let Some(w) = pt_out.get_mut(..pt_len) {
+                                                w.fill(0);
+                                            }
+                                            skd_event = Some(outcome.unwrap_or(RxEvent::Dropped(
+                                                DropReason::UnknownContext,
+                                            )));
+                                        } else if let Ok(req) = SenderKeyReq::decode_cbor(pt_slice)
+                                        {
+                                            let mut outcome: Option<RxEvent> = None;
+                                            for (g_idx, g_opt) in self.groups.iter().enumerate() {
+                                                if let Some(grp) = g_opt {
+                                                    if grp.mode() == GroupMode::SignedSenderKeys
+                                                        && *grp.group_id() == req.group_id
                                                     {
-                                                        self.security_counters
-                                                            .unauthorized_members = self
-                                                            .security_counters
-                                                            .unauthorized_members
-                                                            .saturating_add(1);
-                                                        outcome = Some(RxEvent::Dropped(
-                                                            DropReason::UnauthorizedMember,
-                                                        ));
-                                                    } else {
-                                                        outcome =
-                                                            Some(RxEvent::SenderKeyRequested {
-                                                                group_idx: g_idx,
-                                                                src_id: hdr.src_id,
-                                                            });
+                                                        let is_revoked = self
+                                                            .revoked_group_members
+                                                            .contains(&Some((
+                                                                g_idx.min(usize::from(u8::MAX))
+                                                                    as u8,
+                                                                hdr.src_id,
+                                                            )));
+                                                        if is_revoked
+                                                            || !grp.is_member_allowed(hdr.src_id)
+                                                        {
+                                                            self.security_counters
+                                                                .unauthorized_members = self
+                                                                .security_counters
+                                                                .unauthorized_members
+                                                                .saturating_add(1);
+                                                            outcome = Some(RxEvent::Dropped(
+                                                                DropReason::UnauthorizedMember,
+                                                            ));
+                                                        } else {
+                                                            outcome =
+                                                                Some(RxEvent::SenderKeyRequested {
+                                                                    group_idx: g_idx,
+                                                                    src_id: hdr.src_id,
+                                                                });
+                                                        }
+                                                        break;
                                                     }
-                                                    break;
                                                 }
                                             }
+                                            if let Some(w) = pt_out.get_mut(..pt_len) {
+                                                w.fill(0);
+                                            }
+                                            skd_event = Some(outcome.unwrap_or(RxEvent::Dropped(
+                                                DropReason::UnknownContext,
+                                            )));
                                         }
-                                        if let Some(w) = pt_out.get_mut(..pt_len) {
-                                            w.fill(0);
-                                        }
-                                        skd_event = Some(outcome.unwrap_or(RxEvent::Dropped(
-                                            DropReason::UnknownContext,
-                                        )));
                                     }
                                 }
                                 if let Some(ev) = skd_event {
@@ -4618,7 +4871,9 @@ impl<
                         .sessions
                         .iter_mut()
                         .flatten()
-                        .find(|st| st.peer_id == hdr.src_id)
+                        .find(|st| {
+                            st.peer_id == hdr.src_id && st.is_open_rescue == addressed_to_open
+                        })
                         .map(|st| {
                             let res = st.active.verify_ack_receipt(raw);
                             if res.is_ok() {
@@ -4825,6 +5080,7 @@ impl<
                                         let ks = &self.keystore;
                                         let sess = &self.sessions;
                                         let grps = &self.groups;
+                                        let sos_prot = &self.sos_protected_peers;
                                         let (o, ev_stats) =
                                             self.neighbors.admit_new_with_protected(
                                                 hdr.src_id,
@@ -4837,7 +5093,7 @@ impl<
                                                 &mut self.neighbor_tombstones,
                                                 |pid| {
                                                     Self::is_protected_peer_parts(
-                                                        ks, sess, grps, *pid,
+                                                        ks, sess, grps, sos_prot, *pid,
                                                     )
                                                 },
                                             );

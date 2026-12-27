@@ -277,13 +277,6 @@ pub const fn evaluate_distress_cascade(input: DistressCascadeInput) -> DistressR
         if let Some(reg) = input.sku_default_region {
             return match_region_to_hw_band(input.hw_band, reg, AssumedRegionSource::SkuDefault);
         }
-        // Native 433 MHz SKU with no SKU region still falls back to native 433 rendezvous (never silent).
-        if matches!(input.hw_band, HwBand::SubGhz433) {
-            return DistressRfResolution::CrossBandNativeFallback {
-                hw_band: HwBand::SubGhz433,
-                preset: SosRendezvousPreset::for_433_native(),
-            };
-        }
     }
 
     DistressRfResolution::BleOnly
@@ -408,6 +401,19 @@ impl OpenInboxEntry {
         }
     }
 
+    /// Clamped display battery percentage (`A2` ruling): `0xFF` -> `None` (unknown), `101..=254`
+    /// -> `Some(100)`, while `self.batt_pct` preserves the raw wire value.
+    #[must_use]
+    pub const fn display_batt_pct(&self) -> Option<u8> {
+        if self.batt_pct == 0xFF {
+            None
+        } else if self.batt_pct > 100 {
+            Some(100)
+        } else {
+            Some(self.batt_pct)
+        }
+    }
+
     /// Borrow sanitized display text.
     #[must_use]
     pub fn text(&self) -> &str {
@@ -491,7 +497,28 @@ impl<const N: usize> OpenInboxRing<N> {
         };
 
         if N > 0 {
-            let idx = self.cursor % N;
+            let mut idx = self.cursor % N;
+            // N-03: Never let non-alarm verified Open frames evict an un-silenced, non-cancelled
+            // active `DISTRESS` alarm entry if any non-alarm slot is available.
+            if !alarm_active {
+                let cursor_protected = self
+                    .slots
+                    .get(idx)
+                    .is_some_and(|s| s.used && s.alarm_active && !s.cancelled);
+                if cursor_protected {
+                    for offset in 1..N {
+                        let cand = (idx + offset) % N;
+                        let protected = self
+                            .slots
+                            .get(cand)
+                            .is_some_and(|s| s.used && s.alarm_active && !s.cancelled);
+                        if !protected {
+                            idx = cand;
+                            break;
+                        }
+                    }
+                }
+            }
             if let Some(slot) = self.slots.get_mut(idx) {
                 *slot = entry;
             }
@@ -676,6 +703,18 @@ mod tests {
             }
         ));
 
+        // R-04: Generic DIY 433 board (no SKU default, no evidence) MUST stay BleOnly even past
+        // the 30 s outer bound (cross-band fallback fires only when a region IS resolved).
+        let diy_433 = DistressCascadeInput {
+            hw_band: HwBand::SubGhz433,
+            elapsed_since_activate_ms: 40_000,
+            ..base
+        };
+        assert_eq!(
+            evaluate_distress_cascade(diy_433),
+            DistressRfResolution::BleOnly
+        );
+
         // Cross-family mismatch: SubGhz433 hardware in US -> native 434.475 MHz fallback (never silent).
         let xband = DistressCascadeInput {
             hw_band: HwBand::SubGhz433,
@@ -728,6 +767,28 @@ mod tests {
             5_000
         ));
         assert!(!inbox.has_active_alarm());
+
+        // N-03: Four non-alarm verified Open frames MUST NOT evict an active un-silenced
+        // DISTRESS alarm entry in `OpenInboxRing<4>`.
+        let mut ring4: OpenInboxRing<4> = OpenInboxRing::new();
+        assert!(ring4.push_verified(OPEN_KIND_DISTRESS, src, inc, 0, 10, 75, None, "SOS", 1_000));
+        for i in 0..6u64 {
+            assert!(!ring4.push_verified(
+                OPEN_KIND_TEXT,
+                [0x10 + i as u8; 8],
+                [0; 8],
+                12,
+                0,
+                90,
+                None,
+                "chatter",
+                2_000 + i * 1_000
+            ));
+        }
+        assert!(
+            ring4.has_active_alarm(),
+            "non-alarm verified Open frames must never evict an active un-silenced DISTRESS alarm"
+        );
     }
 
     #[test]

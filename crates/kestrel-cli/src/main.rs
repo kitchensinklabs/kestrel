@@ -541,7 +541,7 @@ fn run_interactive_chat<R: BufRead, W: Write>(
     let tail = send_encrypted_cmd(reader, writer, sess, "tail")?;
     println!("[kestrel-chat] recent: {tail}");
     println!(
-        "[kestrel-chat] commands: <text> | /region <us915|eu868|eu868_1|au915|bench> | /dm <16hex> <text> | /pair <16hex> | /open <text> | /urgent <text> | /sos [test] | /sos-abort | /sos-cancel | /open-status | /open-silence | /peers | /tail | /status | /beacon | /quit"
+        "[kestrel-chat] commands: <text> | /region <us915|eu868|eu868_1|au915|bench> | /dm <16hex> <text> | /pair <16hex> | /open <text> | /urgent <text> | /sos [test] | /sos-abort | /sos-cancel | /sos-drop | /open-status | /open-silence | /peers | /tail | /status | /beacon | /quit"
     );
 
     let stdin = io::stdin();
@@ -577,6 +577,8 @@ fn run_interactive_chat<R: BufRead, W: Write>(
             "sos_abort".to_string()
         } else if trimmed == "/sos-cancel" {
             "sos_cancel".to_string()
+        } else if trimmed == "/sos-drop" {
+            "sos_drop_responder".to_string()
         } else if let Some(rest) = trimmed.strip_prefix("/open ") {
             format!("open_tx {}", rest.trim())
         } else if let Some(rest) = trimmed.strip_prefix("/urgent ") {

@@ -542,3 +542,56 @@ test("Open/SOS (0x6) SPA view: isolated from private chat, drill/key silent, 0x8
   assert.equal(rendered.includes("\u202E"), false);
   assert.equal(byId.get("openSosBannerTitle").textContent, "ACTIVE SOS DISTRESS ALARM (0x81)");
 });
+
+test("F-19: Open/SOS SPA command dispatch emits valid firmware bench-dev commands", async () => {
+  await __testHooks.disconnectAll();
+  const sent = [];
+  const prevDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const readable = new ReadableStream({ start() {} });
+  const writable = new WritableStream({
+    write(chunk) {
+      sent.push(new TextDecoder().decode(chunk));
+    },
+  });
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      serial: {
+        async requestPort() {
+          return {
+            async open() {},
+            async close() {},
+            readable,
+            writable,
+          };
+        },
+      },
+    },
+  });
+  try {
+    await __testHooks.connectSerial();
+    const acceptedCmds = [
+      "open_status",
+      "sos_arm",
+      "sos_arm test",
+      "sos_abort",
+      "sos_cancel",
+      "open_silence",
+      "sos_drop_responder",
+    ];
+    for (const cmd of acceptedCmds) {
+      await __testHooks.sendCommand(cmd);
+    }
+    const joined = sent.join("");
+    for (const cmd of acceptedCmds) {
+      assert.ok(joined.includes(`${cmd}\n`), `expected SPA to emit valid firmware command: ${cmd}`);
+    }
+  } finally {
+    await __testHooks.disconnectAll();
+    if (prevDesc) {
+      Object.defineProperty(globalThis, "navigator", prevDesc);
+    } else {
+      delete globalThis.navigator;
+    }
+  }
+});

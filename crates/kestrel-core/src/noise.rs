@@ -4,14 +4,16 @@
 //! directional symmetric + DH ratcheting (`DmSession`), SAS derivation,
 //! and domain-separated `ACK_RECEIPT`.
 
+use ed25519_dalek::{Signature, VerifyingKey};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::crypto::{
-    aead_decrypt, aead_encrypt_in_place, blake2s_256, blake2s_256_parts, hkdf_expand_32,
-    hkdf_expand_4, hkdf_extract, is_low_order_x25519, noise_hkdf_2, noise_hkdf_3, x25519_dh,
-    x25519_public, CryptoError,
+    aead_decrypt, aead_encrypt_in_place, blake2s_256, blake2s_256_parts, derive_node_id,
+    hkdf_expand_32, hkdf_expand_4, hkdf_extract, is_low_order_x25519, noise_hkdf_2, noise_hkdf_3,
+    x25519_dh, x25519_public, CryptoError,
 };
+use crate::open::OpenIdentity;
 use crate::wire::{
     immutable_header_slice, FrameHeader, FrameType, AEAD_TAG_LEN, HEADER_LEN, LORA_MAX_FRAME_LEN,
 };
@@ -210,6 +212,8 @@ pub struct NoiseHandshake {
     local_node_id: [u8; 8],
     #[zeroize(skip)]
     remote_node_id: [u8; 8],
+    #[zeroize(skip)]
+    rescue_incident_id: [u8; 8],
     local_x_priv: [u8; 32],
     #[zeroize(skip)]
     local_x_pub: [u8; 32],
@@ -290,6 +294,7 @@ impl NoiseHandshake {
         Ok(Self {
             local_node_id: *local.node_id(),
             remote_node_id,
+            rescue_incident_id: [0u8; 8],
             local_x_priv: *local.x_priv(),
             local_x_pub: *local.x_pub(),
             remote_x_pub,
@@ -301,6 +306,189 @@ impl NoiseHandshake {
             psk,
             ss,
         })
+    }
+
+    /// Initialize an RFC-0003 §6.4 (`R-01`) post-SOS rescue `Noise_IK` **initiator** targeting a
+    /// victim's unlinkable `(open_src_id, incident_id, open_pub, open_x25519)` learned solely from
+    /// a verified `DISTRESS` / `DISTRESS_KEY` beacon.
+    ///
+    /// Domain-separated with 72-byte prologue `"kestrel-v1-sos-h" || initiator_node_id ||
+    /// victim_open_src_id || incident_id || victim_open_ed_pub` so rescue handshakes can never
+    /// collide with private node-identity handshakes or replay across victims or incidents.
+    pub fn new_open_rescue_initiator(
+        local: &crate::crypto::NodeIdentity,
+        victim_open_src_id: [u8; 8],
+        incident_id: [u8; 8],
+        victim_open_ed_pub: [u8; 32],
+        victim_open_x_pub: [u8; 32],
+        ephemeral_priv: [u8; 32],
+    ) -> Result<Self, CryptoError> {
+        if is_low_order_x25519(&victim_open_x_pub) {
+            return Err(CryptoError::WeakX25519Key);
+        }
+        let e_pub = x25519_public(&ephemeral_priv)?;
+        let mut ss = SymmetricState::new(b"Noise_IK_25519_ChaChaPoly_BLAKE2s");
+        let mut prologue = [0u8; 16 + 8 + 8 + 8 + 32];
+        prologue[0..16].copy_from_slice(b"kestrel-v1-sos-h");
+        prologue[16..24].copy_from_slice(local.node_id());
+        prologue[24..32].copy_from_slice(&victim_open_src_id);
+        prologue[32..40].copy_from_slice(&incident_id);
+        prologue[40..72].copy_from_slice(&victim_open_ed_pub);
+        ss.mix_hash(&prologue);
+        ss.mix_hash(&victim_open_x_pub);
+        Ok(Self {
+            local_node_id: *local.node_id(),
+            remote_node_id: victim_open_src_id,
+            rescue_incident_id: incident_id,
+            local_x_priv: *local.x_priv(),
+            local_x_pub: *local.x_pub(),
+            remote_x_pub: victim_open_x_pub,
+            initiator: true,
+            stage: HandshakeStage::Init,
+            e_priv: ephemeral_priv,
+            e_pub,
+            re_pub: None,
+            psk: None,
+            ss,
+        })
+    }
+
+    /// Initialize an RFC-0003 §6.4 (`R-01`) post-SOS rescue `Noise_IK` **responder** using the
+    /// victim's dedicated `OpenIdentity::open_x_priv()` bound to the active `incident_id`, without
+    /// requiring the initiating SAR responder to be present in the victim's keystore beforehand.
+    pub fn new_open_rescue_responder(
+        victim_open: &OpenIdentity,
+        incident_id: [u8; 8],
+        remote_node_id: [u8; 8],
+        ephemeral_priv: [u8; 32],
+    ) -> Result<Self, CryptoError> {
+        let e_pub = x25519_public(&ephemeral_priv)?;
+        let mut ss = SymmetricState::new(b"Noise_IK_25519_ChaChaPoly_BLAKE2s");
+        let mut prologue = [0u8; 16 + 8 + 8 + 8 + 32];
+        prologue[0..16].copy_from_slice(b"kestrel-v1-sos-h");
+        prologue[16..24].copy_from_slice(&remote_node_id);
+        prologue[24..32].copy_from_slice(victim_open.open_src_id());
+        prologue[32..40].copy_from_slice(&incident_id);
+        prologue[40..72].copy_from_slice(victim_open.open_pub());
+        ss.mix_hash(&prologue);
+        ss.mix_hash(victim_open.open_x25519());
+        Ok(Self {
+            local_node_id: *victim_open.open_src_id(),
+            remote_node_id,
+            rescue_incident_id: incident_id,
+            local_x_priv: *victim_open.open_x_priv(),
+            local_x_pub: *victim_open.open_x25519(),
+            remote_x_pub: [0u8; 32],
+            initiator: false,
+            stage: HandshakeStage::Init,
+            e_priv: ephemeral_priv,
+            e_pub,
+            re_pub: None,
+            psk: None,
+            ss,
+        })
+    }
+
+    /// Initiator writes a self-certified RFC-0003 §6.4 rescue Msg1 bound to the 20-byte immutable
+    /// frame header (`frame[6..26]`), encrypting `local.ed_pub() || Ed25519.Sign("kestrel-v1-sos-bind"
+    /// || local.x_pub() || victim_open_src_id || incident_id)` inside the AEAD payload (`192 B`
+    /// Noise body; `219 B` total LoRa wire frame).
+    pub fn write_open_rescue_msg1_bound(
+        &mut self,
+        local: &crate::crypto::NodeIdentity,
+        imm_hdr_20: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, CryptoError> {
+        if !self.initiator || self.stage != HandshakeStage::Init {
+            return Err(CryptoError::InvalidHandshakeState);
+        }
+        let mut bind_msg = [0u8; 19 + 32 + 8 + 8];
+        bind_msg[0..19].copy_from_slice(b"kestrel-v1-sos-bind");
+        bind_msg[19..51].copy_from_slice(local.x_pub());
+        bind_msg[51..59].copy_from_slice(&self.remote_node_id);
+        bind_msg[59..67].copy_from_slice(&self.rescue_incident_id);
+        let sig = local.sign(&bind_msg);
+        let mut payload = [0u8; 96];
+        payload[0..32].copy_from_slice(local.ed_pub());
+        payload[32..96].copy_from_slice(&sig);
+        self.write_msg1_bound(imm_hdr_20, &payload, out)
+    }
+
+    /// Responder transactionally reads and self-certifies an RFC-0003 §6.4 rescue Msg1 bound to
+    /// `imm_hdr_20` and `incident_id`, returning the authenticated `(remote_ed_pub, remote_x_pub)`
+    /// pair ONLY after Noise AEAD, low-order key rejection, `derive_node_id(remote_ed_pub) ==
+    /// remote_node_id`, and strict Ed25519 per-incident binding verification all succeed.
+    pub fn read_open_rescue_msg1_bound(
+        &mut self,
+        imm_hdr_20: &[u8],
+        msg: &[u8],
+    ) -> Result<([u8; 32], [u8; 32]), CryptoError> {
+        if imm_hdr_20.len() != 20 {
+            return Err(CryptoError::TruncatedFrame);
+        }
+        if self.initiator || self.stage != HandshakeStage::Init || msg.len() < 32 + 48 + 96 + 16 {
+            return Err(CryptoError::InvalidHandshakeState);
+        }
+        let mut re = [0u8; 32];
+        re.copy_from_slice(msg.get(..32).ok_or(CryptoError::TruncatedFrame)?);
+        if is_low_order_x25519(&re) {
+            return Err(CryptoError::WeakX25519Key);
+        }
+        let mut cand_ss = self.ss.clone();
+        cand_ss.mix_hash(imm_hdr_20);
+        cand_ss.mix_hash(&re);
+        let mut es = x25519_dh(&self.local_x_priv, &re)?;
+        cand_ss.mix_key(&es);
+        es.zeroize();
+
+        let mut rs_dec = [0u8; 32];
+        let rs_ct = msg.get(32..80).ok_or(CryptoError::TruncatedFrame)?;
+        let n_rs = cand_ss.decrypt_and_hash(rs_ct, &mut rs_dec)?;
+        if n_rs != 32 || is_low_order_x25519(&rs_dec) {
+            rs_dec.zeroize();
+            return Err(CryptoError::WeakX25519Key);
+        }
+        let mut ss_dh = x25519_dh(&self.local_x_priv, &rs_dec)?;
+        cand_ss.mix_key(&ss_dh);
+        ss_dh.zeroize();
+
+        let p_ct = msg.get(80..).ok_or(CryptoError::TruncatedFrame)?;
+        let mut payload = [0u8; 112];
+        let p_len = cand_ss.decrypt_and_hash(p_ct, &mut payload)?;
+        if p_len != 96 {
+            rs_dec.zeroize();
+            payload.zeroize();
+            return Err(CryptoError::TruncatedFrame);
+        }
+        let mut remote_ed_pub = [0u8; 32];
+        let mut sig_bytes = [0u8; 64];
+        remote_ed_pub.copy_from_slice(&payload[0..32]);
+        sig_bytes.copy_from_slice(&payload[32..96]);
+        payload.zeroize();
+
+        let derived_id = derive_node_id(&remote_ed_pub)?;
+        if derived_id.ct_eq(&self.remote_node_id).unwrap_u8() == 0 {
+            rs_dec.zeroize();
+            return Err(CryptoError::NodeIdMismatch);
+        }
+        let vk =
+            VerifyingKey::from_bytes(&remote_ed_pub).map_err(|_| CryptoError::InvalidSignature)?;
+        let mut bind_msg = [0u8; 19 + 32 + 8 + 8];
+        bind_msg[0..19].copy_from_slice(b"kestrel-v1-sos-bind");
+        bind_msg[19..51].copy_from_slice(&rs_dec);
+        bind_msg[51..59].copy_from_slice(&self.local_node_id);
+        bind_msg[59..67].copy_from_slice(&self.rescue_incident_id);
+        let sig = Signature::from_bytes(&sig_bytes);
+        if vk.verify_strict(&bind_msg, &sig).is_err() {
+            rs_dec.zeroize();
+            return Err(CryptoError::InvalidSignature);
+        }
+
+        self.remote_x_pub = rs_dec;
+        self.re_pub = Some(re);
+        self.ss = cand_ss;
+        self.stage = HandshakeStage::Msg1Done;
+        Ok((remote_ed_pub, rs_dec))
     }
 
     /// Initiator writes Noise_IK message 1 (`e, es, s, ss` + encrypted payload).
