@@ -43,10 +43,14 @@ struct Sh {
     dio1: Cell<bool>,
     cad_busy: Cell<bool>,
     cad_log: RefCell<Vec<u64>>,
+    fail_spi: Cell<bool>,
 }
 struct Bus(Rc<Sh>);
 impl Sx126xBus for Bus {
     fn spi_transfer_in_place(&mut self, buf: &mut [u8]) -> Result<(), RadioError> {
+        if self.0.fail_spi.get() {
+            return Err(RadioError::HardwareFault);
+        }
         match buf.first().copied().unwrap_or(0) {
             0x1D => {
                 let addr = u16::from_be_bytes([buf[1], buf[2]]);
@@ -4501,8 +4505,12 @@ fn pr3_open_sos_end_to_end_backstops() {
         "F-06: unverified rescue DM MUST be tagged SOS? (unverified/amber)"
     );
     assert!(
-        victim.node.dm_session_sas(&rescuer_id_bytes).is_some(),
-        "rescuer DM session must be installed on victim"
+        victim.node.has_open_rescue_dm_session(&rescuer_id_bytes),
+        "rescuer open-rescue DM session must be installed on victim"
+    );
+    assert!(
+        victim.node.dm_session_sas(&rescuer_id_bytes).is_none(),
+        "D5: rescue-only peer must remain invisible to private dm_session_sas()"
     );
 
     // F-05 + M15 kill: Advance >10 min idle (past RECENT_UNPINNED_SESSION_PROTECT_MS) and flood
@@ -4552,7 +4560,7 @@ fn pr3_open_sos_end_to_end_backstops() {
         );
     }
     assert!(
-        victim.node.dm_session_sas(&rescuer_id_bytes).is_some(),
+        victim.node.has_open_rescue_dm_session(&rescuer_id_bytes),
         "F-05: SOS-protected rescuer session MUST survive >10 min idle + stranger flood"
     );
     assert!(
@@ -4563,7 +4571,7 @@ fn pr3_open_sos_end_to_end_backstops() {
     // Explicit victim drop removes unpinned rescuer session, cools rescuer 300 s, reopens window.
     assert!(victim.drop_sos_responder_and_reopen(t_idle + 2_000));
     assert!(
-        victim.node.dm_session_sas(&rescuer_id_bytes).is_none(),
+        !victim.node.has_open_rescue_dm_session(&rescuer_id_bytes),
         "drop_sos_responder_and_reopen must remove unpinned rescuer DM session"
     );
     assert!(
@@ -5339,6 +5347,41 @@ fn pr3_open_sos_widened_4_0a_and_r01_open_x25519_backstops() {
         .expect("Gate 6: victim reply SOS_DM_DATA must transmit under (open_src_id, open_epoch) on 869.525 MHz")
         .clone();
     assert_eq!(victim.lora_cfg.frequency_hz, 869_525_000);
+    // D5 isolation check: rescue-only peer MUST NOT show up as a private session or SAS.
+    assert!(!victim.node.has_dm_session(&sar_id));
+    assert!(victim.node.dm_session_sas(&sar_id).is_none());
+    assert!(victim.node.has_open_rescue_dm_session(&sar_id));
+    // B-2 backstop: on-device keyboard `send_composed_message` AND handheld `trigger_action_button`
+    // MUST also allow pre-region rescue DM replies to the established responder on 869.525 MHz!
+    victim.selected_peer = Some(sar_id);
+    sh.now.set(46_300);
+    victim.send_composed_message("On-device keyboard SOS reply");
+    sh.now.set(46_350);
+    victim.poll();
+    assert!(
+        take_tx(&sh).iter().any(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN).is_ok_and(|h| {
+                h.frame_type == FrameType::DmData
+                    && h.src_id == v_open_id
+                    && h.epoch == v_open_epoch
+            })
+        }),
+        "B-2: on-device send_composed_message must transmit pre-region rescue DM"
+    );
+    sh.now.set(46_400);
+    victim.trigger_action_button("grp", "Btn SOS ping");
+    sh.now.set(46_450);
+    victim.poll();
+    assert!(
+        take_tx(&sh).iter().any(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN).is_ok_and(|h| {
+                h.frame_type == FrameType::DmData
+                    && h.src_id == v_open_id
+                    && h.epoch == v_open_epoch
+            })
+        }),
+        "B-2: handheld trigger_action_button must transmit pre-region rescue DM"
+    );
     let dm_rep_sar = sar_node.on_rx_frame(
         &v_dm,
         5.0,
@@ -5429,6 +5472,67 @@ fn pr3_open_sos_widened_4_0a_and_r01_open_x25519_backstops() {
         source: AssumedRegionSource::SkuDefault,
         preset: RegionProfile::for_region(RegionId::Eu868SubG3).sos_rendezvous(),
     };
+    // B-5 (kills mutant A04b): When BOTH a lower-index `SosRescueDm` slot AND a higher-index
+    // `SosEmergency` slot are ready at the same timestamp, `drain_tx_queue` MUST pick
+    // `SosEmergency` (`DISTRESS`) FIRST, and in a full 16-slot `SosRescueDm` queue `DISTRESS`
+    // MUST evict a rescue DM slot rather than dropping!
+    let t_prio = 58_000;
+    sh.now.set(t_prio);
+    victim
+        .tx_queue
+        .iter_mut()
+        .for_each(|s| *s = PendingTx::empty());
+    let _ = take_tx(&sh);
+    assert!(victim.enqueue_open_sos_frame(
+        b"RESCUE-LOWER-PRIO",
+        eu_res,
+        t_prio,
+        "SOS_DM_DATA",
+        TxClass::SosRescueDm,
+    ));
+    assert!(victim.enqueue_open_distress_frame(b"DISTRESS-HIGHER-PRIO", eu_res, t_prio, "SOS_TX",));
+    victim.drain_tx_queue(t_prio);
+    let prio_first = take_tx(&sh);
+    assert_eq!(prio_first.len(), 1);
+    assert_eq!(
+        prio_first[0].as_slice(),
+        b"DISTRESS-HIGHER-PRIO",
+        "B-5 (A04b): SosEmergency MUST drain strictly ahead of a lower-index ready SosRescueDm"
+    );
+    victim.drain_tx_queue(t_prio + 10);
+    let prio_second = take_tx(&sh);
+    assert_eq!(prio_second.len(), 1);
+    assert_eq!(prio_second[0].as_slice(), b"RESCUE-LOWER-PRIO");
+    // Full 16-slot SosRescueDm queue: SosEmergency must evict a rescue DM slot and air first!
+    for i in 0..16u64 {
+        assert!(victim.enqueue_open_sos_frame(
+            b"RESCUE-FILL",
+            eu_res,
+            t_prio + 50 + i,
+            "SOS_DM_DATA",
+            TxClass::SosRescueDm,
+        ));
+    }
+    assert!(
+        victim.enqueue_open_distress_frame(
+            b"DISTRESS-EVICTS-RESCUE",
+            eu_res,
+            t_prio + 50,
+            "SOS_TX",
+        ),
+        "B-5: SosEmergency must preempt a SosRescueDm slot when tx_queue is full"
+    );
+    victim.drain_tx_queue(t_prio + 50);
+    assert_eq!(
+        take_tx(&sh)[0].as_slice(),
+        b"DISTRESS-EVICTS-RESCUE",
+        "B-5: evicted-in SosEmergency must drain ahead of remaining SosRescueDm slots"
+    );
+    victim
+        .tx_queue
+        .iter_mut()
+        .for_each(|s| *s = PendingTx::empty());
+
     let t_ledger = 59_000;
     sh.now.set(t_ledger);
     victim.record_sos_rendezvous_tx_ms(t_ledger, 295_000); // > 80% of 360_000 ms, < 100% SOS cap
@@ -5672,17 +5776,47 @@ fn pr3_open_sos_widened_4_0a_and_r01_open_x25519_backstops() {
             .any(|&(reg, _, _)| reg == expected_g3_reg),
         "Neon-2 Catch 1: SOS_ACK must transmit on G3 (869.525 MHz)"
     );
+    // Re-ACK home gate check: delivering the SAME want_ack rescue DM again past re-ACK cooldown
+    // while G1 home budget is still exhausted MUST also emit SOS_ACK on G3 with zero G1 charge!
+    sh_g1.tx_rf_params.borrow_mut().clear();
+    sh_g1.now.set(19_600);
+    rf_rx(&mut g1_v, &sh_g1, &d_dm_f[..d_dm_len]);
+    sh_g1.now.set(19_800);
+    g1_v.poll();
+    let reack_out = take_tx(&sh_g1);
+    assert!(
+        reack_out.iter().any(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::AckReceipt && h.src_id == g1_open_id)
+        }),
+        "Re-ACK home gate: duplicate want_ack rescue DM with exhausted G1 home budget MUST still emit SOS_ACK on G3"
+    );
+    assert_eq!(
+        g1_v.node.duty_cycle().total_tx_ms(),
+        g1_home_before_ack,
+        "Re-ACK home gate: rescue re-ACK MUST NOT charge G1 home duty ledger"
+    );
+    assert!(
+        !sh_g1.tx_rf_params.borrow().is_empty()
+            && sh_g1
+                .tx_rf_params
+                .borrow()
+                .iter()
+                .all(|&(reg, _, _)| reg == expected_g3_reg),
+        "Re-ACK home gate: rescue re-ACK must transmit strictly on G3"
+    );
 
-    // Catch 2: Victim sends 2 reliable rescue DMs that never get ACKed -> retries MUST transmit
-    // on G3 (869.525 MHz, NEVER home G1 868.1 MHz!), and 2-failure exhaustion MUST emit ZERO
-    // private `node_id` Msg1 and preserve the coexisting private session!
+    // Catch 2 (D1 + kills mutant M04): Victim sends 2 reliable rescue DMs that never get ACKed ->
+    // all 3 attempts per DM (initial + retry #2 + retry #3) MUST transmit on G3 (869.525 MHz,
+    // NEVER home G1 868.1 MHz!), and 2-failure exhaustion MUST emit ZERO private `node_id` Msg1
+    // and preserve the coexisting private session!
     let mut d_hex_b = [0u8; 16];
     encode_hex_8(&dual_id, &mut d_hex_b);
     let d_hex = core::str::from_utf8(&d_hex_b).unwrap();
     let v_priv_id = *g1_v.node.identity().node_id();
     for msg_idx in 0..2u32 {
         sh_g1.tx_rf_params.borrow_mut().clear();
-        let t_send = 20_000 + u64::from(msg_idx) * 35_000;
+        let t_send = 22_000 + u64::from(msg_idx) * 35_000;
         sh_g1.now.set(t_send);
         let rep = comp_cmd(
             &mut g1_v,
@@ -5697,6 +5831,17 @@ fn pr3_open_sos_widened_4_0a_and_r01_open_x25519_backstops() {
             g1_v.poll();
         }
         let sent_frames = take_tx(&sh_g1);
+        let rescue_dm_tx_count = sent_frames
+            .iter()
+            .filter(|f| {
+                FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                    .is_ok_and(|h| h.frame_type == FrameType::DmData && h.src_id == g1_open_id)
+            })
+            .count();
+        assert!(
+            rescue_dm_tx_count >= 3,
+            "D1 / M04: expected initial + 2 retries (>= 3 rescue DM_DATA TXs), got {rescue_dm_tx_count}"
+        );
         assert!(
             !sent_frames.iter().any(|f| {
                 FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
@@ -5704,20 +5849,37 @@ fn pr3_open_sos_widened_4_0a_and_r01_open_x25519_backstops() {
             }),
             "Neon-2 Catch 2: rescue DM exhaustion MUST NEVER leak private node_id Msg1"
         );
-        // Every transmitted DM_DATA retry for g1_open_id must have aired on G3 (869.525 MHz)!
+        // Non-empty check (D1) + every transmitted retry MUST have aired on G3 (869.525 MHz)!
         assert!(
-            sh_g1
-                .tx_rf_params
-                .borrow()
-                .iter()
-                .all(|&(reg, _, _)| reg == expected_g3_reg),
-            "Neon-2 Catch 2: configured G1 rescue DM retries MUST air on G3, never home G1"
+            !sh_g1.tx_rf_params.borrow().is_empty()
+                && sh_g1
+                    .tx_rf_params
+                    .borrow()
+                    .iter()
+                    .all(|&(reg, _, _)| reg == expected_g3_reg),
+            "Neon-2 Catch 2 / M04: configured G1 rescue DM retries MUST air on G3, never home G1"
         );
     }
+    // D6: Enqueue pre-cancel SOS_TX + SosRescueDm slots and verify cancel purges both!
+    assert!(g1_v.enqueue_open_distress_frame(b"STALE-SOS-TX", eu_res, 96_000, "SOS_TX"));
+    assert!(g1_v.enqueue_open_sos_frame(
+        b"STALE-RESCUE-DM",
+        eu_res,
+        96_000,
+        "SOS_DM_DATA",
+        TxClass::SosRescueDm
+    ));
     // Catch 4: Coexisting private session with `dual_id` MUST survive rescue exhaustion & cancel!
     assert!(
         g1_v.cancel_sos_incident(95_000),
         "explicit cancel must succeed"
+    );
+    assert!(
+        !g1_v
+            .tx_queue
+            .iter()
+            .any(|s| s.used && (s.tag == "SOS_TX" || s.tx_class.is_sos_rescue_dm())),
+        "D6: cancel_sos_incident MUST purge queued SOS_TX and SosRescueDm slots"
     );
     assert!(
         !g1_v.node.has_open_rescue_dm_session(&dual_id),
@@ -5726,5 +5888,83 @@ fn pr3_open_sos_widened_4_0a_and_r01_open_x25519_backstops() {
     assert!(
         g1_v.node.dm_session_sas(&dual_id).is_some(),
         "Neon-2 Catch 4: cancel + rescue exhaustion MUST preserve coexisting private session"
+    );
+
+    // NEW-3 backstop: After SOS completes on an unset board (boot drive 8 dBm -> 14 dBm SOS),
+    // setting a region profile MUST restore/preserve the original 8 dBm drive, never 14 dBm!
+    let (mut unset_drv, sh_drv) = boot_with_seed(None, [0xE5; 32]);
+    let orig_boot_drive = unset_drv.lora_cfg.tx_power_dbm;
+    assert_eq!(orig_boot_drive, 8);
+    unset_drv.set_sku_default_region(Some(RegionId::Us915Wide500k));
+    assert!(unset_drv.arm_sos_countdown(false, 1_000));
+    sh_drv.now.set(11_100);
+    unset_drv.poll();
+    // Next activation-burst DISTRESS beacon fires at +30 s (past 15 s outer-bound cascade),
+    // retuning the unset board onto the SOS rendezvous preset (+14 dBm drive).
+    sh_drv.now.set(42_000);
+    unset_drv.poll();
+    sh_drv.now.set(43_500);
+    unset_drv.poll();
+    assert_eq!(unset_drv.lora_cfg.tx_power_dbm, 14);
+    assert!(unset_drv.cancel_sos_incident(45_000));
+    for step in 0..4u64 {
+        sh_drv.now.set(45_100 + step * 65_000);
+        unset_drv.poll();
+    }
+    let _ = unset_drv.set_region_profile(RegionProfile::for_region(RegionId::Eu868SubG1), 300_000);
+    assert_eq!(
+        unset_drv.lora_cfg.tx_power_dbm, orig_boot_drive,
+        "NEW-3: unset board post-SOS set_region_profile MUST NOT inherit 14 dBm SOS drive"
+    );
+
+    // F-09 backstop: transient SPI configure() error during SOS retune MUST fail closed
+    // (`radio_ready = false`, zero TX), then self-recover cleanly once the bus recovers (>= 5 s)!
+    let (mut f09_app, sh_f09) = boot_with_seed(Some(1), [0xE6; 32]);
+    let _ = f09_app.set_region_profile(RegionProfile::for_region(RegionId::Eu868SubG1), 1_000);
+    let _ = take_tx(&sh_f09);
+    assert!(f09_app.arm_sos_countdown(false, 2_000));
+    sh_f09.now.set(12_100);
+    sh_f09.fail_spi.set(true);
+    let tx_before_fault = sh_f09.set_tx.get();
+    f09_app.poll();
+    assert!(
+        !f09_app.radio_ready,
+        "F-09: failed SOS retune configure() MUST fail closed (radio_ready = false)"
+    );
+    assert_eq!(
+        sh_f09.set_tx.get(),
+        tx_before_fault,
+        "F-09: failed retune MUST emit zero RF frames"
+    );
+    sh_f09.fail_spi.set(false);
+    sh_f09.now.set(18_500);
+    f09_app.poll();
+    assert!(
+        f09_app.radio_ready,
+        "F-09: bounded 5 s self-recovery MUST restore radio_ready once transient bus error clears"
+    );
+
+    // NEW-E1 backstop: lazy `open_sos.bin` persistence decouples `open_epoch` from `node.epoch`
+    // across normal non-SOS reboots (zero wasted boot flash commits too!).
+    let mut mem_store = St::default();
+    let mut rng_e1 = Rng([0x11; 32], 0);
+    let eng_boot1 = kestrel_node::open_sos::OpenSosEngine::boot_from_storage(
+        &mut mem_store,
+        &mut rng_e1,
+        1_000,
+    )
+    .unwrap();
+    assert!(!eng_boot1.was_persisted_on_boot());
+    assert_eq!(eng_boot1.persisted_state().open_epoch, 1);
+    let eng_boot2 = kestrel_node::open_sos::OpenSosEngine::boot_from_storage(
+        &mut mem_store,
+        &mut rng_e1,
+        2_000,
+    )
+    .unwrap();
+    assert_eq!(
+        eng_boot2.persisted_state().open_epoch,
+        1,
+        "NEW-E1: non-SOS reboots must NOT advance open_epoch in lockstep with private node.epoch"
     );
 }

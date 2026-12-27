@@ -3583,12 +3583,30 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         acked_seq: u32,
         sack_bitmap: u16,
     ) -> u8 {
+        self.acknowledge_with_sack_kind(peer_id, acked_epoch, acked_seq, sack_bitmap, false)
+    }
+
+    /// Cancel pending reliable DM(s) matching `(peer_id, acked_epoch, acked_seq / sack_bitmap)`
+    /// strictly within the matching session kind (`is_open_rescue`) so private ACKs never cancel
+    /// rescue DMs (and vice versa).
+    pub fn acknowledge_with_sack_kind(
+        &mut self,
+        peer_id: [u8; 8],
+        acked_epoch: u16,
+        acked_seq: u32,
+        sack_bitmap: u16,
+        is_open_rescue: bool,
+    ) -> u8 {
         if acked_epoch == 0 || acked_seq == 0 {
             return 0;
         }
         let mut cleared = 0u8;
         for slot in &mut self.slots {
-            if !slot.used || slot.peer_id != peer_id || slot.epoch != acked_epoch {
+            if !slot.used
+                || slot.is_open_rescue != is_open_rescue
+                || slot.peer_id != peer_id
+                || slot.epoch != acked_epoch
+            {
                 continue;
             }
             let matched = if slot.seq == acked_seq {
