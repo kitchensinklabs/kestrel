@@ -5472,11 +5472,18 @@ fn pr3_open_sos_widened_4_0a_and_r01_open_x25519_backstops() {
         victim.sos_rendezvous_used_ms() >= 295_000,
         "cancel + re-activate inside 60 min MUST NOT reset rolling rendezvous duty ledger"
     );
-    victim.tick_sos_rendezvous_ledger(t_ledger + 3_700_000);
+    // 13 buckets (12 closed + 1 open = 60..65 min conservative rolling window): at 59 min old
+    // spend MUST still be counted (never drops early at 55..60 min); past 65 min it decays to 0!
+    victim.tick_sos_rendezvous_ledger(t_ledger + 3_550_000);
+    assert!(
+        victim.sos_rendezvous_used_ms() >= 295_000,
+        "13-bucket conservative rolling ledger must NOT drop spend before 60 full minutes"
+    );
+    victim.tick_sos_rendezvous_ledger(t_ledger + 3_950_000);
     assert_eq!(
         victim.sos_rendezvous_used_ms(),
         0,
-        "rolling 60-minute rendezvous ledger must decay old spend after 1 hour"
+        "rolling 60..65-minute rendezvous ledger must decay old spend past 65 min"
     );
 
     // Duet-two catch 3: Same-band guard (`EU868_G3` home == `869.525 MHz` rendezvous): combined
@@ -5492,5 +5499,232 @@ fn pr3_open_sos_widened_4_0a_and_r01_open_x25519_backstops() {
     assert!(
         !take_tx(&sh_g3).iter().any(|f| f == b"ORD-G3-OVER-10PCT"),
         "EU868_G3 home: ordinary TX + SOS spend MUST NEVER exceed 10% (360 s/h) combined ceiling"
+    );
+
+    // Neon-2 re-audit catches 1, 2, 4: configured EU868_G1 (1% home) victim with a COEXISTING
+    // private session AND an open_x25519 rescue session to the same peer:
+    //  - Catch 1: With G1 home duty exhausted, inbound want_ack rescue DM STILL emits SOS_ACK on
+    //    G3 (869.525 MHz) without touching G1 home duty!
+    //  - Catch 2: Reliable rescue DM retry fires on G3 (869.525 MHz, NEVER home G1 868.1 MHz!),
+    //    and 2-failure exhaustion leaks ZERO private node_id Msg1 and keeps the private session!
+    //  - Catch 4: Cancelling SOS demotes/removes ONLY the rescue session, leaving the coexisting
+    //    private session untouched!
+    let (mut g1_v, sh_g1) = boot_with_seed(Some(1), [0xD1; 32]);
+    let _ = g1_v.set_region_profile(RegionProfile::for_region(RegionId::Eu868SubG1), 1_000);
+    let mut comp_g1 = pair_comp(&mut g1_v, &sh_g1, 0xD7);
+    let _ = take_tx(&sh_g1);
+    let dual_peer_id_obj =
+        kestrel_core::crypto::NodeIdentity::from_seeds([0xD2; 32], [0xD3; 32]).unwrap();
+    let mut dual_peer =
+        KestrelNode::<16, 8, 2>::new(dual_peer_id_obj, NodeRole::Client, 1, 1_000).unwrap();
+    let dual_id = *dual_peer.identity().node_id();
+    g1_v.node
+        .keystore_mut()
+        .pin_peer(
+            dual_id,
+            *dual_peer.identity().ed_pub(),
+            *dual_peer.identity().x_pub(),
+        )
+        .unwrap();
+    // Install a coexisting PRIVATE session with `dual_id` and mark it locally engaged!
+    let mut hs_priv_i = NoiseHandshake::new(
+        dual_peer.identity(),
+        *g1_v.node.identity().node_id(),
+        *g1_v.node.identity().ed_pub(),
+        *g1_v.node.identity().x_pub(),
+        true,
+        [0xD4; 32],
+        None,
+    )
+    .unwrap();
+    let mut hs_priv_r = NoiseHandshake::new(
+        g1_v.node.identity(),
+        dual_id,
+        *dual_peer.identity().ed_pub(),
+        *dual_peer.identity().x_pub(),
+        false,
+        [0xD5; 32],
+        None,
+    )
+    .unwrap();
+    let mut pm1 = [0u8; 160];
+    let pm1_len = hs_priv_i.write_msg1(&[], &mut pm1).unwrap();
+    let mut p_pt = [0u8; 32];
+    hs_priv_r.read_msg1(&pm1[..pm1_len], &mut p_pt).unwrap();
+    let mut pm2 = [0u8; 96];
+    let (_, priv_sess_r) = hs_priv_r.write_msg2(&[], &mut pm2).unwrap();
+    g1_v.node
+        .install_dm_session_at(dual_id, priv_sess_r, 2_000)
+        .unwrap();
+    assert!(g1_v.node.mark_dm_session_local_engaged(&dual_id, 2_000));
+
+    // Activate SOS on configured EU868_G1 victim, establish rescue session with `dual_id`.
+    assert!(g1_v.arm_sos_countdown(false, 5_000));
+    sh_g1.now.set(15_100);
+    g1_v.poll();
+    let _ = take_tx(&sh_g1);
+    let (g1_open_id, g1_open_ed, g1_open_x) = {
+        let oid = g1_v.open_identity.as_ref().unwrap();
+        (*oid.open_src_id(), *oid.open_pub(), *oid.open_x25519())
+    };
+    let g1_inc_id = g1_v.open_sos().persisted_state().incident_id;
+    let mut hs_d_resc = NoiseHandshake::new_open_rescue_initiator(
+        dual_peer.identity(),
+        g1_open_id,
+        g1_inc_id,
+        g1_open_ed,
+        g1_open_x,
+        [0xD6; 32],
+    )
+    .unwrap();
+    let d_m1_hdr = FrameHeader {
+        hop_limit: 3,
+        transit_flags: 0,
+        next_hop: 0,
+        relay_id: 0,
+        frame_type: FrameType::DmHandshake,
+        hop_start: 3,
+        want_ack: false,
+        ok_to_bridge: false,
+        is_broadcast: false,
+        qos_class: 1,
+        src_id: dual_id,
+        dst_tag: [g1_open_id[0], g1_open_id[1], g1_open_id[2], g1_open_id[3]],
+        epoch: 1,
+        seq: 5,
+    };
+    let mut d_m1_f = [0u8; LORA_MAX_FRAME_LEN];
+    d_m1_hdr.encode(&mut d_m1_f).unwrap();
+    let d_imm = d_m1_f[6..HEADER_LEN].to_vec();
+    let mut d_m1_b = [0u8; 220];
+    let d_m1_len = hs_d_resc
+        .write_open_rescue_msg1_bound(dual_peer.identity(), &d_imm, &mut d_m1_b)
+        .unwrap();
+    d_m1_f[HEADER_LEN] = 1;
+    d_m1_f[HEADER_LEN + 1..HEADER_LEN + 1 + d_m1_len].copy_from_slice(&d_m1_b[..d_m1_len]);
+    sh_g1.now.set(16_000);
+    rf_rx(&mut g1_v, &sh_g1, &d_m1_f[..HEADER_LEN + 1 + d_m1_len]);
+    sh_g1.now.set(16_900);
+    g1_v.poll();
+    let d_m2 = take_tx(&sh_g1)
+        .into_iter()
+        .find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN).is_ok_and(|h| {
+                h.frame_type == FrameType::DmHandshake
+                    && h.src_id == g1_open_id
+                    && f.get(HEADER_LEN) == Some(&2)
+            })
+        })
+        .expect("configured G1 victim must emit SOS_DM_MSG2");
+    let mut d_pt = [0u8; 32];
+    let (_, d_sess) = hs_d_resc
+        .try_read_msg2_bound(&d_m2[6..HEADER_LEN], &d_m2[HEADER_LEN + 1..], &mut d_pt)
+        .unwrap();
+    dual_peer
+        .install_dm_session_at(g1_open_id, d_sess, 17_000)
+        .unwrap();
+
+    // Catch 1: Exhaust G1 HOME duty budget (36_000 ms), then deliver want_ack rescue DM ->
+    // victim MUST STILL emit SOS_ACK on G3 (869.525 MHz) without charging G1 home duty!
+    for _ in 0..80 {
+        g1_v.node.record_tx_airtime(200);
+    }
+    let g1_home_before_ack = g1_v.node.duty_cycle().total_tx_ms();
+    assert!(g1_home_before_ack >= 36_000);
+    sh_g1.tx_rf_params.borrow_mut().clear();
+    let mut d_dm_f = [0u8; LORA_MAX_FRAME_LEN];
+    let d_dm_len = dual_peer
+        .send_dm_directed(
+            g1_open_id,
+            b"SAR check-in",
+            3,
+            true,
+            false,
+            None,
+            17_100,
+            false,
+            &mut d_dm_f,
+        )
+        .unwrap();
+    sh_g1.now.set(17_200);
+    rf_rx(&mut g1_v, &sh_g1, &d_dm_f[..d_dm_len]);
+    sh_g1.now.set(17_400);
+    g1_v.poll();
+    let ack_out = take_tx(&sh_g1);
+    assert!(
+        ack_out.iter().any(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::AckReceipt && h.src_id == g1_open_id)
+        }),
+        "Neon-2 Catch 1: configured G1 victim with full home budget MUST still emit SOS_ACK on G3"
+    );
+    assert_eq!(
+        g1_v.node.duty_cycle().total_tx_ms(),
+        g1_home_before_ack,
+        "Neon-2 Catch 1: rescue SOS_ACK MUST NOT charge G1 home duty ledger"
+    );
+    let expected_g3_reg = ((869_525_000u64 * (1u64 << 25)) / 32_000_000u64) as u32;
+    assert!(
+        sh_g1
+            .tx_rf_params
+            .borrow()
+            .iter()
+            .any(|&(reg, _, _)| reg == expected_g3_reg),
+        "Neon-2 Catch 1: SOS_ACK must transmit on G3 (869.525 MHz)"
+    );
+
+    // Catch 2: Victim sends 2 reliable rescue DMs that never get ACKed -> retries MUST transmit
+    // on G3 (869.525 MHz, NEVER home G1 868.1 MHz!), and 2-failure exhaustion MUST emit ZERO
+    // private `node_id` Msg1 and preserve the coexisting private session!
+    let mut d_hex_b = [0u8; 16];
+    encode_hex_8(&dual_id, &mut d_hex_b);
+    let d_hex = core::str::from_utf8(&d_hex_b).unwrap();
+    let v_priv_id = *g1_v.node.identity().node_id();
+    for msg_idx in 0..2u32 {
+        sh_g1.tx_rf_params.borrow_mut().clear();
+        let t_send = 20_000 + u64::from(msg_idx) * 35_000;
+        sh_g1.now.set(t_send);
+        let rep = comp_cmd(
+            &mut g1_v,
+            &sh_g1,
+            &mut comp_g1,
+            &std::format!("dm {d_hex} rescue retry test {msg_idx}"),
+        );
+        assert!(rep.contains("ok dm_queued"), "rescue dm queued: {rep}");
+        // Step through initial TX + retry #2 + retry #3 + exhaustion window!
+        for step in 1..=25u64 {
+            sh_g1.now.set(t_send + step * 1_200);
+            g1_v.poll();
+        }
+        let sent_frames = take_tx(&sh_g1);
+        assert!(
+            !sent_frames.iter().any(|f| {
+                FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                    .is_ok_and(|h| h.frame_type == FrameType::DmHandshake && h.src_id == v_priv_id)
+            }),
+            "Neon-2 Catch 2: rescue DM exhaustion MUST NEVER leak private node_id Msg1"
+        );
+        // Every transmitted DM_DATA retry for g1_open_id must have aired on G3 (869.525 MHz)!
+        assert!(
+            sh_g1
+                .tx_rf_params
+                .borrow()
+                .iter()
+                .all(|&(reg, _, _)| reg == expected_g3_reg),
+            "Neon-2 Catch 2: configured G1 rescue DM retries MUST air on G3, never home G1"
+        );
+    }
+    // Catch 4: Coexisting private session with `dual_id` MUST survive rescue exhaustion & cancel!
+    assert!(
+        g1_v.cancel_sos_incident(95_000),
+        "explicit cancel must succeed"
+    );
+    assert!(
+        !g1_v.node.has_open_rescue_dm_session(&dual_id),
+        "cancel must remove isolated rescue session"
+    );
+    assert!(
+        g1_v.node.dm_session_sas(&dual_id).is_some(),
+        "Neon-2 Catch 4: cancel + rescue exhaustion MUST preserve coexisting private session"
     );
 }

@@ -2826,11 +2826,11 @@ pub struct BenchApp<
     pre_sos_lora_restore: Option<(i8, u16)>,
     pre_sos_role: Option<NodeRole>,
     active_sos_max_dwell_ms: u32,
-    /// Compact rolling 60-minute rendezvous hourly duty ledger (`12 × 5-min` buckets in `10 ms`
-    /// rounded-up units = 24 B RAM, conservative <= +5 min over-charge, never reset on SOS
-    /// cancel/re-activate). Governs rendezvous SOS/rescue TX and prevents same-band (`EU868_G3`
-    /// home) ordinary+SOS sum from exceeding the band's regulatory duty ceiling.
-    sos_rendezvous_buckets_10ms: [u16; 12],
+    /// Compact rolling 60-minute rendezvous hourly duty ledger (`13 × 5-min` buckets = 12 closed +
+    /// 1 open bucket = `60–65 min` conservative rolling window in `26 B` RAM, `10 ms` rounded-up
+    /// units, never reset on SOS cancel/re-activate). Governs rendezvous SOS/rescue TX and
+    /// prevents same-band (`EU868_G3` home) ordinary+SOS sum from exceeding the regulatory cap.
+    sos_rendezvous_buckets_10ms: [u16; 13],
     sos_rendezvous_bucket_idx: u8,
     sos_rendezvous_last_tick_ms: u64,
     active_sos_duty_permille: u16,
@@ -3229,7 +3229,7 @@ impl<
             pre_sos_lora_restore: None,
             pre_sos_role: None,
             active_sos_max_dwell_ms: 0,
-            sos_rendezvous_buckets_10ms: [0u16; 12],
+            sos_rendezvous_buckets_10ms: [0u16; 13],
             sos_rendezvous_bucket_idx: 0,
             sos_rendezvous_last_tick_ms: boot_ms,
             active_sos_duty_permille: 0,
@@ -7086,12 +7086,21 @@ impl<
             // attempt #3's ACK wait window has expired with no ACK), never on retry emission.
             // Hostile non-ACKing `SenderKeyReq` requesters are downgraded to single-shot replies
             // without triggering responder-side KC-04 DM session teardown.
-            while let Some((peer_id, via_ble, is_reply)) =
-                self.node.poll_reliable_dm_exhausted_detailed(now)
+            while let Some((peer_id, via_ble, is_reply, is_open_rescue)) =
+                self.node.poll_reliable_dm_exhausted_with_rescue(now)
             {
                 if is_reply {
                     let now_s = (now / 1_000).min(u64::from(u32::MAX)) as u32;
                     skd_reply_ledger_mark_unacked(&mut self.skd_reply_ledgers, peer_id, now_s);
+                    continue;
+                }
+                if is_open_rescue {
+                    // R-01 / A5: Exhausting a rescue DM MUST NEVER tear down a coexisting private
+                    // session or trigger a private `node_id` `DM_HANDSHAKE` Msg1 on the home band!
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL WARN] sos_rescue_dm_exhausted"
+                    );
                     continue;
                 }
                 // On a hybrid board (`!self.ble_only`), a reactive BLE-tagged DM exhausting MUST
@@ -7122,7 +7131,22 @@ impl<
             let mut retry_buf = [0u8; LORA_MAX_FRAME_LEN];
             if let Some(retry) = self.node.poll_reliable_dm_retry(now, &mut retry_buf) {
                 if let Some(rf) = retry_buf.get(..retry.frame_len) {
-                    if retry.via_ble || self.ble_only {
+                    if retry.is_open_rescue {
+                        // A5 / R-01: Rescue DM retries ALWAYS transmit on the bound rendezvous
+                        // preset (`TxClass::SosRescueDm`) on BOTH configured and unset boards,
+                        // and drop cleanly if the incident or rescue session is no longer active.
+                        if let Some(sos_res) =
+                            self.active_sos_rescue_rf_for_peer(&retry.peer_id, now)
+                        {
+                            let _ = self.enqueue_open_sos_frame(
+                                rf,
+                                sos_res,
+                                now,
+                                "SOS_DM_RETRY",
+                                TxClass::SosRescueDm,
+                            );
+                        }
+                    } else if retry.via_ble || self.ble_only {
                         if self.piconet.verified_count() > 0 {
                             let _ = self.enqueue_ble_tx(rf, "BLE_DM_RETRY");
                         }
@@ -7163,18 +7187,6 @@ impl<
                             }
                         } else {
                             let _ = self.enqueue_tx(rf, now, tag);
-                        }
-                    } else if !retry.is_recovery_reply {
-                        if let Some(sos_res) =
-                            self.active_unset_sos_rescue_peer(&retry.peer_id, now)
-                        {
-                            let _ = self.enqueue_open_sos_frame(
-                                rf,
-                                sos_res,
-                                now,
-                                "SOS_DM_RETRY",
-                                TxClass::SosRescueDm,
-                            );
                         }
                     }
                 }
@@ -10280,7 +10292,9 @@ impl<
                 let is_pinned = self.node.keystore().get(&src_id).is_some_and(|r| r.pinned);
                 let rescue_unverified = is_rescue_dm && !is_pinned;
                 if is_rescue_dm && self.open_sos.dm_window_mut().on_dm_established(src_id, now) {
-                    let _ = self.node.mark_dm_session_local_engaged(&src_id, now);
+                    let _ = self
+                        .node
+                        .mark_open_rescue_session_local_engaged(&src_id, now);
                     self.sync_sos_protected_peers(now);
                 }
                 // Any authenticated DM_DATA from `src_id` proves bidirectional DM liveness; clear
@@ -16089,14 +16103,18 @@ impl<
         // KA-13: Exercise the post-compromise-security X25519 DH ratchet periodically
         // (every 32 messages, every 24h, or after the peer stepped) using fresh TRNG keys.
         let mut dh_buf = [0u8; 32];
-        let new_dh = if self.node.dm_needs_dh_ratchet(&peer_id, now)
-            && self.rng.fill_bytes(&mut dh_buf).is_ok()
-            && !is_degenerate_seed(&dh_buf)
-        {
-            Some(dh_buf)
+        let needs_dh = if use_rescue_session && !via_ble {
+            self.node.open_rescue_dm_needs_dh_ratchet(&peer_id, now)
         } else {
-            None
+            self.node.dm_needs_dh_ratchet(&peer_id, now)
         };
+        let new_dh =
+            if needs_dh && self.rng.fill_bytes(&mut dh_buf).is_ok() && !is_degenerate_seed(&dh_buf)
+            {
+                Some(dh_buf)
+            } else {
+                None
+            };
         let mut frame = [0u8; LORA_MAX_FRAME_LEN];
         let nh_before = if via_ble || use_rescue_session {
             0
@@ -17251,7 +17269,7 @@ impl<
         if cancelled {
             let _ = self.storage.commit_dual_slot();
             if let Some(prev_id) = prev_est {
-                let _ = self.node.clear_dm_session_local_engaged(&prev_id);
+                let _ = self.node.clear_open_rescue_session_local_engaged(&prev_id);
                 let _ = self.node.remove_open_rescue_dm_session(&prev_id);
             }
             self.last_rescue_rehs_ms = 0;
@@ -17380,7 +17398,7 @@ impl<
         self.pre_sos_lora_restore = None;
         self.pre_sos_role = None;
         self.active_sos_max_dwell_ms = 0;
-        self.sos_rendezvous_buckets_10ms = [0u16; 12];
+        self.sos_rendezvous_buckets_10ms = [0u16; 13];
         self.sos_rendezvous_bucket_idx = 0;
         self.sos_rendezvous_last_tick_ms = 0;
         self.active_sos_duty_permille = 0;
@@ -17721,7 +17739,9 @@ impl<
         };
         if is_established_rehs {
             self.last_rescue_rehs_ms = now;
-            let _ = self.node.mark_dm_session_local_engaged(&hdr.src_id, now);
+            let _ = self
+                .node
+                .mark_open_rescue_session_local_engaged(&hdr.src_id, now);
         }
         let _ = self.node.commit_peer_replay(hdr.src_id, hdr.epoch, hdr.seq);
         if installed_active {
@@ -17743,7 +17763,8 @@ impl<
             dst.copy_from_slice(src);
         }
         if let Some(f) = out.get(..total) {
-            self.node.record_outbound_frame(self.node.epoch(), seq, f);
+            self.node
+                .record_outbound_frame(self.node.open_epoch(), seq, f);
             if let Some(rs) = reply_slot {
                 let _ = self.enqueue_ble_tx_target(rs, f, "BLE_SOS_MSG2");
             } else if let Some(res) = rf_res {
@@ -17773,8 +17794,10 @@ impl<
         }
     }
 
-    /// Advance the rolling 60-minute rendezvous duty ledger (`12 × 5-min` buckets).
+    /// Advance the rolling 60-minute rendezvous duty ledger (`13 × 5-min` buckets = 12 closed + 1
+    /// open bucket, conservative `60–65 min` window so a frame never ages out before 60 min).
     fn tick_sos_rendezvous_ledger(&mut self, now: u64) {
+        const BUCKETS: usize = 13;
         const BUCKET_MS: u64 = 300_000;
         if self.sos_rendezvous_last_tick_ms == 0 {
             self.sos_rendezvous_last_tick_ms = now.max(1);
@@ -17785,13 +17808,14 @@ impl<
         if steps == 0 {
             return;
         }
-        if steps >= 12 {
-            self.sos_rendezvous_buckets_10ms = [0u16; 12];
+        if steps >= BUCKETS as u64 {
+            self.sos_rendezvous_buckets_10ms = [0u16; BUCKETS];
             self.sos_rendezvous_bucket_idx = 0;
             self.sos_rendezvous_last_tick_ms = now.max(1);
         } else {
             for _ in 0..steps {
-                self.sos_rendezvous_bucket_idx = (self.sos_rendezvous_bucket_idx + 1) % 12;
+                self.sos_rendezvous_bucket_idx =
+                    ((usize::from(self.sos_rendezvous_bucket_idx) + 1) % BUCKETS) as u8;
                 if let Some(b) = self
                     .sos_rendezvous_buckets_10ms
                     .get_mut(usize::from(self.sos_rendezvous_bucket_idx))
@@ -18311,10 +18335,33 @@ impl<
             LORA_MAX_FRAME_LEN
         };
         let own_id = *self.node.identity().node_id();
-        let regional_budget_ms =
-            (u64::from(self.region.max_hourly_duty_permille) * 3_600).max(36_000);
+        let interr_res = self.current_distress_rf_resolution_readonly(now);
+        let interr_preset = match interr_res {
+            DistressRfResolution::RegionRendezvous { preset, .. }
+            | DistressRfResolution::CrossBandNativeFallback { preset, .. } => Some(preset),
+            DistressRfResolution::BleOnly => None,
+        };
+        let regional_budget_ms = match interr_preset {
+            Some(p) if p.max_hourly_duty_permille > 0 => {
+                u64::from(p.max_hourly_duty_permille) * 3_600
+            }
+            Some(_) => 3_600_000,
+            None => (u64::from(self.region.max_hourly_duty_permille) * 3_600).max(36_000),
+        };
         let interrogate_est_ms = if self.ble_only {
             0u64
+        } else if let Some(p) = interr_preset {
+            u64::from(
+                kestrel_core::routing::lora_airtime_ms(
+                    LORA_MAX_FRAME_LEN,
+                    p.spreading_factor,
+                    p.bandwidth_khz,
+                    p.coding_rate_denom,
+                    p.preamble_syms,
+                )
+                .unwrap_or(1)
+                .max(1),
+            )
         } else {
             u64::from(self.node.lora_airtime_ms(LORA_MAX_FRAME_LEN).max(1))
         };
@@ -18425,8 +18472,27 @@ impl<
                                             "SOS_INTERR",
                                         ) && !self.ble_only
                                         {
-                                            let air =
-                                                u64::from(self.node.lora_airtime_ms(n1).max(1));
+                                            let air = match res {
+                                                DistressRfResolution::RegionRendezvous {
+                                                    preset,
+                                                    ..
+                                                }
+                                                | DistressRfResolution::CrossBandNativeFallback {
+                                                    preset,
+                                                    ..
+                                                } => u64::from(
+                                                    kestrel_core::routing::lora_airtime_ms(
+                                                        n1,
+                                                        preset.spreading_factor,
+                                                        preset.bandwidth_khz,
+                                                        preset.coding_rate_denom,
+                                                        preset.preamble_syms,
+                                                    )
+                                                    .unwrap_or(1)
+                                                    .max(1),
+                                                ),
+                                                DistressRfResolution::BleOnly => 0,
+                                            };
                                             self.open_interrogate_used_ms =
                                                 self.open_interrogate_used_ms.saturating_add(air);
                                         }
@@ -18444,9 +18510,27 @@ impl<
                                             "SOS_INTERR",
                                         ) && !self.ble_only
                                         {
-                                            let air1 = u64::from(
-                                                self.node.lora_airtime_ms(frame1_len).max(1),
-                                            );
+                                            let air1 = match res {
+                                                DistressRfResolution::RegionRendezvous {
+                                                    preset,
+                                                    ..
+                                                }
+                                                | DistressRfResolution::CrossBandNativeFallback {
+                                                    preset,
+                                                    ..
+                                                } => u64::from(
+                                                    kestrel_core::routing::lora_airtime_ms(
+                                                        frame1_len,
+                                                        preset.spreading_factor,
+                                                        preset.bandwidth_khz,
+                                                        preset.coding_rate_denom,
+                                                        preset.preamble_syms,
+                                                    )
+                                                    .unwrap_or(1)
+                                                    .max(1),
+                                                ),
+                                                DistressRfResolution::BleOnly => 0,
+                                            };
                                             self.open_interrogate_used_ms =
                                                 self.open_interrogate_used_ms.saturating_add(air1);
                                         }
@@ -18459,9 +18543,27 @@ impl<
                                             "SOS_KEY",
                                         ) && !self.ble_only
                                         {
-                                            let air2 = u64::from(
-                                                self.node.lora_airtime_ms(frame2_len).max(1),
-                                            );
+                                            let air2 = match res {
+                                                DistressRfResolution::RegionRendezvous {
+                                                    preset,
+                                                    ..
+                                                }
+                                                | DistressRfResolution::CrossBandNativeFallback {
+                                                    preset,
+                                                    ..
+                                                } => u64::from(
+                                                    kestrel_core::routing::lora_airtime_ms(
+                                                        frame2_len,
+                                                        preset.spreading_factor,
+                                                        preset.bandwidth_khz,
+                                                        preset.coding_rate_denom,
+                                                        preset.preamble_syms,
+                                                    )
+                                                    .unwrap_or(1)
+                                                    .max(1),
+                                                ),
+                                                DistressRfResolution::BleOnly => 0,
+                                            };
                                             self.open_interrogate_used_ms =
                                                 self.open_interrogate_used_ms.saturating_add(air2);
                                         }
