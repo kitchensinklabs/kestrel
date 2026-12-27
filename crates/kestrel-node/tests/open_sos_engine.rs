@@ -435,7 +435,9 @@ fn sg9_1_verify_before_record_forged_frame_cannot_poison_dedup_or_ring() {
     );
     assert_eq!(relay.verify_calls(), 2);
 
-    // Single KA-37 anti-eclipse hop upgrade (5 -> 6 <= hop_start=6) is allowed once...
+    // Seen-ring digest hit with strictly HIGHER valid hop_limit (5 -> 6 <= hop_start=6)
+    // upgrades monotonically WITHOUT spending verify_strict (digest hashes raw[6..], already
+    // authenticated on first sighting!).
     let mut genuine_4hop = genuine.clone();
     genuine_4hop[0] = 4;
     let res_upgrade = relay.on_rx_open_frame(
@@ -453,10 +455,13 @@ fn sg9_1_verify_before_record_forged_frame_cannot_poison_dedup_or_ring() {
             ..
         }
     ));
-    assert_eq!(relay.verify_calls(), 3);
+    assert_eq!(
+        relay.verify_calls(),
+        2,
+        "seen-ring digest hop upgrade MUST be verify-free"
+    );
 
-    // ...and any further copy (even after seen-ring eviction or higher hop_limit) is caught by
-    // read-only distress_dedup WITHOUT spending verify_strict.
+    // Equal or lower hop copy after upgrade is dropped pre-crypto as RingDuplicate.
     let res_replay = relay.on_rx_open_frame(
         &genuine_4hop,
         LORA_MAX_FRAME_LEN,
@@ -469,10 +474,11 @@ fn sg9_1_verify_before_record_forged_frame_cannot_poison_dedup_or_ring() {
         res_replay,
         OpenRxOutcome::Dropped(OpenDropReason::RingDuplicate)
     );
-    assert_eq!(relay.verify_calls(), 3);
+    assert_eq!(relay.verify_calls(), 2);
 
-    // Verify a second strictly higher hop upgrade (4 -> 5 -> 6) is blocked pre-crypto by
-    // read-only distress_dedup once the single KA-37 upgrade has been consumed.
+    // Sequential low-hop replays (0 -> 1 -> 2 -> 3) on the SAME signed frame in seen_ring
+    // MUST upgrade monotonically with ZERO extra verify_strict calls so two low-hop replays
+    // (`hop 0`, then `hop 1`) can NEVER beat a genuine higher-hop copy!
     let genuine2 = build_simple_frame(
         &victim,
         OPEN_KIND_DISTRESS,
@@ -485,48 +491,89 @@ fn sg9_1_verify_before_record_forged_frame_cannot_poison_dedup_or_ring() {
         None,
         "HELP2",
     );
-    let mut g2_h4 = genuine2.clone();
-    g2_h4[0] = 4;
-    let mut g2_h5 = genuine2.clone();
-    g2_h5[0] = 5;
+    let mut g2_h0 = genuine2.clone();
+    g2_h0[0] = 0;
+    let mut g2_h1 = genuine2.clone();
+    g2_h1[0] = 1;
+    let mut g2_h2 = genuine2.clone();
+    g2_h2[0] = 2;
+    let mut g2_h6 = genuine2.clone();
+    g2_h6[0] = 6;
     assert!(matches!(
         relay.on_rx_open_frame(
-            &g2_h4,
+            &g2_h0,
             LORA_MAX_FRAME_LEN,
             4_000,
             NodeRole::RouterBackbone,
             &[0x99; 8],
             true
         ),
-        OpenRxOutcome::Verified { .. }
+        OpenRxOutcome::Verified {
+            relay_queued: false,
+            ..
+        }
+    ));
+    let calls_after_first = relay.verify_calls();
+    assert!(matches!(
+        relay.on_rx_open_frame(
+            &g2_h1,
+            LORA_MAX_FRAME_LEN,
+            4_050,
+            NodeRole::RouterBackbone,
+            &[0x99; 8],
+            true
+        ),
+        OpenRxOutcome::Verified {
+            relay_queued: true,
+            ..
+        }
     ));
     assert!(matches!(
         relay.on_rx_open_frame(
-            &g2_h5,
+            &g2_h2,
             LORA_MAX_FRAME_LEN,
             4_100,
             NodeRole::RouterBackbone,
             &[0x99; 8],
             true
         ),
-        OpenRxOutcome::Verified { .. }
+        OpenRxOutcome::Verified {
+            relay_queued: true,
+            ..
+        }
     ));
-    let calls_before_second_upgrade = relay.verify_calls();
-    // Third copy with strictly higher hop_limit (6 > 5) bypasses seen_ring -> MUST be caught
-    // pre-crypto by read-only distress_dedup WITHOUT spending verify_strict!
-    let res_second_upgrade = relay.on_rx_open_frame(
-        &genuine2,
-        LORA_MAX_FRAME_LEN,
-        4_200,
-        NodeRole::RouterBackbone,
-        &[0x99; 8],
-        true,
-    );
+    assert!(matches!(
+        relay.on_rx_open_frame(
+            &g2_h6,
+            LORA_MAX_FRAME_LEN,
+            4_150,
+            NodeRole::RouterBackbone,
+            &[0x99; 8],
+            true
+        ),
+        OpenRxOutcome::Verified {
+            relay_queued: true,
+            ..
+        }
+    ));
     assert_eq!(
-        res_second_upgrade,
-        OpenRxOutcome::Dropped(OpenDropReason::ReplayDuplicate)
+        relay.verify_calls(),
+        calls_after_first,
+        "monotonic seen-ring digest upgrades (0 -> 1 -> 2 -> 6) MUST spend 0 extra verify_strict"
     );
-    assert_eq!(relay.verify_calls(), calls_before_second_upgrade);
+    // Repeated copy at hop_limit 6 is now caught pre-crypto as RingDuplicate.
+    assert_eq!(
+        relay.on_rx_open_frame(
+            &g2_h6,
+            LORA_MAX_FRAME_LEN,
+            4_200,
+            NodeRole::RouterBackbone,
+            &[0x99; 8],
+            true
+        ),
+        OpenRxOutcome::Dropped(OpenDropReason::RingDuplicate)
+    );
+    assert_eq!(relay.verify_calls(), calls_after_first);
 }
 
 #[test]
@@ -547,10 +594,10 @@ fn c1_separate_distress_and_text_dedup_tables_resist_text_flood_eviction() {
         None,
         "SOS",
     );
-    let mut sos_2hop = sos.clone();
-    sos_2hop[0] = 3;
+    let mut sos_1hop = sos.clone();
+    sos_1hop[0] = 4;
     let r = relay.on_rx_open_frame(
-        &sos_2hop,
+        &sos_1hop,
         LORA_MAX_FRAME_LEN,
         1_000,
         NodeRole::RouterBackbone,
@@ -558,20 +605,10 @@ fn c1_separate_distress_and_text_dedup_tables_resist_text_flood_eviction() {
         true,
     );
     assert!(matches!(r, OpenRxOutcome::Verified { .. }));
-    let mut sos_1hop = sos.clone();
-    sos_1hop[0] = 4;
-    let r_up = relay.on_rx_open_frame(
-        &sos_1hop,
-        LORA_MAX_FRAME_LEN,
-        1_100,
-        NodeRole::RouterBackbone,
-        &[0x10; 8],
-        true,
-    );
-    assert!(matches!(r_up, OpenRxOutcome::Verified { .. }));
 
-    // Flood 40 distinct verified TEXT frames (> OPEN_DEDUP_CAP = 32) across 40 seconds.
-    for i in 0u32..40 {
+    // Flood 70 distinct verified TEXT frames (> OPEN_SEEN_RING_CAP = 64 and > OPEN_DEDUP_CAP = 32)
+    // across 70 seconds so `sos` is evicted from `seen_ring` while surviving in `distress_dedup`.
+    for i in 0u32..70 {
         let sender = derive_id(0x40, i);
         let txt = build_simple_frame(
             &sender,
@@ -596,10 +633,11 @@ fn c1_separate_distress_and_text_dedup_tables_resist_text_flood_eviction() {
         assert!(matches!(rx, OpenRxOutcome::Verified { .. }));
     }
 
-    // Re-send original SOS with higher valid hop_limit (5 <= hop_start=5, bypasses seen_ring)
-    // -> MUST STILL be in distress_dedup!
-    let rx_again = relay.on_rx_open_frame(
-        &sos,
+    // Re-send original SOS at equal/lower hop_limit (4, evicted from seen_ring) -> MUST STILL be
+    // caught pre-crypto by isolated `distress_dedup`!
+    let calls_before = relay.verify_calls();
+    let rx_same_hop = relay.on_rx_open_frame(
+        &sos_1hop,
         LORA_MAX_FRAME_LEN,
         60_000,
         NodeRole::RouterBackbone,
@@ -607,9 +645,22 @@ fn c1_separate_distress_and_text_dedup_tables_resist_text_flood_eviction() {
         true,
     );
     assert_eq!(
-        rx_again,
+        rx_same_hop,
         OpenRxOutcome::Dropped(OpenDropReason::ReplayDuplicate)
     );
+    assert_eq!(relay.verify_calls(), calls_before);
+
+    // On a seen-ring miss with strictly higher hop_limit (4 -> 5), single KA-37 verify-gated
+    // upgrade runs once; after another ring eviction, a second higher-hop attempt is blocked.
+    let rx_miss_upgrade = relay.on_rx_open_frame(
+        &sos,
+        LORA_MAX_FRAME_LEN,
+        61_000,
+        NodeRole::RouterBackbone,
+        &[0x10; 8],
+        true,
+    );
+    assert!(matches!(rx_miss_upgrade, OpenRxOutcome::Verified { .. }));
 }
 
 #[test]
@@ -4646,10 +4697,35 @@ fn pr2_m4_thinned_keepalives_never_burn_victim_origin_tokens() {
             ..
         }
     ));
-    let mut hop2_copy = hop_f[..hop_n].to_vec();
-    hop2_copy[0] = (hop2_copy[0] & 0xF0) | 2; // genuine hop_limit = 2
-    let r2 = hop_relay.on_rx_open_frame(
-        &hop2_copy,
+    // Monotonic seen-ring digest hop upgrade: attacker sends hop 0, then hop 1 (even if hop 1
+    // already popped and transmitted!), BEFORE the genuine hop 3 copy arrives. All steps upgrade
+    // with ZERO extra verify_strict calls, and genuine hop 3 is relayed at hop_limit = 2!
+    let mut hop1_copy = hop_f[..hop_n].to_vec();
+    hop1_copy[0] = (hop1_copy[0] & 0xF0) | 1;
+    let calls_after_h0 = hop_relay.verify_calls();
+    let r1 = hop_relay.on_rx_open_frame(
+        &hop1_copy,
+        LORA_MAX_FRAME_LEN,
+        1_050,
+        NodeRole::Client,
+        &[0x99; 8],
+        true,
+    );
+    assert!(matches!(
+        r1,
+        OpenRxOutcome::Verified {
+            relay_queued: true,
+            ..
+        }
+    ));
+    // Pop hop 1 as if it already aired with crippled hop_limit = 0.
+    let popped_h1 = hop_relay.pop_next_relay().expect("hop1 queued");
+    assert_eq!(popped_h1.frame_bytes()[0], 0);
+
+    let mut hop3_copy = hop_f[..hop_n].to_vec();
+    hop3_copy[0] = (hop3_copy[0] & 0xF0) | 3; // genuine hop_limit = 3 arrives after hop 0 + hop 1
+    let r3 = hop_relay.on_rx_open_frame(
+        &hop3_copy,
         LORA_MAX_FRAME_LEN,
         1_100,
         NodeRole::Client,
@@ -4658,29 +4734,85 @@ fn pr2_m4_thinned_keepalives_never_burn_victim_origin_tokens() {
     );
     assert!(
         matches!(
-            r2,
+            r3,
             OpenRxOutcome::Verified {
                 relay_queued: true,
                 ..
             }
         ),
-        "higher-hop copy MUST NOT be pre-empted by an earlier hop-0 copy, got {r2:?}"
+        "genuine hop-3 copy MUST NOT be defeated by prior hop-0 + hop-1 replays, got {r3:?}"
     );
-    let mut hop3_copy = hop_f[..hop_n].to_vec();
-    hop3_copy[0] = (hop3_copy[0] & 0xF0) | 3; // second strictly higher hop_limit (bypasses seen_ring)
-    let calls_before_third = hop_relay.verify_calls();
-    let r3_dup = hop_relay.on_rx_open_frame(
-        &hop3_copy,
-        LORA_MAX_FRAME_LEN,
-        1_200,
-        NodeRole::Client,
-        &[0x99; 8],
-        true,
-    );
+    let popped_h3 = hop_relay
+        .pop_next_relay()
+        .expect("genuine hop-3 copy must be relayed at hop_limit = 2");
+    assert_eq!(popped_h3.frame_bytes()[0], 2);
     assert_eq!(
-        r3_dup,
-        OpenRxOutcome::Dropped(OpenDropReason::ReplayDuplicate),
-        "single KA-37 hop upgrade MUST cap further higher-hop replays pre-crypto"
+        hop_relay.verify_calls(),
+        calls_after_h0,
+        "seen-ring digest monotonic upgrades (0 -> 1 -> 3) must spend 0 extra verify_strict calls"
     );
-    assert_eq!(hop_relay.verify_calls(), calls_before_third);
+    // Repeated hop-3 copy is now caught pre-crypto as RingDuplicate.
+    assert_eq!(
+        hop_relay.on_rx_open_frame(
+            &hop3_copy,
+            LORA_MAX_FRAME_LEN,
+            1_200,
+            NodeRole::Client,
+            &[0x99; 8],
+            true,
+        ),
+        OpenRxOutcome::Dropped(OpenDropReason::RingDuplicate)
+    );
+    assert_eq!(hop_relay.verify_calls(), calls_after_h0);
+}
+
+#[test]
+fn new_e1_lazy_open_epoch_bumps_once_per_boot_only_at_first_open_tx() {
+    let mut storage = MemSecureStorage::new();
+    let mut rng = StubRng::new(0x5555_6666);
+
+    // Boot 1 (virgin): no flash write, open_epoch = 1.
+    let mut e1 = OpenSosEngine::boot_from_storage(&mut storage, &mut rng, 1_000).unwrap();
+    assert!(!e1.was_persisted_on_boot());
+    assert_eq!(e1.persisted_state().open_epoch, 1);
+
+    // First SOS activated & cancelled -> `open_sos.bin` now exists on flash with open_epoch = 1.
+    e1.activate_incident([0xAA; 8], false, 2_000, &mut storage)
+        .unwrap();
+    assert_eq!(e1.persisted_state().open_epoch, 1);
+    assert!(e1.cancel_incident(3_000, &mut storage).unwrap());
+
+    // 5 subsequent idle non-SOS reboots AFTER the first SOS: `open_epoch` MUST stay 1 and NEVER
+    // write flash on boot (breaking lockstep with private `node.epoch` after first SOS too!).
+    for boot_idx in 0u64..5 {
+        let eb =
+            OpenSosEngine::boot_from_storage(&mut storage, &mut rng, 10_000 + boot_idx * 1_000)
+                .unwrap();
+        assert!(
+            !eb.was_persisted_on_boot(),
+            "NEW-E1: idle post-SOS boot {boot_idx} must NOT write open_sos.bin"
+        );
+        assert_eq!(
+            eb.persisted_state().open_epoch,
+            1,
+            "NEW-E1: idle post-SOS boot {boot_idx} must NOT bump open_epoch"
+        );
+    }
+
+    // Boot 6: first Open TX lazily bumps open_epoch 1 -> 2 and persists once; second TX stays at 2.
+    let mut e6 = OpenSosEngine::boot_from_storage(&mut storage, &mut rng, 20_000).unwrap();
+    assert!(!e6.was_persisted_on_boot());
+    assert_eq!(e6.persisted_state().open_epoch, 1);
+    assert!(e6.ensure_tx_epoch_ready(&mut storage).unwrap());
+    assert_eq!(e6.persisted_state().open_epoch, 2);
+    assert!(!e6.ensure_tx_epoch_ready(&mut storage).unwrap());
+    assert_eq!(e6.persisted_state().open_epoch, 2);
+
+    // Boot 7: activating a new SOS incident lazily bumps open_epoch 2 -> 3 atomically.
+    let mut e7 = OpenSosEngine::boot_from_storage(&mut storage, &mut rng, 30_000).unwrap();
+    assert!(!e7.was_persisted_on_boot());
+    assert_eq!(e7.persisted_state().open_epoch, 2);
+    e7.activate_incident([0xBB; 8], false, 31_000, &mut storage)
+        .unwrap();
+    assert_eq!(e7.persisted_state().open_epoch, 3);
 }

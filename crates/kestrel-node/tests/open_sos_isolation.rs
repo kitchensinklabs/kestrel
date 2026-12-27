@@ -103,3 +103,281 @@ fn open_frame_is_strictly_isolated_from_keyed_tables_and_opaque_relay() {
         "OPEN frame must never enter D1(a) last_hop_evidence"
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn m07_m08_a01_a10_open_rescue_isolation_sos_protected_eviction_and_skd_gate() {
+    use kestrel_core::group::{GroupChannel, GroupMode, SenderKeyDist, SenderKeyReq};
+    use kestrel_core::noise::NoiseHandshake;
+    use kestrel_node::NodeError;
+
+    let victim_id = NodeIdentity::from_seeds([0x10; 32], [0x11; 32]).unwrap();
+    let open_id = OpenIdentity::derive_from_seeds(&[0x10; 32], &[0x11; 32], 0).unwrap();
+    let peer_id = NodeIdentity::from_seeds([0x20; 32], [0x21; 32]).unwrap();
+    let pid = *peer_id.node_id();
+
+    let mut victim: KestrelNode<16, 8, 2> =
+        KestrelNode::new(victim_id, NodeRole::Client, 1, 1_000).unwrap();
+    victim.set_open_identity(Some(*open_id.open_src_id()), 1);
+
+    // Helper: complete a Noise_IK handshake returning `(initiator_session, responder_session)`.
+    let make_pair = |seed: u8,
+                     init_id: &NodeIdentity,
+                     resp_id: &NodeIdentity,
+                     resp_ed: [u8; 32],
+                     resp_x: [u8; 32]| {
+        let mut hi = NoiseHandshake::new(
+            init_id,
+            *resp_id.node_id(),
+            resp_ed,
+            resp_x,
+            true,
+            [seed; 32],
+            None,
+        )
+        .unwrap();
+        let mut m1 = [0u8; 128];
+        let m1_len = hi.write_msg1(&[], &mut m1).unwrap();
+        let mut hr = NoiseHandshake::new(
+            resp_id,
+            *init_id.node_id(),
+            *init_id.ed_pub(),
+            *init_id.x_pub(),
+            false,
+            [seed.wrapping_add(1); 32],
+            None,
+        )
+        .unwrap();
+        let mut pt = [0u8; 64];
+        let _ = hr.read_msg1(&m1[..m1_len], &mut pt).unwrap();
+        let mut m2 = [0u8; 128];
+        let (m2_len, s_resp) = hr.write_msg2(&[], &mut m2).unwrap();
+        let mut pt2 = [0u8; 64];
+        let (_, s_init) = hi.read_msg2(&m2[..m2_len], &mut pt2).unwrap();
+        (s_init, s_resp)
+    };
+
+    let make_rescue_pair =
+        |seed: u8, init_id: &NodeIdentity, victim_open: &OpenIdentity, inc_id: [u8; 8]| {
+            let mut hi = NoiseHandshake::new_open_rescue_initiator(
+                init_id,
+                *victim_open.open_src_id(),
+                inc_id,
+                *victim_open.open_pub(),
+                *victim_open.open_x25519(),
+                [seed; 32],
+            )
+            .unwrap();
+            let imm20 = [0xAAu8; 20];
+            let mut m1 = [0u8; 224];
+            let m1_len = hi
+                .write_open_rescue_msg1_bound(init_id, &imm20, &mut m1)
+                .unwrap();
+            let mut hr = NoiseHandshake::new_open_rescue_responder(
+                victim_open,
+                inc_id,
+                *init_id.node_id(),
+                [seed.wrapping_add(1); 32],
+            )
+            .unwrap();
+            let _ = hr
+                .read_open_rescue_msg1_bound(&imm20, &m1[..m1_len])
+                .unwrap();
+            let mut m2 = [0u8; 128];
+            let (m2_len, s_resp) = hr.write_msg2(&[], &mut m2).unwrap();
+            let mut pt2 = [0u8; 64];
+            let (_, s_init) = hi.read_msg2(&m2[..m2_len], &mut pt2).unwrap();
+            (s_init, s_resp)
+        };
+
+    // 1. M07 / M08: dual-session kind filters MUST isolate rescue vs private sessions for same peer.
+    let (_p_init_priv, v_resp_priv) = make_pair(
+        0x30,
+        &peer_id,
+        victim.identity(),
+        *victim.identity().ed_pub(),
+        *victim.identity().x_pub(),
+    );
+    victim.install_dm_session(pid, v_resp_priv).unwrap();
+    let (mut p_init_rescue, v_resp_rescue) = make_rescue_pair(0x40, &peer_id, &open_id, [0x99; 8]);
+    victim
+        .install_open_rescue_dm_session(pid, 1, v_resp_rescue, 2_000)
+        .unwrap();
+    assert!(victim.has_dm_session(&pid));
+    assert!(victim.has_open_rescue_dm_session(&pid));
+
+    // Kind-scoped local-engaged, delivery-failure, and removal checks (kills M07, M08).
+    assert!(victim.mark_open_rescue_session_local_engaged(&pid, 2_500));
+    assert!(victim.clear_open_rescue_session_local_engaged(&pid));
+    assert!(victim.mark_dm_session_local_engaged(&pid, 2_600));
+    assert!(victim.clear_dm_session_local_engaged(&pid));
+    assert!(!victim.note_dm_delivery_failure(&pid));
+    assert!(victim.note_dm_delivery_failure(&pid)); // 2nd private failure hits KA-09 threshold
+
+    // Removing private session MUST leave rescue session intact (and private getters return false/None).
+    assert!(victim.remove_dm_session(&pid));
+    assert!(!victim.has_dm_session(&pid));
+    assert!(victim.dm_session_sas(&pid).is_none());
+    assert!(victim.has_open_rescue_dm_session(&pid));
+    assert!(!victim.mark_dm_session_local_engaged(&pid, 3_000));
+    assert!(!victim.clear_dm_session_local_engaged(&pid));
+    assert!(!victim.note_dm_delivery_failure(&pid));
+
+    // 2. A10: Inbound Mode A `SenderKeyDist` AND `SenderKeyReq` delivered over an `open_x25519`
+    //    rescue DM (`addressed_to_open == true`) MUST NEVER install sender keys or emit
+    //    `SenderKeyInstalled` / `SenderKeyRequested`, even when sender is an allowed group member!
+    let grp_id = [0x77u8; 32];
+    let mut grp = GroupChannel::<16>::new(grp_id, GroupMode::SignedSenderKeys, None).unwrap();
+    grp.allow_member(pid).unwrap();
+    let g_idx = victim.install_group(grp).unwrap();
+    victim
+        .keystore_mut()
+        .pin_peer(pid, *peer_id.ed_pub(), *peer_id.x_pub())
+        .unwrap();
+
+    let dist = SenderKeyDist {
+        group_id: grp_id,
+        sender_epoch: 1,
+        chain_key: [0x55; 32],
+        chain_seq: 1,
+        epoch_root: Some([0x66; 32]),
+    };
+    let mut skd_cbor = [0u8; 160];
+    let skd_len = dist.encode_cbor(&mut skd_cbor).unwrap();
+    let mut dm_frame = [0u8; LORA_MAX_FRAME_LEN];
+    let dm_n = p_init_rescue
+        .encrypt_dm(
+            1,
+            1,
+            &skd_cbor[..skd_len],
+            3,
+            false,
+            false,
+            None,
+            &mut dm_frame,
+        )
+        .unwrap();
+    let mut pt = [0u8; LORA_MAX_FRAME_LEN];
+    let mut ack = [0u8; LORA_MAX_FRAME_LEN];
+    let mut relay = [0u8; LORA_MAX_FRAME_LEN];
+    let rep_skd = victim.on_rx_frame(&dm_frame[..dm_n], 5.0, 4_000, &mut pt, &mut ack, &mut relay);
+    assert!(
+        matches!(
+            rep_skd.event,
+            RxEvent::DmDelivered { .. }
+        ),
+        "A10: SenderKeyDist over open_x25519 rescue DM MUST NOT install group sender keys, got {:?}",
+        rep_skd.event
+    );
+    assert!(
+        !victim.group(g_idx).unwrap().has_sender_chain(pid),
+        "A10: rescue-delivered SKD must leave group sender chain absent"
+    );
+
+    let req = SenderKeyReq { group_id: grp_id };
+    let mut req_cbor = [0u8; 64];
+    let req_len = req.encode_cbor(&mut req_cbor).unwrap();
+    let req_n = p_init_rescue
+        .encrypt_dm(
+            1,
+            2,
+            &req_cbor[..req_len],
+            3,
+            false,
+            false,
+            None,
+            &mut dm_frame,
+        )
+        .unwrap();
+    let rep_req = victim.on_rx_frame(
+        &dm_frame[..req_n],
+        5.0,
+        4_100,
+        &mut pt,
+        &mut ack,
+        &mut relay,
+    );
+    assert!(
+        matches!(rep_req.event, RxEvent::DmDelivered { .. }),
+        "A10: SenderKeyReq over open_x25519 rescue DM MUST NOT emit SenderKeyRequested, got {:?}",
+        rep_req.event
+    );
+
+    // 3. A01: Deterministic `sos_protected` eviction AND idle-reap guard kill.
+    //    Fill 7 of 8 session slots with PINNED peers and 1 slot with an unpinned, `!local_engaged`
+    //    `sos_protected` rescuer idle > 2 h: MUST survive both `tick()` idle reap AND full-table
+    //    stranger install (`TableFull`), then evict immediately once `sos_protected` is cleared!
+    let host_id = NodeIdentity::from_seeds([0x80; 32], [0x81; 32]).unwrap();
+    let mut node: KestrelNode<16, 8, 2> =
+        KestrelNode::new(host_id, NodeRole::Client, 1, 1_000).unwrap();
+    let rescuer_id = NodeIdentity::from_seeds([0x82; 32], [0x83; 32]).unwrap();
+    let rid = *rescuer_id.node_id();
+    let (_, r_sess) = make_pair(
+        0x84,
+        &rescuer_id,
+        node.identity(),
+        *node.identity().ed_pub(),
+        *node.identity().x_pub(),
+    );
+    node.install_responder_dm_session(rid, 1, r_sess, 2_000)
+        .unwrap();
+    node.set_sos_protected_peers([Some(rid), None]);
+
+    for i in 0..7u8 {
+        let p = NodeIdentity::from_seeds([0x90 + i; 32], [0xA0 + i; 32]).unwrap();
+        let p_nid = *p.node_id();
+        node.keystore_mut()
+            .pin_peer(p_nid, *p.ed_pub(), *p.x_pub())
+            .unwrap();
+        let (_, ps) = make_pair(
+            0xB0 + i,
+            &p,
+            node.identity(),
+            *node.identity().ed_pub(),
+            *node.identity().x_pub(),
+        );
+        node.install_responder_dm_session(p_nid, 1, ps, 2_000)
+            .unwrap();
+    }
+
+    // Advance 2 hours (> IDLE_UNPINNED_SESSION_TTL_MS = 3_600_000 ms) -> `tick` MUST NOT reap `rid`!
+    let t_2h = 8_000_000;
+    node.tick(t_2h);
+    assert!(
+        node.has_dm_session(&rid),
+        "A01: sos_protected session MUST survive 2h idle reap"
+    );
+
+    // Stranger install into full 8-slot table (7 pinned + 1 sos_protected) MUST fail with TableFull!
+    let stranger = NodeIdentity::from_seeds([0xC0; 32], [0xC1; 32]).unwrap();
+    let (_, s_sess) = make_pair(
+        0xC2,
+        &stranger,
+        node.identity(),
+        *node.identity().ed_pub(),
+        *node.identity().x_pub(),
+    );
+    assert_eq!(
+        node.install_responder_dm_session(*stranger.node_id(), 1, s_sess, t_2h),
+        Err(NodeError::TableFull),
+        "A01: sos_protected session MUST resist full-table eviction"
+    );
+    assert!(node.has_dm_session(&rid));
+
+    // Clear `sos_protected` -> stranger now evicts `rid` cleanly!
+    node.set_sos_protected_peers([None, None]);
+    let (_, s_sess2) = make_pair(
+        0xC4,
+        &stranger,
+        node.identity(),
+        *node.identity().ed_pub(),
+        *node.identity().x_pub(),
+    );
+    assert!(node
+        .install_responder_dm_session(*stranger.node_id(), 1, s_sess2, t_2h + 1_000)
+        .is_ok());
+    assert!(
+        !node.has_dm_session(&rid),
+        "A01: once sos_protected is cleared, idle unpinned slot becomes evictable"
+    );
+}
