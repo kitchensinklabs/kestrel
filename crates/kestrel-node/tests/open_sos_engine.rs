@@ -5717,4 +5717,45 @@ fn pr51_findings_a_b_c_e_security_and_transactional_regressions() {
         &snap_after[..snap_n2],
         "SF-17: ephemeral boot resume must NEVER modify open_sos.bin on flash"
     );
+
+    // --- E07b killer: boot auto-resume (`incident_active == true`) at `open_epoch == u16::MAX`
+    //     MUST increment `open_id_gen` by +1 and reset `open_epoch` to 1 both in RAM and on flash! ---
+    let mut e07b_store = MemSecureStorage::new();
+    let e07b_state = kestrel_node::open_sos::PersistedOpenState {
+        open_id_gen: 14,
+        mint_cursor_gen: 15,
+        open_epoch: u16::MAX,
+        incident_active: true,
+        incident_is_test: false,
+        incident_id: [0xE7; 8],
+        secs_since_activation: 90,
+        assumed_region: None,
+        assumed_source: AssumedRegionSource::None,
+        rotation_lock_remaining_s: 0,
+    };
+    e07b_store
+        .write(
+            kestrel_node::open_sos::OPEN_SOS_STORAGE_KEY,
+            &e07b_state.encode(),
+        )
+        .unwrap();
+    let e07b_eng = OpenSosEngine::boot_from_storage(&mut e07b_store, &mut e06_rng, 20_000).unwrap();
+    assert!(e07b_eng.is_distress_active());
+    assert!(e07b_eng.was_persisted_on_boot());
+    assert_eq!(
+        e07b_eng.persisted_state().open_id_gen,
+        15,
+        "E07b: boot auto-resume at u16::MAX MUST increment open_id_gen"
+    );
+    assert_eq!(e07b_eng.persisted_state().open_epoch, 1);
+    let mut raw_e07b = [0u8; 64];
+    let n_e07b = e07b_store
+        .read(kestrel_node::open_sos::OPEN_SOS_STORAGE_KEY, &mut raw_e07b)
+        .unwrap();
+    let dec_e07b = kestrel_node::open_sos::PersistedOpenState::decode(&raw_e07b[..n_e07b]).unwrap();
+    assert_eq!(
+        (dec_e07b.open_id_gen, dec_e07b.open_epoch),
+        (15, 1),
+        "E07b: boot auto-resume u16::MAX wrap MUST persist (open_id_gen=15, open_epoch=1) to flash"
+    );
 }
