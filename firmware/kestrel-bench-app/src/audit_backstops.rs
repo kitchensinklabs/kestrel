@@ -6106,9 +6106,10 @@ fn pr3_followon_mutant_killers_n08_m10_a07_a11_and_nits() {
             .any(|s| s.used && s.tag == "SOS_INTERR"),
         "M10: INTERROGATE above 20% rendezvous cap MUST be refused"
     );
-    // Reset hourly interrogate spend -> second requester's INTERROGATE MUST enqueue `SOS_INTERR`
-    // and charge real G3 airtime to `open_interrogate_used_ms`.
-    v_m10.open_interrogate_used_ms = 0;
+    // M10 killer: Set spend to `20_000 ms` — strictly ABOVE EU868 G1 home's 20% cap (`7_200 ms`)
+    // and strictly BELOW EU868 G3 rendezvous's 20% cap (`72_000 ms`)! If `regional_budget_ms`
+    // mistakenly reads home G1 instead of rendezvous G3, `interr2` is wrongly refused!
+    v_m10.open_interrogate_used_ms = 20_000;
     let interr2 = build_interr(0xD2, 0x5566_7788);
     v_m10.handle_rx_frame(&interr2, -60, 5.0, 250_000);
     assert!(
@@ -6116,11 +6117,11 @@ fn pr3_followon_mutant_killers_n08_m10_a07_a11_and_nits() {
             .tx_queue
             .iter()
             .any(|s| s.used && s.tag == "SOS_INTERR"),
-        "M10: INTERROGATE under 20% cap MUST enqueue SOS_INTERR"
+        "M10: INTERROGATE at 20_000 ms MUST be admitted under EU868 G3 72_000 ms rendezvous cap (not home G1 7_200 ms)"
     );
     assert!(
-        v_m10.open_interrogate_used_ms > 0,
-        "M10: SOS_INTERR enqueue MUST charge real G3 airtime"
+        v_m10.open_interrogate_used_ms > 20_000,
+        "M10: SOS_INTERR enqueue MUST charge real G3 airtime above 20_000 ms"
     );
     // Neon-2 nit: `cancel_sos_incident` MUST purge queued `SOS_INTERR` frames too!
     assert!(v_m10.cancel_sos_incident(251_000));
@@ -6132,22 +6133,32 @@ fn pr3_followon_mutant_killers_n08_m10_a07_a11_and_nits() {
         "Neon-2 nit: cancel_sos_incident MUST purge queued SOS_INTERR slots"
     );
 
-    // 3. A07 killer: unset board volatile `cancel_rf_target` MUST carry ALL 3 `DISTRESS_CANCEL`
-    //    repeats over LoRa on the resolved US915 rendezvous AFTER `cancel_sos_incident` clears
-    //    `assumed_region` from `open_sos.bin`!
+    // 3. A07 killer: unset board with NO `sku_default_region` resolves EU868 G3 via GNSS, then
+    //    loses GNSS BEFORE `cancel_sos_incident`. Volatile `cancel_rf_target` MUST still carry
+    //    ALL 3 `DISTRESS_CANCEL` repeats over LoRa AFTER `assumed_region` is cleared — whereas
+    //    re-resolving without `cancel_rf_target` returns `BleOnly` (0 LoRa cancels)!
     let (mut v_a07, sh_a07) = boot_with_seed(None, [0xF7; 32]);
-    v_a07.set_sku_default_region(Some(RegionId::Us915Wide500k));
+    v_a07.set_sku_default_region(None);
+    sh_a07.now.set(500);
+    v_a07.gnss_health.fix_ok = true;
+    v_a07.gnss_health.fix_type = 3;
+    v_a07.gnss_health.h_acc_mm = 4_000;
+    v_a07.set_gps_location_and_utc(48.8566, 2.3522, Some(1_700_000_000));
     assert!(v_a07.arm_sos_countdown(false, 1_000));
     sh_a07.now.set(11_100);
     v_a07.poll();
-    sh_a07.now.set(42_000);
-    v_a07.poll();
-    sh_a07.now.set(43_500);
+    sh_a07.now.set(12_500);
     v_a07.poll();
     assert_eq!(
         v_a07.open_sos.assumed_region().map(|(r, _)| r),
-        Some(RegionId::Us915Wide500k)
+        Some(RegionId::Eu868SubG3),
+        "A07: GNSS fix in Paris must resolve EU868 G3 rendezvous"
     );
+    // Drop GNSS completely before canceling so re-resolution would return `BleOnly`!
+    v_a07.gnss_health.fix_ok = false;
+    v_a07.gnss_health.fix_type = 0;
+    v_a07.last_pos_is_gnss = false;
+    v_a07.last_pos_fix_ms = 0;
     assert!(v_a07.cancel_sos_incident(45_000));
     assert!(
         v_a07.open_sos.assumed_region().is_none(),
@@ -6165,12 +6176,13 @@ fn pr3_followon_mutant_killers_n08_m10_a07_a11_and_nits() {
     let cancel_rf_txs = sh_a07.set_tx.get().saturating_sub(tx_before_cancel);
     assert!(
         cancel_rf_txs >= 3,
-        "A07: volatile cancel_rf_target MUST emit all 3 DISTRESS_CANCEL repeats over LoRa (got {cancel_rf_txs})"
+        "A07: volatile cancel_rf_target MUST emit all 3 DISTRESS_CANCEL repeats over LoRa even with GNSS/SKU absent (got {cancel_rf_txs})"
     );
 
-    // 4. A11 killer: inbound `AdminCommand` AND `GatewayEnvelope` delivered from a pinned admin /
-    //    gateway peer over an `open_x25519` rescue DM (`is_rescue_dm == true`) MUST NEVER execute
-    //    `handle_admin_dm` or `handle_gateway_envelope_rx`!
+    // 4. A11 killer: inbound `AdminCommand` AND `GatewayEnvelope` delivered from an AUTHORIZED
+    //    pinned admin / designated gateway peer over an `open_x25519` rescue DM
+    //    (`is_rescue_dm == true`) MUST NEVER execute `handle_admin_dm` or
+    //    `handle_gateway_envelope_rx`!
     let (mut v_a11, sh_a11) = boot_with_seed(Some(1), [0xF8; 32]);
     let _ = v_a11.set_region_profile(RegionProfile::for_region(RegionId::Eu868SubG1), 1_000);
     assert!(v_a11.arm_sos_countdown(false, 2_000));
@@ -6183,6 +6195,11 @@ fn pr3_followon_mutant_killers_n08_m10_a07_a11_and_nits() {
         .keystore_mut()
         .pin_peer(admin_nid, *admin_id.ed_pub(), *admin_id.x_pub())
         .unwrap();
+    v_a11
+        .admin_gate
+        .add_admin_pubkey(*admin_id.ed_pub(), false)
+        .unwrap();
+    v_a11.gateway_peers[0] = Some(admin_nid);
 
     let open_id_v = v_a11.open_identity.as_ref().unwrap();
     let inc_a11 = v_a11.open_sos.persisted_state().incident_id;
@@ -6216,7 +6233,7 @@ fn pr3_followon_mutant_killers_n08_m10_a07_a11_and_nits() {
         .install_open_rescue_dm_session(admin_nid, 1, sess_v_a11, 13_000)
         .unwrap();
 
-    // Deliver a signed `AdminCommand::GetStatus` over the rescue DM session.
+    // Deliver an authorized `AdminCommand::GetStatus` over the rescue DM session.
     let mut adm_cbor = [0u8; 128];
     let adm_len = encode_admin_command(AdminCommand::GetStatus, &mut adm_cbor).unwrap();
     let mut adm_frame = [0u8; LORA_MAX_FRAME_LEN];
@@ -6235,12 +6252,15 @@ fn pr3_followon_mutant_killers_n08_m10_a07_a11_and_nits() {
     sh_a11.out.borrow_mut().clear();
     rf_rx(&mut v_a11, &sh_a11, &adm_frame[..adm_n]);
     let out_adm = sh_a11.out.borrow().clone();
+    let hl_adm = core::str::from_utf8(&v_a11.headline[..v_a11.headline_len]).unwrap_or("");
     assert!(
-        !out_adm.contains("[KESTREL ADMIN]"),
-        "A11: AdminCommand delivered over open_x25519 rescue DM MUST NOT execute handle_admin_dm: {out_adm}"
+        !out_adm.contains("[KESTREL ADMIN_EXEC]")
+            && !out_adm.contains("op=GetStatus")
+            && hl_adm != "ADMIN STATUS RX",
+        "A11: authorized AdminCommand over open_x25519 rescue DM MUST NOT execute handle_admin_dm (hl={hl_adm}, out={out_adm})"
     );
 
-    // Deliver a `GatewayEnvelope` over the rescue DM session.
+    // Deliver a `GatewayEnvelope` from a designated gateway peer over the rescue DM session.
     let gw_env = make_gw_env(TrustTier::ExternalStrongSigned, "EXT", "hi");
     let mut gw_cbor = [0u8; 192];
     let gw_len = gw_env.encode_cbor(&mut gw_cbor).unwrap();
@@ -6259,9 +6279,9 @@ fn pr3_followon_mutant_killers_n08_m10_a07_a11_and_nits() {
         .unwrap();
     sh_a11.out.borrow_mut().clear();
     rf_rx(&mut v_a11, &sh_a11, &gw_frame[..gw_n]);
-    let out_gw = sh_a11.out.borrow().clone();
-    assert!(
-        !out_gw.contains("[KESTREL GW]"),
-        "A11: GatewayEnvelope delivered over open_x25519 rescue DM MUST NOT execute handle_gateway_envelope_rx: {out_gw}"
+    let hl_gw = core::str::from_utf8(&v_a11.headline[..v_a11.headline_len]).unwrap_or("");
+    assert_ne!(
+        hl_gw, "GW RX [EXT]",
+        "A11: GatewayEnvelope from designated gw_peer over open_x25519 rescue DM MUST NOT execute handle_gateway_envelope_rx"
     );
 }

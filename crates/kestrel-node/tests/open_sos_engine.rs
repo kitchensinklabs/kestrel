@@ -587,7 +587,7 @@ fn c1_separate_distress_and_text_dedup_tables_resist_text_flood_eviction() {
         OPEN_KIND_DISTRESS,
         1,
         1,
-        5,
+        6,
         [0xBB; 8],
         0,
         None,
@@ -639,7 +639,7 @@ fn c1_separate_distress_and_text_dedup_tables_resist_text_flood_eviction() {
     let rx_same_hop = relay.on_rx_open_frame(
         &sos_1hop,
         LORA_MAX_FRAME_LEN,
-        60_000,
+        90_000,
         NodeRole::RouterBackbone,
         &[0x10; 8],
         true,
@@ -651,16 +651,67 @@ fn c1_separate_distress_and_text_dedup_tables_resist_text_flood_eviction() {
     assert_eq!(relay.verify_calls(), calls_before);
 
     // On a seen-ring miss with strictly higher hop_limit (4 -> 5), single KA-37 verify-gated
-    // upgrade runs once; after another ring eviction, a second higher-hop attempt is blocked.
+    // upgrade runs once (setting `hop_upgraded = true` in `distress_dedup`).
+    let mut sos_5hop = sos.clone();
+    sos_5hop[0] = 5;
     let rx_miss_upgrade = relay.on_rx_open_frame(
-        &sos,
+        &sos_5hop,
         LORA_MAX_FRAME_LEN,
-        61_000,
+        91_000,
         NodeRole::RouterBackbone,
         &[0x10; 8],
         true,
     );
     assert!(matches!(rx_miss_upgrade, OpenRxOutcome::Verified { .. }));
+    assert_eq!(relay.verify_calls(), calls_before + 1);
+
+    // N03 killer: Evict `seen_ring` a second time (> 64 TEXT frames), then replay the same
+    // `(open_pub, epoch, seq)` at a still-higher hop_limit (5 -> 6). Because the single
+    // seen-ring-miss KA-37 upgrade was already consumed (`hop_upgraded == true`), this MUST
+    // drop pre-crypto as `ReplayDuplicate` with zero extra `verify_strict` calls!
+    for i in 70u32..140 {
+        let sender = derive_id(0x40, i);
+        let txt = build_simple_frame(
+            &sender,
+            OPEN_KIND_TEXT,
+            1,
+            1,
+            3,
+            [0u8; 8],
+            0,
+            None,
+            None,
+            "CHATTER2",
+        );
+        let rx = relay.on_rx_open_frame(
+            &txt,
+            LORA_MAX_FRAME_LEN,
+            100_000 + u64::from(i - 70) * 1_000,
+            NodeRole::RouterBackbone,
+            &[0x10; 8],
+            true,
+        );
+        assert!(matches!(rx, OpenRxOutcome::Verified { .. }));
+    }
+    let calls_before_second_miss = relay.verify_calls();
+    let rx_second_miss_upgrade = relay.on_rx_open_frame(
+        &sos,
+        LORA_MAX_FRAME_LEN,
+        180_000,
+        NodeRole::RouterBackbone,
+        &[0x10; 8],
+        true,
+    );
+    assert_eq!(
+        rx_second_miss_upgrade,
+        OpenRxOutcome::Dropped(OpenDropReason::ReplayDuplicate),
+        "N03: second seen-ring-miss hop upgrade MUST be blocked by hop_upgraded cap"
+    );
+    assert_eq!(
+        relay.verify_calls(),
+        calls_before_second_miss,
+        "N03: blocked second seen-ring-miss upgrade MUST spend 0 verify_strict calls"
+    );
 }
 
 #[test]
