@@ -635,6 +635,17 @@ class TestOpenSosReference(unittest.TestCase):
             self.assertIsNone(v.position)
             self.assertEqual(v.text, "keep-frame")
 
+        # A2 ruling: received DISTRESS with batt_pct in 101..=254 MUST be accepted and record raw value.
+        for raw_batt in (101, 150, 254):
+            m = bytearray(fr_pos)
+            m[HEADER_LEN + 15] = raw_batt
+            sig_off = len(m) - 64
+            sig_msg = DOMAIN_OPEN_SIG + immutable_header_slice(bytes(m)) + bytes(m[HEADER_LEN:sig_off])
+            m[sig_off:] = id0.sign(sig_msg)
+            v = verify_open_frame(bytes(m), non_urgent_pow_floor=12)
+            self.assertEqual(v.batt_pct, raw_batt)
+            self.assertEqual(v.text, "keep-frame")
+
 
 if __name__ == "__main__":
     unittest.main()

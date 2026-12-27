@@ -2672,6 +2672,29 @@ fn pr2_m2_post_sos_dm_window_retry_timeout_and_established_protection() {
     assert!(!rel_eng
         .dm_window_mut()
         .on_dm_established(r_intruder, 10_003));
+    // Pin M9 (reset_for_new_incident clears dm_established after prior establish + release):
+    rel_eng
+        .activate_incident([0xD6; 8], false, 20_000, &mut storage)
+        .unwrap();
+    assert!(rel_eng.dm_window().is_open(20_001));
+    assert!(rel_eng
+        .dm_window_mut()
+        .try_admit_handshake(r_intruder, 20_002));
+    // Pin F-03 (release_pending_no_cooldown releases slot cleanly with ZERO 300 s cooldown):
+    rel_eng
+        .dm_window_mut()
+        .release_pending_no_cooldown(r_intruder);
+    assert!(!rel_eng
+        .dm_window()
+        .is_protected_responder(r_intruder, 20_003));
+    assert!(!rel_eng.dm_window().is_on_cooldown(r_intruder, 20_003));
+    assert!(rel_eng
+        .dm_window_mut()
+        .try_admit_handshake(r_intruder, 20_004));
+    // Pin F-22 (OpenSosEngine::alloc_open_seq advances independently):
+    let s_a = rel_eng.alloc_open_seq().unwrap();
+    let s_b = rel_eng.alloc_open_seq().unwrap();
+    assert_eq!(s_b, s_a + 1);
 
     // Deliberate cancel_incident MUST close the post-SOS DM window immediately!
     assert!(slot_eng.cancel_incident(25_000, &mut storage).unwrap());
@@ -2679,6 +2702,13 @@ fn pr2_m2_post_sos_dm_window_retry_timeout_and_established_protection() {
     assert!(!slot_eng
         .dm_window_mut()
         .try_admit_handshake([0xB4; 8], 25_002));
+    // N-01: direct post-cancel on_distress_tx on an already-established incident stays closed too!
+    rel_eng
+        .dm_window_mut()
+        .on_dm_established(r_intruder, 20_010);
+    assert!(rel_eng.cancel_incident(21_000, &mut storage).unwrap());
+    rel_eng.dm_window_mut().on_distress_tx(22_000);
+    assert!(!rel_eng.dm_window().is_open(22_001));
 }
 
 #[test]

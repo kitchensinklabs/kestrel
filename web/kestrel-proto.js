@@ -352,6 +352,8 @@ export function decodeKestrelHeader(raw, maxMtu = BLE_MAX_FRAME_LEN) {
   if (allZero || allFf) return null;
   const srcId = bytesToHex(srcBytes);
   const dstTag = bytesToHex(bytes.subarray(16, 20));
+  // RFC-0002 §2.3 / Open (0x6): OPEN frames must carry the fixed ASCII `OPEN_TAG` ("OPEN" = 4f50454e).
+  if (frameType === 6 && dstTag !== "4f50454e") return null;
   const epoch = dv.getUint16(20, true);
   const seq = dv.getUint32(22, true);
   if (epoch === 0 || seq === 0) return null;

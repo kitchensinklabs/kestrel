@@ -30,6 +30,8 @@ from kestrel_ref import (  # noqa: E402
     NodeIdentity,
     NodeRole,
     NoiseHandshake,
+    OpenIdentity,
+    OpenRescueHandshake,
     OpaqueRateLimiter,
     OutboundEchoRing,
     RelaySeenRing,
@@ -725,6 +727,113 @@ def gen_10_companion_noise_xx_v2() -> dict:
     }
 
 
+def gen_12_open_rescue_handshake() -> dict:
+    victim_ed_seed = blake2s_256(b"vec12-victim-ed")
+    victim_x_seed = blake2s_256(b"vec12-victim-x")
+    victim_open = OpenIdentity.derive_from_seeds(victim_ed_seed, victim_x_seed, generation=0)
+
+    sar = NodeIdentity.from_seeds(blake2s_256(b"vec12-sar-ed"), blake2s_256(b"vec12-sar-x"))
+    incident_id = blake2s_256(b"vec12-incident")[:8]
+    e_sar = blake2s_256(b"vec12-e-sar")
+    e_victim = blake2s_256(b"vec12-e-victim")
+
+    m1_hdr = FrameHeader(
+        hop_limit=3,
+        transit_flags=0,
+        next_hop=0,
+        relay_id=0,
+        frame_type=FrameType.DM_HANDSHAKE,
+        hop_start=3,
+        want_ack=False,
+        ok_to_bridge=False,
+        is_broadcast=False,
+        qos_class=1,
+        src_id=sar.node_id,
+        dst_tag=victim_open.open_src_id[:4],
+        epoch=1,
+        seq=1,
+    ).encode()
+    m1_imm = immutable_header_slice(m1_hdr)
+
+    hs_i = OpenRescueHandshake.new_initiator(
+        sar,
+        victim_open.open_src_id,
+        incident_id,
+        victim_open.open_pub,
+        victim_open.open_x25519,
+        e_sar,
+    )
+    hs_r = OpenRescueHandshake.new_responder(
+        victim_open,
+        incident_id,
+        sar.node_id,
+        e_victim,
+    )
+    m1_body = hs_i.write_open_rescue_msg1_bound(sar, m1_imm)
+    m1_frame = m1_hdr + b"\x01" + m1_body
+    assert len(m1_frame) == 219
+
+    obs_ed, obs_x = hs_r.read_open_rescue_msg1_bound(m1_imm, m1_body)
+    assert obs_ed == sar.ed_pub and obs_x == sar.x_pub
+
+    m2_hdr = FrameHeader(
+        hop_limit=3,
+        transit_flags=0,
+        next_hop=0,
+        relay_id=0,
+        frame_type=FrameType.DM_HANDSHAKE,
+        hop_start=3,
+        want_ack=False,
+        ok_to_bridge=False,
+        is_broadcast=False,
+        qos_class=1,
+        src_id=victim_open.open_src_id,
+        dst_tag=sar.node_id[:4],
+        epoch=1,
+        seq=1,
+    ).encode()
+    m2_imm = immutable_header_slice(m2_hdr)
+    m2_body, sess_r = hs_r.write_msg2_bound(m2_imm, b"")
+    m2_frame = m2_hdr + b"\x02" + m2_body
+    assert len(m2_frame) == 75
+
+    pt2, sess_i = hs_i.read_msg2_bound(m2_imm, m2_body)
+    assert pt2 == b"" and sess_i.sas_code == sess_r.sas_code
+    assert sess_i.handshake_hash == sess_r.handshake_hash
+    init_ck_i2r = sess_i.ck_send
+    init_ck_r2i = sess_i.ck_recv
+
+    dm_cbor = cbor_encode({0: APP_PORT_TEXT, 1: "SAR inbound"})
+    dm_frame = sess_i.encrypt_dm(epoch=1, seq=2, payload_cbor=dm_cbor, want_ack=True)
+    _, dm_pt = sess_r.decrypt_dm(dm_frame)
+    assert dm_pt == dm_cbor
+
+    return {
+        "suite": "12_open_rescue_handshake",
+        "victim_ed_seed_hex": hx(victim_ed_seed),
+        "victim_x_seed_hex": hx(victim_x_seed),
+        "victim_open_gen": 0,
+        "expected_victim_open_src_id_hex": hx(victim_open.open_src_id),
+        "expected_victim_open_pub_hex": hx(victim_open.open_pub),
+        "expected_victim_open_x25519_hex": hx(victim_open.open_x25519),
+        "sar_ed_seed_hex": hx(sar.ed_priv),
+        "sar_x_seed_hex": hx(sar.x_priv),
+        "expected_sar_node_id_hex": hx(sar.node_id),
+        "incident_id_hex": hx(incident_id),
+        "e_sar_hex": hx(e_sar),
+        "e_victim_hex": hx(e_victim),
+        "expected_msg1_frame_hex": hx(m1_frame),
+        "expected_msg1_frame_len": len(m1_frame),
+        "expected_msg2_frame_hex": hx(m2_frame),
+        "expected_msg2_frame_len": len(m2_frame),
+        "expected_handshake_hash_hex": hx(sess_i.handshake_hash),
+        "expected_sas_code": sess_i.sas_code,
+        "expected_ck_i2r_hex": hx(init_ck_i2r),
+        "expected_ck_r2i_hex": hx(init_ck_r2i),
+        "expected_dm_frame_hex": hx(dm_frame),
+    }
+
+
 def main() -> None:
     out_dir = ROOT / "tests" / "vectors"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -738,6 +847,7 @@ def main() -> None:
         gen_07_kenc_and_ota(),
         gen_08_companion_noise_xx(),
         gen_10_companion_noise_xx_v2(),
+        gen_12_open_rescue_handshake(),
     ]
     for s in suites:
         path = out_dir / f"{s['suite']}.json"

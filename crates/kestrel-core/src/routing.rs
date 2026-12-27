@@ -3219,6 +3219,30 @@ impl<const MAX_SOURCES: usize> HandshakeRateLimiter<MAX_SOURCES> {
         }
     }
 
+    /// Evaluate and consume 1 handshake admission token against ONLY the global unknown-source
+    /// X25519 DoS ceiling (`max_global / 2` per second), without touching any per-source bucket.
+    ///
+    /// Used by the RFC-0003 §6.4 `open_x25519` post-SOS rescue responder before AEAD verification
+    /// so an unauthenticated spoofer forging `src_id = honest_sar_id` can NEVER exhaust the
+    /// honest rescuer's per-source 10 s bucket pre-auth (per-id 10 s spacing, `K = 2` slots, and
+    /// 300 s cooldowns are enforced strictly post-AEAD in `PostSosDmWindow`).
+    pub fn allow_global_unknown(&mut self, now_ms: u64) -> bool {
+        if self.global_count == 0
+            || now_ms.saturating_sub(self.global_window_start_ms) >= self.global_window_ms
+        {
+            self.global_window_start_ms = now_ms;
+            self.global_count = 0;
+            self.unknown_global_count = 0;
+        }
+        let unknown_cap = (self.max_global / 2).max(1);
+        if self.global_count >= self.max_global || self.unknown_global_count >= unknown_cap {
+            return false;
+        }
+        self.global_count = self.global_count.saturating_add(1);
+        self.unknown_global_count = self.unknown_global_count.saturating_add(1);
+        true
+    }
+
     /// Evaluate and consume 1 handshake admission token for `src_id`.
     /// Security (`KST-17`): reserves at least half of `max_global` exclusively for known/pinned peers
     /// so unknown-source floods cannot starve legitimate peer handshakes.

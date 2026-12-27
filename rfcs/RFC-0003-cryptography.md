@@ -226,6 +226,26 @@ Receivers MUST validate in strict order before mutating any state:
 5. `Ed25519::verify_strict(open_pub, sig_msg, sig)` (rejecting small-order keys).
 6. **Only after step 5 succeeds:** commit open dedup + `RelaySeenRing` + per-origin quota, then deliver/relay.
 
-### 6.4 Opportunistic DH Key Carriage & Post-SOS DM Window
+### 6.4 Opportunistic DH Key Carriage & Post-SOS `open_x25519` Rescue Handshake
 - In `DISTRESS` (`0x81`) frames, `open_x25519` (`FLAG_HAS_DH_KEY = 1`) rides inline whenever mandatory fields + text fit within `LORA_MAX_FRAME_LEN = 255 B`. If text requires the room, the sender emits the `DISTRESS` text frame first and follows after `150–300 ms` + CAD with a bound `DISTRESS_KEY` (`kind = 0x82`, same `incident_id`, signed by `open_ik`). At battery-critical / last-gasp, **and for all `DISTRESS_TEST` (`0x84`) drills**, a single frame is sent (drills never emit a standalone `DISTRESS_KEY` companion).
-- While a `DISTRESS` incident is active and for a bounded window **anchored to the most recent `DISTRESS` TX**, the originator accepts a single `Noise_IK` handshake addressed to `open_x25519` (`open_src_id`), protecting the responder's `Observed` keystore entry against LRU eviction while the window is open. The resulting DM is marked unverified/amber until out-of-band SAS confirmation and never creates a `Pinned` entry automatically.
+- **Dedicated `open_x25519` Rescue Handshake (Zero Prior Keystore Requirement):** While a real `DISTRESS` incident is active and for a bounded window **anchored to the most recent `DISTRESS` TX** (`PostSosDmWindow`: `K = 2` pending slots, `10 s` per-id retry spacing, `120 s` pending TTL, `300 s` cooldown, `30 min` anchored horizon), any SAR responder who has heard **only** the victim's `DISTRESS` / `DISTRESS_KEY` beacon MAY initiate a `Noise_IK_25519_ChaChaPoly_BLAKE2s` handshake addressed to the victim's unlinkable open identity (`dst_tag = victim_open_src_id[0..4]`) without being present in the victim's keystore beforehand:
+  - **Prologue (`72 B`, domain-separated from `"kestrel-v1-dm-hs"`):**
+    ```text
+    prologue = "kestrel-v1-sos-h" || initiator_node_id(8) || victim_open_src_id(8)
+               || incident_id(8) || victim_open_ed_pub(32)
+    pre-msg  = mix_hash(victim_open_x25519(32))
+    ```
+    where `victim_open_src_id` is the victim's 8-byte open source identifier (`BLAKE2s-256("kestrel-v1-open-nodeid" || victim_open_ed_pub)[0..8]`) and `incident_id` is the active 8-byte incident identifier from the `DISTRESS` frame. Binding both `victim_open_src_id` and `incident_id` prevents cross-victim replay AND prevents replaying a captured Msg1 against the same victim's subsequent incident even before the 72-hour open-identity rotation.
+  - **Self-Certified Msg1 Wire Layout (`219 B` total; `26 B` header + `1 B` stage `0x01` + `192 B` Noise body):**
+    The initiator binds `frame[6..26]` into the handshake hash (`write_msg1_bound`) and encrypts a `96 B` self-certification payload inside Msg1 (`112 B` AEAD ciphertext):
+    ```text
+    bind_msg = "kestrel-v1-sos-bind" || initiator_x_pub(32) || victim_open_src_id(8) || incident_id(8)
+    payload  = initiator_ed_pub(32) || Ed25519.Sign(initiator_ed_priv, bind_msg)(64)
+    ```
+    The victim decrypts Msg1 transactionally using `open_identity.open_x_priv()`, rejects low-order `re` and `initiator_x_pub`, verifies `derive_node_id(initiator_ed_pub) == hdr.src_id`, and verifies `Ed25519.VerifyStrict(initiator_ed_pub, bind_msg, bind_sig)` **strictly before** touching `PostSosDmWindow` or `KeyStore`. Any failure leaves window slots, cooldowns, and per-id state untouched.
+  - **Msg2 & Isolated Session (`75 B` total; `26 B` header + `1 B` stage `0x02` + `48 B` Noise body):**
+    The victim replies with `src_id = victim_open_src_id`, `dst_tag = initiator_node_id[0..4]`, `seq` allocated from `OpenSosEngine::alloc_open_seq()` (never private `next_seq`), and installs the resulting `DmSession` with `is_open_rescue = true` and `local_node_id = victim_open_src_id`. Rescue sessions are strictly isolated from private node-identity sessions (never processing group `SenderKeyDist`/`SenderKeyReq`, admin CBOR, or gateway envelopes), protect the responder's `Observed` keystore entry against LRU eviction while the window is open, are marked unverified/amber (`SOS?`) until out-of-band SAS confirmation, and never create a `Pinned` entry automatically.
+  - **Pre-Auth vs. Post-Auth Rate Limiting & Measured Costs:**
+    - *Rate limiting:* Msg1 carries no PoW floor. Pre-AEAD, the rescue path enforces ONLY the global unknown-handshake ceiling (`2/s`), **never** keying a per-source bucket on unauthenticated wire `src_id` (so a spoofer cannot spend an honest SAR's `10 s` bucket pre-auth). Per-id `10 s` spacing, `K = 2` slots, `120 s` TTL, and `300 s` cooldown apply strictly post-AEAD + post-binding verification. Fresh-key Sybils defeat per-id cooldowns by construction and are bounded by `K = 2`, the `120 s` TTL, and the global unknown cap.
+    - *Airtime cost:* `219 B` Msg1 takes **`1,140 ms`** on the EU868 rendezvous (`SF9 / BW125 / CR 4/5 / preamble 16`, vs. `689 ms` for standard `123 B` Msg1) and **`285 ms`** on US915 (`SF9 / BW500 / CR 4/5 / preamble 16`), paid by the responder and observed by the victim's receiver/CAD.
+    - *CPU cost:* Under the `2/s` global unknown ceiling, worst-case pre-per-id CPU work is `2 × (2 X25519 + 1 Ed25519 verify)` per second against fresh keys (on-hardware nRF52840 timing benchmark tracked as follow-up).

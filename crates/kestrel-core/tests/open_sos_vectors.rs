@@ -1256,4 +1256,290 @@ fn pr1_b1_strict_ed25519_negative_vectors_and_spec_rulings() {
         assert_eq!(v.parsed.position, None, "case {desc} must yield None");
         assert_eq!(v.parsed.text, "keep-frame");
     }
+
+    // A2 ruling: received DISTRESS with batt_pct in 101..=254 MUST be accepted (authenticity comes
+    // from the signature, not a range check on an advisory field), preserving raw batt_pct.
+    for raw_batt in [101u8, 150u8, 254u8] {
+        let mut frame = buf[..n_pos_base].to_vec();
+        frame[HEADER_LEN + 15] = raw_batt;
+        let sig_off = frame.len() - 64;
+        let mut msg = Vec::new();
+        msg.extend_from_slice(b"kestrel-v1-open-sig");
+        msg.extend_from_slice(immutable_header_slice(&frame).unwrap());
+        msg.extend_from_slice(&frame[HEADER_LEN..sig_off]);
+        let sig = sign_id0_msg(&msg);
+        frame[sig_off..].copy_from_slice(&sig);
+
+        let v = verify_open_frame(&frame, LORA_MAX_FRAME_LEN, 12)
+            .unwrap_or_else(|e| panic!("A2: batt_pct={raw_batt} must be accepted: {e:?}"));
+        assert_eq!(v.parsed.batt_pct, raw_batt);
+        assert_eq!(v.parsed.text, "keep-frame");
+    }
+}
+
+#[test]
+fn open_rescue_handshake_vector_12_matches_python_byte_for_byte() {
+    use kestrel_core::cbor::CborWriter;
+    use kestrel_core::crypto::{CryptoError, NodeIdentity};
+    use kestrel_core::noise::NoiseHandshake;
+    use kestrel_core::wire::{FrameHeader, FrameType};
+
+    let raw = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/vectors/12_open_rescue_handshake.json"
+    ))
+    .expect("tests/vectors/12_open_rescue_handshake.json must exist");
+    let v: serde_json::Value = serde_json::from_str(&raw).expect("valid vector 12 json");
+
+    let hex_bytes = |key: &str| -> Vec<u8> {
+        let s = v[key].as_str().unwrap_or_else(|| panic!("missing {key}"));
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    let hex_32 = |key: &str| -> [u8; 32] { hex_bytes(key).try_into().unwrap() };
+    let hex_8 = |key: &str| -> [u8; 8] { hex_bytes(key).try_into().unwrap() };
+
+    let victim_open = OpenIdentity::derive_from_seeds(
+        &hex_32("victim_ed_seed_hex"),
+        &hex_32("victim_x_seed_hex"),
+        v["victim_open_gen"].as_u64().unwrap() as u32,
+    )
+    .unwrap();
+    assert_eq!(
+        victim_open.open_src_id(),
+        &hex_8("expected_victim_open_src_id_hex")
+    );
+    assert_eq!(
+        victim_open.open_pub(),
+        &hex_32("expected_victim_open_pub_hex")
+    );
+    assert_eq!(
+        victim_open.open_x25519(),
+        &hex_32("expected_victim_open_x25519_hex")
+    );
+
+    let sar =
+        NodeIdentity::from_seeds(hex_32("sar_ed_seed_hex"), hex_32("sar_x_seed_hex")).unwrap();
+    assert_eq!(sar.node_id(), &hex_8("expected_sar_node_id_hex"));
+    let incident_id = hex_8("incident_id_hex");
+    let e_sar = hex_32("e_sar_hex");
+    let e_victim = hex_32("e_victim_hex");
+
+    let exp_m1 = hex_bytes("expected_msg1_frame_hex");
+    let exp_m2 = hex_bytes("expected_msg2_frame_hex");
+    assert_eq!(exp_m1.len(), 219);
+    assert_eq!(exp_m2.len(), 75);
+
+    let m1_hdr = FrameHeader {
+        hop_limit: 3,
+        transit_flags: 0,
+        next_hop: 0,
+        relay_id: 0,
+        frame_type: FrameType::DmHandshake,
+        hop_start: 3,
+        want_ack: false,
+        ok_to_bridge: false,
+        is_broadcast: false,
+        qos_class: 1,
+        src_id: *sar.node_id(),
+        dst_tag: [
+            victim_open.open_src_id()[0],
+            victim_open.open_src_id()[1],
+            victim_open.open_src_id()[2],
+            victim_open.open_src_id()[3],
+        ],
+        epoch: 1,
+        seq: 1,
+    };
+    let mut m1_frame = [0u8; 219];
+    m1_hdr.encode(&mut m1_frame).unwrap();
+    let m1_imm = immutable_header_slice(&m1_frame).unwrap().to_vec();
+    let mut hs_i = NoiseHandshake::new_open_rescue_initiator(
+        &sar,
+        *victim_open.open_src_id(),
+        incident_id,
+        *victim_open.open_pub(),
+        *victim_open.open_x25519(),
+        e_sar,
+    )
+    .unwrap();
+    let mut m1_body = [0u8; 200];
+    let m1_len = hs_i
+        .write_open_rescue_msg1_bound(&sar, &m1_imm, &mut m1_body)
+        .unwrap();
+    m1_frame[HEADER_LEN] = 1;
+    m1_frame[HEADER_LEN + 1..HEADER_LEN + 1 + m1_len].copy_from_slice(&m1_body[..m1_len]);
+    assert_eq!(&m1_frame[..], exp_m1.as_slice(), "Msg1 wire parity");
+
+    let mut hs_r = NoiseHandshake::new_open_rescue_responder(
+        &victim_open,
+        incident_id,
+        *sar.node_id(),
+        e_victim,
+    )
+    .unwrap();
+    let (obs_ed, obs_x) = hs_r
+        .read_open_rescue_msg1_bound(&m1_imm, &m1_body[..m1_len])
+        .unwrap();
+    assert_eq!(&obs_ed, sar.ed_pub());
+    assert_eq!(&obs_x, sar.x_pub());
+
+    let m2_hdr = FrameHeader {
+        hop_limit: 3,
+        transit_flags: 0,
+        next_hop: 0,
+        relay_id: 0,
+        frame_type: FrameType::DmHandshake,
+        hop_start: 3,
+        want_ack: false,
+        ok_to_bridge: false,
+        is_broadcast: false,
+        qos_class: 1,
+        src_id: *victim_open.open_src_id(),
+        dst_tag: [
+            sar.node_id()[0],
+            sar.node_id()[1],
+            sar.node_id()[2],
+            sar.node_id()[3],
+        ],
+        epoch: 1,
+        seq: 1,
+    };
+    let mut m2_frame = [0u8; 75];
+    m2_hdr.encode(&mut m2_frame).unwrap();
+    let m2_imm = immutable_header_slice(&m2_frame).unwrap().to_vec();
+    let mut m2_body = [0u8; 64];
+    let (m2_len, mut sess_r) = hs_r.write_msg2_bound(&m2_imm, &[], &mut m2_body).unwrap();
+    m2_frame[HEADER_LEN] = 2;
+    m2_frame[HEADER_LEN + 1..HEADER_LEN + 1 + m2_len].copy_from_slice(&m2_body[..m2_len]);
+    assert_eq!(&m2_frame[..], exp_m2.as_slice(), "Msg2 wire parity");
+
+    let mut pt2 = [0u8; 16];
+    let (pt2_len, mut sess_i) = hs_i
+        .try_read_msg2_bound(&m2_imm, &m2_body[..m2_len], &mut pt2)
+        .unwrap();
+    assert_eq!(pt2_len, 0);
+    assert_eq!(
+        sess_i.sas_code(),
+        v["expected_sas_code"].as_u64().unwrap() as u32
+    );
+    assert_eq!(sess_r.sas_code(), sess_i.sas_code());
+
+    let mut cbor = [0u8; 64];
+    let cbor_len = {
+        let mut w = CborWriter::new(&mut cbor);
+        w.write_map_header(2).unwrap();
+        w.write_uint(0).unwrap();
+        w.write_uint(0).unwrap();
+        w.write_uint(1).unwrap();
+        w.write_tstr("SAR inbound").unwrap();
+        w.len()
+    };
+    let mut dm_frame = [0u8; LORA_MAX_FRAME_LEN];
+    let dm_len = sess_i
+        .encrypt_dm(1, 2, &cbor[..cbor_len], 3, true, false, None, &mut dm_frame)
+        .unwrap();
+    assert_eq!(
+        &dm_frame[..dm_len],
+        hex_bytes("expected_dm_frame_hex").as_slice(),
+        "DM ciphertext wire parity"
+    );
+    let mut dm_pt = [0u8; 128];
+    let (_hdr, dm_pt_len) = sess_r.decrypt_dm(&dm_frame[..dm_len], &mut dm_pt).unwrap();
+    assert_eq!(&dm_pt[..dm_pt_len], &cbor[..cbor_len]);
+
+    // Negative binding checks (corrupted sig, mismatched x_pub, wrong open_src_id, wrong incident_id, wrong ed_pub)
+    #[allow(clippy::type_complexity)]
+    let other = NodeIdentity::from_seeds([0x91; 32], [0x92; 32]).unwrap();
+    #[allow(clippy::type_complexity)]
+    let bad_cases: [([u8; 32], [u8; 32], [u8; 8], [u8; 8], bool, CryptoError); 5] = [
+        (
+            *sar.ed_pub(),
+            *sar.x_pub(),
+            *victim_open.open_src_id(),
+            incident_id,
+            true,
+            CryptoError::InvalidSignature,
+        ),
+        (
+            *sar.ed_pub(),
+            *other.x_pub(),
+            *victim_open.open_src_id(),
+            incident_id,
+            false,
+            CryptoError::InvalidSignature,
+        ),
+        (
+            *sar.ed_pub(),
+            *sar.x_pub(),
+            [0xDE; 8],
+            incident_id,
+            false,
+            CryptoError::InvalidSignature,
+        ),
+        (
+            *sar.ed_pub(),
+            *sar.x_pub(),
+            *victim_open.open_src_id(),
+            [
+                incident_id[0] ^ 0xFF,
+                incident_id[1],
+                incident_id[2],
+                incident_id[3],
+                incident_id[4],
+                incident_id[5],
+                incident_id[6],
+                incident_id[7],
+            ],
+            false,
+            CryptoError::InvalidSignature,
+        ),
+        (
+            *other.ed_pub(),
+            *sar.x_pub(),
+            *victim_open.open_src_id(),
+            incident_id,
+            false,
+            CryptoError::NodeIdMismatch,
+        ),
+    ];
+    for (ed_p, x_p, open_id, inc_id, flip, exp_err) in bad_cases {
+        let mut hi = NoiseHandshake::new_open_rescue_initiator(
+            &sar,
+            *victim_open.open_src_id(),
+            incident_id,
+            *victim_open.open_pub(),
+            *victim_open.open_x25519(),
+            e_sar,
+        )
+        .unwrap();
+        let mut hr = NoiseHandshake::new_open_rescue_responder(
+            &victim_open,
+            incident_id,
+            *sar.node_id(),
+            e_victim,
+        )
+        .unwrap();
+        let mut bm = [0u8; 67];
+        bm[0..19].copy_from_slice(b"kestrel-v1-sos-bind");
+        bm[19..51].copy_from_slice(&x_p);
+        bm[51..59].copy_from_slice(&open_id);
+        bm[59..67].copy_from_slice(&inc_id);
+        let mut sig = sar.sign(&bm);
+        if flip {
+            sig[0] ^= 0x01;
+        }
+        let mut pl = [0u8; 96];
+        pl[0..32].copy_from_slice(&ed_p);
+        pl[32..96].copy_from_slice(&sig);
+        let mut bad_m1 = [0u8; 200];
+        let bad_len = hi.write_msg1_bound(&m1_imm, &pl, &mut bad_m1).unwrap();
+        assert_eq!(
+            hr.read_open_rescue_msg1_bound(&m1_imm, &bad_m1[..bad_len])
+                .unwrap_err(),
+            exp_err
+        );
+    }
 }
