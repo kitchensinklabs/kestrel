@@ -17304,7 +17304,8 @@ impl<
                 if slot.used
                     && (slot.tx_class.is_sos_rescue_dm()
                         || slot.tag == "SOS_TX"
-                        || slot.tag == "SOS_KEY")
+                        || slot.tag == "SOS_KEY"
+                        || slot.tag == "SOS_INTERR")
                 {
                     *slot = PendingTx::empty();
                 }
@@ -17340,17 +17341,32 @@ impl<
         if self.open_identity.is_none() {
             self.refresh_open_identity_from_storage();
         }
-        let Some(ref id) = self.open_identity else {
+        let Some(ref id_pre) = self.open_identity else {
             return false;
         };
         let min_pow = OPEN_TEXT_POW_MIN_BITS;
-        if id.pow_bits() < min_pow {
+        if id_pre.pow_bits() < min_pow {
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
                 "[KESTREL OPEN_TX] blocked reason=pow_minting_in_progress pow={} need={}",
-                id.pow_bits(),
+                id_pre.pow_bits(),
                 min_pow
             );
+            return false;
+        }
+        let prev_gen = self.open_sos.persisted_state().open_id_gen;
+        if self.storage_ok && self.storage.is_persistent() {
+            if let Ok(true) = self.open_sos.ensure_tx_epoch_ready(&mut self.storage) {
+                let _ = self.storage.commit_dual_slot();
+            }
+        }
+        if self.open_sos.persisted_state().open_id_gen != prev_gen {
+            self.refresh_open_identity_from_storage();
+        }
+        let Some(ref id) = self.open_identity else {
+            return false;
+        };
+        if id.pow_bits() < min_pow {
             return false;
         }
         let kind = if urgent {
@@ -17358,11 +17374,6 @@ impl<
         } else {
             OPEN_KIND_TEXT
         };
-        if self.storage_ok && self.storage.is_persistent() {
-            if let Ok(true) = self.open_sos.ensure_persisted(&mut self.storage) {
-                let _ = self.storage.commit_dual_slot();
-            }
-        }
         let state = self.open_sos.persisted_state();
         // F-22: Allocate Open frame sequence numbers strictly from `OpenSosEngine`'s isolated
         // counter (`open_seq`), NEVER from `KestrelNode::alloc_wire_seq()`, so an observer cannot
@@ -18149,12 +18160,16 @@ impl<
             if !ok || inc_id == [0u8; 8] {
                 inc_id = [0xA5, 0x5A, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
             }
+            let prev_gen = self.open_sos.persisted_state().open_id_gen;
             if self
                 .open_sos
                 .activate_incident(inc_id, is_test, now, &mut self.storage)
                 .is_ok()
             {
                 let _ = self.storage.commit_dual_slot();
+                if self.open_sos.persisted_state().open_id_gen != prev_gen {
+                    self.refresh_open_identity_from_storage();
+                }
                 self.purge_sos_emergency_tx_slots();
                 self.cancel_rf_target = None;
                 self.sos_activated_ms = now;
@@ -18228,6 +18243,11 @@ impl<
                         bw_khz: rcfg.bandwidth_khz,
                         cr_denom: rcfg.coding_rate_denom,
                         preamble_syms: rcfg.preamble_syms,
+                    });
+                    self.set_headline(if self.open_sos.is_distress_active() {
+                        "SOS ACTIVE"
+                    } else {
+                        "RADIO READY"
                     });
                     self.display_dirty = true;
                     let _ = writeln!(

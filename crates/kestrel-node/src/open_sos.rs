@@ -1159,13 +1159,19 @@ pub struct OpenSosEngine {
     // starving queued DISTRESS / tracked-incident frames.
     consecutive_cancel_pops: u8,
     consecutive_tier01_pops: u8,
-    /// `true` once `open_sos.bin` exists in persistent storage (lazy creation on first Open/SOS TX
-    /// decouples `open_epoch` from private `node.epoch` across non-SOS boots, `NEW-E1`).
-    persisted_on_disk: bool,
+    /// Bitmask tracking `NEW-E1` lazy persistence & per-boot `open_epoch` bump state (`1 B`):
+    /// - bit 0 (`EPOCH_FLAG_ON_DISK`): `open_sos.bin` exists in persistent storage
+    /// - bit 1 (`EPOCH_FLAG_WROTE_BOOT`): `boot_from_storage` wrote `open_sos.bin`
+    /// - bit 2 (`EPOCH_FLAG_BUMPED_BOOT`): `open_epoch` is bumped & persisted for this boot
+    epoch_flags: u8,
     // Telemetry / audit counters
     verify_calls: u32,
     corrupt_epoch_bumps: u32,
 }
+
+const EPOCH_FLAG_ON_DISK: u8 = 0x01;
+const EPOCH_FLAG_WROTE_BOOT: u8 = 0x02;
+const EPOCH_FLAG_BUMPED_BOOT: u8 = 0x04;
 
 impl OpenSosEngine {
     /// Create a fresh in-RAM Open/SOS engine (call [`Self::boot_from_storage`] on real nodes).
@@ -1214,7 +1220,7 @@ impl OpenSosEngine {
             relay_queue: [QueuedOpenRelay::empty(); OPEN_RELAY_QUEUE_CAP],
             consecutive_cancel_pops: 0,
             consecutive_tier01_pops: 0,
-            persisted_on_disk: false,
+            epoch_flags: EPOCH_FLAG_BUMPED_BOOT,
             verify_calls: 0,
             corrupt_epoch_bumps: 0,
         }
@@ -1241,16 +1247,27 @@ impl OpenSosEngine {
         let mut engine = Self::new();
         engine.boot_base_ms = now_ms;
         let mut buf = [0u8; OPEN_SOS_RECORD_LEN];
-        let mut should_write = true;
+        let should_write;
         match storage.read(OPEN_SOS_STORAGE_KEY, &mut buf) {
             Ok(n) => match PersistedOpenState::decode(buf.get(..n).unwrap_or(&[])) {
                 Ok(mut st) => {
-                    if st.open_epoch == u16::MAX {
-                        // Epoch exhaustion: bump open identity generation cleanly.
-                        st.open_id_gen = st.open_id_gen.wrapping_add(1);
-                        st.open_epoch = 1;
+                    engine.epoch_flags |= EPOCH_FLAG_ON_DISK;
+                    if st.incident_active {
+                        // Active incident auto-resumes TX immediately on boot -> bump & persist now.
+                        if st.open_epoch == u16::MAX {
+                            st.open_id_gen = st.open_id_gen.wrapping_add(1);
+                            st.open_epoch = 1;
+                        } else {
+                            st.open_epoch += 1;
+                        }
+                        engine.epoch_flags |= EPOCH_FLAG_BUMPED_BOOT;
+                        should_write = true;
                     } else {
-                        st.open_epoch += 1;
+                        // NEW-E1: Idle boot after a prior SOS/Open TX — do NOT bump `open_epoch`
+                        // or write flash on boot so `open_epoch` never mirrors `node.epoch` in
+                        // lockstep across reboots. Bumped & persisted lazily before first Open TX.
+                        engine.epoch_flags &= !EPOCH_FLAG_BUMPED_BOOT;
+                        should_write = false;
                     }
                     engine.persisted = st;
                 }
@@ -1263,6 +1280,8 @@ impl OpenSosEngine {
                         OPEN_CORRUPT_GEN_BASE | (corrupt_gen.wrapping_add(1) & 0x7FFF_FFFF);
                     engine.persisted.open_epoch = 1;
                     engine.corrupt_epoch_bumps = 1;
+                    engine.epoch_flags |= EPOCH_FLAG_BUMPED_BOOT;
+                    should_write = true;
                 }
                 Err(e) => return Err(e),
             },
@@ -1271,6 +1290,7 @@ impl OpenSosEngine {
                 // boots so `open_epoch` never mirrors private `node.epoch` in lockstep (and non-SOS
                 // boots incur zero extra KENC flash wear). Persisted before first Open/SOS TX.
                 engine.persisted.open_epoch = 1;
+                engine.epoch_flags = EPOCH_FLAG_BUMPED_BOOT;
                 should_write = false;
             }
             Err(StorageError::Corrupt) => {
@@ -1280,15 +1300,17 @@ impl OpenSosEngine {
                     OPEN_CORRUPT_GEN_BASE | (corrupt_gen.wrapping_add(1) & 0x7FFF_FFFF);
                 engine.persisted.open_epoch = 1;
                 engine.corrupt_epoch_bumps = 1;
+                engine.epoch_flags |= EPOCH_FLAG_BUMPED_BOOT;
+                should_write = true;
             }
             Err(e) => return Err(e),
         }
 
         if should_write {
-            // Persist bumped epoch BEFORE first TX after boot.
+            // Persist bumped epoch or corrupt-recovery generation BEFORE first TX after boot.
             let encoded = engine.persisted.encode();
             storage.write(OPEN_SOS_STORAGE_KEY, &encoded)?;
-            engine.persisted_on_disk = true;
+            engine.epoch_flags |= EPOCH_FLAG_ON_DISK | EPOCH_FLAG_WROTE_BOOT;
         }
 
         if engine.persisted.incident_active {
@@ -1306,25 +1328,54 @@ impl OpenSosEngine {
         storage.write(OPEN_SOS_STORAGE_KEY, &encoded)
     }
 
-    /// Returns `true` if `boot_from_storage` wrote `open_sos.bin` on boot (false on virgin
-    /// non-SOS boots where `open_sos.bin` is persisted lazily before the first Open/SOS TX).
+    /// Returns `true` if `boot_from_storage` wrote `open_sos.bin` on boot (active-incident
+    /// auto-resume or corrupt recovery; `false` on clean non-SOS boots where `open_epoch` is
+    /// bumped and persisted lazily at the first Open/SOS TX, `NEW-E1`).
     #[must_use]
     pub const fn was_persisted_on_boot(&self) -> bool {
-        self.persisted_on_disk
+        (self.epoch_flags & EPOCH_FLAG_WROTE_BOOT) != 0
     }
 
-    /// Lazily persist `open_sos.bin` before the first Open/SOS TX if it does not yet exist on
-    /// flash (`NEW-E1`), returning `Ok(true)` when a new write occurred.
+    fn bump_epoch_if_needed(&mut self) -> bool {
+        let on_disk = (self.epoch_flags & EPOCH_FLAG_ON_DISK) != 0;
+        let bumped = (self.epoch_flags & EPOCH_FLAG_BUMPED_BOOT) != 0;
+        if on_disk && !bumped {
+            if self.persisted.open_epoch == u16::MAX {
+                self.persisted.open_id_gen = self.persisted.open_id_gen.wrapping_add(1);
+                self.persisted.open_epoch = 1;
+            } else {
+                self.persisted.open_epoch += 1;
+            }
+            self.open_seq = 0;
+            self.epoch_flags |= EPOCH_FLAG_BUMPED_BOOT;
+            return true;
+        }
+        false
+    }
+
+    /// Lazily bump `open_epoch` (once per boot if `open_sos.bin` already existed on flash) and
+    /// persist `open_sos.bin` BEFORE the first Open/SOS TX of this boot (`NEW-E1`), returning
+    /// `Ok(true)` whenever a flash write occurred so dual-slot callers can call `commit_dual_slot`.
+    pub fn ensure_tx_epoch_ready<S: SecureStorage>(
+        &mut self,
+        storage: &mut S,
+    ) -> Result<bool, StorageError> {
+        let ready = EPOCH_FLAG_ON_DISK | EPOCH_FLAG_BUMPED_BOOT;
+        if (self.epoch_flags & ready) == ready {
+            return Ok(false);
+        }
+        let _ = self.bump_epoch_if_needed();
+        self.persist(storage)?;
+        self.epoch_flags |= ready;
+        Ok(true)
+    }
+
+    /// Alias for [`Self::ensure_tx_epoch_ready`] preserving backward compatibility.
     pub fn ensure_persisted<S: SecureStorage>(
         &mut self,
         storage: &mut S,
     ) -> Result<bool, StorageError> {
-        if self.persisted_on_disk {
-            return Ok(false);
-        }
-        self.persist(storage)?;
-        self.persisted_on_disk = true;
-        Ok(true)
+        self.ensure_tx_epoch_ready(storage)
     }
 
     /// Current persisted state snapshot.
@@ -1452,6 +1503,7 @@ impl OpenSosEngine {
         if incident_id == [0u8; 8] {
             return Err(StorageError::Corrupt);
         }
+        let _ = self.bump_epoch_if_needed();
         self.persisted.incident_active = true;
         self.persisted.incident_is_test = is_test;
         self.persisted.incident_id = incident_id;
@@ -1466,7 +1518,7 @@ impl OpenSosEngine {
         self.next_cancel_due_ms = None;
         self.dm_window.reset_for_new_incident(now_ms);
         self.persist(storage)?;
-        self.persisted_on_disk = true;
+        self.epoch_flags |= EPOCH_FLAG_ON_DISK | EPOCH_FLAG_BUMPED_BOOT;
         Ok(())
     }
 
@@ -1792,57 +1844,69 @@ impl OpenSosEngine {
         }
 
         // Step 3: Read-only `open_seen_ring` check (multi-path echoes never spend verify budget).
+        // `digest` hashes `raw[6..]` (entire signed header, payload, and Ed25519 signature), and
+        // entries enter `seen_ring` ONLY after `verify_strict` succeeded. Therefore a seen-ring
+        // digest hit at a strictly higher `hop_limit` is ALREADY cryptographically authenticated
+        // and upgrades monotonically (<= 7 steps) with ZERO `verify_strict` calls so sequential
+        // low-hop replays (`hop 0 -> hop 1`) can never beat a genuine higher-hop copy.
         let digest = compute_open_frame_digest(raw);
         if self.seen_ring_has_equal_or_better(&digest, parsed.header.hop_limit) {
             return OpenRxOutcome::Dropped(OpenDropReason::RingDuplicate);
         }
 
-        // Step 4: Read-only isolated class dedup check (`distress_dedup` vs `text_dedup`),
-        // with single `KA-37` anti-eclipse hop upgrade so a hop-0 or low-hop replay can never
-        // pre-empt a genuine higher-hop copy while subsequent replays stay suppressed pre-crypto.
         let urgent = is_distress_kind(parsed.kind);
         let pub_hash = compute_open_pub_hash(&parsed.open_pub);
         let dedup_key =
             compute_open_dedup_key(&parsed.open_pub, parsed.header.epoch, parsed.header.seq);
-        if self.dedup_has_equal_or_better(urgent, &dedup_key, parsed.header.hop_limit) {
-            return OpenRxOutcome::Dropped(OpenDropReason::ReplayDuplicate);
-        }
-        let is_hop_upgrade = self.seen_ring_has_lower_hop(&digest, parsed.header.hop_limit)
-            && self.dedup_is_hop_upgrade(urgent, &dedup_key, parsed.header.hop_limit);
+        let seen_ring_upgrade = self.seen_ring_has_lower_hop(&digest, parsed.header.hop_limit);
 
-        // Step 5: Split per-class Ed25519 verify-rate limiter (DISTRESS 2/s RR, non-urgent 2/s, global 4/s).
-        if !self.try_admit_verify_budget(urgent, parsed.kind, &pub_hash, is_hop_upgrade, now_ms) {
-            return OpenRxOutcome::Dropped(OpenDropReason::VerifyRateLimited);
-        }
+        let interrogate_action = if seen_ring_upgrade {
+            // Already authenticated via seen-ring digest hit: refresh seen-ring & dedup
+            // monotonically without spending verify budget or re-triggering INTERROGATE replies.
+            self.record_seen_ring(digest, parsed.header.hop_limit);
+            self.record_dedup_monotonic(urgent, dedup_key, parsed.header.hop_limit);
+            InterrogateAction::None
+        } else {
+            // Step 4: Read-only isolated class dedup check (`distress_dedup` vs `text_dedup`)
+            // on first sightings and seen-ring misses (single KA-37 upgrade cap on ring misses).
+            if self.dedup_has_equal_or_better(urgent, &dedup_key, parsed.header.hop_limit) {
+                return OpenRxOutcome::Dropped(OpenDropReason::ReplayDuplicate);
+            }
 
-        // Step 6: Strict Ed25519 verification (`verify_strict`, rejects small-order keys).
-        self.verify_calls = self.verify_calls.saturating_add(1);
-        if verify_open_signature(&parsed, raw).is_err() {
-            return OpenRxOutcome::Dropped(OpenDropReason::InvalidSignature);
-        }
-        if urgent && self.verify_distress_count == 1 {
-            if let FirstDistressVerify::Attempted(first_pub) = self.verify_first_distress {
-                if first_pub == pub_hash {
-                    self.verify_first_distress = FirstDistressVerify::Verified(pub_hash);
+            // Step 5: Split per-class Ed25519 verify-rate limiter (DISTRESS 2/s RR, non-urgent 2/s, global 4/s).
+            if !self.try_admit_verify_budget(urgent, parsed.kind, &pub_hash, now_ms) {
+                return OpenRxOutcome::Dropped(OpenDropReason::VerifyRateLimited);
+            }
+
+            // Step 6: Strict Ed25519 verification (`verify_strict`, rejects small-order keys).
+            self.verify_calls = self.verify_calls.saturating_add(1);
+            if verify_open_signature(&parsed, raw).is_err() {
+                return OpenRxOutcome::Dropped(OpenDropReason::InvalidSignature);
+            }
+            if urgent && self.verify_distress_count == 1 {
+                if let FirstDistressVerify::Attempted(first_pub) = self.verify_first_distress {
+                    if first_pub == pub_hash {
+                        self.verify_first_distress = FirstDistressVerify::Verified(pub_hash);
+                    }
                 }
             }
-        }
 
-        // Step 7: ONLY AFTER valid signature — commit seen-ring & class dedup!
-        self.record_seen_ring(digest, parsed.header.hop_limit);
-        self.record_dedup(urgent, dedup_key, parsed.header.hop_limit);
+            // Step 7: ONLY AFTER valid signature — commit seen-ring & class dedup!
+            self.record_seen_ring(digest, parsed.header.hop_limit);
+            self.record_dedup(urgent, dedup_key, parsed.header.hop_limit);
 
-        // Interrogation handling (SG-9.3 sole automatic reply exception; NEVER alters active schedule!).
-        let interrogate_action = if parsed.kind == OPEN_KIND_INTERROGATE {
-            self.handle_verified_interrogate(
-                &pub_hash,
-                parsed.incident_id,
-                parsed.challenge_echo,
-                now_ms,
-                local_tx_interrogate_budget_ok,
-            )
-        } else {
-            InterrogateAction::None
+            // Interrogation handling (SG-9.3 sole automatic reply exception; NEVER alters active schedule!).
+            if parsed.kind == OPEN_KIND_INTERROGATE {
+                self.handle_verified_interrogate(
+                    &pub_hash,
+                    parsed.incident_id,
+                    parsed.challenge_echo,
+                    now_ms,
+                    local_tx_interrogate_budget_ok,
+                )
+            } else {
+                InterrogateAction::None
+            }
         };
 
         // Relay decision: active incident forces LEAF (no relaying); LEAF role never relays;
@@ -1854,20 +1918,32 @@ impl OpenSosEngine {
             && parsed.header.hop_limit > 0
             && raw.len() <= LORA_MAX_FRAME_LEN;
         if can_relay {
-            if let Some(tier) = self.peek_relay_admission(&parsed, &pub_hash, now_ms) {
-                if self.enqueue_verified_relay(
-                    raw,
-                    &parsed.header,
-                    pub_hash,
-                    parsed.incident_id,
-                    tier,
-                    parsed.pow_bits,
-                    now_ms,
-                    node_handle(our_node_id),
-                ) {
-                    self.commit_relay_admission(&parsed, &pub_hash, tier, now_ms);
+            if seen_ring_upgrade {
+                if let Some(tier) =
+                    self.try_upgrade_queued_relay_hop(raw, parsed.header.hop_limit - 1)
+                {
                     relay_queued = true;
                     relay_tier = Some(tier);
+                }
+            }
+            if !relay_queued {
+                if let Some(tier) =
+                    self.peek_relay_admission(&parsed, &pub_hash, now_ms, seen_ring_upgrade)
+                {
+                    if self.enqueue_verified_relay(
+                        raw,
+                        &parsed.header,
+                        pub_hash,
+                        parsed.incident_id,
+                        tier,
+                        parsed.pow_bits,
+                        now_ms,
+                        node_handle(our_node_id),
+                    ) {
+                        self.commit_relay_admission(&parsed, &pub_hash, tier, now_ms);
+                        relay_queued = true;
+                        relay_tier = Some(tier);
+                    }
                 }
             }
         }
@@ -1882,6 +1958,31 @@ impl OpenSosEngine {
             relay_tier,
             interrogate_action,
         }
+    }
+
+    /// If an identical immutable frame (`raw[6..]`) is still waiting in `relay_queue` at a lower
+    /// `hop_limit`, upgrade its outbound `hop_limit` in place without consuming an extra slot or
+    /// origin token.
+    fn try_upgrade_queued_relay_hop(
+        &mut self,
+        raw: &[u8],
+        upgraded_hop: u8,
+    ) -> Option<OpenRelayTier> {
+        let imm = raw.get(MUTABLE_PREFIX_LEN..)?;
+        for slot in &mut self.relay_queue {
+            if slot.used
+                && usize::from(slot.frame_len) == raw.len()
+                && slot.frame.get(MUTABLE_PREFIX_LEN..raw.len()) == Some(imm)
+            {
+                if let Some(b0) = slot.frame.first_mut() {
+                    if *b0 < upgraded_hop {
+                        *b0 = upgraded_hop;
+                    }
+                }
+                return Some(slot.tier);
+            }
+        }
+        None
     }
 
     /// Pop the highest-priority verified Open relay ready for TX (`0 = tracked CANCEL` first,
@@ -2082,7 +2183,6 @@ impl OpenSosEngine {
         urgent: bool,
         kind: u8,
         pub_hash: &[u8; 16],
-        is_hop_upgrade: bool,
         now_ms: u64,
     ) -> bool {
         if now_ms.saturating_sub(self.verify_window_start_ms) >= OPEN_VERIFY_WINDOW_MS {
@@ -2103,14 +2203,13 @@ impl OpenSosEngine {
             }
             // Per-origin round-robin fairness inside the 2/s DISTRESS reserve (Draft 5 line 203):
             // a single origin cannot consume both slots in the same second EXCEPT for a companion
-            // `DISTRESS_KEY` immediately following its own verified `DISTRESS` frame, OR a single
-            // `KA-37` anti-eclipse hop upgrade of an already-verified frame (`is_hop_upgrade`).
+            // `DISTRESS_KEY` immediately following its own verified `DISTRESS` frame.
             if self.verify_distress_count == 1 {
                 let blocked_same_origin = match self.verify_first_distress {
                     FirstDistressVerify::None => false,
                     FirstDistressVerify::Attempted(first_pub) => first_pub == *pub_hash,
                     FirstDistressVerify::Verified(first_pub) => {
-                        first_pub == *pub_hash && kind != OPEN_KIND_DISTRESS_KEY && !is_hop_upgrade
+                        first_pub == *pub_hash && kind != OPEN_KIND_DISTRESS_KEY
                     }
                 };
                 if blocked_same_origin {
@@ -2195,18 +2294,20 @@ impl OpenSosEngine {
         })
     }
 
-    fn dedup_is_hop_upgrade(&self, urgent: bool, key_digest: &[u8; 16], hop_limit: u8) -> bool {
+    fn record_dedup_monotonic(&mut self, urgent: bool, key_digest: [u8; 16], hop_limit: u8) {
+        let ord = self.next_order();
         let table = if urgent {
-            &self.distress_dedup
+            &mut self.distress_dedup
         } else {
-            &self.text_dedup
+            &mut self.text_dedup
         };
-        table.iter().any(|e| {
-            e.is_used()
-                && e.key_digest == *key_digest
-                && !e.hop_upgraded()
-                && hop_limit > e.best_hop_limit()
-        })
+        if let Some(slot) = table
+            .iter_mut()
+            .find(|e| e.is_used() && e.key_digest == key_digest)
+        {
+            let best = slot.best_hop_limit().max(hop_limit);
+            slot.last_order_and_hop = OpenDedupEntry::pack(ord, best, slot.hop_upgraded());
+        }
     }
 
     fn record_dedup(&mut self, urgent: bool, key_digest: [u8; 16], hop_limit: u8) {
@@ -2377,6 +2478,7 @@ impl OpenSosEngine {
         parsed: &kestrel_core::open::ParsedOpenPreVerify<'_>,
         pub_hash: &[u8; 16],
         now_ms: u64,
+        allow_thinning_bypass: bool,
     ) -> Option<OpenRelayTier> {
         if parsed.kind == OPEN_KIND_DISTRESS_CANCEL {
             if !self.peek_cancel_token(pub_hash, now_ms) {
@@ -2407,7 +2509,11 @@ impl OpenSosEngine {
         let existing_track = self.incidents.iter().find(|t| {
             t.is_used() && t.pub_hash == *pub_hash && t.incident_id == parsed.incident_id
         });
-        let tier = classify_distress_relay_tier(parsed, existing_track, now_ms)?;
+        let tier = match classify_distress_relay_tier(parsed, existing_track, now_ms) {
+            Some(t) => t,
+            None if allow_thinning_bypass => OpenRelayTier::DistressKeepAlive,
+            None => return None,
+        };
         if !self.peek_origin_token(pub_hash, true, now_ms) {
             return None;
         }

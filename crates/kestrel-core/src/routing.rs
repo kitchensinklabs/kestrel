@@ -5662,4 +5662,47 @@ mod tests {
             85_000,
         ));
     }
+
+    #[test]
+    fn n11_reliable_dm_ack_cancel_isolated_by_open_rescue_kind() {
+        let mut q: ReliableDmQueue<4> = ReliableDmQueue::new();
+        let mut next_hops: NextHopTable<4> = NextHopTable::new(60_000);
+        let peer = [0x42; 8];
+        let priv_frame = [0x11u8; 40];
+        let rescue_frame = [0x22u8; 40];
+        assert!(q.track_with_rescue_opts(
+            peer,
+            1,
+            7,
+            &priv_frame,
+            5_000,
+            1_000,
+            false,
+            false,
+            false,
+        ));
+        assert!(q.track_with_rescue_opts(
+            peer,
+            1,
+            7,
+            &rescue_frame,
+            5_000,
+            1_000,
+            false,
+            false,
+            true,
+        ));
+        // Private ACK MUST cancel ONLY the private slot, leaving the rescue slot intact (kills N11).
+        assert_eq!(q.acknowledge_with_sack_kind(peer, 1, 7, 0, false), 1);
+        assert_eq!(q.acknowledge_with_sack_kind(peer, 1, 7, 0, false), 0);
+        let mut out = [0u8; 64];
+        let retry = q.poll_due_retry(30_000, &mut next_hops, &mut out);
+        assert!(
+            retry.is_some_and(|r| r.is_open_rescue),
+            "rescue DM slot must survive private ACK for identical (peer, epoch, seq)"
+        );
+        // Rescue ACK cancels the rescue slot cleanly.
+        assert_eq!(q.acknowledge_with_sack_kind(peer, 1, 7, 0, true), 1);
+        assert!(q.poll_due_retry(60_000, &mut next_hops, &mut out).is_none());
+    }
 }

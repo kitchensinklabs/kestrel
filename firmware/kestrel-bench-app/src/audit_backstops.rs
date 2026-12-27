@@ -5943,12 +5943,17 @@ fn pr3_open_sos_widened_4_0a_and_r01_open_x25519_backstops() {
         f09_app.radio_ready,
         "F-09: bounded 5 s self-recovery MUST restore radio_ready once transient bus error clears"
     );
+    let f09_hl = core::str::from_utf8(&f09_app.headline[..f09_app.headline_len]).unwrap_or("");
+    assert_ne!(
+        f09_hl, "RADIO FAULT",
+        "Neon-2 nit: F-09 recovery MUST clear RADIO FAULT headline"
+    );
 
-    // NEW-E1 backstop: lazy `open_sos.bin` persistence decouples `open_epoch` from `node.epoch`
-    // across normal non-SOS reboots (zero wasted boot flash commits too!).
+    // NEW-E1 backstop: lazy `open_sos.bin` persistence & lazy per-boot `open_epoch` bump decouple
+    // `open_epoch` from `node.epoch` both BEFORE and AFTER the first SOS (zero idle boot writes!).
     let mut mem_store = St::default();
     let mut rng_e1 = Rng([0x11; 32], 0);
-    let eng_boot1 = kestrel_node::open_sos::OpenSosEngine::boot_from_storage(
+    let mut eng_boot1 = kestrel_node::open_sos::OpenSosEngine::boot_from_storage(
         &mut mem_store,
         &mut rng_e1,
         1_000,
@@ -5956,15 +5961,307 @@ fn pr3_open_sos_widened_4_0a_and_r01_open_x25519_backstops() {
     .unwrap();
     assert!(!eng_boot1.was_persisted_on_boot());
     assert_eq!(eng_boot1.persisted_state().open_epoch, 1);
+    eng_boot1
+        .activate_incident([0xAA; 8], false, 1_500, &mut mem_store)
+        .unwrap();
+    assert!(eng_boot1.cancel_incident(2_000, &mut mem_store).unwrap());
     let eng_boot2 = kestrel_node::open_sos::OpenSosEngine::boot_from_storage(
         &mut mem_store,
         &mut rng_e1,
-        2_000,
+        3_000,
     )
     .unwrap();
+    assert!(!eng_boot2.was_persisted_on_boot());
     assert_eq!(
         eng_boot2.persisted_state().open_epoch,
         1,
-        "NEW-E1: non-SOS reboots must NOT advance open_epoch in lockstep with private node.epoch"
+        "NEW-E1: idle post-SOS reboots must NOT advance open_epoch in lockstep with node.epoch"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pr3_followon_mutant_killers_n08_m10_a07_a11_and_nits() {
+    // 1. N08 killer: rescue DM with `rescue_rf.is_none()` MUST fail closed BEFORE encrypting and
+    //    NEVER fall back to home `enqueue_tx` (`lib.rs:16116, 16215`).
+    let (mut v_n08, sh_n08) = boot_with_seed(Some(1), [0xF1; 32]);
+    let _ = v_n08.set_region_profile(RegionProfile::for_region(RegionId::Eu868SubG1), 1_000);
+    assert!(v_n08.arm_sos_countdown(false, 2_000));
+    sh_n08.now.set(12_100);
+    v_n08.poll();
+    let r_n08 = kestrel_core::crypto::NodeIdentity::from_seeds([0xF2; 32], [0xF3; 32]).unwrap();
+    let r_n08_id = *r_n08.node_id();
+    let mut hi_n08 = kestrel_core::noise::NoiseHandshake::new(
+        &r_n08,
+        *v_n08.node.identity().node_id(),
+        *v_n08.node.identity().ed_pub(),
+        *v_n08.node.identity().x_pub(),
+        true,
+        [0xF4; 32],
+        None,
+    )
+    .unwrap();
+    let mut m1_b = [0u8; 128];
+    let m1_l = hi_n08.write_msg1(&[], &mut m1_b).unwrap();
+    let mut hr_n08 = kestrel_core::noise::NoiseHandshake::new(
+        v_n08.node.identity(),
+        r_n08_id,
+        *r_n08.ed_pub(),
+        *r_n08.x_pub(),
+        false,
+        [0xF5; 32],
+        None,
+    )
+    .unwrap();
+    let mut pt_b = [0u8; 64];
+    let _ = hr_n08.read_msg1(&m1_b[..m1_l], &mut pt_b).unwrap();
+    let mut m2_b = [0u8; 128];
+    let (_, sess_v_n08) = hr_n08.write_msg2(&[], &mut m2_b).unwrap();
+    v_n08
+        .node
+        .install_open_rescue_dm_session(r_n08_id, 1, sess_v_n08, 13_000)
+        .unwrap();
+    assert!(v_n08
+        .open_sos
+        .dm_window_mut()
+        .try_admit_handshake(r_n08_id, 13_000));
+    assert!(v_n08
+        .open_sos
+        .dm_window_mut()
+        .on_dm_established(r_n08_id, 13_000));
+    v_n08.sync_sos_protected_peers(13_000);
+    // Drain any queued SOS frames first, then switch hw_band to SubGhz470 (cross-band mismatch
+    // -> `current_distress_rf_resolution_readonly` returns `BleOnly`, so `rescue_rf == None` while
+    // `region_configured == true`, `use_rescue_session == true`, and `!via_ble`).
+    sh_n08.now.set(14_000);
+    v_n08.poll();
+    let _ = take_tx(&sh_n08);
+    let tx_before_n08 = sh_n08.set_tx.get();
+    v_n08.hw_band = HwBand::SubGhz470;
+    assert!(
+        !v_n08.send_dm_to(r_n08_id, "must-fail-closed-no-home-fallback", 14_500),
+        "N08: rescue DM with rescue_rf=None MUST fail closed (never fall back to home enqueue_tx)"
+    );
+    sh_n08.now.set(16_000);
+    v_n08.poll();
+    assert_eq!(
+        sh_n08.set_tx.get(),
+        tx_before_n08,
+        "N08: failed rescue DM MUST emit zero LoRa frames on home band"
+    );
+
+    // 2. M10 killer + Neon-2 D6 `SOS_INTERR` purge nit:
+    //    EU868 G3 rendezvous budget is 360_000 ms/h -> 20% INTERROGATE cap = 72_000 ms/h.
+    let (mut v_m10, sh_m10) = boot_with_seed(Some(1), [0xF6; 32]);
+    let _ = v_m10.set_region_profile(RegionProfile::for_region(RegionId::Eu868SubG1), 1_000);
+    assert!(v_m10.arm_sos_countdown(false, 2_000));
+    // Advance past activation burst (0, 30, 60, 120, 180 s -> next steady beacon is +300 s away,
+    // well outside the 30 s INTERROGATE beacon-fold window!).
+    for t_step in [
+        12_100u64, 14_000, 42_500, 44_000, 72_500, 74_000, 132_500, 134_000, 192_500, 194_000,
+    ] {
+        sh_m10.now.set(t_step);
+        v_m10.poll();
+    }
+    let inc_m10 = v_m10.open_sos.persisted_state().incident_id;
+    let build_interr = |seed: u8, nonce: u32| {
+        let id =
+            kestrel_core::open::OpenIdentity::derive_from_seeds(&[seed; 32], &[seed ^ 0x5A; 32], 0)
+                .unwrap();
+        let mut f = [0u8; LORA_MAX_FRAME_LEN];
+        let n = id
+            .build_frame(
+                &kestrel_core::open::OpenFrameParams {
+                    epoch: 1,
+                    seq: 1,
+                    hop_start: 3,
+                    kind: kestrel_core::open::OPEN_KIND_INTERROGATE,
+                    incident_id: inc_m10,
+                    secs_since_activation: 0,
+                    batt_pct: 90,
+                    battery_critical: false,
+                    triage: [0, 0],
+                    ext: &[],
+                    position: None,
+                    gps_utc: None,
+                    challenge_echo: Some(nonce),
+                    text: "",
+                    include_dh_key: false,
+                },
+                LORA_MAX_FRAME_LEN,
+                &mut f,
+            )
+            .unwrap();
+        f[..n].to_vec()
+    };
+    v_m10.open_sos.set_non_urgent_pow_floor(0);
+    // Exhaust 20% cap (`71_500 + est > 72_000`) -> INTERROGATE MUST NOT enqueue `SOS_INTERR`!
+    v_m10.open_interrogate_used_ms = 71_500;
+    let interr1 = build_interr(0xD1, 0x1122_3344);
+    v_m10.handle_rx_frame(&interr1, -60, 5.0, 210_000);
+    assert!(
+        !v_m10
+            .tx_queue
+            .iter()
+            .any(|s| s.used && s.tag == "SOS_INTERR"),
+        "M10: INTERROGATE above 20% rendezvous cap MUST be refused"
+    );
+    // Reset hourly interrogate spend -> second requester's INTERROGATE MUST enqueue `SOS_INTERR`
+    // and charge real G3 airtime to `open_interrogate_used_ms`.
+    v_m10.open_interrogate_used_ms = 0;
+    let interr2 = build_interr(0xD2, 0x5566_7788);
+    v_m10.handle_rx_frame(&interr2, -60, 5.0, 250_000);
+    assert!(
+        v_m10
+            .tx_queue
+            .iter()
+            .any(|s| s.used && s.tag == "SOS_INTERR"),
+        "M10: INTERROGATE under 20% cap MUST enqueue SOS_INTERR"
+    );
+    assert!(
+        v_m10.open_interrogate_used_ms > 0,
+        "M10: SOS_INTERR enqueue MUST charge real G3 airtime"
+    );
+    // Neon-2 nit: `cancel_sos_incident` MUST purge queued `SOS_INTERR` frames too!
+    assert!(v_m10.cancel_sos_incident(251_000));
+    assert!(
+        !v_m10
+            .tx_queue
+            .iter()
+            .any(|s| s.used && s.tag == "SOS_INTERR"),
+        "Neon-2 nit: cancel_sos_incident MUST purge queued SOS_INTERR slots"
+    );
+
+    // 3. A07 killer: unset board volatile `cancel_rf_target` MUST carry ALL 3 `DISTRESS_CANCEL`
+    //    repeats over LoRa on the resolved US915 rendezvous AFTER `cancel_sos_incident` clears
+    //    `assumed_region` from `open_sos.bin`!
+    let (mut v_a07, sh_a07) = boot_with_seed(None, [0xF7; 32]);
+    v_a07.set_sku_default_region(Some(RegionId::Us915Wide500k));
+    assert!(v_a07.arm_sos_countdown(false, 1_000));
+    sh_a07.now.set(11_100);
+    v_a07.poll();
+    sh_a07.now.set(42_000);
+    v_a07.poll();
+    sh_a07.now.set(43_500);
+    v_a07.poll();
+    assert_eq!(
+        v_a07.open_sos.assumed_region().map(|(r, _)| r),
+        Some(RegionId::Us915Wide500k)
+    );
+    assert!(v_a07.cancel_sos_incident(45_000));
+    assert!(
+        v_a07.open_sos.assumed_region().is_none(),
+        "A07: deliberate cancel must clear persisted assumed_region"
+    );
+    let _ = take_tx(&sh_a07);
+    let tx_before_cancel = sh_a07.set_tx.get();
+    for step in 0..3u64 {
+        let t_base = 45_100 + step * 65_000;
+        sh_a07.now.set(t_base);
+        v_a07.poll();
+        sh_a07.now.set(t_base + 1_500);
+        v_a07.poll();
+    }
+    let cancel_rf_txs = sh_a07.set_tx.get().saturating_sub(tx_before_cancel);
+    assert!(
+        cancel_rf_txs >= 3,
+        "A07: volatile cancel_rf_target MUST emit all 3 DISTRESS_CANCEL repeats over LoRa (got {cancel_rf_txs})"
+    );
+
+    // 4. A11 killer: inbound `AdminCommand` AND `GatewayEnvelope` delivered from a pinned admin /
+    //    gateway peer over an `open_x25519` rescue DM (`is_rescue_dm == true`) MUST NEVER execute
+    //    `handle_admin_dm` or `handle_gateway_envelope_rx`!
+    let (mut v_a11, sh_a11) = boot_with_seed(Some(1), [0xF8; 32]);
+    let _ = v_a11.set_region_profile(RegionProfile::for_region(RegionId::Eu868SubG1), 1_000);
+    assert!(v_a11.arm_sos_countdown(false, 2_000));
+    sh_a11.now.set(12_100);
+    v_a11.poll();
+    let admin_id = kestrel_core::crypto::NodeIdentity::from_seeds([0xF9; 32], [0xFA; 32]).unwrap();
+    let admin_nid = *admin_id.node_id();
+    v_a11
+        .node
+        .keystore_mut()
+        .pin_peer(admin_nid, *admin_id.ed_pub(), *admin_id.x_pub())
+        .unwrap();
+
+    let open_id_v = v_a11.open_identity.as_ref().unwrap();
+    let inc_a11 = v_a11.open_sos.persisted_state().incident_id;
+    let mut hi_a11 = kestrel_core::noise::NoiseHandshake::new_open_rescue_initiator(
+        &admin_id,
+        *open_id_v.open_src_id(),
+        inc_a11,
+        *open_id_v.open_pub(),
+        *open_id_v.open_x25519(),
+        [0xFB; 32],
+    )
+    .unwrap();
+    let imm20_a11 = [0xCCu8; 20];
+    let mut m1_a11 = [0u8; 224];
+    let m1_a11_l = hi_a11
+        .write_open_rescue_msg1_bound(&admin_id, &imm20_a11, &mut m1_a11)
+        .unwrap();
+    let mut hr_a11 = kestrel_core::noise::NoiseHandshake::new_open_rescue_responder(
+        open_id_v, inc_a11, admin_nid, [0xFC; 32],
+    )
+    .unwrap();
+    let _ = hr_a11
+        .read_open_rescue_msg1_bound(&imm20_a11, &m1_a11[..m1_a11_l])
+        .unwrap();
+    let mut m2_a11 = [0u8; 128];
+    let (m2_a11_l, sess_v_a11) = hr_a11.write_msg2(&[], &mut m2_a11).unwrap();
+    let mut pt2_a11 = [0u8; 64];
+    let (_, mut sess_a_a11) = hi_a11.read_msg2(&m2_a11[..m2_a11_l], &mut pt2_a11).unwrap();
+    v_a11
+        .node
+        .install_open_rescue_dm_session(admin_nid, 1, sess_v_a11, 13_000)
+        .unwrap();
+
+    // Deliver a signed `AdminCommand::GetStatus` over the rescue DM session.
+    let mut adm_cbor = [0u8; 128];
+    let adm_len = encode_admin_command(AdminCommand::GetStatus, &mut adm_cbor).unwrap();
+    let mut adm_frame = [0u8; LORA_MAX_FRAME_LEN];
+    let adm_n = sess_a_a11
+        .encrypt_dm(
+            1,
+            1,
+            &adm_cbor[..adm_len],
+            3,
+            false,
+            false,
+            None,
+            &mut adm_frame,
+        )
+        .unwrap();
+    sh_a11.out.borrow_mut().clear();
+    rf_rx(&mut v_a11, &sh_a11, &adm_frame[..adm_n]);
+    let out_adm = sh_a11.out.borrow().clone();
+    assert!(
+        !out_adm.contains("[KESTREL ADMIN]"),
+        "A11: AdminCommand delivered over open_x25519 rescue DM MUST NOT execute handle_admin_dm: {out_adm}"
+    );
+
+    // Deliver a `GatewayEnvelope` over the rescue DM session.
+    let gw_env = make_gw_env(TrustTier::ExternalStrongSigned, "EXT", "hi");
+    let mut gw_cbor = [0u8; 192];
+    let gw_len = gw_env.encode_cbor(&mut gw_cbor).unwrap();
+    let mut gw_frame = [0u8; LORA_MAX_FRAME_LEN];
+    let gw_n = sess_a_a11
+        .encrypt_dm(
+            1,
+            2,
+            &gw_cbor[..gw_len],
+            3,
+            false,
+            false,
+            None,
+            &mut gw_frame,
+        )
+        .unwrap();
+    sh_a11.out.borrow_mut().clear();
+    rf_rx(&mut v_a11, &sh_a11, &gw_frame[..gw_n]);
+    let out_gw = sh_a11.out.borrow().clone();
+    assert!(
+        !out_gw.contains("[KESTREL GW]"),
+        "A11: GatewayEnvelope delivered over open_x25519 rescue DM MUST NOT execute handle_gateway_envelope_rx: {out_gw}"
     );
 }
