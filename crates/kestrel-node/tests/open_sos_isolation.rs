@@ -191,6 +191,12 @@ fn m07_m08_a01_a10_open_rescue_isolation_sos_protected_eviction_and_skd_gate() {
         };
 
     // 1. M07 / M08: dual-session kind filters MUST isolate rescue vs private sessions for same peer.
+    //    CRITICAL (M07): install the RESCUE session FIRST (slot 0) and the PRIVATE session SECOND
+    //    (slot 1) so any unfiltered linear scan in `remove_dm_session` hits slot 0 (rescue) first!
+    let (mut p_init_rescue, v_resp_rescue) = make_rescue_pair(0x40, &peer_id, &open_id, [0x99; 8]);
+    victim
+        .install_open_rescue_dm_session(pid, 1, v_resp_rescue, 2_000)
+        .unwrap();
     let (_p_init_priv, v_resp_priv) = make_pair(
         0x30,
         &peer_id,
@@ -199,12 +205,43 @@ fn m07_m08_a01_a10_open_rescue_isolation_sos_protected_eviction_and_skd_gate() {
         *victim.identity().x_pub(),
     );
     victim.install_dm_session(pid, v_resp_priv).unwrap();
-    let (mut p_init_rescue, v_resp_rescue) = make_rescue_pair(0x40, &peer_id, &open_id, [0x99; 8]);
-    victim
-        .install_open_rescue_dm_session(pid, 1, v_resp_rescue, 2_000)
-        .unwrap();
     assert!(victim.has_dm_session(&pid));
     assert!(victim.has_open_rescue_dm_session(&pid));
+
+    // Track BOTH a rescue reliable DM (`is_open_rescue = true`) AND a private reliable DM
+    // (`is_open_rescue = false`) for `pid` so `remove_dm_session -> purge_peer_kind(pid, false)`
+    // MUST purge ONLY the private pending DM and leave the rescue pending DM intact (kills M08).
+    victim.set_sos_protected_peers([Some(pid), None]);
+    let mut tx_tmp = [0u8; LORA_MAX_FRAME_LEN];
+    let _ = victim
+        .send_sos_rescue_dm(
+            pid,
+            b"\xa2\x00\x00\x01\x62hi",
+            3,
+            true,
+            None,
+            2_100,
+            &mut tx_tmp,
+        )
+        .unwrap();
+    let _ = victim
+        .send_dm_directed(
+            pid,
+            b"\xa2\x00\x00\x01\x62hi",
+            3,
+            true,
+            false,
+            None,
+            2_200,
+            false,
+            &mut tx_tmp,
+        )
+        .unwrap();
+    assert_eq!(
+        victim.pending_reliable_dm_count(),
+        2,
+        "both rescue and private reliable DMs must be tracked before teardown"
+    );
 
     // Kind-scoped local-engaged, delivery-failure, and removal checks (kills M07, M08).
     assert!(victim.mark_open_rescue_session_local_engaged(&pid, 2_500));
@@ -214,14 +251,24 @@ fn m07_m08_a01_a10_open_rescue_isolation_sos_protected_eviction_and_skd_gate() {
     assert!(!victim.note_dm_delivery_failure(&pid));
     assert!(victim.note_dm_delivery_failure(&pid)); // 2nd private failure hits KA-09 threshold
 
-    // Removing private session MUST leave rescue session intact (and private getters return false/None).
+    // Removing private session MUST remove slot 1 (private), leave slot 0 (rescue) intact,
+    // AND purge ONLY the private pending reliable DM (leaving pending_reliable_dm_count == 1).
     assert!(victim.remove_dm_session(&pid));
     assert!(!victim.has_dm_session(&pid));
     assert!(victim.dm_session_sas(&pid).is_none());
-    assert!(victim.has_open_rescue_dm_session(&pid));
+    assert!(
+        victim.has_open_rescue_dm_session(&pid),
+        "M07: remove_dm_session MUST NOT remove slot-0 open_x25519 rescue session"
+    );
+    assert_eq!(
+        victim.pending_reliable_dm_count(),
+        1,
+        "M08: remove_dm_session -> purge_peer_kind(false) MUST leave rescue pending DM intact"
+    );
     assert!(!victim.mark_dm_session_local_engaged(&pid, 3_000));
     assert!(!victim.clear_dm_session_local_engaged(&pid));
     assert!(!victim.note_dm_delivery_failure(&pid));
+    victim.set_sos_protected_peers([None, None]);
 
     // 2. A10: Inbound Mode A `SenderKeyDist` AND `SenderKeyReq` delivered over an `open_x25519`
     //    rescue DM (`addressed_to_open == true`) MUST NEVER install sender keys or emit

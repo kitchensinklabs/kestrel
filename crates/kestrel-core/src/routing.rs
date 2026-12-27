@@ -5704,5 +5704,33 @@ mod tests {
         // Rescue ACK cancels the rescue slot cleanly.
         assert_eq!(q.acknowledge_with_sack_kind(peer, 1, 7, 0, true), 1);
         assert!(q.poll_due_retry(60_000, &mut next_hops, &mut out).is_none());
+
+        // M08 killer: `purge_peer_kind` MUST purge ONLY the requested session kind.
+        assert!(q.track_with_rescue_opts(
+            peer,
+            1,
+            8,
+            &rescue_frame,
+            5_000,
+            61_000,
+            false,
+            false,
+            true,
+        ));
+        assert!(q.track_with_rescue_opts(
+            peer,
+            1,
+            9,
+            &priv_frame,
+            5_000,
+            61_000,
+            false,
+            false,
+            false,
+        ));
+        assert_eq!(q.purge_peer_kind(&peer, false), 1);
+        assert_eq!(q.pending_count(), 1);
+        assert_eq!(q.purge_peer_kind(&peer, true), 1);
+        assert_eq!(q.pending_count(), 0);
     }
 }
