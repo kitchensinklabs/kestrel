@@ -168,6 +168,7 @@ struct St(
     Cell<storage::WipeFlushState>,
     Cell<bool>,
     Cell<bool>,
+    Cell<bool>,
 );
 impl Default for St {
     fn default() -> Self {
@@ -175,6 +176,7 @@ impl Default for St {
             Rc::new(RefCell::new(HashMap::new())),
             Cell::new(false),
             Cell::new(storage::WipeFlushState::Complete),
+            Cell::new(false),
             Cell::new(false),
             Cell::new(false),
         )
@@ -191,7 +193,7 @@ impl SecureStorage for St {
         Ok(v.len())
     }
     fn write(&mut self, key: &str, value: &[u8]) -> Result<(), StorageError> {
-        if self.3.get() {
+        if self.3.get() || (self.5.get() && key == kestrel_node::open_sos::OPEN_SOS_STORAGE_KEY) {
             return Err(StorageError::Io);
         }
         self.0.borrow_mut().insert(key.to_string(), value.to_vec());
@@ -4083,6 +4085,7 @@ fn pr3_open_sos_end_to_end_backstops() {
         Cell::new(storage::WipeFlushState::Complete),
         Cell::new(false),
         Cell::new(false),
+        Cell::new(false),
     );
     let sh2 = Rc::new(Sh::default());
     sh2.now.set(sh.now.get() + 5_000);
@@ -4149,9 +4152,35 @@ fn pr3_open_sos_end_to_end_backstops() {
         !app3.region_configured && !app3.node.lora_tx_enabled(),
         "§4.0a assumed region must NEVER flip region_configured or unlock ordinary LoRa TX"
     );
+    // DE-06 (Option 2-A split backstop): while SOS is active on an unset-region board, victim
+    // rescue text rides inside `OPEN_KIND_DISTRESS` on `TxClass::SosEmergency` (same frame kind,
+    // budget, and rendezvous preset §4.0a already permits), while ordinary Open TEXT outside an
+    // active incident MUST remain blocked when `region_configured == false`!
     assert!(
-        !app3.send_open_text("ordinary text", false, 42_100),
-        "ordinary Open TEXT must remain blocked while region_configured == false"
+        app3.send_open_text("SOS UPDATE UNSET", false, 42_100),
+        "DE-06: active-SOS victim text must ride Option 2-A DISTRESS even while region_configured == false"
+    );
+    sh3.now.set(42_500);
+    app3.poll();
+    let sos_txt_rf = take_tx(&sh3);
+    assert!(
+        sos_txt_rf.iter().any(|f| {
+            kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok_and(|p| {
+                p.kind == OPEN_KIND_DISTRESS
+                    && p.text == "SOS UPDATE UNSET"
+                    && kestrel_core::open::verify_open_signature(&p, f).is_ok()
+            })
+        }),
+        "DE-06: active-SOS text on unset-region board must air as signed OPEN_KIND_DISTRESS"
+    );
+    assert!(
+        !app3.region_configured && !app3.node.lora_tx_enabled(),
+        "DE-06: Option 2-A SOS text must NEVER flip region_configured or unlock ordinary LoRa TX"
+    );
+    assert!(app3.cancel_sos_incident(43_000));
+    assert!(
+        !app3.send_open_text("ordinary text", false, 43_100),
+        "ordinary Open TEXT outside an active incident must remain blocked while region_configured == false"
     );
 
     // 10. Post-SOS DM handshake wiring backstop:
@@ -6381,6 +6410,7 @@ fn pr51_bench_findings_b_c_d_e_end_to_end() {
             Cell::new(storage::WipeFlushState::Complete),
             Cell::new(false),
             Cell::new(fail_open_read),
+            Cell::new(false),
         );
         let app = BenchApp::init_persistent(
             "T-DECK",
@@ -6883,5 +6913,130 @@ fn pr51_bench_findings_b_c_d_e_end_to_end() {
             })
         }),
         "E14: Open TEXT after u16::MAX wrap MUST be signed under refreshed new_gen key at epoch 1"
+    );
+
+    // --- DE-16 (narrower form): on a healthy, region-configured device with a >=12-bit key during
+    //     active SOS, `send_open_text` keeps the ordinary `OPEN_KIND_TEXT` path; while on an
+    //     unset-region board with a >=12-bit key during active SOS (`DE-06` + `DE-16`), it routes
+    //     via Option 2-A (`OPEN_KIND_DISTRESS` on `TxClass::SosEmergency`)! ---
+    assert!(app6.arm_sos_countdown(false, 25_000));
+    sh6.now.set(35_100);
+    app6.poll();
+    assert!(app6.open_sos.is_distress_active() && !app6.open_sos.is_ephemeral_sos());
+    assert!(
+        app6.open_identity.as_ref().unwrap().pow_bits()
+            >= kestrel_core::open::OPEN_TEXT_POW_MIN_BITS
+    );
+    let _ = take_tx(&sh6);
+    assert!(app6.send_open_text("HEALTHY POW12 SOS TEXT", false, 36_000));
+    sh6.now.set(37_000);
+    app6.poll();
+    let txs_de16 = take_tx(&sh6);
+    assert!(
+        txs_de16.iter().any(|f| {
+            kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok_and(|p| {
+                p.kind == kestrel_core::open::OPEN_KIND_TEXT
+                    && p.open_pub == expected_new_pub
+                    && p.text == "HEALTHY POW12 SOS TEXT"
+                    && kestrel_core::open::verify_open_signature(&p, f).is_ok()
+            })
+        }),
+        "DE-16 (narrower form): healthy region-set >=12-bit active SOS keeps ordinary OPEN_KIND_TEXT"
+    );
+    // Same >=12-bit active SOS with `region_configured == false` (after §4.0a outer bound resolves
+    // `SkuDefault` rendezvous) MUST route through Option 2-A `OPEN_KIND_DISTRESS`!
+    app6.region_configured = false;
+    app6.set_sku_default_region(Some(kestrel_core::routing::RegionId::Us915Wide500k));
+    let _ = take_tx(&sh6);
+    assert!(app6.send_open_text("UNSET POW12 SOS DISTRESS", false, 55_000));
+    sh6.now.set(56_000);
+    app6.poll();
+    let txs_de16_unset = take_tx(&sh6);
+    assert!(
+        txs_de16_unset.iter().any(|f| {
+            kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok_and(|p| {
+                p.kind == OPEN_KIND_DISTRESS
+                    && p.open_pub == expected_new_pub
+                    && p.incident_id == app6.open_sos.persisted_state().incident_id
+                    && p.text == "UNSET POW12 SOS DISTRESS"
+                    && kestrel_core::open::verify_open_signature(&p, f).is_ok()
+            })
+        }),
+        "DE-06/DE-16: unset-region >=12-bit active SOS MUST route through Option 2-A OPEN_KIND_DISTRESS"
+    );
+    app6.region_configured = true;
+
+    // --- SF-17 (bench): brownout/reboot with `incident_active == true` on flash when boot write
+    //     fails MUST auto-resume immediately in Option 2 ephemeral mode (`SOS LIVE (UNSAVED)`),
+    //     emitting signed DISTRESS beacons under a fresh disjoint TRNG generation without ever
+    //     writing or altering `open_sos.bin`! ---
+    let sf17_snap_before = backing
+        .borrow()
+        .get(kestrel_node::open_sos::OPEN_SOS_STORAGE_KEY)
+        .cloned()
+        .expect("SF-17: active open_sos.bin on flash");
+    let sh7 = Rc::new(Sh::default());
+    let st7 = St(
+        backing.clone(),
+        Cell::new(false),
+        Cell::new(storage::WipeFlushState::Complete),
+        Cell::new(false),
+        Cell::new(false),
+        Cell::new(true), // fail_open_write_only = true BEFORE boot!
+    );
+    let mut app7 = BenchApp::init_persistent(
+        "T-DECK",
+        NodeRole::Client,
+        Bus(sh7.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh7.clone()),
+        Rng([0xC7; 32], 0),
+        Clk(sh7.clone()),
+        Led,
+        NoopDisplay,
+        st7,
+    );
+    assert!(
+        app7.open_sos.is_distress_active() && app7.open_sos.is_ephemeral_sos(),
+        "SF-17: active SOS surviving reboot must auto-resume in ephemeral mode when boot write fails"
+    );
+    assert_eq!(app7.sos_arm, crate::open_sos::SosArmState::Active);
+    let hl7 = core::str::from_utf8(&app7.headline[..app7.headline_len]).unwrap_or("");
+    assert!(
+        hl7.contains("UNSAVED"),
+        "SF-17: resumed ephemeral SOS must loudly show UNSAVED headline (got {hl7})"
+    );
+    assert!(
+        sh7.out.borrow().contains("sos_resumed_ephemeral_unsaved"),
+        "SF-17: resumed ephemeral SOS must loudly log sos_resumed_ephemeral_unsaved"
+    );
+    let sf17_pub = *app7.open_identity.as_ref().unwrap().open_pub();
+    assert_ne!(sf17_pub, expected_new_pub);
+    let _ = take_tx(&sh7);
+    sh7.now.set(2_000);
+    app7.poll();
+    sh7.now.set(3_500);
+    app7.poll();
+    let txs_sf17 = take_tx(&sh7);
+    assert!(
+        txs_sf17.iter().any(|f| {
+            kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok_and(|p| {
+                p.kind == OPEN_KIND_DISTRESS
+                    && p.open_pub == sf17_pub
+                    && p.header.epoch == 1
+                    && p.incident_id == app6.open_sos.persisted_state().incident_id
+                    && kestrel_core::open::verify_open_signature(&p, f).is_ok()
+            })
+        }),
+        "SF-17: resumed ephemeral SOS must transmit signed DISTRESS under fresh TRNG key at epoch 1"
+    );
+    let sf17_snap_after = backing
+        .borrow()
+        .get(kestrel_node::open_sos::OPEN_SOS_STORAGE_KEY)
+        .cloned()
+        .expect("open_sos.bin still present");
+    assert_eq!(
+        sf17_snap_before, sf17_snap_after,
+        "SF-17: ephemeral boot resume MUST NEVER alter open_sos.bin on flash"
     );
 }

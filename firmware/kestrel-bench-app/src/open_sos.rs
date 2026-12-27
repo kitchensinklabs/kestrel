@@ -358,6 +358,13 @@ pub struct OpenInboxEntry {
     pub kind: u8,
     /// Verified sender 64-bit open `src_id`.
     pub src_id: [u8; 8],
+    /// Secondary 64-bit BLAKE2s tag of the sender's 32-byte `open_pub` (`kestrel-v1-open-pub`),
+    /// paired with `src_id` (64-bit `open_src_id`) for full 128-bit key binding on `CANCEL`
+    /// alarm clearing (`R1`, preventing precomputed `2^64` `src_id` cancel spoofing).
+    pub_key_tag: [u8; 8],
+    /// Whether `pub_key_tag` was computed from a verified 32-byte `open_pub` (fail-closed `false`
+    /// never matches any cancel).
+    has_pub_tag: bool,
     /// Incident ID (`[0; 8]` for `TEXT`/`URGENT`).
     pub incident_id: [u8; 8],
     /// Verified sender key-ground PoW bits.
@@ -388,6 +395,8 @@ impl OpenInboxEntry {
             used: false,
             kind: 0,
             src_id: [0u8; 8],
+            pub_key_tag: [0u8; 8],
+            has_pub_tag: false,
             incident_id: [0u8; 8],
             pow_bits: 0,
             secs_since_activation: 0,
@@ -451,11 +460,15 @@ impl<const N: usize> OpenInboxRing<N> {
     /// Record a verified Open/SOS frame, stripping bidi/control characters and enforcing
     /// `triggers_distress_alarm(kind)` (standalone `DISTRESS_KEY` and `DISTRESS_TEST` never fire alarms).
     /// Returns `true` iff this frame raised an active loud SOS alarm.
+    ///
+    /// `open_pub` binds verified `DISTRESS_CANCEL` alarm clearing to a full 128-bit key digest
+    /// (`src_id` + `pub_key_tag`, `R1`), failing closed if `open_pub` is absent.
     #[allow(clippy::too_many_arguments)]
     pub fn push_verified(
         &mut self,
         kind: u8,
         src_id: [u8; 8],
+        open_pub: Option<&[u8; 32]>,
         incident_id: [u8; 8],
         pow_bits: u8,
         secs_since_activation: u32,
@@ -465,11 +478,21 @@ impl<const N: usize> OpenInboxRing<N> {
         rx_ms: u64,
     ) -> bool {
         self.total_rx = self.total_rx.saturating_add(1);
+        let (has_pub_tag, pub_key_tag) = match open_pub {
+            Some(pk) => (true, compute_inbox_pub_tag(pk)),
+            None => (false, [0u8; 8]),
+        };
 
-        // Verified DISTRESS_CANCEL clears alarm state on matching prior incident entries from same src_id.
-        if kind == OPEN_KIND_DISTRESS_CANCEL && incident_id != [0u8; 8] {
+        // R1: Verified DISTRESS_CANCEL clears alarm state ONLY when the full 128-bit sender key
+        // digest (`src_id` + `pub_key_tag`) AND `incident_id` match the active entry.
+        if kind == OPEN_KIND_DISTRESS_CANCEL && has_pub_tag && incident_id != [0u8; 8] {
             for slot in &mut self.slots {
-                if slot.used && slot.src_id == src_id && slot.incident_id == incident_id {
+                if slot.used
+                    && slot.has_pub_tag
+                    && slot.src_id == src_id
+                    && slot.pub_key_tag == pub_key_tag
+                    && slot.incident_id == incident_id
+                {
                     slot.cancelled = true;
                     slot.alarm_active = false;
                 }
@@ -484,6 +507,8 @@ impl<const N: usize> OpenInboxRing<N> {
             used: true,
             kind,
             src_id,
+            pub_key_tag,
+            has_pub_tag,
             incident_id,
             pow_bits,
             secs_since_activation,
@@ -598,6 +623,13 @@ pub const fn dio1_light_sleep_window_ms(
     } else {
         Some(rem)
     }
+}
+
+fn compute_inbox_pub_tag(open_pub: &[u8; 32]) -> [u8; 8] {
+    let full = kestrel_core::crypto::blake2s_256_parts(&[b"kestrel-v1-open-pub", open_pub]);
+    [
+        full[0], full[1], full[2], full[3], full[4], full[5], full[6], full[7],
+    ]
 }
 
 #[cfg(test)]
@@ -734,13 +766,27 @@ mod tests {
     fn inbox_ring_alarm_guard_and_cancel_clearing() {
         let mut inbox: OpenInboxRing<8> = OpenInboxRing::new();
         let src = [0x42; 8];
+        let victim_pub = [0x42; 32];
+        let spoof_pub = [0x43; 32];
         let inc = [0x99; 8];
 
         // Standalone DISTRESS_KEY, DISTRESS_TEST, and TEXT MUST NOT fire loud alarm.
-        assert!(!inbox.push_verified(OPEN_KIND_DISTRESS_KEY, src, inc, 0, 0, 80, None, "", 1_000));
+        assert!(!inbox.push_verified(
+            OPEN_KIND_DISTRESS_KEY,
+            src,
+            Some(&victim_pub),
+            inc,
+            0,
+            0,
+            80,
+            None,
+            "",
+            1_000
+        ));
         assert!(!inbox.push_verified(
             OPEN_KIND_DISTRESS_TEST,
             src,
+            Some(&victim_pub),
             inc,
             0,
             0,
@@ -749,15 +795,72 @@ mod tests {
             "DRILL",
             2_000
         ));
-        assert!(!inbox.push_verified(OPEN_KIND_TEXT, src, [0; 8], 12, 0, 80, None, "HI", 3_000));
+        assert!(!inbox.push_verified(
+            OPEN_KIND_TEXT,
+            src,
+            Some(&victim_pub),
+            [0; 8],
+            12,
+            0,
+            80,
+            None,
+            "HI",
+            3_000
+        ));
         assert!(!inbox.has_active_alarm());
 
-        // Real DISTRESS fires alarm; matching DISTRESS_CANCEL clears it cleanly.
-        assert!(inbox.push_verified(OPEN_KIND_DISTRESS, src, inc, 0, 10, 75, None, "SOS", 4_000));
+        // Real DISTRESS fires alarm; R1: spoofed CANCEL with matching 64-bit `src_id` +
+        // `incident_id` but DIFFERENT `open_pub` (or `None`) MUST NOT clear the alarm!
+        assert!(inbox.push_verified(
+            OPEN_KIND_DISTRESS,
+            src,
+            Some(&victim_pub),
+            inc,
+            0,
+            10,
+            75,
+            None,
+            "SOS",
+            4_000
+        ));
         assert!(inbox.has_active_alarm());
         assert!(!inbox.push_verified(
             OPEN_KIND_DISTRESS_CANCEL,
             src,
+            Some(&spoof_pub),
+            inc,
+            0,
+            110,
+            74,
+            None,
+            "SPOOF",
+            4_500
+        ));
+        assert!(
+            inbox.has_active_alarm(),
+            "R1: spoofed CANCEL matching only 64-bit src_id must NOT clear victim's SOS alarm"
+        );
+        assert!(!inbox.push_verified(
+            OPEN_KIND_DISTRESS_CANCEL,
+            src,
+            None,
+            inc,
+            0,
+            115,
+            74,
+            None,
+            "NO_PUB",
+            4_700
+        ));
+        assert!(
+            inbox.has_active_alarm(),
+            "R1: CANCEL without verified open_pub must fail closed and NOT clear victim's SOS alarm"
+        );
+        // Genuine DISTRESS_CANCEL with matching full `open_pub` clears it cleanly.
+        assert!(!inbox.push_verified(
+            OPEN_KIND_DISTRESS_CANCEL,
+            src,
+            Some(&victim_pub),
             inc,
             0,
             120,
@@ -771,11 +874,24 @@ mod tests {
         // N-03: Four non-alarm verified Open frames MUST NOT evict an active un-silenced
         // DISTRESS alarm entry in `OpenInboxRing<4>`.
         let mut ring4: OpenInboxRing<4> = OpenInboxRing::new();
-        assert!(ring4.push_verified(OPEN_KIND_DISTRESS, src, inc, 0, 10, 75, None, "SOS", 1_000));
+        assert!(ring4.push_verified(
+            OPEN_KIND_DISTRESS,
+            src,
+            Some(&victim_pub),
+            inc,
+            0,
+            10,
+            75,
+            None,
+            "SOS",
+            1_000
+        ));
         for i in 0..6u64 {
+            let pk = [0x10 + i as u8; 32];
             assert!(!ring4.push_verified(
                 OPEN_KIND_TEXT,
                 [0x10 + i as u8; 8],
+                Some(&pk),
                 [0; 8],
                 12,
                 0,
