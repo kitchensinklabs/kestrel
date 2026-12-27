@@ -17291,7 +17291,9 @@ impl<
             .cancel_incident(now, &mut self.storage)
             .unwrap_or(false);
         if cancelled {
-            let _ = self.storage.commit_dual_slot();
+            if !self.open_sos.is_ephemeral_sos() {
+                let _ = self.storage.commit_dual_slot();
+            }
             if let Some(prev_id) = prev_est {
                 let _ = self.node.clear_open_rescue_session_local_engaged(&prev_id);
                 let _ = self.node.remove_open_rescue_dm_session(&prev_id);
@@ -17325,26 +17327,54 @@ impl<
 
     /// Send a one-shot signed Open `TEXT` or `URGENT` message (`Draft 5 §11`: compose mode never
     /// sticks; strictly fail-closed when regulatory region is unset on LoRa boards).
+    ///
+    /// Option 2-A active-incident ruling: while an SOS incident is active and either the device
+    /// is running in RAM-only ephemeral SOS mode or the live SOS key has `< 12` PoW bits, victim
+    /// open text rides immediately inside an `OPEN_KIND_DISTRESS` (or `DISTRESS_TEST`) frame under
+    /// the exact same incident `open_identity` (`PoW floor = 0`, 0 ms delay, zero flash writes,
+    /// single victim identity shared across DISTRESS / text / CANCEL, promoted at relays on text
+    /// change). Outside an active incident, flash persistence faults stay fail-closed.
     #[inline(never)]
     pub fn send_open_text(&mut self, text: &str, urgent: bool, now: u64) -> bool {
         // Never-sticks rule: unconditionally revert compose mode to Private on every send attempt.
         let _ = self.open_compose.take_for_send();
         self.display_dirty = true;
 
-        if self.fault_mode.is_some() || self.is_tx_blocked_region_unset() {
+        if self.fault_mode.is_some() {
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
-                "[KESTREL OPEN_TX] blocked reason=region_unset_or_fault"
+                "[KESTREL OPEN_TX] blocked reason=fault"
             );
             return false;
         }
+        if self.is_tx_blocked_region_unset() {
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL OPEN_TX] blocked reason=region_unset"
+            );
+            return false;
+        }
+        let min_pow = OPEN_TEXT_POW_MIN_BITS;
         if self.open_identity.is_none() {
-            self.refresh_open_identity_from_storage();
+            let _ = self.refresh_open_identity_from_storage();
+        }
+
+        // Option 2-A: during an active SOS incident, if running in ephemeral SOS mode or if the
+        // live SOS key has <12 PoW bits, send victim rescue text immediately inside `DISTRESS`
+        // under the SAME incident `open_identity` over the live SOS rendezvous RF target!
+        if self.open_sos.is_distress_active() {
+            let use_distress_carrier = self.open_sos.is_ephemeral_mode()
+                || self
+                    .open_identity
+                    .as_ref()
+                    .is_some_and(|id| id.pow_bits() < min_pow);
+            if use_distress_carrier {
+                return self.send_sos_distress_text(text, now);
+            }
         }
         let Some(ref id_pre) = self.open_identity else {
             return false;
         };
-        let min_pow = OPEN_TEXT_POW_MIN_BITS;
         if id_pre.pow_bits() < min_pow {
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
@@ -17355,13 +17385,36 @@ impl<
             return false;
         }
         let prev_gen = self.open_sos.persisted_state().open_id_gen;
+        let prev_epoch = self.open_sos.persisted_state().open_epoch;
         if self.storage_ok && self.storage.is_persistent() {
-            if let Ok(true) = self.open_sos.ensure_tx_epoch_ready(&mut self.storage) {
-                let _ = self.storage.commit_dual_slot();
+            match self.open_sos.ensure_tx_epoch_ready(&mut self.storage) {
+                Ok(true) => {
+                    if self.storage.commit_dual_slot().is_err() {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL OPEN_TX] blocked reason=storage_commit_failed"
+                        );
+                        return false;
+                    }
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL OPEN_TX] blocked reason=storage_persist_failed"
+                    );
+                    return false;
+                }
             }
         }
-        if self.open_sos.persisted_state().open_id_gen != prev_gen {
-            self.refresh_open_identity_from_storage();
+        let cur_state = self.open_sos.persisted_state();
+        if cur_state.open_id_gen != prev_gen {
+            let _ = self.refresh_open_identity_from_storage();
+        } else if cur_state.open_epoch != prev_epoch {
+            self.node.set_open_identity(
+                self.open_identity.as_ref().map(|id| *id.open_src_id()),
+                cur_state.open_epoch,
+            );
         }
         let Some(ref id) = self.open_identity else {
             return false;
@@ -17413,9 +17466,105 @@ impl<
         }
     }
 
+    /// Option 2-A: send victim rescue text immediately inside an `OPEN_KIND_DISTRESS` (or
+    /// `DISTRESS_TEST`) frame bound to the live incident's `open_identity` and `incident_id`
+    /// over the SOS rendezvous RF target (`0 ms`, `PoW floor = 0`, zero flash writes).
+    /// Opportunistically includes `position` + `open_x25519` inside `255 B` (splitting `open_x25519`
+    /// to Frame 2 `DISTRESS_KEY` if needed, or safely truncating text on a UTF-8 boundary so a
+    /// long rescue message is never silently dropped).
+    #[inline(never)]
+    fn send_sos_distress_text(&mut self, text: &str, now: u64) -> bool {
+        let state = self.open_sos.persisted_state();
+        if !state.incident_active {
+            return false;
+        }
+        let resolution = self.current_distress_rf_resolution(now);
+        let pos = self.current_open_position(now);
+        let secs = self.open_sos.current_secs_since_activation(now);
+        let kind = if state.incident_is_test {
+            kestrel_core::open::OPEN_KIND_DISTRESS_TEST
+        } else {
+            kestrel_core::open::OPEN_KIND_DISTRESS
+        };
+        let Ok(seq) = self.open_sos.alloc_open_seq() else {
+            return false;
+        };
+        let Some(ref id) = self.open_identity else {
+            return false;
+        };
+        // Max text alongside 16 B position in 255 B without DH is 98 B (66 B with DH inline).
+        let max_text_bytes = if pos.is_some() { 98 } else { 114 };
+        let mut cut = text.len().min(max_text_bytes);
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let bounded_text = text.get(..cut).unwrap_or("");
+        let params = OpenFrameParams {
+            epoch: state.open_epoch,
+            seq,
+            hop_start: 7,
+            kind,
+            incident_id: state.incident_id,
+            secs_since_activation: secs,
+            batt_pct: 0xFF,
+            battery_critical: false,
+            triage: [0, 0],
+            ext: &[],
+            position: pos,
+            gps_utc: None,
+            challenge_echo: None,
+            text: bounded_text,
+            include_dh_key: true,
+        };
+        let mut f1 = [0u8; LORA_MAX_FRAME_LEN];
+        let mut f2 = [0u8; LORA_MAX_FRAME_LEN];
+        let Ok(outcome) = id.build_distress_opportunistic(&params, &mut f1, &mut f2) else {
+            return false;
+        };
+        // Keep `open_seq` monotonic if `build_distress_opportunistic` emitted a `Pair` (`seq + 1`).
+        if matches!(outcome, DistressBuildOutcome::Pair { .. }) {
+            let _ = self.open_sos.alloc_open_seq();
+        }
+        let sent = match outcome {
+            DistressBuildOutcome::Single { frame1_len, .. } => f1
+                .get(..frame1_len)
+                .is_some_and(|s1| self.enqueue_open_distress_frame(s1, resolution, now, "SOS_TX")),
+            DistressBuildOutcome::Pair {
+                frame1_len,
+                frame2_len,
+            } => {
+                let s1_ok = f1.get(..frame1_len).is_some_and(|s1| {
+                    self.enqueue_open_distress_frame(s1, resolution, now, "SOS_TX")
+                });
+                if s1_ok {
+                    if let Some(s2) = f2.get(..frame2_len) {
+                        let _ = self.enqueue_open_distress_frame(
+                            s2,
+                            resolution,
+                            now.saturating_add(300),
+                            "SOS_KEY",
+                        );
+                    }
+                }
+                s1_ok
+            }
+        };
+        if sent {
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL OPEN_TX] distress_text kind=0x{:02x} seq={} len={}",
+                kind,
+                seq,
+                bounded_text.len()
+            );
+        }
+        sent
+    }
+
     /// Derive (or refresh) `open_identity` from KENC-protected `identity.bin` at the current
-    /// `open_id_gen`, immediately zeroizing temporary key material on stack.
-    fn refresh_open_identity_from_storage(&mut self) {
+    /// `open_id_gen`, immediately zeroizing temporary key material on stack. Returns `true`
+    /// iff `open_identity` was successfully derived from storage.
+    fn refresh_open_identity_from_storage(&mut self) -> bool {
         let mut id_buf = [0u8; 64];
         if let Ok(64) = self.storage.read(IDENTITY_STORAGE_KEY, &mut id_buf) {
             let mut ed = [0u8; 32];
@@ -17432,9 +17581,38 @@ impl<
             );
             ed.zeroize();
             xs.zeroize();
+            self.open_identity.is_some()
         } else {
             id_buf.zeroize();
+            false
         }
+    }
+
+    /// Option 2 flash-fault fallback: derive an ephemeral in-RAM `open_identity` at the current
+    /// TRNG corrupt-recovery `open_id_gen`, using `identity.bin` when readable and falling back
+    /// to pure hardware TRNG seeds when flash reads also fail (zero stack impact on `poll_open_sos`).
+    #[inline(never)]
+    fn refresh_or_derive_ephemeral_open_identity(&mut self) -> bool {
+        if self.refresh_open_identity_from_storage() {
+            return true;
+        }
+        let mut ed = [0u8; 32];
+        let mut xs = [0u8; 32];
+        let rng_ok = self.rng.fill_bytes(&mut ed).is_ok() && self.rng.fill_bytes(&mut xs).is_ok();
+        let ok = if rng_ok {
+            let cur = self.open_sos.persisted_state();
+            self.open_identity = OpenIdentity::derive_from_seeds(&ed, &xs, cur.open_id_gen).ok();
+            self.node.set_open_identity(
+                self.open_identity.as_ref().map(|id| *id.open_src_id()),
+                cur.open_epoch,
+            );
+            self.open_identity.is_some()
+        } else {
+            false
+        };
+        ed.zeroize();
+        xs.zeroize();
+        ok
     }
 
     fn clear_open_sos_state(&mut self) {
@@ -17981,7 +18159,9 @@ impl<
                     let _ = self
                         .open_sos
                         .set_assumed_region(region, source, &mut self.storage);
-                    let _ = self.storage.commit_dual_slot();
+                    if !self.open_sos.is_ephemeral_sos() {
+                        let _ = self.storage.commit_dual_slot();
+                    }
                 }
             }
         }
@@ -18132,21 +18312,29 @@ impl<
     #[inline(never)]
     fn restore_open_sos_from_storage(&mut self, boot_ms: u64) {
         if self.storage_ok && self.storage.is_persistent() {
-            if let Ok(eng) =
-                OpenSosEngine::boot_from_storage(&mut self.storage, &mut self.rng, boot_ms)
-            {
-                if eng.was_persisted_on_boot() {
-                    let _ = self.storage.commit_dual_slot();
+            match OpenSosEngine::boot_from_storage(&mut self.storage, &mut self.rng, boot_ms) {
+                Ok(eng) => {
+                    if eng.was_persisted_on_boot() {
+                        let _ = self.storage.commit_dual_slot();
+                    }
+                    if eng.is_distress_active() {
+                        self.sos_arm = SosArmState::Active;
+                        self.sos_activated_ms = boot_ms;
+                    }
+                    self.open_sos = eng;
+                    if self.open_sos.is_distress_active() {
+                        self.refresh_open_identity_from_storage();
+                    }
+                    self.enforce_sos_leaf_role();
                 }
-                if eng.is_distress_active() {
-                    self.sos_arm = SosArmState::Active;
-                    self.sos_activated_ms = boot_ms;
+                Err(_) => {
+                    self.open_sos.mark_restore_failed();
+                    self.set_headline("SOS FLASH FAULT");
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL OPEN] restore_failed_fail_closed reason=open_sos_storage_error"
+                    );
                 }
-                self.open_sos = eng;
-                if self.open_sos.is_distress_active() {
-                    self.refresh_open_identity_from_storage();
-                }
-                self.enforce_sos_leaf_role();
             }
         }
     }
@@ -18161,29 +18349,88 @@ impl<
                 inc_id = [0xA5, 0x5A, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
             }
             let prev_gen = self.open_sos.persisted_state().open_id_gen;
-            if self
+            let prev_epoch = self.open_sos.persisted_state().open_epoch;
+            let mut activated_ephemeral = false;
+            let activated = if self
                 .open_sos
                 .activate_incident(inc_id, is_test, now, &mut self.storage)
                 .is_ok()
             {
                 let _ = self.storage.commit_dual_slot();
-                if self.open_sos.persisted_state().open_id_gen != prev_gen {
-                    self.refresh_open_identity_from_storage();
+                true
+            } else if self
+                .open_sos
+                .activate_incident_ephemeral(inc_id, is_test, now, &mut self.rng)
+                .is_ok()
+            {
+                activated_ephemeral = true;
+                true
+            } else {
+                false
+            };
+            if activated {
+                let cur_state = self.open_sos.persisted_state();
+                let id_ok = if activated_ephemeral {
+                    self.refresh_or_derive_ephemeral_open_identity()
+                } else if cur_state.open_id_gen != prev_gen || self.open_identity.is_none() {
+                    self.refresh_open_identity_from_storage()
+                } else {
+                    if cur_state.open_epoch != prev_epoch {
+                        self.node.set_open_identity(
+                            self.open_identity.as_ref().map(|id| *id.open_src_id()),
+                            cur_state.open_epoch,
+                        );
+                    }
+                    true
+                };
+                if activated_ephemeral && !id_ok {
+                    // TRNG failed while deriving an ephemeral identity after flash read failure.
+                    self.open_sos.abort_ephemeral_incident();
+                    self.sos_arm = SosArmState::Idle;
+                    self.set_headline("SOS NOT SENT: RNG FAULT");
+                    self.set_last_msg("SOS NOT SENT: flash & TRNG failed");
+                    self.display_dirty = true;
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL OPEN] sos_activate_failed reason=storage_and_trng_failed"
+                    );
+                } else {
+                    self.purge_sos_emergency_tx_slots();
+                    self.cancel_rf_target = None;
+                    self.sos_activated_ms = now;
+                    self.enforce_sos_leaf_role();
+                    self.sync_sos_protected_peers(now);
+                    self.display_dirty = true;
+                    let mut inc_hex = [0u8; 16];
+                    encode_hex_8(&inc_id, &mut inc_hex);
+                    let inc_s = core::str::from_utf8(&inc_hex).unwrap_or("?");
+                    if activated_ephemeral {
+                        self.set_headline("SOS LIVE (UNSAVED)");
+                        self.set_last_msg("FLASH FAULT: KEEP POWERED");
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL OPEN] sos_activated_ephemeral_unsaved inc={} test={} gen={} reason=flash_fault_keep_powered",
+                            inc_s,
+                            is_test,
+                            cur_state.open_id_gen
+                        );
+                    } else {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL OPEN] sos_activated inc={} test={}",
+                            inc_s,
+                            is_test
+                        );
+                    }
                 }
-                self.purge_sos_emergency_tx_slots();
-                self.cancel_rf_target = None;
-                self.sos_activated_ms = now;
-                self.enforce_sos_leaf_role();
-                self.sync_sos_protected_peers(now);
+            } else {
+                self.sos_arm = SosArmState::Idle;
+                self.set_headline("SOS NOT SENT: RNG FAULT");
+                self.set_last_msg("SOS NOT SENT: flash & TRNG failed");
                 self.display_dirty = true;
-                let mut inc_hex = [0u8; 16];
-                encode_hex_8(&inc_id, &mut inc_hex);
-                let inc_s = core::str::from_utf8(&inc_hex).unwrap_or("?");
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL OPEN] sos_activated inc={} test={}",
-                    inc_s,
-                    is_test
+                    "[KESTREL OPEN] sos_activate_failed reason=storage_and_trng_failed"
                 );
             }
         }
@@ -18507,6 +18754,24 @@ impl<
                     FmtDec2(snr_db)
                 );
             }
+            OpenRxOutcome::HopUpgraded {
+                kind,
+                src_id,
+                relay_queued: relay_enqueued,
+                ..
+            } => {
+                let mut src_hex = [0u8; 16];
+                encode_hex_8(&src_id, &mut src_hex);
+                let src_s = core::str::from_utf8(&src_hex).unwrap_or("?");
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL OPEN_UPGRADE] kind=0x{:02x} src={} relay={} rssi={}",
+                    kind,
+                    src_s,
+                    relay_enqueued,
+                    rssi_dbm
+                );
+            }
             OpenRxOutcome::Verified {
                 kind,
                 src_id,
@@ -18536,6 +18801,14 @@ impl<
                 let clean_len = strip_bidi_controls(raw_text, &mut clean_buf);
                 let clean_text =
                     core::str::from_utf8(clean_buf.get(..clean_len).unwrap_or(&[])).unwrap_or("");
+                if !clean_text.is_empty()
+                    && (kind == kestrel_core::open::OPEN_KIND_DISTRESS
+                        || kind == kestrel_core::open::OPEN_KIND_DISTRESS_TEST
+                        || kind == OPEN_KIND_TEXT
+                        || kind == OPEN_KIND_URGENT)
+                {
+                    self.set_last_msg(clean_text);
+                }
                 let mut src_hex = [0u8; 16];
                 encode_hex_8(&src_id, &mut src_hex);
                 let src_s = core::str::from_utf8(&src_hex).unwrap_or("?");
