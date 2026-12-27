@@ -3983,7 +3983,9 @@ impl<
         // never inflates `finish_persistent_boot`'s static stack frame on nRF52840 / ESP32-S3!
         if self.fault_mode.is_none() {
             self.restore_open_sos_from_storage(boot_ms);
-            self.refresh_open_identity_from_storage();
+            if self.open_identity.is_none() {
+                let _ = self.refresh_open_identity_from_storage();
+            }
             self.open_distress_relay_hour_start_ms = boot_ms;
             self.open_interrogate_hour_start_ms = boot_ms;
             self.last_open_rot_tick_ms = boot_ms;
@@ -4226,6 +4228,10 @@ impl<
 
         self.set_headline(if let Some(reason) = self.fault_mode {
             reason
+        } else if self.open_sos.is_distress_active() && self.open_sos.is_ephemeral_sos() {
+            "SOS LIVE (UNSAVED)"
+        } else if self.open_sos.is_restore_failed() {
+            "SOS FLASH FAULT"
         } else if self.ble_only {
             if self.ble_hub_mode {
                 "BLE 5.0 HUB 4-SLOT"
@@ -4241,6 +4247,10 @@ impl<
         });
         if self.fault_mode.is_some() {
             self.set_last_msg("TX DISABLED - CHECK FAULT");
+        } else if self.open_sos.is_distress_active() && self.open_sos.is_ephemeral_sos() {
+            self.set_last_msg("FLASH FAULT: KEEP POWERED");
+        } else if self.open_sos.is_restore_failed() {
+            self.set_last_msg("OPEN SOS STORAGE FAULT");
         } else if self.ble_only {
             if self.ble_hub_mode {
                 self.set_last_msg("KS-BLE-1 4-SLOT READY");
@@ -17347,30 +17357,38 @@ impl<
             );
             return false;
         }
+        let min_pow = OPEN_TEXT_POW_MIN_BITS;
+        if self.open_identity.is_none() {
+            let _ = self.refresh_open_identity_from_storage();
+        }
+
+        // Option 2-A (DE-06 / DE-16 narrower form): during an active SOS incident, whenever
+        // ordinary Open TEXT would be blocked or unminted (ephemeral SOS mode, `region_configured
+        // == false`, or live SOS key has `< 12` PoW bits), send victim rescue text immediately
+        // inside `OPEN_KIND_DISTRESS` / `DISTRESS_TEST` on `TxClass::SosEmergency` under the SAME
+        // incident `open_identity` over the live SOS rendezvous RF target — ahead of the ordinary
+        // `is_tx_blocked_region_unset()` gate. A healthy, region-configured device with a minted
+        // `>= 12`-bit key keeps the ordinary `OPEN_KIND_TEXT` path (falling back to 2-A only if
+        // epoch persistence fails). Outside an active incident, ordinary Open TEXT stays blocked
+        // while `region_configured == false` and fails closed on flash faults.
+        if self.open_sos.is_distress_active() {
+            let use_distress_carrier = self.open_sos.is_ephemeral_mode()
+                || self.is_tx_blocked_region_unset()
+                || self
+                    .open_identity
+                    .as_ref()
+                    .is_none_or(|id| id.pow_bits() < min_pow);
+            if use_distress_carrier {
+                return self.send_sos_distress_text(text, now);
+            }
+        }
+
         if self.is_tx_blocked_region_unset() {
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
                 "[KESTREL OPEN_TX] blocked reason=region_unset"
             );
             return false;
-        }
-        let min_pow = OPEN_TEXT_POW_MIN_BITS;
-        if self.open_identity.is_none() {
-            let _ = self.refresh_open_identity_from_storage();
-        }
-
-        // Option 2-A: during an active SOS incident, if running in ephemeral SOS mode or if the
-        // live SOS key has <12 PoW bits, send victim rescue text immediately inside `DISTRESS`
-        // under the SAME incident `open_identity` over the live SOS rendezvous RF target!
-        if self.open_sos.is_distress_active() {
-            let use_distress_carrier = self.open_sos.is_ephemeral_mode()
-                || self
-                    .open_identity
-                    .as_ref()
-                    .is_some_and(|id| id.pow_bits() < min_pow);
-            if use_distress_carrier {
-                return self.send_sos_distress_text(text, now);
-            }
         }
         let Some(ref id_pre) = self.open_identity else {
             return false;
@@ -17390,6 +17408,9 @@ impl<
             match self.open_sos.ensure_tx_epoch_ready(&mut self.storage) {
                 Ok(true) => {
                     if self.storage.commit_dual_slot().is_err() {
+                        if self.open_sos.is_distress_active() {
+                            return self.send_sos_distress_text(text, now);
+                        }
                         let _ = writeln!(
                             ConsoleWriter(&mut self.console),
                             "[KESTREL OPEN_TX] blocked reason=storage_commit_failed"
@@ -17399,6 +17420,9 @@ impl<
                 }
                 Ok(false) => {}
                 Err(_) => {
+                    if self.open_sos.is_distress_active() {
+                        return self.send_sos_distress_text(text, now);
+                    }
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
                         "[KESTREL OPEN_TX] blocked reason=storage_persist_failed"
@@ -18313,9 +18337,21 @@ impl<
     fn restore_open_sos_from_storage(&mut self, boot_ms: u64) {
         if self.storage_ok && self.storage.is_persistent() {
             match OpenSosEngine::boot_from_storage(&mut self.storage, &mut self.rng, boot_ms) {
-                Ok(eng) => {
-                    if eng.was_persisted_on_boot() {
-                        let _ = self.storage.commit_dual_slot();
+                Ok(mut eng) => {
+                    if eng.was_persisted_on_boot()
+                        && self.storage.commit_dual_slot().is_err()
+                        && eng.is_distress_active()
+                    {
+                        // SF-17: dual-slot commit failed while auto-resuming an active SOS ->
+                        // switch to RAM-only ephemeral TRNG generation so beacons still air!
+                        if eng
+                            .fallback_active_incident_to_ephemeral(&mut self.rng)
+                            .is_err()
+                        {
+                            self.open_sos.mark_restore_failed();
+                            self.set_headline("SOS FLASH FAULT");
+                            return;
+                        }
                     }
                     if eng.is_distress_active() {
                         self.sos_arm = SosArmState::Active;
@@ -18323,7 +18359,25 @@ impl<
                     }
                     self.open_sos = eng;
                     if self.open_sos.is_distress_active() {
-                        self.refresh_open_identity_from_storage();
+                        if self.open_sos.is_ephemeral_sos() {
+                            if !self.refresh_or_derive_ephemeral_open_identity() {
+                                self.open_sos.abort_ephemeral_incident();
+                                self.sos_arm = SosArmState::Idle;
+                                self.set_headline("SOS FLASH FAULT");
+                                return;
+                            }
+                            let st = self.open_sos.persisted_state();
+                            self.set_headline("SOS LIVE (UNSAVED)");
+                            self.set_last_msg("FLASH FAULT: KEEP POWERED");
+                            let _ = writeln!(
+                                ConsoleWriter(&mut self.console),
+                                "[KESTREL OPEN] sos_resumed_ephemeral_unsaved gen=0x{:08x} epoch={} warning=flash_fault_keep_powered",
+                                st.open_id_gen,
+                                st.open_epoch
+                            );
+                        } else {
+                            let _ = self.refresh_open_identity_from_storage();
+                        }
                     }
                     self.enforce_sos_leaf_role();
                 }
@@ -18789,6 +18843,7 @@ impl<
                 let alarm = self.open_inbox.push_verified(
                     kind,
                     src_id,
+                    parsed_opt.as_ref().map(|p| &p.open_pub),
                     incident_id,
                     pow_bits,
                     secs,

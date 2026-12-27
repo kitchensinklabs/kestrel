@@ -5640,4 +5640,81 @@ fn pr51_findings_a_b_c_e_security_and_transactional_regressions() {
             ..
         }
     ));
+
+    // --- SF-17: active SOS on flash surviving brownout/reboot when boot epoch write FAILS
+    //     MUST auto-resume immediately in RAM-only ephemeral mode under a fresh disjoint TRNG
+    //     generation (`0x8000_0000 | rng`, `open_epoch = 1`), preserving `incident_id` & test flag,
+    //     emitting steady DISTRESS beacons without ever writing or altering `open_sos.bin`! ---
+    let mut sf17_store = FlakyStorage {
+        inner: MemSecureStorage::new(),
+        fail_writes: false,
+    };
+    let mut sf17_rng = StubRng::new(0x5F17_5F17);
+    let mut sf17_b1 =
+        OpenSosEngine::boot_from_storage(&mut sf17_store, &mut sf17_rng, 1_000).unwrap();
+    sf17_b1
+        .activate_incident([0x17; 8], false, 2_000, &mut sf17_store)
+        .unwrap();
+    let mut snap_before = [0u8; 64];
+    let snap_n = sf17_store
+        .read(
+            kestrel_node::open_sos::OPEN_SOS_STORAGE_KEY,
+            &mut snap_before,
+        )
+        .unwrap();
+    sf17_store.fail_writes = true;
+    let mut sf17_b2 =
+        OpenSosEngine::boot_from_storage(&mut sf17_store, &mut sf17_rng, 50_000).unwrap();
+    assert!(
+        sf17_b2.is_distress_active(),
+        "SF-17: active SOS must auto-resume on boot write failure"
+    );
+    assert!(
+        sf17_b2.is_ephemeral_sos() && sf17_b2.is_restore_failed(),
+        "SF-17: resumed SOS on write failure must enter RAM-only ephemeral + restore_failed mode"
+    );
+    assert!(!sf17_b2.was_persisted_on_boot());
+    assert_ne!(
+        sf17_b2.persisted_state().open_id_gen & 0x8000_0000,
+        0,
+        "SF-17: resumed ephemeral generation must live in disjoint high-bit TRNG space"
+    );
+    assert_eq!(sf17_b2.persisted_state().open_epoch, 1);
+    assert_eq!(sf17_b2.persisted_state().incident_id, [0x17; 8]);
+    assert!(!sf17_b2.persisted_state().incident_is_test);
+    let sf17_eph_id = derive_id(0x71, sf17_b2.persisted_state().open_id_gen);
+    let mut resume_frame_a = [0u8; LORA_MAX_FRAME_LEN];
+    let mut resume_frame_b = [0u8; LORA_MAX_FRAME_LEN];
+    assert!(
+        sf17_b2
+            .poll_scheduled_distress_tx(
+                &sf17_eph_id,
+                50_000,
+                7,
+                0xFF,
+                [0, 0],
+                None,
+                None,
+                "",
+                &mut resume_frame_a,
+                &mut resume_frame_b,
+                &mut sf17_store,
+            )
+            .unwrap()
+            .is_some(),
+        "SF-17: resumed ephemeral SOS must immediately emit steady DISTRESS beacons"
+    );
+    sf17_store.fail_writes = false;
+    let mut snap_after = [0u8; 64];
+    let snap_n2 = sf17_store
+        .read(
+            kestrel_node::open_sos::OPEN_SOS_STORAGE_KEY,
+            &mut snap_after,
+        )
+        .unwrap();
+    assert_eq!(
+        &snap_before[..snap_n],
+        &snap_after[..snap_n2],
+        "SF-17: ephemeral boot resume must NEVER modify open_sos.bin on flash"
+    );
 }

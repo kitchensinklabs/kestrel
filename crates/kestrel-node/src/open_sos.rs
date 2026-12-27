@@ -1336,8 +1336,23 @@ impl OpenSosEngine {
         if should_write {
             // Persist bumped epoch or corrupt-recovery generation BEFORE first TX after boot.
             let encoded = engine.persisted.encode();
-            storage.write(OPEN_SOS_STORAGE_KEY, &encoded)?;
-            engine.epoch_flags |= EPOCH_FLAG_ON_DISK | EPOCH_FLAG_WROTE_BOOT;
+            match storage.write(OPEN_SOS_STORAGE_KEY, &encoded) {
+                Ok(()) => {
+                    engine.epoch_flags |= EPOCH_FLAG_ON_DISK | EPOCH_FLAG_WROTE_BOOT;
+                }
+                Err(e) => {
+                    if engine.persisted.incident_active {
+                        // SF-17 / Option 2 boot-restore ruling: an already-active SOS incident
+                        // surviving brownout/reboot MUST NOT go silent if the epoch bump write
+                        // fails. Switch to RAM-only ephemeral mode under a fresh disjoint TRNG
+                        // generation (`0x8000_0000 | rng`, `open_epoch = 1`) and resume beaconing
+                        // immediately without ever writing flash!
+                        engine.fallback_active_incident_to_ephemeral(rng)?;
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
         }
 
         if engine.persisted.incident_active {
@@ -1679,6 +1694,26 @@ impl OpenSosEngine {
         self.dm_window.reset_for_new_incident(now_ms);
         self.epoch_flags |= EPOCH_FLAG_EPHEMERAL_MODE;
         Ok(ephemeral_gen)
+    }
+
+    /// Switch an already-active incident (e.g., on brownout auto-resume write or dual-slot commit
+    /// failure, `SF-17`) into RAM-only ephemeral SOS mode under a fresh disjoint TRNG generation
+    /// (`0x8000_0000 | rng`, `open_epoch = 1`, zero flash writes), preserving `incident_id`,
+    /// `incident_is_test`, `secs_since_activation`, and `assumed_region`.
+    pub fn fallback_active_incident_to_ephemeral<R: CryptoRng>(
+        &mut self,
+        rng: &mut R,
+    ) -> Result<u32, StorageError> {
+        let eph_gen = draw_corrupt_recovery_gen(rng)?;
+        self.persisted.open_id_gen = eph_gen;
+        self.persisted.mint_cursor_gen =
+            OPEN_CORRUPT_GEN_BASE | (eph_gen.wrapping_add(1) & 0x7FFF_FFFF);
+        self.persisted.open_epoch = 1;
+        self.open_seq = 0;
+        self.epoch_flags |=
+            EPOCH_FLAG_RESTORE_FAILED | EPOCH_FLAG_EPHEMERAL_MODE | EPOCH_FLAG_BUMPED_BOOT;
+        self.epoch_flags &= !EPOCH_FLAG_WROTE_BOOT;
+        Ok(eph_gen)
     }
 
     /// Abort an ephemeral SOS activation cleanly in RAM (used only if deriving an ephemeral
