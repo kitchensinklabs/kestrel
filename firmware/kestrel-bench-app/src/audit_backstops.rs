@@ -4706,8 +4706,8 @@ fn pr3_open_sos_rf_cancel_power_leaf_backstops() {
         "A5 (R-03): rendezvous SOS TX MUST NOT charge the home preset's duty ledger"
     );
     assert!(
-        us_board.open_sos_unset_used_ms > 0,
-        "A5 (R-03): rendezvous SOS TX MUST charge the rendezvous preset's own duty ledger"
+        us_board.sos_rendezvous_used_ms() > 0,
+        "A5 (R-03): rendezvous SOS TX MUST charge the rendezvous preset's own rolling duty ledger"
     );
 
     // Honest `src` & `fix_age_s` check (`@muse` 1798333651256): manual `set_location_and_utc`
@@ -5224,7 +5224,7 @@ fn pr3_open_sos_widened_4_0a_and_r01_open_x25519_backstops() {
         .unwrap();
     sar_m1_f[HEADER_LEN] = 1;
     sar_m1_f[HEADER_LEN + 1..HEADER_LEN + 1 + sar_m1_len].copy_from_slice(&sar_m1_b[..sar_m1_len]);
-    let used_before_m2 = victim.open_sos_unset_used_ms;
+    let used_before_m2 = victim.sos_rendezvous_used_ms();
     sh.now.set(44_000);
     rf_rx(&mut victim, &sh, &sar_m1_f[..HEADER_LEN + 1 + sar_m1_len]);
     sh.now.set(44_900);
@@ -5244,7 +5244,7 @@ fn pr3_open_sos_widened_4_0a_and_r01_open_x25519_backstops() {
         .clone();
     assert_eq!(victim.lora_cfg.frequency_hz, 869_525_000);
     assert!(
-        victim.open_sos_unset_used_ms > used_before_m2,
+        victim.sos_rendezvous_used_ms() > used_before_m2,
         "Gate 4: SOS_DM_MSG2 MUST be charged to the rendezvous hourly duty ledger"
     );
 
@@ -5429,16 +5429,19 @@ fn pr3_open_sos_widened_4_0a_and_r01_open_x25519_backstops() {
         source: AssumedRegionSource::SkuDefault,
         preset: RegionProfile::for_region(RegionId::Eu868SubG3).sos_rendezvous(),
     };
-    victim.open_sos_unset_used_ms = 295_000; // 81.9% of 360_000 ms (> 80% rescue cap, < 100% SOS cap)
+    let t_ledger = 59_000;
+    sh.now.set(t_ledger);
+    victim.record_sos_rendezvous_tx_ms(t_ledger, 295_000); // > 80% of 360_000 ms, < 100% SOS cap
+    assert!(victim.sos_rendezvous_used_ms() >= 295_000);
     assert!(victim.enqueue_open_sos_frame(
         b"RESCUE-OVER-80PCT",
         eu_res,
-        59_000,
+        t_ledger + 20,
         "SOS_DM_DATA",
         TxClass::SosRescueDm,
     ));
-    sh.now.set(59_050);
-    victim.drain_tx_queue(59_050);
+    sh.now.set(t_ledger + 50);
+    victim.drain_tx_queue(t_ledger + 50);
     assert!(
         take_tx(&sh).is_empty(),
         "Gate 4/7: rescue DM MUST be refused once rendezvous hourly ledger exceeds 80%"
@@ -5446,16 +5449,48 @@ fn pr3_open_sos_widened_4_0a_and_r01_open_x25519_backstops() {
     assert!(victim.enqueue_open_distress_frame(
         b"DISTRESS-RESERVED-20PCT",
         eu_res,
-        59_100,
+        t_ledger + 100,
         "SOS_TX"
     ));
-    sh.now.set(59_150);
-    victim.drain_tx_queue(59_150);
+    sh.now.set(t_ledger + 150);
+    victim.drain_tx_queue(t_ledger + 150);
     let distress_tx = take_tx(&sh);
     assert_eq!(distress_tx.len(), 1);
     assert_eq!(
         distress_tx[0].as_slice(),
         b"DISTRESS-RESERVED-20PCT",
         "Gate 4/7: DISTRESS MUST still transmit inside the 20% reserved rendezvous duty floor"
+    );
+
+    // Duet-two catches 1 & 2: cancel + re-activate inside the hour MUST NOT reset the rolling
+    // rendezvous ledger, while advancing >= 60 min cleanly decays old spend so long SOS never dies!
+    assert!(victim.cancel_sos_incident(t_ledger + 200));
+    assert!(victim.arm_sos_countdown(false, t_ledger + 300));
+    sh.now.set(t_ledger + 10_400);
+    victim.poll();
+    assert!(
+        victim.sos_rendezvous_used_ms() >= 295_000,
+        "cancel + re-activate inside 60 min MUST NOT reset rolling rendezvous duty ledger"
+    );
+    victim.tick_sos_rendezvous_ledger(t_ledger + 3_700_000);
+    assert_eq!(
+        victim.sos_rendezvous_used_ms(),
+        0,
+        "rolling 60-minute rendezvous ledger must decay old spend after 1 hour"
+    );
+
+    // Duet-two catch 3: Same-band guard (`EU868_G3` home == `869.525 MHz` rendezvous): combined
+    // `home + SOS` MUST NEVER exceed G3's 10% (`360_000 ms`) ceiling (never 20% on a 10% band!).
+    let (mut g3_home, sh_g3) = boot_with_seed(Some(1), [0xC4; 32]);
+    let _ = g3_home.set_region_profile(RegionProfile::for_region(RegionId::Eu868SubG3), 1_000);
+    let _ = take_tx(&sh_g3);
+    sh_g3.now.set(100_000);
+    g3_home.record_sos_rendezvous_tx_ms(100_000, 359_950);
+    assert!(g3_home.enqueue_tx_class(b"ORD-G3-OVER-10PCT", 100_050, "TEST_ORD", TxClass::Local));
+    sh_g3.now.set(100_100);
+    g3_home.poll();
+    assert!(
+        !take_tx(&sh_g3).iter().any(|f| f == b"ORD-G3-OVER-10PCT"),
+        "EU868_G3 home: ordinary TX + SOS spend MUST NEVER exceed 10% (360 s/h) combined ceiling"
     );
 }
