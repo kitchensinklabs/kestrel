@@ -2826,8 +2826,13 @@ pub struct BenchApp<
     pre_sos_lora_restore: Option<(i8, u16)>,
     pre_sos_role: Option<NodeRole>,
     active_sos_max_dwell_ms: u32,
-    open_sos_unset_hour_start_ms: u64,
-    open_sos_unset_used_ms: u64,
+    /// Compact rolling 60-minute rendezvous hourly duty ledger (`12 × 5-min` buckets in `10 ms`
+    /// rounded-up units = 24 B RAM, conservative <= +5 min over-charge, never reset on SOS
+    /// cancel/re-activate). Governs rendezvous SOS/rescue TX and prevents same-band (`EU868_G3`
+    /// home) ordinary+SOS sum from exceeding the band's regulatory duty ceiling.
+    sos_rendezvous_buckets_10ms: [u16; 12],
+    sos_rendezvous_bucket_idx: u8,
+    sos_rendezvous_last_tick_ms: u64,
     active_sos_duty_permille: u16,
     last_rescue_rehs_ms: u64,
 }
@@ -3224,8 +3229,9 @@ impl<
             pre_sos_lora_restore: None,
             pre_sos_role: None,
             active_sos_max_dwell_ms: 0,
-            open_sos_unset_hour_start_ms: boot_ms,
-            open_sos_unset_used_ms: 0,
+            sos_rendezvous_buckets_10ms: [0u16; 12],
+            sos_rendezvous_bucket_idx: 0,
+            sos_rendezvous_last_tick_ms: boot_ms,
             active_sos_duty_permille: 0,
             last_rescue_rehs_ms: 0,
         }
@@ -7933,10 +7939,13 @@ impl<
                 }
                 let budget_ok = if let Some(preset) = sos_slot_preset {
                     // RFC-0004 §4.0a (`F-10`) & A5 (`R-03`): ALL SOS rendezvous TX (configured
-                    // AND pre-region) are gated and charged strictly under the rendezvous preset's
-                    // own hourly duty ledger (NEVER the home preset's duty tracker). Rescue DM
-                    // frames (`SosRescueDm`) cap at 80% so `DISTRESS` and `DISTRESS_CANCEL`
-                    // (`SosEmergency`) always keep a 20% reserved floor.
+                    // AND pre-region) are gated under the rolling 60-minute rendezvous ledger.
+                    // When configured home shares the same physical sub-band (`EU868_G3` home),
+                    // combined `home + rendezvous` spend is capped at the sub-band's regulatory
+                    // ceiling so ordinary + SOS can NEVER reach 20% on a 10% band. Rescue DM
+                    // frames (`SosRescueDm`) cap at 80% so `DISTRESS` / `DISTRESS_CANCEL` always
+                    // keep a 20% reserved floor.
+                    self.tick_sos_rendezvous_ledger(now);
                     let permille = preset.max_hourly_duty_permille;
                     let cap_ms = if permille == 0 {
                         3_600_000u64
@@ -7948,11 +7957,46 @@ impl<
                     } else {
                         cap_ms
                     };
-                    self.open_sos_unset_used_ms.saturating_add(sos_airtime_ms) <= effective_cap
-                } else if is_bridge {
-                    self.node.can_transmit_ble_bridge_airtime(frame.len())
+                    let same_band_as_home =
+                        self.region_configured && self.region.frequency_hz == preset.frequency_hz;
+                    let used_ms = if same_band_as_home {
+                        self.sos_rendezvous_used_ms()
+                            .saturating_add(u64::from(self.node.duty_cycle().total_tx_ms()))
+                    } else {
+                        self.sos_rendezvous_used_ms()
+                    };
+                    used_ms.saturating_add(sos_airtime_ms) <= effective_cap
                 } else {
-                    self.node.can_transmit_airtime(frame.len(), is_local)
+                    let base_ok = if is_bridge {
+                        self.node.can_transmit_ble_bridge_airtime(frame.len())
+                    } else {
+                        self.node.can_transmit_airtime(frame.len(), is_local)
+                    };
+                    if base_ok
+                        && self.region_configured
+                        && self.region.frequency_hz == self.region.sos_rendezvous().frequency_hz
+                    {
+                        // Same-band guard (`EU868_G3` home): ordinary TX must also respect prior
+                        // rendezvous SOS spend inside the rolling 60-minute window (and leave the
+                        // 20% DISTRESS floor untouched while SOS is active).
+                        self.tick_sos_rendezvous_ledger(now);
+                        let cap_ms = if self.region.max_hourly_duty_permille == 0 {
+                            3_600_000u64
+                        } else {
+                            u64::from(self.region.max_hourly_duty_permille) * 3_600
+                        };
+                        let ord_cap = if self.open_sos.is_distress_active() {
+                            (cap_ms.saturating_mul(80)) / 100
+                        } else {
+                            cap_ms
+                        };
+                        let combined = u64::from(self.node.duty_cycle().total_tx_ms())
+                            .saturating_add(self.sos_rendezvous_used_ms())
+                            .saturating_add(u64::from(self.node.lora_airtime_ms(frame.len())));
+                        combined <= ord_cap
+                    } else {
+                        base_ok
+                    }
                 };
                 if !budget_ok {
                     if is_bridge {
@@ -8010,8 +8054,7 @@ impl<
                         if is_bridge {
                             self.node.record_ble_bridge_tx_airtime(frame.len());
                         } else if sos_slot_preset.is_some() {
-                            self.open_sos_unset_used_ms =
-                                self.open_sos_unset_used_ms.saturating_add(sos_airtime_ms);
+                            self.record_sos_rendezvous_tx_ms(now, sos_airtime_ms);
                         } else {
                             self.node.record_tx_airtime(frame.len());
                             if tx_class.is_recovery_reply() {
@@ -17337,7 +17380,9 @@ impl<
         self.pre_sos_lora_restore = None;
         self.pre_sos_role = None;
         self.active_sos_max_dwell_ms = 0;
-        self.open_sos_unset_used_ms = 0;
+        self.sos_rendezvous_buckets_10ms = [0u16; 12];
+        self.sos_rendezvous_bucket_idx = 0;
+        self.sos_rendezvous_last_tick_ms = 0;
         self.active_sos_duty_permille = 0;
         self.last_rescue_rehs_ms = 0;
         self.node.set_sos_protected_peers([None; 2]);
@@ -17728,6 +17773,60 @@ impl<
         }
     }
 
+    /// Advance the rolling 60-minute rendezvous duty ledger (`12 × 5-min` buckets).
+    fn tick_sos_rendezvous_ledger(&mut self, now: u64) {
+        const BUCKET_MS: u64 = 300_000;
+        if self.sos_rendezvous_last_tick_ms == 0 {
+            self.sos_rendezvous_last_tick_ms = now.max(1);
+            return;
+        }
+        let elapsed = now.saturating_sub(self.sos_rendezvous_last_tick_ms);
+        let steps = elapsed / BUCKET_MS;
+        if steps == 0 {
+            return;
+        }
+        if steps >= 12 {
+            self.sos_rendezvous_buckets_10ms = [0u16; 12];
+            self.sos_rendezvous_bucket_idx = 0;
+            self.sos_rendezvous_last_tick_ms = now.max(1);
+        } else {
+            for _ in 0..steps {
+                self.sos_rendezvous_bucket_idx = (self.sos_rendezvous_bucket_idx + 1) % 12;
+                if let Some(b) = self
+                    .sos_rendezvous_buckets_10ms
+                    .get_mut(usize::from(self.sos_rendezvous_bucket_idx))
+                {
+                    *b = 0;
+                }
+            }
+            self.sos_rendezvous_last_tick_ms = self
+                .sos_rendezvous_last_tick_ms
+                .saturating_add(steps.saturating_mul(BUCKET_MS));
+        }
+    }
+
+    /// Current rolling 60-minute rendezvous TX spend (`ms`, conservative `10 ms` ceiling).
+    #[must_use]
+    pub fn sos_rendezvous_used_ms(&self) -> u64 {
+        let mut total = 0u64;
+        for &u in &self.sos_rendezvous_buckets_10ms {
+            total = total.saturating_add(u64::from(u) * 10);
+        }
+        total
+    }
+
+    /// Record actual transmitted rendezvous SOS/rescue airtime (`ms`) into the active 5-min bucket.
+    fn record_sos_rendezvous_tx_ms(&mut self, now: u64, airtime_ms: u64) {
+        self.tick_sos_rendezvous_ledger(now);
+        let units = airtime_ms.div_ceil(10).min(u64::from(u16::MAX)) as u16;
+        if let Some(b) = self
+            .sos_rendezvous_buckets_10ms
+            .get_mut(usize::from(self.sos_rendezvous_bucket_idx))
+        {
+            *b = b.saturating_add(units);
+        }
+    }
+
     fn current_open_position(&self, now: u64) -> Option<OpenPosition> {
         let (lat_e5, lon_e5) = self.geotz.coords_e5()?;
         let (src, alt_m, acc_m, fix_age_s) = if self.last_pos_fix_ms > 0 {
@@ -18022,10 +18121,9 @@ impl<
             self.open_interrogate_hour_start_ms = now;
             self.open_interrogate_used_ms = 0;
         }
-        if now.saturating_sub(self.open_sos_unset_hour_start_ms) >= 3_600_000 {
-            self.open_sos_unset_hour_start_ms = now;
-            self.open_sos_unset_used_ms = 0;
-        }
+        // Rolling 60-minute rendezvous duty ledger (`12 × 5-min` buckets; never reset on SOS
+        // cancel/re-activate so both >1 h SOS decay and anti-reset regulatory ceiling hold).
+        self.tick_sos_rendezvous_ledger(now);
 
         // 4. Emit scheduled `DISTRESS` (or `DISTRESS_TEST`) beacons when active.
         if self.open_sos.is_distress_active() {
