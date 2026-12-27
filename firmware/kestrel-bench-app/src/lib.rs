@@ -18337,60 +18337,69 @@ impl<
     fn restore_open_sos_from_storage(&mut self, boot_ms: u64) {
         if self.storage_ok && self.storage.is_persistent() {
             match OpenSosEngine::boot_from_storage(&mut self.storage, &mut self.rng, boot_ms) {
-                Ok(mut eng) => {
-                    if eng.was_persisted_on_boot()
-                        && self.storage.commit_dual_slot().is_err()
-                        && eng.is_distress_active()
-                    {
-                        // SF-17: dual-slot commit failed while auto-resuming an active SOS ->
-                        // switch to RAM-only ephemeral TRNG generation so beacons still air!
-                        if eng
-                            .fallback_active_incident_to_ephemeral(&mut self.rng)
-                            .is_err()
-                        {
-                            self.open_sos.mark_restore_failed();
-                            self.set_headline("SOS FLASH FAULT");
-                            return;
-                        }
-                    }
-                    if eng.is_distress_active() {
-                        self.sos_arm = SosArmState::Active;
-                        self.sos_activated_ms = boot_ms;
-                    }
+                Ok(eng) => {
                     self.open_sos = eng;
-                    if self.open_sos.is_distress_active() {
-                        if self.open_sos.is_ephemeral_sos() {
-                            if !self.refresh_or_derive_ephemeral_open_identity() {
-                                self.open_sos.abort_ephemeral_incident();
-                                self.sos_arm = SosArmState::Idle;
-                                self.set_headline("SOS FLASH FAULT");
-                                return;
-                            }
-                            let st = self.open_sos.persisted_state();
-                            self.set_headline("SOS LIVE (UNSAVED)");
-                            self.set_last_msg("FLASH FAULT: KEEP POWERED");
-                            let _ = writeln!(
-                                ConsoleWriter(&mut self.console),
-                                "[KESTREL OPEN] sos_resumed_ephemeral_unsaved gen=0x{:08x} epoch={} warning=flash_fault_keep_powered",
-                                st.open_id_gen,
-                                st.open_epoch
-                            );
-                        } else {
-                            let _ = self.refresh_open_identity_from_storage();
-                        }
-                    }
-                    self.enforce_sos_leaf_role();
+                    self.finish_restored_open_sos(boot_ms);
                 }
                 Err(_) => {
-                    self.open_sos.mark_restore_failed();
-                    self.set_headline("SOS FLASH FAULT");
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL OPEN] restore_failed_fail_closed reason=open_sos_storage_error"
-                    );
+                    self.on_open_sos_restore_failed();
                 }
             }
         }
+    }
+
+    #[inline(never)]
+    fn finish_restored_open_sos(&mut self, boot_ms: u64) {
+        if self.open_sos.was_persisted_on_boot()
+            && self.storage.commit_dual_slot().is_err()
+            && self.open_sos.is_distress_active()
+        {
+            // SF-17: dual-slot commit failed while auto-resuming an active SOS ->
+            // switch to RAM-only ephemeral TRNG generation so beacons still air!
+            if self
+                .open_sos
+                .fallback_active_incident_to_ephemeral(&mut self.rng)
+                .is_err()
+            {
+                self.open_sos.mark_restore_failed();
+                self.set_headline("SOS FLASH FAULT");
+                return;
+            }
+        }
+        if self.open_sos.is_distress_active() {
+            self.sos_arm = SosArmState::Active;
+            self.sos_activated_ms = boot_ms;
+            if self.open_sos.is_ephemeral_sos() {
+                if !self.refresh_or_derive_ephemeral_open_identity() {
+                    self.open_sos.abort_ephemeral_incident();
+                    self.sos_arm = SosArmState::Idle;
+                    self.set_headline("SOS FLASH FAULT");
+                    return;
+                }
+                let st = self.open_sos.persisted_state();
+                self.set_headline("SOS LIVE (UNSAVED)");
+                self.set_last_msg("FLASH FAULT: KEEP POWERED");
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL OPEN] sos_resumed_ephemeral_unsaved gen=0x{:08x} epoch={} warning=flash_fault_keep_powered",
+                    st.open_id_gen,
+                    st.open_epoch
+                );
+            } else {
+                let _ = self.refresh_open_identity_from_storage();
+            }
+        }
+        self.enforce_sos_leaf_role();
+    }
+
+    #[inline(never)]
+    fn on_open_sos_restore_failed(&mut self) {
+        self.open_sos.mark_restore_failed();
+        self.set_headline("SOS FLASH FAULT");
+        let _ = writeln!(
+            ConsoleWriter(&mut self.console),
+            "[KESTREL OPEN] restore_failed_fail_closed reason=open_sos_storage_error"
+        );
     }
 
     #[inline(never)]
