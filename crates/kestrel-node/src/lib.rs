@@ -2308,6 +2308,14 @@ impl<
         self.reliable_dm.poll_exhausted_detailed(now_ms)
     }
 
+    /// Poll for an exhausted reliable DM returning `(peer_id, via_ble, is_recovery_reply, is_open_rescue)`.
+    pub fn poll_reliable_dm_exhausted_with_rescue(
+        &mut self,
+        now_ms: u64,
+    ) -> Option<([u8; 8], bool, bool, bool)> {
+        self.reliable_dm.poll_exhausted_with_rescue(now_ms)
+    }
+
     /// Quietly cancel any pending reliable `SenderKeyReq` reply slot for `peer_id` when local
     /// reply airtime limits refuse its retry (prevents false `unacked_reply` marking).
     pub fn cancel_reliable_recovery_reply(&mut self, peer_id: &[u8; 8]) {
@@ -2713,7 +2721,7 @@ impl<
             if let Some(st) = slot {
                 if &st.peer_id == peer_id && st.is_open_rescue {
                     *slot = None;
-                    self.reliable_dm.purge_peer(peer_id);
+                    self.reliable_dm.purge_peer_kind(peer_id, true);
                     return true;
                 }
             }
@@ -2741,12 +2749,10 @@ impl<
         self.sos_protected_peers = peers;
     }
 
-    /// Promote an existing DM session for `peer_id` to locally engaged (`Tier 3`), shielding it
-    /// from Tier 1 / Tier 2 unsolicited-stranger eviction (e.g., an SOS rescue responder explicitly
-    /// promoted via `PostSosDmWindow`).
+    /// Promote an existing private node-identity DM session for `peer_id` to locally engaged (`Tier 3`).
     pub fn mark_dm_session_local_engaged(&mut self, peer_id: &[u8; 8], now_ms: u64) -> bool {
         for st in self.sessions.iter_mut().flatten() {
-            if &st.peer_id == peer_id {
+            if &st.peer_id == peer_id && !st.is_open_rescue {
                 st.local_engaged = true;
                 st.last_activity_ms = st.last_activity_ms.max(now_ms);
                 return true;
@@ -2755,11 +2761,27 @@ impl<
         false
     }
 
-    /// Demote `local_engaged` on an existing DM session (e.g., when a post-SOS incident is
-    /// cancelled so Tier-3 protection does not outlive the incident, `F-07`).
+    /// Promote an isolated RFC-0003 §6.4 `open_x25519` rescue DM session (`is_open_rescue == true`)
+    /// to locally engaged (`Tier 3`), never touching any coexisting private session for `peer_id`.
+    pub fn mark_open_rescue_session_local_engaged(
+        &mut self,
+        peer_id: &[u8; 8],
+        now_ms: u64,
+    ) -> bool {
+        for st in self.sessions.iter_mut().flatten() {
+            if &st.peer_id == peer_id && st.is_open_rescue {
+                st.local_engaged = true;
+                st.last_activity_ms = st.last_activity_ms.max(now_ms);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Demote `local_engaged` on an existing private DM session.
     pub fn clear_dm_session_local_engaged(&mut self, peer_id: &[u8; 8]) -> bool {
         for st in self.sessions.iter_mut().flatten() {
-            if &st.peer_id == peer_id {
+            if &st.peer_id == peer_id && !st.is_open_rescue {
                 st.local_engaged = false;
                 return true;
             }
@@ -2767,13 +2789,25 @@ impl<
         false
     }
 
-    /// Remove an active/stale DM session for `peer_id` and purge queued reliable DMs for it
-    /// (`KA-09`, `KC-46`).
+    /// Demote `local_engaged` on an isolated `open_x25519` rescue session (`F-07`), never
+    /// disturbing a coexisting private DM session for `peer_id`.
+    pub fn clear_open_rescue_session_local_engaged(&mut self, peer_id: &[u8; 8]) -> bool {
+        for st in self.sessions.iter_mut().flatten() {
+            if &st.peer_id == peer_id && st.is_open_rescue {
+                st.local_engaged = false;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Remove an active/stale private DM session for `peer_id` and purge queued private reliable
+    /// DMs for it (`KA-09`, `KC-46`), leaving any isolated `open_x25519` rescue session untouched.
     pub fn remove_dm_session(&mut self, peer_id: &[u8; 8]) -> bool {
-        self.reliable_dm.purge_peer(peer_id);
+        self.reliable_dm.purge_peer_kind(peer_id, false);
         for slot in &mut self.sessions {
             if let Some(st) = slot {
-                if &st.peer_id == peer_id {
+                if &st.peer_id == peer_id && !st.is_open_rescue {
                     *slot = None;
                     return true;
                 }
@@ -2798,9 +2832,8 @@ impl<
         self.last_hop_evidence.clear();
     }
 
-    /// Returns `true` when the active DM session with `peer_id` should trigger a fresh X25519 DH
-    /// ratchet step (`KA-13`), deferred while any `want_ack` DM to `peer_id` is still in flight
-    /// (`KC-22`).
+    /// Returns `true` when the active private DM session with `peer_id` should trigger a fresh
+    /// X25519 DH ratchet step (`KA-13`), deferred while any `want_ack` DM to `peer_id` is in flight.
     #[must_use]
     pub fn dm_needs_dh_ratchet(&self, peer_id: &[u8; 8], now_ms: u64) -> bool {
         if self.reliable_dm.has_pending_for(peer_id) {
@@ -2809,15 +2842,29 @@ impl<
         self.sessions
             .iter()
             .flatten()
-            .find(|st| &st.peer_id == peer_id)
+            .find(|st| &st.peer_id == peer_id && !st.is_open_rescue)
             .is_some_and(|st| st.active.needs_dh_ratchet(now_ms))
     }
 
-    /// Record a completed reliable-DM exhaustion for `peer_id`; returns `true` when consecutive
-    /// unacked failures reach the threshold indicating the peer lost its session (`KA-09`).
+    /// Returns `true` when the isolated `open_x25519` rescue session with `peer_id` needs a fresh
+    /// X25519 DH ratchet step (`KA-13`).
+    #[must_use]
+    pub fn open_rescue_dm_needs_dh_ratchet(&self, peer_id: &[u8; 8], now_ms: u64) -> bool {
+        if self.reliable_dm.has_pending_for(peer_id) {
+            return false;
+        }
+        self.sessions
+            .iter()
+            .flatten()
+            .find(|st| &st.peer_id == peer_id && st.is_open_rescue)
+            .is_some_and(|st| st.active.needs_dh_ratchet(now_ms))
+    }
+
+    /// Record a completed reliable-DM exhaustion for a private session with `peer_id`; returns
+    /// `true` when consecutive unacked failures reach the `KA-09` threshold.
     pub fn note_dm_delivery_failure(&mut self, peer_id: &[u8; 8]) -> bool {
         for st in self.sessions.iter_mut().flatten() {
-            if &st.peer_id == peer_id {
+            if &st.peer_id == peer_id && !st.is_open_rescue {
                 st.unacked_failures = st.unacked_failures.saturating_add(1);
                 return st.unacked_failures >= 2;
             }
@@ -3409,7 +3456,7 @@ impl<
                     .sessions
                     .iter()
                     .flatten()
-                    .find(|st| st.peer_id == peer_id)
+                    .find(|st| st.peer_id == peer_id && st.is_open_rescue == is_sos_rescue)
                     .and_then(|st| st.last_rx_hops);
                 let effective_relays = if via_ble
                     || hop_start == 0
@@ -3436,7 +3483,7 @@ impl<
                         .saturating_add(effective_relays.saturating_mul(per_hop_rtt))
                         .saturating_add(jitter)
                 };
-                if !self.reliable_dm.track_with_opts(
+                if !self.reliable_dm.track_with_rescue_opts(
                     peer_id,
                     epoch,
                     seq,
@@ -3445,6 +3492,7 @@ impl<
                     now_ms,
                     via_ble,
                     kind == DmTrafficKind::RecoverySkdReply,
+                    is_sos_rescue,
                 ) {
                     self.security_counters.table_full_drops =
                         self.security_counters.table_full_drops.saturating_add(1);
@@ -4366,9 +4414,12 @@ impl<
                             });
                             if let (Some(r_idx), Some(s_idx)) = (reack_idx, sess_idx) {
                                 let est_ack = 64;
-                                let sos_unset_ack = addressed_to_open && !self.lora_tx_enabled;
+                                // A5 (`R-03`): ALL `open_x25519` rescue ACKs/re-ACKs (configured
+                                // AND pre-region) are gated & charged by the rendezvous ledger in
+                                // `BenchApp::drain_tx_queue`, NEVER by the home preset's ledger.
+                                let is_open_rescue_ack = addressed_to_open;
                                 if !consumes_rf_duty_cycle
-                                    || sos_unset_ack
+                                    || is_open_rescue_ack
                                     || self.check_local_tx_budget(est_ack).is_ok()
                                 {
                                     let ack_epoch = if addressed_to_open {
@@ -4413,7 +4464,7 @@ impl<
                                             });
                                         if let Some(n) = ack_res {
                                             if !consumes_rf_duty_cycle
-                                                || sos_unset_ack
+                                                || is_open_rescue_ack
                                                 || self.check_and_record_local_tx(n).is_ok()
                                             {
                                                 ack_len = n;
@@ -4556,9 +4607,12 @@ impl<
                                                 self.recent_ack_cursor.wrapping_add(1);
                                         }
                                     }
-                                    let sos_unset_ack = addressed_to_open && !self.lora_tx_enabled;
+                                    // A5 (`R-03`): ALL `open_x25519` rescue ACKs (configured AND
+                                    // pre-region) are gated & charged strictly by the rendezvous
+                                    // ledger in `BenchApp`, NEVER by the home preset's ledger.
+                                    let is_open_rescue_ack = addressed_to_open;
                                     if !consumes_rf_duty_cycle
-                                        || sos_unset_ack
+                                        || is_open_rescue_ack
                                         || self.check_local_tx_budget(64).is_ok()
                                     {
                                         let ack_epoch = if addressed_to_open {
@@ -4616,7 +4670,7 @@ impl<
                                                     }
                                                 }
                                                 if !consumes_rf_duty_cycle
-                                                    || sos_unset_ack
+                                                    || is_open_rescue_ack
                                                     || self.check_and_record_local_tx(n).is_ok()
                                                 {
                                                     ack_len = n;
