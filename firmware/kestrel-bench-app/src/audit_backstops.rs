@@ -166,6 +166,8 @@ struct St(
     Rc<RefCell<HashMap<String, Vec<u8>>>>,
     Cell<bool>,
     Cell<storage::WipeFlushState>,
+    Cell<bool>,
+    Cell<bool>,
 );
 impl Default for St {
     fn default() -> Self {
@@ -173,17 +175,25 @@ impl Default for St {
             Rc::new(RefCell::new(HashMap::new())),
             Cell::new(false),
             Cell::new(storage::WipeFlushState::Complete),
+            Cell::new(false),
+            Cell::new(false),
         )
     }
 }
 impl SecureStorage for St {
     fn read(&self, key: &str, out: &mut [u8]) -> Result<usize, StorageError> {
+        if self.4.get() && key == kestrel_node::open_sos::OPEN_SOS_STORAGE_KEY {
+            return Err(StorageError::Io);
+        }
         let m = self.0.borrow();
         let v = m.get(key).ok_or(StorageError::NotFound)?;
         out[..v.len()].copy_from_slice(v);
         Ok(v.len())
     }
     fn write(&mut self, key: &str, value: &[u8]) -> Result<(), StorageError> {
+        if self.3.get() {
+            return Err(StorageError::Io);
+        }
         self.0.borrow_mut().insert(key.to_string(), value.to_vec());
         Ok(())
     }
@@ -4071,6 +4081,8 @@ fn pr3_open_sos_end_to_end_backstops() {
         app.storage.0.clone(),
         Cell::new(false),
         Cell::new(storage::WipeFlushState::Complete),
+        Cell::new(false),
+        Cell::new(false),
     );
     let sh2 = Rc::new(Sh::default());
     sh2.now.set(sh.now.get() + 5_000);
@@ -6283,5 +6295,593 @@ fn pr3_followon_mutant_killers_n08_m10_a07_a11_and_nits() {
     assert_ne!(
         hl_gw, "GW RX [EXT]",
         "A11: GatewayEnvelope from designated gw_peer over open_x25519 rescue DM MUST NOT execute handle_gateway_envelope_rx"
+    );
+}
+
+#[test]
+fn pr51_bench_findings_b_c_d_e_end_to_end() {
+    use kestrel_core::open::{OpenFrameParams, OpenIdentity, OPEN_KIND_DISTRESS};
+
+    // --- Finding B: hop upgrades (both in-queue and post-pop) MUST NOT re-add to open_inbox
+    //     or re-raise a silenced alarm! ---
+    let (mut rx_app, sh_rx) = boot_with_seed(Some(1), [0xB1; 32]);
+    let victim = OpenIdentity::derive_from_seeds(&[0xB2; 32], &[0xB3; 32], 0).unwrap();
+    let mut frame = [0u8; LORA_MAX_FRAME_LEN];
+    let n = victim
+        .build_frame(
+            &OpenFrameParams {
+                epoch: 1,
+                seq: 1,
+                hop_start: 7,
+                kind: OPEN_KIND_DISTRESS,
+                incident_id: [0xB4; 8],
+                secs_since_activation: 0,
+                batt_pct: 75,
+                battery_critical: false,
+                triage: [0, 0],
+                ext: &[],
+                position: None,
+                gps_utc: None,
+                challenge_echo: None,
+                text: "SOS ALARM TEST",
+                include_dh_key: false,
+            },
+            LORA_MAX_FRAME_LEN,
+            &mut frame,
+        )
+        .unwrap();
+    let mut h0 = frame[..n].to_vec();
+    h0[0] = 0;
+    sh_rx.now.set(1_000);
+    rf_rx(&mut rx_app, &sh_rx, &h0);
+    assert_eq!(rx_app.open_inbox.total_rx(), 1);
+    assert!(rx_app.open_inbox.has_active_alarm());
+
+    // User silences the alarm.
+    rx_app.open_inbox.silence_alarms();
+    assert!(!rx_app.open_inbox.has_active_alarm());
+
+    // Higher-hop copies (hop 1 -> enqueues, hop 2 -> in-queue upgrade, hop 3 after pop -> re-verified
+    // upgrade) MUST NOT add inbox entries or re-raise the silenced alarm!
+    let mut h1 = frame[..n].to_vec();
+    h1[0] = 1;
+    sh_rx.now.set(2_100);
+    rf_rx(&mut rx_app, &sh_rx, &h1);
+    let mut h2 = frame[..n].to_vec();
+    h2[0] = 2;
+    sh_rx.now.set(2_200);
+    rf_rx(&mut rx_app, &sh_rx, &h2);
+    let _ = rx_app.open_sos.pop_next_relay();
+    let mut h3 = frame[..n].to_vec();
+    h3[0] = 3;
+    sh_rx.now.set(3_300);
+    rf_rx(&mut rx_app, &sh_rx, &h3);
+    assert_eq!(
+        rx_app.open_inbox.total_rx(),
+        1,
+        "B: hop upgrades must NOT add duplicate open_inbox entries"
+    );
+    assert!(
+        !rx_app.open_inbox.has_active_alarm(),
+        "B: hop upgrades must NOT re-raise a silenced alarm"
+    );
+
+    // --- Finding C & D: persistent reboot -> failed flash write blocks send_open_text & SOS
+    //     without transmitting; recovered lazy bump syncs BOTH open_sos.open_epoch AND
+    //     node.open_epoch()! ---
+    let backing = Rc::new(RefCell::new(HashMap::new()));
+    backing
+        .borrow_mut()
+        .insert("region.bin".to_string(), std::vec![1u8]);
+    let mk_app = |fail_open_read: bool| {
+        let sh = Rc::new(Sh::default());
+        let st = St(
+            backing.clone(),
+            Cell::new(false),
+            Cell::new(storage::WipeFlushState::Complete),
+            Cell::new(false),
+            Cell::new(fail_open_read),
+        );
+        let app = BenchApp::init_persistent(
+            "T-DECK",
+            NodeRole::Client,
+            Bus(sh.clone()),
+            Sx126xHardwareConfig::default(),
+            Con(sh.clone()),
+            Rng([0xC1; 32], 0),
+            Clk(sh.clone()),
+            Led,
+            NoopDisplay,
+            st,
+        );
+        (app, sh)
+    };
+
+    // Boot 1: activate & cancel SOS so open_sos.bin exists on flash with open_epoch = 1.
+    let (mut app1, sh1) = mk_app(false);
+    assert!(app1.arm_sos_countdown(false, 1_000));
+    sh1.now.set(11_100);
+    app1.poll();
+    assert_eq!(app1.open_sos.persisted_state().open_epoch, 1);
+    assert_eq!(app1.node.open_epoch(), 1);
+    assert!(app1.cancel_sos_incident(12_000));
+
+    // Boot 2a (idle reboot, flash write failure): ruled SOS-state-only scope — outside an active
+    // SOS incident, Open TEXT stays fail-closed on flash write failure (0 RF TX, untouched flash).
+    let snapshot_boot2 = backing
+        .borrow()
+        .get(kestrel_node::open_sos::OPEN_SOS_STORAGE_KEY)
+        .cloned()
+        .expect("open_sos.bin present");
+    let (mut app2, sh2) = mk_app(false);
+    assert_eq!(app2.open_sos.persisted_state().open_epoch, 1);
+    assert_eq!(app2.node.open_epoch(), 1);
+    let mut pow_id = None;
+    for g in 0u32..50_000 {
+        if let Ok(id) = OpenIdentity::derive_from_seeds(&[0xC2; 32], &[0xC3; 32], g) {
+            if id.pow_bits() >= kestrel_core::open::OPEN_TEXT_POW_MIN_BITS {
+                pow_id = Some(id);
+                break;
+            }
+        }
+    }
+    app2.open_identity = pow_id;
+    app2.storage.3.set(true);
+    let _ = take_tx(&sh2);
+    assert!(
+        !app2.send_open_text("BLOCKED", false, 20_000),
+        "C (non-incident): failed flash write must block send_open_text"
+    );
+    assert_eq!(app2.open_sos.persisted_state().open_epoch, 1);
+    assert_eq!(app2.node.open_epoch(), 1);
+    sh2.now.set(20_500);
+    app2.poll();
+    assert!(
+        take_tx(&sh2)
+            .iter()
+            .all(|f| { kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_err() }),
+        "C (non-incident): blocked send_open_text must NOT transmit any Open frame"
+    );
+    assert_eq!(
+        snapshot_boot2,
+        backing
+            .borrow()
+            .get(kestrel_node::open_sos::OPEN_SOS_STORAGE_KEY)
+            .cloned()
+            .unwrap(),
+        "C (non-incident): failed flash write must leave open_sos.bin untouched"
+    );
+
+    // Boot 2b (flash recovers): send_open_text lazily bumps 1 -> 2, persists to flash
+    // (kills E15), AND syncs node.open_epoch (kills D)!
+    app2.storage.3.set(false);
+    let _ = take_tx(&sh2);
+    assert!(app2.send_open_text("RECOVERED", false, 21_000));
+    assert_eq!(app2.open_sos.persisted_state().open_epoch, 2);
+    assert_eq!(
+        app2.node.open_epoch(),
+        2,
+        "D: node.open_epoch() MUST sync with engine after lazy bump in send_open_text"
+    );
+    let raw_e15 = backing
+        .borrow()
+        .get(kestrel_node::open_sos::OPEN_SOS_STORAGE_KEY)
+        .cloned()
+        .expect("E15: open_sos.bin present");
+    let dec_e15 = kestrel_node::open_sos::PersistedOpenState::decode(&raw_e15).unwrap();
+    assert_eq!(
+        dec_e15.open_epoch, 2,
+        "E15: send_open_text must persist bumped open_epoch=2 to flash before queueing frame"
+    );
+    sh2.now.set(22_500);
+    app2.poll();
+    let txs_e15 = take_tx(&sh2);
+    assert!(
+        txs_e15.iter().any(|f| {
+            kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|p| p.header.epoch == 2)
+        }),
+        "E15: transmitted Open TEXT frame must carry bumped open_epoch=2"
+    );
+
+    // Boot 3 (idle reboot, open_epoch = 2): Option 2 ruling — inject flash write failure on SOS
+    // activation -> transmits anyway under a fresh unsaved TRNG corrupt-recovery generation,
+    // loudly warns user (`SOS LIVE (UNSAVED)` / `KEEP POWERED`), allows Open TEXT during the live
+    // ephemeral SOS without disturbing the SOS key, and NEVER persists to flash!
+    let snapshot_before_eph = backing
+        .borrow()
+        .get(kestrel_node::open_sos::OPEN_SOS_STORAGE_KEY)
+        .cloned()
+        .expect("open_sos.bin present");
+    let (mut app3_eph, sh3_eph) = mk_app(false);
+    assert_eq!(app3_eph.open_sos.persisted_state().open_epoch, 2);
+    assert_eq!(app3_eph.node.open_epoch(), 2);
+    let old_pub3 = *app3_eph.open_identity.as_ref().unwrap().open_pub();
+    app3_eph.storage.3.set(true);
+    let _ = take_tx(&sh3_eph);
+    assert!(app3_eph.arm_sos_countdown(false, 30_000));
+    sh3_eph.now.set(40_100);
+    app3_eph.poll();
+    sh3_eph.now.set(41_500);
+    app3_eph.poll();
+    assert!(
+        app3_eph.open_sos.is_distress_active(),
+        "Option 2: SOS must still activate on flash write failure"
+    );
+    assert!(
+        app3_eph.open_sos.is_ephemeral_sos(),
+        "Option 2: flash-fault SOS must mark ephemeral RAM-only mode"
+    );
+    let eph_state3 = app3_eph.open_sos.persisted_state();
+    assert_ne!(
+        eph_state3.open_id_gen & 0x8000_0000,
+        0,
+        "Option 2: ephemeral SOS generation must be drawn in disjoint TRNG space"
+    );
+    assert_eq!(eph_state3.open_epoch, 1);
+    assert_eq!(app3_eph.node.open_epoch(), 1);
+    let new_pub3 = *app3_eph.open_identity.as_ref().unwrap().open_pub();
+    assert_ne!(
+        new_pub3, old_pub3,
+        "Option 2: ephemeral SOS must derive a fresh open key"
+    );
+    let hl3 = core::str::from_utf8(&app3_eph.headline[..app3_eph.headline_len]).unwrap_or("");
+    assert!(
+        hl3.contains("UNSAVED"),
+        "Option 2: ephemeral SOS must loudly show unsaved status on screen (got {hl3})"
+    );
+    assert!(
+        sh3_eph
+            .out
+            .borrow()
+            .contains("sos_activated_ephemeral_unsaved"),
+        "Option 2: ephemeral SOS must loudly log unsaved persistence warning to console"
+    );
+    let txs_eph3 = take_tx(&sh3_eph);
+    assert!(
+        txs_eph3.iter().any(|f| {
+            kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok_and(|p| {
+                p.kind == OPEN_KIND_DISTRESS
+                    && p.open_pub == new_pub3
+                    && p.header.epoch == 1
+                    && kestrel_core::open::verify_open_signature(&p, f).is_ok()
+            })
+        }),
+        "Option 2: ephemeral SOS must transmit valid signed DISTRESS under fresh TRNG key at epoch 1"
+    );
+    // Give `app3_eph` an active 3D GNSS fix so Option 2-A verifies the 255 B budget with
+    // position + DH key + text together!
+    let _ = app3_eph.geotz.set_coords(37.7749, -122.4194, 40_000);
+    app3_eph.gnss_health.fix_ok = true;
+    app3_eph.gnss_health.fix_type = 3;
+    app3_eph.gnss_health.h_acc_mm = 5_000;
+    app3_eph.last_pos_fix_ms = 40_000;
+    app3_eph.last_pos_is_gnss = true;
+    // Option 2-A: Open TEXT during live ephemeral SOS rides immediately inside `OPEN_KIND_DISTRESS`
+    // under the EXACT SAME incident `open_identity` (`new_pub3`), fitting `<= 255 B` alongside
+    // position + opportunistic DH key, and displays on rescuers' screens!
+    assert!(
+        app3_eph.send_open_text("RESCUE NOTE DURING EPH SOS", false, 42_000),
+        "Option 2-A: Open TEXT during live ephemeral SOS must transmit via DISTRESS carrier"
+    );
+    assert_eq!(
+        *app3_eph.open_identity.as_ref().unwrap().open_pub(),
+        new_pub3,
+        "Option 2-A: Open TEXT during live SOS must use the EXACT SAME victim open_pub"
+    );
+    sh3_eph.now.set(43_500);
+    app3_eph.poll();
+    let txs_eph3_txt = take_tx(&sh3_eph);
+    let distress_txt_frame = txs_eph3_txt
+        .iter()
+        .find(|f| {
+            f.len() <= LORA_MAX_FRAME_LEN
+                && kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok_and(|p| {
+                    p.kind == OPEN_KIND_DISTRESS
+                        && p.open_pub == new_pub3
+                        && p.position.is_some()
+                        && p.text == "RESCUE NOTE DURING EPH SOS"
+                        && kestrel_core::open::verify_open_signature(&p, f).is_ok()
+                })
+        })
+        .expect(
+            "Option 2-A: aired DISTRESS text frame must carry same open_pub, pos, text, <= 255 B",
+        )
+        .clone();
+    // Feed that aired DISTRESS text frame into a rescuer node and verify the rescuer's screen
+    // (`last_msg`) AND `open_inbox` display the victim's text!
+    let (mut rescuer, sh_resc) = boot(Some(1));
+    sh_resc.now.set(50_000);
+    rf_rx(&mut rescuer, &sh_resc, &distress_txt_frame);
+    let rescuer_last =
+        core::str::from_utf8(&rescuer.last_msg[..rescuer.last_msg_len]).unwrap_or("");
+    assert_eq!(
+        rescuer_last, "RESCUE NOTE DURING EPH SOS",
+        "Option 2-A: rescuer screen (`last_msg`) must display text arriving inside DISTRESS"
+    );
+    assert_eq!(
+        rescuer.open_inbox.total_rx(),
+        1,
+        "Option 2-A: rescuer open_inbox must record the DISTRESS text frame"
+    );
+    // Also verify a long rescue message (85 B) with GNSS position + DH key splits cleanly across
+    // `DISTRESS` + `DISTRESS_KEY` within `<= 255 B` each!
+    let long_note =
+        "NEED STRETCHER AND SPLINT AT NORTH TRAILHEAD SHELTER THREE PEOPLE COLD BUT AWAKE NOW";
+    assert!(long_note.len() > 66 && long_note.len() <= 98);
+    assert!(
+        app3_eph.send_open_text(long_note, false, 44_000),
+        "Option 2-A: 85 B text + pos + DH must fit via opportunistic split"
+    );
+    sh3_eph.now.set(45_000);
+    app3_eph.poll();
+    sh3_eph.now.set(46_000);
+    app3_eph.poll();
+    let txs_long = take_tx(&sh3_eph);
+    assert!(
+        txs_long.iter().any(|f| {
+            f.len() <= LORA_MAX_FRAME_LEN
+                && kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok_and(|p| {
+                    p.kind == OPEN_KIND_DISTRESS
+                        && p.open_pub == new_pub3
+                        && p.position.is_some()
+                        && p.text == long_note
+                        && kestrel_core::open::verify_open_signature(&p, f).is_ok()
+                })
+        }),
+        "Option 2-A: long rescue text + position must fit <= 255 B"
+    );
+    assert!(
+        txs_long.iter().any(|f| {
+            f.len() <= LORA_MAX_FRAME_LEN
+                && kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok_and(|p| {
+                    p.kind == kestrel_core::open::OPEN_KIND_DISTRESS_KEY
+                        && p.open_pub == new_pub3
+                        && p.open_x25519.is_some()
+                        && kestrel_core::open::verify_open_signature(&p, f).is_ok()
+                })
+        }),
+        "Option 2-A: opportunistic DH split must air accompanying DISTRESS_KEY <= 255 B"
+    );
+    // Even if flash becomes writable again, ephemeral mode NEVER writes flash!
+    app3_eph.storage.3.set(false);
+    assert!(app3_eph.cancel_sos_incident(45_000));
+    let snapshot_after_eph = backing
+        .borrow()
+        .get(kestrel_node::open_sos::OPEN_SOS_STORAGE_KEY)
+        .cloned()
+        .expect("open_sos.bin still present");
+    assert_eq!(
+        snapshot_before_eph, snapshot_after_eph,
+        "Option 2: ephemeral SOS + Open TEXT MUST NEVER persist or alter open_sos.bin on flash"
+    );
+
+    // Boot 3b (healthy flash, open_epoch = 2): normal persisted SOS lazily bumps 2 -> 3 and syncs
+    // `node.open_epoch() == 3` (kills D)!
+    let (mut app3, sh3) = mk_app(false);
+    assert_eq!(app3.open_sos.persisted_state().open_epoch, 2);
+    assert_eq!(app3.node.open_epoch(), 2);
+    assert!(app3.arm_sos_countdown(false, 41_000));
+    sh3.now.set(51_100);
+    app3.poll();
+    assert!(app3.open_sos.is_distress_active());
+    assert!(!app3.open_sos.is_ephemeral_sos());
+    assert_eq!(app3.open_sos.persisted_state().open_epoch, 3);
+    assert_eq!(
+        app3.node.open_epoch(),
+        3,
+        "D: node.open_epoch() MUST sync with engine after lazy bump in activate_incident"
+    );
+
+    // --- Finding E + Option 2 + Option 2-A: boot restore failure keeps non-incident Open TEXT
+    //     fail-closed, lets SOS activate via Option 2 ephemeral TRNG fallback, lets active-SOS
+    //     Open TEXT ride via Option 2-A under the SAME `eph4_pub`, and NEVER overwrites flash! ---
+    let snapshot_before = backing
+        .borrow()
+        .get(kestrel_node::open_sos::OPEN_SOS_STORAGE_KEY)
+        .cloned()
+        .expect("open_sos.bin present");
+    let (mut app4, sh4) = mk_app(true);
+    assert!(
+        app4.open_sos.is_restore_failed(),
+        "E: failed boot_from_storage must mark restore_failed"
+    );
+    app4.open_identity = app2.open_identity.take();
+    let _ = take_tx(&sh4);
+    assert!(
+        !app4.send_open_text("BLOCKED BEFORE SOS", false, 60_000),
+        "E (non-incident): Open TEXT outside active SOS must stay fail-closed after restore failure"
+    );
+    sh4.now.set(61_000);
+    app4.poll();
+    assert!(
+        take_tx(&sh4)
+            .iter()
+            .all(|f| { kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_err() }),
+        "E (non-incident): blocked Open TEXT must NOT emit any Open frame"
+    );
+    assert!(app4.arm_sos_countdown(false, 61_500));
+    sh4.now.set(71_600);
+    app4.poll();
+    sh4.now.set(73_000);
+    app4.poll();
+    assert!(
+        app4.open_sos.is_distress_active() && app4.open_sos.is_ephemeral_sos(),
+        "E + Option 2: SOS after boot restore failure must transmit via ephemeral TRNG fallback"
+    );
+    let eph4_pub = *app4.open_identity.as_ref().unwrap().open_pub();
+    let txs_eph4 = take_tx(&sh4);
+    assert!(
+        txs_eph4.iter().any(|f| {
+            kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok_and(|p| {
+                p.kind == OPEN_KIND_DISTRESS
+                    && p.open_pub == eph4_pub
+                    && p.header.epoch == 1
+                    && kestrel_core::open::verify_open_signature(&p, f).is_ok()
+            })
+        }),
+        "E + Option 2: SOS beacon after boot restore failure must air under fresh TRNG key"
+    );
+    assert!(
+        app4.send_open_text("RESTORE FAULT SOS NOTE", false, 73_500),
+        "E + Option 2-A: Open TEXT during active ephemeral SOS must transmit via DISTRESS"
+    );
+    sh4.now.set(75_000);
+    app4.poll();
+    let txs_eph4_txt = take_tx(&sh4);
+    assert!(
+        txs_eph4_txt.iter().any(|f| {
+            kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok_and(|p| {
+                p.kind == OPEN_KIND_DISTRESS
+                    && p.open_pub == eph4_pub
+                    && p.text == "RESTORE FAULT SOS NOTE"
+                    && kestrel_core::open::verify_open_signature(&p, f).is_ok()
+            })
+        }),
+        "E + Option 2-A: SOS text after boot restore failure must air under SAME eph4_pub"
+    );
+    let snapshot_after = backing
+        .borrow()
+        .get(kestrel_node::open_sos::OPEN_SOS_STORAGE_KEY)
+        .cloned()
+        .expect("open_sos.bin still present");
+    assert_eq!(
+        snapshot_before, snapshot_after,
+        "E + Option 2: failed boot restore + ephemeral SOS/text MUST NEVER overwrite open_sos.bin"
+    );
+
+    // --- E13 killer (bench): lazy u16::MAX wrap during SOS activation MUST refresh
+    //     `open_identity` and sign transmitted DISTRESS frames under the NEW generation's key! ---
+    let id_bytes = backing
+        .borrow()
+        .get(IDENTITY_STORAGE_KEY)
+        .cloned()
+        .expect("identity.bin present");
+    let mut ed_seed = [0u8; 32];
+    let mut xs_seed = [0u8; 32];
+    ed_seed.copy_from_slice(&id_bytes[0..32]);
+    xs_seed.copy_from_slice(&id_bytes[32..64]);
+
+    let wrap_sos_state = kestrel_node::open_sos::PersistedOpenState {
+        open_id_gen: 5,
+        mint_cursor_gen: 6,
+        open_epoch: u16::MAX,
+        incident_active: false,
+        incident_is_test: false,
+        incident_id: [0u8; 8],
+        secs_since_activation: 0,
+        assumed_region: None,
+        assumed_source: kestrel_node::open_sos::AssumedRegionSource::None,
+        rotation_lock_remaining_s: 0,
+    };
+    backing.borrow_mut().insert(
+        kestrel_node::open_sos::OPEN_SOS_STORAGE_KEY.to_string(),
+        wrap_sos_state.encode().to_vec(),
+    );
+    let expected_gen5_pub = *OpenIdentity::derive_from_seeds(&ed_seed, &xs_seed, 5)
+        .unwrap()
+        .open_pub();
+    let expected_gen6_pub = *OpenIdentity::derive_from_seeds(&ed_seed, &xs_seed, 6)
+        .unwrap()
+        .open_pub();
+    assert_ne!(expected_gen5_pub, expected_gen6_pub);
+
+    let (mut app5, sh5) = mk_app(false);
+    assert_eq!(
+        app5.open_identity.as_ref().unwrap().open_pub(),
+        &expected_gen5_pub
+    );
+    let _ = take_tx(&sh5);
+    assert!(app5.arm_sos_countdown(false, 1_000));
+    sh5.now.set(11_100);
+    app5.poll();
+    sh5.now.set(12_500);
+    app5.poll();
+    assert_eq!(app5.open_sos.persisted_state().open_id_gen, 6);
+    assert_eq!(app5.open_sos.persisted_state().open_epoch, 1);
+    assert_eq!(
+        app5.open_identity.as_ref().unwrap().open_pub(),
+        &expected_gen6_pub,
+        "E13: SOS activation u16::MAX wrap MUST refresh open_identity to gen 6"
+    );
+    let txs_e13 = take_tx(&sh5);
+    assert!(
+        txs_e13.iter().any(|f| {
+            kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok_and(|p| {
+                p.kind == OPEN_KIND_DISTRESS
+                    && p.open_pub == expected_gen6_pub
+                    && p.header.epoch == 1
+                    && kestrel_core::open::verify_open_signature(&p, f).is_ok()
+            })
+        }),
+        "E13: DISTRESS beacon after u16::MAX wrap MUST be signed under new gen 6 key at epoch 1"
+    );
+
+    // --- E14 killer (bench): lazy u16::MAX wrap during `send_open_text` MUST refresh
+    //     `open_identity` and sign the transmitted TEXT frame under the NEW generation's key! ---
+    let mut g_wrap_next = None;
+    for g in 10u32..50_000 {
+        if let Ok(id) = OpenIdentity::derive_from_seeds(&ed_seed, &xs_seed, g) {
+            if id.pow_bits() >= kestrel_core::open::OPEN_TEXT_POW_MIN_BITS {
+                g_wrap_next = Some((g, *id.open_pub()));
+                break;
+            }
+        }
+    }
+    let (new_gen, expected_new_pub) = g_wrap_next.expect("PoW-valid next gen");
+    let prev_gen = new_gen - 1;
+    let wrap_txt_state = kestrel_node::open_sos::PersistedOpenState {
+        open_id_gen: prev_gen,
+        mint_cursor_gen: new_gen,
+        open_epoch: u16::MAX,
+        incident_active: false,
+        incident_is_test: false,
+        incident_id: [0u8; 8],
+        secs_since_activation: 0,
+        assumed_region: None,
+        assumed_source: kestrel_node::open_sos::AssumedRegionSource::None,
+        rotation_lock_remaining_s: 0,
+    };
+    backing.borrow_mut().insert(
+        kestrel_node::open_sos::OPEN_SOS_STORAGE_KEY.to_string(),
+        wrap_txt_state.encode().to_vec(),
+    );
+    let (mut app6, sh6) = mk_app(false);
+    // Give pre-wrap `open_identity` a distinct PoW-valid key so `id_pre.pow_bits() >= 12` passes
+    // before the lazy wrap; without E14's refresh, `send_open_text` would sign with this stale key!
+    let mut stale_pow_id = None;
+    for g in 0u32..50_000 {
+        if let Ok(id) = OpenIdentity::derive_from_seeds(&[0xD1; 32], &[0xD2; 32], g) {
+            if id.pow_bits() >= kestrel_core::open::OPEN_TEXT_POW_MIN_BITS
+                && *id.open_pub() != expected_new_pub
+            {
+                stale_pow_id = Some(id);
+                break;
+            }
+        }
+    }
+    app6.open_identity = stale_pow_id;
+    let _ = take_tx(&sh6);
+    assert!(app6.send_open_text("WRAP E14", false, 20_000));
+    assert_eq!(app6.open_sos.persisted_state().open_id_gen, new_gen);
+    assert_eq!(app6.open_sos.persisted_state().open_epoch, 1);
+    assert_eq!(
+        app6.open_identity.as_ref().unwrap().open_pub(),
+        &expected_new_pub,
+        "E14: send_open_text u16::MAX wrap MUST refresh open_identity to new_gen"
+    );
+    sh6.now.set(21_500);
+    app6.poll();
+    let txs_e14 = take_tx(&sh6);
+    assert!(
+        txs_e14.iter().any(|f| {
+            kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok_and(|p| {
+                p.kind == kestrel_core::open::OPEN_KIND_TEXT
+                    && p.open_pub == expected_new_pub
+                    && p.header.epoch == 1
+                    && kestrel_core::open::verify_open_signature(&p, f).is_ok()
+            })
+        }),
+        "E14: Open TEXT after u16::MAX wrap MUST be signed under refreshed new_gen key at epoch 1"
     );
 }

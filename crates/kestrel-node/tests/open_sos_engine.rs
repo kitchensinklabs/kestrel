@@ -435,9 +435,9 @@ fn sg9_1_verify_before_record_forged_frame_cannot_poison_dedup_or_ring() {
     );
     assert_eq!(relay.verify_calls(), 2);
 
-    // Seen-ring digest hit with strictly HIGHER valid hop_limit (5 -> 6 <= hop_start=6)
-    // upgrades monotonically WITHOUT spending verify_strict (digest hashes raw[6..], already
-    // authenticated on first sighting!).
+    // Byte-identical higher-hop copy (5 -> 6 <= hop_start=6) while `genuine_1hop` is STILL
+    // waiting in `relay_queue` upgrades its queued outbound hop_limit in place with ZERO
+    // `verify_strict` calls and returns `HopUpgraded` (never re-adding to the local inbox).
     let mut genuine_4hop = genuine.clone();
     genuine_4hop[0] = 4;
     let res_upgrade = relay.on_rx_open_frame(
@@ -450,7 +450,7 @@ fn sg9_1_verify_before_record_forged_frame_cannot_poison_dedup_or_ring() {
     );
     assert!(matches!(
         res_upgrade,
-        OpenRxOutcome::Verified {
+        OpenRxOutcome::HopUpgraded {
             relay_queued: true,
             ..
         }
@@ -458,7 +458,13 @@ fn sg9_1_verify_before_record_forged_frame_cannot_poison_dedup_or_ring() {
     assert_eq!(
         relay.verify_calls(),
         2,
-        "seen-ring digest hop upgrade MUST be verify-free"
+        "byte-exact in-place relay_queue hop upgrade MUST be verify-free"
+    );
+    let popped_upgraded = relay.pop_next_relay().expect("upgraded relay queued");
+    assert_eq!(
+        popped_upgraded.frame_bytes()[0],
+        6,
+        "in-place upgrade must bump outbound hop_limit from 4 to 6 (DISTRESS hop_start=7 -> 7-1)"
     );
 
     // Equal or lower hop copy after upgrade is dropped pre-crypto as RingDuplicate.
@@ -476,9 +482,12 @@ fn sg9_1_verify_before_record_forged_frame_cannot_poison_dedup_or_ring() {
     );
     assert_eq!(relay.verify_calls(), 2);
 
-    // Sequential low-hop replays (0 -> 1 -> 2 -> 3) on the SAME signed frame in seen_ring
-    // MUST upgrade monotonically with ZERO extra verify_strict calls so two low-hop replays
-    // (`hop 0`, then `hop 1`) can NEVER beat a genuine higher-hop copy!
+    // Sequential low-hop replays (0 -> 1 -> 2 -> 6) on the SAME signed frame:
+    // - hop 0 -> first sighting (`Verified`, not relayed, +1 verify)
+    // - hop 1 -> not in `relay_queue`, so MUST go through `verify_strict` (+1 verify) and
+    //   return `HopUpgraded` (Finding A + B)
+    // - hop 2 and hop 6 while hop 1 is STILL in `relay_queue` -> byte-exact in-place queue
+    //   upgrade (+0 verifies) returning `HopUpgraded`!
     let genuine2 = build_simple_frame(
         &victim,
         OPEN_KIND_DISTRESS,
@@ -514,66 +523,77 @@ fn sg9_1_verify_before_record_forged_frame_cannot_poison_dedup_or_ring() {
         }
     ));
     let calls_after_first = relay.verify_calls();
+    // hop 1 arrives in a new verify-budget window (5_000 ms) and is NOT in `relay_queue`:
+    // MUST spend 1 `verify_strict` call and enqueue at outbound hop 0.
     assert!(matches!(
         relay.on_rx_open_frame(
             &g2_h1,
             LORA_MAX_FRAME_LEN,
-            4_050,
+            5_050,
             NodeRole::RouterBackbone,
             &[0x99; 8],
             true
         ),
-        OpenRxOutcome::Verified {
-            relay_queued: true,
-            ..
-        }
-    ));
-    assert!(matches!(
-        relay.on_rx_open_frame(
-            &g2_h2,
-            LORA_MAX_FRAME_LEN,
-            4_100,
-            NodeRole::RouterBackbone,
-            &[0x99; 8],
-            true
-        ),
-        OpenRxOutcome::Verified {
-            relay_queued: true,
-            ..
-        }
-    ));
-    assert!(matches!(
-        relay.on_rx_open_frame(
-            &g2_h6,
-            LORA_MAX_FRAME_LEN,
-            4_150,
-            NodeRole::RouterBackbone,
-            &[0x99; 8],
-            true
-        ),
-        OpenRxOutcome::Verified {
+        OpenRxOutcome::HopUpgraded {
             relay_queued: true,
             ..
         }
     ));
     assert_eq!(
         relay.verify_calls(),
-        calls_after_first,
-        "monotonic seen-ring digest upgrades (0 -> 1 -> 2 -> 6) MUST spend 0 extra verify_strict"
+        calls_after_first + 1,
+        "non-queued higher-hop upgrade MUST run verify_strict (Finding A)"
     );
+    // While g2_h1 is still waiting in `relay_queue`, byte-identical hop 2 and hop 6 upgrade
+    // in place at ZERO extra verify cost and return `HopUpgraded`.
+    assert!(matches!(
+        relay.on_rx_open_frame(
+            &g2_h2,
+            LORA_MAX_FRAME_LEN,
+            5_100,
+            NodeRole::RouterBackbone,
+            &[0x99; 8],
+            true
+        ),
+        OpenRxOutcome::HopUpgraded {
+            relay_queued: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        relay.on_rx_open_frame(
+            &g2_h6,
+            LORA_MAX_FRAME_LEN,
+            5_150,
+            NodeRole::RouterBackbone,
+            &[0x99; 8],
+            true
+        ),
+        OpenRxOutcome::HopUpgraded {
+            relay_queued: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        relay.verify_calls(),
+        calls_after_first + 1,
+        "in-place relay_queue hop upgrades (1 -> 2 -> 6) MUST spend 0 extra verify_strict"
+    );
+    let popped_g2 = relay.pop_next_relay().expect("g2 queued");
+    assert_eq!(popped_g2.frame_bytes()[0], 5);
     // Repeated copy at hop_limit 6 is now caught pre-crypto as RingDuplicate.
     assert_eq!(
         relay.on_rx_open_frame(
             &g2_h6,
             LORA_MAX_FRAME_LEN,
-            4_200,
+            5_200,
             NodeRole::RouterBackbone,
             &[0x99; 8],
             true
         ),
         OpenRxOutcome::Dropped(OpenDropReason::RingDuplicate)
     );
-    assert_eq!(relay.verify_calls(), calls_after_first);
+    assert_eq!(relay.verify_calls(), calls_after_first + 1);
 }
 
 #[test]
@@ -605,6 +625,8 @@ fn c1_separate_distress_and_text_dedup_tables_resist_text_flood_eviction() {
         true,
     );
     assert!(matches!(r, OpenRxOutcome::Verified { .. }));
+    // Pop the queued hop-4 relay so subsequent higher-hop copies exercise the verified dedup path.
+    assert!(relay.pop_next_relay().is_some());
 
     // Flood 70 distinct verified TEXT frames (> OPEN_SEEN_RING_CAP = 64 and > OPEN_DEDUP_CAP = 32)
     // across 70 seconds so `sos` is evicted from `seen_ring` while surviving in `distress_dedup`.
@@ -650,8 +672,8 @@ fn c1_separate_distress_and_text_dedup_tables_resist_text_flood_eviction() {
     );
     assert_eq!(relay.verify_calls(), calls_before);
 
-    // On a seen-ring miss with strictly higher hop_limit (4 -> 5), single KA-37 verify-gated
-    // upgrade runs once (setting `hop_upgraded = true` in `distress_dedup`).
+    // On a seen-ring miss with strictly higher hop_limit (4 -> 5), monotonic `verify_strict`-gated
+    // upgrade runs (+1 verify), returns `HopUpgraded`, and advances `distress_dedup.best_hop = 5`.
     let mut sos_5hop = sos.clone();
     sos_5hop[0] = 5;
     let rx_miss_upgrade = relay.on_rx_open_frame(
@@ -662,13 +684,20 @@ fn c1_separate_distress_and_text_dedup_tables_resist_text_flood_eviction() {
         &[0x10; 8],
         true,
     );
-    assert!(matches!(rx_miss_upgrade, OpenRxOutcome::Verified { .. }));
+    assert!(matches!(
+        rx_miss_upgrade,
+        OpenRxOutcome::HopUpgraded {
+            relay_queued: true,
+            ..
+        }
+    ));
     assert_eq!(relay.verify_calls(), calls_before + 1);
+    let popped_5 = relay.pop_next_relay().expect("hop-5 upgrade queued");
+    assert_eq!(popped_5.frame_bytes()[0], 4);
 
-    // N03 killer: Evict `seen_ring` a second time (> 64 TEXT frames), then replay the same
-    // `(open_pub, epoch, seq)` at a still-higher hop_limit (5 -> 6). Because the single
-    // seen-ring-miss KA-37 upgrade was already consumed (`hop_upgraded == true`), this MUST
-    // drop pre-crypto as `ReplayDuplicate` with zero extra `verify_strict` calls!
+    // Finding A.3 (closing N03 ring-eviction residual): evict `seen_ring` a second time (> 64 TEXT
+    // frames), then deliver the genuine higher-hop copy (5 -> 6). Monotonic verified upgrade MUST
+    // still accept & relay it (+1 verify, `HopUpgraded`), bounded at <= 7 verifies/frame!
     for i in 70u32..140 {
         let sender = derive_id(0x40, i);
         let txt = build_simple_frame(
@@ -702,16 +731,62 @@ fn c1_separate_distress_and_text_dedup_tables_resist_text_flood_eviction() {
         &[0x10; 8],
         true,
     );
-    assert_eq!(
-        rx_second_miss_upgrade,
-        OpenRxOutcome::Dropped(OpenDropReason::ReplayDuplicate),
-        "N03: second seen-ring-miss hop upgrade MUST be blocked by hop_upgraded cap"
+    assert!(
+        matches!(
+            rx_second_miss_upgrade,
+            OpenRxOutcome::HopUpgraded {
+                relay_queued: true,
+                ..
+            }
+        ),
+        "A.3: monotonic verified hop upgrade after second ring eviction must succeed, got {rx_second_miss_upgrade:?}"
     );
     assert_eq!(
         relay.verify_calls(),
-        calls_before_second_miss,
-        "N03: blocked second seen-ring-miss upgrade MUST spend 0 verify_strict calls"
+        calls_before_second_miss + 1,
+        "A.3: second ring-miss upgrade must spend 1 verify_strict call"
     );
+    let popped_6 = relay.pop_next_relay().expect("hop-6 upgrade queued");
+    assert_eq!(popped_6.frame_bytes()[0], 6);
+
+    // After a third seen-ring eviction, equal/lower hop (5 or 6) drops pre-crypto as ReplayDuplicate!
+    for i in 140u32..210 {
+        let sender = derive_id(0x40, i);
+        let txt = build_simple_frame(
+            &sender,
+            OPEN_KIND_TEXT,
+            1,
+            1,
+            3,
+            [0u8; 8],
+            0,
+            None,
+            None,
+            "CHATTER3",
+        );
+        let rx = relay.on_rx_open_frame(
+            &txt,
+            LORA_MAX_FRAME_LEN,
+            200_000 + u64::from(i - 140) * 1_000,
+            NodeRole::RouterBackbone,
+            &[0x10; 8],
+            true,
+        );
+        assert!(matches!(rx, OpenRxOutcome::Verified { .. }));
+    }
+    let calls_before_replay = relay.verify_calls();
+    assert_eq!(
+        relay.on_rx_open_frame(
+            &sos,
+            LORA_MAX_FRAME_LEN,
+            280_000,
+            NodeRole::RouterBackbone,
+            &[0x10; 8],
+            true,
+        ),
+        OpenRxOutcome::Dropped(OpenDropReason::ReplayDuplicate)
+    );
+    assert_eq!(relay.verify_calls(), calls_before_replay);
 }
 
 #[test]
@@ -1112,7 +1187,7 @@ fn relay_priority_saturation_all_seven_tiers_cancel_always_carried_and_pow_ranki
         None,
         "URG",
     );
-    // Unchanged keep-alive from V after >= 270 s thinning floor:
+    // Unchanged keep-alive from V after >= 270 s thinning floor (same pos and unchanged text):
     let t_ka = 91_000 + DISTRESS_KEEPALIVE_THIN_MS + 5_000;
     let f_ka = build_simple_frame(
         &v,
@@ -1124,9 +1199,9 @@ fn relay_priority_saturation_all_seven_tiers_cancel_always_carried_and_pow_ranki
         400,
         Some(pos1),
         None,
-        "KA",
+        "P2",
     );
-    // Challenge echo from V:
+    // Challenge echo from V (unchanged pos and text so echo tier is tested in isolation):
     let f_echo = build_simple_frame(
         &v,
         OPEN_KIND_DISTRESS,
@@ -1137,7 +1212,7 @@ fn relay_priority_saturation_all_seven_tiers_cancel_always_carried_and_pow_ranki
         405,
         Some(pos1),
         Some(0x1234_5678),
-        "ECHO",
+        "P2",
     );
     // Changed fix from V:
     let f_fix = build_simple_frame(
@@ -1401,6 +1476,8 @@ fn relay_priority_saturation_all_seven_tiers_cancel_always_carried_and_pow_ranki
     assert_eq!(popped[0].2[0], 6); // hop_limit decremented 7 -> 6 (0x83 forced hop_start=7 per RFC-0002 §2.4)
 
     // Verify keep-alive newest-first superseding within an origin (Departure C6):
+    // Both keep-alives carry unchanged pos (`pos2`) and unchanged text (`"FIX"`), differing in
+    // `seq` (`20` vs `21`) and `secs_since_activation` (`1_000` vs `1_300`).
     let ka_old = build_simple_frame(
         &v,
         OPEN_KIND_DISTRESS,
@@ -1411,7 +1488,7 @@ fn relay_priority_saturation_all_seven_tiers_cancel_always_carried_and_pow_ranki
         1_000,
         Some(pos2),
         None,
-        "KA_OLD",
+        "FIX",
     );
     let ka_new = build_simple_frame(
         &v,
@@ -1423,7 +1500,7 @@ fn relay_priority_saturation_all_seven_tiers_cancel_always_carried_and_pow_ranki
         1_300,
         Some(pos2),
         None,
-        "KA_NEW",
+        "FIX",
     );
     let t_s1 = t_ka + 600_000;
     let t_s2 = t_s1 + DISTRESS_KEEPALIVE_THIN_MS + 10_000;
@@ -1455,11 +1532,12 @@ fn relay_priority_saturation_all_seven_tiers_cancel_always_carried_and_pow_ranki
             ..
         }
     ));
-    // Newer keep-alive superseded the older one in place (1 slot, newest text).
+    // Newer keep-alive superseded the older one in place (1 slot, newest seq & secs).
     assert_eq!(relay.pending_relay_count(), 1);
     let item = relay.pop_next_relay().unwrap();
     let p = parse_open_pre_verify(item.frame_bytes(), LORA_MAX_FRAME_LEN).unwrap();
-    assert_eq!(p.text, "KA_NEW");
+    assert_eq!(p.header.seq, 21);
+    assert_eq!(p.secs_since_activation, 1_300);
 }
 
 #[test]
@@ -3145,7 +3223,7 @@ fn pr2_m4_thinned_keepalives_never_burn_victim_origin_tokens() {
         ));
     }
 
-    // Send 10 unchanged keep-alives inside < 270 s (all thinned & NOT relayed).
+    // Send 10 unchanged keep-alives inside < 270 s (same pos & text; all thinned & NOT relayed).
     // These MUST burn ZERO DISTRESS origin tokens!
     for seq in 3u32..=12 {
         let f = build_simple_frame(
@@ -3158,7 +3236,7 @@ fn pr2_m4_thinned_keepalives_never_burn_victim_origin_tokens() {
             60 + seq * 2,
             Some(pos1),
             None,
-            "THINNED",
+            "INIT",
         );
         assert!(matches!(
             relay.on_rx_open_frame(
@@ -3215,7 +3293,7 @@ fn pr2_m4_thinned_keepalives_never_burn_victim_origin_tokens() {
         105,
         Some(pos2),
         Some(0xBEEF_CAFE),
-        "ECHO",
+        "FIX",
     );
     assert!(matches!(
         relay.on_rx_open_frame(
@@ -4748,27 +4826,29 @@ fn pr2_m4_thinned_keepalives_never_burn_victim_origin_tokens() {
             ..
         }
     ));
-    // Monotonic seen-ring digest hop upgrade: attacker sends hop 0, then hop 1 (even if hop 1
-    // already popped and transmitted!), BEFORE the genuine hop 3 copy arrives. All steps upgrade
-    // with ZERO extra verify_strict calls, and genuine hop 3 is relayed at hop_limit = 2!
+    // Monotonic verified hop upgrade (Finding A + B): attacker sends hop 0, then hop 1 (even if
+    // hop 1 already popped and transmitted!), BEFORE the genuine hop 3 copy arrives. Non-queued
+    // upgrades run through `verify_strict` (bounded <= 7 verifies/frame), return `HopUpgraded`
+    // (never re-adding to inbox), and genuine hop 3 is relayed at hop_limit = 2!
     let mut hop1_copy = hop_f[..hop_n].to_vec();
     hop1_copy[0] = (hop1_copy[0] & 0xF0) | 1;
     let calls_after_h0 = hop_relay.verify_calls();
     let r1 = hop_relay.on_rx_open_frame(
         &hop1_copy,
         LORA_MAX_FRAME_LEN,
-        1_050,
+        2_050,
         NodeRole::Client,
         &[0x99; 8],
         true,
     );
     assert!(matches!(
         r1,
-        OpenRxOutcome::Verified {
+        OpenRxOutcome::HopUpgraded {
             relay_queued: true,
             ..
         }
     ));
+    assert_eq!(hop_relay.verify_calls(), calls_after_h0 + 1);
     // Pop hop 1 as if it already aired with crippled hop_limit = 0.
     let popped_h1 = hop_relay.pop_next_relay().expect("hop1 queued");
     assert_eq!(popped_h1.frame_bytes()[0], 0);
@@ -4778,7 +4858,7 @@ fn pr2_m4_thinned_keepalives_never_burn_victim_origin_tokens() {
     let r3 = hop_relay.on_rx_open_frame(
         &hop3_copy,
         LORA_MAX_FRAME_LEN,
-        1_100,
+        3_100,
         NodeRole::Client,
         &[0x99; 8],
         true,
@@ -4786,7 +4866,7 @@ fn pr2_m4_thinned_keepalives_never_burn_victim_origin_tokens() {
     assert!(
         matches!(
             r3,
-            OpenRxOutcome::Verified {
+            OpenRxOutcome::HopUpgraded {
                 relay_queued: true,
                 ..
             }
@@ -4799,22 +4879,22 @@ fn pr2_m4_thinned_keepalives_never_burn_victim_origin_tokens() {
     assert_eq!(popped_h3.frame_bytes()[0], 2);
     assert_eq!(
         hop_relay.verify_calls(),
-        calls_after_h0,
-        "seen-ring digest monotonic upgrades (0 -> 1 -> 3) must spend 0 extra verify_strict calls"
+        calls_after_h0 + 2,
+        "non-queued monotonic upgrades (0 -> 1 -> 3) must verify each new enqueue"
     );
     // Repeated hop-3 copy is now caught pre-crypto as RingDuplicate.
     assert_eq!(
         hop_relay.on_rx_open_frame(
             &hop3_copy,
             LORA_MAX_FRAME_LEN,
-            1_200,
+            3_200,
             NodeRole::Client,
             &[0x99; 8],
             true,
         ),
         OpenRxOutcome::Dropped(OpenDropReason::RingDuplicate)
     );
-    assert_eq!(hop_relay.verify_calls(), calls_after_h0);
+    assert_eq!(hop_relay.verify_calls(), calls_after_h0 + 2);
 }
 
 #[test]
@@ -4866,4 +4946,698 @@ fn new_e1_lazy_open_epoch_bumps_once_per_boot_only_at_first_open_tx() {
     e7.activate_incident([0xBB; 8], false, 31_000, &mut storage)
         .unwrap();
     assert_eq!(e7.persisted_state().open_epoch, 3);
+}
+
+struct FlakyStorage {
+    inner: MemSecureStorage,
+    fail_writes: bool,
+}
+
+impl SecureStorage for FlakyStorage {
+    fn read(&self, key: &str, out: &mut [u8]) -> Result<usize, StorageError> {
+        self.inner.read(key, out)
+    }
+
+    fn write(&mut self, key: &str, data: &[u8]) -> Result<(), StorageError> {
+        if self.fail_writes {
+            return Err(StorageError::Io);
+        }
+        self.inner.write(key, data)
+    }
+}
+
+#[test]
+fn pr51_findings_a_b_c_e_security_and_transactional_regressions() {
+    // --- Finding A + B: forged higher-hop frame fails verify_strict; byte-exact queued upgrade
+    // is verify-free ONLY for strictly higher hop and never re-triggers INTERROGATE. ---
+    let mut relay = OpenSosEngine::new();
+    let victim = derive_id(0x71, 0);
+    let valid_sos = build_simple_frame(
+        &victim,
+        OPEN_KIND_DISTRESS,
+        1,
+        1,
+        5,
+        [0x71; 8],
+        0,
+        None,
+        None,
+        "HELP",
+    );
+    let mut h1 = valid_sos.clone();
+    h1[0] = 1;
+    assert!(matches!(
+        relay.on_rx_open_frame(
+            &h1,
+            LORA_MAX_FRAME_LEN,
+            1_000,
+            NodeRole::RouterBackbone,
+            &[0x22; 8],
+            true
+        ),
+        OpenRxOutcome::Verified {
+            relay_queued: true,
+            ..
+        }
+    ));
+    let calls_1 = relay.verify_calls();
+
+    // Forged higher-hop frame sharing (open_pub, epoch, seq) with invalid signature MUST fail
+    // byte-exact queue match AND fail verify_strict (never silently upgraded or accepted!).
+    let mut forged_h2 = valid_sos.clone();
+    forged_h2[0] = 2;
+    let last_idx = forged_h2.len() - 1;
+    forged_h2[last_idx] ^= 0xFF;
+    assert_eq!(
+        relay.on_rx_open_frame(
+            &forged_h2,
+            LORA_MAX_FRAME_LEN,
+            2_000,
+            NodeRole::RouterBackbone,
+            &[0x22; 8],
+            true
+        ),
+        OpenRxOutcome::Dropped(OpenDropReason::InvalidSignature)
+    );
+    assert_eq!(relay.verify_calls(), calls_1 + 1);
+
+    // Lower-hop echo while a higher-hop copy sits in relay_queue (even after seen_ring eviction!)
+    // MUST NOT trigger try_upgrade_queued_relay_hop and MUST drop as ReplayDuplicate at 0 verifies.
+    let mut h3 = valid_sos.clone();
+    h3[0] = 3;
+    assert!(matches!(
+        relay.on_rx_open_frame(
+            &h3,
+            LORA_MAX_FRAME_LEN,
+            2_100,
+            NodeRole::RouterBackbone,
+            &[0x22; 8],
+            true
+        ),
+        OpenRxOutcome::HopUpgraded {
+            relay_queued: true,
+            ..
+        }
+    ));
+    assert_eq!(relay.verify_calls(), calls_1 + 1); // byte-exact in-place upgrade
+    relay.set_non_urgent_pow_floor(0);
+    for i in 0u32..70 {
+        let sender = derive_id(0x88, i);
+        let txt = build_simple_frame(&sender, OPEN_KIND_TEXT, 1, 1, 3, [0; 8], 0, None, None, "X");
+        let _ = relay.on_rx_open_frame(
+            &txt,
+            LORA_MAX_FRAME_LEN,
+            10_000 + u64::from(i) * 1_000,
+            NodeRole::Leaf,
+            &[0x22; 8],
+            true,
+        );
+    }
+    let calls_after_evict = relay.verify_calls();
+    let mut h2 = valid_sos.clone();
+    h2[0] = 2;
+    assert_eq!(
+        relay.on_rx_open_frame(
+            &h2,
+            LORA_MAX_FRAME_LEN,
+            90_000,
+            NodeRole::RouterBackbone,
+            &[0x22; 8],
+            true
+        ),
+        OpenRxOutcome::Dropped(OpenDropReason::ReplayDuplicate),
+        "lower-hop copy after ring eviction must NOT match queued higher-hop slot"
+    );
+    assert_eq!(relay.verify_calls(), calls_after_evict);
+
+    // --- Finding B: higher-hop INTERROGATE upgrade returns HopUpgraded (never re-answers). ---
+    let mut victim_eng = OpenSosEngine::new();
+    let mut v_store = MemSecureStorage::new();
+    let inc = [0x44; 8];
+    victim_eng
+        .activate_incident(inc, false, 1_000, &mut v_store)
+        .unwrap();
+    // Advance past activation burst so next steady beacon is >30 s away (triggers EmitImmediateAnswer).
+    let mut bf1 = [0u8; LORA_MAX_FRAME_LEN];
+    let mut bf2 = [0u8; LORA_MAX_FRAME_LEN];
+    for t in [1_000u64, 31_000, 91_000, 211_000] {
+        let _ = victim_eng.poll_scheduled_distress_tx(
+            &victim,
+            t,
+            7,
+            0xFF,
+            [0, 0],
+            None,
+            None,
+            "",
+            &mut bf1,
+            &mut bf2,
+            &mut v_store,
+        );
+    }
+    let resp = derive_id(0x72, 0);
+    let mut interr_h0 = build_simple_frame(
+        &resp,
+        OPEN_KIND_INTERROGATE,
+        1,
+        1,
+        3,
+        inc,
+        0,
+        None,
+        Some(0xDEAD_BEEF),
+        "",
+    );
+    interr_h0[0] = 0;
+    victim_eng.set_non_urgent_pow_floor(0);
+    let first_interr = victim_eng.on_rx_open_frame(
+        &interr_h0,
+        LORA_MAX_FRAME_LEN,
+        215_000,
+        NodeRole::Leaf,
+        &[0x33; 8],
+        true,
+    );
+    assert!(matches!(
+        first_interr,
+        OpenRxOutcome::Verified {
+            interrogate_action: InterrogateAction::EmitImmediateAnswer { nonce: 0xDEAD_BEEF },
+            ..
+        }
+    ));
+    let mut interr_h3 = interr_h0.clone();
+    interr_h3[0] = 3;
+    let upgrade_interr = victim_eng.on_rx_open_frame(
+        &interr_h3,
+        LORA_MAX_FRAME_LEN,
+        217_000,
+        NodeRole::Leaf,
+        &[0x33; 8],
+        true,
+    );
+    assert!(
+        matches!(
+            upgrade_interr,
+            OpenRxOutcome::HopUpgraded {
+                relay_queued: false,
+                ..
+            }
+        ),
+        "higher-hop INTERROGATE upgrade must return HopUpgraded, got {upgrade_interr:?}"
+    );
+
+    // --- Finding C: transactional ensure_tx_epoch_ready & activate_incident on write failure ---
+    let mut flaky = FlakyStorage {
+        inner: MemSecureStorage::new(),
+        fail_writes: false,
+    };
+    let mut rng = StubRng::new(0x1122_3344);
+    let mut b1 = OpenSosEngine::boot_from_storage(&mut flaky, &mut rng, 1_000).unwrap();
+    b1.activate_incident([0xAA; 8], false, 2_000, &mut flaky)
+        .unwrap();
+    assert!(b1.cancel_incident(3_000, &mut flaky).unwrap());
+
+    // Reboot idle: open_epoch = 1 on flash, lazy bump owed.
+    let mut b2 = OpenSosEngine::boot_from_storage(&mut flaky, &mut rng, 10_000).unwrap();
+    assert_eq!(b2.persisted_state().open_epoch, 1);
+
+    // Inject flash write failure during ensure_tx_epoch_ready -> RAM & flags MUST NOT mutate!
+    flaky.fail_writes = true;
+    assert_eq!(
+        b2.ensure_tx_epoch_ready(&mut flaky),
+        Err(StorageError::Io),
+        "C: ensure_tx_epoch_ready must propagate write error"
+    );
+    assert_eq!(
+        b2.persisted_state().open_epoch,
+        1,
+        "C: failed write must NOT bump open_epoch in RAM"
+    );
+    // Inject flash write failure during activate_incident -> MUST NOT activate or beacon!
+    assert_eq!(
+        b2.activate_incident([0xBB; 8], false, 11_000, &mut flaky),
+        Err(StorageError::Io)
+    );
+    assert!(
+        !b2.is_distress_active(),
+        "C: failed activate_incident must NOT leave incident_active=true"
+    );
+    assert_eq!(
+        b2.persisted_state().open_epoch,
+        1,
+        "C: failed activate_incident must NOT bump open_epoch in RAM"
+    );
+    let mut f1 = [0u8; LORA_MAX_FRAME_LEN];
+    let mut f2 = [0u8; LORA_MAX_FRAME_LEN];
+    assert!(
+        b2.poll_scheduled_distress_tx(
+            &victim,
+            12_000,
+            7,
+            0xFF,
+            [0, 0],
+            None,
+            None,
+            "",
+            &mut f1,
+            &mut f2,
+            &mut flaky
+        )
+        .unwrap()
+        .is_none(),
+        "C: failed activate_incident must NOT emit distress beacons"
+    );
+
+    // Once flash recovers, ensure_tx_epoch_ready retries cleanly and returns Ok(true) with epoch=2!
+    flaky.fail_writes = false;
+    assert_eq!(b2.ensure_tx_epoch_ready(&mut flaky), Ok(true));
+    assert_eq!(b2.persisted_state().open_epoch, 2);
+    assert_eq!(b2.ensure_tx_epoch_ready(&mut flaky), Ok(false));
+
+    // Reboot idle again (open_epoch = 2): fail activate_incident once, then recover and succeed!
+    let mut b3 = OpenSosEngine::boot_from_storage(&mut flaky, &mut rng, 20_000).unwrap();
+    assert_eq!(b3.persisted_state().open_epoch, 2);
+    flaky.fail_writes = true;
+    assert_eq!(
+        b3.activate_incident([0xCC; 8], false, 21_000, &mut flaky),
+        Err(StorageError::Io)
+    );
+    assert!(!b3.is_distress_active());
+    assert_eq!(b3.persisted_state().open_epoch, 2);
+    flaky.fail_writes = false;
+    b3.activate_incident([0xCC; 8], false, 22_000, &mut flaky)
+        .unwrap();
+    assert!(b3.is_distress_active());
+    assert_eq!(b3.persisted_state().open_epoch, 3);
+
+    // --- Finding E + Option 2: restore_failed fails closed on Open TEXT & flash writes, while
+    //     `activate_incident_ephemeral` still lets SOS transmit in RAM under a fresh TRNG
+    //     corrupt-recovery generation WITHOUT ever persisting or overwriting `open_sos.bin`! ---
+    let mut failed = OpenSosEngine::new();
+    failed.mark_restore_failed();
+    assert!(failed.is_restore_failed());
+    assert_eq!(
+        failed.ensure_tx_epoch_ready(&mut flaky),
+        Err(StorageError::Io)
+    );
+    assert_eq!(
+        failed.activate_incident([0xDD; 8], false, 30_000, &mut flaky),
+        Err(StorageError::Io)
+    );
+    assert!(!failed.is_distress_active());
+    let eph_gen = failed
+        .activate_incident_ephemeral([0xDD; 8], false, 30_000, &mut rng)
+        .unwrap();
+    assert_ne!(
+        eph_gen & 0x8000_0000,
+        0,
+        "Option 2: ephemeral SOS generation must live in disjoint high-bit TRNG space"
+    );
+    assert!(failed.is_distress_active());
+    assert!(failed.is_ephemeral_sos());
+    assert_eq!(failed.persisted_state().open_epoch, 1);
+    assert_eq!(
+        failed.ensure_tx_epoch_ready(&mut flaky),
+        Err(StorageError::Io),
+        "Option 2: Open TEXT must STILL fail closed on ephemeral SOS boot"
+    );
+    let eph_id = derive_id(0x71, eph_gen);
+    let mut ef1 = [0u8; LORA_MAX_FRAME_LEN];
+    let mut ef2 = [0u8; LORA_MAX_FRAME_LEN];
+    assert!(
+        failed
+            .poll_scheduled_distress_tx(
+                &eph_id,
+                30_000,
+                7,
+                0xFF,
+                [0, 0],
+                None,
+                None,
+                "EPH SOS",
+                &mut ef1,
+                &mut ef2,
+                &mut flaky
+            )
+            .unwrap()
+            .is_some(),
+        "Option 2: ephemeral SOS must emit signed DISTRESS beacons"
+    );
+    failed
+        .set_assumed_region(RegionId::Eu868SubG3, AssumedRegionSource::Gnss, &mut flaky)
+        .unwrap();
+    assert!(failed.cancel_incident(35_000, &mut flaky).unwrap());
+    assert!(failed.has_pending_cancel());
+    assert!(failed.is_ephemeral_mode());
+    // Stored flash record must STILL hold b3's (gen=0, epoch=3), NEVER overwritten by ephemeral SOS!
+    let verify_b4 = OpenSosEngine::boot_from_storage(&mut flaky, &mut rng, 40_000).unwrap();
+    assert_eq!(verify_b4.persisted_state().open_id_gen, 0);
+    assert_eq!(verify_b4.persisted_state().open_epoch, 4); // active b3 auto-resumed 3 -> 4
+
+    // --- 17-mutant killers: U05, U10, U06, U03, E06, E07, E08 ---
+    // U05 / U10 / U06: two distinct valid DISTRESS frames of IDENTICAL wire length queued at hop 1.
+    // Upgrading bravo at hop 4 MUST raise ONLY bravo in place to `4 - 1 = 3` (kills U05, U10)
+    // while leaving equal-length alpha untouched at `0` (kills U06).
+    let mut u_relay = OpenSosEngine::new();
+    let victim_alpha = derive_id(0x91, 0);
+    let victim_bravo = derive_id(0x92, 0);
+    let alpha_full = build_simple_frame(
+        &victim_alpha,
+        OPEN_KIND_DISTRESS,
+        1,
+        1,
+        7,
+        [0x91; 8],
+        0,
+        None,
+        None,
+        "SAME_LEN",
+    );
+    let bravo_full = build_simple_frame(
+        &victim_bravo,
+        OPEN_KIND_DISTRESS,
+        1,
+        1,
+        7,
+        [0x92; 8],
+        0,
+        None,
+        None,
+        "SAME_LEN",
+    );
+    assert_eq!(
+        alpha_full.len(),
+        bravo_full.len(),
+        "U06 fixture requires equal-length queued frames"
+    );
+    let mut alpha_h1 = alpha_full.clone();
+    alpha_h1[0] = 1;
+    let mut bravo_h1 = bravo_full.clone();
+    bravo_h1[0] = 1;
+    assert!(matches!(
+        u_relay.on_rx_open_frame(
+            &alpha_h1,
+            LORA_MAX_FRAME_LEN,
+            1_000,
+            NodeRole::RouterBackbone,
+            &[0x55; 8],
+            true
+        ),
+        OpenRxOutcome::Verified {
+            relay_queued: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        u_relay.on_rx_open_frame(
+            &bravo_h1,
+            LORA_MAX_FRAME_LEN,
+            2_000,
+            NodeRole::RouterBackbone,
+            &[0x55; 8],
+            true
+        ),
+        OpenRxOutcome::Verified {
+            relay_queued: true,
+            ..
+        }
+    ));
+    let u_calls = u_relay.verify_calls();
+    // Forged frame of identical length at hop 4 MUST NOT match either queued slot (kills U06).
+    let mut forged_same_len = bravo_full.clone();
+    forged_same_len[0] = 4;
+    let forged_last = forged_same_len.len() - 1;
+    forged_same_len[forged_last] ^= 0x3C;
+    assert_eq!(
+        u_relay.on_rx_open_frame(
+            &forged_same_len,
+            LORA_MAX_FRAME_LEN,
+            3_000,
+            NodeRole::RouterBackbone,
+            &[0x55; 8],
+            true
+        ),
+        OpenRxOutcome::Dropped(OpenDropReason::InvalidSignature)
+    );
+    assert_eq!(u_relay.verify_calls(), u_calls + 1);
+
+    // Genuine bravo at hop 4 upgrades bravo in place at 0 verifies to outbound hop 3 (`4 - 1`).
+    let mut bravo_h4 = bravo_full.clone();
+    bravo_h4[0] = 4;
+    assert!(matches!(
+        u_relay.on_rx_open_frame(
+            &bravo_h4,
+            LORA_MAX_FRAME_LEN,
+            3_100,
+            NodeRole::RouterBackbone,
+            &[0x55; 8],
+            true
+        ),
+        OpenRxOutcome::HopUpgraded {
+            relay_queued: true,
+            ..
+        }
+    ));
+    assert_eq!(u_relay.verify_calls(), u_calls + 1);
+
+    let mut alpha_popped_hop = None;
+    let mut bravo_popped_hop = None;
+    while let Some(q) = u_relay.pop_next_relay() {
+        let parsed_q =
+            kestrel_core::open::parse_open_pre_verify(q.frame_bytes(), LORA_MAX_FRAME_LEN).unwrap();
+        if parsed_q.open_pub == *victim_alpha.open_pub() {
+            alpha_popped_hop = Some(q.frame_bytes()[0]);
+        } else if parsed_q.open_pub == *victim_bravo.open_pub() {
+            bravo_popped_hop = Some(q.frame_bytes()[0]);
+        }
+    }
+    assert_eq!(
+        bravo_popped_hop,
+        Some(3),
+        "U05/U10: bravo queued outbound hop must be upgraded in place to 4 - 1 = 3"
+    );
+    assert_eq!(
+        alpha_popped_hop,
+        Some(0),
+        "U06: equal-length distinct alpha queued outbound hop MUST remain untouched at 0"
+    );
+
+    // U03 killer: after bravo was upgraded in place (1 -> 4) and popped, evict `seen_ring` with
+    // 70 TEXT frames, then replay bravo at hop 2 (1 < 2 < 4). Because the in-place upgrade
+    // refreshed `distress_dedup` to best_hop = 4, hop 2 MUST drop pre-crypto as ReplayDuplicate!
+    u_relay.set_non_urgent_pow_floor(0);
+    for i in 0u32..70 {
+        let sender = derive_id(0x95, i);
+        let txt = build_simple_frame(&sender, OPEN_KIND_TEXT, 1, 1, 3, [0; 8], 0, None, None, "T");
+        let _ = u_relay.on_rx_open_frame(
+            &txt,
+            LORA_MAX_FRAME_LEN,
+            10_000 + u64::from(i) * 1_000,
+            NodeRole::Leaf,
+            &[0x55; 8],
+            true,
+        );
+    }
+    let calls_before_u03 = u_relay.verify_calls();
+    let mut bravo_h2 = bravo_full.clone();
+    bravo_h2[0] = 2;
+    assert_eq!(
+        u_relay.on_rx_open_frame(
+            &bravo_h2,
+            LORA_MAX_FRAME_LEN,
+            90_000,
+            NodeRole::RouterBackbone,
+            &[0x55; 8],
+            true
+        ),
+        OpenRxOutcome::Dropped(OpenDropReason::ReplayDuplicate),
+        "U03: in-place queue upgrade must refresh class dedup best_hop so hop 2 drops after ring eviction"
+    );
+    assert_eq!(u_relay.verify_calls(), calls_before_u03);
+
+    // E06 killer: auto-resume boot MUST persist the bumped open_epoch directly to storage BEFORE
+    // returning from `boot_from_storage`.
+    let mut e06_store = MemSecureStorage::new();
+    let mut e06_rng = StubRng::new(0xE060_E060);
+    let mut e06_b1 = OpenSosEngine::boot_from_storage(&mut e06_store, &mut e06_rng, 1_000).unwrap();
+    e06_b1
+        .activate_incident([0xE6; 8], false, 2_000, &mut e06_store)
+        .unwrap();
+    let e06_b2 = OpenSosEngine::boot_from_storage(&mut e06_store, &mut e06_rng, 10_000).unwrap();
+    assert!(e06_b2.was_persisted_on_boot());
+    assert_eq!(e06_b2.persisted_state().open_epoch, 2);
+    let mut raw_e06 = [0u8; 64];
+    let n_e06 = e06_store
+        .read(kestrel_node::open_sos::OPEN_SOS_STORAGE_KEY, &mut raw_e06)
+        .unwrap();
+    let dec_e06 = kestrel_node::open_sos::PersistedOpenState::decode(&raw_e06[..n_e06]).unwrap();
+    assert_eq!(
+        dec_e06.open_epoch, 2,
+        "E06: auto-resume boot must have persisted bumped open_epoch=2 to flash before returning"
+    );
+
+    // E07 / E08 killers: lazy u16::MAX wrap on BOTH `ensure_tx_epoch_ready` AND `activate_incident`
+    // MUST advance `open_id_gen` by +1 and reset `open_epoch` to 1 on flash!
+    let mut wrap_store1 = MemSecureStorage::new();
+    let wrap_st1 = kestrel_node::open_sos::PersistedOpenState {
+        open_id_gen: 7,
+        mint_cursor_gen: 8,
+        open_epoch: u16::MAX,
+        incident_active: false,
+        incident_is_test: false,
+        incident_id: [0u8; 8],
+        secs_since_activation: 0,
+        assumed_region: None,
+        assumed_source: AssumedRegionSource::None,
+        rotation_lock_remaining_s: 0,
+    };
+    wrap_store1
+        .write(
+            kestrel_node::open_sos::OPEN_SOS_STORAGE_KEY,
+            &wrap_st1.encode(),
+        )
+        .unwrap();
+    let mut wrap_eng1 =
+        OpenSosEngine::boot_from_storage(&mut wrap_store1, &mut e06_rng, 1_000).unwrap();
+    assert!(!wrap_eng1.was_persisted_on_boot());
+    assert_eq!(wrap_eng1.persisted_state().open_id_gen, 7);
+    assert_eq!(wrap_eng1.persisted_state().open_epoch, u16::MAX);
+    assert_eq!(wrap_eng1.ensure_tx_epoch_ready(&mut wrap_store1), Ok(true));
+    assert_eq!(
+        wrap_eng1.persisted_state().open_id_gen,
+        8,
+        "E07/E08: lazy u16::MAX wrap in ensure_tx_epoch_ready must increment open_id_gen"
+    );
+    assert_eq!(wrap_eng1.persisted_state().open_epoch, 1);
+    let mut raw_w1 = [0u8; 64];
+    let n_w1 = wrap_store1
+        .read(kestrel_node::open_sos::OPEN_SOS_STORAGE_KEY, &mut raw_w1)
+        .unwrap();
+    let dec_w1 = kestrel_node::open_sos::PersistedOpenState::decode(&raw_w1[..n_w1]).unwrap();
+    assert_eq!((dec_w1.open_id_gen, dec_w1.open_epoch), (8, 1));
+
+    let mut wrap_store2 = MemSecureStorage::new();
+    let wrap_st2 = kestrel_node::open_sos::PersistedOpenState {
+        open_id_gen: 9,
+        mint_cursor_gen: 10,
+        open_epoch: u16::MAX,
+        incident_active: false,
+        incident_is_test: false,
+        incident_id: [0u8; 8],
+        secs_since_activation: 0,
+        assumed_region: None,
+        assumed_source: AssumedRegionSource::None,
+        rotation_lock_remaining_s: 0,
+    };
+    wrap_store2
+        .write(
+            kestrel_node::open_sos::OPEN_SOS_STORAGE_KEY,
+            &wrap_st2.encode(),
+        )
+        .unwrap();
+    let mut wrap_eng2 =
+        OpenSosEngine::boot_from_storage(&mut wrap_store2, &mut e06_rng, 1_000).unwrap();
+    wrap_eng2
+        .activate_incident([0xE8; 8], false, 2_000, &mut wrap_store2)
+        .unwrap();
+    assert_eq!(
+        wrap_eng2.persisted_state().open_id_gen,
+        10,
+        "E07/E08: lazy u16::MAX wrap in activate_incident must increment open_id_gen"
+    );
+    assert_eq!(wrap_eng2.persisted_state().open_epoch, 1);
+
+    // --- Option 2-A relay promotion: changed non-empty DISTRESS text promotes past the 270 s
+    //     keep-alive thinning gate into `DistressChangedFixOrFirstKey`, identical repeated text
+    //     remains thinned, and a second distinct text promotes again (same per-origin bucket). ---
+    let mut txt_relay = OpenSosEngine::new();
+    let txt_victim = derive_id(0xA4, 0);
+    let txt_inc = [0xA4; 8];
+    let same_pos = Some(OpenPosition {
+        lat_e7: 377_749_000,
+        lon_e7: -1_224_194_000,
+        alt_m: 42,
+        acc_m: 8,
+        fix_age_s: 2,
+        src: POS_SRC_GNSS,
+        precision_flags: 0,
+    });
+    let send_to_relay = |eng: &mut OpenSosEngine, seq: u32, now_ms: u64, secs: u32, text: &str| {
+        let f = build_simple_frame(
+            &txt_victim,
+            OPEN_KIND_DISTRESS,
+            1,
+            seq,
+            7,
+            txt_inc,
+            secs,
+            same_pos,
+            None,
+            text,
+        );
+        eng.on_rx_open_frame(
+            &f,
+            LORA_MAX_FRAME_LEN,
+            now_ms,
+            NodeRole::RouterBackbone,
+            &[0x66; 8],
+            true,
+        )
+    };
+    // Frames 1 & 2: initial new-incident pair (both empty text, identical position).
+    assert!(matches!(
+        send_to_relay(&mut txt_relay, 1, 1_000, 0, ""),
+        OpenRxOutcome::Verified {
+            relay_queued: true,
+            relay_tier: Some(OpenRelayTier::DistressNewIncident),
+            ..
+        }
+    ));
+    let _ = txt_relay.pop_next_relay();
+    assert!(matches!(
+        send_to_relay(&mut txt_relay, 2, 31_000, 30, ""),
+        OpenRxOutcome::Verified {
+            relay_queued: true,
+            relay_tier: Some(OpenRelayTier::DistressNewIncident),
+            ..
+        }
+    ));
+    let _ = txt_relay.pop_next_relay();
+    // Frame 3 (within 270 s thin window, unchanged pos, still empty text): thinned.
+    assert!(matches!(
+        send_to_relay(&mut txt_relay, 3, 40_000, 39, ""),
+        OpenRxOutcome::Verified {
+            relay_queued: false,
+            relay_tier: None,
+            ..
+        }
+    ));
+    // Frame 4 (within 270 s thin window, unchanged pos, NEW non-empty text): PROMOTED!
+    assert!(matches!(
+        send_to_relay(&mut txt_relay, 4, 50_000, 49, "LEG BROKEN NEED EVAC"),
+        OpenRxOutcome::Verified {
+            relay_queued: true,
+            relay_tier: Some(OpenRelayTier::DistressChangedFixOrFirstKey),
+            ..
+        }
+    ));
+    let _ = txt_relay.pop_next_relay();
+    // Frame 5 (within 270 s thin window, unchanged pos, IDENTICAL text): thinned!
+    assert!(matches!(
+        send_to_relay(&mut txt_relay, 5, 60_000, 59, "LEG BROKEN NEED EVAC"),
+        OpenRxOutcome::Verified {
+            relay_queued: false,
+            relay_tier: None,
+            ..
+        }
+    ));
+    // Frame 6 (within 270 s thin window, unchanged pos, SECOND distinct text): PROMOTED!
+    assert!(matches!(
+        send_to_relay(&mut txt_relay, 6, 70_000, 69, "MOVED TO NORTH RIDGE"),
+        OpenRxOutcome::Verified {
+            relay_queued: true,
+            relay_tier: Some(OpenRelayTier::DistressChangedFixOrFirstKey),
+            ..
+        }
+    ));
 }
