@@ -7051,10 +7051,10 @@ fn pr51_bench_findings_b_c_d_e_end_to_end() {
 ///    permanently closed, rescue `DM_HS_MSG1` refused, `"SOS LIVE (NO TRNG)"` / `"NO RESCUE DM"`).
 #[test]
 fn pr51_sf17b_boot_commit_failure_resumes_ephemeral() {
-    use kestrel_core::open::OPEN_KIND_DISTRESS;
+    use kestrel_core::open::{OPEN_KIND_DISTRESS, OPEN_KIND_DISTRESS_KEY};
     struct CommitFailOnOpenSosBootSt {
         inner: St,
-        commit_calls: Cell<u8>,
+        commit_calls: Rc<Cell<u8>>,
         trip_trng_on_fail: Option<Rc<Cell<bool>>>,
     }
     impl SecureStorage for CommitFailOnOpenSosBootSt {
@@ -7152,7 +7152,7 @@ fn pr51_sf17b_boot_commit_failure_resumes_ephemeral() {
             Cell::new(false),
             Cell::new(false),
         ),
-        commit_calls: Cell::new(0),
+        commit_calls: Rc::new(Cell::new(0)),
         trip_trng_on_fail: None,
     };
     let mut app2 = BenchApp::init_persistent(
@@ -7186,6 +7186,13 @@ fn pr51_sf17b_boot_commit_failure_resumes_ephemeral() {
     assert!(
         sh2.out.borrow().contains("sos_resumed_ephemeral_unsaved"),
         "SF-17b: commit-fault ephemeral resume must log sos_resumed_ephemeral_unsaved"
+    );
+    #[cfg(not(feature = "debug-plaintext-cli"))]
+    assert!(
+        sh2.out
+            .borrow()
+            .contains("warning=flash_fault_keep_powered"),
+        "SF-17b: prod ephemeral resume console line must retain warning=flash_fault_keep_powered"
     );
     let sf17b_pub = *app2.open_identity.as_ref().unwrap().open_pub();
     assert_ne!(sf17b_pub, old_pub);
@@ -7221,6 +7228,7 @@ fn pr51_sf17b_boot_commit_failure_resumes_ephemeral() {
     let trng_fail_flag = Rc::new(Cell::new(false));
     let trng_fail_ctrl = trng_fail_flag.clone();
     let sh3 = Rc::new(Sh::default());
+    let commit_calls_3 = Rc::new(Cell::new(0));
     let st3 = CommitFailOnOpenSosBootSt {
         inner: St(
             backing_for_corner_a,
@@ -7230,7 +7238,7 @@ fn pr51_sf17b_boot_commit_failure_resumes_ephemeral() {
             Cell::new(false),
             Cell::new(false),
         ),
-        commit_calls: Cell::new(0),
+        commit_calls: commit_calls_3.clone(),
         trip_trng_on_fail: Some(trng_fail_flag.clone()),
     };
     let mut app3 = BenchApp::init_persistent(
@@ -7281,19 +7289,31 @@ fn pr51_sf17b_boot_commit_failure_resumes_ephemeral() {
     sh3.now.set(3_500);
     app3.poll();
     let txs_mw = take_tx(&sh3);
+    assert_eq!(
+        kestrel_node::open_sos::OPEN_TRNG_FAULT_SEQ_BASE,
+        0x8000_0000,
+        "MW01: reserved high-bit seq base must be literally 0x8000_0000"
+    );
     assert!(
         txs_mw.iter().any(|f| {
             kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok_and(|p| {
                 p.kind == OPEN_KIND_DISTRESS
                     && p.open_pub == old_pub
                     && p.header.epoch == 2
-                    && p.header.seq == kestrel_node::open_sos::OPEN_TRNG_FAULT_SEQ_BASE + 1
+                    && p.header.seq == 0x8000_0001
                     && p.incident_id == saved_inc_id
                     && p.open_x25519.is_none()
                     && kestrel_core::open::verify_open_signature(&p, f).is_ok()
             })
         }),
-        "middle-way: beacons must continue deterministically under stored key at disjoint seq=0x8000_0001 with open_x25519 omitted"
+        "middle-way: beacons must continue deterministically under stored key at literal disjoint seq=0x8000_0001 with open_x25519 omitted"
+    );
+    assert!(
+        !txs_mw.iter().any(|f| {
+            kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|p| p.kind == OPEN_KIND_DISTRESS_KEY || p.open_x25519.is_some())
+        }),
+        "MW14: TRNG-fault beacons must NEVER emit DISTRESS_KEY or carry open_x25519"
     );
     assert!(
         !app3.open_sos.dm_window().is_open(4_000),
@@ -7384,6 +7404,37 @@ fn pr51_sf17b_boot_commit_failure_resumes_ephemeral() {
         "middle-way: rescuer DM_HS_MSG1 must NOT install any rescue DM session"
     );
 
+    // MW19: Option 2-A rescue text in TRNG-fault mode MUST route via OPEN_KIND_DISTRESS with
+    // `open_x25519` omitted (zero DISTRESS_KEY frames) and keep `dm_window` closed!
+    assert!(
+        app3.send_open_text("TRAPPED NO TRNG", false, 5_150),
+        "MW19: active-SOS Option 2-A text must transmit in TRNG-fault mode"
+    );
+    sh3.now.set(5_160);
+    app3.poll();
+    let txs_2a = take_tx(&sh3);
+    assert!(
+        txs_2a.iter().any(|f| {
+            kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok_and(|p| {
+                p.kind == OPEN_KIND_DISTRESS
+                    && p.open_pub == old_pub
+                    && p.text == "TRAPPED NO TRNG"
+                    && p.header.seq >= 0x8000_0002
+                    && p.open_x25519.is_none()
+                    && kestrel_core::open::verify_open_signature(&p, f).is_ok()
+            })
+        }),
+        "MW19: Option 2-A distress text in TRNG-fault mode must omit open_x25519"
+    );
+    assert!(
+        !txs_2a.iter().any(|f| {
+            kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|p| p.kind == OPEN_KIND_DISTRESS_KEY || p.open_x25519.is_some())
+        }),
+        "MW19/MW14: Option 2-A distress text in TRNG-fault mode must NEVER emit DISTRESS_KEY or DH key"
+    );
+    assert!(!app3.open_sos.dm_window().is_open(5_160));
+
     // Case 2: defense-in-depth latch — even if `dm_window` is forced open in RAM AND a flaky
     // TRNG later starts returning bytes again in the same boot, the `is_trng_failed()` latch in
     // `handle_open_rescue_dm_handshake` MUST still refuse the handshake with zero Msg2 TX.
@@ -7417,5 +7468,18 @@ fn pr51_sf17b_boot_commit_failure_resumes_ephemeral() {
             .dm_window()
             .is_protected_responder(rescuer_id_bytes, 6_250),
         "middle-way: is_trng_failed() guard MUST refuse before touching dm_window"
+    );
+
+    // MW12 / MW22: local cancel in TRNG-fault mode succeeds in RAM without calling commit_dual_slot!
+    let commits_before_cancel = commit_calls_3.get();
+    assert!(
+        app3.cancel_sos_incident(6_500),
+        "MW12: cancel_sos_incident in TRNG-fault mode must succeed without flash persist"
+    );
+    assert!(!app3.open_sos.is_distress_active());
+    assert_eq!(
+        commit_calls_3.get(),
+        commits_before_cancel,
+        "MW22: cancel_sos_incident in TRNG-fault mode must skip commit_dual_slot()"
     );
 }

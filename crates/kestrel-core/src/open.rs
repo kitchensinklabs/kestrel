@@ -1480,6 +1480,54 @@ mod tests {
             }
             DistressBuildOutcome::Single { .. } => panic!("expected 2-frame opportunistic pair"),
         }
+
+        // MW14: When `include_dh_key == false`, `build_distress_opportunistic` MUST suppress BOTH
+        // inline `open_x25519` (short text) AND Frame 2 `DISTRESS_KEY` pairing (long text)!
+        for (seq, text) in [(12u32, "short"), (13u32, long_text)] {
+            let mut nf1 = [0u8; LORA_MAX_FRAME_LEN];
+            let mut nf2 = [0u8; LORA_MAX_FRAME_LEN];
+            let out_no_dh = id
+                .build_distress_opportunistic(
+                    &OpenFrameParams {
+                        epoch: 1,
+                        seq,
+                        hop_start: 7,
+                        kind: OPEN_KIND_DISTRESS,
+                        incident_id: [0xB2; 8],
+                        secs_since_activation: 12,
+                        batt_pct: 77,
+                        battery_critical: false,
+                        triage: [2, 1],
+                        ext: &[],
+                        position: Some(sample_pos),
+                        gps_utc: Some(1_798_155_012),
+                        challenge_echo: None,
+                        text,
+                        include_dh_key: false,
+                    },
+                    &mut nf1,
+                    &mut nf2,
+                )
+                .unwrap();
+            match out_no_dh {
+                DistressBuildOutcome::Single {
+                    frame1_len,
+                    dh_inline,
+                } => {
+                    assert!(!dh_inline, "include_dh_key=false must set dh_inline=false");
+                    let v = verify_open_frame(&nf1[..frame1_len], LORA_MAX_FRAME_LEN, 12).unwrap();
+                    assert_eq!(v.parsed.kind, OPEN_KIND_DISTRESS);
+                    assert!(
+                        v.parsed.open_x25519.is_none(),
+                        "include_dh_key=false must omit open_x25519"
+                    );
+                    assert_eq!(v.parsed.text, text);
+                }
+                DistressBuildOutcome::Pair { .. } => {
+                    panic!("include_dh_key=false must NEVER emit a DISTRESS_KEY Frame 2 pair")
+                }
+            }
+        }
     }
 
     #[test]
