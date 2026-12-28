@@ -7187,12 +7187,11 @@ fn pr51_sf17b_boot_commit_failure_resumes_ephemeral() {
         sh2.out.borrow().contains("sos_resumed_ephemeral_unsaved"),
         "SF-17b: commit-fault ephemeral resume must log sos_resumed_ephemeral_unsaved"
     );
-    #[cfg(not(feature = "debug-plaintext-cli"))]
     assert!(
         sh2.out
             .borrow()
             .contains("warning=flash_fault_keep_powered"),
-        "SF-17b: prod ephemeral resume console line must retain warning=flash_fault_keep_powered"
+        "SF-17b: ephemeral resume console line must retain warning=flash_fault_keep_powered"
     );
     let sf17b_pub = *app2.open_identity.as_ref().unwrap().open_pub();
     assert_ne!(sf17b_pub, old_pub);
