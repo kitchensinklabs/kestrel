@@ -1188,6 +1188,7 @@ pub struct OpenSosEngine {
     /// - bit 2 (`EPOCH_FLAG_BUMPED_BOOT`): `open_epoch` is bumped & persisted for this boot
     /// - bit 3 (`EPOCH_FLAG_RESTORE_FAILED`): boot restore failed -> fail closed on flash writes
     /// - bit 4 (`EPOCH_FLAG_EPHEMERAL_MODE`): live RAM-only TRNG mode (SOS or Open TEXT) -> never persist to flash
+    /// - bit 5 (`EPOCH_FLAG_TRNG_FAILED`): commit/write + TRNG double-fault beacon-only mode -> disjoint high-bit `open_seq` (`0x8000_0000..`), rescue DM window permanently closed
     epoch_flags: u8,
     // Telemetry / audit counters
     verify_calls: u32,
@@ -1199,6 +1200,11 @@ const EPOCH_FLAG_WROTE_BOOT: u8 = 0x02;
 const EPOCH_FLAG_BUMPED_BOOT: u8 = 0x04;
 const EPOCH_FLAG_RESTORE_FAILED: u8 = 0x08;
 const EPOCH_FLAG_EPHEMERAL_MODE: u8 = 0x10;
+const EPOCH_FLAG_TRNG_FAILED: u8 = 0x20;
+
+/// Disjoint high-bit `open_seq` base reserved exclusively for commit/write + TRNG double-fault
+/// beacon-only recovery (`0x8000_0001..`), unreachable by normal persisted boots starting at `1..`.
+pub const OPEN_TRNG_FAULT_SEQ_BASE: u32 = 0x8000_0000;
 
 impl OpenSosEngine {
     /// Create a fresh in-RAM Open/SOS engine (call [`Self::boot_from_storage`] on real nodes).
@@ -1345,9 +1351,12 @@ impl OpenSosEngine {
                         // SF-17 / Option 2 boot-restore ruling: an already-active SOS incident
                         // surviving brownout/reboot MUST NOT go silent if the epoch bump write
                         // fails. Switch to RAM-only ephemeral mode under a fresh disjoint TRNG
-                        // generation (`0x8000_0000 | rng`, `open_epoch = 1`) and resume beaconing
-                        // immediately without ever writing flash!
-                        engine.fallback_active_incident_to_ephemeral(rng)?;
+                        // generation (`0x8000_0000 | rng`, `open_epoch = 1`) — or, if TRNG also
+                        // failed, enter beacon-only TRNG-fault mode at disjoint `open_seq =
+                        // 0x8000_0000..` with rescue handshakes permanently closed!
+                        if engine.fallback_active_incident_to_ephemeral(rng).is_err() {
+                            engine.enter_trng_fault_beacon_only();
+                        }
                     } else {
                         return Err(e);
                     }
@@ -1359,7 +1368,9 @@ impl OpenSosEngine {
             // Auto-resume active incident on boot immediately at steady cadence!
             engine.activation_burst_idx = DISTRESS_ACTIVATION_OFFSETS_S.len();
             engine.next_beacon_due_ms = Some(now_ms);
-            engine.dm_window.on_distress_tx(now_ms);
+            if !engine.is_trng_failed() {
+                engine.dm_window.on_distress_tx(now_ms);
+            }
         }
         Ok(engine)
     }
@@ -1408,6 +1419,26 @@ impl OpenSosEngine {
     #[must_use]
     pub const fn is_ephemeral_mode(&self) -> bool {
         self.is_ephemeral_sos()
+    }
+
+    /// Returns `true` iff an active-SOS boot resume hit a write/commit + hardware TRNG double
+    /// fault and is running in deterministic beacon-only mode (`open_seq >= 0x8000_0001`, rescue
+    /// handshakes permanently refused, zero flash writes).
+    #[must_use]
+    pub const fn is_trng_failed(&self) -> bool {
+        (self.epoch_flags & EPOCH_FLAG_TRNG_FAILED) != 0
+    }
+
+    /// Enter deterministic beacon-only recovery mode when BOTH persistence (`write`/`commit`) AND
+    /// hardware TRNG fail during boot auto-resume of an active SOS: starts `open_seq` in the
+    /// disjoint high-bit range (`0x8000_0000..`, never reached by normal persisted boots starting
+    /// at `1..`), disables all further flash writes (`EPOCH_FLAG_RESTORE_FAILED`), and closes
+    /// `dm_window` permanently for this boot (Noise `IK` ephemeral keys require working TRNG).
+    pub fn enter_trng_fault_beacon_only(&mut self) {
+        self.open_seq = OPEN_TRNG_FAULT_SEQ_BASE;
+        self.epoch_flags |= EPOCH_FLAG_RESTORE_FAILED | EPOCH_FLAG_TRNG_FAILED;
+        self.epoch_flags &= !EPOCH_FLAG_WROTE_BOOT;
+        self.dm_window.close_on_cancel();
     }
 
     /// Pure calculation of the next persisted state if a lazy per-boot `open_epoch` bump is
@@ -1755,7 +1786,7 @@ impl OpenSosEngine {
         self.cancel_repeats_remaining = DISTRESS_CANCEL_REPEATS;
         self.next_cancel_due_ms = Some(now_ms);
         self.dm_window.close_on_cancel();
-        if !self.is_ephemeral_sos() {
+        if !self.is_ephemeral_sos() && !self.is_trng_failed() {
             self.persist(storage)?;
         }
         Ok(true)
@@ -1882,7 +1913,7 @@ impl OpenSosEngine {
             gps_utc,
             challenge_echo: echo,
             text,
-            include_dh_key: true,
+            include_dh_key: !self.is_trng_failed(),
         };
         let outcome = match id.build_distress_opportunistic(&params, frame1_out, frame2_out) {
             Ok(out) => out,
@@ -1907,13 +1938,15 @@ impl OpenSosEngine {
         if due_by_schedule {
             self.advance_distress_schedule(now_ms);
         }
-        self.dm_window.on_distress_tx(now_ms);
+        if !self.is_trng_failed() {
+            self.dm_window.on_distress_tx(now_ms);
+        }
 
         // Persist latest elapsed seconds so a brownout right after TX resumes accurately
         // (skipped in Option 2 RAM-only ephemeral SOS mode, which never writes flash).
         self.persisted.secs_since_activation = secs;
         self.boot_base_ms = now_ms;
-        if !self.is_ephemeral_sos() {
+        if !self.is_ephemeral_sos() && !self.is_trng_failed() {
             let _ = self.persist(storage);
         }
         Ok(Some(outcome))
@@ -1979,13 +2012,15 @@ impl OpenSosEngine {
             gps_utc: cached_gps_utc,
             challenge_echo: Some(challenge_nonce),
             text,
-            include_dh_key: true,
+            include_dh_key: !self.is_trng_failed(),
         };
         let outcome = id.build_distress_opportunistic(&params, frame1_out, frame2_out)?;
         if matches!(outcome, DistressBuildOutcome::Pair { .. }) {
             self.open_seq = seq.saturating_add(1);
         }
-        self.dm_window.on_distress_tx(now_ms);
+        if !self.is_trng_failed() {
+            self.dm_window.on_distress_tx(now_ms);
+        }
         Ok(outcome)
     }
 

@@ -830,23 +830,30 @@ impl OpenIdentity {
         if params.kind != OPEN_KIND_DISTRESS && params.kind != OPEN_KIND_DISTRESS_TEST {
             return Err(CryptoError::InvalidMetadata);
         }
-        let mut with_dh = *params;
-        with_dh.include_dh_key = true;
-        if let Ok(len) = self.build_frame_inner(&with_dh, LORA_MAX_FRAME_LEN, frame1_out, false) {
-            return Ok(DistressBuildOutcome::Single {
-                frame1_len: len,
-                dh_inline: true,
-            });
+        if params.include_dh_key {
+            let mut with_dh = *params;
+            with_dh.include_dh_key = true;
+            if let Ok(len) = self.build_frame_inner(&with_dh, LORA_MAX_FRAME_LEN, frame1_out, false)
+            {
+                return Ok(DistressBuildOutcome::Single {
+                    frame1_len: len,
+                    dh_inline: true,
+                });
+            }
         }
 
-        // Inline DH did not fit with full text; build Frame 1 without DH (UTF-8 char-boundary
-        // truncation only if text alone exceeds the 255 B LoRa frame budget).
+        // Inline DH disabled or did not fit with full text; build Frame 1 without DH (UTF-8
+        // char-boundary truncation only if text alone exceeds the 255 B LoRa frame budget).
         let mut no_dh = *params;
         no_dh.include_dh_key = false;
         let frame1_len = self.build_frame_inner(&no_dh, LORA_MAX_FRAME_LEN, frame1_out, true)?;
 
-        // At battery floor / last-gasp, or for DISTRESS_TEST drills, stay single-frame.
-        if params.battery_critical || params.kind == OPEN_KIND_DISTRESS_TEST {
+        // When DH is explicitly suppressed, at battery floor / last-gasp, or for DISTRESS_TEST
+        // drills, stay single-frame without a `DISTRESS_KEY` pair.
+        if !params.include_dh_key
+            || params.battery_critical
+            || params.kind == OPEN_KIND_DISTRESS_TEST
+        {
             return Ok(DistressBuildOutcome::Single {
                 frame1_len,
                 dh_inline: false,
