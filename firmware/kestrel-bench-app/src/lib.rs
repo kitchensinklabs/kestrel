@@ -53,10 +53,48 @@ impl core::fmt::Display for FmtDec2 {
 }
 
 /// Exact IEEE-754 integer-decomposition 4-decimal formatter for `lat`/`lon` (`f64`), avoiding
-/// `core::fmt::float` (`dragon`/`grisu`) while matching `format!("{v:.4}")` bit-for-bit
-/// (exact round-half-to-even at `10^-4`, plus `NaN`, `inf`, `-inf`, `-0.0`, and subnormals).
+/// `core::fmt::float` (`dragon`/`grisu`) and `<u128 as Display>` / `__udivmodti4` while matching
+/// `format!("{v:.4}")` bit-for-bit (exact round-half-to-even at `10^-4`, plus `NaN`, `inf`,
+/// `-inf`, `-0.0`, and subnormals).
 #[cfg(any(feature = "debug-plaintext-cli", test))]
 struct FmtDec4(f64);
+
+#[cfg(any(feature = "debug-plaintext-cli", test))]
+fn write_u128_dec_no_div(f: &mut core::fmt::Formatter<'_>, v: u128) -> core::fmt::Result {
+    // Pure base-2 -> base-10 shift-add conversion (0 `u128` division, 0 `<u128 as Display>`).
+    let mut digits = [0u8; 40];
+    let mut len = 1usize;
+    for bit_idx in (0..128).rev() {
+        let mut carry = ((v >> bit_idx) & 1) as u8;
+        for d in digits.iter_mut().take(len) {
+            let val = (*d << 1) + carry;
+            if val >= 10 {
+                *d = val - 10;
+                carry = 1;
+            } else {
+                *d = val;
+                carry = 0;
+            }
+        }
+        if carry != 0 {
+            if let Some(slot) = digits.get_mut(len) {
+                *slot = carry;
+                len += 1;
+            }
+        }
+    }
+    let mut buf = [0u8; 40];
+    for i in 0..len {
+        if let (Some(&d), Some(out)) = (digits.get(len - 1 - i), buf.get_mut(i)) {
+            *out = b'0' + d;
+        }
+    }
+    let s = buf
+        .get(..len)
+        .and_then(|b| core::str::from_utf8(b).ok())
+        .unwrap_or("0");
+    f.write_str(s)
+}
 
 #[cfg(any(feature = "debug-plaintext-cli", test))]
 impl core::fmt::Display for FmtDec4 {
@@ -80,32 +118,97 @@ impl core::fmt::Display for FmtDec4 {
         }
         let exp = exp_raw - 1023;
         // Exact magnitude = m * 2^(exp - 52) with 2^52 <= m < 2^53.
-        let m = (1u128 << 52) | u128::from(frac);
-        if exp > 52 {
-            let sh = (exp - 52) as u32;
-            let whole = if sh < 75 { m << sh } else { u128::MAX };
+        let m = (1u64 << 52) | frac;
+        if exp <= 49 {
+            // `shift >= 3`, so `quot <= (2^53 - 1) * 10_000 / 8 + 1 < 1.13e19 < u64::MAX`.
+            let shift = (52 - exp) as u32;
+            let quot: u64 = if shift >= 128 {
+                0
+            } else {
+                // Exact round-half-to-even of (m * 10_000) / 2^shift (`m * 10_000 < 2^67`).
+                let num = u128::from(m) * 10_000;
+                let q = num >> shift;
+                let mask = (1u128 << shift) - 1;
+                let rem = num & mask;
+                let half = 1u128 << (shift - 1);
+                let rounded = if rem > half || (rem == half && (q & 1) == 1) {
+                    q + 1
+                } else {
+                    q
+                };
+                rounded as u64
+            };
+            return write!(f, "{}.{:04}", quot / 10_000, quot % 10_000);
+        }
+        if exp == 50 {
+            let frac_s = match m & 3 {
+                1 => "2500",
+                2 => "5000",
+                3 => "7500",
+                _ => "0000",
+            };
+            return write!(f, "{}.{frac_s}", m >> 2);
+        }
+        if exp == 51 {
+            let frac_s = if (m & 1) != 0 { "5000" } else { "0000" };
+            return write!(f, "{}.{frac_s}", m >> 1);
+        }
+        if exp <= 63 {
+            let whole = m << ((exp - 52) as u32);
             return write!(f, "{whole}.0000");
         }
-        let shift = (52 - exp) as u32;
-        let quot: u128 = if shift >= 128 {
-            0
-        } else if shift == 0 {
-            m * 10_000
+        let sh = (exp - 52) as u32;
+        let whole = if sh < 75 {
+            u128::from(m) << sh
         } else {
-            // Exact round-half-to-even of (m * 10_000) / 2^shift (`m * 10_000 < 2^67`).
-            let num = m * 10_000;
-            let q = num >> shift;
-            let mask = (1u128 << shift) - 1;
-            let rem = num & mask;
-            let half = 1u128 << (shift - 1);
-            if rem > half || (rem == half && (q & 1) == 1) {
-                q + 1
-            } else {
-                q
-            }
+            u128::MAX
         };
-        write!(f, "{}.{:04}", quot / 10_000, quot % 10_000)
+        write_u128_dec_no_div(f, whole)?;
+        f.write_str(".0000")
     }
+}
+
+/// Minimal decimal-degree `f64` parser (`[+-]?(\d+(\.\d*)?|\.\d+)`) for the `debug-plaintext-cli`
+/// `"loc"` command, avoiding `core::num::dec2flt` (`POWER_OF_FIVE_128` + `<f64 as FromStr>`,
+/// ~15–17 KiB FLASH on nRF52840 `bench-dev`).
+#[cfg(any(feature = "debug-plaintext-cli", test))]
+fn parse_decimal_f64(s: &str) -> Option<f64> {
+    let bytes = s.as_bytes();
+    let (neg, rest) = match bytes.first() {
+        Some(b'-') => (true, bytes.get(1..)?),
+        Some(b'+') => (false, bytes.get(1..)?),
+        Some(_) => (false, bytes),
+        None => return None,
+    };
+    let mut int_part: u64 = 0;
+    let mut frac_part: u64 = 0;
+    let mut frac_scale: u64 = 1;
+    let mut seen_dot = false;
+    let mut seen_digit = false;
+    for &b in rest {
+        if b == b'.' {
+            if seen_dot {
+                return None;
+            }
+            seen_dot = true;
+        } else if b.is_ascii_digit() {
+            seen_digit = true;
+            let d = u64::from(b - b'0');
+            if !seen_dot {
+                int_part = int_part.checked_mul(10)?.checked_add(d)?;
+            } else if frac_scale < 1_000_000_000 {
+                frac_part = frac_part * 10 + d;
+                frac_scale *= 10;
+            }
+        } else {
+            return None;
+        }
+    }
+    if !seen_digit {
+        return None;
+    }
+    let val = (int_part as f64) + (frac_part as f64) / (frac_scale as f64);
+    Some(if neg { -val } else { val })
 }
 
 /// Fixed-point LoRa bandwidth formatter (`500`, `250`, `125`, `62.5`) matching `f32` `Display`
@@ -14814,7 +14917,8 @@ impl<
             "loc" => {
                 let (lat_s, r1) = split_first_word(rest);
                 let (lon_s, utc_s) = split_first_word(r1);
-                let (Ok(lat), Ok(lon)) = (lat_s.parse::<f64>(), lon_s.parse::<f64>()) else {
+                let (Some(lat), Some(lon)) = (parse_decimal_f64(lat_s), parse_decimal_f64(lon_s))
+                else {
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
                         "[KESTREL ERR] usage: loc <lat> <lon> [utc_unix_secs]"
@@ -18380,17 +18484,9 @@ impl<
                 let st = self.open_sos.persisted_state();
                 self.set_headline("SOS LIVE (UNSAVED)");
                 self.set_last_msg("FLASH FAULT: KEEP POWERED");
-                #[cfg(not(feature = "debug-plaintext-cli"))]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL OPEN] sos_resumed_ephemeral_unsaved gen=0x{:08x} epoch={} warning=flash_fault_keep_powered",
-                    st.open_id_gen,
-                    st.open_epoch
-                );
-                #[cfg(feature = "debug-plaintext-cli")]
-                let _ = writeln!(
-                    ConsoleWriter(&mut self.console),
-                    "[KESTREL OPEN] sos_resumed_ephemeral_unsaved gen=0x{:08x} epoch={}",
                     st.open_id_gen,
                     st.open_epoch
                 );
@@ -19313,7 +19409,7 @@ mod pr6_backstops;
 #[cfg(test)]
 mod fixed_fmt_tests {
     extern crate std;
-    use super::{FmtBwKhz, FmtDec2, FmtDec4};
+    use super::{parse_decimal_f64, FmtBwKhz, FmtDec2, FmtDec4};
     use std::fmt::Write as _;
     use std::{format, string::String};
 
@@ -19346,6 +19442,17 @@ mod fixed_fmt_tests {
             -180.0,
             1_000_000.0,
             -1_000_000.0,
+            // Exact branch boundaries for FmtDec4 (`exp = 49, 50, 51, 52, 63, 64, 100`).
+            (1u64 << 49) as f64 + 0.125,
+            (1u64 << 50) as f64 + 0.25,
+            (1u64 << 50) as f64 + 0.5,
+            (1u64 << 50) as f64 + 0.75,
+            (1u64 << 51) as f64 + 0.5,
+            (1u64 << 52) as f64,
+            (1u64 << 63) as f64,
+            -((1u64 << 63) as f64),
+            18_446_744_073_709_551_616.0, // 2^64 (exp = 64 -> write_u128_dec_no_div)
+            1_267_650_600_228_229_401_496_703_205_376.0, // 2^100 (exp = 100)
         ];
         for &c in &special {
             assert_eq!(format!("{}", FmtDec4(c)), format!("{c:.4}"), "c={c:?}");
@@ -19386,6 +19493,64 @@ mod fixed_fmt_tests {
         }
         assert_eq!(format!("{}", FmtDec2(f32::NAN)), "0.00");
         assert_eq!(format!("{}", FmtBwKhz(f32::NAN)), "0");
+
+        // `parse_decimal_f64` parity & negative cases (replaces `core::num::dec2flt` in bench-dev).
+        for s in [
+            "0",
+            "-0",
+            "+0",
+            "0.0",
+            "-0.0",
+            ".5",
+            "-.5",
+            "+.25",
+            "5.",
+            "-5.",
+            "37.7749",
+            "-122.4194",
+            "+37.774912345",
+            "-179.9999999999",
+            "90.0000001",
+            "0.000000001",
+            "180",
+            "-90",
+        ] {
+            let parsed = parse_decimal_f64(s);
+            let std_parsed = s.parse::<f64>();
+            assert!(
+                parsed.is_some() && std_parsed.is_ok(),
+                "valid decimal {s:?} must parse"
+            );
+            if let (Some(got), Ok(expected)) = (parsed, std_parsed) {
+                assert!(
+                    (got - expected).abs() < 1e-9,
+                    "s={s} got={got:?} expected={expected:?}"
+                );
+                assert_eq!(got.is_sign_negative(), expected.is_sign_negative(), "s={s}");
+            }
+        }
+        for bad in [
+            "",
+            "+",
+            "-",
+            ".",
+            "+.",
+            "-.",
+            "1.2.3",
+            "NaN",
+            "inf",
+            "-inf",
+            "1e5",
+            "37.7a",
+            " 37.7",
+            "37.7 ",
+            "99999999999999999999999",
+        ] {
+            assert!(
+                parse_decimal_f64(bad).is_none(),
+                "invalid decimal {bad:?} must return None"
+            );
+        }
     }
 
     /// Full exhaustive audit gate for `FmtDec4` (`cargo test --release -- --ignored`):
