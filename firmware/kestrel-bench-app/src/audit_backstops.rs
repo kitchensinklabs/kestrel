@@ -7045,9 +7045,10 @@ fn pr51_bench_findings_b_c_d_e_end_to_end() {
 /// 1. `commit_dual_slot()` failure during boot auto-resume with an active incident MUST switch
 ///    to RAM-only ephemeral mode (`SOS LIVE (UNSAVED)`), derive a fresh TRNG generation in
 ///    `0x8000_0000`, and emit signed DISTRESS beacons at epoch 1.
-/// 2. `(a)` double-fault pin: if BOTH `commit_dual_slot()` AND hardware TRNG fail during boot
-///    auto-resume, the radio still continues beaconing under the stored key at the written-but-
-///    uncommitted epoch (with `is_restore_failed() == true` and `"SOS FLASH FAULT"`).
+/// 2. Double-fault middle-way pin: if BOTH `commit_dual_slot()` AND hardware TRNG fail during boot
+///    auto-resume, the radio enters deterministic beacon-only mode under the stored key at disjoint
+///    `open_seq = 0x8000_0001..` (`is_trng_failed() == true`, `open_x25519` omitted, `dm_window`
+///    permanently closed, rescue `DM_HS_MSG1` refused, `"SOS LIVE (NO TRNG)"` / `"NO RESCUE DM"`).
 #[test]
 fn pr51_sf17b_boot_commit_failure_resumes_ephemeral() {
     use kestrel_core::open::OPEN_KIND_DISTRESS;
@@ -7208,11 +7209,17 @@ fn pr51_sf17b_boot_commit_failure_resumes_ephemeral() {
     );
     drop(app2);
 
-    // Boot 3 (`(a)` double-fault corner pin): BOTH `commit_dual_slot()` AND hardware TRNG fail
-    // during boot auto-resume -> device stays flagged (`is_restore_failed()`, `SOS FLASH FAULT`)
-    // and continues beaconing signed DISTRESS under the stored key at the written-but-uncommitted
-    // bumped epoch rather than going silent!
+    // Boot 3 (middle way / option (ii) double-fault pin): BOTH `commit_dual_slot()` AND hardware
+    // TRNG fail during boot auto-resume -> device enters deterministic beacon-only mode under the
+    // stored key (`is_restore_failed()`, `is_trng_failed()`, `!is_ephemeral_sos()`):
+    //   - `open_seq` starts in the reserved disjoint high-bit range (`0x8000_0001..`)
+    //   - `open_x25519` is omitted from DISTRESS beacons
+    //   - `dm_window` stays permanently closed across boot, beacons, and reopen attempts
+    //   - genuine rescuer `open_x25519` `DM_HS_MSG1` is refused (both via closed window AND
+    //     directly via `is_trng_failed()` defense-in-depth in `handle_open_rescue_dm_handshake`)
+    //   - screen surfaces `"SOS LIVE (NO TRNG)"` / `"NO RESCUE DM"`
     let trng_fail_flag = Rc::new(Cell::new(false));
+    let trng_fail_ctrl = trng_fail_flag.clone();
     let sh3 = Rc::new(Sh::default());
     let st3 = CommitFailOnOpenSosBootSt {
         inner: St(
@@ -7244,30 +7251,171 @@ fn pr51_sf17b_boot_commit_failure_resumes_ephemeral() {
     assert!(
         app3.open_sos.is_distress_active()
             && app3.open_sos.is_restore_failed()
+            && app3.open_sos.is_trng_failed()
             && !app3.open_sos.is_ephemeral_sos(),
-        "(a): commit+TRNG double fault keeps active incident flagged restore_failed on stored key"
+        "middle-way: commit+TRNG double fault enters beacon-only TRNG-failed mode on stored key"
+    );
+    assert!(
+        !app3.open_sos.dm_window().is_open(1_000),
+        "middle-way: dm_window MUST stay closed on boot when TRNG failed"
     );
     let hl3 = core::str::from_utf8(&app3.headline[..app3.headline_len]).unwrap_or("");
     assert_eq!(
-        hl3, "SOS FLASH FAULT",
-        "(a): commit+TRNG double fault must surface SOS FLASH FAULT on screen"
+        hl3, "SOS LIVE (NO TRNG)",
+        "middle-way: commit+TRNG double fault must surface SOS LIVE (NO TRNG) on screen"
+    );
+    let lm3 = core::str::from_utf8(&app3.last_msg[..app3.last_msg_len]).unwrap_or("");
+    assert_eq!(
+        lm3, "NO RESCUE DM",
+        "middle-way: commit+TRNG double fault must surface NO RESCUE DM on screen"
+    );
+    assert!(
+        sh3.out
+            .borrow()
+            .contains("sos_resumed_trng_fault_beacon_only"),
+        "middle-way: must log sos_resumed_trng_fault_beacon_only"
     );
     let _ = take_tx(&sh3);
     sh3.now.set(2_000);
     app3.poll();
     sh3.now.set(3_500);
     app3.poll();
-    let txs_a = take_tx(&sh3);
+    let txs_mw = take_tx(&sh3);
     assert!(
-        txs_a.iter().any(|f| {
+        txs_mw.iter().any(|f| {
             kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok_and(|p| {
                 p.kind == OPEN_KIND_DISTRESS
                     && p.open_pub == old_pub
                     && p.header.epoch == 2
+                    && p.header.seq == kestrel_node::open_sos::OPEN_TRNG_FAULT_SEQ_BASE + 1
                     && p.incident_id == saved_inc_id
+                    && p.open_x25519.is_none()
                     && kestrel_core::open::verify_open_signature(&p, f).is_ok()
             })
         }),
-        "(a): on commit+TRNG double fault, beacons must continue under stored key at written epoch=2"
+        "middle-way: beacons must continue deterministically under stored key at disjoint seq=0x8000_0001 with open_x25519 omitted"
+    );
+    assert!(
+        !app3.open_sos.dm_window().is_open(4_000),
+        "middle-way: transmitting beacons MUST NOT reopen dm_window while TRNG is failed"
+    );
+    assert!(
+        !app3.drop_sos_responder_and_reopen(4_100) && !app3.open_sos.dm_window().is_open(4_100),
+        "middle-way: drop_sos_responder_and_reopen MUST NOT reopen dm_window while TRNG is failed"
+    );
+
+    // Genuine rescuer `open_x25519` `DM_HS_MSG1` targeting `app3`'s stored open identity MUST be
+    // refused — both with `dm_window` closed AND as defense-in-depth even if `dm_window` were
+    // forced open in RAM (`is_trng_failed()` guard in `handle_open_rescue_dm_handshake`).
+    let (v3_open_src_id, v3_open_ed_pub, v3_open_x_pub) = {
+        let oid = app3
+            .open_identity
+            .as_ref()
+            .expect("TRNG-fault beacon-only mode keeps stored open_identity");
+        (*oid.open_src_id(), *oid.open_pub(), *oid.open_x25519())
+    };
+    let rescuer_id =
+        kestrel_core::crypto::NodeIdentity::from_seeds([0x55; 32], [0x56; 32]).unwrap();
+    let rescuer_id_bytes = *rescuer_id.node_id();
+    let v3_open_tag = [
+        v3_open_src_id[0],
+        v3_open_src_id[1],
+        v3_open_src_id[2],
+        v3_open_src_id[3],
+    ];
+    let build_rescuer_m1 = |seq: u32, eph_seed: [u8; 32]| -> std::vec::Vec<u8> {
+        let mut hs_r = NoiseHandshake::new_open_rescue_initiator(
+            &rescuer_id,
+            v3_open_src_id,
+            saved_inc_id,
+            v3_open_ed_pub,
+            v3_open_x_pub,
+            eph_seed,
+        )
+        .unwrap();
+        let hdr = FrameHeader {
+            hop_limit: 3,
+            transit_flags: 0,
+            next_hop: 0,
+            relay_id: 0,
+            frame_type: FrameType::DmHandshake,
+            hop_start: 3,
+            want_ack: false,
+            ok_to_bridge: false,
+            is_broadcast: false,
+            qos_class: 1,
+            src_id: rescuer_id_bytes,
+            dst_tag: v3_open_tag,
+            epoch: 1,
+            seq,
+        };
+        let mut frame = [0u8; LORA_MAX_FRAME_LEN];
+        hdr.encode(&mut frame).unwrap();
+        let imm = frame[6..HEADER_LEN].to_vec();
+        let mut m1 = [0u8; 220];
+        let m1_len = hs_r
+            .write_open_rescue_msg1_bound(&rescuer_id, &imm, &mut m1)
+            .unwrap();
+        frame[HEADER_LEN] = 1; // HS_STAGE_MSG1
+        frame[HEADER_LEN + 1..HEADER_LEN + 1 + m1_len].copy_from_slice(&m1[..m1_len]);
+        frame[..HEADER_LEN + 1 + m1_len].to_vec()
+    };
+
+    // Case 1: normal closed-window state after beacon TX -> refused.
+    let m1_closed = build_rescuer_m1(20, [0x71; 32]);
+    sh3.now.set(4_200);
+    *sh3.rx.borrow_mut() = m1_closed;
+    sh3.irq.set(0x0002);
+    sh3.dio1.set(true);
+    sh3.now.set(sh3.now.get() + 5);
+    app3.poll();
+    sh3.now.set(5_100);
+    app3.poll();
+    let txs_after_m1_closed = take_tx(&sh3);
+    assert!(
+        !txs_after_m1_closed.iter().any(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::DmHandshake)
+        }),
+        "middle-way: rescuer DM_HS_MSG1 must NOT elicit any DmHandshake Msg2 reply"
+    );
+    assert!(
+        !app3.node.has_open_rescue_dm_session(&rescuer_id_bytes),
+        "middle-way: rescuer DM_HS_MSG1 must NOT install any rescue DM session"
+    );
+
+    // Case 2: defense-in-depth latch — even if `dm_window` is forced open in RAM AND a flaky
+    // TRNG later starts returning bytes again in the same boot, the `is_trng_failed()` latch in
+    // `handle_open_rescue_dm_handshake` MUST still refuse the handshake with zero Msg2 TX.
+    app3.open_sos.dm_window_mut().on_distress_tx(5_200);
+    assert!(app3.open_sos.dm_window().is_open(5_250));
+    trng_fail_ctrl.set(false);
+    let m1_forced = build_rescuer_m1(21, [0x72; 32]);
+    sh3.now.set(5_250);
+    *sh3.rx.borrow_mut() = m1_forced;
+    sh3.irq.set(0x0002);
+    sh3.dio1.set(true);
+    sh3.now.set(sh3.now.get() + 5);
+    app3.poll();
+    sh3.now.set(6_200);
+    app3.poll();
+    let txs_after_m1_forced = take_tx(&sh3);
+    assert!(
+        !txs_after_m1_forced.iter().any(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::DmHandshake)
+        }),
+        "middle-way: is_trng_failed() guard MUST refuse DM_HS_MSG1 even if dm_window were open"
+    );
+    assert!(
+        !app3.node.has_open_rescue_dm_session(&rescuer_id_bytes),
+        "middle-way: is_trng_failed() guard MUST NOT install any rescue DM session"
+    );
+    assert!(
+        !app3
+            .open_sos
+            .dm_window()
+            .is_protected_responder(rescuer_id_bytes, 6_250),
+        "middle-way: is_trng_failed() guard MUST refuse before touching dm_window"
     );
 }

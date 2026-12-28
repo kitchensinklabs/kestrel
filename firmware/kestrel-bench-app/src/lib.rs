@@ -4230,6 +4230,8 @@ impl<
             reason
         } else if self.open_sos.is_distress_active() && self.open_sos.is_ephemeral_sos() {
             "SOS LIVE (UNSAVED)"
+        } else if self.open_sos.is_distress_active() && self.open_sos.is_trng_failed() {
+            "SOS LIVE (NO TRNG)"
         } else if self.open_sos.is_restore_failed() {
             "SOS FLASH FAULT"
         } else if self.ble_only {
@@ -4249,6 +4251,8 @@ impl<
             self.set_last_msg("TX DISABLED - CHECK FAULT");
         } else if self.open_sos.is_distress_active() && self.open_sos.is_ephemeral_sos() {
             self.set_last_msg("FLASH FAULT: KEEP POWERED");
+        } else if self.open_sos.is_distress_active() && self.open_sos.is_trng_failed() {
+            self.set_last_msg("NO RESCUE DM");
         } else if self.open_sos.is_restore_failed() {
             self.set_last_msg("OPEN SOS STORAGE FAULT");
         } else if self.ble_only {
@@ -17194,7 +17198,7 @@ impl<
     /// responder sessions) and reopen the post-SOS DM window. Returns `false` if no SOS
     /// incident is active (`F-04`).
     pub fn drop_sos_responder_and_reopen(&mut self, now: u64) -> bool {
-        if !self.open_sos.is_distress_active() {
+        if !self.open_sos.is_distress_active() || self.open_sos.is_trng_failed() {
             return false;
         }
         let prev_est = self.open_sos.dm_window().established_responder();
@@ -17301,7 +17305,7 @@ impl<
             .cancel_incident(now, &mut self.storage)
             .unwrap_or(false);
         if cancelled {
-            if !self.open_sos.is_ephemeral_sos() {
+            if !self.open_sos.is_ephemeral_sos() && !self.open_sos.is_trng_failed() {
                 let _ = self.storage.commit_dual_slot();
             }
             if let Some(prev_id) = prev_est {
@@ -17351,10 +17355,8 @@ impl<
         self.display_dirty = true;
 
         if self.fault_mode.is_some() {
-            let _ = writeln!(
-                ConsoleWriter(&mut self.console),
-                "[KESTREL OPEN_TX] blocked reason=fault"
-            );
+            self.console
+                .write_str("[KESTREL OPEN_TX] blocked reason=fault\r\n");
             return false;
         }
         let min_pow = OPEN_TEXT_POW_MIN_BITS;
@@ -17373,6 +17375,7 @@ impl<
         // while `region_configured == false` and fails closed on flash faults.
         if self.open_sos.is_distress_active() {
             let use_distress_carrier = self.open_sos.is_ephemeral_mode()
+                || self.open_sos.is_trng_failed()
                 || self.is_tx_blocked_region_unset()
                 || self
                     .open_identity
@@ -17384,10 +17387,8 @@ impl<
         }
 
         if self.is_tx_blocked_region_unset() {
-            let _ = writeln!(
-                ConsoleWriter(&mut self.console),
-                "[KESTREL OPEN_TX] blocked reason=region_unset"
-            );
+            self.console
+                .write_str("[KESTREL OPEN_TX] blocked reason=region_unset\r\n");
             return false;
         }
         let Some(ref id_pre) = self.open_identity else {
@@ -17411,9 +17412,8 @@ impl<
                         if self.open_sos.is_distress_active() {
                             return self.send_sos_distress_text(text, now);
                         }
-                        let _ = writeln!(
-                            ConsoleWriter(&mut self.console),
-                            "[KESTREL OPEN_TX] blocked reason=storage_commit_failed"
+                        self.console.write_str(
+                            "[KESTREL OPEN_TX] blocked reason=storage_commit_failed\r\n",
                         );
                         return false;
                     }
@@ -17423,10 +17423,8 @@ impl<
                     if self.open_sos.is_distress_active() {
                         return self.send_sos_distress_text(text, now);
                     }
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL OPEN_TX] blocked reason=storage_persist_failed"
-                    );
+                    self.console
+                        .write_str("[KESTREL OPEN_TX] blocked reason=storage_persist_failed\r\n");
                     return false;
                 }
             }
@@ -17538,7 +17536,7 @@ impl<
             gps_utc: None,
             challenge_echo: None,
             text: bounded_text,
-            include_dh_key: true,
+            include_dh_key: !self.open_sos.is_trng_failed(),
         };
         let mut f1 = [0u8; LORA_MAX_FRAME_LEN];
         let mut f2 = [0u8; LORA_MAX_FRAME_LEN];
@@ -17754,7 +17752,10 @@ impl<
         now: u64,
         ble_slot: Option<usize>,
     ) -> bool {
-        if self.fault_mode.is_some() || !self.open_sos.is_distress_active() {
+        if self.fault_mode.is_some()
+            || !self.open_sos.is_distress_active()
+            || self.open_sos.is_trng_failed()
+        {
             return false;
         }
         let Some(body) = frame.get(HEADER_LEN..) else {
@@ -18183,7 +18184,7 @@ impl<
                     let _ = self
                         .open_sos
                         .set_assumed_region(region, source, &mut self.storage);
-                    if !self.open_sos.is_ephemeral_sos() {
+                    if !self.open_sos.is_ephemeral_sos() && !self.open_sos.is_trng_failed() {
                         let _ = self.storage.commit_dual_slot();
                     }
                 }
@@ -18355,15 +18356,15 @@ impl<
             && self.open_sos.is_distress_active()
         {
             // SF-17: dual-slot commit failed while auto-resuming an active SOS ->
-            // switch to RAM-only ephemeral TRNG generation so beacons still air!
+            // switch to RAM-only ephemeral TRNG generation so beacons still air; if TRNG also
+            // failed, enter deterministic beacon-only mode at disjoint `open_seq = 0x8000_0000..`
+            // with rescue handshakes permanently refused (`NO RESCUE DM`).
             if self
                 .open_sos
                 .fallback_active_incident_to_ephemeral(&mut self.rng)
                 .is_err()
             {
-                self.open_sos.mark_restore_failed();
-                self.set_headline("SOS FLASH FAULT");
-                return;
+                self.open_sos.enter_trng_fault_beacon_only();
             }
         }
         if self.open_sos.is_distress_active() {
@@ -18381,10 +18382,16 @@ impl<
                 self.set_last_msg("FLASH FAULT: KEEP POWERED");
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL OPEN] sos_resumed_ephemeral_unsaved gen=0x{:08x} epoch={} warning=flash_fault_keep_powered",
+                    "[KESTREL OPEN] sos_resumed_ephemeral_unsaved gen=0x{:08x} epoch={}",
                     st.open_id_gen,
                     st.open_epoch
                 );
+            } else if self.open_sos.is_trng_failed() {
+                let _ = self.refresh_open_identity_from_storage();
+                self.set_headline("SOS LIVE (NO TRNG)");
+                self.set_last_msg("NO RESCUE DM");
+                self.console
+                    .write_str("[KESTREL OPEN] sos_resumed_trng_fault_beacon_only\r\n");
             } else {
                 let _ = self.refresh_open_identity_from_storage();
             }
@@ -18396,10 +18403,8 @@ impl<
     fn on_open_sos_restore_failed(&mut self) {
         self.open_sos.mark_restore_failed();
         self.set_headline("SOS FLASH FAULT");
-        let _ = writeln!(
-            ConsoleWriter(&mut self.console),
-            "[KESTREL OPEN] restore_failed_fail_closed reason=open_sos_storage_error"
-        );
+        self.console
+            .write_str("[KESTREL OPEN] restore_failed_fail_closed\r\n");
     }
 
     #[inline(never)]
