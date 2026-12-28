@@ -18380,6 +18380,14 @@ impl<
                 let st = self.open_sos.persisted_state();
                 self.set_headline("SOS LIVE (UNSAVED)");
                 self.set_last_msg("FLASH FAULT: KEEP POWERED");
+                #[cfg(not(feature = "debug-plaintext-cli"))]
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL OPEN] sos_resumed_ephemeral_unsaved gen=0x{:08x} epoch={} warning=flash_fault_keep_powered",
+                    st.open_id_gen,
+                    st.open_epoch
+                );
+                #[cfg(feature = "debug-plaintext-cli")]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL OPEN] sos_resumed_ephemeral_unsaved gen=0x{:08x} epoch={}",

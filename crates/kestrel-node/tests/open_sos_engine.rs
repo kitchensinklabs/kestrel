@@ -5759,3 +5759,155 @@ fn pr51_findings_a_b_c_e_security_and_transactional_regressions() {
         "E07b: boot auto-resume u16::MAX wrap MUST persist (open_id_gen=15, open_epoch=1) to flash"
     );
 }
+
+#[test]
+fn pr51_middle_way_node_write_trng_double_fault_interrogate_and_cancel() {
+    struct FlakyStore {
+        inner: MemSecureStorage,
+        fail_writes: bool,
+    }
+    impl SecureStorage for FlakyStore {
+        fn read(&self, key: &str, out: &mut [u8]) -> Result<usize, StorageError> {
+            self.inner.read(key, out)
+        }
+        fn write(&mut self, key: &str, value: &[u8]) -> Result<(), StorageError> {
+            if self.fail_writes {
+                return Err(StorageError::Io);
+            }
+            self.inner.write(key, value)
+        }
+    }
+
+    // MW01 literal constant pin: high-bit base MUST be exactly 0x8000_0000.
+    assert_eq!(
+        kestrel_node::open_sos::OPEN_TRNG_FAULT_SEQ_BASE,
+        0x8000_0000
+    );
+
+    // Boot 1: persist an active SOS incident cleanly on flash.
+    let mut store = FlakyStore {
+        inner: MemSecureStorage::new(),
+        fail_writes: false,
+    };
+    let mut good_rng = StubRng::new(0x5151_5151);
+    let mut b1 = OpenSosEngine::boot_from_storage(&mut store, &mut good_rng, 1_000).unwrap();
+    b1.activate_incident([0x99; 8], false, 2_000, &mut store)
+        .unwrap();
+    let gen = b1.persisted_state().open_id_gen;
+    let id = derive_id(0x99, gen);
+
+    // Boot 2 (MW11 / MW06): BOTH flash write AND hardware TRNG fail during boot auto-resume ->
+    // enters deterministic beacon-only TRNG-fault mode with dm_window closed and seq=0x8000_0001..
+    store.fail_writes = true;
+    let mut bad_rng = StubRng::failing();
+    let mut eng = OpenSosEngine::boot_from_storage(&mut store, &mut bad_rng, 50_000).unwrap();
+    assert!(
+        eng.is_distress_active()
+            && eng.is_restore_failed()
+            && eng.is_trng_failed()
+            && !eng.is_ephemeral_sos()
+            && !eng.was_persisted_on_boot(),
+        "MW11: node write+TRNG double fault MUST enter TRNG-failed beacon-only mode"
+    );
+    assert!(
+        !eng.dm_window().is_open(50_000),
+        "MW06: boot_from_storage MUST NOT open dm_window when TRNG failed"
+    );
+
+    // Scheduled distress TX airs deterministically at literal seq=0x8000_0001, Single without DH,
+    // keeping dm_window closed!
+    let mut f1 = [0u8; LORA_MAX_FRAME_LEN];
+    let mut f2 = [0u8; LORA_MAX_FRAME_LEN];
+    let poll_out = eng
+        .poll_scheduled_distress_tx(
+            &id,
+            50_000,
+            7,
+            0xFF,
+            [0, 0],
+            None,
+            None,
+            "Long distress payload that would normally split into DISTRESS_KEY if DH were enabled!",
+            &mut f1,
+            &mut f2,
+            &mut store,
+        )
+        .unwrap()
+        .expect("TRNG-fault beacon must emit immediately on boot");
+    let DistressBuildOutcome::Single {
+        frame1_len,
+        dh_inline,
+    } = poll_out
+    else {
+        panic!("MW14: TRNG-fault scheduled beacon must NEVER emit a DISTRESS_KEY pair");
+    };
+    assert!(!dh_inline);
+    let p1 = parse_open_pre_verify(&f1[..frame1_len], LORA_MAX_FRAME_LEN).unwrap();
+    assert_eq!(p1.kind, OPEN_KIND_DISTRESS);
+    assert_eq!(p1.header.seq, 0x8000_0001);
+    assert!(p1.open_x25519.is_none());
+    assert!(verify_open_signature(&p1, &f1[..frame1_len]).is_ok());
+    assert!(
+        !eng.dm_window().is_open(50_100),
+        "scheduled beacon in TRNG-fault mode must NOT open dm_window"
+    );
+
+    // MW08 / MW10: INTERROGATE answer in TRNG-fault mode MUST suppress open_x25519 (Single, no
+    // DISTRESS_KEY pair) AND MUST keep dm_window closed!
+    let interr_out = eng
+        .build_interrogate_answer(
+            &id,
+            51_000,
+            7,
+            0xFF,
+            [0, 0],
+            None,
+            None,
+            0xCAFE_BABE,
+            "Long interrogate answer payload that would split into DISTRESS_KEY if DH were enabled!",
+            &mut f1,
+            &mut f2,
+        )
+        .unwrap();
+    let DistressBuildOutcome::Single {
+        frame1_len: interr_len,
+        dh_inline: interr_dh,
+    } = interr_out
+    else {
+        panic!(
+            "MW10/MW14: INTERROGATE answer in TRNG-fault mode must NEVER emit DISTRESS_KEY pair"
+        );
+    };
+    assert!(!interr_dh);
+    let p_interr = parse_open_pre_verify(&f1[..interr_len], LORA_MAX_FRAME_LEN).unwrap();
+    assert_eq!(p_interr.kind, OPEN_KIND_DISTRESS);
+    assert_eq!(p_interr.header.seq, 0x8000_0002);
+    assert_eq!(p_interr.challenge_echo, Some(0xCAFE_BABE));
+    assert!(
+        p_interr.open_x25519.is_none(),
+        "MW10: INTERROGATE answer in TRNG-fault mode must omit open_x25519"
+    );
+    assert!(verify_open_signature(&p_interr, &f1[..interr_len]).is_ok());
+    assert!(
+        !eng.dm_window().is_open(51_100),
+        "MW08: INTERROGATE answer in TRNG-fault mode must NOT open dm_window"
+    );
+
+    // MW12: cancel_incident in TRNG-fault mode MUST skip flash persist (return Ok(true) despite
+    // failing storage) and emit a valid signed DISTRESS_CANCEL at literal seq=0x8000_0003!
+    assert_eq!(
+        eng.cancel_incident(52_000, &mut store),
+        Ok(true),
+        "MW12: cancel_incident in TRNG-fault mode must skip flash persist and succeed"
+    );
+    assert!(!eng.is_distress_active());
+    assert!(eng.has_pending_cancel());
+    let cancel_len = eng
+        .poll_cancel_tx(&id, 52_000, 7, 0xFF, "", &mut f1)
+        .unwrap()
+        .expect("cancel frame must emit immediately");
+    let p_cancel = parse_open_pre_verify(&f1[..cancel_len], LORA_MAX_FRAME_LEN).unwrap();
+    assert_eq!(p_cancel.kind, OPEN_KIND_DISTRESS_CANCEL);
+    assert_eq!(p_cancel.header.seq, 0x8000_0003);
+    assert!(verify_open_signature(&p_cancel, &f1[..cancel_len]).is_ok());
+}
