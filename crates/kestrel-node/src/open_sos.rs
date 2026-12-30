@@ -1595,7 +1595,10 @@ impl OpenSosEngine {
     /// at `1..`), disables normal flash writes (`EPOCH_FLAG_RESTORE_FAILED`), and closes
     /// `dm_window` permanently for this boot (Noise `IK` ephemeral keys require working TRNG).
     pub fn enter_trng_fault_beacon_only(&mut self) {
-        self.open_seq = OPEN_TRNG_FAULT_SEQ_BASE;
+        // B1 (D5): Keep `open_seq` monotonic across cancel + re-arm or beacon-only resume within
+        // the same boot so a second beacon-only incident never repeats `(open_pub, epoch, seq)`
+        // and gets dropped by receivers' dedup as `ReplayDuplicate`.
+        self.open_seq = self.open_seq.max(OPEN_TRNG_FAULT_SEQ_BASE);
         self.epoch_flags |= EPOCH_FLAG_RESTORE_FAILED | EPOCH_FLAG_TRNG_FAILED;
         self.epoch_flags &=
             !(EPOCH_FLAG_WROTE_BOOT | EPOCH_FLAG_USING_SAVED_REC | EPOCH_FLAG_EPHEMERAL_MODE);
