@@ -1543,3 +1543,206 @@ fn open_rescue_handshake_vector_12_matches_python_byte_for_byte() {
         );
     }
 }
+
+#[test]
+fn pr53_saved_recovery_key_record_encode_decode_verify_and_fail_closed() {
+    use kestrel_core::open::{
+        SavedRecoveryKeyRecord, OPEN_REC_FLAG_USED_ROTATE_PENDING, OPEN_REC_GEN_BASE, OPEN_REC_LEN,
+        OPEN_TEXT_POW_MIN_BITS,
+    };
+
+    let ed = [0x31u8; 32];
+    let xs = [0x42u8; 32];
+    let mut minted: Option<SavedRecoveryKeyRecord> = None;
+    for chunk in 0u32..16 {
+        if let Some(rec) =
+            SavedRecoveryKeyRecord::mint_slice_from_seeds(&ed, &xs, chunk * 4_096, 4_096).unwrap()
+        {
+            minted = Some(rec);
+            break;
+        }
+    }
+    let mut rec = minted.expect("must mint a 12-bit SavedRecoveryKeyRecord within 65,536 trials");
+    assert_ne!(rec.rec_gen & OPEN_REC_GEN_BASE, 0);
+    assert_eq!(rec.flags, 0);
+
+    let enc = rec.encode();
+    assert_eq!(enc.len(), OPEN_REC_LEN);
+    let (dec, id) = SavedRecoveryKeyRecord::decode_and_verify(&enc).unwrap();
+    assert_eq!(dec.rec_gen, rec.rec_gen);
+    assert_eq!(dec.flags, 0);
+    assert!(id.pow_bits() >= OPEN_TEXT_POW_MIN_BITS);
+
+    // Round-trip `USED_ROTATE_PENDING`.
+    rec.flags = OPEN_REC_FLAG_USED_ROTATE_PENDING;
+    let enc_used = rec.encode();
+    let (dec_used, id_used) = SavedRecoveryKeyRecord::decode_and_verify(&enc_used).unwrap();
+    assert_eq!(dec_used.flags, OPEN_REC_FLAG_USED_ROTATE_PENDING);
+    assert_eq!(id_used.open_pub(), id.open_pub());
+
+    // Fail-closed checks: wrong length, bad magic, bad version, reserved flag bits,
+    // bit-31 clear on rec_gen, seed reuse, and low PoW (< 12 bits).
+    assert_eq!(
+        SavedRecoveryKeyRecord::decode_and_verify(&enc[..OPEN_REC_LEN - 1]).err(),
+        Some(CryptoError::TruncatedFrame)
+    );
+    let mut over = [0u8; OPEN_REC_LEN + 1];
+    over[..OPEN_REC_LEN].copy_from_slice(&enc);
+    assert_eq!(
+        SavedRecoveryKeyRecord::decode_and_verify(&over).err(),
+        Some(CryptoError::TruncatedFrame)
+    );
+
+    let mut bad_magic = enc;
+    bad_magic[3] = b'2';
+    assert_eq!(
+        SavedRecoveryKeyRecord::decode_and_verify(&bad_magic).err(),
+        Some(CryptoError::InvalidMetadata)
+    );
+
+    let mut bad_ver = enc;
+    bad_ver[4] = 2;
+    assert_eq!(
+        SavedRecoveryKeyRecord::decode_and_verify(&bad_ver).err(),
+        Some(CryptoError::InvalidMetadata)
+    );
+
+    let mut bad_flags = enc;
+    bad_flags[5] = 0x02;
+    assert_eq!(
+        SavedRecoveryKeyRecord::decode_and_verify(&bad_flags).err(),
+        Some(CryptoError::InvalidMetadata)
+    );
+
+    // Mint a real >= 12-bit generation in the LOW half (bit 31 == 0) so `decode_and_verify`
+    // MUST reject strictly on the bit-31 recovery-half check (not accidentally via PoW < 12).
+    let mut low_half_pow12_gen = None;
+    for chunk in 0u32..16 {
+        let (found, g) =
+            OpenIdentity::mint_step(&ed, &xs, chunk * 4_096, OPEN_TEXT_POW_MIN_BITS, 4_096)
+                .unwrap();
+        if let Some(cand) = found {
+            assert!(cand.pow_bits() >= OPEN_TEXT_POW_MIN_BITS);
+            assert_eq!(g & OPEN_REC_GEN_BASE, 0);
+            low_half_pow12_gen = Some(g);
+            break;
+        }
+    }
+    let mut bad_gen_half = enc;
+    bad_gen_half[70..74].copy_from_slice(
+        &low_half_pow12_gen
+            .expect("must mint low-half 12-bit gen")
+            .to_le_bytes(),
+    );
+    assert_eq!(
+        SavedRecoveryKeyRecord::decode_and_verify(&bad_gen_half).err(),
+        Some(CryptoError::InvalidMetadata)
+    );
+
+    let mut reused_seeds = enc;
+    reused_seeds[38..70].copy_from_slice(&ed);
+    assert_eq!(
+        SavedRecoveryKeyRecord::decode_and_verify(&reused_seeds).err(),
+        Some(CryptoError::KeyReuseForbidden)
+    );
+
+    // Find a generation in the high half with pow_bits < 12 -> must fail closed.
+    let mut low_gen = OPEN_REC_GEN_BASE;
+    loop {
+        if let Ok(cand) = OpenIdentity::derive_from_seeds(&ed, &xs, low_gen) {
+            if cand.pow_bits() < OPEN_TEXT_POW_MIN_BITS {
+                break;
+            }
+        }
+        low_gen += 1;
+    }
+    let mut low_pow = enc;
+    low_pow[70..74].copy_from_slice(&low_gen.to_le_bytes());
+    assert_eq!(
+        SavedRecoveryKeyRecord::decode_and_verify(&low_pow).err(),
+        Some(CryptoError::InvalidMetadata)
+    );
+}
+
+#[test]
+fn pr53_dm_session_is_open_rescue_handshake_flag_scoped_strictly() {
+    use kestrel_core::crypto::NodeIdentity;
+    use kestrel_core::noise::{NoiseHandshake, PendingDmSession};
+
+    let init = NodeIdentity::from_seeds([0x11; 32], [0x12; 32]).unwrap();
+    let resp = NodeIdentity::from_seeds([0x21; 32], [0x22; 32]).unwrap();
+
+    // Normal Noise_IK handshake -> `is_open_rescue_handshake() == false` on both sides + PendingDmSession.
+    let mut hi = NoiseHandshake::new(
+        &init,
+        *resp.node_id(),
+        *resp.ed_pub(),
+        *resp.x_pub(),
+        true,
+        [0x31; 32],
+        None,
+    )
+    .unwrap();
+    let mut hr = NoiseHandshake::new(
+        &resp,
+        *init.node_id(),
+        *init.ed_pub(),
+        *init.x_pub(),
+        false,
+        [0x32; 32],
+        None,
+    )
+    .unwrap();
+    let mut m1 = [0u8; 160];
+    let n1 = hi.write_msg1(&[], &mut m1).unwrap();
+    let mut pt = [0u8; 64];
+    hr.read_msg1(&m1[..n1], &mut pt).unwrap();
+    let mut m2 = [0u8; 160];
+    let (n2, s_resp) = hr.write_msg2(&[], &mut m2).unwrap();
+    let (_, s_init) = hi.read_msg2(&m2[..n2], &mut pt).unwrap();
+    assert!(!s_init.is_open_rescue_handshake());
+    assert!(!s_resp.is_open_rescue_handshake());
+    assert!(!PendingDmSession::from_dm_session(&s_resp)
+        .to_dm_session()
+        .is_open_rescue_handshake());
+
+    // Open-rescue Noise_IK handshake -> `is_open_rescue_handshake() == true` on both sides + PendingDmSession.
+    let victim_open =
+        OpenIdentity::derive_from_seeds(&[0x51; 32], &[0x52; 32], 0x8000_0007).unwrap();
+    let inc = [0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44];
+    let mut rescue_init = NoiseHandshake::new_open_rescue_initiator(
+        &init,
+        *victim_open.open_src_id(),
+        inc,
+        *victim_open.open_pub(),
+        *victim_open.open_x25519(),
+        [0x41; 32],
+    )
+    .unwrap();
+    let mut rescue_resp =
+        NoiseHandshake::new_open_rescue_responder(&victim_open, inc, *init.node_id(), [0x42; 32])
+            .unwrap();
+    let m1_imm = [0x11u8; 20];
+    let m2_imm = [0x22u8; 20];
+    let mut rm1 = [0u8; 255];
+    let rn1 = rescue_init
+        .write_open_rescue_msg1_bound(&init, &m1_imm, &mut rm1)
+        .unwrap();
+    let (ed_p, x_p) = rescue_resp
+        .read_open_rescue_msg1_bound(&m1_imm, &rm1[..rn1])
+        .unwrap();
+    assert_eq!(ed_p, *init.ed_pub());
+    assert_eq!(x_p, *init.x_pub());
+    let mut rm2 = [0u8; 160];
+    let (rn2, rs_resp) = rescue_resp
+        .write_msg2_bound(&m2_imm, &[], &mut rm2)
+        .unwrap();
+    let (_, rs_init) = rescue_init
+        .try_read_msg2_bound(&m2_imm, &rm2[..rn2], &mut pt)
+        .unwrap();
+    assert!(rs_init.is_open_rescue_handshake());
+    assert!(rs_resp.is_open_rescue_handshake());
+    assert!(PendingDmSession::from_dm_session(&rs_resp)
+        .to_dm_session()
+        .is_open_rescue_handshake());
+}

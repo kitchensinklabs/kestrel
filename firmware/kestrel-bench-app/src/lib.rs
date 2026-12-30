@@ -340,8 +340,9 @@ use kestrel_core::group::{GroupChannel, GroupMode};
 use kestrel_core::noise::NoiseHandshake;
 use kestrel_core::open::{
     parse_open_pre_verify, DistressBuildOutcome, OpenFrameParams, OpenIdentity, OpenPosition,
-    OPEN_KIND_INTERROGATE, OPEN_KIND_TEXT, OPEN_KIND_URGENT, OPEN_TEXT_POW_MIN_BITS, POS_SRC_GNSS,
-    POS_SRC_MANUAL,
+    SavedRecoveryKeyRecord, OPEN_KIND_INTERROGATE, OPEN_KIND_TEXT, OPEN_KIND_URGENT,
+    OPEN_REC_FLAG_USED_ROTATE_PENDING, OPEN_REC_LEN, OPEN_REC_STORAGE_KEY, OPEN_TEXT_POW_MIN_BITS,
+    POS_SRC_GNSS, POS_SRC_MANUAL,
 };
 use kestrel_core::ota::MAX_OTA_MANIFEST_LEN;
 use kestrel_core::piconet::{
@@ -392,6 +393,11 @@ use crate::companion_srv::{
 use crate::storage::{EphemeralStorage, PersistentStorage};
 
 const IDENTITY_STORAGE_KEY: &str = "identity.bin";
+const OPEN_REC_STATE_READY: u8 = 0x01;
+const OPEN_REC_STATE_NEEDS_MINT: u8 = 0x02;
+const OPEN_REC_STATE_AIRED: u8 = 0x04;
+const OPEN_REC_STATE_INIT_DONE: u8 = 0x08;
+const OPEN_REC_MINT_STEPS_PER_TICK: u32 = 2;
 const ROLE_STORAGE_KEY: &str = "role.bin";
 const REGION_STORAGE_KEY: &str = "region.bin";
 const FLAVOUR_STORAGE_KEY: &str = "flavour.bin";
@@ -2923,7 +2929,7 @@ pub struct BenchApp<
     open_distress_relay_used_ms: u64,
     open_interrogate_hour_start_ms: u64,
     open_interrogate_used_ms: u64,
-    open_mint_steps_since_ckpt: u8,
+    open_rec_state: u8,
     last_open_rot_tick_ms: u64,
     cancel_rf_target: Option<CancelRfTarget>,
     pre_sos_lora_restore: Option<(i8, u16)>,
@@ -3329,7 +3335,7 @@ impl<
             open_distress_relay_used_ms: 0,
             open_interrogate_hour_start_ms: boot_ms,
             open_interrogate_used_ms: 0,
-            open_mint_steps_since_ckpt: 0,
+            open_rec_state: 0,
             last_open_rot_tick_ms: boot_ms,
             cancel_rf_target: None,
             pre_sos_lora_restore: None,
@@ -11888,6 +11894,13 @@ impl<
                     let install_res = if is_recovery_hs {
                         self.node
                             .install_recovery_dm_session_at(hdr.src_id, session, now)
+                    } else if session.is_open_rescue_handshake() {
+                        // DE-01 user-initiated open-rescue handshakes live in `pending_hs`
+                        // (`is_recovery_hs == false`) and atomically re-anchor the victim's
+                        // `ReplaySlot` to the immutable-header-bound `(hdr.epoch, hdr.seq)`.
+                        self.node.install_open_rescue_initiator_session_at(
+                            hdr.src_id, session, hdr.epoch, hdr.seq, now,
+                        )
                     } else {
                         self.node.install_dm_session_at(hdr.src_id, session, now)
                     };
@@ -17465,28 +17478,38 @@ impl<
         }
         let min_pow = OPEN_TEXT_POW_MIN_BITS;
         if self.open_identity.is_none() {
-            let _ = self.refresh_open_identity_from_storage();
+            if self.open_sos.is_using_saved_rec_key() {
+                let _ = self.refresh_open_identity_from_saved_rec();
+            } else {
+                let _ = self.refresh_open_identity_from_storage();
+            }
         }
 
-        // Option 2-A (DE-06 / DE-16 narrower form): during an active SOS incident, whenever
-        // ordinary Open TEXT would be blocked or unminted (ephemeral SOS mode, `region_configured
-        // == false`, or live SOS key has `< 12` PoW bits), send victim rescue text immediately
-        // inside `OPEN_KIND_DISTRESS` / `DISTRESS_TEST` on `TxClass::SosEmergency` under the SAME
-        // incident `open_identity` over the live SOS rendezvous RF target — ahead of the ordinary
-        // `is_tx_blocked_region_unset()` gate. A healthy, region-configured device with a minted
-        // `>= 12`-bit key keeps the ordinary `OPEN_KIND_TEXT` path (falling back to 2-A only if
-        // epoch persistence fails). Outside an active incident, ordinary Open TEXT stays blocked
-        // while `region_configured == false` and fails closed on flash faults.
+        // Option 2-A (DE-06 / DE-16 narrower form) + saved recovery key (`open_rec.bin`):
+        // - If `K_rec` (full 12-bit PoW) is active on a region-configured device, both DISTRESS
+        //   and ordinary Open `TEXT`/`URGENT` air directly under `K_rec` with zero flash writes.
+        // - Otherwise during an active SOS incident, whenever ordinary Open TEXT would be blocked
+        //   or unminted (PR #51 ephemeral floor-0 key, TRNG-fault mode, `region_configured == false`,
+        //   or live SOS key `< 12` PoW bits), send victim rescue text immediately inside
+        //   `OPEN_KIND_DISTRESS` / `DISTRESS_TEST` on `TxClass::SosEmergency`.
         if self.open_sos.is_distress_active() {
-            let use_distress_carrier = self.open_sos.is_ephemeral_mode()
-                || self.open_sos.is_trng_failed()
-                || self.is_tx_blocked_region_unset()
-                || self
+            let saved_rec_ready = self.open_sos.is_using_saved_rec_key()
+                && !self.is_tx_blocked_region_unset()
+                && self
                     .open_identity
                     .as_ref()
-                    .is_none_or(|id| id.pow_bits() < min_pow);
-            if use_distress_carrier {
-                return self.send_sos_distress_text(text, now);
+                    .is_some_and(|id| id.pow_bits() >= min_pow);
+            if !saved_rec_ready {
+                let use_distress_carrier = self.open_sos.is_ephemeral_mode()
+                    || self.open_sos.is_trng_failed()
+                    || self.is_tx_blocked_region_unset()
+                    || self
+                        .open_identity
+                        .as_ref()
+                        .is_none_or(|id| id.pow_bits() < min_pow);
+                if use_distress_carrier {
+                    return self.send_sos_distress_text(text, now);
+                }
             }
         }
 
@@ -17495,52 +17518,77 @@ impl<
                 .write_str("[KESTREL OPEN_TX] blocked reason=region_unset\r\n");
             return false;
         }
-        let Some(ref id_pre) = self.open_identity else {
-            return false;
-        };
-        if id_pre.pow_bits() < min_pow {
-            let _ = writeln!(
-                ConsoleWriter(&mut self.console),
-                "[KESTREL OPEN_TX] blocked reason=pow_minting_in_progress pow={} need={}",
-                id_pre.pow_bits(),
-                min_pow
-            );
-            return false;
+        // Fault-path Open TEXT under pre-minted 12-bit `open_rec.bin` (`K_rec`): if restore
+        // failed or epoch write/commit fails, switch once to `K_rec` with fresh TRNG counters
+        // (zero wait, zero fault-time flash writes). Fails closed if `open_rec.bin` is missing/
+        // corrupt or TRNG draw fails.
+        let mut using_saved_rec = self.open_sos.is_using_saved_rec_key();
+        if !using_saved_rec
+            && self.open_sos.is_restore_failed()
+            && self.try_enter_saved_rec_for_open_text()
+        {
+            using_saved_rec = true;
         }
-        let prev_gen = self.open_sos.persisted_state().open_id_gen;
-        let prev_epoch = self.open_sos.persisted_state().open_epoch;
-        if self.storage_ok && self.storage.is_persistent() {
-            match self.open_sos.ensure_tx_epoch_ready(&mut self.storage) {
-                Ok(true) => {
-                    if self.storage.commit_dual_slot().is_err() {
-                        if self.open_sos.is_distress_active() {
-                            return self.send_sos_distress_text(text, now);
+        if !using_saved_rec {
+            let Some(ref id_pre) = self.open_identity else {
+                return false;
+            };
+            if id_pre.pow_bits() < min_pow {
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL OPEN_TX] blocked reason=pow_minting_in_progress pow={} need={}",
+                    id_pre.pow_bits(),
+                    min_pow
+                );
+                return false;
+            }
+            let prev_gen = self.open_sos.persisted_state().open_id_gen;
+            let prev_epoch = self.open_sos.persisted_state().open_epoch;
+            if self.storage_ok && self.storage.is_persistent() {
+                match self.open_sos.ensure_tx_epoch_ready(&mut self.storage) {
+                    Ok(true) => {
+                        if self.storage.commit_dual_slot().is_err() {
+                            if self.try_enter_saved_rec_for_open_text() {
+                                using_saved_rec = true;
+                            } else if self.open_sos.is_distress_active() {
+                                return self.send_sos_distress_text(text, now);
+                            } else {
+                                self.console.write_str(
+                                    "[KESTREL OPEN_TX] blocked reason=storage_commit_failed\r\n",
+                                );
+                                return false;
+                            }
                         }
-                        self.console.write_str(
-                            "[KESTREL OPEN_TX] blocked reason=storage_commit_failed\r\n",
-                        );
-                        return false;
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        if self.try_enter_saved_rec_for_open_text() {
+                            using_saved_rec = true;
+                        } else if self.open_sos.is_distress_active() {
+                            return self.send_sos_distress_text(text, now);
+                        } else {
+                            self.console.write_str(
+                                "[KESTREL OPEN_TX] blocked reason=storage_persist_failed\r\n",
+                            );
+                            return false;
+                        }
                     }
                 }
-                Ok(false) => {}
-                Err(_) => {
-                    if self.open_sos.is_distress_active() {
-                        return self.send_sos_distress_text(text, now);
-                    }
-                    self.console
-                        .write_str("[KESTREL OPEN_TX] blocked reason=storage_persist_failed\r\n");
-                    return false;
+            }
+            if !using_saved_rec {
+                let cur_state = self.open_sos.persisted_state();
+                if cur_state.open_id_gen != prev_gen {
+                    let _ = self.refresh_open_identity_from_storage();
+                } else if cur_state.open_epoch != prev_epoch {
+                    self.node.set_open_identity(
+                        self.open_identity.as_ref().map(|id| *id.open_src_id()),
+                        cur_state.open_epoch,
+                    );
                 }
             }
         }
-        let cur_state = self.open_sos.persisted_state();
-        if cur_state.open_id_gen != prev_gen {
-            let _ = self.refresh_open_identity_from_storage();
-        } else if cur_state.open_epoch != prev_epoch {
-            self.node.set_open_identity(
-                self.open_identity.as_ref().map(|id| *id.open_src_id()),
-                cur_state.open_epoch,
-            );
+        if using_saved_rec {
+            self.open_rec_state |= OPEN_REC_STATE_AIRED;
         }
         let Some(ref id) = self.open_identity else {
             return false;
@@ -17741,6 +17789,205 @@ impl<
         ok
     }
 
+    /// Read and strictly verify `open_rec.bin` (`KOR1`, version 1, high-bit `rec_gen`,
+    /// `pow_bits >= 12`), zeroizing stack buffers immediately. Fails closed (`None`) if the
+    /// storage layer is unavailable, unopened, missing, or corrupt.
+    #[inline(never)]
+    fn load_verified_open_rec(&mut self) -> Option<(SavedRecoveryKeyRecord, OpenIdentity)> {
+        if !self.storage_ok || !self.storage.is_persistent() {
+            return None;
+        }
+        let mut buf = [0u8; OPEN_REC_LEN];
+        let res = match self.storage.read(OPEN_REC_STORAGE_KEY, &mut buf) {
+            Ok(n) => SavedRecoveryKeyRecord::decode_and_verify(buf.get(..n).unwrap_or(&[])).ok(),
+            Err(_) => None,
+        };
+        buf.zeroize();
+        res
+    }
+
+    /// Load `open_identity` directly from verified `open_rec.bin` (`K_rec`) and sync `KestrelNode`.
+    #[inline(never)]
+    fn refresh_open_identity_from_saved_rec(&mut self) -> bool {
+        if let Some((_rec, id)) = self.load_verified_open_rec() {
+            let open_epoch = self.open_sos.persisted_state().open_epoch;
+            self.node
+                .set_open_identity(Some(*id.open_src_id()), open_epoch);
+            self.open_identity = Some(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Enter fault-path Open `TEXT`/`URGENT` mode under pre-minted 12-bit `open_rec.bin` (`K_rec`)
+    /// with fresh TRNG `(open_epoch, open_seq_start)`. Fails closed if `open_rec.bin` is missing/
+    /// corrupt or if hardware TRNG draw fails (never airs `K_rec` without fresh TRNG draws).
+    #[inline(never)]
+    fn try_enter_saved_rec_for_open_text(&mut self) -> bool {
+        let Some((rec, id)) = self.load_verified_open_rec() else {
+            return false;
+        };
+        if self
+            .open_sos
+            .enter_saved_rec_text_mode(rec.rec_gen, &mut self.rng)
+            .is_err()
+        {
+            return false;
+        }
+        let open_epoch = self.open_sos.persisted_state().open_epoch;
+        self.node
+            .set_open_identity(Some(*id.open_src_id()), open_epoch);
+        self.open_identity = Some(id);
+        self.open_rec_state |= OPEN_REC_STATE_AIRED;
+        true
+    }
+
+    /// Persist `USED_ROTATE_PENDING` in `open_rec.bin` and mirror immediately via
+    /// `commit_dual_slot()` so a single-slot bit flip cannot revert an aired `K_rec` to unused.
+    #[inline(never)]
+    fn mark_open_rec_used_rotate_pending(&mut self) -> bool {
+        let Some((mut rec, _id)) = self.load_verified_open_rec() else {
+            return false;
+        };
+        if (rec.flags & OPEN_REC_FLAG_USED_ROTATE_PENDING) == 0 {
+            rec.flags |= OPEN_REC_FLAG_USED_ROTATE_PENDING;
+            let mut encoded = rec.encode();
+            let ok = self.storage.write(OPEN_REC_STORAGE_KEY, &encoded).is_ok()
+                && self.storage.commit_dual_slot().is_ok();
+            encoded.zeroize();
+            ok
+        } else {
+            true
+        }
+    }
+
+    /// Inspect `open_rec.bin` once on a healthy persistent boot to decide whether first-boot
+    /// minting or proactive rotation (`USED_ROTATE_PENDING`, unclosed incident, or corrupt
+    /// `open_sos.bin` recovery) is needed.
+    #[inline(never)]
+    fn init_open_rec_state_on_boot(&mut self) {
+        if !self.storage_ok || !self.storage.is_persistent() {
+            self.open_rec_state = 0;
+            return;
+        }
+        let aired_flag = self.open_rec_state & OPEN_REC_STATE_AIRED;
+        match self.load_verified_open_rec() {
+            Some((rec, _id)) => {
+                let needs_rotate = (rec.flags & OPEN_REC_FLAG_USED_ROTATE_PENDING) != 0
+                    || (self.open_sos.is_distress_active() && !self.open_sos.is_ephemeral_sos())
+                    || self.open_sos.corrupt_epoch_bumps() > 0;
+                if needs_rotate {
+                    if (rec.flags & OPEN_REC_FLAG_USED_ROTATE_PENDING) == 0 {
+                        let _ = self.mark_open_rec_used_rotate_pending();
+                    }
+                    self.open_rec_state =
+                        OPEN_REC_STATE_INIT_DONE | OPEN_REC_STATE_NEEDS_MINT | aired_flag;
+                } else {
+                    self.open_rec_state =
+                        OPEN_REC_STATE_INIT_DONE | OPEN_REC_STATE_READY | aired_flag;
+                }
+            }
+            None => {
+                self.open_rec_state =
+                    OPEN_REC_STATE_INIT_DONE | OPEN_REC_STATE_NEEDS_MINT | aired_flag;
+            }
+        }
+    }
+
+    /// Execute one non-blocking idle background minting slice (`2` steps) for `open_rec.bin`
+    /// (`K_rec`). Honors the exact idle guard (`!is_distress_active`, `!has_active_modal`,
+    /// `storage_ok`, TX queues empty) and holds zero unminted key material in RAM between ticks.
+    #[inline(never)]
+    fn poll_open_rec_mint_step(&mut self) {
+        if self.fault_mode.is_some()
+            || !self.storage_ok
+            || !self.storage.is_persistent()
+            || (self.open_rec_state & OPEN_REC_STATE_NEEDS_MINT) == 0
+            || self.open_sos.is_distress_active()
+            || self.has_active_modal()
+            || !self.tx_queue.iter().all(|s| !s.used)
+            || self.ble_tx_q_len != 0
+            || self.ksla_tx_q_len != 0
+        {
+            return;
+        }
+        let mut ed = [0u8; 32];
+        let mut xs = [0u8; 32];
+        let mut gen_b = [0u8; 4];
+        let rng_ok = self.rng.fill_bytes(&mut ed).is_ok()
+            && self.rng.fill_bytes(&mut xs).is_ok()
+            && self.rng.fill_bytes(&mut gen_b).is_ok();
+        let minted = if rng_ok {
+            SavedRecoveryKeyRecord::mint_slice_from_seeds(
+                &ed,
+                &xs,
+                u32::from_le_bytes(gen_b),
+                OPEN_REC_MINT_STEPS_PER_TICK,
+            )
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        ed.zeroize();
+        xs.zeroize();
+        if let Some(rec) = minted {
+            let mut encoded = rec.encode();
+            let saved = self.storage.write(OPEN_REC_STORAGE_KEY, &encoded).is_ok()
+                && self.storage.commit_dual_slot().is_ok();
+            encoded.zeroize();
+            if saved {
+                self.open_rec_state = OPEN_REC_STATE_INIT_DONE | OPEN_REC_STATE_READY;
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL OPEN] open_rec_minted gen=0x{:08x}",
+                    rec.rec_gen
+                );
+            }
+        }
+    }
+
+    /// Execute one due background persist-retry attempt (`30..480 s`, 5 attempts) for an active
+    /// ephemeral SOS. Clears `"SOS LIVE (UNSAVED)"` ONLY after `write` + `commit_dual_slot()` +
+    /// decoded field-for-field read-back match against RAM; if `K_rec` was aired, immediately
+    /// mirrors `USED_ROTATE_PENDING` across both A/B slots and arms background re-minting.
+    #[inline(never)]
+    fn poll_open_sos_persist_retry(&mut self, now: u64) {
+        if !self.storage_ok || !self.storage.is_persistent() {
+            return;
+        }
+        let Some(ok) = self
+            .open_sos
+            .try_persist_retry_step(now, &mut self.storage, |st| st.commit_dual_slot())
+        else {
+            return;
+        };
+        if ok {
+            self.set_headline("SOS ACTIVE");
+            self.set_last_msg("SOS PERSISTED");
+            self.display_dirty = true;
+            self.console
+                .write_str("[KESTREL OPEN] sos_persist_retry_ok\r\n");
+            if (self.open_rec_state & OPEN_REC_STATE_AIRED) != 0
+                || self.open_sos.is_using_saved_rec_key()
+            {
+                let _ = self.mark_open_rec_used_rotate_pending();
+                self.open_rec_state = (self.open_rec_state & !OPEN_REC_STATE_READY)
+                    | OPEN_REC_STATE_INIT_DONE
+                    | OPEN_REC_STATE_NEEDS_MINT;
+            }
+        } else {
+            let attempts = self.open_sos.persist_retry_attempts();
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL OPEN] sos_persist_retry_failed attempt={} exhausted={}",
+                attempts,
+                attempts >= kestrel_node::open_sos::PERSIST_RETRY_MAX_ATTEMPTS
+            );
+        }
+    }
+
     fn clear_open_sos_state(&mut self) {
         self.open_sos = OpenSosEngine::new();
         self.open_identity = None;
@@ -17749,7 +17996,7 @@ impl<
         self.sos_activated_ms = 0;
         self.open_compose.reset();
         self.open_inbox.clear();
-        self.open_mint_steps_since_ckpt = 0;
+        self.open_rec_state = 0;
         self.cancel_rf_target = None;
         self.pre_sos_lora_restore = None;
         self.pre_sos_role = None;
@@ -18460,22 +18707,42 @@ impl<
             && self.open_sos.is_distress_active()
         {
             // SF-17: dual-slot commit failed while auto-resuming an active SOS ->
-            // switch to RAM-only ephemeral TRNG generation so beacons still air; if TRNG also
-            // failed, enter deterministic beacon-only mode at disjoint `open_seq = 0x8000_0000..`
-            // with rescue handshakes permanently refused (`NO RESCUE DM`).
-            if self
+            // prefer pre-minted 12-bit `open_rec.bin` (`K_rec`) with fresh random counters
+            // (never airing `K_rec` if TRNG draw fails -> beacon-only TRNG-fault mode); if
+            // `open_rec.bin` is missing/corrupt, fall back to PR #51's fresh floor-0 TRNG draw.
+            if let Some((rec, _id)) = self.load_verified_open_rec() {
+                if self
+                    .open_sos
+                    .fallback_active_incident_to_saved_rec(rec.rec_gen, boot_ms, &mut self.rng)
+                    .is_err()
+                {
+                    self.open_sos.enter_trng_fault_beacon_only();
+                }
+            } else if self
                 .open_sos
                 .fallback_active_incident_to_ephemeral(&mut self.rng)
                 .is_err()
             {
                 self.open_sos.enter_trng_fault_beacon_only();
+            } else {
+                self.open_sos.arm_persist_retry(boot_ms);
             }
         }
         if self.open_sos.is_distress_active() {
             self.sos_arm = SosArmState::Active;
             self.sos_activated_ms = boot_ms;
             if self.open_sos.is_ephemeral_sos() {
-                if !self.refresh_or_derive_ephemeral_open_identity() {
+                let id_ok = if self.open_sos.is_using_saved_rec_key() {
+                    if self.refresh_open_identity_from_saved_rec() {
+                        self.open_rec_state |= OPEN_REC_STATE_AIRED;
+                        true
+                    } else {
+                        self.refresh_or_derive_ephemeral_open_identity()
+                    }
+                } else {
+                    self.refresh_or_derive_ephemeral_open_identity()
+                };
+                if !id_ok {
                     self.open_sos.abort_ephemeral_incident();
                     self.sos_arm = SosArmState::Idle;
                     self.set_headline("SOS FLASH FAULT");
@@ -18500,6 +18767,7 @@ impl<
                 let _ = self.refresh_open_identity_from_storage();
             }
         }
+        self.init_open_rec_state_on_boot();
         self.enforce_sos_leaf_role();
     }
 
@@ -18527,22 +18795,52 @@ impl<
                 .open_sos
                 .activate_incident(inc_id, is_test, now, &mut self.storage)
                 .is_ok()
+                && self.storage.commit_dual_slot().is_ok()
             {
-                let _ = self.storage.commit_dual_slot();
                 true
+            } else if let Some((rec, id)) = self.load_verified_open_rec() {
+                // Main fault path: use pre-minted 12-bit `open_rec.bin` (`K_rec`) with fresh
+                // TRNG `(open_epoch, open_seq_start)`. Fail closed if TRNG draw fails (never air
+                // `K_rec` without fresh draws).
+                if self
+                    .open_sos
+                    .activate_incident_with_saved_rec(
+                        inc_id,
+                        is_test,
+                        rec.rec_gen,
+                        now,
+                        &mut self.rng,
+                    )
+                    .is_ok()
+                {
+                    let ep = self.open_sos.persisted_state().open_epoch;
+                    self.node.set_open_identity(Some(*id.open_src_id()), ep);
+                    self.open_identity = Some(id);
+                    self.open_rec_state |= OPEN_REC_STATE_AIRED;
+                    activated_ephemeral = true;
+                    true
+                } else {
+                    self.open_sos.abort_ephemeral_incident();
+                    false
+                }
             } else if self
                 .open_sos
                 .activate_incident_ephemeral(inc_id, is_test, now, &mut self.rng)
                 .is_ok()
             {
+                // Zero-dependency PR #51 backstop whenever `open_rec.bin` is missing, corrupt,
+                // store-unopened, or still minting (`0 ms` wait).
                 activated_ephemeral = true;
                 true
             } else {
+                self.open_sos.abort_ephemeral_incident();
                 false
             };
             if activated {
                 let cur_state = self.open_sos.persisted_state();
-                let id_ok = if activated_ephemeral {
+                let id_ok = if self.open_sos.is_using_saved_rec_key() {
+                    self.open_identity.is_some()
+                } else if activated_ephemeral {
                     self.refresh_or_derive_ephemeral_open_identity()
                 } else if cur_state.open_id_gen != prev_gen || self.open_identity.is_none() {
                     self.refresh_open_identity_from_storage()
@@ -18680,11 +18978,19 @@ impl<
             }
         }
 
-        // 4. Emit scheduled `DISTRESS` (or `DISTRESS_TEST`) beacons when active.
+        // 4. Background persist-retry for active ephemeral SOS + idle minting for `open_rec.bin`.
+        self.poll_open_sos_persist_retry(now);
+        self.poll_open_rec_mint_step();
+
+        // 5. Emit scheduled `DISTRESS` (or `DISTRESS_TEST`) beacons when active.
         if self.open_sos.is_distress_active() {
             let resolution = self.current_distress_rf_resolution(now);
             if self.open_identity.is_none() {
-                self.refresh_open_identity_from_storage();
+                if self.open_sos.is_using_saved_rec_key() {
+                    let _ = self.refresh_open_identity_from_saved_rec();
+                } else {
+                    self.refresh_open_identity_from_storage();
+                }
             }
             let pos = self.current_open_position(now);
             let mut f1 = [0u8; LORA_MAX_FRAME_LEN];

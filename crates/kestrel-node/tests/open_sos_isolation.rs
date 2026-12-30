@@ -428,3 +428,499 @@ fn m07_m08_a01_a10_open_rescue_isolation_sos_protected_eviction_and_skd_gate() {
         "A01: once sos_protected is cleared, idle unpinned slot becomes evictable"
     );
 }
+
+#[test]
+fn pr53_open_id_gen_wrap_mask_preserves_both_halves() {
+    use kestrel_hal::{CryptoRng, RngError, SecureStorage, StorageError};
+    use kestrel_node::open_sos::{
+        advance_open_id_gen_same_half, OpenSosEngine, PersistedOpenState, OPEN_CORRUPT_GEN_BASE,
+        OPEN_SOS_STORAGE_KEY,
+    };
+
+    #[derive(Default)]
+    struct MemStore {
+        entries: std::collections::BTreeMap<String, Vec<u8>>,
+    }
+    impl SecureStorage for MemStore {
+        fn read(&self, key: &str, out: &mut [u8]) -> Result<usize, StorageError> {
+            let v = self.entries.get(key).ok_or(StorageError::NotFound)?;
+            if out.len() < v.len() {
+                return Err(StorageError::Io);
+            }
+            out[..v.len()].copy_from_slice(v);
+            Ok(v.len())
+        }
+        fn write(&mut self, key: &str, data: &[u8]) -> Result<(), StorageError> {
+            self.entries.insert(key.to_string(), data.to_vec());
+            Ok(())
+        }
+    }
+    struct ZeroRng;
+    impl CryptoRng for ZeroRng {
+        fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
+            dest.fill(0x5A);
+            Ok(())
+        }
+    }
+
+    assert_eq!(advance_open_id_gen_same_half(0x7FFF_FFFF), 0);
+    assert_eq!(
+        advance_open_id_gen_same_half(0xFFFF_FFFF),
+        OPEN_CORRUPT_GEN_BASE
+    );
+    assert_eq!(advance_open_id_gen_same_half(0), 1);
+    assert_eq!(
+        advance_open_id_gen_same_half(OPEN_CORRUPT_GEN_BASE),
+        OPEN_CORRUPT_GEN_BASE + 1
+    );
+
+    for &(start_gen, expected_gen, active) in &[
+        (0x7FFF_FFFFu32, 0u32, true),
+        (0xFFFF_FFFFu32, OPEN_CORRUPT_GEN_BASE, true),
+        (0x7FFF_FFFFu32, 0u32, false),
+        (0xFFFF_FFFFu32, OPEN_CORRUPT_GEN_BASE, false),
+    ] {
+        let mut store = MemStore::default();
+        let st = PersistedOpenState {
+            open_id_gen: start_gen,
+            mint_cursor_gen: start_gen,
+            open_epoch: u16::MAX,
+            incident_active: active,
+            incident_is_test: false,
+            incident_id: if active { [0x11; 8] } else { [0; 8] },
+            secs_since_activation: 0,
+            assumed_region: None,
+            assumed_source: kestrel_node::open_sos::AssumedRegionSource::None,
+            rotation_lock_remaining_s: 0,
+        };
+        store.write(OPEN_SOS_STORAGE_KEY, &st.encode()).unwrap();
+        let mut rng = ZeroRng;
+        let mut eng = OpenSosEngine::boot_from_storage(&mut store, &mut rng, 1_000).unwrap();
+        if !active {
+            assert!(eng.ensure_tx_epoch_ready(&mut store).unwrap());
+        }
+        let after = eng.persisted_state();
+        assert_eq!(after.open_epoch, 1);
+        assert_eq!(after.open_id_gen, expected_gen);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+fn pr53_rescuer_two_fault_boots_epoch2_lt_epoch1_reanchor_and_reboot() {
+    use kestrel_core::noise::NoiseHandshake;
+    use kestrel_core::open::OpenIdentity;
+    use kestrel_core::wire::{FrameHeader, FrameType, HEADER_LEN, LORA_MAX_FRAME_LEN};
+    use kestrel_hal::{SecureStorage, StorageError};
+    use kestrel_node::{DropReason, KestrelNode, NodeError, RxEvent};
+
+    #[derive(Default)]
+    struct MemStore {
+        entries: std::collections::BTreeMap<String, Vec<u8>>,
+    }
+    impl SecureStorage for MemStore {
+        fn read(&self, key: &str, out: &mut [u8]) -> Result<usize, StorageError> {
+            let v = self.entries.get(key).ok_or(StorageError::NotFound)?;
+            if out.len() < v.len() {
+                return Err(StorageError::Io);
+            }
+            out[..v.len()].copy_from_slice(v);
+            Ok(v.len())
+        }
+        fn write(&mut self, key: &str, data: &[u8]) -> Result<(), StorageError> {
+            self.entries.insert(key.to_string(), data.to_vec());
+            Ok(())
+        }
+    }
+
+    let mk_rescuer_id = || NodeIdentity::from_seeds([0x41; 32], [0x42; 32]).unwrap();
+    let mk_victim_priv = || NodeIdentity::from_seeds([0x51; 32], [0x52; 32]).unwrap();
+    let rescuer_id = mk_rescuer_id();
+    // Same pre-minted K_rec across both fault boots (same victim_open_src_id!).
+    let k_rec = OpenIdentity::derive_from_seeds(&[0x61; 32], &[0x62; 32], 0x8000_1234).unwrap();
+    let v_open_id = *k_rec.open_src_id();
+    let r_nid = *rescuer_id.node_id();
+    let inc = [0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22];
+
+    let epoch_1: u16 = 0xE000;
+    let epoch_2: u16 = 0x9000; // Strictly < epoch_1!
+    assert!(epoch_2 < epoch_1);
+
+    let do_rescue_hs = |ep_victim: u16,
+                        msg2_seq: u32,
+                        e_i: [u8; 32],
+                        e_r: [u8; 32]|
+     -> (
+        kestrel_core::noise::DmSession,
+        kestrel_core::noise::DmSession,
+    ) {
+        let m1_hdr = FrameHeader {
+            hop_limit: 3,
+            transit_flags: 0,
+            next_hop: 0,
+            relay_id: 0,
+            frame_type: FrameType::DmHandshake,
+            hop_start: 3,
+            want_ack: false,
+            ok_to_bridge: false,
+            is_broadcast: false,
+            qos_class: 0,
+            src_id: r_nid,
+            dst_tag: [v_open_id[0], v_open_id[1], v_open_id[2], v_open_id[3]],
+            epoch: 1,
+            seq: msg2_seq,
+        };
+        let mut m1_raw = [0u8; HEADER_LEN];
+        m1_hdr.encode(&mut m1_raw).unwrap();
+        let m2_hdr = FrameHeader {
+            hop_limit: 3,
+            transit_flags: 0,
+            next_hop: 0,
+            relay_id: 0,
+            frame_type: FrameType::DmHandshake,
+            hop_start: 3,
+            want_ack: false,
+            ok_to_bridge: false,
+            is_broadcast: false,
+            qos_class: 0,
+            src_id: v_open_id,
+            dst_tag: [r_nid[0], r_nid[1], r_nid[2], r_nid[3]],
+            epoch: ep_victim,
+            seq: msg2_seq,
+        };
+        let mut m2_raw = [0u8; HEADER_LEN];
+        m2_hdr.encode(&mut m2_raw).unwrap();
+
+        let mut hi = NoiseHandshake::new_open_rescue_initiator(
+            &rescuer_id,
+            v_open_id,
+            inc,
+            *k_rec.open_pub(),
+            *k_rec.open_x25519(),
+            e_i,
+        )
+        .unwrap();
+        let mut hr = NoiseHandshake::new_open_rescue_responder(&k_rec, inc, r_nid, e_r).unwrap();
+        let mut m1 = [0u8; 255];
+        let n1 = hi
+            .write_open_rescue_msg1_bound(&rescuer_id, &m1_raw[6..HEADER_LEN], &mut m1)
+            .unwrap();
+        let _ = hr
+            .read_open_rescue_msg1_bound(&m1_raw[6..HEADER_LEN], &m1[..n1])
+            .unwrap();
+        let mut m2 = [0u8; 160];
+        let (n2, s_v) = hr
+            .write_msg2_bound(&m2_raw[6..HEADER_LEN], &[], &mut m2)
+            .unwrap();
+        let mut pt = [0u8; 64];
+        let (_, s_r) = hi
+            .try_read_msg2_bound(&m2_raw[6..HEADER_LEN], &m2[..n2], &mut pt)
+            .unwrap();
+        (s_r, s_v)
+    };
+
+    // --- Fault Boot #1: victim at epoch_1 = 0xE000 ---
+    let mut rescuer: KestrelNode<16, 8, 2> =
+        KestrelNode::new(mk_rescuer_id(), NodeRole::Client, 1, 1000).unwrap();
+    let mut victim1: KestrelNode<16, 8, 2> =
+        KestrelNode::new(mk_victim_priv(), NodeRole::Leaf, 1, 1000).unwrap();
+    victim1.set_open_identity(Some(v_open_id), epoch_1);
+    let (s_r1, s_v1) = do_rescue_hs(epoch_1, 10, [0x71; 32], [0x72; 32]);
+    rescuer
+        .install_open_rescue_initiator_session_at(v_open_id, s_r1, epoch_1, 10, 1_000)
+        .unwrap();
+    victim1
+        .install_open_rescue_dm_session(r_nid, 1, s_v1, 1_000)
+        .unwrap();
+    victim1.set_sos_protected_peers([Some(r_nid), None]);
+    for _ in 0..11 {
+        let _ = victim1.alloc_open_rescue_seq().unwrap();
+    }
+
+    // Victim Boot #1 sends DM_DATA + rescuer sends DM_DATA -> victim emits ACK_RECEIPT.
+    let mut dm_b1 = [0u8; LORA_MAX_FRAME_LEN];
+    let dm_b1_len = victim1
+        .send_sos_rescue_dm(r_nid, b"boot1-status", 3, false, None, 1_500, &mut dm_b1)
+        .unwrap();
+    let mut pt = [0u8; 255];
+    let mut ack = [0u8; 255];
+    let mut rly = [0u8; 255];
+    let rep1 = rescuer.on_rx_frame(&dm_b1[..dm_b1_len], 6.0, 2_000, &mut pt, &mut ack, &mut rly);
+    assert!(matches!(rep1.event, RxEvent::DmDelivered { src_id, .. } if src_id == v_open_id));
+
+    // Also capture a Boot #1 ACK_RECEIPT from victim1 to rescuer.
+    let mut r_dm = [0u8; LORA_MAX_FRAME_LEN];
+    let r_dm_len = rescuer
+        .send_dm_directed(
+            v_open_id, b"hold-on", 3, true, false, None, 2_500, false, &mut r_dm,
+        )
+        .unwrap();
+    let v_rep1 = victim1.on_rx_frame(&r_dm[..r_dm_len], 6.0, 2_600, &mut pt, &mut ack, &mut rly);
+    assert!(v_rep1.ack_len > 0);
+    let ack_b1 = ack[..v_rep1.ack_len].to_vec();
+    let r_ack1 = rescuer.on_rx_frame(&ack_b1, 6.0, 2_700, &mut pt, &mut ack, &mut rly);
+    assert!(matches!(r_ack1.event, RxEvent::AckVerified(_)));
+
+    // Persist rescuer replay table & simulate a rescuer reboot between Boot #1 and Boot #2!
+    let mut rescuer_store = MemStore::default();
+    assert!(rescuer.replay_needs_persist());
+    rescuer.save_replay_table(&mut rescuer_store).unwrap();
+    let mut rescuer_rebooted: KestrelNode<16, 8, 2> =
+        KestrelNode::new(mk_rescuer_id(), NodeRole::Client, 2, 1000).unwrap();
+    assert_eq!(
+        rescuer_rebooted
+            .load_replay_table(&mut rescuer_store)
+            .unwrap(),
+        1
+    );
+
+    // --- Fault Boot #2: victim under SAME K_rec at epoch_2 = 0x9000 (< epoch_1) ---
+    let mut victim2: KestrelNode<16, 8, 2> =
+        KestrelNode::new(mk_victim_priv(), NodeRole::Leaf, 1, 1000).unwrap();
+    victim2.set_open_identity(Some(v_open_id), epoch_2);
+    let (s_r2_no_reanchor, s_v2_no_reanchor) = do_rescue_hs(epoch_2, 20, [0x81; 32], [0x82; 32]);
+    // Control proof: WITHOUT re-anchor (plain `install_dm_session_at`), Boot #2 DM_DATA at
+    // epoch_2 < epoch_1 is dropped as `DropReason::Replay` on the rebooted rescuer!
+    let mut rescuer_without_fix: KestrelNode<16, 8, 2> =
+        KestrelNode::new(mk_rescuer_id(), NodeRole::Client, 2, 1000).unwrap();
+    rescuer_without_fix
+        .load_replay_table(&mut rescuer_store)
+        .unwrap();
+    rescuer_without_fix
+        .install_dm_session_at(v_open_id, s_r2_no_reanchor, 10_000)
+        .unwrap();
+    victim2
+        .install_open_rescue_dm_session(r_nid, 2, s_v2_no_reanchor, 10_000)
+        .unwrap();
+    victim2.set_sos_protected_peers([Some(r_nid), None]);
+    let mut dm_b2_ctrl = [0u8; LORA_MAX_FRAME_LEN];
+    let dm_b2_ctrl_len = victim2
+        .send_sos_rescue_dm(
+            r_nid,
+            b"boot2-dropped",
+            3,
+            false,
+            None,
+            10_500,
+            &mut dm_b2_ctrl,
+        )
+        .unwrap();
+    let rep_ctrl = rescuer_without_fix.on_rx_frame(
+        &dm_b2_ctrl[..dm_b2_ctrl_len],
+        6.0,
+        10_600,
+        &mut pt,
+        &mut ack,
+        &mut rly,
+    );
+    assert_eq!(rep_ctrl.event, RxEvent::Dropped(DropReason::Replay));
+
+    // Now test WITH `install_open_rescue_initiator_session_at` on BOTH in-RAM rescuer AND
+    // rebooted rescuer!
+    for (idx, r_node) in [&mut rescuer, &mut rescuer_rebooted]
+        .into_iter()
+        .enumerate()
+    {
+        let mut v2: KestrelNode<16, 8, 2> =
+            KestrelNode::new(mk_victim_priv(), NodeRole::Leaf, 1, 1000).unwrap();
+        v2.set_open_identity(Some(v_open_id), epoch_2);
+        let (s_r2, s_v2) = do_rescue_hs(
+            epoch_2,
+            30 + idx as u32,
+            [0x91 + idx as u8; 32],
+            [0x95 + idx as u8; 32],
+        );
+        r_node.clear_replay_dirty();
+        r_node
+            .install_open_rescue_initiator_session_at(
+                v_open_id,
+                s_r2,
+                epoch_2,
+                30 + idx as u32,
+                20_000,
+            )
+            .unwrap();
+        assert!(
+            r_node.replay_needs_persist(),
+            "re-anchor must mark replay_dirty for flash persistence"
+        );
+        v2.install_open_rescue_dm_session(r_nid, 2, s_v2, 20_000)
+            .unwrap();
+        v2.set_sos_protected_peers([Some(r_nid), None]);
+
+        // Boot #2 DM_DATA at epoch_2 < epoch_1 MUST succeed!
+        for _ in 0..(31 + idx) {
+            let _ = v2.alloc_open_rescue_seq().unwrap();
+        }
+        let mut dm_b2 = [0u8; LORA_MAX_FRAME_LEN];
+        let dm_b2_len = v2
+            .send_sos_rescue_dm(r_nid, b"boot2-alive", 3, false, None, 20_500, &mut dm_b2)
+            .unwrap();
+        let rep2 = r_node.on_rx_frame(
+            &dm_b2[..dm_b2_len],
+            6.0,
+            20_600,
+            &mut pt,
+            &mut ack,
+            &mut rly,
+        );
+        assert!(
+            matches!(rep2.event, RxEvent::DmDelivered { src_id, .. } if src_id == v_open_id),
+            "Boot #2 DM_DATA at epoch_2 < epoch_1 must succeed after re-anchor (case {idx})"
+        );
+
+        // Boot #2 ACK_RECEIPT at epoch_2 < epoch_1 MUST succeed!
+        let mut r_dm2 = [0u8; LORA_MAX_FRAME_LEN];
+        let r_dm2_len = r_node
+            .send_dm_directed(
+                v_open_id,
+                b"copy-boot2",
+                3,
+                true,
+                false,
+                None,
+                20_700,
+                false,
+                &mut r_dm2,
+            )
+            .unwrap();
+        let v_rep2 = v2.on_rx_frame(
+            &r_dm2[..r_dm2_len],
+            6.0,
+            20_800,
+            &mut pt,
+            &mut ack,
+            &mut rly,
+        );
+        assert!(v_rep2.ack_len > 0);
+        let ack_b2 = ack[..v_rep2.ack_len].to_vec();
+        let r_ack2 = r_node.on_rx_frame(&ack_b2, 6.0, 20_900, &mut pt, &mut ack, &mut rly);
+        assert!(
+            matches!(r_ack2.event, RxEvent::AckVerified(_)),
+            "Boot #2 ACK_RECEIPT at epoch_2 < epoch_1 must succeed after re-anchor (case {idx})"
+        );
+
+        // Safety property (2): captured Boot #1 DM_DATA and ACK_RECEIPT at epoch_1 > epoch_2
+        // MUST fail AuthFailed (zero Boot #1 keys survived) and MUST NOT pollute the re-anchored
+        // ReplayWindow!
+        let replay_dm1 = r_node.on_rx_frame(
+            &dm_b1[..dm_b1_len],
+            6.0,
+            21_000,
+            &mut pt,
+            &mut ack,
+            &mut rly,
+        );
+        assert_eq!(replay_dm1.event, RxEvent::Dropped(DropReason::AuthFailed));
+        let replay_ack1 = r_node.on_rx_frame(&ack_b1, 6.0, 21_100, &mut pt, &mut ack, &mut rly);
+        assert_eq!(replay_ack1.event, RxEvent::Dropped(DropReason::AuthFailed));
+
+        // Subsequent Boot #2 DM_DATA at epoch_2 STILL succeeds (window was NOT polluted to epoch_1)!
+        let mut dm_b2_next = [0u8; LORA_MAX_FRAME_LEN];
+        let dm_b2_next_len = v2
+            .send_sos_rescue_dm(
+                r_nid,
+                b"boot2-still-ok",
+                3,
+                false,
+                None,
+                21_200,
+                &mut dm_b2_next,
+            )
+            .unwrap();
+        let rep2_next = r_node.on_rx_frame(
+            &dm_b2_next[..dm_b2_next_len],
+            6.0,
+            21_300,
+            &mut pt,
+            &mut ack,
+            &mut rly,
+        );
+        assert!(matches!(
+            rep2_next.event,
+            RxEvent::DmDelivered { src_id, .. } if src_id == v_open_id
+        ));
+    }
+
+    // Fail-closed preconditions on `install_open_rescue_initiator_session_at`:
+    // 1. Non-rescue normal initiator session rejected!
+    let normal_peer = NodeIdentity::from_seeds([0xA1; 32], [0xA2; 32]).unwrap();
+    let mut nh_i = NoiseHandshake::new(
+        &rescuer_id,
+        *normal_peer.node_id(),
+        *normal_peer.ed_pub(),
+        *normal_peer.x_pub(),
+        true,
+        [0xA5; 32],
+        None,
+    )
+    .unwrap();
+    let mut nh_r = NoiseHandshake::new(
+        &normal_peer,
+        *rescuer_id.node_id(),
+        *rescuer_id.ed_pub(),
+        *rescuer_id.x_pub(),
+        false,
+        [0xA6; 32],
+        None,
+    )
+    .unwrap();
+    let mut nm1 = [0u8; 160];
+    let nn1 = nh_i.write_msg1(&[], &mut nm1).unwrap();
+    let mut npt = [0u8; 64];
+    nh_r.read_msg1(&nm1[..nn1], &mut npt).unwrap();
+    let mut nm2 = [0u8; 160];
+    let (nn2, _) = nh_r.write_msg2(&[], &mut nm2).unwrap();
+    let (_, norm_i) = nh_i.read_msg2(&nm2[..nn2], &mut npt).unwrap();
+    assert_eq!(
+        rescuer.install_open_rescue_initiator_session_at(
+            *normal_peer.node_id(),
+            norm_i,
+            1,
+            1,
+            30_000
+        ),
+        Err(NodeError::InvalidInput),
+        "normal non-rescue session must NEVER re-anchor replay window"
+    );
+    // 2. Responder rescue session (`!is_initiator()`) rejected!
+    let (_, s_v_only) = do_rescue_hs(epoch_2, 99, [0xB1; 32], [0xB2; 32]);
+    assert_eq!(
+        rescuer.install_open_rescue_initiator_session_at(v_open_id, s_v_only, epoch_2, 99, 30_000),
+        Err(NodeError::InvalidInput)
+    );
+    // 3. Zero epoch or zero seq rejected!
+    let (s_r_z1, _) = do_rescue_hs(epoch_2, 100, [0xB3; 32], [0xB4; 32]);
+    assert_eq!(
+        rescuer.install_open_rescue_initiator_session_at(v_open_id, s_r_z1, 0, 100, 30_000),
+        Err(NodeError::InvalidInput)
+    );
+    let (s_r_z2, _) = do_rescue_hs(epoch_2, 101, [0xB5; 32], [0xB6; 32]);
+    assert_eq!(
+        rescuer.install_open_rescue_initiator_session_at(v_open_id, s_r_z2, epoch_2, 0, 30_000),
+        Err(NodeError::InvalidInput)
+    );
+    // 4. Pinned private peer rejected!
+    let mut rescuer_pinned: KestrelNode<16, 8, 2> =
+        KestrelNode::new(mk_rescuer_id(), NodeRole::Client, 1, 1000).unwrap();
+    rescuer_pinned
+        .keystore_mut()
+        .pin_peer(
+            *normal_peer.node_id(),
+            *normal_peer.ed_pub(),
+            *normal_peer.x_pub(),
+        )
+        .unwrap();
+    let (s_r_pin, _) = do_rescue_hs(epoch_2, 102, [0xB7; 32], [0xB8; 32]);
+    assert_eq!(
+        rescuer_pinned.install_open_rescue_initiator_session_at(
+            *normal_peer.node_id(),
+            s_r_pin,
+            epoch_2,
+            102,
+            30_000
+        ),
+        Err(NodeError::InvalidInput),
+        "pinned private peer must NEVER be re-anchored via open-rescue API"
+    );
+}

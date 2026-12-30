@@ -10,10 +10,10 @@
 use kestrel_core::crypto::{blake2s_256_parts, CryptoError};
 use kestrel_core::open::{
     is_distress_kind, min_pow_bits_for_kind, parse_open_pre_verify, verify_open_signature,
-    DistressBuildOutcome, OpenFrameParams, OpenIdentity, OpenPosition,
+    DistressBuildOutcome, OpenFrameParams, OpenIdentity, OpenPosition, SavedRecoveryKeyRecord,
     OPEN_FLAG_HAS_CHALLENGE_ECHO, OPEN_KIND_DISTRESS, OPEN_KIND_DISTRESS_CANCEL,
     OPEN_KIND_DISTRESS_KEY, OPEN_KIND_DISTRESS_TEST, OPEN_KIND_INTERROGATE, OPEN_KIND_URGENT,
-    OPEN_TEXT_POW_MIN_BITS,
+    OPEN_REC_GEN_BASE, OPEN_REC_LEN, OPEN_REC_STORAGE_KEY, OPEN_TEXT_POW_MIN_BITS,
 };
 use kestrel_core::routing::{NodeRole, RegionId};
 use kestrel_core::wire::{
@@ -21,6 +21,7 @@ use kestrel_core::wire::{
 };
 use kestrel_hal::{CryptoRng, SecureStorage, StorageError};
 use subtle::ConstantTimeEq;
+use zeroize::Zeroize;
 
 /// KENC storage key for Open/SOS persisted identity generation, epoch, and active incident state.
 /// Strictly separate from `region.bin` (`RFC-0004 §4.0a`).
@@ -56,9 +57,15 @@ pub const POST_SOS_RESPONDER_COOLDOWN_MS: u64 = 300_000;
 pub const POST_SOS_PENDING_RETRY_MIN_GAP_MS: u64 = 10_000;
 /// Bounded per-peer cooldown table capacity (`4 × K`, = 8 entries at `K = 2`).
 pub const POST_SOS_COOLDOWN_CAP: usize = POST_SOS_PENDING_SLOTS * 4;
-/// High-bit disjoint generation range used for TRNG corrupt-epoch recovery (`>= 0x8000_0000`),
-/// strictly disjoint from sequential/mined generations (`0..0x7FFF_FFFF`).
-pub const OPEN_CORRUPT_GEN_BASE: u32 = 0x8000_0000;
+/// High-bit disjoint generation range used for TRNG corrupt-epoch / saved recovery keys
+/// (`>= 0x8000_0000`), strictly disjoint from sequential/mined generations (`0..0x7FFF_FFFF`).
+pub const OPEN_CORRUPT_GEN_BASE: u32 = OPEN_REC_GEN_BASE;
+
+/// Bounded exponential backoff schedule (`30 s -> 60 s -> 120 s -> 240 s -> 480 s`, 5 attempts
+/// over ~15.5 min) for persisting an active ephemeral SOS back into `open_sos.bin`.
+pub const PERSIST_RETRY_BACKOFFS_MS: [u64; 5] = [30_000, 60_000, 120_000, 240_000, 480_000];
+/// Maximum persist-retry attempts per boot before stopping writes and keeping the unsaved banner.
+pub const PERSIST_RETRY_MAX_ATTEMPTS: u8 = 5;
 
 /// Originator interrogation answer caps (`Draft 5 §8`, Line 8).
 pub const INTERROGATE_MIN_GLOBAL_GAP_MS: u64 = 60_000;
@@ -1189,7 +1196,12 @@ pub struct OpenSosEngine {
     /// - bit 3 (`EPOCH_FLAG_RESTORE_FAILED`): boot restore failed -> fail closed on flash writes
     /// - bit 4 (`EPOCH_FLAG_EPHEMERAL_MODE`): live RAM-only TRNG mode (SOS or Open TEXT) -> never persist to flash
     /// - bit 5 (`EPOCH_FLAG_TRNG_FAILED`): commit/write + TRNG double-fault beacon-only mode -> disjoint high-bit `open_seq` (`0x8000_0000..`), rescue DM window permanently closed
+    /// - bit 6 (`EPOCH_FLAG_USING_SAVED_REC`): active fault path is using the pre-minted 12-bit `open_rec.bin` recovery key (`K_rec`)
     epoch_flags: u8,
+    /// Number of completed failed persist-retry attempts on this boot (`0..=5`).
+    persist_retry_attempts: u8,
+    /// Next scheduled monotonic timestamp (ms) for ephemeral SOS persist-retry (`0` = inactive).
+    persist_retry_next_ms: u64,
     // Telemetry / audit counters
     verify_calls: u32,
     corrupt_epoch_bumps: u32,
@@ -1201,6 +1213,15 @@ const EPOCH_FLAG_BUMPED_BOOT: u8 = 0x04;
 const EPOCH_FLAG_RESTORE_FAILED: u8 = 0x08;
 const EPOCH_FLAG_EPHEMERAL_MODE: u8 = 0x10;
 const EPOCH_FLAG_TRNG_FAILED: u8 = 0x20;
+const EPOCH_FLAG_USING_SAVED_REC: u8 = 0x40;
+
+/// Space-preserving generation wrap (`0..=0x7FFF_FFFF` stays in the normal half;
+/// `0x8000_0000..=0xFFFF_FFFF` stays in the recovery half).
+#[inline]
+#[must_use]
+pub const fn advance_open_id_gen_same_half(gen: u32) -> u32 {
+    (gen & OPEN_CORRUPT_GEN_BASE) | (gen.wrapping_add(1) & 0x7FFF_FFFF)
+}
 
 /// Disjoint high-bit `open_seq` base reserved exclusively for commit/write + TRNG double-fault
 /// beacon-only recovery (`0x8000_0001..`), unreachable by normal persisted boots starting at `1..`.
@@ -1254,6 +1275,8 @@ impl OpenSosEngine {
             consecutive_cancel_pops: 0,
             consecutive_tier01_pops: 0,
             epoch_flags: EPOCH_FLAG_BUMPED_BOOT,
+            persist_retry_attempts: 0,
+            persist_retry_next_ms: 0,
             verify_calls: 0,
             corrupt_epoch_bumps: 0,
         }
@@ -1288,7 +1311,7 @@ impl OpenSosEngine {
                     if st.incident_active {
                         // Active incident auto-resumes TX immediately on boot -> bump & persist now.
                         if st.open_epoch == u16::MAX {
-                            st.open_id_gen = st.open_id_gen.wrapping_add(1);
+                            st.open_id_gen = advance_open_id_gen_same_half(st.open_id_gen);
                             st.open_epoch = 1;
                         } else {
                             st.open_epoch += 1;
@@ -1348,14 +1371,24 @@ impl OpenSosEngine {
                 }
                 Err(e) => {
                     if engine.persisted.incident_active {
-                        // SF-17 / Option 2 boot-restore ruling: an already-active SOS incident
+                        // SF-17 / saved recovery key ruling: an already-active SOS incident
                         // surviving brownout/reboot MUST NOT go silent if the epoch bump write
-                        // fails. Switch to RAM-only ephemeral mode under a fresh disjoint TRNG
-                        // generation (`0x8000_0000 | rng`, `open_epoch = 1`) — or, if TRNG also
-                        // failed, enter beacon-only TRNG-fault mode at disjoint `open_seq =
-                        // 0x8000_0000..` with rescue handshakes permanently closed!
-                        if engine.fallback_active_incident_to_ephemeral(rng).is_err() {
+                        // fails. Prefer pre-minted 12-bit `open_rec.bin` (`K_rec`) with fresh
+                        // random `(open_epoch, open_seq_start)` when readable — never airing
+                        // `K_rec` if the TRNG draw fails (falling straight to beacon-only TRNG
+                        // fault mode). If `open_rec.bin` is missing/corrupt, fall back immediately
+                        // to PR #51's fresh floor-0 TRNG draw (or beacon-only if TRNG also fails).
+                        if let Some(rec_gen) = try_load_verified_saved_rec_gen(storage) {
+                            if engine
+                                .fallback_active_incident_to_saved_rec(rec_gen, now_ms, rng)
+                                .is_err()
+                            {
+                                engine.enter_trng_fault_beacon_only();
+                            }
+                        } else if engine.fallback_active_incident_to_ephemeral(rng).is_err() {
                             engine.enter_trng_fault_beacon_only();
+                        } else {
+                            engine.arm_persist_retry(now_ms);
                         }
                     } else {
                         return Err(e);
@@ -1429,6 +1462,102 @@ impl OpenSosEngine {
         (self.epoch_flags & EPOCH_FLAG_TRNG_FAILED) != 0
     }
 
+    /// Returns `true` iff the engine is currently using the pre-minted 12-bit `open_rec.bin`
+    /// recovery key (`K_rec`) after an `open_sos.bin` write or restore fault.
+    #[must_use]
+    pub const fn is_using_saved_rec_key(&self) -> bool {
+        (self.epoch_flags & EPOCH_FLAG_USING_SAVED_REC) != 0
+    }
+
+    /// Number of failed background persist-retry attempts completed on this boot (`0..=5`).
+    #[must_use]
+    pub const fn persist_retry_attempts(&self) -> u8 {
+        self.persist_retry_attempts
+    }
+
+    /// Monotonic timestamp (ms) of the next scheduled persist-retry attempt (`0` = inactive).
+    #[must_use]
+    pub const fn persist_retry_next_ms(&self) -> u64 {
+        self.persist_retry_next_ms
+    }
+
+    /// Arm the 5-step exponential persist-retry schedule (`30..480 s`) for an active ephemeral SOS.
+    pub fn arm_persist_retry(&mut self, now_ms: u64) {
+        if self.persisted.incident_active && self.is_ephemeral_sos() && !self.is_trng_failed() {
+            self.persist_retry_attempts = 0;
+            self.persist_retry_next_ms = now_ms.saturating_add(PERSIST_RETRY_BACKOFFS_MS[0]).max(1);
+        }
+    }
+
+    /// Returns `true` iff a background persist-retry attempt is currently due at `now_ms`.
+    #[must_use]
+    pub const fn is_persist_retry_due(&self, now_ms: u64) -> bool {
+        self.persisted.incident_active
+            && self.is_ephemeral_sos()
+            && !self.is_trng_failed()
+            && self.persist_retry_attempts < PERSIST_RETRY_MAX_ATTEMPTS
+            && self.persist_retry_next_ms != 0
+            && now_ms >= self.persist_retry_next_ms
+    }
+
+    /// Execute one due background persist-retry attempt (`write` -> `commit_fn` -> read-back
+    /// decode -> field-for-field compare against RAM).
+    ///
+    /// - Returns `None` if no retry is due at `now_ms`.
+    /// - Returns `Some(true)` ONLY when write, commit, read-back decode, and exact field-for-field
+    ///   equality with RAM succeed; clears `EPOCH_FLAG_EPHEMERAL_MODE` and
+    ///   `EPOCH_FLAG_RESTORE_FAILED` and disarms further retries.
+    /// - Returns `Some(false)` on any failure or read-back mismatch; advances backoff
+    ///   (`30 -> 60 -> 120 -> 240 -> 480 s`) and stops after the 5th failure with ephemeral mode
+    ///   latched for the remainder of the boot.
+    pub fn try_persist_retry_step<S: SecureStorage, F>(
+        &mut self,
+        now_ms: u64,
+        storage: &mut S,
+        commit_fn: F,
+    ) -> Option<bool>
+    where
+        F: FnOnce(&mut S) -> Result<(), StorageError>,
+    {
+        if !self.is_persist_retry_due(now_ms) {
+            return None;
+        }
+        let mut expected = self.persisted;
+        expected.secs_since_activation = self.current_secs_since_activation(now_ms);
+        let encoded = expected.encode();
+        let persisted_ok = if storage.write(OPEN_SOS_STORAGE_KEY, &encoded).is_ok()
+            && commit_fn(storage).is_ok()
+        {
+            let mut rb = [0u8; OPEN_SOS_RECORD_LEN];
+            match storage.read(OPEN_SOS_STORAGE_KEY, &mut rb) {
+                Ok(n) => PersistedOpenState::decode(rb.get(..n).unwrap_or(&[]))
+                    .is_ok_and(|decoded| decoded == expected),
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+        if persisted_ok {
+            self.persisted = expected;
+            self.boot_base_ms = now_ms;
+            self.epoch_flags &= !(EPOCH_FLAG_EPHEMERAL_MODE | EPOCH_FLAG_RESTORE_FAILED);
+            self.epoch_flags |= EPOCH_FLAG_ON_DISK | EPOCH_FLAG_BUMPED_BOOT;
+            self.persist_retry_next_ms = 0;
+            Some(true)
+        } else {
+            self.persist_retry_attempts = self.persist_retry_attempts.saturating_add(1);
+            if let Some(&backoff_ms) =
+                PERSIST_RETRY_BACKOFFS_MS.get(usize::from(self.persist_retry_attempts))
+            {
+                self.persist_retry_next_ms = now_ms.saturating_add(backoff_ms).max(1);
+            } else {
+                // 5th attempt failed: stop writing until reboot; keep unsaved banner latched.
+                self.persist_retry_next_ms = 0;
+            }
+            Some(false)
+        }
+    }
+
     /// Enter deterministic beacon-only recovery mode when BOTH persistence (`write`/`commit`) AND
     /// hardware TRNG fail during boot auto-resume of an active SOS: starts `open_seq` in the
     /// disjoint high-bit range (`0x8000_0000..`, never reached by normal persisted boots starting
@@ -1437,7 +1566,8 @@ impl OpenSosEngine {
     pub fn enter_trng_fault_beacon_only(&mut self) {
         self.open_seq = OPEN_TRNG_FAULT_SEQ_BASE;
         self.epoch_flags |= EPOCH_FLAG_RESTORE_FAILED | EPOCH_FLAG_TRNG_FAILED;
-        self.epoch_flags &= !EPOCH_FLAG_WROTE_BOOT;
+        self.epoch_flags &= !(EPOCH_FLAG_WROTE_BOOT | EPOCH_FLAG_USING_SAVED_REC);
+        self.persist_retry_next_ms = 0;
         self.dm_window.close_on_cancel();
     }
 
@@ -1449,7 +1579,7 @@ impl OpenSosEngine {
         let bumped = (self.epoch_flags & EPOCH_FLAG_BUMPED_BOOT) != 0;
         if on_disk && !bumped {
             if next.open_epoch == u16::MAX {
-                next.open_id_gen = next.open_id_gen.wrapping_add(1);
+                next.open_id_gen = advance_open_id_gen_same_half(next.open_id_gen);
                 next.open_epoch = 1;
             } else {
                 next.open_epoch += 1;
@@ -1724,7 +1854,103 @@ impl OpenSosEngine {
         self.next_cancel_due_ms = None;
         self.dm_window.reset_for_new_incident(now_ms);
         self.epoch_flags |= EPOCH_FLAG_EPHEMERAL_MODE;
+        self.epoch_flags &= !EPOCH_FLAG_USING_SAVED_REC;
+        self.arm_persist_retry(now_ms);
         Ok(ephemeral_gen)
+    }
+
+    /// Activate a new live SOS incident on an `open_sos.bin` write/restore fault using the
+    /// pre-minted 12-bit PoW recovery key (`open_rec.bin`, `rec_gen >= 0x8000_0000`) with fresh
+    /// random 15-bit `open_epoch` (`0x8000..=0xFFFF`) and 31-bit `open_seq` start (`1..=0x7FFF_FFFF`).
+    ///
+    /// **Fail-closed TRNG rule:** returns `Err(StorageError::Io)` without mutating state if the
+    /// hardware TRNG fails to draw fresh counters; callers MUST NEVER air `K_rec` with fixed counters.
+    pub fn activate_incident_with_saved_rec<R: CryptoRng>(
+        &mut self,
+        incident_id: [u8; 8],
+        is_test: bool,
+        rec_gen: u32,
+        now_ms: u64,
+        rng: &mut R,
+    ) -> Result<(), StorageError> {
+        if incident_id == [0u8; 8] || (rec_gen & OPEN_CORRUPT_GEN_BASE) == 0 {
+            return Err(StorageError::Corrupt);
+        }
+        let (open_epoch, seq_start) = draw_saved_rec_fresh_counters(rng)?;
+        self.persisted.open_id_gen = rec_gen;
+        self.persisted.mint_cursor_gen = advance_open_id_gen_same_half(rec_gen);
+        self.persisted.open_epoch = open_epoch;
+        self.persisted.incident_active = true;
+        self.persisted.incident_is_test = is_test;
+        self.persisted.incident_id = incident_id;
+        self.persisted.secs_since_activation = 0;
+        self.persisted.assumed_region = None;
+        self.persisted.assumed_source = AssumedRegionSource::None;
+        self.persisted.rotation_lock_remaining_s = OPEN_ROTATION_LOCK_SECS;
+        self.open_seq = seq_start.saturating_sub(1);
+        self.boot_base_ms = now_ms;
+        self.activation_burst_idx = 0;
+        self.next_beacon_due_ms = Some(now_ms);
+        self.pending_first_fix_beacon = false;
+        self.pending_challenge_echo = None;
+        self.cancel_repeats_remaining = 0;
+        self.next_cancel_due_ms = None;
+        self.dm_window.reset_for_new_incident(now_ms);
+        self.epoch_flags |=
+            EPOCH_FLAG_EPHEMERAL_MODE | EPOCH_FLAG_USING_SAVED_REC | EPOCH_FLAG_BUMPED_BOOT;
+        self.arm_persist_retry(now_ms);
+        Ok(())
+    }
+
+    /// Switch an already-active incident (`SF-17` boot-resume write or dual-slot commit failure)
+    /// onto the pre-minted 12-bit PoW recovery key (`open_rec.bin`, `rec_gen >= 0x8000_0000`) with
+    /// fresh random `(open_epoch, open_seq_start)`, preserving `incident_id`, `incident_is_test`,
+    /// `secs_since_activation`, and `assumed_region`, and arming background persist-retry.
+    ///
+    /// **Fail-closed TRNG rule:** returns `Err(StorageError::Io)` without mutating state if the
+    /// hardware TRNG fails; callers fall directly to [`Self::enter_trng_fault_beacon_only`].
+    pub fn fallback_active_incident_to_saved_rec<R: CryptoRng>(
+        &mut self,
+        rec_gen: u32,
+        now_ms: u64,
+        rng: &mut R,
+    ) -> Result<(), StorageError> {
+        if (rec_gen & OPEN_CORRUPT_GEN_BASE) == 0 {
+            return Err(StorageError::Corrupt);
+        }
+        let (open_epoch, seq_start) = draw_saved_rec_fresh_counters(rng)?;
+        self.persisted.open_id_gen = rec_gen;
+        self.persisted.mint_cursor_gen = advance_open_id_gen_same_half(rec_gen);
+        self.persisted.open_epoch = open_epoch;
+        self.open_seq = seq_start.saturating_sub(1);
+        self.epoch_flags |= EPOCH_FLAG_RESTORE_FAILED
+            | EPOCH_FLAG_EPHEMERAL_MODE
+            | EPOCH_FLAG_USING_SAVED_REC
+            | EPOCH_FLAG_BUMPED_BOOT;
+        self.epoch_flags &= !EPOCH_FLAG_WROTE_BOOT;
+        self.arm_persist_retry(now_ms);
+        Ok(())
+    }
+
+    /// Enter fault-path Open `TEXT`/`URGENT` mode under the pre-minted 12-bit PoW recovery key
+    /// (`open_rec.bin`) with fresh random `(open_epoch, open_seq_start)` and zero flash writes.
+    /// Fails closed if `rec_gen` is out of range or hardware TRNG fails.
+    pub fn enter_saved_rec_text_mode<R: CryptoRng>(
+        &mut self,
+        rec_gen: u32,
+        rng: &mut R,
+    ) -> Result<(), StorageError> {
+        if (rec_gen & OPEN_CORRUPT_GEN_BASE) == 0 {
+            return Err(StorageError::Corrupt);
+        }
+        let (open_epoch, seq_start) = draw_saved_rec_fresh_counters(rng)?;
+        self.persisted.open_id_gen = rec_gen;
+        self.persisted.mint_cursor_gen = advance_open_id_gen_same_half(rec_gen);
+        self.persisted.open_epoch = open_epoch;
+        self.open_seq = seq_start.saturating_sub(1);
+        self.epoch_flags |=
+            EPOCH_FLAG_EPHEMERAL_MODE | EPOCH_FLAG_USING_SAVED_REC | EPOCH_FLAG_BUMPED_BOOT;
+        Ok(())
     }
 
     /// Switch an already-active incident (e.g., on brownout auto-resume write or dual-slot commit
@@ -1737,13 +1963,12 @@ impl OpenSosEngine {
     ) -> Result<u32, StorageError> {
         let eph_gen = draw_corrupt_recovery_gen(rng)?;
         self.persisted.open_id_gen = eph_gen;
-        self.persisted.mint_cursor_gen =
-            OPEN_CORRUPT_GEN_BASE | (eph_gen.wrapping_add(1) & 0x7FFF_FFFF);
+        self.persisted.mint_cursor_gen = advance_open_id_gen_same_half(eph_gen);
         self.persisted.open_epoch = 1;
         self.open_seq = 0;
         self.epoch_flags |=
             EPOCH_FLAG_RESTORE_FAILED | EPOCH_FLAG_EPHEMERAL_MODE | EPOCH_FLAG_BUMPED_BOOT;
-        self.epoch_flags &= !EPOCH_FLAG_WROTE_BOOT;
+        self.epoch_flags &= !(EPOCH_FLAG_WROTE_BOOT | EPOCH_FLAG_USING_SAVED_REC);
         Ok(eph_gen)
     }
 
@@ -1756,6 +1981,7 @@ impl OpenSosEngine {
         self.next_beacon_due_ms = None;
         self.cancel_repeats_remaining = 0;
         self.next_cancel_due_ms = None;
+        self.persist_retry_next_ms = 0;
         self.dm_window.close_on_cancel();
     }
 
@@ -1785,6 +2011,7 @@ impl OpenSosEngine {
         self.pending_challenge_echo = None;
         self.cancel_repeats_remaining = DISTRESS_CANCEL_REPEATS;
         self.next_cancel_due_ms = Some(now_ms);
+        self.persist_retry_next_ms = 0;
         self.dm_window.close_on_cancel();
         if !self.is_ephemeral_sos() && !self.is_trng_failed() {
             self.persist(storage)?;
@@ -3169,6 +3396,36 @@ fn draw_corrupt_recovery_gen<R: CryptoRng>(rng: &mut R) -> Result<u32, StorageEr
     let mut raw = [0u8; 4];
     rng.fill_bytes(&mut raw).map_err(|_| StorageError::Io)?;
     Ok(OPEN_CORRUPT_GEN_BASE | (u32::from_le_bytes(raw) & 0x7FFF_FFFF))
+}
+
+/// Draw fresh independent random `(open_epoch, open_seq_start)` for a fault boot airing the
+/// pre-minted recovery key (`K_rec`):
+/// - `open_epoch` in `0x8000..=0xFFFF` (15 random bits, never `0`),
+/// - `open_seq_start` in `1..=0x7FFF_FFFF` (31 random bits, leaving `>= 2^31` frames before `u32::MAX`).
+///
+/// Fails closed (`StorageError::Io`) if the hardware TRNG fails.
+fn draw_saved_rec_fresh_counters<R: CryptoRng>(rng: &mut R) -> Result<(u16, u32), StorageError> {
+    let mut raw = [0u8; 6];
+    rng.fill_bytes(&mut raw).map_err(|_| StorageError::Io)?;
+    let ep_low = u16::from_le_bytes([raw[0], raw[1]]) & 0x7FFF;
+    let open_epoch = 0x8000u16 | ep_low;
+    let seq_raw = u32::from_le_bytes([raw[2], raw[3], raw[4], raw[5]]) & 0x7FFF_FFFF;
+    let seq_start = if seq_raw == 0 { 1 } else { seq_raw };
+    Ok((open_epoch, seq_start))
+}
+
+/// Read and strictly verify `open_rec.bin` (`KOR1`, version 1, high-bit `rec_gen`, `pow_bits >= 12`),
+/// returning its `rec_gen` and zeroizing all temporary buffers immediately.
+fn try_load_verified_saved_rec_gen<S: SecureStorage>(storage: &mut S) -> Option<u32> {
+    let mut buf = [0u8; OPEN_REC_LEN];
+    let res = match storage.read(OPEN_REC_STORAGE_KEY, &mut buf) {
+        Ok(n) => SavedRecoveryKeyRecord::decode_and_verify(buf.get(..n).unwrap_or(&[]))
+            .ok()
+            .map(|(rec, _id)| rec.rec_gen),
+        Err(_) => None,
+    };
+    buf.zeroize();
+    res
 }
 
 /// Pure read-only tier classification & `< 270 s` thinning check for DISTRESS-family frames
