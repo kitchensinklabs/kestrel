@@ -7469,17 +7469,18 @@ fn pr51_sf17b_boot_commit_failure_resumes_ephemeral() {
         "middle-way: is_trng_failed() guard MUST refuse before touching dm_window"
     );
 
-    // MW12 / MW22: local cancel in TRNG-fault mode succeeds in RAM without calling commit_dual_slot!
+    // MW12 / AU-01(b): local cancel in TRNG-fault mode attempts best-effort persist + commit_dual_slot()
+    // (closing AU-01 on boot-resume fault if flash has healed) and STILL succeeds cleanly in RAM even
+    // when flash writes/commits are failing.
     let commits_before_cancel = commit_calls_3.get();
     assert!(
         app3.cancel_sos_incident(6_500),
-        "MW12: cancel_sos_incident in TRNG-fault mode must succeed without flash persist"
+        "MW12: cancel_sos_incident in TRNG-fault mode must succeed even if flash persist fails"
     );
     assert!(!app3.open_sos.is_distress_active());
-    assert_eq!(
-        commit_calls_3.get(),
-        commits_before_cancel,
-        "MW22: cancel_sos_incident in TRNG-fault mode must skip commit_dual_slot()"
+    assert!(
+        commit_calls_3.get() > commits_before_cancel,
+        "AU-01(b): cancel_sos_incident must attempt best-effort commit_dual_slot() in TRNG-fault mode"
     );
 }
 
@@ -7662,13 +7663,14 @@ fn pr53_saved_recovery_key_mint_guard_fault_boot_trng_fail_and_persist_retry() {
         0,
         "first healthy boot without open_rec.bin must schedule background minting"
     );
-    // Idle guard check (a): active modal suppresses minting steps (0 RNG draws, 0 writes).
+    // Idle guard checks (N1): test EVERY single idle-guard term individually with 0 RNG draws!
+    // (a) Active modal suppresses minting steps.
     app1.enroll_window_until_ms = 5_000;
     sh1.now.set(100);
     assert!(app1.has_active_modal());
     let rng_before_modal = rng1_calls.get();
-    for _ in 0..5 {
-        app1.poll_open_rec_mint_step();
+    for step in 0u64..5 {
+        app1.poll_open_rec_mint_step(100 + step * 100);
     }
     assert_eq!(
         rng1_calls.get(),
@@ -7678,10 +7680,11 @@ fn pr53_saved_recovery_key_mint_guard_fault_boot_trng_fail_and_persist_retry() {
     assert_eq!(ctrl1.open_rec_writes.get(), 0);
     app1.enroll_window_until_ms = 0;
     assert!(!app1.has_active_modal());
-    // Idle guard check (b): non-empty TX queue suppresses minting steps (0 RNG draws).
+
+    // (b) Non-empty LoRa TX queue suppresses minting steps.
     app1.tx_queue[0].used = true;
     let rng_before_tx = rng1_calls.get();
-    app1.poll_open_rec_mint_step();
+    app1.poll_open_rec_mint_step(1_000);
     assert_eq!(
         rng1_calls.get(),
         rng_before_tx,
@@ -7689,10 +7692,100 @@ fn pr53_saved_recovery_key_mint_guard_fault_boot_trng_fail_and_persist_retry() {
     );
     app1.tx_queue[0].used = false;
 
-    // Pump idle minting until `open_rec.bin` lands (typically ~2,048 ticks at 2 steps/tick).
+    // (c) Non-empty BLE TX queue suppresses minting steps.
+    app1.ble_tx_q_len = 1;
+    let rng_before_ble = rng1_calls.get();
+    app1.poll_open_rec_mint_step(1_100);
+    assert_eq!(
+        rng1_calls.get(),
+        rng_before_ble,
+        "non-empty ble_tx_q_len MUST suppress idle open_rec minting (0 RNG draws)"
+    );
+    app1.ble_tx_q_len = 0;
+
+    // (d) Non-empty KSLA TX queue suppresses minting steps.
+    app1.ksla_tx_q_len = 1;
+    let rng_before_ksla = rng1_calls.get();
+    app1.poll_open_rec_mint_step(1_200);
+    assert_eq!(
+        rng1_calls.get(),
+        rng_before_ksla,
+        "non-empty ksla_tx_q_len MUST suppress idle open_rec minting (0 RNG draws)"
+    );
+    app1.ksla_tx_q_len = 0;
+
+    // (e) Fault mode suppresses minting steps.
+    app1.fault_mode = Some("storage_failed");
+    let rng_before_fault = rng1_calls.get();
+    app1.poll_open_rec_mint_step(1_300);
+    assert_eq!(
+        rng1_calls.get(),
+        rng_before_fault,
+        "fault_mode MUST suppress idle open_rec minting (0 RNG draws)"
+    );
+    app1.fault_mode = None;
+
+    // (f) storage_ok == false suppresses minting steps.
+    app1.storage_ok = false;
+    let rng_before_stok = rng1_calls.get();
+    app1.poll_open_rec_mint_step(1_400);
+    assert_eq!(
+        rng1_calls.get(),
+        rng_before_stok,
+        "!storage_ok MUST suppress idle open_rec minting (0 RNG draws)"
+    );
+    app1.storage_ok = true;
+
+    // (f2) OPEN_REC_STATE_NEEDS_MINT cleared suppresses minting steps.
+    let saved_rec_state = app1.open_rec_state;
+    app1.open_rec_state &= !OPEN_REC_STATE_NEEDS_MINT;
+    let rng_before_needs = rng1_calls.get();
+    app1.poll_open_rec_mint_step(1_420);
+    assert_eq!(
+        rng1_calls.get(),
+        rng_before_needs,
+        "!OPEN_REC_STATE_NEEDS_MINT MUST suppress idle open_rec minting (0 RNG draws)"
+    );
+    app1.open_rec_state = saved_rec_state;
+
+    // (f3) Active SOS distress suppresses minting steps.
+    assert!(app1
+        .open_sos
+        .activate_incident([0xAA; 8], true, 1_430, &mut app1.storage)
+        .is_ok());
+    let rng_before_sos_idle = rng1_calls.get();
+    app1.poll_open_rec_mint_step(1_450);
+    assert_eq!(
+        rng1_calls.get(),
+        rng_before_sos_idle,
+        "is_distress_active MUST suppress idle open_rec minting (0 RNG draws)"
+    );
+    assert!(app1
+        .open_sos
+        .cancel_incident(1_460, &mut app1.storage)
+        .unwrap_or(false));
+    assert!(!app1.open_sos.is_distress_active());
+    app1.open_sos = OpenSosEngine::new();
+    backing.borrow_mut().remove(OPEN_SOS_STORAGE_KEY);
+
+    // (g) Pacing check: two calls in the same 100 ms bucket perform RNG draws only once.
+    let rng_before_pace = rng1_calls.get();
+    app1.poll_open_rec_mint_step(1_500);
+    let rng_after_first = rng1_calls.get();
+    assert!(rng_after_first > rng_before_pace);
+    app1.poll_open_rec_mint_step(1_550);
+    assert_eq!(
+        rng1_calls.get(),
+        rng_after_first,
+        "100 ms pacing bucket MUST throttle duplicate mint slices in the same tick window"
+    );
+
+    // Pump idle minting until `open_rec.bin` lands (advancing 100 ms per slice).
     let mut minted = false;
+    let mut mint_t = 1_600u64;
     for _ in 0..20_000 {
-        app1.poll_open_rec_mint_step();
+        app1.poll_open_rec_mint_step(mint_t);
+        mint_t += 100;
         if (app1.open_rec_state & OPEN_REC_STATE_READY) != 0 {
             minted = true;
             break;
@@ -7822,43 +7915,55 @@ fn pr53_saved_recovery_key_mint_guard_fault_boot_trng_fail_and_persist_retry() {
         assert!(p.pow_bits >= OPEN_TEXT_POW_MIN_BITS);
     }
 
-    // 3. Persist-retry backoff schedule (30 -> 60 -> 120 -> 240 -> 480 s), read-back mismatch
-    //    rejection, and 5th-attempt exhaustion (0 further writes; UNSAVED stays latched)!
+    // 3. Persist-retry literal backoff schedule (30 -> 60 -> 120 -> 240 -> 480 s), read-back
+    //    field-for-field mismatch rejection (non-incident_id field!), N3 banner protection, and
+    //    5th-attempt exhaustion (0 further writes; UNSAVED stays latched)!
     let mut t = 11_100u64;
+    assert_eq!(app2.open_sos.persist_retry_next_ms(), t + 30_000);
+    // N3: casual headlines MUST NOT overwrite `"SOS LIVE (UNSAVED)"` while ephemeral SOS is live.
+    app2.set_headline("SOS ACTIVE");
+    app2.set_headline("BEACON VERIFIED");
     assert_eq!(
-        app2.open_sos.persist_retry_next_ms(),
-        t + PERSIST_RETRY_BACKOFFS_MS[0]
+        core::str::from_utf8(&app2.headline[..app2.headline_len]).unwrap_or(""),
+        "SOS LIVE (UNSAVED)",
+        "N3: casual headlines must not overwrite SOS LIVE (UNSAVED)"
     );
-    // Attempt 1 (+30 s): write fails -> attempts == 1.
-    t += PERSIST_RETRY_BACKOFFS_MS[0];
+    // Attempt 1 (+30 s): write fails -> attempts == 1, next == +60 s.
+    t += 30_000;
     sh2.now.set(t);
     app2.poll();
     assert_eq!(app2.open_sos.persist_retry_attempts(), 1);
+    assert_eq!(app2.open_sos.persist_retry_next_ms(), t + 60_000);
     assert!(app2.open_sos.is_ephemeral_sos());
 
-    // Attempt 2 (+60 s): write succeeds, commit_dual_slot() fails -> attempts == 2.
+    // Attempt 2 (+60 s): write succeeds, commit_dual_slot() fails -> attempts == 2, next == +120 s.
     ctrl2.fail_open_sos_write.set(false);
     ctrl2.fail_commit.set(true);
-    t += PERSIST_RETRY_BACKOFFS_MS[1];
+    t += 60_000;
     sh2.now.set(t);
     app2.poll();
     assert_eq!(app2.open_sos.persist_retry_attempts(), 2);
+    assert_eq!(app2.open_sos.persist_retry_next_ms(), t + 120_000);
     assert!(app2.open_sos.is_ephemeral_sos());
 
     // Attempt 3 (+120 s): write + commit succeed, BUT read-back decodes a STALE/MISMATCHED
-    // PersistedOpenState (different incident_id!) -> MUST reject & stay UNSAVED!
+    // PersistedOpenState with IDENTICAL `incident_id` and mismatched `open_epoch` -> MUST reject!
     ctrl2.fail_commit.set(false);
     let mut stale_st = app2.open_sos.persisted_state();
-    stale_st.incident_id[0] ^= 0xFF;
+    stale_st.open_epoch = stale_st.open_epoch.wrapping_sub(1).max(1);
+    if stale_st.open_epoch == app2.open_sos.persisted_state().open_epoch {
+        stale_st.open_epoch = stale_st.open_epoch.wrapping_add(1);
+    }
     *ctrl2.stale_open_sos_readback.borrow_mut() = Some(stale_st.encode().to_vec());
-    t += PERSIST_RETRY_BACKOFFS_MS[2];
+    t += 120_000;
     sh2.now.set(t);
     app2.poll();
     assert_eq!(
         app2.open_sos.persist_retry_attempts(),
         3,
-        "persist-retry MUST compare decoded read-back field-for-field against RAM"
+        "persist-retry MUST compare ALL decoded fields (not only incident_id) against RAM"
     );
+    assert_eq!(app2.open_sos.persist_retry_next_ms(), t + 240_000);
     assert!(app2.open_sos.is_ephemeral_sos());
     assert_eq!(
         core::str::from_utf8(&app2.headline[..app2.headline_len]).unwrap_or(""),
@@ -7868,11 +7973,12 @@ fn pr53_saved_recovery_key_mint_guard_fault_boot_trng_fail_and_persist_retry() {
     // Attempts 4 (+240 s) & 5 (+480 s): fail -> exhausted at 5, 0 further writes forever!
     *ctrl2.stale_open_sos_readback.borrow_mut() = None;
     ctrl2.fail_open_sos_write.set(true);
-    t += PERSIST_RETRY_BACKOFFS_MS[3];
+    t += 240_000;
     sh2.now.set(t);
     app2.poll();
     assert_eq!(app2.open_sos.persist_retry_attempts(), 4);
-    t += PERSIST_RETRY_BACKOFFS_MS[4];
+    assert_eq!(app2.open_sos.persist_retry_next_ms(), t + 480_000);
+    t += 480_000;
     sh2.now.set(t);
     app2.poll();
     assert_eq!(
@@ -7896,6 +8002,29 @@ fn pr53_saved_recovery_key_mint_guard_fault_boot_trng_fail_and_persist_retry() {
         writes_at_exhaust,
         "after 5th failed persist-retry, zero further open_sos writes until reboot"
     );
+    // D2: Cancel + re-arm a SECOND ephemeral SOS in the SAME boot after 5 failures ->
+    // `persist_retry_attempts` stays exhausted (0 further retry writes until reboot)!
+    ctrl2.fail_open_sos_write.set(true);
+    assert!(app2.cancel_sos_incident(t + 10_001_000));
+    assert!(app2.arm_sos_countdown(false, t + 10_002_000));
+    sh2.now.set(t + 10_012_500);
+    app2.poll();
+    assert!(app2.open_sos.is_distress_active());
+    assert!(app2.open_sos.is_ephemeral_sos());
+    assert_eq!(
+        app2.open_sos.persist_retry_next_ms(),
+        0,
+        "D2: persist-retry cap MUST be per boot, not reset on cancel + re-arm"
+    );
+    let writes_after_rearm = ctrl2.open_sos_writes.get();
+    ctrl2.fail_open_sos_write.set(false);
+    sh2.now.set(t + 11_000_000);
+    app2.poll();
+    assert_eq!(
+        ctrl2.open_sos_writes.get(),
+        writes_after_rearm,
+        "D2: re-armed ephemeral SOS after 5th boot failure must perform 0 retry writes"
+    );
     drop(app2);
 
     // 4. Verified read-back persist-retry SUCCESS -> clears UNSAVED banner, writes
@@ -7918,14 +8047,19 @@ fn pr53_saved_recovery_key_mint_guard_fault_boot_trng_fail_and_persist_retry() {
             ctrl: ctrl3.clone(),
         },
     );
+    // D4: USED_ROTATE_PENDING + commit_dual_slot() MUST be written immediately when K_rec activates!
+    let rec_commits_before = ctrl3.commit_after_rec_write.get();
     ctrl3.fail_open_sos_write.set(true);
     assert!(app3.arm_sos_countdown(false, 1_000));
     sh3.now.set(11_100);
     app3.poll();
     assert!(app3.open_sos.is_ephemeral_sos() && app3.open_sos.is_using_saved_rec_key());
+    assert!(
+        ctrl3.commit_after_rec_write.get() > rec_commits_before,
+        "D4: USED_ROTATE_PENDING write + commit_dual_slot() MUST fire immediately when K_rec is used"
+    );
     // Heal flash before first 30 s retry!
     ctrl3.fail_open_sos_write.set(false);
-    let rec_commits_before = ctrl3.commit_after_rec_write.get();
     sh3.now.set(11_100 + PERSIST_RETRY_BACKOFFS_MS[0]);
     app3.poll();
     assert!(
@@ -7935,10 +8069,6 @@ fn pr53_saved_recovery_key_mint_guard_fault_boot_trng_fail_and_persist_retry() {
     assert_eq!(
         core::str::from_utf8(&app3.headline[..app3.headline_len]).unwrap_or(""),
         "SOS ACTIVE"
-    );
-    assert!(
-        ctrl3.commit_after_rec_write.get() > rec_commits_before,
-        "Point 4(a): USED_ROTATE_PENDING write MUST be followed immediately by commit_dual_slot()"
     );
     let rec_marked = backing3
         .borrow()
@@ -7961,9 +8091,49 @@ fn pr53_saved_recovery_key_mint_guard_fault_boot_trng_fail_and_persist_retry() {
         app3.poll();
     }
     let _ = take_tx(&sh3);
+    // D3: Arming a SECOND healthy SOS in the SAME boot after persist-retry + cancel MUST leave
+    // K_rec behind (clear USING_SAVED_REC, advance open_id_gen, reset open_epoch = 1, derive
+    // fresh normal identity != krec1_pub)!
+    assert!(app3.arm_sos_countdown(false, 260_000));
+    sh3.now.set(270_500);
+    app3.poll();
+    assert!(app3.open_sos.is_distress_active());
+    assert!(!app3.open_sos.is_ephemeral_sos());
+    assert!(
+        !app3.open_sos.is_using_saved_rec_key(),
+        "D3: second healthy activation after retry + cancel must clear USING_SAVED_REC"
+    );
+    assert_ne!(
+        app3.open_sos.persisted_state().open_id_gen,
+        rec1.rec_gen,
+        "D3: second healthy activation must advance open_id_gen off rec_gen"
+    );
+    assert_eq!(app3.open_sos.persisted_state().open_epoch, 1);
+    sh3.now.set(270_700);
+    app3.poll();
+    let txs_d3 = take_tx(&sh3);
+    let d3_f = txs_d3.iter().find_map(|f| {
+        let p = parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).ok()?;
+        (p.kind == OPEN_KIND_DISTRESS && verify_open_signature(&p, f).is_ok()).then_some(p)
+    });
+    assert!(d3_f.is_some());
+    if let Some(p) = d3_f {
+        assert_ne!(
+            p.open_pub, krec1_pub,
+            "D3: second healthy activation in same boot MUST NOT reuse K_rec"
+        );
+    }
+    assert!(app3.cancel_sos_incident(275_000));
+    for step in 0..10 {
+        sh3.now.set(480_000 + step * 100);
+        app3.poll();
+    }
+    let _ = take_tx(&sh3);
     let mut rotated = false;
+    let mut rot_t = 500_000u64;
     for _ in 0..20_000 {
-        app3.poll_open_rec_mint_step();
+        app3.poll_open_rec_mint_step(rot_t);
+        rot_t += 100;
         if (app3.open_rec_state & OPEN_REC_STATE_READY) != 0 {
             rotated = true;
             break;
@@ -8074,7 +8244,7 @@ fn pr53_saved_recovery_key_mint_guard_fault_boot_trng_fail_and_persist_retry() {
         Led,
         NoopDisplay,
         ControllableSt {
-            backing: backing_txt_ok,
+            backing: backing_txt_ok.clone(),
             ctrl: ctrl_txt_ok.clone(),
         },
     );
@@ -8086,6 +8256,25 @@ fn pr53_saved_recovery_key_mint_guard_fault_boot_trng_fail_and_persist_retry() {
         "non-SOS Open TEXT on restore fault must use verified 12-bit K_rec"
     );
     assert_eq!(ctrl_txt_ok.open_sos_writes.get(), w_before);
+    // D4: Open TEXT using K_rec on a restore-failed boot MUST immediately persist
+    // USED_ROTATE_PENDING + commit_dual_slot() so the next healthy boot rotates K_rec!
+    let rec_after_txt = backing_txt_ok
+        .borrow()
+        .get(OPEN_REC_STORAGE_KEY)
+        .cloned()
+        .unwrap_or_default();
+    let Ok((rec_txt_marked, _)) = SavedRecoveryKeyRecord::decode_and_verify(&rec_after_txt) else {
+        panic!("open_rec.bin after Open TEXT use must verify");
+    };
+    assert_ne!(
+        rec_txt_marked.flags & OPEN_REC_FLAG_USED_ROTATE_PENDING,
+        0,
+        "D4: Open TEXT airing K_rec MUST write USED_ROTATE_PENDING immediately"
+    );
+    assert!(
+        ctrl_txt_ok.commit_after_rec_write.get() >= 1,
+        "D4: Open TEXT airing K_rec MUST mirror USED_ROTATE_PENDING via commit_dual_slot()"
+    );
     sh_txt_ok.now.set(5_200);
     app_txt_ok.poll();
     let txs_ok = take_tx(&sh_txt_ok);
@@ -8129,6 +8318,18 @@ fn pr53_saved_recovery_key_mint_guard_fault_boot_trng_fail_and_persist_retry() {
         !app_txt_bad.send_open_text("must fail without trng", false, 5_000),
         "non-SOS Open TEXT MUST fail closed if TRNG draw fails even when open_rec.bin is valid"
     );
+    assert!(
+        !app_txt_bad.open_sos.is_using_saved_rec_key(),
+        "failed Open TEXT TRNG guard must not enter USING_SAVED_REC"
+    );
+    sh_txt_bad.now.set(5_200);
+    app_txt_bad.poll();
+    assert!(
+        !take_tx(&sh_txt_bad)
+            .iter()
+            .any(|f| parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok()),
+        "failed Open TEXT TRNG guard must emit zero OPEN frames"
+    );
     drop(app_txt_bad);
 
     // 6. Corrupt open_rec.bin -> falls back immediately (0 ms wait) to PR #51 fresh floor-0 key!
@@ -8169,6 +8370,398 @@ fn pr53_saved_recovery_key_mint_guard_fault_boot_trng_fail_and_persist_retry() {
 
     // Silence unused-import warning if OpenSosEngine is only referenced via BenchApp.
     let _ = OpenSosEngine::new();
+}
+
+#[test]
+fn pr53_au01_cancel_then_reboot_all_three_paths_and_d5_beacon_only() {
+    use core::cell::Cell;
+    use kestrel_core::open::{
+        verify_open_signature, SavedRecoveryKeyRecord, OPEN_KIND_DISTRESS, OPEN_REC_STORAGE_KEY,
+    };
+    use kestrel_node::open_sos::{PersistedOpenState, OPEN_SOS_STORAGE_KEY};
+
+    #[derive(Clone)]
+    struct AuCtrl {
+        fail_open_sos_write: Rc<Cell<bool>>,
+        fail_commit: Rc<Cell<bool>>,
+        open_sos_writes: Rc<Cell<u32>>,
+    }
+    impl AuCtrl {
+        fn new() -> Self {
+            Self {
+                fail_open_sos_write: Rc::new(Cell::new(false)),
+                fail_commit: Rc::new(Cell::new(false)),
+                open_sos_writes: Rc::new(Cell::new(0)),
+            }
+        }
+    }
+    struct AuSt {
+        backing: Rc<RefCell<HashMap<String, std::vec::Vec<u8>>>>,
+        ctrl: AuCtrl,
+    }
+    impl SecureStorage for AuSt {
+        fn read(&self, key: &str, out: &mut [u8]) -> Result<usize, StorageError> {
+            let map = self.backing.borrow();
+            let Some(v) = map.get(key) else {
+                return Err(StorageError::NotFound);
+            };
+            if out.len() < v.len() {
+                return Err(StorageError::Io);
+            }
+            if let Some(dst) = out.get_mut(..v.len()) {
+                dst.copy_from_slice(v);
+            }
+            Ok(v.len())
+        }
+        fn write(&mut self, key: &str, value: &[u8]) -> Result<(), StorageError> {
+            if key == OPEN_SOS_STORAGE_KEY {
+                self.ctrl
+                    .open_sos_writes
+                    .set(self.ctrl.open_sos_writes.get().saturating_add(1));
+                if self.ctrl.fail_open_sos_write.get() {
+                    return Err(StorageError::Io);
+                }
+            }
+            self.backing
+                .borrow_mut()
+                .insert(key.to_string(), value.to_vec());
+            Ok(())
+        }
+    }
+    impl PersistentStorage for AuSt {
+        fn is_persistent(&self) -> bool {
+            true
+        }
+        fn generation(&self) -> u64 {
+            0
+        }
+        fn factory_reset(&mut self) -> Result<(), StorageError> {
+            self.backing.borrow_mut().clear();
+            Ok(())
+        }
+        fn factory_reset_flush_state(&self) -> storage::WipeFlushState {
+            storage::WipeFlushState::Complete
+        }
+        fn commit_dual_slot(&mut self) -> Result<(), StorageError> {
+            if self.ctrl.fail_commit.get() {
+                return Err(StorageError::Io);
+            }
+            Ok(())
+        }
+    }
+    struct TripRng {
+        inner: Rng,
+        fail: Rc<Cell<bool>>,
+    }
+    impl CryptoRng for TripRng {
+        fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
+            if self.fail.get() {
+                return Err(RngError);
+            }
+            self.inner.fill_bytes(dest)
+        }
+    }
+
+    #[inline(never)]
+    fn assert_reboot_stays_cancelled(
+        backing: Rc<RefCell<HashMap<String, std::vec::Vec<u8>>>>,
+        seed: u8,
+        label: &str,
+    ) {
+        let sh = Rc::new(Sh::default());
+        let app = BenchApp::init_persistent(
+            "T-DECK",
+            NodeRole::Client,
+            Bus(sh.clone()),
+            Sx126xHardwareConfig::default(),
+            Con(sh.clone()),
+            Rng([seed; 32], 0),
+            Clk(sh),
+            Led,
+            NoopDisplay,
+            AuSt {
+                backing,
+                ctrl: AuCtrl::new(),
+            },
+        );
+        assert!(
+            !app.open_sos.is_distress_active(),
+            "{label}: cancelled SOS MUST stay cancelled after reboot"
+        );
+    }
+
+    // Mint a valid 12-bit K_rec and seed a baseline flash map (region.bin + identity.bin + open_rec.bin).
+    let ed = [0x81u8; 32];
+    let xs = [0x82u8; 32];
+    let mut rec_opt = None;
+    for c in 0u32..16 {
+        if let Ok(Some(r)) =
+            SavedRecoveryKeyRecord::mint_slice_from_seeds(&ed, &xs, c * 4_096, 4_096)
+        {
+            rec_opt = Some(r);
+            break;
+        }
+    }
+    let Some(rec) = rec_opt else {
+        panic!("must mint K_rec");
+    };
+    let Ok((_, krec_id)) = SavedRecoveryKeyRecord::decode_and_verify(&rec.encode()) else {
+        panic!("minted K_rec must verify");
+    };
+    let krec1_pub = *krec_id.open_pub();
+    let base_map: HashMap<String, std::vec::Vec<u8>> = {
+        let b = Rc::new(RefCell::new(HashMap::new()));
+        b.borrow_mut()
+            .insert("region.bin".to_string(), std::vec![1u8]);
+        b.borrow_mut()
+            .insert(OPEN_REC_STORAGE_KEY.to_string(), rec.encode().to_vec());
+        let sh = Rc::new(Sh::default());
+        let _init = BenchApp::init_persistent(
+            "T-DECK",
+            NodeRole::Client,
+            Bus(sh.clone()),
+            Sx126xHardwareConfig::default(),
+            Con(sh.clone()),
+            Rng([0x19; 32], 0),
+            Clk(sh),
+            Led,
+            NoopDisplay,
+            AuSt {
+                backing: b.clone(),
+                ctrl: AuCtrl::new(),
+            },
+        );
+        let cloned = b.borrow().clone();
+        cloned
+    };
+
+    // 1. D5 ruling: NEW SOS activation when BOTH flash persistence AND TRNG fail (even with
+    //    valid open_rec.bin present!) MUST enter the fenced beacon-only TRNG-fault path
+    //    (disjoint seq 0x8000_0001, dm_window closed, non-K_rec identity, never airing K_rec).
+    #[inline(never)]
+    fn check_d5(base: &HashMap<String, std::vec::Vec<u8>>, krec1_pub: [u8; 32]) {
+        let backing_d5 = Rc::new(RefCell::new(base.clone()));
+        let ctrl_d5 = AuCtrl::new();
+        let sh_d5 = Rc::new(Sh::default());
+        let fail_rng_d5 = Rc::new(Cell::new(false));
+        let mut app_d5 = BenchApp::init_persistent(
+            "T-DECK",
+            NodeRole::Client,
+            Bus(sh_d5.clone()),
+            Sx126xHardwareConfig::default(),
+            Con(sh_d5.clone()),
+            TripRng {
+                inner: Rng([0x59; 32], 0),
+                fail: fail_rng_d5.clone(),
+            },
+            Clk(sh_d5.clone()),
+            Led,
+            NoopDisplay,
+            AuSt {
+                backing: backing_d5,
+                ctrl: ctrl_d5.clone(),
+            },
+        );
+        ctrl_d5.fail_open_sos_write.set(true);
+        fail_rng_d5.set(true);
+        assert!(app_d5.arm_sos_countdown(false, 1_000));
+        sh_d5.now.set(11_100);
+        app_d5.poll();
+        assert!(
+            app_d5.open_sos.is_distress_active(),
+            "D5: new activation with flash+TRNG fault must enter beacon-only SOS (not abort)"
+        );
+        assert!(app_d5.open_sos.is_trng_failed());
+        assert!(!app_d5.open_sos.is_using_saved_rec_key());
+        assert!(!app_d5.open_sos.is_ephemeral_sos());
+        assert!(!app_d5.open_sos.dm_window().is_open(11_200));
+        assert_eq!(
+            core::str::from_utf8(&app_d5.headline[..app_d5.headline_len]).unwrap_or(""),
+            "SOS LIVE (NO TRNG)"
+        );
+        sh_d5.now.set(11_300);
+        app_d5.poll();
+        let txs_d5 = take_tx(&sh_d5);
+        let d5_f = txs_d5.iter().find_map(|f| {
+            let p = parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).ok()?;
+            (p.kind == OPEN_KIND_DISTRESS && verify_open_signature(&p, f).is_ok()).then_some(p)
+        });
+        assert!(
+            d5_f.is_some(),
+            "D5: beacon-only new activation must emit verified DISTRESS beacon"
+        );
+        if let Some(p) = d5_f {
+            assert_ne!(
+                p.open_pub, krec1_pub,
+                "D5: TRNG-fault beacon-only MUST NOT air K_rec"
+            );
+            assert!(p.open_x25519.is_none());
+            assert_eq!(p.header.seq, 0x8000_0001);
+        }
+    }
+    check_d5(&base_map, krec1_pub);
+
+    // 2. AU-01 (option b) Path 0: original boot-resume write fault -> flash heals -> cancel -> reboot!
+    #[inline(never)]
+    fn check_au01_path0(base: &HashMap<String, std::vec::Vec<u8>>) {
+        let active_st = PersistedOpenState {
+            open_id_gen: 0,
+            mint_cursor_gen: 0,
+            open_epoch: 5,
+            incident_active: true,
+            incident_is_test: false,
+            incident_id: [0x77; 8],
+            secs_since_activation: 120,
+            assumed_region: None,
+            assumed_source: kestrel_node::open_sos::AssumedRegionSource::None,
+            rotation_lock_remaining_s: 3600,
+        };
+        let backing_au0 = Rc::new(RefCell::new(base.clone()));
+        backing_au0.borrow_mut().insert(
+            OPEN_SOS_STORAGE_KEY.to_string(),
+            active_st.encode().to_vec(),
+        );
+        let ctrl_au0 = AuCtrl::new();
+        ctrl_au0.fail_open_sos_write.set(true);
+        let sh_au0 = Rc::new(Sh::default());
+        let mut app_au0 = BenchApp::init_persistent(
+            "T-DECK",
+            NodeRole::Client,
+            Bus(sh_au0.clone()),
+            Sx126xHardwareConfig::default(),
+            Con(sh_au0.clone()),
+            Rng([0x71; 32], 0),
+            Clk(sh_au0),
+            Led,
+            NoopDisplay,
+            AuSt {
+                backing: backing_au0.clone(),
+                ctrl: ctrl_au0.clone(),
+            },
+        );
+        assert!(app_au0.open_sos.is_distress_active());
+        assert!(app_au0.open_sos.is_ephemeral_sos());
+        ctrl_au0.fail_open_sos_write.set(false);
+        assert!(app_au0.cancel_sos_incident(5_000));
+        drop(app_au0);
+        assert_reboot_stays_cancelled(backing_au0, 0x72, "AU-01 path 0 (boot-resume fault)");
+    }
+    check_au01_path0(&base_map);
+
+    // 3. AU-01 (option b) Path 1: activation write lands, commit_dual_slot() fails (kills M7!)
+    //    -> cancel -> reboot stays cancelled!
+    #[inline(never)]
+    fn check_au01_path1(base: &HashMap<String, std::vec::Vec<u8>>) {
+        let backing_au1 = Rc::new(RefCell::new(base.clone()));
+        let ctrl_au1 = AuCtrl::new();
+        let sh_au1 = Rc::new(Sh::default());
+        let mut app_au1 = BenchApp::init_persistent(
+            "T-DECK",
+            NodeRole::Client,
+            Bus(sh_au1.clone()),
+            Sx126xHardwareConfig::default(),
+            Con(sh_au1.clone()),
+            Rng([0x73; 32], 0),
+            Clk(sh_au1.clone()),
+            Led,
+            NoopDisplay,
+            AuSt {
+                backing: backing_au1.clone(),
+                ctrl: ctrl_au1.clone(),
+            },
+        );
+        ctrl_au1.fail_commit.set(true);
+        assert!(app_au1.arm_sos_countdown(false, 1_000));
+        sh_au1.now.set(11_100);
+        app_au1.poll();
+        assert!(app_au1.open_sos.is_distress_active());
+        assert!(
+            app_au1.open_sos.is_ephemeral_sos(),
+            "M7: activation commit_dual_slot() failure MUST enter ephemeral mode"
+        );
+        let raw_au1 = backing_au1
+            .borrow()
+            .get(OPEN_SOS_STORAGE_KEY)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            PersistedOpenState::decode(&raw_au1).is_ok_and(|s| s.incident_active),
+            "Path 1 setup: activate_incident write landed before commit failed"
+        );
+        assert!(app_au1.cancel_sos_incident(15_000));
+        drop(app_au1);
+        assert_reboot_stays_cancelled(backing_au1, 0x74, "AU-01 path 1 (activation commit fail)");
+    }
+    check_au01_path1(&base_map);
+
+    // 4. AU-01 (option b) Path 2: persist-retry write lands, commit fails -> stays ephemeral ->
+    //    cancel stops retries (kills cancel-not-stopping-retries mutant!) & clears flash -> reboot!
+    #[inline(never)]
+    fn check_au01_path2(base: &HashMap<String, std::vec::Vec<u8>>) {
+        let backing_au2 = Rc::new(RefCell::new(base.clone()));
+        let ctrl_au2 = AuCtrl::new();
+        let sh_au2 = Rc::new(Sh::default());
+        let mut app_au2 = BenchApp::init_persistent(
+            "T-DECK",
+            NodeRole::Client,
+            Bus(sh_au2.clone()),
+            Sx126xHardwareConfig::default(),
+            Con(sh_au2.clone()),
+            Rng([0x75; 32], 0),
+            Clk(sh_au2.clone()),
+            Led,
+            NoopDisplay,
+            AuSt {
+                backing: backing_au2.clone(),
+                ctrl: ctrl_au2.clone(),
+            },
+        );
+        ctrl_au2.fail_open_sos_write.set(true);
+        assert!(app_au2.arm_sos_countdown(false, 1_000));
+        sh_au2.now.set(11_100);
+        app_au2.poll();
+        assert!(app_au2.open_sos.is_ephemeral_sos());
+        // Retry attempt 1 (+30 s): write lands with incident_active == true, commit fails!
+        ctrl_au2.fail_open_sos_write.set(false);
+        ctrl_au2.fail_commit.set(true);
+        sh_au2.now.set(41_100);
+        app_au2.poll();
+        assert_eq!(app_au2.open_sos.persist_retry_attempts(), 1);
+        assert!(app_au2.open_sos.is_ephemeral_sos());
+        assert_ne!(app_au2.open_sos.persist_retry_next_ms(), 0);
+        let raw_au2 = backing_au2
+            .borrow()
+            .get(OPEN_SOS_STORAGE_KEY)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            PersistedOpenState::decode(&raw_au2).is_ok_and(|s| s.incident_active),
+            "Path 2 setup: persist-retry write landed before commit failed"
+        );
+        // Cancel stops pending retries & clears incident_active on flash!
+        ctrl_au2.fail_commit.set(false);
+        assert!(app_au2.cancel_sos_incident(45_000));
+        assert_eq!(
+            app_au2.open_sos.persist_retry_next_ms(),
+            0,
+            "cancel_sos_incident MUST clear persist_retry_next_ms"
+        );
+        let writes_post_cancel = ctrl_au2.open_sos_writes.get();
+        sh_au2.now.set(45_000 + 600_000);
+        app_au2.poll();
+        assert_eq!(
+            ctrl_au2.open_sos_writes.get(),
+            writes_post_cancel,
+            "cancelled ephemeral SOS must perform zero further persist-retry writes"
+        );
+        drop(app_au2);
+        assert_reboot_stays_cancelled(
+            backing_au2,
+            0x76,
+            "AU-01 path 2 (persist-retry partial write)",
+        );
+    }
+    check_au01_path2(&base_map);
 }
 
 #[test]
@@ -8437,7 +9030,21 @@ fn pr53_bench_app_two_fault_boot_rescuer_msg2_handler_end_to_end() {
             .unwrap_or_default();
         assert!(!m2_frame.is_empty(), "victim must emit rescue Msg2");
 
-        // Feed Msg2 to rescuer BenchApp -> routes through `handle_dm_handshake` HS_STAGE_MSG2
+        // Tamper test: flipping an authenticated header byte (`epoch` in bytes 6..HEADER_LEN) on
+        // Msg2 MUST fail verification, leave `pending_hs` intact, and NOT re-anchor!
+        let mut tampered_m2 = m2_frame.clone();
+        tampered_m2[HEADER_LEN - 5] ^= 0x01;
+        *r_sh.rx.borrow_mut() = tampered_m2;
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(base_ms + 1_700);
+        rescuer.poll();
+        assert!(
+            rescuer.pending_hs.is_some(),
+            "tampered open-rescue Msg2 header MUST fail authentication and leave pending_hs intact"
+        );
+
+        // Feed genuine Msg2 to rescuer BenchApp -> routes through `handle_dm_handshake` HS_STAGE_MSG2
         // -> `install_open_rescue_initiator_session_at` -> re-anchors ReplaySlot!
         *r_sh.rx.borrow_mut() = m2_frame;
         r_sh.irq.set(0x0002);

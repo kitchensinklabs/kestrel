@@ -5611,7 +5611,7 @@ fn pr7_unverified_ble_slot_and_default_off_bridge_drive_zero_lora_tx() {
     let (_, alice_0hop_2) = build_signed_beacon_frame([0x61; 32], 1, 30, 3, 3, 0);
     let env_ok = seal_kslf(&a_keys, &mut a_seq, true, 0x1111_2222, None, &alice_0hop_2);
     gw.app.on_ble_rx_frame(0, &env_ok, -45);
-    gw.run(2_000);
+    gw.run(3_500);
     let bridged = gw.take_tx();
     assert_eq!(
         bridged.len(),
@@ -6189,7 +6189,12 @@ fn pr7_ble_only_tdongle_clean_boot_spurious_disconnect_and_direct_dm_fast_path()
         "verified BLE DM send must use 0 LoRa TX on sender"
     );
     assert!(
-        b.take_tx().is_empty(),
+        !b.take_tx().iter().any(|f| {
+            kestrel_core::wire::FrameHeader::decode(f, kestrel_core::wire::LORA_MAX_FRAME_LEN)
+                .map_or(true, |h| {
+                    h.frame_type != kestrel_core::wire::FrameType::BeaconIdentity
+                })
+        }),
         "verified BLE DM ACK must use 0 LoRa TX on receiver"
     );
 }

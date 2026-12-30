@@ -503,6 +503,34 @@ fn pr53_open_id_gen_wrap_mask_preserves_both_halves() {
         assert_eq!(after.open_epoch, 1);
         assert_eq!(after.open_id_gen, expected_gen);
     }
+
+    // N4: `promote_minted_generation` MUST also preserve both halves when computing `mint_cursor_gen`
+    // (0x7FFF_FFFF -> 0, NEVER crossing into 0x8000_0000; 0xFFFF_FFFF -> OPEN_CORRUPT_GEN_BASE).
+    for &(start_gen, win_gen, expected_cursor) in &[
+        (0x7FFF_FFFEu32, 0x7FFF_FFFFu32, 0u32),
+        (0xFFFF_FFFEu32, 0xFFFF_FFFFu32, OPEN_CORRUPT_GEN_BASE),
+    ] {
+        let mut store = MemStore::default();
+        let st = PersistedOpenState {
+            open_id_gen: start_gen,
+            mint_cursor_gen: start_gen,
+            open_epoch: 1,
+            incident_active: false,
+            incident_is_test: false,
+            incident_id: [0; 8],
+            secs_since_activation: 0,
+            assumed_region: None,
+            assumed_source: kestrel_node::open_sos::AssumedRegionSource::None,
+            rotation_lock_remaining_s: 0,
+        };
+        store.write(OPEN_SOS_STORAGE_KEY, &st.encode()).unwrap();
+        let mut rng = ZeroRng;
+        let mut eng = OpenSosEngine::boot_from_storage(&mut store, &mut rng, 1_000).unwrap();
+        assert!(eng.promote_minted_generation(win_gen, &mut store).unwrap());
+        let after = eng.persisted_state();
+        assert_eq!(after.open_id_gen, win_gen);
+        assert_eq!(after.mint_cursor_gen, expected_cursor);
+    }
 }
 
 #[test]
@@ -541,10 +569,6 @@ fn pr53_rescuer_two_fault_boots_epoch2_lt_epoch1_reanchor_and_reboot() {
     let v_open_id = *k_rec.open_src_id();
     let r_nid = *rescuer_id.node_id();
     let inc = [0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22];
-
-    let epoch_1: u16 = 0xE000;
-    let epoch_2: u16 = 0x9000; // Strictly < epoch_1!
-    assert!(epoch_2 < epoch_1);
 
     let do_rescue_hs = |ep_victim: u16,
                         msg2_seq: u32,
@@ -619,228 +643,260 @@ fn pr53_rescuer_two_fault_boots_epoch2_lt_epoch1_reanchor_and_reboot() {
         (s_r, s_v)
     };
 
-    // --- Fault Boot #1: victim at epoch_1 = 0xE000 ---
-    let mut rescuer: KestrelNode<16, 8, 2> =
-        KestrelNode::new(mk_rescuer_id(), NodeRole::Client, 1, 1000).unwrap();
-    let mut victim1: KestrelNode<16, 8, 2> =
-        KestrelNode::new(mk_victim_priv(), NodeRole::Leaf, 1, 1000).unwrap();
-    victim1.set_open_identity(Some(v_open_id), epoch_1);
-    let (s_r1, s_v1) = do_rescue_hs(epoch_1, 10, [0x71; 32], [0x72; 32]);
-    rescuer
-        .install_open_rescue_initiator_session_at(v_open_id, s_r1, epoch_1, 10, 1_000)
-        .unwrap();
-    victim1
-        .install_open_rescue_dm_session(r_nid, 1, s_v1, 1_000)
-        .unwrap();
-    victim1.set_sos_protected_peers([Some(r_nid), None]);
-    for _ in 0..11 {
-        let _ = victim1.alloc_open_rescue_seq().unwrap();
-    }
-
-    // Victim Boot #1 sends DM_DATA + rescuer sends DM_DATA -> victim emits ACK_RECEIPT.
-    let mut dm_b1 = [0u8; LORA_MAX_FRAME_LEN];
-    let dm_b1_len = victim1
-        .send_sos_rescue_dm(r_nid, b"boot1-status", 3, false, None, 1_500, &mut dm_b1)
-        .unwrap();
-    let mut pt = [0u8; 255];
-    let mut ack = [0u8; 255];
-    let mut rly = [0u8; 255];
-    let rep1 = rescuer.on_rx_frame(&dm_b1[..dm_b1_len], 6.0, 2_000, &mut pt, &mut ack, &mut rly);
-    assert!(matches!(rep1.event, RxEvent::DmDelivered { src_id, .. } if src_id == v_open_id));
-
-    // Also capture a Boot #1 ACK_RECEIPT from victim1 to rescuer.
-    let mut r_dm = [0u8; LORA_MAX_FRAME_LEN];
-    let r_dm_len = rescuer
-        .send_dm_directed(
-            v_open_id, b"hold-on", 3, true, false, None, 2_500, false, &mut r_dm,
-        )
-        .unwrap();
-    let v_rep1 = victim1.on_rx_frame(&r_dm[..r_dm_len], 6.0, 2_600, &mut pt, &mut ack, &mut rly);
-    assert!(v_rep1.ack_len > 0);
-    let ack_b1 = ack[..v_rep1.ack_len].to_vec();
-    let r_ack1 = rescuer.on_rx_frame(&ack_b1, 6.0, 2_700, &mut pt, &mut ack, &mut rly);
-    assert!(matches!(r_ack1.event, RxEvent::AckVerified(_)));
-
-    // Persist rescuer replay table & simulate a rescuer reboot between Boot #1 and Boot #2!
-    let mut rescuer_store = MemStore::default();
-    assert!(rescuer.replay_needs_persist());
-    rescuer.save_replay_table(&mut rescuer_store).unwrap();
-    let mut rescuer_rebooted: KestrelNode<16, 8, 2> =
-        KestrelNode::new(mk_rescuer_id(), NodeRole::Client, 2, 1000).unwrap();
-    assert_eq!(
-        rescuer_rebooted
-            .load_replay_table(&mut rescuer_store)
-            .unwrap(),
-        1
-    );
-
-    // --- Fault Boot #2: victim under SAME K_rec at epoch_2 = 0x9000 (< epoch_1) ---
-    let mut victim2: KestrelNode<16, 8, 2> =
-        KestrelNode::new(mk_victim_priv(), NodeRole::Leaf, 1, 1000).unwrap();
-    victim2.set_open_identity(Some(v_open_id), epoch_2);
-    let (s_r2_no_reanchor, s_v2_no_reanchor) = do_rescue_hs(epoch_2, 20, [0x81; 32], [0x82; 32]);
-    // Control proof: WITHOUT re-anchor (plain `install_dm_session_at`), Boot #2 DM_DATA at
-    // epoch_2 < epoch_1 is dropped as `DropReason::Replay` on the rebooted rescuer!
-    let mut rescuer_without_fix: KestrelNode<16, 8, 2> =
-        KestrelNode::new(mk_rescuer_id(), NodeRole::Client, 2, 1000).unwrap();
-    rescuer_without_fix
-        .load_replay_table(&mut rescuer_store)
-        .unwrap();
-    rescuer_without_fix
-        .install_dm_session_at(v_open_id, s_r2_no_reanchor, 10_000)
-        .unwrap();
-    victim2
-        .install_open_rescue_dm_session(r_nid, 2, s_v2_no_reanchor, 10_000)
-        .unwrap();
-    victim2.set_sos_protected_peers([Some(r_nid), None]);
-    let mut dm_b2_ctrl = [0u8; LORA_MAX_FRAME_LEN];
-    let dm_b2_ctrl_len = victim2
-        .send_sos_rescue_dm(
-            r_nid,
-            b"boot2-dropped",
-            3,
-            false,
-            None,
-            10_500,
-            &mut dm_b2_ctrl,
-        )
-        .unwrap();
-    let rep_ctrl = rescuer_without_fix.on_rx_frame(
-        &dm_b2_ctrl[..dm_b2_ctrl_len],
-        6.0,
-        10_600,
-        &mut pt,
-        &mut ack,
-        &mut rly,
-    );
-    assert_eq!(rep_ctrl.event, RxEvent::Dropped(DropReason::Replay));
-
-    // Now test WITH `install_open_rescue_initiator_session_at` on BOTH in-RAM rescuer AND
-    // rebooted rescuer!
-    for (idx, r_node) in [&mut rescuer, &mut rescuer_rebooted]
-        .into_iter()
+    // Exercise two distinct (epoch_1, epoch_2) fault-boot pairs with epoch_2 < epoch_1
+    // (mid-range and boundary 0xFFFF -> 0x8000) so the test does not rely on a single constant pair.
+    for (pair_idx, &(epoch_1, epoch_2)) in [(0xE000u16, 0x9000u16), (0xFFFFu16, 0x8000u16)]
+        .iter()
         .enumerate()
     {
-        let mut v2: KestrelNode<16, 8, 2> =
+        assert!(epoch_2 < epoch_1);
+        let salt = (pair_idx as u8).wrapping_mul(16);
+
+        // --- Fault Boot #1: victim at epoch_1 ---
+        let mut rescuer: KestrelNode<16, 8, 2> =
+            KestrelNode::new(mk_rescuer_id(), NodeRole::Client, 1, 1000).unwrap();
+        let mut victim1: KestrelNode<16, 8, 2> =
             KestrelNode::new(mk_victim_priv(), NodeRole::Leaf, 1, 1000).unwrap();
-        v2.set_open_identity(Some(v_open_id), epoch_2);
-        let (s_r2, s_v2) = do_rescue_hs(
-            epoch_2,
-            30 + idx as u32,
-            [0x91 + idx as u8; 32],
-            [0x95 + idx as u8; 32],
+        victim1.set_open_identity(Some(v_open_id), epoch_1);
+        let (s_r1, s_v1) = do_rescue_hs(
+            epoch_1,
+            10 + u32::from(salt),
+            [0x71u8.wrapping_add(salt); 32],
+            [0x72u8.wrapping_add(salt); 32],
         );
-        r_node.clear_replay_dirty();
-        r_node
+        rescuer
             .install_open_rescue_initiator_session_at(
                 v_open_id,
-                s_r2,
-                epoch_2,
-                30 + idx as u32,
-                20_000,
+                s_r1,
+                epoch_1,
+                10 + u32::from(salt),
+                1_000,
             )
             .unwrap();
-        assert!(
-            r_node.replay_needs_persist(),
-            "re-anchor must mark replay_dirty for flash persistence"
-        );
-        v2.install_open_rescue_dm_session(r_nid, 2, s_v2, 20_000)
+        victim1
+            .install_open_rescue_dm_session(r_nid, 1, s_v1, 1_000)
             .unwrap();
-        v2.set_sos_protected_peers([Some(r_nid), None]);
-
-        // Boot #2 DM_DATA at epoch_2 < epoch_1 MUST succeed!
-        for _ in 0..(31 + idx) {
-            let _ = v2.alloc_open_rescue_seq().unwrap();
+        victim1.set_sos_protected_peers([Some(r_nid), None]);
+        for _ in 0..(11 + usize::from(salt)) {
+            let _ = victim1.alloc_open_rescue_seq().unwrap();
         }
-        let mut dm_b2 = [0u8; LORA_MAX_FRAME_LEN];
-        let dm_b2_len = v2
-            .send_sos_rescue_dm(r_nid, b"boot2-alive", 3, false, None, 20_500, &mut dm_b2)
-            .unwrap();
-        let rep2 = r_node.on_rx_frame(
-            &dm_b2[..dm_b2_len],
-            6.0,
-            20_600,
-            &mut pt,
-            &mut ack,
-            &mut rly,
-        );
-        assert!(
-            matches!(rep2.event, RxEvent::DmDelivered { src_id, .. } if src_id == v_open_id),
-            "Boot #2 DM_DATA at epoch_2 < epoch_1 must succeed after re-anchor (case {idx})"
-        );
 
-        // Boot #2 ACK_RECEIPT at epoch_2 < epoch_1 MUST succeed!
-        let mut r_dm2 = [0u8; LORA_MAX_FRAME_LEN];
-        let r_dm2_len = r_node
+        // Victim Boot #1 sends DM_DATA + rescuer sends DM_DATA -> victim emits ACK_RECEIPT.
+        let mut dm_b1 = [0u8; LORA_MAX_FRAME_LEN];
+        let dm_b1_len = victim1
+            .send_sos_rescue_dm(r_nid, b"boot1-status", 3, false, None, 1_500, &mut dm_b1)
+            .unwrap();
+        let mut pt = [0u8; 255];
+        let mut ack = [0u8; 255];
+        let mut rly = [0u8; 255];
+        let rep1 =
+            rescuer.on_rx_frame(&dm_b1[..dm_b1_len], 6.0, 2_000, &mut pt, &mut ack, &mut rly);
+        assert!(matches!(rep1.event, RxEvent::DmDelivered { src_id, .. } if src_id == v_open_id));
+
+        // Also capture a Boot #1 ACK_RECEIPT from victim1 to rescuer.
+        let mut r_dm = [0u8; LORA_MAX_FRAME_LEN];
+        let r_dm_len = rescuer
             .send_dm_directed(
-                v_open_id,
-                b"copy-boot2",
-                3,
-                true,
-                false,
-                None,
-                20_700,
-                false,
-                &mut r_dm2,
+                v_open_id, b"hold-on", 3, true, false, None, 2_500, false, &mut r_dm,
             )
             .unwrap();
-        let v_rep2 = v2.on_rx_frame(
-            &r_dm2[..r_dm2_len],
-            6.0,
-            20_800,
-            &mut pt,
-            &mut ack,
-            &mut rly,
-        );
-        assert!(v_rep2.ack_len > 0);
-        let ack_b2 = ack[..v_rep2.ack_len].to_vec();
-        let r_ack2 = r_node.on_rx_frame(&ack_b2, 6.0, 20_900, &mut pt, &mut ack, &mut rly);
-        assert!(
-            matches!(r_ack2.event, RxEvent::AckVerified(_)),
-            "Boot #2 ACK_RECEIPT at epoch_2 < epoch_1 must succeed after re-anchor (case {idx})"
+        let v_rep1 =
+            victim1.on_rx_frame(&r_dm[..r_dm_len], 6.0, 2_600, &mut pt, &mut ack, &mut rly);
+        assert!(v_rep1.ack_len > 0);
+        let ack_b1 = ack[..v_rep1.ack_len].to_vec();
+        let r_ack1 = rescuer.on_rx_frame(&ack_b1, 6.0, 2_700, &mut pt, &mut ack, &mut rly);
+        assert!(matches!(r_ack1.event, RxEvent::AckVerified(_)));
+
+        // Persist rescuer replay table & simulate a rescuer reboot between Boot #1 and Boot #2!
+        let mut rescuer_store = MemStore::default();
+        assert!(rescuer.replay_needs_persist());
+        rescuer.save_replay_table(&mut rescuer_store).unwrap();
+        let mut rescuer_rebooted: KestrelNode<16, 8, 2> =
+            KestrelNode::new(mk_rescuer_id(), NodeRole::Client, 2, 1000).unwrap();
+        assert_eq!(
+            rescuer_rebooted
+                .load_replay_table(&mut rescuer_store)
+                .unwrap(),
+            1
         );
 
-        // Safety property (2): captured Boot #1 DM_DATA and ACK_RECEIPT at epoch_1 > epoch_2
-        // MUST fail AuthFailed (zero Boot #1 keys survived) and MUST NOT pollute the re-anchored
-        // ReplayWindow!
-        let replay_dm1 = r_node.on_rx_frame(
-            &dm_b1[..dm_b1_len],
-            6.0,
-            21_000,
-            &mut pt,
-            &mut ack,
-            &mut rly,
+        // --- Fault Boot #2: victim under SAME K_rec at epoch_2 (< epoch_1) ---
+        let mut victim2: KestrelNode<16, 8, 2> =
+            KestrelNode::new(mk_victim_priv(), NodeRole::Leaf, 1, 1000).unwrap();
+        victim2.set_open_identity(Some(v_open_id), epoch_2);
+        let (s_r2_no_reanchor, s_v2_no_reanchor) = do_rescue_hs(
+            epoch_2,
+            20 + u32::from(salt),
+            [0x81u8.wrapping_add(salt); 32],
+            [0x82u8.wrapping_add(salt); 32],
         );
-        assert_eq!(replay_dm1.event, RxEvent::Dropped(DropReason::AuthFailed));
-        let replay_ack1 = r_node.on_rx_frame(&ack_b1, 6.0, 21_100, &mut pt, &mut ack, &mut rly);
-        assert_eq!(replay_ack1.event, RxEvent::Dropped(DropReason::AuthFailed));
-
-        // Subsequent Boot #2 DM_DATA at epoch_2 STILL succeeds (window was NOT polluted to epoch_1)!
-        let mut dm_b2_next = [0u8; LORA_MAX_FRAME_LEN];
-        let dm_b2_next_len = v2
+        // Control proof: WITHOUT re-anchor (plain `install_dm_session_at`), Boot #2 DM_DATA at
+        // epoch_2 < epoch_1 is dropped as `DropReason::Replay` on the rebooted rescuer!
+        let mut rescuer_without_fix: KestrelNode<16, 8, 2> =
+            KestrelNode::new(mk_rescuer_id(), NodeRole::Client, 2, 1000).unwrap();
+        rescuer_without_fix
+            .load_replay_table(&mut rescuer_store)
+            .unwrap();
+        rescuer_without_fix
+            .install_dm_session_at(v_open_id, s_r2_no_reanchor, 10_000)
+            .unwrap();
+        victim2
+            .install_open_rescue_dm_session(r_nid, 2, s_v2_no_reanchor, 10_000)
+            .unwrap();
+        victim2.set_sos_protected_peers([Some(r_nid), None]);
+        let mut dm_b2_ctrl = [0u8; LORA_MAX_FRAME_LEN];
+        let dm_b2_ctrl_len = victim2
             .send_sos_rescue_dm(
                 r_nid,
-                b"boot2-still-ok",
+                b"boot2-dropped",
                 3,
                 false,
                 None,
-                21_200,
-                &mut dm_b2_next,
+                10_500,
+                &mut dm_b2_ctrl,
             )
             .unwrap();
-        let rep2_next = r_node.on_rx_frame(
-            &dm_b2_next[..dm_b2_next_len],
+        let rep_ctrl = rescuer_without_fix.on_rx_frame(
+            &dm_b2_ctrl[..dm_b2_ctrl_len],
             6.0,
-            21_300,
+            10_600,
             &mut pt,
             &mut ack,
             &mut rly,
         );
-        assert!(matches!(
-            rep2_next.event,
-            RxEvent::DmDelivered { src_id, .. } if src_id == v_open_id
-        ));
+        assert_eq!(rep_ctrl.event, RxEvent::Dropped(DropReason::Replay));
+
+        // Now test WITH `install_open_rescue_initiator_session_at` on BOTH in-RAM rescuer AND
+        // rebooted rescuer!
+        for (idx, r_node) in [&mut rescuer, &mut rescuer_rebooted]
+            .into_iter()
+            .enumerate()
+        {
+            let mut v2: KestrelNode<16, 8, 2> =
+                KestrelNode::new(mk_victim_priv(), NodeRole::Leaf, 1, 1000).unwrap();
+            v2.set_open_identity(Some(v_open_id), epoch_2);
+            let (s_r2, s_v2) = do_rescue_hs(
+                epoch_2,
+                30 + u32::from(salt) + idx as u32,
+                [0x91u8.wrapping_add(salt).wrapping_add(idx as u8); 32],
+                [0x95u8.wrapping_add(salt).wrapping_add(idx as u8); 32],
+            );
+            r_node.clear_replay_dirty();
+            r_node
+                .install_open_rescue_initiator_session_at(
+                    v_open_id,
+                    s_r2,
+                    epoch_2,
+                    30 + u32::from(salt) + idx as u32,
+                    20_000,
+                )
+                .unwrap();
+            assert!(
+                r_node.replay_needs_persist(),
+                "re-anchor must mark replay_dirty for flash persistence"
+            );
+            v2.install_open_rescue_dm_session(r_nid, 2, s_v2, 20_000)
+                .unwrap();
+            v2.set_sos_protected_peers([Some(r_nid), None]);
+
+            // Boot #2 DM_DATA at epoch_2 < epoch_1 MUST succeed!
+            for _ in 0..(31 + usize::from(salt) + idx) {
+                let _ = v2.alloc_open_rescue_seq().unwrap();
+            }
+            let mut dm_b2 = [0u8; LORA_MAX_FRAME_LEN];
+            let dm_b2_len = v2
+                .send_sos_rescue_dm(r_nid, b"boot2-alive", 3, false, None, 20_500, &mut dm_b2)
+                .unwrap();
+            let rep2 = r_node.on_rx_frame(
+                &dm_b2[..dm_b2_len],
+                6.0,
+                20_600,
+                &mut pt,
+                &mut ack,
+                &mut rly,
+            );
+            assert!(
+                matches!(rep2.event, RxEvent::DmDelivered { src_id, .. } if src_id == v_open_id),
+                "Boot #2 DM_DATA at epoch_2 < epoch_1 must succeed after re-anchor (pair {pair_idx} case {idx})"
+            );
+
+            // Boot #2 ACK_RECEIPT at epoch_2 < epoch_1 MUST succeed!
+            let mut r_dm2 = [0u8; LORA_MAX_FRAME_LEN];
+            let r_dm2_len = r_node
+                .send_dm_directed(
+                    v_open_id,
+                    b"copy-boot2",
+                    3,
+                    true,
+                    false,
+                    None,
+                    20_700,
+                    false,
+                    &mut r_dm2,
+                )
+                .unwrap();
+            let v_rep2 = v2.on_rx_frame(
+                &r_dm2[..r_dm2_len],
+                6.0,
+                20_800,
+                &mut pt,
+                &mut ack,
+                &mut rly,
+            );
+            assert!(v_rep2.ack_len > 0);
+            let ack_b2 = ack[..v_rep2.ack_len].to_vec();
+            let r_ack2 = r_node.on_rx_frame(&ack_b2, 6.0, 20_900, &mut pt, &mut ack, &mut rly);
+            assert!(
+                matches!(r_ack2.event, RxEvent::AckVerified(_)),
+                "Boot #2 ACK_RECEIPT at epoch_2 < epoch_1 must succeed after re-anchor (pair {pair_idx} case {idx})"
+            );
+
+            // Safety property (2): captured Boot #1 DM_DATA and ACK_RECEIPT at epoch_1 > epoch_2
+            // MUST fail AuthFailed (zero Boot #1 keys survived) and MUST NOT pollute the re-anchored
+            // ReplayWindow!
+            let replay_dm1 = r_node.on_rx_frame(
+                &dm_b1[..dm_b1_len],
+                6.0,
+                21_000,
+                &mut pt,
+                &mut ack,
+                &mut rly,
+            );
+            assert_eq!(replay_dm1.event, RxEvent::Dropped(DropReason::AuthFailed));
+            let replay_ack1 = r_node.on_rx_frame(&ack_b1, 6.0, 21_100, &mut pt, &mut ack, &mut rly);
+            assert_eq!(replay_ack1.event, RxEvent::Dropped(DropReason::AuthFailed));
+
+            // Subsequent Boot #2 DM_DATA at epoch_2 STILL succeeds (window was NOT polluted to epoch_1)!
+            let mut dm_b2_next = [0u8; LORA_MAX_FRAME_LEN];
+            let dm_b2_next_len = v2
+                .send_sos_rescue_dm(
+                    r_nid,
+                    b"boot2-still-ok",
+                    3,
+                    false,
+                    None,
+                    21_200,
+                    &mut dm_b2_next,
+                )
+                .unwrap();
+            let rep2_next = r_node.on_rx_frame(
+                &dm_b2_next[..dm_b2_next_len],
+                6.0,
+                21_300,
+                &mut pt,
+                &mut ack,
+                &mut rly,
+            );
+            assert!(matches!(
+                rep2_next.event,
+                RxEvent::DmDelivered { src_id, .. } if src_id == v_open_id
+            ));
+        }
     }
+
+    let mut rescuer: KestrelNode<16, 8, 2> =
+        KestrelNode::new(mk_rescuer_id(), NodeRole::Client, 1, 1000).unwrap();
+    let epoch_2: u16 = 0x9000;
 
     // Fail-closed preconditions on `install_open_rescue_initiator_session_at`:
     // 1. Non-rescue normal initiator session rejected!
