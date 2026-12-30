@@ -70,7 +70,7 @@ This exact 20-byte slice (`&frame[6..26]`) is authenticated verbatim as part of 
 | `6` | `ver_type` | `u8` | Bits `7..4`: protocol `version` (`0x1` for Kestrel v1; any other value -> DROP). Bits `3..0`: `frame_type` (see §2.3). |
 | `7` | `imm_flags` | `u8` | Bits `0..2`: `hop_start` (`0..7`). Bit `3`: `want_ack` (`0x08`). Bit `4`: `ok_to_bridge` (`0x10`). Bit `5`: `is_broadcast` (`0x20`). Bits `6..7`: `qos_class` (`0`=Background, `1`=Normal, `2`=High, `3`=Urgent). |
 | `8..15` | `src_id` | `[u8; 8]` | 64-bit cryptographic `NodeId` of originator (`RFC-0003 §2`). MUST NOT be `0x00*8` or `0xFF*8` (else DROP). |
-| `16..19` | `dst_tag` | `[u8; 4]` | Unicast (`DM_*`, `ACK_RECEIPT`, `LINK_CONTROL`): `dst_id[0..4]`. Group (`GROUP_DATA`): `BLAKE2s-256("kestrel-v1-group-tag" \|\| group_id)[0..4]`. Broadcast Beacon: `0xFFFFFFFF`. Open/SOS (`OPEN`): `OPEN_TAG = BLAKE2s-256("kestrel-v1-open-tag")[0..4] = [0x75, 0x63, 0x78, 0x42]`. |
+| `16..19` | `dst_tag` | `[u8; 4]` | Unicast (`DM_*`, `ACK_RECEIPT`): `dst_id[0..4]`. Group (`GROUP_DATA`): `BLAKE2s-256("kestrel-v1-group-tag" \|\| group_id)[0..4]`. Broadcast (`BEACON_IDENTITY`, `LINK_CONTROL`): `0xFFFFFFFF`. Open/SOS (`OPEN`): `OPEN_TAG = BLAKE2s-256("kestrel-v1-open-tag")[0..4] = [0x75, 0x63, 0x78, 0x42]`. |
 | `20..21` | `epoch` | `u16` LE | Originator's persisted monotonic epoch counter (`1..65535`). `epoch == 0` is INVALID and MUST be dropped on RX. |
 | `22..25` | `seq` | `u32` LE | Originator's monotonic per-epoch sequence counter (`1..2^32-1`). `seq == 0` is INVALID and MUST be dropped on RX. |
 
@@ -82,10 +82,16 @@ This exact 20-byte slice (`&frame[6..26]`) is authenticated verbatim as part of 
 | `0x1` | `DM_HANDSHAKE` | `0` (required) | `stage(1)` (`1`=Msg1, `2`=Msg2) \|\| Noise_IK body. Standard node-identity: `123 B` Msg1 (`96 B` body) / `75 B` Msg2 (`48 B` body). Post-SOS `open_x25519` rescue (`RFC-0003 §6.4`): `dst_tag = victim_open_src_id[0..4]`, `219 B` Msg1 (`192 B` body: `e(32) \|\| enc(s)(48) \|\| enc(ed_pub \|\| bind_sig)(112)`) / `75 B` Msg2 (`src_id = victim_open_src_id`, `48 B` body) | Up to 229 B Noise frame (`123 B` std / `219 B` rescue Msg1) |
 | `0x2` | `DM_DATA` | `0` (required) | `ratchet_hdr(4 or 36) \|\| ciphertext \|\| tag(16)` | 1..209 B (sym) / 1..177 B (DH) |
 | `0x3` | `BEACON_IDENTITY` | `1` (required) | `ed25519_pub(32) \|\| x25519_pub(32) \|\| meta_cbor(0..101) \|\| ed25519_sig(64)` | 0..101 B metadata |
-| `0x4` | `ACK_RECEIPT` | `0` (required) | `ciphertext(ack_body) \|\| tag(16)` | Fixed 10–24 B plaintext |
-| `0x5` | `LINK_CONTROL` | `0` or `1` | `probe_body(1) \|\| ed25519_sig(64)` (91 B total; `hop_start == 0, hop_limit == 0` required) | 1 B probe type (`0x01`) + 64 B Ed25519 sig |
+| `0x4` | `ACK_RECEIPT` | `0` (required) | `ciphertext(ack_body) \|\| tag(16)` | Fixed 10 B plaintext (52 B frame; layout in `RFC-0003 §4`) |
+| `0x5` | `LINK_CONTROL` | `1` | `role_byte(1) \|\| ed25519_sig(64)` (91 B total; `hop_start == 0, hop_limit == 0` required; signed, not AEAD-encrypted) | 1 B role byte + 64 B Ed25519 sig (§2.3.1) |
 | `0x6` | `OPEN` | `1` (required) | Fixed-layout v1 Open/SOS core + optional blocks + `ext` + UTF-8 `text` + `[open_x25519(32)] \|\| open_pub(32) \|\| ed25519_sig(64)` (§2.4) | Up to 255 B LoRa MTU (`DISTRESS`); 141..255 B total |
 | `0x7..0xF` | Reserved | — | MUST be dropped by v1 nodes | — |
+
+#### 2.3.1 `LINK_CONTROL` encoding
+`LINK_CONTROL` is a 1-hop link probe signed with the sender's Ed25519 identity key. It carries no AEAD tag and has no `domain_id` (§3.1).
+- **Header (as sent):** `is_broadcast = 1`, `dst_tag = 0xFFFFFFFF`, `hop_start = 0`, `hop_limit = 0`, `qos_class = 0`, `want_ack = 0`, `ok_to_bridge = 0`. Receivers MUST drop a `LINK_CONTROL` frame unless `hop_start == 0 && hop_limit == 0` and the body is exactly 65 B.
+- **Body:** `role_byte(1) || ed25519_sig(64)`. `role_byte` is the sender's role: `0` Leaf, `1` Client, `2` RouterBackbone, `3` RouterFill. Receivers map `0` to `Leaf` and any non-zero value to `Relay` (`RFC-0004 §2.3`).
+- **Signed transcript:** `ed25519_sig = Sign(ed_priv, "kestrel-v1-link" (15 B) || frame[6..26] (20 B) || role_byte (1 B))`, verified with `verify_strict` against the sender's known `ed_pub`.
 
 **Strict Header Cross-Field Validation (Pre-Crypto Gate):**
 Receivers MUST reject frames before allocating crypto or dedup state if any of the following fail:
@@ -139,9 +145,9 @@ Receivers MUST reject frames before allocating crypto or dedup state if any of t
 | Other `0x05..=0x7F` | Unknown Non-Urgent | `0` | `0` or `1` | `<= 3` | Verified frames relayed within TEXT/OPEN budget; not rendered |
 | Other `0x85..=0xFF` | Unknown Urgent | `1` | `3` (Urgent) | `<= 7` | Verified frames relayed within DISTRESS budget; shown as "unknown distress-class message" |
 
-**Exact LoRa Byte Budgets (`26 B header + 19 B prefix + 32 B open_pub + 64 B sig = 141 B` base):**
-- `TEXT` (no optional blocks): `141 B` overhead (`81 B` text at `222 B` cap; `114 B` at `255 B` MTU).
-- `DISTRESS` with position (`16 B`) + `gps_utc` (`4 B`): `161 B` without DH (`61 B` text at `222 B`, `94 B` at `255 B`), `193 B` with `open_x25519` (`62 B` text at `255 B`; `58 B` with `4 B` `challenge_echo`).
+**Exact LoRa Byte Budgets (`26 B header + 19 B prefix + 32 B open_pub + 64 B sig = 141 B` base).** Every `OPEN` sub-type, including `TEXT`, `URGENT` and `INTERROGATE`, is bounded only by the `255 B` LoRa MTU; v1 defines no smaller cap.
+- `TEXT` (no optional blocks): `141 B` overhead (`114 B` text at the `255 B` MTU).
+- `DISTRESS` with position (`16 B`) + `gps_utc` (`4 B`): `161 B` without DH (`94 B` text at `255 B`), `193 B` with `open_x25519` (`62 B` text at `255 B`; `58 B` with `4 B` `challenge_echo`).
 - `DISTRESS_KEY` companion (no pos/gps/echo/text, `HAS_DH_KEY = 1`): `173 B` (`229 ms` on `US500/SF9`, `914 ms` on `EU125/SF9`).
 
 ---
@@ -162,7 +168,7 @@ Because every sender uses a **unique per-sender key** (directional Noise/ratchet
 
 ### 3.2 Implicit Full-Width AAD
 To bind full recipient/group identifiers without spending 8–32 extra bytes on the wire:
-- **Unicast (`DM_DATA`, `ACK_RECEIPT`, `LINK_CONTROL`):**
+- **Unicast (`DM_DATA`, `ACK_RECEIPT`):**
   ```text
   AAD = "kestrel-v1-uni" (14 B) || frame[6..26] (20 B) || full_dst_id (8 B) || optional_ratchet_hdr
   ```
@@ -200,7 +206,7 @@ Decrypted application payloads (`GROUP_DATA`, `DM_DATA`) carry a compact **Deter
 - **`app_port = 0` (`Text`):** Key `1` is UTF-8 `tstr` (max 192 bytes on LoRa).
 - **`app_port = 1` (`Position`):** Key `1` is CBOR map `{ 0: lat_e7 (int), 1: lon_e7 (int), 2: alt_m (opt int), 3: precision_m (opt uint) }`.
 - **`app_port = 2` (`Telemetry`):** Key `1` is CBOR map `{ 0: batt_mv (opt uint), 1: uptime_s (opt uint), 2: ch_util_pct (opt uint), 3: tx_util_pct (opt uint) }`.
-- **`app_port = 3` (`SenderKeyDist` / `SenderKeyReq`, DM-only):** Carries Mode A group sender-key distribution (`0xA5`/`0xA6` map `{0: 3, 1: group_id, 2: sender_epoch, 3: chain_key, 4: chain_seq[, 5: next_epoch_root]}`) and sender-key recovery requests (`0xA2` map `{0: 3, 1: group_id}`, 38 bytes exact) strictly over authenticated forward-secret `DM_DATA` (`RFC-0003 §5.1`). MUST be rejected if received on `GROUP_DATA`.
+- **`app_port = 3` (`SenderKeyDist` / `SenderKeyReq`, DM-only):** Carries Mode A group sender-key distribution (`0xA5`/`0xA6` map `{0: 3, 1: group_id, 2: sender_epoch, 3: chain_key, 4: chain_seq[, 5: next_epoch_root]}`) and sender-key recovery requests (`0xA2` map `{0: 3, 1: group_id}`, 38 bytes exact) strictly over authenticated forward-secret `DM_DATA` (`RFC-0003 §5.1`). MUST be rejected if received on `GROUP_DATA`. **Flat-map exception:** `app_port = 3` does not use the general envelope above. Its keys `2..5` are the sender-key fields shown, not `reply_to_seq` / `timestamp_sec`, so a decoder MUST dispatch on key `0` before interpreting any other key.
 - **`app_port = 4` (`Admin`, DM-only):** Remote administration commands (`RFC-0005 §3`). MUST be rejected if received on `GROUP_DATA` or without an authorized admin identity key.
 - **`app_port = 6` (`GatewayEnvelope`):** Carries external-network payloads with mandatory provenance and non-downgrade `trust_tier` (`RFC-0006 §4.3`).
 - **`app_port = 7` (`GatewayControl`, DM-only):** Piconet gateway capability discovery and admin-challenge-authenticated bridge policy management (`RFC-0006 §4.4`). MUST be rejected if received on `GROUP_DATA`.

@@ -309,7 +309,7 @@ Security and reliability invariants are built into the wire format and state mac
 
 1. **Authenticated Envelopes Everywhere:** Every data and control frame is protected with RFC 8439 `ChaCha20-Poly1305` (full 128-bit tag) whose AAD covers the entire 20-byte immutable wire header plus implicit full-width recipient/group context (`RFC-0002`).
 2. **Formally Checked Forward-Secret DMs & Authenticated Groups:** Direct messages use `Noise_IK_25519_ChaChaPoly_BLAKE2s` with symmetric/DH ratcheting and 6-digit out-of-band SAS confirmation. Default Mode A group channels use per-sender ratcheted Sender Keys signed with each sender's Ed25519 identity key, preventing intra-group spoofing even by compromised group members (`RFC-0003`; see [formal/README.md](formal/README.md) for exact ProVerif 2.05 model coverage and scope boundaries).
-3. **Self-Certifying Identity & Persistent Anti-Replay:** Node IDs are 64-bit cryptographic hashes (`BLAKE2s-256`) of Ed25519 public keys. Persisted `(epoch, sliding-window)` tracking closes both cache-eviction and post-reboot replay windows.
+3. **Self-Certifying Identity & Persistent Anti-Replay:** Node IDs are 64-bit cryptographic hashes (`BLAKE2s-256`) of Ed25519 public keys. Persisted `(epoch, sliding-window)` tracking closes the cache-eviction replay window and bounds the post-reboot one: the window is saved every `REPLAY_PERSIST_STRIDE` (128) accepted frames under a per-medium daily wear cap, so after a reboot a bounded number of duplicates of authentic traffic may be accepted again. This residual allows no forgery and no decryption (Decision 3b).
 4. **Adversary-Resistant Routing & Zero Amplification:** Broadcasts never trigger unicast NAKs or error replies. Next-hop routes are learned exclusively from cryptographically authenticated frames using 16-bit neighbor handles, bounded static queues, role-separated SNR-weighted CSMA/CA, and 70/30 regional duty-cycle enforcement (`RFC-0004`).
 5. **Zero-Trust Companion, Storage, Bridge, & OTA Boundaries:** Companion transports require a `Noise_XX`/`Noise_IK` authenticated session. On-device state is persisted in filename-bound `KENC` v1 AEAD flash records. Remote admin is DM-only with 1-use hardware-TRNG challenges. IP/serial bridges forward opaque E2E ciphertext only when `ok_to_bridge` is set. OTA manifests require Ed25519 signatures, full-image BLAKE2s-256 digests, board-ID binding, and monotonic anti-rollback version floors (`RFC-0005`).
 6. **Memory Safety & Clean-Slate Portability:** `kestrel-core`, `kestrel-hal`, `kestrel-radio-sx126x`, `kestrel-geotz`, and `kestrel-node` are `#![no_std]`, `#![forbid(unsafe_code)]`, and zero-heap on packet paths, with a tested C11 static library ABI (`kestrel-ffi`) for C/C++/ESP-IDF/Zephyr integration.
@@ -349,7 +349,7 @@ kestrel/
 ├── Cargo.toml                         # Rust workspace (9 crates, zero-heap no_std core)
 ├── deny.toml                          # cargo-deny license & advisory gate
 ├── rfcs/
-│   ├── RFC-0001-threat-model.md       # Adversary taxonomy (A1–A7) and security goals
+│   ├── RFC-0001-threat-model.md       # Adversary taxonomy (A1–A5) and security goals
 │   ├── RFC-0002-wire-format.md        # 26-byte wire header, AEAD AAD, Deterministic CBOR
 │   ├── RFC-0003-cryptography.md       # Ed25519/X25519 identity, Noise_IK, Mode A Sender Keys
 │   ├── RFC-0004-routing-and-mac.md    # CSMA/CA, 70/30 duty cycle, NextHopTable, DoS limits

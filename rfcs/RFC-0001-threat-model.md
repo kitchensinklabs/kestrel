@@ -7,7 +7,7 @@
 
 ## 1. Purpose
 
-This document defines the adversary classes, trust boundaries, formal security guarantees, and explicit non-goals of the Kestrel mesh protocol and reference firmware. Every mechanism in `RFC-0002` through `RFC-0005` MUST trace back to a threat or constraint documented here.
+This document defines the adversary classes, trust boundaries, formal security guarantees, and explicit non-goals of the Kestrel mesh protocol and reference firmware. Every mechanism in `RFC-0002` through `RFC-0006` MUST trace back to a threat or constraint documented here.
 
 ---
 
@@ -81,7 +81,7 @@ Kestrel assumes a Dolev-Yao network adversary operating across five distinct sur
 
 ## 5. Explicit Non-Goals (Balanced High-Assurance Profile)
 
-To keep per-packet wire overhead practical on 255-byte LoRa frames (~42 bytes total header + 16-byte AEAD tag, leaving 213 bytes of encrypted payload):
+To keep per-packet wire overhead practical on 255-byte LoRa frames (a 26-byte wire header plus a 16-byte AEAD tag, 42 bytes of total overhead, leaving 213 bytes of encrypted payload):
 
 1. **Full RF Metadata Anonymity / Mixnet Routing:** Intermediate blind relays read cleartext `src_id`, `dst_tag`, `epoch`, `seq`, `hop_limit`, `next_hop`, and `relay_id`. Passive RF observers (A1) can perform link-layer traffic analysis and timing correlation. *(A future Privacy Profile using ephemeral link-layer blinded tokens can layer cleanly via `version_type` without changing v1 core invariants.)*
 2. **Protection Against Broadband Physical-Layer Jamming:** Continuous RF jamming or physical destruction of spectrum cannot be defeated cryptographically; Kestrel mitigates *protocol-level* low-duty-cycle amplification and LBT/duty-cycle starvation only.
