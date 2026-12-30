@@ -8590,6 +8590,7 @@ fn pr53_au01_cancel_then_reboot_all_three_paths_and_d5_beacon_only() {
             d5_f.is_some(),
             "D5: beacon-only new activation must emit verified DISTRESS beacon"
         );
+        let mut seq1 = 0u32;
         if let Some(p) = d5_f {
             assert_ne!(
                 p.open_pub, krec1_pub,
@@ -8597,7 +8598,100 @@ fn pr53_au01_cancel_then_reboot_all_three_paths_and_d5_beacon_only() {
             );
             assert!(p.open_x25519.is_none());
             assert_eq!(p.header.seq, 0x8000_0001);
+            seq1 = p.header.seq;
         }
+        // Feed incident 1's DISTRESS beacon into a receiver OpenSosEngine to record dedup state!
+        let mut rx_eng = kestrel_node::open_sos::OpenSosEngine::new();
+        let d5_raw1 = txs_d5
+            .iter()
+            .find(|f| {
+                parse_open_pre_verify(f, LORA_MAX_FRAME_LEN)
+                    .is_ok_and(|p| p.kind == OPEN_KIND_DISTRESS)
+            })
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            matches!(
+                rx_eng.on_rx_open_frame(
+                    &d5_raw1,
+                    LORA_MAX_FRAME_LEN,
+                    11_400,
+                    NodeRole::Client,
+                    &[0x42; 8],
+                    false
+                ),
+                kestrel_node::open_sos::OpenRxOutcome::Verified { .. }
+            ),
+            "B1 setup: receiver must accept incident 1 beacon-only DISTRESS"
+        );
+
+        // B1 regression: cancel + re-arm a SECOND beacon-only SOS in the SAME boot under sustained
+        // flash+TRNG fault -> incident 2's seq MUST continue strictly past incident 1 + cancel
+        // (NEVER resetting to 0x8000_0001), and the receiver MUST accept incident 2 (not drop as
+        // ReplayDuplicate)!
+        assert!(app_d5.cancel_sos_incident(20_000));
+        sh_d5.now.set(20_200);
+        app_d5.poll();
+        let txs_cancel = take_tx(&sh_d5);
+        let cancel_seq = txs_cancel
+            .iter()
+            .filter_map(|f| {
+                let p = parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).ok()?;
+                (p.kind == kestrel_core::open::OPEN_KIND_DISTRESS_CANCEL
+                    && verify_open_signature(&p, f).is_ok())
+                .then_some(p.header.seq)
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(
+            cancel_seq > seq1,
+            "B1: cancel frame seq ({cancel_seq}) must advance past incident 1 seq ({seq1})"
+        );
+
+        assert!(app_d5.arm_sos_countdown(false, 25_000));
+        sh_d5.now.set(35_200);
+        app_d5.poll();
+        assert!(app_d5.open_sos.is_distress_active());
+        assert!(app_d5.open_sos.is_trng_failed());
+        sh_d5.now.set(35_400);
+        app_d5.poll();
+        let txs_d5_2 = take_tx(&sh_d5);
+        let d5_raw2 = txs_d5_2
+            .iter()
+            .find(|f| {
+                parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok_and(|p| {
+                    p.kind == OPEN_KIND_DISTRESS && verify_open_signature(&p, f).is_ok()
+                })
+            })
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !d5_raw2.is_empty(),
+            "B1: second beacon-only activation must emit verified DISTRESS beacon"
+        );
+        let Ok(p2) = parse_open_pre_verify(&d5_raw2, LORA_MAX_FRAME_LEN) else {
+            panic!("B1: incident 2 beacon must parse");
+        };
+        assert!(
+            p2.header.seq > cancel_seq,
+            "B1: incident 2 seq (0x{:08x}) MUST continue past cancel seq (0x{:08x}), not restart at 0x80000001",
+            p2.header.seq,
+            cancel_seq
+        );
+        assert!(
+            matches!(
+                rx_eng.on_rx_open_frame(
+                    &d5_raw2,
+                    LORA_MAX_FRAME_LEN,
+                    35_500,
+                    NodeRole::Client,
+                    &[0x42; 8],
+                    false
+                ),
+                kestrel_node::open_sos::OpenRxOutcome::Verified { .. }
+            ),
+            "B1: receiver that heard incident 1 MUST accept incident 2 (not drop as ReplayDuplicate)"
+        );
     }
     check_d5(&base_map, krec1_pub);
 
