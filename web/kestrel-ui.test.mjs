@@ -595,3 +595,65 @@ test("F-19: Open/SOS SPA command dispatch emits valid firmware bench-dev command
     }
   }
 });
+
+test("DE-07: Arm SOS handler uses state.radio.region/region_set and logConsole without throwing", async () => {
+  await __testHooks.disconnectAll();
+  const appSrc = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+  assert.equal(/\bappendConsole\b/.test(appSrc), false, "web/app.js must not reference undefined appendConsole");
+  assert.equal(/\bstate\.region\b/.test(appSrc), false, "web/app.js must use state.radio.region, not state.region");
+
+  const sent = [];
+  const prevDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const readable = new ReadableStream({ start() {} });
+  const writable = new WritableStream({
+    write(chunk) {
+      sent.push(new TextDecoder().decode(chunk));
+    },
+  });
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      serial: {
+        async requestPort() {
+          return {
+            async open() {},
+            async close() {},
+            readable,
+            writable,
+          };
+        },
+      },
+    },
+  });
+  try {
+    await __testHooks.connectSerial();
+
+    // 1. Fresh/unset region (firmware emits region="RX-ONLY", region_set=false): logs notice and emits sos_arm.
+    __testHooks.state.consoleLines.length = 0;
+    __testHooks.applyJsonState({ type: "state", radio: { region: "RX-ONLY", region_set: false } });
+    await __testHooks.handleSosArmClick();
+    assert.ok(
+      __testHooks.state.consoleLines.some((l) => l.includes("[KESTREL OPEN] Region is UNSET")),
+      "unset region must log UNSET notice via logConsole",
+    );
+    assert.equal(sent.join("").match(/^sos_arm\n/gm)?.length, 1);
+
+    // 2. Configured region (e.g. US915, region_set=true): emits sos_arm cleanly with no false UNSET notice.
+    __testHooks.state.consoleLines.length = 0;
+    __testHooks.applyJsonState({ type: "state", radio: { region: "US915", region_set: true } });
+    await __testHooks.handleSosArmClick();
+    assert.equal(
+      __testHooks.state.consoleLines.some((l) => l.includes("[KESTREL OPEN] Region is UNSET")),
+      false,
+      "configured region must not log false UNSET notice",
+    );
+    assert.equal(sent.join("").match(/^sos_arm\n/gm)?.length, 2);
+  } finally {
+    await __testHooks.disconnectAll();
+    if (prevDesc) {
+      Object.defineProperty(globalThis, "navigator", prevDesc);
+    } else {
+      delete globalThis.navigator;
+    }
+  }
+});

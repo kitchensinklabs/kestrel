@@ -2479,12 +2479,7 @@ function init() {
   }
   if ($("btnSosArm")) {
     $("btnSosArm").onclick = () => {
-      if (!state.region || state.region === "UNSET") {
-        appendConsole(
-          "[KESTREL OPEN] Region is UNSET — select your region now if able; SOS activates automatically after 10 s if unanswered.",
-        );
-      }
-      sendCommand("sos_arm");
+      handleSosArmClick();
     };
   }
   if ($("btnSosArmTest")) $("btnSosArmTest").onclick = () => sendCommand("sos_arm test");
@@ -2521,6 +2516,22 @@ function init() {
   renderAll();
 }
 
+function handleSosArmClick() {
+  const region = state.radio?.region;
+  const regionUnset =
+    !state.radio?.region_set ||
+    !region ||
+    region === "UNSET" ||
+    region === "RX-ONLY" ||
+    region === "—";
+  if (regionUnset) {
+    logConsole(
+      "[KESTREL OPEN] Region is UNSET — select your region now if able; SOS activates automatically after 10 s if unanswered.",
+    );
+  }
+  return sendCommand("sos_arm");
+}
+
 if (typeof document !== "undefined" && typeof window !== "undefined") {
   init();
 }
@@ -2543,4 +2554,5 @@ export const __testHooks = {
   renderRadio,
   renderAll,
   sendCommand,
+  handleSosArmClick,
 };
