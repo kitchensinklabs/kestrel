@@ -5911,3 +5911,302 @@ fn pr51_middle_way_node_write_trng_double_fault_interrogate_and_cancel() {
     assert_eq!(p_cancel.header.seq, 0x8000_0003);
     assert!(verify_open_signature(&p_cancel, &f1[..cancel_len]).is_ok());
 }
+
+#[test]
+fn p0_1_persist_retry_async_durability_pending_clean_fault_timeout_and_revert() {
+    use kestrel_hal::WriteDurabilityState;
+    use kestrel_node::open_sos::{
+        PersistRetryOutcome, PersistedOpenState, OPEN_SOS_STORAGE_KEY, PERSIST_RETRY_BACKOFFS_MS,
+        PERSIST_RETRY_FLUSH_TIMEOUT_MS, PERSIST_RETRY_MAX_ATTEMPTS,
+    };
+
+    struct AsyncDurabilityStore {
+        map: std::collections::HashMap<String, Vec<u8>>,
+        durability: WriteDurabilityState,
+        writes: usize,
+        commits: usize,
+    }
+
+    impl AsyncDurabilityStore {
+        fn new(durability: WriteDurabilityState) -> Self {
+            Self {
+                map: std::collections::HashMap::new(),
+                durability,
+                writes: 0,
+                commits: 0,
+            }
+        }
+    }
+
+    impl SecureStorage for AsyncDurabilityStore {
+        fn read(&self, key: &str, out: &mut [u8]) -> Result<usize, StorageError> {
+            let v = self.map.get(key).ok_or(StorageError::NotFound)?;
+            if v.len() > out.len() {
+                return Err(StorageError::Io);
+            }
+            out[..v.len()].copy_from_slice(v);
+            Ok(v.len())
+        }
+
+        fn write(&mut self, key: &str, value: &[u8]) -> Result<(), StorageError> {
+            self.writes += 1;
+            self.map.insert(key.to_string(), value.to_vec());
+            Ok(())
+        }
+
+        fn write_durability_state(&self) -> WriteDurabilityState {
+            self.durability
+        }
+    }
+
+    let mut rng = StubRng::new(0x5A);
+    let mut eng = OpenSosEngine::new();
+    eng.activate_incident_ephemeral(
+        [0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38],
+        false,
+        1_000,
+        &mut rng,
+    )
+    .expect("ephemeral activate");
+    assert!(eng.is_ephemeral_sos());
+    assert!(!eng.is_persist_retry_awaiting_flush());
+    assert_eq!(eng.persist_retry_attempts(), 0);
+    assert_eq!(
+        eng.persist_retry_next_ms(),
+        1_000 + PERSIST_RETRY_BACKOFFS_MS[0]
+    );
+
+    let mut st = AsyncDurabilityStore::new(WriteDurabilityState::Pending);
+
+    // 1. Due at t = 31_000: write + commit succeed into mirror, durability == Pending -> AwaitingFlush!
+    let t1 = 1_000 + PERSIST_RETRY_BACKOFFS_MS[0];
+    assert_eq!(
+        eng.try_persist_retry_step(t1, &mut st, |s| {
+            s.commits += 1;
+            Ok(())
+        }),
+        PersistRetryOutcome::AwaitingFlush
+    );
+    assert!(
+        eng.is_ephemeral_sos(),
+        "Pending flush MUST keep EPHEMERAL latched"
+    );
+    assert!(eng.is_persist_retry_awaiting_flush());
+    assert!(
+        eng.has_active_on_disk(),
+        "AU-01: write landed in mirror -> active_on_disk set"
+    );
+    assert_eq!(
+        eng.persist_retry_attempts(),
+        0,
+        "Pending flush must not burn attempt count"
+    );
+    assert_eq!(st.writes, 1);
+    assert_eq!(st.commits, 1);
+
+    // Repeated polls while Pending (< timeout) MUST NOT re-write flash or clear EPHEMERAL.
+    for dt in [100u64, 500, 2_000, PERSIST_RETRY_FLUSH_TIMEOUT_MS - 1] {
+        assert_eq!(
+            eng.try_persist_retry_step(t1 + dt, &mut st, |s| {
+                s.commits += 1;
+                Ok(())
+            }),
+            PersistRetryOutcome::AwaitingFlush
+        );
+        assert!(eng.is_ephemeral_sos());
+        assert_eq!(st.writes, 1);
+        assert_eq!(st.commits, 1);
+    }
+
+    // 2. Clean-time read-back mismatch (tamper open_epoch while Pending) MUST fail closed!
+    let raw = st.map.get(OPEN_SOS_STORAGE_KEY).cloned().expect("record");
+    let mut tampered = PersistedOpenState::decode(&raw).expect("decode");
+    tampered.open_epoch = tampered.open_epoch.wrapping_add(1);
+    st.map
+        .insert(OPEN_SOS_STORAGE_KEY.to_string(), tampered.encode().to_vec());
+    st.durability = WriteDurabilityState::Clean;
+    let t2 = t1 + 500;
+    assert_eq!(
+        eng.try_persist_retry_step(t2, &mut st, |s| {
+            s.commits += 1;
+            Ok(())
+        }),
+        PersistRetryOutcome::Failed
+    );
+    assert!(
+        eng.is_ephemeral_sos(),
+        "Clean-time field mismatch MUST stay EPHEMERAL"
+    );
+    assert!(!eng.is_persist_retry_awaiting_flush());
+    assert_eq!(eng.persist_retry_attempts(), 1);
+    assert_eq!(
+        eng.persist_retry_next_ms(),
+        t2 + PERSIST_RETRY_BACKOFFS_MS[1]
+    );
+
+    // 3. Next due retry enters AwaitingFlush, then Pending -> Clean with exact match -> Persisted!
+    st.durability = WriteDurabilityState::Pending;
+    let t3 = t2 + PERSIST_RETRY_BACKOFFS_MS[1];
+    assert_eq!(
+        eng.try_persist_retry_step(t3, &mut st, |s| {
+            s.commits += 1;
+            Ok(())
+        }),
+        PersistRetryOutcome::AwaitingFlush
+    );
+    assert!(eng.is_ephemeral_sos());
+    assert_eq!(st.writes, 2);
+    st.durability = WriteDurabilityState::Clean;
+    assert_eq!(
+        eng.try_persist_retry_step(t3 + 250, &mut st, |s| {
+            s.commits += 1;
+            Ok(())
+        }),
+        PersistRetryOutcome::Persisted
+    );
+    assert!(
+        !eng.is_ephemeral_sos(),
+        "Clean + exact read-back clears EPHEMERAL"
+    );
+    assert!(!eng.is_restore_failed());
+    assert!(!eng.is_persist_retry_awaiting_flush());
+    assert_eq!(eng.persist_retry_next_ms(), 0);
+    assert_eq!(st.writes, 2, "Clean check must not issue another write");
+
+    // 4. Late flush fault on active non-ephemeral SOS reverts back to ephemeral + arms retry!
+    let t4 = t3 + 1_000;
+    st.durability = WriteDurabilityState::Faulted;
+    assert_eq!(
+        eng.try_persist_retry_step(t4, &mut st, |_| Ok(())),
+        PersistRetryOutcome::RevertedToEphemeralOnFlushFault
+    );
+    assert!(
+        eng.is_ephemeral_sos(),
+        "Faulted on active SOS MUST revert to EPHEMERAL"
+    );
+    assert_eq!(
+        eng.persist_retry_attempts(),
+        1,
+        "D2: monotonic attempt count preserved"
+    );
+    assert_eq!(
+        eng.persist_retry_next_ms(),
+        t4 + PERSIST_RETRY_BACKOFFS_MS[1]
+    );
+    // Next poll before backoff due is Idle (no repeated revert spam).
+    assert_eq!(
+        eng.try_persist_retry_step(t4 + 100, &mut st, |_| Ok(())),
+        PersistRetryOutcome::Idle
+    );
+
+    // 5. Immediate Faulted right after mirror write fails closed (never AwaitingFlush or Persisted).
+    let t5 = t4 + PERSIST_RETRY_BACKOFFS_MS[1];
+    assert_eq!(
+        eng.try_persist_retry_step(t5, &mut st, |s| {
+            s.commits += 1;
+            Ok(())
+        }),
+        PersistRetryOutcome::Failed
+    );
+    assert!(eng.is_ephemeral_sos());
+    assert!(!eng.is_persist_retry_awaiting_flush());
+    assert_eq!(eng.persist_retry_attempts(), 2);
+    assert_eq!(
+        eng.persist_retry_next_ms(),
+        t5 + PERSIST_RETRY_BACKOFFS_MS[2]
+    );
+
+    // 6. Pending -> Faulted mid-flush fails cleanly and advances backoff.
+    st.durability = WriteDurabilityState::Pending;
+    let t6 = t5 + PERSIST_RETRY_BACKOFFS_MS[2];
+    assert_eq!(
+        eng.try_persist_retry_step(t6, &mut st, |s| {
+            s.commits += 1;
+            Ok(())
+        }),
+        PersistRetryOutcome::AwaitingFlush
+    );
+    st.durability = WriteDurabilityState::Faulted;
+    let t6_fault = t6 + 200;
+    assert_eq!(
+        eng.try_persist_retry_step(t6_fault, &mut st, |_| Ok(())),
+        PersistRetryOutcome::Failed
+    );
+    assert!(eng.is_ephemeral_sos());
+    assert!(!eng.is_persist_retry_awaiting_flush());
+    assert_eq!(eng.persist_retry_attempts(), 3);
+    assert_eq!(
+        eng.persist_retry_next_ms(),
+        t6_fault + PERSIST_RETRY_BACKOFFS_MS[3]
+    );
+
+    // 7. Pending stuck past PERSIST_RETRY_FLUSH_TIMEOUT_MS times out cleanly & exhausts at 5.
+    st.durability = WriteDurabilityState::Pending;
+    let t7 = t6_fault + PERSIST_RETRY_BACKOFFS_MS[3];
+    assert_eq!(
+        eng.try_persist_retry_step(t7, &mut st, |s| {
+            s.commits += 1;
+            Ok(())
+        }),
+        PersistRetryOutcome::AwaitingFlush
+    );
+    assert_eq!(
+        eng.try_persist_retry_step(t7 + PERSIST_RETRY_FLUSH_TIMEOUT_MS - 1, &mut st, |_| Ok(())),
+        PersistRetryOutcome::AwaitingFlush
+    );
+    assert_eq!(
+        eng.try_persist_retry_step(t7 + PERSIST_RETRY_FLUSH_TIMEOUT_MS, &mut st, |_| Ok(())),
+        PersistRetryOutcome::Failed
+    );
+    assert!(!eng.is_persist_retry_awaiting_flush());
+    assert_eq!(eng.persist_retry_attempts(), 4);
+    let t8 = t7 + PERSIST_RETRY_FLUSH_TIMEOUT_MS + PERSIST_RETRY_BACKOFFS_MS[4];
+    assert_eq!(
+        eng.try_persist_retry_step(t8, &mut st, |s| {
+            s.commits += 1;
+            Ok(())
+        }),
+        PersistRetryOutcome::AwaitingFlush
+    );
+    assert_eq!(
+        eng.try_persist_retry_step(t8 + PERSIST_RETRY_FLUSH_TIMEOUT_MS, &mut st, |_| Ok(())),
+        PersistRetryOutcome::Failed
+    );
+    assert_eq!(eng.persist_retry_attempts(), PERSIST_RETRY_MAX_ATTEMPTS);
+    assert_eq!(eng.persist_retry_next_ms(), 0);
+    let writes_after_exhaust = st.writes;
+    assert_eq!(
+        eng.try_persist_retry_step(t8 + 1_000_000, &mut st, |_| Ok(())),
+        PersistRetryOutcome::Idle
+    );
+    assert_eq!(st.writes, writes_after_exhaust);
+
+    // 8. Cancel while AwaitingFlush clears awaiting flag AND writes incident_active=false (AU-01).
+    let mut eng2 = OpenSosEngine::new();
+    let mut st2 = AsyncDurabilityStore::new(WriteDurabilityState::Pending);
+    eng2.activate_incident_ephemeral(
+        [0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48],
+        false,
+        2_000,
+        &mut rng,
+    )
+    .expect("ephemeral activate 2");
+    let tc = 2_000 + PERSIST_RETRY_BACKOFFS_MS[0];
+    assert_eq!(
+        eng2.try_persist_retry_step(tc, &mut st2, |_| Ok(())),
+        PersistRetryOutcome::AwaitingFlush
+    );
+    assert!(eng2.is_persist_retry_awaiting_flush());
+    assert!(eng2.has_active_on_disk());
+    assert_eq!(eng2.cancel_incident(tc + 100, &mut st2), Ok(true));
+    assert!(!eng2.is_persist_retry_awaiting_flush());
+    assert_eq!(eng2.persist_retry_next_ms(), 0);
+    assert!(!eng2.has_active_on_disk());
+    let rec2 =
+        PersistedOpenState::decode(st2.map.get(OPEN_SOS_STORAGE_KEY).expect("cancel record"))
+            .expect("decode cancel record");
+    assert!(
+        !rec2.incident_active,
+        "AU-01: cancel during AwaitingFlush must clear incident_active"
+    );
+}
