@@ -17990,43 +17990,88 @@ impl<
         }
     }
 
-    /// Execute one due background persist-retry attempt (`30..480 s`, 5 attempts) for an active
-    /// ephemeral SOS. Clears `"SOS LIVE (UNSAVED)"` ONLY after `write` + `commit_dual_slot()` +
-    /// decoded field-for-field read-back match against RAM; if `K_rec` was aired, immediately
-    /// mirrors `USED_ROTATE_PENDING` across both A/B slots and arms background re-minting.
+    /// Execute one due background persist-retry attempt (`30..480 s`, 5 attempts) or physical
+    /// durability confirmation check for an active SOS. Clears `"SOS LIVE (UNSAVED)"` ONLY after
+    /// `write` + `commit_dual_slot()` + `WriteDurabilityState::Clean` + decoded field-for-field
+    /// read-back match against RAM; if an asynchronous flush fault arrives on an active SOS,
+    /// reverts to ephemeral (`"SOS LIVE (UNSAVED)"`) and arms bounded retry.
     #[inline(never)]
     fn poll_open_sos_persist_retry(&mut self, now: u64) {
-        if !self.storage_ok || !self.storage.is_persistent() {
+        if !self.storage.is_persistent() {
             return;
         }
-        let Some(ok) = self
+        if !self.storage_ok {
+            // Even if an unrelated KENC write already cleared `storage_ok` after a flush fault,
+            // never leave an active non-ephemeral SOS (or an in-flight awaiting-flush retry)
+            // claiming persisted state when the backend reports `WriteDurabilityState::Faulted`.
+            if self.open_sos.is_distress_active()
+                && !self.open_sos.is_trng_failed()
+                && self.storage.write_durability_state() == storage::WriteDurabilityState::Faulted
+            {
+                if !self.open_sos.is_ephemeral_sos() {
+                    if self.open_sos.on_storage_flush_fault(now) {
+                        self.set_headline("SOS LIVE (UNSAVED)");
+                        self.set_last_msg("FLASH FAULT: KEEP POWERED");
+                        self.display_dirty = true;
+                        self.console
+                            .write_str("[KESTREL OPEN] sos_storage_flush_fault_ephemeral\r\n");
+                    }
+                } else if self.open_sos.is_persist_retry_awaiting_flush() {
+                    self.open_sos.fail_awaiting_flush(now);
+                    let attempts = self.open_sos.persist_retry_attempts();
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL OPEN] sos_persist_retry_failed attempt={} exhausted={}",
+                        attempts,
+                        attempts >= kestrel_node::open_sos::PERSIST_RETRY_MAX_ATTEMPTS
+                    );
+                }
+            }
+            return;
+        }
+        let was_awaiting = self.open_sos.is_persist_retry_awaiting_flush();
+        match self
             .open_sos
             .try_persist_retry_step(now, &mut self.storage, |st| st.commit_dual_slot())
-        else {
-            return;
-        };
-        if ok {
-            self.set_headline("SOS ACTIVE");
-            self.set_last_msg("SOS PERSISTED");
-            self.display_dirty = true;
-            self.console
-                .write_str("[KESTREL OPEN] sos_persist_retry_ok\r\n");
-            if (self.open_rec_state & OPEN_REC_STATE_AIRED) != 0
-                || self.open_sos.is_using_saved_rec_key()
-            {
-                let _ = self.mark_open_rec_used_rotate_pending();
-                self.open_rec_state = (self.open_rec_state & !OPEN_REC_STATE_READY)
-                    | OPEN_REC_STATE_INIT_DONE
-                    | OPEN_REC_STATE_NEEDS_MINT;
+        {
+            kestrel_node::open_sos::PersistRetryOutcome::Idle => {}
+            kestrel_node::open_sos::PersistRetryOutcome::AwaitingFlush => {
+                if !was_awaiting {
+                    self.console
+                        .write_str("[KESTREL OPEN] sos_persist_retry_awaiting_flush\r\n");
+                }
             }
-        } else {
-            let attempts = self.open_sos.persist_retry_attempts();
-            let _ = writeln!(
-                ConsoleWriter(&mut self.console),
-                "[KESTREL OPEN] sos_persist_retry_failed attempt={} exhausted={}",
-                attempts,
-                attempts >= kestrel_node::open_sos::PERSIST_RETRY_MAX_ATTEMPTS
-            );
+            kestrel_node::open_sos::PersistRetryOutcome::Persisted => {
+                self.set_headline("SOS ACTIVE");
+                self.set_last_msg("SOS PERSISTED");
+                self.display_dirty = true;
+                self.console
+                    .write_str("[KESTREL OPEN] sos_persist_retry_ok\r\n");
+                if (self.open_rec_state & OPEN_REC_STATE_AIRED) != 0
+                    || self.open_sos.is_using_saved_rec_key()
+                {
+                    let _ = self.mark_open_rec_used_rotate_pending();
+                    self.open_rec_state = (self.open_rec_state & !OPEN_REC_STATE_READY)
+                        | OPEN_REC_STATE_INIT_DONE
+                        | OPEN_REC_STATE_NEEDS_MINT;
+                }
+            }
+            kestrel_node::open_sos::PersistRetryOutcome::Failed => {
+                let attempts = self.open_sos.persist_retry_attempts();
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL OPEN] sos_persist_retry_failed attempt={} exhausted={}",
+                    attempts,
+                    attempts >= kestrel_node::open_sos::PERSIST_RETRY_MAX_ATTEMPTS
+                );
+            }
+            kestrel_node::open_sos::PersistRetryOutcome::RevertedToEphemeralOnFlushFault => {
+                self.set_headline("SOS LIVE (UNSAVED)");
+                self.set_last_msg("FLASH FAULT: KEEP POWERED");
+                self.display_dirty = true;
+                self.console
+                    .write_str("[KESTREL OPEN] sos_storage_flush_fault_ephemeral\r\n");
+            }
         }
     }
 

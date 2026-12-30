@@ -1020,6 +1020,19 @@ impl RawFlash for MpslMirroredFlash {
             WipeFlushState::Pending
         }
     }
+
+    fn write_durability_state(&self) -> kestrel_bench_app::storage::WriteDurabilityState {
+        use kestrel_bench_app::storage::mpsl_write_durability_state;
+        let fault0 = KENC_FLUSH_FAULT.load(Ordering::Acquire);
+        let mpsl = KENC_MPSL_MODE.load(Ordering::Acquire);
+        let dirty = KENC_DIRTY_MASK.load(Ordering::Acquire);
+        let busy = KENC_FLUSH_BUSY.load(Ordering::Acquire);
+        // Re-read `KENC_FLUSH_FAULT` after observing `busy == false` (Release/Acquire pair with
+        // `kenc_flash_flush_task` setting fault before clearing busy) so a concurrent fault can
+        // never be misclassified as `Clean`.
+        let fault1 = KENC_FLUSH_FAULT.load(Ordering::Acquire);
+        mpsl_write_durability_state(mpsl, dirty, busy, fault0 || fault1)
+    }
 }
 
 fn enable_mpsl_runtime_flash(spawner: Spawner, mut flash: MpslFlash<'static>) {

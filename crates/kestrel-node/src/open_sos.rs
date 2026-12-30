@@ -19,7 +19,7 @@ use kestrel_core::routing::{NodeRole, RegionId};
 use kestrel_core::wire::{
     node_handle, FrameHeader, HEADER_LEN, LORA_MAX_FRAME_LEN, MUTABLE_PREFIX_LEN,
 };
-use kestrel_hal::{CryptoRng, SecureStorage, StorageError};
+use kestrel_hal::{CryptoRng, SecureStorage, StorageError, WriteDurabilityState};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
@@ -66,6 +66,31 @@ pub const OPEN_CORRUPT_GEN_BASE: u32 = OPEN_REC_GEN_BASE;
 pub const PERSIST_RETRY_BACKOFFS_MS: [u64; 5] = [30_000, 60_000, 120_000, 240_000, 480_000];
 /// Maximum persist-retry attempts per boot before stopping writes and keeping the unsaved banner.
 pub const PERSIST_RETRY_MAX_ATTEMPTS: u8 = 5;
+/// Maximum time (ms) to wait for an asynchronous mirrored-flash backend (e.g., nRF52840 MPSL
+/// `kenc_flash_flush_task`) to confirm physical durability after `write` + `commit_dual_slot`
+/// before treating the attempt as failed and advancing backoff (`10 s`, >6x `KC-122`'s `1500 ms`
+/// flush budget and well below the `30 s` initial retry backoff).
+pub const PERSIST_RETRY_FLUSH_TIMEOUT_MS: u64 = 10_000;
+
+/// Result of one [`OpenSosEngine::try_persist_retry_step`] poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PersistRetryOutcome {
+    /// No retry is due and no durability state transition occurred.
+    Idle,
+    /// `write` + `commit_dual_slot` + mirror read-back succeeded, but physical flash flush is
+    /// still pending (`WriteDurabilityState::Pending`); incident stays ephemeral (`UNSAVED`).
+    AwaitingFlush,
+    /// Physical flash durability confirmed (`WriteDurabilityState::Clean`) AND read-back decoded
+    /// field-for-field equal to RAM; ephemeral mode cleared and retries disarmed.
+    Persisted,
+    /// Write, commit, read-back, physical flush fault, or flush timeout failed; backoff advanced
+    /// (or exhausted at 5 attempts) and incident remains ephemeral (`UNSAVED`).
+    Failed,
+    /// An active non-ephemeral SOS observed a latched asynchronous physical flush fault
+    /// (`WriteDurabilityState::Faulted`); dropped back to ephemeral (`UNSAVED`) with persist-retry
+    /// armed (subject to the monotonic per-boot 5-attempt cap).
+    RevertedToEphemeralOnFlushFault,
+}
 
 /// Originator interrogation answer caps (`Draft 5 §8`, Line 8).
 pub const INTERROGATE_MIN_GLOBAL_GAP_MS: u64 = 60_000;
@@ -1198,9 +1223,13 @@ pub struct OpenSosEngine {
     /// - bit 5 (`EPOCH_FLAG_TRNG_FAILED`): commit/write + TRNG double-fault beacon-only mode -> disjoint high-bit `open_seq` (`0x8000_0000..`), rescue DM window permanently closed
     /// - bit 6 (`EPOCH_FLAG_USING_SAVED_REC`): active fault path is using the pre-minted 12-bit `open_rec.bin` recovery key (`K_rec`)
     epoch_flags: u8,
-    /// Number of completed failed persist-retry attempts on this boot (`0..=5`).
-    persist_retry_attempts: u8,
-    /// Next scheduled monotonic timestamp (ms) for ephemeral SOS persist-retry (`0` = inactive).
+    /// Bit-packed persist-retry state (`1 B`, 0 B RAM overhead):
+    /// - bits 0..=6: completed failed persist-retry attempts on this boot (`0..=5`)
+    /// - bit 7 (`PERSIST_RETRY_FLAG_AWAITING_FLUSH`): mirror write+commit succeeded; waiting for
+    ///   physical flash flush confirmation (`WriteDurabilityState::Clean`) before clearing ephemeral
+    persist_retry_state: u8,
+    /// When not awaiting flush: next scheduled monotonic timestamp (ms) for ephemeral SOS
+    /// persist-retry (`0` = inactive). When awaiting flush: flush confirmation deadline (ms).
     persist_retry_next_ms: u64,
     // Telemetry / audit counters
     verify_calls: u32,
@@ -1215,6 +1244,9 @@ const EPOCH_FLAG_EPHEMERAL_MODE: u8 = 0x10;
 const EPOCH_FLAG_TRNG_FAILED: u8 = 0x20;
 const EPOCH_FLAG_USING_SAVED_REC: u8 = 0x40;
 const EPOCH_FLAG_ACTIVE_ON_DISK: u8 = 0x80;
+
+const PERSIST_RETRY_ATTEMPTS_MASK: u8 = 0x7F;
+const PERSIST_RETRY_FLAG_AWAITING_FLUSH: u8 = 0x80;
 
 /// Space-preserving generation wrap (`0..=0x7FFF_FFFF` stays in the normal half;
 /// `0x8000_0000..=0xFFFF_FFFF` stays in the recovery half).
@@ -1276,7 +1308,7 @@ impl OpenSosEngine {
             consecutive_cancel_pops: 0,
             consecutive_tier01_pops: 0,
             epoch_flags: EPOCH_FLAG_BUMPED_BOOT,
-            persist_retry_attempts: 0,
+            persist_retry_state: 0,
             persist_retry_next_ms: 0,
             verify_calls: 0,
             corrupt_epoch_bumps: 0,
@@ -1485,10 +1517,18 @@ impl OpenSosEngine {
     /// Number of failed background persist-retry attempts completed on this boot (`0..=5`).
     #[must_use]
     pub const fn persist_retry_attempts(&self) -> u8 {
-        self.persist_retry_attempts
+        self.persist_retry_state & PERSIST_RETRY_ATTEMPTS_MASK
     }
 
-    /// Monotonic timestamp (ms) of the next scheduled persist-retry attempt (`0` = inactive).
+    /// Returns `true` iff a persist-retry write+commit succeeded into a mirrored RAM buffer and
+    /// is awaiting physical flash durability confirmation (`WriteDurabilityState::Clean`).
+    #[must_use]
+    pub const fn is_persist_retry_awaiting_flush(&self) -> bool {
+        (self.persist_retry_state & PERSIST_RETRY_FLAG_AWAITING_FLUSH) != 0
+    }
+
+    /// Monotonic timestamp (ms) of the next scheduled persist-retry attempt (or flush confirmation
+    /// deadline while [`Self::is_persist_retry_awaiting_flush`] is `true`; `0` = inactive).
     #[must_use]
     pub const fn persist_retry_next_ms(&self) -> u64 {
         self.persist_retry_next_ms
@@ -1499,14 +1539,48 @@ impl OpenSosEngine {
     /// attempts have failed in this boot, `persist_retry_next_ms` stays `0` (0 flash writes until
     /// reboot).
     pub fn arm_persist_retry(&mut self, now_ms: u64) {
+        self.persist_retry_state &= !PERSIST_RETRY_FLAG_AWAITING_FLUSH;
         if self.persisted.incident_active && self.is_ephemeral_sos() && !self.is_trng_failed() {
-            if let Some(&backoff_ms) =
-                PERSIST_RETRY_BACKOFFS_MS.get(usize::from(self.persist_retry_attempts))
-            {
+            let attempts = self.persist_retry_attempts();
+            if let Some(&backoff_ms) = PERSIST_RETRY_BACKOFFS_MS.get(usize::from(attempts)) {
                 self.persist_retry_next_ms = now_ms.saturating_add(backoff_ms).max(1);
             } else {
                 self.persist_retry_next_ms = 0;
             }
+        }
+    }
+
+    fn record_persist_retry_failure(&mut self, now_ms: u64) {
+        let next_attempts = self
+            .persist_retry_attempts()
+            .saturating_add(1)
+            .min(PERSIST_RETRY_MAX_ATTEMPTS);
+        self.persist_retry_state = next_attempts;
+        if let Some(&backoff_ms) = PERSIST_RETRY_BACKOFFS_MS.get(usize::from(next_attempts)) {
+            self.persist_retry_next_ms = now_ms.saturating_add(backoff_ms).max(1);
+        } else {
+            // 5th attempt failed: stop writing until reboot; keep unsaved banner latched.
+            self.persist_retry_next_ms = 0;
+        }
+    }
+
+    /// Revert an active non-ephemeral SOS back to ephemeral mode when an asynchronous storage
+    /// backend latches `WriteDurabilityState::Faulted`, re-arming persist-retry under the
+    /// monotonic per-boot 5-attempt cap. Returns `true` iff a transition occurred.
+    pub fn on_storage_flush_fault(&mut self, now_ms: u64) -> bool {
+        if !self.persisted.incident_active || self.is_trng_failed() || self.is_ephemeral_sos() {
+            return false;
+        }
+        self.epoch_flags |= EPOCH_FLAG_EPHEMERAL_MODE;
+        self.arm_persist_retry(now_ms);
+        true
+    }
+
+    /// Fail an in-flight `awaiting_flush` persist-retry attempt (e.g., when storage reports
+    /// `WriteDurabilityState::Faulted` after another write already cleared `storage_ok`).
+    pub fn fail_awaiting_flush(&mut self, now_ms: u64) {
+        if self.is_persist_retry_awaiting_flush() {
+            self.record_persist_retry_failure(now_ms);
         }
     }
 
@@ -1515,38 +1589,92 @@ impl OpenSosEngine {
         self.epoch_flags &= !EPOCH_FLAG_USING_SAVED_REC;
     }
 
-    /// Returns `true` iff a background persist-retry attempt is currently due at `now_ms`.
+    /// Returns `true` iff a background persist-retry write attempt is currently due at `now_ms`.
     #[must_use]
     pub const fn is_persist_retry_due(&self, now_ms: u64) -> bool {
         self.persisted.incident_active
             && self.is_ephemeral_sos()
             && !self.is_trng_failed()
-            && self.persist_retry_attempts < PERSIST_RETRY_MAX_ATTEMPTS
+            && !self.is_persist_retry_awaiting_flush()
+            && self.persist_retry_attempts() < PERSIST_RETRY_MAX_ATTEMPTS
             && self.persist_retry_next_ms != 0
             && now_ms >= self.persist_retry_next_ms
     }
 
-    /// Execute one due background persist-retry attempt (`write` -> `commit_fn` -> read-back
-    /// decode -> field-for-field compare against RAM).
+    /// Execute one background persist-retry / durability-confirmation poll:
     ///
-    /// - Returns `None` if no retry is due at `now_ms`.
-    /// - Returns `Some(true)` ONLY when write, commit, read-back decode, and exact field-for-field
-    ///   equality with RAM succeed; clears `EPOCH_FLAG_EPHEMERAL_MODE` and
-    ///   `EPOCH_FLAG_RESTORE_FAILED` and disarms further retries.
-    /// - Returns `Some(false)` on any failure or read-back mismatch; advances backoff
-    ///   (`30 -> 60 -> 120 -> 240 -> 480 s`) and stops after the 5th failure with ephemeral mode
-    ///   latched for the remainder of the boot.
+    /// - If an active non-ephemeral SOS observes [`WriteDurabilityState::Faulted`], drops back
+    ///   to ephemeral (`"SOS LIVE (UNSAVED)"`), arms persist-retry under the per-boot cap, and
+    ///   returns [`PersistRetryOutcome::RevertedToEphemeralOnFlushFault`].
+    /// - If a prior retry write+commit is awaiting asynchronous physical flush, checks
+    ///   [`SecureStorage::write_durability_state`]:
+    ///   - [`WriteDurabilityState::Clean`]: re-reads `open_sos.bin`, compares every decoded field
+    ///     against RAM, and ONLY on exact match clears `EPOCH_FLAG_EPHEMERAL_MODE` and
+    ///     `EPOCH_FLAG_RESTORE_FAILED` and returns [`PersistRetryOutcome::Persisted`].
+    ///   - [`WriteDurabilityState::Pending`]: stays ephemeral (`AwaitingFlush`) with zero extra
+    ///     flash writes until `Clean`, `Faulted`, or `PERSIST_RETRY_FLUSH_TIMEOUT_MS` elapses.
+    ///   - [`WriteDurabilityState::Faulted`]: increments attempts, schedules next backoff (or
+    ///     exhausts at 5), keeps ephemeral latched, and returns [`PersistRetryOutcome::Failed`].
+    /// - Otherwise, when due (`30 -> 60 -> 120 -> 240 -> 480 s`), runs `write` -> `commit_fn` ->
+    ///   decoded field-for-field read-back -> `write_durability_state()` check.
     pub fn try_persist_retry_step<S: SecureStorage, F>(
         &mut self,
         now_ms: u64,
         storage: &mut S,
         commit_fn: F,
-    ) -> Option<bool>
+    ) -> PersistRetryOutcome
     where
         F: FnOnce(&mut S) -> Result<(), StorageError>,
     {
+        if !self.persisted.incident_active || self.is_trng_failed() {
+            return PersistRetryOutcome::Idle;
+        }
+        if !self.is_ephemeral_sos() {
+            if storage.write_durability_state() == WriteDurabilityState::Faulted {
+                self.epoch_flags |= EPOCH_FLAG_EPHEMERAL_MODE;
+                self.arm_persist_retry(now_ms);
+                return PersistRetryOutcome::RevertedToEphemeralOnFlushFault;
+            }
+            return PersistRetryOutcome::Idle;
+        }
+        if self.is_persist_retry_awaiting_flush() {
+            return match storage.write_durability_state() {
+                WriteDurabilityState::Clean => {
+                    let mut rb = [0u8; OPEN_SOS_RECORD_LEN];
+                    let verified = match storage.read(OPEN_SOS_STORAGE_KEY, &mut rb) {
+                        Ok(n) => PersistedOpenState::decode(rb.get(..n).unwrap_or(&[]))
+                            .is_ok_and(|decoded| decoded == self.persisted),
+                        Err(_) => false,
+                    };
+                    if verified {
+                        self.epoch_flags &=
+                            !(EPOCH_FLAG_EPHEMERAL_MODE | EPOCH_FLAG_RESTORE_FAILED);
+                        self.epoch_flags |=
+                            EPOCH_FLAG_ON_DISK | EPOCH_FLAG_BUMPED_BOOT | EPOCH_FLAG_ACTIVE_ON_DISK;
+                        self.persist_retry_state &= !PERSIST_RETRY_FLAG_AWAITING_FLUSH;
+                        self.persist_retry_next_ms = 0;
+                        PersistRetryOutcome::Persisted
+                    } else {
+                        self.record_persist_retry_failure(now_ms);
+                        PersistRetryOutcome::Failed
+                    }
+                }
+                WriteDurabilityState::Pending => {
+                    if self.persist_retry_next_ms != 0 && now_ms >= self.persist_retry_next_ms {
+                        self.record_persist_retry_failure(now_ms);
+                        PersistRetryOutcome::Failed
+                    } else {
+                        PersistRetryOutcome::AwaitingFlush
+                    }
+                }
+                WriteDurabilityState::Faulted => {
+                    self.record_persist_retry_failure(now_ms);
+                    PersistRetryOutcome::Failed
+                }
+            };
+        }
         if !self.is_persist_retry_due(now_ms) {
-            return None;
+            return PersistRetryOutcome::Idle;
         }
         let mut expected = self.persisted;
         expected.secs_since_activation = self.current_secs_since_activation(now_ms);
@@ -1554,11 +1682,12 @@ impl OpenSosEngine {
         let write_ok = storage.write(OPEN_SOS_STORAGE_KEY, &encoded).is_ok();
         if write_ok {
             // AU-01 (option b, path 2): record that an active-incident write landed on flash
-            // BEFORE commit/read-back so a subsequent cancel still clears `incident_active` on
-            // flash even if commit or read-back fails and the engine stays ephemeral.
+            // BEFORE commit/read-back/durability so a subsequent cancel still clears
+            // `incident_active` on flash even if commit, read-back, or async flush fails and the
+            // engine stays ephemeral.
             self.epoch_flags |= EPOCH_FLAG_ON_DISK | EPOCH_FLAG_ACTIVE_ON_DISK;
         }
-        let persisted_ok = if write_ok && commit_fn(storage).is_ok() {
+        let mirror_ok = if write_ok && commit_fn(storage).is_ok() {
             let mut rb = [0u8; OPEN_SOS_RECORD_LEN];
             match storage.read(OPEN_SOS_STORAGE_KEY, &mut rb) {
                 Ok(n) => PersistedOpenState::decode(rb.get(..n).unwrap_or(&[]))
@@ -1568,24 +1697,33 @@ impl OpenSosEngine {
         } else {
             false
         };
-        if persisted_ok {
-            self.persisted = expected;
-            self.boot_base_ms = now_ms;
-            self.epoch_flags &= !(EPOCH_FLAG_EPHEMERAL_MODE | EPOCH_FLAG_RESTORE_FAILED);
-            self.epoch_flags |= EPOCH_FLAG_ON_DISK | EPOCH_FLAG_BUMPED_BOOT;
-            self.persist_retry_next_ms = 0;
-            Some(true)
-        } else {
-            self.persist_retry_attempts = self.persist_retry_attempts.saturating_add(1);
-            if let Some(&backoff_ms) =
-                PERSIST_RETRY_BACKOFFS_MS.get(usize::from(self.persist_retry_attempts))
-            {
-                self.persist_retry_next_ms = now_ms.saturating_add(backoff_ms).max(1);
-            } else {
-                // 5th attempt failed: stop writing until reboot; keep unsaved banner latched.
+        if !mirror_ok {
+            self.record_persist_retry_failure(now_ms);
+            return PersistRetryOutcome::Failed;
+        }
+        match storage.write_durability_state() {
+            WriteDurabilityState::Clean => {
+                self.persisted = expected;
+                self.boot_base_ms = now_ms;
+                self.epoch_flags &= !(EPOCH_FLAG_EPHEMERAL_MODE | EPOCH_FLAG_RESTORE_FAILED);
+                self.epoch_flags |=
+                    EPOCH_FLAG_ON_DISK | EPOCH_FLAG_BUMPED_BOOT | EPOCH_FLAG_ACTIVE_ON_DISK;
+                self.persist_retry_state &= !PERSIST_RETRY_FLAG_AWAITING_FLUSH;
                 self.persist_retry_next_ms = 0;
+                PersistRetryOutcome::Persisted
             }
-            Some(false)
+            WriteDurabilityState::Pending => {
+                self.persisted = expected;
+                self.boot_base_ms = now_ms;
+                self.persist_retry_state |= PERSIST_RETRY_FLAG_AWAITING_FLUSH;
+                self.persist_retry_next_ms =
+                    now_ms.saturating_add(PERSIST_RETRY_FLUSH_TIMEOUT_MS).max(1);
+                PersistRetryOutcome::AwaitingFlush
+            }
+            WriteDurabilityState::Faulted => {
+                self.record_persist_retry_failure(now_ms);
+                PersistRetryOutcome::Failed
+            }
         }
     }
 
@@ -1602,6 +1740,7 @@ impl OpenSosEngine {
         self.epoch_flags |= EPOCH_FLAG_RESTORE_FAILED | EPOCH_FLAG_TRNG_FAILED;
         self.epoch_flags &=
             !(EPOCH_FLAG_WROTE_BOOT | EPOCH_FLAG_USING_SAVED_REC | EPOCH_FLAG_EPHEMERAL_MODE);
+        self.persist_retry_state &= !PERSIST_RETRY_FLAG_AWAITING_FLUSH;
         self.persist_retry_next_ms = 0;
         self.dm_window.close_on_cancel();
     }
@@ -1891,6 +2030,8 @@ impl OpenSosEngine {
         self.dm_window.reset_for_new_incident(now_ms);
         self.epoch_flags |= EPOCH_FLAG_ON_DISK | EPOCH_FLAG_BUMPED_BOOT | EPOCH_FLAG_ACTIVE_ON_DISK;
         self.epoch_flags &= !EPOCH_FLAG_USING_SAVED_REC;
+        self.persist_retry_state &= !PERSIST_RETRY_FLAG_AWAITING_FLUSH;
+        self.persist_retry_next_ms = 0;
         Ok(())
     }
 
@@ -2059,6 +2200,7 @@ impl OpenSosEngine {
         self.next_beacon_due_ms = None;
         self.cancel_repeats_remaining = 0;
         self.next_cancel_due_ms = None;
+        self.persist_retry_state &= !PERSIST_RETRY_FLAG_AWAITING_FLUSH;
         self.persist_retry_next_ms = 0;
         self.dm_window.close_on_cancel();
     }
@@ -2093,6 +2235,7 @@ impl OpenSosEngine {
         self.pending_challenge_echo = None;
         self.cancel_repeats_remaining = DISTRESS_CANCEL_REPEATS;
         self.next_cancel_due_ms = Some(now_ms);
+        self.persist_retry_state &= !PERSIST_RETRY_FLAG_AWAITING_FLUSH;
         self.persist_retry_next_ms = 0;
         self.dm_window.close_on_cancel();
         // AU-01 (option b): persist `incident_active = false` on a best-effort basis whenever

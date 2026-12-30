@@ -14,6 +14,7 @@
 
 use kestrel_core::crypto::{blake2s_256_parts, hkdf_expand_32};
 use kestrel_core::storage::{kenc_open, kenc_seal, KENC_MAX_FILENAME_LEN, KENC_OVERHEAD};
+pub use kestrel_hal::WriteDurabilityState;
 use kestrel_hal::{CryptoRng, SecureStorage, StorageError};
 use zeroize::Zeroize;
 
@@ -133,6 +134,30 @@ pub enum WipeFlushState {
     Failed,
 }
 
+/// Pure durability classification for an MPSL-mirrored KENC flash backend (`P0 #1`).
+///
+/// Called by `MpslMirroredFlash::write_durability_state` so the exact truth table
+/// (`flush_fault` -> [`WriteDurabilityState::Faulted`], `!mpsl_mode` -> [`WriteDurabilityState::Clean`],
+/// `dirty_mask != 0 || flush_busy` -> [`WriteDurabilityState::Pending`], else
+/// [`WriteDurabilityState::Clean`]) is unit-testable on host without nRF52840 hardware.
+#[must_use]
+pub const fn mpsl_write_durability_state(
+    mpsl_mode: bool,
+    dirty_mask: u8,
+    flush_busy: bool,
+    flush_fault: bool,
+) -> WriteDurabilityState {
+    if flush_fault {
+        WriteDurabilityState::Faulted
+    } else if !mpsl_mode {
+        WriteDurabilityState::Clean
+    } else if dirty_mask != 0 || flush_busy {
+        WriteDurabilityState::Pending
+    } else {
+        WriteDurabilityState::Clean
+    }
+}
+
 /// Minimal 4 KiB NOR flash abstraction implemented by board firmware (`esp-storage`).
 pub trait RawFlash {
     /// Read `buf.len()` bytes starting at absolute flash byte offset `offset`.
@@ -145,6 +170,11 @@ pub trait RawFlash {
     /// flash (`W-6`). Synchronous backends default to [`WipeFlushState::Complete`].
     fn wipe_flush_state(&self) -> WipeFlushState {
         WipeFlushState::Complete
+    }
+    /// Query physical flash durability state of ordinary writes (non-wipe commits).
+    /// Synchronous backends default to [`WriteDurabilityState::Clean`].
+    fn write_durability_state(&self) -> WriteDurabilityState {
+        WriteDurabilityState::Clean
     }
 }
 
@@ -1094,6 +1124,16 @@ impl<F: RawFlash, G: CryptoRng> SecureStorage for KencFlashStorage<F, G> {
         self.generation = next_gen;
         Ok(())
     }
+
+    fn write_durability_state(&self) -> WriteDurabilityState {
+        if self.poisoned {
+            return WriteDurabilityState::Faulted;
+        }
+        self.flash.as_ref().map_or(
+            WriteDurabilityState::Faulted,
+            RawFlash::write_durability_state,
+        )
+    }
 }
 
 impl<F: RawFlash, G: CryptoRng> PersistentStorage for KencFlashStorage<F, G> {
@@ -1354,6 +1394,13 @@ impl<F: RawFlash, G: CryptoRng> SecureStorage for ResilientFlashStorage<F, G> {
         match self {
             Self::Ready(inner) => inner.write(key, value),
             Self::Fault { err, .. } | Self::FaultNoFlash(err) => Err(*err),
+        }
+    }
+
+    fn write_durability_state(&self) -> WriteDurabilityState {
+        match self {
+            Self::Ready(inner) => inner.write_durability_state(),
+            Self::Fault { .. } | Self::FaultNoFlash(_) => WriteDurabilityState::Faulted,
         }
     }
 }
@@ -2384,5 +2431,170 @@ mod tests {
             compact_mirror_write(&mut mirror, usize::MAX, &[0xFF]),
             Err(StorageError::Io)
         );
+    }
+
+    /// P0 #1: Exhaustive truth table for `mpsl_write_durability_state` plus propagation through
+    /// `KencFlashStorage` (including `poisoned` -> `Faulted`) and `ResilientFlashStorage`
+    /// (`Ready`, `Fault`, `FaultNoFlash`).
+    #[test]
+    fn p0_1_write_durability_state_mpsl_truth_table_and_storage_propagation() {
+        extern crate std;
+        use core::cell::Cell;
+        use std::rc::Rc;
+
+        // 1. Exhaustive MPSL durability truth table.
+        for &mpsl_mode in &[false, true] {
+            for &dirty_mask in &[
+                0u8,
+                FLUSH_DIRTY_A,
+                FLUSH_DIRTY_B,
+                1 << 2,
+                FLUSH_DIRTY_A | FLUSH_DIRTY_B,
+                0x07,
+            ] {
+                for &flush_busy in &[false, true] {
+                    for &flush_fault in &[false, true] {
+                        let expected = if flush_fault {
+                            WriteDurabilityState::Faulted
+                        } else if !mpsl_mode {
+                            WriteDurabilityState::Clean
+                        } else if dirty_mask != 0 || flush_busy {
+                            WriteDurabilityState::Pending
+                        } else {
+                            WriteDurabilityState::Clean
+                        };
+                        assert_eq!(
+                            mpsl_write_durability_state(
+                                mpsl_mode,
+                                dirty_mask,
+                                flush_busy,
+                                flush_fault
+                            ),
+                            expected,
+                            "mpsl={mpsl_mode} dirty={dirty_mask:#x} busy={flush_busy} fault={flush_fault}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Default EphemeralStorage reports Clean.
+        assert_eq!(
+            EphemeralStorage.write_durability_state(),
+            WriteDurabilityState::Clean
+        );
+
+        struct DurabilityMockFlash {
+            mem: [u8; SECTOR_SIZE * 5],
+            durability: Rc<Cell<WriteDurabilityState>>,
+        }
+
+        impl RawFlash for DurabilityMockFlash {
+            fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), StorageError> {
+                let off = offset as usize;
+                let end = off.checked_add(buf.len()).ok_or(StorageError::Io)?;
+                let src = self.mem.get(off..end).ok_or(StorageError::Io)?;
+                buf.copy_from_slice(src);
+                Ok(())
+            }
+
+            fn erase_sector(&mut self, offset: u32) -> Result<(), StorageError> {
+                let off = offset as usize;
+                let end = off.checked_add(SECTOR_SIZE).ok_or(StorageError::Io)?;
+                let dst = self.mem.get_mut(off..end).ok_or(StorageError::Io)?;
+                dst.fill(0xFF);
+                Ok(())
+            }
+
+            fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
+                let off = offset as usize;
+                let end = off.checked_add(data.len()).ok_or(StorageError::Io)?;
+                let dst = self.mem.get_mut(off..end).ok_or(StorageError::Io)?;
+                dst.copy_from_slice(data);
+                Ok(())
+            }
+
+            fn write_durability_state(&self) -> WriteDurabilityState {
+                self.durability.get()
+            }
+        }
+
+        let a = 0u32;
+        let b = (SECTOR_SIZE * 2) as u32;
+        let d = (SECTOR_SIZE * 4) as u32;
+
+        // 3. `KencFlashStorage` forwards `RawFlash::write_durability_state`, and returns `Faulted`
+        //    once `factory_reset()` latches `poisoned`.
+        let dur_k = Rc::new(Cell::new(WriteDurabilityState::Clean));
+        let mut ks = KencFlashStorage::new_unopened(
+            DurabilityMockFlash {
+                mem: [0xFFu8; SECTOR_SIZE * 5],
+                durability: dur_k.clone(),
+            },
+            DummyRng(0xB1),
+            a,
+            b,
+            d,
+        );
+        ks.init_in_place().expect("kenc open");
+        for expected in [
+            WriteDurabilityState::Pending,
+            WriteDurabilityState::Faulted,
+            WriteDurabilityState::Clean,
+        ] {
+            dur_k.set(expected);
+            assert_eq!(ks.write_durability_state(), expected);
+        }
+        dur_k.set(WriteDurabilityState::Clean);
+        ks.factory_reset().expect("factory reset");
+        assert_eq!(
+            ks.write_durability_state(),
+            WriteDurabilityState::Faulted,
+            "poisoned KencFlashStorage must report Faulted even if RawFlash reports Clean"
+        );
+
+        // 4. `ResilientFlashStorage::Ready` forwards; `Fault` and `FaultNoFlash` report `Faulted`.
+        let dur_r = Rc::new(Cell::new(WriteDurabilityState::Clean));
+        let mut rs = ResilientFlashStorage::new_unopened(
+            DurabilityMockFlash {
+                mem: [0xFFu8; SECTOR_SIZE * 5],
+                durability: dur_r.clone(),
+            },
+            DummyRng(0xB2),
+            a,
+            b,
+            d,
+        );
+        rs.open_in_place();
+        assert!(matches!(rs, ResilientFlashStorage::Ready(_)));
+        for expected in [
+            WriteDurabilityState::Pending,
+            WriteDurabilityState::Faulted,
+            WriteDurabilityState::Clean,
+        ] {
+            dur_r.set(expected);
+            assert_eq!(rs.write_durability_state(), expected);
+        }
+
+        let dur_f = Rc::new(Cell::new(WriteDurabilityState::Clean));
+        let mut corrupt_mem = [0xFFu8; SECTOR_SIZE * 5];
+        corrupt_mem[0..4].copy_from_slice(b"KSTF");
+        let mut rf = ResilientFlashStorage::new_unopened(
+            DurabilityMockFlash {
+                mem: corrupt_mem,
+                durability: dur_f,
+            },
+            DummyRng(0xB3),
+            a,
+            b,
+            d,
+        );
+        rf.open_in_place();
+        assert!(matches!(rf, ResilientFlashStorage::Fault { .. }));
+        assert_eq!(rf.write_durability_state(), WriteDurabilityState::Faulted);
+
+        let rnf: ResilientFlashStorage<DurabilityMockFlash, DummyRng> =
+            ResilientFlashStorage::FaultNoFlash(StorageError::Io);
+        assert_eq!(rnf.write_durability_state(), WriteDurabilityState::Faulted);
     }
 }

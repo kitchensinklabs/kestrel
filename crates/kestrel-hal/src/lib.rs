@@ -33,12 +33,36 @@ pub enum StorageError {
     Io,
 }
 
+/// Physical flash durability state of ordinary writes (non-wipe commits).
+///
+/// Synchronous storage backends (ESP32 NOR flash, nRF52840 pre-MPSL boot NVMC, desktop file
+/// storage, and in-memory test stores) commit and verify physical storage before `write()`
+/// returns and report [`Self::Clean`] immediately. Asynchronous/mirrored backends (such as
+/// nRF52840 MPSL runtime mirror) return [`Self::Pending`] while any dirty slot is queued or
+/// the background flush task is in flight, [`Self::Clean`] strictly once physical flash matches
+/// the mirror with no latched flush fault, and [`Self::Faulted`] if a background physical flush
+/// or read-back verify failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteDurabilityState {
+    /// All committed ordinary writes are durably programmed and verified on physical flash.
+    Clean,
+    /// One or more writes are still buffered in a RAM mirror or flushing asynchronously.
+    Pending,
+    /// A background physical flush/verify faulted; mirror writes are not durable.
+    Faulted,
+}
+
 /// Authenticated persistent key-value store trait (`RFC-0005 §4`).
 pub trait SecureStorage {
     /// Read and authenticate record `key` into `out`, returning bytes written.
     fn read(&self, key: &str, out: &mut [u8]) -> Result<usize, StorageError>;
     /// Atomically authenticate and persist `value` under `key`.
     fn write(&mut self, key: &str, value: &[u8]) -> Result<(), StorageError>;
+    /// Query physical durability state of ordinary writes (non-wipe commits).
+    /// Synchronous backends default to [`WriteDurabilityState::Clean`].
+    fn write_durability_state(&self) -> WriteDurabilityState {
+        WriteDurabilityState::Clean
+    }
 }
 
 impl<T: SecureStorage + ?Sized> SecureStorage for &mut T {
@@ -48,6 +72,10 @@ impl<T: SecureStorage + ?Sized> SecureStorage for &mut T {
 
     fn write(&mut self, key: &str, value: &[u8]) -> Result<(), StorageError> {
         (**self).write(key, value)
+    }
+
+    fn write_durability_state(&self) -> WriteDurabilityState {
+        (**self).write_durability_state()
     }
 }
 

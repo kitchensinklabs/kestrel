@@ -9202,3 +9202,392 @@ fn pr53_bench_app_two_fault_boot_rescuer_msg2_handler_end_to_end() {
         "captured Boot #1 DM_DATA must fail AEAD after Boot #2 session replacement"
     );
 }
+
+/// P0 #1 end-to-end BenchApp regression test over real `ResilientFlashStorage<KencFlashStorage>`
+/// backed by an nRF52840-faithful MPSL mirrored flash model (`mirror` RAM vs `physical` NVMC,
+/// `mpsl_mode`, `dirty_mask`, `flush_busy`, `flush_fault`, `mpsl_write_durability_state`):
+///
+/// - (A) Persist-retry into MPSL mirror keeps `"SOS LIVE (UNSAVED)"` & `EPHEMERAL` while
+///   `dirty_mask != 0` or `flush_busy == true`, refuses `"SOS PERSISTED"` until physical flush
+///   is `Clean`, and then rebooting from `physical` flash alone auto-resumes the exact SOS.
+/// - (B) Flush fault while `AwaitingFlush` keeps `"SOS LIVE (UNSAVED)"`, never logs
+///   `sos_persist_retry_ok`, increments attempts, and arms bounded backoff.
+/// - (C) Late flush fault on an active non-ephemeral SOS drops back to `EPHEMERAL` +
+///   `"SOS LIVE (UNSAVED)"` / `"FLASH FAULT: KEEP POWERED"` both when `storage_ok == true` and
+///   when an unrelated write already set `storage_ok = false`.
+/// - (D) Cancelling an SOS while `AwaitingFlush` writes `incident_active = false` so after flush
+///   completes, rebooting from `physical` flash does NOT resurrect the cancelled SOS (`AU-01`).
+#[test]
+fn p0_1_bench_app_nrf_mpsl_persist_retry_durability_pending_clean_fault_and_revert() {
+    use crate::storage::{
+        mpsl_write_durability_state, RawFlash, ResilientFlashStorage, WriteDurabilityState,
+        FLUSH_DIRTY_A, FLUSH_DIRTY_B, SECTOR_SIZE,
+    };
+
+    const FLASH_BYTES: usize = SECTOR_SIZE * 5;
+    const SLOT_A: u32 = 0;
+    const SLOT_B: u32 = (SECTOR_SIZE * 2) as u32;
+    const DEK_OFF: u32 = (SECTOR_SIZE * 4) as u32;
+
+    struct MpslSimState {
+        physical: std::vec::Vec<u8>,
+        mirror: std::vec::Vec<u8>,
+        mpsl_mode: bool,
+        dirty_mask: u8,
+        flush_busy: bool,
+        flush_fault: bool,
+        fail_writes: bool,
+    }
+
+    impl MpslSimState {
+        fn new() -> Rc<RefCell<Self>> {
+            Rc::new(RefCell::new(Self {
+                physical: std::vec![0xFFu8; FLASH_BYTES],
+                mirror: std::vec![0xFFu8; FLASH_BYTES],
+                mpsl_mode: false,
+                dirty_mask: 0,
+                flush_busy: false,
+                flush_fault: false,
+                fail_writes: false,
+            }))
+        }
+
+        fn enable_mpsl(&mut self) {
+            self.mirror.copy_from_slice(&self.physical);
+            self.dirty_mask = 0;
+            self.flush_busy = false;
+            self.mpsl_mode = true;
+        }
+
+        fn simulate_flush_clean(&mut self) {
+            self.physical.copy_from_slice(&self.mirror);
+            self.dirty_mask = 0;
+            self.flush_busy = false;
+        }
+
+        fn simulate_flush_fault(&mut self) {
+            self.dirty_mask = 0;
+            self.flush_busy = false;
+            self.flush_fault = true;
+        }
+    }
+
+    #[derive(Clone)]
+    struct MockMpslFlash(Rc<RefCell<MpslSimState>>);
+
+    impl RawFlash for MockMpslFlash {
+        fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), StorageError> {
+            let st = self.0.borrow();
+            let off = offset as usize;
+            let end = off.checked_add(buf.len()).ok_or(StorageError::Io)?;
+            let src_mem = if st.mpsl_mode {
+                &st.mirror
+            } else {
+                &st.physical
+            };
+            let src = src_mem.get(off..end).ok_or(StorageError::Io)?;
+            buf.copy_from_slice(src);
+            Ok(())
+        }
+
+        fn erase_sector(&mut self, offset: u32) -> Result<(), StorageError> {
+            let mut st = self.0.borrow_mut();
+            if st.fail_writes || st.flush_fault {
+                return Err(StorageError::Io);
+            }
+            let off = offset as usize;
+            let end = off.checked_add(SECTOR_SIZE).ok_or(StorageError::Io)?;
+            if !st.mpsl_mode {
+                st.physical
+                    .get_mut(off..end)
+                    .ok_or(StorageError::Io)?
+                    .fill(0xFF);
+            }
+            st.mirror
+                .get_mut(off..end)
+                .ok_or(StorageError::Io)?
+                .fill(0xFF);
+            if st.mpsl_mode {
+                let page = off / SECTOR_SIZE;
+                let bit = match page {
+                    0 | 1 => FLUSH_DIRTY_A,
+                    2 | 3 => FLUSH_DIRTY_B,
+                    _ => 1 << 2,
+                };
+                st.dirty_mask |= bit;
+            }
+            Ok(())
+        }
+
+        fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
+            let mut st = self.0.borrow_mut();
+            if st.fail_writes || st.flush_fault {
+                return Err(StorageError::Io);
+            }
+            let off = offset as usize;
+            let end = off.checked_add(data.len()).ok_or(StorageError::Io)?;
+            if !st.mpsl_mode {
+                st.physical
+                    .get_mut(off..end)
+                    .ok_or(StorageError::Io)?
+                    .copy_from_slice(data);
+            }
+            st.mirror
+                .get_mut(off..end)
+                .ok_or(StorageError::Io)?
+                .copy_from_slice(data);
+            if st.mpsl_mode {
+                let start_page = off / SECTOR_SIZE;
+                let end_page = (end.saturating_sub(1)) / SECTOR_SIZE;
+                for page in start_page..=end_page {
+                    let bit = match page {
+                        0 | 1 => FLUSH_DIRTY_A,
+                        2 | 3 => FLUSH_DIRTY_B,
+                        _ => 1 << 2,
+                    };
+                    st.dirty_mask |= bit;
+                }
+            }
+            Ok(())
+        }
+
+        fn write_durability_state(&self) -> WriteDurabilityState {
+            let st = self.0.borrow();
+            mpsl_write_durability_state(st.mpsl_mode, st.dirty_mask, st.flush_busy, st.flush_fault)
+        }
+    }
+
+    #[inline(never)]
+    fn boot_app_on_mpsl(
+        flash_st: Rc<RefCell<MpslSimState>>,
+        sh: Rc<Sh>,
+        seed: u8,
+    ) -> BenchApp<Bus, Con, Rng, Clk, Led, NoopDisplay, ResilientFlashStorage<MockMpslFlash, Rng>>
+    {
+        let storage = ResilientFlashStorage::open(
+            MockMpslFlash(flash_st),
+            Rng([seed.wrapping_add(1); 32], 0),
+            SLOT_A,
+            SLOT_B,
+            DEK_OFF,
+        );
+        BenchApp::init_persistent(
+            "T-ECHO",
+            NodeRole::Client,
+            Bus(sh.clone()),
+            Sx126xHardwareConfig::default(),
+            Con(sh.clone()),
+            Rng([seed; 32], 0),
+            Clk(sh),
+            Led,
+            NoopDisplay,
+            storage,
+        )
+    }
+
+    fn headline_str<S: PersistentStorage>(
+        app: &BenchApp<Bus, Con, Rng, Clk, Led, NoopDisplay, S>,
+    ) -> &str {
+        core::str::from_utf8(&app.headline[..app.headline_len]).unwrap_or("")
+    }
+
+    fn last_msg_str<S: PersistentStorage>(
+        app: &BenchApp<Bus, Con, Rng, Clk, Led, NoopDisplay, S>,
+    ) -> &str {
+        core::str::from_utf8(&app.last_msg[..app.last_msg_len]).unwrap_or("")
+    }
+
+    #[inline(never)]
+    fn sub_a_pending_then_clean_and_reboot_physical() {
+        let f = MpslSimState::new();
+        let sh = Rc::new(Sh::default());
+        sh.now.set(1_000);
+        let mut app = boot_app_on_mpsl(f.clone(), sh.clone(), 0x21);
+        f.borrow_mut().enable_mpsl();
+
+        // Fail initial SOS activation write -> ephemeral SOS ("SOS LIVE (UNSAVED)").
+        f.borrow_mut().fail_writes = true;
+        assert!(app.arm_sos_countdown(false, 2_000));
+        sh.now.set(13_000);
+        app.poll();
+        assert!(app.open_sos.is_distress_active());
+        assert!(app.open_sos.is_ephemeral_sos());
+        assert_eq!(headline_str(&app), "SOS LIVE (UNSAVED)");
+        let inc_id = app.open_sos.persisted_state().incident_id;
+
+        // Flash writes recover into MPSL mirror; advance to 30 s retry.
+        f.borrow_mut().fail_writes = false;
+        sh.out.borrow_mut().clear();
+        let t_retry = app.open_sos.persist_retry_next_ms();
+        assert_ne!(t_retry, 0);
+        sh.now.set(t_retry);
+        app.poll();
+
+        // Mirror is dirty, physical flash is NOT yet updated -> MUST stay EPHEMERAL / UNSAVED!
+        assert_ne!(f.borrow().dirty_mask, 0, "MPSL mirror must be dirty");
+        assert!(app.open_sos.is_ephemeral_sos());
+        assert!(app.open_sos.is_persist_retry_awaiting_flush());
+        assert_eq!(headline_str(&app), "SOS LIVE (UNSAVED)");
+        assert_ne!(last_msg_str(&app), "SOS PERSISTED");
+        assert!(sh.out.borrow().contains("sos_persist_retry_awaiting_flush"));
+        assert!(!sh.out.borrow().contains("sos_persist_retry_ok"));
+
+        // Mid-flush window (dirty_mask == 0, flush_busy == true) MUST STILL stay UNSAVED!
+        {
+            let mut fst = f.borrow_mut();
+            fst.dirty_mask = 0;
+            fst.flush_busy = true;
+        }
+        sh.now.set(t_retry + 150);
+        app.poll();
+        assert!(app.open_sos.is_ephemeral_sos());
+        assert!(app.open_sos.is_persist_retry_awaiting_flush());
+        assert_eq!(headline_str(&app), "SOS LIVE (UNSAVED)");
+        assert!(!sh.out.borrow().contains("sos_persist_retry_ok"));
+
+        // Physical flush finishes cleanly -> NOW and ONLY NOW declare SOS PERSISTED!
+        f.borrow_mut().simulate_flush_clean();
+        sh.now.set(t_retry + 300);
+        app.poll();
+        assert!(!app.open_sos.is_ephemeral_sos());
+        assert!(!app.open_sos.is_persist_retry_awaiting_flush());
+        assert_eq!(headline_str(&app), "SOS ACTIVE");
+        assert_eq!(last_msg_str(&app), "SOS PERSISTED");
+        assert!(sh.out.borrow().contains("sos_persist_retry_ok"));
+
+        // Reboot strictly from `physical` flash (discard RAM mirror) -> MUST auto-resume same SOS!
+        let f_reboot = MpslSimState::new();
+        f_reboot
+            .borrow_mut()
+            .physical
+            .copy_from_slice(&f.borrow().physical);
+        let sh2 = Rc::new(Sh::default());
+        sh2.now.set(1_000);
+        let app2 = boot_app_on_mpsl(f_reboot, sh2, 0x22);
+        assert!(app2.open_sos.is_distress_active());
+        assert!(!app2.open_sos.is_ephemeral_sos());
+        assert_eq!(app2.open_sos.persisted_state().incident_id, inc_id);
+    }
+
+    #[inline(never)]
+    fn sub_b_pending_then_flush_fault_stays_unsaved() {
+        let f = MpslSimState::new();
+        let sh = Rc::new(Sh::default());
+        sh.now.set(1_000);
+        let mut app = boot_app_on_mpsl(f.clone(), sh.clone(), 0x31);
+        f.borrow_mut().enable_mpsl();
+
+        f.borrow_mut().fail_writes = true;
+        assert!(app.arm_sos_countdown(false, 2_000));
+        sh.now.set(13_000);
+        app.poll();
+        assert!(app.open_sos.is_ephemeral_sos());
+
+        f.borrow_mut().fail_writes = false;
+        sh.out.borrow_mut().clear();
+        let t_retry = app.open_sos.persist_retry_next_ms();
+        sh.now.set(t_retry);
+        app.poll();
+        assert!(app.open_sos.is_persist_retry_awaiting_flush());
+
+        // Flush faults instead of committing to physical flash!
+        f.borrow_mut().simulate_flush_fault();
+        sh.now.set(t_retry + 200);
+        app.poll();
+        assert!(app.open_sos.is_ephemeral_sos());
+        assert!(!app.open_sos.is_persist_retry_awaiting_flush());
+        assert_eq!(app.open_sos.persist_retry_attempts(), 1);
+        assert_eq!(headline_str(&app), "SOS LIVE (UNSAVED)");
+        assert_ne!(last_msg_str(&app), "SOS PERSISTED");
+        assert!(sh
+            .out
+            .borrow()
+            .contains("sos_persist_retry_failed attempt=1"));
+        assert!(!sh.out.borrow().contains("sos_persist_retry_ok"));
+    }
+
+    #[inline(never)]
+    fn sub_c_late_flush_fault_reverts_active_sos_to_ephemeral(clear_storage_ok: bool) {
+        let f = MpslSimState::new();
+        let sh = Rc::new(Sh::default());
+        sh.now.set(1_000);
+        let mut app = boot_app_on_mpsl(f.clone(), sh.clone(), 0x41);
+        f.borrow_mut().enable_mpsl();
+
+        // Normal healthy SOS activation into MPSL mirror (non-ephemeral).
+        assert!(app.arm_sos_countdown(false, 2_000));
+        sh.now.set(13_000);
+        app.poll();
+        assert!(app.open_sos.is_distress_active());
+        assert!(!app.open_sos.is_ephemeral_sos());
+
+        // Background flush task later faults (with or without another write clearing storage_ok).
+        sh.out.borrow_mut().clear();
+        f.borrow_mut().simulate_flush_fault();
+        if clear_storage_ok {
+            app.storage_ok = false;
+        }
+        sh.now.set(13_250);
+        app.poll();
+        assert!(
+            app.open_sos.is_ephemeral_sos(),
+            "late flush fault must drop active SOS back to ephemeral (clear_storage_ok={clear_storage_ok})"
+        );
+        assert_ne!(app.open_sos.persist_retry_next_ms(), 0);
+        assert_eq!(headline_str(&app), "SOS LIVE (UNSAVED)");
+        assert_eq!(last_msg_str(&app), "FLASH FAULT: KEEP POWERED");
+        assert!(sh
+            .out
+            .borrow()
+            .contains("sos_storage_flush_fault_ephemeral"));
+    }
+
+    #[inline(never)]
+    fn sub_d_cancel_while_awaiting_flush_clears_physical_flash_au01() {
+        let f = MpslSimState::new();
+        let sh = Rc::new(Sh::default());
+        sh.now.set(1_000);
+        let mut app = boot_app_on_mpsl(f.clone(), sh.clone(), 0x51);
+        f.borrow_mut().enable_mpsl();
+
+        f.borrow_mut().fail_writes = true;
+        assert!(app.arm_sos_countdown(false, 2_000));
+        sh.now.set(13_000);
+        app.poll();
+        assert!(app.open_sos.is_ephemeral_sos());
+
+        f.borrow_mut().fail_writes = false;
+        let t_retry = app.open_sos.persist_retry_next_ms();
+        sh.now.set(t_retry);
+        app.poll();
+        assert!(app.open_sos.is_persist_retry_awaiting_flush());
+        assert!(app.open_sos.has_active_on_disk());
+
+        // User cancels while mirror flush is still pending.
+        sh.now.set(t_retry + 100);
+        assert!(app.cancel_sos_incident(t_retry + 100));
+        assert!(!app.open_sos.is_distress_active());
+        assert!(!app.open_sos.is_persist_retry_awaiting_flush());
+
+        // Mirror flushes cleanly -> rebooting from physical flash MUST NOT resurrect cancelled SOS!
+        f.borrow_mut().simulate_flush_clean();
+        let f_reboot = MpslSimState::new();
+        f_reboot
+            .borrow_mut()
+            .physical
+            .copy_from_slice(&f.borrow().physical);
+        let sh2 = Rc::new(Sh::default());
+        sh2.now.set(1_000);
+        let app2 = boot_app_on_mpsl(f_reboot, sh2, 0x52);
+        assert!(
+            !app2.open_sos.is_distress_active(),
+            "AU-01: cancelled SOS during AwaitingFlush must NOT resurrect after flush + reboot"
+        );
+    }
+
+    sub_a_pending_then_clean_and_reboot_physical();
+    sub_b_pending_then_flush_fault_stays_unsaved();
+    sub_c_late_flush_fault_reverts_active_sos_to_ephemeral(false);
+    sub_c_late_flush_fault_reverts_active_sos_to_ephemeral(true);
+    sub_d_cancel_while_awaiting_flush_clears_physical_flash_au01();
+}
