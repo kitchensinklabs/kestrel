@@ -1214,6 +1214,7 @@ const EPOCH_FLAG_RESTORE_FAILED: u8 = 0x08;
 const EPOCH_FLAG_EPHEMERAL_MODE: u8 = 0x10;
 const EPOCH_FLAG_TRNG_FAILED: u8 = 0x20;
 const EPOCH_FLAG_USING_SAVED_REC: u8 = 0x40;
+const EPOCH_FLAG_ACTIVE_ON_DISK: u8 = 0x80;
 
 /// Space-preserving generation wrap (`0..=0x7FFF_FFFF` stays in the normal half;
 /// `0x8000_0000..=0xFFFF_FFFF` stays in the recovery half).
@@ -1309,6 +1310,11 @@ impl OpenSosEngine {
                 Ok(mut st) => {
                     engine.epoch_flags |= EPOCH_FLAG_ON_DISK;
                     if st.incident_active {
+                        // AU-01 (option b, path 0): `open_sos.bin` on flash currently holds
+                        // `incident_active = true`; remember this so even if the boot write fails
+                        // and the engine enters ephemeral / TRNG-fault mode, a deliberate user
+                        // cancel still clears `incident_active = false` on flash.
+                        engine.epoch_flags |= EPOCH_FLAG_ACTIVE_ON_DISK;
                         // Active incident auto-resumes TX immediately on boot -> bump & persist now.
                         if st.open_epoch == u16::MAX {
                             st.open_id_gen = advance_open_id_gen_same_half(st.open_id_gen);
@@ -1462,6 +1468,13 @@ impl OpenSosEngine {
         (self.epoch_flags & EPOCH_FLAG_TRNG_FAILED) != 0
     }
 
+    /// Returns `true` iff `open_sos.bin` on flash is known to hold `incident_active = true`
+    /// (loaded active on boot, written by `activate_incident`, or written by `try_persist_retry_step`).
+    #[must_use]
+    pub const fn has_active_on_disk(&self) -> bool {
+        (self.epoch_flags & EPOCH_FLAG_ACTIVE_ON_DISK) != 0
+    }
+
     /// Returns `true` iff the engine is currently using the pre-minted 12-bit `open_rec.bin`
     /// recovery key (`K_rec`) after an `open_sos.bin` write or restore fault.
     #[must_use]
@@ -1482,11 +1495,24 @@ impl OpenSosEngine {
     }
 
     /// Arm the 5-step exponential persist-retry schedule (`30..480 s`) for an active ephemeral SOS.
+    /// The 5-attempt cap is monotonic **per boot** (never reset on cancel + re-arm): once 5
+    /// attempts have failed in this boot, `persist_retry_next_ms` stays `0` (0 flash writes until
+    /// reboot).
     pub fn arm_persist_retry(&mut self, now_ms: u64) {
         if self.persisted.incident_active && self.is_ephemeral_sos() && !self.is_trng_failed() {
-            self.persist_retry_attempts = 0;
-            self.persist_retry_next_ms = now_ms.saturating_add(PERSIST_RETRY_BACKOFFS_MS[0]).max(1);
+            if let Some(&backoff_ms) =
+                PERSIST_RETRY_BACKOFFS_MS.get(usize::from(self.persist_retry_attempts))
+            {
+                self.persist_retry_next_ms = now_ms.saturating_add(backoff_ms).max(1);
+            } else {
+                self.persist_retry_next_ms = 0;
+            }
         }
+    }
+
+    /// Clear `EPOCH_FLAG_USING_SAVED_REC` if the caller fell back away from `open_rec.bin` (`K_rec`).
+    pub fn clear_using_saved_rec_key(&mut self) {
+        self.epoch_flags &= !EPOCH_FLAG_USING_SAVED_REC;
     }
 
     /// Returns `true` iff a background persist-retry attempt is currently due at `now_ms`.
@@ -1525,9 +1551,14 @@ impl OpenSosEngine {
         let mut expected = self.persisted;
         expected.secs_since_activation = self.current_secs_since_activation(now_ms);
         let encoded = expected.encode();
-        let persisted_ok = if storage.write(OPEN_SOS_STORAGE_KEY, &encoded).is_ok()
-            && commit_fn(storage).is_ok()
-        {
+        let write_ok = storage.write(OPEN_SOS_STORAGE_KEY, &encoded).is_ok();
+        if write_ok {
+            // AU-01 (option b, path 2): record that an active-incident write landed on flash
+            // BEFORE commit/read-back so a subsequent cancel still clears `incident_active` on
+            // flash even if commit or read-back fails and the engine stays ephemeral.
+            self.epoch_flags |= EPOCH_FLAG_ON_DISK | EPOCH_FLAG_ACTIVE_ON_DISK;
+        }
+        let persisted_ok = if write_ok && commit_fn(storage).is_ok() {
             let mut rb = [0u8; OPEN_SOS_RECORD_LEN];
             match storage.read(OPEN_SOS_STORAGE_KEY, &mut rb) {
                 Ok(n) => PersistedOpenState::decode(rb.get(..n).unwrap_or(&[]))
@@ -1559,22 +1590,67 @@ impl OpenSosEngine {
     }
 
     /// Enter deterministic beacon-only recovery mode when BOTH persistence (`write`/`commit`) AND
-    /// hardware TRNG fail during boot auto-resume of an active SOS: starts `open_seq` in the
+    /// hardware TRNG fail during boot auto-resume or new SOS activation: starts `open_seq` in the
     /// disjoint high-bit range (`0x8000_0000..`, never reached by normal persisted boots starting
-    /// at `1..`), disables all further flash writes (`EPOCH_FLAG_RESTORE_FAILED`), and closes
+    /// at `1..`), disables normal flash writes (`EPOCH_FLAG_RESTORE_FAILED`), and closes
     /// `dm_window` permanently for this boot (Noise `IK` ephemeral keys require working TRNG).
     pub fn enter_trng_fault_beacon_only(&mut self) {
         self.open_seq = OPEN_TRNG_FAULT_SEQ_BASE;
         self.epoch_flags |= EPOCH_FLAG_RESTORE_FAILED | EPOCH_FLAG_TRNG_FAILED;
-        self.epoch_flags &= !(EPOCH_FLAG_WROTE_BOOT | EPOCH_FLAG_USING_SAVED_REC);
+        self.epoch_flags &=
+            !(EPOCH_FLAG_WROTE_BOOT | EPOCH_FLAG_USING_SAVED_REC | EPOCH_FLAG_EPHEMERAL_MODE);
         self.persist_retry_next_ms = 0;
         self.dm_window.close_on_cancel();
     }
 
-    /// Pure calculation of the next persisted state if a lazy per-boot `open_epoch` bump is
-    /// still owed on this boot. Does NOT mutate `self` so flash write errors leave RAM intact.
+    /// Activate a new live SOS incident directly in deterministic TRNG-fault beacon-only mode
+    /// (`D5` ruling: when BOTH flash persistence AND hardware TRNG fail on a new activation,
+    /// transmit fenced beacon-only frames under the deterministic non-`K_rec` identity in the
+    /// disjoint `0x8000_0000..` seq space with `dm_window` permanently closed for this boot).
+    pub fn activate_incident_trng_fault_beacon_only(
+        &mut self,
+        incident_id: [u8; 8],
+        is_test: bool,
+        now_ms: u64,
+    ) -> Result<(), StorageError> {
+        if incident_id == [0u8; 8] {
+            return Err(StorageError::Corrupt);
+        }
+        if self.persisted.open_epoch == 0 {
+            self.persisted.open_epoch = 1;
+        }
+        self.persisted.incident_active = true;
+        self.persisted.incident_is_test = is_test;
+        self.persisted.incident_id = incident_id;
+        self.persisted.secs_since_activation = 0;
+        self.persisted.assumed_region = None;
+        self.persisted.assumed_source = AssumedRegionSource::None;
+        self.persisted.rotation_lock_remaining_s = OPEN_ROTATION_LOCK_SECS;
+        self.boot_base_ms = now_ms;
+        self.activation_burst_idx = 0;
+        self.next_beacon_due_ms = Some(now_ms);
+        self.pending_first_fix_beacon = false;
+        self.pending_challenge_echo = None;
+        self.cancel_repeats_remaining = 0;
+        self.next_cancel_due_ms = None;
+        self.enter_trng_fault_beacon_only();
+        Ok(())
+    }
+
+    /// Pure calculation of the next persisted state if a lazy per-boot `open_epoch` bump (or a
+    /// post-`K_rec` recovery advance off the one-use recovery generation) is owed. Does NOT mutate
+    /// `self` so flash write errors leave RAM intact.
     fn next_bumped_state(&self) -> (PersistedOpenState, bool) {
         let mut next = self.persisted;
+        if (self.epoch_flags & EPOCH_FLAG_USING_SAVED_REC) != 0 {
+            // D3: Once a prior `K_rec` incident persisted via retry and ended, a subsequent
+            // healthy activation or Open TX MUST leave `K_rec` behind (advancing `open_id_gen`
+            // in-half and resetting `open_epoch = 1`) rather than reusing `K_rec`.
+            next.open_id_gen = advance_open_id_gen_same_half(next.open_id_gen);
+            next.mint_cursor_gen = advance_open_id_gen_same_half(next.open_id_gen);
+            next.open_epoch = 1;
+            return (next, true);
+        }
         let on_disk = (self.epoch_flags & EPOCH_FLAG_ON_DISK) != 0;
         let bumped = (self.epoch_flags & EPOCH_FLAG_BUMPED_BOOT) != 0;
         if on_disk && !bumped {
@@ -1604,7 +1680,8 @@ impl OpenSosEngine {
             return Err(StorageError::Io);
         }
         let ready = EPOCH_FLAG_ON_DISK | EPOCH_FLAG_BUMPED_BOOT;
-        if (self.epoch_flags & ready) == ready {
+        let leaving_saved_rec = (self.epoch_flags & EPOCH_FLAG_USING_SAVED_REC) != 0;
+        if (self.epoch_flags & ready) == ready && !leaving_saved_rec {
             return Ok(false);
         }
         let (next, did_bump) = self.next_bumped_state();
@@ -1615,6 +1692,7 @@ impl OpenSosEngine {
             self.open_seq = 0;
         }
         self.epoch_flags |= ready;
+        self.epoch_flags &= !EPOCH_FLAG_USING_SAVED_REC;
         Ok(true)
     }
 
@@ -1742,11 +1820,7 @@ impl OpenSosEngine {
         }
         let mut next = self.persisted;
         next.open_id_gen = winning_gen;
-        next.mint_cursor_gen = if winning_gen & OPEN_CORRUPT_GEN_BASE != 0 {
-            OPEN_CORRUPT_GEN_BASE | (winning_gen.wrapping_add(1) & 0x7FFF_FFFF)
-        } else {
-            winning_gen.wrapping_add(1)
-        };
+        next.mint_cursor_gen = advance_open_id_gen_same_half(winning_gen);
         next.open_epoch = 1;
         let encoded = next.encode();
         storage.write(OPEN_SOS_STORAGE_KEY, &encoded)?;
@@ -1812,7 +1886,8 @@ impl OpenSosEngine {
         self.cancel_repeats_remaining = 0;
         self.next_cancel_due_ms = None;
         self.dm_window.reset_for_new_incident(now_ms);
-        self.epoch_flags |= EPOCH_FLAG_ON_DISK | EPOCH_FLAG_BUMPED_BOOT;
+        self.epoch_flags |= EPOCH_FLAG_ON_DISK | EPOCH_FLAG_BUMPED_BOOT | EPOCH_FLAG_ACTIVE_ON_DISK;
+        self.epoch_flags &= !EPOCH_FLAG_USING_SAVED_REC;
         Ok(())
     }
 
@@ -1985,9 +2060,13 @@ impl OpenSosEngine {
         self.dm_window.close_on_cancel();
     }
 
-    /// Deliberate local user cancel (`§17 Line 7` honest cancel): clears `active` + `assumed_region`,
-    /// persists to `open_sos.bin` (unless running in RAM-only ephemeral SOS mode, which never writes
-    /// flash), and schedules 3 signed `DISTRESS_CANCEL` frames spaced 60 s apart.
+    /// Deliberate local user cancel (`§17 Line 7` honest cancel / `AU-01` option b): clears
+    /// `active` + `assumed_region` in RAM, schedules 3 signed `DISTRESS_CANCEL` frames spaced 60 s
+    /// apart, and persists `incident_active = false` to `open_sos.bin` on a best-effort basis in
+    /// ALL modes (normal, ephemeral, restore-failed, and TRNG-fault beacon-only) so any prior
+    /// active-incident record on flash (boot-resume fault, partial activation write, or partial
+    /// persist-retry write) is cleared whenever flash accepts writes, without ever blocking local
+    /// cancel or RF cancel repeats if flash is currently broken.
     pub fn cancel_incident<S: SecureStorage>(
         &mut self,
         now_ms: u64,
@@ -2013,8 +2092,20 @@ impl OpenSosEngine {
         self.next_cancel_due_ms = Some(now_ms);
         self.persist_retry_next_ms = 0;
         self.dm_window.close_on_cancel();
-        if !self.is_ephemeral_sos() && !self.is_trng_failed() {
-            self.persist(storage)?;
+        // AU-01 (option b): persist `incident_active = false` on a best-effort basis whenever
+        // either the engine is healthy OR `open_sos.bin` on flash is known to hold
+        // `incident_active = true` (`EPOCH_FLAG_ACTIVE_ON_DISK`: loaded active at boot-resume
+        // fault, written by `activate_incident` before commit fail, or written by
+        // `try_persist_retry_step` before commit/read-back fail). Pure RAM-only ephemeral
+        // activations that never wrote `incident_active = true` to flash leave `open_sos.bin`
+        // untouched.
+        if (!self.is_ephemeral_sos() && !self.is_trng_failed() && !self.is_restore_failed())
+            || (self.epoch_flags & EPOCH_FLAG_ACTIVE_ON_DISK) != 0
+        {
+            let encoded = self.persisted.encode();
+            if storage.write(OPEN_SOS_STORAGE_KEY, &encoded).is_ok() {
+                self.epoch_flags &= !EPOCH_FLAG_ACTIVE_ON_DISK;
+            }
         }
         Ok(true)
     }

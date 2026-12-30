@@ -32,3 +32,12 @@ panic = "deny"
 indexing_slicing = "deny"
 
 [workspace]
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
