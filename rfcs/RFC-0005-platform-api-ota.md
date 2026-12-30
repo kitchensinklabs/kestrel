@@ -32,7 +32,7 @@ Every companion transport (BLE GATT, USB-CDC, UART, TCP, WebSocket) carries leng
 - **Zero Unauthenticated Endpoints:** No configuration read, key export, message read, TX trigger, MQTT proxy injection, file transfer, or reboot is permitted before the Noise session authenticates an authorized client static key.
 - **No Plaintext Private Key Export:** Node private identity keys (`ik_priv`, `sk_priv`) are **never** exported in routine config syncs. Backup requires explicit physical button press / local confirmation + dedicated passphrase-encrypted backup envelope.
 - **Transport-Specific Hardening:**
-  - **BLE:** MUST enforce **LE Secure Connections (LESC) + MITM protection + bonding** on **every** GATT characteristic (zero `NO_MITM` / JustWorks downgrade; numeric comparison timeout MUST default to **reject**; random per-device 6-digit passkey never logged to UART).
+  - **BLE:** BLE Link-Layer **LE Secure Connections (LESC) + MITM protection + bonding are optional defense-in-depth in v1**; no v1 firmware enforces them. Companion-over-BLE security rests on the `Noise_XX` v2 commit-reveal handshake and SAS confirmation (§2.2); piconet security rests on `KSLA` v2 + `KSLF` v1 + Axiom G2 (`RFC-0006 §3.4`). Where LESC pairing is used, numeric comparison timeout MUST default to **reject** and the per-device passkey is never logged to UART.
   - **HTTP / WebSocket (optional UI host only):** MUST NOT set `Access-Control-Allow-Origin: *`. MUST validate HTTP `Origin` header on WebSocket upgrade against an explicit allowlist. Static asset serving MUST canonicalize paths and strictly confine reads inside an immutable read-only asset bundle (no arbitrary `/upload` or `/delete` endpoints over HTTP).
   - **Serial / File Transfer:** Confined strictly to a dedicated sandbox directory; `CANCEL` signals never delete files during read operations; all `read()` return values checked as signed before length casting.
 
@@ -49,7 +49,7 @@ To eliminate offline 6-digit SAS grinding by an active cable or transport interp
    - **KEY Handling (`G7`):** Display-equipped radios MUST display `KEY <16-hex>` (first 8 bytes of companion static X25519 pubkey) alongside `"VERIFY PAIR SAS"` and `"COMPANION LINK UP"`. On v2 first pairing, the client displays both the 6-digit SAS and full 16-hex `KEY` for human comparison (auto-verifying `--expect-radio <16hex>` if provided; typing `KEY` is optional). Typed 16-hex `KEY` (or `--expect-radio <16hex>`) remains **mandatory** when re-trusting a bonded radio whose local pin was lost (`authorized == true`, no SAS shown) and for any non-v2 pairing. Headless boards remain physical-presence-only on first pairing.
 
 2. **Wire Framing (`@KS <op> [arg]\n`):**
-   - `@KS XX1V2 <64hex m1>` (`32 B`) → `@KS XX2V2 <256hex m2>` (`128 B`) → `@KS XX3V2 <160hex m3>` (`80 B`) → `@KS SASV2 <06d> <true|false> <32hex nonce_r>` → (on first pairing) `@KS AUTH_OK` → `@KS PINNED` → `@KS PIN_OK` → `@KS MSG <hex(ct)>`.
+   - `@KS XX1V2 <64hex m1>` (`32 B`) → `@KS XX2V2 <256hex m2>` (`128 B`) → `@KS XX3V2 <160hex m3>` (`80 B`) → `@KS SASV2 <06d> <true|false> <32hex nonce_r>` → (on first pairing) `@KS AUTH_OK` → `@KS PINNED enroll` or `@KS PINNED session` (plain `@KS PINNED` is refused on unbonded radios, §2.3 #3) → `@KS PIN_OK` → `@KS MSG <hex(ct)>`.
 
 3. **Timers & Human/Machine Classification (`G8`):**
 
@@ -80,7 +80,7 @@ To eliminate offline 6-digit SAS grinding by an active cable or transport interp
 | `AwaitConfirm` | Physical confirm | Armed after panel rendered exact `sas`, `local_confirm_supported` | `TentativeBond` | Clears `T_PAIR_CONFIRM`; starts `T_TENTATIVE_PIN` (`10 s`); sets `tentative_bond`; emits `@KS AUTH_OK` before display flush. |
 | `AwaitConfirm` | Physical reject | User rejects | `Cooldown` (`30 s`) | Drops & zeroizes session; clears SAS; emits `@KS ERR pairing_rejected`. |
 | `AwaitConfirm` | `poll()` timeout | `>= 90 s` (`95 s` if hold armed) | `Idle` or `Cooldown` | Drops & zeroizes session; clears SAS; emits `@KS ERR pairing_timeout` (`cooldown=30s` on 2nd consecutive). |
-| `TentativeBond` | `@KS PINNED` | `tentative_bond == Some(s_i)` | `Authorized` | Clears `T_TENTATIVE_PIN`; persists `companion_pub.bin`; emits `@KS PIN_OK` (or `persisted=false`). |
+| `TentativeBond` | `@KS PINNED` | `tentative_bond == Some(s_i)` | `Authorized` | Clears `T_TENTATIVE_PIN`; on unbonded radios plain `@KS PINNED` is refused (`enroll_required` / `factory_anchor_must_rotate`) and the host must send `@KS PINNED enroll` or `@KS PINNED session` (§2.3 #3); a bond is persisted as a `KCS1` slot in `companion_slots.bin` (§2.3 #5), never in legacy `companion_pub.bin` (migrate/erase only); emits `@KS PIN_OK` (or `persisted=false`). |
 | `TentativeBond` | `poll()` timeout | `>= 10 s` (`T_TENTATIVE_PIN`) | `Idle` | Rolls back tentative bond & zeroizes session; emits `@KS ERR pairing_not_completed`. |
 | Not `TentativeBond` | `@KS PINNED` | — | Unchanged | `@KS ERR no_tentative_bond` |
 | `Authorized` | `@KS MSG <hex>` | AEAD decrypt ok | `Authorized` (or `Idle` on `unpair`) | Executes command; emits `@KS MSG <hex>`. |
@@ -139,6 +139,10 @@ To eliminate offline 6-digit SAS grinding by an active cable or transport interp
    - **Condition 4:** Every full wipe (`enroll_wipe`, bonded `wipe`, fault-mode wipe, admin `FactoryReset`) erases `companion_slots.bin`, `companion_pub.bin`, `recovery_anchor.bin`, `enroll_meta.bin`, and `companion_lock.bin`.
    - **Crash-Safe Order (`E9`):** `enroll_commit` writes (1) `KRA1`, (2) `KEM1`, (3) `KCS1`; `RECOVER` confirm writes (1) clear `ble_cfg.bin` allow-list, (2) clear `KCS1`, (3) set RAM `recovery_target`; legacy migration writes (1) `KCS1` + `KEM1`, (2) erase `companion_pub.bin`.
 
+**Outer `@KS` commands (v1):** the outer (pre-`MSG`) commands v1 handles are `@KS XX1V2`, `@KS XX3V2`, `@KS PINNED [enroll|session]`, `@KS RECOVER_INIT`, `@KS RECOVER_PROOF` and `@KS MSG`; `@KS AUTH ...` is always refused (§2.2). *Open:* the complete grammar of the commands carried inside `@KS MSG` (`enroll_commit`, `bond_*`, `session_add`, `recovery_*`, Open/SOS) is not yet tabulated here.
+
+**`.ksrb` recovery backup (`KSRB` v1, host-only):** a passphrase-wrapped backup of the 16-byte recovery entropy, produced and read by host tools only (never compiled into embedded firmware). Binary form: `129 B` = a `97 B` header (beginning `"KSRB"`, version `1`, KDF id `1` = Argon2id v1.3 (RFC 9106), AEAD id `1` = ChaCha20-Poly1305 (RFC 8439)) bound as AAD, then `16 B` ciphertext and a `16 B` tag. Argon2id bounds: `m` from `64 MiB` (floor) to `2 GiB` (decoder cap), native default `256 MiB`; `t` from `3` to `64`; `p` from `1` to `16`. Default passphrase: 7 BIP-39 English words (77 bits). ASCII armor: `-----BEGIN KESTREL RECOVERY BACKUP-----` … `-----END KESTREL RECOVERY BACKUP-----`. *Open for the spec owners:* the full field table of the 97-byte header, and whether v1 should also carry `ed_seed` / `x_seed` / `open_id_gen` as `RFC-0003 §6.1` suggests; v1 wraps only the recovery entropy.
+
 ---
 
 ## 3. Remote Administration (`app_port = 4`, `Admin`)
@@ -147,6 +151,19 @@ To eliminate offline 6-digit SAS grinding by an active cable or transport interp
 2. **Host-Pinned Keys on Linux/POSIX:** When an OS-level host config file specifies `admin_pubkeys`, those keys are immutable over the mesh (cannot be appended or replaced via local API). Interactive shell modules (if ever built as external plugins) MUST drop privileges to an unprivileged account with an allowlisted environment and refuse to start without host-pinned admin keys.
 3. **No Shared Global Passkeys:** Because every `DM_DATA` packet already carries per-sender forward-secret AEAD + persisted `(epoch, seq)` anti-replay (`RFC-0004 §1.1`), admin commands inherit strict per-admin anti-replay automatically without shared global session tokens. Destructive operations (factory reset, key rotation, OTA trigger) additionally require a fresh 1-use per-admin challenge nonce (TTL 60s, consumed on use, compared in constant time).
 
+4. **Request schema (v1):** the decrypted `DM_DATA` payload is a Deterministic CBOR map `{ 0: 4 (app_port), 1: op, ... }`. Unknown opcodes, extra or missing keys, and wrong types are rejected.
+
+   | `op` | Command | Further keys | Challenge |
+   |---:|---|---|---|
+   | `1` | `GetStatus` | none | no |
+   | `2` | `RequestChallenge` | none | issues one (TTL `60 s`) |
+   | `3` | `SetRole` | `2: role` (`0` Leaf, `1` Client, `2` RouterBackbone, `3` RouterFill) | no |
+   | `4` | `FactoryReset` | `2: challenge` (`bstr`, 16 B) | required |
+   | `5` | `RotateKeys` | `2: challenge` (`bstr`, 16 B) | required |
+   | `6` | `StageOta` | `2: challenge` (`bstr`, 16 B), `3: signed_manifest` (`bstr`) | required |
+
+   v1 replies are human-readable UTF-8 text DMs on the same session (for example `ADMIN_CHAL <hex>`); v1 defines no structured reply map. *Open:* a production-build path for enrolling `admin_pubkeys[]` and originating `SetRole` (`R-221..R-223`); v1 offers only the debug plaintext CLI.
+
 ---
 
 ## 4. At-Rest Encrypted Storage & Device Lockdown
@@ -154,7 +171,9 @@ To eliminate offline 6-digit SAS grinding by an active cable or transport interp
 When device lockdown / encrypted storage is enabled (or on targets without hardware Flash Encryption):
 1. **Stretched Salted KEK:** Derive the 32-byte KEK using **Argon2id** (RFC 9106: `m=64 KiB..1 MiB`, `t=3`, `p=1` on ESP32-S3/P4/Linux) or **PBKDF2-HMAC-SHA256** (`>= 100,000` iterations on RAM-constrained Cortex-M) with a **16-byte hardware-TRNG random salt** per device. Enforce a minimum passphrase policy (>= 12 chars or >= 6 random diceware words).
 2. **Domain-Separated AEAD File Envelope (`KENC` v1):**
-   - Never reuse a raw key between encryption and MAC. Wrap every persisted file (`identity`, `peers`, `groups`, `replay_state`, `config`) with `ChaCha20-Poly1305` using a per-file subkey `HKDF-Expand(dek, "kestrel-v1-file" || canonical_filename, 32)` and a fresh 12-byte hardware-TRNG nonce, binding `canonical_filename || format_version` in AAD (preventing cross-file substitution).
+   - Never reuse a raw key between encryption and MAC. Wrap every persisted file with `ChaCha20-Poly1305` using a per-file subkey `HKDF-Expand(dek, "kestrel-v1-file" || canonical_filename, 32)` and a fresh 12-byte hardware-TRNG nonce, with AAD `"kestrel-v1-kenc" || version (u16 LE) || canonical_filename` (preventing cross-file substitution). Envelope: `"KENC"(4) || version(2 LE, = 1) || nonce(12) || ciphertext || tag(16)`, 34 B of overhead; record plaintext is at most `3,072 B`; canonical filenames are 1–64 bytes, with no `..`, no NUL and no leading `/`.
+   - **v1 filenames (20):** `identity.bin`, `node_epoch.bin`, `flavour.bin`, `role.bin`, `region.bin`, `peers.bin`, `groups.bin`, `replay_tbl.bin`, `admin.bin`, `ble_cfg.bin`, `gw_pol.bin`, `gw_peers.bin`, `companion_slots.bin`, `companion_pub.bin` (legacy; migrate and erase only, §2.3 #5), `companion_lock.bin`, `enroll_meta.bin`, `recovery_anchor.bin`, `open_sos.bin`, `open_rec.bin`, `ui_prefs.bin`.
+   - **Flash store (`KSTF` v2, A/B dual slot):** two snapshot slots of up to `8 KiB` (two 4 KiB sectors each) plus one 4 KiB DEK sector. Slot header (16 B): `"KSTF"(4) || version(2 LE, = 2) || record_count(2 LE) || generation(8 LE)`, the generation being a 64-bit monotonic commit counter. Records follow as `name_len(1) || env_len(2 LE) || name || KENC envelope`. The last 32 B of the slot are a keyed trailer `BLAKE2s-256(HKDF-Expand(dek, "kestrel-v1-flash-slot-mac") || slot[0..trailer])`. Every write builds a complete new snapshot in the inactive slot, then erases, programs and reads it back; boot opens the valid slot with the highest generation. A slot that fails its trailer is ignored. *Note (`R02`):* the DEK sector is plaintext flash in v1 unless platform flash encryption is provisioned.
    - **Zero Plaintext Sidecar Stores:** Peer databases, cached positions, waypoints, and backups MUST all pass through the encrypted storage layer when lockdown is active (never raw unencrypted flash sectors).
 3. **Lockout & Backoff Hygiene:** Failed unlock backoff MUST allow elapsed monotonic uptime (or verified RTC) to clear the delay without trapping the user in a multi-reboot loop, while persisting failure count + monotonic rollback counter (failing **closed** if the counter file is tampered with or missing).
 4. **No Passphrase-Less Public-ID Unlock Tokens:** Public device identifiers (`device_id`, BLE MAC, readable chip serial numbers) MUST NEVER be used alone to wrap the DEK. Hardware-assisted auto-unlock is permitted ONLY via genuinely unreadable hardware secrets (ESP32 eFuse HMAC/XTS, nRF54L KMU, RP2350 OTP, TPM 2.0).
