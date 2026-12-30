@@ -102,7 +102,7 @@ Nodes learn and update `NextHopTable` (fixed capacity, profile-dependent) **ONLY
 
 ### 2.5 Discovery Beacon Cadence & Relay Policy
 To prevent quadratic cluster airtime saturation (`N²` beacon flooding) and stay within 1% EU868 duty regimes:
-- **Boot Burst:** A newly booted node MAY emit up to 2 discovery beacons: `+1.5 s` (plus jitter) with `hop_start = 3` for multi-hop join discovery, then `+20 s` (plus `0..4 s` jitter) with `hop_start = 0`.
+- **Boot Burst:** A newly booted node MAY emit up to 2 discovery beacons: one at `+1.5 s` (plus jitter), then one at `+20 s` (plus `0..4 s` jitter) with `hop_start = 0`. *Open (intent for John):* this RFC specified `hop_start = 1` for the first boot beacon; the v1 code sends `hop_start = 3`. No ruling settles which is intended.
 - **Steady State (the `0, 0, 3` cadence):** Periodic background beacons MUST use a long randomized interval (`600 s` plus `0..60 s` CSPRNG jitter). Their `hop_start` cycles `0, 0, 3`: two 1-hop neighbor beacons, then one `hop_start = 3` discovery heal, so a multi-hop beacon goes out about every `30 min`. §2.3's freshness window and hop-0 spacing rest on this cadence. A beacon that is lost (for example refused by CAD or duty) is not rescheduled early; the next one follows the normal interval.
 - **On-Demand Announcement:** An operator-triggered manual beacon MAY use `hop_start <= 3`.
 
