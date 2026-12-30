@@ -773,6 +773,7 @@ impl NoiseHandshake {
             local_node_id: self.local_node_id,
             remote_node_id: self.remote_node_id,
             is_initiator: self.initiator,
+            open_rescue_handshake: self.rescue_incident_id != [0u8; 8],
             root_key,
             ck_send: if self.initiator { ck_i2r } else { ck_r2i },
             ck_recv: if self.initiator { ck_r2i } else { ck_i2r },
@@ -885,6 +886,8 @@ pub struct PendingDmSession {
     remote_node_id: [u8; 8],
     #[zeroize(skip)]
     is_initiator: bool,
+    #[zeroize(skip)]
+    open_rescue_handshake: bool,
     root_key: [u8; 32],
     ck_send: [u8; 32],
     ck_recv: [u8; 32],
@@ -909,6 +912,7 @@ impl PendingDmSession {
             local_node_id: sess.local_node_id,
             remote_node_id: sess.remote_node_id,
             is_initiator: sess.is_initiator,
+            open_rescue_handshake: sess.open_rescue_handshake,
             root_key: sess.root_key,
             ck_send: sess.ck_send,
             ck_recv: sess.ck_recv,
@@ -935,6 +939,7 @@ impl PendingDmSession {
             local_node_id: self.local_node_id,
             remote_node_id: self.remote_node_id,
             is_initiator: self.is_initiator,
+            open_rescue_handshake: self.open_rescue_handshake,
             root_key: self.root_key,
             ck_send: self.ck_send,
             ck_recv: self.ck_recv,
@@ -990,6 +995,8 @@ pub struct DmSession {
     remote_node_id: [u8; 8],
     #[zeroize(skip)]
     is_initiator: bool,
+    #[zeroize(skip)]
+    open_rescue_handshake: bool,
     root_key: [u8; 32],
     ck_send: [u8; 32],
     ck_recv: [u8; 32],
@@ -1048,6 +1055,13 @@ impl DmSession {
     #[must_use]
     pub const fn is_initiator(&self) -> bool {
         self.is_initiator
+    }
+
+    /// `true` iff this session was established by an RFC-0003 §6.4 `open_x25519` post-SOS rescue
+    /// handshake (`new_open_rescue_initiator` or `new_open_rescue_responder`).
+    #[must_use]
+    pub const fn is_open_rescue_handshake(&self) -> bool {
+        self.open_rescue_handshake
     }
 
     /// 32-byte final Noise handshake hash `h`.

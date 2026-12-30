@@ -6630,7 +6630,8 @@ fn pr7_mitm_challenge_relay_and_unauth_downgrade_rejected() {
             a.app.on_ble_rx_frame(0, &bbuf[..n], -45);
         }
     }
-    b.run(2_000);
+    // Drain any pre-attack BLE_BRIDGE relay queued during KSLA setup (CSMA delay up to ~2.9 s).
+    b.run(3_500);
     let _ = b.take_tx();
 
     // Capture one genuine KSLF envelope from A.
@@ -6679,10 +6680,10 @@ fn pr7_mitm_challenge_relay_and_unauth_downgrade_rejected() {
         "raw downgrade on verified slot must drive 0 LoRa TX"
     );
 
-    // Legitimate KSLF passes ONCE...
+    // Legitimate KSLF passes ONCE (drain past max ~2.9 s BLE_BRIDGE CSMA delay)...
     b.clear_out();
     b.app.on_ble_rx_frame(0, &genuine, -45);
-    b.run(2_000);
+    b.run(3_500);
     assert_eq!(
         b.take_tx().len(),
         1,

@@ -2424,6 +2424,48 @@ impl<
         self.install_dm_session_inner(peer_id, session, now_ms, false, false)
     }
 
+    /// Install a verified RFC-0003 §6.4 `open_x25519` post-SOS rescue **initiator** session for
+    /// `victim_open_src_id` and atomically re-anchor that peer's `AuthReplayTable` slot to
+    /// `(msg2_epoch, msg2_seq)`.
+    ///
+    /// Fails closed (`NodeError::InvalidInput`) unless:
+    /// - `session.is_initiator() && session.is_open_rescue_handshake()` (cryptographically
+    ///   derived from `NoiseHandshake::new_open_rescue_initiator` under the `kestrel-v1-sos-h`
+    ///   prologue),
+    /// - `msg2_epoch != 0 && msg2_seq != 0` (authenticated inside the 20-byte immutable header
+    ///   mixed into `try_read_msg2_bound` before AEAD decrypt), and
+    /// - `victim_open_src_id` is NOT a pinned private peer in `keystore`.
+    ///
+    /// Calling `install_dm_session_inner(..., is_open_rescue = false)` replaces any existing
+    /// boot-1 session in place (dropping and zeroizing old keys, clearing `pending`, and purging
+    /// pending reliable DMs), so captured boot-1 `DM_DATA` / `ACK_RECEIPT` frames at
+    /// `epoch_1 > epoch_2` fail AEAD/HMAC under the new session and never pollute the window.
+    /// Replacing the entire `ReplaySlot` clears boot-1 `ble_first_mask`/`ble_first_sec` and marks
+    /// `replay_dirty = true` for persistence.
+    pub fn install_open_rescue_initiator_session_at(
+        &mut self,
+        victim_open_src_id: [u8; 8],
+        session: DmSession,
+        msg2_epoch: u16,
+        msg2_seq: u32,
+        now_ms: u64,
+    ) -> Result<(), NodeError> {
+        if !session.is_initiator()
+            || !session.is_open_rescue_handshake()
+            || msg2_epoch == 0
+            || msg2_seq == 0
+            || self
+                .keystore
+                .get(&victim_open_src_id)
+                .is_some_and(|r| r.pinned)
+        {
+            return Err(NodeError::InvalidInput);
+        }
+        self.install_dm_session_inner(victim_open_src_id, session, now_ms, true, false)?;
+        self.reanchor_open_rescue_replay_slot(victim_open_src_id, msg2_epoch, msg2_seq);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines)]
     fn install_dm_session_inner(
         &mut self,
@@ -3113,6 +3155,61 @@ impl<
         self.security_counters.table_full_drops =
             self.security_counters.table_full_drops.saturating_add(1);
         false
+    }
+
+    /// Replace the entire `ReplaySlot` for `peer_id` with a fresh `ReplayWindow` anchored at
+    /// `(epoch, seq)` and zeroed `ble_first_mask`/`ble_first_sec`, marking `replay_dirty = true`.
+    /// Called strictly from [`Self::install_open_rescue_initiator_session_at`] after verified
+    /// `open_x25519` `Msg2` session replacement.
+    fn reanchor_open_rescue_replay_slot(&mut self, peer_id: [u8; 8], epoch: u16, seq: u32) {
+        self.replay_clock = self.replay_clock.saturating_add(1);
+        let touch = self.replay_clock;
+        let mut w = ReplayWindow::new();
+        if !w.commit(epoch, seq) {
+            return;
+        }
+        let fresh_slot = ReplaySlot {
+            used: true,
+            ble_first_mask: 0,
+            ble_first_sec: 0,
+            peer_id,
+            window: w,
+            last_touch: touch,
+        };
+        for slot in &mut self.replay {
+            if slot.used && slot.peer_id == peer_id {
+                *slot = fresh_slot;
+                self.replay_dirty = true;
+                self.replay_commits_since_save = self.replay_commits_since_save.saturating_add(1);
+                return;
+            }
+        }
+        for slot in &mut self.replay {
+            if !slot.used {
+                *slot = fresh_slot;
+                self.replay_dirty = true;
+                self.replay_commits_since_save = self.replay_commits_since_save.saturating_add(1);
+                return;
+            }
+        }
+        let mut evict_idx: Option<usize> = None;
+        let mut oldest_touch = u32::MAX;
+        for (i, slot) in self.replay.iter().enumerate() {
+            if !self.is_protected_replay_peer(slot.peer_id) && slot.last_touch < oldest_touch {
+                oldest_touch = slot.last_touch;
+                evict_idx = Some(i);
+            }
+        }
+        if let Some(idx) = evict_idx {
+            if let Some(slot) = self.replay.get_mut(idx) {
+                *slot = fresh_slot;
+                self.replay_dirty = true;
+                self.replay_commits_since_save = self.replay_commits_since_save.saturating_add(1);
+                return;
+            }
+        }
+        self.security_counters.table_full_drops =
+            self.security_counters.table_full_drops.saturating_add(1);
     }
 
     fn estimate_airtime_ms(&self, frame_len: usize) -> u32 {
@@ -6062,5 +6159,74 @@ mod tests {
         node.reset_channel_occupancy();
         assert_eq!(node.channel_util_tenths_pct(70_000), 0);
         assert_eq!(node.channel_util_pct(70_000), 0.0);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+    fn pr53_reanchor_open_rescue_replaces_whole_replay_slot_including_ble_first_fields() {
+        use kestrel_core::open::OpenIdentity;
+
+        let rescuer_id = NodeIdentity::from_seeds([0x31; 32], [0x32; 32]).unwrap();
+        let k_rec = OpenIdentity::derive_from_seeds(&[0x33; 32], &[0x34; 32], 0x8000_0042).unwrap();
+        let v_open_id = *k_rec.open_src_id();
+        let inc = [0x11; 8];
+
+        let mut node: KestrelNode<16, 8, 2> = KestrelNode::new(
+            NodeIdentity::from_seeds([0x31; 32], [0x32; 32]).unwrap(),
+            NodeRole::Client,
+            1,
+            1000,
+        )
+        .unwrap();
+        assert!(node.commit_replay(v_open_id, 0xE000, 10));
+        // Dirty Boot #1 `ble_first_mask` and `ble_first_sec` on the existing slot.
+        let slot = node
+            .replay
+            .iter_mut()
+            .find(|s| s.used && s.peer_id == v_open_id)
+            .expect("boot-1 replay slot must exist");
+        slot.ble_first_mask = 0xDEAD_BEEF;
+        slot.ble_first_sec = 42_000;
+
+        // Establish a real open-rescue initiator session and install with lower epoch 0x9000.
+        let mut hi = NoiseHandshake::new_open_rescue_initiator(
+            &rescuer_id,
+            v_open_id,
+            inc,
+            *k_rec.open_pub(),
+            *k_rec.open_x25519(),
+            [0x51; 32],
+        )
+        .unwrap();
+        let mut hr = NoiseHandshake::new_open_rescue_responder(
+            &k_rec,
+            inc,
+            *rescuer_id.node_id(),
+            [0x52; 32],
+        )
+        .unwrap();
+        let imm = [0x22u8; 20];
+        let mut m1 = [0u8; 255];
+        let n1 = hi
+            .write_open_rescue_msg1_bound(&rescuer_id, &imm, &mut m1)
+            .unwrap();
+        let _ = hr.read_open_rescue_msg1_bound(&imm, &m1[..n1]).unwrap();
+        let mut m2 = [0u8; 160];
+        let (n2, _) = hr.write_msg2_bound(&imm, &[], &mut m2).unwrap();
+        let mut pt = [0u8; 64];
+        let (_, sess) = hi.try_read_msg2_bound(&imm, &m2[..n2], &mut pt).unwrap();
+
+        node.install_open_rescue_initiator_session_at(v_open_id, sess, 0x9000, 7, 5_000)
+            .unwrap();
+
+        let replaced = node
+            .replay
+            .iter()
+            .find(|s| s.used && s.peer_id == v_open_id)
+            .expect("re-anchored slot must exist");
+        assert_eq!(replaced.ble_first_mask, 0);
+        assert_eq!(replaced.ble_first_sec, 0);
+        assert_eq!(replaced.window.raw_parts(), (0x9000, 7, 1));
+        assert!(node.replay_needs_persist());
     }
 }

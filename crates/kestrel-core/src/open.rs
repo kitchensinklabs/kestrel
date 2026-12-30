@@ -54,6 +54,22 @@ pub const OPEN_CHALLENGE_ECHO_LEN: usize = 4;
 pub const OPEN_DH_KEY_LEN: usize = 32;
 /// Fixed length of `open_pub` Ed25519 public key (`32 B`).
 pub const OPEN_PUB_LEN: usize = 32;
+
+/// Separate KENC storage key for the pre-minted 12-bit PoW saved recovery key (`K_rec`).
+pub const OPEN_REC_STORAGE_KEY: &str = "open_rec.bin";
+/// Fixed 4-byte magic prefix for `open_rec.bin` (`KOR1`).
+pub const OPEN_REC_MAGIC: [u8; 4] = *b"KOR1";
+/// Storage format version for `open_rec.bin`.
+pub const OPEN_REC_VERSION: u8 = 1;
+/// Fixed encoded byte length of `open_rec.bin`:
+/// `magic(4) || version(1) || flags(1) || rec_ed_seed(32) || rec_x_seed(32) || rec_gen(4)`.
+pub const OPEN_REC_LEN: usize = 74;
+/// Flag bit 0 in `open_rec.bin`: `K_rec` has been aired and must be rotated/re-minted on the
+/// next healthy idle opportunity (`USED_ROTATE_PENDING`).
+pub const OPEN_REC_FLAG_USED_ROTATE_PENDING: u8 = 0x01;
+/// Disjoint high-bit generation space base (`0x8000_0000..=0xFFFF_FFFF`) reserved for recovery /
+/// corrupt-recovery generations, strictly disjoint from normal generations (`0..=0x7FFF_FFFF`).
+pub const OPEN_REC_GEN_BASE: u32 = 0x8000_0000;
 /// Fixed length of trailing Ed25519 signature (`64 B`).
 pub const OPEN_SIG_LEN: usize = 64;
 /// Minimum valid wire length of an `OPEN` frame (`26 + 19 + 32 + 64 = 141 B`).
@@ -526,6 +542,130 @@ pub struct ParsedOpenPreVerify<'a> {
 pub struct VerifiedOpenFrame<'a> {
     /// Verified parsed contents.
     pub parsed: ParsedOpenPreVerify<'a>,
+}
+
+/// Fixed 74-byte KENC record stored in `open_rec.bin` holding a pre-minted 12-bit PoW saved
+/// recovery key (`K_rec`) derived from independent TRNG seeds (unlinkable to `identity.bin`).
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct SavedRecoveryKeyRecord {
+    /// Record flags (`OPEN_REC_FLAG_USED_ROTATE_PENDING`).
+    #[zeroize(skip)]
+    pub flags: u8,
+    /// Independent 32-byte TRNG Ed25519 seed.
+    pub rec_ed_seed: [u8; 32],
+    /// Independent 32-byte TRNG X25519 seed.
+    pub rec_x_seed: [u8; 32],
+    /// Winning minted generation in `OPEN_REC_GEN_BASE..=u32::MAX`.
+    #[zeroize(skip)]
+    pub rec_gen: u32,
+}
+
+impl SavedRecoveryKeyRecord {
+    /// Encode into the fixed 74-byte `KOR1` layout.
+    #[must_use]
+    pub fn encode(&self) -> [u8; OPEN_REC_LEN] {
+        let mut out = [0u8; OPEN_REC_LEN];
+        if let Some(dst) = out.get_mut(0..4) {
+            dst.copy_from_slice(&OPEN_REC_MAGIC);
+        }
+        if let Some(dst) = out.get_mut(4) {
+            *dst = OPEN_REC_VERSION;
+        }
+        if let Some(dst) = out.get_mut(5) {
+            *dst = self.flags & OPEN_REC_FLAG_USED_ROTATE_PENDING;
+        }
+        if let Some(dst) = out.get_mut(6..38) {
+            dst.copy_from_slice(&self.rec_ed_seed);
+        }
+        if let Some(dst) = out.get_mut(38..70) {
+            dst.copy_from_slice(&self.rec_x_seed);
+        }
+        if let Some(dst) = out.get_mut(70..74) {
+            dst.copy_from_slice(&self.rec_gen.to_le_bytes());
+        }
+        out
+    }
+
+    /// Strictly decode, validate (`KOR1`, version 1, reserved flags 0, high-bit `rec_gen`),
+    /// re-derive [`OpenIdentity`], and verify `pow_bits >= OPEN_TEXT_POW_MIN_BITS (12)`.
+    /// Any failure fails closed (temporary seeds are zeroized on drop).
+    pub fn decode_and_verify(raw: &[u8]) -> Result<(Self, OpenIdentity), CryptoError> {
+        if raw.len() != OPEN_REC_LEN {
+            return Err(CryptoError::TruncatedFrame);
+        }
+        if raw.get(0..4) != Some(&OPEN_REC_MAGIC[..])
+            || raw.get(4).copied() != Some(OPEN_REC_VERSION)
+        {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let flags = raw.get(5).copied().unwrap_or(0xFF);
+        if (flags & !OPEN_REC_FLAG_USED_ROTATE_PENDING) != 0 {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let mut rec_ed_seed = [0u8; 32];
+        let mut rec_x_seed = [0u8; 32];
+        let mut gen_bytes = [0u8; 4];
+        if let Some(s) = raw.get(6..38) {
+            rec_ed_seed.copy_from_slice(s);
+        }
+        if let Some(s) = raw.get(38..70) {
+            rec_x_seed.copy_from_slice(s);
+        }
+        if let Some(s) = raw.get(70..74) {
+            gen_bytes.copy_from_slice(s);
+        }
+        let rec_gen = u32::from_le_bytes(gen_bytes);
+        let rec = Self {
+            flags,
+            rec_ed_seed,
+            rec_x_seed,
+            rec_gen,
+        };
+        rec_ed_seed.zeroize();
+        rec_x_seed.zeroize();
+        if (rec.rec_gen & OPEN_REC_GEN_BASE) == 0 {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let id = OpenIdentity::derive_from_seeds(&rec.rec_ed_seed, &rec.rec_x_seed, rec.rec_gen)?;
+        if id.pow_bits() < OPEN_TEXT_POW_MIN_BITS {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        Ok((rec, id))
+    }
+
+    /// Execute up to `max_steps` bounded PoW minting trials from caller-supplied independent TRNG
+    /// seeds and high-bit starting generation (`start_gen | OPEN_REC_GEN_BASE`). Returns
+    /// `Ok(Some(record))` on the first winning generation (`pow_bits >= OPEN_TEXT_POW_MIN_BITS`)
+    /// inside the high-bit generation half (`0x8000_0000..=0xFFFF_FFFF`), or `Ok(None)` if no
+    /// generation in this slice met the floor.
+    pub fn mint_slice_from_seeds(
+        ed_seed: &[u8; 32],
+        x_seed: &[u8; 32],
+        start_gen_low: u32,
+        max_steps: u32,
+    ) -> Result<Option<Self>, CryptoError> {
+        let clamped_steps = max_steps.min(0x0001_0000);
+        // Keep `start_gen..start_gen + clamped_steps` strictly inside `0x8000_0000..=0xFFFF_FFFF`.
+        let start_gen = OPEN_REC_GEN_BASE | (start_gen_low & 0x7FFE_FFFF);
+        let (found, winning_gen) = OpenIdentity::mint_step(
+            ed_seed,
+            x_seed,
+            start_gen,
+            OPEN_TEXT_POW_MIN_BITS,
+            clamped_steps,
+        )?;
+        if let Some(id) = found {
+            if (winning_gen & OPEN_REC_GEN_BASE) != 0 && id.pow_bits() >= OPEN_TEXT_POW_MIN_BITS {
+                return Ok(Some(Self {
+                    flags: 0,
+                    rec_ed_seed: *ed_seed,
+                    rec_x_seed: *x_seed,
+                    rec_gen: winning_gen,
+                }));
+            }
+        }
+        Ok(None)
+    }
 }
 
 fn derive_open_ikm(ed_seed: &[u8; 32], x_seed: &[u8; 32]) -> [u8; 32] {
