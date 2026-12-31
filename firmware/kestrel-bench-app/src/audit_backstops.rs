@@ -9591,11 +9591,77 @@ fn p0_1_bench_app_nrf_mpsl_persist_retry_durability_pending_clean_fault_and_reve
         );
     }
 
+    #[inline(never)]
+    fn sub_e_saved_fault_revert_cancel_reboot_honest_notice() {
+        // Exact @duet / @claude-kestrel probe: saved -> MPSL flush fault -> revert -> cancel -> reboot.
+        let f = MpslSimState::new();
+        let sh = Rc::new(Sh::default());
+        sh.now.set(1_000);
+        let mut app = boot_app_on_mpsl(f.clone(), sh.clone(), 0x61);
+        f.borrow_mut().enable_mpsl();
+
+        // 1. Healthy activation saved and flushed cleanly to physical flash.
+        assert!(app.arm_sos_countdown(false, 2_000));
+        sh.now.set(13_000);
+        app.poll();
+        assert!(app.open_sos.is_distress_active());
+        assert!(!app.open_sos.is_ephemeral_sos());
+        assert!(app.open_sos.has_active_on_disk());
+        f.borrow_mut().simulate_flush_clean();
+
+        // 2. Late MPSL flush fault -> poll() reverts active SOS to ephemeral while keeping ACTIVE_ON_DISK.
+        f.borrow_mut().simulate_flush_fault();
+        sh.now.set(14_000);
+        app.poll();
+        assert!(app.open_sos.is_distress_active());
+        assert!(app.open_sos.is_ephemeral_sos());
+        assert!(app.open_sos.has_active_on_disk());
+        assert_eq!(headline_str(&app), "SOS LIVE (UNSAVED)");
+
+        // 3. User cancels while flash is Faulted -> cancel runs in RAM + schedules RF CANCEL, AND
+        //    honestly warns the user that cancel was NOT saved and may resume on restart!
+        sh.out.borrow_mut().clear();
+        sh.now.set(15_000);
+        assert!(app.cancel_sos_incident(15_000));
+        assert!(!app.open_sos.is_distress_active());
+        assert!(app.open_sos.has_pending_cancel());
+        assert!(
+            app.open_sos.has_active_on_disk(),
+            "cancel on faulted flash must retain has_active_on_disk() == true"
+        );
+        assert_eq!(headline_str(&app), "CANCEL NOT SAVED");
+        assert_eq!(
+            last_msg_str(&app),
+            "CANCEL NOT SAVED: may resume on restart"
+        );
+        assert!(sh.out.borrow().contains("sos_cancel_not_saved"));
+        assert!(sh
+            .out
+            .borrow()
+            .contains("[KESTREL OPEN] sos_incident_cancelled persisted=false"));
+
+        // 4. Rebooting from physical flash resumes the older saved active record — matching the
+        //    honest warning shown at cancel time rather than silently surprising the user.
+        let f_reboot = MpslSimState::new();
+        f_reboot
+            .borrow_mut()
+            .physical
+            .copy_from_slice(&f.borrow().physical);
+        let sh2 = Rc::new(Sh::default());
+        sh2.now.set(1_000);
+        let app2 = boot_app_on_mpsl(f_reboot, sh2, 0x62);
+        assert!(
+            app2.open_sos.is_distress_active(),
+            "rebooting from physical flash after faulted cancel resumes the older saved SOS"
+        );
+    }
+
     sub_a_pending_then_clean_and_reboot_physical();
     sub_b_pending_then_flush_fault_stays_unsaved();
     sub_c_late_flush_fault_reverts_active_sos_to_ephemeral(false);
     sub_c_late_flush_fault_reverts_active_sos_to_ephemeral(true);
     sub_d_cancel_while_awaiting_flush_clears_physical_flash_au01();
+    sub_e_saved_fault_revert_cancel_reboot_honest_notice();
 }
 
 /// `SA-R02` (`A4 = QS`) pure unit truth table: own-DISTRESS QS predicate, supersede matrix,
@@ -10271,4 +10337,274 @@ fn sa_r02_own_distress_qs_long_busy_wait_non_starvation_and_supersede() {
     sub_b_non_starvation_of_trailing_frames_behind_held_sos();
     sub_c_supersede_own_distress_never_bystanders();
     sub_d_cancel_purge_while_held_and_duty_cap_unchanged();
+}
+
+/// Honest cancel state (`CANCEL NOT SAVED: may resume on restart`) across clean cancel, transient
+/// write failure, `commit_dual_slot()` failure, pure RAM-only ephemeral cancel (no false alarm),
+/// companion `sos_cancel` reply, plus PR #57 review note 1 (`SOS_INTERR_KEY` non-QS tag).
+#[test]
+fn honest_cancel_state_bench_app_and_sos_interr_key_tag() {
+    use kestrel_node::open_sos::OPEN_SOS_STORAGE_KEY;
+
+    #[derive(Clone)]
+    struct CancelCtrl {
+        fail_open_sos_write: Rc<Cell<bool>>,
+        fail_commit: Rc<Cell<bool>>,
+    }
+    impl CancelCtrl {
+        fn new() -> Self {
+            Self {
+                fail_open_sos_write: Rc::new(Cell::new(false)),
+                fail_commit: Rc::new(Cell::new(false)),
+            }
+        }
+    }
+    struct CancelSt {
+        map: Rc<RefCell<HashMap<String, Vec<u8>>>>,
+        ctrl: CancelCtrl,
+    }
+    impl SecureStorage for CancelSt {
+        fn read(&self, key: &str, out: &mut [u8]) -> Result<usize, StorageError> {
+            let m = self.map.borrow();
+            let v = m.get(key).ok_or(StorageError::NotFound)?;
+            out[..v.len()].copy_from_slice(v);
+            Ok(v.len())
+        }
+        fn write(&mut self, key: &str, value: &[u8]) -> Result<(), StorageError> {
+            if key == OPEN_SOS_STORAGE_KEY && self.ctrl.fail_open_sos_write.get() {
+                return Err(StorageError::Io);
+            }
+            self.map
+                .borrow_mut()
+                .insert(key.to_string(), value.to_vec());
+            Ok(())
+        }
+    }
+    impl PersistentStorage for CancelSt {
+        fn is_persistent(&self) -> bool {
+            true
+        }
+        fn generation(&self) -> u64 {
+            0
+        }
+        fn factory_reset(&mut self) -> Result<(), StorageError> {
+            self.map.borrow_mut().clear();
+            Ok(())
+        }
+        fn factory_reset_flush_state(&self) -> storage::WipeFlushState {
+            storage::WipeFlushState::Complete
+        }
+        fn commit_dual_slot(&mut self) -> Result<(), StorageError> {
+            if self.ctrl.fail_commit.get() {
+                return Err(StorageError::Io);
+            }
+            Ok(())
+        }
+    }
+
+    type CancelBenchApp = BenchApp<Bus, Con, Rng, Clk, Led, NoopDisplay, CancelSt>;
+
+    #[inline(never)]
+    fn make_app(seed: u8, cad: bool) -> (Rc<Sh>, CancelCtrl, CancelBenchApp) {
+        let sh = Rc::new(Sh::default());
+        sh.now.set(1_000);
+        let ctrl = CancelCtrl::new();
+        let map = Rc::new(RefCell::new(HashMap::new()));
+        map.borrow_mut()
+            .insert("region.bin".to_string(), std::vec![1u8]);
+        let hw = Sx126xHardwareConfig {
+            cad_before_tx: cad,
+            ..Sx126xHardwareConfig::default()
+        };
+        let app = BenchApp::init_persistent(
+            "T-DECK",
+            NodeRole::Client,
+            Bus(sh.clone()),
+            hw,
+            Con(sh.clone()),
+            Rng([seed; 32], 0),
+            Clk(sh.clone()),
+            Led,
+            NoopDisplay,
+            CancelSt {
+                map,
+                ctrl: ctrl.clone(),
+            },
+        );
+        (sh, ctrl, app)
+    }
+
+    fn headline_of(app: &CancelBenchApp) -> &str {
+        core::str::from_utf8(&app.headline[..app.headline_len]).unwrap_or("")
+    }
+    fn last_msg_of(app: &CancelBenchApp) -> &str {
+        core::str::from_utf8(&app.last_msg[..app.last_msg_len]).unwrap_or("")
+    }
+
+    // 1. Clean cancel on healthy storage -> "SOS CANCELLED", !has_active_on_disk(), no warning.
+    #[inline(never)]
+    fn sub_1_clean_cancel() {
+        let (sh, _ctrl, mut app) = make_app(0x11, false);
+        assert!(app.arm_sos_countdown(false, 2_000));
+        sh.now.set(13_000);
+        app.poll();
+        assert!(app.open_sos.is_distress_active());
+        sh.out.borrow_mut().clear();
+        assert!(app.cancel_sos_incident(14_000));
+        assert!(!app.open_sos.has_active_on_disk());
+        assert_eq!(headline_of(&app), "SOS CANCELLED");
+        assert_eq!(last_msg_of(&app), "SOS CANCELLED");
+        assert!(!sh.out.borrow().contains("sos_cancel_not_saved"));
+        assert!(sh
+            .out
+            .borrow()
+            .contains("[KESTREL OPEN] sos_incident_cancelled"));
+    }
+
+    // 2. Transient open_sos.bin write error at cancel time -> honest "CANCEL NOT SAVED" notice.
+    #[inline(never)]
+    fn sub_2_write_error_at_cancel() {
+        let (sh, ctrl, mut app) = make_app(0x22, false);
+        assert!(app.arm_sos_countdown(false, 2_000));
+        sh.now.set(13_000);
+        app.poll();
+        assert!(app.open_sos.is_distress_active());
+        ctrl.fail_open_sos_write.set(true);
+        sh.out.borrow_mut().clear();
+        assert!(app.cancel_sos_incident(14_000));
+        assert!(!app.open_sos.is_distress_active());
+        assert!(app.open_sos.has_active_on_disk());
+        assert_eq!(headline_of(&app), "CANCEL NOT SAVED");
+        assert_eq!(last_msg_of(&app), "CANCEL NOT SAVED: may resume on restart");
+        assert!(sh.out.borrow().contains("sos_cancel_not_saved"));
+    }
+
+    // 3. Clear-write succeeds but commit_dual_slot() fails -> honest "CANCEL NOT SAVED" notice.
+    #[inline(never)]
+    fn sub_3_commit_dual_slot_error_at_cancel() {
+        let (sh, ctrl, mut app) = make_app(0x33, false);
+        assert!(app.arm_sos_countdown(false, 2_000));
+        sh.now.set(13_000);
+        app.poll();
+        assert!(app.open_sos.is_distress_active());
+        ctrl.fail_commit.set(true);
+        sh.out.borrow_mut().clear();
+        assert!(app.cancel_sos_incident(14_000));
+        assert!(!app.open_sos.is_distress_active());
+        assert!(
+            app.open_sos.has_active_on_disk(),
+            "failed commit_dual_slot at cancel must re-mark has_active_on_disk"
+        );
+        assert_eq!(headline_of(&app), "CANCEL NOT SAVED");
+        assert_eq!(last_msg_of(&app), "CANCEL NOT SAVED: may resume on restart");
+        assert!(sh.out.borrow().contains("sos_cancel_not_saved"));
+    }
+
+    // 4. Pure RAM-only ephemeral SOS (activation never wrote to flash) -> cancel on failing flash
+    //    (both write and commit failing) MUST NOT cry wolf ("SOS CANCELLED", !has_active_on_disk()).
+    #[inline(never)]
+    fn sub_4_pure_ram_ephemeral_no_false_alarm() {
+        let (sh, ctrl, mut app) = make_app(0x44, false);
+        ctrl.fail_open_sos_write.set(true);
+        ctrl.fail_commit.set(true);
+        assert!(app.arm_sos_countdown(false, 2_000));
+        sh.now.set(13_000);
+        app.poll();
+        assert!(app.open_sos.is_distress_active());
+        assert!(app.open_sos.is_ephemeral_sos());
+        assert!(!app.open_sos.has_active_on_disk());
+        sh.out.borrow_mut().clear();
+        assert!(app.cancel_sos_incident(14_000));
+        assert!(!app.open_sos.has_active_on_disk());
+        assert_eq!(headline_of(&app), "SOS CANCELLED");
+        assert_eq!(last_msg_of(&app), "SOS CANCELLED");
+        assert!(!sh.out.borrow().contains("sos_cancel_not_saved"));
+    }
+
+    // 5. PR #57 review note 1: `SOS_INTERR_KEY` is non-QS (drops at 5th busy, never supersedes or
+    //    gets superseded by `SOS_TX`/`SOS_KEY`, and purges immediately on `cancel_sos_incident`).
+    #[inline(never)]
+    fn sub_5_sos_interr_key_non_qs_and_purged_on_cancel() {
+        assert!(!is_own_distress_qs_slot(
+            TxClass::SosEmergency,
+            "SOS_INTERR_KEY"
+        ));
+        assert!(!qs_supersedes_slot(
+            TxClass::SosEmergency,
+            "SOS_TX",
+            TxClass::SosEmergency,
+            "SOS_INTERR_KEY"
+        ));
+        assert!(!qs_supersedes_slot(
+            TxClass::SosEmergency,
+            "SOS_KEY",
+            TxClass::SosEmergency,
+            "SOS_INTERR_KEY"
+        ));
+        assert!(!qs_supersedes_slot(
+            TxClass::SosEmergency,
+            "SOS_INTERR_KEY",
+            TxClass::SosEmergency,
+            "SOS_KEY"
+        ));
+
+        let (sh, _ctrl, mut app) = make_app(0x55, true);
+        sh.now.set(25_000);
+        for _ in 0..8 {
+            app.poll();
+            sh.now.set(sh.now.get() + 500);
+        }
+        let _ = take_tx(&sh);
+
+        // 5a: SOS_INTERR_KEY drops on 5th busy CAD check (same non-QS rule as SOS_INTERR).
+        sh.cad_busy.set(true);
+        let t0 = sh.now.get();
+        let res = app.current_distress_rf_resolution(t0);
+        let ik = [0x4B, 0x53, 0xD2, 0x01, 0x55, 0x66];
+        assert!(app.enqueue_open_distress_frame(&ik, res, t0, "SOS_INTERR_KEY"));
+        sh.out.borrow_mut().clear();
+        for _ in 0..6 {
+            app.drain_tx_queue(sh.now.get());
+            sh.now.set(sh.now.get() + 500);
+        }
+        assert!(
+            !app.tx_queue
+                .iter()
+                .any(|s| s.used && s.tag == "SOS_INTERR_KEY"),
+            "SOS_INTERR_KEY must drop at 5th busy CAD check"
+        );
+        assert!(sh
+            .out
+            .borrow()
+            .contains("[KESTREL TX_ERR] tag=SOS_INTERR_KEY err=ChannelBusy"));
+
+        // 5b: SOS_INTERR_KEY is never superseded by SOS_TX, and IS purged by cancel_sos_incident.
+        let arm_t = sh.now.get();
+        assert!(app.arm_sos_countdown(false, arm_t));
+        sh.now.set(arm_t + 10_500);
+        app.poll();
+        let t1 = sh.now.get();
+        assert!(app.enqueue_open_distress_frame(&ik, res, t1, "SOS_INTERR_KEY"));
+        let new_sos = [0x4B, 0x53, 0xA1, 0x99, 0x88, 0x77];
+        assert!(app.enqueue_open_distress_frame(&new_sos, res, t1, "SOS_TX"));
+        assert!(
+            app.tx_queue
+                .iter()
+                .any(|s| s.used && s.tag == "SOS_INTERR_KEY"),
+            "SOS_TX must NOT supersede SOS_INTERR_KEY"
+        );
+        assert!(app.cancel_sos_incident(t1 + 100));
+        assert!(
+            !app.tx_queue
+                .iter()
+                .any(|s| s.used && s.tag == "SOS_INTERR_KEY"),
+            "cancel_sos_incident must purge queued SOS_INTERR_KEY"
+        );
+    }
+
+    sub_1_clean_cancel();
+    sub_2_write_error_at_cancel();
+    sub_3_commit_dual_slot_error_at_cancel();
+    sub_4_pure_ram_ephemeral_no_false_alarm();
+    sub_5_sos_interr_key_non_qs_and_purged_on_cancel();
 }

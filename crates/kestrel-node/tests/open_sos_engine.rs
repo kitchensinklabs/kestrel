@@ -6210,3 +6210,105 @@ fn p0_1_persist_retry_async_durability_pending_clean_fault_timeout_and_revert() 
         "AU-01: cancel during AwaitingFlush must clear incident_active"
     );
 }
+
+/// Honest cancel state (follow-on to PR #55): `OpenSosEngine::cancel_incident` keeps
+/// `has_active_on_disk() == true` whenever the clear-write fails OR `write_durability_state()` is
+/// `Faulted`, clears it on clean/pending write success, and leaves pure RAM-only ephemeral cancels
+/// untouched (`has_active_on_disk() == false`).
+#[test]
+fn honest_cancel_state_keeps_active_on_disk_on_write_error_or_faulted_durability() {
+    use kestrel_hal::WriteDurabilityState;
+    use std::collections::HashMap;
+
+    struct CancelTestStore {
+        map: HashMap<String, Vec<u8>>,
+        fail_write: bool,
+        durability: WriteDurabilityState,
+        writes: u32,
+    }
+    impl CancelTestStore {
+        fn new() -> Self {
+            Self {
+                map: HashMap::new(),
+                fail_write: false,
+                durability: WriteDurabilityState::Clean,
+                writes: 0,
+            }
+        }
+    }
+    impl SecureStorage for CancelTestStore {
+        fn read(&self, key: &str, out: &mut [u8]) -> Result<usize, StorageError> {
+            let v = self.map.get(key).ok_or(StorageError::NotFound)?;
+            if out.len() < v.len() {
+                return Err(StorageError::Io);
+            }
+            out[..v.len()].copy_from_slice(v);
+            Ok(v.len())
+        }
+        fn write(&mut self, key: &str, value: &[u8]) -> Result<(), StorageError> {
+            self.writes += 1;
+            if self.fail_write {
+                return Err(StorageError::Io);
+            }
+            self.map.insert(key.to_string(), value.to_vec());
+            Ok(())
+        }
+        fn write_durability_state(&self) -> WriteDurabilityState {
+            self.durability
+        }
+    }
+
+    let mut rng = StubRng::new(0x71);
+
+    // 1. Healthy SOS -> write error at cancel time -> local cancel succeeds, has_active_on_disk stays true.
+    let mut st1 = CancelTestStore::new();
+    let mut eng1 = OpenSosEngine::new();
+    eng1.activate_incident([0x11; 8], false, 1_000, &mut st1)
+        .expect("activate 1");
+    assert!(eng1.has_active_on_disk());
+    st1.fail_write = true;
+    assert_eq!(eng1.cancel_incident(2_000, &mut st1), Ok(true));
+    assert!(!eng1.is_distress_active());
+    assert!(eng1.has_pending_cancel());
+    assert!(
+        eng1.has_active_on_disk(),
+        "failed cancel clear-write must keep has_active_on_disk() == true"
+    );
+
+    // 2. Healthy SOS -> write returns Ok into mirror, but durability is Faulted -> has_active_on_disk stays true.
+    let mut st2 = CancelTestStore::new();
+    let mut eng2 = OpenSosEngine::new();
+    eng2.activate_incident([0x22; 8], false, 1_000, &mut st2)
+        .expect("activate 2");
+    st2.durability = WriteDurabilityState::Faulted;
+    assert_eq!(eng2.cancel_incident(2_000, &mut st2), Ok(true));
+    assert!(
+        eng2.has_active_on_disk(),
+        "Faulted durability at cancel time must keep has_active_on_disk() == true even if mirror write returned Ok"
+    );
+
+    // 3. Healthy SOS -> write Ok and Clean/Pending -> has_active_on_disk cleared; mark_active_on_disk restores it.
+    let mut st3 = CancelTestStore::new();
+    let mut eng3 = OpenSosEngine::new();
+    eng3.activate_incident([0x33; 8], false, 1_000, &mut st3)
+        .expect("activate 3");
+    st3.durability = WriteDurabilityState::Pending;
+    assert_eq!(eng3.cancel_incident(2_000, &mut st3), Ok(true));
+    assert!(!eng3.has_active_on_disk());
+    eng3.mark_active_on_disk();
+    assert!(eng3.has_active_on_disk());
+
+    // 4. Pure RAM-only ephemeral SOS (never wrote active to flash) -> cancel on Faulted store leaves
+    //    has_active_on_disk() == false and performs zero flash writes.
+    let mut st4 = CancelTestStore::new();
+    st4.fail_write = true;
+    st4.durability = WriteDurabilityState::Faulted;
+    let mut eng4 = OpenSosEngine::new();
+    eng4.activate_incident_ephemeral([0x44; 8], false, 1_000, &mut rng)
+        .expect("ephemeral activate 4");
+    assert!(!eng4.has_active_on_disk());
+    let writes_before = st4.writes;
+    assert_eq!(eng4.cancel_incident(2_000, &mut st4), Ok(true));
+    assert!(!eng4.has_active_on_disk());
+    assert_eq!(st4.writes, writes_before);
+}
