@@ -5545,6 +5545,7 @@ fn pr3_open_sos_widened_4_0a_and_r01_open_x25519_backstops() {
         t_prio,
         "SOS_DM_DATA",
         TxClass::SosRescueDm,
+        [0u8; 8],
     ));
     assert!(victim.enqueue_open_distress_frame(b"DISTRESS-HIGHER-PRIO", eu_res, t_prio, "SOS_TX",));
     victim.drain_tx_queue(t_prio);
@@ -5567,6 +5568,7 @@ fn pr3_open_sos_widened_4_0a_and_r01_open_x25519_backstops() {
             t_prio + 50 + i,
             "SOS_DM_DATA",
             TxClass::SosRescueDm,
+            [0u8; 8],
         ));
     }
     assert!(
@@ -5599,6 +5601,7 @@ fn pr3_open_sos_widened_4_0a_and_r01_open_x25519_backstops() {
         t_ledger + 20,
         "SOS_DM_DATA",
         TxClass::SosRescueDm,
+        [0u8; 8],
     ));
     sh.now.set(t_ledger + 50);
     victim.drain_tx_queue(t_ledger + 50);
@@ -5923,7 +5926,8 @@ fn pr3_open_sos_widened_4_0a_and_r01_open_x25519_backstops() {
         eu_res,
         96_000,
         "SOS_DM_DATA",
-        TxClass::SosRescueDm
+        TxClass::SosRescueDm,
+        [0u8; 8],
     ));
     // Catch 4: Coexisting private session with `dual_id` MUST survive rescue exhaustion & cancel!
     assert!(
@@ -9164,7 +9168,11 @@ fn pr53_bench_app_two_fault_boot_rescuer_msg2_handler_end_to_end() {
             rescuer.pending_hs.is_none(),
             "rescuer must consume pending_hs on verified open-rescue Msg2"
         );
-        assert!(rescuer.node.has_dm_session(&v_open_id));
+        assert!(rescuer.node.has_open_rescue_initiator_session(&v_open_id));
+        assert!(
+            !rescuer.node.has_dm_session(&v_open_id),
+            "open-rescue initiator session MUST NOT install as a private DM session"
+        );
 
         // Victim sends rescue DM_DATA -> rescuer decrypts & delivers!
         let mut v_dm = [0u8; LORA_MAX_FRAME_LEN];
@@ -10286,7 +10294,8 @@ fn sa_r02_own_distress_qs_long_busy_wait_non_starvation_and_supersede() {
             res,
             t,
             "SOS_DM_DATA",
-            TxClass::SosRescueDm
+            TxClass::SosRescueDm,
+            [0u8; 8],
         ));
         assert!(app.enqueue_open_distress_frame(&interr, res, t, "SOS_INTERR"));
         assert!(app.enqueue_open_distress_frame(&cancel, res, t, "SOS_CANCEL"));
@@ -10784,4 +10793,610 @@ fn honest_cancel_state_bench_app_and_sos_interr_key_tag() {
     sub_3_commit_dual_slot_error_at_cancel();
     sub_4_pure_ram_ephemeral_no_false_alarm();
     sub_5_sos_interr_key_non_qs_and_purged_on_cancel();
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn de01_pra_bench_msg2_isolation_no_skd_no_keystore_table_full_and_admin_gateway_drops() {
+    use kestrel_core::group::{GroupChannel, GroupMode};
+    use kestrel_core::noise::NoiseHandshake;
+    use kestrel_core::open::OpenIdentity;
+    use kestrel_core::wire::{FrameHeader, FrameType, HEADER_LEN};
+    use kestrel_node::DmSessionKind;
+
+    // Set up rescuer BenchApp with an active Mode A group to prove Msg2 SKD skip (`!is_open_rescue_hs`).
+    let (mut rescuer, r_sh) = boot_with_seed(Some(1), [0x71; 32]);
+    let r_nid = *rescuer.node.identity().node_id();
+    let (mut victim, v_sh) = boot_with_seed(Some(1), [0x73; 32]);
+
+    // Activate SOS on victim so it emits genuine open-rescue Msg2 over LoRa.
+    v_sh.now.set(10_000);
+    assert!(victim.arm_sos_countdown(false, 10_000));
+    v_sh.now.set(20_500);
+    victim.poll();
+    let _ = take_tx(&v_sh);
+
+    let v_open_id = *victim.open_identity.as_ref().unwrap().open_src_id();
+    let v_open_pub = *victim.open_identity.as_ref().unwrap().open_pub();
+    let v_open_x25519 = *victim.open_identity.as_ref().unwrap().open_x25519();
+    let inc_id = victim.open_sos.persisted_state().incident_id;
+
+    // Install a Mode A group on rescuer and even allow-list `v_open_id` + install a synthetic
+    // coexisting private session for `v_open_id` to prove defense-in-depth: EVEN IF a private
+    // session and group allowlist entry existed under the same ID, the explicit `!is_open_rescue_hs`
+    // skip in `handle_dm_handshake` MUST NOT fire `distribute_shared_group_keys` (kills M2 mutant)!
+    let mut grp: GroupChannel<16> =
+        GroupChannel::new([0x74; 32], GroupMode::SignedSenderKeys, None).unwrap();
+    grp.allow_member(r_nid).unwrap();
+    grp.set_sender_chain(r_nid, [0x75; 32]).unwrap();
+    grp.allow_member(v_open_id).unwrap();
+    let _ = rescuer.node.install_group(grp).unwrap();
+    {
+        // Build a synthetic private session tagged under `v_open_id` (not pinned) so `has_dm_session`
+        // is true while `OpenRescueInitiator` is still strictly isolated on rescue Msg2.
+        let dummy_peer = NodeIdentity::from_seeds([0x79; 32], [0x7A; 32]).unwrap();
+        let mut dhi = NoiseHandshake::new(
+            rescuer.node.identity(),
+            *dummy_peer.node_id(),
+            *dummy_peer.ed_pub(),
+            *dummy_peer.x_pub(),
+            true,
+            [0x7B; 32],
+            None,
+        )
+        .unwrap();
+        let mut dhr = NoiseHandshake::new(
+            &dummy_peer,
+            r_nid,
+            *rescuer.node.identity().ed_pub(),
+            *rescuer.node.identity().x_pub(),
+            false,
+            [0x7C; 32],
+            None,
+        )
+        .unwrap();
+        let mut dm1 = [0u8; 255];
+        let dm1_l = dhi.write_msg1(&[], &mut dm1).unwrap();
+        let mut dpt = [0u8; 64];
+        let _ = dhr.read_msg1(&dm1[..dm1_l], &mut dpt).unwrap();
+        let mut dm2 = [0u8; 255];
+        let (dm2_l, _) = dhr.write_msg2(&[], &mut dm2).unwrap();
+        let (_, d_sess) = dhi.read_msg2(&dm2[..dm2_l], &mut dpt).unwrap();
+        rescuer
+            .node
+            .install_dm_session_at(v_open_id, d_sess, 20_000)
+            .unwrap();
+    }
+
+    // Build genuine open-rescue Msg1 and feed to victim -> capture Msg2.
+    let mut m1_frame = [0u8; LORA_MAX_FRAME_LEN];
+    FrameHeader {
+        hop_limit: 3,
+        transit_flags: 0,
+        next_hop: 0,
+        relay_id: 0,
+        frame_type: FrameType::DmHandshake,
+        hop_start: 3,
+        want_ack: false,
+        ok_to_bridge: false,
+        is_broadcast: false,
+        qos_class: 0,
+        src_id: r_nid,
+        dst_tag: [v_open_id[0], v_open_id[1], v_open_id[2], v_open_id[3]],
+        epoch: rescuer.node.epoch(),
+        seq: rescuer.node.alloc_wire_seq().unwrap(),
+    }
+    .encode(&mut m1_frame[..HEADER_LEN])
+    .unwrap();
+    let mut hs_r = NoiseHandshake::new_open_rescue_initiator(
+        rescuer.node.identity(),
+        v_open_id,
+        inc_id,
+        v_open_pub,
+        v_open_x25519,
+        [0x77; 32],
+    )
+    .unwrap();
+    let mut m1_payload = [0u8; 255];
+    let m1_plen = hs_r
+        .write_open_rescue_msg1_bound(
+            rescuer.node.identity(),
+            &m1_frame[6..HEADER_LEN],
+            &mut m1_payload,
+        )
+        .unwrap();
+    m1_frame[HEADER_LEN] = HS_STAGE_MSG1;
+    m1_frame[HEADER_LEN + 1..HEADER_LEN + 1 + m1_plen].copy_from_slice(&m1_payload[..m1_plen]);
+    let m1_len = HEADER_LEN + 1 + m1_plen;
+
+    rescuer.pending_hs = Some(PendingHandshake {
+        peer_id: v_open_id,
+        hs: hs_r,
+        initiated_ms: 21_000,
+    });
+
+    *v_sh.rx.borrow_mut() = m1_frame[..m1_len].to_vec();
+    v_sh.irq.set(0x0002);
+    v_sh.dio1.set(true);
+    v_sh.now.set(21_200);
+    victim.poll();
+    v_sh.now.set(22_500);
+    victim.poll();
+    let m2_frame = take_tx(&v_sh)
+        .into_iter()
+        .find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::DmHandshake && h.src_id == v_open_id)
+        })
+        .unwrap_or_default();
+    assert!(!m2_frame.is_empty(), "victim must emit rescue Msg2");
+
+    // Warm up rescuer once so its initial boot beacon has already been emitted and won't
+    // consume a wire sequence number during the Msg2 poll below.
+    r_sh.now.set(22_000);
+    rescuer.poll();
+    let _ = take_tx(&r_sh);
+    for slot in &mut rescuer.tx_queue {
+        *slot = PendingTx::empty();
+    }
+    // Feed direct Msg2 (`hop_limit == hop_start`, so `hops_taken == 0`) to rescuer.
+    r_sh.now.set(22_800);
+    let seq_before_msg2 = rescuer.node.alloc_wire_seq().unwrap();
+    *r_sh.rx.borrow_mut() = m2_frame;
+    r_sh.irq.set(0x0002);
+    r_sh.dio1.set(true);
+    rescuer.poll();
+
+    // Verify isolation invariants after Msg2:
+    // 1. Installed strictly as `OpenRescueInitiator` alongside (not overwriting) the synthetic
+    //    coexisting private slot; removing the private slot leaves `OpenRescueInitiator` intact.
+    assert!(rescuer.node.has_open_rescue_initiator_session(&v_open_id));
+    assert!(rescuer.node.has_dm_session(&v_open_id));
+    // 2. ZERO KeyStore insert on rescuer Msg2 path (DE-01 v1.5 §5 & §6 #5).
+    assert!(
+        rescuer.node.keystore().get(&v_open_id).is_none(),
+        "DE-01 §2.5: rescuer Msg2 path MUST NOT insert victim open_src_id into KeyStore"
+    );
+    // 3. ZERO `distribute_shared_group_keys` SKD frames queued, tracked, or even attempted
+    //    (proving `!is_open_rescue_hs` skipped it even with a coexisting allow-listed private slot!).
+    assert!(
+        !rescuer.tx_queue.iter().any(|s| s.used),
+        "DE-01 §2.5: rescue Msg2 MUST NOT queue SKD frames via distribute_shared_group_keys"
+    );
+    assert_eq!(
+        rescuer.node.pending_reliable_dm_count(),
+        0,
+        "DE-01 §2.5: rescue Msg2 MUST NOT track any reliable SKD DM"
+    );
+    assert_eq!(
+        rescuer.node.alloc_wire_seq().unwrap(),
+        seq_before_msg2 + 1,
+        "DE-01 §2.5: rescue Msg2 MUST skip distribute_shared_group_keys without burning a private seq"
+    );
+    // Clear the synthetic coexisting private slot and confirm `OpenRescueInitiator` remains live!
+    assert!(rescuer.node.remove_dm_session(&v_open_id));
+    assert!(!rescuer.node.has_dm_session(&v_open_id));
+    assert!(rescuer.node.has_open_rescue_initiator_session(&v_open_id));
+    // 4. `last_rx_hops` was seeded to `0` from direct Msg2 -> first rescue DM schedules direct ~3 s retry!
+    let mut r_dm = [0u8; LORA_MAX_FRAME_LEN];
+    let _ = rescuer
+        .node
+        .send_open_rescue_initiator_dm(v_open_id, b"coming", 3, true, None, 23_000, &mut r_dm)
+        .unwrap();
+    let mut rbuf = [0u8; LORA_MAX_FRAME_LEN];
+    let Some(retry) = rescuer
+        .node
+        .poll_reliable_dm_retry(23_000 + 4_500, &mut rbuf)
+    else {
+        panic!("DE-01 v1.6 Test 3: BenchApp Msg2 must seed last_rx_hops=0 for direct retry timing");
+    };
+    assert_eq!(retry.session_kind, DmSessionKind::OpenRescueInitiator);
+
+    // 5. Inbound AdminCommand AND GatewayEnvelope from victim over `OpenRescueInitiator` MUST be
+    //    dropped and counted (`unauthorized_members`), never executing or delivering as text!
+    let unauth_before = rescuer.node.security_counters().unauthorized_members;
+    let mut adm_cbor = [0u8; 128];
+    let adm_len = encode_admin_command(AdminCommand::GetStatus, &mut adm_cbor).unwrap();
+    let mut adm_frame = [0u8; LORA_MAX_FRAME_LEN];
+    let Ok(adm_n) = victim.node.send_sos_rescue_dm(
+        r_nid,
+        &adm_cbor[..adm_len],
+        3,
+        false,
+        None,
+        24_000,
+        &mut adm_frame,
+    ) else {
+        panic!("victim send Admin CBOR over rescue DM");
+    };
+    r_sh.out.borrow_mut().clear();
+    *r_sh.rx.borrow_mut() = adm_frame[..adm_n].to_vec();
+    r_sh.irq.set(0x0002);
+    r_sh.dio1.set(true);
+    r_sh.now.set(24_100);
+    rescuer.poll();
+    let out_adm = r_sh.out.borrow().clone();
+    assert!(
+        out_adm.contains("[KESTREL SEC] rescue_isolation_drop")
+            && !out_adm.contains("[KESTREL ADMIN_EXEC]")
+            && !out_adm.contains("[KESTREL DM_RX]"),
+        "DE-01 §2.5: Admin CBOR on OpenRescueInitiator MUST be dropped, not executed or displayed (out={out_adm})"
+    );
+    assert_eq!(
+        rescuer.node.security_counters().unauthorized_members,
+        unauth_before + 1
+    );
+
+    let gw_env = make_gw_env(TrustTier::ExternalStrongSigned, "EXT", "spoof");
+    let mut gw_cbor = [0u8; 192];
+    let gw_len = gw_env.encode_cbor(&mut gw_cbor).unwrap();
+    let mut gw_frame = [0u8; LORA_MAX_FRAME_LEN];
+    let Ok(gw_n) = victim.node.send_sos_rescue_dm(
+        r_nid,
+        &gw_cbor[..gw_len],
+        3,
+        false,
+        None,
+        24_200,
+        &mut gw_frame,
+    ) else {
+        panic!("victim send GatewayEnvelope over rescue DM");
+    };
+    r_sh.out.borrow_mut().clear();
+    *r_sh.rx.borrow_mut() = gw_frame[..gw_n].to_vec();
+    r_sh.irq.set(0x0002);
+    r_sh.dio1.set(true);
+    r_sh.now.set(24_300);
+    rescuer.poll();
+    let out_gw = r_sh.out.borrow().clone();
+    assert!(
+        out_gw.contains("[KESTREL SEC] rescue_isolation_drop")
+            && !out_gw.contains("GW RX")
+            && !out_gw.contains("[KESTREL DM_RX]"),
+        "DE-01 §2.5: GatewayEnvelope on OpenRescueInitiator MUST be dropped (out={out_gw})"
+    );
+    assert_eq!(
+        rescuer.node.security_counters().unauthorized_members,
+        unauth_before + 2
+    );
+
+    // Normal text DM from victim delivers with amber unverified SOS? marker!
+    let mut txt_frame = [0u8; LORA_MAX_FRAME_LEN];
+    let Ok(txt_n) = victim.node.send_sos_rescue_dm(
+        r_nid,
+        b"need water",
+        3,
+        false,
+        None,
+        24_400,
+        &mut txt_frame,
+    ) else {
+        panic!("victim send normal text over rescue DM");
+    };
+    r_sh.out.borrow_mut().clear();
+    *r_sh.rx.borrow_mut() = txt_frame[..txt_n].to_vec();
+    r_sh.irq.set(0x0002);
+    r_sh.dio1.set(true);
+    r_sh.now.set(24_500);
+    rescuer.poll();
+    let out_txt = r_sh.out.borrow().clone();
+    let hl_txt = core::str::from_utf8(&rescuer.headline[..rescuer.headline_len]).unwrap_or("");
+    assert_eq!(hl_txt, "SOS DM (UNVERIFIED)");
+    assert!(out_txt.contains("rescue_unverified=true"));
+
+    // 6. Full table test on BenchApp: when all 6 unpinned slots hold active owner chats, genuine
+    //    open-rescue Msg2 MUST NOT evict any owner chat and MUST show "RESCUE TABLE FULL"!
+    let (mut rescuer_full, rf_sh) = boot_with_seed(Some(1), [0x78; 32]);
+    let rf_nid = *rescuer_full.node.identity().node_id();
+    let mut owner_ids = Vec::new();
+    for i in 0u8..6 {
+        let peer = NodeIdentity::from_seeds([0x80 + i; 32], [0x90 + i; 32]).unwrap();
+        let mut hi = NoiseHandshake::new(
+            rescuer_full.node.identity(),
+            *peer.node_id(),
+            *peer.ed_pub(),
+            *peer.x_pub(),
+            true,
+            [0xA0 + i; 32],
+            None,
+        )
+        .unwrap();
+        let mut hr = NoiseHandshake::new(
+            &peer,
+            rf_nid,
+            *rescuer_full.node.identity().ed_pub(),
+            *rescuer_full.node.identity().x_pub(),
+            false,
+            [0xB0 + i; 32],
+            None,
+        )
+        .unwrap();
+        let mut m1 = [0u8; 255];
+        let m1_l = hi.write_msg1(&[], &mut m1).unwrap();
+        let mut pt = [0u8; 64];
+        let _ = hr.read_msg1(&m1[..m1_l], &mut pt).unwrap();
+        let mut m2 = [0u8; 255];
+        let (m2_l, _) = hr.write_msg2(&[], &mut m2).unwrap();
+        let (_, s_own) = hi.read_msg2(&m2[..m2_l], &mut pt).unwrap();
+        rescuer_full
+            .node
+            .install_dm_session_at(*peer.node_id(), s_own, 30_000)
+            .unwrap();
+        owner_ids.push(*peer.node_id());
+    }
+    let v2 = OpenIdentity::derive_from_seeds(&[0xC1; 32], &[0xC2; 32], 0).unwrap();
+    let v2_id = *v2.open_src_id();
+    let mut m1_2_hdr = [0u8; HEADER_LEN];
+    FrameHeader {
+        hop_limit: 3,
+        transit_flags: 0,
+        next_hop: 0,
+        relay_id: 0,
+        frame_type: FrameType::DmHandshake,
+        hop_start: 3,
+        want_ack: false,
+        ok_to_bridge: false,
+        is_broadcast: false,
+        qos_class: 0,
+        src_id: rf_nid,
+        dst_tag: [v2_id[0], v2_id[1], v2_id[2], v2_id[3]],
+        epoch: 1,
+        seq: 11,
+    }
+    .encode(&mut m1_2_hdr)
+    .unwrap();
+    let mut hi2 = NoiseHandshake::new_open_rescue_initiator(
+        rescuer_full.node.identity(),
+        v2_id,
+        [0xC3; 8],
+        *v2.open_pub(),
+        *v2.open_x25519(),
+        [0xC4; 32],
+    )
+    .unwrap();
+    let mut hr2 =
+        NoiseHandshake::new_open_rescue_responder(&v2, [0xC3; 8], rf_nid, [0xC5; 32]).unwrap();
+    let mut m1_2 = [0u8; 255];
+    let m1_2_l = hi2
+        .write_open_rescue_msg1_bound(
+            rescuer_full.node.identity(),
+            &m1_2_hdr[6..HEADER_LEN],
+            &mut m1_2,
+        )
+        .unwrap();
+    let _ = hr2
+        .read_open_rescue_msg1_bound(&m1_2_hdr[6..HEADER_LEN], &m1_2[..m1_2_l])
+        .unwrap();
+    let mut m2_full = [0u8; LORA_MAX_FRAME_LEN];
+    FrameHeader {
+        hop_limit: 3,
+        transit_flags: 0,
+        next_hop: 0,
+        relay_id: 0,
+        frame_type: FrameType::DmHandshake,
+        hop_start: 3,
+        want_ack: false,
+        ok_to_bridge: false,
+        is_broadcast: false,
+        qos_class: 0,
+        src_id: v2_id,
+        dst_tag: [rf_nid[0], rf_nid[1], rf_nid[2], rf_nid[3]],
+        epoch: 4,
+        seq: 11,
+    }
+    .encode(&mut m2_full[..HEADER_LEN])
+    .unwrap();
+    let imm2 = m2_full[6..HEADER_LEN].to_vec();
+    let mut m2_p = [0u8; 255];
+    let (m2_p_l, _) = hr2.write_msg2_bound(&imm2, &[], &mut m2_p).unwrap();
+    m2_full[HEADER_LEN] = HS_STAGE_MSG2;
+    m2_full[HEADER_LEN + 1..HEADER_LEN + 1 + m2_p_l].copy_from_slice(&m2_p[..m2_p_l]);
+    let m2_full_len = HEADER_LEN + 1 + m2_p_l;
+    rescuer_full.pending_hs = Some(PendingHandshake {
+        peer_id: v2_id,
+        hs: hi2,
+        initiated_ms: 30_500,
+    });
+    rf_sh.out.borrow_mut().clear();
+    *rf_sh.rx.borrow_mut() = m2_full[..m2_full_len].to_vec();
+    rf_sh.irq.set(0x0002);
+    rf_sh.dio1.set(true);
+    rf_sh.now.set(31_000);
+    rescuer_full.poll();
+    let hl_full =
+        core::str::from_utf8(&rescuer_full.headline[..rescuer_full.headline_len]).unwrap_or("");
+    assert_eq!(hl_full, "RESCUE TABLE FULL");
+    assert!(rf_sh
+        .out
+        .borrow()
+        .contains("[KESTREL HS_ERR] rescue_session_table_full"));
+    assert!(!rescuer_full.node.has_open_rescue_initiator_session(&v2_id));
+    for pid in &owner_ids {
+        assert!(
+            rescuer_full.node.has_dm_session(pid),
+            "all 6 owner chats must remain intact when rescue hits TableFull"
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn de01_pra_bench_teardown_purges_tx_queue_peer_sos_rescue_dm_only() {
+    use kestrel_core::noise::NoiseHandshake;
+    use kestrel_core::open::OpenIdentity;
+    use kestrel_core::wire::{FrameHeader, FrameType, HEADER_LEN};
+    use kestrel_node::DmSessionKind;
+
+    let (mut app, sh) = boot_with_seed(Some(1), [0x61; 32]);
+    sh.now.set(15_000);
+    for _ in 0..4 {
+        app.poll();
+        sh.now.set(sh.now.get() + 500);
+    }
+    let _ = take_tx(&sh);
+    for slot in &mut app.tx_queue {
+        *slot = PendingTx::empty();
+    }
+
+    let victim_a = OpenIdentity::derive_from_seeds(&[0x62; 32], &[0x63; 32], 0).unwrap();
+    let victim_a_id = *victim_a.open_src_id();
+    let victim_b_id = [0xBB; 8];
+    let own_nid = *app.node.identity().node_id();
+
+    // Install an active `OpenRescueInitiator` session for `victim_a` + track a reliable DM.
+    let mut m1_hdr = [0u8; HEADER_LEN];
+    FrameHeader {
+        hop_limit: 3,
+        transit_flags: 0,
+        next_hop: 0,
+        relay_id: 0,
+        frame_type: FrameType::DmHandshake,
+        hop_start: 3,
+        want_ack: false,
+        ok_to_bridge: false,
+        is_broadcast: false,
+        qos_class: 0,
+        src_id: own_nid,
+        dst_tag: [
+            victim_a_id[0],
+            victim_a_id[1],
+            victim_a_id[2],
+            victim_a_id[3],
+        ],
+        epoch: 1,
+        seq: 3,
+    }
+    .encode(&mut m1_hdr)
+    .unwrap();
+    let mut hi = NoiseHandshake::new_open_rescue_initiator(
+        app.node.identity(),
+        victim_a_id,
+        [0x64; 8],
+        *victim_a.open_pub(),
+        *victim_a.open_x25519(),
+        [0x65; 32],
+    )
+    .unwrap();
+    let mut hr =
+        NoiseHandshake::new_open_rescue_responder(&victim_a, [0x64; 8], own_nid, [0x66; 32])
+            .unwrap();
+    let mut m1 = [0u8; 255];
+    let m1_l = hi
+        .write_open_rescue_msg1_bound(app.node.identity(), &m1_hdr[6..HEADER_LEN], &mut m1)
+        .unwrap();
+    let _ = hr
+        .read_open_rescue_msg1_bound(&m1_hdr[6..HEADER_LEN], &m1[..m1_l])
+        .unwrap();
+    let mut hdr_buf = [0u8; HEADER_LEN];
+    FrameHeader {
+        hop_limit: 3,
+        transit_flags: 0,
+        next_hop: 0,
+        relay_id: 0,
+        frame_type: FrameType::DmHandshake,
+        hop_start: 3,
+        want_ack: false,
+        ok_to_bridge: false,
+        is_broadcast: false,
+        qos_class: 0,
+        src_id: victim_a_id,
+        dst_tag: [own_nid[0], own_nid[1], own_nid[2], own_nid[3]],
+        epoch: 2,
+        seq: 3,
+    }
+    .encode(&mut hdr_buf)
+    .unwrap();
+    let mut m2 = [0u8; 255];
+    let (m2_l, _) = hr
+        .write_msg2_bound(&hdr_buf[6..HEADER_LEN], &[], &mut m2)
+        .unwrap();
+    let mut pt = [0u8; 64];
+    let (_, s_a) = hi
+        .try_read_msg2_bound(&hdr_buf[6..HEADER_LEN], &m2[..m2_l], &mut pt)
+        .unwrap();
+    app.node
+        .install_open_rescue_initiator_session_at(victim_a_id, s_a, 2, 3, 20_000)
+        .unwrap();
+
+    let mut dm_a = [0u8; LORA_MAX_FRAME_LEN];
+    let dm_a_len = app
+        .node
+        .send_open_rescue_initiator_dm(victim_a_id, b"first-dm-a", 3, true, None, 20_500, &mut dm_a)
+        .unwrap();
+    let sos_res = app.current_distress_rf_resolution(20_500);
+
+    // Queue 4 distinct frames in `tx_queue` behind a future send time (simulating busy-channel wait):
+    // 1. `SosRescueDm` for `victim_a` -> MUST be purged by teardown (DE-01 v1.6 Test 4).
+    // 2. `SosRescueDm` for `victim_b` -> MUST survive.
+    // 3. `Relay` frame -> MUST survive (even if `dst_peer_id` happened to be `victim_a_id`!).
+    // 4. `SosEmergency` frame -> MUST survive.
+    let f_a = dm_a[..dm_a_len].to_vec();
+    let f_b = [0x4B, 0x53, 0xB2, 0x01, 0x02, 0x03].to_vec();
+    let f_relay = [0x4B, 0x53, 0xC3, 0x04, 0x05, 0x06].to_vec();
+    let f_emerg = [0x4B, 0x53, 0xD4, 0x07, 0x08, 0x09].to_vec();
+
+    assert!(app.enqueue_open_sos_frame(
+        &f_a,
+        sos_res,
+        22_000,
+        "SOS_DM_DATA",
+        TxClass::SosRescueDm,
+        victim_a_id,
+    ));
+    assert!(app.enqueue_open_sos_frame(
+        &f_b,
+        sos_res,
+        22_000,
+        "SOS_DM_DATA",
+        TxClass::SosRescueDm,
+        victim_b_id,
+    ));
+    assert!(app.enqueue_tx_inner(
+        &f_relay,
+        22_000,
+        "RELAY",
+        TxClass::Relay,
+        victim_a_id,
+        0,
+        false,
+        SOS_TARGET_NONE,
+        RelayGrant::None,
+    ));
+    assert!(app.enqueue_open_distress_frame(&f_emerg, sos_res, 22_000, "SOS_TX"));
+
+    assert!(app
+        .node
+        .has_pending_reliable_dm_for_kind(&victim_a_id, DmSessionKind::OpenRescueInitiator));
+
+    // Teardown `victim_a` BEFORE `send_at_ms = 22_000` fires!
+    assert!(app.teardown_open_rescue_initiator_session(&victim_a_id));
+    assert!(!app.node.has_open_rescue_initiator_session(&victim_a_id));
+    assert!(!app
+        .node
+        .has_pending_reliable_dm_for_kind(&victim_a_id, DmSessionKind::OpenRescueInitiator));
+
+    // Advance past 22_000 and drain `tx_queue`: `f_a` MUST NEVER go on air, while `f_b`, `f_relay`,
+    // and `f_emerg` MUST all transmit! (Kills mutant "teardown skips tx_queue".)
+    sh.now.set(22_500);
+    for _ in 0..8 {
+        app.drain_tx_queue(sh.now.get());
+        sh.now.set(sh.now.get() + 250);
+    }
+    let aired = take_tx(&sh);
+    assert!(
+        !aired.contains(&f_a),
+        "DE-01 v1.6 Test 4: queued SosRescueDm for torn-down victim_a MUST NEVER go on air"
+    );
+    assert!(
+        aired.contains(&f_b),
+        "DE-01 v1.6 Test 4: queued SosRescueDm for other peer victim_b must stay intact"
+    );
+    assert!(
+        aired.contains(&f_relay),
+        "DE-01 v1.6 Test 4: queued Relay frame must stay untouched by rescuer teardown"
+    );
+    assert!(
+        aired.contains(&f_emerg),
+        "DE-01 v1.6 Test 4: queued SosEmergency frame must stay untouched by rescuer teardown"
+    );
 }

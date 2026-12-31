@@ -7423,6 +7423,7 @@ impl<
                                 now,
                                 "SOS_DM_RETRY",
                                 TxClass::SosRescueDm,
+                                retry.peer_id,
                             );
                         }
                     } else if retry.via_ble || self.ble_only {
@@ -10570,53 +10571,51 @@ impl<
                 src_id,
                 plaintext_len,
             } => {
-                // RFC-0003 §6.4 (`R-01`, `M-2b`, `F-06`): Only DMs delivered on the isolated
-                // `open_x25519` rescue identity (`dst_tag == open_src_id[0..4]`) close the post-SOS
-                // window and promote the responder; ordinary node-identity DMs never touch it.
+                // RFC-0003 §6.4 (`R-01`, `M-2b`, `F-06`) & DE-01 §2.5: Only DMs delivered on the
+                // victim's isolated `open_x25519` rescue identity (`dst_tag == open_src_id[0..4]`)
+                // close the post-SOS window and promote the responder. Rescuer-side
+                // `OpenRescueInitiator` DMs arrive on our own node tag and receive identical
+                // isolation (no Admin/Gateway, amber `SOS?` display, never touch SKD ledgers).
                 let is_rescue_dm = self.open_identity.as_ref().is_some_and(|id| {
                     let oid = id.open_src_id();
                     hdr.dst_tag == [oid[0], oid[1], oid[2], oid[3]]
                 });
+                let is_rescue_initiator_dm =
+                    !is_rescue_dm && self.node.has_open_rescue_initiator_session(&src_id);
+                let is_any_rescue_dm = is_rescue_dm || is_rescue_initiator_dm;
                 let is_pinned = self.node.keystore().get(&src_id).is_some_and(|r| r.pinned);
-                let rescue_unverified = is_rescue_dm && !is_pinned;
+                let rescue_unverified = is_any_rescue_dm && !is_pinned;
                 if is_rescue_dm && self.open_sos.dm_window_mut().on_dm_established(src_id, now) {
                     let _ = self
                         .node
                         .mark_open_rescue_session_local_engaged(&src_id, now);
                     self.sync_sos_protected_peers(now);
                 }
-                // Any authenticated DM_DATA from `src_id` proves bidirectional DM liveness; clear
-                // any stale `unacked_reply` downgrade (SenderKeyRequested is a separate RxEvent
-                // variant, so spamming SenderKeyReq cannot clear the mark).
-                skd_reply_ledger_clear_unacked(&mut self.skd_reply_ledgers, src_id);
+                // Any authenticated private DM_DATA from `src_id` proves bidirectional DM liveness;
+                // clear any stale `unacked_reply` downgrade (never triggered by rescue sessions).
+                if !is_any_rescue_dm {
+                    skd_reply_ledger_clear_unacked(&mut self.skd_reply_ledgers, src_id);
+                }
                 let pt = pt_out.get(..plaintext_len).unwrap_or(&[]);
-                if !is_rescue_dm && is_admin_cbor(pt) {
-                    self.handle_admin_dm(
-                        &report.event,
-                        pt,
-                        src_str,
-                        hops_taken,
-                        rssi_dbm,
-                        snr_db,
-                        now,
-                    );
-                } else if !is_rescue_dm {
-                    if let Ok(gw_env) = GatewayEnvelope::decode_cbor(pt) {
-                        self.handle_gateway_envelope_rx(&gw_env, src_id, src_str, via_ble);
+                if is_any_rescue_dm {
+                    // RFC-0003 §6.4 / DE-01 §2.5: NEVER invoke Admin (port 4) or GatewayEnvelope
+                    // handlers on any rescue DM session (victim responder OR rescuer initiator);
+                    // drop and count forbidden control payloads instead of executing or displaying.
+                    if is_admin_cbor(pt) || GatewayEnvelope::decode_cbor(pt).is_ok() {
+                        self.node.record_rescue_isolation_drop();
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL SEC] rescue_isolation_drop peer={}",
+                            src_str
+                        );
                     } else {
+                        // RFC-0003 §6.4 (`F-06`) / DE-01 §2.5: Rescue DM is marked unverified/amber
+                        // (`SOS?`) until out-of-band SAS confirmation.
                         let text = extract_text_from_cbor(pt);
-                        if let Some(chal_hex) = text.strip_prefix("ADMIN_CHAL ") {
-                            let mut chal = [0u8; 16];
-                            if decode_hex(chal_hex.trim(), &mut chal) == Some(16) {
-                                self.last_admin_challenge = Some((src_id, chal));
-                            }
-                        }
-                        self.set_headline(if via_ble {
-                            "DM RX (BLE)"
-                        } else if hops_taken > 0 {
-                            "DM RX (RELAYED)"
+                        self.set_headline(if rescue_unverified {
+                            "SOS DM (UNVERIFIED)"
                         } else {
-                            "DM RX (DIRECT)"
+                            "SOS DM (VERIFIED)"
                         });
                         self.set_last_msg(text);
                         let src4 = [
@@ -10626,7 +10625,11 @@ impl<
                             src_hex[3].to_ascii_uppercase(),
                         ];
                         self.push_chat_meta(
-                            if via_ble { *b"BDM " } else { *b"DM  " },
+                            if rescue_unverified {
+                                *b"SOS?"
+                            } else {
+                                *b"SOS "
+                            },
                             net_family::KESTREL,
                             "KS",
                             0,
@@ -10643,8 +10646,9 @@ impl<
                             let mut w = ConsoleWriter(&mut self.console);
                             let _ = write!(
                                 w,
-                                "[KESTREL DM_RX] transport={} from={} hops={} rssi={} snr={} text=",
+                                "[KESTREL DM_RX] transport={} rescue_unverified={} from={} hops={} rssi={} snr={} text=",
                                 if via_ble { "BLE" } else { "LORA" },
+                                rescue_unverified,
                                 src_str,
                                 hops_taken,
                                 rssi_dbm,
@@ -10657,8 +10661,9 @@ impl<
                         {
                             let _ = writeln!(
                                 ConsoleWriter(&mut self.console),
-                                "[KESTREL DM_RX] transport={} hops={} rssi={} snr={}",
+                                "[KESTREL DM_RX] transport={} rescue_unverified={} hops={} rssi={} snr={}",
                                 if via_ble { "BLE" } else { "LORA" },
+                                rescue_unverified,
                                 hops_taken,
                                 rssi_dbm,
                                 FmtDec2(snr_db)
@@ -10668,7 +10673,7 @@ impl<
                             "dm_rx",
                             if via_ble { "BLE" } else { "LORA" },
                             net_family::KESTREL,
-                            "KS",
+                            if rescue_unverified { "SOS?" } else { "SOS" },
                             0,
                             src_str,
                             hops_taken,
@@ -10677,14 +10682,32 @@ impl<
                             text,
                         );
                     }
+                } else if is_admin_cbor(pt) {
+                    self.handle_admin_dm(
+                        &report.event,
+                        pt,
+                        src_str,
+                        hops_taken,
+                        rssi_dbm,
+                        snr_db,
+                        now,
+                    );
+                } else if let Ok(gw_env) = GatewayEnvelope::decode_cbor(pt) {
+                    self.handle_gateway_envelope_rx(&gw_env, src_id, src_str, via_ble);
                 } else {
-                    // RFC-0003 §6.4 (`F-06`): Rescue DM over `open_x25519` is marked unverified/amber
-                    // (`SOS?`) until out-of-band SAS confirmation and never invokes admin/gateway paths.
                     let text = extract_text_from_cbor(pt);
-                    self.set_headline(if rescue_unverified {
-                        "SOS DM (UNVERIFIED)"
+                    if let Some(chal_hex) = text.strip_prefix("ADMIN_CHAL ") {
+                        let mut chal = [0u8; 16];
+                        if decode_hex(chal_hex.trim(), &mut chal) == Some(16) {
+                            self.last_admin_challenge = Some((src_id, chal));
+                        }
+                    }
+                    self.set_headline(if via_ble {
+                        "DM RX (BLE)"
+                    } else if hops_taken > 0 {
+                        "DM RX (RELAYED)"
                     } else {
-                        "SOS DM (VERIFIED)"
+                        "DM RX (DIRECT)"
                     });
                     self.set_last_msg(text);
                     let src4 = [
@@ -10694,11 +10717,7 @@ impl<
                         src_hex[3].to_ascii_uppercase(),
                     ];
                     self.push_chat_meta(
-                        if rescue_unverified {
-                            *b"SOS?"
-                        } else {
-                            *b"SOS "
-                        },
+                        if via_ble { *b"BDM " } else { *b"DM  " },
                         net_family::KESTREL,
                         "KS",
                         0,
@@ -10715,9 +10734,8 @@ impl<
                         let mut w = ConsoleWriter(&mut self.console);
                         let _ = write!(
                             w,
-                            "[KESTREL DM_RX] transport={} rescue_unverified={} from={} hops={} rssi={} snr={} text=",
+                            "[KESTREL DM_RX] transport={} from={} hops={} rssi={} snr={} text=",
                             if via_ble { "BLE" } else { "LORA" },
-                            rescue_unverified,
                             src_str,
                             hops_taken,
                             rssi_dbm,
@@ -10730,9 +10748,8 @@ impl<
                     {
                         let _ = writeln!(
                             ConsoleWriter(&mut self.console),
-                            "[KESTREL DM_RX] transport={} rescue_unverified={} hops={} rssi={} snr={}",
+                            "[KESTREL DM_RX] transport={} hops={} rssi={} snr={}",
                             if via_ble { "BLE" } else { "LORA" },
-                            rescue_unverified,
                             hops_taken,
                             rssi_dbm,
                             FmtDec2(snr_db)
@@ -10742,7 +10759,7 @@ impl<
                         "dm_rx",
                         if via_ble { "BLE" } else { "LORA" },
                         net_family::KESTREL,
-                        if rescue_unverified { "SOS?" } else { "SOS" },
+                        "KS",
                         0,
                         src_str,
                         hops_taken,
@@ -10751,10 +10768,13 @@ impl<
                         text,
                     );
                 }
-                // Receiving an authenticated DM proves the session is alive at the peer; clear
-                // unanswered-request streak and outage re-arm backoff without resetting attempts.
-                let now_s = (now / 1_000).min(u64::from(u32::MAX)) as u32;
-                skd_recovery_on_peer_auth_traffic(&mut self.skd_recovery_states, src_id, now_s);
+                // Receiving an authenticated private DM proves the session is alive at the peer;
+                // clear unanswered-request streak and outage re-arm backoff without resetting
+                // attempts (never touched by isolated rescue sessions).
+                if !is_any_rescue_dm {
+                    let now_s = (now / 1_000).min(u64::from(u32::MAX)) as u32;
+                    skd_recovery_on_peer_auth_traffic(&mut self.skd_recovery_states, src_id, now_s);
+                }
             }
             RxEvent::SenderKeyInstalled {
                 group_idx,
@@ -11306,9 +11326,11 @@ impl<
                     let oid = id.open_src_id();
                     hdr.dst_tag == [oid[0], oid[1], oid[2], oid[3]]
                 });
+                let is_rescue_initiator_ack =
+                    !is_rescue_dm && self.node.has_open_rescue_initiator_session(&hdr.src_id);
                 if let Some(reply_slot) = self.reply_ble_slot_for(&hdr.src_id, ble_slot, now) {
                     let _ = self.enqueue_ble_tx_target(reply_slot, af, "BLE_ACK");
-                } else if is_rescue_dm {
+                } else if is_rescue_dm || is_rescue_initiator_ack {
                     if let Some(sos_res) = self.active_sos_rescue_rf_for_peer(&hdr.src_id, now) {
                         let _ = self.enqueue_open_sos_frame(
                             af,
@@ -11316,6 +11338,19 @@ impl<
                             now.saturating_add(80 + jitter),
                             "SOS_ACK",
                             TxClass::SosRescueDm,
+                            hdr.src_id,
+                        );
+                    } else if is_rescue_initiator_ack && !self.is_tx_blocked_region_unset() {
+                        let _ = self.enqueue_tx_inner(
+                            af,
+                            now.saturating_add(80 + jitter),
+                            "SOS_ACK",
+                            TxClass::SosRescueDm,
+                            hdr.src_id,
+                            0,
+                            false,
+                            SOS_TARGET_NONE,
+                            RelayGrant::None,
                         );
                     }
                 } else if !self.is_tx_blocked_region_unset() {
@@ -12035,13 +12070,15 @@ impl<
                         self.pending_hs = None;
                     }
                     let sas = session.sas_code();
+                    let is_open_rescue_hs = !is_recovery_hs && session.is_open_rescue_handshake();
                     let install_res = if is_recovery_hs {
                         self.node
                             .install_recovery_dm_session_at(hdr.src_id, session, now)
-                    } else if session.is_open_rescue_handshake() {
-                        // DE-01 user-initiated open-rescue handshakes live in `pending_hs`
-                        // (`is_recovery_hs == false`) and atomically re-anchor the victim's
-                        // `ReplaySlot` to the immutable-header-bound `(hdr.epoch, hdr.seq)`.
+                    } else if is_open_rescue_hs {
+                        // DE-01 user-initiated open-rescue handshakes install strictly as
+                        // `DmSessionKind::OpenRescueInitiator` (`allow_owner_evict = false`) and
+                        // atomically re-anchor the victim's `ReplaySlot` to the immutable-header-bound
+                        // `(hdr.epoch, hdr.seq)`.
                         self.node.install_open_rescue_initiator_session_at(
                             hdr.src_id, session, hdr.epoch, hdr.seq, now,
                         )
@@ -12049,25 +12086,44 @@ impl<
                         self.node.install_dm_session_at(hdr.src_id, session, now)
                     };
                     if install_res.is_err() {
-                        self.set_headline("DM TABLE FULL");
-                        let _ = writeln!(
-                            ConsoleWriter(&mut self.console),
-                            "[KESTREL HS_ERR] session_table_full peer={}",
-                            src_str
-                        );
+                        if is_open_rescue_hs {
+                            self.set_headline("RESCUE TABLE FULL");
+                            let _ = writeln!(
+                                ConsoleWriter(&mut self.console),
+                                "[KESTREL HS_ERR] rescue_session_table_full peer={}",
+                                src_str
+                            );
+                        } else {
+                            self.set_headline("DM TABLE FULL");
+                            let _ = writeln!(
+                                ConsoleWriter(&mut self.console),
+                                "[KESTREL HS_ERR] session_table_full peer={}",
+                                src_str
+                            );
+                        }
                         return;
                     }
-                    self.node.set_peer_hs_epoch(&hdr.src_id, hdr.epoch);
-                    self.node.set_peer_rx_hops(&hdr.src_id, hops_taken);
-                    // Mark any waiting recovery handshake for this peer as established so its
-                    // post-handshake `SenderKeyReq` can now fire safely on the new session.
-                    skd_recovery_clear_unanswered_for_peer(
-                        &mut self.skd_recovery_states,
-                        hdr.src_id,
-                    );
-                    for item in &mut self.pending_skd_recovery {
-                        if item.used && item.hs_started && item.peer_id == hdr.src_id {
-                            item.hs_established = true;
+                    if is_open_rescue_hs {
+                        // DE-01 v1.6 §1 & §3 Test 3: seed victim's Msg2 epoch & observed hop count
+                        // on `OpenRescueInitiator` so the first rescue DM retry interval matches
+                        // the real path length instead of falling back to `hop_start`.
+                        self.node
+                            .set_open_rescue_initiator_hs_epoch(&hdr.src_id, hdr.epoch);
+                        self.node
+                            .set_open_rescue_initiator_rx_hops(&hdr.src_id, hops_taken);
+                    } else {
+                        self.node.set_peer_hs_epoch(&hdr.src_id, hdr.epoch);
+                        self.node.set_peer_rx_hops(&hdr.src_id, hops_taken);
+                        // Mark any waiting recovery handshake for this peer as established so its
+                        // post-handshake `SenderKeyReq` can now fire safely on the new session.
+                        skd_recovery_clear_unanswered_for_peer(
+                            &mut self.skd_recovery_states,
+                            hdr.src_id,
+                        );
+                        for item in &mut self.pending_skd_recovery {
+                            if item.used && item.hs_started && item.peer_id == hdr.src_id {
+                                item.hs_established = true;
+                            }
                         }
                     }
                     self.last_sas = Some(sas);
@@ -12090,12 +12146,11 @@ impl<
                         rssi_dbm,
                         FmtDec2(snr_db)
                     );
-                    // KA-02: Automatically distribute Mode A sender keys for authorized shared
-                    // groups on normal handshakes. Skip reliable SKD push on background recovery
-                    // handshakes (`is_recovery_hs == true`) because `poll_skd_recovery` already
-                    // sends the single unacked `SenderKeyReq` and a removed member must not emit
-                    // extra reliable-DM retries after Msg2.
-                    if !is_recovery_hs {
+                    // KA-02 / DE-01 §2.5: Automatically distribute Mode A sender keys for
+                    // authorized shared groups on normal handshakes ONLY. Skip on background
+                    // recovery handshakes AND unconditionally skip on `is_open_rescue_hs` as
+                    // defense in depth so rescue sessions never trigger group key distribution.
+                    if !is_recovery_hs && !is_open_rescue_hs {
                         self.distribute_shared_group_keys(
                             hdr.src_id,
                             now.saturating_add(900),
@@ -16500,7 +16555,14 @@ impl<
         } else if !send_lora {
             self.enqueue_ble_tx(f, "BLE_DM")
         } else if let Some(sos_res) = rescue_rf {
-            self.enqueue_open_sos_frame(f, sos_res, now, "SOS_DM_DATA", TxClass::SosRescueDm)
+            self.enqueue_open_sos_frame(
+                f,
+                sos_res,
+                now,
+                "SOS_DM_DATA",
+                TxClass::SosRescueDm,
+                peer_id,
+            )
         } else if use_rescue_session {
             return false;
         } else {
@@ -18696,6 +18758,7 @@ impl<
                     now.saturating_add(780),
                     "SOS_DM_MSG2",
                     TxClass::SosRescueDm,
+                    hdr.src_id,
                 );
             }
         }
@@ -18940,7 +19003,39 @@ impl<
         now: u64,
         tag: &'static str,
     ) -> bool {
-        self.enqueue_open_sos_frame(frame, resolution, now, tag, TxClass::SosEmergency)
+        self.enqueue_open_sos_frame(frame, resolution, now, tag, TxClass::SosEmergency, [0u8; 8])
+    }
+
+    /// Drop all queued `TxClass::SosRescueDm` slots bound for `peer_id` from `tx_queue`
+    /// (`DE-01 v1.6 §1 & §3 Test 4`), leaving `Relay`, `SosEmergency`, and other peers' queued
+    /// frames completely untouched.
+    pub fn purge_sos_rescue_dm_tx_slots_for_peer(&mut self, peer_id: &[u8; 8]) -> usize {
+        let mut purged = 0usize;
+        for slot in &mut self.tx_queue {
+            if slot.used && slot.tx_class == TxClass::SosRescueDm && slot.dst_peer_id == *peer_id {
+                *slot = PendingTx::empty();
+                purged = purged.saturating_add(1);
+            }
+        }
+        purged
+    }
+
+    /// Kind-scoped rescuer-side teardown (`DE-01 v1.5 §2.5`, `v1.6 §1 & §3 Test 4`):
+    /// removes ONLY the `OpenRescueInitiator` session and its reliable-DM retries for `peer_id`,
+    /// clears a matching open-rescue `pending_hs`, and purges queued `TxClass::SosRescueDm` slots
+    /// bound for `peer_id` from `tx_queue` while leaving private sessions, relayed frames,
+    /// `SosEmergency` frames, and other peers intact.
+    pub fn teardown_open_rescue_initiator_session(&mut self, peer_id: &[u8; 8]) -> bool {
+        let removed = self.node.remove_open_rescue_initiator_session(peer_id);
+        if self
+            .pending_hs
+            .as_ref()
+            .is_some_and(|p| p.peer_id == *peer_id && p.hs.is_open_rescue_handshake())
+        {
+            self.pending_hs = None;
+        }
+        let _ = self.purge_sos_rescue_dm_tx_slots_for_peer(peer_id);
+        removed
     }
 
     fn enqueue_open_sos_frame(
@@ -18950,6 +19045,7 @@ impl<
         send_at_ms: u64,
         tag: &'static str,
         tx_class: TxClass,
+        dst_peer_id: [u8; 8],
     ) -> bool {
         if self.fault_mode.is_some() || frame.is_empty() || frame.len() > LORA_MAX_FRAME_LEN {
             return false;
@@ -18981,14 +19077,15 @@ impl<
             self.ensure_sos_rendezvous_configured(preset)
         };
         if radio_ok {
-            // Routes through `enqueue_tx_inner` with exact per-slot `sos_target` binding (`F-11`)
-            // so `SosEmergency` preempts any non-`SosEmergency` slot and mirrors once to BLE.
+            // Routes through `enqueue_tx_inner` with exact per-slot `sos_target` and `dst_peer_id`
+            // binding (`F-11`, `DE-01 v1.6 §1`) so `SosEmergency` preempts non-`SosEmergency` slots,
+            // mirrors once to BLE, and rescuer teardown can purge peer-specific `SosRescueDm` slots.
             self.enqueue_tx_inner(
                 frame,
                 send_at_ms,
                 tag,
                 tx_class,
-                [0u8; 8],
+                dst_peer_id,
                 0,
                 false,
                 sos_target,

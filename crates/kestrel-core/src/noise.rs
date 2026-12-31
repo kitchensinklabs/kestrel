@@ -758,6 +758,13 @@ impl NoiseHandshake {
         self.try_read_msg2(msg, payload_out)
     }
 
+    /// Returns `true` iff this handshake was constructed for an RFC-0003 §6.4 `open_x25519`
+    /// post-SOS rescue exchange (`new_open_rescue_initiator` or `new_open_rescue_responder`).
+    #[must_use]
+    pub fn is_open_rescue_handshake(&self) -> bool {
+        self.rescue_incident_id != [0u8; 8]
+    }
+
     fn split(&self) -> DmSession {
         let ck_hs = &self.ss.ck;
         let h = self.ss.h;
