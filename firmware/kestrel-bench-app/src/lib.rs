@@ -1637,14 +1637,16 @@ const fn cad_defer_ms(cad_retries: u8, jitter_ms: u64) -> u64 {
 }
 
 /// Select the next ready TX slot from `tx_queue` (`F-13` + `SA-R02`):
-/// 1. Urgent / fresh `SosEmergency` (`SOS_CANCEL`, `SOS_INTERR`, or own `SOS_TX`/`SOS_KEY` with
-///    `cad_retries < MAX_CAD_DEFERRALS`), earliest `send_at_ms` first.
-/// 2. Ready `SosRescueDm`, earliest `send_at_ms` first (so a long-held `QS` beacon never starves
-///    a live rescue DM exchange behind it).
-/// 3. Between a ready long-held `QS` own `DISTRESS` (`cad_retries >= MAX_CAD_DEFERRALS`) and a
-///    ready non-SOS frame (`allow_non_sos`), pick whichever has the earlier `send_at_ms` (ties go
-///    to `QS` own `DISTRESS`). Every busy deferral advances the `QS` slot's `send_at_ms`, so
-///    trailing frames always make progress without starving the held `DISTRESS`.
+/// 1. Urgent / fresh `SosEmergency` (`SOS_CANCEL`, `SOS_INTERR`, `SOS_INTERR_KEY`, or own
+///    `SOS_TX`/`SOS_KEY` with `cad_retries < MAX_CAD_DEFERRALS`), first ready queue slot (matching
+///    `main`'s scan order).
+/// 2. Ready `SosRescueDm`, first ready queue slot (so a long-held `QS` beacon never starves a live
+///    rescue DM exchange behind it).
+/// 3. When a long-held `QS` own `DISTRESS` (`cad_retries >= MAX_CAD_DEFERRALS`) is ready alongside
+///    ready non-SOS frames (`allow_non_sos`), compare the earliest `send_at_ms` of each and pick
+///    the older one (ties go to `QS` own `DISTRESS`). Every busy deferral advances the `QS` slot's
+///    `send_at_ms`, so trailing frames always make progress without starving the held `DISTRESS`.
+///    When no `QS` slot is in long-hold, returns the first ready non-SOS slot (matching `main`).
 fn select_ready_tx_slot(
     tx_queue: &[PendingTx; MAX_PENDING_TX],
     now: u64,
@@ -13197,7 +13199,11 @@ impl<
                         }
                         "sos_cancel" => {
                             if self.cancel_sos_incident(now) {
-                                let _ = write!(reply_buf, "ok sos_cancelled");
+                                if self.open_sos.has_active_on_disk() {
+                                    let _ = write!(reply_buf, "ok sos_cancelled unsaved");
+                                } else {
+                                    let _ = write!(reply_buf, "ok sos_cancelled");
+                                }
                             } else {
                                 let _ = write!(reply_buf, "err no_active_sos");
                             }
@@ -17560,19 +17566,30 @@ impl<
             DistressRfResolution::BleOnly => None,
         };
         let had_active_on_disk = self.open_sos.has_active_on_disk();
+        let needed_clear_write = had_active_on_disk
+            || (!self.open_sos.is_ephemeral_sos()
+                && !self.open_sos.is_trng_failed()
+                && !self.open_sos.is_restore_failed());
         let cancelled = self
             .open_sos
             .cancel_incident(now, &mut self.storage)
             .unwrap_or(false);
         if cancelled {
-            // AU-01 (option b): mirror `incident_active = false` across both dual-slot banks
-            // whenever healthy OR whenever `open_sos.bin` on flash held `incident_active = true`
-            // (boot-resume fault, activation commit fail, or partial persist-retry write). Pure
-            // RAM-only ephemeral activations that never wrote active SOS to flash skip commit.
-            if (!self.open_sos.is_ephemeral_sos() && !self.open_sos.is_trng_failed())
-                || had_active_on_disk
-            {
-                let _ = self.storage.commit_dual_slot();
+            // AU-01 (option b) + honest cancel state: mirror `incident_active = false` across
+            // both dual-slot banks whenever healthy OR whenever `open_sos.bin` on flash held
+            // `incident_active = true` (boot-resume fault, activation commit fail, partial
+            // persist-retry write, or late flush-fault revert). Pure RAM-only ephemeral
+            // activations that never wrote active SOS to flash skip commit and never cry wolf.
+            let mut cancel_not_saved = false;
+            if needed_clear_write {
+                let write_cleared = !self.open_sos.has_active_on_disk();
+                let commit_ok = self.storage.commit_dual_slot().is_ok();
+                let durability_faulted = self.storage.write_durability_state()
+                    == kestrel_hal::WriteDurabilityState::Faulted;
+                if !write_cleared || !commit_ok || durability_faulted {
+                    self.open_sos.mark_active_on_disk();
+                    cancel_not_saved = true;
+                }
             }
             if let Some(prev_id) = prev_est {
                 let _ = self.node.clear_open_rescue_session_local_engaged(&prev_id);
@@ -17587,7 +17604,8 @@ impl<
                     && (slot.tx_class.is_sos_rescue_dm()
                         || slot.tag == "SOS_TX"
                         || slot.tag == "SOS_KEY"
-                        || slot.tag == "SOS_INTERR")
+                        || slot.tag == "SOS_INTERR"
+                        || slot.tag == "SOS_INTERR_KEY")
                 {
                     *slot = PendingTx::empty();
                 }
@@ -17597,10 +17615,25 @@ impl<
             self.sos_arm = SosArmState::Idle;
             self.enforce_sos_leaf_role();
             self.display_dirty = true;
-            let _ = writeln!(
-                ConsoleWriter(&mut self.console),
-                "[KESTREL OPEN] sos_incident_cancelled"
-            );
+            if cancel_not_saved {
+                self.set_headline("CANCEL NOT SAVED");
+                self.set_last_msg("CANCEL NOT SAVED: may resume on restart");
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL WARN] sos_cancel_not_saved reason=storage_write_or_fault"
+                );
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL OPEN] sos_incident_cancelled persisted=false"
+                );
+            } else {
+                self.set_headline("SOS CANCELLED");
+                self.set_last_msg("SOS CANCELLED");
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL OPEN] sos_incident_cancelled"
+                );
+            }
         }
         cancelled
     }
@@ -19692,7 +19725,7 @@ impl<
                                             s2,
                                             res,
                                             now.saturating_add(300),
-                                            "SOS_KEY",
+                                            "SOS_INTERR_KEY",
                                         ) && !self.ble_only
                                         {
                                             let air2 = match res {

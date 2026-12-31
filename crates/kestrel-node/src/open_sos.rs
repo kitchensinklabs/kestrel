@@ -1501,10 +1501,18 @@ impl OpenSosEngine {
     }
 
     /// Returns `true` iff `open_sos.bin` on flash is known to hold `incident_active = true`
-    /// (loaded active on boot, written by `activate_incident`, or written by `try_persist_retry_step`).
+    /// (loaded active on boot, written by `activate_incident`, written by `try_persist_retry_step`,
+    /// or retained after a failed/faulted cancel clear-write).
     #[must_use]
     pub const fn has_active_on_disk(&self) -> bool {
         (self.epoch_flags & EPOCH_FLAG_ACTIVE_ON_DISK) != 0
+    }
+
+    /// Record that `open_sos.bin` on physical flash may still hold `incident_active = true`
+    /// (e.g., when a cancel's `commit_dual_slot()` fails or durability is `Faulted` after the
+    /// logical write returned `Ok`).
+    pub fn mark_active_on_disk(&mut self) {
+        self.epoch_flags |= EPOCH_FLAG_ACTIVE_ON_DISK;
     }
 
     /// Returns `true` iff the engine is currently using the pre-minted 12-bit `open_rec.bin`
@@ -2249,8 +2257,12 @@ impl OpenSosEngine {
             || (self.epoch_flags & EPOCH_FLAG_ACTIVE_ON_DISK) != 0
         {
             let encoded = self.persisted.encode();
-            if storage.write(OPEN_SOS_STORAGE_KEY, &encoded).is_ok() {
+            let write_ok = storage.write(OPEN_SOS_STORAGE_KEY, &encoded).is_ok();
+            let faulted = storage.write_durability_state() == WriteDurabilityState::Faulted;
+            if write_ok && !faulted {
                 self.epoch_flags &= !EPOCH_FLAG_ACTIVE_ON_DISK;
+            } else {
+                self.epoch_flags |= EPOCH_FLAG_ACTIVE_ON_DISK;
             }
         }
         Ok(true)
