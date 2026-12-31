@@ -42,6 +42,9 @@ struct Sh {
     irq: Cell<u16>,
     dio1: Cell<bool>,
     cad_busy: Cell<bool>,
+    /// Optional SX126x RF frequency register filter for `cad_busy`: `0` applies `cad_busy` to all
+    /// frequencies; non-zero simulates busy CAD ONLY when `cur_rf_freq == cad_busy_freq`.
+    cad_busy_freq: Cell<u32>,
     cad_log: RefCell<Vec<u64>>,
     fail_spi: Cell<bool>,
 }
@@ -84,7 +87,10 @@ impl Sx126xBus for Bus {
             }
             0xC5 => {
                 self.0.cad_log.borrow_mut().push(self.0.now.get());
-                if self.0.cad_busy.get() {
+                let freq_filter = self.0.cad_busy_freq.get();
+                let is_busy_now = self.0.cad_busy.get()
+                    && (freq_filter == 0 || self.0.cur_rf_freq.get() == freq_filter);
+                if is_busy_now {
                     // IRQ_CAD_DONE (0x0080) | IRQ_CAD_DETECTED (0x0100) -> ChannelBusy
                     self.0.irq.set(0x0180);
                     self.0.dio1.set(true);
@@ -9590,4 +9596,679 @@ fn p0_1_bench_app_nrf_mpsl_persist_retry_durability_pending_clean_fault_and_reve
     sub_c_late_flush_fault_reverts_active_sos_to_ephemeral(false);
     sub_c_late_flush_fault_reverts_active_sos_to_ephemeral(true);
     sub_d_cancel_while_awaiting_flush_clears_physical_flash_au01();
+}
+
+/// `SA-R02` (`A4 = QS`) pure unit truth table: own-DISTRESS QS predicate, supersede matrix,
+/// bounded backoff curve (including `u8::MAX` saturation), and `select_ready_tx_slot` non-starvation
+/// + `F-13` priority + pre-region isolation.
+#[test]
+fn sa_r02_qs_predicates_backoff_and_selector_truth_table() {
+    // 1. `is_own_distress_qs_slot` exact predicate.
+    assert!(is_own_distress_qs_slot(TxClass::SosEmergency, "SOS_TX"));
+    assert!(is_own_distress_qs_slot(TxClass::SosEmergency, "SOS_KEY"));
+    assert!(!is_own_distress_qs_slot(
+        TxClass::SosEmergency,
+        "SOS_CANCEL"
+    ));
+    assert!(!is_own_distress_qs_slot(
+        TxClass::SosEmergency,
+        "SOS_INTERR"
+    ));
+    assert!(!is_own_distress_qs_slot(TxClass::Relay, "SOS_TX"));
+    assert!(!is_own_distress_qs_slot(TxClass::Relay, "RELAY"));
+    assert!(!is_own_distress_qs_slot(TxClass::SosRescueDm, "SOS_TX"));
+    assert!(!is_own_distress_qs_slot(
+        TxClass::SosRescueDm,
+        "SOS_DM_DATA"
+    ));
+    assert!(!is_own_distress_qs_slot(TxClass::Local, "SOS_TX"));
+    assert!(!is_own_distress_qs_slot(TxClass::Bridge, "BLE_BRIDGE"));
+    assert!(!is_own_distress_qs_slot(TxClass::Recovery, "SKD_REQ"));
+    assert!(!is_own_distress_qs_slot(TxClass::RecoveryReply, "SKD_DM"));
+
+    // 2. `qs_supersedes_slot` truth table.
+    assert!(qs_supersedes_slot(
+        TxClass::SosEmergency,
+        "SOS_TX",
+        TxClass::SosEmergency,
+        "SOS_TX"
+    ));
+    assert!(qs_supersedes_slot(
+        TxClass::SosEmergency,
+        "SOS_TX",
+        TxClass::SosEmergency,
+        "SOS_KEY"
+    ));
+    assert!(qs_supersedes_slot(
+        TxClass::SosEmergency,
+        "SOS_KEY",
+        TxClass::SosEmergency,
+        "SOS_KEY"
+    ));
+    // Companion `SOS_KEY` MUST NOT supersede its paired `SOS_TX`.
+    assert!(!qs_supersedes_slot(
+        TxClass::SosEmergency,
+        "SOS_KEY",
+        TxClass::SosEmergency,
+        "SOS_TX"
+    ));
+    // Relayed DISTRESS, CANCEL, INTERR, Rescue DM, and Local MUST NEVER be superseded.
+    for (ec, et) in [
+        (TxClass::SosEmergency, "SOS_CANCEL"),
+        (TxClass::SosEmergency, "SOS_INTERR"),
+        (TxClass::Relay, "RELAY"),
+        (TxClass::Relay, "SOS_TX"),
+        (TxClass::SosRescueDm, "SOS_DM_DATA"),
+        (TxClass::SosRescueDm, "SOS_DM_MSG2"),
+        (TxClass::Local, "BEACON"),
+        (TxClass::Bridge, "BLE_BRIDGE"),
+    ] {
+        assert!(
+            !qs_supersedes_slot(TxClass::SosEmergency, "SOS_TX", ec, et),
+            "SOS_TX must never supersede ({ec:?}, {et})"
+        );
+        assert!(
+            !qs_supersedes_slot(TxClass::SosEmergency, "SOS_KEY", ec, et),
+            "SOS_KEY must never supersede ({ec:?}, {et})"
+        );
+    }
+    assert!(!qs_supersedes_slot(
+        TxClass::SosEmergency,
+        "SOS_CANCEL",
+        TxClass::SosEmergency,
+        "SOS_TX"
+    ));
+    assert!(!qs_supersedes_slot(
+        TxClass::Relay,
+        "SOS_TX",
+        TxClass::SosEmergency,
+        "SOS_TX"
+    ));
+
+    // 3. `cad_defer_ms` exact curve + bounded saturation at `u8::MAX`.
+    for r in 0..MAX_CAD_DEFERRALS {
+        assert_eq!(cad_defer_ms(r, 0), 120);
+        assert_eq!(cad_defer_ms(r, 239), 359);
+    }
+    assert_eq!(cad_defer_ms(4, 0), 250);
+    assert_eq!(cad_defer_ms(5, 0), 500);
+    assert_eq!(cad_defer_ms(6, 0), 1_000);
+    assert_eq!(cad_defer_ms(7, 0), 2_000);
+    assert_eq!(cad_defer_ms(8, 0), 2_000);
+    assert_eq!(cad_defer_ms(u8::MAX, 239), 2_239);
+
+    // 4. `select_ready_tx_slot`: F-13 priority, QS non-starvation, tie-breaking, and pre-region gate.
+    let mut q = [PendingTx::empty(); MAX_PENDING_TX];
+    // Slot 0: Local waiting since t=1000
+    q[0].used = true;
+    q[0].tx_class = TxClass::Local;
+    q[0].tag = "TEXT";
+    q[0].send_at_ms = 1_000;
+    // Slot 1: Rescue DM waiting since t=1500
+    q[1].used = true;
+    q[1].tx_class = TxClass::SosRescueDm;
+    q[1].tag = "SOS_DM_DATA";
+    q[1].send_at_ms = 1_500;
+    // Slot 2: Fresh SOS_TX (`cad_retries = 3 < 4`) ready at t=2000
+    q[2].used = true;
+    q[2].tx_class = TxClass::SosEmergency;
+    q[2].tag = "SOS_TX";
+    q[2].cad_retries = 3;
+    q[2].send_at_ms = 2_000;
+
+    // Fresh SOS_TX strictly beats Rescue DM and older Local (F-13).
+    assert_eq!(select_ready_tx_slot(&q, 5_000, true), Some(2));
+
+    // Once SOS_TX enters QS long-hold (`cad_retries = 4`), ready Rescue DM goes first.
+    q[2].cad_retries = MAX_CAD_DEFERRALS;
+    assert_eq!(select_ready_tx_slot(&q, 5_000, true), Some(1));
+
+    // Without Rescue DM, older waiting Local (1000 < 2000) goes ahead of long-held SOS_TX (2000).
+    q[1].used = false;
+    assert_eq!(select_ready_tx_slot(&q, 5_000, true), Some(0));
+
+    // On pre-region (`allow_non_sos = false`), Local is NEVER selected even if older than QS SOS_TX.
+    assert_eq!(select_ready_tx_slot(&q, 5_000, false), Some(2));
+
+    // Equal or newer Local (`send_at_ms >= 2000`) CANNOT starve long-held SOS_TX (`send_at_ms = 2000`).
+    q[0].send_at_ms = 2_000;
+    assert_eq!(select_ready_tx_slot(&q, 5_000, true), Some(2));
+    q[0].send_at_ms = 2_500;
+    assert_eq!(select_ready_tx_slot(&q, 5_000, true), Some(2));
+
+    // Urgent SOS_CANCEL beats everything, including long-held SOS_TX and Rescue DM.
+    q[1].used = true;
+    q[3].used = true;
+    q[3].tx_class = TxClass::SosEmergency;
+    q[3].tag = "SOS_CANCEL";
+    q[3].send_at_ms = 3_000;
+    assert_eq!(select_ready_tx_slot(&q, 5_000, true), Some(3));
+}
+
+/// `SA-R02` (`A4 = QS`) end-to-end `BenchApp` tests:
+/// - Part A: Long busy wait (>260 busy CAD checks saturating `cad_retries` at 255) STILL airs own
+///   `DISTRESS` when the channel clears, while non-QS `Local` frames still drop on the 5th busy check.
+/// - Part B: Trailing `Local` and `SosRescueDm` frames behind a persistently busy `QS`-held own
+///   `DISTRESS` NEVER starve (even under coarse 5 s polling steps on EU868_G1 where rendezvous is
+///   jammed and home is clear), and the held `DISTRESS` still airs once rendezvous clears.
+/// - Part C: Newer own `DISTRESS` (`Single` and `Pair`) supersedes older held `SOS_TX`/`SOS_KEY`
+///   without ever superseding relayed `DISTRESS`, `SOS_CANCEL`, `SOS_INTERR`, or `SosRescueDm`.
+/// - Part D: `cancel_sos_incident` purges held long-wait `SOS_TX`/`SOS_KEY` immediately so zero
+///   post-cancel `DISTRESS` airs, non-QS `SOS_CANCEL` retains 5th-busy drop, and rendezvous duty cap
+///   remains strictly enforced.
+#[test]
+fn sa_r02_own_distress_qs_long_busy_wait_non_starvation_and_supersede() {
+    use kestrel_core::open::{
+        parse_open_pre_verify, verify_open_signature, OPEN_KIND_DISTRESS, OPEN_KIND_DISTRESS_CANCEL,
+    };
+
+    const EU_G1_REGION_CODE: u8 = 3; // EU868_G1: home 868.100 MHz, rendezvous 869.525 MHz
+
+    type EuBenchApp = BenchApp<Bus, Con, Rng, Clk, Led, NoopDisplay, St>;
+
+    #[inline(never)]
+    fn make_eu_g1_app(seed: u8) -> (Rc<Sh>, EuBenchApp) {
+        let sh = Rc::new(Sh::default());
+        sh.now.set(1_000);
+        let mut st = St::default();
+        let _ = st.write("region.bin", &[EU_G1_REGION_CODE]);
+        let hw = Sx126xHardwareConfig {
+            cad_before_tx: true,
+            ..Sx126xHardwareConfig::default()
+        };
+        let app = BenchApp::init_persistent(
+            "T-DECK",
+            NodeRole::Client,
+            Bus(sh.clone()),
+            hw,
+            Con(sh.clone()),
+            Rng([seed; 32], 0),
+            Clk(sh.clone()),
+            Led,
+            NoopDisplay,
+            st,
+        );
+        (sh, app)
+    }
+
+    #[inline(never)]
+    fn rf_freq_reg_hz(freq_hz: u32) -> u32 {
+        (((u64::from(freq_hz)) << 25) / 32_000_000u64) as u32
+    }
+
+    // Part A: Long busy wait (>260 busy CAD checks crossing u8::MAX saturation) still airs own
+    // DISTRESS when the channel opens, while a non-QS Local frame still drops at the 5th busy check.
+    #[inline(never)]
+    fn sub_a_long_busy_wait_still_airs_and_local_drops_at_5th() {
+        let (sh, mut app) = make_eu_g1_app(0xA1);
+        // Drain any boot beacons first with clear channel.
+        sh.now.set(25_000);
+        for _ in 0..8 {
+            app.poll();
+            sh.now.set(sh.now.get() + 500);
+        }
+        let _ = take_tx(&sh);
+
+        // 1. Confirm non-QS Local frame still drops at 5th busy check (`cad_retries == 4`).
+        sh.cad_busy.set(true);
+        let t0 = sh.now.get();
+        let dummy_local = [0x4B, 0x53, 0x01, 0x00, 0xAA, 0xBB, 0xCC, 0xDD];
+        assert!(app.enqueue_tx_class(&dummy_local, t0, "LOCAL_NON_QS", TxClass::Local));
+        sh.out.borrow_mut().clear();
+        for _ in 0..6 {
+            app.drain_tx_queue(sh.now.get());
+            sh.now.set(sh.now.get() + 500);
+        }
+        assert!(
+            !app.tx_queue
+                .iter()
+                .any(|s| s.used && s.tag == "LOCAL_NON_QS"),
+            "non-QS Local frame must drop on 5th busy CAD check"
+        );
+        assert!(
+            sh.out
+                .borrow()
+                .contains("[KESTREL TX_ERR] tag=LOCAL_NON_QS err=ChannelBusy"),
+            "non-QS Local frame must log ChannelBusy TX_ERR on 5th busy check"
+        );
+        assert!(take_tx(&sh).is_empty());
+
+        // 2. Arm and activate SOS while channel stays continuously busy across 270 CAD attempts!
+        let arm_t = sh.now.get();
+        assert!(app.arm_sos_countdown(false, arm_t));
+        sh.now.set(arm_t + 10_500);
+        app.poll(); // activates SOS and enqueues SOS_TX
+        assert!(app.open_sos.is_distress_active());
+        assert!(
+            app.tx_queue
+                .iter()
+                .any(|s| s.used && s.tx_class.is_sos_emergency() && s.tag == "SOS_TX"),
+            "activated SOS must hold SOS_TX in tx_queue while busy"
+        );
+        sh.out.borrow_mut().clear();
+        // Drive 270 busy CAD retries (exceeding u8::MAX = 255!) without advancing open_sos schedule
+        // (calling drain_tx_queue directly at each deferred send_at_ms so the SAME frame is held).
+        for step in 0u32..270 {
+            let next_t = app
+                .tx_queue
+                .iter()
+                .find(|s| s.used && s.tag == "SOS_TX")
+                .map(|s| s.send_at_ms)
+                .expect("SOS_TX must remain held in tx_queue across 270 busy checks");
+            sh.now.set(next_t);
+            app.drain_tx_queue(next_t);
+            let after_t = app
+                .tx_queue
+                .iter()
+                .find(|s| s.used && s.tag == "SOS_TX")
+                .map(|s| s.send_at_ms)
+                .expect("SOS_TX must still remain held after busy check");
+            let defer_delta = after_t.saturating_sub(next_t);
+            if step >= 7 {
+                assert!(
+                    (2_000..=2_239).contains(&defer_delta),
+                    "long-hold QS backoff must stay bounded in 2000..=2239 ms, got {defer_delta}"
+                );
+            }
+        }
+        let held_retries = app
+            .tx_queue
+            .iter()
+            .find(|s| s.used && s.tag == "SOS_TX")
+            .map(|s| s.cad_retries)
+            .unwrap_or(0);
+        assert_eq!(
+            held_retries,
+            u8::MAX,
+            "cad_retries must saturate cleanly at u8::MAX without wrapping or dropping"
+        );
+        assert!(
+            !sh.out.borrow().contains("[KESTREL TX_ERR] tag=SOS_TX"),
+            "own SOS_TX must never log TX_ERR drop on ChannelBusy"
+        );
+        assert!(take_tx(&sh).is_empty());
+
+        // Channel finally clears -> long-held SOS_TX MUST transmit cleanly and verify!
+        sh.cad_busy.set(false);
+        let clear_t = app
+            .tx_queue
+            .iter()
+            .find(|s| s.used && s.tag == "SOS_TX")
+            .map(|s| s.send_at_ms)
+            .unwrap();
+        sh.now.set(clear_t);
+        app.drain_tx_queue(clear_t);
+        let txs = take_tx(&sh);
+        assert!(
+            txs.iter().any(|f| {
+                parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok_and(|p| {
+                    p.kind == OPEN_KIND_DISTRESS && verify_open_signature(&p, f).is_ok()
+                })
+            }),
+            "long-held own DISTRESS must transmit and verify once channel clears"
+        );
+        assert!(
+            !app.tx_queue.iter().any(|s| s.used && s.tag == "SOS_TX"),
+            "transmitted SOS_TX slot must clear after airing"
+        );
+
+        // 3. Companion SOS_KEY also holds past 5th busy CAD check and airs once channel clears.
+        sh.cad_busy.set(true);
+        let key_t = sh.now.get() + 500;
+        sh.now.set(key_t);
+        let res = app.current_distress_rf_resolution(key_t);
+        let dummy_key = [0x4B, 0x53, 0xEE, 0x01, 0xDE, 0xAD, 0xBE, 0xEF];
+        assert!(app.enqueue_open_distress_frame(&dummy_key, res, key_t, "SOS_KEY"));
+        for _ in 0..8 {
+            let next_t = app
+                .tx_queue
+                .iter()
+                .find(|s| s.used && s.tag == "SOS_KEY")
+                .map(|s| s.send_at_ms)
+                .expect("companion SOS_KEY must remain held past 5th busy check");
+            sh.now.set(next_t);
+            app.drain_tx_queue(next_t);
+        }
+        sh.cad_busy.set(false);
+        let key_clear_t = app
+            .tx_queue
+            .iter()
+            .find(|s| s.used && s.tag == "SOS_KEY")
+            .map(|s| s.send_at_ms)
+            .unwrap();
+        sh.now.set(key_clear_t);
+        app.drain_tx_queue(key_clear_t);
+        assert!(
+            take_tx(&sh).iter().any(|f| f.as_slice() == dummy_key),
+            "held companion SOS_KEY must air once channel clears"
+        );
+    }
+
+    // Part B: Head-of-line non-starvation behind a persistently busy SOS_TX (rendezvous jammed,
+    // home clear, polled in coarse 5 s steps larger than max QS backoff!).
+    #[inline(never)]
+    fn sub_b_non_starvation_of_trailing_frames_behind_held_sos() {
+        let (sh, mut app) = make_eu_g1_app(0xB2);
+        sh.now.set(25_000);
+        for _ in 0..8 {
+            app.poll();
+            sh.now.set(sh.now.get() + 500);
+        }
+        let _ = take_tx(&sh);
+
+        // Jam ONLY the EU868_G3 rendezvous frequency (869.525 MHz); leave EU868_G1 home (869.4625 MHz) clear!
+        let rend_reg = rf_freq_reg_hz(869_525_000);
+        sh.cad_busy.set(true);
+        sh.cad_busy_freq.set(rend_reg);
+
+        let arm_t = sh.now.get();
+        assert!(app.arm_sos_countdown(false, arm_t));
+        sh.now.set(arm_t + 10_500);
+        app.poll();
+        assert!(app.tx_queue.iter().any(|s| s.used && s.tag == "SOS_TX"));
+
+        // Enqueue 3 trailing Local frames on home channel behind the held SOS_TX.
+        let q_t = sh.now.get();
+        let f1 = [0x4B, 0x53, 0x11, 0x01, 0x01, 0x02, 0x03, 0x04];
+        let f2 = [0x4B, 0x53, 0x11, 0x02, 0x05, 0x06, 0x07, 0x08];
+        let f3 = [0x4B, 0x53, 0x11, 0x03, 0x09, 0x0A, 0x0B, 0x0C];
+        assert!(app.enqueue_tx_class(&f1, q_t, "TRAIL_1", TxClass::Local));
+        assert!(app.enqueue_tx_class(&f2, q_t, "TRAIL_2", TxClass::Local));
+        assert!(app.enqueue_tx_class(&f3, q_t, "TRAIL_3", TxClass::Local));
+
+        // Poll with COARSE 5,000 ms steps (> 2,239 ms max QS backoff!) so BOTH SOS_TX and trailing
+        // Local frames are ready on EVERY single tick. Without QS HoL yielding, SOS_TX would starve
+        // TRAIL_1..3 forever!
+        for _ in 0..12 {
+            let t = sh.now.get() + 5_000;
+            sh.now.set(t);
+            app.drain_tx_queue(t);
+        }
+        let sent_home = take_tx(&sh);
+        assert!(
+            sent_home.iter().any(|f| f.as_slice() == f1),
+            "TRAIL_1 behind persistently busy SOS_TX must not starve under coarse polls"
+        );
+        assert!(
+            sent_home.iter().any(|f| f.as_slice() == f2),
+            "TRAIL_2 behind persistently busy SOS_TX must not starve under coarse polls"
+        );
+        assert!(
+            sent_home.iter().any(|f| f.as_slice() == f3),
+            "TRAIL_3 behind persistently busy SOS_TX must not starve under coarse polls"
+        );
+        assert!(
+            app.tx_queue.iter().any(|s| s.used && s.tag == "SOS_TX"),
+            "held SOS_TX must still be queued while rendezvous remains jammed"
+        );
+
+        // Now unjam rendezvous -> held SOS_TX still airs!
+        sh.cad_busy.set(false);
+        let t_clear = sh.now.get() + 5_000;
+        sh.now.set(t_clear);
+        app.drain_tx_queue(t_clear);
+        let sent_sos = take_tx(&sh);
+        assert!(
+            sent_sos.iter().any(|f| {
+                parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok_and(|p| {
+                    p.kind == OPEN_KIND_DISTRESS && verify_open_signature(&p, f).is_ok()
+                })
+            }),
+            "held SOS_TX must air once rendezvous clears after yielding to trailing home traffic"
+        );
+    }
+
+    // Part C: Supersede older own SOS_TX/SOS_KEY (Single + Pair) while NEVER superseding relayed
+    // DISTRESS, SOS_CANCEL, SOS_INTERR, or SosRescueDm.
+    #[inline(never)]
+    fn sub_c_supersede_own_distress_never_bystanders() {
+        let (sh, mut app) = make_eu_g1_app(0xC3);
+        let t = 5_000u64;
+        sh.now.set(t);
+        let res = app.current_distress_rf_resolution(t);
+
+        let sos_v1 = [0x4B, 0x53, 0xA1, 0x01, 0x01, 0x01];
+        let key_v1 = [0x4B, 0x53, 0xA2, 0x01, 0x02, 0x02];
+        let relay_distress = [0x4B, 0x53, 0xB1, 0x01, 0x03, 0x03];
+        let rescue_dm = [0x4B, 0x53, 0xC1, 0x01, 0x04, 0x04];
+        let interr = [0x4B, 0x53, 0xD1, 0x01, 0x05, 0x05];
+        let cancel = [0x4B, 0x53, 0xE1, 0x01, 0x06, 0x06];
+
+        // Queue Pair v1 + bystanders.
+        assert!(app.enqueue_open_distress_frame(&sos_v1, res, t, "SOS_TX"));
+        assert!(app.enqueue_open_distress_frame(&key_v1, res, t + 300, "SOS_KEY"));
+        assert!(app.enqueue_tx_class(&relay_distress, t, "RELAY", TxClass::Relay));
+        assert!(app.enqueue_open_sos_frame(
+            &rescue_dm,
+            res,
+            t,
+            "SOS_DM_DATA",
+            TxClass::SosRescueDm
+        ));
+        assert!(app.enqueue_open_distress_frame(&interr, res, t, "SOS_INTERR"));
+        assert!(app.enqueue_open_distress_frame(&cancel, res, t, "SOS_CANCEL"));
+
+        // Pretend v1 has already been deferred 6 times.
+        for s in &mut app.tx_queue {
+            if s.used && matches!(s.tag, "SOS_TX" | "SOS_KEY") {
+                s.cad_retries = 6;
+            }
+        }
+        sh.out.borrow_mut().clear();
+
+        // Enqueue Pair v2 -> supersedes v1 SOS_TX & SOS_KEY; resets cad_retries to 0; preserves v2 pair.
+        let sos_v2 = [0x4B, 0x53, 0xA1, 0x02, 0x11, 0x11];
+        let key_v2 = [0x4B, 0x53, 0xA2, 0x02, 0x22, 0x22];
+        assert!(app.enqueue_open_distress_frame(&sos_v2, res, t + 30_000, "SOS_TX"));
+        assert!(app.enqueue_open_distress_frame(&key_v2, res, t + 30_300, "SOS_KEY"));
+
+        let sos_slots: Vec<_> = app
+            .tx_queue
+            .iter()
+            .filter(|s| s.used && s.tag == "SOS_TX")
+            .collect();
+        let key_slots: Vec<_> = app
+            .tx_queue
+            .iter()
+            .filter(|s| s.used && s.tag == "SOS_KEY")
+            .collect();
+        assert_eq!(sos_slots.len(), 1, "only newest SOS_TX may remain in queue");
+        assert_eq!(&sos_slots[0].buf[..sos_slots[0].len], &sos_v2);
+        assert_eq!(sos_slots[0].cad_retries, 0);
+        assert_eq!(
+            key_slots.len(),
+            1,
+            "only newest SOS_KEY may remain in queue"
+        );
+        assert_eq!(&key_slots[0].buf[..key_slots[0].len], &key_v2);
+        assert_eq!(key_slots[0].cad_retries, 0);
+        assert!(sh.out.borrow().contains("sos_qs_superseded"));
+
+        // All bystanders MUST remain completely untouched!
+        assert!(app
+            .tx_queue
+            .iter()
+            .any(|s| s.used && s.tag == "RELAY" && s.buf[..s.len] == relay_distress));
+        assert!(app
+            .tx_queue
+            .iter()
+            .any(|s| s.used && s.tag == "SOS_DM_DATA" && s.buf[..s.len] == rescue_dm));
+        assert!(app
+            .tx_queue
+            .iter()
+            .any(|s| s.used && s.tag == "SOS_INTERR" && s.buf[..s.len] == interr));
+        assert!(app
+            .tx_queue
+            .iter()
+            .any(|s| s.used && s.tag == "SOS_CANCEL" && s.buf[..s.len] == cancel));
+
+        // Enqueue Single v3 -> supersedes BOTH v2 SOS_TX AND stale v2 SOS_KEY (no orphan key!).
+        let sos_v3 = [0x4B, 0x53, 0xA1, 0x03, 0x33, 0x33];
+        assert!(app.enqueue_open_distress_frame(&sos_v3, res, t + 60_000, "SOS_TX"));
+        let sos_slots_3: Vec<_> = app
+            .tx_queue
+            .iter()
+            .filter(|s| s.used && s.tag == "SOS_TX")
+            .collect();
+        assert_eq!(sos_slots_3.len(), 1);
+        assert_eq!(&sos_slots_3[0].buf[..sos_slots_3[0].len], &sos_v3);
+        assert!(
+            !app.tx_queue.iter().any(|s| s.used && s.tag == "SOS_KEY"),
+            "newer Single SOS_TX must supersede stale companion SOS_KEY"
+        );
+        // Bystanders STILL untouched!
+        assert!(app.tx_queue.iter().any(|s| s.used && s.tag == "RELAY"));
+        assert!(app
+            .tx_queue
+            .iter()
+            .any(|s| s.used && s.tag == "SOS_DM_DATA"));
+        assert!(app.tx_queue.iter().any(|s| s.used && s.tag == "SOS_INTERR"));
+        assert!(app.tx_queue.iter().any(|s| s.used && s.tag == "SOS_CANCEL"));
+
+        // Fill remaining slots to 16/16 full queue: newer SOS_TX MUST supersede v3 in-place
+        // WITHOUT evicting any of the other 15 occupied slots!
+        let mut fill_idx = 0u8;
+        while app.tx_queue.iter().filter(|s| s.used).count() < MAX_PENDING_TX {
+            let f = [0x4B, 0x53, 0x77, fill_idx, 0x10, 0x20];
+            assert!(app.enqueue_tx_class(&f, t + 60_000, "FILL_LOCAL", TxClass::Local));
+            fill_idx = fill_idx.wrapping_add(1);
+        }
+        assert_eq!(
+            app.tx_queue.iter().filter(|s| s.used).count(),
+            MAX_PENDING_TX
+        );
+        let non_sos_before = app
+            .tx_queue
+            .iter()
+            .filter(|s| s.used && s.tag != "SOS_TX")
+            .count();
+        let sos_v4 = [0x4B, 0x53, 0xA1, 0x04, 0x44, 0x44];
+        assert!(app.enqueue_open_distress_frame(&sos_v4, res, t + 90_000, "SOS_TX"));
+        let non_sos_after = app
+            .tx_queue
+            .iter()
+            .filter(|s| s.used && s.tag != "SOS_TX")
+            .count();
+        assert_eq!(
+            non_sos_after, non_sos_before,
+            "full-queue supersede must reuse superseded SOS_TX slot without evicting bystanders"
+        );
+        assert!(app
+            .tx_queue
+            .iter()
+            .any(|s| s.used && s.tag == "SOS_TX" && s.buf[..s.len] == sos_v4));
+    }
+
+    // Part D: Cancel purges long-held QS SOS_TX immediately (zero post-cancel DISTRESS airs),
+    // non-QS SOS_CANCEL retains 5th-busy drop, and rendezvous duty cap remains strictly enforced.
+    #[inline(never)]
+    fn sub_d_cancel_purge_while_held_and_duty_cap_unchanged() {
+        let (sh, mut app) = make_eu_g1_app(0xD4);
+        sh.now.set(25_000);
+        for _ in 0..8 {
+            app.poll();
+            sh.now.set(sh.now.get() + 500);
+        }
+        let _ = take_tx(&sh);
+
+        sh.cad_busy.set(true);
+        let arm_t = sh.now.get();
+        assert!(app.arm_sos_countdown(false, arm_t));
+        sh.now.set(arm_t + 10_500);
+        app.poll();
+        // Hold SOS_TX across 8 busy checks into long-hold QS.
+        for _ in 0..8 {
+            let next_t = app
+                .tx_queue
+                .iter()
+                .find(|s| s.used && s.tag == "SOS_TX")
+                .map(|s| s.send_at_ms)
+                .expect("SOS_TX must be held");
+            sh.now.set(next_t);
+            app.drain_tx_queue(next_t);
+        }
+        assert!(app
+            .tx_queue
+            .iter()
+            .any(|s| s.used && s.tag == "SOS_TX" && s.cad_retries >= 8));
+
+        // Cancel incident while SOS_TX is held -> MUST purge SOS_TX immediately!
+        let cancel_t = sh.now.get() + 100;
+        sh.now.set(cancel_t);
+        assert!(app.cancel_sos_incident(cancel_t));
+        assert!(
+            !app.tx_queue
+                .iter()
+                .any(|s| s.used && matches!(s.tag, "SOS_TX" | "SOS_KEY")),
+            "cancel_sos_incident must immediately purge held QS SOS_TX/SOS_KEY"
+        );
+
+        // Unjam channel and poll -> ONLY DISTRESS_CANCEL airs, ZERO pre-cancel DISTRESS!
+        sh.cad_busy.set(false);
+        sh.now.set(cancel_t + 100);
+        app.poll();
+        app.poll();
+        let txs = take_tx(&sh);
+        assert!(
+            txs.iter().any(|f| {
+                parse_open_pre_verify(f, LORA_MAX_FRAME_LEN)
+                    .is_ok_and(|p| p.kind == OPEN_KIND_DISTRESS_CANCEL)
+            }),
+            "cancel frame must air after channel clears"
+        );
+        assert!(
+            !txs.iter().any(|f| {
+                parse_open_pre_verify(f, LORA_MAX_FRAME_LEN)
+                    .is_ok_and(|p| p.kind == OPEN_KIND_DISTRESS)
+            }),
+            "zero pre-cancel DISTRESS frames may air after cancel"
+        );
+
+        // Non-QS SOS_CANCEL retains standard 5th-busy-check drop (not accidentally exempted by QS).
+        sh.cad_busy.set(true);
+        let c_t = sh.now.get() + 5_000;
+        sh.now.set(c_t);
+        let c_res = app.current_distress_rf_resolution(c_t);
+        let dummy_cancel = [0x4B, 0x53, 0xE2, 0x01, 0x77, 0x77];
+        assert!(app.enqueue_open_distress_frame(&dummy_cancel, c_res, c_t, "SOS_CANCEL"));
+        sh.out.borrow_mut().clear();
+        for _ in 0..6 {
+            app.drain_tx_queue(sh.now.get());
+            sh.now.set(sh.now.get() + 500);
+        }
+        assert!(
+            !app.tx_queue.iter().any(|s| s.used && s.tag == "SOS_CANCEL"),
+            "non-QS SOS_CANCEL must retain standard 5th-busy drop"
+        );
+        assert!(
+            sh.out
+                .borrow()
+                .contains("[KESTREL TX_ERR] tag=SOS_CANCEL err=ChannelBusy"),
+            "non-QS SOS_CANCEL must log ChannelBusy TX_ERR on 5th busy check"
+        );
+        sh.cad_busy.set(false);
+
+        // Duty cap unchanged: exhaust EU868_G3 rendezvous hourly cap (360_000 ms) -> SOS_TX is
+        // still blocked by duty_cycle_exceeded (QS exempts CAD busy, never regulatory duty caps!).
+        let duty_t = sh.now.get() + 200_000;
+        sh.now.set(duty_t);
+        app.record_sos_rendezvous_tx_ms(duty_t, 360_000);
+        let res = app.current_distress_rf_resolution(duty_t);
+        let dummy_sos = [0x4B, 0x53, 0xF1, 0x01, 0x99, 0x99];
+        sh.out.borrow_mut().clear();
+        assert!(app.enqueue_open_distress_frame(&dummy_sos, res, duty_t, "SOS_TX"));
+        app.drain_tx_queue(duty_t);
+        assert!(
+            sh.out
+                .borrow()
+                .contains("[KESTREL WARN] duty_cycle_exceeded tag=SOS_TX"),
+            "QS must still strictly honor regulatory rendezvous duty cap"
+        );
+        assert!(take_tx(&sh).is_empty());
+    }
+
+    sub_a_long_busy_wait_still_airs_and_local_drops_at_5th();
+    sub_b_non_starvation_of_trailing_frames_behind_held_sos();
+    sub_c_supersede_own_distress_never_bystanders();
+    sub_d_cancel_purge_while_held_and_duty_cap_unchanged();
 }

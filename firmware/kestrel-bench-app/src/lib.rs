@@ -1580,6 +1580,127 @@ impl TxClass {
     }
 }
 
+/// `SA-R02` (`A4 = QS`): Returns `true` iff a TX queue slot holds an own `DISTRESS` or companion
+/// `DISTRESS_KEY` frame (`SOS_TX` / `SOS_KEY`) governed by queue-with-supersede. Relayed
+/// `DISTRESS`, `DISTRESS_CANCEL`, interrogate replies, rescue DMs, and ordinary traffic are
+/// strictly excluded.
+#[inline]
+fn is_own_distress_qs_slot(tx_class: TxClass, tag: &str) -> bool {
+    tx_class.is_sos_emergency() && matches!(tag, "SOS_TX" | "SOS_KEY")
+}
+
+/// `SA-R02` (`A4 = QS`): Returns `true` iff a queued own `DISTRESS` (`SOS_TX` / `SOS_KEY`) has
+/// already exhausted its initial `MAX_CAD_DEFERRALS` window and entered long-hold QS.
+#[inline]
+fn is_qs_long_held(slot: &PendingTx) -> bool {
+    is_own_distress_qs_slot(slot.tx_class, slot.tag) && slot.cad_retries >= MAX_CAD_DEFERRALS
+}
+
+/// `SA-R02` (`A4 = QS`): Returns `true` iff an incoming frame must supersede an existing queued
+/// slot so only the newest own `DISTRESS` build holds a queue slot.
+/// - A newer `SOS_TX` supersedes any older queued `SOS_TX` and any stale companion `SOS_KEY`.
+/// - A newer `SOS_KEY` supersedes any older queued `SOS_KEY` (preserving its paired `SOS_TX`).
+/// - Relayed `DISTRESS` (`TxClass::Relay`), `SOS_CANCEL`, `SOS_INTERR`, rescue DMs, and ordinary
+///   traffic are never superseded.
+#[inline]
+fn qs_supersedes_slot(
+    incoming_class: TxClass,
+    incoming_tag: &str,
+    existing_class: TxClass,
+    existing_tag: &str,
+) -> bool {
+    if !incoming_class.is_sos_emergency() || !existing_class.is_sos_emergency() {
+        return false;
+    }
+    match incoming_tag {
+        "SOS_TX" => matches!(existing_tag, "SOS_TX" | "SOS_KEY"),
+        "SOS_KEY" => existing_tag == "SOS_KEY",
+        _ => false,
+    }
+}
+
+/// `SA-R02` (`A4 = QS`): Compute CAD `ChannelBusy` deferral delay in milliseconds.
+/// - Initial retries (`cad_retries < MAX_CAD_DEFERRALS`): `120 + jitter_ms` (`120..359 ms`).
+/// - Long-hold QS retries (`cad_retries >= MAX_CAD_DEFERRALS`, own `SOS_TX` / `SOS_KEY` only):
+///   bounded exponential backoff `min(250 << (cad_retries - 4), 2_000) + jitter_ms`
+///   (`250..2_239 ms`) so persistent congestion avoids tight retune spin while airing promptly
+///   once the channel clears.
+#[inline]
+const fn cad_defer_ms(cad_retries: u8, jitter_ms: u64) -> u64 {
+    if cad_retries < MAX_CAD_DEFERRALS {
+        120u64.saturating_add(jitter_ms)
+    } else {
+        let shift = cad_retries.saturating_sub(MAX_CAD_DEFERRALS);
+        let clamped = if shift > 3 { 3 } else { shift };
+        (250u64 << clamped).saturating_add(jitter_ms)
+    }
+}
+
+/// Select the next ready TX slot from `tx_queue` (`F-13` + `SA-R02`):
+/// 1. Urgent / fresh `SosEmergency` (`SOS_CANCEL`, `SOS_INTERR`, or own `SOS_TX`/`SOS_KEY` with
+///    `cad_retries < MAX_CAD_DEFERRALS`), earliest `send_at_ms` first.
+/// 2. Ready `SosRescueDm`, earliest `send_at_ms` first (so a long-held `QS` beacon never starves
+///    a live rescue DM exchange behind it).
+/// 3. Between a ready long-held `QS` own `DISTRESS` (`cad_retries >= MAX_CAD_DEFERRALS`) and a
+///    ready non-SOS frame (`allow_non_sos`), pick whichever has the earlier `send_at_ms` (ties go
+///    to `QS` own `DISTRESS`). Every busy deferral advances the `QS` slot's `send_at_ms`, so
+///    trailing frames always make progress without starving the held `DISTRESS`.
+fn select_ready_tx_slot(
+    tx_queue: &[PendingTx; MAX_PENDING_TX],
+    now: u64,
+    allow_non_sos: bool,
+) -> Option<usize> {
+    let mut first_urgent: Option<usize> = None;
+    let mut best_qs_held: Option<(usize, u64)> = None;
+    let mut first_rescue_dm: Option<usize> = None;
+    let mut first_other: Option<usize> = None;
+    let mut oldest_other: Option<(usize, u64)> = None;
+
+    for (i, slot) in tx_queue.iter().enumerate() {
+        if !slot.used || now < slot.send_at_ms {
+            continue;
+        }
+        if slot.tx_class.is_sos_emergency() {
+            if is_qs_long_held(slot) {
+                if best_qs_held.is_none_or(|(_, t)| slot.send_at_ms < t) {
+                    best_qs_held = Some((i, slot.send_at_ms));
+                }
+            } else if first_urgent.is_none() {
+                first_urgent = Some(i);
+            }
+        } else if slot.tx_class.is_sos_rescue_dm() {
+            if first_rescue_dm.is_none() {
+                first_rescue_dm = Some(i);
+            }
+        } else if allow_non_sos {
+            if first_other.is_none() {
+                first_other = Some(i);
+            }
+            if oldest_other.is_none_or(|(_, t)| slot.send_at_ms < t) {
+                oldest_other = Some((i, slot.send_at_ms));
+            }
+        }
+    }
+
+    if first_urgent.is_some() {
+        return first_urgent;
+    }
+    if first_rescue_dm.is_some() {
+        return first_rescue_dm;
+    }
+    match (best_qs_held, oldest_other) {
+        (Some((q_idx, q_at)), Some((o_idx, o_at))) => {
+            if o_at < q_at {
+                Some(o_idx)
+            } else {
+                Some(q_idx)
+            }
+        }
+        (Some((q_idx, _)), None) => Some(q_idx),
+        (None, _) => first_other,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HsStartResult {
     Sent,
@@ -7817,6 +7938,30 @@ impl<
                 return false;
             }
         }
+        // `SA-R02` (`A4 = QS`): Supersede any older queued own `DISTRESS` (`SOS_TX` / `SOS_KEY`)
+        // before slot allocation so only the newest own build waits (rolling back any held grant;
+        // never superseding relayed `DISTRESS`, `SOS_CANCEL`, `SOS_INTERR`, or rescue DMs).
+        if is_own_distress_qs_slot(tx_class, tag) {
+            for slot in &mut self.tx_queue {
+                if slot.used && qs_supersedes_slot(tx_class, tag, slot.tx_class, slot.tag) {
+                    let old_tag = slot.tag;
+                    let old_retries = slot.cad_retries;
+                    if slot.relay_grant != RelayGrant::None {
+                        if let Some(old_frame) = slot.buf.get(..slot.len) {
+                            let _ = self.node.rollback_relay_grant(old_frame, slot.relay_grant);
+                        }
+                    }
+                    *slot = PendingTx::empty();
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL OPEN] sos_qs_superseded old_tag={} new_tag={} cad_retries={}",
+                        old_tag,
+                        tag,
+                        old_retries
+                    );
+                }
+            }
+        }
         for slot in &mut self.tx_queue {
             if !slot.used {
                 slot.used = true;
@@ -7924,29 +8069,8 @@ impl<
         if !self.ble_only && !self.region_configured && !sos_assumed_rf_ok {
             return;
         }
-        let mut ready_idx = None;
-        for (i, slot) in self.tx_queue.iter().enumerate() {
-            if slot.used && now >= slot.send_at_ms && slot.tx_class.is_sos_emergency() {
-                ready_idx = Some(i);
-                break;
-            }
-        }
-        if ready_idx.is_none() {
-            for (i, slot) in self.tx_queue.iter().enumerate() {
-                if slot.used && now >= slot.send_at_ms && slot.tx_class.is_sos_rescue_dm() {
-                    ready_idx = Some(i);
-                    break;
-                }
-            }
-        }
-        if ready_idx.is_none() && (self.ble_only || self.region_configured) {
-            for (i, slot) in self.tx_queue.iter().enumerate() {
-                if slot.used && now >= slot.send_at_ms {
-                    ready_idx = Some(i);
-                    break;
-                }
-            }
-        }
+        let ready_idx =
+            select_ready_tx_slot(&self.tx_queue, now, self.ble_only || self.region_configured);
         if let Some(idx) = ready_idx {
             let mut copy = [0u8; LORA_MAX_FRAME_LEN];
             let (
@@ -8215,6 +8339,7 @@ impl<
                     None
                 };
                 self.led.set(true);
+                let is_own_distress_qs = is_own_distress_qs_slot(tx_class, tag);
                 match self.radio.transmit(frame) {
                     Ok(()) => {
                         // Security (KA-01, KA-41, A5/R-03): record actual TX airtime on TX-done for
@@ -8265,14 +8390,16 @@ impl<
                             self.radio.tx_count()
                         );
                     }
-                    Err(RadioError::ChannelBusy) if cad_retries < MAX_CAD_DEFERRALS => {
+                    Err(RadioError::ChannelBusy)
+                        if cad_retries < MAX_CAD_DEFERRALS || is_own_distress_qs =>
+                    {
                         let mut rb = [0u8; 2];
                         let jitter = if self.rng.fill_bytes(&mut rb).is_ok() {
                             u64::from(u16::from_le_bytes(rb) % 240)
                         } else {
                             80
                         };
-                        let defer_ms = 120u64.saturating_add(jitter);
+                        let defer_ms = cad_defer_ms(cad_retries, jitter);
                         if let Some(slot) = self.tx_queue.get_mut(idx) {
                             slot.used = true;
                             slot.tx_class = tx_class;
