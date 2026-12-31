@@ -5916,8 +5916,8 @@ fn pr51_middle_way_node_write_trng_double_fault_interrogate_and_cancel() {
 fn p0_1_persist_retry_async_durability_pending_clean_fault_timeout_and_revert() {
     use kestrel_hal::WriteDurabilityState;
     use kestrel_node::open_sos::{
-        PersistRetryOutcome, PersistedOpenState, OPEN_SOS_STORAGE_KEY, PERSIST_RETRY_BACKOFFS_MS,
-        PERSIST_RETRY_FLUSH_TIMEOUT_MS, PERSIST_RETRY_MAX_ATTEMPTS,
+        CancelFlushOutcome, PersistRetryOutcome, PersistedOpenState, OPEN_SOS_STORAGE_KEY,
+        PERSIST_RETRY_BACKOFFS_MS, PERSIST_RETRY_FLUSH_TIMEOUT_MS, PERSIST_RETRY_MAX_ATTEMPTS,
     };
 
     struct AsyncDurabilityStore {
@@ -6200,6 +6200,21 @@ fn p0_1_persist_retry_async_durability_pending_clean_fault_timeout_and_revert() 
     assert!(eng2.has_active_on_disk());
     assert_eq!(eng2.cancel_incident(tc + 100, &mut st2), Ok(true));
     assert!(!eng2.is_persist_retry_awaiting_flush());
+    assert!(eng2.is_cancel_awaiting_flush());
+    assert!(
+        eng2.has_active_on_disk(),
+        "Pending cancel flush must retain has_active_on_disk until Clean + read-back"
+    );
+    assert_eq!(
+        eng2.poll_cancel_flush(tc + 150, &st2),
+        CancelFlushOutcome::AwaitingFlush
+    );
+    st2.durability = WriteDurabilityState::Clean;
+    assert_eq!(
+        eng2.poll_cancel_flush(tc + 200, &st2),
+        CancelFlushOutcome::Saved
+    );
+    assert!(!eng2.is_cancel_awaiting_flush());
     assert_eq!(eng2.persist_retry_next_ms(), 0);
     assert!(!eng2.has_active_on_disk());
     let rec2 =
@@ -6218,6 +6233,7 @@ fn p0_1_persist_retry_async_durability_pending_clean_fault_timeout_and_revert() 
 #[test]
 fn honest_cancel_state_keeps_active_on_disk_on_write_error_or_faulted_durability() {
     use kestrel_hal::WriteDurabilityState;
+    use kestrel_node::open_sos::{CancelFlushOutcome, PERSIST_RETRY_FLUSH_TIMEOUT_MS};
     use std::collections::HashMap;
 
     struct CancelTestStore {
@@ -6287,16 +6303,81 @@ fn honest_cancel_state_keeps_active_on_disk_on_write_error_or_faulted_durability
         "Faulted durability at cancel time must keep has_active_on_disk() == true even if mirror write returned Ok"
     );
 
-    // 3. Healthy SOS -> write Ok and Clean/Pending -> has_active_on_disk cleared; mark_active_on_disk restores it.
+    // 3. Healthy SOS -> write Ok and Clean -> has_active_on_disk cleared immediately;
+    //    Pending -> stays active_on_disk + awaiting flush until Clean/Faulted/timeout/read-back.
     let mut st3 = CancelTestStore::new();
     let mut eng3 = OpenSosEngine::new();
     eng3.activate_incident([0x33; 8], false, 1_000, &mut st3)
         .expect("activate 3");
-    st3.durability = WriteDurabilityState::Pending;
+    st3.durability = WriteDurabilityState::Clean;
     assert_eq!(eng3.cancel_incident(2_000, &mut st3), Ok(true));
+    assert!(!eng3.is_cancel_awaiting_flush());
     assert!(!eng3.has_active_on_disk());
     eng3.mark_active_on_disk();
     assert!(eng3.has_active_on_disk());
+
+    // 3b. Pending cancel -> Faulted resolves Failed and retains has_active_on_disk.
+    let mut st_fault = CancelTestStore::new();
+    let mut eng_fault = OpenSosEngine::new();
+    eng_fault
+        .activate_incident([0x34; 8], false, 1_000, &mut st_fault)
+        .expect("activate 3b");
+    st_fault.durability = WriteDurabilityState::Pending;
+    assert_eq!(eng_fault.cancel_incident(2_000, &mut st_fault), Ok(true));
+    assert!(eng_fault.is_cancel_awaiting_flush());
+    assert!(eng_fault.has_active_on_disk());
+    assert_eq!(
+        eng_fault.poll_cancel_flush(2_500, &st_fault),
+        CancelFlushOutcome::AwaitingFlush
+    );
+    st_fault.durability = WriteDurabilityState::Faulted;
+    assert_eq!(
+        eng_fault.poll_cancel_flush(3_000, &st_fault),
+        CancelFlushOutcome::Failed
+    );
+    assert!(!eng_fault.is_cancel_awaiting_flush());
+    assert!(eng_fault.has_active_on_disk());
+
+    // 3c. Pending cancel stuck past PERSIST_RETRY_FLUSH_TIMEOUT_MS resolves Failed.
+    let mut st_timeout = CancelTestStore::new();
+    let mut eng_timeout = OpenSosEngine::new();
+    eng_timeout
+        .activate_incident([0x35; 8], false, 1_000, &mut st_timeout)
+        .expect("activate 3c");
+    st_timeout.durability = WriteDurabilityState::Pending;
+    assert_eq!(
+        eng_timeout.cancel_incident(2_000, &mut st_timeout),
+        Ok(true)
+    );
+    assert_eq!(
+        eng_timeout.poll_cancel_flush(2_000 + PERSIST_RETRY_FLUSH_TIMEOUT_MS - 1, &st_timeout),
+        CancelFlushOutcome::AwaitingFlush
+    );
+    assert_eq!(
+        eng_timeout.poll_cancel_flush(2_000 + PERSIST_RETRY_FLUSH_TIMEOUT_MS, &st_timeout),
+        CancelFlushOutcome::Failed
+    );
+    assert!(!eng_timeout.is_cancel_awaiting_flush());
+    assert!(eng_timeout.has_active_on_disk());
+
+    // 3d. Pending cancel -> Clean but read-back still shows incident_active=true resolves Failed.
+    let mut st_stale = CancelTestStore::new();
+    let mut eng_stale = OpenSosEngine::new();
+    eng_stale
+        .activate_incident([0x36; 8], false, 1_000, &mut st_stale)
+        .expect("activate 3d");
+    let active_bytes = st_stale.map.get(OPEN_SOS_STORAGE_KEY).cloned().unwrap();
+    st_stale.durability = WriteDurabilityState::Pending;
+    assert_eq!(eng_stale.cancel_incident(2_000, &mut st_stale), Ok(true));
+    st_stale
+        .map
+        .insert(OPEN_SOS_STORAGE_KEY.to_string(), active_bytes);
+    st_stale.durability = WriteDurabilityState::Clean;
+    assert_eq!(
+        eng_stale.poll_cancel_flush(3_000, &st_stale),
+        CancelFlushOutcome::Failed
+    );
+    assert!(eng_stale.has_active_on_disk());
 
     // 4. Pure RAM-only ephemeral SOS (never wrote active to flash) -> cancel on Faulted store leaves
     //    has_active_on_disk() == false and performs zero flash writes.

@@ -13125,9 +13125,16 @@ impl<
                                 SosArmState::Countdown { .. } => "countdown",
                                 SosArmState::Active => "active",
                             };
+                            let cancel_save_s = if self.open_sos.is_cancel_awaiting_flush() {
+                                "saving"
+                            } else if !st.incident_active && self.open_sos.has_active_on_disk() {
+                                "unsaved"
+                            } else {
+                                "saved"
+                            };
                             let _ = write!(
                                 reply_buf,
-                                "ok open hw_band={} gen={} ep={} active={} test={} arm={} alarms={} rx={} relay_q={}",
+                                "ok open hw_band={} gen={} ep={} active={} test={} arm={} alarms={} rx={} relay_q={} cancel_save={}",
                                 self.hw_band.as_str(),
                                 st.open_id_gen,
                                 st.open_epoch,
@@ -13136,7 +13143,8 @@ impl<
                                 arm_s,
                                 u8::from(self.open_inbox.has_active_alarm()),
                                 self.open_inbox.total_rx(),
-                                self.open_sos.pending_relay_count()
+                                self.open_sos.pending_relay_count(),
+                                cancel_save_s
                             );
                         }
                         "open_tx" => {
@@ -13199,7 +13207,9 @@ impl<
                         }
                         "sos_cancel" => {
                             if self.cancel_sos_incident(now) {
-                                if self.open_sos.has_active_on_disk() {
+                                if self.open_sos.is_cancel_awaiting_flush() {
+                                    let _ = write!(reply_buf, "ok sos_cancelled saving");
+                                } else if self.open_sos.has_active_on_disk() {
                                     let _ = write!(reply_buf, "ok sos_cancelled unsaved");
                                 } else {
                                     let _ = write!(reply_buf, "ok sos_cancelled");
@@ -17575,20 +17585,42 @@ impl<
             .cancel_incident(now, &mut self.storage)
             .unwrap_or(false);
         if cancelled {
-            // AU-01 (option b) + honest cancel state: mirror `incident_active = false` across
+            // AU-01 (option b) + honest cancel durability: mirror `incident_active = false` across
             // both dual-slot banks whenever healthy OR whenever `open_sos.bin` on flash held
             // `incident_active = true` (boot-resume fault, activation commit fail, partial
-            // persist-retry write, or late flush-fault revert). Pure RAM-only ephemeral
-            // activations that never wrote active SOS to flash skip commit and never cry wolf.
-            let mut cancel_not_saved = false;
+            // persist-retry write, or late flush-fault revert). On async mirrored-flash backends
+            // (`WriteDurabilityState::Pending`), keep `ACTIVE_ON_DISK` set and display an interim
+            // `"CANCEL SAVING"` notice until `poll_open_sos_persist_retry` confirms `Clean` +
+            // read-back (or surfaces `"CANCEL NOT SAVED: may resume on restart"` on `Faulted` /
+            // timeout). Pure RAM-only ephemeral activations that never wrote active SOS to flash
+            // skip commit and never cry wolf.
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum CancelSaveState {
+                Saved,
+                Saving,
+                NotSaved,
+            }
+            let mut save_state = CancelSaveState::Saved;
             if needed_clear_write {
-                let write_cleared = !self.open_sos.has_active_on_disk();
+                let write_clean = !self.open_sos.has_active_on_disk()
+                    && !self.open_sos.is_cancel_awaiting_flush();
+                let write_pending = self.open_sos.is_cancel_awaiting_flush();
                 let commit_ok = self.storage.commit_dual_slot().is_ok();
-                let durability_faulted = self.storage.write_durability_state()
-                    == kestrel_hal::WriteDurabilityState::Faulted;
-                if !write_cleared || !commit_ok || durability_faulted {
+                let durability = self.storage.write_durability_state();
+                if (!write_clean && !write_pending)
+                    || !commit_ok
+                    || durability == kestrel_hal::WriteDurabilityState::Faulted
+                {
+                    self.open_sos.clear_cancel_awaiting_flush();
                     self.open_sos.mark_active_on_disk();
-                    cancel_not_saved = true;
+                    save_state = CancelSaveState::NotSaved;
+                } else if write_pending || durability == kestrel_hal::WriteDurabilityState::Pending
+                {
+                    self.open_sos.begin_cancel_awaiting_flush(now);
+                    save_state = CancelSaveState::Saving;
+                } else {
+                    self.open_sos.clear_cancel_awaiting_flush();
+                    save_state = CancelSaveState::Saved;
                 }
             }
             if let Some(prev_id) = prev_est {
@@ -17615,24 +17647,35 @@ impl<
             self.sos_arm = SosArmState::Idle;
             self.enforce_sos_leaf_role();
             self.display_dirty = true;
-            if cancel_not_saved {
-                self.set_headline("CANCEL NOT SAVED");
-                self.set_last_msg("CANCEL NOT SAVED: may resume on restart");
-                let _ = writeln!(
-                    ConsoleWriter(&mut self.console),
-                    "[KESTREL WARN] sos_cancel_not_saved reason=storage_write_or_fault"
-                );
-                let _ = writeln!(
-                    ConsoleWriter(&mut self.console),
-                    "[KESTREL OPEN] sos_incident_cancelled persisted=false"
-                );
-            } else {
-                self.set_headline("SOS CANCELLED");
-                self.set_last_msg("SOS CANCELLED");
-                let _ = writeln!(
-                    ConsoleWriter(&mut self.console),
-                    "[KESTREL OPEN] sos_incident_cancelled"
-                );
+            match save_state {
+                CancelSaveState::NotSaved => {
+                    self.set_headline("CANCEL NOT SAVED");
+                    self.set_last_msg("CANCEL NOT SAVED: may resume on restart");
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL WARN] sos_cancel_not_saved reason=storage_write_or_fault"
+                    );
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL OPEN] sos_incident_cancelled persisted=false"
+                    );
+                }
+                CancelSaveState::Saving => {
+                    self.set_headline("CANCEL SAVING");
+                    self.set_last_msg("CANCEL SAVING: WAIT BEFORE POWER OFF");
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL OPEN] sos_incident_cancelled persisted=pending"
+                    );
+                }
+                CancelSaveState::Saved => {
+                    self.set_headline("SOS CANCELLED");
+                    self.set_last_msg("SOS CANCELLED");
+                    let _ = writeln!(
+                        ConsoleWriter(&mut self.console),
+                        "[KESTREL OPEN] sos_incident_cancelled"
+                    );
+                }
             }
         }
         cancelled
@@ -18158,6 +18201,32 @@ impl<
     #[inline(never)]
     fn poll_open_sos_persist_retry(&mut self, now: u64) {
         if !self.storage.is_persistent() {
+            return;
+        }
+        // Poll async physical durability for an in-flight cancel clear-write EVEN IF `storage_ok`
+        // was cleared by an unrelated KENC flush fault so `"CANCEL SAVING"` always resolves to
+        // either `"SOS CANCELLED"` (on `Clean` + read-back) or `"CANCEL NOT SAVED: may resume on
+        // restart"` (on `Faulted`, timeout, or read-back mismatch).
+        if !self.open_sos.is_distress_active() && self.open_sos.is_cancel_awaiting_flush() {
+            match self.open_sos.poll_cancel_flush(now, &self.storage) {
+                kestrel_node::open_sos::CancelFlushOutcome::Idle
+                | kestrel_node::open_sos::CancelFlushOutcome::AwaitingFlush => {}
+                kestrel_node::open_sos::CancelFlushOutcome::Saved => {
+                    self.set_headline("SOS CANCELLED");
+                    self.set_last_msg("SOS CANCELLED");
+                    self.display_dirty = true;
+                    self.console
+                        .write_str("[KESTREL OPEN] sos_cancel_persisted\r\n");
+                }
+                kestrel_node::open_sos::CancelFlushOutcome::Failed => {
+                    self.set_headline("CANCEL NOT SAVED");
+                    self.set_last_msg("CANCEL NOT SAVED: may resume on restart");
+                    self.display_dirty = true;
+                    self.console.write_str(
+                        "[KESTREL WARN] sos_cancel_not_saved reason=flush_fault_or_timeout\r\n",
+                    );
+                }
+            }
             return;
         }
         if !self.storage_ok {

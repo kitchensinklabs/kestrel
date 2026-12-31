@@ -281,7 +281,11 @@ fn take_tx(sh: &Rc<Sh>) -> Vec<Vec<u8>> {
     core::mem::take(&mut *sh.tx.borrow_mut())
 }
 
-fn pair_comp(app: &mut A, sh: &Rc<Sh>, seed: u8) -> CompanionSession {
+fn pair_comp<S: PersistentStorage>(
+    app: &mut BenchApp<Bus, Con, Rng, Clk, Led, NoopDisplay, S>,
+    sh: &Rc<Sh>,
+    seed: u8,
+) -> CompanionSession {
     let _ = app.open_enroll_window();
     sh.out.borrow_mut().clear();
     let mut hs =
@@ -355,7 +359,12 @@ fn pair_comp(app: &mut A, sh: &Rc<Sh>, seed: u8) -> CompanionSession {
     sess
 }
 
-fn comp_cmd(app: &mut A, sh: &Rc<Sh>, sess: &mut CompanionSession, cmd: &str) -> String {
+fn comp_cmd<S: PersistentStorage>(
+    app: &mut BenchApp<Bus, Con, Rng, Clk, Led, NoopDisplay, S>,
+    sh: &Rc<Sh>,
+    sess: &mut CompanionSession,
+    cmd: &str,
+) -> String {
     sh.out.borrow_mut().clear();
     let mut enc = [0u8; 320];
     let n = sess.encrypt_message(cmd.as_bytes(), &mut enc).unwrap();
@@ -9574,9 +9583,19 @@ fn p0_1_bench_app_nrf_mpsl_persist_retry_durability_pending_clean_fault_and_reve
         assert!(app.cancel_sos_incident(t_retry + 100));
         assert!(!app.open_sos.is_distress_active());
         assert!(!app.open_sos.is_persist_retry_awaiting_flush());
+        assert!(app.open_sos.is_cancel_awaiting_flush());
+        assert!(app.open_sos.has_active_on_disk());
+        assert_eq!(headline_str(&app), "CANCEL SAVING");
 
-        // Mirror flushes cleanly -> rebooting from physical flash MUST NOT resurrect cancelled SOS!
+        // Mirror flushes cleanly -> poll() confirms Saved, clears ACTIVE_ON_DISK, shows
+        // "SOS CANCELLED", and rebooting from physical flash MUST NOT resurrect cancelled SOS!
         f.borrow_mut().simulate_flush_clean();
+        sh.now.set(t_retry + 200);
+        app.poll();
+        assert!(!app.open_sos.is_cancel_awaiting_flush());
+        assert!(!app.open_sos.has_active_on_disk());
+        assert_eq!(headline_str(&app), "SOS CANCELLED");
+        assert_eq!(last_msg_str(&app), "SOS CANCELLED");
         let f_reboot = MpslSimState::new();
         f_reboot
             .borrow_mut()
@@ -9656,12 +9675,170 @@ fn p0_1_bench_app_nrf_mpsl_persist_retry_durability_pending_clean_fault_and_reve
         );
     }
 
+    #[inline(never)]
+    fn sub_f_cancel_while_pending_then_late_flush_fault_clean_and_timeout(drop_storage_ok: bool) {
+        // Exact @claude-kestrel PR #58 probe:
+        // 1. SOS activated and flushed Clean to physical flash.
+        // 2. Cancel while MPSL flash write is Pending -> interim "CANCEL SAVING", ACTIVE_ON_DISK kept,
+        //    companion sos_cancel returns "ok sos_cancelled saving" and open_status "cancel_save=saving".
+        // 3. simulate_flush_fault() -> poll() resolves to "CANCEL NOT SAVED: may resume on restart",
+        //    ACTIVE_ON_DISK stays true, open_status reports "cancel_save=unsaved" (even if storage_ok=false).
+        // 4. Reboot from physical flash resumes the older saved SOS (matching the honest warning!).
+        let f = MpslSimState::new();
+        let sh = Rc::new(Sh::default());
+        sh.now.set(1_000);
+        let mut app = boot_app_on_mpsl(
+            f.clone(),
+            sh.clone(),
+            if drop_storage_ok { 0x71 } else { 0x72 },
+        );
+        f.borrow_mut().enable_mpsl();
+
+        assert!(app.arm_sos_countdown(false, 2_000));
+        sh.now.set(13_000);
+        app.poll();
+        assert!(app.open_sos.is_distress_active());
+        f.borrow_mut().simulate_flush_clean();
+
+        // Cancel while MPSL mirror write leaves durability == Pending.
+        sh.out.borrow_mut().clear();
+        sh.now.set(15_000);
+        assert!(app.cancel_sos_incident(15_000));
+        assert!(!app.open_sos.is_distress_active());
+        assert!(app.open_sos.is_cancel_awaiting_flush());
+        assert!(
+            app.open_sos.has_active_on_disk(),
+            "Pending cancel MUST keep has_active_on_disk() == true until Clean"
+        );
+        assert_eq!(headline_str(&app), "CANCEL SAVING");
+        assert_eq!(last_msg_str(&app), "CANCEL SAVING: WAIT BEFORE POWER OFF");
+        assert!(sh
+            .out
+            .borrow()
+            .contains("[KESTREL OPEN] sos_incident_cancelled persisted=pending"));
+
+        // Polling while still Pending before timeout keeps "CANCEL SAVING".
+        sh.now.set(16_000);
+        app.poll();
+        assert!(app.open_sos.is_cancel_awaiting_flush());
+        assert_eq!(headline_str(&app), "CANCEL SAVING");
+
+        // Late MPSL flush fault arrives (optionally with storage_ok already cleared by another write).
+        f.borrow_mut().simulate_flush_fault();
+        if drop_storage_ok {
+            app.storage_ok = false;
+        }
+        sh.out.borrow_mut().clear();
+        sh.now.set(17_000);
+        app.poll();
+        assert!(!app.open_sos.is_cancel_awaiting_flush());
+        assert!(
+            app.open_sos.has_active_on_disk(),
+            "late flush fault after Pending cancel must keep has_active_on_disk() == true"
+        );
+        assert_eq!(headline_str(&app), "CANCEL NOT SAVED");
+        assert_eq!(
+            last_msg_str(&app),
+            "CANCEL NOT SAVED: may resume on restart"
+        );
+        assert!(sh.out.borrow().contains("sos_cancel_not_saved"));
+
+        // Reboot from physical flash resumes the older saved active record.
+        let f_reboot = MpslSimState::new();
+        f_reboot
+            .borrow_mut()
+            .physical
+            .copy_from_slice(&f.borrow().physical);
+        let sh2 = Rc::new(Sh::default());
+        sh2.now.set(1_000);
+        let app2 = boot_app_on_mpsl(f_reboot, sh2, 0x73);
+        assert!(
+            app2.open_sos.is_distress_active(),
+            "reboot after Pending-cancel flush fault resumes saved SOS (matching CANCEL NOT SAVED warning)"
+        );
+    }
+
+    #[inline(never)]
+    fn sub_g_cancel_while_pending_timeout_and_companion_replies() {
+        // 1. Stuck Pending past 10 s timeout transitions "CANCEL SAVING" -> "CANCEL NOT SAVED".
+        let f = MpslSimState::new();
+        let sh = Rc::new(Sh::default());
+        sh.now.set(1_000);
+        let mut app = boot_app_on_mpsl(f.clone(), sh.clone(), 0x74);
+        let mut comp = pair_comp(&mut app, &sh, 0x75);
+        f.borrow_mut().enable_mpsl();
+        assert!(app.arm_sos_countdown(false, 2_000));
+        sh.now.set(13_000);
+        app.poll();
+        f.borrow_mut().simulate_flush_clean();
+
+        // Bonded companion `sos_cancel` while MPSL flush is Pending -> "ok sos_cancelled saving"!
+        sh.now.set(15_000);
+        let rep = comp_cmd(&mut app, &sh, &mut comp, "sos_cancel");
+        assert_eq!(
+            rep, "ok sos_cancelled saving",
+            "Pending cancel must reply 'ok sos_cancelled saving' to companion"
+        );
+        let st_saving = comp_cmd(&mut app, &sh, &mut comp, "open_status");
+        assert!(
+            st_saving.contains("cancel_save=saving"),
+            "open_status must expose cancel_save=saving while Pending, got: {st_saving}"
+        );
+
+        // Advance past PERSIST_RETRY_FLUSH_TIMEOUT_MS (10 s) while still Pending -> Failed!
+        sh.now
+            .set(15_000 + kestrel_node::open_sos::PERSIST_RETRY_FLUSH_TIMEOUT_MS + 100);
+        app.poll();
+        assert!(!app.open_sos.is_cancel_awaiting_flush());
+        assert!(app.open_sos.has_active_on_disk());
+        assert_eq!(headline_str(&app), "CANCEL NOT SAVED");
+        assert_eq!(
+            last_msg_str(&app),
+            "CANCEL NOT SAVED: may resume on restart"
+        );
+        let st_unsaved = comp_cmd(&mut app, &sh, &mut comp, "open_status");
+        assert!(
+            st_unsaved.contains("cancel_save=unsaved"),
+            "open_status must expose cancel_save=unsaved after timeout, got: {st_unsaved}"
+        );
+
+        // 2. Pending -> Clean via companion resolves "ok sos_cancelled saving" -> "cancel_save=saved".
+        let f2 = MpslSimState::new();
+        let sh2 = Rc::new(Sh::default());
+        sh2.now.set(1_000);
+        let mut app2 = boot_app_on_mpsl(f2.clone(), sh2.clone(), 0x76);
+        let mut comp2 = pair_comp(&mut app2, &sh2, 0x77);
+        f2.borrow_mut().enable_mpsl();
+        assert!(app2.arm_sos_countdown(false, 2_000));
+        sh2.now.set(13_000);
+        app2.poll();
+        f2.borrow_mut().simulate_flush_clean();
+        sh2.now.set(15_000);
+        assert_eq!(
+            comp_cmd(&mut app2, &sh2, &mut comp2, "sos_cancel"),
+            "ok sos_cancelled saving"
+        );
+        f2.borrow_mut().simulate_flush_clean();
+        sh2.now.set(15_500);
+        app2.poll();
+        assert_eq!(headline_str(&app2), "SOS CANCELLED");
+        assert!(!app2.open_sos.has_active_on_disk());
+        let st_saved = comp_cmd(&mut app2, &sh2, &mut comp2, "open_status");
+        assert!(
+            st_saved.contains("cancel_save=saved"),
+            "open_status must expose cancel_save=saved after Clean flush, got: {st_saved}"
+        );
+    }
+
     sub_a_pending_then_clean_and_reboot_physical();
     sub_b_pending_then_flush_fault_stays_unsaved();
     sub_c_late_flush_fault_reverts_active_sos_to_ephemeral(false);
     sub_c_late_flush_fault_reverts_active_sos_to_ephemeral(true);
     sub_d_cancel_while_awaiting_flush_clears_physical_flash_au01();
     sub_e_saved_fault_revert_cancel_reboot_honest_notice();
+    sub_f_cancel_while_pending_then_late_flush_fault_clean_and_timeout(false);
+    sub_f_cancel_while_pending_then_late_flush_fault_clean_and_timeout(true);
+    sub_g_cancel_while_pending_timeout_and_companion_replies();
 }
 
 /// `SA-R02` (`A4 = QS`) pure unit truth table: own-DISTRESS QS predicate, supersede matrix,
