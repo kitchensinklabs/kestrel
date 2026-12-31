@@ -92,6 +92,22 @@ pub enum PersistRetryOutcome {
     RevertedToEphemeralOnFlushFault,
 }
 
+/// Result of one [`OpenSosEngine::poll_cancel_flush`] poll for an asynchronous cancel clear-write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelFlushOutcome {
+    /// No cancel clear-write is currently awaiting physical flash durability confirmation.
+    Idle,
+    /// Cancel clear-write + commit landed in RAM mirror; physical flash flush is still pending.
+    AwaitingFlush,
+    /// Physical flash durability confirmed (`WriteDurabilityState::Clean`) AND read-back decoded
+    /// `incident_active == false`; `EPOCH_FLAG_ACTIVE_ON_DISK` is now cleared.
+    Saved,
+    /// Physical flash reported `Faulted`, flush timed out past `PERSIST_RETRY_FLUSH_TIMEOUT_MS`,
+    /// or read-back failed to confirm `incident_active == false`; `EPOCH_FLAG_ACTIVE_ON_DISK`
+    /// remains set so the user is warned that SOS may resume on restart.
+    Failed,
+}
+
 /// Originator interrogation answer caps (`Draft 5 §8`, Line 8).
 pub const INTERROGATE_MIN_GLOBAL_GAP_MS: u64 = 60_000;
 /// Per-requester minimum spacing between interrogation answers (`5 min`).
@@ -1245,7 +1261,8 @@ const EPOCH_FLAG_TRNG_FAILED: u8 = 0x20;
 const EPOCH_FLAG_USING_SAVED_REC: u8 = 0x40;
 const EPOCH_FLAG_ACTIVE_ON_DISK: u8 = 0x80;
 
-const PERSIST_RETRY_ATTEMPTS_MASK: u8 = 0x7F;
+const PERSIST_RETRY_ATTEMPTS_MASK: u8 = 0x3F;
+const PERSIST_RETRY_FLAG_CANCEL_AWAITING_FLUSH: u8 = 0x40;
 const PERSIST_RETRY_FLAG_AWAITING_FLUSH: u8 = 0x80;
 
 /// Space-preserving generation wrap (`0..=0x7FFF_FFFF` stays in the normal half;
@@ -1535,6 +1552,80 @@ impl OpenSosEngine {
         (self.persist_retry_state & PERSIST_RETRY_FLAG_AWAITING_FLUSH) != 0
     }
 
+    /// Returns `true` iff a cancel clear-write succeeded into a mirrored RAM buffer and is
+    /// awaiting physical flash durability confirmation (`WriteDurabilityState::Clean`).
+    #[must_use]
+    pub const fn is_cancel_awaiting_flush(&self) -> bool {
+        (self.persist_retry_state & PERSIST_RETRY_FLAG_CANCEL_AWAITING_FLUSH) != 0
+    }
+
+    /// Arm asynchronous physical-flush confirmation tracking for a cancel clear-write that
+    /// landed in a mirrored RAM buffer (`WriteDurabilityState::Pending`), retaining
+    /// `EPOCH_FLAG_ACTIVE_ON_DISK` until [`Self::poll_cancel_flush`] confirms `Clean` + read-back.
+    pub fn begin_cancel_awaiting_flush(&mut self, now_ms: u64) {
+        self.epoch_flags |= EPOCH_FLAG_ACTIVE_ON_DISK;
+        self.persist_retry_state = (self.persist_retry_state & !PERSIST_RETRY_FLAG_AWAITING_FLUSH)
+            | PERSIST_RETRY_FLAG_CANCEL_AWAITING_FLUSH;
+        self.persist_retry_next_ms = now_ms.saturating_add(PERSIST_RETRY_FLUSH_TIMEOUT_MS).max(1);
+    }
+
+    /// Disarm asynchronous cancel-flush confirmation tracking (without altering
+    /// `EPOCH_FLAG_ACTIVE_ON_DISK`).
+    pub fn clear_cancel_awaiting_flush(&mut self) {
+        self.persist_retry_state &= !PERSIST_RETRY_FLAG_CANCEL_AWAITING_FLUSH;
+        if !self.persisted.incident_active {
+            self.persist_retry_next_ms = 0;
+        }
+    }
+
+    /// Poll physical flash durability for an in-flight SOS cancel clear-write. Clears
+    /// `EPOCH_FLAG_ACTIVE_ON_DISK` ONLY after `WriteDurabilityState::Clean` AND decoded
+    /// `open_sos.bin` read-back confirming `incident_active == false`.
+    pub fn poll_cancel_flush<S: SecureStorage>(
+        &mut self,
+        now_ms: u64,
+        storage: &S,
+    ) -> CancelFlushOutcome {
+        if self.persisted.incident_active || !self.is_cancel_awaiting_flush() {
+            return CancelFlushOutcome::Idle;
+        }
+        match storage.write_durability_state() {
+            WriteDurabilityState::Clean => {
+                let mut rb = [0u8; OPEN_SOS_RECORD_LEN];
+                let verified = match storage.read(OPEN_SOS_STORAGE_KEY, &mut rb) {
+                    Ok(n) => PersistedOpenState::decode(rb.get(..n).unwrap_or(&[]))
+                        .is_ok_and(|decoded| !decoded.incident_active),
+                    Err(_) => false,
+                };
+                self.persist_retry_state &= !PERSIST_RETRY_FLAG_CANCEL_AWAITING_FLUSH;
+                self.persist_retry_next_ms = 0;
+                if verified {
+                    self.epoch_flags &= !EPOCH_FLAG_ACTIVE_ON_DISK;
+                    CancelFlushOutcome::Saved
+                } else {
+                    self.epoch_flags |= EPOCH_FLAG_ACTIVE_ON_DISK;
+                    CancelFlushOutcome::Failed
+                }
+            }
+            WriteDurabilityState::Pending => {
+                if self.persist_retry_next_ms != 0 && now_ms >= self.persist_retry_next_ms {
+                    self.persist_retry_state &= !PERSIST_RETRY_FLAG_CANCEL_AWAITING_FLUSH;
+                    self.persist_retry_next_ms = 0;
+                    self.epoch_flags |= EPOCH_FLAG_ACTIVE_ON_DISK;
+                    CancelFlushOutcome::Failed
+                } else {
+                    CancelFlushOutcome::AwaitingFlush
+                }
+            }
+            WriteDurabilityState::Faulted => {
+                self.persist_retry_state &= !PERSIST_RETRY_FLAG_CANCEL_AWAITING_FLUSH;
+                self.persist_retry_next_ms = 0;
+                self.epoch_flags |= EPOCH_FLAG_ACTIVE_ON_DISK;
+                CancelFlushOutcome::Failed
+            }
+        }
+    }
+
     /// Monotonic timestamp (ms) of the next scheduled persist-retry attempt (or flush confirmation
     /// deadline while [`Self::is_persist_retry_awaiting_flush`] is `true`; `0` = inactive).
     #[must_use]
@@ -1547,7 +1638,8 @@ impl OpenSosEngine {
     /// attempts have failed in this boot, `persist_retry_next_ms` stays `0` (0 flash writes until
     /// reboot).
     pub fn arm_persist_retry(&mut self, now_ms: u64) {
-        self.persist_retry_state &= !PERSIST_RETRY_FLAG_AWAITING_FLUSH;
+        self.persist_retry_state &=
+            !(PERSIST_RETRY_FLAG_AWAITING_FLUSH | PERSIST_RETRY_FLAG_CANCEL_AWAITING_FLUSH);
         if self.persisted.incident_active && self.is_ephemeral_sos() && !self.is_trng_failed() {
             let attempts = self.persist_retry_attempts();
             if let Some(&backoff_ms) = PERSIST_RETRY_BACKOFFS_MS.get(usize::from(attempts)) {
@@ -1784,6 +1876,7 @@ impl OpenSosEngine {
         self.cancel_repeats_remaining = 0;
         self.next_cancel_due_ms = None;
         self.enter_trng_fault_beacon_only();
+        self.persist_retry_state &= !PERSIST_RETRY_FLAG_CANCEL_AWAITING_FLUSH;
         Ok(())
     }
 
@@ -2038,7 +2131,8 @@ impl OpenSosEngine {
         self.dm_window.reset_for_new_incident(now_ms);
         self.epoch_flags |= EPOCH_FLAG_ON_DISK | EPOCH_FLAG_BUMPED_BOOT | EPOCH_FLAG_ACTIVE_ON_DISK;
         self.epoch_flags &= !EPOCH_FLAG_USING_SAVED_REC;
-        self.persist_retry_state &= !PERSIST_RETRY_FLAG_AWAITING_FLUSH;
+        self.persist_retry_state &=
+            !(PERSIST_RETRY_FLAG_AWAITING_FLUSH | PERSIST_RETRY_FLAG_CANCEL_AWAITING_FLUSH);
         self.persist_retry_next_ms = 0;
         Ok(())
     }
@@ -2243,26 +2337,31 @@ impl OpenSosEngine {
         self.pending_challenge_echo = None;
         self.cancel_repeats_remaining = DISTRESS_CANCEL_REPEATS;
         self.next_cancel_due_ms = Some(now_ms);
-        self.persist_retry_state &= !PERSIST_RETRY_FLAG_AWAITING_FLUSH;
+        self.persist_retry_state &=
+            !(PERSIST_RETRY_FLAG_AWAITING_FLUSH | PERSIST_RETRY_FLAG_CANCEL_AWAITING_FLUSH);
         self.persist_retry_next_ms = 0;
         self.dm_window.close_on_cancel();
-        // AU-01 (option b): persist `incident_active = false` on a best-effort basis whenever
-        // either the engine is healthy OR `open_sos.bin` on flash is known to hold
-        // `incident_active = true` (`EPOCH_FLAG_ACTIVE_ON_DISK`: loaded active at boot-resume
-        // fault, written by `activate_incident` before commit fail, or written by
-        // `try_persist_retry_step` before commit/read-back fail). Pure RAM-only ephemeral
-        // activations that never wrote `incident_active = true` to flash leave `open_sos.bin`
-        // untouched.
+        // AU-01 (option b) + honest cancel durability: persist `incident_active = false` on a
+        // best-effort basis whenever either the engine is healthy OR `open_sos.bin` on flash is
+        // known to hold `incident_active = true` (`EPOCH_FLAG_ACTIVE_ON_DISK`). Clear
+        // `EPOCH_FLAG_ACTIVE_ON_DISK` ONLY when `write` succeeded AND durability is already
+        // `Clean`; on `Pending`, keep `EPOCH_FLAG_ACTIVE_ON_DISK` set and arm async flush
+        // confirmation (`PERSIST_RETRY_FLAG_CANCEL_AWAITING_FLUSH`).
         if (!self.is_ephemeral_sos() && !self.is_trng_failed() && !self.is_restore_failed())
             || (self.epoch_flags & EPOCH_FLAG_ACTIVE_ON_DISK) != 0
         {
             let encoded = self.persisted.encode();
             let write_ok = storage.write(OPEN_SOS_STORAGE_KEY, &encoded).is_ok();
-            let faulted = storage.write_durability_state() == WriteDurabilityState::Faulted;
-            if write_ok && !faulted {
+            let durability = storage.write_durability_state();
+            if write_ok && durability == WriteDurabilityState::Clean {
                 self.epoch_flags &= !EPOCH_FLAG_ACTIVE_ON_DISK;
             } else {
                 self.epoch_flags |= EPOCH_FLAG_ACTIVE_ON_DISK;
+                if write_ok && durability == WriteDurabilityState::Pending {
+                    self.persist_retry_state |= PERSIST_RETRY_FLAG_CANCEL_AWAITING_FLUSH;
+                    self.persist_retry_next_ms =
+                        now_ms.saturating_add(PERSIST_RETRY_FLUSH_TIMEOUT_MS).max(1);
+                }
             }
         }
         Ok(true)
