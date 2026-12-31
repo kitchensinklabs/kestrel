@@ -23,6 +23,7 @@ use kestrel_core::group::{
 };
 use kestrel_core::noise::{DmSession, PendingDmSession, VerifiedAck, SKIPPED_KEY_TTL_MS};
 use kestrel_core::replay::{ReplayVerdict, ReplayWindow};
+pub use kestrel_core::routing::DmSessionKind;
 use kestrel_core::routing::{
     compute_ack_hop_budget, csma_rebroadcast_window, lora_airtime_ms, should_emit_error_or_ack,
     ChannelOccupancyMeter, DutyCycleTracker, HandshakeRateLimiter, Ka25Decision, Ka25Gate,
@@ -399,7 +400,10 @@ enum DmTrafficKind {
     ControlSkd,
     RecoverySkdReply,
     SosRescue,
+    SosRescueInitiator,
 }
+
+const _: () = assert!(core::mem::size_of::<DmSessionKind>() == 1);
 
 struct SessionSlot {
     peer_id: [u8; 8],
@@ -417,10 +421,11 @@ struct SessionSlot {
     /// owner-authorized this peer in a shared group (`KC-44`, `KC-97`).
     local_engaged: bool,
     exchanged_dm: bool,
-    /// `true` iff this session was established on the RFC-0003 §6.4 (`R-01`) `open_x25519`
-    /// post-SOS rescue identity rather than the private node identity. Strictly isolated from
-    /// node-identity sessions on both RX dispatch and TX encryption.
-    is_open_rescue: bool,
+    /// Three-way isolation class (`Private`, victim `OpenRescueResponder`, or rescuer
+    /// `OpenRescueInitiator`, `RFC-0003 §6.4`, `DE-01 §2.5`). Kept `#[repr(u8)]` (1 B, 0 B RAM
+    /// growth over `bool`). Strictly isolates rescue sessions from private sessions on both RX
+    /// dispatch and TX encryption.
+    session_kind: DmSessionKind,
     /// Peer's authenticated wire epoch from its most recent handshake (`KC-06`).
     peer_hs_epoch: u16,
     /// Most recent authenticated hop count observed from this peer (`0` = direct link, `KC-03`, `KC-51`).
@@ -779,6 +784,16 @@ impl<
             self.security_counters.rate_limit_drops.saturating_add(1);
     }
 
+    /// Increment the unauthorized-member drop counter when a forbidden control payload (`Admin`,
+    /// `GatewayEnvelope`, `SenderKeyDist`, or `SenderKeyReq`) arrives on an isolated rescue DM
+    /// session (`DE-01 §2.5`, 0 B RAM growth by reusing `SecurityCounters::unauthorized_members`).
+    pub fn record_rescue_isolation_drop(&mut self) {
+        self.security_counters.unauthorized_members = self
+            .security_counters
+            .unauthorized_members
+            .saturating_add(1);
+    }
+
     /// Returns `true` when authenticated replay state has dirty updates ready to persist (`KA-22`).
     #[must_use]
     pub const fn replay_needs_persist(&self) -> bool {
@@ -862,7 +877,8 @@ impl<
         // KC-02 / KC-48: Never drop a fresh pending responder session when the OLD active session
         // hits the 1-hour idle TTL — promote the fresh pending session instead, and only reap the
         // slot when BOTH active and pending are idle >= 1 hour.
-        let mut reaped_peers: [([u8; 8], bool); MAX_SESSIONS] = [([0u8; 8], false); MAX_SESSIONS];
+        let mut reaped_peers: [([u8; 8], DmSessionKind); MAX_SESSIONS] =
+            [([0u8; 8], DmSessionKind::Private); MAX_SESSIONS];
         let mut reaped_len = 0usize;
         for slot in &mut self.sessions {
             let mut drop_slot = false;
@@ -888,7 +904,7 @@ impl<
                             st.unacked_failures = 0;
                             st.decrypt_failures = 0;
                             if let Some(dst) = reaped_peers.get_mut(reaped_len) {
-                                *dst = (st.peer_id, st.is_open_rescue);
+                                *dst = (st.peer_id, st.session_kind);
                                 reaped_len += 1;
                             }
                         }
@@ -900,14 +916,14 @@ impl<
             if drop_slot {
                 if let Some(st) = slot.take() {
                     if let Some(dst) = reaped_peers.get_mut(reaped_len) {
-                        *dst = (st.peer_id, st.is_open_rescue);
+                        *dst = (st.peer_id, st.session_kind);
                         reaped_len += 1;
                     }
                 }
             }
         }
-        for &(pid, is_rescue) in reaped_peers.get(..reaped_len).unwrap_or(&[]) {
-            self.reliable_dm.purge_peer_kind(&pid, is_rescue);
+        for &(pid, kind) in reaped_peers.get(..reaped_len).unwrap_or(&[]) {
+            self.reliable_dm.purge_peer_session_kind(&pid, kind);
         }
     }
 
@@ -2276,6 +2292,13 @@ impl<
         self.reliable_dm.has_pending_for(peer_id)
     }
 
+    /// Returns `true` when at least one unacknowledged reliable DM of exact `kind` is in flight for
+    /// `peer_id`.
+    #[must_use]
+    pub fn has_pending_reliable_dm_for_kind(&self, peer_id: &[u8; 8], kind: DmSessionKind) -> bool {
+        self.reliable_dm.has_pending_for_session_kind(peer_id, kind)
+    }
+
     /// Poll for a due reliable DM retry (`RFC-0004 §2.3`), automatically clearing `NextHopTable`
     /// and setting `TRANSIT_FALLBACK_FLOOD` after 2 directed failures.
     pub fn poll_reliable_dm_retry(
@@ -2316,6 +2339,14 @@ impl<
         self.reliable_dm.poll_exhausted_with_rescue(now_ms)
     }
 
+    /// Poll for an exhausted reliable DM returning `(peer_id, via_ble, is_recovery_reply, session_kind)`.
+    pub fn poll_reliable_dm_exhausted_with_session_kind(
+        &mut self,
+        now_ms: u64,
+    ) -> Option<([u8; 8], bool, bool, DmSessionKind)> {
+        self.reliable_dm.poll_exhausted_with_session_kind(now_ms)
+    }
+
     /// Quietly cancel any pending reliable `SenderKeyReq` reply slot for `peer_id` when local
     /// reply airtime limits refuse its retry (prevents false `unacked_reply` marking).
     pub fn cancel_reliable_recovery_reply(&mut self, peer_id: &[u8; 8]) {
@@ -2345,7 +2376,7 @@ impl<
     /// Record the peer's authenticated handshake epoch on its private session slot (`KC-06`).
     pub fn set_peer_hs_epoch(&mut self, peer_id: &[u8; 8], peer_epoch: u16) {
         for st in self.sessions.iter_mut().flatten() {
-            if &st.peer_id == peer_id && !st.is_open_rescue {
+            if &st.peer_id == peer_id && st.session_kind == DmSessionKind::Private {
                 st.peer_hs_epoch = peer_epoch;
                 return;
             }
@@ -2356,7 +2387,30 @@ impl<
     /// session slot so reliable DM retry timers match path length (`KC-03`, `KC-51`).
     pub fn set_peer_rx_hops(&mut self, peer_id: &[u8; 8], hops: u8) {
         for st in self.sessions.iter_mut().flatten() {
-            if &st.peer_id == peer_id && !st.is_open_rescue {
+            if &st.peer_id == peer_id && st.session_kind == DmSessionKind::Private {
+                st.last_rx_hops = Some(hops);
+                return;
+            }
+        }
+    }
+
+    /// Record the victim's authenticated handshake epoch on its isolated `OpenRescueInitiator`
+    /// session slot (`DE-01 §2.5`).
+    pub fn set_open_rescue_initiator_hs_epoch(&mut self, peer_id: &[u8; 8], peer_epoch: u16) {
+        for st in self.sessions.iter_mut().flatten() {
+            if &st.peer_id == peer_id && st.session_kind == DmSessionKind::OpenRescueInitiator {
+                st.peer_hs_epoch = peer_epoch;
+                return;
+            }
+        }
+    }
+
+    /// Seed the observed hop count (`0` = direct link, `1..=3` = relayed) from `Msg2` on an
+    /// isolated `OpenRescueInitiator` session slot so the rescuer's first reliable `DM_DATA` retry
+    /// interval matches the real path length instead of falling back to `hop_start` (`DE-01 v1.6 §1`).
+    pub fn set_open_rescue_initiator_rx_hops(&mut self, peer_id: &[u8; 8], hops: u8) {
+        for st in self.sessions.iter_mut().flatten() {
+            if &st.peer_id == peer_id && st.session_kind == DmSessionKind::OpenRescueInitiator {
                 st.last_rx_hops = Some(hops);
                 return;
             }
@@ -2408,7 +2462,7 @@ impl<
         session: DmSession,
         now_ms: u64,
     ) -> Result<(), NodeError> {
-        self.install_dm_session_inner(peer_id, session, now_ms, true, false)
+        self.install_dm_session_inner(peer_id, session, now_ms, true, DmSessionKind::Private)
     }
 
     /// Install an established `DmSession` resulting from an automated background sender-key
@@ -2421,12 +2475,57 @@ impl<
         session: DmSession,
         now_ms: u64,
     ) -> Result<(), NodeError> {
-        self.install_dm_session_inner(peer_id, session, now_ms, false, false)
+        self.install_dm_session_inner(peer_id, session, now_ms, false, DmSessionKind::Private)
     }
 
-    /// Install a verified RFC-0003 §6.4 `open_x25519` post-SOS rescue **initiator** session for
-    /// `victim_open_src_id` and atomically re-anchor that peer's `AuthReplayTable` slot to
-    /// `(msg2_epoch, msg2_seq)`.
+    /// Check whether an `OpenRescueInitiator` session for `victim_open_src_id` can be installed
+    /// without evicting any pinned or recently-active owner session (`DE-01 §2.5` pre-flight check).
+    #[must_use]
+    pub fn can_install_open_rescue_initiator_session(
+        &self,
+        victim_open_src_id: &[u8; 8],
+        now_ms: u64,
+    ) -> bool {
+        if self
+            .keystore
+            .get(victim_open_src_id)
+            .is_some_and(|r| r.pinned)
+        {
+            return false;
+        }
+        if self.sessions.iter().flatten().any(|st| {
+            &st.peer_id == victim_open_src_id
+                && st.session_kind == DmSessionKind::OpenRescueInitiator
+        }) {
+            return true;
+        }
+        let unpinned_cap = MAX_SESSIONS.saturating_sub(2).max(1);
+        let unpinned_used = self
+            .sessions
+            .iter()
+            .flatten()
+            .filter(|st| !self.keystore.get(&st.peer_id).is_some_and(|r| r.pinned))
+            .count();
+        if unpinned_used < unpinned_cap && self.sessions.iter().any(Option::is_none) {
+            return true;
+        }
+        self.sessions.iter().flatten().any(|st| {
+            let st_pinned = self.keystore.get(&st.peer_id).is_some_and(|r| r.pinned);
+            let st_sos_protected = self.sos_protected_peers.contains(&Some(st.peer_id));
+            if st_pinned || st_sos_protected {
+                return false;
+            }
+            if !st.local_engaged {
+                return true;
+            }
+            !(st.last_activity_ms > 0
+                && now_ms.saturating_sub(st.last_activity_ms) < RECENT_UNPINNED_SESSION_PROTECT_MS)
+        })
+    }
+
+    /// Install a verified RFC-0003 §6.4 / DE-01 §2.5 `open_x25519` post-SOS rescue **initiator**
+    /// session for `victim_open_src_id` and atomically re-anchor that peer's `AuthReplayTable`
+    /// slot to `(msg2_epoch, msg2_seq)`.
     ///
     /// Fails closed (`NodeError::InvalidInput`) unless:
     /// - `session.is_initiator() && session.is_open_rescue_handshake()` (cryptographically
@@ -2436,12 +2535,12 @@ impl<
     ///   mixed into `try_read_msg2_bound` before AEAD decrypt), and
     /// - `victim_open_src_id` is NOT a pinned private peer in `keystore`.
     ///
-    /// Calling `install_dm_session_inner(..., is_open_rescue = false)` replaces any existing
-    /// boot-1 session in place (dropping and zeroizing old keys, clearing `pending`, and purging
-    /// pending reliable DMs), so captured boot-1 `DM_DATA` / `ACK_RECEIPT` frames at
-    /// `epoch_1 > epoch_2` fail AEAD/HMAC under the new session and never pollute the window.
-    /// Replacing the entire `ReplaySlot` clears boot-1 `ble_first_mask`/`ble_first_sec` and marks
-    /// `replay_dirty = true` for persistence.
+    /// Installs strictly as `DmSessionKind::OpenRescueInitiator` with `allow_owner_evict = false`
+    /// (`DE-01 §2.5`), so it counts against the unpinned cap, NEVER evicts a recently-active owner
+    /// chat (returning `Err(NodeError::TableFull)` when full), and replaces only an existing
+    /// `OpenRescueInitiator` slot for `victim_open_src_id` (purging only `OpenRescueInitiator`
+    /// pending reliable DMs). Captured boot-1 `DM_DATA` / `ACK_RECEIPT` frames at `epoch_1 > epoch_2`
+    /// fail AEAD/HMAC under the new session and never pollute the re-anchored `ReplaySlot`.
     pub fn install_open_rescue_initiator_session_at(
         &mut self,
         victim_open_src_id: [u8; 8],
@@ -2461,7 +2560,13 @@ impl<
         {
             return Err(NodeError::InvalidInput);
         }
-        self.install_dm_session_inner(victim_open_src_id, session, now_ms, true, false)?;
+        self.install_dm_session_inner(
+            victim_open_src_id,
+            session,
+            now_ms,
+            false,
+            DmSessionKind::OpenRescueInitiator,
+        )?;
         self.reanchor_open_rescue_replay_slot(victim_open_src_id, msg2_epoch, msg2_seq);
         Ok(())
     }
@@ -2473,9 +2578,9 @@ impl<
         session: DmSession,
         now_ms: u64,
         allow_owner_evict: bool,
-        is_open_rescue: bool,
+        session_kind: DmSessionKind,
     ) -> Result<(), NodeError> {
-        let in_owner_group = !is_open_rescue
+        let in_owner_group = session_kind == DmSessionKind::Private
             && self
                 .groups
                 .iter()
@@ -2486,7 +2591,7 @@ impl<
 
         for slot in &mut self.sessions {
             if let Some(st) = slot.as_mut() {
-                if st.peer_id == peer_id && st.is_open_rescue == is_open_rescue {
+                if st.peer_id == peer_id && st.session_kind == session_kind {
                     st.active = session;
                     st.pending = None;
                     st.created_ms = now_ms;
@@ -2496,7 +2601,8 @@ impl<
                     st.unacked_failures = 0;
                     st.decrypt_failures = 0;
                     // KC-46: Purge stale queued DMs encrypted under the replaced session (kind-scoped).
-                    self.reliable_dm.purge_peer_kind(&peer_id, is_open_rescue);
+                    self.reliable_dm
+                        .purge_peer_session_kind(&peer_id, session_kind);
                     return Ok(());
                 }
             }
@@ -2522,13 +2628,14 @@ impl<
                         user_dm_activity_ms: 0,
                         local_engaged: engaged,
                         exchanged_dm: false,
-                        is_open_rescue,
+                        session_kind,
                         peer_hs_epoch: 0,
                         last_rx_hops: None,
                         unacked_failures: 0,
                         decrypt_failures: 0,
                     });
-                    self.reliable_dm.purge_peer_kind(&peer_id, is_open_rescue);
+                    self.reliable_dm
+                        .purge_peer_session_kind(&peer_id, session_kind);
                     return Ok(());
                 }
             }
@@ -2638,10 +2745,10 @@ impl<
             .or_else(|| tier3_expired_oldest.map(|(i, _)| i))
             .or_else(|| tier3_recent_victim.map(|(i, _)| i));
         if let Some(vi) = victim_idx {
-            let mut evicted_peer: Option<([u8; 8], bool)> = None;
+            let mut evicted_peer: Option<([u8; 8], DmSessionKind)> = None;
             if let Some(slot) = self.sessions.get_mut(vi) {
                 if let Some(old) = slot.as_ref() {
-                    evicted_peer = Some((old.peer_id, old.is_open_rescue));
+                    evicted_peer = Some((old.peer_id, old.session_kind));
                 }
                 *slot = Some(SessionSlot {
                     peer_id,
@@ -2652,17 +2759,18 @@ impl<
                     user_dm_activity_ms: 0,
                     local_engaged: engaged,
                     exchanged_dm: false,
-                    is_open_rescue,
+                    session_kind,
                     peer_hs_epoch: 0,
                     last_rx_hops: None,
                     unacked_failures: 0,
                     decrypt_failures: 0,
                 });
             }
-            if let Some((ep, ep_rescue)) = evicted_peer {
-                self.reliable_dm.purge_peer_kind(&ep, ep_rescue);
+            if let Some((ep, ep_kind)) = evicted_peer {
+                self.reliable_dm.purge_peer_session_kind(&ep, ep_kind);
             }
-            self.reliable_dm.purge_peer_kind(&peer_id, is_open_rescue);
+            self.reliable_dm
+                .purge_peer_session_kind(&peer_id, session_kind);
             return Ok(());
         }
         self.security_counters.table_full_drops =
@@ -2684,12 +2792,18 @@ impl<
         session: DmSession,
         now_ms: u64,
     ) -> Result<bool, NodeError> {
-        self.install_responder_dm_session_inner(peer_id, peer_epoch, session, now_ms, false)
+        self.install_responder_dm_session_inner(
+            peer_id,
+            peer_epoch,
+            session,
+            now_ms,
+            DmSessionKind::Private,
+        )
     }
 
     /// Install an RFC-0003 §6.4 (`R-01`) `open_x25519` post-SOS rescue responder session
-    /// (`is_open_rescue = true`), strictly isolated from any private node-identity session for the
-    /// same `peer_id`.
+    /// (`DmSessionKind::OpenRescueResponder`), strictly isolated from any private node-identity
+    /// session for the same `peer_id`.
     pub fn install_open_rescue_dm_session(
         &mut self,
         peer_id: [u8; 8],
@@ -2697,7 +2811,13 @@ impl<
         session: DmSession,
         now_ms: u64,
     ) -> Result<bool, NodeError> {
-        self.install_responder_dm_session_inner(peer_id, peer_epoch, session, now_ms, true)
+        self.install_responder_dm_session_inner(
+            peer_id,
+            peer_epoch,
+            session,
+            now_ms,
+            DmSessionKind::OpenRescueResponder,
+        )
     }
 
     fn install_responder_dm_session_inner(
@@ -2706,10 +2826,10 @@ impl<
         peer_epoch: u16,
         session: DmSession,
         now_ms: u64,
-        is_open_rescue: bool,
+        session_kind: DmSessionKind,
     ) -> Result<bool, NodeError> {
         let existing_idx = self.sessions.iter().position(|slot| {
-            matches!(slot, Some(st) if st.peer_id == peer_id && st.is_open_rescue == is_open_rescue)
+            matches!(slot, Some(st) if st.peer_id == peer_id && st.session_kind == session_kind)
         });
         if let Some(idx) = existing_idx {
             let mut promoted_existing = false;
@@ -2729,15 +2849,22 @@ impl<
                 }
             }
             if promoted_existing {
-                self.reliable_dm.purge_peer_kind(&peer_id, is_open_rescue);
+                self.reliable_dm
+                    .purge_peer_session_kind(&peer_id, session_kind);
                 return Ok(true);
             }
             return Ok(false);
         }
-        self.install_dm_session_inner(peer_id, session, now_ms, !is_open_rescue, is_open_rescue)?;
+        self.install_dm_session_inner(
+            peer_id,
+            session,
+            now_ms,
+            session_kind == DmSessionKind::Private,
+            session_kind,
+        )?;
         if peer_epoch > 0 {
             for st in self.sessions.iter_mut().flatten() {
-                if st.peer_id == peer_id && st.is_open_rescue == is_open_rescue {
+                if st.peer_id == peer_id && st.session_kind == session_kind {
                     st.peer_hs_epoch = peer_epoch;
                     break;
                 }
@@ -2746,29 +2873,74 @@ impl<
         Ok(true)
     }
 
-    /// Returns `true` iff an isolated RFC-0003 §6.4 (`R-01`) `open_x25519` rescue DM session is
-    /// currently installed for `peer_id`.
+    /// Returns `true` iff an isolated RFC-0003 §6.4 (`R-01`) `open_x25519` rescue responder DM
+    /// session is currently installed for `peer_id`.
     #[must_use]
     pub fn has_open_rescue_dm_session(&self, peer_id: &[u8; 8]) -> bool {
+        self.sessions.iter().flatten().any(|st| {
+            &st.peer_id == peer_id && st.session_kind == DmSessionKind::OpenRescueResponder
+        })
+    }
+
+    /// Returns `true` iff an isolated DE-01 §2.5 `open_x25519` rescue **initiator** DM session is
+    /// currently installed for `victim_open_src_id`.
+    #[must_use]
+    pub fn has_open_rescue_initiator_session(&self, victim_open_src_id: &[u8; 8]) -> bool {
+        self.sessions.iter().flatten().any(|st| {
+            &st.peer_id == victim_open_src_id
+                && st.session_kind == DmSessionKind::OpenRescueInitiator
+        })
+    }
+
+    /// Return the 6-digit SAS code for an established `OpenRescueInitiator` session with
+    /// `victim_open_src_id`, if any.
+    #[must_use]
+    pub fn open_rescue_initiator_session_sas(&self, victim_open_src_id: &[u8; 8]) -> Option<u32> {
         self.sessions
             .iter()
             .flatten()
-            .any(|st| &st.peer_id == peer_id && st.is_open_rescue)
+            .find(|st| {
+                &st.peer_id == victim_open_src_id
+                    && st.session_kind == DmSessionKind::OpenRescueInitiator
+            })
+            .map(|st| st.active.sas_code())
     }
 
-    /// Remove ONLY the isolated `open_x25519` rescue DM session for `peer_id` (leaving any
-    /// private node-identity session untouched).
+    /// Remove ONLY the isolated `open_x25519` rescue responder DM session for `peer_id` (leaving
+    /// any private node-identity or `OpenRescueInitiator` session untouched).
     pub fn remove_open_rescue_dm_session(&mut self, peer_id: &[u8; 8]) -> bool {
         for slot in &mut self.sessions {
             if let Some(st) = slot {
-                if &st.peer_id == peer_id && st.is_open_rescue {
+                if &st.peer_id == peer_id && st.session_kind == DmSessionKind::OpenRescueResponder {
                     *slot = None;
-                    self.reliable_dm.purge_peer_kind(peer_id, true);
+                    self.reliable_dm
+                        .purge_peer_session_kind(peer_id, DmSessionKind::OpenRescueResponder);
                     return true;
                 }
             }
         }
         false
+    }
+
+    /// Remove ONLY the isolated DE-01 §2.5 `OpenRescueInitiator` session for `victim_open_src_id`
+    /// and purge ONLY its pending `OpenRescueInitiator` reliable DMs (leaving any private or
+    /// victim-responder session untouched).
+    pub fn remove_open_rescue_initiator_session(&mut self, victim_open_src_id: &[u8; 8]) -> bool {
+        let mut removed = false;
+        for slot in &mut self.sessions {
+            if let Some(st) = slot {
+                if &st.peer_id == victim_open_src_id
+                    && st.session_kind == DmSessionKind::OpenRescueInitiator
+                {
+                    *slot = None;
+                    removed = true;
+                    break;
+                }
+            }
+        }
+        self.reliable_dm
+            .purge_peer_session_kind(victim_open_src_id, DmSessionKind::OpenRescueInitiator);
+        removed
     }
 
     /// Install a responder `DmSession` safely (`KA-11`): if an active session ALREADY exists for
@@ -2794,7 +2966,7 @@ impl<
     /// Promote an existing private node-identity DM session for `peer_id` to locally engaged (`Tier 3`).
     pub fn mark_dm_session_local_engaged(&mut self, peer_id: &[u8; 8], now_ms: u64) -> bool {
         for st in self.sessions.iter_mut().flatten() {
-            if &st.peer_id == peer_id && !st.is_open_rescue {
+            if &st.peer_id == peer_id && st.session_kind == DmSessionKind::Private {
                 st.local_engaged = true;
                 st.last_activity_ms = st.last_activity_ms.max(now_ms);
                 return true;
@@ -2803,15 +2975,15 @@ impl<
         false
     }
 
-    /// Promote an isolated RFC-0003 §6.4 `open_x25519` rescue DM session (`is_open_rescue == true`)
-    /// to locally engaged (`Tier 3`), never touching any coexisting private session for `peer_id`.
+    /// Promote an isolated RFC-0003 §6.4 `open_x25519` rescue responder DM session to locally
+    /// engaged (`Tier 3`), never touching any coexisting private session for `peer_id`.
     pub fn mark_open_rescue_session_local_engaged(
         &mut self,
         peer_id: &[u8; 8],
         now_ms: u64,
     ) -> bool {
         for st in self.sessions.iter_mut().flatten() {
-            if &st.peer_id == peer_id && st.is_open_rescue {
+            if &st.peer_id == peer_id && st.session_kind == DmSessionKind::OpenRescueResponder {
                 st.local_engaged = true;
                 st.last_activity_ms = st.last_activity_ms.max(now_ms);
                 return true;
@@ -2823,7 +2995,7 @@ impl<
     /// Demote `local_engaged` on an existing private DM session.
     pub fn clear_dm_session_local_engaged(&mut self, peer_id: &[u8; 8]) -> bool {
         for st in self.sessions.iter_mut().flatten() {
-            if &st.peer_id == peer_id && !st.is_open_rescue {
+            if &st.peer_id == peer_id && st.session_kind == DmSessionKind::Private {
                 st.local_engaged = false;
                 return true;
             }
@@ -2831,11 +3003,11 @@ impl<
         false
     }
 
-    /// Demote `local_engaged` on an isolated `open_x25519` rescue session (`F-07`), never
+    /// Demote `local_engaged` on an isolated `open_x25519` rescue responder session (`F-07`), never
     /// disturbing a coexisting private DM session for `peer_id`.
     pub fn clear_open_rescue_session_local_engaged(&mut self, peer_id: &[u8; 8]) -> bool {
         for st in self.sessions.iter_mut().flatten() {
-            if &st.peer_id == peer_id && st.is_open_rescue {
+            if &st.peer_id == peer_id && st.session_kind == DmSessionKind::OpenRescueResponder {
                 st.local_engaged = false;
                 return true;
             }
@@ -2844,12 +3016,13 @@ impl<
     }
 
     /// Remove an active/stale private DM session for `peer_id` and purge queued private reliable
-    /// DMs for it (`KA-09`, `KC-46`), leaving any isolated `open_x25519` rescue session untouched.
+    /// DMs for it (`KA-09`, `KC-46`), leaving any isolated rescue session untouched.
     pub fn remove_dm_session(&mut self, peer_id: &[u8; 8]) -> bool {
-        self.reliable_dm.purge_peer_kind(peer_id, false);
+        self.reliable_dm
+            .purge_peer_session_kind(peer_id, DmSessionKind::Private);
         for slot in &mut self.sessions {
             if let Some(st) = slot {
-                if &st.peer_id == peer_id && !st.is_open_rescue {
+                if &st.peer_id == peer_id && st.session_kind == DmSessionKind::Private {
                     *slot = None;
                     return true;
                 }
@@ -2884,12 +3057,12 @@ impl<
         self.sessions
             .iter()
             .flatten()
-            .find(|st| &st.peer_id == peer_id && !st.is_open_rescue)
+            .find(|st| &st.peer_id == peer_id && st.session_kind == DmSessionKind::Private)
             .is_some_and(|st| st.active.needs_dh_ratchet(now_ms))
     }
 
-    /// Returns `true` when the isolated `open_x25519` rescue session with `peer_id` needs a fresh
-    /// X25519 DH ratchet step (`KA-13`).
+    /// Returns `true` when the isolated `open_x25519` rescue responder session with `peer_id`
+    /// needs a fresh X25519 DH ratchet step (`KA-13`).
     #[must_use]
     pub fn open_rescue_dm_needs_dh_ratchet(&self, peer_id: &[u8; 8], now_ms: u64) -> bool {
         if self.reliable_dm.has_pending_for(peer_id) {
@@ -2898,7 +3071,29 @@ impl<
         self.sessions
             .iter()
             .flatten()
-            .find(|st| &st.peer_id == peer_id && st.is_open_rescue)
+            .find(|st| {
+                &st.peer_id == peer_id && st.session_kind == DmSessionKind::OpenRescueResponder
+            })
+            .is_some_and(|st| st.active.needs_dh_ratchet(now_ms))
+    }
+
+    /// Returns `true` when the isolated DE-01 `OpenRescueInitiator` session with `peer_id` needs a
+    /// fresh X25519 DH ratchet step (`KA-13`).
+    #[must_use]
+    pub fn open_rescue_initiator_dm_needs_dh_ratchet(
+        &self,
+        peer_id: &[u8; 8],
+        now_ms: u64,
+    ) -> bool {
+        if self.reliable_dm.has_pending_for(peer_id) {
+            return false;
+        }
+        self.sessions
+            .iter()
+            .flatten()
+            .find(|st| {
+                &st.peer_id == peer_id && st.session_kind == DmSessionKind::OpenRescueInitiator
+            })
             .is_some_and(|st| st.active.needs_dh_ratchet(now_ms))
     }
 
@@ -2906,7 +3101,7 @@ impl<
     /// `true` when consecutive unacked failures reach the `KA-09` threshold.
     pub fn note_dm_delivery_failure(&mut self, peer_id: &[u8; 8]) -> bool {
         for st in self.sessions.iter_mut().flatten() {
-            if &st.peer_id == peer_id && !st.is_open_rescue {
+            if &st.peer_id == peer_id && st.session_kind == DmSessionKind::Private {
                 st.unacked_failures = st.unacked_failures.saturating_add(1);
                 return st.unacked_failures >= 2;
             }
@@ -2948,13 +3143,13 @@ impl<
     }
 
     /// Check whether an active private node-identity `Noise_IK` `DmSession` is established with
-    /// `peer_id` (excludes isolated RFC-0003 §6.4 `open_x25519` rescue sessions).
+    /// `peer_id` (excludes isolated RFC-0003 §6.4 / DE-01 open-rescue sessions).
     #[must_use]
     pub fn has_dm_session(&self, peer_id: &[u8; 8]) -> bool {
         self.sessions
             .iter()
             .flatten()
-            .any(|st| &st.peer_id == peer_id && !st.is_open_rescue)
+            .any(|st| &st.peer_id == peer_id && st.session_kind == DmSessionKind::Private)
     }
 
     /// Return the 6-digit SAS code for an established private `DmSession` with `peer_id`, if any.
@@ -2963,7 +3158,7 @@ impl<
         self.sessions
             .iter()
             .flatten()
-            .find(|st| &st.peer_id == peer_id && !st.is_open_rescue)
+            .find(|st| &st.peer_id == peer_id && st.session_kind == DmSessionKind::Private)
             .map(|st| st.active.sas_code())
     }
 
@@ -3401,8 +3596,8 @@ impl<
     }
 
     /// Encrypt a forward-secret RFC-0004 §4.0a / RFC-0003 §6.4 rescue `DM_DATA` frame strictly on
-    /// an isolated `is_open_rescue == true` session for an actively SOS-protected responder
-    /// (`self.sos_protected_peers`). Refuses non-protected peers at the node layer
+    /// an isolated `DmSessionKind::OpenRescueResponder` session for an actively SOS-protected
+    /// responder (`self.sos_protected_peers`). Refuses non-protected peers at the node layer
     /// (`NodeError::NotFound`) and forces `ok_to_bridge = false` while leaving `lora_tx_enabled`
     /// untouched so ordinary traffic remains strictly locked pre-region.
     #[allow(clippy::too_many_arguments)]
@@ -3430,6 +3625,36 @@ impl<
             false,
             false,
             DmTrafficKind::SosRescue,
+            out,
+        )
+    }
+
+    /// Encrypt a forward-secret DE-01 §2.5 rescuer-side `DM_DATA` frame strictly on an isolated
+    /// `DmSessionKind::OpenRescueInitiator` session (`ok_to_bridge = false`, rendezvous duty
+    /// metered by `BenchApp`, using the rescuer's own `(self.epoch, self.alloc_seq())` and the
+    /// Msg2-seeded `last_rx_hops`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_open_rescue_initiator_dm(
+        &mut self,
+        victim_open_src_id: [u8; 8],
+        payload_cbor: &[u8],
+        hop_start: u8,
+        want_ack: bool,
+        new_dh_priv: Option<[u8; 32]>,
+        now_ms: u64,
+        out: &mut [u8],
+    ) -> Result<usize, NodeError> {
+        self.send_dm_directed_inner(
+            victim_open_src_id,
+            payload_cbor,
+            hop_start,
+            want_ack,
+            false,
+            new_dh_priv,
+            now_ms,
+            false,
+            false,
+            DmTrafficKind::SosRescueInitiator,
             out,
         )
     }
@@ -3467,12 +3692,20 @@ impl<
                 self.security_counters.table_full_drops.saturating_add(1);
             return Err(NodeError::TableFull);
         }
-        let is_sos_rescue = kind == DmTrafficKind::SosRescue;
+        let session_kind = match kind {
+            DmTrafficKind::SosRescue => DmSessionKind::OpenRescueResponder,
+            DmTrafficKind::SosRescueInitiator => DmSessionKind::OpenRescueInitiator,
+            DmTrafficKind::User | DmTrafficKind::ControlSkd | DmTrafficKind::RecoverySkdReply => {
+                DmSessionKind::Private
+            }
+        };
+        let is_any_rescue = session_kind.is_any_open_rescue();
+        let is_victim_rescue = session_kind == DmSessionKind::OpenRescueResponder;
         let est_len = (26 + 36 + payload_cbor.len() + 16).min(LORA_MAX_FRAME_LEN);
-        if !is_sos_rescue {
+        if !is_any_rescue {
             let _ = self.check_local_tx_budget_via(est_len, via_ble)?;
         }
-        let (epoch, seq) = if is_sos_rescue {
+        let (epoch, seq) = if is_victim_rescue {
             (self.open_epoch, self.alloc_open_rescue_seq()?)
         } else {
             (self.epoch, self.alloc_seq()?)
@@ -3481,7 +3714,7 @@ impl<
         // routes so DM-learned reverse routes can never blackhole fire-and-forget traffic;
         // reliable (`want_ack = true`) DMs also use `dm_only` reverse routes and self-evict after
         // 2 failures.
-        let learned_nh = if !via_ble && !is_sos_rescue && !force_fallback_flood && now_ms > 0 {
+        let learned_nh = if !via_ble && !is_any_rescue && !force_fallback_flood && now_ms > 0 {
             if want_ack {
                 self.next_hops.lookup(peer_id, now_ms)
             } else {
@@ -3494,7 +3727,7 @@ impl<
             .sessions
             .iter_mut()
             .flatten()
-            .find(|st| st.peer_id == peer_id && st.is_open_rescue == is_sos_rescue)
+            .find(|st| st.peer_id == peer_id && st.session_kind == session_kind)
             .ok_or(NodeError::NotFound)?;
         let did_dh_step = new_dh_priv.is_some();
         let n = st
@@ -3514,7 +3747,10 @@ impl<
         st.local_engaged = true;
         if now_ms > 0 {
             st.last_activity_ms = now_ms;
-            if matches!(kind, DmTrafficKind::User | DmTrafficKind::SosRescue) {
+            if matches!(
+                kind,
+                DmTrafficKind::User | DmTrafficKind::SosRescue | DmTrafficKind::SosRescueInitiator
+            ) {
                 st.user_dm_activity_ms = now_ms;
             }
             if did_dh_step {
@@ -3534,7 +3770,7 @@ impl<
                 nh_slice.copy_from_slice(&nh.to_le_bytes());
             }
         }
-        if !is_sos_rescue {
+        if !is_any_rescue {
             self.check_and_record_local_tx_via(n, via_ble)?;
         }
         if let Some(frame) = out.get(..n) {
@@ -3554,7 +3790,7 @@ impl<
                     .sessions
                     .iter()
                     .flatten()
-                    .find(|st| st.peer_id == peer_id && st.is_open_rescue == is_sos_rescue)
+                    .find(|st| st.peer_id == peer_id && st.session_kind == session_kind)
                     .and_then(|st| st.last_rx_hops);
                 let effective_relays = if via_ble
                     || hop_start == 0
@@ -3581,7 +3817,7 @@ impl<
                         .saturating_add(effective_relays.saturating_mul(per_hop_rtt))
                         .saturating_add(jitter)
                 };
-                if !self.reliable_dm.track_with_rescue_opts(
+                if !self.reliable_dm.track_with_session_kind(
                     peer_id,
                     epoch,
                     seq,
@@ -3590,7 +3826,7 @@ impl<
                     now_ms,
                     via_ble,
                     kind == DmTrafficKind::RecoverySkdReply,
-                    is_sos_rescue,
+                    session_kind,
                 ) {
                     self.security_counters.table_full_drops =
                         self.security_counters.table_full_drops.saturating_add(1);
@@ -4508,14 +4744,31 @@ impl<
                                         >= reack_cooldown_for_hops(e.hops_obs)
                             });
                             let sess_idx = self.sessions.iter().position(|s| {
-                                matches!(s, Some(st) if st.peer_id == hdr.src_id && st.is_open_rescue == addressed_to_open)
+                                matches!(
+                                    s,
+                                    Some(st) if st.peer_id == hdr.src_id
+                                        && if addressed_to_open {
+                                            st.session_kind == DmSessionKind::OpenRescueResponder
+                                        } else {
+                                            matches!(
+                                                st.session_kind,
+                                                DmSessionKind::Private
+                                                    | DmSessionKind::OpenRescueInitiator
+                                            )
+                                        }
+                                )
                             });
                             if let (Some(r_idx), Some(s_idx)) = (reack_idx, sess_idx) {
                                 let est_ack = 64;
-                                // A5 (`R-03`): ALL `open_x25519` rescue ACKs/re-ACKs (configured
-                                // AND pre-region) are gated & charged by the rendezvous ledger in
-                                // `BenchApp::drain_tx_queue`, NEVER by the home preset's ledger.
-                                let is_open_rescue_ack = addressed_to_open;
+                                // A5 (`R-03`) / DE-01 §2.5: ALL `open_x25519` rescue ACKs/re-ACKs
+                                // (victim responder AND rescuer initiator) are gated & charged by
+                                // the rendezvous ledger in `BenchApp`, NEVER by the home preset's ledger.
+                                let matched_kind = self
+                                    .sessions
+                                    .get(s_idx)
+                                    .and_then(Option::as_ref)
+                                    .map_or(DmSessionKind::Private, |st| st.session_kind);
+                                let is_open_rescue_ack = matched_kind.is_any_open_rescue();
                                 if !consumes_rf_duty_cycle
                                     || is_open_rescue_ack
                                     || self.check_local_tx_budget(est_ack).is_ok()
@@ -4586,9 +4839,25 @@ impl<
                     RxEvent::Dropped(DropReason::Replay)
                 } else {
                     let sess_idx = self.sessions.iter().position(|s| {
-                        matches!(s, Some(st) if st.peer_id == hdr.src_id && st.is_open_rescue == addressed_to_open)
+                        matches!(
+                            s,
+                            Some(st) if st.peer_id == hdr.src_id
+                                && if addressed_to_open {
+                                    st.session_kind == DmSessionKind::OpenRescueResponder
+                                } else {
+                                    matches!(
+                                        st.session_kind,
+                                        DmSessionKind::Private | DmSessionKind::OpenRescueInitiator
+                                    )
+                                }
+                        )
                     });
                     if let Some(idx) = sess_idx {
+                        let matched_kind = self
+                            .sessions
+                            .get(idx)
+                            .and_then(Option::as_ref)
+                            .map_or(DmSessionKind::Private, |st| st.session_kind);
                         // KA-11 / KC-02 / KC-43: Try `active` session first; if it fails and this
                         // peer's dedicated per-slot `pending` responder session exists, try
                         // promoting it ONLY on valid AEAD decrypt!
@@ -4641,7 +4910,7 @@ impl<
                         };
                         if promoted {
                             self.reliable_dm
-                                .purge_peer_kind(&hdr.src_id, addressed_to_open);
+                                .purge_peer_session_kind(&hdr.src_id, matched_kind);
                             self.last_promoted_peer = Some(hdr.src_id);
                         }
                         #[allow(clippy::single_match_else)]
@@ -4669,6 +4938,7 @@ impl<
                                     false
                                 };
                                 if relay_fresh
+                                    && matched_kind == DmSessionKind::Private
                                     && self.next_hops.lookup(hdr.src_id, now_ms).is_none()
                                 {
                                     self.next_hops.learn_want_ack_only(
@@ -4706,10 +4976,11 @@ impl<
                                                 self.recent_ack_cursor.wrapping_add(1);
                                         }
                                     }
-                                    // A5 (`R-03`): ALL `open_x25519` rescue ACKs (configured AND
-                                    // pre-region) are gated & charged strictly by the rendezvous
-                                    // ledger in `BenchApp`, NEVER by the home preset's ledger.
-                                    let is_open_rescue_ack = addressed_to_open;
+                                    // A5 (`R-03`) / DE-01 §2.5: ALL `open_x25519` rescue ACKs
+                                    // (victim responder AND rescuer initiator) are gated & charged
+                                    // strictly by the rendezvous ledger in `BenchApp`, NEVER by the
+                                    // home preset's ledger.
+                                    let is_open_rescue_ack = matched_kind.is_any_open_rescue();
                                     if !consumes_rf_duty_cycle
                                         || is_open_rescue_ack
                                         || self.check_local_tx_budget(64).is_ok()
@@ -4784,11 +5055,29 @@ impl<
                                     }
                                 }
                                 // Auto-install Mode A SenderKeyDist (app_port = 3) when delivered over DM (RFC-0003 §5.1).
-                                // Security (KST-14, KC-60, R-01): NEVER process private group SKD
-                                // control frames over an `open_x25519` rescue DM session, and ALWAYS
-                                // zeroize `pt_out` when payload decodes as SKD.
+                                // Security (KST-14, KC-60, R-01, DE-01 §2.5): NEVER process private
+                                // group SKD/SKR control frames over any `open_x25519` rescue DM
+                                // session. On `OpenRescueInitiator`, explicitly drop, zeroize, and
+                                // count inbound SKD/SKR frames (`DE-01 §2.5`).
                                 let mut skd_event: Option<RxEvent> = None;
-                                if !addressed_to_open {
+                                if matched_kind == DmSessionKind::OpenRescueInitiator {
+                                    if let Some(pt_slice) = pt_out.get(..pt_len) {
+                                        if SenderKeyDist::decode_cbor(pt_slice).is_ok()
+                                            || SenderKeyReq::decode_cbor(pt_slice).is_ok()
+                                        {
+                                            if let Some(w) = pt_out.get_mut(..pt_len) {
+                                                w.fill(0);
+                                            }
+                                            self.security_counters.unauthorized_members = self
+                                                .security_counters
+                                                .unauthorized_members
+                                                .saturating_add(1);
+                                            skd_event = Some(RxEvent::Dropped(
+                                                DropReason::UnauthorizedMember,
+                                            ));
+                                        }
+                                    }
+                                } else if matched_kind == DmSessionKind::Private {
                                     if let Some(pt_slice) = pt_out.get(..pt_len) {
                                         if let Ok(dist) = SenderKeyDist::decode_cbor(pt_slice) {
                                             let mut outcome: Option<RxEvent> = None;
@@ -5025,9 +5314,18 @@ impl<
                         .iter_mut()
                         .flatten()
                         .find(|st| {
-                            st.peer_id == hdr.src_id && st.is_open_rescue == addressed_to_open
+                            st.peer_id == hdr.src_id
+                                && if addressed_to_open {
+                                    st.session_kind == DmSessionKind::OpenRescueResponder
+                                } else {
+                                    matches!(
+                                        st.session_kind,
+                                        DmSessionKind::Private | DmSessionKind::OpenRescueInitiator
+                                    )
+                                }
                         })
                         .map(|st| {
+                            let kind = st.session_kind;
                             let res = st.active.verify_ack_receipt(raw);
                             if res.is_ok() {
                                 st.last_activity_ms = now_ms;
@@ -5035,53 +5333,55 @@ impl<
                                 st.exchanged_dm = true;
                                 st.unacked_failures = 0;
                             }
-                            res
+                            (kind, res)
                         });
                     match found {
-                        Some(Ok(v_ack)) => {
+                        Some((matched_kind, Ok(v_ack))) => {
                             let _ = self.commit_replay(hdr.src_id, hdr.epoch, hdr.seq);
                             // Cancel pending reliable DM(s) ONLY on cryptographically verified ACK
                             // (RFC-0003 §4, RFC-0004 §2.4): primary `(acked_epoch, acked_seq)` plus
-                            // same-epoch 16-bit `sack_bitmap`. Route confirmation/learning below
-                            // stays strictly once per verified ACK frame (never once per SACKed DM).
-                            ack_cleared_count = self.reliable_dm.acknowledge_with_sack_kind(
-                                hdr.src_id,
-                                v_ack.acked_epoch,
-                                v_ack.acked_seq,
-                                v_ack.sack_bitmap,
-                                addressed_to_open,
-                            );
+                            // same-epoch 16-bit `sack_bitmap`, strictly scoped to `matched_kind`.
+                            ack_cleared_count =
+                                self.reliable_dm.acknowledge_with_sack_session_kind(
+                                    hdr.src_id,
+                                    v_ack.acked_epoch,
+                                    v_ack.acked_seq,
+                                    v_ack.sack_bitmap,
+                                    matched_kind,
+                                );
                             #[cfg(test)]
                             {
                                 self.ack_route_effect_calls =
                                     self.ack_route_effect_calls.saturating_add(1);
                             }
-                            self.next_hops.record_success(hdr.src_id, now_ms);
-                            // RFC-0004 §2.3 #1 (`KA-36`): Learn `relay_id` ONLY when it is neither
-                            // the ACK sender's own handle nor ours, AND uniquely matches a fresh
-                            // 1-hop non-leaf neighbor authenticated via a signed 0-hop beacon or
-                            // 1-hop LinkControl probe (never from unauthenticated `hop_limit`).
-                            let src_handle = node_handle(&hdr.src_id);
-                            let own_handle = node_handle(self.identity.node_id());
-                            let cur_nh = self.next_hops.lookup(hdr.src_id, now_ms);
-                            if consumes_rf_duty_cycle
-                                && hdr.hop_limit < hdr.hop_start
-                                && hdr.relay_id != 0
-                                && hdr.relay_id != src_handle
-                                && hdr.relay_id != own_handle
-                                && self.check_fresh_relay_handle(hdr.relay_id, now_ms)
-                                && (cur_nh.is_none()
-                                    || (cur_nh == Some(hdr.relay_id)
-                                        && self
-                                            .next_hops
-                                            .lookup_confirmed(hdr.src_id, now_ms)
-                                            .is_none()))
-                            {
-                                self.next_hops.learn(hdr.src_id, hdr.relay_id, now_ms);
+                            if matched_kind == DmSessionKind::Private {
+                                self.next_hops.record_success(hdr.src_id, now_ms);
+                                // RFC-0004 §2.3 #1 (`KA-36`): Learn `relay_id` ONLY when it is neither
+                                // the ACK sender's own handle nor ours, AND uniquely matches a fresh
+                                // 1-hop non-leaf neighbor authenticated via a signed 0-hop beacon or
+                                // 1-hop LinkControl probe (never from unauthenticated `hop_limit`).
+                                let src_handle = node_handle(&hdr.src_id);
+                                let own_handle = node_handle(self.identity.node_id());
+                                let cur_nh = self.next_hops.lookup(hdr.src_id, now_ms);
+                                if consumes_rf_duty_cycle
+                                    && hdr.hop_limit < hdr.hop_start
+                                    && hdr.relay_id != 0
+                                    && hdr.relay_id != src_handle
+                                    && hdr.relay_id != own_handle
+                                    && self.check_fresh_relay_handle(hdr.relay_id, now_ms)
+                                    && (cur_nh.is_none()
+                                        || (cur_nh == Some(hdr.relay_id)
+                                            && self
+                                                .next_hops
+                                                .lookup_confirmed(hdr.src_id, now_ms)
+                                                .is_none()))
+                                {
+                                    self.next_hops.learn(hdr.src_id, hdr.relay_id, now_ms);
+                                }
                             }
                             RxEvent::AckVerified(v_ack)
                         }
-                        Some(Err(_)) => {
+                        Some((_, Err(_))) => {
                             self.security_counters.auth_failures =
                                 self.security_counters.auth_failures.saturating_add(1);
                             RxEvent::Dropped(DropReason::AuthFailed)

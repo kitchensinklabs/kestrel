@@ -3309,13 +3309,49 @@ pub const MAX_LOCAL_PENDING_DM: usize = 8;
 /// Maximum total transmission attempts per reliable DM (initial + 1 directed retry + 1 fallback flood).
 pub const MAX_RELIABLE_DM_ATTEMPTS: u8 = 3;
 
+/// Isolation class for DM sessions and pending reliable DM retries (`RFC-0003 §6.4`, `DE-01 §2.5`).
+///
+/// Kept `#[repr(u8)]` (`1 B`) so `SessionSlot` and `PendingReliableDm` retain zero RAM growth on
+/// nRF52840 (`techo,ble-peripheral`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DmSessionKind {
+    /// Standard private node-identity DM session (`dst_tag == node_id[0..4]`).
+    Private = 0,
+    /// Victim-side RFC-0003 §6.4 `open_x25519` rescue responder session (`dst_tag == open_src_id[0..4]`).
+    OpenRescueResponder = 1,
+    /// Rescuer-side DE-01 §2.5 `open_x25519` rescue initiator session (`dst_tag == node_id[0..4]`,
+    /// strictly isolated from private sessions: no owner eviction, no SKD/Admin/Gateway, no pinning).
+    OpenRescueInitiator = 2,
+}
+
+impl DmSessionKind {
+    /// Returns `true` for either victim-side or rescuer-side open-rescue sessions.
+    #[must_use]
+    pub const fn is_any_open_rescue(self) -> bool {
+        !matches!(self, Self::Private)
+    }
+
+    /// Returns `true` iff this is a victim-side `open_x25519` rescue responder session.
+    #[must_use]
+    pub const fn is_open_rescue_responder(self) -> bool {
+        matches!(self, Self::OpenRescueResponder)
+    }
+
+    /// Returns `true` iff this is a rescuer-side `DE-01` open-rescue initiator session.
+    #[must_use]
+    pub const fn is_open_rescue_initiator(self) -> bool {
+        matches!(self, Self::OpenRescueInitiator)
+    }
+}
+
 #[derive(Clone, Copy)]
 #[allow(clippy::struct_excessive_bools)]
 struct PendingReliableDm {
     used: bool,
     via_ble: bool,
     is_recovery_reply: bool,
-    is_open_rescue: bool,
+    session_kind: DmSessionKind,
     peer_id: [u8; 8],
     epoch: u16,
     seq: u32,
@@ -3332,7 +3368,7 @@ impl PendingReliableDm {
             used: false,
             via_ble: false,
             is_recovery_reply: false,
-            is_open_rescue: false,
+            session_kind: DmSessionKind::Private,
             peer_id: [0u8; 8],
             epoch: 0,
             seq: 0,
@@ -3362,9 +3398,12 @@ pub struct ReliableRetryTx {
     pub via_ble: bool,
     /// `true` when this retry belongs to a `SenderKeyReq` reply (metered under the reply budget).
     pub is_recovery_reply: bool,
-    /// `true` when this retry belongs to an RFC-0003 §6.4 `open_x25519` rescue DM (must retry on
-    /// the SOS rendezvous preset and never trigger private node-identity re-handshakes).
+    /// `true` when this retry belongs to an RFC-0003 §6.4 `open_x25519` rescue DM (either victim
+    /// responder or rescuer initiator — must retry on the SOS rendezvous preset and never trigger
+    /// private node-identity re-handshakes).
     pub is_open_rescue: bool,
+    /// Exact three-way DM session kind (`Private`, `OpenRescueResponder`, or `OpenRescueInitiator`).
+    pub session_kind: DmSessionKind,
 }
 
 /// RFC-0004 §2.3 & §2.4 zero-heap bounded reliable DM retransmission queue.
@@ -3396,12 +3435,33 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         self.slots.iter().any(|s| s.used && &s.peer_id == peer_id)
     }
 
-    /// Remove all pending reliable DMs for `peer_id` matching `is_open_rescue` so tearing down a
-    /// private session never purges an active rescue DM (and vice versa).
+    /// Returns `true` when at least one unacknowledged reliable DM of exact `kind` is in flight for
+    /// `peer_id`.
+    #[must_use]
+    pub fn has_pending_for_session_kind(&self, peer_id: &[u8; 8], kind: DmSessionKind) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.used && &s.peer_id == peer_id && s.session_kind == kind)
+    }
+
+    /// Remove all pending reliable DMs for `peer_id` matching `is_open_rescue` (`Private` vs
+    /// `OpenRescueResponder`) so tearing down a private session never purges an active rescue DM
+    /// (and vice versa).
     pub fn purge_peer_kind(&mut self, peer_id: &[u8; 8], is_open_rescue: bool) -> usize {
+        let kind = if is_open_rescue {
+            DmSessionKind::OpenRescueResponder
+        } else {
+            DmSessionKind::Private
+        };
+        self.purge_peer_session_kind(peer_id, kind)
+    }
+
+    /// Remove all pending reliable DMs for `peer_id` matching the exact [`DmSessionKind`]
+    /// (`Private`, `OpenRescueResponder`, or `OpenRescueInitiator`).
+    pub fn purge_peer_session_kind(&mut self, peer_id: &[u8; 8], kind: DmSessionKind) -> usize {
         let mut purged = 0usize;
         for slot in &mut self.slots {
-            if slot.used && &slot.peer_id == peer_id && slot.is_open_rescue == is_open_rescue {
+            if slot.used && &slot.peer_id == peer_id && slot.session_kind == kind {
                 *slot = PendingReliableDm::empty();
                 purged += 1;
             }
@@ -3524,7 +3584,7 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
     }
 
     /// Track an outbound `want_ack` DM frame with `via_ble`, `is_recovery_reply`, and
-    /// `is_open_rescue` tags.
+    /// `is_open_rescue` tags (`Private` vs `OpenRescueResponder`).
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
     pub fn track_with_rescue_opts(
         &mut self,
@@ -3538,6 +3598,38 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         is_recovery_reply: bool,
         is_open_rescue: bool,
     ) -> bool {
+        let kind = if is_open_rescue {
+            DmSessionKind::OpenRescueResponder
+        } else {
+            DmSessionKind::Private
+        };
+        self.track_with_session_kind(
+            peer_id,
+            epoch,
+            seq,
+            frame,
+            retry_interval_ms,
+            now_ms,
+            via_ble,
+            is_recovery_reply,
+            kind,
+        )
+    }
+
+    /// Track an outbound `want_ack` DM frame with exact three-way [`DmSessionKind`] isolation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn track_with_session_kind(
+        &mut self,
+        peer_id: [u8; 8],
+        epoch: u16,
+        seq: u32,
+        frame: &[u8],
+        retry_interval_ms: u64,
+        now_ms: u64,
+        via_ble: bool,
+        is_recovery_reply: bool,
+        session_kind: DmSessionKind,
+    ) -> bool {
         if frame.is_empty() || frame.len() > LORA_MAX_FRAME_LEN {
             return false;
         }
@@ -3547,7 +3639,7 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
                 slot.used = true;
                 slot.via_ble = via_ble;
                 slot.is_recovery_reply = is_recovery_reply;
-                slot.is_open_rescue = is_open_rescue;
+                slot.session_kind = session_kind;
                 slot.peer_id = peer_id;
                 slot.epoch = epoch;
                 slot.seq = seq;
@@ -3587,8 +3679,7 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
     }
 
     /// Cancel pending reliable DM(s) matching `(peer_id, acked_epoch, acked_seq / sack_bitmap)`
-    /// strictly within the matching session kind (`is_open_rescue`) so private ACKs never cancel
-    /// rescue DMs (and vice versa).
+    /// strictly within the matching session kind (`Private` vs `OpenRescueResponder`).
     pub fn acknowledge_with_sack_kind(
         &mut self,
         peer_id: [u8; 8],
@@ -3597,13 +3688,32 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         sack_bitmap: u16,
         is_open_rescue: bool,
     ) -> u8 {
+        let kind = if is_open_rescue {
+            DmSessionKind::OpenRescueResponder
+        } else {
+            DmSessionKind::Private
+        };
+        self.acknowledge_with_sack_session_kind(peer_id, acked_epoch, acked_seq, sack_bitmap, kind)
+    }
+
+    /// Cancel pending reliable DM(s) matching `(peer_id, acked_epoch, acked_seq / sack_bitmap)`
+    /// strictly within the exact [`DmSessionKind`] so private, victim-rescue, and
+    /// rescuer-initiator ACKs never cancel across isolation boundaries.
+    pub fn acknowledge_with_sack_session_kind(
+        &mut self,
+        peer_id: [u8; 8],
+        acked_epoch: u16,
+        acked_seq: u32,
+        sack_bitmap: u16,
+        session_kind: DmSessionKind,
+    ) -> u8 {
         if acked_epoch == 0 || acked_seq == 0 {
             return 0;
         }
         let mut cleared = 0u8;
         for slot in &mut self.slots {
             if !slot.used
-                || slot.is_open_rescue != is_open_rescue
+                || slot.session_kind != session_kind
                 || slot.peer_id != peer_id
                 || slot.epoch != acked_epoch
             {
@@ -3670,6 +3780,17 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         &mut self,
         now_ms: u64,
     ) -> Option<([u8; 8], bool, bool, bool)> {
+        self.poll_exhausted_with_session_kind(now_ms)
+            .map(|(peer_id, via_ble, is_reply, kind)| {
+                (peer_id, via_ble, is_reply, kind.is_any_open_rescue())
+            })
+    }
+
+    /// Poll for an exhausted reliable DM returning `(peer_id, via_ble, is_recovery_reply, session_kind)`.
+    pub fn poll_exhausted_with_session_kind(
+        &mut self,
+        now_ms: u64,
+    ) -> Option<([u8; 8], bool, bool, DmSessionKind)> {
         for slot in &mut self.slots {
             if slot.used
                 && slot.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS
@@ -3678,9 +3799,9 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
                 let peer_id = slot.peer_id;
                 let via_ble = slot.via_ble;
                 let is_reply = slot.is_recovery_reply;
-                let is_rescue = slot.is_open_rescue;
+                let kind = slot.session_kind;
                 *slot = PendingReliableDm::empty();
-                return Some((peer_id, via_ble, is_reply, is_rescue));
+                return Some((peer_id, via_ble, is_reply, kind));
             }
         }
         None
@@ -3703,7 +3824,7 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
             if slot.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS {
                 continue;
             }
-            let cleared = if slot.via_ble || slot.is_open_rescue {
+            let cleared = if slot.via_ble || slot.session_kind.is_any_open_rescue() {
                 false
             } else {
                 next_hops.record_failure(slot.peer_id)
@@ -3732,7 +3853,8 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
                 is_fallback_flood,
                 via_ble: slot.via_ble,
                 is_recovery_reply: slot.is_recovery_reply,
-                is_open_rescue: slot.is_open_rescue,
+                is_open_rescue: slot.session_kind.is_any_open_rescue(),
+                session_kind: slot.session_kind,
             };
             // KA-06 / KC-04: 1.5x exponential backoff before final attempt #3 AND retain slot
             // for one final ACK wait window after attempt #3 so late ACKs cancel cleanly and
