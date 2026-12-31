@@ -760,6 +760,9 @@ impl NoiseHandshake {
 
     /// Returns `true` iff this handshake was constructed for an RFC-0003 §6.4 `open_x25519`
     /// post-SOS rescue exchange (`new_open_rescue_initiator` or `new_open_rescue_responder`).
+    ///
+    /// `[0u8; 8]` is the non-rescue sentinel; open SOS incident IDs are non-zero random IDs
+    /// validated at construction time.
     #[must_use]
     pub fn is_open_rescue_handshake(&self) -> bool {
         self.rescue_incident_id != [0u8; 8]
