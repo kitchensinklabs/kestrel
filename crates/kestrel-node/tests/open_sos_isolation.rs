@@ -693,17 +693,32 @@ fn pr53_rescuer_two_fault_boots_epoch2_lt_epoch1_reanchor_and_reboot() {
             rescuer.on_rx_frame(&dm_b1[..dm_b1_len], 6.0, 2_000, &mut pt, &mut ack, &mut rly);
         assert!(matches!(rep1.event, RxEvent::DmDelivered { src_id, .. } if src_id == v_open_id));
 
-        // Also capture a Boot #1 ACK_RECEIPT from victim1 to rescuer.
+        // Also capture a Boot #1 ACK_RECEIPT from victim1 to rescuer and verify the verified ACK
+        // clears the `OpenRescueInitiator` reliable-DM retry slot (kills kind-mismatch ACK mutant).
         let mut r_dm = [0u8; LORA_MAX_FRAME_LEN];
         let r_dm_len = rescuer
             .send_open_rescue_initiator_dm(v_open_id, b"hold-on", 3, true, None, 2_500, &mut r_dm)
             .unwrap();
+        assert!(
+            rescuer.has_pending_reliable_dm_for_kind(
+                &v_open_id,
+                kestrel_node::DmSessionKind::OpenRescueInitiator
+            ),
+            "reliable Initiator DM must be tracked under DmSessionKind::OpenRescueInitiator"
+        );
         let v_rep1 =
             victim1.on_rx_frame(&r_dm[..r_dm_len], 6.0, 2_600, &mut pt, &mut ack, &mut rly);
         assert!(v_rep1.ack_len > 0);
         let ack_b1 = ack[..v_rep1.ack_len].to_vec();
         let r_ack1 = rescuer.on_rx_frame(&ack_b1, 6.0, 2_700, &mut pt, &mut ack, &mut rly);
         assert!(matches!(r_ack1.event, RxEvent::AckVerified(_)));
+        assert!(
+            !rescuer.has_pending_reliable_dm_for_kind(
+                &v_open_id,
+                kestrel_node::DmSessionKind::OpenRescueInitiator
+            ),
+            "verified ACK must clear the matching OpenRescueInitiator reliable-DM retry slot"
+        );
 
         // Persist rescuer replay table & simulate a rescuer reboot between Boot #1 and Boot #2!
         let mut rescuer_store = MemStore::default();
