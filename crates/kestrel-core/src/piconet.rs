@@ -367,27 +367,37 @@ pub struct ReassembledFrame {
     pub len: usize,
 }
 
-/// Zero-heap per-connection `KS-BLE-1` frame reassembler (`512 B` static buffer).
-pub struct BleChunkReassembler {
+/// Zero-heap per-connection `KS-BLE-1` frame reassembler (defaults to `512 B` static buffer;
+/// callers that only accept `BLE_AUTH_MAX_FRAME_LEN` (`320 B`) may instantiate
+/// `BleChunkReassembler<BLE_AUTH_MAX_FRAME_LEN>` to save `192 B` per connection slot).
+pub struct BleChunkReassembler<const MAX_LEN: usize = BLE_MAX_FRAME_LEN> {
     active: bool,
     chan: BleChannel,
     msg_seq: u8,
     total_len: usize,
     cursor: usize,
     started_ms: u64,
-    buf: [u8; BLE_MAX_FRAME_LEN],
+    buf: [u8; MAX_LEN],
 }
 
-impl Default for BleChunkReassembler {
+impl<const MAX_LEN: usize> Default for BleChunkReassembler<MAX_LEN> {
     fn default() -> Self {
-        Self::new()
+        Self::new_bounded()
     }
 }
 
-impl BleChunkReassembler {
-    /// Create an empty, zeroed reassembler slot.
+impl BleChunkReassembler<BLE_MAX_FRAME_LEN> {
+    /// Create an empty, zeroed reassembler slot with the default `BLE_MAX_FRAME_LEN` (512 B) cap.
     #[must_use]
     pub const fn new() -> Self {
+        Self::new_bounded()
+    }
+}
+
+impl<const MAX_LEN: usize> BleChunkReassembler<MAX_LEN> {
+    /// Create an empty, zeroed reassembler slot bounded to `MAX_LEN` bytes.
+    #[must_use]
+    pub const fn new_bounded() -> Self {
         Self {
             active: false,
             chan: BleChannel::KestrelWire,
@@ -395,7 +405,7 @@ impl BleChunkReassembler {
             total_len: 0,
             cursor: 0,
             started_ms: 0,
-            buf: [0u8; BLE_MAX_FRAME_LEN],
+            buf: [0u8; MAX_LEN],
         }
     }
 
@@ -462,8 +472,8 @@ impl BleChunkReassembler {
                 BleChannel::AuthWire => BLE_AUTH_ENV_OVERHEAD + HEADER_LEN,
                 BleChannel::CompanionNoise | BleChannel::LinkAuth => 1,
             };
-            if len_or_off < min_len || len_or_off > BLE_MAX_FRAME_LEN || payload.len() > len_or_off
-            {
+            let max_allowed = MAX_LEN.min(BLE_MAX_FRAME_LEN);
+            if len_or_off < min_len || len_or_off > max_allowed || payload.len() > len_or_off {
                 self.reset();
                 return Err(BleFrameError::InvalidLength);
             }
@@ -1496,5 +1506,48 @@ mod tests {
             Some((BleChannel::AuthWire, elen))
         );
         assert_eq!(&reasm_out[..elen], &env[..elen]);
+    }
+
+    #[test]
+    fn ble_chunk_reassembler_bounded_cap_accepts_320_and_rejects_321() {
+        let mut reasm = BleChunkReassembler::<BLE_AUTH_MAX_FRAME_LEN>::new_bounded();
+        assert_eq!(
+            core::mem::size_of_val(&reasm),
+            core::mem::size_of::<BleChunkReassembler<BLE_AUTH_MAX_FRAME_LEN>>()
+        );
+        assert!(
+            core::mem::size_of::<BleChunkReassembler<BLE_AUTH_MAX_FRAME_LEN>>()
+                < core::mem::size_of::<BleChunkReassembler>()
+        );
+        let ok_frame = [0x5Au8; BLE_AUTH_MAX_FRAME_LEN];
+        let mut framer =
+            BleChunkFramer::new(BleChannel::KestrelWire, 1, &ok_frame, BLE_MIN_ATT_PAYLOAD)
+                .unwrap();
+        let mut chunk = [0u8; 20];
+        let mut out = [0u8; BLE_AUTH_MAX_FRAME_LEN];
+        let mut got = None;
+        while let Ok(Some(n)) = framer.next_chunk(&mut chunk) {
+            if let Ok(Some(m)) = reasm.push_chunk(&chunk[..n], 100, &mut out) {
+                got = Some(m);
+            }
+        }
+        assert_eq!(
+            got.map(|m| (m.chan, m.len)),
+            Some((BleChannel::KestrelWire, BLE_AUTH_MAX_FRAME_LEN))
+        );
+        assert_eq!(&out[..], &ok_frame[..]);
+
+        // Frame of 321 bytes MUST be rejected by BleChunkReassembler<320> without panic.
+        let too_big = [0xA5u8; BLE_AUTH_MAX_FRAME_LEN + 1];
+        let mut framer_big =
+            BleChunkFramer::new(BleChannel::KestrelWire, 2, &too_big, BLE_MIN_ATT_PAYLOAD).unwrap();
+        let mut err = None;
+        while let Ok(Some(n)) = framer_big.next_chunk(&mut chunk) {
+            if let Err(e) = reasm.push_chunk(&chunk[..n], 200, &mut out) {
+                err = Some(e);
+                break;
+            }
+        }
+        assert_eq!(err, Some(BleFrameError::InvalidLength));
     }
 }

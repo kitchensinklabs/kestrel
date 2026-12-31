@@ -8882,7 +8882,7 @@ fn pr53_bench_app_two_fault_boot_rescuer_msg2_handler_end_to_end() {
     use core::cell::Cell;
     use kestrel_core::noise::NoiseHandshake;
     use kestrel_core::open::{SavedRecoveryKeyRecord, OPEN_KIND_DISTRESS, OPEN_REC_STORAGE_KEY};
-    use kestrel_core::wire::{FrameHeader, FrameType, HEADER_LEN};
+    use kestrel_core::wire::{FrameHeader, FrameType};
     use kestrel_node::open_sos::{PersistedOpenState, OPEN_SOS_STORAGE_KEY};
 
     struct BootWriteFailSt {
@@ -10801,7 +10801,7 @@ fn de01_pra_bench_msg2_isolation_no_skd_no_keystore_table_full_and_admin_gateway
     use kestrel_core::group::{GroupChannel, GroupMode};
     use kestrel_core::noise::NoiseHandshake;
     use kestrel_core::open::OpenIdentity;
-    use kestrel_core::wire::{FrameHeader, FrameType, HEADER_LEN};
+    use kestrel_core::wire::{FrameHeader, FrameType};
     use kestrel_node::DmSessionKind;
 
     // Set up rescuer BenchApp with an active Mode A group to prove Msg2 SKD skip (`!is_open_rescue_hs`).
@@ -11224,7 +11224,7 @@ fn de01_pra_bench_msg2_isolation_no_skd_no_keystore_table_full_and_admin_gateway
 fn de01_pra_bench_teardown_purges_tx_queue_peer_sos_rescue_dm_only() {
     use kestrel_core::noise::NoiseHandshake;
     use kestrel_core::open::OpenIdentity;
-    use kestrel_core::wire::{FrameHeader, FrameType, HEADER_LEN};
+    use kestrel_core::wire::{FrameHeader, FrameType};
     use kestrel_node::DmSessionKind;
 
     let (mut app, sh) = boot_with_seed(Some(1), [0x61; 32]);
@@ -11399,4 +11399,1384 @@ fn de01_pra_bench_teardown_purges_tx_queue_peer_sos_rescue_dm_only() {
         aired.contains(&f_emerg),
         "DE-01 v1.6 Test 4: queued SosEmergency frame must stay untouched by rescuer teardown"
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn de01_prb_cache_pairing_low_order_fixed_incident_id_and_heard_directly() {
+    use crate::open_sos::{OpenInboxRing, RescueState, DIRECT_RX_TIME_TOLERANCE_S};
+    use kestrel_core::open::{
+        OpenIdentity, OPEN_KIND_DISTRESS, OPEN_KIND_DISTRESS_CANCEL, OPEN_KIND_DISTRESS_KEY,
+    };
+
+    let mut inbox: OpenInboxRing<4> = OpenInboxRing::new();
+    let v1 = OpenIdentity::derive_from_seeds(&[0x11; 32], &[0x12; 32], 0).unwrap();
+    let v2 = OpenIdentity::derive_from_seeds(&[0x21; 32], &[0x22; 32], 0).unwrap();
+    let fixed_inc = [0xA5, 0x5A, 0xA5, 0x5A, 0xA5, 0x5A, 0xA5, 0x5A];
+
+    // 1. Standalone DISTRESS_KEY without prior DISTRESS MUST NOT create an entry.
+    let rep_orphan_key = inbox.push_verified_de01(
+        OPEN_KIND_DISTRESS_KEY,
+        *v1.open_src_id(),
+        Some(v1.open_pub()),
+        Some(*v1.open_x25519()),
+        fixed_inc,
+        12,
+        10,
+        90,
+        None,
+        "",
+        1_000,
+        false,
+        true,
+    );
+    assert!(!rep_orphan_key.alarm_active);
+    assert_eq!(inbox.iter().count(), 0);
+
+    // 2. Relayed DISTRESS (`direct_on_rendezvous = false`) with inline DH key caches the key
+    //    but stays `Idle` (NOT `Offerable`, `last_direct_rx_ms == 0`, DE-01 v1.5 §6 #9).
+    let rep_relayed = inbox.push_verified_de01(
+        OPEN_KIND_DISTRESS,
+        *v1.open_src_id(),
+        Some(v1.open_pub()),
+        None,
+        fixed_inc,
+        12,
+        10,
+        90,
+        None,
+        "HELP V1",
+        2_000,
+        false,
+        true,
+    );
+    assert!(rep_relayed.alarm_active);
+    let e1 = inbox.find_distress_by_src_id(v1.open_src_id()).unwrap();
+    assert_eq!(e1.rescue_state, RescueState::Idle);
+    assert_eq!(e1.last_direct_rx_ms, 0);
+    assert!(e1.open_x25519().is_none());
+
+    // 3. Low-order open_x25519 (`[0u8; 32]`) in DISTRESS_KEY MUST be refused at fill time!
+    let _ = inbox.push_verified_de01(
+        OPEN_KIND_DISTRESS_KEY,
+        *v1.open_src_id(),
+        Some(v1.open_pub()),
+        Some([0u8; 32]),
+        fixed_inc,
+        12,
+        10,
+        90,
+        None,
+        "",
+        2_500,
+        false,
+        true,
+    );
+    assert!(inbox
+        .find_distress_by_src_id(v1.open_src_id())
+        .unwrap()
+        .open_x25519()
+        .is_none());
+
+    // 4. DISTRESS_KEY with wrong `open_ed_pub` or wrong `incident_id` MUST NOT fill v1!
+    let _ = inbox.push_verified_de01(
+        OPEN_KIND_DISTRESS_KEY,
+        *v1.open_src_id(),
+        Some(v2.open_pub()),
+        Some(*v2.open_x25519()),
+        fixed_inc,
+        12,
+        10,
+        90,
+        None,
+        "",
+        2_600,
+        false,
+        true,
+    );
+    let _ = inbox.push_verified_de01(
+        OPEN_KIND_DISTRESS_KEY,
+        *v1.open_src_id(),
+        Some(v1.open_pub()),
+        Some(*v1.open_x25519()),
+        [0x99; 8],
+        12,
+        10,
+        90,
+        None,
+        "",
+        2_700,
+        false,
+        true,
+    );
+    assert!(inbox
+        .find_distress_by_src_id(v1.open_src_id())
+        .unwrap()
+        .open_x25519()
+        .is_none());
+
+    // 5. Matching DISTRESS_KEY fills `open_x25519`, still `Idle` until directly heard on rendezvous!
+    let _ = inbox.push_verified_de01(
+        OPEN_KIND_DISTRESS_KEY,
+        *v1.open_src_id(),
+        Some(v1.open_pub()),
+        Some(*v1.open_x25519()),
+        fixed_inc,
+        12,
+        10,
+        90,
+        None,
+        "",
+        2_800,
+        false,
+        true,
+    );
+    let e1 = inbox.find_distress_by_src_id(v1.open_src_id()).unwrap();
+    assert_eq!(e1.open_x25519(), Some(*v1.open_x25519()));
+    assert_eq!(
+        e1.rescue_state,
+        RescueState::Idle,
+        "DE-01 §6 #9: relayed DISTRESS + KEY must remain Idle until directly heard on rendezvous"
+    );
+
+    // 6. First direct rendezvous reception promotes `Idle -> Offerable` and anchors `last_direct_rx_ms`.
+    let _ = inbox.push_verified_de01(
+        OPEN_KIND_DISTRESS,
+        *v1.open_src_id(),
+        Some(v1.open_pub()),
+        None,
+        fixed_inc,
+        12,
+        20,
+        90,
+        None,
+        "HELP V1",
+        10_000,
+        true,
+        true,
+    );
+    let e1 = inbox.find_distress_by_src_id(v1.open_src_id()).unwrap();
+    assert_eq!(e1.rescue_state, RescueState::Offerable);
+    assert_eq!(e1.last_direct_rx_ms, 10_000);
+    assert_eq!(e1.last_direct_secs, 20);
+    assert_eq!(e1.direct_rx_count, 1);
+
+    // 7. Replay case (DE-01 §6 #9): captured DISTRESS re-aired with restored hop_limit after 120 s
+    //    delay (stale `secs_since_activation = 20`) MUST FAIL the signed-time check and MUST NOT
+    //    move `last_direct_rx_ms`! (Kills mutant "skipping the signed-time check".)
+    let _ = inbox.push_verified_de01(
+        OPEN_KIND_DISTRESS,
+        *v1.open_src_id(),
+        Some(v1.open_pub()),
+        None,
+        fixed_inc,
+        12,
+        20, // stale! real gap is 120 s (> DIRECT_RX_TIME_TOLERANCE_S)
+        90,
+        None,
+        "HELP V1",
+        130_000,
+        true,
+        true,
+    );
+    let e1 = inbox.find_distress_by_src_id(v1.open_src_id()).unwrap();
+    assert_eq!(
+        e1.last_direct_rx_ms, 10_000,
+        "DE-01 §6 #9: stale re-aired DISTRESS must NOT advance last_direct_rx_ms"
+    );
+    assert_eq!(e1.rx_ms, 130_000);
+
+    // Genuine 2nd direct reception within `DIRECT_RX_TIME_TOLERANCE_S` DOES advance `last_direct_rx_ms`.
+    let _ = inbox.push_verified_de01(
+        OPEN_KIND_DISTRESS,
+        *v1.open_src_id(),
+        Some(v1.open_pub()),
+        None,
+        fixed_inc,
+        12,
+        20 + 120 + (DIRECT_RX_TIME_TOLERANCE_S / 2),
+        90,
+        None,
+        "HELP V1",
+        130_500,
+        true,
+        true,
+    );
+    assert_eq!(
+        inbox
+            .find_distress_by_src_id(v1.open_src_id())
+            .unwrap()
+            .last_direct_rx_ms,
+        130_500
+    );
+
+    // 8. Two RNG-faulted victims with the SAME fixed `incident_id` (`A5 5A...`) MUST create TWO
+    //    distinct entries (kills mutant "matching on incident_id alone").
+    let _ = inbox.push_verified_de01(
+        OPEN_KIND_DISTRESS,
+        *v2.open_src_id(),
+        Some(v2.open_pub()),
+        Some(*v2.open_x25519()),
+        fixed_inc,
+        12,
+        5,
+        80,
+        None,
+        "HELP V2",
+        131_000,
+        true,
+        true,
+    );
+    assert_eq!(inbox.iter().count(), 2);
+    assert_eq!(
+        inbox
+            .find_distress_by_src_id(v1.open_src_id())
+            .unwrap()
+            .open_x25519(),
+        Some(*v1.open_x25519())
+    );
+    assert_eq!(
+        inbox
+            .find_distress_by_src_id(v2.open_src_id())
+            .unwrap()
+            .open_x25519(),
+        Some(*v2.open_x25519())
+    );
+
+    // 9. All 4 slots protected (`Pending` / `ConnectedUnconfirmed` / `Live`) -> 5th victim returns
+    //    `inbox_full = true` without evicting any protected slot!
+    let v3 = OpenIdentity::derive_from_seeds(&[0x31; 32], &[0x32; 32], 0).unwrap();
+    let v4 = OpenIdentity::derive_from_seeds(&[0x41; 32], &[0x42; 32], 0).unwrap();
+    let v5 = OpenIdentity::derive_from_seeds(&[0x51; 32], &[0x52; 32], 0).unwrap();
+    for (idx, v) in [(3u8, &v3), (4u8, &v4)] {
+        let _ = inbox.push_verified_de01(
+            OPEN_KIND_DISTRESS,
+            *v.open_src_id(),
+            Some(v.open_pub()),
+            Some(*v.open_x25519()),
+            [idx; 8],
+            12,
+            1,
+            80,
+            None,
+            "HELP",
+            132_000 + u64::from(idx),
+            true,
+            true,
+        );
+    }
+    for s in inbox.slots_mut() {
+        s.rescue_state = RescueState::Live;
+    }
+    let rep_full = inbox.push_verified_de01(
+        OPEN_KIND_DISTRESS,
+        *v5.open_src_id(),
+        Some(v5.open_pub()),
+        Some(*v5.open_x25519()),
+        [0x55; 8],
+        12,
+        1,
+        80,
+        None,
+        "HELP V5",
+        133_000,
+        true,
+        true,
+    );
+    assert!(rep_full.inbox_full);
+    assert!(inbox.find_distress_by_src_id(v5.open_src_id()).is_none());
+
+    // 10. Verified CANCEL moves matching entry to `Left`, clears cooldown, and reports peer.
+    let rep_cancel = inbox.push_verified_de01(
+        OPEN_KIND_DISTRESS_CANCEL,
+        *v1.open_src_id(),
+        Some(v1.open_pub()),
+        None,
+        fixed_inc,
+        12,
+        200,
+        90,
+        None,
+        "",
+        134_000,
+        true,
+        true,
+    );
+    assert_eq!(rep_cancel.cancelled_rescue_peer, Some(*v1.open_src_id()));
+    assert!(inbox.find_distress_by_src_id(v1.open_src_id()).is_none());
+    let cancelled_entry = inbox
+        .slots_mut()
+        .iter()
+        .find(|e| e.used && e.src_id == *v1.open_src_id())
+        .unwrap();
+    assert_eq!(cancelled_entry.kind, OPEN_KIND_DISTRESS_CANCEL);
+    assert_eq!(cancelled_entry.rescue_state, RescueState::Left);
+    assert_eq!(cancelled_entry.cooldown_until_s, 0);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn de01_prb_send_window_pending_slot_rf_stay_and_two_rescuers() {
+    use crate::open_sos::RescueState;
+    use kestrel_core::open::{OpenFrameParams, OpenIdentity, OPEN_KIND_DISTRESS};
+    use kestrel_core::wire::{FrameHeader, FrameType};
+
+    // --- Part A: G1-home rescuer (home 868.100 MHz != rendezvous G3 869.525 MHz) ---
+    let (mut rescuer_g1, r_sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xA1; 32]);
+    let home_freq = rescuer_g1.lora_cfg.frequency_hz;
+    assert_eq!(home_freq, 868_100_000, "EU868_G1 home must be 868.100 MHz");
+    r_sh.now.set(10_000);
+    rescuer_g1.poll();
+    let _ = take_tx(&r_sh);
+
+    // Build a genuine victim DISTRESS with inline open_x25519 (hop_start = hop_limit = 7).
+    let (mut victim, v_sh) = boot_with_seed(Some(RegionId::Eu868SubG3 as u8), [0xA2; 32]);
+    v_sh.now.set(10_000);
+    assert!(victim.arm_sos_countdown(false, 10_000));
+    v_sh.now.set(20_500);
+    victim.poll();
+    let v_frames = take_tx(&v_sh);
+    let distress_f = v_frames
+        .iter()
+        .find(|f| {
+            parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok_and(|p| p.kind == OPEN_KIND_DISTRESS)
+        })
+        .cloned()
+        .unwrap_or_default();
+    assert!(!distress_f.is_empty(), "victim must emit DISTRESS");
+    let v_open_id = *victim.open_identity.as_ref().unwrap().open_src_id();
+
+    // 1. Herald on G1 home (868.100 MHz) MUST NOT make entry Offerable!
+    *r_sh.rx.borrow_mut() = distress_f.clone();
+    r_sh.irq.set(0x0002);
+    r_sh.dio1.set(true);
+    r_sh.now.set(21_000);
+    rescuer_g1.poll();
+    assert_eq!(
+        rescuer_g1
+            .open_inbox()
+            .find_distress_by_src_id(&v_open_id)
+            .unwrap()
+            .rescue_state,
+        RescueState::Idle,
+        "DE-01 §6 #9: herald on G1 home must NOT make entry Offerable"
+    );
+    assert!(
+        !rescuer_g1.confirm_rescue_contact(v_open_id, 21_100),
+        "DE-01 §6 #2: must NOT arm without a direct rendezvous reception"
+    );
+
+    // 2. Now simulate rescuer listening on G3 rendezvous (869.525 MHz) and hearing DISTRESS directly!
+    let g3_preset =
+        kestrel_core::routing::RegionProfile::for_region(RegionId::Eu868SubG1).sos_rendezvous();
+    let mut g3_cfg = rescuer_g1.lora_cfg;
+    g3_cfg.frequency_hz = g3_preset.frequency_hz;
+    g3_cfg.spreading_factor = g3_preset.spreading_factor;
+    g3_cfg.bandwidth_khz = g3_preset.bandwidth_khz;
+    g3_cfg.coding_rate_denom = g3_preset.coding_rate_denom;
+    g3_cfg.preamble_syms = g3_preset.preamble_syms;
+    let saved_home_cfg = rescuer_g1.lora_cfg;
+    rescuer_g1.lora_cfg = g3_cfg;
+    // Receive a second fresh DISTRESS with seq+1 on rendezvous so OpenSosEngine dedup admits it!
+    let v_id_ref = victim.open_identity.as_ref().unwrap();
+    let v_inc = victim.open_sos.persisted_state().incident_id;
+    let mut direct_f = [0u8; LORA_MAX_FRAME_LEN];
+    let direct_len = v_id_ref
+        .build_frame(
+            &OpenFrameParams {
+                epoch: victim.open_sos.persisted_state().open_epoch,
+                seq: 77,
+                hop_start: 7,
+                kind: OPEN_KIND_DISTRESS,
+                incident_id: v_inc,
+                secs_since_activation: 15,
+                batt_pct: 80,
+                battery_critical: false,
+                triage: [0, 0],
+                ext: &[],
+                position: None,
+                gps_utc: None,
+                text: "SOS G3",
+                include_dh_key: true,
+                challenge_echo: None,
+            },
+            LORA_MAX_FRAME_LEN,
+            &mut direct_f,
+        )
+        .unwrap();
+    *r_sh.rx.borrow_mut() = direct_f[..direct_len].to_vec();
+    r_sh.irq.set(0x0002);
+    r_sh.dio1.set(true);
+    r_sh.now.set(22_000);
+    rescuer_g1.poll();
+    // Return rescuer to G1 home before operator confirms so we test the Armed retune & stay!
+    rescuer_g1.lora_cfg = saved_home_cfg;
+    assert_eq!(
+        rescuer_g1
+            .open_inbox()
+            .find_distress_by_src_id(&v_open_id)
+            .unwrap()
+            .rescue_state,
+        RescueState::Offerable
+    );
+
+    // 3. Pending slot coexistence (DE-01 §6 #4): occupy owner `pending_hs` BEFORE arming rescue!
+    let owner_peer = NodeIdentity::from_seeds([0xD1; 32], [0xD2; 32]).unwrap();
+    let owner_hs = kestrel_core::noise::NoiseHandshake::new(
+        rescuer_g1.node.identity(),
+        *owner_peer.node_id(),
+        *owner_peer.ed_pub(),
+        *owner_peer.x_pub(),
+        true,
+        [0xD3; 32],
+        None,
+    )
+    .unwrap();
+    rescuer_g1.pending_hs = Some(PendingHandshake {
+        peer_id: *owner_peer.node_id(),
+        hs: owner_hs,
+        initiated_ms: 22_000,
+    });
+
+    // 4. Operator confirms -> Armed (ZERO Msg1 emitted synchronously! Kills "sending on Armed").
+    //    G1 radio retunes ONCE to G3 (869.525 MHz) and stays (`is_rescue_rf_stay_active() == true`).
+    let _ = take_tx(&r_sh);
+    assert!(rescuer_g1.confirm_rescue_contact(v_open_id, 22_100));
+    assert_eq!(
+        rescuer_g1
+            .open_inbox()
+            .find_distress_by_src_id(&v_open_id)
+            .unwrap()
+            .rescue_state,
+        RescueState::Armed
+    );
+    assert!(rescuer_g1.is_rescue_rf_stay_active());
+    assert_eq!(rescuer_g1.lora_cfg.frequency_hz, g3_preset.frequency_hz);
+    assert!(
+        rescuer_g1.pending_rescue_hs.is_none(),
+        "DE-01 §6 #2: confirm MUST NOT send Msg1 synchronously on Armed"
+    );
+    assert!(
+        take_tx(&r_sh).is_empty(),
+        "DE-01 §6 #2: zero TX emitted synchronously on Armed"
+    );
+
+    // Advance past max jitter (+5,100 ms) -> Msg1 goes out on G3 into `pending_rescue_hs`,
+    // while owner `pending_hs` remains COMPLETELY UNTOUCHED!
+    r_sh.now.set(27_500);
+    rescuer_g1.poll();
+    assert!(rescuer_g1.pending_rescue_hs.is_some());
+    assert!(
+        rescuer_g1.pending_hs.is_some(),
+        "DE-01 §6 #4: rescue Msg1 MUST NOT displace owner pending_hs"
+    );
+    assert_eq!(
+        rescuer_g1
+            .open_inbox()
+            .find_distress_by_src_id(&v_open_id)
+            .unwrap()
+            .rescue_state,
+        RescueState::Pending
+    );
+    let m1_frame = take_tx(&r_sh)
+        .into_iter()
+        .find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::DmHandshake)
+        })
+        .unwrap_or_default();
+    assert!(!m1_frame.is_empty(), "rescuer must emit Msg1 on G3");
+    assert_eq!(
+        rescuer_g1.lora_cfg.frequency_hz, g3_preset.frequency_hz,
+        "DE-01 §6 #3: G1 rescuer must STAY on G3 while Pending"
+    );
+
+    // 5. Feed Msg1 to victim -> capture Msg2 -> feed Msg2 to rescuer_g1!
+    *v_sh.rx.borrow_mut() = m1_frame;
+    v_sh.irq.set(0x0002);
+    v_sh.dio1.set(true);
+    v_sh.now.set(28_000);
+    victim.poll();
+    v_sh.now.set(29_200);
+    victim.poll();
+    let m2_frame = take_tx(&v_sh)
+        .into_iter()
+        .find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::DmHandshake && h.src_id == v_open_id)
+        })
+        .unwrap_or_default();
+    assert!(!m2_frame.is_empty(), "victim must emit Msg2");
+
+    *r_sh.rx.borrow_mut() = m2_frame;
+    r_sh.irq.set(0x0002);
+    r_sh.dio1.set(true);
+    r_sh.now.set(29_500);
+    rescuer_g1.poll();
+
+    // Must be `ConnectedUnconfirmed` (NOT `Live`! Kills mutant "showing Live at Msg2"),
+    // `pending_rescue_hs` consumed while owner `pending_hs` STILL intact, and first DM_DATA queued
+    // and aired on G3!
+    assert_eq!(
+        rescuer_g1
+            .open_inbox()
+            .find_distress_by_src_id(&v_open_id)
+            .unwrap()
+            .rescue_state,
+        RescueState::ConnectedUnconfirmed,
+        "DE-01 §6 #5a: Msg2 MUST land in ConnectedUnconfirmed, NEVER Live"
+    );
+    assert!(rescuer_g1.pending_rescue_hs.is_none());
+    assert!(rescuer_g1.pending_hs.is_some());
+    assert_eq!(rescuer_g1.lora_cfg.frequency_hz, g3_preset.frequency_hz);
+    let first_dm_frame = take_tx(&r_sh)
+        .into_iter()
+        .find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::DmData)
+        })
+        .unwrap_or_default();
+    assert!(
+        !first_dm_frame.is_empty(),
+        "DE-01 §6 #3: first DM_DATA in ConnectedUnconfirmed MUST go out on G3 rendezvous"
+    );
+
+    // 6. Second rescuer (G3 home == rendezvous, zero retune) ALSO gets Msg2 BEFORE rescuer_g1's
+    //    first DM_DATA reaches victim -> BOTH are in `ConnectedUnconfirmed`!
+    let (mut rescuer_b, rb_sh) = boot_with_seed(Some(RegionId::Eu868SubG3 as u8), [0xA3; 32]);
+    rb_sh.now.set(22_000);
+    rescuer_b.poll();
+    let _ = take_tx(&rb_sh);
+    *rb_sh.rx.borrow_mut() = direct_f[..direct_len].to_vec();
+    rb_sh.irq.set(0x0002);
+    rb_sh.dio1.set(true);
+    rb_sh.now.set(22_200);
+    rescuer_b.poll();
+    assert!(rescuer_b.confirm_rescue_contact(v_open_id, 22_300));
+    assert!(
+        !rescuer_b.is_rescue_rf_stay_active(),
+        "DE-01 §6 #6: home==rendezvous rescuer must NOT trigger off-home retune"
+    );
+    rb_sh.now.set(28_000);
+    rescuer_b.poll();
+    let m1_b = take_tx(&rb_sh)
+        .into_iter()
+        .find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::DmHandshake)
+        })
+        .unwrap_or_default();
+    assert!(!m1_b.is_empty());
+    *v_sh.rx.borrow_mut() = m1_b;
+    v_sh.irq.set(0x0002);
+    v_sh.dio1.set(true);
+    v_sh.now.set(29_600);
+    victim.poll();
+    v_sh.now.set(30_600);
+    victim.poll();
+    let m2_b = take_tx(&v_sh)
+        .into_iter()
+        .find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::DmHandshake && h.src_id == v_open_id)
+        })
+        .unwrap_or_default();
+    assert!(
+        !m2_b.is_empty(),
+        "victim K=2 must also emit Msg2 to rescuer B"
+    );
+    *rb_sh.rx.borrow_mut() = m2_b;
+    rb_sh.irq.set(0x0002);
+    rb_sh.dio1.set(true);
+    rb_sh.now.set(30_800);
+    rescuer_b.poll();
+    assert_eq!(
+        rescuer_b
+            .open_inbox()
+            .find_distress_by_src_id(&v_open_id)
+            .unwrap()
+            .rescue_state,
+        RescueState::ConnectedUnconfirmed
+    );
+
+    // Now deliver rescuer_g1's first DM_DATA to victim -> victim commits rescuer_g1 and emits ACK!
+    *v_sh.rx.borrow_mut() = first_dm_frame;
+    v_sh.irq.set(0x0002);
+    v_sh.dio1.set(true);
+    v_sh.now.set(31_000);
+    victim.poll();
+    v_sh.now.set(31_300);
+    victim.poll();
+    let ack_for_g1 = take_tx(&v_sh)
+        .into_iter()
+        .find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::AckReceipt)
+        })
+        .unwrap_or_default();
+    assert!(!ack_for_g1.is_empty(), "victim must ACK winning rescuer_g1");
+
+    *r_sh.rx.borrow_mut() = ack_for_g1;
+    r_sh.irq.set(0x0002);
+    r_sh.dio1.set(true);
+    r_sh.now.set(31_500);
+    rescuer_g1.poll();
+    assert_eq!(
+        rescuer_g1
+            .open_inbox()
+            .find_distress_by_src_id(&v_open_id)
+            .unwrap()
+            .rescue_state,
+        RescueState::Live,
+        "winning rescuer must reach Live on first DM ACK"
+    );
+
+    // Rescuer G1 leaves -> transitions to Left AND returns radio to G1 home (868.100 MHz)!
+    assert!(rescuer_g1.leave_rescue(v_open_id, 32_000));
+    assert!(!rescuer_g1.is_rescue_rf_stay_active());
+    assert_eq!(
+        rescuer_g1.lora_cfg.frequency_hz, home_freq,
+        "DE-01 §6 #3: G1 rescuer MUST return to home frequency on Left"
+    );
+
+    // Verify 5-attempt cap + 60 s pending_rescue_hs TTL -> Lost with 300 s cooldown!
+    let (mut r_noans, rna_sh) = boot_with_seed(Some(RegionId::Eu868SubG3 as u8), [0xA4; 32]);
+    let v_silent = OpenIdentity::derive_from_seeds(&[0xA5; 32], &[0xA6; 32], 0).unwrap();
+    let vs_id = *v_silent.open_src_id();
+    let mut vs_f = [0u8; LORA_MAX_FRAME_LEN];
+    let vs_len = v_silent
+        .build_frame(
+            &OpenFrameParams {
+                epoch: 1,
+                seq: 1,
+                hop_start: 7,
+                kind: OPEN_KIND_DISTRESS,
+                incident_id: [0xA7; 8],
+                secs_since_activation: 5,
+                batt_pct: 70,
+                battery_critical: false,
+                triage: [0, 0],
+                ext: &[],
+                position: None,
+                gps_utc: None,
+                text: "NOANS",
+                include_dh_key: true,
+                challenge_echo: None,
+            },
+            LORA_MAX_FRAME_LEN,
+            &mut vs_f,
+        )
+        .unwrap();
+    rna_sh.now.set(10_000);
+    r_noans.poll();
+    *rna_sh.rx.borrow_mut() = vs_f[..vs_len].to_vec();
+    rna_sh.irq.set(0x0002);
+    rna_sh.dio1.set(true);
+    rna_sh.now.set(11_000);
+    r_noans.poll();
+    assert!(r_noans.confirm_rescue_contact(vs_id, 11_100));
+    let mut t = 11_100u64;
+    let mut msg1_times = Vec::new();
+    let _ = take_tx(&rna_sh);
+    for _ in 0..80 {
+        t += 5_500;
+        rna_sh.now.set(t);
+        r_noans.poll();
+        for f in take_tx(&rna_sh) {
+            if FrameHeader::decode(&f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::DmHandshake)
+            {
+                msg1_times.push(t);
+            }
+        }
+        if r_noans
+            .open_inbox()
+            .find_distress_by_src_id(&vs_id)
+            .is_some_and(|e| e.rescue_state == RescueState::Lost)
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        msg1_times.len(),
+        5,
+        "DE-01 §6 #2: must send at most 5 Msg1 attempts before Lost"
+    );
+    for w in msg1_times.windows(2) {
+        assert!(
+            w[1] - w[0] >= 10_000,
+            "DE-01 §6 #2: consecutive Msg1 attempts must be >= 10 s apart"
+        );
+    }
+    assert!(
+        !r_noans.confirm_rescue_contact(vs_id, t + 1_000),
+        "DE-01 §2.2: re-arm must be blocked during 300 s cooldown after Lost"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn de01_prb_v16_90s_first_dm_floor_late_ack_teardown_and_live_g09() {
+    use crate::open_sos::RescueState;
+    use kestrel_core::open::{OpenFrameParams, OPEN_KIND_DISTRESS};
+    use kestrel_core::wire::{FrameHeader, FrameType};
+
+    // Helper: set up victim + rescuer (both on RegionId::Eu868SubG3) up to
+    // `ConnectedUnconfirmed` (Msg2 verified, first reliable DM_DATA just started).
+    let setup_connected_unconfirmed = |seed_r: u8, seed_v: u8| {
+        let (mut victim, v_sh) = boot_with_seed(Some(RegionId::Eu868SubG3 as u8), [seed_v; 32]);
+        let (mut rescuer, r_sh) = boot_with_seed(Some(RegionId::Eu868SubG3 as u8), [seed_r; 32]);
+        v_sh.now.set(10_000);
+        r_sh.now.set(10_000);
+        rescuer.poll();
+        assert!(victim.arm_sos_countdown(false, 10_000));
+        v_sh.now.set(20_500);
+        victim.poll();
+        let _ = take_tx(&v_sh);
+        let v_id = victim.open_identity.as_ref().unwrap();
+        let v_open_id = *v_id.open_src_id();
+        let v_inc = victim.open_sos.persisted_state().incident_id;
+        let mut df = [0u8; LORA_MAX_FRAME_LEN];
+        let dlen = v_id
+            .build_frame(
+                &OpenFrameParams {
+                    epoch: victim.open_sos.persisted_state().open_epoch,
+                    seq: 55,
+                    hop_start: 7,
+                    kind: OPEN_KIND_DISTRESS,
+                    incident_id: v_inc,
+                    secs_since_activation: 10,
+                    batt_pct: 90,
+                    battery_critical: false,
+                    triage: [0, 0],
+                    ext: &[],
+                    position: None,
+                    gps_utc: None,
+                    text: "FLOOR",
+                    include_dh_key: true,
+                    challenge_echo: None,
+                },
+                LORA_MAX_FRAME_LEN,
+                &mut df,
+            )
+            .unwrap();
+        *r_sh.rx.borrow_mut() = df[..dlen].to_vec();
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(21_000);
+        rescuer.poll();
+        assert!(rescuer.confirm_rescue_contact(v_open_id, 21_100));
+        let _ = take_tx(&r_sh);
+        r_sh.now.set(26_500);
+        rescuer.poll();
+        let m1 = take_tx(&r_sh)
+            .into_iter()
+            .find(|f| {
+                FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                    .is_ok_and(|h| h.frame_type == FrameType::DmHandshake)
+            })
+            .unwrap_or_default();
+        assert!(!m1.is_empty());
+        *v_sh.rx.borrow_mut() = m1;
+        v_sh.irq.set(0x0002);
+        v_sh.dio1.set(true);
+        v_sh.now.set(27_000);
+        victim.poll();
+        v_sh.now.set(28_200);
+        victim.poll();
+        let m2 = take_tx(&v_sh)
+            .into_iter()
+            .find(|f| {
+                FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                    .is_ok_and(|h| h.frame_type == FrameType::DmHandshake && h.src_id == v_open_id)
+            })
+            .unwrap_or_default();
+        assert!(!m2.is_empty());
+        let _ = take_tx(&r_sh);
+        *r_sh.rx.borrow_mut() = m2;
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        let t0 = 28_500u64;
+        r_sh.now.set(t0);
+        rescuer.poll();
+        assert_eq!(
+            rescuer
+                .open_inbox()
+                .find_distress_by_src_id(&v_open_id)
+                .unwrap()
+                .rescue_state,
+            RescueState::ConnectedUnconfirmed
+        );
+        (victim, v_sh, rescuer, r_sh, v_open_id, t0)
+    };
+
+    // --- DE-01 v1.6 §3 Test 1 & Test 4: 90 s floor alone (no cap), Lost fires after 90 s,
+    //     and kills both "floor ignored (2 reliable DMs)" and "floor at 120 s"! ---
+    {
+        let (_victim, _v_sh, mut rescuer, r_sh, v_open_id, t0) =
+            setup_connected_unconfirmed(0xB1, 0xB2);
+        let mut distinct_dm_seqs: Vec<(u32, u64)> = Vec::new();
+        for f in take_tx(&r_sh) {
+            if let Ok(h) = FrameHeader::decode(&f, LORA_MAX_FRAME_LEN) {
+                if h.frame_type == FrameType::DmData
+                    && !distinct_dm_seqs.iter().any(|&(s, _)| s == h.seq)
+                {
+                    distinct_dm_seqs.push((h.seq, t0));
+                }
+            }
+        }
+        assert_eq!(distinct_dm_seqs.len(), 1);
+        let mut t = t0;
+        let mut lost_at_ms: Option<u64> = None;
+        for _ in 0..260 {
+            t += 500;
+            r_sh.now.set(t);
+            rescuer.poll();
+            for f in take_tx(&r_sh) {
+                if let Ok(h) = FrameHeader::decode(&f, LORA_MAX_FRAME_LEN) {
+                    if h.frame_type == FrameType::DmData
+                        && !distinct_dm_seqs.iter().any(|&(s, _)| s == h.seq)
+                    {
+                        distinct_dm_seqs.push((h.seq, t));
+                    }
+                }
+            }
+            if rescuer
+                .open_inbox()
+                .find_distress_by_src_id(&v_open_id)
+                .is_some_and(|e| e.rescue_state == RescueState::Lost)
+            {
+                lost_at_ms = Some(t);
+                break;
+            }
+        }
+        let Some(lost_ms) = lost_at_ms else {
+            panic!("DE-01 v1.6 Test 1: rescuer must eventually reach Lost when first DM is never ACKed");
+        };
+        let elapsed_at_lost = lost_ms - t0;
+        // Must have started > 2 reliable DMs (kills "floor ignored" -> ~24 s) AND stopped starting
+        // before 90 s (last new DM started < 90 s, Lost fired >= 90 s and < 115 s — kills "floor at 120 s"!).
+        assert!(
+            distinct_dm_seqs.len() > 2,
+            "DE-01 v1.6 Test 1: 90 s floor must start > 2 reliable DMs (got {})",
+            distinct_dm_seqs.len()
+        );
+        let last_start_elapsed = distinct_dm_seqs.last().unwrap().1 - t0;
+        assert!(
+            last_start_elapsed < 90_000,
+            "DE-01 v1.6 Test 1: no new reliable DM may start at or after 90 s (last started at {} ms)",
+            last_start_elapsed
+        );
+        assert!(
+            (90_000..115_000).contains(&elapsed_at_lost),
+            "DE-01 v1.6 Test 1: Lost must fire at the end of the last reliable DM past 90 s, well below 120 s (got {} ms)",
+            elapsed_at_lost
+        );
+        assert!(
+            !rescuer.node.has_open_rescue_initiator_session(&v_open_id),
+            "DE-01 v1.6 Test 4: Lost must tear down OpenRescueInitiator session"
+        );
+    }
+
+    // --- DE-01 v1.6 §3 Test 2 & Test 5: ACK in a later reliable DM reaches Live (no Lost, no
+    //     cooldown), and once Live, 2 failed reliable DMs end Live -> Left (G09 unchanged)! ---
+    {
+        let (mut victim, v_sh, mut rescuer, r_sh, v_open_id, t0) =
+            setup_connected_unconfirmed(0xB3, 0xB4);
+        let _ = take_tx(&r_sh); // drop first reliable DM on air!
+        let mut t = t0;
+        let mut later_dm: Option<Vec<u8>> = None;
+        // Let the first 2 reliable DMs exhaust (past ~30 s), then capture the 3rd reliable DM!
+        let mut seen_seqs: Vec<u32> = Vec::new();
+        for _ in 0..120 {
+            t += 500;
+            r_sh.now.set(t);
+            rescuer.poll();
+            for f in take_tx(&r_sh) {
+                if let Ok(h) = FrameHeader::decode(&f, LORA_MAX_FRAME_LEN) {
+                    if h.frame_type == FrameType::DmData && !seen_seqs.contains(&h.seq) {
+                        seen_seqs.push(h.seq);
+                        if seen_seqs.len() == 2 {
+                            // 2nd newly-started reliable DM (3rd overall) -> deliver to victim!
+                            later_dm = Some(f);
+                            break;
+                        }
+                    }
+                }
+            }
+            if later_dm.is_some() {
+                break;
+            }
+        }
+        let dm_f = later_dm.unwrap();
+        *v_sh.rx.borrow_mut() = dm_f;
+        v_sh.irq.set(0x0002);
+        v_sh.dio1.set(true);
+        v_sh.now.set(t + 100);
+        victim.poll();
+        v_sh.now.set(t + 300);
+        victim.poll();
+        let ack_f = take_tx(&v_sh)
+            .into_iter()
+            .find(|f| {
+                FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                    .is_ok_and(|h| h.frame_type == FrameType::AckReceipt)
+            })
+            .unwrap_or_default();
+        assert!(!ack_f.is_empty());
+        *r_sh.rx.borrow_mut() = ack_f;
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(t + 500);
+        rescuer.poll();
+        let ent_live = rescuer
+            .open_inbox()
+            .find_distress_by_src_id(&v_open_id)
+            .unwrap();
+        assert_eq!(
+            ent_live.rescue_state,
+            RescueState::Live,
+            "DE-01 v1.6 Test 2: ACK in later reliable DM must reach Live"
+        );
+        assert_eq!(ent_live.cooldown_until_s, 0);
+
+        // Test 5 (G09): Once Live, 1st failed reliable DM stays Live; 2nd failed reliable DM -> Left!
+        let mut live_t = t + 1_000;
+        assert!(rescuer.send_dm_to(v_open_id, "live-1", live_t));
+        for _ in 0..40 {
+            live_t += 500;
+            r_sh.now.set(live_t);
+            rescuer.poll();
+            let _ = take_tx(&r_sh);
+            if rescuer.node.pending_reliable_dm_count() == 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            rescuer
+                .open_inbox()
+                .find_distress_by_src_id(&v_open_id)
+                .unwrap()
+                .rescue_state,
+            RescueState::Live,
+            "DE-01 v1.6 Test 5: 1 failed reliable DM in Live must stay Live"
+        );
+        assert!(rescuer.send_dm_to(v_open_id, "live-2", live_t + 100));
+        for _ in 0..40 {
+            live_t += 500;
+            r_sh.now.set(live_t);
+            rescuer.poll();
+            let _ = take_tx(&r_sh);
+            if rescuer
+                .open_inbox()
+                .find_distress_by_src_id(&v_open_id)
+                .is_some_and(|e| e.rescue_state == RescueState::Left)
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            rescuer
+                .open_inbox()
+                .find_distress_by_src_id(&v_open_id)
+                .unwrap()
+                .rescue_state,
+            RescueState::Left,
+            "DE-01 v1.6 Test 5: 2nd failed reliable DM in Live must transition to Left (G09)"
+        );
+        assert!(!rescuer.node.has_open_rescue_initiator_session(&v_open_id));
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn de01_prb_live_slot_protection_cancel_and_standdown() {
+    use crate::open_sos::RescueState;
+    use kestrel_core::open::{OpenFrameParams, OPEN_KIND_DISTRESS, OPEN_KIND_DISTRESS_CANCEL};
+    use kestrel_core::wire::{FrameHeader, FrameType};
+
+    // Helper: reach `Live` between a G1-home rescuer (retuned to G3 stay) and a G3 victim.
+    let reach_live_on_g1 = |seed_r: u8, seed_v: u8| {
+        let (mut rescuer, r_sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [seed_r; 32]);
+        let home_freq = rescuer.lora_cfg.frequency_hz;
+        assert_eq!(home_freq, 868_100_000);
+        let (mut victim, v_sh) = boot_with_seed(Some(RegionId::Eu868SubG3 as u8), [seed_v; 32]);
+        r_sh.now.set(10_000);
+        v_sh.now.set(10_000);
+        rescuer.poll();
+        let _ = take_tx(&r_sh);
+        assert!(victim.arm_sos_countdown(false, 10_000));
+        v_sh.now.set(20_500);
+        victim.poll();
+        let _ = take_tx(&v_sh);
+
+        let v_id = victim.open_identity.as_ref().unwrap();
+        let v_open_id = *v_id.open_src_id();
+        let v_inc = victim.open_sos.persisted_state().incident_id;
+        let v_ep = victim.open_sos.persisted_state().open_epoch;
+        let mut df = [0u8; LORA_MAX_FRAME_LEN];
+        let dlen = v_id
+            .build_frame(
+                &OpenFrameParams {
+                    epoch: v_ep,
+                    seq: 61,
+                    hop_start: 7,
+                    kind: OPEN_KIND_DISTRESS,
+                    incident_id: v_inc,
+                    secs_since_activation: 12,
+                    batt_pct: 85,
+                    battery_critical: false,
+                    triage: [0, 0],
+                    ext: &[],
+                    position: None,
+                    gps_utc: None,
+                    text: "HELP G1",
+                    include_dh_key: true,
+                    challenge_echo: None,
+                },
+                LORA_MAX_FRAME_LEN,
+                &mut df,
+            )
+            .unwrap();
+        // Temporarily listen on G3 rendezvous to hear DISTRESS directly, then return to G1 home.
+        let g3 =
+            kestrel_core::routing::RegionProfile::for_region(RegionId::Eu868SubG1).sos_rendezvous();
+        let saved = rescuer.lora_cfg;
+        rescuer.lora_cfg.frequency_hz = g3.frequency_hz;
+        rescuer.lora_cfg.spreading_factor = g3.spreading_factor;
+        rescuer.lora_cfg.bandwidth_khz = g3.bandwidth_khz;
+        rescuer.lora_cfg.coding_rate_denom = g3.coding_rate_denom;
+        rescuer.lora_cfg.preamble_syms = g3.preamble_syms;
+        *r_sh.rx.borrow_mut() = df[..dlen].to_vec();
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(21_000);
+        rescuer.poll();
+        rescuer.lora_cfg = saved;
+        assert!(rescuer.confirm_rescue_contact(v_open_id, 21_100));
+        let _ = take_tx(&r_sh);
+        r_sh.now.set(26_500);
+        rescuer.poll();
+        let m1 = take_tx(&r_sh)
+            .into_iter()
+            .find(|f| {
+                FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                    .is_ok_and(|h| h.frame_type == FrameType::DmHandshake)
+            })
+            .unwrap();
+        *v_sh.rx.borrow_mut() = m1;
+        v_sh.irq.set(0x0002);
+        v_sh.dio1.set(true);
+        v_sh.now.set(27_000);
+        victim.poll();
+        v_sh.now.set(28_200);
+        victim.poll();
+        let m2 = take_tx(&v_sh)
+            .into_iter()
+            .find(|f| {
+                FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                    .is_ok_and(|h| h.frame_type == FrameType::DmHandshake && h.src_id == v_open_id)
+            })
+            .unwrap();
+        let _ = take_tx(&r_sh);
+        *r_sh.rx.borrow_mut() = m2;
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(28_500);
+        rescuer.poll();
+        let first_dm = take_tx(&r_sh)
+            .into_iter()
+            .find(|f| {
+                FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                    .is_ok_and(|h| h.frame_type == FrameType::DmData)
+            })
+            .unwrap();
+        *v_sh.rx.borrow_mut() = first_dm;
+        v_sh.irq.set(0x0002);
+        v_sh.dio1.set(true);
+        v_sh.now.set(29_000);
+        victim.poll();
+        v_sh.now.set(29_300);
+        victim.poll();
+        let ack_f = take_tx(&v_sh)
+            .into_iter()
+            .find(|f| {
+                FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                    .is_ok_and(|h| h.frame_type == FrameType::AckReceipt)
+            })
+            .unwrap();
+        *r_sh.rx.borrow_mut() = ack_f;
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(29_500);
+        rescuer.poll();
+        assert_eq!(
+            rescuer
+                .open_inbox()
+                .find_distress_by_src_id(&v_open_id)
+                .unwrap()
+                .rescue_state,
+            RescueState::Live
+        );
+        (
+            victim, v_sh, rescuer, r_sh, v_open_id, v_inc, v_ep, home_freq,
+        )
+    };
+
+    // 1. Live-rescue DM slot protection on rescuer's device (@duet ruling):
+    //    Keep the 30-min SOS window open with periodic DISTRESS beacons while the DM channel
+    //    itself stays completely quiet for 75 minutes (>10 min recent-protect AND >60 min idle
+    //    reap TTL). Filling all other 7 DM slots with pinned owner chats + an 8th ordinary owner
+    //    chat MUST NOT evict or reap the live rescue session!
+    {
+        let (victim, _v_sh, mut rescuer, r_sh, v_open_id, v_inc, v_ep, home_freq) =
+            reach_live_on_g1(0xC1, 0xC2);
+        let v_id_ref = victim.open_identity.as_ref().unwrap();
+        for (step, mins) in [20u64, 40, 60].into_iter().enumerate() {
+            let t_b = 29_500 + mins * 60 * 1_000;
+            let mut bf = [0u8; LORA_MAX_FRAME_LEN];
+            let blen = v_id_ref
+                .build_frame(
+                    &OpenFrameParams {
+                        epoch: v_ep,
+                        seq: 70 + step as u32,
+                        hop_start: 7,
+                        kind: OPEN_KIND_DISTRESS,
+                        incident_id: v_inc,
+                        secs_since_activation: 12 + (mins as u32) * 60,
+                        batt_pct: 80,
+                        battery_critical: false,
+                        triage: [0, 0],
+                        ext: &[],
+                        position: None,
+                        gps_utc: None,
+                        text: "STILL HERE",
+                        include_dh_key: true,
+                        challenge_echo: None,
+                    },
+                    LORA_MAX_FRAME_LEN,
+                    &mut bf,
+                )
+                .unwrap();
+            *r_sh.rx.borrow_mut() = bf[..blen].to_vec();
+            r_sh.irq.set(0x0002);
+            r_sh.dio1.set(true);
+            r_sh.now.set(t_b);
+            rescuer.poll();
+        }
+        let t_quiet = 29_500 + 75 * 60 * 1_000;
+        r_sh.now.set(t_quiet);
+        rescuer.poll();
+        assert!(
+            rescuer.node.has_open_rescue_initiator_session(&v_open_id),
+            "Live rescue session on rescuer must survive 75 quiet DM minutes without idle reap"
+        );
+
+        // Pin & install 7 ordinary owner chats into the remaining 7 slots of MAX_SESSIONS=8.
+        for i in 0u8..7 {
+            let peer = NodeIdentity::from_seeds([0xD0 + i; 32], [0xE0 + i; 32]).unwrap();
+            let pid = *peer.node_id();
+            rescuer
+                .node
+                .keystore_mut()
+                .pin_peer(pid, *peer.ed_pub(), *peer.x_pub())
+                .unwrap();
+            let mut hi = kestrel_core::noise::NoiseHandshake::new(
+                rescuer.node.identity(),
+                pid,
+                *peer.ed_pub(),
+                *peer.x_pub(),
+                true,
+                [0x10 + i; 32],
+                None,
+            )
+            .unwrap();
+            let mut hr = kestrel_core::noise::NoiseHandshake::new(
+                &peer,
+                *rescuer.node.identity().node_id(),
+                *rescuer.node.identity().ed_pub(),
+                *rescuer.node.identity().x_pub(),
+                false,
+                [0x20 + i; 32],
+                None,
+            )
+            .unwrap();
+            let mut m1 = [0u8; 160];
+            let n1 = hi.write_msg1(&[], &mut m1).unwrap();
+            let mut pt = [0u8; 64];
+            hr.read_msg1(&m1[..n1], &mut pt).unwrap();
+            let mut m2 = [0u8; 160];
+            let (n2, _) = hr.write_msg2(&[], &mut m2).unwrap();
+            let (_, si) = hi.read_msg2(&m2[..n2], &mut pt).unwrap();
+            rescuer
+                .node
+                .install_dm_session_at(pid, si, t_quiet + u64::from(i) * 100)
+                .unwrap();
+        }
+        // Now all 8 slots are occupied (7 pinned owner chats + 1 live rescue). An 8th ordinary
+        // chat MUST fail with TableFull rather than evicting the live rescue!
+        let extra = NodeIdentity::from_seeds([0xF1; 32], [0xF2; 32]).unwrap();
+        let mut hi = kestrel_core::noise::NoiseHandshake::new(
+            rescuer.node.identity(),
+            *extra.node_id(),
+            *extra.ed_pub(),
+            *extra.x_pub(),
+            true,
+            [0x31; 32],
+            None,
+        )
+        .unwrap();
+        let mut hr = kestrel_core::noise::NoiseHandshake::new(
+            &extra,
+            *rescuer.node.identity().node_id(),
+            *rescuer.node.identity().ed_pub(),
+            *rescuer.node.identity().x_pub(),
+            false,
+            [0x32; 32],
+            None,
+        )
+        .unwrap();
+        let mut m1 = [0u8; 160];
+        let n1 = hi.write_msg1(&[], &mut m1).unwrap();
+        let mut pt = [0u8; 64];
+        hr.read_msg1(&m1[..n1], &mut pt).unwrap();
+        let mut m2 = [0u8; 160];
+        let (n2, _) = hr.write_msg2(&[], &mut m2).unwrap();
+        let (_, si_extra) = hi.read_msg2(&m2[..n2], &mut pt).unwrap();
+        assert_eq!(
+            rescuer
+                .node
+                .install_dm_session_at(*extra.node_id(), si_extra, t_quiet + 5_000),
+            Err(kestrel_node::NodeError::TableFull),
+            "ordinary chat must NOT evict live rescue session after 75 quiet minutes"
+        );
+        assert!(rescuer.node.has_open_rescue_initiator_session(&v_open_id));
+
+        // 2. Mismatched-key / mismatched-incident stand-down MUST NOT drop an active Live rescue!
+        let v_ed_pub = *victim.open_identity.as_ref().unwrap().open_pub();
+        assert!(!rescuer.apply_group_rescue_standdown(
+            v_open_id,
+            &[0xEE; 32],
+            &v_inc,
+            t_quiet + 6_000
+        ));
+        assert!(!rescuer.apply_group_rescue_standdown(
+            v_open_id,
+            &v_ed_pub,
+            &[0xEE; 8],
+            t_quiet + 6_100
+        ));
+        assert!(rescuer.node.has_open_rescue_initiator_session(&v_open_id));
+        assert!(rescuer.is_rescue_rf_stay_active());
+
+        // 3. Verified victim DISTRESS_CANCEL tears down the Live rescue session AND restores G1 home!
+        let mut cf = [0u8; LORA_MAX_FRAME_LEN];
+        let clen = victim
+            .open_identity
+            .as_ref()
+            .unwrap()
+            .build_frame(
+                &OpenFrameParams {
+                    epoch: v_ep,
+                    seq: 99,
+                    hop_start: 7,
+                    kind: OPEN_KIND_DISTRESS_CANCEL,
+                    incident_id: v_inc,
+                    secs_since_activation: 5_000,
+                    batt_pct: 80,
+                    battery_critical: false,
+                    triage: [0, 0],
+                    ext: &[],
+                    position: None,
+                    gps_utc: None,
+                    text: "",
+                    include_dh_key: false,
+                    challenge_echo: None,
+                },
+                LORA_MAX_FRAME_LEN,
+                &mut cf,
+            )
+            .unwrap();
+        *r_sh.rx.borrow_mut() = cf[..clen].to_vec();
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(t_quiet + 7_000);
+        rescuer.poll();
+        assert!(!rescuer.node.has_open_rescue_initiator_session(&v_open_id));
+        assert!(!rescuer.is_rescue_rf_stay_active());
+        assert_eq!(rescuer.lora_cfg.frequency_hz, home_freq);
+    }
+
+    // 4. Group stand-down on a Pending G1 rescuer transitions to Left, clears pending_rescue_hs,
+    //    and returns radio to G1 home!
+    {
+        let (mut rescuer, r_sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xC3; 32]);
+        let home_freq = rescuer.lora_cfg.frequency_hz;
+        let v_id = kestrel_core::open::OpenIdentity::derive_from_seeds(&[0xC4; 32], &[0xC5; 32], 0)
+            .unwrap();
+        let v_open_id = *v_id.open_src_id();
+        let mut df = [0u8; LORA_MAX_FRAME_LEN];
+        let dlen = v_id
+            .build_frame(
+                &OpenFrameParams {
+                    epoch: 1,
+                    seq: 1,
+                    hop_start: 7,
+                    kind: OPEN_KIND_DISTRESS,
+                    incident_id: [0xC6; 8],
+                    secs_since_activation: 5,
+                    batt_pct: 90,
+                    battery_critical: false,
+                    triage: [0, 0],
+                    ext: &[],
+                    position: None,
+                    gps_utc: None,
+                    text: "STANDDOWN",
+                    include_dh_key: true,
+                    challenge_echo: None,
+                },
+                LORA_MAX_FRAME_LEN,
+                &mut df,
+            )
+            .unwrap();
+        r_sh.now.set(10_000);
+        rescuer.poll();
+        let _ = take_tx(&r_sh);
+        let g3 =
+            kestrel_core::routing::RegionProfile::for_region(RegionId::Eu868SubG1).sos_rendezvous();
+        let saved = rescuer.lora_cfg;
+        rescuer.lora_cfg.frequency_hz = g3.frequency_hz;
+        rescuer.lora_cfg.spreading_factor = g3.spreading_factor;
+        rescuer.lora_cfg.bandwidth_khz = g3.bandwidth_khz;
+        rescuer.lora_cfg.coding_rate_denom = g3.coding_rate_denom;
+        rescuer.lora_cfg.preamble_syms = g3.preamble_syms;
+        *r_sh.rx.borrow_mut() = df[..dlen].to_vec();
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(11_000);
+        rescuer.poll();
+        rescuer.lora_cfg = saved;
+        assert!(rescuer.confirm_rescue_contact(v_open_id, 11_100));
+        r_sh.now.set(16_500);
+        rescuer.poll();
+        assert!(rescuer.pending_rescue_hs.is_some());
+        assert!(rescuer.is_rescue_rf_stay_active());
+        // Wrong Ed25519 key or wrong incident_id MUST NOT stand down!
+        assert!(!rescuer.apply_group_rescue_standdown(v_open_id, &[0xEE; 32], &[0xC6; 8], 16_900));
+        assert!(rescuer.apply_group_rescue_standdown(
+            v_open_id,
+            v_id.open_pub(),
+            &[0xC6; 8],
+            17_000
+        ));
+        assert!(rescuer.pending_rescue_hs.is_none());
+        assert!(!rescuer.is_rescue_rf_stay_active());
+        assert_eq!(rescuer.lora_cfg.frequency_hz, home_freq);
+        let stood_down = rescuer
+            .open_inbox()
+            .find_distress_by_src_id(&v_open_id)
+            .unwrap();
+        assert_eq!(stood_down.rescue_state, RescueState::Left);
+        assert!(stood_down.cancelled);
+    }
 }

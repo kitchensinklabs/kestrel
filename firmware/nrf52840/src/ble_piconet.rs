@@ -153,8 +153,13 @@ fn static_random_addr_from_node_id(node_id: [u8; 8]) -> Address {
 
 #[cfg(feature = "ble-peripheral")]
 #[inline(never)]
-fn process_ble_write_chunk(slot: usize, reasm: &mut BleChunkReassembler, data: &[u8], now_ms: u64) {
-    let mut rx_frame = [0u8; kestrel_core::piconet::BLE_MAX_FRAME_LEN];
+fn process_ble_write_chunk(
+    slot: usize,
+    reasm: &mut BleChunkReassembler<BLE_AUTH_MAX_FRAME_LEN>,
+    data: &[u8],
+    now_ms: u64,
+) {
+    let mut rx_frame = [0u8; BLE_AUTH_MAX_FRAME_LEN];
     if let Ok(Some(done)) = reasm.push_chunk(data, now_ms, &mut rx_frame) {
         if let Some(src) = rx_frame.get(..done.len) {
             let is_auth = BleLinkAuthMsg::is_link_auth(src);
@@ -188,7 +193,7 @@ fn process_ble_write_chunk(slot: usize, reasm: &mut BleChunkReassembler, data: &
 
 #[cfg(feature = "ble-peripheral")]
 struct SlotScratch {
-    reasm: BleChunkReassembler,
+    reasm: BleChunkReassembler<BLE_AUTH_MAX_FRAME_LEN>,
     chunk_buf: [u8; 204],
 }
 
@@ -198,7 +203,7 @@ fn init_slot_scratch() -> &'static mut [SlotScratch; 4] {
     static SLOT_SCRATCH: StaticCell<[SlotScratch; 4]> = StaticCell::new();
     SLOT_SCRATCH.init_with(|| {
         core::array::from_fn(|_| SlotScratch {
-            reasm: BleChunkReassembler::new(),
+            reasm: BleChunkReassembler::new_bounded(),
             chunk_buf: [0u8; 204],
         })
     })
@@ -746,8 +751,8 @@ pub async fn run_ble_piconet(
                     i16::from(adv_rssi),
                 ));
 
-                let mut reasm = BleChunkReassembler::new();
-                let mut rx_frame = [0u8; kestrel_core::piconet::BLE_MAX_FRAME_LEN];
+                let mut reasm = BleChunkReassembler::<BLE_AUTH_MAX_FRAME_LEN>::new_bounded();
+                let mut rx_frame = [0u8; BLE_AUTH_MAX_FRAME_LEN];
                 let mut chunk_buf = [0u8; 244];
                 let Some(disc_sig) = BLE_DISCONNECT_SIGNALS.first() else {
                     return;

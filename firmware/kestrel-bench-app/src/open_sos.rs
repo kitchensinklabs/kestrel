@@ -9,7 +9,11 @@
 //! - Isolated amber Open/SOS inbox ring (`OpenInboxRing`) with strict `triggers_distress_alarm`
 //! - ESP32-S3 DIO1 light-sleep eligibility policy (`dio1_light_sleep_window_ms`)
 
-use kestrel_core::open::{OpenPosition, OPEN_KIND_DISTRESS_CANCEL, OPEN_KIND_DISTRESS_TEST};
+use kestrel_core::crypto::is_low_order_x25519;
+use kestrel_core::open::{
+    OpenPosition, OPEN_KIND_DISTRESS, OPEN_KIND_DISTRESS_CANCEL, OPEN_KIND_DISTRESS_KEY,
+    OPEN_KIND_DISTRESS_TEST,
+};
 use kestrel_core::routing::{HwBand, RegionId, SosRendezvousPreset};
 use kestrel_node::open_sos::{triggers_distress_alarm, AssumedRegionSource};
 
@@ -23,6 +27,86 @@ pub const CASCADE_OUTER_NO_EVIDENCE_MS: u64 = 15_000;
 pub const DIO1_LIGHT_SLEEP_MIN_MS: u64 = 500;
 /// Maximum single ESP32-S3 DIO1 light-sleep timer interval (`5,000 ms`) so watchdog/UI ticks stay bounded.
 pub const DIO1_LIGHT_SLEEP_MAX_MS: u64 = 5_000;
+/// DE-01 v1.5 §2.1: Open inbox rescue entry expiry (`30 min` after last heard `DISTRESS`).
+pub const RESCUE_INBOX_EXPIRY_MS: u64 = 1_800_000;
+/// DE-01 v1.5 §2.2: Signed `secs_since_activation` tolerance vs receive-time gap on 2nd+ direct
+/// rendezvous receptions (`10 s`, covering one LoRa airtime + CAD queue margin while rejecting
+/// stale re-aired copies with restored `hop_limit`).
+pub const DIRECT_RX_TIME_TOLERANCE_S: u32 = 10;
+
+/// DE-01 v1.5 §2.2 rescuer-side state machine for each cached `DISTRESS` inbox entry (`1 B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RescueState {
+    /// Heard; no DH key yet, not directly heard on rendezvous, or region prevents TX.
+    Idle = 0,
+    /// `open_x25519` held, directly heard on rendezvous, and region allows TX on rendezvous.
+    Offerable = 1,
+    /// Operator confirmed; Msg1 scheduled after direct reception (with `[0.5 s, 5 s]` jitter).
+    Armed = 2,
+    /// Msg1 sent; waiting for Msg2 inside `pending_rescue_hs`.
+    Pending = 3,
+    /// Verified Msg2 installed `OpenRescueInitiator`; first reliable `DM_DATA` in flight under
+    /// DE-01 v1.6's 90 s floor (victim commits on its first authenticated `DM_DATA`).
+    ConnectedUnconfirmed = 4,
+    /// First `DM_DATA` ACKed by victim; active rescue link (amber `SOS?` until SAS confirmed).
+    Live = 5,
+    /// Five Msg1 attempts with no Msg2, or first `DM_DATA` unACKed past 90 s floor (cooldown active).
+    Lost = 6,
+    /// Operator left, victim CANCEL / group stand-down heard, window closed, 2 failed DMs in Live,
+    /// or reboot.
+    Left = 7,
+}
+
+impl RescueState {
+    /// `true` while the entry MUST NOT be evicted from the Open inbox (`DE-01 v1.5 §2.1`).
+    #[must_use]
+    pub const fn is_protected(self) -> bool {
+        matches!(
+            self,
+            Self::Pending | Self::ConnectedUnconfirmed | Self::Live
+        )
+    }
+
+    /// `true` while the rescuer holds rendezvous RF posture for this incident (`DE-01 v1.5 §2.3`).
+    #[must_use]
+    pub const fn is_active_rf(self) -> bool {
+        matches!(
+            self,
+            Self::Armed | Self::Pending | Self::ConnectedUnconfirmed | Self::Live
+        )
+    }
+
+    /// Compact ASCII status label for `@KS` / UI surfaces.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Offerable => "offerable",
+            Self::Armed => "armed",
+            Self::Pending => "pending",
+            Self::ConnectedUnconfirmed => "connected_unconfirmed",
+            Self::Live => "live",
+            Self::Lost => "lost",
+            Self::Left => "left",
+        }
+    }
+}
+
+/// Outcome report returned by [`OpenInboxRing::push_verified_de01`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InboxPushReport {
+    /// `true` iff this frame raised an active loud SOS alarm.
+    pub alarm_active: bool,
+    /// `true` iff all inbox slots were rescue-protected so a new incident was refused (`"INBOX FULL"`).
+    pub inbox_full: bool,
+    /// Set to `Some(src_id)` when a new `incident_id` under an existing `(src_id, open_ed_pub)`
+    /// superseded an active rescue entry (caller MUST tear down the old incident's session first).
+    pub superseded_rescue_peer: Option<[u8; 8]>,
+    /// Set to `Some(src_id)` when a verified `DISTRESS_CANCEL` matched a cached rescue entry
+    /// (caller MUST free `pending_rescue_hs` / tear down with no cooldown).
+    pub cancelled_rescue_peer: Option<[u8; 8]>,
+}
 
 /// Hold-to-arm + 10 s cancelable countdown state machine for local SOS activation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -350,37 +434,56 @@ pub fn strip_bidi_controls(input: &str, out: &mut [u8]) -> usize {
 }
 
 /// Compact verified Open/SOS inbox entry (strictly isolated from private `ChatMessage` ring).
+/// Extended per DE-01 v1.5 §2.1 to cache `open_ed_pub`, optional `open_x25519`, direct-reception
+/// timing anchor, and `RescueState` without a separate victim-key table.
 #[derive(Clone, Copy)]
 pub struct OpenInboxEntry {
+    /// Monotonic RX timestamp (ms) of the most recent verified copy (`last_slot_rx_ms`).
+    pub rx_ms: u64,
+    /// Monotonic RX timestamp (ms) of the most recent **directly heard** rendezvous `DISTRESS`
+    /// (`0` if never heard directly on rendezvous; anchors DE-01 Msg1 send windows).
+    pub last_direct_rx_ms: u64,
+    /// Signed elapsed seconds since activation (`0` for `TEXT`/`URGENT`).
+    pub secs_since_activation: u32,
+    /// Signed `secs_since_activation` recorded on the most recent accepted direct reception
+    /// (verified on 2nd+ direct receptions against receive-time gap, DE-01 v1.5 §2.2).
+    pub last_direct_secs: u32,
+    /// Monotonic cooldown expiry in seconds (`0` = no cooldown; 300 s after `Lost`).
+    pub cooldown_until_s: u32,
+    /// Optional verified position fix.
+    pub position: Option<OpenPosition>,
+    /// Verified sender 64-bit open `src_id`.
+    pub src_id: [u8; 8],
+    /// Incident ID (`[0; 8]` for `TEXT`/`URGENT`).
+    pub incident_id: [u8; 8],
+    /// Full 32-byte verified Ed25519 `open_pub` (replaces 8 B `pub_key_tag`; provides full
+    /// 256-bit key binding for `DISTRESS_KEY` pairing, `CANCEL`, and `Noise_IK` rescue handshake).
+    pub open_ed_pub: [u8; 32],
+    /// Cached 32-byte `open_x25519` DH public key (valid iff `has_x25519 == true`; low-order keys
+    /// rejected at fill time per DE-01 v1.5 §2.1).
+    open_x25519: [u8; 32],
     /// Whether this ring slot holds an entry.
     pub used: bool,
     /// Verified Open frame kind byte.
     pub kind: u8,
-    /// Verified sender 64-bit open `src_id`.
-    pub src_id: [u8; 8],
-    /// Secondary 64-bit BLAKE2s tag of the sender's 32-byte `open_pub` (`kestrel-v1-open-pub`),
-    /// paired with `src_id` (64-bit `open_src_id`) for full 128-bit key binding on `CANCEL`
-    /// alarm clearing (`R1`, preventing precomputed `2^64` `src_id` cancel spoofing).
-    pub_key_tag: [u8; 8],
-    /// Whether `pub_key_tag` was computed from a verified 32-byte `open_pub` (fail-closed `false`
-    /// never matches any cancel).
-    has_pub_tag: bool,
-    /// Incident ID (`[0; 8]` for `TEXT`/`URGENT`).
-    pub incident_id: [u8; 8],
+    /// Whether `open_ed_pub` was populated from a verified 32-byte `open_pub`.
+    pub has_pub_key: bool,
+    /// Whether `open_x25519` holds a validated non-low-order DH public key.
+    pub has_x25519: bool,
     /// Verified sender key-ground PoW bits.
     pub pow_bits: u8,
-    /// Signed elapsed seconds since activation (`0` for `TEXT`/`URGENT`).
-    pub secs_since_activation: u32,
     /// Reported battery percentage (`0..=100` or `0xFF`).
     pub batt_pct: u8,
-    /// Optional verified position fix.
-    pub position: Option<OpenPosition>,
-    /// Monotonic RX timestamp (ms).
-    pub rx_ms: u64,
     /// Whether this entry currently asserts a loud SOS alarm (`true` ONLY for genuine `DISTRESS`).
     pub alarm_active: bool,
-    /// Whether a verified `DISTRESS_CANCEL` matching `(src_id, incident_id)` was received.
+    /// Whether a verified `DISTRESS_CANCEL` matching `(src_id, open_ed_pub, incident_id)` was received.
     pub cancelled: bool,
+    /// DE-01 v1.5 §2.2 rescuer-side state machine for this incident.
+    pub rescue_state: RescueState,
+    /// Count of Msg1 attempts sent in this rescue attempt (`0..=5`).
+    pub rescue_attempts: u8,
+    /// Count of accepted first-hand direct rendezvous `DISTRESS` receptions (`0` = never heard directly).
+    pub direct_rx_count: u8,
     /// Sanitized UTF-8 text length.
     text_len: u8,
     /// Sanitized UTF-8 text bytes (bidi & control stripped).
@@ -392,22 +495,56 @@ impl OpenInboxEntry {
     #[must_use]
     pub const fn empty() -> Self {
         Self {
+            rx_ms: 0,
+            last_direct_rx_ms: 0,
+            secs_since_activation: 0,
+            last_direct_secs: 0,
+            cooldown_until_s: 0,
+            position: None,
+            src_id: [0u8; 8],
+            incident_id: [0u8; 8],
+            open_ed_pub: [0u8; 32],
+            open_x25519: [0u8; 32],
             used: false,
             kind: 0,
-            src_id: [0u8; 8],
-            pub_key_tag: [0u8; 8],
-            has_pub_tag: false,
-            incident_id: [0u8; 8],
+            has_pub_key: false,
+            has_x25519: false,
             pow_bits: 0,
-            secs_since_activation: 0,
             batt_pct: 0xFF,
-            position: None,
-            rx_ms: 0,
             alarm_active: false,
             cancelled: false,
+            rescue_state: RescueState::Idle,
+            rescue_attempts: 0,
+            direct_rx_count: 0,
             text_len: 0,
             text_buf: [0u8; 64],
         }
+    }
+
+    /// Return the validated `open_x25519` public key if paired (`None` if beacon-only or refused).
+    #[must_use]
+    pub const fn open_x25519(&self) -> Option<[u8; 32]> {
+        if self.has_x25519 {
+            Some(self.open_x25519)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` iff this entry is currently blocked by the `300 s` `Lost` cooldown at `now_ms`.
+    #[must_use]
+    pub const fn is_on_cooldown(&self, now_ms: u64) -> bool {
+        if self.cooldown_until_s == 0 {
+            return false;
+        }
+        let now_s = now_ms / 1_000;
+        now_s < (self.cooldown_until_s as u64)
+    }
+
+    /// Returns `true` iff this entry has expired (`>= 30 min` since last heard `rx_ms`).
+    #[must_use]
+    pub const fn is_expired(&self, now_ms: u64) -> bool {
+        self.used && self.rx_ms > 0 && now_ms.saturating_sub(self.rx_ms) >= RESCUE_INBOX_EXPIRY_MS
     }
 
     /// Clamped display battery percentage (`A2` ruling): `0xFF` -> `None` (unknown), `101..=254`
@@ -457,12 +594,8 @@ impl<const N: usize> OpenInboxRing<N> {
         }
     }
 
-    /// Record a verified Open/SOS frame, stripping bidi/control characters and enforcing
-    /// `triggers_distress_alarm(kind)` (standalone `DISTRESS_KEY` and `DISTRESS_TEST` never fire alarms).
+    /// Record a verified Open/SOS frame using legacy parameters (no `open_x25519` / non-direct).
     /// Returns `true` iff this frame raised an active loud SOS alarm.
-    ///
-    /// `open_pub` binds verified `DISTRESS_CANCEL` alarm clearing to a full 128-bit key digest
-    /// (`src_id` + `pub_key_tag`, `R1`), failing closed if `open_pub` is absent.
     #[allow(clippy::too_many_arguments)]
     pub fn push_verified(
         &mut self,
@@ -477,79 +610,398 @@ impl<const N: usize> OpenInboxRing<N> {
         raw_text: &str,
         rx_ms: u64,
     ) -> bool {
-        self.total_rx = self.total_rx.saturating_add(1);
-        let (has_pub_tag, pub_key_tag) = match open_pub {
-            Some(pk) => (true, compute_inbox_pub_tag(pk)),
-            None => (false, [0u8; 8]),
-        };
-
-        // R1: Verified DISTRESS_CANCEL clears alarm state ONLY when the full 128-bit sender key
-        // digest (`src_id` + `pub_key_tag`) AND `incident_id` match the active entry.
-        if kind == OPEN_KIND_DISTRESS_CANCEL && has_pub_tag && incident_id != [0u8; 8] {
-            for slot in &mut self.slots {
-                if slot.used
-                    && slot.has_pub_tag
-                    && slot.src_id == src_id
-                    && slot.pub_key_tag == pub_key_tag
-                    && slot.incident_id == incident_id
-                {
-                    slot.cancelled = true;
-                    slot.alarm_active = false;
-                }
-            }
-        }
-
-        let mut text_buf = [0u8; 64];
-        let text_len = strip_bidi_controls(raw_text, &mut text_buf) as u8;
-        let alarm_active = triggers_distress_alarm(kind);
-
-        let entry = OpenInboxEntry {
-            used: true,
+        self.push_verified_de01(
             kind,
             src_id,
-            pub_key_tag,
-            has_pub_tag,
+            open_pub,
+            None,
             incident_id,
             pow_bits,
             secs_since_activation,
             batt_pct,
             position,
+            raw_text,
             rx_ms,
-            alarm_active,
-            cancelled: kind == OPEN_KIND_DISTRESS_CANCEL,
-            text_len,
-            text_buf,
-        };
+            false,
+            false,
+        )
+        .alarm_active
+    }
 
-        if N > 0 {
-            let mut idx = self.cursor % N;
-            // N-03: Never let non-alarm verified Open frames evict an un-silenced, non-cancelled
-            // active `DISTRESS` alarm entry if any non-alarm slot is available.
-            if !alarm_active {
-                let cursor_protected = self
-                    .slots
-                    .get(idx)
-                    .is_some_and(|s| s.used && s.alarm_active && !s.cancelled);
-                if cursor_protected {
-                    for offset in 1..N {
-                        let cand = (idx + offset) % N;
-                        let protected = self
-                            .slots
-                            .get(cand)
-                            .is_some_and(|s| s.used && s.alarm_active && !s.cancelled);
-                        if !protected {
-                            idx = cand;
+    /// Record a verified Open/SOS frame with full DE-01 v1.5 §2.1 & §2.2 victim-key caching,
+    /// `(src_id, open_ed_pub, incident_id)` keying, `DISTRESS_KEY` pairing, low-order X25519
+    /// rejection, direct-reception signed-time verification, and protected-slot eviction guards.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn push_verified_de01(
+        &mut self,
+        kind: u8,
+        src_id: [u8; 8],
+        open_pub: Option<&[u8; 32]>,
+        open_x25519: Option<[u8; 32]>,
+        incident_id: [u8; 8],
+        pow_bits: u8,
+        secs_since_activation: u32,
+        batt_pct: u8,
+        position: Option<OpenPosition>,
+        raw_text: &str,
+        rx_ms: u64,
+        direct_on_rendezvous: bool,
+        region_allows_tx: bool,
+    ) -> InboxPushReport {
+        self.total_rx = self.total_rx.saturating_add(1);
+        let mut report = InboxPushReport::default();
+        let (has_pub_key, ed_pub) = match open_pub {
+            Some(pk) => (true, *pk),
+            None => (false, [0u8; 32]),
+        };
+        // DE-01 v1.5 §2.1: Reject low-order `open_x25519` at fill time so no prompt is ever shown.
+        let valid_x25519 = open_x25519.filter(|k| !is_low_order_x25519(k));
+
+        // 1. Verified `DISTRESS_CANCEL`: match full `(src_id, open_ed_pub, incident_id)`.
+        //    Clears alarm state, clears cooldown, and moves any matching rescue entry to `Left`
+        //    (`DE-01 v1.5 §2.2` & `R1`).
+        if kind == OPEN_KIND_DISTRESS_CANCEL && has_pub_key && incident_id != [0u8; 8] {
+            for slot in &mut self.slots {
+                if slot.used
+                    && slot.has_pub_key
+                    && slot.src_id == src_id
+                    && slot.open_ed_pub == ed_pub
+                    && slot.incident_id == incident_id
+                {
+                    slot.cancelled = true;
+                    slot.alarm_active = false;
+                    slot.cooldown_until_s = 0;
+                    if slot.rescue_state != RescueState::Idle
+                        && slot.rescue_state != RescueState::Left
+                    {
+                        slot.rescue_state = RescueState::Left;
+                        report.cancelled_rescue_peer = Some(src_id);
+                    }
+                }
+            }
+        }
+
+        // 2. `DISTRESS_KEY`: pairing ONLY into an existing `DISTRESS` entry matching the full
+        //    `(src_id, open_ed_pub, incident_id)` key (`DE-01 v1.5 §2.1`). Never creates a new
+        //    entry by itself and never triggers an alarm.
+        if kind == OPEN_KIND_DISTRESS_KEY {
+            if has_pub_key && incident_id != [0u8; 8] {
+                if let Some(xpk) = valid_x25519 {
+                    for slot in &mut self.slots {
+                        if slot.used
+                            && slot.kind == OPEN_KIND_DISTRESS
+                            && !slot.cancelled
+                            && slot.has_pub_key
+                            && slot.src_id == src_id
+                            && slot.open_ed_pub == ed_pub
+                            && slot.incident_id == incident_id
+                        {
+                            slot.open_x25519 = xpk;
+                            slot.has_x25519 = true;
+                            slot.rx_ms = rx_ms;
+                            if slot.rescue_state == RescueState::Idle
+                                && slot.direct_rx_count > 0
+                                && region_allows_tx
+                            {
+                                slot.rescue_state = RescueState::Offerable;
+                            }
                             break;
                         }
                     }
                 }
             }
-            if let Some(slot) = self.slots.get_mut(idx) {
-                *slot = entry;
-            }
-            self.cursor = (idx + 1) % N;
+            return report;
         }
-        alarm_active
+
+        // Helper: update direct-reception anchor on `DISTRESS` with DE-01 v1.5 §2.2 signed-time
+        // replay check on 2nd+ direct receptions.
+        let apply_direct_rx = |slot: &mut OpenInboxEntry| {
+            if !direct_on_rendezvous || kind != OPEN_KIND_DISTRESS {
+                return;
+            }
+            if slot.direct_rx_count == 0 {
+                slot.last_direct_rx_ms = rx_ms;
+                slot.last_direct_secs = secs_since_activation;
+                slot.direct_rx_count = 1;
+            } else {
+                let rx_gap_s = (rx_ms.saturating_sub(slot.last_direct_rx_ms) / 1_000)
+                    .min(u64::from(u32::MAX)) as u32;
+                let signed_ok = secs_since_activation >= slot.last_direct_secs
+                    && secs_since_activation
+                        .saturating_sub(slot.last_direct_secs)
+                        .abs_diff(rx_gap_s)
+                        <= DIRECT_RX_TIME_TOLERANCE_S;
+                if signed_ok {
+                    slot.last_direct_rx_ms = rx_ms;
+                    slot.last_direct_secs = secs_since_activation;
+                    slot.direct_rx_count = slot.direct_rx_count.saturating_add(1);
+                }
+            }
+        };
+
+        let mut text_buf = [0u8; 64];
+        let text_len = strip_bidi_controls(raw_text, &mut text_buf) as u8;
+        let alarm_active = triggers_distress_alarm(kind);
+        report.alarm_active = alarm_active;
+
+        // 3. `DISTRESS` upsert by full `(src_id, open_ed_pub, incident_id)` key:
+        //    - Exact match updates existing slot in place (preserving `RescueState` & `open_x25519`).
+        //    - Same `(src_id, open_ed_pub)` with a NEW `incident_id` marks any old incident's
+        //      rescue state `Left` and reports `superseded_rescue_peer` so caller tears down old
+        //      session before opening the fresh entry (`DE-01 v1.5 §2.2`).
+        if kind == OPEN_KIND_DISTRESS && has_pub_key {
+            for slot in &mut self.slots {
+                if slot.used
+                    && slot.kind == OPEN_KIND_DISTRESS
+                    && slot.has_pub_key
+                    && slot.src_id == src_id
+                    && slot.open_ed_pub == ed_pub
+                    && slot.incident_id == incident_id
+                {
+                    slot.pow_bits = slot.pow_bits.max(pow_bits);
+                    slot.secs_since_activation = secs_since_activation;
+                    slot.batt_pct = batt_pct;
+                    if position.is_some() {
+                        slot.position = position;
+                    }
+                    if text_len > 0 {
+                        slot.text_len = text_len;
+                        slot.text_buf = text_buf;
+                    }
+                    slot.rx_ms = rx_ms;
+                    if !slot.cancelled {
+                        slot.alarm_active = slot.alarm_active || alarm_active;
+                    }
+                    if let Some(xpk) = valid_x25519 {
+                        slot.open_x25519 = xpk;
+                        slot.has_x25519 = true;
+                    }
+                    apply_direct_rx(slot);
+                    if slot.rescue_state == RescueState::Idle
+                        && slot.has_x25519
+                        && slot.direct_rx_count > 0
+                        && region_allows_tx
+                        && !slot.cancelled
+                    {
+                        slot.rescue_state = RescueState::Offerable;
+                    }
+                    return report;
+                }
+            }
+            for slot in &mut self.slots {
+                if slot.used
+                    && slot.kind == OPEN_KIND_DISTRESS
+                    && slot.has_pub_key
+                    && slot.src_id == src_id
+                    && slot.open_ed_pub == ed_pub
+                    && slot.incident_id != incident_id
+                {
+                    if slot.rescue_state.is_active_rf() {
+                        report.superseded_rescue_peer = Some(src_id);
+                    }
+                    slot.rescue_state = RescueState::Left;
+                    slot.alarm_active = false;
+                }
+            }
+        }
+
+        let mut entry = OpenInboxEntry {
+            rx_ms,
+            last_direct_rx_ms: 0,
+            secs_since_activation,
+            last_direct_secs: 0,
+            cooldown_until_s: 0,
+            position,
+            src_id,
+            incident_id,
+            open_ed_pub: ed_pub,
+            open_x25519: valid_x25519.unwrap_or([0u8; 32]),
+            used: true,
+            kind,
+            has_pub_key,
+            has_x25519: valid_x25519.is_some(),
+            pow_bits,
+            batt_pct,
+            alarm_active,
+            cancelled: kind == OPEN_KIND_DISTRESS_CANCEL,
+            rescue_state: if kind == OPEN_KIND_DISTRESS_CANCEL {
+                RescueState::Left
+            } else {
+                RescueState::Idle
+            },
+            rescue_attempts: 0,
+            direct_rx_count: 0,
+            text_len,
+            text_buf,
+        };
+        apply_direct_rx(&mut entry);
+        if kind == OPEN_KIND_DISTRESS
+            && entry.has_x25519
+            && entry.direct_rx_count > 0
+            && region_allows_tx
+            && !entry.cancelled
+        {
+            entry.rescue_state = RescueState::Offerable;
+        }
+
+        if N > 0 {
+            // DE-01 v1.5 §2.1: Never evict a rescue-protected slot (`Pending`,
+            // `ConnectedUnconfirmed`, `Live`). Prefer unused/expired slots first, then non-alarm
+            // non-protected slots (preserving N-03 active alarm protection), then any non-protected
+            // slot. If all `N` slots are rescue-protected, refuse with `inbox_full = true`.
+            let start = self.cursor % N;
+            let mut best_free: Option<usize> = None;
+            let mut best_non_alarm: Option<usize> = None;
+            let mut best_any: Option<usize> = None;
+            for offset in 0..N {
+                let cand = (start + offset) % N;
+                let Some(s) = self.slots.get(cand) else {
+                    continue;
+                };
+                if !s.used || (!s.rescue_state.is_protected() && s.is_expired(rx_ms)) {
+                    best_free = Some(cand);
+                    break;
+                }
+                if !s.rescue_state.is_protected() {
+                    if best_any.is_none() {
+                        best_any = Some(cand);
+                    }
+                    let alarm_prot = !alarm_active && s.alarm_active && !s.cancelled;
+                    if !alarm_prot && best_non_alarm.is_none() {
+                        best_non_alarm = Some(cand);
+                    }
+                }
+            }
+            if let Some(idx) = best_free.or(best_non_alarm).or(best_any) {
+                if let Some(slot) = self.slots.get_mut(idx) {
+                    *slot = entry;
+                }
+                self.cursor = (idx + 1) % N;
+            } else {
+                report.inbox_full = true;
+                report.alarm_active = false;
+            }
+        }
+        report
+    }
+
+    /// Re-evaluate `Idle -> Offerable` for cached `DISTRESS` entries (e.g. after region is configured).
+    pub fn recheck_offerable(&mut self, region_allows_tx: bool) {
+        if !region_allows_tx {
+            return;
+        }
+        for slot in &mut self.slots {
+            if slot.used
+                && slot.kind == OPEN_KIND_DISTRESS
+                && !slot.cancelled
+                && slot.rescue_state == RescueState::Idle
+                && slot.has_x25519
+                && slot.direct_rx_count > 0
+            {
+                slot.rescue_state = RescueState::Offerable;
+            }
+        }
+    }
+
+    /// Look up the most relevant cached `DISTRESS` entry for `src_id` (preferring an active rescue
+    /// slot if multiple incidents exist).
+    #[must_use]
+    pub fn find_distress_by_src_id(&self, src_id: &[u8; 8]) -> Option<&OpenInboxEntry> {
+        self.slots
+            .iter()
+            .find(|s| {
+                s.used
+                    && s.kind == OPEN_KIND_DISTRESS
+                    && &s.src_id == src_id
+                    && s.rescue_state.is_active_rf()
+            })
+            .or_else(|| {
+                self.slots
+                    .iter()
+                    .find(|s| s.used && s.kind == OPEN_KIND_DISTRESS && &s.src_id == src_id)
+            })
+    }
+
+    /// Mutably look up the most relevant cached `DISTRESS` entry for `src_id`.
+    pub fn find_distress_by_src_id_mut(&mut self, src_id: &[u8; 8]) -> Option<&mut OpenInboxEntry> {
+        let active_idx = self.slots.iter().position(|s| {
+            s.used
+                && s.kind == OPEN_KIND_DISTRESS
+                && &s.src_id == src_id
+                && s.rescue_state.is_active_rf()
+        });
+        let idx = active_idx.or_else(|| {
+            self.slots
+                .iter()
+                .position(|s| s.used && s.kind == OPEN_KIND_DISTRESS && &s.src_id == src_id)
+        })?;
+        self.slots.get_mut(idx)
+    }
+
+    /// Return the newest `Offerable` `DISTRESS` entry (if any).
+    #[must_use]
+    pub fn latest_offerable(&self) -> Option<&OpenInboxEntry> {
+        let mut best: Option<&OpenInboxEntry> = None;
+        for s in &self.slots {
+            if s.used
+                && s.kind == OPEN_KIND_DISTRESS
+                && !s.cancelled
+                && s.rescue_state == RescueState::Offerable
+                && best.is_none_or(|b| s.rx_ms >= b.rx_ms)
+            {
+                best = Some(s);
+            }
+        }
+        best
+    }
+
+    /// Returns `true` iff `peer_id` has a cached `DISTRESS` entry in an active rescuer RF state
+    /// (`Armed`, `Pending`, `ConnectedUnconfirmed`, or `Live`, `DE-01 v1.5 §2.3`).
+    #[must_use]
+    pub fn has_active_rescue_rf_for_peer(&self, peer_id: &[u8; 8]) -> bool {
+        self.slots.iter().any(|s| {
+            s.used
+                && s.kind == OPEN_KIND_DISTRESS
+                && !s.cancelled
+                && &s.src_id == peer_id
+                && s.rescue_state.is_active_rf()
+        })
+    }
+
+    /// Clear matching rescue entry via a verified group-scoped stand-down (`DE-01 v1.6 §2 #2`),
+    /// moving it to `Left` without cooldown. Returns `true` if an active rescue entry matched.
+    pub fn apply_group_standdown(
+        &mut self,
+        src_id: &[u8; 8],
+        open_ed_pub: &[u8; 32],
+        incident_id: &[u8; 8],
+    ) -> bool {
+        let mut matched = false;
+        for slot in &mut self.slots {
+            if slot.used
+                && slot.kind == OPEN_KIND_DISTRESS
+                && slot.has_pub_key
+                && &slot.src_id == src_id
+                && &slot.open_ed_pub == open_ed_pub
+                && &slot.incident_id == incident_id
+            {
+                slot.cancelled = true;
+                slot.alarm_active = false;
+                slot.cooldown_until_s = 0;
+                if slot.rescue_state != RescueState::Idle && slot.rescue_state != RescueState::Left
+                {
+                    slot.rescue_state = RescueState::Left;
+                    matched = true;
+                }
+            }
+        }
+        matched
+    }
+
+    /// Mutable access to all slots for periodic expiry sweeps in `BenchApp`.
+    pub fn slots_mut(&mut self) -> &mut [OpenInboxEntry; N] {
+        &mut self.slots
     }
 
     /// Acknowledge/silence all currently sounding inbound SOS alarms (does NOT erase entries).
@@ -623,13 +1075,6 @@ pub const fn dio1_light_sleep_window_ms(
     } else {
         Some(rem)
     }
-}
-
-fn compute_inbox_pub_tag(open_pub: &[u8; 32]) -> [u8; 8] {
-    let full = kestrel_core::crypto::blake2s_256_parts(&[b"kestrel-v1-open-pub", open_pub]);
-    [
-        full[0], full[1], full[2], full[3], full[4], full[5], full[6], full[7],
-    ]
 }
 
 #[cfg(test)]

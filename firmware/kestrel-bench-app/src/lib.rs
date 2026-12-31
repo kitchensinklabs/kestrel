@@ -377,11 +377,14 @@ use kestrel_node::open_sos::{
 use kestrel_node::piconet::PiconetManager;
 #[cfg(feature = "insecure-bench-group")]
 use kestrel_node::DropReason;
-use kestrel_node::{KestrelNode, LoRaAirtimeParams, NodeError, RxEvent, SecurityCounters};
+use kestrel_node::{
+    DmSessionKind, KestrelNode, LoRaAirtimeParams, NodeError, RxEvent, SecurityCounters,
+};
 use kestrel_radio_sx126x::{Sx126xBus, Sx126xHardwareConfig, Sx126xRadio};
 use open_sos::{
     dio1_light_sleep_window_ms, evaluate_distress_cascade, strip_bidi_controls,
-    DistressCascadeInput, DistressRfResolution, OpenComposeMode, OpenInboxRing, SosArmState,
+    DistressCascadeInput, DistressRfResolution, OpenComposeMode, OpenInboxRing, RescueState,
+    SosArmState,
 };
 use zeroize::Zeroize;
 
@@ -2140,6 +2143,51 @@ const SKD_RECOVERY_TTL_MS: u64 = 120_000;
 /// an absent contact cannot hold `pending_hs` forever.
 const OWNER_PENDING_HS_TTL_MS: u64 = 120_000;
 const RECOVERY_PENDING_HS_TTL_MS: u64 = 25_000;
+/// DE-01 v1.5 §2.2 / §2.3 & v1.6 §1 rescuer-side timing and retry bounds.
+const RESCUER_MAX_MSG1_ATTEMPTS: u8 = 5;
+const RESCUER_MSG1_MIN_GAP_MS: u64 = 10_000;
+const RESCUER_MSG1_JITTER_MIN_MS: u64 = 500;
+const RESCUER_MSG1_JITTER_MAX_MS: u64 = 5_000;
+const RESCUER_MSG2_WAIT_MS: u64 = 60_000;
+/// DE-01 v1.6 §1 (approved by John): keep starting new reliable DMs for the rescuer's first
+/// `DM_DATA` until `90 s` after that DM's first send (floor alone, no cap).
+const RESCUER_FIRST_DM_FLOOR_MS: u64 = 90_000;
+const RESCUER_COOLDOWN_MS: u64 = 300_000;
+const RESCUER_LIVE_MAX_FAILED_DMS: u8 = 2;
+const RESCUER_FIRST_DM_TEXT: &str = "SAR RESPONDING";
+
+/// Single active rescuer attempt state (`DE-01 v1.6 §4`: held once on `BenchApp`, not per inbox
+/// entry, so the 90 s floor timestamp and RF-stay state cost minimal static RAM).
+#[derive(Clone, Copy)]
+struct ActiveRescueAttempt {
+    active: bool,
+    rf_stay_off_home: bool,
+    live_dm_failures: u8,
+    peer_id: [u8; 8],
+    /// Monotonic timestamp (ms) of the first `DM_DATA` send in `ConnectedUnconfirmed` (`0` = none).
+    first_dm_sent_ms: u64,
+    /// Scheduled monotonic timestamp (ms) for the next Msg1 attempt (`0` = waiting for direct RX).
+    next_msg1_ms: u64,
+    /// Monotonic timestamp (ms) of the previous Msg1 attempt (enforces `>= 10 s` min gap).
+    last_msg1_ms: u64,
+    /// Saved home `LoRaConfig` while `rf_stay_off_home == true` (restored on `Left` or `Lost`).
+    saved_home_lora: Option<LoRaConfig>,
+}
+
+impl ActiveRescueAttempt {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            rf_stay_off_home: false,
+            live_dm_failures: 0,
+            peer_id: [0u8; 8],
+            first_dm_sent_ms: 0,
+            next_msg1_ms: 0,
+            last_msg1_ms: 0,
+            saved_home_lora: None,
+        }
+    }
+}
 const SKD_BURST_COALESCE_MS: u64 = 4_000;
 /// Longer coalescing window anchored ONLY to installs triggered by a recovery work item so a
 /// multi-sender recovery round (where replies arrive ~10 s apart) collapses into one flash commit
@@ -2888,6 +2936,13 @@ pub struct BenchApp<
     /// isolated from owner-initiated `pending_hs` so an unanswered DM handshake to an absent
     /// contact can never stall group key recovery.
     pending_recovery_hs: Option<PendingHandshake>,
+    /// Dedicated pending-handshake slot for DE-01 v1.5 §2.4 open-rescue Msg1/Msg2 exchanges,
+    /// strictly isolated from owner `pending_hs` and `pending_recovery_hs` (capacity: one victim
+    /// at a time, TTL = `RESCUER_MSG2_WAIT_MS`).
+    pending_rescue_hs: Option<PendingHandshake>,
+    /// Single active DE-01 rescuer attempt state (90 s first-DM floor timestamp, Msg1 pacing,
+    /// live failure counter, and home-vs-rendezvous RF stay).
+    rescue_attempt: ActiveRescueAttempt,
     tx_queue: [PendingTx; MAX_PENDING_TX],
     cmd_buf: [u8; CMD_BUF_LEN],
     cmd_len: usize,
@@ -3319,6 +3374,8 @@ impl<
             pairing_tentative_since_ms: 0,
             pending_hs: None,
             pending_recovery_hs: None,
+            pending_rescue_hs: None,
+            rescue_attempt: ActiveRescueAttempt::empty(),
             tx_queue: const { [PendingTx::empty(); MAX_PENDING_TX] },
             cmd_buf: const { [0u8; CMD_BUF_LEN] },
             cmd_len: 0,
@@ -7365,15 +7422,19 @@ impl<
             // attempt #3's ACK wait window has expired with no ACK), never on retry emission.
             // Hostile non-ACKing `SenderKeyReq` requesters are downgraded to single-shot replies
             // without triggering responder-side KC-04 DM session teardown.
-            while let Some((peer_id, via_ble, is_reply, is_open_rescue)) =
-                self.node.poll_reliable_dm_exhausted_with_rescue(now)
+            while let Some((peer_id, via_ble, is_reply, session_kind)) =
+                self.node.poll_reliable_dm_exhausted_with_session_kind(now)
             {
                 if is_reply {
                     let now_s = (now / 1_000).min(u64::from(u32::MAX)) as u32;
                     skd_reply_ledger_mark_unacked(&mut self.skd_reply_ledgers, peer_id, now_s);
                     continue;
                 }
-                if is_open_rescue {
+                if session_kind == DmSessionKind::OpenRescueInitiator {
+                    self.on_rescuer_dm_exhausted(peer_id, now);
+                    continue;
+                }
+                if session_kind == DmSessionKind::OpenRescueResponder {
                     // R-01 / A5: Exhausting a rescue DM MUST NEVER tear down a coexisting private
                     // session or trigger a private `node_id` `DM_HANDSHAKE` Msg1 on the home band!
                     let _ = writeln!(
@@ -7477,6 +7538,7 @@ impl<
         if self.fault_mode.is_none() {
             self.poll_ble_link_auth(now);
             self.poll_open_sos(now);
+            self.poll_rescuer_state(now);
         }
 
         // 2b. Per-medium ordinary-traffic flash wear budget (`KC-53`, `KA-10`, `KA-22`, `KC-14`):
@@ -8072,8 +8134,11 @@ impl<
         if !self.ble_only && !self.region_configured && !sos_assumed_rf_ok {
             return;
         }
-        let ready_idx =
-            select_ready_tx_slot(&self.tx_queue, now, self.ble_only || self.region_configured);
+        let ready_idx = select_ready_tx_slot(
+            &self.tx_queue,
+            now,
+            (self.ble_only || self.region_configured) && !self.rescue_attempt.rf_stay_off_home,
+        );
         if let Some(idx) = ready_idx {
             let mut copy = [0u8; LORA_MAX_FRAME_LEN];
             let (
@@ -8325,14 +8390,16 @@ impl<
                     );
                     return;
                 }
-                // A5 (`R-03`): Save home preset before per-slot SOS retune when region is
-                // configured, retune fail-closed, and restore home immediately after TX completes.
+                // A5 (`R-03`) & DE-01 v1.5 §2.3: Save home preset before per-slot SOS retune when
+                // region is configured AND NOT on an active rescuer off-home RF stay (`rf_stay_off_home`),
+                // retune fail-closed, and restore home immediately after TX completes unless staying.
                 let home_restore_cfg = if let Some(preset) = sos_slot_preset {
-                    let saved_home = if self.region_configured {
-                        Some(self.lora_cfg)
-                    } else {
-                        None
-                    };
+                    let saved_home =
+                        if self.region_configured && !self.rescue_attempt.rf_stay_off_home {
+                            Some(self.lora_cfg)
+                        } else {
+                            None
+                        };
                     if !self.ensure_sos_rendezvous_configured(preset) {
                         let _ = self.node.rollback_relay_grant(frame, relay_grant);
                         return;
@@ -11193,18 +11260,34 @@ impl<
                 }
             }
             RxEvent::AckVerified(v_ack) => {
-                // A verified ACK proves the DM session is alive at the peer; clear unanswered
-                // recovery request streak, restore reliable SKD replies for this peer, and pull
-                // a stopped re-arm in at most once per stop period without resetting attempts.
-                let now_s = (now / 1_000).min(u64::from(u32::MAX)) as u32;
-                skd_recovery_on_peer_auth_traffic(&mut self.skd_recovery_states, hdr.src_id, now_s);
-                skd_reply_ledger_on_ack(&mut self.skd_reply_ledgers, hdr.src_id, &v_ack);
-                self.mark_dms_acked(hdr.src_id, &v_ack);
-                self.set_headline(if hops_taken > 0 {
-                    "ACK OK (RELAYED)"
+                // DE-01 v1.5 §2.2 & v1.6 §3 Test 2: An authenticated ACK on an isolated
+                // `OpenRescueInitiator` session commits `ConnectedUnconfirmed -> Live` and resets
+                // the live consecutive-failure streak without touching private SKD ledgers.
+                let is_rescue_init_ack = self.node.has_open_rescue_initiator_session(&hdr.src_id);
+                if is_rescue_init_ack {
+                    if report.ack_cleared_count > 0 {
+                        self.on_rescuer_dm_acked(hdr.src_id, now);
+                    }
                 } else {
-                    "ACK VERIFIED"
-                });
+                    // A verified ACK proves the DM session is alive at the peer; clear unanswered
+                    // recovery request streak, restore reliable SKD replies for this peer, and pull
+                    // a stopped re-arm in at most once per stop period without resetting attempts.
+                    let now_s = (now / 1_000).min(u64::from(u32::MAX)) as u32;
+                    skd_recovery_on_peer_auth_traffic(
+                        &mut self.skd_recovery_states,
+                        hdr.src_id,
+                        now_s,
+                    );
+                    skd_reply_ledger_on_ack(&mut self.skd_reply_ledgers, hdr.src_id, &v_ack);
+                }
+                self.mark_dms_acked(hdr.src_id, &v_ack);
+                if !is_rescue_init_ack {
+                    self.set_headline(if hops_taken > 0 {
+                        "ACK OK (RELAYED)"
+                    } else {
+                        "ACK VERIFIED"
+                    });
+                }
                 #[cfg(feature = "debug-plaintext-cli")]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
@@ -12023,51 +12106,51 @@ impl<
                 );
             }
         } else if stage == HS_STAGE_MSG2 {
-            // Security (KST-08, KA-11): verify Msg2 + immutable header transactionally via
-            // `try_read_msg2_bound` BEFORE consuming the matching pending handshake slot (owner
-            // `pending_hs` or dedicated `pending_recovery_hs`).
+            // Security (KST-08, KA-11, DE-01 §2.4): verify Msg2 + immutable header transactionally
+            // via `try_read_msg2_bound` BEFORE consuming the matching pending handshake slot:
+            // dedicated `pending_rescue_hs`, owner `pending_hs`, or `pending_recovery_hs`.
             let Some(imm_hdr) = frame.get(6..HEADER_LEN) else {
                 return;
             };
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum HsSlotKind {
+                Owner,
+                Recovery,
+                Rescue,
+            }
             let mut pt = [0u8; 64];
             let mut matched_slot: Option<(
-                bool,
+                HsSlotKind,
                 Result<(usize, kestrel_core::noise::DmSession), _>,
             )> = None;
-            if let Some(pending) = self.pending_hs.as_mut() {
-                if pending.peer_id == hdr.src_id {
-                    let r = pending.hs.try_read_msg2_bound(imm_hdr, msg, &mut pt);
-                    let ok = r.is_ok();
-                    matched_slot = Some((false, r));
-                    if ok {
-                        // Verified against owner handshake slot.
-                    } else if let Some(rec) = self.pending_recovery_hs.as_mut() {
-                        if rec.peer_id == hdr.src_id {
-                            let r2 = rec.hs.try_read_msg2_bound(imm_hdr, msg, &mut pt);
-                            if r2.is_ok() {
-                                matched_slot = Some((true, r2));
-                            }
+            for (kind, slot) in [
+                (HsSlotKind::Rescue, &mut self.pending_rescue_hs),
+                (HsSlotKind::Owner, &mut self.pending_hs),
+                (HsSlotKind::Recovery, &mut self.pending_recovery_hs),
+            ] {
+                if let Some(p) = slot.as_mut() {
+                    if p.peer_id == hdr.src_id {
+                        let r = p.hs.try_read_msg2_bound(imm_hdr, msg, &mut pt);
+                        let ok = r.is_ok();
+                        if ok || matched_slot.is_none() {
+                            matched_slot = Some((kind, r));
+                        }
+                        if ok {
+                            break;
                         }
                     }
                 }
             }
-            if matched_slot.is_none() {
-                if let Some(rec) = self.pending_recovery_hs.as_mut() {
-                    if rec.peer_id == hdr.src_id {
-                        matched_slot =
-                            Some((true, rec.hs.try_read_msg2_bound(imm_hdr, msg, &mut pt)));
-                    }
-                }
-            }
-            let Some((is_recovery_hs, res)) = matched_slot else {
+            let Some((slot_kind, res)) = matched_slot else {
                 return;
             };
+            let is_recovery_hs = slot_kind == HsSlotKind::Recovery;
             match res {
                 Ok((_, session)) => {
-                    if is_recovery_hs {
-                        self.pending_recovery_hs = None;
-                    } else {
-                        self.pending_hs = None;
+                    match slot_kind {
+                        HsSlotKind::Rescue => self.pending_rescue_hs = None,
+                        HsSlotKind::Recovery => self.pending_recovery_hs = None,
+                        HsSlotKind::Owner => self.pending_hs = None,
                     }
                     let sas = session.sas_code();
                     let is_open_rescue_hs = !is_recovery_hs && session.is_open_rescue_handshake();
@@ -12087,6 +12170,21 @@ impl<
                     };
                     if install_res.is_err() {
                         if is_open_rescue_hs {
+                            if let Some(ent) =
+                                self.open_inbox.find_distress_by_src_id_mut(&hdr.src_id)
+                            {
+                                if ent.rescue_state == RescueState::Pending
+                                    || ent.rescue_state == RescueState::Armed
+                                {
+                                    ent.rescue_state = RescueState::Offerable;
+                                }
+                            }
+                            if self.rescue_attempt.active
+                                && self.rescue_attempt.peer_id == hdr.src_id
+                            {
+                                self.release_rescue_rf_stay(now);
+                                self.rescue_attempt = ActiveRescueAttempt::empty();
+                            }
                             self.set_headline("RESCUE TABLE FULL");
                             let _ = writeln!(
                                 ConsoleWriter(&mut self.console),
@@ -12111,6 +12209,32 @@ impl<
                             .set_open_rescue_initiator_hs_epoch(&hdr.src_id, hdr.epoch);
                         self.node
                             .set_open_rescue_initiator_rx_hops(&hdr.src_id, hops_taken);
+                        self.last_sas = Some(sas);
+                        // DE-01 v1.5 §2.2: Pending -> ConnectedUnconfirmed (NEVER Live at Msg2!).
+                        // Send the first reliable DM_DATA immediately on the incident's rendezvous
+                        // preset and anchor the DE-01 v1.6 90 s floor timestamp on `rescue_attempt`.
+                        let mut moved_to_unconfirmed = false;
+                        if let Some(ent) = self.open_inbox.find_distress_by_src_id_mut(&hdr.src_id)
+                        {
+                            if matches!(ent.rescue_state, RescueState::Pending | RescueState::Armed)
+                            {
+                                ent.rescue_state = RescueState::ConnectedUnconfirmed;
+                                moved_to_unconfirmed = true;
+                            }
+                        }
+                        if moved_to_unconfirmed {
+                            self.set_headline("CONNECTED: WAITING");
+                            self.sync_sos_protected_peers(now);
+                            if self.rescue_attempt.active
+                                && self.rescue_attempt.peer_id == hdr.src_id
+                                && self.rescue_attempt.first_dm_sent_ms == 0
+                            {
+                                self.rescue_attempt.first_dm_sent_ms = now;
+                            }
+                            let _ = self.send_rescuer_first_dm(hdr.src_id, now);
+                        } else {
+                            self.set_headline("NOISE_IK LINK UP");
+                        }
                     } else {
                         self.node.set_peer_hs_epoch(&hdr.src_id, hdr.epoch);
                         self.node.set_peer_rx_hops(&hdr.src_id, hops_taken);
@@ -12125,9 +12249,9 @@ impl<
                                 item.hs_established = true;
                             }
                         }
+                        self.last_sas = Some(sas);
+                        self.set_headline("NOISE_IK LINK UP");
                     }
-                    self.last_sas = Some(sas);
-                    self.set_headline("NOISE_IK LINK UP");
                     #[cfg(feature = "debug-plaintext-cli")]
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
@@ -13283,6 +13407,9 @@ impl<
                             } else {
                                 let _ = write!(reply_buf, "err no_active_sos");
                             }
+                        }
+                        "rescue_status" | "rescue_confirm" | "rescue_leave" => {
+                            self.handle_companion_rescue_cmd(cmd, arg, now, &mut reply_buf);
                         }
                         "group_create" => {
                             // KA-02 & KA-33: Create a fresh CSPRNG Mode A group with explicit allowlist.
@@ -16455,9 +16582,13 @@ impl<
         let use_rescue_session = self.node.has_open_rescue_dm_session(&peer_id)
             && self.open_sos.is_distress_active()
             && self.open_sos.dm_window().established_responder() == Some(peer_id);
+        let use_rescue_initiator = !use_rescue_session
+            && self.node.has_open_rescue_initiator_session(&peer_id)
+            && self.open_inbox.has_active_rescue_rf_for_peer(&peer_id);
+        let use_any_rescue = use_rescue_session || use_rescue_initiator;
         if self.fault_mode.is_some()
             || (!via_ble && self.is_tx_blocked_region_unset() && rescue_rf.is_none())
-            || (use_rescue_session && !via_ble && rescue_rf.is_none())
+            || (use_any_rescue && !via_ble && rescue_rf.is_none())
             || (via_ble && self.piconet.verified_count() == 0)
         {
             return false;
@@ -16471,6 +16602,9 @@ impl<
         let mut dh_buf = [0u8; 32];
         let needs_dh = if use_rescue_session && !via_ble {
             self.node.open_rescue_dm_needs_dh_ratchet(&peer_id, now)
+        } else if use_rescue_initiator && !via_ble {
+            self.node
+                .open_rescue_initiator_dm_needs_dh_ratchet(&peer_id, now)
         } else {
             self.node.dm_needs_dh_ratchet(&peer_id, now)
         };
@@ -16482,7 +16616,7 @@ impl<
                 None
             };
         let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-        let nh_before = if via_ble || use_rescue_session {
+        let nh_before = if via_ble || use_any_rescue {
             0
         } else {
             self.node.next_hop_for(peer_id, now).unwrap_or(0)
@@ -16490,10 +16624,16 @@ impl<
         let payload = cbor.get(..cbor_len).unwrap_or(&[]);
         let send_res = if use_rescue_session && !via_ble {
             // RFC-0004 §4.0a / RFC-0003 §6.4: Encrypt strictly on the isolated `open_x25519`
-            // rescue session (`is_open_rescue == true`, `ok_to_bridge = false`, node-layer
+            // rescue session (`OpenRescueResponder`, `ok_to_bridge = false`, node-layer
             // `sos_protected_peers` backstop) and route on the resolved rendezvous preset!
             self.node
                 .send_sos_rescue_dm(peer_id, payload, 3, true, new_dh, now, &mut frame)
+                .map(|n| (n, true))
+        } else if use_rescue_initiator && !via_ble {
+            // DE-01 v1.5 §2.3 & §2.5: Encrypt strictly on the isolated `OpenRescueInitiator`
+            // session (`ok_to_bridge = false`) and route on the incident's rendezvous preset!
+            self.node
+                .send_open_rescue_initiator_dm(peer_id, payload, 3, true, new_dh, now, &mut frame)
                 .map(|n| (n, true))
         } else if ble_target_slot.is_some() {
             let hops = if direct_ble_slot.is_some() { 1 } else { 2 };
@@ -16563,7 +16703,7 @@ impl<
                 TxClass::SosRescueDm,
                 peer_id,
             )
-        } else if use_rescue_session {
+        } else if use_any_rescue {
             return false;
         } else {
             self.enqueue_tx(f, now, "DM_DATA")
@@ -18374,6 +18514,8 @@ impl<
         self.sos_activated_ms = 0;
         self.open_compose.reset();
         self.open_inbox.clear();
+        self.pending_rescue_hs = None;
+        self.rescue_attempt = ActiveRescueAttempt::empty();
         self.open_rec_state = 0;
         self.cancel_rf_target = None;
         self.pre_sos_lora_restore = None;
@@ -18388,7 +18530,30 @@ impl<
     }
 
     fn sync_sos_protected_peers(&mut self, now: u64) {
-        let protected = self.open_sos.dm_window().protected_responder_ids(now);
+        let mut protected = self.open_sos.dm_window().protected_responder_ids(now);
+        // DE-01 PR B: Protect a live rescuer-side session (`ConnectedUnconfirmed` or `Live`)
+        // from idle reaping and ordinary-chat eviction after 10 quiet minutes. Cleared on
+        // `Left`/`Lost`/cancel/stand-down via `finish_rescuer_teardown`.
+        if self.rescue_attempt.active {
+            let v_id = self.rescue_attempt.peer_id;
+            if self
+                .open_inbox
+                .find_distress_by_src_id(&v_id)
+                .is_some_and(|e| {
+                    matches!(
+                        e.rescue_state,
+                        RescueState::ConnectedUnconfirmed | RescueState::Live
+                    )
+                })
+                && !protected.contains(&Some(v_id))
+            {
+                if protected[0].is_none() {
+                    protected[0] = Some(v_id);
+                } else if protected[1].is_none() {
+                    protected[1] = Some(v_id);
+                }
+            }
+        }
         self.node.set_sos_protected_peers(protected);
     }
 
@@ -18437,20 +18602,27 @@ impl<
         }
     }
 
-    /// Returns the rendezvous `DistressRfResolution` for an active rescue DM with `peer_id`
-    /// (works both pre-region via §4.0a and post-region on the region's rendezvous preset).
+    /// Returns the rendezvous `DistressRfResolution` for an active rescue DM with `peer_id`:
+    /// - Victim arm (existing): while local SOS is active and `peer_id` is the established
+    ///   responder with an installed `OpenRescueResponder` session.
+    /// - Rescuer arm (`DE-01 v1.5 §2.3 & §6 #3`): while `region_configured` and `peer_id` has an
+    ///   active rescuer inbox entry (`Armed`, `Pending`, `ConnectedUnconfirmed`, or `Live`) so
+    ///   Msg1, the first `DM_DATA` in `ConnectedUnconfirmed`, later DMs, and ACKs ALL go out on
+    ///   the incident's rendezvous preset.
     fn active_sos_rescue_rf_for_peer(
         &self,
         peer_id: &[u8; 8],
         now: u64,
     ) -> Option<DistressRfResolution> {
-        if !self.open_sos.is_distress_active()
-            || self.open_sos.dm_window().established_responder() != Some(*peer_id)
-            || !self.node.has_open_rescue_dm_session(peer_id)
-        {
+        let is_victim_arm = self.open_sos.is_distress_active()
+            && self.open_sos.dm_window().established_responder() == Some(*peer_id)
+            && self.node.has_open_rescue_dm_session(peer_id);
+        let is_rescuer_arm =
+            self.region_configured && self.open_inbox.has_active_rescue_rf_for_peer(peer_id);
+        if !is_victim_arm && !is_rescuer_arm {
             return None;
         }
-        if !self.region_configured {
+        if is_victim_arm && !self.region_configured {
             return self.active_unset_sos_rf_resolution(now);
         }
         let res = self.current_distress_rf_resolution_readonly(now);
@@ -18458,6 +18630,632 @@ impl<
             None
         } else {
             Some(res)
+        }
+    }
+
+    /// Returns `true` iff this rescuer is currently parked off-home on the SOS rendezvous preset
+    /// (`DE-01 v1.5 §2.3` Choice 2 stay).
+    #[must_use]
+    pub const fn is_rescue_rf_stay_active(&self) -> bool {
+        self.rescue_attempt.rf_stay_off_home
+    }
+
+    /// Returns `true` when the radio is currently tuned to the incident's SOS rendezvous preset
+    /// (always `true` when configured home == rendezvous, or while parked on rendezvous).
+    fn is_radio_on_sos_rendezvous(&self, now: u64) -> bool {
+        if self.ble_only {
+            return false;
+        }
+        let preset_opt = match self.current_distress_rf_resolution_readonly(now) {
+            DistressRfResolution::RegionRendezvous { preset, .. }
+            | DistressRfResolution::CrossBandNativeFallback { preset, .. } => Some(preset),
+            DistressRfResolution::BleOnly => None,
+        };
+        let Some(preset) = preset_opt else {
+            return false;
+        };
+        self.lora_cfg.frequency_hz == preset.frequency_hz
+            && self.lora_cfg.spreading_factor == preset.spreading_factor
+            && (self.lora_cfg.bandwidth_khz - preset.bandwidth_khz).abs() <= 0.1
+    }
+
+    fn random_rescuer_msg1_jitter_ms(&mut self) -> u64 {
+        let span = RESCUER_MSG1_JITTER_MAX_MS.saturating_sub(RESCUER_MSG1_JITTER_MIN_MS) + 1;
+        let mut rb = [0u8; 2];
+        let off = if self.rng.fill_bytes(&mut rb).is_ok() {
+            u64::from(u16::from_le_bytes(rb)) % span
+        } else {
+            1_000 % span
+        };
+        RESCUER_MSG1_JITTER_MIN_MS.saturating_add(off)
+    }
+
+    /// Operator explicit confirmation to contact a cached victim (`Offerable -> Armed`, or
+    /// re-arm from `Lost` after the `300 s` cooldown expires, `DE-01 v1.5 §2.2 & §2.3`).
+    ///
+    /// Never sends Msg1 synchronously on `Armed`; schedules Msg1 after a jittered `[0.5 s, 5 s]`
+    /// delay anchored to the verified direct reception (`last_direct_rx_ms`), and retunes once to
+    /// the incident's rendezvous preset (staying until `Left` or `Lost`) when home != rendezvous.
+    #[inline(never)]
+    fn handle_companion_rescue_cmd(
+        &mut self,
+        cmd: &str,
+        arg: &str,
+        now: u64,
+        reply_buf: &mut FixedStr<COMPANION_REPLY_BUF_LEN>,
+    ) {
+        let trimmed = arg.trim();
+        let parse_peer = || {
+            let mut pid = [0u8; 8];
+            (decode_hex(trimmed, &mut pid) == Some(8)).then_some(pid)
+        };
+        let msg = match cmd {
+            "rescue_status" => {
+                if self.rescue_attempt.active {
+                    let mut ph = [0u8; 16];
+                    encode_hex_8(&self.rescue_attempt.peer_id, &mut ph);
+                    let ps = core::str::from_utf8(&ph).unwrap_or("?");
+                    let (st, att) = self
+                        .open_inbox
+                        .find_distress_by_src_id(&self.rescue_attempt.peer_id)
+                        .map_or(("none", 0), |e| {
+                            (e.rescue_state.as_str(), e.rescue_attempts)
+                        });
+                    let _ = write!(
+                        reply_buf,
+                        "ok rescue active=1 peer={} state={} attempts={} stay={}",
+                        ps,
+                        st,
+                        att,
+                        u8::from(self.rescue_attempt.rf_stay_off_home)
+                    );
+                    return;
+                } else if let Some(off) = self.open_inbox.latest_offerable() {
+                    let mut ph = [0u8; 16];
+                    encode_hex_8(&off.src_id, &mut ph);
+                    let ps = core::str::from_utf8(&ph).unwrap_or("?");
+                    let _ = write!(reply_buf, "ok rescue active=0 offerable={} stay=0", ps);
+                    return;
+                } else {
+                    "ok rescue active=0 offerable=none stay=0"
+                }
+            }
+            "rescue_confirm" => {
+                let target = if trimmed.is_empty() {
+                    self.open_inbox.latest_offerable().map(|e| e.src_id)
+                } else {
+                    parse_peer()
+                };
+                match target {
+                    Some(pid) if self.confirm_rescue_contact(pid, now) => "ok rescue_armed",
+                    Some(_) => "err rescue_confirm_rejected",
+                    None => "err rescue_not_found",
+                }
+            }
+            _ => {
+                let target = if trimmed.is_empty() {
+                    self.rescue_attempt
+                        .active
+                        .then_some(self.rescue_attempt.peer_id)
+                } else {
+                    parse_peer()
+                };
+                if target.is_some_and(|pid| self.leave_rescue(pid, now)) {
+                    "ok rescue_left"
+                } else {
+                    "err no_active_rescue"
+                }
+            }
+        };
+        let _ = reply_buf.write_str(msg);
+    }
+
+    #[inline(never)]
+    pub fn confirm_rescue_contact(&mut self, victim_open_src_id: [u8; 8], now: u64) -> bool {
+        if self.fault_mode.is_some() || !self.region_configured {
+            return false;
+        }
+        let res = self.current_distress_rf_resolution_readonly(now);
+        let preset_opt = match res {
+            DistressRfResolution::RegionRendezvous { preset, .. }
+            | DistressRfResolution::CrossBandNativeFallback { preset, .. } => Some(preset),
+            DistressRfResolution::BleOnly => None,
+        };
+        if !self.ble_only && preset_opt.is_none() {
+            return false;
+        }
+        let Some(last_direct_ms) = self
+            .open_inbox
+            .find_distress_by_src_id(&victim_open_src_id)
+            .and_then(|e| {
+                (!e.cancelled
+                    && !e.is_expired(now)
+                    && e.has_pub_key
+                    && e.has_x25519
+                    && e.direct_rx_count > 0
+                    && e.last_direct_rx_ms > 0
+                    && (e.rescue_state == RescueState::Offerable
+                        || (e.rescue_state == RescueState::Lost && !e.is_on_cooldown(now))))
+                .then_some(e.last_direct_rx_ms)
+            })
+        else {
+            return false;
+        };
+        // DE-01 v1.5 §2.5: Pre-flight session-table check before arming / airing Msg1 so a full
+        // table never silently evicts an owner chat or wastes a victim pending slot.
+        if !self
+            .node
+            .can_install_open_rescue_initiator_session(&victim_open_src_id, now)
+        {
+            self.set_headline("RESCUE TABLE FULL");
+            let _ =
+                ConsoleWriter(&mut self.console).write_str("[KESTREL OPEN_RESCUE] table_full\n");
+            return false;
+        }
+        if self.rescue_attempt.active && self.rescue_attempt.peer_id != victim_open_src_id {
+            // DE-01 v1.5 §2.4: Capacity one active rescue at a time; mark Armed waiting for slot.
+            if let Some(ent) = self
+                .open_inbox
+                .find_distress_by_src_id_mut(&victim_open_src_id)
+            {
+                ent.rescue_state = RescueState::Armed;
+                ent.rescue_attempts = 0;
+            }
+            return true;
+        }
+        // DE-01 v1.5 §2.3 Choice 2: If home != rendezvous, retune ONCE on entering Armed and
+        // stay on rendezvous until Left or Lost; if home == rendezvous, never retune.
+        let mut saved_home: Option<LoRaConfig> = None;
+        let mut stay_off_home = false;
+        if let Some(preset) = preset_opt {
+            if !self.ble_only && !self.is_radio_on_sos_rendezvous(now) {
+                let prev_cfg = self.lora_cfg;
+                if !self.ensure_sos_rendezvous_configured(preset) {
+                    return false;
+                }
+                saved_home = Some(prev_cfg);
+                stay_off_home = true;
+            }
+        }
+        let jitter = self.random_rescuer_msg1_jitter_ms();
+        if let Some(ent) = self
+            .open_inbox
+            .find_distress_by_src_id_mut(&victim_open_src_id)
+        {
+            ent.rescue_state = RescueState::Armed;
+            ent.rescue_attempts = 0;
+            ent.cooldown_until_s = 0;
+        }
+        self.rescue_attempt = ActiveRescueAttempt {
+            active: true,
+            rf_stay_off_home: stay_off_home,
+            live_dm_failures: 0,
+            peer_id: victim_open_src_id,
+            first_dm_sent_ms: 0,
+            next_msg1_ms: last_direct_ms.max(now).saturating_add(jitter),
+            last_msg1_ms: 0,
+            saved_home_lora: saved_home,
+        };
+        self.set_headline("RESCUE ARMED");
+        self.display_dirty = true;
+        let _ = ConsoleWriter(&mut self.console).write_str("[KESTREL OPEN_RESCUE] armed\n");
+        true
+    }
+
+    #[inline(never)]
+    fn mark_rescuer_lost(&mut self, peer_id: [u8; 8], now: u64, headline: &str) {
+        if let Some(ent) = self.open_inbox.find_distress_by_src_id_mut(&peer_id) {
+            ent.rescue_state = RescueState::Lost;
+            ent.cooldown_until_s =
+                (now.saturating_add(RESCUER_COOLDOWN_MS) / 1_000).min(u64::from(u32::MAX)) as u32;
+        }
+        self.finish_rescuer_teardown(peer_id, now);
+        self.set_headline(headline);
+        self.display_dirty = true;
+        let _ = ConsoleWriter(&mut self.console).write_str("[KESTREL OPEN_RESCUE] lost\n");
+    }
+
+    /// Operator explicit "leave rescue" (`DE-01 v1.5 §2.2`): transitions the entry to `Left`,
+    /// tears down the isolated `OpenRescueInitiator` session / `pending_rescue_hs` / `tx_queue`
+    /// slots for `victim_open_src_id`, and returns the radio to home if it was parked off-home.
+    #[inline(never)]
+    pub fn leave_rescue(&mut self, victim_open_src_id: [u8; 8], now: u64) -> bool {
+        let matched = if let Some(ent) = self
+            .open_inbox
+            .find_distress_by_src_id_mut(&victim_open_src_id)
+        {
+            if ent.rescue_state != RescueState::Idle && ent.rescue_state != RescueState::Left {
+                ent.rescue_state = RescueState::Left;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let was_active =
+            self.rescue_attempt.active && self.rescue_attempt.peer_id == victim_open_src_id;
+        if matched || was_active {
+            self.finish_rescuer_teardown(victim_open_src_id, now);
+            self.set_headline("RESCUE LEFT");
+            self.display_dirty = true;
+            let _ = ConsoleWriter(&mut self.console).write_str("[KESTREL OPEN_RESCUE] left\n");
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Apply a verified group-scoped stand-down (`DE-01 v1.6 §2 #2`), moving any matching rescue
+    /// entry to `Left` without cooldown and tearing down the rescue session & RF stay.
+    #[inline(never)]
+    pub fn apply_group_rescue_standdown(
+        &mut self,
+        victim_open_src_id: [u8; 8],
+        open_ed_pub: &[u8; 32],
+        incident_id: &[u8; 8],
+        now: u64,
+    ) -> bool {
+        if self
+            .open_inbox
+            .apply_group_standdown(&victim_open_src_id, open_ed_pub, incident_id)
+        {
+            self.finish_rescuer_teardown(victim_open_src_id, now);
+            self.set_headline("RESCUE STAND-DOWN");
+            self.display_dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline(never)]
+    fn release_rescue_rf_stay(&mut self, now: u64) {
+        self.rescue_attempt.rf_stay_off_home = false;
+        if let Some(home_cfg) = self.rescue_attempt.saved_home_lora.take() {
+            if !self.ble_only {
+                let need_restore = self.lora_cfg.frequency_hz != home_cfg.frequency_hz
+                    || self.lora_cfg.spreading_factor != home_cfg.spreading_factor
+                    || (self.lora_cfg.bandwidth_khz - home_cfg.bandwidth_khz).abs() > 0.1
+                    || self.lora_cfg.coding_rate_denom != home_cfg.coding_rate_denom
+                    || self.lora_cfg.preamble_syms != home_cfg.preamble_syms
+                    || self.lora_cfg.tx_power_dbm != home_cfg.tx_power_dbm;
+                if need_restore {
+                    if self.radio.configure(&home_cfg).is_ok() {
+                        self.lora_cfg = home_cfg;
+                        self.radio_ready = true;
+                        self.pre_sos_lora_restore = None;
+                        self.node.set_lora_airtime_params(LoRaAirtimeParams {
+                            sf: home_cfg.spreading_factor,
+                            bw_khz: home_cfg.bandwidth_khz,
+                            cr_denom: home_cfg.coding_rate_denom,
+                            preamble_syms: home_cfg.preamble_syms,
+                        });
+                    } else {
+                        self.radio_ready = false;
+                        let now_s = (now / 1_000).min(u64::from(u32::MAX)) as u32;
+                        self.sos_radio_recovery_next_s = now_s.saturating_add(5);
+                        self.set_headline("RADIO FAULT");
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn finish_rescuer_teardown(&mut self, peer_id: [u8; 8], now: u64) {
+        let _ = self.teardown_open_rescue_initiator_session(&peer_id);
+        if self.rescue_attempt.active && self.rescue_attempt.peer_id == peer_id {
+            self.release_rescue_rf_stay(now);
+            self.rescue_attempt = ActiveRescueAttempt::empty();
+        }
+        self.sync_sos_protected_peers(now);
+    }
+
+    #[inline(never)]
+    fn send_rescuer_msg1(&mut self, victim_open_src_id: [u8; 8], now: u64) -> bool {
+        let Some((inc_id, ed_pub, x_pub)) = self
+            .open_inbox
+            .find_distress_by_src_id(&victim_open_src_id)
+            .and_then(|e| {
+                if e.has_pub_key && !e.cancelled && e.last_direct_rx_ms > 0 {
+                    e.open_x25519().map(|x| (e.incident_id, e.open_ed_pub, x))
+                } else {
+                    None
+                }
+            })
+        else {
+            return false;
+        };
+        let Some(sos_res) = self.active_sos_rescue_rf_for_peer(&victim_open_src_id, now) else {
+            return false;
+        };
+        let mut eph = [0u8; 32];
+        if self.rng.fill_bytes(&mut eph).is_err() || is_degenerate_seed(&eph) {
+            return false;
+        }
+        let Ok(mut hs) = kestrel_core::noise::NoiseHandshake::new_open_rescue_initiator(
+            self.node.identity(),
+            victim_open_src_id,
+            inc_id,
+            ed_pub,
+            x_pub,
+            eph,
+        ) else {
+            eph.zeroize();
+            return false;
+        };
+        eph.zeroize();
+        let Ok(seq) = self.node.alloc_wire_seq() else {
+            return false;
+        };
+        let own_id = *self.node.identity().node_id();
+        let hdr = FrameHeader {
+            hop_limit: 3,
+            transit_flags: 0,
+            next_hop: 0,
+            relay_id: 0,
+            frame_type: FrameType::DmHandshake,
+            hop_start: 3,
+            want_ack: false,
+            ok_to_bridge: false,
+            is_broadcast: false,
+            qos_class: 0,
+            src_id: own_id,
+            dst_tag: [
+                victim_open_src_id[0],
+                victim_open_src_id[1],
+                victim_open_src_id[2],
+                victim_open_src_id[3],
+            ],
+            epoch: self.node.epoch(),
+            seq,
+        };
+        let mut out = [0u8; LORA_MAX_FRAME_LEN];
+        if hdr.encode(&mut out).is_err() {
+            return false;
+        }
+        let mut imm_hdr = [0u8; HEADER_LEN - 6];
+        if let Some(src) = out.get(6..HEADER_LEN) {
+            imm_hdr.copy_from_slice(src);
+        }
+        if let Some(s) = out.get_mut(HEADER_LEN) {
+            *s = HS_STAGE_MSG1;
+        }
+        let Some(body_dst) = out.get_mut(HEADER_LEN + 1..) else {
+            return false;
+        };
+        let Ok(m1_len) = hs.write_open_rescue_msg1_bound(self.node.identity(), &imm_hdr, body_dst)
+        else {
+            return false;
+        };
+        let total = HEADER_LEN + 1 + m1_len;
+        let Some(frame) = out.get(..total) else {
+            return false;
+        };
+        if !self.enqueue_open_sos_frame(
+            frame,
+            sos_res,
+            now,
+            "SOS_DM_MSG1",
+            TxClass::SosRescueDm,
+            victim_open_src_id,
+        ) {
+            return false;
+        }
+        self.node
+            .record_outbound_frame(self.node.epoch(), seq, frame);
+        self.pending_rescue_hs = Some(PendingHandshake {
+            peer_id: victim_open_src_id,
+            hs,
+            initiated_ms: now,
+        });
+        if let Some(ent) = self
+            .open_inbox
+            .find_distress_by_src_id_mut(&victim_open_src_id)
+        {
+            ent.rescue_attempts = ent.rescue_attempts.saturating_add(1);
+            ent.rescue_state = RescueState::Pending;
+        }
+        self.rescue_attempt.last_msg1_ms = now;
+        self.set_headline("CONTACTING VICTIM");
+        self.display_dirty = true;
+        let _ = ConsoleWriter(&mut self.console).write_str("[KESTREL OPEN_RESCUE] pending\n");
+        true
+    }
+
+    #[inline(never)]
+    fn send_rescuer_first_dm(&mut self, victim_open_src_id: [u8; 8], now: u64) -> bool {
+        let Some(sos_res) = self.active_sos_rescue_rf_for_peer(&victim_open_src_id, now) else {
+            return false;
+        };
+        let mut cbor = [0u8; 64];
+        let Ok(cbor_len) = encode_text_cbor(1, RESCUER_FIRST_DM_TEXT, &mut cbor) else {
+            return false;
+        };
+        let payload = cbor.get(..cbor_len).unwrap_or(&[]);
+        let mut frame = [0u8; LORA_MAX_FRAME_LEN];
+        let Ok(n) = self.node.send_open_rescue_initiator_dm(
+            victim_open_src_id,
+            payload,
+            3,
+            true,
+            None,
+            now,
+            &mut frame,
+        ) else {
+            return false;
+        };
+        let Some(f) = frame.get(..n) else {
+            return false;
+        };
+        self.enqueue_open_sos_frame(
+            f,
+            sos_res,
+            now,
+            "SOS_DM_DATA",
+            TxClass::SosRescueDm,
+            victim_open_src_id,
+        )
+    }
+
+    #[inline(never)]
+    fn on_rescuer_dm_acked(&mut self, peer_id: [u8; 8], _now: u64) {
+        if self.rescue_attempt.active && self.rescue_attempt.peer_id == peer_id {
+            self.rescue_attempt.live_dm_failures = 0;
+        }
+        let promoted = if let Some(ent) = self.open_inbox.find_distress_by_src_id_mut(&peer_id) {
+            if ent.rescue_state == RescueState::ConnectedUnconfirmed {
+                ent.rescue_state = RescueState::Live;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if promoted {
+            if self.rescue_attempt.active && self.rescue_attempt.peer_id == peer_id {
+                self.rescue_attempt.first_dm_sent_ms = 0;
+            }
+            self.set_headline("CONNECTED: CHECK SAS");
+            self.display_dirty = true;
+            let _ = ConsoleWriter(&mut self.console).write_str("[KESTREL OPEN_RESCUE] live\n");
+        }
+    }
+
+    #[inline(never)]
+    fn on_rescuer_dm_exhausted(&mut self, peer_id: [u8; 8], now: u64) {
+        let state = self
+            .open_inbox
+            .find_distress_by_src_id(&peer_id)
+            .map(|e| e.rescue_state);
+        match state {
+            Some(RescueState::ConnectedUnconfirmed) => {
+                // DE-01 v1.6 §1 (approved 90 s floor alone, no cap): keep starting new reliable
+                // DMs for the first DM_DATA until `90 s` after that DM's first send. A reliable DM
+                // that ends unACKed at or after `90 s` ends the attempt (`Lost`), tears down
+                // session + TX queue (§2.5), and applies the 300 s cooldown.
+                let first_sent = if self.rescue_attempt.active
+                    && self.rescue_attempt.peer_id == peer_id
+                    && self.rescue_attempt.first_dm_sent_ms > 0
+                {
+                    self.rescue_attempt.first_dm_sent_ms
+                } else {
+                    now
+                };
+                if now.saturating_sub(first_sent) < RESCUER_FIRST_DM_FLOOR_MS {
+                    let _ = self.send_rescuer_first_dm(peer_id, now);
+                } else {
+                    self.mark_rescuer_lost(peer_id, now, "NO ANSWER / OTHER SAR");
+                }
+            }
+            Some(RescueState::Live) => {
+                // DE-01 v1.5 §2.2 / v1.6 §1 & §3 Test 5: Live -> Left stays at 2 failed reliable DMs (G09).
+                let fails = if self.rescue_attempt.active && self.rescue_attempt.peer_id == peer_id
+                {
+                    self.rescue_attempt.live_dm_failures =
+                        self.rescue_attempt.live_dm_failures.saturating_add(1);
+                    self.rescue_attempt.live_dm_failures
+                } else {
+                    RESCUER_LIVE_MAX_FAILED_DMS
+                };
+                if fails >= RESCUER_LIVE_MAX_FAILED_DMS {
+                    if let Some(ent) = self.open_inbox.find_distress_by_src_id_mut(&peer_id) {
+                        ent.rescue_state = RescueState::Left;
+                    }
+                    self.finish_rescuer_teardown(peer_id, now);
+                    self.set_headline("RESCUE ENDED");
+                    self.display_dirty = true;
+                    let _ =
+                        ConsoleWriter(&mut self.console).write_str("[KESTREL OPEN_RESCUE] left\n");
+                }
+            }
+            _ => {
+                let _ = ConsoleWriter(&mut self.console)
+                    .write_str("[KESTREL WARN] sos_rescue_dm_exhausted\n");
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn poll_rescuer_state(&mut self, now: u64) {
+        let region_allows_tx = self.region_configured
+            && !matches!(
+                self.current_distress_rf_resolution_readonly(now),
+                DistressRfResolution::BleOnly
+            );
+        self.open_inbox.recheck_offerable(region_allows_tx);
+
+        // 1. Expire active rescue entries whose victim window closed (`30 min` since last DISTRESS).
+        let mut expired_peer: Option<[u8; 8]> = None;
+        for slot in self.open_inbox.slots_mut() {
+            if slot.used && slot.is_expired(now) && slot.rescue_state.is_active_rf() {
+                slot.rescue_state = RescueState::Left;
+                expired_peer = Some(slot.src_id);
+            }
+        }
+        if let Some(pid) = expired_peer {
+            self.finish_rescuer_teardown(pid, now);
+            self.set_headline("RESCUE WINDOW CLOSED");
+            self.display_dirty = true;
+        }
+
+        // 2. Enforce `RESCUER_MSG2_WAIT_MS` TTL on `pending_rescue_hs` (`DE-01 v1.5 §2.2 & §2.4`).
+        let timed_out_peer = self.pending_rescue_hs.as_ref().and_then(|p| {
+            if now.saturating_sub(p.initiated_ms) >= RESCUER_MSG2_WAIT_MS {
+                Some(p.peer_id)
+            } else {
+                None
+            }
+        });
+        if let Some(pid) = timed_out_peer {
+            self.pending_rescue_hs = None;
+            let reached_max = self
+                .open_inbox
+                .find_distress_by_src_id(&pid)
+                .is_some_and(|e| e.rescue_attempts >= RESCUER_MAX_MSG1_ATTEMPTS);
+            if reached_max {
+                self.mark_rescuer_lost(pid, now, "NO ANSWER");
+            } else {
+                let jitter = self.random_rescuer_msg1_jitter_ms();
+                if let Some(ent) = self.open_inbox.find_distress_by_src_id_mut(&pid) {
+                    if ent.rescue_state == RescueState::Pending {
+                        ent.rescue_state = RescueState::Armed;
+                    }
+                }
+                if self.rescue_attempt.active && self.rescue_attempt.peer_id == pid {
+                    let min_after_last = self
+                        .rescue_attempt
+                        .last_msg1_ms
+                        .saturating_add(RESCUER_MSG1_MIN_GAP_MS);
+                    self.rescue_attempt.next_msg1_ms =
+                        now.saturating_add(jitter).max(min_after_last);
+                }
+            }
+        }
+
+        // 3. `Armed -> Pending`: emit scheduled Msg1 once jitter & 10 s minimum gap have elapsed.
+        if self.rescue_attempt.active && self.pending_rescue_hs.is_none() {
+            let pid = self.rescue_attempt.peer_id;
+            let ready = self
+                .open_inbox
+                .find_distress_by_src_id(&pid)
+                .is_some_and(|e| {
+                    e.rescue_state == RescueState::Armed
+                        && e.rescue_attempts < RESCUER_MAX_MSG1_ATTEMPTS
+                        && e.last_direct_rx_ms > 0
+                        && !e.cancelled
+                });
+            let min_gap_ok = self.rescue_attempt.last_msg1_ms == 0
+                || now.saturating_sub(self.rescue_attempt.last_msg1_ms) >= RESCUER_MSG1_MIN_GAP_MS;
+            if ready
+                && self.rescue_attempt.next_msg1_ms > 0
+                && now >= self.rescue_attempt.next_msg1_ms
+                && min_gap_ok
+            {
+                let _ = self.send_rescuer_msg1(pid, now);
+            }
         }
     }
 
@@ -19027,6 +19825,13 @@ impl<
     /// `SosEmergency` frames, and other peers intact.
     pub fn teardown_open_rescue_initiator_session(&mut self, peer_id: &[u8; 8]) -> bool {
         let removed = self.node.remove_open_rescue_initiator_session(peer_id);
+        if self
+            .pending_rescue_hs
+            .as_ref()
+            .is_some_and(|p| p.peer_id == *peer_id)
+        {
+            self.pending_rescue_hs = None;
+        }
         if self
             .pending_hs
             .as_ref()
@@ -19741,14 +20546,34 @@ impl<
                 ..
             } => {
                 let parsed_opt = parse_open_pre_verify(frame, max_mtu).ok();
-                let (secs, batt_pct, pos, raw_text) = match parsed_opt {
-                    Some(ref p) => (p.secs_since_activation, p.batt_pct, p.position, p.text),
-                    None => (0, 0xFF, None, ""),
+                let (secs, batt_pct, pos, raw_text, open_x25519, hops_taken) = match parsed_opt {
+                    Some(ref p) => (
+                        p.secs_since_activation,
+                        p.batt_pct,
+                        p.position,
+                        p.text,
+                        p.open_x25519,
+                        p.header.hop_start.saturating_sub(p.header.hop_limit),
+                    ),
+                    None => (0, 0xFF, None, "", None, 1),
                 };
-                let alarm = self.open_inbox.push_verified(
+                // DE-01 v1.5 §2.2 ("Heard directly"): only an unrelayed (`hop_limit == hop_start`)
+                // `DISTRESS` received directly on the rendezvous preset counts as a direct catch
+                // (never heralds on a different home preset, relayed copies, or BLE copies).
+                let direct_on_rendezvous = kind == kestrel_core::open::OPEN_KIND_DISTRESS
+                    && !via_ble
+                    && hops_taken == 0
+                    && self.is_radio_on_sos_rendezvous(now);
+                let region_allows_tx = self.region_configured
+                    && !matches!(
+                        self.current_distress_rf_resolution_readonly(now),
+                        DistressRfResolution::BleOnly
+                    );
+                let push_rep = self.open_inbox.push_verified_de01(
                     kind,
                     src_id,
                     parsed_opt.as_ref().map(|p| &p.open_pub),
+                    open_x25519,
                     incident_id,
                     pow_bits,
                     secs,
@@ -19756,7 +20581,22 @@ impl<
                     pos,
                     raw_text,
                     now,
+                    direct_on_rendezvous,
+                    region_allows_tx,
                 );
+                let alarm = push_rep.alarm_active;
+                if let Some(old_peer) = push_rep.superseded_rescue_peer {
+                    self.finish_rescuer_teardown(old_peer, now);
+                }
+                if let Some(cancelled_peer) = push_rep.cancelled_rescue_peer {
+                    self.finish_rescuer_teardown(cancelled_peer, now);
+                    self.set_headline("VICTIM CANCELLED");
+                    self.display_dirty = true;
+                }
+                if push_rep.inbox_full {
+                    self.set_headline("INBOX FULL");
+                    self.display_dirty = true;
+                }
                 let mut clean_buf = [0u8; 96];
                 let clean_len = strip_bidi_controls(raw_text, &mut clean_buf);
                 let clean_text =
