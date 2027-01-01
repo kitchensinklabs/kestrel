@@ -15252,6 +15252,24 @@ fn deep_review_a2_1_radio_recovers_mid_sos_after_non_retune_configure_failure() 
             sh.set_tx.get() > tx_before,
             "a2-1 (off-home): LoRa DISTRESS MUST resume after recovering straight to rescue channel"
         );
+
+        // Edge (`@claude` 1798788971841): if recovery runs while already off the home frequency
+        // with `pre_sos_lora_restore == None`, recovery MUST NOT fabricate home restore settings
+        // from the rescue preset's drive & 16-symbol preamble.
+        app.pre_sos_lora_restore = None;
+        sh.fail_spi.set(true);
+        let rdv_drive = app.lora_cfg.tx_power_dbm;
+        assert!(!app.set_tx_power_dbm(rdv_drive));
+        assert!(!app.radio_ready);
+        sh.fail_spi.set(false);
+        sh.now.set(52_000);
+        app.poll();
+        assert!(app.radio_ready);
+        assert_eq!(app.lora_cfg.frequency_hz, rdv.frequency_hz);
+        assert!(
+            app.pre_sos_lora_restore.is_none(),
+            "a2-1 edge: must NOT synthesize pre_sos_lora_restore when already off home frequency"
+        );
     }
 }
 

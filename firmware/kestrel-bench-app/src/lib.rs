@@ -21992,6 +21992,8 @@ impl<
                 } else {
                     None
                 };
+                let was_on_home = self.region_configured
+                    && self.lora_cfg.frequency_hz == self.region.frequency_hz;
                 let (orig_tx_pwr, orig_preamble) = self
                     .pre_sos_lora_restore
                     .unwrap_or((self.lora_cfg.tx_power_dbm, self.lora_cfg.preamble_syms));
@@ -22017,7 +22019,7 @@ impl<
                 }
                 if self.apply_lora_cfg(rcfg) {
                     if rdv_preset.is_some() {
-                        if self.pre_sos_lora_restore.is_none() {
+                        if self.pre_sos_lora_restore.is_none() && was_on_home {
                             self.pre_sos_lora_restore = Some((orig_tx_pwr, orig_preamble));
                         }
                     } else {
