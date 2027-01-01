@@ -949,9 +949,18 @@ struct RelaySeenEntry {
     relayed: bool,
     hop_upgraded: bool,
     retry_relays: u8,
-    last_ms: u64,
-    last_relay_ms: u64,
+    /// Millisecond offset from `RelaySeenRing::base_ms` when this digest was last seen.
+    last_delta_ms: u32,
+    /// Millisecond offset from `RelaySeenRing::base_ms` when this digest was last relayed
+    /// (valid when `relayed == true`; `0` otherwise).
+    last_relay_delta_ms: u32,
 }
+
+// Reclaim 12 B per slot (1,536 B across CAP=128) on both 32-bit ARM and 64-bit host targets
+// while preserving exact 64-bit monotonic timestamp semantics via `RelaySeenRing::base_ms`.
+const _: () = assert!(
+    core::mem::size_of::<RelaySeenEntry>() == 28 && core::mem::align_of::<RelaySeenEntry>() == 4
+);
 
 impl RelaySeenEntry {
     const fn empty() -> Self {
@@ -963,11 +972,15 @@ impl RelaySeenEntry {
             relayed: false,
             hop_upgraded: false,
             retry_relays: 0,
-            last_ms: 0,
-            last_relay_ms: 0,
+            last_delta_ms: 0,
+            last_relay_delta_ms: 0,
         }
     }
 }
+
+/// Rebase threshold (`2^30 ms` ≈ 12.4 days): rebasing well below `u32::MAX` keeps every live
+/// entry's `base_ms + delta` bit-for-bit exact across arbitrary 64-bit timestamps and rollovers.
+const RELAY_SEEN_REBASE_SPAN_MS: u64 = 1u64 << 30;
 
 /// RFC-0004 §1.2 fixed-size full-frame body-hashed relay deduplication ring with
 /// upgraded-hop anti-eclipse and bounded reliable-DM retry / fallback-flood support.
@@ -976,6 +989,7 @@ pub struct RelaySeenRing<const CAP: usize> {
     entries: [RelaySeenEntry; CAP],
     len: usize,
     ttl_ms: u64,
+    base_ms: u64,
 }
 
 /// Returns `true` when `hdr` is a unicast frame subject to the D1(a) `relay_id == dst` check and
@@ -1135,7 +1149,95 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
             entries: [RelaySeenEntry::empty(); CAP],
             len: 0,
             ttl_ms,
+            base_ms: 0,
         }
+    }
+
+    #[inline]
+    const fn entry_last_ms(&self, e: &RelaySeenEntry) -> u64 {
+        self.base_ms.saturating_add(e.last_delta_ms as u64)
+    }
+
+    #[inline]
+    const fn entry_last_relay_ms(&self, e: &RelaySeenEntry) -> u64 {
+        if e.relayed {
+            self.base_ms.saturating_add(e.last_relay_delta_ms as u64)
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    fn encode_delta(&self, ts_ms: u64) -> u32 {
+        ts_ms.saturating_sub(self.base_ms).min(u64::from(u32::MAX)) as u32
+    }
+
+    /// Rebase `self.base_ms` whenever the ring is empty, `now_ms` advances by `>= 2^30 ms`, or
+    /// a synthetic clock steps below `self.base_ms`, so `base_ms + delta` stays exact for all
+    /// monotonic `u64` timestamps without losing any unexpired entries.
+    fn rebase_if_needed(&mut self, now_ms: u64) {
+        if self.len == 0 {
+            self.base_ms = now_ms;
+            return;
+        }
+        if now_ms < self.base_ms {
+            let shift = self.base_ms - now_ms;
+            if shift < RELAY_SEEN_REBASE_SPAN_MS {
+                let shift32 = shift as u32;
+                for i in 0..self.len {
+                    if let Some(e) = self.entries.get_mut(i) {
+                        e.last_delta_ms = e.last_delta_ms.saturating_add(shift32);
+                        if e.relayed {
+                            e.last_relay_delta_ms = e.last_relay_delta_ms.saturating_add(shift32);
+                        }
+                    }
+                }
+                self.base_ms = now_ms;
+            }
+            return;
+        }
+        if now_ms.saturating_sub(self.base_ms) < RELAY_SEEN_REBASE_SPAN_MS {
+            return;
+        }
+        let old_base = self.base_ms;
+        let retain_span = self.ttl_ms.clamp(6_000, RELAY_SEEN_REBASE_SPAN_MS / 2);
+        let new_base = now_ms.saturating_sub(retain_span);
+        let mut write = 0usize;
+        for read in 0..self.len {
+            let Some(mut e) = self.entries.get(read).copied() else {
+                break;
+            };
+            if !e.used {
+                continue;
+            }
+            let abs_last = old_base.saturating_add(u64::from(e.last_delta_ms));
+            if now_ms.saturating_sub(abs_last) >= self.ttl_ms {
+                continue;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                e.last_delta_ms = abs_last.saturating_sub(new_base).min(u64::from(u32::MAX)) as u32;
+                if e.relayed {
+                    let abs_relay = old_base.saturating_add(u64::from(e.last_relay_delta_ms));
+                    e.last_relay_delta_ms =
+                        abs_relay.saturating_sub(new_base).min(u64::from(u32::MAX)) as u32;
+                } else {
+                    e.last_relay_delta_ms = 0;
+                }
+            }
+            if let Some(dst) = self.entries.get_mut(write) {
+                *dst = e;
+            }
+            write += 1;
+        }
+        for i in write..self.len {
+            if let Some(dst) = self.entries.get_mut(i) {
+                *dst = RelaySeenEntry::empty();
+            }
+        }
+        self.len = write;
+        self.base_ms = if write == 0 { now_ms } else { new_base };
     }
 
     /// Set the replay/dedup TTL window in milliseconds (allows all-zero `const` construction
@@ -1175,7 +1277,9 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
         for i in 0..self.len {
             if let Some(e) = self.entries.get(i) {
                 if e.used && e.digest == digest {
-                    if now_ms.saturating_sub(e.last_ms) >= self.ttl_ms {
+                    let e_last_ms = self.entry_last_ms(e);
+                    let e_last_relay_ms = self.entry_last_relay_ms(e);
+                    if now_ms.saturating_sub(e_last_ms) >= self.ttl_ms {
                         return false;
                     }
                     if !e.hop_upgraded
@@ -1189,7 +1293,7 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                         && hdr.hop_limit <= hdr.hop_start
                         && hdr.hop_limit <= LORA_MAX_HOPS
                         && (!e.relayed
-                            || now_ms.saturating_sub(e.last_relay_ms) >= RETRY_RELAY_COOLDOWN_MS)
+                            || now_ms.saturating_sub(e_last_relay_ms) >= RETRY_RELAY_COOLDOWN_MS)
                     {
                         return false;
                     }
@@ -1204,7 +1308,7 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                     if hdr.frame_type == FrameType::DmData
                         && hdr.want_ack
                         && e.retry_relays < MAX_RETRY_RELAYS
-                        && now_ms.saturating_sub(e.last_relay_ms) >= retry_cooldown
+                        && now_ms.saturating_sub(e_last_relay_ms) >= retry_cooldown
                     {
                         return false;
                     }
@@ -1237,6 +1341,10 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
         };
         let is_fallback = (hdr.transit_flags & TRANSIT_FALLBACK_FLOOD) != 0;
 
+        self.rebase_if_needed(now_ms);
+        let now_delta = self.encode_delta(now_ms);
+        let base_ms = self.base_ms;
+
         let mut found = None;
         for i in 0..self.len {
             if let Some(e) = self.entries.get(i) {
@@ -1249,7 +1357,13 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
 
         if let Some(idx) = found {
             if let Some(e) = self.entries.get_mut(idx) {
-                if now_ms.saturating_sub(e.last_ms) >= self.ttl_ms {
+                let e_last_ms = base_ms.saturating_add(u64::from(e.last_delta_ms));
+                let e_last_relay_ms = if e.relayed {
+                    base_ms.saturating_add(u64::from(e.last_relay_delta_ms))
+                } else {
+                    0
+                };
+                if now_ms.saturating_sub(e_last_ms) >= self.ttl_ms {
                     let can_relay = hdr.hop_limit > 0;
                     e.best_hop_limit = hdr.hop_limit;
                     e.fallback_best_hop_limit = if can_relay && is_fallback {
@@ -1260,11 +1374,12 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                     e.relayed = can_relay;
                     e.hop_upgraded = false;
                     e.retry_relays = 0;
-                    e.last_ms = now_ms;
+                    e.last_delta_ms = now_delta;
                     if can_relay {
-                        e.last_relay_ms = now_ms;
+                        e.last_relay_delta_ms = now_delta;
                         return RelayGrant::Initial;
                     }
+                    e.last_relay_delta_ms = 0;
                     return RelayGrant::None;
                 }
                 // Anti-eclipse hop upgrade (KA-37, bounded to once per digest so an attacker
@@ -1277,13 +1392,13 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                 {
                     let prev_best_hop_limit = e.best_hop_limit;
                     let prev_relayed = e.relayed;
-                    let prev_last_relay_ms = e.last_relay_ms;
+                    let prev_last_relay_ms = e_last_relay_ms;
                     e.best_hop_limit = hdr.hop_limit;
                     e.hop_upgraded = true;
                     e.relayed = true;
-                    e.last_ms = now_ms;
+                    e.last_delta_ms = now_delta;
                     if !prev_relayed {
-                        e.last_relay_ms = now_ms;
+                        e.last_relay_delta_ms = now_delta;
                     }
                     #[allow(clippy::cast_possible_truncation)]
                     let granted_ms_lo = if prev_relayed { 0 } else { now_ms as u32 };
@@ -1307,15 +1422,15 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                     && hdr.hop_limit <= hdr.hop_start
                     && hdr.hop_limit <= LORA_MAX_HOPS
                     && (!e.relayed
-                        || now_ms.saturating_sub(e.last_relay_ms) >= RETRY_RELAY_COOLDOWN_MS)
+                        || now_ms.saturating_sub(e_last_relay_ms) >= RETRY_RELAY_COOLDOWN_MS)
                 {
                     let prev_fallback_best_hop_limit = e.fallback_best_hop_limit;
                     let prev_relayed = e.relayed;
-                    let prev_last_relay_ms = e.last_relay_ms;
+                    let prev_last_relay_ms = e_last_relay_ms;
                     e.fallback_best_hop_limit = hdr.hop_limit;
                     e.relayed = true;
-                    e.last_ms = now_ms;
-                    e.last_relay_ms = now_ms;
+                    e.last_delta_ms = now_delta;
+                    e.last_relay_delta_ms = now_delta;
                     #[allow(clippy::cast_possible_truncation)]
                     let granted_ms_lo = now_ms as u32;
                     return RelayGrant::Fallback {
@@ -1339,14 +1454,14 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                     && hdr.want_ack
                     && hdr.hop_limit > 0
                     && e.retry_relays < MAX_RETRY_RELAYS
-                    && now_ms.saturating_sub(e.last_relay_ms) >= retry_cooldown
+                    && now_ms.saturating_sub(e_last_relay_ms) >= retry_cooldown
                 {
                     let prev_relayed = e.relayed;
-                    let prev_last_relay_ms = e.last_relay_ms;
+                    let prev_last_relay_ms = e_last_relay_ms;
                     e.retry_relays = e.retry_relays.saturating_add(1);
                     e.relayed = true;
-                    e.last_ms = now_ms;
-                    e.last_relay_ms = now_ms;
+                    e.last_delta_ms = now_delta;
+                    e.last_relay_delta_ms = now_delta;
                     #[allow(clippy::cast_possible_truncation)]
                     let granted_ms_lo = now_ms as u32;
                     return RelayGrant::Retry {
@@ -1355,7 +1470,7 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                         prev_last_relay_ms,
                     };
                 }
-                e.last_ms = now_ms;
+                e.last_delta_ms = now_delta;
                 return RelayGrant::None;
             }
         }
@@ -1385,8 +1500,8 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                 relayed: can_relay,
                 hop_upgraded: false,
                 retry_relays: 0,
-                last_ms: now_ms,
-                last_relay_ms: if can_relay { now_ms } else { 0 },
+                last_delta_ms: now_delta,
+                last_relay_delta_ms: if can_relay { now_delta } else { 0 },
             };
             self.len += 1;
         }
@@ -1405,6 +1520,7 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
     /// out-of-order rollbacks never clobber a newer live grant's `relayed`, `last_relay_ms`,
     /// `best_hop_limit`, or `fallback_best_hop_limit`. Returns `true` iff at least one field was
     /// restored.
+    #[allow(clippy::too_many_lines)]
     pub fn rollback_grant(&mut self, frame: &[u8], grant: RelayGrant) -> bool {
         if matches!(grant, RelayGrant::None | RelayGrant::Initial) {
             return false;
@@ -1412,11 +1528,17 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
         let Some(digest) = Self::frame_digest(frame) else {
             return false;
         };
+        let base_ms = self.base_ms;
         for i in 0..self.len {
             if let Some(e) = self.entries.get_mut(i) {
                 if e.used && e.digest == digest {
+                    let cur_last_relay_ms = if e.relayed {
+                        base_ms.saturating_add(u64::from(e.last_relay_delta_ms))
+                    } else {
+                        0
+                    };
                     #[allow(clippy::cast_possible_truncation)]
-                    let cur_ms_lo = e.last_relay_ms as u32;
+                    let cur_ms_lo = cur_last_relay_ms as u32;
                     let mut restored = false;
                     match grant {
                         RelayGrant::None | RelayGrant::Initial => return false,
@@ -1434,12 +1556,12 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                             }
                             if !prev_relayed
                                 && (e.relayed != prev_relayed
-                                    || e.last_relay_ms != prev_last_relay_ms)
-                                && e.last_relay_ms >= prev_last_relay_ms
+                                    || cur_last_relay_ms != prev_last_relay_ms)
+                                && cur_last_relay_ms >= prev_last_relay_ms
                                 && cur_ms_lo == granted_ms_lo
                             {
                                 e.relayed = false;
-                                e.last_relay_ms = prev_last_relay_ms;
+                                e.last_relay_delta_ms = 0;
                                 restored = true;
                             }
                             return restored;
@@ -1455,12 +1577,23 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                                 e.fallback_best_hop_limit = prev_fallback_best_hop_limit;
                                 restored = true;
                             }
-                            if (e.relayed != prev_relayed || e.last_relay_ms != prev_last_relay_ms)
-                                && e.last_relay_ms >= prev_last_relay_ms
+                            if (e.relayed != prev_relayed
+                                || cur_last_relay_ms != prev_last_relay_ms)
+                                && cur_last_relay_ms >= prev_last_relay_ms
                                 && cur_ms_lo == granted_ms_lo
                             {
                                 e.relayed = prev_relayed;
-                                e.last_relay_ms = prev_last_relay_ms;
+                                #[allow(clippy::cast_possible_truncation)]
+                                {
+                                    e.last_relay_delta_ms = if prev_relayed {
+                                        prev_last_relay_ms
+                                            .saturating_sub(base_ms)
+                                            .min(u64::from(u32::MAX))
+                                            as u32
+                                    } else {
+                                        0
+                                    };
+                                }
                                 restored = true;
                             }
                             return restored;
@@ -1474,12 +1607,23 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
                                 e.retry_relays -= 1;
                                 restored = true;
                             }
-                            if (e.relayed != prev_relayed || e.last_relay_ms != prev_last_relay_ms)
-                                && e.last_relay_ms >= prev_last_relay_ms
+                            if (e.relayed != prev_relayed
+                                || cur_last_relay_ms != prev_last_relay_ms)
+                                && cur_last_relay_ms >= prev_last_relay_ms
                                 && cur_ms_lo == granted_ms_lo
                             {
                                 e.relayed = prev_relayed;
-                                e.last_relay_ms = prev_last_relay_ms;
+                                #[allow(clippy::cast_possible_truncation)]
+                                {
+                                    e.last_relay_delta_ms = if prev_relayed {
+                                        prev_last_relay_ms
+                                            .saturating_sub(base_ms)
+                                            .min(u64::from(u32::MAX))
+                                            as u32
+                                    } else {
+                                        0
+                                    };
+                                }
                                 restored = true;
                             }
                             return restored;
@@ -6064,5 +6208,94 @@ mod tests {
             hrl_direct.allow([0x99; 8], false, 13_000),
             hrl_zero.allow([0x99; 8], false, 13_000)
         );
+    }
+
+    #[test]
+    fn relay_seen_ring_u32_delta_rebase_preserves_ttl_cooldown_and_rollback_across_64bit_spans() {
+        let mut ring = RelaySeenRing::<8>::new(60_000);
+        let mk_dm = |hop_limit: u8, flags: u8, seq: u32| {
+            let mut f = [0u8; 40];
+            let hdr = FrameHeader {
+                hop_limit,
+                hop_start: 3,
+                frame_type: FrameType::DmData,
+                want_ack: true,
+                is_broadcast: false,
+                ok_to_bridge: false,
+                qos_class: 0,
+                transit_flags: flags,
+                next_hop: 0,
+                relay_id: 0x1111,
+                src_id: [1, 2, 3, 4, 5, 6, 7, 8],
+                dst_tag: [5, 6, 7, 8],
+                epoch: 1,
+                seq,
+            };
+            assert!(hdr.encode(&mut f).is_ok());
+            f[30] = (seq & 0xFF) as u8;
+            f
+        };
+
+        // 1. Entry inserted right before a 2^30 ms rebase (12.4 days) stays live & exact across
+        //    rebase, while an older entry from t=1_000 expires cleanly on rebase.
+        let f_old = mk_dm(3, 0, 1);
+        let f_keep = mk_dm(3, 0, 2);
+        let f_keep_fb = mk_dm(2, TRANSIT_FALLBACK_FLOOD, 2);
+        assert_eq!(
+            ring.evaluate_relay_with_grant(&f_old, 1_000),
+            RelayGrant::Initial
+        );
+        let t_near_rebase = (1u64 << 30) - 500;
+        assert_eq!(
+            ring.evaluate_relay_with_grant(&f_keep, t_near_rebase),
+            RelayGrant::Initial
+        );
+        // Trigger rebase at t = (1 << 30) + 100 (+600 ms after f_keep, inside 1.5 s retry cooldown).
+        let t_after_rebase = (1u64 << 30) + 100;
+        let f_new = mk_dm(3, 0, 3);
+        assert_eq!(
+            ring.evaluate_relay_with_grant(&f_new, t_after_rebase),
+            RelayGrant::Initial
+        );
+        // f_keep is STILL suppressed at +800 ms (< 1,500 ms cooldown), f_old is expired (> 60 s TTL)!
+        assert!(ring.would_suppress(&f_keep, t_after_rebase + 200));
+        assert!(!ring.would_suppress(&f_old, t_after_rebase + 200));
+        // Fallback grant + rollback across the rebase boundary (at +1,700 ms >= 1,500 ms cooldown)
+        // restores exact 64-bit timestamp.
+        let g = ring.evaluate_relay_with_grant(&f_keep_fb, t_after_rebase + 1_100);
+        assert!(matches!(g, RelayGrant::Fallback { .. }));
+        assert!(ring.rollback_grant(&f_keep_fb, g));
+        assert!(!ring.would_suppress(&f_keep_fb, t_after_rebase + 1_100));
+
+        // 2. Rollover past u32::MAX (49.7 days) and multi-year jump behave identically.
+        let t_pre_wrap = u64::from(u32::MAX) - 500;
+        let f_wrap = mk_dm(3, 0, 4);
+        assert_eq!(
+            ring.evaluate_relay_with_grant(&f_wrap, t_pre_wrap),
+            RelayGrant::Initial
+        );
+        assert!(ring.would_suppress(&f_wrap, t_pre_wrap + 1_000));
+        assert!(!ring.would_suppress(&f_wrap, t_pre_wrap + 60_500));
+
+        // 3. Rebase mutant-killer (`@claude` 1798771543770): inserting into a POPULATED ring at
+        //    `base + 2^33` (> 49.7 days after base) MUST rebase so the new entry is suppressed 1 s
+        //    later (without rebase, delta clamps to u32::MAX and reads as expired immediately!).
+        let mut ring_far = RelaySeenRing::<8>::new(60_000);
+        let f_early = mk_dm(3, 0, 10);
+        let f_far = mk_dm(3, 0, 11);
+        assert_eq!(
+            ring_far.evaluate_relay_with_grant(&f_early, 1_000),
+            RelayGrant::Initial
+        );
+        let t_far = 1_000 + (1u64 << 33);
+        assert_eq!(
+            ring_far.evaluate_relay_with_grant(&f_far, t_far),
+            RelayGrant::Initial
+        );
+        assert!(
+            ring_far.would_suppress(&f_far, t_far + 1_000),
+            "RelaySeenRing: entry inserted at base + 2^33 into populated ring must stay suppressed 1 s later"
+        );
+        assert!(!ring_far.would_suppress(&f_far, t_far + 61_000));
     }
 }

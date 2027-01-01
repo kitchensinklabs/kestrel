@@ -588,24 +588,35 @@ impl PiconetRateLimiter {
 struct PiconetSeenEntry {
     used: bool,
     digest: [u8; 12],
-    last_ms: u64,
+    /// Millisecond offset from `PiconetSeenRing::base_ms`.
+    last_delta_ms: u32,
 }
+
+// Reclaim 4 B per slot (256 B across CAP=64) on both 32-bit ARM and 64-bit host targets
+// while preserving exact 64-bit monotonic timestamp semantics via `PiconetSeenRing::base_ms`.
+const _: () = assert!(
+    core::mem::size_of::<PiconetSeenEntry>() == 20
+        && core::mem::align_of::<PiconetSeenEntry>() == 4
+);
 
 impl PiconetSeenEntry {
     const fn empty() -> Self {
         Self {
             used: false,
             digest: [0u8; 12],
-            last_ms: 0,
+            last_delta_ms: 0,
         }
     }
 }
+
+const PICONET_SEEN_REBASE_SPAN_MS: u64 = 1u64 << 30;
 
 /// Separate zero-heap BLE forwarding deduplication ring (independent of LoRa `RelaySeenRing`).
 pub struct PiconetSeenRing<const CAP: usize> {
     entries: [PiconetSeenEntry; CAP],
     len: usize,
     ttl_ms: u64,
+    base_ms: u64,
 }
 
 impl<const CAP: usize> PiconetSeenRing<CAP> {
@@ -616,7 +627,62 @@ impl<const CAP: usize> PiconetSeenRing<CAP> {
             entries: [PiconetSeenEntry::empty(); CAP],
             len: 0,
             ttl_ms,
+            base_ms: 0,
         }
+    }
+
+    fn rebase_if_needed(&mut self, now_ms: u64) {
+        if self.len == 0 {
+            self.base_ms = now_ms;
+            return;
+        }
+        if now_ms < self.base_ms {
+            let shift = self.base_ms - now_ms;
+            if shift < PICONET_SEEN_REBASE_SPAN_MS {
+                let shift32 = shift as u32;
+                for i in 0..self.len {
+                    if let Some(e) = self.entries.get_mut(i) {
+                        e.last_delta_ms = e.last_delta_ms.saturating_add(shift32);
+                    }
+                }
+                self.base_ms = now_ms;
+            }
+            return;
+        }
+        if now_ms.saturating_sub(self.base_ms) < PICONET_SEEN_REBASE_SPAN_MS {
+            return;
+        }
+        let old_base = self.base_ms;
+        let retain_span = self.ttl_ms.min(PICONET_SEEN_REBASE_SPAN_MS / 2);
+        let new_base = now_ms.saturating_sub(retain_span);
+        let mut write = 0usize;
+        for read in 0..self.len {
+            let Some(mut e) = self.entries.get(read).copied() else {
+                break;
+            };
+            if !e.used {
+                continue;
+            }
+            let abs_last = old_base.saturating_add(u64::from(e.last_delta_ms));
+            if now_ms.saturating_sub(abs_last) >= self.ttl_ms {
+                continue;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                e.last_delta_ms = abs_last.saturating_sub(new_base).min(u64::from(u32::MAX)) as u32;
+            }
+            if let Some(dst) = self.entries.get_mut(write) {
+                *dst = e;
+            }
+            write += 1;
+        }
+        for i in write..self.len {
+            if let Some(dst) = self.entries.get_mut(i) {
+                *dst = PiconetSeenEntry::empty();
+            }
+        }
+        self.len = write;
+        self.base_ms = if write == 0 { now_ms } else { new_base };
     }
 
     /// Record `frame` if not seen within its dedup TTL and return `true` when it should be forwarded.
@@ -634,11 +700,16 @@ impl<const CAP: usize> PiconetSeenRing<CAP> {
             }
             _ => self.ttl_ms,
         };
+        self.rebase_if_needed(now_ms);
+        let base_ms = self.base_ms;
+        #[allow(clippy::cast_possible_truncation)]
+        let now_delta = now_ms.saturating_sub(base_ms).min(u64::from(u32::MAX)) as u32;
         for i in 0..self.len {
             if let Some(e) = self.entries.get_mut(i) {
                 if e.used && e.digest == digest {
-                    if now_ms.saturating_sub(e.last_ms) >= eff_ttl {
-                        e.last_ms = now_ms;
+                    let abs_last = base_ms.saturating_add(u64::from(e.last_delta_ms));
+                    if now_ms.saturating_sub(abs_last) >= eff_ttl {
+                        e.last_delta_ms = now_delta;
                         return true;
                     }
                     return false;
@@ -656,7 +727,7 @@ impl<const CAP: usize> PiconetSeenRing<CAP> {
             *slot = PiconetSeenEntry {
                 used: true,
                 digest,
-                last_ms: now_ms,
+                last_delta_ms: now_delta,
             };
             self.len += 1;
         }
@@ -1549,5 +1620,61 @@ mod tests {
             }
         }
         assert_eq!(err, Some(BleFrameError::InvalidLength));
+    }
+
+    #[test]
+    fn piconet_seen_ring_u32_delta_rebase_preserves_ttl_across_64bit_spans() {
+        let mut ring = PiconetSeenRing::<8>::new(30_000);
+        let mk_grp = |seq: u32| {
+            let mut f = [0u8; 40];
+            let hdr = FrameHeader {
+                hop_limit: 3,
+                hop_start: 3,
+                frame_type: FrameType::GroupData,
+                want_ack: false,
+                is_broadcast: true,
+                ok_to_bridge: false,
+                qos_class: 0,
+                transit_flags: 0,
+                next_hop: 0,
+                relay_id: 0x2222,
+                src_id: [1, 2, 3, 4, 5, 6, 7, 8],
+                dst_tag: [0; 4],
+                epoch: 1,
+                seq,
+            };
+            assert!(hdr.encode(&mut f).is_ok());
+            f[30] = (seq & 0xFF) as u8;
+            f
+        };
+        let f1 = mk_grp(1);
+        let f2 = mk_grp(2);
+        let f3 = mk_grp(3);
+        assert!(ring.allow_forward(&f1, 1_000));
+        let t_near = (1u64 << 30) - 5_000;
+        assert!(ring.allow_forward(&f2, t_near));
+        // Rebase across 2^30 ms: f2 (6 s old) stays suppressed; f1 (> 30 s old) re-admits.
+        let t_after = (1u64 << 30) + 1_000;
+        assert!(ring.allow_forward(&f3, t_after));
+        assert!(!ring.allow_forward(&f2, t_after + 500));
+        assert!(ring.allow_forward(&f1, t_after + 500));
+        // Rollover past u32::MAX (49.7 days).
+        let t_wrap = u64::from(u32::MAX) - 1_000;
+        assert!(ring.allow_forward(&f2, t_wrap));
+        assert!(!ring.allow_forward(&f2, t_wrap + 5_000));
+        assert!(ring.allow_forward(&f2, t_wrap + 31_000));
+
+        // Rebase mutant-killer (`@claude` 1798771543770): populated ring at `base + 2^33`.
+        let mut ring_far = PiconetSeenRing::<8>::new(30_000);
+        let f_early = mk_grp(10);
+        let f_far = mk_grp(11);
+        assert!(ring_far.allow_forward(&f_early, 1_000));
+        let t_far = 1_000 + (1u64 << 33);
+        assert!(ring_far.allow_forward(&f_far, t_far));
+        assert!(
+            !ring_far.allow_forward(&f_far, t_far + 1_000),
+            "PiconetSeenRing: entry inserted at base + 2^33 into populated ring must stay suppressed 1 s later"
+        );
+        assert!(ring_far.allow_forward(&f_far, t_far + 31_000));
     }
 }

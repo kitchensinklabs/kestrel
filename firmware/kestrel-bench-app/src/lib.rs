@@ -1773,12 +1773,14 @@ impl KslaPendingTx {
     }
 }
 
+const BLE_SLOT_NONE: u8 = u8::MAX;
+
 #[derive(Clone, Copy)]
 struct BlePendingTx {
     used: bool,
-    len: usize,
-    origin_slot: Option<usize>,
-    target_slot: Option<usize>,
+    origin_slot: u8,
+    target_slot: u8,
+    len: u16,
     buf: [u8; BLE_AUTH_MAX_FRAME_LEN],
 }
 
@@ -1786,10 +1788,25 @@ impl BlePendingTx {
     const fn empty() -> Self {
         Self {
             used: false,
+            origin_slot: BLE_SLOT_NONE,
+            target_slot: BLE_SLOT_NONE,
             len: 0,
-            origin_slot: None,
-            target_slot: None,
             buf: [0u8; BLE_AUTH_MAX_FRAME_LEN],
+        }
+    }
+
+    const fn decode_slot(raw: u8) -> Option<usize> {
+        if raw == BLE_SLOT_NONE {
+            None
+        } else {
+            Some(raw as usize)
+        }
+    }
+
+    const fn encode_slot(slot: Option<usize>) -> u8 {
+        match slot {
+            Some(s) if s < (BLE_SLOT_NONE as usize) => s as u8,
+            _ => BLE_SLOT_NONE,
         }
     }
 }
@@ -3080,8 +3097,9 @@ pub struct BenchApp<
     ble_disconnect_pending: [bool; MAX_PICONET_PEERS],
     piconet_limiter: PiconetRateLimiter,
     piconet_seen: PiconetSeenRing<64>,
-    dual_rx_seen: [([u8; 12], u64); 32],
-    dual_rx_cursor: usize,
+    dual_rx_seen: [([u8; 12], u32); 32],
+    dual_rx_base_ms: u64,
+    dual_rx_cursor: u8,
     ble_rx_count: u32,
     ble_tx_count: u32,
     display_dirty: bool,
@@ -3490,6 +3508,7 @@ impl<
             piconet_limiter: PiconetRateLimiter::new(MAX_PICONET_FRAMES_PER_SEC),
             piconet_seen: PiconetSeenRing::new(PICONET_SEEN_TTL_MS),
             dual_rx_seen: [([0u8; 12], 0); 32],
+            dual_rx_base_ms: 0,
             dual_rx_cursor: 0,
             ble_rx_count: 0,
             ble_tx_count: 0,
@@ -10060,19 +10079,19 @@ impl<
         }
         let head = usize::from(self.ble_tx_q_head) % cap;
         let slot = self.ble_tx_queue.get_mut(head)?;
-        if !slot.used || slot.len == 0 || slot.len > out.len() {
+        let len = usize::from(slot.len);
+        if !slot.used || len == 0 || len > out.len() {
             return None;
         }
-        let len = slot.len;
-        let origin = slot.origin_slot;
-        let target = slot.target_slot;
+        let origin = BlePendingTx::decode_slot(slot.origin_slot);
+        let target = BlePendingTx::decode_slot(slot.target_slot);
         if let (Some(src), Some(dst)) = (slot.buf.get(..len), out.get_mut(..len)) {
             dst.copy_from_slice(src);
         }
         slot.used = false;
         slot.len = 0;
-        slot.origin_slot = None;
-        slot.target_slot = None;
+        slot.origin_slot = BLE_SLOT_NONE;
+        slot.target_slot = BLE_SLOT_NONE;
         self.ble_tx_q_head = ((head + 1) % cap) as u8;
         self.ble_tx_q_len = self.ble_tx_q_len.saturating_sub(1);
         if !BleLinkAuthMsg::is_link_auth(out.get(..len).unwrap_or(&[])) {
@@ -10210,9 +10229,9 @@ impl<
             if let Some(dst) = slot.buf.get_mut(..frame.len()) {
                 dst.copy_from_slice(frame);
             }
-            slot.len = frame.len();
-            slot.origin_slot = origin_slot;
-            slot.target_slot = target_slot;
+            slot.len = frame.len() as u16;
+            slot.origin_slot = BlePendingTx::encode_slot(origin_slot);
+            slot.target_slot = BlePendingTx::encode_slot(target_slot);
             slot.used = true;
             self.ble_tx_q_len = self.ble_tx_q_len.saturating_add(1);
             let _ = writeln!(
@@ -10256,22 +10275,66 @@ impl<
     }
 
     fn was_recently_delivered(&self, digest: [u8; 12], now: u64) -> bool {
-        self.dual_rx_seen
-            .iter()
-            .any(|&(d, ts)| ts > 0 && d == digest && now.saturating_sub(ts) <= 10_000)
+        let base = self.dual_rx_base_ms;
+        self.dual_rx_seen.iter().any(|&(d, ts_plus1)| {
+            if ts_plus1 == 0 || d != digest {
+                return false;
+            }
+            let abs_ts = base.saturating_add(u64::from(ts_plus1 - 1));
+            now.saturating_sub(abs_ts) <= 10_000
+        })
     }
 
     fn mark_recently_delivered(&mut self, digest: [u8; 12], now: u64) {
-        let ts = now.max(1);
+        const DUAL_RX_REBASE_SPAN_MS: u64 = 1u64 << 30;
+        let any_used = self.dual_rx_seen.iter().any(|&(_, ts_plus1)| ts_plus1 > 0);
+        if !any_used {
+            self.dual_rx_base_ms = now;
+        } else if now < self.dual_rx_base_ms {
+            let shift = self.dual_rx_base_ms - now;
+            if shift < DUAL_RX_REBASE_SPAN_MS {
+                let shift32 = shift as u32;
+                for entry in &mut self.dual_rx_seen {
+                    if entry.1 > 0 {
+                        entry.1 = (entry.1 - 1).saturating_add(shift32).saturating_add(1);
+                    }
+                }
+                self.dual_rx_base_ms = now;
+            }
+        } else if now.saturating_sub(self.dual_rx_base_ms) >= DUAL_RX_REBASE_SPAN_MS {
+            let old_base = self.dual_rx_base_ms;
+            let new_base = now.saturating_sub(10_000);
+            for entry in &mut self.dual_rx_seen {
+                if entry.1 == 0 {
+                    continue;
+                }
+                let abs_ts = old_base.saturating_add(u64::from(entry.1 - 1));
+                if now.saturating_sub(abs_ts) > 10_000 {
+                    *entry = ([0u8; 12], 0);
+                } else {
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        entry.1 =
+                            abs_ts.saturating_sub(new_base).min(u64::from(u32::MAX - 1)) as u32 + 1;
+                    }
+                }
+            }
+            self.dual_rx_base_ms = new_base;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let ts_plus1 = now
+            .saturating_sub(self.dual_rx_base_ms)
+            .min(u64::from(u32::MAX - 1)) as u32
+            + 1;
         for entry in &mut self.dual_rx_seen {
             if entry.1 > 0 && entry.0 == digest {
-                entry.1 = ts;
+                entry.1 = ts_plus1;
                 return;
             }
         }
-        let idx = self.dual_rx_cursor % self.dual_rx_seen.len();
+        let idx = usize::from(self.dual_rx_cursor) % self.dual_rx_seen.len();
         if let Some(slot) = self.dual_rx_seen.get_mut(idx) {
-            *slot = (digest, ts);
+            *slot = (digest, ts_plus1);
         }
         self.dual_rx_cursor = self.dual_rx_cursor.wrapping_add(1);
     }
