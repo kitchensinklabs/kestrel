@@ -2548,6 +2548,8 @@ async fn main(spawner: Spawner) {
         let app_fut = async {
             let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
             let mut nmea = gps::NmeaParser::new();
+            // Deep review a5-2: when the last valid fix arrived (GNSS health goes stale after 10 s).
+            let mut last_gnss_fix_at: Option<Instant> = None;
             let mut last_gps_sync: Option<Instant> = None;
             let mut btn_down_since: Option<Instant> = None;
             let mut btn_pair_arm_sas: Option<u32> = None;
@@ -2583,8 +2585,16 @@ async fn main(spawner: Spawner) {
 
                 let mut gbuf = [0u8; 64];
                 let gn = GPS_RX_RING.lock(|r| r.borrow_mut().pop_chunk(&mut gbuf));
+                if last_gnss_fix_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(10)) {
+                    last_gnss_fix_at = None;
+                    app.update_gnss_health(nrf_gnss_health(false));
+                }
                 for &b in gbuf.get(..gn).unwrap_or(&[]) {
                     if let Some(fix) = nmea.push_byte(b) {
+                        // Deep review a5-2: feed GNSS health so the distress cascade's GNSS step
+                        // can use an L76K fix (it reads `fix_ok && fix_type >= 3`).
+                        last_gnss_fix_at = Some(Instant::now());
+                        app.update_gnss_health(nrf_gnss_health(fix.three_d));
                         if last_gps_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
                             last_gps_sync = Some(Instant::now());
                             app.set_gps_location_and_utc(
@@ -2794,6 +2804,8 @@ async fn main(spawner: Spawner) {
         let app_fut = async {
             let mut ble_tx_buf = [0u8; kestrel_core::piconet::BLE_AUTH_MAX_FRAME_LEN];
             let mut nmea = gps::NmeaParser::new();
+            // Deep review a5-2: when the last valid fix arrived (GNSS health goes stale after 10 s).
+            let mut last_gnss_fix_at: Option<Instant> = None;
             let mut last_gps_sync: Option<Instant> = None;
             let mut btn_down_since: Option<Instant> = None;
             let mut btn_pair_arm_sas: Option<u32> = None;
@@ -2827,8 +2839,16 @@ async fn main(spawner: Spawner) {
 
                 let mut gbuf = [0u8; 64];
                 let gn = GPS_RX_RING.lock(|r| r.borrow_mut().pop_chunk(&mut gbuf));
+                if last_gnss_fix_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(10)) {
+                    last_gnss_fix_at = None;
+                    app.update_gnss_health(nrf_gnss_health(false));
+                }
                 for &b in gbuf.get(..gn).unwrap_or(&[]) {
                     if let Some(fix) = nmea.push_byte(b) {
+                        // Deep review a5-2: feed GNSS health so the distress cascade's GNSS step
+                        // can use an L76K fix (it reads `fix_ok && fix_type >= 3`).
+                        last_gnss_fix_at = Some(Instant::now());
+                        app.update_gnss_health(nrf_gnss_health(fix.three_d));
                         if last_gps_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
                             last_gps_sync = Some(Instant::now());
                             app.set_gps_location_and_utc(
@@ -2917,5 +2937,17 @@ async fn main(spawner: Spawner) {
         };
 
         app_fut.await;
+    }
+}
+
+/// Deep review a5-2: GNSS health for an NMEA-only L76K (no UBX): a valid RMC fix with a 3D-capable
+/// GGA (quality > 0, at least 4 satellites) counts as a 3D fix for the distress region cascade.
+/// Only boards with a GNSS receiver (not the dongle) have the GPS loops that call it.
+#[cfg(not(feature = "dongle"))]
+fn nrf_gnss_health(three_d: bool) -> kestrel_bench_app::GnssHealth {
+    kestrel_bench_app::GnssHealth {
+        fix_ok: three_d,
+        fix_type: if three_d { 3 } else { 0 },
+        ..kestrel_bench_app::GnssHealth::default()
     }
 }

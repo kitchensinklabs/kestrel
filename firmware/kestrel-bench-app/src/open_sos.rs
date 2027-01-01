@@ -335,6 +335,13 @@ pub const fn evaluate_distress_cascade(input: DistressCascadeInput) -> DistressR
         }
     }
 
+    // Deep review a5-1: GNSS evidence from earlier in THIS incident (kept as the incident-scoped
+    // assumed region) still outranks the stored region during a fix gap, so a traveller's beacons
+    // and cancel never fall back to the home region's rendezvous when the fix drops.
+    if let Some((reg, AssumedRegionSource::Gnss)) = input.current_assumed {
+        return match_region_to_hw_band(input.hw_band, reg, AssumedRegionSource::Gnss);
+    }
+
     // Explicit user-persisted `region.bin` (already set or Step 3 manual pick).
     if let Some(reg) = input.user_region {
         return match_region_to_hw_band(input.hw_band, reg, AssumedRegionSource::None);
@@ -396,6 +403,13 @@ const fn match_region_to_hw_band(
     } else {
         DistressRfResolution::BleOnly
     }
+}
+
+/// `(epoch, seq)` as big-endian bytes, so byte order is frame order.
+fn frame_order(epoch: u16, seq: u32) -> [u8; 6] {
+    let e = epoch.to_be_bytes();
+    let q = seq.to_be_bytes();
+    [e[0], e[1], q[0], q[1], q[2], q[3]]
 }
 
 /// Sanitize untrusted Open/SOS text for on-device displays, console logs, and SPA output (`Draft 5 §11`):
@@ -488,6 +502,9 @@ pub struct OpenInboxEntry {
     pub alarm_active: bool,
     /// Whether a verified `DISTRESS_CANCEL` matching `(src_id, open_ed_pub, incident_id)` was received.
     pub cancelled: bool,
+    /// Duet 1798778663342: the verified cancel's `(epoch, seq)`, big-endian; zero when unknown.
+    /// A strictly newer ordinary DISTRESS lifts `cancelled` even after the cancel mark is gone.
+    pub cancel_order: [u8; 6],
     /// DE-01 v1.5 §2.2 rescuer-side state machine for this incident.
     pub rescue_state: RescueState,
     /// Count of Msg1 attempts sent in this rescue attempt (`0..=5`).
@@ -525,6 +542,7 @@ impl OpenInboxEntry {
             batt_pct: 0xFF,
             alarm_active: false,
             cancelled: false,
+            cancel_order: [0; 6],
             rescue_state: RescueState::Idle,
             rescue_attempts: 0,
             direct_rx_count: 0,
@@ -638,6 +656,62 @@ impl<const N: usize> OpenInboxRing<N> {
             false,
         )
         .alarm_active
+    }
+
+    /// Duet 1798778663342: remember a verified cancel's `(epoch, seq)` on its exact incident.
+    pub fn note_cancel_order(
+        &mut self,
+        src_id: [u8; 8],
+        ed_pub: &[u8; 32],
+        incident_id: [u8; 8],
+        epoch: u16,
+        seq: u32,
+    ) {
+        let order = frame_order(epoch, seq);
+        for slot in &mut self.slots {
+            if slot.used
+                && slot.cancelled
+                && slot.has_pub_key
+                && slot.src_id == src_id
+                && slot.open_ed_pub == *ed_pub
+                && slot.incident_id == incident_id
+                && order > slot.cancel_order
+            {
+                slot.cancel_order = order;
+            }
+        }
+    }
+
+    /// Duet 1798778663342: lift `cancelled` on the exact incident when an ordinary DISTRESS is
+    /// strictly newer than the stored cancel (a resume or new SOS after a reboot). A late copy
+    /// from before the cancel stays cancelled. Random counter spaces (a beacon-only seq at or
+    /// above `0x8000_0000`, or a `K_rec` epoch at or above `0x8000`) cannot be ordered and are
+    /// left as they are here.
+    pub fn lift_if_newer_than_cancel(
+        &mut self,
+        src_id: [u8; 8],
+        ed_pub: &[u8; 32],
+        incident_id: [u8; 8],
+        epoch: u16,
+        seq: u32,
+    ) {
+        if seq >= 0x8000_0000 || epoch >= 0x8000 {
+            return;
+        }
+        let order = frame_order(epoch, seq);
+        for slot in &mut self.slots {
+            if slot.used
+                && slot.cancelled
+                && slot.has_pub_key
+                && slot.src_id == src_id
+                && slot.open_ed_pub == *ed_pub
+                && slot.incident_id == incident_id
+                && slot.cancel_order != [0; 6]
+                && order > slot.cancel_order
+            {
+                slot.cancelled = false;
+            }
+        }
     }
 
     /// Record a verified Open/SOS frame with full DE-01 v1.5 §2.1 & §2.2 victim-key caching,
@@ -1009,6 +1083,7 @@ impl<const N: usize> OpenInboxRing<N> {
             batt_pct,
             alarm_active,
             cancelled: kind == OPEN_KIND_DISTRESS_CANCEL,
+            cancel_order: [0; 6],
             rescue_state: if kind == OPEN_KIND_DISTRESS_CANCEL {
                 RescueState::Left
             } else {
@@ -1577,5 +1652,45 @@ mod tests {
             dio1_light_sleep_window_ms(false, false, false, false, Some(100_000), 1_000),
             Some(DIO1_LIGHT_SLEEP_MAX_MS)
         );
+    }
+
+    /// Deep review a5-1: a board configured for one region but in another keeps the
+    /// GNSS-derived rendezvous for the incident through a fix gap (on main it fell back to the
+    /// stored home region's rendezvous for gap beacons and a gap-time cancel).
+    #[test]
+    fn deep_review_a5_1_gnss_region_survives_a_fix_gap() {
+        let input = DistressCascadeInput {
+            hw_band: HwBand::SubGhz868_915,
+            user_region: Some(RegionId::Eu868SubG1),
+            current_assumed: Some((RegionId::Us915Wide500k, AssumedRegionSource::Gnss)),
+            companion_region: None,
+            piconet_quorum_region: None,
+            fresh_gnss_e5: None,
+            sku_default_region: None,
+            has_gnss_or_peers: true,
+            elapsed_since_activate_ms: 600_000,
+        };
+        assert!(
+            matches!(
+                evaluate_distress_cascade(input),
+                DistressRfResolution::RegionRendezvous {
+                    region: RegionId::Us915Wide500k,
+                    ..
+                }
+            ),
+            "a5-1: the incident's GNSS region MUST hold through a fix gap"
+        );
+        // A non-GNSS assumed region still ranks below the stored region (unchanged).
+        let companion_only = DistressCascadeInput {
+            current_assumed: Some((RegionId::Us915Wide500k, AssumedRegionSource::Companion)),
+            ..input
+        };
+        assert!(matches!(
+            evaluate_distress_cascade(companion_only),
+            DistressRfResolution::RegionRendezvous {
+                region: RegionId::Eu868SubG1,
+                ..
+            }
+        ));
     }
 }

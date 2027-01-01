@@ -3265,6 +3265,19 @@ impl<
             .any(|st| &st.peer_id == peer_id && st.session_kind == DmSessionKind::Private)
     }
 
+    /// SAS of the installed `OpenRescueResponder` session for `peer_id` (deep review a3-4: the
+    /// person's device shows it only once that responder is established).
+    #[must_use]
+    pub fn open_rescue_responder_session_sas(&self, peer_id: &[u8; 8]) -> Option<u32> {
+        self.sessions
+            .iter()
+            .flatten()
+            .find(|st| {
+                &st.peer_id == peer_id && st.session_kind == DmSessionKind::OpenRescueResponder
+            })
+            .map(|st| st.active.sas_code())
+    }
+
     /// Return the 6-digit SAS code for an established private `DmSession` with `peer_id`, if any.
     #[must_use]
     pub fn dm_session_sas(&self, peer_id: &[u8; 8]) -> Option<u32> {
