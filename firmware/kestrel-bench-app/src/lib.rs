@@ -21975,20 +21975,54 @@ impl<
         {
             let now_s = (now / 1_000).min(u64::from(u32::MAX)) as u32;
             if now_s >= self.sos_radio_recovery_next_s {
+                // During an active SOS on an off-home stay (or unset-region emergency RF), recover
+                // straight back onto the rescue/rendezvous channel rather than leaving the victim
+                // parked on home until the next scheduled DISTRESS slot, preserving any saved
+                // `pre_sos_lora_restore` for later home restoration.
+                let stay_on_rdv = self.open_sos.is_distress_active()
+                    && (self.sos_group.is_victim_on_rendezvous_stay() || !self.region_configured);
+                let rdv_preset = if stay_on_rdv {
+                    match self.current_distress_rf_resolution_readonly(now) {
+                        DistressRfResolution::RegionRendezvous { preset, .. }
+                        | DistressRfResolution::CrossBandNativeFallback { preset, .. } => {
+                            Some(preset)
+                        }
+                        DistressRfResolution::BleOnly => None,
+                    }
+                } else {
+                    None
+                };
                 let (orig_tx_pwr, orig_preamble) = self
                     .pre_sos_lora_restore
                     .unwrap_or((self.lora_cfg.tx_power_dbm, self.lora_cfg.preamble_syms));
                 let mut rcfg = self.lora_cfg;
-                if self.region_configured {
-                    rcfg.frequency_hz = self.region.frequency_hz;
-                    rcfg.bandwidth_khz = self.region.bandwidth_khz;
-                    rcfg.spreading_factor = self.region.spreading_factor;
-                    rcfg.coding_rate_denom = self.region.coding_rate_denom;
+                if let Some(preset) = rdv_preset {
+                    rcfg.frequency_hz = preset.frequency_hz;
+                    rcfg.bandwidth_khz = preset.bandwidth_khz;
+                    rcfg.spreading_factor = preset.spreading_factor;
+                    rcfg.coding_rate_denom = preset.coding_rate_denom;
+                    rcfg.preamble_syms = preset.preamble_syms;
+                    rcfg.tx_power_dbm = self
+                        .rf_power
+                        .clamp_drive_for_max_tx_dbm(preset.max_tx_power_dbm);
+                } else {
+                    if self.region_configured {
+                        rcfg.frequency_hz = self.region.frequency_hz;
+                        rcfg.bandwidth_khz = self.region.bandwidth_khz;
+                        rcfg.spreading_factor = self.region.spreading_factor;
+                        rcfg.coding_rate_denom = self.region.coding_rate_denom;
+                    }
+                    rcfg.tx_power_dbm = orig_tx_pwr;
+                    rcfg.preamble_syms = orig_preamble;
                 }
-                rcfg.tx_power_dbm = orig_tx_pwr;
-                rcfg.preamble_syms = orig_preamble;
                 if self.apply_lora_cfg(rcfg) {
-                    self.pre_sos_lora_restore = None;
+                    if rdv_preset.is_some() {
+                        if self.pre_sos_lora_restore.is_none() {
+                            self.pre_sos_lora_restore = Some((orig_tx_pwr, orig_preamble));
+                        }
+                    } else {
+                        self.pre_sos_lora_restore = None;
+                    }
                     self.sos_radio_recovery_next_s = 0;
                     self.set_headline(if self.open_sos.is_distress_active() {
                         if self.open_sos.is_ephemeral_sos() {
