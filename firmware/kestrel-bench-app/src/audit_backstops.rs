@@ -14543,3 +14543,157 @@ fn r07_part2_review_v4_pending_hs_5s_cap_and_r2b_r2c_s1_mutants() {
         );
     }
 }
+
+/// Batch 3 finding `a6-1` mutant-killer (per @claude-kestrel & @duet):
+/// An EU868_G1 rescuer that hears a direct `DISTRESS` during R-07 Part 2 listen-scan and confirms
+/// rescue (`rf_stay_off_home == true`) MUST stay tuned on `869.525 MHz` across every `poll()`
+/// tick in `Armed`, **between Msg1 and Msg2** (empty `tx_queue` -> `poll_open_sos` step 5b runs),
+/// and in `ConnectedUnconfirmed`, only returning to `868.100 MHz` when the rescue ends (`Left`).
+/// Removing `&& !self.rescue_attempt.rf_stay_off_home` from step 5b kills this test immediately.
+#[test]
+fn batch3_a6_1_g1_rescuer_stays_on_rendezvous_across_polls_between_msg1_and_msg2() {
+    use kestrel_core::open::{OpenFrameParams, OPEN_KIND_DISTRESS};
+    use kestrel_core::routing::RegionId;
+    use kestrel_core::wire::{FrameHeader, FrameType, LORA_MAX_FRAME_LEN};
+
+    let (mut victim, v_sh) = boot_with_seed(Some(RegionId::Eu868SubG3 as u8), [0xF1; 32]);
+    let (mut rescuer, r_sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xF2; 32]);
+    v_sh.now.set(10_000);
+    r_sh.now.set(10_000);
+    victim.poll();
+    rescuer.poll();
+    let _ = take_tx(&v_sh);
+    let _ = take_tx(&r_sh);
+    assert_eq!(rescuer.lora_cfg.frequency_hz, 868_100_000);
+
+    // Activate victim SOS on EU868_G3 (`869.525 MHz`) and build a direct DISTRESS frame.
+    assert!(victim.arm_sos_countdown(false, 10_000));
+    v_sh.now.set(20_500);
+    victim.poll();
+    let _ = take_tx(&v_sh);
+    let v_id = victim.open_identity.as_ref().unwrap();
+    let v_open_id = *v_id.open_src_id();
+    let v_inc = victim.open_sos.persisted_state().incident_id;
+    let v_ep = victim.open_sos.persisted_state().open_epoch;
+    let mut df = [0u8; LORA_MAX_FRAME_LEN];
+    let dlen = v_id
+        .build_frame(
+            &OpenFrameParams {
+                epoch: v_ep,
+                seq: 70,
+                hop_start: 7,
+                kind: OPEN_KIND_DISTRESS,
+                incident_id: v_inc,
+                secs_since_activation: 12,
+                batt_pct: 88,
+                battery_critical: false,
+                triage: [0, 0],
+                ext: &[],
+                position: None,
+                gps_utc: None,
+                text: "A6-1 STAY TEST",
+                include_dh_key: true,
+                challenge_echo: None,
+            },
+            LORA_MAX_FRAME_LEN,
+            &mut df,
+        )
+        .unwrap();
+
+    // Rescuer enters R-07 Part 2 listen-scan at t = 32_000 (`869.525 MHz`), hears DISTRESS directly,
+    // and operator confirms rescue -> hands off directly into `rf_stay_off_home == true` (`Armed`).
+    r_sh.now.set(32_000);
+    rescuer.poll();
+    assert!(rescuer.is_rendezvous_scan_active());
+    assert_eq!(rescuer.lora_cfg.frequency_hz, 869_525_000);
+
+    *r_sh.rx.borrow_mut() = df[..dlen].to_vec();
+    r_sh.irq.set(0x0002);
+    r_sh.dio1.set(true);
+    r_sh.now.set(33_000);
+    rescuer.poll();
+    assert!(rescuer.confirm_rescue_contact(v_open_id, 33_100));
+    assert!(rescuer.is_rescue_rf_stay_active());
+    assert!(!rescuer.is_rendezvous_scan_active());
+    assert_eq!(rescuer.lora_cfg.frequency_hz, 869_525_000);
+
+    // Poll during Armed (pre-Msg1, empty tx_queue): Step 5b MUST NOT retune back to G1 home!
+    r_sh.now.set(33_300);
+    rescuer.poll();
+    assert_eq!(
+        rescuer.lora_cfg.frequency_hz, 869_525_000,
+        "a6-1: poll during Armed must keep G1 rescuer on 869.525 MHz"
+    );
+
+    // Advance past jitter so Msg1 airs (`Pending`), then poll repeatedly BETWEEN Msg1 and Msg2
+    // with an empty tx_queue so `poll_open_sos` step 5b executes on every single poll!
+    let _ = take_tx(&r_sh);
+    r_sh.now.set(38_500);
+    rescuer.poll();
+    let m1 = take_tx(&r_sh)
+        .into_iter()
+        .find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::DmHandshake)
+        })
+        .expect("rescuer must emit Msg1 on 869.525 MHz");
+    assert_eq!(
+        rescuer
+            .open_inbox()
+            .find_distress_by_src_id(&v_open_id)
+            .unwrap()
+            .rescue_state,
+        RescueState::Pending
+    );
+    for t_between in [38_700u64, 39_000, 39_500, 40_000] {
+        r_sh.now.set(t_between);
+        rescuer.poll();
+        assert!(rescuer.is_rescue_rf_stay_active());
+        assert_eq!(
+            rescuer.lora_cfg.frequency_hz, 869_525_000,
+            "a6-1: poll between Msg1 and Msg2 (t={t_between}) must NOT retune G1 rescuer back to 868.1 MHz"
+        );
+    }
+
+    // Victim processes Msg1 and replies with Msg2; rescuer receives Msg2 on 869.525 MHz and stays.
+    *v_sh.rx.borrow_mut() = m1;
+    v_sh.irq.set(0x0002);
+    v_sh.dio1.set(true);
+    v_sh.now.set(39_000);
+    victim.poll();
+    v_sh.now.set(40_200);
+    victim.poll();
+    let m2 = take_tx(&v_sh)
+        .into_iter()
+        .find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::DmHandshake && h.src_id == v_open_id)
+        })
+        .expect("victim must emit Msg2");
+
+    *r_sh.rx.borrow_mut() = m2;
+    r_sh.irq.set(0x0002);
+    r_sh.dio1.set(true);
+    r_sh.now.set(40_500);
+    rescuer.poll();
+    let _ = take_tx(&r_sh);
+    assert_eq!(
+        rescuer
+            .open_inbox()
+            .find_distress_by_src_id(&v_open_id)
+            .unwrap()
+            .rescue_state,
+        RescueState::ConnectedUnconfirmed
+    );
+    r_sh.now.set(41_000);
+    rescuer.poll();
+    assert_eq!(
+        rescuer.lora_cfg.frequency_hz, 869_525_000,
+        "a6-1: poll in ConnectedUnconfirmed must keep G1 rescuer on 869.525 MHz"
+    );
+
+    // Explicit leave_rescue ends stay and cleanly restores G1 home `868.100 MHz`.
+    assert!(rescuer.leave_rescue(v_open_id, 41_500));
+    assert!(!rescuer.is_rescue_rf_stay_active());
+    assert_eq!(rescuer.lora_cfg.frequency_hz, 868_100_000);
+}
