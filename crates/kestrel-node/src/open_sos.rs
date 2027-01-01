@@ -1277,6 +1277,25 @@ pub const fn advance_open_id_gen_same_half(gen: u32) -> u32 {
 /// beacon-only recovery (`0x8000_0001..`), unreachable by normal persisted boots starting at `1..`.
 pub const OPEN_TRNG_FAULT_SEQ_BASE: u32 = 0x8000_0000;
 
+/// Returns `true` iff `seq` belongs to the disjoint high-bit TRNG-fault beacon-only sequence
+/// space (`>= 0x8000_0000`, no DH key / no rescue DM window).
+#[must_use]
+pub const fn is_beacon_only_seq(seq: u32) -> bool {
+    seq >= OPEN_TRNG_FAULT_SEQ_BASE
+}
+
+/// High bit set on random `open_epoch` values drawn by the saved recovery key (`K_rec`,
+/// `open_rec.bin`, `epoch = 0x8000 | rand15`). Random counters cannot be ordered across restarts.
+pub const OPEN_REC_RANDOM_EPOCH_BIT: u16 = 0x8000;
+
+/// Returns `true` iff `(epoch, seq)` belongs to an unorderable random/beacon-only counter space
+/// (`K_rec` random epoch `>= 0x8000` or double-fault beacon-only `seq >= 0x8000_0000`). Shared
+/// predicate used to exempt unorderable fault paths from `(epoch, seq)` supersede ordering guards.
+#[must_use]
+pub const fn is_order_exempt(epoch: u16, seq: u32) -> bool {
+    (epoch & OPEN_REC_RANDOM_EPOCH_BIT) != 0 || is_beacon_only_seq(seq)
+}
+
 impl OpenSosEngine {
     /// Create a fresh in-RAM Open/SOS engine (call [`Self::boot_from_storage`] on real nodes).
     #[must_use]

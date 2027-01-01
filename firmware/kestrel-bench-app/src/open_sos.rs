@@ -799,6 +799,7 @@ impl<const N: usize> OpenInboxRing<N> {
         let alarm_active = triggers_distress_alarm(kind);
         report.alarm_active = alarm_active;
 
+        let mut unordered_reuse_idx: Option<usize> = None;
         // 3. `DISTRESS` upsert by full `(src_id, open_ed_pub, incident_id)` key:
         //    - Exact match updates existing slot in place (preserving `RescueState` & `open_x25519`).
         //    - Same `(src_id, open_ed_pub)` with a NEW `incident_id` marks any old incident's
@@ -850,10 +851,18 @@ impl<const N: usize> OpenInboxRing<N> {
                     return report;
                 }
             }
-            // Ordering guard: an older/equal `(open_epoch, open_seq)` from the same
-            // `(src_id, open_ed_pub)` MUST NEVER supersede a newer incident or enter the inbox
-            // (closes replay-after-eviction-and-dedup-flush when a cancel was missed).
+            // Ordering guard (`a6 v2` + `v3` random-counter exemption, `@claude` 1798771723447,
+            // `@duet` 1798771741961):
+            // - Ordered spaces (neither side exempt): an older/equal `(open_epoch, open_seq)` is
+            //   refused (`stale_ignored`), while a strictly newer incident supersedes older slots.
+            // - Unorderable random/beacon-only spaces (`K_rec` `epoch >= 0x8000` or beacon-only
+            //   `seq >= 0x8000_0000` on EITHER side): do NEITHER refusal NOR supersede — show both
+            //   and keep any live rescue running, capped at 1 extra unprotected slot per
+            //   `(src_id, open_ed_pub)` while preserving whichever call is actively beaconing.
+            let inc_exempt =
+                has_inc_order && kestrel_node::open_sos::is_order_exempt(inc_epoch, inc_seq);
             if has_inc_order
+                && !inc_exempt
                 && self.slots.iter().any(|slot| {
                     slot.used
                         && slot.kind == OPEN_KIND_DISTRESS
@@ -862,6 +871,7 @@ impl<const N: usize> OpenInboxRing<N> {
                         && slot.open_ed_pub == ed_pub
                         && slot.incident_id != incident_id
                         && (slot.open_epoch, slot.open_seq) != (0, 0)
+                        && !kestrel_node::open_sos::is_order_exempt(slot.open_epoch, slot.open_seq)
                         && (inc_epoch, inc_seq) <= (slot.open_epoch, slot.open_seq)
                 })
             {
@@ -869,6 +879,9 @@ impl<const N: usize> OpenInboxRing<N> {
                 report.stale_ignored = true;
                 return report;
             }
+            let mut same_peer_has_unordered = inc_exempt;
+            let mut same_peer_has_protected = false;
+            let mut same_peer_unprot_count = 0usize;
             for slot in &mut self.slots {
                 if slot.used
                     && slot.kind == OPEN_KIND_DISTRESS
@@ -877,11 +890,57 @@ impl<const N: usize> OpenInboxRing<N> {
                     && slot.open_ed_pub == ed_pub
                     && slot.incident_id != incident_id
                 {
-                    if slot.rescue_state.is_active_rf() {
-                        report.superseded_rescue_peer = Some(src_id);
+                    let slot_exempt = (slot.open_epoch, slot.open_seq) != (0, 0)
+                        && kestrel_node::open_sos::is_order_exempt(slot.open_epoch, slot.open_seq);
+                    if inc_exempt || slot_exempt {
+                        same_peer_has_unordered = true;
+                        if slot.rescue_state.is_protected() {
+                            same_peer_has_protected = true;
+                        } else {
+                            same_peer_unprot_count += 1;
+                        }
+                    } else {
+                        if slot.rescue_state.is_active_rf() {
+                            report.superseded_rescue_peer = Some(src_id);
+                        }
+                        slot.rescue_state = RescueState::Left;
+                        slot.alarm_active = false;
                     }
-                    slot.rescue_state = RescueState::Left;
-                    slot.alarm_active = false;
+                }
+            }
+            if same_peer_has_unordered && same_peer_unprot_count > 0 {
+                let cancelled_reuse = self.slots.iter().position(|slot| {
+                    slot.used
+                        && slot.kind == OPEN_KIND_DISTRESS
+                        && slot.has_pub_key
+                        && slot.src_id == src_id
+                        && slot.open_ed_pub == ed_pub
+                        && slot.incident_id != incident_id
+                        && !slot.rescue_state.is_protected()
+                        && (slot.cancelled || slot.rescue_state == RescueState::Left)
+                });
+                if let Some(idx) = cancelled_reuse {
+                    unordered_reuse_idx = Some(idx);
+                } else if same_peer_has_protected || same_peer_unprot_count >= 2 {
+                    // Replace the least-live unprotected slot (`direct_rx_count`, tiebreak oldest
+                    // `rx_ms`) so a real call still actively beaconing is never pushed out.
+                    let mut best: Option<(usize, u8, u64)> = None;
+                    for (idx, slot) in self.slots.iter().enumerate() {
+                        if slot.used
+                            && slot.kind == OPEN_KIND_DISTRESS
+                            && slot.has_pub_key
+                            && slot.src_id == src_id
+                            && slot.open_ed_pub == ed_pub
+                            && slot.incident_id != incident_id
+                            && !slot.rescue_state.is_protected()
+                        {
+                            let key = (slot.direct_rx_count, slot.rx_ms);
+                            if best.is_none_or(|(_, dc, rx)| key < (dc, rx)) {
+                                best = Some((idx, slot.direct_rx_count, slot.rx_ms));
+                            }
+                        }
+                    }
+                    unordered_reuse_idx = best.map(|(idx, _, _)| idx);
                 }
             }
         }
@@ -928,41 +987,47 @@ impl<const N: usize> OpenInboxRing<N> {
         }
 
         if N > 0 {
-            // DE-01 v1.5 §2.1: Never evict a rescue-protected slot (`Pending`,
-            // `ConnectedUnconfirmed`, `Live`). Prefer unused/expired slots first, then non-alarm
-            // non-protected slots (preserving N-03 active alarm protection), then any non-protected
-            // slot. If all `N` slots are rescue-protected, refuse with `inbox_full = true`.
-            let start = self.cursor % N;
-            let mut best_free: Option<usize> = None;
-            let mut best_non_alarm: Option<usize> = None;
-            let mut best_any: Option<usize> = None;
-            for offset in 0..N {
-                let cand = (start + offset) % N;
-                let Some(s) = self.slots.get(cand) else {
-                    continue;
-                };
-                if !s.used || (!s.rescue_state.is_protected() && s.is_expired(rx_ms)) {
-                    best_free = Some(cand);
-                    break;
-                }
-                if !s.rescue_state.is_protected() {
-                    if best_any.is_none() {
-                        best_any = Some(cand);
-                    }
-                    let alarm_prot = !alarm_active && s.alarm_active && !s.cancelled;
-                    if !alarm_prot && best_non_alarm.is_none() {
-                        best_non_alarm = Some(cand);
-                    }
-                }
-            }
-            if let Some(idx) = best_free.or(best_non_alarm).or(best_any) {
+            if let Some(idx) = unordered_reuse_idx {
                 if let Some(slot) = self.slots.get_mut(idx) {
                     *slot = entry;
                 }
-                self.cursor = (idx + 1) % N;
             } else {
-                report.inbox_full = true;
-                report.alarm_active = false;
+                // DE-01 v1.5 §2.1: Never evict a rescue-protected slot (`Pending`,
+                // `ConnectedUnconfirmed`, `Live`). Prefer unused/expired slots first, then non-alarm
+                // non-protected slots (preserving N-03 active alarm protection), then any non-protected
+                // slot. If all `N` slots are rescue-protected, refuse with `inbox_full = true`.
+                let start = self.cursor % N;
+                let mut best_free: Option<usize> = None;
+                let mut best_non_alarm: Option<usize> = None;
+                let mut best_any: Option<usize> = None;
+                for offset in 0..N {
+                    let cand = (start + offset) % N;
+                    let Some(s) = self.slots.get(cand) else {
+                        continue;
+                    };
+                    if !s.used || (!s.rescue_state.is_protected() && s.is_expired(rx_ms)) {
+                        best_free = Some(cand);
+                        break;
+                    }
+                    if !s.rescue_state.is_protected() {
+                        if best_any.is_none() {
+                            best_any = Some(cand);
+                        }
+                        let alarm_prot = !alarm_active && s.alarm_active && !s.cancelled;
+                        if !alarm_prot && best_non_alarm.is_none() {
+                            best_non_alarm = Some(cand);
+                        }
+                    }
+                }
+                if let Some(idx) = best_free.or(best_non_alarm).or(best_any) {
+                    if let Some(slot) = self.slots.get_mut(idx) {
+                        *slot = entry;
+                    }
+                    self.cursor = (idx + 1) % N;
+                } else {
+                    report.inbox_full = true;
+                    report.alarm_active = false;
+                }
             }
         }
         report
