@@ -23662,3 +23662,173 @@ fn open_inbox_restart_reset_q3_unheard_boot_hijack_and_on_screen_protection() {
         0xE0C0
     );
 }
+
+/// Paired-phone SOS in a storage fault (Muse 1798783041841, Duet 1798788042476): an already-paired
+/// phone can START, read STATUS, DROP A RESCUER and CANCEL while the device can't save, and each
+/// reply tells the phone so (`can_save=0`), so the person can be told a cancel may not hold.
+#[test]
+fn paired_phone_sos_in_a_storage_fault_works_and_the_phone_is_told_it_cannot_save() {
+    let (mut app, sh) = boot_with_seed(Some(1), [0x71; 32]);
+    let mut comp = pair_comp(&mut app, &sh, 0x23);
+    app.fault_mode = Some("STORAGE FAULT");
+    let arm = comp_cmd(&mut app, &sh, &mut comp, "sos_arm");
+    assert!(
+        arm.contains("ok sos_countdown") && arm.contains("can_save=0"),
+        "START in a storage fault must work and say it can't save, got: {arm}"
+    );
+    let t = sh.now.get();
+    sh.now.set(t + 11_000);
+    app.poll();
+    assert!(
+        app.open_sos().is_distress_active(),
+        "the SOS is live in the fault"
+    );
+    let st = comp_cmd(&mut app, &sh, &mut comp, "open_status");
+    assert!(
+        st.contains("arm=active") && st.contains("can_save=0"),
+        "STATUS must tell the phone the device can't save, got: {st}"
+    );
+    let dr = comp_cmd(&mut app, &sh, &mut comp, "sos_drop_responder");
+    assert!(
+        dr.contains("ok sos_responder_dropped") && dr.contains("can_save=0"),
+        "DROP A RESCUER in a storage fault, got: {dr}"
+    );
+    let cx = comp_cmd(&mut app, &sh, &mut comp, "sos_cancel");
+    assert!(
+        cx.contains("ok sos_cancelled"),
+        "CANCEL in a storage fault, got: {cx}"
+    );
+    assert!(
+        !app.open_sos().is_distress_active(),
+        "the cancel stops the SOS"
+    );
+}
+
+/// Real failing store (`St.3 = true`, `fault_mode == None`, `storage_ok == true`) on SOS START
+/// (`@claude` 1798790096819, `@duet` 1798790231014): when activation write fails and the running
+/// SOS falls back to RAM (`is_ephemeral_sos == true`), `open_status` and `sos_drop_responder`
+/// MUST report `can_save=0`.
+#[test]
+fn paired_phone_sos_unsaved_start_with_failing_store_reports_can_save_zero() {
+    let backing = Rc::new(RefCell::new(HashMap::new()));
+    backing
+        .borrow_mut()
+        .insert("region.bin".to_string(), std::vec![1u8]);
+    let sh = Rc::new(Sh::default());
+    let mut app = BenchApp::init_persistent(
+        "T-DECK",
+        NodeRole::Client,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh.clone()),
+        Rng([0x72; 32], 0),
+        Clk(sh.clone()),
+        Led,
+        NoopDisplay,
+        store_on(&backing),
+    );
+    let mut comp = pair_comp(&mut app, &sh, 0x24);
+    let st_ok = comp_cmd(&mut app, &sh, &mut comp, "open_status");
+    assert!(
+        st_ok.contains("can_save=1"),
+        "healthy device before write fault must report can_save=1, got: {st_ok}"
+    );
+
+    // Flip real store write failure while `fault_mode` stays `None` and `storage_ok` stays `true`.
+    app.storage.3.set(true);
+    let arm = comp_cmd(&mut app, &sh, &mut comp, "sos_arm");
+    assert!(arm.contains("ok sos_countdown"), "sos_arm failed: {arm}");
+    sh.now.set(sh.now.get() + 11_000);
+    app.poll();
+    assert!(app.open_sos().is_distress_active());
+    assert!(app.open_sos().is_ephemeral_sos());
+    assert!(app.fault_mode.is_none());
+
+    let st_unsaved = comp_cmd(&mut app, &sh, &mut comp, "open_status");
+    assert!(
+        st_unsaved.contains("arm=active") && st_unsaved.contains("can_save=0"),
+        "unsaved ephemeral SOS MUST report can_save=0 in open_status, got: {st_unsaved}"
+    );
+    let dr = comp_cmd(&mut app, &sh, &mut comp, "sos_drop_responder");
+    assert!(
+        dr.contains("ok sos_responder_dropped") && dr.contains("can_save=0"),
+        "unsaved ephemeral SOS MUST report can_save=0 in sos_drop_responder, got: {dr}"
+    );
+}
+
+/// Real failing store (`St.3 = true`) on SOS CANCEL followed by a real restart
+/// (`@duet` 1798790231014): SOS activates and saves cleanly to flash, then writes fail before
+/// `sos_cancel`. `sos_cancel` replies `ok sos_cancelled unsaved`, `open_status` reports
+/// `cancel_save=unsaved` AND `can_save=0`, and after rebooting from the same store backing the
+/// SOS resumes active on boot.
+#[test]
+fn paired_phone_sos_unsaved_cancel_with_failing_store_reports_can_save_zero_and_resumes_on_restart()
+{
+    let backing = Rc::new(RefCell::new(HashMap::new()));
+    backing
+        .borrow_mut()
+        .insert("region.bin".to_string(), std::vec![1u8]);
+    let sh1 = Rc::new(Sh::default());
+    let mut app1 = BenchApp::init_persistent(
+        "T-DECK",
+        NodeRole::Client,
+        Bus(sh1.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh1.clone()),
+        Rng([0x73; 32], 0),
+        Clk(sh1.clone()),
+        Led,
+        NoopDisplay,
+        store_on(&backing),
+    );
+    let mut comp = pair_comp(&mut app1, &sh1, 0x25);
+
+    // 1. Start SOS while storage is healthy -> persists cleanly to `open_sos.bin`.
+    let arm = comp_cmd(&mut app1, &sh1, &mut comp, "sos_arm");
+    assert!(
+        arm.contains("ok sos_countdown") && arm.contains("can_save=1"),
+        "healthy START must report can_save=1, got: {arm}"
+    );
+    sh1.now.set(sh1.now.get() + 11_000);
+    app1.poll();
+    assert!(app1.open_sos().is_distress_active());
+    assert!(app1.open_sos().has_active_on_disk());
+    assert!(!app1.open_sos().is_ephemeral_sos());
+
+    // 2. Now flash writes fail while `fault_mode == None` and `storage_ok == true`.
+    app1.storage.3.set(true);
+    let cx = comp_cmd(&mut app1, &sh1, &mut comp, "sos_cancel");
+    assert_eq!(
+        cx, "ok sos_cancelled unsaved",
+        "unsaved cancel must reply ok sos_cancelled unsaved, got: {cx}"
+    );
+    assert!(!app1.open_sos().is_distress_active());
+    assert!(app1.open_sos().has_active_on_disk());
+
+    let st_after = comp_cmd(&mut app1, &sh1, &mut comp, "open_status");
+    assert!(
+        st_after.contains("cancel_save=unsaved") && st_after.contains("can_save=0"),
+        "unsaved cancel MUST report cancel_save=unsaved AND can_save=0 in open_status, got: {st_after}"
+    );
+
+    // 3. Real reboot from the same store backing: because the cancel could not be saved to
+    //    `open_sos.bin`, the SOS resumes active on boot!
+    drop(app1);
+    let sh2 = Rc::new(Sh::default());
+    let app2 = BenchApp::init_persistent(
+        "T-DECK",
+        NodeRole::Client,
+        Bus(sh2.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh2.clone()),
+        Rng([0x74; 32], 0),
+        Clk(sh2.clone()),
+        Led,
+        NoopDisplay,
+        store_on(&backing),
+    );
+    assert!(
+        app2.open_sos().is_distress_active(),
+        "after an unsaved cancel, rebooting from the same store MUST resume the active SOS"
+    );
+}
