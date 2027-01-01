@@ -22,6 +22,11 @@ use crate::wire::{
 pub const MAX_SKIPPED_KEYS: usize = 16;
 /// Maximum ratchet step jump allowed in a single inbound frame (`RFC-0003 §3.3`).
 pub const MAX_SKIP_ADVANCE: u16 = 32;
+/// Minimum Noise_IK Msg1 body length (after `HEADER_LEN + 1 B stage`): `re(32) + enc(rs)(48) + tag(16)`.
+pub const NOISE_IK_MSG1_MIN_LEN: usize = 32 + 48 + 16;
+/// Exact RFC-0003 §6.4 (`R-01`) open-rescue Msg1 body length (after `HEADER_LEN + 1 B stage`):
+/// `re(32) + enc(rs)(48) + enc(ed_pub(32) || sig(64))(112)`.
+pub const OPEN_RESCUE_MSG1_LEN: usize = 32 + 48 + 96 + 16;
 
 const DOMAIN_DM_DATA: u16 = 0x0001;
 const DOMAIN_ACK_RECEIPT: u16 = 0x0003;
@@ -426,7 +431,8 @@ impl NoiseHandshake {
         if imm_hdr_20.len() != 20 {
             return Err(CryptoError::TruncatedFrame);
         }
-        if self.initiator || self.stage != HandshakeStage::Init || msg.len() < 32 + 48 + 96 + 16 {
+        if self.initiator || self.stage != HandshakeStage::Init || msg.len() != OPEN_RESCUE_MSG1_LEN
+        {
             return Err(CryptoError::InvalidHandshakeState);
         }
         let mut re = [0u8; 32];
@@ -580,7 +586,8 @@ impl NoiseHandshake {
         msg: &[u8],
         payload_out: &mut [u8],
     ) -> Result<usize, CryptoError> {
-        if self.initiator || self.stage != HandshakeStage::Init || msg.len() < 32 + 48 + 16 {
+        if self.initiator || self.stage != HandshakeStage::Init || msg.len() < NOISE_IK_MSG1_MIN_LEN
+        {
             return Err(CryptoError::InvalidHandshakeState);
         }
         let mut re = [0u8; 32];
