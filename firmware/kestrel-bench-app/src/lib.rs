@@ -2173,8 +2173,14 @@ const RESCUER_FIRST_DM_FLOOR_MS: u64 = 90_000;
 /// configured home differs from rendezvous, e.g. `EU868_G1`).
 pub const DEFAULT_RENDEZVOUS_SCAN_WINDOW_MS: u32 = 5_000;
 /// Default R-07 Part 2 RX-only rendezvous listen-scan period (`22 s`, coprime to `30 s` DISTRESS
-/// burst cadence: `64.9%` catch <= 3 min, `90.7%` <= 10 min, median `60 s`, `p90 = 8 min`).
+/// burst cadence).
 pub const DEFAULT_RENDEZVOUS_SCAN_PERIOD_MS: u32 = 22_000;
+/// Post-home-TX hold-off window (`2.5 s`) before entering an off-home rendezvous listen-scan so
+/// the local G1 node stays on home long enough to receive `ACK_RECEIPT` and `DM_HS_MSG2` replies.
+const RENDEZVOUS_SCAN_POST_TX_HOLDOFF_MS: u64 = 2_500;
+/// Bounded maximum RX-in-progress deferral (`1.4 s`, > full 255 B EU868 G3 `1,283 ms` frame) on
+/// scan entry and exit so in-flight LoRa packets complete without letting noise pin the radio.
+const RENDEZVOUS_SCAN_RX_DEFER_MAX_MS: u64 = 1_400;
 
 /// Single configurable timing setting for R-07 Part 2 off-home RX-only rendezvous listen-scan.
 ///
@@ -3157,6 +3163,7 @@ pub struct BenchApp<
     open_inbox: OpenInboxRing<4>,
     open_distress_relay_hour_start_ms: u64,
     open_distress_relay_used_ms: u64,
+    open_text_relay_used_ms: u64,
     open_interrogate_hour_start_ms: u64,
     open_interrogate_used_ms: u64,
     open_rec_state: u8,
@@ -3183,6 +3190,8 @@ pub struct BenchApp<
     rendezvous_scan_active: bool,
     rendezvous_scan_next_ms: u64,
     rendezvous_scan_until_ms: u64,
+    /// Timestamp of most recent home-channel LoRa TX (used to hold off scan entry for replies).
+    last_home_tx_ms: u64,
 }
 
 impl<B: Sx126xBus, C: SerialConsole, G: CryptoRng, T: MonotonicClock, L: StatusLed>
@@ -3572,6 +3581,7 @@ impl<
             open_inbox: const { OpenInboxRing::new() },
             open_distress_relay_hour_start_ms: boot_ms,
             open_distress_relay_used_ms: 0,
+            open_text_relay_used_ms: 0,
             open_interrogate_hour_start_ms: boot_ms,
             open_interrogate_used_ms: 0,
             open_rec_state: 0,
@@ -3591,6 +3601,7 @@ impl<
             rendezvous_scan_active: false,
             rendezvous_scan_next_ms: 0,
             rendezvous_scan_until_ms: 0,
+            last_home_tx_ms: 0,
         }
     }
 
@@ -8201,10 +8212,21 @@ impl<
         if !self.ble_only && !self.region_configured && !sos_assumed_rf_ok {
             return;
         }
+        // Review #2: Never preempt an active RX-only rendezvous listen-scan for an ordinary home
+        // TX while SX1262 is mid-frame receiving on the rendezvous frequency (bounded 1.4 s cap).
+        let defer_home_for_rdv_rx = self.rendezvous_scan_active
+            && !self.ble_only
+            && now
+                < self
+                    .rendezvous_scan_until_ms
+                    .saturating_add(RENDEZVOUS_SCAN_RX_DEFER_MAX_MS)
+            && self.radio.is_rx_active();
         let ready_idx = select_ready_tx_slot(
             &self.tx_queue,
             now,
-            (self.ble_only || self.region_configured) && !self.rescue_attempt.rf_stay_off_home,
+            (self.ble_only || self.region_configured)
+                && !self.rescue_attempt.rf_stay_off_home
+                && !defer_home_for_rdv_rx,
         );
         if let Some(idx) = ready_idx {
             let mut copy = [0u8; LORA_MAX_FRAME_LEN];
@@ -8469,7 +8491,17 @@ impl<
                     } else {
                         None
                     };
-                    if !self.ensure_sos_rendezvous_configured(preset) {
+                    let retune_ok = if tx_class.is_sos_any() {
+                        self.ensure_sos_rendezvous_configured(preset)
+                    } else {
+                        // R-07 Part 2 / R2 off-home relay: preserve operator's home TX drive
+                        // (clamped <= preset max) rather than auto-boosting relays to full power.
+                        let home_drive = self
+                            .pre_sos_lora_restore
+                            .map_or(self.lora_cfg.tx_power_dbm, |(p, _)| p);
+                        self.ensure_sos_rendezvous_configured_capped_drive(preset, Some(home_drive))
+                    };
+                    if !retune_ok {
                         let _ = self.node.rollback_relay_grant(frame, relay_grant);
                         return;
                     }
@@ -8498,6 +8530,12 @@ impl<
                         } else if sos_slot_preset.is_some() {
                             self.record_sos_rendezvous_tx_ms(now, sos_airtime_ms);
                         } else {
+                            // Review #1: Hold off entering off-home listen-scan after home TX that
+                            // may elicit a reply (`ACK_RECEIPT`, `DM_HS_MSG2`, `SKD_DM`); one-way
+                            // periodic `BEACON` broadcasts expect no reply.
+                            if !tag.starts_with("BEACON") && !tag.starts_with("BOOT_BEACON") {
+                                self.last_home_tx_ms = now;
+                            }
                             self.node.record_tx_airtime(frame.len());
                             if tx_class.is_recovery_reply() {
                                 self.node.record_recovery_reply_tx_airtime(frame.len());
@@ -9711,6 +9749,12 @@ impl<
         match self.radio.configure(&next_cfg) {
             Ok(()) => {
                 self.lora_cfg = next_cfg;
+                if let Some((ref mut orig_tx_pwr, _)) = self.pre_sos_lora_restore {
+                    *orig_tx_pwr = drive_dbm;
+                }
+                if let Some(ref mut saved_home) = self.rescue_attempt.saved_home_lora {
+                    saved_home.tx_power_dbm = drive_dbm;
+                }
                 self.radio_ready = true;
                 true
             }
@@ -18877,6 +18921,14 @@ impl<
         let p_ms = u64::from(self.rendezvous_scan_timing.period_ms);
         if self.rendezvous_scan_active {
             if now >= self.rendezvous_scan_until_ms {
+                // Review #2: Never chop an in-flight tail DISTRESS frame on scan exit; defer up
+                // to the bounded `RENDEZVOUS_SCAN_RX_DEFER_MAX_MS` (`1.4 s`) ceiling.
+                let defer_cap = self
+                    .rendezvous_scan_until_ms
+                    .saturating_add(RENDEZVOUS_SCAN_RX_DEFER_MAX_MS);
+                if now < defer_cap && self.radio.is_rx_active() {
+                    return;
+                }
                 let win_start = self.rendezvous_scan_until_ms.saturating_sub(w_ms);
                 self.exit_rendezvous_scan(now);
                 self.rendezvous_scan_next_ms =
@@ -18889,17 +18941,33 @@ impl<
             return;
         }
         if now >= self.rendezvous_scan_next_ms {
+            // Review #1: Stay on home while awaiting a Noise_IK Msg2 (`pending_hs`), while inside
+            // the `2.5 s` post-home-TX reply hold-off window, or when a home TX is already due.
+            let awaiting_reply = self.pending_hs.is_some()
+                || (self.last_home_tx_ms > 0
+                    && now.saturating_sub(self.last_home_tx_ms)
+                        < RENDEZVOUS_SCAN_POST_TX_HOLDOFF_MS);
             let home_tx_due = self.tx_queue.iter().any(|s| {
                 s.used
                     && !s.tx_class.is_sos_any()
                     && s.sos_target == SOS_TARGET_NONE
                     && now >= s.send_at_ms
             });
-            if home_tx_due {
+            if awaiting_reply || home_tx_due {
+                return;
+            }
+            // Review #2: Never chop an in-flight home frame on scan entry (bounded `1.4 s` cap).
+            let entry_defer_cap = self
+                .rendezvous_scan_next_ms
+                .saturating_add(RENDEZVOUS_SCAN_RX_DEFER_MAX_MS);
+            if now < entry_defer_cap && self.radio.is_rx_active() {
                 return;
             }
             let preset = self.region.sos_rendezvous();
-            if self.ensure_sos_rendezvous_configured(preset) {
+            let home_drive = self
+                .pre_sos_lora_restore
+                .map_or(self.lora_cfg.tx_power_dbm, |(p, _)| p);
+            if self.ensure_sos_rendezvous_configured_capped_drive(preset, Some(home_drive)) {
                 self.rendezvous_scan_active = true;
                 self.rendezvous_scan_until_ms = now.saturating_add(w_ms);
                 self.rendezvous_scan_next_ms = now.saturating_add(p_ms);
@@ -20041,13 +20109,25 @@ impl<
     /// regulatory PA drive clamp). Fails closed (`radio_ready = false`, `RADIO FAULT`) on
     /// `radio.configure()` error (`F-09`).
     fn ensure_sos_rendezvous_configured(&mut self, preset: SosRendezvousPreset) -> bool {
+        self.ensure_sos_rendezvous_configured_capped_drive(preset, None)
+    }
+
+    fn ensure_sos_rendezvous_configured_capped_drive(
+        &mut self,
+        preset: SosRendezvousPreset,
+        drive_cap_dbm: Option<i8>,
+    ) -> bool {
         if self.pre_sos_lora_restore.is_none() {
             self.pre_sos_lora_restore =
                 Some((self.lora_cfg.tx_power_dbm, self.lora_cfg.preamble_syms));
         }
-        let target_drive = self
+        let max_drive = self
             .rf_power
             .clamp_drive_for_max_tx_dbm(preset.max_tx_power_dbm);
+        let target_drive = match drive_cap_dbm {
+            Some(cap) => max_drive.min(cap),
+            None => max_drive,
+        };
         let need_retune = self.lora_cfg.frequency_hz != preset.frequency_hz
             || self.lora_cfg.spreading_factor != preset.spreading_factor
             || (self.lora_cfg.bandwidth_khz - preset.bandwidth_khz).abs() > 0.1
@@ -20491,6 +20571,7 @@ impl<
         if now.saturating_sub(self.open_distress_relay_hour_start_ms) >= 3_600_000 {
             self.open_distress_relay_hour_start_ms = now;
             self.open_distress_relay_used_ms = 0;
+            self.open_text_relay_used_ms = 0;
         }
         if now.saturating_sub(self.open_interrogate_hour_start_ms) >= 3_600_000 {
             self.open_interrogate_hour_start_ms = now;
@@ -20693,17 +20774,20 @@ impl<
             }
         }
 
-        // 6. Drain priority-queued Open relays (strictly subject to region-set & 10% DISTRESS cap).
-        //    R2 (`RFC-0004 §4.3`): `DISTRESS`-family relays ALWAYS bind to the active region's
-        //    immutable SOS rendezvous preset (airtime, 10% relay cap, and TX frequency), never the
-        //    home channel (e.g. `EU868_G1` relays on `869.525 MHz` under G3's 10% / 360 s/hr cap).
+        // 6. Drain priority-queued Open relays (strictly subject to region-set & 10% cap).
+        //    R2 (`RFC-0004 §4.3`): On off-rendezvous regions (`EU868_G1`), `DISTRESS`-family
+        //    relays bind to the immutable SOS rendezvous preset (`869.525 MHz`, 10% / 360 s/hr
+        //    ledger) at the operator's home drive (clamped <= preset max, no power boost); on
+        //    home==rendezvous regions (`US915`/`AU915`/`EU868_G3`), they keep the unchanged normal
+        //    relay path. Non-distress `TEXT`/`URGENT` relays track their own home airtime counter
+        //    (`open_text_relay_used_ms`) so G3 SOS relays never starve G1 home text relays.
         if !self.is_tx_blocked_region_unset() && !self.open_sos.is_leaf_forced() {
             if let Some(relay) = self.open_sos.pop_next_relay() {
                 let is_distress_relay = !matches!(
                     relay.tier(),
                     OpenRelayTier::UrgentOrInterrogate | OpenRelayTier::Text
                 );
-                if is_distress_relay && !self.ble_only {
+                if is_distress_relay && !self.ble_only && self.home_differs_from_rendezvous() {
                     let res = self.current_distress_rf_resolution_readonly(now);
                     let preset_opt = match res {
                         DistressRfResolution::RegionRendezvous { preset, .. }
@@ -20757,8 +20841,13 @@ impl<
                     } else {
                         u64::from(self.node.lora_airtime_ms(relay.frame_bytes().len()).max(1))
                     };
+                    let used_ms = if is_distress_relay {
+                        self.open_distress_relay_used_ms
+                    } else {
+                        self.open_text_relay_used_ms
+                    };
                     if distress_relay_budget_allows(
-                        self.open_distress_relay_used_ms,
+                        used_ms,
                         est_airtime_ms,
                         regional_budget_ms.max(36_000),
                     ) {
@@ -20773,9 +20862,14 @@ impl<
                             )
                         };
                         if queued {
-                            self.open_distress_relay_used_ms = self
-                                .open_distress_relay_used_ms
-                                .saturating_add(est_airtime_ms);
+                            if is_distress_relay {
+                                self.open_distress_relay_used_ms = self
+                                    .open_distress_relay_used_ms
+                                    .saturating_add(est_airtime_ms);
+                            } else {
+                                self.open_text_relay_used_ms =
+                                    self.open_text_relay_used_ms.saturating_add(est_airtime_ms);
+                            }
                         }
                     }
                 }
