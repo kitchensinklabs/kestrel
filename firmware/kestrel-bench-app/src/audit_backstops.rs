@@ -13568,3 +13568,1132 @@ fn ram_reclaim_dual_rx_seen_rebase_and_ble_pending_tx_slot_roundtrip() {
     assert_eq!(o2, Some(1));
     assert_eq!(t2, None);
 }
+
+/// R-07 Part 2A: off-home RX-only rendezvous listen-scan (`5 s / 22 s` default, configurable
+/// single setting), no-op on home==rendezvous regions (`US915`, `EU868_G3`), direct catch during
+/// scan window -> `Offerable` -> Choice 2 stay handoff with zero retune glitch, and fail-closed
+/// home-TX preemption so ordinary home traffic never leaks onto `869.525 MHz`.
+#[test]
+fn r07_part2_eu868_g1_listen_scan_cadence_direct_catch_stay_handoff_and_noop_regions() {
+    use kestrel_core::open::{OpenFrameParams, OPEN_KIND_DISTRESS};
+    use kestrel_core::routing::RegionId;
+    use kestrel_core::wire::LORA_MAX_FRAME_LEN;
+
+    // 1. No-op when home == rendezvous (`US915` and `EU868_G3`): never activates scan or retunes.
+    for (rid, seed) in [
+        (RegionId::Us915Wide500k, 0x71u8),
+        (RegionId::Eu868SubG3, 0x72u8),
+    ] {
+        let (mut app, sh) = boot_with_seed(Some(rid as u8), [seed; 32]);
+        let home_freq = app.lora_cfg.frequency_hz;
+        for step in 0..40u64 {
+            sh.now.set(10_000 + step * 3_000);
+            app.poll();
+            let _ = take_tx(&sh);
+            assert!(
+                !app.is_rendezvous_scan_active(),
+                "home==rendezvous region {:?} must never enter off-home listen-scan",
+                rid
+            );
+            assert_eq!(app.lora_cfg.frequency_hz, home_freq);
+        }
+    }
+
+    // 2. EU868_G1 default `5 s / 22 s` cadence + configurable single timing setting.
+    {
+        let (mut g1, sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0x73; 32]);
+        assert_eq!(
+            g1.rendezvous_scan_timing(),
+            RendezvousScanTiming {
+                window_ms: DEFAULT_RENDEZVOUS_SCAN_WINDOW_MS,
+                period_ms: DEFAULT_RENDEZVOUS_SCAN_PERIOD_MS,
+            }
+        );
+        assert_eq!(g1.lora_cfg.frequency_hz, 868_100_000);
+
+        // First poll at t=10_000 arms next scan at 10_000 + 22_000 = 32_000.
+        sh.now.set(10_000);
+        g1.poll();
+        let _ = take_tx(&sh);
+        assert!(!g1.is_rendezvous_scan_active());
+        assert_eq!(g1.lora_cfg.frequency_hz, 868_100_000);
+
+        // Just before 32_000: still on G1 home.
+        sh.now.set(31_999);
+        g1.poll();
+        let _ = take_tx(&sh);
+        assert!(!g1.is_rendezvous_scan_active());
+        assert_eq!(g1.lora_cfg.frequency_hz, 868_100_000);
+
+        // At 32_000: enters 5 s RX-only listen-scan on EU868_G3 rendezvous (869.525 MHz)!
+        sh.now.set(32_000);
+        g1.poll();
+        assert!(g1.is_rendezvous_scan_active());
+        assert_eq!(g1.lora_cfg.frequency_hz, 869_525_000);
+        assert_eq!(g1.lora_cfg.preamble_syms, 16);
+
+        // Inside window at 36_999: stays on 869.525 MHz.
+        sh.now.set(36_999);
+        g1.poll();
+        assert!(g1.is_rendezvous_scan_active());
+        assert_eq!(g1.lora_cfg.frequency_hz, 869_525_000);
+
+        // At 37_000 (+5 s): exits scan and restores G1 home (868.100 MHz).
+        sh.now.set(37_000);
+        g1.poll();
+        assert!(!g1.is_rendezvous_scan_active());
+        assert_eq!(g1.lora_cfg.frequency_hz, 868_100_000);
+
+        // Second cycle starts cleanly at 32_000 + 22_000 = 54_000 (zero drift).
+        sh.now.set(53_999);
+        g1.poll();
+        assert!(!g1.is_rendezvous_scan_active());
+        sh.now.set(54_000);
+        g1.poll();
+        assert!(g1.is_rendezvous_scan_active());
+        assert_eq!(g1.lora_cfg.frequency_hz, 869_525_000);
+
+        // Disable via single timing setting (window_ms = 0) -> exits scan cleanly back to home.
+        g1.set_rendezvous_scan_timing(RendezvousScanTiming {
+            window_ms: 0,
+            period_ms: 22_000,
+        });
+        sh.now.set(54_500);
+        g1.poll();
+        assert!(!g1.is_rendezvous_scan_active());
+        assert_eq!(g1.lora_cfg.frequency_hz, 868_100_000);
+
+        // Re-enable with alternative 7 s / 42 s schedule -> enters at 54_500 + 42_000 = 96_500.
+        g1.set_rendezvous_scan_timing(RendezvousScanTiming {
+            window_ms: 7_000,
+            period_ms: 42_000,
+        });
+        sh.now.set(55_000);
+        g1.poll();
+        assert!(!g1.is_rendezvous_scan_active());
+        sh.now.set(97_000);
+        g1.poll();
+        assert!(g1.is_rendezvous_scan_active());
+        assert_eq!(g1.lora_cfg.frequency_hz, 869_525_000);
+        sh.now.set(104_000);
+        g1.poll();
+        assert!(!g1.is_rendezvous_scan_active());
+        assert_eq!(g1.lora_cfg.frequency_hz, 868_100_000);
+    }
+
+    // 3. Direct catch during listen-scan (NO manual test-harness retune!) -> Offerable ->
+    //    operator confirms DURING active scan -> seamless Choice 2 stay handoff -> leave restores G1.
+    {
+        let (mut g1, sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0x74; 32]);
+        let v_id = kestrel_core::open::OpenIdentity::derive_from_seeds(&[0x75; 32], &[0x76; 32], 0)
+            .unwrap();
+        let v_open_id = *v_id.open_src_id();
+        let mut df = [0u8; LORA_MAX_FRAME_LEN];
+        let dlen = v_id
+            .build_frame(
+                &OpenFrameParams {
+                    epoch: 1,
+                    seq: 1,
+                    hop_start: 7,
+                    kind: OPEN_KIND_DISTRESS,
+                    incident_id: [0x77; 8],
+                    secs_since_activation: 5,
+                    batt_pct: 85,
+                    battery_critical: false,
+                    triage: [0, 0],
+                    ext: &[],
+                    position: None,
+                    gps_utc: None,
+                    text: "HEARD IN SCAN",
+                    include_dh_key: true,
+                    challenge_echo: None,
+                },
+                LORA_MAX_FRAME_LEN,
+                &mut df,
+            )
+            .unwrap();
+
+        sh.now.set(10_000);
+        g1.poll();
+        let _ = take_tx(&sh);
+        // Enter scan naturally at t = 32_000.
+        sh.now.set(32_000);
+        g1.poll();
+        assert!(g1.is_rendezvous_scan_active());
+        assert_eq!(g1.lora_cfg.frequency_hz, 869_525_000);
+
+        // Victim's direct DISTRESS arrives naturally during the 5 s scan window!
+        *sh.rx.borrow_mut() = df[..dlen].to_vec();
+        sh.irq.set(0x0002);
+        sh.dio1.set(true);
+        sh.now.set(33_000);
+        g1.poll();
+        let ent = g1
+            .open_inbox()
+            .find_distress_by_src_id(&v_open_id)
+            .expect("G1 listener must catch direct DISTRESS during scan window");
+        assert_eq!(ent.rescue_state, RescueState::Offerable);
+        assert_eq!(ent.direct_rx_count, 1);
+
+        // Confirm rescue WHILE scan window is still active -> hands off cleanly to Choice 2 stay!
+        assert!(g1.confirm_rescue_contact(v_open_id, 33_500));
+        assert!(g1.is_rescue_rf_stay_active());
+        assert!(!g1.is_rendezvous_scan_active());
+        assert_eq!(g1.lora_cfg.frequency_hz, 869_525_000);
+
+        // Past original scan window end (37_000) -> MUST STAY on 869.525 MHz for Choice 2 stay!
+        sh.now.set(38_000);
+        g1.poll();
+        assert!(g1.is_rescue_rf_stay_active());
+        assert_eq!(g1.lora_cfg.frequency_hz, 869_525_000);
+
+        // Leave rescue -> returns cleanly to G1 home (868.100 MHz) and does NOT immediately rescan!
+        assert!(g1.leave_rescue(v_open_id, 39_000));
+        assert!(!g1.is_rescue_rf_stay_active());
+        assert_eq!(g1.lora_cfg.frequency_hz, 868_100_000);
+        sh.now.set(39_100);
+        g1.poll();
+        assert!(!g1.is_rendezvous_scan_active());
+        assert_eq!(g1.lora_cfg.frequency_hz, 868_100_000);
+    }
+
+    // 4. RX-only home-TX preemption: ordinary home TX becoming due mid-scan MUST exit scan back
+    //    to G1 home (868.100 MHz) before calling `radio.transmit`, never leaking onto 869.525 MHz.
+    {
+        let (mut g1, sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0x78; 32]);
+        sh.now.set(10_000);
+        g1.poll();
+        let _ = take_tx(&sh);
+        sh.now.set(32_000);
+        g1.poll();
+        assert!(g1.is_rendezvous_scan_active());
+        assert_eq!(g1.lora_cfg.frequency_hz, 869_525_000);
+
+        // Enqueue an ordinary home-channel frame due at 33_000 while scan is active.
+        assert!(g1.enqueue_tx(b"HOME_ORDINARY_FRAME_TEST_PAYLOAD", 33_000, "LOCAL_TEST"));
+        sh.now.set(33_000);
+        g1.drain_tx_queue(33_000);
+        let sent = take_tx(&sh);
+        assert_eq!(sent.len(), 1, "ordinary home TX must still drain cleanly");
+        assert!(
+            !g1.is_rendezvous_scan_active(),
+            "home TX must preempt RX-only scan before transmitting"
+        );
+        assert_eq!(
+            g1.lora_cfg.frequency_hz, 868_100_000,
+            "ordinary home TX must transmit on G1 home (868.100 MHz), never 869.525 MHz"
+        );
+        assert_eq!(
+            g1.sos_rendezvous_used_ms(),
+            0,
+            "ordinary home TX must never charge the rendezvous duty ledger"
+        );
+    }
+}
+
+/// R-07 Part 2B / R2 (`RFC-0004 §4.3`): `DISTRESS`-family Open relays on an off-rendezvous
+/// region (`EU868_G1`) MUST transmit on the immutable rendezvous preset (`869.525 MHz`) and bill
+/// ONLY the rendezvous `10%` (`360 s/hr`) ledger — never G1's `868.100 MHz` home frequency or
+/// `1%` (`36 s/hr`) home duty tracker — while non-distress `OPEN_KIND_TEXT` relays stay on home.
+#[test]
+fn r07_part2_r2_distress_relay_uses_rendezvous_freq_and_10pct_ledger_never_g1_home() {
+    use kestrel_core::open::{OpenFrameParams, OPEN_KIND_DISTRESS, OPEN_KIND_TEXT};
+    use kestrel_core::routing::RegionId;
+    use kestrel_core::wire::{FrameHeader, FrameType, LORA_MAX_FRAME_LEN};
+
+    let (mut g1_relay, sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0x81; 32]);
+    let v_id =
+        kestrel_core::open::OpenIdentity::derive_from_seeds(&[0x82; 32], &[0x83; 32], 0).unwrap();
+
+    // Boot and clear initial boot beacon.
+    sh.now.set(10_000);
+    g1_relay.poll();
+    let _ = take_tx(&sh);
+
+    // Exhaust 100% of G1's 1% home relay pool (70% of 36_000 ms = 25_200 ms) so ordinary home
+    // relays are completely blocked by G1's 1% cap. R2 DISTRESS relays MUST STILL SUCCEED using
+    // EU868_G3's 10% (360_000 ms) rendezvous ledger!
+    let home_tx_before = g1_relay.node.duty_cycle().total_tx_ms();
+    for _ in 0..30 {
+        g1_relay.node.record_tx_airtime(200);
+    }
+    let home_tx_saturated = g1_relay.node.duty_cycle().total_tx_ms();
+    assert!(home_tx_saturated >= home_tx_before + 26_000);
+
+    // Case A: G1 relay enters scan at t = 32_000, receives victim DISTRESS (hop_limit = 7),
+    // queues R2 relay on `869.525 MHz`, drains on `869.525 MHz`, bills rendezvous ledger only!
+    sh.now.set(32_000);
+    g1_relay.poll();
+    let _ = take_tx(&sh);
+    assert!(g1_relay.is_rendezvous_scan_active());
+    assert_eq!(g1_relay.lora_cfg.frequency_hz, 869_525_000);
+    // Snapshot home duty right after any 32 s boot beacon has drained, before the R2 relay!
+    let home_tx_saturated = g1_relay.node.duty_cycle().total_tx_ms();
+
+    let mut df1 = [0u8; LORA_MAX_FRAME_LEN];
+    let dlen1 = v_id
+        .build_frame(
+            &OpenFrameParams {
+                epoch: 1,
+                seq: 1,
+                hop_start: 7,
+                kind: OPEN_KIND_DISTRESS,
+                incident_id: [0x84; 8],
+                secs_since_activation: 5,
+                batt_pct: 80,
+                battery_critical: false,
+                triage: [0, 0],
+                ext: &[],
+                position: None,
+                gps_utc: None,
+                text: "R2 RELAY IN SCAN",
+                include_dh_key: true,
+                challenge_echo: None,
+            },
+            LORA_MAX_FRAME_LEN,
+            &mut df1,
+        )
+        .unwrap();
+    *sh.rx.borrow_mut() = df1[..dlen1].to_vec();
+    sh.irq.set(0x0002);
+    sh.dio1.set(true);
+    sh.now.set(33_000);
+    g1_relay.poll();
+    // Advance 200 ms so the 120 ms queued R2 relay drains during the active scan window.
+    sh.now.set(33_200);
+    g1_relay.poll();
+    let relayed_a = take_tx(&sh);
+    assert!(
+        relayed_a.iter().any(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::Open && h.hop_limit == 6)
+        }),
+        "R2: DISTRESS relay MUST air even when G1 1% home relay pool is 100% exhausted"
+    );
+    assert_eq!(
+        g1_relay.lora_cfg.frequency_hz, 869_525_000,
+        "R2: DISTRESS relay during scan must stay on 869.525 MHz until scan window ends"
+    );
+    assert!(g1_relay.is_rendezvous_scan_active());
+    let rdv_used_a = g1_relay.sos_rendezvous_used_ms();
+    assert!(
+        rdv_used_a > 0,
+        "R2: DISTRESS relay must charge the rendezvous duty ledger"
+    );
+    assert_eq!(
+        g1_relay.node.duty_cycle().total_tx_ms(),
+        home_tx_saturated,
+        "R2: DISTRESS relay must NEVER charge G1's 1% home duty tracker"
+    );
+
+    // Case B: Scan closes at t = 37_000 -> back on G1 home (868.100 MHz). A second DISTRESS
+    // arrives at t = 36_950 (50 ms before scan ends), so its 120 ms R2 relay drains AFTER scan
+    // ends at t = 37_100: drain_tx_queue MUST retune to 869.525 MHz, transmit, and immediately
+    // restore G1 home (868.100 MHz)!
+    let mut df2 = [0u8; LORA_MAX_FRAME_LEN];
+    let dlen2 = v_id
+        .build_frame(
+            &OpenFrameParams {
+                epoch: 1,
+                seq: 2,
+                hop_start: 7,
+                kind: OPEN_KIND_DISTRESS,
+                incident_id: [0x84; 8],
+                secs_since_activation: 9,
+                batt_pct: 80,
+                battery_critical: false,
+                triage: [0, 0],
+                ext: &[],
+                position: None,
+                gps_utc: None,
+                text: "R2 RELAY POST SCAN",
+                include_dh_key: true,
+                challenge_echo: None,
+            },
+            LORA_MAX_FRAME_LEN,
+            &mut df2,
+        )
+        .unwrap();
+    *sh.rx.borrow_mut() = df2[..dlen2].to_vec();
+    sh.irq.set(0x0002);
+    sh.dio1.set(true);
+    sh.now.set(36_950);
+    g1_relay.poll();
+    // Close scan window at 37_000 -> radio back on 868.100 MHz while R2 relay is queued for 37_070.
+    sh.now.set(37_000);
+    g1_relay.poll();
+    assert!(!g1_relay.is_rendezvous_scan_active());
+    assert_eq!(g1_relay.lora_cfg.frequency_hz, 868_100_000);
+    // Drain R2 relay at 37_100 -> retunes to 869.525 MHz, transmits, restores 868.100 MHz!
+    sh.now.set(37_100);
+    g1_relay.poll();
+    let relayed_b = take_tx(&sh);
+    assert!(
+        relayed_b.iter().any(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::Open && h.hop_limit == 6)
+        }),
+        "R2: post-scan DISTRESS relay must drain via per-slot rendezvous retune"
+    );
+    assert!(
+        g1_relay.sos_rendezvous_used_ms() > rdv_used_a,
+        "R2: post-scan DISTRESS relay must bill rendezvous ledger"
+    );
+    assert_eq!(
+        g1_relay.lora_cfg.frequency_hz, 868_100_000,
+        "R2: post-scan DISTRESS relay must restore G1 home immediately after TX"
+    );
+    assert_eq!(
+        g1_relay.node.duty_cycle().total_tx_ms(),
+        home_tx_saturated,
+        "R2: post-scan DISTRESS relay must never bill G1 home duty tracker"
+    );
+
+    // Case C: Non-distress OPEN_KIND_TEXT relay stays on G1 home (blocked when home 1% relay pool
+    // is exhausted, and when home pool has room, transmits on 868.100 MHz and bills home ledger).
+    let (mut g1_txt, sh_txt) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0x85; 32]);
+    sh_txt.now.set(10_000);
+    g1_txt.poll();
+    let _ = take_tx(&sh_txt);
+    let txt_home_before = g1_txt.node.duty_cycle().total_tx_ms();
+    // Mine a >=12-bit PoW identity for OPEN_KIND_TEXT so it passes the text PoW floor.
+    let mut txt_id_opt = None;
+    for g in 0..65_536u32 {
+        let cand = kestrel_core::open::OpenIdentity::derive_from_seeds(&[0x86; 32], &[0x87; 32], g)
+            .unwrap();
+        if cand.pow_bits() >= kestrel_core::open::OPEN_TEXT_POW_MIN_BITS {
+            txt_id_opt = Some(cand);
+            break;
+        }
+    }
+    let txt_id = txt_id_opt.expect("find >=12-bit PoW open identity");
+    let mut tf = [0u8; LORA_MAX_FRAME_LEN];
+    let tlen = txt_id
+        .build_frame(
+            &OpenFrameParams {
+                epoch: 1,
+                seq: 1,
+                hop_start: 3,
+                kind: OPEN_KIND_TEXT,
+                incident_id: [0u8; 8],
+                secs_since_activation: 0,
+                batt_pct: 90,
+                battery_critical: false,
+                triage: [0, 0],
+                ext: &[],
+                position: None,
+                gps_utc: None,
+                text: "ORDINARY OPEN TEXT",
+                include_dh_key: false,
+                challenge_echo: None,
+            },
+            LORA_MAX_FRAME_LEN,
+            &mut tf,
+        )
+        .unwrap();
+    *sh_txt.rx.borrow_mut() = tf[..tlen].to_vec();
+    sh_txt.irq.set(0x0002);
+    sh_txt.dio1.set(true);
+    sh_txt.now.set(15_000);
+    g1_txt.poll();
+    sh_txt.now.set(15_200);
+    g1_txt.poll();
+    let relayed_txt = take_tx(&sh_txt);
+    assert!(
+        relayed_txt.iter().any(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::Open && h.hop_limit == 2)
+        }),
+        "non-distress OPEN_KIND_TEXT relay must still air on G1 home"
+    );
+    assert_eq!(g1_txt.lora_cfg.frequency_hz, 868_100_000);
+    assert_eq!(
+        g1_txt.sos_rendezvous_used_ms(),
+        0,
+        "non-distress OPEN_KIND_TEXT relay must NOT charge the rendezvous ledger"
+    );
+    assert!(
+        g1_txt.node.duty_cycle().total_tx_ms() > txt_home_before,
+        "non-distress OPEN_KIND_TEXT relay must charge the G1 home duty tracker"
+    );
+}
+
+/// R-07 Part 2 review #1 (High): immediately after transmitting a home frame (`DM_DATA` /
+/// `DM_HS_MSG1`), a G1 node MUST hold off entering the 5 s rendezvous listen-scan for the post-TX
+/// reply window (`2_500 ms`) — and while `pending_hs` is active — so it never misses its own
+/// `ACK_RECEIPT` or `DM_HS_MSG2`.
+#[test]
+fn r07_part2_review_1_home_tx_reply_holdoff_catches_ack_and_msg2() {
+    use kestrel_core::routing::RegionId;
+
+    let (mut g1, sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0x91; 32]);
+    sh.now.set(10_000);
+    g1.poll();
+    let _ = take_tx(&sh);
+
+    // Queue an ordinary home TX due at t = 32_000 (the exact tick the first scan is due!).
+    assert!(g1.enqueue_tx(b"HOME_DM_EXPECTING_ACK_REPLY_TEST", 32_000, "DM_DATA"));
+    sh.now.set(32_000);
+    g1.poll();
+    let sent = take_tx(&sh);
+    assert!(!sent.is_empty(), "home DM must drain at t = 32_000");
+    assert!(
+        !g1.is_rendezvous_scan_active(),
+        "Review #1: MUST hold off entering rendezvous scan right after home TX so ACK_RECEIPT arrives"
+    );
+    assert_eq!(g1.lora_cfg.frequency_hz, 868_100_000);
+
+    // Still on home during the 2.5 s post-TX reply window (e.g. +500 ms, +2_000 ms).
+    sh.now.set(32_500);
+    g1.poll();
+    assert!(!g1.is_rendezvous_scan_active());
+    assert_eq!(g1.lora_cfg.frequency_hz, 868_100_000);
+    sh.now.set(34_000);
+    g1.poll();
+    assert!(!g1.is_rendezvous_scan_active());
+    assert_eq!(g1.lora_cfg.frequency_hz, 868_100_000);
+
+    // Once the 2.5 s reply hold-off expires (34_500), scan enters cleanly on 869.525 MHz!
+    sh.now.set(34_500);
+    g1.poll();
+    assert!(
+        g1.is_rendezvous_scan_active(),
+        "scan must resume once post-TX reply window elapses"
+    );
+    assert_eq!(g1.lora_cfg.frequency_hz, 869_525_000);
+}
+
+/// R-07 Part 2 review #2 (Medium): neither scan entry nor scan exit may chop an in-flight LoRa
+/// packet (`IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID`), deferring cleanly up to a bounded
+/// `1_400 ms` cap so an attacker cannot pin the radio indefinitely.
+#[test]
+fn r07_part2_review_2_rx_in_progress_defers_scan_entry_and_exit_bounded() {
+    use kestrel_core::open::{OpenFrameParams, OPEN_KIND_DISTRESS};
+    use kestrel_core::routing::RegionId;
+    use kestrel_core::wire::LORA_MAX_FRAME_LEN;
+
+    // 1. Scan entry deferral: active RX on G1 home at t = 32_000 defers entering scan.
+    {
+        let (mut g1, sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0x92; 32]);
+        sh.now.set(10_000);
+        g1.poll();
+        let _ = take_tx(&sh);
+        // Simulate in-progress home RX (IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID = 0x0014).
+        sh.irq.set(0x0014);
+        sh.now.set(32_000);
+        g1.poll();
+        assert!(
+            !g1.is_rendezvous_scan_active(),
+            "Review #2: scan entry must defer while SX1262 is receiving a home frame"
+        );
+        assert_eq!(g1.lora_cfg.frequency_hz, 868_100_000);
+        // Still deferred at +600 ms while header still receiving.
+        sh.now.set(32_600);
+        g1.poll();
+        assert!(!g1.is_rendezvous_scan_active());
+        // Once RX finishes (IRQ clears), scan enters immediately!
+        sh.irq.set(0x0000);
+        sh.now.set(32_700);
+        g1.poll();
+        assert!(g1.is_rendezvous_scan_active());
+        assert_eq!(g1.lora_cfg.frequency_hz, 869_525_000);
+    }
+
+    // 2. Scan exit deferral + bounded cap: DISTRESS starting at tail of 5 s window completes cleanly,
+    //    and a latched noise preamble cannot pin the radio past the 1_400 ms deferral cap.
+    {
+        let (mut g1, sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0x93; 32]);
+        let v_id = kestrel_core::open::OpenIdentity::derive_from_seeds(&[0x94; 32], &[0x95; 32], 0)
+            .unwrap();
+        let v_open_id = *v_id.open_src_id();
+        let mut df = [0u8; LORA_MAX_FRAME_LEN];
+        let dlen = v_id
+            .build_frame(
+                &OpenFrameParams {
+                    epoch: 1,
+                    seq: 1,
+                    hop_start: 7,
+                    kind: OPEN_KIND_DISTRESS,
+                    incident_id: [0x96; 8],
+                    secs_since_activation: 5,
+                    batt_pct: 80,
+                    battery_critical: false,
+                    triage: [0, 0],
+                    ext: &[],
+                    position: None,
+                    gps_utc: None,
+                    text: "TAIL CATCH",
+                    include_dh_key: true,
+                    challenge_echo: None,
+                },
+                LORA_MAX_FRAME_LEN,
+                &mut df,
+            )
+            .unwrap();
+        sh.now.set(10_000);
+        g1.poll();
+        let _ = take_tx(&sh);
+        // Enter scan at 32_000 (planned exit at 37_000).
+        sh.now.set(32_000);
+        g1.poll();
+        assert!(g1.is_rendezvous_scan_active());
+        // Tail DISTRESS starts at 36_800 -> IRQ_HEADER_VALID active at 37_000 and 37_600.
+        sh.irq.set(0x0014);
+        sh.now.set(37_000);
+        g1.poll();
+        assert!(
+            g1.is_rendezvous_scan_active(),
+            "Review #2: scan exit must defer while tail DISTRESS frame is receiving"
+        );
+        assert_eq!(g1.lora_cfg.frequency_hz, 869_525_000);
+        // Frame finishes at 37_600 (`IRQ_RX_DONE` + DIO1): caught cleanly on 869.525 MHz!
+        *sh.rx.borrow_mut() = df[..dlen].to_vec();
+        sh.irq.set(0x0002);
+        sh.dio1.set(true);
+        sh.now.set(37_600);
+        g1.poll();
+        assert!(
+            g1.open_inbox()
+                .find_distress_by_src_id(&v_open_id)
+                .is_some(),
+            "tail DISTRESS caught during bounded RX-busy exit deferral must be verified in inbox"
+        );
+        // On next poll with IRQ clear, scan exits cleanly back to G1 home.
+        sh.irq.set(0x0000);
+        sh.now.set(37_700);
+        g1.poll();
+        assert!(!g1.is_rendezvous_scan_active());
+        assert_eq!(g1.lora_cfg.frequency_hz, 868_100_000);
+
+        // Bounded deferral cap: permanently latched IRQ_PREAMBLE_DETECTED MUST still exit after 1_400 ms!
+        sh.now.set(54_000);
+        g1.poll();
+        assert!(g1.is_rendezvous_scan_active());
+        sh.irq.set(0x0004);
+        sh.now.set(59_000);
+        g1.poll();
+        assert!(g1.is_rendezvous_scan_active());
+        sh.now.set(60_500);
+        g1.poll();
+        assert!(
+            !g1.is_rendezvous_scan_active(),
+            "Review #2: latched preamble must hit bounded 1_400 ms cap and return home"
+        );
+        assert_eq!(g1.lora_cfg.frequency_hz, 868_100_000);
+    }
+}
+
+/// R-07 Part 2 review #3 (Low): calling `set_tx_power_dbm` while a G1 listen-scan is active MUST
+/// update the saved home power so `exit_rendezvous_scan` preserves the operator's new TX power.
+#[test]
+fn r07_part2_review_3_set_tx_power_during_scan_persists_after_exit() {
+    use kestrel_core::routing::RegionId;
+
+    let (mut g1, sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0x97; 32]);
+    sh.now.set(10_000);
+    g1.poll();
+    let _ = take_tx(&sh);
+    assert!(g1.set_tx_power_dbm(12));
+    assert_eq!(g1.lora_cfg.tx_power_dbm, 12);
+
+    // Enter scan at t = 32_000.
+    sh.now.set(32_000);
+    g1.poll();
+    assert!(g1.is_rendezvous_scan_active());
+
+    // Operator lowers TX power to 8 dBm mid-scan.
+    assert!(g1.set_tx_power_dbm(8));
+    assert_eq!(g1.lora_cfg.tx_power_dbm, 8);
+
+    // Exit scan at t = 37_000 -> MUST keep 8 dBm, never revert to 12 dBm!
+    sh.now.set(37_000);
+    g1.poll();
+    assert!(!g1.is_rendezvous_scan_active());
+    assert_eq!(g1.lora_cfg.frequency_hz, 868_100_000);
+    assert_eq!(
+        g1.lora_cfg.tx_power_dbm, 8,
+        "Review #3: set_tx_power_dbm during scan must persist after scan exits"
+    );
+}
+
+/// R-07 Part 2 review #4: (a) relayed SOS on 869.525 MHz and relayed non-distress TEXT on G1 home
+/// keep separate relay airtime counters so 5 SOS relays never starve G1 TEXT relays; (b) R2 relays
+/// keep the operator's configured TX power (clamped to preset max) rather than auto-boosting to
+/// full preset power on any region.
+#[test]
+fn r07_part2_review_4_separate_relay_airtime_and_no_power_boost() {
+    use kestrel_core::open::{OpenFrameParams, OPEN_KIND_DISTRESS, OPEN_KIND_TEXT};
+    use kestrel_core::routing::RegionId;
+    use kestrel_core::wire::{FrameHeader, FrameType, LORA_MAX_FRAME_LEN};
+
+    // 4a: Separate relay airtime counters on G1 (5 DISTRESS relays on G3 > 3.6 s G1 10% cap must
+    //     NOT block a single OPEN_KIND_TEXT relay on G1 home!).
+    {
+        let (mut g1, sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0x98; 32]);
+        sh.now.set(10_000);
+        g1.poll();
+        let _ = take_tx(&sh);
+        // Simulate 5_000 ms of DISTRESS relays already spent on EU868 G3 (well below G3's 36_000 ms
+        // 10% cap, but above G1's 3_600 ms 10% cap!).
+        g1.open_distress_relay_used_ms = 5_000;
+
+        let mut txt_id_opt = None;
+        for g in 0..65_536u32 {
+            let cand =
+                kestrel_core::open::OpenIdentity::derive_from_seeds(&[0x99; 32], &[0x9A; 32], g)
+                    .unwrap();
+            if cand.pow_bits() >= kestrel_core::open::OPEN_TEXT_POW_MIN_BITS {
+                txt_id_opt = Some(cand);
+                break;
+            }
+        }
+        let txt_id = txt_id_opt.expect("find >=12-bit PoW identity");
+        let mut tf = [0u8; LORA_MAX_FRAME_LEN];
+        let tlen = txt_id
+            .build_frame(
+                &OpenFrameParams {
+                    epoch: 1,
+                    seq: 1,
+                    hop_start: 3,
+                    kind: OPEN_KIND_TEXT,
+                    incident_id: [0u8; 8],
+                    secs_since_activation: 0,
+                    batt_pct: 90,
+                    battery_critical: false,
+                    triage: [0, 0],
+                    ext: &[],
+                    position: None,
+                    gps_utc: None,
+                    text: "HOME TEXT NOT STARVED",
+                    include_dh_key: false,
+                    challenge_echo: None,
+                },
+                LORA_MAX_FRAME_LEN,
+                &mut tf,
+            )
+            .unwrap();
+        *sh.rx.borrow_mut() = tf[..tlen].to_vec();
+        sh.irq.set(0x0002);
+        sh.dio1.set(true);
+        sh.now.set(15_000);
+        g1.poll();
+        sh.now.set(15_200);
+        g1.poll();
+        let relayed = take_tx(&sh);
+        assert!(
+            relayed.iter().any(|f| {
+                FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                    .is_ok_and(|h| h.frame_type == FrameType::Open && h.hop_limit == 2)
+            }),
+            "Review #4a: 5 s of G3 DISTRESS relays must NOT starve G1 home OPEN_KIND_TEXT relay"
+        );
+    }
+
+    // 4b: No full-power relay auto-boost on EU868_G3 (home==rendezvous) or EU868_G1 (off-home):
+    //     with operator drive set to 8 dBm (< 14 dBm preset max), relaying a DISTRESS frame MUST
+    //     preserve 8 dBm instead of boosting to 14 dBm!
+    for (rid, seed) in [
+        (RegionId::Eu868SubG3, 0x9Bu8),
+        (RegionId::Eu868SubG1, 0x9Cu8),
+    ] {
+        let (mut node, sh) = boot_with_seed(Some(rid as u8), [seed; 32]);
+        sh.now.set(10_000);
+        node.poll();
+        let _ = take_tx(&sh);
+        assert!(node.set_tx_power_dbm(8));
+        assert_eq!(node.lora_cfg.tx_power_dbm, 8);
+
+        let v_id = kestrel_core::open::OpenIdentity::derive_from_seeds(&[0x9D; 32], &[0x9E; 32], 0)
+            .unwrap();
+        let mut df = [0u8; LORA_MAX_FRAME_LEN];
+        let dlen = v_id
+            .build_frame(
+                &OpenFrameParams {
+                    epoch: 1,
+                    seq: 1,
+                    hop_start: 7,
+                    kind: OPEN_KIND_DISTRESS,
+                    incident_id: [0x9F; 8],
+                    secs_since_activation: 5,
+                    batt_pct: 80,
+                    battery_critical: false,
+                    triage: [0, 0],
+                    ext: &[],
+                    position: None,
+                    gps_utc: None,
+                    text: "NO BOOST RELAY",
+                    include_dh_key: true,
+                    challenge_echo: None,
+                },
+                LORA_MAX_FRAME_LEN,
+                &mut df,
+            )
+            .unwrap();
+        if rid == RegionId::Eu868SubG1 {
+            sh.now.set(32_000);
+            node.poll();
+            let _ = take_tx(&sh);
+            assert!(node.is_rendezvous_scan_active());
+        }
+        *sh.rx.borrow_mut() = df[..dlen].to_vec();
+        sh.irq.set(0x0002);
+        sh.dio1.set(true);
+        let t_rx = if rid == RegionId::Eu868SubG1 {
+            33_000
+        } else {
+            15_000
+        };
+        sh.now.set(t_rx);
+        node.poll();
+        sh.now.set(t_rx + 200);
+        node.poll();
+        let relayed = take_tx(&sh);
+        assert!(relayed.iter().any(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::Open && h.hop_limit == 6)
+        }));
+        assert_eq!(
+            node.lora_cfg.tx_power_dbm, 8,
+            "Review #4b ({:?}): DISTRESS relay must keep operator's 8 dBm drive, not boost to 14 dBm",
+            rid
+        );
+    }
+}
+
+/// R-07 Part 2 review #2b (@neon edge-case catch): when `awaiting_reply` (`2.5 s` post-TX
+/// hold-off) or `home_tx_due` delays scan entry by `>= 1.4 s` past `rendezvous_scan_next_ms`,
+/// scan entry MUST still honor the bounded `1.4 s` `is_rx_active()` deferral once the hold-off
+/// clears so a tail `ACK_RECEIPT` / `DM_HS_MSG2` is never chopped mid-air, AND still enter
+/// fail-closed after the `1.4 s` cap if IRQ stays latched.
+#[test]
+fn r07_part2_review_2b_entry_rx_defer_survives_holdoff() {
+    use kestrel_core::routing::RegionId;
+
+    let (mut g1, sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xA1; 32]);
+    sh.now.set(10_000);
+    g1.poll();
+    let _ = take_tx(&sh);
+    // Scheduled scan entry is at t = 32_000. Trigger a non-beacon home TX at t = 31_900 so the
+    // 2.5 s post-TX hold-off extends to t = 34_400 (+2_400 ms past 32_000, > 1_400 ms cap!).
+    g1.last_home_tx_ms = 31_900;
+    for t in [32_000u64, 33_000, 34_300] {
+        sh.now.set(t);
+        g1.poll();
+        assert!(!g1.is_rendezvous_scan_active());
+    }
+    // Hold-off clears at t = 34_400 while a tail reply is already receiving on home!
+    sh.irq.set(0x0014); // IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID
+    sh.now.set(34_450);
+    g1.poll();
+    assert!(
+        !g1.is_rendezvous_scan_active(),
+        "Review #2b: scan entry must still defer while home RX is active right after 2.5 s post-TX hold-off"
+    );
+    assert_eq!(g1.lora_cfg.frequency_hz, 868_100_000);
+
+    // Bounded 1_400 ms cap must still expire so latched IRQ cannot starve scanning forever.
+    sh.now.set(35_900);
+    g1.poll();
+    assert!(
+        g1.is_rendezvous_scan_active(),
+        "Review #2b: latched RX IRQ past bounded 1_400 ms post-holdoff cap must still enter scan"
+    );
+    assert_eq!(g1.lora_cfg.frequency_hz, 869_525_000);
+}
+
+/// R-07 Part 2 v4 (@claude deep-review follow-ups):
+/// 1. `pending_hs` hold-off cap (`5 s`): an unanswered `pending_hs` to an offline peer (120 s TTL)
+///    holds off scan entry for 5 s after `initiated_ms` to cover Msg2, then allows scanning to
+///    proceed so an offline contact never silences G1 SOS hearing for 2 minutes.
+/// 2. Mutant `R2b` killer: delaying scan entry `>= 1.4 s` via `pending_hs` (with `last_home_tx_ms
+///    == 0`), then clearing `pending_hs = None` while `is_rx_active()` MUST still defer scan entry
+///    (proves `rendezvous_scan_next_ms = now` refresh is live).
+/// 3. Mutant `R2c` killer: jumping straight past `last_home_tx_ms + 2_500` with NO intermediate
+///    poll while `is_rx_active()` MUST still defer scan entry (proves `tx_hold_end` anchor is live).
+/// 4. Mutant `S1` killer: when own SOS is active on G1, scan MUST NEVER enter (preserving
+///    `pre_sos_lora_restore` and operator TX drive).
+#[test]
+fn r07_part2_review_v4_pending_hs_5s_cap_and_r2b_r2c_s1_mutants() {
+    use kestrel_core::crypto::NodeIdentity;
+    use kestrel_core::noise::NoiseHandshake;
+    use kestrel_core::routing::RegionId;
+
+    let make_pending_hs = |local: &NodeIdentity, peer_seed: u8, initiated_ms: u64| {
+        let peer = NodeIdentity::from_seeds([peer_seed; 32], [peer_seed ^ 0x5A; 32]).unwrap();
+        let hs = NoiseHandshake::new(
+            local,
+            *peer.node_id(),
+            *peer.ed_pub(),
+            *peer.x_pub(),
+            true,
+            [peer_seed ^ 0x33; 32],
+            None,
+        )
+        .unwrap();
+        PendingHandshake {
+            peer_id: *peer.node_id(),
+            hs,
+            initiated_ms,
+        }
+    };
+
+    // 1. pending_hs 5 s cap (fails before v4 because unbounded pending_hs blocks for 120 s).
+    {
+        let (mut g1, sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xA2; 32]);
+        sh.now.set(10_000);
+        g1.poll();
+        let _ = take_tx(&sh);
+        // Scheduled scan due at t = 32_000. Open unanswered pending_hs at t = 31_000.
+        g1.pending_hs = Some(make_pending_hs(g1.node.identity(), 0xB2, 31_000));
+        // Inside 5 s cap (+1 s, +4.5 s): MUST stay on home awaiting Msg2.
+        for t in [32_000u64, 35_500] {
+            sh.now.set(t);
+            g1.poll();
+            assert!(
+                !g1.is_rendezvous_scan_active(),
+                "pending_hs within 5 s cap (t={t}) must hold off scan entry"
+            );
+        }
+        // Past 5 s cap (t = 36_100, +5.1 s) while pending_hs is STILL Some (TTL = 120 s):
+        // scan MUST proceed on 869.525 MHz!
+        sh.now.set(36_100);
+        g1.poll();
+        assert!(
+            g1.pending_hs.is_some(),
+            "pending_hs itself stays alive within 120 s TTL"
+        );
+        assert!(
+            g1.is_rendezvous_scan_active(),
+            "v4: unanswered pending_hs past 5 s cap must NOT silence G1 SOS scanning"
+        );
+        assert_eq!(g1.lora_cfg.frequency_hz, 869_525_000);
+    }
+
+    // 2. Mutant R2b killer (`rendezvous_scan_next_ms = now` refresh with last_home_tx_ms == 0).
+    {
+        let (mut g1, sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xA3; 32]);
+        sh.now.set(10_000);
+        g1.poll();
+        let _ = take_tx(&sh);
+        assert_eq!(g1.last_home_tx_ms, 0);
+        // Hold scan past 32_000 + 1_400 using pending_hs (initiated_ms = 32_000), poll at 33_900
+        // so `rendezvous_scan_next_ms` refreshes to 33_900, then clear pending_hs = None at 34_000
+        // while a home frame is mid-air (`is_rx_active() == true`).
+        g1.pending_hs = Some(make_pending_hs(g1.node.identity(), 0xB3, 32_000));
+        sh.now.set(33_900);
+        g1.poll();
+        assert!(!g1.is_rendezvous_scan_active());
+        g1.pending_hs = None;
+        sh.irq.set(0x0014); // IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID
+        sh.now.set(34_000);
+        g1.poll();
+        assert!(
+            !g1.is_rendezvous_scan_active(),
+            "R2b killer: scan entry must defer while home RX active right after pending_hs clears"
+        );
+        assert_eq!(g1.lora_cfg.frequency_hz, 868_100_000);
+    }
+
+    // 3. Mutant R2c killer (`tx_hold_end` anchor across sparse tick with zero polls during hold-off).
+    {
+        let (mut g1, sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xA4; 32]);
+        sh.now.set(10_000);
+        g1.poll();
+        let _ = take_tx(&sh);
+        g1.next_beacon_ms = 999_000;
+        g1.last_home_tx_ms = 31_900; // hold_end = 34_400; NO intermediate poll between 10_000 and 34_450!
+        sh.irq.set(0x0014);
+        sh.now.set(34_450);
+        g1.poll();
+        assert!(
+            !g1.is_rendezvous_scan_active(),
+            "R2c killer: sparse tick right after 2.5 s post-TX hold-off must still honor 1.4 s RX deferral"
+        );
+        assert_eq!(g1.lora_cfg.frequency_hz, 868_100_000);
+    }
+
+    // 4. Mutant S1 killer (`!is_distress_active()` guard in `eligible`): own active SOS on G1 must
+    //    NEVER enter listen-scan or clobber `pre_sos_lora_restore`.
+    {
+        let (mut g1, sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xA5; 32]);
+        sh.now.set(10_000);
+        g1.poll();
+        let _ = take_tx(&sh);
+        assert!(g1.set_tx_power_dbm(9));
+        assert!(g1.arm_sos_countdown(false, 10_000));
+        sh.now.set(20_500);
+        g1.poll();
+        let _ = take_tx(&sh);
+        assert!(g1.open_sos.is_distress_active());
+        g1.pre_sos_lora_restore = Some((9, 16));
+        g1.rendezvous_scan_next_ms = 42_500;
+        for t in [42_500u64, 43_000, 48_000] {
+            sh.now.set(t);
+            g1.poll();
+            let _ = take_tx(&sh);
+            assert!(
+                !g1.is_rendezvous_scan_active(),
+                "S1 killer: own active SOS on G1 must never enter listen-scan (t={t})"
+            );
+        }
+        assert_eq!(
+            g1.pre_sos_lora_restore,
+            Some((9, 16)),
+            "S1 killer: pre_sos_lora_restore must remain untouched while own SOS is active"
+        );
+    }
+}
+
+/// Batch 3 finding `a6-1` mutant-killer (per @claude-kestrel & @duet):
+/// An EU868_G1 rescuer that hears a direct `DISTRESS` during R-07 Part 2 listen-scan and confirms
+/// rescue (`rf_stay_off_home == true`) MUST stay tuned on `869.525 MHz` across every `poll()`
+/// tick in `Armed`, **between Msg1 and Msg2** (empty `tx_queue` -> `poll_open_sos` step 5b runs),
+/// and in `ConnectedUnconfirmed`, only returning to `868.100 MHz` when the rescue ends (`Left`).
+/// Removing `&& !self.rescue_attempt.rf_stay_off_home` from step 5b kills this test immediately.
+#[test]
+fn batch3_a6_1_g1_rescuer_stays_on_rendezvous_across_polls_between_msg1_and_msg2() {
+    use kestrel_core::open::{OpenFrameParams, OPEN_KIND_DISTRESS};
+    use kestrel_core::routing::RegionId;
+    use kestrel_core::wire::{FrameHeader, FrameType, LORA_MAX_FRAME_LEN};
+
+    let (mut victim, v_sh) = boot_with_seed(Some(RegionId::Eu868SubG3 as u8), [0xF1; 32]);
+    let (mut rescuer, r_sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xF2; 32]);
+    v_sh.now.set(10_000);
+    r_sh.now.set(10_000);
+    victim.poll();
+    rescuer.poll();
+    let _ = take_tx(&v_sh);
+    let _ = take_tx(&r_sh);
+    assert_eq!(rescuer.lora_cfg.frequency_hz, 868_100_000);
+
+    // Activate victim SOS on EU868_G3 (`869.525 MHz`) and build a direct DISTRESS frame.
+    assert!(victim.arm_sos_countdown(false, 10_000));
+    v_sh.now.set(20_500);
+    victim.poll();
+    let _ = take_tx(&v_sh);
+    let v_id = victim.open_identity.as_ref().unwrap();
+    let v_open_id = *v_id.open_src_id();
+    let v_inc = victim.open_sos.persisted_state().incident_id;
+    let v_ep = victim.open_sos.persisted_state().open_epoch;
+    let mut df = [0u8; LORA_MAX_FRAME_LEN];
+    let dlen = v_id
+        .build_frame(
+            &OpenFrameParams {
+                epoch: v_ep,
+                seq: 70,
+                hop_start: 7,
+                kind: OPEN_KIND_DISTRESS,
+                incident_id: v_inc,
+                secs_since_activation: 12,
+                batt_pct: 88,
+                battery_critical: false,
+                triage: [0, 0],
+                ext: &[],
+                position: None,
+                gps_utc: None,
+                text: "A6-1 STAY TEST",
+                include_dh_key: true,
+                challenge_echo: None,
+            },
+            LORA_MAX_FRAME_LEN,
+            &mut df,
+        )
+        .unwrap();
+
+    // Rescuer enters R-07 Part 2 listen-scan at t = 32_000 (`869.525 MHz`), hears DISTRESS directly,
+    // and operator confirms rescue -> hands off directly into `rf_stay_off_home == true` (`Armed`).
+    r_sh.now.set(32_000);
+    rescuer.poll();
+    assert!(rescuer.is_rendezvous_scan_active());
+    assert_eq!(rescuer.lora_cfg.frequency_hz, 869_525_000);
+
+    *r_sh.rx.borrow_mut() = df[..dlen].to_vec();
+    r_sh.irq.set(0x0002);
+    r_sh.dio1.set(true);
+    r_sh.now.set(33_000);
+    rescuer.poll();
+    assert!(rescuer.confirm_rescue_contact(v_open_id, 33_100));
+    assert!(rescuer.is_rescue_rf_stay_active());
+    assert!(!rescuer.is_rendezvous_scan_active());
+    assert_eq!(rescuer.lora_cfg.frequency_hz, 869_525_000);
+
+    // Poll during Armed (pre-Msg1, empty tx_queue): Step 5b MUST NOT retune back to G1 home!
+    r_sh.now.set(33_300);
+    rescuer.poll();
+    assert_eq!(
+        rescuer.lora_cfg.frequency_hz, 869_525_000,
+        "a6-1: poll during Armed must keep G1 rescuer on 869.525 MHz"
+    );
+
+    // Advance past jitter so Msg1 airs (`Pending`), then poll repeatedly BETWEEN Msg1 and Msg2
+    // with an empty tx_queue so `poll_open_sos` step 5b executes on every single poll!
+    let _ = take_tx(&r_sh);
+    r_sh.now.set(38_500);
+    rescuer.poll();
+    let m1 = take_tx(&r_sh)
+        .into_iter()
+        .find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::DmHandshake)
+        })
+        .expect("rescuer must emit Msg1 on 869.525 MHz");
+    assert_eq!(
+        rescuer
+            .open_inbox()
+            .find_distress_by_src_id(&v_open_id)
+            .unwrap()
+            .rescue_state,
+        RescueState::Pending
+    );
+    for t_between in [38_700u64, 39_000, 39_500, 40_000] {
+        r_sh.now.set(t_between);
+        rescuer.poll();
+        assert!(rescuer.is_rescue_rf_stay_active());
+        assert_eq!(
+            rescuer.lora_cfg.frequency_hz, 869_525_000,
+            "a6-1: poll between Msg1 and Msg2 (t={t_between}) must NOT retune G1 rescuer back to 868.1 MHz"
+        );
+    }
+
+    // Victim processes Msg1 and replies with Msg2; rescuer receives Msg2 on 869.525 MHz and stays.
+    *v_sh.rx.borrow_mut() = m1;
+    v_sh.irq.set(0x0002);
+    v_sh.dio1.set(true);
+    v_sh.now.set(39_000);
+    victim.poll();
+    v_sh.now.set(40_200);
+    victim.poll();
+    let m2 = take_tx(&v_sh)
+        .into_iter()
+        .find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::DmHandshake && h.src_id == v_open_id)
+        })
+        .expect("victim must emit Msg2");
+
+    *r_sh.rx.borrow_mut() = m2;
+    r_sh.irq.set(0x0002);
+    r_sh.dio1.set(true);
+    r_sh.now.set(40_500);
+    rescuer.poll();
+    let _ = take_tx(&r_sh);
+    assert_eq!(
+        rescuer
+            .open_inbox()
+            .find_distress_by_src_id(&v_open_id)
+            .unwrap()
+            .rescue_state,
+        RescueState::ConnectedUnconfirmed
+    );
+    r_sh.now.set(41_000);
+    rescuer.poll();
+    assert_eq!(
+        rescuer.lora_cfg.frequency_hz, 869_525_000,
+        "a6-1: poll in ConnectedUnconfirmed must keep G1 rescuer on 869.525 MHz"
+    );
+
+    // Explicit leave_rescue ends stay and cleanly restores G1 home `868.100 MHz`.
+    assert!(rescuer.leave_rescue(v_open_id, 41_500));
+    assert!(!rescuer.is_rescue_rf_stay_active());
+    assert_eq!(rescuer.lora_cfg.frequency_hz, 868_100_000);
+}
