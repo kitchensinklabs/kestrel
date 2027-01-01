@@ -14806,3 +14806,185 @@ fn batch3_a6_4_v4_strict_seq_advance_staleness_eviction_periodic_replay_recordin
         );
     }
 }
+
+/// Batch 3 `a6 v5` (`@duet-two` 1798773501074 blocker fix, `@duet` 1798773524431):
+/// When a storage-fault `K_rec` incident resumes after a sender restart, it draws a fresh random
+/// 15-bit epoch (`0x8000 | rand15`) which ~50% of the time is LOWER than the previously observed
+/// `slot.open_epoch`. For order-exempt entries (`epoch >= 0x8000`), a DIFFERENT epoch on the same
+/// incident MUST count as fresh, resetting `(slot.open_epoch, slot.open_seq)` and advancing
+/// `rx_ms`, battery, and position so the live call never freezes or goes stale, while same-epoch
+/// non-advancing repeats still do NOT advance `rx_ms`.
+#[test]
+fn batch3_a6_4_v5_krec_restart_resume_lower_random_epoch_still_advances_freshness() {
+    use kestrel_core::open::{OpenIdentity, OpenPosition, OPEN_KIND_DISTRESS};
+
+    let k = OpenIdentity::derive_from_seeds(&[0xB5; 32], &[0xB6; 32], 0x8000_0020).unwrap();
+    let src_id = *k.open_src_id();
+    let ed_pub = *k.open_pub();
+    let x_pub = *k.open_x25519();
+    let real_inc = [0x42; 8];
+    let fake_inc = [0x43; 8];
+    let ep_boot1 = 0x8000 | 0x6000;
+    let ep_boot2_lower = 0x8000 | 0x1000;
+    let ep_fake = 0x8000 | 0x3000;
+
+    let mut inbox = OpenInboxRing::<4>::new();
+    // 1. Storage-fault K_rec incident starts on boot 1 with higher random epoch `(0xE000, 10)`.
+    inbox.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        src_id,
+        Some(&ed_pub),
+        Some(x_pub),
+        real_inc,
+        12,
+        10,
+        92,
+        Some(OpenPosition {
+            lat_e7: 370_000_000,
+            lon_e7: -1_220_000_000,
+            alt_m: 100,
+            acc_m: 10,
+            fix_age_s: 0,
+            src: 1,
+            precision_flags: 0,
+        }),
+        "BOOT1",
+        10_000,
+        true,
+        true,
+        Some((ep_boot1, 10)),
+    );
+    // 2. An unordered fake arrives at 20 s (`rx_ms = 20_000`).
+    inbox.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        src_id,
+        Some(&ed_pub),
+        Some(x_pub),
+        fake_inc,
+        12,
+        5,
+        90,
+        None,
+        "FAKE",
+        20_000,
+        true,
+        true,
+        Some((ep_fake, 1)),
+    );
+    // 3. Victim restarts in lasting storage fault and resumes SAME `real_inc` with a LOWER random
+    //    epoch `(0x9000, 1)` at 35 s -> MUST advance `rx_ms` to 35_000, update battery/position,
+    //    reset stored `(open_epoch, open_seq)` to `(0x9000, 1)`, and stay shown!
+    let pos2 = OpenPosition {
+        lat_e7: 370_010_000,
+        lon_e7: -1_220_010_000,
+        alt_m: 120,
+        acc_m: 8,
+        fix_age_s: 0,
+        src: 1,
+        precision_flags: 0,
+    };
+    let rep = inbox.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        src_id,
+        Some(&ed_pub),
+        Some(x_pub),
+        real_inc,
+        12,
+        15,
+        85,
+        Some(pos2),
+        "BOOT2 LOWER EPOCH",
+        35_000,
+        true,
+        true,
+        Some((ep_boot2_lower, 1)),
+    );
+    assert!(rep.alarm_active);
+    let slot = inbox
+        .iter()
+        .find(|s| s.used && s.incident_id == real_inc)
+        .expect("real_inc must remain in inbox");
+    assert_eq!(
+        slot.rx_ms, 35_000,
+        "a6 v5: K_rec restart resuming same incident with lower random epoch MUST advance rx_ms"
+    );
+    assert_eq!(slot.open_epoch, ep_boot2_lower);
+    assert_eq!(slot.open_seq, 1);
+    assert_eq!(slot.batt_pct, 85);
+    assert_eq!(slot.position, Some(pos2));
+
+    // 4. Same-epoch repeat `(0x9000, 1)` at 40 s MUST NOT advance `rx_ms`, while strictly higher
+    //    same-epoch `(0x9000, 2)` at 50 s DOES advance `rx_ms`!
+    let rep_dup = inbox.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        src_id,
+        Some(&ed_pub),
+        Some(x_pub),
+        real_inc,
+        12,
+        15,
+        85,
+        None,
+        "DUP",
+        40_000,
+        true,
+        true,
+        Some((ep_boot2_lower, 1)),
+    );
+    assert!(!rep_dup.alarm_active);
+    assert_eq!(
+        inbox
+            .iter()
+            .find(|s| s.used && s.incident_id == real_inc)
+            .unwrap()
+            .rx_ms,
+        35_000,
+        "a6 v5: same-epoch non-advancing repeat must still NOT advance rx_ms"
+    );
+    inbox.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        src_id,
+        Some(&ed_pub),
+        Some(x_pub),
+        real_inc,
+        12,
+        30,
+        84,
+        None,
+        "BOOT2 SEQ2",
+        50_000,
+        true,
+        true,
+        Some((ep_boot2_lower, 2)),
+    );
+    assert_eq!(
+        inbox
+            .iter()
+            .find(|s| s.used && s.incident_id == real_inc)
+            .unwrap()
+            .rx_ms,
+        50_000
+    );
+
+    // 5. A 2nd fake arriving at 55 s MUST evict `fake_inc` (rx_ms = 20 s), NOT resumed `real_inc` (50 s)!
+    inbox.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        src_id,
+        Some(&ed_pub),
+        Some(x_pub),
+        [0x44; 8],
+        12,
+        5,
+        90,
+        None,
+        "FAKE2",
+        55_000,
+        true,
+        true,
+        Some((0x8000 | 0x4000, 1)),
+    );
+    assert!(
+        inbox.iter().any(|s| s.used && s.incident_id == real_inc),
+        "a6 v5: resumed K_rec call with lower random epoch must stay shown when another fake arrives"
+    );
+}

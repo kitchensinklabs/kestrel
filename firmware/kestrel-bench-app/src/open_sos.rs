@@ -814,11 +814,26 @@ impl<const N: usize> OpenInboxRing<N> {
                     && slot.open_ed_pub == ed_pub
                     && slot.incident_id == incident_id
                 {
-                    // a6 v4 (`@duet` 1798772807522): only a strictly higher `(open_epoch, open_seq)`
-                    // counts as "heard" for both staleness time (`rx_ms`) and direct reception
-                    // count (`direct_rx_count`), direct or relayed.
+                    // a6 v4 + v5 (`@duet` 1798772807522 & 1798773524431, `@duet-two` 1798773501074):
+                    // Only a strictly higher `(open_epoch, open_seq)` counts as "heard" for both
+                    // staleness time (`rx_ms`) and direct reception count (`direct_rx_count`),
+                    // direct or relayed. For uncancelled order-exempt entries (`K_rec` random
+                    // `epoch >= 0x8000` or beacon-only `seq >= 0x8000_0000`), a different epoch on
+                    // the same incident counts as fresh (sender restart drawing new random counters)
+                    // and resets `(slot.open_epoch, slot.open_seq)`, while same-epoch non-advancing
+                    // repeats still return early without advancing `rx_ms`.
+                    let inc_or_slot_exempt = has_inc_order
+                        && (kestrel_node::open_sos::is_order_exempt(inc_epoch, inc_seq)
+                            || ((slot.open_epoch, slot.open_seq) != (0, 0)
+                                && kestrel_node::open_sos::is_order_exempt(
+                                    slot.open_epoch,
+                                    slot.open_seq,
+                                )));
+                    let exempt_epoch_restart =
+                        !slot.cancelled && inc_or_slot_exempt && inc_epoch != slot.open_epoch;
                     let seq_advanced = !has_inc_order
                         || (slot.open_epoch, slot.open_seq) == (0, 0)
+                        || exempt_epoch_restart
                         || (inc_epoch, inc_seq) > (slot.open_epoch, slot.open_seq);
                     if !seq_advanced {
                         report.alarm_active = false;
