@@ -2191,16 +2191,18 @@ async fn main(spawner: Spawner) {
         usb_cfg.max_power = 250;
         usb_cfg.max_packet_size_0 = 64;
 
-        static CONFIG_DESC: StaticCell<[u8; 256]> = StaticCell::new();
-        static BOS_DESC: StaticCell<[u8; 256]> = StaticCell::new();
+        // USB CDC-ACM emits a 67-75 B configuration descriptor and a 5 B BOS descriptor;
+        // sizing to 128 B / 64 B preserves >1.7x / 12x margin while reclaiming 320 B of .bss RAM.
+        static CONFIG_DESC: StaticCell<[u8; 128]> = StaticCell::new();
+        static BOS_DESC: StaticCell<[u8; 64]> = StaticCell::new();
         static CONTROL_BUF: StaticCell<[u8; 64]> = StaticCell::new();
         static CDC_STATE: StaticCell<CdcState> = StaticCell::new();
 
         let mut builder = UsbBuilder::new(
             usb_driver,
             usb_cfg,
-            CONFIG_DESC.init([0u8; 256]),
-            BOS_DESC.init([0u8; 256]),
+            CONFIG_DESC.init([0u8; 128]),
+            BOS_DESC.init([0u8; 64]),
             &mut [],
             CONTROL_BUF.init([0u8; 64]),
         );
