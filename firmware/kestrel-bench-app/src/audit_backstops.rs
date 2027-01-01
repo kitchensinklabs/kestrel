@@ -16262,7 +16262,6 @@ fn deep_review_f1_rescue_headlines_show_in_a_save_fault_and_unsaved_returns() {
 /// a new SOS MUST still reach a receiver that holds the cancel mark. The beacon-only incident id
 /// and seq are fixed, so only a saved new epoch tells the new SOS apart from the cancelled one.
 #[test]
-#[ignore = "needs double-fault v2's beacon-only inbox lift (neon-kestrel 7c89764); run once it is merged"]
 fn deep_review_e1_entropy_fault_new_sos_after_cancel_and_restart_is_still_shown() {
     let backing = Rc::new(RefCell::new(HashMap::new()));
     backing
@@ -22624,5 +22623,62 @@ fn rescuer_ack_without_active_sos_target_sends_ordinary_home_ack() {
             kestrel_node::DmSessionKind::OpenRescueResponder,
         ),
         "victim MUST accept rescuer's home-preset ACK and clear its pending rescue DM"
+    );
+}
+
+/// duet-two 1798777317424, end to end through the receiver's node check and inbox: a true
+/// double fault (no epoch can be saved) restarts beacon-only at BASE+1 under the same key and
+/// incident id, after a cancel at BASE+2. It MUST be shown again. Needs both the cancel-check
+/// skip (378d2fb) and double-fault v2's beacon-only inbox lift (7c89764).
+#[test]
+fn deep_review_df_base_plus_1_after_cancel_at_base_plus_2_is_shown_end_to_end() {
+    use kestrel_core::open::{OpenFrameParams, OpenIdentity, OPEN_KIND_DISTRESS_CANCEL};
+    use kestrel_node::open_sos::OPEN_TRNG_FAULT_SEQ_BASE as BASE;
+    let victim = OpenIdentity::derive_from_seeds(&[0x46; 32], &[0x46 ^ 0xA5; 32], 0).unwrap();
+    let mk = |kind: u8, seq: u32, secs: u32| -> Vec<u8> {
+        let params = OpenFrameParams {
+            epoch: 3,
+            seq,
+            hop_start: 7,
+            kind,
+            incident_id: [0x16; 8],
+            secs_since_activation: secs,
+            batt_pct: 70,
+            battery_critical: false,
+            triage: [0, 0],
+            ext: &[],
+            position: None,
+            gps_utc: None,
+            challenge_echo: None,
+            text: "",
+            include_dh_key: false,
+        };
+        let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+        let n = victim
+            .build_frame(&params, LORA_MAX_FRAME_LEN, &mut buf)
+            .unwrap();
+        buf[..n].to_vec()
+    };
+    let (mut rx, sh) = boot_with_seed(Some(1), [0xDD; 32]);
+    sh.now.set(1_000);
+    rf_rx(
+        &mut rx,
+        &sh,
+        &mk(kestrel_core::open::OPEN_KIND_DISTRESS, BASE + 1, 5),
+    );
+    assert!(rx.open_inbox.has_active_alarm(), "boot 1's SOS is heard");
+    sh.now.set(3_000);
+    rf_rx(&mut rx, &sh, &mk(OPEN_KIND_DISTRESS_CANCEL, BASE + 2, 7));
+    assert!(!rx.open_inbox.has_active_alarm(), "the cancel clears it");
+    // Boot 2: the counter starts again at BASE+1 under the same epoch, key and incident id.
+    sh.now.set(60_000);
+    rf_rx(
+        &mut rx,
+        &sh,
+        &mk(kestrel_core::open::OPEN_KIND_DISTRESS, BASE + 1, 2),
+    );
+    assert!(
+        rx.open_inbox.has_active_alarm(),
+        "a true double-fault boot 2 at BASE+1 after a cancel at BASE+2 MUST be shown"
     );
 }
