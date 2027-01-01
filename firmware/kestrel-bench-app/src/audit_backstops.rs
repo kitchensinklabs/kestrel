@@ -20059,6 +20059,7 @@ fn r07_part1_v4_b3_bounded_6b_yield_and_66s_starvation_scan() {
             incident_id: [0x22; 8],
             open_src_id: [0x33; 8],
             expiry_ms: 999_999,
+            last_hb_ms: 0,
             listen_hour_start_s: 0,
             flags: HOLD_FLAG_ACTIVE | HOLD_FLAG_OFF_HOME,
             listens_and_hb_seq: 0,
@@ -20413,6 +20414,7 @@ fn r07_part1_v4b_q1_rescue_evict_notifies_sender() {
             incident_id: [0xA0 + idx as u8; 8],
             open_src_id: [0xB0 + idx as u8; 8],
             expiry_ms: 999_999,
+            last_hb_ms: 0,
             listen_hour_start_s: 0,
             flags: HOLD_FLAG_ACTIVE | HOLD_FLAG_OFF_HOME,
             listens_and_hb_seq: 0,
@@ -20514,6 +20516,7 @@ fn r07_part1_v4b_q2_r4_pending_cap_inside_10s_listen_window() {
         incident_id: [0x22; 8],
         open_src_id: [0x33; 8],
         expiry_ms: 999_999,
+        last_hb_ms: 0,
         listen_hour_start_s: 0,
         flags: HOLD_FLAG_ACTIVE | HOLD_FLAG_OFF_HOME,
         listens_and_hb_seq: 0,
@@ -20694,4 +20697,288 @@ fn r07_part1_v4b_q3_same_epoch_boot_resume_hb_seq_non_collision() {
         0,
         "Q3: same-epoch boot-resume first HB must release the held DM"
     );
+}
+
+/// R-07 Part 1 v4c Q3 (failing-first): real `BenchApp::init_persistent` restart trace proving:
+/// 1. Within `60 s`: a second shared private group carrying the same `hb_seq6` stays deduped.
+/// 2. Real reboot where `node_epoch.bin` advances (`1 -> 2`) while `open_sos` failed to save
+///    (`St.5 = true`, identical `open_epoch`, `secs_since_activation`, and `hb_seq6` on Boot 2):
+///    Boot 2's fresh `GROUP_DATA` heartbeat arrives with `(epoch=2, seq>=1)`, passes
+///    `AuthReplayTable` and `KA-10` forward epoch-root advancement immediately, and v4c's `60 s`
+///    member-side window accepts it and releases the held DM.
+/// 3. Exact recorded Boot-1 heartbeat replayed `> 60 s` later is STILL refused by
+///    `AuthReplayTable` (`DropReason::Replay`) before reaching `on_sos_group_notice_rx`.
+/// 4. Real reboot where ALL flash writes fail (`St.3 = true`): device boots fail-closed into
+///    `EPOCH FAULT` (`lora_tx_enabled = false`, no private groups loaded — same as `main` today,
+///    so zero replay-rejected group frames), while `OpenSosEngine` remains independent.
+#[test]
+#[cfg(not(feature = "insecure-bench-group"))]
+fn r07_part1_v4c_q3_unsaved_restart_accepted_and_recorded_replay_refused() {
+    use kestrel_core::group::{GroupChannel, GroupMode};
+    use kestrel_core::noise::NoiseHandshake;
+    use kestrel_core::routing::RegionId;
+    use kestrel_core::wire::{FrameHeader, FrameType, LORA_MAX_FRAME_LEN};
+
+    let backing: Rc<RefCell<std::collections::HashMap<String, Vec<u8>>>> =
+        Rc::new(RefCell::new(std::collections::HashMap::new()));
+    backing.borrow_mut().insert(
+        "region.bin".to_string(),
+        std::vec![RegionId::Eu868SubG1 as u8],
+    );
+    let v1_sh = Rc::new(Sh::default());
+    let mut victim1 = BenchApp::init_persistent(
+        "T-DECK",
+        NodeRole::Client,
+        Bus(v1_sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(v1_sh.clone()),
+        Rng([0xA8; 32], 0),
+        Clk(v1_sh.clone()),
+        Led,
+        NoopDisplay,
+        St(
+            backing.clone(),
+            Cell::new(false),
+            Cell::new(storage::WipeFlushState::Complete),
+            Cell::new(false),
+            Cell::new(false),
+            Cell::new(false),
+        ),
+    );
+    let (mut member, m_sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xA9; 32]);
+    member.node.set_role(NodeRole::Leaf);
+    v1_sh.now.set(5_000);
+    victim1.poll();
+    m_sh.now.set(5_000);
+    member.poll();
+
+    let v_nid = *victim1.node.identity().node_id();
+    let m_nid = *member.node.identity().node_id();
+    let _ = victim1.node.keystore_mut().pin_peer(
+        m_nid,
+        *member.node.identity().ed_pub(),
+        *member.node.identity().x_pub(),
+    );
+    let _ = member.node.keystore_mut().pin_peer(
+        v_nid,
+        *victim1.node.identity().ed_pub(),
+        *victim1.node.identity().x_pub(),
+    );
+    let mut hi = NoiseHandshake::new(
+        member.node.identity(),
+        v_nid,
+        *victim1.node.identity().ed_pub(),
+        *victim1.node.identity().x_pub(),
+        true,
+        [0x71; 32],
+        None,
+    )
+    .unwrap();
+    let mut hr = NoiseHandshake::new(
+        victim1.node.identity(),
+        m_nid,
+        *member.node.identity().ed_pub(),
+        *member.node.identity().x_pub(),
+        false,
+        [0x72; 32],
+        None,
+    )
+    .unwrap();
+    let mut m1 = [0u8; 160];
+    let m1_l = hi.write_msg1(&[], &mut m1).unwrap();
+    let mut pt = [0u8; 32];
+    hr.read_msg1(&m1[..m1_l], &mut pt).unwrap();
+    let mut m2 = [0u8; 96];
+    let (m2_l, sr) = hr.write_msg2(&[], &mut m2).unwrap();
+    let (_, si) = hi.read_msg2(&m2[..m2_l], &mut pt).unwrap();
+    member.node.install_dm_session_at(v_nid, si, 5_000).unwrap();
+    victim1
+        .node
+        .install_dm_session_at(m_nid, sr, 5_000)
+        .unwrap();
+
+    // Install two shared private Mode A groups and persist `groups.bin` on victim1.
+    for (idx, g_seed, c_seed) in [(0usize, 0xE1u8, 0xE2u8), (1usize, 0xE3u8, 0xE4u8)] {
+        let gid = [g_seed; 32];
+        let mut gv = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+        gv.allow_member(v_nid).unwrap();
+        gv.allow_member(m_nid).unwrap();
+        gv.set_sender_chain(v_nid, [c_seed; 32]).unwrap();
+        let vg = victim1.node.install_group(gv).unwrap();
+        assert_eq!(vg, idx);
+        let (ep, ck, root) = victim1
+            .node
+            .group(vg)
+            .unwrap()
+            .sender_chain_full(&v_nid)
+            .unwrap();
+        let mut gm = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+        gm.allow_member(v_nid).unwrap();
+        gm.allow_member(m_nid).unwrap();
+        gm.set_sender_chain(m_nid, [c_seed ^ 0x11; 32]).unwrap();
+        gm.set_sender_chain_with_epoch(v_nid, ep, ck, root).unwrap();
+        let _ = member.node.install_group(gm).unwrap();
+    }
+    victim1.node.save_groups(&mut victim1.storage).unwrap();
+
+    assert!(victim1.arm_sos_countdown(false, 10_000));
+    v1_sh.now.set(20_500);
+    victim1.poll();
+    let _ = take_tx(&v1_sh);
+    let boot1_epoch = victim1.node.epoch();
+    let boot1_open_st = victim1.open_sos.persisted_state();
+    let inc_id = boot1_open_st.incident_id;
+    let open_pub = *victim1.open_identity.as_ref().unwrap().open_pub();
+
+    // Freeze `OPEN_SOS_STORAGE_KEY` writes (`St.5 = true`) so Boot 1 persists NO `open_sos` updates.
+    victim1.storage.5.set(true);
+
+    let build_hb_frame =
+        |vic: &mut BenchApp<Bus, Con, Rng, Clk, Led, NoopDisplay, St>, g_idx: usize, seq: u16| {
+            let notice = SosGroupNotice {
+                kind: SosGroupNoticeKind::Heartbeat,
+                incident_id: inc_id,
+                open_pub,
+                seq,
+                secs_since_activation: 180,
+                expiry_secs: DEFAULT_SOS_GROUP_NOTICE_EXPIRY_SECS,
+                off_home: true,
+                position: None,
+            };
+            let mut cbor = [0u8; MAX_SOS_GROUP_NOTICE_CBOR_LEN];
+            let clen = notice.encode_cbor(&mut cbor).unwrap();
+            let mut frame = [0u8; LORA_MAX_FRAME_LEN];
+            let n = vic
+                .node
+                .send_group(g_idx, &cbor[..clen], 3, false, &mut frame)
+                .unwrap();
+            assert!(FrameHeader::decode(&frame[..n], LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::GroupData));
+            frame[..n].to_vec()
+        };
+
+    // 1. Heartbeat #1 (notice.seq = 7) arrives on group 0 at t = 100_000.
+    let hb1_recorded = build_hb_frame(&mut victim1, 0, 7);
+    *m_sh.rx.borrow_mut() = hb1_recorded.clone();
+    m_sh.irq.set(0x0002);
+    m_sh.dio1.set(true);
+    m_sh.now.set(100_000);
+    member.poll();
+    let _ = take_tx(&m_sh);
+    assert!(member.sos_group.holds[0].has_hb_seen());
+    assert_eq!(member.sos_group.holds[0].last_hb_seq6(), 7);
+
+    // Hold a DM for victim at t = 101_000.
+    assert!(member.send_dm_to(v_nid, "HOLD_FOR_RESTART", 101_000));
+    assert_eq!(member.node.held_dm_count_for(&v_nid), 1);
+
+    // 2. Within 60 s (t = 105_000, 5 s later): group 1 carries the SAME heartbeat (`notice.seq = 7`).
+    //    MUST stay deduped and NOT release the held DM!
+    let hb1_group1_copy = build_hb_frame(&mut victim1, 1, 7);
+    *m_sh.rx.borrow_mut() = hb1_group1_copy;
+    m_sh.irq.set(0x0002);
+    m_sh.dio1.set(true);
+    m_sh.now.set(105_000);
+    member.poll();
+    let _ = take_tx(&m_sh);
+    assert_eq!(
+        member.node.held_dm_count_for(&v_nid),
+        1,
+        "v4c: same hb_seq6 arriving within 60 s (second shared group) must remain deduped"
+    );
+
+    // 3. REAL REBOOT #1: destroy victim1 and rebuild victim2 from `backing` (`open_sos` never
+    //    persisted any Boot-1 updates, while `node_epoch.bin` increments `boot1_epoch -> +1`).
+    drop(victim1);
+    let v2_sh = Rc::new(Sh::default());
+    v2_sh.now.set(1_000);
+    let mut victim2 = BenchApp::init_persistent(
+        "T-DECK",
+        NodeRole::Client,
+        Bus(v2_sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(v2_sh.clone()),
+        Rng([0xAA; 32], 0),
+        Clk(v2_sh.clone()),
+        Led,
+        NoopDisplay,
+        St(
+            backing.clone(),
+            Cell::new(false),
+            Cell::new(storage::WipeFlushState::Complete),
+            Cell::new(false),
+            Cell::new(false),
+            Cell::new(true), // `open_sos` still cannot save
+        ),
+    );
+    assert!(victim2.fault_mode.is_none());
+    assert_eq!(
+        victim2.node.epoch(),
+        boot1_epoch + 1,
+        "real reboot advances outer node_epoch.bin monotonically"
+    );
+    assert_eq!(
+        victim2.open_sos.persisted_state().secs_since_activation,
+        boot1_open_st.secs_since_activation,
+        "frozen open_sos did not advance persisted secs_since_activation across reboot"
+    );
+    // Boot 2 emits a REAL Mode A GROUP_DATA heartbeat (>60 s later, t = 280_000) carrying the
+    // exact same inner `notice.seq = 7` (`hb_seq6 = 7`) under outer `(epoch = boot1_epoch + 1, seq = 1)`.
+    let hb2_after_real_reboot = build_hb_frame(&mut victim2, 0, 7);
+    let hb2_hdr = FrameHeader::decode(&hb2_after_real_reboot, LORA_MAX_FRAME_LEN).unwrap();
+    assert_eq!(hb2_hdr.epoch, boot1_epoch + 1);
+    *m_sh.rx.borrow_mut() = hb2_after_real_reboot;
+    m_sh.irq.set(0x0002);
+    m_sh.dio1.set(true);
+    m_sh.now.set(280_000);
+    member.poll();
+    assert_eq!(
+        member.node.held_dm_count_for(&v_nid),
+        0,
+        "v4c Q3: real reboot heartbeat with identical hb_seq6 after >= 60 s MUST pass AuthReplayTable, KA-10, and 60 s dedup to release the held DM"
+    );
+
+    // 4. Recorded replay > 60 s later (t = 500_000): hold a new DM, then replay the exact
+    //    recorded `hb1_recorded` bytes. AuthReplayTable MUST refuse it before `on_sos_group_notice_rx`!
+    assert!(member.send_dm_to(v_nid, "MUST_STAY_HELD_ON_REPLAY", 490_000));
+    assert_eq!(member.node.held_dm_count_for(&v_nid), 1);
+    *m_sh.rx.borrow_mut() = hb1_recorded;
+    m_sh.irq.set(0x0002);
+    m_sh.dio1.set(true);
+    m_sh.now.set(500_000);
+    member.poll();
+    assert_eq!(
+        member.node.held_dm_count_for(&v_nid),
+        1,
+        "v4c replay check: recorded heartbeat replayed > 60 s later MUST still be refused by AuthReplayTable"
+    );
+
+    // 5. REAL REBOOT #2 (total flash write failure, `St.3 = true`): device boots fail-closed into
+    //    `EPOCH FAULT` (`lora_tx_enabled = false`, no private groups loaded — identical to main),
+    //    so it never emits stale-epoch GROUP_DATA frames while Open SOS remains independent.
+    drop(victim2);
+    let v3_sh = Rc::new(Sh::default());
+    v3_sh.now.set(1_000);
+    let victim3 = BenchApp::init_persistent(
+        "T-DECK",
+        NodeRole::Client,
+        Bus(v3_sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(v3_sh.clone()),
+        Rng([0xAB; 32], 0),
+        Clk(v3_sh.clone()),
+        Led,
+        NoopDisplay,
+        St(
+            backing,
+            Cell::new(false),
+            Cell::new(storage::WipeFlushState::Complete),
+            Cell::new(true), // ALL flash writes fail (including node_epoch.bin)
+            Cell::new(false),
+            Cell::new(true),
+        ),
+    );
+    assert_eq!(victim3.fault_mode, Some("EPOCH FAULT"));
+    assert!(!victim3.storage_ok);
+    assert!(victim3.node.group(0).is_none());
 }

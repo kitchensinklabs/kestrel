@@ -2317,6 +2317,11 @@ const SOS_GROUP_R4_NONE: u8 = 0xFF;
 /// 2 s of TX/airtime margin inside the victim's 10 s listen window while preventing a busy 1% G1
 /// queue from stalling `r4_pending_idx` or PR #65's 66 s starvation scan.
 const SOS_GROUP_R4_PENDING_MAX_MS: u32 = 8_000;
+/// Member-side heartbeat dedup window (`60 s`, `R-07 Part 1 v4c Q3`): a matching `hb_seq6` is
+/// treated as a cross-group duplicate ONLY when received within 60 s of the last accepted
+/// heartbeat. Shared-group relay copies arrive within seconds, whereas genuine next heartbeats
+/// are `>= 180 s` apart (and recorded replays remain permanently refused by `AuthReplayTable`).
+const SOS_GROUP_HB_DUP_WINDOW_MS: u32 = 60_000;
 
 const HOLD_FLAG_ACTIVE: u8 = 1 << 0;
 const HOLD_FLAG_TOMBSTONE: u8 = 1 << 1;
@@ -2325,7 +2330,7 @@ const HOLD_FLAG_OFF_HOME: u8 = 1 << 3;
 const HOLD_FLAG_RESHARED: u8 = 1 << 4;
 const HOLD_FLAG_HB_SEEN: u8 = 1 << 5;
 
-/// Compact 32-byte member hold-table entry (`R-07 v2.1 §3.5 & §8`, `M6`).
+/// Compact 36-byte member hold-table entry (`R-07 v2.1 §3.5 & §8`, `M6`).
 /// Deduplicated across shared private groups by `(sender_id, incident_id)`.
 #[derive(Clone, Copy)]
 struct SosGroupHoldEntry {
@@ -2333,6 +2338,9 @@ struct SosGroupHoldEntry {
     incident_id: [u8; 8],
     open_src_id: [u8; 8],
     expiry_ms: u32,
+    /// Truncated local uptime (`now as u32`) of the last accepted heartbeat for this incident
+    /// (valid when `HOLD_FLAG_HB_SEEN` is set; bounds `hb_seq6` dedup to `SOS_GROUP_HB_DUP_WINDOW_MS`).
+    last_hb_ms: u32,
     listen_hour_start_s: u16,
     flags: u8,
     /// Bits 0..2: `listens_in_hour` (`0..=3`); bits 2..8: `last_hb_seq & 0x3F` (valid when `HOLD_FLAG_HB_SEEN`).
@@ -2346,6 +2354,7 @@ impl SosGroupHoldEntry {
             incident_id: [0u8; 8],
             open_src_id: [0u8; 8],
             expiry_ms: 0,
+            last_hb_ms: 0,
             listen_hour_start_s: 0,
             flags: 0,
             listens_and_hb_seq: 0,
@@ -19729,9 +19738,11 @@ impl<
                     }
                     let dup_hb = notice.kind == SosGroupNoticeKind::Heartbeat
                         && e.has_hb_seen()
-                        && e.last_hb_seq6() == hb_seq6;
+                        && e.last_hb_seq6() == hb_seq6
+                        && now_u32.wrapping_sub(e.last_hb_ms) < SOS_GROUP_HB_DUP_WINDOW_MS;
                     if notice.kind == SosGroupNoticeKind::Heartbeat && !dup_hb {
                         e.set_hb_seq6(hb_seq6);
+                        e.last_hb_ms = now_u32;
                     }
                     (false, false, dup_hb, None)
                 } else {
@@ -19765,6 +19776,11 @@ impl<
                         incident_id: notice.incident_id,
                         open_src_id,
                         expiry_ms,
+                        last_hb_ms: if notice.kind == SosGroupNoticeKind::Heartbeat {
+                            now_u32
+                        } else {
+                            0
+                        },
                         listen_hour_start_s: ((now / 1_000) & 0xFFFF) as u16,
                         flags: fl,
                         listens_and_hb_seq,
