@@ -35,10 +35,11 @@ pub const RESCUE_INBOX_EXPIRY_MS: u64 = 1_800_000;
 pub const DIRECT_RX_TIME_TOLERANCE_S: u32 = 10;
 /// Minimum interval (`300 s` = 5 min) between order-exempt restart resets on the same inbox slot.
 pub const OPEN_RESTART_RESET_COOLDOWN_S: u32 = 300;
-/// Number of distinct recent epochs tracked per inbox slot (`[u16; 8]` = `16 B/slot`) so rotating
-/// up to 8 recorded `K_rec` boots never keeps a stale call alive while an honest device restarting
-/// after every message stays visible indefinitely.
-pub const OPEN_RECENT_EPOCHS_CAP: usize = 8;
+/// Number of distinct recent `(epoch, max_seq)` restarts tracked per inbox slot (`4 × 6 B = 24 B/slot`
+/// stored as parallel `[u32; 4]` + `[u16; 4]` arrays with zero struct padding). Defeats recorded-boot
+/// rotation up to 4 boots while allowing any genuine live boot to immediately reclaim or advance on
+/// its next higher sequence number (`inc_seq > max_seq`).
+pub const OPEN_RECENT_EPOCHS_CAP: usize = 4;
 
 /// DE-01 v1.5 §2.2 rescuer-side state machine for each cached `DISTRESS` inbox entry (`1 B`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -497,8 +498,11 @@ pub struct OpenInboxEntry {
     /// Monotonic local uptime seconds of the most recent order-exempt restart reset on this slot
     /// (valid iff `has_restart_reset == true`).
     last_restart_reset_s: u32,
+    /// Per-entry highest verified `open_seq` observed for each epoch in `recent_epochs` (`16 B/slot`).
+    recent_max_seqs: [u32; OPEN_RECENT_EPOCHS_CAP],
     /// Exact ring of the last `OPEN_RECENT_EPOCHS_CAP` distinct sender `open_epoch` values heard
-    /// on this slot. Already-seen epochs never evict another entry.
+    /// on this slot (`8 B/slot`). Already-seen epochs never evict another entry, and the restart
+    /// currently displayed on screen (`open_epoch`) is never evicted.
     recent_epochs: [u16; OPEN_RECENT_EPOCHS_CAP],
     /// Optional verified position fix.
     pub position: Option<OpenPosition>,
@@ -562,6 +566,7 @@ impl OpenInboxEntry {
             open_seq: 0,
             open_epoch: 0,
             last_restart_reset_s: 0,
+            recent_max_seqs: [0u32; OPEN_RECENT_EPOCHS_CAP],
             recent_epochs: [0u16; OPEN_RECENT_EPOCHS_CAP],
             position: None,
             src_id: [0u8; 8],
@@ -588,26 +593,45 @@ impl OpenInboxEntry {
         }
     }
 
-    fn epoch_seen(&self, epoch: u16) -> bool {
+    fn find_seen_epoch(&self, epoch: u16) -> Option<usize> {
         let n = usize::from(self.recent_epochs_len).min(OPEN_RECENT_EPOCHS_CAP);
         self.recent_epochs
             .get(..n)
-            .is_some_and(|s| s.contains(&epoch))
+            .and_then(|s| s.iter().position(|&e| e == epoch))
     }
 
-    /// Record `epoch` in the per-slot ring iff not already present.
-    /// Returns `true` iff `epoch` was newly recorded; an already-seen epoch never evicts another.
-    fn record_seen_epoch(&mut self, epoch: u16) -> bool {
-        if self.epoch_seen(epoch) {
+    /// Record `(epoch, seq)` in the per-slot ring.
+    /// - If `epoch` is already present, raises its `max_seq` high-water mark in place without
+    ///   evicting any entry and returns `false`.
+    /// - If `epoch` is unseen, inserts `(epoch, seq)` without ever evicting `protect_epoch`
+    ///   (the restart currently displayed on screen) and returns `true`.
+    fn record_seen_epoch(&mut self, epoch: u16, seq: u32, protect_epoch: Option<u16>) -> bool {
+        if let Some(i) = self.find_seen_epoch(epoch) {
+            if let Some(m) = self.recent_max_seqs.get_mut(i) {
+                *m = (*m).max(seq);
+            }
             return false;
         }
-        let idx = usize::from(self.recent_epochs_cursor) % OPEN_RECENT_EPOCHS_CAP;
-        if let Some(dst) = self.recent_epochs.get_mut(idx) {
-            *dst = epoch;
+        let len = usize::from(self.recent_epochs_len).min(OPEN_RECENT_EPOCHS_CAP);
+        let idx = if len < OPEN_RECENT_EPOCHS_CAP {
+            self.recent_epochs_len = (len + 1) as u8;
+            self.recent_epochs_cursor = ((len + 1) % OPEN_RECENT_EPOCHS_CAP) as u8;
+            len
+        } else {
+            let mut cand = usize::from(self.recent_epochs_cursor) % OPEN_RECENT_EPOCHS_CAP;
+            if let Some(prot) = protect_epoch {
+                if self.recent_epochs.get(cand).copied() == Some(prot) {
+                    cand = (cand + 1) % OPEN_RECENT_EPOCHS_CAP;
+                }
+            }
+            self.recent_epochs_cursor = ((cand + 1) % OPEN_RECENT_EPOCHS_CAP) as u8;
+            cand
+        };
+        if let Some(dst_e) = self.recent_epochs.get_mut(idx) {
+            *dst_e = epoch;
         }
-        self.recent_epochs_cursor = ((idx + 1) % OPEN_RECENT_EPOCHS_CAP) as u8;
-        if usize::from(self.recent_epochs_len) < OPEN_RECENT_EPOCHS_CAP {
-            self.recent_epochs_len = self.recent_epochs_len.saturating_add(1);
+        if let Some(dst_s) = self.recent_max_seqs.get_mut(idx) {
+            *dst_s = seq;
         }
         true
     }
@@ -981,22 +1005,24 @@ impl<const N: usize> OpenInboxRing<N> {
                     && slot.open_ed_pub == ed_pub
                     && slot.incident_id == incident_id
                 {
-                    // a6 v4 + v5 + restart-reset hardening (`@duet` 1798789015293 / 1798789028863,
-                    // `@claude` 1798788261791 / 1798789005412):
+                    // a6 v4 + v5 + restart-reset hardening (`@duet` 1798789747090, `@claude`
+                    // 1798789725122):
                     // - Within an uncancelled beacon-only incident (`seq >= 0x8000_0000`, non-random
                     //   epoch), DF v3 gives every activation a distinct `incident_id`, so plain
                     //   `(open_epoch, open_seq)` ordering applies (dropping `inc_seq < slot.open_seq`).
                     // - For uncancelled random-epoch `K_rec` entries (`epoch >= 0x8000` on either
-                    //   side), any change of `open_epoch` (`inc_epoch != slot.open_epoch`) is an
-                    //   order-exempt restart reset governed by:
-                    //   1. Exact per-slot 8-epoch ring (`recent_epochs`): already-seen epochs never
-                    //      refresh `rx_ms`, never reset `(open_epoch, open_seq)`, and never evict
-                    //      another epoch from the ring.
-                    //   2. Per-slot 5-min reset cooldown (`OPEN_RESTART_RESET_COOLDOWN_S`): an
-                    //      unseen epoch inside 5 min still refreshes `rx_ms` and is recorded (so
-                    //      an honest device restarting after every message never expires), while
-                    //      holding off state churn until 5 min elapses unless a genuinely new
-                    //      `open_x25519` DH key arrived.
+                    //   side), any change of `open_epoch` (`inc_epoch != slot.open_epoch`) consults
+                    //   the per-slot 4-entry `(epoch, max_seq)` ring and 5-min reset cooldown:
+                    //   1. Known epoch with `inc_seq > max_seq`: genuine live boot advancing past
+                    //      all previously heard frames — accepted immediately (recovers both from
+                    //      in-cooldown restart and from unheard-boot replay hijack in one message).
+                    //   2. Known epoch with `inc_seq <= max_seq`: replay — refused without resetting
+                    //      state, refreshing `rx_ms`, or evicting another ring entry.
+                    //   3. Unseen epoch inside 5-min cooldown (without new DH key): refreshes `rx_ms`
+                    //      and records `(inc_epoch, inc_seq)` (protecting the on-screen `open_epoch`)
+                    //      so per-message restarts never expire while holding off state churn.
+                    //   4. Unseen epoch outside cooldown (or with new `open_x25519` DH key): full
+                    //      reset, recording `(inc_epoch, inc_seq)` while protecting `open_epoch`.
                     let beacon_only_exempt =
                         has_inc_order && kestrel_node::open_sos::is_beacon_only_seq(inc_seq);
                     let krec_epoch_exempt = has_inc_order
@@ -1008,34 +1034,48 @@ impl<const N: usize> OpenInboxRing<N> {
                     let beacon_only_cancel_lift = beacon_only_exempt && slot.cancelled;
                     let has_new_dh_key =
                         valid_x25519.is_some_and(|xpk| slot.open_x25519() != Some(xpk));
+                    let protect_epoch =
+                        ((slot.open_epoch, slot.open_seq) != (0, 0)).then_some(slot.open_epoch);
                     let is_restart_reset = exempt_epoch_restart || beacon_only_cancel_lift;
                     let mut refresh_rx_ms = true;
                     if is_restart_reset {
-                        let epoch_already_seen = slot.epoch_seen(inc_epoch);
+                        let seen_idx = slot.find_seen_epoch(inc_epoch);
+                        let seen_advanced = seen_idx.is_some_and(|i| {
+                            slot.recent_max_seqs
+                                .get(i)
+                                .is_some_and(|&max_s| inc_seq > max_s)
+                        });
                         let on_cooldown = slot.is_restart_reset_on_cooldown(rx_ms);
-                        if exempt_epoch_restart && epoch_already_seen {
-                            if let Some(xpk) = valid_x25519 {
-                                if has_new_dh_key {
-                                    slot.open_x25519 = xpk;
-                                    slot.has_x25519 = true;
+                        if exempt_epoch_restart && seen_idx.is_some() {
+                            if !seen_advanced {
+                                if let Some(xpk) = valid_x25519 {
+                                    if has_new_dh_key {
+                                        slot.open_x25519 = xpk;
+                                        slot.has_x25519 = true;
+                                    }
                                 }
+                                report.alarm_active = false;
+                                return report;
                             }
-                            report.alarm_active = false;
-                            return report;
-                        }
-                        if on_cooldown && !has_new_dh_key {
-                            if exempt_epoch_restart && !epoch_already_seen {
-                                slot.record_seen_epoch(inc_epoch);
+                            // Known epoch advancing strictly above its recorded `max_seq`:
+                            // genuine live boot taking over immediately in one message.
+                            slot.record_seen_epoch(inc_epoch, inc_seq, protect_epoch);
+                        } else if on_cooldown && !has_new_dh_key {
+                            if exempt_epoch_restart {
+                                slot.record_seen_epoch(inc_epoch, inc_seq, protect_epoch);
                                 slot.rx_ms = rx_ms;
                             }
                             report.alarm_active = false;
                             return report;
-                        }
-                        slot.has_restart_reset = true;
-                        slot.last_restart_reset_s = (rx_ms / 1_000).min(u64::from(u32::MAX)) as u32;
-                        let newly_recorded = slot.record_seen_epoch(inc_epoch);
-                        if !newly_recorded {
-                            refresh_rx_ms = false;
+                        } else {
+                            slot.has_restart_reset = true;
+                            slot.last_restart_reset_s =
+                                (rx_ms / 1_000).min(u64::from(u32::MAX)) as u32;
+                            let newly_recorded =
+                                slot.record_seen_epoch(inc_epoch, inc_seq, protect_epoch);
+                            if !newly_recorded {
+                                refresh_rx_ms = false;
+                            }
                         }
                     } else {
                         let seq_advanced = !has_inc_order
@@ -1046,7 +1086,7 @@ impl<const N: usize> OpenInboxRing<N> {
                             return report;
                         }
                         if has_inc_order {
-                            slot.record_seen_epoch(inc_epoch);
+                            slot.record_seen_epoch(inc_epoch, inc_seq, protect_epoch);
                         }
                     }
                     if has_inc_order {
@@ -1198,6 +1238,7 @@ impl<const N: usize> OpenInboxRing<N> {
             open_seq: inc_seq,
             open_epoch: inc_epoch,
             last_restart_reset_s: 0,
+            recent_max_seqs: [0u32; OPEN_RECENT_EPOCHS_CAP],
             recent_epochs: [0u16; OPEN_RECENT_EPOCHS_CAP],
             position,
             src_id,
@@ -1227,7 +1268,7 @@ impl<const N: usize> OpenInboxRing<N> {
             text_buf,
         };
         if has_inc_order {
-            entry.record_seen_epoch(inc_epoch);
+            entry.record_seen_epoch(inc_epoch, inc_seq, None);
         }
         apply_direct_rx(&mut entry);
         if kind == OPEN_KIND_DISTRESS
