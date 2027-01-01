@@ -17202,7 +17202,57 @@ fn pr61_a7edc40_next_msg1_ms_unconditional_refresh_and_active_peer_guard() {
     {
         let (mut rescuer, r_sh, v_open_id, m2) = build_pair_ready_for_msg2(0xC3, 0xC4);
         assert_ne!(v_open_id, [0xEE; 8]);
-        rescuer.rescue_attempt.peer_id = [0xEE; 8];
+        // Give `[0xEE; 8]` a real inbox entry so PR #66 (`a6 v5`) orphan-attempt teardown keeps
+        // the active attempt alive while Msg2 for `v_open_id` is processed.
+        let other_id =
+            kestrel_core::open::OpenIdentity::derive_from_seeds(&[0xE5; 32], &[0xE6; 32], 1)
+                .unwrap();
+        let other_src = *other_id.open_src_id();
+        assert_ne!(v_open_id, other_src);
+        let mut other_buf = [0u8; LORA_MAX_FRAME_LEN];
+        let other_n = other_id
+            .build_frame(
+                &kestrel_core::open::OpenFrameParams {
+                    epoch: 1,
+                    seq: 1,
+                    hop_start: 7,
+                    kind: kestrel_core::open::OPEN_KIND_DISTRESS,
+                    incident_id: [0xEE; 8],
+                    secs_since_activation: 5,
+                    batt_pct: 90,
+                    battery_critical: false,
+                    triage: [0, 0],
+                    ext: &[],
+                    position: None,
+                    gps_utc: None,
+                    text: "OTHER SOS",
+                    include_dh_key: true,
+                    challenge_echo: None,
+                },
+                LORA_MAX_FRAME_LEN,
+                &mut other_buf,
+            )
+            .unwrap();
+        let g3 =
+            kestrel_core::routing::RegionProfile::for_region(RegionId::Eu868SubG1).sos_rendezvous();
+        let saved = rescuer.lora_cfg;
+        rescuer.lora_cfg.frequency_hz = g3.frequency_hz;
+        rescuer.lora_cfg.spreading_factor = g3.spreading_factor;
+        rescuer.lora_cfg.bandwidth_khz = g3.bandwidth_khz;
+        rescuer.lora_cfg.coding_rate_denom = g3.coding_rate_denom;
+        rescuer.lora_cfg.preamble_syms = g3.preamble_syms;
+        *r_sh.rx.borrow_mut() = other_buf[..other_n].to_vec();
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(28_500);
+        rescuer.poll();
+        rescuer.lora_cfg = saved;
+        rescuer
+            .open_inbox
+            .find_distress_by_src_id_mut(&other_src)
+            .expect("other_src must be in open_inbox")
+            .rescue_state = RescueState::Armed;
+        rescuer.rescue_attempt.peer_id = other_src;
         rescuer.rescue_attempt.next_msg1_ms = 77_777;
         *r_sh.rx.borrow_mut() = m2;
         r_sh.irq.set(0x0002);
