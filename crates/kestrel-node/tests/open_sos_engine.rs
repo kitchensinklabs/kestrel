@@ -6393,3 +6393,69 @@ fn honest_cancel_state_keeps_active_on_disk_on_write_error_or_faulted_durability
     assert!(!eng4.has_active_on_disk());
     assert_eq!(st4.writes, writes_before);
 }
+
+#[test]
+fn double_fault_beacon_only_a_per_activation_incident_id_differs_within_boot() {
+    let mut storage = MemSecureStorage::new();
+    let mut eng = OpenSosEngine::new();
+    let fallback_id = [0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44];
+    let id = derive_id(0x88, 0);
+
+    // 1. First TRNG-fault beacon-only activation in this boot.
+    eng.activate_incident_trng_fault_beacon_only(fallback_id, false, 1_000)
+        .expect("first beacon-only activation");
+    let inc1 = eng.persisted_state().incident_id;
+    let mut buf1 = [0u8; LORA_MAX_FRAME_LEN];
+    let mut buf2 = [0u8; LORA_MAX_FRAME_LEN];
+    let _ = eng
+        .poll_scheduled_distress_tx(
+            &id,
+            1_000,
+            7,
+            90,
+            [0, 0],
+            None,
+            None,
+            "B1",
+            &mut buf1,
+            &mut buf2,
+            &mut storage,
+        )
+        .expect("b1");
+    assert_eq!(eng.cancel_incident(5_000, &mut storage), Ok(true));
+
+    // 2. Second TRNG-fault beacon-only activation in the SAME boot with the SAME fallback seed ->
+    //    MUST produce a distinct non-zero `incident_id` (`!= inc1`)!
+    eng.activate_incident_trng_fault_beacon_only(fallback_id, false, 10_000)
+        .expect("second beacon-only activation");
+    let inc2 = eng.persisted_state().incident_id;
+    assert_ne!(inc2, [0u8; 8]);
+    assert_ne!(
+        inc2, inc1,
+        "Fix (a): cancel + re-arm within one boot on dead TRNG must produce a distinct incident_id"
+    );
+    let _ = eng
+        .poll_scheduled_distress_tx(
+            &id,
+            10_000,
+            7,
+            90,
+            [0, 0],
+            None,
+            None,
+            "B2",
+            &mut buf1,
+            &mut buf2,
+            &mut storage,
+        )
+        .expect("b2");
+    assert_eq!(eng.cancel_incident(15_000, &mut storage), Ok(true));
+
+    // 3. Third activation in the same boot -> distinct from both inc1 and inc2.
+    eng.activate_incident_trng_fault_beacon_only(fallback_id, false, 20_000)
+        .expect("third beacon-only activation");
+    let inc3 = eng.persisted_state().incident_id;
+    assert_ne!(inc3, [0u8; 8]);
+    assert_ne!(inc3, inc2);
+    assert_ne!(inc3, inc1);
+}

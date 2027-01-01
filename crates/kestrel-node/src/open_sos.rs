@@ -1880,9 +1880,28 @@ impl OpenSosEngine {
         if self.persisted.open_epoch == 0 {
             self.persisted.open_epoch = 1;
         }
+        self.enter_trng_fault_beacon_only();
+        // Fix (a): Within one boot, mix the monotonic beacon-only `open_seq` offset into the
+        // fallback `incident_id` (and guard against colliding with `last_cancel_incident_id`) so
+        // cancel + re-arm on a dead TRNG produces a distinct non-zero `incident_id` (0 B RAM).
+        let seq_offset = self.open_seq.wrapping_sub(OPEN_TRNG_FAULT_SEQ_BASE);
+        let mut mixed_id = incident_id;
+        if seq_offset != 0 {
+            let ob = seq_offset.to_be_bytes();
+            mixed_id[4] ^= ob[0];
+            mixed_id[5] ^= ob[1];
+            mixed_id[6] ^= ob[2];
+            mixed_id[7] ^= ob[3];
+        }
+        if mixed_id == self.last_cancel_incident_id {
+            mixed_id[7] ^= 0xFF;
+        }
+        if mixed_id == [0u8; 8] {
+            mixed_id[0] = 0xA5;
+        }
         self.persisted.incident_active = true;
         self.persisted.incident_is_test = is_test;
-        self.persisted.incident_id = incident_id;
+        self.persisted.incident_id = mixed_id;
         self.persisted.secs_since_activation = 0;
         self.persisted.assumed_region = None;
         self.persisted.assumed_source = AssumedRegionSource::None;
@@ -1894,7 +1913,6 @@ impl OpenSosEngine {
         self.pending_challenge_echo = None;
         self.cancel_repeats_remaining = 0;
         self.next_cancel_due_ms = None;
-        self.enter_trng_fault_beacon_only();
         self.persist_retry_state &= !PERSIST_RETRY_FLAG_CANCEL_AWAITING_FLUSH;
         Ok(())
     }
