@@ -16829,3 +16829,217 @@ fn double_fault_beacon_only_v2_boot2_base_plus_1_after_cancel_at_base_plus_2_and
         "Control: normal seq < 0x8000_0000 must stay cancelled after DISTRESS_CANCEL"
     );
 }
+
+/// Double-Fault v3 whole-receive-path end-to-end backstop (`BenchApp::poll` -> `handle_open_rx_frame`
+/// -> `OpenSosEngine::on_rx_open_frame` -> `open_inbox`):
+/// 1. Boot 1 `BASE+1 secs=5` -> `CANCEL@BASE+2 secs=7` -> Boot 2 `BASE+1 secs=2` (same key/epoch/
+///    incident_id) MUST pass Step 4 `distress_dedup` and re-alarm in `open_inbox`.
+/// 2. Boot 1 `BASE+1 secs=5` -> `BASE+2 secs=7` (no cancel) -> Boot 2 `BASE+1 secs=2` MUST pass
+///    Step 4 `distress_dedup` (not `ReplayDuplicate`) and refresh the active inbox slot.
+/// 3. Same `secs=5` across both boots with distinct Fix (a) `incident_id` (`inc_1` vs `inc_2`),
+///    both without cancel and after `CANCEL@BASE+2`: Boot 2 `BASE+1 secs=5 inc_2` MUST be shown
+///    immediately.
+/// 4. Same `secs=5` AND same `incident_id` (bit-for-bit identical `raw[6..]` frame): Step 3
+///    `open_seen_ring` drops the byte-identical echo (`RingDuplicate`), and Boot 2's next beacon
+///    at `BASE+2 secs=35` (even reusing Boot 1's `CANCEL@BASE+2` seq!) passes Step 4 and shows.
+/// 5. SG-9 verify-before-record gate (`@duet-two` 1798781218407): a forged/corrupted-signature
+///    beacon-only frame carrying the real victim's `(open_pub, epoch, BASE+1, kind, incident_id,
+///    secs)` sent FIRST is dropped as `InvalidSignature` and NEVER poisons `distress_dedup` or
+///    `seen_ring`; the real signed frame arriving immediately after MUST be verified and shown.
+#[test]
+fn double_fault_v3_e2e_whole_receive_path_dedup_same_secs_and_forged_first_sg9() {
+    use kestrel_core::open::{
+        OpenFrameParams, OpenIdentity, OPEN_KIND_DISTRESS, OPEN_KIND_DISTRESS_CANCEL,
+    };
+    use kestrel_node::open_sos::OPEN_TRNG_FAULT_SEQ_BASE as BASE;
+
+    let victim = OpenIdentity::derive_from_seeds(&[0x46; 32], &[0x46 ^ 0xA5; 32], 0).unwrap();
+    let mk = |kind: u8, seq: u32, inc: [u8; 8], secs: u32| -> std::vec::Vec<u8> {
+        let params = OpenFrameParams {
+            epoch: 3,
+            seq,
+            hop_start: 7,
+            kind,
+            incident_id: inc,
+            secs_since_activation: secs,
+            batt_pct: 70,
+            battery_critical: false,
+            triage: [0, 0],
+            ext: &[],
+            position: None,
+            gps_utc: None,
+            challenge_echo: None,
+            text: "",
+            include_dh_key: false,
+        };
+        let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+        let n = victim
+            .build_frame(&params, LORA_MAX_FRAME_LEN, &mut buf)
+            .unwrap();
+        buf[..n].to_vec()
+    };
+    let rx_feed = |app: &mut BenchApp<Bus, Con, Rng, Clk, Led, NoopDisplay, St>,
+                   sh: &Rc<Sh>,
+                   f: &[u8],
+                   t: u64|
+     -> String {
+        sh.out.borrow_mut().clear();
+        *sh.rx.borrow_mut() = f.to_vec();
+        sh.irq.set(0x0002);
+        sh.dio1.set(true);
+        sh.now.set(t);
+        app.poll();
+        sh.out.borrow().clone()
+    };
+
+    // 1. Post-cancel E2E (`@claude-kestrel` exact sequence): BASE+1 (secs=5) -> CANCEL@BASE+2 -> BASE+1 (secs=2).
+    {
+        let (mut rx, sh) = boot_with_seed(Some(1), [0xDD; 32]);
+        let _ = rx_feed(
+            &mut rx,
+            &sh,
+            &mk(OPEN_KIND_DISTRESS, BASE + 1, [0x16; 8], 5),
+            1_000,
+        );
+        assert!(rx.open_inbox.has_active_alarm(), "boot 1 SOS must be heard");
+        let _ = rx_feed(
+            &mut rx,
+            &sh,
+            &mk(OPEN_KIND_DISTRESS_CANCEL, BASE + 2, [0x16; 8], 7),
+            3_000,
+        );
+        assert!(
+            !rx.open_inbox.has_active_alarm(),
+            "cancel must clear boot 1"
+        );
+        let log2 = rx_feed(
+            &mut rx,
+            &sh,
+            &mk(OPEN_KIND_DISTRESS, BASE + 1, [0x16; 8], 2),
+            60_000,
+        );
+        assert!(
+            log2.contains("[KESTREL OPEN_RX]") && !log2.contains("ReplayDuplicate"),
+            "DF v3: boot 2 BASE+1 (secs=2) after cancel@BASE+2 must pass distress_dedup, got: {log2}"
+        );
+        assert!(
+            rx.open_inbox.has_active_alarm(),
+            "DF v3: boot 2 BASE+1 after cancel@BASE+2 MUST be shown end-to-end"
+        );
+    }
+
+    // 2. No-cancel E2E: BASE+1 (secs=5) -> BASE+2 (secs=7) -> Boot 2 BASE+1 (secs=2).
+    {
+        let (mut rx, sh) = boot_with_seed(Some(1), [0xDE; 32]);
+        let _ = rx_feed(
+            &mut rx,
+            &sh,
+            &mk(OPEN_KIND_DISTRESS, BASE + 1, [0x16; 8], 5),
+            1_000,
+        );
+        let _ = rx_feed(
+            &mut rx,
+            &sh,
+            &mk(OPEN_KIND_DISTRESS, BASE + 2, [0x16; 8], 7),
+            3_000,
+        );
+        let log2 = rx_feed(
+            &mut rx,
+            &sh,
+            &mk(OPEN_KIND_DISTRESS, BASE + 1, [0x16; 8], 2),
+            60_000,
+        );
+        assert!(
+            log2.contains("[KESTREL OPEN_RX]") && !log2.contains("ReplayDuplicate"),
+            "DF v3: boot 2 BASE+1 (no cancel) must pass distress_dedup, got: {log2}"
+        );
+        let slot = rx
+            .open_inbox
+            .find_distress_by_src_id(victim.open_src_id())
+            .unwrap();
+        assert_eq!(slot.open_seq, BASE + 1);
+        assert_eq!(slot.rx_ms, 60_000);
+    }
+
+    // 3. Same `secs=5` across both boots with distinct Fix (a) `incident_id`, with AND without cancel.
+    for with_cancel in [false, true] {
+        let (mut rx, sh) = boot_with_seed(Some(1), [0xDF; 32]);
+        let _ = rx_feed(
+            &mut rx,
+            &sh,
+            &mk(OPEN_KIND_DISTRESS, BASE + 1, [0x16; 8], 5),
+            1_000,
+        );
+        if with_cancel {
+            let _ = rx_feed(
+                &mut rx,
+                &sh,
+                &mk(OPEN_KIND_DISTRESS_CANCEL, BASE + 2, [0x16; 8], 7),
+                3_000,
+            );
+            assert!(!rx.open_inbox.has_active_alarm());
+        }
+        let log2 = rx_feed(
+            &mut rx,
+            &sh,
+            &mk(OPEN_KIND_DISTRESS, BASE + 1, [0x27; 8], 5),
+            60_000,
+        );
+        assert!(
+            log2.contains("[KESTREL OPEN_RX]") && rx.open_inbox.has_active_alarm(),
+            "DF v3: same secs=5 with distinct Fix(a) incident_id (with_cancel={with_cancel}) MUST be shown, got: {log2}"
+        );
+    }
+
+    // 4. Same `secs=5` AND same `incident_id` (bit-identical Ed25519 frame -> seen_ring echo drop),
+    //    then Boot 2's next beacon at `BASE+2 secs=35` (colliding with Boot 1's CANCEL@BASE+2 seq!)
+    //    MUST pass Step 4 (different `kind` + `secs`) and re-alarm!
+    {
+        let (mut rx, sh) = boot_with_seed(Some(1), [0xE0; 32]);
+        let b1 = mk(OPEN_KIND_DISTRESS, BASE + 1, [0x16; 8], 5);
+        let _ = rx_feed(&mut rx, &sh, &b1, 1_000);
+        let _ = rx_feed(
+            &mut rx,
+            &sh,
+            &mk(OPEN_KIND_DISTRESS_CANCEL, BASE + 2, [0x16; 8], 7),
+            3_000,
+        );
+        assert!(!rx.open_inbox.has_active_alarm());
+        let log_ident = rx_feed(&mut rx, &sh, &b1, 60_000);
+        assert!(
+            log_ident.contains("RingDuplicate"),
+            "Bit-identical frame must still dedup at Step 3 seen_ring, got: {log_ident}"
+        );
+        let log_next = rx_feed(
+            &mut rx,
+            &sh,
+            &mk(OPEN_KIND_DISTRESS, BASE + 2, [0x16; 8], 35),
+            90_000,
+        );
+        assert!(
+            log_next.contains("[KESTREL OPEN_RX]") && rx.open_inbox.has_active_alarm(),
+            "DF v3: Boot 2 next beacon at BASE+2 secs=35 (same seq as Boot 1 CANCEL@BASE+2!) MUST pass Step 4 and show, got: {log_next}"
+        );
+    }
+
+    // 5. SG-9 verify-before-record gate (`@duet-two` 1798781218407): forged beacon-only frame first
+    //    must NEVER poison `distress_dedup` or `seen_ring` for the real signed frame!
+    {
+        let (mut rx, sh) = boot_with_seed(Some(1), [0xE1; 32]);
+        let real = mk(OPEN_KIND_DISTRESS, BASE + 1, [0x33; 8], 5);
+        let mut forged = real.clone();
+        // Corrupt the final Ed25519 signature byte while preserving all parsed header/body fields.
+        let last = forged.len() - 1;
+        forged[last] ^= 0xFF;
+        let log_bad = rx_feed(&mut rx, &sh, &forged, 1_000);
+        assert!(
+            log_bad.contains("InvalidSignature") && !rx.open_inbox.has_active_alarm(),
+            "Forged beacon-only frame must drop with InvalidSignature, got: {log_bad}"
+        );
+        let log_real = rx_feed(&mut rx, &sh, &real, 2_000);
+        assert!(
+            log_real.contains("[KESTREL OPEN_RX]") && rx.open_inbox.has_active_alarm(),
+            "SG-9 verify-before-record: real beacon-only frame after forged identical tuple MUST still be shown, got: {log_real}"
+        );
+    }
+}
