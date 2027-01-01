@@ -21679,9 +21679,12 @@ impl<
     /// per 10 min and inside the daily ordinary-commit budget, so a flood of throwaway-key
     /// incidents cannot wear the flash.
     fn poll_open_cancel_marks_save(&mut self, now: u64) {
+        // claude 1798783385815 hole 2: save in a degraded fault with a trusted store too, matching
+        // the boot restore; otherwise new marks live only in RAM and a restart loses them.
         if !self.open_sos.cancel_marks_dirty()
             || !self.storage_ok
-            || self.fault_mode.is_some()
+            || (self.fault_mode.is_some()
+                && !(self.sos_degraded_fault() && !self.sos_store_untrusted()))
             || !self.storage.is_persistent()
         {
             return;

@@ -406,6 +406,20 @@ const fn match_region_to_hw_band(
 }
 
 /// `(epoch, seq)` as big-endian bytes, so byte order is frame order.
+/// claude 1798783385815 hole 1: may a DISTRESS supersede a stored cancel? Only an ordinary counter
+/// strictly newer than the cancel does. A beacon-only seq (at or above `0x8000_0000`) passes, as
+/// double-fault v3's per-activation incident id rules; a random `K_rec` epoch (at or above `0x8000`)
+/// or an unknown order never does.
+fn supersedes_cancel(order: Option<(u16, u32)>, cancel_order: [u8; 6]) -> bool {
+    match order {
+        Some((_, seq)) if seq >= 0x8000_0000 => true,
+        Some((epoch, seq)) if epoch < 0x8000 && (epoch, seq) != (0, 0) => {
+            cancel_order != [0; 6] && frame_order(epoch, seq) > cancel_order
+        }
+        _ => false,
+    }
+}
+
 fn frame_order(epoch: u16, seq: u32) -> [u8; 6] {
     let e = epoch.to_be_bytes();
     let q = seq.to_be_bytes();
@@ -783,6 +797,30 @@ impl<const N: usize> OpenInboxRing<N> {
             Some(pk) => (true, *pk),
             None => (false, [0u8; 32]),
         };
+        // claude 1798783385815 hole 1: a cancel heard before (or without) its DISTRESS leaves a
+        // CANCEL-kind slot that the DISTRESS upserts below never match. A late copy from before
+        // the cancel is ignored here, so it can't raise a fresh alarm once the engine's mark is
+        // gone; a DISTRESS that supersedes the cancel frees that slot and is handled as usual.
+        if kind == OPEN_KIND_DISTRESS && has_pub_key && incident_id != [0u8; 8] {
+            if let Some(i) = self.slots.iter().position(|s| {
+                s.used
+                    && s.kind == OPEN_KIND_DISTRESS_CANCEL
+                    && s.cancelled
+                    && s.has_pub_key
+                    && s.src_id == src_id
+                    && s.open_ed_pub == ed_pub
+                    && s.incident_id == incident_id
+            }) {
+                let cancel_order = self.slots.get(i).map_or([0; 6], |s| s.cancel_order);
+                if !supersedes_cancel(frame_order, cancel_order) {
+                    report.stale_ignored = true;
+                    return report;
+                }
+                if let Some(s) = self.slots.get_mut(i) {
+                    *s = OpenInboxEntry::empty();
+                }
+            }
+        }
         // DE-01 v1.5 §2.1: Reject low-order `open_x25519` at fill time so no prompt is ever shown.
         let valid_x25519 = open_x25519.filter(|k| !is_low_order_x25519(k));
 
@@ -1692,5 +1730,96 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// claude 1798783385815 hole 1: a cancel heard first leaves a CANCEL-kind slot. A late copy of
+    /// the DISTRESS from before the cancel must not raise an alarm; a strictly newer one must.
+    #[test]
+    fn cancel_first_slot_hides_an_older_distress_and_yields_to_a_newer_one() {
+        let mut inbox: OpenInboxRing<8> = OpenInboxRing::new();
+        let (src, pk, inc) = ([0x51; 8], [0x52; 32], [0x53; 8]);
+        let push = |inbox: &mut OpenInboxRing<8>, kind: u8, order: (u16, u32), t: u64| {
+            inbox.push_verified_de01_ordered(
+                kind,
+                src,
+                Some(&pk),
+                None,
+                inc,
+                0,
+                5,
+                80,
+                None,
+                "",
+                t,
+                false,
+                true,
+                Some(order),
+            )
+        };
+        let _ = push(
+            &mut inbox,
+            kestrel_core::open::OPEN_KIND_DISTRESS_CANCEL,
+            (1, 20),
+            1_000,
+        );
+        inbox.note_cancel_order(src, &pk, inc, 1, 20);
+        let rep = push(&mut inbox, OPEN_KIND_DISTRESS, (1, 10), 2_000);
+        assert!(rep.stale_ignored, "hole 1: the older DISTRESS is ignored");
+        assert!(
+            !inbox.has_active_alarm(),
+            "hole 1: a DISTRESS from before the cancel MUST NOT raise the alarm"
+        );
+        let _ = push(&mut inbox, OPEN_KIND_DISTRESS, (2, 1), 3_000);
+        assert!(
+            inbox.has_active_alarm(),
+            "a strictly newer DISTRESS is shown"
+        );
+    }
+
+    /// claude 1798783653448 (mutant M3): a DISTRESS at exactly the cancel's own `(epoch, seq)` is
+    /// a replay of the copy the cancel covered and MUST NOT lift the cancel.
+    #[test]
+    fn an_equal_order_distress_does_not_lift_the_cancel() {
+        let mut inbox: OpenInboxRing<8> = OpenInboxRing::new();
+        let (src, pk, inc) = ([0x61; 8], [0x62; 32], [0x63; 8]);
+        let push = |inbox: &mut OpenInboxRing<8>, kind: u8, order: (u16, u32), t: u64| {
+            inbox.push_verified_de01_ordered(
+                kind,
+                src,
+                Some(&pk),
+                None,
+                inc,
+                0,
+                5,
+                80,
+                None,
+                "",
+                t,
+                false,
+                true,
+                Some(order),
+            )
+        };
+        let _ = push(&mut inbox, OPEN_KIND_DISTRESS, (1, 10), 1_000);
+        let _ = push(
+            &mut inbox,
+            kestrel_core::open::OPEN_KIND_DISTRESS_CANCEL,
+            (1, 20),
+            2_000,
+        );
+        inbox.note_cancel_order(src, &pk, inc, 1, 20);
+        let cancelled = |inbox: &OpenInboxRing<8>| {
+            inbox.slots.iter().any(|s| {
+                s.used && s.kind == OPEN_KIND_DISTRESS && s.incident_id == inc && s.cancelled
+            })
+        };
+        assert!(cancelled(&inbox), "the cancel is held");
+        inbox.lift_if_newer_than_cancel(src, &pk, inc, 1, 20);
+        assert!(
+            cancelled(&inbox),
+            "M3: an equal order MUST NOT lift the cancel"
+        );
+        inbox.lift_if_newer_than_cancel(src, &pk, inc, 1, 21);
+        assert!(!cancelled(&inbox), "a strictly newer order lifts it");
     }
 }

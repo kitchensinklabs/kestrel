@@ -1540,6 +1540,9 @@ impl OpenSosEngine {
     }
 
     /// Deep review a4-2: restore cancel marks the board saved (malformed input is ignored).
+    /// Restores saved marks; a time left above the 3-day life is clamped to it (Duet 1798783407997).
+    /// Known limits: the life counts uptime minutes only, so time powered off does not count; and
+    /// a new mark can stay unsaved for up to the 10-minute save gap, so a restart inside it loses it.
     pub fn restore_cancel_marks(&mut self, buf: &[u8]) {
         let (Some(&version), Some(&count)) = (buf.first(), buf.get(1)) else {
             return;
@@ -1563,6 +1566,9 @@ impl OpenSosEngine {
             mark.fp.copy_from_slice(fp);
             mark.order.copy_from_slice(order);
             mark.left_min.copy_from_slice(left);
+            if mark.left() > OPEN_CANCEL_MARK_LIFE_MIN {
+                mark.left_min = OPEN_CANCEL_MARK_LIFE_MIN.to_le_bytes();
+            }
             if mark.is_used() && mark.left() > 0 {
                 *slot = mark;
             }
@@ -4345,6 +4351,24 @@ mod tests {
         let mut z = OpenSosEngine::new();
         z.restore_cancel_marks(&old[..n]);
         assert!(!z.is_cancelled_not_newer(&key(7), inc(7), 1, 10));
+    }
+
+    /// Duet 1798783407997 item 3: a well-formed but damaged file cannot keep a mark past its life.
+    #[test]
+    fn a4_2_restored_mark_life_is_clamped_to_three_days() {
+        let mut e = OpenSosEngine::new();
+        e.record_cancel_mark(&key(8), inc(8), 1, 10);
+        let mut buf = [0u8; OPEN_CANCEL_MARKS_ENCODED_LEN];
+        let n = e.encode_cancel_marks(&mut buf);
+        buf[n - 2..n].copy_from_slice(&u16::MAX.to_le_bytes());
+        let mut r = OpenSosEngine::new();
+        r.restore_cancel_marks(&buf[..n]);
+        assert!(r.is_cancelled_not_newer(&key(8), inc(8), 1, 10), "restored");
+        r.tick_cancel_marks(OPEN_CANCEL_MARK_LIFE_MIN);
+        assert!(
+            !r.is_cancelled_not_newer(&key(8), inc(8), 1, 10),
+            "item 3: a damaged time left MUST NOT outlive the 3-day life"
+        );
     }
 
     #[test]
