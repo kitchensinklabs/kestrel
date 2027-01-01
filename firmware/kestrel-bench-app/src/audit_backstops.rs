@@ -15318,3 +15318,273 @@ fn batch3_a6_3_armed_inbox_entry_protected_from_eviction_and_cannot_strand_rescu
         RescueState::Pending
     );
 }
+
+/// Defence-in-depth mutant-killer for `a6-3` orphan-attempt teardown backstop (`@claude` review
+/// `1798770243686`, `@duet` `1798770262086`): if `rescue_attempt.active` is ever left pointing at
+/// a peer whose inbox entry was directly removed/cancelled out-of-band, `poll_rescuer_state` MUST
+/// tear it down so `"ONE RESCUE AT A TIME"` can never strand permanently.
+#[test]
+fn batch3_a6_3_orphan_attempt_backstop_tears_down_stranded_rescue() {
+    use kestrel_core::open::{OpenFrameParams, OpenIdentity, OPEN_KIND_DISTRESS};
+    use kestrel_core::routing::RegionId;
+    use kestrel_core::wire::LORA_MAX_FRAME_LEN;
+
+    let (mut rescuer, r_sh) = boot_with_seed(Some(RegionId::Us915Wide500k as u8), [0xE9; 32]);
+    r_sh.now.set(10_000);
+    rescuer.poll();
+    let _ = take_tx(&r_sh);
+
+    let make_distress = |seed: u8, inc_byte: u8| {
+        let id = OpenIdentity::derive_from_seeds(&[seed; 32], &[seed ^ 0x3C; 32], 0).unwrap();
+        let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+        let n = id
+            .build_frame(
+                &OpenFrameParams {
+                    epoch: 1,
+                    seq: 1,
+                    hop_start: 7,
+                    kind: OPEN_KIND_DISTRESS,
+                    incident_id: [inc_byte; 8],
+                    secs_since_activation: 5,
+                    batt_pct: 90,
+                    battery_critical: false,
+                    triage: [0, 0],
+                    ext: &[],
+                    position: None,
+                    gps_utc: None,
+                    text: "ORPHAN TEST",
+                    include_dh_key: true,
+                    challenge_echo: None,
+                },
+                LORA_MAX_FRAME_LEN,
+                &mut buf,
+            )
+            .unwrap();
+        (*id.open_src_id(), buf[..n].to_vec())
+    };
+
+    let (v1_id, d1) = make_distress(0xEA, 0x11);
+    let (v2_id, d2) = make_distress(0xEB, 0x22);
+    for (t, f) in [(11_000u64, d1), (11_100u64, d2)] {
+        *r_sh.rx.borrow_mut() = f;
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(t);
+        rescuer.poll();
+    }
+    assert!(rescuer.confirm_rescue_contact(v1_id, 11_200));
+    assert!(rescuer.rescue_attempt.active);
+    // Simulate out-of-band removal/cancellation of v1's inbox entry while `rescue_attempt.active`.
+    let slot_v1 = rescuer
+        .open_inbox
+        .find_distress_by_src_id_mut(&v1_id)
+        .unwrap();
+    slot_v1.cancelled = true;
+    slot_v1.rescue_state = RescueState::Left;
+
+    // Next poll MUST trigger the orphan-attempt backstop and clear `rescue_attempt`, unblocking v2!
+    r_sh.now.set(11_300);
+    rescuer.poll();
+    assert!(
+        !rescuer.rescue_attempt.active,
+        "a6-3 backstop: orphaned rescue_attempt must be torn down on poll"
+    );
+    assert!(
+        rescuer.confirm_rescue_contact(v2_id, 11_400),
+        "a6-3 backstop: new rescue for v2 must NOT stay locked by ONE RESCUE AT A TIME"
+    );
+}
+
+/// High-priority replay-supersede ordering guard (`@duet` `1798770317548`, `@claude` `1798770301488`):
+/// 1. Rescue is Live on Victim's Incident 2 (`(epoch=1, seq=5)`).
+/// 2. Incident 1 (`(epoch=1, seq=1)`) was evicted with no cancel mark.
+/// 3. 32+ other DISTRESS frames flush the 32-entry Open dedup LRU.
+/// 4. Replay of Incident 1 arrives -> MUST be ignored as older `(epoch, seq)`:
+///    - Incident 2 rescue stays Live (NOT marked `Left`, NO `superseded_rescue_peer`),
+///    - Incident 1 is NOT re-inserted or alarmed.
+/// 5. Positive control: a genuinely newer Incident 3 (`(epoch=2, seq=1)`) DOES supersede Incident 2!
+#[test]
+#[allow(clippy::too_many_lines)]
+fn batch3_a6_4_older_epoch_seq_replay_after_eviction_and_dedup_flush_never_supersedes_live_rescue()
+{
+    use kestrel_core::open::{OpenFrameParams, OpenIdentity, OPEN_KIND_DISTRESS};
+    use kestrel_core::routing::RegionId;
+    use kestrel_core::wire::LORA_MAX_FRAME_LEN;
+
+    let (mut rescuer, r_sh) = boot_with_seed(Some(RegionId::Us915Wide500k as u8), [0xF1; 32]);
+    r_sh.now.set(10_000);
+    rescuer.poll();
+    let _ = take_tx(&r_sh);
+
+    let v_id = OpenIdentity::derive_from_seeds(&[0xF2; 32], &[0xF3; 32], 0).unwrap();
+    let v_open_id = *v_id.open_src_id();
+    let inc1 = [0x11; 8];
+    let inc2 = [0x22; 8];
+    let inc3 = [0x33; 8];
+
+    let build_open = |id: &OpenIdentity, epoch: u16, seq: u32, inc: [u8; 8], txt: &str| {
+        let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+        let n = id
+            .build_frame(
+                &OpenFrameParams {
+                    epoch,
+                    seq,
+                    hop_start: 7,
+                    kind: OPEN_KIND_DISTRESS,
+                    incident_id: inc,
+                    secs_since_activation: 5,
+                    batt_pct: 90,
+                    battery_critical: false,
+                    triage: [0, 0],
+                    ext: &[],
+                    position: None,
+                    gps_utc: None,
+                    text: txt,
+                    include_dh_key: true,
+                    challenge_echo: None,
+                },
+                LORA_MAX_FRAME_LEN,
+                &mut buf,
+            )
+            .unwrap();
+        buf[..n].to_vec()
+    };
+
+    // Incident 1 frame captured earlier at `(epoch=1, seq=1)` (never cancelled; later evicted).
+    let d_inc1 = build_open(&v_id, 1, 1, inc1, "OLD INC1");
+    *r_sh.rx.borrow_mut() = d_inc1.clone();
+    r_sh.irq.set(0x0002);
+    r_sh.dio1.set(true);
+    r_sh.now.set(11_000);
+    rescuer.poll();
+
+    // Evict Incident 1 from the 4-slot inbox with 4 unrelated DISTRESS frames (no cancel mark).
+    for i in 0..4u8 {
+        let other = OpenIdentity::derive_from_seeds(&[0x40 + i; 32], &[0x80 + i; 32], 0).unwrap();
+        let df = build_open(&other, 1, 1, [0x50 + i; 8], "EVICT");
+        *r_sh.rx.borrow_mut() = df;
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(12_000 + u64::from(i) * 2_000);
+        rescuer.poll();
+        let _ = take_tx(&r_sh);
+    }
+    assert!(
+        rescuer
+            .open_inbox()
+            .find_distress_by_src_id(&v_open_id)
+            .is_none(),
+        "precondition: Incident 1 must be evicted from inbox with no cancel mark"
+    );
+
+    // Victim starts newer Incident 2 at `(epoch=1, seq=5)`; rescuer confirms -> active Live rescue.
+    let d_inc2 = build_open(&v_id, 1, 5, inc2, "LIVE INC2");
+    *r_sh.rx.borrow_mut() = d_inc2;
+    r_sh.irq.set(0x0002);
+    r_sh.dio1.set(true);
+    r_sh.now.set(25_000);
+    rescuer.poll();
+    assert!(rescuer.confirm_rescue_contact(v_open_id, 25_100));
+    // Promote Armed -> Live to match `@claude`'s exact 5-step scenario.
+    rescuer
+        .open_inbox
+        .find_distress_by_src_id_mut(&v_open_id)
+        .unwrap()
+        .rescue_state = RescueState::Live;
+    assert!(rescuer.rescue_attempt.active);
+
+    // Step 3: Flush BOTH the 64-entry Open `seen_ring` AND 32-entry `distress_dedup` LRU with 66
+    // distinct verified DISTRESS frames; assert `total_rx` actually advances by 66!
+    let rx_before_flush = rescuer.open_inbox().total_rx();
+    for i in 0..66u32 {
+        let mut sa = [0xA5; 32];
+        let mut sb = [0x5A; 32];
+        sa[0] = (i & 0xFF) as u8;
+        sa[1] = 0x77;
+        sb[0] = (i & 0xFF) as u8;
+        sb[1] = 0x99;
+        let other = OpenIdentity::derive_from_seeds(&sa, &sb, 0).unwrap();
+        let df = build_open(
+            &other,
+            1,
+            i + 1,
+            [0x90, (i & 0xFF) as u8, 0, 0, 0, 0, 0, 0],
+            "FLUSH",
+        );
+        let t = 30_000 + u64::from(i) * 5_000;
+        *r_sh.rx.borrow_mut() = df;
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(t);
+        rescuer.poll();
+        // Second poll clears any TX_DONE from relay before the next RX frame arrives.
+        r_sh.now.set(t + 500);
+        rescuer.poll();
+        let _ = take_tx(&r_sh);
+    }
+    assert!(
+        rescuer.open_inbox().total_rx() >= rx_before_flush + 66,
+        "precondition: all 66 distinct flush frames must pass verify and evict inc1 from seen_ring(64)+dedup(32) (got +{})",
+        rescuer.open_inbox().total_rx() - rx_before_flush
+    );
+    // Live Incident 2 slot must still be protected and active before the replay arrives.
+    assert!(rescuer.rescue_attempt.active);
+    let pre = rescuer
+        .open_inbox()
+        .find_distress_by_src_id(&v_open_id)
+        .unwrap();
+    assert_eq!(pre.incident_id, inc2);
+    assert_eq!(pre.rescue_state, RescueState::Live);
+
+    // Step 4: Replay of old Incident 1 (`(epoch=1, seq=1)`) arrives after seen_ring + dedup flush!
+    *r_sh.rx.borrow_mut() = d_inc1;
+    r_sh.irq.set(0x0002);
+    r_sh.dio1.set(true);
+    r_sh.now.set(400_000);
+    rescuer.poll();
+
+    // Step 5: Rescue on Incident 2 MUST remain Live, NOT marked Left, and Incident 1 NOT inserted!
+    assert!(
+        rescuer.rescue_attempt.active,
+        "a6-4: older (epoch, seq) replay MUST NOT tear down Live rescue for newer incident"
+    );
+    let post = rescuer
+        .open_inbox()
+        .find_distress_by_src_id(&v_open_id)
+        .unwrap();
+    assert_eq!(
+        post.incident_id, inc2,
+        "a6-4: newer Incident 2 must remain the active entry"
+    );
+    assert_eq!(
+        post.rescue_state,
+        RescueState::Live,
+        "a6-4: newer Incident 2 must NOT be superseded to Left by older Incident 1 replay"
+    );
+    assert!(
+        !rescuer
+            .open_inbox()
+            .iter()
+            .any(|e| e.used && e.src_id == v_open_id && e.incident_id == inc1),
+        "a6-4: replayed older Incident 1 must NOT be inserted into inbox"
+    );
+
+    // Positive control: a genuinely NEWER Incident 3 (`(epoch=2, seq=1)`) from the same victim
+    // MUST still supersede Incident 2 and tear down the old rescue cleanly!
+    let d_inc3 = build_open(&v_id, 2, 1, inc3, "NEW INC3");
+    *r_sh.rx.borrow_mut() = d_inc3;
+    r_sh.irq.set(0x0002);
+    r_sh.dio1.set(true);
+    r_sh.now.set(405_000);
+    rescuer.poll();
+    assert!(
+        !rescuer.rescue_attempt.active,
+        "positive control: genuinely newer (epoch=2, seq=1) Incident 3 must supersede & tear down Incident 2 rescue"
+    );
+    let newest = rescuer
+        .open_inbox()
+        .find_distress_by_src_id(&v_open_id)
+        .unwrap();
+    assert_eq!(newest.incident_id, inc3);
+    assert_eq!(newest.rescue_state, RescueState::Offerable);
+}

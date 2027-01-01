@@ -106,6 +106,10 @@ pub struct InboxPushReport {
     /// Set to `Some(src_id)` when a verified `DISTRESS_CANCEL` matched a cached rescue entry
     /// (caller MUST free `pending_rescue_hs` / tear down with no cooldown).
     pub cancelled_rescue_peer: Option<[u8; 8]>,
+    /// `true` when an incoming `DISTRESS` frame for a different `incident_id` carried an older or
+    /// equal `(open_epoch, open_seq)` than an existing inbox slot for the same `(src_id, open_ed_pub)`
+    /// and was ignored so stale replays can never supersede a newer incident.
+    pub stale_ignored: bool,
 }
 
 /// Hold-to-arm + 10 s cancelable countdown state machine for local SOS activation.
@@ -450,6 +454,12 @@ pub struct OpenInboxEntry {
     pub last_direct_secs: u32,
     /// Monotonic cooldown expiry in seconds (`0` = no cooldown; 300 s after `Lost`).
     pub cooldown_until_s: u32,
+    /// Highest verified sender `(open_epoch, open_seq)` observed for this incident (`(0, 0)` when
+    /// unspecified by legacy callers). Prevents older replayed incidents from superseding a newer
+    /// incident under the same `(src_id, open_ed_pub)` after eviction and dedup flush.
+    pub open_seq: u32,
+    /// Highest verified sender `open_epoch` paired with `open_seq`.
+    pub open_epoch: u16,
     /// Optional verified position fix.
     pub position: Option<OpenPosition>,
     /// Verified sender 64-bit open `src_id`.
@@ -500,6 +510,8 @@ impl OpenInboxEntry {
             secs_since_activation: 0,
             last_direct_secs: 0,
             cooldown_until_s: 0,
+            open_seq: 0,
+            open_epoch: 0,
             position: None,
             src_id: [0u8; 8],
             incident_id: [0u8; 8],
@@ -632,7 +644,7 @@ impl<const N: usize> OpenInboxRing<N> {
     /// `(src_id, open_ed_pub, incident_id)` keying, `DISTRESS_KEY` pairing, low-order X25519
     /// rejection, direct-reception signed-time verification, and protected-slot eviction guards.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub fn push_verified_de01(
         &mut self,
         kind: u8,
@@ -649,6 +661,48 @@ impl<const N: usize> OpenInboxRing<N> {
         direct_on_rendezvous: bool,
         region_allows_tx: bool,
     ) -> InboxPushReport {
+        self.push_verified_de01_ordered(
+            kind,
+            src_id,
+            open_pub,
+            open_x25519,
+            incident_id,
+            pow_bits,
+            secs_since_activation,
+            batt_pct,
+            position,
+            raw_text,
+            rx_ms,
+            direct_on_rendezvous,
+            region_allows_tx,
+            None,
+        )
+    }
+
+    /// Like [`Self::push_verified_de01`], also enforcing strict `(open_epoch, open_seq)` ordering
+    /// per `(src_id, open_ed_pub)` so a replayed older incident can never supersede a newer one
+    /// (even when the old entry was evicted without a cancel mark and Open dedup was flushed).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn push_verified_de01_ordered(
+        &mut self,
+        kind: u8,
+        src_id: [u8; 8],
+        open_pub: Option<&[u8; 32]>,
+        open_x25519: Option<[u8; 32]>,
+        incident_id: [u8; 8],
+        pow_bits: u8,
+        secs_since_activation: u32,
+        batt_pct: u8,
+        position: Option<OpenPosition>,
+        raw_text: &str,
+        rx_ms: u64,
+        direct_on_rendezvous: bool,
+        region_allows_tx: bool,
+        frame_order: Option<(u16, u32)>,
+    ) -> InboxPushReport {
+        let (inc_epoch, inc_seq) = frame_order.unwrap_or((0, 0));
+        let has_inc_order = (inc_epoch, inc_seq) != (0, 0);
         self.total_rx = self.total_rx.saturating_add(1);
         let mut report = InboxPushReport::default();
         let (has_pub_key, ed_pub) = match open_pub {
@@ -759,6 +813,13 @@ impl<const N: usize> OpenInboxRing<N> {
                     && slot.open_ed_pub == ed_pub
                     && slot.incident_id == incident_id
                 {
+                    if has_inc_order
+                        && ((slot.open_epoch, slot.open_seq) == (0, 0)
+                            || (inc_epoch, inc_seq) > (slot.open_epoch, slot.open_seq))
+                    {
+                        slot.open_epoch = inc_epoch;
+                        slot.open_seq = inc_seq;
+                    }
                     slot.pow_bits = slot.pow_bits.max(pow_bits);
                     slot.secs_since_activation = secs_since_activation;
                     slot.batt_pct = batt_pct;
@@ -789,6 +850,25 @@ impl<const N: usize> OpenInboxRing<N> {
                     return report;
                 }
             }
+            // Ordering guard: an older/equal `(open_epoch, open_seq)` from the same
+            // `(src_id, open_ed_pub)` MUST NEVER supersede a newer incident or enter the inbox
+            // (closes replay-after-eviction-and-dedup-flush when a cancel was missed).
+            if has_inc_order
+                && self.slots.iter().any(|slot| {
+                    slot.used
+                        && slot.kind == OPEN_KIND_DISTRESS
+                        && slot.has_pub_key
+                        && slot.src_id == src_id
+                        && slot.open_ed_pub == ed_pub
+                        && slot.incident_id != incident_id
+                        && (slot.open_epoch, slot.open_seq) != (0, 0)
+                        && (inc_epoch, inc_seq) <= (slot.open_epoch, slot.open_seq)
+                })
+            {
+                report.alarm_active = false;
+                report.stale_ignored = true;
+                return report;
+            }
             for slot in &mut self.slots {
                 if slot.used
                     && slot.kind == OPEN_KIND_DISTRESS
@@ -812,6 +892,8 @@ impl<const N: usize> OpenInboxRing<N> {
             secs_since_activation,
             last_direct_secs: 0,
             cooldown_until_s: 0,
+            open_seq: inc_seq,
+            open_epoch: inc_epoch,
             position,
             src_id,
             incident_id,
