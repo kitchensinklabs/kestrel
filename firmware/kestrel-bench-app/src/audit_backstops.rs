@@ -14697,3 +14697,396 @@ fn batch3_a6_1_g1_rescuer_stays_on_rendezvous_across_polls_between_msg1_and_msg2
     assert!(!rescuer.is_rescue_rf_stay_active());
     assert_eq!(rescuer.lora_cfg.frequency_hz, 868_100_000);
 }
+
+/// R-07 Part 2 follow-up (`@duet-two` 1798775293873, `@duet` 1798775322474):
+/// Point 1: A region reconfigure mid-SOS (or mid-rescue-stay, when `!rendezvous_scan_active`)
+/// MUST restore operator's saved `pre_sos_lora_restore` `(tx_power_dbm, preamble_syms)` instead
+/// of keeping the boosted SOS rendezvous power & 16-symbol preamble as the new home settings.
+#[test]
+fn r07_part2_followup_1_mid_sos_region_change_restores_operator_power_and_preamble() {
+    use kestrel_core::routing::{RegionId, RegionProfile};
+
+    let (mut app, sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xE1; 32]);
+    sh.now.set(1_000);
+    app.poll();
+    // Set operator home TX drive to 8 dBm (below EU868_G3 SOS 14 dBm) and preamble to 8 syms.
+    assert!(app.set_tx_power_dbm(8));
+    app.lora_cfg.preamble_syms = 8;
+    assert_eq!(app.lora_cfg.tx_power_dbm, 8);
+    assert_eq!(app.lora_cfg.preamble_syms, 8);
+
+    // Activate own SOS -> boosts to SOS rendezvous drive (14 dBm) & 16-sym preamble, saving (8, 8).
+    assert!(app.arm_sos_countdown(false, 2_000));
+    sh.now.set(12_500);
+    app.poll();
+    // Force SOS beacon TX to apply SOS rendezvous preset (14 dBm / 16 syms).
+    let preset = app.region.sos_rendezvous();
+    assert!(app.ensure_sos_rendezvous_configured(preset));
+    assert!(!app.is_rendezvous_scan_active());
+    assert_eq!(app.pre_sos_lora_restore, Some((8, 8)));
+    assert_eq!(app.lora_cfg.preamble_syms, 16);
+    assert_eq!(app.lora_cfg.tx_power_dbm, 14);
+
+    // Reconfigure region mid-SOS (while `!rendezvous_scan_active`) -> MUST restore (8 dBm, 8 syms)!
+    assert!(app
+        .set_region_profile(RegionProfile::for_region(RegionId::Us915Wide500k), 13_000)
+        .is_ok());
+    assert_eq!(
+        app.lora_cfg.tx_power_dbm, 8,
+        "Part 2 follow-up #1: mid-SOS region change must restore operator tx_power_dbm (8 dBm), not keep SOS 14 dBm"
+    );
+    assert_eq!(
+        app.lora_cfg.preamble_syms, 8,
+        "Part 2 follow-up #1: mid-SOS region change must restore operator preamble_syms (8), not keep SOS 16"
+    );
+    assert!(app.pre_sos_lora_restore.is_none());
+}
+
+/// R-07 Part 2 follow-up (`@duet-two` 1798775293873, `@duet` 1798775322474):
+/// Point 2: Continuous home traffic (faster than the 2.5 s post-home-TX hold-off) MUST NOT starve
+/// the EU868_G1 off-home rendezvous listen-scan indefinitely. After `3 * period_ms` (66 s default)
+/// without a completed scan window, a forced 5 s scan window opens on `869.525 MHz`, holds off
+/// ordinary home TX for its full 5 s duration, catches a direct `DISTRESS` -> `Offerable`, and
+/// resumes draining home TX on `868.100 MHz` cleanly afterwards.
+#[test]
+fn r07_part2_followup_2_busy_home_tx_cannot_starve_rendezvous_scan() {
+    use kestrel_core::open::{OpenFrameParams, OpenIdentity, OPEN_KIND_DISTRESS};
+    use kestrel_core::routing::RegionId;
+    use kestrel_core::wire::LORA_MAX_FRAME_LEN;
+
+    let (mut app, sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xE2; 32]);
+    sh.now.set(1_000);
+    app.poll();
+    let _ = take_tx(&sh);
+
+    // Keep home traffic busy every 1.5 s (strictly < 2.5 s post-home-TX hold-off) for 80 s!
+    let mut saw_forced_scan_ms: Option<u64> = None;
+    let mut t = 2_000u64;
+    while t <= 80_000 {
+        // Keep home traffic queued/active on every tick (simulating a busy home device).
+        if !app.is_rendezvous_scan_active() {
+            app.last_home_tx_ms = t.saturating_sub(500);
+            let _ = app.enqueue_tx(&[0x33u8; 24], t, "BUSY_HOME");
+        }
+        sh.now.set(t);
+        app.poll();
+        if app.is_rendezvous_scan_active() {
+            assert_eq!(app.lora_cfg.frequency_hz, 869_525_000);
+            saw_forced_scan_ms = Some(t);
+            break;
+        }
+        let _ = take_tx(&sh);
+        t += 1_500;
+    }
+    let scan_start = saw_forced_scan_ms.expect(
+        "Part 2 follow-up #2: busy home traffic MUST NOT starve EU868_G1 rendezvous scan past 3 * period_ms",
+    );
+    assert!(
+        scan_start <= 72_000,
+        "forced anti-starvation scan must engage by <= ~68 s (got {scan_start} ms)"
+    );
+
+    // Queue another ordinary home TX mid-forced-window -> MUST NOT preempt the forced 5 s window!
+    let _ = take_tx(&sh);
+    let _ = app.enqueue_tx(&[0x44u8; 24], scan_start + 500, "HOME_MID_FORCED");
+    sh.now.set(scan_start + 1_000);
+    app.poll();
+    assert!(
+        app.is_rendezvous_scan_active() && app.lora_cfg.frequency_hz == 869_525_000,
+        "Part 2 follow-up #2: ordinary home TX must NOT cut short a starvation-forced scan window"
+    );
+    assert!(
+        take_tx(&sh).is_empty(),
+        "ordinary home TX must wait until the forced 5 s scan window completes"
+    );
+
+    // Deliver a direct DISTRESS mid-forced-window -> caught and Offerable!
+    let v = OpenIdentity::derive_from_seeds(&[0xE3; 32], &[0xE4; 32], 0).unwrap();
+    let v_id = *v.open_src_id();
+    let mut df = [0u8; LORA_MAX_FRAME_LEN];
+    let dlen = v
+        .build_frame(
+            &OpenFrameParams {
+                epoch: 1,
+                seq: 1,
+                hop_start: 7,
+                kind: OPEN_KIND_DISTRESS,
+                incident_id: [0xA1; 8],
+                secs_since_activation: 5,
+                batt_pct: 80,
+                battery_critical: false,
+                triage: [0, 0],
+                ext: &[],
+                position: None,
+                gps_utc: None,
+                text: "CAUGHT UNDER BUSY HOME",
+                include_dh_key: true,
+                challenge_echo: None,
+            },
+            LORA_MAX_FRAME_LEN,
+            &mut df,
+        )
+        .unwrap();
+    *sh.rx.borrow_mut() = df[..dlen].to_vec();
+    sh.irq.set(0x0002);
+    sh.dio1.set(true);
+    sh.now.set(scan_start + 2_000);
+    app.poll();
+    assert_eq!(
+        app.open_inbox()
+            .find_distress_by_src_id(&v_id)
+            .expect("direct DISTRESS must be caught during forced scan")
+            .rescue_state,
+        RescueState::Offerable
+    );
+
+    // Advance past the 5 s window -> exits cleanly back to G1 home `868.100 MHz` and drains home TX!
+    sh.now.set(scan_start + 5_500);
+    app.poll();
+    assert!(!app.is_rendezvous_scan_active());
+    assert_eq!(app.lora_cfg.frequency_hz, 868_100_000);
+    assert!(
+        !take_tx(&sh).is_empty(),
+        "deferred home TX must drain cleanly on 868.100 MHz once forced scan completes"
+    );
+}
+
+/// R-07 Part 2 follow-up (`@duet-two` 1798775293873, `@duet` 1798775322474):
+/// Point 3: Verify ALL non-`leave_rescue` teardown paths on `EU868_G1` clear `rf_stay_off_home`
+/// and restore home `868.100 MHz`:
+/// (a) 5x unanswered Msg1 / 60 s Msg2 expiry -> `Lost`;
+/// (b) 90 s unconfirmed first-DM floor (`ConnectedUnconfirmed -> Lost`);
+/// (c) victim `DISTRESS_CANCEL` while rescuer is `Armed`;
+/// (d) 2x consecutive `Live` DM exhaustion (`RESCUER_LIVE_MAX_FAILED_DMS`) -> `Left`.
+#[test]
+fn r07_part2_followup_3_all_non_leave_teardown_paths_restore_g1_home() {
+    use kestrel_core::open::{
+        OpenFrameParams, OpenIdentity, OPEN_KIND_DISTRESS, OPEN_KIND_DISTRESS_CANCEL,
+    };
+    use kestrel_core::routing::RegionId;
+    use kestrel_core::wire::LORA_MAX_FRAME_LEN;
+
+    let setup_armed_g1 = |seed: u8, v_seed: u8, inc: [u8; 8]| {
+        let (mut r, sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [seed; 32]);
+        sh.now.set(1_000);
+        r.poll();
+        let _ = take_tx(&sh);
+        let v = OpenIdentity::derive_from_seeds(&[v_seed; 32], &[v_seed.wrapping_add(1); 32], 0)
+            .unwrap();
+        let v_id = *v.open_src_id();
+        let mut df = [0u8; LORA_MAX_FRAME_LEN];
+        let dlen = v
+            .build_frame(
+                &OpenFrameParams {
+                    epoch: 1,
+                    seq: 1,
+                    hop_start: 7,
+                    kind: OPEN_KIND_DISTRESS,
+                    incident_id: inc,
+                    secs_since_activation: 5,
+                    batt_pct: 80,
+                    battery_critical: false,
+                    triage: [0, 0],
+                    ext: &[],
+                    position: None,
+                    gps_utc: None,
+                    text: "TEARDOWN G1",
+                    include_dh_key: true,
+                    challenge_echo: None,
+                },
+                LORA_MAX_FRAME_LEN,
+                &mut df,
+            )
+            .unwrap();
+        // Enter scan at t = 23_500 so direct DISTRESS arrives on 869.525 MHz -> Offerable.
+        sh.now.set(23_500);
+        r.poll();
+        assert_eq!(r.lora_cfg.frequency_hz, 869_525_000);
+        *sh.rx.borrow_mut() = df[..dlen].to_vec();
+        sh.irq.set(0x0002);
+        sh.dio1.set(true);
+        sh.now.set(24_000);
+        r.poll();
+        assert!(r.confirm_rescue_contact(v_id, 24_100));
+        assert!(r.is_rescue_rf_stay_active());
+        assert_eq!(r.lora_cfg.frequency_hz, 869_525_000);
+        (r, sh, v, v_id)
+    };
+
+    // (a) 5x unanswered Msg1 / 60 s Msg2 expiry -> Lost + G1 home restored!
+    {
+        let (mut r, sh, _v, v_id) = setup_armed_g1(0xE5, 0xA1, [0x11; 8]);
+        let mut t = 25_000u64;
+        for _ in 0..80 {
+            sh.now.set(t);
+            r.poll();
+            let _ = take_tx(&sh);
+            if !r.is_rescue_rf_stay_active() {
+                break;
+            }
+            t += 5_500;
+        }
+        assert!(
+            !r.is_rescue_rf_stay_active(),
+            "teardown (a): 5x Msg1 timeout -> Lost must clear rf_stay_off_home"
+        );
+        assert_eq!(r.lora_cfg.frequency_hz, 868_100_000);
+        assert_eq!(
+            r.open_inbox()
+                .find_distress_by_src_id(&v_id)
+                .unwrap()
+                .rescue_state,
+            RescueState::Lost
+        );
+    }
+
+    // (b) 90 s unconfirmed first-DM floor (`ConnectedUnconfirmed -> Lost`) -> G1 home restored!
+    {
+        let (mut r, sh, _v, v_id) = setup_armed_g1(0xE6, 0xA3, [0x22; 8]);
+        r.open_inbox
+            .find_distress_by_src_id_mut(&v_id)
+            .unwrap()
+            .rescue_state = RescueState::ConnectedUnconfirmed;
+        r.rescue_attempt.first_dm_sent_ms = 25_000;
+        r.rescue_attempt.next_msg1_ms = 30_000;
+        sh.now.set(116_000); // > 90 s floor after 25_000
+        r.poll();
+        assert!(
+            !r.is_rescue_rf_stay_active(),
+            "teardown (b): 90 s unconfirmed first-DM expiry must clear rf_stay_off_home"
+        );
+        assert_eq!(r.lora_cfg.frequency_hz, 868_100_000);
+        assert_eq!(
+            r.open_inbox()
+                .find_distress_by_src_id(&v_id)
+                .unwrap()
+                .rescue_state,
+            RescueState::Lost
+        );
+    }
+
+    // (c) Victim DISTRESS_CANCEL while rescuer is Armed -> clears rf_stay_off_home & restores G1 home!
+    {
+        let (mut r, sh, v, v_id) = setup_armed_g1(0xE7, 0xA5, [0x33; 8]);
+        let mut cf = [0u8; LORA_MAX_FRAME_LEN];
+        let clen = v
+            .build_frame(
+                &OpenFrameParams {
+                    epoch: 1,
+                    seq: 2,
+                    hop_start: 7,
+                    kind: OPEN_KIND_DISTRESS_CANCEL,
+                    incident_id: [0x33; 8],
+                    secs_since_activation: 20,
+                    batt_pct: 80,
+                    battery_critical: false,
+                    triage: [0, 0],
+                    ext: &[],
+                    position: None,
+                    gps_utc: None,
+                    text: "SAFE",
+                    include_dh_key: false,
+                    challenge_echo: None,
+                },
+                LORA_MAX_FRAME_LEN,
+                &mut cf,
+            )
+            .unwrap();
+        *sh.rx.borrow_mut() = cf[..clen].to_vec();
+        sh.irq.set(0x0002);
+        sh.dio1.set(true);
+        sh.now.set(26_000);
+        r.poll();
+        assert!(
+            !r.is_rescue_rf_stay_active(),
+            "teardown (c): victim DISTRESS_CANCEL must clear rf_stay_off_home"
+        );
+        assert_eq!(r.lora_cfg.frequency_hz, 868_100_000);
+        assert!(
+            r.open_inbox()
+                .find_distress_by_src_id(&v_id)
+                .unwrap()
+                .cancelled
+        );
+    }
+
+    // (d) 2x consecutive Live DM exhaustion -> Left + clears rf_stay_off_home & restores G1 home!
+    {
+        let (mut r, _sh, _v, v_id) = setup_armed_g1(0xE8, 0xA7, [0x44; 8]);
+        r.open_inbox
+            .find_distress_by_src_id_mut(&v_id)
+            .unwrap()
+            .rescue_state = RescueState::Live;
+        r.on_rescuer_dm_exhausted(v_id, 30_000);
+        assert!(
+            r.is_rescue_rf_stay_active(),
+            "1st failed Live DM stays Live"
+        );
+        r.on_rescuer_dm_exhausted(v_id, 40_000);
+        assert!(
+            !r.is_rescue_rf_stay_active(),
+            "teardown (d): 2nd failed Live DM -> Left must clear rf_stay_off_home"
+        );
+        assert_eq!(r.lora_cfg.frequency_hz, 868_100_000);
+        assert_eq!(
+            r.open_inbox()
+                .find_distress_by_src_id(&v_id)
+                .unwrap()
+                .rescue_state,
+            RescueState::Left
+        );
+    }
+}
+
+/// R-07 Part 2 follow-up (`@duet-two` 1798775293873, `@duet` 1798775322474):
+/// Point 4: If `exit_rendezvous_scan` fails on a transient SX1262 SPI error, the radio fails
+/// closed (`radio_ready == false`, `RADIO FAULT`, preserving `pre_sos_lora_restore`) and F-09
+/// 5 s recovery restores EU868_G1 home `868.100 MHz` + operator power/preamble once SPI heals.
+#[test]
+fn r07_part2_followup_4_failed_exit_rendezvous_scan_recovers_to_home_via_f09() {
+    use kestrel_core::routing::RegionId;
+
+    let (mut app, sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xE9; 32]);
+    sh.now.set(1_000);
+    app.poll();
+    assert!(app.set_tx_power_dbm(9));
+    app.lora_cfg.preamble_syms = 8;
+
+    // Enter listen-scan at t = 23_500 -> tuned to 869.525 MHz with pre_sos_lora_restore = Some((9, 8)).
+    sh.now.set(23_500);
+    app.poll();
+    assert!(app.is_rendezvous_scan_active());
+    assert_eq!(app.lora_cfg.frequency_hz, 869_525_000);
+    assert_eq!(app.pre_sos_lora_restore, Some((9, 8)));
+
+    // Inject transient SPI error right when scan exits at t = 29_000!
+    sh.fail_spi.set(true);
+    sh.now.set(29_000);
+    app.poll();
+    assert!(!app.is_rendezvous_scan_active());
+    assert!(
+        !app.radio_ready,
+        "Part 2 follow-up #4: failed exit_rendezvous_scan must fail closed (radio_ready=false)"
+    );
+    assert_eq!(
+        app.pre_sos_lora_restore,
+        Some((9, 8)),
+        "pre_sos_lora_restore must stay armed so F-09 recovery knows to restore home"
+    );
+
+    // Heal SPI and advance +5.5 s -> F-09 recovery restores G1 home `868.100 MHz` + (9 dBm, 8 syms)!
+    sh.fail_spi.set(false);
+    sh.now.set(34_500);
+    app.poll();
+    assert!(
+        app.radio_ready,
+        "Part 2 follow-up #4: F-09 5 s recovery must restore radio_ready=true"
+    );
+    assert_eq!(
+        app.lora_cfg.frequency_hz, 868_100_000,
+        "F-09 recovery after failed scan exit must retune to G1 home 868.100 MHz"
+    );
+    assert_eq!(app.lora_cfg.tx_power_dbm, 9);
+    assert_eq!(app.lora_cfg.preamble_syms, 8);
+    assert!(app.pre_sos_lora_restore.is_none());
+}
