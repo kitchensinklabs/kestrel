@@ -6679,3 +6679,91 @@ fn double_fault_beacon_only_a_per_activation_incident_id_differs_within_boot() {
         "DF v3: fresh boot triggered at a different uptime ms must derive a distinct incident_id"
     );
 }
+
+/// claude 1798786195138 item 3b: after a failed commit on restart, one incident can span several
+/// random `K_rec` epochs (`>= 0x8000`), which have no order across boots. A cancel heard at boot
+/// B's epoch must refuse a pre-cancel copy from boot A, even when boot A's random epoch is higher.
+#[test]
+fn item_3b_a_higher_random_epoch_copy_of_a_cancelled_incident_is_refused() {
+    let victim = derive_id(0x46, 0);
+    let inc = [0x3b; 8];
+    let boot_a = build_simple_frame(
+        &victim,
+        OPEN_KIND_DISTRESS,
+        0x9abc,
+        10,
+        7,
+        inc,
+        5,
+        None,
+        None,
+        "",
+    );
+    let cancel_b = build_simple_frame(
+        &victim,
+        OPEN_KIND_DISTRESS_CANCEL,
+        0x8123,
+        5,
+        7,
+        inc,
+        9,
+        None,
+        None,
+        "",
+    );
+    let mut rx = OpenSosEngine::new();
+    let mut t = 1_000u64;
+    assert!(matches!(
+        feed_open(&mut rx, &cancel_b, &mut t),
+        OpenRxOutcome::Verified { .. }
+    ));
+    assert_eq!(
+        feed_open(&mut rx, &boot_a, &mut t),
+        OpenRxOutcome::Dropped(OpenDropReason::CancelledIncident),
+        "item 3b: a random-epoch copy of a cancelled incident MUST NOT pass or be relayed"
+    );
+}
+
+/// Item 3b, the other side: the wider rule keys on the incident, so a new SOS from the same device
+/// after the cancel (a fresh incident id, here at a lower random epoch) still goes through.
+#[test]
+fn item_3b_a_new_sos_from_the_same_device_after_the_cancel_still_shows() {
+    let victim = derive_id(0x47, 0);
+    let cancel = build_simple_frame(
+        &victim,
+        OPEN_KIND_DISTRESS_CANCEL,
+        0x8123,
+        5,
+        7,
+        [0x3c; 8],
+        9,
+        None,
+        None,
+        "",
+    );
+    let fresh = build_simple_frame(
+        &victim,
+        OPEN_KIND_DISTRESS,
+        0x8001,
+        1,
+        7,
+        [0x3d; 8],
+        1,
+        None,
+        None,
+        "",
+    );
+    let mut rx = OpenSosEngine::new();
+    let mut t = 1_000u64;
+    assert!(matches!(
+        feed_open(&mut rx, &cancel, &mut t),
+        OpenRxOutcome::Verified { .. }
+    ));
+    assert!(
+        matches!(
+            feed_open(&mut rx, &fresh, &mut t),
+            OpenRxOutcome::Verified { .. }
+        ),
+        "item 3b: a new SOS (new incident id) from the same device MUST still show"
+    );
+}
