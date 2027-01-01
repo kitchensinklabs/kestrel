@@ -21057,7 +21057,7 @@ impl<
                         self.current_distress_rf_resolution_readonly(now),
                         DistressRfResolution::BleOnly
                     );
-                let push_rep = self.open_inbox.push_verified_de01(
+                let push_rep = self.open_inbox.push_verified_de01_ordered(
                     kind,
                     src_id,
                     parsed_opt.as_ref().map(|p| &p.open_pub),
@@ -21071,6 +21071,7 @@ impl<
                     now,
                     direct_on_rendezvous,
                     region_allows_tx,
+                    parsed_opt.as_ref().map(|p| (p.header.epoch, p.header.seq)),
                 );
                 let alarm = push_rep.alarm_active;
                 if let Some(old_peer) = push_rep.superseded_rescue_peer {
@@ -21089,7 +21090,8 @@ impl<
                 let clean_len = strip_bidi_controls(raw_text, &mut clean_buf);
                 let clean_text =
                     core::str::from_utf8(clean_buf.get(..clean_len).unwrap_or(&[])).unwrap_or("");
-                if !clean_text.is_empty()
+                if !push_rep.stale_ignored
+                    && !clean_text.is_empty()
                     && (kind == kestrel_core::open::OPEN_KIND_DISTRESS
                         || kind == kestrel_core::open::OPEN_KIND_DISTRESS_TEST
                         || kind == OPEN_KIND_TEXT
