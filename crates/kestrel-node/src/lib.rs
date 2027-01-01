@@ -662,20 +662,20 @@ impl<
             keystore_dirty: false,
             ka25_gate: Ka25Gate::new(ka25_secret),
             new_peer_relays_in_window: 0,
-            relay_ring: const { RelaySeenRing::new(600_000) },
+            // All-zero `const` initializers lower to `memset(0)` (zero `.rodata` flash bloat and
+            // zero stack inflation), with non-zero window/cap scalars applied right below.
+            relay_ring: const { RelaySeenRing::new(0) },
             last_hop_evidence: const { LastHopEvidence::new() },
-            neighbors: const {
-                NeighborTable::new_with_windows(NEIGHBOR_FRESH_MS, NEIGHBOR_ROUTE_TTL_MS)
-            },
+            neighbors: const { NeighborTable::new_with_windows(0, 0) },
             neighbor_tombstones: const { WatermarkStore::new() },
-            next_hops: const { NextHopTable::new(ROUTE_TTL_MS) },
+            next_hops: const { NextHopTable::new(0) },
             reliable_dm: const { ReliableDmQueue::new() },
             recently_acked: const { [RecentAckEntry::empty(); MAX_PEERS] },
             recent_ack_cursor: 0,
-            opaque_limiter: const { OpaqueRelayLimiter::rfc_default() },
-            group_relay_limiter: const { OpaqueRelayLimiter::rfc_default() },
-            beacon_relay_limiter: const { OpaqueRelayLimiter::new(60_000, 1, BEACON_RELAY_MAX_GLOBAL) },
-            hs_limiter: const { HandshakeRateLimiter::rfc_default() },
+            opaque_limiter: const { OpaqueRelayLimiter::new(0, 0, 0) },
+            group_relay_limiter: const { OpaqueRelayLimiter::new(0, 0, 0) },
+            beacon_relay_limiter: const { OpaqueRelayLimiter::new(0, 0, 0) },
+            hs_limiter: const { HandshakeRateLimiter::new_zeroed() },
             outbound: const { [OutboundEcho::empty(); 32] },
             outbound_cursor: 0,
             sessions: const { [const { None }; MAX_SESSIONS] },
@@ -701,6 +701,15 @@ impl<
             #[cfg(test)]
             ka25_test_override: None,
         };
+        node.relay_ring.set_ttl_ms(600_000);
+        node.neighbors
+            .set_windows_ms(NEIGHBOR_FRESH_MS, NEIGHBOR_ROUTE_TTL_MS);
+        node.next_hops.set_ttl_ms(ROUTE_TTL_MS);
+        node.opaque_limiter.configure_rfc_default();
+        node.group_relay_limiter.configure_rfc_default();
+        node.beacon_relay_limiter
+            .configure(60_000, 1, BEACON_RELAY_MAX_GLOBAL);
+        node.hs_limiter.configure_rfc_default();
         node.neighbors.set_reservoir_key(reservoir_key);
         reservoir_key.zeroize();
         ka25_secret.zeroize();

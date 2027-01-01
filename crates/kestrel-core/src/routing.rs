@@ -1138,6 +1138,12 @@ impl<const CAP: usize> RelaySeenRing<CAP> {
         }
     }
 
+    /// Set the replay/dedup TTL window in milliseconds (allows all-zero `const` construction
+    /// without emitting a multi-KiB `.rodata` template in embedded flash).
+    pub fn set_ttl_ms(&mut self, ttl_ms: u64) {
+        self.ttl_ms = ttl_ms;
+    }
+
     /// Compute the 12-byte full immutable frame digest (`BLAKE2s-256(frame[6..])[..12]`, `KA-37`).
     #[must_use]
     pub fn frame_digest(frame: &[u8]) -> Option<[u8; 12]> {
@@ -1622,6 +1628,11 @@ impl<const CAP: usize> NextHopTable<CAP> {
             entries: [NextHopEntry::empty(); CAP],
             ttl_ms,
         }
+    }
+
+    /// Set the route expiry TTL in milliseconds (allows all-zero `const` initialization).
+    pub fn set_ttl_ms(&mut self, ttl_ms: u64) {
+        self.ttl_ms = ttl_ms;
     }
 
     /// Learn or refresh a confirmed authenticated next-hop 16-bit relay handle for `dest_id`
@@ -2207,6 +2218,27 @@ impl<const CAP: usize> NeighborTable<CAP> {
             route_ttl_s: route_sec,
             reservoir_key: [0u8; 32],
         }
+    }
+
+    /// Configure neighbor freshness and route-match windows in milliseconds after all-zero `const`
+    /// initialization (avoids emitting a multi-KiB `.rodata` template in embedded flash).
+    pub fn set_windows_ms(&mut self, fresh_ms: u64, route_ttl_ms: u64) {
+        let fresh_sec = if (fresh_ms / 1_000) > u64::from(u32::MAX) {
+            u32::MAX
+        } else {
+            (fresh_ms / 1_000) as u32
+        };
+        let route_raw = if (route_ttl_ms / 1_000) > u64::from(u32::MAX) {
+            u32::MAX
+        } else {
+            (route_ttl_ms / 1_000) as u32
+        };
+        self.fresh_s = fresh_sec;
+        self.route_ttl_s = if route_raw > fresh_sec {
+            fresh_sec
+        } else {
+            route_raw
+        };
     }
 
     /// Install the boot-ephemeral HKDF-derived reservoir sampling key (`Draft 3.1 E2`).
@@ -3095,6 +3127,19 @@ impl<const MAX_SOURCES: usize> OpaqueRelayLimiter<MAX_SOURCES> {
         }
     }
 
+    /// Configure window and caps after all-zero `const` initialization (avoids `.rodata` template).
+    pub fn configure(&mut self, window_ms: u64, max_per_source: u16, max_global: u16) {
+        self.window_ms = window_ms;
+        self.max_per_source = max_per_source;
+        self.max_global = max_global;
+    }
+
+    /// Apply RFC-0004 §2.2 default limits (`4` / `10s` per source, `20` / `10s` global) after
+    /// all-zero `const` initialization.
+    pub fn configure_rfc_default(&mut self) {
+        self.configure(10_000, 4, OPAQUE_RELAY_RFC_DEFAULT_MAX_GLOBAL);
+    }
+
     /// Default RFC-0004 §2.2 limits: `4` opaque relays / `10s` per source, `20` / `10s` global.
     #[must_use]
     pub const fn rfc_default() -> Self {
@@ -3217,6 +3262,28 @@ impl<const MAX_SOURCES: usize> HandshakeRateLimiter<MAX_SOURCES> {
             unknown_global_count: 0,
             unknown_sources: [RateBucket::empty(); MAX_SOURCES],
         }
+    }
+
+    /// All-zero `const` constructor paired with [`Self::configure_rfc_default`] to avoid emitting
+    /// a multi-KiB `.rodata` initializer template in embedded flash.
+    #[must_use]
+    pub const fn new_zeroed() -> Self {
+        Self {
+            global_window_ms: 0,
+            max_global: 0,
+            unknown_src_window_ms: 0,
+            global_window_start_ms: 0,
+            global_count: 0,
+            unknown_global_count: 0,
+            unknown_sources: [RateBucket::empty(); MAX_SOURCES],
+        }
+    }
+
+    /// Apply RFC-0003 §3.1 default handshake rate limits (`4/1s` global, `1/10s` per unknown).
+    pub fn configure_rfc_default(&mut self) {
+        self.global_window_ms = 1_000;
+        self.max_global = 4;
+        self.unknown_src_window_ms = 10_000;
     }
 
     /// Evaluate and consume 1 handshake admission token against ONLY the global unknown-source
@@ -5854,5 +5921,148 @@ mod tests {
         assert_eq!(q.pending_count(), 1);
         assert_eq!(q.purge_peer_kind(&peer, true), 1);
         assert_eq!(q.pending_count(), 0);
+    }
+
+    #[test]
+    fn zero_const_init_plus_setters_match_routing_tables() {
+        // 1. RelaySeenRing: zero-const + set_ttl_ms matches RelaySeenRing::new(ttl_ms)
+        let mut ring_direct = RelaySeenRing::<8>::new(600_000);
+        let mut ring_zero = const { RelaySeenRing::<8>::new(0) };
+        ring_zero.set_ttl_ms(600_000);
+        let mut frame = [0u8; 48];
+        let hdr = FrameHeader {
+            hop_limit: 3,
+            transit_flags: 0,
+            next_hop: 0,
+            relay_id: 0,
+            frame_type: FrameType::DmData,
+            hop_start: 3,
+            want_ack: false,
+            ok_to_bridge: false,
+            is_broadcast: false,
+            qos_class: 1,
+            src_id: [0x11; 8],
+            dst_tag: [0x22; 4],
+            epoch: 1,
+            seq: 7,
+        };
+        assert!(hdr.encode(&mut frame).is_ok());
+        let wire = &frame[..];
+        assert!(ring_direct.evaluate_relay(wire, 1_000));
+        assert!(ring_zero.evaluate_relay(wire, 1_000));
+        let mid_direct = ring_direct.evaluate_relay(wire, 500_000);
+        let mid_zero = ring_zero.evaluate_relay(wire, 500_000);
+        assert_eq!(mid_direct, mid_zero);
+        assert!(!mid_zero);
+        let exp_direct = ring_direct.evaluate_relay(wire, 1_100_001);
+        let exp_zero = ring_zero.evaluate_relay(wire, 1_100_001);
+        assert_eq!(exp_direct, exp_zero);
+        assert!(exp_zero);
+
+        // 2. NextHopTable: zero-const + set_ttl_ms matches NextHopTable::new(ttl_ms)
+        let mut hop_direct = NextHopTable::<8>::new(60_000);
+        let mut hop_zero = const { NextHopTable::<8>::new(0) };
+        hop_zero.set_ttl_ms(60_000);
+        let dest = [0xA5u8; 8];
+        hop_direct.learn(dest, 0x1234, 10_000);
+        hop_zero.learn(dest, 0x1234, 10_000);
+        assert_eq!(
+            hop_direct.lookup(dest, 50_000),
+            hop_zero.lookup(dest, 50_000)
+        );
+        assert_eq!(hop_zero.lookup(dest, 50_000), Some(0x1234));
+        assert_eq!(
+            hop_direct.lookup(dest, 75_000),
+            hop_zero.lookup(dest, 75_000)
+        );
+        assert_eq!(hop_zero.lookup(dest, 75_000), None);
+
+        // 3. NeighborTable: zero-const + set_windows_ms matches new_with_windows (including clamp)
+        let mut nbr_direct = NeighborTable::<8>::new_with_windows(1_200_000, 2_000_000);
+        let mut nbr_zero = const { NeighborTable::<8>::new_with_windows(0, 0) };
+        nbr_zero.set_windows_ms(1_200_000, 2_000_000);
+        assert_eq!(nbr_zero.fresh_s, nbr_direct.fresh_s);
+        assert_eq!(nbr_zero.route_ttl_s, nbr_direct.route_ttl_s);
+        assert_eq!(nbr_zero.route_ttl_s, 1_200);
+        let mut tombs_a = WatermarkStore::<8>::new();
+        let mut tombs_b = WatermarkStore::<8>::new();
+        let peer = [0x11; 8];
+        let _ = nbr_direct.admit_new(
+            peer,
+            1,
+            1,
+            NeighborRole::Leaf,
+            true,
+            true,
+            10_000,
+            &mut tombs_a,
+        );
+        let _ = nbr_zero.admit_new(
+            peer,
+            1,
+            1,
+            NeighborRole::Leaf,
+            true,
+            true,
+            10_000,
+            &mut tombs_b,
+        );
+        let _ = nbr_direct.refresh_existing(peer, 1, 2, None, true, 610_000);
+        let _ = nbr_zero.refresh_existing(peer, 1, 2, None, true, 610_000);
+        assert_eq!(
+            nbr_direct.is_live_established(&peer, 1_200_000),
+            nbr_zero.is_live_established(&peer, 1_200_000)
+        );
+        assert!(nbr_zero.is_live_established(&peer, 1_200_000));
+        assert_eq!(
+            nbr_direct.is_live_established(&peer, 2_000_000),
+            nbr_zero.is_live_established(&peer, 2_000_000)
+        );
+        assert!(!nbr_zero.is_live_established(&peer, 2_000_000));
+        let mut nbr_sat = const { NeighborTable::<4>::new_with_windows(0, 0) };
+        nbr_sat.set_windows_ms(u64::MAX, u64::MAX);
+        assert_eq!(nbr_sat.fresh_s, u32::MAX);
+        assert_eq!(nbr_sat.route_ttl_s, u32::MAX);
+    }
+
+    #[test]
+    fn zero_const_init_plus_setters_match_rate_limiters() {
+        // 4. OpaqueRelayLimiter: zero-const + configure_rfc_default matches rfc_default
+        let mut orl_direct = OpaqueRelayLimiter::<8>::rfc_default();
+        let mut orl_zero = const { OpaqueRelayLimiter::<8>::new(0, 0, 0) };
+        orl_zero.configure_rfc_default();
+        let src = [0x55u8; 8];
+        for i in 0..6u64 {
+            assert_eq!(
+                orl_direct.allow(src, 1_000 + i * 100),
+                orl_zero.allow(src, 1_000 + i * 100)
+            );
+        }
+        assert_eq!(orl_direct.allow(src, 12_000), orl_zero.allow(src, 12_000));
+        assert!(orl_zero.allow(src, 25_000));
+
+        // 5. HandshakeRateLimiter: new_zeroed + configure_rfc_default matches rfc_default
+        let mut hrl_direct = HandshakeRateLimiter::<8>::rfc_default();
+        let mut hrl_zero = const { HandshakeRateLimiter::<8>::new_zeroed() };
+        hrl_zero.configure_rfc_default();
+        for i in 0..5u8 {
+            let p = [i; 8];
+            assert_eq!(
+                hrl_direct.allow(p, true, 1_000),
+                hrl_zero.allow(p, true, 1_000)
+            );
+        }
+        assert_eq!(
+            hrl_direct.allow([0x99; 8], false, 2_500),
+            hrl_zero.allow([0x99; 8], false, 2_500)
+        );
+        assert_eq!(
+            hrl_direct.allow([0x99; 8], false, 3_000),
+            hrl_zero.allow([0x99; 8], false, 3_000)
+        );
+        assert_eq!(
+            hrl_direct.allow([0x99; 8], false, 13_000),
+            hrl_zero.allow([0x99; 8], false, 13_000)
+        );
     }
 }
