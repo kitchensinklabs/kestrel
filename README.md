@@ -252,7 +252,7 @@ gw_bridge on
 gw_rule_add 0 1 LongFast 0 ks-bench 3 2 1 30
 ```
 
-> **Note (T-Echo / T-Echo Lite `bench-dev`):** To fit within the nRF52840 1 MiB FLASH budget, `techo,bench-dev` and `techo-lite,bench-dev` omit plaintext gateway/admin/lab CLI commands (`gw_bridge`, `gw_rule_*`, `ble_gw`, `bridge`, `group_bridge`, `dm_bridge`, `admin_*`, `loc`, `time`, `tz`, `relayed`, `link_probe`, `save_*`, `target`, `kb`, `dsi_stat`, `off_branding`, `panic_test`). Use **Kestrel Console** or the encrypted `@KS` companion (`kestrel-cli`) — all `@KS` companion handlers remain intact on T-Echo, or use the full plaintext CLI on dongle / ESP32-S3 builds.
+> **Note (T-Echo / T-Echo Lite `bench-dev`):** To fit within the nRF52840 1 MiB FLASH budget, `techo,bench-dev` and `techo-lite,bench-dev` omit plaintext gateway/admin/lab CLI commands (`gw_bridge`, `gw_rule_*`, `ble_gw`, `bridge`, `group_bridge`, `dm_bridge`, `admin_*`, `loc`, `time`, `tz`, `relayed`, `link_probe`, `save_*`, `target`, `kb`, `dsi_stat`, `off_branding`, `panic_test`). Kestrel Console buttons that send these plaintext commands won't work over USB on a trimmed T-Echo `bench-dev` build; use the encrypted `@KS` companion (`kestrel-cli`) — all `@KS` handlers remain intact on T-Echo — or a dongle / ESP32-S3 build.
 
 ---
 
