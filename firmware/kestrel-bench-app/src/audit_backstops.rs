@@ -13510,3 +13510,48 @@ fn de01_prb_review_p2_live_ack_resets_consecutive_failure_counter() {
         "second consecutive failed Live DM must transition to Left"
     );
 }
+
+/// Zero-behavior-change RAM reclaim guard: verifies `dual_rx_seen` `base_ms + u32` delta rebase
+/// across `2^30 ms` and `u32::MAX` rollover, plus compact `BlePendingTx` `None`/`Some(slot)` encode.
+#[test]
+fn ram_reclaim_dual_rx_seen_rebase_and_ble_pending_tx_slot_roundtrip() {
+    use kestrel_core::routing::RegionId;
+
+    let (mut app, _sh) = boot_with_seed(Some(RegionId::Us915Wide500k as u8), [0xA9; 32]);
+    let d_old = [0x11; 12];
+    let d_keep = [0x22; 12];
+    let d_wrap = [0x33; 12];
+
+    app.mark_recently_delivered(d_old, 1_000);
+    assert!(app.was_recently_delivered(d_old, 5_000));
+    assert!(!app.was_recently_delivered(d_old, 12_000));
+
+    let t_near = (1u64 << 30) - 2_000;
+    app.mark_recently_delivered(d_keep, t_near);
+    let t_after = (1u64 << 30) + 1_000;
+    app.mark_recently_delivered(d_wrap, t_after);
+    assert!(
+        app.was_recently_delivered(d_keep, t_after + 1_000),
+        "dual_rx_seen entry 4 s old must survive 2^30 ms rebase"
+    );
+    assert!(!app.was_recently_delivered(d_old, t_after + 1_000));
+
+    // Across u32::MAX rollover (49.7 days).
+    let t_wrap = u64::from(u32::MAX) - 500;
+    app.mark_recently_delivered(d_wrap, t_wrap);
+    assert!(app.was_recently_delivered(d_wrap, t_wrap + 5_000));
+    assert!(!app.was_recently_delivered(d_wrap, t_wrap + 10_500));
+
+    // BlePendingTx compact slot round-trip (`None` and `Some(slot)`).
+    assert!(app.enqueue_ble_raw_frame(None, Some(2), b"BLE_TEST_A", "T1"));
+    assert!(app.enqueue_ble_raw_frame(Some(1), None, b"BLE_TEST_B", "T2"));
+    let mut out = [0u8; 64];
+    let (l1, o1, t1) = app.pop_ble_tx_frame_routed(&mut out).unwrap();
+    assert_eq!(&out[..l1], b"BLE_TEST_A");
+    assert_eq!(o1, None);
+    assert_eq!(t1, Some(2));
+    let (l2, o2, t2) = app.pop_ble_tx_frame_routed(&mut out).unwrap();
+    assert_eq!(&out[..l2], b"BLE_TEST_B");
+    assert_eq!(o2, Some(1));
+    assert_eq!(t2, None);
+}
