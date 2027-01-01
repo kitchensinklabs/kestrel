@@ -18006,6 +18006,10 @@ fn double_fault_beacon_only_v2_boot2_base_plus_1_after_cancel_at_base_plus_2_and
         live_slot.alarm_active,
         "DF v2: boot 2 BASE+1 must re-raise SOS alarm"
     );
+    assert_eq!(
+        live_slot.rx_ms, 11_000,
+        "DF v2: same-epoch cancel lift does not refresh rx_ms (next in-order frame refreshes it)"
+    );
     assert_eq!(live_slot.open_seq, OPEN_TRNG_FAULT_SEQ_BASE + 1);
     assert!(!live_slot.has_x25519);
     assert_eq!(live_slot.rescue_state, RescueState::Idle);
@@ -18071,7 +18075,7 @@ fn double_fault_beacon_only_v2_boot2_base_plus_1_after_cancel_at_base_plus_2_and
     );
     assert!(r_b2.alarm_active);
     let s = inbox.find_distress_by_src_id(&v_id).unwrap();
-    assert!(!s.cancelled && s.alarm_active);
+    assert!(!s.cancelled && s.alarm_active && s.rx_ms == 10_000);
     // Advance to `BASE + 5` at 30 s, then replay lower `BASE + 1` on same uncancelled incident:
     // DF v3 plain seq order rejects `BASE + 1 < BASE + 5` (`rx_ms` stays 30_000), while `BASE + 6`
     // advances `rx_ms` to 50_000!
@@ -22984,13 +22988,12 @@ fn open_inbox_restart_reset_rotating_recordings_expire_and_seen_never_evicts() {
         );
     }
 
-    // 2. Fill all 8 entries (`E1..E8`); replaying already-seen `E2` repeatedly MUST NEVER evict `E1`.
+    // 2. Fill all 4 entries (`E1..E4`); replaying already-seen `E2` repeatedly MUST NEVER evict
+    //    `E1`, AND rotating all 4 recordings still expires cleanly after 30 min.
     {
         let mut inbox = OpenInboxRing::<4>::new();
         let inc = [0x92; 8];
-        let epochs: [u16; 8] = [
-            0xA001, 0xA002, 0xA003, 0xA004, 0xA005, 0xA006, 0xA007, 0xA008,
-        ];
+        let epochs: [u16; 4] = [0xA001, 0xA002, 0xA003, 0xA004];
         for (i, &ep) in epochs.iter().enumerate() {
             let t = 1_000 + (i as u64) * 310_000;
             inbox.push_verified_de01_ordered(
@@ -23003,7 +23006,7 @@ fn open_inbox_restart_reset_rotating_recordings_expire_and_seen_never_evicts() {
                 5,
                 80,
                 None,
-                "INIT8",
+                "INIT4",
                 t,
                 true,
                 true,
@@ -23011,7 +23014,7 @@ fn open_inbox_restart_reset_rotating_recordings_expire_and_seen_never_evicts() {
             );
         }
         let last_new_ms = inbox.find_distress_by_src_id(&src_id).unwrap().rx_ms;
-        assert_eq!(last_new_ms, 1_000 + 7 * 310_000);
+        assert_eq!(last_new_ms, 1_000 + 3 * 310_000);
 
         // Replay already-seen E2 ten times (well past 5-min cooldown each time).
         for j in 1u64..=10 {
@@ -23055,9 +23058,9 @@ fn open_inbox_restart_reset_rotating_recordings_expire_and_seen_never_evicts() {
         assert!(!rep_e1.alarm_active);
         assert_eq!(
             slot.rx_ms, last_new_ms,
-            "already-seen E2 replays must NEVER push E1 out of the 8-epoch list"
+            "already-seen E2 replays must NEVER push E1 out of the 4-entry (epoch, max_seq) ring"
         );
-        assert_eq!(slot.open_epoch, epochs[7]);
+        assert_eq!(slot.open_epoch, epochs[3]);
         assert!(slot.is_expired(t_e1));
     }
 
@@ -23160,27 +23163,105 @@ fn open_inbox_restart_reset_rotating_recordings_expire_and_seen_never_evicts() {
         assert_eq!(s4.batt_pct, 55);
         assert_eq!(s4.rx_ms, 150_000);
 
-        // Replaying 0xB003 (which was recorded during cooldown!) even AFTER 5 min must NOT refresh rx_ms.
-        inbox.push_verified_de01_ordered(
-            OPEN_KIND_DISTRESS,
-            src_id,
-            Some(&ed_pub),
-            Some(x_pub_b),
-            inc,
-            12,
-            5,
-            50,
-            None,
-            "B3_REPLAY",
-            500_000,
-            true,
-            true,
-            Some((0xB003, 1)),
-        );
-        assert_eq!(
-            inbox.find_distress_by_src_id(&src_id).unwrap().rx_ms,
-            150_000
-        );
+        // Replaying 0xB003 (which arrived inside cooldown) once cooldown ends adopts it ONCE,
+        // records it, and then every subsequent replay is refused and expires cleanly!
+        // First, let's verify `@duet` Q1 (`1798789606249`): a device that restarts once inside the
+        // 5-min cooldown (at +2 min) and then runs normally for 40 minutes MUST keep updating
+        // position, battery, and `rx_ms` and stay visible the entire 40 minutes!
+        {
+            use kestrel_core::open::{OpenPosition, POS_SRC_GNSS};
+            let mut inbox_q1 = OpenInboxRing::<4>::new();
+            let inc_q1 = [0x97; 8];
+            let mk_pos = |lat: i32| {
+                Some(OpenPosition {
+                    lat_e7: lat,
+                    lon_e7: -1_220_000_000,
+                    alt_m: 100,
+                    acc_m: 5,
+                    fix_age_s: 1,
+                    src: POS_SRC_GNSS,
+                    precision_flags: 0,
+                })
+            };
+            // t = 10 s: Boot 1 (E1)
+            inbox_q1.push_verified_de01_ordered(
+                OPEN_KIND_DISTRESS,
+                src_id,
+                Some(&ed_pub),
+                Some(x_pub_a),
+                inc_q1,
+                12,
+                5,
+                95,
+                mk_pos(370_000_000),
+                "B1",
+                10_000,
+                true,
+                true,
+                Some((0xD001, 1)),
+            );
+            // t = 60 s: Boot 2 (E2) -> takes first restart reset, starts 5-min cooldown [60s..360s].
+            inbox_q1.push_verified_de01_ordered(
+                OPEN_KIND_DISTRESS,
+                src_id,
+                Some(&ed_pub),
+                Some(x_pub_a),
+                inc_q1,
+                12,
+                5,
+                90,
+                mk_pos(371_000_000),
+                "B2",
+                60_000,
+                true,
+                true,
+                Some((0xD002, 1)),
+            );
+            // t = 180 s (+2 min, INSIDE 5-min cooldown!): Boot 3 (E3) starts and then runs normally
+            // for 40 minutes (`seq = 1..=41`, 1 msg/min) with moving GPS position and falling battery!
+            for min in 0u32..=40 {
+                let t = 180_000 + u64::from(min) * 60_000;
+                let batt = 85u8.saturating_sub(min as u8);
+                let lat = 372_000_000 + (min as i32) * 10_000;
+                inbox_q1.push_verified_de01_ordered(
+                    OPEN_KIND_DISTRESS,
+                    src_id,
+                    Some(&ed_pub),
+                    Some(x_pub_a),
+                    inc_q1,
+                    12,
+                    5 + min * 60,
+                    batt,
+                    mk_pos(lat),
+                    "B3_LIVE",
+                    t,
+                    true,
+                    true,
+                    Some((0xD003, 1 + min)),
+                );
+                let s = inbox_q1.find_distress_by_src_id(&src_id).unwrap();
+                assert!(
+                    !s.is_expired(t),
+                    "duet Q1: honest device restarting at +2 min must stay visible at +{min} min"
+                );
+                assert!(s.alarm_active);
+            }
+            let s_end = inbox_q1.find_distress_by_src_id(&src_id).unwrap();
+            assert_eq!(
+                s_end.open_epoch, 0xD003,
+                "duet Q1: Boot 3 epoch MUST be adopted once 5-min cooldown ends"
+            );
+            assert_eq!(
+                s_end.batt_pct, 45,
+                "duet Q1: battery MUST keep moving through 40 minutes of normal Boot 3 messages"
+            );
+            assert_eq!(
+                s_end.position.unwrap().lat_e7,
+                372_000_000 + 40 * 10_000,
+                "duet Q1: position MUST keep moving through 40 minutes of normal Boot 3 messages"
+            );
+            assert_eq!(s_end.rx_ms, 180_000 + 40 * 60_000);
+        }
     }
 
     // 4. SG-9 verify-before-record end-to-end through `BenchApp::poll()`: forged bad-sig frame
@@ -23374,4 +23455,210 @@ fn open_inbox_restart_reset_honest_24h_per_message_restart_and_beacon_only_plain
         assert_eq!(slot2.open_seq, OPEN_TRNG_FAULT_SEQ_BASE + 6);
         assert_eq!(slot2.rx_ms, 50_000);
     }
+}
+
+/// Q3 (`@claude` 1798789725122, `@duet` 1798789747090):
+/// 1. Victim is live on Boot C (`0xE0C0`, seq 1..5). After cooldown, attacker replays an unheard
+///    earlier boot (`0xE0B0`, seq 1) with stale position/battery, taking `open_epoch = 0xE0B0`.
+///    The victim's VERY NEXT real message `(0xE0C0, seq=6)` MUST immediately reclaim the slot
+///    within one message (even inside the 5-min cooldown!) and restore live position & battery,
+///    while replaying `(0xE0B0, seq=1)` stays refused.
+/// 2. On-screen restart protection: while `0xE0C0` is on screen, even if 4 unseen epochs arrive
+///    inside cooldown (filling/wrapping the 4-entry list), `0xE0C0` MUST NEVER be evicted — so if
+///    an unheard epoch `0xE0FF` later hijacks after cooldown, `(0xE0C0, seq=7)` STILL reclaims
+///    in one message!
+#[test]
+#[allow(clippy::too_many_lines)]
+fn open_inbox_restart_reset_q3_unheard_boot_hijack_and_on_screen_protection() {
+    use kestrel_core::open::{OpenIdentity, OpenPosition, OPEN_KIND_DISTRESS, POS_SRC_GNSS};
+
+    let k = OpenIdentity::derive_from_seeds(&[0xD7; 32], &[0xD8; 32], 0x8000_0060).unwrap();
+    let src_id = *k.open_src_id();
+    let ed_pub = *k.open_pub();
+    let x_pub = *k.open_x25519();
+    let inc = [0x99; 8];
+    let mk_pos = |lat: i32| {
+        Some(OpenPosition {
+            lat_e7: lat,
+            lon_e7: -1_220_000_000,
+            alt_m: 100,
+            acc_m: 5,
+            fix_age_s: 1,
+            src: POS_SRC_GNSS,
+            precision_flags: 0,
+        })
+    };
+
+    let mut inbox = OpenInboxRing::<4>::new();
+    // 1. Live Boot C (`0xE0C0`, seq 1..=5) on screen.
+    for seq in 1u32..=5 {
+        inbox.push_verified_de01_ordered(
+            OPEN_KIND_DISTRESS,
+            src_id,
+            Some(&ed_pub),
+            Some(x_pub),
+            inc,
+            12,
+            seq * 30,
+            80 - seq as u8,
+            mk_pos(380_000_000 + (seq as i32) * 1_000),
+            "LIVE_EC",
+            u64::from(seq) * 30_000,
+            true,
+            true,
+            Some((0xE0C0, seq)),
+        );
+    }
+
+    // Attacker replays unheard earlier boot `0xE0B0` (seq=1) at t=500s -> takes slot & starts
+    // 5-min cooldown [500s..800s].
+    let r_old = inbox.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        src_id,
+        Some(&ed_pub),
+        Some(x_pub),
+        inc,
+        12,
+        5,
+        99,
+        mk_pos(300_000_000),
+        "STALE_EB",
+        500_000,
+        true,
+        true,
+        Some((0xE0B0, 1)),
+    );
+    assert!(r_old.alarm_active);
+    assert_eq!(
+        inbox.find_distress_by_src_id(&src_id).unwrap().open_epoch,
+        0xE0B0
+    );
+
+    // Victim's VERY NEXT live message `(0xE0C0, seq=6)` arrives at t=530s (inside cooldown!):
+    // MUST reclaim immediately in ONE message!
+    let r_reclaim = inbox.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        src_id,
+        Some(&ed_pub),
+        Some(x_pub),
+        inc,
+        12,
+        210,
+        74,
+        mk_pos(380_006_000),
+        "LIVE_EC_6",
+        530_000,
+        true,
+        true,
+        Some((0xE0C0, 6)),
+    );
+    assert!(
+        r_reclaim.alarm_active,
+        "claude Q3: real EC seq=6 MUST reclaim the slot in one message after unheard EB hijack"
+    );
+    let s_live = inbox.find_distress_by_src_id(&src_id).unwrap();
+    assert_eq!(s_live.open_epoch, 0xE0C0);
+    assert_eq!(s_live.open_seq, 6);
+    assert_eq!(s_live.batt_pct, 74);
+    assert_eq!(s_live.position.unwrap().lat_e7, 380_006_000);
+    assert_eq!(s_live.rx_ms, 530_000);
+
+    // 2. On-screen restart protection: while `0xE0C0` is on screen and cooldown [500s..800s] is
+    //    active, send 4 unseen epochs inside [535s..550s]. `0xE0C0` MUST NEVER be dropped from
+    //    the 4-entry list!
+    for (k_idx, ep) in [0xE101u16, 0xE102, 0xE103, 0xE104].iter().enumerate() {
+        inbox.push_verified_de01_ordered(
+            OPEN_KIND_DISTRESS,
+            src_id,
+            Some(&ed_pub),
+            Some(x_pub),
+            inc,
+            12,
+            5,
+            50,
+            None,
+            "NOISE",
+            535_000 + (k_idx as u64) * 5_000,
+            true,
+            true,
+            Some((*ep, 1)),
+        );
+    }
+    assert_eq!(
+        inbox.find_distress_by_src_id(&src_id).unwrap().open_epoch,
+        0xE0C0
+    );
+
+    // At t=900s (after cooldown), replaying `(0xE0B0, seq=1)` is refused if still in list or wait:
+    // 4 unseen noise frames evicted `0xE0B0`, which is fine; what matters is `0xE0C0` was NEVER
+    // evicted! So when unheard `0xE0FF` hijacks at t=905s, `(0xE0C0, seq=7)` at t=935s MUST STILL
+    // reclaim in ONE message!
+    let r_h2 = inbox.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        src_id,
+        Some(&ed_pub),
+        Some(x_pub),
+        inc,
+        12,
+        5,
+        99,
+        mk_pos(300_000_000),
+        "HIJACK2",
+        905_000,
+        true,
+        true,
+        Some((0xE0FF, 1)),
+    );
+    assert!(r_h2.alarm_active);
+    assert_eq!(
+        inbox.find_distress_by_src_id(&src_id).unwrap().open_epoch,
+        0xE0FF
+    );
+    let r_reclaim2 = inbox.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        src_id,
+        Some(&ed_pub),
+        Some(x_pub),
+        inc,
+        12,
+        240,
+        73,
+        mk_pos(380_007_000),
+        "LIVE_EC_7",
+        935_000,
+        true,
+        true,
+        Some((0xE0C0, 7)),
+    );
+    assert!(
+        r_reclaim2.alarm_active,
+        "duet on-screen protection: 0xE0C0 must NEVER be evicted while on screen"
+    );
+    let s_live2 = inbox.find_distress_by_src_id(&src_id).unwrap();
+    assert_eq!(s_live2.open_epoch, 0xE0C0);
+    assert_eq!(s_live2.open_seq, 7);
+    assert_eq!(s_live2.batt_pct, 73);
+    assert_eq!(s_live2.position.unwrap().lat_e7, 380_007_000);
+    // And replaying `(0xE0FF, seq=1)` again after cooldown (t=1300s) MUST stay refused!
+    let r_h2_dup = inbox.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        src_id,
+        Some(&ed_pub),
+        Some(x_pub),
+        inc,
+        12,
+        5,
+        99,
+        mk_pos(300_000_000),
+        "HIJACK2_DUP",
+        1_300_000,
+        true,
+        true,
+        Some((0xE0FF, 1)),
+    );
+    assert!(!r_h2_dup.alarm_active);
+    assert_eq!(
+        inbox.find_distress_by_src_id(&src_id).unwrap().open_epoch,
+        0xE0C0
+    );
 }
