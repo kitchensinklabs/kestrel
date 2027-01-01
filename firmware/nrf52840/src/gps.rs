@@ -17,6 +17,9 @@ pub struct GpsFix {
     pub lon_deg: f64,
     /// UTC Unix timestamp in seconds.
     pub unix_secs: u64,
+    /// Deep review a5-2: the most recent `$xxGGA` reported a fix with at least 4 satellites
+    /// (a 3D-capable solution). RMC alone cannot tell 2D from 3D.
+    pub three_d: bool,
 }
 
 /// Streaming byte-at-a-time NMEA line assembler & `$xxRMC` parser.
@@ -24,6 +27,9 @@ pub struct NmeaParser {
     buf: [u8; 128],
     len: usize,
     in_sentence: bool,
+    /// Deep review a5-2: fix quality and satellite count from the last valid `$xxGGA`.
+    gga_quality: u8,
+    gga_sats: u8,
 }
 
 impl NmeaParser {
@@ -33,6 +39,8 @@ impl NmeaParser {
             buf: [0u8; 128],
             len: 0,
             in_sentence: false,
+            gga_quality: 0,
+            gga_sats: 0,
         }
     }
 
@@ -51,7 +59,13 @@ impl NmeaParser {
             let n = self.len;
             self.len = 0;
             let line = self.buf.get(..n)?;
-            return parse_rmc_body(line);
+            if let Some((quality, sats)) = parse_gga_quality(line) {
+                self.gga_quality = quality;
+                self.gga_sats = sats;
+                return None;
+            }
+            let three_d = self.gga_quality > 0 && self.gga_sats >= 4;
+            return parse_rmc_body(line).map(|fix| GpsFix { three_d, ..fix });
         }
         if let Some(dst) = self.buf.get_mut(self.len) {
             *dst = b;
@@ -232,5 +246,29 @@ fn parse_rmc_body(body: &[u8]) -> Option<GpsFix> {
         lat_deg,
         lon_deg,
         unix_secs,
+        three_d: false,
     })
+}
+
+/// Deep review a5-2: parse a checksummed `$xxGGA` sentence into `(fix quality, satellites)`.
+fn parse_gga_quality(body: &[u8]) -> Option<(u8, u8)> {
+    let star = body.iter().position(|&b| b == b'*')?;
+    let data = body.get(..star)?;
+    let cks = body.get(star + 1..star + 3)?;
+    let expected = (hex_nibble(*cks.first()?)? << 4) | hex_nibble(*cks.get(1)?)?;
+    let actual = data.iter().fold(0u8, |acc, &b| acc ^ b);
+    if actual != expected {
+        return None;
+    }
+    let mut fields = data.split(|&b| b == b',');
+    let tag = fields.next()?;
+    if tag.len() != 5 || tag.get(2..5) != Some(b"GGA") {
+        return None;
+    }
+    // Fields after the tag: time, lat, N/S, lon, E/W, quality, satellites.
+    let quality = fields.nth(5)?;
+    let sats = fields.next()?;
+    let quality = u8::try_from(parse_u32_ascii(quality).unwrap_or(0)).unwrap_or(0);
+    let sats = u8::try_from(parse_u32_ascii(sats).unwrap_or(0)).unwrap_or(u8::MAX);
+    Some((quality, sats))
 }

@@ -1405,9 +1405,12 @@ fn ka56_build_identity_and_cross_flavour_fail_closed() {
             prod_app.is_fault_mode(),
             "prod build must fail closed on BDEV-stamped KENC storage"
         );
+        // John 2026-12-31 (best degraded mode, "trust nothing saved"): the radio comes up for a
+        // beacon-only SOS under a fresh RAM-only key; ordinary TX stays off and the BDEV state is
+        // never read or used.
         assert!(
-            !prod_app.is_radio_ready(),
-            "faulted prod build must keep radio off"
+            prod_app.is_radio_ready(),
+            "faulted prod build brings the radio up for fresh-key SOS only"
         );
         assert!(
             prod_sh.out.borrow().contains("dev_state_in_prod_build"),
@@ -1614,13 +1617,16 @@ fn kc61_kc62_kc64_kc66_kc35_guards_and_companion_honesty() {
     bad_store.borrow_mut().io_error_once_on_read = Some("identity.bin");
     let mut f = rig_with("T3-S3", NodeRole::Client, RngMode::Good, bad_store, false);
     assert!(f.app.is_fault_mode());
-    assert!(!f.app.is_radio_ready());
+    // John 2026-12-31 (best degraded mode): a STORAGE FAULT keeps ordinary TX blocked but brings
+    // the radio up for SOS-class frames only, so `radio_ready` is now true here. The KC-61 / KC-35
+    // guarantees below (no txpwr change, no radio touch, zero ordinary frames) are unchanged.
+    assert!(f.app.is_radio_ready());
     let params_before = f.sh.tx_params.borrow().len();
     assert!(
         !f.app.set_tx_power_dbm(5),
         "KC-61: set_tx_power_dbm must fail in fault mode"
     );
-    assert!(!f.app.is_radio_ready());
+    assert!(f.app.is_radio_ready());
     assert_eq!(f.sh.tx_params.borrow().len(), params_before);
     f.app.trigger_beacon();
     assert!(
@@ -4457,11 +4463,13 @@ fn pr8_boot_splash_fault_gate_busy_retry_and_off_state_branding() {
                     0,
                     "P4 fault attach must NEVER show splash"
                 );
+                // John 2026-12-31 (best degraded mode): an ENTROPY FAULT keeps ordinary TX
+                // blocked but brings the radio up for beacon-only SOS, so `radio_ok` is true.
                 assert_eq!(
                     real_st.borrow().screen,
                     ShownScreen::Status {
                         fault: true,
-                        radio_ok: false,
+                        radio_ok: true,
                     }
                 );
             }
@@ -4483,11 +4491,13 @@ fn pr8_boot_splash_fault_gate_busy_retry_and_off_state_branding() {
             sh.now.set(step * 200);
             app.poll();
         }
+        // John 2026-12-31 (best degraded mode): an ENTROPY FAULT brings the radio up for
+        // beacon-only SOS while ordinary TX stays blocked, so `radio_ok` is true.
         assert_eq!(
             panel.borrow().screen,
             ShownScreen::Status {
                 fault: true,
-                radio_ok: false,
+                radio_ok: true,
             }
         );
         assert!(panel.borrow().last_headline.contains("FAULT"));

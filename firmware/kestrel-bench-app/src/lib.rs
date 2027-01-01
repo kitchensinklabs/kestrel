@@ -429,6 +429,10 @@ const BENCH_ADMIN_NONCE_CAP: usize = 2;
 const BENCH_GW_PEER_CAP: usize = 4;
 const UI_PREFS_STORAGE_KEY: &str = "ui_prefs.bin";
 const BLE_CFG_STORAGE_KEY: &str = "ble_cfg.bin";
+/// Deep review a4-2: the receiver's memory of cancelled SOS incidents (survives a restart).
+const CANCEL_MARKS_STORAGE_KEY: &str = "open_cxl.bin";
+/// Deep review a4-2: at most one cancel-mark save per 10 min (plus the daily ordinary budget).
+const CANCEL_MARKS_MIN_SAVE_GAP_S: u32 = 600;
 const BLE_CFG_MAGIC_V1: [u8; 4] = *b"KBC1";
 const BLE_CFG_LEN_V1: usize = 16;
 const BLE_CFG_MAGIC_V2: [u8; 4] = *b"KBC2";
@@ -3049,6 +3053,12 @@ pub struct BenchApp<
     last_snr_tenths: i16,
     /// Most recent DM Noise_IK SAS code (`KA-54`: strictly separated from companion pairing SAS).
     last_sas: Option<u32>,
+    /// Deep review a3-4: whether "SOS: CONTACT ATTEMPT" or "SOS RESCUE LINK" is up; `poll` puts
+    /// the SOS headline back once no responder is pending or established (the SAS waits for
+    /// establishment and is then read from the rescue session, so no per-responder table is kept).
+    rescue_trying_shown: bool,
+    /// `last_sas` came from a rescue session (cleared on drop / cancel / expiry).
+    last_sas_is_rescue: bool,
     /// Most recent companion Noise_XX pairing SAS code (`KA-54`).
     pair_sas: Option<u32>,
     /// Authorized pinned gateway peers permitted to inject `GatewayEnvelope` badges (`KA-34`, `KC-31`).
@@ -3086,6 +3096,10 @@ pub struct BenchApp<
     flash_wear_profile: FlashWearProfile,
     ordinary_commits_day_start_ms: u64,
     ordinary_commits_this_day: u16,
+    /// Deep review a4-2: when the pending cancel-mark save is due, and when the last one
+    /// landed (seconds since boot; `0` = none).
+    cxl_save_due_s: u32,
+    cxl_last_save_s: u32,
     headline: [u8; 32],
     headline_len: usize,
     last_msg: [u8; 48],
@@ -3493,6 +3507,8 @@ impl<
             last_rssi: 0,
             last_snr_tenths: 0,
             last_sas: None,
+            rescue_trying_shown: false,
+            last_sas_is_rescue: false,
             pair_sas: None,
             gateway_peers: [None; 4],
             pending_factory_reset_halt_ms: None,
@@ -3521,6 +3537,8 @@ impl<
             flash_wear_profile: FlashWearProfile::Nor100k,
             ordinary_commits_day_start_ms: boot_ms,
             ordinary_commits_this_day: 0,
+            cxl_save_due_s: 0,
+            cxl_last_save_s: 0,
             headline: [0u8; 32],
             headline_len: 0,
             last_msg: [0u8; 48],
@@ -4266,7 +4284,13 @@ impl<
         // - Unknown or corrupt `region.bin` bytes (`KC-62`) -> fail closed into `STORAGE FAULT`.
         let mut reg_buf = [0u8; 4];
         let (active_region, region_configured) =
-            if !self.ble_only && self.storage_ok && self.fault_mode.is_none() {
+            // Best degraded mode (John 12-31): an SOS-capable save fault still reads the
+            // last-known-good region so SOS goes out on the right rendezvous; ordinary TX stays
+            // disabled (`set_lora_tx_enabled` below still requires `fault_mode.is_none()`).
+            if !self.ble_only
+                && ((self.storage_ok && self.fault_mode.is_none())
+                    || (self.sos_degraded_fault() && !self.sos_store_untrusted()))
+            {
                 match self.storage.read(REGION_STORAGE_KEY, &mut reg_buf) {
                     Ok(1) => match region_id_from_u8(reg_buf[0]) {
                         Some(rid) => (RegionProfile::for_region(rid), true),
@@ -4332,26 +4356,29 @@ impl<
         self.node.set_lora_tx_enabled(
             !self.ble_only && self.region_configured && self.fault_mode.is_none(),
         );
-        self.radio_ready = if self.fault_mode.is_some() || self.ble_only {
-            false
-        } else {
-            match self.radio.configure(&self.lora_cfg) {
-                Ok(()) => {
-                    if let Ok(v) = self.radio.read_silicon_version() {
-                        self.silicon_ver = v;
+        // SOS-capable boot faults still configure the radio: `lora_tx_enabled` above stays false,
+        // and `drain_tx_queue` lets only SOS-class frames out (`sos_degraded_fault`).
+        self.radio_ready =
+            if (self.fault_mode.is_some() && !self.sos_degraded_fault()) || self.ble_only {
+                false
+            } else {
+                match self.radio.configure(&self.lora_cfg) {
+                    Ok(()) => {
+                        if let Ok(v) = self.radio.read_silicon_version() {
+                            self.silicon_ver = v;
+                        }
+                        true
                     }
-                    true
+                    Err(_) => {
+                        let _ = writeln!(
+                            ConsoleWriter(&mut self.console),
+                            "[KESTREL ERROR] board={} sx1262_init_failed",
+                            self.board_name
+                        );
+                        false
+                    }
                 }
-                Err(_) => {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERROR] board={} sx1262_init_failed",
-                        self.board_name
-                    );
-                    false
-                }
-            }
-        };
+            };
 
         let boot_ms = self.clock.now_ms();
         let nid = *self.node.identity().node_id();
@@ -4370,8 +4397,16 @@ impl<
         // Open/SOS boot restore (`RFC-0001 SG-9`, `RFC-0004 §4.0a`):
         // Isolated in an `#[inline(never)]` helper so `OpenSosEngine`'s temporary return value
         // never inflates `finish_persistent_boot`'s static stack frame on nRF52840 / ESP32-S3!
-        if self.fault_mode.is_none() {
+        if self.fault_mode.is_none() || (self.sos_degraded_fault() && !self.sos_store_untrusted()) {
             self.restore_open_sos_from_storage(boot_ms);
+            // An entropy fault resumes a saved SOS beacon-only (no rescue handshake keys).
+            if self.is_entropy_fault()
+                && self.open_sos.is_distress_active()
+                && !self.open_sos.is_trng_failed()
+            {
+                self.open_sos.enter_trng_fault_beacon_only();
+            }
+            self.restore_open_cancel_marks();
             if self.open_identity.is_none() {
                 let _ = self.refresh_open_identity_from_storage();
             }
@@ -4636,7 +4671,9 @@ impl<
         } else {
             "SX1262 READY"
         });
-        if self.fault_mode.is_some() {
+        if self.sos_degraded_fault() {
+            self.refresh_fault_status_line();
+        } else if self.fault_mode.is_some() {
             self.set_last_msg("TX DISABLED - CHECK FAULT");
         } else if self.open_sos.is_distress_active() && self.open_sos.is_ephemeral_sos() {
             self.set_last_msg("FLASH FAULT: KEEP POWERED");
@@ -4806,11 +4843,155 @@ impl<
         self.display_dirty = true;
     }
 
+    /// John 2026-12-31 ("bring the device up to the best of our ability; inform the user of
+    /// faults but operate at the best degraded mode we can"): boot faults that still allow SOS.
+    /// A persistence fault (epoch advance/commit or storage write/read fault) keeps ordinary TX
+    /// blocked but allows a receive-only radio plus SOS-class frames, exactly like the
+    /// region-unset receive-only rule (`RFC-0004 §4.0a`). The SOS runs from RAM through the SF-17
+    /// fallbacks. An entropy fault runs SOS beacon-only: no key is ever drawn from the generator
+    /// that failed its boot health check (`DeadRng`, fenced D5 path). Wipe, factory-reset,
+    /// flash-HW and flavour faults stay fully closed here.
+    fn sos_degraded_fault(&self) -> bool {
+        matches!(
+            self.fault_mode,
+            Some(
+                "EPOCH FAULT"
+                    | "STORAGE FAULT"
+                    | "ENTROPY FAULT"
+                    | "FLAVOUR FAULT"
+                    | "FLASH HW FAULT"
+            )
+        )
+    }
+
+    /// John 12-31 ("trust nothing saved"): in a FLAVOUR FAULT (dev-build state on a prod image,
+    /// KA-56) or a FLASH HW FAULT the saved state is untrusted or unreadable. SOS still runs, but
+    /// beacon-only under a fresh RAM-only key; nothing saved is read, restored or trusted.
+    fn sos_store_untrusted(&self) -> bool {
+        matches!(self.fault_mode, Some("FLAVOUR FAULT" | "FLASH HW FAULT"))
+    }
+
+    /// A new SOS needs a fresh RAM-only key: the store is untrusted, or a save fault left the
+    /// stored identity unreadable, so no open identity can be derived to sign with. (A missing
+    /// `identity.bin` is not this case: the unsaved-SOS path derives one from the node key in
+    /// RAM.) Never in an entropy fault.
+    fn sos_needs_fresh_key(&self) -> bool {
+        self.sos_store_untrusted()
+            || (self.sos_degraded_fault()
+                && !self.is_entropy_fault()
+                && self.stored_identity_unreadable())
+    }
+
+    fn stored_identity_unreadable(&self) -> bool {
+        let mut buf = [0u8; 128];
+        let unreadable = !matches!(
+            self.storage.read(IDENTITY_STORAGE_KEY, &mut buf),
+            Ok(_) | Err(StorageError::NotFound)
+        );
+        buf.zeroize();
+        unreadable
+    }
+
+    /// Start a beacon-only SOS under a fresh key drawn from the (healthy) TRNG, held only in RAM.
+    fn activate_fresh_key_beacon_only(&mut self, inc_id: [u8; 8], is_test: bool, now: u64) -> bool {
+        let mut ed = [0u8; 32];
+        let mut xs = [0u8; 32];
+        let mut gen_bytes = [0u8; 4];
+        let drawn = self.rng.fill_bytes(&mut ed).is_ok()
+            && self.rng.fill_bytes(&mut xs).is_ok()
+            && self.rng.fill_bytes(&mut gen_bytes).is_ok()
+            && !is_degenerate_seed(&ed)
+            && !is_degenerate_seed(&xs);
+        let id = if drawn {
+            OpenIdentity::derive_from_seeds(&ed, &xs, 0x8000_0000 | u32::from_le_bytes(gen_bytes))
+                .ok()
+        } else {
+            None
+        };
+        ed.zeroize();
+        xs.zeroize();
+        let Some(id) = id else {
+            return false;
+        };
+        if self
+            .open_sos
+            .activate_incident_trng_fault_beacon_only(inc_id, is_test, now)
+            .is_err()
+        {
+            return false;
+        }
+        let epoch = self.open_sos.persisted_state().open_epoch;
+        self.node.set_open_identity(Some(*id.open_src_id()), epoch);
+        self.open_identity = Some(id);
+        true
+    }
+
+    /// claude 1798771198731: with healthy storage, bump and save the epoch before an
+    /// entropy-fault beacon-only SOS. Its incident id and seq are fixed, so without this a new SOS
+    /// after a restart repeats the cancelled one's (key, incident id, epoch, seq) and a receiver's
+    /// cancel mark hides it. Best effort: a failed save keeps the old epoch, and the beacon-only
+    /// exemption from the cancel check covers that case.
+    fn save_epoch_before_beacon_only(&mut self) {
+        if self.sos_store_untrusted() {
+            return;
+        }
+        if matches!(
+            self.open_sos.ensure_tx_epoch_ready(&mut self.storage),
+            Ok(true)
+        ) {
+            let _ = self.storage.commit_dual_slot();
+        }
+    }
+
+    fn is_entropy_fault(&self) -> bool {
+        self.fault_mode == Some("ENTROPY FAULT")
+    }
+
+    /// The status line in an SOS-capable fault: what is wrong and what still works, kept in step
+    /// with the SOS state. Written raw because `set_last_msg` refuses while a fault is latched.
+    fn refresh_fault_status_line(&mut self) {
+        if !self.sos_degraded_fault() {
+            return;
+        }
+        // The status line always carries the fault's own name, so it stays on screen even
+        // when an SOS headline (a contact attempt, a rescue DM, "SOS CANCELLED") replaces the
+        // fault headline; `poll` restores this line if anything else overwrites it.
+        let msg = match (self.fault_mode, self.open_sos.is_distress_active()) {
+            (Some("ENTROPY FAULT"), true) => "ENTROPY FAULT: SOS BEACON ONLY",
+            (Some("ENTROPY FAULT"), false) => "ENTROPY FAULT: ONLY SOS BEACON",
+            (Some("FLAVOUR FAULT"), true) => "FLAVOUR FAULT: SOS BEACON ONLY",
+            (Some("FLAVOUR FAULT"), false) => "FLAVOUR FAULT: ONLY SOS BEACON",
+            (Some("FLASH HW FAULT"), true) => "FLASH HW FAULT: SOS BEACON ONLY",
+            (Some("FLASH HW FAULT"), false) => "FLASH HW FAULT: ONLY SOS BEACON",
+            (Some("STORAGE FAULT"), true) if self.open_sos.is_trng_failed() => {
+                "STORAGE FAULT: SOS BEACON ONLY"
+            }
+            (Some("EPOCH FAULT"), true) if self.open_sos.is_trng_failed() => {
+                "EPOCH FAULT: SOS BEACON ONLY"
+            }
+            (Some("EPOCH FAULT"), true) if self.open_sos.is_ephemeral_sos() => {
+                "EPOCH FAULT: SOS ON, NOT SAVED"
+            }
+            (Some("EPOCH FAULT"), true) => "EPOCH FAULT: SOS ON",
+            (Some("EPOCH FAULT"), false) => "EPOCH FAULT: ONLY SOS WORKS",
+            (_, true) if self.open_sos.is_ephemeral_sos() => "STORAGE FAULT: SOS ON, NOT SAVED",
+            (_, true) => "STORAGE FAULT: SOS ON",
+            (_, false) => "STORAGE FAULT: ONLY SOS WORKS",
+        };
+        if self.last_msg.get(..self.last_msg_len) != Some(msg.as_bytes()) {
+            self.write_last_msg_raw(msg);
+        }
+    }
+
     fn set_headline(&mut self, s: &str) {
         // Security (KC-35 / D-1 / A1 / M1): Never let background mesh/BLE/status headlines
         // overwrite an active boot fault or focus modal (`ActionConfirm`, `PairingSasKey`,
         // `EnrollOpen`). Modal-lifecycle transitions use `write_headline_raw` explicitly.
-        if self.fault_mode.is_some() && !s.contains("FAULT") && !s.contains("WIPE") {
+        if self.fault_mode.is_some()
+            && !s.contains("FAULT")
+            && !s.contains("WIPE")
+            && !(self.sos_degraded_fault() && s.starts_with("SOS"))
+        {
             return;
         }
         if self.has_active_modal() && self.fault_mode.is_none() {
@@ -4819,15 +5000,29 @@ impl<
         // N3: Keep `"SOS LIVE (UNSAVED)"` / `"SOS LIVE (NO TRNG)"` banners latched while an
         // ephemeral or TRNG-fault SOS is active; casual status/radio-recovery headlines must not
         // clear the unsaved / no-TRNG warning until persist-retry succeeds or SOS cancels.
+        // F1 (combined review): a contact attempt and a rescue link still show, and the plain
+        // "SOS ACTIVE" they fall back to brings the unsaved / no-TRNG banner back.
         if self.open_sos.is_distress_active()
             && (self.open_sos.is_ephemeral_sos() || self.open_sos.is_trng_failed())
-            && s != "SOS LIVE (UNSAVED)"
-            && s != "SOS LIVE (NO TRNG)"
-            && !s.contains("FAULT")
-            && !s.contains("WIPE")
-            && !s.contains("RESET")
         {
-            return;
+            if s == "SOS ACTIVE" {
+                self.write_headline_raw(if self.open_sos.is_ephemeral_sos() {
+                    "SOS LIVE (UNSAVED)"
+                } else {
+                    "SOS LIVE (NO TRNG)"
+                });
+                return;
+            }
+            if s != "SOS LIVE (UNSAVED)"
+                && s != "SOS LIVE (NO TRNG)"
+                && s != "SOS: CONTACT ATTEMPT"
+                && s != "SOS RESCUE LINK"
+                && !s.contains("FAULT")
+                && !s.contains("WIPE")
+                && !s.contains("RESET")
+            {
+                return;
+            }
         }
         self.write_headline_raw(s);
     }
@@ -5928,6 +6123,13 @@ impl<
                 {
                     self.set_headline("SET REGION (RX)");
                     self.set_last_msg("RX-ONLY: set @KS region");
+                    self.flush_display(now);
+                    return;
+                }
+                if !is_active_rescue_peer && self.sos_blocks_private_dm_to(&peer_id) {
+                    // Deep review a3-3: never reveal the private identity to a stranger mid-SOS.
+                    self.set_headline("SOS: REPLY VIA RESCUER");
+                    self.set_last_msg("Private DM off during SOS");
                     self.flush_display(now);
                     return;
                 }
@@ -7635,8 +7837,14 @@ impl<
         // 2a. Poll KSLA v2 link-auth resend timers & 10 s unverified-slot timeouts.
         if self.fault_mode.is_none() {
             self.poll_ble_link_auth(now);
+        }
+        if self.fault_mode.is_none() || self.sos_degraded_fault() {
             self.poll_open_sos(now);
-            self.poll_rescuer_state(now);
+            // A faulted device never acts as a rescuer: only its own SOS runs in a fault.
+            if self.fault_mode.is_none() {
+                self.poll_rescuer_state(now);
+            }
+            self.refresh_fault_status_line();
         }
 
         // 2b. Per-medium ordinary-traffic flash wear budget (`KC-53`, `KA-10`, `KA-22`, `KC-14`):
@@ -8074,7 +8282,7 @@ impl<
         sos_target: u8,
         relay_grant: RelayGrant,
     ) -> bool {
-        if self.fault_mode.is_some()
+        if (self.fault_mode.is_some() && !(self.sos_degraded_fault() && tx_class.is_sos_any()))
             || (self.is_tx_blocked_region_unset() && !tx_class.is_sos_any())
             || frame.is_empty()
             || frame.len() > LORA_MAX_FRAME_LEN
@@ -8221,7 +8429,15 @@ impl<
     }
 
     fn drain_tx_queue(&mut self, now: u64) {
-        if self.fault_mode.is_some() || (!self.ble_only && !self.radio_ready) {
+        let sos_only_fault = self.sos_degraded_fault();
+        if (self.fault_mode.is_some() && !sos_only_fault) || (!self.ble_only && !self.radio_ready) {
+            return;
+        }
+        if sos_only_fault
+            && !(self.open_sos.is_distress_active()
+                || self.open_sos.has_pending_cancel()
+                || self.cancel_rf_target.is_some())
+        {
             return;
         }
         // RFC-0004 §4.0 / §4.0a defense-in-depth:
@@ -8251,7 +8467,8 @@ impl<
         let ready_idx = select_ready_tx_slot(
             &self.tx_queue,
             now,
-            (self.ble_only || self.region_configured)
+            !sos_only_fault
+                && (self.ble_only || self.region_configured)
                 && !self.rescue_attempt.rf_stay_off_home
                 && !defer_home_for_rdv_rx,
         );
@@ -10862,6 +11079,14 @@ impl<
                         .node
                         .mark_open_rescue_session_local_engaged(&src_id, now);
                     self.sync_sos_protected_peers(now);
+                    // Deep review a3-4: the link is real now; show this responder's SAS.
+                    if let Some(sas) = self.node.open_rescue_responder_session_sas(&src_id) {
+                        self.last_sas = Some(sas);
+                        self.last_sas_is_rescue = true;
+                    }
+                    // The link headline clears the same way once this responder is gone.
+                    self.rescue_trying_shown = true;
+                    self.set_headline("SOS RESCUE LINK");
                 }
                 // Any authenticated private DM_DATA from `src_id` proves bidirectional DM liveness;
                 // clear any stale `unacked_reply` downgrade (never triggered by rescue sessions).
@@ -12262,6 +12487,7 @@ impl<
             let installed_as_pending = !installed_active;
             if installed_active {
                 self.last_sas = Some(sas);
+                self.last_sas_is_rescue = false;
                 self.set_headline("NOISE_IK LINK UP");
                 #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
                 let _ = writeln!(
@@ -12415,6 +12641,9 @@ impl<
                         self.node
                             .set_open_rescue_initiator_rx_hops(&hdr.src_id, hops_taken);
                         self.last_sas = Some(sas);
+                        // Deep review a3-4: this is our rescuer-side SAS, not our own SOS's
+                        // rescue SAS, so an own-SOS drop or cancel must not clear it.
+                        self.last_sas_is_rescue = false;
                         // DE-01 v1.5 §2.2: Pending -> ConnectedUnconfirmed (NEVER Live at Msg2!).
                         // Send the first reliable DM_DATA immediately on the incident's rendezvous
                         // preset and anchor the DE-01 v1.6 90 s floor timestamp on `rescue_attempt`.
@@ -12460,6 +12689,7 @@ impl<
                             }
                         }
                         self.last_sas = Some(sas);
+                        self.last_sas_is_rescue = false;
                         self.set_headline("NOISE_IK LINK UP");
                     }
                     #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
@@ -16642,6 +16872,17 @@ impl<
         )
     }
 
+    /// Deep review a3-3: during an SOS, a private-identity handshake or DM to anyone who is not a
+    /// pinned contact would link the person's private node id to the SOS (for that peer and for
+    /// every listener). Strangers, rescuers included, are reached only through the established
+    /// rescue channel (`OpenRescueResponder` session under the open identity).
+    fn sos_blocks_private_dm_to(&self, peer_id: &[u8; 8]) -> bool {
+        self.open_sos.is_distress_active()
+            && !self.node.keystore().get(peer_id).is_some_and(|r| r.pinned)
+            && !(self.node.has_open_rescue_dm_session(peer_id)
+                && self.open_sos.dm_window().established_responder() == Some(*peer_id))
+    }
+
     fn initiate_dm_to_via_inner(
         &mut self,
         peer_id: [u8; 8],
@@ -16649,6 +16890,13 @@ impl<
         via_ble: bool,
         is_recovery: bool,
     ) -> HsStartResult {
+        if self.sos_blocks_private_dm_to(&peer_id) {
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL OPEN] private_hs_blocked_during_sos"
+            );
+            return HsStartResult::Failed;
+        }
         let direct_ble_slot = self.piconet.verified_slot_for(&peer_id, now);
         let hub_ble_slot = if direct_ble_slot.is_none() {
             self.piconet.verified_hub_slot_for_handheld(&peer_id, now)
@@ -16835,7 +17083,8 @@ impl<
             && self.node.has_open_rescue_initiator_session(&peer_id)
             && self.open_inbox.has_active_rescue_rf_for_peer(&peer_id);
         let use_any_rescue = use_rescue_session || use_rescue_initiator;
-        if self.fault_mode.is_some()
+        if (self.fault_mode.is_some() && !(use_rescue_session && self.sos_degraded_fault()))
+            || (!use_any_rescue && self.sos_blocks_private_dm_to(&peer_id))
             || (!via_ble && self.is_tx_blocked_region_unset() && rescue_rf.is_none())
             || (use_any_rescue && !via_ble && rescue_rf.is_none())
             || (via_ble && self.piconet.verified_count() == 0)
@@ -17927,6 +18176,7 @@ impl<
         if !self.open_sos.is_distress_active() || self.open_sos.is_trng_failed() {
             return false;
         }
+        self.clear_rescue_link_display();
         let prev_est = self.open_sos.dm_window().established_responder();
         let prev_protected = self.open_sos.dm_window().protected_responder_ids(now);
         self.open_sos.dm_window_mut().drop_responder_and_reopen(now);
@@ -17977,7 +18227,7 @@ impl<
     /// non-gating region selection prompt (`sos_region_prompt=1`, headline `"PICK REGION / SOS 10s"`).
     /// If the user never picks a region or cannot respond, SOS activates automatically at 10 s.
     pub fn arm_sos_countdown(&mut self, is_test: bool, now: u64) -> bool {
-        if self.fault_mode.is_some() {
+        if self.fault_mode.is_some() && !self.sos_degraded_fault() {
             return false;
         }
         if !self.sos_arm.arm(now, is_test) {
@@ -18018,6 +18268,7 @@ impl<
     /// schedules `3 × 60 s` signed `DISTRESS_CANCEL` frames using a volatile RAM-only RF target
     /// snapshot so `assumed_region` is never re-persisted to `open_sos.bin`.
     pub fn cancel_sos_incident(&mut self, now: u64) -> bool {
+        self.clear_rescue_link_display();
         let prev_est = self.open_sos.dm_window().established_responder();
         let cancel_target = match self.current_distress_rf_resolution_readonly(now) {
             DistressRfResolution::RegionRendezvous { region, .. } => {
@@ -18780,6 +19031,42 @@ impl<
         self.rendezvous_scan_until_ms = 0;
         self.rendezvous_scan_last_done_ms = 0;
         self.node.set_sos_protected_peers([None; 2]);
+    }
+
+    /// Deep review a3-4: drop every rescue SAS and the trying banner (drop, cancel, expiry).
+    fn clear_rescue_link_display(&mut self) {
+        // F1: a dropped or expired rescue line hands the headline back to the SOS state.
+        if self.rescue_trying_shown && self.open_sos.is_distress_active() {
+            self.set_headline("SOS ACTIVE");
+        }
+        if self.last_sas_is_rescue {
+            self.last_sas = None;
+            self.last_sas_is_rescue = false;
+            self.display_dirty = true;
+        }
+        self.rescue_trying_shown = false;
+    }
+
+    /// Deep review a3-4: once no responder is pending and none established, the
+    /// "SOS: CONTACT ATTEMPT" or "SOS RESCUE LINK" banner and its SAS go away.
+    fn refresh_rescue_trying(&mut self, now: u64) {
+        if !self.rescue_trying_shown {
+            return;
+        }
+        let window = self.open_sos.dm_window();
+        if window.established_responder().is_some() {
+            return;
+        }
+        if window
+            .protected_responder_ids(now)
+            .iter()
+            .all(Option::is_none)
+        {
+            self.clear_rescue_link_display();
+            if self.open_sos.is_distress_active() {
+                self.set_headline("SOS ACTIVE");
+            }
+        }
     }
 
     fn sync_sos_protected_peers(&mut self, now: u64) {
@@ -19759,7 +20046,7 @@ impl<
         now: u64,
         ble_slot: Option<usize>,
     ) -> bool {
-        if self.fault_mode.is_some()
+        if (self.fault_mode.is_some() && !self.sos_degraded_fault())
             || !self.open_sos.is_distress_active()
             || self.open_sos.is_trng_failed()
         {
@@ -20007,8 +20294,19 @@ impl<
         }
         let _ = self.node.commit_peer_replay(hdr.src_id, hdr.epoch, hdr.seq);
         if installed_active {
-            self.last_sas = Some(sas);
-            self.set_headline("SOS RESCUE LINK");
+            // Deep review a3-4: a Msg1 alone proves only that someone is trying. The SAS and
+            // "SOS RESCUE LINK" wait until this responder is established (first DM_DATA).
+            if is_established_rehs {
+                self.last_sas = Some(sas);
+                self.last_sas_is_rescue = true;
+                self.rescue_trying_shown = true;
+                self.set_headline("SOS RESCUE LINK");
+            } else {
+                self.rescue_trying_shown = true;
+                // Anyone who hears the beacon can send a Msg1, so say only what is known.
+                self.set_headline("SOS: CONTACT ATTEMPT");
+                self.set_last_msg("Someone is trying to connect");
+            }
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
                 "[KESTREL OPEN_RESCUE_LINK] role=responder hops={} rssi={} snr={}",
@@ -20335,7 +20633,10 @@ impl<
         tx_class: TxClass,
         dst_peer_id: [u8; 8],
     ) -> bool {
-        if self.fault_mode.is_some() || frame.is_empty() || frame.len() > LORA_MAX_FRAME_LEN {
+        if (self.fault_mode.is_some() && !self.sos_degraded_fault())
+            || frame.is_empty()
+            || frame.len() > LORA_MAX_FRAME_LEN
+        {
             return false;
         }
         let preset_opt: Option<SosRendezvousPreset> = match resolution {
@@ -20388,8 +20689,13 @@ impl<
 
     #[inline(never)]
     fn restore_open_sos_from_storage(&mut self, boot_ms: u64) {
-        if self.storage_ok && self.storage.is_persistent() {
-            match OpenSosEngine::boot_from_storage(&mut self.storage, &mut self.rng, boot_ms) {
+        if (self.storage_ok || self.sos_degraded_fault()) && self.storage.is_persistent() {
+            let restored = if self.is_entropy_fault() {
+                OpenSosEngine::boot_from_storage(&mut self.storage, &mut DeadRng, boot_ms)
+            } else {
+                OpenSosEngine::boot_from_storage(&mut self.storage, &mut self.rng, boot_ms)
+            };
+            match restored {
                 Ok(eng) => {
                     self.open_sos = eng;
                     self.finish_restored_open_sos(boot_ms);
@@ -20412,7 +20718,10 @@ impl<
             // prefer pre-minted 12-bit `open_rec.bin` (`K_rec`) with fresh random counters
             // (never airing `K_rec` if TRNG draw fails -> beacon-only TRNG-fault mode); if
             // `open_rec.bin` is missing/corrupt, fall back to PR #51's fresh floor-0 TRNG draw.
-            if let Some((rec, id)) = self.load_verified_open_rec() {
+            if self.is_entropy_fault() {
+                // Never draw `K_rec` counters or an ephemeral key from the failed generator.
+                self.open_sos.enter_trng_fault_beacon_only();
+            } else if let Some((rec, id)) = self.load_verified_open_rec() {
                 if self
                     .open_sos
                     .fallback_active_incident_to_saved_rec(rec.rec_gen, boot_ms, &mut self.rng)
@@ -20486,6 +20795,63 @@ impl<
         self.enforce_sos_leaf_role();
     }
 
+    /// Deep review a4-2: restore the receiver's cancel marks saved before a restart.
+    fn restore_open_cancel_marks(&mut self) {
+        if !self.storage.is_persistent() {
+            return;
+        }
+        let mut buf = [0u8; kestrel_node::open_sos::OPEN_CANCEL_MARKS_ENCODED_LEN];
+        if let Ok(n) = self.storage.read(CANCEL_MARKS_STORAGE_KEY, &mut buf) {
+            if let Some(b) = buf.get(..n) {
+                self.open_sos.restore_cancel_marks(b);
+            }
+        }
+    }
+
+    /// Deep review a4-2: persist the receiver's cancel marks so a restart cannot bring back a
+    /// cancelled SOS. A change is saved 5 s later (coalescing the cancel repeats), at most once
+    /// per 10 min and inside the daily ordinary-commit budget, so a flood of throwaway-key
+    /// incidents cannot wear the flash.
+    fn poll_open_cancel_marks_save(&mut self, now: u64) {
+        if !self.open_sos.cancel_marks_dirty()
+            || !self.storage_ok
+            || self.fault_mode.is_some()
+            || !self.storage.is_persistent()
+        {
+            return;
+        }
+        let now_s = u32::try_from(now / 1_000).unwrap_or(u32::MAX).max(1);
+        if self.cxl_save_due_s == 0 {
+            let earliest = if self.cxl_last_save_s == 0 {
+                0
+            } else {
+                self.cxl_last_save_s
+                    .saturating_add(CANCEL_MARKS_MIN_SAVE_GAP_S)
+            };
+            self.cxl_save_due_s = now_s.saturating_add(5).max(earliest);
+            return;
+        }
+        if now_s < self.cxl_save_due_s
+            || self.ordinary_commits_this_day >= self.flash_wear_profile.max_ordinary_per_day()
+        {
+            return;
+        }
+        let mut buf = [0u8; kestrel_node::open_sos::OPEN_CANCEL_MARKS_ENCODED_LEN];
+        let n = self.open_sos.encode_cancel_marks(&mut buf);
+        let wrote = match buf.get(..n) {
+            Some(b) => self.storage.write(CANCEL_MARKS_STORAGE_KEY, b).is_ok(),
+            None => false,
+        };
+        if wrote && self.storage.commit_dual_slot().is_ok() {
+            self.open_sos.clear_cancel_marks_dirty();
+            self.cxl_last_save_s = now_s;
+            self.cxl_save_due_s = 0;
+            self.ordinary_commits_this_day = self.ordinary_commits_this_day.saturating_add(1);
+        } else {
+            self.cxl_save_due_s = now_s.saturating_add(CANCEL_MARKS_MIN_SAVE_GAP_S);
+        }
+    }
+
     #[inline(never)]
     fn on_open_sos_restore_failed(&mut self) {
         self.open_sos.mark_restore_failed();
@@ -20507,7 +20873,30 @@ impl<
             let prev_epoch = self.open_sos.persisted_state().open_epoch;
             let mut activated_ephemeral = false;
             let mut activated_beacon_only = false;
-            let activated = if self
+            let mut activated_fresh_key = false;
+            let activated = if self.sos_needs_fresh_key() {
+                if self.activate_fresh_key_beacon_only(inc_id, is_test, now) {
+                    activated_beacon_only = true;
+                    activated_fresh_key = true;
+                    true
+                } else {
+                    false
+                }
+            } else if self.is_entropy_fault() {
+                // Best degraded mode (John 12-31): a boot entropy fault never airs keys drawn from
+                // the failed generator; go straight to the fenced D5 beacon-only path.
+                self.save_epoch_before_beacon_only();
+                if self
+                    .open_sos
+                    .activate_incident_trng_fault_beacon_only(inc_id, is_test, now)
+                    .is_ok()
+                {
+                    activated_beacon_only = true;
+                    true
+                } else {
+                    false
+                }
+            } else if self
                 .open_sos
                 .activate_incident(inc_id, is_test, now, &mut self.storage)
                 .is_ok()
@@ -20575,7 +20964,7 @@ impl<
             };
             if activated {
                 let cur_state = self.open_sos.persisted_state();
-                let id_ok = if self.open_sos.is_using_saved_rec_key() {
+                let id_ok = if activated_fresh_key || self.open_sos.is_using_saved_rec_key() {
                     self.open_identity.is_some()
                 } else if activated_beacon_only {
                     // Never reuse a `K_rec` identity in TRNG-fault beacon-only mode: derive the
@@ -20672,8 +21061,13 @@ impl<
         let dt_ms = now.saturating_sub(self.last_open_rot_tick_ms);
         if dt_ms >= 1_000 {
             let elapsed_s = (dt_ms / 1_000).min(u64::from(u32::MAX)) as u32;
+            // Deep review a4-2: whole minute boundaries crossed since the last tick age the
+            // cancel marks (no carry needed).
+            let mins = (now / 60_000).saturating_sub(self.last_open_rot_tick_ms / 60_000);
             self.last_open_rot_tick_ms = now;
             self.open_sos.tick_rotation_lock(elapsed_s);
+            self.open_sos
+                .tick_cancel_marks(u16::try_from(mins).unwrap_or(u16::MAX));
         }
 
         // 3. Reset rolling 1-hour Open relay, interrogate, and unset-region SOS airtime windows,
@@ -20692,13 +21086,22 @@ impl<
         // never reset on SOS cancel/re-activate so both >1 h SOS decay and anti-reset compliance hold).
         self.tick_sos_rendezvous_ledger(now);
 
+        self.refresh_rescue_trying(now);
+
         // F-09 bounded self-recovery: if a transient SOS retune/restore `radio.configure()` failed,
         // stay fail-closed (`radio_ready = false`) during the failed attempt and retry restoring
         // home configuration every 5 s so transient SPI errors never brick LoRa until reboot.
+        // Deep review a2-1: the same retry also covers a `configure()` failure OUTSIDE an SOS
+        // retune (boot configure, `txpwr`, `region`) while an SOS or its cancel is still owed.
+        // There `pre_sos_lora_restore` is `None`, and `drain_tx_queue` returns before any retune
+        // while `radio_ready` is false, so without this LoRa DISTRESS / CANCEL would stay off for
+        // the rest of the incident. Outside an incident the stay-closed rule (KA-55(3)) is unchanged.
         if !self.radio_ready
             && !self.ble_only
-            && self.fault_mode.is_none()
-            && self.pre_sos_lora_restore.is_some()
+            && (self.fault_mode.is_none() || self.sos_degraded_fault())
+            && (self.pre_sos_lora_restore.is_some()
+                || self.open_sos.is_distress_active()
+                || self.open_sos.has_pending_cancel())
         {
             let now_s = (now / 1_000).min(u64::from(u32::MAX)) as u32;
             if now_s >= self.sos_radio_recovery_next_s {
@@ -20739,6 +21142,8 @@ impl<
                 }
             }
         }
+
+        self.poll_open_cancel_marks_save(now);
 
         // 4. Background persist-retry for active ephemeral SOS + idle minting for `open_rec.bin`.
         self.poll_open_sos_persist_retry(now);
@@ -21108,6 +21513,19 @@ impl<
                         self.current_distress_rf_resolution_readonly(now),
                         DistressRfResolution::BleOnly
                     );
+                // Duet 1798778663342: an ordinary DISTRESS strictly newer than the stored cancel
+                // lifts it; a verified cancel records its own `(epoch, seq)` after the push.
+                if kind == kestrel_core::open::OPEN_KIND_DISTRESS {
+                    if let Some(p) = parsed_opt.as_ref() {
+                        self.open_inbox.lift_if_newer_than_cancel(
+                            src_id,
+                            &p.open_pub,
+                            incident_id,
+                            p.header.epoch,
+                            p.header.seq,
+                        );
+                    }
+                }
                 let push_rep = self.open_inbox.push_verified_de01_ordered(
                     kind,
                     src_id,
@@ -21124,6 +21542,17 @@ impl<
                     region_allows_tx,
                     parsed_opt.as_ref().map(|p| (p.header.epoch, p.header.seq)),
                 );
+                if kind == kestrel_core::open::OPEN_KIND_DISTRESS_CANCEL {
+                    if let Some(p) = parsed_opt.as_ref() {
+                        self.open_inbox.note_cancel_order(
+                            src_id,
+                            &p.open_pub,
+                            incident_id,
+                            p.header.epoch,
+                            p.header.seq,
+                        );
+                    }
+                }
                 let alarm = push_rep.alarm_active;
                 if let Some(old_peer) = push_rep.superseded_rescue_peer {
                     self.finish_rescuer_teardown(old_peer, now);
@@ -21330,6 +21759,17 @@ fn board_id_for_name(board_name: &str) -> u32 {
 
 fn is_degenerate_seed(seed: &[u8; 32]) -> bool {
     seed.iter().all(|&b| b == 0) || seed.iter().all(|&b| b == 0xFF)
+}
+
+/// Generator for the Open/SOS paths while the boot entropy check has failed: every draw reports
+/// failure, so those paths fall into the fenced D5 beacon-only mode instead of minting keys,
+/// epochs or sequence starts from a generator already judged unhealthy.
+struct DeadRng;
+
+impl CryptoRng for DeadRng {
+    fn fill_bytes(&mut self, _dest: &mut [u8]) -> Result<(), kestrel_hal::RngError> {
+        Err(kestrel_hal::RngError)
+    }
 }
 
 fn rng_health_check<G: CryptoRng>(rng: &mut G) -> bool {

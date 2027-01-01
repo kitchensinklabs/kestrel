@@ -4453,6 +4453,16 @@ fn pr3_open_sos_end_to_end_backstops() {
         victim.node.has_open_rescue_dm_session(&rescuer_id_bytes),
         "R-01: rescue session must be installed with is_open_rescue = true"
     );
+    // Deep review a3-4: a Msg1 alone shows that someone is trying, never the link or an SAS.
+    assert_eq!(
+        core::str::from_utf8(&victim.headline[..victim.headline_len]).unwrap_or(""),
+        "SOS: CONTACT ATTEMPT",
+        "a3-4: a Msg1 before any DM MUST NOT read as a rescue link"
+    );
+    assert!(
+        victim.last_sas.is_none(),
+        "a3-4: no SAS is shown before the responder is established"
+    );
 
     // 10b. F-08 end-to-end rescue DM establishment:
     //      - Drain victim's SOS_DM_MSG2 (src_id == victim_open_src_id, queued at +780 ms).
@@ -4557,6 +4567,10 @@ fn pr3_open_sos_end_to_end_backstops() {
         "established_responder MUST record authenticated rescuer"
     );
     assert!(
+        victim.last_sas.is_some(),
+        "a3-4: the established responder's SAS is shown once the link is real"
+    );
+    assert!(
         victim.chat_log.iter().any(|c| c.tag == *b"SOS?"),
         "F-06: unverified rescue DM MUST be tagged SOS? (unverified/amber)"
     );
@@ -4626,6 +4640,10 @@ fn pr3_open_sos_end_to_end_backstops() {
 
     // Explicit victim drop removes unpinned rescuer session, cools rescuer 300 s, reopens window.
     assert!(victim.drop_sos_responder_and_reopen(t_idle + 2_000));
+    assert!(
+        victim.last_sas.is_none(),
+        "a3-4: dropping the responder clears its SAS"
+    );
     assert!(
         !victim.node.has_open_rescue_dm_session(&rescuer_id_bytes),
         "drop_sos_responder_and_reopen must remove unpinned rescuer DM session"
@@ -15089,6 +15107,1252 @@ fn r07_part2_followup_4_failed_exit_rendezvous_scan_recovers_to_home_via_f09() {
     assert_eq!(app.lora_cfg.tx_power_dbm, 9);
     assert_eq!(app.lora_cfg.preamble_syms, 8);
     assert!(app.pre_sos_lora_restore.is_none());
+}
+
+/// Deep review a2-1: a `configure()` failure OUTSIDE an SOS retune (here a mid-SOS `txpwr`)
+/// leaves `pre_sos_lora_restore == None`. The F-09 5 s self-recovery MUST still bring the radio
+/// back while the SOS is owed, so LoRa DISTRESS resumes without a reboot or an operator command.
+#[test]
+fn deep_review_a2_1_radio_recovers_mid_sos_after_non_retune_configure_failure() {
+    let (mut app, sh) = boot_with_seed(Some(1), [0xE7; 32]);
+    let _ = app.set_region_profile(RegionProfile::for_region(RegionId::Eu868SubG1), 1_000);
+    let _ = take_tx(&sh);
+    assert!(app.arm_sos_countdown(false, 2_000));
+
+    // Activation and the first DISTRESS slot: retune, send, home restore.
+    for t in [12_100u64, 12_600, 13_100] {
+        sh.now.set(t);
+        app.poll();
+    }
+    assert!(app.open_sos.is_distress_active(), "SOS must be active");
+    assert!(app.radio_ready);
+    assert!(
+        app.pre_sos_lora_restore.is_none(),
+        "home preset restored after the first SOS slot"
+    );
+
+    // A failed `txpwr` mid-SOS: the radio fails closed with nothing saved to restore.
+    sh.fail_spi.set(true);
+    let drive = app.lora_cfg.tx_power_dbm;
+    assert!(!app.set_tx_power_dbm(drive));
+    assert!(!app.radio_ready);
+    sh.fail_spi.set(false);
+
+    // The bus is healthy again: the next poll MUST recover the radio while the SOS is owed.
+    sh.now.set(20_000);
+    app.poll();
+    assert!(
+        app.radio_ready,
+        "a2-1: radio MUST self-recover while an SOS is owed, even with no pre-SOS state saved"
+    );
+
+    // LoRa DISTRESS MUST resume at the next scheduled beacon (activation + 30 s).
+    let tx_before = sh.set_tx.get();
+    for t in (20_500u64..=45_000).step_by(500) {
+        sh.now.set(t);
+        app.poll();
+    }
+    assert!(
+        sh.set_tx.get() > tx_before,
+        "a2-1: LoRa DISTRESS MUST resume after the radio recovers"
+    );
+}
+
+/// Deep review a2-1 guard: outside an incident the KA-55(3) stay-closed rule is unchanged; a
+/// failed `txpwr` with no SOS owed MUST NOT be silently retried by the SOS self-recovery.
+#[test]
+fn deep_review_a2_1_no_sos_keeps_txpwr_failure_closed() {
+    let (mut app, sh) = boot_with_seed(Some(1), [0xE8; 32]);
+    let _ = app.set_region_profile(RegionProfile::for_region(RegionId::Eu868SubG1), 1_000);
+    sh.fail_spi.set(true);
+    let drive = app.lora_cfg.tx_power_dbm;
+    assert!(!app.set_tx_power_dbm(drive));
+    sh.fail_spi.set(false);
+    for t in (2_000u64..=30_000).step_by(1_000) {
+        sh.now.set(t);
+        app.poll();
+    }
+    assert!(
+        !app.radio_ready,
+        "KA-55(3): with no SOS owed, a failed txpwr stays closed until an operator command"
+    );
+}
+
+/// Storage whose every write and commit fails while `fail` is set (from the very first one).
+struct FailWritesSt {
+    inner: St,
+    fail: Rc<Cell<bool>>,
+}
+impl SecureStorage for FailWritesSt {
+    fn read(&self, key: &str, out: &mut [u8]) -> Result<usize, StorageError> {
+        self.inner.read(key, out)
+    }
+    fn write(&mut self, key: &str, value: &[u8]) -> Result<(), StorageError> {
+        if self.fail.get() {
+            return Err(StorageError::Io);
+        }
+        self.inner.write(key, value)
+    }
+}
+impl PersistentStorage for FailWritesSt {
+    fn is_persistent(&self) -> bool {
+        true
+    }
+    fn generation(&self) -> u64 {
+        0
+    }
+    fn factory_reset(&mut self) -> Result<(), StorageError> {
+        self.inner.factory_reset()
+    }
+    fn factory_reset_flush_state(&self) -> storage::WipeFlushState {
+        self.inner.factory_reset_flush_state()
+    }
+    fn commit_dual_slot(&mut self) -> Result<(), StorageError> {
+        if self.fail.get() {
+            return Err(StorageError::Io);
+        }
+        self.inner.commit_dual_slot()
+    }
+}
+
+fn fail_writes_store(backing: Rc<RefCell<HashMap<String, Vec<u8>>>>, fail: bool) -> FailWritesSt {
+    FailWritesSt {
+        inner: St(
+            backing,
+            Cell::new(false),
+            Cell::new(storage::WipeFlushState::Complete),
+            Cell::new(false),
+            Cell::new(false),
+            Cell::new(false),
+        ),
+        fail: Rc::new(Cell::new(fail)),
+    }
+}
+
+fn is_signed_distress(f: &[u8], open_pub: &[u8; 32]) -> bool {
+    kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok_and(|p| {
+        p.kind == kestrel_core::open::OPEN_KIND_DISTRESS
+            && p.open_pub == *open_pub
+            && kestrel_core::open::verify_open_signature(&p, f).is_ok()
+    })
+}
+
+/// Deep review a1-1 (John 12-31: a fault never silences an SOS). A saved active SOS survives a
+/// reboot whose VERY FIRST storage write fails (`node_epoch.bin` -> EPOCH FAULT). On main the
+/// fault latch skipped the restore, so the SOS went silent. Now it resumes from RAM, unsaved,
+/// sends signed DISTRESS, tells the person, and still sends nothing ordinary.
+#[test]
+fn deep_review_a1_1_first_write_fault_resumes_saved_sos_from_ram() {
+    // Boot 1: a real persisted SOS incident on flash.
+    let backing = Rc::new(RefCell::new(HashMap::new()));
+    backing
+        .borrow_mut()
+        .insert("region.bin".to_string(), std::vec![1u8]);
+    let sh1 = Rc::new(Sh::default());
+    let mut app1 = BenchApp::init_persistent(
+        "T-DECK",
+        NodeRole::Client,
+        Bus(sh1.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh1.clone()),
+        Rng([0xD1; 32], 0),
+        Clk(sh1.clone()),
+        Led,
+        NoopDisplay,
+        fail_writes_store(backing.clone(), false),
+    );
+    assert!(app1.arm_sos_countdown(false, 1_000));
+    sh1.now.set(11_100);
+    app1.poll();
+    assert!(app1.open_sos.is_distress_active() && !app1.open_sos.is_ephemeral_sos());
+    drop(app1);
+
+    // Boot 2: every write fails from the first one.
+    let sh2 = Rc::new(Sh::default());
+    let mut app2 = BenchApp::init_persistent(
+        "T-DECK",
+        NodeRole::Client,
+        Bus(sh2.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh2.clone()),
+        Rng([0xD2; 32], 0),
+        Clk(sh2.clone()),
+        Led,
+        NoopDisplay,
+        fail_writes_store(backing, true),
+    );
+    assert_eq!(
+        app2.fault_mode,
+        Some("EPOCH FAULT"),
+        "first write fault latches EPOCH FAULT"
+    );
+    assert!(
+        app2.open_sos.is_distress_active(),
+        "a1-1: a saved SOS MUST resume despite the boot fault"
+    );
+    assert!(
+        app2.open_sos.is_ephemeral_sos(),
+        "a1-1: it runs from RAM, unsaved"
+    );
+    assert!(
+        app2.radio_ready,
+        "a1-1: the radio comes up for SOS-class sends"
+    );
+    let msg = core::str::from_utf8(&app2.last_msg[..app2.last_msg_len]).unwrap_or("");
+    assert!(
+        msg.contains("SOS ON"),
+        "a1-1: the person is told the SOS still runs (got {msg})"
+    );
+    let open_pub = *app2.open_identity.as_ref().unwrap().open_pub();
+    let _ = take_tx(&sh2);
+    for t in (2_000u64..=8_000).step_by(500) {
+        sh2.now.set(t);
+        app2.poll();
+    }
+    let txs = take_tx(&sh2);
+    assert!(
+        txs.iter().any(|f| is_signed_distress(f, &open_pub)),
+        "a1-1: signed DISTRESS MUST go out in the degraded mode"
+    );
+    assert!(
+        txs.iter()
+            .all(|f| kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok()),
+        "a1-1: nothing but OPEN SOS frames may go out while faulted"
+    );
+}
+
+/// Deep review a1-1: in a save fault with no saved SOS, a new SOS can still be armed and sent,
+/// its cancel goes out, and ordinary traffic (beacon, group text) stays blocked.
+#[test]
+fn deep_review_a1_1_new_sos_works_in_save_fault_and_ordinary_tx_stays_blocked() {
+    let backing = Rc::new(RefCell::new(HashMap::new()));
+    backing
+        .borrow_mut()
+        .insert("region.bin".to_string(), std::vec![1u8]);
+    let sh = Rc::new(Sh::default());
+    let mut app = BenchApp::init_persistent(
+        "T-DECK",
+        NodeRole::Client,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh.clone()),
+        Rng([0xD3; 32], 0),
+        Clk(sh.clone()),
+        Led,
+        NoopDisplay,
+        fail_writes_store(backing, true),
+    );
+    assert!(app.fault_mode.is_some());
+    let _ = take_tx(&sh);
+
+    // Ordinary traffic stays blocked.
+    app.trigger_beacon();
+    app.send_group_text("hello");
+    for t in (1_000u64..=4_000).step_by(500) {
+        sh.now.set(t);
+        app.poll();
+    }
+    assert!(
+        take_tx(&sh).is_empty(),
+        "a1-1: no ordinary frame may go out while faulted"
+    );
+
+    // A new SOS arms, activates and sends.
+    assert!(
+        app.arm_sos_countdown(false, 5_000),
+        "a1-1: arming MUST work in a save fault"
+    );
+    for t in (15_000u64..=20_000).step_by(500) {
+        sh.now.set(t);
+        app.poll();
+    }
+    assert!(app.open_sos.is_distress_active());
+    let open_pub = *app.open_identity.as_ref().unwrap().open_pub();
+    let txs = take_tx(&sh);
+    assert!(
+        txs.iter().any(|f| is_signed_distress(f, &open_pub)),
+        "a1-1: a new SOS MUST send signed DISTRESS in a save fault"
+    );
+    let on_msg = core::str::from_utf8(&app.last_msg[..app.last_msg_len]).unwrap_or("");
+    assert_eq!(
+        on_msg, "EPOCH FAULT: SOS ON, NOT SAVED",
+        "a1-1(c): the status line follows the SOS once it is on"
+    );
+
+    // Neon / Duet: the fault's name stays on screen after a contact attempt. A rescue Msg1
+    // sets an "SOS"-prefixed headline (main: "SOS RESCUE LINK"), which may replace the fault
+    // headline; the status line MUST still name the fault after the next poll.
+    app.set_headline("SOS RESCUE LINK");
+    sh.now.set(20_500);
+    app.poll();
+    let after_contact = core::str::from_utf8(&app.last_msg[..app.last_msg_len]).unwrap_or("");
+    assert!(
+        after_contact.starts_with("EPOCH FAULT"),
+        "a1-1(c): the fault name stays visible after a contact attempt (got {after_contact})"
+    );
+
+    // Its cancel goes out too.
+    assert!(app.cancel_sos_incident(21_000));
+    for t in (21_500u64..=24_000).step_by(500) {
+        sh.now.set(t);
+        app.poll();
+    }
+    let cancels = take_tx(&sh);
+    assert!(
+        cancels.iter().any(|f| {
+            kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|p| p.kind == kestrel_core::open::OPEN_KIND_DISTRESS_CANCEL)
+        }),
+        "a1-1: the cancel MUST go out in a save fault"
+    );
+    for t in (24_500u64..=200_000).step_by(1_000) {
+        sh.now.set(t);
+        app.poll();
+    }
+    let off_msg = core::str::from_utf8(&app.last_msg[..app.last_msg_len]).unwrap_or("");
+    assert_eq!(
+        off_msg, "EPOCH FAULT: ONLY SOS WORKS",
+        "a1-1(c): after the cancel the status line names the fault and says SOS still works"
+    );
+}
+
+/// A generator stuck on one value: it returns `Ok`, but the boot health check rejects it.
+struct StuckRng;
+impl CryptoRng for StuckRng {
+    fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), RngError> {
+        dest.fill(0x42);
+        Ok(())
+    }
+}
+
+type FaultApp<G> = BenchApp<Bus, Con, G, Clk, Led, NoopDisplay, FailWritesSt>;
+
+fn boot_on_backing<G: CryptoRng>(
+    backing: Rc<RefCell<HashMap<String, Vec<u8>>>>,
+    rng: G,
+) -> (FaultApp<G>, Rc<Sh>) {
+    let sh = Rc::new(Sh::default());
+    let app = BenchApp::init_persistent(
+        "T-DECK",
+        NodeRole::Client,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh.clone()),
+        rng,
+        Clk(sh.clone()),
+        Led,
+        NoopDisplay,
+        fail_writes_store(backing, false),
+    );
+    (app, sh)
+}
+
+/// Deep review a1-1, stage (b) (John 12-31): a boot entropy fault never silences a saved SOS.
+/// On main the fault latch skipped the restore. Now the SOS resumes in the fenced D5
+/// beacon-only mode (no key drawn from the failed generator, no rescue handshake), sends
+/// signed DISTRESS and nothing else, and tells the person.
+#[test]
+fn deep_review_a1_1_entropy_fault_resumes_saved_sos_beacon_only() {
+    let backing = Rc::new(RefCell::new(HashMap::new()));
+    backing
+        .borrow_mut()
+        .insert("region.bin".to_string(), std::vec![1u8]);
+    let (mut app1, sh1) = boot_on_backing(backing.clone(), Rng([0xD4; 32], 0));
+    assert!(app1.arm_sos_countdown(false, 1_000));
+    sh1.now.set(11_100);
+    app1.poll();
+    assert!(app1.open_sos.is_distress_active());
+    drop(app1);
+
+    let (mut app2, sh2) = boot_on_backing(backing, StuckRng);
+    assert_eq!(app2.fault_mode, Some("ENTROPY FAULT"));
+    assert!(
+        app2.open_sos.is_distress_active(),
+        "a1-1(b): a saved SOS MUST resume despite the entropy fault"
+    );
+    assert!(
+        app2.open_sos.is_trng_failed(),
+        "a1-1(b): it resumes beacon-only, with no keys from the failed generator"
+    );
+    let msg = core::str::from_utf8(&app2.last_msg[..app2.last_msg_len]).unwrap_or("");
+    assert!(
+        msg.contains("BEACON ONLY"),
+        "a1-1(b): the person is told (got {msg})"
+    );
+    let open_pub = *app2.open_identity.as_ref().unwrap().open_pub();
+    let _ = take_tx(&sh2);
+    for t in (2_000u64..=8_000).step_by(500) {
+        sh2.now.set(t);
+        app2.poll();
+    }
+    let txs = take_tx(&sh2);
+    assert!(
+        txs.iter().any(|f| is_signed_distress(f, &open_pub)),
+        "a1-1(b): signed DISTRESS MUST go out beacon-only"
+    );
+    assert!(
+        txs.iter()
+            .all(|f| kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok()),
+        "a1-1(b): nothing but OPEN SOS frames may go out while faulted"
+    );
+}
+
+/// Deep review a1-1, stage (b): a new SOS armed in a boot entropy fault activates beacon-only.
+#[test]
+fn deep_review_a1_1_entropy_fault_new_sos_is_beacon_only() {
+    let backing = Rc::new(RefCell::new(HashMap::new()));
+    backing
+        .borrow_mut()
+        .insert("region.bin".to_string(), std::vec![1u8]);
+    let (app1, _sh1) = boot_on_backing(backing.clone(), Rng([0xD5; 32], 0));
+    drop(app1);
+    let (mut app, sh) = boot_on_backing(backing, StuckRng);
+    assert_eq!(app.fault_mode, Some("ENTROPY FAULT"));
+    let _ = take_tx(&sh);
+    assert!(
+        app.arm_sos_countdown(false, 1_000),
+        "a1-1(b): arming MUST work in an entropy fault"
+    );
+    for t in (11_000u64..=16_000).step_by(500) {
+        sh.now.set(t);
+        app.poll();
+    }
+    assert!(app.open_sos.is_distress_active());
+    assert!(
+        app.open_sos.is_trng_failed(),
+        "a1-1(b): a new SOS in an entropy fault MUST be beacon-only"
+    );
+    let open_pub = *app.open_identity.as_ref().unwrap().open_pub();
+    assert!(
+        take_tx(&sh)
+            .iter()
+            .any(|f| is_signed_distress(f, &open_pub)),
+        "a1-1(b): signed DISTRESS MUST go out"
+    );
+}
+
+/// Storage whose reads of one key fail with an I/O error (every other read and all writes work).
+struct FailReadSt {
+    inner: St,
+    key: &'static str,
+}
+impl SecureStorage for FailReadSt {
+    fn read(&self, key: &str, out: &mut [u8]) -> Result<usize, StorageError> {
+        if key == self.key {
+            return Err(StorageError::Io);
+        }
+        self.inner.read(key, out)
+    }
+    fn write(&mut self, key: &str, value: &[u8]) -> Result<(), StorageError> {
+        self.inner.write(key, value)
+    }
+}
+impl PersistentStorage for FailReadSt {
+    fn is_persistent(&self) -> bool {
+        true
+    }
+    fn generation(&self) -> u64 {
+        0
+    }
+    fn factory_reset(&mut self) -> Result<(), StorageError> {
+        self.inner.factory_reset()
+    }
+    fn factory_reset_flush_state(&self) -> storage::WipeFlushState {
+        self.inner.factory_reset_flush_state()
+    }
+    fn commit_dual_slot(&mut self) -> Result<(), StorageError> {
+        self.inner.commit_dual_slot()
+    }
+}
+
+/// Deep review a1-1 (review follow-up): a STORAGE FAULT (here `companion_lock.bin` unreadable) keeps
+/// SOS working like an epoch fault: a new SOS arms and sends signed DISTRESS, nothing ordinary
+/// goes out, and the status line names the fault.
+#[test]
+fn deep_review_a1_1_new_sos_works_in_storage_fault() {
+    let backing = Rc::new(RefCell::new(HashMap::new()));
+    backing
+        .borrow_mut()
+        .insert("region.bin".to_string(), std::vec![1u8]);
+    let (app1, _sh1) = boot_on_backing(backing.clone(), Rng([0xD6; 32], 0));
+    drop(app1);
+    let sh = Rc::new(Sh::default());
+    let mut app = BenchApp::init_persistent(
+        "T-DECK",
+        NodeRole::Client,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh.clone()),
+        Rng([0xD7; 32], 0),
+        Clk(sh.clone()),
+        Led,
+        NoopDisplay,
+        FailReadSt {
+            inner: fail_writes_store(backing, false).inner,
+            key: "companion_lock.bin",
+        },
+    );
+    assert_eq!(app.fault_mode, Some("STORAGE FAULT"));
+    assert!(app.radio_ready, "the radio comes up for SOS-class sends");
+    let _ = take_tx(&sh);
+    assert!(
+        app.arm_sos_countdown(false, 1_000),
+        "arming works in a storage fault"
+    );
+    for t in (11_000u64..=16_000).step_by(500) {
+        sh.now.set(t);
+        app.poll();
+    }
+    assert!(app.open_sos.is_distress_active());
+    let open_pub = *app
+        .open_identity
+        .as_ref()
+        .expect("an open identity to sign with")
+        .open_pub();
+    let txs = take_tx(&sh);
+    assert!(
+        txs.iter().any(|f| is_signed_distress(f, &open_pub)),
+        "a1-1: signed DISTRESS MUST go out in a storage fault"
+    );
+    assert!(
+        txs.iter()
+            .all(|f| kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok()),
+        "a1-1: nothing but OPEN SOS frames may go out in a storage fault"
+    );
+    let msg = core::str::from_utf8(&app.last_msg[..app.last_msg_len]).unwrap_or("");
+    assert!(
+        msg.starts_with("STORAGE FAULT: SOS ON"),
+        "a1-1: the status line names the fault (got {msg})"
+    );
+}
+
+/// Deep review a1-1 / review follow-up (John 12-31, "trust nothing saved"): a FLAVOUR FAULT
+/// (dev-build state found on a prod image) no longer silences SOS. A new SOS goes out
+/// beacon-only under a fresh RAM-only key, never the stored identity, and nothing saved is
+/// restored (so the region comes from the SKU default, not `region.bin`).
+#[test]
+fn deep_review_flavour_fault_new_sos_is_beacon_only_under_a_fresh_key() {
+    if cfg!(any(
+        feature = "insecure-bench-group",
+        feature = "debug-plaintext-cli"
+    )) {
+        return; // A dev build carries the BDEV tag itself, so there is no mismatch to test.
+    }
+    let backing = Rc::new(RefCell::new(HashMap::new()));
+    backing
+        .borrow_mut()
+        .insert("region.bin".to_string(), std::vec![1u8]);
+    let (app1, _sh1) = boot_on_backing(backing.clone(), Rng([0xB1; 32], 0));
+    let stored_pub = app1.open_identity.as_ref().map(|id| *id.open_pub());
+    drop(app1);
+    backing
+        .borrow_mut()
+        .insert("flavour.bin".to_string(), FLAVOUR_TAG_BDEV.to_vec());
+    let (mut app, sh) = boot_on_backing(backing, Rng([0xB2; 32], 0));
+    assert_eq!(app.fault_mode, Some("FLAVOUR FAULT"));
+    assert!(!app.region_configured, "the saved region is not trusted");
+    app.set_sku_default_region(Some(RegionId::Us915Wide500k));
+    let _ = take_tx(&sh);
+    assert!(
+        app.arm_sos_countdown(false, 1_000),
+        "arming works in a flavour fault"
+    );
+    for t in (11_000u64..=80_000).step_by(1_000) {
+        sh.now.set(t);
+        app.poll();
+    }
+    assert!(app.open_sos.is_distress_active());
+    assert!(app.open_sos.is_trng_failed(), "beacon-only");
+    let fresh_pub = *app.open_identity.as_ref().expect("a fresh key").open_pub();
+    assert_ne!(Some(fresh_pub), stored_pub, "never the stored identity");
+    let txs = take_tx(&sh);
+    assert!(
+        txs.iter().any(|f| is_signed_distress(f, &fresh_pub)),
+        "signed DISTRESS under the fresh key MUST go out in a flavour fault"
+    );
+    assert!(
+        txs.iter()
+            .all(|f| kestrel_core::open::parse_open_pre_verify(f, LORA_MAX_FRAME_LEN).is_ok()),
+        "nothing but OPEN SOS frames may go out in a flavour fault"
+    );
+    let msg = core::str::from_utf8(&app.last_msg[..app.last_msg_len]).unwrap_or("");
+    assert_eq!(msg, "FLAVOUR FAULT: SOS BEACON ONLY");
+}
+
+/// Review follow-up: a STORAGE FAULT from an unreadable `identity.bin` left no open identity,
+/// so an armed SOS signed nothing and stayed silent. It now goes out beacon-only under a fresh
+/// RAM-only key.
+#[test]
+fn deep_review_storage_fault_without_identity_sends_beacon_only_sos() {
+    let backing = Rc::new(RefCell::new(HashMap::new()));
+    backing
+        .borrow_mut()
+        .insert("region.bin".to_string(), std::vec![1u8]);
+    let (app1, _sh1) = boot_on_backing(backing.clone(), Rng([0xB3; 32], 0));
+    drop(app1);
+    let sh = Rc::new(Sh::default());
+    let mut app = BenchApp::init_persistent(
+        "T-DECK",
+        NodeRole::Client,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh.clone()),
+        Rng([0xB4; 32], 0),
+        Clk(sh.clone()),
+        Led,
+        NoopDisplay,
+        FailReadSt {
+            inner: fail_writes_store(backing, false).inner,
+            key: "identity.bin",
+        },
+    );
+    assert_eq!(app.fault_mode, Some("STORAGE FAULT"));
+    let _ = take_tx(&sh);
+    assert!(app.arm_sos_countdown(false, 1_000));
+    for t in (11_000u64..=16_000).step_by(500) {
+        sh.now.set(t);
+        app.poll();
+    }
+    assert!(app.open_sos.is_distress_active() && app.open_sos.is_trng_failed());
+    let fresh_pub = *app.open_identity.as_ref().expect("a fresh key").open_pub();
+    assert!(
+        take_tx(&sh)
+            .iter()
+            .any(|f| is_signed_distress(f, &fresh_pub)),
+        "signed DISTRESS under the fresh key MUST go out"
+    );
+    let msg = core::str::from_utf8(&app.last_msg[..app.last_msg_len]).unwrap_or("");
+    assert_eq!(msg, "STORAGE FAULT: SOS BEACON ONLY");
+}
+
+/// Deep review a3-4: a Msg1 whose responder never sends a DM leaves no "trying" banner or SAS
+/// behind once the 120 s pending slot expires.
+#[test]
+fn deep_review_a3_4_trying_banner_clears_when_pending_expires() {
+    let (mut app, sh) = boot_with_seed(Some(1), [0xE9; 32]);
+    assert!(app.arm_sos_countdown(false, 1_000));
+    sh.now.set(11_100);
+    app.poll();
+    assert!(app.open_sos.is_distress_active());
+    // Simulate the state a lone Msg1 leaves: a pending SAS and the trying banner.
+    let stranger = [0x5A; 8];
+    assert!(app
+        .open_sos
+        .dm_window_mut()
+        .try_admit_handshake(stranger, 12_000));
+    app.rescue_trying_shown = true;
+    app.set_headline("SOS: CONTACT ATTEMPT");
+    // Still pending at +119 s: the banner stays.
+    sh.now.set(12_000 + 119_000);
+    app.poll();
+    assert!(app.rescue_trying_shown);
+    // Past the 120 s TTL with no DM: banner and SAS are gone.
+    sh.now.set(12_000 + 125_000);
+    app.poll();
+    assert!(
+        !app.rescue_trying_shown,
+        "a3-4: the trying banner clears on expiry"
+    );
+    assert_ne!(
+        core::str::from_utf8(&app.headline[..app.headline_len]).unwrap_or(""),
+        "SOS: CONTACT ATTEMPT"
+    );
+}
+
+/// Deep review a3-3: during an SOS the person's reply to an unpinned peer (here a stranger heard
+/// by beacon, as a rescue Msg1 sender would be) MUST NOT start a private-identity handshake or
+/// DM, which would link the private node id to the SOS. The screen says to reply via the rescuer.
+#[test]
+fn deep_review_a3_3_no_private_handshake_to_unpinned_peer_during_sos() {
+    let (mut app, sh) = boot_with_seed(Some(1), [0xEA; 32]);
+    let _ = app.set_region_profile(RegionProfile::for_region(RegionId::Eu868SubG1), 1_000);
+    let s_id = NodeIdentity::from_seeds([0xE1; 32], [0xE2; 32]).unwrap();
+    let mut stranger = KestrelNode::<16, 8, 2>::new(s_id, NodeRole::Client, 1, 1_000).unwrap();
+    let mut bcn = [0u8; 256];
+    let bcn_len = stranger.send_beacon(&[], 0, false, &mut bcn).unwrap();
+    rf_rx(&mut app, &sh, &bcn[..bcn_len]);
+    let sid = *stranger.identity().node_id();
+    assert!(
+        app.node.keystore().get(&sid).is_some_and(|r| !r.pinned),
+        "the stranger is observed and unpinned"
+    );
+    assert!(app.arm_sos_countdown(false, 2_000));
+    sh.now.set(12_100);
+    app.poll();
+    assert!(app.open_sos.is_distress_active());
+    let my_id = *app.node.identity().node_id();
+    let _ = take_tx(&sh);
+
+    app.selected_peer = Some(sid);
+    app.send_composed_message("where are you");
+    assert_eq!(
+        core::str::from_utf8(&app.headline[..app.headline_len]).unwrap_or(""),
+        "SOS: REPLY VIA RESCUER",
+        "a3-3: the person is told to reply via the rescuer"
+    );
+    for t in (12_200u64..=15_000).step_by(200) {
+        sh.now.set(t);
+        app.poll();
+    }
+    assert!(
+        !take_tx(&sh).iter().any(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN).is_ok_and(|h| {
+                h.src_id == my_id
+                    && matches!(h.frame_type, FrameType::DmHandshake | FrameType::DmData)
+            })
+        }),
+        "a3-3: no private-identity handshake or DM to an unpinned peer during an SOS"
+    );
+}
+
+/// Chat fixes fitted to PR #60's rescuer side: (1) the rescuer-side Msg2 SAS clears
+/// `last_sas_is_rescue`, so an own-SOS drop or cancel can't wipe it; (2) a rescuer whose own SOS
+/// is active can still DM the person it is rescuing, because that DM goes out on the rescue
+/// (open) session and never touches the private identity.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn deep_review_chat_fit_rescuer_in_own_sos_dms_its_victim_and_keeps_its_sas() {
+    use kestrel_core::open::{OpenFrameParams, OPEN_KIND_DISTRESS};
+    use kestrel_core::routing::RegionId;
+    use kestrel_core::wire::{FrameHeader, FrameType, LORA_MAX_FRAME_LEN};
+
+    let (mut victim, v_sh) = boot_with_seed(Some(RegionId::Eu868SubG3 as u8), [0xF1; 32]);
+    let (mut rescuer, r_sh) = boot_with_seed(Some(RegionId::Eu868SubG3 as u8), [0xF2; 32]);
+    v_sh.now.set(10_000);
+    r_sh.now.set(10_000);
+    victim.poll();
+    rescuer.poll();
+    let _ = take_tx(&v_sh);
+    let _ = take_tx(&r_sh);
+    assert!(victim.arm_sos_countdown(false, 10_000));
+    v_sh.now.set(20_500);
+    victim.poll();
+    let _ = take_tx(&v_sh);
+    let v_id = victim.open_identity.as_ref().unwrap();
+    let v_open_id = *v_id.open_src_id();
+    let mut df = [0u8; LORA_MAX_FRAME_LEN];
+    let dlen = v_id
+        .build_frame(
+            &OpenFrameParams {
+                epoch: victim.open_sos.persisted_state().open_epoch,
+                seq: 50,
+                hop_start: 7,
+                kind: OPEN_KIND_DISTRESS,
+                incident_id: victim.open_sos.persisted_state().incident_id,
+                secs_since_activation: 10,
+                batt_pct: 90,
+                battery_critical: false,
+                triage: [0, 0],
+                ext: &[],
+                position: None,
+                gps_utc: None,
+                text: "FIT TEST",
+                include_dh_key: true,
+                challenge_echo: None,
+            },
+            LORA_MAX_FRAME_LEN,
+            &mut df,
+        )
+        .unwrap();
+    *r_sh.rx.borrow_mut() = df[..dlen].to_vec();
+    r_sh.irq.set(0x0002);
+    r_sh.dio1.set(true);
+    r_sh.now.set(21_000);
+    rescuer.poll();
+    assert!(rescuer.confirm_rescue_contact(v_open_id, 21_100));
+    let _ = take_tx(&r_sh);
+    r_sh.now.set(26_500);
+    rescuer.poll();
+    let m1 = take_tx(&r_sh)
+        .into_iter()
+        .find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::DmHandshake)
+        })
+        .unwrap();
+    *v_sh.rx.borrow_mut() = m1;
+    v_sh.irq.set(0x0002);
+    v_sh.dio1.set(true);
+    v_sh.now.set(27_000);
+    victim.poll();
+    v_sh.now.set(28_200);
+    victim.poll();
+    let m2 = take_tx(&v_sh)
+        .into_iter()
+        .find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::DmHandshake && h.src_id == v_open_id)
+        })
+        .unwrap();
+    let _ = take_tx(&r_sh);
+    rescuer.last_sas_is_rescue = true;
+    *r_sh.rx.borrow_mut() = m2;
+    r_sh.irq.set(0x0002);
+    r_sh.dio1.set(true);
+    r_sh.now.set(28_500);
+    rescuer.poll();
+    assert!(rescuer.last_sas.is_some());
+    assert!(
+        !rescuer.last_sas_is_rescue,
+        "chat fit: our rescuer-side SAS must not be flagged as our own SOS's rescue SAS"
+    );
+    let first_dm = take_tx(&r_sh)
+        .into_iter()
+        .find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::DmData)
+        })
+        .unwrap();
+    *v_sh.rx.borrow_mut() = first_dm;
+    v_sh.irq.set(0x0002);
+    v_sh.dio1.set(true);
+    v_sh.now.set(29_000);
+    victim.poll();
+    v_sh.now.set(29_300);
+    victim.poll();
+    let ack_f = take_tx(&v_sh)
+        .into_iter()
+        .find(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::AckReceipt)
+        })
+        .unwrap();
+    *r_sh.rx.borrow_mut() = ack_f;
+    r_sh.irq.set(0x0002);
+    r_sh.dio1.set(true);
+    r_sh.now.set(29_500);
+    rescuer.poll();
+    assert_eq!(
+        rescuer
+            .open_inbox()
+            .find_distress_by_src_id(&v_open_id)
+            .unwrap()
+            .rescue_state,
+        RescueState::Live
+    );
+
+    // The rescuer now starts its own SOS.
+    assert!(rescuer.arm_sos_countdown(false, 30_000));
+    r_sh.now.set(40_500);
+    rescuer.poll();
+    let _ = take_tx(&r_sh);
+    assert!(rescuer.open_sos.is_distress_active());
+    assert!(
+        rescuer.send_dm_to(v_open_id, "STILL WITH YOU", 41_000),
+        "chat fit: a rescue-session DM to the person being rescued must not hit the stranger block"
+    );
+    let mut sent_dm = false;
+    for t in [41_500u64, 43_000, 45_000] {
+        r_sh.now.set(t);
+        rescuer.poll();
+        sent_dm |= take_tx(&r_sh).iter().any(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::DmData)
+        });
+    }
+    assert!(sent_dm, "chat fit: the rescue DM must go out");
+}
+
+fn store_on(backing: &Rc<RefCell<HashMap<String, Vec<u8>>>>) -> St {
+    St(
+        backing.clone(),
+        Cell::new(false),
+        Cell::new(storage::WipeFlushState::Complete),
+        Cell::new(false),
+        Cell::new(false),
+        Cell::new(false),
+    )
+}
+
+/// Deep review a4-2: the board saves the receiver's cancel marks (`open_cxl.bin`) and restores
+/// them after a restart, so a replayed old DISTRESS cannot re-raise a cancelled SOS.
+#[test]
+fn deep_review_a4_2_cancel_marks_persist_across_reboot() {
+    use kestrel_core::open::{OpenFrameParams, OpenIdentity, OPEN_KIND_DISTRESS_CANCEL};
+    let victim = OpenIdentity::derive_from_seeds(&[0x43; 32], &[0x43 ^ 0xA5; 32], 0).unwrap();
+    let mk = |kind: u8, seq: u32| -> Vec<u8> {
+        let params = OpenFrameParams {
+            epoch: 1,
+            seq,
+            hop_start: 7,
+            kind,
+            incident_id: [0x13; 8],
+            secs_since_activation: 5,
+            batt_pct: 80,
+            battery_critical: false,
+            triage: [0, 0],
+            ext: &[],
+            position: None,
+            gps_utc: None,
+            challenge_echo: None,
+            text: "",
+            include_dh_key: false,
+        };
+        let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+        let n = victim
+            .build_frame(&params, LORA_MAX_FRAME_LEN, &mut buf)
+            .unwrap();
+        buf[..n].to_vec()
+    };
+    let d10 = mk(kestrel_core::open::OPEN_KIND_DISTRESS, 10);
+    let c20 = mk(OPEN_KIND_DISTRESS_CANCEL, 20);
+    let backing = Rc::new(RefCell::new(HashMap::new()));
+    backing
+        .borrow_mut()
+        .insert("region.bin".to_string(), std::vec![1u8]);
+
+    let (mut app1, sh1) = {
+        let sh = Rc::new(Sh::default());
+        let app = BenchApp::init_persistent(
+            "T-DECK",
+            NodeRole::Client,
+            Bus(sh.clone()),
+            Sx126xHardwareConfig::default(),
+            Con(sh.clone()),
+            Rng([0xF1; 32], 0),
+            Clk(sh.clone()),
+            Led,
+            NoopDisplay,
+            store_on(&backing),
+        );
+        (app, sh)
+    };
+    sh1.now.set(1_000);
+    rf_rx(&mut app1, &sh1, &d10);
+    assert!(app1.open_inbox.has_active_alarm(), "the SOS is heard");
+    sh1.now.set(3_000);
+    rf_rx(&mut app1, &sh1, &c20);
+    assert!(!app1.open_inbox.has_active_alarm(), "the cancel clears it");
+    for t in (4_000u64..=12_000).step_by(1_000) {
+        sh1.now.set(t);
+        app1.poll();
+    }
+    assert!(
+        backing.borrow().contains_key("open_cxl.bin"),
+        "a4-2: the cancel mark is saved"
+    );
+    drop(app1);
+
+    let sh2 = Rc::new(Sh::default());
+    let mut app2 = BenchApp::init_persistent(
+        "T-DECK",
+        NodeRole::Client,
+        Bus(sh2.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh2.clone()),
+        Rng([0xF2; 32], 0),
+        Clk(sh2.clone()),
+        Led,
+        NoopDisplay,
+        store_on(&backing),
+    );
+    sh2.now.set(1_000);
+    rf_rx(&mut app2, &sh2, &d10);
+    assert!(
+        !app2.open_inbox.has_active_alarm(),
+        "a4-2: after a restart a replayed old DISTRESS MUST NOT re-raise the cancelled SOS"
+    );
+}
+
+/// Duet 1798778663342: the receiver's inbox entry keeps the cancel's `(epoch, seq)`, so once the
+/// cancel mark has expired a late copy from before the cancel stays cancelled, while the same
+/// incident resumed under a newer epoch after a reboot is shown again.
+#[test]
+fn deep_review_a4_2_inbox_keeps_cancel_order_after_the_mark_expires() {
+    use kestrel_core::open::{OpenFrameParams, OpenIdentity, OPEN_KIND_DISTRESS_CANCEL};
+    let victim = OpenIdentity::derive_from_seeds(&[0x45; 32], &[0x45 ^ 0xA5; 32], 0).unwrap();
+    let mk = |kind: u8, epoch: u16, seq: u32| -> Vec<u8> {
+        let params = OpenFrameParams {
+            epoch,
+            seq,
+            hop_start: 7,
+            kind,
+            incident_id: [0x15; 8],
+            secs_since_activation: 5,
+            batt_pct: 80,
+            battery_critical: false,
+            triage: [0, 0],
+            ext: &[],
+            position: None,
+            gps_utc: None,
+            challenge_echo: None,
+            text: "",
+            include_dh_key: false,
+        };
+        let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+        let n = victim
+            .build_frame(&params, LORA_MAX_FRAME_LEN, &mut buf)
+            .unwrap();
+        buf[..n].to_vec()
+    };
+    let backing = Rc::new(RefCell::new(HashMap::new()));
+    backing
+        .borrow_mut()
+        .insert("region.bin".to_string(), std::vec![1u8]);
+    let sh = Rc::new(Sh::default());
+    let mut app = BenchApp::init_persistent(
+        "T-DECK",
+        NodeRole::Client,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh.clone()),
+        Rng([0xF5; 32], 0),
+        Clk(sh.clone()),
+        Led,
+        NoopDisplay,
+        store_on(&backing),
+    );
+    sh.now.set(1_000);
+    rf_rx(
+        &mut app,
+        &sh,
+        &mk(kestrel_core::open::OPEN_KIND_DISTRESS, 1, 10),
+    );
+    assert!(app.open_inbox.has_active_alarm(), "the SOS is heard");
+    sh.now.set(3_000);
+    rf_rx(&mut app, &sh, &mk(OPEN_KIND_DISTRESS_CANCEL, 1, 20));
+    assert!(!app.open_inbox.has_active_alarm(), "the cancel clears it");
+    // Three days later the cancel mark is gone; the inbox entry is still marked cancelled.
+    app.open_sos
+        .tick_cancel_marks(kestrel_node::open_sos::OPEN_CANCEL_MARK_LIFE_MIN);
+    sh.now.set(10_000);
+    rf_rx(
+        &mut app,
+        &sh,
+        &mk(kestrel_core::open::OPEN_KIND_DISTRESS, 1, 11),
+    );
+    assert!(
+        !app.open_inbox.has_active_alarm(),
+        "a late copy from before the cancel stays cancelled without the mark"
+    );
+    sh.now.set(20_000);
+    rf_rx(
+        &mut app,
+        &sh,
+        &mk(kestrel_core::open::OPEN_KIND_DISTRESS, 2, 1),
+    );
+    assert!(
+        app.open_inbox.has_active_alarm(),
+        "the incident resumed under a newer epoch is shown again"
+    );
+}
+
+/// F1 (combined review): in an EPOCH FAULT (flash rejects writes) the SOS runs unsaved, and the
+/// "SOS LIVE (UNSAVED)" latch swallowed "SOS: CONTACT ATTEMPT" and "SOS RESCUE LINK". This reads the headline itself:
+/// both now reach the screen, and once the responder is gone the unsaved banner comes back. The
+/// rescue events are simulated at the window and headline, as in the a3-4 banner test.
+#[test]
+fn deep_review_f1_rescue_headlines_show_in_a_save_fault_and_unsaved_returns() {
+    macro_rules! headline {
+        ($a:expr) => {
+            core::str::from_utf8(&$a.headline[..$a.headline_len]).unwrap_or("")
+        };
+    }
+    let backing = Rc::new(RefCell::new(HashMap::new()));
+    backing
+        .borrow_mut()
+        .insert("region.bin".to_string(), std::vec![1u8]);
+    let (app1, _sh1) = boot_on_backing(backing.clone(), Rng([0xD8; 32], 0));
+    drop(app1);
+    let sh = Rc::new(Sh::default());
+    let mut app = BenchApp::init_persistent(
+        "T-DECK",
+        NodeRole::Client,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh.clone()),
+        Rng([0xD9; 32], 0),
+        Clk(sh.clone()),
+        Led,
+        NoopDisplay,
+        fail_writes_store(backing, true),
+    );
+    assert_eq!(app.fault_mode, Some("EPOCH FAULT"));
+    assert!(app.arm_sos_countdown(false, 1_000));
+    for t in (11_000u64..=16_000).step_by(500) {
+        sh.now.set(t);
+        app.poll();
+    }
+    assert!(app.open_sos.is_distress_active());
+    assert!(
+        app.open_sos.is_ephemeral_sos(),
+        "the SOS runs unsaved in a save fault"
+    );
+
+    // A lone Msg1: the contact attempt reaches the screen and stays through a poll.
+    let stranger = [0x5B; 8];
+    assert!(app
+        .open_sos
+        .dm_window_mut()
+        .try_admit_handshake(stranger, 20_000));
+    app.rescue_trying_shown = true;
+    app.set_headline("SOS: CONTACT ATTEMPT");
+    sh.now.set(21_000);
+    app.poll();
+    assert_eq!(
+        headline!(app),
+        "SOS: CONTACT ATTEMPT",
+        "F1: the contact attempt shows in a save fault"
+    );
+
+    // The first DM_DATA: the link reaches the screen and stays through a poll.
+    assert!(app
+        .open_sos
+        .dm_window_mut()
+        .on_dm_established(stranger, 22_000));
+    app.set_headline("SOS RESCUE LINK");
+    sh.now.set(23_000);
+    app.poll();
+    assert_eq!(
+        headline!(app),
+        "SOS RESCUE LINK",
+        "F1: the rescue link shows in a save fault"
+    );
+
+    // The person drops the responder: the unsaved banner comes back, not a stale link.
+    assert!(app.drop_sos_responder_and_reopen(24_000));
+    sh.now.set(25_000);
+    app.poll();
+    assert_eq!(
+        headline!(app),
+        "SOS LIVE (UNSAVED)",
+        "F1: after the link drops the unsaved banner returns"
+    );
+
+    // A second attempt that expires unanswered also hands back to the unsaved banner.
+    let other = [0x5C; 8];
+    assert!(app
+        .open_sos
+        .dm_window_mut()
+        .try_admit_handshake(other, 26_000));
+    app.rescue_trying_shown = true;
+    app.set_headline("SOS: CONTACT ATTEMPT");
+    assert_eq!(headline!(app), "SOS: CONTACT ATTEMPT");
+    sh.now.set(26_000 + 125_000);
+    app.poll();
+    assert_eq!(
+        headline!(app),
+        "SOS LIVE (UNSAVED)",
+        "F1: an expired attempt hands back to the unsaved banner"
+    );
+    let msg = core::str::from_utf8(&app.last_msg[..app.last_msg_len]).unwrap_or("");
+    assert!(
+        msg == "EPOCH FAULT: SOS ON, NOT SAVED",
+        "the status line still names the fault (got {msg})"
+    );
+}
+
+/// claude 1798771198731: in an ENTROPY FAULT with healthy storage, a cancelled SOS, a restart and
+/// a new SOS MUST still reach a receiver that holds the cancel mark. The beacon-only incident id
+/// and seq are fixed, so only a saved new epoch tells the new SOS apart from the cancelled one.
+#[test]
+#[ignore = "needs double-fault v2's beacon-only inbox lift (neon-kestrel 7c89764); run once it is merged"]
+fn deep_review_e1_entropy_fault_new_sos_after_cancel_and_restart_is_still_shown() {
+    let backing = Rc::new(RefCell::new(HashMap::new()));
+    backing
+        .borrow_mut()
+        .insert("region.bin".to_string(), std::vec![1u8]);
+    let (app0, _sh0) = boot_on_backing(backing.clone(), Rng([0xDA; 32], 0));
+    drop(app0);
+    let (mut rx, rsh) = boot_with_seed(Some(1), [0xDB; 32]);
+
+    // Incident A: beacon-only in an entropy fault, heard, then cancelled.
+    let (mut app, sh) = boot_on_backing(backing.clone(), StuckRng);
+    assert_eq!(app.fault_mode, Some("ENTROPY FAULT"));
+    let _ = take_tx(&sh);
+    assert!(app.arm_sos_countdown(false, 1_000));
+    for t in (11_000u64..=16_000).step_by(500) {
+        sh.now.set(t);
+        app.poll();
+    }
+    assert!(app.open_sos.is_trng_failed());
+    let a = take_tx(&sh);
+    rsh.now.set(20_000);
+    for f in &a {
+        rf_rx(&mut rx, &rsh, f);
+    }
+    assert!(rx.open_inbox.has_active_alarm(), "incident A is heard");
+    assert!(app.cancel_sos_incident(17_000));
+    for t in (17_000u64..=20_000).step_by(500) {
+        sh.now.set(t);
+        app.poll();
+    }
+    let c = take_tx(&sh);
+    rsh.now.set(25_000);
+    for f in &c {
+        rf_rx(&mut rx, &rsh, f);
+    }
+    assert!(
+        !rx.open_inbox.has_active_alarm(),
+        "the cancel clears A and leaves a mark"
+    );
+    // A late copy from before the cancel stays cancelled.
+    rsh.now.set(30_000);
+    rf_rx(&mut rx, &rsh, &a[0]);
+    assert!(
+        !rx.open_inbox.has_active_alarm(),
+        "a pre-cancel copy MUST stay cancelled"
+    );
+    let epoch_a = app.open_sos.persisted_state().open_epoch;
+    drop(app);
+
+    // Restart, still in an entropy fault: incident B.
+    let (mut app, sh) = boot_on_backing(backing, StuckRng);
+    assert_eq!(app.fault_mode, Some("ENTROPY FAULT"));
+    let _ = take_tx(&sh);
+    assert!(app.arm_sos_countdown(false, 1_000));
+    for t in (11_000u64..=16_000).step_by(500) {
+        sh.now.set(t);
+        app.poll();
+    }
+    assert!(app.open_sos.is_distress_active());
+    assert!(
+        app.open_sos.persisted_state().open_epoch > epoch_a,
+        "e1: the restart saved a newer epoch before the beacon-only SOS"
+    );
+    let b = take_tx(&sh);
+    assert!(!b.is_empty(), "incident B airs");
+    rsh.now.set(400_000);
+    for f in &b {
+        rf_rx(&mut rx, &rsh, f);
+    }
+    assert!(
+        rx.open_inbox.has_active_alarm(),
+        "e1: a new SOS after a cancel and a restart MUST still be shown"
+    );
+}
+
+/// claude 1798771198731: in an ENTROPY FAULT with healthy storage, a restart followed by a new
+/// beacon-only SOS saves a newer epoch first, so it never repeats the last one's counters.
+#[test]
+fn deep_review_e1_entropy_fault_restart_saves_a_newer_epoch_first() {
+    let backing = Rc::new(RefCell::new(HashMap::new()));
+    backing
+        .borrow_mut()
+        .insert("region.bin".to_string(), std::vec![1u8]);
+    let (app0, _sh0) = boot_on_backing(backing.clone(), Rng([0xDC; 32], 0));
+    drop(app0);
+    let mut epochs = std::vec::Vec::new();
+    for _boot in 0..2 {
+        let (mut app, sh) = boot_on_backing(backing.clone(), StuckRng);
+        assert_eq!(app.fault_mode, Some("ENTROPY FAULT"));
+        assert!(app.arm_sos_countdown(false, 1_000));
+        for t in (11_000u64..=16_000).step_by(500) {
+            sh.now.set(t);
+            app.poll();
+        }
+        assert!(app.open_sos.is_trng_failed());
+        epochs.push(app.open_sos.persisted_state().open_epoch);
+        assert!(app.cancel_sos_incident(17_000));
+        for t in (17_000u64..=20_000).step_by(500) {
+            sh.now.set(t);
+            app.poll();
+        }
+    }
+    assert!(
+        epochs[1] > epochs[0],
+        "e1: the second beacon-only SOS runs under a newer saved epoch (got {epochs:?})"
+    );
 }
 
 /// Batch 3 finding `a6-2` (High): when a victim cancels (or has a superseded) Incident 1 and
