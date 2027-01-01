@@ -2320,7 +2320,7 @@ impl<
         out: &mut [u8],
     ) -> Option<ReliableRetryTx> {
         let mut pt_buf = [0u8; LORA_MAX_FRAME_LEN];
-        while let Some((peer_id, hop_start, plen)) = self
+        while let Some((slot_idx, peer_id, hop_start, fifo_seq, retry_ms, plen)) = self
             .reliable_dm
             .take_due_held_plaintext(now_ms, &mut pt_buf)
         {
@@ -2331,18 +2331,41 @@ impl<
             } else {
                 Err(NodeError::InvalidInput)
             };
-            pt_buf.zeroize();
-            if let Ok(n) = res {
-                return Some(ReliableRetryTx {
-                    peer_id,
-                    frame_len: n,
-                    attempt: 1,
-                    is_fallback_flood: false,
-                    via_ble: false,
-                    is_recovery_reply: false,
-                    is_open_rescue: false,
-                    session_kind: DmSessionKind::Private,
-                });
+            match res {
+                Ok(n) => {
+                    pt_buf.zeroize();
+                    return Some(ReliableRetryTx {
+                        peer_id,
+                        frame_len: n,
+                        attempt: 1,
+                        is_fallback_flood: false,
+                        via_ble: false,
+                        is_recovery_reply: false,
+                        is_open_rescue: false,
+                        session_kind: DmSessionKind::Private,
+                    });
+                }
+                Err(NodeError::DutyCycleExceeded | NodeError::TableFull) => {
+                    // R-07 Part 1 v4 B1: transient duty-budget or LoRa-TX-off failure must NOT
+                    // discard the released DM; restore it with retry backoff and wipe `pt_buf`.
+                    if let Some(pt_slice) = pt_buf.get(..plen) {
+                        let _ = self.reliable_dm.restore_released_held_plaintext(
+                            slot_idx,
+                            peer_id,
+                            hop_start,
+                            fifo_seq,
+                            pt_slice,
+                            retry_ms,
+                            now_ms.saturating_add(retry_ms),
+                        );
+                    }
+                    pt_buf.zeroize();
+                    break;
+                }
+                Err(_) => {
+                    // Permanent error (session gone / invalid input): slot stays cleared & wiped.
+                    pt_buf.zeroize();
+                }
             }
         }
         self.reliable_dm
@@ -2407,6 +2430,17 @@ impl<
     /// expiry) so ordinary reliable DM delivery resumes immediately (`R-07 v2.2 §5.5` rule 4).
     pub fn release_all_held_dms_for_peer(&mut self, peer_id: &[u8; 8], now_ms: u64) -> usize {
         self.reliable_dm.release_all_held_for_peer(peer_id, now_ms)
+    }
+
+    /// Release ALL heartbeat-held DMs across all peers (own SOS activation, `R-07 Part 1 v4 B2`).
+    pub fn release_all_held_dms(&mut self, now_ms: u64) -> usize {
+        self.reliable_dm.release_all_held(now_ms)
+    }
+
+    /// Total number of heartbeat-held / deferred private DMs queued across all peers (`R-07 Part 1 v4 B2`).
+    #[must_use]
+    pub fn held_dm_count_total(&self) -> usize {
+        self.reliable_dm.held_count_total()
     }
 
     /// Returns `true` when at least one heartbeat-held DM has been released and is awaiting its
@@ -3756,6 +3790,7 @@ impl<
         if self.reliable_dm.is_full()
             || self.reliable_dm.held_count_for(&peer_id)
                 >= kestrel_core::routing::MAX_HELD_DMS_PER_PEER
+            || self.reliable_dm.held_count_total() >= kestrel_core::routing::MAX_HELD_DMS_TOTAL
         {
             self.security_counters.table_full_drops =
                 self.security_counters.table_full_drops.saturating_add(1);
@@ -3811,14 +3846,6 @@ impl<
         if want_ack && now_ms == 0 {
             return Err(NodeError::InvalidInput);
         }
-        // Security (KST-15): check duty-cycle budget & reliable queue capacity (`KC-45`) BEFORE
-        // advancing DM ratchet or seq so full-queue sends return an explicit error rather than
-        // dropping retry tracking silently!
-        if want_ack && self.reliable_dm.is_full() {
-            self.security_counters.table_full_drops =
-                self.security_counters.table_full_drops.saturating_add(1);
-            return Err(NodeError::TableFull);
-        }
         let session_kind = match kind {
             DmTrafficKind::SosRescue => DmSessionKind::OpenRescueResponder,
             DmTrafficKind::SosRescueInitiator => DmSessionKind::OpenRescueInitiator,
@@ -3826,6 +3853,14 @@ impl<
                 DmSessionKind::Private
             }
         };
+        // Security (KST-15) & R-07 Part 1 v4 B2: check duty-cycle budget & reliable queue capacity
+        // (`KC-45`) BEFORE advancing DM ratchet or seq; rescue-class DMs can reclaim an ordinary
+        // `Private` slot if the queue is full so held/private DMs never block rescue DMs.
+        if want_ack && !self.reliable_dm.has_capacity_for(session_kind) {
+            self.security_counters.table_full_drops =
+                self.security_counters.table_full_drops.saturating_add(1);
+            return Err(NodeError::TableFull);
+        }
         let is_any_rescue = session_kind.is_any_open_rescue();
         let is_victim_rescue = session_kind == DmSessionKind::OpenRescueResponder;
         let est_len = (26 + 36 + payload_cbor.len() + 16).min(LORA_MAX_FRAME_LEN);
