@@ -1881,17 +1881,18 @@ impl OpenSosEngine {
             self.persisted.open_epoch = 1;
         }
         self.enter_trng_fault_beacon_only();
-        // Fix (a): Within one boot, mix the monotonic beacon-only `open_seq` offset into the
-        // fallback `incident_id` (and guard against colliding with `last_cancel_incident_id`) so
-        // cancel + re-arm on a dead TRNG produces a distinct non-zero `incident_id` (0 B RAM).
+        // Fix (a) + DF v3: Mix both monotonic boot uptime (`now_ms`) and the within-boot
+        // beacon-only `open_seq` offset via BLAKE2s-256 into `mixed_id` (0 B RAM) so two
+        // double-fault activations — either cancel+re-arm within one boot OR across two boots
+        // triggered at different uptimes — derive distinct non-zero `incident_id`s.
         let seq_offset = self.open_seq.wrapping_sub(OPEN_TRNG_FAULT_SEQ_BASE);
+        let now_le = now_ms.to_le_bytes();
+        let off_be = seq_offset.to_be_bytes();
+        let full =
+            blake2s_256_parts(&[b"kestrel-v1-trng-fault-inc", &incident_id, &now_le, &off_be]);
         let mut mixed_id = incident_id;
-        if seq_offset != 0 {
-            let ob = seq_offset.to_be_bytes();
-            mixed_id[4] ^= ob[0];
-            mixed_id[5] ^= ob[1];
-            mixed_id[6] ^= ob[2];
-            mixed_id[7] ^= ob[3];
+        if let Some(src) = full.get(..8) {
+            mixed_id.copy_from_slice(src);
         }
         if mixed_id == self.last_cancel_incident_id {
             mixed_id[7] ^= 0xFF;
@@ -2710,8 +2711,14 @@ impl OpenSosEngine {
 
         let urgent = is_distress_kind(parsed.kind);
         let pub_hash = compute_open_pub_hash(&parsed.open_pub);
-        let dedup_key =
-            compute_open_dedup_key(&parsed.open_pub, parsed.header.epoch, parsed.header.seq);
+        let dedup_key = compute_open_dedup_key(
+            &parsed.open_pub,
+            parsed.header.epoch,
+            parsed.header.seq,
+            parsed.kind,
+            parsed.incident_id,
+            parsed.secs_since_activation,
+        );
         let can_relay = !self.is_leaf_forced()
             && node_role != NodeRole::Leaf
             && parsed.header.hop_limit > 0
@@ -3893,10 +3900,37 @@ fn compute_open_pub_hash(open_pub: &[u8; 32]) -> [u8; 16] {
     out
 }
 
-fn compute_open_dedup_key(open_pub: &[u8; 32], epoch: u16, seq: u32) -> [u8; 16] {
+fn compute_open_dedup_key(
+    open_pub: &[u8; 32],
+    epoch: u16,
+    seq: u32,
+    kind: u8,
+    incident_id: [u8; 8],
+    secs_since_activation: u32,
+) -> [u8; 16] {
     let ep = epoch.to_le_bytes();
     let sq = seq.to_le_bytes();
-    let full = blake2s_256_parts(&[b"kestrel-v1-open-dedup", open_pub, &ep, &sq]);
+    let full = if is_beacon_only_seq(seq) {
+        // Double-fault v3: beacon-only TRNG-fault reboots restart `seq` at
+        // `OPEN_TRNG_FAULT_SEQ_BASE + 1` under the same `(open_pub, epoch)`. Keying on
+        // `(kind, incident_id, secs_since_activation)` as well keeps multi-path mesh echoes
+        // deduplicated at Step 4 while letting Boot 2's frames pass (and never colliding
+        // across `DISTRESS` vs `DISTRESS_CANCEL` at the same `seq`). Strictly verify-before-record
+        // (Step 7 commits ONLY after Step 6 `verify_open_signature` passes).
+        let kb = [kind];
+        let sc = secs_since_activation.to_le_bytes();
+        blake2s_256_parts(&[
+            b"kestrel-v1-open-dedup-bo",
+            open_pub,
+            &ep,
+            &sq,
+            &kb,
+            &incident_id,
+            &sc,
+        ])
+    } else {
+        blake2s_256_parts(&[b"kestrel-v1-open-dedup", open_pub, &ep, &sq])
+    };
     let mut out = [0u8; 16];
     if let Some(src) = full.get(..16) {
         out.copy_from_slice(src);

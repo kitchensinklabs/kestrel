@@ -6458,4 +6458,17 @@ fn double_fault_beacon_only_a_per_activation_incident_id_differs_within_boot() {
     assert_ne!(inc3, [0u8; 8]);
     assert_ne!(inc3, inc2);
     assert_ne!(inc3, inc1);
+
+    // 4. Across two fresh boots (both seq_offset == 0, same fixed fallback_id) triggered at
+    //    different boot uptimes (`now_ms`), `incident_id` MUST also differ (DF v3).
+    let mut boot2 = OpenSosEngine::new();
+    boot2
+        .activate_incident_trng_fault_beacon_only(fallback_id, false, 1_001)
+        .expect("boot2 beacon-only activation");
+    let inc_boot2 = boot2.persisted_state().incident_id;
+    assert_ne!(inc_boot2, [0u8; 8]);
+    assert_ne!(
+        inc_boot2, inc1,
+        "DF v3: fresh boot triggered at a different uptime ms must derive a distinct incident_id"
+    );
 }
