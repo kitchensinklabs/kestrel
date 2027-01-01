@@ -16630,3 +16630,144 @@ fn polish_batch_enroll_short_tap_cancel_and_factory_reset_modals() {
         assert_eq!(rd.app.fault_mode(), Some("FACTORY RESET"));
     }
 }
+
+/// Companion pairing-gate proof (`@duet` 1798790126110, `@claude` 1798790096819):
+/// Proves all four paired-phone SOS commands (`sos_arm`, `sos_cancel`, `sos_drop_responder`,
+/// `open_status`) are refused in EVERY non-bonded `SessionMode` (`None`, `AwaitSasConfirm`,
+/// `TentativePin`, `Enrolling`, `EphemeralSession`) and succeed ONLY in `SessionMode::Bonded`.
+#[test]
+fn companion_sos_commands_require_bonded_session_across_all_modes() {
+    let sos_cmds = ["open_status", "sos_arm", "sos_cancel", "sos_drop_responder"];
+
+    // Helper: send an encrypted `@KS MSG` when server is NOT authorized (`AwaitSasConfirm` /
+    // `TentativePin`) and assert `@KS ERR unauthorized`.
+    let assert_unauth_msg = |r: &mut Rig, sess: &mut CompanionSession, cmd: &str, stage: &str| {
+        r.clear_out();
+        let mut enc = [0u8; 320];
+        let n = sess.encrypt_message(cmd.as_bytes(), &mut enc).unwrap();
+        r.serial_line(&format!("@KS MSG {}", hex(&enc[..n])));
+        assert!(
+            r.out().contains("@KS ERR unauthorized"),
+            "{stage}: `{cmd}` must return @KS ERR unauthorized, got: {}",
+            r.out()
+        );
+    };
+
+    // 1. `SessionMode::None` (no session): raw `@KS MSG` rejected with `@KS ERR unauthorized`.
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let mut r = rig_with_store("T-DECK", NodeRole::Client, store);
+        for cmd in sos_cmds {
+            r.clear_out();
+            r.serial_line("@KS MSG deadbeef");
+            assert!(
+                r.out().contains("@KS ERR unauthorized"),
+                "SessionMode::None: `{cmd}` must return @KS ERR unauthorized, got: {}",
+                r.out()
+            );
+        }
+        assert!(!r.app.open_sos().is_distress_active());
+    }
+
+    // 2. `SessionMode::AwaitSasConfirm` (`XX3V2` finished, SAS NOT physically confirmed) ->
+    //    `SessionMode::TentativePin` (SAS physically confirmed, no `@KS PINNED` yet) ->
+    //    `SessionMode::Enrolling` (`@KS PINNED enroll` RAM-only sandbox):
+    //    ALL FOUR SOS commands MUST be refused at every step!
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let mut r = rig_with_store("T-DECK", NodeRole::Client, store);
+        assert!(r.app.open_enroll_window());
+        let (mut sess, auth) = pr2bi_do_xx_to_sas(&mut r, 0x61);
+        assert!(!auth);
+
+        // 2a. `AwaitSasConfirm`
+        for cmd in sos_cmds {
+            assert_unauth_msg(&mut r, &mut sess, cmd, "AwaitSasConfirm");
+        }
+        assert!(!r.app.open_sos().is_distress_active());
+
+        // 2b. `TentativePin` (SAS physically confirmed, host has NOT sent `@KS PINNED` yet)
+        assert!(r.app.confirm_companion_pairing(false));
+        for cmd in sos_cmds {
+            assert_unauth_msg(&mut r, &mut sess, cmd, "TentativePin");
+        }
+        assert!(!r.app.open_sos().is_distress_active());
+    }
+
+    // 2c. `SessionMode::Enrolling` sandbox (`@KS PINNED enroll`, fresh session so Noise nonces match):
+    //     ALL FOUR SOS commands MUST return `err enrollment_incomplete`!
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let mut r = rig_with_store("T-DECK", NodeRole::Client, store);
+        assert!(r.app.open_enroll_window());
+        let (mut sess, auth) = pr2bi_do_xx_to_sas(&mut r, 0x64);
+        assert!(!auth);
+        assert!(r.app.confirm_companion_pairing(false));
+        r.clear_out();
+        r.serial_line("@KS PINNED enroll");
+        assert!(r.out().contains("@KS PIN_OK enrolling=1"));
+        for cmd in sos_cmds {
+            let rep = companion_cmd(&mut r, &mut sess, cmd);
+            assert_eq!(
+                rep, "err enrollment_incomplete",
+                "Enrolling: `{cmd}` must be refused with err enrollment_incomplete, got: {rep}"
+            );
+        }
+        assert!(!r.app.open_sos().is_distress_active());
+    }
+
+    // 3. `SessionMode::EphemeralSession` (`@KS PINNED session`, D2 temporary session):
+    //    ALL FOUR SOS commands MUST return `err ephemeral_session_restricted`!
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let mut r = rig_with_store("T-DECK", NodeRole::Client, store);
+        assert!(r.app.open_enroll_window());
+        let (mut sess, auth) = pr2bi_do_xx_to_sas(&mut r, 0x62);
+        assert!(!auth);
+        assert!(r.app.confirm_companion_pairing(false));
+        r.clear_out();
+        r.serial_line("@KS PINNED session");
+        assert!(r.out().contains("@KS PIN_OK persisted=false session=1"));
+        for cmd in sos_cmds {
+            let rep = companion_cmd(&mut r, &mut sess, cmd);
+            assert_eq!(
+                rep, "err ephemeral_session_restricted",
+                "EphemeralSession: `{cmd}` must return err ephemeral_session_restricted, got: {rep}"
+            );
+        }
+        assert!(!r.app.open_sos().is_distress_active());
+    }
+
+    // 4. Positive control — `SessionMode::Bonded`: all four SOS commands reach their handlers!
+    {
+        let store = Rc::new(RefCell::new(StoreState::default()));
+        let mut r = rig_with_store("T-DECK", NodeRole::Client, store);
+        let mut sess = pair_companion(&mut r, 0x63);
+
+        let st = companion_cmd(&mut r, &mut sess, "open_status");
+        assert!(
+            st.starts_with("ok open "),
+            "Bonded `open_status` must succeed, got: {st}"
+        );
+        let arm = companion_cmd(&mut r, &mut sess, "sos_arm");
+        assert!(
+            arm.starts_with("ok sos_countdown"),
+            "Bonded `sos_arm` must succeed, got: {arm}"
+        );
+        r.sh.now.set(r.sh.now.get() + 11_000);
+        r.app.poll();
+        assert!(r.app.open_sos().is_distress_active());
+
+        let dr = companion_cmd(&mut r, &mut sess, "sos_drop_responder");
+        assert!(
+            dr.starts_with("ok sos_responder_dropped"),
+            "Bonded `sos_drop_responder` must succeed, got: {dr}"
+        );
+        let cx = companion_cmd(&mut r, &mut sess, "sos_cancel");
+        assert!(
+            cx.starts_with("ok sos_cancelled"),
+            "Bonded `sos_cancel` must succeed, got: {cx}"
+        );
+        assert!(!r.app.open_sos().is_distress_active());
+    }
+}
