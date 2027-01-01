@@ -13,6 +13,9 @@ description = "Shared no_std interactive RF bench firmware core for Kestrel hard
 default = []
 insecure-bench-group = []
 debug-plaintext-cli = []
+# T-Echo / T-Echo Lite bench-dev FLASH trim: omits non-T-Echo & redundant plaintext CLI commands
+# inside `debug-plaintext-cli` only (zero effect on production builds, host tests, or other boards).
+slim-bench-cli = []
 # Opt-in native 433 MHz front-end hardware band (`RFC-0004 §4.0a`, `§4.3`).
 band-433 = []
 

@@ -9,8 +9,8 @@ description = "Kestrel v1 bare-metal Rust firmware for Nordic nRF52840 boards (L
 
 [features]
 default = ["techo"]
-techo = []
-techo-lite = []
+techo = ["kestrel-bench-app/slim-bench-cli"]
+techo-lite = ["kestrel-bench-app/slim-bench-cli"]
 dongle = []
 dongle-nordic = ["dongle"]
 ble-peripheral = []

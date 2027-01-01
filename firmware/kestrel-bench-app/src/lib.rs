@@ -13,7 +13,7 @@ pub mod fault_record;
 pub mod open_sos;
 pub mod splash;
 
-#[cfg(feature = "debug-plaintext-cli")]
+#[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
 #[inline(never)]
 #[allow(clippy::panic)]
 fn trigger_panic_test() -> ! {
@@ -56,10 +56,16 @@ impl core::fmt::Display for FmtDec2 {
 /// `core::fmt::float` (`dragon`/`grisu`) and `<u128 as Display>` / `__udivmodti4` while matching
 /// `format!("{v:.4}")` bit-for-bit (exact round-half-to-even at `10^-4`, plus `NaN`, `inf`,
 /// `-inf`, `-0.0`, and subnormals).
-#[cfg(any(feature = "debug-plaintext-cli", test))]
+#[cfg(any(
+    all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")),
+    test
+))]
 struct FmtDec4(f64);
 
-#[cfg(any(feature = "debug-plaintext-cli", test))]
+#[cfg(any(
+    all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")),
+    test
+))]
 fn write_u128_dec_no_div(f: &mut core::fmt::Formatter<'_>, v: u128) -> core::fmt::Result {
     // Pure base-2 -> base-10 shift-add conversion (0 `u128` division, 0 `<u128 as Display>`).
     let mut digits = [0u8; 40];
@@ -96,7 +102,10 @@ fn write_u128_dec_no_div(f: &mut core::fmt::Formatter<'_>, v: u128) -> core::fmt
     f.write_str(s)
 }
 
-#[cfg(any(feature = "debug-plaintext-cli", test))]
+#[cfg(any(
+    all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")),
+    test
+))]
 impl core::fmt::Display for FmtDec4 {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         if self.0.is_nan() {
@@ -171,7 +180,10 @@ impl core::fmt::Display for FmtDec4 {
 /// Minimal decimal-degree `f64` parser (`[+-]?(\d+(\.\d*)?|\.\d+)`) for the `debug-plaintext-cli`
 /// `"loc"` command, avoiding `core::num::dec2flt` (`POWER_OF_FIVE_128` + `<f64 as FromStr>`,
 /// ~15–17 KiB FLASH on nRF52840 `bench-dev`).
-#[cfg(any(feature = "debug-plaintext-cli", test))]
+#[cfg(any(
+    all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")),
+    test
+))]
 fn parse_decimal_f64(s: &str) -> Option<f64> {
     let bytes = s.as_bytes();
     let (neg, rest) = match bytes.first() {
@@ -331,7 +343,7 @@ use kestrel_core::crypto::{hkdf_expand_32, x25519_public, NodeIdentity};
 use kestrel_core::gateway::{
     net_family, GatewayEnvelope, TrustTier, MAX_BRIDGE_RULES, MAX_GW_POLICY_BLOB_BYTES,
 };
-#[cfg(feature = "debug-plaintext-cli")]
+#[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
 use kestrel_core::gateway::{
     BridgePolicyRule, GatewayDir, GatewayPayloadKind, MAX_GATEWAY_PAYLOAD_LEN, MAX_NET_TAG_LEN,
     MAX_ORIGIN_ADDR_LEN, MAX_ORIGIN_LABEL_LEN, MAX_ORIGIN_MSG_ID_LEN,
@@ -366,7 +378,7 @@ use kestrel_core::wire::{
 use kestrel_geotz::format_utc_offset;
 use kestrel_geotz::GeoTzResolver;
 use kestrel_hal::{CryptoRng, LoRaConfig, MonotonicClock, PacketRadio, RadioError, StorageError};
-#[cfg(feature = "debug-plaintext-cli")]
+#[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
 use kestrel_node::admin::{encode_admin_command, AdminCommand};
 use kestrel_node::admin::{AdminController, AuthorizedAdminAction, APP_PORT_ADMIN};
 use kestrel_node::bridge::{OpaqueBridge, DEFAULT_BRIDGE_MAX_HOPS};
@@ -11270,7 +11282,7 @@ impl<
                 }
                 self.set_headline("SENDER KEY RX");
                 self.set_last_msg(src_str);
-                #[cfg(feature = "debug-plaintext-cli")]
+                #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL SKD_RX] from={} grp={} sender_epoch={} hops={} rssi={} snr={}",
@@ -11281,7 +11293,7 @@ impl<
                     rssi_dbm,
                     FmtDec2(snr_db)
                 );
-                #[cfg(not(feature = "debug-plaintext-cli"))]
+                #[cfg(not(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli"))))]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL SKD_RX] grp={} sender_epoch={} hops={} rssi={} snr={}",
@@ -11481,7 +11493,7 @@ impl<
                         "ACK VERIFIED"
                     });
                 }
-                #[cfg(feature = "debug-plaintext-cli")]
+                #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL ACK_RX] from={} ack_epoch={} ack_seq={} sack=0x{:04x} cleared={} hops_obs={} rx_hops={} rssi={} snr={}",
@@ -11495,7 +11507,7 @@ impl<
                     rssi_dbm,
                     FmtDec2(snr_db)
                 );
-                #[cfg(not(feature = "debug-plaintext-cli"))]
+                #[cfg(not(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli"))))]
                 {
                     let _ = v_ack;
                     let _ = writeln!(
@@ -12010,7 +12022,7 @@ impl<
             src4,
             body,
         );
-        #[cfg(feature = "debug-plaintext-cli")]
+        #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
         {
             let mut w = ConsoleWriter(&mut self.console);
             let _ = write!(
@@ -12027,7 +12039,7 @@ impl<
             write_sanitized_log(&mut w, body);
             let _ = writeln!(w);
         }
-        #[cfg(not(feature = "debug-plaintext-cli"))]
+        #[cfg(not(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli"))))]
         {
             let _ = writeln!(
                 ConsoleWriter(&mut self.console),
@@ -12251,7 +12263,7 @@ impl<
             if installed_active {
                 self.last_sas = Some(sas);
                 self.set_headline("NOISE_IK LINK UP");
-                #[cfg(feature = "debug-plaintext-cli")]
+                #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL DM_ESTABLISHED] peer={} role=responder sas={:06} hops={} rssi={} snr={}",
@@ -12261,7 +12273,7 @@ impl<
                     rssi_dbm,
                     FmtDec2(snr_db)
                 );
-                #[cfg(not(feature = "debug-plaintext-cli"))]
+                #[cfg(not(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli"))))]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL DM_ESTABLISHED] role=responder hops={} rssi={} snr={}",
@@ -12450,7 +12462,7 @@ impl<
                         self.last_sas = Some(sas);
                         self.set_headline("NOISE_IK LINK UP");
                     }
-                    #[cfg(feature = "debug-plaintext-cli")]
+                    #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
                         "[KESTREL DM_ESTABLISHED] peer={} role=initiator sas={:06} hops={} rssi={} snr={}",
@@ -12460,7 +12472,10 @@ impl<
                         rssi_dbm,
                         FmtDec2(snr_db)
                     );
-                    #[cfg(not(feature = "debug-plaintext-cli"))]
+                    #[cfg(not(all(
+                        feature = "debug-plaintext-cli",
+                        not(feature = "slim-bench-cli")
+                    )))]
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
                         "[KESTREL DM_ESTABLISHED] role=initiator hops={} rssi={} snr={}",
@@ -14562,22 +14577,32 @@ impl<
         match cmd {
             "help" => {
                 let mut w = ConsoleWriter(&mut self.console);
-                let _ = writeln!(
-                    w,
-                    "[KESTREL HELP] mesh: info | beacon | group <txt> | group_bridge <txt> | dm_init <id> | dm <id> <txt> | dm_bridge <id> <txt> | link_probe | routes"
-                );
-                let _ = writeln!(
-                    w,
-                    "[KESTREL HELP] sec:  pin <id> | skd <id> | rekey | save_peers | save_groups | save_replay | admin_allow/status/chal/role/rekey | factory_reset"
-                );
-                let _ = writeln!(
-                    w,
-                    "[KESTREL HELP] gw:   ble_status | ble_beacon | ble_group <txt> | ble_pair | ble_dm <txt> | ble_bridge <on|off|status> | ble_uplink <on <16hex>|off|status> | gw_bridge <on|off> | gw_rule_add/del/list | bridge <on|off>"
-                );
-                let _ = writeln!(
-                    w,
-                    "[KESTREL HELP] ui:   page <0..4> | theme <dark|light|toggle> | filter <all|ks|ext|ble> | loc <lat> <lon> [utc] | time <utc> | tz <auto|min> | region <id> | role | txpwr | rx_watchdog | json_state | fb_snap"
-                );
+                #[cfg(not(feature = "slim-bench-cli"))]
+                {
+                    let _ = writeln!(
+                        w,
+                        "[KESTREL HELP] mesh: info | beacon | group <txt> | group_bridge <txt> | dm_init <id> | dm <id> <txt> | dm_bridge <id> <txt> | link_probe | routes"
+                    );
+                    let _ = writeln!(
+                        w,
+                        "[KESTREL HELP] sec:  pin <id> | skd <id> | rekey | save_peers | save_groups | save_replay | admin_allow/status/chal/role/rekey | factory_reset"
+                    );
+                    let _ = writeln!(
+                        w,
+                        "[KESTREL HELP] gw:   ble_status | ble_beacon | ble_group <txt> | ble_pair | ble_dm <txt> | ble_bridge <on|off|status> | ble_uplink <on <16hex>|off|status> | gw_bridge <on|off> | gw_rule_add/del/list | bridge <on|off>"
+                    );
+                    let _ = writeln!(
+                        w,
+                        "[KESTREL HELP] ui:   page <0..4> | theme <dark|light|toggle> | filter <all|ks|ext|ble> | loc <lat> <lon> [utc] | time <utc> | tz <auto|min> | region <id> | role | txpwr | rx_watchdog | json_state | fb_snap"
+                    );
+                }
+                #[cfg(feature = "slim-bench-cli")]
+                {
+                    let _ = writeln!(
+                        w,
+                        "[KESTREL HELP] info | beacon | group | dm_init | dm | skd | rekey | pin | routes | region | role | txpwr | factory_reset | ble_* | page | theme | filter | gnss | rx_watchdog | json_state | fb_snap | open_* | sos_*"
+                    );
+                }
             }
             "info" => {
                 self.print_boot_banner();
@@ -14687,6 +14712,7 @@ impl<
                     );
                 }
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "relayed" => {
                 if rest == "on" {
                     self.require_relayed = true;
@@ -14927,6 +14953,7 @@ impl<
                     self.node.pending_reliable_dm_count()
                 );
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "link_probe" => {
                 if self.is_tx_blocked_region_unset() {
                     let _ = writeln!(
@@ -14942,6 +14969,7 @@ impl<
                     }
                 }
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "save_replay" => {
                 let ok = if self.storage_ok {
                     self.node.save_replay_table(&mut self.storage).is_ok()
@@ -14954,6 +14982,7 @@ impl<
                     ok
                 );
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "save_peers" => {
                 let ok = if self.storage_ok {
                     self.node.save_keystore(&mut self.storage).is_ok()
@@ -14966,6 +14995,7 @@ impl<
                     ok
                 );
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "save_groups" => {
                 let ok = if self.storage_ok {
                     self.node.save_groups(&mut self.storage).is_ok()
@@ -15019,6 +15049,7 @@ impl<
                     }
                 }
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "admin_allow" => {
                 let Some(pid) = parse_hex_8(rest) else {
                     let _ = writeln!(
@@ -15053,16 +15084,19 @@ impl<
                     saved
                 );
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "admin_status" => {
                 if let Some(pid) = parse_hex_8(rest) {
                     self.send_admin_dm_cmd(pid, AdminCommand::GetStatus, now);
                 }
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "admin_chal" => {
                 if let Some(pid) = parse_hex_8(rest) {
                     self.send_admin_dm_cmd(pid, AdminCommand::RequestChallenge, now);
                 }
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "admin_role" => {
                 let (peer_hex, r_str) = split_first_word(rest);
                 let role = match r_str {
@@ -15076,6 +15110,7 @@ impl<
                     self.send_admin_dm_cmd(pid, AdminCommand::SetRole(r), now);
                 }
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "admin_rekey" => {
                 if let Some(pid) = parse_hex_8(rest) {
                     let challenge = match self.last_admin_challenge {
@@ -15085,6 +15120,7 @@ impl<
                     self.send_admin_dm_cmd(pid, AdminCommand::RotateKeys { challenge }, now);
                 }
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "bridge" => {
                 let en = rest == "on" || rest == "1" || rest == "true";
                 self.bridge_enabled = en;
@@ -15095,6 +15131,7 @@ impl<
                     self.bridge_enabled
                 );
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "group_bridge" => {
                 if self.is_tx_blocked_region_unset() {
                     let _ = writeln!(
@@ -15136,6 +15173,7 @@ impl<
                     }
                 }
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "target" => {
                 if rest.is_empty() || rest == "next" {
                     self.cycle_target_peer();
@@ -15175,6 +15213,7 @@ impl<
                     self.ui_page
                 );
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "dsi_stat" => {
                 let console = &mut self.console;
                 self.display
@@ -15249,6 +15288,7 @@ impl<
             "ble_skd" => {
                 self.cmd_ble_skd(rest, now);
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "ble_gw" => {
                 self.cmd_ble_gw(rest);
             }
@@ -15332,6 +15372,7 @@ impl<
                     );
                 }
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "gw_bridge" => {
                 let en = rest == "on" || rest == "1" || rest == "true";
                 self.piconet.policy_mut().set_master_enabled(en);
@@ -15351,6 +15392,7 @@ impl<
             "json_state" => {
                 self.emit_json_state(now);
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "kb" => {
                 let (sub, arg) = split_first_word(rest);
                 match sub {
@@ -15390,6 +15432,7 @@ impl<
                     self.compose_len
                 );
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "off_branding" => match rest {
                 "" => {
                     let _ = writeln!(
@@ -15465,6 +15508,7 @@ impl<
                     self.chat_filter.as_str()
                 );
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "loc" => {
                 let (lat_s, r1) = split_first_word(rest);
                 let (lon_s, utc_s) = split_first_word(r1);
@@ -15497,6 +15541,7 @@ impl<
                     persisted
                 );
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "time" => {
                 let Ok(utc) = rest.parse::<i64>() else {
                     let _ = writeln!(
@@ -15518,6 +15563,7 @@ impl<
                     tz.dst_active
                 );
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "tz" => {
                 if rest == "auto" {
                     self.geotz.set_auto(now);
@@ -15592,9 +15638,11 @@ impl<
                     st.deaf_ms
                 );
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "gw_rule_add" => {
                 self.cmd_gw_rule_add(rest);
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "gw_rule_del" => {
                 let Ok(rid) = rest.parse::<u8>() else {
                     let _ = writeln!(
@@ -15618,6 +15666,7 @@ impl<
                     saved
                 );
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "gw_rule_list" => {
                 self.emit_json_state(now);
             }
@@ -15657,6 +15706,7 @@ impl<
                     );
                 }
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "dm_bridge" => {
                 if self.is_tx_blocked_region_unset() {
                     let _ = writeln!(
@@ -15786,6 +15836,7 @@ impl<
                 // silently here so the board transport can forward every console byte losslessly
                 // without emitting `unknown_cmd=nrf_boot`.
             }
+            #[cfg(not(feature = "slim-bench-cli"))]
             "panic_test" => {
                 // Bench-dev-only panic-location verification trigger (`debug-plaintext-cli`);
                 // compiled completely out of `prod` builds (verified 0 hits in prod ELF).
@@ -16067,7 +16118,7 @@ impl<
         }
     }
 
-    #[cfg(feature = "debug-plaintext-cli")]
+    #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
     fn cmd_ble_gw(&mut self, rest: &str) {
         if self.fault_mode.is_some() {
             return;
@@ -16918,7 +16969,7 @@ impl<
             FrameHeader::decode(f, LORA_MAX_FRAME_LEN).map_or((0, 0), |h| (h.epoch, h.seq));
         let mut ph = [0u8; 16];
         encode_hex_8(&peer_id, &mut ph);
-        #[cfg(feature = "debug-plaintext-cli")]
+        #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
         {
             let peer_hex = core::str::from_utf8(&ph).unwrap_or("?");
             let _ = writeln!(
@@ -16933,7 +16984,7 @@ impl<
                 n
             );
         }
-        #[cfg(not(feature = "debug-plaintext-cli"))]
+        #[cfg(not(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli"))))]
         {
             let _ = (ok_to_bridge, n);
             let _ = writeln!(ConsoleWriter(&mut self.console), "[KESTREL DM_TX] queued=1");
@@ -16956,7 +17007,7 @@ impl<
         true
     }
 
-    #[cfg(feature = "debug-plaintext-cli")]
+    #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
     fn cmd_gw_rule_add(&mut self, rest: &str) {
         // Syntax: `gw_rule_add <id> <src_fam> <src_tag> <dst_fam> <dst_tag> <kinds_mask> <max_tier> <max_hops> <rate_per_min>`
         let (id_s, r1) = split_first_word(rest);
@@ -17371,7 +17422,7 @@ impl<
                 );
                 self.set_headline("ADMIN STATUS RX");
                 self.set_last_msg(src_str);
-                #[cfg(feature = "debug-plaintext-cli")]
+                #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL ADMIN_EXEC] from={} op=GetStatus hops={} rssi={} snr={}",
@@ -17380,7 +17431,7 @@ impl<
                     rssi_dbm,
                     FmtDec2(snr_db)
                 );
-                #[cfg(not(feature = "debug-plaintext-cli"))]
+                #[cfg(not(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli"))))]
                 {
                     let _ = (hops_taken, rssi_dbm, snr_db);
                     let _ = writeln!(
@@ -17407,7 +17458,7 @@ impl<
                 }
                 self.set_headline("ADMIN CHAL TX");
                 self.set_last_msg(src_str);
-                #[cfg(feature = "debug-plaintext-cli")]
+                #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL ADMIN_EXEC] from={} op=RequestChallenge hops={} rssi={} snr={}",
@@ -17416,7 +17467,7 @@ impl<
                     rssi_dbm,
                     FmtDec2(snr_db)
                 );
-                #[cfg(not(feature = "debug-plaintext-cli"))]
+                #[cfg(not(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli"))))]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL ADMIN_EXEC] op=RequestChallenge"
@@ -17456,7 +17507,7 @@ impl<
                 );
                 self.set_headline("ADMIN SET_ROLE");
                 self.set_last_msg(role_name(role));
-                #[cfg(feature = "debug-plaintext-cli")]
+                #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL ADMIN_EXEC] from={} op=SetRole role={} persisted={} hops={} rssi={} snr={}",
@@ -17467,7 +17518,7 @@ impl<
                     rssi_dbm,
                     FmtDec2(snr_db)
                 );
-                #[cfg(not(feature = "debug-plaintext-cli"))]
+                #[cfg(not(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli"))))]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL ADMIN_EXEC] op=SetRole role={} persisted={}",
@@ -17516,7 +17567,7 @@ impl<
                     "ADMIN REKEY ERR"
                 });
                 self.set_last_msg(src_str);
-                #[cfg(feature = "debug-plaintext-cli")]
+                #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL ADMIN_EXEC] from={} op=RotateKeys rotated={} skd={} hops={}",
@@ -17525,7 +17576,7 @@ impl<
                     skd_sent,
                     hops_taken
                 );
-                #[cfg(not(feature = "debug-plaintext-cli"))]
+                #[cfg(not(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli"))))]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL ADMIN_EXEC] op=RotateKeys rotated={}",
@@ -17582,14 +17633,14 @@ impl<
                         self.set_last_msg("Halting - reboot");
                     }
                 }
-                #[cfg(feature = "debug-plaintext-cli")]
+                #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL ADMIN_EXEC] from={} op=FactoryReset erased={}",
                     src_str,
                     erased
                 );
-                #[cfg(not(feature = "debug-plaintext-cli"))]
+                #[cfg(not(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli"))))]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL ADMIN_EXEC] op=FactoryReset erased={}",
@@ -17611,14 +17662,14 @@ impl<
                     now,
                 );
                 self.set_headline("OTA UNIMPLEMENTED");
-                #[cfg(feature = "debug-plaintext-cli")]
+                #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL ADMIN_EXEC] from={} op=StageOta unimplemented ver={}",
                     src_str,
                     manifest.firmware_version
                 );
-                #[cfg(not(feature = "debug-plaintext-cli"))]
+                #[cfg(not(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli"))))]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL ADMIN_EXEC] op=StageOta unimplemented"
@@ -17627,7 +17678,7 @@ impl<
             Err(e) => {
                 self.set_headline("ADMIN DENIED");
                 self.set_last_msg(src_str);
-                #[cfg(feature = "debug-plaintext-cli")]
+                #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL ADMIN_DENY] from={} err={:?} hops={}",
@@ -17635,7 +17686,7 @@ impl<
                     e,
                     hops_taken
                 );
-                #[cfg(not(feature = "debug-plaintext-cli"))]
+                #[cfg(not(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli"))))]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL ADMIN_DENY] err={:?}",
@@ -17645,7 +17696,7 @@ impl<
         }
     }
 
-    #[cfg(feature = "debug-plaintext-cli")]
+    #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
     fn send_admin_dm_cmd(&mut self, peer_id: [u8; 8], cmd: AdminCommand<'_>, now: u64) {
         if self.fault_mode.is_some() || self.is_tx_blocked_region_unset() {
             let _ = writeln!(
