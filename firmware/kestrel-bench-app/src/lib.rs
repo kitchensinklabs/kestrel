@@ -12231,7 +12231,9 @@ impl<
                             {
                                 self.rescue_attempt.first_dm_sent_ms = now;
                             }
-                            let _ = self.send_rescuer_first_dm(hdr.src_id, now);
+                            if !self.send_rescuer_first_dm(hdr.src_id, now) {
+                                self.rescue_attempt.next_msg1_ms = now.saturating_add(5_000);
+                            }
                         } else {
                             self.set_headline("NOISE_IK LINK UP");
                         }
@@ -18551,6 +18553,9 @@ impl<
                     protected[0] = Some(v_id);
                 } else if protected[1].is_none() {
                     protected[1] = Some(v_id);
+                } else {
+                    let _ = ConsoleWriter(&mut self.console)
+                        .write_str("[KESTREL WARN] sos_protected_slots_full\n");
                 }
             }
         }
@@ -18751,6 +18756,47 @@ impl<
     }
 
     #[inline(never)]
+    fn notify_rescue(&mut self, headline: &str, tag: &str) {
+        self.set_headline(headline);
+        self.display_dirty = true;
+        let mut w = ConsoleWriter(&mut self.console);
+        let _ = w.write_str("[KESTREL OPEN_RESCUE] ");
+        let _ = w.write_str(tag);
+        let _ = w.write_str("\n");
+    }
+
+    #[inline(never)]
+    fn apply_lora_cfg(&mut self, rcfg: LoRaConfig) -> bool {
+        if self.radio.configure(&rcfg).is_ok() {
+            self.lora_cfg = rcfg;
+            self.radio_ready = true;
+            self.node.set_lora_airtime_params(LoRaAirtimeParams {
+                sf: rcfg.spreading_factor,
+                bw_khz: rcfg.bandwidth_khz,
+                cr_denom: rcfg.coding_rate_denom,
+                preamble_syms: rcfg.preamble_syms,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline(never)]
+    fn retry_or_lose_unconfirmed_first_dm(&mut self, peer_id: [u8; 8], now: u64) {
+        let first_sent = if self.rescue_attempt.active && self.rescue_attempt.peer_id == peer_id {
+            self.rescue_attempt.first_dm_sent_ms
+        } else {
+            0
+        };
+        if first_sent == 0 || now.saturating_sub(first_sent) >= RESCUER_FIRST_DM_FLOOR_MS {
+            self.mark_rescuer_lost(peer_id, now, "NO ANSWER / OTHER SAR");
+        } else if !self.send_rescuer_first_dm(peer_id, now) {
+            self.rescue_attempt.next_msg1_ms = now.saturating_add(5_000);
+        }
+    }
+
+    #[inline(never)]
     pub fn confirm_rescue_contact(&mut self, victim_open_src_id: [u8; 8], now: u64) -> bool {
         if self.fault_mode.is_some() || !self.region_configured {
             return false;
@@ -18787,21 +18833,14 @@ impl<
             .node
             .can_install_open_rescue_initiator_session(&victim_open_src_id, now)
         {
-            self.set_headline("RESCUE TABLE FULL");
-            let _ =
-                ConsoleWriter(&mut self.console).write_str("[KESTREL OPEN_RESCUE] table_full\n");
+            self.notify_rescue("RESCUE TABLE FULL", "table_full");
             return false;
         }
         if self.rescue_attempt.active && self.rescue_attempt.peer_id != victim_open_src_id {
-            // DE-01 v1.5 §2.4: Capacity one active rescue at a time; mark Armed waiting for slot.
-            if let Some(ent) = self
-                .open_inbox
-                .find_distress_by_src_id_mut(&victim_open_src_id)
-            {
-                ent.rescue_state = RescueState::Armed;
-                ent.rescue_attempts = 0;
-            }
-            return true;
+            // DE-01 v1.5 §2.4 & PR #60 F2: Capacity one active rescue at a time; refuse cleanly
+            // and leave the second victim `Offerable` so the rescuer stays in charge.
+            self.notify_rescue("ONE RESCUE AT A TIME", "one_at_a_time");
+            return false;
         }
         // DE-01 v1.5 §2.3 Choice 2: If home != rendezvous, retune ONCE on entering Armed and
         // stay on rendezvous until Left or Lost; if home == rendezvous, never retune.
@@ -18836,9 +18875,7 @@ impl<
             last_msg1_ms: 0,
             saved_home_lora: saved_home,
         };
-        self.set_headline("RESCUE ARMED");
-        self.display_dirty = true;
-        let _ = ConsoleWriter(&mut self.console).write_str("[KESTREL OPEN_RESCUE] armed\n");
+        self.notify_rescue("RESCUE ARMED", "armed");
         true
     }
 
@@ -18850,9 +18887,7 @@ impl<
                 (now.saturating_add(RESCUER_COOLDOWN_MS) / 1_000).min(u64::from(u32::MAX)) as u32;
         }
         self.finish_rescuer_teardown(peer_id, now);
-        self.set_headline(headline);
-        self.display_dirty = true;
-        let _ = ConsoleWriter(&mut self.console).write_str("[KESTREL OPEN_RESCUE] lost\n");
+        self.notify_rescue(headline, "lost");
     }
 
     /// Operator explicit "leave rescue" (`DE-01 v1.5 §2.2`): transitions the entry to `Left`,
@@ -18877,9 +18912,7 @@ impl<
             self.rescue_attempt.active && self.rescue_attempt.peer_id == victim_open_src_id;
         if matched || was_active {
             self.finish_rescuer_teardown(victim_open_src_id, now);
-            self.set_headline("RESCUE LEFT");
-            self.display_dirty = true;
-            let _ = ConsoleWriter(&mut self.console).write_str("[KESTREL OPEN_RESCUE] left\n");
+            self.notify_rescue("RESCUE LEFT", "left");
             true
         } else {
             false
@@ -18921,16 +18954,8 @@ impl<
                     || self.lora_cfg.preamble_syms != home_cfg.preamble_syms
                     || self.lora_cfg.tx_power_dbm != home_cfg.tx_power_dbm;
                 if need_restore {
-                    if self.radio.configure(&home_cfg).is_ok() {
-                        self.lora_cfg = home_cfg;
-                        self.radio_ready = true;
+                    if self.apply_lora_cfg(home_cfg) {
                         self.pre_sos_lora_restore = None;
-                        self.node.set_lora_airtime_params(LoRaAirtimeParams {
-                            sf: home_cfg.spreading_factor,
-                            bw_khz: home_cfg.bandwidth_khz,
-                            cr_denom: home_cfg.coding_rate_denom,
-                            preamble_syms: home_cfg.preamble_syms,
-                        });
                     } else {
                         self.radio_ready = false;
                         let now_s = (now / 1_000).min(u64::from(u32::MAX)) as u32;
@@ -19058,9 +19083,7 @@ impl<
             ent.rescue_state = RescueState::Pending;
         }
         self.rescue_attempt.last_msg1_ms = now;
-        self.set_headline("CONTACTING VICTIM");
-        self.display_dirty = true;
-        let _ = ConsoleWriter(&mut self.console).write_str("[KESTREL OPEN_RESCUE] pending\n");
+        self.notify_rescue("CONTACTING VICTIM", "pending");
         true
     }
 
@@ -19118,9 +19141,7 @@ impl<
             if self.rescue_attempt.active && self.rescue_attempt.peer_id == peer_id {
                 self.rescue_attempt.first_dm_sent_ms = 0;
             }
-            self.set_headline("CONNECTED: CHECK SAS");
-            self.display_dirty = true;
-            let _ = ConsoleWriter(&mut self.console).write_str("[KESTREL OPEN_RESCUE] live\n");
+            self.notify_rescue("CONNECTED: CHECK SAS", "live");
         }
     }
 
@@ -19134,21 +19155,9 @@ impl<
             Some(RescueState::ConnectedUnconfirmed) => {
                 // DE-01 v1.6 §1 (approved 90 s floor alone, no cap): keep starting new reliable
                 // DMs for the first DM_DATA until `90 s` after that DM's first send. A reliable DM
-                // that ends unACKed at or after `90 s` ends the attempt (`Lost`), tears down
-                // session + TX queue (§2.5), and applies the 300 s cooldown.
-                let first_sent = if self.rescue_attempt.active
-                    && self.rescue_attempt.peer_id == peer_id
-                    && self.rescue_attempt.first_dm_sent_ms > 0
-                {
-                    self.rescue_attempt.first_dm_sent_ms
-                } else {
-                    now
-                };
-                if now.saturating_sub(first_sent) < RESCUER_FIRST_DM_FLOOR_MS {
-                    let _ = self.send_rescuer_first_dm(peer_id, now);
-                } else {
-                    self.mark_rescuer_lost(peer_id, now, "NO ANSWER / OTHER SAR");
-                }
+                // that ends unACKed at or after `90 s` (or with missing timestamp) ends the attempt
+                // (`Lost`), tears down session + TX queue (§2.5), and applies the 300 s cooldown.
+                self.retry_or_lose_unconfirmed_first_dm(peer_id, now);
             }
             Some(RescueState::Live) => {
                 // DE-01 v1.5 §2.2 / v1.6 §1 & §3 Test 5: Live -> Left stays at 2 failed reliable DMs (G09).
@@ -19165,10 +19174,7 @@ impl<
                         ent.rescue_state = RescueState::Left;
                     }
                     self.finish_rescuer_teardown(peer_id, now);
-                    self.set_headline("RESCUE ENDED");
-                    self.display_dirty = true;
-                    let _ =
-                        ConsoleWriter(&mut self.console).write_str("[KESTREL OPEN_RESCUE] left\n");
+                    self.notify_rescue("RESCUE ENDED", "left");
                 }
             }
             _ => {
@@ -19255,6 +19261,30 @@ impl<
                 && min_gap_ok
             {
                 let _ = self.send_rescuer_msg1(pid, now);
+            }
+        }
+
+        // 4. `ConnectedUnconfirmed` F1 backstop: if the first reliable DM was never tracked
+        //    (e.g., 8-slot `ReliableDmQueue` was full or session missing) or its timestamp is
+        //    missing, retry every 5 s while `< 90 s` and fail closed to `Lost` at `>= 90 s`.
+        if self.rescue_attempt.active {
+            let pid = self.rescue_attempt.peer_id;
+            let is_unconfirmed = self
+                .open_inbox
+                .find_distress_by_src_id(&pid)
+                .is_some_and(|e| e.rescue_state == RescueState::ConnectedUnconfirmed);
+            if is_unconfirmed
+                && !self
+                    .node
+                    .has_pending_reliable_dm_for_kind(&pid, DmSessionKind::OpenRescueInitiator)
+            {
+                let first_sent = self.rescue_attempt.first_dm_sent_ms;
+                if first_sent == 0
+                    || now.saturating_sub(first_sent) >= RESCUER_FIRST_DM_FLOOR_MS
+                    || now >= self.rescue_attempt.next_msg1_ms
+                {
+                    self.retry_or_lose_unconfirmed_first_dm(pid, now);
+                }
             }
         }
     }
@@ -19761,16 +19791,7 @@ impl<
             rcfg.coding_rate_denom = preset.coding_rate_denom;
             rcfg.preamble_syms = preset.preamble_syms;
             rcfg.tx_power_dbm = target_drive;
-            if self.radio.configure(&rcfg).is_ok() {
-                self.lora_cfg = rcfg;
-                self.radio_ready = true;
-                self.node.set_lora_airtime_params(LoRaAirtimeParams {
-                    sf: rcfg.spreading_factor,
-                    bw_khz: rcfg.bandwidth_khz,
-                    cr_denom: rcfg.coding_rate_denom,
-                    preamble_syms: rcfg.preamble_syms,
-                });
-            } else {
+            if !self.apply_lora_cfg(rcfg) {
                 // F-09: Fail closed if hardware reconfigure fails mid-sequence so we never emit
                 // on a partially-reprogrammed radio; keep BLE delivery available below and arm
                 // bounded 5 s self-recovery in `poll_open_sos` so transient SPI glitches never
@@ -20230,17 +20251,9 @@ impl<
                 }
                 rcfg.tx_power_dbm = orig_tx_pwr;
                 rcfg.preamble_syms = orig_preamble;
-                if self.radio.configure(&rcfg).is_ok() {
-                    self.lora_cfg = rcfg;
-                    self.radio_ready = true;
+                if self.apply_lora_cfg(rcfg) {
                     self.pre_sos_lora_restore = None;
                     self.sos_radio_recovery_next_s = 0;
-                    self.node.set_lora_airtime_params(LoRaAirtimeParams {
-                        sf: rcfg.spreading_factor,
-                        bw_khz: rcfg.bandwidth_khz,
-                        cr_denom: rcfg.coding_rate_denom,
-                        preamble_syms: rcfg.preamble_syms,
-                    });
                     self.set_headline(if self.open_sos.is_distress_active() {
                         if self.open_sos.is_ephemeral_sos() {
                             "SOS LIVE (UNSAVED)"
@@ -20380,16 +20393,8 @@ impl<
                     rcfg.coding_rate_denom = target_cr;
                     rcfg.preamble_syms = target_preamble;
                     rcfg.tx_power_dbm = target_tx_pwr;
-                    if self.radio.configure(&rcfg).is_ok() {
-                        self.lora_cfg = rcfg;
-                        self.radio_ready = true;
+                    if self.apply_lora_cfg(rcfg) {
                         self.pre_sos_lora_restore = None;
-                        self.node.set_lora_airtime_params(LoRaAirtimeParams {
-                            sf: rcfg.spreading_factor,
-                            bw_khz: rcfg.bandwidth_khz,
-                            cr_denom: rcfg.coding_rate_denom,
-                            preamble_syms: rcfg.preamble_syms,
-                        });
                     } else {
                         // F-09: Fail closed if restoring home preset fails mid-sequence; bounded
                         // 5 s self-recovery in `poll_open_sos` keeps retrying safely.
