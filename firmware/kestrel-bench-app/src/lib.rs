@@ -19273,6 +19273,16 @@ impl<
             self.set_headline("RESCUE WINDOW CLOSED");
             self.display_dirty = true;
         }
+        // Batch 3 a6-3 defense-in-depth: if `rescue_attempt` ever lost its backing active-RF
+        // inbox entry, tear down cleanly so `ONE RESCUE AT A TIME` can never lock up permanently.
+        if self.rescue_attempt.active
+            && !self
+                .open_inbox
+                .has_active_rescue_rf_for_peer(&self.rescue_attempt.peer_id)
+        {
+            let pid = self.rescue_attempt.peer_id;
+            self.finish_rescuer_teardown(pid, now);
+        }
 
         // 2. Enforce `RESCUER_MSG2_WAIT_MS` TTL on `pending_rescue_hs` (`DE-01 v1.5 §2.2 & §2.4`).
         let timed_out_peer = self.pending_rescue_hs.as_ref().and_then(|p| {
